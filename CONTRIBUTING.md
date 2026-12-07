@@ -1,0 +1,76 @@
+# Contributing
+
+## Clean room
+
+This repository describes how Apple Silicon actually works, so its facts have to
+come from hardware, not from someone else's source tree.
+
+- No code, tables, or text copied from GPL or non-commercial sources. That
+  includes agx-re and the Mesa AGX driver. You may read them for hints, and
+  nothing more: every fact you take from them has to be confirmed on your own
+  Mac before it appears here.
+- Permissive sources are welcome, and must be attributed. A fact or a table from
+  dougallj/applegpu (BSD-3-Clause) carries a comment naming the source and its
+  licence. Copy the notice the licence requires.
+- Prefer your own measurement over any published table. If `sysctl`, the
+  IORegistry, or a kernel you ran yourself disagrees with a document, the
+  hardware wins and the comment says how you checked.
+- Every number ships with the raw samples that produced it.
+
+## Hardware-first rules
+
+- One measuring process at a time on a machine. Benchmarks, timings, and GPU
+  runs are exclusive, because two of them at once measure the scheduler.
+- Shaders compile at runtime through Metal. Never add a build step that needs
+  Xcode or the offline Metal toolchain; Command Line Tools are enough.
+- Everything runs as a normal user. A path that needs `sudo` is opt-in behind a
+  flag, and `--help` says so.
+- Pin exact versions of external dependencies.
+
+## Build and test
+
+```sh
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j
+ctest --test-dir build
+```
+
+Warnings are errors: `-Wall -Wextra -Werror` is on for every target. The tests
+land in `build/tests/`, and `ctest --test-dir build -L hw` runs the ones that
+need the GPU.
+
+## Layout
+
+- `include/baremetal/` holds the public headers. `baremetal.h` is the umbrella:
+  it includes `status.h`, which holds `bm_status`, and one header per subject.
+  Every other header includes `status.h` itself and gets one include line in
+  `baremetal.h`.
+- `src/` holds the library sources, one file per subject. The device facts and
+  their JSON go with `device.m` and `device_json.c`.
+- `tools/bm/` holds the CLI. A new subcommand is one `tools/bm/cmd_<name>.c`, a
+  prototype and a line in the command table in `tools/bm/main.c`, and one line
+  in the `bm` sources list. `info` lives in `main.c`.
+- `tests/` holds one program per subject, added with
+  `bm_add_test(<name> SOURCES <files...> [LABELS <labels...>])` in
+  `tests/CMakeLists.txt`. Label a test `hw` when it needs the GPU.
+- Both source lists in `CMakeLists.txt` take one line per file.
+
+## Style
+
+- C11 for C sources, ARC for Objective-C, both against a macOS 15.0 deployment
+  target, which the build sets when you do not.
+- Every file under `src`, `include`, `tools`, `tests`, and `cmake`, and every
+  `CMakeLists.txt`, starts with an `SPDX-License-Identifier: Apache-2.0` line:
+  `//` in C and Objective-C, `#` in CMake.
+- Comments explain what the code does and why a hardware fact is what it is.
+  They do not narrate the edit.
+
+## Commits
+
+Conventional Commits, small and ordered so the sequence reads as an argument.
+Keep hooks on; do not pass `--no-verify`.
+
+## Licence
+
+Apache-2.0, and contributions are accepted under the same terms. See
+[LICENSE](LICENSE).
