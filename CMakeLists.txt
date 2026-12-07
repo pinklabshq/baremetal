@@ -46,3 +46,5 @@ target_link_libraries(baremetal PRIVATE
 add_executable(bm ${BM_SOURCES})
 target_compile_options(bm PRIVATE ${BAREMETAL_WARNINGS})
 target_link_libraries(bm PRIVATE baremetal)
+
+add_subdirectory(tests)
