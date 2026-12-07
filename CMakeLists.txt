@@ -16,3 +16,23 @@ if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
 endif()
 
 enable_testing()
+
+set(BAREMETAL_WARNINGS -Wall -Wextra -Werror)
+
+# One line per library source file.
+set(BAREMETAL_SOURCES
+  src/device.m
+  src/status.c
+)
+
+add_library(baremetal SHARED ${BAREMETAL_SOURCES})
+target_include_directories(baremetal PUBLIC
+  $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+  $<INSTALL_INTERFACE:include>)
+target_compile_options(baremetal PRIVATE
+  ${BAREMETAL_WARNINGS}
+  $<$<COMPILE_LANGUAGE:OBJC>:-fobjc-arc>)
+target_link_libraries(baremetal PRIVATE
+  "-framework Foundation"
+  "-framework Metal"
+  "-framework IOKit")

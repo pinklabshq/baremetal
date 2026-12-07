@@ -1,0 +1,8 @@
+// SPDX-License-Identifier: Apache-2.0
+#ifndef BAREMETAL_BAREMETAL_H
+#define BAREMETAL_BAREMETAL_H
+
+#include <baremetal/status.h>
+#include <baremetal/device.h>
+
+#endif

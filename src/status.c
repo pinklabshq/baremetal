@@ -1,0 +1,23 @@
+// SPDX-License-Identifier: Apache-2.0
+#include <baremetal/status.h>
+
+const char *bm_status_str(bm_status status)
+{
+    switch (status) {
+    case BM_OK:
+        return "ok";
+    case BM_ERR_ARG:
+        return "invalid argument";
+    case BM_ERR_SYSCTL:
+        return "sysctl read failed";
+    case BM_ERR_IOKIT:
+        return "I/O registry read failed";
+    case BM_ERR_METAL:
+        return "no Metal device";
+    case BM_ERR_WRITE:
+        return "write failed";
+    case BM_ERR_UNSUPPORTED:
+        return "unsupported machine layout";
+    }
+    return "unknown status";
+}
