@@ -1,0 +1,109 @@
+// SPDX-License-Identifier: Apache-2.0
+#include <errno.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include <baremetal/baremetal.h>
+
+struct bm_command {
+    const char *name;
+    const char *summary;
+    int (*run)(int argc, char **argv);
+};
+
+static int cmd_info(int argc, char **argv);
+
+static const char info_summary[] =
+    "print this machine's device information as JSON";
+
+static const struct bm_command commands[] = {
+    {"info", info_summary, cmd_info},
+};
+
+#define COMMAND_COUNT (sizeof commands / sizeof commands[0])
+
+static void usage(FILE *out, const char *progname)
+{
+    fprintf(out, "usage: %s <command> [options]\n\ncommands:\n", progname);
+    for (size_t i = 0; i < COMMAND_COUNT; i++) {
+        fprintf(out, "  %-8s %s\n", commands[i].name, commands[i].summary);
+    }
+}
+
+static int is_help(const char *arg)
+{
+    return strcmp(arg, "-h") == 0 || strcmp(arg, "--help") == 0;
+}
+
+static void info_usage(FILE *out)
+{
+    fprintf(out, "usage: bm info [-h | --help]\n\n%s\n", info_summary);
+}
+
+static int cmd_info(int argc, char **argv)
+{
+    if (argc > 0) {
+        if (!is_help(argv[0])) {
+            fprintf(stderr, "bm: info: unknown option '%s'\n", argv[0]);
+            info_usage(stderr);
+            return 2;
+        }
+        info_usage(stdout);
+        return EXIT_SUCCESS;
+    }
+
+    bm_device_info info;
+    bm_status status = bm_device_info_read(&info);
+    if (status != BM_OK) {
+        fprintf(stderr, "bm: info: cannot read device information: %s\n",
+                bm_status_str(status));
+        return EXIT_FAILURE;
+    }
+
+    status = bm_device_info_write_json(stdout, &info, 2, 0);
+    if (status == BM_ERR_WRITE) {
+        int error = errno;
+        fprintf(stderr, "bm: write error: %s\n", strerror(error));
+        return EXIT_FAILURE;
+    }
+    if (status != BM_OK) {
+        fprintf(stderr, "bm: info: cannot write device information: %s\n",
+                bm_status_str(status));
+        return EXIT_FAILURE;
+    }
+
+    if (fputs("\n", stdout) < 0 || fflush(stdout) != 0 || ferror(stdout)) {
+        int error = errno;
+        fprintf(stderr, "bm: write error: %s\n", strerror(error));
+        return EXIT_FAILURE;
+    }
+
+    return EXIT_SUCCESS;
+}
+
+int main(int argc, char **argv)
+{
+    const char *progname = argv[0];
+
+    if (argc < 2) {
+        usage(stderr, progname);
+        return 2;
+    }
+
+    const char *name = argv[1];
+    if (is_help(name)) {
+        usage(stdout, progname);
+        return EXIT_SUCCESS;
+    }
+
+    for (size_t i = 0; i < COMMAND_COUNT; i++) {
+        if (strcmp(name, commands[i].name) == 0) {
+            return commands[i].run(argc - 2, argv + 2);
+        }
+    }
+
+    fprintf(stderr, "bm: unknown command '%s'\n", name);
+    usage(stderr, progname);
+    return 2;
+}

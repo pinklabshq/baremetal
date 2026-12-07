@@ -22,7 +22,13 @@ set(BAREMETAL_WARNINGS -Wall -Wextra -Werror)
 # One line per library source file.
 set(BAREMETAL_SOURCES
   src/device.m
+  src/device_json.c
   src/status.c
+)
+
+# One line per tool source file. Each subcommand adds its own cmd_<name>.c.
+set(BM_SOURCES
+  tools/bm/main.c
 )
 
 add_library(baremetal SHARED ${BAREMETAL_SOURCES})
@@ -36,3 +42,7 @@ target_link_libraries(baremetal PRIVATE
   "-framework Foundation"
   "-framework Metal"
   "-framework IOKit")
+
+add_executable(bm ${BM_SOURCES})
+target_compile_options(bm PRIVATE ${BAREMETAL_WARNINGS})
+target_link_libraries(bm PRIVATE baremetal)

@@ -3,6 +3,7 @@
 #define BAREMETAL_DEVICE_H
 
 #include <stddef.h>
+#include <stdio.h>
 
 #include <baremetal/status.h>
 
@@ -38,6 +39,18 @@ typedef struct bm_device_info {
 // Fills out from sysctl, the AGXAccelerator registry entry and the default
 // Metal device. Returns BM_OK, or the status of the first source that failed.
 bm_status bm_device_info_read(bm_device_info *out);
+
+// Writes info to out as one JSON object. The opening brace goes at the current
+// position, a key at each level is indented by indent spaces past depth, and
+// the closing brace sits at depth * indent spaces with no newline after it, so
+// a caller can put the object inside a larger document.
+//
+// Returns BM_OK, BM_ERR_ARG for a null argument or a negative indent or depth,
+// or BM_ERR_WRITE when a write to out fails. A buffered stream reports a failed
+// write only at its next flush, so the caller checks fflush and fclose for
+// errors as well as this result.
+bm_status bm_device_info_write_json(FILE *out, const bm_device_info *info,
+                                    int indent, int depth);
 
 #ifdef __cplusplus
 }
