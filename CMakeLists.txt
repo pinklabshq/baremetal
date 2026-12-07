@@ -7,6 +7,8 @@ endif()
 
 project(baremetal VERSION 0.1.0 LANGUAGES C OBJC)
 
+include(GNUInstallDirs)
+
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
 set(CMAKE_C_EXTENSIONS OFF)
@@ -32,6 +34,9 @@ set(BM_SOURCES
 )
 
 add_library(baremetal SHARED ${BAREMETAL_SOURCES})
+set_target_properties(baremetal PROPERTIES
+  VERSION 0.1.0
+  SOVERSION 0)
 target_include_directories(baremetal PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
   $<INSTALL_INTERFACE:include>)
@@ -46,5 +51,31 @@ target_link_libraries(baremetal PRIVATE
 add_executable(bm ${BM_SOURCES})
 target_compile_options(bm PRIVATE ${BAREMETAL_WARNINGS})
 target_link_libraries(bm PRIVATE baremetal)
+set_target_properties(bm PROPERTIES
+  INSTALL_RPATH "@loader_path/../${CMAKE_INSTALL_LIBDIR}")
 
 add_subdirectory(tests)
+
+include(CMakePackageConfigHelpers)
+
+install(TARGETS baremetal bm
+  EXPORT baremetalTargets
+  RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
+  LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
+  ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR})
+install(DIRECTORY include/baremetal DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+install(EXPORT baremetalTargets
+  NAMESPACE baremetal::
+  DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/baremetal)
+
+configure_package_config_file(cmake/baremetalConfig.cmake.in
+  ${CMAKE_CURRENT_BINARY_DIR}/baremetalConfig.cmake
+  INSTALL_DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/baremetal)
+write_basic_package_version_file(
+  ${CMAKE_CURRENT_BINARY_DIR}/baremetalConfigVersion.cmake
+  VERSION ${PROJECT_VERSION}
+  COMPATIBILITY SameMajorVersion)
+install(FILES
+  ${CMAKE_CURRENT_BINARY_DIR}/baremetalConfig.cmake
+  ${CMAKE_CURRENT_BINARY_DIR}/baremetalConfigVersion.cmake
+  DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/baremetal)
