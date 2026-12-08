@@ -177,3 +177,9 @@ target_compile_definitions(disasm PRIVATE
   BM_CORPUS_DIR="${CMAKE_SOURCE_DIR}/tests/corpus"
   BM_ISA_DIR="${CMAKE_SOURCE_DIR}/tests/isa"
   BM_DOC_PATH="${CMAKE_SOURCE_DIR}/docs/isa/g16.md")
+
+bm_add_test(test_asm SOURCES test_asm.c)
+target_compile_definitions(test_asm PRIVATE
+  BM_CORPUS_DIR="${CMAKE_SOURCE_DIR}/tests/corpus")
+add_test(NAME asm_roundtrip COMMAND test_asm roundtrip)
+add_test(NAME asm_fuzz COMMAND test_asm fuzz)

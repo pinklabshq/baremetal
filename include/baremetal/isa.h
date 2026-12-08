@@ -194,6 +194,25 @@ bm_status bm_isa_format(const bm_insn *insn, const unsigned char *bytes,
 bm_status bm_isa_disassemble(FILE *out, const unsigned char *body, size_t size,
                              int asm_syntax);
 
+// Where bm_isa_assemble stopped: the 1-based line and what is wrong with it.
+typedef struct bm_isa_asm_error {
+    size_t line;
+    char message[160];
+} bm_isa_asm_error;
+
+// Assembles a listing in the syntax bm_isa_disassemble writes with asm_syntax
+// set (docs/isa/g16.md, "Assembly syntax") into bytes, which the caller frees.
+// Each instruction line is packed through the rows of its mnemonic whose
+// operand kinds, flags and fields it names, with bm_isa_encode; without a .l
+// suffix the shortest such row whose fields hold the values wins, with it the
+// longest. A value bm_isa_value_confirmed does not cover assembles only when
+// it ends with '?'. size receives the byte count and instructions the number of
+// instruction and .raw lines. BM_ERR_FORMAT with error set when a line does not
+// assemble.
+bm_status bm_isa_assemble(const char *text, size_t length,
+                          unsigned char **bytes, size_t *size,
+                          size_t *instructions, bm_isa_asm_error *error);
+
 // Writes one line per row: mnemonic, length, mask, bits and confirm.
 bm_status bm_isa_write_rows(FILE *out);
 
