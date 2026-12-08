@@ -40,6 +40,7 @@ set(BAREMETAL_SOURCES
   src/archive_compile.m
   src/results_json.c
   src/samples.c
+  src/corpus.m
 )
 
 # One line per tool source file. Each subcommand adds its own cmd_<name>.c.
