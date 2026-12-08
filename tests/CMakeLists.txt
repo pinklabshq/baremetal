@@ -26,3 +26,5 @@ target_compile_definitions(test_archive PRIVATE
 # one, and the writer over a temporary file, so it needs no hardware and is not
 # labelled.
 add_test(NAME archive_bad COMMAND test_archive sweep)
+
+bm_add_test(test_summary SOURCES test_summary.c)

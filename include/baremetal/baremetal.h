@@ -5,5 +5,6 @@
 #include <baremetal/status.h>
 #include <baremetal/device.h>
 #include <baremetal/archive.h>
+#include <baremetal/results.h>
 
 #endif

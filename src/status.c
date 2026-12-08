@@ -24,6 +24,10 @@ const char *bm_status_str(bm_status status)
         return "offset or size outside its container";
     case BM_ERR_READ:
         return "read failed";
+    case BM_ERR_EMPTY:
+        return "no samples";
+    case BM_ERR_MEMORY:
+        return "out of memory";
     }
     return "unknown status";
 }

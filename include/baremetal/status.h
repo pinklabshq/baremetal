@@ -19,6 +19,8 @@ typedef enum bm_status {
     BM_ERR_FORMAT = -7,
     BM_ERR_RANGE = -8,
     BM_ERR_READ = -9,
+    BM_ERR_EMPTY = -10,
+    BM_ERR_MEMORY = -12,
 } bm_status;
 
 // A short description of status for a message on stderr.
