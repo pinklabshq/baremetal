@@ -156,3 +156,5 @@ set_tests_properties(isa_held_out isa_walk PROPERTIES LABELS hw)
 set_tests_properties(isa_walk PROPERTIES TIMEOUT 120)
 add_test(NAME isa_lengths COMMAND isa_length lengths)
 set_tests_properties(isa_lengths PROPERTIES LABELS hw TIMEOUT 300)
+
+add_test(NAME isa_doc COMMAND isa_length doc)
