@@ -23,6 +23,9 @@ extern const char cmd_gpu_summary[];
 extern int cmd_timer(int argc, char **argv);
 extern const char cmd_timer_summary[];
 
+extern int cmd_clocks(int argc, char **argv);
+extern const char cmd_clocks_summary[];
+
 static const char info_summary[] =
     "print this machine's device information as JSON";
 
@@ -31,6 +34,7 @@ static const struct bm_command commands[] = {
     {"archive", cmd_archive_summary, cmd_archive},
     {"gpu", cmd_gpu_summary, cmd_gpu},
     {"timer", cmd_timer_summary, cmd_timer},
+    {"clocks", cmd_clocks_summary, cmd_clocks},
 };
 
 #define COMMAND_COUNT (sizeof commands / sizeof commands[0])

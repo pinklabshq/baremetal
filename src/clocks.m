@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #import <Foundation/Foundation.h>
 #import <IOKit/IOKitLib.h>
+#import <Metal/Metal.h>
 
 #include <dispatch/dispatch.h>
 #include <dlfcn.h>
@@ -780,4 +781,141 @@ bm_status bm_clocks_attach(bm_result *result,
         free(copy);
     }
     return status;
+}
+
+// Each thread runs a dependent chain of fused multiply-adds, which no compiler
+// can shorten, and stores the result so the work cannot be dropped. 2^20
+// threads of 4096 steps keep the whole GPU busy for about 6 ms per command
+// buffer at its top P-state.
+static NSString *const load_source =
+    @"#include <metal_stdlib>\n"
+     "kernel void bm_clocks_load(device float *out [[buffer(0)]],\n"
+     "                           uint id [[thread_position_in_grid]])\n"
+     "{\n"
+     "    float a = float(id) * 1e-6f;\n"
+     "    float b = 1.0001f;\n"
+     "    for (uint i = 0; i < 4096; i++) {\n"
+     "        a = metal::fma(a, b, 1e-7f);\n"
+     "        b = metal::fma(b, 0.9999f, 1e-7f);\n"
+     "    }\n"
+     "    out[id] = a + b;\n"
+     "}\n";
+
+static void set_message(char *message, size_t size, NSString *text)
+{
+    if (message != NULL && size > 0) {
+        snprintf(message, size, "%s", text.UTF8String);
+    }
+}
+
+#define LOAD_THREADS (1u << 20)
+
+struct bm_gpu_load {
+    void *queue;
+    void *pipeline;
+    void *buffer;
+};
+
+bm_status bm_gpu_load_create(bm_gpu_load **out, char *message,
+                             size_t message_size)
+{
+    set_message(message, message_size, @"");
+    if (out == NULL) {
+        return BM_ERR_ARG;
+    }
+    *out = NULL;
+    @autoreleasepool {
+        id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+        if (device == nil) {
+            set_message(message, message_size, @"no Metal device");
+            return BM_ERR_METAL;
+        }
+        NSError *error = nil;
+        id<MTLLibrary> library = [device newLibraryWithSource:load_source
+                                                      options:nil
+                                                        error:&error];
+        id<MTLFunction> function =
+            [library newFunctionWithName:@"bm_clocks_load"];
+        id<MTLComputePipelineState> pipeline =
+            function == nil
+                ? nil
+                : [device newComputePipelineStateWithFunction:function
+                                                        error:&error];
+        if (pipeline == nil) {
+            set_message(message, message_size,
+                        error.localizedDescription ?: @"no pipeline");
+            return BM_ERR_METAL;
+        }
+        id<MTLBuffer> buffer =
+            [device newBufferWithLength:LOAD_THREADS * sizeof(float)
+                                options:MTLResourceStorageModePrivate];
+        id<MTLCommandQueue> queue = [device newCommandQueue];
+        if (buffer == nil || queue == nil) {
+            set_message(message, message_size, @"no buffer or queue");
+            return BM_ERR_METAL;
+        }
+
+        bm_gpu_load *load = malloc(sizeof *load);
+        if (load == NULL) {
+            return BM_ERR_MEMORY;
+        }
+        load->queue = (void *)CFBridgingRetain(queue);
+        load->pipeline = (void *)CFBridgingRetain(pipeline);
+        load->buffer = (void *)CFBridgingRetain(buffer);
+        *out = load;
+        return BM_OK;
+    }
+}
+
+static bm_status wait_for(id<MTLCommandBuffer> commands)
+{
+    [commands waitUntilCompleted];
+    return commands.status == MTLCommandBufferStatusError ? BM_ERR_GPU : BM_OK;
+}
+
+bm_status bm_gpu_load_run(bm_gpu_load *load, uint64_t duration_ns)
+{
+    if (load == NULL) {
+        return BM_ERR_ARG;
+    }
+    @autoreleasepool {
+        id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)load->queue;
+        id<MTLComputePipelineState> pipeline =
+            (__bridge id<MTLComputePipelineState>)load->pipeline;
+        id<MTLBuffer> buffer = (__bridge id<MTLBuffer>)load->buffer;
+
+        uint64_t end = bm_cpu_now_ns() + duration_ns;
+        id<MTLCommandBuffer> previous = nil;
+        bm_status status = BM_OK;
+        while (status == BM_OK && bm_cpu_now_ns() < end) {
+            id<MTLCommandBuffer> commands = [queue commandBuffer];
+            id<MTLComputeCommandEncoder> encoder =
+                [commands computeCommandEncoder];
+            [encoder setComputePipelineState:pipeline];
+            [encoder setBuffer:buffer offset:0 atIndex:0];
+            [encoder dispatchThreads:MTLSizeMake(LOAD_THREADS, 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            [encoder endEncoding];
+            [commands commit];
+            if (previous != nil) {
+                status = wait_for(previous);
+            }
+            previous = commands;
+        }
+        if (previous != nil && wait_for(previous) != BM_OK) {
+            status = BM_ERR_GPU;
+        }
+        return status;
+    }
+}
+
+void bm_gpu_load_free(bm_gpu_load *load)
+{
+    if (load == NULL) {
+        return;
+    }
+    CFRelease(load->queue);
+    CFRelease(load->pipeline);
+    CFRelease(load->buffer);
+    free(load);
 }

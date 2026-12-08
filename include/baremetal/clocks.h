@@ -185,6 +185,27 @@ bm_status bm_clocks_write_json(FILE *out, const bm_clock_snapshot *snapshot,
 bm_status bm_clocks_attach(bm_result *result,
                            const bm_clock_snapshot *snapshot);
 
+// A kernel that keeps the whole GPU busy, compiled at runtime, so a snapshot
+// can be compared idle and under load.
+typedef struct bm_gpu_load bm_gpu_load;
+
+// Compiles the kernel and builds its pipeline, which takes longer the first
+// time a machine sees it, so a caller does this before the interval it
+// measures. message, when not null, receives the reason a Metal call failed.
+// Returns BM_OK, BM_ERR_ARG for a null out, BM_ERR_METAL when no device,
+// kernel, pipeline or buffer can be made, or BM_ERR_MEMORY.
+bm_status bm_gpu_load_create(bm_gpu_load **out, char *message,
+                             size_t message_size);
+
+// Keeps the GPU busy for duration_ns with two command buffers in flight. Each
+// runs a few milliseconds, so the load ends at most one command buffer past
+// duration_ns. Returns BM_OK, BM_ERR_ARG for a null load, or BM_ERR_GPU when a
+// command buffer fails.
+bm_status bm_gpu_load_run(bm_gpu_load *load, uint64_t duration_ns);
+
+// Releases load. Accepts a null load.
+void bm_gpu_load_free(bm_gpu_load *load);
+
 // What powermetrics' cpu_power sampler reported for one sample.
 typedef struct bm_cpu_power {
     uint64_t elapsed_ns;
