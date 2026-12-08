@@ -48,6 +48,7 @@ set(BAREMETAL_SOURCES
   src/archive_run.m
   src/clocks.m
   src/powermetrics.c
+  src/gpu_dispatch.m
 )
 
 # One line per tool source file. Each subcommand adds its own cmd_<name>.c.
