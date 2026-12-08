@@ -17,12 +17,16 @@ static int cmd_info(int argc, char **argv);
 extern int cmd_archive(int argc, char **argv);
 extern const char cmd_archive_summary[];
 
+extern int cmd_gpu(int argc, char **argv);
+extern const char cmd_gpu_summary[];
+
 static const char info_summary[] =
     "print this machine's device information as JSON";
 
 static const struct bm_command commands[] = {
     {"info", info_summary, cmd_info},
     {"archive", cmd_archive_summary, cmd_archive},
+    {"gpu", cmd_gpu_summary, cmd_gpu},
 };
 
 #define COMMAND_COUNT (sizeof commands / sizeof commands[0])

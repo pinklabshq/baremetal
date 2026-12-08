@@ -47,6 +47,7 @@ set(BAREMETAL_SOURCES
 set(BM_SOURCES
   tools/bm/main.c
   tools/bm/cmd_archive.c
+  tools/bm/cmd_gpu.c
 )
 
 add_library(baremetal SHARED ${BAREMETAL_SOURCES})
