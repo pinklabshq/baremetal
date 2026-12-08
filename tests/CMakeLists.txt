@@ -158,3 +158,9 @@ add_test(NAME isa_lengths COMMAND isa_length lengths)
 set_tests_properties(isa_lengths PROPERTIES LABELS hw TIMEOUT 300)
 
 add_test(NAME isa_doc COMMAND isa_length doc)
+
+# The byte counts, the GB/s conversion, the closed form and the cluster summary
+# need no hardware; one run of every operation at 8 MiB does.
+bm_add_test(test_bandwidth SOURCES test_bandwidth.c)
+add_test(NAME bandwidth_hw COMMAND test_bandwidth hw)
+set_tests_properties(bandwidth_hw PROPERTIES LABELS hw)
