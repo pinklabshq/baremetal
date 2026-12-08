@@ -108,8 +108,10 @@ foreach(target_mode test_archive_rebuild:fixture archive_identity_kernels:kernel
   add_dependencies(${target} bm)
 endforeach()
 
-# The mean and the writer run on fixed inputs; the snapshot reads
+# The parser, the mean and the writer run on fixed inputs; the snapshot reads
 # this machine's IOReport counters, so it carries the hardware label.
 bm_add_test(test_clocks SOURCES test_clocks.c)
+target_compile_definitions(test_clocks PRIVATE
+  BM_FIXTURE_PATH="${CMAKE_SOURCE_DIR}/tests/fixtures/powermetrics-cpu.plist")
 add_test(NAME clocks_hw COMMAND test_clocks hw)
 set_tests_properties(clocks_hw PROPERTIES LABELS hw)

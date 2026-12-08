@@ -25,6 +25,7 @@ typedef enum bm_status {
     BM_ERR_MISMATCH = -13,
     BM_ERR_CLOCK = -14,
     BM_ERR_GPU = -15,
+    BM_ERR_PRIVILEGE = -16,
 } bm_status;
 
 // A short description of status for a message on stderr.

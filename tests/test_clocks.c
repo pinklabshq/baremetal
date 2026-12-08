@@ -31,6 +31,61 @@ static size_t read_file(const char *path, char *buffer, size_t size)
     return length;
 }
 
+static char fixture[16384];
+
+// The fixture holds what powermetrics' cpu_power sampler writes for one
+// sample, so the numbers below are the ones in it.
+static void check_parse(void)
+{
+    size_t length = read_file(BM_FIXTURE_PATH, fixture, sizeof fixture - 8);
+    CHECK(length > 0);
+
+    // powermetrics ends each sample with a NUL, and anything after it belongs
+    // to the next sample.
+    memcpy(fixture + length, "\0<junk", 6);
+
+    bm_cpu_power power;
+    CHECK(bm_powermetrics_parse(fixture, length + 6, &power) == BM_OK);
+    CHECK(power.elapsed_ns == 1004208333);
+    CHECK(power.cpu_energy_mj == 1239);
+    CHECK(power.cluster_count == 3);
+    CHECK(strcmp(power.clusters[0].name, "E-Cluster") == 0);
+    CHECK(fabs(power.clusters[0].mhz - 1028.57) < 1e-9);
+    CHECK(strcmp(power.clusters[1].name, "P0-Cluster") == 0);
+    CHECK(fabs(power.clusters[1].mhz - 398.0) < 1e-9);
+    CHECK(strcmp(power.clusters[2].name, "P1-Cluster") == 0);
+    CHECK(fabs(power.clusters[2].mhz - 2156.4) < 1e-9);
+
+    bm_clock_snapshot snapshot;
+    memset(&snapshot, 0, sizeof snapshot);
+    snprintf(snapshot.cpu_energy_reason, sizeof snapshot.cpu_energy_reason,
+             "%s", BM_CLOCKS_CPU_ENERGY_REASON);
+    bm_clocks_set_cpu_power(&snapshot, &power);
+    CHECK(snapshot.has_cpu_energy);
+    CHECK(snapshot.cpu_energy_nj == 1239000000u);
+    CHECK(snapshot.cpu_energy_reason[0] == '\0');
+    CHECK(snapshot.cpu_mhz_count == 3);
+}
+
+static void check_parse_rejects(void)
+{
+    bm_cpu_power power;
+    CHECK(bm_powermetrics_parse(NULL, 4, &power) == BM_ERR_ARG);
+    CHECK(bm_powermetrics_parse("x", 1, NULL) == BM_ERR_ARG);
+    CHECK(bm_powermetrics_parse("", 0, &power) == BM_ERR_FORMAT);
+    CHECK(bm_powermetrics_parse("not a plist", 11, &power) == BM_ERR_FORMAT);
+
+    // A sample without cpu_energy has nothing to report, so it is refused
+    // rather than read as 0.
+    size_t length = read_file(BM_FIXTURE_PATH, fixture, sizeof fixture);
+    char *key = strstr(fixture, "<key>cpu_energy</key>");
+    CHECK(key != NULL);
+    if (key != NULL) {
+        memcpy(key, "<key>cpu_enerqy</key>", 21);
+        CHECK(bm_powermetrics_parse(fixture, length, &power) == BM_ERR_FORMAT);
+    }
+}
+
 static void check_mean(void)
 {
     // Half the time off, a quarter each at 400 and 1200 MHz: 400 MHz over the
@@ -164,6 +219,18 @@ static void check_writer(void)
     CHECK(strstr(written, "\"cpu_energy_reason\": \"needs --sudo-power\"\n}") !=
           NULL);
 
+    bm_cpu_power power = {1000, 7, 1, {{"E-Cluster", 1500.5}}};
+    bm_clocks_set_cpu_power(&snapshot, &power);
+    out = fopen(path, "w");
+    CHECK(bm_clocks_write_json(out, &snapshot, 2, 0) == BM_OK);
+    fclose(out);
+    CHECK(read_file(path, written, sizeof written) > 0);
+    CHECK(parses_as_json(path));
+    CHECK(strstr(written, "\"cpu_mhz\": [{\"cluster\": \"E-Cluster\", "
+                          "\"mhz\": 1500.5}],\n") != NULL);
+    CHECK(strstr(written, "\"cpu_energy_nj\": 7000000,\n") != NULL);
+    CHECK(strstr(written, "\"cpu_energy_reason\": null\n") != NULL);
+
     CHECK(bm_clocks_write_json(NULL, &snapshot, 2, 0) == BM_ERR_ARG);
     CHECK(bm_clocks_write_json(stdout, NULL, 2, 0) == BM_ERR_ARG);
     unlink(path);
@@ -238,6 +305,8 @@ int main(int argc, char **argv)
     if (argc > 1 && strcmp(argv[1], "hw") == 0) {
         check_snapshot();
     } else {
+        check_parse();
+        check_parse_rejects();
         check_mean();
         check_energy();
         check_freq_table();

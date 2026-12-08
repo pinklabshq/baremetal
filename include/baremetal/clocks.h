@@ -34,7 +34,7 @@ extern "C" {
 //
 // The CPU energy channels in the same "Energy Model" group, such as
 // "CPU Energy", read 0 here even while the cores run, so CPU energy comes
-// only from powermetrics, which needs root.
+// only from powermetrics, which needs root: see bm_power_start.
 
 // Most states one residency table holds.
 #define BM_CLOCKS_MAX_STATES 32
@@ -184,6 +184,57 @@ bm_status bm_clocks_write_json(FILE *out, const bm_clock_snapshot *snapshot,
 // BM_ERR_MEMORY, which leaves the result unchanged.
 bm_status bm_clocks_attach(bm_result *result,
                            const bm_clock_snapshot *snapshot);
+
+// What powermetrics' cpu_power sampler reported for one sample.
+typedef struct bm_cpu_power {
+    uint64_t elapsed_ns;
+    uint64_t cpu_energy_mj;
+    size_t cluster_count;
+    bm_cpu_cluster_mhz clusters[BM_CLOCKS_MAX_CLUSTERS];
+} bm_cpu_power;
+
+// Parses the first property list in bytes, as `powermetrics -f plist` writes
+// it, with a NUL after each sample: elapsed_ns, processor.cpu_energy in mJ,
+// and each processor.clusters entry's name and freq_hz. Returns BM_OK,
+// BM_ERR_ARG for a null argument, or BM_ERR_FORMAT when the bytes are not a
+// property list or lack one of those keys.
+bm_status bm_powermetrics_parse(const void *bytes, size_t length,
+                                bm_cpu_power *out);
+
+// Copies power's CPU energy, in nJ, and cluster frequencies into snapshot and
+// clears its reason.
+void bm_clocks_set_cpu_power(bm_clock_snapshot *snapshot,
+                             const bm_cpu_power *power);
+
+// A running `sudo -n powermetrics` process.
+typedef struct bm_power_run {
+    int pid;
+    int out_fd;
+    int err_fd;
+} bm_power_run;
+
+// Starts `/usr/bin/sudo -n /usr/bin/powermetrics --samplers cpu_power -f plist
+// -i <interval_ms> -n 1` with standard input on /dev/null, and waits until
+// powermetrics runs. sudo -n never prompts: without a cached credential or a
+// rule that lets this user run powermetrics without a password, it exits at
+// once with an error, which this reports before returning, so a caller learns
+// of a refusal before the interval rather than after it. message, when not
+// null, receives the reason a start failed. Returns BM_OK; BM_ERR_ARG for a null
+// run or an interval of 0; BM_ERR_UNSUPPORTED when sudo cannot be started;
+// BM_ERR_PRIVILEGE when sudo refused, or neither ran powermetrics nor exited
+// within 3 s; or what bm_power_finish returns for a run that failed at once.
+// On an error run holds no process.
+bm_status bm_power_start(uint32_t interval_ms, bm_power_run *run,
+                         char *message, size_t message_size);
+
+// Waits for run to end, parses what it wrote, and fills power. message, when
+// not null, receives what sudo or powermetrics wrote on standard error when the
+// run failed. Returns BM_OK; BM_ERR_ARG for a null argument;
+// BM_ERR_PRIVILEGE when sudo refused, which its message names; BM_ERR_READ when
+// powermetrics failed for another reason; or what bm_powermetrics_parse
+// returns.
+bm_status bm_power_finish(bm_power_run *run, bm_cpu_power *power,
+                          char *message, size_t message_size);
 
 #ifdef __cplusplus
 }

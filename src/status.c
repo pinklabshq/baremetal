@@ -36,6 +36,8 @@ const char *bm_status_str(bm_status status)
         return "the clock does not advance";
     case BM_ERR_GPU:
         return "GPU command buffer failed";
+    case BM_ERR_PRIVILEGE:
+        return "needs privileges the process does not have";
     }
     return "unknown status";
 }
