@@ -34,6 +34,8 @@ const char *bm_status_str(bm_status status)
         return "output matches no expected value";
     case BM_ERR_CLOCK:
         return "the clock does not advance";
+    case BM_ERR_GPU:
+        return "GPU command buffer failed";
     }
     return "unknown status";
 }

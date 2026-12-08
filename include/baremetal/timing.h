@@ -141,6 +141,20 @@ bm_status bm_clock_measure(bm_clock clock, uint32_t reads, bm_samples *deltas,
 // Costs 200,000 reads, which is a few milliseconds, and needs no GPU.
 bm_status bm_timer_measure(bm_timer_test *out, bm_samples *deltas);
 
+// Adds the GPU half to out: compiles an empty kernel at runtime, commits and
+// waits on BM_TIMER_GPU_DISPATCHES dispatches of it one at a time, and keeps the
+// smallest nonzero duration along with the count it came from. That smallest
+// duration follows the GPU's power state, so two runs minutes apart can differ
+// by a factor of four or more.
+//
+// message, when not null, receives the reason a Metal call failed. Needs the GPU
+// and takes about a tenth of a second. Returns BM_OK, BM_ERR_ARG for a null out,
+// BM_ERR_METAL when Metal refuses the kernel or the pipeline, or BM_ERR_GPU when
+// a command buffer fails or no dispatch reported a duration above 0, because
+// then nothing about the GPU's resolution is known.
+bm_status bm_timer_measure_gpu(bm_timer_test *out, char *message,
+                               size_t message_size);
+
 // Writes test as JSON: the counter frequency, one entry per clock, and the GPU
 // entry, or null when the GPU half was not measured.
 //
@@ -160,6 +174,36 @@ bm_status bm_timer_write_json(FILE *out, const bm_timer_test *test, int indent,
 // BM_ERR_MEMORY when the copy cannot be allocated, in which case the result is
 // unchanged.
 bm_status bm_timer_attach(bm_result *result, const bm_timer_test *test);
+
+// The times of one command buffer, in nanoseconds. The four absolute times are
+// on the mach_absolute_time clock, as bm_cpu_now_ns reads it, and come in the
+// order commit_ns <= gpu_start_ns <= gpu_end_ns <= completed_ns, so a caller can
+// split the wall time into submission, GPU work and delivery.
+typedef struct bm_gpu_timing {
+    uint64_t gpu_ns;       // gpu_end_ns minus gpu_start_ns
+    uint64_t wall_ns;      // completed_ns minus commit_ns
+    uint64_t commit_ns;    // the CPU clock just before commit
+    uint64_t gpu_start_ns; // GPUStartTime
+    uint64_t gpu_end_ns;   // GPUEndTime
+    uint64_t completed_ns; // the CPU clock once waitUntilCompleted returned
+} bm_gpu_timing;
+
+#ifdef __OBJC__
+#import <Metal/Metal.h>
+typedef id<MTLCommandBuffer> bm_gpu_buffer;
+#else
+// An id<MTLCommandBuffer>. Only Objective-C can make one and fill its encoder,
+// so C callers name the pointer rather than build a command buffer.
+typedef void *bm_gpu_buffer;
+#endif
+
+// Commits buffer, waits for it to finish, and fills out with the times above.
+// The GPU duration is bounded by the wall time: the GPU cannot finish work
+// before the CPU has waited long enough to see it.
+//
+// Returns BM_OK, BM_ERR_ARG for a null argument, or BM_ERR_GPU when the command
+// buffer finished with an error, which leaves out holding what it measured.
+bm_status bm_gpu_time(bm_gpu_buffer buffer, bm_gpu_timing *out);
 
 #ifdef __cplusplus
 }
