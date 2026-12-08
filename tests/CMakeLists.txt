@@ -144,3 +144,15 @@ target_compile_definitions(isa_length PRIVATE
   BM_DOC_PATH="${CMAKE_SOURCE_DIR}/docs/isa/g16.md")
 add_dependencies(isa_length bm)
 add_test(NAME isa_consistency COMMAND isa_length consistency)
+
+target_compile_definitions(isa_length PRIVATE
+  BM_PROBE_PATH="${CMAKE_SOURCE_DIR}/tests/kernels/probe_two_stores.metal")
+add_test(NAME isa_coverage COMMAND isa_length coverage)
+# The held-out kernels are compiled on the device, and the walks run patched
+# kernels on it, one of them until the watchdog kills it.
+add_test(NAME isa_held_out COMMAND isa_length held-out)
+add_test(NAME isa_walk COMMAND isa_length walk)
+set_tests_properties(isa_held_out isa_walk PROPERTIES LABELS hw)
+set_tests_properties(isa_walk PROPERTIES TIMEOUT 120)
+add_test(NAME isa_lengths COMMAND isa_length lengths)
+set_tests_properties(isa_lengths PROPERTIES LABELS hw TIMEOUT 300)
