@@ -21,6 +21,9 @@ with a fitted cost per dispatch; and one command buffer per dispatch.
 `bm mem bandwidth` measures memory bandwidth on the CPU and the GPU with
 STREAM's copy, scale, add and triad, across array sizes and thread counts, and
 checks every run against STREAM's closed-form values.
+`bm gpu cache` times one GPU thread's dependent loads at working sets from
+1 KiB to 1 GiB and splits the curve into L1, L2, system cache and DRAM
+latencies.
 
 Two rules hold everywhere in this repository: every number ships with its raw
 samples, and every decoded instruction is confirmed on hardware.
@@ -52,9 +55,14 @@ every truncation of one, write an image through a
 temporary file, search synthetic buffers for the constant `bm gpu patch-test`
 replaces, replace it only where it appears once, decide the verdict from
 synthetic outputs, check the report it writes, check the dispatch fit, its
-drift rule and the dispatch options it refuses, and check the STREAM byte
+drift rule and the dispatch options it refuses, check the STREAM byte
 counts, the GB/s conversion, the closed-form values, the cluster summary and
-the bandwidth options it refuses. One of them reads the built
+the bandwidth options it refuses, check that every chase chain is one cycle
+through all its slots, that the chase's walk lengths never leave the long walk
+lapping a chain the short one does not cover and never end a walk on its start,
+the chase's two-point slope and its level rule on synthetic latencies, and that
+the chase kernel the library embeds is `tests/kernels/chase.metal`. One of
+them reads the built
 library with `otool` to check that every counter read sits behind an `isb`, and
 skips when `otool` is missing.
 `-DBM_SANITIZE=address` builds every target with AddressSanitizer, which is how
@@ -121,7 +129,8 @@ CPU cluster's time in each of its states. CPU energy is `null` with the reason
 `needs --sudo-power`, because the CPU energy counters a normal user can read
 stay at 0 on the M4 Pro. Every results document a `bm` command writes carries
 the object on every result: `bm timer --json-out`, `bm gpu patch-test
---json-out`, `bm gpu dispatch --json-out` and `bm clocks --json-out`.
+--json-out`, `bm gpu dispatch --json-out`, `bm gpu cache --json-out` and
+`bm clocks --json-out`.
 `bm info --json-out` writes no results.
 Integers are written exactly, including values past 2^53 that a double cannot
 count one by one.
@@ -542,6 +551,89 @@ third of the median to nearly twice it. Below the caches' size a triad runs
 past the ceiling, 974 GB/s on the CPU and 507 GB/s on the GPU at 2 MiB, so
 `bm mem bandwidth` holds only arrays of 256 MiB and above to it.
 
+`bm gpu cache` maps the GPU's cache levels with one thread that follows a
+chain of indices, `i = chain[i]`, so each load waits for the one before it. A
+chain of a given size has one slot per 128 bytes, and each slot's first word
+holds the index of the next, so every step touches a new cache line. The
+default chain is one cycle through every slot in a random order, built with
+Sattolo's algorithm from `--seed` (1); `--pattern sequential` links each slot
+to the next instead, which a prefetcher can follow. Sizes run from 1 KiB to
+1 GiB at four per octave (`--min-size`, `--max-size`, with a `KiB`, `MiB` or
+`GiB` suffix), and a `--max-size` past the GPU's recommended working set is
+refused with exit code `2` before anything runs.
+
+Each sample walks 65,536 steps and then 262,139 (`--steps`), each in a command
+buffer of its own, and records both GPU times on the `mach_absolute_time`
+clock. The per-load latency is the difference of the two medians over the
+difference of the steps, so the cost of a dispatch, the same in both, cancels;
+the intercept is `fixed_ns`. Each command buffer starts with the GPU's caches
+cold and pays a miss the first time it reaches each line, which cancels only
+when both walks pay it for the same lines. So a size with more slots than the
+short walk has steps doubles both until it has, while the long walk stays
+within 2^20 steps. Past 32 MiB the cap stops that first, and the lengths are
+those given, halved together until the long walk is shorter than the chain, so
+neither walk reuses a line and both pay the cold cost at every step; a pair
+that halving would leave with no short walk is refused with exit code `2`.
+Every walk starts where the one before it ended, so on a chain with more slots
+than a walk takes steps, each walk loads lines the walk before it did not.
+The host keeps its own copy of the chain in the order a walk visits it and
+reads from it the index each walk of a sample should end on before either
+runs, then compares those with the GPU's once both have finished. So the two
+walks run back to back, neither after a longer idle than the other, and the
+host never loads the GPU's copy while it times. A walk whose end differs, or
+whose command buffer fails, is counted in `errors` and run again, never kept
+as a sample. A walk on a
+chain of one cycle ends on its start only when the cycle's length divides the
+walk's. 262,139 is the largest prime below 2^18, so no chain divides the long
+walk, nor any length it is doubled to, and at every size a long walk that made
+no loads, or a different number of them, ends on an index the host's walk does
+not. The chase runs for 200 ms at the first size before the sweep
+(`--warmup-ms`), then each size takes one untimed sample and 10 timed ones
+(`--samples`). The default sweep takes about 90 s.
+
+Each size is one result, named `gpu.chase.<pattern>.<bytes>`, whose samples
+are the long walk's GPU times and whose `details` hold both walks' times and
+the shortest of each in ticks. Its parameters include `steps`, `latency_ns`,
+`fixed_ns`, `end_index` and `expected_end_index`, `errors`,
+`min_region_ticks` (the shortest walk of either length over the 41.667 ns
+tick), `drift` as `bm gpu dispatch` defines it, and `level`. The levels follow
+the rule `bm cpu cache` uses. A level opens at the first size whose successor
+is within 1.2 times its latency, and its plateau is the median latency of the
+sizes since. The first size whose latency exceeds 1.5 times that plateau is a
+step: the level ends at the size before it, its `step_bytes`, and the sizes
+from the step until the next such settled size are a transition, `level`
+`transition`, that belongs to no level. The first level is `l1`, the last
+`dram`, and those between `l2`, `slc`, then `level4` and on. The command prints
+a line per size with the GPU's mean power and its busiest P-state over that
+size's samples, then the levels, `none` for a name the sweep did not find,
+where `steps` lists each level's `step_bytes` and `fixed_ns` is the smallest
+size's intercept, the closest to the cost of the dispatch alone:
+
+```sh
+$ ./build/bm gpu cache --json-out /tmp/cache.json
+gpu.chase.random.1024 size=1KiB latency_ns=42.78 fixed_ns=3678.7 level=l1 drift=false end_index=192 expected_end_index=192 errors=0 min_region_ticks=67357.0 gpu_w=1.480 gpu_state=P15:86%
+...
+gpu.chase.random.262144 size=256KiB latency_ns=69.37 fixed_ns=444974.2 level=l2 drift=false end_index=30592 expected_end_index=30592 errors=0 min_region_ticks=119317.0 gpu_w=1.485 gpu_state=P15:96%
+...
+gpu.chase.random.1073741824 size=1GiB latency_ns=467.28 fixed_ns=351304.9 level=dram drift=false end_index=147273792 expected_end_index=147273792 errors=0 min_region_ticks=721357.0 gpu_w=1.275 gpu_state=P15:79%
+gpu.chase l1_ns=42.8 l2_ns=93.9 slc_ns=none dram_ns=333.7 steps=215KiB,6.73MiB levels=3 fixed_ns=3678.7
+```
+
+On the M4 Pro the GPU ran its loads at P15, 1578 MHz, drawing 0.8 to 1.9 W,
+and the L1 plateau, 42.8 ns in each of five sweeps, is about 68 GPU cycles; the
+chase saw it hold up to 215 KiB. Past that the latency rises to a plateau of
+93.5 to 94.6 ns that holds to 6.73 MiB. 8 MiB, at 202 to 230 ns, is the
+transition out of it. Past it, a load costs 295 to 320 ns from 9.5 to 32 MiB
+and 331 to 474 ns from 64 MiB to 1 GiB, a rise too gradual for the 1.5 times
+rule, so each sweep reports three levels, a `dram` plateau of 333.7 to
+342.3 ns, and no `slc`. A sequential chain at 1 GiB measured 295 ns against
+447 ns for the random one, so a single thread's loads 128 bytes apart get
+little from a prefetcher. `fixed_ns` at 1 KiB was 3.2 to 3.7 us in five sweeps,
+taken from medians of 2.8 ms. With `--steps 131072,524288` the sizes from
+38 MiB up halve to 65,536 and 262,144 steps, and the medians of three such
+sweeps at 38 to 54 MiB agreed with the default's within 2%.
+`include/baremetal/gpu_cache.h` is the library side.
+
 Run `bm` with no arguments for the command list. The exit code is `0` on
 success and `2` for a bad or unknown command, option or argument, which covers a
 `bm gpu asm` listing line that does not assemble, a
@@ -557,14 +649,16 @@ Metal rejects (`rejected=yes`), every `bm gpu patch-test` run that does not end
 in `edited_code_ran`, a `bm timer` whose clock does not advance or whose GPU
 dispatch fails, a `bm clocks` that cannot read IOReport or whose GPU load
 fails, a `bm gpu dispatch` in which a command buffer failed or the count
-kernel's counter differs from `expected_work_count`, and a `bm mem bandwidth`
+kernel's counter differs from `expected_work_count`, a `bm mem bandwidth`
 in which a run failed its check or a median at 256 MiB or more exceeds
-273 GB/s. `bm clocks --sudo-power`
+273 GB/s, and a `bm gpu cache` whose sizes counted any failed attempt.
+`bm gpu cache` exits `2` as well for a `--max-size` past the GPU's
+recommended working set. `bm clocks --sudo-power`
 exits `3` when sudo refuses to run powermetrics without a password or cannot be
 started. `bm info --help`, `bm archive --help`, `bm timer --help` and
 `bm clocks --help` describe the options each command takes, `bm gpu --help`
-lists the `gpu` subcommands `corpus`, `run-corpus`, `patch-test` and
-`dispatch`, `bm mem --help` lists `bandwidth`, and
+lists the `gpu` subcommands `corpus`, `run-corpus`, `patch-test`,
+`dispatch` and `cache`, `bm mem --help` lists `bandwidth`, and
 `bm gpu <subcommand> --help` and `bm mem <subcommand> --help` describe the
 options of each one. Nothing needs
 elevated privileges except `bm clocks --sudo-power`, which asks through
@@ -601,9 +695,10 @@ The library is a step towards a measurement and machine-code toolkit:
 
 The document format, the code that writes it, and the timers and run policy
 that fill a result with timed runs exist, and every timed run records the GPU
-and CPU clocks and power around it. GPU dispatch latency is the first benchmark
-that uses them, and memory bandwidth on the CPU and the GPU the second; no
-memory latency or compute benchmark exists yet. Reading the M4 GPU's
+and CPU clocks and power around it. GPU dispatch latency, memory bandwidth on
+the CPU and the GPU, and the GPU's load latency at each cache level are the
+benchmarks that use them; no CPU memory latency or compute benchmark exists
+yet. Reading the M4 GPU's
 machine code has started: `bm archive`
 compiles a kernel into a serialized archive, edits bytes inside its
 `__compute` section, writes a `__compute` body of any size into it, and runs

@@ -49,7 +49,8 @@ code.
 - `include/baremetal/` holds the public headers. `baremetal.h` is the umbrella:
   it includes `status.h`, which holds `bm_status`, and one header per subject.
   Every other header includes `status.h` itself and gets one include line in
-  `baremetal.h`, except `dispatch.h`, which a caller includes by name.
+  `baremetal.h`, except `dispatch.h` and `gpu_cache.h`, which a caller
+  includes by name.
 - `src/` holds the library sources, one file per subject. The device facts and
   their JSON go with `device.m` and `device_json.c`. Reading and rebuilding a
   binary archive is pure C in `archive.c`. Compiling Metal source into one is
@@ -61,8 +62,10 @@ code.
   with `patch_test.m`.
   The CPU clocks and the timer self-test go with `timer_cpu.c`, the GPU half
   with `timer_gpu.m`, and the run policy with `run_policy.c`. Timing a GPU
-  dispatch four ways is Objective-C in `gpu_dispatch.m`; it and `timer_gpu.m`
-  are the timing code that needs a GPU. Memory bandwidth is C in
+  dispatch four ways is Objective-C in `gpu_dispatch.m`, and timing one GPU
+  thread's dependent loads at each working-set size is Objective-C in
+  `gpu_chase.m`; those two and `timer_gpu.m` are the timing code that needs a
+  GPU. Memory bandwidth is C in
   `mem_bandwidth.c` for the CPU, with the byte counts, the closed form and the
   result parameters both sides share, and Objective-C in `gpu_bandwidth.m` for
   the GPU. The clock and power snapshot goes with
@@ -76,16 +79,18 @@ code.
   subcommands of its own dispatches them from a table in its `cmd_<name>.c`, as
   `cmd_gpu.c` does. A subcommand there is a static function in that file, like
   `corpus` and `run-corpus`, or a file of its own that the table reaches through
-  a prototype, like `patch-test` in `cmd_gpu_patch.c` and `dispatch` in
-  `cmd_gpu_dispatch.c`. `cmd_mem.c` is a second such group, whose `bandwidth`
-  is a static function in that file. `info` lives in `main.c`.
+  a prototype, like `patch-test` in `cmd_gpu_patch.c`, `dispatch` in
+  `cmd_gpu_dispatch.c` and `cache` in `cmd_gpu_cache.c`. `cmd_mem.c` is a
+  second such group, whose `bandwidth` is a static function in that file.
+  `info` lives in `main.c`.
 - `tests/` holds one program per subject, or two when only part of a subject
   needs the GPU, so the other part runs without the `hw` label, added with
   `bm_add_test(<name> SOURCES <files...> [LABELS <labels...>])` in
   `tests/CMakeLists.txt`. Label a test `hw` when it needs the GPU. One program
   may instead run its GPU half only when given an `hw` argument and be
-  registered twice, as `test_gpu_dispatch` is: once plain, and once with
-  `add_test` as `gpu_dispatch_hw` with the argument and the `hw` label. A
+  registered twice, as `test_gpu_dispatch` and `test_gpu_chase` are: once
+  plain, and once with `add_test` as `gpu_dispatch_hw` or `gpu_chase_hw` with
+  the argument and the `hw` label. A
   program that a runner times but that asserts nothing is a plain executable
   there, not a test. A check that reads the built library instead of running
   it, such as `check_isb.sh`, is a script registered with `add_test`.
@@ -93,7 +98,9 @@ code.
   examples in the README compile at runtime. `dispatch.metal` is the same bytes
   as the source `gpu_dispatch.m` embeds, which `test_gpu_dispatch` checks, and
   `stream.metal` the same bytes as `gpu_bandwidth.m` embeds, which
-  `test_bandwidth` checks, so each pair changes together.
+  `test_bandwidth` checks, and `chase.metal` the same as the source
+  `gpu_chase.m` embeds, which `test_gpu_chase` checks, so each pair changes
+  together.
 - `docs/isa/` holds what this machine showed about the GPU's binary formats,
   one page per format, with every offset and the evidence for it.
 - `schema/` holds one JSON Schema per document version. A format and the code
