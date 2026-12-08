@@ -39,6 +39,11 @@ Warnings are errors: `-Wall -Wextra -Werror` is on for every target. The tests
 land in `build/tests/`, and `ctest --test-dir build -L hw` runs the ones that
 need the GPU.
 
+Add `-DBM_SANITIZE=address` when you touch a parser. A test that reads bytes
+from a file only proves it checks every offset when a sanitizer is watching, so
+`cmake -S . -B build-asan -DBM_SANITIZE=address` is part of the job for that
+code.
+
 ## Layout
 
 - `include/baremetal/` holds the public headers. `baremetal.h` is the umbrella:
@@ -46,7 +51,9 @@ need the GPU.
   Every other header includes `status.h` itself and gets one include line in
   `baremetal.h`.
 - `src/` holds the library sources, one file per subject. The device facts and
-  their JSON go with `device.m` and `device_json.c`.
+  their JSON go with `device.m` and `device_json.c`. Reading a binary archive is
+  pure C in `archive.c`; compiling Metal source into one is Objective-C in
+  `archive_compile.m`, which is the only part that needs a GPU.
 - `tools/bm/` holds the CLI. A new subcommand is one `tools/bm/cmd_<name>.c`, a
   prototype and a line in the command table in `tools/bm/main.c`, and one line
   in the `bm` sources list. `info` lives in `main.c`.
