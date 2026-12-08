@@ -32,3 +32,10 @@ bm_add_test(test_results_json SOURCES test_results_json.c)
 add_test(NAME test_results_json_locale COMMAND test_results_json --locale)
 set_tests_properties(test_results_json_locale PROPERTIES SKIP_RETURN_CODE 77)
 bm_add_test(test_summary SOURCES test_summary.c)
+
+# It fills a document with samples whose answer is known, so the writing can be
+# timed and the numbers compared elsewhere. It asserts nothing itself, so it is
+# not a test.
+add_executable(perf_results perf_results.c)
+target_compile_options(perf_results PRIVATE ${BAREMETAL_WARNINGS})
+target_link_libraries(perf_results PRIVATE baremetal)
