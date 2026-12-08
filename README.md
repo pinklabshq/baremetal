@@ -544,6 +544,7 @@ past the ceiling, 974 GB/s on the CPU and 507 GB/s on the GPU at 2 MiB, so
 
 Run `bm` with no arguments for the command list. The exit code is `0` on
 success and `2` for a bad or unknown command, option or argument, which covers a
+`bm gpu asm` listing line that does not assemble, a
 section or a function that is not there and a patch into a zero-fill section
 that holds no bytes in the file to replace, and a `bm archive replace` body file
 that cannot be read, is empty or is too short for its section, or `--inner` on
@@ -607,8 +608,10 @@ machine code has started: `bm archive`
 compiles a kernel into a serialized archive, edits bytes inside its
 `__compute` section, writes a `__compute` body of any size into it, and runs
 the result against the kernel compiled from source, and `bm gpu patch-test`
-proves that an edited constant runs. Rewriting an instruction, rather than a
-constant the program reads, does not exist yet. `bm info`, `bm archive`,
+proves that an edited constant runs. `bm gpu disasm` lists a body's
+instructions through a table of encodings whose named fields were each
+proved by a patch run on the GPU, and `bm gpu asm` assembles such a listing,
+edited as text, back into bytes (`docs/isa/g16.md`). `bm info`, `bm archive`,
 `bm gpu`, `bm timer`, `bm clocks` and `bm mem` have been run only on the M4 Pro
 this repository was developed against.
 
