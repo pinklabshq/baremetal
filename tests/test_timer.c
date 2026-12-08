@@ -305,9 +305,11 @@ static void check_run_policy(void)
     check_param(&result, "min_duration_ns", "0");
     check_param(&result, "max_samples", "1000");
     check_param(&result, "clock", "cntvct_el0");
-    CHECK(result.attachment_count == 1);
+    CHECK(result.attachment_count == 2);
     CHECK(result.attachments[0].key != NULL &&
           strcmp(result.attachments[0].key, "timer") == 0);
+    CHECK(result.attachments[1].key != NULL &&
+          strcmp(result.attachments[1].key, "clocks") == 0);
     bm_result_free(&result);
 
     // The default policy names the cap at 10,000 and 200 ms of work, so a
@@ -425,9 +427,11 @@ static void check_run_samples(void)
     check_param(&result, "min_duration_ns", "0");
     check_param(&result, "max_samples", "1000");
     CHECK(!has_param(&result, "clock"));
-    CHECK(result.attachment_count == 1);
+    CHECK(result.attachment_count == 2);
     CHECK(result.attachments[0].key != NULL &&
           strcmp(result.attachments[0].key, "timer") == 0);
+    CHECK(result.attachments[1].key != NULL &&
+          strcmp(result.attachments[1].key, "clocks") == 0);
     bm_result_free(&result);
 
     // 1 ms a sample and 10 ms to cover: the tenth sample ends the run, unless

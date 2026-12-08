@@ -234,7 +234,10 @@ bm_run_policy bm_run_policy_default(void);
 
 // Runs work under policy in the calling thread and fills result with the
 // nanoseconds of every timed iteration, their summary, the policy and the clock
-// as parameters, and a timer self-test as the result's "timer" object. Each
+// as parameters, a timer self-test as the result's "timer" object, and the
+// clock and power snapshot bm_clocks_begin and bm_clocks_end take before the
+// warmup and after the last sample as its "clocks" object, which a machine
+// without IOReport's counters leaves out. Each
 // iteration is timed with the system counter, so a sample is quantized to the
 // 41.667 ns step described at bm_clock.
 //
@@ -256,8 +259,8 @@ bm_status bm_run(const char *name, const bm_run_policy *policy,
                  bm_result *result);
 
 // bm_run for a workload that returns its own samples: the same warmup, the same
-// stop rule over the nanoseconds work reports, the same policy parameters and
-// the same timer object. No clock parameter is recorded, because the
+// stop rule over the nanoseconds work reports, the same policy parameters, and
+// the same timer and clocks objects. No clock parameter is recorded, because the
 // workload's own clock took the samples; a caller adds one naming it.
 //
 // Returns what bm_run returns, with BM_ERR_ARG for a null work, or the first

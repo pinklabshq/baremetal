@@ -5,6 +5,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 
+#include <baremetal/clocks.h>
 #include <baremetal/timing.h>
 
 bm_run_policy bm_run_policy_default(void)
@@ -58,6 +59,8 @@ static bm_status run_loop(const char *name, const bm_run_policy *policy,
         return BM_ERR_ARG;
     }
 
+    bm_clocks_mark mark;
+    int marked = 0;
     bm_result filled;
     bm_result_init(&filled);
     bm_status status = bm_result_set_name(&filled, name);
@@ -91,6 +94,11 @@ static bm_status run_loop(const char *name, const bm_run_policy *policy,
         goto fail;
     }
 
+    // The snapshot brackets the warmup and the samples, never one sample, so
+    // its readings land outside every timed region. A machine without the
+    // counters still runs, and its result says so with "clocks": null.
+    marked = bm_clocks_begin(&mark) == BM_OK;
+
     uint64_t ns;
     for (uint32_t i = 0; i < policy->warmup; i++) {
         status = work(ctx, &ns);
@@ -116,6 +124,17 @@ static bm_status run_loop(const char *name, const bm_run_policy *policy,
         count++;
     }
 
+    if (marked) {
+        marked = 0;
+        bm_clock_snapshot snapshot;
+        if (bm_clocks_end(&mark, &snapshot) == BM_OK) {
+            status = bm_clocks_attach(&filled, &snapshot);
+            if (status != BM_OK) {
+                goto fail;
+            }
+        }
+    }
+
     status = bm_summary_compute(&filled.samples, &filled.summary);
     if (status != BM_OK) {
         goto fail;
@@ -125,6 +144,9 @@ static bm_status run_loop(const char *name, const bm_run_policy *policy,
     return BM_OK;
 
 fail:
+    if (marked) {
+        bm_clocks_discard(&mark);
+    }
     bm_result_free(&filled);
     return status;
 }
