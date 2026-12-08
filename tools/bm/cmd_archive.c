@@ -22,17 +22,19 @@
 // The one line the command table in main.c and the usage text below both print,
 // so the two cannot drift.
 const char cmd_archive_summary[] =
-    "build, inspect and patch Metal binary archives";
+    "build, inspect, patch, rebuild and run Metal binary archives";
 
 static void archive_usage(FILE *out)
 {
     fprintf(out,
             "usage: bm archive <subcommand> [options]\n\n"
             "subcommands:\n"
-            "  build  compile Metal source into a serialized archive\n"
-            "  dump   print the slices, sections and notes of an archive as "
+            "  build    compile Metal source into a serialized archive\n"
+            "  dump     print the slices, sections and notes of an archive as "
             "JSON\n"
-            "  patch  replace bytes inside one section of an archive\n\n"
+            "  patch    replace bytes inside one section of an archive\n"
+            "  replace  rewrite one section with a body of any size\n"
+            "  run      run an archive's pipeline against a reference kernel\n\n"
             "%s\n",
             cmd_archive_summary);
 }
@@ -67,6 +69,37 @@ static void patch_usage(FILE *out)
             "takes decimal digits\nor a 0x-prefixed hexadecimal number, with no "
             "leading zero and no sign,\nand --bytes takes an even count of "
             "hexadecimal digits.\n");
+}
+
+static void replace_usage(FILE *out)
+{
+    fprintf(out,
+            "usage: bm archive replace <archive> --section <segment>,<section> "
+            "[--inner <segment>,<section>] --body <file> -o <out>\n\n"
+            "Writes the bytes of <file> in place of the named section of the "
+            "GPU slice,\nwhatever their length, and lays the slice out again: "
+            "every later section,\nnote, symbol table, AIR table entry and "
+            "slice moves to its new offset.\nPrints the old and new size and "
+            "each field that changed.\n\n"
+            "--inner treats the section as the Mach-O object it holds, as "
+            "__TEXT,__compute\ndoes, and replaces that object's section "
+            "instead, such as __TEXT,__text,\nlaying out the object and then "
+            "the slice again.\n");
+}
+
+static void run_usage(FILE *out)
+{
+    fprintf(out,
+            "usage: bm archive run <archive> --ref <kernel.metal> --n <n> "
+            "[--reps <r>]\n\n"
+            "Builds the archive's compute pipeline with "
+            "MTLPipelineOptionFailOnBinaryArchiveMiss,\nso only the archived "
+            "code can run, and runs it over n elements. Runs the\nfunction of "
+            "the same name compiled from <kernel.metal> over the same input\n"
+            "and counts output words that differ. --reps times that many "
+            "dispatches of\nthe archived pipeline with GPUStartTime and "
+            "GPUEndTime. rejected=yes means\nMetal refused the archive. Exits "
+            "0 only when it ran with no mismatch.\n");
 }
 
 static int is_help(const char *arg)
@@ -740,6 +773,341 @@ static int run_patch(int argc, char **argv)
     return EXIT_SUCCESS;
 }
 
+// Reads the whole file at path. Returns 0 and leaves errno set on failure.
+static int read_file(const char *path, unsigned char **bytes, size_t *size)
+{
+    FILE *file = fopen(path, "rb");
+    if (file == NULL) {
+        return 0;
+    }
+    int error = 0;
+    long length = -1;
+    if (fseek(file, 0, SEEK_END) == 0) {
+        length = ftell(file);
+    }
+    unsigned char *data = NULL;
+    if (length < 0 || fseek(file, 0, SEEK_SET) != 0) {
+        error = errno != 0 ? errno : EIO;
+    } else if ((data = malloc(length > 0 ? (size_t)length : 1)) == NULL) {
+        error = ENOMEM;
+    } else if (length > 0 && fread(data, 1, (size_t)length, file) !=
+                                 (size_t)length) {
+        error = errno != 0 ? errno : EIO;
+        free(data);
+        data = NULL;
+    }
+    fclose(file);
+    if (data == NULL) {
+        errno = error;
+        return 0;
+    }
+    *bytes = data;
+    *size = (size_t)length;
+    return 1;
+}
+
+// Field offsets of an inner rebuild count from the start of the object image,
+// and those of the slice rebuild from the start of the file.
+static void print_rebuild(const bm_archive_rebuild *report, const char *segment,
+                          const char *section)
+{
+    printf("replaced %s,%s %llu -> %llu bytes, moved %u offsets\n", segment,
+           section, (unsigned long long)report->old_size,
+           (unsigned long long)report->new_size, report->moved_count);
+    uint32_t shown = report->change_count < BM_ARCHIVE_MAX_CHANGES
+                         ? report->change_count
+                         : BM_ARCHIVE_MAX_CHANGES;
+    for (uint32_t i = 0; i < shown; i++) {
+        const bm_archive_change *change = &report->changes[i];
+        printf("  %s %s at 0x%llx: 0x%llx -> 0x%llx\n", change->owner,
+               change->field, (unsigned long long)change->file_offset,
+               (unsigned long long)change->old_value,
+               (unsigned long long)change->new_value);
+    }
+    if (shown < report->change_count) {
+        printf("  and %u more\n", report->change_count - shown);
+    }
+}
+
+static int run_replace(int argc, char **argv)
+{
+    const char *path = NULL;
+    const char *out_path = NULL;
+    const char *section_text = NULL;
+    const char *body_path = NULL;
+    const char *inner_text = NULL;
+
+    for (int i = 0; i < argc; i++) {
+        if (is_help(argv[i])) {
+            replace_usage(stdout);
+            return EXIT_SUCCESS;
+        }
+        const char **value = NULL;
+        if (strcmp(argv[i], "-o") == 0 || strcmp(argv[i], "--output") == 0) {
+            value = &out_path;
+        } else if (strcmp(argv[i], "--section") == 0) {
+            value = &section_text;
+        } else if (strcmp(argv[i], "--body") == 0) {
+            value = &body_path;
+        } else if (strcmp(argv[i], "--inner") == 0) {
+            value = &inner_text;
+        } else if (is_option(argv[i])) {
+            fprintf(stderr, "bm: archive: replace: unknown option '%s'\n",
+                    argv[i]);
+            replace_usage(stderr);
+            return 2;
+        } else if (path == NULL) {
+            path = argv[i];
+            continue;
+        } else {
+            fprintf(stderr, "bm: archive: replace: unexpected argument '%s'\n",
+                    argv[i]);
+            replace_usage(stderr);
+            return 2;
+        }
+        if (i + 1 == argc) {
+            fprintf(stderr, "bm: archive: replace: %s needs a value\n", argv[i]);
+            replace_usage(stderr);
+            return 2;
+        }
+        *value = argv[++i];
+    }
+
+    if (path == NULL || out_path == NULL || section_text == NULL ||
+        body_path == NULL) {
+        replace_usage(stderr);
+        return 2;
+    }
+
+    char segment[MAX_SECTION_NAME];
+    char section[MAX_SECTION_NAME];
+    char inner_segment[MAX_SECTION_NAME];
+    char inner_section[MAX_SECTION_NAME];
+    if (!split_section(section_text, segment, section) ||
+        (inner_text != NULL &&
+         !split_section(inner_text, inner_segment, inner_section))) {
+        fprintf(stderr,
+                "bm: archive: replace: --section and --inner want "
+                "<segment>,<section>\n");
+        replace_usage(stderr);
+        return 2;
+    }
+
+    unsigned char *body = NULL;
+    size_t body_size = 0;
+    if (!read_file(body_path, &body, &body_size)) {
+        int error = errno;
+        fprintf(stderr, "bm: archive: replace: body %s: %s\n", body_path,
+                strerror(error));
+        return 2;
+    }
+    if (body_size == 0) {
+        fprintf(stderr, "bm: archive: replace: body %s is empty\n", body_path);
+        free(body);
+        return 2;
+    }
+
+    bm_archive archive;
+    bm_status status = bm_archive_open(path, &archive);
+    if (status != BM_OK || archive.gpu_slice < 0) {
+        int error = errno;
+        if (status == BM_ERR_READ) {
+            fprintf(stderr, "bm: archive: replace: %s: %s\n", path,
+                    strerror(error));
+        } else if (status == BM_OK) {
+            fprintf(stderr, "bm: archive: replace: %s: no slice has cputype "
+                            "0x%x\n",
+                    path, BM_ARCHIVE_GPU_CPUTYPE);
+        } else {
+            fprintf(stderr, "bm: archive: replace: %s: not a serialized archive: "
+                            "%s\n",
+                    path, bm_status_str(status));
+        }
+        bm_archive_close(&archive);
+        free(body);
+        return 2;
+    }
+
+    bm_archive_section *outer = bm_archive_find_section(&archive, segment, section);
+    if (outer == NULL) {
+        fprintf(stderr, "bm: archive: replace: %s: no section %s,%s\n", path,
+                segment, section);
+        bm_archive_close(&archive);
+        free(body);
+        return 2;
+    }
+
+    bm_archive_rebuild *report = malloc(sizeof *report);
+    if (report == NULL) {
+        fprintf(stderr, "bm: archive: replace: %s\n", strerror(ENOMEM));
+        bm_archive_close(&archive);
+        free(body);
+        return EXIT_FAILURE;
+    }
+
+    // A 64-bit Mach-O image starts with 0xfeedfacf, little-endian here.
+    static const unsigned char image_magic[4] = {0xcf, 0xfa, 0xed, 0xfe};
+    if (inner_text != NULL &&
+        (outer->size < sizeof image_magic ||
+         outer->file_offset + sizeof image_magic > archive.size ||
+         memcmp(archive.bytes + outer->file_offset, image_magic,
+                sizeof image_magic) != 0)) {
+        fprintf(stderr,
+                "bm: archive: replace: %s: %s,%s holds no Mach-O image for "
+                "--inner\n",
+                path, segment, section);
+        bm_archive_close(&archive);
+        free(body);
+        free(report);
+        return 2;
+    }
+
+    if (inner_text != NULL) {
+        unsigned char *image = NULL;
+        size_t image_size = 0;
+        status = bm_archive_replace_image_section(
+            archive.bytes + outer->file_offset, (size_t)outer->size,
+            inner_segment, inner_section, body, body_size, &image, &image_size,
+            report);
+        free(body);
+        if (status != BM_OK) {
+            fprintf(stderr, "bm: archive: replace: %s,%s of %s,%s: %s\n",
+                    inner_segment, inner_section, segment, section,
+                    bm_status_str(status));
+            bm_archive_close(&archive);
+            free(report);
+            return status == BM_ERR_ARG ? 2 : EXIT_FAILURE;
+        }
+        print_rebuild(report, inner_segment, inner_section);
+        body = image;
+        body_size = image_size;
+    }
+
+    status = bm_archive_replace_section(&archive, segment, section, body,
+                                        body_size, report);
+    free(body);
+    if (status == BM_ERR_ARG) {
+        fprintf(stderr,
+                "bm: archive: replace: %s: %s,%s cannot hold a body of %zu "
+                "bytes\n",
+                path, segment, section, body_size);
+        bm_archive_close(&archive);
+        free(report);
+        return 2;
+    }
+    if (status == BM_OK) {
+        status = bm_archive_write(&archive, out_path);
+    }
+    bm_archive_close(&archive);
+    if (status != BM_OK) {
+        fprintf(stderr, "bm: archive: replace: %s: %s\n",
+                status == BM_ERR_WRITE ? out_path : path, bm_status_str(status));
+        free(report);
+        return EXIT_FAILURE;
+    }
+
+    print_rebuild(report, segment, section);
+    free(report);
+    return finish_dump(stdout);
+}
+
+// Reads a positive count in decimal. Returns 0 for anything else.
+static int parse_count(const char *text, uint64_t *value)
+{
+    return text[0] != '0' && parse_offset(text, value) && *value > 0;
+}
+
+static int run_run(int argc, char **argv)
+{
+    const char *path = NULL;
+    const char *ref_path = NULL;
+    const char *n_text = NULL;
+    const char *reps_text = NULL;
+
+    for (int i = 0; i < argc; i++) {
+        if (is_help(argv[i])) {
+            run_usage(stdout);
+            return EXIT_SUCCESS;
+        }
+        const char **value = NULL;
+        if (strcmp(argv[i], "--ref") == 0) {
+            value = &ref_path;
+        } else if (strcmp(argv[i], "--n") == 0) {
+            value = &n_text;
+        } else if (strcmp(argv[i], "--reps") == 0) {
+            value = &reps_text;
+        } else if (is_option(argv[i])) {
+            fprintf(stderr, "bm: archive: run: unknown option '%s'\n", argv[i]);
+            run_usage(stderr);
+            return 2;
+        } else if (path == NULL) {
+            path = argv[i];
+            continue;
+        } else {
+            fprintf(stderr, "bm: archive: run: unexpected argument '%s'\n",
+                    argv[i]);
+            run_usage(stderr);
+            return 2;
+        }
+        if (i + 1 == argc) {
+            fprintf(stderr, "bm: archive: run: %s needs a value\n", argv[i]);
+            run_usage(stderr);
+            return 2;
+        }
+        *value = argv[++i];
+    }
+
+    if (path == NULL || ref_path == NULL || n_text == NULL) {
+        run_usage(stderr);
+        return 2;
+    }
+
+    uint64_t n = 0;
+    uint64_t reps = 0;
+    if (!parse_count(n_text, &n) || n > UINT32_MAX) {
+        fprintf(stderr, "bm: archive: run: --n wants a count from 1 to %u, "
+                        "not '%s'\n",
+                UINT32_MAX, n_text);
+        return 2;
+    }
+    if (reps_text != NULL && (!parse_count(reps_text, &reps) || reps > 100000)) {
+        fprintf(stderr, "bm: archive: run: --reps wants a count from 1 to "
+                        "100000, not '%s'\n",
+                reps_text);
+        return 2;
+    }
+
+    bm_archive_run_result result;
+    char message[512];
+    bm_status status = bm_archive_run(path, ref_path, n, (uint32_t)reps, &result,
+                                      message, sizeof message);
+    if (status != BM_OK) {
+        fprintf(stderr, "bm: archive: run: %s\n",
+                message[0] != '\0' ? message : bm_status_str(status));
+        return status == BM_ERR_ARG ? 2 : EXIT_FAILURE;
+    }
+
+    if (result.rejected) {
+        printf("run n=%llu mismatches=- rejected=yes\n", (unsigned long long)n);
+        fprintf(stderr, "bm: archive: run: %s: %s\n", path, message);
+        finish_dump(stdout);
+        return EXIT_FAILURE;
+    }
+
+    printf("run n=%llu mismatches=%llu rejected=no", (unsigned long long)n,
+           (unsigned long long)result.mismatches);
+    if (result.reps > 0) {
+        printf(" reps=%u gpu_ms_median=%.4f gpu_ms_min=%.4f gpu_ms_max=%.4f",
+               result.reps, result.gpu_ms_median, result.gpu_ms_min,
+               result.gpu_ms_max);
+    }
+    printf("\n");
+    if (finish_dump(stdout) != EXIT_SUCCESS) {
+        return EXIT_FAILURE;
+    }
+    return result.mismatches == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
+}
+
 int cmd_archive(int argc, char **argv)
 {
     if (argc < 1) {
@@ -758,6 +1126,12 @@ int cmd_archive(int argc, char **argv)
     }
     if (strcmp(argv[0], "patch") == 0) {
         return run_patch(argc - 1, argv + 1);
+    }
+    if (strcmp(argv[0], "replace") == 0) {
+        return run_replace(argc - 1, argv + 1);
+    }
+    if (strcmp(argv[0], "run") == 0) {
+        return run_run(argc - 1, argv + 1);
     }
 
     fprintf(stderr, "bm: archive: unknown subcommand '%s'\n", argv[0]);
