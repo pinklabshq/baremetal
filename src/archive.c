@@ -10,6 +10,7 @@
 
 #include <mach-o/fat.h>
 #include <mach-o/loader.h>
+#include <mach-o/nlist.h>
 
 #include <baremetal/archive.h>
 
@@ -29,6 +30,7 @@
 #define SYMTAB_COMMAND_SIZE 24u
 #define UUID_COMMAND_SIZE 24u
 #define NLIST_64_SIZE 16u
+#define METALLIB_HEADER_SIZE 24u
 #define SECTION_TYPE_MASK 0xffu
 #define SECTION_TYPE_ZEROFILL 0x1u
 #define SECTION_TYPE_GB_ZEROFILL 0xcu
@@ -607,4 +609,781 @@ bm_status bm_archive_write(const bm_archive *archive, const char *path)
 
     free(temp);
     return BM_OK;
+}
+
+static void write_le32(unsigned char *at, uint32_t value)
+{
+    at[0] = (unsigned char)value;
+    at[1] = (unsigned char)(value >> 8);
+    at[2] = (unsigned char)(value >> 16);
+    at[3] = (unsigned char)(value >> 24);
+}
+
+static void write_le64(unsigned char *at, uint64_t value)
+{
+    write_le32(at, (uint32_t)value);
+    write_le32(at + 4, (uint32_t)(value >> 32));
+}
+
+static void write_be32(unsigned char *at, uint32_t value)
+{
+    at[0] = (unsigned char)(value >> 24);
+    at[1] = (unsigned char)(value >> 16);
+    at[2] = (unsigned char)(value >> 8);
+    at[3] = (unsigned char)value;
+}
+
+static uint64_t align_up(uint64_t value, uint32_t align)
+{
+    uint64_t step = (uint64_t)1 << align;
+    return (value + step - 1) & ~(step - 1);
+}
+
+// The largest alignment, up to natural, that offset already has. A Mach-O
+// image may place an item below its declared alignment, as the image inside
+// __compute does with __text, and a rebuild keeps what the file has.
+static uint32_t held_alignment(uint32_t natural, uint64_t offset)
+{
+    uint32_t align = natural;
+    while (align > 0 && offset % ((uint64_t)1 << align) != 0) {
+        align--;
+    }
+    return align;
+}
+
+static int all_zero(const unsigned char *bytes, uint64_t size)
+{
+    for (uint64_t i = 0; i < size; i++) {
+        if (bytes[i] != 0) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+// Every load command Metal writes into a slice, either inside __compute or
+// around it. A rebuild has to rewrite each file offset a command holds, so a
+// command it does not know is refused rather than carried with a stale offset.
+static bm_status check_commands(const unsigned char *mach,
+                                const bm_archive_header *header)
+{
+    uint64_t at = MACH_HEADER_64_SIZE;
+
+    for (uint32_t i = 0; i < header->command_count; i++) {
+        uint32_t kind = read_le32(mach + at);
+        uint32_t command_size = read_le32(mach + at + 4);
+
+        switch (kind) {
+        case LC_SEGMENT_64:
+        case LC_NOTE:
+        case LC_SYMTAB:
+        case LC_UUID:
+        case LC_BUILD_VERSION:
+            break;
+        case LC_DYSYMTAB:
+            // The symbol ranges it holds are indices, which a rebuild keeps,
+            // but its six tables are file offsets. Metal leaves them empty.
+            if (command_size < sizeof(struct dysymtab_command)) {
+                return BM_ERR_FORMAT;
+            }
+            for (uint32_t field = 32; field < 80; field += 8) {
+                if (read_le32(mach + at + field) != 0 ||
+                    read_le32(mach + at + field + 4) != 0) {
+                    return BM_ERR_UNSUPPORTED;
+                }
+            }
+            break;
+        default:
+            return BM_ERR_UNSUPPORTED;
+        }
+        at += command_size;
+    }
+    return BM_OK;
+}
+
+static bm_status add_item(bm_archive_items *items, bm_archive_item_kind kind,
+                          uint32_t index, uint64_t offset, uint64_t size,
+                          uint32_t natural_align)
+{
+    if (items->count == BM_ARCHIVE_MAX_ITEMS) {
+        return BM_ERR_UNSUPPORTED;
+    }
+    bm_archive_item *item = &items->items[items->count++];
+    item->kind = kind;
+    item->index = index;
+    item->offset = offset;
+    item->size = size;
+    item->align = held_alignment(natural_align, offset);
+    return BM_OK;
+}
+
+static int item_before(const bm_archive_item *a, const bm_archive_item *b)
+{
+    if (a->offset != b->offset) {
+        return a->offset < b->offset;
+    }
+    return a->size == 0 && b->size != 0;
+}
+
+// Lays out the items of one Mach-O image of size bytes at mach, described by
+// view, which parse_slice filled.
+static bm_status layout_image(const bm_archive *view, const unsigned char *mach,
+                              uint64_t size, bm_archive_items *items)
+{
+    bm_status status = check_commands(mach, &view->header);
+    if (status != BM_OK) {
+        return status;
+    }
+
+    bm_archive_items named;
+    named.count = 0;
+
+    status = add_item(&named, BM_ARCHIVE_ITEM_COMMANDS, 0, 0,
+                      MACH_HEADER_64_SIZE + view->header.commands_size, 0);
+    for (uint32_t i = 0; status == BM_OK && i < view->section_count; i++) {
+        const bm_archive_section *section = &view->sections[i];
+        if (section->nreloc != 0) {
+            return BM_ERR_UNSUPPORTED;
+        }
+        // A zero fill section has no bytes, and an empty one at offset zero
+        // names no place in the file.
+        if (!section_has_bytes(section->flags) ||
+            (section->size == 0 && section->offset == 0)) {
+            continue;
+        }
+        status = add_item(&named, BM_ARCHIVE_ITEM_SECTION, i, section->offset,
+                          section->size, section->align);
+    }
+    for (uint32_t i = 0; status == BM_OK && i < view->note_count; i++) {
+        const bm_archive_note *note = &view->notes[i];
+        if (note->size > 0) {
+            status = add_item(&named, BM_ARCHIVE_ITEM_NOTE, i, note->offset,
+                              note->size, 3);
+        }
+    }
+    if (status == BM_OK && view->symtab.present) {
+        const bm_archive_symtab *symtab = &view->symtab;
+        if (symtab->symbol_count > 0) {
+            status = add_item(&named, BM_ARCHIVE_ITEM_SYMBOLS, 0, symtab->offset,
+                              (uint64_t)symtab->symbol_count * NLIST_64_SIZE, 3);
+        }
+        if (status == BM_OK && symtab->string_size > 0) {
+            status = add_item(&named, BM_ARCHIVE_ITEM_STRINGS, 0,
+                              symtab->string_offset, symtab->string_size, 0);
+        }
+    }
+    if (status != BM_OK) {
+        return status;
+    }
+
+    for (uint32_t i = 1; i < named.count; i++) {
+        bm_archive_item item = named.items[i];
+        uint32_t j = i;
+        while (j > 0 && item_before(&item, &named.items[j - 1])) {
+            named.items[j] = named.items[j - 1];
+            j--;
+        }
+        named.items[j] = item;
+    }
+
+    items->count = 0;
+    uint64_t cursor = 0;
+    for (uint32_t i = 0; i < named.count; i++) {
+        const bm_archive_item *item = &named.items[i];
+        if (item->offset < cursor) {
+            return BM_ERR_UNSUPPORTED;
+        }
+        uint64_t gap = item->offset - cursor;
+        uint64_t padding = align_up(cursor, item->align) - cursor;
+        if (gap > 0 && !(gap == padding && all_zero(mach + cursor, gap))) {
+            status = add_item(items, BM_ARCHIVE_ITEM_BYTES, 0, cursor, gap, 0);
+            if (status != BM_OK) {
+                return status;
+            }
+        }
+        if (items->count == BM_ARCHIVE_MAX_ITEMS) {
+            return BM_ERR_UNSUPPORTED;
+        }
+        items->items[items->count++] = *item;
+        cursor = item->offset + item->size;
+    }
+    if (cursor < size) {
+        return add_item(items, BM_ARCHIVE_ITEM_BYTES, 0, cursor, size - cursor,
+                        0);
+    }
+    return BM_OK;
+}
+
+bm_status bm_archive_layout(const bm_archive *archive, bm_archive_items *items)
+{
+    if (archive == NULL || items == NULL || archive->bytes == NULL ||
+        archive->gpu_slice < 0) {
+        return BM_ERR_ARG;
+    }
+    const bm_archive_slice *slice =
+        &archive->slices[(uint32_t)archive->gpu_slice];
+    return layout_image(archive, archive->bytes + slice->offset, slice->size,
+                        items);
+}
+
+// Where an item of the old image landed in the new one.
+typedef struct placement {
+    uint64_t old_offset;
+    uint64_t old_size;
+    uint64_t new_offset;
+    uint64_t new_size;
+} placement;
+
+typedef struct rebuild_state {
+    const bm_archive *old;
+    const bm_archive_items *items;
+    placement places[BM_ARCHIVE_MAX_ITEMS];
+    unsigned char *file;
+    // File offset of the new slice inside file.
+    uint64_t slice_offset;
+    bm_archive_rebuild *report;
+} rebuild_state;
+
+static void record(rebuild_state *state, const char *owner, const char *field,
+                   uint64_t file_offset, uint32_t width, int big_endian,
+                   int position, uint64_t old_value, uint64_t new_value)
+{
+    bm_archive_rebuild *report = state->report;
+    if (report == NULL || old_value == new_value) {
+        return;
+    }
+    if (report->change_count < BM_ARCHIVE_MAX_CHANGES) {
+        bm_archive_change *change = &report->changes[report->change_count];
+        snprintf(change->owner, sizeof change->owner, "%s", owner);
+        change->field = field;
+        change->file_offset = file_offset;
+        change->width = width;
+        change->big_endian = big_endian;
+        change->position = position;
+        change->old_value = old_value;
+        change->new_value = new_value;
+    }
+    report->change_count++;
+    if (position) {
+        report->moved_count++;
+    }
+}
+
+// Writes a little-endian field of the new slice and records the change.
+static void set_field(rebuild_state *state, const char *owner,
+                      const char *field, uint64_t slice_offset, uint32_t width,
+                      int position, uint64_t new_value)
+{
+    unsigned char *at = state->file + state->slice_offset + slice_offset;
+    uint64_t old_value = width == 8 ? read_le64(at) : read_le32(at);
+    if (width == 8) {
+        write_le64(at, new_value);
+    } else {
+        write_le32(at, (uint32_t)new_value);
+    }
+    record(state, owner, field, state->slice_offset + slice_offset, width, 0,
+           position, old_value, new_value);
+}
+
+// The new place of an old slice offset. A start prefers the item that begins
+// there and an end the item that finishes there, so a segment boundary that
+// falls between an item and the padding after it follows the right one.
+static uint64_t map_offset(const rebuild_state *state, uint64_t offset,
+                           int is_end)
+{
+    const placement *places = state->places;
+    uint32_t count = state->items->count;
+
+    if (is_end) {
+        for (uint32_t i = count; i-- > 0;) {
+            if (places[i].old_offset + places[i].old_size == offset) {
+                return places[i].new_offset + places[i].new_size;
+            }
+        }
+    } else {
+        for (uint32_t i = 0; i < count; i++) {
+            if (places[i].old_offset == offset) {
+                return places[i].new_offset;
+            }
+        }
+    }
+    for (uint32_t i = 0; i < count; i++) {
+        if (offset > places[i].old_offset &&
+            offset < places[i].old_offset + places[i].old_size) {
+            uint64_t into = offset - places[i].old_offset;
+            if (into > places[i].new_size) {
+                into = places[i].new_size;
+            }
+            return places[i].new_offset + into;
+        }
+    }
+    // Past every item, which only the end of the slice can be.
+    const placement *last = &places[count - 1];
+    return last->new_offset + last->new_size + (offset - last->old_offset -
+                                                 last->old_size);
+}
+
+static const placement *section_place(const rebuild_state *state,
+                                      uint32_t section)
+{
+    for (uint32_t i = 0; i < state->items->count; i++) {
+        const bm_archive_item *item = &state->items->items[i];
+        if (item->kind == BM_ARCHIVE_ITEM_SECTION && item->index == section) {
+            return &state->places[i];
+        }
+    }
+    return NULL;
+}
+
+static void update_load_commands(rebuild_state *state, uint32_t replaced)
+{
+    const bm_archive *old = state->old;
+    char owner[BM_ARCHIVE_OWNER_BYTES];
+
+    for (uint32_t i = 0; i < old->segment_count; i++) {
+        const bm_archive_segment *segment = &old->segments[i];
+        uint64_t at = segment->command_offset;
+        if (segment->size == 0) {
+            continue;
+        }
+        uint64_t start = map_offset(state, segment->offset, 0);
+        uint64_t end = map_offset(state, segment->offset + segment->size, 1);
+        uint64_t size = end - start;
+        snprintf(owner, sizeof owner, "segment %s",
+                 segment->name[0] != '\0' ? segment->name : "(unnamed)");
+        set_field(state, owner, "vmaddr", at + 24, 8, 1,
+                  segment->vmaddr + (start - segment->offset));
+        set_field(state, owner, "vmsize", at + 32, 8, 0,
+                  segment->vmsize + (size - segment->size));
+        set_field(state, owner, "fileoff", at + 40, 8, 1, start);
+        set_field(state, owner, "filesize", at + 48, 8, 0, size);
+    }
+
+    for (uint32_t i = 0; i < old->section_count; i++) {
+        const bm_archive_section *section = &old->sections[i];
+        const placement *place = section_place(state, i);
+        if (place == NULL) {
+            continue;
+        }
+        snprintf(owner, sizeof owner, "%s,%s", section->segment, section->name);
+        set_field(state, owner, "address", section->header_offset + 32, 8, 1,
+                  section->address + (place->new_offset - place->old_offset));
+        if (i == replaced) {
+            set_field(state, owner, "size", section->header_offset + 40, 8, 0,
+                      place->new_size);
+        }
+        set_field(state, owner, "offset", section->header_offset + 48, 4, 1,
+                  place->new_offset);
+    }
+
+    for (uint32_t i = 0; i < old->note_count; i++) {
+        const bm_archive_note *note = &old->notes[i];
+        snprintf(owner, sizeof owner, "note %s", note->owner);
+        set_field(state, owner, "offset", note->command_offset + 24, 8, 1,
+                  map_offset(state, note->offset, 0));
+    }
+
+    if (old->symtab.present) {
+        const bm_archive_symtab *symtab = &old->symtab;
+        uint64_t symbols = map_offset(state, symtab->offset, 0);
+        set_field(state, "symtab", "symoff", symtab->command_offset + 8, 4, 1,
+                  symbols);
+        set_field(state, "symtab", "stroff", symtab->command_offset + 16, 4, 1,
+                  map_offset(state, symtab->string_offset, 0));
+
+        for (uint32_t s = 0; s < symtab->symbol_count; s++) {
+            uint64_t entry = symbols + (uint64_t)s * NLIST_64_SIZE;
+            const unsigned char *at = state->file + state->slice_offset + entry;
+            uint8_t type = at[4];
+            uint8_t sect = at[5];
+            if ((type & N_STAB) != 0 || (type & N_TYPE) != N_SECT || sect == 0 ||
+                sect > old->section_count) {
+                continue;
+            }
+            const placement *place = section_place(state, sect - 1u);
+            if (place == NULL || place->new_offset == place->old_offset) {
+                continue;
+            }
+            snprintf(owner, sizeof owner, "symbol %u", s);
+            set_field(state, owner, "value", entry + 8, 8, 1,
+                      read_le64(at + 8) + (place->new_offset - place->old_offset));
+        }
+    }
+}
+
+// The bytes of a Mach-O image that its own commands account for: its header and
+// load commands, every section and symbol table. Metal records this, not the
+// section size, as the length of __compute, which is padded after it. The image
+// inside __compute names its sections after segments its one unnamed segment
+// command does not, which the slice parser refuses, so this walk reads only
+// the extents. A body that is no Mach-O image, or whose commands run past it,
+// counts in full.
+static uint64_t image_extent(const unsigned char *body, uint64_t size)
+{
+    if (size < MACH_HEADER_64_SIZE || read_le32(body) != MH_MAGIC_64) {
+        return size;
+    }
+    uint32_t count = read_le32(body + 16);
+    uint64_t commands_end = MACH_HEADER_64_SIZE + (uint64_t)read_le32(body + 20);
+    if (commands_end > size) {
+        return size;
+    }
+
+    uint64_t extent = commands_end;
+    uint64_t at = MACH_HEADER_64_SIZE;
+    for (uint32_t i = 0; i < count; i++) {
+        if (!range_fits(at, 8, commands_end)) {
+            return size;
+        }
+        const unsigned char *command = body + at;
+        uint32_t kind = read_le32(command);
+        uint32_t command_size = read_le32(command + 4);
+        if (command_size < 8 || !range_fits(at, command_size, commands_end)) {
+            return size;
+        }
+
+        uint64_t ends[2] = {0, 0};
+        if (kind == LC_SEGMENT_64 && command_size >= SEGMENT_COMMAND_64_SIZE) {
+            uint32_t sections = read_le32(command + 64);
+            if (!range_fits(SEGMENT_COMMAND_64_SIZE,
+                            (uint64_t)sections * SECTION_64_SIZE, command_size)) {
+                return size;
+            }
+            for (uint32_t s = 0; s < sections; s++) {
+                const unsigned char *header = command + SEGMENT_COMMAND_64_SIZE +
+                                              (uint64_t)s * SECTION_64_SIZE;
+                if (section_has_bytes(read_le32(header + 64))) {
+                    uint64_t end = read_le32(header + 48) + read_le64(header + 40);
+                    if (end > extent) {
+                        extent = end;
+                    }
+                }
+            }
+        } else if (kind == LC_SYMTAB && command_size >= SYMTAB_COMMAND_SIZE) {
+            ends[0] = read_le32(command + 8) +
+                      (uint64_t)read_le32(command + 12) * NLIST_64_SIZE;
+            ends[1] = (uint64_t)read_le32(command + 16) + read_le32(command + 20);
+        }
+        for (int e = 0; e < 2; e++) {
+            if (ends[e] > extent) {
+                extent = ends[e];
+            }
+        }
+        at += command_size;
+    }
+    return extent <= size ? extent : size;
+}
+
+// The length a section's bytes record for themselves: the extent of a Mach-O
+// image, as __compute holds, or the file size in a metallib header, as
+// __metallib holds. Zero for bytes that record none.
+static uint64_t recorded_length(const unsigned char *bytes, uint64_t size)
+{
+    if (size >= MACH_HEADER_64_SIZE && read_le32(bytes) == MH_MAGIC_64) {
+        return image_extent(bytes, size);
+    }
+    if (size >= METALLIB_HEADER_SIZE && memcmp(bytes, "MTLB", 4) == 0) {
+        uint64_t length = read_le64(bytes + 16);
+        return length <= size ? length : 0;
+    }
+    return 0;
+}
+
+// The new length of an AIR pair that names the replaced section. A length the
+// old bytes record for themselves becomes what the body records, or the whole
+// body when it records none. Any other length keeps its distance from the
+// section's size, so a rebuild never guesses where content ends inside bytes
+// it cannot read. Zero when the body is too short to keep that distance.
+static uint64_t replaced_length(uint64_t old_length, uint64_t old_size,
+                                uint64_t old_recorded,
+                                const unsigned char *body, uint64_t size)
+{
+    if (old_recorded != 0 && old_length == old_recorded) {
+        uint64_t recorded = recorded_length(body, size);
+        return recorded != 0 ? recorded : size;
+    }
+    uint64_t gap = old_size - old_length;
+    return size > gap ? size - gap : 0;
+}
+
+// Metal keeps tables in __AIR_DATA, reached through the AIR_* notes, that name
+// sections by (offset, length): 64-bit pairs for __metallib and __descriptor,
+// 32-bit pairs for __compute and __reflection. The length is the section's
+// content before its alignment padding, so it is never zero and never past the
+// section's size. A pair is taken for a reference when its offset is a
+// section's and its length lies in that range; each one is moved with its
+// section. Returns BM_ERR_ARG when the replaced section's length has no value
+// that keeps its rule.
+static bm_status update_air_tables(rebuild_state *state, uint32_t replaced,
+                                   const unsigned char *body, uint64_t size)
+{
+    const bm_archive *old = state->old;
+    const bm_archive_items *items = state->items;
+    const bm_archive_section *target = &old->sections[replaced];
+    uint64_t old_recorded =
+        recorded_length(old->bytes + target->file_offset, target->size);
+
+    for (uint32_t t = 0; t < items->count; t++) {
+        const bm_archive_item *table = &items->items[t];
+        const placement *table_place = &state->places[t];
+        if (table->kind != BM_ARCHIVE_ITEM_BYTES) {
+            continue;
+        }
+        uint64_t start = table_place->new_offset;
+        uint64_t end = start + table_place->new_size;
+        uint64_t claimed_until = start;
+
+        for (uint64_t at = align_up(start, 2); at + 8 <= end; at += 4) {
+            for (int wide = 1; wide >= 0; wide--) {
+                uint32_t width = wide ? 8 : 4;
+                if (at < claimed_until || at % width != 0 ||
+                    at + 2 * width > end) {
+                    continue;
+                }
+                const unsigned char *field = state->file + state->slice_offset + at;
+                uint64_t offset = wide ? read_le64(field) : read_le32(field);
+                uint64_t length =
+                    wide ? read_le64(field + 8) : read_le32(field + 4);
+
+                for (uint32_t s = 0; s < old->section_count; s++) {
+                    const bm_archive_section *section = &old->sections[s];
+                    const placement *place = section_place(state, s);
+                    if (place == NULL || offset != section->offset ||
+                        length == 0 || length > section->size) {
+                        continue;
+                    }
+                    char owner[BM_ARCHIVE_OWNER_BYTES];
+                    snprintf(owner, sizeof owner, "air %s,%s", section->segment,
+                             section->name);
+                    set_field(state, owner, "offset", at, width, 1,
+                              place->new_offset);
+                    if (s == replaced) {
+                        uint64_t new_length = replaced_length(
+                            length, section->size, old_recorded, body, size);
+                        if (new_length == 0) {
+                            return BM_ERR_ARG;
+                        }
+                        set_field(state, owner, "length", at + width, width, 0,
+                                  new_length);
+                    }
+                    claimed_until = at + 2 * width;
+                    break;
+                }
+            }
+        }
+    }
+    return BM_OK;
+}
+
+static bm_status place_slices(const bm_archive *old, uint64_t new_gpu_size,
+                              uint64_t *offsets, uint64_t *file_size)
+{
+    uint32_t order[BM_ARCHIVE_MAX_SLICES];
+    uint32_t count = old->slice_count;
+
+    for (uint32_t i = 0; i < count; i++) {
+        uint32_t j = i;
+        while (j > 0 && old->slices[order[j - 1]].offset > old->slices[i].offset) {
+            order[j] = order[j - 1];
+            j--;
+        }
+        order[j] = i;
+    }
+
+    uint64_t old_end = 0;
+    uint64_t new_end = 0;
+    for (uint32_t k = 0; k < count; k++) {
+        const bm_archive_slice *slice = &old->slices[order[k]];
+        uint64_t new_size =
+            (int)order[k] == old->gpu_slice ? new_gpu_size : slice->size;
+        if (k == 0) {
+            offsets[order[k]] = slice->offset;
+        } else {
+            // Any room past the alignment the slice needs is kept as it was,
+            // and the bytes there are zero, so the gap needs no copy.
+            uint64_t aligned = align_up(old_end, slice->align);
+            if (!all_zero(old->bytes + old_end, slice->offset - old_end)) {
+                return BM_ERR_UNSUPPORTED;
+            }
+            offsets[order[k]] =
+                align_up(new_end, slice->align) + (slice->offset - aligned);
+        }
+        old_end = slice->offset + slice->size;
+        new_end = offsets[order[k]] + new_size;
+        if (new_end > UINT32_MAX) {
+            return BM_ERR_UNSUPPORTED;
+        }
+    }
+    *file_size = new_end + (old->size - old_end);
+    return BM_OK;
+}
+
+// Lays the items out again from the start: each one at the end of the one
+// before it, rounded up to its alignment. Returns the end of the last one.
+static uint64_t place_items(rebuild_state *state, const bm_archive *old,
+                            const bm_archive_items *items, uint32_t replaced,
+                            uint64_t size, bm_archive_rebuild *report)
+{
+    state->old = old;
+    state->items = items;
+    state->report = report;
+    uint64_t end = 0;
+    for (uint32_t i = 0; i < items->count; i++) {
+        const bm_archive_item *item = &items->items[i];
+        placement *place = &state->places[i];
+        place->old_offset = item->offset;
+        place->old_size = item->size;
+        place->new_size =
+            item->kind == BM_ARCHIVE_ITEM_SECTION && item->index == replaced
+                ? size
+                : item->size;
+        place->new_offset = i == 0 ? 0 : align_up(end, item->align);
+        end = place->new_offset + place->new_size;
+    }
+    return end;
+}
+
+static void copy_items(rebuild_state *state, const unsigned char *old_image,
+                       uint32_t replaced, const unsigned char *body)
+{
+    for (uint32_t i = 0; i < state->items->count; i++) {
+        const bm_archive_item *item = &state->items->items[i];
+        const placement *place = &state->places[i];
+        const unsigned char *from = old_image + place->old_offset;
+        if (item->kind == BM_ARCHIVE_ITEM_SECTION && item->index == replaced) {
+            from = body;
+        }
+        if (place->new_size > 0) {
+            memcpy(state->file + state->slice_offset + place->new_offset, from,
+                   place->new_size);
+        }
+    }
+}
+
+static void start_report(bm_archive_rebuild *report, uint64_t old_size,
+                         uint64_t new_size, uint64_t old_file_size,
+                         uint64_t new_file_size)
+{
+    if (report != NULL) {
+        memset(report, 0, sizeof *report);
+        report->old_size = old_size;
+        report->new_size = new_size;
+        report->old_file_size = old_file_size;
+        report->new_file_size = new_file_size;
+    }
+}
+
+bm_status bm_archive_replace_section(bm_archive *archive, const char *segment,
+                                     const char *name, const void *body,
+                                     size_t size, bm_archive_rebuild *report)
+{
+    if (archive == NULL || segment == NULL || name == NULL || body == NULL ||
+        size == 0 || archive->bytes == NULL || archive->gpu_slice < 0) {
+        return BM_ERR_ARG;
+    }
+    const bm_archive_section *section =
+        bm_archive_find_section(archive, segment, name);
+    if (section == NULL || !section_has_bytes(section->flags)) {
+        return BM_ERR_ARG;
+    }
+    uint32_t replaced = (uint32_t)(section - archive->sections);
+
+    rebuild_state *state = calloc(1, sizeof *state);
+    bm_archive_items *items = calloc(1, sizeof *items);
+    bm_archive *rebuilt = calloc(1, sizeof *rebuilt);
+    unsigned char *file = NULL;
+    bm_status status = BM_ERR_WRITE;
+    if (state == NULL || items == NULL || rebuilt == NULL) {
+        goto done;
+    }
+
+    status = bm_archive_layout(archive, items);
+    if (status != BM_OK) {
+        goto done;
+    }
+
+    uint64_t end = place_items(state, archive, items, replaced, size, report);
+    const bm_archive_slice *gpu = &archive->slices[(uint32_t)archive->gpu_slice];
+    uint64_t offsets[BM_ARCHIVE_MAX_SLICES];
+    uint64_t file_size = 0;
+    status = place_slices(archive, end, offsets, &file_size);
+    if (status != BM_OK) {
+        goto done;
+    }
+
+    file = calloc(1, file_size > 0 ? file_size : 1);
+    if (file == NULL) {
+        status = BM_ERR_WRITE;
+        goto done;
+    }
+    state->file = file;
+    state->slice_offset = offsets[(uint32_t)archive->gpu_slice];
+
+    start_report(report, section->size, size, archive->size, file_size);
+
+    // The fat header, its arch entries and any bytes up to the first slice,
+    // which keeps its offset, then each other slice and the bytes after the
+    // last one, all unchanged.
+    uint64_t first = archive->size;
+    for (uint32_t i = 0; i < archive->slice_count; i++) {
+        if (archive->slices[i].offset < first) {
+            first = archive->slices[i].offset;
+        }
+    }
+    memcpy(file, archive->bytes, first);
+    uint64_t old_end = 0;
+    uint64_t new_end = 0;
+    for (uint32_t i = 0; i < archive->slice_count; i++) {
+        const bm_archive_slice *slice = &archive->slices[i];
+        uint64_t new_size = (int)i == archive->gpu_slice ? end : slice->size;
+        if ((int)i != archive->gpu_slice) {
+            memcpy(file + offsets[i], archive->bytes + slice->offset, slice->size);
+        }
+        if (slice->offset + slice->size > old_end) {
+            old_end = slice->offset + slice->size;
+            new_end = offsets[i] + new_size;
+        }
+    }
+    memcpy(file + new_end, archive->bytes + old_end, archive->size - old_end);
+
+    copy_items(state, archive->bytes + gpu->offset, replaced, body);
+
+    for (uint32_t i = 0; i < archive->slice_count; i++) {
+        uint64_t entry = archive->fat_entries_offset + (uint64_t)i * FAT_ENTRY_SIZE;
+        const bm_archive_slice *slice = &archive->slices[i];
+        char owner[BM_ARCHIVE_OWNER_BYTES];
+        snprintf(owner, sizeof owner, "slice %u", i);
+        write_be32(file + entry + 8, (uint32_t)offsets[i]);
+        record(state, owner, "offset", entry + 8, 4, 1, 1, slice->offset,
+               offsets[i]);
+        if ((int)i == archive->gpu_slice) {
+            write_be32(file + entry + 12, (uint32_t)end);
+            record(state, owner, "size", entry + 12, 4, 1, 0, slice->size, end);
+        }
+    }
+
+    update_load_commands(state, replaced);
+    status = update_air_tables(state, replaced, body, size);
+    if (status != BM_OK) {
+        goto done;
+    }
+
+    status = bm_archive_parse(rebuilt, file, file_size);
+    if (status != BM_OK) {
+        goto done;
+    }
+
+    if (archive->owns_bytes) {
+        free(archive->bytes);
+    }
+    *archive = *rebuilt;
+    archive->owns_bytes = 1;
+    file = NULL;
+
+done:
+    free(file);
+    free(rebuilt);
+    free(items);
+    free(state);
+    return status;
 }

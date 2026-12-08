@@ -195,6 +195,125 @@ bm_status bm_archive_patch(bm_archive *archive, const char *segment,
 // one gets the mode a plain create would, 0666 less the process umask.
 bm_status bm_archive_write(const bm_archive *archive, const char *path);
 
+// What one span of the GPU slice holds. Every byte of the slice belongs to one
+// item or to the zero padding that aligns the next one.
+typedef enum bm_archive_item_kind {
+    // The Mach-O header and every load command after it.
+    BM_ARCHIVE_ITEM_COMMANDS = 0,
+    BM_ARCHIVE_ITEM_SECTION,
+    BM_ARCHIVE_ITEM_NOTE,
+    BM_ARCHIVE_ITEM_SYMBOLS,
+    BM_ARCHIVE_ITEM_STRINGS,
+    // Bytes no load command names: the tables the AIR notes point into, and
+    // whatever follows the last named item.
+    BM_ARCHIVE_ITEM_BYTES,
+} bm_archive_item_kind;
+
+#define BM_ARCHIVE_MAX_ITEMS                                                   \
+    (2 * (3 + BM_ARCHIVE_MAX_SECTIONS + BM_ARCHIVE_MAX_NOTES) + 1)
+
+typedef struct bm_archive_item {
+    bm_archive_item_kind kind;
+    // Index into sections or notes for those two kinds, 0 otherwise.
+    uint32_t index;
+    // Slice-relative.
+    uint64_t offset;
+    uint64_t size;
+    // Power of two the item's offset stays a multiple of when the slice is laid
+    // out again: its own alignment, capped at what its original offset has, so
+    // a slice laid out with no size change comes out the same.
+    uint32_t align;
+} bm_archive_item;
+
+typedef struct bm_archive_items {
+    uint32_t count;
+    // Sorted by offset. A zero-size section sorts before an item that starts
+    // at the same offset.
+    bm_archive_item items[BM_ARCHIVE_MAX_ITEMS];
+} bm_archive_items;
+
+// Splits the GPU slice into the ordered item list a rebuild lays out again.
+// A gap between two items is padding when it is exactly what aligns the second
+// one and holds only zeros; any other gap becomes a BM_ARCHIVE_ITEM_BYTES item,
+// so no byte is dropped.
+//
+// Returns BM_ERR_ARG for a missing argument or an archive with no GPU slice,
+// and BM_ERR_UNSUPPORTED for a slice this layout cannot carry across a size
+// change: a load command whose fields it does not know, relocation entries,
+// LC_DYSYMTAB tables, or two items that overlap.
+bm_status bm_archive_layout(const bm_archive *archive, bm_archive_items *items);
+
+#define BM_ARCHIVE_MAX_CHANGES 256
+#define BM_ARCHIVE_OWNER_BYTES 48
+
+// One field a rebuild wrote with a new value.
+typedef struct bm_archive_change {
+    // What the field describes, such as "__TEXT,__descriptor",
+    // "note AIR_OBJECT", "slice 1" or "air table".
+    char owner[BM_ARCHIVE_OWNER_BYTES];
+    // The field's name, such as "offset", "address", "size" or "vmsize".
+    const char *field;
+    // Where the field sits in the new file. A field before the replaced
+    // section sits at the same place in the old file.
+    uint64_t file_offset;
+    // 4 or 8 bytes.
+    uint32_t width;
+    // Fat header fields are big-endian; every field inside the slice is
+    // little-endian.
+    int big_endian;
+    // Nonzero for a field that holds a place in the file or in memory, zero for
+    // one that holds a length.
+    int position;
+    uint64_t old_value;
+    uint64_t new_value;
+} bm_archive_change;
+
+typedef struct bm_archive_rebuild {
+    uint64_t old_size;
+    uint64_t new_size;
+    uint64_t old_file_size;
+    uint64_t new_file_size;
+    // Every field written with a new value, and how many of those hold a
+    // position. changes keeps the first BM_ARCHIVE_MAX_CHANGES of them.
+    uint32_t change_count;
+    uint32_t moved_count;
+    bm_archive_change changes[BM_ARCHIVE_MAX_CHANGES];
+} bm_archive_rebuild;
+
+// Replaces the bytes of one section of the GPU slice with size bytes of body,
+// which may be longer or shorter than what the section holds, and lays the
+// slice out again from its item list. Nothing is shifted in place: every item
+// is copied to an offset computed from the end of the item before it and its
+// alignment.
+//
+// The rebuild rewrites the section's size; the offset and address of every
+// later section; the file range and vmsize of each segment that holds a moved
+// item; every LC_NOTE offset; LC_SYMTAB symoff and stroff; the value of every
+// symbol in a section that moved; and each (offset, length) pair in the AIR
+// tables that names a section. The replaced section's length follows the rule
+// its old one kept: a length the old bytes record for themselves (a Mach-O
+// image's extent, a metallib header's file size) becomes what body records,
+// or size when body records none, and any other length keeps its distance from
+// the section's size. The fat header gives the GPU slice its new size and each
+// later slice a new offset at its own alignment; the bytes of every other
+// slice, and any bytes between the arch entries and the first slice, stay as
+// they were.
+//
+// The new image must pass bm_archive_parse before it replaces the old one, so a
+// failure of any kind leaves archive as it was. On success archive owns the new
+// image and releases it on bm_archive_close, and a buffer the archive only
+// borrowed is left untouched. report, when it is not NULL, receives the sizes
+// and every changed field.
+//
+// Returns BM_ERR_ARG for a missing argument, an empty body, an archive with no
+// GPU slice, a section the slice lacks, a zero fill section, or a body too
+// short to keep its section's distance between length and size;
+// BM_ERR_UNSUPPORTED for a slice bm_archive_layout refuses or a result that a
+// 32-bit fat header cannot describe.
+bm_status bm_archive_replace_section(bm_archive *archive, const char *segment,
+                                     const char *name, const void *body,
+                                     size_t size, bm_archive_rebuild *report);
+
 // Compiles the Metal source in source_path and serializes the compute pipeline
 // for function from it into a new binary archive at out_path, with the same
 // layout Metal itself writes on this machine.
