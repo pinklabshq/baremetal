@@ -5,11 +5,16 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/wait.h>
 
 #include <baremetal/baremetal.h>
 
 #ifndef BM_KERNEL_PATH
 #define BM_KERNEL_PATH "tests/kernels/stream.metal"
+#endif
+
+#ifndef BM_BINARY
+#define BM_BINARY "bm"
 #endif
 
 static int failures;
@@ -355,10 +360,103 @@ static void check_hw(void)
     bm_stream_results_free(&results);
 }
 
+// Runs command through the shell and returns its exit status, keeping what it
+// wrote to standard output and standard error in out. A minute of CPU time
+// stops a command that should have refused but sweeps instead.
+static int run_command(const char *command, char *out, size_t capacity)
+{
+    char line[1024];
+    snprintf(line, sizeof line, "ulimit -t 60; %s 2>&1", command);
+    FILE *pipe = popen(line, "r");
+    if (pipe == NULL) {
+        return -1;
+    }
+    size_t used = 0;
+    int ch;
+    while ((ch = fgetc(pipe)) != EOF) {
+        if (used + 1 < capacity) {
+            out[used++] = (char)ch;
+        }
+    }
+    out[used] = '\0';
+    int status = pclose(pipe);
+    return status != -1 && WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+}
+
+// Usage errors exit 2 before anything is measured, a size past the
+// recommended working set names it, and a run that fits succeeds.
+static void check_cli(void)
+{
+    bm_device_info info;
+    CHECK(bm_device_info_read(&info) == BM_OK);
+    char working_set[32];
+    snprintf(working_set, sizeof working_set, "%zu bytes",
+             info.gpu_working_set_bytes);
+
+    char out[8192];
+    CHECK(run_command(BM_BINARY " mem bandwidth --max-size 64GiB", out,
+                      sizeof out) == 2);
+    CHECK(strstr(out, "recommended working set") != NULL);
+    CHECK(strstr(out, working_set) != NULL);
+
+    // The GPU holds three arrays and a staging copy, so the first refused
+    // size is the smallest power of two past a quarter of the working set.
+    uint64_t refused = 1;
+    while (refused <= info.gpu_working_set_bytes / 4) {
+        refused <<= 1;
+    }
+    char command[256];
+    snprintf(command, sizeof command,
+             "%s mem bandwidth --max-size %" PRIu64, BM_BINARY, refused);
+    CHECK(run_command(command, out, sizeof out) == 2);
+    char needs[64];
+    snprintf(needs, sizeof needs, "needs 4 arrays of %" PRIu64 " bytes",
+             refused);
+    CHECK(strstr(out, needs) != NULL);
+
+    // Small arrays run past the 273 GB/s ceiling from the caches, which is
+    // no failure, and of two targets the last one runs.
+    int code = run_command(BM_BINARY " mem bandwidth --target cpu --target gpu"
+                                     " --max-size 2MiB",
+                           out, sizeof out);
+    if (code != 0) {
+        fprintf(stderr, "%s", out);
+    }
+    CHECK(code == 0);
+    CHECK(strstr(out, "mem.stream.triad.gpu size=2MiB ") != NULL);
+    CHECK(strstr(out, ".cpu ") == NULL);
+
+    static const char *const usage_errors[] = {
+        " mem",
+        " mem latency",
+        " mem bandwidth --target fpga",
+        " mem bandwidth --max-size 512KiB",
+        " mem bandwidth --max-size 1TB",
+        " mem bandwidth --max-size",
+        " mem bandwidth --sizes 1",
+    };
+    for (size_t i = 0; i < sizeof usage_errors / sizeof usage_errors[0];
+         i++) {
+        snprintf(command, sizeof command, "%s%s", BM_BINARY, usage_errors[i]);
+        code = run_command(command, out, sizeof out);
+        if (code != 2) {
+            fprintf(stderr, "'%s' exited %d\n", command, code);
+        }
+        CHECK(code == 2);
+    }
+    CHECK(run_command(BM_BINARY " mem bandwidth --help", out, sizeof out) ==
+          0);
+    CHECK(strstr(out, "--max-size") != NULL);
+    CHECK(run_command(BM_BINARY " --help", out, sizeof out) == 0);
+    CHECK(strstr(out, "  mem ") != NULL);
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 1 && strcmp(argv[1], "hw") == 0) {
         check_hw();
+    } else if (argc > 1 && strcmp(argv[1], "cli") == 0) {
+        check_cli();
     } else {
         check_bytes();
         check_expected();

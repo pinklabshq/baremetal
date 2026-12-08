@@ -161,9 +161,13 @@ add_test(NAME isa_doc COMMAND isa_length doc)
 
 # The byte counts, the GB/s conversion, the closed form and the cluster summary
 # need no hardware; one run of every operation at 8 MiB on the CPU and the GPU
-# does.
+# does, and so does the command, which reads the GPU's working set and runs a
+# small sweep.
 bm_add_test(test_bandwidth SOURCES test_bandwidth.c)
 target_compile_definitions(test_bandwidth PRIVATE
+  BM_BINARY="$<TARGET_FILE:bm>"
   BM_KERNEL_PATH="${CMAKE_SOURCE_DIR}/tests/kernels/stream.metal")
+add_dependencies(test_bandwidth bm)
 add_test(NAME bandwidth_hw COMMAND test_bandwidth hw)
-set_tests_properties(bandwidth_hw PROPERTIES LABELS hw)
+add_test(NAME bandwidth_cli COMMAND test_bandwidth cli)
+set_tests_properties(bandwidth_hw bandwidth_cli PROPERTIES LABELS hw)
