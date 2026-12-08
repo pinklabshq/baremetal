@@ -78,7 +78,12 @@ static int section_has_bytes(uint32_t flags)
            type != SECTION_TYPE_THREAD_LOCAL_ZEROFILL;
 }
 
-static bm_status parse_slice(bm_archive *archive, const bm_archive_slice *slice)
+// A strict walk is the one every archive gets. The object image inside
+// __compute names each section after a segment of its own while its one
+// segment command is unnamed, and its later sections sit past that command's
+// file range, so a walk of that image skips those two rules.
+static bm_status parse_slice(bm_archive *archive, const bm_archive_slice *slice,
+                             int strict)
 {
     const unsigned char *mach = archive->bytes + slice->offset;
     uint64_t limit = slice->size;
@@ -174,7 +179,7 @@ static bm_status parse_slice(bm_archive *archive, const bm_archive_slice *slice)
                 copy_name(section->segment, header + 16);
                 // A section belongs to the segment whose command carries it,
                 // and a lookup by name expects the two to agree.
-                if (strcmp(section->segment, segment->name) != 0) {
+                if (strict && strcmp(section->segment, segment->name) != 0) {
                     return BM_ERR_FORMAT;
                 }
                 for (uint32_t p = 0; p < archive->section_count; p++) {
@@ -204,7 +209,8 @@ static bm_status parse_slice(bm_archive *archive, const bm_archive_slice *slice)
                 if (!range_fits(section->offset, section->size, limit)) {
                     return BM_ERR_FORMAT;
                 }
-                if (section_has_bytes(section->flags) && segment->size > 0) {
+                if (strict && section_has_bytes(section->flags) &&
+                    segment->size > 0) {
                     if (section->offset < segment->offset ||
                         !range_fits(section->offset - segment->offset,
                                     section->size, segment->size)) {
@@ -359,8 +365,8 @@ static bm_status parse_image(bm_archive *archive, unsigned char *bytes,
         return BM_OK;
     }
 
-    return parse_slice(archive,
-                       &archive->slices[(uint32_t)archive->gpu_slice]);
+    return parse_slice(archive, &archive->slices[(uint32_t)archive->gpu_slice],
+                       1);
 }
 
 bm_status bm_archive_parse(bm_archive *archive, unsigned char *bytes,
@@ -1383,6 +1389,84 @@ bm_status bm_archive_replace_section(bm_archive *archive, const char *segment,
 done:
     free(file);
     free(rebuilt);
+    free(items);
+    free(state);
+    return status;
+}
+
+bm_status bm_archive_replace_image_section(const void *image, size_t size,
+                                           const char *segment,
+                                           const char *name, const void *body,
+                                           size_t body_size, unsigned char **out,
+                                           size_t *out_size,
+                                           bm_archive_rebuild *report)
+{
+    if (image == NULL || segment == NULL || name == NULL || out == NULL ||
+        out_size == NULL || body == NULL || body_size == 0) {
+        return BM_ERR_ARG;
+    }
+    *out = NULL;
+    *out_size = 0;
+    const unsigned char *bytes = image;
+    if (size < MACH_HEADER_64_SIZE || read_le32(bytes) != MH_MAGIC_64) {
+        return BM_ERR_FORMAT;
+    }
+
+    rebuild_state *state = calloc(1, sizeof *state);
+    bm_archive_items *items = calloc(1, sizeof *items);
+    bm_archive *view = calloc(1, sizeof *view);
+    bm_archive *check = calloc(1, sizeof *check);
+    unsigned char *file = NULL;
+    bm_status status = BM_ERR_WRITE;
+    if (state == NULL || items == NULL || view == NULL || check == NULL) {
+        goto done;
+    }
+
+    bm_archive_slice slice = {.cputype = read_le32(bytes + 4), .size = size};
+    view->bytes = (unsigned char *)bytes;
+    view->size = size;
+    status = parse_slice(view, &slice, 0);
+    if (status != BM_OK) {
+        goto done;
+    }
+    const bm_archive_section *section =
+        bm_archive_find_section(view, segment, name);
+    if (section == NULL || !section_has_bytes(section->flags)) {
+        status = BM_ERR_ARG;
+        goto done;
+    }
+    uint32_t replaced = (uint32_t)(section - view->sections);
+
+    status = layout_image(view, bytes, size, items);
+    if (status != BM_OK) {
+        goto done;
+    }
+    uint64_t end = place_items(state, view, items, replaced, body_size, report);
+    file = calloc(1, end > 0 ? end : 1);
+    if (file == NULL) {
+        status = BM_ERR_WRITE;
+        goto done;
+    }
+    state->file = file;
+    start_report(report, section->size, body_size, size, end);
+    copy_items(state, bytes, replaced, body);
+    update_load_commands(state, replaced);
+
+    bm_archive_slice rebuilt = {.cputype = slice.cputype, .size = end};
+    check->bytes = file;
+    check->size = end;
+    status = parse_slice(check, &rebuilt, 0);
+    if (status != BM_OK) {
+        goto done;
+    }
+    *out = file;
+    *out_size = (size_t)end;
+    file = NULL;
+
+done:
+    free(file);
+    free(check);
+    free(view);
     free(items);
     free(state);
     return status;

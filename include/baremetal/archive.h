@@ -314,6 +314,26 @@ bm_status bm_archive_replace_section(bm_archive *archive, const char *segment,
                                      const char *name, const void *body,
                                      size_t size, bm_archive_rebuild *report);
 
+// Does for a Mach-O image held in memory what bm_archive_replace_section does
+// for the GPU slice, minus the AIR tables and the fat header, which an image on
+// its own lacks. Made for the object image __TEXT,__compute holds: growing its
+// __TEXT,__text moves __GPU_METADATA and every metadata section after it, the
+// symbol and string tables, and the segment's filesize and vmsize. That image
+// names sections after segments its one unnamed segment command does not, and
+// places sections past that command's file range, so neither is refused here.
+//
+// On success *out holds a new image of *out_size bytes that the caller frees;
+// image is not changed. Returns BM_ERR_ARG for a missing argument, an empty
+// body, a section the image lacks or a zero fill section, BM_ERR_FORMAT for
+// bytes that are not
+// a 64-bit Mach-O image, and BM_ERR_UNSUPPORTED as bm_archive_layout does.
+bm_status bm_archive_replace_image_section(const void *image, size_t size,
+                                           const char *segment,
+                                           const char *name, const void *body,
+                                           size_t body_size, unsigned char **out,
+                                           size_t *out_size,
+                                           bm_archive_rebuild *report);
+
 // Compiles the Metal source in source_path and serializes the compute pipeline
 // for function from it into a new binary archive at out_path, with the same
 // layout Metal itself writes on this machine.
