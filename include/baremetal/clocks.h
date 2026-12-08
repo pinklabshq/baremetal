@@ -227,6 +227,14 @@ bm_status bm_clocks_cluster_shares(const bm_clock_snapshot *snapshot,
                                    size_t index, double *busy,
                                    double *counted);
 
+// Writes each CPU cluster's busy share of its span to out, as
+// "cpu_busy=ECPU:0.251,PCPU:0.000,PCPU1:0.011", then " cpu_stalled=" and the
+// stalled clusters with their uncounted shares, as "PCPU1:0.320", or "none".
+// A cluster without a span reads "null", and both lists read "null" when the
+// snapshot holds no CPU residency. Returns BM_OK, BM_ERR_ARG for a null
+// argument, or BM_ERR_WRITE when out fails.
+bm_status bm_clocks_write_cpu_busy(FILE *out, const bm_clock_snapshot *snapshot);
+
 // Decodes the first table of an sgx node's "perf-states" property into mhz:
 // count entries, each a frequency in Hz and then a voltage in mV, both 32-bit
 // little-endian, so entry i starts at byte 8 * i. Returns BM_OK, BM_ERR_ARG for

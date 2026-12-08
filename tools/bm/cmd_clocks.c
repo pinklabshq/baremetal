@@ -28,8 +28,15 @@ static void clocks_usage(FILE *out)
             "energy, and\neach CPU cluster's state residency from IOReport "
             "before and after the\ninterval, and prints one line:\n\n"
             "  clocks interval_ms=<n> gpu_mhz_mean=<n> gpu_energy_mj=<n> "
-            "gpu_w=<n>\n         cpu_energy=null "
+            "gpu_w=<n>\n         cpu_busy=<cluster>:<share>,... "
+            "cpu_stalled=<cluster>:<share>,... | none\n         cpu_energy=null "
             "cpu_energy_reason=\"" BM_CLOCKS_CPU_ENERGY_REASON "\"\n\n"
+            "cpu_busy is each cluster's time outside DOWN and IDLE as a share "
+            "of the span\nits counters cover. The P clusters' counters can "
+            "stall and leave time\nuncounted that may have been busy; "
+            "cpu_stalled lists the clusters with more\nthan 2%% of the span "
+            "uncounted and that share, so busy is a lower bound and\nbusy "
+            "plus the uncounted share an upper bound.\n\n"
             "With --sudo-power, cpu_energy_mj=<n> takes the place of the "
             "two cpu_energy\nfields.\n\n"
             "  --interval-ms <n>  length of the interval, 1 to %u; default "
@@ -132,6 +139,10 @@ static int print_line(uint32_t interval_ms, const bm_clock_snapshot *s)
                s->gpu_w);
     } else {
         printf(" gpu_energy_mj=null gpu_w=null");
+    }
+    printf(" ");
+    if (bm_clocks_write_cpu_busy(stdout, s) != BM_OK) {
+        return 0;
     }
     if (s->has_cpu_energy) {
         printf(" cpu_energy_mj=%.3f\n", s->cpu_energy_nj / 1e6);

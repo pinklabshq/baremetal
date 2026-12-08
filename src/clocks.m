@@ -483,6 +483,45 @@ bm_status bm_clocks_cluster_shares(const bm_clock_snapshot *snapshot,
     return BM_OK;
 }
 
+bm_status bm_clocks_write_cpu_busy(FILE *out, const bm_clock_snapshot *snapshot)
+{
+    if (out == NULL || snapshot == NULL) {
+        return BM_ERR_ARG;
+    }
+    if (!snapshot->has_cpu_residency) {
+        BM_WRITE(fputs("cpu_busy=null cpu_stalled=null", out));
+        return BM_OK;
+    }
+    BM_WRITE(fputs("cpu_busy=", out));
+    for (size_t i = 0; i < snapshot->cpu_cluster_count; i++) {
+        double busy = 0;
+        double counted = 0;
+        BM_WRITE(fprintf(out, "%s%s:", i == 0 ? "" : ",",
+                         snapshot->cpu_clusters[i].name));
+        if (bm_clocks_cluster_shares(snapshot, i, &busy, &counted) == BM_OK) {
+            BM_WRITE(fprintf(out, "%.3f", busy));
+        } else {
+            BM_WRITE(fputs("null", out));
+        }
+    }
+    BM_WRITE(fputs(" cpu_stalled=", out));
+    int stalled = 0;
+    for (size_t i = 0; i < snapshot->cpu_cluster_count; i++) {
+        const bm_cpu_cluster *cluster = &snapshot->cpu_clusters[i];
+        if (cluster->stalled && cluster->span_ns != 0) {
+            BM_WRITE(fprintf(out, "%s%s:%.3f", stalled == 0 ? "" : ",",
+                             cluster->name,
+                             (double)cluster->uncounted_ns /
+                                 (double)cluster->span_ns));
+            stalled++;
+        }
+    }
+    if (stalled == 0) {
+        BM_WRITE(fputs("none", out));
+    }
+    return BM_OK;
+}
+
 // The latest element timestamp of channel's RawElements, or 0 when the
 // channel carries none this can read.
 static uint64_t channel_stamp(NSDictionary *channel)

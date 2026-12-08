@@ -410,6 +410,49 @@ static void check_recorded(void)
     CHECK(bm_clocks_cluster_shares(NULL, 0, &busy, &counted) == BM_ERR_ARG);
 }
 
+static void line_of(const bm_clock_snapshot *snapshot, char *line, size_t size)
+{
+    FILE *out = fmemopen(line, size, "w");
+    CHECK(out != NULL);
+    if (out == NULL) {
+        line[0] = '\0';
+        return;
+    }
+    CHECK(bm_clocks_write_cpu_busy(out, snapshot) == BM_OK);
+    fclose(out);
+}
+
+// bm clocks prints this line: each cluster's busy share of its span, which
+// leaves out uncounted time, and the stalled clusters with their uncounted
+// share. The 5.4 s stretch above, whose second P cluster stalled.
+static void check_cpu_busy_line(void)
+{
+    const uint64_t t0 = 11905811056399ull;
+    const struct recorded_cluster long_run[] = {
+        {"ECPU", 2159.865, 3269.123, t0, t0 + 130295712},
+        {"PCPU", 2055.879, 3275.269, t0 + 7, t0 + 7 + 130295688},
+        {"PCPU1", 2226.295, 1623.696, t0 + 14, t0 + 14 + 130295712},
+    };
+    bm_clock_snapshot snapshot;
+    load_recorded(&snapshot, 5428628000ull, long_run, 3);
+    char line[256];
+    line_of(&snapshot, line, sizeof line);
+    CHECK(strcmp(line, "cpu_busy=ECPU:0.602,PCPU:0.603,PCPU1:0.299 "
+                       "cpu_stalled=PCPU1:0.291") == 0);
+
+    snapshot.cpu_clusters[2].stalled = 0;
+    snapshot.cpu_clusters[0].span_ns = 0;
+    line_of(&snapshot, line, sizeof line);
+    CHECK(strcmp(line, "cpu_busy=ECPU:null,PCPU:0.603,PCPU1:0.299 "
+                       "cpu_stalled=none") == 0);
+
+    snapshot.has_cpu_residency = 0;
+    line_of(&snapshot, line, sizeof line);
+    CHECK(strcmp(line, "cpu_busy=null cpu_stalled=null") == 0);
+    CHECK(bm_clocks_write_cpu_busy(NULL, &snapshot) == BM_ERR_ARG);
+    CHECK(bm_clocks_write_cpu_busy(stdout, NULL) == BM_ERR_ARG);
+}
+
 static int parses_as_json(const char *path)
 {
     char command[512];
@@ -873,6 +916,7 @@ int main(int argc, char **argv)
         check_freq_table();
         check_raw_timestamp();
         check_recorded();
+        check_cpu_busy_line();
         check_writer();
     }
 
