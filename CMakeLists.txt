@@ -58,6 +58,7 @@ set(BAREMETAL_SOURCES
   src/gpu_confirm.m
   src/isa/asm.c
   src/gpu_chase.m
+  src/gpu_saxpy.m
 )
 
 # One line per tool source file. Each subcommand adds its own cmd_<name>.c.
