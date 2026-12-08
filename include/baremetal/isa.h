@@ -165,13 +165,22 @@ bm_status bm_isa_encode(const bm_isa_encoding *row, const uint64_t *values,
 float bm_isa_float_decode(uint64_t field);
 bm_status bm_isa_float_encode(float value, uint64_t *field);
 
+// Whether confirm rows cover value in field number field of row. A field
+// proved by its confirm rows covers every value it holds, except where the
+// rows proved only part of it: ld's idx is 8 bits wide, yet only its low 6
+// bits, r0 to r63, behave as a register number the way every other register
+// field does. A field no confirm row proved covers none.
+int bm_isa_value_confirmed(const bm_isa_encoding *row, size_t field,
+                           uint64_t value);
+
 // Writes "<mnemonic> <operands>" for insn into out. A set flag field follows
 // the mnemonic as .<name>. The operands are the other fields in row order,
 // comma separated: registers as r<n>, uniform registers
 // as u<n>, floats as a decimal with an f suffix, other values in decimal.
 // Fields of kind BM_ISA_FIELD_UNKNOWN follow as unk<n>=0x<hex>, and only when
 // nonzero; their name already says nothing is known of them. With mark set,
-// any other field no confirm row has proved ends with '?'.
+// any other field whose value bm_isa_value_confirmed does not cover ends
+// with '?'.
 // bytes, the instruction's own bytes, give the .raw line of an instruction
 // no row matches. BM_ERR_RANGE when out is too small.
 bm_status bm_isa_format(const bm_insn *insn, const unsigned char *bytes,

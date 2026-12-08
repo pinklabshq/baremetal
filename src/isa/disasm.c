@@ -28,6 +28,35 @@ bm_status bm_isa_decode(const unsigned char *bytes, size_t available,
     return BM_OK;
 }
 
+// Fields whose confirm rows proved only the values up to highest.
+static const struct {
+    const char *mnemonic;
+    const char *field;
+    uint64_t highest;
+} partly_confirmed[] = {
+    // Bits 46 and 47 of the index: the compiler sets bit 47 after an iadd
+    // (r128 to r186 in the corpus), and flipping it changes every element in
+    // a way no confirm row predicts.
+    {"ld", "idx", 63},
+};
+
+int bm_isa_value_confirmed(const bm_isa_encoding *row, size_t field,
+                           uint64_t value)
+{
+    if (row == NULL || field >= row->field_count ||
+        row->fields[field].confirm == NULL) {
+        return 0;
+    }
+    for (size_t p = 0; p < sizeof partly_confirmed / sizeof partly_confirmed[0];
+         p++) {
+        if (strcmp(row->mnemonic, partly_confirmed[p].mnemonic) == 0 &&
+            strcmp(row->fields[field].name, partly_confirmed[p].field) == 0) {
+            return value <= partly_confirmed[p].highest;
+        }
+    }
+    return 1;
+}
+
 struct text {
     char *out;
     size_t size;
@@ -71,14 +100,15 @@ bm_status bm_isa_format(const bm_insn *insn, const unsigned char *bytes,
         const bm_isa_field *field = &row->fields[f];
         if (field->kind == BM_ISA_FIELD_FLAG && insn->values[f] != 0) {
             put(&t, ".%s%s", field->name,
-                mark && field->confirm == NULL ? "?" : "");
+                mark && !bm_isa_value_confirmed(row, f, 1) ? "?" : "");
         }
     }
     size_t operands = 0;
     for (size_t f = 0; f < row->field_count; f++) {
         const bm_isa_field *field = &row->fields[f];
         uint64_t value = insn->values[f];
-        const char *unconfirmed = mark && field->confirm == NULL ? "?" : "";
+        const char *unconfirmed =
+            mark && !bm_isa_value_confirmed(row, f, value) ? "?" : "";
         if (field->kind == BM_ISA_FIELD_UNKNOWN ||
             field->kind == BM_ISA_FIELD_FLAG) {
             continue;
