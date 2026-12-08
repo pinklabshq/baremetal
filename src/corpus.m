@@ -725,6 +725,78 @@ bm_corpus_entry *bm_corpus_find(const char *name)
     return NULL;
 }
 
+int bm_corpus_reads_constant(const bm_corpus_entry *entry)
+{
+    return entry != NULL && entry->source == NULL &&
+           !op_is_unary((corpus_op)entry->op);
+}
+
+// The function a row of the base kernel computes, with every spelling that
+// computes the same thing brought to one form.
+typedef struct corpus_function {
+    bm_corpus_type type;
+    corpus_op op;
+    double constant;
+    uint32_t live;
+    uint32_t offset;
+    char buffer;
+    uint32_t position;
+} corpus_function;
+
+static corpus_function function_of(const bm_corpus_entry *entry)
+{
+    corpus_function function;
+    memset(&function, 0, sizeof function);
+    function.type = entry->type;
+    function.op = (corpus_op)entry->op;
+    function.live = entry->live;
+    function.offset = entry->offset;
+    function.buffer = entry->buffer;
+    function.position = entry->position;
+
+    switch (entry->type) {
+    case BM_CORPUS_TYPE_F32:
+        function.constant = entry->constant;
+        break;
+    case BM_CORPUS_TYPE_F16:
+        function.constant = (double)(_Float16)entry->constant;
+        break;
+    default:
+        function.constant = (double)(int64_t)entry->constant;
+        if (function.op == CORPUS_OP_IADD) {
+            function.op = CORPUS_OP_ADD;
+        } else if (function.op == CORPUS_OP_IMUL) {
+            function.op = CORPUS_OP_MUL;
+        }
+        break;
+    }
+    if (function.op == CORPUS_OP_SUB) {
+        function.op = CORPUS_OP_ADD;
+        function.constant = -function.constant;
+    }
+    if (op_is_unary(function.op)) {
+        function.constant = 0.0;
+    }
+    return function;
+}
+
+int bm_corpus_same_function(const bm_corpus_entry *first,
+                            const bm_corpus_entry *second)
+{
+    if (first == NULL || second == NULL) {
+        return 0;
+    }
+    if (first->source != NULL || second->source != NULL) {
+        return first->source == second->source;
+    }
+    corpus_function left = function_of(first);
+    corpus_function right = function_of(second);
+    return left.type == right.type && left.op == right.op &&
+           left.constant == right.constant && left.live == right.live &&
+           left.offset == right.offset && left.buffer == right.buffer &&
+           left.position == right.position;
+}
+
 void bm_corpus_sha256(const void *bytes, size_t size, char out[65])
 {
     static const unsigned char empty = 0;
@@ -1557,4 +1629,475 @@ bm_status bm_corpus_check(const char *directory, const char *arch,
     }
     free(generated);
     return BM_OK;
+}
+
+// A value spread over every bit, so the inputs of nearby and distant indices
+// are unrelated and no offset the address axis reads lands on a repeat.
+static uint32_t mix(uint32_t value)
+{
+    value ^= value >> 16;
+    value *= 0x7feb352du;
+    value ^= value >> 15;
+    value *= 0x846ca68bu;
+    value ^= value >> 16;
+    return value;
+}
+
+// The inputs every run reads. x holds values of both signs above and below one
+// that are not powers of two, and y holds signed powers of two, so every
+// operation gives a different answer from every other and K times y is exact
+// for every literal: fusing it into the add the row does is rounded once either
+// way. Every value is exact in half, and none is zero, so no chain meets 0
+// times infinity.
+static void fill_inputs(bm_corpus_type type, void *x, void *y, uint32_t stride)
+{
+    static const float float_x[] = {0.75f,  -1.25f, 1.75f,  -2.25f,
+                                    2.75f,  -3.25f, 3.75f,  -1.5f,
+                                    -0.75f, 1.25f,  -1.75f, 2.25f,
+                                    -2.75f, 3.25f,  -3.75f, 1.5f};
+    static const float float_y[] = {0.5f, -1.0f, 2.0f, -4.0f,
+                                    -0.5f, 1.0f, -2.0f, 4.0f};
+    static const int32_t int_x[] = {1,  -2, 3,  -5, 6,  -7, 9,  -11,
+                                    -1, 2,  -3, 5,  -6, 7,  -9, 11};
+    static const int32_t int_y[] = {1, -2, 4, -8, -1, 2, -4, 8};
+    static const uint32_t uint_x[] = {3u,  5u,          6u,  7u,
+                                      9u,  11u,         13u, 0x80000003u,
+                                      17u, 0xfffffff5u, 19u, 0x7ffffffdu,
+                                      23u, 0xc0000001u, 29u, 0x90000000u};
+    static const uint32_t uint_y[] = {1u, 2u, 4u, 8u, 3u, 5u, 6u, 7u};
+
+    for (uint32_t i = 0; i < stride; i++) {
+        uint32_t first = mix(i) % 16u;
+        uint32_t second = mix(i ^ 0x9e3779b9u) % 8u;
+        switch (type) {
+        case BM_CORPUS_TYPE_F32:
+            ((float *)x)[i] = float_x[first];
+            ((float *)y)[i] = float_y[second];
+            break;
+        case BM_CORPUS_TYPE_F16:
+            ((_Float16 *)x)[i] = (_Float16)float_x[first];
+            ((_Float16 *)y)[i] = (_Float16)float_y[second];
+            break;
+        case BM_CORPUS_TYPE_I32:
+            ((int32_t *)x)[i] = int_x[first];
+            ((int32_t *)y)[i] = int_y[second];
+            break;
+        case BM_CORPUS_TYPE_U32:
+            ((uint32_t *)x)[i] = uint_x[first];
+            ((uint32_t *)y)[i] = uint_y[second];
+            break;
+        case BM_CORPUS_TYPE_I16:
+            ((int16_t *)x)[i] = (int16_t)int_x[first];
+            ((int16_t *)y)[i] = (int16_t)int_y[second];
+            break;
+        }
+    }
+}
+
+void bm_corpus_output_free(bm_corpus_output *output)
+{
+    if (output == NULL) {
+        return;
+    }
+    free(output->x);
+    free(output->y);
+    free(output->out);
+    output->x = NULL;
+    output->y = NULL;
+    output->out = NULL;
+}
+
+static bm_status allocate_output(const bm_corpus_entry *entry,
+                                 uint32_t elements, bm_corpus_output *output)
+{
+    memset(output, 0, sizeof *output);
+    output->type = entry->type;
+    output->elements = elements;
+    output->stride = elements + BM_CORPUS_HEADROOM;
+    size_t bytes = (size_t)output->stride * bm_corpus_type_size(entry->type);
+    output->x = calloc(1, bytes);
+    output->y = calloc(1, bytes);
+    output->out = calloc(1, bytes);
+    if (output->x == NULL || output->y == NULL || output->out == NULL) {
+        bm_corpus_output_free(output);
+        return BM_ERR_MEMORY;
+    }
+    fill_inputs(entry->type, output->x, output->y, output->stride);
+    return BM_OK;
+}
+
+static bm_status run_pipeline(id<MTLDevice> device,
+                              id<MTLComputePipelineState> pipeline,
+                              bm_corpus_output *output, char *message,
+                              size_t message_size)
+{
+    NSUInteger maximum = pipeline.maxTotalThreadsPerThreadgroup;
+    if (maximum < BM_CORPUS_SIMD_WIDTH) {
+        set_message(message, message_size,
+                    "the pipeline runs fewer than one SIMD group");
+        return BM_ERR_UNSUPPORTED;
+    }
+    NSUInteger width = maximum < BM_CORPUS_THREADS_PER_GROUP
+                           ? maximum
+                           : BM_CORPUS_THREADS_PER_GROUP;
+    width -= width % BM_CORPUS_SIMD_WIDTH;
+    output->threads_per_group = (uint32_t)width;
+
+    size_t bytes = (size_t)output->stride * bm_corpus_type_size(output->type);
+    float a = 2.0f;
+    id<MTLBuffer> out_buffer =
+        [device newBufferWithBytes:output->out
+                            length:bytes
+                           options:MTLResourceStorageModeShared];
+    id<MTLBuffer> x_buffer =
+        [device newBufferWithBytes:output->x
+                            length:bytes
+                           options:MTLResourceStorageModeShared];
+    id<MTLBuffer> y_buffer =
+        [device newBufferWithBytes:output->y
+                            length:bytes
+                           options:MTLResourceStorageModeShared];
+    id<MTLBuffer> a_buffer =
+        [device newBufferWithBytes:&a
+                            length:sizeof a
+                           options:MTLResourceStorageModeShared];
+    if (out_buffer == nil || x_buffer == nil || y_buffer == nil ||
+        a_buffer == nil) {
+        set_message(message, message_size, "Metal did not allocate a buffer");
+        return BM_ERR_MEMORY;
+    }
+
+    id<MTLCommandQueue> queue = [device newCommandQueue];
+    id<MTLCommandBuffer> command = [queue commandBuffer];
+    id<MTLComputeCommandEncoder> encoder = [command computeCommandEncoder];
+    [encoder setComputePipelineState:pipeline];
+    [encoder setBuffer:out_buffer offset:0 atIndex:0];
+    [encoder setBuffer:x_buffer offset:0 atIndex:1];
+    [encoder setBuffer:y_buffer offset:0 atIndex:2];
+    [encoder setBuffer:a_buffer offset:0 atIndex:3];
+    [encoder dispatchThreads:MTLSizeMake(output->elements, 1, 1)
+        threadsPerThreadgroup:MTLSizeMake(width, 1, 1)];
+    [encoder endEncoding];
+    [command commit];
+    [command waitUntilCompleted];
+    if (command.status != MTLCommandBufferStatusCompleted) {
+        set_error_message(message, message_size, command.error,
+                          "the command buffer did not complete");
+        return BM_ERR_METAL;
+    }
+    memcpy(output->out, out_buffer.contents, bytes);
+    return BM_OK;
+}
+
+bm_status bm_corpus_execute(const bm_corpus_entry *entry,
+                            const char *archive_path, uint32_t elements,
+                            bm_corpus_output *output, char *message,
+                            size_t message_size)
+{
+    if (entry == NULL || archive_path == NULL || output == NULL ||
+        elements == 0) {
+        return BM_ERR_ARG;
+    }
+    bm_status status = allocate_output(entry, elements, output);
+    if (status != BM_OK) {
+        return status;
+    }
+
+    @autoreleasepool {
+        NSError *error = nil;
+        id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+        if (device == nil) {
+            set_message(message, message_size,
+                        "this machine has no Metal device");
+            status = BM_ERR_METAL;
+        }
+
+        id<MTLFunction> function = nil;
+        if (status == BM_OK) {
+            function =
+                compile_function(device, entry, &status, message, message_size);
+        }
+
+        id<MTLBinaryArchive> archive = nil;
+        if (status == BM_OK) {
+            MTLBinaryArchiveDescriptor *descriptor =
+                [MTLBinaryArchiveDescriptor new];
+            descriptor.url = [NSURL
+                fileURLWithPath:[NSString stringWithUTF8String:archive_path]];
+            archive = [device newBinaryArchiveWithDescriptor:descriptor
+                                                       error:&error];
+            if (archive == nil) {
+                set_error_message(message, message_size, error,
+                                  "Metal did not open the archive");
+                status = BM_ERR_METAL;
+            }
+        }
+
+        // Without the option a miss compiles the function from source and runs
+        // it, which would hide a patch behind the code it was meant to replace.
+        id<MTLComputePipelineState> pipeline = nil;
+        if (status == BM_OK) {
+            MTLComputePipelineDescriptor *descriptor =
+                [MTLComputePipelineDescriptor new];
+            descriptor.computeFunction = function;
+            descriptor.binaryArchives = @[ archive ];
+            pipeline = [device
+                newComputePipelineStateWithDescriptor:descriptor
+                                              options:
+                                                  MTLPipelineOptionFailOnBinaryArchiveMiss
+                                           reflection:nil
+                                                error:&error];
+            if (pipeline == nil) {
+                set_error_message(message, message_size, error,
+                                  "the archive holds no pipeline for the row");
+                status = BM_ERR_METAL;
+            }
+        }
+
+        if (status == BM_OK) {
+            status = run_pipeline(device, pipeline, output, message,
+                                  message_size);
+        }
+    }
+
+    if (status != BM_OK) {
+        bm_corpus_output_free(output);
+    }
+    return status;
+}
+
+// Writes the file at body_path over the row's code in the archive. The file
+// must be exactly as long as the code it replaces.
+static bm_status patch_body(const char *archive_path, const char *body_path,
+                            char *message, size_t message_size)
+{
+    bm_archive archive;
+    bm_archive_section *compute = NULL;
+    bm_corpus_code code;
+    bm_status status = open_code(archive_path, &archive, &compute, &code,
+                                 message, message_size);
+    if (status != BM_OK) {
+        return status;
+    }
+
+    size_t size = 0;
+    unsigned char *body = read_whole(body_path, &size);
+    if (body == NULL) {
+        if (message != NULL && message_size > 0) {
+            snprintf(message, message_size, "cannot read %s: %s", body_path,
+                     strerror(errno));
+        }
+        status = BM_ERR_READ;
+    } else if (size != code.size) {
+        if (message != NULL && message_size > 0) {
+            snprintf(message, message_size,
+                     "the body is %zu bytes, the row's code is %zu", size,
+                     code.size);
+        }
+        status = BM_ERR_ARG;
+    } else {
+        status = bm_archive_patch(&archive, "__TEXT", "__compute", code.offset,
+                                  body, code.size);
+        if (status == BM_OK) {
+            status = bm_archive_write(&archive, archive_path);
+        }
+    }
+    free(body);
+    bm_archive_close(&archive);
+    return status;
+}
+
+bm_status bm_corpus_dispatch(const char *name, const char *body_path,
+                             uint32_t elements, bm_corpus_output *output,
+                             char *message, size_t message_size)
+{
+    if (name == NULL || output == NULL || elements == 0) {
+        return BM_ERR_ARG;
+    }
+    if (message != NULL && message_size > 0) {
+        message[0] = '\0';
+    }
+    const bm_corpus_entry *row = bm_corpus_find(name);
+    if (row == NULL) {
+        set_message(message, message_size, "no row by that name");
+        return BM_ERR_ARG;
+    }
+
+    char directory[] = "/tmp/bm-run-XXXXXX";
+    if (mkdtemp(directory) == NULL) {
+        return BM_ERR_WRITE;
+    }
+    char archive_path[1024];
+    snprintf(archive_path, sizeof archive_path, "%s/row.archive", directory);
+
+    bm_status status =
+        bm_corpus_compile(row, archive_path, message, message_size);
+    if (status == BM_OK && body_path != NULL) {
+        status = patch_body(archive_path, body_path, message, message_size);
+    }
+    if (status == BM_OK) {
+        status = bm_corpus_execute(row, archive_path, elements, output, message,
+                                   message_size);
+    }
+    remove(archive_path);
+    rmdir(directory);
+    return status;
+}
+
+bm_status bm_corpus_compare(const bm_corpus_entry *entry,
+                            const bm_corpus_output *output, int have_constant,
+                            float constant, bm_corpus_result *result,
+                            char *message, size_t message_size)
+{
+    if (entry == NULL || output == NULL || result == NULL ||
+        output->out == NULL) {
+        return BM_ERR_ARG;
+    }
+    if (entry->type != output->type) {
+        if (message != NULL && message_size > 0) {
+            snprintf(message, message_size,
+                     "the reference %s stores %s, the output holds %s",
+                     entry->name, bm_corpus_type_name(entry->type),
+                     bm_corpus_type_name(output->type));
+        }
+        return BM_ERR_ARG;
+    }
+    if (have_constant && !bm_corpus_reads_constant(entry)) {
+        if (message != NULL && message_size > 0) {
+            snprintf(message, message_size,
+                     "the reference %s does not read a literal", entry->name);
+        }
+        return BM_ERR_ARG;
+    }
+
+    bm_corpus_inputs inputs;
+    memset(&inputs, 0, sizeof inputs);
+    inputs.x = output->x;
+    inputs.y = output->y;
+    inputs.elements = output->elements;
+    inputs.stride = output->stride;
+    inputs.threads_per_group = output->threads_per_group;
+    inputs.a = 2.0f;
+    inputs.constant = have_constant ? constant : entry->constant;
+
+    size_t type_size = bm_corpus_type_size(entry->type);
+    unsigned char expected[8];
+    uint32_t mismatches = 0;
+    uint32_t first = output->elements;
+    for (uint32_t i = 0; i < output->elements; i++) {
+        entry->reference(entry, &inputs, i, expected);
+        if (memcmp((const unsigned char *)output->out + (size_t)i * type_size,
+                   expected, type_size) != 0) {
+            if (mismatches == 0) {
+                first = i;
+            }
+            mismatches++;
+        }
+    }
+    result->elements = output->elements;
+    result->mismatches = mismatches;
+    result->first_mismatch = first;
+    return BM_OK;
+}
+
+bm_status bm_corpus_cross(const bm_corpus_output *outputs, FILE *report,
+                          bm_corpus_cross_result *result, char *message,
+                          size_t message_size)
+{
+    if (outputs == NULL || report == NULL || result == NULL) {
+        return BM_ERR_ARG;
+    }
+    memset(result, 0, sizeof *result);
+    size_t count = bm_corpus_count();
+    for (size_t i = 0; i < count; i++) {
+        const bm_corpus_entry *row = bm_corpus_entry_at(i);
+        for (size_t j = 0; j < count; j++) {
+            const bm_corpus_entry *reference = bm_corpus_entry_at(j);
+            if (reference->type != row->type) {
+                continue;
+            }
+            bm_corpus_result compared;
+            bm_status status = bm_corpus_compare(reference, &outputs[i], 0,
+                                                 0.0f, &compared, message,
+                                                 message_size);
+            if (status != BM_OK) {
+                return status;
+            }
+            int same = i == j || bm_corpus_same_function(row, reference);
+            if (i != j) {
+                result->pairs++;
+                result->mismatched += compared.mismatches != 0;
+                result->equal += (size_t)same;
+            }
+            if (same && compared.mismatches != 0) {
+                fprintf(report,
+                        "%s computes the same function as %s but differs at "
+                        "%u elements, first %u\n",
+                        row->name, reference->name, compared.mismatches,
+                        compared.first_mismatch);
+                result->unexpected++;
+            } else if (!same && compared.mismatches == 0) {
+                fprintf(report,
+                        "%s matches the reference of %s at every element\n",
+                        row->name, reference->name);
+                result->unexpected++;
+            }
+        }
+    }
+    return BM_OK;
+}
+
+bm_status bm_corpus_run(const char *name, const char *body_path,
+                        const char *ref_name, int have_constant, float constant,
+                        uint32_t elements, bm_corpus_result *result,
+                        char *message, size_t message_size)
+{
+    if (name == NULL || result == NULL || elements == 0) {
+        return BM_ERR_ARG;
+    }
+    if (message != NULL && message_size > 0) {
+        message[0] = '\0';
+    }
+    const bm_corpus_entry *row = bm_corpus_find(name);
+    if (row == NULL) {
+        set_message(message, message_size, "no row by that name");
+        return BM_ERR_ARG;
+    }
+    const bm_corpus_entry *target = row;
+    if (ref_name != NULL) {
+        target = bm_corpus_find(ref_name);
+        if (target == NULL) {
+            set_message(message, message_size, "no reference row by that name");
+            return BM_ERR_ARG;
+        }
+    }
+    // Checked before the dispatch, so a reference that cannot be compared
+    // costs no compile.
+    if (target->type != row->type) {
+        if (message != NULL && message_size > 0) {
+            snprintf(message, message_size,
+                     "%s stores %s and the reference %s stores %s", row->name,
+                     bm_corpus_type_name(row->type), target->name,
+                     bm_corpus_type_name(target->type));
+        }
+        return BM_ERR_ARG;
+    }
+    if (have_constant && !bm_corpus_reads_constant(target)) {
+        if (message != NULL && message_size > 0) {
+            snprintf(message, message_size,
+                     "the reference %s does not read a literal", target->name);
+        }
+        return BM_ERR_ARG;
+    }
+
+    bm_corpus_output output;
+    bm_status status = bm_corpus_dispatch(name, body_path, elements, &output,
+                                          message, message_size);
+    if (status != BM_OK) {
+        return status;
+    }
+    status = bm_corpus_compare(target, &output, have_constant, constant, result,
+                               message, message_size);
+    bm_corpus_output_free(&output);
+    return status;
 }

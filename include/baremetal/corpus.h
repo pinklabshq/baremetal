@@ -149,6 +149,18 @@ bm_corpus_entry *bm_corpus_entry_at(size_t index);
 // The row with this name, or NULL.
 bm_corpus_entry *bm_corpus_find(const char *name);
 
+// Whether the row's reference reads the literal, which is what --const
+// replaces. A one-operand operation and a special row ignore it.
+int bm_corpus_reads_constant(const bm_corpus_entry *entry);
+
+// Whether two rows compute the same function of their inputs, either because
+// their sources are identical or because their storage type makes two
+// operations or two literals the same: on integer storage fadd and iadd both
+// add, fmul and imul both multiply, a literal counts only as the integer it
+// converts to, and adding -k times y is subtracting k times y.
+int bm_corpus_same_function(const bm_corpus_entry *first,
+                            const bm_corpus_entry *second);
+
 // The SHA-256 of size bytes at bytes, as 64 lowercase hexadecimal digits and a
 // terminator, which is the form an index entry carries.
 void bm_corpus_sha256(const void *bytes, size_t size, char out[65]);
@@ -202,6 +214,89 @@ bm_status bm_corpus_write(const char *directory, const char *arch,
 bm_status bm_corpus_check(const char *directory, const char *arch,
                           const char *build, FILE *report,
                           size_t *differences);
+
+// What one dispatch of a row produced, with the inputs it read.
+typedef struct bm_corpus_output {
+    bm_corpus_type type;
+    uint32_t elements;
+    uint32_t stride;
+    uint32_t threads_per_group;
+    void *x;
+    void *y;
+    void *out;
+} bm_corpus_output;
+
+void bm_corpus_output_free(bm_corpus_output *output);
+
+// Reloads the row's pipeline from the archive at archive_path with
+// MTLPipelineOptionFailOnBinaryArchiveMiss and runs elements threads. An
+// archive that does not hold the row's pipeline is BM_ERR_METAL, never a
+// compile from source.
+bm_status bm_corpus_execute(const bm_corpus_entry *entry,
+                            const char *archive_path, uint32_t elements,
+                            bm_corpus_output *output, char *message,
+                            size_t message_size);
+
+// Compiles the named row into a temporary archive, replaces its code with the
+// file at body_path when that is not NULL, and executes it. A body of a
+// different length than the row's code is BM_ERR_ARG, so a patch can never move
+// the code that follows it.
+bm_status bm_corpus_dispatch(const char *name, const char *body_path,
+                             uint32_t elements, bm_corpus_output *output,
+                             char *message, size_t message_size);
+
+// What one comparison reported.
+typedef struct bm_corpus_result {
+    uint32_t elements;
+    uint32_t mismatches;
+    // The first index whose output differed from the reference, or elements
+    // when none did.
+    uint32_t first_mismatch;
+} bm_corpus_result;
+
+// Counts the elements of output that differ from the reference of entry.
+// BM_ERR_ARG when entry stores another type than the output, or when
+// have_constant is set and the reference does not read the literal.
+bm_status bm_corpus_compare(const bm_corpus_entry *entry,
+                            const bm_corpus_output *output, int have_constant,
+                            float constant, bm_corpus_result *result,
+                            char *message, size_t message_size);
+
+// What a cross comparison counted over the ordered pairs of distinct rows of
+// one type.
+typedef struct bm_corpus_cross_result {
+    size_t pairs;
+    // Pairs whose output differs from the reference somewhere.
+    size_t mismatched;
+    // Pairs that bm_corpus_same_function calls one function.
+    size_t equal;
+    // Comparisons, a row against its own reference included, whose outcome
+    // contradicts bm_corpus_same_function.
+    size_t unexpected;
+} bm_corpus_cross_result;
+
+// Compares outputs[i], what row i produced, with the reference of every row of
+// its type, for every one of the bm_corpus_count() rows. Two rows that compute
+// different functions must disagree somewhere, or a row cannot fail its own
+// reference when its operation is wrong; two that compute the same function,
+// and a row and its own reference, must agree everywhere. Writes one line to
+// report per comparison that breaks this. Returns BM_OK when every comparison
+// ran, whatever it found.
+bm_status bm_corpus_cross(const bm_corpus_output *outputs, FILE *report,
+                          bm_corpus_cross_result *result, char *message,
+                          size_t message_size);
+
+// Dispatches the named row and compares it with the reference of ref_name,
+// which defaults to the row itself.
+//
+// BM_ERR_METAL means Metal refused the pipeline; BM_ERR_ARG means the row, the
+// reference, the literal or the patch does not fit; BM_ERR_READ is a body file
+// that cannot be read.
+bm_status bm_corpus_run(const char *name, const char *body_path,
+                        const char *ref_name, int have_constant,
+                        float constant, uint32_t elements,
+                        bm_corpus_result *result, char *message,
+                        size_t message_size);
 
 #ifdef __cplusplus
 }
