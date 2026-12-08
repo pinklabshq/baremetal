@@ -13,7 +13,9 @@ endfunction()
 bm_add_test(test_device SOURCES test_device.c LABELS hw)
 bm_add_test(test_cli SOURCES test_cli.c LABELS hw)
 
-target_compile_definitions(test_cli PRIVATE BM_BINARY="$<TARGET_FILE:bm>")
+target_compile_definitions(test_cli PRIVATE
+  BM_BINARY="$<TARGET_FILE:bm>"
+  BM_KERNEL_PATH="${CMAKE_SOURCE_DIR}/tests/kernels/scale.metal")
 add_dependencies(test_cli bm)
 
 bm_add_test(test_archive SOURCES test_archive.c LABELS hw)

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -10,6 +11,14 @@
 #ifndef BM_BINARY
 #define BM_BINARY "bm"
 #endif
+
+// The kernel the archive cases compile, so a patch has a real section to land
+// in, and the offset inside its __compute section that holds the literal
+// 3.14159f.
+#ifndef BM_KERNEL_PATH
+#define BM_KERNEL_PATH "tests/kernels/scale.metal"
+#endif
+#define LITERAL_OFFSET 0x438u
 
 static int failures;
 
@@ -70,6 +79,38 @@ static int run_command(const char *command, char *out, size_t capacity)
         return -1;
     }
     return WEXITSTATUS(status);
+}
+
+static unsigned char *read_bytes(const char *path, size_t *size)
+{
+    FILE *file = fopen(path, "rb");
+    if (file == NULL) {
+        return NULL;
+    }
+    if (fseek(file, 0, SEEK_END) != 0) {
+        fclose(file);
+        return NULL;
+    }
+    long length = ftell(file);
+    if (length < 0 || fseek(file, 0, SEEK_SET) != 0) {
+        fclose(file);
+        return NULL;
+    }
+
+    size_t byte_count = (size_t)length;
+    unsigned char *bytes = malloc(byte_count > 0 ? byte_count : 1);
+    if (bytes == NULL) {
+        fclose(file);
+        return NULL;
+    }
+    if (byte_count > 0 && fread(bytes, 1, byte_count, file) != byte_count) {
+        free(bytes);
+        fclose(file);
+        return NULL;
+    }
+    fclose(file);
+    *size = byte_count;
+    return bytes;
 }
 
 static void fill_info(bm_device_info *info)
@@ -258,11 +299,147 @@ static void check_exit_codes(void)
     CHECK(run_command(command, NULL, 0) == 2);
 }
 
+// A path or a name that is not UTF-8 makes no string at all, and handing one
+// straight to a URL or to Metal would crash instead of reporting, so the
+// command refuses it the way it refuses any other bad option.
+static void check_hostile_names(void)
+{
+    char source[64];
+    char errors[256];
+    char buffer[1024];
+    char command[1024];
+
+    snprintf(source, sizeof source, "/tmp/bm-cli-%c.metal", (char)0xff);
+    snprintf(errors, sizeof errors, "/tmp/bm-cli-hostile-%d.txt", (int)getpid());
+
+    snprintf(command, sizeof command,
+             "\"%s\" archive build '%s' --function scale -o /dev/null "
+             ">'%s' 2>&1",
+             BM_BINARY, source, errors);
+    CHECK(run_command(command, NULL, 0) == 2);
+    CHECK(read_file(errors, buffer, sizeof buffer) > 0);
+    CHECK(strstr(buffer, "not valid UTF-8") != NULL);
+
+    snprintf(command, sizeof command,
+             "\"%s\" archive build '%s' --function 'sca%cle' -o /dev/null "
+             ">'%s' 2>&1",
+             BM_BINARY, BM_KERNEL_PATH, (char)0xff, errors);
+    CHECK(run_command(command, NULL, 0) == 2);
+    CHECK(read_file(errors, buffer, sizeof buffer) > 0);
+    CHECK(strstr(buffer, "not valid UTF-8") != NULL);
+
+    unlink(errors);
+}
+
+// `bm archive patch` reads its own offsets, so the forms it refuses are its own,
+// and the two forms it accepts have to land on the same byte.
+static void check_patch_offsets(void)
+{
+    char directory[] = "/tmp/bm-cli-patch-XXXXXX";
+    if (mkdtemp(directory) == NULL) {
+        fprintf(stderr, "cannot create a temporary directory\n");
+        exit(EXIT_FAILURE);
+    }
+
+    char archive[256];
+    char errors[256];
+    char command[1024];
+    char buffer[1024];
+    snprintf(archive, sizeof archive, "%s/scale.bin", directory);
+    snprintf(errors, sizeof errors, "%s/errors", directory);
+
+    snprintf(command, sizeof command,
+             "\"%s\" archive build '%s' --function scale -o '%s' >'%s' 2>&1",
+             BM_BINARY, BM_KERNEL_PATH, archive, errors);
+    CHECK(run_command(command, NULL, 0) == 0);
+
+    // The offset is decimal digits or a 0x-prefixed hexadecimal number and
+    // nothing else, so an octal-looking one, a sign, an empty prefix and
+    // trailing junk are each refused before any output is written.
+    static const char *const refused[] = {"0100", "-1", "0x", "4x"};
+    for (size_t i = 0; i < sizeof refused / sizeof refused[0]; i++) {
+        char out[256];
+        snprintf(out, sizeof out, "%s/refused-%zu.bin", directory, i);
+        snprintf(command, sizeof command,
+                 "\"%s\" archive patch '%s' -o '%s' --section __TEXT,__compute "
+                 "--offset %s --bytes deadbeef >'%s' 2>&1",
+                 BM_BINARY, archive, out, refused[i], errors);
+        CHECK(run_command(command, NULL, 0) == 2);
+        CHECK(read_file(errors, buffer, sizeof buffer) > 0);
+        CHECK(strstr(buffer, "--offset wants") != NULL);
+        CHECK(access(out, F_OK) != 0);
+    }
+
+    char decimal[256];
+    char hex[256];
+    snprintf(decimal, sizeof decimal, "%s/decimal.bin", directory);
+    snprintf(hex, sizeof hex, "%s/hex.bin", directory);
+
+    snprintf(command, sizeof command,
+             "\"%s\" archive patch '%s' -o '%s' --section __TEXT,__compute "
+             "--offset 1080 --bytes deadbeef >'%s' 2>&1",
+             BM_BINARY, archive, decimal, errors);
+    CHECK(run_command(command, NULL, 0) == 0);
+
+    snprintf(command, sizeof command,
+             "\"%s\" archive patch '%s' -o '%s' --section __TEXT,__compute "
+             "--offset 0x438 --bytes deadbeef >'%s' 2>&1",
+             BM_BINARY, archive, hex, errors);
+    CHECK(run_command(command, NULL, 0) == 0);
+
+    // 1080 and 0x438 name the same place, so both runs write the same four
+    // bytes at 0x438 from the start of __compute and move nothing else.
+    bm_archive parsed;
+    CHECK(bm_archive_open(archive, &parsed) == BM_OK);
+    bm_archive_section *compute =
+        bm_archive_find_section(&parsed, "__TEXT", "__compute");
+    CHECK(compute != NULL);
+    uint64_t at = compute != NULL ? compute->file_offset + LITERAL_OFFSET : 0;
+    bm_archive_close(&parsed);
+
+    size_t decimal_size = 0;
+    size_t hex_size = 0;
+    size_t original_size = 0;
+    unsigned char *decimal_bytes = read_bytes(decimal, &decimal_size);
+    unsigned char *hex_bytes = read_bytes(hex, &hex_size);
+    unsigned char *original_bytes = read_bytes(archive, &original_size);
+    CHECK(decimal_bytes != NULL && hex_bytes != NULL && original_bytes != NULL);
+
+    if (decimal_bytes != NULL && hex_bytes != NULL && original_bytes != NULL &&
+        at + 4 <= original_size) {
+        static const unsigned char patch[4] = {0xde, 0xad, 0xbe, 0xef};
+        CHECK(decimal_size == original_size && hex_size == original_size);
+        CHECK(memcmp(decimal_bytes, hex_bytes, decimal_size) == 0);
+        CHECK(memcmp(decimal_bytes + at, patch, 4) == 0);
+        CHECK(memcmp(original_bytes + at, patch, 4) != 0);
+
+        size_t differing = 0;
+        for (size_t i = 0; i < original_size; i++) {
+            if (original_bytes[i] != decimal_bytes[i]) {
+                differing++;
+            }
+        }
+        CHECK(differing == 4);
+    }
+
+    free(decimal_bytes);
+    free(hex_bytes);
+    free(original_bytes);
+
+    unlink(decimal);
+    unlink(hex);
+    unlink(archive);
+    unlink(errors);
+    rmdir(directory);
+}
+
 int main(void)
 {
     check_writer();
     check_info();
     check_exit_codes();
+    check_hostile_names();
+    check_patch_offsets();
 
     if (failures != 0) {
         fprintf(stderr, "%d check(s) failed\n", failures);
