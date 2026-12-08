@@ -39,3 +39,25 @@ bm_add_test(test_summary SOURCES test_summary.c)
 add_executable(perf_results perf_results.c)
 target_compile_options(perf_results PRIVATE ${BAREMETAL_WARNINGS})
 target_link_libraries(perf_results PRIVATE baremetal)
+
+bm_add_test(test_corpus SOURCES test_corpus.c)
+target_compile_definitions(test_corpus PRIVATE
+  BM_BINARY="$<TARGET_FILE:bm>"
+  BM_CORPUS_DIR="${CMAKE_SOURCE_DIR}/tests/corpus")
+add_dependencies(test_corpus bm)
+
+# The hardware tests compile and run the matrix on the device, so they carry
+# the label a machine without a GPU skips.
+add_test(NAME corpus_check COMMAND bm gpu corpus --check --dir
+  ${CMAKE_SOURCE_DIR}/tests/corpus)
+add_test(NAME corpus_extract_roundtrip COMMAND test_corpus roundtrip)
+add_test(NAME corpus_regenerate COMMAND test_corpus regenerate)
+add_test(NAME corpus_check_fail COMMAND test_corpus check-fail)
+add_test(NAME corpus_run COMMAND test_corpus run)
+add_test(NAME corpus_all COMMAND bm gpu run-corpus --all)
+add_test(NAME corpus_cross COMMAND bm gpu run-corpus --cross)
+add_test(NAME corpus_cross_flags COMMAND test_corpus cross)
+set_tests_properties(corpus_check corpus_extract_roundtrip corpus_regenerate
+  corpus_check_fail corpus_run corpus_all corpus_cross corpus_cross_flags
+  PROPERTIES LABELS hw)
+set_tests_properties(corpus_check PROPERTIES TIMEOUT 60)
