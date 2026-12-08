@@ -236,7 +236,11 @@ static void check_rows(void)
             if (other->length != row->length) {
                 continue;
             }
-            int disjoint = 0;
+            // A named row comes before the catch-all rows and takes the
+            // forms it names from them; two named rows or two catch-all rows
+            // never share a byte string.
+            int disjoint = strncmp(row->mnemonic, "unk_", 4) != 0 &&
+                           strncmp(other->mnemonic, "unk_", 4) == 0;
             for (size_t b = 0; b < row->length; b++) {
                 if ((row->match_mask[b] & other->match_mask[b]) &
                     (row->match_bits[b] ^ other->match_bits[b])) {

@@ -67,12 +67,20 @@ bm_status bm_isa_format(const bm_insn *insn, const unsigned char *bytes,
         return t.overflow ? BM_ERR_RANGE : BM_OK;
     }
     put(&t, "%s", row->mnemonic);
+    for (size_t f = 0; f < row->field_count; f++) {
+        const bm_isa_field *field = &row->fields[f];
+        if (field->kind == BM_ISA_FIELD_FLAG && insn->values[f] != 0) {
+            put(&t, ".%s%s", field->name,
+                mark && field->confirm == NULL ? "?" : "");
+        }
+    }
     size_t operands = 0;
     for (size_t f = 0; f < row->field_count; f++) {
         const bm_isa_field *field = &row->fields[f];
         uint64_t value = insn->values[f];
         const char *unconfirmed = mark && field->confirm == NULL ? "?" : "";
-        if (field->kind == BM_ISA_FIELD_UNKNOWN) {
+        if (field->kind == BM_ISA_FIELD_UNKNOWN ||
+            field->kind == BM_ISA_FIELD_FLAG) {
             continue;
         }
         put(&t, operands++ == 0 ? " " : ", ");
@@ -95,9 +103,8 @@ bm_status bm_isa_format(const bm_insn *insn, const unsigned char *bytes,
     for (size_t f = 0; f < row->field_count; f++) {
         const bm_isa_field *field = &row->fields[f];
         if (field->kind == BM_ISA_FIELD_UNKNOWN && insn->values[f] != 0) {
-            put(&t, " %s=0x%llx%s", field->name,
-                (unsigned long long)insn->values[f],
-                mark && field->confirm == NULL ? "?" : "");
+            put(&t, " %s=0x%llx", field->name,
+                (unsigned long long)insn->values[f]);
         }
     }
     return t.overflow ? BM_ERR_RANGE : BM_OK;

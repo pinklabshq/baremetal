@@ -1,0 +1,24 @@
+# id	kernel	offset	field	value	predicted reference
+sr-sel	saxpy-f32	0x40	sel	0xa4	saxpy-first-group
+tid-sel	tid-tg	0x40	sel	0xa0	grid-low16
+ld-base	saxpy-f32	0x44	base	2	saxpy-x-from-y
+ld-idx	addr-off-1	0x4e	idx	1	addr-off-0
+ld-dst	saxpy-f32	0x44,0x60,0x60	dst,s0,s2	8,8,8	saxpy-addend-x
+ld-wait	saxpy-f32	0x44	wait	0	race
+st-base	saxpy-f32	0x68	base	2	saxpy-into-y
+st-src	saxpy-f32	0x68	src	1	index-bits
+fadd-s0	op-fadd-f32	0x60	s0	2	fadd-yy
+fadd-s1	op-fadd-f32	0x60	s1	0	fadd-xx
+fadd-neg1	op-fadd-f32	0x60	neg1	1	op-fsub-f32
+fmul-row	op-fmul-f32	0x60	row	fadd	op-fadd-f32
+fmul-s0	op-fmul-f32	0x60	s0	2	fmul-yy
+fmul-s1	op-fmul-f32	0x60	s1	0	fmul-xx
+ffma-s0	saxpy-f32	0x60	s0	2	saxpy-x-from-y
+ffma-s2	saxpy-f32	0x60	s2	0	saxpy-addend-x
+ffma-swap	saxpy-f32	0x60,0x60	s0,s2	2,0	saxpy-swapped
+ffma-neg0	saxpy-f32	0x60	neg0	1	saxpy-negated-x
+const-7p5	const-f32-1p5	0x60	s1	7.5f	const-f32-1p5@7.5
+const-0p25	const-f32-1p5	0x60	s1	0.25f	const-f32-1p5@0.25
+iadd-imm	addr-off-2	0x44	imm	1	addr-off-1
+iadd-imm200	addr-off-1	0x44	imm	200	x200-add-y
+ffma-s1-u	two_uniforms	0x72	s1	12	two_uniforms-b

@@ -12,6 +12,10 @@
 #include <baremetal/corpus.h>
 #include <baremetal/isa.h>
 
+// A kernel name that is no corpus row names tests/kernels/<name>.metal, read
+// from the working directory, whose function is base like every corpus row's.
+#define CONFIRM_KERNELS_DIR "tests/kernels"
+
 // x and y hold twice the elements plus headroom, so a patch that doubles the
 // index still reads inside the allocation.
 #define CONFIRM_HEADROOM 4096u
@@ -46,7 +50,10 @@ static float bits_float(uint32_t bits)
     return value;
 }
 
+// The scalars bound at buffers 3 and 4. Neither is 0 or 1, and they differ,
+// so a read of the wrong one shows on every element.
 static const float input_a = 2.0f;
+static const float input_b = 3.0f;
 
 static void grid_index(const struct buffers *b, uint32_t i, uint32_t *out,
                        uint32_t *y)
@@ -91,6 +98,95 @@ static void fadd_xx(const struct buffers *b, uint32_t i, uint32_t *out,
     *y = b->y[i];
 }
 
+static void add_x200(const struct buffers *b, uint32_t i, uint32_t *out,
+                     uint32_t *y)
+{
+    *out = float_bits(bits_float(b->x[i + 200]) + bits_float(b->y[i]));
+    *y = b->y[i];
+}
+
+static void grid_low16(const struct buffers *b, uint32_t i, uint32_t *out,
+                       uint32_t *y)
+{
+    *out = float_bits((float)(i & 0xffffu));
+    *y = b->y[i];
+}
+
+static void saxpy_x_from_y(const struct buffers *b, uint32_t i, uint32_t *out,
+                           uint32_t *y)
+{
+    *out = float_bits(fmaf(input_a, bits_float(b->y[i]), bits_float(b->y[i])));
+    *y = b->y[i];
+}
+
+static void saxpy_addend_x(const struct buffers *b, uint32_t i, uint32_t *out,
+                           uint32_t *y)
+{
+    *out = float_bits(fmaf(input_a, bits_float(b->x[i]), bits_float(b->x[i])));
+    *y = b->y[i];
+}
+
+static void saxpy_negated_x(const struct buffers *b, uint32_t i, uint32_t *out,
+                            uint32_t *y)
+{
+    *out = float_bits(fmaf(input_a, -bits_float(b->x[i]), bits_float(b->y[i])));
+    *y = b->y[i];
+}
+
+static void saxpy_quarter(const struct buffers *b, uint32_t i, uint32_t *out,
+                          uint32_t *y)
+{
+    *out = float_bits(fmaf(0.25f, bits_float(b->x[i]), bits_float(b->y[i])));
+    *y = b->y[i];
+}
+
+static void saxpy_first_group(const struct buffers *b, uint32_t i,
+                              uint32_t *out, uint32_t *y)
+{
+    *out = i < b->threads_per_group
+               ? float_bits(fmaf(input_a, bits_float(b->x[i]),
+                                 bits_float(b->y[i])))
+               : 0;
+    *y = b->y[i];
+}
+
+static void index_bits(const struct buffers *b, uint32_t i, uint32_t *out,
+                       uint32_t *y)
+{
+    *out = i;
+    *y = b->y[i];
+}
+
+static void fmul_yy(const struct buffers *b, uint32_t i, uint32_t *out,
+                    uint32_t *y)
+{
+    *out = float_bits(bits_float(b->y[i]) * bits_float(b->y[i]));
+    *y = b->y[i];
+}
+
+static void fadd_yy(const struct buffers *b, uint32_t i, uint32_t *out,
+                    uint32_t *y)
+{
+    *out = float_bits(bits_float(b->y[i]) + bits_float(b->y[i]));
+    *y = b->y[i];
+}
+
+static void two_uniforms(const struct buffers *b, uint32_t i, uint32_t *out,
+                         uint32_t *y)
+{
+    *out = float_bits(
+        fmaf(input_a, bits_float(b->x[i]), bits_float(b->y[i])));
+    *y = float_bits(input_b);
+}
+
+static void two_uniforms_b(const struct buffers *b, uint32_t i, uint32_t *out,
+                           uint32_t *y)
+{
+    *out = float_bits(
+        fmaf(input_b, bits_float(b->x[i]), bits_float(b->y[i])));
+    *y = float_bits(input_b);
+}
+
 struct named_reference {
     const char *id;
     const char *summary;
@@ -107,10 +203,80 @@ static const struct named_reference named_references[] = {
     {"saxpy-swapped", "out[i] = fmaf(a, y[i], x[i])", saxpy_swapped},
     {"fmul-xx", "out[i] = x[i] * x[i]", fmul_xx},
     {"fadd-xx", "out[i] = x[i] + x[i]", fadd_xx},
+    {"x200-add-y", "out[i] = x[i + 200] + y[i]", add_x200},
+    {"grid-low16", "out[i] = (float)(i & 0xffff)", grid_low16},
+    {"saxpy-x-from-y", "out[i] = fmaf(a, y[i], y[i])", saxpy_x_from_y},
+    {"saxpy-addend-x", "out[i] = fmaf(a, x[i], x[i])", saxpy_addend_x},
+    {"saxpy-negated-x", "out[i] = fmaf(a, -x[i], y[i])", saxpy_negated_x},
+    {"saxpy-quarter", "out[i] = fmaf(0.25, x[i], y[i])", saxpy_quarter},
+    {"saxpy-first-group",
+     "out[j] = fmaf(a, x[j], y[j]) for j below the threadgroup width, "
+     "0 above",
+     saxpy_first_group},
+    {"index-bits", "out[i] holds the bits of i", index_bits},
+    {"fmul-yy", "out[i] = y[i] * y[i]", fmul_yy},
+    {"fadd-yy", "out[i] = y[i] + y[i]", fadd_yy},
+    {"two_uniforms", "out[i] = fmaf(a, x[i], y[i]), then y[i] = b",
+     two_uniforms},
+    {"two_uniforms-b", "out[i] = fmaf(b, x[i], y[i]), then y[i] = b",
+     two_uniforms_b},
 };
 
 #define NAMED_REFERENCE_COUNT                                                  \
     (sizeof named_references / sizeof named_references[0])
+
+static char source_key[1024];
+static char source_text[BM_CORPUS_SOURCE_BYTES];
+static bm_corpus_entry source_row;
+
+// The corpus row by this name, or else the f32 kernel at name when it ends in
+// .metal, or at tests/kernels/<name>.metal. NULL when neither exists.
+static const bm_corpus_entry *find_kernel(const char *name)
+{
+    const bm_corpus_entry *row = bm_corpus_find(name);
+    if (row != NULL) {
+        return row;
+    }
+    if (source_row.source != NULL && strcmp(source_key, name) == 0) {
+        return &source_row;
+    }
+    size_t length = strlen(name);
+    const char *suffix = ".metal";
+    int is_path = length > strlen(suffix) &&
+                  strcmp(name + length - strlen(suffix), suffix) == 0;
+    if (length == 0 || length >= sizeof source_key ||
+        (!is_path && (strchr(name, '/') != NULL ||
+                      length >= sizeof source_row.name))) {
+        return NULL;
+    }
+    char path[sizeof source_key + sizeof CONFIRM_KERNELS_DIR + 8];
+    if (is_path) {
+        snprintf(path, sizeof path, "%s", name);
+    } else {
+        snprintf(path, sizeof path, "%s/%s.metal", CONFIRM_KERNELS_DIR, name);
+    }
+    FILE *file = fopen(path, "r");
+    if (file == NULL) {
+        return NULL;
+    }
+    size_t got = fread(source_text, 1, sizeof source_text - 1, file);
+    int whole = feof(file) && !ferror(file);
+    fclose(file);
+    if (!whole || got == 0) {
+        return NULL;
+    }
+    source_text[got] = '\0';
+    memset(&source_row, 0, sizeof source_row);
+    const char *base = strrchr(name, '/') != NULL ? strrchr(name, '/') + 1 : name;
+    snprintf(source_row.name, sizeof source_row.name, "%.*s",
+             (int)(is_path ? strlen(base) - strlen(suffix) : strlen(base)),
+             base);
+    source_row.axis = BM_CORPUS_AXIS_SPECIAL;
+    source_row.type = BM_CORPUS_TYPE_F32;
+    source_row.source = source_text;
+    snprintf(source_key, sizeof source_key, "%s", name);
+    return &source_row;
+}
 
 struct reference {
     predict_fn predict;
@@ -360,7 +526,13 @@ static bm_status execute(const bm_corpus_entry *row, const char *archive_path,
             [device newBufferWithBytes:&a
                                 length:sizeof a
                                options:MTLResourceStorageModeShared];
-        if (out == nil || x == nil || y == nil || constant == nil) {
+        float second = input_b;
+        id<MTLBuffer> second_constant =
+            [device newBufferWithBytes:&second
+                                length:sizeof second
+                               options:MTLResourceStorageModeShared];
+        if (out == nil || x == nil || y == nil || constant == nil ||
+            second_constant == nil) {
             set_message(message, message_size,
                         "Metal did not allocate a buffer");
             return BM_ERR_MEMORY;
@@ -374,6 +546,7 @@ static bm_status execute(const bm_corpus_entry *row, const char *archive_path,
         [encoder setBuffer:x offset:0 atIndex:1];
         [encoder setBuffer:y offset:0 atIndex:2];
         [encoder setBuffer:constant offset:0 atIndex:3];
+        [encoder setBuffer:second_constant offset:0 atIndex:4];
         [encoder dispatchThreads:MTLSizeMake(b->elements, 1, 1)
             threadsPerThreadgroup:MTLSizeMake(width, 1, 1)];
         [encoder endEncoding];
@@ -423,10 +596,11 @@ bm_status bm_isa_confirm_run(const char *kernel, const unsigned char *original,
     }
     memset(result, 0, sizeof *result);
     set_message(message, message_size, "");
-    const bm_corpus_entry *row = bm_corpus_find(kernel);
+    const bm_corpus_entry *row = find_kernel(kernel);
     if (row == NULL || bm_corpus_type_size(row->type) != sizeof(uint32_t)) {
         set_message(message, message_size,
-                    "no corpus row of a 4-byte type by that name");
+                    "no corpus row of a 4-byte type or kernel source by that "
+                    "name");
         return BM_ERR_ARG;
     }
     struct reference want;
@@ -492,6 +666,61 @@ bm_status bm_isa_confirm_run(const char *kernel, const unsigned char *original,
     free(b.y);
     free(b.out);
     free(b.y_after);
+    return status;
+}
+
+bm_status bm_isa_confirm_body(const char *kernel, unsigned char **body,
+                              size_t *size, char *message, size_t message_size)
+{
+    if (kernel == NULL || body == NULL || size == NULL) {
+        return BM_ERR_ARG;
+    }
+    *body = NULL;
+    *size = 0;
+    set_message(message, message_size, "");
+    const bm_corpus_entry *row = find_kernel(kernel);
+    if (row == NULL) {
+        set_message(message, message_size,
+                    "no corpus row or kernel source by that name");
+        return BM_ERR_ARG;
+    }
+    char directory[] = "/tmp/bm-confirm-XXXXXX";
+    if (mkdtemp(directory) == NULL) {
+        return BM_ERR_WRITE;
+    }
+    char archive_path[1024];
+    snprintf(archive_path, sizeof archive_path, "%s/row.archive", directory);
+    bm_status status =
+        bm_corpus_compile(row, archive_path, message, message_size);
+    bm_archive archive;
+    int have_archive = 0;
+    if (status == BM_OK) {
+        status = bm_archive_open(archive_path, &archive);
+        have_archive = status == BM_OK;
+    }
+    if (status == BM_OK) {
+        bm_archive_section *compute =
+            bm_archive_find_section(&archive, "__TEXT", "__compute");
+        bm_corpus_code code;
+        if (compute == NULL ||
+            bm_corpus_code_range(archive.bytes + compute->file_offset,
+                                 (size_t)compute->size, &code) != BM_OK) {
+            set_message(message, message_size,
+                        "the archive holds no __TEXT,__compute code");
+            status = BM_ERR_FORMAT;
+        } else if ((*body = malloc(code.size)) == NULL) {
+            status = BM_ERR_MEMORY;
+        } else {
+            memcpy(*body, archive.bytes + compute->file_offset + code.offset,
+                   code.size);
+            *size = code.size;
+        }
+    }
+    if (have_archive) {
+        bm_archive_close(&archive);
+    }
+    remove(archive_path);
+    rmdir(directory);
     return status;
 }
 

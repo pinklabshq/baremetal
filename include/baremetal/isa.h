@@ -27,6 +27,9 @@ typedef enum bm_isa_field_kind {
     BM_ISA_FIELD_IMMEDIATE,
     BM_ISA_FIELD_FLOAT,
     BM_ISA_FIELD_SELECTOR,
+    // One bit that modifies the operation; it prints as .<name> after the
+    // mnemonic when set.
+    BM_ISA_FIELD_FLAG,
 } bm_isa_field_kind;
 
 // A run of bits inside an instruction. Bit n is bit n % 8 of byte n / 8, so
@@ -162,11 +165,13 @@ bm_status bm_isa_encode(const bm_isa_encoding *row, const uint64_t *values,
 float bm_isa_float_decode(uint64_t field);
 bm_status bm_isa_float_encode(float value, uint64_t *field);
 
-// Writes "<mnemonic> <operands>" for insn into out. The operands are the
-// fields in row order, comma separated: registers as r<n>, uniform registers
+// Writes "<mnemonic> <operands>" for insn into out. A set flag field follows
+// the mnemonic as .<name>. The operands are the other fields in row order,
+// comma separated: registers as r<n>, uniform registers
 // as u<n>, floats as a decimal with an f suffix, other values in decimal.
 // Fields of kind BM_ISA_FIELD_UNKNOWN follow as unk<n>=0x<hex>, and only when
-// nonzero. With mark set, a field no confirm row has proved ends with '?'.
+// nonzero; their name already says nothing is known of them. With mark set,
+// any other field no confirm row has proved ends with '?'.
 // bytes, the instruction's own bytes, give the .raw line of an instruction
 // no row matches. BM_ERR_RANGE when out is too small.
 bm_status bm_isa_format(const bm_insn *insn, const unsigned char *bytes,
@@ -210,8 +215,17 @@ int bm_isa_confirm_reference_known(const char *id);
 // Writes the named references, one per line.
 bm_status bm_isa_confirm_write_references(FILE *out);
 
-// Compiles the corpus row kernel into a binary archive, checks that its code
-// is original, writes body over it, runs the patched pipeline over elements
+// Compiles kernel the way bm_isa_confirm_run does and hands back its code,
+// which the caller frees. kernel names a corpus row, a source path ending in
+// .metal, or tests/kernels/<kernel>.metal under the working directory; a
+// source defines base and reads float buffers 0 to 2 and float scalars at 3
+// and 4.
+bm_status bm_isa_confirm_body(const char *kernel, unsigned char **body,
+                              size_t *size, char *message, size_t message_size);
+
+// Compiles kernel, a corpus row or a source bm_isa_confirm_body accepts, into a
+// binary archive, checks that its code is original, writes body over it, runs
+// the patched pipeline over elements
 // threads and counts mismatches against the predicted and unpatched
 // references. Every buffer the kernel reads or writes is checked, y included.
 // Run each patch in its own process: Metal hands a live function's first

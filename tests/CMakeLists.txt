@@ -171,3 +171,9 @@ add_dependencies(test_bandwidth bm)
 add_test(NAME bandwidth_hw COMMAND test_bandwidth hw)
 add_test(NAME bandwidth_cli COMMAND test_bandwidth cli)
 set_tests_properties(bandwidth_hw bandwidth_cli PROPERTIES LABELS hw)
+
+bm_add_test(disasm SOURCES test_disasm.c)
+target_compile_definitions(disasm PRIVATE
+  BM_CORPUS_DIR="${CMAKE_SOURCE_DIR}/tests/corpus"
+  BM_ISA_DIR="${CMAKE_SOURCE_DIR}/tests/isa"
+  BM_DOC_PATH="${CMAKE_SOURCE_DIR}/docs/isa/g16.md")

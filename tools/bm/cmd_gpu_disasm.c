@@ -27,6 +27,8 @@ const char cmd_gpu_confirm_summary[] =
 #define CONFIRM_ELEMENTS 16777216u
 #define CONFIRM_TIMEOUT_MS 20000
 #define MAX_INSNS 4096
+#define MAX_PATCHES 4
+#define RACE_RUNS 10
 
 static int is_help(const char *arg)
 {
@@ -108,7 +110,9 @@ static void disasm_usage(FILE *out)
             "mnemonic and operands. --syntax asm prints only the mnemonic and\n"
             "operands. Bytes no row matches print as .raw 0x<hex>, the fill\n"
             "after a stop as .pad <bytes>, and a field no confirm row has\n"
-            "proved ends with '?'. With several files, each listing follows a\n"
+            "proved ends with '?'. A file ending in .metal is compiled at\n"
+            "runtime the way the corpus compiles a row (function base) and its\n"
+            "code is listed. With several files, each listing follows a\n"
             "'; <file>' line. Exit 1 when a body does not decode.\n");
 }
 
@@ -144,8 +148,20 @@ int cmd_gpu_disasm(int argc, char **argv)
             continue;
         }
         size_t size = 0;
-        unsigned char *body = read_file(argv[i], &size);
-        if (body == NULL) {
+        unsigned char *body = NULL;
+        size_t length = strlen(argv[i]);
+        if (length > 6 && strcmp(argv[i] + length - 6, ".metal") == 0) {
+            char message[200];
+            bm_status status =
+                bm_isa_confirm_body(argv[i], &body, &size, message,
+                                    sizeof message);
+            if (status != BM_OK) {
+                fprintf(stderr, "bm: gpu disasm: %s: %s\n", argv[i],
+                        message[0] ? message : bm_status_str(status));
+                failed = 1;
+                continue;
+            }
+        } else if ((body = read_file(argv[i], &size)) == NULL) {
             fprintf(stderr, "bm: gpu disasm: %s: %s\n", argv[i],
                     strerror(errno));
             failed = 1;
@@ -358,21 +374,28 @@ static void confirm_usage(FILE *out)
             "                      [--corpus <dir>]\n"
             "       bm gpu confirm --kernel <name> --body <file> --ref <id>\n"
             "                      [--unpatched <id>] [--n <count>]\n\n"
-            "Each row of the table names a corpus kernel, the offset of one of\n"
+            "Each row of the table names a corpus kernel or a source under\n"
+            "tests/kernels (without .metal), the offset of one of\n"
             "its instructions, a field of that instruction's row, a new value\n"
             "and the reference that predicts the output after the patch. The\n"
+            "offset, field and value columns may each hold a comma-separated\n"
+            "list of one length, one patch per entry; the field 'row' encodes\n"
+            "the instruction again through the row the value names. The\n"
             "runner re-encodes the field, runs the patched body over count\n"
             "threads (default %u) in its own process, and counts the elements\n"
             "of out and y that differ from the predicted reference and from\n"
             "the kernel's own. A row passes with 0 against the prediction and\n"
             "more than 0 against the kernel's own. The total line counts the\n"
-            "fields of named rows no confirm row has proved. Floats take an f\n"
+            "fields of named rows no confirm row has proved. The reference\n"
+            "'race' predicts nothing: the patch runs %d times and passes when\n"
+            "its mismatch counts differ from run to run while the unpatched\n"
+            "body, run as often, never mismatches. Floats take an f\n"
             "suffix (7.5f); other values are decimal or 0x hex.\n\n"
             "--kernel runs a whole body file instead and prints the first\n"
             "output words. Exit 1 when a row fails.\n\n"
             "references: a corpus row's name, the name followed by @<literal>,\n"
             "or one of\n",
-            CONFIRM_ELEMENTS);
+            CONFIRM_ELEMENTS, RACE_RUNS);
     bm_isa_confirm_write_references(out);
 }
 
@@ -506,20 +529,41 @@ static int confirm_child(int argc, char **argv)
                                                           : EXIT_FAILURE;
 }
 
-struct confirm_row {
-    char id[64];
-    char kernel[BM_CORPUS_NAME_BYTES];
+
+// One patch of a confirm row: the instruction at offset gets value in field,
+// or, when field is "row", is encoded again through the row named value.
+struct patch {
     size_t offset;
     char field[32];
     char value[32];
-    char predicted[64];
-    unsigned line;
 };
 
-static int parse_row(char *line, unsigned number, struct confirm_row *row)
+struct confirm_row {
+    char id[64];
+    char kernel[BM_CORPUS_NAME_BYTES];
+    size_t patch_count;
+    struct patch patches[MAX_PATCHES];
+    char predicted[64];
+};
+
+// Splits text at commas into up to MAX_PATCHES parts.
+static size_t split(char *text, char **parts)
+{
+    size_t count = 0;
+    char *save = NULL;
+    for (char *part = strtok_r(text, ",", &save); part != NULL;
+         part = strtok_r(NULL, ",", &save)) {
+        if (count == MAX_PATCHES) {
+            return 0;
+        }
+        parts[count++] = part;
+    }
+    return count;
+}
+
+static int parse_row(char *line, struct confirm_row *row)
 {
     memset(row, 0, sizeof *row);
-    row->line = number;
     char *columns[6];
     size_t count = 0;
     char *save = NULL;
@@ -530,15 +574,28 @@ static int parse_row(char *line, unsigned number, struct confirm_row *row)
     if (count != 6 || strtok_r(NULL, "\t\n", &save) != NULL) {
         return -1;
     }
-    char *end = NULL;
-    row->offset = strtoul(columns[2], &end, 0);
-    if (*end != '\0') {
+    char *offsets[MAX_PATCHES];
+    char *fields[MAX_PATCHES];
+    char *values[MAX_PATCHES];
+    size_t n = split(columns[2], offsets);
+    if (n == 0 || split(columns[3], fields) != n ||
+        split(columns[4], values) != n) {
         return -1;
     }
+    for (size_t p = 0; p < n; p++) {
+        char *end = NULL;
+        row->patches[p].offset = strtoul(offsets[p], &end, 0);
+        if (*end != '\0') {
+            return -1;
+        }
+        snprintf(row->patches[p].field, sizeof row->patches[p].field, "%s",
+                 fields[p]);
+        snprintf(row->patches[p].value, sizeof row->patches[p].value, "%s",
+                 values[p]);
+    }
+    row->patch_count = n;
     snprintf(row->id, sizeof row->id, "%s", columns[0]);
     snprintf(row->kernel, sizeof row->kernel, "%s", columns[1]);
-    snprintf(row->field, sizeof row->field, "%s", columns[3]);
-    snprintf(row->value, sizeof row->value, "%s", columns[4]);
     snprintf(row->predicted, sizeof row->predicted, "%s", columns[5]);
     return 0;
 }
@@ -564,47 +621,87 @@ static int parse_value(const bm_isa_field *field, const char *text,
     return errno == 0 && end != text && *end == '\0' ? 0 : -1;
 }
 
-// Builds the patched body of row into patched, a copy of original, and
-// reports the field's old and new values.
-static int patch_row(const struct confirm_row *row,
-                     const unsigned char *original, size_t size,
-                     unsigned char *patched, uint64_t *old_value,
-                     uint64_t *new_value, char *why, size_t why_size)
+// The row named mnemonic, of length bytes, whose fields include every field
+// from has; values become that row's values, the fields from lacks set to 0.
+static const bm_isa_encoding *find_row(const char *mnemonic, size_t length,
+                                       const bm_isa_encoding *from,
+                                       const uint64_t *from_values,
+                                       uint64_t *values)
 {
-    memcpy(patched, original, size);
+    for (size_t r = 0; r < bm_isa_g16_count; r++) {
+        const bm_isa_encoding *row = &bm_isa_g16[r];
+        if (row->length != length || strcmp(row->mnemonic, mnemonic) != 0) {
+            continue;
+        }
+        size_t found = 0;
+        for (size_t f = 0; f < row->field_count; f++) {
+            values[f] = 0;
+            for (size_t g = 0; g < from->field_count; g++) {
+                if (strcmp(row->fields[f].name, from->fields[g].name) == 0) {
+                    values[f] = from_values[g];
+                    found++;
+                }
+            }
+        }
+        if (found == from->field_count) {
+            return row;
+        }
+    }
+    return NULL;
+}
+
+static int apply_patch(const struct patch *patch, unsigned char *body,
+                       size_t size, char *note, size_t note_size, char *why,
+                       size_t why_size)
+{
     bm_insn insn;
-    if (row->offset >= size ||
-        bm_isa_decode(original + row->offset, size - row->offset, row->offset,
-                      &insn) != BM_OK ||
+    if (patch->offset >= size ||
+        bm_isa_decode(body + patch->offset, size - patch->offset,
+                      patch->offset, &insn) != BM_OK ||
         insn.encoding == NULL) {
         snprintf(why, why_size, "no decoded instruction at 0x%04zx",
-                 row->offset);
+                 patch->offset);
         return -1;
     }
     const bm_isa_encoding *encoding = insn.encoding;
+    if (strcmp(patch->field, "row") == 0) {
+        uint64_t values[BM_ISA_MAX_FIELDS];
+        const bm_isa_encoding *target = find_row(
+            patch->value, encoding->length, encoding, insn.values, values);
+        if (target == NULL ||
+            bm_isa_encode(target, values, body + patch->offset) !=
+                BM_OK) {
+            snprintf(why, why_size, "no %s row takes the fields of %s",
+                     patch->value, encoding->mnemonic);
+            return -1;
+        }
+        snprintf(note, note_size, "0x%04zx row %s->%s", patch->offset,
+                 encoding->mnemonic, target->mnemonic);
+        return 0;
+    }
     size_t f = 0;
     while (f < encoding->field_count &&
-           strcmp(encoding->fields[f].name, row->field) != 0) {
+           strcmp(encoding->fields[f].name, patch->field) != 0) {
         f++;
     }
+    uint64_t value = 0;
     if (f == encoding->field_count) {
         snprintf(why, why_size, "%s has no field %s", encoding->mnemonic,
-                 row->field);
+                 patch->field);
         return -1;
     }
-    *old_value = insn.values[f];
-    if (parse_value(&encoding->fields[f], row->value, new_value) != 0) {
-        snprintf(why, why_size, "%s does not fit %s.%s", row->value,
-                 encoding->mnemonic, row->field);
+    uint64_t old = insn.values[f];
+    if (parse_value(&encoding->fields[f], patch->value, &value) != 0 ||
+        (insn.values[f] = value,
+         bm_isa_encode(encoding, insn.values, body + patch->offset)) !=
+            BM_OK) {
+        snprintf(why, why_size, "%s does not fit %s.%s", patch->value,
+                 encoding->mnemonic, patch->field);
         return -1;
     }
-    insn.values[f] = *new_value;
-    if (bm_isa_encode(encoding, insn.values, patched + row->offset) !=
-        BM_OK) {
-        snprintf(why, why_size, "%s does not fit %s.%s", row->value,
-                 encoding->mnemonic, row->field);
-        return -1;
-    }
+    snprintf(note, note_size, "0x%04zx %s %llu->%llu", patch->offset,
+             patch->field, (unsigned long long)old,
+             (unsigned long long)value);
     return 0;
 }
 
@@ -619,6 +716,31 @@ static int write_temp(const char *directory, const char *name,
     }
     int ok = fwrite(bytes, 1, size, file) == size;
     return fclose(file) == 0 && ok ? 0 : -1;
+}
+
+// The kernel's body as corpus holds it, or, for a kernel source that has no
+// body there, its code compiled now and written into directory. path names
+// the file the body came from.
+static unsigned char *original_body(const char *corpus, const char *kernel,
+                                    const char *directory, char *path,
+                                    size_t path_size, size_t *size)
+{
+    snprintf(path, path_size, "%s/%s.bin", corpus, kernel);
+    unsigned char *bytes = read_file(path, size);
+    if (bytes != NULL) {
+        return bytes;
+    }
+    char message[200];
+    if (bm_isa_confirm_body(kernel, &bytes, size, message, sizeof message) !=
+        BM_OK) {
+        return NULL;
+    }
+    if (write_temp(directory, "original.bin", bytes, *size, path, path_size) !=
+        0) {
+        free(bytes);
+        return NULL;
+    }
+    return bytes;
 }
 
 static size_t unconfirmed_fields(void)
@@ -648,11 +770,30 @@ static int confirm_body(const char *corpus, const char *kernel,
                         const char *body_path, const char *predicted,
                         const char *unpatched, uint32_t elements)
 {
+    char directory[] = "/tmp/bm-confirm-body-XXXXXX";
+    if (mkdtemp(directory) == NULL) {
+        fprintf(stderr, "bm: gpu confirm: mkdtemp: %s\n", strerror(errno));
+        return 2;
+    }
     char original_path[PATH_MAX];
-    snprintf(original_path, sizeof original_path, "%s/%s.bin", corpus, kernel);
+    size_t size = 0;
+    unsigned char *original = original_body(corpus, kernel, directory,
+                                            original_path, sizeof original_path,
+                                            &size);
     struct child_report report;
-    run_child(kernel, original_path, body_path, elements, predicted,
-              unpatched != NULL ? unpatched : kernel, &report);
+    memset(&report, 0, sizeof report);
+    if (original == NULL) {
+        snprintf(report.message, sizeof report.message,
+                 "no body or kernel source for %s", kernel);
+    } else {
+        run_child(kernel, original_path, body_path, elements, predicted,
+                  unpatched != NULL ? unpatched : kernel, &report);
+    }
+    free(original);
+    char compiled[PATH_MAX];
+    snprintf(compiled, sizeof compiled, "%s/original.bin", directory);
+    remove(compiled);
+    rmdir(directory);
     if (report.status != BM_OK || report.message[0] != '\0') {
         printf("%s status=error message=\"%s\"\n", kernel,
                report.message[0] ? report.message
@@ -754,8 +895,10 @@ int cmd_gpu_confirm(int argc, char **argv)
             continue;
         }
         struct confirm_row row;
-        if (parse_row(line, number, &row) != 0 ||
-            !bm_isa_confirm_reference_known(row.predicted)) {
+        int race = 0;
+        if (parse_row(line, &row) != 0 ||
+            !((race = strcmp(row.predicted, "race") == 0) ||
+              bm_isa_confirm_reference_known(row.predicted))) {
             fprintf(stderr, "bm: gpu confirm: %s:%u: bad row\n", table, number);
             usage_error = 1;
             break;
@@ -766,45 +909,91 @@ int cmd_gpu_confirm(int argc, char **argv)
         rows++;
         size_t size = 0;
         char original_path[PATH_MAX];
-        snprintf(original_path, sizeof original_path, "%s/%s.bin", corpus,
-                 row.kernel);
-        unsigned char *original = read_file(original_path, &size);
+        unsigned char *original =
+            original_body(corpus, row.kernel, directory, original_path,
+                          sizeof original_path, &size);
         unsigned char *patched = original ? malloc(size) : NULL;
-        uint64_t old_value = 0;
-        uint64_t new_value = 0;
         char why[160] = "";
-        char patched_path[PATH_MAX];
-        struct child_report report;
-        memset(&report, 0, sizeof report);
+        char notes[MAX_PATCHES * 48] = "";
+        char patched_path[PATH_MAX] = "";
         if (original == NULL || patched == NULL) {
-            snprintf(why, sizeof why, "cannot read %s", original_path);
-        } else if (patch_row(&row, original, size, patched, &old_value,
-                             &new_value, why, sizeof why) == 0) {
-            if (write_temp(directory, "patched.bin", patched, size,
-                           patched_path, sizeof patched_path) != 0) {
-                snprintf(why, sizeof why, "cannot write the patched body");
-            } else if (run_child(row.kernel, original_path, patched_path,
-                                 elements, row.predicted, row.kernel,
-                                 &report) != 0 ||
-                       report.status != BM_OK) {
+            snprintf(why, sizeof why, "no body or kernel source for %s",
+                     row.kernel);
+        } else {
+            memcpy(patched, original, size);
+            for (size_t p = 0; p < row.patch_count && why[0] == '\0'; p++) {
+                char note[48];
+                if (apply_patch(&row.patches[p], patched, size, note,
+                                sizeof note, why, sizeof why) == 0) {
+                    snprintf(notes + strlen(notes), sizeof notes - strlen(notes),
+                             "%s%s", p ? " " : "", note);
+                }
+            }
+        }
+        if (why[0] == '\0' &&
+            write_temp(directory, "patched.bin", patched, size, patched_path,
+                       sizeof patched_path) != 0) {
+            snprintf(why, sizeof why, "cannot write the patched body");
+        }
+        // A race has no prediction: it passes when the patched runs disagree
+        // with the kernel's own reference by different counts, and the
+        // unpatched runs never do.
+        int runs = race ? RACE_RUNS : 1;
+        uint32_t predicted = 0;
+        uint32_t unpatched = 0;
+        uint32_t lowest = UINT32_MAX;
+        uint32_t highest = 0;
+        uint32_t control = 0;
+        for (int r = 0; r < runs && why[0] == '\0'; r++) {
+            struct child_report report;
+            if (run_child(row.kernel, original_path, patched_path, elements,
+                          race ? row.kernel : row.predicted, row.kernel,
+                          &report) != 0 ||
+                report.status != BM_OK) {
                 snprintf(why, sizeof why, "%s",
                          report.message[0] ? report.message
                                            : bm_status_str(report.status));
+                break;
             }
+            predicted += report.result.predicted;
+            unpatched += report.result.unpatched;
+            lowest = report.result.unpatched < lowest ? report.result.unpatched
+                                                      : lowest;
+            highest = report.result.unpatched > highest
+                          ? report.result.unpatched
+                          : highest;
+            if (race) {
+                if (run_child(row.kernel, original_path, original_path,
+                              elements, row.kernel, row.kernel,
+                              &report) != 0 ||
+                    report.status != BM_OK) {
+                    snprintf(why, sizeof why, "the unpatched run failed");
+                    break;
+                }
+                control += report.result.unpatched;
+            }
+        }
+        if (patched_path[0] != '\0') {
             remove(patched_path);
         }
-        const bm_isa_confirm_result *r = &report.result;
-        int pass = why[0] == '\0' && r->predicted == 0 && r->unpatched > 0;
+        if (strncmp(original_path, directory, strlen(directory)) == 0) {
+            remove(original_path);
+        }
+        int pass = why[0] == '\0' &&
+                   (race ? unpatched > 0 && lowest != highest && control == 0
+                         : predicted == 0 && unpatched > 0);
         passed += pass;
-        printf("%-16s %-14s 0x%04zx %-8s 0x%llx->0x%llx", row.id, row.kernel,
-               row.offset, row.field, (unsigned long long)old_value,
-               (unsigned long long)new_value);
+        printf("%-14s %-14s %s", row.id, row.kernel, notes);
         if (why[0] != '\0') {
             printf(" error=\"%s\" FAIL\n", why);
+        } else if (race) {
+            printf(" race runs=%d %s mismatches=%u min=%u max=%u unpatched "
+                   "mismatches=%u %s\n",
+                   runs, row.kernel, unpatched, lowest, highest, control,
+                   pass ? "pass" : "FAIL");
         } else {
             printf(" %s mismatches=%u %s mismatches=%u %s\n", row.predicted,
-                   r->predicted, row.kernel, r->unpatched,
-                   pass ? "pass" : "FAIL");
+                   predicted, row.kernel, unpatched, pass ? "pass" : "FAIL");
         }
         free(original);
         free(patched);
