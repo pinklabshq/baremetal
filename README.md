@@ -6,7 +6,10 @@ GPU facts from `sysctl`, the IORegistry and Metal, prints them as JSON, and
 writes a versioned results document that carries a benchmark's raw samples. It
 also compiles Metal source into a serialized binary archive, reads the GPU
 slice of one back into its segments, sections and notes, replaces bytes inside
-a section, and proves that a constant edited that way runs on the GPU.
+a section, and proves that a constant edited that way runs on the GPU. It also
+times work: it reads the system counter and `mach_absolute_time`, times a Metal
+command buffer on the GPU, repeats a workload until a run policy is met, and
+`bm timer` reports what each clock resolves and what one read of it costs.
 
 Two rules hold everywhere in this repository: every number ships with its raw
 samples, and every decoded instruction is confirmed on hardware.
@@ -29,12 +32,14 @@ ctest --test-dir build
 
 The tests labelled `hw` need the GPU: they read this machine and compile Metal.
 `ctest --test-dir build -L hw` runs those, and `ctest --test-dir build -LE hw`
-runs the ones that need no hardware, which check the sample statistics and the
-results document, build hand-made layouts, sweep the parser over every
-truncation of one, write an image through a temporary file, search synthetic
-buffers for the constant `bm gpu patch-test` replaces, replace it only where it
-appears once, decide the verdict from synthetic outputs, and check the report
-it writes.
+runs the ones that need no hardware, which check the sample statistics, the
+results document, the CPU clocks and the run policy, build hand-made layouts,
+sweep the parser over every truncation of one, write an image through a
+temporary file, search synthetic buffers for the constant `bm gpu patch-test`
+replaces, replace it only where it appears once, decide the verdict from
+synthetic outputs, and check the report it writes. One of them reads the built
+library with `otool` to check that every counter read sits behind an `isb`, and
+skips when `otool` is missing.
 `-DBM_SANITIZE=address` builds every target with AddressSanitizer, which is how
 the tests that parse untrusted bytes prove they read nothing unchecked.
 
@@ -89,6 +94,10 @@ For samples below 2^53 ns each statistic matches Python's bit for bit. A
 benchmark that reports a rate, such as GB/s, adds a `rate` block computed from
 that summary; the samples stay times. Structured fields a benchmark records
 beside its samples, such as core counts, go in a free-form `details` object.
+A result filled by a timed run also carries a `timer` object: the counter
+frequency from `cntfrq_el0`, each CPU clock's tick, smallest nonzero step and
+read cost, and the smallest GPU duration over 1,000 empty dispatches, or `null`
+for the GPU when it was not measured.
 Integers are written exactly, including values past 2^53 that a double cannot
 count one by one.
 
@@ -107,6 +116,60 @@ The last command prints nothing and exits 0 for a valid document. For one that
 does not validate it exits 1 with a `jsonschema.exceptions.ValidationError`
 that names the rule and the field, such as
 `Failed validating 'const' in schema['properties']['schema_version']`.
+
+`bm timer` prints what the clocks resolve and what one read of each costs:
+
+```sh
+$ ./build/bm timer
+{
+  "cntfrq_hz": 1000000000,
+  "clocks": {
+    "cntvct_el0": {
+      "tick_ns": 1,
+      "min_delta_ns": 17,
+      "read_cost_ns": 11.886886886886886,
+      "reads": 100000
+    },
+    "mach_absolute_time": {
+      "tick_ns": 41.666666666666664,
+      "min_delta_ns": 41.666666666666664,
+      "read_cost_ns": 5.7557557557557555,
+      "reads": 100000
+    }
+  },
+  "gpu": {
+    "dispatches": 1000,
+    "min_delta_ns": 5542
+  }
+}
+```
+
+On the M4 Pro `cntfrq_el0` reads 1 GHz, so one count is 1 ns, but
+both clocks move on the 24 MHz grid of `mach_absolute_time`, one step every
+41.667 ns. Every 1/32768 s the counter shortens or lengthens one step to keep
+in phase with a 32.768 kHz reference, to 17 or 18 ns or to 58 or 59 ns, so its
+`min_delta_ns` of 17 or 18 is that correction and not a resolution. One tick of
+a timed region is the `mach_absolute_time` entry's `tick_ns`, whichever clock
+read it. `read_cost_ns` is the median, over blocks of 1,000 back-to-back reads,
+of each block's mean difference, so a preemption moves one block and not the
+cost. The GPU's `min_delta_ns` is the smallest `GPUEndTime - GPUStartTime`
+over 1,000 empty dispatches. It follows the GPU's power state and ranges from
+about 1.4 to 7.5 µs between runs on the M4 Pro, so one run's value is not a
+fixed floor.
+
+`bm timer --json-out <file>` also writes a results document with one result
+per clock, holding that clock's back-to-back read differences in nanoseconds
+as raw samples, and the self-test on each result.
+
+`include/baremetal/timing.h` is the library side. `bm_run` repeats a workload
+under a run policy, by default 5 warmup iterations and then at least 30 samples
+covering at least 200 ms, at most 10,000, and times each iteration with the
+counter. `bm_run_samples` runs the same policy for a workload that returns its
+own sample, such as a GPU dispatch read from its timestamps. Both record the
+policy as parameters and attach the timer object. `bm_gpu_time` commits a
+command buffer, waits for it, and returns its GPU duration and four absolute
+times on the `mach_absolute_time` clock: just before commit, `GPUStartTime`,
+`GPUEndTime`, and once the wait returns, always in that order.
 
 `bm archive build` compiles a kernel at runtime and writes a serialized Metal
 binary archive, `bm archive dump` prints the GPU slice of one as JSON, and
@@ -262,10 +325,11 @@ success and `2` for a bad or unknown command, option or argument, which covers a
 section or a function that is not there and a patch into a zero-fill section
 that holds no bytes in the file to replace. It is `1` when the work itself
 fails: a read or a write, `bm archive dump` on a file with no GPU slice to
-print, a patch that would run past the end of its section, and a
-`bm archive build` whose source Metal refuses, and every `bm gpu patch-test`
-run that does not end in `edited_code_ran`. `bm info --help` and
-`bm archive --help` describe the options each command takes, `bm gpu --help`
+print, a patch that would run past the end of its section, a
+`bm archive build` whose source Metal refuses, every `bm gpu patch-test` run
+that does not end in `edited_code_ran`, and a `bm timer` whose clock does not
+advance or whose GPU dispatch fails. `bm info --help`, `bm archive --help` and
+`bm timer --help` describe the options each command takes, `bm gpu --help`
 lists the `gpu` subcommands `corpus`, `run-corpus` and `patch-test`, and
 `bm gpu <subcommand> --help` describes the options of each one. Nothing needs
 elevated privileges.
@@ -299,13 +363,14 @@ The library is a step towards a measurement and machine-code toolkit:
   can use what Metal hides
 - the same facts and tools on Apple Silicon M1 to M5
 
-The document format and the code that writes it exist. No benchmark fills one
-with timed runs yet. Reading the M4 GPU's machine code has started: `bm archive`
+The document format, the code that writes it, and the timers and run policy
+that fill a result with timed runs exist. No CPU, GPU or memory benchmark uses
+them yet. Reading the M4 GPU's machine code has started: `bm archive`
 compiles a kernel into a serialized archive and edits bytes inside its
 `__compute` section, and `bm gpu patch-test` proves that an edited constant
 runs. Rewriting an instruction, rather than a constant the program reads, does
-not exist yet. `bm info`, `bm archive` and `bm gpu` have been run only on the
-M4 Pro this repository was developed against.
+not exist yet. `bm info`, `bm archive`, `bm gpu` and `bm timer` have been run
+only on the M4 Pro this repository was developed against.
 
 ## Contributing
 

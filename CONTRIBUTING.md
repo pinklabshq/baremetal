@@ -57,18 +57,24 @@ code.
   statistics and the result a benchmark fills go with `samples.c`, the results
   document, with the objects a result may carry, with `results_json.c`, and the
   run that edits a binary archive and dispatches it with `patch_test.m`.
+  The CPU clocks and the timer self-test go with `timer_cpu.c`, the GPU half
+  with `timer_gpu.m`, which is the only timing code that needs a GPU, and the
+  run policy with `run_policy.c`.
 - `tools/bm/` holds the CLI. A new subcommand is one `tools/bm/cmd_<name>.c`, a
-  prototype and a line in the command table in `tools/bm/main.c`, and one line
-  in the `bm` sources list. A command with subcommands of its own dispatches
-  them from a table in its `cmd_<name>.c`, as `cmd_gpu.c` does. A subcommand
-  there is a static function in that file, like `corpus` and `run-corpus`, or
-  a file of its own that the table reaches through a prototype, like
-  `patch-test` in `cmd_gpu_patch.c`. `info` lives in `main.c`.
-- `tests/` holds one program per subject, added with
+  prototype, its summary declaration and a line in the command table in
+  `tools/bm/main.c`, and one line in the `bm` sources list. A command with
+  subcommands of its own dispatches them from a table in its `cmd_<name>.c`, as
+  `cmd_gpu.c` does. A subcommand there is a static function in that file, like
+  `corpus` and `run-corpus`, or a file of its own that the table reaches through
+  a prototype, like `patch-test` in `cmd_gpu_patch.c`. `info` lives in
+  `main.c`.
+- `tests/` holds one program per subject, or two when only part of a subject
+  needs the GPU, so the other part runs without the `hw` label, added with
   `bm_add_test(<name> SOURCES <files...> [LABELS <labels...>])` in
   `tests/CMakeLists.txt`. Label a test `hw` when it needs the GPU. A program
   that a runner times but that asserts nothing is a plain executable there, not
-  a test.
+  a test. A check that reads the built library instead of running it, such as
+  `check_isb.sh`, is a script registered with `add_test`.
 - `schema/` holds one JSON Schema per document version. A format and the code
   that writes it change in the same commit, and a document that does not
   validate against its schema is a bug.
