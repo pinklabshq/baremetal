@@ -1,0 +1,507 @@
+// SPDX-License-Identifier: Apache-2.0
+#import <Foundation/Foundation.h>
+#import <Metal/Metal.h>
+
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+#include <baremetal/archive.h>
+#include <baremetal/corpus.h>
+#include <baremetal/isa.h>
+
+// x and y hold twice the elements plus headroom, so a patch that doubles the
+// index still reads inside the allocation.
+#define CONFIRM_HEADROOM 4096u
+
+struct buffers {
+    uint32_t elements;
+    uint32_t stride;
+    uint32_t threads_per_group;
+    bm_corpus_type type;
+    uint32_t *x;
+    uint32_t *y;
+    uint32_t *out;
+    uint32_t *y_after;
+};
+
+// What a reference predicts for element i: the word out holds and the word y
+// holds after the run.
+typedef void (*predict_fn)(const struct buffers *b, uint32_t i, uint32_t *out,
+                           uint32_t *y);
+
+static uint32_t float_bits(float value)
+{
+    uint32_t bits;
+    memcpy(&bits, &value, sizeof bits);
+    return bits;
+}
+
+static float bits_float(uint32_t bits)
+{
+    float value;
+    memcpy(&value, &bits, sizeof value);
+    return value;
+}
+
+static const float input_a = 2.0f;
+
+static void grid_index(const struct buffers *b, uint32_t i, uint32_t *out,
+                       uint32_t *y)
+{
+    *out = float_bits((float)i);
+    *y = b->y[i];
+}
+
+static void saxpy_x2i(const struct buffers *b, uint32_t i, uint32_t *out,
+                      uint32_t *y)
+{
+    *out = float_bits(
+        fmaf(input_a, bits_float(b->x[2 * (size_t)i]), bits_float(b->y[i])));
+    *y = b->y[i];
+}
+
+static void saxpy_into_y(const struct buffers *b, uint32_t i, uint32_t *out,
+                         uint32_t *y)
+{
+    *out = 0;
+    *y = float_bits(fmaf(input_a, bits_float(b->x[i]), bits_float(b->y[i])));
+}
+
+static void saxpy_swapped(const struct buffers *b, uint32_t i, uint32_t *out,
+                          uint32_t *y)
+{
+    *out = float_bits(fmaf(input_a, bits_float(b->y[i]), bits_float(b->x[i])));
+    *y = b->y[i];
+}
+
+static void fmul_xx(const struct buffers *b, uint32_t i, uint32_t *out,
+                    uint32_t *y)
+{
+    *out = float_bits(bits_float(b->x[i]) * bits_float(b->x[i]));
+    *y = b->y[i];
+}
+
+static void fadd_xx(const struct buffers *b, uint32_t i, uint32_t *out,
+                    uint32_t *y)
+{
+    *out = float_bits(bits_float(b->x[i]) + bits_float(b->x[i]));
+    *y = b->y[i];
+}
+
+struct named_reference {
+    const char *id;
+    const char *summary;
+    predict_fn predict;
+};
+
+// References no corpus row computes. A corpus row's name, optionally followed
+// by @<literal>, names that row's own reference.
+static const struct named_reference named_references[] = {
+    {"grid-index", "out[i] = (float)i", grid_index},
+    {"saxpy-x2i", "out[i] = fmaf(a, x[2i], y[i])", saxpy_x2i},
+    {"saxpy-into-y", "y[i] = fmaf(a, x[i], y[i]), out untouched",
+     saxpy_into_y},
+    {"saxpy-swapped", "out[i] = fmaf(a, y[i], x[i])", saxpy_swapped},
+    {"fmul-xx", "out[i] = x[i] * x[i]", fmul_xx},
+    {"fadd-xx", "out[i] = x[i] + x[i]", fadd_xx},
+};
+
+#define NAMED_REFERENCE_COUNT                                                  \
+    (sizeof named_references / sizeof named_references[0])
+
+struct reference {
+    predict_fn predict;
+    const bm_corpus_entry *row;
+    int have_constant;
+    float constant;
+};
+
+static bm_status resolve_reference(const char *id, struct reference *ref)
+{
+    memset(ref, 0, sizeof *ref);
+    for (size_t r = 0; r < NAMED_REFERENCE_COUNT; r++) {
+        if (strcmp(id, named_references[r].id) == 0) {
+            ref->predict = named_references[r].predict;
+            return BM_OK;
+        }
+    }
+    char name[BM_CORPUS_NAME_BYTES];
+    const char *at = strchr(id, '@');
+    size_t length = at != NULL ? (size_t)(at - id) : strlen(id);
+    if (length == 0 || length >= sizeof name) {
+        return BM_ERR_ARG;
+    }
+    memcpy(name, id, length);
+    name[length] = '\0';
+    ref->row = bm_corpus_find(name);
+    if (ref->row == NULL) {
+        return BM_ERR_ARG;
+    }
+    if (at != NULL) {
+        char *end = NULL;
+        ref->constant = strtof(at + 1, &end);
+        if (end == at + 1 || *end != '\0' ||
+            !bm_corpus_reads_constant(ref->row)) {
+            return BM_ERR_ARG;
+        }
+        ref->have_constant = 1;
+    }
+    if (bm_corpus_type_size(ref->row->type) != sizeof(uint32_t)) {
+        return BM_ERR_ARG;
+    }
+    return BM_OK;
+}
+
+int bm_isa_confirm_reference_known(const char *id)
+{
+    struct reference ref;
+    return id != NULL && resolve_reference(id, &ref) == BM_OK;
+}
+
+static void predict(const struct reference *ref, const struct buffers *b,
+                    uint32_t i, uint32_t *out, uint32_t *y)
+{
+    if (ref->predict != NULL) {
+        ref->predict(b, i, out, y);
+        return;
+    }
+    bm_corpus_inputs inputs;
+    memset(&inputs, 0, sizeof inputs);
+    inputs.x = b->x;
+    inputs.y = b->y;
+    inputs.elements = b->elements;
+    inputs.stride = b->stride;
+    inputs.threads_per_group = b->threads_per_group;
+    inputs.a = input_a;
+    inputs.constant = ref->have_constant ? ref->constant : ref->row->constant;
+    ref->row->reference(ref->row, &inputs, i, out);
+    *y = b->y[i];
+}
+
+static uint32_t mix(uint32_t v)
+{
+    v ^= v >> 16;
+    v *= 0x7feb352du;
+    v ^= v >> 15;
+    v *= 0x846ca68bu;
+    v ^= v >> 16;
+    return v;
+}
+
+// x holds values of both signs that are not powers of two, y signed powers of
+// two, each picked by a hash of the index, so neighbouring and doubled indices
+// rarely repeat a value and no input is zero.
+static void fill(struct buffers *b)
+{
+    static const float float_x[] = {0.75f,  -1.25f, 1.75f,  -2.25f,
+                                    2.75f,  -3.25f, 3.75f,  -1.5f,
+                                    -0.75f, 1.25f,  -1.75f, 2.25f,
+                                    -2.75f, 3.25f,  -3.75f, 1.5f};
+    static const float float_y[] = {0.5f, -1.0f, 2.0f, -4.0f,
+                                    -0.5f, 1.0f, -2.0f, 4.0f};
+    static const int32_t int_x[] = {1,  -2, 3,  -5, 6,  -7, 9,  -11,
+                                    -1, 2,  -3, 5,  -6, 7,  -9, 11};
+    static const int32_t int_y[] = {1, -2, 4, -8, -1, 2, -4, 8};
+    for (uint32_t i = 0; i < b->stride; i++) {
+        uint32_t first = mix(i) % 16u;
+        uint32_t second = mix(i ^ 0x9e3779b9u) % 8u;
+        if (b->type == BM_CORPUS_TYPE_F32) {
+            b->x[i] = float_bits(float_x[first]);
+            b->y[i] = float_bits(float_y[second]);
+        } else {
+            b->x[i] = (uint32_t)int_x[first];
+            b->y[i] = (uint32_t)int_y[second];
+        }
+    }
+}
+
+static void set_message(char *message, size_t size, const char *text)
+{
+    if (message != NULL && size > 0) {
+        snprintf(message, size, "%s", text);
+    }
+}
+
+static void set_error(char *message, size_t size, NSError *error,
+                      const char *fallback)
+{
+    if (error != nil) {
+        set_message(message, size, error.localizedDescription.UTF8String);
+    } else {
+        set_message(message, size, fallback);
+    }
+}
+
+// Writes body over the row's code in the archive at path, after checking that
+// the code there is the committed body it was patched from.
+static bm_status patch_archive(const char *path, const unsigned char *original,
+                               const unsigned char *body, size_t size,
+                               char *message, size_t message_size)
+{
+    bm_archive archive;
+    bm_status status = bm_archive_open(path, &archive);
+    if (status != BM_OK) {
+        set_message(message, message_size, "the archive does not open");
+        return status;
+    }
+    bm_archive_section *compute =
+        bm_archive_find_section(&archive, "__TEXT", "__compute");
+    bm_corpus_code code;
+    if (compute == NULL ||
+        bm_corpus_code_range(archive.bytes + compute->file_offset,
+                             (size_t)compute->size, &code) != BM_OK) {
+        set_message(message, message_size,
+                    "the archive holds no __TEXT,__compute code");
+        status = BM_ERR_FORMAT;
+    } else if (code.size != size) {
+        set_message(message, message_size,
+                    "the body is not as long as the compiled code");
+        status = BM_ERR_ARG;
+    } else if (memcmp(archive.bytes + compute->file_offset + code.offset,
+                      original, size) != 0) {
+        set_message(message, message_size,
+                    "the compiled code differs from the corpus body");
+        status = BM_ERR_MISMATCH;
+    } else {
+        status = bm_archive_patch(&archive, "__TEXT", "__compute", code.offset,
+                                  body, size);
+        if (status == BM_OK) {
+            status = bm_archive_write(&archive, path);
+        }
+    }
+    bm_archive_close(&archive);
+    return status;
+}
+
+static bm_status execute(const bm_corpus_entry *row, const char *archive_path,
+                         struct buffers *b, char *message, size_t message_size)
+{
+    char source[BM_CORPUS_SOURCE_BYTES];
+    if (bm_corpus_source(row, source, sizeof source) != BM_OK) {
+        set_message(message, message_size, "the source is too long");
+        return BM_ERR_ARG;
+    }
+    @autoreleasepool {
+        NSError *error = nil;
+        id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+        if (device == nil) {
+            set_message(message, message_size,
+                        "this machine has no Metal device");
+            return BM_ERR_METAL;
+        }
+        MTLCompileOptions *options = [MTLCompileOptions new];
+        options.mathMode = MTLMathModeSafe;
+        id<MTLLibrary> library =
+            [device newLibraryWithSource:[NSString stringWithUTF8String:source]
+                                 options:options
+                                   error:&error];
+        id<MTLFunction> function =
+            [library newFunctionWithName:@BM_CORPUS_FUNCTION];
+        if (function == nil) {
+            set_error(message, message_size, error,
+                      "the source did not compile");
+            return BM_ERR_METAL;
+        }
+        MTLBinaryArchiveDescriptor *archive_descriptor =
+            [MTLBinaryArchiveDescriptor new];
+        archive_descriptor.url = [NSURL
+            fileURLWithPath:[NSString stringWithUTF8String:archive_path]];
+        id<MTLBinaryArchive> archive =
+            [device newBinaryArchiveWithDescriptor:archive_descriptor
+                                             error:&error];
+        if (archive == nil) {
+            set_error(message, message_size, error,
+                      "Metal did not open the archive");
+            return BM_ERR_METAL;
+        }
+        // A miss would compile the source and hide the patch, so it fails.
+        MTLComputePipelineDescriptor *descriptor =
+            [MTLComputePipelineDescriptor new];
+        descriptor.computeFunction = function;
+        descriptor.binaryArchives = @[ archive ];
+        id<MTLComputePipelineState> pipeline = [device
+            newComputePipelineStateWithDescriptor:descriptor
+                                          options:
+                                              MTLPipelineOptionFailOnBinaryArchiveMiss
+                                       reflection:nil
+                                            error:&error];
+        if (pipeline == nil) {
+            set_error(message, message_size, error,
+                      "the archive holds no pipeline for the row");
+            return BM_ERR_METAL;
+        }
+        NSUInteger width = pipeline.maxTotalThreadsPerThreadgroup;
+        if (width > BM_CORPUS_THREADS_PER_GROUP) {
+            width = BM_CORPUS_THREADS_PER_GROUP;
+        }
+        width -= width % BM_CORPUS_SIMD_WIDTH;
+        if (width == 0) {
+            set_message(message, message_size,
+                        "the pipeline runs fewer than one SIMD group");
+            return BM_ERR_UNSUPPORTED;
+        }
+        b->threads_per_group = (uint32_t)width;
+
+        size_t bytes = (size_t)b->stride * sizeof(uint32_t);
+        float a = input_a;
+        id<MTLBuffer> out = [device
+            newBufferWithLength:bytes
+                        options:MTLResourceStorageModeShared];
+        id<MTLBuffer> x = [device newBufferWithBytes:b->x
+                                              length:bytes
+                                             options:MTLResourceStorageModeShared];
+        id<MTLBuffer> y = [device newBufferWithBytes:b->y
+                                              length:bytes
+                                             options:MTLResourceStorageModeShared];
+        id<MTLBuffer> constant =
+            [device newBufferWithBytes:&a
+                                length:sizeof a
+                               options:MTLResourceStorageModeShared];
+        if (out == nil || x == nil || y == nil || constant == nil) {
+            set_message(message, message_size,
+                        "Metal did not allocate a buffer");
+            return BM_ERR_MEMORY;
+        }
+        memset(out.contents, 0, bytes);
+        id<MTLCommandQueue> queue = [device newCommandQueue];
+        id<MTLCommandBuffer> command = [queue commandBuffer];
+        id<MTLComputeCommandEncoder> encoder = [command computeCommandEncoder];
+        [encoder setComputePipelineState:pipeline];
+        [encoder setBuffer:out offset:0 atIndex:0];
+        [encoder setBuffer:x offset:0 atIndex:1];
+        [encoder setBuffer:y offset:0 atIndex:2];
+        [encoder setBuffer:constant offset:0 atIndex:3];
+        [encoder dispatchThreads:MTLSizeMake(b->elements, 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(width, 1, 1)];
+        [encoder endEncoding];
+        [command commit];
+        [command waitUntilCompleted];
+        if (command.status != MTLCommandBufferStatusCompleted) {
+            set_error(message, message_size, command.error,
+                      "the command buffer did not complete");
+            return BM_ERR_GPU;
+        }
+        memcpy(b->out, out.contents, (size_t)b->elements * sizeof(uint32_t));
+        memcpy(b->y_after, y.contents,
+               (size_t)b->elements * sizeof(uint32_t));
+    }
+    return BM_OK;
+}
+
+static void count(const struct reference *ref, const struct buffers *b,
+                  uint32_t *mismatches, uint32_t *first)
+{
+    *mismatches = 0;
+    *first = b->elements;
+    for (uint32_t i = 0; i < b->elements; i++) {
+        uint32_t out = 0;
+        uint32_t y = 0;
+        predict(ref, b, i, &out, &y);
+        if (out != b->out[i] || y != b->y_after[i]) {
+            if (*mismatches == 0) {
+                *first = i;
+            }
+            (*mismatches)++;
+        }
+    }
+}
+
+bm_status bm_isa_confirm_run(const char *kernel, const unsigned char *original,
+                             const unsigned char *body, size_t size,
+                             uint32_t elements, const char *predicted,
+                             const char *unpatched,
+                             bm_isa_confirm_result *result, char *message,
+                             size_t message_size)
+{
+    if (kernel == NULL || original == NULL || body == NULL ||
+        predicted == NULL || unpatched == NULL || result == NULL ||
+        elements == 0 || elements > (UINT32_MAX - CONFIRM_HEADROOM) / 2) {
+        return BM_ERR_ARG;
+    }
+    memset(result, 0, sizeof *result);
+    set_message(message, message_size, "");
+    const bm_corpus_entry *row = bm_corpus_find(kernel);
+    if (row == NULL || bm_corpus_type_size(row->type) != sizeof(uint32_t)) {
+        set_message(message, message_size,
+                    "no corpus row of a 4-byte type by that name");
+        return BM_ERR_ARG;
+    }
+    struct reference want;
+    struct reference before;
+    if (resolve_reference(predicted, &want) != BM_OK ||
+        resolve_reference(unpatched, &before) != BM_OK) {
+        set_message(message, message_size, "unknown reference");
+        return BM_ERR_ARG;
+    }
+
+    struct buffers b;
+    memset(&b, 0, sizeof b);
+    b.elements = elements;
+    b.stride = 2 * elements + CONFIRM_HEADROOM;
+    b.type = row->type;
+    size_t bytes = (size_t)b.stride * sizeof(uint32_t);
+    b.x = malloc(bytes);
+    b.y = malloc(bytes);
+    b.out = malloc((size_t)elements * sizeof(uint32_t));
+    b.y_after = malloc((size_t)elements * sizeof(uint32_t));
+    bm_status status = BM_OK;
+    if (b.x == NULL || b.y == NULL || b.out == NULL || b.y_after == NULL) {
+        status = BM_ERR_MEMORY;
+    }
+
+    char directory[] = "/tmp/bm-confirm-XXXXXX";
+    int have_directory = 0;
+    char archive_path[1024];
+    if (status == BM_OK) {
+        fill(&b);
+        if (mkdtemp(directory) == NULL) {
+            status = BM_ERR_WRITE;
+        } else {
+            have_directory = 1;
+            snprintf(archive_path, sizeof archive_path, "%s/row.archive",
+                     directory);
+            status =
+                bm_corpus_compile(row, archive_path, message, message_size);
+        }
+    }
+    if (status == BM_OK) {
+        status = patch_archive(archive_path, original, body, size, message,
+                               message_size);
+    }
+    if (status == BM_OK) {
+        status = execute(row, archive_path, &b, message, message_size);
+    }
+    if (status == BM_OK) {
+        result->elements = elements;
+        result->threads_per_group = b.threads_per_group;
+        count(&want, &b, &result->predicted, &result->first_predicted);
+        count(&before, &b, &result->unpatched, &result->first_unpatched);
+        for (uint32_t s = 0; s < BM_ISA_CONFIRM_SAMPLES && s < elements; s++) {
+            result->out[s] = b.out[s];
+            result->y[s] = b.y_after[s];
+        }
+    }
+    if (have_directory) {
+        remove(archive_path);
+        rmdir(directory);
+    }
+    free(b.x);
+    free(b.y);
+    free(b.out);
+    free(b.y_after);
+    return status;
+}
+
+bm_status bm_isa_confirm_write_references(FILE *out)
+{
+    for (size_t r = 0; r < NAMED_REFERENCE_COUNT; r++) {
+        if (fprintf(out, "  %-14s %s\n", named_references[r].id,
+                    named_references[r].summary) < 0) {
+            return BM_ERR_WRITE;
+        }
+    }
+    return BM_OK;
+}

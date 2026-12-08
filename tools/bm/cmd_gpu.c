@@ -20,6 +20,13 @@ extern const char cmd_gpu_stop_walk_summary[];
 extern int cmd_gpu_isa_table(int argc, char **argv);
 extern const char cmd_gpu_isa_table_summary[];
 
+extern int cmd_gpu_disasm(int argc, char **argv);
+extern const char cmd_gpu_disasm_summary[];
+extern int cmd_gpu_diff(int argc, char **argv);
+extern const char cmd_gpu_diff_summary[];
+extern int cmd_gpu_confirm(int argc, char **argv);
+extern const char cmd_gpu_confirm_summary[];
+
 extern int cmd_gpu_dispatch(int argc, char **argv);
 extern const char cmd_gpu_dispatch_summary[];
 
@@ -39,6 +46,9 @@ static const struct gpu_command gpu_commands[] = {
     {"coverage", cmd_gpu_coverage_summary, cmd_gpu_coverage},
     {"stop-walk", cmd_gpu_stop_walk_summary, cmd_gpu_stop_walk},
     {"isa-table", cmd_gpu_isa_table_summary, cmd_gpu_isa_table},
+    {"disasm", cmd_gpu_disasm_summary, cmd_gpu_disasm},
+    {"diff", cmd_gpu_diff_summary, cmd_gpu_diff},
+    {"confirm", cmd_gpu_confirm_summary, cmd_gpu_confirm},
 };
 
 #define GPU_COMMAND_COUNT (sizeof gpu_commands / sizeof gpu_commands[0])

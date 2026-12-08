@@ -55,6 +55,7 @@ set(BAREMETAL_SOURCES
   src/gpu_bandwidth.m
   src/isa/encode.c
   src/isa/disasm.c
+  src/gpu_confirm.m
 )
 
 # One line per tool source file. Each subcommand adds its own cmd_<name>.c.
@@ -68,6 +69,7 @@ set(BM_SOURCES
   tools/bm/cmd_gpu_dispatch.c
   tools/bm/cmd_gpu_isa.c
   tools/bm/cmd_mem.c
+  tools/bm/cmd_gpu_disasm.c
 )
 
 add_library(baremetal SHARED ${BAREMETAL_SOURCES})
