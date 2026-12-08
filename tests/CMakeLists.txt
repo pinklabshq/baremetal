@@ -15,3 +15,12 @@ bm_add_test(test_cli SOURCES test_cli.c LABELS hw)
 
 target_compile_definitions(test_cli PRIVATE BM_BINARY="$<TARGET_FILE:bm>")
 add_dependencies(test_cli bm)
+
+bm_add_test(test_archive SOURCES test_archive.c LABELS hw)
+target_compile_definitions(test_archive PRIVATE
+  BM_KERNEL_PATH="${CMAKE_SOURCE_DIR}/tests/kernels/scale.metal")
+
+# The sweep runs the parser over hand-made layouts and over every truncation of
+# one, and the writer over a temporary file, so it needs no hardware and is not
+# labelled.
+add_test(NAME archive_bad COMMAND test_archive sweep)
