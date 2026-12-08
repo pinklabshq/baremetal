@@ -49,8 +49,8 @@ code.
 - `include/baremetal/` holds the public headers. `baremetal.h` is the umbrella:
   it includes `status.h`, which holds `bm_status`, and one header per subject.
   Every other header includes `status.h` itself and gets one include line in
-  `baremetal.h`, except `dispatch.h` and `gpu_cache.h`, which a caller
-  includes by name.
+  `baremetal.h`, except `dispatch.h`, `gpu_cache.h` and `cpu_cache.h`, which a
+  caller includes by name.
 - `src/` holds the library sources, one file per subject. The device facts and
   their JSON go with `device.m` and `device_json.c`. Reading and rebuilding a
   binary archive is pure C in `archive.c`. Compiling Metal source into one is
@@ -72,7 +72,10 @@ code.
   `clocks.m`, which reads IOReport through `dlopen` of
   `/usr/lib/libIOReport.dylib` and declares the entry points it calls itself,
   since the library has no public header, and the `--sudo-power` path, which
-  runs and parses `powermetrics`, with `powermetrics.c`.
+  runs and parses `powermetrics`, with `powermetrics.c`. The pointer chase
+  that maps the CPU caches is pure C in `cpu_chase.c`: building the chains,
+  finding the levels in a latency curve, and the timed sweep on a thread of
+  the quality of service the caller asks for.
 - `tools/bm/` holds the CLI. A new subcommand is one `tools/bm/cmd_<name>.c`, a
   prototype, its summary declaration and a line in the command table in
   `tools/bm/main.c`, and one line in the `bm` sources list. A command with
@@ -81,16 +84,18 @@ code.
   `corpus` and `run-corpus`, or a file of its own that the table reaches through
   a prototype, like `patch-test` in `cmd_gpu_patch.c`, `dispatch` in
   `cmd_gpu_dispatch.c` and `cache` in `cmd_gpu_cache.c`. `cmd_mem.c` is a
-  second such group, whose `bandwidth` is a static function in that file.
+  second such group, whose `bandwidth` is a static function in that file, and
+  `cmd_cpu.c` a third for `bm cpu`, with `cache` as a static function in it.
   `info` lives in `main.c`.
 - `tests/` holds one program per subject, or two when only part of a subject
   needs the GPU, so the other part runs without the `hw` label, added with
   `bm_add_test(<name> SOURCES <files...> [LABELS <labels...>])` in
   `tests/CMakeLists.txt`. Label a test `hw` when it needs the GPU. One program
   may instead run its GPU half only when given an `hw` argument and be
-  registered twice, as `test_gpu_dispatch` and `test_gpu_chase` are: once
-  plain, and once with `add_test` as `gpu_dispatch_hw` or `gpu_chase_hw` with
-  the argument and the `hw` label. A
+  registered twice, as `test_gpu_dispatch`, `test_gpu_chase` and
+  `test_cpu_chase` are: once plain, and once with `add_test` as
+  `gpu_dispatch_hw`, `gpu_chase_hw` or `cpu_chase_hw` with the argument and
+  the `hw` label, which a timed run carries as well. A
   program that a runner times but that asserts nothing is a plain executable
   there, not a test. A check that reads the built library instead of running
   it, such as `check_isb.sh`, is a script registered with `add_test`.

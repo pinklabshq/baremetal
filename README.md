@@ -24,6 +24,8 @@ checks every run against STREAM's closed-form values.
 `bm gpu cache` times one GPU thread's dependent loads at working sets from
 1 KiB to 1 GiB and splits the curve into L1, L2, system cache and DRAM
 latencies.
+`bm cpu cache` times a pointer chase on P or E cores from 4 KiB to 1 GiB and
+finds the cache levels and memory latency in the curve.
 
 Two rules hold everywhere in this repository: every number ships with its raw
 samples, and every decoded instruction is confirmed on hardware.
@@ -60,9 +62,12 @@ counts, the GB/s conversion, the closed-form values, the cluster summary and
 the bandwidth options it refuses, check that every chase chain is one cycle
 through all its slots, that the chase's walk lengths never leave the long walk
 lapping a chain the short one does not cover and never end a walk on its start,
-the chase's two-point slope and its level rule on synthetic latencies, and that
-the chase kernel the library embeds is `tests/kernels/chase.metal`. One of
-them reads the built
+the chase's two-point slope and its level rule on synthetic latencies, that
+the chase kernel the library embeds is `tests/kernels/chase.metal`, and that
+the CPU chase's level rule finds the steps of a synthetic curve and of
+measured ones and keeps one or two outlying sizes inside a level, and check
+the paging bounds, the memory limit, and the placement verdict from synthetic
+residency. One of them reads the built
 library with `otool` to check that every counter read sits behind an `isb`, and
 skips when `otool` is missing.
 `-DBM_SANITIZE=address` builds every target with AddressSanitizer, which is how
@@ -680,6 +685,186 @@ The ranked gaps are Accelerate's single-threaded `vDSP_vadd` and level-1 BLAS
 at DRAM sizes, its skinny `cblas_sgemm` shapes, and MPS float32 GEMM at 0.88 of
 the FMA peak; MPS float16 GEMM already reaches 0.96.
 
+`bm cpu cache` maps the CPU caches and memory latency with a pointer chase. It
+cuts a buffer into 128-byte slots, one cache line each, links them into one
+cycle with Sattolo's algorithm, and times 2^20 loads of `p = *(void **)p`,
+each waiting for the one before it, 21 samples per size, at four sizes per
+doubling from 4 KiB to 1 GiB. It prints a line per size as it finishes, then
+the levels:
+
+```sh
+$ ./build/bm cpu cache --core p --json-out /tmp/chase.json
+cpu.chase.p.4096 latency_ns=0.688 ghz=4.512 warm_ghz=<n> cycle_len=32 slots=32 sink=0 drift=false min_region_ticks=16732.7 page_faults=1 page_reclaims=6 fault_share=0.00046 locked=true valid=true
+...
+cpu.chase.p.1073741824 latency_ns=127.150 ghz=4.512 warm_ghz=<n> cycle_len=8388608 slots=8388608 sink=3328826 drift=false min_region_ticks=3070095.5 page_faults=0 page_reclaims=43 fault_share=1.5e-05 locked=true valid=true
+cpu.chase.p l1_ns=<n> l2_ns=<n> slc_ns=<n> dram_ns=<n> last_ns=none steps=128KiB,... levels=<n> open=<ratios> tail=level clocked=<n>/73 clock_refused=<n> busy=ECPU:<share>,PCPU:<share>,PCPU1:<share> placement=ok paged=<n> locked=1GiB wall_s=<s>
+```
+
+A level opens at a size when each of the next three sizes is within 1.2 times
+of it, up or down, bounds included, so none of the last three sizes of a
+curve opens one. A step is the first size that, with the two sizes after it,
+reads more than 1.5 times the median of the level's sizes so far. So one or
+two slow sizes, such as a size whose samples another process preempted, stay
+inside the level or the climb they interrupt. `steps=` and `step_bytes` give
+the level's last size, the one before its step. The sizes still climbing
+between two levels belong to neither. A level's plateau is the median of its
+sizes within 1.2 times, up or down, of the median of all its sizes. That
+leaves out the end of the climb into the level, which an E core's L2 opens
+on, the start of the climb out of it, which a P core's L2 holds before its
+step, and sizes whose samples another process preempted, whichever end of
+the level climbs. Each size's `ghz` is the mean clock of the busiest cluster
+of the kind asked for over that size, from its `clocks` residency and each
+state's frequency in the I/O registry. It is taken only when that cluster's
+performance states hold at least half of the size's span, every other
+cluster of the kind that does agrees with it within 5%, and none that falls
+short would reach half with the time its residency does not account for;
+otherwise the size's clock is `none`. Where every size from the level's first
+through the step has a clock, the step must also hold in cycles. So the clock of a cluster that drops from
+2592 to 1020 MHz partway through the L1, as one E sweep's did, is not a step,
+and neither is a clock change at memory sizes, whose latency is set in
+nanoseconds. `clocked=` counts the sizes with a clock and `clock_refused=` the
+sizes where the nanoseconds stepped and the cycles did not; `open=` gives each level's largest ratio
+among the three sizes that opened it, which across the 69 sweeps recorded
+reached 1.1999 while the nearest four sizes that missed read 1.2029, so where
+an L2 opens can move by a size between sweeps. A curve that ends inside its
+last level says `tail=level`; one that ends climbing says `tail=climbing` and
+has neither `dram` nor `last`. `include/baremetal/cpu_cache.h` states the
+rule in full. The first level is `l1`, with `l2` and `slc` after it and
+`level4` and on for any more. When the curve ends inside its last level, that
+level is `dram` if the sweep reached 1 GiB, because the default sweep starts
+inside the first cache and ends 64 times past the largest one, and `last`
+(`last_ns=`) if `--max-size` cut it short, because it may end inside a cache:
+on the M4 Pro a sweep to 4 MiB ends inside the L2 on both kinds of core, and
+one to 16 MiB usually ends on the climb to memory. The names are positions,
+not something the chase can see.
+
+Before each size, not during it, the sweep reads its core's clock from the
+time 2^20 dependent adds take, one cycle each, as `warm_ghz`. The adds run in
+one loop of assembly so the chain stays in a register in every build; with
+the chain split across blocks a Debug build read an E core 23% slow. A clock
+change between the reading and the size's samples is not seen. A reading
+below the lowest state of the core's cluster, 1020 MHz for E and 1260 MHz for
+P on the M4 Pro, is not a clock: the thread lost its core during the chain,
+as a background E thread did at one to twelve sizes a sweep, down to 0.35
+GHz. Such a reading is taken again up to three times, and `warm_ghz` is
+`none` when every one reads low. A P sweep then spins until
+that reads within 3% of the fastest state in the I/O registry's tables, 4512
+MHz on the M4 Pro, for at most 1 s before the first size and 0.1 s before each
+later one. The 0.2 s spin before the first size alone left one P sweep in five
+running its first twelve sizes at 3.2 to 3.9 GHz while both P clusters reported no
+busy time, and its `l1` read 0.78 ns instead of 0.66. Every size's result carries `cycle_len`, which equals `slots`
+when the chain visits every slot once, the slot the chase stopped at as
+`sink`, `drift` from the first and last fifth of its samples,
+`min_region_ticks`, the shortest sample in 41.667 ns ticks, and the level it
+fell in; its `details` hold the sweep's levels with their `open_ratio` and
+`plateau_last_bytes`, the `tail`, `clocked_sizes`, `clocked_steps` and
+`clock_refused`, each cluster's busy share, the placement and `locked_bytes`.
+Each size also carries `ghz` and `warm_ghz`.
+
+The sweep wires its buffer with `mlock`, or the largest half, quarter and so on
+of it that `mlock` accepts, so the system cannot take the pages being timed
+away. On the M4 Pro, as an ordinary user, `mlock` wired the whole 1 GiB:
+`RLIMIT_MEMLOCK` is unlimited and the kernel's cap, `vm.user_wire_limit`, is
+19.6 GB. Each size also records the page faults and reclaims of the whole
+process over its warmup and samples. When those, charged 1 µs each, add up to
+more than 1% of its samples' time, or number more than one per 4096 loads, the
+size is `valid=false` with level `paged`, it is left out of the levels, and
+`paged=` on the last line counts it. Before the buffer was wired, an E sweep
+under memory pressure took about 186 reclaims per page of its 1 GiB buffer and
+read 0.9 to 2.8 µs per load at its largest sizes, the cost of the refaults
+rather than of the memory. With it wired, P and E sweeps with 11.6 of 12 GB of
+swap in use took 1 to 213 reclaims per size, all of them of other pages, and
+no size was flagged.
+
+On the M4 Pro, P-core sweeps read 0.66 to 0.78 ns to 128 KiB, the size
+`hw.perflevel0.l1dcachesize` reports, the same three-cycle load at a lower
+clock when other work shares the machine, and 5.7 to 7.7 ns from 210 KiB to
+2.4 MiB. The latency creeps up inside the 16 MiB that
+`hw.perflevel0.l2cachesize` reports, to 8 to 10 ns at 8 to 9.5 MiB in most
+sweeps, then climbs without a flat stretch through 16 MiB (18 to 23 ns in most
+sweeps) and 32 MiB (54 to 103 ns) to 113 to 119 ns at 64 MiB and 122 to 129 ns
+at 1 GiB. The 42 P sweeps to 1 GiB recorded with a random chain all give three
+levels: `l1`, `l2` with its step at 4.76 to 11.3 MiB, and `dram` at 119.5 to
+123.2 ns. None gives an `slc`: the climb has no plateau for the rule to settle
+on. So from a P core the chase sees the L2 stop holding the buffer well before
+its reported size, and the system level cache does not show as a level of its
+own.
+
+The L2 plateau moves with the P cluster the thread ran on, and each P cluster
+has its own L2. In a pair of sweeps with seeds 1 and 2, sizes from 512 KiB to
+4 MiB read 6.0 to 6.7 ns on one cluster and 7.0 to 7.8 ns on the other; each
+result's `clocks` says which cluster was busy. Over the fifteen P sweeps
+recorded since the clock check the `l2` plateau read 5.93 to 6.10 ns. In an
+earlier sweep whose `l1` read 0.78 ns it read 7.03 ns, both about 17% above
+the others: the same loads at a lower clock, though its residency put the
+cluster at 4512 MHz. A second busy P core does the same. In five P sweeps
+taken while another process held one core at 100%, three read `l1` at 0.75
+to 0.77 ns and `l2` at 6.3 to 6.8 ns, so each spans 12 to 13% over the five; in
+one of them every L1 size read 0.751 ns, three cycles at 4.0 GHz, while the
+residency still put the cluster at 4512 MHz. The cluster ran near 4.0 GHz
+and no warm-up raises it, so the spread of the P plateaus is judged on quiet
+sweeps: ones run with no other busy process, as `ps` and the load average
+show, whose `l1` reads 0.665 ns. `warm_ghz` may miss a loaded sweep, because
+it is read before each size and the other core lowers the clock during it.
+Those three read below 97% of 4512 MHz at 7, 32 and 36 of 73 sizes, but a
+later sweep beside an `rm` at 80% CPU read 4.38 to 4.51 GHz at all but 2 of
+73 sizes while its L1 sizes read 0.74 to 0.88 ns and its `l2` 7.20 ns. The P
+sweep's own `busy` shares do not tell quiet from loaded either, 0.22 to 0.49
+per P cluster in both. `drift` is something else. In
+one sweep started after `sleep 5`, 7 of the 73 sizes showed it, and at 4, 64,
+76 and 128 KiB the thread stayed on one cluster for the whole size while the
+last fifth of its samples read 0.74 ns against the first fifth's 0.67 ns,
+slower at the end, which is the opposite of a clock ramping up. The 36 P
+sweeps flagged 0 to 32 sizes each this way. The flag reports them and the median keeps
+them; what slows the last fifth is not known. At 1 GiB the sequential chain
+read 8.4 to 9.5 ns and the page-local chain 30.5 to 31.2 ns. The page-local
+gap to a random chain includes what the translations cost, and also whatever
+the memory gains from 128 loads landing in one 16 KiB page.
+
+`--core p` runs the sweep on a `QOS_CLASS_USER_INTERACTIVE` thread. macOS
+steers threads by quality of service and pins none, and on the M4 Pro a
+`QOS_CLASS_BACKGROUND` thread alone ran on a P core every time, so `--core e`
+also marks the process darwin background for the sweep, as `taskpolicy -b`
+does. That moved it to the E cluster. Eighteen E sweeps with the buffer
+wired, at load averages of 1.4 to 5.3, read an `l1` plateau of 1.23 to
+2.95 ns, the same three-cycle load at the cluster's top and lowest clocks,
+and its step lands on 64 KiB, `hw.perflevel1.l1dcachesize`, in all eighteen.
+Past it the `l2` plateau read 7.8 to 13.8 ns, and the latency jumps between
+2.83 and 4 MiB, the 4 MiB `hw.perflevel1.l2cachesize` reports, so the second
+step reads 1.68 to 3.36 MiB. In 6 of the 18 the latency then held 120.6 to
+123.8 ns from 4 or 4.76 MiB to 13.5 or 19 MiB, which the rule reports as
+`slc`, before it climbed to memory. In the ten sweeps of the last two nights
+it climbed through those sizes instead, to 168 to 190 ns at 9.51 MiB from 122
+to 130 ns at 4.76 MiB, or 69 ns in one sweep at a higher clock; in one of them the first four sizes of that climb stayed
+within 1.2 times of the first, at 1.196, and the rule reported an `slc` of
+135 ns. The other two climbed straight through as well. In ten later sweeps
+the `l2` plateau read 13.64 to 13.83 ns and the `dram` plateau 334.2 to
+351.8 ns, 5.1% apart, with one set of five 4.1% apart and the other 2.6%; one of the ten
+reported an `slc` of 153.7 ns from 19 to 64 MiB, a stretch none of the
+others held, and the other nine climbed from L2 to memory without one. The E memory latency
+depends on the E cluster's clock, which the darwin background mark keeps low
+unless other work raises it: the eighteen read 260 to 359 ns at 1 GiB and a
+`dram` plateau of 226 to 352 ns, while one sweep with more load and 11.6 of
+12 GB of swap in use read 169 ns at 1 GiB and a plateau of 161 ns. Other work
+also preempts the thread, so the E curve is noisier than the P one. The
+placement comes from each cluster's residency over the sweep: `wrong` when the
+cores asked for were busy less than half of it even counting the time their
+residency does not account for, `ok` when the other kind were, and `unknown`
+otherwise. The cluster running the chase has reported between none and half
+of an interval longer than about a second, which is why the missing time
+counts.
+
+`--pattern sequential` walks the slots in order, which the prefetcher hides,
+and `--pattern page-local` randomizes the lines inside each 16 KiB page and
+walks the pages in order. `--seed <n>` changes the random order and with it
+`sink`, except at the power-of-two sizes up to 256 MiB: there the warmup and
+samples, 22 times 2^20 loads, make a whole number of trips around the chain,
+so `sink` is 0 for every seed, as it would be after no loads at all, and
+`cycle_len` and the latency are what show the chase ran. `--max-size <bytes>` takes a byte count or a number with `KiB`, `MiB`
+or `GiB` and refuses a size past physical memory with exit code 2, naming the
+24 GiB. A P sweep to 1 GiB takes about 70 to 85 s and an E sweep about 205 to
+263 s.
+
 Run `bm` with no arguments for the command list. The exit code is `0` on
 success and `2` for a bad or unknown command, option or argument, which covers a
 `bm gpu asm` listing line that does not assemble, a
@@ -697,16 +882,17 @@ dispatch fails, a `bm clocks` that cannot read IOReport or whose GPU load
 fails, a `bm gpu dispatch` in which a command buffer failed or the count
 kernel's counter differs from `expected_work_count`, a `bm mem bandwidth`
 in which a run failed its check or a median at 256 MiB or more exceeds
-273 GB/s, and a `bm gpu cache` whose sizes counted any failed attempt.
+273 GB/s, a `bm gpu cache` whose sizes counted any failed attempt, and a
+`bm cpu cache` whose chain missed a slot or whose placement is `wrong`.
 `bm gpu cache` exits `2` as well for a `--max-size` past the GPU's
 recommended working set. `bm clocks --sudo-power`
 exits `3` when sudo refuses to run powermetrics without a password or cannot be
 started. `bm info --help`, `bm archive --help`, `bm timer --help` and
 `bm clocks --help` describe the options each command takes, `bm gpu --help`
 lists the `gpu` subcommands `corpus`, `run-corpus`, `patch-test`,
-`dispatch` and `cache`, `bm mem --help` lists `bandwidth`, and
-`bm gpu <subcommand> --help` and `bm mem <subcommand> --help` describe the
-options of each one. Nothing needs
+`dispatch` and `cache`, `bm mem --help` lists `bandwidth`, `bm cpu --help`
+lists `cache`, and `bm gpu <subcommand> --help`, `bm mem <subcommand> --help`
+and `bm cpu <subcommand> --help` describe the options of each one. Nothing needs
 elevated privileges except `bm clocks --sudo-power`, which asks through
 `sudo -n` and never prompts.
 
@@ -742,9 +928,9 @@ The library is a step towards a measurement and machine-code toolkit:
 The document format, the code that writes it, and the timers and run policy
 that fill a result with timed runs exist, and every timed run records the GPU
 and CPU clocks and power around it. GPU dispatch latency, memory bandwidth on
-the CPU and the GPU, and the GPU's load latency at each cache level are the
-benchmarks that use them; no CPU memory latency or compute benchmark exists
-yet. Reading the M4 GPU's
+the CPU and the GPU, the GPU's load latency at each cache level, and the CPU's
+load latency at each cache level from `bm cpu cache` are the benchmarks that
+use them; no compute benchmark exists yet. Reading the M4 GPU's
 machine code has started: `bm archive`
 compiles a kernel into a serialized archive, edits bytes inside its
 `__compute` section, writes a `__compute` body of any size into it, and runs
@@ -753,8 +939,8 @@ proves that an edited constant runs. `bm gpu disasm` lists a body's
 instructions through a table of encodings whose named fields were each
 proved by a patch run on the GPU, and `bm gpu asm` assembles such a listing,
 edited as text, back into bytes (`docs/isa/g16.md`). `bm info`, `bm archive`,
-`bm gpu`, `bm timer`, `bm clocks` and `bm mem` have been run only on the M4 Pro
-this repository was developed against.
+`bm gpu`, `bm timer`, `bm clocks`, `bm mem` and `bm cpu` have been run only on
+the M4 Pro this repository was developed against.
 
 ## Contributing
 
