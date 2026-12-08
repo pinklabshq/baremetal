@@ -53,13 +53,20 @@ code.
 - `src/` holds the library sources, one file per subject. The device facts and
   their JSON go with `device.m` and `device_json.c`. Reading a binary archive is
   pure C in `archive.c`; compiling Metal source into one is Objective-C in
-  `archive_compile.m`, which is the only part that needs a GPU.
+  `archive_compile.m`, which is the only part that needs a GPU. The sample
+  statistics and the result a benchmark fills go with `samples.c`, and the
+  results document, with the objects a result may carry, with `results_json.c`.
 - `tools/bm/` holds the CLI. A new subcommand is one `tools/bm/cmd_<name>.c`, a
   prototype and a line in the command table in `tools/bm/main.c`, and one line
   in the `bm` sources list. `info` lives in `main.c`.
 - `tests/` holds one program per subject, added with
   `bm_add_test(<name> SOURCES <files...> [LABELS <labels...>])` in
-  `tests/CMakeLists.txt`. Label a test `hw` when it needs the GPU.
+  `tests/CMakeLists.txt`. Label a test `hw` when it needs the GPU. A program
+  that a runner times but that asserts nothing is a plain executable there, not
+  a test.
+- `schema/` holds one JSON Schema per document version. A format and the code
+  that writes it change in the same commit, and a document that does not
+  validate against its schema is a bug.
 - Both source lists in `CMakeLists.txt` take one line per file.
 
 ## Style
