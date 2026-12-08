@@ -11,7 +11,10 @@ section of any size into an archive, and runs an archive's pipeline against the
 same kernel compiled from source. It also times work: it reads the system
 counter and `mach_absolute_time`, times a Metal command buffer on the GPU,
 repeats a workload until a run policy is met, and `bm timer` reports what each
-clock resolves and what one read of it costs.
+clock resolves and what one read of it costs. Around every timed run it records
+the GPU's P-state residency, frequency and energy and each CPU cluster's state
+residency, and `bm clocks` prints them for an interval, idle or under a GPU
+load.
 
 Two rules hold everywhere in this repository: every number ships with its raw
 samples, and every decoded instruction is confirmed on hardware.
@@ -35,8 +38,11 @@ ctest --test-dir build
 The tests labelled `hw` need the GPU: they read this machine and compile Metal.
 `ctest --test-dir build -L hw` runs those, and `ctest --test-dir build -LE hw`
 runs the ones that need no hardware, which check the sample statistics, the
-results document, the CPU clocks and the run policy, build hand-made layouts,
-sweep the parser over every truncation of one, write an image through a
+results document, the CPU clocks and the run policy, parse a powermetrics
+sample, decode a GPU frequency table, convert GPU energy units, compute a mean
+GPU clock, write a snapshot, run `bm clocks --sudo-power` against a stand-in
+sudo that refuses or hangs, build hand-made layouts, sweep the parser over
+every truncation of one, write an image through a
 temporary file, search synthetic buffers for the constant `bm gpu patch-test`
 replaces, replace it only where it appears once, decide the verdict from
 synthetic outputs, and check the report it writes. One of them reads the built
@@ -99,7 +105,14 @@ beside its samples, such as core counts, go in a free-form `details` object.
 A result filled by a timed run also carries a `timer` object: the counter
 frequency from `cntfrq_el0`, each CPU clock's tick, smallest nonzero step and
 read cost, and the smallest GPU duration over 1,000 empty dispatches, or `null`
-for the GPU when it was not measured.
+for the GPU when it was not measured. It carries a `clocks` object as well,
+read from IOReport before the warmup and after the last sample: the GPU's time
+in each P-state, its frequency table, mean clock, energy and power, and each
+CPU cluster's time in each of its states. CPU energy is `null` with the reason
+`needs --sudo-power`, because the CPU energy counters a normal user can read
+stay at 0 on the M4 Pro. Every results document a `bm` command writes carries
+the object on every result: `bm timer --json-out`, `bm gpu patch-test
+--json-out` and `bm clocks --json-out`. `bm info --json-out` writes no results.
 Integers are written exactly, including values past 2^53 that a double cannot
 count one by one.
 
@@ -161,17 +174,54 @@ fixed floor.
 
 `bm timer --json-out <file>` also writes a results document with one result
 per clock, holding that clock's back-to-back read differences in nanoseconds
-as raw samples, and the self-test on each result.
+as raw samples, and the self-test and the clocks around it on each result.
+
+`bm clocks` reads the clocks before and after an interval, 1000 ms unless
+`--interval-ms` says otherwise, and prints one line:
+
+```sh
+$ ./build/bm clocks --interval-ms 2000
+clocks interval_ms=2000 gpu_mhz_mean=1470.4 gpu_energy_mj=2623.540 gpu_w=1.305 cpu_energy=null cpu_energy_reason="needs --sudo-power"
+$ ./build/bm clocks --interval-ms 2000 --load gpu
+clocks interval_ms=2000 gpu_mhz_mean=1578.0 gpu_energy_mj=35596.217 gpu_w=17.725 cpu_energy=null cpu_energy_reason="needs --sudo-power"
+```
+
+`gpu_mhz_mean` is the GPU's frequency table weighted by its time in each
+state, with OFF counting as 0 MHz. A P-state is the clock the GPU sits at, not
+whether it is busy, so an idle reading depends on what ran before it. On the
+M4 Pro, 2000 ms and 3000 ms idle runs started right after a load have read
+both ways: once 1470 MHz at 1.3 W, as in the first run above, and six times
+18 to 58 MHz at 0.10 to 0.19 W. Power tells idle from busy; the residency
+tells which clock the work ran at.
+
+`--load gpu` keeps the GPU busy with a kernel compiled at runtime, before the
+first reading, for the whole interval. The frequency table is the first one in
+the `perf-states` property of the `sgx` node in the IODeviceTree, 16 pairs of
+a frequency in Hz and a voltage in mV on the M4 Pro, matched to IOReport's
+states `OFF` and `P1` to `P15` by index; on a macOS without that property
+`freq_table` and `gpu_mhz_mean` are `null` and the residency stays.
+`--json-out <file>` writes a results document with one result whose sample is
+the interval. `--sudo-power` adds CPU energy and each cluster's mean frequency
+from `sudo -n powermetrics --samplers cpu_power`, which never prompts: when
+sudo refuses, cannot be started, or has neither run powermetrics nor exited
+after 3 s, `bm clocks` names sudo on standard error and exits 3 before the
+interval begins, however long the interval is.
+
+The snapshot costs about 6 ms on the M4 Pro, almost all of it two reads of the
+CPU cluster counters at about 2.8 ms of kernel time each; the GPU counters
+cost about 75 µs a read. A timed run takes it before the warmup and after the
+last sample, never inside a sample.
 
 `include/baremetal/timing.h` is the library side. `bm_run` repeats a workload
 under a run policy, by default 5 warmup iterations and then at least 30 samples
 covering at least 200 ms, at most 10,000, and times each iteration with the
 counter. `bm_run_samples` runs the same policy for a workload that returns its
 own sample, such as a GPU dispatch read from its timestamps. Both record the
-policy as parameters and attach the timer object. `bm_gpu_time` commits a
-command buffer, waits for it, and returns its GPU duration and four absolute
-times on the `mach_absolute_time` clock: just before commit, `GPUStartTime`,
-`GPUEndTime`, and once the wait returns, always in that order.
+policy as parameters and attach the timer and clocks objects, and
+`include/baremetal/clocks.h` takes the snapshot on its own. `bm_gpu_time`
+commits a command buffer, waits for it, and returns its GPU duration and four
+absolute times on the `mach_absolute_time` clock: just before commit,
+`GPUStartTime`, `GPUEndTime`, and once the wait returns, always in that order.
 
 `bm archive build` compiles a kernel at runtime and writes a serialized Metal
 binary archive, `bm archive dump` prints the GPU slice of one as JSON,
@@ -350,12 +400,15 @@ patch that would run past the end of its section, a `bm archive build` whose
 source Metal refuses, a `bm archive replace` whose rebuilt archive the parser
 refuses, a `bm archive run` that finds any differing word or whose archive
 Metal rejects (`rejected=yes`), every `bm gpu patch-test` run that does not end
-in `edited_code_ran`, and a `bm timer` whose clock does not advance or whose
-GPU dispatch fails. `bm info --help`, `bm archive --help` and `bm timer --help`
-describe the options each command takes, `bm gpu --help` lists the `gpu`
-subcommands `corpus`, `run-corpus` and `patch-test`, and
+in `edited_code_ran`, a `bm timer` whose clock does not advance or whose GPU
+dispatch fails, and a `bm clocks` that cannot read IOReport or whose GPU load
+fails. `bm clocks --sudo-power` exits `3` when sudo refuses to run powermetrics
+without a password or cannot be started. `bm info --help`, `bm archive --help`, `bm timer --help`
+and `bm clocks --help` describe the options each command takes, `bm gpu --help`
+lists the `gpu` subcommands `corpus`, `run-corpus` and `patch-test`, and
 `bm gpu <subcommand> --help` describes the options of each one. Nothing needs
-elevated privileges.
+elevated privileges except `bm clocks --sudo-power`, which asks through
+`sudo -n` and never prompts.
 
 ## Install
 
@@ -387,15 +440,16 @@ The library is a step towards a measurement and machine-code toolkit:
 - the same facts and tools on Apple Silicon M1 to M5
 
 The document format, the code that writes it, and the timers and run policy
-that fill a result with timed runs exist. No CPU, GPU or memory benchmark uses
-them yet. Reading the M4 GPU's machine code has started: `bm archive`
+that fill a result with timed runs exist, and every timed run records the GPU
+and CPU clocks and power around it. No CPU, GPU or memory benchmark uses them
+yet. Reading the M4 GPU's machine code has started: `bm archive`
 compiles a kernel into a serialized archive, edits bytes inside its
 `__compute` section, writes a `__compute` body of any size into it, and runs
 the result against the kernel compiled from source, and `bm gpu patch-test`
 proves that an edited constant runs. Rewriting an instruction, rather than a
 constant the program reads, does not exist yet. `bm info`, `bm archive`,
-`bm gpu` and `bm timer` have been run only on the M4 Pro this repository was
-developed against.
+`bm gpu`, `bm timer` and `bm clocks` have been run only on the M4 Pro this
+repository was developed against.
 
 ## Contributing
 

@@ -61,7 +61,11 @@ code.
   with `patch_test.m`.
   The CPU clocks and the timer self-test go with `timer_cpu.c`, the GPU half
   with `timer_gpu.m`, which is the only timing code that needs a GPU, and the
-  run policy with `run_policy.c`.
+  run policy with `run_policy.c`. The clock and power snapshot goes with
+  `clocks.m`, which reads IOReport through `dlopen` of
+  `/usr/lib/libIOReport.dylib` and declares the entry points it calls itself,
+  since the library has no public header, and the `--sudo-power` path, which
+  runs and parses `powermetrics`, with `powermetrics.c`.
 - `tools/bm/` holds the CLI. A new subcommand is one `tools/bm/cmd_<name>.c`, a
   prototype, its summary declaration and a line in the command table in
   `tools/bm/main.c`, and one line in the `bm` sources list. A command with
