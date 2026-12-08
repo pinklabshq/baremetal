@@ -11,6 +11,9 @@ const char cmd_gpu_summary[] = "compile, inspect and run kernels on the GPU";
 static int cmd_corpus(int argc, char **argv);
 static int cmd_run_corpus(int argc, char **argv);
 
+extern int cmd_gpu_patch_test(int argc, char **argv);
+extern const char cmd_gpu_patch_summary[];
+
 struct gpu_command {
     const char *name;
     const char *summary;
@@ -22,6 +25,7 @@ static const struct gpu_command gpu_commands[] = {
      cmd_corpus},
     {"run-corpus", "run corpus rows against their CPU references",
      cmd_run_corpus},
+    {"patch-test", cmd_gpu_patch_summary, cmd_gpu_patch_test},
 };
 
 #define GPU_COMMAND_COUNT (sizeof gpu_commands / sizeof gpu_commands[0])

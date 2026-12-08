@@ -49,6 +49,7 @@ set(BM_SOURCES
   tools/bm/main.c
   tools/bm/cmd_archive.c
   tools/bm/cmd_gpu.c
+  tools/bm/cmd_gpu_patch.c
 )
 
 add_library(baremetal SHARED ${BAREMETAL_SOURCES})
@@ -67,6 +68,9 @@ target_link_libraries(baremetal PRIVATE
   "-framework IOKit")
 
 add_executable(bm ${BM_SOURCES})
+# A command whose logic is one source file of the library rather than of the
+# tool reads that file's header, which stays out of the installed tree.
+target_include_directories(bm PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_compile_options(bm PRIVATE ${BAREMETAL_WARNINGS})
 target_link_libraries(bm PRIVATE baremetal)
 set_target_properties(bm PROPERTIES
