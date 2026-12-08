@@ -43,6 +43,7 @@ set(BAREMETAL_SOURCES
 # One line per tool source file. Each subcommand adds its own cmd_<name>.c.
 set(BM_SOURCES
   tools/bm/main.c
+  tools/bm/cmd_archive.c
 )
 
 add_library(baremetal SHARED ${BAREMETAL_SOURCES})
