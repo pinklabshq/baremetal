@@ -8,6 +8,10 @@
 
 #include <baremetal/baremetal.h>
 
+#ifndef BM_KERNEL_PATH
+#define BM_KERNEL_PATH "tests/kernels/stream.metal"
+#endif
+
 static int failures;
 
 #define CHECK(cond)                                                            \
@@ -213,8 +217,8 @@ static void check_clusters(void)
           BM_ERR_ARG);
 }
 
-// Options outside their ranges are refused before any thread or array exists,
-// so this needs no hardware.
+// Options outside their ranges are refused before any thread, array or Metal
+// object exists, so this needs no hardware.
 static void check_options(void)
 {
     bm_stream_options good = bm_stream_options_default();
@@ -226,12 +230,15 @@ static void check_options(void)
     bm_stream_options bad = good;
     bad.min_array_bytes = 3u << 20;
     CHECK(bm_stream_cpu(&bad, &results) == BM_ERR_ARG);
+    CHECK(bm_stream_gpu(&bad, &results, NULL, 0) == BM_ERR_ARG);
     bad = good;
     bad.min_array_bytes = 8u << 10;
     CHECK(bm_stream_cpu(&bad, &results) == BM_ERR_ARG);
+    CHECK(bm_stream_gpu(&bad, &results, NULL, 0) == BM_ERR_ARG);
     bad = good;
     bad.max_array_bytes = good.min_array_bytes - 1;
     CHECK(bm_stream_cpu(&bad, &results) == BM_ERR_ARG);
+    CHECK(bm_stream_gpu(&bad, &results, NULL, 0) == BM_ERR_ARG);
     bad = good;
     bad.max_threads = 0;
     CHECK(bm_stream_cpu(&bad, &results) == BM_ERR_ARG);
@@ -240,8 +247,24 @@ static void check_options(void)
     bad = good;
     bad.policy.min_samples = 0;
     CHECK(bm_stream_cpu(&bad, &results) == BM_ERR_ARG);
+    CHECK(bm_stream_gpu(&bad, &results, NULL, 0) == BM_ERR_ARG);
     CHECK(bm_stream_cpu(NULL, &results) == BM_ERR_ARG);
     CHECK(results.count == 0);
+}
+
+// The kernel file the tests ship is the source the library compiles.
+static void check_source(void)
+{
+    FILE *file = fopen(BM_KERNEL_PATH, "rb");
+    CHECK(file != NULL);
+    if (file == NULL) {
+        return;
+    }
+    char text[8192];
+    size_t length = fread(text, 1, sizeof text - 1, file);
+    fclose(file);
+    text[length] = '\0';
+    CHECK(strcmp(text, bm_stream_kernel_source()) == 0);
 }
 
 static int has_attachment(const bm_result *result, const char *key)
@@ -316,6 +339,20 @@ static void check_hw(void)
         CHECK(param(result, "clusters") != NULL);
     }
     bm_stream_results_free(&results);
+
+    char message[256];
+    status = bm_stream_gpu(&options, &results, message, sizeof message);
+    CHECK(status == BM_OK);
+    if (status != BM_OK) {
+        fprintf(stderr, "gpu: %s\n",
+                message[0] != '\0' ? message : bm_status_str(status));
+    }
+    check_results(&results, BM_STREAM_OP_COUNT, "gpu");
+    for (size_t i = 0; i < results.count; i++) {
+        CHECK(param_is(&results.items[i], "threads", "524288"));
+        CHECK(param(&results.items[i], "qos") == NULL);
+    }
+    bm_stream_results_free(&results);
 }
 
 int main(int argc, char **argv)
@@ -328,6 +365,7 @@ int main(int argc, char **argv)
         check_describe();
         check_clusters();
         check_options();
+        check_source();
     }
     if (failures != 0) {
         fprintf(stderr, "%d checks failed\n", failures);

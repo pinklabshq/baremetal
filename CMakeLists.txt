@@ -52,6 +52,7 @@ set(BAREMETAL_SOURCES
   src/isa/g16.c
   src/isa/segment.c
   src/mem_bandwidth.c
+  src/gpu_bandwidth.m
 )
 
 # One line per tool source file. Each subcommand adds its own cmd_<name>.c.

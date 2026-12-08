@@ -205,6 +205,28 @@ bm_status bm_stream_clusters(const bm_clock_snapshot *snapshot, char *active,
 bm_status bm_stream_cpu(const bm_stream_options *options,
                         bm_stream_results *out);
 
+// The GPU sweep: the four operations of tests/kernels/stream.metal, compiled at
+// runtime, over float4 elements of three MTLStorageModePrivate buffers per
+// size. A sample is GPUEndTime minus GPUStartTime of one command buffer holding
+// one dispatch of the operation. A fill kernel writes the starting values
+// before the first timed iteration, and after each operation's timed loop the
+// buffers are copied into a shared one and checked on the CPU as above.
+//
+// Results are named "mem.stream.<op>.gpu" and carry the same parameters, with
+// threads the number of GPU threads per dispatch and qos and the cluster pair
+// left out; the timer self-test has its GPU half measured. options'
+// max_threads and background_threads are ignored. message, when not null,
+// receives the reason a Metal call failed. Returns what bm_stream_cpu returns,
+// plus BM_ERR_METAL when Metal refuses the kernels, a pipeline or a buffer, and
+// BM_ERR_GPU when a command buffer fails.
+bm_status bm_stream_gpu(const bm_stream_options *options,
+                        bm_stream_results *out, char *message,
+                        size_t message_size);
+
+// The Metal source bm_stream_gpu compiles. tests/kernels/stream.metal holds the
+// same bytes.
+const char *bm_stream_kernel_source(void);
+
 #ifdef __cplusplus
 }
 #endif
