@@ -14,7 +14,10 @@ repeats a workload until a run policy is met, and `bm timer` reports what each
 clock resolves and what one read of it costs. Around every timed run it records
 the GPU's P-state residency, frequency and energy and each CPU cluster's state
 residency, and `bm clocks` prints them for an interval, idle or under a GPU
-load.
+load. `bm gpu dispatch` uses the timers to measure what a GPU dispatch costs
+four ways: a roundtrip from commit to completion handler, split into submit,
+GPU and delivery; the GPU's own time; a batch of dispatches in one encoder,
+with a fitted cost per dispatch; and one command buffer per dispatch.
 
 Two rules hold everywhere in this repository: every number ships with its raw
 samples, and every decoded instruction is confirmed on hardware.
@@ -45,7 +48,8 @@ sudo that refuses or hangs, build hand-made layouts, sweep the parser over
 every truncation of one, write an image through a
 temporary file, search synthetic buffers for the constant `bm gpu patch-test`
 replaces, replace it only where it appears once, decide the verdict from
-synthetic outputs, and check the report it writes. One of them reads the built
+synthetic outputs, check the report it writes, and check the dispatch fit, its
+drift rule and the dispatch options it refuses. One of them reads the built
 library with `otool` to check that every counter read sits behind an `isb`, and
 skips when `otool` is missing.
 `-DBM_SANITIZE=address` builds every target with AddressSanitizer, which is how
@@ -112,7 +116,8 @@ CPU cluster's time in each of its states. CPU energy is `null` with the reason
 `needs --sudo-power`, because the CPU energy counters a normal user can read
 stay at 0 on the M4 Pro. Every results document a `bm` command writes carries
 the object on every result: `bm timer --json-out`, `bm gpu patch-test
---json-out` and `bm clocks --json-out`. `bm info --json-out` writes no results.
+--json-out`, `bm gpu dispatch --json-out` and `bm clocks --json-out`.
+`bm info --json-out` writes no results.
 Integers are written exactly, including values past 2^53 that a double cannot
 count one by one.
 
@@ -389,6 +394,74 @@ outputs of a run that dispatched nothing. It reads the kernel from
 `tests/kernels/scale.metal` relative to the current directory, and nothing needs
 elevated privileges.
 
+`bm gpu dispatch` times one dispatch of one threadgroup of 32 threads four
+ways and prints one line per way:
+
+```sh
+$ ./build/bm gpu dispatch --json-out /tmp/dispatch.json
+gpu.dispatch.roundtrip n=1000 median_ns=97875.0 p5_ns=82164.9 p95_ns=100458.1 mad_ns=1667.0 drift=false submit_ns=40875.0 gpu_ns=1875.0 delivery_ns=54958.0 min_region_ticks=1772.0 work_count=1100 errors=0
+gpu.dispatch.gpu n=1000 median_ns=1917.0 p5_ns=1750.0 p95_ns=2000.0 mad_ns=42.0 drift=false min_region_ticks=39.0 work_count=1100 errors=0
+gpu.dispatch.encoder_batch n=1000 median_ns=3264541.5 p5_ns=2693656.2 p95_ns=3343754.1 mad_ns=69354.5 drift=true slope_ns=796.99 intercept_ns=-102.2 r_squared=1.00000 r_squared_all=0.99176 per_dispatch_ns=797.0 min_region_ticks=62172.0 work_count=4805900 errors=0
+gpu.dispatch.buffer_each n=1000 median_ns=1073041.5 p5_ns=959118.8 p95_ns=1194420.8 mad_ns=46104.0 drift=false per_dispatch_ns=16766.3 min_region_ticks=20225.0 work_count=70400 errors=0
+```
+
+- `gpu.dispatch.roundtrip` is one dispatch per command buffer, timed from just
+  before `commit` to the first statement of the buffer's completion handler.
+  Each sample is split into submit (`commit` to `GPUStartTime`), gpu
+  (`GPUStartTime` to `GPUEndTime`) and delivery (`GPUEndTime` to the
+  handler), which add up to the sample exactly; the line prints the median of
+  each.
+- `gpu.dispatch.gpu` is `GPUEndTime - GPUStartTime` of command buffers made
+  the same way, in a run of its own.
+- `gpu.dispatch.encoder_batch` commits one command buffer each of 1, 16, 256
+  and 4096 dispatches in one compute encoder. A sample is the GPU time of the
+  4096 buffer. `slope_ns` is the least-squares slope of GPU time over the count
+  through the median at each count: the cost of one more dispatch. The 4096
+  point decides that fit, so its `r_squared` stays near 1; `r_squared_all` is
+  the R squared of a separate line fitted through every sample, which the GPU
+  clock's spread does move.
+- `gpu.dispatch.buffer_each` commits 64 command buffers of one dispatch each,
+  back to back. A sample runs from the first commit to the completion handler
+  of the last, and `per_dispatch_ns` is its median over 64.
+
+Every time is read on the `mach_absolute_time` clock, the clock Metal's GPU
+timestamps use, so the GPU's and the CPU's times subtract directly. Each mode
+runs through the shared run policy with 100 warmup rounds (`--warmup`) and
+1,000 samples (`--samples`, at least 5). Any warmup above 0 also runs the mode
+for 500 ms first, so the GPU's clock has followed the mode's load before the
+counted rounds; `--warmup 0` skips that settle too, so a cold start shows. The
+settle runs before the `clocks` snapshot starts, so a result's clocks cover its
+warmup and samples only.
+`--kernel count`, the default, runs a kernel whose thread 0 adds 1 to a
+counter read back as `work_count`; `--kernel empty` runs an empty body, and its
+counter stays 0.
+
+Each result's parameters are strings: `work_count`, and `expected_work_count`
+(warmup plus samples, times `dispatches_per_sample`); `errors`, the command
+buffers that ended in an error; `settle_rounds` and `settle_ns`;
+`min_region_ticks`, the smallest sample over the 41.667 ns tick; and `drift`,
+true when `first_fifth_median_ns` and `last_fifth_median_ns` differ by more
+than 10 percent. The roundtrip adds the three split medians, the encoder batch
+adds `batch_counts`, `slope_ns`, `intercept_ns`, `r_squared` and
+`r_squared_all`, and both batch modes add `per_dispatch_median_ns`. The
+roundtrip's `details` hold the `submit_ns`, `gpu_ns` and `delivery_ns` series,
+one entry per sample. The encoder batch's hold a `gpu_ns` series per count and
+the `min_region_ticks` of each count, because the result's own
+`min_region_ticks` covers the 4096 count only. `include/baremetal/dispatch.h`
+is the library side.
+
+On the M4 Pro one run's roundtrip median is a reading, not a constant of the
+machine. Over 19 runs of the default command, the delivery median sat at one of
+three levels, about 30, 46 to 48 or 55 µs, and the GPU part at one of two,
+about 1.8 or about 6 µs. The two usually pair, a 55 µs delivery with a 1.8 µs
+GPU part and a 30 µs delivery with 6 µs, but not always: three runs paired
+1.8 µs with a 29 to 36 µs delivery. The submit median ran from 39 to 49 µs and
+the roundtrip median from 73 to 100 µs. A run can also step from one level to
+the next partway through, and `drift` reports that in any mode,
+`gpu.dispatch.gpu` included. Submit is the host's own cost, most of it the
+IOKit trap that hands command buffers to the GPU driver; delivery, the wait for
+the completion notification, is the largest part whenever it sits at 55 µs.
+
 Run `bm` with no arguments for the command list. The exit code is `0` on
 success and `2` for a bad or unknown command, option or argument, which covers a
 section or a function that is not there and a patch into a zero-fill section
@@ -401,11 +474,14 @@ source Metal refuses, a `bm archive replace` whose rebuilt archive the parser
 refuses, a `bm archive run` that finds any differing word or whose archive
 Metal rejects (`rejected=yes`), every `bm gpu patch-test` run that does not end
 in `edited_code_ran`, a `bm timer` whose clock does not advance or whose GPU
-dispatch fails, and a `bm clocks` that cannot read IOReport or whose GPU load
-fails. `bm clocks --sudo-power` exits `3` when sudo refuses to run powermetrics
-without a password or cannot be started. `bm info --help`, `bm archive --help`, `bm timer --help`
-and `bm clocks --help` describe the options each command takes, `bm gpu --help`
-lists the `gpu` subcommands `corpus`, `run-corpus` and `patch-test`, and
+dispatch fails, a `bm clocks` that cannot read IOReport or whose GPU load
+fails, and a `bm gpu dispatch` in which a command buffer failed or the count
+kernel's counter differs from `expected_work_count`. `bm clocks --sudo-power`
+exits `3` when sudo refuses to run powermetrics without a password or cannot be
+started. `bm info --help`, `bm archive --help`, `bm timer --help` and
+`bm clocks --help` describe the options each command takes, `bm gpu --help`
+lists the `gpu` subcommands `corpus`, `run-corpus`, `patch-test` and
+`dispatch`, and
 `bm gpu <subcommand> --help` describes the options of each one. Nothing needs
 elevated privileges except `bm clocks --sudo-power`, which asks through
 `sudo -n` and never prompts.
@@ -441,8 +517,9 @@ The library is a step towards a measurement and machine-code toolkit:
 
 The document format, the code that writes it, and the timers and run policy
 that fill a result with timed runs exist, and every timed run records the GPU
-and CPU clocks and power around it. No CPU, GPU or memory benchmark uses them
-yet. Reading the M4 GPU's machine code has started: `bm archive`
+and CPU clocks and power around it. GPU dispatch latency is the first benchmark
+that uses them; no CPU or memory benchmark exists yet. Reading the M4 GPU's
+machine code has started: `bm archive`
 compiles a kernel into a serialized archive, edits bytes inside its
 `__compute` section, writes a `__compute` body of any size into it, and runs
 the result against the kernel compiled from source, and `bm gpu patch-test`

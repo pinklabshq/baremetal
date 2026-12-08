@@ -49,7 +49,7 @@ code.
 - `include/baremetal/` holds the public headers. `baremetal.h` is the umbrella:
   it includes `status.h`, which holds `bm_status`, and one header per subject.
   Every other header includes `status.h` itself and gets one include line in
-  `baremetal.h`.
+  `baremetal.h`, except `dispatch.h`, which a caller includes by name.
 - `src/` holds the library sources, one file per subject. The device facts and
   their JSON go with `device.m` and `device_json.c`. Reading and rebuilding a
   binary archive is pure C in `archive.c`. Compiling Metal source into one is
@@ -60,8 +60,9 @@ code.
   `results_json.c`, and the run that edits a binary archive and dispatches it
   with `patch_test.m`.
   The CPU clocks and the timer self-test go with `timer_cpu.c`, the GPU half
-  with `timer_gpu.m`, which is the only timing code that needs a GPU, and the
-  run policy with `run_policy.c`. The clock and power snapshot goes with
+  with `timer_gpu.m`, and the run policy with `run_policy.c`. Timing a GPU
+  dispatch four ways is Objective-C in `gpu_dispatch.m`; it and `timer_gpu.m`
+  are the timing code that needs a GPU. The clock and power snapshot goes with
   `clocks.m`, which reads IOReport through `dlopen` of
   `/usr/lib/libIOReport.dylib` and declares the entry points it calls itself,
   since the library has no public header, and the `--sudo-power` path, which
@@ -72,15 +73,22 @@ code.
   subcommands of its own dispatches them from a table in its `cmd_<name>.c`, as
   `cmd_gpu.c` does. A subcommand there is a static function in that file, like
   `corpus` and `run-corpus`, or a file of its own that the table reaches through
-  a prototype, like `patch-test` in `cmd_gpu_patch.c`. `info` lives in
-  `main.c`.
+  a prototype, like `patch-test` in `cmd_gpu_patch.c` and `dispatch` in
+  `cmd_gpu_dispatch.c`. `info` lives in `main.c`.
 - `tests/` holds one program per subject, or two when only part of a subject
   needs the GPU, so the other part runs without the `hw` label, added with
   `bm_add_test(<name> SOURCES <files...> [LABELS <labels...>])` in
-  `tests/CMakeLists.txt`. Label a test `hw` when it needs the GPU. A program
-  that a runner times but that asserts nothing is a plain executable there, not
-  a test. A check that reads the built library instead of running it, such as
-  `check_isb.sh`, is a script registered with `add_test`.
+  `tests/CMakeLists.txt`. Label a test `hw` when it needs the GPU. One program
+  may instead run its GPU half only when given an `hw` argument and be
+  registered twice, as `test_gpu_dispatch` is: once plain, and once with
+  `add_test` as `gpu_dispatch_hw` with the argument and the `hw` label. A
+  program that a runner times but that asserts nothing is a plain executable
+  there, not a test. A check that reads the built library instead of running
+  it, such as `check_isb.sh`, is a script registered with `add_test`.
+- `tests/kernels/` holds the Metal sources the tests, the commands and the
+  examples in the README compile at runtime. `dispatch.metal` is the same bytes
+  as the source `gpu_dispatch.m` embeds, which `test_gpu_dispatch` checks, so
+  the two change together.
 - `docs/isa/` holds what this machine showed about the GPU's binary formats,
   one page per format, with every offset and the evidence for it.
 - `schema/` holds one JSON Schema per document version. A format and the code
