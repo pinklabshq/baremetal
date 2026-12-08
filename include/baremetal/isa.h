@@ -31,12 +31,15 @@ typedef enum bm_isa_field_kind {
 
 // A run of bits inside an instruction. Bit n is bit n % 8 of byte n / 8, so
 // a field that crosses a byte boundary reads the bytes as one little-endian
-// number.
+// number. confirm lists the ids of the rows of tests/isa/g16-confirm.tsv
+// whose patch of this field ran as predicted on this machine, or is NULL when
+// none has.
 typedef struct bm_isa_field {
     const char *name;
     uint16_t offset;
     uint8_t width;
     bm_isa_field_kind kind;
+    const char *confirm;
 } bm_isa_field;
 
 // One row of an encoding table. The bytes of an instruction of this row,
@@ -141,11 +144,84 @@ bm_status bm_isa_program_starts(const unsigned char *body, size_t size,
                                 size_t *starts, size_t capacity,
                                 size_t *count, bm_isa_body *result);
 
+// Decodes the instruction at bytes, which has available bytes left: its length,
+// the row it matches and the value of each field. offset is recorded as the
+// instruction's offset. BM_ERR_FORMAT when the length cannot be read or runs
+// past available; an instruction no row matches is BM_OK with encoding NULL.
+bm_status bm_isa_decode(const unsigned char *bytes, size_t available,
+                        size_t offset, bm_insn *insn);
+
+// Packs values, one per field of row, into row->length bytes at out: the match
+// bits, then each field. BM_ERR_RANGE when a value does not fit its field.
+bm_status bm_isa_encode(const bm_isa_encoding *row, const uint64_t *values,
+                        unsigned char *out);
+
+// The value a compact float literal field holds, and the field value that
+// holds value. bm_isa_float_encode returns BM_ERR_RANGE when value has no
+// exact compact form.
+float bm_isa_float_decode(uint64_t field);
+bm_status bm_isa_float_encode(float value, uint64_t *field);
+
+// Writes "<mnemonic> <operands>" for insn into out. The operands are the
+// fields in row order, comma separated: registers as r<n>, uniform registers
+// as u<n>, floats as a decimal with an f suffix, other values in decimal.
+// Fields of kind BM_ISA_FIELD_UNKNOWN follow as unk<n>=0x<hex>, and only when
+// nonzero. With mark set, a field no confirm row has proved ends with '?'.
+// bytes, the instruction's own bytes, give the .raw line of an instruction
+// no row matches. BM_ERR_RANGE when out is too small.
+bm_status bm_isa_format(const bm_insn *insn, const unsigned char *bytes,
+                        int mark, char *out, size_t size);
+
+// Writes one line per instruction of body, from offset 0: each program to its
+// stop, then the fill halfwords after it as ".pad <bytes>". Each line is
+// "<offset> <bytes> <text>", or only the text when asm_syntax is set, where
+// the text is what bm_isa_format writes with mark set. BM_ERR_FORMAT when an
+// instruction runs past the end of body.
+bm_status bm_isa_disassemble(FILE *out, const unsigned char *body, size_t size,
+                             int asm_syntax);
+
 // Writes one line per row: mnemonic, length, mask, bits and confirm.
 bm_status bm_isa_write_rows(FILE *out);
 
 // Writes the encoding table as the Markdown section docs/isa/g16.md holds.
 bm_status bm_isa_write_markdown(FILE *out);
+
+// The first output words a confirm run keeps for its report.
+#define BM_ISA_CONFIRM_SAMPLES 4
+
+// What one confirm run counted over its elements: those whose out or y word
+// differs from the predicted reference, and from the unpatched one.
+typedef struct bm_isa_confirm_result {
+    uint32_t elements;
+    uint32_t threads_per_group;
+    uint32_t predicted;
+    uint32_t first_predicted;
+    uint32_t unpatched;
+    uint32_t first_unpatched;
+    uint32_t out[BM_ISA_CONFIRM_SAMPLES];
+    uint32_t y[BM_ISA_CONFIRM_SAMPLES];
+} bm_isa_confirm_result;
+
+// Whether id names a reference bm_isa_confirm_run knows: a named one, a
+// corpus row of a 4-byte type, or such a row followed by @<literal>, which
+// replaces the literal the row's reference folds in.
+int bm_isa_confirm_reference_known(const char *id);
+
+// Writes the named references, one per line.
+bm_status bm_isa_confirm_write_references(FILE *out);
+
+// Compiles the corpus row kernel into a binary archive, checks that its code
+// is original, writes body over it, runs the patched pipeline over elements
+// threads and counts mismatches against the predicted and unpatched
+// references. Every buffer the kernel reads or writes is checked, y included.
+// Run each patch in its own process: Metal hands a live function's first
+// pipeline back for the same source.
+bm_status bm_isa_confirm_run(const char *kernel, const unsigned char *original,
+                             const unsigned char *body, size_t size,
+                             uint32_t elements, const char *predicted,
+                             const char *unpatched,
+                             bm_isa_confirm_result *result, char *message,
+                             size_t message_size);
 
 #ifdef __cplusplus
 }
