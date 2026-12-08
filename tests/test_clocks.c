@@ -2,8 +2,11 @@
 #include <fcntl.h>
 #include <math.h>
 #include <poll.h>
+#include <pthread.h>
+#include <pthread/qos.h>
 #include <signal.h>
 #include <spawn.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -247,6 +250,166 @@ static void check_freq_table(void)
     CHECK(bm_clocks_decode_freq_table(NULL, 8, 1, mhz) == BM_ERR_ARG);
 }
 
+static uint64_t residency_sum(const bm_clock_state *states, size_t count)
+{
+    uint64_t sum = 0;
+    for (size_t i = 0; i < count; i++) {
+        sum += states[i].residency_ns;
+    }
+    return sum;
+}
+
+static void put_u64(unsigned char *bytes, uint64_t value)
+{
+    for (int i = 0; i < 8; i++) {
+        bytes[i] = (unsigned char)(value >> (8 * i));
+    }
+}
+
+// RawElements bytes of count elements, each stamped two ticks after the last
+// from first_ticks, the way the driver stamps one reading's states.
+static void make_raw(unsigned char *bytes, size_t count, uint64_t first_ticks)
+{
+    memset(bytes, 0, count * BM_CLOCKS_ELEMENT_BYTES);
+    for (size_t i = 0; i < count; i++) {
+        put_u64(bytes + i * BM_CLOCKS_ELEMENT_BYTES + 24, first_ticks + 2 * i);
+    }
+}
+
+static void check_raw_timestamp(void)
+{
+    unsigned char raw[3 * BM_CLOCKS_ELEMENT_BYTES];
+    make_raw(raw, 3, 11905811056399ull);
+    put_u64(raw + 24, 217729839ull);
+    uint64_t ticks = 0;
+    CHECK(bm_clocks_raw_timestamp(raw, sizeof raw, &ticks) == BM_OK);
+    CHECK(ticks == 11905811056403ull);
+    CHECK(bm_clocks_raw_timestamp(raw, sizeof raw - 1, &ticks) ==
+          BM_ERR_FORMAT);
+    CHECK(bm_clocks_raw_timestamp(raw, 0, &ticks) == BM_ERR_FORMAT);
+    CHECK(bm_clocks_raw_timestamp(NULL, sizeof raw, &ticks) == BM_ERR_ARG);
+    CHECK(bm_clocks_raw_timestamp(raw, sizeof raw, NULL) == BM_ERR_ARG);
+}
+
+// One cluster as a recorded delta gave it: the ms credited to IDLE and to the
+// busy states, and the driver's timestamps of the two readings in 24 MHz ticks.
+struct recorded_cluster {
+    const char *name;
+    double idle_ms;
+    double busy_ms;
+    uint64_t first_ticks;
+    uint64_t second_ticks;
+};
+
+static void load_recorded(bm_clock_snapshot *snapshot, uint64_t interval_ns,
+                          const struct recorded_cluster *clusters,
+                          size_t count)
+{
+    memset(snapshot, 0, sizeof *snapshot);
+    snapshot->interval_ns = interval_ns;
+    snapshot->has_cpu_residency = 1;
+    snapshot->cpu_cluster_count = count;
+    for (size_t c = 0; c < count; c++) {
+        bm_cpu_cluster *cluster = &snapshot->cpu_clusters[c];
+        snprintf(cluster->name, sizeof cluster->name, "%s", clusters[c].name);
+        cluster->state_count = 3;
+        snprintf(cluster->states[0].name, BM_CLOCKS_NAME_BYTES, "DOWN");
+        snprintf(cluster->states[1].name, BM_CLOCKS_NAME_BYTES, "IDLE");
+        snprintf(cluster->states[2].name, BM_CLOCKS_NAME_BYTES, "V6P0");
+        cluster->states[1].residency_ns =
+            (uint64_t)llround(clusters[c].idle_ms * 1e6);
+        cluster->states[2].residency_ns =
+            (uint64_t)llround(clusters[c].busy_ms * 1e6);
+
+        unsigned char first[3 * BM_CLOCKS_ELEMENT_BYTES];
+        unsigned char second[3 * BM_CLOCKS_ELEMENT_BYTES];
+        make_raw(first, 3, clusters[c].first_ticks);
+        make_raw(second, 3, clusters[c].second_ticks);
+        uint64_t begin = 0;
+        uint64_t end = 0;
+        CHECK(bm_clocks_raw_timestamp(first, sizeof first, &begin) == BM_OK);
+        CHECK(bm_clocks_raw_timestamp(second, sizeof second, &end) == BM_OK);
+        uint64_t span_ns = (uint64_t)llround((double)(end - begin) * 1e9 / 24e6);
+        CHECK(bm_clocks_set_span(cluster, span_ns) == BM_OK);
+    }
+}
+
+static void check_shares(const bm_clock_snapshot *snapshot, size_t index,
+                         double want_busy)
+{
+    double busy = -1;
+    double counted = -1;
+    CHECK(bm_clocks_cluster_shares(snapshot, index, &busy, &counted) == BM_OK);
+    const bm_cpu_cluster *cluster = &snapshot->cpu_clusters[index];
+    double uncounted =
+        (double)cluster->uncounted_ns / (double)cluster->span_ns;
+    CHECK(busy <= 1.0);
+    CHECK(counted <= 1.0);
+    CHECK(fabs(counted + uncounted - 1.0) <= 0.02);
+    CHECK(fabs(busy - want_busy) <= 0.001);
+}
+
+// Two deltas recorded on the M4 Pro. A 150 ms snapshot with a busy thread on the
+// first P cluster: every cluster's states summed to 1.037 of interval_ns,
+// because the CPU counters were stamped 5.9 ms further apart than the GPU
+// readings that set interval_ns. Then a 5.4 s stretch of readings in which the
+// second P cluster's counters stalled and left 1579 ms uncredited.
+static void check_recorded(void)
+{
+    const uint64_t t0 = 11905811056399ull;
+    const struct recorded_cluster short_run[] = {
+        {"ECPU", 136.122, 29.947, t0, t0 + 3985680},
+        {"PCPU", 0.0, 166.070, t0 + 7, t0 + 7 + 3985680},
+        {"PCPU1", 165.750, 0.320, t0 + 14, t0 + 14 + 3985680},
+    };
+    bm_clock_snapshot snapshot;
+    load_recorded(&snapshot, 160145000, short_run, 3);
+    check_shares(&snapshot, 0, 29.947 / 166.070);
+    check_shares(&snapshot, 1, 1.0);
+    check_shares(&snapshot, 2, 0.320 / 166.070);
+    CHECK(snapshot.cpu_clusters[1].uncounted_ns == 0);
+    for (size_t i = 0; i < 3; i++) {
+        CHECK(!snapshot.cpu_clusters[i].stalled);
+    }
+
+    const struct recorded_cluster long_run[] = {
+        {"ECPU", 2159.865, 3269.123, t0, t0 + 130295712},
+        {"PCPU", 2055.879, 3275.269, t0 + 7, t0 + 7 + 130295688},
+        {"PCPU1", 2226.295, 1623.696, t0 + 14, t0 + 14 + 130295712},
+    };
+    load_recorded(&snapshot, 5428628000ull, long_run, 3);
+    check_shares(&snapshot, 0, 3269.123 / 5428.988);
+    check_shares(&snapshot, 1, 3275.269 / 5428.987);
+    check_shares(&snapshot, 2, 1623.696 / 5428.988);
+    CHECK(llabs((long long)snapshot.cpu_clusters[2].uncounted_ns -
+                1578997000ll) <= 1000);
+    CHECK(!snapshot.cpu_clusters[0].stalled);
+    CHECK(!snapshot.cpu_clusters[1].stalled);
+    CHECK(snapshot.cpu_clusters[2].stalled);
+
+    // States holding more than the span leave nothing uncounted, and a stall
+    // is more than 2% of the span uncounted.
+    bm_cpu_cluster *cluster = &snapshot.cpu_clusters[0];
+    uint64_t in_states = residency_sum(cluster->states, cluster->state_count);
+    CHECK(bm_clocks_set_span(cluster, in_states - 1000) == BM_OK);
+    CHECK(cluster->uncounted_ns == 0 && !cluster->stalled);
+    CHECK(bm_clocks_set_span(cluster, in_states * 50 / 49 - 1000) == BM_OK);
+    CHECK(!cluster->stalled);
+    CHECK(bm_clocks_set_span(cluster, in_states * 50 / 49 + 1000) == BM_OK);
+    CHECK(cluster->stalled);
+    CHECK(bm_clocks_set_span(NULL, 1) == BM_ERR_ARG);
+
+    double busy = -1;
+    double counted = -1;
+    cluster->span_ns = 0;
+    CHECK(bm_clocks_cluster_shares(&snapshot, 0, &busy, &counted) ==
+          BM_ERR_EMPTY);
+    CHECK(busy == -1 && counted == -1);
+    CHECK(bm_clocks_cluster_shares(&snapshot, 3, &busy, &counted) ==
+          BM_ERR_ARG);
+    CHECK(bm_clocks_cluster_shares(NULL, 0, &busy, &counted) == BM_ERR_ARG);
+}
+
 static int parses_as_json(const char *path)
 {
     char command[512];
@@ -297,6 +460,14 @@ static void check_writer(void)
     CHECK(strstr(written, "\"cpu_energy_reason\": \"needs --sudo-power\"\n}") !=
           NULL);
 
+    snapshot.has_cpu_residency = 1;
+    snapshot.cpu_cluster_count = 1;
+    bm_cpu_cluster *cluster = &snapshot.cpu_clusters[0];
+    snprintf(cluster->name, sizeof cluster->name, "PCPU1");
+    cluster->state_count = 1;
+    snprintf(cluster->states[0].name, BM_CLOCKS_NAME_BYTES, "IDLE");
+    cluster->states[0].residency_ns = 900;
+    CHECK(bm_clocks_set_span(cluster, 1003) == BM_OK);
     bm_cpu_power power = {1000, 7, 1, {{"E-Cluster", 1500.5}}};
     bm_clocks_set_cpu_power(&snapshot, &power);
     out = fopen(path, "w");
@@ -308,19 +479,14 @@ static void check_writer(void)
                           "\"mhz\": 1500.5}],\n") != NULL);
     CHECK(strstr(written, "\"cpu_energy_nj\": 7000000,\n") != NULL);
     CHECK(strstr(written, "\"cpu_energy_reason\": null\n") != NULL);
+    CHECK(strstr(written, "\"cluster\": \"PCPU1\",\n") != NULL);
+    CHECK(strstr(written, "\"span_ns\": 1003,\n") != NULL);
+    CHECK(strstr(written, "\"uncounted_ns\": 103,\n") != NULL);
+    CHECK(strstr(written, "\"stalled\": true,\n") != NULL);
 
     CHECK(bm_clocks_write_json(NULL, &snapshot, 2, 0) == BM_ERR_ARG);
     CHECK(bm_clocks_write_json(stdout, NULL, 2, 0) == BM_ERR_ARG);
     unlink(path);
-}
-
-static uint64_t residency_sum(const bm_clock_state *states, size_t count)
-{
-    uint64_t sum = 0;
-    for (size_t i = 0; i < count; i++) {
-        sum += states[i].residency_ns;
-    }
-    return sum;
 }
 
 // A 200 ms snapshot on this machine. The GPU's states cover every nanosecond
@@ -372,10 +538,124 @@ static void check_snapshot(void)
            snapshot.has_freq_table ? "present" : "null");
     for (size_t i = 0; i < snapshot.cpu_cluster_count; i++) {
         const bm_cpu_cluster *cluster = &snapshot.cpu_clusters[i];
-        printf("cluster %s residency_ns=%llu\n", cluster->name,
+        printf("cluster %s residency_ns=%llu span_ns=%llu uncounted_ns=%llu\n",
+               cluster->name,
                (unsigned long long)residency_sum(cluster->states,
-                                                 cluster->state_count));
+                                                 cluster->state_count),
+               (unsigned long long)cluster->span_ns,
+               (unsigned long long)cluster->uncounted_ns);
+        CHECK(cluster->span_ns > 0);
     }
+}
+
+// A short snapshot, where the 3 to 6 ms the CPU readings add on each side
+// are 2 to 4% of the interval. The CPU readings bracket the GPU readings, so
+// every cluster's span covers interval_ns, and the E cluster, whose counters
+// do not stall, holds all of its span in its states.
+static void check_span(void)
+{
+    bm_clocks_mark mark;
+    bm_clock_snapshot snapshot;
+    CHECK(bm_clocks_begin(&mark) == BM_OK);
+    usleep(150000);
+    CHECK(bm_clocks_end(&mark, &snapshot) == BM_OK);
+    CHECK(snapshot.has_cpu_residency);
+    int e_clusters = 0;
+    for (size_t i = 0; i < snapshot.cpu_cluster_count; i++) {
+        const bm_cpu_cluster *cluster = &snapshot.cpu_clusters[i];
+        uint64_t in_states =
+            residency_sum(cluster->states, cluster->state_count);
+        printf("%s span_ms=%.3f interval_ms=%.3f states_ms=%.3f "
+               "uncounted_ms=%.3f\n",
+               cluster->name, cluster->span_ns / 1e6,
+               snapshot.interval_ns / 1e6, in_states / 1e6,
+               cluster->uncounted_ns / 1e6);
+        CHECK(cluster->span_ns >= snapshot.interval_ns);
+        if (cluster->name[0] == 'E') {
+            e_clusters++;
+            double covered =
+                (double)(in_states + cluster->uncounted_ns) /
+                (double)cluster->span_ns;
+            CHECK(fabs(covered - 1.0) <= 0.005);
+        }
+    }
+    CHECK(e_clusters > 0);
+}
+
+static atomic_int spinning;
+
+static void *spin(void *unused)
+{
+    (void)unused;
+    volatile uint64_t count = 0;
+    while (atomic_load(&spinning)) {
+        count++;
+    }
+    return NULL;
+}
+
+// Busy threads fill one kind of cluster for 1 s: ten at user-interactive QoS
+// cover both five-core P clusters, four at background QoS, which macOS keeps on
+// the E cores, cover the E cluster. Every cluster named for that kind reads
+// busy plus uncounted for at least 0.95 of its span, since stalled counters
+// can leave busy time uncounted; a stall is printed, not failed.
+static void check_pinned_kind(char kind, qos_class_t qos, int threads)
+{
+    pthread_t spinners[16];
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_set_qos_class_np(&attr, qos, 0);
+    atomic_store(&spinning, 1);
+    int started = 0;
+    for (; started < threads; started++) {
+        if (pthread_create(&spinners[started], &attr, spin, NULL) != 0) {
+            break;
+        }
+    }
+    CHECK(started == threads);
+    usleep(300000);
+
+    bm_clocks_mark mark;
+    bm_clock_snapshot snapshot;
+    CHECK(bm_clocks_begin(&mark) == BM_OK);
+    usleep(1000000);
+    CHECK(bm_clocks_end(&mark, &snapshot) == BM_OK);
+    atomic_store(&spinning, 0);
+    for (int i = 0; i < started; i++) {
+        pthread_join(spinners[i], NULL);
+    }
+    pthread_attr_destroy(&attr);
+
+    CHECK(snapshot.has_cpu_residency);
+    int matched = 0;
+    for (size_t i = 0; i < snapshot.cpu_cluster_count; i++) {
+        const bm_cpu_cluster *cluster = &snapshot.cpu_clusters[i];
+        double busy = 0;
+        double counted = 0;
+        CHECK(bm_clocks_cluster_shares(&snapshot, i, &busy, &counted) == BM_OK);
+        double uncounted =
+            cluster->span_ns == 0
+                ? 1.0
+                : (double)cluster->uncounted_ns / (double)cluster->span_ns;
+        printf("%c load: %s span_ms=%.3f interval_ms=%.3f busy=%.3f "
+               "counted=%.3f uncounted=%.3f%s\n",
+               kind, cluster->name, cluster->span_ns / 1e6,
+               snapshot.interval_ns / 1e6, busy, counted, uncounted,
+               cluster->stalled ? " stalled" : "");
+        CHECK(counted <= 1.02);
+        CHECK(fabs(counted + uncounted - 1.0) <= 0.02);
+        if (cluster->name[0] == kind) {
+            matched++;
+            CHECK(busy + uncounted >= 0.95);
+        }
+    }
+    CHECK(matched > 0);
+}
+
+static void check_pinned(void)
+{
+    check_pinned_kind('P', QOS_CLASS_USER_INTERACTIVE, 10);
+    check_pinned_kind('E', QOS_CLASS_BACKGROUND, 4);
 }
 
 static double seconds_now(void)
@@ -580,6 +860,10 @@ int main(int argc, char **argv)
         check_sudo_refused();
     } else if (argc > 1 && strcmp(argv[1], "timer") == 0) {
         check_timer_document();
+    } else if (argc > 1 && strcmp(argv[1], "pinned") == 0) {
+        check_pinned();
+    } else if (argc > 1 && strcmp(argv[1], "span") == 0) {
+        check_span();
     } else {
         check_parse();
         check_parse_rejects();
@@ -587,6 +871,8 @@ int main(int argc, char **argv)
         check_mean();
         check_energy();
         check_freq_table();
+        check_raw_timestamp();
+        check_recorded();
         check_writer();
     }
 

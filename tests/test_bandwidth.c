@@ -208,11 +208,23 @@ static void check_clusters(void)
 
     CHECK(bm_stream_clusters(&snapshot, active, sizeof active, used,
                              sizeof used) == BM_OK);
-    CHECK(strcmp(active, "ECPU=0.10,PCPU=1.00,PCPU1=0.50") == 0);
-    CHECK(strcmp(used, "PCPU+PCPU1") == 0);
+    CHECK(strcmp(active, "ECPU=null,PCPU=null,PCPU1=null") == 0);
+    CHECK(strcmp(used, "none") == 0);
+
+    // Shares are of each cluster's span, which runs past the interval, so a
+    // cluster busy for its whole span reads 1.00, not 1.04. The second P
+    // cluster's counters stalled through 300 of its 1000 ns.
+    p0->states[2].residency_ns = 1040;
+    p1->states[2].residency_ns = 0;
+    CHECK(bm_clocks_set_span(e, 1000) == BM_OK);
+    CHECK(bm_clocks_set_span(p0, 1040) == BM_OK);
+    CHECK(bm_clocks_set_span(p1, 1000) == BM_OK);
+    CHECK(bm_stream_clusters(&snapshot, active, sizeof active, used,
+                             sizeof used) == BM_OK);
+    CHECK(strcmp(active, "ECPU=0.10,PCPU=1.00,PCPU1=0.20(stalled)") == 0);
+    CHECK(strcmp(used, "PCPU") == 0);
 
     p0->states[2].residency_ns = 0;
-    p1->states[2].residency_ns = 0;
     CHECK(bm_stream_clusters(&snapshot, active, sizeof active, used,
                              sizeof used) == BM_OK);
     CHECK(strcmp(used, "none") == 0);

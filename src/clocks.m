@@ -417,8 +417,98 @@ static void fill_gpu(CFDictionaryRef delta, bm_clock_snapshot *out)
     }
 }
 
-static void fill_cpu(CFDictionaryRef delta, bm_clock_snapshot *out)
+bm_status bm_clocks_raw_timestamp(const void *bytes, size_t length,
+                                  uint64_t *ticks)
 {
+    if (bytes == NULL || ticks == NULL) {
+        return BM_ERR_ARG;
+    }
+    if (length == 0 || length % BM_CLOCKS_ELEMENT_BYTES != 0) {
+        return BM_ERR_FORMAT;
+    }
+    const UInt8 *element = bytes;
+    uint64_t latest = 0;
+    for (size_t at = 0; at < length; at += BM_CLOCKS_ELEMENT_BYTES) {
+        uint64_t stamp = (uint64_t)read_u32(element + at + 28) << 32 |
+                         read_u32(element + at + 24);
+        latest = stamp > latest ? stamp : latest;
+    }
+    *ticks = latest;
+    return BM_OK;
+}
+
+bm_status bm_clocks_set_span(bm_cpu_cluster *cluster, uint64_t span_ns)
+{
+    if (cluster == NULL) {
+        return BM_ERR_ARG;
+    }
+    uint64_t counted = 0;
+    for (size_t i = 0; i < cluster->state_count; i++) {
+        counted += cluster->states[i].residency_ns;
+    }
+    cluster->span_ns = span_ns;
+    cluster->uncounted_ns = span_ns > counted ? span_ns - counted : 0;
+    cluster->stalled = (double)cluster->uncounted_ns >
+                       BM_CLOCKS_STALL_SHARE * (double)span_ns;
+    return BM_OK;
+}
+
+static int is_idle_state(const char *name)
+{
+    return strcmp(name, "DOWN") == 0 || strcmp(name, "IDLE") == 0;
+}
+
+bm_status bm_clocks_cluster_shares(const bm_clock_snapshot *snapshot,
+                                   size_t index, double *busy,
+                                   double *counted)
+{
+    if (snapshot == NULL || busy == NULL || counted == NULL ||
+        index >= snapshot->cpu_cluster_count) {
+        return BM_ERR_ARG;
+    }
+    const bm_cpu_cluster *cluster = &snapshot->cpu_clusters[index];
+    if (cluster->span_ns == 0) {
+        return BM_ERR_EMPTY;
+    }
+    uint64_t in_states = 0;
+    uint64_t running = 0;
+    for (size_t i = 0; i < cluster->state_count; i++) {
+        in_states += cluster->states[i].residency_ns;
+        if (!is_idle_state(cluster->states[i].name)) {
+            running += cluster->states[i].residency_ns;
+        }
+    }
+    *busy = (double)running / (double)cluster->span_ns;
+    *counted = (double)in_states / (double)cluster->span_ns;
+    return BM_OK;
+}
+
+// The latest element timestamp of channel's RawElements, or 0 when the
+// channel carries none this can read.
+static uint64_t channel_stamp(NSDictionary *channel)
+{
+    id raw = channel[@"RawElements"];
+    uint64_t ticks = 0;
+    if (![raw isKindOfClass:[NSData class]] ||
+        bm_clocks_raw_timestamp([raw bytes], [raw length], &ticks) != BM_OK) {
+        return 0;
+    }
+    return ticks;
+}
+
+static void fill_cpu(CFDictionaryRef first, CFDictionaryRef delta,
+                     bm_clock_snapshot *out)
+{
+    NSMutableDictionary *started = [NSMutableDictionary dictionary];
+    for (id item in ((__bridge NSDictionary *)first)[@"IOReportChannels"]) {
+        NSString *name = (__bridge NSString *)ioreport.channel_name(
+            (__bridge CFDictionaryRef)item);
+        if (name != nil) {
+            started[name] = @(channel_stamp(item));
+        }
+    }
+    double tick_ns = bm_clock_tick_ns(BM_CLOCK_ABSOLUTE);
+
     NSArray *channels = ((__bridge NSDictionary *)delta)[@"IOReportChannels"];
     size_t count = 0;
     for (id item in channels) {
@@ -434,6 +524,12 @@ static void fill_cpu(CFDictionaryRef delta, bm_clock_snapshot *out)
             !read_states(channel, cluster->states, &cluster->state_count)) {
             return;
         }
+        uint64_t begin = [started[@(cluster->name)] unsignedLongLongValue];
+        uint64_t end = channel_stamp(item);
+        uint64_t span_ns = begin != 0 && end > begin
+                               ? (uint64_t)llround((double)(end - begin) * tick_ns)
+                               : 0;
+        bm_clocks_set_span(cluster, span_ns);
         count++;
     }
     out->cpu_cluster_count = count;
@@ -481,7 +577,7 @@ bm_status bm_clocks_end(bm_clocks_mark *mark, bm_clock_snapshot *out)
         CFDictionaryRef delta =
             ioreport.create_delta(mark->cpu_sample, cpu_sample, NULL);
         if (delta != NULL) {
-            fill_cpu(delta, out);
+            fill_cpu(mark->cpu_sample, delta, out);
             CFRelease(delta);
         }
     }
@@ -561,6 +657,29 @@ static bm_status write_clusters(FILE *out, const bm_clock_snapshot *snapshot,
             status = bm_json_write_string(out, cluster->name);
         }
         if (status == BM_OK) {
+            status = bm_json_write_end(out, 0);
+        }
+        if (status == BM_OK) {
+            status = bm_json_write_name(out, indent, level + 2, "span_ns");
+        }
+        if (status == BM_OK) {
+            BM_WRITE(fprintf(out, "%llu", (unsigned long long)cluster->span_ns));
+            status = bm_json_write_end(out, 0);
+        }
+        if (status == BM_OK) {
+            status =
+                bm_json_write_name(out, indent, level + 2, "uncounted_ns");
+        }
+        if (status == BM_OK) {
+            BM_WRITE(fprintf(out, "%llu",
+                             (unsigned long long)cluster->uncounted_ns));
+            status = bm_json_write_end(out, 0);
+        }
+        if (status == BM_OK) {
+            status = bm_json_write_name(out, indent, level + 2, "stalled");
+        }
+        if (status == BM_OK) {
+            BM_WRITE(fputs(cluster->stalled ? "true" : "false", out));
             status = bm_json_write_end(out, 0);
         }
         if (status == BM_OK) {

@@ -203,6 +203,20 @@
                 "additionalProperties": false,
                 "properties": {
                   "cluster": { "type": "string" },
+                  "span_ns": {
+                    "description": "Nanoseconds between the driver's timestamps of the cluster's two readings: the time states and uncounted_ns cover, which is not interval_ns. Divide by this for a share of time. 0 when the timestamps could not be read.",
+                    "type": "integer",
+                    "minimum": 0
+                  },
+                  "uncounted_ns": {
+                    "description": "The part of span_ns no state holds: time the cluster's counters stalled through and never credited, which may have been busy or idle. Time outside DOWN and IDLE is a lower bound on busy time, and that plus uncounted_ns an upper bound.",
+                    "type": "integer",
+                    "minimum": 0
+                  },
+                  "stalled": {
+                    "description": "True when uncounted_ns is more than 2% of span_ns, so the busy share may read low by up to the uncounted share.",
+                    "type": "boolean"
+                  },
                   "states": {
                     "type": "array",
                     "items": { "$ref": "#/$defs/state_residency" }

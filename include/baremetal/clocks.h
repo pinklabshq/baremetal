@@ -25,6 +25,33 @@ extern "C" {
 //   The states are DOWN, IDLE, then one per voltage and frequency pair, named
 //   V0P6 to V6P0 on the E cluster and V0P18 to V18P0 on the P clusters.
 //
+// Each cluster channel's counters carry the time the driver last updated them:
+// RawElements holds one 64-byte element per state, and its fourth 64-bit word
+// is a mach_absolute_time timestamp the driver writes during the read. A
+// cluster's residency covers the span between the two readings' timestamps,
+// not interval_ns: the CPU readings sit outside the GPU readings and each
+// takes about 2.8 ms, so on the M4 Pro this was written on the span runs 3 to
+// 6 ms longer than interval_ns. Dividing by interval_ns read 1.02 to 1.04 of
+// the interval at 150 ms.
+//
+// The P clusters' counters also stall: for a stretch of readings a cluster's
+// state times stop growing while its timestamps keep advancing, and the time
+// in between is never credited later. That time is unattributed, not idle. In
+// 12 s of 100 ms readings with one thread spinning, the first P cluster's
+// counters froze for 23 readings in a row while the other P cluster read
+// idle, then resumed with the cluster fully busy. Stalls came around a thread
+// moving between the P clusters. The E cluster lost at most 6 us of any
+// reading. So a cluster's span is split into its states and uncounted_ns: the
+// time outside DOWN and IDLE is a lower bound on how busy the cluster was, and
+// that time plus uncounted_ns an upper bound. stalled marks a cluster with
+// more than BM_CLOCKS_STALL_SHARE of its span uncounted.
+//
+// powermetrics' active share for a cluster matched the busy share on a cluster
+// that a thread kept busy, and read higher on the others, by up to 0.68 above
+// busy plus uncounted at 150 ms, so it is not a reading of these states. Its
+// active share for the first P cluster matched the non-idle share of the
+// "PCPM" channel in the same group.
+//
 // "CPU Core Performance States" has the same states for each core, ECPU000 to
 // PCPU140. Read with 0, 4, 8 and 14 busy threads, every core there tracked its
 // load, the first P cluster's PCPU000 to PCPU040 included; one other reading
@@ -45,6 +72,9 @@ extern "C" {
 // Bytes of a state or cluster name, its terminating zero included.
 #define BM_CLOCKS_NAME_BYTES 32
 
+// The share of a cluster's span left uncounted above which it is stalled.
+#define BM_CLOCKS_STALL_SHARE 0.02
+
 // Time spent in one state over the interval.
 typedef struct bm_clock_state {
     char name[BM_CLOCKS_NAME_BYTES];
@@ -56,6 +86,19 @@ typedef struct bm_cpu_cluster {
     char name[BM_CLOCKS_NAME_BYTES];
     size_t state_count;
     bm_clock_state states[BM_CLOCKS_MAX_STATES];
+
+    // Nanoseconds between the driver's timestamps of the two readings: the
+    // time the states and uncounted_ns cover. 0 when the timestamps could not
+    // be read.
+    uint64_t span_ns;
+
+    // The part of span_ns no state holds, 0 when the states hold all of it or
+    // more: time the counters stalled through, busy or idle.
+    uint64_t uncounted_ns;
+
+    // Set when uncounted_ns is more than BM_CLOCKS_STALL_SHARE of span_ns, so
+    // the cluster's busy share may read low by up to its uncounted share.
+    int stalled;
 } bm_cpu_cluster;
 
 // One CPU cluster's mean frequency as powermetrics reports it, under the name
@@ -73,7 +116,8 @@ typedef struct bm_cpu_cluster_mhz {
 // as 0, so a reader can tell a missing reading from an idle one.
 typedef struct bm_clock_snapshot {
     // Nanoseconds of the mach clock between the two GPU readings, taken at the
-    // midpoint of each IOReport call.
+    // midpoint of each IOReport call. The CPU clusters' residency covers each
+    // cluster's span_ns instead.
     uint64_t interval_ns;
 
     // GPU residency per P-state, in the order IOReport lists the states.
@@ -155,6 +199,33 @@ void bm_clocks_discard(bm_clocks_mark *mark);
 // when the states hold no time, which leaves *out alone.
 bm_status bm_clocks_mean_mhz(const bm_clock_state *states, const double *mhz,
                              size_t count, double *out);
+
+// Bytes of one element in an IOReport channel's RawElements: provider id,
+// channel id, channel type, timestamp, then four values, each 64-bit
+// little-endian.
+#define BM_CLOCKS_ELEMENT_BYTES 64
+
+// The latest timestamp, in mach_absolute_time ticks, among the elements of a
+// channel's RawElements bytes. Returns BM_OK, BM_ERR_ARG for a null argument, or
+// BM_ERR_FORMAT when length is 0 or not a whole number of elements.
+bm_status bm_clocks_raw_timestamp(const void *bytes, size_t length,
+                                  uint64_t *ticks);
+
+// Sets cluster's span_ns to span_ns, its uncounted_ns to what of the span its
+// states do not hold, and stalled from the two. Returns BM_OK or BM_ERR_ARG for
+// a null cluster.
+bm_status bm_clocks_set_span(bm_cpu_cluster *cluster, uint64_t span_ns);
+
+// Cluster index of snapshot as shares of its span: busy, the time in states
+// other than DOWN and IDLE, and counted, the time in any state, so 1 - counted
+// is the uncounted share. busy is a lower bound on how busy the cluster was and
+// busy + 1 - counted an upper bound, since stalled counters leave time
+// unattributed. Returns BM_OK, BM_ERR_ARG for a null argument or an
+// index past the clusters, or BM_ERR_EMPTY when the cluster has no span, which
+// leaves the outputs alone.
+bm_status bm_clocks_cluster_shares(const bm_clock_snapshot *snapshot,
+                                   size_t index, double *busy,
+                                   double *counted);
 
 // Decodes the first table of an sgx node's "perf-states" property into mhz:
 // count entries, each a frequency in Hz and then a voltage in mV, both 32-bit

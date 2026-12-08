@@ -152,12 +152,14 @@ typedef struct bm_stream_run {
 // parameter or the rate returns.
 bm_status bm_stream_describe(bm_result *result, const bm_stream_run *run);
 
-// Fraction of a snapshot's interval each CPU cluster spent in a state other
-// than DOWN or IDLE, as "ECPU=0.03,PCPU=1.00,PCPU1=0.98" in the order the
-// snapshot lists them, into text. used receives the clusters at or above half
-// the interval, joined by "+", or "none". Returns BM_OK, BM_ERR_ARG for a null
-// argument or a buffer of 0 bytes, BM_ERR_EMPTY when the snapshot holds no CPU
-// residency or an interval of 0, or BM_ERR_RANGE when a buffer is too small.
+// Each CPU cluster's busy share of its span from bm_clocks_cluster_shares, as
+// "ECPU=0.03,PCPU=1.00,PCPU1=0.98" in the order the snapshot lists them, into
+// active. A stalled cluster's entry ends in "(stalled)": its busy share is a
+// lower bound. A cluster without a span reads "null". used receives the
+// clusters busy at least half their span, joined by "+", or "none". Returns
+// BM_OK, BM_ERR_ARG for a null argument or a buffer of 0 bytes, BM_ERR_EMPTY
+// when the snapshot holds no CPU residency, or BM_ERR_RANGE when a buffer is
+// too small.
 bm_status bm_stream_clusters(const bm_clock_snapshot *snapshot, char *active,
                              size_t active_size, char *used, size_t used_size);
 

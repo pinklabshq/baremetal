@@ -266,11 +266,6 @@ bm_status bm_stream_describe(bm_result *result, const bm_stream_run *run)
     return status;
 }
 
-static int is_idle_state(const char *name)
-{
-    return strcmp(name, "DOWN") == 0 || strcmp(name, "IDLE") == 0;
-}
-
 // Appends text to buffer at *used, failing rather than truncating.
 static int append(char *buffer, size_t size, size_t *used, const char *text)
 {
@@ -292,8 +287,7 @@ bm_status bm_stream_clusters(const bm_clock_snapshot *snapshot, char *active,
     }
     active[0] = '\0';
     used[0] = '\0';
-    if (!snapshot->has_cpu_residency || snapshot->cpu_cluster_count == 0 ||
-        snapshot->interval_ns == 0) {
+    if (!snapshot->has_cpu_residency || snapshot->cpu_cluster_count == 0) {
         return BM_ERR_EMPTY;
     }
 
@@ -301,20 +295,23 @@ bm_status bm_stream_clusters(const bm_clock_snapshot *snapshot, char *active,
     size_t used_used = 0;
     for (size_t i = 0; i < snapshot->cpu_cluster_count; i++) {
         const bm_cpu_cluster *cluster = &snapshot->cpu_clusters[i];
-        uint64_t busy = 0;
-        for (size_t s = 0; s < cluster->state_count; s++) {
-            if (!is_idle_state(cluster->states[s].name)) {
-                busy += cluster->states[s].residency_ns;
-            }
-        }
-        double fraction = (double)busy / (double)snapshot->interval_ns;
+        double busy = 0;
+        double counted = 0;
+        int known = bm_clocks_cluster_shares(snapshot, i, &busy, &counted) ==
+                    BM_OK;
         char entry[BM_CLOCKS_NAME_BYTES + 32];
-        snprintf_l(entry, sizeof entry, NULL, "%s%s=%.2f", i == 0 ? "" : ",",
-                   cluster->name, fraction);
+        if (known) {
+            snprintf_l(entry, sizeof entry, NULL, "%s%s=%.2f%s",
+                       i == 0 ? "" : ",", cluster->name, busy,
+                       cluster->stalled ? "(stalled)" : "");
+        } else {
+            snprintf(entry, sizeof entry, "%s%s=null", i == 0 ? "" : ",",
+                     cluster->name);
+        }
         if (!append(active, active_size, &active_used, entry)) {
             return BM_ERR_RANGE;
         }
-        if (fraction >= 0.5 &&
+        if (known && busy >= 0.5 &&
             (!append(used, used_size, &used_used, used_used == 0 ? "" : "+") ||
              !append(used, used_size, &used_used, cluster->name))) {
             return BM_ERR_RANGE;
