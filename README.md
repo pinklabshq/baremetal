@@ -6,10 +6,12 @@ GPU facts from `sysctl`, the IORegistry and Metal, prints them as JSON, and
 writes a versioned results document that carries a benchmark's raw samples. It
 also compiles Metal source into a serialized binary archive, reads the GPU
 slice of one back into its segments, sections and notes, replaces bytes inside
-a section, and proves that a constant edited that way runs on the GPU. It also
-times work: it reads the system counter and `mach_absolute_time`, times a Metal
-command buffer on the GPU, repeats a workload until a run policy is met, and
-`bm timer` reports what each clock resolves and what one read of it costs.
+a section, proves that a constant edited that way runs on the GPU, writes a
+section of any size into an archive, and runs an archive's pipeline against the
+same kernel compiled from source. It also times work: it reads the system
+counter and `mach_absolute_time`, times a Metal command buffer on the GPU,
+repeats a workload until a run policy is met, and `bm timer` reports what each
+clock resolves and what one read of it costs.
 
 Two rules hold everywhere in this repository: every number ships with its raw
 samples, and every decoded instruction is confirmed on hardware.
@@ -172,8 +174,11 @@ times on the `mach_absolute_time` clock: just before commit, `GPUStartTime`,
 `GPUEndTime`, and once the wait returns, always in that order.
 
 `bm archive build` compiles a kernel at runtime and writes a serialized Metal
-binary archive, `bm archive dump` prints the GPU slice of one as JSON, and
-`bm archive patch` replaces bytes at an offset inside a named section:
+binary archive, `bm archive dump` prints the GPU slice of one as JSON,
+`bm archive patch` replaces bytes at an offset inside a named section,
+`bm archive replace` writes a body of any size in place of a section and lays
+the slice out again, and `bm archive run` runs the archived pipeline next to a
+reference kernel and counts the output words that differ:
 
 ```sh
 $ ./build/bm archive build tests/kernels/scale.metal --function scale -o /tmp/scale.bin
@@ -207,6 +212,19 @@ $ cmp -l /tmp/scale.bin /tmp/scale-patched.bin
 The patch above writes `1.0f` over the `3.14159f` the kernel carries at
 `__compute+0x438`, so `cmp -l` lists the four bytes it replaced and no others.
 
+```sh
+$ ./build/bm archive replace host.archive --section __TEXT,__compute --body long.bin -o out.archive
+replaced __TEXT,__compute 1696 -> 4144 bytes, moved 6 offsets
+  slice 1 size at 0x28: 0x2260 -> 0x2bf0
+  ...
+  air __TEXT,__compute length at 0x1908: 0x6a0 -> 0x1030
+$ ./build/bm archive run out.archive --ref tests/kernels/grow_long.metal --n 16777216
+run n=16777216 mismatches=0 rejected=no
+```
+
+`host.archive` and `long.bin` there are the archive of `grow_host.metal` and
+the `__compute` section of the archive of `grow_long.metal`.
+
 Section and note offsets in the dump count from the start of the slice, the way
 `otool -l` prints them; `file_offset` counts from the start of the file. An
 archive is a fat file whose magic `lipo` does not read, so cut the slice out
@@ -214,7 +232,8 @@ with `dd` before handing it to `otool`.
 
 A patch may not run past the end of its section: a section's length decides
 where every later offset sits, so changing it is a rewrite of the slice and not
-a patch.
+a patch. `bm archive replace` does that rewrite; `docs/isa/archive.md` lists
+every field it moves.
 
 `bm gpu patch-test` proves that a constant edited inside an archive's GPU
 binary runs on this Mac with SIP on. It compiles the kernel at
@@ -323,14 +342,18 @@ elevated privileges.
 Run `bm` with no arguments for the command list. The exit code is `0` on
 success and `2` for a bad or unknown command, option or argument, which covers a
 section or a function that is not there and a patch into a zero-fill section
-that holds no bytes in the file to replace. It is `1` when the work itself
-fails: a read or a write, `bm archive dump` on a file with no GPU slice to
-print, a patch that would run past the end of its section, a
-`bm archive build` whose source Metal refuses, every `bm gpu patch-test` run
-that does not end in `edited_code_ran`, and a `bm timer` whose clock does not
-advance or whose GPU dispatch fails. `bm info --help`, `bm archive --help` and
-`bm timer --help` describe the options each command takes, `bm gpu --help`
-lists the `gpu` subcommands `corpus`, `run-corpus` and `patch-test`, and
+that holds no bytes in the file to replace, and a `bm archive replace` body file
+that cannot be read, is empty or is too short for its section, or `--inner` on
+a section that holds no Mach-O image. It is `1` when the work itself fails: a
+read or a write, `bm archive dump` on a file with no GPU slice to print, a
+patch that would run past the end of its section, a `bm archive build` whose
+source Metal refuses, a `bm archive replace` whose rebuilt archive the parser
+refuses, a `bm archive run` that finds any differing word or whose archive
+Metal rejects (`rejected=yes`), every `bm gpu patch-test` run that does not end
+in `edited_code_ran`, and a `bm timer` whose clock does not advance or whose
+GPU dispatch fails. `bm info --help`, `bm archive --help` and `bm timer --help`
+describe the options each command takes, `bm gpu --help` lists the `gpu`
+subcommands `corpus`, `run-corpus` and `patch-test`, and
 `bm gpu <subcommand> --help` describes the options of each one. Nothing needs
 elevated privileges.
 
@@ -366,11 +389,13 @@ The library is a step towards a measurement and machine-code toolkit:
 The document format, the code that writes it, and the timers and run policy
 that fill a result with timed runs exist. No CPU, GPU or memory benchmark uses
 them yet. Reading the M4 GPU's machine code has started: `bm archive`
-compiles a kernel into a serialized archive and edits bytes inside its
-`__compute` section, and `bm gpu patch-test` proves that an edited constant
-runs. Rewriting an instruction, rather than a constant the program reads, does
-not exist yet. `bm info`, `bm archive`, `bm gpu` and `bm timer` have been run
-only on the M4 Pro this repository was developed against.
+compiles a kernel into a serialized archive, edits bytes inside its
+`__compute` section, writes a `__compute` body of any size into it, and runs
+the result against the kernel compiled from source, and `bm gpu patch-test`
+proves that an edited constant runs. Rewriting an instruction, rather than a
+constant the program reads, does not exist yet. `bm info`, `bm archive`,
+`bm gpu` and `bm timer` have been run only on the M4 Pro this repository was
+developed against.
 
 ## Contributing
 

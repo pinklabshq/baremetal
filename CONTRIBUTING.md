@@ -51,12 +51,14 @@ code.
   Every other header includes `status.h` itself and gets one include line in
   `baremetal.h`.
 - `src/` holds the library sources, one file per subject. The device facts and
-  their JSON go with `device.m` and `device_json.c`. Reading a binary archive is
-  pure C in `archive.c`; compiling Metal source into one is Objective-C in
-  `archive_compile.m`, which is the only part that needs a GPU. The sample
-  statistics and the result a benchmark fills go with `samples.c`, the results
-  document, with the objects a result may carry, with `results_json.c`, and the
-  run that edits a binary archive and dispatches it with `patch_test.m`.
+  their JSON go with `device.m` and `device_json.c`. Reading and rebuilding a
+  binary archive is pure C in `archive.c`. Compiling Metal source into one is
+  Objective-C in `archive_compile.m`, and running an archived pipeline against
+  a reference kernel is Objective-C in `archive_run.m`; those two need a GPU.
+  The sample statistics and the result a benchmark fills go with `samples.c`,
+  the results document, with the objects a result may carry, with
+  `results_json.c`, and the run that edits a binary archive and dispatches it
+  with `patch_test.m`.
   The CPU clocks and the timer self-test go with `timer_cpu.c`, the GPU half
   with `timer_gpu.m`, which is the only timing code that needs a GPU, and the
   run policy with `run_policy.c`.
@@ -75,6 +77,8 @@ code.
   that a runner times but that asserts nothing is a plain executable there, not
   a test. A check that reads the built library instead of running it, such as
   `check_isb.sh`, is a script registered with `add_test`.
+- `docs/isa/` holds what this machine showed about the GPU's binary formats,
+  one page per format, with every offset and the evidence for it.
 - `schema/` holds one JSON Schema per document version. A format and the code
   that writes it change in the same commit, and a document that does not
   validate against its schema is a bug.
