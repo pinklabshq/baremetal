@@ -1,12 +1,20 @@
 // SPDX-License-Identifier: Apache-2.0
+#include <fcntl.h>
 #include <math.h>
+#include <poll.h>
+#include <signal.h>
+#include <spawn.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <baremetal/baremetal.h>
+
+extern char **environ;
 
 static int failures;
 
@@ -300,10 +308,131 @@ static void check_snapshot(void)
     }
 }
 
+static double seconds_now(void)
+{
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (double)now.tv_sec + (double)now.tv_nsec / 1e9;
+}
+
+// What one bm run did: its exit code, or -1 when it was killed for running
+// past its limit, what it wrote on standard error, and how long it took.
+struct bm_run {
+    int code;
+    char err[4096];
+    double seconds;
+};
+
+// Runs bm with argv and the environment plus extra, stopping it after
+// limit_s seconds.
+static void run_bm(char *const argv[], char *const extra[], double limit_s,
+                   struct bm_run *out)
+{
+    memset(out, 0, sizeof *out);
+    out->code = -1;
+
+    char *env[256];
+    size_t count = 0;
+    for (char **e = environ; *e != NULL && count < 240; e++) {
+        env[count++] = *e;
+    }
+    for (size_t i = 0; extra[i] != NULL; i++) {
+        env[count++] = extra[i];
+    }
+    env[count] = NULL;
+
+    int err_pipe[2];
+    if (pipe(err_pipe) != 0) {
+        return;
+    }
+    posix_spawn_file_actions_t actions;
+    posix_spawn_file_actions_init(&actions);
+    posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null",
+                                     O_RDONLY, 0);
+    posix_spawn_file_actions_addopen(&actions, STDOUT_FILENO, "/dev/null",
+                                     O_WRONLY, 0);
+    posix_spawn_file_actions_adddup2(&actions, err_pipe[1], STDERR_FILENO);
+    // bm and anything it starts hold only the three standard descriptors, so
+    // the pipe ends when bm does, not when a hanging stand-in does.
+    posix_spawnattr_t attributes;
+    posix_spawnattr_init(&attributes);
+    posix_spawnattr_setflags(&attributes, POSIX_SPAWN_CLOEXEC_DEFAULT);
+    double start = seconds_now();
+    pid_t pid;
+    int failed = posix_spawn(&pid, BM_BINARY, &actions, &attributes, argv, env);
+    posix_spawnattr_destroy(&attributes);
+    posix_spawn_file_actions_destroy(&actions);
+    close(err_pipe[1]);
+    if (failed != 0) {
+        close(err_pipe[0]);
+        return;
+    }
+
+    size_t length = 0;
+    int killed = 0;
+    for (;;) {
+        double left = limit_s - (seconds_now() - start);
+        if (left <= 0) {
+            kill(pid, SIGKILL);
+            killed = 1;
+            break;
+        }
+        struct pollfd fd = {err_pipe[0], POLLIN, 0};
+        if (poll(&fd, 1, (int)(left * 1000) + 1) <= 0) {
+            continue;
+        }
+        ssize_t got = read(err_pipe[0], out->err + length,
+                           sizeof out->err - 1 - length);
+        if (got <= 0) {
+            break;
+        }
+        length += (size_t)got;
+    }
+    close(err_pipe[0]);
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0) {
+    }
+    out->seconds = seconds_now() - start;
+    if (!killed && WIFEXITED(status)) {
+        out->code = WEXITSTATUS(status);
+    }
+}
+
+// bm timer builds its results outside the run loop, so it attaches its own
+// snapshot; each result it writes carries a clocks object, not null.
+static void check_timer_document(void)
+{
+    char path[] = "/tmp/bm-test-timer-XXXXXX";
+    int fd = mkstemp(path);
+    CHECK(fd >= 0);
+    if (fd < 0) {
+        return;
+    }
+    close(fd);
+    char *argv[] = {"bm", "timer", "--json-out", path, NULL};
+    char *none[] = {NULL};
+    struct bm_run run;
+    run_bm(argv, none, 120, &run);
+    CHECK(run.code == 0);
+
+    char command[1024];
+    snprintf(command, sizeof command,
+             "python3 -c 'import json, sys; r = json.load(open(sys.argv[1]))"
+             "[\"results\"]; print(\"results=%%d with_clocks=%%d\" %% "
+             "(len(r), sum(isinstance(x.get(\"clocks\"), dict) for x in r)));"
+             " sys.exit(0 if r and all(isinstance(x.get(\"clocks\"), dict) "
+             "for x in r) else 1)' '%s'",
+             path);
+    CHECK(system(command) == 0);
+    unlink(path);
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 1 && strcmp(argv[1], "hw") == 0) {
         check_snapshot();
+    } else if (argc > 1 && strcmp(argv[1], "timer") == 0) {
+        check_timer_document();
     } else {
         check_parse();
         check_parse_rejects();

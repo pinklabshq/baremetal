@@ -163,8 +163,14 @@ int cmd_gpu_patch_test(int argc, char **argv)
     options.message = message;
     options.message_size = sizeof message;
 
+    // A document's result carries the clocks around the run, so the snapshot
+    // is taken only when there is a document to carry it.
+    bm_clocks_mark mark;
+    int marked = json_path != NULL && bm_clocks_begin(&mark) == BM_OK;
     bm_patch_test test;
     bm_status status = bm_patch_test_run(&options, &test);
+    bm_clock_snapshot snapshot;
+    int snapped = marked && bm_clocks_end(&mark, &snapshot) == BM_OK;
     if (status != BM_OK && status != BM_ERR_MISMATCH) {
         fprintf(stderr, "bm: gpu: patch-test: %s\n",
                 message[0] != '\0' ? message : bm_status_str(status));
@@ -203,6 +209,14 @@ int cmd_gpu_patch_test(int argc, char **argv)
                     "bm: gpu: patch-test: %s holds no result, because the run "
                     "dispatched nothing\n",
                     json_path);
+        }
+        if (snapped && results > 0) {
+            bm_status attached = bm_clocks_attach(&test.result, &snapshot);
+            if (attached != BM_OK) {
+                fprintf(stderr, "bm: gpu: patch-test: cannot attach the clocks: %s\n",
+                        bm_status_str(attached));
+                exit_code = EXIT_FAILURE;
+            }
         }
         bm_device_info machine;
         bm_status read = bm_device_info_read(&machine);

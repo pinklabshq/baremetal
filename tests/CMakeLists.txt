@@ -115,3 +115,9 @@ target_compile_definitions(test_clocks PRIVATE
   BM_FIXTURE_PATH="${CMAKE_SOURCE_DIR}/tests/fixtures/powermetrics-cpu.plist")
 add_test(NAME clocks_hw COMMAND test_clocks hw)
 set_tests_properties(clocks_hw PROPERTIES LABELS hw)
+
+# bm timer's results carry clocks; it runs bm timer, which times the GPU.
+target_compile_definitions(test_clocks PRIVATE BM_BINARY="$<TARGET_FILE:bm>")
+add_dependencies(test_clocks bm)
+add_test(NAME clocks_timer_document COMMAND test_clocks timer)
+set_tests_properties(clocks_timer_document PROPERTIES LABELS hw)

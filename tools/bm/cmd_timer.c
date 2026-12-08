@@ -44,9 +44,10 @@ static int report_write_error(void)
 }
 
 // Fills one result from a clock's read costs, which the result takes over, and
-// attaches the self-test they were measured in.
+// attaches the self-test they were measured in and the clocks around it.
 static bm_status fill_result(bm_result *result, bm_clock clock,
-                             bm_samples *costs, const bm_timer_test *test)
+                             bm_samples *costs, const bm_timer_test *test,
+                             const bm_clock_snapshot *snapshot)
 {
     char name[64];
     snprintf(name, sizeof name, "timer.read.%s", bm_clock_name(clock));
@@ -64,11 +65,16 @@ static bm_status fill_result(bm_result *result, bm_clock clock,
     if (status != BM_OK) {
         return status;
     }
-    return bm_timer_attach(result, test);
+    status = bm_timer_attach(result, test);
+    if (status != BM_OK || snapshot == NULL) {
+        return status;
+    }
+    return bm_clocks_attach(result, snapshot);
 }
 
 static int write_document(const char *path, bm_samples *costs,
-                          const bm_timer_test *test)
+                          const bm_timer_test *test,
+                          const bm_clock_snapshot *snapshot)
 {
     bm_device_info machine;
     bm_status status = bm_device_info_read(&machine);
@@ -82,7 +88,7 @@ static int write_document(const char *path, bm_samples *costs,
     size_t count = 0;
     while (count < BM_CLOCK_COUNT) {
         status = fill_result(&results[count], (bm_clock)count, &costs[count],
-                             test);
+                             test, snapshot);
         if (status != BM_OK) {
             break;
         }
@@ -147,6 +153,13 @@ int cmd_timer(int argc, char **argv)
     bm_timer_test test;
     char message[256];
 
+    // The snapshot brackets both halves of the test, and is taken only when a
+    // document will carry it.
+    bm_clocks_mark mark;
+    int marked = json_path != NULL && bm_clocks_begin(&mark) == BM_OK;
+    bm_clock_snapshot snapshot;
+    int snapped = 0;
+
     bm_status status = bm_timer_measure(&test, json_path != NULL ? costs : NULL);
     if (status != BM_OK) {
         fprintf(stderr, "bm: timer: cannot measure the clocks: %s\n",
@@ -155,6 +168,10 @@ int cmd_timer(int argc, char **argv)
     }
 
     status = bm_timer_measure_gpu(&test, message, sizeof message);
+    if (marked) {
+        marked = 0;
+        snapped = bm_clocks_end(&mark, &snapshot) == BM_OK;
+    }
     if (status != BM_OK) {
         fprintf(stderr, "bm: timer: cannot measure the GPU: %s\n",
                 message[0] != '\0' ? message : bm_status_str(status));
@@ -178,10 +195,14 @@ int cmd_timer(int argc, char **argv)
 
     code = EXIT_SUCCESS;
     if (json_path != NULL) {
-        code = write_document(json_path, costs, &test);
+        code = write_document(json_path, costs, &test,
+                              snapped ? &snapshot : NULL);
     }
 
 done:
+    if (marked) {
+        bm_clocks_discard(&mark);
+    }
     for (int i = 0; i < BM_CLOCK_COUNT; i++) {
         bm_samples_free(&costs[i]);
     }
