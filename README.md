@@ -200,18 +200,18 @@ as raw samples, and the self-test and the clocks around it on each result.
 
 ```sh
 $ ./build/bm clocks --interval-ms 2000
-clocks interval_ms=2000 gpu_mhz_mean=1470.4 gpu_energy_mj=2623.540 gpu_w=1.305 cpu_energy=null cpu_energy_reason="needs --sudo-power"
+clocks interval_ms=2000 gpu_mhz_mean=0.0 gpu_energy_mj=0.000 gpu_w=0.000 cpu_busy=ECPU:0.175,PCPU:0.601,PCPU1:0.362 cpu_stalled=PCPU:0.037 cpu_energy=null cpu_energy_reason="needs --sudo-power"
 $ ./build/bm clocks --interval-ms 2000 --load gpu
-clocks interval_ms=2000 gpu_mhz_mean=1578.0 gpu_energy_mj=35596.217 gpu_w=17.725 cpu_energy=null cpu_energy_reason="needs --sudo-power"
+clocks interval_ms=2000 gpu_mhz_mean=1571.3 gpu_energy_mj=36283.336 gpu_w=18.075 cpu_busy=ECPU:0.325,PCPU:0.007,PCPU1:1.000 cpu_stalled=none cpu_energy=null cpu_energy_reason="needs --sudo-power"
 ```
 
 `gpu_mhz_mean` is the GPU's frequency table weighted by its time in each
 state, with OFF counting as 0 MHz. A P-state is the clock the GPU sits at, not
 whether it is busy, so an idle reading depends on what ran before it. On the
 M4 Pro, 2000 ms and 3000 ms idle runs started right after a load have read
-both ways: once 1470 MHz at 1.3 W, as in the first run above, and six times
-18 to 58 MHz at 0.10 to 0.19 W. Power tells idle from busy; the residency
-tells which clock the work ran at.
+both ways: once 1470 MHz at 1.3 W, and six times 18 to 58 MHz at 0.10 to
+0.19 W. The first run above found the GPU off for the whole interval. Power
+tells idle from busy; the residency tells which clock the work ran at.
 
 `--load gpu` keeps the GPU busy with a kernel compiled at runtime, before the
 first reading, for the whole interval. The frequency table is the first one in
@@ -225,6 +225,31 @@ from `sudo -n powermetrics --samplers cpu_power`, which never prompts: when
 sudo refuses, cannot be started, or has neither run powermetrics nor exited
 after 3 s, `bm clocks` names sudo on standard error and exits 3 before the
 interval begins, however long the interval is.
+
+Each CPU cluster's residency covers its own `span_ns`, the time between the
+driver's timestamps of the cluster's two readings, which IOReport stores in
+each state element. It does not cover `interval_ns`, which runs between the GPU
+readings: the CPU readings sit outside them, so on the M4 Pro a cluster's span
+runs 3 to 6 ms longer, and dividing by `interval_ns` read 1.02 to 1.04 of the
+interval at 150 ms. A cluster's states plus its `uncounted_ns` fill the span.
+
+`uncounted_ns` is time the P clusters' counters never credit to any state. The
+counters stall: a cluster's state times stop growing while its timestamps keep
+advancing, and the time is never credited later. It is unattributed, not idle.
+In 12 s of 100 ms readings with one thread spinning, the first P cluster's
+counters froze for 23 readings in a row while the other P cluster read idle,
+then resumed with the cluster fully busy. Stalls came around a thread moving
+between the P clusters; the E cluster lost at most 6 µs of any reading. So
+`cpu_busy`, each cluster's time outside `DOWN` and `IDLE` over its span, is a
+lower bound on how busy it was, and `cpu_busy` plus the uncounted share an
+upper bound.
+`stalled` in the JSON is set, and `cpu_stalled` lists the cluster with its
+uncounted share, when more than 2% of the span went uncounted.
+
+powermetrics' active share matched `cpu_busy` on a cluster a thread kept busy
+and read higher on the others, up to 0.68 above busy plus uncounted at 150 ms.
+Its active share for the first P cluster matched the non-idle share of the
+`PCPM` channel in the same IOReport group, not the cluster states read here.
 
 The snapshot costs about 6 ms on the M4 Pro, almost all of it two reads of the
 CPU cluster counters at about 2.8 ms of kernel time each; the GPU counters
@@ -505,9 +530,11 @@ On the CPU each size runs over `double` arrays at 1 thread up to one per
 performance core under `QOS_CLASS_USER_INTERACTIVE`, then at 4 threads under
 `QOS_CLASS_BACKGROUND` as `mem.stream.<op>.cpu_background`. A quality of
 service steers threads towards a core type but does not pin them, so each
-result records what the cores did: `cluster_active` is the fraction of the run
-each CPU cluster spent outside its `DOWN` and `IDLE` states, from the `clocks`
-snapshot, and `clusters` lists those busy at least half of it. That counts
+result records what the cores did: `cluster_active` is the share of each CPU
+cluster's span it spent outside its `DOWN` and `IDLE` states, from the
+`clocks` snapshot, marked `(stalled)` when the cluster's counters stalled and
+the share may read low, and `clusters` lists those busy at least half of it.
+That counts
 every process on the cluster, so an efficiency cluster busy with the rest of
 the system shows up beside the performance clusters. Each thread owns a slice
 of every array that starts on a page boundary and writes it first, so page
