@@ -60,6 +60,7 @@ set(BAREMETAL_SOURCES
   src/gpu_chase.m
   src/gpu_saxpy.m
   src/apple_gap.c
+  src/cpu_chase.c
 )
 
 # One line per tool source file. Each subcommand adds its own cmd_<name>.c.
