@@ -87,3 +87,23 @@ add_test(NAME patch_test_hw COMMAND test_patch_test hw)
 set_tests_properties(patch_test_hw PROPERTIES LABELS hw)
 target_compile_definitions(test_patch_test PRIVATE
   BM_KERNEL_PATH="${CMAKE_SOURCE_DIR}/tests/kernels/scale.metal")
+
+# The rebuild sweep edits a committed archive, so it needs no hardware. The
+# identity check over every kernel compiles each one, and the run check runs
+# transplanted archives on the GPU, so both are labelled hw. One source builds
+# all three; BM_REBUILD_MODE picks what each binary checks.
+bm_add_test(test_archive_rebuild SOURCES test_archive_rebuild.c)
+bm_add_test(archive_identity_kernels SOURCES test_archive_rebuild.c LABELS hw)
+bm_add_test(archive_run_kernels SOURCES test_archive_rebuild.c LABELS hw)
+foreach(target_mode test_archive_rebuild:fixture archive_identity_kernels:kernels
+                    archive_run_kernels:run)
+  string(REPLACE ":" ";" pair ${target_mode})
+  list(GET pair 0 target)
+  list(GET pair 1 mode)
+  target_compile_definitions(${target} PRIVATE
+    BM_BINARY="$<TARGET_FILE:bm>"
+    BM_FIXTURE_PATH="${CMAKE_SOURCE_DIR}/tests/fixtures/grow_host.archive"
+    BM_KERNELS_DIR="${CMAKE_SOURCE_DIR}/tests/kernels"
+    BM_REBUILD_MODE="${mode}")
+  add_dependencies(${target} bm)
+endforeach()
