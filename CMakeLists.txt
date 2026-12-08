@@ -44,6 +44,7 @@ set(BAREMETAL_SOURCES
   src/patch_test.m
   src/timer_cpu.c
   src/timer_gpu.m
+  src/run_policy.c
 )
 
 # One line per tool source file. Each subcommand adds its own cmd_<name>.c.

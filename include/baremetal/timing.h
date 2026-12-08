@@ -205,6 +205,68 @@ typedef void *bm_gpu_buffer;
 // buffer finished with an error, which leaves out holding what it measured.
 bm_status bm_gpu_time(bm_gpu_buffer buffer, bm_gpu_timing *out);
 
+// How a benchmark repeats its workload: warmup iterations whose time is thrown
+// away, then timed ones until the run has enough samples and has lasted long
+// enough.
+typedef struct bm_run_policy {
+    uint32_t warmup;          // iterations run before the first sample
+    uint32_t min_samples;     // samples to take before the duration is checked
+    uint64_t min_duration_ns; // time the samples must cover before the run stops
+    uint32_t max_samples;     // most samples one run may take
+} bm_run_policy;
+
+// One iteration of a workload that bm_run times. ctx is the pointer bm_run was
+// given.
+typedef void (*bm_workload)(void *ctx);
+
+// One iteration of a workload that times itself, such as a GPU dispatch read
+// from its own timestamps. It stores the iteration's duration in nanoseconds
+// in *ns and returns BM_OK, or returns an error, which ends the run. The run
+// calls it the same way for warmup iterations as for sampled ones, so a
+// workload that keeps data of its own beside the samples it returns skips its
+// first policy.warmup calls itself.
+typedef bm_status (*bm_sample_workload)(void *ctx, uint64_t *ns);
+
+// 5 warmup iterations, then at least 30 samples covering at least 200 ms, and
+// never more than 10,000 samples. A workload faster than the machine can time
+// therefore lands on the cap, and a slower one lands on the duration.
+bm_run_policy bm_run_policy_default(void);
+
+// Runs work under policy in the calling thread and fills result with the
+// nanoseconds of every timed iteration, their summary, the policy and the clock
+// as parameters, and a timer self-test as the result's "timer" object. Each
+// iteration is timed with the system counter, so a sample is quantized to the
+// 41.667 ns step described at bm_clock.
+//
+// test, when not null, is the self-test to attach, so a benchmark that already
+// measured the GPU resolution records it. When it is null, bm_run measures the
+// CPU clocks itself and leaves the GPU half unmeasured, because a CPU benchmark
+// must not compile a Metal kernel.
+//
+// result must hold nothing, as bm_result_init leaves it; the result then owns
+// everything bm_run allocated.
+//
+// Returns BM_OK; BM_ERR_ARG for a null name, policy, work or result, or a
+// policy whose min_samples is 0 or whose max_samples is below min_samples;
+// BM_ERR_CLOCK when the counter cannot be read; BM_ERR_MEMORY when the samples
+// or the self-test cannot be allocated; or the status the measurement or the
+// summary reported. A failed run leaves result as bm_result_init leaves it.
+bm_status bm_run(const char *name, const bm_run_policy *policy,
+                 bm_workload work, void *ctx, const bm_timer_test *test,
+                 bm_result *result);
+
+// bm_run for a workload that returns its own samples: the same warmup, the same
+// stop rule over the nanoseconds work reports, the same policy parameters and
+// the same timer object. No clock parameter is recorded, because the
+// workload's own clock took the samples; a caller adds one naming it.
+//
+// Returns what bm_run returns, with BM_ERR_ARG for a null work, or the first
+// error work returns, warmup included, which stops the run and leaves result
+// as bm_result_init leaves it.
+bm_status bm_run_samples(const char *name, const bm_run_policy *policy,
+                         bm_sample_workload work, void *ctx,
+                         const bm_timer_test *test, bm_result *result);
+
 #ifdef __cplusplus
 }
 #endif
