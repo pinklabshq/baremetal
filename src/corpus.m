@@ -2101,3 +2101,240 @@ bm_status bm_corpus_run(const char *name, const char *body_path,
     bm_corpus_output_free(&output);
     return status;
 }
+
+// Values the held-out kernels draw from. Most lie outside the matrix, so a
+// length rule read off the matrix meets operands it was never shown.
+static const char *const held_float_constants[] = {
+    "0.25f", "0.75f", "3.0f", "-2.5f", "6.5f", "100.0f", "0.1f", "-7.0f",
+    "1e-3f", "2.0f"};
+static const char *const held_integer_constants[] = {"3",    "7",    "100",
+                                                     "1000", "4095", "123456"};
+static const uint32_t held_live[] = {3, 5, 6, 10, 12, 20, 24, 48};
+static const uint32_t held_offsets[] = {3, 5, 7, 16, 100, 1000, 2048};
+
+enum held_axis {
+    HELD_OPERATION = 0,
+    HELD_CONSTANT,
+    HELD_REGISTER,
+    HELD_ADDRESS,
+    HELD_THREAD,
+    HELD_AXIS_COUNT
+};
+
+static const char *const held_axis_names[] = {"op", "const", "reg", "addr",
+                                              "tid"};
+
+static const bm_corpus_axis held_axis_kinds[] = {
+    BM_CORPUS_AXIS_OPERATION, BM_CORPUS_AXIS_CONSTANT,
+    BM_CORPUS_AXIS_REGISTER, BM_CORPUS_AXIS_ADDRESS, BM_CORPUS_AXIS_THREAD};
+
+static uint64_t held_next(uint64_t *state)
+{
+    uint64_t z = (*state += 0x9e3779b97f4a7c15ull);
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ull;
+    z = (z ^ (z >> 27)) * 0x94d049bb133111ebull;
+    return z ^ (z >> 31);
+}
+
+static size_t held_pick(uint64_t *state, size_t count)
+{
+    return (size_t)(held_next(state) % count);
+}
+
+// Sets one axis of row away from the base kernel and appends what it chose to
+// value.
+static void held_apply(enum held_axis axis, bm_corpus_entry *row,
+                       uint64_t *state, char *value, size_t value_size)
+{
+    size_t used = strlen(value);
+    char *at = value + used;
+    size_t left = value_size - used;
+    switch (axis) {
+    case HELD_OPERATION: {
+        row->type = (bm_corpus_type)held_pick(state, TYPE_COUNT);
+        corpus_op op;
+        do {
+            op = (corpus_op)held_pick(state, CORPUS_OP_COUNT);
+        } while (op == CORPUS_OP_ADD ||
+                 (type_is_integer(row->type) && !op_runs_on_integers(op)));
+        row->op = op;
+        snprintf(at, left, "%s-%s", op_tokens[op].name,
+                 type_names[row->type]);
+        break;
+    }
+    case HELD_CONSTANT:
+        if (type_is_integer(row->type) && held_pick(state, 2) == 0) {
+            snprintf(row->constant_text, sizeof row->constant_text, "%s",
+                     held_integer_constants[held_pick(
+                         state, sizeof held_integer_constants /
+                                    sizeof held_integer_constants[0])]);
+        } else {
+            snprintf(row->constant_text, sizeof row->constant_text, "%s",
+                     held_float_constants[held_pick(
+                         state, sizeof held_float_constants /
+                                    sizeof held_float_constants[0])]);
+        }
+        row->constant = strtof(row->constant_text, NULL);
+        snprintf(at, left, "k%s", row->constant_text);
+        break;
+    case HELD_REGISTER:
+        row->live = held_live[held_pick(state, sizeof held_live /
+                                                   sizeof held_live[0])];
+        snprintf(at, left, "l%u", row->live);
+        break;
+    case HELD_ADDRESS:
+        if (held_pick(state, 4) == 0) {
+            row->buffer = 'y';
+            snprintf(at, left, "bufy");
+        } else {
+            row->offset = held_offsets[held_pick(
+                state, sizeof held_offsets / sizeof held_offsets[0])];
+            snprintf(at, left, "o%u", row->offset);
+        }
+        break;
+    case HELD_THREAD:
+        row->position = 1 + (uint32_t)held_pick(state, 2);
+        snprintf(at, left, "%s", position_names[row->position]);
+        break;
+    case HELD_AXIS_COUNT:
+        break;
+    }
+}
+
+bm_status bm_corpus_write_random(const char *directory, size_t count,
+                                 uint64_t seed, const char *arch,
+                                 const char *build, char *message,
+                                 size_t message_size)
+{
+    if (directory == NULL || arch == NULL || build == NULL || count == 0 ||
+        count > BM_CORPUS_MAX_ROWS) {
+        return BM_ERR_ARG;
+    }
+    build_rows();
+    if (!ensure_directory(directory)) {
+        if (message != NULL && message_size > 0) {
+            snprintf(message, message_size, "cannot create %s: %s", directory,
+                     strerror(errno));
+        }
+        return BM_ERR_WRITE;
+    }
+
+    static bm_corpus_entry held[BM_CORPUS_MAX_ROWS];
+    static char sources[BM_CORPUS_MAX_ROWS][BM_CORPUS_SOURCE_BYTES];
+    static char known[BM_CORPUS_SOURCE_BYTES];
+    uint64_t state = seed;
+    bm_status status = BM_OK;
+    size_t made = 0;
+
+    for (size_t attempt = 0; made < count && attempt < count * 64; attempt++) {
+        bm_corpus_entry *row = &held[made];
+        memset(row, 0, sizeof *row);
+        row->type = BM_CORPUS_TYPE_F32;
+        row->op = CORPUS_OP_ADD;
+        row->live = 1;
+        row->buffer = 'x';
+        snprintf(row->constant_text, sizeof row->constant_text, "1.0f");
+        row->constant = 1.0f;
+
+        enum held_axis first = (enum held_axis)held_pick(&state, HELD_AXIS_COUNT);
+        enum held_axis second;
+        do {
+            second = (enum held_axis)held_pick(&state, HELD_AXIS_COUNT);
+        } while (second == first);
+        // The operation picks the storage type, which the literal reads.
+        if (second == HELD_OPERATION) {
+            enum held_axis swap = first;
+            first = second;
+            second = swap;
+        }
+        char value[24] = "";
+        held_apply(first, row, &state, value, sizeof value);
+        strncat(value, "+", sizeof value - strlen(value) - 1);
+        held_apply(second, row, &state, value, sizeof value);
+        snprintf(row->value, sizeof row->value, "%s", value);
+        snprintf(row->name, sizeof row->name, "held-%02zu-%s-%s", made,
+                 held_axis_names[first], held_axis_names[second]);
+        row->axis = held_axis_kinds[first];
+        row->changes = 2;
+        row->reference = reference_for(row->type);
+
+        if (bm_corpus_source(row, sources[made], sizeof sources[made]) !=
+            BM_OK) {
+            continue;
+        }
+        int seen = 0;
+        for (size_t i = 0; i < row_count && !seen; i++) {
+            bm_corpus_source(&rows[i], known, sizeof known);
+            seen = strcmp(known, sources[made]) == 0;
+        }
+        for (size_t i = 0; i < made && !seen; i++) {
+            seen = strcmp(sources[i], sources[made]) == 0;
+        }
+        if (!seen) {
+            made++;
+        }
+    }
+    if (made < count) {
+        if (message != NULL && message_size > 0) {
+            snprintf(message, message_size,
+                     "only %zu distinct held-out kernels from seed %llu", made,
+                     (unsigned long long)seed);
+        }
+        return BM_ERR_ARG;
+    }
+
+    char path[1024];
+    for (size_t i = 0; i < made && status == BM_OK; i++) {
+        char detail[512] = "";
+        status = generate_row(directory, &held[i], detail, sizeof detail);
+        if (status != BM_OK) {
+            if (message != NULL && message_size > 0) {
+                snprintf(message, message_size, "%s: %s", held[i].name,
+                         detail[0] != '\0' ? detail : bm_status_str(status));
+            }
+            break;
+        }
+        snprintf(path, sizeof path, "%s/%s.metal", directory, held[i].name);
+        status = write_file(path, sources[i], strlen(sources[i]), message,
+                            message_size);
+        if (status == BM_OK) {
+            snprintf(path, sizeof path, "%s/%s.bin", directory, held[i].name);
+            status = write_file(path, held[i].body, held[i].code.size, message,
+                                message_size);
+        }
+    }
+
+    if (status == BM_OK) {
+        snprintf(path, sizeof path, "%s/index.json", directory);
+        FILE *index = fopen(path, "wb");
+        if (index == NULL) {
+            status = BM_ERR_WRITE;
+        } else {
+            if (fprintf(index,
+                        "{\n  \"kernels\": %zu,\n  \"seed\": %llu,\n"
+                        "  \"entries\": [\n",
+                        made, (unsigned long long)seed) < 0) {
+                status = BM_ERR_WRITE;
+            }
+            for (size_t i = 0; i < made && status == BM_OK; i++) {
+                status = write_entry(index, &held[i], arch, build,
+                                     i + 1 == made);
+            }
+            if (status == BM_OK && fputs("  ]\n}\n", index) < 0) {
+                status = BM_ERR_WRITE;
+            }
+            if (fclose(index) != 0 && status == BM_OK) {
+                status = BM_ERR_WRITE;
+            }
+        }
+        if (status != BM_OK && message != NULL && message_size > 0) {
+            snprintf(message, message_size, "cannot write %s", path);
+        }
+    }
+
+    for (size_t i = 0; i < made; i++) {
+        free(held[i].body);
+        held[i].body = NULL;
+    }
+    return status;
+}

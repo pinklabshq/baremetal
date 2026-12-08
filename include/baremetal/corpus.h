@@ -207,6 +207,16 @@ bm_status bm_corpus_write(const char *directory, const char *arch,
                           const char *build, char *message,
                           size_t message_size);
 
+// Compiles count kernels that are not rows of the matrix and writes their
+// <name>.metal, <name>.bin and index.json into directory. Each sets two axes
+// of the base kernel away from it, drawn from seed, mostly to values the
+// matrix does not hold, and no two share a source with each other or with a
+// row. The same seed writes the same kernels.
+bm_status bm_corpus_write_random(const char *directory, size_t count,
+                                 uint64_t seed, const char *arch,
+                                 const char *build, char *message,
+                                 size_t message_size);
+
 // Compares the generated rows with the corpus in directory: every body, every
 // source and the index. Writes one line per difference to report, naming the
 // file and the first offset that differs, and sets differences to their count.

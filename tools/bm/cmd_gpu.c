@@ -48,12 +48,16 @@ static void corpus_usage(FILE *out)
 {
     fprintf(out,
             "usage: bm gpu corpus --out <dir>\n"
-            "       bm gpu corpus --check [--dir <dir>]\n\n"
+            "       bm gpu corpus --check [--dir <dir>]\n"
+            "       bm gpu corpus --random <n> --seed <s> --out <dir>\n\n"
             "Compiles every row of the kernel matrix at runtime and writes a\n"
             "<name>.metal and <name>.bin pair per row plus index.json. --check\n"
             "compiles the matrix again and compares every body, every source\n"
             "and the index with the ones in the directory (default\n"
-            "tests/corpus), naming each file and offset that differs.\n");
+            "tests/corpus), naming each file and offset that differs.\n"
+            "--random writes n held-out kernels instead of the matrix: each\n"
+            "sets two axes of the base kernel, drawn from seed, and none\n"
+            "shares a source with a row.\n");
 }
 
 static void run_usage(FILE *out)
@@ -102,11 +106,34 @@ static void print_report(const char *prefix, char *report)
     }
 }
 
+static int write_random(const char *out, size_t count, uint64_t seed)
+{
+    char arch[64];
+    char build[64];
+    bm_status status =
+        bm_corpus_environment(arch, sizeof arch, build, sizeof build);
+    if (status != BM_OK) {
+        return fail("gpu corpus", "cannot read the machine", status, NULL);
+    }
+    char message[512] = "";
+    status = bm_corpus_write_random(out, count, seed, arch, build, message,
+                                    sizeof message);
+    if (status != BM_OK) {
+        return fail("gpu corpus", out, status, message);
+    }
+    printf("corpus random kernels=%zu seed=%llu arch=%s build=%s\n", count,
+           (unsigned long long)seed, arch, build);
+    return EXIT_SUCCESS;
+}
+
 static int cmd_corpus(int argc, char **argv)
 {
     const char *out = NULL;
     const char *directory = "tests/corpus";
     int check = 0;
+    unsigned long random_count = 0;
+    unsigned long long seed = 0;
+    int have_seed = 0;
 
     for (int i = 0; i < argc; i++) {
         if (is_help(argv[i])) {
@@ -118,6 +145,26 @@ static int cmd_corpus(int argc, char **argv)
             directory = argv[++i];
         } else if (strcmp(argv[i], "--check") == 0) {
             check = 1;
+        } else if (strcmp(argv[i], "--random") == 0 && i + 1 < argc) {
+            char *end = NULL;
+            errno = 0;
+            random_count = strtoul(argv[++i], &end, 10);
+            if (end == argv[i] || *end != '\0' || errno != 0 ||
+                random_count == 0 || random_count > BM_CORPUS_MAX_ROWS) {
+                fprintf(stderr, "bm: gpu corpus: --random takes a count from "
+                                "1 to %d\n",
+                        BM_CORPUS_MAX_ROWS);
+                return 2;
+            }
+        } else if (strcmp(argv[i], "--seed") == 0 && i + 1 < argc) {
+            char *end = NULL;
+            errno = 0;
+            seed = strtoull(argv[++i], &end, 0);
+            if (end == argv[i] || *end != '\0' || errno != 0) {
+                fprintf(stderr, "bm: gpu corpus: --seed takes a number\n");
+                return 2;
+            }
+            have_seed = 1;
         } else {
             fprintf(stderr, "bm: gpu corpus: unknown option '%s'\n", argv[i]);
             corpus_usage(stderr);
@@ -127,6 +174,14 @@ static int cmd_corpus(int argc, char **argv)
     if (out == NULL && !check) {
         corpus_usage(stderr);
         return 2;
+    }
+    if (random_count != 0 || have_seed) {
+        if (random_count == 0 || !have_seed || out == NULL || check) {
+            fprintf(stderr, "bm: gpu corpus: --random needs --seed and --out, "
+                            "and does not take --check\n");
+            return 2;
+        }
+        return write_random(out, random_count, seed);
     }
 
     char message[512];
