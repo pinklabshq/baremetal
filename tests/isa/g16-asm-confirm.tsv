@@ -1,0 +1,10 @@
+# id	kernel	listing	field	value	predicted reference
+ffma-addend-x	saxpy-f32	asm/saxpy-addend-x.s	-	-	saxpy-addend-x
+ffma-neg0-text	saxpy-f32	asm/saxpy-negated-x.s	-	-	saxpy-negated-x
+ld-base-text	saxpy-f32	asm/saxpy-x-from-y.s	-	-	saxpy-x-from-y
+st-base-text	saxpy-f32	asm/saxpy-into-y.s	-	-	saxpy-into-y
+fmul-to-fadd	op-fmul-f32	asm/fmul-to-fadd.s	-	-	op-fadd-f32
+fadd-to-fsub	op-fadd-f32	asm/fadd-to-fsub.s	-	-	op-fsub-f32
+const-7p5-text	const-f32-1p5	asm/const-7p5.s	-	-	const-f32-1p5@7.5
+const-7p5-bits	const-f32-1p5	asm/const-7p5-bits.s	-	-	const-f32-1p5@7.5
+iadd-200-text	addr-off-1	asm/x200-add-y.s	-	-	x200-add-y

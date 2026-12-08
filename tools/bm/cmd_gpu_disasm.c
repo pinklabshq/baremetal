@@ -380,7 +380,10 @@ static void confirm_usage(FILE *out)
             "and the reference that predicts the output after the patch. The\n"
             "offset, field and value columns may each hold a comma-separated\n"
             "list of one length, one patch per entry; the field 'row' encodes\n"
-            "the instruction again through the row the value names. The\n"
+            "the instruction again through the row the value names. An\n"
+            "offset column naming a .s file, relative to the table, with '-'\n"
+            "in the field and value columns, replaces the whole body with\n"
+            "that listing assembled; it must be as long as the body. The\n"
             "runner re-encodes the field, runs the patched body over count\n"
             "threads (default %u) in its own process, and counts the elements\n"
             "of out and y that differ from the predicted reference and from\n"
@@ -541,6 +544,7 @@ struct patch {
 struct confirm_row {
     char id[64];
     char kernel[BM_CORPUS_NAME_BYTES];
+    char listing[PATH_MAX];
     size_t patch_count;
     struct patch patches[MAX_PATCHES];
     char predicted[64];
@@ -561,7 +565,14 @@ static size_t split(char *text, char **parts)
     return count;
 }
 
-static int parse_row(char *line, struct confirm_row *row)
+static int ends_with(const char *text, const char *suffix)
+{
+    size_t length = strlen(text);
+    size_t tail = strlen(suffix);
+    return length > tail && strcmp(text + length - tail, suffix) == 0;
+}
+
+static int parse_row(char *line, const char *table, struct confirm_row *row)
 {
     memset(row, 0, sizeof *row);
     char *columns[6];
@@ -573,6 +584,19 @@ static int parse_row(char *line, struct confirm_row *row)
     }
     if (count != 6 || strtok_r(NULL, "\t\n", &save) != NULL) {
         return -1;
+    }
+    if (ends_with(columns[2], ".s")) {
+        if (strcmp(columns[3], "-") != 0 || strcmp(columns[4], "-") != 0) {
+            return -1;
+        }
+        const char *slash = strrchr(table, '/');
+        int directory = slash != NULL && columns[2][0] != '/';
+        snprintf(row->listing, sizeof row->listing, "%.*s%s",
+                 directory ? (int)(slash - table + 1) : 0, table, columns[2]);
+        snprintf(row->id, sizeof row->id, "%s", columns[0]);
+        snprintf(row->kernel, sizeof row->kernel, "%s", columns[1]);
+        snprintf(row->predicted, sizeof row->predicted, "%s", columns[5]);
+        return 0;
     }
     char *offsets[MAX_PATCHES];
     char *fields[MAX_PATCHES];
@@ -702,6 +726,42 @@ static int apply_patch(const struct patch *patch, unsigned char *body,
     snprintf(note, note_size, "0x%04zx %s %llu->%llu", patch->offset,
              patch->field, (unsigned long long)old,
              (unsigned long long)value);
+    return 0;
+}
+
+// Assembles the listing at path into body, which it must fill exactly.
+static int apply_listing(const char *path, unsigned char *body, size_t size,
+                         char *note, size_t note_size, char *why,
+                         size_t why_size)
+{
+    size_t length = 0;
+    char *text = (char *)read_file(path, &length);
+    if (text == NULL) {
+        snprintf(why, why_size, "cannot read %s", path);
+        return -1;
+    }
+    unsigned char *bytes = NULL;
+    size_t assembled = 0;
+    size_t instructions = 0;
+    bm_isa_asm_error error;
+    bm_status status = bm_isa_assemble(text, length, &bytes, &assembled,
+                                       &instructions, &error);
+    free(text);
+    const char *name = strrchr(path, '/') ? strrchr(path, '/') + 1 : path;
+    if (status != BM_OK) {
+        snprintf(why, why_size, "%s:%zu: %s", name, error.line,
+                 error.message);
+        return -1;
+    }
+    if (assembled != size) {
+        snprintf(why, why_size, "%s assembles to %zu bytes, the body has %zu",
+                 name, assembled, size);
+        free(bytes);
+        return -1;
+    }
+    memcpy(body, bytes, size);
+    free(bytes);
+    snprintf(note, note_size, "asm %s", name);
     return 0;
 }
 
@@ -896,7 +956,7 @@ int cmd_gpu_confirm(int argc, char **argv)
         }
         struct confirm_row row;
         int race = 0;
-        if (parse_row(line, &row) != 0 ||
+        if (parse_row(line, table, &row) != 0 ||
             !((race = strcmp(row.predicted, "race") == 0) ||
               bm_isa_confirm_reference_known(row.predicted))) {
             fprintf(stderr, "bm: gpu confirm: %s:%u: bad row\n", table, number);
@@ -921,6 +981,10 @@ int cmd_gpu_confirm(int argc, char **argv)
                      row.kernel);
         } else {
             memcpy(patched, original, size);
+            if (row.listing[0] != '\0') {
+                apply_listing(row.listing, patched, size, notes, sizeof notes,
+                              why, sizeof why);
+            }
             for (size_t p = 0; p < row.patch_count && why[0] == '\0'; p++) {
                 char note[48];
                 if (apply_patch(&row.patches[p], patched, size, note,

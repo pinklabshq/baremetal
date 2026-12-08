@@ -353,6 +353,104 @@ static void check_same(const char *a, const char *b, const char *what)
     free(first);
 }
 
+// Every listing the assembly confirm table names assembles to a body as long
+// as its kernel's and differs from it.
+static void check_confirm_listings(void)
+{
+    size_t size = 0;
+    char *table = read_file(BM_ISA_DIR "/g16-asm-confirm.tsv", &size);
+    CHECK(table != NULL, "listings: cannot read the table");
+    size_t rows = 0;
+    char *save = NULL;
+    for (char *line = table ? strtok_r(table, "\n", &save) : NULL;
+         line != NULL; line = strtok_r(NULL, "\n", &save)) {
+        char id[64];
+        char kernel[64];
+        char name[128];
+        if (line[0] == '#' ||
+            sscanf(line, "%63s %63s %127s", id, kernel, name) != 3) {
+            continue;
+        }
+        rows++;
+        char path[1024];
+        snprintf(path, sizeof path, "%s/%s", BM_ISA_DIR, name);
+        size_t text_size = 0;
+        char *text = read_file(path, &text_size);
+        snprintf(path, sizeof path, "%s/%s.bin", BM_CORPUS_DIR, kernel);
+        size_t body_size = 0;
+        char *body = read_file(path, &body_size);
+        unsigned char *bytes = NULL;
+        size_t assembled = 0;
+        size_t count = 0;
+        bm_isa_asm_error error;
+        CHECK(text != NULL && body != NULL &&
+                  bm_isa_assemble(text, text_size, &bytes, &assembled, &count,
+                                  &error) == BM_OK &&
+                  assembled == body_size && memcmp(bytes, body, body_size) != 0,
+              "listings: %s does not assemble to an edited %s", name, kernel);
+        free(bytes);
+        free(text);
+        free(body);
+    }
+    CHECK(rows > 0, "listings: the table has no rows");
+    free(table);
+    printf("listings rows=%zu\n", rows);
+}
+
+// A confirm row whose listing assembles shorter than its kernel's body is
+// refused before anything is dispatched, so this needs no GPU.
+static void check_confirm_length(void)
+{
+    char directory[] = "/tmp/bm-asm-confirm-XXXXXX";
+    if (mkdtemp(directory) == NULL) {
+        CHECK(0, "confirm: mkdtemp failed");
+        return;
+    }
+    char listing[64];
+    char table[64];
+    char output[64];
+    snprintf(listing, sizeof listing, "%s/short.s", directory);
+    snprintf(table, sizeof table, "%s/short.tsv", directory);
+    snprintf(output, sizeof output, "%s/out.txt", directory);
+    FILE *file = fopen(listing, "w");
+    if (file != NULL) {
+        fputs("unk_03000700000000000000 unk1=0xc000000004000\n"
+              "stop\n"
+              ".pad 50\n"
+              "sr 160\n"
+              "ld.wait r0, u1, r1 unk0=0x1 unk1=0x1\n"
+              "ld.wait r2, u2, r1\n"
+              "ffma r0, u8, r2\n"
+              "st r0, u0\n",
+              file);
+        fclose(file);
+    }
+    file = fopen(table, "w");
+    if (file != NULL) {
+        fputs("short\tsaxpy-f32\tshort.s\t-\t-\tsaxpy-addend-x\n", file);
+        fclose(file);
+    }
+    char command[4096];
+    snprintf(command, sizeof command,
+             "'%s' gpu confirm '%s' --corpus '%s' >'%s' 2>&1", BM_BINARY,
+             table, BM_CORPUS_DIR, output);
+    int code = system(command);
+    size_t size = 0;
+    char *printed = read_file(output, &size);
+    CHECK(code != -1 && WIFEXITED(code) && WEXITSTATUS(code) == 1,
+          "confirm: a short listing did not exit 1");
+    CHECK(printed != NULL &&
+              strstr(printed, "error=\"short.s assembles to 118 bytes, the "
+                              "body has 122\" FAIL") != NULL,
+          "confirm: a short listing printed '%s'", printed ? printed : "");
+    printf("%s", printed ? printed : "");
+    free(printed);
+    remove(listing);
+    remove(table);
+    remove(output);
+    rmdir(directory);
+}
+
 // The parts of the syntax a compiled listing never shows.
 static void check_syntax(void)
 {
@@ -416,10 +514,13 @@ int main(int argc, char **argv)
         check_fuzz();
     } else if (strcmp(mode, "errors") == 0) {
         check_error_files();
+    } else if (strcmp(mode, "confirm") == 0) {
+        check_confirm_length();
     } else if (strcmp(mode, "syntax") == 0) {
         check_syntax();
+        check_confirm_listings();
     } else {
-        fprintf(stderr, "usage: test_asm [roundtrip|fuzz|errors|syntax]\n");
+        fprintf(stderr, "usage: test_asm [roundtrip|fuzz|errors|confirm|syntax]\n");
         return 2;
     }
     if (failures != 0) {
