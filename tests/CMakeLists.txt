@@ -130,3 +130,9 @@ target_compile_definitions(test_clocks PRIVATE
   BM_FAKE_SUDO_PATH="$<TARGET_FILE:fake_sudo>")
 add_dependencies(test_clocks fake_sudo)
 add_test(NAME clocks_sudo_refused COMMAND test_clocks sudo)
+
+bm_add_test(test_gpu_dispatch SOURCES test_gpu_dispatch.c)
+add_test(NAME gpu_dispatch_hw COMMAND test_gpu_dispatch hw)
+set_tests_properties(gpu_dispatch_hw PROPERTIES LABELS hw)
+target_compile_definitions(test_gpu_dispatch PRIVATE
+  BM_KERNEL_PATH="${CMAKE_SOURCE_DIR}/tests/kernels/dispatch.metal")
