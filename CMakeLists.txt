@@ -38,6 +38,7 @@ set(BAREMETAL_SOURCES
   src/status.c
   src/archive.c
   src/archive_compile.m
+  src/results_json.c
   src/samples.c
 )
 

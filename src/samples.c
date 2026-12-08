@@ -48,6 +48,126 @@ void bm_samples_free(bm_samples *samples)
     samples->capacity = 0;
 }
 
+void bm_result_init(bm_result *result)
+{
+    if (result != NULL) {
+        memset(result, 0, sizeof *result);
+    }
+}
+
+static char *copy_string(const char *text)
+{
+    size_t length = strlen(text) + 1;
+    char *copy = malloc(length);
+    if (copy != NULL) {
+        memcpy(copy, text, length);
+    }
+    return copy;
+}
+
+bm_status bm_result_set_name(bm_result *result, const char *name)
+{
+    if (result == NULL || name == NULL) {
+        return BM_ERR_ARG;
+    }
+    char *copy = copy_string(name);
+    if (copy == NULL) {
+        return BM_ERR_MEMORY;
+    }
+    free(result->name);
+    result->name = copy;
+    return BM_OK;
+}
+
+bm_status bm_result_add_param(bm_result *result, const char *key,
+                              const char *value)
+{
+    if (result == NULL || key == NULL || value == NULL) {
+        return BM_ERR_ARG;
+    }
+    for (size_t i = 0; i < result->param_count; i++) {
+        if (strcmp(result->params[i].key, key) == 0) {
+            return BM_ERR_ARG;
+        }
+    }
+
+    if (result->param_count == result->param_capacity) {
+        size_t capacity =
+            result->param_capacity == 0 ? 8 : result->param_capacity * 2;
+        if (capacity < result->param_capacity ||
+            capacity > SIZE_MAX / sizeof *result->params) {
+            return BM_ERR_MEMORY;
+        }
+        bm_param *params =
+            realloc(result->params, capacity * sizeof *params);
+        if (params == NULL) {
+            return BM_ERR_MEMORY;
+        }
+        result->params = params;
+        result->param_capacity = capacity;
+    }
+
+    char *key_copy = copy_string(key);
+    char *value_copy = copy_string(value);
+    if (key_copy == NULL || value_copy == NULL) {
+        free(key_copy);
+        free(value_copy);
+        return BM_ERR_MEMORY;
+    }
+    result->params[result->param_count].key = key_copy;
+    result->params[result->param_count].value = value_copy;
+    result->param_count++;
+    return BM_OK;
+}
+
+double bm_rate_from_ns(const bm_rate *rate, double ns)
+{
+    return rate->work_per_sample / (ns * 1e-9) / rate->scale;
+}
+
+bm_status bm_result_set_rate(bm_result *result, const bm_rate *rate)
+{
+    if (result == NULL || rate == NULL || rate->unit == NULL ||
+        rate->unit[0] == '\0') {
+        return BM_ERR_ARG;
+    }
+    if (!isfinite(rate->work_per_sample) || !isfinite(rate->scale)) {
+        return BM_ERR_NONFINITE;
+    }
+    if (!(rate->work_per_sample > 0.0) || !(rate->scale > 0.0)) {
+        return BM_ERR_ARG;
+    }
+    char *unit = copy_string(rate->unit);
+    if (unit == NULL) {
+        return BM_ERR_MEMORY;
+    }
+    free((char *)result->rate.unit);
+    result->rate = *rate;
+    result->rate.unit = unit;
+    return BM_OK;
+}
+
+void bm_result_free(bm_result *result)
+{
+    if (result == NULL) {
+        return;
+    }
+    free(result->name);
+    for (size_t i = 0; i < result->param_count; i++) {
+        free(result->params[i].key);
+        free(result->params[i].value);
+    }
+    free(result->params);
+    free((char *)result->rate.unit);
+    bm_samples_free(&result->samples);
+    for (size_t i = 0; i < result->attachment_count; i++) {
+        if (result->attachments[i].free != NULL) {
+            result->attachments[i].free(result->attachments[i].ctx);
+        }
+    }
+    bm_result_init(result);
+}
+
 static int compare_u64(const void *left, const void *right)
 {
     uint64_t a = *(const uint64_t *)left;

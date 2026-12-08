@@ -26,6 +26,8 @@ const char *bm_status_str(bm_status status)
         return "read failed";
     case BM_ERR_EMPTY:
         return "no samples";
+    case BM_ERR_NONFINITE:
+        return "not a finite number";
     case BM_ERR_MEMORY:
         return "out of memory";
     }

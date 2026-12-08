@@ -27,4 +27,8 @@ target_compile_definitions(test_archive PRIVATE
 # labelled.
 add_test(NAME archive_bad COMMAND test_archive sweep)
 
+bm_add_test(test_results_json SOURCES test_results_json.c)
+# The decimal-comma check needs de_DE.UTF-8, which a minimal system may lack.
+add_test(NAME test_results_json_locale COMMAND test_results_json --locale)
+set_tests_properties(test_results_json_locale PROPERTIES SKIP_RETURN_CODE 77)
 bm_add_test(test_summary SOURCES test_summary.c)

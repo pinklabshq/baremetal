@@ -1,0 +1,188 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "baremetal results document",
+  "description": "One benchmark run set: the machine it ran on and every result with the raw nanoseconds its samples were taken with.",
+  "type": "object",
+  "required": ["schema_version", "machine", "results"],
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": {
+      "description": "Version of this document format. A reader that sees a version it does not know stops.",
+      "const": 1
+    },
+    "machine": {
+      "description": "The machine the results were taken on, as the info command prints it.",
+      "$ref": "#/$defs/machine"
+    },
+    "results": {
+      "description": "One entry per benchmark, in the order they ran.",
+      "type": "array",
+      "items": { "$ref": "#/$defs/result" }
+    }
+  },
+  "$defs": {
+    "machine": {
+      "type": "object",
+      "required": [
+        "chip",
+        "model",
+        "gpu_gen",
+        "gpu_variant",
+        "gpu_cores",
+        "p_cores",
+        "e_cores",
+        "cache_line_bytes",
+        "page_bytes",
+        "memory_bytes",
+        "gpu_working_set_bytes",
+        "cache",
+        "os"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "chip": { "type": "string" },
+        "model": { "type": "string" },
+        "gpu_gen": { "type": "integer", "minimum": 0 },
+        "gpu_variant": { "type": "string" },
+        "gpu_cores": { "type": "integer", "minimum": 0 },
+        "p_cores": { "type": "integer", "minimum": 0 },
+        "e_cores": { "type": "integer", "minimum": 0 },
+        "cache_line_bytes": { "type": "integer", "minimum": 0 },
+        "page_bytes": { "type": "integer", "minimum": 0 },
+        "memory_bytes": { "type": "integer", "minimum": 0 },
+        "gpu_working_set_bytes": { "type": "integer", "minimum": 0 },
+        "cache": {
+          "type": "object",
+          "required": ["p", "e"],
+          "additionalProperties": false,
+          "properties": {
+            "p": { "$ref": "#/$defs/cache_sizes" },
+            "e": { "$ref": "#/$defs/cache_sizes" }
+          }
+        },
+        "os": {
+          "type": "object",
+          "required": ["product_version", "build"],
+          "additionalProperties": false,
+          "properties": {
+            "product_version": { "type": "string" },
+            "build": { "type": "string" }
+          }
+        }
+      }
+    },
+    "cache_sizes": {
+      "type": "object",
+      "required": ["l1i_bytes", "l1d_bytes", "l2_bytes"],
+      "additionalProperties": false,
+      "properties": {
+        "l1i_bytes": { "type": "integer", "minimum": 0 },
+        "l1d_bytes": { "type": "integer", "minimum": 0 },
+        "l2_bytes": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "result": {
+      "type": "object",
+      "required": ["name", "parameters", "unit", "summary", "samples_ns"],
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "description": "What ran.",
+          "type": "string"
+        },
+        "parameters": {
+          "description": "The inputs the run was given, as key and value pairs. Values are strings so a reader parses them as the types the benchmark documents.",
+          "type": "array",
+          "items": { "$ref": "#/$defs/parameter" }
+        },
+        "unit": {
+          "description": "Unit of samples_ns and of every field in summary. Version 1 records time only, always in nanoseconds.",
+          "const": "ns"
+        },
+        "summary": { "$ref": "#/$defs/summary" },
+        "rate": {
+          "description": "Optional. A rate derived from the summary for a benchmark that reports one, such as GB/s, or null when it reports none. Null is the default.",
+          "oneOf": [{ "$ref": "#/$defs/rate" }, { "type": "null" }]
+        },
+        "samples_ns": {
+          "description": "Every sample the run took, in the order it was taken. A summary a reader computes from these must match the recorded one.",
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 18446744073709551615
+          }
+        },
+        "clocks": {
+          "description": "Optional. The clock and power state taken around the run, as the code that recorded it writes it, or null when the result carries none. Null is the default.",
+          "type": ["object", "null"]
+        },
+        "timer": {
+          "description": "Optional. The timer self-test measured alongside the run, as the code that measured it writes it, or null when the result carries none. Null is the default.",
+          "type": ["object", "null"]
+        },
+        "details": {
+          "description": "Optional. Structured fields the benchmark records beside its samples, such as core counts, hardware features or peak figures, as the benchmark writes them, or null when the result carries none. Null is the default.",
+          "type": ["object", "null"]
+        }
+      }
+    },
+    "rate": {
+      "description": "Each sample did work_per_sample units of work, and scale turns work per second into unit. Each statistic is work_per_sample / (ns * 1e-9) / scale, evaluated in that order in double precision, where ns is the summary statistic of the opposite rank: median from median, p5 from p95, p95 from p5, min from max and max from min, because a longer time is a lower rate. samples_ns and summary stay in nanoseconds.",
+      "type": "object",
+      "required": ["unit", "work_per_sample", "scale", "median", "p5", "p95", "min", "max"],
+      "additionalProperties": false,
+      "properties": {
+        "unit": { "type": "string", "minLength": 1 },
+        "work_per_sample": { "type": "number", "exclusiveMinimum": 0 },
+        "scale": { "type": "number", "exclusiveMinimum": 0 },
+        "median": { "type": "number", "minimum": 0 },
+        "p5": { "type": "number", "minimum": 0 },
+        "p95": { "type": "number", "minimum": 0 },
+        "min": { "type": "number", "minimum": 0 },
+        "max": { "type": "number", "minimum": 0 }
+      }
+    },
+    "parameter": {
+      "type": "object",
+      "required": ["key", "value"],
+      "additionalProperties": false,
+      "properties": {
+        "key": { "type": "string" },
+        "value": { "type": "string" }
+      }
+    },
+    "summary": {
+      "type": "object",
+      "required": ["n", "min", "p5", "median", "p95", "max", "mad"],
+      "additionalProperties": false,
+      "properties": {
+        "n": {
+          "description": "Number of samples, equal to the length of samples_ns.",
+          "type": "integer",
+          "minimum": 1
+        },
+        "min": { "type": "integer", "minimum": 0, "maximum": 18446744073709551615 },
+        "p5": {
+          "description": "Fifth percentile, interpolated linearly between the closest ranks.",
+          "type": "number"
+        },
+        "median": {
+          "description": "Fiftieth percentile, interpolated the same way, so an even count gives the mean of the two middle samples.",
+          "type": "number"
+        },
+        "p95": {
+          "description": "Ninety-fifth percentile, interpolated linearly between the closest ranks.",
+          "type": "number"
+        },
+        "max": { "type": "integer", "minimum": 0, "maximum": 18446744073709551615 },
+        "mad": {
+          "description": "Median of the absolute deviations from the median, unscaled.",
+          "type": "number",
+          "minimum": 0
+        }
+      }
+    }
+  }
+}
