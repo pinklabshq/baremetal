@@ -194,3 +194,14 @@ add_test(NAME gpu_chase_hw COMMAND test_gpu_chase hw)
 set_tests_properties(gpu_chase_hw PROPERTIES LABELS hw)
 target_compile_definitions(test_gpu_chase PRIVATE
   BM_KERNEL_PATH="${CMAKE_SOURCE_DIR}/tests/kernels/chase.metal")
+
+# Assembling, listing and splicing edit a committed archive, so they need no
+# hardware; saxpy_hw runs the hand-written kernel on the GPU.
+bm_add_test(test_saxpy SOURCES test_saxpy.c)
+target_include_directories(test_saxpy PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_compile_definitions(test_saxpy PRIVATE
+  BM_BINARY="$<TARGET_FILE:bm>"
+  BM_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+add_dependencies(test_saxpy bm)
+add_test(NAME saxpy_hw COMMAND test_saxpy hw)
+set_tests_properties(saxpy_hw PROPERTIES LABELS hw)
