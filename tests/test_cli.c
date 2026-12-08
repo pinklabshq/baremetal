@@ -294,9 +294,31 @@ static void check_exit_codes(void)
     CHECK(strstr(output, "bm: info: unknown option '--bogus'") != NULL);
     unlink(path);
 
-    snprintf(command, sizeof command, "\"%s\" info --json-out x >/dev/null 2>&1",
-             BM_BINARY);
+    make_temp(path, sizeof path, "json-out-stdout");
+    make_temp(path_err, sizeof path_err, "json-out-stderr");
+    snprintf(command, sizeof command,
+             "\"%s\" info --json-out >'%s' 2>'%s'", BM_BINARY, path, path_err);
     CHECK(run_command(command, NULL, 0) == 2);
+    CHECK(read_file(path, output, sizeof output) == 0);
+    read_file(path_err, errors, sizeof errors);
+    CHECK(strstr(errors, "usage: bm info") != NULL);
+    unlink(path);
+    unlink(path_err);
+
+    char first[64];
+    char second[64];
+    snprintf(first, sizeof first, "/tmp/bm-cli-first-%d.json", (int)getpid());
+    snprintf(second, sizeof second, "/tmp/bm-cli-second-%d.json", (int)getpid());
+    make_temp(path_err, sizeof path_err, "json-out-twice-stderr");
+    snprintf(command, sizeof command,
+             "\"%s\" info --json-out '%s' --json-out '%s' >/dev/null 2>'%s'",
+             BM_BINARY, first, second, path_err);
+    CHECK(run_command(command, NULL, 0) == 2);
+    read_file(path_err, errors, sizeof errors);
+    CHECK(strstr(errors, "--json-out given more than once") != NULL);
+    CHECK(access(first, F_OK) != 0);
+    CHECK(access(second, F_OK) != 0);
+    unlink(path_err);
 }
 
 // A path or a name that is not UTF-8 makes no string at all, and handing one

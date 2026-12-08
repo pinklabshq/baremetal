@@ -42,19 +42,41 @@ static int is_help(const char *arg)
 
 static void info_usage(FILE *out)
 {
-    fprintf(out, "usage: bm info [-h | --help]\n\n%s\n", info_summary);
+    fprintf(out,
+            "usage: bm info [-h | --help] [--json-out <file>]\n\n%s\n\n"
+            "  --json-out <file>  also write a results document to <file>,\n"
+            "                     holding the same machine information and an\n"
+            "                     empty results array; standard output does not\n"
+            "                     change\n",
+            info_summary);
 }
 
 static int cmd_info(int argc, char **argv)
 {
-    if (argc > 0) {
-        if (!is_help(argv[0])) {
-            fprintf(stderr, "bm: info: unknown option '%s'\n", argv[0]);
-            info_usage(stderr);
-            return 2;
+    const char *json_path = NULL;
+
+    for (int i = 0; i < argc; i++) {
+        if (is_help(argv[i])) {
+            info_usage(stdout);
+            return EXIT_SUCCESS;
         }
-        info_usage(stdout);
-        return EXIT_SUCCESS;
+        if (strcmp(argv[i], "--json-out") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "bm: info: --json-out needs a file\n");
+                info_usage(stderr);
+                return 2;
+            }
+            if (json_path != NULL) {
+                fprintf(stderr, "bm: info: --json-out given more than once\n");
+                info_usage(stderr);
+                return 2;
+            }
+            json_path = argv[++i];
+            continue;
+        }
+        fprintf(stderr, "bm: info: unknown option '%s'\n", argv[i]);
+        info_usage(stderr);
+        return 2;
     }
 
     bm_device_info info;
@@ -81,6 +103,22 @@ static int cmd_info(int argc, char **argv)
         int error = errno;
         fprintf(stderr, "bm: write error: %s\n", strerror(error));
         return EXIT_FAILURE;
+    }
+
+    if (json_path != NULL) {
+        bm_status written = bm_results_write_json_file(json_path, &info, NULL,
+                                                       0);
+        if (written == BM_ERR_WRITE) {
+            int error = errno;
+            fprintf(stderr, "bm: info: cannot write '%s': %s\n", json_path,
+                    strerror(error));
+            return EXIT_FAILURE;
+        }
+        if (written != BM_OK) {
+            fprintf(stderr, "bm: info: cannot write '%s': %s\n", json_path,
+                    bm_status_str(written));
+            return EXIT_FAILURE;
+        }
     }
 
     return EXIT_SUCCESS;
