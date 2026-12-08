@@ -121,3 +121,12 @@ target_compile_definitions(test_clocks PRIVATE BM_BINARY="$<TARGET_FILE:bm>")
 add_dependencies(test_clocks bm)
 add_test(NAME clocks_timer_document COMMAND test_clocks timer)
 set_tests_properties(clocks_timer_document PROPERTIES LABELS hw)
+
+# A sudo refusal, with a stand-in for sudo loaded into bm, since this machine's
+# sudo rules may let powermetrics run. bm exits before it reads any counter.
+add_library(fake_sudo SHARED fake_sudo.c)
+target_compile_options(fake_sudo PRIVATE ${BAREMETAL_WARNINGS})
+target_compile_definitions(test_clocks PRIVATE
+  BM_FAKE_SUDO_PATH="$<TARGET_FILE:fake_sudo>")
+add_dependencies(test_clocks fake_sudo)
+add_test(NAME clocks_sudo_refused COMMAND test_clocks sudo)

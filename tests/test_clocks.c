@@ -94,6 +94,76 @@ static void check_parse_rejects(void)
     }
 }
 
+// Starts argv with its output and errors on pipes, the way bm_power_start
+// starts sudo, so bm_power_finish can be checked against a child whose ending
+// is known.
+static int start_fake(char *const argv[], bm_power_run *run)
+{
+    int out_pipe[2];
+    int err_pipe[2];
+    if (pipe(out_pipe) != 0 || pipe(err_pipe) != 0) {
+        return 0;
+    }
+    posix_spawn_file_actions_t actions;
+    posix_spawn_file_actions_init(&actions);
+    posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null",
+                                     O_RDONLY, 0);
+    posix_spawn_file_actions_adddup2(&actions, out_pipe[1], STDOUT_FILENO);
+    posix_spawn_file_actions_adddup2(&actions, err_pipe[1], STDERR_FILENO);
+    posix_spawn_file_actions_addclose(&actions, out_pipe[0]);
+    posix_spawn_file_actions_addclose(&actions, err_pipe[0]);
+    pid_t pid;
+    int failed = posix_spawn(&pid, argv[0], &actions, NULL, argv, environ);
+    posix_spawn_file_actions_destroy(&actions);
+    close(out_pipe[1]);
+    close(err_pipe[1]);
+    if (failed != 0) {
+        close(out_pipe[0]);
+        close(err_pipe[0]);
+        return 0;
+    }
+    run->pid = pid;
+    run->out_fd = out_pipe[0];
+    run->err_fd = err_pipe[0];
+    return 1;
+}
+
+// sudo -n refuses by writing a line that starts with "sudo:" and exiting 1,
+// which is what bm clocks turns into exit code 3. Where a sudo rule lets this
+// user run powermetrics without a password, the real refusal never happens,
+// so a shell stands in for sudo here.
+static void check_finish(void)
+{
+    bm_power_run run;
+    bm_cpu_power power;
+    char message[256];
+
+    char *refused[] = {"/bin/sh", "-c",
+                       "echo 'sudo: a password is required' >&2; exit 1",
+                       NULL};
+    CHECK(start_fake(refused, &run));
+    CHECK(bm_power_finish(&run, &power, message, sizeof message) ==
+          BM_ERR_PRIVILEGE);
+    CHECK(strcmp(message, "sudo: a password is required") == 0);
+
+    char *broken[] = {"/bin/sh", "-c",
+                      "echo 'powermetrics: unable to sample' >&2; exit 2",
+                      NULL};
+    CHECK(start_fake(broken, &run));
+    CHECK(bm_power_finish(&run, &power, message, sizeof message) ==
+          BM_ERR_READ);
+    CHECK(strcmp(message, "powermetrics: unable to sample") == 0);
+
+    char *sampled[] = {"/bin/cat", BM_FIXTURE_PATH, NULL};
+    CHECK(start_fake(sampled, &run));
+    CHECK(bm_power_finish(&run, &power, message, sizeof message) == BM_OK);
+    CHECK(power.cpu_energy_mj == 1239);
+    CHECK(run.pid == -1);
+
+    CHECK(bm_power_finish(&run, &power, NULL, 0) == BM_ERR_ARG);
+    CHECK(bm_power_start(0, &run, message, sizeof message) == BM_ERR_ARG);
+}
+
 static void check_mean(void)
 {
     // Half the time off, a quarter each at 400 and 1200 MHz: 400 MHz over the
@@ -398,6 +468,81 @@ static void run_bm(char *const argv[], char *const extra[], double limit_s,
     }
 }
 
+// Whether the sudo arguments the stand-in logged hold -n among sudo's own
+// options, before the command it runs.
+static int logged_never_prompt(const char *path)
+{
+    static char logged[4096];
+    if (read_file(path, logged, sizeof logged) == 0) {
+        return 0;
+    }
+    char *line = strtok(logged, "\n");
+    if (line == NULL || strcmp(line, "/usr/bin/sudo") != 0) {
+        return 0;
+    }
+    while ((line = strtok(NULL, "\n")) != NULL && line[0] == '-') {
+        if (strcmp(line, "-n") == 0) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+// A refusal arrives before the interval, not after it: with an 8 s interval
+// bm exits 3 within 5 s, naming sudo, having asked sudo never to prompt, and
+// it gives up the same way on a sudo that neither refuses nor runs
+// powermetrics. A stand-in replaces sudo, because a rule on this machine may
+// let powermetrics run without a password. The stderr checks look for text
+// bm's own "--sudo-power:" prefix does not hold.
+static void check_sudo_refused(void)
+{
+    char log_path[] = "/tmp/bm-test-sudo-XXXXXX";
+    int fd = mkstemp(log_path);
+    CHECK(fd >= 0);
+    if (fd < 0) {
+        return;
+    }
+    close(fd);
+
+    char insert[1024];
+    char log_env[1024];
+    snprintf(insert, sizeof insert, "DYLD_INSERT_LIBRARIES=%s",
+             BM_FAKE_SUDO_PATH);
+    snprintf(log_env, sizeof log_env, "BM_FAKE_SUDO_LOG=%s", log_path);
+    char *argv[] = {"bm", "clocks", "--sudo-power", "--interval-ms", "8000",
+                    NULL};
+
+    struct bm_run run;
+    char *refuse[] = {insert, log_env, "BM_FAKE_SUDO=refuse", NULL};
+    run_bm(argv, refuse, 30, &run);
+    printf("refused: code=%d seconds=%.3f stderr=%s", run.code, run.seconds,
+           run.err);
+    CHECK(run.code == 3);
+    CHECK(strstr(run.err, "sudo -n") != NULL);
+    CHECK(strstr(run.err, "a password is required") != NULL);
+    CHECK(run.seconds < 5.0);
+    CHECK(logged_never_prompt(log_path));
+
+    char *hang[] = {insert, log_env, "BM_FAKE_SUDO=hang", NULL};
+    run_bm(argv, hang, 30, &run);
+    printf("hung: code=%d seconds=%.3f stderr=%s", run.code, run.seconds,
+           run.err);
+    CHECK(run.code == 3);
+    CHECK(strstr(run.err, "sudo neither ran") != NULL);
+    CHECK(run.seconds < 5.0);
+    CHECK(logged_never_prompt(log_path));
+
+    char *fail[] = {insert, log_env, "BM_FAKE_SUDO=fail", NULL};
+    run_bm(argv, fail, 30, &run);
+    printf("cannot start: code=%d seconds=%.3f stderr=%s", run.code,
+           run.seconds, run.err);
+    CHECK(run.code == 3);
+    CHECK(strstr(run.err, "cannot start sudo") != NULL);
+    CHECK(strstr(run.err, "machine layout") == NULL);
+    CHECK(run.seconds < 5.0);
+    unlink(log_path);
+}
+
 // bm timer builds its results outside the run loop, so it attaches its own
 // snapshot; each result it writes carries a clocks object, not null.
 static void check_timer_document(void)
@@ -431,11 +576,14 @@ int main(int argc, char **argv)
 {
     if (argc > 1 && strcmp(argv[1], "hw") == 0) {
         check_snapshot();
+    } else if (argc > 1 && strcmp(argv[1], "sudo") == 0) {
+        check_sudo_refused();
     } else if (argc > 1 && strcmp(argv[1], "timer") == 0) {
         check_timer_document();
     } else {
         check_parse();
         check_parse_rejects();
+        check_finish();
         check_mean();
         check_energy();
         check_freq_table();
