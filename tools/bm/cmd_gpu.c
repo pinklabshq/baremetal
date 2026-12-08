@@ -32,6 +32,9 @@ extern const char cmd_gpu_dispatch_summary[];
 extern int cmd_gpu_asm(int argc, char **argv);
 extern const char cmd_gpu_asm_summary[];
 
+extern int cmd_gpu_cache(int argc, char **argv);
+extern const char cmd_gpu_cache_summary[];
+
 struct gpu_command {
     const char *name;
     const char *summary;
@@ -52,6 +55,7 @@ static const struct gpu_command gpu_commands[] = {
     {"diff", cmd_gpu_diff_summary, cmd_gpu_diff},
     {"confirm", cmd_gpu_confirm_summary, cmd_gpu_confirm},
     {"asm", cmd_gpu_asm_summary, cmd_gpu_asm},
+    {"cache", cmd_gpu_cache_summary, cmd_gpu_cache},
 };
 
 #define GPU_COMMAND_COUNT (sizeof gpu_commands / sizeof gpu_commands[0])

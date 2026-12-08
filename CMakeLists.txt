@@ -73,6 +73,7 @@ set(BM_SOURCES
   tools/bm/cmd_mem.c
   tools/bm/cmd_gpu_disasm.c
   tools/bm/cmd_gpu_asm.c
+  tools/bm/cmd_gpu_cache.c
 )
 
 add_library(baremetal SHARED ${BAREMETAL_SOURCES})
