@@ -1,0 +1,252 @@
+// SPDX-License-Identifier: Apache-2.0
+#include <math.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+#include <baremetal/baremetal.h>
+
+static int failures;
+
+#define CHECK(cond)                                                            \
+    do {                                                                       \
+        if (!(cond)) {                                                         \
+            fprintf(stderr, "%s:%d: check failed: %s\n", __FILE__, __LINE__,   \
+                    #cond);                                                    \
+            failures++;                                                        \
+        }                                                                      \
+    } while (0)
+
+static size_t read_file(const char *path, char *buffer, size_t size)
+{
+    FILE *file = fopen(path, "rb");
+    if (file == NULL) {
+        return 0;
+    }
+    size_t length = fread(buffer, 1, size - 1, file);
+    fclose(file);
+    buffer[length] = '\0';
+    return length;
+}
+
+static void check_mean(void)
+{
+    // Half the time off, a quarter each at 400 and 1200 MHz: 400 MHz over the
+    // interval.
+    bm_clock_state states[3] = {{"OFF", 500}, {"P1", 250}, {"P2", 250}};
+    double mhz[3] = {0, 400, 1200};
+    double mean = -1;
+    CHECK(bm_clocks_mean_mhz(states, mhz, 3, &mean) == BM_OK);
+    CHECK(mean == 400.0);
+
+    bm_clock_state idle[2] = {{"OFF", 0}, {"P1", 0}};
+    mean = -1;
+    CHECK(bm_clocks_mean_mhz(idle, mhz, 2, &mean) == BM_ERR_EMPTY);
+    CHECK(mean == -1);
+    CHECK(bm_clocks_mean_mhz(NULL, mhz, 2, &mean) == BM_ERR_ARG);
+}
+
+// The same 3 J over 2 s, counted in each scale an IOReport energy channel can
+// carry, is 3e9 nJ and 1.5 W.
+static void check_energy(void)
+{
+    static const struct {
+        const char *label;
+        int64_t count;
+    } readings[] = {
+        {"nJ", 3000000000}, {"uJ", 3000000}, {"µJ", 3000000},
+        {"mJ", 3000},       {"J", 3},
+    };
+    for (size_t i = 0; i < sizeof readings / sizeof readings[0]; i++) {
+        uint64_t nj = 0;
+        double w = 0;
+        CHECK(bm_clocks_energy(readings[i].label, readings[i].count, 2000000000u,
+                               &nj, &w) == BM_OK);
+        CHECK(nj == 3000000000u);
+        CHECK(w == 1.5);
+    }
+
+    uint64_t nj = 7;
+    double w = 7;
+    CHECK(bm_clocks_energy("W", 3, 1000, &nj, &w) == BM_ERR_FORMAT);
+    CHECK(bm_clocks_energy("nJ", -1, 1000, &nj, &w) == BM_ERR_FORMAT);
+    CHECK(bm_clocks_energy("nJ", 1, 0, &nj, &w) == BM_ERR_FORMAT);
+    CHECK(nj == 7 && w == 7);
+    CHECK(bm_clocks_energy(NULL, 1, 1000, &nj, &w) == BM_ERR_ARG);
+}
+
+static void put_u32(unsigned char *at, uint32_t value)
+{
+    for (int i = 0; i < 4; i++) {
+        at[i] = (unsigned char)(value >> (8 * i));
+    }
+}
+
+// Two tables of three (Hz, mV) entries, laid out as the sgx node lays out its
+// own, the second with other voltages and a frequency that must not be read.
+static void check_freq_table(void)
+{
+    static const uint32_t entries[6][2] = {
+        {0, 125},          {338000000, 615}, {1578000000, 1030},
+        {0, 125},          {999000000, 605}, {999000000, 1030},
+    };
+    unsigned char bytes[48];
+    for (int i = 0; i < 6; i++) {
+        put_u32(bytes + 8 * i, entries[i][0]);
+        put_u32(bytes + 8 * i + 4, entries[i][1]);
+    }
+
+    double mhz[BM_CLOCKS_MAX_STATES] = {-1, -1, -1, -1};
+    CHECK(bm_clocks_decode_freq_table(bytes, sizeof bytes, 3, mhz) == BM_OK);
+    CHECK(mhz[0] == 0.0);
+    CHECK(mhz[1] == 338.0);
+    CHECK(mhz[2] == 1578.0);
+    CHECK(mhz[3] == -1);
+
+    CHECK(bm_clocks_decode_freq_table(bytes, 23, 3, mhz) == BM_ERR_FORMAT);
+    CHECK(bm_clocks_decode_freq_table(bytes, sizeof bytes, 0, mhz) ==
+          BM_ERR_FORMAT);
+    CHECK(bm_clocks_decode_freq_table(bytes, 8 * (BM_CLOCKS_MAX_STATES + 1),
+                                      BM_CLOCKS_MAX_STATES + 1,
+                                      mhz) == BM_ERR_FORMAT);
+    CHECK(bm_clocks_decode_freq_table(NULL, 8, 1, mhz) == BM_ERR_ARG);
+}
+
+static int parses_as_json(const char *path)
+{
+    char command[512];
+    snprintf(command, sizeof command,
+             "python3 -m json.tool <'%s' >/dev/null 2>&1", path);
+    return system(command) == 0;
+}
+
+// A part that was not read is written as null, never as 0, and CPU energy
+// names the flag that would fill it.
+static void check_writer(void)
+{
+    bm_clock_snapshot snapshot;
+    memset(&snapshot, 0, sizeof snapshot);
+    snapshot.interval_ns = 1000;
+    snapshot.has_gpu_residency = 1;
+    snapshot.gpu_state_count = 2;
+    snprintf(snapshot.gpu_states[0].name, BM_CLOCKS_NAME_BYTES, "OFF");
+    snapshot.gpu_states[0].residency_ns = 400;
+    snprintf(snapshot.gpu_states[1].name, BM_CLOCKS_NAME_BYTES, "P1");
+    snapshot.gpu_states[1].residency_ns = 600;
+    snprintf(snapshot.cpu_energy_reason, sizeof snapshot.cpu_energy_reason,
+             "%s", BM_CLOCKS_CPU_ENERGY_REASON);
+
+    char path[] = "/tmp/bm-test-clocks-XXXXXX";
+    int fd = mkstemp(path);
+    CHECK(fd >= 0);
+    if (fd < 0) {
+        return;
+    }
+    FILE *out = fdopen(fd, "w");
+    CHECK(bm_clocks_write_json(out, &snapshot, 2, 0) == BM_OK);
+    fputs("\n", out);
+    fclose(out);
+
+    static char written[8192];
+    CHECK(read_file(path, written, sizeof written) > 0);
+    CHECK(parses_as_json(path));
+    CHECK(strstr(written, "  \"interval_ns\": 1000,\n") != NULL);
+    CHECK(strstr(written, "{\"state\": \"OFF\", \"ns\": 400},\n") != NULL);
+    CHECK(strstr(written, "{\"state\": \"P1\", \"ns\": 600}\n") != NULL);
+    CHECK(strstr(written, "\"freq_table\": null,\n") != NULL);
+    CHECK(strstr(written, "\"gpu_mhz_mean\": null,\n") != NULL);
+    CHECK(strstr(written, "\"gpu_energy_nj\": null,\n") != NULL);
+    CHECK(strstr(written, "\"gpu_w\": null,\n") != NULL);
+    CHECK(strstr(written, "\"cpu_residency_ns\": null,\n") != NULL);
+    CHECK(strstr(written, "\"cpu_energy_nj\": null,\n") != NULL);
+    CHECK(strstr(written, "\"cpu_energy_reason\": \"needs --sudo-power\"\n}") !=
+          NULL);
+
+    CHECK(bm_clocks_write_json(NULL, &snapshot, 2, 0) == BM_ERR_ARG);
+    CHECK(bm_clocks_write_json(stdout, NULL, 2, 0) == BM_ERR_ARG);
+    unlink(path);
+}
+
+static uint64_t residency_sum(const bm_clock_state *states, size_t count)
+{
+    uint64_t sum = 0;
+    for (size_t i = 0; i < count; i++) {
+        sum += states[i].residency_ns;
+    }
+    return sum;
+}
+
+// A 200 ms snapshot on this machine. The GPU's states cover every nanosecond
+// of the interval, and the interval is on the same clock as bm_cpu_now_ns:
+// it lies between the time from begin's return to end's call and the time
+// around both calls.
+static void check_snapshot(void)
+{
+    bm_clocks_mark mark;
+    uint64_t outer_start = bm_cpu_now_ns();
+    CHECK(bm_clocks_begin(&mark) == BM_OK);
+    uint64_t inner_start = bm_cpu_now_ns();
+    usleep(200000);
+    uint64_t inner_end = bm_cpu_now_ns();
+    bm_clock_snapshot snapshot;
+    CHECK(bm_clocks_end(&mark, &snapshot) == BM_OK);
+    uint64_t outer_end = bm_cpu_now_ns();
+
+    uint64_t inner = inner_end - inner_start;
+    uint64_t outer = outer_end - outer_start;
+    double interval = (double)snapshot.interval_ns;
+    CHECK(snapshot.interval_ns >= inner && snapshot.interval_ns <= outer);
+    CHECK(fabs(interval - (double)inner) <= 0.01 * (double)inner);
+
+    CHECK(snapshot.has_gpu_residency);
+    uint64_t gpu = residency_sum(snapshot.gpu_states, snapshot.gpu_state_count);
+    CHECK(fabs((double)gpu - interval) <= 0.02 * interval);
+
+    // An M4 Pro's GPU draws about 20 W flat out, so 100 W is past any real
+    // reading and well short of one read in the wrong scale.
+    CHECK(snapshot.has_gpu_energy);
+    CHECK(snapshot.gpu_w >= 0 && snapshot.gpu_w <= 100);
+
+    // State 0 is OFF at 0 Hz, and every other state runs.
+    if (snapshot.has_freq_table) {
+        CHECK(snapshot.freq_table_mhz[0] == 0);
+        for (size_t i = 1; i < snapshot.gpu_state_count; i++) {
+            CHECK(snapshot.freq_table_mhz[i] > 0);
+        }
+    }
+    CHECK(!snapshot.has_cpu_energy);
+    CHECK(strcmp(snapshot.cpu_energy_reason, BM_CLOCKS_CPU_ENERGY_REASON) == 0);
+
+    printf("interval_ns=%llu inner_ns=%llu outer_ns=%llu gpu_residency_ns=%llu "
+           "gpu_energy_nj=%llu freq_table=%s\n",
+           (unsigned long long)snapshot.interval_ns, (unsigned long long)inner,
+           (unsigned long long)outer, (unsigned long long)gpu,
+           (unsigned long long)snapshot.gpu_energy_nj,
+           snapshot.has_freq_table ? "present" : "null");
+    for (size_t i = 0; i < snapshot.cpu_cluster_count; i++) {
+        const bm_cpu_cluster *cluster = &snapshot.cpu_clusters[i];
+        printf("cluster %s residency_ns=%llu\n", cluster->name,
+               (unsigned long long)residency_sum(cluster->states,
+                                                 cluster->state_count));
+    }
+}
+
+int main(int argc, char **argv)
+{
+    if (argc > 1 && strcmp(argv[1], "hw") == 0) {
+        check_snapshot();
+    } else {
+        check_mean();
+        check_energy();
+        check_freq_table();
+        check_writer();
+    }
+
+    if (failures != 0) {
+        fprintf(stderr, "%d check(s) failed\n", failures);
+        return EXIT_FAILURE;
+    }
+    return EXIT_SUCCESS;
+}

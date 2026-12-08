@@ -115,8 +115,8 @@
           }
         },
         "clocks": {
-          "description": "Optional. The clock and power state taken around the run, as the code that recorded it writes it, or null when the result carries none. Null is the default.",
-          "type": ["object", "null"]
+          "description": "Optional. The GPU and CPU clock and power state over the run, read from IOReport before the warmup and after the last sample, or null when the result carries none, as on a machine without those counters. Null is the default.",
+          "oneOf": [{ "$ref": "#/$defs/clocks" }, { "type": "null" }]
         },
         "timer": {
           "description": "Optional. The timer self-test measured alongside the run: what each CPU clock resolves and what one read of it costs, and the finest GPU duration the machine reports. Null when the result carries none, which is the default.",
@@ -142,6 +142,112 @@
         "p95": { "type": "number", "minimum": 0 },
         "min": { "type": "number", "minimum": 0 },
         "max": { "type": "number", "minimum": 0 }
+      }
+    },
+    "clocks": {
+      "description": "The GPU and CPU clock and power state over an interval. A part whose counters this machine lacks is null, never 0, so a missing reading is not mistaken for an idle one.",
+      "type": "object",
+      "required": [
+        "interval_ns",
+        "gpu_residency_ns",
+        "freq_table",
+        "gpu_mhz_mean",
+        "gpu_energy_nj",
+        "gpu_w",
+        "cpu_residency_ns",
+        "cpu_mhz",
+        "cpu_energy_nj",
+        "cpu_energy_reason"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "interval_ns": {
+          "description": "Nanoseconds of the mach clock between the two GPU readings, each taken at the midpoint of its IOReport call.",
+          "type": "integer",
+          "minimum": 0
+        },
+        "gpu_residency_ns": {
+          "description": "Time the GPU spent in each P-state over the interval, in the order IOReport lists the states (OFF, then P1 upwards), or null when the channel is missing. The times sum to interval_ns.",
+          "oneOf": [
+            { "type": "array", "items": { "$ref": "#/$defs/state_residency" } },
+            { "type": "null" }
+          ]
+        },
+        "freq_table": {
+          "description": "GPU frequency in MHz of each state in gpu_residency_ns, at the same index, from the first table of the IODeviceTree sgx node's perf-states property, or null when that property is missing or does not have one entry per state.",
+          "oneOf": [
+            { "type": "array", "items": { "type": "number", "minimum": 0 } },
+            { "type": "null" }
+          ]
+        },
+        "gpu_mhz_mean": {
+          "description": "Mean of freq_table weighted by gpu_residency_ns, with OFF at 0 MHz: the GPU's mean clock over the interval. Null when either is null.",
+          "oneOf": [{ "type": "number", "minimum": 0 }, { "type": "null" }]
+        },
+        "gpu_energy_nj": {
+          "description": "Energy the GPU used over the interval in nJ, from the Energy Model group's GPU Energy channel, or null when the channel is missing.",
+          "oneOf": [{ "type": "integer", "minimum": 0 }, { "type": "null" }]
+        },
+        "gpu_w": {
+          "description": "Mean GPU power in W: gpu_energy_nj over interval_ns. Null when gpu_energy_nj is.",
+          "oneOf": [{ "type": "number", "minimum": 0 }, { "type": "null" }]
+        },
+        "cpu_residency_ns": {
+          "description": "Time each CPU cluster spent in each of its states, under the names IOReport gives the clusters and states, or null when the channels are missing.",
+          "oneOf": [
+            {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "required": ["cluster", "states"],
+                "additionalProperties": false,
+                "properties": {
+                  "cluster": { "type": "string" },
+                  "states": {
+                    "type": "array",
+                    "items": { "$ref": "#/$defs/state_residency" }
+                  }
+                }
+              }
+            },
+            { "type": "null" }
+          ]
+        },
+        "cpu_mhz": {
+          "description": "Each CPU cluster's mean frequency from powermetrics, under the names powermetrics gives the clusters, or null when powermetrics did not run.",
+          "oneOf": [
+            {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "required": ["cluster", "mhz"],
+                "additionalProperties": false,
+                "properties": {
+                  "cluster": { "type": "string" },
+                  "mhz": { "type": "number", "minimum": 0 }
+                }
+              }
+            },
+            { "type": "null" }
+          ]
+        },
+        "cpu_energy_nj": {
+          "description": "Energy the CPU used over the interval in nJ, from powermetrics, or null when it did not run.",
+          "oneOf": [{ "type": "integer", "minimum": 0 }, { "type": "null" }]
+        },
+        "cpu_energy_reason": {
+          "description": "Why cpu_energy_nj is null, such as \"needs --sudo-power\", or null when it holds a value.",
+          "oneOf": [{ "type": "string" }, { "type": "null" }]
+        }
+      }
+    },
+    "state_residency": {
+      "type": "object",
+      "required": ["state", "ns"],
+      "additionalProperties": false,
+      "properties": {
+        "state": { "type": "string" },
+        "ns": { "type": "integer", "minimum": 0 }
       }
     },
     "timer": {

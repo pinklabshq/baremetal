@@ -8,5 +8,6 @@
 #include <baremetal/results.h>
 #include <baremetal/corpus.h>
 #include <baremetal/timing.h>
+#include <baremetal/clocks.h>
 
 #endif

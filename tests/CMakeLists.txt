@@ -107,3 +107,9 @@ foreach(target_mode test_archive_rebuild:fixture archive_identity_kernels:kernel
     BM_REBUILD_MODE="${mode}")
   add_dependencies(${target} bm)
 endforeach()
+
+# The mean and the writer run on fixed inputs; the snapshot reads
+# this machine's IOReport counters, so it carries the hardware label.
+bm_add_test(test_clocks SOURCES test_clocks.c)
+add_test(NAME clocks_hw COMMAND test_clocks hw)
+set_tests_properties(clocks_hw PROPERTIES LABELS hw)
