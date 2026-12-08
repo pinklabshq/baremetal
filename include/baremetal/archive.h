@@ -334,6 +334,51 @@ bm_status bm_archive_replace_image_section(const void *image, size_t size,
                                            size_t *out_size,
                                            bm_archive_rebuild *report);
 
+// The outcome of running an archive's pipeline next to a reference kernel.
+typedef struct bm_archive_run_result {
+    // Nonzero when Metal refused to build the pipeline from the archive alone:
+    // it did not read the file as a binary archive, or the pipeline missed in
+    // it under MTLPipelineOptionFailOnBinaryArchiveMiss.
+    int rejected;
+    char function[64];
+    uint64_t n;
+    // Words of the buffers the function may write that differ bit for bit
+    // from the reference kernel's.
+    uint64_t mismatches;
+    // GPU time per timed dispatch, from GPUStartTime and GPUEndTime, when reps
+    // was nonzero.
+    uint32_t reps;
+    double gpu_ms_median;
+    double gpu_ms_min;
+    double gpu_ms_max;
+} bm_archive_run_result;
+
+// Loads the compute pipeline that archive_path holds, using the library its
+// __TEXT,__metallib section carries, with MTLPipelineOptionFailOnBinaryArchiveMiss
+// so no source compile can stand in for the archived code, and only then
+// compiles reference_path. Runs the archived pipeline over n threads, runs the
+// function of the same name from reference_path the same way, and counts the
+// words that differ between the two runs.
+//
+// Each buffer the function declares is bound at its index and holds n elements
+// of a fixed sequence of floats in [-1, 1) that depends on the index. A buffer
+// the function may write gets one copy per run, and those copies are compared;
+// one it only reads is shared. A nonzero reps then times that many dispatches
+// of the archived pipeline.
+//
+// A refused archive is a result, not a failure: the call returns BM_OK with
+// rejected set and the reason in message. Returns BM_ERR_ARG for a missing
+// argument, an n of zero, a library that does not hold exactly one function,
+// or a reference that changes no word of any buffer, which would leave nothing
+// to compare;
+// BM_ERR_READ or BM_ERR_FORMAT when the archive cannot be read; BM_ERR_METAL
+// when Metal is unavailable, refuses the reference source, or a command buffer
+// fails.
+bm_status bm_archive_run(const char *archive_path, const char *reference_path,
+                         uint64_t n, uint32_t reps,
+                         bm_archive_run_result *result, char *message,
+                         size_t message_size);
+
 // Compiles the Metal source in source_path and serializes the compute pipeline
 // for function from it into a new binary archive at out_path, with the same
 // layout Metal itself writes on this machine.
