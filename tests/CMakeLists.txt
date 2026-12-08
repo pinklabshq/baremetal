@@ -61,3 +61,6 @@ set_tests_properties(corpus_check corpus_extract_roundtrip corpus_regenerate
   corpus_check_fail corpus_run corpus_all corpus_cross corpus_cross_flags
   PROPERTIES LABELS hw)
 set_tests_properties(corpus_check PROPERTIES TIMEOUT 60)
+
+bm_add_test(test_patch_test SOURCES test_patch_test.c)
+target_include_directories(test_patch_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
