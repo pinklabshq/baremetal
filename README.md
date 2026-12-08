@@ -5,8 +5,8 @@ command-line tool. Today it reads this machine's chip, core, cache, memory and
 GPU facts from `sysctl`, the IORegistry and Metal, prints them as JSON, and
 writes a versioned results document that carries a benchmark's raw samples. It
 also compiles Metal source into a serialized binary archive, reads the GPU
-slice of one back into its segments, sections and notes, and replaces bytes
-inside a section.
+slice of one back into its segments, sections and notes, replaces bytes inside
+a section, and proves that a constant edited that way runs on the GPU.
 
 Two rules hold everywhere in this repository: every number ships with its raw
 samples, and every decoded instruction is confirmed on hardware.
@@ -31,7 +31,10 @@ The tests labelled `hw` need the GPU: they read this machine and compile Metal.
 `ctest --test-dir build -L hw` runs those, and `ctest --test-dir build -LE hw`
 runs the ones that need no hardware, which check the sample statistics and the
 results document, build hand-made layouts, sweep the parser over every
-truncation of one, and write an image through a temporary file.
+truncation of one, write an image through a temporary file, search synthetic
+buffers for the constant `bm gpu patch-test` replaces, replace it only where it
+appears once, decide the verdict from synthetic outputs, and check the report
+it writes.
 `-DBM_SANITIZE=address` builds every target with AddressSanitizer, which is how
 the tests that parse untrusted bytes prove they read nothing unchecked.
 
@@ -150,14 +153,121 @@ A patch may not run past the end of its section: a section's length decides
 where every later offset sits, so changing it is a rewrite of the slice and not
 a patch.
 
+`bm gpu patch-test` proves that a constant edited inside an archive's GPU
+binary runs on this Mac with SIP on. It compiles the kernel at
+`tests/kernels/scale.metal`, finds the `3.14159f` constant the source multiplies
+by, writes a new value over those bytes, and runs the edited archive and an
+unedited control:
+
+```sh
+$ ./build/bm gpu patch-test
+{
+  "verdict": "edited_code_ran",
+  "rejected": false,
+  "sip": "enabled",
+  "macos_build": "26B123",
+  "source": "tests/kernels/scale.metal",
+  "function": "scale",
+  "elements": 1048576,
+  "dispatched": true,
+  "old_value": 3.1415901184082031,
+  "new_value": 10,
+  "literal_searched": true,
+  "literal_section": "__GPU_METADATA,__compute",
+  "literal_offset": "0x438",
+  "literal_file_offset": "0x1cf8",
+  "literal_matches": 1,
+  "match_offsets": [
+    "0x438"
+  ],
+  "mismatches": 0,
+  "reference": "fma",
+  "outputs": [
+    2.7182800769805908,
+    12.718279838562012,
+    ...
+  ],
+  "first_mismatches": [],
+  "control_mismatches": 0,
+  "control_reference": "fma",
+  "control_outputs": [
+    2.7182800769805908,
+    5.8598699569702148,
+    ...
+  ],
+  "control_first_mismatches": [],
+  "error": null
+}
+```
+
+Each pipeline is built with `MTLPipelineOptionFailOnBinaryArchiveMiss` from a
+library compiled for its archive and used once. That option proves only that
+the archive holds a pipeline under the function's key. Metal keeps a pipeline
+state with the `MTLFunction`, shared by the functions of one `MTLLibrary`, and
+hands back the same `MTLFunction` for the same source and options while an
+earlier one is alive, so a function that already has a state gets it back from
+any archive holding the key. The control is therefore compiled from a copy of
+the kernel whose entry point is renamed `scale_unedited`, which gives it a
+function and an archive key of its own; the longer name moves `__compute` and
+grows `__GPU_LD_MD`, so the control archive differs from the edited one in
+layout as well as in the replaced bytes.
+
+What proves the edited bytes ran is the output. Both dispatches run 1048576
+floats where each element starts as its own index. Every edited output is
+compared with `fmaf(i, value, 2.71828f)` and with `i * value + 2.71828f` rounded
+after the product. The outputs are counted against both references, and the
+report keeps the smaller count in `mismatches` and its reference in
+`reference`; the control's outputs are counted the same way against
+`3.14159f` into `control_mismatches`. For any value but `3.14159f`, every one
+of the 1048576 outputs must equal a value only the edited constant produces.
+`--value 3.14159` writes the same bytes back, so its edited and control outputs
+are identical and it cannot tell the two apart.
+
+The verdict comes from the two counts and the outputs. It is `edited_code_ran`
+when both counts are 0, and `original_code_ran` when `control_mismatches` is 0
+and every edited output equals the control output at the same index. Anything
+else, including a control that did not produce the kernel's own output, reaches
+no verdict: if both pipelines ran the edited bytes, the two outputs are
+identical but are not the unedited ones, and the run cannot say which bytes
+either archive carried.
+
+The constant sits in the pooled constants the GPU program reads, in the nested
+`__GPU_METADATA,__compute` section of `__TEXT,__compute`, and not in an
+instruction: `literal_section` names the section it is in. A constant small
+enough to be encoded as an immediate, such as `1.5` or `2.0`, would instead sit
+inside the machine code.
+
+`--value <float>` picks the value written over the constant, subnormals, `nan`
+and `inf` included, and `--json-out <file>` also writes a results document whose
+`samples_ns` are the GPU time of the two dispatches and whose `details` hold the
+object above; a run that dispatched nothing has no sample to record, so its
+document holds no result. The command exits 0 only for the verdict
+`edited_code_ran` and 1 otherwise: `rejected` when macOS refused the archive or
+the pipeline, with the error's domain, code and description in `error`;
+`original_code_ran` when the archive loaded but the GPU still produced the
+unedited output; `literal_not_unique` when the constant's bytes appear more
+than once or not at all, which `match_offsets` lists, and nothing is written;
+and a `null` verdict when the edited output matches neither the new value nor
+the unedited output or the control did not produce the kernel's own output,
+with both counts and the first differing elements in `first_mismatches` and
+`control_first_mismatches`.
+A field the run did not read or reach is `null`: the literal's offsets and
+`old_value` unless the search found it once, and the counts, references and
+outputs of a run that dispatched nothing. It reads the kernel from
+`tests/kernels/scale.metal` relative to the current directory, and nothing needs
+elevated privileges.
+
 Run `bm` with no arguments for the command list. The exit code is `0` on
 success and `2` for a bad or unknown command, option or argument, which covers a
 section or a function that is not there and a patch into a zero-fill section
 that holds no bytes in the file to replace. It is `1` when the work itself
 fails: a read or a write, `bm archive dump` on a file with no GPU slice to
 print, a patch that would run past the end of its section, and a
-`bm archive build` whose source Metal refuses. `bm info --help` and
-`bm archive --help` describe the options each command takes. Nothing needs
+`bm archive build` whose source Metal refuses, and every `bm gpu patch-test`
+run that does not end in `edited_code_ran`. `bm info --help` and
+`bm archive --help` describe the options each command takes, `bm gpu --help`
+lists the `gpu` subcommands `corpus`, `run-corpus` and `patch-test`, and
+`bm gpu <subcommand> --help` describes the options of each one. Nothing needs
 elevated privileges.
 
 ## Install
@@ -192,9 +302,10 @@ The library is a step towards a measurement and machine-code toolkit:
 The document format and the code that writes it exist. No benchmark fills one
 with timed runs yet. Reading the M4 GPU's machine code has started: `bm archive`
 compiles a kernel into a serialized archive and edits bytes inside its
-`__compute` section. Decoding and rewriting that machine code does not exist
-yet. `bm info` and `bm archive` have been run only on the M4 Pro this
-repository was developed against.
+`__compute` section, and `bm gpu patch-test` proves that an edited constant
+runs. Rewriting an instruction, rather than a constant the program reads, does
+not exist yet. `bm info`, `bm archive` and `bm gpu` have been run only on the
+M4 Pro this repository was developed against.
 
 ## Contributing
 

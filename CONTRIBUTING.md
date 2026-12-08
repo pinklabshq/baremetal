@@ -54,11 +54,16 @@ code.
   their JSON go with `device.m` and `device_json.c`. Reading a binary archive is
   pure C in `archive.c`; compiling Metal source into one is Objective-C in
   `archive_compile.m`, which is the only part that needs a GPU. The sample
-  statistics and the result a benchmark fills go with `samples.c`, and the
-  results document, with the objects a result may carry, with `results_json.c`.
+  statistics and the result a benchmark fills go with `samples.c`, the results
+  document, with the objects a result may carry, with `results_json.c`, and the
+  run that edits a binary archive and dispatches it with `patch_test.m`.
 - `tools/bm/` holds the CLI. A new subcommand is one `tools/bm/cmd_<name>.c`, a
   prototype and a line in the command table in `tools/bm/main.c`, and one line
-  in the `bm` sources list. `info` lives in `main.c`.
+  in the `bm` sources list. A command with subcommands of its own dispatches
+  them from a table in its `cmd_<name>.c`, as `cmd_gpu.c` does. A subcommand
+  there is a static function in that file, like `corpus` and `run-corpus`, or
+  a file of its own that the table reaches through a prototype, like
+  `patch-test` in `cmd_gpu_patch.c`. `info` lives in `main.c`.
 - `tests/` holds one program per subject, added with
   `bm_add_test(<name> SOURCES <files...> [LABELS <labels...>])` in
   `tests/CMakeLists.txt`. Label a test `hw` when it needs the GPU. A program
