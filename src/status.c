@@ -18,6 +18,12 @@ const char *bm_status_str(bm_status status)
         return "write failed";
     case BM_ERR_UNSUPPORTED:
         return "unsupported machine layout";
+    case BM_ERR_FORMAT:
+        return "malformed binary layout";
+    case BM_ERR_RANGE:
+        return "offset or size outside its container";
+    case BM_ERR_READ:
+        return "read failed";
     }
     return "unknown status";
 }
