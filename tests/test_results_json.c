@@ -144,11 +144,23 @@ static bm_status write_fake_timer(FILE *out, const void *ctx, int indent,
 {
     const struct fake_timer *timer = ctx;
     int inner = indent * (depth + 1);
+    int clock = indent * (depth + 2);
 
     if (fprintf(out,
-                "{\n%*s\"tick_ns\": %.17g,\n%*s\"reads\": %llu\n%*s}",
-                inner, "", timer->tick_ns, inner, "",
-                (unsigned long long)timer->reads, indent * depth, "") < 0) {
+                "{\n%*s\"cntfrq_hz\": 1000000000,\n"
+                "%*s\"clocks\": {\n"
+                "%*s\"cntvct_el0\": { \"tick_ns\": 1, \"min_delta_ns\": 17, "
+                "\"read_cost_ns\": 8.75, \"reads\": %llu },\n"
+                "%*s\"mach_absolute_time\": { \"tick_ns\": %.17g, "
+                "\"min_delta_ns\": %.17g, \"read_cost_ns\": 4.75, "
+                "\"reads\": %llu }\n"
+                "%*s},\n"
+                "%*s\"gpu\": { \"dispatches\": 1000, \"min_delta_ns\": 1417 }\n"
+                "%*s}",
+                inner, "", inner, "", clock, "",
+                (unsigned long long)timer->reads, clock, "", timer->tick_ns,
+                timer->tick_ns, (unsigned long long)timer->reads, inner, "",
+                inner, "", indent * depth, "") < 0) {
         return BM_ERR_WRITE;
     }
     return BM_OK;
@@ -231,8 +243,15 @@ static bm_status attach_fake_details(bm_result *result)
 
 static const char expected_timer[] =
         "      \"timer\": {\n"
-        "        \"tick_ns\": 41.666666666666664,\n"
-        "        \"reads\": 100000\n"
+        "        \"cntfrq_hz\": 1000000000,\n"
+        "        \"clocks\": {\n"
+        "          \"cntvct_el0\": { \"tick_ns\": 1, \"min_delta_ns\": 17, "
+        "\"read_cost_ns\": 8.75, \"reads\": 100000 },\n"
+        "          \"mach_absolute_time\": { \"tick_ns\": 41.666666666666664, "
+        "\"min_delta_ns\": 41.666666666666664, \"read_cost_ns\": 4.75, "
+        "\"reads\": 100000 }\n"
+        "        },\n"
+        "        \"gpu\": { \"dispatches\": 1000, \"min_delta_ns\": 1417 }\n"
         "      },\n";
 
 static const char expected_details[] =

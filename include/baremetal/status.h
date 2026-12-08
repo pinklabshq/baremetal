@@ -23,6 +23,7 @@ typedef enum bm_status {
     BM_ERR_NONFINITE = -11,
     BM_ERR_MEMORY = -12,
     BM_ERR_MISMATCH = -13,
+    BM_ERR_CLOCK = -14,
 } bm_status;
 
 // A short description of status for a message on stderr.

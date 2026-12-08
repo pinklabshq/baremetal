@@ -28,10 +28,21 @@ static bm_status write_timer(FILE *out, const void *ctx, int indent, int depth)
 {
     (void)ctx;
     int inner = indent * (depth + 1);
+    int clock = indent * (depth + 2);
 
-    if (fprintf(out, "{\n%*s\"tick_ns\": 41.666666666666664,\n"
-                     "%*s\"reads\": 100000\n%*s}",
-                inner, "", inner, "", indent * depth, "") < 0) {
+    if (fprintf(out,
+                "{\n%*s\"cntfrq_hz\": 1000000000,\n"
+                "%*s\"clocks\": {\n"
+                "%*s\"cntvct_el0\": { \"tick_ns\": 1, \"min_delta_ns\": 17, "
+                "\"read_cost_ns\": 8.75, \"reads\": 100000 },\n"
+                "%*s\"mach_absolute_time\": { \"tick_ns\": 41.666666666666664, "
+                "\"min_delta_ns\": 41.666666666666664, \"read_cost_ns\": 4.75, "
+                "\"reads\": 100000 }\n"
+                "%*s},\n"
+                "%*s\"gpu\": { \"dispatches\": 1000, \"min_delta_ns\": 1417 }\n"
+                "%*s}",
+                inner, "", inner, "", clock, "", clock, "", inner, "", inner,
+                "", indent * depth, "") < 0) {
         return BM_ERR_WRITE;
     }
     return BM_OK;

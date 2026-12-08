@@ -119,8 +119,8 @@
           "type": ["object", "null"]
         },
         "timer": {
-          "description": "Optional. The timer self-test measured alongside the run, as the code that measured it writes it, or null when the result carries none. Null is the default.",
-          "type": ["object", "null"]
+          "description": "Optional. The timer self-test measured alongside the run: what each CPU clock resolves and what one read of it costs, and the finest GPU duration the machine reports. Null when the result carries none, which is the default.",
+          "oneOf": [{ "$ref": "#/$defs/timer" }, { "type": "null" }]
         },
         "details": {
           "description": "Optional. Structured fields the benchmark records beside its samples, such as core counts, hardware features or peak figures, as the benchmark writes them, or null when the result carries none. Null is the default.",
@@ -142,6 +142,77 @@
         "p95": { "type": "number", "minimum": 0 },
         "min": { "type": "number", "minimum": 0 },
         "max": { "type": "number", "minimum": 0 }
+      }
+    },
+    "timer": {
+      "description": "What the clocks were found to do, measured from the reads and dispatches the run timed. Every duration in the document is in the units these entries report.",
+      "type": "object",
+      "required": ["cntfrq_hz", "clocks", "gpu"],
+      "additionalProperties": false,
+      "properties": {
+        "cntfrq_hz": {
+          "description": "Frequency of the system counter in Hz, as the counter's own register reports it. One tick of the counter is 1e9 / cntfrq_hz nanoseconds.",
+          "type": "integer",
+          "minimum": 1
+        },
+        "clocks": {
+          "description": "What each CPU clock the library can read resolves and costs. Both entries are always present.",
+          "type": "object",
+          "required": ["cntvct_el0", "mach_absolute_time"],
+          "additionalProperties": false,
+          "properties": {
+            "cntvct_el0": { "$ref": "#/$defs/clock_test" },
+            "mach_absolute_time": { "$ref": "#/$defs/clock_test" }
+          }
+        },
+        "gpu": {
+          "description": "The finest GPU duration the machine reported, or null when the GPU half of the test did not run.",
+          "oneOf": [{ "$ref": "#/$defs/gpu_test" }, { "type": "null" }]
+        }
+      }
+    },
+    "clock_test": {
+      "type": "object",
+      "required": ["tick_ns", "min_delta_ns", "read_cost_ns", "reads"],
+      "additionalProperties": false,
+      "properties": {
+        "tick_ns": {
+          "description": "Nanoseconds per count of the clock, from its frequency: 1 for cntvct_el0 at 1 GHz, 41.667 for mach_absolute_time at a 125/3 timebase. The mach_absolute_time value is also the step both clocks move by, which is what one tick of a timed region means.",
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "min_delta_ns": {
+          "description": "Smallest nonzero difference between two back-to-back reads, in nanoseconds. For cntvct_el0 this is the phase correction the counter applies every 1/32768 s (17 or 18 ns on the M4 Pro), not its resolution.",
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "read_cost_ns": {
+          "description": "What one read of the clock costs, in nanoseconds: the median, over blocks of 1,000 consecutive reads, of each block's mean back-to-back difference. A block mean because a clock that steps on its own schedule leaves most differences at 0, and their median because a preemption then moves only one block.",
+          "type": "number",
+          "minimum": 0
+        },
+        "reads": {
+          "description": "Reads the three numbers above came from.",
+          "type": "integer",
+          "minimum": 2
+        }
+      }
+    },
+    "gpu_test": {
+      "type": "object",
+      "required": ["dispatches", "min_delta_ns"],
+      "additionalProperties": false,
+      "properties": {
+        "dispatches": {
+          "description": "Empty dispatches the smallest duration came from.",
+          "type": "integer",
+          "minimum": 1
+        },
+        "min_delta_ns": {
+          "description": "Smallest nonzero difference between the GPU end and start timestamps of one dispatch, in nanoseconds.",
+          "type": "number",
+          "exclusiveMinimum": 0
+        }
       }
     },
     "parameter": {

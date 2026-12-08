@@ -7,5 +7,6 @@
 #include <baremetal/archive.h>
 #include <baremetal/results.h>
 #include <baremetal/corpus.h>
+#include <baremetal/timing.h>
 
 #endif

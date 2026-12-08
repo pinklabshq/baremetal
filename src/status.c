@@ -32,6 +32,8 @@ const char *bm_status_str(bm_status status)
         return "out of memory";
     case BM_ERR_MISMATCH:
         return "output matches no expected value";
+    case BM_ERR_CLOCK:
+        return "the clock does not advance";
     }
     return "unknown status";
 }
