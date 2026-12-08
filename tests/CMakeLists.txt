@@ -189,3 +189,8 @@ add_test(NAME asm_roundtrip COMMAND test_asm roundtrip)
 add_test(NAME asm_fuzz COMMAND test_asm fuzz)
 add_test(NAME asm_error_files COMMAND test_asm errors)
 add_test(NAME asm_confirm_length COMMAND test_asm confirm)
+bm_add_test(test_gpu_chase SOURCES test_gpu_chase.c)
+add_test(NAME gpu_chase_hw COMMAND test_gpu_chase hw)
+set_tests_properties(gpu_chase_hw PROPERTIES LABELS hw)
+target_compile_definitions(test_gpu_chase PRIVATE
+  BM_KERNEL_PATH="${CMAKE_SOURCE_DIR}/tests/kernels/chase.metal")
