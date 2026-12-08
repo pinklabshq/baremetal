@@ -6,7 +6,10 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include <baremetal/clocks.h>
+#include <baremetal/results.h>
 #include <baremetal/status.h>
+#include <baremetal/timing.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -34,6 +37,39 @@ extern "C" {
 #define BM_CHASE_DEFAULT_MAX_BYTES (1ull << 30)
 #define BM_CHASE_POINTS_PER_OCTAVE 4u
 
+// Dependent loads one sample times, and samples per size.
+#define BM_CHASE_LOADS (1u << 20)
+#define BM_CHASE_SAMPLES 21u
+
+// How long the sweep's thread spins before the first size, so its core has
+// left its idle clock by the time anything is timed.
+#define BM_CHASE_SPIN_NS 200000000u
+
+// Before each size, not during it, a sweep reads its core's clock from the
+// time BM_CHASE_WARM_ADDS dependent adds take, one cycle each, in one loop of
+// assembly that keeps the chain in a register at any optimization level. A P
+// sweep then keeps spinning until that reads at least BM_CHASE_WARM_SHARE of
+// the fastest state in the frequency tables, for at most
+// BM_CHASE_WARM_FIRST_NS before the first size and BM_CHASE_WARM_NS before
+// each later one. On the M4 Pro this was written on, the fixed spin alone left
+// one P sweep in five at 3.2 to 3.9 GHz over its first twelve sizes, and its
+// L1 read 0.78 ns instead of 0.66. A reading below the lowest state of the
+// core's cluster is not a clock: the thread lost the core during the chain, as
+// a background E thread there did at one to twelve sizes a sweep, down to
+// 0.35 GHz against a lowest state of 1.02. Such a reading is taken again, up
+// to BM_CHASE_WARM_RETAKES times, and is unknown when every one reads low. A
+// clock change between the reading and the size's samples is not seen: with
+// a second P core busy, the P cluster there ran near 4.0 GHz while readings
+// alternated between 4.0 and 4.4 from size to size.
+#define BM_CHASE_WARM_ADDS (1u << 20)
+#define BM_CHASE_WARM_SHARE 0.97
+#define BM_CHASE_WARM_FIRST_NS 1000000000ull
+#define BM_CHASE_WARM_NS 100000000ull
+#define BM_CHASE_WARM_RETAKES 3u
+
+// The fewest samples a size takes: the drift rule compares fifths of them.
+#define BM_CHASE_MIN_SAMPLES 5u
+
 // The order a chain visits its slots.
 typedef enum bm_chase_pattern {
     // One cycle through every slot in a random order, from Sattolo's
@@ -52,8 +88,31 @@ typedef enum bm_chase_pattern {
 
 #define BM_CHASE_PATTERN_COUNT 3
 
+// The cores a sweep asks for. macOS places threads by quality of service and
+// lets nothing pin one to a core, so the request steers and a clocks snapshot
+// around the sweep says where the work ran: see bm_chase_sweep.
+typedef enum bm_chase_core {
+    // A thread of QOS_CLASS_USER_INTERACTIVE, which the scheduler puts on a
+    // performance core.
+    BM_CHASE_CORE_P = 0,
+    // A thread of QOS_CLASS_BACKGROUND in a process marked darwin background
+    // (setpriority PRIO_DARWIN_PROCESS, as `taskpolicy -b` does) for the
+    // length of the sweep. On the M4 Pro this was written on, a background
+    // thread in a process started at USER_INTERACTIVE ran on a P core in each
+    // of four runs, two of them with the thread itself marked darwin
+    // background, as if the cluster were chosen for the process rather than
+    // the thread; the process mark moved it to the E cluster. The mark
+    // also keeps that cluster near its lowest clock and lets other work
+    // preempt the thread inside a timed region, so an E sweep is slower and
+    // noisier than the cores can be.
+    BM_CHASE_CORE_E = 1,
+} bm_chase_core;
+
 // "random", "sequential" or "page-local", or null.
 const char *bm_chase_pattern_name(bm_chase_pattern pattern);
+
+// "p" or "e", or null.
+const char *bm_chase_core_name(bm_chase_core core);
 
 // The buffer sizes of a sweep from min_bytes to max_bytes: min_bytes times
 // 2^(k / BM_CHASE_POINTS_PER_OCTAVE) for k = 0, 1, 2 and so on, each rounded to
@@ -244,6 +303,257 @@ bm_status bm_cache_level_detect(const uint64_t *sizes, const double *latency_ns,
                                 size_t count,
                                 bm_cache_level levels[BM_CACHE_MAX_LEVELS],
                                 size_t *level_count, bm_cache_curve *curve);
+
+typedef struct bm_chase_options {
+    bm_chase_core core;
+    bm_chase_pattern pattern;
+    uint64_t seed;
+    uint64_t min_bytes;
+    uint64_t max_bytes;
+    uint32_t loads;   // dependent loads per sample, a multiple of 16
+    uint32_t samples; // samples per size, at least BM_CHASE_MIN_SAMPLES
+    // Called on the sweep's thread with each size's result as soon as it is
+    // filled, so a caller can show progress. May be null.
+    void (*progress)(const bm_result *result, void *ctx);
+    void *progress_ctx;
+} bm_chase_options;
+
+// A P-core random chase, seed 1, from BM_CHASE_MIN_BYTES to
+// BM_CHASE_DEFAULT_MAX_BYTES, BM_CHASE_LOADS loads and BM_CHASE_SAMPLES samples
+// per size, no progress.
+bm_chase_options bm_chase_options_default(void);
+
+// Checks options the way bm_cpu_chase_measure does before it allocates
+// anything. Returns BM_OK; BM_ERR_ARG for a null pointer, a core or pattern
+// outside its enum, a size range bm_chase_sizes refuses, loads of 0 or not a
+// multiple of 16, or fewer than BM_CHASE_MIN_SAMPLES samples; BM_ERR_RANGE when
+// max_bytes exceeds the machine's physical memory (hw.memsize), equal to it
+// being allowed; or BM_ERR_SYSCTL when the memory size cannot be read.
+bm_status bm_chase_options_check(const bm_chase_options *options);
+
+// One CPU cluster over a sweep, from a clocks snapshot begun after the spin
+// and ended after the last size, as shares of the longest time any cluster's
+// states add up to. busy is the time in a state other than DOWN and IDLE.
+// missing is the time the cluster's states do not account for: on the M4 Pro
+// this was written on, the cluster that ran a busy thread sometimes reported
+// between none and half of an interval longer than about a second.
+typedef struct bm_chase_cluster {
+    char name[32];
+    double busy;
+    double missing;
+} bm_chase_cluster;
+
+// Where a sweep ran, as far as the residency can tell. The sweep's thread is
+// runnable for the whole sweep, so a kind of core it ran on for most of the
+// sweep was busy for more than half of it, and time a cluster does not account
+// for may have been busy.
+typedef enum bm_chase_placement {
+    // No snapshot, or neither rule below applies.
+    BM_CHASE_PLACEMENT_UNKNOWN = 0,
+    // The other kind of core was busy for less than half the sweep even with
+    // its missing time counted as busy, so the thread ran mostly on the kind
+    // it asked for.
+    BM_CHASE_PLACEMENT_OK = 1,
+    // The kind asked for was busy for less than half the sweep even with its
+    // missing time counted as busy, so the thread ran mostly elsewhere.
+    BM_CHASE_PLACEMENT_WRONG = 2,
+} bm_chase_placement;
+
+// "ok", "wrong" or "unknown", or null.
+const char *bm_chase_placement_name(bm_chase_placement placement);
+
+// The most two clusters' clocks may differ, as a share of the higher, for
+// bm_chase_size_ghz to take one.
+#define BM_CHASE_CLOCK_SPREAD 0.05
+
+// The mean clock in GHz of the core that ran a size, from the size's clocks
+// snapshot. span is the longest time any cluster's states add up to. Of the
+// clusters of the kind core names, a cluster passes when its performance
+// states, every state but DOWN and IDLE, hold at least half of span, and
+// could have passed when they hold less but would reach half with the time
+// its states do not account for. Its clock is those states weighted by their
+// time, each state's frequency from the pmgr node of the I/O registry's
+// device tree. Returns the clock of the passing cluster with the most busy
+// time when at least one passes, none could have passed without passing, a
+// table of frequencies matches every passing cluster's states, and the
+// passing clusters' clocks differ by at most BM_CHASE_CLOCK_SPREAD of the
+// highest; otherwise 0, as for a null snapshot or one without CPU residency.
+// The thread is runnable for the whole size, so the cluster that ran it was
+// busy for most of it, but on the M4 Pro this was written on, the P cluster
+// that ran it sometimes reported no time at all, and an idle cluster
+// sometimes read busy at its lowest clock. When an E sweep's thread ran on a
+// P core while the E cluster was busy with other work, this still returns the
+// E cluster's clock: the residency cannot tell the two apart.
+double bm_chase_size_ghz(const bm_clock_snapshot *snapshot, bm_chase_core core);
+
+// Where bm_chase_warm_up takes its clock readings and its time from: read_ghz
+// returns one reading in GHz and now_ns the time in ns, each given ctx.
+typedef struct bm_chase_warm_source {
+    double (*read_ghz)(void *ctx);
+    uint64_t (*now_ns)(void *ctx);
+    void *ctx;
+} bm_chase_warm_source;
+
+// The warm-up BM_CHASE_WARM_ADDS describes, for a core whose cluster's lowest
+// state is floor_ghz and whose fastest state is top_ghz. A reading is one
+// value of source->read_ghz, taken again up to BM_CHASE_WARM_RETAKES times
+// while it is below floor_ghz, and 0 when every one is. For a P core, while a
+// reading is below BM_CHASE_WARM_SHARE of top_ghz and less than limit_ns has
+// passed since the first, it takes another. Returns the last reading, 0 when
+// it is unknown or source is null. A floor_ghz or top_ghz of 0 turns that
+// part off.
+double bm_chase_warm_up(bm_chase_core core, uint64_t limit_ns, double floor_ghz,
+                        double top_ghz, const bm_chase_warm_source *source);
+
+// What a sweep measured.
+typedef struct bm_chase_sweep {
+    // "cpu.chase.<core>" for a random chain, "cpu.chase.<core>.<pattern>"
+    // otherwise.
+    char name[48];
+    // One result per size, smallest first, named "<name>.<bytes>".
+    bm_result *results;
+    size_t count;
+    // The latency of one load at each size: its median sample over loads.
+    double *latency_ns;
+    uint64_t *sizes;
+    // Whether each size's samples ran without paging: its "valid" parameter.
+    // The levels come from the valid sizes only.
+    bool *valid;
+    // The mean clock in GHz of the core that ran each size, as
+    // bm_chase_size_ghz reads it from the size's clocks snapshot, 0 where it
+    // is not known: its "ghz" parameter. The level rule checks a step in
+    // cycles with it.
+    double *ghz;
+    // The bytes from the start of the buffer that mlock wired for the sweep.
+    uint64_t locked_bytes;
+    bm_cache_level levels[BM_CACHE_MAX_LEVELS];
+    size_t level_count;
+    bm_cache_curve curve;
+    // The clusters the snapshot named; the busy shares of the kind of core
+    // asked for and of the other kind, summed over that kind's clusters (P
+    // clusters are named PCPU and PCPU1, the E cluster ECPU), each without and
+    // with the missing time; and the verdict. All zero without a snapshot.
+    size_t cluster_count;
+    bm_chase_cluster clusters[BM_CLOCKS_MAX_CLUSTERS];
+    double requested_busy;
+    double requested_busy_max;
+    double other_busy;
+    double other_busy_max;
+    bm_chase_placement placement;
+    // Nanoseconds from the start of the spin to the end of the last size.
+    uint64_t wall_ns;
+} bm_chase_sweep;
+
+// Fills sweep's clusters, busy shares and placement from snapshot, the
+// residency over a sweep that asked for core, by the rules above, in place of
+// any it held. Leaves them as they were for a null argument or a snapshot whose
+// clusters hold no time.
+void bm_chase_place(const bm_clock_snapshot *snapshot, bm_chase_core core,
+                    bm_chase_sweep *sweep);
+
+// How a size's page faults and reclaims, counted over its warmup and samples,
+// decide whether its samples timed the memory. The size is valid only when
+// both bounds hold: the faults and reclaims, each charged BM_CHASE_FAULT_NS,
+// the low end of what a refault costs, add up to at most BM_CHASE_FAULT_SHARE
+// of the sum of its samples; and there is at most one of them per
+// BM_CHASE_LOADS_PER_FAULT loads of the warmup and samples, which catches
+// refaults that cost far more than the charge. The counts are the whole
+// process's: on the M4 Pro under memory pressure, a P sweep whose buffer was
+// wired still took 1 to 224 reclaims per size from other pages, a few
+// hundredths of a percent of its time and one per 100,000 loads or fewer,
+// while an E sweep whose buffer was not wired took about 186 reclaims per
+// page of a 1 GiB buffer and read 0.9 to 2.8 us per load.
+#define BM_CHASE_FAULT_NS 1000u
+#define BM_CHASE_FAULT_SHARE 0.01
+#define BM_CHASE_LOADS_PER_FAULT 4096u
+
+// Whether a size whose warmup and samples took events page faults and
+// reclaims, timed_ns nanoseconds summed over its samples and loads loads over
+// its warmup and samples passes both bounds above. Writes the first bound's
+// share, events times BM_CHASE_FAULT_NS over timed_ns, to share when it is not
+// null: infinity when timed_ns is 0, which fails.
+bool bm_chase_paging_valid(uint64_t events, uint64_t timed_ns, uint64_t loads,
+                           double *share);
+
+// Times one size the way a sweep does, on the calling thread: builds the chain
+// in the first size bytes of buffer, walks it once to count its cycle, and
+// times options->samples samples of options->loads loads through bm_run after
+// one untimed warmup sample. The process's page faults and reclaims
+// (getrusage's ru_majflt and ru_minflt) are read just before the warmup and
+// just after the last sample. out, initialized with bm_result_init, receives
+// the result named "<sweep name>.<size>", where the sweep name is the one
+// bm_chase_sweep describes, with the parameters bm_cpu_chase_measure lists
+// except locked, ghz and level.
+//
+// Returns BM_OK; BM_ERR_ARG for a null argument, options bm_cpu_chase_measure
+// refuses, or a size that is not a positive whole number of slots;
+// BM_ERR_CLOCK when the self-test holds no tick; or what bm_run reports.
+bm_status bm_chase_time_size(const bm_chase_options *options, void *buffer,
+                             uint64_t size, const bm_timer_test *test,
+                             bm_result *out);
+
+// Runs one sweep on a thread of its own, created with the quality of service
+// options->core asks for: spins it for BM_CHASE_SPIN_NS, then for each size
+// from bm_chase_sizes warms the core up as BM_CHASE_WARM_ADDS describes, builds
+// the chain in one buffer allocated for the largest
+// size, walks it once to count its cycle, and times options->samples samples of
+// options->loads dependent loads through bm_run, with one untimed warmup
+// sample before them, as bm_chase_time_size does. Before the thread starts,
+// mlock wires the buffer, or when it refuses, the largest of its halves,
+// quarters and so on that it accepts, so the system cannot take the pages of
+// the sizes inside that part away while the sweep runs; sizes past it still
+// run, and their fault counts say whether they paged. Each load is p = *(void **)p, unrolled 16 times, and the
+// last pointer goes to a volatile sink, so the compiler keeps every load.
+//
+// Every result carries the run policy, the clock, the timer self-test measured
+// once for the sweep, the clocks snapshot of its size, a "details" object with
+// the sweep's levels, its tail, how many valid sizes had a clock
+// (clocked_sizes), the step counts of bm_cache_curve, the cluster shares and
+// the placement, and these parameters as strings:
+//
+//   core, pattern, seed, size_bytes, slots, loads   what ran
+//   cycle_len         slots the chain visits before it comes back to slot 0,
+//                     equal to slots for a whole chain
+//   sink              the slot the chase stopped at, which follows from the
+//                     chain and the number of loads, so it changes with the
+//                     seed and repeats with it; it is 0 for every seed when
+//                     the warmup and samples make a whole number of trips
+//                     around the chain, as at every power-of-two size up to
+//                     256 MiB with the default loads and samples
+//   latency_ns        the median sample over loads
+//   min_region_ticks  the smallest sample in ticks of the mach clock
+//   drift, first_fifth_median_ns, last_fifth_median_ns   as
+//                     bm_dispatch_drift_compute reports them
+//   page_faults       page faults that read from disk, over the warmup
+//                     and the samples
+//   page_reclaims     page faults that did not, over the same
+//   fault_share       page_faults and page_reclaims times
+//                     BM_CHASE_FAULT_NS, over the sum of the samples
+//   valid             "false" when either bound above fails, so the
+//                     samples may have timed the system paging rather than
+//                     the memory; "true" otherwise
+//   locked            "true" when the size lies inside the wired part of the
+//                     buffer
+//   ghz               the clock bm_chase_sweep's ghz describes, to three
+//                     decimals, or "none"
+//   warm_ghz          the clock the chain of adds read just before the
+//                     size, after any warm-up spin, to three decimals, or
+//                     "none" when every reading was preempted
+//   level             the level whose plateau holds the size, "transition"
+//                     for a valid size between plateaus, or "paged" for a
+//                     size that is not valid
+//
+// out starts empty and is released with bm_chase_sweep_free. Returns BM_OK;
+// BM_ERR_ARG for a null out or what bm_chase_options_check reports;
+// BM_ERR_MEMORY when the buffer or the results cannot be allocated;
+// BM_ERR_UNSUPPORTED when the thread or the process mark of an E sweep cannot
+// be set up; or what bm_run or the timer self-test reports. Any error leaves
+// out empty.
+bm_status bm_cpu_chase_measure(const bm_chase_options *options,
+                               bm_chase_sweep *out);
+
+// Releases what a sweep holds and leaves it empty. Accepts a null sweep.
+void bm_chase_sweep_free(bm_chase_sweep *sweep);
 
 #ifdef __cplusplus
 }

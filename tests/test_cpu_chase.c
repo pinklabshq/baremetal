@@ -1,11 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0
 #include <inttypes.h>
 #include <math.h>
+#include <pthread.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
+#include <sys/sysctl.h>
+#include <unistd.h>
 
+#include <baremetal/baremetal.h>
 #include <baremetal/cpu_cache.h>
 
 static int failures;
@@ -683,13 +689,572 @@ static void check_detect(void)
                                 NULL) == BM_ERR_ARG);
 }
 
+// A snapshot of three clusters whose busy time is busy_ms and whose states
+// add up to total_ms, the rest of it IDLE.
+static void fill_cluster(bm_clock_snapshot *snapshot, const char *name,
+                         uint64_t busy_ms, uint64_t total_ms)
+{
+    bm_cpu_cluster *cluster =
+        &snapshot->cpu_clusters[snapshot->cpu_cluster_count++];
+    snprintf(cluster->name, sizeof cluster->name, "%s", name);
+    cluster->state_count = 3;
+    snprintf(cluster->states[0].name, sizeof cluster->states[0].name, "DOWN");
+    snprintf(cluster->states[1].name, sizeof cluster->states[1].name, "IDLE");
+    snprintf(cluster->states[2].name, sizeof cluster->states[2].name, "V18P0");
+    cluster->states[0].residency_ns = 0;
+    cluster->states[1].residency_ns = (total_ms - busy_ms) * 1000000;
+    cluster->states[2].residency_ns = busy_ms * 1000000;
+}
+
+static bm_chase_placement place_with(bm_chase_core core, uint64_t e_busy,
+                                     uint64_t e_total, uint64_t p_busy,
+                                     uint64_t p_total, uint64_t p1_busy,
+                                     uint64_t p1_total, bm_chase_sweep *sweep)
+{
+    static bm_clock_snapshot snapshot;
+    memset(&snapshot, 0, sizeof snapshot);
+    snapshot.has_cpu_residency = 1;
+    fill_cluster(&snapshot, "ECPU", e_busy, e_total);
+    fill_cluster(&snapshot, "PCPU", p_busy, p_total);
+    fill_cluster(&snapshot, "PCPU1", p1_busy, p1_total);
+    memset(sweep, 0, sizeof *sweep);
+    bm_chase_place(&snapshot, core, sweep);
+    return sweep->placement;
+}
+
+static void check_placement(void)
+{
+    bm_chase_sweep sweep;
+
+    // A P sweep with the E cluster busy a quarter of the time: ok, though the
+    // P clusters split the thread between them.
+    CHECK(place_with(BM_CHASE_CORE_P, 250, 1000, 600, 1000, 400, 1000,
+                     &sweep) == BM_CHASE_PLACEMENT_OK);
+    CHECK(sweep.cluster_count == 3);
+    CHECK(fabs(sweep.requested_busy - 1.0) < 1e-12);
+    CHECK(fabs(sweep.other_busy - 0.25) < 1e-12);
+    CHECK(strcmp(sweep.clusters[2].name, "PCPU1") == 0);
+
+    // The same residency asked of the E cores: the P clusters were busy far
+    // more than half of it and the E cluster a quarter, so it ran elsewhere.
+    CHECK(place_with(BM_CHASE_CORE_E, 250, 1000, 600, 1000, 400, 1000,
+                     &sweep) == BM_CHASE_PLACEMENT_WRONG);
+    CHECK(fabs(sweep.requested_busy_max - 0.25) < 1e-12);
+
+    // An E sweep whose E cluster was busy throughout, with P clusters whose
+    // states account for little of the time: the missing time might have
+    // been busy, so nothing is known.
+    CHECK(place_with(BM_CHASE_CORE_E, 1000, 1000, 100, 300, 0, 400, &sweep) ==
+          BM_CHASE_PLACEMENT_UNKNOWN);
+    CHECK(fabs(sweep.clusters[1].missing - 0.7) < 1e-12);
+    CHECK(fabs(sweep.other_busy_max - 1.4) < 1e-12);
+
+    // The same with the P clusters accounted for and quiet: ok.
+    CHECK(place_with(BM_CHASE_CORE_E, 1000, 1000, 100, 1000, 0, 1000,
+                     &sweep) == BM_CHASE_PLACEMENT_OK);
+
+    // A requested kind whose missing time could make up half: not wrong.
+    CHECK(place_with(BM_CHASE_CORE_P, 900, 1000, 0, 400, 0, 1000, &sweep) ==
+          BM_CHASE_PLACEMENT_UNKNOWN);
+
+    // No residency leaves the sweep as it was.
+    bm_clock_snapshot empty;
+    memset(&empty, 0, sizeof empty);
+    memset(&sweep, 0, sizeof sweep);
+    bm_chase_place(&empty, BM_CHASE_CORE_P, &sweep);
+    CHECK(sweep.cluster_count == 0 &&
+          sweep.placement == BM_CHASE_PLACEMENT_UNKNOWN);
+    CHECK(strcmp(bm_chase_placement_name(BM_CHASE_PLACEMENT_WRONG), "wrong") ==
+          0);
+}
+
+static void check_options(void)
+{
+    bm_chase_options options = bm_chase_options_default();
+    CHECK(options.core == BM_CHASE_CORE_P);
+    CHECK(options.pattern == BM_CHASE_RANDOM);
+    CHECK(options.min_bytes == 4096);
+    CHECK(options.max_bytes == 1ull << 30);
+    CHECK(options.loads == 1u << 20);
+    CHECK(options.samples == 21);
+    CHECK(strcmp(bm_chase_pattern_name(BM_CHASE_PAGE_LOCAL), "page-local") ==
+          0);
+    CHECK(bm_chase_pattern_name((bm_chase_pattern)3) == NULL);
+    CHECK(strcmp(bm_chase_core_name(BM_CHASE_CORE_E), "e") == 0);
+
+    bm_chase_sweep sweep;
+    CHECK(bm_cpu_chase_measure(NULL, &sweep) == BM_ERR_ARG);
+    bm_chase_options bad = options;
+    bad.loads = 100;
+    CHECK(bm_cpu_chase_measure(&bad, &sweep) == BM_ERR_ARG);
+    bad = options;
+    bad.samples = 4;
+    CHECK(bm_cpu_chase_measure(&bad, &sweep) == BM_ERR_ARG);
+    bad = options;
+    bad.core = (bm_chase_core)2;
+    CHECK(bm_cpu_chase_measure(&bad, &sweep) == BM_ERR_ARG);
+    bad = options;
+    bad.max_bytes = 2048;
+    CHECK(bm_cpu_chase_measure(&bad, &sweep) == BM_ERR_ARG);
+    bad = options;
+    bad.max_bytes = 1ull << 40;
+    CHECK(bm_cpu_chase_measure(&bad, &sweep) == BM_ERR_RANGE);
+
+    // The memory bound allows exactly the machine's memory and nothing past
+    // it, checked without allocating either.
+    uint64_t memory = 0;
+    size_t length = sizeof memory;
+    CHECK(sysctlbyname("hw.memsize", &memory, &length, NULL, 0) == 0);
+    CHECK(bm_chase_options_check(&options) == BM_OK);
+    CHECK(bm_chase_options_check(NULL) == BM_ERR_ARG);
+    bad = options;
+    bad.max_bytes = memory;
+    CHECK(bm_chase_options_check(&bad) == BM_OK);
+    bad.max_bytes = memory + 1;
+    CHECK(bm_chase_options_check(&bad) == BM_ERR_RANGE);
+    bad.loads = 100;
+    CHECK(bm_chase_options_check(&bad) == BM_ERR_ARG);
+}
+
+// Each paging bound fails a size alone, at its edge, while the other holds.
+static void check_paging_bounds(void)
+{
+    const uint64_t events = 10;
+    const uint64_t edge_ns = events * BM_CHASE_FAULT_NS * 100;
+    const uint64_t edge_loads = events * BM_CHASE_LOADS_PER_FAULT;
+    double share = 0.0;
+    CHECK(bm_chase_paging_valid(events, edge_ns, edge_loads, &share));
+    CHECK(fabs(share - BM_CHASE_FAULT_SHARE) < 1e-12);
+    CHECK(!bm_chase_paging_valid(events, edge_ns - 1, UINT64_MAX / 2, &share));
+    CHECK(share > BM_CHASE_FAULT_SHARE);
+    CHECK(!bm_chase_paging_valid(events, UINT64_MAX / 2, edge_loads - 1, NULL));
+    CHECK(bm_chase_paging_valid(0, 1, 0, &share) && share == 0.0);
+    CHECK(!bm_chase_paging_valid(0, 0, 1u << 20, &share) && isinf(share));
+}
+
+static const char *param(const bm_result *result, const char *key)
+{
+    for (size_t i = 0; i < result->param_count; i++) {
+        if (strcmp(result->params[i].key, key) == 0) {
+            return result->params[i].value;
+        }
+    }
+    return "";
+}
+
+// A size's clock is "none", or the sweep's value to three decimals within
+// what the cluster's states allow.
+static void check_clock_param(const bm_result *result, double ghz, double low,
+                              double high)
+{
+    const char *text = param(result, "ghz");
+    if (strcmp(text, "none") == 0) {
+        CHECK(ghz == 0.0);
+        return;
+    }
+    CHECK(ghz >= low && ghz <= high);
+    CHECK(fabs(strtod(text, NULL) - ghz) < 0.0005);
+}
+
+// Clock readings and a time for bm_chase_warm_up: each reading takes the
+// next value, the last one again once they run out, and advances the time by
+// step_ns.
+typedef struct warm_script {
+    const double *ghz;
+    size_t count;
+    size_t reads;
+    uint64_t now;
+    uint64_t step_ns;
+} warm_script;
+
+static double script_read(void *ctx)
+{
+    warm_script *script = ctx;
+    size_t at = script->reads < script->count ? script->reads : script->count - 1;
+    script->reads++;
+    script->now += script->step_ns;
+    return script->ghz[at];
+}
+
+static uint64_t script_now(void *ctx)
+{
+    return ((warm_script *)ctx)->now;
+}
+
+static double warm_run(bm_chase_core core, uint64_t limit_ns, double floor_ghz,
+                       double top_ghz, const double *ghz, size_t count,
+                       size_t *reads)
+{
+    warm_script script = {ghz, count, 0, 0, 1000000};
+    bm_chase_warm_source source = {script_read, script_now, &script};
+    double got = bm_chase_warm_up(core, limit_ns, floor_ghz, top_ghz, &source);
+    *reads = script.reads;
+    return got;
+}
+
+// The warm-up rule as cpu_cache.h states it, with the M4 Pro's P cluster
+// (1.26 to 4.512 GHz) and E cluster (1.02 to 2.592 GHz), one reading a
+// millisecond.
+static void check_warm_up(void)
+{
+    size_t reads = 0;
+    const uint64_t limit = 100000000;
+
+    // A P core spins past readings below 97% of its fastest state, 4.377 GHz,
+    // and stops at the first one above it.
+    const double rising[] = {3.0, 4.0, 4.4, 4.5};
+    CHECK(warm_run(BM_CHASE_CORE_P, limit, 1.26, 4.512, rising, 4, &reads) ==
+          4.4);
+    CHECK(reads == 3);
+
+    // For at most limit_ns, then it keeps the last reading.
+    const double stuck[] = {4.0};
+    CHECK(warm_run(BM_CHASE_CORE_P, 10000000, 1.26, 4.512, stuck, 1, &reads) ==
+          4.0);
+    CHECK(reads >= 10 && reads <= 12);
+
+    // An E core takes one reading, however slow.
+    CHECK(warm_run(BM_CHASE_CORE_E, limit, 1.02, 2.592, rising, 4, &reads) ==
+          3.0);
+    CHECK(reads == 1);
+
+    // A reading below the cluster's lowest state is taken again.
+    const double preempted[] = {0.5, 0.6, 1.2, 2.0};
+    CHECK(warm_run(BM_CHASE_CORE_E, limit, 1.02, 2.592, preempted, 4, &reads) ==
+          1.2);
+    CHECK(reads == 3);
+
+    // Up to three times, then it is unknown.
+    const double low[] = {0.5, 0.5, 0.5, 0.5, 2.0};
+    CHECK(warm_run(BM_CHASE_CORE_E, limit, 1.02, 2.592, low, 5, &reads) == 0.0);
+    CHECK(reads == 1 + BM_CHASE_WARM_RETAKES);
+    const double last[] = {0.5, 0.5, 0.5, 1.02};
+    CHECK(warm_run(BM_CHASE_CORE_E, limit, 1.02, 2.592, last, 4, &reads) ==
+          1.02);
+
+    // A P core spins on past an unknown reading.
+    const double lost[] = {0.4, 0.4, 0.4, 0.4, 4.5};
+    CHECK(warm_run(BM_CHASE_CORE_P, limit, 1.26, 4.512, lost, 5, &reads) ==
+          4.5);
+    CHECK(reads == 5);
+
+    // Without the tables neither part applies.
+    const double slow[] = {0.3, 4.5};
+    CHECK(warm_run(BM_CHASE_CORE_P, limit, 0.0, 0.0, slow, 2, &reads) == 0.3);
+    CHECK(reads == 1);
+    CHECK(bm_chase_warm_up(BM_CHASE_CORE_P, limit, 1.26, 4.512, NULL) == 0.0);
+}
+
+// A size's warm_ghz: unknown, or a clock from low to high GHz. Only a reading
+// that was not preempted is judged.
+static void check_warm_param(const bm_result *result, double low, double high)
+{
+    const char *text = param(result, "warm_ghz");
+    if (strcmp(text, "none") == 0) {
+        return;
+    }
+    double warm = strtod(text, NULL);
+    CHECK(warm >= low && warm <= high);
+}
+
+// One size on a P core, timed for real.
+static int chase_one(uint64_t bytes, double *latency, bm_chase_sweep *sweep)
+{
+    bm_chase_options options = bm_chase_options_default();
+    options.min_bytes = bytes;
+    options.max_bytes = bytes;
+    bm_status status = bm_cpu_chase_measure(&options, sweep);
+    CHECK(status == BM_OK);
+    if (status != BM_OK) {
+        return 0;
+    }
+    CHECK(sweep->count == 1);
+    const bm_result *result = &sweep->results[0];
+    CHECK(result->samples.count == BM_CHASE_SAMPLES);
+    CHECK(strcmp(param(result, "cycle_len"), param(result, "slots")) == 0);
+    CHECK(result->attachment_count == 3);
+    CHECK(sweep->locked_bytes == bytes);
+    CHECK(strcmp(param(result, "locked"), "true") == 0);
+    check_clock_param(result, sweep->ghz[0], 1.0, 5.0);
+    check_warm_param(result, 1.0, 5.0);
+    *latency = sweep->latency_ns[0];
+    printf("%s latency_ns=%.3f ghz=%s warm_ghz=%s cycle_len=%s "
+           "locked_bytes=%" PRIu64 " placement=%s\n",
+           result->name, *latency, param(result, "ghz"),
+           param(result, "warm_ghz"),
+           param(result, "cycle_len"), sweep->locked_bytes,
+           bm_chase_placement_name(sweep->placement));
+    return 1;
+}
+
+// A buffer mapped from a file: msync with MS_SYNC and MS_INVALIDATE writes
+// its pages back and unmaps them, and the next load of each faults it back in
+// with its contents, which is what a page the system reclaims costs.
+typedef struct pager {
+    void *buffer;
+    size_t bytes;
+    atomic_int stop;
+    _Atomic uint64_t passes;
+} pager;
+
+static void *invalidate(void *ctx)
+{
+    pager *job = ctx;
+    while (!atomic_load(&job->stop)) {
+        msync(job->buffer, job->bytes, MS_SYNC | MS_INVALIDATE);
+        atomic_fetch_add(&job->passes, 1);
+        usleep(1000);
+    }
+    return NULL;
+}
+
+static void check_paging(void)
+{
+    const size_t bytes = 4u << 20;
+    char path[] = "/tmp/test_cpu_chase.XXXXXX";
+    int fd = mkstemp(path);
+    CHECK(fd >= 0);
+    if (fd < 0) {
+        return;
+    }
+    unlink(path);
+    void *buffer = MAP_FAILED;
+    if (ftruncate(fd, (off_t)bytes) == 0) {
+        buffer = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    }
+    close(fd);
+    CHECK(buffer != MAP_FAILED);
+    if (buffer == MAP_FAILED) {
+        return;
+    }
+
+    // The clean run is long enough that the process's own faults, such as a
+    // sanitizer's, stay under both bounds; the paged run is short because
+    // every load in it may fault.
+    bm_chase_options options = bm_chase_options_default();
+    options.samples = 9;
+    bm_timer_test test;
+    CHECK(bm_timer_measure(&test, NULL) == BM_OK);
+
+    bm_result clean;
+    bm_result paged;
+    bm_result_init(&clean);
+    CHECK(bm_chase_time_size(&options, buffer, bytes, &test, &clean) == BM_OK);
+    bm_result_free(&clean);
+    bm_result_init(&clean);
+    bm_result_init(&paged);
+    CHECK(bm_chase_time_size(&options, buffer, bytes, &test, &clean) == BM_OK);
+    options.loads = 1u << 16;
+
+    pager job = {buffer, bytes, 0, 0};
+    pthread_t thread;
+    int started = pthread_create(&thread, NULL, invalidate, &job) == 0;
+    CHECK(started);
+    if (started) {
+        while (atomic_load(&job.passes) == 0) {
+            usleep(100);
+        }
+        CHECK(bm_chase_time_size(&options, buffer, bytes, &test, &paged) ==
+              BM_OK);
+        atomic_store(&job.stop, 1);
+        pthread_join(thread, NULL);
+    }
+    printf("clean: latency_ns=%s page_reclaims=%s page_faults=%s "
+           "fault_share=%s valid=%s\n",
+           param(&clean, "latency_ns"), param(&clean, "page_reclaims"),
+           param(&clean, "page_faults"), param(&clean, "fault_share"),
+           param(&clean, "valid"));
+    printf("paged: latency_ns=%s page_reclaims=%s page_faults=%s "
+           "fault_share=%s valid=%s passes=%" PRIu64 "\n",
+           param(&paged, "latency_ns"), param(&paged, "page_reclaims"),
+           param(&paged, "page_faults"), param(&paged, "fault_share"),
+           param(&paged, "valid"), atomic_load(&job.passes));
+    CHECK(strcmp(param(&clean, "valid"), "true") == 0);
+    CHECK(strcmp(param(&clean, "cycle_len"), param(&clean, "slots")) == 0);
+    double ticks = strtod(param(&clean, "min_region_ticks"), NULL);
+    double tick_ns = test.clocks[BM_CLOCK_ABSOLUTE].tick_ns;
+    CHECK(fabs(ticks * tick_ns - (double)clean.summary.min) <
+          1e-6 * (double)clean.summary.min);
+    CHECK(strcmp(param(&paged, "valid"), "false") == 0);
+    CHECK(strcmp(param(&paged, "cycle_len"), param(&paged, "slots")) == 0);
+    bm_result_free(&clean);
+    bm_result_free(&paged);
+    munmap(buffer, bytes);
+}
+
+// A short E sweep. Its residency is too short to tell the clusters apart
+// reliably, so placement must only not read wrong; what shows where it ran is
+// the L1 latency, three cycles at the E cluster's lower clock: at least 1.3
+// times p_l1_ns, the P sweep's at 4 KiB. Without the process mark the thread
+// runs on a P core and reads the P latency.
+static void check_e_placement(double p_l1_ns)
+{
+    bm_chase_options options = bm_chase_options_default();
+    options.core = BM_CHASE_CORE_E;
+    options.max_bytes = 64u << 10;
+    bm_chase_sweep sweep;
+    CHECK(bm_cpu_chase_measure(&options, &sweep) == BM_OK);
+    CHECK(sweep.count > 0);
+    double e_l1_ns = sweep.count > 0 ? sweep.latency_ns[0] : 0.0;
+    for (size_t k = 0; k < sweep.count; k++) {
+        check_clock_param(&sweep.results[k], sweep.ghz[k], 1.0, 2.6);
+        check_warm_param(&sweep.results[k], 1.0, 2.7);
+    }
+    printf("e: l1_ns=%.3f ghz=%s p_l1_ns=%.3f requested_busy=%.3f..%.3f "
+           "other_busy=%.3f..%.3f placement=%s wall_s=%.2f\n",
+           e_l1_ns, sweep.count > 0 ? param(&sweep.results[0], "ghz") : "none",
+           p_l1_ns, sweep.requested_busy, sweep.requested_busy_max,
+           sweep.other_busy, sweep.other_busy_max,
+           bm_chase_placement_name(sweep.placement),
+           (double)sweep.wall_ns / 1e9);
+    CHECK(sweep.cluster_count > 0);
+    CHECK(sweep.placement != BM_CHASE_PLACEMENT_WRONG);
+    CHECK(e_l1_ns >= 1.3 * p_l1_ns);
+    bm_chase_sweep_free(&sweep);
+}
+
+// A cluster with the states IOReport names on the M4 Pro: DOWN, IDLE, then
+// count performance states named V0P<count - 1> up to V<count - 1>P0, each with
+// the milliseconds in ms at its index, DOWN and IDLE first.
+static void fill_states(bm_clock_snapshot *snapshot, const char *name,
+                        size_t count, const double *ms)
+{
+    bm_cpu_cluster *cluster =
+        &snapshot->cpu_clusters[snapshot->cpu_cluster_count++];
+    snprintf(cluster->name, sizeof cluster->name, "%s", name);
+    cluster->state_count = count == 0 ? 0 : count + 2;
+    for (size_t s = 0; s < cluster->state_count; s++) {
+        char *state = cluster->states[s].name;
+        size_t size = sizeof cluster->states[s].name;
+        if (s < 2) {
+            snprintf(state, size, "%s", s == 0 ? "DOWN" : "IDLE");
+        } else {
+            snprintf(state, size, "V%zuP%zu", s - 2, count - 1 - (s - 2));
+        }
+        cluster->states[s].residency_ns = (uint64_t)(ms[s] * 1e6);
+    }
+}
+
+// The clock of a size from residencies two P sweeps recorded on the M4 Pro,
+// with the frequencies this machine's I/O registry gives.
+static void check_size_ghz(void)
+{
+    double e_at_14m[9] = {0, 322.32, 57.52, 4.45, 4.33, 6.19, 4.44, 0, 4.52};
+    double down[21] = {296.08, 0.02, 0.26};
+    double busy[21] = {0, 106.97, 0.23, 0, 0, 0, 0, 0.04};
+    busy[20] = 296.53;
+    bm_clock_snapshot snapshot;
+    memset(&snapshot, 0, sizeof snapshot);
+    snapshot.has_cpu_residency = 1;
+    fill_states(&snapshot, "ECPU", 7, e_at_14m);
+    fill_states(&snapshot, "PCPU", 19, down);
+    fill_states(&snapshot, "PCPU1", 19, busy);
+    double p_ghz = bm_chase_size_ghz(&snapshot, BM_CHASE_CORE_P);
+    double e_ghz = bm_chase_size_ghz(&snapshot, BM_CHASE_CORE_E);
+    printf("size_ghz: p=%.4f e=%.4f\n", p_ghz, e_ghz);
+    CHECK(p_ghz > 4.50 && p_ghz <= 4.512);
+    // The E cluster's performance states hold a fifth of the span.
+    CHECK(e_ghz == 0.0);
+
+    // The cluster that ran the thread reports no states, and the other a
+    // fraction of a millisecond at its lowest clock: no clock, not 1.26 GHz.
+    double e_at_16m[9] = {0, 409.85, 55.4, 1.15, 0, 0.88, 0, 0, 0.48};
+    double idle[21] = {287.9, 179.26, 0.49};
+    memset(&snapshot, 0, sizeof snapshot);
+    snapshot.has_cpu_residency = 1;
+    fill_states(&snapshot, "ECPU", 7, e_at_16m);
+    fill_states(&snapshot, "PCPU", 0, idle);
+    fill_states(&snapshot, "PCPU1", 19, idle);
+    CHECK(bm_chase_size_ghz(&snapshot, BM_CHASE_CORE_P) == 0.0);
+
+    // The cluster that ran the thread reports no time, and the other P
+    // cluster is busy at its lowest clock with other work: the first could
+    // have held the thread, so no clock.
+    double none[21] = {0};
+    double ms_e[9] = {0, 64, 1};
+    double other_low[21] = {0, 25, 40};
+    memset(&snapshot, 0, sizeof snapshot);
+    snapshot.has_cpu_residency = 1;
+    fill_states(&snapshot, "ECPU", 7, ms_e);
+    fill_states(&snapshot, "PCPU", 19, none);
+    fill_states(&snapshot, "PCPU1", 19, other_low);
+    CHECK(bm_chase_size_ghz(&snapshot, BM_CHASE_CORE_P) == 0.0);
+
+    // Both P clusters read busy, at 4512 MHz and at 1260: no clock.
+    double top[21] = {0, 5};
+    top[20] = 60;
+    double idle_low[21] = {0, 3, 62};
+    memset(&snapshot, 0, sizeof snapshot);
+    snapshot.has_cpu_residency = 1;
+    fill_states(&snapshot, "ECPU", 7, ms_e);
+    fill_states(&snapshot, "PCPU", 19, top);
+    fill_states(&snapshot, "PCPU1", 19, idle_low);
+    CHECK(bm_chase_size_ghz(&snapshot, BM_CHASE_CORE_P) == 0.0);
+
+    // The other P cluster's states add up to twice the interval, so the
+    // thread's cluster falls under half of that span: it could still have
+    // held the thread, so no clock.
+    double doubled[21] = {0, 0, 130};
+    memset(&snapshot, 0, sizeof snapshot);
+    snapshot.has_cpu_residency = 1;
+    fill_states(&snapshot, "ECPU", 7, ms_e);
+    fill_states(&snapshot, "PCPU", 19, top);
+    fill_states(&snapshot, "PCPU1", 19, doubled);
+    CHECK(bm_chase_size_ghz(&snapshot, BM_CHASE_CORE_P) == 0.0);
+
+    // An E sweep whose thread ran on a P core while the E cluster was busy
+    // with other work reads the E cluster's clock: the residency cannot tell.
+    double e_busy[9] = {0, 1, 64};
+    double p_busy[21] = {0, 1};
+    p_busy[20] = 64;
+    memset(&snapshot, 0, sizeof snapshot);
+    snapshot.has_cpu_residency = 1;
+    fill_states(&snapshot, "ECPU", 7, e_busy);
+    fill_states(&snapshot, "PCPU", 19, p_busy);
+    CHECK(fabs(bm_chase_size_ghz(&snapshot, BM_CHASE_CORE_E) - 1.020) < 1e-9);
+
+    // An E cluster busy at its lowest state reads that state's 1020 MHz.
+    double low[9] = {0, 1.0, 60.0};
+    memset(&snapshot, 0, sizeof snapshot);
+    snapshot.has_cpu_residency = 1;
+    fill_states(&snapshot, "ECPU", 7, low);
+    CHECK(fabs(bm_chase_size_ghz(&snapshot, BM_CHASE_CORE_E) - 1.020) < 1e-9);
+    snapshot.has_cpu_residency = 0;
+    CHECK(bm_chase_size_ghz(&snapshot, BM_CHASE_CORE_E) == 0.0);
+    CHECK(bm_chase_size_ghz(NULL, BM_CHASE_CORE_E) == 0.0);
+}
+
+static void check_hw(void)
+{
+    check_size_ghz();
+    bm_chase_sweep small = {0};
+    bm_chase_sweep large = {0};
+    double near = 0.0;
+    double far = 0.0;
+    if (chase_one(4096, &near, &small) && chase_one(256u << 20, &far, &large)) {
+        CHECK(near > 0.0);
+        CHECK(far >= 10.0 * near);
+        printf("ratio=%.1f\n", far / near);
+    }
+    bm_chase_sweep_free(&small);
+    bm_chase_sweep_free(&large);
+    check_paging();
+    check_e_placement(near);
+}
+
 int main(int argc, char **argv)
 {
-    (void)argc;
-    (void)argv;
-    check_sizes();
-    check_chains();
-    check_detect();
+    if (argc > 1 && strcmp(argv[1], "hw") == 0) {
+        check_hw();
+    } else {
+        check_sizes();
+        check_chains();
+        check_detect();
+        check_placement();
+        check_options();
+        check_paging_bounds();
+        check_warm_up();
+    }
     if (failures != 0) {
         fprintf(stderr, "%d checks failed\n", failures);
         return EXIT_FAILURE;
