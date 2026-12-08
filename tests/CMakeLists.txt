@@ -33,6 +33,25 @@ add_test(NAME test_results_json_locale COMMAND test_results_json --locale)
 set_tests_properties(test_results_json_locale PROPERTIES SKIP_RETURN_CODE 77)
 bm_add_test(test_summary SOURCES test_summary.c)
 
+bm_add_test(test_timer SOURCES test_timer.c)
+
+# The GPU half of the timer needs Metal, so it is its own binary and carries the
+# label that keeps a run without a GPU from taking it.
+bm_add_test(test_timer_gpu SOURCES test_timer_gpu.m LABELS hw)
+target_compile_options(test_timer_gpu PRIVATE
+  $<$<COMPILE_LANGUAGE:OBJC>:-fobjc-arc>)
+target_compile_definitions(test_timer_gpu PRIVATE
+  BM_KERNEL_PATH="${CMAKE_SOURCE_DIR}/tests/kernels/empty.metal")
+target_link_libraries(test_timer_gpu PRIVATE
+  "-framework Metal"
+  "-framework Foundation")
+
+# No timing can see a missing barrier before a counter read, so this reads the
+# built library's instructions instead. It needs otool, not the hardware.
+add_test(NAME test_timer_isb
+  COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/check_isb.sh $<TARGET_FILE:baremetal>)
+set_tests_properties(test_timer_isb PROPERTIES SKIP_RETURN_CODE 77)
+
 # It fills a document with samples whose answer is known, so the writing can be
 # timed and the numbers compared elsewhere. It asserts nothing itself, so it is
 # not a test.
