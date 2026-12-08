@@ -21,6 +21,16 @@ enable_testing()
 
 set(BAREMETAL_WARNINGS -Wall -Wextra -Werror)
 
+# A sanitizer build proves that parsing hostile bytes reads nothing it did not
+# check. Pass -DBM_SANITIZE=address to build every target with it.
+set(BM_SANITIZE "" CACHE STRING
+  "Sanitizer to build everything with, such as address, or empty for none")
+if(BM_SANITIZE)
+  set(BM_SANITIZE_FLAGS -fsanitize=${BM_SANITIZE} -fno-omit-frame-pointer)
+  add_compile_options(${BM_SANITIZE_FLAGS})
+  add_link_options(${BM_SANITIZE_FLAGS})
+endif()
+
 # One line per library source file.
 set(BAREMETAL_SOURCES
   src/device.m
