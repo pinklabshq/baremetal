@@ -180,6 +180,10 @@ target_compile_definitions(disasm PRIVATE
 
 bm_add_test(test_asm SOURCES test_asm.c)
 target_compile_definitions(test_asm PRIVATE
-  BM_CORPUS_DIR="${CMAKE_SOURCE_DIR}/tests/corpus")
+  BM_BINARY="$<TARGET_FILE:bm>"
+  BM_CORPUS_DIR="${CMAKE_SOURCE_DIR}/tests/corpus"
+  BM_ASM_ERRORS_DIR="${CMAKE_SOURCE_DIR}/tests/isa/asm-errors")
+add_dependencies(test_asm bm)
 add_test(NAME asm_roundtrip COMMAND test_asm roundtrip)
 add_test(NAME asm_fuzz COMMAND test_asm fuzz)
+add_test(NAME asm_error_files COMMAND test_asm errors)

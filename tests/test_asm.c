@@ -3,6 +3,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
 #include <baremetal/isa.h>
 
@@ -252,6 +254,90 @@ static void check_fuzz(void)
            bm_isa_g16_count);
 }
 
+// Runs bm gpu asm with arguments and redirections and checks it exits 2 and
+// prints exactly want on stderr.
+static void check_command(const char *arguments, const char *want)
+{
+    char output[] = "/tmp/bm-asm-error-XXXXXX";
+    int fd = mkstemp(output);
+    if (fd < 0) {
+        CHECK(0, "errors: mkstemp failed");
+        return;
+    }
+    close(fd);
+    char command[4096];
+    snprintf(command, sizeof command, "'%s' gpu asm %s 2>'%s' >/dev/null",
+             BM_BINARY, arguments, output);
+    int code = system(command);
+    size_t stderr_size = 0;
+    char *printed = read_file(output, &stderr_size);
+    CHECK(code != -1 && WIFEXITED(code) && WEXITSTATUS(code) == 2,
+          "errors: bm gpu asm %s did not exit 2", arguments);
+    CHECK(printed != NULL && strcmp(printed, want) == 0,
+          "errors: bm gpu asm %s printed '%s'", arguments,
+          printed ? printed : "");
+    free(printed);
+    remove(output);
+}
+
+// Each file in the errors directory names, in a comment on any line, the line
+// it fails on and the message: "; error: <line>: <message>". Each is checked
+// through the library, through bm gpu asm reading the file, and through
+// bm gpu asm reading it from stdin.
+static void check_error_files(void)
+{
+    DIR *dir = opendir(BM_ASM_ERRORS_DIR);
+    CHECK(dir != NULL, "errors: cannot open %s", BM_ASM_ERRORS_DIR);
+    if (dir == NULL) {
+        return;
+    }
+    size_t files = 0;
+    struct dirent *entry;
+    while ((entry = readdir(dir)) != NULL) {
+        size_t length = strlen(entry->d_name);
+        if (length <= 2 || strcmp(entry->d_name + length - 2, ".s") != 0) {
+            continue;
+        }
+        files++;
+        char path[1024];
+        snprintf(path, sizeof path, "%s/%s", BM_ASM_ERRORS_DIR, entry->d_name);
+        size_t size = 0;
+        char *text = read_file(path, &size);
+        char want[256] = "";
+        const char *header = text ? strstr(text, "; error: ") : NULL;
+        if (header == NULL || sscanf(header, "; error: %255[^\n]", want) != 1) {
+            CHECK(0, "errors: %s has no '; error:' header", entry->d_name);
+            free(text);
+            continue;
+        }
+        unsigned char *bytes = NULL;
+        size_t out = 0;
+        size_t count = 0;
+        bm_isa_asm_error error;
+        bm_status status =
+            bm_isa_assemble(text, size, &bytes, &out, &count, &error);
+        char got[256];
+        snprintf(got, sizeof got, "%zu: %s", error.line, error.message);
+        CHECK(status == BM_ERR_FORMAT && strcmp(got, want) == 0,
+              "errors: %s gave '%s', expected '%s'", entry->d_name,
+              status == BM_OK ? "no error" : got, want);
+        free(bytes);
+        free(text);
+
+        char arguments[1100];
+        char line[1300];
+        snprintf(arguments, sizeof arguments, "'%s' -o /dev/null", path);
+        snprintf(line, sizeof line, "%s:%s\n", path, want);
+        check_command(arguments, line);
+        snprintf(arguments, sizeof arguments, "- -o /dev/null <'%s'", path);
+        snprintf(line, sizeof line, "<stdin>:%s\n", want);
+        check_command(arguments, line);
+    }
+    closedir(dir);
+    CHECK(files > 0, "errors: no files");
+    printf("errors files=%zu\n", files);
+}
+
 static void check_same(const char *a, const char *b, const char *what)
 {
     unsigned char *first = NULL;
@@ -328,10 +414,12 @@ int main(int argc, char **argv)
         check_roundtrip();
     } else if (strcmp(mode, "fuzz") == 0) {
         check_fuzz();
+    } else if (strcmp(mode, "errors") == 0) {
+        check_error_files();
     } else if (strcmp(mode, "syntax") == 0) {
         check_syntax();
     } else {
-        fprintf(stderr, "usage: test_asm [roundtrip|fuzz|syntax]\n");
+        fprintf(stderr, "usage: test_asm [roundtrip|fuzz|errors|syntax]\n");
         return 2;
     }
     if (failures != 0) {

@@ -1,0 +1,6 @@
+; error: 6: 1.50000001f is not exactly 1.5f
+unk_03000700000000000000 unk1=0xc000000004000
+stop
+.pad 50
+sr 160
+ffma r2, 1.50000001f, r0
