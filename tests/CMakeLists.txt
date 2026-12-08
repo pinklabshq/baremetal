@@ -136,3 +136,11 @@ add_test(NAME gpu_dispatch_hw COMMAND test_gpu_dispatch hw)
 set_tests_properties(gpu_dispatch_hw PROPERTIES LABELS hw)
 target_compile_definitions(test_gpu_dispatch PRIVATE
   BM_KERNEL_PATH="${CMAKE_SOURCE_DIR}/tests/kernels/dispatch.metal")
+
+bm_add_test(isa_length SOURCES test_isa_length.c)
+target_compile_definitions(isa_length PRIVATE
+  BM_BINARY="$<TARGET_FILE:bm>"
+  BM_CORPUS_DIR="${CMAKE_SOURCE_DIR}/tests/corpus"
+  BM_DOC_PATH="${CMAKE_SOURCE_DIR}/docs/isa/g16.md")
+add_dependencies(isa_length bm)
+add_test(NAME isa_consistency COMMAND isa_length consistency)
