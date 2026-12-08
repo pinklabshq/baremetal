@@ -30,6 +30,8 @@ const char *bm_status_str(bm_status status)
         return "not a finite number";
     case BM_ERR_MEMORY:
         return "out of memory";
+    case BM_ERR_MISMATCH:
+        return "output matches no expected value";
     }
     return "unknown status";
 }

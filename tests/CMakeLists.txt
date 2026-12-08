@@ -64,3 +64,7 @@ set_tests_properties(corpus_check PROPERTIES TIMEOUT 60)
 
 bm_add_test(test_patch_test SOURCES test_patch_test.c)
 target_include_directories(test_patch_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
+add_test(NAME patch_test_hw COMMAND test_patch_test hw)
+set_tests_properties(patch_test_hw PROPERTIES LABELS hw)
+target_compile_definitions(test_patch_test PRIVATE
+  BM_KERNEL_PATH="${CMAKE_SOURCE_DIR}/tests/kernels/scale.metal")
