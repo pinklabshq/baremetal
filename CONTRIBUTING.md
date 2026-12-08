@@ -62,7 +62,10 @@ code.
   The CPU clocks and the timer self-test go with `timer_cpu.c`, the GPU half
   with `timer_gpu.m`, and the run policy with `run_policy.c`. Timing a GPU
   dispatch four ways is Objective-C in `gpu_dispatch.m`; it and `timer_gpu.m`
-  are the timing code that needs a GPU. The clock and power snapshot goes with
+  are the timing code that needs a GPU. Memory bandwidth is C in
+  `mem_bandwidth.c` for the CPU, with the byte counts, the closed form and the
+  result parameters both sides share, and Objective-C in `gpu_bandwidth.m` for
+  the GPU. The clock and power snapshot goes with
   `clocks.m`, which reads IOReport through `dlopen` of
   `/usr/lib/libIOReport.dylib` and declares the entry points it calls itself,
   since the library has no public header, and the `--sudo-power` path, which
@@ -74,7 +77,8 @@ code.
   `cmd_gpu.c` does. A subcommand there is a static function in that file, like
   `corpus` and `run-corpus`, or a file of its own that the table reaches through
   a prototype, like `patch-test` in `cmd_gpu_patch.c` and `dispatch` in
-  `cmd_gpu_dispatch.c`. `info` lives in `main.c`.
+  `cmd_gpu_dispatch.c`. `cmd_mem.c` is a second such group, whose `bandwidth`
+  is a static function in that file. `info` lives in `main.c`.
 - `tests/` holds one program per subject, or two when only part of a subject
   needs the GPU, so the other part runs without the `hw` label, added with
   `bm_add_test(<name> SOURCES <files...> [LABELS <labels...>])` in
@@ -87,8 +91,9 @@ code.
   it, such as `check_isb.sh`, is a script registered with `add_test`.
 - `tests/kernels/` holds the Metal sources the tests, the commands and the
   examples in the README compile at runtime. `dispatch.metal` is the same bytes
-  as the source `gpu_dispatch.m` embeds, which `test_gpu_dispatch` checks, so
-  the two change together.
+  as the source `gpu_dispatch.m` embeds, which `test_gpu_dispatch` checks, and
+  `stream.metal` the same bytes as `gpu_bandwidth.m` embeds, which
+  `test_bandwidth` checks, so each pair changes together.
 - `docs/isa/` holds what this machine showed about the GPU's binary formats,
   one page per format, with every offset and the evidence for it.
 - `schema/` holds one JSON Schema per document version. A format and the code

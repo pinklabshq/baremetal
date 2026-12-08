@@ -18,6 +18,9 @@ load. `bm gpu dispatch` uses the timers to measure what a GPU dispatch costs
 four ways: a roundtrip from commit to completion handler, split into submit,
 GPU and delivery; the GPU's own time; a batch of dispatches in one encoder,
 with a fitted cost per dispatch; and one command buffer per dispatch.
+`bm mem bandwidth` measures memory bandwidth on the CPU and the GPU with
+STREAM's copy, scale, add and triad, across array sizes and thread counts, and
+checks every run against STREAM's closed-form values.
 
 Two rules hold everywhere in this repository: every number ships with its raw
 samples, and every decoded instruction is confirmed on hardware.
@@ -48,8 +51,10 @@ sudo that refuses or hangs, build hand-made layouts, sweep the parser over
 every truncation of one, write an image through a
 temporary file, search synthetic buffers for the constant `bm gpu patch-test`
 replaces, replace it only where it appears once, decide the verdict from
-synthetic outputs, check the report it writes, and check the dispatch fit, its
-drift rule and the dispatch options it refuses. One of them reads the built
+synthetic outputs, check the report it writes, check the dispatch fit, its
+drift rule and the dispatch options it refuses, and check the STREAM byte
+counts, the GB/s conversion, the closed-form values, the cluster summary and
+the bandwidth options it refuses. One of them reads the built
 library with `otool` to check that every counter read sits behind an `isb`, and
 skips when `otool` is missing.
 `-DBM_SANITIZE=address` builds every target with AddressSanitizer, which is how
@@ -462,6 +467,81 @@ the next partway through, and `drift` reports that in any mode,
 IOKit trap that hands command buffers to the GPU driver; delivery, the wait for
 the completion notification, is the largest part whenever it sits at 55 µs.
 
+`bm mem bandwidth` runs STREAM's four operations over three arrays a, b and c
+with the scalar 3: copy (`c = a`), scale (`b = 3c`), add (`c = a + b`) and
+triad (`a = b + 3c`). It prints one line per operation, target, size and,
+on the CPU, thread count:
+
+```sh
+$ ./build/bm mem bandwidth --json-out /tmp/bandwidth.json
+mem.stream.copy.cpu size=1MiB threads=1 clusters=ECPU+PCPU1 median_gbs=160.8 fraction_of_273=0.589 validated=true drift=false
+...
+mem.stream.triad.cpu size=512MiB threads=1 clusters=PCPU1 median_gbs=117.9 fraction_of_273=0.432 validated=true drift=false
+...
+mem.stream.triad.cpu size=512MiB threads=10 clusters=ECPU+PCPU+PCPU1 median_gbs=222.9 fraction_of_273=0.816 validated=true drift=false
+mem.stream.triad.cpu_background size=512MiB threads=4 clusters=ECPU median_gbs=15.4 fraction_of_273=0.056 validated=true drift=true
+...
+mem.stream.triad.gpu size=512MiB median_gbs=233.5 fraction_of_273=0.855 validated=true drift=false
+```
+
+The array size runs from 1 MiB to 512 MiB per array in powers of two; at
+512 MiB the three arrays hold 1.5 GiB. `--max-size` stops the sweep earlier.
+The GPU checks each array through a shared copy of the same size, so a size
+whose four arrays, or three with `--target cpu`, do not fit in the GPU's
+recommended working set exits 2 and names it. `--target cpu` or `--target gpu`
+runs one side, and the last `--target` given wins. The default run takes about
+two and a half minutes on the M4 Pro (147 s).
+
+On the CPU each size runs over `double` arrays at 1 thread up to one per
+performance core under `QOS_CLASS_USER_INTERACTIVE`, then at 4 threads under
+`QOS_CLASS_BACKGROUND` as `mem.stream.<op>.cpu_background`. A quality of
+service steers threads towards a core type but does not pin them, so each
+result records what the cores did: `cluster_active` is the fraction of the run
+each CPU cluster spent outside its `DOWN` and `IDLE` states, from the `clocks`
+snapshot, and `clusters` lists those busy at least half of it. That counts
+every process on the cluster, so an efficiency cluster busy with the rest of
+the system shows up beside the performance clusters. Each thread owns a slice
+of every array that starts on a page boundary and writes it first, so page
+faults land before the timed loop. A sample is one iteration across all
+threads: the threads spin until the calling thread reads the system counter
+and releases them, and the last thread to finish reads it again. On the GPU
+each size runs over `float4` elements in private buffers, one thread per
+element, and a sample is `GPUEndTime - GPUStartTime` of one command buffer
+holding one dispatch. The kernels are `tests/kernels/stream.metal`.
+
+Copy and scale count two arrays of traffic per element and add and triad three,
+as STREAM does; the read a cache makes before it writes a line is not counted,
+so the counted traffic is at or below the real traffic. The arrays start at
+a = 2, b = 2 and c = 0 and the operations run in order, so each one's
+destination takes a value it did not hold (c = 2, b = 6, c = 8, a = 30). After
+each operation's timed loop every element of all three arrays is compared with
+those values and summed. `validated` is true when no element differs and
+`checksum` equals `expected_checksum`; both are integers a double holds exactly.
+Each operation runs all its iterations before the next one starts, and a repeat
+leaves its destination as it was, so `validated` proves that one iteration wrote
+every element, not that every iteration did. A loop that skipped iterations
+reports a rate above the real one; at 256 MiB and above, where the median must
+stay under 273 GB/s, that exits 1 once the median passes the ceiling, and below
+256 MiB nothing catches it. The samples stay in nanoseconds and the result's
+`rate` is GB/s over `bytes_per_iter`. Each result also records `target`, `op`,
+`qos`, `threads`, `array_bytes`, `elements`, `element_bytes`, `clock`,
+`mismatches`, `min_region_ticks`, `drift` with the two fifth medians,
+`median_gbs` and `fraction_of_ceiling`, the median over 273 GB/s, Apple's figure
+for M4 Pro memory. A result's name repeats across sizes and thread counts, so a
+reader keys it by name, `array_bytes` and `threads`.
+`include/baremetal/bandwidth.h` is the library side.
+
+On the M4 Pro one performance core moved 118 GB/s of triad at 512 MiB, two
+threads 217 GB/s, and 4 to 10 threads 210 to 229 GB/s, with odd thread counts
+below their even neighbours. Over five runs each, the 10-thread triad median
+ran from 226.5 to 229.3 GB/s and the GPU's from 232.9 to 234.1 GB/s, 0.86 of
+the 273 GB/s ceiling. The background run reached 15 to 20 GB/s when its threads
+stayed on the efficiency cluster and about 40 GB/s in runs where `clusters`
+also named a performance cluster, and within one run its samples ranged from a
+third of the median to nearly twice it. Below the caches' size a triad runs
+past the ceiling, 974 GB/s on the CPU and 507 GB/s on the GPU at 2 MiB, so
+`bm mem bandwidth` holds only arrays of 256 MiB and above to it.
+
 Run `bm` with no arguments for the command list. The exit code is `0` on
 success and `2` for a bad or unknown command, option or argument, which covers a
 section or a function that is not there and a patch into a zero-fill section
@@ -475,14 +555,17 @@ refuses, a `bm archive run` that finds any differing word or whose archive
 Metal rejects (`rejected=yes`), every `bm gpu patch-test` run that does not end
 in `edited_code_ran`, a `bm timer` whose clock does not advance or whose GPU
 dispatch fails, a `bm clocks` that cannot read IOReport or whose GPU load
-fails, and a `bm gpu dispatch` in which a command buffer failed or the count
-kernel's counter differs from `expected_work_count`. `bm clocks --sudo-power`
+fails, a `bm gpu dispatch` in which a command buffer failed or the count
+kernel's counter differs from `expected_work_count`, and a `bm mem bandwidth`
+in which a run failed its check or a median at 256 MiB or more exceeds
+273 GB/s. `bm clocks --sudo-power`
 exits `3` when sudo refuses to run powermetrics without a password or cannot be
 started. `bm info --help`, `bm archive --help`, `bm timer --help` and
 `bm clocks --help` describe the options each command takes, `bm gpu --help`
 lists the `gpu` subcommands `corpus`, `run-corpus`, `patch-test` and
-`dispatch`, and
-`bm gpu <subcommand> --help` describes the options of each one. Nothing needs
+`dispatch`, `bm mem --help` lists `bandwidth`, and
+`bm gpu <subcommand> --help` and `bm mem <subcommand> --help` describe the
+options of each one. Nothing needs
 elevated privileges except `bm clocks --sudo-power`, which asks through
 `sudo -n` and never prompts.
 
@@ -518,15 +601,16 @@ The library is a step towards a measurement and machine-code toolkit:
 The document format, the code that writes it, and the timers and run policy
 that fill a result with timed runs exist, and every timed run records the GPU
 and CPU clocks and power around it. GPU dispatch latency is the first benchmark
-that uses them; no CPU or memory benchmark exists yet. Reading the M4 GPU's
+that uses them, and memory bandwidth on the CPU and the GPU the second; no
+memory latency or compute benchmark exists yet. Reading the M4 GPU's
 machine code has started: `bm archive`
 compiles a kernel into a serialized archive, edits bytes inside its
 `__compute` section, writes a `__compute` body of any size into it, and runs
 the result against the kernel compiled from source, and `bm gpu patch-test`
 proves that an edited constant runs. Rewriting an instruction, rather than a
 constant the program reads, does not exist yet. `bm info`, `bm archive`,
-`bm gpu`, `bm timer` and `bm clocks` have been run only on the M4 Pro this
-repository was developed against.
+`bm gpu`, `bm timer`, `bm clocks` and `bm mem` have been run only on the M4 Pro
+this repository was developed against.
 
 ## Contributing
 
