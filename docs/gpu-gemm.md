@@ -37,16 +37,18 @@ of C.
 - **Edges.** A threadgroup whose block runs past m, n or k takes a
   bounds-checked load that fills the missing elements with 0, decided per
   threadgroup per step, so interior blocks of a 4097 cube load exactly as a
-  4096 cube's do. Every staged row stays 4-element aligned and every device
-  load is a 4-byte-aligned `packed_float4` or `packed_half4`, so odd row
-  lengths need no padded copy.
+  4096 cube's do. Every staged row stays 4-element aligned, and a device load
+  is a `packed_float4` or a `packed_half4` rather than a `float4` or a
+  `half4`: a packed vector needs only its element's alignment, 4 bytes or 2,
+  so a row that starts at an odd number of elements still loads as vectors
+  and odd row lengths need no padded copy.
 - **Store.** A whole 8 by 8 float32 sum inside C goes straight to device
   memory with `simdgroup_store`. One cut by an edge, and every float16 sum,
   goes through 64 floats of threadgroup memory per simdgroup and is written
   element by element with a bounds check and a conversion.
 - **Order.** Threadgroups take blocks in bands of `swizzle` block rows,
   column by column inside a band (`bm_gemm_block_of` mirrors the kernel's
-  arithmetic and the tests require every element of C covered once).
+  arithmetic and the tests require every block of C covered once).
 
 Hand-written machine code is not used. The places it could help are named
 under "Gap to peak".
@@ -64,8 +66,16 @@ Every `gemm.ours.*` result passes two checks or exits 1:
   holds exactly, so every element of C must equal the CPU's integer product
   bit for bit, and an element no threadgroup writes fails. It runs when
   m * n * k is at most 2^26 and, in float16, k is at most 2048, which covers
-  every element of the small and odd shapes `gemm_hw` runs
-  (64³, 128³, 256³, 33x65x17, 100x7x129).
+  every element of the small and odd shapes `gemm_hw` runs (64³, 128³, 256³,
+  33x65x17, 100x7x129 and 5x300x77) and skips 1000³, which the bound covers
+  and the CPU could not recompute element by element in reasonable time.
+
+`gemm_hw` also holds each of those results to what makes the comparison with
+MPS fair: `bound=acc_f32` in both precisions, and `median_ns` equal to
+`gpu_median_ns`, which only holds while our GEMM is timed from GPU timestamps
+rather than from the caller's side. Its shapes include 1000³, whose grid is
+large enough for a race between simdgroups to show, and 5x300x77, the only one
+that takes the tile chosen for m at most 8.
 
 ## Tile choice and the measurements behind it
 
@@ -198,16 +208,22 @@ float16:
 | 1000³ | 326 µs | 286 µs | 441 µs | 0.88 | 1.36 | 6.144 | 6.996 |
 | 4097³ | 19.4 ms | 19.1 ms | 23.6 ms | 0.986 | 1.22 | 7.086 | 7.188 |
 
-Rows below 1024³ and the skinny shapes ran with the GPU below its top
-P-state in some passes (the JSON holds each pass's residency), so their
-ratios carry the governor's noise. MPS is Apple's best GPU GEMM here: ours
-is within 2% of it at 4096³ in float32, 3% in float16 and 1.4% at 4097³ in
-float16, 5% behind at 4097³ in float32, ahead at 8 rows, level at 1 row,
-and well behind below 512³, where one dispatch of ours costs about 11 µs
-against MPS's 5. Against MPSGraph at Level0, which keeps the matmul on the
-GPU, ours is ahead at 2048³ (1.06 and 1.04) and at float16 4097³ (1.22),
-and behind at 4096³ (0.994 in float32, 0.982 in float16) and float32 4097³
-(0.975).
+Rows below 1024³, 1000³ and the skinny shapes ran with the GPU below its top
+P-state in some passes — for 1000³, in three of the five (the JSON holds each
+pass's residency) — so their ratios carry the governor's noise. Every row from
+1024³ up ran at the top state in all five passes or in all but one. MPS is
+Apple's best GPU GEMM here: ours is within 2% of it at 4096³ in float32, 3% in
+float16 and 1.4% at 4097³ in float16, 5% behind at 4097³ in float32, ahead at
+8 rows, level at 1 row, and well behind below 512³, where one dispatch of ours
+costs about 11 µs against MPS's 5.
+
+Against MPSGraph at Level0, which keeps the matmul on the GPU, ours is ahead
+at float16 4097³ (1.22) and behind at 4096³ (0.994 in float32, 0.982 in
+float16) and float32 4097³ (0.975). At 2048³ the two are level rather than
+ahead: the Level0 column is timed from the caller's side and so carries one
+launch of about 100 µs, which is more than the whole gap between them there,
+0.15 ms in float32 and 0.08 ms in float16. That is a tie within the difference
+between the two timing methods, not a win.
 
 ## Gap to peak
 
