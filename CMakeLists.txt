@@ -84,6 +84,7 @@ set(BM_SOURCES
   tools/bm/apple_gpu.m
   tools/bm/apple_cpu.c
   tools/bm/cmd_cpu.c
+  tools/bm/apple_ours.m
 )
 
 add_library(baremetal SHARED ${BAREMETAL_SOURCES})

@@ -2,6 +2,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/wait.h>
 
 #include "gemm_plan.h"
 
@@ -185,7 +186,41 @@ static int run_unit(void)
     return failures == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
 }
 
-int main(void)
+// Runs both kernels at three small and two odd shapes and expects every
+// result to pass the summation bound and the exact-input check.
+static int run_hardware(void)
 {
+    const char *command =
+        BM_BINARY " apple gemm.ours.f32 gemm.ours.f16 --reps 3"
+                  " --size 64x64x64 --size 128x128x128 --size 256x256x256"
+                  " --size 33x65x17 --size 100x7x129";
+    FILE *pipe = popen(command, "r");
+    CHECK(pipe != NULL);
+    if (pipe == NULL) {
+        return EXIT_FAILURE;
+    }
+    char line[2048];
+    int results = 0;
+    while (fgets(line, sizeof line, pipe) != NULL) {
+        printf("%s", line);
+        if (strncmp(line, "apple.gemm.ours.", 16) != 0) {
+            continue;
+        }
+        results++;
+        CHECK(strstr(line, " check=pass ") != NULL);
+        CHECK(strstr(line, "bound=acc_f32") != NULL);
+        CHECK(strstr(line, " exact_mismatches=0]") != NULL);
+    }
+    int status = pclose(pipe);
+    CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    CHECK(results == 10);
+    return failures == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
+}
+
+int main(int argc, char **argv)
+{
+    if (argc > 1 && strcmp(argv[1], "hw") == 0) {
+        return run_hardware();
+    }
     return run_unit();
 }

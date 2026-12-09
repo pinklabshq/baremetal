@@ -224,6 +224,11 @@ bm_add_test(test_cpu_chase SOURCES test_cpu_chase.c)
 add_test(NAME cpu_chase_hw COMMAND test_cpu_chase hw)
 set_tests_properties(cpu_chase_hw PROPERTIES LABELS hw)
 
-# The tile arithmetic and block coverage of the GEMM kernel need no hardware.
+# The tile arithmetic and block coverage of the GEMM kernel need no hardware;
+# gemm_hw runs both kernels at small and odd shapes on the GPU.
 bm_add_test(test_gemm SOURCES test_gemm.c)
 target_include_directories(test_gemm PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_compile_definitions(test_gemm PRIVATE BM_BINARY="$<TARGET_FILE:bm>")
+add_dependencies(test_gemm bm)
+add_test(NAME gemm_hw COMMAND test_gemm hw)
+set_tests_properties(gemm_hw PROPERTIES LABELS hw TIMEOUT 300)

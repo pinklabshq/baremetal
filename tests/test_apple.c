@@ -533,7 +533,7 @@ static int run_hardware(void)
     if (list != NULL) {
         CHECK(pclose(list) == 0);
     }
-    CHECK(cases == 20);
+    CHECK(cases == 22);
     return failures == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
 }
 

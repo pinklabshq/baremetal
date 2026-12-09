@@ -95,6 +95,10 @@ static const apple_case cases[] = {
      "Accelerate vDSP_vadd"},
     {"cpu.sgemm", 0, APPLE_CEILING_NONE, 0, GEMM_SIZES, "64x64x64",
      "Accelerate cblas_sgemm, row-major, MxNxK"},
+    {"gemm.ours.f32", 1, APPLE_CEILING_GPU, 0, GEMM_SIZES, "64x64x64",
+     "own simdgroup-matrix kernel, float32, MxNxK"},
+    {"gemm.ours.f16", 1, APPLE_CEILING_GPU, 1, GEMM_SIZES, "64x64x64",
+     "own simdgroup-matrix kernel, float16, float32 sums, MxNxK"},
 };
 
 #define CASE_COUNT (sizeof cases / sizeof cases[0])

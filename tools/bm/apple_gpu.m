@@ -11,6 +11,7 @@
 
 #include "apple.h"
 #include "apple_gap.h"
+#include "apple_ours.h"
 
 // Entries of a matrix product the check recomputes in double.
 #define APPLE_GPU_MATRIX_CHECKS 256
@@ -796,6 +797,7 @@ static bm_status run_gemm(const apple_request *request, bm_result *result,
     uint64_t k = request->dims[2];
     int graph_impl = strncmp(request->name, "gemm.graph", 10) == 0;
     int level0 = strncmp(request->name, "gemm.graph0.", 12) == 0;
+    int ours = strncmp(request->name, "gemm.ours.", 10) == 0;
     MPSDataType type = strstr(request->name, ".f16") != NULL
                            ? MPSDataTypeFloat16
                            : MPSDataTypeFloat32;
@@ -810,9 +812,9 @@ static bm_status run_gemm(const apple_request *request, bm_result *result,
     }
     bm_apple_fill(a, m * k, 0x9e3779b9u);
     bm_apple_fill(b, k * n, 0x2545f491u);
-    apple_matrix ma = make_matrix(a, m, k, type, graph_impl);
-    apple_matrix mb = make_matrix(b, k, n, type, graph_impl);
-    apple_matrix mc = make_matrix(NULL, m, n, type, graph_impl);
+    apple_matrix ma = make_matrix(a, m, k, type, graph_impl || ours);
+    apple_matrix mb = make_matrix(b, k, n, type, graph_impl || ours);
+    apple_matrix mc = make_matrix(NULL, m, n, type, graph_impl || ours);
     if (ma.buffer == nil || mb.buffer == nil || mc.buffer == nil) {
         free(a);
         free(b);
@@ -821,7 +823,26 @@ static bm_status run_gemm(const apple_request *request, bm_result *result,
         return BM_ERR_MEMORY;
     }
     gpu_job job = {.graph = graph_impl};
-    if (graph_impl) {
+    bm_gemm_plan plan;
+    apple_ours_exact exact = {0};
+    if (ours) {
+        int half = type == MPSDataTypeFloat16;
+        apple_ours_encoder encode = nil;
+        bm_status status = apple_ours_check_exact(
+            shared_device.device, shared_device.queue, half, m, n, k, &exact,
+            message, message_size);
+        if (status == BM_OK) {
+            status = apple_ours_prepare(shared_device.device, half, m, n, k,
+                                        ma.buffer, mb.buffer, mc.buffer,
+                                        &encode, &plan, message, message_size);
+        }
+        if (status != BM_OK) {
+            free(a);
+            free(b);
+            return status;
+        }
+        job.encode = encode;
+    } else if (graph_impl) {
         MPSGraph *graph = [MPSGraph new];
         MPSGraphTensor *at = [graph placeholderWithShape:@[ @(m), @(k) ]
                                                 dataType:type
@@ -878,10 +899,14 @@ static bm_status run_gemm(const apple_request *request, bm_result *result,
         check_product(a, b, &mc, m, n, k, out);
         status = apple_rate(result, out, "TFLOPS", out->flops, 1e12);
     }
+    if (status == BM_OK && ours) {
+        status = apple_ours_judge(&plan, &exact, result, out);
+    }
     if (status == BM_OK) {
         status = apple_param(result, "library", "%s",
-                             graph_impl ? "MPSGraph"
-                                        : "MPSMatrixMultiplication");
+                             ours         ? "own kernel"
+                             : graph_impl ? "MPSGraph"
+                                          : "MPSMatrixMultiplication");
     }
     if (status == BM_OK && graph_impl) {
         status = apple_param(result, "optimization_level", "%s",
