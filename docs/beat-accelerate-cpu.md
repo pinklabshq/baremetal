@@ -319,6 +319,16 @@ NEON cores, whose 1.5 to 1.8 µs split floor alone is two to three
 `cblas_sdot` calls at 65,536. What would fix it: an SME2 kernel of our own for
 the sizes too small to split, the next step for these routines.
 
+That kernel now exists, and `bm_vadd`, `bm_saxpy` and `bm_sdot` dispatch to it
+over a measured window of sizes instead of splitting a short call ten ways, as
+`docs/sme-kernels.md` sets out with the sweep behind each edge. The crossover
+in "The threshold" above therefore no longer describes the public routines; it
+describes `bm_neon_vadd`, `bm_neon_saxpy` and `bm_neon_sdot`, which are the NEON
+loops and the pool on their own, and the `bm vs` cases named `split.*`.
+Dispatching narrows the gap to Accelerate without closing it: from 4,096 to
+65,536 elements `bm_sdot` is 0.81 to 0.94 times Accelerate's and `bm_saxpy`
+0.94 to 0.97, where the loops alone were 0.38 to 0.66.
+
 **saxpy at 1024.** Accelerate's 28 ns is 439 GB/s from L1,
 faster than its own `vDSP_vadd` at the same size (49 ns), through the
 streaming-mode wrapper above. Ours is 16 elements an iteration of `ldp`,

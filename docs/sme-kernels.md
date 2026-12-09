@@ -252,6 +252,126 @@ CPU is process CPU time, every thread, per call.
 | sme.sgemm.skinny | 4096x4096x1 | `vDSP_vclr+cblas_sger` | 712 us | 308 us | **2.314** | 2.295-2.418 | 1.32 ms | 3.11 ms |
 | sme.sgemm.skinny | 4096x1x4096 | `vDSP_mmul` | 326 us | 1.94 ms | 0.168 | 0.165-0.178 | 622 us | 4.47 ms |
 
+## What the public routines pick
+
+`bm_vadd`, `bm_saxpy`, `bm_sdot` and `bm_sgemm_skinny` are dispatchers. Each
+calls its streaming-mode kernel over a measured window of sizes and its NEON
+loop with the pool outside it, so a caller gets the faster of our two
+implementations without knowing which one it is. The NEON loops stay public as
+`bm_neon_vadd`, `bm_neon_saxpy`, `bm_neon_sdot` and `bm_neon_sgemm_skinny`, and
+the cases `neon.*` time them beside the dispatched and the streaming ones. On a
+CPU without FEAT_SME2 every size takes the NEON loop.
+
+The windows, in elements, are `BM_VADD_SME_FIRST` to `BM_VADD_SME_LAST`,
+`BM_SAXPY_SME_FIRST` to `BM_SAXPY_SME_LAST` and `BM_SDOT_SME_FIRST` to
+`BM_SDOT_SME_LAST` in `linalg.h`: 2,048 to 131,072, 1,024 to 65,536 and 4,096
+to 524,288. They come from one sweep of 1,024 to 67,108,864 elements with
+`bm vs vadd sme.vadd sdot sme.sdot saxpy sme.saxpy --sweeps 2`, two rows per
+size, each row's base the fastest Accelerate call for that size. Times are per
+call, and a ratio is Accelerate's time over ours:
+
+**vadd**
+
+| size | Accelerate | NEON | streaming | dispatched |
+|---|---|---|---|---|
+| 1024 | 48.4 ns | 48.8 ns, 0.99x | 24.7 ns, 1.97x | NEON, 0.99x |
+| 2048 | 96.3 ns | 101.6 ns, 0.95x | 40.4 ns, 2.39x | streaming, 2.39x |
+| 4096 | 195 ns | 211 ns, 0.93x | 83.3 ns, 2.34x | streaming, 2.34x |
+| 8192 | 385 ns | 422 ns, 0.91x | 167 ns, 2.31x | streaming, 2.31x |
+| 16384 | 1.48 us | 802 ns, 1.84x | 333 ns, 4.53x | streaming, 4.53x |
+| 65536 | 1.67 us | 1834 ns, 0.91x | 1333 ns, 1.25x | streaming, 1.25x |
+| 131072 | 3.29 us | 2708 ns, 1.22x | 2667 ns, 1.25x | streaming, 1.25x |
+| 262144 | 6.62 us | 4792 ns, 1.38x | 5458 ns, 1.21x | NEON, 1.38x |
+| 1048576 | 27.5 us | 16750 ns, 1.64x | 21958 ns, 1.16x | NEON, 1.64x |
+| 16777216 | 1.77 ms | 872814 ns, 2.03x | 1608473 ns, 1.10x | NEON, 2.03x |
+| 67108864 | 7.13 ms | 3514418 ns, 2.03x | 6458247 ns, 1.10x | NEON, 2.03x |
+
+**saxpy**
+
+| size | Accelerate | NEON | streaming | dispatched |
+|---|---|---|---|---|
+| 1024 | 26.0 ns | 49.5 ns, 0.53x | 44.3 ns, 0.65x | streaming, 0.65x |
+| 2048 | 38.3 ns | 101.6 ns, 0.38x | 46.9 ns, 0.83x | streaming, 0.83x |
+| 4096 | 75.6 ns | 198 ns, 0.38x | 80.8 ns, 0.94x | streaming, 0.94x |
+| 8192 | 151 ns | 386 ns, 0.39x | 156 ns, 0.97x | streaming, 0.97x |
+| 16384 | 302 ns | 740 ns, 0.41x | 312 ns, 0.97x | streaming, 0.97x |
+| 65536 | 1.21 us | 1834 ns, 0.66x | 1250 ns, 0.97x | streaming, 0.97x |
+| 131072 | 2.46 us | 2167 ns, 1.13x | 2459 ns, 1.00x | NEON, 1.13x |
+| 262144 | 4.88 us | 4310 ns, 1.13x | 4917 ns, 0.99x | NEON, 1.13x |
+| 1048576 | 20.5 us | 10933 ns, 1.88x | 19768 ns, 1.09x | NEON, 1.88x |
+| 16777216 | 1.21 ms | 825433 ns, 1.46x | 1194570 ns, 1.01x | NEON, 1.46x |
+| 67108864 | 4.82 ms | 3416198 ns, 1.41x | 4790218 ns, 1.01x | NEON, 1.41x |
+
+**sdot**
+
+| size | Accelerate | NEON | streaming | dispatched |
+|---|---|---|---|---|
+| 1024 | 44.9 ns | 44.9 ns, 1.00x | 111 ns, 0.41x | NEON, 1.00x |
+| 2048 | 89.1 ns | 89.8 ns, 0.99x | 130 ns, 0.68x | NEON, 0.99x |
+| 4096 | 112 ns | 177 ns, 0.63x | 138 ns, 0.81x | streaming, 0.81x |
+| 8192 | 151 ns | 349 ns, 0.43x | 177 ns, 0.85x | streaming, 0.85x |
+| 16384 | 229 ns | 708 ns, 0.32x | 250 ns, 0.92x | streaming, 0.92x |
+| 65536 | 667 ns | 1833 ns, 0.36x | 708 ns, 0.94x | streaming, 0.94x |
+| 131072 | 1.25 us | 2125 ns, 0.59x | 1291 ns, 0.97x | streaming, 0.97x |
+| 262144 | 2.42 us | 3458 ns, 0.70x | 2417 ns, 1.00x | streaming, 1.00x |
+| 1048576 | 10.7 us | 8892 ns, 1.20x | 9268 ns, 1.06x | NEON, 1.20x |
+| 16777216 | 0.88 ms | 547899 ns, 1.61x | 877260 ns, 1.00x | NEON, 1.61x |
+| 67108864 | 3.50 ms | 2223908 ns, 1.57x | 3518626 ns, 0.99x | NEON, 1.57x |
+
+The three windows start above the shortest calls, and `bm_vadd`'s starts one
+step higher than its kernel's best number there. A streaming call of 1,024
+elements costs 25 ns in some processes and 87 to 182 ns in others, each of them
+flat within the process for hundreds of windows: `smstart`, the ZA writes and
+`smstop` on a call of a few hundred nanoseconds come out at four to seven times
+their usual cost in about half of the fresh processes tried, and our NEON loop
+in the same process does not move. `bm_sme_sdot` and `bm_sme_saxpy` at 4,096
+elements and up did not show it in 96 process starts. A window edge is
+therefore where the streaming kernel wins in both of its speeds, not in the
+faster one: at 4,096 elements that is 169 ns against the loop's 211.
+
+Two ranges still lose to Accelerate, and no dispatch can fix them because
+neither of our engines is ahead at those sizes: `sdot` from 4,096 to 65,536
+elements (0.81 to 0.94) and `saxpy` from 4,096 to 65,536 (0.94 to 0.97). Below
+the windows `saxpy` is 0.65 at 1,024 elements and 0.83 at 2,048, and `vadd` 0.99
+at 1,024. Every other size from 4,096 up is at or above 1.00.
+
+**sgemm.skinny.** The standard product's streaming kernel wins two shapes and
+the skinny NEON loops the rest, from a sweep of 64x3x64 to 4096x3x4096:
+
+| shape | Accelerate | NEON | streaming | dispatched |
+|---|---|---|---|---|
+| 64x3x64 | 3.00 us | 435 ns, 6.90x | 1071 ns, 3.08x | NEON, 6.90x |
+| 256x3x256 | 5.53 us | 2552 ns, 2.17x | 6604 ns, 0.83x | NEON, 2.17x |
+| 1024x3x1024 | 99.2 us | 18625 ns, 5.32x | 72535 ns, 1.36x | NEON, 5.32x |
+| 4096x3x4096 | 1.62 ms | 228456 ns, 7.11x | 1899964 ns, 0.85x | NEON, 7.11x |
+| 4096x1x4096 | 319 us | 207581 ns, 1.54x | 1917482 ns, 0.17x | NEON, 1.54x |
+| 1024x1024x3 | 35.8 us | 19125 ns, 1.87x | 26851 ns, 1.36x | NEON, 1.87x |
+| 1024x1024x17 | 60.3 us | 38726 ns, 1.56x | 43402 ns, 1.38x | NEON, 1.56x |
+| 4096x4096x1 | 691 us | 286241 ns, 2.42x | 308759 ns, 2.28x | NEON, 2.42x |
+| 4096x32x4096 | 871 us | 3225885 ns, 0.27x | 1900994 ns, 0.45x | streaming, 0.45x |
+| 256x256x16 | 1.83 us | 3396 ns, 0.54x | 10925 ns, 0.17x | NEON, 0.54x |
+| 16x1024x1024 | 28.8 us | 90262 ns, 0.32x | 26768 ns, 0.86x | streaming, 0.86x |
+| 8x4096x4096 | 1.40 ms | 845721 ns, 1.65x | 414996 ns, 3.35x | streaming, 3.35x |
+| 4096x4096x17 | 1.05 ms | 756202 ns, 1.39x | 502448 ns, 2.10x | streaming, 2.10x |
+| 4096x32x4096 | 871 us | 3225885 ns, 0.27x | 1825733 ns, 0.48x | streaming, 0.48x |
+| 2048x32x2048 | 204 us | 856200 ns, 0.24x | 209414 ns, 0.98x | streaming, 0.98x |
+| 4096x32x2048 | 392 us | 1524713 ns, 0.26x | 484199 ns, 0.81x | streaming, 0.81x |
+| 4096x16x4096 | 876 us | 1543000 ns, 0.57x | 1829118 ns, 0.46x | NEON, 0.57x |
+
+The rules from those rows are the constants in `linalg.h`: an m up to
+`BM_SGEMM_SME_WIDE_ROWS` with at least `BM_SGEMM_SME_WIDE_SIDE` columns of A and
+of B takes the streaming kernel's wide arrangement, which is 8x4096x4096 and
+16x1024x1024; and a k of `BM_SGEMM_SME_K_FIRST` to `BM_SGEMM_SME_K_LAST` over a
+panel at least `BM_SGEMM_SME_K_ROWS` by `BM_SGEMM_SME_K_COLS` takes its square
+one, which is 4096x4096x17. A column count of `BM_SGEMM_SKINNY_MAX` over
+`BM_SGEMM_SME_K_ROWS` rows and a k of at least `BM_SGEMM_SME_K_COLS` takes it
+too: at 32 columns the loops transpose B and take a dot product per entry,
+which is 0.24 to 0.27 of Accelerate's where the streaming kernel is 0.48 to
+0.98. At 16 columns the loops win, so the interior of that range keeps them.
+Everything else takes the NEON loops. Five shapes stay below 0.97 under both:
+4096x32x4096 at 0.48, 256x256x16 at 0.54, 4096x16x4096 at 0.57,
+4096x32x2048 at 0.81 and 16x1024x1024 at 0.85.
+
 ## Energy
 
 Process energy alone does not settle this. `proc_pid_rusage`'s `ri_energy_nj`
@@ -290,11 +410,11 @@ Against Accelerate's fastest call, from the table:
   but package power, which sees both clusters, puts it at 15.4 W against
   7.4 W for 1.15 times the time: about 2.3 times the energy. It is the row the
   thread policy should change, not a row to report as a win.
-- **The split NEON kernels lose where the call is short.** `bm_vadd` at
-  65,536 elements is 0.83 times Accelerate's and `bm_sdot` there 0.36: ten
-  threads for a call of 1 to 2 us spend 12 to 20 us of CPU time to save
-  nothing. The SME kernels lose the same way at 1,024, where the ZA entry and
-  the tail loop are most of the call.
+- **The split NEON kernels lose where the call is short.** The NEON loop at
+  65,536 elements is 0.91 times Accelerate's and at `sdot` 0.36: ten threads for
+  a call of 1 to 2 us spend 12 to 20 us of CPU time to save nothing. The
+  dispatched routines hand exactly those calls to the streaming kernels, which
+  is where the windows in the section above come from.
 - **Square GEMM loses, 0.28 to 0.67 times.** Our square kernel keeps the four
   tiles busy only 60 to 70% of the time on one thread, and the helper threads
   add packing work Accelerate shares. Small squares lose most: the packing,
