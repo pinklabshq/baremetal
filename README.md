@@ -661,6 +661,25 @@ taken from medians of 2.8 ms. With `--steps 131072,524288` the sizes from
 sweeps at 38 to 54 MiB agreed with the default's within 2%.
 `include/baremetal/gpu_cache.h` is the library side.
 
+`bm apple` times Apple's own libraries on this machine: Metal Performance
+Shaders and MPSGraph on the GPU (elementwise adds, reductions, GEMV and GEMM in
+float32 and float16, and the cost of a call) and Accelerate on the CPU
+(`cblas_saxpy`, `cblas_sdot`, `vDSP_vadd`, `cblas_sgemm`). Every output is
+checked against a CPU reference, and every result names the ceiling it is
+judged against, the fraction of it reached and the time a kernel at that
+ceiling would save per call: 247 GB/s for the GPU, a float32 and a float16 FMA
+peak measured by a kernel of its own, its own dispatch for call cost, and
+229 GB/s for the CPU. `bm apple all` runs every case across its sizes in
+under a minute, and `bm apple --help` lists them. It exits `1` when an output
+check fails. `docs/apple-gap-map.md` holds one run on the M4 Pro and ranks the
+gaps. Its first finding is a setting, not a kernel: at its default
+optimization level MPSGraph's placement pass sends square float16 matrix
+products to the Neural Engine, where they run about 2.7 times slower than on
+the GPU, and `MPSGraphOptimizationLevel0` keeps them on the GPU at MPS's speed.
+The ranked gaps are Accelerate's single-threaded `vDSP_vadd` and level-1 BLAS
+at DRAM sizes, its skinny `cblas_sgemm` shapes, and MPS float32 GEMM at 0.88 of
+the FMA peak; MPS float16 GEMM already reaches 0.96.
+
 Run `bm` with no arguments for the command list. The exit code is `0` on
 success and `2` for a bad or unknown command, option or argument, which covers a
 `bm gpu asm` listing line that does not assemble, a
