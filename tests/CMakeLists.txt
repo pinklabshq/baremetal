@@ -284,7 +284,7 @@ set_tests_properties(test_sme PROPERTIES SKIP_RETURN_CODE 77)
 # smstart, so reading instructions in order no longer says which mode one runs
 # in; test_sme, which runs in that build too, is what holds streaming mode
 # there.
-if(NOT CMAKE_C_FLAGS MATCHES "-fsanitize")
+if(NOT CMAKE_C_FLAGS MATCHES "-fsanitize" AND NOT BM_SANITIZE)
   add_test(NAME sme_streaming_only
     COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/check_streaming.sh
             $<TARGET_FILE:baremetal> $<TARGET_FILE:bm> $<TARGET_FILE:test_sme>)
