@@ -248,5 +248,14 @@ add_dependencies(test_vs bm)
 add_test(NAME vs_hw COMMAND test_vs hw)
 set_tests_properties(vs_hw PROPERTIES LABELS hw)
 # The registry, the run object and the document around it need no hardware.
+# validate_fixtures runs tools/validate_results.py over a valid document and
+# one broken copy per check, so it needs Python with jsonschema
+# (tools/requirements.txt) and skips without it.
+find_program(BM_PYTHON3 python3 REQUIRED)
 bm_add_test(test_suite SOURCES test_suite.c)
 target_include_directories(test_suite PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_compile_definitions(test_suite PRIVATE
+  BM_PYTHON="${BM_PYTHON3}"
+  BM_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+add_test(NAME validate_fixtures COMMAND test_suite fixtures)
+set_tests_properties(validate_fixtures PROPERTIES SKIP_RETURN_CODE 77)

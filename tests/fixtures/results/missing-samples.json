@@ -1,0 +1,872 @@
+{
+  "schema_version": 1,
+  "run": {
+    "start_time": "2026-12-09T07:55:12Z",
+    "wall_ns": 21130330500,
+    "git_describe": "a495d88-dirty",
+    "macos_build": "26B123",
+    "load_1m_before": 0.5,
+    "load_1m_after": 0.75,
+    "noisy": false,
+    "sudo_power": false,
+    "only": null,
+    "entries": [
+      {
+        "name": "clocks.idle",
+        "params": "interval_ms=1000",
+        "measure": "bm_clocks_begin",
+        "first": 0,
+        "count": 1,
+        "wall_ns": 1130330500,
+        "ok": true,
+        "reason": null
+      },
+      {
+        "name": "mem.stream.gpu",
+        "params": "",
+        "measure": "bm_stream_gpu",
+        "first": 1,
+        "count": 1,
+        "wall_ns": 20000000000,
+        "ok": true,
+        "reason": null
+      }
+    ]
+  },
+  "machine": {
+    "chip": "Apple M4 Pro",
+    "model": "Mac16,7",
+    "gpu_gen": 16,
+    "gpu_variant": "S",
+    "gpu_cores": 20,
+    "p_cores": 10,
+    "e_cores": 4,
+    "cache_line_bytes": 128,
+    "page_bytes": 16384,
+    "memory_bytes": 25769803776,
+    "gpu_working_set_bytes": 19069665280,
+    "cache": {
+      "p": {
+        "l1i_bytes": 196608,
+        "l1d_bytes": 131072,
+        "l2_bytes": 16777216
+      },
+      "e": {
+        "l1i_bytes": 131072,
+        "l1d_bytes": 65536,
+        "l2_bytes": 4194304
+      }
+    },
+    "os": {
+      "product_version": "27.2",
+      "build": "26B123"
+    }
+  },
+  "results": [
+    {
+      "name": "clocks.idle",
+      "parameters": [
+        {
+          "key": "interval_ms",
+          "value": "1000"
+        },
+        {
+          "key": "load",
+          "value": "none"
+        },
+        {
+          "key": "sudo_power",
+          "value": "false"
+        }
+      ],
+      "unit": "ns",
+      "summary": {
+        "n": 1,
+        "min": 1005163729,
+        "p5": 1005163729,
+        "median": 1005163729,
+        "p95": 1005163729,
+        "max": 1005163729,
+        "mad": 0
+      },
+      "rate": null,
+      "samples_ns": [
+        1005163729
+      ],
+      "clocks": {
+        "interval_ns": 1005163729,
+        "gpu_residency_ns": [
+          {
+            "state": "OFF",
+            "ns": 974523000
+          },
+          {
+            "state": "P1",
+            "ns": 30677083
+          },
+          {
+            "state": "P2",
+            "ns": 0
+          },
+          {
+            "state": "P3",
+            "ns": 0
+          },
+          {
+            "state": "P4",
+            "ns": 0
+          },
+          {
+            "state": "P5",
+            "ns": 0
+          },
+          {
+            "state": "P6",
+            "ns": 0
+          },
+          {
+            "state": "P7",
+            "ns": 0
+          },
+          {
+            "state": "P8",
+            "ns": 0
+          },
+          {
+            "state": "P9",
+            "ns": 0
+          },
+          {
+            "state": "P10",
+            "ns": 0
+          },
+          {
+            "state": "P11",
+            "ns": 0
+          },
+          {
+            "state": "P12",
+            "ns": 0
+          },
+          {
+            "state": "P13",
+            "ns": 0
+          },
+          {
+            "state": "P14",
+            "ns": 0
+          },
+          {
+            "state": "P15",
+            "ns": 0
+          }
+        ],
+        "freq_table": [
+          0,
+          338,
+          618,
+          796,
+          924,
+          952,
+          1056,
+          1062,
+          1182,
+          1182,
+          1312,
+          1242,
+          1380,
+          1326,
+          1470,
+          1578
+        ],
+        "gpu_mhz_mean": 10.315214084597326,
+        "gpu_energy_nj": 37479477,
+        "gpu_w": 0.03728693736023179,
+        "cpu_residency_ns": [
+          {
+            "cluster": "ECPU",
+            "span_ns": 1008121333,
+            "uncounted_ns": 5125,
+            "stalled": false,
+            "states": [
+              {
+                "state": "DOWN",
+                "ns": 0
+              },
+              {
+                "state": "IDLE",
+                "ns": 474044917
+              },
+              {
+                "state": "V0P6",
+                "ns": 109514083
+              },
+              {
+                "state": "V1P5",
+                "ns": 192303625
+              },
+              {
+                "state": "V2P4",
+                "ns": 102072125
+              },
+              {
+                "state": "V3P3",
+                "ns": 53023875
+              },
+              {
+                "state": "V4P2",
+                "ns": 33413250
+              },
+              {
+                "state": "V5P1",
+                "ns": 13295583
+              },
+              {
+                "state": "V6P0",
+                "ns": 30448750
+              }
+            ]
+          },
+          {
+            "cluster": "PCPU",
+            "span_ns": 1008122083,
+            "uncounted_ns": 348749,
+            "stalled": false,
+            "states": [
+              {
+                "state": "DOWN",
+                "ns": 942599667
+              },
+              {
+                "state": "IDLE",
+                "ns": 62130667
+              },
+              {
+                "state": "V0P18",
+                "ns": 1577250
+              },
+              {
+                "state": "V1P17",
+                "ns": 0
+              },
+              {
+                "state": "V2P16",
+                "ns": 1465750
+              },
+              {
+                "state": "V3P15",
+                "ns": 0
+              },
+              {
+                "state": "V4P14",
+                "ns": 0
+              },
+              {
+                "state": "V5P13",
+                "ns": 0
+              },
+              {
+                "state": "V6P12",
+                "ns": 0
+              },
+              {
+                "state": "V7P11",
+                "ns": 0
+              },
+              {
+                "state": "V8P10",
+                "ns": 0
+              },
+              {
+                "state": "V9P9",
+                "ns": 0
+              },
+              {
+                "state": "V10P8",
+                "ns": 0
+              },
+              {
+                "state": "V11P7",
+                "ns": 0
+              },
+              {
+                "state": "V12P6",
+                "ns": 0
+              },
+              {
+                "state": "V13P5",
+                "ns": 0
+              },
+              {
+                "state": "V14P4",
+                "ns": 0
+              },
+              {
+                "state": "V15P3",
+                "ns": 0
+              },
+              {
+                "state": "V16P2",
+                "ns": 0
+              },
+              {
+                "state": "V17P1",
+                "ns": 0
+              },
+              {
+                "state": "V18P0",
+                "ns": 0
+              }
+            ]
+          },
+          {
+            "cluster": "PCPU1",
+            "span_ns": 1008123125,
+            "uncounted_ns": 709,
+            "stalled": false,
+            "states": [
+              {
+                "state": "DOWN",
+                "ns": 0
+              },
+              {
+                "state": "IDLE",
+                "ns": 718548333
+              },
+              {
+                "state": "V0P18",
+                "ns": 6222458
+              },
+              {
+                "state": "V1P17",
+                "ns": 11424375
+              },
+              {
+                "state": "V2P16",
+                "ns": 25230375
+              },
+              {
+                "state": "V3P15",
+                "ns": 12485125
+              },
+              {
+                "state": "V4P14",
+                "ns": 17254250
+              },
+              {
+                "state": "V5P13",
+                "ns": 17339917
+              },
+              {
+                "state": "V6P12",
+                "ns": 11933000
+              },
+              {
+                "state": "V7P11",
+                "ns": 17402042
+              },
+              {
+                "state": "V8P10",
+                "ns": 14458875
+              },
+              {
+                "state": "V9P9",
+                "ns": 19684583
+              },
+              {
+                "state": "V10P8",
+                "ns": 16138625
+              },
+              {
+                "state": "V11P7",
+                "ns": 6305625
+              },
+              {
+                "state": "V12P6",
+                "ns": 1651125
+              },
+              {
+                "state": "V13P5",
+                "ns": 1040208
+              },
+              {
+                "state": "V14P4",
+                "ns": 4206042
+              },
+              {
+                "state": "V15P3",
+                "ns": 1124375
+              },
+              {
+                "state": "V16P2",
+                "ns": 9031958
+              },
+              {
+                "state": "V17P1",
+                "ns": 11181750
+              },
+              {
+                "state": "V18P0",
+                "ns": 85459375
+              }
+            ]
+          }
+        ],
+        "cpu_mhz": null,
+        "cpu_energy_nj": null,
+        "cpu_energy_reason": "needs --sudo-power"
+      },
+      "timer": null,
+      "details": null
+    },
+    {
+      "name": "mem.stream.triad.gpu",
+      "parameters": [
+        {
+          "key": "warmup",
+          "value": "5"
+        },
+        {
+          "key": "min_samples",
+          "value": "30"
+        },
+        {
+          "key": "min_duration_ns",
+          "value": "200000000"
+        },
+        {
+          "key": "max_samples",
+          "value": "10000"
+        },
+        {
+          "key": "target",
+          "value": "gpu"
+        },
+        {
+          "key": "op",
+          "value": "triad"
+        },
+        {
+          "key": "threads",
+          "value": "33554432"
+        },
+        {
+          "key": "array_bytes",
+          "value": "536870912"
+        },
+        {
+          "key": "elements",
+          "value": "33554432"
+        },
+        {
+          "key": "element_bytes",
+          "value": "16"
+        },
+        {
+          "key": "clock",
+          "value": "mach_absolute_time"
+        },
+        {
+          "key": "bytes_per_iter",
+          "value": "1610612736"
+        },
+        {
+          "key": "validated",
+          "value": "true"
+        },
+        {
+          "key": "checksum",
+          "value": "5905580032"
+        },
+        {
+          "key": "expected_checksum",
+          "value": "5905580032"
+        },
+        {
+          "key": "mismatches",
+          "value": "0"
+        },
+        {
+          "key": "min_region_ticks",
+          "value": "165198"
+        },
+        {
+          "key": "drift",
+          "value": "false"
+        },
+        {
+          "key": "first_fifth_median_ns",
+          "value": "6890271"
+        },
+        {
+          "key": "last_fifth_median_ns",
+          "value": "6887770.5"
+        },
+        {
+          "key": "median_gbs",
+          "value": "233.73900444167353"
+        },
+        {
+          "key": "fraction_of_ceiling",
+          "value": "0.85618682945667957"
+        }
+      ],
+      "unit": "ns",
+      "summary": {
+        "n": 30,
+        "min": 6883250,
+        "p5": 6884018.75,
+        "median": 6890646,
+        "p95": 6940643.75,
+        "max": 6992250,
+        "mad": 5562.5
+      },
+      "rate": {
+        "unit": "GB/s",
+        "work_per_sample": 1610612736,
+        "scale": 1000000000,
+        "median": 233.73900444167353,
+        "p5": 232.05523781565648,
+        "p95": 233.96402515609068,
+        "min": 230.34255582966856,
+        "max": 233.99015523190351
+      },
+      "clocks": {
+        "interval_ns": 250766813,
+        "gpu_residency_ns": [
+          {
+            "state": "OFF",
+            "ns": 1329583
+          },
+          {
+            "state": "P1",
+            "ns": 15426083
+          },
+          {
+            "state": "P2",
+            "ns": 0
+          },
+          {
+            "state": "P3",
+            "ns": 0
+          },
+          {
+            "state": "P4",
+            "ns": 0
+          },
+          {
+            "state": "P5",
+            "ns": 0
+          },
+          {
+            "state": "P6",
+            "ns": 0
+          },
+          {
+            "state": "P7",
+            "ns": 0
+          },
+          {
+            "state": "P8",
+            "ns": 0
+          },
+          {
+            "state": "P9",
+            "ns": 0
+          },
+          {
+            "state": "P10",
+            "ns": 0
+          },
+          {
+            "state": "P11",
+            "ns": 0
+          },
+          {
+            "state": "P12",
+            "ns": 0
+          },
+          {
+            "state": "P13",
+            "ns": 0
+          },
+          {
+            "state": "P14",
+            "ns": 0
+          },
+          {
+            "state": "P15",
+            "ns": 234049708
+          }
+        ],
+        "freq_table": [
+          0,
+          338,
+          618,
+          796,
+          924,
+          952,
+          1056,
+          1062,
+          1182,
+          1182,
+          1312,
+          1242,
+          1380,
+          1326,
+          1470,
+          1578
+        ],
+        "gpu_mhz_mean": 1493.3669454706342,
+        "gpu_energy_nj": 3178831926,
+        "gpu_w": 12.676445850113348,
+        "cpu_residency_ns": [
+          {
+            "cluster": "ECPU",
+            "states": [
+              {
+                "state": "DOWN",
+                "ns": 0
+              },
+              {
+                "state": "IDLE",
+                "ns": 193473167
+              },
+              {
+                "state": "V0P6",
+                "ns": 59694625
+              },
+              {
+                "state": "V1P5",
+                "ns": 0
+              },
+              {
+                "state": "V2P4",
+                "ns": 0
+              },
+              {
+                "state": "V3P3",
+                "ns": 0
+              },
+              {
+                "state": "V4P2",
+                "ns": 0
+              },
+              {
+                "state": "V5P1",
+                "ns": 0
+              },
+              {
+                "state": "V6P0",
+                "ns": 715250
+              }
+            ]
+          },
+          {
+            "cluster": "PCPU",
+            "states": [
+              {
+                "state": "DOWN",
+                "ns": 253883958
+              },
+              {
+                "state": "IDLE",
+                "ns": 0
+              },
+              {
+                "state": "V0P18",
+                "ns": 0
+              },
+              {
+                "state": "V1P17",
+                "ns": 0
+              },
+              {
+                "state": "V2P16",
+                "ns": 0
+              },
+              {
+                "state": "V3P15",
+                "ns": 0
+              },
+              {
+                "state": "V4P14",
+                "ns": 0
+              },
+              {
+                "state": "V5P13",
+                "ns": 0
+              },
+              {
+                "state": "V6P12",
+                "ns": 0
+              },
+              {
+                "state": "V7P11",
+                "ns": 0
+              },
+              {
+                "state": "V8P10",
+                "ns": 0
+              },
+              {
+                "state": "V9P9",
+                "ns": 0
+              },
+              {
+                "state": "V10P8",
+                "ns": 0
+              },
+              {
+                "state": "V11P7",
+                "ns": 0
+              },
+              {
+                "state": "V12P6",
+                "ns": 0
+              },
+              {
+                "state": "V13P5",
+                "ns": 0
+              },
+              {
+                "state": "V14P4",
+                "ns": 0
+              },
+              {
+                "state": "V15P3",
+                "ns": 0
+              },
+              {
+                "state": "V16P2",
+                "ns": 0
+              },
+              {
+                "state": "V17P1",
+                "ns": 0
+              },
+              {
+                "state": "V18P0",
+                "ns": 0
+              }
+            ]
+          },
+          {
+            "cluster": "PCPU1",
+            "states": [
+              {
+                "state": "DOWN",
+                "ns": 0
+              },
+              {
+                "state": "IDLE",
+                "ns": 238561375
+              },
+              {
+                "state": "V0P18",
+                "ns": 2501708
+              },
+              {
+                "state": "V1P17",
+                "ns": 0
+              },
+              {
+                "state": "V2P16",
+                "ns": 245542
+              },
+              {
+                "state": "V3P15",
+                "ns": 0
+              },
+              {
+                "state": "V4P14",
+                "ns": 0
+              },
+              {
+                "state": "V5P13",
+                "ns": 0
+              },
+              {
+                "state": "V6P12",
+                "ns": 0
+              },
+              {
+                "state": "V7P11",
+                "ns": 0
+              },
+              {
+                "state": "V8P10",
+                "ns": 0
+              },
+              {
+                "state": "V9P9",
+                "ns": 0
+              },
+              {
+                "state": "V10P8",
+                "ns": 0
+              },
+              {
+                "state": "V11P7",
+                "ns": 0
+              },
+              {
+                "state": "V12P6",
+                "ns": 0
+              },
+              {
+                "state": "V13P5",
+                "ns": 0
+              },
+              {
+                "state": "V14P4",
+                "ns": 0
+              },
+              {
+                "state": "V15P3",
+                "ns": 0
+              },
+              {
+                "state": "V16P2",
+                "ns": 0
+              },
+              {
+                "state": "V17P1",
+                "ns": 0
+              },
+              {
+                "state": "V18P0",
+                "ns": 12578583
+              }
+            ]
+          }
+        ],
+        "cpu_mhz": null,
+        "cpu_energy_nj": null,
+        "cpu_energy_reason": "needs --sudo-power"
+      },
+      "timer": {
+        "cntfrq_hz": 1000000000,
+        "clocks": {
+          "cntvct_el0": {
+            "tick_ns": 1,
+            "min_delta_ns": 17,
+            "read_cost_ns": 11.72072072072072,
+            "reads": 100000
+          },
+          "mach_absolute_time": {
+            "tick_ns": 41.666666666666664,
+            "min_delta_ns": 41.666666666666664,
+            "read_cost_ns": 5.7557557557557555,
+            "reads": 100000
+          }
+        },
+        "gpu": {
+          "dispatches": 1000,
+          "min_delta_ns": 5542
+        }
+      },
+      "details": null
+    }
+  ]
+}

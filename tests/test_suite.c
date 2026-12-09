@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
+#include <errno.h>
+#include <spawn.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include <baremetal/baremetal.h>
@@ -11,6 +14,10 @@
 #include <baremetal/gpu_cache.h>
 
 #include "suite.h"
+
+extern char **environ;
+
+#define SKIP 77
 
 static int failures;
 
@@ -247,8 +254,91 @@ static void test_document(void)
                                    NULL, 0) == BM_ERR_WRITE);
 }
 
-int main(void)
+// Runs argv with standard output into *out, which the caller frees, and
+// returns the exit status, or -1 when it could not run.
+static int run_capture(char *const argv[], char **out)
 {
+    int pipe_fds[2];
+    if (pipe(pipe_fds) != 0) {
+        return -1;
+    }
+    posix_spawn_file_actions_t actions;
+    posix_spawn_file_actions_init(&actions);
+    posix_spawn_file_actions_adddup2(&actions, pipe_fds[1], STDOUT_FILENO);
+    posix_spawn_file_actions_addclose(&actions, pipe_fds[0]);
+    pid_t pid;
+    int spawned = posix_spawn(&pid, argv[0], &actions, NULL, argv, environ);
+    posix_spawn_file_actions_destroy(&actions);
+    close(pipe_fds[1]);
+
+    size_t size = 0;
+    FILE *memory = open_memstream(out, &size);
+    char buffer[65536];
+    ssize_t n;
+    while ((n = read(pipe_fds[0], buffer, sizeof buffer)) > 0) {
+        fwrite(buffer, 1, (size_t)n, memory);
+    }
+    fclose(memory);
+    close(pipe_fds[0]);
+    if (spawned != 0) {
+        return -1;
+    }
+    int status;
+    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {
+    }
+    return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+}
+
+static int has_jsonschema(void)
+{
+    char *argv[] = {BM_PYTHON, "-c", "import jsonschema", NULL};
+    char *out = NULL;
+    int code = run_capture(argv, &out);
+    free(out);
+    return code == 0;
+}
+
+static int test_fixtures(void)
+{
+    if (!has_jsonschema()) {
+        fprintf(stderr, "skipped: %s has no jsonschema\n", BM_PYTHON);
+        return SKIP;
+    }
+    static const struct {
+        const char *file;
+        int code;
+        const char *expect;
+    } cases[] = {
+        {"valid.json", 0, "ok "},
+        {"missing-samples.json", 1,
+         "$.results[1]: 'samples_ns' is a required property"},
+        {"median-mismatch.json", 1, "$.results[1].summary.median: "},
+        {"bandwidth-300.json", 1,
+         "$.results[1].rate.median: 300.0 GB/s exceeds 273 GB/s"},
+    };
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        char path[1024];
+        snprintf(path, sizeof path, "%s/tests/fixtures/results/%s",
+                 BM_SOURCE_DIR, cases[i].file);
+        char *argv[] = {BM_PYTHON, BM_SOURCE_DIR "/tools/validate_results.py",
+                        path, NULL};
+        char *out = NULL;
+        int code = run_capture(argv, &out);
+        if (code != cases[i].code || strstr(out, cases[i].expect) == NULL) {
+            fprintf(stderr, "%s: exit %d, expected %d and '%s' in:\n%s",
+                    cases[i].file, code, cases[i].code, cases[i].expect, out);
+            failures++;
+        }
+        free(out);
+    }
+    return failures == 0 ? 0 : 1;
+}
+
+int main(int argc, char **argv)
+{
+    if (argc > 1 && strcmp(argv[1], "fixtures") == 0) {
+        return test_fixtures();
+    }
     test_registry();
     test_result_checks();
     test_run_json();
