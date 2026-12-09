@@ -350,6 +350,14 @@ static int sme_product_wins(size_t m, size_t n, size_t k)
         k >= BM_SGEMM_SME_K_FIRST && k <= BM_SGEMM_SME_K_LAST) {
         return 1;
     }
+    // A k no deeper than one tile row: the streaming product's wide
+    // arrangement reads B where it lies and transposes only the block of A it
+    // is working on, where these loops read a quarter of B per four rows of C.
+    // The sweep behind the bounds is in linalg.h.
+    if (k <= BM_SGEMM_SME_K_SMALL_LAST && m >= BM_SGEMM_SME_K_SMALL_SIDE &&
+        n >= BM_SGEMM_SME_K_SMALL_SIDE) {
+        return 1;
+    }
     // A narrow B over many rows and a long k: the transposed-copy path the
     // loops take there does a dot product per entry, which the streaming
     // kernel's square arrangement beats. Measured from 16 to 32 columns:

@@ -127,14 +127,16 @@ float bm_neon_sdot(const float *x, const float *y, size_t n);
 
 // The shapes bm_sgemm_skinny hands to the streaming-mode product instead of
 // its own loops, from a sweep of 64x3x64 to 4096x3x4096 against Accelerate's
-// fastest call; docs/sme-kernels.md has it. The streaming kernel wins in two
-// shapes: m small, where its wide arrangement puts one A vector against four
-// of B, with at least BM_SGEMM_SME_WIDE_SIDE columns of B and of A so the call
-// carries at least a million products; and a k of
-// BM_SGEMM_SME_K_FIRST to BM_SGEMM_SME_K_LAST over a panel at least
-// BM_SGEMM_SME_K_ROWS by BM_SGEMM_SME_K_COLS; and a column count of
-// BM_SGEMM_SKINNY_MAX over BM_SGEMM_SME_K_ROWS rows and a k of at least
-// BM_SGEMM_SME_K_COLS. Every other shape takes the NEON loops.
+// fastest call; docs/sme-kernels.md has it. The streaming kernel wins with its
+// wide arrangement, which puts one A vector against four of B: m small, with at
+// least BM_SGEMM_SME_WIDE_SIDE columns of B and of A so the call carries at
+// least a million products; a k of BM_SGEMM_SME_K_FIRST to
+// BM_SGEMM_SME_K_LAST over a panel at least BM_SGEMM_SME_K_ROWS by
+// BM_SGEMM_SME_K_COLS; a column count of BM_SGEMM_SKINNY_MAX over
+// BM_SGEMM_SME_K_ROWS rows and a k of at least BM_SGEMM_SME_K_COLS; and a k no
+// deeper than BM_SGEMM_SME_K_SMALL_LAST over a panel at least
+// BM_SGEMM_SME_K_SMALL_SIDE on each side, where that arrangement reads B where
+// it lies and packs nothing. Every other shape takes the NEON loops.
 #define BM_SGEMM_SME_WIDE_ROWS 16u
 #define BM_SGEMM_SME_WIDE_SIDE 256u
 #define BM_SGEMM_SME_K_FIRST 8u
@@ -146,6 +148,17 @@ float bm_neon_sdot(const float *x, const float *y, size_t n);
 // the transposed copy of A costs as much as the arithmetic, and the loops do a
 // dot product per entry there.
 #define BM_SGEMM_SME_NARROW_FIRST 16u
+
+// The deepest k, over BM_SGEMM_SME_K_SMALL_SIDE rows and columns, that the
+// streaming product takes instead of the loops because the depth fits one tile
+// row: nothing packs B, so the call is the transposed copy of A plus the outer
+// products, and the loops' four-row tiles cannot come near it. Measured against
+// the loops on the same Accelerate base, k of 4, 8 and 16: 32x32x16 178 ns
+// against 381, 64x64x8 318 against 879, 128x128x4 652 against 2798,
+// 256x256x16 2250 against 3355. A B of 8 columns keeps the loops, which read
+// the whole of it and win there by 4% (256x8x16).
+#define BM_SGEMM_SME_K_SMALL_LAST 16u
+#define BM_SGEMM_SME_K_SMALL_SIDE 32u
 
 // C = A * B for row-major float32 matrices, A m by k, B k by n and C m by n,
 // each densely packed (leading dimension k, n and n). Supports the shapes in

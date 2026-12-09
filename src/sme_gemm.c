@@ -272,6 +272,41 @@ square_block(const float *ap, const float *bp, float *c, size_t ldc,
     }
 }
 
+// Rows of C for a k that fits one tile row: A's block of rows is transposed
+// into ap once and B is read in place, so nothing packs B. The square
+// arrangement packs a panel as deep as the whole of B for a k this short,
+// which is a copy of B per chunk for one tile's worth of arithmetic; here B is
+// read where it lies, once per 16-row block of A. Ours to ours, 256x256x16 went
+// from 3.38 us on the packed panel to 2.21 here, 1024x1024x16 from 36.5 to 24.5
+// and 2048x2048x16 from 141 to 68.
+// The whole block of rows stays in one streaming region: entering it with ZA
+// costs about 16 ns, as much as a short block's arithmetic.
+__arm_locally_streaming __arm_new("za")
+static void narrow_k_rows(const float *a, size_t lda, const float *b,
+                          size_t ldb, float *c, size_t ldc, uint32_t rows,
+                          size_t cols, size_t k, float *ap)
+{
+    const svbool_t all = svptrue_b32();
+    for (uint32_t i0 = 0; i0 < rows; i0 += TILE) {
+        const uint32_t block = rows - i0 < TILE ? rows - i0 : TILE;
+        const svbool_t on = svwhilelt_b32_u64(0, k);
+        for (uint32_t r = 0; r < TILE; r++) {
+            if (r < block) {
+                svld1_hor_za32(0, r, on, a + (size_t)(i0 + r) * lda);
+            } else {
+                svld1_hor_za32(0, r, svpfalse_b(), a);
+            }
+        }
+        for (size_t t = 0; t < k; t++) {
+            svst1_ver_za32(0, t, all, ap + (size_t)t * TILE);
+        }
+        for (size_t j = 0; j < cols; j += WIDE_COLS) {
+            wide_block(ap, b + j, ldb, c + (size_t)i0 * ldc + j, ldc, block,
+                       cols - j, k, 0);
+        }
+    }
+}
+
 // A row of blocks in one stay in streaming mode: entering it with ZA costs
 // about 16 ns, as much as a short block's arithmetic.
 __arm_locally_streaming __arm_new("za")
@@ -364,6 +399,12 @@ static void gemm_rect(const gemm_job *job, float *ap, size_t r0, size_t r1,
     }
     const size_t kcmax = pack_kc(job);
     const int ahead = narrow_wide(job->m, n, k);
+    if (k <= TILE && r1 - r0 > TILE) {
+        narrow_k_rows(job->a + r0 * k, k, job->b + c0, n,
+                      job->c + r0 * n + c0, n, (uint32_t)(r1 - r0), c1 - c0, k,
+                      ap);
+        return;
+    }
     if (r1 - r0 <= TILE) {
         // The wide arrangement keeps the plain pass whatever the shape: with a
         // bound that is not a constant its loop costs 4% at 16x1024x1024, and

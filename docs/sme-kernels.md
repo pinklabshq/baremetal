@@ -497,3 +497,46 @@ from 144 to 80, but reading a column out of ZA is slower here than reading it
 back from memory: 4096x32x4096 ran 6.35 ms on one thread against 3.70 ms for
 the packed arrangement, and 8.34 ms at 4096x16x4096 against 4.56. It is not in
 the library.
+
+## What a k of one tile row costs the square arrangement
+
+The square arrangement packs a panel of B as deep as the whole of k before its
+first outer product. At a k of 16 that panel is all of B, so packing B is a copy
+of B for one tile's worth of arithmetic — and with the ten threads a call of this
+size is given, every thread pays it to cover its own 32 rows of C. The wide
+arrangement needs no panel at all: it transposes the 16-row block of A it is
+about to use and reads B where it lies.
+
+Each column is that path at the thread count it is given for the shape, ours
+to ours in one run of the head-to-head harness:
+
+| shape | loops | square arrangement | wide, B in place |
+|---|---|---|---|
+| 32x32x16 | 380 ns | — | 179 ns |
+| 64x64x16 | 1397 ns | — | 321 ns |
+| 128x128x16 | 5398 ns | — | 768 ns |
+| 256x256x16 | 3355 ns | 3375 ns | 2208 ns |
+| 1024x1024x16 | 36476 ns | 36476 ns | 24458 ns |
+| 2048x2048x16 | — | 140921 ns | 68118 ns |
+
+`1024x1024x16` and `2048x2048x16` reach the streaming product on ten threads
+either side of this change, the other four on one thread. The loops are
+`bm_neon_sgemm_skinny`, which is what the shapes in the top four rows run on
+main, and the square column is the arrangement the product used before it had
+this one.
+
+Two arrangements were measured and one was rejected. A 32 by 32 square that
+also reads B in place halves the B loads (two vectors a k step for two vectors
+of A, against four of B for one of A) and was within 3% of the wide one at
+256x256x16; at 1024x1024x16 and 2048x2048x16 it was 2.3 and 2.4 times slower,
+because the 128-byte strip it reads of each row of B is half the width of the
+wide arrangement's and the stride between rows is the full row. Non-temporal
+stores out of the tiles were rejected as well: reading a row of ZA back to store
+it around the cache costs more than the read-for-ownership it avoids, 256x256x16
+going from 2.73 us to 8.02 us.
+
+So `bm_sgemm_skinny` hands a k up to `BM_SGEMM_SME_K_SMALL_LAST` over a panel of
+at least `BM_SGEMM_SME_K_SMALL_SIDE` on each side to the streaming product, and
+one thread does it: a call this short pays more for the pool's claim and join
+than a second matrix engine returns (256x256x16 ran 2.19 us on one thread, 2.72
+on two and 5.31 on ten).
