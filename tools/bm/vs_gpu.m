@@ -637,9 +637,11 @@ bm_status vs_gpu_prepare(const vs_request *request, vs_pair *pair,
     pair->sample = gpu_sample;
     pair->release = gpu_release;
     pair->calls = 1;
-    bm_chain_mode mode = BM_CHAIN_FUSED;
-    (void)piece_mode(state->ours, &mode);
-    pair->bytes = bm_chain_bytes(state->chain, mode);
+    // The ideal traffic of the chain: one pass over x, y and the output. A
+    // chain of k dispatches moves 2(k - 1) n more than that, so its rate reads
+    // below what its dispatches really carry, as every ideal rate in bm vs
+    // does.
+    pair->bytes = bm_chain_bytes(state->chain, BM_CHAIN_FUSED);
     pair->flops = (double)state->ops * 3.0 * (double)n;
     return BM_OK;
 }
