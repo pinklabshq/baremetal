@@ -101,6 +101,7 @@ set(BM_SOURCES
   tools/bm/vs_run.c
   tools/bm/cmd_run.c
   tools/bm/vs_gpu.m
+  tools/bm/cmd_hetero.m
 )
 
 # Streaming-mode code needs the M4's SME2. -mcpu=apple-m4 enables it only

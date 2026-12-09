@@ -41,6 +41,9 @@ extern const char cmd_vs_summary[];
 extern int cmd_run(int argc, char **argv);
 extern const char cmd_run_summary[];
 
+extern int cmd_hetero(int argc, char **argv);
+extern const char cmd_hetero_summary[];
+
 static const char info_summary[] =
     "print this machine's device information as JSON";
 
@@ -55,6 +58,7 @@ static const struct bm_command commands[] = {
     {"cpu", cmd_cpu_summary, cmd_cpu},
     {"vs", cmd_vs_summary, cmd_vs},
     {"run", cmd_run_summary, cmd_run},
+    {"hetero", cmd_hetero_summary, cmd_hetero},
 };
 
 #define COMMAND_COUNT (sizeof commands / sizeof commands[0])
