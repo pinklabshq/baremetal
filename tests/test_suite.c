@@ -404,6 +404,11 @@ static int test_hw(void)
     CHECK(run_capture(bad, &out) == 2);
     free(out);
 
+    char *unwritable[] = {BM_BINARY, "run", "all", "--only", "clocks.idle",
+                          "--json-out", "/nonexistent/dir/x.json", NULL};
+    CHECK(run_capture(unwritable, &out) == 1);
+    CHECK(out[0] == '\0');
+    free(out);
     return failures == 0 ? 0 : 1;
 }
 

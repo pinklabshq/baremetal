@@ -1,11 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
 #include <errno.h>
+#include <libgen.h>
+#include <limits.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <time.h>
+#include <unistd.h>
 
 #include <baremetal/baremetal.h>
 
@@ -31,7 +35,9 @@ static void run_usage(FILE *out)
             "from the expected one. noisy is true when the\n1-minute load "
             "average before the run is above %.1f, or cannot be read. When "
             "the\nload after the run is above it too, a line before the last "
-            "says so. Exits 0\nwhen no benchmark failed and 1 otherwise.\n\n"
+            "says so. Exits 0\nwhen no benchmark failed and 1 otherwise, "
+            "and 1 at once when --json-out\nnames a file that cannot be "
+            "written.\n\n"
             "  --only <name>      run one benchmark\n"
             "  --sudo-power       read CPU energy and cluster frequencies with "
             "`sudo -n\n"
@@ -69,6 +75,24 @@ static int usage_error(const char *message)
     fprintf(stderr, "bm: run: %s\n", message);
     run_usage(stderr);
     return 2;
+}
+
+// Whether a results document could be written at path: it is not a
+// directory, and its directory exists and can be written. Checked before the
+// run so a bad path fails at once rather than after minutes of measuring.
+static int writable(const char *path)
+{
+    struct stat st;
+    if (stat(path, &st) == 0 && S_ISDIR(st.st_mode)) {
+        errno = EISDIR;
+        return 0;
+    }
+    char dir[PATH_MAX];
+    if (snprintf(dir, sizeof dir, "%s", path) >= (int)sizeof dir) {
+        errno = ENAMETOOLONG;
+        return 0;
+    }
+    return access(dirname(dir), W_OK | X_OK) == 0;
 }
 
 static uint64_t now_ns(void)
@@ -173,6 +197,13 @@ int cmd_run(int argc, char **argv)
             run_usage(stderr);
             return 2;
         }
+    }
+
+    if (json_path != NULL && !writable(json_path)) {
+        int error = errno;
+        fprintf(stderr, "bm: run: cannot write '%s': %s\n", json_path,
+                strerror(error));
+        return EXIT_FAILURE;
     }
 
     bm_device_info machine;
