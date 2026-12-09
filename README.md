@@ -888,6 +888,24 @@ or `GiB` and refuses a size past physical memory with exit code 2, naming the
 24 GiB. A P sweep to 1 GiB takes about 70 to 85 s and an E sweep about 205 to
 263 s.
 
+`include/baremetal/linalg.h` holds float32 routines that beat Accelerate where
+it runs on one core: `bm_vadd`, `bm_sdot` and `bm_saxpy`, with NEON loops
+split across a persistent pool of threads on the performance cores from
+256 KiB a call, and `bm_sgemm_skinny`, for products in which M, N or K is at
+most 32. `bm vs` times ours against Accelerate's fastest public call for each
+case and size, in alternating blocks on separate copies of the inputs, hot
+and with `--cold` after the pool has gone idle, checks both outputs, and
+prints each median, the ratio and each side's CPU time per call; `bm vs
+--help` lists the cases. On the M4 Pro at 16M and 64M elements ours is 2.06
+to 2.07 times faster than `vDSP_vadd`, 1.58 to 1.64 than `cblas_sdot` and 1.43
+to 1.48 than `cblas_saxpy`, and 1.4 to 7.0 times faster on five skinny
+`cblas_sgemm` shapes, using 2 to 8 times Accelerate's CPU energy per call.
+It wins at 16 elements for vadd and saxpy but ties or loses from 1024 to
+65,536 elements and on sdot at 16, where Accelerate's one core runs an SME2
+kernel, loses far more when called after a pause, and loses at
+16x1024x1024; `docs/beat-accelerate-cpu.md` has the run, the crossovers and
+the reasons.
+
 Run `bm` with no arguments for the command list. The exit code is `0` on
 success and `2` for a bad or unknown command, option or argument, which covers a
 `bm gpu asm` listing line that does not assemble, a
