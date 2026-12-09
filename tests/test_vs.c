@@ -306,6 +306,34 @@ static void test_cli(void)
         CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 1);
         CHECK(lines == 4 && failed == 4);
     }
+
+    // A streaming case is one more row of the same kind: Accelerate's fastest
+    // call is still the base, ours is the streaming kernel, and the line's
+    // ratio is still the base's time over ours.
+    pipe = popen(BM_BINARY " vs sme.vadd sme.sdot sme.saxpy sme.sgemm.skinny "
+                           "--quick --reps 3 2>/dev/null",
+                 "r");
+    if (pipe == NULL) {
+        CHECK(!("popen failed"));
+        return;
+    }
+    int sme = 0;
+    int sme_passed = 0;
+    int sme_apple = 0;
+    int sme_ratio = 0;
+    while (fgets(line, sizeof line, pipe) != NULL) {
+        if (strncmp(line, "vs.sme.", 7) == 0) {
+            sme++;
+            sme_passed += strstr(line, " check=pass ") != NULL;
+            sme_apple += strstr(line, "base=\"cblas_") != NULL ||
+                         strstr(line, "base=\"vDSP_") != NULL ||
+                         strstr(line, "base=\"catlas_") != NULL;
+            sme_ratio += check_line(line);
+        }
+    }
+    CHECK(pclose(pipe) == 0);
+    CHECK(sme == 4 && sme_passed == 4 && sme_apple == 4);
+    CHECK(sme_ratio > 0);
 }
 
 int main(int argc, char **argv)

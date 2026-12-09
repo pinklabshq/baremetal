@@ -54,6 +54,19 @@ static const vs_case cases[] = {
      vs_cpu_prepare},
     {"split.saxpy", "bm_saxpy 1 thread", "bm_saxpy split", SPLIT_SIZES,
      "65536", vs_cpu_prepare},
+    // The same jobs again on the streaming-mode kernels, at the same sizes, so
+    // a run of `vadd sme.vadd` has our NEON loop, our streaming one and
+    // Accelerate in one table.
+    {"sme.vadd", "vDSP_vadd or vDSP_vsma", "bm_sme_vadd", STREAM_SIZES, "1024",
+     vs_cpu_prepare},
+    {"sme.sdot", "cblas_sdot or vDSP_dotpr", "bm_sme_sdot", STREAM_SIZES,
+     "1024", vs_cpu_prepare},
+    {"sme.saxpy", "cblas_saxpy or catlas_saxpby", "bm_sme_saxpy", STREAM_SIZES,
+     "1024", vs_cpu_prepare},
+    {"sme.sgemm.skinny",
+     "cblas_sgemm, vDSP_mmul, or for N, M or K of 1 cblas_sgemv or "
+     "cblas_sger",
+     "bm_sme_sgemm", SKINNY_SIZES, "64x3x64", vs_cpu_prepare},
 };
 
 #define CASE_COUNT (sizeof cases / sizeof cases[0])

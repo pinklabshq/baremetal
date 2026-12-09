@@ -12,6 +12,7 @@
 
 #include <baremetal/linalg.h>
 #include <baremetal/results.h>
+#include <baremetal/sme.h>
 #include <baremetal/timing.h>
 
 // As bm apple: a sample covers about 65536 elements or 4M flops, so a call
@@ -25,10 +26,12 @@
 
 typedef enum cpu_op { OP_VADD, OP_SDOT, OP_SAXPY, OP_SGEMM } cpu_op;
 
-// Every call a side can make. Ours is the library's routine; the rest are
-// Accelerate's public calls that compute the same result.
+// Every call a side can make. Ours is the library's routine, the streaming
+// one or the split one; the rest are Accelerate's public calls that compute
+// the same result.
 typedef enum cpu_call {
     CALL_OURS,
+    CALL_SME,
     CALL_VDSP_VADD,
     CALL_VDSP_VSMA,
     CALL_CBLAS_SDOT,
@@ -44,6 +47,7 @@ typedef enum cpu_call {
 
 static const char *const call_names[] = {
     [CALL_OURS] = "ours",
+    [CALL_SME] = "bm_sme",
     [CALL_VDSP_VADD] = "vDSP_vadd",
     [CALL_VDSP_VSMA] = "vDSP_vsma",
     [CALL_CBLAS_SDOT] = "cblas_sdot",
@@ -100,6 +104,26 @@ static bm_status run_calls(cpu_pair *p, int side, uint32_t calls)
     float one = 1.0f;
     for (uint32_t i = 0; i < calls; i++) {
         switch (p->call[side]) {
+        case CALL_SME:
+            switch (p->op) {
+            case OP_VADD:
+                bm_sme_vadd(x, y, out, p->n);
+                break;
+            case OP_SAXPY:
+                bm_sme_saxpy(p->n, p->a, x, out);
+                break;
+            case OP_SDOT:
+                p->dot[side] = bm_sme_sdot(x, y, p->n);
+                break;
+            case OP_SGEMM: {
+                bm_status status = bm_sme_sgemm(p->m, p->n, p->k, x, y, out, 0);
+                if (status != BM_OK) {
+                    return status;
+                }
+                break;
+            }
+            }
+            break;
         case CALL_OURS:
             switch (p->op) {
             case OP_VADD:
@@ -414,7 +438,8 @@ bm_status vs_cpu_prepare(const vs_request *request, vs_pair *pair,
 {
     const char *name = request->name;
     int split = strncmp(name, "split.", 6) == 0;
-    const char *op_name = split ? name + 6 : name;
+    int streaming = strncmp(name, "sme.", 4) == 0;
+    const char *op_name = split ? name + 6 : streaming ? name + 4 : name;
     cpu_op op;
     if (strcmp(op_name, "vadd") == 0) {
         op = OP_VADD;
@@ -427,6 +452,10 @@ bm_status vs_cpu_prepare(const vs_request *request, vs_pair *pair,
     } else {
         snprintf(message, message_size, "no CPU case named '%s'", name);
         return BM_ERR_ARG;
+    }
+    if (streaming && !bm_sme_present()) {
+        snprintf(message, message_size, "%s: this CPU has no SME2", name);
+        return BM_ERR_UNSUPPORTED;
     }
     int dims = op == OP_SGEMM ? 3 : 1;
     if (request->dim_count != dims) {
@@ -449,7 +478,7 @@ bm_status vs_cpu_prepare(const vs_request *request, vs_pair *pair,
     p->split = split;
     p->corrupt = request->corrupt;
     p->call[VS_BASE] = CALL_OURS;
-    p->call[VS_OURS] = CALL_OURS;
+    p->call[VS_OURS] = streaming ? CALL_SME : CALL_OURS;
     p->a = 0.5f;
     p->tick_ns = 1e9 / (double)bm_cpu_counter_hz();
     size_t x_count, y_count, out_count;
