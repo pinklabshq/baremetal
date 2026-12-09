@@ -5,6 +5,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include <baremetal/cpu_cache.h>
 #include <baremetal/results.h>
 #include <baremetal/status.h>
 
@@ -180,60 +181,37 @@ bm_status bm_gpu_chase_slope(const bm_samples *short_ns,
                              uint32_t long_steps, double *latency_ns,
                              double *fixed_ns);
 
-// The most levels a sweep reports.
-#define BM_GPU_CACHE_MAX_LEVELS 8
-
-// A level of the latency curve. The first is "l1" and, when there are two or
-// more, the last is "dram"; the levels between are "l2", "slc", then "level4"
-// and on.
-typedef struct bm_gpu_cache_level {
-    char name[16];
-    // The median latency of the sizes that make up the plateau.
-    double plateau_ns;
-    // The largest size before the step out of this level, the level's
-    // capacity as the chase saw it, or 0 for the last level, which never
-    // steps out.
-    uint64_t step_bytes;
-    // The first and last size of the plateau, which leaves out the sizes
-    // still climbing from the level before.
-    uint64_t first_bytes;
-    uint64_t last_bytes;
-} bm_gpu_cache_level;
-
+// The levels of a sweep's latency curve, as bm_cache_level_detect finds them:
+// the rule bm cpu cache uses, with the GPU's clock in place of a core's.
 typedef struct bm_gpu_cache_levels {
-    bm_gpu_cache_level levels[BM_GPU_CACHE_MAX_LEVELS];
+    bm_cache_level levels[BM_CACHE_MAX_LEVELS];
     size_t count;
+    bm_cache_curve curve;
+    // Sizes whose clock was known, so their latency was also read in cycles.
+    size_t clocked;
 } bm_gpu_cache_levels;
 
-// The ratio a size's latency must exceed over the current plateau to count
-// as a step, and the most a plateau's latency may rise from one size to the
-// next. A size is settled when the next size is within the settle ratio of
-// it, or when it is the last size.
-#define BM_GPU_CACHE_STEP_RATIO 1.5
-#define BM_GPU_CACHE_SETTLE_RATIO 1.2
-
 // Finds the levels in a latency curve of count sizes, smallest first, with
-// the same rule as bm cpu cache.
-//
-// The first level opens at the first settled size. Its plateau is the median
-// latency of the sizes since it opened. A step is the first size whose
-// latency exceeds BM_GPU_CACHE_STEP_RATIO times that plateau: the level ends at
-// the size before it, which is its step_bytes. The sizes from the step until
-// the next settled one are a transition and belong to no level, and the next
-// level opens at that settled size. A curve with more steps than
-// BM_GPU_CACHE_MAX_LEVELS keeps the levels it found and ends the last one where
-// the curve does.
+// bm_cache_level_detect. gpu_mhz, when not null, holds each size's mean GPU
+// clock in MHz over its samples, the clocks snapshot's gpu_mhz_mean, or 0
+// where that is not known; a step is then also checked in GPU cycles wherever
+// every size it spans has a clock. That mean counts the time the GPU was off
+// as 0 MHz, so it is the clock averaged over the whole interval, not the one
+// the walks ran at. The level names follow bm_cache_level: "dram" for the
+// last only when the curve reaches BM_CHASE_DEFAULT_MAX_BYTES, "last" when a
+// shorter one ends inside a level, and neither when it ends climbing; a curve
+// shorter than BM_CACHE_SETTLE_SIZES sizes opens no level.
 //
 // level_of, when not null, receives count entries: the index into out->levels
 // of the level each size belongs to, or -1 for a size in a transition. Returns
-// BM_OK, BM_ERR_ARG for a null argument, no sizes or sizes that do not ascend,
-// or BM_ERR_NONFINITE when a latency is NaN, infinite or not above 0.
+// what bm_cache_level_detect returns.
 bm_status bm_gpu_cache_find_levels(const uint64_t *sizes,
-                                   const double *latency_ns, size_t count,
+                                   const double *latency_ns,
+                                   const double *gpu_mhz, size_t count,
                                    bm_gpu_cache_levels *out, int *level_of);
 
-// The level named name, or null when out holds none of that name.
-const bm_gpu_cache_level *bm_gpu_cache_level_named(
+// The level named name, or null when levels holds none of that name.
+const bm_cache_level *bm_gpu_cache_level_named(
     const bm_gpu_cache_levels *levels, const char *name);
 
 // Runs the sweep: the warmup, then each size in turn through bm_run_samples,
@@ -260,7 +238,9 @@ const bm_gpu_cache_level *bm_gpu_cache_level_named(
 //                           defines them, over the samples
 //   level                   the level the size falls in, or "transition"
 //
-// levels, when not null, receives the levels of the sweep. results must hold
+// levels, when not null, receives the levels of the sweep, which
+// bm_gpu_cache_find_levels finds with each size's gpu_mhz_mean, or none where
+// its clocks lack one. results must hold
 // BM_GPU_CHASE_MAX_SIZES; *count receives the sizes measured, and the caller
 // releases each with bm_result_free. message, when not null, receives the
 // reason a call failed.

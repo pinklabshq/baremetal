@@ -283,115 +283,45 @@ bm_status bm_gpu_chase_slope(const bm_samples *short_ns,
     return BM_OK;
 }
 
-static int compare_double(const void *a, const void *b)
-{
-    double x = *(const double *)a;
-    double y = *(const double *)b;
-    return (x > y) - (x < y);
-}
-
-// The median of count values, which scratch receives sorted.
-static double median_of_values(const double *values, size_t count,
-                               double *scratch)
-{
-    memcpy(scratch, values, count * sizeof *scratch);
-    qsort(scratch, count, sizeof *scratch, compare_double);
-    return count % 2 == 1 ? scratch[count / 2]
-                          : (scratch[count / 2 - 1] + scratch[count / 2]) / 2.0;
-}
-
-// Names count levels from both ends: l1 first, dram last, l2 and slc after
-// l1, and level<n> for any between slc and dram.
-static void name_levels(bm_gpu_cache_level *levels, size_t count)
-{
-    static const char *const low[] = {"l1", "l2", "slc"};
-    for (size_t i = 0; i < count; i++) {
-        if (i > 0 && i + 1 == count) {
-            snprintf(levels[i].name, sizeof levels[i].name, "dram");
-        } else if (i < 3) {
-            snprintf(levels[i].name, sizeof levels[i].name, "%s", low[i]);
-        } else {
-            snprintf(levels[i].name, sizeof levels[i].name, "level%zu", i + 1);
-        }
-    }
-}
-
 bm_status bm_gpu_cache_find_levels(const uint64_t *sizes,
-                                   const double *latency_ns, size_t count,
+                                   const double *latency_ns,
+                                   const double *gpu_mhz, size_t count,
                                    bm_gpu_cache_levels *out, int *level_of)
 {
     if (sizes == NULL || latency_ns == NULL || out == NULL || count == 0) {
         return BM_ERR_ARG;
     }
-    for (size_t i = 0; i < count; i++) {
-        if (!isfinite(latency_ns[i]) || latency_ns[i] <= 0.0) {
-            return BM_ERR_NONFINITE;
+    double *ghz = NULL;
+    if (gpu_mhz != NULL) {
+        ghz = malloc(count * sizeof *ghz);
+        if (ghz == NULL) {
+            return BM_ERR_MEMORY;
         }
-        if (i > 0 && sizes[i] <= sizes[i - 1]) {
-            return BM_ERR_ARG;
+        for (size_t i = 0; i < count; i++) {
+            ghz[i] = gpu_mhz[i] / 1000.0;
         }
     }
-    double *scratch = malloc(count * sizeof *scratch);
-    if (scratch == NULL) {
-        return BM_ERR_MEMORY;
-    }
-
     memset(out, 0, sizeof *out);
-    bm_gpu_cache_level *levels = out->levels;
-    size_t found = 0;
-    size_t first = 0;
-    int open = 0;
-    for (size_t i = 0; i < count;) {
-        if (!open) {
-            int settled = i + 1 == count ||
-                          latency_ns[i + 1] <=
-                              BM_GPU_CACHE_SETTLE_RATIO * latency_ns[i];
-            if (settled) {
-                open = 1;
-                first = i;
-            }
-            i++;
-            continue;
-        }
-        double plateau = median_of_values(latency_ns + first, i - first,
-                                          scratch);
-        if (found + 1 < BM_GPU_CACHE_MAX_LEVELS &&
-            latency_ns[i] > BM_GPU_CACHE_STEP_RATIO * plateau) {
-            bm_gpu_cache_level *level = &levels[found++];
-            level->plateau_ns = plateau;
-            level->step_bytes = sizes[i - 1];
-            level->first_bytes = sizes[first];
-            level->last_bytes = sizes[i - 1];
-            open = 0;
-            continue;
-        }
-        i++;
+    bm_status status =
+        bm_cache_level_detect(sizes, latency_ns, ghz, NULL, count, out->levels,
+                              &out->count, &out->curve);
+    for (size_t i = 0; status == BM_OK && ghz != NULL && i < count; i++) {
+        out->clocked += ghz[i] > 0.0;
     }
-    if (open) {
-        bm_gpu_cache_level *level = &levels[found++];
-        level->plateau_ns =
-            median_of_values(latency_ns + first, count - first, scratch);
-        level->step_bytes = 0;
-        level->first_bytes = sizes[first];
-        level->last_bytes = sizes[count - 1];
-    }
-    free(scratch);
-    name_levels(levels, found);
-    out->count = found;
-
-    for (size_t i = 0; level_of != NULL && i < count; i++) {
+    free(ghz);
+    for (size_t i = 0; status == BM_OK && level_of != NULL && i < count; i++) {
         level_of[i] = -1;
-        for (size_t l = 0; l < found; l++) {
-            if (sizes[i] >= levels[l].first_bytes &&
-                sizes[i] <= levels[l].last_bytes) {
+        for (size_t l = 0; l < out->count; l++) {
+            if (sizes[i] >= out->levels[l].first_bytes &&
+                sizes[i] <= out->levels[l].last_bytes) {
                 level_of[i] = (int)l;
             }
         }
     }
-    return BM_OK;
+    return status;
 }
 
-const bm_gpu_cache_level *bm_gpu_cache_level_named(
+const bm_cache_level *bm_gpu_cache_level_named(
     const bm_gpu_cache_levels *levels, const char *name)
 {
     for (size_t l = 0; levels != NULL && name != NULL && l < levels->count;
@@ -975,22 +905,37 @@ static bm_status sweep(id<MTLDevice> device,
     return BM_OK;
 }
 
+// The clocks snapshot bm_clocks_attach stored as the context of a result's
+// "clocks" attachment, or null when the result has none.
+static const bm_clock_snapshot *clocks_of(const bm_result *result)
+{
+    for (size_t a = 0; a < result->attachment_count; a++) {
+        if (strcmp(result->attachments[a].key, "clocks") == 0) {
+            return result->attachments[a].ctx;
+        }
+    }
+    return NULL;
+}
+
 static bm_status add_levels(bm_result *results, const uint64_t *sizes,
                             const double *latencies, size_t count,
                             bm_gpu_cache_levels *levels)
 {
-    int *level_of = calloc(count, sizeof *level_of);
-    if (level_of == NULL) {
-        return BM_ERR_MEMORY;
+    int level_of[BM_GPU_CHASE_MAX_SIZES];
+    double mhz[BM_GPU_CHASE_MAX_SIZES];
+    for (size_t i = 0; i < count; i++) {
+        const bm_clock_snapshot *snapshot = clocks_of(&results[i]);
+        mhz[i] = snapshot != NULL && snapshot->has_gpu_mhz_mean
+                     ? snapshot->gpu_mhz_mean
+                     : 0.0;
     }
-    bm_status status =
-        bm_gpu_cache_find_levels(sizes, latencies, count, levels, level_of);
+    bm_status status = bm_gpu_cache_find_levels(sizes, latencies, mhz, count,
+                                                levels, level_of);
     for (size_t i = 0; status == BM_OK && i < count; i++) {
         const char *name =
             level_of[i] < 0 ? "transition" : levels->levels[level_of[i]].name;
         status = bm_result_add_param(&results[i], "level", name);
     }
-    free(level_of);
     return status;
 }
 
@@ -1087,14 +1032,7 @@ bm_status bm_gpu_chase_power_state(const bm_result *result,
     if (result == NULL || out == NULL) {
         return BM_ERR_ARG;
     }
-    // bm_clocks_attach stores a copy of the snapshot as the attachment's
-    // context, so a result the run filled carries one here.
-    const bm_clock_snapshot *snapshot = NULL;
-    for (size_t a = 0; a < result->attachment_count; a++) {
-        if (strcmp(result->attachments[a].key, "clocks") == 0) {
-            snapshot = result->attachments[a].ctx;
-        }
-    }
+    const bm_clock_snapshot *snapshot = clocks_of(result);
     if (snapshot == NULL || !snapshot->has_gpu_residency ||
         !snapshot->has_gpu_energy || snapshot->gpu_state_count == 0) {
         return BM_ERR_EMPTY;

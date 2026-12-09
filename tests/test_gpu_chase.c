@@ -398,9 +398,29 @@ static size_t index_of(const uint64_t *sizes, size_t count, uint64_t size)
     return count;
 }
 
-// Latencies with three steps between four plateaus, a two-size climb into
-// the second and a one-size one into the fourth, and noise inside each
-// plateau.
+// A curve shaped like the M4 Pro's: an L1 to 215 KiB, a climb of two sizes,
+// an L2 to 6.73 MiB, one size between, then memory, which rises once more at
+// 38 MiB, too little for a step.
+static void fill_curve(const uint64_t *sizes, size_t count, double *latency)
+{
+    for (size_t i = 0; i < count; i++) {
+        double wobble = (i % 3 == 0) ? 1.03 : (i % 3 == 1) ? 0.98 : 1.0;
+        if (sizes[i] <= 220416) {
+            latency[i] = 43.0 * wobble;
+        } else if (sizes[i] <= 311680) {
+            latency[i] = 70.0;
+        } else if (sizes[i] < (7ull << 20)) {
+            latency[i] = 93.0 * wobble;
+        } else if (sizes[i] < (9ull << 20)) {
+            latency[i] = 210.0;
+        } else if (sizes[i] < (36ull << 20)) {
+            latency[i] = 300.0;
+        } else {
+            latency[i] = 340.0;
+        }
+    }
+}
+
 static void check_levels(void)
 {
     uint64_t sizes[BM_GPU_CHASE_MAX_SIZES];
@@ -408,104 +428,106 @@ static void check_levels(void)
                                       BM_GPU_CHASE_DEFAULT_MAX_BYTES, sizes,
                                       BM_GPU_CHASE_MAX_SIZES);
     double latency[BM_GPU_CHASE_MAX_SIZES];
+    double mhz[BM_GPU_CHASE_MAX_SIZES];
     int level_of[BM_GPU_CHASE_MAX_SIZES];
+    fill_curve(sizes, count, latency);
     for (size_t i = 0; i < count; i++) {
-        double wobble = (i % 3 == 0) ? 1.04 : (i % 3 == 1) ? 0.97 : 1.0;
-        if (sizes[i] <= 8192) {
-            latency[i] = 40.0 * wobble;
-        } else if (sizes[i] < 11000) {
-            latency[i] = 65.0;
-        } else if (sizes[i] < 13000) {
-            latency[i] = 85.0;
-        } else if (sizes[i] < (4ull << 20)) {
-            latency[i] = 120.0 * wobble;
-        } else if (sizes[i] < (32ull << 20)) {
-            latency[i] = 250.0 * wobble;
-        } else if (sizes[i] < (38ull << 20)) {
-            latency[i] = 390.0;
-        } else {
-            latency[i] = 600.0 * wobble;
-        }
+        mhz[i] = 1578.0;
     }
-    size_t at4m = index_of(sizes, count, 4ull << 20);
-    size_t at32m = index_of(sizes, count, 32ull << 20);
-    CHECK(at4m < count && at32m + 1 < count);
+    size_t at256k = index_of(sizes, count, 262144);
+    size_t at362k = index_of(sizes, count, 370688);
+    size_t at8m = index_of(sizes, count, 8ull << 20);
+    CHECK(at256k < count && at8m + 1 < count);
+
     bm_gpu_cache_levels levels;
-    CHECK(bm_gpu_cache_find_levels(sizes, latency, count, &levels, level_of) ==
-          BM_OK);
-    CHECK(levels.count == 4);
-    static const char *const names[] = {"l1", "l2", "slc", "dram"};
-    for (size_t l = 0; l < 4; l++) {
+    CHECK(bm_gpu_cache_find_levels(sizes, latency, mhz, count, &levels,
+                                   level_of) == BM_OK);
+    CHECK(levels.count == 3 && levels.curve.tail == BM_CACHE_TAIL_LEVEL);
+    CHECK(levels.clocked == count && levels.curve.clock_refused == 0);
+    static const char *const names[] = {"l1", "l2", "dram"};
+    for (size_t l = 0; l < 3; l++) {
         CHECK(strcmp(levels.levels[l].name, names[l]) == 0);
         CHECK(bm_gpu_cache_level_named(&levels, names[l]) == &levels.levels[l]);
     }
-    const bm_gpu_cache_level *l1 = &levels.levels[0];
-    const bm_gpu_cache_level *l2 = &levels.levels[1];
-    const bm_gpu_cache_level *slc = &levels.levels[2];
-    const bm_gpu_cache_level *dram = &levels.levels[3];
-    CHECK(l1->plateau_ns == 40.0 && l1->first_bytes == 1024);
-    CHECK(l1->step_bytes == 8192 && l1->last_bytes == 8192);
-    // The climb at 9.5 and 11.375 KiB belongs to no level; l2 opens at the
-    // first size after it whose successor stays within the settle ratio.
-    CHECK(level_of[13] == -1 && level_of[14] == -1);
-    CHECK(l2->first_bytes == sizes[15] && l2->plateau_ns == 120.0);
-    CHECK(l2->step_bytes == sizes[at4m - 1] && l2->last_bytes == l2->step_bytes);
-    CHECK(slc->first_bytes == 4ull << 20 && slc->plateau_ns == 250.0);
-    CHECK(slc->step_bytes == sizes[at32m - 1]);
-    CHECK(level_of[at32m] == -1);
-    CHECK(dram->first_bytes == sizes[at32m + 1] && dram->plateau_ns == 600.0);
+    CHECK(bm_gpu_cache_level_named(&levels, "slc") == NULL);
+    CHECK(bm_gpu_cache_level_named(&levels, "last") == NULL);
+    const bm_cache_level *l1 = &levels.levels[0];
+    const bm_cache_level *l2 = &levels.levels[1];
+    const bm_cache_level *dram = &levels.levels[2];
+    CHECK(l1->plateau_ns == 43.0 && l1->first_bytes == 1024);
+    CHECK(l1->step_bytes == 220416 && l1->last_bytes == 220416);
+    CHECK(level_of[at256k] == -1 && level_of[at256k + 1] == -1);
+    CHECK(l2->first_bytes == 370688 && level_of[at362k] == 1);
+    CHECK(l2->plateau_ns == 93.0);
+    CHECK(l2->step_bytes == sizes[at8m - 1]);
+    CHECK(level_of[at8m] == -1);
+    CHECK(dram->first_bytes == sizes[at8m + 1] && dram->plateau_ns == 340.0);
     CHECK(dram->step_bytes == 0 && dram->last_bytes == 1ull << 30);
-    CHECK(level_of[0] == 0 && level_of[count - 1] == 3);
-    CHECK(bm_gpu_cache_level_named(&levels, "level4") == NULL);
+    CHECK(level_of[0] == 0 && level_of[count - 1] == 2);
 
-    // A flat curve is one level: l1 only.
-    for (size_t i = 0; i < count; i++) {
-        latency[i] = 50.0 * ((i % 2) ? 1.1 : 0.95);
-    }
-    CHECK(bm_gpu_cache_find_levels(sizes, latency, count, &levels, NULL) ==
-          BM_OK);
-    CHECK(levels.count == 1 && strcmp(levels.levels[0].name, "l1") == 0);
-    CHECK(levels.levels[0].step_bytes == 0);
+    // Without a clock the steps are read in nanoseconds alone, and these
+    // hold there too.
+    CHECK(bm_gpu_cache_find_levels(sizes, latency, NULL, count, &levels,
+                                   NULL) == BM_OK);
+    CHECK(levels.count == 3 && levels.clocked == 0);
+
+    // A sweep cut short ends in a level that may be a cache: last, not dram.
+    size_t short_count = bm_gpu_chase_sizes(BM_GPU_CHASE_MIN_BYTES,
+                                            64ull << 20, sizes,
+                                            BM_GPU_CHASE_MAX_SIZES);
+    fill_curve(sizes, short_count, latency);
+    CHECK(bm_gpu_cache_find_levels(sizes, latency, mhz, short_count, &levels,
+                                   NULL) == BM_OK);
+    CHECK(levels.count == 3 && strcmp(levels.levels[2].name, "last") == 0);
     CHECK(bm_gpu_cache_level_named(&levels, "dram") == NULL);
 
-    // Three levels name l1, l2 and dram, and leave slc unfound.
+    // The latency doubles in nanoseconds where the GPU's clock halves, so in
+    // cycles it is flat: no step, unless a size in the step has no clock.
+    count = bm_gpu_chase_sizes(BM_GPU_CHASE_MIN_BYTES,
+                               BM_GPU_CHASE_DEFAULT_MAX_BYTES, sizes,
+                               BM_GPU_CHASE_MAX_SIZES);
+    size_t at1m = index_of(sizes, count, 1ull << 20);
+    CHECK(at1m < count);
     for (size_t i = 0; i < count; i++) {
-        latency[i] = sizes[i] < 65536 ? 40.0 : sizes[i] < (8ull << 20) ? 100.0
-                                                                       : 500.0;
+        latency[i] = i < at1m ? 40.0 : 80.0;
+        mhz[i] = i < at1m ? 1578.0 : 789.0;
     }
-    CHECK(bm_gpu_cache_find_levels(sizes, latency, count, &levels, level_of) ==
-          BM_OK);
-    CHECK(levels.count == 3);
-    CHECK(bm_gpu_cache_level_named(&levels, "slc") == NULL);
-    CHECK(strcmp(levels.levels[2].name, "dram") == 0 &&
-          levels.levels[2].first_bytes == 8ull << 20);
-    CHECK(levels.levels[1].step_bytes ==
-          sizes[index_of(sizes, count, 8ull << 20) - 1]);
+    CHECK(bm_gpu_cache_find_levels(sizes, latency, mhz, count, &levels,
+                                   level_of) == BM_OK);
+    CHECK(levels.count == 1 && strcmp(levels.levels[0].name, "l1") == 0);
+    CHECK(levels.curve.clock_refused > 0 && level_of[count - 1] == 0);
+    mhz[at1m + 1] = 0.0;
+    CHECK(bm_gpu_cache_find_levels(sizes, latency, mhz, count, &levels,
+                                   NULL) == BM_OK);
+    CHECK(levels.count == 2 && levels.clocked == count - 1);
+    CHECK(levels.levels[0].step_bytes == sizes[at1m - 1]);
+    CHECK(bm_gpu_cache_find_levels(sizes, latency, NULL, count, &levels,
+                                   NULL) == BM_OK);
+    CHECK(levels.count == 2 && levels.curve.clock_refused == 0);
 
-    // Five levels: the one between slc and dram is level4.
-    for (size_t i = 0; i < count; i++) {
-        latency[i] = 10.0 * exp2((double)(i / 17));
-    }
-    CHECK(bm_gpu_cache_find_levels(sizes, latency, count, &levels, NULL) ==
-          BM_OK);
-    CHECK(levels.count == 5);
-    CHECK(strcmp(levels.levels[3].name, "level4") == 0 &&
-          strcmp(levels.levels[4].name, "dram") == 0);
+    // One size opens no level.
+    level_of[0] = 7;
+    CHECK(bm_gpu_cache_find_levels(sizes, latency, mhz, 1, &levels,
+                                   level_of) == BM_OK);
+    CHECK(levels.count == 0 && levels.curve.tail == BM_CACHE_TAIL_CLIMBING);
+    CHECK(level_of[0] == -1);
 
     latency[3] = NAN;
-    CHECK(bm_gpu_cache_find_levels(sizes, latency, count, &levels, NULL) ==
-          BM_ERR_NONFINITE);
-    latency[3] = 0.0;
-    CHECK(bm_gpu_cache_find_levels(sizes, latency, count, &levels, NULL) ==
-          BM_ERR_NONFINITE);
+    CHECK(bm_gpu_cache_find_levels(sizes, latency, NULL, count, &levels,
+                                   NULL) == BM_ERR_RANGE);
     latency[3] = 40.0;
+    mhz[3] = -1.0;
+    CHECK(bm_gpu_cache_find_levels(sizes, latency, mhz, count, &levels,
+                                   NULL) == BM_ERR_RANGE);
     uint64_t held = sizes[5];
     sizes[5] = sizes[4];
-    CHECK(bm_gpu_cache_find_levels(sizes, latency, count, &levels, NULL) ==
-          BM_ERR_ARG);
+    CHECK(bm_gpu_cache_find_levels(sizes, latency, NULL, count, &levels,
+                                   NULL) == BM_ERR_RANGE);
     sizes[5] = held;
-    CHECK(bm_gpu_cache_find_levels(sizes, latency, 0, &levels, NULL) ==
+    CHECK(bm_gpu_cache_find_levels(sizes, latency, NULL, 0, &levels, NULL) ==
           BM_ERR_ARG);
+    CHECK(bm_gpu_cache_find_levels(NULL, latency, NULL, count, &levels,
+                                   NULL) == BM_ERR_ARG);
 }
 
 // Bad options are refused before anything runs, so this needs no GPU.
@@ -670,8 +692,9 @@ static double chase_at(uint64_t size, uint32_t warmup_ms)
     options.samples = BM_GPU_CHASE_MIN_SAMPLES;
     options.warmup_ms = warmup_ms;
     size_t count = 0;
+    bm_gpu_cache_levels levels;
     char message[512];
-    bm_status status = bm_gpu_chase_measure(&options, results, &count, NULL,
+    bm_status status = bm_gpu_chase_measure(&options, results, &count, &levels,
                                             message, sizeof message);
     CHECK(status == BM_OK);
     if (status != BM_OK) {
@@ -680,6 +703,19 @@ static double chase_at(uint64_t size, uint32_t warmup_ms)
     }
     CHECK(count == 1);
     const bm_result *result = &results[0];
+    // One size opens no level, and the level rule is given the GPU's clock
+    // whenever the size's clocks read one.
+    CHECK(levels.count == 0 && param(result, "level") != NULL &&
+          strcmp(param(result, "level"), "transition") == 0);
+    const bm_clock_snapshot *clocks = NULL;
+    for (size_t a = 0; a < result->attachment_count; a++) {
+        if (strcmp(result->attachments[a].key, "clocks") == 0) {
+            clocks = result->attachments[a].ctx;
+        }
+    }
+    CHECK(levels.clocked ==
+          (clocks != NULL && clocks->has_gpu_mhz_mean &&
+           clocks->gpu_mhz_mean > 0.0));
     char name[64];
     snprintf(name, sizeof name, "gpu.chase.random.%" PRIu64, size);
     CHECK(strcmp(result->name, name) == 0);

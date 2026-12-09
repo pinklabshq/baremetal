@@ -29,12 +29,21 @@ static void cache_usage(FILE *out)
             "and is reported as fixed_ns. A size with more slots than the\n"
             "short walk has steps doubles both until it has, while the long\n"
             "one stays within %u steps; where it cannot, both are halved\n"
-            "until the long one is shorter than the chain. A level ends at the\n"
-            "size before the first whose latency exceeds 1.5 times its plateau,\n"
-            "and steps lists those sizes. Each walk's\n"
-            "end index is checked against the host's own walk; an attempt that\n"
+            "until the long one is shorter than the chain. Each walk's end\n"
+            "index is checked against the host's own walk; an attempt that\n"
             "differs, or whose command buffer fails, is counted in errors and\n"
             "run again, never kept as a sample.\n\n"
+            "The levels follow bm cpu cache's rule, with the GPU's mean clock\n"
+            "over each size's samples (clocked=) as the cycles a step must\n"
+            "also hold in; that mean counts time the GPU was off as 0 MHz.\n"
+            "The command ends with\n"
+            "  gpu.chase l1_ns=<n> l2_ns=<n> slc_ns=<n> dram_ns=<n> last_ns=<n>\n"
+            "  steps=<sizes> levels=<n> open=<ratios> tail=level|climbing\n"
+            "  clocked=<n>/<n> clock_refused=<n> fixed_ns=<n>\n"
+            "where steps lists the last size of each level. dram is the last\n"
+            "level when the sweep reached 1GiB and last when --max-size cut it\n"
+            "short; a curve that ends climbing has neither, and one of fewer\n"
+            "than %u sizes has no level at all.\n\n"
             "  --pattern <p>       random (the default), Sattolo's single cycle\n"
             "                      in a random order, or sequential\n"
             "  --seed <n>          the random chain's seed (%" PRIu64 ")\n"
@@ -50,7 +59,8 @@ static void cache_usage(FILE *out)
             "failed or any size counted errors, or 2 for a usage error or a\n"
             "size Metal cannot hold.\n",
             cmd_gpu_cache_summary, BM_GPU_CHASE_SLOT_BYTES,
-            BM_GPU_CHASE_MAX_SCALED_STEPS, d.seed, d.warmup_ms,
+            BM_GPU_CHASE_MAX_SCALED_STEPS, BM_CACHE_SETTLE_SIZES, d.seed,
+            d.warmup_ms,
             d.short_steps, d.long_steps, BM_GPU_CHASE_MIN_SAMPLES, d.samples);
 }
 
@@ -171,18 +181,18 @@ static void print_size(const bm_result *result)
     putchar('\n');
 }
 
-// The line the command ends with. The four named levels always appear, as
+// The line the command ends with. The five named levels always appear, as
 // none when the sweep found no level of that name, and steps lists every step.
 // fixed_ns is the smallest size's: every command buffer starts with the GPU's
 // caches cold and pays a first lap of misses that grows with the chain, so the
 // smallest chain's intercept is the closest to the cost of the dispatch alone.
-static void print_levels(const bm_gpu_cache_levels *levels,
+static void print_levels(const bm_gpu_cache_levels *levels, size_t count,
                          const bm_result *results)
 {
-    static const char *const named[] = {"l1", "l2", "slc", "dram"};
+    static const char *const named[] = {"l1", "l2", "slc", "dram", "last"};
     printf("gpu.chase");
     for (size_t n = 0; n < sizeof named / sizeof named[0]; n++) {
-        const bm_gpu_cache_level *found =
+        const bm_cache_level *found =
             bm_gpu_cache_level_named(levels, named[n]);
         if (found != NULL) {
             printf(" %s_ns=%.1f", named[n], found->plateau_ns);
@@ -203,8 +213,16 @@ static void print_levels(const bm_gpu_cache_levels *levels,
     if (steps == 0) {
         printf("none");
     }
-    printf(" levels=%zu fixed_ns=%.1f\n", levels->count,
-           param_double(&results[0], "fixed_ns"));
+    printf(" levels=%zu open=", levels->count);
+    for (size_t l = 0; l < levels->count; l++) {
+        printf("%s%.3f", l == 0 ? "" : ",", levels->levels[l].open_ratio);
+    }
+    if (levels->count == 0) {
+        printf("none");
+    }
+    printf(" tail=%s clocked=%zu/%zu clock_refused=%zu fixed_ns=%.1f\n",
+           bm_cache_tail_name(levels->curve.tail), levels->clocked, count,
+           levels->curve.clock_refused, param_double(&results[0], "fixed_ns"));
 }
 
 static int write_document(const char *path, const bm_result *results,
@@ -300,7 +318,7 @@ int cmd_gpu_cache(int argc, char **argv)
             code = EXIT_FAILURE;
         }
     }
-    print_levels(&levels, results);
+    print_levels(&levels, count, results);
     if (fflush(stdout) != 0 || ferror(stdout)) {
         int error = errno;
         fprintf(stderr, "bm: write error: %s\n", strerror(error));
