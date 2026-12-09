@@ -1,0 +1,254 @@
+# GPU GEMM
+
+Our own matrix multiply, C = A B for dense row-major float32 or float16
+matrices, written in Metal Shading Language with the public `simdgroup_matrix`
+8 by 8 operations and compiled at run time. `bm apple` times it beside
+`MPSMatrixMultiplication` and MPSGraph at the same sizes, from the same inputs,
+with the same checks:
+
+```
+bm apple gemm.ours.f32 gemm.mps.f32 gemm.graph0.f32
+bm apple gemm.ours.f16 --size 4097x4097x4097 --reps 50
+```
+
+The code is `src/gemm_plan.c` (tiles, grid, which block each threadgroup
+computes; tested without a GPU in `tests/test_gemm.c`), `src/gpu_gemm.m` (the
+kernel and its dispatch) and `tools/bm/apple_ours.m` (the `bm apple` cases).
+
+## Kernel structure
+
+One dispatch per product, a 1-D grid of threadgroups, one per bm by bn block
+of C.
+
+- **Staging.** Each threadgroup steps through k bk at a time. Every thread
+  loads its share of the bm by bk block of A and the bk by bn block of B as
+  4-element vectors into registers, then stores them to threadgroup memory.
+  With two stages the loads for the next step are issued before the current
+  step is multiplied and land in the other buffer, so one barrier per step
+  separates them; with one stage they share a buffer and take two barriers.
+- **Multiply.** The block's simdgroups form an sg_m by sg_n grid; each owns a
+  (bm / sg_m) by (bn / sg_n) part of C as 8 by 8 `simdgroup_float8x8` sums.
+  Per 8 of k it loads its 8 by 8 slices of A from threadgroup memory with
+  `simdgroup_load`, then each slice of B just before the
+  `simdgroup_multiply_accumulate` calls that use it. float16 inputs load as
+  `simdgroup_half8x8` and accumulate into the float32 sums. The host writes
+  these statements for the tile, one named variable per sum, as `#define`
+  lines ahead of the kernel's source (see the cliff below).
+- **Edges.** A threadgroup whose block runs past m, n or k takes a
+  bounds-checked load that fills the missing elements with 0, decided per
+  threadgroup per step, so interior blocks of a 4097 cube load exactly as a
+  4096 cube's do. Every staged row stays 4-element aligned and every device
+  load is a 4-byte-aligned `packed_float4` or `packed_half4`, so odd row
+  lengths need no padded copy.
+- **Store.** A whole 8 by 8 float32 sum inside C goes straight to device
+  memory with `simdgroup_store`. One cut by an edge, and every float16 sum,
+  goes through 64 floats of threadgroup memory per simdgroup and is written
+  element by element with a bounds check and a conversion.
+- **Order.** Threadgroups take blocks in bands of `swizzle` block rows,
+  column by column inside a band (`bm_gemm_block_of` mirrors the kernel's
+  arithmetic and the tests require every element of C covered once).
+
+Hand-written machine code is not used. The places it could help are named
+under "Gap to peak".
+
+## How it is checked
+
+Every `gemm.ours.*` result passes two checks or exits 1:
+
+- **Bound.** The same 256 sampled entries as `gemm.mps.*`, against a double
+  reference, inside the float32-accumulation bound
+  `k * 2^-24 * sum|ab| + u_out * |ref|`, in both precisions. MPS float16 is
+  allowed to fall back to the float16-accumulation bound; ours is not.
+- **Exact.** Before timing, one run on inputs of -1, 0 and 1, with C first
+  filled with NaN. Every product and partial sum is an integer the float type
+  holds exactly, so every element of C must equal the CPU's integer product
+  bit for bit, and an element no threadgroup writes fails. It runs when
+  m * n * k is at most 2^26 and, in float16, k is at most 2048, which covers
+  every element of the small and odd shapes `gemm_hw` runs
+  (64³, 128³, 256³, 33x65x17, 100x7x129).
+
+## Tile choice and the measurements behind it
+
+Tiles were chosen with a scratch harness that times one tile at a time: 5
+command buffers of our kernel back to back, then 5 of
+`MPSMatrixMultiplication`, waiting between the two batches, and per-product
+time from the difference of the first and last GPUEndTime of each batch, so
+both are measured with the GPU kept busy and at the same P-state. (Committing
+both batches at once let the two libraries' buffers overlap on the GPU, since
+they share no written buffer, and made every pair read the same time.) Three
+pairs per tile; MPS read 6.90 to 6.91 TFLOPS at 4096³ float32 in every pair.
+
+**The 32 by 32 cliff.** The first tile, 64x64x16 with 2x2 simdgroups each
+owning 32 by 32 of C (16 float32 sums), ran 0.63 TFLOPS at 1024³, a tenth of
+MPS. Removing the next-step loads left it at 3.3 ms; keeping only 2 of the 16
+multiply-adds per step dropped it to 0.36 ms; giving each simdgroup 16 by 16
+(4 sums) gave 5.3 TFLOPS. Forced unrolling changed nothing. The cause was the
+array the sums were kept in: the same kernel with one named variable per sum,
+everything else equal, ran 4096³ at 6.74 to 6.79 TFLOPS against 0.76 for the
+array (the spill itself is inferred; no register count is visible without the
+offline compiler). The host now writes the named sums for each tile.
+
+float32, 4096³, TFLOPS, MPS 6.90 to 6.91 in every pair (bm x bn x bk,
+simdgroups, each one's part of C):
+
+| kernel | tile | simdgroups | part | TFLOPS |
+|---|---|---|---|---|
+| named sums, B just in time | 64x64x16, swizzle 4 or 8 | 2x2 | 32x32 | 6.79 |
+| named sums, B just in time | 64x64x16 | 2x2 | 32x32 | 6.79 |
+| named sums, all of A then B, or all of B first | 64x64x16 | 2x2 | 32x32 | 6.74 to 6.76 |
+| named sums, B just in time | 64x64x16, pad 0 | 2x2 | 32x32 | 6.77 |
+| named sums, B just in time | 64x64x8 | 2x2 | 32x32 | 6.68 |
+| named sums, B just in time | 64x64x16, 1 stage | 2x2 | 32x32 | 6.67 |
+| named sums, B just in time | 128x64x16 | 4x2 | 32x32 | 6.55 to 6.58 |
+| named sums, B just in time | 64x64x16, pad 8 | 2x2 | 32x32 | 6.51 |
+| named sums | 64x64x16 | 4x2 | 16x32 | 6.46 |
+| named sums, B just in time | 64x64x32, 1 stage | 2x2 | 32x32 | 6.10 |
+| named sums, B just in time | 128x128x16, 1 stage | 4x4 | 32x32 | 5.76 to 5.78 |
+| B read from device memory, not staged | 64x64x16 | 4x2 | 16x32 | 4.99 |
+| B read from device memory, not staged | 64x32x16 | 4x1 | 16x32 | 5.18 |
+| array | 64x64x16 | 4x2 | 16x32 | 6.49 to 6.53 |
+| array | 64x64x16 | 2x4 | 32x16 | 6.48 |
+| array | 64x64x8 | 4x2 | 16x32 | 6.02 |
+| array | 64x64x32, 1 stage | 4x2 | 16x32 | 6.00 |
+| array | 32x64x16 | 2x4 | 16x16 | 5.63 |
+| array | 128x128x16, 1 stage | 8x4 | 16x32 | 5.57 |
+| array | 128x64x16 | 4x4 | 32x16 | 5.45 |
+| array | 128x64x16 | 8x2 | 16x32 | 5.41 |
+| array | 64x128x16 | 4x4 | 16x32 | 5.38 to 5.42 |
+| array | 64x64x32, pad 0, 2 stages (32 KiB) | 4x2 | 16x32 | 5.14 |
+| array | 64x64x16 | 4x4 | 16x16 | 4.61 |
+| array | 64x64x16 | 2x2 | 32x32 | 0.76 |
+
+On the array kernel's 64x64x16 4x2, swizzle 1, 4, 8 and 16 read 6.52, 6.50,
+6.49 and 6.40; pad 0, 4 and 8 read 6.49, 6.49 and 6.51; one stage 6.43;
+aligned `float4` loads in place of packed ones 6.53 (not kept). With named
+sums, 4097³ ran 6.29 TFLOPS against 6.12 for the array kernel (MPS 6.45),
+and float16 4096³ 7.37 against 7.02 (MPS 7.58).
+
+Skinny products are bandwidth-bound: a 64 by 64 block of a 1-row A leaves 63
+of 64 rows idle and only 64 threadgroups for 20 cores. Per-product
+microseconds with the array kernel, ours against MPS in the same loop:
+
+| shape | precision | tile | ours | MPS |
+|---|---|---|---|---|
+| 1x4096x4096 | f32 | 8x32x32, 1x4 | 281 | 291 |
+| 8x4096x4096 | f32 | 8x32x32, 1x4 | 284 | 311 |
+| 1x4096x4096 | f16 | 8x32x32, 1x4 | 137 | 142 |
+| 8x4096x4096 | f16 | 8x32x32, 1x4 | 141 | 192 |
+| 4096x3x4096 | f32 | 16x8x64, 2x1 | 309 | 265 |
+| 4096x3x4096 | f32 | 8x8x64, 1x1 | 357 | 267 |
+| 4096x3x4096 | f16 | 8x8x64, 1x1 | 153 | 137 |
+| 4096x3x4096 | f16 | 16x8x64, 2x1 | 176 | 136 |
+| 4096x4096x17 | f32 | 64x64x16, 4x2 | 290 | 287 |
+| 4096x4096x17 | f32 | 32x32x8, 2x2 | 355 | 299 |
+| 4096x4096x17 | f16 | 64x64x8, 2x2 | 247 | 171 |
+| 4096x4096x17 | f16 | 64x64x16, 2x2 | 332 | 192 |
+
+`bm_gemm_choose` takes, in order: m at most 8, 8x32x32 with 1x4; n at most 8,
+16x8x64 2x1 in float32 and 8x8x64 1x1 in float16; float16 with k at most 32,
+64x64x8 2x2; otherwise 64x64x16 with 2x2. All use pad 4, swizzle 1 and two
+stages.
+
+## Against MPS and MPSGraph
+
+One `bm apple` run of five alternating rounds (ours, MPS, MPSGraph at Level0
+in rounds 1, 3 and 5; MPS, MPSGraph, ours in 2 and 4), every GEMM size it
+times, default run policy, 08:14 to 08:18 UTC, load average 1.7 to 5.8. All
+405 results passed their checks. Times are the median over the five rounds
+of each pass's median; "MPS/ours" and "L0/ours" are the other library's
+time over ours, so above 1 ours is faster. MPS is timed from GPU
+timestamps, MPSGraph from the caller's side, so the Level0 column carries
+one launch, about 100 µs. The same run on the earlier array kernel
+(64x64x16 with 4x2 simdgroups in float32) gave 6.53 TFLOPS at 4096³ in
+float32 and 7.02 in float16.
+
+float32:
+
+| size | ours | MPS | MPSGraph L0 | MPS/ours | L0/ours | ours TFLOPS | MPS TFLOPS |
+|---|---|---|---|---|---|---|---|
+| 64³ | 11.7 µs | 5.12 µs | 120 µs | 0.44 | 10.3 | 0.045 | 0.102 |
+| 128³ | 14.3 µs | 7.21 µs | 121 µs | 0.50 | 8.48 | 0.293 | 0.582 |
+| 256³ | 19.6 µs | 12.7 µs | 130 µs | 0.65 | 6.64 | 1.710 | 2.649 |
+| 512³ | 60.6 µs | 50.9 µs | 171 µs | 0.84 | 2.82 | 4.428 | 5.276 |
+| 1024³ | 341 µs | 330 µs | 455 µs | 0.97 | 1.34 | 6.295 | 6.500 |
+| 2048³ | 2.59 ms | 2.52 ms | 2.74 ms | 0.97 | 1.06 | 6.625 | 6.823 |
+| 4096³ | 20.3 ms | 19.9 ms | 20.1 ms | 0.983 | 0.994 | 6.786 | 6.903 |
+| 1x4096x4096 | 261 µs | 262 µs | 422 µs | 1.00 | 1.61 | 0.128 | 0.128 |
+| 8x4096x4096 | 250 µs | 284 µs | 440 µs | 1.14 | 1.76 | 1.074 | 0.946 |
+| 4096x3x4096 | 275 µs | 249 µs | 408 µs | 0.90 | 1.48 | 0.365 | 0.405 |
+| 4096x4096x17 | 275 µs | 270 µs | 437 µs | 0.98 | 1.59 | 2.075 | 2.116 |
+| 1000³ | 344 µs | 328 µs | 489 µs | 0.96 | 1.42 | 5.818 | 6.090 |
+| 4097³ | 22.0 ms | 20.9 ms | 21.5 ms | 0.948 | 0.975 | 6.239 | 6.582 |
+
+float16:
+
+| size | ours | MPS | MPSGraph L0 | MPS/ours | L0/ours | ours TFLOPS | MPS TFLOPS |
+|---|---|---|---|---|---|---|---|
+| 64³ | 11.2 µs | 4.54 µs | 110 µs | 0.41 | 9.82 | 0.047 | 0.115 |
+| 128³ | 13.8 µs | 5.88 µs | 109 µs | 0.43 | 7.92 | 0.304 | 0.714 |
+| 256³ | 19.1 µs | 9.92 µs | 118 µs | 0.52 | 6.16 | 1.758 | 3.384 |
+| 512³ | 59.8 µs | 42.2 µs | 160 µs | 0.71 | 2.68 | 4.493 | 6.354 |
+| 1024³ | 320 µs | 296 µs | 418 µs | 0.93 | 1.31 | 6.713 | 7.250 |
+| 2048³ | 2.40 ms | 2.27 ms | 2.49 ms | 0.94 | 1.04 | 7.149 | 7.573 |
+| 4096³ | 18.7 ms | 18.1 ms | 18.3 ms | 0.971 | 0.982 | 7.367 | 7.590 |
+| 1x4096x4096 | 129 µs | 135 µs | 290 µs | 1.05 | 2.25 | 0.261 | 0.248 |
+| 8x4096x4096 | 129 µs | 165 µs | 318 µs | 1.28 | 2.47 | 2.081 | 1.625 |
+| 4096x3x4096 | 132 µs | 131 µs | 278 µs | 0.99 | 2.10 | 0.761 | 0.767 |
+| 4096x4096x17 | 242 µs | 158 µs | 326 µs | 0.66 | 1.35 | 2.361 | 3.606 |
+| 1000³ | 326 µs | 286 µs | 441 µs | 0.88 | 1.36 | 6.144 | 6.996 |
+| 4097³ | 19.4 ms | 19.1 ms | 23.6 ms | 0.986 | 1.22 | 7.086 | 7.188 |
+
+Rows below 1024³ and the skinny shapes ran with the GPU below its top
+P-state in some passes (the JSON holds each pass's residency), so their
+ratios carry the governor's noise. MPS is Apple's best GPU GEMM here: ours
+is within 2% of it at 4096³ in float32, 3% in float16 and 1.4% at 4097³ in
+float16, 5% behind at 4097³ in float32, ahead at 8 rows, level at 1 row,
+and well behind below 512³, where one dispatch of ours costs about 11 µs
+against MPS's 5. Against MPSGraph at Level0, which keeps the matmul on the
+GPU, ours is ahead at 2048³ (1.06 and 1.04) and at float16 4097³ (1.22),
+and behind at 4096³ (0.994 in float32, 0.982 in float16) and float32 4097³
+(0.975).
+
+## Gap to peak
+
+Against the FMA peaks measured by `peak.f32` (7.85 TFLOPS) and `peak.f16`
+(7.91 TFLOPS), from the `bm apple` run:
+
+| case | TFLOPS | of peak |
+|---|---|---|
+| ours f32 4096³ | 6.79 | 0.86 |
+| MPS f32 4096³ | 6.90 | 0.88 |
+| ours f32 4097³ | 6.24 | 0.79 |
+| MPS f32 4097³ | 6.58 | 0.84 |
+| ours f16 4096³ | 7.37 | 0.93 |
+| MPS f16 4096³ | 7.59 | 0.96 |
+
+**Where 4097³ loses.** The same kernel and tile timed at nearby cubes,
+three pairs each, beside MPS (a second, busier session than the table's,
+so MPS read 6.76 at 4096³ there):
+
+| size | what changes | ours TFLOPS | MPS TFLOPS |
+|---|---|---|---|
+| 4096 | 64 blocks a side, rows 16-byte aligned | 6.68 | 6.76 |
+| 4160 | 65 blocks, no part blocks, aligned | 6.73 | 6.80 |
+| 4104 | 65 blocks, the last 8 wide, aligned | 6.53 | 6.72 |
+| 4100 | 65 blocks, the last 4 wide, aligned | 6.46 | 6.61 |
+| 4097 | 65 blocks, the last 1 wide, rows unaligned | 6.19 | 6.36 |
+
+A whole extra block row costs nothing per flop (4160). A nearly empty last
+block row and column costs ours about 3 to 4% (4104, 4100): those blocks
+run full 64 by 64 work for 4 or 8 useful rows. Rows that are not 16-byte
+aligned cost about 4% more (4100 to 4097); MPS loses about the same there.
+Why unaligned rows cost that much was not measured.
+
+**float16 4096x4096x17** is the weakest shape, 0.66 of MPS. Eight tiles
+tried in the same loop, from 32x32 to 128x64 and 8 or 16 deep, stayed
+between 0.59 and 0.67 of MPS, and writing C as pairs of halves per thread
+rather than one half per thread did not change it beyond the noise of that
+busier session. Where its time goes is not measured.
+
+Two places hand-written machine code could help, both inferred: placing
+the 16 float32 sums and their slices in registers by hand rather than
+trusting the compiler not to spill them (it did spill them in an array),
+and ordering the `simdgroup_load`s against the multiply-adds so
+threadgroup memory reads overlap the arithmetic.
