@@ -315,6 +315,84 @@ launch of about 100 µs, which is more than the whole gap between them there,
 0.15 ms in float32 and 0.08 ms in float16. That is a tie within the difference
 between the two timing methods, not a win.
 
+**After the part blocks and the smaller tile.** The rows below are five
+`bm apple` sweeps of ours and MPS at 50 samples a case, the case order
+alternating, 21:25 to 21:26 UTC on a quiet machine (the float32 peak read 7.85
+TFLOPS in every sweep, every row at its top P-state). **They are not evidence
+about MPS**: MPS's own time moved by up to a factor of four between sessions at
+the small sizes in this work, so a ratio built from a run of MPS and a run of
+ours is not a comparison. Read them as a record of our own time; the comparison
+that holds is the ours-against-ours one further down.
+
+| size | precision | ours | MPS | MPS/ours | ours TFLOPS | MPS TFLOPS |
+|---|---|---|---|---|---|---|
+| 256³ | float32 | 12.54 µs | 12.36 µs | 0.986 | 2.675 | 2.714 |
+| 512³ | float32 | 54.04 µs | 50.74 µs | 0.939 | 4.967 | 5.290 |
+| 1024³ | float32 | 338.1 µs | 330.3 µs | 0.977 | 6.351 | 6.502 |
+| 2048³ | float32 | 2.576 ms | 2.516 ms | 0.977 | 6.670 | 6.827 |
+| 4096³ | float32 | 20.13 ms | 19.91 ms | 0.989 | 6.829 | 6.902 |
+| 4097³ | float32 | 21.86 ms | 20.89 ms | 0.956 | 6.292 | 6.583 |
+| 4096x4096x17 | float32 | 270.2 µs | 276.2 µs | 1.023 | 2.112 | 2.065 |
+| 256³ | float16 | 12.25 µs | 9.85 µs | 0.804 | 2.739 | 3.405 |
+| 512³ | float16 | 51.08 µs | 42.19 µs | 0.826 | 5.255 | 6.363 |
+| 1024³ | float16 | 317.0 µs | 296.0 µs | 0.934 | 6.774 | 7.255 |
+| 2048³ | float16 | 2.377 ms | 2.269 ms | 0.954 | 7.228 | 7.573 |
+| 4096³ | float16 | 18.46 ms | 18.09 ms | 0.980 | 7.446 | 7.597 |
+| 4097³ | float16 | 18.97 ms | 19.05 ms | 1.004 | 7.251 | 7.220 |
+| 4096x4096x17 | float16 | 239.6 µs | 158.1 µs | 0.660 | 2.381 | 3.607 |
+
+**Ours against ours, one process at a time, alternating binaries.** The
+comparison that needs no second library: main's binary and this one, main, ours,
+main, ours at each shape, 30 samples a case, every `median_ns` from GPU
+timestamps, so a drifting clock moves both sides together. The kernel this doc
+describes is the only difference between the binaries for these shapes, and a
+product with no part blocks now compiles the very same Metal source main
+compiles (the row and column a pass starts at are behind `GEMM_SHIFT`, which is
+0 unless a pass starts off the origin).
+
+| size | precision | main | this branch | ours/main |
+|---|---|---|---|---|
+| 64³ | float32 | 4.82 µs | 5.02 µs | 1.041 |
+| 64³ | float16 | 14.19 µs | 6.54 µs | 0.461 |
+| 128³ | float32 | 7.45 µs | 7.31 µs | 0.982 |
+| 128³ | float16 | 17.06 µs | 8.38 µs | 0.491 |
+| 256³ | float32 | 19.68 µs | 12.48 µs | 0.634 |
+| 256³ | float16 | 22.02 µs | 12.43 µs | 0.564 |
+| 512³ | float32 | 60.64 µs | 54.33 µs | 0.896 |
+| 512³ | float16 | 59.31 µs | 51.42 µs | 0.867 |
+| 1000³ | float32 | 345.8 µs | 346.4 µs | 1.002 |
+| 1000³ | float16 | 326.3 µs | 326.6 µs | 1.001 |
+| 1024³ | float32 | 338.5 µs | 338.3 µs | 0.999 |
+| 1024³ | float16 | 317.3 µs | 317.2 µs | 1.000 |
+| 2048³ | float32 | 2.578 ms | 2.578 ms | 1.000 |
+| 2048³ | float16 | 2.376 ms | 2.377 ms | 1.000 |
+| 4096³ | float32 | 20.14 ms | 20.14 ms | 1.000 |
+| 4096³ | float16 | 18.45 ms | 18.45 ms | 1.000 |
+| 4097³ | float32 | 21.91 ms | 21.86 ms | 0.998 |
+| 4097³ | float16 | 19.24 ms | 18.95 ms | 0.985 |
+| 4096x4096x17 | float32 | 267.1 µs | 269.5 µs | 1.009 |
+| 4096x4096x17 | float16 | 235.8 µs | 235.7 µs | 0.999 |
+| 8x4096x4096 | float32 | 247.5 µs | 241.3 µs | 0.975 |
+| 8x4096x4096 | float16 | 122.6 µs | 126.8 µs | 1.034 |
+
+Two alternations of 30 samples each, except the four rows re-timed with six
+alternations of 60 samples: 64³ float32 read 1.025 there, 64³ float16 0.461,
+8x4096x4096 float16 0.999. The bands on this machine are wide at these sizes —
+64 cubed float16 read 1.089 with two alternations and 0.461 with six, both at
+the top P-state — so a row inside 5 percent of 1.000 is level, and the only
+rows that are not are the two small cubes the 32 by 32 block made faster and the
+64 cubed float32 pair, where the direct kernel differs by 114 ns that nothing in
+its source explains.
+
+What is left is mostly float16: below 1024 cubed ours takes 0.80, 0.83 and 0.93
+of MPS's time (separate runs, so a record rather than a comparison) and 0.66 at
+4096x4096x17. Every float16 sum is written through 64 floats of threadgroup
+memory by 16 of the threadgroup's 32 threads, where a float32 sum inside C goes
+straight to it with all 32, so the store path is where the next gain is: keep
+the sums a whole 128-byte line of C needs in threadgroup memory at once and
+write that line with all 32 threads. The shape where it should show most is
+4096x4096x17, which writes 32 MiB of C for each 17 of arithmetic.
+
 ## Gap to peak
 
 Against the FMA peaks measured by `peak.f32` (7.85 TFLOPS) and `peak.f16`
@@ -342,16 +420,24 @@ so MPS read 6.76 at 4096³ there):
 | 4097 | 65 blocks, the last 1 wide, rows unaligned | 6.19 | 6.36 |
 
 A whole extra block row costs nothing per flop (4160). A nearly empty last
-block row and column costs ours about 3 to 4% (4104, 4100): those blocks
+block row and column cost ours about 3 to 4% (4104, 4100): those blocks
 run full 64 by 64 work for 4 or 8 useful rows. Rows that are not 16-byte
 aligned cost about 4% more (4100 to 4097); MPS loses about the same there.
 Why unaligned rows cost that much was not measured.
+
+Giving the part blocks a tile of their own recovers most of the first of those:
+ours reads 6.29 TFLOPS at 4097³ against MPS's 6.58 (0.956, from 6.19 and
+0.948), and 7.25 against 7.22 in float16. The unaligned rows still cost both
+sides, and the part blocks still read a block row of A for one column of C.
 
 **float16 4096x4096x17** is the weakest shape, 0.66 of MPS. Eight tiles
 tried in the same loop, from 32x32 to 128x64 and 8 or 16 deep, stayed
 between 0.59 and 0.67 of MPS, and writing C as pairs of halves per thread
 rather than one half per thread did not change it beyond the noise of that
-busier session. Where its time goes is not measured.
+busier session. Twelve tiles swept again after the two changes below held the
+same range, 0.62 to 0.68, with 64x64x8 2x2 still the best of them; float32
+4096x4096x17 reaches 1.02 in the same build, so what the shape costs beyond its
+arithmetic is in the float16 store path rather than in the tile.
 
 Two places hand-written machine code could help, both inferred: placing
 the 16 float32 sums and their slices in registers by hand rather than
