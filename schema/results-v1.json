@@ -14,6 +14,10 @@
       "description": "The machine the results were taken on, as the info command prints it.",
       "$ref": "#/$defs/machine"
     },
+    "run": {
+      "description": "Optional. How a run of the whole benchmark registry went, written by the run command.",
+      "$ref": "#/$defs/run"
+    },
     "results": {
       "description": "One entry per benchmark, in the order they ran.",
       "type": "array",
@@ -21,6 +25,89 @@
     }
   },
   "$defs": {
+    "run": {
+      "type": "object",
+      "required": [
+        "start_time",
+        "wall_ns",
+        "git_describe",
+        "macos_build",
+        "load_1m_before",
+        "load_1m_after",
+        "noisy",
+        "sudo_power",
+        "only",
+        "entries"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "start_time": {
+          "description": "When the run started, in UTC, as 2026-12-09T13:20:05Z.",
+          "type": "string"
+        },
+        "wall_ns": {
+          "description": "Nanoseconds from the start of the first benchmark to the end of the last.",
+          "type": "integer",
+          "minimum": 0
+        },
+        "git_describe": {
+          "description": "git describe --always --dirty of the source the tool was built from, or unknown.",
+          "type": "string"
+        },
+        "macos_build": { "type": "string" },
+        "load_1m_before": {
+          "description": "The 1-minute load average just before the first benchmark.",
+          "type": "number",
+          "minimum": 0
+        },
+        "load_1m_after": {
+          "description": "The 1-minute load average just after the last benchmark.",
+          "type": "number",
+          "minimum": 0
+        },
+        "noisy": {
+          "description": "True when load_1m_before is above 2.0, so other work may have shared the machine.",
+          "type": "boolean"
+        },
+        "sudo_power": {
+          "description": "Whether the clocks benchmarks read CPU energy with powermetrics.",
+          "type": "boolean"
+        },
+        "only": {
+          "description": "The one benchmark the run was limited to, or null when it ran them all.",
+          "oneOf": [{ "type": "string" }, { "type": "null" }]
+        },
+        "entries": {
+          "description": "One entry per benchmark that ran, in order. Each one's results are results[first] to results[first + count - 1].",
+          "type": "array",
+          "items": { "$ref": "#/$defs/run_entry" }
+        }
+      }
+    },
+    "run_entry": {
+      "type": "object",
+      "required": ["name", "params", "measure", "first", "count", "wall_ns", "ok", "reason"],
+      "additionalProperties": false,
+      "properties": {
+        "name": { "type": "string" },
+        "params": {
+          "description": "What the benchmark passes to its measurement besides that function's defaults, as key=value pairs, or empty.",
+          "type": "string"
+        },
+        "measure": {
+          "description": "The library function that measured it.",
+          "type": "string"
+        },
+        "first": { "type": "integer", "minimum": 0 },
+        "count": { "type": "integer", "minimum": 0 },
+        "wall_ns": { "type": "integer", "minimum": 0 },
+        "ok": { "type": "boolean" },
+        "reason": {
+          "description": "Why the benchmark failed, or null when ok is true.",
+          "oneOf": [{ "type": "string" }, { "type": "null" }]
+        }
+      }
+    },
     "machine": {
       "type": "object",
       "required": [

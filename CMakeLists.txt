@@ -66,6 +66,7 @@ set(BAREMETAL_SOURCES
   src/linalg.c
   src/linalg_pool.c
   src/sgemm_skinny.c
+  src/suite.c
 )
 
 # One line per tool source file. Each subcommand adds its own cmd_<name>.c.

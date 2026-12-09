@@ -247,3 +247,6 @@ target_compile_definitions(test_vs PRIVATE BM_BINARY="$<TARGET_FILE:bm>")
 add_dependencies(test_vs bm)
 add_test(NAME vs_hw COMMAND test_vs hw)
 set_tests_properties(vs_hw PROPERTIES LABELS hw)
+# The registry, the run object and the document around it need no hardware.
+bm_add_test(test_suite SOURCES test_suite.c)
+target_include_directories(test_suite PRIVATE ${CMAKE_SOURCE_DIR}/src)
