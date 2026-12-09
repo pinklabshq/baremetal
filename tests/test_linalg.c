@@ -218,7 +218,7 @@ static float rounded_twice(float a, float x, float y)
 }
 
 // The one place bm_saxpy leaves fmaf: inside the streaming window a -0 sum in
-// a whole block of 512 comes out +0, and outside it the sign stays.
+// a whole block of 128 comes out +0, and outside it the sign stays.
 static void test_saxpy_zero_sign(void)
 {
     size_t sizes_zero[] = {BM_SAXPY_SME_FIRST - 1, BM_SAXPY_SME_FIRST,
@@ -241,7 +241,7 @@ static void test_saxpy_zero_sign(void)
         int window = n >= BM_SAXPY_SME_FIRST && n <= BM_SAXPY_SME_LAST &&
                      bm_sme_present();
         CHECK(y[0] == 0.0f && signbit(y[0]) == !window);
-        CHECK(signbit(y[n - 1]) == !(window && n % 512 == 0));
+        CHECK(signbit(y[n - 1]) == !(window && n % 128 == 0));
         free(x);
         free(y);
     }

@@ -116,18 +116,23 @@ TFLOPS at 1000^3, 2.81 to 3.19 at 4096^3 and 2.65 to 2.75 at 4097^3, 0.68 to
 All of them assume the 512-bit vector, which `bm_sme_present` checks along
 with FEAT_SME2.
 
-**sdot.** Each step loads 512 floats of x and of y with eight pairs of
+**sdot.** Each step loads 128 floats of x and of y with two pairs of
 four-register loads (`ld1w {z0.s-z3.s}`) and multiply-adds each pair into its
-own group of four ZA rows (`fmla za.s[w8, i, vgx4]`), so eight independent
-sums hide the multiply-add latency. A tail of fewer than 512 elements uses
-predicate-as-counter loads that stop at n. The eight groups are then folded
-into one in ZA in a fixed tree, its 64 partial sums are stored, and normal
-mode adds them with NEON, since streaming vector adds are slow here. Every
-product and sum is fused and rounded once, so the result stays inside the
-worst-case bound `n u sum |x y| + u |result|`, and the same inputs give the
-same bits on every call.
+own group of four ZA rows (`fmla za.s[w8, i, vgx4]`), so two independent sums
+hide the multiply-add latency. A tail of fewer than 128 elements uses
+predicate-as-counter loads that stop at n. The two groups are then folded into
+one in ZA in one add, its 64 partial sums are stored, and normal mode adds
+them with NEON, since streaming vector adds are slow here: a stream of 12
+sums with plain streaming vectors reaches 30 GFLOPS on this CPU against 1.9
+TFLOPS for the outer products, so the reduction after the loop is worth more
+than any vector arithmetic inside it. Every product and sum is fused and
+rounded once, so the result stays inside the worst-case bound
+`n u sum |x y| + u |result|`, and the same inputs give the same bits on every
+call. Eight groups per step cost 143 ns at 4,096 elements where two cost 130:
+the fold is a fixed price and a wider step buys nothing the loop cannot
+overlap.
 
-**saxpy.** For each step of 512 elements ZA is zeroed, each group of 64
+**saxpy.** For each step of 128 elements ZA is zeroed, each group of 64
 floats of y is added in as `y * 1` (exact) and x as `x * a`
 (`fmla za.s[w8, i, vgx4], {z0.s-z3.s}, z4.s`), and the rows are stored back to
 y. That measured 6 to 10% faster than moving y into ZA with `mova`. Every
@@ -293,9 +298,9 @@ call, and a ratio is Accelerate's time over ours:
 | 1024 | 26.0 ns | 49.5 ns, 0.53x | 44.3 ns, 0.65x | streaming, 0.65x |
 | 2048 | 38.3 ns | 101.6 ns, 0.38x | 46.9 ns, 0.83x | streaming, 0.83x |
 | 4096 | 75.6 ns | 198 ns, 0.38x | 80.8 ns, 0.94x | streaming, 0.94x |
-| 8192 | 151 ns | 386 ns, 0.39x | 156 ns, 0.97x | streaming, 0.97x |
-| 16384 | 302 ns | 740 ns, 0.41x | 312 ns, 0.97x | streaming, 0.97x |
-| 65536 | 1.21 us | 1834 ns, 0.66x | 1250 ns, 0.97x | streaming, 0.97x |
+| 8192 | 151 ns | 386 ns, 0.39x | 156 ns, 1.00x | streaming, 1.00x |
+| 16384 | 302 ns | 740 ns, 0.41x | 302 ns, 1.00x | streaming, 1.00x |
+| 65536 | 1.21 us | 1834 ns, 0.66x | 1208 ns, 1.00x | streaming, 1.00x |
 | 131072 | 2.46 us | 2167 ns, 1.13x | 2459 ns, 1.00x | NEON, 1.13x |
 | 262144 | 4.88 us | 4310 ns, 1.13x | 4917 ns, 0.99x | NEON, 1.13x |
 | 1048576 | 20.5 us | 10933 ns, 1.88x | 19768 ns, 1.09x | NEON, 1.88x |
@@ -415,17 +420,32 @@ Against Accelerate's fastest call, from the table:
   a call of 1 to 2 us spend 12 to 20 us of CPU time to save nothing. The
   dispatched routines hand exactly those calls to the streaming kernels, which
   is where the windows in the section above come from.
+- **A narrow product over many rows loses, 0.76 to 0.88 times.** 4096x32x4096
+  runs 1.09 ms against 0.85 ms and 4096x16x4096 1.10 ms against 0.86 ms. The
+  streaming kernel transposes A a block at a time, and at 32 columns or fewer
+  that copy costs as many instructions as the outer products it feeds, so the
+  call is bound by the transpose rather than by the two matrix engines. Giving
+  the shape every performance core rather than two took 4096x32x4096 from 1.91
+  to 1.09 ms and widening the rule from 32 columns to 16 took 4096x24x4096
+  from 2.42 to 1.12 ms, but closing the rest needs a product that reads A
+  without transposing it.
 - **Square GEMM loses, 0.28 to 0.67 times.** Our square kernel keeps the four
   tiles busy only 60 to 70% of the time on one thread, and the helper threads
   add packing work Accelerate shares. Small squares lose most: the packing,
   the ZA entry per block row and the allocation are a large part of a call of
   a few microseconds.
-- **sdot loses below 65,536 elements** and ties or wins from there up. A call
-  has a fixed cost past the 16.1 ns ZA entry: the partial sums leave ZA
-  through memory and are added in normal mode.
-- **saxpy loses at 1,024** and is within a few percent either way from 4,096
-  up to 65,536. Accelerate's saxpy at 1,024 takes 28 ns, less than our ZA
-  entry plus one pass.
+- **sdot loses below 65,536 elements**, 0.86 to 0.96 times, and ties or wins
+  from there up. A call has a fixed cost past the 16.1 ns ZA entry: the
+  partial sums leave ZA through memory and are added in normal mode, and at
+  4,096 elements that tail is 18 of our 130 ns. Two groups per step took the
+  routine from 0.77-0.94 to 0.86-1.02 across the window; what is left needs a
+  cheaper way out of ZA, and every one tried here (a horizontal add in
+  streaming mode, 32 partial sums instead of 64, no fold at all) moved the
+  number by less than the 6% the same call varies between sweeps.
+- **saxpy loses at 1,024** and at 4,096, 0.97 times, and ties or wins from
+  8,192 up. Accelerate's saxpy at 1,024 takes 28 ns, less than our ZA entry
+  plus one pass, and at 4,096 our 80.8 ns is 2.4 ns behind a call that reads
+  and writes the same 48 KB.
 - **A shape with one row or one column loses in the square arrangement.**
   4096x1x4096 is 0.17 times: with n of 1 the square kernel packs a panel of B
   for every block of rows to compute a single column.

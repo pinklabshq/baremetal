@@ -105,7 +105,7 @@ void bm_vadd(const float *a, const float *b, float *c, size_t n);
 // y[i]), one rounding. x and y must not overlap. From BM_SAXPY_SME_FIRST to
 // BM_SAXPY_SME_LAST elements on a CPU with FEAT_SME2 the streaming kernel does
 // the work and carries its one exception: where y[i] is -0 and a * x[i] is -0,
-// an element in a whole block of 512 comes out +0 where fmaf gives -0.
+// an element in a whole block of 128 comes out +0 where fmaf gives -0.
 void bm_saxpy(size_t n, float a, const float *x, float *y);
 
 // The sum of x[i] * y[i] for i below n, accumulated in float32 with fused
@@ -141,6 +141,11 @@ float bm_neon_sdot(const float *x, const float *y, size_t n);
 #define BM_SGEMM_SME_K_LAST 32u
 #define BM_SGEMM_SME_K_ROWS 2048u
 #define BM_SGEMM_SME_K_COLS 512u
+// The narrowest B, over BM_SGEMM_SME_K_ROWS rows and a k of BM_SGEMM_SME_K_COLS,
+// that the streaming product takes instead of the loops: from 16 to 32 columns
+// the transposed copy of A costs as much as the arithmetic, and the loops do a
+// dot product per entry there.
+#define BM_SGEMM_SME_NARROW_FIRST 16u
 
 // C = A * B for row-major float32 matrices, A m by k, B k by n and C m by n,
 // each densely packed (leading dimension k, n and n). Supports the shapes in

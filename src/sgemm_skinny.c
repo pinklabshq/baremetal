@@ -350,12 +350,16 @@ static int sme_product_wins(size_t m, size_t n, size_t k)
         k >= BM_SGEMM_SME_K_FIRST && k <= BM_SGEMM_SME_K_LAST) {
         return 1;
     }
-    // A full skinny column count over m rows and a long k: the transposed-copy
-    // path the loops take there does a dot product per entry, which the
-    // streaming kernel's wide arrangement beats several times over. A column
-    // count below the widest was not, at 16 columns.
-    return n == BM_SGEMM_SKINNY_MAX && m >= BM_SGEMM_SME_K_ROWS &&
-           k >= BM_SGEMM_SME_K_COLS;
+    // A narrow B over many rows and a long k: the transposed-copy path the
+    // loops take there does a dot product per entry, which the streaming
+    // kernel's square arrangement beats. Measured from 16 to 32 columns:
+    // 4096x16x4096 ran 1.55 ms on the loops and 1.83 ms on the streaming
+    // kernel until it was given every performance core instead of two, which
+    // took it to 1.10 ms; 4096x24x4096 went from 2.42 ms to 1.74 ms the same
+    // way. At 8 columns the square arrangement leaves three quarters of each
+    // tile empty and was not measured.
+    return n >= BM_SGEMM_SME_NARROW_FIRST && n <= BM_SGEMM_SKINNY_MAX &&
+           m >= BM_SGEMM_SME_K_ROWS && k >= BM_SGEMM_SME_K_COLS;
 }
 
 bm_status bm_sgemm_skinny(size_t m, size_t n, size_t k, const float *a,

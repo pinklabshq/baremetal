@@ -34,7 +34,7 @@ void bm_sme_vadd(const float *a, const float *b, float *c, size_t n);
 // y[i] = a * x[i] + y[i] for i below n, on the calling thread, fused: each
 // element is fmaf(a, x[i], y[i]), with one exception in the sign of a zero.
 // Where y[i] is -0 and a * x[i] is -0, fmaf gives -0 and this gives +0 for
-// every element in a whole block of 512 (all but the last n % 512). x and y
+// every element in a whole block of 128 (all but the last n % 128). x and y
 // must not overlap.
 void bm_sme_saxpy(size_t n, float a, const float *x, float *y);
 

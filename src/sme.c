@@ -38,23 +38,26 @@ __arm_locally_streaming uint32_t bm_sme_vector_bytes(void)
 }
 
 // Groups of four streaming vectors, 64 floats at a 512-bit vector length.
-// Eight such groups (ZA slices 0 to 7) make one step of the unrolled loops.
 #define GROUP_FLOATS 64u
-#define STEP_GROUPS 8u
+
+// Groups per step of bm_sme_vadd: eight keep sixteen loads in flight, and the
+// routine is far enough ahead of the library it is raced against that the
+// extra fold at the end does not show.
+#define VADD_GROUPS 8u
 
 __arm_locally_streaming __arm_new("za")
 void bm_sme_vadd(const float *a, const float *b, float *c, size_t n)
 {
     const svcount_t all = svptrue_c32();
-    const size_t step = (size_t)STEP_GROUPS * GROUP_FLOATS;
+    const size_t step = (size_t)VADD_GROUPS * GROUP_FLOATS;
     size_t i = 0;
     for (; i + step <= n; i += step) {
-        for (uint32_t s = 0; s < STEP_GROUPS; s++) {
+        for (uint32_t s = 0; s < VADD_GROUPS; s++) {
             const size_t o = i + (size_t)s * GROUP_FLOATS;
             svwrite_za32_f32_vg1x4(s, svld1_f32_x4(all, a + o));
             svadd_za32_f32_vg1x4(s, svld1_f32_x4(all, b + o));
         }
-        for (uint32_t s = 0; s < STEP_GROUPS; s++) {
+        for (uint32_t s = 0; s < VADD_GROUPS; s++) {
             svst1_f32_x4(all, c + i + (size_t)s * GROUP_FLOATS,
                          svread_za32_f32_vg1x4(s));
         }
@@ -67,24 +70,30 @@ void bm_sme_vadd(const float *a, const float *b, float *c, size_t n)
     }
 }
 
+// Groups per step of bm_sme_saxpy, 128 floats. Eight groups per step measured
+// 3% slower across the window and gave up nothing at its edges: a step wider
+// than this adds instruction-level parallelism the loop cannot use, since the
+// store waits for both groups of it anyway.
+#define SAXPY_GROUPS 2u
+
 __arm_locally_streaming __arm_new("za")
 void bm_sme_saxpy(size_t n, float a, const float *x, float *y)
 {
     const svcount_t all = svptrue_c32();
     const svfloat32_t scale = svdup_f32(a);
     const svfloat32_t one = svdup_f32(1.0f);
-    const size_t step = (size_t)STEP_GROUPS * GROUP_FLOATS;
+    const size_t step = (size_t)SAXPY_GROUPS * GROUP_FLOATS;
     size_t i = 0;
     for (; i + step <= n; i += step) {
         // y goes into ZA as 0 + y * 1, exact, which measured faster than
         // moving it in; then x * a is added with one rounding.
         svzero_za();
-        for (uint32_t s = 0; s < STEP_GROUPS; s++) {
+        for (uint32_t s = 0; s < SAXPY_GROUPS; s++) {
             const size_t o = i + (size_t)s * GROUP_FLOATS;
             svmla_single_za32_f32_vg1x4(s, svld1_f32_x4(all, y + o), one);
             svmla_single_za32_f32_vg1x4(s, svld1_f32_x4(all, x + o), scale);
         }
-        for (uint32_t s = 0; s < STEP_GROUPS; s++) {
+        for (uint32_t s = 0; s < SAXPY_GROUPS; s++) {
             svst1_f32_x4(all, y + i + (size_t)s * GROUP_FLOATS,
                          svread_za32_f32_vg1x4(s));
         }
@@ -97,19 +106,26 @@ void bm_sme_saxpy(size_t n, float a, const float *x, float *y)
     }
 }
 
-// Accumulates x . y into eight groups of four ZA rows, folds them into group
-// 0 and stores its 64 partial sums. Streaming vector arithmetic is slow on
-// this CPU, so the caller adds the 64 up in normal mode.
+// Groups per step of the dot product. Two is the shortest step that keeps two
+// multiply-add chains independent, and it leaves one add to fold the groups
+// together at the end rather than the seven an eight-group step needs. The
+// fold is a fixed cost on a call of a few hundred nanoseconds, and it showed:
+// at 4,096 elements the eight-group step read 143 ns against 130 here.
+#define SDOT_GROUPS 2u
+
+// Accumulates x . y into groups of four ZA rows, folds them into group 0 and
+// stores its 64 partial sums. Streaming vector arithmetic is slow on this CPU,
+// so the caller adds the 64 up in normal mode.
 __arm_locally_streaming __arm_new("za")
 static void sdot_partials(const float *x, const float *y, size_t n,
                           float partial[GROUP_FLOATS])
 {
     svzero_za();
     const svcount_t all = svptrue_c32();
-    const size_t step = (size_t)STEP_GROUPS * GROUP_FLOATS;
+    const size_t step = (size_t)SDOT_GROUPS * GROUP_FLOATS;
     size_t i = 0;
     for (; i + step <= n; i += step) {
-        for (uint32_t s = 0; s < STEP_GROUPS; s++) {
+        for (uint32_t s = 0; s < SDOT_GROUPS; s++) {
             const size_t o = i + (size_t)s * GROUP_FLOATS;
             svmla_za32_f32_vg1x4(s, svld1_f32_x4(all, x + o),
                                  svld1_f32_x4(all, y + o));
@@ -120,7 +136,7 @@ static void sdot_partials(const float *x, const float *y, size_t n,
         svmla_za32_f32_vg1x4(s, svld1_f32_x4(live, x + i),
                              svld1_f32_x4(live, y + i));
     }
-    for (uint32_t half = STEP_GROUPS / 2; half > 0; half /= 2) {
+    for (uint32_t half = SDOT_GROUPS / 2; half > 0; half /= 2) {
         for (uint32_t s = 0; s < half; s++) {
             svadd_za32_f32_vg1x4(s, svread_za32_f32_vg1x4(s + half));
         }

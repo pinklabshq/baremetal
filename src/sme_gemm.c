@@ -31,6 +31,11 @@
 // panel of B for every chunk, does not pack B many times over.
 #define CHUNKS_PER_PART 4u
 
+// The widest B whose product is bound by transposing A rather than by the
+// outer products: at this width the transposed copy of A costs as many
+// instructions as the arithmetic does.
+#define NARROW_COLS 32u
+
 typedef struct gemm_job {
     size_t m, n, k;
     const float *a, *b;
@@ -360,12 +365,29 @@ uint32_t bm_sme_sgemm_default_threads(size_t m, size_t n, size_t k)
     // - a shape bound by memory (m up to 16, or k up to 32) ran fastest on
     //   every performance core, which keep more loads and stores in flight;
     // - a shape bound by arithmetic ran fastest on two threads, one per engine,
-    //   up to 1024^3, and on five at 4096^3.
+    //   up to 1024^3, and on five at 4096^3;
+    // - a product with a narrow B and many rows is bound by transposing A, not
+    //   by the outer products, so it kept gaining threads to the last one: 4096
+    //   rows by 32 columns by 4096 deep ran 1.91 ms on two threads and 1.11 ms
+    //   on ten, while the two engines it leaves idle cost nothing there. Half
+    //   that size, 2048x32x2048, gains nothing from the extra threads and loses
+    //   6% to their chunk overhead, so they start at half a gigaflop.
     const double flops = 2.0 * (double)m * (double)n * (double)k;
     if (flops < 4.0e6) {
         return 1;
     }
     if (m > TILE && k > 32) {
+        if (n <= NARROW_COLS && flops >= 5.0e8) {
+            int narrow = 0;
+            size_t size = sizeof narrow;
+            if (sysctlbyname("hw.perflevel0.logicalcpu", &narrow, &size, NULL,
+                             0) != 0 ||
+                narrow < 1) {
+                return 2;
+            }
+            return narrow < BM_SME_MAX_THREADS ? (uint32_t)narrow
+                                               : BM_SME_MAX_THREADS;
+        }
         return flops < 1.0e10 ? 2 : 5;
     }
     int cores = 0;

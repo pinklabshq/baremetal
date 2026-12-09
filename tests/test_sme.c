@@ -142,10 +142,10 @@ static void test_streams(size_t n, size_t offset)
 }
 
 // The one place saxpy is not fmaf bit for bit: -0 + -0 inside a block of
-// 512 comes out +0. Past the last whole block it is -0, as fmaf gives.
+// 128 comes out +0. Past the last whole block it is -0, as fmaf gives.
 static void test_saxpy_negative_zero(void)
 {
-    const size_t n = 600;
+    const size_t n = 200;
     float *x = malloc(n * sizeof(float));
     float *y = malloc(n * sizeof(float));
     for (size_t i = 0; i < n; i++) {
@@ -154,8 +154,9 @@ static void test_saxpy_negative_zero(void)
     }
     bm_sme_saxpy(n, 0.5f, x, y);
     CHECK(y[0] == 0.0f && !signbit(y[0]));
-    CHECK(y[511] == 0.0f && !signbit(y[511]));
-    CHECK(y[512] == 0.0f && signbit(y[512]));
+    CHECK(y[127] == 0.0f && !signbit(y[127]));
+    CHECK(y[128] == 0.0f && signbit(y[128]));
+    CHECK(y[199] == 0.0f && signbit(y[199]));
     CHECK(signbit(fmaf(0.5f, -0.0f, -0.0f)));
     free(x);
     free(y);
@@ -242,6 +243,7 @@ static void test_gemm(void)
         {300, 8, 513, 3},  {130, 140, 700, 4}, {16, 1024, 129, 2},
         {200, 77, 17, 16}, {3, 5, 7, 16},      {97, 1, 1025, 2},
         {1, 97, 1025, 2},  {100, 100, 1, 0},   {64, 2000, 3, 0},
+        {2048, 24, 5120, 0},
     };
     failed = 0;
     for (size_t s = 0; s < sizeof shapes / sizeof shapes[0]; s++) {
@@ -273,6 +275,9 @@ static void test_gemm(void)
     CHECK(bm_sme_sgemm_default_threads(16, 16, 16) == 1);
     CHECK(bm_sme_sgemm_default_threads(4096, 4096, 4096) >= 1);
     CHECK(bm_sme_sgemm_default_threads(4096, 4096, 4096) <= BM_SME_MAX_THREADS);
+    // A narrow B over many rows is bound by transposing A and takes more than
+    // one thread per engine.
+    CHECK(bm_sme_sgemm_default_threads(2048, 24, 5120) > 2);
 }
 
 // One part of a pool call: long enough that no helper can have finished by the
