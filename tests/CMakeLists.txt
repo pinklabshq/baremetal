@@ -214,3 +214,9 @@ set_tests_properties(saxpy_hw PROPERTIES LABELS hw)
 # need no hardware.
 bm_add_test(test_apple SOURCES test_apple.c)
 target_include_directories(test_apple PRIVATE ${CMAKE_SOURCE_DIR}/src)
+# apple_hw runs every case of bm apple once at a small size, on the GPU and the
+# CPU, and checks each output and rate.
+target_compile_definitions(test_apple PRIVATE BM_BINARY="$<TARGET_FILE:bm>")
+add_dependencies(test_apple bm)
+add_test(NAME apple_hw COMMAND test_apple hw)
+set_tests_properties(apple_hw PROPERTIES LABELS hw TIMEOUT 300)

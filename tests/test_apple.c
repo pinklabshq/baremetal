@@ -3,6 +3,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/wait.h>
 
 #include "apple_gap.h"
 
@@ -398,7 +399,148 @@ static int run_unit(void)
     return failures == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
 }
 
-int main(void)
+// The fastest rate any case could report on this machine with room to spare,
+// by what it is counted in, so a slip of a factor of ten in the work or the
+// time shows.
+static double sane_limit(const char *label)
 {
+    if (strcmp(label, "GB/s") == 0) {
+        return 3000.0;
+    }
+    if (strcmp(label, "TFLOPS") == 0) {
+        return 40.0;
+    }
+    if (strcmp(label, "GFLOPS") == 0) {
+        return 20000.0;
+    }
+    if (strcmp(label, "Mops/s") == 0) {
+        return 1000.0;
+    }
+    return 0.0;
+}
+
+// The work a printed rate and per-call median imply, in what the case
+// counts: rate in label times the median in ns.
+static double implied_work(const char *label, double rate, double median_ns)
+{
+    double per_ns = strcmp(label, "TFLOPS") == 0   ? 1e3
+                    : strcmp(label, "Mops/s") == 0 ? 1e-3
+                                                   : 1.0;
+    return rate * median_ns * per_ns;
+}
+
+// Checks one printed result against the arithmetic it must follow: the rate
+// at the per-call median does the case's work in bm_apple_case_work, and the
+// saving and fraction describe the same ideal, saved = median * (1 - fraction).
+static void check_arithmetic(const char *line, const char *name,
+                             const char *label, double rate)
+{
+    char size[64] = "";
+    unsigned calls = 0;
+    double median = 0.0;
+    const char *at_size = strstr(line, " size=");
+    const char *at_calls = strstr(line, " calls=");
+    const char *at_median = strstr(line, " median_ns=");
+    CHECK(at_size != NULL && sscanf(at_size, " size=%63s", size) == 1);
+    CHECK(at_calls != NULL && sscanf(at_calls, " calls=%u", &calls) == 1);
+    CHECK(at_median != NULL &&
+          sscanf(at_median, " median_ns=%lf", &median) == 1);
+    uint64_t dims[3];
+    int count = 0;
+    bm_apple_work work;
+    CHECK(bm_apple_parse_size(size, dims, &count) == BM_OK &&
+          bm_apple_case_work(name, dims, count, &work) == BM_OK);
+    double want = strcmp(label, "GB/s") == 0  ? work.bytes
+                  : strcmp(label, "Mops/s") == 0 ? work.ops
+                                                 : work.flops;
+    double implied = implied_work(label, rate, median);
+    int rate_ok = want > 0 && fabs(implied - want) <= 0.01 * want;
+    if (!rate_ok) {
+        fprintf(stderr, "%s %s: rate implies %.6g, the case does %.6g\n",
+                name, size, implied, want);
+    }
+    CHECK(rate_ok);
+
+    double fraction = 0.0;
+    double saved = 0.0;
+    const char *at_fraction = strstr(line, " fraction=");
+    const char *at_saved = strstr(line, " saved_ns=");
+    CHECK(at_fraction != NULL && at_saved != NULL);
+    if (at_fraction == NULL || at_saved == NULL ||
+        sscanf(at_fraction, " fraction=%lf", &fraction) != 1 ||
+        sscanf(at_saved, " saved_ns=%lf", &saved) != 1) {
+        return;
+    }
+    double expect = median * (1.0 - fraction);
+    int gap_ok = fabs(saved - expect) <= 1e-4 * median + 0.2;
+    if (!gap_ok) {
+        fprintf(stderr, "%s %s: saved %.1f ns, median %.1f ns at fraction "
+                "%.4f gives %.1f\n", name, size, saved, median, fraction,
+                expect);
+    }
+    CHECK(gap_ok);
+}
+
+static int run_hardware(void)
+{
+    const char *command = BM_BINARY " apple all --quick";
+    FILE *pipe = popen(command, "r");
+    CHECK(pipe != NULL);
+    if (pipe == NULL) {
+        return EXIT_FAILURE;
+    }
+    char line[2048];
+    char seen[32][32];
+    size_t seen_count = 0;
+    while (fgets(line, sizeof line, pipe) != NULL) {
+        printf("%s", line);
+        char name[64] = "";
+        char label[16] = "";
+        double rate = 0.0;
+        const char *at = strstr(line, " rate=");
+        CHECK(sscanf(line, "apple.%63s", name) == 1);
+        CHECK(at != NULL && sscanf(at, " rate=%lf%15[^ ]", &rate, label) == 2);
+        CHECK(strstr(line, " check=pass ") != NULL);
+        double limit = sane_limit(label);
+        CHECK(limit > 0 && isfinite(rate) && rate > 0 && rate < limit);
+        check_arithmetic(line, name, label, rate);
+        size_t s = 0;
+        while (s < seen_count && strcmp(seen[s], name) != 0) {
+            s++;
+        }
+        if (s == seen_count && seen_count < 32) {
+            snprintf(seen[seen_count++], sizeof seen[0], "%s", name);
+        }
+    }
+    int status = pclose(pipe);
+    CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+
+    FILE *list = popen(BM_BINARY " apple list", "r");
+    CHECK(list != NULL);
+    size_t cases = 0;
+    while (list != NULL && fgets(line, sizeof line, list) != NULL) {
+        line[strcspn(line, "\n")] = '\0';
+        int found = 0;
+        for (size_t s = 0; s < seen_count; s++) {
+            found |= strcmp(seen[s], line) == 0;
+        }
+        if (!found) {
+            fprintf(stderr, "case %s printed no result\n", line);
+        }
+        CHECK(found);
+        cases++;
+    }
+    if (list != NULL) {
+        CHECK(pclose(list) == 0);
+    }
+    CHECK(cases == 20);
+    return failures == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
+}
+
+int main(int argc, char **argv)
+{
+    if (argc > 1 && strcmp(argv[1], "hw") == 0) {
+        return run_hardware();
+    }
     return run_unit();
 }

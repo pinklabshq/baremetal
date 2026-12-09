@@ -77,6 +77,9 @@ set(BM_SOURCES
   tools/bm/cmd_gpu_asm.c
   tools/bm/cmd_gpu_cache.c
   tools/bm/cmd_gpu_saxpy.c
+  tools/bm/cmd_apple.c
+  tools/bm/apple_gpu.m
+  tools/bm/apple_cpu.c
 )
 
 add_library(baremetal SHARED ${BAREMETAL_SOURCES})
@@ -100,6 +103,15 @@ add_executable(bm ${BM_SOURCES})
 target_include_directories(bm PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_compile_options(bm PRIVATE ${BAREMETAL_WARNINGS})
 target_link_libraries(bm PRIVATE baremetal)
+# Apple's own libraries are what bm apple measures, so only the tool links
+# them, never the library.
+target_compile_options(bm PRIVATE $<$<COMPILE_LANGUAGE:OBJC>:-fobjc-arc>)
+target_link_libraries(bm PRIVATE
+  "-framework Foundation"
+  "-framework Metal"
+  "-framework MetalPerformanceShaders"
+  "-framework MetalPerformanceShadersGraph"
+  "-framework Accelerate")
 set_target_properties(bm PROPERTIES
   INSTALL_RPATH "@loader_path/../${CMAKE_INSTALL_LIBDIR}")
 
