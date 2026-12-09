@@ -142,6 +142,10 @@ bm_status vs_cpu_prepare(const vs_request *request, vs_pair *pair,
 // tiny op against MPSGraph and MPS. Each side is timed end to end, from the
 // clock before its call to the return of its wait, and each side waits the way
 // its own short trial found faster.
+//
+// The split product is the other way in: the fastest of the four public calls
+// that compute one float32 matrix product on a single device, against ours with
+// the product cut across the CPU and the GPU at once.
 bm_status vs_gpu_prepare(const vs_request *request, vs_pair *pair,
                          char *message, size_t message_size);
 

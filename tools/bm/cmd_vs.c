@@ -32,6 +32,8 @@ typedef struct vs_case {
 #define STREAM_SIZES "16 1024 65536 1048576 16777216 67108864"
 #define SPLIT_SIZES                                                            \
     "16384 32768 65536 131072 262144 524288 1048576 2097152 4194304"
+#define HETERO_SIZES                                                          \
+    "2048x2048x2048 4096x4096x4096 4097x4097x4097 8192x8192x8192"
 #define SKINNY_SIZES                                                           \
     "4096x3x4096 8x4096x4096 4096x4096x17 4096x1x4096 4096x4096x1 "            \
     "16x1024x1024"
@@ -76,7 +78,11 @@ static const vs_case cases[] = {
      vs_gpu_prepare},
     {"gpu.chain.16.encode", "own kernel per op", "own fused kernel",
      CHAIN_SIZES, "65536", vs_gpu_prepare},
-
+    // One whole product, cut by rows across the GPU and the CPU at once.
+    {"gemm.hetero.f32",
+     "the fastest of MPSMatrixMultiplication, MPSGraph at Level1 and at Level0, "
+     "and cblas_sgemm",
+     "bm_sgemm_hetero", HETERO_SIZES, "512x512x512", vs_gpu_prepare},
 };
 
 #define CASE_COUNT (sizeof cases / sizeof cases[0])

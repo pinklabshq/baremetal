@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
+#define ACCELERATE_NEW_LAPACK
+#import <Accelerate/Accelerate.h>
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #import <MetalPerformanceShaders/MetalPerformanceShaders.h>
@@ -12,8 +14,10 @@
 #include "apple_gap.h"
 #include "gpu_chain.h"
 #include "gpu_submit.h"
+#include "sgemm_hetero.h"
 #include "vs.h"
 
+#include <baremetal/status.h>
 #include <baremetal/timing.h>
 
 // The pieces a GPU case times. Ours are the two ways the library runs the same
@@ -495,7 +499,7 @@ static bm_status check_piece(gpu_pair *pair, gpu_piece piece, int side,
     return BM_OK;
 }
 
-bm_status vs_gpu_prepare(const vs_request *request, vs_pair *pair,
+static bm_status chain_prepare(const vs_request *request, vs_pair *pair,
                          char *message, size_t message_size)
 {
     gpu_case_shape shape;
@@ -644,4 +648,613 @@ bm_status vs_gpu_prepare(const vs_request *request, vs_pair *pair,
     pair->bytes = bm_chain_bytes(state->chain, BM_CHAIN_FUSED);
     pair->flops = (double)state->ops * 3.0 * (double)n;
     return BM_OK;
+}
+
+// Entries of a product the check recomputes in double, as bm apple does.
+#define HETERO_CHECKS 256
+// The square whose every element the exact probe compares.
+#define HETERO_EXACT_SIDE 2048
+// A candidate's trial: 1 ms of warm calls, then this many timed ones.
+#define HETERO_TRIAL_SAMPLES 5
+
+// The Apple calls the base side races, each computing the whole product on one
+// device: MPSMatrixMultiplication, MPSGraph at its default optimization level
+// and at Level0, and Accelerate's own matrix product on the CPU.
+typedef enum hetero_base {
+    BASE_MPS = 0,
+    BASE_GRAPH,
+    BASE_GRAPH0,
+    BASE_CBLAS,
+    BASE_COUNT
+} hetero_base;
+
+static const char *const base_names[BASE_COUNT] = {"mps.matrix", "mpsgraph",
+                                                   "mpsgraph0", "cblas.sgemm"};
+
+static id<MTLDevice> shared_device;
+static id<MTLCommandQueue> shared_queue;
+
+typedef struct hetero_state {
+    uint32_t m;
+    uint32_t n;
+    uint32_t k;
+    int corrupt;
+    // Each side's own copy of the inputs and its own output.
+    id<MTLBuffer> a[2];
+    id<MTLBuffer> b[2];
+    id<MTLBuffer> c[2];
+    // The base side's calls, over the buffers of VS_BASE.
+    MPSMatrix *left;
+    MPSMatrix *right;
+    MPSMatrix *result;
+    MPSMatrixMultiplication *mps;
+    MPSGraph *graph;
+    NSDictionary *feeds;
+    NSDictionary *results;
+    MPSGraphExecutionDescriptor *execution;
+    // The split product, over the buffers of VS_OURS.
+    bm_hetero *engine;
+    hetero_base base;
+} hetero_state;
+
+static bm_status open_device(char *message, size_t message_size)
+{
+    if (shared_device != nil) {
+        return BM_OK;
+    }
+    id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+    if (device == nil) {
+        snprintf(message, message_size, "this machine has no Metal device");
+        return BM_ERR_METAL;
+    }
+    id<MTLCommandQueue> queue = [device newCommandQueue];
+    if (queue == nil) {
+        snprintf(message, message_size, "no Metal command queue");
+        return BM_ERR_METAL;
+    }
+    shared_device = device;
+    shared_queue = queue;
+    return BM_OK;
+}
+
+static id<MTLBuffer> new_buffer(size_t bytes)
+{
+    return [shared_device newBufferWithLength:bytes > 0 ? bytes : 4
+                                      options:MTLResourceStorageModeShared];
+}
+
+// The CPU half of the split product: rows by n of C from rows by k of a and k
+// by n of b, row-major. It is the whole of what the CPU side does, and one
+// function, so a GEMM of our own replaces it without touching the engine.
+static bm_status cpu_gemm(void *ctx, uint32_t rows, uint32_t n, uint32_t k,
+                          const float *a, const float *b, float *c)
+{
+    (void)ctx;
+    cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans, (int)rows, (int)n,
+                (int)k, 1.0f, a, (int)k, b, (int)n, 0.0f, c, (int)n);
+    return BM_OK;
+}
+
+static bm_status finish(id<MTLCommandBuffer> buffer)
+{
+    if (buffer == nil) {
+        return BM_ERR_METAL;
+    }
+    [buffer commit];
+    [buffer waitUntilCompleted];
+    return buffer.status == MTLCommandBufferStatusError ? BM_ERR_GPU : BM_OK;
+}
+
+// One call of the base side's current call, made the way a caller of the
+// library makes it: the command buffer submitted and waited for, or the CPU
+// product run to its end.
+static bm_status one_base_call(hetero_state *state)
+{
+    @autoreleasepool {
+        if (state->base == BASE_CBLAS) {
+            return cpu_gemm(NULL, state->m, state->n, state->k,
+                            state->a[VS_BASE].contents,
+                            state->b[VS_BASE].contents,
+                            state->c[VS_BASE].contents);
+        }
+        id<MTLCommandBuffer> root = [shared_queue commandBuffer];
+        if (root == nil) {
+            return BM_ERR_METAL;
+        }
+        if (state->base == BASE_MPS) {
+            [state->mps encodeToCommandBuffer:root
+                                   leftMatrix:state->left
+                                  rightMatrix:state->right
+                                 resultMatrix:state->result];
+            return finish(root);
+        }
+        MPSCommandBuffer *buffer =
+            [MPSCommandBuffer commandBufferWithCommandBuffer:root];
+        [state->graph encodeToCommandBuffer:buffer
+                                      feeds:state->feeds
+                           targetOperations:nil
+                          resultsDictionary:state->results
+                        executionDescriptor:state->base == BASE_GRAPH0
+                                                ? state->execution
+                                                : nil];
+        return finish(buffer);
+    }
+}
+
+// A sample is calls back-to-back calls of one side, on the wall clock from
+// before the first to after the last returned: what a caller of the library
+// waits for, on either side.
+static bm_status hetero_sample(void *ctx, int side, uint32_t calls, uint64_t *ns)
+{
+    hetero_state *state = ctx;
+    @autoreleasepool {
+        uint64_t begin = bm_cpu_now_ns();
+        for (uint32_t i = 0; i < calls; i++) {
+            bm_status status =
+                side == VS_OURS ? bm_sgemm_hetero(state->engine,
+                                                  state->a[VS_OURS],
+                                                  state->b[VS_OURS],
+                                                  state->c[VS_OURS],
+                                                  BM_HETERO_BALANCE, NULL)
+                                : one_base_call(state);
+            if (status != BM_OK) {
+                return status;
+            }
+        }
+        *ns = bm_cpu_now_ns() - begin;
+    }
+    return BM_OK;
+}
+
+static void hetero_release(void *ctx)
+{
+    hetero_state *state = ctx;
+    bm_hetero_free(state->engine);
+    free(state);
+}
+
+// HETERO_CHECKS entries of side's product against the first-order summation
+// bound, computed in double from the side's own inputs.
+static void check_entries(hetero_state *state, int side, int *pass, char *text,
+                          size_t size)
+{
+    const float *a = state->a[side].contents;
+    const float *b = state->b[side].contents;
+    const float *c = state->c[side].contents;
+    uint64_t index[HETERO_CHECKS];
+    bm_apple_sample_indices(state->m, state->n, 0x51u, index, HETERO_CHECKS);
+    uint64_t failed = 0;
+    double worst = 0.0;
+    double worst_tolerance = 0.0;
+    for (size_t e = 0; e < HETERO_CHECKS; e++) {
+        uint64_t row = index[e] / state->n;
+        uint64_t col = index[e] % state->n;
+        bm_apple_float_check check;
+        bm_apple_check_dot(a + row * state->k, 1, b + col, (size_t)state->n,
+                           (size_t)state->k, c[index[e]], BM_APPLE_U_F32,
+                           BM_APPLE_U_F32, &check);
+        failed += (uint64_t)!check.pass;
+        if (check.error >= worst) {
+            worst = check.error;
+            worst_tolerance = check.tolerance;
+        }
+    }
+    *pass = failed == 0;
+    snprintf(text, size, "sampled=%d failed=%llu max_err=%.3g tol_at_max=%.3g",
+             HETERO_CHECKS, (unsigned long long)failed, worst,
+             worst_tolerance);
+}
+
+// Shows the check above can fail: entry (0, 0), which it always samples, is
+// moved past twice the loosest bound the answer could sit in and checked
+// again, and a check that accepts it fails the side. The entry is restored.
+static void prove_check_fails(hetero_state *state, int side, int *pass,
+                              char *text, size_t size)
+{
+    float *c = state->c[side].contents;
+    bm_apple_float_check loose;
+    bm_apple_check_dot(state->a[side].contents, 1, state->b[side].contents,
+                       (size_t)state->n, (size_t)state->k, c[0], BM_APPLE_U_F16,
+                       BM_APPLE_U_F16, &loose);
+    float kept = c[0];
+    c[0] = (float)(loose.reference + 2.0 * loose.tolerance + 1.0);
+    int corrupted_pass = 0;
+    char corrupted[160];
+    check_entries(state, side, &corrupted_pass, corrupted, sizeof corrupted);
+    c[0] = kept;
+    if (corrupted_pass) {
+        *pass = 0;
+        snprintf(text, size, "the check accepted entry (0, 0) outside its bound");
+    }
+}
+
+// Every element of an exact product at HETERO_EXACT_SIDE: inputs of -1, 0 and
+// 1, whose partial sums are integers a float32 holds exactly, so both halves
+// and Accelerate must give the same bits whatever the summation order. Runs at
+// a few splits, one of them not a whole number of block rows, on its own
+// buffers and engine so the timed pair keeps the inputs it measures with.
+static bm_status check_exact_probe(char *text, size_t size, char *message,
+                                   size_t message_size)
+{
+    uint32_t s = HETERO_EXACT_SIDE;
+    size_t elements = (size_t)s * s;
+    id<MTLBuffer> a = new_buffer(elements * sizeof(float));
+    id<MTLBuffer> b = new_buffer(elements * sizeof(float));
+    id<MTLBuffer> c = new_buffer(elements * sizeof(float));
+    id<MTLBuffer> reference = new_buffer(elements * sizeof(float));
+    bm_hetero *engine = NULL;
+    if (a == nil || b == nil || c == nil || reference == nil) {
+        snprintf(message, message_size, "cannot allocate the probe's buffers");
+        return BM_ERR_MEMORY;
+    }
+    uint32_t state = 0x9e3779b9u;
+    float *host_a = a.contents;
+    float *host_b = b.contents;
+    for (size_t i = 0; i < elements; i++) {
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+        host_a[i] = (float)((int)(state % 3u) - 1);
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+        host_b[i] = (float)((int)(state % 3u) - 1);
+    }
+    bm_status status =
+        cpu_gemm(NULL, s, s, s, host_a, host_b, reference.contents);
+    if (status == BM_OK) {
+        status = bm_hetero_create(shared_device, shared_queue, s, s, s, NULL,
+                                  cpu_gemm, NULL, &engine, message,
+                                  message_size);
+    }
+    const float *want = reference.contents;
+    uint64_t differ = 0;
+    char splits[64] = "";
+    size_t used = 0;
+    for (int attempt = 0; status == BM_OK && attempt < 3; attempt++) {
+        uint32_t gpu_rows = attempt == 1   ? 1000
+                            : attempt == 2 ? s - 1000
+                                           : BM_HETERO_BALANCE;
+        bm_hetero_call call = {0};
+        status = bm_sgemm_hetero(engine, a, b, c, gpu_rows, &call);
+        const float *got = c.contents;
+        for (size_t i = 0; status == BM_OK && i < elements; i++) {
+            differ += memcmp(&got[i], &want[i], sizeof(float)) != 0;
+        }
+        if (used < sizeof splits) {
+            used += (size_t)snprintf(splits + used, sizeof splits - used,
+                                     "%s%u", attempt == 0 ? "" : ",",
+                                     call.gpu_rows);
+        }
+    }
+    bm_hetero_free(engine);
+    if (status != BM_OK) {
+        return status;
+    }
+    snprintf(text, size, "; exact %u^3 elements=%zu gpu_rows=%s mismatches=%llu",
+             s, elements, splits, (unsigned long long)differ);
+    return differ == 0 ? BM_OK : BM_ERR_MISMATCH;
+}
+
+// Runs the base side once with candidate and times it: 1 ms of warm calls,
+// then HETERO_TRIAL_SAMPLES timed ones and the median per call.
+static bm_status trial_base(hetero_state *state, hetero_base candidate,
+                            double *per_call_ns)
+{
+    state->base = candidate;
+    uint64_t times[HETERO_TRIAL_SAMPLES];
+    uint64_t warmed = 0;
+    while (warmed < 1000000) {
+        uint64_t ns = 0;
+        bm_status status = hetero_sample(state, VS_BASE, 1, &ns);
+        if (status != BM_OK) {
+            return status;
+        }
+        warmed += ns > 0 ? ns : 1;
+    }
+    for (int i = 0; i < HETERO_TRIAL_SAMPLES; i++) {
+        bm_status status = hetero_sample(state, VS_BASE, 1, &times[i]);
+        if (status != BM_OK) {
+            return status;
+        }
+    }
+    for (int i = 0; i < HETERO_TRIAL_SAMPLES - 1; i++) {
+        for (int j = i + 1; j < HETERO_TRIAL_SAMPLES; j++) {
+            if (times[j] < times[i]) {
+                uint64_t swap = times[i];
+                times[i] = times[j];
+                times[j] = swap;
+            }
+        }
+    }
+    *per_call_ns = (double)times[HETERO_TRIAL_SAMPLES / 2];
+    return BM_OK;
+}
+
+// The base side's matrices and its calls, over the buffers of VS_BASE.
+static bm_status prepare_base(hetero_state *state, char *message,
+                              size_t message_size)
+{
+    const uint32_t m = state->m;
+    const uint32_t n = state->n;
+    const uint32_t k = state->k;
+    MPSMatrixDescriptor *left = [MPSMatrixDescriptor
+        matrixDescriptorWithRows:m
+                         columns:k
+                        rowBytes:(NSUInteger)k * sizeof(float)
+                        dataType:MPSDataTypeFloat32];
+    MPSMatrixDescriptor *right = [MPSMatrixDescriptor
+        matrixDescriptorWithRows:k
+                         columns:n
+                        rowBytes:(NSUInteger)n * sizeof(float)
+                        dataType:MPSDataTypeFloat32];
+    MPSMatrixDescriptor *result = [MPSMatrixDescriptor
+        matrixDescriptorWithRows:m
+                         columns:n
+                        rowBytes:(NSUInteger)n * sizeof(float)
+                        dataType:MPSDataTypeFloat32];
+    if (left == nil || right == nil || result == nil) {
+        snprintf(message, message_size, "cannot describe the base's matrices");
+        return BM_ERR_METAL;
+    }
+    state->left = [[MPSMatrix alloc] initWithBuffer:state->a[VS_BASE]
+                                         descriptor:left];
+    state->right = [[MPSMatrix alloc] initWithBuffer:state->b[VS_BASE]
+                                          descriptor:right];
+    state->result = [[MPSMatrix alloc] initWithBuffer:state->c[VS_BASE]
+                                           descriptor:result];
+    state->mps = [[MPSMatrixMultiplication alloc] initWithDevice:shared_device
+                                                   transposeLeft:NO
+                                                  transposeRight:NO
+                                                      resultRows:m
+                                                   resultColumns:n
+                                                 interiorColumns:k
+                                                           alpha:1.0
+                                                            beta:0.0];
+    if (state->left == nil || state->right == nil || state->result == nil ||
+        state->mps == nil) {
+        snprintf(message, message_size, "cannot make the base's MPS product");
+        return BM_ERR_METAL;
+    }
+
+    MPSGraph *graph = [MPSGraph new];
+    MPSGraphTensor *at = [graph placeholderWithShape:@[ @(m), @(k) ]
+                                            dataType:MPSDataTypeFloat32
+                                                name:nil];
+    MPSGraphTensor *bt = [graph placeholderWithShape:@[ @(k), @(n) ]
+                                            dataType:MPSDataTypeFloat32
+                                                name:nil];
+    MPSGraphTensor *ct = [graph matrixMultiplicationWithPrimaryTensor:at
+                                                      secondaryTensor:bt
+                                                                 name:nil];
+    MPSGraphCompilationDescriptor *compilation =
+        [MPSGraphCompilationDescriptor new];
+    compilation.optimizationLevel = MPSGraphOptimizationLevel0;
+    MPSGraphExecutionDescriptor *execution = [MPSGraphExecutionDescriptor new];
+    execution.compilationDescriptor = compilation;
+    state->graph = graph;
+    state->execution = execution;
+    state->feeds = @{
+        at : [[MPSGraphTensorData alloc]
+            initWithMTLBuffer:state->a[VS_BASE]
+                        shape:@[ @(m), @(k) ]
+                     dataType:MPSDataTypeFloat32],
+        bt : [[MPSGraphTensorData alloc]
+            initWithMTLBuffer:state->b[VS_BASE]
+                        shape:@[ @(k), @(n) ]
+                     dataType:MPSDataTypeFloat32],
+    };
+    state->results = @{
+        ct : [[MPSGraphTensorData alloc]
+            initWithMTLBuffer:state->c[VS_BASE]
+                        shape:@[ @(m), @(n) ]
+                     dataType:MPSDataTypeFloat32],
+    };
+    return BM_OK;
+}
+
+// Runs candidate once on the base side's buffers and checks its output.
+static bm_status check_candidate(hetero_state *state, hetero_base candidate,
+                                 int *pass, char *text, size_t size)
+{
+    state->base = candidate;
+    bm_status status = one_base_call(state);
+    if (status != BM_OK) {
+        return status;
+    }
+    check_entries(state, VS_BASE, pass, text, size);
+    return BM_OK;
+}
+
+// Checks and times every Apple call that computes the case, keeps the fastest
+// that passed, and records what each trial took. A candidate that failed is
+// timed as infinite so the choice never falls to one.
+static bm_status choose_base(hetero_state *state, vs_pair *pair,
+                             char *message, size_t message_size)
+{
+    int best = -1;
+    double best_ns = INFINITY;
+    size_t used = 0;
+    pair->trials[0] = '\0';
+    for (int candidate = 0; candidate < BASE_COUNT; candidate++) {
+        int pass = 0;
+        char text[sizeof pair->check[0]];
+        bm_status status =
+            check_candidate(state, (hetero_base)candidate, &pass, text,
+                            sizeof text);
+        if (status != BM_OK) {
+            snprintf(message, message_size, "%s: %s", base_names[candidate],
+                     bm_status_str(status));
+            return status;
+        }
+        double ns = INFINITY;
+        if (pass) {
+            status = trial_base(state, (hetero_base)candidate, &ns);
+            if (status != BM_OK) {
+                return status;
+            }
+        }
+        if (used < sizeof pair->trials) {
+            used += (size_t)snprintf(pair->trials + used,
+                                     sizeof pair->trials - used,
+                                     "%s%s=%.4g", candidate == 0 ? "" : " ",
+                                     base_names[candidate], ns);
+        }
+        if (best < 0 || ns < best_ns) {
+            best = candidate;
+            best_ns = ns;
+        }
+    }
+    // Once more with the winner, so its output is the one left in its buffers
+    // and its check is the one recorded.
+    return check_candidate(state, (hetero_base)best, &pair->check_pass[VS_BASE],
+                          pair->check[VS_BASE], sizeof pair->check[VS_BASE]);
+}
+
+// Runs side once more and puts a NaN in its first output, so the check the
+// harness ran at prepare must fail.
+static bm_status corrupt_side(hetero_state *state, int side, vs_pair *pair)
+{
+    bm_status status =
+        side == VS_OURS
+            ? bm_sgemm_hetero(state->engine, state->a[VS_OURS],
+                              state->b[VS_OURS], state->c[VS_OURS],
+                              BM_HETERO_BALANCE, NULL)
+            : one_base_call(state);
+    if (status != BM_OK) {
+        return status;
+    }
+    ((float *)state->c[side].contents)[0] = NAN;
+    check_entries(state, side, &pair->check_pass[side], pair->check[side],
+                  sizeof pair->check[side]);
+    return BM_OK;
+}
+
+static bm_status hetero_prepare(const vs_request *request, vs_pair *pair,
+                         char *message, size_t message_size)
+{
+    if (request == NULL || pair == NULL) {
+        return BM_ERR_ARG;
+    }
+    if (strcmp(request->name, "gemm.hetero.f32") != 0) {
+        snprintf(message, message_size, "no GPU case named '%s'", request->name);
+        return BM_ERR_ARG;
+    }
+    if (request->dim_count != 3) {
+        snprintf(message, message_size, "%s takes a size of MxNxK",
+                 request->name);
+        return BM_ERR_ARG;
+    }
+    const uint64_t m = request->dims[0];
+    const uint64_t n = request->dims[1];
+    const uint64_t k = request->dims[2];
+    if (m == 0 || n == 0 || k == 0 || m > (1u << 30) || n > (1u << 30) ||
+        k > (1u << 30)) {
+        snprintf(message, message_size, "%s: a dimension past 2^30",
+                 request->name);
+        return BM_ERR_ARG;
+    }
+    bm_status status = open_device(message, message_size);
+    if (status != BM_OK) {
+        return status;
+    }
+    hetero_state *state = calloc(1, sizeof *state);
+    if (state == NULL) {
+        snprintf(message, message_size, "%s: out of memory", request->name);
+        return BM_ERR_MEMORY;
+    }
+    state->m = (uint32_t)m;
+    state->n = (uint32_t)n;
+    state->k = (uint32_t)k;
+    state->corrupt = request->corrupt;
+    state->base = BASE_MPS;
+    for (int side = 0; side < 2; side++) {
+        state->a[side] = new_buffer((size_t)m * k * sizeof(float));
+        state->b[side] = new_buffer((size_t)k * n * sizeof(float));
+        state->c[side] = new_buffer((size_t)m * n * sizeof(float));
+        if (state->a[side] == nil || state->b[side] == nil ||
+            state->c[side] == nil) {
+            hetero_release(state);
+            snprintf(message, message_size, "%s: cannot allocate the buffers",
+                     request->name);
+            return BM_ERR_MEMORY;
+        }
+    }
+    for (int side = 0; side < 2; side++) {
+        bm_apple_fill(state->a[side].contents, (size_t)m * k, 0x9e3779b9u);
+        bm_apple_fill(state->b[side].contents, (size_t)k * n, 0x2545f491u);
+    }
+    status = bm_hetero_create(shared_device, shared_queue, (uint32_t)m,
+                             (uint32_t)n, (uint32_t)k, NULL, cpu_gemm, NULL,
+                             &state->engine, message, message_size);
+    if (status == BM_OK) {
+        status = prepare_base(state, message, message_size);
+    }
+    if (status == BM_OK) {
+        status = bm_sgemm_hetero(state->engine, state->a[VS_OURS],
+                                 state->b[VS_OURS], state->c[VS_OURS],
+                                 BM_HETERO_BALANCE, NULL);
+    }
+    if (status == BM_OK) {
+        check_entries(state, VS_OURS, &pair->check_pass[VS_OURS],
+                      pair->check[VS_OURS], sizeof pair->check[VS_OURS]);
+        prove_check_fails(state, VS_OURS, &pair->check_pass[VS_OURS],
+                          pair->check[VS_OURS], sizeof pair->check[VS_OURS]);
+    }
+    // A few unmeasured calls of ours, untimed, so the split it carries into
+    // the timed blocks is the balance its own rates set.
+    for (int i = 0; status == BM_OK && i < 4; i++) {
+        uint64_t ns = 0;
+        status = hetero_sample(state, VS_OURS, 1, &ns);
+    }
+    if (status == BM_OK) {
+        status = choose_base(state, pair, message, message_size);
+    }
+    if (status == BM_OK && m == n && k == HETERO_EXACT_SIDE) {
+        size_t used = strlen(pair->check[VS_OURS]);
+        size_t room = used < sizeof pair->check[0]
+                          ? sizeof pair->check[0] - used
+                          : 0;
+        status = check_exact_probe(pair->check[VS_OURS] + used, room, message,
+                                   message_size);
+        if (status == BM_ERR_MISMATCH) {
+            pair->check_pass[VS_OURS] = 0;
+            status = BM_OK;
+        }
+    }
+    if (status == BM_OK && state->corrupt >= 0) {
+        status = corrupt_side(state, state->corrupt, pair);
+    }
+    if (status != BM_OK) {
+        hetero_release(state);
+        if (message[0] == '\0') {
+            snprintf(message, message_size, "%s %llux%llux%llu: %s",
+                     request->name, (unsigned long long)m,
+                     (unsigned long long)n, (unsigned long long)k,
+                     bm_status_str(status));
+        }
+        return status;
+    }
+    pair->state = state;
+    pair->sample = hetero_sample;
+    pair->release = hetero_release;
+    pair->bytes = 4.0 * ((double)(m * k) + (double)(k * n) + (double)(m * n));
+    pair->flops = 2.0 * (double)m * (double)n * (double)k;
+    pair->calls = 1;
+    snprintf(pair->base_call, sizeof pair->base_call, "%s",
+             base_names[state->base]);
+    return BM_OK;
+}
+
+// The GPU cases live in one file, so a case in cmd_vs.c picks its way in here:
+// the split product has a prepare of its own, and the chain, its two shapes and
+// the tiny launch share one.
+bm_status vs_gpu_prepare(const vs_request *request, vs_pair *pair,
+                         char *message, size_t message_size)
+{
+    if (request != NULL && request->name != NULL &&
+        strcmp(request->name, "gemm.hetero.f32") == 0) {
+        return hetero_prepare(request, pair, message, message_size);
+    }
+    return chain_prepare(request, pair, message, message_size);
 }
