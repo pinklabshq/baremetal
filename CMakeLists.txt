@@ -72,6 +72,7 @@ set(BAREMETAL_SOURCES
   src/sme.c
   src/sme_gemm.c
   src/sme_pool.c
+  src/sgemm_hetero.m
 )
 
 # One line per tool source file. Each subcommand adds its own cmd_<name>.c.

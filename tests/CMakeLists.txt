@@ -308,4 +308,12 @@ target_link_libraries(test_gpu_chain PRIVATE
 add_test(NAME gpu_chain_hw COMMAND test_gpu_chain hw)
 set_tests_properties(gpu_chain_hw PROPERTIES LABELS hw)
 
-
+# The split product runs the tile kernel and a CPU routine on one set of
+# buffers at once, so it needs the GPU.
+bm_add_test(test_hetero SOURCES test_hetero.m LABELS hw)
+target_include_directories(test_hetero PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_compile_options(test_hetero PRIVATE
+  $<$<COMPILE_LANGUAGE:OBJC>:-fobjc-arc>)
+target_link_libraries(test_hetero PRIVATE
+  "-framework Metal"
+  "-framework Foundation")

@@ -1,0 +1,106 @@
+// SPDX-License-Identifier: Apache-2.0
+#ifndef BAREMETAL_SGEMM_HETERO_H
+#define BAREMETAL_SGEMM_HETERO_H
+
+#import <Metal/Metal.h>
+
+#include <stddef.h>
+#include <stdint.h>
+
+#include "gemm_plan.h"
+
+#include <baremetal/status.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+// One product C = A B of dense row-major float32 matrices split between the
+// GPU and the CPU: the rows of C are cut in two, the GPU's tile kernel takes
+// the first gpu_rows and the CPU's routine the rest, and the two run at the
+// same time over one MTLBuffer per matrix, which both sides read and write
+// where the other does not. Nothing is copied between the two.
+
+// The CPU half: rows by n of C from rows by k of a and k by n of b, all dense
+// row-major, on the calling thread, which returns BM_OK or an error. ctx is
+// what bm_hetero_create was given.
+typedef bm_status (*bm_hetero_cpu_gemm)(void *ctx, uint32_t rows, uint32_t n,
+                                        uint32_t k, const float *a,
+                                        const float *b, float *c);
+
+// Passed as gpu_rows to size a call's split from the rates the calls before it
+// measured.
+#define BM_HETERO_BALANCE UINT32_MAX
+
+typedef struct bm_hetero bm_hetero;
+
+// What one call did. The two rates come from these times: each side's flops
+// over its own duration, both measured while the other side ran, so the
+// balance they set is the one the parts actually see.
+typedef struct bm_hetero_call {
+    uint32_t gpu_rows;
+    uint32_t cpu_rows;
+    // The command buffer's GPU timestamps.
+    uint64_t gpu_ns;
+    // The CPU routine alone, on the system counter.
+    uint64_t cpu_ns;
+    // The whole call, on the mach clock: from before the command buffer to
+    // after both sides finished.
+    uint64_t wall_ns;
+} bm_hetero_call;
+
+// Builds the tile kernel for m by n by k and the shared event the sides join
+// on. tile is the shape the GPU half runs, or null for the one bm_gemm_choose
+// picks. cpu is the CPU half, which may be null until bm_hetero_set_cpu names
+// one; a call with no CPU half puts every row on the GPU. message, when not
+// null, receives the reason a Metal call failed.
+// Returns BM_OK; BM_ERR_ARG for a null out, a null queue, a shape the kernel
+// cannot index or a tile it cannot build for; or BM_ERR_METAL, BM_ERR_MEMORY.
+bm_status bm_hetero_create(id<MTLDevice> device, id<MTLCommandQueue> queue,
+                           uint32_t m, uint32_t n, uint32_t k,
+                           const bm_gemm_tile *tile, bm_hetero_cpu_gemm cpu,
+                           void *ctx, bm_hetero **out, char *message,
+                           size_t message_size);
+
+// Replaces the CPU half. The rates measured before it are dropped, since they
+// were another routine's.
+void bm_hetero_set_cpu(bm_hetero *hetero, bm_hetero_cpu_gemm cpu, void *ctx);
+
+// Releases hetero. Accepts a null one.
+void bm_hetero_free(bm_hetero *hetero);
+
+// Computes C = A B for the shape the engine was made for, with its first
+// gpu_rows rows on the GPU and the rest on the CPU at the same time, then
+// measures what each side took and re-balances the next call from those rates.
+// gpu_rows of BM_HETERO_BALANCE takes the balance, 0 runs the CPU half alone
+// and the shape's row count runs the GPU alone.
+//
+// a, b and c are MTLStorageModeShared buffers of m by k, k by n and m by n
+// float32 elements: the CPU half reads and writes them at their addresses
+// while the GPU works on the other rows, so the buffers must not be private.
+// call, when not null, receives what the call did.
+//
+// Returns BM_OK; BM_ERR_ARG for a null argument, a gpu_rows above the shape's
+// rows, a buffer that cannot be read on the CPU, or an engine with no CPU half
+// given fewer rows than the shape's; BM_ERR_MEMORY when a plan cannot be made;
+// BM_ERR_GPU when a command buffer failed or the join timed out; or what the
+// CPU half returned, which leaves c part-written.
+bm_status bm_sgemm_hetero(bm_hetero *hetero, id<MTLBuffer> a, id<MTLBuffer> b,
+                          id<MTLBuffer> c, uint32_t gpu_rows,
+                          bm_hetero_call *call);
+
+// The rows the next balanced call gives the GPU, and the two rates the last
+// calls measured, in flops per nanosecond: 0 until a call has measured one.
+uint32_t bm_hetero_split(const bm_hetero *hetero);
+double bm_hetero_gpu_rate(const bm_hetero *hetero);
+double bm_hetero_cpu_rate(const bm_hetero *hetero);
+
+// The tile the GPU half of the engine runs, and the rows it aligns its splits
+// to.
+bm_gemm_tile bm_hetero_tile(const bm_hetero *hetero);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif
