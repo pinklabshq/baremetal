@@ -609,19 +609,24 @@ that halving would leave with no short walk is refused with exit code `2`.
 Every walk starts where the one before it ended, so on a chain with more slots
 than a walk takes steps, each walk loads lines the walk before it did not.
 The host keeps its own copy of the chain in the order a walk visits it and
-reads from it the index each walk of a sample should end on before either
-runs, then compares those with the GPU's once both have finished. So the two
-walks run back to back, neither after a longer idle than the other, and the
-host never loads the GPU's copy while it times. A walk whose end differs, or
-whose command buffer fails, is counted in `errors` and run again, never kept
-as a sample. A walk on a
-chain of one cycle ends on its start only when the cycle's length divides the
-walk's. 262,139 is the largest prime below 2^18, so no chain divides the long
-walk, nor any length it is doubled to, and at every size a long walk that made
-no loads, or a different number of them, ends on an index the host's walk does
-not. The chase runs for 200 ms at the first size before the sweep
-(`--warmup-ms`), then each size takes one untimed sample and 10 timed ones
-(`--samples`). The default sweep takes about 90 s.
+reads from it the index each walk of a sample should end on before either runs,
+then compares those with the GPU's once both have finished. So the two walks
+run back to back, neither after a longer idle than the other, and the host
+never loads the GPU's copy while it times. A walk whose end differs, or whose
+command buffer fails, is counted in `errors` and run again, never kept as a
+sample. On a chain of one cycle, two walks from one start end on the same index
+only when their numbers of loads differ by a multiple of the cycle's length, so
+the check catches a walk whose loads differ in number from its steps by less
+than the chain's length. A walk that made no loads ends on its start, which the
+host's walk also reaches when the cycle's length divides the walk's. 262,139 is
+the largest prime below 2^18, so no chain divides the long walk, nor any length
+it is doubled to, and at every size a long walk that made no loads ends off the
+host's index. Walk lengths that are powers of two lose that: with
+`--steps 131072,524288` the long walk ends on its start at every power-of-two
+size from 1 KiB to 32 MiB, so there a walk that made no loads would pass. The chase runs
+for 200 ms at the first size before the sweep (`--warmup-ms`), then each size
+takes one untimed sample and 10 timed ones (`--samples`). The default sweep
+takes about 90 s.
 
 Each size is one result, named `gpu.chase.<pattern>.<bytes>`, whose samples
 are the long walk's GPU times and whose `details` hold both walks' times and

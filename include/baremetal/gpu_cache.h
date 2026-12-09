@@ -39,8 +39,9 @@ extern "C" {
 // The default walk lengths. The long one is 2^18 - 5, the largest prime below
 // 2^18, so no chain shorter than it has a length that divides it, nor that
 // length times a power of two below the chain's: with these lengths the long
-// walk ends off its start at every size, and its end index proves how many
-// loads it made.
+// walk ends off its start at every size, so its end index tells a walk that
+// made no loads, or fewer or more by less than the chain's length, from one
+// that made them all.
 #define BM_GPU_CHASE_SHORT_STEPS (1u << 16)
 #define BM_GPU_CHASE_LONG_STEPS ((1u << 18) - 5u)
 
@@ -107,10 +108,12 @@ bm_status bm_gpu_chase_build(bm_gpu_chase_pattern pattern, uint64_t seed,
                              uint64_t slots, uint32_t *words);
 
 // The index a walk of steps loads from start ends on, as the kernel computes
-// it. On a chain of one cycle, a walk ends on its start only when the cycle's
-// length divides the walk's, so a walk of any other length that made no loads,
-// or a number of loads that differs by less than the chain's length, ends
-// elsewhere.
+// it. On a chain of one cycle, two walks from one start end on the same index
+// only when their numbers of loads differ by a multiple of the cycle's length.
+// So a walk whose loads differ in number from steps by more than none and less
+// than the cycle's length ends elsewhere, and one that made no loads ends on
+// start, which differs from this walk's end only when the cycle's length does
+// not divide steps.
 uint32_t bm_gpu_chase_walk(const uint32_t *words, uint32_t start,
                            uint32_t steps);
 
