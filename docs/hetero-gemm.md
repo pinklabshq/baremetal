@@ -126,3 +126,24 @@ The CPU half is Accelerate's `cblas_sgemm`, and 2.8-2.9 TFLOPS is what it
 reaches alone on this machine. Our own SME product replaces it behind
 `bm_hetero_cpu_gemm` without touching the engine; the split is measured against
 whatever that function costs, so a faster CPU half moves the cut by itself.
+
+## Energy per flop
+
+The whole machine also costs less energy per flop than MPS alone. One
+`powermetrics` window per side, taken while that side ran alone at its steady
+state, combined the package's CPU and GPU power into the figures below; the
+engine's own GPU channel read about 30 W of the 36.9 W, and powermetrics put
+the CPU clusters at 7 to 15 W.
+
+| side | TFLOPS | package power | W per TFLOPS |
+|---|---|---|---|
+| ours, balanced split | ~8.5 | ~36.9 W | 4.34 |
+| MPSMatrixMultiplication | ~6.9 | ~34.4 W | 4.99 |
+
+About 13% less energy per flop, and 24% more flops, for 7% more power: the CPU
+half's 7 to 15 W buys work the GPU would otherwise have done at 30 W for the
+same rows, and the seconds saved are worth more than the watts added.
+
+The figures come from one window each, so read them as a direction rather than
+to two decimals: the machine's steady state moved by more than that between
+runs, and `powermetrics` needs root (`sudo -n`, or `bm clocks --sudo-power`).

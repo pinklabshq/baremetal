@@ -906,6 +906,14 @@ kernel, loses far more when called after a pause, and loses at
 16x1024x1024; `docs/beat-accelerate-cpu.md` has the run, the crossovers and
 the reasons.
 
+`bm vs gemm.hetero.f32` times one float32 matrix product cut by rows across the
+GPU's tile kernel and a CPU product at the same time, on one set of buffers with
+no copies, the split re-sized from each half's own measured rate: on the M4 Pro
+it is 1.20 times Apple's fastest single-device call at 2048 cubed, 1.31 at 4096,
+1.38 at 4097 and 1.30 at 8192, keeps 97% and 89% of that over a 60 second hold,
+and uses about 13% less energy per flop than MPS alone; `bm hetero` reports what
+the two halves cost each other, and `docs/hetero-gemm.md` has the runs.
+
 `bm cpu sme-peak` measures the CPU's Scalable Matrix Extension: FMOPA outer
 products in float32, float16 and bfloat16, streaming vector and ZA
 multiply-adds, streaming loads, on 1 to 10 threads, and the cost of entering
