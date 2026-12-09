@@ -11,5 +11,6 @@
 #include <baremetal/clocks.h>
 #include <baremetal/isa.h>
 #include <baremetal/bandwidth.h>
+#include <baremetal/linalg.h>
 
 #endif

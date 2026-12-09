@@ -63,6 +63,9 @@ set(BAREMETAL_SOURCES
   src/cpu_chase.c
   src/gemm_plan.c
   src/gpu_gemm.m
+  src/linalg.c
+  src/linalg_pool.c
+  src/sgemm_skinny.c
 )
 
 # One line per tool source file. Each subcommand adds its own cmd_<name>.c.

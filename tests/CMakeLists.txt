@@ -232,3 +232,10 @@ target_compile_definitions(test_gemm PRIVATE BM_BINARY="$<TARGET_FILE:bm>")
 add_dependencies(test_gemm bm)
 add_test(NAME gemm_hw COMMAND test_gemm hw)
 set_tests_properties(gemm_hw PROPERTIES LABELS hw TIMEOUT 300)
+
+# The CPU routines against scalar references at awkward sizes, the split and
+# threshold arithmetic, the pool under several callers at once, and the pool
+# going idle after a burst of calls.
+bm_add_test(test_linalg SOURCES test_linalg.c)
+target_include_directories(test_linalg PRIVATE ${CMAKE_SOURCE_DIR}/src)
+add_test(NAME linalg_threads COMMAND test_linalg threads)
