@@ -62,25 +62,45 @@ fuses into one pass of its own.
 
 | values | MPSGraph | ours fused | ratio | MPSGraph per op |
 |---|---|---|---|---|
-| 1024 | 70.4 µs | 80.2 µs | 0.878 | 4.4 µs |
-| 65536 | 80.8 µs | 101.8 µs | 0.794 | 5.05 µs |
-| 1048576 | 178.3 µs | 458.4 µs | 0.389 | 11.1 µs |
+| 1024 | 71.3 µs | 72.0 µs | 0.989 | 4.5 µs |
+| 65536 | 82.9 µs | 83.6 µs | 0.992 | 5.2 µs |
+| 1048576 | 165.5 µs | 147.1 µs | 1.125 | 10.3 µs |
+
+Cold, one call per sample after the pool's threads stop spinning, the same
+chain reads 1.010, 1.021 and 1.015 at the three sizes: a tie at 1K and 64K and
+a narrow win at 1M.
+
+Two things about the fused kernel are worth keeping. The first is that the ops
+are now unrolled into the source, one statement each, with the element of y in a
+register: the same chain written as a loop over an op table read at run time
+took 458.4 µs at 1M values against 147.1 µs unrolled, 3.1x slower, because the
+loop's sixteen dependent passes through a switch are a serialized chain the
+compiler cannot schedule. The second is that at 1K and 64K values both sides are
+spending the round trip and nothing else, so the ratio there is the launch
+floor's, not the kernel's: the GPU's work at 64K is 3.2 µs of traffic inside an
+83 µs call.
+
+At 1M values the ideal is one read of each input and one write of the output,
+12 MB at 247 GB/s, or 48.6 µs. Our 147.1 µs is 1.7x that ideal, and 1.125x
+MPSGraph. Doubling MPSGraph at this size would need 82.8 µs, which is less than
+our 72 µs round-trip floor plus the 48.6 µs the traffic costs: the launch, not
+the kernel, is what the last factor of two would have to come out of.
 
 The 5x win this was expected to find is not there, and the reason is the
 premise: an earlier unit measured 12.2 µs per MPSGraph *encode*, and a chain
 built as sixteen encodes would indeed cost ~195 µs. MPSGraph does not pay that.
 A chain handed to it as one graph is one encode of sixteen operations, and it
-comes back in 70 to 180 µs, which is our fused kernel's neighbourhood at small
-sizes and better than it at 1M values.
+comes back in 71 to 166 µs, which is our fused kernel's neighbourhood at small
+sizes and behind it at 1M values.
 
 Where the fused kernel does win by a lot is against the other way to run the
 same chain, one dispatch per op in one command buffer:
 
 | values | one kernel per op | ours fused | ratio |
 |---|---|---|---|
-| 1024 | 132.8 µs | 80.4 µs | 1.65 |
-| 65536 | 189.7 µs | 102.8 µs | 1.85 |
-| 1048576 | 470.9 µs | 154.5 µs | 3.05 |
+| 1024 | 132.8 µs | 72.0 µs | 1.84 |
+| 65536 | 190.2 µs | 83.6 µs | 2.27 |
+| 1048576 | 469.6 µs | 147.1 µs | 3.19 |
 
 Both are our code and both are bit-exact, so this is the fusion's own worth:
 1.65x to 3.05x, and it grows with the size because sixteen passes over the array
@@ -99,23 +119,27 @@ about the code differs: that run started with the GPU's clock low and every case
 was timed before it rose. A small matrix product's time is a power state as much
 as a kernel, which is why the residency is reported beside it.
 
+A 64 or 128 cubed product is now a block of C per simdgroup over the whole grid,
+which is the direct kernel described in `docs/gpu-gemm.md`. 100 samples per case
+with both sides in the GPU's top power state for 90% and 71 to 77% of every
+sample:
+
 | size | MPS GPU | ours GPU | GPU ratio | MPS wall | ours wall | wall ratio |
 |---|---|---|---|---|---|---|
-| 64³ | 4.83 µs | 10.6 µs | 0.45 | 151.1 µs | 104.1 µs | 1.45 |
-| 128³ | 6.88 µs | 13.1 µs | 0.52 | 137.8 µs | 98.1 µs | 1.40 |
-| 256³ | 12.4 µs | 18.4 µs | 0.67 | 125.6 µs | 110.7 µs | 1.13 |
-| 512³ | 50.5 µs | 60.2 µs | 0.84 | 172.2 µs | 157.1 µs | 1.10 |
+| 64³ | 5.38 µs | 5.17 µs | 1.04 | 141.7 µs | 133.0 µs | 1.07 |
+| 128³ | 7.46 µs | 7.38 µs | 1.01 | 149.5 µs | 132.7 µs | 1.13 |
+| 256³ | 13.0 µs | 19.6 µs | 0.66 | 153.3 µs | 150.6 µs | 1.02 |
+| 512³ | 51.2 µs | 60.7 µs | 0.84 | 199.9 µs | 193.1 µs | 1.04 |
 
-Both columns are true and they disagree, which is the whole point of this unit.
-A caller waits for the wall: at these sizes ours is ahead at every one of them,
-1.45x at 64³ down to 1.10x at 512³, because MPS's own submission costs about
-50 µs more per call than ours (146 µs of wall against 4.8 µs of GPU for MPS at
-64³, 93 µs against 10.6 µs for ours). On the GPU's own clock we are still
-behind by 0.45x to 0.84x, which is the kernel and the shape of the problem:
-64³ fills one threadgroup of a 64x64 tile, so one GPU core does all of it while
-MPS spreads smaller tiles over several. Making the wall win a GPU win needs a
-tile chosen for the number of threadgroups a small product can fill, which this
-unit did not do.
+A caller waits for the wall: ours is ahead at all four sizes, and on the GPU's
+own clock it is ahead at the two sizes the direct kernel takes and behind at the
+two the staged tile takes. MPS is still under 6 µs of GPU time at 64³ because
+almost all of that is the command buffer, which neither side can skip.
+
+The same comparison before the direct kernel, from the run above: ours 10.6 µs
+of GPU time at 64³ and 13.1 at 128³, against 5.17 and 7.38 now. What changed is
+only the shape: a 64 by 64 product is one tile of C, so the staged tile put it
+on one of the GPU's twenty cores.
 
 ## What did not work
 

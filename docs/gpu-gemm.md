@@ -176,6 +176,48 @@ microseconds with the array kernel, ours against MPS in the same loop:
 64x64x8 2x2; otherwise 64x64x16 with 2x2. All use pad 4, swizzle 1 and two
 stages.
 
+## A small product: a block of C a simdgroup
+
+A staged tile is chosen for the blocks of C it can spread over the grid, and a
+64 by 64 product is one block: the whole product then runs on one of the GPU's
+twenty cores. So a product whose every side is at most
+`BM_GEMM_SMALL_SIDE` (128) and a whole number of 8 by 8 matrices runs a direct
+kernel instead (`bm_gemm_small_applies`): no staged blocks, no barrier, one 8 by
+8 block of C per simdgroup, `BM_GEMM_SMALL_SIMDGROUPS` (4) simdgroups a
+threadgroup, and each block's rows of A and columns of B loaded straight from
+device memory. At 64 cubed that is 64 simdgroups over 16 threadgroups; at 128
+cubed, 256 over 64.
+
+It costs more traffic, because every block of C reads its own rows of A and
+columns of B where a staged tile reads a block row or column of them once, and
+that is why the side is bounded: a 256 cubed product would move 16 MB that way
+against about 2 MB staged. Float16 keeps the staged tile, whose kernels are
+built per element type.
+
+Times are GPU time, in microseconds, from one round-robin run: every variant
+runs one call in each turn, so a clock that drifts moves all of them together.
+64 cubed, 31 samples each, one process:
+
+| kernel | groups | 64³ | 128³ |
+|---|---|---|---|
+| MPSMatrixMultiplication | — | 19.33 | 12.67 |
+| direct, 1 simdgroup a threadgroup | 64 | 17.71 | 12.21 |
+| direct, 2 | 32 | 17.50 | 12.00 |
+| direct, 4 (the one chosen) | 16 | 17.25 | 11.92 |
+| direct, 8 | 8 | 18.12 | 11.88 |
+| direct, 16 | 4 | 18.50 | 12.83 |
+
+Which threadgroup width is best barely matters, 17.25 to 18.50 µs at 64 cubed,
+five percent across the whole range; 4 is the choice for having no case at the
+widths either side of it far behind. A variant that computed two blocks of C a
+simdgroup, halving the loads of B, was 10% slower at both sizes and is not in
+the tree.
+
+In `bm apple`'s own terms, 100 samples a case and both sides in the top power
+state: 5.17 µs at 64 cubed against MPS's 5.38, and 7.38 against 7.46 at 128
+cubed, where the staged tile took 10.6 and 13.1. 256 cubed and 512 cubed keep
+the staged tile and stay at 0.66 and 0.84 of MPS.
+
 ## Against MPS and MPSGraph
 
 One `bm apple` run of five alternating rounds (ours, MPS, MPSGraph at Level0
