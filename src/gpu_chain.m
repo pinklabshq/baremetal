@@ -27,24 +27,6 @@ const char bm_chain_source[] =
     "    }\n"
     "}\n"
     "\n"
-    "kernel void chain_fused(device const float *x [[buffer(0)]],\n"
-    "                        device const float *y [[buffer(1)]],\n"
-    "                        device float *out [[buffer(2)]],\n"
-    "                        constant uint &n [[buffer(3)]],\n"
-    "                        constant uint &ops [[buffer(4)]],\n"
-    "                        constant float &a [[buffer(5)]],\n"
-    "                        uint i [[thread_position_in_grid]])\n"
-    "{\n"
-    "    if (i >= n) {\n"
-    "        return;\n"
-    "    }\n"
-    "    float c = x[i];\n"
-    "    for (uint o = 0; o < ops; o++) {\n"
-    "        c = chain_apply(c, y[i], o % 4, a);\n"
-    "    }\n"
-    "    out[i] = c;\n"
-    "}\n"
-    "\n"
     "kernel void chain_op(device const float *in [[buffer(0)]],\n"
     "                     device const float *y [[buffer(1)]],\n"
     "                     device float *out [[buffer(2)]],\n"
@@ -65,6 +47,52 @@ const char bm_chain_source[] =
 
 // The longest chain a caller may ask for.
 #define CHAIN_MAX_OPS 64
+
+// The fused kernel's source for a chain of ops ops: one statement per op, over
+// the running value and the element of y, both held in registers. The chain is
+// then a straight sequence the compiler schedules and keeps fused, rather than
+// a loop over a table read at run time, which cost three times as much at a
+// million values: sixteen dependent passes through a switch inside a loop the
+// compiler cannot unroll.
+static NSString *fused_source(unsigned ops)
+{
+    NSMutableString *source = [NSMutableString string];
+    [source
+        appendString:
+            @"#include <metal_stdlib>\n"
+             "using namespace metal;\n"
+             "\n"
+             "kernel void chain_fused(device const float *x [[buffer(0)]],\n"
+             "                        device const float *y [[buffer(1)]],\n"
+             "                        device float *out [[buffer(2)]],\n"
+             "                        constant uint &n [[buffer(3)]],\n"
+             "                        constant float &a [[buffer(4)]],\n"
+             "                        uint i [[thread_position_in_grid]])\n"
+             "{\n"
+             "    if (i >= n) {\n"
+             "        return;\n"
+             "    }\n"
+             "    float c = x[i];\n"
+             "    float t = y[i];\n"];
+    for (unsigned op = 0; op < ops; op++) {
+        switch (bm_chain_op_at(op)) {
+        case 0:
+            [source appendString:@"    c = c + t;\n"];
+            break;
+        case 1:
+            [source appendString:@"    c = c * t;\n"];
+            break;
+        case 2:
+            [source appendString:@"    c = fma(a, c, t);\n"];
+            break;
+        default:
+            [source appendString:@"    c = fmax(c, t);\n"];
+            break;
+        }
+    }
+    [source appendString:@"    out[i] = c;\n}\n"];
+    return source;
+}
 
 unsigned bm_chain_op_at(unsigned index)
 {
@@ -230,9 +258,9 @@ bm_status bm_chain_open(bm_submit *submit, unsigned ops, size_t n,
         chain->indices = (void *)CFBridgingRetain(indices);
         chain->scalar = (void *)CFBridgingRetain(scalar);
 
-        id<MTLComputePipelineState> fused =
-            bm_submit_pipeline(submit, bm_chain_source, "chain_fused", message,
-                               message_size);
+        id<MTLComputePipelineState> fused = bm_submit_pipeline(
+            submit, fused_source(ops).UTF8String, "chain_fused", message,
+            message_size);
         id<MTLComputePipelineState> one = bm_submit_pipeline(
             submit, bm_chain_source, "chain_op", message, message_size);
         if (fused == nil || one == nil) {
@@ -313,10 +341,9 @@ bm_status bm_chain_run(bm_chain *chain, bm_chain_mode mode,
           [encoder setBuffer:(__bridge id<MTLBuffer>)chain->width
                       offset:0
                      atIndex:3];
-          [encoder setBytes:&chain->ops length:sizeof chain->ops atIndex:4];
           [encoder setBuffer:(__bridge id<MTLBuffer>)chain->scalar
                       offset:0
-                     atIndex:5];
+                     atIndex:4];
           [encoder dispatchThreads:MTLSizeMake(chain->n, 1, 1)
               threadsPerThreadgroup:MTLSizeMake(chain->threads, 1, 1)];
           [encoder endEncoding];

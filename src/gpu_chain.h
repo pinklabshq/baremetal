@@ -33,7 +33,9 @@ typedef enum bm_chain_mode {
 // "fused" or "encoded"; null for anything else.
 const char *bm_chain_mode_name(bm_chain_mode mode);
 
-// The Metal source both chains compile, and the ops per element it applies.
+// The Metal source the chain of dispatches compiles, and the ops per element it
+// applies. The fused kernel's source is written for the chain's op count, one
+// statement per op, so it is not this string.
 extern const char bm_chain_source[];
 
 // The exact answer for a chain: x[i] through every op against y[i], in float32,

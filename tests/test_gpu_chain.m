@@ -165,8 +165,9 @@ static int check_arguments(void)
 int main(int argc, char **argv)
 {
     if (argc > 1 && strcmp(argv[1], "hw") == 0) {
-        int ok = check_chain(1, 1024) && check_chain(16, 1024) &&
-                 check_chain(16, 65536) && check_arguments();
+        int ok = check_chain(1, 1024) && check_chain(5, 1024) &&
+                 check_chain(16, 1024) && check_chain(16, 65536) &&
+                 check_chain(64, 1024) && check_arguments();
         return ok ? 0 : 1;
     }
     return check_reference() ? 0 : 1;
