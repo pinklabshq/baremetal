@@ -39,7 +39,6 @@ bm_status bm_gemm_tile_check(const bm_gemm_tile *tile, uint32_t element_bytes)
 bm_gemm_tile bm_gemm_choose(uint64_t m, uint64_t n, uint64_t k,
                             uint32_t element_bytes)
 {
-    (void)k;
     if (m <= 8) {
         return (bm_gemm_tile){8, 32, 32, 1, 4, 4, 1, 2};
     }
@@ -47,10 +46,10 @@ bm_gemm_tile bm_gemm_choose(uint64_t m, uint64_t n, uint64_t k,
         return element_bytes == 2 ? (bm_gemm_tile){8, 8, 64, 1, 1, 4, 1, 2}
                                   : (bm_gemm_tile){16, 8, 64, 2, 1, 4, 1, 2};
     }
-    // Eight 8 by 8 float32 sums per simdgroup: sixteen, a 32 by 32 part,
-    // ran ten times slower in float32 (docs/gpu-gemm.md).
-    return element_bytes == 2 ? (bm_gemm_tile){64, 64, 16, 2, 2, 4, 1, 2}
-                              : (bm_gemm_tile){64, 64, 16, 4, 2, 4, 1, 2};
+    if (k <= 32 && element_bytes == 2) {
+        return (bm_gemm_tile){64, 64, 8, 2, 2, 4, 1, 2};
+    }
+    return (bm_gemm_tile){64, 64, 16, 2, 2, 4, 1, 2};
 }
 
 static uint32_t blocks(uint64_t size, uint32_t block)

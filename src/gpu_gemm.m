@@ -1,0 +1,324 @@
+// SPDX-License-Identifier: Apache-2.0
+#import <Foundation/Foundation.h>
+#import <Metal/Metal.h>
+
+#include <stdio.h>
+
+#include "gpu_gemm.h"
+
+// The kernel, built with preprocessor macros naming the element types and
+// every field of the tile.
+static const char gemm_source[] =
+    "#include <metal_stdlib>\n"
+    "using namespace metal;\n"
+    "\n"
+    "#define WM (GEMM_BM / GEMM_SGM)\n"
+    "#define WN (GEMM_BN / GEMM_SGN)\n"
+    "#define TM (WM / 8)\n"
+    "#define TN (WN / 8)\n"
+    "#define THREADS (GEMM_SGM * GEMM_SGN * 32)\n"
+    "#define LDA (GEMM_BK + GEMM_PAD)\n"
+    "#define LDB (GEMM_BN + GEMM_PAD)\n"
+    "#define A_TOTAL (GEMM_BM * GEMM_BK / 4)\n"
+    "#define B_TOTAL (GEMM_BK * GEMM_BN / 4)\n"
+    "#define A_VECS ((A_TOTAL + THREADS - 1) / THREADS)\n"
+    "#define B_VECS ((B_TOTAL + THREADS - 1) / THREADS)\n"
+    "#define A_OWNS(idx) (A_TOTAL % THREADS == 0 || (idx) < A_TOTAL)\n"
+    "#define B_OWNS(idx) (B_TOTAL % THREADS == 0 || (idx) < B_TOTAL)\n"
+    "#define STAGE_ELEMS (GEMM_BM * LDA + GEMM_BK * LDB)\n"
+    "#define STAGED_ELEMS (STAGE_ELEMS * GEMM_STAGES)\n"
+    "#define OUT_FLOATS (GEMM_SGM * GEMM_SGN * 64)\n"
+    "\n"
+    "typedef GEMM_T T;\n"
+    "typedef vec<T, 4> T4;\n"
+    "\n"
+    "struct gemm_shape {\n"
+    "    uint m;\n"
+    "    uint n;\n"
+    "    uint k;\n"
+    "    uint tiles_m;\n"
+    "    uint tiles_n;\n"
+    "};\n"
+    "\n"
+    "static inline T4 load4(device const T *p, uint row, uint rows, uint col,\n"
+    "                       uint cols, uint ld, bool full)\n"
+    "{\n"
+    "    if (full) {\n"
+    "        return T4(*(device const GEMM_P4 *)(p + row * ld + col));\n"
+    "    }\n"
+    "    T4 v = T4(0);\n"
+    "    if (row < rows) {\n"
+    "        device const T *r = p + row * ld;\n"
+    "        for (uint e = 0; e < 4; e++) {\n"
+    "            if (col + e < cols) {\n"
+    "                v[e] = r[col + e];\n"
+    "            }\n"
+    "        }\n"
+    "    }\n"
+    "    return v;\n"
+    "}\n"
+    "\n"
+    "static inline void load_blocks(device const T *a, device const T *b,\n"
+    "                               constant gemm_shape &s, uint row0, uint col0,\n"
+    "                               uint k0, bool inside_m, bool inside_n,\n"
+    "                               ushort tid, thread T4 *ra, thread T4 *rb)\n"
+    "{\n"
+    "    bool full_k = k0 + GEMM_BK <= s.k;\n"
+    "    for (uint v = 0; v < A_VECS; v++) {\n"
+    "        uint idx = tid + v * THREADS;\n"
+    "        uint r = idx / (GEMM_BK / 4);\n"
+    "        uint q = (idx % (GEMM_BK / 4)) * 4;\n"
+    "        if (A_OWNS(idx)) {\n"
+    "            ra[v] = load4(a, row0 + r, s.m, k0 + q, s.k, s.k,\n"
+    "                          inside_m && full_k);\n"
+    "        }\n"
+    "    }\n"
+    "    for (uint v = 0; v < B_VECS; v++) {\n"
+    "        uint idx = tid + v * THREADS;\n"
+    "        uint r = idx / (GEMM_BN / 4);\n"
+    "        uint q = (idx % (GEMM_BN / 4)) * 4;\n"
+    "        if (B_OWNS(idx)) {\n"
+    "            rb[v] = load4(b, k0 + r, s.k, col0 + q, s.n, s.n,\n"
+    "                          inside_n && full_k);\n"
+    "        }\n"
+    "    }\n"
+    "}\n"
+    "\n"
+    "static inline void store_blocks(threadgroup T *stage, ushort tid,\n"
+    "                                thread T4 *ra, thread T4 *rb)\n"
+    "{\n"
+    "    threadgroup T *as = stage;\n"
+    "    threadgroup T *bs = stage + GEMM_BM * LDA;\n"
+    "    for (uint v = 0; v < A_VECS; v++) {\n"
+    "        uint idx = tid + v * THREADS;\n"
+    "        uint r = idx / (GEMM_BK / 4);\n"
+    "        uint q = (idx % (GEMM_BK / 4)) * 4;\n"
+    "        if (A_OWNS(idx)) {\n"
+    "            *(threadgroup T4 *)(as + r * LDA + q) = ra[v];\n"
+    "        }\n"
+    "    }\n"
+    "    for (uint v = 0; v < B_VECS; v++) {\n"
+    "        uint idx = tid + v * THREADS;\n"
+    "        uint r = idx / (GEMM_BN / 4);\n"
+    "        uint q = (idx % (GEMM_BN / 4)) * 4;\n"
+    "        if (B_OWNS(idx)) {\n"
+    "            *(threadgroup T4 *)(bs + r * LDB + q) = rb[v];\n"
+    "        }\n"
+    "    }\n"
+    "}\n"
+    "\n"
+    "static inline void store_sum(simdgroup_matrix<float, 8, 8> sum,\n"
+    "                             device GEMM_OUT *c, constant gemm_shape &s,\n"
+    "                             uint r0, uint c0, threadgroup float *mine,\n"
+    "                             ushort slot)\n"
+    "{\n"
+    "    if (GEMM_DIRECT && r0 + 8 <= s.m && c0 + 8 <= s.n) {\n"
+    "        simdgroup_store(sum, (device float *)c + r0 * s.n + c0, s.n);\n"
+    "        return;\n"
+    "    }\n"
+    "    if (r0 >= s.m || c0 >= s.n) {\n"
+    "        return;\n"
+    "    }\n"
+    "    simdgroup_store(sum, mine, 8);\n"
+    "    simdgroup_barrier(mem_flags::mem_threadgroup);\n"
+    "    for (uint e = slot; e < 64; e += 32) {\n"
+    "        uint r = r0 + e / 8;\n"
+    "        uint col = c0 + e % 8;\n"
+    "        if (r < s.m && col < s.n) {\n"
+    "            c[r * s.n + col] = GEMM_OUT(mine[e]);\n"
+    "        }\n"
+    "    }\n"
+    "    simdgroup_barrier(mem_flags::mem_threadgroup);\n"
+    "}\n"
+    "\n"
+    "kernel void gemm(device const T *a [[buffer(0)]],\n"
+    "                 device const T *b [[buffer(1)]],\n"
+    "                 device GEMM_OUT *c [[buffer(2)]],\n"
+    "                 constant gemm_shape &s [[buffer(3)]],\n"
+    "                 uint group [[threadgroup_position_in_grid]],\n"
+    "                 ushort tid [[thread_index_in_threadgroup]],\n"
+    "                 ushort sg [[simdgroup_index_in_threadgroup]])\n"
+    "{\n"
+    "    threadgroup float smem[STAGED_ELEMS * sizeof(T) / 4 > OUT_FLOATS\n"
+    "                               ? STAGED_ELEMS * sizeof(T) / 4\n"
+    "                               : OUT_FLOATS];\n"
+    "    threadgroup T *stage = (threadgroup T *)smem;\n"
+    "\n"
+    "    uint span = GEMM_SWIZZLE * s.tiles_n;\n"
+    "    uint band = group / span;\n"
+    "    uint first = band * GEMM_SWIZZLE;\n"
+    "    uint rows = min((uint)GEMM_SWIZZLE, s.tiles_m - first);\n"
+    "    uint within = group - band * span;\n"
+    "    uint row0 = (first + within % rows) * GEMM_BM;\n"
+    "    uint col0 = (within / rows) * GEMM_BN;\n"
+    "\n"
+    "    bool inside_m = row0 + GEMM_BM <= s.m;\n"
+    "    bool inside_n = col0 + GEMM_BN <= s.n;\n"
+    "    uint sg_row = sg / GEMM_SGN;\n"
+    "    uint sg_col = sg % GEMM_SGN;\n"
+    "\n"
+    "    GEMM_DECLARE_SUMS\n"
+    "\n"
+    "    T4 ra[A_VECS];\n"
+    "    T4 rb[B_VECS];\n"
+    "    load_blocks(a, b, s, row0, col0, 0, inside_m, inside_n, tid, ra, rb);\n"
+    "    store_blocks(stage, tid, ra, rb);\n"
+    "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+    "    uint current = 0;\n"
+    "    for (uint k0 = 0; k0 < s.k; k0 += GEMM_BK) {\n"
+    "        bool more = k0 + GEMM_BK < s.k;\n"
+    "        if (more) {\n"
+    "            load_blocks(a, b, s, row0, col0, k0 + GEMM_BK, inside_m, inside_n,\n"
+    "                        tid, ra, rb);\n"
+    "        }\n"
+    "        threadgroup const T *staged = stage + current * STAGE_ELEMS;\n"
+    "        threadgroup const T *as = staged + sg_row * WM * LDA;\n"
+    "        threadgroup const T *bs = staged + GEMM_BM * LDA + sg_col * WN;\n"
+    "        for (uint kk = 0; kk < GEMM_BK; kk += 8) {\n"
+    "            GEMM_MULTIPLY_SUMS\n"
+    "        }\n"
+    "        if (more) {\n"
+    "#if GEMM_STAGES == 2\n"
+    "            current ^= 1;\n"
+    "#else\n"
+    "            threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+    "#endif\n"
+    "            store_blocks(stage + current * STAGE_ELEMS, tid, ra, rb);\n"
+    "        }\n"
+    "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+    "    }\n"
+    "\n"
+    "    uint out_row = row0 + sg_row * WM;\n"
+    "    uint out_col = col0 + sg_col * WN;\n"
+    "    threadgroup float *mine = smem + sg * 64;\n"
+    "    ushort slot = tid % 32;\n"
+    "    GEMM_STORE_SUMS\n"
+    "}\n";
+
+// The shape the kernel reads from buffer 3.
+typedef struct gemm_shape {
+    uint32_t m;
+    uint32_t n;
+    uint32_t k;
+    uint32_t tiles_m;
+    uint32_t tiles_n;
+} gemm_shape;
+
+// The kernel's source for tile: gemm_source after the statements that
+// declare, multiply and store one simdgroup's 8 by 8 sums, with one named
+// variable per sum. The same sums kept in an array ran ten times slower once
+// a simdgroup held 16 of them in float32. They are #define lines rather than
+// preprocessor options, which cannot hold spaces.
+static NSString *tile_source(const bm_gemm_tile *tile)
+{
+    uint32_t rows = tile->bm / tile->sg_m / 8;
+    uint32_t cols = tile->bn / tile->sg_n / 8;
+    NSMutableString *declare = [NSMutableString string];
+    NSMutableString *multiply = [NSMutableString string];
+    NSMutableString *store = [NSMutableString string];
+    for (uint32_t i = 0; i < rows; i++) {
+        [multiply appendFormat:@"simdgroup_matrix<T, 8, 8> a%u; "
+                               @"simdgroup_load(a%u, as + %u * LDA + kk, LDA); ",
+                               i, i, 8 * i];
+        for (uint32_t j = 0; j < cols; j++) {
+            [declare appendFormat:@"simdgroup_matrix<float, 8, 8> sum%u_%u = "
+                                  @"simdgroup_matrix<float, 8, 8>(0.0f); ",
+                                  i, j];
+            [store appendFormat:@"store_sum(sum%u_%u, c, s, out_row + %u, "
+                                @"out_col + %u, mine, slot); ",
+                                i, j, 8 * i, 8 * j];
+        }
+    }
+    for (uint32_t j = 0; j < cols; j++) {
+        [multiply appendFormat:@"{ simdgroup_matrix<T, 8, 8> b; "
+                               @"simdgroup_load(b, bs + kk * LDB + %u, LDB); ",
+                               8 * j];
+        for (uint32_t i = 0; i < rows; i++) {
+            [multiply appendFormat:@"simdgroup_multiply_accumulate(sum%u_%u, "
+                                   @"a%u, b, sum%u_%u); ",
+                                   i, j, i, i, j];
+        }
+        [multiply appendString:@"} "];
+    }
+    return [NSString stringWithFormat:@"#define GEMM_DECLARE_SUMS %@\n"
+                                      @"#define GEMM_MULTIPLY_SUMS %@\n"
+                                      @"#define GEMM_STORE_SUMS %@\n%s",
+                                      declare, multiply, store, gemm_source];
+}
+
+id<MTLComputePipelineState> bm_gemm_pipeline(id<MTLDevice> device,
+                                             const bm_gemm_tile *tile,
+                                             uint32_t element_bytes,
+                                             char *message,
+                                             size_t message_size)
+{
+    if (device == nil || bm_gemm_tile_check(tile, element_bytes) != BM_OK) {
+        snprintf(message, message_size, "the GEMM tile is not one the kernel "
+                                        "can be built for");
+        return nil;
+    }
+    int half = element_bytes == 2;
+    MTLCompileOptions *options = [MTLCompileOptions new];
+    options.mathMode = MTLMathModeSafe;
+    options.preprocessorMacros = @{
+        @"GEMM_T" : half ? @"half" : @"float",
+        @"GEMM_OUT" : half ? @"half" : @"float",
+        @"GEMM_P4" : half ? @"packed_half4" : @"packed_float4",
+        @"GEMM_DIRECT" : half ? @0 : @1,
+        @"GEMM_BM" : @(tile->bm),
+        @"GEMM_BN" : @(tile->bn),
+        @"GEMM_BK" : @(tile->bk),
+        @"GEMM_SGM" : @(tile->sg_m),
+        @"GEMM_SGN" : @(tile->sg_n),
+        @"GEMM_PAD" : @(tile->pad),
+        @"GEMM_SWIZZLE" : @(tile->swizzle),
+        @"GEMM_STAGES" : @(tile->stages),
+    };
+    NSError *error = nil;
+    id<MTLLibrary> library =
+        [device newLibraryWithSource:tile_source(tile)
+                             options:options
+                               error:&error];
+    id<MTLFunction> function = [library newFunctionWithName:@"gemm"];
+    id<MTLComputePipelineState> pipeline =
+        function == nil ? nil
+                        : [device newComputePipelineStateWithFunction:function
+                                                                error:&error];
+    if (pipeline == nil) {
+        snprintf(message, message_size, "Metal refused the GEMM kernel: %s",
+                 error != nil ? error.localizedDescription.UTF8String
+                              : "no reason given");
+        return nil;
+    }
+    if (pipeline.maxTotalThreadsPerThreadgroup <
+        bm_gemm_tile_threads(tile)) {
+        snprintf(message, message_size,
+                 "the GEMM kernel runs at most %lu threads per threadgroup, "
+                 "not the tile's %u",
+                 (unsigned long)pipeline.maxTotalThreadsPerThreadgroup,
+                 bm_gemm_tile_threads(tile));
+        return nil;
+    }
+    return pipeline;
+}
+
+void bm_gemm_encode(id<MTLComputeCommandEncoder> encoder,
+                    id<MTLComputePipelineState> pipeline,
+                    const bm_gemm_plan *plan, id<MTLBuffer> a, id<MTLBuffer> b,
+                    id<MTLBuffer> c)
+{
+    gemm_shape shape = {
+        .m = plan->m,
+        .n = plan->n,
+        .k = plan->k,
+        .tiles_m = plan->tiles_m,
+        .tiles_n = plan->tiles_n,
+    };
+    [encoder setComputePipelineState:pipeline];
+    [encoder setBuffer:a offset:0 atIndex:0];
+    [encoder setBuffer:b offset:0 atIndex:1];
+    [encoder setBuffer:c offset:0 atIndex:2];
+    [encoder setBytes:&shape length:sizeof shape atIndex:3];
+    [encoder dispatchThreadgroups:MTLSizeMake(plan->groups, 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(plan->threads, 1, 1)];
+}
