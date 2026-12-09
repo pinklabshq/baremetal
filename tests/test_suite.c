@@ -412,6 +412,47 @@ static int test_hw(void)
     return failures == 0 ? 0 : 1;
 }
 
+// docs/results.md is the table tools/results_table.py prints for the committed
+// results file, followed by a section written by hand. Fails when the script
+// or the results file changed and the document was not regenerated.
+static int test_table(void)
+{
+    char *argv[] = {BM_PYTHON, BM_SOURCE_DIR "/tools/results_table.py",
+                    BM_RESULTS_FILE, NULL};
+    char *table = NULL;
+    CHECK(run_capture(argv, &table) == 0);
+
+    FILE *f = fopen(BM_SOURCE_DIR "/docs/results.md", "rb");
+    CHECK(f != NULL);
+    if (f == NULL) {
+        free(table);
+        return 1;
+    }
+    char *doc = NULL;
+    size_t size = 0;
+    FILE *memory = open_memstream(&doc, &size);
+    char buffer[65536];
+    size_t n;
+    while ((n = fread(buffer, 1, sizeof buffer, f)) > 0) {
+        fwrite(buffer, 1, n, memory);
+    }
+    fclose(memory);
+    fclose(f);
+
+    size_t length = strlen(table);
+    CHECK(length > 0);
+    CHECK(size >= length && memcmp(doc, table, length) == 0);
+    CHECK(strncmp(doc + (size >= length ? length : 0), "\n## ", 4) == 0);
+    if (failures != 0) {
+        fprintf(stderr, "docs/results.md does not start with the output of "
+                        "tools/results_table.py %s: rerun it\n",
+                BM_RESULTS_FILE);
+    }
+    free(doc);
+    free(table);
+    return failures == 0 ? 0 : 1;
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 1 && strcmp(argv[1], "fixtures") == 0) {
@@ -419,6 +460,9 @@ int main(int argc, char **argv)
     }
     if (argc > 1 && strcmp(argv[1], "hw") == 0) {
         return test_hw();
+    }
+    if (argc > 1 && strcmp(argv[1], "table") == 0) {
+        return test_table();
     }
     test_registry();
     test_result_checks();

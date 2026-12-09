@@ -252,18 +252,23 @@ set_tests_properties(vs_hw PROPERTIES LABELS hw)
 # one broken copy per check, and suite_hw runs one short benchmark through
 # bm run and validates what it wrote, so both need Python with jsonschema
 # (tools/requirements.txt) and skip without it.
+# results_table_stable checks that docs/results.md starts with the table the
+# script prints for the committed results file.
 find_program(BM_PYTHON3 python3 REQUIRED)
 bm_add_test(test_suite SOURCES test_suite.c)
 target_include_directories(test_suite PRIVATE ${CMAKE_SOURCE_DIR}/src)
 target_compile_definitions(test_suite PRIVATE
   BM_BINARY="$<TARGET_FILE:bm>"
   BM_PYTHON="${BM_PYTHON3}"
-  BM_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+  BM_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
+  BM_RESULTS_FILE="results/m4pro/Mac16,7.json")
 add_dependencies(test_suite bm)
 add_test(NAME validate_fixtures COMMAND test_suite fixtures)
 set_tests_properties(validate_fixtures PROPERTIES SKIP_RETURN_CODE 77)
 add_test(NAME suite_hw COMMAND test_suite hw)
 set_tests_properties(suite_hw PROPERTIES LABELS hw SKIP_RETURN_CODE 77)
+add_test(NAME results_table_stable COMMAND test_suite table
+         WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
 
 # Built with -mcpu=apple-m4, the flag the streaming sources use: it allows SME2
 # only inside streaming functions, so if it let SVE into normal code anywhere
