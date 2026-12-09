@@ -186,14 +186,63 @@ static int run_unit(void)
     return failures == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
 }
 
-// Runs both kernels at three small and two odd shapes and expects every
-// result to pass the summation bound and the exact-input check.
+// The shapes gemm_hw multiplies, in both precisions. 1000 cubed spreads the
+// blocks over a grid far larger than a threadgroup's own block: a missing
+// barrier between simdgroups survives every smaller grid and fails here.
+// 5x300x77 takes the tile chosen for m at most 8, which no other shape does.
+static const uint64_t hw_shapes[][3] = {
+    {64, 64, 64},   {128, 128, 128}, {256, 256, 256}, {1000, 1000, 1000},
+    {33, 65, 17},   {100, 7, 129},   {5, 300, 77},
+};
+
+#define HW_SHAPE_COUNT (sizeof hw_shapes / sizeof hw_shapes[0])
+
+// The largest m * n * k the exact-input check recomputes on the CPU, and the
+// largest k whose integer sums it holds in float16 (apple_ours.h).
+#define HW_EXACT_LIMIT (1ull << 26)
+
+// Reads the number that follows field in line, which must start with a space.
+static int field_double(const char *line, const char *field, double *out)
+{
+    char key[32];
+    snprintf(key, sizeof key, " %s", field);
+    const char *at = strstr(line, key);
+    return at != NULL && sscanf(at + strlen(key), "%lf", out) == 1;
+}
+
+// Reads the m, n and k of the size field of a result line.
+static int field_shape(const char *line, uint64_t *m, uint64_t *n, uint64_t *k)
+{
+    const char *at = strstr(line, " size=");
+    unsigned long long a = 0;
+    unsigned long long b = 0;
+    unsigned long long c = 0;
+    if (at == NULL || sscanf(at + 6, "%llux%llux%llu", &a, &b, &c) != 3) {
+        return 0;
+    }
+    *m = a;
+    *n = b;
+    *k = c;
+    return 1;
+}
+
+// Runs both kernels at every shape gemm_hw covers and expects each result to
+// pass the summation bound, to carry the exact-input verdict when the shape
+// fits that check, and to be timed from GPU timestamps rather than the wall
+// clock, which would put a launch in every sample.
 static int run_hardware(void)
 {
-    const char *command =
-        BM_BINARY " apple gemm.ours.f32 gemm.ours.f16 --reps 3"
-                  " --size 64x64x64 --size 128x128x128 --size 256x256x256"
-                  " --size 33x65x17 --size 100x7x129";
+    char command[1024];
+    int used = snprintf(command, sizeof command,
+                        BM_BINARY " apple gemm.ours.f32 gemm.ours.f16"
+                                  " --reps 3");
+    for (size_t s = 0; s < HW_SHAPE_COUNT && used > 0; s++) {
+        used += snprintf(command + used, sizeof command - (size_t)used,
+                         " --size %llux%llux%llu",
+                         (unsigned long long)hw_shapes[s][0],
+                         (unsigned long long)hw_shapes[s][1],
+                         (unsigned long long)hw_shapes[s][2]);
+    }
     FILE *pipe = popen(command, "r");
     CHECK(pipe != NULL);
     if (pipe == NULL) {
@@ -207,13 +256,25 @@ static int run_hardware(void)
             continue;
         }
         results++;
+        int half = strncmp(line + 16, "f16", 3) == 0;
+        uint64_t m = 0;
+        uint64_t n = 0;
+        uint64_t k = 0;
+        CHECK(field_shape(line, &m, &n, &k));
         CHECK(strstr(line, " check=pass ") != NULL);
         CHECK(strstr(line, "bound=acc_f32") != NULL);
-        CHECK(strstr(line, " exact_mismatches=0]") != NULL);
+        int exact = m * n * k <= HW_EXACT_LIMIT && (!half || k <= 2048);
+        CHECK(exact ? strstr(line, " exact_mismatches=0]") != NULL
+                    : strstr(line, " exact=skipped]") != NULL);
+        double median = 0.0;
+        double gpu_median = 0.0;
+        CHECK(field_double(line, "median_ns=", &median));
+        CHECK(field_double(line, "gpu_median_ns=", &gpu_median));
+        CHECK(median == gpu_median);
     }
     int status = pclose(pipe);
     CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
-    CHECK(results == 10);
+    CHECK(results == 2 * (int)HW_SHAPE_COUNT);
     return failures == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
 }
 
