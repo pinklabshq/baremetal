@@ -628,48 +628,66 @@ for 200 ms at the first size before the sweep (`--warmup-ms`), then each size
 takes one untimed sample and 10 timed ones (`--samples`). The default sweep
 takes about 90 s.
 
-Each size is one result, named `gpu.chase.<pattern>.<bytes>`, whose samples
-are the long walk's GPU times and whose `details` hold both walks' times and
-the shortest of each in ticks. Its parameters include `steps`, `latency_ns`,
-`fixed_ns`, `end_index` and `expected_end_index`, `errors`,
-`min_region_ticks` (the shortest walk of either length over the 41.667 ns
-tick), `drift` as `bm gpu dispatch` defines it, and `level`. The levels follow
-the rule `bm cpu cache` uses. A level opens at the first size whose successor
-is within 1.2 times its latency, and its plateau is the median latency of the
-sizes since. The first size whose latency exceeds 1.5 times that plateau is a
-step: the level ends at the size before it, its `step_bytes`, and the sizes
-from the step until the next such settled size are a transition, `level`
-`transition`, that belongs to no level. The first level is `l1`, the last
-`dram`, and those between `l2`, `slc`, then `level4` and on. The command prints
-a line per size with the GPU's mean power and its busiest P-state over that
-size's samples, then the levels, `none` for a name the sweep did not find,
-where `steps` lists each level's `step_bytes` and `fixed_ns` is the smallest
+Each size is one result, named `gpu.chase.<pattern>.<bytes>`, whose samples are
+the long walk's GPU times and whose `details` hold both walks' times and the
+shortest of each in ticks. Its parameters include `steps`, `latency_ns`,
+`fixed_ns`, `end_index` and `expected_end_index`, `errors`, `min_region_ticks`
+(the shortest walk of either length over the 41.667 ns tick), `drift` as
+`bm gpu dispatch` defines it, and `level`. The levels follow the rule
+`bm cpu cache` uses, from the same function, `bm_cache_level_detect`. A level
+opens at a size when each of the next three is within 1.2 times its latency, up
+or down. A step is a size that, with the two after it, exceeds 1.5 times the
+median of the level's sizes so far: the level ends at the size before it, its
+`step_bytes`, and the sizes from the step until the next level opens are a
+transition, `level` `transition`, that belongs to no level. A level's plateau
+is the median of its sizes within 1.2 times of the median of all of them. Where
+`bm cpu cache` reads each size's core clock, the GPU sweep takes the GPU's mean
+clock over the size's samples, the `gpu_mhz_mean` of its `clocks` object, and a
+step must hold in those cycles as well (`clocked`, `clock_refused`). That mean
+counts the time the GPU was off as 0 MHz, so it sits below the clock the walks
+ran at, and a size without it is judged in nanoseconds alone. The first level
+is `l1`, then `l2`, `slc`, and `level4` on. When the curve ends inside its last
+level (`tail=level`), that level is `dram` if the sweep reached 1 GiB and
+`last` if `--max-size` cut it short; a curve that ends climbing
+(`tail=climbing`) has neither. A sweep of fewer than four sizes opens no level,
+so `--min-size 1GiB --max-size 1GiB` reports its one size as `transition` and
+`levels=0`. The command prints a line per size with the GPU's mean power and
+its busiest P-state over that size's samples, then the levels, `none` for a
+name the sweep did not find, where `steps` lists each level's `step_bytes`,
+`open` the largest ratio each level opened with, and `fixed_ns` is the smallest
 size's intercept, the closest to the cost of the dispatch alone:
 
 ```sh
 $ ./build/bm gpu cache --json-out /tmp/cache.json
-gpu.chase.random.1024 size=1KiB latency_ns=42.78 fixed_ns=3678.7 level=l1 drift=false end_index=192 expected_end_index=192 errors=0 min_region_ticks=67357.0 gpu_w=1.480 gpu_state=P15:86%
+gpu.chase.random.1024 size=1KiB latency_ns=42.78 fixed_ns=3067.7 level=l1 drift=false end_index=128 expected_end_index=128 errors=0 min_region_ticks=67348.0 gpu_w=1.604 gpu_state=P15:86%
 ...
-gpu.chase.random.262144 size=256KiB latency_ns=69.37 fixed_ns=444974.2 level=l2 drift=false end_index=30592 expected_end_index=30592 errors=0 min_region_ticks=119317.0 gpu_w=1.485 gpu_state=P15:96%
+gpu.chase.random.262144 size=256KiB latency_ns=68.76 fixed_ns=488281.2 level=transition drift=false end_index=30592 expected_end_index=30592 errors=0 min_region_ticks=116810.0 gpu_w=1.916 gpu_state=P15:99%
 ...
-gpu.chase.random.1073741824 size=1GiB latency_ns=467.28 fixed_ns=351304.9 level=dram drift=false end_index=147273792 expected_end_index=147273792 errors=0 min_region_ticks=721357.0 gpu_w=1.275 gpu_state=P15:79%
-gpu.chase l1_ns=42.8 l2_ns=93.9 slc_ns=none dram_ns=333.7 steps=215KiB,6.73MiB levels=3 fixed_ns=3678.7
+gpu.chase.random.1073741824 size=1GiB latency_ns=453.44 fixed_ns=-13526.4 level=dram drift=false end_index=147273792 expected_end_index=147273792 errors=0 min_region_ticks=704187.0 gpu_w=1.529 gpu_state=P15:99%
+gpu.chase l1_ns=42.8 l2_ns=89.5 slc_ns=none dram_ns=326.7 last_ns=none steps=215KiB,6.73MiB levels=3 open=1.000,1.153,1.139 tail=level clocked=81/81 clock_refused=0 fixed_ns=3067.7
 ```
 
-On the M4 Pro the GPU ran its loads at P15, 1578 MHz, drawing 0.8 to 1.9 W,
-and the L1 plateau, 42.8 ns in each of five sweeps, is about 68 GPU cycles; the
-chase saw it hold up to 215 KiB. Past that the latency rises to a plateau of
-93.5 to 94.6 ns that holds to 6.73 MiB. 8 MiB, at 202 to 230 ns, is the
-transition out of it. Past it, a load costs 295 to 320 ns from 9.5 to 32 MiB
-and 331 to 474 ns from 64 MiB to 1 GiB, a rise too gradual for the 1.5 times
-rule, so each sweep reports three levels, a `dram` plateau of 333.7 to
-342.3 ns, and no `slc`. A sequential chain at 1 GiB measured 295 ns against
-447 ns for the random one, so a single thread's loads 128 bytes apart get
-little from a prefetcher. `fixed_ns` at 1 KiB was 3.2 to 3.7 us in five sweeps,
-taken from medians of 2.8 ms. With `--steps 131072,524288` the sizes from
-38 MiB up halve to 65,536 and 262,144 steps, and the medians of three such
-sweeps at 38 to 54 MiB agreed with the default's within 2%.
-`include/baremetal/gpu_cache.h` is the library side.
+On the M4 Pro the GPU ran its loads at P15, 1578 MHz, drawing 0.8 to 2.0 W, and
+the L1 plateau, 42.7 to 43.1 ns in each of 13 sweeps, is about 68 GPU cycles;
+the chase saw it hold up to 215 KiB. 256 KiB, at about 69 ns, is the climb out
+of it, and from 304 KiB the latency sits on an L2 plateau that holds to
+6.73 MiB: 92.7 to 97.6 ns in eleven sweeps and 87.7 and 89.5 ns in the two
+latest, which the previous form of the rule read as 87.7 and 89.3 ns, so that
+spread is the machine's. 8 MiB, at 193 to 267 ns, is the transition out of it.
+Past it a load costs 277 to 331 ns from 9.5 to 32 MiB and 315 to 510 ns from
+64 MiB to 1 GiB, a rise too gradual for the step rule, so the sweeps report
+three levels and no `slc`. The `dram` plateau, 325 to 341 ns, leaves out the
+sizes more than 1.2 times off the level's median, which are the climb from 256
+to 362 MiB up and, in one sweep, 9.5 MiB at 277 ns. One of the eleven split its
+L2 at 1.68 MiB: three sizes in a row, 2 to 2.83 MiB, read 151 to 268 ns, and
+three are what a step takes. The GPU's mean clock over a size, which counts its
+idle time, read as low as 275 MHz, and the cycles refused no step. A sequential
+chain at 1 GiB measured 295 ns against 447 ns for the random one, so a single
+thread's loads 128 bytes apart get little from a prefetcher. `fixed_ns` at
+1 KiB was 3.2 to 3.7 us in five sweeps, taken from medians of 2.8 ms. With
+`--steps 131072,524288` the sizes from 38 MiB up halve to 65,536 and 262,144
+steps, and the medians of three such sweeps at 38 to 54 MiB agreed with the
+default's within 2%. `include/baremetal/gpu_cache.h` is the library side.
 
 `bm apple` times Apple's own libraries on this machine: Metal Performance
 Shaders and MPSGraph on the GPU (elementwise adds, reductions, GEMV and GEMM in
@@ -895,7 +913,8 @@ exits `3` when sudo refuses to run powermetrics without a password or cannot be
 started. `bm info --help`, `bm archive --help`, `bm timer --help` and
 `bm clocks --help` describe the options each command takes, `bm gpu --help`
 lists the `gpu` subcommands `corpus`, `run-corpus`, `patch-test`,
-`dispatch` and `cache`, `bm mem --help` lists `bandwidth`, `bm cpu --help`
+`dispatch`, `coverage`, `stop-walk`, `isa-table`, `disasm`, `diff`, `confirm`,
+`asm`, `cache` and `saxpy`, `bm mem --help` lists `bandwidth`, `bm cpu --help`
 lists `cache`, and `bm gpu <subcommand> --help`, `bm mem <subcommand> --help`
 and `bm cpu <subcommand> --help` describe the options of each one. Nothing needs
 elevated privileges except `bm clocks --sudo-power`, which asks through
