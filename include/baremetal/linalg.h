@@ -71,13 +71,41 @@ uint32_t bm_linalg_parts(size_t bytes, uint32_t threads, size_t parallel_bytes);
 void bm_linalg_range(size_t n, uint32_t parts, uint32_t index, size_t align,
                      size_t *lo, size_t *hi);
 
+// The stream routines below dispatch on n. Each has a NEON loop over the
+// calling thread and the pool (bm_neon_*, described where they appear) and a
+// streaming-mode kernel (bm_sme_* in <baremetal/sme.h>); the public entry point
+// calls whichever is faster at that many elements, and takes the NEON loop
+// where the two are within noise. The window below is where the streaming
+// kernel won at every size in a sweep of 1,024 to 67,108,864 elements, raced
+// against Accelerate's fastest call for the same job with bm vs; docs/
+// sme-kernels.md has the sweep and the table. Below the first element count the
+// NEON loop is faster, and above the last one the pool wins. On a CPU without
+// FEAT_SME2 the NEON loop does the work at every size.
+
+// bm_vadd: the streaming kernel from here to BM_VADD_SME_LAST inclusive.
+#define BM_VADD_SME_FIRST 2048u
+#define BM_VADD_SME_LAST 131072u
+
+// bm_saxpy: the streaming kernel over the same kind of window.
+#define BM_SAXPY_SME_FIRST 1024u
+#define BM_SAXPY_SME_LAST 65536u
+
+// bm_sdot: the streaming kernel over the same kind of window. It has none of
+// the loop's fixed cost at a short call, and the pool is far ahead of both past
+// the last count.
+#define BM_SDOT_SME_FIRST 4096u
+#define BM_SDOT_SME_LAST 524288u
+
 // c[i] = a[i] + b[i] for i below n. Every element is the one rounding of the
 // sum, as the scalar addition gives. c may alias a or b exactly; no other
 // overlap is allowed.
 void bm_vadd(const float *a, const float *b, float *c, size_t n);
 
 // y[i] = a * x[i] + y[i] for i below n, fused: each element is fmaf(a, x[i],
-// y[i]), one rounding. x and y must not overlap.
+// y[i]), one rounding. x and y must not overlap. From BM_SAXPY_SME_FIRST to
+// BM_SAXPY_SME_LAST elements on a CPU with FEAT_SME2 the streaming kernel does
+// the work and carries its one exception: where y[i] is -0 and a * x[i] is -0,
+// an element in a whole block of 512 comes out +0 where fmaf gives -0.
 void bm_saxpy(size_t n, float a, const float *x, float *y);
 
 // The sum of x[i] * y[i] for i below n, accumulated in float32 with fused
@@ -86,8 +114,33 @@ void bm_saxpy(size_t n, float a, const float *x, float *y);
 // and configuration the result is the same on every call.
 float bm_sdot(const float *x, const float *y, size_t n);
 
+// The same three routines with no dispatch: the NEON loop and the pool alone,
+// the code bm_vadd, bm_saxpy and bm_sdot ran before the streaming kernels
+// landed. They keep the results and the contracts above, and the bm vs cases
+// named neon.* time them beside the dispatched and the streaming ones.
+void bm_neon_vadd(const float *a, const float *b, float *c, size_t n);
+void bm_neon_saxpy(size_t n, float a, const float *x, float *y);
+float bm_neon_sdot(const float *x, const float *y, size_t n);
+
 // The largest dimension bm_sgemm_skinny treats as skinny.
 #define BM_SGEMM_SKINNY_MAX 32
+
+// The shapes bm_sgemm_skinny hands to the streaming-mode product instead of
+// its own loops, from a sweep of 64x3x64 to 4096x3x4096 against Accelerate's
+// fastest call; docs/sme-kernels.md has it. The streaming kernel wins in two
+// shapes: m small, where its wide arrangement puts one A vector against four
+// of B, with at least BM_SGEMM_SME_WIDE_SIDE columns of B and of A so the call
+// carries at least a million products; and a k of
+// BM_SGEMM_SME_K_FIRST to BM_SGEMM_SME_K_LAST over a panel at least
+// BM_SGEMM_SME_K_ROWS by BM_SGEMM_SME_K_COLS; and a column count of
+// BM_SGEMM_SKINNY_MAX over BM_SGEMM_SME_K_ROWS rows and a k of at least
+// BM_SGEMM_SME_K_COLS. Every other shape takes the NEON loops.
+#define BM_SGEMM_SME_WIDE_ROWS 16u
+#define BM_SGEMM_SME_WIDE_SIDE 256u
+#define BM_SGEMM_SME_K_FIRST 8u
+#define BM_SGEMM_SME_K_LAST 32u
+#define BM_SGEMM_SME_K_ROWS 2048u
+#define BM_SGEMM_SME_K_COLS 512u
 
 // C = A * B for row-major float32 matrices, A m by k, B k by n and C m by n,
 // each densely packed (leading dimension k, n and n). Supports the shapes in
@@ -98,6 +151,8 @@ float bm_sdot(const float *x, const float *y, size_t n);
 //   n small: every entry of C a dot product of a row of A with a column of B,
 //            the threads split the rows of A;
 //   m small: B streamed once row by row, the threads split its columns.
+// The two shapes the streaming-mode product wins, listed above with its
+// constants, go to bm_sme_sgemm instead of these loops.
 // Each entry of C is a float32 sum of k products and stays inside the
 // worst-case bound for any summation order. C must not overlap A or B. An m or
 // n of 0 writes nothing, and a k of 0 sets C to zeros.
@@ -108,6 +163,12 @@ float bm_sdot(const float *x, const float *y, size_t n);
 // allocated. Every error leaves C untouched.
 bm_status bm_sgemm_skinny(size_t m, size_t n, size_t k, const float *a,
                           const float *b, float *c);
+
+// The same product with no dispatch: the NEON loops and the pool alone. It
+// keeps the result and the contract above, and bm vs case
+// neon.sgemm.skinny times it beside the dispatched and the streaming ones.
+bm_status bm_neon_sgemm_skinny(size_t m, size_t n, size_t k, const float *a,
+                               const float *b, float *c);
 
 #ifdef __cplusplus
 }

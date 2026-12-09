@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include <baremetal/linalg.h>
+#include <baremetal/sme.h>
 
 #include <arm_neon.h>
 #include <math.h>
@@ -272,8 +273,8 @@ static int product(size_t x, size_t y, size_t *out)
     return !__builtin_mul_overflow(x, y, out);
 }
 
-bm_status bm_sgemm_skinny(size_t m, size_t n, size_t k, const float *a,
-                          const float *b, float *c)
+bm_status bm_neon_sgemm_skinny(size_t m, size_t n, size_t k, const float *a,
+                               const float *b, float *c)
 {
     if (m == 0 || n == 0) {
         return BM_OK;
@@ -334,4 +335,34 @@ bm_status bm_sgemm_skinny(size_t m, size_t n, size_t k, const float *a,
     bm_pool_run(stream_part, &job, chunks, chunks);
     free(at);
     return BM_OK;
+}
+
+// The shapes the streaming-mode product wins, from a sweep of 64x3x64 to
+// 4096x3x4096 against Accelerate's fastest call. Comparisons only, so no
+// dimension can overflow on the way in.
+static int sme_product_wins(size_t m, size_t n, size_t k)
+{
+    if (m >= 1 && m <= BM_SGEMM_SME_WIDE_ROWS && n >= BM_SGEMM_SME_WIDE_SIDE &&
+        k >= BM_SGEMM_SME_WIDE_SIDE) {
+        return 1;
+    }
+    if (m >= BM_SGEMM_SME_K_ROWS && n >= BM_SGEMM_SME_K_COLS &&
+        k >= BM_SGEMM_SME_K_FIRST && k <= BM_SGEMM_SME_K_LAST) {
+        return 1;
+    }
+    // A full skinny column count over m rows and a long k: the transposed-copy
+    // path the loops take there does a dot product per entry, which the
+    // streaming kernel's wide arrangement beats several times over. A column
+    // count below the widest was not, at 16 columns.
+    return n == BM_SGEMM_SKINNY_MAX && m >= BM_SGEMM_SME_K_ROWS &&
+           k >= BM_SGEMM_SME_K_COLS;
+}
+
+bm_status bm_sgemm_skinny(size_t m, size_t n, size_t k, const float *a,
+                          const float *b, float *c)
+{
+    if (sme_product_wins(m, n, k) && bm_sme_present()) {
+        return bm_sme_sgemm(m, n, k, a, b, c, 0);
+    }
+    return bm_neon_sgemm_skinny(m, n, k, a, b, c);
 }

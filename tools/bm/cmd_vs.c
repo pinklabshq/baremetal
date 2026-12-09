@@ -51,15 +51,17 @@ static const vs_case cases[] = {
      "cblas_sgemm, vDSP_mmul, or for N, M or K of 1 cblas_sgemv or "
      "cblas_sger",
      "bm_sgemm_skinny", SKINNY_SIZES, "64x3x64", vs_cpu_prepare},
-    {"split.vadd", "bm_vadd 1 thread", "bm_vadd split", SPLIT_SIZES, "65536",
-     vs_cpu_prepare},
-    {"split.sdot", "bm_sdot 1 thread", "bm_sdot split", SPLIT_SIZES, "65536",
-     vs_cpu_prepare},
-    {"split.saxpy", "bm_saxpy 1 thread", "bm_saxpy split", SPLIT_SIZES,
+    // The NEON loops against the pool, which is the one case the dispatcher
+    // would otherwise hide: both of its sides stay on bm_neon_*.
+    {"split.vadd", "bm_neon_vadd 1 thread", "bm_neon_vadd split", SPLIT_SIZES,
      "65536", vs_cpu_prepare},
-    // The same jobs again on the streaming-mode kernels, at the same sizes, so
-    // a run of `vadd sme.vadd` has our NEON loop, our streaming one and
-    // Accelerate in one table.
+    {"split.sdot", "bm_neon_sdot 1 thread", "bm_neon_sdot split", SPLIT_SIZES,
+     "65536", vs_cpu_prepare},
+    {"split.saxpy", "bm_neon_saxpy 1 thread", "bm_neon_saxpy split", SPLIT_SIZES,
+     "65536", vs_cpu_prepare},
+    // The same jobs again on the streaming-mode kernels, at the same sizes. A
+    // run of `vadd neon.vadd sme.vadd` puts the dispatched routine, both of its
+    // engines and Accelerate in one table.
     {"sme.vadd", "vDSP_vadd or vDSP_vsma", "bm_sme_vadd", STREAM_SIZES, "1024",
      vs_cpu_prepare},
     {"sme.sdot", "cblas_sdot or vDSP_dotpr", "bm_sme_sdot", STREAM_SIZES,
@@ -70,6 +72,18 @@ static const vs_case cases[] = {
      "cblas_sgemm, vDSP_mmul, or for N, M or K of 1 cblas_sgemv or "
      "cblas_sger",
      "bm_sme_sgemm", SKINNY_SIZES, "64x3x64", vs_cpu_prepare},
+    // The same jobs on the NEON loops alone, with no dispatch, so a run of
+    // `vadd neon.vadd sme.vadd` has all three in one table.
+    {"neon.vadd", "vDSP_vadd or vDSP_vsma", "bm_neon_vadd", STREAM_SIZES,
+     "1024", vs_cpu_prepare},
+    {"neon.sdot", "cblas_sdot or vDSP_dotpr", "bm_neon_sdot", STREAM_SIZES,
+     "1024", vs_cpu_prepare},
+    {"neon.saxpy", "cblas_saxpy or catlas_saxpby", "bm_neon_saxpy", STREAM_SIZES,
+     "1024", vs_cpu_prepare},
+    {"neon.sgemm.skinny",
+     "cblas_sgemm, vDSP_mmul, or for N, M or K of 1 cblas_sgemv or "
+     "cblas_sger",
+     "bm_neon_sgemm_skinny", SKINNY_SIZES, "64x3x64", vs_cpu_prepare},
     // GPU cases. A sample is one call, timed from the clock before it to the
     // return of its wait, so the launch a caller pays for is in it.
     {"gpu.tiny", "MPSGraph add or MPSMatrixSum", "one own kernel", "1", "1",

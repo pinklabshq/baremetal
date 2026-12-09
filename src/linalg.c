@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include <baremetal/linalg.h>
+#include <baremetal/sme.h>
 
 #include <arm_neon.h>
 #include <math.h>
@@ -210,7 +211,7 @@ static void sdot_part(void *ctx, uint32_t index, uint32_t parts)
     job->partial[index].value = sdot_kernel(job->a + lo, job->b + lo, hi - lo);
 }
 
-void bm_vadd(const float *a, const float *b, float *c, size_t n)
+void bm_neon_vadd(const float *a, const float *b, float *c, size_t n)
 {
     uint32_t parts = parts_for(12 * n);
     if (parts == 1) {
@@ -221,7 +222,7 @@ void bm_vadd(const float *a, const float *b, float *c, size_t n)
     bm_pool_run(vadd_part, &job, parts, bm_linalg_chunks_for(12 * n, parts));
 }
 
-void bm_saxpy(size_t n, float a, const float *x, float *y)
+void bm_neon_saxpy(size_t n, float a, const float *x, float *y)
 {
     uint32_t parts = parts_for(12 * n);
     if (parts == 1) {
@@ -232,7 +233,7 @@ void bm_saxpy(size_t n, float a, const float *x, float *y)
     bm_pool_run(saxpy_part, &job, parts, bm_linalg_chunks_for(12 * n, parts));
 }
 
-float bm_sdot(const float *x, const float *y, size_t n)
+float bm_neon_sdot(const float *x, const float *y, size_t n)
 {
     uint32_t parts = parts_for(8 * n);
     if (parts == 1) {
@@ -246,6 +247,39 @@ float bm_sdot(const float *x, const float *y, size_t n)
         sum += job.partial[i].value;
     }
     return sum;
+}
+
+// 1 when n sits in the window where a stream routine's streaming-mode kernel
+// is the faster of ours and this CPU has FEAT_SME2.
+static int sme_stream_window(size_t n, size_t first, size_t last)
+{
+    return n >= first && n <= last && bm_sme_present();
+}
+
+void bm_vadd(const float *a, const float *b, float *c, size_t n)
+{
+    if (sme_stream_window(n, BM_VADD_SME_FIRST, BM_VADD_SME_LAST)) {
+        bm_sme_vadd(a, b, c, n);
+        return;
+    }
+    bm_neon_vadd(a, b, c, n);
+}
+
+void bm_saxpy(size_t n, float a, const float *x, float *y)
+{
+    if (sme_stream_window(n, BM_SAXPY_SME_FIRST, BM_SAXPY_SME_LAST)) {
+        bm_sme_saxpy(n, a, x, y);
+        return;
+    }
+    bm_neon_saxpy(n, a, x, y);
+}
+
+float bm_sdot(const float *x, const float *y, size_t n)
+{
+    if (sme_stream_window(n, BM_SDOT_SME_FIRST, BM_SDOT_SME_LAST)) {
+        return bm_sme_sdot(x, y, n);
+    }
+    return bm_neon_sdot(x, y, n);
 }
 
 uint32_t bm_linalg_parts_for(size_t bytes)

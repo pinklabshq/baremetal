@@ -31,6 +31,7 @@ typedef enum cpu_op { OP_VADD, OP_SDOT, OP_SAXPY, OP_SGEMM } cpu_op;
 // the same result.
 typedef enum cpu_call {
     CALL_OURS,
+    CALL_NEON,
     CALL_SME,
     CALL_VDSP_VADD,
     CALL_VDSP_VSMA,
@@ -47,6 +48,7 @@ typedef enum cpu_call {
 
 static const char *const call_names[] = {
     [CALL_OURS] = "ours",
+    [CALL_NEON] = "bm_neon",
     [CALL_SME] = "bm_sme",
     [CALL_VDSP_VADD] = "vDSP_vadd",
     [CALL_VDSP_VSMA] = "vDSP_vsma",
@@ -137,6 +139,27 @@ static bm_status run_calls(cpu_pair *p, int side, uint32_t calls)
                 break;
             case OP_SGEMM: {
                 bm_status status = bm_sgemm_skinny(p->m, p->n, p->k, x, y, out);
+                if (status != BM_OK) {
+                    return status;
+                }
+                break;
+            }
+            }
+            break;
+        case CALL_NEON:
+            switch (p->op) {
+            case OP_VADD:
+                bm_neon_vadd(x, y, out, p->n);
+                break;
+            case OP_SAXPY:
+                bm_neon_saxpy(p->n, p->a, x, out);
+                break;
+            case OP_SDOT:
+                p->dot[side] = bm_neon_sdot(x, y, p->n);
+                break;
+            case OP_SGEMM: {
+                bm_status status =
+                    bm_neon_sgemm_skinny(p->m, p->n, p->k, x, y, out);
                 if (status != BM_OK) {
                     return status;
                 }
@@ -439,7 +462,11 @@ bm_status vs_cpu_prepare(const vs_request *request, vs_pair *pair,
     const char *name = request->name;
     int split = strncmp(name, "split.", 6) == 0;
     int streaming = strncmp(name, "sme.", 4) == 0;
-    const char *op_name = split ? name + 6 : streaming ? name + 4 : name;
+    int neon = strncmp(name, "neon.", 5) == 0;
+    const char *op_name = split      ? name + 6
+                          : streaming ? name + 4
+                          : neon      ? name + 5
+                                      : name;
     cpu_op op;
     if (strcmp(op_name, "vadd") == 0) {
         op = OP_VADD;
@@ -477,8 +504,13 @@ bm_status vs_cpu_prepare(const vs_request *request, vs_pair *pair,
     p->op = op;
     p->split = split;
     p->corrupt = request->corrupt;
-    p->call[VS_BASE] = CALL_OURS;
-    p->call[VS_OURS] = streaming ? CALL_SME : CALL_OURS;
+    // A split case times the pool on its own, so both of its sides stay on the
+    // NEON loops. A neon case asks for the NEON loops against Accelerate, and
+    // the plain cases ask for the dispatched routine.
+    p->call[VS_BASE] = split ? CALL_NEON : CALL_OURS;
+    p->call[VS_OURS] = streaming ? CALL_SME
+                       : (split || neon) ? CALL_NEON
+                                         : CALL_OURS;
     p->a = 0.5f;
     p->tick_ns = 1e9 / (double)bm_cpu_counter_hz();
     size_t x_count, y_count, out_count;

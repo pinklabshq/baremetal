@@ -11,6 +11,7 @@
 #include "linalg_pool.h"
 
 #include <baremetal/linalg.h>
+#include <baremetal/sme.h>
 
 static int failures;
 
@@ -216,6 +217,36 @@ static float rounded_twice(float a, float x, float y)
     return product + y;
 }
 
+// The one place bm_saxpy leaves fmaf: inside the streaming window a -0 sum in
+// a whole block of 512 comes out +0, and outside it the sign stays.
+static void test_saxpy_zero_sign(void)
+{
+    size_t sizes_zero[] = {BM_SAXPY_SME_FIRST - 1, BM_SAXPY_SME_FIRST,
+                           BM_SAXPY_SME_LAST, BM_SAXPY_SME_LAST + 1};
+    for (size_t s = 0; s < 4; s++) {
+        size_t n = sizes_zero[s];
+        float *x = malloc(n * sizeof(float));
+        float *y = malloc(n * sizeof(float));
+        if (x == NULL || y == NULL) {
+            CHECK(!"out of memory");
+            free(x);
+            free(y);
+            return;
+        }
+        for (size_t i = 0; i < n; i++) {
+            x[i] = -0.0f;
+            y[i] = -0.0f;
+        }
+        bm_saxpy(n, 0.5f, x, y);
+        int window = n >= BM_SAXPY_SME_FIRST && n <= BM_SAXPY_SME_LAST &&
+                     bm_sme_present();
+        CHECK(y[0] == 0.0f && signbit(y[0]) == !window);
+        CHECK(signbit(y[n - 1]) == !(window && n % 512 == 0));
+        free(x);
+        free(y);
+    }
+}
+
 static void test_saxpy_fused(void)
 {
     const float a = 0.7f;
@@ -357,36 +388,41 @@ static void test_pool_used(void)
     bm_linalg_config one = {1, 0};
     bm_linalg_configure(&one);
     uint64_t before = bm_pool_parts_run();
-    bm_vadd(v.x, v.y, v.z, n);
+    bm_neon_vadd(v.x, v.y, v.z, n);
     CHECK(bm_pool_parts_run() == before);
 
     // The caller may take a chunk before a pool thread wakes, so a split call
     // runs at most three chunks on the pool, and some of many calls run one.
     bm_linalg_config split = {4, 0};
     bm_linalg_configure(&split);
-    bm_vadd(v.x, v.y, v.z, n);
+    bm_neon_vadd(v.x, v.y, v.z, n);
     CHECK(bm_pool_parts_run() <= before + 3);
     for (int i = 0; i < 1000; i++) {
-        bm_vadd(v.x, v.y, v.z, n);
+        bm_neon_vadd(v.x, v.y, v.z, n);
     }
     uint64_t pooled = bm_pool_parts_run();
     CHECK(pooled > before);
 
     bm_linalg_config high = {4, 12 * n + 1};
     bm_linalg_configure(&high);
-    bm_vadd(v.x, v.y, v.z, n);
+    bm_neon_vadd(v.x, v.y, v.z, n);
     CHECK(bm_pool_parts_run() == pooled);
     bm_linalg_configure(NULL);
     vectors_free(&v);
 }
 
 // Several threads calling at once: one holds the pool and the others run
-// their parts on their own threads, and every result stays the same.
+// their parts on their own threads, and every result stays the same. Odd calls
+// take the dispatched routines, so four callers enter streaming mode at once
+// as well.
 typedef struct caller {
     pthread_t thread;
     vectors v;
     size_t n;
+    // One per engine: the two sum in different orders, so a dot product is
+    // held to the bits its own engine gave, not to the other's.
     float dot;
+    float neon_dot;
     int bad;
 } caller;
 
@@ -394,11 +430,18 @@ static void *caller_main(void *arg)
 {
     caller *c = arg;
     for (int call = 0; call < 200; call++) {
-        bm_vadd(c->v.x, c->v.y, c->v.z, c->n);
+        int dispatched = call % 2 == 1;
+        if (dispatched) {
+            bm_vadd(c->v.x, c->v.y, c->v.z, c->n);
+        } else {
+            bm_neon_vadd(c->v.x, c->v.y, c->v.z, c->n);
+        }
         c->bad += bm_apple_count_differ((const uint32_t *)c->v.z,
                                         (const uint32_t *)c->v.want,
                                         c->n) != 0;
-        c->bad += bits(bm_sdot(c->v.x, c->v.y, c->n)) != bits(c->dot);
+        float dot = dispatched ? bm_sdot(c->v.x, c->v.y, c->n)
+                               : bm_neon_sdot(c->v.x, c->v.y, c->n);
+        c->bad += bits(dot) != bits(dispatched ? c->dot : c->neon_dot);
     }
     return NULL;
 }
@@ -423,6 +466,7 @@ static void test_threads(void)
             c->v.want[i] = c->v.x[i] + c->v.y[i];
         }
         c->dot = bm_sdot(c->v.x, c->v.y, c->n);
+        c->neon_dot = bm_neon_sdot(c->v.x, c->v.y, c->n);
     }
     int started = 0;
     for (; started < made; started++) {
@@ -467,7 +511,7 @@ static void test_pool_idle(void)
         return;
     }
     for (int i = 0; i < 1000; i++) {
-        bm_vadd(v.x, v.y, v.z, n);
+        bm_neon_vadd(v.x, v.y, v.z, n);
     }
     struct timespec settle = {0, 10 * 1000000};
     nanosleep(&settle, NULL);
@@ -493,6 +537,7 @@ int main(int argc, char **argv)
         test_config();
         test_streams();
         test_saxpy_fused();
+        test_saxpy_zero_sign();
         test_sdot_cancellation();
         test_sgemm();
         test_pool_used();
