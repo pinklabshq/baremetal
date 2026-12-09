@@ -92,6 +92,7 @@ set(BM_SOURCES
   tools/bm/cmd_vs.c
   tools/bm/vs_cpu.c
   tools/bm/vs_run.c
+  tools/bm/cmd_run.c
 )
 
 add_library(baremetal SHARED ${BAREMETAL_SOURCES})
@@ -126,6 +127,34 @@ target_link_libraries(bm PRIVATE
   "-framework Accelerate")
 set_target_properties(bm PROPERTIES
   INSTALL_RPATH "@loader_path/../${CMAKE_INSTALL_LIBDIR}")
+
+# bm run records git describe of the build it ran. The header is rewritten at
+# build time, and only when the description changed, so a commit made after
+# configuring still shows and an unchanged tree rebuilds nothing.
+set(BM_DESCRIBE_DIR ${CMAKE_CURRENT_BINARY_DIR}/describe)
+file(WRITE ${BM_DESCRIBE_DIR}/describe.cmake [=[
+execute_process(COMMAND git -C "${SOURCE_DIR}" describe --always --dirty
+  OUTPUT_VARIABLE describe OUTPUT_STRIP_TRAILING_WHITESPACE
+  RESULT_VARIABLE failed ERROR_QUIET)
+if(failed OR describe STREQUAL "")
+  set(describe "unknown")
+endif()
+set(text "#define BM_GIT_DESCRIBE \"${describe}\"\n")
+set(old "")
+if(EXISTS "${OUT}")
+  file(READ "${OUT}" old)
+endif()
+if(NOT "${old}" STREQUAL "${text}")
+  file(WRITE "${OUT}" "${text}")
+endif()
+]=])
+add_custom_target(bm_describe
+  COMMAND ${CMAKE_COMMAND} -DSOURCE_DIR=${CMAKE_CURRENT_SOURCE_DIR}
+    -DOUT=${BM_DESCRIBE_DIR}/bm_describe.h -P ${BM_DESCRIBE_DIR}/describe.cmake
+  BYPRODUCTS ${BM_DESCRIBE_DIR}/bm_describe.h
+  VERBATIM)
+add_dependencies(bm bm_describe)
+target_include_directories(bm PRIVATE ${BM_DESCRIBE_DIR})
 
 add_subdirectory(tests)
 

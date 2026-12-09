@@ -334,10 +334,42 @@ static int test_fixtures(void)
     return failures == 0 ? 0 : 1;
 }
 
+static int test_hw(void)
+{
+    if (!has_jsonschema()) {
+        fprintf(stderr, "skipped: %s has no jsonschema\n", BM_PYTHON);
+        return SKIP;
+    }
+    char path[] = "/tmp/bm-suite-run-XXXXXX";
+    int fd = mkstemp(path);
+    CHECK(fd >= 0);
+    close(fd);
+    char *run[] = {BM_BINARY, "run", "all", "--only", "clocks.idle",
+                   "--json-out", path, NULL};
+    char *out = NULL;
+    CHECK(run_capture(run, &out) == 0);
+    CHECK(strstr(out, "run all benchmarks=1 failed=0 ") != NULL);
+    free(out);
+    char *validate[] = {BM_PYTHON, BM_SOURCE_DIR "/tools/validate_results.py",
+                        path, NULL};
+    CHECK(run_capture(validate, &out) == 0);
+    CHECK(strstr(out, "ok ") != NULL);
+    free(out);
+    unlink(path);
+
+    char *bad[] = {BM_BINARY, "run", "all", "--only", "no.such", NULL};
+    CHECK(run_capture(bad, &out) == 2);
+    free(out);
+    return failures == 0 ? 0 : 1;
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 1 && strcmp(argv[1], "fixtures") == 0) {
         return test_fixtures();
+    }
+    if (argc > 1 && strcmp(argv[1], "hw") == 0) {
+        return test_hw();
     }
     test_registry();
     test_result_checks();
