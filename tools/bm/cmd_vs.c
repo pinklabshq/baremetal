@@ -1,0 +1,857 @@
+// SPDX-License-Identifier: Apache-2.0
+#include <errno.h>
+#include <inttypes.h>
+#include <math.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "apple_gap.h"
+#include "json_write.h"
+#include "vs.h"
+
+#include <baremetal/bandwidth.h>
+#include <baremetal/device.h>
+#include <baremetal/linalg.h>
+#include <baremetal/results.h>
+#include <baremetal/timing.h>
+
+const char cmd_vs_summary[] =
+    "time Apple's library and ours head to head on the same inputs";
+
+typedef struct vs_case {
+    const char *name;
+    const char *base;
+    const char *ours;
+    const char *sizes;
+    const char *quick;
+    vs_prepare prepare;
+} vs_case;
+
+#define STREAM_SIZES "16 1024 65536 1048576 16777216 67108864"
+#define SPLIT_SIZES                                                            \
+    "16384 32768 65536 131072 262144 524288 1048576 2097152 4194304"
+#define SKINNY_SIZES                                                           \
+    "4096x3x4096 8x4096x4096 4096x4096x17 4096x1x4096 4096x4096x1 "            \
+    "16x1024x1024"
+
+// One line per case. A case on another device brings its own prepare.
+static const vs_case cases[] = {
+    {"vadd", "vDSP_vadd or vDSP_vsma", "bm_vadd", STREAM_SIZES, "1024",
+     vs_cpu_prepare},
+    {"sdot", "cblas_sdot or vDSP_dotpr", "bm_sdot", STREAM_SIZES, "1024",
+     vs_cpu_prepare},
+    {"saxpy", "cblas_saxpy or catlas_saxpby", "bm_saxpy", STREAM_SIZES, "1024",
+     vs_cpu_prepare},
+    {"sgemm.skinny",
+     "cblas_sgemm, vDSP_mmul, or for N, M or K of 1 cblas_sgemv or "
+     "cblas_sger",
+     "bm_sgemm_skinny", SKINNY_SIZES, "64x3x64", vs_cpu_prepare},
+    {"split.vadd", "bm_vadd 1 thread", "bm_vadd split", SPLIT_SIZES, "65536",
+     vs_cpu_prepare},
+    {"split.sdot", "bm_sdot 1 thread", "bm_sdot split", SPLIT_SIZES, "65536",
+     vs_cpu_prepare},
+    {"split.saxpy", "bm_saxpy 1 thread", "bm_saxpy split", SPLIT_SIZES,
+     "65536", vs_cpu_prepare},
+};
+
+#define CASE_COUNT (sizeof cases / sizeof cases[0])
+
+// Samples per side of a cold run.
+#define VS_COLD_SAMPLES 200
+
+static void vs_usage(FILE *out)
+{
+    fprintf(out,
+            "usage: bm vs <case>... | all | list [--size <s>]... [--reps <n>]"
+            "\n             [--sweeps <r>] [--cold] [--quick] [--corrupt <side>]"
+            "\n             [--json-out <file>]\n\n"
+            "%s.\n\n"
+            "Each case fills one set of inputs and gives each side its own "
+            "copy of\nthem and its own outputs. It runs ours once and checks "
+            "its output\nagainst a CPU reference (bit for bit for vadd, either "
+            "rounding of\na * x + y for saxpy, the worst-case summation bound "
+            "for sdot and 256\nsampled entries of a product), then checks and "
+            "times each public\nAccelerate call that computes the case and "
+            "keeps the fastest as the\nbase. The run then alternates blocks. "
+            "A hot block runs untimed calls\nof one side in 1 ms windows until "
+            "three windows in a row agree within\n2%% (at least 10 ms, at most "
+            "200 ms; warm_ms and unsettled report it),\nthen timed samples "
+            "covering at least 2 ms; the other side then takes\nas many. The "
+            "base goes first in even turns and ours in odd ones, so\nneither "
+            "side is timed in the state the other left. A hot sample times\n"
+            "back-to-back "
+            "calls covering about 65536 elements or 4M flops; every\nfigure "
+            "is per call. ratio is the base's median over ours, so above 1\n"
+            "means ours is faster; of_%.0f is the ideal bytes at %.0f GB/s "
+            "(bm mem,\n10 threads) over the median. cpu_ns is the process's "
+            "CPU time, every\nthread, per timed call. A failed check on "
+            "either side exits 1.\n\n"
+            "The split cases time our routine on one thread against the same "
+            "call\nsplit across every performance core at every size: where "
+            "the split\nstarts to win is the parallel threshold.\n\n"
+            "  --size <s>        run only these sizes (repeatable): n or MxNxK"
+            "\n  --reps <n>        exactly n samples per side after 5 warmup "
+            "samples\n                    (default: at least 30 and 200 ms of "
+            "ours)\n"
+            "  --sweeps <r>      run the whole list r times; the table pools "
+            "the sweeps\n"
+            "  --cold            also time every size cold: one call per "
+            "sample, each\n                    after 100 us asleep, when our "
+            "pool's threads have\n                    stopped spinning (200 "
+            "samples per side)\n"
+            "  --quick           each case at one small size, 10 samples\n"
+            "  --corrupt <side>  replace the first output of base or ours "
+            "with a NaN\n                    before its check, so the check "
+            "fails and bm vs exits 1\n"
+            "  --json-out <file> write every result as a results document\n\n"
+            "cases, base against ours, and their default sizes:\n",
+            cmd_vs_summary, BM_APPLE_CPU_GBS, BM_APPLE_CPU_GBS);
+    for (size_t c = 0; c < CASE_COUNT; c++) {
+        fprintf(out, "  %-13s %s against %s\n  %-13s sizes: %s\n",
+                cases[c].name, cases[c].base, cases[c].ours, "",
+                cases[c].sizes);
+    }
+}
+
+static const vs_case *find_case(const char *name)
+{
+    for (size_t c = 0; c < CASE_COUNT; c++) {
+        if (strcmp(cases[c].name, name) == 0) {
+            return &cases[c];
+        }
+    }
+    return NULL;
+}
+
+// The base side's samples, kept beside ours in a result's "details" object.
+typedef struct vs_details {
+    const vs_case *c;
+    int cold;
+    uint32_t calls;
+    char base_call[48];
+    bm_samples base;
+    bm_summary base_summary;
+    // Process CPU time over each side's timed samples and the calls they made.
+    uint64_t cpu_ns[2];
+    uint64_t cpu_calls[2];
+} vs_details;
+
+static void details_free(void *ctx)
+{
+    vs_details *details = ctx;
+    bm_samples_free(&details->base);
+    free(details);
+}
+
+static bm_status write_u64(FILE *out, int indent, int level, const char *key,
+                           uint64_t value, int last)
+{
+    bm_status status = bm_json_write_name(out, indent, level, key);
+    if (status != BM_OK) {
+        return status;
+    }
+    BM_WRITE(fprintf(out, "%" PRIu64, value));
+    return bm_json_write_end(out, last);
+}
+
+static bm_status write_number(FILE *out, int indent, int level,
+                              const char *key, double value, int last)
+{
+    bm_status status = bm_json_write_name(out, indent, level, key);
+    if (status == BM_OK) {
+        status = bm_json_write_double(out, value);
+    }
+    return status == BM_OK ? bm_json_write_end(out, last) : status;
+}
+
+static bm_status write_text(FILE *out, int indent, int level, const char *key,
+                            const char *value, int last)
+{
+    bm_status status = bm_json_write_name(out, indent, level, key);
+    if (status == BM_OK) {
+        status = bm_json_write_string(out, value);
+    }
+    return status == BM_OK ? bm_json_write_end(out, last) : status;
+}
+
+static bm_status details_write(FILE *out, const void *ctx, int indent,
+                               int depth)
+{
+    const vs_details *details = ctx;
+    const bm_summary *s = &details->base_summary;
+    int level = depth + 1;
+    BM_WRITE(fputs("{\n", out));
+    bm_status status =
+        write_text(out, indent, level, "base", details->base_call, 0);
+    if (status == BM_OK) {
+        status = write_text(out, indent, level, "ours", details->c->ours, 0);
+    }
+    if (status == BM_OK) {
+        status = write_text(out, indent, level, "mode",
+                            details->cold ? "cold" : "hot", 0);
+    }
+    if (status == BM_OK) {
+        status = write_u64(out, indent, level, "calls_per_sample",
+                           details->cold ? 1 : details->calls, 0);
+    }
+    for (int side = 0; status == BM_OK && side < 2; side++) {
+        status = write_u64(out, indent, level,
+                           side == VS_BASE ? "base_cpu_ns" : "ours_cpu_ns",
+                           details->cpu_ns[side], 0);
+        if (status == BM_OK) {
+            status = write_u64(out, indent, level,
+                               side == VS_BASE ? "base_cpu_calls"
+                                               : "ours_cpu_calls",
+                               details->cpu_calls[side], 0);
+        }
+    }
+    if (status == BM_OK) {
+        status = bm_json_write_name(out, indent, level, "base_summary_ns");
+    }
+    if (status != BM_OK) {
+        return status;
+    }
+    BM_WRITE(fputs("{\n", out));
+    struct {
+        const char *key;
+        double value;
+    } stats[] = {{"min", (double)s->min}, {"p5", s->p5},
+                 {"median", s->median},   {"p95", s->p95},
+                 {"max", (double)s->max}, {"mad", s->mad}};
+    status = write_u64(out, indent, level + 1, "n", s->n, 0);
+    for (size_t i = 0; status == BM_OK && i < 6; i++) {
+        status = write_number(out, indent, level + 1, stats[i].key,
+                              stats[i].value, i == 5);
+    }
+    if (status == BM_OK) {
+        status = bm_json_write_indent(out, indent, level);
+    }
+    if (status != BM_OK) {
+        return status;
+    }
+    BM_WRITE(fputs("},\n", out));
+    status = bm_json_write_name(out, indent, level, "base_samples_ns");
+    if (status != BM_OK) {
+        return status;
+    }
+    BM_WRITE(fputs("[", out));
+    for (size_t i = 0; i < details->base.count; i++) {
+        BM_WRITE(fprintf(out, "%s%" PRIu64, i == 0 ? "" : ", ",
+                         details->base.values[i]));
+    }
+    BM_WRITE(fputs("]\n", out));
+    status = bm_json_write_indent(out, indent, depth);
+    if (status != BM_OK) {
+        return status;
+    }
+    BM_WRITE(fputs("}", out));
+    return BM_OK;
+}
+
+// Every result the invocation took, in order.
+typedef struct vs_session {
+    bm_result *results;
+    size_t count;
+    size_t capacity;
+    uint32_t reps;
+    int corrupt;
+    int failed_checks;
+} vs_session;
+
+static bm_status param(bm_result *result, const char *key, const char *format,
+                       ...) __attribute__((format(printf, 3, 4)));
+
+static bm_status param(bm_result *result, const char *key, const char *format,
+                       ...)
+{
+    char value[256];
+    va_list args;
+    va_start(args, format);
+    vsnprintf(value, sizeof value, format, args);
+    va_end(args);
+    return bm_result_add_param(result, key, value);
+}
+
+static const char *param_of(const bm_result *result, const char *key)
+{
+    for (size_t i = 0; i < result->param_count; i++) {
+        if (strcmp(result->params[i].key, key) == 0) {
+            return result->params[i].value;
+        }
+    }
+    return NULL;
+}
+
+static const vs_details *details_of(const bm_result *result)
+{
+    for (size_t i = 0; i < result->attachment_count; i++) {
+        if (strcmp(result->attachments[i].key, "details") == 0) {
+            return result->attachments[i].ctx;
+        }
+    }
+    return NULL;
+}
+
+static const bm_clock_snapshot *clocks_of(const bm_result *result)
+{
+    for (size_t i = 0; i < result->attachment_count; i++) {
+        if (strcmp(result->attachments[i].key, "clocks") == 0) {
+            return result->attachments[i].ctx;
+        }
+    }
+    return NULL;
+}
+
+static double cpu_per_call(const vs_details *details, int side)
+{
+    return details->cpu_calls[side] > 0
+               ? (double)details->cpu_ns[side] / (double)details->cpu_calls[side]
+               : NAN;
+}
+
+static bm_status describe(bm_result *result, const vs_case *c,
+                          const vs_pair *pair, const char *size, int sweep,
+                          double load)
+{
+    const vs_details *details = details_of(result);
+    double calls = details->cold ? 1 : pair->calls;
+    double base_ns = details->base_summary.median / calls;
+    double ours_ns = result->summary.median / calls;
+    double ideal = bm_apple_ideal_ns(pair->bytes, BM_APPLE_CPU_GBS, 0, 0);
+    bm_linalg_config config;
+    bm_linalg_config_get(&config);
+    char active[256] = "";
+    char used[128] = "";
+    const bm_clock_snapshot *snapshot = clocks_of(result);
+    if (snapshot != NULL) {
+        bm_stream_clusters(snapshot, active, sizeof active, used, sizeof used);
+    }
+    struct {
+        const char *key;
+        const char *format;
+        double value;
+    } numbers[] = {
+        {"sweep", "%.0f", sweep},
+        {"bytes", "%.0f", pair->bytes},
+        {"flops", "%.0f", pair->flops},
+        {"calls_per_sample", "%.0f", calls},
+        {"load_avg_1m", "%.2f", load},
+        {"base_median_ns", "%.1f", base_ns},
+        {"ours_median_ns", "%.1f", ours_ns},
+        {"ratio", "%.4f", vs_ratio(base_ns, ours_ns)},
+        {"base_cpu_ns", "%.1f", cpu_per_call(details, VS_BASE)},
+        {"ours_cpu_ns", "%.1f", cpu_per_call(details, VS_OURS)},
+        {"base_gbs", "%.4g", pair->bytes / base_ns},
+        {"ours_gbs", "%.4g", pair->bytes / ours_ns},
+        {"base_fraction_of_229", "%.4f", ideal / base_ns},
+        {"ours_fraction_of_229", "%.4f", ideal / ours_ns},
+        {"ours_threads", "%.0f", config.threads},
+    };
+    bm_status status = param(result, "case", "%s", c->name);
+    if (status == BM_OK) {
+        status = param(result, "size", "%s", size);
+    }
+    if (status == BM_OK) {
+        status = param(result, "mode", "%s", details->cold ? "cold" : "hot");
+    }
+    if (status == BM_OK) {
+        status = param(result, "base", "%s", pair->base_call);
+    }
+    if (status == BM_OK && pair->trials[0] != '\0') {
+        status = param(result, "base_trials_ns", "%s", pair->trials);
+    }
+    if (status == BM_OK) {
+        status = param(result, "ours", "%s", c->ours);
+    }
+    for (size_t i = 0; status == BM_OK && i < sizeof numbers / sizeof *numbers;
+         i++) {
+        status = param(result, numbers[i].key, numbers[i].format,
+                       numbers[i].value);
+    }
+    for (int side = 0; status == BM_OK && side < 2; side++) {
+        status = param(result, side == VS_BASE ? "check_base" : "check_ours",
+                       "%s [%s]", pair->check_pass[side] ? "pass" : "fail",
+                       pair->check[side]);
+    }
+    if (status == BM_OK) {
+        status = param(result, "cluster_active", "%s", active);
+    }
+    if (status == BM_OK) {
+        status = param(result, "clusters", "%s", used);
+    }
+    return status;
+}
+
+static bm_result *push_result(vs_session *session)
+{
+    if (session->count == session->capacity) {
+        size_t capacity = session->capacity == 0 ? 32 : 2 * session->capacity;
+        bm_result *grown = realloc(session->results, capacity * sizeof *grown);
+        if (grown == NULL) {
+            return NULL;
+        }
+        session->results = grown;
+        session->capacity = capacity;
+    }
+    bm_result *result = &session->results[session->count++];
+    bm_result_init(result);
+    return result;
+}
+
+static bm_status run_one(vs_session *session, const vs_case *c,
+                         const char *size, int sweep, int cold, char *message,
+                         size_t message_size)
+{
+    vs_request request = {.name = c->name, .corrupt = session->corrupt};
+    if (bm_apple_parse_size(size, request.dims, &request.dim_count) != BM_OK) {
+        snprintf(message, message_size, "%s: bad size '%s'", c->name, size);
+        return BM_ERR_ARG;
+    }
+    vs_pair pair = {0};
+    bm_status status = c->prepare(&request, &pair, message, message_size);
+    if (status != BM_OK) {
+        return status;
+    }
+    vs_details *details = calloc(1, sizeof *details);
+    bm_result *result = details != NULL ? push_result(session) : NULL;
+    if (result == NULL) {
+        free(details);
+        pair.release(pair.state);
+        snprintf(message, message_size, "cannot hold another result");
+        return BM_ERR_MEMORY;
+    }
+    details->c = c;
+    details->cold = cold;
+    details->calls = pair.calls;
+    snprintf(details->base_call, sizeof details->base_call, "%s",
+             pair.base_call);
+
+    double load[3] = {0, 0, 0};
+    getloadavg(load, 3);
+    bm_run_policy policy = bm_run_policy_default();
+    if (cold) {
+        policy.min_samples = VS_COLD_SAMPLES;
+        policy.max_samples = VS_COLD_SAMPLES;
+        policy.min_duration_ns = 0;
+    }
+    if (session->reps > 0) {
+        policy.min_samples = session->reps;
+        policy.max_samples = session->reps;
+        policy.min_duration_ns = 0;
+    }
+    char name[64];
+    snprintf(name, sizeof name, "vs.%s", c->name);
+    vs_runner runner = {.pair = &pair,
+                        .policy = cold ? vs_block_policy_cold()
+                                       : vs_block_policy_hot()};
+    status =
+        bm_run_samples(name, &policy, vs_runner_sample, &runner, NULL, result);
+    pair.release(pair.state);
+    details->base = runner.base;
+    for (int side = 0; side < 2; side++) {
+        details->cpu_ns[side] = runner.cpu_ns[side];
+        details->cpu_calls[side] = runner.calls[side];
+    }
+    if (status == BM_OK) {
+        vs_runner_trim(&runner, policy.warmup, result->samples.count);
+        details->base = runner.base;
+        status = bm_summary_compute(&details->base, &details->base_summary);
+    }
+    if (status == BM_OK) {
+        bm_attachment attachment = {"details", details_write, details,
+                                    details_free};
+        status = bm_result_attach(result, &attachment);
+    }
+    if (status != BM_OK) {
+        details_free(details);
+    }
+    if (status == BM_OK) {
+        status = bm_result_add_param(result, "clock", "cntvct_el0");
+    }
+    // A cold sample is one call, which at small sizes can fall inside one
+    // counter step and read 0 ns, so only hot results carry a rate.
+    if (status == BM_OK && !cold) {
+        bm_rate rate = {"GB/s", pair.bytes * pair.calls, 1e9};
+        status = bm_result_set_rate(result, &rate);
+    }
+    if (status == BM_OK) {
+        status = describe(result, c, &pair, size, sweep, load[0]);
+    }
+    if (status != BM_OK) {
+        bm_result_free(result);
+        session->count--;
+        if (message[0] == '\0') {
+            snprintf(message, message_size, "%s %s: %s", c->name, size,
+                     bm_status_str(status));
+        }
+        return status;
+    }
+    int pass = vs_checks_pass(&pair);
+    session->failed_checks += !pass;
+    char warmed[96];
+    snprintf(warmed, sizeof warmed,
+             "turns=%llu warm_ms=%.1f,%.1f unsettled=%llu,%llu",
+             (unsigned long long)runner.turns, runner.warm_ns[VS_BASE] / 1e6,
+             runner.warm_ns[VS_OURS] / 1e6,
+             (unsigned long long)runner.unsettled[VS_BASE],
+             (unsigned long long)runner.unsettled[VS_OURS]);
+    printf("%s size=%s sweep=%d mode=%s base=\"%s\" base_ns=%s ours_ns=%s "
+           "ratio=%s base_cpu_ns=%s ours_cpu_ns=%s "
+           "base_gbs=%s ours_gbs=%s base_of_229=%s ours_of_229=%s n=%zu %s "
+           "check=%s base[%s] ours[%s] load=%s clusters=\"%s\"%s%s%s\n",
+           result->name, size, sweep, cold ? "cold" : "hot", pair.base_call,
+           param_of(result, "base_median_ns"),
+           param_of(result, "ours_median_ns"), param_of(result, "ratio"),
+           param_of(result, "base_cpu_ns"), param_of(result, "ours_cpu_ns"),
+           param_of(result, "base_gbs"), param_of(result, "ours_gbs"),
+           param_of(result, "base_fraction_of_229"),
+           param_of(result, "ours_fraction_of_229"), result->summary.n, warmed,
+           pass ? "pass" : "FAIL", pair.check[VS_BASE], pair.check[VS_OURS],
+           param_of(result, "load_avg_1m"), param_of(result, "cluster_active"),
+           pair.trials[0] != '\0' ? " trials=\"" : "", pair.trials,
+           pair.trials[0] != '\0' ? "\"" : "");
+    fflush(stdout);
+    return BM_OK;
+}
+
+static int same_run(const bm_result *a, const bm_result *b)
+{
+    return strcmp(a->name, b->name) == 0 &&
+           strcmp(param_of(a, "size"), param_of(b, "size")) == 0;
+}
+
+static int is_cold(const bm_result *result)
+{
+    return strcmp(param_of(result, "mode"), "cold") == 0;
+}
+
+static double median_of(const bm_samples *samples)
+{
+    bm_summary summary;
+    return bm_summary_compute(samples, &summary) == BM_OK ? summary.median
+                                                           : NAN;
+}
+
+// Every sweep of one (case, size, mode) pooled.
+typedef struct vs_pooled {
+    size_t results;
+    double base_ns;
+    double ours_ns;
+    double low;
+    double high;
+    double load_low;
+    double load_high;
+    double cpu_ns[2];
+    int pass;
+    char calls[96];
+} vs_pooled;
+
+static bm_status pool_runs(const vs_session *session, size_t from, int cold,
+                           vs_pooled *out)
+{
+    const bm_result *first = &session->results[from];
+    bm_samples base = {0};
+    bm_samples ours = {0};
+    uint64_t cpu_ns[2] = {0, 0};
+    uint64_t cpu_calls[2] = {0, 0};
+    double calls = 1;
+    *out = (vs_pooled){.low = INFINITY, .load_low = INFINITY, .pass = 1};
+    bm_status status = BM_OK;
+    for (size_t e = from; e < session->count && status == BM_OK; e++) {
+        const bm_result *result = &session->results[e];
+        if (!same_run(result, first) || is_cold(result) != cold) {
+            continue;
+        }
+        const vs_details *details = details_of(result);
+        calls = cold ? 1 : details->calls;
+        for (size_t i = 0; status == BM_OK && i < details->base.count; i++) {
+            status = bm_samples_push(&base, details->base.values[i]);
+        }
+        for (size_t i = 0; status == BM_OK && i < result->samples.count; i++) {
+            status = bm_samples_push(&ours, result->samples.values[i]);
+        }
+        for (int side = 0; side < 2; side++) {
+            cpu_ns[side] += details->cpu_ns[side];
+            cpu_calls[side] += details->cpu_calls[side];
+        }
+        double ratio = strtod(param_of(result, "ratio"), NULL);
+        double load = strtod(param_of(result, "load_avg_1m"), NULL);
+        out->low = fmin(out->low, ratio);
+        out->high = fmax(out->high, ratio);
+        out->load_low = fmin(out->load_low, load);
+        out->load_high = fmax(out->load_high, load);
+        out->pass = out->pass &&
+                    strncmp(param_of(result, "check_base"), "pass", 4) == 0 &&
+                    strncmp(param_of(result, "check_ours"), "pass", 4) == 0;
+        const char *call = param_of(result, "base");
+        if (strstr(out->calls, call) == NULL &&
+            strlen(out->calls) + strlen(call) + 2 < sizeof out->calls) {
+            strcat(out->calls, out->calls[0] != '\0' ? "," : "");
+            strcat(out->calls, call);
+        }
+        out->results++;
+    }
+    if (status == BM_OK && out->results > 0) {
+        out->base_ns = median_of(&base) / calls;
+        out->ours_ns = median_of(&ours) / calls;
+        for (int side = 0; side < 2; side++) {
+            out->cpu_ns[side] = cpu_calls[side] > 0 ? (double)cpu_ns[side] /
+                                                          (double)cpu_calls[side]
+                                                    : NAN;
+        }
+    }
+    bm_samples_free(&base);
+    bm_samples_free(&ours);
+    return status;
+}
+
+// One row per (case, size): every sweep's samples pooled per side, hot and,
+// when it ran, cold, with each side's CPU time per call.
+static bm_status print_table(const vs_session *session, int sweeps)
+{
+    printf("\n%-13s %-13s %-22s %11s %11s %7s %13s %11s %11s %7s %11s %11s "
+           "%11s %11s %8s %8s %5s %s\n",
+           "case", "size", "base", "base_ns", "ours_ns", "ratio",
+           "sweep_ratios", "cold_base", "cold_ours", "cold_r", "base_cpu",
+           "ours_cpu", "cbase_cpu", "cours_cpu", "base/229", "ours/229",
+           "check", "load");
+    for (size_t r = 0; r < session->count; r++) {
+        const bm_result *first = &session->results[r];
+        int seen = 0;
+        for (size_t e = 0; e < r && !seen; e++) {
+            seen = same_run(&session->results[e], first);
+        }
+        if (seen) {
+            continue;
+        }
+        vs_pooled hot;
+        vs_pooled cold;
+        bm_status status = pool_runs(session, r, 0, &hot);
+        if (status == BM_OK) {
+            status = pool_runs(session, r, 1, &cold);
+        }
+        if (status != BM_OK) {
+            return status;
+        }
+        double bytes = strtod(param_of(first, "bytes"), NULL);
+        double ideal = bm_apple_ideal_ns(bytes, BM_APPLE_CPU_GBS, 0, 0);
+        char spread[40] = "-";
+        char loads[40];
+        if (sweeps > 1) {
+            snprintf(spread, sizeof spread, "%.3f-%.3f", hot.low, hot.high);
+        }
+        snprintf(loads, sizeof loads, "%.2f-%.2f",
+                 fmin(hot.load_low, cold.load_low),
+                 fmax(hot.load_high, cold.load_high));
+        int pass = hot.pass && cold.pass;
+        if (cold.results == 0) {
+            cold.base_ns = cold.ours_ns = NAN;
+            cold.cpu_ns[0] = cold.cpu_ns[1] = NAN;
+        }
+        printf("%-13s %-13s %-22s %11.1f %11.1f %7.3f %13s %11.1f %11.1f %7.3f "
+               "%11.1f %11.1f %11.1f %11.1f %8.3f %8.3f %5s %s\n",
+               param_of(first, "case"), param_of(first, "size"),
+               hot.results > 0 ? hot.calls : cold.calls, hot.base_ns,
+               hot.ours_ns, vs_ratio(hot.base_ns, hot.ours_ns), spread,
+               cold.base_ns, cold.ours_ns, vs_ratio(cold.base_ns, cold.ours_ns),
+               hot.cpu_ns[VS_BASE], hot.cpu_ns[VS_OURS], cold.cpu_ns[VS_BASE],
+               cold.cpu_ns[VS_OURS], ideal / hot.base_ns, ideal / hot.ours_ns,
+               pass ? "pass" : "FAIL", loads);
+    }
+    fflush(stdout);
+    return BM_OK;
+}
+
+static int write_document(const char *path, const vs_session *session)
+{
+    bm_device_info machine;
+    bm_status status = bm_device_info_read(&machine);
+    if (status == BM_OK) {
+        status = bm_results_write_json_file(path, &machine, session->results,
+                                            session->count);
+    }
+    if (status != BM_OK) {
+        fprintf(stderr, "bm: vs: cannot write '%s': %s\n", path,
+                status == BM_ERR_WRITE ? strerror(errno)
+                                       : bm_status_str(status));
+        return 0;
+    }
+    return 1;
+}
+
+static int parse_count(const char *value, unsigned long limit,
+                       unsigned long *out)
+{
+    char *end = NULL;
+    errno = 0;
+    unsigned long count = strtoul(value, &end, 10);
+    if (value[0] < '1' || value[0] > '9' || *end != '\0' || errno != 0 ||
+        count > limit) {
+        return 0;
+    }
+    *out = count;
+    return 1;
+}
+
+int cmd_vs(int argc, char **argv)
+{
+    const vs_case *chosen[CASE_COUNT];
+    size_t chosen_count = 0;
+    char sizes[512] = "";
+    const char *json_path = NULL;
+    int quick = 0;
+    int cold = 0;
+    unsigned long sweeps = 1;
+    vs_session session = {.corrupt = -1};
+    for (int i = 0; i < argc; i++) {
+        const char *arg = argv[i];
+        if (strcmp(arg, "-h") == 0 || strcmp(arg, "--help") == 0) {
+            vs_usage(stdout);
+            return EXIT_SUCCESS;
+        }
+        if (strcmp(arg, "list") == 0) {
+            for (size_t c = 0; c < CASE_COUNT; c++) {
+                printf("%s\n", cases[c].name);
+            }
+            return EXIT_SUCCESS;
+        }
+        if (strcmp(arg, "--quick") == 0) {
+            quick = 1;
+            continue;
+        }
+        if (strcmp(arg, "--cold") == 0) {
+            cold = 1;
+            continue;
+        }
+        if (strcmp(arg, "all") == 0) {
+            for (size_t c = 0; c < CASE_COUNT; c++) {
+                chosen[c] = &cases[c];
+            }
+            chosen_count = CASE_COUNT;
+            continue;
+        }
+        if (arg[0] != '-') {
+            const vs_case *c = find_case(arg);
+            if (c == NULL) {
+                fprintf(stderr, "bm: vs: unknown case '%s'\n", arg);
+                return 2;
+            }
+            if (chosen_count == CASE_COUNT) {
+                fprintf(stderr, "bm: vs: too many cases\n");
+                return 2;
+            }
+            chosen[chosen_count++] = c;
+            continue;
+        }
+        if (i + 1 == argc) {
+            fprintf(stderr, "bm: vs: %s needs a value\n", arg);
+            vs_usage(stderr);
+            return 2;
+        }
+        const char *value = argv[++i];
+        unsigned long count = 0;
+        if (strcmp(arg, "--size") == 0) {
+            uint64_t dims[3];
+            int dim_count = 0;
+            if (bm_apple_parse_size(value, dims, &dim_count) != BM_OK ||
+                strlen(sizes) + strlen(value) + 2 > sizeof sizes) {
+                fprintf(stderr,
+                        "bm: vs: --size wants n or MxNxK, not '%s'\n", value);
+                return 2;
+            }
+            strcat(sizes, sizes[0] != '\0' ? " " : "");
+            strcat(sizes, value);
+        } else if (strcmp(arg, "--reps") == 0) {
+            if (!parse_count(value, 100000, &count)) {
+                fprintf(stderr, "bm: vs: --reps wants a count from 1 to "
+                                "100000, not '%s'\n",
+                        value);
+                return 2;
+            }
+            session.reps = (uint32_t)count;
+        } else if (strcmp(arg, "--sweeps") == 0) {
+            if (!parse_count(value, 100, &count)) {
+                fprintf(stderr, "bm: vs: --sweeps wants a count from 1 to "
+                                "100, not '%s'\n",
+                        value);
+                return 2;
+            }
+            sweeps = count;
+        } else if (strcmp(arg, "--corrupt") == 0) {
+            if (strcmp(value, "base") == 0) {
+                session.corrupt = VS_BASE;
+            } else if (strcmp(value, "ours") == 0) {
+                session.corrupt = VS_OURS;
+            } else {
+                fprintf(stderr, "bm: vs: --corrupt wants base or ours, not "
+                                "'%s'\n",
+                        value);
+                return 2;
+            }
+        } else if (strcmp(arg, "--json-out") == 0) {
+            json_path = value;
+        } else {
+            fprintf(stderr, "bm: vs: unknown option '%s'\n", arg);
+            vs_usage(stderr);
+            return 2;
+        }
+    }
+    if (chosen_count == 0) {
+        fprintf(stderr, "bm: vs: name a case, all or list\n");
+        vs_usage(stderr);
+        return 2;
+    }
+    if (quick && session.reps == 0) {
+        session.reps = 10;
+    }
+
+    int exit_code = EXIT_SUCCESS;
+    char message[512] = "";
+    for (unsigned long sweep = 1; sweep <= sweeps && exit_code == 0;
+         sweep++) {
+        for (size_t c = 0; c < chosen_count && exit_code == 0; c++) {
+            char list[512];
+            snprintf(list, sizeof list, "%s",
+                     sizes[0] != '\0' ? sizes
+                     : quick          ? chosen[c]->quick
+                                      : chosen[c]->sizes);
+            char *save = NULL;
+            for (char *size = strtok_r(list, " ", &save); size != NULL;
+                 size = strtok_r(NULL, " ", &save)) {
+                bm_status status = BM_OK;
+                for (int mode = 0; mode <= cold && status == BM_OK; mode++) {
+                    status = run_one(&session, chosen[c], size, (int)sweep,
+                                     mode, message, sizeof message);
+                }
+                if (status != BM_OK) {
+                    fprintf(stderr, "bm: vs: %s\n", message);
+                    exit_code = status == BM_ERR_ARG ? 2 : EXIT_FAILURE;
+                    break;
+                }
+            }
+        }
+    }
+    if (session.count > 0 && print_table(&session, (int)sweeps) != BM_OK) {
+        fprintf(stderr, "bm: vs: cannot pool the sweeps\n");
+        exit_code = EXIT_FAILURE;
+    }
+    if (session.failed_checks > 0) {
+        fprintf(stderr, "bm: vs: %d result(s) failed the output check\n",
+                session.failed_checks);
+        exit_code = EXIT_FAILURE;
+    }
+    if (json_path != NULL && session.count > 0 &&
+        !write_document(json_path, &session)) {
+        exit_code = EXIT_FAILURE;
+    }
+    for (size_t r = 0; r < session.count; r++) {
+        bm_result_free(&session.results[r]);
+    }
+    free(session.results);
+    if (fflush(stdout) != 0) {
+        exit_code = EXIT_FAILURE;
+    }
+    return exit_code;
+}

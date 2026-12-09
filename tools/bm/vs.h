@@ -1,0 +1,139 @@
+// SPDX-License-Identifier: Apache-2.0
+#ifndef BM_TOOL_VS_H
+#define BM_TOOL_VS_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#include <baremetal/results.h>
+#include <baremetal/status.h>
+
+// The two implementations a head-to-head times: the base, which is Apple's
+// library or the reference the case names, and ours.
+enum { VS_BASE = 0, VS_OURS = 1 };
+
+// One (case, size) to set up.
+typedef struct vs_request {
+    const char *name;
+    uint64_t dims[3];
+    int dim_count;
+    // VS_BASE or VS_OURS to replace that side's first output with a NaN
+    // before its check, so the check must fail; -1 for neither.
+    int corrupt;
+} vs_request;
+
+// What a case's prepare hands back: both sides set up on the same input values,
+// each with its own copy of the inputs and its own outputs, and both outputs
+// already checked once.
+typedef struct vs_pair {
+    void *state;
+    // Runs calls back-to-back calls of side and stores the nanoseconds they
+    // took in *ns: the CPU counter around the calls, or a GPU case's own
+    // timestamps.
+    bm_status (*sample)(void *state, int side, uint32_t calls, uint64_t *ns);
+    // Releases state. Called once, after the run.
+    void (*release)(void *state);
+    // The ideal work of one call: one pass over the inputs and outputs, and
+    // the arithmetic the result needs.
+    double bytes;
+    double flops;
+    // Calls one hot sample times. A cold sample times one.
+    uint32_t calls;
+    // The call the base side makes. Against Apple's library it is the fastest
+    // of the public calls that compute the case, picked by a short timed trial
+    // of each; trials lists every candidate's median per call in ns.
+    char base_call[48];
+    char trials[192];
+    int check_pass[2];
+    char check[2][160];
+} vs_pair;
+
+// 1 when both sides' outputs passed their checks. A run in which either side,
+// ours included, gave a wrong output fails.
+int vs_checks_pass(const vs_pair *pair);
+
+// The base's time over ours: above 1 means ours is faster.
+double vs_ratio(double base_ns, double ours_ns);
+
+// The side whose block comes first in a turn: the base in even turns, ours
+// in odd ones, so each side follows the other equally often.
+int vs_first_side(uint64_t turn);
+
+// The most timed samples one block takes, and the most samples one warm-up
+// window keeps for its median.
+#define VS_MAX_BLOCK 4096
+
+// How a run times the two sides. Hot: a sample is pair->calls back-to-back
+// calls. Cold: a sample is one call after idle_ns asleep, long enough for the
+// pool's threads to stop spinning and sleep.
+typedef struct vs_block_policy {
+    int cold;
+    // A turn's first block takes timed samples until they number at least
+    // block_samples and cover at least block_ns, at most VS_MAX_BLOCK; the
+    // second block takes as many.
+    uint32_t block_samples;
+    uint64_t block_ns;
+    // Before its timed samples a block runs untimed samples of its own side
+    // in windows covering warm_ns each, at least one sample per window. It
+    // stops once the last three windows' median sample times agree within
+    // the fraction stable and the windows cover min_warm_ns, or once they
+    // cover max_warm_ns. A stable of 0 stops after one window.
+    uint64_t warm_ns;
+    double stable;
+    uint64_t min_warm_ns;
+    uint64_t max_warm_ns;
+    uint64_t idle_ns;
+} vs_block_policy;
+
+vs_block_policy vs_block_policy_hot(void);
+vs_block_policy vs_block_policy_cold(void);
+
+// The state of one run, for bm_run_samples through vs_runner_sample. Zero it,
+// then set pair and policy.
+typedef struct vs_runner {
+    vs_pair *pair;
+    vs_block_policy policy;
+    // Every timed base sample, in order.
+    bm_samples base;
+    // Ours' timed samples of the last turn not yet handed out, and the
+    // base's block of that turn before it joins base.
+    uint64_t queue[VS_MAX_BLOCK];
+    uint64_t base_block[VS_MAX_BLOCK];
+    uint32_t queued;
+    uint32_t next;
+    uint64_t turns;
+    // Untimed warm-up time per side, and the blocks whose warm-up hit
+    // max_warm_ns before the windows agreed.
+    uint64_t warm_ns[2];
+    uint64_t unsettled[2];
+    // Process CPU time, every thread, over each side's timed samples (and, in
+    // a cold run, the idle time after each, where the pool spins down), and
+    // the calls those samples made.
+    uint64_t cpu_ns[2];
+    uint64_t calls[2];
+} vs_runner;
+
+// A bm_run_samples workload that hands out ours' samples one at a time and
+// runs a turn whenever none is left: one block of each side, in the order
+// vs_first_side gives. Alternating blocks instead of single calls lets each
+// side be timed with its own buffers in cache and its own threads in the
+// state its previous calls left, whatever the other side did. The base's
+// samples go to runner->base.
+bm_status vs_runner_sample(void *ctx, uint64_t *ns);
+
+// Trims runner->base to the samples taken in step with ours' sampled ones:
+// drops the first warmup and keeps count.
+void vs_runner_trim(vs_runner *runner, uint32_t warmup, size_t count);
+
+// Sets up request, runs each side once on fresh inputs and checks its output
+// against a CPU reference, and fills pair. Returns BM_OK, or an error with the
+// reason in message; a failed prepare leaves nothing to release.
+typedef bm_status (*vs_prepare)(const vs_request *request, vs_pair *pair,
+                                char *message, size_t message_size);
+
+// Accelerate against our CPU routines, and ours single-threaded against ours
+// split, for the cases in cmd_vs.c that name it.
+bm_status vs_cpu_prepare(const vs_request *request, vs_pair *pair,
+                         char *message, size_t message_size);
+
+#endif

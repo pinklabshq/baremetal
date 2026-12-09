@@ -239,3 +239,11 @@ set_tests_properties(gemm_hw PROPERTIES LABELS hw TIMEOUT 300)
 bm_add_test(test_linalg SOURCES test_linalg.c)
 target_include_directories(test_linalg PRIVATE ${CMAKE_SOURCE_DIR}/src)
 add_test(NAME linalg_threads COMMAND test_linalg threads)
+# bm vs's block runner against a pair with fixed times, and vs_hw, every case
+# of bm vs once at a small size against Accelerate.
+bm_add_test(test_vs SOURCES test_vs.c ${CMAKE_SOURCE_DIR}/tools/bm/vs_run.c)
+target_include_directories(test_vs PRIVATE ${CMAKE_SOURCE_DIR}/tools/bm)
+target_compile_definitions(test_vs PRIVATE BM_BINARY="$<TARGET_FILE:bm>")
+add_dependencies(test_vs bm)
+add_test(NAME vs_hw COMMAND test_vs hw)
+set_tests_properties(vs_hw PROPERTIES LABELS hw)

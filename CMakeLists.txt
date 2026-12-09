@@ -88,6 +88,9 @@ set(BM_SOURCES
   tools/bm/apple_cpu.c
   tools/bm/cmd_cpu.c
   tools/bm/apple_ours.m
+  tools/bm/cmd_vs.c
+  tools/bm/vs_cpu.c
+  tools/bm/vs_run.c
 )
 
 add_library(baremetal SHARED ${BAREMETAL_SOURCES})
