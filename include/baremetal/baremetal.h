@@ -12,5 +12,6 @@
 #include <baremetal/isa.h>
 #include <baremetal/bandwidth.h>
 #include <baremetal/linalg.h>
+#include <baremetal/sme.h>
 
 #endif

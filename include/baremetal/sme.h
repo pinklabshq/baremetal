@@ -1,0 +1,73 @@
+// SPDX-License-Identifier: Apache-2.0
+#ifndef BAREMETAL_SME_H
+#define BAREMETAL_SME_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#include <baremetal/status.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+// float32 routines that run in streaming mode on the Scalable Matrix
+// Extension: the 512-bit streaming vectors, the ZA array and the FMOPA outer
+// product. Each call enters streaming mode on entry and leaves it on return,
+// so the caller's own code never runs streaming SVE. The loops are written for
+// a 512-bit streaming vector, as on the M4 family. Every routine needs FEAT_SME2
+// at that length; on another CPU a call faults or computes nonsense, so check
+// bm_sme_present first.
+
+// 1 when this CPU reports FEAT_SME2 and a 64-byte streaming vector
+// (hw.optional.arm.FEAT_SME2, hw.optional.arm.sme_max_svl_b), else 0.
+int bm_sme_present(void);
+
+// The streaming vector length in bytes, read in streaming mode. Only valid
+// when bm_sme_present() is 1.
+uint32_t bm_sme_vector_bytes(void);
+
+// c[i] = a[i] + b[i] for i below n, on the calling thread. Every element is
+// the one rounding of the sum. c may alias a or b exactly; no other overlap.
+void bm_sme_vadd(const float *a, const float *b, float *c, size_t n);
+
+// y[i] = a * x[i] + y[i] for i below n, on the calling thread, fused: each
+// element is fmaf(a, x[i], y[i]), with one exception in the sign of a zero.
+// Where y[i] is -0 and a * x[i] is -0, fmaf gives -0 and this gives +0 for
+// every element in a whole block of 512 (all but the last n % 512). x and y
+// must not overlap.
+void bm_sme_saxpy(size_t n, float a, const float *x, float *y);
+
+// The sum of x[i] * y[i] for i below n, on the calling thread, accumulated in
+// float32 with fused multiply-adds into 32 rows of the ZA array and added up
+// in a fixed order, so the result stays inside n * u * sum |x y| and is the
+// same on every call.
+float bm_sme_sdot(const float *x, const float *y, size_t n);
+
+// The most threads bm_sme_sgemm splits a call across, the caller included.
+#define BM_SME_MAX_THREADS 16
+
+// C = A * B for row-major float32 matrices, A m by k, B k by n and C m by n,
+// each densely packed (leading dimension k, n and n), for any shape. The
+// product accumulates in ZA tiles with FMOPA, one rounding per product and
+// sum, so every entry stays inside the worst-case bound for k terms.
+// threads is how many threads share the call, the caller included, from 1 to
+// BM_SME_MAX_THREADS; 0 picks bm_sme_sgemm_default_threads for the shape.
+// Helper threads are kept between calls. C must not overlap A or B. An m or n
+// of 0 writes nothing, and a k of 0 sets C to zeros.
+// Returns BM_OK; BM_ERR_ARG for a null matrix the shape reads or writes;
+// BM_ERR_RANGE for a thread count past BM_SME_MAX_THREADS or matrix bytes that
+// overflow a size_t; BM_ERR_UNSUPPORTED without FEAT_SME2; or BM_ERR_MEMORY
+// when the packed copy of A cannot be allocated. Every error leaves C
+// untouched.
+bm_status bm_sme_sgemm(size_t m, size_t n, size_t k, const float *a,
+                       const float *b, float *c, uint32_t threads);
+
+// The thread count bm_sme_sgemm uses for a shape when it is passed 0.
+uint32_t bm_sme_sgemm_default_threads(size_t m, size_t n, size_t k);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif

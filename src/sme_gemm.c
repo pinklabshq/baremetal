@@ -1,0 +1,432 @@
+// SPDX-License-Identifier: Apache-2.0
+#include <arm_sme.h>
+#include <stdatomic.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/sysctl.h>
+
+#include <baremetal/sme.h>
+
+#include "sme_pool.h"
+
+// One ZA tile holds 16 x 16 float32 sums at a 512-bit vector length. Two
+// arrangements of the four tiles cover the shapes:
+//   wide: one A vector against four B vectors, 16 rows x 64 columns of C per
+//         pass, for m up to 16;
+//   square: two A vectors against two B vectors, 32 x 32.
+// A is packed so that one k step of a block's rows is contiguous. The wide
+// arrangement reads B in place, one row segment per k step; the square one
+// packs a panel of B the same way, since its blocks of rows all pass over it.
+#define TILE 16u
+#define WIDE_COLS 64u
+#define SQUARE 32u
+// The k steps one pass accumulates before C goes back to memory: a block of
+// A is 32 x KC floats (32 KiB), and a packed panel of B KC x NC floats
+// (2 MiB) stays in the cluster's L2 while every block of rows passes over it.
+#define KC 256u
+#define NC 2048u
+
+// Chunks per thread: enough that a thread on a shared engine can hand work to
+// one on an idle engine, few enough that the square arrangement, which packs a
+// panel of B for every chunk, does not pack B many times over.
+#define CHUNKS_PER_PART 4u
+
+typedef struct gemm_job {
+    size_t m, n, k;
+    const float *a, *b;
+    float *c;
+    uint32_t parts;
+    int split_rows;
+    // The split dimension goes in chunks_per_part chunks per part of
+    // chunk_blocks blocks each. A part claims its own chunks first, so a
+    // repeated call finds its data in the same cluster's cache, then takes
+    // the others' unclaimed ones, so a thread sharing a matrix engine with
+    // another, or running on an efficiency core, does less of the work.
+    uint32_t chunks_per_part;
+    size_t chunk_blocks;
+    _Atomic uint32_t claimed[BM_SME_MAX_THREADS];
+    // One packing buffer per part, pack_floats apart: a block of A, then in
+    // the square arrangement a panel of B.
+    float *packs;
+    size_t pack_floats;
+} gemm_job;
+
+// Packs rows [0, rows) of A's columns [p0, p0 + kc) so that step p holds
+// width floats, rows past the end zero. Each 16 x 16 block goes into a ZA tile
+// by rows and comes out by columns, which transposes it.
+__arm_locally_streaming __arm_new("za")
+static void pack_a(const float *a, size_t lda, uint32_t rows, size_t p0,
+                   size_t kc, uint32_t width, float *out)
+{
+    const svbool_t all = svptrue_b32();
+    for (uint32_t g = 0; g < width; g += TILE) {
+        for (size_t q = 0; q < kc; q += TILE) {
+            const svbool_t cols = svwhilelt_b32_u64(q, kc);
+            for (uint32_t r = 0; r < TILE; r++) {
+                const uint32_t row = g + r;
+                if (row < rows) {
+                    svld1_hor_za32(0, r, cols, a + (size_t)row * lda + p0 + q);
+                } else {
+                    svld1_hor_za32(0, r, svpfalse_b(), a);
+                }
+            }
+            const size_t steps = kc - q < TILE ? kc - q : TILE;
+            for (uint32_t c = 0; c < steps; c++) {
+                svst1_ver_za32(0, c, all, out + (q + c) * width + g);
+            }
+        }
+    }
+}
+
+// Packs columns [0, cols) of rows [0, kc) of B, row stride ldb, into blocks
+// of 32 columns, each holding its kc rows of 32 floats in turn, the columns
+// past cols zero.
+static void pack_b(const float *b, size_t ldb, size_t kc, size_t cols,
+                   float *out)
+{
+    for (size_t j0 = 0; j0 < cols; j0 += SQUARE) {
+        const size_t width = cols - j0 < SQUARE ? cols - j0 : SQUARE;
+        for (size_t p = 0; p < kc; p++) {
+            float *dst = out + p * SQUARE;
+            memcpy(dst, b + p * ldb + j0, width * sizeof(float));
+            for (size_t j = width; j < SQUARE; j++) {
+                dst[j] = 0.0f;
+            }
+        }
+        out += kc * SQUARE;
+    }
+}
+
+// The row of C a tile slice maps to, or C itself with no element on for a row past
+// the block, so a predicated load or store never touches memory it must not.
+#define ROW_AT(r) ((r) < rows ? c + (size_t)(r) * ldc : c)
+#define ON_AT(r, pred) ((r) < rows ? (pred) : svpfalse_b())
+
+#define WIDE_STEP(zn, zm)                                                      \
+    do {                                                                       \
+        svmopa_za32_f32_m(0, all, all, zn, svget4(zm, 0));                     \
+        svmopa_za32_f32_m(1, all, all, zn, svget4(zm, 1));                     \
+        svmopa_za32_f32_m(2, all, all, zn, svget4(zm, 2));                     \
+        svmopa_za32_f32_m(3, all, all, zn, svget4(zm, 3));                     \
+    } while (0)
+
+// C[0..rows) x [0..64) (+)= Ap * B for kc steps, four tiles side by side.
+static inline __attribute__((always_inline)) void
+wide_block(const float *ap, const float *b, size_t ldb, float *c, size_t ldc,
+           uint32_t rows, size_t cols, size_t kc, int accumulate)
+    __arm_streaming __arm_inout("za")
+{
+    const svbool_t all = svptrue_b32();
+    const svcount_t live = svwhilelt_c32_u64(0, cols, 4);
+    const svbool_t on0 = svwhilelt_b32_u64(0, cols);
+    const svbool_t on1 = svwhilelt_b32_u64(TILE, cols);
+    const svbool_t on2 = svwhilelt_b32_u64(2 * TILE, cols);
+    const svbool_t on3 = svwhilelt_b32_u64(3 * TILE, cols);
+    if (accumulate) {
+        for (uint32_t r = 0; r < TILE; r++) {
+            const float *row = ROW_AT(r);
+            svld1_hor_za32(0, r, ON_AT(r, on0), row);
+            svld1_hor_za32(1, r, ON_AT(r, on1), row + TILE);
+            svld1_hor_za32(2, r, ON_AT(r, on2), row + 2 * TILE);
+            svld1_hor_za32(3, r, ON_AT(r, on3), row + 3 * TILE);
+        }
+    } else {
+        svzero_za();
+    }
+    size_t p = 0;
+    for (; p + 4 <= kc; p += 4) {
+        const svfloat32x4_t zn = svld1_f32_x4(svptrue_c32(), ap + p * TILE);
+        const svfloat32x4_t zm0 = svld1_f32_x4(live, b + p * ldb);
+        const svfloat32x4_t zm1 = svld1_f32_x4(live, b + (p + 1) * ldb);
+        const svfloat32x4_t zm2 = svld1_f32_x4(live, b + (p + 2) * ldb);
+        const svfloat32x4_t zm3 = svld1_f32_x4(live, b + (p + 3) * ldb);
+        WIDE_STEP(svget4(zn, 0), zm0);
+        WIDE_STEP(svget4(zn, 1), zm1);
+        WIDE_STEP(svget4(zn, 2), zm2);
+        WIDE_STEP(svget4(zn, 3), zm3);
+    }
+    for (; p < kc; p++) {
+        const svfloat32_t zn = svld1_f32(all, ap + p * TILE);
+        const svfloat32x4_t zm = svld1_f32_x4(live, b + p * ldb);
+        WIDE_STEP(zn, zm);
+    }
+    for (uint32_t r = 0; r < rows; r++) {
+        float *row = c + (size_t)r * ldc;
+        svst1_hor_za32(0, r, on0, row);
+        svst1_hor_za32(1, r, on1, row + TILE);
+        svst1_hor_za32(2, r, on2, row + 2 * TILE);
+        svst1_hor_za32(3, r, on3, row + 3 * TILE);
+    }
+}
+
+#define SQUARE_STEP(zn0, zn1, zm0, zm1)                                        \
+    do {                                                                       \
+        svmopa_za32_f32_m(0, all, all, zn0, zm0);                              \
+        svmopa_za32_f32_m(1, all, all, zn0, zm1);                              \
+        svmopa_za32_f32_m(2, all, all, zn1, zm0);                              \
+        svmopa_za32_f32_m(3, all, all, zn1, zm1);                              \
+    } while (0)
+
+// Two k steps from four-register loads of A and B, 2 x 32 floats each.
+#define SQUARE_PAIR(zn, zm)                                                    \
+    do {                                                                       \
+        SQUARE_STEP(svget4(zn, 0), svget4(zn, 1), svget4(zm, 0),               \
+                    svget4(zm, 1));                                            \
+        SQUARE_STEP(svget4(zn, 2), svget4(zn, 3), svget4(zm, 2),               \
+                    svget4(zm, 3));                                            \
+    } while (0)
+
+// C[0..rows) x [0..32) (+)= Ap * Bp for kc steps, both packed 32 floats a
+// step, tiles in a 2 x 2 square: tiles 0 and 1 hold rows 0 to 15, tiles 2
+// and 3 rows 16 to 31.
+static inline __attribute__((always_inline)) void
+square_block(const float *ap, const float *bp, float *c, size_t ldc,
+             uint32_t rows, size_t cols, size_t kc, int accumulate, int last)
+    __arm_streaming __arm_inout("za")
+{
+    const svbool_t all = svptrue_b32();
+    const svbool_t left = svwhilelt_b32_u64(0, cols);
+    const svbool_t right = svwhilelt_b32_u64(TILE, cols);
+    if (accumulate) {
+        for (uint32_t r = 0; r < TILE; r++) {
+            const float *top = ROW_AT(r);
+            const float *bottom = ROW_AT(r + TILE);
+            svld1_hor_za32(0, r, ON_AT(r, left), top);
+            svld1_hor_za32(1, r, ON_AT(r, right), top + TILE);
+            svld1_hor_za32(2, r, ON_AT(r + TILE, left), bottom);
+            svld1_hor_za32(3, r, ON_AT(r + TILE, right), bottom + TILE);
+        }
+    } else {
+        svzero_za();
+    }
+    const svcount_t full = svptrue_c32();
+    size_t p = 0;
+    if (kc >= 4) {
+        // Two sets of registers take turns: the loads for the next two steps
+        // go out before this pair's outer products, so the matrix engine does
+        // not wait on them, and nothing is copied between registers.
+        svfloat32x4_t zn0 = svld1_f32_x4(full, ap);
+        svfloat32x4_t zm0 = svld1_f32_x4(full, bp);
+        for (; p + 6 <= kc; p += 4) {
+            const svfloat32x4_t zn1 =
+                svld1_f32_x4(full, ap + (p + 2) * SQUARE);
+            const svfloat32x4_t zm1 =
+                svld1_f32_x4(full, bp + (p + 2) * SQUARE);
+            SQUARE_PAIR(zn0, zm0);
+            zn0 = svld1_f32_x4(full, ap + (p + 4) * SQUARE);
+            zm0 = svld1_f32_x4(full, bp + (p + 4) * SQUARE);
+            SQUARE_PAIR(zn1, zm1);
+        }
+        SQUARE_PAIR(zn0, zm0);
+        p += 2;
+    }
+    for (; p < kc; p++) {
+        const svfloat32x2_t zn = svld1_f32_x2(full, ap + p * SQUARE);
+        const svfloat32x2_t zm = svld1_f32_x2(full, bp + p * SQUARE);
+        SQUARE_STEP(svget2(zn, 0), svget2(zn, 1), svget2(zm, 0),
+                    svget2(zm, 1));
+    }
+    if (last && cols >= SQUARE) {
+        // The last pass writes each row of C around the cache: C is not read
+        // again here, and a plain store would first read the line in.
+        const svfloat32_t none = svundef_f32();
+        for (uint32_t r = 0; r < TILE && r < rows; r++) {
+            svstnt1_f32_x2(full, c + (size_t)r * ldc,
+                           svcreate2(svread_hor_za32_f32_m(none, all, 0, r),
+                                     svread_hor_za32_f32_m(none, all, 1, r)));
+        }
+        for (uint32_t r = 0; r + TILE < rows; r++) {
+            svstnt1_f32_x2(full, c + (size_t)(r + TILE) * ldc,
+                           svcreate2(svread_hor_za32_f32_m(none, all, 2, r),
+                                     svread_hor_za32_f32_m(none, all, 3, r)));
+        }
+        return;
+    }
+    for (uint32_t r = 0; r < TILE; r++) {
+        float *top = ROW_AT(r);
+        float *bottom = ROW_AT(r + TILE);
+        svst1_hor_za32(0, r, ON_AT(r, left), top);
+        svst1_hor_za32(1, r, ON_AT(r, right), top + TILE);
+        svst1_hor_za32(2, r, ON_AT(r + TILE, left), bottom);
+        svst1_hor_za32(3, r, ON_AT(r + TILE, right), bottom + TILE);
+    }
+}
+
+// A row of blocks in one stay in streaming mode: entering it with ZA costs
+// about 16 ns, as much as a short block's arithmetic.
+__arm_locally_streaming __arm_new("za")
+static void wide_panel(const float *ap, const float *b, size_t ldb, float *c,
+                       size_t ldc, uint32_t rows, size_t cols, size_t kc,
+                       int accumulate)
+{
+    for (size_t j = 0; j < cols; j += WIDE_COLS) {
+        wide_block(ap, b + j, ldb, c + j, ldc, rows, cols - j, kc, accumulate);
+    }
+}
+
+__arm_locally_streaming __arm_new("za")
+static void square_panel(const float *ap, const float *bp, float *c,
+                         size_t ldc, uint32_t rows, size_t cols, size_t kc,
+                         int accumulate, int last)
+{
+    for (size_t j = 0; j < cols; j += SQUARE) {
+        square_block(ap, bp + j * kc, c + j, ldc, rows, cols - j, kc,
+                     accumulate, last);
+    }
+}
+
+// C rows [r0, r1) and columns [c0, c1) of the product.
+static void gemm_rect(const gemm_job *job, float *ap, size_t r0, size_t r1,
+                      size_t c0, size_t c1)
+{
+    const size_t n = job->n, k = job->k;
+    if (r0 >= r1 || c0 >= c1) {
+        return;
+    }
+    if (k == 0) {
+        for (size_t r = r0; r < r1; r++) {
+            memset(job->c + r * n + c0, 0, (c1 - c0) * sizeof(float));
+        }
+        return;
+    }
+    if (r1 - r0 <= TILE) {
+        const uint32_t rows = (uint32_t)(r1 - r0);
+        for (size_t p0 = 0; p0 < k; p0 += KC) {
+            const size_t kc = k - p0 < KC ? k - p0 : KC;
+            pack_a(job->a + r0 * k, k, rows, p0, kc, TILE, ap);
+            wide_panel(ap, job->b + p0 * n + c0, n, job->c + r0 * n + c0, n,
+                       rows, c1 - c0, kc, p0 > 0);
+        }
+        return;
+    }
+    float *bp = ap + (k < KC ? k : KC) * SQUARE;
+    for (size_t jc = c0; jc < c1; jc += NC) {
+        const size_t nc = c1 - jc < NC ? c1 - jc : NC;
+        for (size_t p0 = 0; p0 < k; p0 += KC) {
+            const size_t kc = k - p0 < KC ? k - p0 : KC;
+            pack_b(job->b + p0 * n + jc, n, kc, nc, bp);
+            for (size_t i0 = r0; i0 < r1; i0 += SQUARE) {
+                const uint32_t rows =
+                    (uint32_t)(r1 - i0 < SQUARE ? r1 - i0 : SQUARE);
+                pack_a(job->a + i0 * k, k, rows, p0, kc, SQUARE, ap);
+                square_panel(ap, bp, job->c + i0 * n + jc, n, rows, nc, kc,
+                             p0 > 0, p0 + kc == k);
+            }
+        }
+    }
+}
+
+static void gemm_chunk(gemm_job *job, float *ap, size_t chunk)
+{
+    const size_t span = job->split_rows ? job->m : job->n;
+    const size_t align = job->split_rows ? SQUARE : WIDE_COLS;
+    const size_t lo = chunk * job->chunk_blocks * align;
+    if (lo >= span) {
+        return;
+    }
+    const size_t room = span - lo;
+    const size_t width = job->chunk_blocks * align;
+    const size_t hi = lo + (room < width ? room : width);
+    if (job->split_rows) {
+        gemm_rect(job, ap, lo, hi, 0, job->n);
+    } else {
+        gemm_rect(job, ap, 0, job->m, lo, hi);
+    }
+}
+
+static void gemm_part(void *ctx, uint32_t index)
+{
+    gemm_job *job = ctx;
+    float *ap = job->packs + job->pack_floats * index;
+    for (uint32_t i = 0; i < job->parts; i++) {
+        const uint32_t owner = (index + i) % job->parts;
+        for (;;) {
+            const uint32_t own = atomic_fetch_add_explicit(
+                &job->claimed[owner], 1, memory_order_relaxed);
+            if (own >= job->chunks_per_part) {
+                break;
+            }
+            gemm_chunk(job, ap, (size_t)owner * job->chunks_per_part + own);
+        }
+    }
+}
+
+uint32_t bm_sme_sgemm_default_threads(size_t m, size_t n, size_t k)
+{
+    // From thread sweeps of 1 to 10 threads on the M4 Pro, which has one
+    // matrix engine per performance cluster:
+    // - below about 4 Mflop the wake-up and the join cost more than a second
+    //   engine saves;
+    // - a shape bound by memory (m up to 16, or k up to 32) ran fastest on
+    //   every performance core, which keep more loads and stores in flight;
+    // - a shape bound by arithmetic ran fastest on two threads, one per engine,
+    //   up to 1024^3, and on five at 4096^3.
+    const double flops = 2.0 * (double)m * (double)n * (double)k;
+    if (flops < 4.0e6) {
+        return 1;
+    }
+    if (m > TILE && k > 32) {
+        return flops < 1.0e10 ? 2 : 5;
+    }
+    int cores = 0;
+    size_t size = sizeof cores;
+    if (sysctlbyname("hw.perflevel0.logicalcpu", &cores, &size, NULL, 0) != 0 ||
+        cores < 1) {
+        return 2;
+    }
+    return cores < BM_SME_MAX_THREADS ? (uint32_t)cores : BM_SME_MAX_THREADS;
+}
+
+bm_status bm_sme_sgemm(size_t m, size_t n, size_t k, const float *a,
+                       const float *b, float *c, uint32_t threads)
+{
+    if (threads > BM_SME_MAX_THREADS) {
+        return BM_ERR_RANGE;
+    }
+    if (m == 0 || n == 0) {
+        return BM_OK;
+    }
+    if (c == NULL || (k > 0 && (a == NULL || b == NULL))) {
+        return BM_ERR_ARG;
+    }
+    if (m > SIZE_MAX / sizeof(float) / n ||
+        (k > 0 && (m > SIZE_MAX / sizeof(float) / k ||
+                   k > SIZE_MAX / sizeof(float) / n))) {
+        return BM_ERR_RANGE;
+    }
+    if (!bm_sme_present()) {
+        return BM_ERR_UNSUPPORTED;
+    }
+    if (threads == 0) {
+        threads = bm_sme_sgemm_default_threads(m, n, k);
+    }
+    gemm_job job = {
+        .m = m, .n = n, .k = k, .a = a, .b = b, .c = c,
+        .split_rows = m > TILE && m >= n,
+    };
+    const size_t span = job.split_rows ? m : n;
+    const size_t align = job.split_rows ? SQUARE : WIDE_COLS;
+    const size_t blocks = (span + align - 1) / align;
+    job.parts = threads < blocks ? threads : (uint32_t)blocks;
+    job.chunks_per_part = job.parts == 1 ? 1 : CHUNKS_PER_PART;
+    const size_t chunks = (size_t)job.parts * job.chunks_per_part;
+    job.chunk_blocks = (blocks + chunks - 1) / chunks;
+    for (uint32_t i = 0; i < BM_SME_MAX_THREADS; i++) {
+        atomic_init(&job.claimed[i], 0);
+    }
+    const size_t kc = k < KC ? k : KC;
+    job.pack_floats = kc * SQUARE;
+    if (m > TILE) {
+        const size_t cols = job.split_rows ? n : job.chunk_blocks * align;
+        const size_t panel =
+            cols < NC ? (cols + SQUARE - 1) / SQUARE * SQUARE : NC;
+        job.pack_floats += kc * panel;
+    }
+    job.packs = malloc((job.pack_floats * job.parts + 1) * sizeof(float));
+    if (job.packs == NULL) {
+        return BM_ERR_MEMORY;
+    }
+    bm_sme_pool_run(gemm_part, &job, job.parts);
+    free(job.packs);
+    return BM_OK;
+}

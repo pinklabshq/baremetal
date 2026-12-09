@@ -67,6 +67,9 @@ set(BAREMETAL_SOURCES
   src/linalg_pool.c
   src/sgemm_skinny.c
   src/suite.c
+  src/sme.c
+  src/sme_gemm.c
+  src/sme_pool.c
 )
 
 # One line per tool source file. Each subcommand adds its own cmd_<name>.c.
@@ -94,6 +97,12 @@ set(BM_SOURCES
   tools/bm/vs_run.c
   tools/bm/cmd_run.c
 )
+
+# Streaming-mode code needs the M4's SME2. -mcpu=apple-m4 enables it only
+# inside streaming functions; an -march with +sme2 would also emit SVE in
+# normal mode, which this CPU does not run.
+set_source_files_properties(src/sme.c src/sme_gemm.c
+  PROPERTIES COMPILE_OPTIONS -mcpu=apple-m4)
 
 add_library(baremetal SHARED ${BAREMETAL_SOURCES})
 set_target_properties(baremetal PROPERTIES

@@ -264,3 +264,30 @@ add_test(NAME validate_fixtures COMMAND test_suite fixtures)
 set_tests_properties(validate_fixtures PROPERTIES SKIP_RETURN_CODE 77)
 add_test(NAME suite_hw COMMAND test_suite hw)
 set_tests_properties(suite_hw PROPERTIES LABELS hw SKIP_RETURN_CODE 77)
+
+# Built with -mcpu=apple-m4, the flag the streaming sources use: it allows SME2
+# only inside streaming functions, so if it let SVE into normal code anywhere
+# in the test or the library, the run would fault here on the CPU that has no
+# normal-mode SVE. check_streaming reads the instructions for the same thing.
+# The pool is built into the test beside the library's own copy, since it is
+# not exported and its join is what one of the checks is about.
+bm_add_test(test_sme SOURCES test_sme.c ${CMAKE_SOURCE_DIR}/src/sme_pool.c)
+target_compile_options(test_sme PRIVATE -mcpu=apple-m4)
+target_include_directories(test_sme PRIVATE ${CMAKE_SOURCE_DIR}/src)
+set_tests_properties(test_sme PROPERTIES SKIP_RETURN_CODE 77)
+# An instrumented build wraps every call the sanitizer inserts in smstop and
+# smstart, so reading instructions in order no longer says which mode one runs
+# in; test_sme, which runs in that build too, is what holds streaming mode
+# there.
+if(NOT CMAKE_C_FLAGS MATCHES "-fsanitize")
+  add_test(NAME sme_streaming_only
+    COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/check_streaming.sh
+            $<TARGET_FILE:baremetal> $<TARGET_FILE:bm> $<TARGET_FILE:test_sme>)
+  set_tests_properties(sme_streaming_only PROPERTIES SKIP_RETURN_CODE 77)
+endif()
+# The listings under tests/sme say the check itself works: it must reject SVE
+# under an smstart za alone and after the smstop, and accept it between them.
+add_test(NAME sme_streaming_controls
+  COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/check_streaming_controls.sh
+          ${CMAKE_CURRENT_SOURCE_DIR}/check_streaming.sh)
+set_tests_properties(sme_streaming_controls PROPERTIES SKIP_RETURN_CODE 77)

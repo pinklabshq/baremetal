@@ -1,0 +1,335 @@
+// SPDX-License-Identifier: Apache-2.0
+#include <math.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+#include <baremetal/sme.h>
+#include <baremetal/timing.h>
+
+#include "sme_pool.h"
+
+static int failures;
+
+#define CHECK(cond)                                                            \
+    do {                                                                       \
+        if (!(cond)) {                                                         \
+            fprintf(stderr, "%s:%d: check failed: %s\n", __FILE__, __LINE__,   \
+                    #cond);                                                    \
+            failures++;                                                        \
+        }                                                                      \
+    } while (0)
+
+#define U_F32 (1.0 / 16777216.0)
+#define CANARY 8
+#define CANARY_BITS 0x7fc0dead
+
+static uint32_t rng = 12345;
+
+static uint32_t next_random(void)
+{
+    rng ^= rng << 13;
+    rng ^= rng >> 17;
+    rng ^= rng << 5;
+    return rng;
+}
+
+// Values in [-1, 1) using all 24 bits of the significand, so a product is not
+// exact in float32 and an unfused multiply-add gives a different answer.
+static float full_mantissa(void)
+{
+    return (float)(next_random() >> 8) * (1.0f / 8388608.0f) - 1.0f;
+}
+
+// A buffer of n floats starting offset floats into an allocation, with
+// CANARY words on both sides.
+typedef struct guarded {
+    float *base;
+    float *p;
+    size_t n;
+} guarded;
+
+static guarded guarded_alloc(size_t n, size_t offset)
+{
+    guarded g;
+    g.n = n;
+    g.base = malloc((n + 2 * CANARY + offset) * sizeof(float));
+    g.p = g.base + CANARY + offset;
+    for (size_t i = 0; i < CANARY; i++) {
+        uint32_t bits = CANARY_BITS;
+        memcpy(&g.p[-1 - (ptrdiff_t)i], &bits, sizeof bits);
+        memcpy(&g.p[n + i], &bits, sizeof bits);
+    }
+    return g;
+}
+
+static int guarded_intact(const guarded *g)
+{
+    for (size_t i = 0; i < CANARY; i++) {
+        uint32_t lo, hi;
+        memcpy(&lo, &g->p[-1 - (ptrdiff_t)i], sizeof lo);
+        memcpy(&hi, &g->p[g->n + i], sizeof hi);
+        if (lo != CANARY_BITS || hi != CANARY_BITS) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static const size_t sizes[] = {0,   1,   2,   3,   15,  16,  17,  63,  64,
+                               65,  127, 128, 129, 511, 512, 513, 1000, 1023,
+                               1024, 1025, 4099, 65537, 262147};
+
+static void test_streams(size_t n, size_t offset)
+{
+    guarded x = guarded_alloc(n, offset);
+    guarded y = guarded_alloc(n, (offset + 1) % 4);
+    guarded z = guarded_alloc(n, (offset + 3) % 4);
+    for (size_t i = 0; i < n; i++) {
+        x.p[i] = full_mantissa();
+        y.p[i] = full_mantissa();
+    }
+
+    bm_sme_vadd(x.p, y.p, z.p, n);
+    size_t bad = 0;
+    for (size_t i = 0; i < n; i++) {
+        bad += z.p[i] != x.p[i] + y.p[i];
+    }
+    CHECK(bad == 0);
+    CHECK(guarded_intact(&z));
+
+    float *copy = malloc((n + 1) * sizeof(float));
+    memcpy(copy, x.p, n * sizeof(float));
+    bm_sme_vadd(copy, y.p, copy, n);
+    bad = 0;
+    for (size_t i = 0; i < n; i++) {
+        bad += copy[i] != x.p[i] + y.p[i];
+    }
+    CHECK(bad == 0);
+
+    memcpy(z.p, y.p, n * sizeof(float));
+    bm_sme_saxpy(n, 0.7f, x.p, z.p);
+    size_t fused = 0, separate = 0;
+    for (size_t i = 0; i < n; i++) {
+        const volatile float product = 0.7f * x.p[i];
+        fused += z.p[i] == fmaf(0.7f, x.p[i], y.p[i]);
+        separate += z.p[i] == product + y.p[i];
+    }
+    CHECK(fused == n);
+    if (n >= 64) {
+        CHECK(separate < n);
+    }
+    CHECK(guarded_intact(&z));
+
+    double reference = 0.0, magnitude = 0.0;
+    for (size_t i = 0; i < n; i++) {
+        reference += (double)x.p[i] * y.p[i];
+        magnitude += fabs((double)x.p[i] * y.p[i]);
+    }
+    const float dot = bm_sme_sdot(x.p, y.p, n);
+    CHECK(fabs(dot - reference) <=
+          (double)n * U_F32 * magnitude + U_F32 * fabs(reference));
+    const float again = bm_sme_sdot(x.p, y.p, n);
+    CHECK(memcmp(&dot, &again, sizeof dot) == 0);
+    CHECK(guarded_intact(&x) && guarded_intact(&y));
+
+    free(copy);
+    free(x.base);
+    free(y.base);
+    free(z.base);
+}
+
+// The one place saxpy is not fmaf bit for bit: -0 + -0 inside a block of
+// 512 comes out +0. Past the last whole block it is -0, as fmaf gives.
+static void test_saxpy_negative_zero(void)
+{
+    const size_t n = 600;
+    float *x = malloc(n * sizeof(float));
+    float *y = malloc(n * sizeof(float));
+    for (size_t i = 0; i < n; i++) {
+        x[i] = -0.0f;
+        y[i] = -0.0f;
+    }
+    bm_sme_saxpy(n, 0.5f, x, y);
+    CHECK(y[0] == 0.0f && !signbit(y[0]));
+    CHECK(y[511] == 0.0f && !signbit(y[511]));
+    CHECK(y[512] == 0.0f && signbit(y[512]));
+    CHECK(signbit(fmaf(0.5f, -0.0f, -0.0f)));
+    free(x);
+    free(y);
+}
+
+// A sum whose terms cancel: every partial sum in any order is an integer of
+// at most 2^24, so the result must be exact.
+static void test_sdot_exact(void)
+{
+    const size_t n = 100003;
+    float *x = malloc(n * sizeof(float));
+    float *y = malloc(n * sizeof(float));
+    double reference = 0.0;
+    for (size_t i = 0; i < n; i++) {
+        x[i] = (float)((int)(next_random() % 64) - 32);
+        y[i] = (float)((int)(next_random() % 5) - 2);
+        reference += (double)x[i] * y[i];
+    }
+    CHECK(bm_sme_sdot(x, y, n) == (float)reference);
+    free(x);
+    free(y);
+}
+
+static int check_gemm(size_t m, size_t n, size_t k, uint32_t threads)
+{
+    guarded a = guarded_alloc(m * k, 1);
+    guarded b = guarded_alloc(k * n, 2);
+    guarded c = guarded_alloc(m * n, 3);
+    for (size_t i = 0; i < m * k; i++) {
+        a.p[i] = full_mantissa();
+    }
+    for (size_t i = 0; i < k * n; i++) {
+        b.p[i] = full_mantissa();
+    }
+    for (size_t i = 0; i < m * n; i++) {
+        c.p[i] = NAN;
+    }
+    int failed = bm_sme_sgemm(m, n, k, a.p, b.p, c.p, threads) != BM_OK;
+    for (size_t i = 0; i < m && !failed; i++) {
+        for (size_t j = 0; j < n; j++) {
+            double reference = 0.0, magnitude = 0.0;
+            for (size_t p = 0; p < k; p++) {
+                const double t = (double)a.p[i * k + p] * b.p[p * n + j];
+                reference += t;
+                magnitude += fabs(t);
+            }
+            const double got = c.p[i * n + j];
+            if (!(fabs(got - reference) <=
+                  (double)k * U_F32 * magnitude + U_F32 * fabs(reference))) {
+                fprintf(stderr, "sgemm %zux%zux%zu threads %u: C[%zu][%zu] = "
+                        "%.9g, want %.9g\n", m, n, k, threads, i, j, got,
+                        reference);
+                failed = 1;
+                break;
+            }
+        }
+    }
+    failed |= !guarded_intact(&c);
+    free(a.base);
+    free(b.base);
+    free(c.base);
+    return failed;
+}
+
+static void test_gemm(void)
+{
+    static const size_t dims[] = {1, 2, 7, 8, 15, 16, 17, 31, 32, 33, 63, 64, 65};
+    const size_t count = sizeof dims / sizeof dims[0];
+    int failed = 0;
+    for (size_t i = 0; i < count; i++) {
+        for (size_t j = 0; j < count; j++) {
+            for (size_t l = 0; l < count; l += 2) {
+                failed += check_gemm(dims[i], dims[j], dims[l], 1);
+            }
+        }
+    }
+    CHECK(failed == 0);
+
+    // k past one accumulation pass, so C is reloaded into ZA; and splits
+    // across threads by rows and by columns, more threads than blocks, and
+    // more threads than the pool has helpers for.
+    static const size_t shapes[][4] = {
+        {33, 47, 257, 1},  {33, 47, 600, 2},   {8, 300, 513, 2},
+        {300, 8, 513, 3},  {130, 140, 700, 4}, {16, 1024, 129, 2},
+        {200, 77, 17, 16}, {3, 5, 7, 16},      {97, 1, 1025, 2},
+        {1, 97, 1025, 2},  {100, 100, 1, 0},   {64, 2000, 3, 0},
+    };
+    failed = 0;
+    for (size_t s = 0; s < sizeof shapes / sizeof shapes[0]; s++) {
+        failed += check_gemm(shapes[s][0], shapes[s][1], shapes[s][2],
+                             (uint32_t)shapes[s][3]);
+    }
+    CHECK(failed == 0);
+
+    float c[6] = {1, 2, 3, 4, 5, 6};
+    CHECK(bm_sme_sgemm(2, 3, 0, NULL, NULL, c, 1) == BM_OK);
+    for (int i = 0; i < 6; i++) {
+        CHECK(c[i] == 0.0f);
+    }
+    float a[4] = {1, 2, 3, 4}, b[4] = {1, 0, 0, 1};
+    c[0] = 9.0f;
+    CHECK(bm_sme_sgemm(0, 2, 2, a, b, c, 1) == BM_OK);
+    CHECK(bm_sme_sgemm(2, 0, 2, a, b, c, 1) == BM_OK);
+    CHECK(c[0] == 9.0f);
+    CHECK(bm_sme_sgemm(2, 2, 2, NULL, b, c, 1) == BM_ERR_ARG);
+    CHECK(bm_sme_sgemm(2, 2, 2, a, NULL, c, 1) == BM_ERR_ARG);
+    CHECK(bm_sme_sgemm(2, 2, 2, a, b, NULL, 1) == BM_ERR_ARG);
+    CHECK(bm_sme_sgemm(2, 2, 2, a, b, c, BM_SME_MAX_THREADS + 1) ==
+          BM_ERR_RANGE);
+    CHECK(bm_sme_sgemm(SIZE_MAX / 2, 4, 4, a, b, c, 1) == BM_ERR_RANGE);
+    CHECK(c[0] == 9.0f);
+    CHECK(bm_sme_sgemm(2, 2, 2, a, b, c, 1) == BM_OK);
+    CHECK(c[0] == 1.0f && c[1] == 2.0f && c[2] == 3.0f && c[3] == 4.0f);
+
+    CHECK(bm_sme_sgemm_default_threads(16, 16, 16) == 1);
+    CHECK(bm_sme_sgemm_default_threads(4096, 4096, 4096) >= 1);
+    CHECK(bm_sme_sgemm_default_threads(4096, 4096, 4096) <= BM_SME_MAX_THREADS);
+}
+
+// One part of a pool call: long enough that no helper can have finished by the
+// time a call that does not wait for them returns.
+typedef struct pool_probe {
+    uint32_t runs;
+    unsigned char written[BM_SME_MAX_THREADS];
+} pool_probe;
+
+static void pool_part(void *ctx, uint32_t index)
+{
+    pool_probe *probe = ctx;
+    const uint64_t until = bm_cpu_now_ns() + 200000;
+    while (bm_cpu_now_ns() < until) {
+    }
+    probe->written[index] = 1;
+    __atomic_fetch_add(&probe->runs, 1, __ATOMIC_RELEASE);
+}
+
+// A pool call returns only once every part it started has finished. A caller
+// that stopped waiting would give back a product whose rows are still being
+// written and free the buffers the helpers are reading.
+static void test_pool_join(void)
+{
+    for (uint32_t parts = 2; parts <= 5; parts++) {
+        pool_probe probe;
+        memset(&probe, 0, sizeof probe);
+        bm_sme_pool_run(pool_part, &probe, parts);
+        CHECK(__atomic_load_n(&probe.runs, __ATOMIC_ACQUIRE) == parts);
+        uint32_t written = 0;
+        for (uint32_t i = 0; i < parts; i++) {
+            written += probe.written[i];
+        }
+        CHECK(written == parts);
+    }
+}
+
+int main(void)
+{
+    if (!bm_sme_present()) {
+        fprintf(stderr, "no SME2 on this CPU\n");
+        return 77;
+    }
+    CHECK(bm_sme_vector_bytes() == 64);
+    for (size_t s = 0; s < sizeof sizes / sizeof sizes[0]; s++) {
+        for (size_t offset = 0; offset < 4; offset++) {
+            test_streams(sizes[s], offset);
+        }
+    }
+    test_saxpy_negative_zero();
+    test_sdot_exact();
+    test_gemm();
+    test_pool_join();
+    if (failures != 0) {
+        fprintf(stderr, "%d checks failed\n", failures);
+        return 1;
+    }
+    printf("sme: all checks passed\n");
+    return 0;
+}
