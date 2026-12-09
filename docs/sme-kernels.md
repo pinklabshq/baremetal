@@ -453,3 +453,47 @@ Against Accelerate's fastest call, from the table:
   time than Accelerate for the same call even when it wins: 4096x4096x17 uses
   4.43 ms against 2.10 ms for 0.48 times the wall time, and 8x4096x4096 4.22
   against 2.83 ms.
+
+## What a narrow B costs now: the width of the transposing pass
+
+The narrow product still transposes A, so it is bound by that copy rather than
+by the outer products. The copy reads sixteen rows of A per pass, sixteen
+floats from each, so the number of k steps a pass packs decides how much of
+each row it reads at once. Measured on one thread at 4096x32x4096, where the
+packed panel stays in cache either way:
+
+| k steps packed per pass | one thread | GiB/s of A |
+|---|---|---|
+| 256 (what every other shape packs) | 5.05 ms | 12.6 |
+| 512 | 4.24 ms | 15.0 |
+| 1024 | 3.70 ms | 17.3 |
+| 2048 | 3.43 ms | 18.6 |
+
+For scale, a plain sequential read of the same 64 MiB on one thread takes
+1.06 ms (60 GB/s), the same read in 1024-float segments 2.32 ms (29 GB/s), and
+the segmented read on ten threads 337 us (199 GB/s). So the copy is what the
+pass width is buying, and 4 KiB per row — one page — is where it stops paying:
+at 2048 the packed panel is 256 KiB per thread and is read back from outside
+the cache the copy filled.
+
+A prefetch of the segment each row will read four segments later takes the
+call from 1.12 ms to 1.03 ms on ten threads at the same block width. Both are
+in `sme_gemm.c`, the width as `NARROW_KC` and the lookahead as `PACK_AHEAD`.
+
+They are gated together with the ten-thread rule, on a B of at most 32 columns
+over at least half a gigaflop, because both pay only where the copy is the
+whole cost. Below that they cost: 2048x32x2048 ran 205 to 216 us on main's
+kernels and 209 to 219 us with the wider pass, against 0.86 of Accelerate on
+the two threads it keeps. And the lookahead is a second copy of the packing
+function rather than a parameter of it: the test of that parameter in the row
+loop cost 17% on 8x4096x4096, which is not a narrow shape and now runs exactly
+the code it ran before.
+
+The four tiles hold an arrangement that reads A's columns out of a ZA tile
+instead of a transposed copy (`svld1_hor_za32` into a staging tile, then
+`svread_ver_za32_f32_m` for each k step, with B read in place). It removes the
+store and the reload of every packed block and cuts the block's instructions
+from 144 to 80, but reading a column out of ZA is slower here than reading it
+back from memory: 4096x32x4096 ran 6.35 ms on one thread against 3.70 ms for
+the packed arrangement, and 8.34 ms at 4096x16x4096 against 4.56. It is not in
+the library.

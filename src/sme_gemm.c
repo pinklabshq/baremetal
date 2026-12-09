@@ -36,6 +36,21 @@
 // instructions as the arithmetic does.
 #define NARROW_COLS 32u
 
+// The k steps one pass packs for that narrow B. Every pass reads a segment of
+// each of its 32 rows, so a wider segment is a cheaper read: at 4096x32x4096
+// one thread took 5.05 ms with 256 k steps packed per pass, 3.70 ms with 1024
+// and 3.43 ms with 2048, where a plain sequential read of the same 64 MiB
+// takes 1.06 ms and the same read in 1024-float segments 2.32 ms. The 4 KiB a
+// pass reads per row is one page; at 2048 the packed panel of A is 256 KiB per
+// thread and stops fitting the cache the panel is read back from.
+#define NARROW_KC 1024u
+
+// How far ahead of the row segment it is about to read the transposing copy
+// asks the hardware to fetch, in floats. Without it the copy stalls on the
+// sixteen rows it is reading at once: 4096x32x4096 ran 1.12 ms on ten threads
+// with no prefetch and 1.03 ms with four segments of lookahead.
+#define PACK_AHEAD 64u
+
 typedef struct gemm_job {
     size_t m, n, k;
     const float *a, *b;
@@ -280,6 +295,59 @@ static void square_panel(const float *ap, const float *bp, float *c,
     }
 }
 
+// The same copy with PACK_AHEAD floats of each row asked for in advance, for
+// the one shape whose pass reads a page of each row: sixteen segments are in
+// flight before the block needs them, which took the narrow product from 1.12
+// to 1.03 ms on the pool. It is a second function rather than a parameter
+// because the test of that parameter in the row loop cost 17% on every shape
+// that does not use it, 8x4096x4096 among them.
+__arm_locally_streaming __arm_new("za")
+static void pack_a_ahead(const float *a, size_t lda, uint32_t rows, size_t p0,
+                         size_t kc, uint32_t width, float *out)
+{
+    const svbool_t all = svptrue_b32();
+    for (uint32_t g = 0; g < width; g += TILE) {
+        for (size_t q = 0; q < kc; q += TILE) {
+            const svbool_t cols = svwhilelt_b32_u64(q, kc);
+            for (uint32_t r = 0; r < TILE; r++) {
+                const uint32_t row = g + r;
+                if (row < rows) {
+                    if (q + PACK_AHEAD < kc) {
+                        __builtin_prefetch(a + (size_t)row * lda + p0 + q +
+                                           PACK_AHEAD);
+                    }
+                    svld1_hor_za32(0, r, cols, a + (size_t)row * lda + p0 + q);
+                } else {
+                    svld1_hor_za32(0, r, svpfalse_b(), a);
+                }
+            }
+            const size_t steps = kc - q < TILE ? kc - q : TILE;
+            for (uint32_t c = 0; c < steps; c++) {
+                svst1_ver_za32(0, c, all, out + (q + c) * width + g);
+            }
+        }
+    }
+}
+
+// A narrow B with the work to keep every performance core busy: the shapes
+// that take every performance core and the wide transposing pass, and the only
+// ones the two pay on. Below this much arithmetic the extra threads and the
+// extra lookahead both cost more than they save (2048x32x2048 measured 0.86 on
+// two threads and 0.73 with both, and the pass width alone was worth nothing
+// there), and every other shape keeps the pass it had.
+static int narrow_wide(size_t m, size_t n, size_t k)
+{
+    const double flops = 2.0 * (double)m * (double)n * (double)k;
+    return m > TILE && k > 32 && n <= NARROW_COLS && flops >= 5.0e8;
+}
+
+// The k steps one pass packs: wider for a narrow B, where the transposing copy
+// is the whole cost and reads one page of each row instead of a quarter.
+static size_t pack_kc(const gemm_job *job)
+{
+    return narrow_wide(job->m, job->n, job->k) ? NARROW_KC : KC;
+}
+
 // C rows [r0, r1) and columns [c0, c1) of the product.
 static void gemm_rect(const gemm_job *job, float *ap, size_t r0, size_t r1,
                       size_t c0, size_t c1)
@@ -294,7 +362,12 @@ static void gemm_rect(const gemm_job *job, float *ap, size_t r0, size_t r1,
         }
         return;
     }
+    const size_t kcmax = pack_kc(job);
+    const int ahead = narrow_wide(job->m, n, k);
     if (r1 - r0 <= TILE) {
+        // The wide arrangement keeps the plain pass whatever the shape: with a
+        // bound that is not a constant its loop costs 4% at 16x1024x1024, and
+        // the pass width it buys is worth nothing to 16 rows.
         const uint32_t rows = (uint32_t)(r1 - r0);
         for (size_t p0 = 0; p0 < k; p0 += KC) {
             const size_t kc = k - p0 < KC ? k - p0 : KC;
@@ -304,16 +377,20 @@ static void gemm_rect(const gemm_job *job, float *ap, size_t r0, size_t r1,
         }
         return;
     }
-    float *bp = ap + (k < KC ? k : KC) * SQUARE;
+    float *bp = ap + (k < kcmax ? k : kcmax) * SQUARE;
     for (size_t jc = c0; jc < c1; jc += NC) {
         const size_t nc = c1 - jc < NC ? c1 - jc : NC;
-        for (size_t p0 = 0; p0 < k; p0 += KC) {
-            const size_t kc = k - p0 < KC ? k - p0 : KC;
+        for (size_t p0 = 0; p0 < k; p0 += kcmax) {
+            const size_t kc = k - p0 < kcmax ? k - p0 : kcmax;
             pack_b(job->b + p0 * n + jc, n, kc, nc, bp);
             for (size_t i0 = r0; i0 < r1; i0 += SQUARE) {
                 const uint32_t rows =
                     (uint32_t)(r1 - i0 < SQUARE ? r1 - i0 : SQUARE);
-                pack_a(job->a + i0 * k, k, rows, p0, kc, SQUARE, ap);
+                if (ahead) {
+                    pack_a_ahead(job->a + i0 * k, k, rows, p0, kc, SQUARE, ap);
+                } else {
+                    pack_a(job->a + i0 * k, k, rows, p0, kc, SQUARE, ap);
+                }
                 square_panel(ap, bp, job->c + i0 * n + jc, n, rows, nc, kc,
                              p0 > 0, p0 + kc == k);
             }
@@ -377,7 +454,7 @@ uint32_t bm_sme_sgemm_default_threads(size_t m, size_t n, size_t k)
         return 1;
     }
     if (m > TILE && k > 32) {
-        if (n <= NARROW_COLS && flops >= 5.0e8) {
+        if (narrow_wide(m, n, k)) {
             int narrow = 0;
             size_t size = sizeof narrow;
             if (sysctlbyname("hw.perflevel0.logicalcpu", &narrow, &size, NULL,
@@ -436,7 +513,7 @@ bm_status bm_sme_sgemm(size_t m, size_t n, size_t k, const float *a,
     for (uint32_t i = 0; i < BM_SME_MAX_THREADS; i++) {
         atomic_init(&job.claimed[i], 0);
     }
-    const size_t kc = k < KC ? k : KC;
+    const size_t kc = k < pack_kc(&job) ? k : pack_kc(&job);
     job.pack_floats = kc * SQUARE;
     if (m > TILE) {
         const size_t cols = job.split_rows ? n : job.chunk_blocks * align;
