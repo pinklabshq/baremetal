@@ -209,3 +209,8 @@ target_compile_definitions(test_saxpy PRIVATE
 add_dependencies(test_saxpy bm)
 add_test(NAME saxpy_hw COMMAND test_saxpy hw)
 set_tests_properties(saxpy_hw PROPERTIES LABELS hw)
+
+# The output checks and the ceiling arithmetic bm apple judges results with
+# need no hardware.
+bm_add_test(test_apple SOURCES test_apple.c)
+target_include_directories(test_apple PRIVATE ${CMAKE_SOURCE_DIR}/src)
