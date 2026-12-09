@@ -8,6 +8,12 @@
 
 #include <baremetal/timing.h>
 
+// How long bm_gpu_time_event spins on a shared event before it hands the wait
+// to Metal. Long enough for every dispatch this machine finishes in one go,
+// short enough that a driver which never signals ends a run instead of hanging
+// it.
+#define BM_GPU_EVENT_SPIN_NS 10000000000ull
+
 // An empty kernel, compiled at runtime so no offline Metal toolchain is needed.
 // tests/kernels/empty.metal holds the same source, which the GPU test compiles
 // from disk.
@@ -56,6 +62,44 @@ bm_status bm_gpu_time(bm_gpu_buffer buffer, bm_gpu_timing *out)
     uint64_t completed = bm_cpu_now_ns();
 
     // Metal fills both timestamps in only once the buffer has finished.
+    out->commit_ns = commit;
+    out->gpu_start_ns = host_seconds_ns(buffer.GPUStartTime);
+    out->gpu_end_ns = host_seconds_ns(buffer.GPUEndTime);
+    out->completed_ns = completed;
+    out->gpu_ns = out->gpu_end_ns > out->gpu_start_ns
+                      ? out->gpu_end_ns - out->gpu_start_ns
+                      : 0;
+    out->wall_ns = completed > commit ? completed - commit : 0;
+
+    if (buffer.status == MTLCommandBufferStatusError) {
+        return BM_ERR_GPU;
+    }
+    return BM_OK;
+}
+
+bm_status bm_gpu_time_event(bm_gpu_buffer buffer, id<MTLSharedEvent> event,
+                            uint64_t value, bm_gpu_timing *out)
+{
+    if (buffer == nil || event == nil || out == NULL) {
+        return BM_ERR_ARG;
+    }
+
+    uint64_t commit = bm_cpu_now_ns();
+    [buffer commit];
+    uint64_t deadline = commit + BM_GPU_EVENT_SPIN_NS;
+    while (event.signaledValue < value) {
+        if (bm_cpu_now_ns() > deadline) {
+            // A driver that never signals would hang the caller, so the spin
+            // gives up after ten seconds and hands the wait to Metal.
+            [event waitUntilSignaledValue:value timeoutMS:1000];
+            if (event.signaledValue < value) {
+                return BM_ERR_GPU;
+            }
+            break;
+        }
+    }
+    uint64_t completed = bm_cpu_now_ns();
+
     out->commit_ns = commit;
     out->gpu_start_ns = host_seconds_ns(buffer.GPUStartTime);
     out->gpu_end_ns = host_seconds_ns(buffer.GPUEndTime);

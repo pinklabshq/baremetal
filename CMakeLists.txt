@@ -63,6 +63,7 @@ set(BAREMETAL_SOURCES
   src/cpu_chase.c
   src/gemm_plan.c
   src/gpu_gemm.m
+  src/gpu_submit.m
   src/linalg.c
   src/linalg_pool.c
   src/sgemm_skinny.c

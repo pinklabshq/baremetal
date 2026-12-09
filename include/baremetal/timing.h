@@ -205,6 +205,20 @@ typedef void *bm_gpu_buffer;
 // buffer finished with an error, which leaves out holding what it measured.
 bm_status bm_gpu_time(bm_gpu_buffer buffer, bm_gpu_timing *out);
 
+// As bm_gpu_time, for a caller that has already asked buffer to signal event
+// with value: commits, spins on the event's own value instead of parking the
+// thread on waitUntilCompleted's semaphore, and fills the same four times. The
+// spin returns from a finished submission in a few microseconds where the
+// semaphore costs tens; it also spends the CPU it waits with, which the caller
+// should report beside any win. Returns BM_OK, BM_ERR_ARG for a null argument,
+// BM_ERR_GPU for a finished buffer whose status is an error, or BM_ERR_GPU when
+// the event has not reached value ten seconds after the commit, so a driver
+// that never signals ends the run instead of hanging it.
+#ifdef __OBJC__
+bm_status bm_gpu_time_event(bm_gpu_buffer buffer, id<MTLSharedEvent> event,
+                            uint64_t value, bm_gpu_timing *out);
+#endif
+
 // How a benchmark repeats its workload: warmup iterations whose time is thrown
 // away, then timed ones until the run has enough samples and has lasted long
 // enough.
