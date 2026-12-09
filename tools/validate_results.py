@@ -8,7 +8,8 @@ Each file must validate against schema/results-v1.json. Every result's summary
 must match the one recomputed from its raw samples, and its rate block the one
 recomputed from that summary. A bandwidth median over 273 GB/s fails on arrays
 of 256 MiB or more, which reach DRAM on every operation; smaller arrays can be
-served by a cache, so they are exempt and counted in a note line. A GPU mean
+served by a cache, so they are exempt and counted in a note line. A bandwidth
+result without a rate fails, since the limit cannot be checked. A GPU mean
 frequency over the highest sgx P-state frequency in the file fails. A run
 object's entries must cover the results in order, and its noisy and
 noisy_after must follow from the load average before and after the run.
@@ -116,6 +117,11 @@ class Checker:
 
     def bandwidth(self, i, result):
         rate = result.get("rate")
+        if rate is None and "bytes_per_iter" in params_of(result):
+            self.fail(["results", i, "rate"],
+                      "null on a bandwidth result, so its median cannot be "
+                      f"held to {CEILING_GBS:g} GB/s")
+            return
         if not isinstance(rate, dict) or rate.get("unit") != "GB/s":
             return
         median = rate.get("median")

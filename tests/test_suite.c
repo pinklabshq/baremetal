@@ -350,8 +350,14 @@ static int test_fixtures(void)
         {"median-mismatch.json", 1, "$.results[1].summary.median: "},
         {"bandwidth-300.json", 1,
          "$.results[1].rate.median: 300.0 GB/s exceeds 273 GB/s"},
+        {"gpu-frequency.json", 1,
+         "$.results[0].clocks.gpu_mhz_mean: 1600.0 MHz exceeds the top "
+         "P-state, 1578 MHz"},
+        {"rate-mismatch.json", 1, "$.results[1].rate.p95: "},
+        {"run-tiling.json", 1, "$.run.entries[1].first: 2 but"},
         {"noisy-mismatch.json", 1,
          "$.run.noisy: False but load_1m_before 5.0 makes it True"},
+        {"rate-null.json", 1, "$.results[1].rate: null on a bandwidth result"},
     };
     for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
         char path[1024];
