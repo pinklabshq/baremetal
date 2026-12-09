@@ -154,7 +154,7 @@ bm_status bm_hetero_create(id<MTLDevice> device, id<MTLCommandQueue> queue,
         set_message(message, message_size, "out of memory");
         return BM_ERR_MEMORY;
     }
-    hetero->pipeline = bm_gemm_pipeline(device, &chosen, 4, message,
+    hetero->pipeline = bm_gemm_pipeline(device, &chosen, 4, 0, message,
                                         message_size);
     if (hetero->pipeline == nil) {
         free(hetero);
@@ -224,21 +224,22 @@ bm_status bm_sgemm_hetero(bm_hetero *hetero, id<MTLBuffer> a, id<MTLBuffer> b,
         id<MTLCommandBuffer> buffer = nil;
         if (gpu_rows > 0) {
             bm_gemm_plan plan;
-            status = bm_gemm_plan_make(gpu_rows, n, k, &hetero->tile, 4, &plan);
+            status = bm_gemm_plan_cover(gpu_rows, n, k, &hetero->tile, 4,
+                                        &plan);
             if (status != BM_OK) {
                 return status;
             }
             // The GPU half is a row range whose size the split sets, not the
             // whole product, so it keeps the staged tile this engine measured
-            // its balance with.
-            plan.small = 0;
+            // its balance with, in one dispatch.
             buffer = [hetero->queue commandBuffer];
             id<MTLComputeCommandEncoder> encoder =
                 buffer == nil ? nil : [buffer computeCommandEncoder];
             if (encoder == nil) {
                 return BM_ERR_METAL;
             }
-            bm_gemm_encode(encoder, hetero->pipeline, &plan, a, b, c);
+            id<MTLComputePipelineState> pipeline = hetero->pipeline;
+            bm_gemm_encode(encoder, &pipeline, &plan, a, b, c);
             [encoder endEncoding];
             uint64_t signal = ++hetero->signal;
             [buffer encodeSignalEvent:hetero->event value:signal];

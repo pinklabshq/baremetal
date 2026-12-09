@@ -14,6 +14,11 @@ extern "C" {
 // The most threadgroup memory a kernel may declare on this GPU, in bytes.
 #define BM_GEMM_THREADGROUP_BYTES 32768u
 
+// The most dispatches one product takes: the blocks the chosen tile divides
+// evenly, the part blocks of the last block column, then the part blocks of
+// the last block row. A product with no part blocks takes one.
+#define BM_GEMM_PASS_MAX 3
+
 // Simdgroups one threadgroup of the direct kernel for a small product holds,
 // each taking one 8 by 8 block of C. Four fills a threadgroup without leaving
 // the block count of a small product short of the GPU's cores.
@@ -55,8 +60,8 @@ bm_status bm_gemm_tile_check(const bm_gemm_tile *tile, uint32_t element_bytes);
 // Threads per threadgroup: 32 per simdgroup.
 uint32_t bm_gemm_tile_threads(const bm_gemm_tile *tile);
 
-// Threadgroup memory the kernel declares, in bytes: the staged blocks, or
-// the 8 by 8 float matrix per simdgroup that a part matrix of C and a float16
+// Threadgroup memory the kernel declares, in bytes: the staged blocks, or the
+// 8 by 8 float matrix per simdgroup that a part matrix of C and a float16
 // C are written through, whichever is larger.
 uint32_t bm_gemm_tile_memory(const bm_gemm_tile *tile, uint32_t element_bytes);
 
@@ -73,41 +78,64 @@ bm_gemm_tile bm_gemm_choose(uint64_t m, uint64_t n, uint64_t k,
 int bm_gemm_small_applies(uint64_t m, uint64_t n, uint64_t k,
                           uint32_t element_bytes);
 
-// One dispatch: the shape the kernel reads and its grid.
-typedef struct bm_gemm_plan {
+// One dispatch: the tile its threadgroups use, where their blocks sit in C,
+// and the grid they run on.
+typedef struct bm_gemm_pass {
     bm_gemm_tile tile;
+    // First row and column of C the pass covers, and how many it covers.
+    uint32_t row0;
+    uint32_t col0;
+    uint32_t rows;
+    uint32_t cols;
+    // Its block grid, tiles_m by tiles_n blocks of the tile's size.
+    uint32_t tiles_m;
+    uint32_t tiles_n;
+    // Threadgroups in its 1-D grid, and threads in each.
+    uint32_t groups;
+    uint32_t threads;
+} bm_gemm_pass;
+
+// The dispatches that compute C = A B, in order, and the shape they read.
+typedef struct bm_gemm_plan {
+    bm_gemm_pass passes[BM_GEMM_PASS_MAX];
+    uint32_t pass_count;
     uint32_t m;
     uint32_t n;
     uint32_t k;
-    uint32_t tiles_m;
-    uint32_t tiles_n;
-    // Threadgroups in the 1-D grid: tiles_m * tiles_n, or for a small product
-    // the block count of C in groups of BM_GEMM_SMALL_SIMDGROUPS.
-    uint32_t groups;
-    uint32_t threads;
     // Nonzero when the last block row, block column or k step runs past the
     // matrix and takes the bounds-checked path.
     int edge_m;
     int edge_n;
     int edge_k;
     // Nonzero when bm_gemm_small_applies holds for this product: the direct
-    // kernel runs it, one 8 by 8 block of C per simdgroup, and tile, tiles_m,
-    // tiles_n and the edge flags say nothing about the dispatch.
+    // kernel runs it as one pass, one 8 by 8 block of C per simdgroup, and
+    // passes[0]'s tile, tiles_m and tiles_n say nothing about the dispatch.
     int small;
 } bm_gemm_plan;
 
 // Plans C (m by n) = A (m by k) B (k by n) with tile. The kernel indexes
 // with 32-bit integers, so every matrix must hold fewer than 2^32 elements.
+// The blocks tile divides evenly go in the first pass, the last block column
+// in the second and the last block row in the third, each part with a tile
+// narrowed to what it covers when that is worth a dispatch.
 // Returns BM_OK, or BM_ERR_ARG for a null argument, a zero dimension, a
 // matrix too large or a tile bm_gemm_tile_check refuses.
 bm_status bm_gemm_plan_make(uint64_t m, uint64_t n, uint64_t k,
                             const bm_gemm_tile *tile, uint32_t element_bytes,
                             bm_gemm_plan *plan);
 
-// The first row and column of C that threadgroup group computes: the same
-// arithmetic as the kernel. group must be below plan->groups.
-void bm_gemm_block_of(const bm_gemm_plan *plan, uint32_t group, uint32_t *row,
-                      uint32_t *col);
+// Plans all of C in one dispatch of tile, bounds-checked, for a caller that
+// covers C itself: a row range whose size changes every call cannot be cut
+// into whole blocks. Returns what bm_gemm_plan_make returns.
+bm_status bm_gemm_plan_cover(uint64_t m, uint64_t n, uint64_t k,
+                             const bm_gemm_tile *tile, uint32_t element_bytes,
+                             bm_gemm_plan *plan);
+
+// The first row and column of C that threadgroup group of pass computes: the
+// same arithmetic as the kernel. pass must be below plan->pass_count and group
+// below plan->passes[pass].groups.
+void bm_gemm_block_of(const bm_gemm_plan *plan, uint32_t pass, uint32_t group,
+                      uint32_t *row, uint32_t *col);
 
 #ifdef __cplusplus
 }

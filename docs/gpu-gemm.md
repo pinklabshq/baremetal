@@ -17,8 +17,8 @@ kernel and its dispatch) and `tools/bm/apple_ours.m` (the `bm apple` cases).
 
 ## Kernel structure
 
-One dispatch per product, a 1-D grid of threadgroups, one per bm by bn block
-of C.
+One to three dispatches per product, each a 1-D grid of threadgroups, one
+threadgroup per bm by bn block of C.
 
 - **Staging.** Each threadgroup steps through k bk at a time. Every thread
   loads its share of the bm by bk block of A and the bk by bn block of B as
@@ -34,14 +34,20 @@ of C.
   `simdgroup_half8x8` and accumulate into the float32 sums. The host writes
   these statements for the tile, one named variable per sum, as `#define`
   lines ahead of the kernel's source (see the cliff below).
-- **Edges.** A threadgroup whose block runs past m, n or k takes a
+- **Edges.** The blocks the tile divides evenly go in one dispatch. The blocks
+  the last block column and the last block row leave part-used go in two more,
+  each with a tile narrowed to what it covers: the part rounded up to the next
+  8 by 8 matrix, one simdgroup across it, so a column one element wide
+  multiplies 8 elements wide instead of the tile's 64. A part wider than half
+  the tile keeps the tile, and a product whose parts are both that wide runs as
+  one dispatch, since a dispatch of its own would cost more than the waste it
+  saves. Within a pass a block that still runs past the edge takes the
   bounds-checked load that fills the missing elements with 0, decided per
-  threadgroup per step, so interior blocks of a 4097 cube load exactly as a
-  4096 cube's do. Every staged row stays 4-element aligned, and a device load
-  is a `packed_float4` or a `packed_half4` rather than a `float4` or a
-  `half4`: a packed vector needs only its element's alignment, 4 bytes or 2,
-  so a row that starts at an odd number of elements still loads as vectors
-  and odd row lengths need no padded copy.
+  threadgroup per step. Every staged row stays 4-element aligned, and a device
+  load is a `packed_float4` or a `packed_half4` rather than a `float4` or a
+  `half4`: a packed vector needs only its element's alignment, 4 bytes or 2, so
+  a row that starts at an odd number of elements still loads as vectors and odd
+  row lengths need no padded copy.
 - **Store.** A whole 8 by 8 float32 sum inside C goes straight to device
   memory with `simdgroup_store`. One cut by an edge, and every float16 sum,
   goes through 64 floats of threadgroup memory per simdgroup and is written

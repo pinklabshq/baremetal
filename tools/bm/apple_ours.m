@@ -17,6 +17,7 @@
 static id<MTLComputePipelineState> pipelines[PIPELINE_CACHE];
 static bm_gemm_tile pipeline_tiles[PIPELINE_CACHE];
 static uint32_t pipeline_bytes[PIPELINE_CACHE];
+static int pipeline_shifted[PIPELINE_CACHE];
 static size_t pipeline_count;
 static id<MTLComputePipelineState> small_pipeline;
 static int small_pipeline_built;
@@ -36,24 +37,32 @@ static id<MTLComputePipelineState> small_pipeline_for(id<MTLDevice> device,
 static id<MTLComputePipelineState> pipeline_for(id<MTLDevice> device,
                                                 const bm_gemm_tile *tile,
                                                 uint32_t element_bytes,
-                                                char *message,
+                                                int shifted, char *message,
                                                 size_t message_size)
 {
     for (size_t i = 0; i < pipeline_count; i++) {
         if (pipeline_bytes[i] == element_bytes &&
+            pipeline_shifted[i] == shifted &&
             memcmp(&pipeline_tiles[i], tile, sizeof *tile) == 0) {
             return pipelines[i];
         }
     }
     id<MTLComputePipelineState> pipeline =
-        bm_gemm_pipeline(device, tile, element_bytes, message, message_size);
+        bm_gemm_pipeline(device, tile, element_bytes, shifted, message,
+                         message_size);
     if (pipeline != nil && pipeline_count < PIPELINE_CACHE) {
         pipelines[pipeline_count] = pipeline;
         pipeline_tiles[pipeline_count] = *tile;
-        pipeline_bytes[pipeline_count++] = element_bytes;
+        pipeline_bytes[pipeline_count] = element_bytes;
+        pipeline_shifted[pipeline_count++] = shifted;
     }
     return pipeline;
 }
+
+// The pipelines one product's dispatches use, in the plan's pass order.
+typedef struct gemm_pipelines {
+    id<MTLComputePipelineState> state[BM_GEMM_PASS_MAX];
+} gemm_pipelines;
 
 bm_status apple_ours_prepare(id<MTLDevice> device, int half, uint64_t m,
                              uint64_t n, uint64_t k, id<MTLBuffer> a,
@@ -70,17 +79,23 @@ bm_status apple_ours_prepare(id<MTLDevice> device, int half, uint64_t m,
                  (unsigned long long)k);
         return BM_ERR_ARG;
     }
-    id<MTLComputePipelineState> pipeline =
-        plan->small ? small_pipeline_for(device, message, message_size)
-                    : pipeline_for(device, &tile, element_bytes, message,
-                                   message_size);
-    if (pipeline == nil) {
-        return BM_ERR_METAL;
+    gemm_pipelines built;
+    for (uint32_t p = 0; p < plan->pass_count; p++) {
+        const bm_gemm_pass *pass = &plan->passes[p];
+        int shifted = pass->row0 != 0 || pass->col0 != 0;
+        built.state[p] =
+            plan->small
+                ? small_pipeline_for(device, message, message_size)
+                : pipeline_for(device, &pass->tile, element_bytes, shifted,
+                               message, message_size);
+        if (built.state[p] == nil) {
+            return BM_ERR_METAL;
+        }
     }
     bm_gemm_plan copy = *plan;
     *encode = ^(id<MTLCommandBuffer> buffer) {
       id<MTLComputeCommandEncoder> encoder = [buffer computeCommandEncoder];
-      bm_gemm_encode(encoder, pipeline, &copy, a, b, c);
+      bm_gemm_encode(encoder, built.state, &copy, a, b, c);
       [encoder endEncoding];
     };
     return BM_OK;
@@ -215,13 +230,20 @@ bm_status apple_ours_judge(const bm_gemm_plan *plan,
         snprintf(out->check + used, sizeof out->check - used,
                  " exact=skipped");
     }
-    const bm_gemm_tile *t = &plan->tile;
+    const bm_gemm_tile *t = &plan->passes[0].tile;
     bm_status status = apple_param(result, "tile", "%ux%ux%u sg=%ux%u pad=%u "
                                    "swizzle=%u stages=%u",
                                    t->bm, t->bn, t->bk, t->sg_m, t->sg_n,
                                    t->pad, t->swizzle, t->stages);
+    uint32_t groups = 0;
+    for (uint32_t p = 0; p < plan->pass_count; p++) {
+        groups += plan->passes[p].groups;
+    }
     if (status == BM_OK) {
-        status = apple_param(result, "threadgroups", "%u", plan->groups);
+        status = apple_param(result, "passes", "%u", plan->pass_count);
+    }
+    if (status == BM_OK) {
+        status = apple_param(result, "threadgroups", "%u", groups);
     }
     return status;
 }

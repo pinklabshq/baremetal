@@ -38,6 +38,10 @@ static const char gemm_source[] =
     "    uint k;\n"
     "    uint tiles_m;\n"
     "    uint tiles_n;\n"
+    "#if GEMM_SHIFT\n"
+    "    uint row_base;\n"
+    "    uint col_base;\n"
+    "#endif\n"
     "};\n"
     "\n"
     "static inline T4 load4(device const T *p, uint row, uint rows, uint col,\n"
@@ -136,8 +140,13 @@ static const char gemm_source[] =
     "    uint first = band * GEMM_SWIZZLE;\n"
     "    uint rows = min((uint)GEMM_SWIZZLE, s.tiles_m - first);\n"
     "    uint within = group - band * span;\n"
+    "#if GEMM_SHIFT\n"
+    "    uint row0 = s.row_base + (first + within % rows) * GEMM_BM;\n"
+    "    uint col0 = s.col_base + (within / rows) * GEMM_BN;\n"
+    "#else\n"
     "    uint row0 = (first + within % rows) * GEMM_BM;\n"
     "    uint col0 = (within / rows) * GEMM_BN;\n"
+    "#endif\n"
     "\n"
     "    bool inside_m = row0 + GEMM_BM <= s.m;\n"
     "    bool inside_n = col0 + GEMM_BN <= s.n;\n"
@@ -330,7 +339,8 @@ id<MTLComputePipelineState> bm_gemm_small_pipeline(id<MTLDevice> device,
     return pipeline;
 }
 
-// The shape the kernel reads from buffer 3.
+// The shape the kernel reads from buffer 3: what a product that runs as one
+// dispatch over all of C takes.
 typedef struct gemm_shape {
     uint32_t m;
     uint32_t n;
@@ -338,6 +348,19 @@ typedef struct gemm_shape {
     uint32_t tiles_m;
     uint32_t tiles_n;
 } gemm_shape;
+
+// The same, with the row and column the pass's blocks start at, which only a
+// pass over part of C needs. Two shapes rather than one with the offsets left
+// at zero keep the kernel of a whole product the one it was measured as.
+typedef struct gemm_shift_shape {
+    uint32_t m;
+    uint32_t n;
+    uint32_t k;
+    uint32_t tiles_m;
+    uint32_t tiles_n;
+    uint32_t row_base;
+    uint32_t col_base;
+} gemm_shift_shape;
 
 // The kernel's source for tile: gemm_source after the statements that
 // declare, multiply and store one simdgroup's 8 by 8 sums, with one named
@@ -384,7 +407,7 @@ static NSString *tile_source(const bm_gemm_tile *tile)
 id<MTLComputePipelineState> bm_gemm_pipeline(id<MTLDevice> device,
                                              const bm_gemm_tile *tile,
                                              uint32_t element_bytes,
-                                             char *message,
+                                             int shifted, char *message,
                                              size_t message_size)
 {
     if (device == nil || bm_gemm_tile_check(tile, element_bytes) != BM_OK) {
@@ -408,6 +431,7 @@ id<MTLComputePipelineState> bm_gemm_pipeline(id<MTLDevice> device,
         @"GEMM_PAD" : @(tile->pad),
         @"GEMM_SWIZZLE" : @(tile->swizzle),
         @"GEMM_STAGES" : @(tile->stages),
+        @"GEMM_SHIFT" : @(shifted != 0),
     };
     NSError *error = nil;
     id<MTLLibrary> library =
@@ -438,38 +462,48 @@ id<MTLComputePipelineState> bm_gemm_pipeline(id<MTLDevice> device,
 }
 
 void bm_gemm_encode(id<MTLComputeCommandEncoder> encoder,
-                    id<MTLComputePipelineState> pipeline,
+                    id<MTLComputePipelineState> const *pipelines,
                     const bm_gemm_plan *plan, id<MTLBuffer> a, id<MTLBuffer> b,
                     id<MTLBuffer> c)
 {
-    if (plan->small) {
-        gemm_small_shape direct = {
-            .n = plan->n,
-            .k = plan->k,
-            .total = (plan->m / 8) * (plan->n / 8),
-            .blocks_n = plan->n / 8,
-        };
-        [encoder setComputePipelineState:pipeline];
+    for (uint32_t p = 0; p < plan->pass_count; p++) {
+        const bm_gemm_pass *pass = &plan->passes[p];
+        [encoder setComputePipelineState:pipelines[p]];
         [encoder setBuffer:a offset:0 atIndex:0];
         [encoder setBuffer:b offset:0 atIndex:1];
         [encoder setBuffer:c offset:0 atIndex:2];
-        [encoder setBytes:&direct length:sizeof direct atIndex:3];
-        [encoder dispatchThreadgroups:MTLSizeMake(plan->groups, 1, 1)
-                threadsPerThreadgroup:MTLSizeMake(plan->threads, 1, 1)];
-        return;
+        if (plan->small) {
+            gemm_small_shape direct = {
+                .n = plan->n,
+                .k = plan->k,
+                .total = (plan->m / 8) * (plan->n / 8),
+                .blocks_n = plan->n / 8,
+            };
+            [encoder setBytes:&direct length:sizeof direct atIndex:3];
+        } else {
+            if (pass->row0 != 0 || pass->col0 != 0) {
+                gemm_shift_shape shape = {
+                    .m = plan->m,
+                    .n = plan->n,
+                    .k = plan->k,
+                    .tiles_m = pass->tiles_m,
+                    .tiles_n = pass->tiles_n,
+                    .row_base = pass->row0,
+                    .col_base = pass->col0,
+                };
+                [encoder setBytes:&shape length:sizeof shape atIndex:3];
+            } else {
+                gemm_shape shape = {
+                    .m = plan->m,
+                    .n = plan->n,
+                    .k = plan->k,
+                    .tiles_m = pass->tiles_m,
+                    .tiles_n = pass->tiles_n,
+                };
+                [encoder setBytes:&shape length:sizeof shape atIndex:3];
+            }
+        }
+        [encoder dispatchThreadgroups:MTLSizeMake(pass->groups, 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(pass->threads, 1, 1)];
     }
-    gemm_shape shape = {
-        .m = plan->m,
-        .n = plan->n,
-        .k = plan->k,
-        .tiles_m = plan->tiles_m,
-        .tiles_n = plan->tiles_n,
-    };
-    [encoder setComputePipelineState:pipeline];
-    [encoder setBuffer:a offset:0 atIndex:0];
-    [encoder setBuffer:b offset:0 atIndex:1];
-    [encoder setBuffer:c offset:0 atIndex:2];
-    [encoder setBytes:&shape length:sizeof shape atIndex:3];
-    [encoder dispatchThreadgroups:MTLSizeMake(plan->groups, 1, 1)
-            threadsPerThreadgroup:MTLSizeMake(plan->threads, 1, 1)];
 }

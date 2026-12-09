@@ -70,7 +70,8 @@ int bm_gemm_small_applies(uint64_t m, uint64_t n, uint64_t k,
            k <= BM_GEMM_SMALL_SIDE;
 }
 
-bm_status bm_gemm_plan_make(uint64_t m, uint64_t n, uint64_t k,
+// The shape checks every plan starts with.
+static bm_status plan_begin(uint64_t m, uint64_t n, uint64_t k,
                             const bm_gemm_tile *tile, uint32_t element_bytes,
                             bm_gemm_plan *plan)
 {
@@ -83,44 +84,161 @@ bm_status bm_gemm_plan_make(uint64_t m, uint64_t n, uint64_t k,
         k * n >= limit || m * n >= limit) {
         return BM_ERR_ARG;
     }
-    bm_gemm_plan p = {
-        .tile = *tile,
+    *plan = (bm_gemm_plan){
         .m = (uint32_t)m,
         .n = (uint32_t)n,
         .k = (uint32_t)k,
-        .tiles_m = blocks(m, tile->bm),
-        .tiles_n = blocks(n, tile->bn),
-        .threads = bm_gemm_tile_threads(tile),
         .edge_m = m % tile->bm != 0,
         .edge_n = n % tile->bn != 0,
         .edge_k = k % tile->bk != 0,
+        .small = bm_gemm_small_applies(m, n, k, element_bytes),
     };
-    if ((uint64_t)p.tiles_m * p.tiles_n >= limit ||
-        (uint64_t)tile->swizzle * p.tiles_n >= limit) {
-        return BM_ERR_ARG;
-    }
-    p.groups = p.tiles_m * p.tiles_n;
-    p.small = bm_gemm_small_applies(m, n, k, element_bytes);
-    if (p.small) {
-        uint32_t blocks_of_c = (uint32_t)((m / 8) * (n / 8));
-        p.threads = BM_GEMM_SMALL_SIMDGROUPS * 32u;
-        p.groups = (blocks_of_c + BM_GEMM_SMALL_SIMDGROUPS - 1) /
-                   BM_GEMM_SMALL_SIMDGROUPS;
-    }
-    *plan = p;
     return BM_OK;
 }
 
-void bm_gemm_block_of(const bm_gemm_plan *plan, uint32_t group, uint32_t *row,
-                      uint32_t *col)
+// The next 8 by 8 matrix boundary at or above size.
+static uint32_t up_to_8(uint32_t size)
 {
-    uint32_t swizzle = plan->tile.swizzle;
-    uint32_t span = swizzle * plan->tiles_n;
+    return (size + 7u) & ~7u;
+}
+
+// Fills pass with tile over rows by cols of C from row0, col0 and the grid that
+// covers them. Returns 0, leaving pass alone, when there is nothing to cover.
+static int add_pass(bm_gemm_pass *pass, const bm_gemm_tile *tile, uint32_t row0,
+                    uint32_t col0, uint64_t rows, uint64_t cols)
+{
+    if (rows == 0 || cols == 0) {
+        return 0;
+    }
+    *pass = (bm_gemm_pass){
+        .tile = *tile,
+        .row0 = row0,
+        .col0 = col0,
+        .rows = (uint32_t)rows,
+        .cols = (uint32_t)cols,
+        .tiles_m = blocks(rows, tile->bm),
+        .tiles_n = blocks(cols, tile->bn),
+        .threads = bm_gemm_tile_threads(tile),
+    };
+    pass->groups = pass->tiles_m * pass->tiles_n;
+    return 1;
+}
+
+// The tile a part block row or column takes: the chosen tile's depth, padding,
+// band and stages, with the part rounded up to the next 8 by 8 matrix and one
+// simdgroup across it. A block that runs one element past the edge then
+// multiplies 8 elements wide rather than the tile's whole width.
+static bm_gemm_tile part_tile(const bm_gemm_tile *tile, uint32_t size,
+                              int across_n)
+{
+    bm_gemm_tile part = *tile;
+    if (across_n) {
+        part.bn = size;
+        part.sg_n = 1;
+    } else {
+        part.bm = size;
+        part.sg_m = 1;
+    }
+    return part;
+}
+
+// 1 when every pass's grid and band span fit the 32-bit counts the kernel
+// computes block positions in.
+static int passes_fit(const bm_gemm_plan *plan)
+{
+    const uint64_t limit = 1ull << 32;
+    for (uint32_t i = 0; i < plan->pass_count; i++) {
+        const bm_gemm_pass *p = &plan->passes[i];
+        if ((uint64_t)p->tiles_m * p->tiles_n >= limit ||
+            (uint64_t)p->tile.swizzle * p->tiles_n >= limit) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+bm_status bm_gemm_plan_cover(uint64_t m, uint64_t n, uint64_t k,
+                             const bm_gemm_tile *tile, uint32_t element_bytes,
+                             bm_gemm_plan *plan)
+{
+    bm_status status = plan_begin(m, n, k, tile, element_bytes, plan);
+    if (status != BM_OK) {
+        return status;
+    }
+    plan->small = 0;
+    plan->pass_count = (uint32_t)add_pass(&plan->passes[0], tile, 0, 0, m, n);
+    return passes_fit(plan) ? BM_OK : BM_ERR_ARG;
+}
+
+bm_status bm_gemm_plan_make(uint64_t m, uint64_t n, uint64_t k,
+                            const bm_gemm_tile *tile, uint32_t element_bytes,
+                            bm_gemm_plan *plan)
+{
+    bm_status status = plan_begin(m, n, k, tile, element_bytes, plan);
+    if (status != BM_OK) {
+        return status;
+    }
+    if (plan->small) {
+        uint32_t blocks_of_c = (uint32_t)((m / 8) * (n / 8));
+        plan->pass_count = 1;
+        plan->passes[0] = (bm_gemm_pass){
+            .tile = *tile,
+            .rows = (uint32_t)m,
+            .cols = (uint32_t)n,
+            .tiles_m = (uint32_t)(m / 8),
+            .tiles_n = (uint32_t)(n / 8),
+            .threads = BM_GEMM_SMALL_SIMDGROUPS * 32u,
+            .groups = (blocks_of_c + BM_GEMM_SMALL_SIMDGROUPS - 1) /
+                      BM_GEMM_SMALL_SIMDGROUPS,
+        };
+        return BM_OK;
+    }
+    // The blocks tile divides evenly, then the part blocks of the last block
+    // column and the part blocks of the last block row. A part no more than
+    // half the tile takes a tile narrowed to it, which halves that block's
+    // wasted work at least; a wider one keeps the tile, and a product whose
+    // parts are both wide runs as one dispatch, because a dispatch of its own
+    // would cost more than the waste it saves.
+    const uint64_t main_rows = m / tile->bm * tile->bm;
+    const uint64_t main_cols = n / tile->bn * tile->bn;
+    const uint32_t edge_m = (uint32_t)(m - main_rows);
+    const uint32_t edge_n = (uint32_t)(n - main_cols);
+    const int narrow_m = edge_m != 0 && 2 * up_to_8(edge_m) <= tile->bm;
+    const int narrow_n = edge_n != 0 && 2 * up_to_8(edge_n) <= tile->bn;
+    if (!narrow_m && !narrow_n) {
+        plan->pass_count = (uint32_t)add_pass(&plan->passes[0], tile, 0, 0, m, n);
+        return plan->pass_count == 0 || !passes_fit(plan) ? BM_ERR_ARG : BM_OK;
+    }
+    const bm_gemm_tile part_m =
+        narrow_m ? part_tile(tile, up_to_8(edge_m), 0) : *tile;
+    const bm_gemm_tile part_n =
+        narrow_n ? part_tile(tile, up_to_8(edge_n), 1) : *tile;
+    uint32_t count = 0;
+    count += (uint32_t)add_pass(&plan->passes[count], tile, 0, 0, main_rows,
+                                main_cols);
+    count += (uint32_t)add_pass(&plan->passes[count], &part_n, 0,
+                                (uint32_t)main_cols, m, edge_n);
+    if (main_cols != 0) {
+        count += (uint32_t)add_pass(&plan->passes[count], &part_m,
+                                    (uint32_t)main_rows, 0, edge_m, main_cols);
+    }
+    if (count == 0) {
+        return BM_ERR_ARG;
+    }
+    plan->pass_count = count;
+    return passes_fit(plan) ? BM_OK : BM_ERR_ARG;
+}
+
+void bm_gemm_block_of(const bm_gemm_plan *plan, uint32_t pass, uint32_t group,
+                      uint32_t *row, uint32_t *col)
+{
+    const bm_gemm_pass *p = &plan->passes[pass];
+    uint32_t swizzle = p->tile.swizzle;
+    uint32_t span = swizzle * p->tiles_n;
     uint32_t band = group / span;
     uint32_t first = band * swizzle;
-    uint32_t rows = plan->tiles_m - first < swizzle ? plan->tiles_m - first
-                                                    : swizzle;
+    uint32_t rows = p->tiles_m - first < swizzle ? p->tiles_m - first : swizzle;
     uint32_t within = group - band * span;
-    *row = (first + within % rows) * plan->tile.bm;
-    *col = (within / rows) * plan->tile.bn;
+    *row = p->row0 + (first + within % rows) * p->tile.bm;
+    *col = p->col0 + (within / rows) * p->tile.bn;
 }

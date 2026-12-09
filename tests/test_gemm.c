@@ -78,27 +78,77 @@ static void test_plan_limits(void)
     // A has 2^32 elements: past what 32-bit indices reach.
     CHECK(bm_gemm_plan_make(65536, 64, 65536, &tile, 4, &plan) ==
           BM_ERR_ARG);
+    // Every matrix fits, but a band of 64 block rows spans 64 * 2^26 blocks
+    // of an 8-wide tile, past the 32-bit count the kernel places blocks with.
+    bm_gemm_tile wide = {64, 8, 16, 2, 1, 4, 64, 2};
+    CHECK(bm_gemm_plan_make(4, 1u << 29, 4, &wide, 4, &plan) == BM_ERR_ARG);
+    CHECK(bm_gemm_plan_cover(4, 1u << 29, 4, &wide, 4, &plan) == BM_ERR_ARG);
+    CHECK(bm_gemm_plan_make(4, 1u << 28, 4, &wide, 4, &plan) == BM_OK);
     CHECK(bm_gemm_plan_make(65535, 65535, 65535, &tile, 4, &plan) == BM_OK);
-    CHECK(plan.tiles_m == 1024 && plan.tiles_n == 1024 &&
-          plan.groups == 1024 * 1024);
+    CHECK(plan.pass_count == 1);
+    CHECK(plan.passes[0].tiles_m == 1024 && plan.passes[0].tiles_n == 1024 &&
+          plan.passes[0].groups == 1024 * 1024);
     CHECK(plan.edge_m && plan.edge_n && plan.edge_k);
 
-    CHECK(bm_gemm_plan_make(4097, 4097, 4097, &tile, 4, &plan) == BM_OK);
-    CHECK(plan.tiles_m == 65 && plan.tiles_n == 65 && plan.groups == 4225);
-    CHECK(plan.threads == 128);
-    CHECK(plan.edge_m && plan.edge_n && plan.edge_k);
     CHECK(bm_gemm_plan_make(4096, 4096, 4096, &tile, 4, &plan) == BM_OK);
-    CHECK(plan.tiles_m == 64 && plan.groups == 4096);
+    CHECK(plan.pass_count == 1);
+    CHECK(plan.passes[0].tiles_m == 64 && plan.passes[0].groups == 4096);
     CHECK(!plan.edge_m && !plan.edge_n && !plan.edge_k);
+
+    // One element past the block grid: the blocks tile divides evenly, then a
+    // column of blocks one 8 by 8 matrix wide and a row of them one tall.
+    CHECK(bm_gemm_plan_make(4097, 4097, 4097, &tile, 4, &plan) == BM_OK);
+    CHECK(plan.pass_count == 3);
+    CHECK(plan.passes[0].row0 == 0 && plan.passes[0].col0 == 0 &&
+          plan.passes[0].rows == 4096 && plan.passes[0].cols == 4096);
+    CHECK(plan.passes[0].tiles_m == 64 && plan.passes[0].tiles_n == 64);
+    CHECK(plan.passes[1].row0 == 0 && plan.passes[1].col0 == 4096 &&
+          plan.passes[1].rows == 4097 && plan.passes[1].cols == 1);
+    CHECK(plan.passes[1].tile.bm == 64 && plan.passes[1].tile.bn == 8);
+    CHECK(plan.passes[1].tile.sg_n == 1 && plan.passes[1].threads == 64);
+    CHECK(plan.passes[1].tiles_m == 65 && plan.passes[1].groups == 65);
+    CHECK(plan.passes[2].row0 == 4096 && plan.passes[2].col0 == 0 &&
+          plan.passes[2].rows == 1 && plan.passes[2].cols == 4096);
+    CHECK(plan.passes[2].tile.bm == 8 && plan.passes[2].tile.bn == 64);
+    CHECK(plan.passes[2].tile.sg_m == 1 && plan.passes[2].threads == 64);
+    CHECK(plan.passes[2].tiles_n == 64 && plan.passes[2].groups == 64);
+    CHECK(plan.edge_m && plan.edge_n && plan.edge_k);
+
+    // One narrow part and no other: only that part takes a dispatch.
+    CHECK(bm_gemm_plan_make(4096, 4104, 4096, &tile, 4, &plan) == BM_OK);
+    CHECK(plan.pass_count == 2);
+    CHECK(plan.passes[1].col0 == 4096 && plan.passes[1].cols == 8);
+    CHECK(plan.passes[1].tile.bn == 8 && plan.passes[1].groups == 64);
+    CHECK(bm_gemm_plan_make(4104, 4096, 4096, &tile, 4, &plan) == BM_OK);
+    CHECK(plan.pass_count == 2);
+    CHECK(plan.passes[1].row0 == 4096 && plan.passes[1].rows == 8);
+    CHECK(plan.passes[1].tile.bm == 8 && plan.passes[1].groups == 64);
+
+    // Parts too wide to narrow either way run as one dispatch.
+    CHECK(bm_gemm_plan_make(4096, 4136, 4096, &tile, 4, &plan) == BM_OK);
+    CHECK(plan.pass_count == 1 && plan.passes[0].tiles_n == 65);
+    CHECK(bm_gemm_plan_make(1000, 1000, 1000, &tile, 4, &plan) == BM_OK);
+    CHECK(plan.pass_count == 1);
+    CHECK(plan.passes[0].rows == 1000 && plan.passes[0].tiles_m == 16);
+
     CHECK(bm_gemm_plan_make(1, 4096, 4096, &tile, 4, &plan) == BM_OK);
-    CHECK(plan.tiles_m == 1 && plan.tiles_n == 64 && plan.edge_m &&
-          !plan.edge_n && !plan.edge_k);
+    CHECK(plan.pass_count == 1);
+    CHECK(plan.passes[0].rows == 1 && plan.passes[0].cols == 4096 &&
+          plan.passes[0].tiles_n == 64);
+    CHECK(plan.edge_m && !plan.edge_n && !plan.edge_k);
     CHECK(bm_gemm_plan_make(4096, 4096, 17, &tile, 4, &plan) == BM_OK);
-    CHECK(!plan.edge_m && !plan.edge_n && plan.edge_k);
+    CHECK(plan.pass_count == 1 && !plan.edge_m && !plan.edge_n && plan.edge_k);
+
+    // A row range of a product, covered whole in one dispatch.
+    CHECK(bm_gemm_plan_cover(300, 4096, 4096, &tile, 4, &plan) == BM_OK);
+    CHECK(plan.pass_count == 1 && plan.small == 0);
+    CHECK(plan.passes[0].rows == 300 && plan.passes[0].cols == 4096);
+    CHECK(plan.passes[0].tiles_m == 5 && plan.passes[0].groups == 5 * 64);
 }
 
-// Every block of C belongs to exactly one threadgroup, starts on the block
-// grid inside C, and the blocks clipped to C cover it exactly once.
+// Every block of C belongs to exactly one threadgroup of one pass and starts on
+// that pass's block grid, the blocks clipped to the pass's rows and columns
+// cover them exactly once, and the passes' regions cover C exactly once.
 static void check_cover(const bm_gemm_plan *plan)
 {
     if (plan->small) {
@@ -106,49 +156,89 @@ static void check_cover(const bm_gemm_plan *plan)
         // BM_GEMM_SMALL_SIMDGROUPS, so the last group is the only one that can
         // run past the last block.
         uint64_t blocks_of_c = (uint64_t)(plan->m / 8) * (plan->n / 8);
-        CHECK(plan->threads == BM_GEMM_SMALL_SIMDGROUPS * 32);
-        CHECK((uint64_t)plan->groups * BM_GEMM_SMALL_SIMDGROUPS >= blocks_of_c);
-        CHECK((uint64_t)(plan->groups - 1) * BM_GEMM_SMALL_SIMDGROUPS <
+        const bm_gemm_pass *pass = &plan->passes[0];
+        CHECK(plan->pass_count == 1);
+        CHECK(pass->threads == BM_GEMM_SMALL_SIMDGROUPS * 32);
+        CHECK((uint64_t)pass->groups * BM_GEMM_SMALL_SIMDGROUPS >= blocks_of_c);
+        CHECK((uint64_t)(pass->groups - 1) * BM_GEMM_SMALL_SIMDGROUPS <
               blocks_of_c);
         return;
     }
-    uint32_t tiles = plan->tiles_m * plan->tiles_n;
-    unsigned char *seen = calloc(tiles, 1);
-    CHECK(seen != NULL);
-    if (seen == NULL) {
-        return;
-    }
-    uint64_t covered = 0;
-    int bad = 0;
-    for (uint32_t g = 0; g < plan->groups; g++) {
-        uint32_t row = 0;
-        uint32_t col = 0;
-        bm_gemm_block_of(plan, g, &row, &col);
-        if (row % plan->tile.bm != 0 || col % plan->tile.bn != 0 ||
-            row >= plan->m || col >= plan->n) {
-            bad++;
-            continue;
+    uint64_t covered_c = 0;
+    for (uint32_t p = 0; p < plan->pass_count; p++) {
+        const bm_gemm_pass *pass = &plan->passes[p];
+        uint32_t tiles = pass->tiles_m * pass->tiles_n;
+        CHECK(pass->rows != 0 && pass->cols != 0);
+        CHECK((uint64_t)pass->row0 + pass->rows <= plan->m);
+        CHECK((uint64_t)pass->col0 + pass->cols <= plan->n);
+        CHECK(pass->groups == tiles);
+        CHECK(pass->threads ==
+              bm_gemm_tile_threads(&pass->tile));
+        unsigned char *seen = calloc(tiles, 1);
+        CHECK(seen != NULL);
+        if (seen == NULL) {
+            return;
         }
-        uint32_t index = row / plan->tile.bm * plan->tiles_n +
-                         col / plan->tile.bn;
-        bad += seen[index]++ != 0;
-        uint64_t rows = plan->m - row < plan->tile.bm ? plan->m - row
-                                                      : plan->tile.bm;
-        uint64_t cols = plan->n - col < plan->tile.bn ? plan->n - col
-                                                      : plan->tile.bn;
-        covered += rows * cols;
+        uint64_t covered = 0;
+        int bad = 0;
+        for (uint32_t g = 0; g < pass->groups; g++) {
+            uint32_t row = 0;
+            uint32_t col = 0;
+            bm_gemm_block_of(plan, p, g, &row, &col);
+            if (row < pass->row0 || col < pass->col0 ||
+                row >= pass->row0 + pass->rows ||
+                col >= pass->col0 + pass->cols ||
+                (row - pass->row0) % pass->tile.bm != 0 ||
+                (col - pass->col0) % pass->tile.bn != 0) {
+                bad++;
+                continue;
+            }
+            uint32_t index = (row - pass->row0) / pass->tile.bm *
+                                 pass->tiles_n +
+                             (col - pass->col0) / pass->tile.bn;
+            bad += seen[index]++ != 0;
+            uint64_t rows = pass->rows - (row - pass->row0) < pass->tile.bm
+                                ? pass->rows - (row - pass->row0)
+                                : pass->tile.bm;
+            uint64_t cols = pass->cols - (col - pass->col0) < pass->tile.bn
+                                ? pass->cols - (col - pass->col0)
+                                : pass->tile.bn;
+            covered += rows * cols;
+        }
+        if (bad != 0 || covered != (uint64_t)pass->rows * pass->cols) {
+            fprintf(stderr, "cover pass %u of %ux%ux%u tile %ux%ux%u "
+                            "swizzle %u at %u,%u: %d bad, %llu of %llu "
+                            "elements\n",
+                    p, plan->m, plan->n, plan->k, pass->tile.bm,
+                    pass->tile.bn, pass->tile.bk, pass->tile.swizzle,
+                    pass->row0, pass->col0, bad,
+                    (unsigned long long)covered,
+                    (unsigned long long)pass->rows * pass->cols);
+        }
+        CHECK(bad == 0);
+        CHECK(covered == (uint64_t)pass->rows * pass->cols);
+        covered_c += covered;
+        free(seen);
     }
-    if (bad != 0 || covered != (uint64_t)plan->m * plan->n) {
-        fprintf(stderr, "cover %ux%ux%u tile %ux%ux%u swizzle %u: %d bad, "
-                        "%llu of %llu elements\n",
-                plan->m, plan->n, plan->k, plan->tile.bm, plan->tile.bn,
-                plan->tile.bk, plan->tile.swizzle, bad,
-                (unsigned long long)covered,
+    // The regions are rectangles inside C, so covering C's elements once each
+    // means covering C once.
+    if (covered_c != (uint64_t)plan->m * plan->n) {
+        fprintf(stderr, "cover %ux%ux%u: %llu of %llu elements\n", plan->m,
+                plan->n, plan->k, (unsigned long long)covered_c,
                 (unsigned long long)plan->m * plan->n);
     }
-    CHECK(bad == 0);
-    CHECK(covered == (uint64_t)plan->m * plan->n);
-    free(seen);
+    CHECK(covered_c == (uint64_t)plan->m * plan->n);
+    for (uint32_t a = 0; a < plan->pass_count; a++) {
+        for (uint32_t b = a + 1; b < plan->pass_count; b++) {
+            const bm_gemm_pass *x = &plan->passes[a];
+            const bm_gemm_pass *y = &plan->passes[b];
+            int overlap = x->row0 < y->row0 + y->rows &&
+                          y->row0 < x->row0 + x->rows &&
+                          x->col0 < y->col0 + y->cols &&
+                          y->col0 < x->col0 + x->cols;
+            CHECK(!overlap);
+        }
+    }
 }
 
 static void test_cover(void)
@@ -202,16 +292,17 @@ static void test_small(void)
     bm_gemm_tile tile = bm_gemm_choose(64, 64, 64, 4);
     CHECK(bm_gemm_plan_make(64, 64, 64, &tile, 4, &plan) == BM_OK);
     CHECK(plan.small == 1);
-    CHECK(plan.threads == BM_GEMM_SMALL_SIMDGROUPS * 32);
+    CHECK(plan.passes[0].threads == BM_GEMM_SMALL_SIMDGROUPS * 32);
     // 64 blocks of C, four to a threadgroup.
-    CHECK(plan.groups == 64 / (uint32_t)BM_GEMM_SMALL_SIMDGROUPS);
+    CHECK(plan.passes[0].groups == 64 / (uint32_t)BM_GEMM_SMALL_SIMDGROUPS);
     CHECK(bm_gemm_plan_make(64, 64, 64, &tile, 2, &plan) == BM_OK);
     CHECK(plan.small == 0);
     // A side past the bound keeps the staged tile.
     bm_gemm_tile wide = bm_gemm_choose(144, 144, 144, 4);
     CHECK(bm_gemm_plan_make(144, 144, 144, &wide, 4, &plan) == BM_OK);
     CHECK(plan.small == 0);
-    CHECK(plan.groups == plan.tiles_m * plan.tiles_n);
+    CHECK(plan.passes[0].groups ==
+          plan.passes[0].tiles_m * plan.passes[0].tiles_n);
 }
 
 static int run_unit(void)

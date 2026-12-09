@@ -10,12 +10,15 @@
 
 // Builds the GEMM kernel for tile on device. element_bytes is 4 for float32
 // inputs and output, or 2 for float16 inputs and output with products summed
-// in float32. Returns nil with the reason in message when the tile is refused
+// in float32. shifted asks for the kernel a pass over part of C needs, whose
+// blocks start at a row and column; a whole product, and every pass that starts
+// at the origin, takes the plain one, which is the kernel the tiles were
+// measured as. Returns nil with the reason in message when the tile is refused
 // or Metal cannot build it.
 id<MTLComputePipelineState> bm_gemm_pipeline(id<MTLDevice> device,
                                              const bm_gemm_tile *tile,
                                              uint32_t element_bytes,
-                                             char *message,
+                                             int shifted, char *message,
                                              size_t message_size);
 
 // Builds the direct kernel a small product runs: one 8 by 8 block of C per
@@ -26,12 +29,13 @@ id<MTLComputePipelineState> bm_gemm_small_pipeline(id<MTLDevice> device,
                                                    char *message,
                                                    size_t message_size);
 
-// Encodes the one dispatch that computes C = A B for plan into encoder. a, b
-// and c hold dense row-major matrices of the pipeline's element type: the one
-// bm_gemm_pipeline builds from plan's tile, or for a plan whose small flag is
-// set the one bm_gemm_small_pipeline builds.
+// Encodes the dispatches that compute C = A B for plan into encoder, one per
+// pass: pipelines holds plan->pass_count of them, each the one
+// bm_gemm_pipeline builds from that pass's tile, or for a plan whose small flag
+// is set the one bm_gemm_small_pipeline builds. a, b and c hold dense row-major
+// matrices of the pipelines' element type.
 void bm_gemm_encode(id<MTLComputeCommandEncoder> encoder,
-                    id<MTLComputePipelineState> pipeline,
+                    id<MTLComputePipelineState> const *pipelines,
                     const bm_gemm_plan *plan, id<MTLBuffer> a, id<MTLBuffer> b,
                     id<MTLBuffer> c);
 
