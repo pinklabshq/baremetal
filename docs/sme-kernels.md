@@ -1,0 +1,315 @@
+# SME kernels
+
+The M4 Pro's CPU has the Scalable Matrix Extension (SME2): a streaming mode
+with 512-bit vectors, a 64 x 64-byte ZA array, and outer-product instructions
+that accumulate into ZA. `bm cpu sme-peak` measures what that hardware does on
+this machine, and `bm vs` times our streaming-mode kernels against Accelerate's
+fastest public call for the same job, beside our NEON loops, in one table. The
+numbers below are one hold on an M4 Pro (Mac16,7, 10 P + 4 E cores, macOS
+27.2), at a 1-minute load average of 5 to 8, which another project's test
+processes held there.
+
+```
+bm cpu sme-peak                                 # ceilings, about a minute
+bm vs vadd sme.vadd --sweeps 5                   # our NEON loop, our SME kernel
+bm vs sgemm.skinny sme.sgemm.skinny --sweeps 5   # and Accelerate, one table
+```
+
+The cases `sme.vadd`, `sme.sdot`, `sme.saxpy` and `sme.sgemm.skinny` differ
+from `vadd`, `sdot`, `saxpy` and `sgemm.skinny` in one thing: ours is the
+streaming-mode routine. `bm vs list` names them, and `bm vs --help` explains
+the table.
+
+## What this CPU reports
+
+`sysctl hw.optional.arm` reports FEAT_SME and FEAT_SME2, the float32, float16
+and bfloat16 outer products into float32 (SME_F32F32, SME_F16F32,
+SME_B16F32), the 8- and 16-bit integer ones, and `sme_max_svl_b = 64`: a
+512-bit streaming vector. It does not report SVE outside streaming mode, so an
+SVE instruction in normal code faults.
+
+The library compiles its streaming sources with `-mcpu=apple-m4`. That flag
+allows SME2 only inside functions marked `__arm_locally_streaming` or
+`__arm_new("za")`, whose prologue enters streaming mode (`smstart`) and whose
+epilogue leaves it. `-march=armv9.2-a+sme2` would let the compiler emit SVE in
+normal code too, which dies with SIGILL here. Every public routine enters and
+leaves streaming mode itself, so a caller never runs streaming code by
+accident.
+
+Two tests hold this. `test_sme` is built with `-mcpu=apple-m4` and runs every
+routine at awkward sizes and offsets. `sme_streaming_only` reads the built
+library, `bm` and the test function by function and in instruction order: state
+starts off, `smstart` and `smstart sm` turn streaming on, `smstop` and
+`smstop sm` turn it off, and `smstart za` on its own turns on nothing but ZA.
+Every z-register, predicate or vector-length instruction seen while streaming
+is off is reported, so SVE before a function's `smstart`, after its `smstop`,
+or under an `smstart za` alone fails the test. Built the other way, with
+`-march=armv9.2-a+sme2`, the same check reports all seven streaming functions;
+that build is exactly what the flag protects against, and a scan that looks
+only for an `smstart` anywhere in a function misses it. `sme_streaming_controls`
+holds the check itself to three hand-written listings: SVE between the two
+markers must pass, and SVE under an `smstart za` alone or after the `smstop`
+must fail.
+
+## The ceilings
+
+`bm cpu sme-peak` runs each row three times on 1 to 10 threads started
+together at the highest QoS and reports the median, with the dominant state of
+each CPU cluster over the run. One run:
+
+| row | 1 thread | 2 threads | 3 to 10 threads |
+|---|---|---|---|
+| FMOPA float32, 4 tiles | 1913 GFLOPS | 3737 | 3254 (3) to 4116 (8) |
+| FMOPA float32, 2 tiles / 1 tile | 962 / 473 | | |
+| FMOPA float16 into float32 | 1910 | 3595 | 3677 (5), 4092 (10) |
+| BFMOPA bfloat16 into float32 | 1857 | 3619 | 3856 (5), 3954 (10) |
+| streaming vector FMLA, 12 sums | 30.2 GFLOPS | 58.7 | 77.9 (5), 78.7 (10) |
+| ZA multi-vector FMLA (vgx4) | 235.5 GFLOPS | 456.5 | 617.2 (5), 619.0 (10) |
+| streaming loads, 64 KiB each | 474.4 GB/s | 875.7 | 1685.4 (10) |
+| streaming loads, 2 MiB each | 458.1 GB/s | 911.9 | 1456.9 (10) |
+| streaming loads, 128 MiB each | 122.3 GB/s | 195.4 | 208.0 (4), 225.2 (10) |
+
+A flop is half a fused multiply-add. The float16 and bfloat16 outer products
+do two multiply-adds per float32 sum, so they reach the same flops as float32
+at half the instruction rate.
+
+What this says about the hardware:
+
+- **One matrix engine per performance cluster.** One thread reaches 1.91
+  TFLOPS, two reach 3.74, and three to ten threads stay between 3.25 and 4.12:
+  the rate stops at two engines. With two threads both P clusters ran at their
+  top state (V18P0 at 96 and 100%), so the scheduler put one thread on each.
+  Every core of a cluster can issue to its engine; they share it.
+- **The CPU's float32 matrix peak is 3.7 to 4.1 TFLOPS**, 1.9 to 2.0 per
+  engine. Four independent ZA tiles are the most float32 has, so one 4-tile
+  FMOPA per cycle at the cluster's clock is the ceiling.
+- **FMOPA needs four independent tiles.** One tile reaches a quarter of the
+  rate and two tiles half, so an outer product takes about four of its own
+  issue slots to finish and a kernel must keep all four tiles busy.
+- **Streaming vector arithmetic is slow.** A vector FMLA on z registers runs
+  at 30 GFLOPS on one thread, 1/63 of FMOPA and below one NEON core. Kernels
+  here do their arithmetic in ZA (FMOPA, or FMLA into ZA at 236 GFLOPS) and
+  finish reductions in normal mode with NEON.
+- **Streaming loads run at about 474 GB/s from L1 and 458 from L2** on one
+  thread, so blocking for L1 buys nothing over blocking for L2. From DRAM, one
+  thread reaches 122 GB/s and two 195.
+- **Entering streaming mode is cheap, turning on ZA is not.** A call that
+  enters and leaves streaming mode costs 0.76 ns, the same as a plain call;
+  one that also turns ZA on and zeroes it costs 16.1 ns. That fixed cost is why
+  a 1,024-element stream gains little from ZA, and why the GEMM enters
+  streaming mode once per row of blocks, not once per block.
+- A row of four to ten threads runs fixed work and times to the last finisher,
+  so it undercounts when threads share an engine: the 4-tile FMOPA row at ten
+  threads is the same engine time spread over ten threads, not the ceiling.
+
+Accelerate's `cblas_sgemm` uses the matrix engines too. Sampled at 4096^3 and
+at 4096x4096x17, its hot addresses disassemble to the loop our square kernel
+runs: `zero {za}`, two `ld1w` pairs, and then `fmopa` into za0 to za3 with two
+A vectors and two B vectors, a 2 x 2 layout of the four tiles. Its process CPU
+time over wall time is 2.0, so about two threads compute on average: it drives
+both engines, one thread per engine, exactly as ours does. It reaches 3.41
+TFLOPS at 1000^3, 2.81 to 3.19 at 4096^3 and 2.65 to 2.75 at 4097^3, 0.68 to
+0.89 of a 3.7 to 4.1 TFLOPS peak.
+
+## The kernels
+
+All of them assume the 512-bit vector, which `bm_sme_present` checks along
+with FEAT_SME2.
+
+**sdot.** Each step loads 512 floats of x and of y with eight pairs of
+four-register loads (`ld1w {z0.s-z3.s}`) and multiply-adds each pair into its
+own group of four ZA rows (`fmla za.s[w8, i, vgx4]`), so eight independent
+sums hide the multiply-add latency. A tail of fewer than 512 elements uses
+predicate-as-counter loads that stop at n. The eight groups are then folded
+into one in ZA in a fixed tree, its 64 partial sums are stored, and normal
+mode adds them with NEON, since streaming vector adds are slow here. Every
+product and sum is fused and rounded once, so the result stays inside the
+worst-case bound `n u sum |x y| + u |result|`, and the same inputs give the
+same bits on every call.
+
+**saxpy.** For each step of 512 elements ZA is zeroed, each group of 64
+floats of y is added in as `y * 1` (exact) and x as `x * a`
+(`fmla za.s[w8, i, vgx4], {z0.s-z3.s}, z4.s`), and the rows are stored back to
+y. That measured 6 to 10% faster than moving y into ZA with `mova`. Every
+element is `fmaf(a, x[i], y[i])`, one rounding, with one exception in the
+sign of a zero: inside a whole step, a -0 y plus a -0 product gives +0, where
+`fmaf` gives -0, because ZA starts at +0. The tail of fewer than 512 elements
+moves y in and gives -0 there. `sme.h` states this and `test_sme` checks it.
+
+**vadd.** a goes into ZA with `mova`, `fadd za.s[w8, i, vgx4]` adds b, and
+the rows are stored as c. Each element is one rounding of the sum, bit for bit
+the scalar answer.
+
+**sgemm.** C = A B, row-major, any shape. The four 16 x 16 float32 tiles of
+ZA hold a block of C, and each k step adds one outer product per tile
+(`fmopa za0.s, p0/m, p0/m, z0.s, z1.s`, 256 fused multiply-adds). Two
+arrangements cover the shapes:
+
+- *wide*, for m up to 16: one A vector against four B vectors, 16 x 64 of C.
+  B is read in place, one 256-byte row segment per k step.
+- *square*, otherwise: two A vectors against two B vectors, 32 x 32 of C, one
+  vector load per outer product. The loads for the next two k steps go out
+  before the current pair's eight outer products, from a second set of
+  registers.
+
+A is packed so that one k step of a block's rows is contiguous, by loading
+16 x 16 blocks into a ZA tile by rows and storing them by columns. In the
+square arrangement a panel of B (256 k steps by up to 2048 columns) is packed
+the same way, since every block of rows passes over it. k goes in passes of
+256; a pass after the first loads C back into ZA first, and the last pass of a
+full-width block stores C with non-temporal stores, which made 4096x4096x17
+1.4 times faster on ten threads. Rows and columns past the edge are masked off
+with predicates, so no load or store leaves the matrices. Each row of blocks
+enters streaming mode once, since turning ZA on costs about as much as a short
+block's arithmetic.
+
+Threads split the larger of m and n into four chunks per thread, of 32 rows
+or 64 columns each. A thread works through its own chunks first, so a
+repeated call finds its data in the same cluster's cache, then takes the
+others' unclaimed chunks, so a thread that shares an engine, or sits on an
+efficiency core, ends up with less. The helper threads stay alive between
+calls, spin for 50 microseconds after a call, then sleep. The pool returns only
+once every helper has finished, and `test_sme` holds that: a call whose parts
+outlast it must find every one of them done when it returns, so a caller that
+stopped waiting fails a test rather than a later call. With no thread count
+given, the shape picks one, from thread sweeps of 1 to 10:
+
+| shape | threads | why |
+|---|---|---|
+| under 4 Mflop | 1 | the wake-up and the join cost more than a second engine saves |
+| m up to 16, or k up to 32 | every performance core (10) | bound by memory: more cores keep more loads and stores in flight; 8x4096x4096 took 0.42 ms on 10 threads, 0.64 on 2 |
+| otherwise, under 10 Gflop | 2 | one per engine; 1024^3 took 1.02 to 1.27 ms on 2 threads and 1.11 to 1.55 on 10, with a third of the CPU time |
+| otherwise | 5 | 4096^3 took 55 to 65 ms on 5 threads, 58 to 67 on 4, 63 to 74 on 2 |
+
+## How the head-to-head is timed
+
+`bm vs` gives each side its own block, on its own freshly filled page-aligned
+buffers, and the two sides take turns, the base first in even turns and ours in
+odd ones, so neither is timed in the state the other left:
+
+1. untimed calls in 1 ms windows until three in a row agree within 2%, for at
+   least 10 ms and at most 200 ms;
+2. timed samples of `pair->calls` back-to-back calls, at least 8 of them and
+   at least 2 ms of work, and the process CPU time (`getrusage`, every thread)
+   over them per call;
+3. with `--cold`, one call per sample after 100 us asleep, twice the pool's
+   spin, so the GEMM's helper threads have stopped.
+
+A row's time is the median over the sweeps of each block's median. The base is
+the fastest Accelerate call that does the job, picked by a short timed trial of
+each: `vDSP_vadd` or `vDSP_vsma`; `cblas_sdot` or `vDSP_dotpr`; `cblas_saxpy`
+or `catlas_saxpby` with beta 1; `cblas_sgemm`, `vDSP_mmul`, and for a shape
+with N, M or K of 1 `cblas_sgemv` or `cblas_sger`. The ratio is the base's time
+over ours, so above 1 means ours is faster.
+
+Every side's output is checked once per case and size on fresh inputs with
+full 24-bit mantissas in [-1, 1) (the GEMM rows use the k/1024 inputs of
+`bm apple`): vadd bit for bit against the scalar sum; saxpy with a = 0.7 against
+`fmaf` on every element, which an unfused loop fails on about a quarter of
+them; sdot against the worst-case bound and again exactly on sparse integer
+inputs; and 256 entries of each GEMM against the bound for k terms. A wrong
+output on either side fails its row and exits 1.
+
+## The table
+
+Five alternating sweeps in one hold. Times are medians per call; the ratio is
+Accelerate's time over ours, and the sweep column is the range over the five.
+CPU is process CPU time, every thread, per call.
+
+| case | size | Accelerate's fastest | Accelerate | ours | ratio | per sweep | CPU, Accelerate | CPU, ours |
+|---|---|---|---|---|---|---|---|---|
+| vadd | 1024 | `vDSP_vsma` | 49.5 ns | 50.1 ns | 0.987 | 0.980-1.000 | 51.1 ns | 51.7 ns |
+| vadd | 65536 | `vDSP_vsma` | 1.71 us | 2.06 us | 0.830 | 0.712-0.931 | 1.82 us | 20.1 us |
+| vadd | 1048576 | `vDSP_vsma` | 25.6 us | 19.3 us | **1.329** | 1.247-1.590 | 26.3 us | 214 us |
+| vadd | 16777216 | `vDSP_vsma` | 1.84 ms | 0.908 ms | **2.031** | 2.009-2.060 | 1.87 ms | 8.18 ms |
+| vadd | 67108864 | `vDSP_vadd` | 7.52 ms | 3.69 ms | **2.040** | 2.028-2.082 | 7.55 ms | 33.6 ms |
+| sme.vadd | 1024 | `vDSP_vsma` | 49.5 ns | 86.6 ns | 0.571 | 0.563-0.585 | 51.2 ns | 77.6 ns |
+| sme.vadd | 65536 | `vDSP_vadd` | 1.71 us | 1.38 us | **1.242** | 1.233-1.273 | 1.82 us | 1.46 us |
+| sme.vadd | 1048576 | `vDSP_vsma` | 27.7 us | 23.2 us | **1.196** | 1.147-1.228 | 28.2 us | 23.8 us |
+| sme.vadd | 16777216 | `vDSP_vadd` | 1.85 ms | 1.68 ms | **1.102** | 1.094-1.109 | 1.87 ms | 1.70 ms |
+| sme.vadd | 67108864 | `vDSP_vsma` | 7.58 ms | 6.92 ms | **1.096** | 1.088-1.125 | 7.67 ms | 7.04 ms |
+| sdot | 65536 | `cblas_sdot` | 667 ns | 1.83 us | 0.364 | 0.356-0.374 | 702 ns | 12.9 us |
+| sdot | 1048576 | `cblas_sdot` | 9.50 us | 8.88 us | **1.070** | 1.068-1.102 | 9.81 us | 80.7 us |
+| sdot | 16777216 | `cblas_sdot` | 0.884 ms | 0.546 ms | **1.618** | 1.570-1.632 | 0.893 ms | 5.17 ms |
+| sme.sdot | 1024 | `vDSP_dotpr` | 44.9 ns | 108 ns | 0.416 | 0.416-0.418 | 45.5 ns | 109 ns |
+| sme.sdot | 65536 | `cblas_sdot` | 667 ns | 708 ns | 0.942 | 0.942-1.000 | 707 ns | 730 ns |
+| sme.sdot | 1048576 | `cblas_sdot` | 9.50 us | 9.33 us | **1.018** | 0.996-1.179 | 9.97 us | 9.55 us |
+| sme.sdot | 67108864 | `cblas_sdot` | 3.58 ms | 3.57 ms | **1.003** | 0.990-1.006 | 3.61 ms | 3.62 ms |
+| saxpy | 1024 | `cblas_saxpy` | 28.6 ns | 49.5 ns | 0.579 | 0.566-0.606 | 29.3 ns | 50.3 ns |
+| saxpy | 65536 | `cblas_saxpy` | 1.21 us | 1.83 us | 0.660 | 0.659-0.704 | 1.28 us | 15.7 us |
+| saxpy | 1048576 | `catlas_saxpby` | 22.2 us | 10.9 us | **2.032** | 1.898-2.053 | 22.0 us | 81.8 us |
+| saxpy | 16777216 | `cblas_saxpy` | 1.23 ms | 0.842 ms | **1.460** | 1.449-1.473 | 1.25 ms | 8.09 ms |
+| sme.saxpy | 1024 | `catlas_saxpby` | 28.0 ns | 44.9 ns | 0.623 | 0.617-0.632 | 28.7 ns | 46.1 ns |
+| sme.saxpy | 65536 | `cblas_saxpy` | 1.25 us | 1.25 us | 1.000 | 0.966-1.033 | 1.29 us | 1.30 us |
+| sme.saxpy | 1048576 | `cblas_saxpy` | 20.1 us | 21.7 us | 0.923 | 0.910-0.977 | 20.8 us | 22.1 us |
+| sme.saxpy | 16777216 | `catlas_saxpby` | 1.25 ms | 1.23 ms | **1.012** | 1.009-1.023 | 1.26 ms | 1.24 ms |
+| sgemm.skinny | 8x4096x4096 | `vDSP_mmul` | 1.46 ms | 1.03 ms | **1.412** | 1.136-1.618 | 2.87 ms | 7.92 ms |
+| sgemm.skinny | 4096x4096x17 | `vDSP_mmul` | 1.08 ms | 0.790 ms | **1.365** | 0.815-1.413 | 2.13 ms | 8.47 ms |
+| sgemm.skinny | 16x1024x1024 | `cblas_sgemm` | 28.3 us | 99.9 us | 0.283 | 0.228-0.310 | 27.7 us | 922 us |
+| sme.sgemm.skinny | 8x4096x4096 | `cblas_sgemm` | 1.43 ms | 0.428 ms | **3.337** | 3.304-3.494 | 2.83 ms | 4.22 ms |
+| sme.sgemm.skinny | 4096x4096x17 | `vDSP_mmul` | 1.07 ms | 0.516 ms | **2.078** | 2.060-2.105 | 2.10 ms | 4.43 ms |
+| sme.sgemm.skinny | 16x1024x1024 | `vDSP_mmul` | 23.0 us | 26.5 us | 0.868 | 0.863-0.872 | 23.8 us | 250 us |
+| sme.sgemm.skinny | 4096x4096x1 | `vDSP_vclr+cblas_sger` | 712 us | 308 us | **2.314** | 2.295-2.418 | 1.32 ms | 3.11 ms |
+| sme.sgemm.skinny | 4096x1x4096 | `vDSP_mmul` | 326 us | 1.94 ms | 0.168 | 0.165-0.178 | 622 us | 4.47 ms |
+
+## Energy
+
+Process energy alone does not settle this. `proc_pid_rusage`'s `ri_energy_nj`
+reads 2.7 to 3 W per call for every streaming path and 6 to 8 W for every NEON
+one, Accelerate's own streaming kernels included, which looks like the calling
+core's power rather than what the shared matrix engines drew: a per-process
+estimate does not see a block another core is driving. The rows below therefore
+use powermetrics' package CPU power over a two-second loop of one side of one
+case, sampled every 400 ms, less the same window idle, divided by the calls the
+loop made. Both sides of a row are measured the same way, and the idle window
+read 0.11 W for the stream rows and 4.8 W for the GEMM rows, which another
+process's test run was raising. The GEMM rows' calls run 0.5 to 1.7 ms, so the
+loop's own per-call reading is a small part of them; at 4,096 elements it is
+not, so no stream row below 1M elements appears. A NEON path against a
+streaming one still is not a fair energy comparison, since one runs on a core
+and the other on a shared engine, so the rows here are the streaming ones.
+
+| case | size | power, Accelerate / ours | energy per call, Accelerate | ours | ours / Accelerate |
+|---|---|---|---|---|---|
+| vadd | 1048576 | 6.18 W / 3.18 W | 160 uJ | 71 uJ | **0.44** |
+| sdot | 1048576 | 3.18 W / 3.31 W | 35.5 uJ | 31.2 uJ | **0.88** |
+| saxpy | 1048576 | 4.55 W / 3.21 W | 91.8 uJ | 65.4 uJ | **0.71** |
+| sgemm | 16x1024x1024 | 7.38 W / 15.4 W | 190 uJ | 435 uJ | **2.29** |
+| sgemm | 8x4096x4096 | 18.0 W / 18.1 W | 21.8 mJ | 6.2 mJ | **0.28** |
+| sgemm | 4096x4096x17 | 18.4 W / 25.2 W | 15.7 mJ | 11.7 mJ | **0.75** |
+
+## Where we still lose
+
+Against Accelerate's fastest call, from the table:
+
+- **16x1024x1024 is a loss, 0.87 times, and it draws 2.3 times the energy.**
+  Both engines near their peak would need 17.8 us for these 33.5 Mflop, and
+  Accelerate takes 23 us; ours takes 26.5 us and spends 250 us of CPU time
+  against 24, because the shape (m of 16) puts every performance core on a
+  call of 26 us. The process-energy estimate called it ten times Accelerate's,
+  but package power, which sees both clusters, puts it at 15.4 W against
+  7.4 W for 1.15 times the time: about 2.3 times the energy. It is the row the
+  thread policy should change, not a row to report as a win.
+- **The split NEON kernels lose where the call is short.** `bm_vadd` at
+  65,536 elements is 0.83 times Accelerate's and `bm_sdot` there 0.36: ten
+  threads for a call of 1 to 2 us spend 12 to 20 us of CPU time to save
+  nothing. The SME kernels lose the same way at 1,024, where the ZA entry and
+  the tail loop are most of the call.
+- **Square GEMM loses, 0.28 to 0.67 times.** Our square kernel keeps the four
+  tiles busy only 60 to 70% of the time on one thread, and the helper threads
+  add packing work Accelerate shares. Small squares lose most: the packing,
+  the ZA entry per block row and the allocation are a large part of a call of
+  a few microseconds.
+- **sdot loses below 65,536 elements** and ties or wins from there up. A call
+  has a fixed cost past the 16.1 ns ZA entry: the partial sums leave ZA
+  through memory and are added in normal mode.
+- **saxpy loses at 1,024** and is within a few percent either way from 4,096
+  up to 65,536. Accelerate's saxpy at 1,024 takes 28 ns, less than our ZA
+  entry plus one pass.
+- **A shape with one row or one column loses in the square arrangement.**
+  4096x1x4096 is 0.17 times: with n of 1 the square kernel packs a panel of B
+  for every block of rows to compute a single column.
+- **CPU time.** Where our GEMM uses every performance core it spends more CPU
+  time than Accelerate for the same call even when it wins: 4096x4096x17 uses
+  4.43 ms against 2.10 ms for 0.48 times the wall time, and 8x4096x4096 4.22
+  against 2.83 ms.

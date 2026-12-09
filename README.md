@@ -906,6 +906,24 @@ kernel, loses far more when called after a pause, and loses at
 16x1024x1024; `docs/beat-accelerate-cpu.md` has the run, the crossovers and
 the reasons.
 
+`bm cpu sme-peak` measures the CPU's Scalable Matrix Extension: FMOPA outer
+products in float32, float16 and bfloat16, streaming vector and ZA
+multiply-adds, streaming loads, on 1 to 10 threads, and the cost of entering
+streaming mode. On the M4 Pro there is one matrix engine per performance
+cluster: float32 outer products reach 1.91 TFLOPS on one thread and 3.7 to 4.1
+TFLOPS on two or more. `include/baremetal/sme.h` has streaming kernels built on
+it (`bm_sme_vadd`, `bm_sme_saxpy`, `bm_sme_sdot` and `bm_sme_sgemm` for any
+row-major shape), and the `sme.vadd`, `sme.sdot`, `sme.saxpy` and
+`sme.sgemm.skinny` cases of `bm vs` time them against Accelerate's fastest
+call at the sizes of the NEON cases they sit beside, so one table has our
+threaded NEON loop, our streaming kernel and Accelerate; `bm vs` also checks
+every output, prints each side's CPU time per call, and exits `1` when a check
+fails. `docs/sme-kernels.md` holds one run: vadd wins from 65,536 elements up
+(1.2 times at 65,536 and 1.10 at 67 million), GEMM wins 3.3 times at
+8x4096x4096 and 2.1 times at 4096x4096x17, and sdot, saxpy at 1,024,
+16x1024x1024 and the square GEMMs still lose to Accelerate, with the energy
+each call costs beside it.
+
 Run `bm` with no arguments for the command list. The exit code is `0` on
 success and `2` for a bad or unknown command, option or argument, which covers a
 `bm gpu asm` listing line that does not assemble, a
@@ -924,7 +942,8 @@ fails, a `bm gpu dispatch` in which a command buffer failed or the count
 kernel's counter differs from `expected_work_count`, a `bm mem bandwidth`
 in which a run failed its check or a median at 256 MiB or more exceeds
 273 GB/s, a `bm gpu cache` whose sizes counted any failed attempt, and a
-`bm cpu cache` whose chain missed a slot or whose placement is `wrong`.
+`bm cpu cache` whose chain missed a slot or whose placement is `wrong`, and a
+`bm vs` whose row failed its output check.
 `bm gpu cache` exits `2` as well for a `--max-size` past the GPU's
 recommended working set. `bm clocks --sudo-power`
 exits `3` when sudo refuses to run powermetrics without a password or cannot be
@@ -933,7 +952,8 @@ started. `bm info --help`, `bm archive --help`, `bm timer --help` and
 lists the `gpu` subcommands `corpus`, `run-corpus`, `patch-test`,
 `dispatch`, `coverage`, `stop-walk`, `isa-table`, `disasm`, `diff`, `confirm`,
 `asm`, `cache` and `saxpy`, `bm mem --help` lists `bandwidth`, `bm cpu --help`
-lists `cache`, and `bm gpu <subcommand> --help`, `bm mem <subcommand> --help`
+lists `cache` and `sme-peak`, and `bm gpu <subcommand> --help`, `bm mem
+<subcommand> --help`
 and `bm cpu <subcommand> --help` describe the options of each one. Nothing needs
 elevated privileges except `bm clocks --sudo-power`, which asks through
 `sudo -n` and never prompts.
