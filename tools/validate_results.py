@@ -9,8 +9,9 @@ must match the one recomputed from its raw samples, and its rate block the one
 recomputed from that summary. A bandwidth median over 273 GB/s fails on arrays
 of 256 MiB or more, which reach DRAM on every operation; smaller arrays can be
 served by a cache, so they are exempt and counted in a note line. A GPU mean
-frequency over the highest sgx P-state frequency in the file fails, and a run
-object's entries must cover the results in order.
+frequency over the highest sgx P-state frequency in the file fails. A run
+object's entries must cover the results in order, and its noisy and
+noisy_after must follow from the load average before and after the run.
 
 Prints the JSON path of every failure, then "ok <file>" or "fail <file>" per
 file, and exits 1 when any file fails.
@@ -33,6 +34,7 @@ SCHEMA = Path(__file__).resolve().parent.parent / "schema" / "results-v1.json"
 CEILING_GBS = 273.0
 DRAM_ARRAY_BYTES = 256 << 20
 REL_TOL = 1e-9
+NOISY_LOAD = 2.0
 
 
 def json_path(parts):
@@ -150,6 +152,17 @@ class Checker:
         run = document.get("run")
         if not isinstance(run, dict):
             return
+        for load_key, flag in (("load_1m_before", "noisy"),
+                               ("load_1m_after", "noisy_after")):
+            load = run.get(load_key)
+            if not isinstance(run.get(flag), bool) or not (
+                    load is None or isinstance(load, (int, float))):
+                continue
+            expect = load is None or load > NOISY_LOAD
+            if run[flag] != expect:
+                self.fail(["run", flag],
+                          f"{run[flag]} but {load_key} {load} makes it "
+                          f"{expect}")
         expect = 0
         for k, entry in enumerate(run.get("entries") or []):
             if not isinstance(entry, dict):

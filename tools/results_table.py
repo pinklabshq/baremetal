@@ -65,6 +65,10 @@ def entries_of(document):
     return [({"name": "results", "ok": True}, results)]
 
 
+def load_text(load):
+    return "unknown" if load is None else f"{load:.2f}"
+
+
 def busy_text(cluster):
     """A cluster's busy share of its span. A stalled cluster's counters left
     time uncounted, so its busy share is a range, never one number."""
@@ -99,9 +103,12 @@ def run_section(document, source):
         ["wall", f"{run['wall_ns'] / 1e9:.1f} s"],
         ["build", run["git_describe"]],
         ["macOS", f"{machine['os']['product_version']} ({run['macos_build']})"],
-        ["load before, after", f"{run['load_1m_before']:.2f}, "
-                               f"{run['load_1m_after']:.2f}"],
-        ["noisy", str(run["noisy"]).lower()],
+        ["load before, after", f"{load_text(run['load_1m_before'])}, "
+                               f"{load_text(run['load_1m_after'])}"],
+        ["noisy", str(run["noisy"]).lower()
+         + (f": {run['noisy_reason']}" if run["noisy"] else "")],
+        ["noisy after", "true: the load was above 2.0 when the run ended"
+         if run["noisy_after"] else "false"],
         ["sudo power", str(run["sudo_power"]).lower()],
         ["benchmarks", f"{len(entries)}, {failed} failed"],
     ])
@@ -277,7 +284,7 @@ def repeat_section(first, second, source):
                          f"{mad_a * 100:.1f}%, {mad_b * 100:.1f}%"])
     other = second.get("run")
     when = (f", started {other['start_time']} at a load of "
-            f"{other['load_1m_before']:.2f}, noisy "
+            f"{load_text(other['load_1m_before'])}, noisy "
             f"{str(other['noisy']).lower()}") if other else ""
     lines = ["## Repeat run", "",
              f"Another run, `{source}`{when}, compared with this one: "

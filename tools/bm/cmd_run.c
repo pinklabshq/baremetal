@@ -29,8 +29,9 @@ static void run_usage(FILE *out)
             "of its results\nfails its own check: errors other than 0, "
             "validated false, or a work_count\nor end_index that differs "
             "from the expected one. noisy is true when the\n1-minute load "
-            "average before the run is above %.1f. Exits 0 when no "
-            "benchmark\nfailed and 1 otherwise.\n\n"
+            "average before the run is above %.1f, or cannot be read. When "
+            "the\nload after the run is above it too, a line before the last "
+            "says so. Exits 0\nwhen no benchmark failed and 1 otherwise.\n\n"
             "  --only <name>      run one benchmark\n"
             "  --sudo-power       read CPU energy and cluster frequencies with "
             "`sudo -n\n"
@@ -68,12 +69,6 @@ static int usage_error(const char *message)
     fprintf(stderr, "bm: run: %s\n", message);
     run_usage(stderr);
     return 2;
-}
-
-static double load_1m(void)
-{
-    double load[1];
-    return getloadavg(load, 1) == 1 ? load[0] : 0.0;
 }
 
 static uint64_t now_ns(void)
@@ -203,8 +198,7 @@ int cmd_run(int argc, char **argv)
     strftime(run.start_time, sizeof run.start_time, "%Y-%m-%dT%H:%M:%SZ", &utc);
     snprintf(run.git_describe, sizeof run.git_describe, "%s", BM_GIT_DESCRIBE);
     snprintf(run.macos_build, sizeof run.macos_build, "%s", machine.macos_build);
-    run.load_1m_before = load_1m();
-    run.noisy = run.load_1m_before > BM_SUITE_NOISY_LOAD;
+    run.load_before = bm_suite_load_now();
     run.sudo_power = options.sudo_power;
     run.only = only;
     run.entries = records;
@@ -229,15 +223,25 @@ int cmd_run(int argc, char **argv)
         fflush(stdout);
     }
     run.wall_ns = now_ns() - start;
-    run.load_1m_after = load_1m();
+    run.load_after = bm_suite_load_now();
 
     int code = failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
     if (json_path != NULL &&
         !write_document(json_path, &run, &machine, &results)) {
         code = EXIT_FAILURE;
     }
+    if (bm_suite_noisy(run.load_after)) {
+        if (run.load_after.known) {
+            printf("run load_1m_after=%.2f above %.1f: the machine got busy "
+                   "during the run\n",
+                   run.load_after.value, BM_SUITE_NOISY_LOAD);
+        } else {
+            printf("run load_1m_after unknown: getloadavg failed\n");
+        }
+    }
     printf("run all benchmarks=%zu failed=%zu noisy=%s wall_s=%.1f\n",
-           run.entry_count, failed, run.noisy ? "true" : "false",
+           run.entry_count, failed,
+           bm_suite_noisy(run.load_before) ? "true" : "false",
            (double)run.wall_ns / 1e9);
     if (fflush(stdout) != 0 || ferror(stdout)) {
         int error = errno;

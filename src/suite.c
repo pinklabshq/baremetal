@@ -278,6 +278,20 @@ const bm_suite_entry *bm_suite_find(const char *name)
     return NULL;
 }
 
+bm_suite_load bm_suite_load_now(void)
+{
+    double load[1];
+    if (getloadavg(load, 1) != 1 || !isfinite(load[0])) {
+        return (bm_suite_load){.known = false, .value = 0.0};
+    }
+    return (bm_suite_load){.known = true, .value = load[0]};
+}
+
+bool bm_suite_noisy(bm_suite_load load)
+{
+    return !load.known || load.value > BM_SUITE_NOISY_LOAD;
+}
+
 static const char *param(const bm_result *result, const char *key)
 {
     for (size_t i = 0; i < result->param_count; i++) {
@@ -375,6 +389,20 @@ static bm_status write_field_double(FILE *out, int indent, int depth,
     return BM_OK;
 }
 
+static bm_status write_field_load(FILE *out, int indent, int depth,
+                                  const char *key, bm_suite_load load)
+{
+    if (load.known) {
+        return write_field_double(out, indent, depth, key, load.value);
+    }
+    bm_status status = bm_json_write_indent(out, indent, depth);
+    if (status != BM_OK) {
+        return status;
+    }
+    BM_WRITE(fprintf(out, "\"%s\": null,\n", key));
+    return BM_OK;
+}
+
 static bm_status write_field_bool(FILE *out, int indent, int depth,
                                   const char *key, bool value, bool last)
 {
@@ -437,8 +465,18 @@ bm_status bm_suite_write_run_json(FILE *out, const bm_suite_run_info *run,
         (run->entries == NULL && run->entry_count > 0)) {
         return BM_ERR_ARG;
     }
-    if (!isfinite(run->load_1m_before) || !isfinite(run->load_1m_after)) {
+    if ((run->load_before.known && !isfinite(run->load_before.value)) ||
+        (run->load_after.known && !isfinite(run->load_after.value))) {
         return BM_ERR_NONFINITE;
+    }
+    bool noisy = bm_suite_noisy(run->load_before);
+    char reason[96];
+    if (!run->load_before.known) {
+        snprintf(reason, sizeof reason,
+                 "the 1-minute load average could not be read");
+    } else {
+        snprintf(reason, sizeof reason, "1-minute load %.2f above %.1f",
+                 run->load_before.value, BM_SUITE_NOISY_LOAD);
     }
     BM_WRITE(fputs("{\n", out));
     int in = depth + 1;
@@ -456,15 +494,23 @@ bm_status bm_suite_write_run_json(FILE *out, const bm_suite_run_info *run,
                                     run->macos_build, false);
     }
     if (status == BM_OK) {
-        status = write_field_double(out, indent, in, "load_1m_before",
-                                    run->load_1m_before);
+        status = write_field_load(out, indent, in, "load_1m_before",
+                                  run->load_before);
     }
     if (status == BM_OK) {
-        status = write_field_double(out, indent, in, "load_1m_after",
-                                    run->load_1m_after);
+        status = write_field_load(out, indent, in, "load_1m_after",
+                                  run->load_after);
     }
     if (status == BM_OK) {
-        status = write_field_bool(out, indent, in, "noisy", run->noisy, false);
+        status = write_field_bool(out, indent, in, "noisy", noisy, false);
+    }
+    if (status == BM_OK) {
+        status = write_field_string(out, indent, in, "noisy_reason",
+                                    noisy ? reason : NULL, false);
+    }
+    if (status == BM_OK) {
+        status = write_field_bool(out, indent, in, "noisy_after",
+                                  bm_suite_noisy(run->load_after), false);
     }
     if (status == BM_OK) {
         status = write_field_bool(out, indent, in, "sudo_power",

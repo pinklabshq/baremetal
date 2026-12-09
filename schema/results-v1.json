@@ -35,6 +35,8 @@
         "load_1m_before",
         "load_1m_after",
         "noisy",
+        "noisy_reason",
+        "noisy_after",
         "sudo_power",
         "only",
         "entries"
@@ -56,17 +58,23 @@
         },
         "macos_build": { "type": "string" },
         "load_1m_before": {
-          "description": "The 1-minute load average just before the first benchmark.",
-          "type": "number",
-          "minimum": 0
+          "description": "The 1-minute load average just before the first benchmark, or null when it could not be read.",
+          "oneOf": [{ "type": "number", "minimum": 0 }, { "type": "null" }]
         },
         "load_1m_after": {
-          "description": "The 1-minute load average just after the last benchmark.",
-          "type": "number",
-          "minimum": 0
+          "description": "The 1-minute load average just after the last benchmark, or null when it could not be read.",
+          "oneOf": [{ "type": "number", "minimum": 0 }, { "type": "null" }]
         },
         "noisy": {
-          "description": "True when load_1m_before is above 2.0, so other work may have shared the machine.",
+          "description": "True when load_1m_before is above 2.0 or null, so other work may have shared the machine.",
+          "type": "boolean"
+        },
+        "noisy_reason": {
+          "description": "Why noisy is true, or null when it is false.",
+          "oneOf": [{ "type": "string" }, { "type": "null" }]
+        },
+        "noisy_after": {
+          "description": "The same rule over load_1m_after: true when the machine got busy during the run.",
           "type": "boolean"
         },
         "sudo_power": {

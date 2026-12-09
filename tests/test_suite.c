@@ -148,9 +148,8 @@ static void test_run_json(void)
         .wall_ns = 12,
         .git_describe = "abc1234-dirty",
         .macos_build = "26B123",
-        .load_1m_before = 2.5,
-        .load_1m_after = 1.25,
-        .noisy = true,
+        .load_before = {.known = true, .value = 2.5},
+        .load_after = {.known = true, .value = 1.25},
         .sudo_power = false,
         .only = NULL,
         .entries = entries,
@@ -165,6 +164,8 @@ static void test_run_json(void)
         "    \"load_1m_before\": 2.5,\n"
         "    \"load_1m_after\": 1.25,\n"
         "    \"noisy\": true,\n"
+        "    \"noisy_reason\": \"1-minute load 2.50 above 2.0\",\n"
+        "    \"noisy_after\": false,\n"
         "    \"sudo_power\": false,\n"
         "    \"only\": null,\n"
         "    \"entries\": [\n"
@@ -208,11 +209,45 @@ static void test_run_json(void)
     CHECK(strstr(text, "\"entries\": []\n  }") != NULL);
     free(text);
 
-    run.load_1m_after = 0.0 / 0.0;
+    run.load_before = (bm_suite_load){.known = true, .value = 1.5};
+    run.load_after = (bm_suite_load){.known = true, .value = 4.0};
+    out = open_memstream(&text, &size);
+    CHECK(bm_suite_write_run_json(out, &run, 2, 1) == BM_OK);
+    fclose(out);
+    CHECK(strstr(text, "\"noisy\": false,\n    \"noisy_reason\": null,\n"
+                       "    \"noisy_after\": true,\n") != NULL);
+    free(text);
+
+    run.load_before = (bm_suite_load){.known = false};
+    out = open_memstream(&text, &size);
+    CHECK(bm_suite_write_run_json(out, &run, 2, 1) == BM_OK);
+    fclose(out);
+    CHECK(strstr(text, "\"load_1m_before\": null,\n") != NULL);
+    CHECK(strstr(text, "\"noisy\": true,\n    \"noisy_reason\": \"the "
+                       "1-minute load average could not be read\",\n") !=
+          NULL);
+    free(text);
+
+    run.load_after = (bm_suite_load){.known = true, .value = 0.0 / 0.0};
     out = open_memstream(&text, &size);
     CHECK(bm_suite_write_run_json(out, &run, 2, 1) == BM_ERR_NONFINITE);
     fclose(out);
     free(text);
+}
+
+// The plan's rule: noisy above a 1-minute load of 2.0, not at it, and noisy
+// whenever the load cannot be read.
+static void test_noisy(void)
+{
+    CHECK(BM_SUITE_NOISY_LOAD == 2.0);
+    CHECK(!bm_suite_noisy((bm_suite_load){.known = true, .value = 0.0}));
+    CHECK(!bm_suite_noisy((bm_suite_load){.known = true, .value = 1.99}));
+    CHECK(!bm_suite_noisy((bm_suite_load){.known = true, .value = 2.0}));
+    CHECK(bm_suite_noisy((bm_suite_load){.known = true, .value = 2.01}));
+    CHECK(bm_suite_noisy((bm_suite_load){.known = true, .value = 14.0}));
+    CHECK(bm_suite_noisy((bm_suite_load){.known = false, .value = 0.0}));
+    bm_suite_load now = bm_suite_load_now();
+    CHECK(now.known && now.value >= 0.0);
 }
 
 static void test_document(void)
@@ -315,6 +350,8 @@ static int test_fixtures(void)
         {"median-mismatch.json", 1, "$.results[1].summary.median: "},
         {"bandwidth-300.json", 1,
          "$.results[1].rate.median: 300.0 GB/s exceeds 273 GB/s"},
+        {"noisy-mismatch.json", 1,
+         "$.run.noisy: False but load_1m_before 5.0 makes it True"},
     };
     for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
         char path[1024];
@@ -360,6 +397,7 @@ static int test_hw(void)
     char *bad[] = {BM_BINARY, "run", "all", "--only", "no.such", NULL};
     CHECK(run_capture(bad, &out) == 2);
     free(out);
+
     return failures == 0 ? 0 : 1;
 }
 
@@ -374,6 +412,7 @@ int main(int argc, char **argv)
     test_registry();
     test_result_checks();
     test_run_json();
+    test_noisy();
     test_document();
     return failures == 0 ? 0 : 1;
 }

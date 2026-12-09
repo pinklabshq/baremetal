@@ -68,28 +68,44 @@ typedef struct bm_suite_entry_run {
     char reason[256]; // why it failed, or empty
 } bm_suite_entry_run;
 
+// A 1-minute load average. known is false when getloadavg could not read it.
+typedef struct bm_suite_load {
+    bool known;
+    double value;
+} bm_suite_load;
+
+// The 1-minute load average now.
+bm_suite_load bm_suite_load_now(void);
+
+// The 1-minute load average above which a run is noisy.
+#define BM_SUITE_NOISY_LOAD 2.0
+
+// Whether load makes a run noisy: it is above BM_SUITE_NOISY_LOAD, or it is
+// not known, because a run whose load cannot be read cannot be shown to have
+// had the machine to itself.
+bool bm_suite_noisy(bm_suite_load load);
+
 // The run object of a results document.
 typedef struct bm_suite_run_info {
     char start_time[32]; // UTC, as 2026-12-09T13:20:05Z
     uint64_t wall_ns;
     char git_describe[64];
     char macos_build[32];
-    double load_1m_before;
-    double load_1m_after;
-    bool noisy;
+    bm_suite_load load_before; // just before the first benchmark
+    bm_suite_load load_after;  // just after the last
     bool sudo_power;
     const char *only; // the one entry asked for, or null for all
     const bm_suite_entry_run *entries;
     size_t entry_count;
 } bm_suite_run_info;
 
-// The 1-minute load average above which a run is noisy.
-#define BM_SUITE_NOISY_LOAD 2.0
-
 // Writes the run object to out as the value of "run", the way
 // bm_device_info_write_json writes the machine: an opening brace, one field
 // per line indent * (depth + 1) spaces in, and the closing brace indent *
-// depth spaces in, with no newline after it.
+// depth spaces in, with no newline after it. Each load is a number, or null
+// when it is not known. noisy is bm_suite_noisy of the load before, with
+// noisy_reason saying why, or null when it is false; noisy_after is the same
+// rule over the load after, so a run that the machine got busy during shows.
 bm_status bm_suite_write_run_json(FILE *out, const bm_suite_run_info *run,
                                   int indent, int depth);
 

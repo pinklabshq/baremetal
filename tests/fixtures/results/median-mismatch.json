@@ -8,6 +8,8 @@
     "load_1m_before": 0.5,
     "load_1m_after": 0.75,
     "noisy": false,
+    "noisy_reason": null,
+    "noisy_after": false,
     "sudo_power": false,
     "only": null,
     "entries": [
