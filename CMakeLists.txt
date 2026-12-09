@@ -64,6 +64,7 @@ set(BAREMETAL_SOURCES
   src/gemm_plan.c
   src/gpu_gemm.m
   src/gpu_submit.m
+  src/gpu_chain.m
   src/linalg.c
   src/linalg_pool.c
   src/sgemm_skinny.c

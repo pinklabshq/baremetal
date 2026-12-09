@@ -291,3 +291,16 @@ add_test(NAME sme_streaming_controls
   COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/check_streaming_controls.sh
           ${CMAKE_CURRENT_SOURCE_DIR}/check_streaming.sh)
 set_tests_properties(sme_streaming_controls PROPERTIES SKIP_RETURN_CODE 77)
+# The chain's reference is plain arithmetic; the GPU part runs both ways of the
+# chain under both ways of waiting and must reproduce it bit for bit.
+bm_add_test(test_gpu_chain SOURCES test_gpu_chain.m)
+target_include_directories(test_gpu_chain PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_compile_options(test_gpu_chain PRIVATE
+  $<$<COMPILE_LANGUAGE:OBJC>:-fobjc-arc>)
+target_link_libraries(test_gpu_chain PRIVATE
+  "-framework Metal"
+  "-framework Foundation")
+add_test(NAME gpu_chain_hw COMMAND test_gpu_chain hw)
+set_tests_properties(gpu_chain_hw PROPERTIES LABELS hw)
+
+
