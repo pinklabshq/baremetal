@@ -10,13 +10,28 @@
 #include "apple_ours.h"
 #include "gpu_gemm.h"
 
-// Pipelines built so far in this process, by tile and element size.
+// Pipelines built so far in this process, by tile and element size, with the
+// direct small-product kernel kept apart because it has no tile.
 #define PIPELINE_CACHE 8
 
 static id<MTLComputePipelineState> pipelines[PIPELINE_CACHE];
 static bm_gemm_tile pipeline_tiles[PIPELINE_CACHE];
 static uint32_t pipeline_bytes[PIPELINE_CACHE];
 static size_t pipeline_count;
+static id<MTLComputePipelineState> small_pipeline;
+static int small_pipeline_built;
+
+static id<MTLComputePipelineState> small_pipeline_for(id<MTLDevice> device,
+                                                      char *message,
+                                                      size_t message_size)
+{
+    if (!small_pipeline_built) {
+        small_pipeline =
+            bm_gemm_small_pipeline(device, message, message_size);
+        small_pipeline_built = 1;
+    }
+    return small_pipeline;
+}
 
 static id<MTLComputePipelineState> pipeline_for(id<MTLDevice> device,
                                                 const bm_gemm_tile *tile,
@@ -56,7 +71,9 @@ bm_status apple_ours_prepare(id<MTLDevice> device, int half, uint64_t m,
         return BM_ERR_ARG;
     }
     id<MTLComputePipelineState> pipeline =
-        pipeline_for(device, &tile, element_bytes, message, message_size);
+        plan->small ? small_pipeline_for(device, message, message_size)
+                    : pipeline_for(device, &tile, element_bytes, message,
+                                   message_size);
     if (pipeline == nil) {
         return BM_ERR_METAL;
     }

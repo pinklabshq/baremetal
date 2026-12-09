@@ -228,6 +228,10 @@ bm_status bm_sgemm_hetero(bm_hetero *hetero, id<MTLBuffer> a, id<MTLBuffer> b,
             if (status != BM_OK) {
                 return status;
             }
+            // The GPU half is a row range whose size the split sets, not the
+            // whole product, so it keeps the staged tile this engine measured
+            // its balance with.
+            plan.small = 0;
             buffer = [hetero->queue commandBuffer];
             id<MTLComputeCommandEncoder> encoder =
                 buffer == nil ? nil : [buffer computeCommandEncoder];

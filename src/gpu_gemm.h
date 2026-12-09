@@ -18,8 +18,18 @@ id<MTLComputePipelineState> bm_gemm_pipeline(id<MTLDevice> device,
                                              char *message,
                                              size_t message_size);
 
+// Builds the direct kernel a small product runs: one 8 by 8 block of C per
+// simdgroup, BM_GEMM_SMALL_SIMDGROUPS simdgroups a threadgroup, every block
+// read straight from A and B. Returns nil with the reason in message when Metal
+// refuses it. Only float32 products use it, so it names no element type.
+id<MTLComputePipelineState> bm_gemm_small_pipeline(id<MTLDevice> device,
+                                                   char *message,
+                                                   size_t message_size);
+
 // Encodes the one dispatch that computes C = A B for plan into encoder. a, b
-// and c hold dense row-major matrices of the pipeline's element type.
+// and c hold dense row-major matrices of the pipeline's element type: the one
+// bm_gemm_pipeline builds from plan's tile, or for a plan whose small flag is
+// set the one bm_gemm_small_pipeline builds.
 void bm_gemm_encode(id<MTLComputeCommandEncoder> encoder,
                     id<MTLComputePipelineState> pipeline,
                     const bm_gemm_plan *plan, id<MTLBuffer> a, id<MTLBuffer> b,

@@ -14,6 +14,16 @@ extern "C" {
 // The most threadgroup memory a kernel may declare on this GPU, in bytes.
 #define BM_GEMM_THREADGROUP_BYTES 32768u
 
+// Simdgroups one threadgroup of the direct kernel for a small product holds,
+// each taking one 8 by 8 block of C. Four fills a threadgroup without leaving
+// the block count of a small product short of the GPU's cores.
+#define BM_GEMM_SMALL_SIMDGROUPS 4u
+
+// The largest side of a product the direct kernel takes. Above this the staged
+// tile wins: it reads A and B once per block row or column, where the direct
+// kernel reads them once per block of C.
+#define BM_GEMM_SMALL_SIDE 128u
+
 // How one threadgroup of the GEMM kernel covers C = A B, all row-major.
 // The threadgroup computes a bm by bn block of C, stepping through k bk at a
 // time: it stages a bm by bk block of A and a bk by bn block of B in
@@ -55,6 +65,14 @@ uint32_t bm_gemm_tile_memory(const bm_gemm_tile *tile, uint32_t element_bytes);
 bm_gemm_tile bm_gemm_choose(uint64_t m, uint64_t n, uint64_t k,
                             uint32_t element_bytes);
 
+// Whether a product runs on the direct kernel instead of a staged tile: every
+// side at most BM_GEMM_SMALL_SIDE and a whole number of 8 by 8 matrices, in
+// float32. Such a product is a few blocks of C, too few to fill the staged
+// tile's grid, and small enough that reading A and B once per block of C costs
+// less than leaving most of the GPU's cores idle.
+int bm_gemm_small_applies(uint64_t m, uint64_t n, uint64_t k,
+                          uint32_t element_bytes);
+
 // One dispatch: the shape the kernel reads and its grid.
 typedef struct bm_gemm_plan {
     bm_gemm_tile tile;
@@ -63,7 +81,8 @@ typedef struct bm_gemm_plan {
     uint32_t k;
     uint32_t tiles_m;
     uint32_t tiles_n;
-    // Threadgroups in the 1-D grid, tiles_m * tiles_n.
+    // Threadgroups in the 1-D grid: tiles_m * tiles_n, or for a small product
+    // the block count of C in groups of BM_GEMM_SMALL_SIMDGROUPS.
     uint32_t groups;
     uint32_t threads;
     // Nonzero when the last block row, block column or k step runs past the
@@ -71,6 +90,10 @@ typedef struct bm_gemm_plan {
     int edge_m;
     int edge_n;
     int edge_k;
+    // Nonzero when bm_gemm_small_applies holds for this product: the direct
+    // kernel runs it, one 8 by 8 block of C per simdgroup, and tile, tiles_m,
+    // tiles_n and the edge flags say nothing about the dispatch.
+    int small;
 } bm_gemm_plan;
 
 // Plans C (m by n) = A (m by k) B (k by n) with tile. The kernel indexes

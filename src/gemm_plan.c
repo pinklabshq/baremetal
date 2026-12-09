@@ -57,6 +57,19 @@ static uint32_t blocks(uint64_t size, uint32_t block)
     return (uint32_t)((size + block - 1) / block);
 }
 
+int bm_gemm_small_applies(uint64_t m, uint64_t n, uint64_t k,
+                          uint32_t element_bytes)
+{
+    if (element_bytes != 4) {
+        return 0;
+    }
+    if (m == 0 || n == 0 || k == 0 || m % 8 != 0 || n % 8 != 0 || k % 8 != 0) {
+        return 0;
+    }
+    return m <= BM_GEMM_SMALL_SIDE && n <= BM_GEMM_SMALL_SIDE &&
+           k <= BM_GEMM_SMALL_SIDE;
+}
+
 bm_status bm_gemm_plan_make(uint64_t m, uint64_t n, uint64_t k,
                             const bm_gemm_tile *tile, uint32_t element_bytes,
                             bm_gemm_plan *plan)
@@ -87,6 +100,13 @@ bm_status bm_gemm_plan_make(uint64_t m, uint64_t n, uint64_t k,
         return BM_ERR_ARG;
     }
     p.groups = p.tiles_m * p.tiles_n;
+    p.small = bm_gemm_small_applies(m, n, k, element_bytes);
+    if (p.small) {
+        uint32_t blocks_of_c = (uint32_t)((m / 8) * (n / 8));
+        p.threads = BM_GEMM_SMALL_SIMDGROUPS * 32u;
+        p.groups = (blocks_of_c + BM_GEMM_SMALL_SIMDGROUPS - 1) /
+                   BM_GEMM_SMALL_SIMDGROUPS;
+    }
     *plan = p;
     return BM_OK;
 }

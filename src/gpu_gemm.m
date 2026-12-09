@@ -239,6 +239,97 @@ static const char gemm_source[] =
     "    GEMM_STORE_SUMS\n"
     "}\n";
 
+// The direct kernel for a small product: one 8 by 8 block of C per simdgroup,
+// loaded straight from A and B with no staged blocks and no barrier. A product
+// this small is a handful of blocks, so the staged tile leaves most of the GPU's
+// cores idle: a 64 cubed product is one tile wide and runs on one core. Here
+// every block is its own work, which spreads the product over the cores, and
+// A and B are small enough to sit in the GPU's own cache.
+static const char gemm_small_source[] =
+    "#include <metal_stdlib>\n"
+    "using namespace metal;\n"
+    "\n"
+    "struct gemm_small_shape {\n"
+    "    uint n;\n"
+    "    uint k;\n"
+    "    uint total;\n"
+    "    uint blocks_n;\n"
+    "};\n"
+    "\n"
+    "kernel void gemm_small(device const float *a [[buffer(0)]],\n"
+    "                       device const float *b [[buffer(1)]],\n"
+    "                       device float *c [[buffer(2)]],\n"
+    "                       constant gemm_small_shape &s [[buffer(3)]],\n"
+    "                       uint group [[threadgroup_position_in_grid]],\n"
+    "                       ushort sg [[simdgroup_index_in_threadgroup]])\n"
+    "{\n"
+    "    uint index = group * GEMM_SMALL_SIMDGROUPS + sg;\n"
+    "    if (index >= s.total) {\n"
+    "        return;\n"
+    "    }\n"
+    "    uint row_block = index / s.blocks_n;\n"
+    "    uint col_block = index - row_block * s.blocks_n;\n"
+    "    uint r0 = row_block * 8;\n"
+    "    uint c0 = col_block * 8;\n"
+    "    simdgroup_matrix<float, 8, 8> sum = simdgroup_matrix<float, 8, 8>(0.0f);\n"
+    "    for (uint k0 = 0; k0 < s.k; k0 += 8) {\n"
+    "        simdgroup_matrix<float, 8, 8> left;\n"
+    "        simdgroup_matrix<float, 8, 8> right;\n"
+    "        simdgroup_load(left, a + r0 * s.k + k0, s.k);\n"
+    "        simdgroup_load(right, b + k0 * s.n + c0, s.n);\n"
+    "        simdgroup_multiply_accumulate(sum, left, right, sum);\n"
+    "    }\n"
+    "    simdgroup_store(sum, c + r0 * s.n + c0, s.n);\n"
+    "}\n";
+
+// The shape the direct kernel reads from buffer 3.
+typedef struct gemm_small_shape {
+    uint32_t n;
+    uint32_t k;
+    uint32_t total;
+    uint32_t blocks_n;
+} gemm_small_shape;
+
+id<MTLComputePipelineState> bm_gemm_small_pipeline(id<MTLDevice> device,
+                                                   char *message,
+                                                   size_t message_size)
+{
+    if (device == nil) {
+        snprintf(message, message_size, "no Metal device");
+        return nil;
+    }
+    NSError *error = nil;
+    MTLCompileOptions *options = [MTLCompileOptions new];
+    options.mathMode = MTLMathModeSafe;
+    options.preprocessorMacros =
+        @{@"GEMM_SMALL_SIMDGROUPS" : @(BM_GEMM_SMALL_SIMDGROUPS)};
+    id<MTLLibrary> library = [device newLibraryWithSource:@(gemm_small_source)
+                                                 options:options
+                                                   error:&error];
+    id<MTLFunction> function =
+        library == nil ? nil : [library newFunctionWithName:@"gemm_small"];
+    id<MTLComputePipelineState> pipeline =
+        function == nil ? nil
+                        : [device newComputePipelineStateWithFunction:function
+                                                                error:&error];
+    if (pipeline == nil) {
+        snprintf(message, message_size,
+                 "Metal refused the direct GEMM kernel: %s",
+                 error != nil ? error.localizedDescription.UTF8String
+                              : "no reason given");
+        return nil;
+    }
+    uint32_t threads = BM_GEMM_SMALL_SIMDGROUPS * 32u;
+    if (pipeline.maxTotalThreadsPerThreadgroup < threads) {
+        snprintf(message, message_size,
+                 "the direct GEMM kernel runs at most %lu threads per "
+                 "threadgroup, not the %u it is dispatched with",
+                 (unsigned long)pipeline.maxTotalThreadsPerThreadgroup, threads);
+        return nil;
+    }
+    return pipeline;
+}
+
 // The shape the kernel reads from buffer 3.
 typedef struct gemm_shape {
     uint32_t m;
@@ -351,6 +442,22 @@ void bm_gemm_encode(id<MTLComputeCommandEncoder> encoder,
                     const bm_gemm_plan *plan, id<MTLBuffer> a, id<MTLBuffer> b,
                     id<MTLBuffer> c)
 {
+    if (plan->small) {
+        gemm_small_shape direct = {
+            .n = plan->n,
+            .k = plan->k,
+            .total = (plan->m / 8) * (plan->n / 8),
+            .blocks_n = plan->n / 8,
+        };
+        [encoder setComputePipelineState:pipeline];
+        [encoder setBuffer:a offset:0 atIndex:0];
+        [encoder setBuffer:b offset:0 atIndex:1];
+        [encoder setBuffer:c offset:0 atIndex:2];
+        [encoder setBytes:&direct length:sizeof direct atIndex:3];
+        [encoder dispatchThreadgroups:MTLSizeMake(plan->groups, 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(plan->threads, 1, 1)];
+        return;
+    }
     gemm_shape shape = {
         .m = plan->m,
         .n = plan->n,

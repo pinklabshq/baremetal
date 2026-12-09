@@ -101,6 +101,17 @@ static void test_plan_limits(void)
 // grid inside C, and the blocks clipped to C cover it exactly once.
 static void check_cover(const bm_gemm_plan *plan)
 {
+    if (plan->small) {
+        // Every block of C is one simdgroup's work, in groups of
+        // BM_GEMM_SMALL_SIMDGROUPS, so the last group is the only one that can
+        // run past the last block.
+        uint64_t blocks_of_c = (uint64_t)(plan->m / 8) * (plan->n / 8);
+        CHECK(plan->threads == BM_GEMM_SMALL_SIMDGROUPS * 32);
+        CHECK((uint64_t)plan->groups * BM_GEMM_SMALL_SIMDGROUPS >= blocks_of_c);
+        CHECK((uint64_t)(plan->groups - 1) * BM_GEMM_SMALL_SIMDGROUPS <
+              blocks_of_c);
+        return;
+    }
     uint32_t tiles = plan->tiles_m * plan->tiles_n;
     unsigned char *seen = calloc(tiles, 1);
     CHECK(seen != NULL);
@@ -174,10 +185,40 @@ static void test_choose(void)
     }
 }
 
+// The direct kernel takes a float32 product whose every side is at most
+// BM_GEMM_SMALL_SIDE and a whole number of 8 by 8 matrices, and the plan gives
+// it one block of C per simdgroup.
+static void test_small(void)
+{
+    CHECK(bm_gemm_small_applies(64, 64, 64, 4));
+    CHECK(bm_gemm_small_applies(8, 8, 8, 4));
+    CHECK(bm_gemm_small_applies(128, 128, 128, 4));
+    CHECK(!bm_gemm_small_applies(64, 64, 64, 2));
+    CHECK(!bm_gemm_small_applies(60, 64, 64, 4));
+    CHECK(!bm_gemm_small_applies(64, 64, 136, 4));
+    CHECK(!bm_gemm_small_applies(0, 64, 64, 4));
+
+    bm_gemm_plan plan;
+    bm_gemm_tile tile = bm_gemm_choose(64, 64, 64, 4);
+    CHECK(bm_gemm_plan_make(64, 64, 64, &tile, 4, &plan) == BM_OK);
+    CHECK(plan.small == 1);
+    CHECK(plan.threads == BM_GEMM_SMALL_SIMDGROUPS * 32);
+    // 64 blocks of C, four to a threadgroup.
+    CHECK(plan.groups == 64 / (uint32_t)BM_GEMM_SMALL_SIMDGROUPS);
+    CHECK(bm_gemm_plan_make(64, 64, 64, &tile, 2, &plan) == BM_OK);
+    CHECK(plan.small == 0);
+    // A side past the bound keeps the staged tile.
+    bm_gemm_tile wide = bm_gemm_choose(144, 144, 144, 4);
+    CHECK(bm_gemm_plan_make(144, 144, 144, &wide, 4, &plan) == BM_OK);
+    CHECK(plan.small == 0);
+    CHECK(plan.groups == plan.tiles_m * plan.tiles_n);
+}
+
 static int run_unit(void)
 {
     test_tile_check();
     test_plan_limits();
+    test_small();
     test_cover();
     test_choose();
     if (failures == 0) {
