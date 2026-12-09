@@ -60,6 +60,8 @@ static const apple_case cases[] = {
      "own kernel: 16 independent float16 fma chains per thread"},
     {"launch.own", 1, APPLE_CEILING_SELF, 0, "1 16 256", "1",
      "own 1-thread add, n dispatches in one encoder"},
+    {"launch.own.spin", 1, APPLE_CEILING_SELF, 0, "1 16 256", "1",
+     "own 1-thread add, n per command buffer, waited on a shared event"},
     {"launch.mps", 1, APPLE_CEILING_LAUNCH, 0, "1 16 256", "1",
      "MPSMatrixSum of two 1x1 matrices, n per command buffer"},
     {"launch.graph", 1, APPLE_CEILING_LAUNCH, 0, "1 16 256", "1",

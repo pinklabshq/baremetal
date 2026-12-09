@@ -22,6 +22,9 @@ typedef struct apple_device {
     id<MTLComputePipelineState> add_one;
     id<MTLComputePipelineState> peak_f32;
     id<MTLComputePipelineState> peak_f16;
+    // The shared event a spin submission signals, and how many times it has.
+    id<MTLSharedEvent> event;
+    uint64_t signals;
 } apple_device;
 
 static apple_device shared_device;
@@ -78,9 +81,11 @@ static bm_status open_device(char *message, size_t message_size)
         .add_one = make_pipeline(library, @"add_one", message, message_size),
         .peak_f32 = make_pipeline(library, @"peak_f32", message, message_size),
         .peak_f16 = make_pipeline(library, @"peak_f16", message, message_size),
+        .event = [device newSharedEvent],
     };
     if (opened.queue == nil || opened.add_one == nil ||
-        opened.peak_f32 == nil || opened.peak_f16 == nil) {
+        opened.peak_f32 == nil || opened.peak_f16 == nil ||
+        opened.event == nil) {
         return BM_ERR_METAL;
     }
     shared_device = opened;
@@ -116,6 +121,10 @@ typedef struct gpu_job {
     apple_encode encode;
     int graph;
     int wall;
+    // Submitted through a shared event and a spin rather than
+    // waitUntilCompleted, which is what a caller that pays the launch floor
+    // wants and what the wall time then measures.
+    int spin;
     // The GPU time and the wall time of every call, warmup included, and the
     // calls whose MPSGraph work did not stay in the one command buffer.
     bm_samples gpu;
@@ -141,7 +150,15 @@ static bm_status job_sample(void *ctx, uint64_t *ns)
             job->splits++;
         }
         bm_gpu_timing timing;
-        bm_status status = bm_gpu_time(buffer, &timing);
+        bm_status status;
+        if (job->spin) {
+            uint64_t value = ++shared_device.signals;
+            [root encodeSignalEvent:shared_device.event value:value];
+            status = bm_gpu_time_event(root, shared_device.event, value,
+                                       &timing);
+        } else {
+            status = bm_gpu_time(buffer, &timing);
+        }
         if (status != BM_OK) {
             return status;
         }
@@ -504,9 +521,12 @@ static bm_status run_launch(const apple_request *request, bm_result *result,
         snprintf(message, message_size, "cannot allocate the buffers");
         return BM_ERR_MEMORY;
     }
-    gpu_job job = {.wall = 1};
+    // The same kernel submitted through a shared event and a spin, which is
+    // the round trip a caller that pays the launch floor can reach.
+    int spin = strcmp(request->name, "launch.own.spin") == 0;
+    gpu_job job = {.wall = 1, .spin = spin};
     const char *library = NULL;
-    if (strcmp(request->name, "launch.own") == 0) {
+    if (strcmp(request->name, "launch.own") == 0 || spin) {
         id<MTLComputePipelineState> pipeline = shared_device.add_one;
         job.encode = ^(id<MTLCommandBuffer> buffer) {
           id<MTLComputeCommandEncoder> encoder = [buffer computeCommandEncoder];
@@ -520,7 +540,7 @@ static bm_status run_launch(const apple_request *request, bm_result *result,
           }
           [encoder endEncoding];
         };
-        library = "own kernel";
+        library = spin ? "own kernel, shared-event spin" : "own kernel";
     } else if (strcmp(request->name, "launch.mps") == 0) {
         MPSMatrixSum *sum =
             [[MPSMatrixSum alloc] initWithDevice:shared_device.device

@@ -136,4 +136,13 @@ typedef bm_status (*vs_prepare)(const vs_request *request, vs_pair *pair,
 bm_status vs_cpu_prepare(const vs_request *request, vs_pair *pair,
                          char *message, size_t message_size);
 
+// The GPU cases: a chain of elementwise ops by our fused kernel against
+// MPSGraph's chain of the same ops, our chain of one dispatch per op against
+// the fused kernel, our indirect command buffer against that chain, and one
+// tiny op against MPSGraph and MPS. Each side is timed end to end, from the
+// clock before its call to the return of its wait, and each side waits the way
+// its own short trial found faster.
+bm_status vs_gpu_prepare(const vs_request *request, vs_pair *pair,
+                         char *message, size_t message_size);
+
 #endif

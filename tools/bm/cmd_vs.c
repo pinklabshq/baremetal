@@ -35,6 +35,7 @@ typedef struct vs_case {
 #define SKINNY_SIZES                                                           \
     "4096x3x4096 8x4096x4096 4096x4096x17 4096x1x4096 4096x4096x1 "            \
     "16x1024x1024"
+#define CHAIN_SIZES "1024 65536 1048576"
 
 // One line per case. A case on another device brings its own prepare.
 static const vs_case cases[] = {
@@ -67,6 +68,15 @@ static const vs_case cases[] = {
      "cblas_sgemm, vDSP_mmul, or for N, M or K of 1 cblas_sgemv or "
      "cblas_sger",
      "bm_sme_sgemm", SKINNY_SIZES, "64x3x64", vs_cpu_prepare},
+    // GPU cases. A sample is one call, timed from the clock before it to the
+    // return of its wait, so the launch a caller pays for is in it.
+    {"gpu.tiny", "MPSGraph add or MPSMatrixSum", "one own kernel", "1", "1",
+     vs_gpu_prepare},
+    {"gpu.chain.16", "MPSGraph", "own fused kernel", CHAIN_SIZES, "65536",
+     vs_gpu_prepare},
+    {"gpu.chain.16.encode", "own kernel per op", "own fused kernel",
+     CHAIN_SIZES, "65536", vs_gpu_prepare},
+
 };
 
 #define CASE_COUNT (sizeof cases / sizeof cases[0])
