@@ -135,6 +135,23 @@ aligned `float4` loads in place of packed ones 6.53 (not kept). With named
 sums, 4097³ ran 6.29 TFLOPS against 6.12 for the array kernel (MPS 6.45),
 and float16 4096³ 7.37 against 7.02 (MPS 7.58).
 
+**Later changes, measured the same way.** The staging path now forms each
+thread's addresses once instead of once per k step, and a float16 sum that sits
+whole inside C is written eight bytes at a time. Both were timed with the
+scratch harness, three or five pairs each, MPS in the same loop:
+
+| change | shape | ours | MPS | before |
+|---|---|---|---|---|
+| hoisted staging addresses | 4096³ f32 | 6.81 TFLOPS | 6.89 | 6.75 |
+| hoisted staging addresses | 4096³ f16 | 7.51 TFLOPS | 7.57 | 7.40 |
+| hoisted staging addresses | 4097³ f32 | 6.07 to 6.11 | 6.38 | 6.21 |
+
+The tiles were swept again on the same harness and the chosen one still wins:
+at 4096³ float32, pad 0 read 6.62 to 6.72, 64x64x32 with pad 0 (the 32 KiB
+tile, half the barriers) 4.27, 64x128x16 with 2x4 simdgroups 6.09 to 6.19, and
+64x64x8 with pad 0 6.62. The array table above and this one share no session,
+so compare each against MPS in its own row.
+
 Skinny products are bandwidth-bound: a 64 by 64 block of a 1-row A leaves 63
 of 64 rows idle and only 64 threadgroups for 20 cores. Per-product
 microseconds with the array kernel, ours against MPS in the same loop:
