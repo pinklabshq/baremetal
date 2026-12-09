@@ -49,6 +49,14 @@ bm_gemm_tile bm_gemm_choose(uint64_t m, uint64_t n, uint64_t k,
     if (k <= 32 && element_bytes == 2) {
         return (bm_gemm_tile){64, 64, 8, 2, 2, 4, 1, 2};
     }
+    // A 64 by 64 block of C spreads a product of at most 512 cubed over too few
+    // blocks to keep the GPU's 20 cores busy: 16 threadgroups at 256 cubed
+    // against the 64 a 32 by 32 block gives, and 64 at 512 cubed against 256.
+    // The smaller block reads A and B more often per element of C, which the
+    // grid more than makes up for at these sizes.
+    if (m <= 512 && n <= 512) {
+        return (bm_gemm_tile){32, 32, 16, 2, 2, 4, 1, 2};
+    }
     return (bm_gemm_tile){64, 64, 16, 2, 2, 4, 1, 2};
 }
 

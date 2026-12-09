@@ -179,8 +179,33 @@ microseconds with the array kernel, ours against MPS in the same loop:
 
 `bm_gemm_choose` takes, in order: m at most 8, 8x32x32 with 1x4; n at most 8,
 16x8x64 2x1 in float32 and 8x8x64 1x1 in float16; float16 with k at most 32,
-64x64x8 2x2; otherwise 64x64x16 with 2x2. All use pad 4, swizzle 1 and two
-stages.
+64x64x8 2x2; m and n at most 512, 32x32x16 2x2; otherwise 64x64x16 with 2x2.
+All use pad 4, swizzle 1 and two stages.
+
+**The 32 by 32 block for small products.** A product of at most 512 cubed left
+the 64 by 64 tile with too few blocks to fill the GPU's 20 cores: 16
+threadgroups at 256 cubed, 64 at 512, against the 64 and 256 a 32 by 32 block
+gives, and the arithmetic of a block that short is mostly the prologue that
+fills its pipeline. GPU microseconds per product, ours against MPS in the same
+loop, each call timed from its own command buffer's timestamps, 15 samples; the
+GPU ran below its top power state in these runs, so compare the rows with each
+other rather than the doc's table:
+
+| shape | 64x64x16 | 32x32x16 | 64x64x16 | 32x32x16 |
+|---|---|---|---|---|
+|    | float32, ours | float32, ours | float16, ours | float16, ours |
+| 256 cubed | 76.0 | 53.7 | 87.2 | 51.8 |
+| 512 cubed | 275.1 | 247.2 | 269.5 | 232.3 |
+| 1024 cubed | 575.9 | 623.2 | 541.3 | 418.5 |
+| 2048 cubed | 2575.5 | 2973.4 | 2380.4 | 2652.9 |
+
+MPS read 52.4 and 231.3 microseconds at 256 and 512 cubed in float32 and 41.3
+and 191.3 in float16, so the smaller block is worth 30 percent at 256 cubed and
+10 percent at 512, and loses 8 to 15 percent from 1024 cubed up, which is where
+the 64 by 64 block has blocks enough to fill the grid either way. The head of
+this doc's table was measured before the change and reads 0.66 at 256 cubed;
+with it, `bm apple` reads 0.995 (12.56 against 12.50 microseconds) in float32
+and 0.810 (12.25 against 9.92) in float16, and 0.938 and 0.825 at 512 cubed.
 
 ## A small product: a block of C a simdgroup
 

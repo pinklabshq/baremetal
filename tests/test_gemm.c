@@ -273,6 +273,18 @@ static void test_choose(void)
             check_cover(&plan);
         }
     }
+    // A product of at most 512 cubed takes a 32 by 32 block of C, whose grid
+    // reaches the GPU's cores; a larger one takes 64 by 64, whose blocks read A
+    // and B half as often per element of C.
+    for (uint32_t bytes = 2; bytes <= 4; bytes += 2) {
+        bm_gemm_tile small = bm_gemm_choose(256, 256, 256, bytes);
+        CHECK(small.bm == 32 && small.bn == 32 && small.bk == 16);
+        CHECK(small.sg_m == 2 && small.sg_n == 2 && small.stages == 2);
+        bm_gemm_tile large = bm_gemm_choose(1024, 1024, 1024, bytes);
+        CHECK(large.bm == 64 && large.bn == 64 && large.bk == 16);
+        CHECK(bm_gemm_choose(512, 512, 512, bytes).bm == 32);
+        CHECK(bm_gemm_choose(513, 512, 512, bytes).bm == 64);
+    }
 }
 
 // The direct kernel takes a float32 product whose every side is at most
