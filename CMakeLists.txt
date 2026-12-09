@@ -91,6 +91,7 @@ set(BM_SOURCES
   tools/bm/apple_gpu.m
   tools/bm/apple_cpu.c
   tools/bm/cmd_cpu.c
+  tools/bm/sme_peak.c
   tools/bm/apple_ours.m
   tools/bm/cmd_vs.c
   tools/bm/vs_cpu.c
@@ -101,7 +102,7 @@ set(BM_SOURCES
 # Streaming-mode code needs the M4's SME2. -mcpu=apple-m4 enables it only
 # inside streaming functions; an -march with +sme2 would also emit SVE in
 # normal mode, which this CPU does not run.
-set_source_files_properties(src/sme.c src/sme_gemm.c
+set_source_files_properties(src/sme.c src/sme_gemm.c tools/bm/sme_peak.c
   PROPERTIES COMPILE_OPTIONS -mcpu=apple-m4)
 
 add_library(baremetal SHARED ${BAREMETAL_SOURCES})

@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 #include <errno.h>
 #include <inttypes.h>
+#include <pthread.h>
+#include <pthread/qos.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -8,14 +10,25 @@
 #include <sys/sysctl.h>
 
 #include <baremetal/baremetal.h>
+#include <baremetal/clocks.h>
 #include <baremetal/cpu_cache.h>
+#include <baremetal/sme.h>
+#include <baremetal/timing.h>
 
-const char cmd_cpu_summary[] = "measure the CPU cores and their caches";
+#include "sme_peak.h"
+
+const char cmd_cpu_summary[] =
+    "measure the CPU cores, their caches and the matrix engine";
 
 static const char cache_summary[] =
     "map cache levels and memory latency with a pointer chase";
 
+static const char peak_summary[] =
+    "the matrix engine's ceilings: outer products, streaming vector and ZA "
+    "arithmetic, streaming loads, on 1 to 10 threads";
+
 static int cmd_cache(int argc, char **argv);
+static int cmd_sme_peak(int argc, char **argv);
 
 struct cpu_command {
     const char *name;
@@ -25,6 +38,7 @@ struct cpu_command {
 
 static const struct cpu_command cpu_commands[] = {
     {"cache", cache_summary, cmd_cache},
+    {"sme-peak", peak_summary, cmd_sme_peak},
 };
 
 #define CPU_COMMAND_COUNT (sizeof cpu_commands / sizeof cpu_commands[0])
@@ -116,6 +130,21 @@ static void cache_usage(FILE *out)
             BM_CACHE_SETTLE_SIZES - 1, BM_CACHE_SETTLE_RATIO,
             BM_CHASE_WARM_RETAKES, BM_CHASE_FAULT_NS, BM_CHASE_FAULT_SHARE * 100,
             BM_CHASE_LOADS_PER_FAULT);
+}
+
+static void peak_usage(FILE *out)
+{
+    fprintf(out,
+            "usage: bm cpu sme-peak [--quick]\n\n"
+            "%s.\n\n"
+            "Each row is the median of three runs: the threads start together "
+            "at the\nhighest QoS, run for about 200 ms, and the rate counts "
+            "from the first one's\nstart to the last one's end. The line ends "
+            "with each CPU cluster's dominant\nstate over the three runs. A "
+            "row of 4 to 10 threads runs fixed work and\ntimes to the last "
+            "finisher, so it undercounts when threads share an engine.\n\n"
+            "  --quick            a fiftieth of the work per row\n",
+            peak_summary);
 }
 
 static int is_help(const char *arg)
@@ -408,6 +437,248 @@ static int cmd_cache(int argc, char **argv)
     }
     bm_chase_sweep_free(&sweep);
     return code;
+}
+
+// Each thread of a peak row runs for about this long, so the clock has ramped
+// and a start skew between threads is small against the run.
+#define PEAK_RUN_NS 200000000.0
+#define PEAK_REPEATS 3
+#define LOAD_DRAM_BYTES (128u << 20)
+
+typedef struct peak_thread {
+    pthread_t thread;
+    bm_sme_peak_kind kind;
+    uint32_t tiles;
+    uint64_t iters;
+    const float *buf;
+    size_t bytes;
+    uint32_t passes;
+    volatile uint32_t *go;
+    uint64_t start_ns;
+    uint64_t end_ns;
+    uint64_t work;
+    float sink;
+} peak_thread;
+
+static void *peak_main(void *arg)
+{
+    peak_thread *t = arg;
+    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+    while (*t->go == 0) {
+    }
+    t->start_ns = bm_cpu_now_ns();
+    if (t->buf != NULL) {
+        t->work = bm_sme_peak_load(t->buf, t->bytes, t->passes, &t->sink);
+    } else {
+        t->work = bm_sme_peak_run(t->kind, t->tiles, t->iters, &t->sink);
+    }
+    t->end_ns = bm_cpu_now_ns();
+    return NULL;
+}
+
+// Runs one peak row on threads threads at once and returns the total work per
+// second, from the first thread's start to the last one's end.
+static double peak_once(uint32_t threads, peak_thread *proto)
+{
+    peak_thread t[BM_SME_MAX_THREADS];
+    volatile uint32_t go = 0;
+    for (uint32_t i = 0; i < threads; i++) {
+        t[i] = *proto;
+        t[i].go = &go;
+        if (proto->buf != NULL) {
+            t[i].buf = proto->buf + (size_t)i * (proto->bytes / sizeof(float));
+        }
+        pthread_create(&t[i].thread, NULL, peak_main, &t[i]);
+    }
+    bm_cpu_now_ns();
+    go = 1;
+    uint64_t first = UINT64_MAX, last = 0, work = 0;
+    for (uint32_t i = 0; i < threads; i++) {
+        pthread_join(t[i].thread, NULL);
+        first = t[i].start_ns < first ? t[i].start_ns : first;
+        last = t[i].end_ns > last ? t[i].end_ns : last;
+        work += t[i].work;
+    }
+    return last > first ? (double)work / ((double)(last - first) * 1e-9) : 0.0;
+}
+
+static int cmp_double(const void *a, const void *b)
+{
+    const double x = *(const double *)a, y = *(const double *)b;
+    return (x > y) - (x < y);
+}
+
+// The dominant state of each CPU cluster over a snapshot, as name:state:pct.
+static void print_states(const bm_clock_snapshot *s)
+{
+    if (!s->has_cpu_residency) {
+        printf(" -");
+        return;
+    }
+    for (size_t c = 0; c < s->cpu_cluster_count; c++) {
+        const bm_cpu_cluster *cl = &s->cpu_clusters[c];
+        uint64_t total = 0, best = 0;
+        size_t at = 0;
+        for (size_t i = 0; i < cl->state_count; i++) {
+            total += cl->states[i].residency_ns;
+            if (cl->states[i].residency_ns > best) {
+                best = cl->states[i].residency_ns;
+                at = i;
+            }
+        }
+        if (total > 0) {
+            printf(" %s:%s:%.0f%%", cl->name, cl->states[at].name,
+                   100.0 * (double)best / (double)total);
+        }
+    }
+}
+
+// Times one row PEAK_REPEATS times and prints the median rate, its range and
+// the clusters' states over the repeats.
+static void peak_row(const char *name, uint32_t threads, peak_thread *proto,
+                     double ops_per_work, const char *rate_name)
+{
+    double rate[PEAK_REPEATS];
+    bm_clocks_mark mark;
+    const int have_mark = bm_clocks_begin(&mark) == BM_OK;
+    for (int r = 0; r < PEAK_REPEATS; r++) {
+        rate[r] = peak_once(threads, proto) * ops_per_work;
+    }
+    bm_clock_snapshot snap;
+    memset(&snap, 0, sizeof snap);
+    if (have_mark && bm_clocks_end(&mark, &snap) != BM_OK) {
+        memset(&snap, 0, sizeof snap);
+    }
+    qsort(rate, PEAK_REPEATS, sizeof rate[0], cmp_double);
+    printf("%-18s %7u %12.1f %12.1f %12.1f %-6s", name, threads,
+           rate[PEAK_REPEATS / 2] * 1e-9, rate[0] * 1e-9,
+           rate[PEAK_REPEATS - 1] * 1e-9, rate_name);
+    print_states(&snap);
+    printf("\n");
+    fflush(stdout);
+}
+
+static uint64_t iters_for(bm_sme_peak_kind kind, uint32_t tiles, double scale)
+{
+    // About 1 ns per iteration of eight instructions is the order of a
+    // first guess; a quick calibration run replaces it.
+    float sink;
+    const uint64_t trial = 200000;
+    const uint64_t t0 = bm_cpu_now_ns();
+    bm_sme_peak_run(kind, tiles, trial, &sink);
+    const uint64_t t1 = bm_cpu_now_ns();
+    const double per = (double)(t1 - t0) / (double)trial;
+    const double want = PEAK_RUN_NS * scale / (per > 0.01 ? per : 0.01);
+    return want < 1000.0 ? 1000 : (uint64_t)want;
+}
+
+static double enter_ns(void (*fn)(void), uint32_t calls)
+{
+    double best = 1e30;
+    for (int r = 0; r < 5; r++) {
+        const uint64_t t0 = bm_cpu_now_ns();
+        for (uint32_t i = 0; i < calls; i++) {
+            fn();
+        }
+        const uint64_t t1 = bm_cpu_now_ns();
+        const double ns = (double)(t1 - t0) / calls;
+        best = ns < best ? ns : best;
+    }
+    return best;
+}
+
+__attribute__((noinline)) static void plain_call(void)
+{
+    __asm__ volatile("" ::: "memory");
+}
+
+static int cmd_sme_peak(int argc, char **argv)
+{
+    double scale = 1.0;
+    for (int i = 0; i < argc; i++) {
+        if (is_help(argv[i])) {
+            peak_usage(stdout);
+            return EXIT_SUCCESS;
+        }
+        if (strcmp(argv[i], "--quick") == 0) {
+            scale = 0.02;
+            continue;
+        }
+        fprintf(stderr, "bm: cpu sme-peak: unknown option '%s'\n", argv[i]);
+        peak_usage(stderr);
+        return 2;
+    }
+    if (!bm_sme_present()) {
+        fprintf(stderr, "bm: cpu sme-peak: this CPU has no SME2\n");
+        return 1;
+    }
+    double load[3];
+    if (getloadavg(load, 3) != 3) {
+        load[0] = load[1] = load[2] = -1.0;
+    }
+    printf("streaming vector length %u bytes, load %.2f %.2f %.2f\n",
+           bm_sme_vector_bytes(), load[0], load[1], load[2]);
+    printf("%-18s %7s %12s %12s %12s %-6s %s\n", "row", "threads", "median",
+           "low", "high", "rate", "dominant CPU states");
+
+    static const struct {
+        const char *name;
+        bm_sme_peak_kind kind;
+        uint32_t tiles;
+        uint32_t threads[11];
+    } rows[] = {
+        {"fmopa.f32.1tile", BM_SME_PEAK_FMOPA_F32, 1, {1}},
+        {"fmopa.f32.2tile", BM_SME_PEAK_FMOPA_F32, 2, {1}},
+        {"fmopa.f32", BM_SME_PEAK_FMOPA_F32, 4,
+         {1, 2, 3, 4, 5, 6, 7, 8, 9, 10}},
+        {"fmopa.f16", BM_SME_PEAK_FMOPA_F16, 4, {1, 2, 5, 10}},
+        {"fmopa.bf16", BM_SME_PEAK_FMOPA_BF16, 4, {1, 2, 5, 10}},
+        {"vfma.f32", BM_SME_PEAK_VFMA, 1, {1, 2, 5, 10}},
+        {"zafma.f32", BM_SME_PEAK_ZAFMA, 1, {1, 2, 5, 10}},
+    };
+    for (size_t r = 0; r < sizeof rows / sizeof rows[0]; r++) {
+        peak_thread proto = {.kind = rows[r].kind, .tiles = rows[r].tiles};
+        proto.iters = iters_for(rows[r].kind, rows[r].tiles, scale);
+        for (size_t t = 0; t < 11 && rows[r].threads[t] != 0; t++) {
+            peak_row(rows[r].name, rows[r].threads[t], &proto, 2.0, "GFLOPS");
+        }
+    }
+
+    static const struct {
+        const char *name;
+        size_t bytes;
+        uint32_t threads[5];
+    } loads[] = {
+        {"load.l1.64k", 64u << 10, {1, 2, 10}},
+        {"load.l2.2m", 2u << 20, {1, 2, 10}},
+        {"load.dram.128m", LOAD_DRAM_BYTES, {1, 2, 4, 10}},
+    };
+    float *buf = NULL;
+    const size_t total = (size_t)LOAD_DRAM_BYTES * 10;
+    if (posix_memalign((void **)&buf, 16384, total) != 0) {
+        fprintf(stderr, "bm: cpu sme-peak: cannot allocate %zu bytes\n", total);
+        return 1;
+    }
+    for (size_t i = 0; i < total / sizeof(float); i++) {
+        buf[i] = (float)(i & 1023) * (1.0f / 1024.0f);
+    }
+    for (size_t r = 0; r < sizeof loads / sizeof loads[0]; r++) {
+        const double target = 20.0e9 * scale;
+        uint32_t passes = (uint32_t)(target / (double)loads[r].bytes);
+        passes = passes < 2 ? 2 : passes;
+        peak_thread proto = {.buf = buf, .bytes = loads[r].bytes,
+                             .passes = passes};
+        for (size_t t = 0; t < 5 && loads[r].threads[t] != 0; t++) {
+            peak_row(loads[r].name, loads[r].threads[t], &proto, 1.0, "GB/s");
+        }
+    }
+    free(buf);
+
+    const uint32_t calls = scale < 1.0 ? 2000 : 200000;
+    printf("call.plain         %.2f ns\n", enter_ns(plain_call, calls));
+    printf("call.streaming     %.2f ns\n", enter_ns(bm_sme_enter_exit, calls));
+    printf("call.streaming.za  %.2f ns\n", enter_ns(bm_sme_enter_exit_za, calls));
+    return 0;
 }
 
 int cmd_cpu(int argc, char **argv)
