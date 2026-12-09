@@ -4,6 +4,7 @@
 
 #include <inttypes.h>
 #include <math.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -320,6 +321,10 @@ typedef struct dispatch_run {
     __unsafe_unretained id<MTLComputePipelineState> pipeline;
     __unsafe_unretained id<MTLBuffer> counter;
     __unsafe_unretained dispatch_semaphore_t done;
+    // When the last completion handler in the run's work ran. The handler
+    // holds this address, so it belongs to the run and not to one sample's
+    // stack, which a late completion would write after it was gone.
+    _Atomic uint64_t handled;
     uint32_t warmup;
     uint64_t calls;
     uint64_t errors;
@@ -358,7 +363,9 @@ static id<MTLCommandBuffer> encode(const dispatch_run *run, uint32_t dispatches)
 
 // The times of one command buffer on the mach clock: the CPU just before
 // commit, the GPU's start and end, and the first statement of the completion
-// handler.
+// handler. It holds no delivery time of its own: the handler outlives this
+// struct when a buffer finishes late, so it writes into the run's own flag,
+// which lives as long as the run does.
 typedef struct buffer_times {
     uint64_t commit;
     uint64_t gpu_start;
@@ -367,10 +374,10 @@ typedef struct buffer_times {
 } buffer_times;
 
 static void watch(id<MTLCommandBuffer> buffer, dispatch_semaphore_t done,
-                  uint64_t *handled)
+                  _Atomic uint64_t *handled)
 {
     [buffer addCompletedHandler:^(id<MTLCommandBuffer> finished) {
-        *handled = bm_cpu_now_ns();
+        atomic_store_explicit(handled, bm_cpu_now_ns(), memory_order_release);
         (void)finished;
         dispatch_semaphore_signal(done);
     }];
@@ -390,10 +397,11 @@ static bm_status time_buffer(dispatch_run *run, uint32_t dispatches,
     if (buffer == nil) {
         return BM_ERR_METAL;
     }
-    watch(buffer, run->done, &out->handled);
+    watch(buffer, run->done, &run->handled);
     out->commit = bm_cpu_now_ns();
     [buffer commit];
     dispatch_semaphore_wait(run->done, DISPATCH_TIME_FOREVER);
+    out->handled = atomic_load_explicit(&run->handled, memory_order_acquire);
 
     out->gpu_start = host_seconds_ns(buffer.GPUStartTime);
     out->gpu_end = host_seconds_ns(buffer.GPUEndTime);
@@ -502,15 +510,16 @@ static bm_status buffer_each_sample(void *ctx, uint64_t *ns)
                 return BM_ERR_METAL;
             }
         }
-        uint64_t handled = 0;
-        watch(buffers[BM_DISPATCH_BUFFER_EACH_COUNT - 1], run->done, &handled);
+        watch(buffers[BM_DISPATCH_BUFFER_EACH_COUNT - 1], run->done,
+              &run->handled);
 
         uint64_t start = bm_cpu_now_ns();
         for (size_t i = 0; i < BM_DISPATCH_BUFFER_EACH_COUNT; i++) {
             [buffers[i] commit];
         }
         dispatch_semaphore_wait(run->done, DISPATCH_TIME_FOREVER);
-        *ns = span(start, handled);
+        *ns = span(start, atomic_load_explicit(&run->handled,
+                                              memory_order_acquire));
 
         // One queue runs its buffers in order, so these have all finished;
         // the wait only makes their status final before it is read.
