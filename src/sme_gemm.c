@@ -52,6 +52,14 @@
 // 4097^3 52.6 against 52.9, 3000^3 17.9 against 18.1.
 #define KCMAX_BIG 2048u
 
+// The largest packed rows of A a part keeps for one pass, in floats. A pass
+// packs its rows once and every column strip reads them, so the strips stop
+// paying a transposing copy of the same rows: 4096^3 packs 32 MiB four times
+// without it. That is 16 MiB at 4096^3 and 32 MiB at 8192^3; a tall product
+// (32k rows of A over 1024 k steps) would ask for 128 MiB a part, so past this
+// the strip packs each block where it multiplies it.
+#define A_PASS_FLOATS (8388608u)
+
 // Chunks per thread: enough that a thread on a shared engine can hand work to
 // one on an idle engine, few enough that a thread's own chunks stay contiguous
 // in the split dimension. Only the paths that still claim chunks use it.
@@ -97,9 +105,13 @@ typedef struct gemm_job {
     // of PANEL_FLOATS.
     size_t kc, nc;
     // One packing buffer per part, pack_floats apart: a block of A, then in
-    // the square arrangement a panel of B.
+    // the square arrangement a panel of B, then the packed rows of a whole
+    // pass at a_pass_off.
     float *packs;
     size_t pack_floats;
+    // Where a part's buffer holds the packed rows of A for one pass, or 0 when
+    // each strip packs the block it multiplies.
+    size_t a_pass_off;
     // Whether each part takes an even cut of the blocks as one range, so that
     // a panel of B is packed once for the cut, instead of claiming chunks.
     int merge;
@@ -446,22 +458,43 @@ static void gemm_rect(const gemm_job *job, float *ap, size_t r0, size_t r1,
     }
     const size_t kcmax = job->kc;
     const size_t ncmax = job->nc;
-    float *bp = ap + kcmax * SQUARE;
-    for (size_t jc = c0; jc < c1; jc += ncmax) {
-        const size_t nc = c1 - jc < ncmax ? c1 - jc : ncmax;
-        for (size_t p0 = 0; p0 < k; p0 += kcmax) {
-            const size_t kc = k - p0 < kcmax ? k - p0 : kcmax;
-            pack_b(job->b + p0 * n + jc, n, kc, nc, bp);
+    float *panel = ap + kcmax * SQUARE;
+    // A pass packs each block of its rows once into this buffer and every
+    // strip multiplies from it.
+    float *apass = job->a_pass_off ? ap + job->a_pass_off : NULL;
+    for (size_t p0 = 0; p0 < k; p0 += kcmax) {
+        const size_t kc = k - p0 < kcmax ? k - p0 : kcmax;
+        if (apass != NULL) {
             for (size_t i0 = r0; i0 < r1; i0 += SQUARE) {
                 const uint32_t rows =
                     (uint32_t)(r1 - i0 < SQUARE ? r1 - i0 : SQUARE);
                 if (ahead) {
-                    pack_a_ahead(job->a + i0 * k, k, rows, p0, kc, SQUARE, ap);
+                    pack_a_ahead(job->a + i0 * k, k, rows, p0, kc, SQUARE,
+                                 apass + (i0 - r0) * kc);
                 } else {
-                    pack_a(job->a + i0 * k, k, rows, p0, kc, SQUARE, ap);
+                    pack_a(job->a + i0 * k, k, rows, p0, kc, SQUARE,
+                           apass + (i0 - r0) * kc);
                 }
-                square_panel(ap, bp, job->c + i0 * n + jc, n, rows, nc, kc,
-                             p0 > 0, p0 + kc == k);
+            }
+        }
+        for (size_t jc = c0; jc < c1; jc += ncmax) {
+            const size_t nc = c1 - jc < ncmax ? c1 - jc : ncmax;
+            pack_b(job->b + p0 * n + jc, n, kc, nc, panel);
+            for (size_t i0 = r0; i0 < r1; i0 += SQUARE) {
+                const uint32_t rows =
+                    (uint32_t)(r1 - i0 < SQUARE ? r1 - i0 : SQUARE);
+                const float *block =
+                    apass != NULL ? apass + (i0 - r0) * kc : ap;
+                if (apass == NULL) {
+                    if (ahead) {
+                        pack_a_ahead(job->a + i0 * k, k, rows, p0, kc, SQUARE,
+                                     ap);
+                    } else {
+                        pack_a(job->a + i0 * k, k, rows, p0, kc, SQUARE, ap);
+                    }
+                }
+                square_panel(block, panel, job->c + i0 * n + jc, n, rows, nc,
+                             kc, p0 > 0, p0 + kc == k);
             }
         }
     }
@@ -668,6 +701,19 @@ bm_status bm_sme_sgemm(size_t m, size_t n, size_t k, const float *a,
         const size_t widest = cols < job.nc ? cols : job.nc;
         const size_t panel = (widest + SQUARE - 1) / SQUARE * SQUARE;
         job.pack_floats += job.kc * panel;
+    }
+    // Only a pass that walks more than one strip gains: with one strip the
+    // buffer adds a pass of reading the packed rows and saves the second pack
+    // of them, which is not there (4096x256x1024 ran 17% slower with it).
+    if (job.merge && (n + job.nc - 1) / job.nc > 1) {
+        const size_t row_blocks =
+            job.split_rows ? (blocks + job.parts - 1) / job.parts
+                           : (m + SQUARE - 1) / SQUARE;
+        const size_t pass_floats = row_blocks * SQUARE * job.kc;
+        if (pass_floats <= A_PASS_FLOATS) {
+            job.a_pass_off = job.pack_floats;
+            job.pack_floats += pass_floats;
+        }
     }
     job.packs = malloc((job.pack_floats * job.parts + 1) * sizeof(float));
     if (job.packs == NULL) {
