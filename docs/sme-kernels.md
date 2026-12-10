@@ -336,14 +336,42 @@ call, and a ratio is Accelerate's time over ours:
 
 The three windows start above the shortest calls, and `bm_vadd`'s starts one
 step higher than its kernel's best number there. A streaming call of 1,024
-elements costs 25 ns in some processes and 87 to 182 ns in others, each of them
-flat within the process for hundreds of windows: `smstart`, the ZA writes and
-`smstop` on a call of a few hundred nanoseconds come out at four to seven times
-their usual cost in about half of the fresh processes tried, and our NEON loop
-in the same process does not move. `bm_sme_sdot` and `bm_sme_saxpy` at 4,096
-elements and up did not show it in 96 process starts. A window edge is
+elements costs 25 ns in some blocks of calls and 87 to 182 ns in others:
+`smstart`, the ZA writes and `smstop` on a call of a few hundred nanoseconds
+come out at four to seven times their usual cost some of the time, and our NEON
+loop does not move. The cost a block pays is not a property of the process it
+runs in, which the last section here measures. `bm_sme_sdot` and `bm_sme_saxpy`
+at 4,096 elements and up did not show it in 96 process starts. A window edge is
 therefore where the streaming kernel wins in both of its speeds, not in the
 faster one: at 4,096 elements that is 169 ns against the loop's 211.
+
+The fixed cost of a streaming call was then measured on its own: the median of
+41 timed blocks of 4,000 calls each, in ten fresh processes, of three empty
+calls that do the same nothing. A call that reads one group and writes it back
+through ZA costs 16 to 35 ns, the same call without ZA 11 to 18 ns, and a plain
+NEON call 0.9 ns, with every figure falling as the process warms and settling
+at 18.2, 10.7 and 0.9 after five. So `smstart sm` and `smstop` are about 10 ns,
+the ZA prologue is 7 ns more, and no process read above 35 ns for the call
+through ZA: the prologue was the same 7 ns in all ten, and the four-to-seven-
+times mode is not in the entry, the exit or the prologue of a fresh process.
+
+That 10 ns is also the floor under `bm_sme_saxpy`, and what it adds to it is the
+step itself, not the loads: at 65,536 elements the step that reaches y through
+a zeroed ZA and `y * 1` takes 1,189 ns, one that reaches it by writing y into
+ZA 1,703, and a vadd step of the same traffic and the same shape 1,701. The two
+that write y in pause the loop where the one that multiplies it does not. Below
+2,048 elements all three converge on 45 ns, twice what `bm_sme_vadd` spends on
+the same bytes: a step of two `fmla` into ZA costs about 2.8 ns where a step of
+two `fadd` costs 1.3, and no arrangement of the loop moved that.
+
+The two speeds are not a property of the process. In one run of
+`bm vs sme.vadd --sweeps 5` at 1,024 elements, our call read 87.2 ns in the
+first two sweeps and 24.7 in the next three, and the 16-element call read 31.3,
+21.4, 84.0, 19.9 and 19.9 over the same five. Nothing in the process changed
+between those blocks: the same kernel, on the same buffers, entered and left
+streaming mode at one of two costs, and which one it took is not visible to the
+caller. That is why a window edge is where the streaming kernel wins in both of
+its speeds, and why no dispatch can take the faster one.
 
 Two ranges still lose to Accelerate, and no dispatch can fix them because
 neither of our engines is ahead at those sizes: `sdot` from 4,096 to 65,536
