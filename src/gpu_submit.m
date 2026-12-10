@@ -32,6 +32,7 @@ struct bm_submit {
     size_t pipeline_count;
     submit_buffer buffers[BM_SUBMIT_BUFFER_CACHE];
     size_t buffer_count;
+    int unretained;
 };
 
 static void release(void *object)
@@ -127,6 +128,18 @@ void bm_submit_close(bm_submit *submit)
     release(submit->queue);
     release(submit->event);
     free(submit);
+}
+
+void bm_submit_set_unretained(bm_submit *submit, int unretained)
+{
+    if (submit != NULL) {
+        submit->unretained = unretained != 0;
+    }
+}
+
+int bm_submit_unretained(const bm_submit *submit)
+{
+    return submit != NULL ? submit->unretained : 0;
 }
 
 id<MTLDevice> bm_submit_device(const bm_submit *submit)
@@ -252,8 +265,10 @@ bm_status bm_submit_run(bm_submit *submit, bm_submit_completion completion,
         return BM_ERR_ARG;
     }
     @autoreleasepool {
-        id<MTLCommandBuffer> buffer =
-            [bm_submit_queue(submit) commandBuffer];
+        id<MTLCommandQueue> queue = bm_submit_queue(submit);
+        id<MTLCommandBuffer> buffer = submit->unretained
+                                          ? [queue commandBufferWithUnretainedReferences]
+                                          : [queue commandBuffer];
         if (buffer == nil) {
             return BM_ERR_METAL;
         }

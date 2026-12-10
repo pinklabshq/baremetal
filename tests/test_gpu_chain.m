@@ -144,13 +144,22 @@ static int check_chain(unsigned ops, size_t n)
 // Every way of running a batch must produce the reference answer bit for bit,
 // with both ways of waiting: jobs chains of n values, packed stride apart, run
 // in one dispatch. The reference runs the same chain job by job on the CPU.
-static int check_batch(unsigned jobs, size_t n, size_t stride, unsigned ops)
+// unretained runs the batch from command buffers that hold no references to
+// its buffers and pipeline, which the batch keeps alive itself.
+static int check_batch(unsigned jobs, size_t n, size_t stride, unsigned ops,
+                       int unretained)
 {
     char message[256] = "";
     bm_submit *submit = NULL;
     bm_status status = bm_submit_open(&submit, message, sizeof message);
     if (status != BM_OK) {
         fprintf(stderr, "batch %ux%zu: submit path: %s\n", jobs, n, message);
+        return 0;
+    }
+    bm_submit_set_unretained(submit, unretained);
+    if (bm_submit_unretained(submit) != (unretained != 0)) {
+        fprintf(stderr, "batch %ux%zu: unretained flag not kept\n", jobs, n);
+        bm_submit_close(submit);
         return 0;
     }
     bm_chain_batch *batch = NULL;
@@ -270,9 +279,10 @@ int main(int argc, char **argv)
         // Both kernels the batch has: four values a thread when a job starts on
         // a multiple of four, one value a thread otherwise, and each of them
         // with a job whose values do not fill a whole group of four.
-        ok = ok && check_batch(2, 1, 0, 1) && check_batch(64, 4096, 0, 16) &&
-             check_batch(17, 4093, 0, 16) && check_batch(8, 1000, 1024, 16) &&
-             check_batch(5, 999, 1001, 5) && check_batch(1024, 4, 0, 64) &&
+        ok = ok && check_batch(2, 1, 0, 1, 0) && check_batch(64, 4096, 0, 16, 0) &&
+             check_batch(64, 4096, 0, 16, 1) &&
+             check_batch(17, 4093, 0, 16, 0) && check_batch(8, 1000, 1024, 16, 0) &&
+             check_batch(5, 999, 1001, 5, 0) && check_batch(1024, 4, 0, 64, 0) &&
              check_batch_arguments();
         return ok ? 0 : 1;
     }
