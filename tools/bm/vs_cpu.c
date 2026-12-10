@@ -463,6 +463,8 @@ bm_status vs_cpu_prepare(const vs_request *request, vs_pair *pair,
     int split = strncmp(name, "split.", 6) == 0;
     int streaming = strncmp(name, "sme.", 4) == 0;
     int neon = strncmp(name, "neon.", 5) == 0;
+    // sgemm is the square product, which the skinny cases exclude by shape.
+    int square = 0;
     const char *op_name = split      ? name + 6
                           : streaming ? name + 4
                           : neon      ? name + 5
@@ -476,6 +478,9 @@ bm_status vs_cpu_prepare(const vs_request *request, vs_pair *pair,
         op = OP_SAXPY;
     } else if (strcmp(op_name, "sgemm.skinny") == 0) {
         op = OP_SGEMM;
+    } else if (strcmp(op_name, "sgemm") == 0) {
+        op = OP_SGEMM;
+        square = 1;
     } else {
         snprintf(message, message_size, "no CPU case named '%s'", name);
         return BM_ERR_ARG;
@@ -521,8 +526,8 @@ bm_status vs_cpu_prepare(const vs_request *request, vs_pair *pair,
         x_count = p->m * p->k;
         y_count = p->k * p->n;
         out_count = p->m * p->n;
-        if (p->m > BM_SGEMM_SKINNY_MAX && p->n > BM_SGEMM_SKINNY_MAX &&
-            p->k > BM_SGEMM_SKINNY_MAX) {
+        if (!square && p->m > BM_SGEMM_SKINNY_MAX &&
+            p->n > BM_SGEMM_SKINNY_MAX && p->k > BM_SGEMM_SKINNY_MAX) {
             free(p);
             snprintf(message, message_size,
                      "%s: one of M, N, K must be at most %d", name,

@@ -40,6 +40,9 @@ typedef struct vs_case {
 #define CHAIN_SIZES "1024 65536 1048576"
 // jobs x values a job: the batches a caller with many small problems has.
 #define BATCH_SIZES "2x4096 8x4096 64x4096 1024x4096 64x65536"
+#define SQUARE_SIZES                                                           \
+    "256x256x256 1000x1000x1000 1024x1024x1024 2048x2048x2048 4096x4096x4096 "  \
+    "4097x4097x4097 8192x8192x8192"
 
 // One line per case. A case on another device brings its own prepare.
 static const vs_case cases[] = {
@@ -74,6 +77,11 @@ static const vs_case cases[] = {
      "cblas_sgemm, vDSP_mmul, or for N, M or K of 1 cblas_sgemv or "
      "cblas_sger",
      "bm_sme_sgemm", SKINNY_SIZES, "64x3x64", vs_cpu_prepare},
+    // Whole products, square and near square, where neither operand is small
+    // enough to be skinny: the shape Accelerate's own GEMM is built for.
+    {"sme.sgemm",
+     "cblas_sgemm or vDSP_mmul", "bm_sme_sgemm", SQUARE_SIZES,
+     "256x256x256", vs_cpu_prepare},
     // The same jobs on the NEON loops alone, with no dispatch, so a run of
     // `vadd neon.vadd sme.vadd` has all three in one table.
     {"neon.vadd", "vDSP_vadd or vDSP_vsma", "bm_neon_vadd", STREAM_SIZES,
