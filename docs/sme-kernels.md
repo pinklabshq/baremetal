@@ -344,6 +344,88 @@ cluster's L2 to itself, was measured and not kept: it ran 1500^3 3.5% faster
 and 768^3, 1024^3 and 2048^3 1 to 2% faster, but 1536^3 2.5% slower and
 2000^3 2% slower, and the part count cannot tell those shapes apart.
 
+## One panel of B between the parts of a cut
+
+The square path cuts the rows of A, so both parts multiply every column of the
+product and both pack the same panel of B for every strip of every pass. At
+768^3 that copy is 71 us of a 339 us call, and one part's half of it is the
+other part packing what the first already has. The engines are not the loss
+there: the outer products take 180 us against the 238 us one engine needs for
+its half, which leaves packing and the moves of C as the two costs above the
+arithmetic.
+
+So the two parts now pack one panel between them. Each packs its share of the
+strip's columns, they meet at a barrier, both multiply from the panel, and they
+meet again before the next strip overwrites it. The barrier is one atomic word:
+the low half counts the parts that have arrived, the high half the rounds, and
+the part that completes a round clears the count and turns the round over in the
+same exchange. Nothing in it makes a system call or gives up the core, so it is
+safe between the multiply's streaming regions.
+
+The two meetings are only worth a panel big enough that half its copy costs
+more than they do. Main against this change sharing every panel, alternating in
+one hold, `bm vs sme.sgemm` at the default thread count, ours in us, the median
+of ten calls:
+
+| shape | panel | main | shared | |
+|---|---|---|---|---|
+| 128^3 | 64 KiB | 3.9 | 4.1 | +5.3% |
+| 144^3 | 81 KiB | 6.1 | 6.7 | +9.2% |
+| 160^3 | 100 KiB | 6.3 | 6.5 | +3.3% |
+| 200^3 | 175 KiB | 12.5 | 12.9 | +3.5% |
+| 256^3 | 256 KiB | 17.2 | 16.2 | **-5.8%** |
+
+So a part shares only a panel of 256 KiB or more (`SHARE_FLOATS`).
+
+Every part also has to reach the meetings. The last part's rows can be one short
+block, and a part of 16 rows or fewer takes the wide arrangement, which has no
+panel and never meets the others: 48x48x1000 at the default thread count waited
+forever. The cut only shares when the last part has more than 16 rows.
+
+A part may only wait at that barrier when every part of the run is running. The
+pool runs its parts one after another on the calling thread when its helpers
+belong to another caller or cannot be started, and a part walked after the
+others meets nobody. `bm_sme_pool_run_report` therefore says how many parts
+really run alongside each other, before the first of them starts; a part shares
+the panel only when that count is the whole run, and every other run packs the
+whole panel per part as before. `tests/test_sme.c` holds both ends of that: a
+run whose parts meet at the barrier, and a run started from inside one of
+another run's parts, which reports itself serial, walks its parts in order and
+packs alone. A product computed there checks every entry of C.
+
+Against main's binary, the two alternating per shape, `bm vs sme.sgemm` (skinny for
+m <= 16 and k <= 24), ours in us, the median of three to six calls (ten for
+512^3 and 512x1024x700, two at 8192^3 and the tall shapes):
+
+| shape | main | one panel | | of Accelerate |
+|---|---|---|---|---|
+| 256^3 | 17.2 | **16.2** | -5.8% | 1.15 to 1.18 |
+| 384^3 | 46.6 | **43.2** | -7.3% | 1.42 to 1.60 |
+| 512^3 | 88.8 | 89.5 | +0.8% | 1.09 to 1.10 |
+| 768^3 | 277.9 | **262.9** | -5.4% | 0.96 to 1.00 |
+| 1024^3 | 707.9 | **679.5** | -4.0% | 0.99 to 1.06 |
+| 1100x900x700 | 445.0 | **427.1** | -4.0% | 0.93 to 0.94 |
+| 1500^3 | 2,163 | **2,050** | -5.2% | 0.87 to 0.89 |
+| 1536^3 | 2,322 | **2,201** | -5.2% | 0.90 to 0.92 |
+| 2000^3 | 5,005 | **4,936** | -1.4% | 0.86 to 0.88 |
+| 2048^3 | 5,882 | **5,523** | -6.1% | 0.91 to 0.95 |
+| 2560^3 | 11,822 | **10,865** | -8.1% | 0.96 to 0.98 |
+| 3000^3 | 17,057 | **16,634** | -2.5% | 0.97 to 0.98 |
+| 3072^3 | 22,376 | **20,247** | -9.5% | 0.91 to 0.96 |
+| 4096^3 | 44,175 | **43,705** | -1.1% | 0.95 to 0.98 |
+| 4097^3 | 47,871 | **45,194** | -5.6% | 0.99 to 1.08 |
+| 8192^3 | 340,587 | **329,215** | -3.3% | 1.00 |
+| 16384x2048x2048 | 40,678 | **40,228** | -1.1% | 0.91 to 0.92 |
+| 4096x4096x64 | 1,189 | **1,126** | -5.3% | 1.54 to 1.56 |
+
+Shapes that cut by columns or take another arrangement are level: 900x1100x700,
+512x1024x700, 1024x4096x512, 4096x256x1024, 32768x1024x1024, 8x4096x4096,
+16x4096x4096, 2048x2048x17, 1024x1024x24, 4096x4096x17, 3072x3072x24. 512^3
+is the one loss, the same 0.7 us in each of ten calls, and no size of panel
+separates it from 384^3 and 768^3 on either side. With twelve other processes
+keeping every core busy, the meetings did not cost more than the copy: 768^3,
+1100x900x700 and 2048^3 ran 5.7%, 4.9% and 8.0% faster than main.
+
 ## Fewer passes over C, not a deeper one
 
 A part walks the product in passes over k, and every pass loads each block of C
@@ -714,13 +796,15 @@ Against Accelerate's fastest call, from the table:
   to 1.09 ms and widening the rule from 32 columns to 16 took 4096x24x4096
   from 2.42 to 1.12 ms, but closing the rest needs a product that reads A
   without transposing it.
-- **Square GEMM ties or loses, 0.85 to 1.03 times.** At 4096^3 it is 0.91 to
-  0.93 and at 2048^3 0.85 to 0.87. The phases are additive where Accelerate
-  overlaps them: switched off one at a time on two threads at 4096^3, the panel
-  of B costs 4.2 ms, moving C 5.7 and the pack of A 0.3, and what remains of
-  the 45.7 ms call, 35.6 ms, is about the engine's peak rate for the outer
-  products. At 2048^3 that remainder is 4.6 ms of 5.8, so there the loss is
-  mostly the engine's own rate.
+- **Square GEMM ties or loses from 1100 up, 0.86 to 1.08 times.** At 4096^3 it
+  is 0.95 to 0.98 and at 2048^3 0.91 to 0.95; 768^3 is 0.96 to 1.00, and the
+  sizes that still lose are 1100x900x700 (0.93), 1500^3 (0.88), 1536^3 (0.91)
+  and 2000^3 (0.87). The phases are additive where Accelerate overlaps them:
+  switched off one at a time on two threads at 4096^3 before the parts packed
+  one panel of B between them, the panel cost 4.2 ms, moving C 5.7 and the pack
+  of A 0.3, and what remained of the 45.7 ms call, 35.6 ms, is about the
+  engine's peak rate for the outer products. At 2048^3 that remainder is 4.6 ms
+  of 5.8, so there the loss is mostly the engine's own rate.
 - **sdot loses below 65,536 elements**, 0.86 to 0.96 times, and ties or wins
   from there up. A call has a fixed cost past the 16.1 ns ZA entry: the
   partial sums leave ZA through memory and are added in normal mode, and at
