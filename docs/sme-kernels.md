@@ -161,8 +161,13 @@ A is packed so that one k step of a block's rows is contiguous, by loading
 16 x 16 blocks into a ZA tile by rows and storing them by columns. In the
 square arrangement a panel of B (up to 2 MiB) is packed the same way, since
 every block of rows passes over it. A pass after the first loads C back into
-ZA first, and the last pass of a full-width block stores C with non-temporal
-stores, which made 4096x4096x17 1.4 times faster on ten threads.
+ZA first, and every pass stores it back from the tile through the cache. A
+store that skips the cache has to read each row out of ZA first, and that cost
+more than it saved wherever the engines bound the call: 768^3 took 9% and
+4096x4096x64 37% longer with it on the last pass. The short-k path keeps it for
+a C of 48 MiB or more, where writing C is the whole cost: there 4096x4096x17
+took 40% and 8192x8192x17 81% longer without it, while 3072x3072x24, with 36
+MiB of C, took 22% longer with it.
 
 How deep in k a pass goes and how wide its panel of B is come from one budget
 for the product of the two. Every k step of C is loaded and stored once per
@@ -357,9 +362,8 @@ ours in ns, three blocks of calls in one hold:
 A non-temporal store on every pass, not only the last, cost 0.3 ms at 4096^3: C is 64 MiB there and the next pass reads it back
 from memory either way, but the line a non-temporal store writes still has to
 be evicted, and at 2048^3, where the whole of C fits L2, it sends 8 MiB to
-memory that the next pass reads back from the cache. So the last pass keeps the
-only non-temporal store, and the change is not to the store but to the count of
-passes.
+memory that the next pass reads back from the cache. So the change is not to
+the store but to the count of passes.
 
 The depth of a pass now follows k up to 4096 k steps, and the passes are made
 as even as k allows. Swept at 4096^3 in one hold, ours in ms, 5 reps:

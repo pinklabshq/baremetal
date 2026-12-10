@@ -38,6 +38,10 @@
 // The largest B, in bytes, that keeps the tighter panel budget below. It is
 // not a switch on the arrangement, only on how deep and wide a pass packs.
 #define BM_SME_BIG_B (32u << 20)
+// The size of C from which the short-k path writes C around the cache on the
+// last pass. 3072x3072x24 (36 MiB of C) took 22% longer around the cache, and
+// 4096x4096x17 (64 MiB) 40% longer through it.
+#define STREAM_C (48u << 20)
 
 // The packed panel of B a part keeps past that size, in floats. Four times the
 // budget under it, because there a pass over C outweighs a panel that no
@@ -356,8 +360,12 @@ square_block(const float *ap, const float *bp, float *c, size_t ldc,
                     svget2(zm, 1));
     }
     if (last && cols >= SQUARE) {
-        // The last pass writes each row of C around the cache: C is not read
-        // again here, and a plain store would first read the line in.
+        // A store that skips the cache reads each row out of ZA first, which
+        // costs more than it saves wherever the engines bound the call: 768^3
+        // took 9% and 4096x4096x64 37% longer this way than storing from the
+        // tile. Only a product bound by writing C keeps it, and the caller
+        // says when: the short-k path over a C past the caches, where
+        // 4096x4096x17 took 40% and 8192x8192x17 81% longer without it.
         const svfloat32_t none = svundef_f32();
         for (uint32_t r = 0; r < TILE && r < rows; r++) {
             svstnt1_f32_x2(full, c + (size_t)r * ldc,
@@ -500,6 +508,9 @@ static void gemm_rect(const gemm_job *job, float *ap, size_t r0, size_t r1,
         return;
     }
     const int ahead = narrow_wide(job->m, n, k);
+    const int stream_c =
+        !job->merge &&
+        (double)job->m * (double)n * (double)sizeof(float) >= (double)STREAM_C;
     if (k <= TILE && r1 - r0 > TILE) {
         narrow_k_rows(job->a + r0 * k, k, job->b + c0, n,
                       job->c + r0 * n + c0, n, (uint32_t)(r1 - r0), c1 - c0, k,
@@ -557,7 +568,7 @@ static void gemm_rect(const gemm_job *job, float *ap, size_t r0, size_t r1,
                     }
                 }
                 square_panel(block, panel, job->c + i0 * n + jc, n, rows, nc,
-                             kc, p0 > 0, p0 + kc == k);
+                             kc, p0 > 0, stream_c && p0 + kc == k);
             }
         }
     }
