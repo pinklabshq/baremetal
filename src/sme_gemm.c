@@ -144,22 +144,73 @@ static void pack_a(const float *a, size_t lda, uint32_t rows, size_t p0,
     }
 }
 
+// The columns of B a step of the pack reads at once, as blocks of 32. A step
+// reads this many columns of every row of the panel: at 32 it pulls one cache
+// line of each row of B and returns to that row only after the whole panel has
+// been walked, which is one line a row, a stride apart, and no stream for the
+// prefetcher to follow. At four it reads 512 bytes of a row before moving to
+// the next, and the four blocks it writes are four streams that each still
+// advance a line at a time.
+#define PACK_B_GROUP 4u
+
+// Copies a block of 32 columns, a whole cache line, and leaves it out of the
+// cache on the way: the multiply streams the panel once, so the write does not
+// need the read for ownership that a cached store pays for first.
+static inline void pack_b_block(float *dst, const float *src)
+{
+    __asm__ volatile("ldp q0, q1, [%1]\n\t"
+                     "ldp q2, q3, [%1, #32]\n\t"
+                     "ldp q4, q5, [%1, #64]\n\t"
+                     "ldp q6, q7, [%1, #96]\n\t"
+                     "stnp q0, q1, [%0]\n\t"
+                     "stnp q2, q3, [%0, #32]\n\t"
+                     "stnp q4, q5, [%0, #64]\n\t"
+                     "stnp q6, q7, [%0, #96]"
+                     :
+                     : "r"(dst), "r"(src)
+                     : "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7",
+                       "memory");
+}
+
 // Packs columns [0, cols) of rows [0, kc) of B, row stride ldb, into blocks
 // of 32 columns, each holding its kc rows of 32 floats in turn, the columns
 // past cols zero.
+//
+// A panel past PANEL_FLOATS whose strip is a whole number of groups, read from
+// rows that start on a cache line, packs a group at a time, so a step reads
+// 512 bytes of a row and writes past the cache. Every other panel keeps the
+// block-at-a-time copy: a panel that fits the smaller budget is read back from
+// L2 by the multiply, and writing it past the cache made 1536^3 3% slower and
+// 2048^3 1% slower; rows that do not start on a line split every 128-byte read
+// in two, and 3000^3 ran 4% slower and 2000^3 5% slower that way.
 static void pack_b(const float *b, size_t ldb, size_t kc, size_t cols,
                    float *out)
 {
+    const size_t groups = PACK_B_GROUP * SQUARE;
+    if (kc * cols > PANEL_FLOATS && cols % groups == 0 && ldb % SQUARE == 0 &&
+        ((uintptr_t)b & (SQUARE * sizeof(float) - 1)) == 0) {
+        for (size_t j0 = 0; j0 < cols; j0 += groups) {
+            for (size_t p = 0; p < kc; p++) {
+                const float *src = b + p * ldb + j0;
+                float *dst = out + j0 * kc + p * SQUARE;
+                for (unsigned g = 0; g < PACK_B_GROUP; g++) {
+                    pack_b_block(dst, src);
+                    dst += kc * SQUARE;
+                    src += SQUARE;
+                }
+            }
+        }
+        return;
+    }
     for (size_t j0 = 0; j0 < cols; j0 += SQUARE) {
         const size_t width = cols - j0 < SQUARE ? cols - j0 : SQUARE;
         for (size_t p = 0; p < kc; p++) {
-            float *dst = out + p * SQUARE;
+            float *dst = out + j0 * kc + p * SQUARE;
             memcpy(dst, b + p * ldb + j0, width * sizeof(float));
             for (size_t j = width; j < SQUARE; j++) {
                 dst[j] = 0.0f;
             }
         }
-        out += kc * SQUARE;
     }
 }
 
