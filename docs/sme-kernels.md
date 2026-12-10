@@ -207,6 +207,50 @@ given, the shape picks one, from thread sweeps of 1 to 10:
 | otherwise, under 10 Gflop | 2 | one per engine; 1024^3 took 1.02 to 1.27 ms on 2 threads and 1.11 to 1.55 on 10, with a third of the CPU time |
 | otherwise | 2 | one per engine, since a part's panel of B is what it pays for and a second part on the cluster shares its L2: 4096^3 took 48.5 ms on 2 threads, 53.1 on 4, 56.7 on 5, 63.5 on 3 and 61.1 on 10; 8192^3 388 on 2 against 430 on 5 |
 
+## Where a large square product's time goes
+
+A 4096^3 product on two threads, one per engine, with phases of its pass
+switched off in a scratch build. A block of calls' best time, three blocks, in
+one hold:
+
+| what the call does | time | phase |
+|---|---|---|
+| the whole product | 49.6 ms | |
+| no transposing copy of A | 42.8 ms | pack of A 6.8 ms |
+| no packed panel of B | 45.3 to 47.0 ms | pack of B 3.0 to 4.3 ms |
+| no load or store of C | 45.7 ms | C 3.9 ms |
+
+The outer products and the rest take the remaining 34.6 ms, about the
+engine's peak rate: at 1.9 TFLOPS an engine needs 36 ms for its half of the
+product, so the phases overlap a little rather than adding exactly. The pack of A is the largest of the three costs above the multiply,
+and the only one paid four times over: the budget cuts four column strips at
+this size, and each strip transposes the same 32 MiB of A again. Less traffic
+in that copy, not a second core running it, is where the time is.
+
+That second core is the obvious place to put it, since a cluster has five
+performance cores and one engine, so four of them are idle while the engine
+multiplies. Helper threads from the same pool packed the panel of B for the
+next pass and the block of A for the next row block into a second buffer each,
+handing over through an atomic per item and no syscall. It measures as a tie at best
+(4096^3, the best of three blocks of calls in one hold):
+
+| threads: engines + helpers | 4096^3 | the engine's wait for a pack |
+|---|---|---|
+| 2, no helper | 49.6 to 49.9 ms | — |
+| 2 + 1 per engine | 55.2 to 56.2 ms | 8.6 ms |
+| 2 + 2 per engine | 52.6 to 53.9 ms | 3.2 ms |
+| 2 + 4 per engine | 48.1 to 49.9 ms | 0.6 ms |
+
+Four helpers per engine hide the packing almost entirely and buy nothing: the
+wait falls to 0.6 ms of a 50 ms call, so what the helpers saved on the engine
+they cost it somewhere else. Narrower panels, so that two of them fit one
+cluster's L2, lose far more than they save (with one helper per engine, 512
+columns 62.0 to 65.1 ms and 256 columns 75.7 to 83.0 over two holds), so the
+panel's footprint alone is not the answer either. The likely cost, not
+measured apart, is traffic: the copy reads A and B in short segments at a
+16 KiB stride and writes the packed form, and a helper on the cluster adds that
+to the L2 and the memory the engine reads its panel from.
+
 ## How the head-to-head is timed
 
 `bm vs` gives each side its own block, on its own freshly filled page-aligned
