@@ -222,10 +222,12 @@ one hold:
 
 The outer products and the rest take the remaining 34.6 ms, about the
 engine's peak rate: at 1.9 TFLOPS an engine needs 36 ms for its half of the
-product, so the phases overlap a little rather than adding exactly. The pack of A is the largest of the three costs above the multiply,
-and the only one paid four times over: the budget cuts four column strips at
-this size, and each strip transposes the same 32 MiB of A again. Less traffic
-in that copy, not a second core running it, is where the time is.
+product, so the phases overlap a little rather than adding exactly. The pack
+of A is the largest of the three costs above the multiply, and the only one
+the budget paid four times over: four column strips at this size, each
+transposing the same 32 MiB of A. It is now paid once a pass, which
+is the section below; less traffic in that copy, not a second core running it,
+is where the time is.
 
 That second core is the obvious place to put it, since a cluster has five
 performance cores and one engine, so four of them are idle while the engine
@@ -250,6 +252,46 @@ panel's footprint alone is not the answer either. The likely cost, not
 measured apart, is traffic: the copy reads A and B in short segments at a
 16 KiB stride and writes the packed form, and a helper on the cluster adds that
 to the L2 and the memory the engine reads its panel from.
+
+## One pack of A a pass, not one a column strip
+
+The copy of A was paid once per column strip because the strips were the outer
+loop: a strip packed a block of A into the part's buffer, multiplied it, and
+the next strip packed the same rows again. The strips are now the inner loop of
+a pass, and a part packs its rows of A for that pass into a buffer of its own
+which every strip reads. The panel of B keeps its one pack a strip, so the
+traffic of B does not change.
+
+| shape | threads | buffer for a part's rows of one pass |
+|---|---|---|
+| 2048^3, a pass of 1024 | 2 | 4 MiB |
+| 4096^3, a pass of 2048 | 2 | 16 MiB |
+| 8192^3, a pass of 2048 | 2 | 32 MiB |
+
+The strips re-read the packed rows out of the cache hierarchy instead of
+packing them again, which is the trade: at 4096^3 four strips read 16 MiB each
+out of memory where they used to read a 256 KiB block out of L1 and pay a
+transposing copy of it. It wins wherever a pass walks two strips or more,
+from 1024^3 and 1100x900x700 (2.3% each) to 4096^3 (8.6%), and it loses where
+a pass walks one: 4096x256x1024, whose B fits one
+panel, ran 17% slower with the buffer and keeps the copy a strip. A part whose
+rows of one pass would pass 32 MiB keeps it too, since a tall product (32k rows
+of A over 1024 k steps) would ask for 128 MiB a part.
+
+The panel and the pass depth were swept again with the buffer in place, since a
+strip no longer pays for the copy of A: at 4096^3 a pass of 1024 and two strips
+of 2048 ran 49.1 to 49.7 ms and a pass of 512 56.8 to 57.4, against 45.7 to 47.0
+for the pass of 2048 and its four strips of 1024, and widening the panel to
+16 MiB ran 55.6. At 2048^3 a panel of 1024 columns ran 6.01 to 6.02 ms and one
+of 2048 columns 6.13 to 6.25, against 5.93 for the 512 columns of today. The
+defaults stay.
+
+Reading B where it lies, which would remove the panel and its 3.0 to 4.3 ms,
+does not work: the square arrangement reads 32 floats of B a k step, and those
+are `n` floats apart unpacked, so a step costs a cache line of its own instead
+of sharing one with a step of the same row. Timed against the packed panel in
+one hold, 4096^3 ran 154 to 160 ms against 46, and 2048^3 6.3 to 6.6 against
+5.9. The panel stays.
 
 ## How the head-to-head is timed
 
