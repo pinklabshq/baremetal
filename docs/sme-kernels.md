@@ -1044,3 +1044,107 @@ at least `BM_SGEMM_SME_K_SMALL_SIDE` on each side to the streaming product, and
 one thread does it: a call this short pays more for the pool's claim and join
 than a second matrix engine returns (256x256x16 ran 2.19 us on one thread, 2.72
 on two and 5.31 on ten).
+
+## The strip width and the panel of B on the shapes that lose
+
+Four shapes are behind Accelerate: two of about half a millisecond at a k of
+700, and two tall ones. Five candidates were built into a copy of the library
+with a switch on each, and timed against the same binary's own default reading,
+in one hold, so a row of the tables below is the switch alone and not a change
+of build. The short shapes were re-read at a second strip width afterwards,
+because a call of half a millisecond lands in the streaming engine's slow state
+often enough that one reading is not a measurement.
+
+**The strip width does not decide either short call.** The strip is the columns
+of B a pass packs and every block of rows multiplies from, and for these two it
+comes out at 480 and 420 columns for 1100x900x700 and 576 and 524 for
+900x1100x700. Rounded to whole blocks of 32, or narrowed until a pass walks four
+strips, a call is the same call:
+
+| strips of | 1100x900x700 | 900x1100x700 | 1024x1024x700 |
+|---|---|---|---|
+| 480, 420 (as it comes) | 424.2, 424.5 us | 434.6, 434.4 us | 451.0, 450.3 us |
+| 900 | 424.3, 424.1 | 434.4, 434.5 | 450.6, 450.7 |
+| 704 | 423.8, 424.7 | 434.3, 434.2 | 450.7, 450.7 |
+| 448 | 423.3, 424.5 | 434.6, 434.4 | 453.5, 452.5 |
+| 256 | 424.5, 424.2 | 434.8, 434.4 | 451.2, 451.7 |
+
+The whole of the first column is 0.3% wide, the second 0.15%, and the third
+0.7%, which is what the same call varies between sweeps. So the columns a pass
+is cut into are not what the 0.93 and 0.90 of the first two columns of that
+table are made of. `1024x1024x700` is 1.02 times Accelerate's call, so the 1.62
+TFLOPS an engine that an earlier budget recorded for it was the slow state
+again, and not a rate.
+
+**A tall product does not pay for its panel of B crossing between the
+clusters.** At 32768x1024x1024 the two parts of the cut pack one panel between
+them, each 256 of its 512 columns, and both read the whole of it: half of what
+each reads is new in the other cluster's cache. Giving each part its own copy
+instead, so each reads only what it wrote, read 21.70 and 21.75 ms against 21.66
+and 21.70, which is the spread of the same call. The panel is 2 MiB and read
+back 512 times a strip, and neither cluster's copy of it is what the multiply is
+waiting for.
+
+What the tall shapes do pay for is the packed rows of A. A pass packs a part's
+rows of A once into a buffer every column strip of that pass multiplies from,
+and without that buffer each strip transposes the same rows again:
+
+| shape | packed rows kept for a pass | transposed a block at a time |
+|---|---|---|
+| 32768x1024x1024 | 21.69, 21.70 ms | 23.83, 23.82 ms (+10%) |
+| 16384x2048x2048 | 40.15, 40.18 ms | 46.14, 46.20 ms (+15%) |
+
+**One strip of the whole of B rather than two is worth 0.9% on the taller of
+them, and is not taken.** At 32768x1024x1024 a single strip is 4 MiB of panel
+read back once a row block, which a cluster's L2 holds, and it takes the call to
+21.58 and 21.59 ms against 21.77 and 21.77 for two strips of 2 MiB, back to
+back. Narrowing the other way costs, and sharply: three strips of 256 is 23.04
+and 23.04 ms and eight of 128 is 25.81 and 25.80, because a strip is a pass of
+reading the packed rows of A and there are now four and eight of them. But the
+same widening at 16384x2048x2048 is 55.0 ms for one strip of 16 MiB against 40.15
+for four of 4 MiB, and the rule that would grant the wider panel to the first
+shape cannot be told from the second without also granting it to 2048^3 and
+4096^3, where the budget that decides it now was measured. It is 0.9% of one
+shape, left on the table rather than risked on five.
+
+**The cut by columns costs the pack of A twice, and sharing it loses more than
+it saves.** With n the larger dimension the parts of a cut take columns, so both
+cover every row of A and each transposes all of them for itself. One buffer
+packed a range of row blocks per part, met at the barrier, read by both, halves
+the copy — and reads half of it out of the other cluster's cache, which is what
+the panel of B above says costs nothing there. It costs here:
+
+| shape | each part packs every row | one buffer between them |
+|---|---|---|
+| 900x1100x700 | 434.1, 434.3, 434.8, 434.1, 436.2 us | 440.5, 448.0, 449.3, 448.9, 441.1, 443.2 us |
+| 512x1024x700 | 233.1, 232.7, 233.0, 233.0, 233.2, 233.3 us | 238.7, 241.1, 240.6, 241.4, 239.2, 239.3 us |
+| 1024x4096x512 | 1390.2, 1396.3, 1390.5, 1387.6, 1392.9, 1384.2 us | 1393.5, 1388.0, 1388.4, 1392.4, 1390.9, 1391.8 us |
+
+The copy of A at 900x1100x700 is 51 us of a 458 us call and half of it is 26 us;
+what the shared buffer costs is the 26 us it saves, so it is 1.5 to 3.4% slower
+and reverted. At 1024x4096x512 the copy is 0.3% of the call and the two are
+level, which is the same answer.
+
+**Taking the rows instead of the columns for a shape whose n is larger is worth
+1% on one of them and costs 5% on the next.** A cut by rows would let those
+parts share a panel of B, which is what the shapes cut that way already do:
+
+| shape | cut by columns | cut by rows |
+|---|---|---|
+| 900x1100x700 | 442.2, 443.4, 447.0, 449.5 us | 431.3, 430.5, 431.5, 430.0 us |
+| 512x1024x700 | 242.5, 242.8, 240.0, 242.3 us | 253.6, 252.1, 253.7, 252.3 us |
+| 1024x4096x512 | 1390.5, 1389.3, 1406.2, 1391.2 us | 1405.7, 1404.8, 1401.8, 1395.9 us |
+
+The cut-by-rows column is the build that packs one panel of B between the parts,
+which is what a cut by rows already does; the column-cut column also has the
+pack of A shared, and the slower half of it is that. The 900x1100x700 row is
+430 to 431 against 434 to 436 for what the tree does there: 1%, on a call that
+needs 5% to reach parity. 512x1024x700 loses 5% the same way, and 1024x4096x512 ties,
+so the dimension the cut takes is left where it is.
+
+Five candidates, then, and none of them moves a shape: the strip width, sharing
+the panel of B, sharing the pack of A, the dimension the cut takes, and one
+strip instead of two. What is left behind them is the level of the copy of A,
+70 GB/s and bound by how fast instructions can touch ZA rather than by memory,
+and the multiply at 1.19 cycles an outer product against a floor of 1.0 that
+four accumulator tiles set: neither of those was reached by any of the five.
