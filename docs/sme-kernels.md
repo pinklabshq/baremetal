@@ -305,10 +305,11 @@ pays first. The panel's layout is unchanged.
 Three conditions decide which copy a panel takes, each from a shape that lost
 without it:
 
-- the panel is past `PANEL_FLOATS` (2 MiB), the size a part's share of L2
-  holds. A smaller panel is read back from L2 by the multiply, and a store
-  that skips the cache sends it to memory instead: 1536^3 ran 3% slower and
-  2048^3 1% slower that way;
+- the panel is at least `BIG_PANEL_FLOATS` (8 MiB). A smaller panel is read
+  back from L2 by the multiply, and a store that skips the cache sends it to
+  memory instead: 1536^3 ran 3% slower and 2048^3 1% slower that way at 2 MiB,
+  and once a pass follows k (next section) 1536^3 2.5% and 2560^3 5% slower at
+  3 to 5 MiB;
 - the rows of B start on a cache line (`ldb` a multiple of 32 floats, B
   aligned). Otherwise every 128-byte read spans two lines: 3000^3 ran 4%
   slower and 2000^3 5% slower;
@@ -337,6 +338,86 @@ A deeper pass for any call of two parts or fewer, since each part has its
 cluster's L2 to itself, was measured and not kept: it ran 1500^3 3.5% faster
 and 768^3, 1024^3 and 2048^3 1 to 2% faster, but 1536^3 2.5% slower and
 2000^3 2% slower, and the part count cannot tell those shapes apart.
+
+## Fewer passes over C, not a deeper one
+
+A part walks the product in passes over k, and every pass loads each block of C
+out of memory, adds the outer products to it and stores it back. Only the first
+pass skips the load, so the count of passes is what the moves cost. Switching
+one phase off at a time in a scratch build of main, `bm vs sme.sgemm --reps 5`,
+ours in ns, three blocks of calls in one hold:
+
+| what the call does | 4096^3 | phase | 2048^3 | phase |
+|---|---|---|---|---|
+| the whole product | 44,655,208 | | 5,884,458 | |
+| no load of C | 42,629,333 | load 2.0 ms | 5,609,667 | load 0.27 ms |
+| no store of C | 43,023,125 | store 1.6 ms | 5,688,459 | store 0.20 ms |
+| a non-temporal store on every pass | 44,980,167 | +0.3 ms | 5,988,042 | +0.1 ms |
+
+A non-temporal store on every pass, not only the last, cost 0.3 ms at 4096^3: C is 64 MiB there and the next pass reads it back
+from memory either way, but the line a non-temporal store writes still has to
+be evicted, and at 2048^3, where the whole of C fits L2, it sends 8 MiB to
+memory that the next pass reads back from the cache. So the last pass keeps the
+only non-temporal store, and the change is not to the store but to the count of
+passes.
+
+The depth of a pass now follows k up to 4096 k steps, and the passes are made
+as even as k allows. Swept at 4096^3 in one hold, ours in ms, 5 reps:
+
+| passes | strip | panel | 4096^3 |
+|---|---|---|---|
+| 4 x 1024 | 1024 | 4 MiB | 48.46 |
+| 2 x 2048 | 1024 | 8 MiB | 44.68 |
+| 1 x 4096 | 1024 | 16 MiB | 51.62 |
+| 1 x 4096 | 512 | 8 MiB | **42.93** |
+| 1 x 4096 | 256 | 4 MiB | 44.28 |
+
+The panel a pass keeps has to fit a cluster's L2 whatever the depth, which is
+what the 16 MiB row loses: at the same time the panel has to be wide enough that
+a row block does not re-read the packed rows of A too often, which is what the
+4 MiB row loses. The strips are therefore never fewer than the budget asked for
+at the depth the budget picks for itself, and never fewer than keep the panel
+inside the wider budget at the depth taken. A shape whose k the budget already
+covers keeps exactly the panel it had.
+
+Where the two disagree the wider panel wins, measured in one hold:
+
+| shape | narrow strips | wider strips |
+|---|---|---|
+| 2048^3 | 256 columns 5.71 | **512 columns 5.63** |
+| 16384x2048x2048 | 256 columns 43.71 | **512 columns 41.29** |
+| 1536^3 | **320 columns 2.31** | 512 columns 2.44 |
+
+1536^3 prefers the narrower panel by 5%, but the rule that would give it one
+costs 2048^3 1.4%, 2000^3 1.0% and 16384x2048x2048 5.8%, so the wider panel
+stays.
+
+The packed rows of A a part keeps for one pass reach 64 MiB now. A pass 4096
+deep wants 32 MiB at 4096^3 and 64 MiB at 8192^3, and past the old 32 MiB cap a
+strip packed its own blocks instead of reading the pass buffer: 8192^3 ran 337
+ms that way against 328, and 16384x2048x2048 45.8 against 41.3.
+
+Against main's binary, alternating in one hold, ours in ms, the median of
+three rounds (six under 1 ms and for 1536^3, 2560^3 and 3072^3, two at
+8192^3):
+
+| shape | main | this change |
+|---|---|---|
+| 4096^3 | 44.94 | **43.03** (-4.2%), 0.96 to 0.97 of Accelerate |
+| 4097^3 | 47.28 | **45.93** (-2.9%) |
+| 8192^3 | 345.7 to 415.1 | **334.4 to 335.0** (-3.3% in the quiet round) |
+| 16384x2048x2048 | 45.26 | **41.59** (-8.1%) |
+| 32768x1024x1024 | 23.18 | **22.70** (-2.1%) |
+| 3000^3 | 17.29 | **16.99** (-1.7%) |
+| 2048^3 | 5.90 | **5.67** (-3.8%) |
+| 2000^3 | 5.29 | **5.19** (-1.8%) |
+| 1500^3 | 2.29 | **2.19** (-4.6%) |
+| 1536^3 | 2.39 | **2.33** (-2.5%) |
+| 2560^3 | 11.06 | **10.96** (-0.9%) |
+
+3072^3, 1024^3, 768^3, 512^3, 1100x900x700, 900x1100x700, 4096x256x1024,
+1024x4096x512 and the skinny and short-k shapes `8x4096x4096`,
+`16x4096x4096` and `2048x2048x16` are level.
 
 ## How the head-to-head is timed
 
