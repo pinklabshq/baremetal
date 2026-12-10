@@ -25,6 +25,10 @@
 // (2 MiB) stays in the cluster's L2 while every block of rows passes over it.
 #define KC 256u
 #define NC 2048u
+// The largest B, in bytes, for which a square product gives each part an even
+// cut of the blocks and packs its panels of B once. Past it the panels come
+// from DRAM on every pass, and the parts claim chunks as before.
+#define BM_SME_BIG_B (32u << 20)
 
 // Chunks per thread: enough that a thread on a shared engine can hand work to
 // one on an idle engine, few enough that the square arrangement, which packs a
@@ -64,11 +68,16 @@ typedef struct gemm_job {
     // another, or running on an efficiency core, does less of the work.
     uint32_t chunks_per_part;
     size_t chunk_blocks;
+    // The blocks of the split dimension the call covers.
+    size_t blocks;
     _Atomic uint32_t claimed[BM_SME_MAX_THREADS];
     // One packing buffer per part, pack_floats apart: a block of A, then in
     // the square arrangement a panel of B.
     float *packs;
     size_t pack_floats;
+    // Whether each part takes an even cut of the blocks as one range, so that
+    // a panel of B is packed once for the cut, instead of claiming chunks.
+    int merge;
 } gemm_job;
 
 // Packs rows [0, rows) of A's columns [p0, p0 + kc) so that step p holds
@@ -439,6 +448,23 @@ static void gemm_rect(const gemm_job *job, float *ap, size_t r0, size_t r1,
     }
 }
 
+// The work of blocks [first, last) of the split dimension, as one range of C.
+static void gemm_blocks(gemm_job *job, float *ap, size_t first, size_t last)
+{
+    const size_t span = job->split_rows ? job->m : job->n;
+    const size_t align = job->split_rows ? SQUARE : WIDE_COLS;
+    if (first >= last) {
+        return;
+    }
+    const size_t lo = first * align;
+    const size_t hi = last * align < span ? last * align : span;
+    if (job->split_rows) {
+        gemm_rect(job, ap, lo, hi, 0, job->n);
+    } else {
+        gemm_rect(job, ap, 0, job->m, lo, hi);
+    }
+}
+
 static void gemm_chunk(gemm_job *job, float *ap, size_t chunk)
 {
     const size_t span = job->split_rows ? job->m : job->n;
@@ -461,15 +487,25 @@ static void gemm_part(void *ctx, uint32_t index)
 {
     gemm_job *job = ctx;
     float *ap = job->packs + job->pack_floats * index;
+    // An even cut of the blocks rather than a run of whole chunks: chunks
+    // rounded up leave the last parts with little or nothing, as ten parts of
+    // four chunks did with 128 row blocks, rounded up to 160. One range per
+    // part also packs each panel of B once for the part instead of per chunk.
+    if (job->merge) {
+        const size_t first = (size_t)index * job->blocks / job->parts;
+        const size_t last = (size_t)(index + 1) * job->blocks / job->parts;
+        gemm_blocks(job, ap, first, last);
+        return;
+    }
     for (uint32_t i = 0; i < job->parts; i++) {
         const uint32_t owner = (index + i) % job->parts;
         for (;;) {
-            const uint32_t own = atomic_fetch_add_explicit(
+            const uint32_t taken = atomic_fetch_add_explicit(
                 &job->claimed[owner], 1, memory_order_relaxed);
-            if (own >= job->chunks_per_part) {
+            if (taken >= job->chunks_per_part) {
                 break;
             }
-            gemm_chunk(job, ap, (size_t)owner * job->chunks_per_part + own);
+            gemm_chunk(job, ap, (size_t)owner * job->chunks_per_part + taken);
         }
     }
 }
@@ -506,7 +542,15 @@ uint32_t bm_sme_sgemm_default_threads(size_t m, size_t n, size_t k)
             return narrow < BM_SME_MAX_THREADS ? (uint32_t)narrow
                                                : BM_SME_MAX_THREADS;
         }
-        return flops < 1.0e10 ? 2 : 5;
+        // One thread per engine while B is small enough that each part packs
+        // its panels of B once: on that path 2048^3 ran 6.6 ms on two threads,
+        // 6.7 on ten and 7.0 on five, and 1536^3 2.55 against 2.9-3.0.
+        if ((double)k * (double)n * (double)sizeof(float) <=
+                (double)BM_SME_BIG_B ||
+            flops < 1.0e10) {
+            return 2;
+        }
+        return 5;
     }
     int cores = 0;
     size_t size = sizeof cores;
@@ -548,13 +592,27 @@ bm_status bm_sme_sgemm(size_t m, size_t n, size_t k, const float *a,
     const size_t align = job.split_rows ? SQUARE : WIDE_COLS;
     const size_t blocks = (span + align - 1) / align;
     job.parts = threads < blocks ? threads : (uint32_t)blocks;
+    job.blocks = blocks;
     job.chunks_per_part = job.parts == 1 ? 1 : CHUNKS_PER_PART;
     const size_t chunks = (size_t)job.parts * job.chunks_per_part;
-    job.chunk_blocks = (blocks + chunks - 1) / chunks;
     for (uint32_t i = 0; i < BM_SME_MAX_THREADS; i++) {
         atomic_init(&job.claimed[i], 0);
     }
     const size_t kc = k < pack_kc(&job) ? k : pack_kc(&job);
+    // Only the square arrangement, where the panels of B are the cost: a
+    // shape bound by memory or by transposing A keeps claiming chunks, and
+    // 2048x2048x16 ran 136 us merged against 72 chunked. Packing a panel of B
+    // once for a whole row range instead of once per chunk pays while B stays
+    // in a cluster's L2: 1024^3 went from 1.12 to
+    // 0.83 ms that way. Past it the panel packs come from DRAM and the merge
+    // turns into a stall before each pass: 8192^3, where B is 256 MiB, took
+    // 521 ms merged against 418 chunked.
+    job.merge = m > TILE && k > 32 && !narrow_wide(m, n, k) &&
+                (double)n * (double)k * (double)sizeof(float) <=
+                    (double)BM_SME_BIG_B;
+    job.chunk_blocks =
+        job.merge ? (blocks + job.parts - 1) / job.parts
+                  : (blocks + chunks - 1) / chunks;
     job.pack_floats = kc * SQUARE;
     if (m > TILE) {
         const size_t cols = job.split_rows ? n : job.chunk_blocks * align;

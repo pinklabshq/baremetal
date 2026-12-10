@@ -253,6 +253,24 @@ static void test_gemm(void)
     }
     CHECK(failed == 0);
 
+    // A whole product whose B is small enough for the call to run a part's
+    // blocks as one range, so a panel of B is packed once for all of them. The
+    // ranges are cut from the block count, which leaves parts of one row block
+    // more than others, a last block of rows past the end, and blocks split
+    // across ten threads; every entry is checked, so a block claimed twice
+    // fails on its values and a block nobody computed stays NAN. The last of
+    // these splits the columns instead, since m is under n.
+    static const size_t merged[][4] = {
+        {1000, 1000, 1000, 0}, {1100, 900, 700, 0}, {1100, 900, 700, 3},
+        {1100, 900, 700, 7},   {1100, 900, 700, 10}, {900, 1100, 700, 0},
+    };
+    failed = 0;
+    for (size_t s = 0; s < sizeof merged / sizeof merged[0]; s++) {
+        failed += check_gemm(merged[s][0], merged[s][1], merged[s][2],
+                             (uint32_t)merged[s][3]);
+    }
+    CHECK(failed == 0);
+
     float c[6] = {1, 2, 3, 4, 5, 6};
     CHECK(bm_sme_sgemm(2, 3, 0, NULL, NULL, c, 1) == BM_OK);
     for (int i = 0; i < 6; i++) {
