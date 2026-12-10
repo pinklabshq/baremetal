@@ -188,8 +188,18 @@ microseconds with the array kernel, ours against MPS in the same loop:
 
 `bm_gemm_choose` takes, in order: m at most 8, 8x32x32 with 1x4; n at most 8,
 16x8x64 2x1 in float32 and 8x8x64 1x1 in float16; float16 with k at most 32,
-64x64x8 2x2; m and n at most 512, 32x32x16 2x2; otherwise 64x64x16 with 2x2.
-All use pad 4, swizzle 1 and two stages.
+64x64x8 2x2; m and n at most 512, 32x32x32 2x2 in float16 and 32x32x16 2x2 in
+float32; otherwise 64x64x16 with 2x2. All use pad 4, swizzle 1 and two stages.
+
+**The float16 k step of 32.** The 32 by 32 block a product of at most 512 cubed
+takes ran 16 k steps, each staging its slice of A and B and multiplying it with
+two barriers, and a block that short spends most of its time in those steps.
+Stepping 32 halves them for the same loads: interleaved A/B of two Release
+binaries, three alternations, every sample at the top P-state, 25 samples a
+case, 512 cubed in float16 reads 46.8 µs against 49.9 to 50.3 with 16, 6
+percent, and 256 cubed 11.9 against 11.8 to 12.1, i.e. level. In float32 the
+same step is 18 percent slower at 512 cubed (64.0 against 53.9 to 54.2) and 11
+percent at 256 (14.0 against 12.4 to 12.8), so only the float16 tile takes it.
 
 **The 32 by 32 block for small products.** A product of at most 512 cubed left
 the 64 by 64 tile with too few blocks to fill the GPU's 20 cores: 16
@@ -392,6 +402,26 @@ the top P-state — so a row inside 5 percent of 1.000 is level, and the only
 rows that are not are the two small cubes the 32 by 32 block made faster and the
 64 cubed float32 pair, where the direct kernel differs by 114 ns that nothing in
 its source explains.
+
+**Tried, measured, not kept.** Both candidates below were built, run and
+reverted; the code is not in the tree. They were timed as an interleaved A/B of
+two Release binaries in one hold, main and the candidate alternating per shape,
+every sample at the top GPU P-state (load 2 to 4, 25 samples a case, three
+alternations).
+
+- **Cutting k across threadgroups** (float32 partial products and a reduction
+  pass, one threadgroup per block per slice, so 256³ runs 128 threadgroups and
+  512³ 512 instead of 64 and 256). It is 1.0 to 1.5 µs slower at 256³ and about
+  5 µs slower at 512³, in both precisions: with two slices ours reads 14.1 µs
+  against main's 12.6 at 256³ float32 and 13.0 against 11.9 in float16, and the
+  main pass itself is no faster with half the k per threadgroup, which is what
+  the extra dispatch and the partial products then cost. The grid is not the
+  limit at these sizes.
+- **A pad of 8 elements instead of 4 for float16 tiles**, so a staged row is a
+  multiple of 16 bytes and a `simdgroup_half8x8` load starts on one. 11.75 to
+  11.9 µs against main's 11.6 to 11.9 at 256 cubed, 49.9 against 50.0 to 50.1 at
+  512, i.e. level. Whatever the float16 gap is, it is not the alignment of the
+  staged rows.
 
 What is left is float16 at the small cubes and the last few percent of the big
 ones. A float16 threadgroup now keeps its block of C in threadgroup memory once
