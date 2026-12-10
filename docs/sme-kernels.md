@@ -334,7 +334,7 @@ CPU without FEAT_SME2 every size takes the NEON loop.
 
 The windows, in elements, are `BM_VADD_SME_FIRST` to `BM_VADD_SME_LAST`,
 `BM_SAXPY_SME_FIRST` to `BM_SAXPY_SME_LAST` and `BM_SDOT_SME_FIRST` to
-`BM_SDOT_SME_LAST` in `linalg.h`: 2,048 to 131,072, 1,024 to 65,536 and 4,096
+`BM_SDOT_SME_LAST` in `linalg.h`: 2,048 to 131,072, 1,024 to 65,536 and 3,072
 to 524,288. They come from one sweep of 1,024 to 67,108,864 elements with
 `bm vs vadd sme.vadd sdot sme.sdot saxpy sme.saxpy --sweeps 2`, two rows per
 size, each row's base the fastest Accelerate call for that size. Times are per
@@ -388,6 +388,26 @@ call, and a ratio is Accelerate's time over ours:
 | 16777216 | 0.88 ms | 547899 ns, 1.61x | 877260 ns, 1.00x | NEON, 1.61x |
 | 67108864 | 3.50 ms | 2223908 ns, 1.57x | 3518626 ns, 0.99x | NEON, 1.57x |
 
+`sdot`'s window starts lower than it used to. Both of its engines were raced at
+every step between 2,048 and 8,192 elements, three sweeps in one hold: the loop
+takes 2,048 in 91.2 ns against the kernel's 108.1 and 2,560 in 111.7 either way,
+and from there the kernel is ahead, 3,072 in 117.0 against 134.9, 3,584 in 125.0
+against 157.4 and 4,096 in 136.6 against 179.7. Other shapes of the kernel
+were tried and none kept: four groups per step ties two from 8,192 up and
+loses at 1,024 and 4,096; one group loses everywhere; and writing the
+four ZA vectors a call reaches, instead of zeroing all 64, is within 1% at 1,024
+and 4,096. That last one is worth stating: the ZA prologue is the two `smstart`
+controls and the `TPIDR2_EL0` save, not the clearing of ZA.
+
+A dot product with no ZA at all was tried and is 2.7 times slower at 4,096
+elements and 6.2 times at 65,536, eight streaming-vector accumulators against
+the ZA form on the same buffers in one process. `bm cpu sme-peak` says why: a
+streaming-vector FMLA reaches 30 GFLOPS on one thread and the multi-vector FMLA
+into ZA 235. The ZA form is a multi-vector multiply-add
+(`svmla_za32_f32_vg1x4`), not an outer product: each of the 64 lanes of a
+group accumulates the products of the elements it was loaded with, so a step
+of two groups costs 128 products for 128 input floats and no more.
+
 The three windows start above the shortest calls, and `bm_vadd`'s starts one
 step higher than its kernel's best number there. A streaming call of 1,024
 elements costs 25 ns in some blocks of calls and 87 to 182 ns in others:
@@ -428,10 +448,10 @@ caller. That is why a window edge is where the streaming kernel wins in both of
 its speeds, and why no dispatch can take the faster one.
 
 Two ranges still lose to Accelerate, and no dispatch can fix them because
-neither of our engines is ahead at those sizes: `sdot` from 4,096 to 65,536
-elements (0.81 to 0.94) and `saxpy` from 4,096 to 65,536 (0.94 to 0.97). Below
-the windows `saxpy` is 0.65 at 1,024 elements and 0.83 at 2,048, and `vadd` 0.99
-at 1,024. Every other size from 4,096 up is at or above 1.00.
+neither of our engines is ahead at those sizes: `sdot` from 3,072 to 65,536
+elements (0.85 to 0.96) and `saxpy` from 4,096 to 65,536 (0.94 to 0.97). Below
+the windows `saxpy` is 0.65 at 1,024 elements and 0.83 at 2,048, `vadd` 0.99
+at 1,024, and `sdot`'s 16-element call 0.77. Every other size from 4,096 up is at or above 1.00.
 
 **sgemm.skinny.** The standard product's streaming kernel wins two shapes and
 the skinny NEON loops the rest, from a sweep of 64x3x64 to 4096x3x4096:

@@ -92,8 +92,11 @@ void bm_linalg_range(size_t n, uint32_t parts, uint32_t index, size_t align,
 
 // bm_sdot: the streaming kernel over the same kind of window. It has none of
 // the loop's fixed cost at a short call, and the pool is far ahead of both past
-// the last count.
-#define BM_SDOT_SME_FIRST 4096u
+// the last count. The two engines cross between 2,560 elements, where they tie
+// at 112 ns, and 3,072, where the kernel takes 117 ns against the loop's 135;
+// at 3,584 it takes 125 against 157. Past the last count the pool reads the
+// same bytes at 239 GB/s at 16M and 236 at 64M, where one thread reaches 116.
+#define BM_SDOT_SME_FIRST 3072u
 #define BM_SDOT_SME_LAST 524288u
 
 // c[i] = a[i] + b[i] for i below n. Every element is the one rounding of the
