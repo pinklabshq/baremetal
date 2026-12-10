@@ -38,7 +38,7 @@ static const char *piece_name(gpu_piece piece)
     case PIECE_FUSED:
         return "own-fused";
     case PIECE_ENCODED:
-        return "own-per-op";
+        return "own-op";
     case PIECE_GRAPH:
         return "MPSGraph";
     case PIECE_MPS_SUM:
@@ -1246,6 +1246,608 @@ static bm_status hetero_prepare(const vs_request *request, vs_pair *pair,
     return BM_OK;
 }
 
+// A batch of chains: jobs independent jobs of n values each through the same op
+// chain, which is what a caller with many small problems has. Ours runs the
+// whole batch in one dispatch, so it pays one launch where running the jobs one
+// at a time pays one each. Apple's side races the graph on one batched tensor of
+// [jobs, n] at the default optimization level and at Level0, and the same graph
+// run once a job. A fourth route, our own kernel with one dispatch an op in one
+// command buffer over the whole batch, is the shape MPS would take if it had an
+// elementwise chain kernel, and it is timed because it is the honest alternative
+// to fusing.
+typedef enum batch_piece {
+    BATCH_FUSED = 0,
+    BATCH_ENCODED = 1,
+    BATCH_GRAPH = 2,
+    BATCH_GRAPH0 = 3,
+    BATCH_GRAPH_N = 4,
+} batch_piece;
+
+// One word each, for the trials column that splits on spaces.
+static const char *batch_piece_name(batch_piece piece)
+{
+    switch (piece) {
+    case BATCH_FUSED:
+        return "own";
+    case BATCH_ENCODED:
+        return "own-op";
+    case BATCH_GRAPH:
+        return "graph";
+    case BATCH_GRAPH0:
+        return "graph0";
+    case BATCH_GRAPH_N:
+        return "each";
+    }
+    return "?";
+}
+
+// The most values the route that gives every job its own buffers will build.
+#define BATCH_EACH_VALUES (16u << 20)
+
+typedef struct batch_state {
+    bm_submit *submit;
+    bm_chain_batch *batch;
+    // The same chain over the whole batch, one dispatch an op in one command
+    // buffer: the batched form of the encoded route.
+    bm_chain *encoded;
+    unsigned jobs;
+    unsigned ops;
+    size_t n;
+    size_t values;
+    batch_piece ours;
+    batch_piece base;
+    int base_count;
+    batch_piece base_candidates[4];
+    bm_submit_completion completion[2];
+    // Apple's routes over its own packed copy of the same values, which
+    // gpu_apple holds for the process.
+    MPSGraph *graph;
+    NSDictionary *feeds;
+    NSDictionary *results;
+    MPSGraphExecutionDescriptor *execution0;
+    // The route that runs the graph once a job, over a buffer a job.
+    MPSGraph *graph_n;
+    NSArray<NSDictionary *> *feeds_n;
+    NSArray<NSDictionary *> *results_n;
+    NSArray<id<MTLBuffer> > *job_out;
+    int has_each;
+    // Every route's trials, for the case's trials column.
+    char trials[192];
+} batch_state;
+
+// The chain of ops ops over one batched tensor of [jobs, n] values.
+static MPSGraph *batch_graph(unsigned jobs, size_t n, MPSGraphTensor **x_out,
+                             MPSGraphTensor **y_out, MPSGraphTensor **c_out,
+                             unsigned ops)
+{
+    MPSGraph *graph = [MPSGraph new];
+    if (graph == nil) {
+        return nil;
+    }
+    MPSGraphTensor *xt = [graph placeholderWithShape:@[ @(jobs), @(n) ]
+                                            dataType:MPSDataTypeFloat32
+                                                name:nil];
+    MPSGraphTensor *yt = [graph placeholderWithShape:@[ @(jobs), @(n) ]
+                                            dataType:MPSDataTypeFloat32
+                                                name:nil];
+    MPSGraphTensor *a = [graph constantWithScalar:BM_CHAIN_A
+                                            shape:@[ @1 ]
+                                         dataType:MPSDataTypeFloat32];
+    MPSGraphTensor *c = xt;
+    for (unsigned op = 0; op < ops; op++) {
+        switch (bm_chain_op_at(op)) {
+        case 0:
+            c = [graph additionWithPrimaryTensor:c secondaryTensor:yt name:nil];
+            break;
+        case 1:
+            c = [graph multiplicationWithPrimaryTensor:c
+                                       secondaryTensor:yt
+                                                  name:nil];
+            break;
+        case 2: {
+            MPSGraphTensor *scaled =
+                [graph multiplicationWithPrimaryTensor:c
+                                       secondaryTensor:a
+                                                  name:nil];
+            c = [graph additionWithPrimaryTensor:scaled
+                                 secondaryTensor:yt
+                                            name:nil];
+            break;
+        }
+        default:
+            c = [graph maximumWithPrimaryTensor:c secondaryTensor:yt name:nil];
+            break;
+        }
+    }
+    *x_out = xt;
+    *y_out = yt;
+    *c_out = c;
+    return graph;
+}
+
+static MPSGraphTensorData *batch_tensor(id<MTLBuffer> buffer, unsigned jobs,
+                                        size_t n)
+{
+    return [[MPSGraphTensorData alloc]
+        initWithMTLBuffer:buffer
+                    shape:@[ @(jobs), @(n) ]
+                 dataType:MPSDataTypeFloat32];
+}
+
+// One call of the batched graph, or of the graph run once a job, over Apple's
+// own buffers.
+static bm_status batch_apple_call(batch_state *state, batch_piece piece,
+                                  bm_gpu_timing *out)
+{
+    @autoreleasepool {
+        if (piece == BATCH_GRAPH_N) {
+            // A job's own command buffer each, committed in order and waited for
+            // at the last: one wait, which is the best this route can do.
+            NSMutableArray<id<MTLCommandBuffer> > *buffers =
+                [NSMutableArray arrayWithCapacity:state->jobs];
+            uint64_t begin = bm_cpu_now_ns();
+            for (unsigned job = 0; job < state->jobs; job++) {
+                id<MTLCommandBuffer> root = [gpu_apple.queue commandBuffer];
+                if (root == nil) {
+                    return BM_ERR_METAL;
+                }
+                MPSCommandBuffer *buffer =
+                    [MPSCommandBuffer commandBufferWithCommandBuffer:root];
+                [state->graph_n encodeToCommandBuffer:buffer
+                                               feeds:state->feeds_n[job]
+                                    targetOperations:nil
+                                   resultsDictionary:state->results_n[job]
+                                 executionDescriptor:nil];
+                [root commit];
+                [buffers addObject:root];
+            }
+            id<MTLCommandBuffer> last = buffers.lastObject;
+            [last waitUntilCompleted];
+            uint64_t completed = bm_cpu_now_ns();
+            uint64_t gpu = 0;
+            for (id<MTLCommandBuffer> buffer in buffers) {
+                if (buffer.status == MTLCommandBufferStatusError) {
+                    return BM_ERR_GPU;
+                }
+                double start = buffer.GPUStartTime;
+                double end = buffer.GPUEndTime;
+                gpu += end > start ? (uint64_t)llround((end - start) * 1e9) : 0;
+            }
+            out->commit_ns = begin;
+            out->completed_ns = completed;
+            out->wall_ns = completed > begin ? completed - begin : 0;
+            out->gpu_ns = gpu;
+            out->gpu_start_ns = (uint64_t)llround(last.GPUStartTime * 1e9);
+            out->gpu_end_ns = (uint64_t)llround(last.GPUEndTime * 1e9);
+            return BM_OK;
+        }
+        id<MTLCommandBuffer> root = [gpu_apple.queue commandBuffer];
+        if (root == nil) {
+            return BM_ERR_METAL;
+        }
+        MPSCommandBuffer *buffer =
+            [MPSCommandBuffer commandBufferWithCommandBuffer:root];
+        [state->graph encodeToCommandBuffer:buffer
+                                      feeds:state->feeds
+                           targetOperations:nil
+                          resultsDictionary:state->results
+                        executionDescriptor:piece == BATCH_GRAPH0
+                                                ? state->execution0
+                                                : nil];
+        return submit_apple(root, state->completion[VS_BASE], out);
+    }
+}
+
+static bm_status batch_piece_call(batch_state *state, batch_piece piece,
+                                  int side, bm_gpu_timing *out)
+{
+    if (piece == BATCH_FUSED) {
+        return bm_chain_batch_run(state->batch, state->completion[side], out);
+    }
+    if (piece == BATCH_ENCODED) {
+        return bm_chain_run(state->encoded, BM_CHAIN_ENCODED,
+                            state->completion[side], out);
+    }
+    return batch_apple_call(state, piece, out);
+}
+
+static bm_status batch_sample(void *ctx, int side, uint32_t calls, uint64_t *ns)
+{
+    batch_state *state = ctx;
+    batch_piece piece = side == VS_BASE ? state->base : state->ours;
+    uint64_t total = 0;
+    for (uint32_t c = 0; c < calls; c++) {
+        bm_gpu_timing timing;
+        bm_status status = batch_piece_call(state, piece, side, &timing);
+        if (status != BM_OK) {
+            return status;
+        }
+        total += timing.wall_ns;
+    }
+    *ns = total;
+    return BM_OK;
+}
+
+static void batch_release(void *ctx)
+{
+    batch_state *state = ctx;
+    if (state == NULL) {
+        return;
+    }
+    bm_chain_batch_close(state->batch);
+    bm_chain_close(state->encoded);
+    bm_submit_close(state->submit);
+    gpu_apple.x = nil;
+    gpu_apple.y = nil;
+    gpu_apple.out = nil;
+    free(state);
+}
+
+// values entries of a route's output against the chain's exact answer: ours bit
+// for bit, Apple's inside the bound its extra rounding allows, as every chain
+// case is checked.
+static void batch_check(const batch_state *state, int side, const float *got,
+                        const float *want, int *pass, char *text, size_t size)
+{
+    uint64_t differ = 0;
+    double worst = 0.0;
+    double tolerance = 0.0;
+    for (size_t i = 0; i < state->values; i++) {
+        if (memcmp(&got[i], &want[i], sizeof want[i]) == 0) {
+            continue;
+        }
+        differ++;
+        double error = fabs((double)got[i] - (double)want[i]);
+        double allowed = 8.0 * (double)(state->ops + 1) * BM_APPLE_U_F32 *
+                         fabs((double)want[i]);
+        worst = error > worst ? error : worst;
+        tolerance = allowed > tolerance ? allowed : tolerance;
+    }
+    if (side == VS_OURS) {
+        *pass = differ == 0;
+        snprintf(text, size, "exact mismatches=%llu",
+                 (unsigned long long)differ);
+    } else if (differ == 0) {
+        *pass = 1;
+        snprintf(text, size, "exact (every element)");
+    } else {
+        *pass = worst <= tolerance;
+        snprintf(text, size, "bound worst=%.3g tol=%.3g differ=%llu", worst,
+                 tolerance, (unsigned long long)differ);
+    }
+}
+
+// The route's outputs joined in the order its jobs were fed, for the route that
+// writes a buffer a job.
+static float *batch_joined(const batch_state *state, char *message,
+                           size_t message_size)
+{
+    float *joined = malloc(state->values * sizeof(float));
+    if (joined == NULL) {
+        snprintf(message, message_size, "cannot hold the joined output");
+        return NULL;
+    }
+    for (unsigned job = 0; job < state->jobs; job++) {
+        memcpy(joined + (size_t)job * state->n,
+               ((id<MTLBuffer>)state->job_out[job]).contents,
+               state->n * sizeof(float));
+    }
+    return joined;
+}
+
+// The output a route leaves its answer in.
+static const float *batch_output(const batch_state *state, batch_piece piece)
+{
+    if (piece == BATCH_FUSED) {
+        return bm_chain_batch_output(state->batch);
+    }
+    if (piece == BATCH_ENCODED) {
+        return bm_chain_output(state->encoded, BM_CHAIN_ENCODED);
+    }
+    return (const float *)gpu_apple.out.contents;
+}
+
+// The median call time of a route waiting one way: a millisecond of warm calls,
+// then GPU_TRIAL_SAMPLES timed ones.
+static bm_status batch_time(batch_state *state, int side,
+                            bm_submit_completion completion, double *per_call_ns)
+{
+    state->completion[side] = completion;
+    uint64_t warmed = 0;
+    bm_status status = BM_OK;
+    while (status == BM_OK && warmed < GPU_TRIAL_WARM_NS) {
+        uint64_t ns = 0;
+        status = batch_sample(state, side, 1, &ns);
+        warmed += ns > 0 ? ns : 1;
+    }
+    uint64_t times[GPU_TRIAL_SAMPLES];
+    for (int i = 0; status == BM_OK && i < GPU_TRIAL_SAMPLES; i++) {
+        status = batch_sample(state, side, 1, &times[i]);
+    }
+    if (status != BM_OK) {
+        return status;
+    }
+    qsort(times, GPU_TRIAL_SAMPLES, sizeof times[0], compare_u64);
+    *per_call_ns = (double)times[GPU_TRIAL_SAMPLES / 2];
+    return BM_OK;
+}
+
+// Runs a route both ways of waiting and keeps the faster, so each side gets its
+// own best submission rather than one the harness imposes. Its two trials are
+// left in the case's trials column.
+static bm_status batch_choose_completion(batch_state *state, batch_piece piece,
+                                         int side, double *per_call_ns,
+                                         char *message, size_t message_size)
+{
+    static const bm_submit_completion ways[2] = {BM_SUBMIT_WAIT, BM_SUBMIT_SPIN};
+    double best = INFINITY;
+    bm_submit_completion fastest = BM_SUBMIT_WAIT;
+    bm_status status = BM_OK;
+    for (int i = 0; i < 2 && status == BM_OK; i++) {
+        double ns = INFINITY;
+        status = batch_time(state, side, ways[i], &ns);
+        if (status == BM_OK && ns < best) {
+            best = ns;
+            fastest = ways[i];
+        }
+    }
+    if (status != BM_OK) {
+        snprintf(message, message_size, "%s: %s", batch_piece_name(piece),
+                 bm_status_str(status));
+        return status;
+    }
+    state->completion[side] = fastest;
+    *per_call_ns = best;
+    // One entry a base route, at the time of the way of waiting it kept, which
+    // is the time the table then races. Ours is not a candidate and is not
+    // listed: a route the caller has to beat, sitting among the ones the base is
+    // chosen from, would make the fastest look like the wrong answer.
+    if (side == VS_BASE) {
+        size_t used = strlen(state->trials);
+        snprintf(state->trials + used, sizeof state->trials - used, "%s%s=%.4g",
+                 used > 0 ? " " : "", batch_piece_name(piece), best);
+    }
+    return BM_OK;
+}
+
+static bm_status batch_prepare(const vs_request *request, vs_pair *pair,
+                               char *message, size_t message_size)
+{
+    if (request->dim_count != 2) {
+        snprintf(message, message_size, "%s takes a size of jobsxn",
+                 request->name);
+        return BM_ERR_ARG;
+    }
+    const unsigned jobs = (unsigned)request->dims[0];
+    const size_t n = (size_t)request->dims[1];
+    if (jobs == 0 || jobs > (1u << 16) || n == 0 || n > (1u << 22)) {
+        snprintf(message, message_size, "%s: jobs or values out of range",
+                 request->name);
+        return BM_ERR_ARG;
+    }
+    bm_status status = open_apple(message, message_size);
+    if (status != BM_OK) {
+        return status;
+    }
+    batch_state *state = calloc(1, sizeof *state);
+    if (state == NULL) {
+        return BM_ERR_MEMORY;
+    }
+    state->jobs = jobs;
+    state->n = n;
+    state->ops = 16;
+    state->values = (size_t)jobs * n;
+    state->ours = BATCH_FUSED;
+    status = bm_submit_open(&state->submit, message, message_size);
+    if (status == BM_OK) {
+        status = bm_chain_batch_open(state->submit, jobs, n, 0, state->ops,
+                                     &state->batch, message, message_size);
+    }
+    if (status == BM_OK) {
+        status = bm_chain_open(state->submit, state->ops, state->values,
+                               &state->encoded, message, message_size);
+    }
+    // Apple's side gets its own copy of the same values and its own outputs,
+    // never the buffers ours reads.
+    if (status == BM_OK) {
+        id<MTLBuffer> x = nil;
+        id<MTLBuffer> y = nil;
+        id<MTLBuffer> out = nil;
+        status = new_apple_buffer(state->values * sizeof(float), &x);
+        if (status == BM_OK) {
+            status = new_apple_buffer(state->values * sizeof(float), &y);
+        }
+        if (status == BM_OK) {
+            status = new_apple_buffer(state->values * sizeof(float), &out);
+        }
+        if (status == BM_OK) {
+            gpu_apple.x = x;
+            gpu_apple.y = y;
+            gpu_apple.out = out;
+            memcpy(gpu_apple.x.contents, bm_chain_batch_x(state->batch),
+                   state->values * sizeof(float));
+            memcpy(gpu_apple.y.contents, bm_chain_batch_y(state->batch),
+                   state->values * sizeof(float));
+            memset(gpu_apple.out.contents, 0, state->values * sizeof(float));
+        }
+    }
+    MPSGraphTensor *xt = nil;
+    MPSGraphTensor *yt = nil;
+    MPSGraphTensor *ct = nil;
+    if (status == BM_OK) {
+        state->graph = batch_graph(jobs, n, &xt, &yt, &ct, state->ops);
+        if (state->graph == nil) {
+            snprintf(message, message_size, "MPSGraph refused the batch");
+            status = BM_ERR_METAL;
+        }
+    }
+    if (status == BM_OK) {
+        state->feeds = @{
+            xt : batch_tensor(gpu_apple.x, jobs, n),
+            yt : batch_tensor(gpu_apple.y, jobs, n),
+        };
+        state->results = @{ct : batch_tensor(gpu_apple.out, jobs, n)};
+        state->execution0 = [MPSGraphExecutionDescriptor new];
+        MPSGraphCompilationDescriptor *compilation =
+            [MPSGraphCompilationDescriptor new];
+        compilation.optimizationLevel = MPSGraphOptimizationLevel0;
+        state->execution0.compilationDescriptor = compilation;
+    }
+    // The route that runs the graph once a job, when its buffers fit.
+    if (status == BM_OK && state->values <= BATCH_EACH_VALUES) {
+        state->graph_n = batch_graph(1, n, &xt, &yt, &ct, state->ops);
+        NSMutableArray<id<MTLBuffer> > *out_buffers =
+            [NSMutableArray arrayWithCapacity:jobs];
+        NSMutableArray<NSDictionary *> *feeds =
+            [NSMutableArray arrayWithCapacity:jobs];
+        NSMutableArray<NSDictionary *> *results =
+            [NSMutableArray arrayWithCapacity:jobs];
+        for (unsigned job = 0; status == BM_OK && job < jobs; job++) {
+            id<MTLBuffer> x = [gpu_apple.device
+                newBufferWithLength:n * sizeof(float)
+                            options:MTLResourceStorageModeShared];
+            id<MTLBuffer> y = [gpu_apple.device
+                newBufferWithLength:n * sizeof(float)
+                            options:MTLResourceStorageModeShared];
+            id<MTLBuffer> out = [gpu_apple.device
+                newBufferWithLength:n * sizeof(float)
+                            options:MTLResourceStorageModeShared];
+            if (x == nil || y == nil || out == nil) {
+                status = BM_ERR_MEMORY;
+                break;
+            }
+            memcpy(x.contents,
+                   bm_chain_batch_x(state->batch) + (size_t)job * n,
+                   n * sizeof(float));
+            memcpy(y.contents,
+                   bm_chain_batch_y(state->batch) + (size_t)job * n,
+                   n * sizeof(float));
+            [feeds addObject:@{
+                xt : [[MPSGraphTensorData alloc]
+                    initWithMTLBuffer:x
+                                shape:@[ @1, @(n) ]
+                             dataType:MPSDataTypeFloat32],
+                yt : [[MPSGraphTensorData alloc]
+                    initWithMTLBuffer:y
+                                shape:@[ @1, @(n) ]
+                             dataType:MPSDataTypeFloat32],
+            }];
+            [results addObject:@{
+                ct : [[MPSGraphTensorData alloc]
+                    initWithMTLBuffer:out
+                                shape:@[ @1, @(n) ]
+                             dataType:MPSDataTypeFloat32],
+            }];
+            [out_buffers addObject:out];
+        }
+        if (status == BM_OK && state->graph_n != nil) {
+            state->feeds_n = feeds;
+            state->results_n = results;
+            state->job_out = out_buffers;
+            state->has_each = 1;
+        } else if (status == BM_OK) {
+            status = BM_ERR_METAL;
+        }
+    }
+
+    // The exact answer, from the same values in the same order.
+    float *want = NULL;
+    if (status == BM_OK) {
+        want = malloc(state->values * sizeof(float));
+        if (want == NULL) {
+            status = BM_ERR_MEMORY;
+        }
+    }
+    if (status == BM_OK) {
+        bm_chain_batch_reference(bm_chain_batch_x(state->batch),
+                                 bm_chain_batch_y(state->batch), jobs, n,
+                                 bm_chain_batch_stride(state->batch),
+                                 state->ops, BM_CHAIN_A, want);
+        state->base_candidates[state->base_count++] = BATCH_GRAPH;
+        state->base_candidates[state->base_count++] = BATCH_GRAPH0;
+        if (state->has_each) {
+            state->base_candidates[state->base_count++] = BATCH_GRAPH_N;
+        }
+        state->base_candidates[state->base_count++] = BATCH_ENCODED;
+        // Ours first, so its check stands whatever the base's routes do.
+        status = bm_chain_batch_run(state->batch, BM_SUBMIT_WAIT, &(bm_gpu_timing){0});
+        if (status == BM_OK) {
+            batch_check(state, VS_OURS, bm_chain_batch_output(state->batch),
+                        want, &pair->check_pass[VS_OURS],
+                        pair->check[VS_OURS], sizeof pair->check[VS_OURS]);
+        }
+    }
+    state->trials[0] = '\0';
+    int best = -1;
+    double best_ns = INFINITY;
+    char kept[sizeof pair->check[VS_BASE]];
+    for (int c = 0; status == BM_OK && c < state->base_count; c++) {
+        batch_piece piece = state->base_candidates[c];
+        bm_gpu_timing timing;
+        state->base = piece;
+        status = batch_piece_call(state, piece, VS_BASE, &timing);
+        if (status != BM_OK) {
+            snprintf(message, message_size, "%s: %s", batch_piece_name(piece),
+                     bm_status_str(status));
+            break;
+        }
+        int pass = 0;
+        char text[sizeof pair->check[0]];
+        const float *got = batch_output(state, piece);
+        float *joined = NULL;
+        if (piece == BATCH_GRAPH_N && state->has_each) {
+            joined = batch_joined(state, message, message_size);
+            if (joined == NULL) {
+                status = BM_ERR_MEMORY;
+                break;
+            }
+            got = joined;
+        }
+        batch_check(state, VS_BASE, got, want, &pass, text, sizeof text);
+        free(joined);
+        double ns = INFINITY;
+        if (pass) {
+            status = batch_choose_completion(state, piece, VS_BASE, &ns, message,
+                                             message_size);
+            if (status != BM_OK) {
+                break;
+            }
+        }
+        if (best < 0 || ns < best_ns) {
+            best = c;
+            best_ns = ns;
+            pair->check_pass[VS_BASE] = pass;
+            memcpy(kept, text, sizeof kept);
+        }
+    }
+    free(want);
+    if (status == BM_OK) {
+        memcpy(pair->check[VS_BASE], kept, sizeof pair->check[VS_BASE]);
+        state->base = state->base_candidates[best >= 0 ? best : 0];
+        snprintf(pair->base_call, sizeof pair->base_call, "%s",
+                 batch_piece_name(state->base));
+        double ours_ns = INFINITY;
+        status = batch_choose_completion(state, state->ours, VS_OURS, &ours_ns,
+                                         message, message_size);
+    }
+    if (status != BM_OK) {
+        batch_release(state);
+        if (message[0] == '\0') {
+            snprintf(message, message_size, "%s: %s", request->name,
+                     bm_status_str(status));
+        }
+        return status;
+    }
+    snprintf(pair->trials, sizeof pair->trials, "%s", state->trials);
+    pair->state = state;
+    pair->sample = batch_sample;
+    pair->release = batch_release;
+    pair->calls = 1;
+    pair->bytes = bm_chain_batch_bytes(state->batch);
+    pair->flops = (double)state->ops * 3.0 * (double)state->values;
+    return BM_OK;
+}
+
 // The GPU cases live in one file, so a case in cmd_vs.c picks its way in here:
 // the split product has a prepare of its own, and the chain, its two shapes and
 // the tiny launch share one.
@@ -1255,6 +1857,10 @@ bm_status vs_gpu_prepare(const vs_request *request, vs_pair *pair,
     if (request != NULL && request->name != NULL &&
         strcmp(request->name, "gemm.hetero.f32") == 0) {
         return hetero_prepare(request, pair, message, message_size);
+    }
+    if (request != NULL && request->name != NULL &&
+        strcmp(request->name, "gpu.chain.batch") == 0) {
+        return batch_prepare(request, pair, message, message_size);
     }
     return chain_prepare(request, pair, message, message_size);
 }
