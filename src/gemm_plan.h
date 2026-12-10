@@ -29,6 +29,25 @@ extern "C" {
 // kernel reads them once per block of C.
 #define BM_GEMM_SMALL_SIDE 128u
 
+// The arithmetic, in flops, below which a product is spent in its dispatch and
+// the prologue of each block rather than in the multiply: 40 million is 5
+// microseconds at the measured float16 peak and 6 in float32, several times
+// what one dispatch costs, so such a product takes the finest block of C its
+// grid can use.
+#define BM_GEMM_TINY_FLOPS 40000000ull
+
+// The arithmetic, in flops, above which a float32 product already taking a 32
+// by 32 block keeps it: the finer block halves the block and so doubles the A
+// and B it reads, and in float32 those slices are twice the bytes, which at
+// 256 cubed costs more than the prologue the finer block saves (3 percent).
+#define BM_GEMM_F32_FINE_FLOPS 8000000ull
+
+// Blocks of C a product that fine wants before a larger block pays: five to
+// each of the GPU's 20 cores, so the second wave still has work. It is also
+// what a product's own block must fall short of for the finer one to be taken:
+// a block whose grid already reaches this leaves the fine one nothing to win.
+#define BM_GEMM_TINY_BLOCKS 100u
+
 // How one threadgroup of the GEMM kernel covers C = A B, all row-major.
 // The threadgroup computes a bm by bn block of C, stepping through k bk at a
 // time: it stages a bm by bk block of A and a bk by bn block of B in

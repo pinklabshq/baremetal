@@ -46,8 +46,33 @@ bm_status bm_gemm_tile_check(const bm_gemm_tile *tile, uint32_t element_bytes)
     return BM_OK;
 }
 
-bm_gemm_tile bm_gemm_choose(uint64_t m, uint64_t n, uint64_t k,
-                            uint32_t element_bytes)
+static uint32_t blocks(uint64_t size, uint32_t block)
+{
+    return (uint32_t)((size + block - 1) / block);
+}
+
+// The blocks of C a product at most BM_GEMM_TINY_FLOPS takes: the largest of 8,
+// 16 and 32 that still fills the grid, each simdgroup owning 8 by 8 sums one
+// wide at 8, four at 16 and 16 by 16 of C at 32. Fine blocks cost A and B a
+// read per block of C, which a product this small has room for and whose
+// dispatch and block prologue it cannot pay: 95x95x31 in float16 reads 2.4
+// times faster on 8 by 8 blocks than on 64 by 64, and 513x513x17 in float32
+// 1.2 times on 32 by 32.
+static bm_gemm_tile tiny_tile(uint64_t m, uint64_t n)
+{
+    uint32_t block = 8;
+    for (uint32_t b = 16; b <= 32; b *= 2) {
+        if ((uint64_t)blocks(m, b) * blocks(n, b) >= BM_GEMM_TINY_BLOCKS) {
+            block = b;
+        }
+    }
+    uint32_t sg = block == 32 ? 2 : 1;
+    return (bm_gemm_tile){block, block, 16, sg, sg, 4, 1, 2};
+}
+
+// The block a product takes when its arithmetic is worth more than a dispatch.
+static bm_gemm_tile coarse_tile(uint64_t m, uint64_t n, uint64_t k,
+                                uint32_t element_bytes)
 {
     if (m <= 8) {
         return (bm_gemm_tile){8, 32, 32, 1, 4, 4, 1, 2};
@@ -77,9 +102,32 @@ bm_gemm_tile bm_gemm_choose(uint64_t m, uint64_t n, uint64_t k,
     return (bm_gemm_tile){64, 64, 16, 2, 2, 4, 1, 2};
 }
 
-static uint32_t blocks(uint64_t size, uint32_t block)
+bm_gemm_tile bm_gemm_choose(uint64_t m, uint64_t n, uint64_t k,
+                            uint32_t element_bytes)
 {
-    return (uint32_t)((size + block - 1) / block);
+    bm_gemm_tile tile = coarse_tile(m, n, k, element_bytes);
+    // A block that already steps deeper than 16 through a long k keeps it:
+    // 200x200x400 in float16 read 15.7 us on its 32-deep 32 by 32 block and
+    // 19.0 on 16 by 16 blocks stepping 16.
+    if (2 * m * n * k > BM_GEMM_TINY_FLOPS || tile.bk > 16) {
+        return tile;
+    }
+    if ((uint64_t)blocks(m, tile.bm) * blocks(n, tile.bn) >=
+        BM_GEMM_TINY_BLOCKS) {
+        return tile;
+    }
+    if (element_bytes == 4 && tile.bm == 32 &&
+        2 * m * n * k > BM_GEMM_F32_FINE_FLOPS) {
+        return tile;
+    }
+    // A 32 by 32 block gives way to 8 by 8 but not to 16 by 16: 300x200x9 in
+    // float32 read 5.4 us on 32 by 32 and 6.0 on 16 by 16, and 160x160x48 in
+    // float16 5.2 against 5.7.
+    const bm_gemm_tile fine = tiny_tile(m, n);
+    if (tile.bm == 32 && fine.bm == 16) {
+        return tile;
+    }
+    return fine;
 }
 
 int bm_gemm_small_applies(uint64_t m, uint64_t n, uint64_t k,

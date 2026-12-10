@@ -294,7 +294,7 @@ static void test_choose(void)
     // reaches the GPU's cores; a larger one takes 64 by 64, whose blocks read A
     // and B half as often per element of C.
     for (uint32_t bytes = 2; bytes <= 4; bytes += 2) {
-        bm_gemm_tile small = bm_gemm_choose(256, 256, 256, bytes);
+        bm_gemm_tile small = bm_gemm_choose(512, 512, 256, bytes);
         CHECK(small.bm == 32 && small.bn == 32 && small.bk == 16);
         // A float16 block with a long k steps twice as deep.
         CHECK(bm_gemm_choose(512, 512, 512, bytes).bk == (bytes == 2 ? 32 : 16));
@@ -338,11 +338,68 @@ static void test_small(void)
           plan.passes[0].tiles_m * plan.passes[0].tiles_n);
 }
 
+// A product whose arithmetic is worth less than a few dispatches takes the
+// finest block of C its grid can fill: the largest of 8, 16 and 32 with at
+// least BM_GEMM_TINY_BLOCKS blocks, one simdgroup per 8 wide block and 8 by 8
+// sums four at a time in the others, all stepping 16 deep.
+static void test_tiny(void)
+{
+    bm_gemm_tile tile = bm_gemm_choose(95, 95, 31, 2);
+    CHECK(tile.bm == 8 && tile.bn == 8 && tile.bk == 16);
+    CHECK(tile.sg_m == 1 && tile.sg_n == 1);
+    tile = bm_gemm_choose(33, 65, 17, 4);
+    CHECK(tile.bm == 8 && tile.bn == 8 && tile.stages == 2);
+    // 950 blocks of 8 against 247 of 16: the coarser one still fills the grid.
+    tile = bm_gemm_choose(300, 200, 9, 2);
+    CHECK(tile.bm == 16 && tile.bn == 16 && tile.sg_m == 1);
+    // A 32 by 32 block does not give way to 16 by 16.
+    tile = bm_gemm_choose(300, 200, 9, 4);
+    CHECK(tile.bm == 32 && tile.bn == 32);
+    tile = bm_gemm_choose(160, 160, 48, 2);
+    CHECK(tile.bm == 32 && tile.bn == 32);
+    // A float16 block that steps 32 deep through a long k keeps it.
+    tile = bm_gemm_choose(200, 200, 400, 2);
+    CHECK(tile.bm == 32 && tile.bk == 32);
+    // 289 blocks of 32 against 81 of 64.
+    tile = bm_gemm_choose(513, 513, 17, 4);
+    CHECK(tile.bm == 32 && tile.bn == 32 && tile.sg_m == 2);
+    CHECK(bm_gemm_tile_threads(&tile) == 128);
+    // Past BM_GEMM_TINY_FLOPS the deeper block's reuse wins again: 512 cubed is
+    // 268 million flops.
+    CHECK(bm_gemm_choose(512, 512, 512, 4).bm == 32);
+    CHECK(bm_gemm_choose(600, 600, 600, 4).bm == 64);
+    // A product whose block already fills the grid keeps it: 640 by 640 gives
+    // 100 blocks of 64 in float16 with a k of 20.
+    tile = bm_gemm_choose(640, 640, 20, 2);
+    CHECK(tile.bm == 64 && tile.bn == 64 && tile.bk == 8);
+    // Float32 above 8 million flops keeps the 32 by 32 block it already has:
+    // 256 cubed, where the finer block's extra traffic read 3 percent slower.
+    tile = bm_gemm_choose(256, 256, 256, 4);
+    CHECK(tile.bm == 32 && tile.bk == 16);
+    CHECK(bm_gemm_choose(256, 256, 256, 2).bm == 32);
+    for (uint32_t bytes = 2; bytes <= 4; bytes += 2) {
+        const uint64_t tiny[][3] = {
+            {95, 95, 31}, {33, 65, 17}, {300, 200, 9}, {513, 513, 17},
+            {64, 64, 64}, {128, 128, 128}, {256, 256, 256}, {600, 600, 17},
+        };
+        for (size_t s = 0; s < sizeof tiny / sizeof tiny[0]; s++) {
+            bm_gemm_tile t = bm_gemm_choose(tiny[s][0], tiny[s][1], tiny[s][2],
+                                            bytes);
+            CHECK(bm_gemm_tile_check(&t, bytes) == BM_OK);
+            bm_gemm_plan plan;
+            CHECK(bm_gemm_plan_make(tiny[s][0], tiny[s][1], tiny[s][2], &t,
+                                    bytes, &plan) == BM_OK);
+            check_cover(&plan);
+        }
+    }
+}
+
 static int run_unit(void)
 {
     test_tile_check();
     test_plan_limits();
     test_small();
+    test_tiny();
     test_cover();
     test_choose();
     if (failures == 0) {

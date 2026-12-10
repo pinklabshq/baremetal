@@ -196,9 +196,46 @@ microseconds with the array kernel, ours against MPS in the same loop:
 | 4096x4096x17 | f16 | 64x64x16, 2x2 | 332 | 192 |
 
 `bm_gemm_choose` takes, in order: m at most 8, 8x32x32 with 1x4; n at most 8,
-16x8x64 2x1 in float32 and 8x8x64 1x1 in float16; float16 with k at most 32,
-64x64x8 2x2; m and n at most 512, 32x32x32 2x2 in float16 with k past 256 and
-32x32x16 2x2 otherwise; otherwise 64x64x16 with 2x2. All use pad 4, swizzle 1 and two stages.
+16x8x64 2x1 in float32 and 8x8x64 1x1 in float16; at most 40 million flops,
+the finest block below; float16 with k at most 32, 64x64x8 2x2; m and n at
+most 512, 32x32x32 2x2 in float16 with k past 256 and 32x32x16 2x2 otherwise;
+otherwise 64x64x16 with 2x2. All use pad 4, swizzle 1 and two stages.
+
+**The finest block for a product worth less than a dispatch's overhead.** Below
+`BM_GEMM_TINY_FLOPS` (40 million flops, 5 microseconds at the float16 peak and
+6 at the float32 one) a product spends its time in the prologue of each block
+and in the grid, not in the multiply, so it takes the largest of 8, 16 and 32
+that still gives `BM_GEMM_TINY_BLOCKS` (100, five to a core) blocks of C: one
+8 by 8 sum per simdgroup at 8, four at 16, and a 16 by 16 part of C per
+simdgroup at 32, all stepping 16 deep. Only where the block the product would
+otherwise take falls short of those 100: 640x640x20 in float16 already gives
+100 blocks of 64 and keeps them, because the fine block read 6.5 percent
+slower. Two blocks never give way: a float16 32 by 32 block stepping 32 deep
+through a k past 256 (200x200x400 read 15.7 µs on it and 19.0 on 16 by 16
+blocks), and a 32 by 32 block to a 16 by 16 one in either precision (300x200x9
+float32 5.4 against 6.0, 160x160x48 float16 5.2 against 5.7); 8 by 8 still
+wins against it. GPU microseconds per block size, one
+round-robin run of every variant in one process, 21 to 40 samples a variant, on
+an otherwise idle GPU, so the absolute times sit well above what `bm apple`
+reads at the top P-state and only the column-to-column comparison holds:
+
+| shape | 64x64 | 32x32 | 16x16 | 8x8 |
+|---|---|---|---|---|
+| 95x95x31 f16 | 34.8 | 21.8 (8 deep) | 21.3 (16 deep) | **15.2 to 17.6** |
+| 33x65x17 f32 | — | 18.7 | 13.9 | **13.8** |
+| 300x200x9 f16 | 9.8 | 6.3 | **6.1** | 7.4 |
+| 513x513x17 f32 | 52.8 | **43.3** | 52.9 | — |
+
+In `bm apple`'s terms, alternating our binary with one built from the tree
+before the change, two alternations, 25 samples a case, every sample at the
+top GPU P-state: 95x95x31 float16 4.58 µs against 8.62 and 300x200x9 float16
+5.71 against 8.12, the first within 8 percent of MPS's 4.25 and the second
+level with its 5.42, and
+513x513x17 float32 10.92 against 13.75. 33x65x17 float32 reads 4.54 against
+5.12. What is left against MPS is 0.96 of it at 95x95x31, 0.88 at 33x65x17 and
+0.82 at 513x513x17: at these sizes both libraries are inside a couple of
+microseconds of the GPU's floor for one command buffer, which is where the
+rest of the gap is.
 
 **The float16 k step of 32.** The 32 by 32 block a product of at most 512 cubed
 takes ran 16 k steps at 512 cubed, each staging its slice of A and B and
