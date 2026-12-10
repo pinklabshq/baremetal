@@ -83,4 +83,61 @@ const float *bm_chain_output(const bm_chain *chain, bm_chain_mode mode);
 unsigned bm_chain_ops(const bm_chain *chain);
 double bm_chain_bytes(const bm_chain *chain, bm_chain_mode mode);
 
+// A batch: jobs independent chains of n values each through the same ops, run in
+// one dispatch and so in one round trip. A caller with many small problems pays
+// one launch instead of one each, which is the whole of what it buys: the
+// kernels are the same arithmetic as a chain's, so its answers are the same bits.
+//
+// Every job's values sit stride values after the last job's in one packed
+// buffer, x and y alike, and the output is packed the same way, so jobs[j] is at
+// values + (size_t)j * stride. A stride of n packs them with no padding; a
+// larger one lets a caller keep a job on a page or an aligned slab.
+typedef struct bm_chain_batch bm_chain_batch;
+
+// Prepares jobs chains of ops ops over n values each, packed stride values
+// apart, with stride 0 for no padding. x is filled with bm_apple_fill values and
+// y likewise, every buffer shared. ops must be 1 to 64, jobs at least 1, n at
+// least 1, stride 0 or at least n, and jobs times stride must fit in size_t.
+// Returns BM_OK, BM_ERR_ARG for an argument out of range, BM_ERR_METAL with the
+// reason in message when Metal refuses the pipeline, or BM_ERR_MEMORY.
+bm_status bm_chain_batch_open(bm_submit *submit, unsigned jobs, size_t n,
+                              size_t stride, unsigned ops,
+                              bm_chain_batch **out, char *message,
+                              size_t message_size);
+
+// Releases batch and everything it holds. Accepts null.
+void bm_chain_batch_close(bm_chain_batch *batch);
+
+// Runs the batch through submit, waiting as completion says, and fills out with
+// its four times. Returns what bm_submit_run returns, or BM_ERR_ARG for a null
+// batch.
+bm_status bm_chain_batch_run(bm_chain_batch *batch,
+                             bm_submit_completion completion,
+                             bm_gpu_timing *out);
+
+// Fills the output with NaN, so a call that runs nothing cannot pass a check on
+// the previous call's answer.
+void bm_chain_batch_invalidate(bm_chain_batch *batch);
+
+// The packed inputs and the output, jobs times stride values each: a caller
+// reads job j of the output from values + j * stride.
+const float *bm_chain_batch_x(const bm_chain_batch *batch);
+const float *bm_chain_batch_y(const bm_chain_batch *batch);
+const float *bm_chain_batch_output(const bm_chain_batch *batch);
+
+unsigned bm_chain_batch_ops(const bm_chain_batch *batch);
+unsigned bm_chain_batch_jobs(const bm_chain_batch *batch);
+size_t bm_chain_batch_n(const bm_chain_batch *batch);
+size_t bm_chain_batch_stride(const bm_chain_batch *batch);
+
+// The bytes one call must move at least: every job's x and y read once and its
+// output written once, without the padding.
+double bm_chain_batch_bytes(const bm_chain_batch *batch);
+
+// The exact answer for a packed batch, the same chain's arithmetic run job by
+// job on the CPU. jobs times stride values of x, y and out.
+void bm_chain_batch_reference(const float *x, const float *y, size_t jobs,
+                              size_t n, size_t stride, unsigned ops, float a,
+                              float *out);
+
 #endif

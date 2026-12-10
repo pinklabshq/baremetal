@@ -141,6 +141,105 @@ static int check_chain(unsigned ops, size_t n)
     return ok;
 }
 
+// Every way of running a batch must produce the reference answer bit for bit,
+// with both ways of waiting: jobs chains of n values, packed stride apart, run
+// in one dispatch. The reference runs the same chain job by job on the CPU.
+static int check_batch(unsigned jobs, size_t n, size_t stride, unsigned ops)
+{
+    char message[256] = "";
+    bm_submit *submit = NULL;
+    bm_status status = bm_submit_open(&submit, message, sizeof message);
+    if (status != BM_OK) {
+        fprintf(stderr, "batch %ux%zu: submit path: %s\n", jobs, n, message);
+        return 0;
+    }
+    bm_chain_batch *batch = NULL;
+    status = bm_chain_batch_open(submit, jobs, n, stride, ops, &batch, message,
+                                 sizeof message);
+    if (status != BM_OK) {
+        fprintf(stderr, "batch %ux%zu ops %u: %s\n", jobs, n, ops, message);
+        bm_submit_close(submit);
+        return 0;
+    }
+    size_t values = (size_t)jobs * bm_chain_batch_stride(batch);
+    float *want = malloc(values * sizeof(float));
+    if (want == NULL) {
+        bm_chain_batch_close(batch);
+        bm_submit_close(submit);
+        return 0;
+    }
+    bm_chain_batch_reference(bm_chain_batch_x(batch), bm_chain_batch_y(batch),
+                             jobs, n, bm_chain_batch_stride(batch), ops,
+                             BM_CHAIN_A, want);
+
+    int ok = 1;
+    for (int how = 0; ok && how < BM_SUBMIT_COMPLETION_COUNT; how++) {
+        bm_chain_batch_invalidate(batch);
+        bm_gpu_timing timing;
+        status = bm_chain_batch_run(batch, (bm_submit_completion)how, &timing);
+        if (status != BM_OK) {
+            fprintf(stderr, "batch %ux%zu %s: %s\n", jobs, n,
+                    bm_submit_completion_name((bm_submit_completion)how),
+                    bm_status_str(status));
+            ok = 0;
+            break;
+        }
+        if (!check_times("batch", &timing)) {
+            ok = 0;
+            break;
+        }
+        const float *got = bm_chain_batch_output(batch);
+        uint64_t differ = 0;
+        // Only a job's own values: the padding between jobs is never written,
+        // so it must still hold the NaN the invalidate put there.
+        for (size_t job = 0; job < jobs; job++) {
+            size_t at = job * bm_chain_batch_stride(batch);
+            for (size_t i = 0; i < n; i++) {
+                differ += memcmp(&got[at + i], &want[at + i], sizeof want[0]) !=
+                          0;
+            }
+            for (size_t i = n; i < bm_chain_batch_stride(batch); i++) {
+                differ += !isnan(got[at + i]);
+            }
+        }
+        if (differ != 0) {
+            fprintf(stderr, "batch %ux%zu %s: %llu of %zu differ\n", jobs, n,
+                    bm_submit_completion_name((bm_submit_completion)how),
+                    (unsigned long long)differ, values);
+            ok = 0;
+        }
+    }
+    free(want);
+    bm_chain_batch_close(batch);
+    bm_submit_close(submit);
+    return ok;
+}
+
+static int check_batch_arguments(void)
+{
+    bm_submit *submit = NULL;
+    char message[128] = "";
+    bm_chain_batch *batch = NULL;
+    if (bm_submit_open(&submit, message, sizeof message) != BM_OK) {
+        return 1; // No device here: the GPU checks are the ones that matter.
+    }
+    int ok = bm_chain_batch_open(submit, 0, 16, 0, 16, &batch, message,
+                                 sizeof message) == BM_ERR_ARG;
+    ok = ok && bm_chain_batch_open(submit, 4, 0, 0, 16, &batch, message,
+                                   sizeof message) == BM_ERR_ARG;
+    ok = ok && bm_chain_batch_open(submit, 4, 16, 15, 16, &batch, message,
+                                   sizeof message) == BM_ERR_ARG;
+    ok = ok && bm_chain_batch_open(submit, 4, 16, 0, 0, &batch, message,
+                                   sizeof message) == BM_ERR_ARG;
+    ok = ok && bm_chain_batch_run(NULL, BM_SUBMIT_WAIT,
+                                 &(bm_gpu_timing){0}) == BM_ERR_ARG;
+    if (!ok) {
+        fprintf(stderr, "batch: an out-of-range argument was accepted\n");
+    }
+    bm_submit_close(submit);
+    return ok;
+}
+
 static int check_arguments(void)
 {
     bm_submit *submit = NULL;
@@ -168,6 +267,13 @@ int main(int argc, char **argv)
         int ok = check_chain(1, 1024) && check_chain(5, 1024) &&
                  check_chain(16, 1024) && check_chain(16, 65536) &&
                  check_chain(64, 1024) && check_arguments();
+        // Both kernels the batch has: four values a thread when a job starts on
+        // a multiple of four, one value a thread otherwise, and each of them
+        // with a job whose values do not fill a whole group of four.
+        ok = ok && check_batch(2, 1, 0, 1) && check_batch(64, 4096, 0, 16) &&
+             check_batch(17, 4093, 0, 16) && check_batch(8, 1000, 1024, 16) &&
+             check_batch(5, 999, 1001, 5) && check_batch(1024, 4, 0, 64) &&
+             check_batch_arguments();
         return ok ? 0 : 1;
     }
     return check_reference() ? 0 : 1;

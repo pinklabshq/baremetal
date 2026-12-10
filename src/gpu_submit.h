@@ -21,8 +21,11 @@ typedef enum bm_submit_completion {
 
 #define BM_SUBMIT_COMPLETION_COUNT 2
 
-// The pipelines one submit path keeps, and the named buffers it hands out.
-#define BM_SUBMIT_PIPELINE_CACHE 8
+// The pipelines one submit path keeps, and the named buffers it hands out. One
+// entry is one function of one source, and a kernel written for a chain's op
+// count is a source of its own, so a caller that holds chains of several counts
+// beside their batches needs a few entries each.
+#define BM_SUBMIT_PIPELINE_CACHE 32
 #define BM_SUBMIT_BUFFER_CACHE 8
 
 // A device, one command queue, one shared event, the pipelines compiled so far
@@ -65,6 +68,15 @@ id<MTLComputePipelineState> bm_submit_pipeline(bm_submit *submit,
 // the allocation or the cache is full.
 id<MTLBuffer> bm_submit_buffer(bm_submit *submit, const char *key,
                                size_t bytes);
+
+// Whether a call makes its command buffer with the queue's
+// commandBufferWithUnretainedReferences, which does not retain every resource
+// the buffer names. A caller that promises nothing it encoded can be released
+// before the buffer finishes saves a retain and a release an object; one that
+// cannot must leave this off, which is what it starts as, because a library
+// cannot make that promise for its caller.
+void bm_submit_set_unretained(bm_submit *submit, int unretained);
+int bm_submit_unretained(const bm_submit *submit);
 
 // What one call encodes into its command buffer. It must end its encoders but
 // never commit or wait.
