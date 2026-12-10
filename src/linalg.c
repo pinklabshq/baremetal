@@ -149,6 +149,20 @@ static void saxpy_kernel(float a, const float *x, float *y, size_t n)
 
 static float sdot_kernel(const float *x, const float *y, size_t n)
 {
+    // A call shorter than one step never reaches the accumulators above index
+    // zero, so it takes the one it uses and clears no others.
+    if (n < 32) {
+        float32x4_t acc0 = vdupq_n_f32(0.0f);
+        size_t i = 0;
+        for (; i + 4 <= n; i += 4) {
+            acc0 = vfmaq_f32(acc0, vld1q_f32(x + i), vld1q_f32(y + i));
+        }
+        float sum = vaddvq_f32(acc0);
+        for (; i < n; i++) {
+            sum = fmaf(x[i], y[i], sum);
+        }
+        return sum;
+    }
     float32x4_t acc[8];
     for (int j = 0; j < 8; j++) {
         acc[j] = vdupq_n_f32(0.0f);
