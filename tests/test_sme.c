@@ -263,6 +263,9 @@ static void test_gemm(void)
     static const size_t merged[][4] = {
         {1000, 1000, 1000, 0}, {1100, 900, 700, 0}, {1100, 900, 700, 3},
         {1100, 900, 700, 7},   {1100, 900, 700, 10}, {900, 1100, 700, 0},
+        // Columns cut into strips of unequal width, and a k that goes in more
+        // than one pass, with the last block of rows and columns past the end.
+        {700, 700, 900, 0},    {512, 1024, 700, 2},  {96, 1600, 1200, 3},
     };
     failed = 0;
     for (size_t s = 0; s < sizeof merged / sizeof merged[0]; s++) {

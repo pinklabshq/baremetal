@@ -20,11 +20,21 @@
 #define TILE 16u
 #define WIDE_COLS 64u
 #define SQUARE 32u
-// The k steps one pass accumulates before C goes back to memory: a block of
-// A is 32 x KC floats (32 KiB), and a packed panel of B KC x NC floats
-// (2 MiB) stays in the cluster's L2 while every block of rows passes over it.
+// The k steps one pass accumulates before C goes back to memory outside the
+// merged square path: a block of A is 32 x KC floats (32 KiB), and a packed
+// panel of B KC x NC floats (2 MiB).
 #define KC 256u
 #define NC 2048u
+// The deepest pass the square arrangement packs for a wide B. A block of A is
+// 32 x KCMAX floats (128 KiB) and a block of C is loaded and stored once per
+// pass, so the deeper the pass the less C moves: at 1024^3 four passes of 256
+// took 886 us and one of 1024 702 us.
+#define KCMAX 1024u
+// The packed panel of B a pass keeps, in floats. Every k step of C is loaded
+// and stored once per pass, so the panel wants to be as deep in k as it can
+// be; every column strip costs a fresh pack of A, so it wants to be as wide as
+// it can be. One budget for the product of the two splits it between them.
+#define PANEL_FLOATS (524288u)
 // The largest B, in bytes, for which a square product gives each part an even
 // cut of the blocks and packs its panels of B once. Past it the panels come
 // from DRAM on every pass, and the parts claim chunks as before.
@@ -71,6 +81,9 @@ typedef struct gemm_job {
     // The blocks of the split dimension the call covers.
     size_t blocks;
     _Atomic uint32_t claimed[BM_SME_MAX_THREADS];
+    // The k steps one pass packs and the columns of one panel of B, split out
+    // of PANEL_FLOATS.
+    size_t kc, nc;
     // One packing buffer per part, pack_floats apart: a block of A, then in
     // the square arrangement a panel of B.
     float *packs;
@@ -385,13 +398,6 @@ static int narrow_wide(size_t m, size_t n, size_t k)
     return m > TILE && k > 32 && n <= NARROW_COLS && flops >= 5.0e8;
 }
 
-// The k steps one pass packs: wider for a narrow B, where the transposing copy
-// is the whole cost and reads one page of each row instead of a quarter.
-static size_t pack_kc(const gemm_job *job)
-{
-    return narrow_wide(job->m, job->n, job->k) ? NARROW_KC : KC;
-}
-
 // C rows [r0, r1) and columns [c0, c1) of the product.
 static void gemm_rect(const gemm_job *job, float *ap, size_t r0, size_t r1,
                       size_t c0, size_t c1)
@@ -406,7 +412,6 @@ static void gemm_rect(const gemm_job *job, float *ap, size_t r0, size_t r1,
         }
         return;
     }
-    const size_t kcmax = pack_kc(job);
     const int ahead = narrow_wide(job->m, n, k);
     if (k <= TILE && r1 - r0 > TILE) {
         narrow_k_rows(job->a + r0 * k, k, job->b + c0, n,
@@ -427,9 +432,11 @@ static void gemm_rect(const gemm_job *job, float *ap, size_t r0, size_t r1,
         }
         return;
     }
-    float *bp = ap + (k < kcmax ? k : kcmax) * SQUARE;
-    for (size_t jc = c0; jc < c1; jc += NC) {
-        const size_t nc = c1 - jc < NC ? c1 - jc : NC;
+    const size_t kcmax = job->kc;
+    const size_t ncmax = job->nc;
+    float *bp = ap + kcmax * SQUARE;
+    for (size_t jc = c0; jc < c1; jc += ncmax) {
+        const size_t nc = c1 - jc < ncmax ? c1 - jc : ncmax;
         for (size_t p0 = 0; p0 < k; p0 += kcmax) {
             const size_t kc = k - p0 < kcmax ? k - p0 : kcmax;
             pack_b(job->b + p0 * n + jc, n, kc, nc, bp);
@@ -598,7 +605,6 @@ bm_status bm_sme_sgemm(size_t m, size_t n, size_t k, const float *a,
     for (uint32_t i = 0; i < BM_SME_MAX_THREADS; i++) {
         atomic_init(&job.claimed[i], 0);
     }
-    const size_t kc = k < pack_kc(&job) ? k : pack_kc(&job);
     // Only the square arrangement, where the panels of B are the cost: a
     // shape bound by memory or by transposing A keeps claiming chunks, and
     // 2048x2048x16 ran 136 us merged against 72 chunked. Packing a panel of B
@@ -610,15 +616,51 @@ bm_status bm_sme_sgemm(size_t m, size_t n, size_t k, const float *a,
     job.merge = m > TILE && k > 32 && !narrow_wide(m, n, k) &&
                 (double)n * (double)k * (double)sizeof(float) <=
                     (double)BM_SME_BIG_B;
+    // A deeper pass cuts how often a block of C is loaded and stored -- four
+    // passes of 256 move C seven times, one pass of 1024 once -- but it can
+    // only pay while the panel of B it packs is read back from a cluster's L2.
+    // Past BM_SME_BIG_B the panels come from DRAM and a deeper pass makes each
+    // of them bigger without making it any more reused: 4096^3 ran 54.5 ms in
+    // passes of 256 and 59.9 in passes of 1024, and 2048^3, whose panels stay
+    // in cache, 6.9 ms in passes of 256 and 6.2 in passes of 1024.
+    const size_t kcmax = narrow_wide(m, n, k) ? NARROW_KC
+                         : job.merge          ? KCMAX
+                                              : KC;
+    job.kc = kcmax < k ? kcmax : k;
+    job.nc = n < NC ? n : NC;
+    if (job.merge) {
+        // As few column strips as the budget allows, cut evenly, so that no
+        // strip is narrow enough to pay a pack of A for a few columns: at a
+        // pass of 700, 1100x900x700 takes strips of 480 and 420 columns rather
+        // than 736 and 164.
+        size_t strips = (size_t)(((double)n * (double)job.kc +
+                                  (double)PANEL_FLOATS - 1.0) /
+                                 (double)PANEL_FLOATS);
+        if (strips < 1) {
+            strips = 1;
+        }
+        job.nc = (n + strips - 1) / strips;
+        if (job.nc < n) {
+            job.nc = (job.nc + SQUARE - 1) / SQUARE * SQUARE;
+            if (job.nc > n) {
+                job.nc = n;
+            }
+        }
+        if (job.nc < SQUARE) {
+            job.nc = n < SQUARE ? n : SQUARE;
+        }
+    }
     job.chunk_blocks =
         job.merge ? (blocks + job.parts - 1) / job.parts
                   : (blocks + chunks - 1) / chunks;
-    job.pack_floats = kc * SQUARE;
+    job.pack_floats = job.kc * SQUARE;
     if (m > TILE) {
+        // A panel of B pads its last block of columns to SQUARE, so the buffer
+        // holds a whole number of them.
         const size_t cols = job.split_rows ? n : job.chunk_blocks * align;
-        const size_t panel =
-            cols < NC ? (cols + SQUARE - 1) / SQUARE * SQUARE : NC;
-        job.pack_floats += kc * panel;
+        const size_t widest = cols < job.nc ? cols : job.nc;
+        const size_t panel = (widest + SQUARE - 1) / SQUARE * SQUARE;
+        job.pack_floats += job.kc * panel;
     }
     job.packs = malloc((job.pack_floats * job.parts + 1) * sizeof(float));
     if (job.packs == NULL) {

@@ -159,14 +159,25 @@ arrangements cover the shapes:
 
 A is packed so that one k step of a block's rows is contiguous, by loading
 16 x 16 blocks into a ZA tile by rows and storing them by columns. In the
-square arrangement a panel of B (256 k steps by up to 2048 columns) is packed
-the same way, since every block of rows passes over it. k goes in passes of
-256; a pass after the first loads C back into ZA first, and the last pass of a
-full-width block stores C with non-temporal stores, which made 4096x4096x17
-1.4 times faster on ten threads. Rows and columns past the edge are masked off
-with predicates, so no load or store leaves the matrices. Each row of blocks
-enters streaming mode once, since turning ZA on costs about as much as a short
-block's arithmetic.
+square arrangement a panel of B (up to 2 MiB) is packed the same way, since
+every block of rows passes over it. A pass after the first loads C back into
+ZA first, and the last pass of a full-width block stores C with non-temporal
+stores, which made 4096x4096x17 1.4 times faster on ten threads.
+
+How deep in k a pass goes and how wide its panel of B is come from one budget
+of 2 MiB for the product of the two. Every k step of C is loaded and stored
+once per pass, so the panel wants to be as deep as it can be, and every column
+strip pays a fresh pack of A, so the strips are cut as few and as even as the
+budget allows. On a B under 32 MiB, where a part packs each panel once and
+reads it back from a cluster's L2, the pass goes as deep as 1024 k steps:
+1024^3 ran 886 us in four passes of 256 and 702 us in one of 1024, and 2048^3
+6.9 ms against 6.2. Past 32 MiB the panels come from DRAM, and a deeper pass
+only makes each of them bigger: 4096^3 ran 59.9 ms in passes of 1024 and 54.5
+in passes of 256, so it keeps the shallow pass and a 2048-column panel. A
+narrow B keeps the wide pass of 1024 k steps it had, for the reason below.
+Rows and columns past the edge are masked off with predicates, so no load or
+store leaves the matrices. Each row of blocks enters streaming mode once, since
+turning ZA on costs about as much as a short block's arithmetic.
 
 Threads split the larger of m and n into four chunks per thread, of 32 rows
 or 64 columns each. A thread works through its own chunks first, so a
