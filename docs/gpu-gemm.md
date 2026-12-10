@@ -49,9 +49,18 @@ threadgroup per bm by bn block of C.
   a row that starts at an odd number of elements still loads as vectors and odd
   row lengths need no padded copy.
 - **Store.** A whole 8 by 8 float32 sum inside C goes straight to device
-  memory with `simdgroup_store`. One cut by an edge, and every float16 sum,
-  goes through 64 floats of threadgroup memory per simdgroup and is written
-  element by element with a bounds check and a conversion.
+  memory with `simdgroup_store`; one cut by an edge goes through 64 floats of
+  threadgroup memory per simdgroup and is written element by element with a
+  bounds check. A float16 threadgroup instead keeps its block of C in
+  threadgroup memory, one row of a float buffer per row of the block, writes
+  each sum there with `simdgroup_store` after the k loop, and then writes the
+  block out with every thread: 8 halves a thread, so 8 threads fill a 128-byte
+  line of the 64 by 64 block with one 16-byte store each. Half the block is
+  kept and written at a time when the tile is 16 or more deep, which leaves
+  room for as many threadgroups per core as the staged blocks alone do; a
+  shallower tile writes it in one go. A row that runs past m or n, or a row
+  of C that is not a whole number of 8-element groups, takes an element-by-
+  element pass that checks both.
 - **Order.** Threadgroups take blocks in bands of `swizzle` block rows,
   column by column inside a band (`bm_gemm_block_of` mirrors the kernel's
   arithmetic and the tests require every block of C covered once).
@@ -315,31 +324,31 @@ launch of about 100 µs, which is more than the whole gap between them there,
 0.15 ms in float32 and 0.08 ms in float16. That is a tie within the difference
 between the two timing methods, not a win.
 
-**After the part blocks and the smaller tile.** The rows below are five
-`bm apple` sweeps of ours and MPS at 50 samples a case, the case order
-alternating, 21:25 to 21:26 UTC on a quiet machine (the float32 peak read 7.85
-TFLOPS in every sweep, every row at its top P-state). **They are not evidence
-about MPS**: MPS's own time moved by up to a factor of four between sessions at
-the small sizes in this work, so a ratio built from a run of MPS and a run of
-ours is not a comparison. Read them as a record of our own time; the comparison
-that holds is the ours-against-ours one further down.
+**After the part blocks, the smaller tile and the float16 block of C.** The
+rows below are five `bm apple` sweeps of ours and MPS at 25 samples a case, the
+case order alternating, ours and MPS in one process so that both sides are
+timed in the same conditions, every row at its top P-state in the runs the
+median comes from. **A ratio built from a run of MPS and a run of ours is not a
+comparison**: MPS's own time moved by up to a factor of four between sessions at
+the small sizes in this work. The comparison that holds across sessions is the
+ours-against-ours one further down.
 
 | size | precision | ours | MPS | MPS/ours | ours TFLOPS | MPS TFLOPS |
 |---|---|---|---|---|---|---|
-| 256³ | float32 | 12.54 µs | 12.36 µs | 0.986 | 2.675 | 2.714 |
-| 512³ | float32 | 54.04 µs | 50.74 µs | 0.939 | 4.967 | 5.290 |
-| 1024³ | float32 | 338.1 µs | 330.3 µs | 0.977 | 6.351 | 6.502 |
-| 2048³ | float32 | 2.576 ms | 2.516 ms | 0.977 | 6.670 | 6.827 |
-| 4096³ | float32 | 20.13 ms | 19.91 ms | 0.989 | 6.829 | 6.902 |
-| 4097³ | float32 | 21.86 ms | 20.89 ms | 0.956 | 6.292 | 6.583 |
-| 4096x4096x17 | float32 | 270.2 µs | 276.2 µs | 1.023 | 2.112 | 2.065 |
-| 256³ | float16 | 12.25 µs | 9.85 µs | 0.804 | 2.739 | 3.405 |
-| 512³ | float16 | 51.08 µs | 42.19 µs | 0.826 | 5.255 | 6.363 |
-| 1024³ | float16 | 317.0 µs | 296.0 µs | 0.934 | 6.774 | 7.255 |
-| 2048³ | float16 | 2.377 ms | 2.269 ms | 0.954 | 7.228 | 7.573 |
-| 4096³ | float16 | 18.46 ms | 18.09 ms | 0.980 | 7.446 | 7.597 |
-| 4097³ | float16 | 18.97 ms | 19.05 ms | 1.004 | 7.251 | 7.220 |
-| 4096x4096x17 | float16 | 239.6 µs | 158.1 µs | 0.660 | 2.381 | 3.607 |
+| 256³ | float32 | 12.29 µs | 12.54 µs | 1.020 | 2.731 | 2.675 |
+| 512³ | float32 | 53.83 µs | 50.79 µs | 0.944 | 4.986 | 5.285 |
+| 1024³ | float32 | 338.7 µs | 330.5 µs | 0.976 | 6.342 | 6.500 |
+| 2048³ | float32 | 2.669 ms | 2.631 ms | 0.986 | 6.438 | 6.532 |
+| 4096³ | float32 | 20.15 ms | 19.93 ms | 0.989 | 6.821 | 6.897 |
+| 4097³ | float32 | 21.89 ms | 20.91 ms | 0.955 | 6.282 | 6.578 |
+| 4096x4096x17 | float32 | 282.6 µs | 278.0 µs | 0.983 | 2.019 | 2.052 |
+| 256³ | float16 | 11.77 µs | 9.88 µs | 0.839 | 2.851 | 3.395 |
+| 512³ | float16 | 49.96 µs | 42.21 µs | 0.845 | 5.373 | 6.359 |
+| 1024³ | float16 | 313.3 µs | 295.9 µs | 0.945 | 6.854 | 7.258 |
+| 2048³ | float16 | 2.359 ms | 2.269 ms | 0.962 | 7.282 | 7.569 |
+| 4096³ | float16 | 18.34 ms | 18.10 ms | 0.987 | 7.494 | 7.594 |
+| 4097³ | float16 | 18.87 ms | 19.09 ms | 1.012 | 7.290 | 7.206 |
+| 4096x4096x17 | float16 | 162.5 µs | 158.1 µs | 0.973 | 3.513 | 3.609 |
 
 **Ours against ours, one process at a time, alternating binaries.** The
 comparison that needs no second library: main's binary and this one, main, ours,
@@ -384,14 +393,14 @@ rows that are not are the two small cubes the 32 by 32 block made faster and the
 64 cubed float32 pair, where the direct kernel differs by 114 ns that nothing in
 its source explains.
 
-What is left is mostly float16: below 1024 cubed ours takes 0.80, 0.83 and 0.93
-of MPS's time (separate runs, so a record rather than a comparison) and 0.66 at
-4096x4096x17. Every float16 sum is written through 64 floats of threadgroup
-memory by 16 of the threadgroup's 32 threads, where a float32 sum inside C goes
-straight to it with all 32, so the store path is where the next gain is: keep
-the sums a whole 128-byte line of C needs in threadgroup memory at once and
-write that line with all 32 threads. The shape where it should show most is
-4096x4096x17, which writes 32 MiB of C for each 17 of arithmetic.
+What is left is float16 at the small cubes and the last few percent of the big
+ones. A float16 threadgroup now keeps its block of C in threadgroup memory once
+the k loop ends and writes rows of it with 16-byte stores from every thread, so
+a row of the 64 by 64 block leaves as the 128 bytes of one cache line; that took
+4096x4096x17 from 0.66 to 0.973 of MPS, and the shape now writes its 32 MiB of
+C at 207 GB/s against MPS's 212. 256³ and 512³ remain the furthest behind, 0.84
+of MPS: 64 threadgroups at 256³ and 256 at 512³ against 20 cores is one wave and
+a quarter, and neither a 64 by 64 block nor a wider band helps them.
 
 ## Gap to peak
 
@@ -430,14 +439,13 @@ ours reads 6.29 TFLOPS at 4097³ against MPS's 6.58 (0.956, from 6.19 and
 0.948), and 7.25 against 7.22 in float16. The unaligned rows still cost both
 sides, and the part blocks still read a block row of A for one column of C.
 
-**float16 4096x4096x17** is the weakest shape, 0.66 of MPS. Eight tiles
-tried in the same loop, from 32x32 to 128x64 and 8 or 16 deep, stayed
-between 0.59 and 0.67 of MPS, and writing C as pairs of halves per thread
-rather than one half per thread did not change it beyond the noise of that
-busier session. Twelve tiles swept again after the two changes below held the
-same range, 0.62 to 0.68, with 64x64x8 2x2 still the best of them; float32
-4096x4096x17 reaches 1.02 in the same build, so what the shape costs beyond its
-arithmetic is in the float16 store path rather than in the tile.
+**float16 4096x4096x17** was the weakest shape, 0.66 of MPS, and the store path
+was the whole of it: eight and then twelve tiles tried under the old path stayed
+between 0.59 and 0.68, while float32 at the same shape reached 1.02. With the
+block of C in threadgroup memory the shape reads 0.973, and 32 MiB of C leaves
+at 207 GB/s against MPS's 212, so what is left is close to the write bandwidth
+of the machine. The tile choice moved with it: 32x32x16 for a float16 k of 32 or
+less reads 267 µs against 64x64x8's 162 and 64x64x16's 189.
 
 Two places hand-written machine code could help, both inferred: placing
 the 16 float32 sums and their slices in registers by hand rather than
