@@ -106,6 +106,92 @@ Both are our code and both are bit-exact, so this is the fusion's own worth:
 1.65x to 3.05x, and it grows with the size because sixteen passes over the array
 cost sixteen times the traffic and the launch is no longer what dominates.
 
+## Many small jobs in one launch
+
+A caller with sixty small problems has sixty round trips in front of it, and at
+these sizes a round trip is the whole cost. `bm_chain_batch` runs the batch in
+one dispatch: jobs chains of n values each, every job's values `stride` apart in
+one packed buffer, the grid's x a group of four values within a job and its y the
+job. `bm vs gpu.chain.batch` races that against the fastest way Apple has to run
+the same jobs, chosen per size from four routes by its own trial: MPSGraph on one
+batched tensor of [jobs, n] at the default optimization level and at Level0,
+MPSGraph run once a job, and our own kernel with one dispatch an op in one
+command buffer over the whole batch (the shape MPS would need, since it has no
+elementwise chain kernel). All sixteen ops are add, multiply, fma and max four
+times over; every route's output was checked, ours bit for bit.
+
+| jobs x values | values | Apple's best route | Apple | one batched kernel | ratio |
+|---|---|---|---|---|---|
+| 2 x 4096 | 8192 | own per-op or graph0 | 132.7 µs pooled | 75.3 µs | 1.76 pooled, 0.99 to 1.86 a sweep |
+| 8 x 4096 | 32768 | graph, graph0 | 79.6 µs | 81.3 µs | 0.979 |
+| 64 x 4096 | 262144 | graph0 | 100.1 µs | 101.1 µs | 0.990 (0.986 to 0.993) |
+| 1024 x 4096 | 4.2 M | graph0 | 301.3 µs | 267.7 µs | 1.125 (1.115 to 1.153) |
+| 64 x 65536 | 4.2 M | graph0 | 322.5 µs | 276.3 µs | 1.167 (1.112 to 1.184) |
+
+Cold, one call per sample after the pool's threads stop spinning: 1.02, 1.01,
+1.22, 1.01 and 1.01 at the same five sizes, in that order. The batch wins where the traffic
+is large enough to matter and ties where it is not, and the target of doubling
+Apple at 64 jobs was not met: at 64 by 4096 values both sides spend about 73 µs
+of the 101 µs call getting the work to the GPU and learning it finished, so the
+route that fuses sixteen ops into one pass and the route that runs sixteen
+kernels a job both end up measuring the launch.
+
+What the batch does win by a lot is against the route a caller writes without
+thinking, MPSGraph run once a job in the same process:
+
+| jobs x values | MPSGraph once a job | one batched kernel | ratio |
+|---|---|---|---|
+| 2 x 4096 | 151 µs | 75.3 µs | 2.0 |
+| 8 x 4096 | 199 µs | 81.3 µs | 2.5 |
+| 64 x 4096 | 1.36 to 1.53 ms | 101.1 µs | 13.5 to 15.1 |
+| 1024 x 4096 | 22.7 to 22.9 ms | 267.7 µs | 84 to 85 |
+| 64 x 65536 | 1.34 to 1.46 ms | 276.3 µs | 4.8 to 5.3 |
+
+That is the whole of the case for batching, and it is a real one: 1024 jobs of
+4096 values through MPSGraph one at a time is 22.7 ms of waiting for 267 µs of
+work. It is not a win over a caller who stacks the jobs into one tensor, because
+that caller has already batched them and MPSGraph runs the stacked tensor as one
+graph. One dispatch an op over the whole batch sits between the two: 78 µs at 8192
+values, 154 at 32768, 382 at 262144 and 2.85 ms at 4.2 M, which is the traffic
+sixteen passes cost. So fusing is worth 1.03x at the smallest size and 10.7x at
+the largest, and the launcher pays once either way. The row for two jobs of 4096
+values names two of Apple's routes because its own best flipped between graph0
+and our per-op kernel from sweep to sweep, 0.99 to 1.86 apart; the pooled 1.76 is
+the optimistic read of a row where both sides are spending the launch.
+
+### Where the round trip goes
+
+`bm gpu dispatch` splits an empty dispatch. The same four times on a batched
+chain, 41 samples, the median of each part, with the GPU's own timestamps beside
+the CPU clock:
+
+| jobs x values | encode | commit to GPU start | kernel | GPU end to return | wall |
+|---|---|---|---|---|---|
+| 64 x 4096 | 2.9 µs | 61.0 µs | 24.9 µs | 59.8 µs | 149.2 µs |
+| 1024 x 16 | 2.5 µs | 59.3 µs | 9.0 µs | 61.2 µs | 131.9 µs |
+| 1024 x 4096 | 2.8 µs | 62.7 µs | 213.8 µs | 95.6 µs | 386.3 µs |
+
+That is the `waitUntilCompleted` path, the one whose timestamps exist. Making and
+encoding the command buffer is 2 to 3 µs, and everything else is the two halves
+of the submission: 61 µs from `commit` to the GPU starting the kernel, and 60 µs
+from the kernel ending to the caller having its answer. The spin on a shared
+event does not fill in the GPU's timestamps — the event fires before the buffer
+reaches its completed state — but it takes about 48 µs off the same call: at 64
+by 4096 values the batched chain is 101 µs spinning against 149 µs waiting, and
+at 1024 by 4096 it is 268 µs against 386 µs.
+
+Two of the three things tried moved the floor and one did not. A command buffer
+made with `commandBufferWithUnretainedReferences` takes the submit-to-start
+half from 61.0 to 55.8 µs at 64 by 4096 values and leaves 1024 by 16 values where
+it was, and `bm_submit_set_unretained` exposes it, off by default: it saves the
+retain and release of every resource a buffer names, and a library cannot promise
+its caller that nothing encoded is released before the buffer finishes. Neither
+a resident heap nor a residency set was tried, because both address residency the
+shared buffers of a unified-memory GPU already have. What is left is not the
+encode and not the kernel: it is the driver's own commit and delivery, which
+nothing in the library reaches, and it is why a 4096-value job costs 101 µs on
+either side of this comparison.
+
 ## Small matrix products, end to end
 
 `bm apple gemm.*` at float32, 200 samples per case, load average 5.7 and the
@@ -143,6 +229,30 @@ on one of the GPU's twenty cores.
 
 ## What did not work
 
+**Four values a thread in the chain's kernel.** The chain took one value a
+thread, sixteen dependent operations between a thread and its next load. Taking
+four, with `float4` loads and four chains in registers, was meant to give the
+scheduler four times the work, and it costs threadgroups: at 1024 values it is
+256 threads in one threadgroup, on one of the GPU's twenty cores, where a value a
+thread is four threadgroups. Interleaved against a binary built with a value a
+thread, three rounds a size, our own time per call:
+
+| values | a value a thread | four values a thread | four over one |
+|---|---|---|---|
+| 1024 | 72.0, 70.9, 71.2 µs | 73.4, 72.5, 73.0 µs | +2.5% |
+| 4096 | 70.8, 72.4, 72.4 | 72.5, 72.2, 71.0 | a tie |
+| 16384 | 76.4, 74.9, 74.8 | 78.5, 78.0, 79.1 | +4.5% |
+| 65536 | 83.0, 83.9, 83.4 | 85.3, 85.3, 84.3 | +2.0% |
+| 262144 | 101.2, 102.8, 101.8 | 101.8, 102.6, 104.5 | a tie |
+| 1048576 | 133.5, 134.3, 108.2 | 149.4, 149.2, 142.6 | +11% |
+
+So four values a thread never wins and loses where the chain is timed most, and
+the kernel was not latency-bound: one value a thread already gives the scheduler
+all the occupancy the machine has. The chain keeps a value a thread at every
+size. Four values a thread stays in the batch's kernel, where the grid's y is the
+job, so the thread count is the jobs times the values and a job's grid is a job
+wide whatever its length.
+
 An `MTLIndirectCommandBuffer` holding the chain's sixteen dispatches was built
 and run, and it never wrote its output: every element came back untouched in
 `bm vs`, at every size, with the pipeline built for indirect use and with all
@@ -155,6 +265,8 @@ passes on the previous way's answer, which is the same bits.
 
 ```
 bm vs gpu.tiny gpu.chain.16 gpu.chain.16.encode --sweeps 5 --cold
+bm vs gpu.chain.batch --sweeps 5 --cold
+bm vs gpu.chain.batch --size 64x4096 --size 1024x4096 --sweeps 5 --cold
 bm apple launch.own launch.own.spin launch.mps launch.graph --size 1 --reps 100
 bm apple gemm.mps.f32 gemm.ours.f32 --size 64x64x64 --size 128x128x128 \
   --size 256x256x256 --size 512x512x512 --reps 200
