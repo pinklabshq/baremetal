@@ -256,6 +256,53 @@ measured apart, is traffic: the copy reads A and B in short segments at a
 16 KiB stride and writes the packed form, and a helper on the cluster adds that
 to the L2 and the memory the engine reads its panel from.
 
+## Where the time goes at the mid sizes
+
+The same phases, read from a scratch build that times each part of the call
+from inside the part, at the sizes where a product is still short of
+Accelerate. Two parts run alongside each other, so the middle columns are one
+part's own time, in ms, and the last column is the rate its multiply reached:
+
+| shape | whole call | pack of A | pack of B | multiply | TFLOPS an engine |
+|---|---|---|---|---|---|
+| 1024^3 | 0.65 | 0.024 | 0.051 | 0.58 | 1.86 |
+| 1500^3 | 2.25 | 0.056 | 0.19 | 1.96 | 1.72 |
+| 1536^3 | 2.15 | 0.064 | 0.22 | 1.85 | 1.95 |
+| 2000^3 | 4.92 | 0.22 | 0.43 | 4.20 | 1.90 |
+| 2048^3 | 5.20 | 0.21 | 0.46 | 4.52 | 1.90 |
+| 900x1100x700 | 0.83 | 0.045 | 0.037 | 0.74 | 0.98 |
+| 1100x900x700 | 0.82 | 0.028 | 0.029 | 0.73 | 1.01 |
+
+Above 1024^3 the panel of B is about a tenth of the call and the copy of A a
+twentieth. 1536^3 is the aligned one of the four square sizes, 512 columns to a
+strip and rows of B and C on a cache line, and 1500^3 is not: three strips of
+512, 512 and 476 columns, over rows of 6000 bytes. The copy of B is 15% dearer
+at the aligned size and the multiply 5% cheaper there, which is not what
+alignment alone would predict in either column, so neither is decided by it.
+The pair at 1100, 900 and 700 is the odd one, cut by rows (1100x900x700) or by
+columns (900x1100x700) alike: its packing is the cheapest of the seven and its
+multiply the slowest, about half the rate of a 2000^3 whose blocks are the same
+shape. Nothing about the copies explains it, so the loss there is in the
+multiply's own loop and not in what surrounds it.
+
+Two changes to the copy into the panel of B were measured against the same
+build without them, interleaved per shape in one hold. Each row of the panel
+holds one line of a row of B, so the copy went a line at a time instead of
+handing each row to `memcpy`, whose call per row was the suspected cost; and
+then two rows a step, which makes 256 bytes of the panel that are contiguous
+and one stream of writes:
+
+| change | 1024^3 | 1500^3 | 1536^3 | 2000^3 | 2048^3 |
+|---|---|---|---|---|---|
+| a line at a time instead of `memcpy` | -1.5% | -1.5% | -0.8% | +1.7% | +0.6% |
+| two rows a step, 256 bytes of panel | +6.9% | +3.7% | +0.9% | +3.7% | +0.5% |
+
+Neither was kept: the first wins a little where the panel is read back from L2
+and loses where the copy is bound by memory instead of by instructions, and a
+call that is faster at one size and slower at the next is not a change to make.
+Prefetching two or four rows ahead inside the copy was level with the build
+without it on the same five sizes, so the copy is not waiting on its own reads.
+
 ## One pack of A a pass, not one a column strip
 
 The copy of A was paid once per column strip because the strips were the outer
