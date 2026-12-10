@@ -52,13 +52,24 @@
 // 4097^3 52.6 against 52.9, 3000^3 17.9 against 18.1.
 #define KCMAX_BIG 2048u
 
+// The deepest pass a block of C sits through, in k steps. A pass costs every
+// block of C a load and a store, so the count is what the moves cost, not the
+// breadth of one: at 4096^3 two passes of 2048 moved C in 3.6 ms and one pass
+// of 4096 in 1.2, and 4096^3 ran 44.7 ms against 42.9. Past this the panel a
+// pass keeps has to narrow until a row block re-reads more of A than the pass
+// saves: 8192^3 held 327 ms over two passes of 4096 against 348 over four of
+// 2048, and halving the panel again to reach one pass of 8192 lost that back.
+#define KC_DEEP 4096u
+
 // The largest packed rows of A a part keeps for one pass, in floats. A pass
 // packs its rows once and every column strip reads them, so the strips stop
 // paying a transposing copy of the same rows: 4096^3 packs 32 MiB four times
-// without it. That is 16 MiB at 4096^3 and 32 MiB at 8192^3; a tall product
-// (32k rows of A over 1024 k steps) would ask for 128 MiB a part, so past this
-// the strip packs each block where it multiplies it.
-#define A_PASS_FLOATS (8388608u)
+// without it. That is 32 MiB at 4096^3 and 64 MiB at 8192^3, which is what a
+// pass 4096 deep asks for; keeping strips that pack their own blocks instead
+// cost 8192^3 337 ms against 328 and 16384x2048x2048 45.8 against 41.3. A
+// taller product (32k rows of A over 1024 k steps) would ask for 128 MiB a
+// part, so past this the strip packs each block where it multiplies it.
+#define A_PASS_FLOATS (16777216u)
 
 // Chunks per thread: enough that a thread on a shared engine can hand work to
 // one on an idle engine, few enough that a thread's own chunks stay contiguous
@@ -176,18 +187,19 @@ static inline void pack_b_block(float *dst, const float *src)
 // of 32 columns, each holding its kc rows of 32 floats in turn, the columns
 // past cols zero.
 //
-// A panel past PANEL_FLOATS whose strip is a whole number of groups, read from
-// rows that start on a cache line, packs a group at a time, so a step reads
-// 512 bytes of a row and writes past the cache. Every other panel keeps the
-// block-at-a-time copy: a panel that fits the smaller budget is read back from
-// L2 by the multiply, and writing it past the cache made 1536^3 3% slower and
-// 2048^3 1% slower; rows that do not start on a line split every 128-byte read
-// in two, and 3000^3 ran 4% slower and 2000^3 5% slower that way.
+// A panel of BIG_PANEL_FLOATS or more whose strip is a whole number of groups,
+// read from rows that start on a cache line, packs a group at a time, so a step
+// reads 512 bytes of a row and writes past the cache. Every other panel keeps
+// the block-at-a-time copy: a smaller panel is read back from L2 by the
+// multiply, and writing it past the cache made 1536^3 3% slower at 2 MiB and,
+// once a pass follows k, 1536^3 2.5% and 2560^3 5% slower at 3 to 5 MiB; rows
+// that do not start on a line split every 128-byte read in two, and 3000^3 ran
+// 4% slower and 2000^3 5% slower that way.
 static void pack_b(const float *b, size_t ldb, size_t kc, size_t cols,
                    float *out)
 {
     const size_t groups = PACK_B_GROUP * SQUARE;
-    if (kc * cols > PANEL_FLOATS && cols % groups == 0 && ldb % SQUARE == 0 &&
+    if (kc * cols >= BIG_PANEL_FLOATS && cols % groups == 0 && ldb % SQUARE == 0 &&
         ((uintptr_t)b & (SQUARE * sizeof(float) - 1)) == 0) {
         for (size_t j0 = 0; j0 < cols; j0 += groups) {
             for (size_t p = 0; p < kc; p++) {
@@ -707,12 +719,22 @@ bm_status bm_sme_sgemm(size_t m, size_t n, size_t k, const float *a,
     // pack it twice.
     job.merge = m > TILE && k > 32 && !narrow_wide(m, n, k);
     // A deeper pass cuts how often a block of C is loaded and stored -- four
-    // passes of 256 move C seven times, one pass of 1024 once.
+    // passes of 256 move C seven times, one pass of 1024 once. Past that the
+    // depth follows k up to KC_DEEP and no further: the passes are made as even
+    // as k allows, since a last pass of one k step over the whole of C is the
+    // worst of both.
     const double b_bytes = (double)n * (double)k * (double)sizeof(float);
-    const size_t kcmax = narrow_wide(m, n, k) ? NARROW_KC
+    const int narrow = narrow_wide(m, n, k);
+    const size_t kcmax = narrow ? NARROW_KC
                          : b_bytes <= (double)BM_SME_BIG_B ? KCMAX
                                                           : KCMAX_BIG;
-    job.kc = kcmax < k ? kcmax : k;
+    size_t kc = kcmax;
+    if (!narrow && k > kc) {
+        const size_t deep = k < KC_DEEP ? k : KC_DEEP;
+        const size_t passes = (k + deep - 1) / deep;
+        kc = (k + passes - 1) / passes;
+    }
+    job.kc = kc < k ? kc : k;
     job.nc = n < NC ? n : NC;
     if (job.merge) {
         // As few column strips as the budget allows, cut evenly, so that no
@@ -725,8 +747,21 @@ bm_status bm_sme_sgemm(size_t m, size_t n, size_t k, const float *a,
         const double budget = b_bytes <= (double)BM_SME_BIG_B
                                   ? (double)PANEL_FLOATS
                                   : (double)BIG_PANEL_FLOATS;
-        size_t strips = (size_t)(((double)n * (double)job.kc + budget - 1.0) /
-                                 budget);
+        // A deeper pass narrows its strips to keep the panel the multiply reads
+        // back inside a cluster's L2: at 4096^3 one pass of 4096 over strips of
+        // 1024 asked for a panel of 16 MiB and ran 51.6 ms against 42.9 over
+        // half as many columns to a strip. The strips are never fewer than the
+        // budget asked for at the depth it picks for itself, so a shape whose k
+        // the budget already covers keeps the panel it has.
+        const double flat = (double)(kcmax < k ? kcmax : k);
+        size_t strips = (size_t)(((double)n * flat + budget - 1.0) / budget);
+        const size_t deep =
+            (size_t)(((double)n * (double)job.kc +
+                      (double)BIG_PANEL_FLOATS - 1.0) /
+                     (double)BIG_PANEL_FLOATS);
+        if (deep > strips) {
+            strips = deep;
+        }
         if (strips < 1) {
             strips = 1;
         }
