@@ -192,6 +192,43 @@ encode and not the kernel: it is the driver's own commit and delivery, which
 nothing in the library reaches, and it is why a 4096-value job costs 101 µs on
 either side of this comparison.
 
+### What the submission half is, and what does not move it
+
+Read from `mach_absolute_time` around `commit` and the buffer's own timestamps,
+201 calls a size after 21 untimed ones, at load average 2 to 4. One call of the
+batched chain at 64 jobs by 4096 values: make and encode the command buffer 2 to
+3 µs, `commit` itself 1 µs, `commit` to the GPU starting the kernel 52 to 56 µs,
+the kernel 25 µs, and the GPU's end to the caller 12 to 16 µs on the spin or 55
+to 75 µs on `waitUntilCompleted`.
+
+The second of those is the whole floor, and it is a constant. A batch of one job
+of one value, four buffers deep, waits 52 µs to start; so does 64 by 4096. It is
+not the buffers, not the size, and not the encode.
+
+Four things were measured against it and none of them moved it:
+
+| tried | what it should have brought | what it measured |
+|---|---|---|
+| two command buffers in flight, the second committed while the first runs | overlap the submission | the second still starts 60 to 63 µs after its own commit |
+| `commandBufferWithUnretainedReferences` | drop a retain and release a resource | 96 to 99 µs against 97 to 99 at 64 by 4096, 72 to 75 against 74 to 75 at 1024 by 16, three interleaved rounds a shape |
+| a kernel writing its own completion flag, the caller polling memory | a cheaper wake than the shared event | 97 µs against 97 at 64 by 4096; adding `waitUntilCompleted` after the flag to collect timestamps and errors costs 40 µs more |
+| a value a thread instead of four, 128, 256 or 512 threads a threadgroup | a kernel that finishes sooner | 97 to 102 at 64 by 4096, 250 to 276 at 1024 by 4096, 247 to 257 at 64 by 65536 |
+
+The submission latency is therefore not a wake of an idle GPU that feeding the
+queue removes: it is paid per commit, so a caller who waits for each call pays
+it each time. That puts the floor of any call that submits one command buffer at
+2 µs of encode, 52 µs of submission, the kernel and 13 µs of wake: about 75 µs
+for one value and 92 µs at 64 by 4096 values, where this library measures 96 to
+102. Apple's fastest route at 64 by 4096 is 100 µs, and a 1.3x win would need
+77 µs, below that floor even with a kernel at the stream peak (12.7 µs for the
+3.1 MB a call moves, so 80 µs). The headroom is not in the encode, the kernel,
+the resources or the wait. It is only reachable by not submitting: a kernel kept resident on the GPU that takes work from a doorbell in
+shared memory pays one submission to start and none per call. That structure is
+not in this library. A first attempt at it did not get a CPU write to the
+doorbell visible to the resident kernel inside the time it was given, and the
+one direction that was proved, the GPU's flag reaching a polling CPU, is no
+faster than the event it would replace.
+
 ## Small matrix products, end to end
 
 `bm apple gemm.*` at float32, 200 samples per case, load average 5.7 and the
