@@ -222,12 +222,70 @@ for one value and 92 µs at 64 by 4096 values, where this library measures 96 to
 102. Apple's fastest route at 64 by 4096 is 100 µs, and a 1.3x win would need
 77 µs, below that floor even with a kernel at the stream peak (12.7 µs for the
 3.1 MB a call moves, so 80 µs). The headroom is not in the encode, the kernel,
-the resources or the wait. It is only reachable by not submitting: a kernel kept resident on the GPU that takes work from a doorbell in
-shared memory pays one submission to start and none per call. That structure is
-not in this library. A first attempt at it did not get a CPU write to the
-doorbell visible to the resident kernel inside the time it was given, and the
-one direction that was proved, the GPU's flag reaching a polling CPU, is no
-faster than the event it would replace.
+the resources or the wait. It is only reachable by not submitting: a kernel kept
+resident on the GPU that takes work from a doorbell in shared memory pays one
+submission to start and none per call. The next section is why that structure is
+not in this library.
+
+### A resident kernel and its doorbell
+
+A kernel polling a word in a shared buffer, and a CPU storing into that word
+while the kernel runs. Measured on the Apple M4 Pro this was written on, under
+macOS 27.2 (26B123), with shaders compiled at run time by Apple clang 21's
+GPU compiler, and reproduced by `bm gpu doorbell`, which prints the table below
+and re-runs on any later OS.
+
+With these options, on that OS, the store is not seen. Every way of asking for
+it that Metal Shading Language 3.2 offers was tried and none of them delivered
+one: not an unqualified shared buffer with relaxed atomics at the default
+language version, not the same buffer ordered with a sequentially consistent
+device-scope `atomic_thread_fence` on both sides of the load at 3.2, and not a
+buffer declared `coherent(device)` and read across those fences at 3.2. The
+language's own limits came from the compiler, which refused everything stronger:
+this SDK has no `memory_order_acquire`, no device-scope sequentially consistent
+overload of `atomic_load_explicit`, and no `thread_scope_system`, so the fence is
+the strongest ordering there is to ask with.
+
+| variant | language | what it does | run | the store |
+|---|---|---|---|---|
+| relaxed | default | an unqualified shared buffer, `atomic_load_explicit(memory_order_relaxed)` in the loop | 2,000,000 polls, 217.6 ms | never seen |
+| ordered | 3.2 | the same load between device-scope `memory_order_seq_cst` `atomic_thread_fence`s | 2,000,000 polls, 457.3 ms | never seen |
+| coherent | 3.2 | `device coherent(device) uint *`, read across the same fences | 2,000,000 polls, 446.4 ms | never seen |
+| first look | 3.2 | a line the kernel has not read, read once after the store | 142.2 ms | seen, 7 |
+
+The first look row is the control and it is what makes the other three mean
+something: the store does reach memory the GPU reads, so a polling kernel that
+sees nothing is not looking at a store that never left the CPU. What it is
+looking at a line whose value does not move once the kernel has read it, and
+neither coherence nor a fence changes that in this OS. The other direction is
+the same: a kernel's store into shared memory is invisible to a polling CPU
+until the command buffer completes, so what an earlier reading took for a GPU to
+CPU signal was the boundary sync.
+
+Two more things were tried against the line before that control existed, and
+both are worth knowing. Storing five ways, including a write-combined buffer and
+a store followed by `sys_dcache_flush` and a `dsb`, changed nothing the kernel
+saw; write-combined changes only the CPU's own cost of the buffer. And a polling
+kernel that touched 16 to 16,384 lines of another buffer between polls, up to a
+64 MiB span per poll, never exposed the store either, over 3.2 GB of intervening
+traffic, so eviction of a stale line is not the whole story.
+
+#### What a resident kernel costs the machine
+
+A job on a second queue, alternating with a quiet machine, medians of 9:
+
+| resident threads | the job's wall |
+|---|---|
+| none | 164.4 µs |
+| 32, polling | 139.9 µs, 15% faster |
+| 1024, polling one word | 822.9 µs, five times slower |
+
+So the cost depends on how the kernel waits, and both directions are large. A
+few threads polling leave the GPU clocked up, and the next job runs 15% faster
+than on a machine that let the GPU idle. A full grid hammering one address
+starves the memory system and costs that job five times its wall. Anyone reading
+a comparison run beside a resident kernel has to know which of the two it was,
+and report the power state beside the time as `bm clocks` does.
 
 ## Small matrix products, end to end
 
