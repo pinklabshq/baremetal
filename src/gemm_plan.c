@@ -65,7 +65,14 @@ bm_gemm_tile bm_gemm_choose(uint64_t m, uint64_t n, uint64_t k,
     // The smaller block reads A and B more often per element of C, which the
     // grid more than makes up for at these sizes.
     if (m <= 512 && n <= 512) {
-        return (bm_gemm_tile){32, 32, 16, 2, 2, 4, 1, 2};
+        // A float16 block with a long k takes twice the k step: half the
+        // steps through the pipeline for the same loads, 6 percent at 512
+        // cubed and 9 at 512x512x2048. With a short k the deeper step loses
+        // (64 cubed 14 percent, 512x512x40 18), and in float32 it is 18
+        // percent slower at 512 cubed, so those keep 16.
+        return element_bytes == 2 && k > 256
+                   ? (bm_gemm_tile){32, 32, 32, 2, 2, 4, 1, 2}
+                   : (bm_gemm_tile){32, 32, 16, 2, 2, 4, 1, 2};
     }
     return (bm_gemm_tile){64, 64, 16, 2, 2, 4, 1, 2};
 }

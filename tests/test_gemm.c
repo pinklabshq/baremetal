@@ -286,6 +286,10 @@ static void test_choose(void)
     for (uint32_t bytes = 2; bytes <= 4; bytes += 2) {
         bm_gemm_tile small = bm_gemm_choose(256, 256, 256, bytes);
         CHECK(small.bm == 32 && small.bn == 32 && small.bk == 16);
+        // A float16 block with a long k steps twice as deep.
+        CHECK(bm_gemm_choose(512, 512, 512, bytes).bk == (bytes == 2 ? 32 : 16));
+        CHECK(bm_gemm_choose(512, 512, 257, bytes).bk == (bytes == 2 ? 32 : 16));
+        CHECK(bm_gemm_choose(512, 512, 256, bytes).bk == 16);
         CHECK(small.sg_m == 2 && small.sg_n == 2 && small.stages == 2);
         bm_gemm_tile large = bm_gemm_choose(1024, 1024, 1024, bytes);
         CHECK(large.bm == 64 && large.bn == 64 && large.bk == 16);

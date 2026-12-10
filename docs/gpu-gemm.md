@@ -188,18 +188,21 @@ microseconds with the array kernel, ours against MPS in the same loop:
 
 `bm_gemm_choose` takes, in order: m at most 8, 8x32x32 with 1x4; n at most 8,
 16x8x64 2x1 in float32 and 8x8x64 1x1 in float16; float16 with k at most 32,
-64x64x8 2x2; m and n at most 512, 32x32x32 2x2 in float16 and 32x32x16 2x2 in
-float32; otherwise 64x64x16 with 2x2. All use pad 4, swizzle 1 and two stages.
+64x64x8 2x2; m and n at most 512, 32x32x32 2x2 in float16 with k past 256 and
+32x32x16 2x2 otherwise; otherwise 64x64x16 with 2x2. All use pad 4, swizzle 1 and two stages.
 
 **The float16 k step of 32.** The 32 by 32 block a product of at most 512 cubed
-takes ran 16 k steps, each staging its slice of A and B and multiplying it with
-two barriers, and a block that short spends most of its time in those steps.
-Stepping 32 halves them for the same loads: interleaved A/B of two Release
-binaries, three alternations, every sample at the top P-state, 25 samples a
-case, 512 cubed in float16 reads 46.8 µs against 49.9 to 50.3 with 16, 6
-percent, and 256 cubed 11.9 against 11.8 to 12.1, i.e. level. In float32 the
-same step is 18 percent slower at 512 cubed (64.0 against 53.9 to 54.2) and 11
-percent at 256 (14.0 against 12.4 to 12.8), so only the float16 tile takes it.
+takes ran 16 k steps at 512 cubed, each staging its slice of A and B and
+multiplying it with two barriers, and a block that short spends most of its
+time in those steps. Stepping 32 halves them for the same loads. Interleaved
+A/B of two Release binaries, three alternations, 25 samples a case, every
+sample at the top P-state: in float16, 512 cubed reads 47.0 µs against 50.1,
+500 cubed 53.0 against 55.6, and 512x512x2048 169.4 against 184.9, ahead of
+MPS's 173.8. With a short k the deeper step loses: 64 cubed 6.2 against 5.4,
+256x256x33 7.0 against 5.8, 512x512x40 11.4 against 9.6, and 256 cubed 2
+percent. So float16 takes it from k of 257 up. In float32 the same step is 18
+percent slower at 512 cubed (64.0 against 53.9 to 54.2) and 11 percent at 256,
+so float32 keeps 16.
 
 **The 32 by 32 block for small products.** A product of at most 512 cubed left
 the 64 by 64 tile with too few blocks to fill the GPU's 20 cores: 16
