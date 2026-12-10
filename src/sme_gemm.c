@@ -35,14 +35,26 @@
 // be; every column strip costs a fresh pack of A, so it wants to be as wide as
 // it can be. One budget for the product of the two splits it between them.
 #define PANEL_FLOATS (524288u)
-// The largest B, in bytes, for which a square product gives each part an even
-// cut of the blocks and packs its panels of B once. Past it the panels come
-// from DRAM on every pass, and the parts claim chunks as before.
+// The largest B, in bytes, that keeps the tighter panel budget below. It is
+// not a switch on the arrangement, only on how deep and wide a pass packs.
 #define BM_SME_BIG_B (32u << 20)
 
+// The packed panel of B a part keeps past that size, in floats. Four times the
+// budget under it, because there a pass over C outweighs a panel that no
+// longer fits a cluster's L2: on one thread at 4096^3 a panel of 1024 k steps
+// by 2048 columns ran the pass in 100 ms against 139 for 256 by 2048.
+#define BIG_PANEL_FLOATS (2097152u)
+
+// The deepest pass that budget pays for past BM_SME_BIG_B. A part on this path
+// is one engine's whole cut, so it has its cluster's L2 to itself and the
+// depth goes to 2048 with the strips narrowed to match: 4096^3 ran 48.5 ms
+// with 2048 by 1024 against 50.3 with 1024 by 2048, 8192^3 388 against 394,
+// 4097^3 52.6 against 52.9, 3000^3 17.9 against 18.1.
+#define KCMAX_BIG 2048u
+
 // Chunks per thread: enough that a thread on a shared engine can hand work to
-// one on an idle engine, few enough that the square arrangement, which packs a
-// panel of B for every chunk, does not pack B many times over.
+// one on an idle engine, few enough that a thread's own chunks stay contiguous
+// in the split dimension. Only the paths that still claim chunks use it.
 #define CHUNKS_PER_PART 4u
 
 // The widest B whose product is bound by transposing A rather than by the
@@ -525,8 +537,8 @@ uint32_t bm_sme_sgemm_default_threads(size_t m, size_t n, size_t k)
     //   engine saves;
     // - a shape bound by memory (m up to 16, or k up to 32) ran fastest on
     //   every performance core, which keep more loads and stores in flight;
-    // - a shape bound by arithmetic ran fastest on two threads, one per engine,
-    //   up to 1024^3, and on five at 4096^3;
+    // - a shape bound by arithmetic ran fastest on two threads, one per
+    //   engine, at every size measured;
     // - a product with a narrow B and many rows is bound by transposing A, not
     //   by the outer products, so it kept gaining threads to the last one: 4096
     //   rows by 32 columns by 4096 deep ran 1.91 ms on two threads and 1.11 ms
@@ -549,15 +561,11 @@ uint32_t bm_sme_sgemm_default_threads(size_t m, size_t n, size_t k)
             return narrow < BM_SME_MAX_THREADS ? (uint32_t)narrow
                                                : BM_SME_MAX_THREADS;
         }
-        // One thread per engine while B is small enough that each part packs
-        // its panels of B once: on that path 2048^3 ran 6.6 ms on two threads,
-        // 6.7 on ten and 7.0 on five, and 1536^3 2.55 against 2.9-3.0.
-        if ((double)k * (double)n * (double)sizeof(float) <=
-                (double)BM_SME_BIG_B ||
-            flops < 1.0e10) {
-            return 2;
-        }
-        return 5;
+        // One thread per engine, at every size: a part's panel of B is what a
+        // part pays for, and a second part on the same cluster shares its L2
+        // with the first. At 4096^3 two threads ran the even cut in 48.5 ms
+        // against 56.7 on five, and at 8192^3 388 against 430.
+        return 2;
     }
     int cores = 0;
     size_t size = sizeof cores;
@@ -609,33 +617,32 @@ bm_status bm_sme_sgemm(size_t m, size_t n, size_t k, const float *a,
     // shape bound by memory or by transposing A keeps claiming chunks, and
     // 2048x2048x16 ran 136 us merged against 72 chunked. Packing a panel of B
     // once for a whole row range instead of once per chunk pays while B stays
-    // in a cluster's L2: 1024^3 went from 1.12 to
-    // 0.83 ms that way. Past it the panel packs come from DRAM and the merge
-    // turns into a stall before each pass: 8192^3, where B is 256 MiB, took
-    // 521 ms merged against 418 chunked.
-    job.merge = m > TILE && k > 32 && !narrow_wide(m, n, k) &&
-                (double)n * (double)k * (double)sizeof(float) <=
-                    (double)BM_SME_BIG_B;
+    // in a cluster's L2: 1024^3 went from 1.12 to 0.83 ms that way. It pays
+    // past L2 too: at 4096^3, where B is 64 MiB, five parts claiming four
+    // chunks each packed the whole of B twenty times, and two merged parts
+    // pack it twice.
+    job.merge = m > TILE && k > 32 && !narrow_wide(m, n, k);
     // A deeper pass cuts how often a block of C is loaded and stored -- four
-    // passes of 256 move C seven times, one pass of 1024 once -- but it can
-    // only pay while the panel of B it packs is read back from a cluster's L2.
-    // Past BM_SME_BIG_B the panels come from DRAM and a deeper pass makes each
-    // of them bigger without making it any more reused: 4096^3 ran 54.5 ms in
-    // passes of 256 and 59.9 in passes of 1024, and 2048^3, whose panels stay
-    // in cache, 6.9 ms in passes of 256 and 6.2 in passes of 1024.
+    // passes of 256 move C seven times, one pass of 1024 once.
+    const double b_bytes = (double)n * (double)k * (double)sizeof(float);
     const size_t kcmax = narrow_wide(m, n, k) ? NARROW_KC
-                         : job.merge          ? KCMAX
-                                              : KC;
+                         : b_bytes <= (double)BM_SME_BIG_B ? KCMAX
+                                                          : KCMAX_BIG;
     job.kc = kcmax < k ? kcmax : k;
     job.nc = n < NC ? n : NC;
     if (job.merge) {
         // As few column strips as the budget allows, cut evenly, so that no
         // strip is narrow enough to pay a pack of A for a few columns: at a
         // pass of 700, 1100x900x700 takes strips of 480 and 420 columns rather
-        // than 736 and 164.
-        size_t strips = (size_t)(((double)n * (double)job.kc +
-                                  (double)PANEL_FLOATS - 1.0) /
-                                 (double)PANEL_FLOATS);
+        // than 736 and 164. A B past BM_SME_BIG_B gets the wider budget: its
+        // panels are read from DRAM once each whichever budget decides them,
+        // and the wider panel is what cuts the passes over C, which at that
+        // size is the rest of the traffic.
+        const double budget = b_bytes <= (double)BM_SME_BIG_B
+                                  ? (double)PANEL_FLOATS
+                                  : (double)BIG_PANEL_FLOATS;
+        size_t strips = (size_t)(((double)n * (double)job.kc + budget - 1.0) /
+                                 budget);
         if (strips < 1) {
             strips = 1;
         }

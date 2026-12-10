@@ -165,16 +165,26 @@ ZA first, and the last pass of a full-width block stores C with non-temporal
 stores, which made 4096x4096x17 1.4 times faster on ten threads.
 
 How deep in k a pass goes and how wide its panel of B is come from one budget
-of 2 MiB for the product of the two. Every k step of C is loaded and stored
-once per pass, so the panel wants to be as deep as it can be, and every column
-strip pays a fresh pack of A, so the strips are cut as few and as even as the
-budget allows. On a B under 32 MiB, where a part packs each panel once and
-reads it back from a cluster's L2, the pass goes as deep as 1024 k steps:
-1024^3 ran 886 us in four passes of 256 and 702 us in one of 1024, and 2048^3
-6.9 ms against 6.2. Past 32 MiB the panels come from DRAM, and a deeper pass
-only makes each of them bigger: 4096^3 ran 59.9 ms in passes of 1024 and 54.5
-in passes of 256, so it keeps the shallow pass and a 2048-column panel. A
-narrow B keeps the wide pass of 1024 k steps it had, for the reason below.
+for the product of the two. Every k step of C is loaded and stored once per
+pass, so the panel wants to be as deep as it can be, and every column strip
+pays a fresh pack of A, so the strips are cut as few and as even as the budget
+allows. On a B under 32 MiB the budget is 2 MiB and the pass goes as deep as
+1024 k steps: 1024^3 ran 886 us in four passes of 256 and 702 us in one of
+1024, and 2048^3 6.9 ms against 6.2. Past 32 MiB the budget is 8 MiB and the
+pass goes to 2048, because there the traffic left to cut is C's rather than
+the panel's: a part of a product that size is one engine's whole cut and has
+its cluster's L2 to itself, and a pass of 2048 k steps by 1024 columns took
+4096^3 to 48.5 ms from 50.3 for 1024 by 2048, 8192^3 to 388 from 394, 4097^3
+to 52.6 from 52.9 and 3000^3 to 17.9 from 18.1. A narrow B keeps the wide
+pass of 1024 k steps it had, for the reason below.
+
+Past 32 MiB a part also keeps one even cut of the whole row range instead of
+claiming chunks. Each of a part's chunks packs B for its own rows: at 4096^3,
+where a part holds four chunks, that is twenty packs of the whole of B against
+two. Measured as a whole product, one cut per part is 14% faster than the
+chunked path at 4096^3, 24% at 4097^3, 17% at 3000^3 and 9% at 8192^3, all
+against main's binary in one interleaved run. The 32 MiB mark itself no longer
+moves the arrangement, only how deep and wide a pass packs.
 Rows and columns past the edge are masked off with predicates, so no load or
 store leaves the matrices. Each row of blocks enters streaming mode once, since
 turning ZA on costs about as much as a short block's arithmetic.
@@ -195,7 +205,7 @@ given, the shape picks one, from thread sweeps of 1 to 10:
 | under 4 Mflop | 1 | the wake-up and the join cost more than a second engine saves |
 | m up to 16, or k up to 32 | every performance core (10) | bound by memory: more cores keep more loads and stores in flight; 8x4096x4096 took 0.42 ms on 10 threads, 0.64 on 2 |
 | otherwise, under 10 Gflop | 2 | one per engine; 1024^3 took 1.02 to 1.27 ms on 2 threads and 1.11 to 1.55 on 10, with a third of the CPU time |
-| otherwise | 5 | 4096^3 took 55 to 65 ms on 5 threads, 58 to 67 on 4, 63 to 74 on 2 |
+| otherwise | 2 | one per engine, since a part's panel of B is what it pays for and a second part on the cluster shares its L2: 4096^3 took 48.5 ms on 2 threads, 53.1 on 4, 56.7 on 5, 63.5 on 3 and 61.1 on 10; 8192^3 388 on 2 against 430 on 5 |
 
 ## How the head-to-head is timed
 
@@ -468,11 +478,12 @@ Against Accelerate's fastest call, from the table:
   to 1.09 ms and widening the rule from 32 columns to 16 took 4096x24x4096
   from 2.42 to 1.12 ms, but closing the rest needs a product that reads A
   without transposing it.
-- **Square GEMM loses, 0.28 to 0.67 times.** Our square kernel keeps the four
+- **Square GEMM loses, 0.83 to 0.99 times.** Our square kernel keeps the four
   tiles busy only 60 to 70% of the time on one thread, and the helper threads
-  add packing work Accelerate shares. Small squares lose most: the packing,
-  the ZA entry per block row and the allocation are a large part of a call of
-  a few microseconds.
+  add packing work Accelerate shares. Measured apart on one thread at 4096^3,
+  the outer products alone are 70.5 ms, the same rate as the engine's peak,
+  and packing A and B adds 11.5, moving C 7.7 and the rest 5.3: the phases are
+  additive, where Accelerate overlaps them. Small squares lose least now.
 - **sdot loses below 65,536 elements**, 0.86 to 0.96 times, and ties or wins
   from there up. A call has a fixed cost past the 16.1 ns ZA entry: the
   partial sums leave ZA through memory and are added in normal mode, and at
