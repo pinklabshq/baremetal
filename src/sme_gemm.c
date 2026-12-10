@@ -100,6 +100,12 @@
 // with no prefetch and 1.03 ms with four segments of lookahead.
 #define PACK_AHEAD 64u
 
+// The smallest panel of B, in floats, that the parts pack between them: 256
+// KiB, what a 256^3 product asks for. Against packing it per part, 256^3 ran
+// 5.8% faster shared, while 128^3 to 200^3 (64 to 175 KiB) ran 3 to 9% slower,
+// the two meetings costing more than the half of the copy they save.
+#define SHARE_FLOATS 65536u
+
 typedef struct gemm_job {
     size_t m, n, k;
     const float *a, *b;
@@ -130,6 +136,14 @@ typedef struct gemm_job {
     // Whether each part takes an even cut of the blocks as one range, so that
     // a panel of B is packed once for the cut, instead of claiming chunks.
     int merge;
+    // How many parts the pool ran alongside each other, set by the run before
+    // the first part starts.
+    uint32_t at_once;
+    // The panel of B the parts pack between them and both multiply from, or
+    // null when each part keeps its own. Only a cut whose parts all run at
+    // once can share one, since they meet at a barrier over it.
+    float *shared_panel;
+    bm_sme_barrier bar;
 } gemm_job;
 
 // Packs rows [0, rows) of A's columns [p0, p0 + kc) so that step p holds
@@ -189,7 +203,10 @@ static inline void pack_b_block(float *dst, const float *src)
 
 // Packs columns [0, cols) of rows [0, kc) of B, row stride ldb, into blocks
 // of 32 columns, each holding its kc rows of 32 floats in turn, the columns
-// past cols zero.
+// past cols zero. panel_floats is the size of the whole panel the columns
+// belong to, which is what decides the copy: a part that packs a slice of a
+// panel another part packs the rest of passes the panel's size, so that a
+// panel past BIG_PANEL_FLOATS keeps the grouped copy whichever slice it packs.
 //
 // A panel of BIG_PANEL_FLOATS or more whose strip is a whole number of groups,
 // read from rows that start on a cache line, packs a group at a time, so a step
@@ -200,10 +217,11 @@ static inline void pack_b_block(float *dst, const float *src)
 // that do not start on a line split every 128-byte read in two, and 3000^3 ran
 // 4% slower and 2000^3 5% slower that way.
 static void pack_b(const float *b, size_t ldb, size_t kc, size_t cols,
-                   float *out)
+                   size_t panel_floats, float *out)
 {
     const size_t groups = PACK_B_GROUP * SQUARE;
-    if (kc * cols >= BIG_PANEL_FLOATS && cols % groups == 0 && ldb % SQUARE == 0 &&
+    if (panel_floats >= BIG_PANEL_FLOATS && cols % groups == 0 &&
+        ldb % SQUARE == 0 &&
         ((uintptr_t)b & (SQUARE * sizeof(float) - 1)) == 0) {
         for (size_t j0 = 0; j0 < cols; j0 += groups) {
             for (size_t p = 0; p < kc; p++) {
@@ -493,9 +511,11 @@ static int narrow_wide(size_t m, size_t n, size_t k)
     return m > TILE && k > 32 && n <= NARROW_COLS && flops >= 5.0e8;
 }
 
-// C rows [r0, r1) and columns [c0, c1) of the product.
-static void gemm_rect(const gemm_job *job, float *ap, size_t r0, size_t r1,
-                      size_t c0, size_t c1)
+// C rows [r0, r1) and columns [c0, c1) of the product. part is the index of
+// the part running it and share how many parts pack one panel of B between
+// them, or 0 when this part packs the whole panel itself.
+static void gemm_rect(gemm_job *job, float *ap, uint32_t part, uint32_t share,
+                      size_t r0, size_t r1, size_t c0, size_t c1)
 {
     const size_t n = job->n, k = job->k;
     if (r0 >= r1 || c0 >= c1) {
@@ -532,7 +552,15 @@ static void gemm_rect(const gemm_job *job, float *ap, size_t r0, size_t r1,
     }
     const size_t kcmax = job->kc;
     const size_t ncmax = job->nc;
-    float *panel = ap + kcmax * SQUARE;
+    // The columns of the panel each part packs, rounded up to whole blocks of
+    // 32 so the slices meet on block boundaries, and never narrower than one
+    // block: a panel of fewer columns than the parts have blocks is packed by
+    // the first part alone. The last slice holds the remainder.
+    const size_t share_cols =
+        share != 0
+            ? ((ncmax + share - 1) / share + SQUARE - 1) / SQUARE * SQUARE
+            : 0;
+    float *panel = share != 0 ? job->shared_panel : ap + kcmax * SQUARE;
     // A pass packs each block of its rows once into this buffer and every
     // strip multiplies from it.
     float *apass = job->a_pass_off ? ap + job->a_pass_off : NULL;
@@ -553,7 +581,17 @@ static void gemm_rect(const gemm_job *job, float *ap, size_t r0, size_t r1,
         }
         for (size_t jc = c0; jc < c1; jc += ncmax) {
             const size_t nc = c1 - jc < ncmax ? c1 - jc : ncmax;
-            pack_b(job->b + p0 * n + jc, n, kc, nc, panel);
+            if (share == 0) {
+                pack_b(job->b + p0 * n + jc, n, kc, nc, kc * nc, panel);
+            } else {
+                const size_t lo = part * share_cols;
+                const size_t hi = lo + share_cols < nc ? lo + share_cols : nc;
+                if (lo < hi) {
+                    pack_b(job->b + p0 * n + jc + lo, n, kc, hi - lo, kc * nc,
+                           panel + lo * kc);
+                }
+                bm_sme_barrier_wait(&job->bar);
+            }
             for (size_t i0 = r0; i0 < r1; i0 += SQUARE) {
                 const uint32_t rows =
                     (uint32_t)(r1 - i0 < SQUARE ? r1 - i0 : SQUARE);
@@ -570,12 +608,18 @@ static void gemm_rect(const gemm_job *job, float *ap, size_t r0, size_t r1,
                 square_panel(block, panel, job->c + i0 * n + jc, n, rows, nc,
                              kc, p0 > 0, stream_c && p0 + kc == k);
             }
+            if (share != 0) {
+                // Nothing packs the next panel until every part has read this
+                // one to the end.
+                bm_sme_barrier_wait(&job->bar);
+            }
         }
     }
 }
 
 // The work of blocks [first, last) of the split dimension, as one range of C.
-static void gemm_blocks(gemm_job *job, float *ap, size_t first, size_t last)
+static void gemm_blocks(gemm_job *job, float *ap, uint32_t part, uint32_t share,
+                        size_t first, size_t last)
 {
     const size_t span = job->split_rows ? job->m : job->n;
     const size_t align = job->split_rows ? SQUARE : WIDE_COLS;
@@ -585,13 +629,13 @@ static void gemm_blocks(gemm_job *job, float *ap, size_t first, size_t last)
     const size_t lo = first * align;
     const size_t hi = last * align < span ? last * align : span;
     if (job->split_rows) {
-        gemm_rect(job, ap, lo, hi, 0, job->n);
+        gemm_rect(job, ap, part, share, lo, hi, 0, job->n);
     } else {
-        gemm_rect(job, ap, 0, job->m, lo, hi);
+        gemm_rect(job, ap, part, share, 0, job->m, lo, hi);
     }
 }
 
-static void gemm_chunk(gemm_job *job, float *ap, size_t chunk)
+static void gemm_chunk(gemm_job *job, float *ap, uint32_t part, size_t chunk)
 {
     const size_t span = job->split_rows ? job->m : job->n;
     const size_t align = job->split_rows ? SQUARE : WIDE_COLS;
@@ -603,9 +647,9 @@ static void gemm_chunk(gemm_job *job, float *ap, size_t chunk)
     const size_t width = job->chunk_blocks * align;
     const size_t hi = lo + (room < width ? room : width);
     if (job->split_rows) {
-        gemm_rect(job, ap, lo, hi, 0, job->n);
+        gemm_rect(job, ap, part, 0, lo, hi, 0, job->n);
     } else {
-        gemm_rect(job, ap, 0, job->m, lo, hi);
+        gemm_rect(job, ap, part, 0, 0, job->m, lo, hi);
     }
 }
 
@@ -618,9 +662,18 @@ static void gemm_part(void *ctx, uint32_t index)
     // four chunks did with 128 row blocks, rounded up to 160. One range per
     // part also packs each panel of B once for the part instead of per chunk.
     if (job->merge) {
+        // The parts pack one panel of B between them only when every one of
+        // them is running: the parts that walk the same pass and strip then
+        // meet at the barrier over that panel. A run the pool gave fewer
+        // threads than parts on walks the rest one after another, and those
+        // meet nobody, so each packs the whole panel as before.
+        const uint32_t share =
+            job->shared_panel != NULL && job->at_once == job->parts
+                ? job->parts
+                : 0;
         const size_t first = (size_t)index * job->blocks / job->parts;
         const size_t last = (size_t)(index + 1) * job->blocks / job->parts;
-        gemm_blocks(job, ap, first, last);
+        gemm_blocks(job, ap, index, share, first, last);
         return;
     }
     for (uint32_t i = 0; i < job->parts; i++) {
@@ -631,7 +684,8 @@ static void gemm_part(void *ctx, uint32_t index)
             if (taken >= job->chunks_per_part) {
                 break;
             }
-            gemm_chunk(job, ap, (size_t)owner * job->chunks_per_part + taken);
+            gemm_chunk(job, ap, index, (size_t)owner * job->chunks_per_part +
+                                           taken);
         }
     }
 }
@@ -791,13 +845,15 @@ bm_status bm_sme_sgemm(size_t m, size_t n, size_t k, const float *a,
         job.merge ? (blocks + job.parts - 1) / job.parts
                   : (blocks + chunks - 1) / chunks;
     job.pack_floats = job.kc * SQUARE;
+    size_t panel_floats = 0;
     if (m > TILE) {
         // A panel of B pads its last block of columns to SQUARE, so the buffer
         // holds a whole number of them.
         const size_t cols = job.split_rows ? n : job.chunk_blocks * align;
         const size_t widest = cols < job.nc ? cols : job.nc;
         const size_t panel = (widest + SQUARE - 1) / SQUARE * SQUARE;
-        job.pack_floats += job.kc * panel;
+        panel_floats = job.kc * panel;
+        job.pack_floats += panel_floats;
     }
     // Only a pass that walks more than one strip gains: with one strip the
     // buffer adds a pass of reading the packed rows and saves the second pack
@@ -812,11 +868,30 @@ bm_status bm_sme_sgemm(size_t m, size_t n, size_t k, const float *a,
             job.pack_floats += pass_floats;
         }
     }
-    job.packs = malloc((job.pack_floats * job.parts + 1) * sizeof(float));
+    // Two parts of one cut pack the same panel of B, so one buffer for it,
+    // packed half each, saves the second pack. That is the cut by rows alone:
+    // parts cut by columns walk different strips and read the panel apart. Only
+    // the square path, whose panels are the cost, and only for a panel big
+    // enough that the two meetings over it cost less than the copy they save.
+    // The parts only use it when the run reports every one of them running, so
+    // each also keeps the panel in its own buffer for a run that does not.
+    // Every part has to reach the meetings: the last part's rows can be one
+    // short block, and 16 rows or fewer take the wide path, which never meets
+    // the others (48x48x1000 on two threads waited forever).
+    const size_t last_rows =
+        m - (size_t)(job.parts - 1) * blocks / job.parts * SQUARE;
+    const int share = job.merge && job.split_rows && job.parts > 1 &&
+                      last_rows > TILE &&
+                      panel_floats >= SHARE_FLOATS;
+    const size_t shared_floats = share ? panel_floats : 0;
+    job.packs = malloc((job.pack_floats * job.parts + shared_floats + 1) *
+                       sizeof(float));
     if (job.packs == NULL) {
         return BM_ERR_MEMORY;
     }
-    bm_sme_pool_run(gemm_part, &job, job.parts);
+    job.shared_panel = share ? job.packs + job.pack_floats * job.parts : NULL;
+    bm_sme_barrier_init(&job.bar, job.parts);
+    bm_sme_pool_run_report(gemm_part, &job, job.parts, &job.at_once);
     free(job.packs);
     return BM_OK;
 }

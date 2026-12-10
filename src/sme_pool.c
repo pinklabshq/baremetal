@@ -71,10 +71,13 @@ static uint32_t start_helpers(uint32_t want)
     return pool_started;
 }
 
-void bm_sme_pool_run(void (*part)(void *ctx, uint32_t index), void *ctx,
-                     uint32_t parts)
+void bm_sme_pool_run_report(void (*part)(void *ctx, uint32_t index), void *ctx,
+                            uint32_t parts, uint32_t *at_once)
 {
     if (parts <= 1 || pthread_mutex_trylock(&pool_owner) != 0) {
+        if (at_once != NULL) {
+            *at_once = 1;
+        }
         for (uint32_t i = 0; i < parts; i++) {
             part(ctx, i);
         }
@@ -83,6 +86,11 @@ void bm_sme_pool_run(void (*part)(void *ctx, uint32_t index), void *ctx,
     const uint32_t helpers = start_helpers(parts - 1 < HELPERS ? parts - 1
                                                                : HELPERS);
     const uint32_t pooled = helpers + 1 < parts ? helpers + 1 : parts;
+    // Set before the call count that starts the parts, so a helper reads it
+    // through the release that wakes it.
+    if (at_once != NULL) {
+        *at_once = pooled;
+    }
     atomic_store_explicit(&pool_part, part, memory_order_relaxed);
     atomic_store_explicit(&pool_ctx, ctx, memory_order_relaxed);
     atomic_store_explicit(&pool_done, 0, memory_order_relaxed);
@@ -102,4 +110,42 @@ void bm_sme_pool_run(void (*part)(void *ctx, uint32_t index), void *ctx,
            pooled) {
     }
     pthread_mutex_unlock(&pool_owner);
+}
+
+void bm_sme_pool_run(void (*part)(void *ctx, uint32_t index), void *ctx,
+                     uint32_t parts)
+{
+    bm_sme_pool_run_report(part, ctx, parts, NULL);
+}
+
+void bm_sme_barrier_init(bm_sme_barrier *barrier, uint32_t parts)
+{
+    atomic_store_explicit(&barrier->state, 0, memory_order_relaxed);
+    barrier->parts = parts;
+}
+
+void bm_sme_barrier_wait(bm_sme_barrier *barrier)
+{
+    // The round this part is about to complete. It cannot have turned over
+    // yet, since that needs this part's own arrival.
+    const uint64_t round = atomic_load_explicit(&barrier->state,
+                                                memory_order_acquire) >>
+                           BM_SME_BARRIER_ROUND_SHIFT;
+    const uint64_t arrived =
+        (atomic_fetch_add_explicit(&barrier->state, 1, memory_order_acq_rel) +
+         1) &
+        0xffffffffu;
+    if (arrived == barrier->parts) {
+        // Clearing the count and turning the round over is one exchange, so a
+        // part that arrives for the next round finds the word ready for it.
+        atomic_fetch_add_explicit(
+            &barrier->state,
+            (UINT64_C(1) << BM_SME_BARRIER_ROUND_SHIFT) - barrier->parts,
+            memory_order_release);
+        return;
+    }
+    while ((atomic_load_explicit(&barrier->state, memory_order_acquire) >>
+            BM_SME_BARRIER_ROUND_SHIFT) == round) {
+        __asm__ volatile("yield");
+    }
 }

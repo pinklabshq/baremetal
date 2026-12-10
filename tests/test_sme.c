@@ -266,6 +266,10 @@ static void test_gemm(void)
         // Columns cut into strips of unequal width, and a k that goes in more
         // than one pass, with the last block of rows and columns past the end.
         {700, 700, 900, 0},    {512, 1024, 700, 2},  {96, 1600, 1200, 3},
+        // A last part of 16 rows or fewer, which takes the wide path, so the
+        // parts must not meet over a shared panel of B.
+        {48, 48, 1000, 0},     {48, 48, 1000, 2},    {40, 40, 600, 2},
+        {304, 304, 1000, 10},
     };
     failed = 0;
     for (size_t s = 0; s < sizeof merged / sizeof merged[0]; s++) {
@@ -337,6 +341,100 @@ static void test_pool_join(void)
     }
 }
 
+// What a part saw the pool report about its own run, and what it did with it.
+typedef struct barrier_probe {
+    bm_sme_barrier bar;
+    uint32_t parts;   // the part count the run was asked for
+    uint32_t at_once; // the report the run gave, read by every part
+    uint32_t rounds;
+    uint32_t met;     // waits on the barrier, all parts together
+    uint32_t skipped; // parts that found the run serial and packed alone
+} barrier_probe;
+
+// A part that meets the others between rounds, as the parts of a product that
+// share one panel of B do. It only ever waits on the barrier when the run
+// reported every part running: a part the run walked after the others would
+// wait for somebody who has already finished.
+static void barrier_part(void *ctx, uint32_t index)
+{
+    barrier_probe *probe = ctx;
+    (void)index;
+    if (probe->at_once != probe->parts) {
+        __atomic_fetch_add(&probe->skipped, 1, __ATOMIC_RELAXED);
+        return;
+    }
+    for (uint32_t r = 0; r < probe->rounds; r++) {
+        bm_sme_barrier_wait(&probe->bar);
+        __atomic_fetch_add(&probe->met, 1, __ATOMIC_RELAXED);
+        bm_sme_barrier_wait(&probe->bar);
+    }
+}
+
+// The same run started from inside a part of another: the pool's parts all
+// belong to the outer call, so the inner one reports itself serial, and its
+// parts must pack alone rather than wait for a part that will never run.
+static void nested_barrier_part(void *ctx, uint32_t index)
+{
+    barrier_probe *probe = ctx;
+    if (index == 0) {
+        bm_sme_pool_run_report(barrier_part, probe, probe->parts,
+                               &probe->at_once);
+    }
+}
+
+// A run of parts that all run at once reports that, and the parts meet at the
+// barrier without losing each other. A run started from inside a part of it
+// reports itself serial instead of waiting for threads it cannot have, and its
+// parts pack alone, which is what keeps a barrier from deadlocking.
+static void test_pool_barrier(void)
+{
+    for (uint32_t parts = 2; parts <= 5; parts++) {
+        barrier_probe probe = {.parts = parts, .rounds = 4};
+        bm_sme_barrier_init(&probe.bar, parts);
+        bm_sme_pool_run_report(barrier_part, &probe, parts, &probe.at_once);
+        CHECK(probe.at_once == parts);
+        // One count each round, and two waits: a part left behind at any of
+        // the waits would change the count or never return.
+        CHECK(probe.met == parts * probe.rounds);
+        CHECK(probe.bar.state >> BM_SME_BARRIER_ROUND_SHIFT ==
+              (uint64_t)probe.rounds * 2);
+        CHECK(probe.skipped == 0);
+
+        barrier_probe nested = {.parts = parts, .rounds = 4};
+        bm_sme_barrier_init(&nested.bar, parts);
+        bm_sme_pool_run(nested_barrier_part, &nested, 2);
+        CHECK(nested.at_once == 1);
+        CHECK(nested.met == 0);
+        CHECK(nested.skipped == parts);
+    }
+}
+
+// A product the pool runs on the calling thread alone, one part after another,
+// packs its own panel of B for each part. That is the path a call takes when
+// the helpers belong to another caller, and it must neither deadlock on the
+// barrier the parts meet at when they share a panel nor change an entry of C.
+typedef struct nested_gemm {
+    size_t m, n, k;
+    int failed;
+} nested_gemm;
+
+static void nested_gemm_part(void *ctx, uint32_t index)
+{
+    nested_gemm *job = ctx;
+    if (index == 0) {
+        // This part holds the pool, so the product here has no helpers of its
+        // own and runs its parts in order.
+        job->failed = check_gemm(job->m, job->n, job->k, 2);
+    }
+}
+
+static void test_gemm_pool_busy(void)
+{
+    nested_gemm runs = {.m = 512, .n = 512, .k = 512};
+    bm_sme_pool_run(nested_gemm_part, &runs, 2);
+    CHECK(runs.failed == 0);
+}
+
 int main(void)
 {
     if (!bm_sme_present()) {
@@ -353,6 +451,8 @@ int main(void)
     test_sdot_exact();
     test_gemm();
     test_pool_join();
+    test_pool_barrier();
+    test_gemm_pool_busy();
     if (failures != 0) {
         fprintf(stderr, "%d checks failed\n", failures);
         return 1;
