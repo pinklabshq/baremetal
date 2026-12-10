@@ -211,23 +211,21 @@ given, the shape picks one, from thread sweeps of 1 to 10:
 
 A 4096^3 product on two threads, one per engine, with phases of its pass
 switched off in a scratch build. A block of calls' best time, three blocks, in
-one hold:
+one hold, re-measured with the pack of A paid once a pass:
 
-| what the call does | time | phase |
-|---|---|---|
-| the whole product | 49.6 ms | |
-| no transposing copy of A | 42.8 ms | pack of A 6.8 ms |
-| no packed panel of B | 45.3 to 47.0 ms | pack of B 3.0 to 4.3 ms |
-| no load or store of C | 45.7 ms | C 3.9 ms |
+| what the call does | 4096^3 | phase | 2048^3 | phase |
+|---|---|---|---|---|
+| the whole product | 45.7 ms | | 5.98 ms | |
+| no transposing copy of A | 45.4 ms | pack of A 0.3 ms | 6.01 ms | none |
+| no packed panel of B | 41.5 ms | pack of B 4.2 ms | 5.00 ms | pack of B 0.98 ms |
+| no load or store of C | 40.0 ms | C 5.7 ms | 5.14 ms | C 0.84 ms |
 
-The outer products and the rest take the remaining 34.6 ms, about the
+The outer products and the rest take the remaining 35.6 ms, about the
 engine's peak rate: at 1.9 TFLOPS an engine needs 36 ms for its half of the
-product, so the phases overlap a little rather than adding exactly. The pack
-of A is the largest of the three costs above the multiply, and the only one
-the budget paid four times over: four column strips at this size, each
-transposing the same 32 MiB of A. It is now paid once a pass, which
-is the section below; less traffic in that copy, not a second core running it,
-is where the time is.
+product, so the phases overlap a little rather than adding exactly. Paying for
+A once a pass took that copy from 6.8 ms to below the resolution of this
+measurement, which leaves the panel of B and the moves of C as the two costs
+above the multiply. The section after the next one covers the panel of B.
 
 That second core is the obvious place to put it, since a cluster has five
 performance cores and one engine, so four of them are idle while the engine
@@ -292,6 +290,53 @@ are `n` floats apart unpacked, so a step costs a cache line of its own instead
 of sharing one with a step of the same row. Timed against the packed panel in
 one hold, 4096^3 ran 154 to 160 ms against 46, and 2048^3 6.3 to 6.6 against
 5.9. The panel stays.
+
+## A cheaper copy into the panel of B
+
+The copy into the panel of B walked one block of 32 columns at a time, so one
+step read one cache line of every row of the panel and came back to a row only
+after the whole panel had been walked: at 4096^3, where a strip is 1024
+columns, that is 32 trips over each row in 128-byte pieces, with no stream for
+the prefetcher to follow. A large panel now packs four blocks together, so a
+step reads 512 bytes of a row, and writes each block with a non-temporal store
+(`stnp`), so the line it writes skips the read for ownership a cached store
+pays first. The panel's layout is unchanged.
+
+Three conditions decide which copy a panel takes, each from a shape that lost
+without it:
+
+- the panel is past `PANEL_FLOATS` (2 MiB), the size a part's share of L2
+  holds. A smaller panel is read back from L2 by the multiply, and a store
+  that skips the cache sends it to memory instead: 1536^3 ran 3% slower and
+  2048^3 1% slower that way;
+- the rows of B start on a cache line (`ldb` a multiple of 32 floats, B
+  aligned). Otherwise every 128-byte read spans two lines: 3000^3 ran 4%
+  slower and 2000^3 5% slower;
+- the strip is a whole number of groups, so one strip is never two patterns.
+
+Against main's binary, alternating in one hold, ours in ms (median of three,
+two at 8192^3):
+
+| shape | main | the large-panel copy |
+|---|---|---|
+| 4096^3 | 45.59 | 44.83 (-1.7%) |
+| 8192^3 | 357.7 | 347.7 (-2.8%) |
+| 3072^3 | 19.72 to 20.69 | 20.01 to 20.12 (inside main's spread) |
+| 4097^3, 3000^3, 2560^3, 2048^3, 1536^3, 1024^3, 768^3 | | level |
+
+The width was swept at 4096^3 with ordinary stores: 32 columns a step 45.2 ms,
+64 44.8, 128 44.7, 256 44.5, against main's 45.4 to 45.5 in the same hold; the
+store at 1024^3 ran 709 us ordinary against 669 non-temporal, a gain the first
+condition gives up for 1536^3 and 2048^3's sake.
+
+Walking B row by row instead, so the copy has one read stream and scatters into
+the panel, is 24% slower at 2048^3 and 3.8% slower at 4096^3: sixteen write
+streams cost more than the read gather saves.
+
+A deeper pass for any call of two parts or fewer, since each part has its
+cluster's L2 to itself, was measured and not kept: it ran 1500^3 3.5% faster
+and 768^3, 1024^3 and 2048^3 1 to 2% faster, but 1536^3 2.5% slower and
+2000^3 2% slower, and the part count cannot tell those shapes apart.
 
 ## How the head-to-head is timed
 
@@ -584,12 +629,13 @@ Against Accelerate's fastest call, from the table:
   to 1.09 ms and widening the rule from 32 columns to 16 took 4096x24x4096
   from 2.42 to 1.12 ms, but closing the rest needs a product that reads A
   without transposing it.
-- **Square GEMM loses, 0.83 to 0.99 times.** Our square kernel keeps the four
-  tiles busy only 60 to 70% of the time on one thread, and the helper threads
-  add packing work Accelerate shares. Measured apart on one thread at 4096^3,
-  the outer products alone are 70.5 ms, the same rate as the engine's peak,
-  and packing A and B adds 11.5, moving C 7.7 and the rest 5.3: the phases are
-  additive, where Accelerate overlaps them. Small squares lose least now.
+- **Square GEMM ties or loses, 0.85 to 1.03 times.** At 4096^3 it is 0.91 to
+  0.93 and at 2048^3 0.85 to 0.87. The phases are additive where Accelerate
+  overlaps them: switched off one at a time on two threads at 4096^3, the panel
+  of B costs 4.2 ms, moving C 5.7 and the pack of A 0.3, and what remains of
+  the 45.7 ms call, 35.6 ms, is about the engine's peak rate for the outer
+  products. At 2048^3 that remainder is 4.6 ms of 5.8, so there the loss is
+  mostly the engine's own rate.
 - **sdot loses below 65,536 elements**, 0.86 to 0.96 times, and ties or wins
   from there up. A call has a fixed cost past the 16.1 ns ZA entry: the
   partial sums leave ZA through memory and are added in normal mode, and at
