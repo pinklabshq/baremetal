@@ -121,15 +121,25 @@ static void test_plan_limits(void)
     CHECK(plan.passes[2].tiles_n == 64 && plan.passes[2].groups == 64);
     CHECK(plan.edge_m && plan.edge_n && plan.edge_k);
 
-    // One narrow part and no other: only that part takes a dispatch.
+    // A part narrower than the tile's own blocks cost of rereading A and B:
+    // one dispatch over all of C, whose blocks past the edge do the padding's
+    // worth of arithmetic instead.
     CHECK(bm_gemm_plan_make(4096, 4104, 4096, &tile, 4, &plan) == BM_OK);
-    CHECK(plan.pass_count == 2);
-    CHECK(plan.passes[1].col0 == 4096 && plan.passes[1].cols == 8);
-    CHECK(plan.passes[1].tile.bn == 8 && plan.passes[1].groups == 64);
+    CHECK(plan.pass_count == 1 && plan.passes[0].tiles_n == 65);
     CHECK(bm_gemm_plan_make(4104, 4096, 4096, &tile, 4, &plan) == BM_OK);
-    CHECK(plan.pass_count == 2);
-    CHECK(plan.passes[1].row0 == 4096 && plan.passes[1].rows == 8);
-    CHECK(plan.passes[1].tile.bm == 8 && plan.passes[1].groups == 64);
+    CHECK(plan.pass_count == 1 && plan.passes[0].tiles_m == 65);
+    CHECK(bm_gemm_plan_make(1100, 900, 700, &tile, 4, &plan) == BM_OK);
+    CHECK(plan.pass_count == 1 && plan.passes[0].tiles_m == 18 &&
+          plan.passes[0].tiles_n == 15);
+    CHECK(bm_gemm_plan_make(1100, 900, 700, &tile, 2, &plan) == BM_OK);
+    CHECK(plan.pass_count == 1);
+    // A part of one block row of a product that size: the part blocks read A
+    // and B again for less than the padding would cost, so they take a
+    // dispatch each.
+    CHECK(bm_gemm_plan_make(4097, 4097, 4097, &tile, 2, &plan) == BM_OK);
+    CHECK(plan.pass_count == 3);
+    CHECK(bm_gemm_plan_make(4097, 4097, 4097, &tile, 4, &plan) == BM_OK);
+    CHECK(plan.pass_count == 3);
 
     // Parts too wide to narrow either way run as one dispatch.
     CHECK(bm_gemm_plan_make(4096, 4136, 4096, &tile, 4, &plan) == BM_OK);

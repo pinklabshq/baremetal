@@ -234,6 +234,25 @@ bm_status bm_gemm_plan_make(uint64_t m, uint64_t n, uint64_t k,
         plan->pass_count = (uint32_t)add_pass(&plan->passes[0], tile, 0, 0, m, n);
         return plan->pass_count == 0 || !passes_fit(plan) ? BM_ERR_ARG : BM_OK;
     }
+    // Covering C in one dispatch leaves the blocks on the last block row and
+    // column multiplying rows and columns of C that fall outside it: the
+    // padding the tile rounds m and n up to. Their part blocks instead read A
+    // and B a second time. Take whichever the measurements below make cheaper.
+    const uint64_t padded_m = (uint64_t)blocks(m, tile->bm) * tile->bm;
+    const uint64_t padded_n = (uint64_t)blocks(n, tile->bn) * tile->bn;
+    const double waste_flops =
+        2.0 * (double)k * ((double)padded_m * (double)padded_n - (double)m * (double)n);
+    const double restream_bytes =
+        (double)element_bytes * ((double)m * (double)k + (double)k * (double)n);
+    const double effective_flops = element_bytes == 2 ? 7.2e12 : 6.4e12;
+    const double stream_bytes = 247e9;
+    const double dispatch_ns = 2.0 * 8e3;
+    const double waste_ns = waste_flops / effective_flops * 1e9;
+    const double part_ns = restream_bytes / stream_bytes * 1e9 + dispatch_ns;
+    if (waste_ns <= part_ns) {
+        plan->pass_count = (uint32_t)add_pass(&plan->passes[0], tile, 0, 0, m, n);
+        return plan->pass_count == 0 || !passes_fit(plan) ? BM_ERR_ARG : BM_OK;
+    }
     const bm_gemm_tile part_m =
         narrow_m ? part_tile(tile, up_to_8(edge_m), 0) : *tile;
     const bm_gemm_tile part_n =

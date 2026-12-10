@@ -34,16 +34,25 @@ threadgroup per bm by bn block of C.
   `simdgroup_half8x8` and accumulate into the float32 sums. The host writes
   these statements for the tile, one named variable per sum, as `#define`
   lines ahead of the kernel's source (see the cliff below).
-- **Edges.** The blocks the tile divides evenly go in one dispatch. The blocks
-  the last block column and the last block row leave part-used go in two more,
-  each with a tile narrowed to what it covers: the part rounded up to the next
-  8 by 8 matrix, one simdgroup across it, so a column one element wide
-  multiplies 8 elements wide instead of the tile's 64. A part wider than half
-  the tile keeps the tile, and a product whose parts are both that wide runs as
-  one dispatch, since a dispatch of its own would cost more than the waste it
-  saves. Within a pass a block that still runs past the edge takes the
-  bounds-checked load that fills the missing elements with 0, decided per
-  threadgroup per step. Every staged row stays 4-element aligned, and a device
+- **Edges.** A product the tile does not divide evenly has two ways to cover
+  its last block row and column, and the plan takes the cheaper one:
+  - **Folded**: one dispatch over all of C, whose blocks past the edge run the
+    bounds-checked load that fills the missing elements with 0, decided per
+    threadgroup per step, and store only the rows and columns inside C. A and
+    B then stream once, and the blocks past the edge multiply up to a tile of
+    rows and columns that C does not have.
+  - **Part passes**: the blocks the tile divides evenly go in one dispatch,
+    then the last block column and the last block row in two more, each with a
+    tile narrowed to what it covers (the part rounded up to the next 8 by 8
+    matrix, one simdgroup across it), so a column one element wide multiplies
+    8 elements wide. Those two read A and B a second time, but do no
+    arithmetic for rows and columns C does not have.
+
+  `bm_gemm_plan_make` compares the two with measured rates: the padding costs
+  `2 k (padded area - m n)` flops at 6.4 TFLOPS in float32 and 7.2 in float16,
+  and a second read costs `element_bytes (m k + k n)` bytes at 247 GB/s plus a
+  dispatch each. A part wider than half the tile keeps the tile in either
+  case. Every staged row stays 4-element aligned, and a device
   load is a `packed_float4` or a `packed_half4` rather than a `float4` or a
   `half4`: a packed vector needs only its element's alignment, 4 bytes or 2, so
   a row that starts at an odd number of elements still loads as vectors and odd
@@ -471,6 +480,24 @@ Giving the part blocks a tile of their own recovers most of the first of those:
 ours reads 6.29 TFLOPS at 4097³ against MPS's 6.58 (0.956, from 6.19 and
 0.948), and 7.25 against 7.22 in float16. The unaligned rows still cost both
 sides, and the part blocks still read a block row of A for one column of C.
+
+Why 4097 cubed keeps the part passes: folding it in adds 4.3 GFLOP of padding
+(the 4160 by 4160 blocks of C the tile rounds it up to) against the 134 MB of
+A and B the part passes read again, 666 µs against 543. At that size the
+padding wins by a quarter of a percent, 21.83 ms folded against 21.81 with the
+part passes, and 19.19 against 18.87 in float16. Below it the trade goes the
+other way and the two extra dispatches help it: 2049 cubed is level, and
+1100x900x700 reads 0.911 of the part passes' time folded, 33x65x17 0.36 and
+5x300x77 0.39.
+
+A guarded kernel that skips the 8 by 8 bands of C starting past the edge was
+built and measured as an alternative to the plain fold: same inputs, same
+routing, the guards behind a compile-time flag so a product the tile divides
+evenly compiled the source the fast path was measured as. It costs 4 to 6
+percent on every block of a product that has an edge, interior blocks
+included, and about 2.5 times on the blocks past it, so it is not in the tree:
+4097 cubed read 22.73 ms against that branch's own 21.82, 1000 cubed 440 µs
+against 345.
 
 **float16 4096x4096x17** was the weakest shape, 0.66 of MPS, and the store path
 was the whole of it: eight and then twelve tiles tried under the old path stayed

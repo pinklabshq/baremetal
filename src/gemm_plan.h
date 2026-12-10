@@ -118,9 +118,12 @@ typedef struct bm_gemm_plan {
 
 // Plans C (m by n) = A (m by k) B (k by n) with tile. The kernel indexes
 // with 32-bit integers, so every matrix must hold fewer than 2^32 elements.
-// The blocks tile divides evenly go in the first pass, the last block column
-// in the second and the last block row in the third, each part with a tile
-// narrowed to what it covers when that is worth a dispatch.
+// A product the tile divides evenly takes one dispatch. One it does not either
+// takes one dispatch over all of C, whose blocks past the edge work out rows
+// and columns C does not have, or takes the blocks tile divides evenly and the
+// last block column and row in dispatches of their own with tiles narrowed to
+// what those cover: whichever the two costs less, by the rates docs/gpu-gemm.md
+// records.
 // Returns BM_OK, or BM_ERR_ARG for a null argument, a zero dimension, a
 // matrix too large or a tile bm_gemm_tile_check refuses.
 bm_status bm_gemm_plan_make(uint64_t m, uint64_t n, uint64_t k,
