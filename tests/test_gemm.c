@@ -37,8 +37,15 @@ static void test_tile_check(void)
     CHECK(bm_gemm_tile_threads(&good) == 128);
     // Two stages of 64 rows of 20 and 16 rows of 68.
     CHECK(bm_gemm_tile_memory(&good, 4) == (64 * 20 + 16 * 68) * 4 * 2);
+    // Half of the 64 by 64 block of C that a float16 threadgroup holds is
+    // smaller than the staged blocks of this deep tile.
     CHECK(bm_gemm_tile_memory(&good, 2) == (64 * 20 + 16 * 68) * 2 * 2);
-    // One stage of 8 by 8 rows is smaller than 4 simdgroups' 8 by 8 floats.
+    // One stage of 8 by 8 rows is smaller than the 16 by 16 block of C a
+    // float16 threadgroup holds.
+    // With one simdgroup down the block, half the block is not whole rows of
+    // simdgroups, so a float16 threadgroup holds all 64 rows of C at once.
+    bm_gemm_tile tall = {64, 64, 16, 1, 2, 4, 8, 2};
+    CHECK(bm_gemm_tile_memory(&tall, 2) == 64 * 68 * 4);
     bm_gemm_tile small = {16, 16, 8, 2, 2, 0, 1, 1};
     CHECK(bm_gemm_tile_memory(&small, 2) == 4 * 64 * 4);
     bm_gemm_tile deep = {64, 64, 64, 2, 2, 4, 8, 1};

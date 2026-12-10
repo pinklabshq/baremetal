@@ -27,10 +27,15 @@ static const char gemm_source[] =
     "#define B_OWNS(idx) (B_TOTAL % THREADS == 0 || (idx) < B_TOTAL)\n"
     "#define STAGE_ELEMS (GEMM_BM * LDA + GEMM_BK * LDB)\n"
     "#define STAGED_ELEMS (STAGE_ELEMS * GEMM_STAGES)\n"
-    "#define OUT_FLOATS (GEMM_SGM * GEMM_SGN * 64)\n"
+    "#define C_STRIDE (GEMM_BN + GEMM_PAD)\n"
+    "#define C_BAND (GEMM_BM > 32 && GEMM_BK > 8 && GEMM_SGM % 2 == 0 \\\n"
+    "                    ? GEMM_BM / 2 : GEMM_BM)\n"
+    "#define C_ROUNDS (GEMM_BM / C_BAND)\n"
+    "#define OUT_SLOTS (GEMM_DIRECT ? GEMM_SGM * GEMM_SGN * 64 : C_BAND * C_STRIDE)\n"
     "\n"
     "typedef GEMM_T T;\n"
     "typedef vec<T, 4> T4;\n"
+    "typedef vec<GEMM_OUT, 8> T8;\n"
     "\n"
     "struct gemm_shape {\n"
     "    uint m;\n"
@@ -85,13 +90,14 @@ static const char gemm_source[] =
     "    }\n"
     "}\n"
     "\n"
+    "#if GEMM_DIRECT\n"
     "static inline void store_sum(simdgroup_matrix<float, 8, 8> sum,\n"
-    "                             device GEMM_OUT *c, constant gemm_shape &s,\n"
+    "                             device float *c, constant gemm_shape &s,\n"
     "                             uint r0, uint c0, threadgroup float *mine,\n"
     "                             ushort slot)\n"
     "{\n"
-    "    if (GEMM_DIRECT && r0 + 8 <= s.m && c0 + 8 <= s.n) {\n"
-    "        simdgroup_store(sum, (device float *)c + r0 * s.n + c0, s.n);\n"
+    "    if (r0 + 8 <= s.m && c0 + 8 <= s.n) {\n"
+    "        simdgroup_store(sum, c + r0 * s.n + c0, s.n);\n"
     "        return;\n"
     "    }\n"
     "    if (r0 >= s.m || c0 >= s.n) {\n"
@@ -99,28 +105,49 @@ static const char gemm_source[] =
     "    }\n"
     "    simdgroup_store(sum, mine, 8);\n"
     "    simdgroup_barrier(mem_flags::mem_threadgroup);\n"
-    "    if (GEMM_DIRECT == 0 && r0 + 8 <= s.m && c0 + 8 <= s.n &&\n"
-    "        s.n % 4 == 0) {\n"
-    "        if (slot < 16) {\n"
-    "            uint row = slot >> 1;\n"
-    "            uint col = (slot & 1) * 4;\n"
-    "            threadgroup const float *e = mine + row * 8 + col;\n"
-    "            *(device GEMM_P4 *)(c + (r0 + row) * s.n + c0 + col) =\n"
-    "                GEMM_P4(GEMM_OUT(e[0]), GEMM_OUT(e[1]), GEMM_OUT(e[2]),\n"
-    "                        GEMM_OUT(e[3]));\n"
-    "        }\n"
-    "        simdgroup_barrier(mem_flags::mem_threadgroup);\n"
-    "        return;\n"
-    "    }\n"
     "    for (uint e = slot; e < 64; e += 32) {\n"
     "        uint r = r0 + e / 8;\n"
     "        uint col = c0 + e % 8;\n"
     "        if (r < s.m && col < s.n) {\n"
-    "            c[r * s.n + col] = GEMM_OUT(mine[e]);\n"
+    "            c[r * s.n + col] = mine[e];\n"
     "        }\n"
     "    }\n"
     "    simdgroup_barrier(mem_flags::mem_threadgroup);\n"
     "}\n"
+    "#else\n"
+    "static inline void keep_sum(simdgroup_matrix<float, 8, 8> sum,\n"
+    "                            threadgroup float *cblk, uint row, uint col)\n"
+    "{\n"
+    "    simdgroup_store(sum, cblk + row * C_STRIDE + col, C_STRIDE);\n"
+    "}\n"
+    "\n"
+    "static inline void store_band(device GEMM_OUT *c, constant gemm_shape &s,\n"
+    "                              threadgroup const float *cblk, uint r0,\n"
+    "                              uint c0, ushort tid)\n"
+    "{\n"
+    "    uint per_row = GEMM_BN / 8;\n"
+    "    if (r0 + C_BAND <= s.m && c0 + GEMM_BN <= s.n && s.n % 8 == 0) {\n"
+    "        for (uint idx = tid; idx < C_BAND * per_row; idx += THREADS) {\n"
+    "            uint lr = idx / per_row;\n"
+    "            uint lc = (idx - lr * per_row) * 8;\n"
+    "            threadgroup const float *e = cblk + lr * C_STRIDE + lc;\n"
+    "            *(device T8 *)(c + (r0 + lr) * s.n + c0 + lc) =\n"
+    "                T8(GEMM_OUT(e[0]), GEMM_OUT(e[1]), GEMM_OUT(e[2]),\n"
+    "                   GEMM_OUT(e[3]), GEMM_OUT(e[4]), GEMM_OUT(e[5]),\n"
+    "                   GEMM_OUT(e[6]), GEMM_OUT(e[7]));\n"
+    "        }\n"
+    "        return;\n"
+    "    }\n"
+    "    for (uint idx = tid; idx < C_BAND * GEMM_BN; idx += THREADS) {\n"
+    "        uint lr = idx / GEMM_BN;\n"
+    "        uint lc = idx - lr * GEMM_BN;\n"
+    "        if (r0 + lr < s.m && c0 + lc < s.n) {\n"
+    "            c[(r0 + lr) * s.n + c0 + lc] =\n"
+    "                GEMM_OUT(cblk[lr * C_STRIDE + lc]);\n"
+    "        }\n"
+    "    }\n"
+    "}\n"
+    "#endif\n"
     "\n"
     "kernel void gemm(device const T *a [[buffer(0)]],\n"
     "                 device const T *b [[buffer(1)]],\n"
@@ -130,9 +157,9 @@ static const char gemm_source[] =
     "                 ushort tid [[thread_index_in_threadgroup]],\n"
     "                 ushort sg [[simdgroup_index_in_threadgroup]])\n"
     "{\n"
-    "    threadgroup float smem[STAGED_ELEMS * sizeof(T) / 4 > OUT_FLOATS\n"
+    "    threadgroup float smem[STAGED_ELEMS * sizeof(T) / 4 > OUT_SLOTS\n"
     "                               ? STAGED_ELEMS * sizeof(T) / 4\n"
-    "                               : OUT_FLOATS];\n"
+    "                               : OUT_SLOTS];\n"
     "    threadgroup T *stage = (threadgroup T *)smem;\n"
     "\n"
     "    uint span = GEMM_SWIZZLE * s.tiles_n;\n"
@@ -241,11 +268,25 @@ static const char gemm_source[] =
     "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
     "    }\n"
     "\n"
+    "#if GEMM_DIRECT\n"
     "    uint out_row = row0 + sg_row * WM;\n"
     "    uint out_col = col0 + sg_col * WN;\n"
     "    threadgroup float *mine = smem + sg * 64;\n"
     "    ushort slot = tid % 32;\n"
     "    GEMM_STORE_SUMS\n"
+    "#else\n"
+    "    threadgroup float *cblk = smem;\n"
+    "    uint cb_col = sg_col * WN;\n"
+    "    for (uint h = 0; h < C_ROUNDS; h++) {\n"
+    "        uint cb_row = sg_row * WM - h * C_BAND;\n"
+    "        if (cb_row < C_BAND) {\n"
+    "            GEMM_STORE_SUMS\n"
+    "        }\n"
+    "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+    "        store_band(c, s, cblk, row0 + h * C_BAND, col0, tid);\n"
+    "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+    "    }\n"
+    "#endif\n"
     "}\n";
 
 // The direct kernel for a small product: one 8 by 8 block of C per simdgroup,
@@ -364,10 +405,11 @@ typedef struct gemm_shift_shape {
 
 // The kernel's source for tile: gemm_source after the statements that
 // declare, multiply and store one simdgroup's 8 by 8 sums, with one named
-// variable per sum. The same sums kept in an array ran ten times slower once
-// a simdgroup held 16 of them in float32. They are #define lines rather than
-// preprocessor options, which cannot hold spaces.
-static NSString *tile_source(const bm_gemm_tile *tile)
+// variable per sum. A float16 product keeps its sums in the threadgroup block
+// of C instead of writing each of them out. The same sums kept in an array ran
+// ten times slower once a simdgroup held 16 of them in float32. They are
+// #define lines rather than preprocessor options, which cannot hold spaces.
+static NSString *tile_source(const bm_gemm_tile *tile, int half)
 {
     uint32_t rows = tile->bm / tile->sg_m / 8;
     uint32_t cols = tile->bn / tile->sg_n / 8;
@@ -382,9 +424,15 @@ static NSString *tile_source(const bm_gemm_tile *tile)
             [declare appendFormat:@"simdgroup_matrix<float, 8, 8> sum%u_%u = "
                                   @"simdgroup_matrix<float, 8, 8>(0.0f); ",
                                   i, j];
-            [store appendFormat:@"store_sum(sum%u_%u, c, s, out_row + %u, "
-                                @"out_col + %u, mine, slot); ",
-                                i, j, 8 * i, 8 * j];
+            if (half) {
+                [store appendFormat:@"keep_sum(sum%u_%u, cblk, cb_row + %u, "
+                                    @"cb_col + %u); ",
+                                    i, j, 8 * i, 8 * j];
+            } else {
+                [store appendFormat:@"store_sum(sum%u_%u, c, s, out_row + %u, "
+                                    @"out_col + %u, mine, slot); ",
+                                    i, j, 8 * i, 8 * j];
+            }
         }
     }
     for (uint32_t j = 0; j < cols; j++) {
@@ -435,7 +483,7 @@ id<MTLComputePipelineState> bm_gemm_pipeline(id<MTLDevice> device,
     };
     NSError *error = nil;
     id<MTLLibrary> library =
-        [device newLibraryWithSource:tile_source(tile)
+        [device newLibraryWithSource:tile_source(tile, half)
                              options:options
                                error:&error];
     id<MTLFunction> function = [library newFunctionWithName:@"gemm"];

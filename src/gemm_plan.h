@@ -60,9 +60,12 @@ bm_status bm_gemm_tile_check(const bm_gemm_tile *tile, uint32_t element_bytes);
 // Threads per threadgroup: 32 per simdgroup.
 uint32_t bm_gemm_tile_threads(const bm_gemm_tile *tile);
 
-// Threadgroup memory the kernel declares, in bytes: the staged blocks, or the
-// 8 by 8 float matrix per simdgroup that a part matrix of C and a float16
-// C are written through, whichever is larger.
+// Threadgroup memory the kernel declares, in bytes: the staged blocks, or what
+// the output is written through, whichever is larger. A float32 product writes
+// each sum straight out from the simdgroup's registers and reads a part matrix
+// of C back through one 8 by 8 float matrix per simdgroup; a float16 one keeps
+// its whole block of C in float after the k loop and writes a row of it with
+// all threads.
 uint32_t bm_gemm_tile_memory(const bm_gemm_tile *tile, uint32_t element_bytes);
 
 // The tile the kernel uses for an m by n by k product with inputs of

@@ -11,7 +11,17 @@ uint32_t bm_gemm_tile_memory(const bm_gemm_tile *tile, uint32_t element_bytes)
     uint32_t staged = (tile->bm * (tile->bk + tile->pad) +
                        tile->bk * (tile->bn + tile->pad)) *
                       element_bytes * tile->stages;
-    uint32_t out = tile->sg_m * tile->sg_n * 64u * 4u;
+    // A float16 threadgroup holds its block of C in float after the k loop, one
+    // row of the block per row of the buffer, half the block at a time when the
+    // k loop is long enough for the threadgroups in flight to matter and each
+    // half is whole rows of simdgroups; a float32 one keeps only one sum per
+    // simdgroup, which it writes straight out.
+    uint32_t band = tile->bm > 32 && tile->bk > 8 && tile->sg_m % 2 == 0
+                        ? tile->bm / 2
+                        : tile->bm;
+    uint32_t out = element_bytes == 2
+                       ? band * (tile->bn + tile->pad) * 4u
+                       : tile->sg_m * tile->sg_n * 64u * 4u;
     return staged > out ? staged : out;
 }
 
