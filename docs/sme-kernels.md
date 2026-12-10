@@ -328,12 +328,13 @@ whole number of lines, and copied back afterwards, did not settle it:
 The padded rows read twice as slow on every call, which is the same factor the
 streaming engine's slow state puts on a call this short, and they pay a copy out
 of the temporary as well, so this test neither convicts nor clears the stride.
+
 Sweeping the dimensions around the pair is the better evidence, and it says
 the stride does not decide the rate: 896 columns, whose rows are whole lines,
 and 1088 rows over 900 columns, whose rows are not, are both fast, and 1024 by
-1024, all whole lines, is the slowest. Each row below is one call of the same scratch build, default threads,
-best of nine after sixteen warm calls, and the last column is what the multiply
-reached:
+1024, all whole lines, is the slowest. Each row below is one call of the same
+scratch build, default threads, best of nine after sixteen warm calls, and the
+last column is what the multiply reached:
 
 | shape | whole call | multiply | rate an engine |
 |---|---|---|---|
