@@ -472,6 +472,73 @@ alternations).
   512, i.e. level. Whatever the float16 gap is, it is not the alignment of the
   staged rows.
 
+### Where a float16 cube of 256 or 512 spends its time
+
+Each phase was switched off in a scratch build, one reading per variant,
+interleaved with the whole kernel and repeated, 15 samples a reading, at the
+tile the plan chooses (32 by 32 by 16 with 2 by 2 simdgroups at 256³, 32 by 32
+by 32 at 512³, both 2 by 2), in µs:
+
+| what runs | 256³ | 512³ |
+|---|---|---|
+| barriers, prologue, dispatch only | 2.46 | 3.30 |
+| the loads of A and B from device added | 4.17 | 8.0 |
+| the store of C added (a zero block) | 8.29 | 16.2 |
+| the multiply added (the whole kernel) | 11.7 | 46.6 |
+| MPS at the same shape | 9.8 | 42.0 |
+
+By difference, at 256³ the loads cost 1.7 µs, the store 4.1 and the multiply
+3.4; at 512³ 4.7, 8.2 and 30.4. Redirecting both load addresses to
+one cached element, which leaves every other instruction as it was, reads 10.0
+µs at 256³ and 41.4 at 512³, so streaming A and B rather than re-reading a
+cached element is worth about a seventh of the kernel at 256³ and a ninth at
+512³. The store grows with C, not with k: four times the blocks at 512³ cost
+twice the time. At 256³ it is 35 percent of the kernel, the largest single
+part.
+
+Where that store lands does not matter. Sending every threadgroup's block of C
+to the same 2 KB instead of where it belongs, which keeps the detour through
+threadgroup memory and the 16-byte stores and only changes where they land,
+reads 11.83 against 11.79 µs at 256³ and 46.1 against 46.5 at 512³: level. So
+the cost sits in the detour through threadgroup memory and the conversion, not
+in scattering rows across device memory. A float32 sum cannot become a half
+without passing through memory, because `simdgroup_matrix` exposes no element
+to convert in place, so a float16 output pays for a block of threadgroup memory
+and a barrier that a kernel accumulating in half would not. Our check holds our
+kernel to float32 sums and allows MPS the float16-accumulation bound (see "How
+it is checked"); whether MPS accumulates in half at these sizes is not known.
+
+The multiply has no room at these sizes. At the 7.91 TFLOPS the FMA peak
+measures, 33.5 MFLOP take 4.2 µs and 268 MFLOP 33.9; the multiply adds only
+3.4 and 30.4, because it overlaps the loads of the next step.
+
+**Tiles tried for it, none kept** (interleaved with the plan's own tile in the
+same hold, three rounds, µs at 256³ and 512³ float16):
+
+| tile | 256³ | 512³ |
+|---|---|---|
+| 32x32x16, 2 by 2 (the plan's) | 11.6 to 11.9 | — |
+| 32x32x32, 2 by 2 | 11.6 to 11.8 | 46.7 to 46.9 |
+| 32x32x16, 2 by 2, one stage | 11.7 to 11.9 | — |
+| 32x16x16, 2 by 1 | 11.5 to 11.6 | — |
+| 32x32x16, 2 by 1 | 13.5 | 52.9 |
+| 32x32x16, 1 by 2 (8 sums a simdgroup) | 13.2 to 13.4 | — |
+| 32x16x32, 2 by 1 | — | 48.8 |
+| 64x64x16, 2 by 2 (16 sums a simdgroup) | 15.5 | — |
+
+Fewer, larger threadgroups lose at 256³ however the sums are spread over them:
+16 threadgroups at 64 by 64 against 20 cores is a wave that leaves four idle.
+The plan's tile and 32 by 16 by 16 are level, and nothing read under 11.5 µs.
+With the tile, the multiply and the store's destination ruled out, the lever
+left at 256³ and 512³ is the float32-to-half detour itself, and the one known
+way to drop it is accumulating in half, which our check does not allow.
+
+A word on measuring these: one hold read every alternative tile at 42 to 133
+µs where the same tile reads 11.6 on its own, with MPS unmoved in the same
+process. The same tiles read correctly in the next hold, so a shape read four
+times its own time in a sweep is most likely another process on the GPU, not
+the tile.
+
 What is left is float16 at the small cubes and the last few percent of the big
 ones. A float16 threadgroup now keeps its block of C in threadgroup memory once
 the k loop ends and writes rows of it with 16-byte stores from every thread, so
