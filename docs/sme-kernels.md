@@ -270,8 +270,8 @@ part's own time, in ms, and the last column is the rate its multiply reached:
 | 1536^3 | 2.15 | 0.064 | 0.22 | 1.85 | 1.95 |
 | 2000^3 | 4.92 | 0.22 | 0.43 | 4.20 | 1.90 |
 | 2048^3 | 5.20 | 0.21 | 0.46 | 4.52 | 1.90 |
-| 900x1100x700 | 0.83 | 0.045 | 0.037 | 0.74 | 0.98 |
-| 1100x900x700 | 0.82 | 0.028 | 0.029 | 0.73 | 1.01 |
+| 900x1100x700 | 0.45 | 0.025 | 0.029 | 0.38 | 1.79 |
+| 1100x900x700 | 0.46 | 0.016 | 0.027 | 0.40 | 1.73 |
 
 Above 1024^3 the panel of B is about a tenth of the call and the copy of A a
 twentieth. 1536^3 is the aligned one of the four square sizes, 512 columns to a
@@ -281,9 +281,16 @@ at the aligned size and the multiply 5% cheaper there, which is not what
 alignment alone would predict in either column, so neither is decided by it.
 The pair at 1100, 900 and 700 is the odd one, cut by rows (1100x900x700) or by
 columns (900x1100x700) alike: its packing is the cheapest of the seven and its
-multiply the slowest, about half the rate of a 2000^3 whose blocks are the same
-shape. Nothing about the copies explains it, so the loss there is in the
-multiply's own loop and not in what surrounds it.
+multiply the slowest, at 1.73 and 1.79 TFLOPS an engine against 1.90 at 2000^3
+for blocks of the same shape. What surrounds the multiply does not explain the
+difference, so the loss is in the multiply's own loop, and it is 5 to 9% of the
+rate rather than the half an earlier reading of this table showed. The shorter
+call is the reason for that reading: a part that times itself reaches the
+streaming engine's fast state a few calls in, and a call of half a millisecond
+spends enough of its first samples in the slow one to double what the clock
+inside the part reports. Against the same build timed from outside the part,
+the two shapes here run 0.44 to 0.47 ms and the phases above are read from calls
+that had settled.
 
 Two changes to the copy into the panel of B were measured against the same
 build without them, interleaved per shape in one hold. Each row of the panel
@@ -302,6 +309,84 @@ and loses where the copy is bound by memory instead of by instructions, and a
 call that is faster at one size and slower at the next is not a change to make.
 Prefetching two or four rows ahead inside the copy was level with the build
 without it on the same five sizes, so the copy is not waiting on its own reads.
+
+## The row stride of C, and the shape's own edges
+
+A 32 x 32 block of C is written a row of 128 bytes at a time, and a row of a
+900-column product is 3600 bytes, so those rows do not begin on a line. The
+suspect was that every row of every tile store then spans two lines and costs
+twice the traffic. A product computed into a padded buffer whose rows are a
+whole number of lines, and copied back afterwards, did not settle it:
+
+| shape | C stride | whole call | multiply, both parts | rate an engine |
+|---|---|---|---|---|
+| 900x1100x700 | 4400 B | 0.45 to 0.49 ms | 0.76 ms | 1.84 TFLOPS |
+| 900x1100x700, padded | 4416 B | 0.93 ms | 1.48 ms | 0.94 TFLOPS |
+| 1100x900x700 | 3600 B | 0.44 to 0.67 ms | 0.80 to 1.14 ms | 1.22 to 1.73 TFLOPS |
+| 1100x900x700, padded | 3712 B | 0.96 to 1.03 ms | 1.54 to 1.59 ms | 0.87 to 0.99 TFLOPS |
+
+The padded rows read twice as slow on every call, which is the same factor the
+streaming engine's slow state puts on a call this short, and they pay a copy out
+of the temporary as well, so this test neither convicts nor clears the stride.
+Sweeping the dimensions around the pair is the better evidence, and it says
+the stride does not decide the rate: 896 columns, whose rows are whole lines,
+and 1088 rows over 900 columns, whose rows are not, are both fast, and 1024 by
+1024, all whole lines, is the slowest. Each row below is one call of the same scratch build, default threads,
+best of nine after sixteen warm calls, and the last column is what the multiply
+reached:
+
+| shape | whole call | multiply | rate an engine |
+|---|---|---|---|
+| 1100x900x700 | 0.457 ms | 0.801 | 1.73 TFLOPS |
+| 1100x896x700 | 0.416 ms | 0.733 | 1.88 TFLOPS |
+| 1088x900x700 | 0.414 ms | 0.744 | 1.84 TFLOPS |
+| 1024x1024x700 | 0.512 ms | 0.905 | 1.62 TFLOPS |
+| 1100x900x1024 | 0.641 ms | 1.115 | 1.82 TFLOPS |
+| 1100x900x2000 | 1.273 ms | 2.143 | 1.85 TFLOPS |
+| 2000^3 | 4.929 ms | 8.385 | 1.91 TFLOPS |
+
+Two things cost the rate, and the table separates them. A short k costs some of
+it: at the same 1100 by 900 the multiply reaches 1.73 an engine at a k of 700,
+1.82 at 1024 and 1.85 at 2000. Strips and blocks that are not whole cost the
+rest: at a k of 700 an 896-column shape reaches 1.88 and a 1088-row one 1.84,
+8% above the 900-column one at a fraction of a per cent less work. Neither
+accounts for all of it. 1024 by 1024 at the same k is the slowest of the eight
+at 1.62 with every strip and every block whole, and 1100 by 900 loses to 896
+columns more than its 6.5% of short k would say on its own. What is left after
+k and the edges is a strip width of its own: 512 columns of a 900-column
+product, 480 and 420 of another, and no rule yet that picks the width the
+multiply wants.
+
+## The copy of A: 70 GB/s and where it goes
+
+At 32768x1024x1024 the transposing copy of A is 2.05 ms of a 21.4 ms call, and
+at 16384x2048x2048 2.24 ms of 39.9. Measured on its own, one thread, 16384 rows
+by 1024 columns, 134 MB moved:
+
+| form of the copy | time | both ways |
+|---|---|---|
+| a tile at a time (in tree) | 1.90 ms | 70 GB/s |
+| two row groups a step, so a store is a whole line | 1.85 ms | 73 GB/s |
+| two blocks of k in flight | 1.84 ms | 73 GB/s |
+| four blocks of k in flight | 1.70 ms | 79 GB/s |
+| non-temporal stores out of ZA | 4.80 ms | 28 GB/s |
+| `memcpy` of the same bytes, no transpose | 0.94 ms | 143 GB/s |
+
+The two sides, timed apart: the loads alone take 1.37 ms, the stores alone 0.77
+ms, and together 1.86 ms, which is their sum. So the copy is not waiting on
+memory; it is issuing, at about one 64-byte access every 1.3 cycles, and a ZA
+tile takes sixteen of each per 16 x 16 block. `memcpy` of the same bytes runs at
+twice the rate because it moves 256 bytes an instruction instead of 64. A faster
+copy of A therefore needs a form that touches ZA less, not a better schedule of
+the same touches: four tiles in flight is the best of the schedules and worth
+13% of the copy alone, or 0.6% of the tall call.
+
+It is not worth that in the product. A/B'd against the same build without it,
+interleaved per shape in one hold, four tiles in flight lost 2.6% at
+32768x1024x1024 (22.42 against 21.81 ms), 1.1% at 16384x2048x2048, and 20% at
+8x4096x4096, where the copy runs over a few kilobytes at a time and the extra
+blocks in flight are all prologue. The wide arrangement keeps the one-tile copy
+and so does everything else: nothing was kept.
 
 ## One pack of A a pass, not one a column strip
 
