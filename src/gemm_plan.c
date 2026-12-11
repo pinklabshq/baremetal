@@ -398,15 +398,31 @@ bm_status bm_gemm_plan_make(uint64_t m, uint64_t n, uint64_t k,
         plan_encode(plan);
         return status;
     }
-    // A product whose part blocks both keep the tile's width is left to fold:
-    // those blocks multiply the padding the fold would, so the split saves
-    // nothing and pays the restream. A sweep of edges 8 to 56 reads it 0.1 to
-    // 10.6 percent behind the fold from a side of 1024 up, and 1 to 2.9 percent
-    // ahead below that in float16 but behind in float32. Narrowing one part
-    // alone can still win, because the pass of the narrowed part is cheap
-    // enough to fill the wave the main pass leaves empty: 776x808x776 float16
-    // reads 157.4 us that way against 173.2 folded.
-    if (split_mode == BM_GEMM_SPLIT_AUTO && !narrow_m && !narrow_n) {
+    // A product whose part blocks both keep the tile's width would fold: those
+    // blocks multiply the padding the fold does, so the split saves nothing by
+    // narrowing and pays the restream. Whether it still wins is a question of
+    // how many blocks the fold's grid holds, not of the edge or of the flops
+    // the padding costs: a grid small enough leaves the array empty enough in
+    // its waves for the part blocks to fill them, and a larger one does not.
+    // Every float16 cube of 552 to 824 reads 0.4 to 13.7 percent faster with
+    // the part passes, and every one from 872 up, which is 14 block rows by 14
+    // block columns, 5.2 to 13.4 percent slower. A product whose two sides hold
+    // different numbers of blocks folds: those grids go either way at every
+    // size measured, 552x808x552 12.6 percent faster split but 876x508x64 4.0
+    // and 500x756x64 1.6 slower. A product small enough to be spent in its
+    // dispatch keeps the fold: 808x808x17 float16 reads 5.3 percent slower
+    // split. In float32 the same shapes read level or behind, so those fold. Narrowing one part alone can also win,
+    // which the weigh below decides: 776x808x776 float16 reads 157.4 us that
+    // way against 173.2 folded.
+    const uint32_t block_rows = blocks(m, tile->bm);
+    const uint32_t block_cols = blocks(n, tile->bn);
+    const uint64_t fold_blocks = (uint64_t)block_rows * block_cols;
+    const int wide_parts =
+        !narrow_m && !narrow_n && element_bytes == 2 && tile->bm == 64 &&
+        tile->bn == 64 && 2 * m * n * k > BM_GEMM_TINY_FLOPS &&
+        block_rows == block_cols && fold_blocks <= BM_GEMM_WIDE_PARTS_BLOCKS;
+    if (split_mode == BM_GEMM_SPLIT_AUTO && !narrow_m && !narrow_n &&
+        !wide_parts) {
         status = fold_pass(plan, tile);
         plan_encode(plan);
         return status;
@@ -441,7 +457,7 @@ bm_status bm_gemm_plan_make(uint64_t m, uint64_t n, uint64_t k,
     const double part_ns =
         restream_bytes / stream_bytes * 1e9 +
         (2 * m * n * k <= BM_GEMM_TINY_FLOPS ? dispatch_ns : 0.0);
-    if (!parts && waste_ns <= part_ns) {
+    if (!parts && !wide_parts && waste_ns <= part_ns) {
         status = fold_pass(plan, tile);
         plan_encode(plan);
         return status;

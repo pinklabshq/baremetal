@@ -48,6 +48,14 @@ extern "C" {
 // a block whose grid already reaches this leaves the fine one nothing to win.
 #define BM_GEMM_TINY_BLOCKS 100u
 
+// The most blocks of the 64-wide tile a float16 product may fold and still take
+// its part blocks beside the main pass when neither part is narrow enough to
+// halve the block and both sides hold the same number of blocks: 13 by 13 is
+// the largest grid the sweep in docs/gpu-gemm.md reads the parts ahead on, and
+// 14 by 14 loses 5 to 13 percent, because the part blocks no longer fit the
+// waves the fold leaves partly empty.
+#define BM_GEMM_WIDE_PARTS_BLOCKS 169u
+
 // How one threadgroup of the GEMM kernel covers C = A B, all row-major.
 // The threadgroup computes a bm by bn block of C, stepping through k bk at a
 // time: it stages a bm by bk block of A and a bk by bn block of B in

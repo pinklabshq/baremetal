@@ -529,6 +529,47 @@ static void test_parts_cover(void)
     CHECK(bm_gemm_split_set(BM_GEMM_SPLIT_AUTO) == BM_GEMM_SPLIT_AUTO);
 }
 
+// A float16 product whose two parts are both wider than half the 64-wide tile
+// takes the part passes while its grid is small enough and folds above that:
+// the sweep in docs/gpu-gemm.md reads every cube of 552 to 824 faster split and
+// every one from 872 up slower, grids whose sides hold different numbers of
+// blocks either way, and a product spent in its dispatch slower split.
+static void test_wide_parts(void)
+{
+    const bm_gemm_tile tile = {64, 64, 16, 2, 2, 4, 1, 2};
+    static const uint64_t split[][3] = {
+        {552, 552, 552}, {616, 616, 616}, {744, 744, 744}, {808, 808, 808},
+        {824, 824, 824}, {636, 612, 700}, {808, 808, 1000}, {820, 820, 64},
+    };
+    static const uint64_t fold[][3] = {
+        {872, 872, 872}, {888, 888, 888}, {1000, 1000, 1000},
+        {1016, 1016, 1016}, {1000, 680, 1000}, {744, 808, 744},
+        {808, 744, 808}, {808, 808, 17}, {552, 808, 552}, {680, 744, 680},
+        {876, 508, 64}, {500, 756, 64},
+    };
+    bm_gemm_plan plan;
+    CHECK(bm_gemm_split_get() == BM_GEMM_SPLIT_AUTO);
+    for (size_t s = 0; s < sizeof split / sizeof split[0]; s++) {
+        CHECK(bm_gemm_plan_make(split[s][0], split[s][1], split[s][2], &tile, 2,
+                                &plan) == BM_OK);
+        CHECK(plan.pass_count == 3 && plan.concurrent == 1);
+        check_cover(&plan);
+    }
+    for (size_t s = 0; s < sizeof fold / sizeof fold[0]; s++) {
+        CHECK(bm_gemm_plan_make(fold[s][0], fold[s][1], fold[s][2], &tile, 2,
+                                &plan) == BM_OK);
+        CHECK(plan.pass_count == 1 && plan.concurrent == 0);
+        check_cover(&plan);
+    }
+    // The same shapes in float32 fold: the split saves nothing for them and
+    // loses from an edge of 40.
+    for (size_t s = 0; s < sizeof split / sizeof split[0]; s++) {
+        CHECK(bm_gemm_plan_make(split[s][0], split[s][1], split[s][2], &tile, 4,
+                                &plan) == BM_OK);
+        CHECK(plan.pass_count == 1);
+    }
+}
+
 static int run_unit(void)
 {
     test_tile_check();
@@ -540,6 +581,7 @@ static int run_unit(void)
     test_tile_override();
     test_encode_mode();
     test_split_mode();
+    test_wide_parts();
     test_parts_cover();
     if (failures == 0) {
         printf("test_gemm: all checks passed\n");
