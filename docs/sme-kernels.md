@@ -1273,3 +1273,76 @@ runs at the engine's rate, so Accelerate's cannot be much cheaper, and its
 copies have to be hidden behind its multiply or not made at all. Everything that
 could be shaved off the copy of B is 2% of a call, and half of what the pack and
 the moves of C cost together is still less than the 15% these shapes are behind.
+
+## Packing the next panel while the engines multiply
+
+The phase table above leaves the pack of B as the one phase with room in it: it
+is 5.5% of a call at 1100x900x700 and 11.4% at 3072^3, and it sits on the
+critical path of the part that packs it. Every cheaper walk of the copy lost
+(a group at a time, two rows a step, a line at a time, past the cache), and the
+multiply already runs at the engine's rate, so what was left was not to shrink
+the pack but to move it: a cluster has five performance cores and one engine,
+so while a part's thread waits on its engine, four cores of that cluster are
+idle.
+
+A cut by rows now hands the pack of B to one of them. Every part of that cut
+covers all the columns of a strip, so one panel serves the whole cut, and a
+part past the cut packs panel *t* into one of two buffers while the engines
+multiply panel *t - 1* out of the other; all of them meet once a panel on the
+same atomic word the shared panel already used, so the pack leaves the critical
+path and the meetings are no more frequent than they were. Two things make room
+for the second buffer: the walk enumerates the panels of a pass in one order
+that a part with no rows can follow, and a strip takes half the columns it used
+to when a packer is there, so two panels of B live where one did. Narrowing a
+strip is the cheapest thing in this kernel: swept from 256 to 900 columns on
+three shapes it moved a call by 0.3 to 0.7%, which is the spread of the same
+call.
+
+Measured against main's Release binary, alternating per shape in one hold, two
+rounds, `bm vs sme.sgemm --size S --sweeps 1`, in microseconds per call; the
+last column is Accelerate's call over ours on each side, above 1 meaning ours is
+faster:
+
+| shape | main | with the pack ahead | this over main | against Accelerate |
+|---|---|---|---|---|
+| 1500^3 | 1,993 | 1,909 | 0.958 | 0.889 to 0.928 |
+| 1536^3 | 2,149 | 2,051 | 0.954 | 0.915 to 0.956 |
+| 2000^3 | 4,925 | 4,776 | 0.970 | 0.871 to 0.908 |
+| 2048^3 | 5,245 | 5,067 | 0.966 | 0.961 to 0.988 |
+| 16384x2048x2048 | 40,165 | 40,239 | 1.002 | 0.915 to 0.940 |
+| 1100x900x700 | 427 | 428 | 1.003 | 0.930 to 0.927 |
+| 1024^3 | 647 | 646 | 0.998 | 1.069 to 1.069 |
+
+The other shapes of the same hold read 0.986 to 1.012 of main: 256^3 to 768^3, 900x1100x700, 1200^3, 3072^3, 4096^3,
+4096x1024x1024, 32768x1024x1024, 8x4096x4096, 4096x4096x17, 16x1024x1024,
+48x48x1000 and 304x304x1000. A call of 1024^3 or 1100x900x700 read 1.6% faster
+with an early gate at 1 Gflop and 1000^3 1.4% slower, so the gate sits above
+all three.
+
+**Three gates, each from a loss.** A call of 1000^3 is 593 us and its pack is 50
+us; a thread starting on that panel and one meeting more per strip cost more
+than the copy they hide, 1.4% of the call, three alternations the same way. So
+the pack ahead starts at 4 Gflop, which keeps it to 1500^3 and up and leaves
+1000^3 and 1024^3 on the path they had. The taller cuts lose for the other
+reason: a part reads the whole panel of B once per block of rows, so a part
+with many blocks is bound by reading it, and a second panel plus the pack
+behind it take the L2 those reads come from. 16384x2048x2048, 256 blocks a
+part, ran 5.4% slower (40.28 to 42.44 ms) and 32768x1024x1024, 512 blocks,
+7.0% (21.72 to 23.24 ms), so a part walks at most 48 blocks with the pack
+ahead. Both of those shapes then measured level with main, 21.80 against 21.82
+and 41.9 against 41.1 ms, which is the spread of those two calls. The third is
+the width of B: with a packer a strip takes half the columns it would, so a B
+of 512 columns ends in strips of 256, the narrowest the pack ahead was measured
+on. 2048x512x2048 ran 9% slower (1.44 against 1.32 ms, three rounds the
+same way), 2048x768x2048 level and 2048x1024x2048 and 2048x1500x2048 5% faster,
+so the pack ahead needs `AHEAD_MIN_COLS` (1024) columns of B.
+
+**What is left.** The engines still wait at every panel for the part with more
+rows: at 1500^3 the cut leaves the second part 24 blocks to the first's 23 and
+the first waits 76 us of a 2,058 us call. A cut that split that last block by
+columns, or a finer block for the leftover, is the lever after this one, and it
+is worth about 3.7% on that shape and 3.2% at 2000^3; it wants the row cut to
+hand each part a list of rectangles rather than one range, which the walk here
+does not do. The pack ahead itself is still a copy at 37 to 50 GB/s a part; a
+faster copy would now shorten only the packer's own work, which is not what a
+call waits on.
