@@ -154,6 +154,26 @@ static void test_plan_limits(void)
     CHECK(plan.pass_count == 1);
     CHECK(plan.passes[0].rows == 1000 && plan.passes[0].tiles_m == 16);
 
+    // In float32 the fold's padding costs more than the plan used to charge it,
+    // so edges of 8 to 24 take the part passes where they used to fold, and an
+    // edge of 32 folds: the sweep of edges in docs/gpu-gemm.md.
+    CHECK(bm_gemm_plan_make(1040, 1040, 1040, &tile, 4, &plan) == BM_OK);
+    CHECK(plan.pass_count == 3 && plan.concurrent == 1);
+    CHECK(plan.passes[1].cols == 16 && plan.passes[1].tile.bn == 16);
+    CHECK(bm_gemm_plan_make(1048, 1048, 1048, &tile, 4, &plan) == BM_OK);
+    CHECK(plan.pass_count == 3);
+    CHECK(bm_gemm_plan_make(600, 600, 600, &tile, 4, &plan) == BM_OK);
+    CHECK(plan.pass_count == 3);
+    CHECK(bm_gemm_plan_make(1056, 1056, 1056, &tile, 4, &plan) == BM_OK);
+    CHECK(plan.pass_count == 1 && plan.passes[0].tiles_n == 17);
+    CHECK(bm_gemm_plan_make(800, 800, 800, &tile, 4, &plan) == BM_OK);
+    CHECK(plan.pass_count == 1);
+    // One narrow part beside a wide one is still weighed, and wins: the narrow
+    // pass fills the wave the main one leaves empty.
+    CHECK(bm_gemm_plan_make(776, 808, 776, &tile, 4, &plan) == BM_OK);
+    CHECK(plan.pass_count == 3 && plan.passes[2].tile.bm == 8);
+    CHECK(plan.passes[1].tile.bn == 64);
+
     CHECK(bm_gemm_plan_make(1, 4096, 4096, &tile, 4, &plan) == BM_OK);
     CHECK(plan.pass_count == 1);
     CHECK(plan.passes[0].rows == 1 && plan.passes[0].cols == 4096 &&

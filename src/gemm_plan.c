@@ -398,6 +398,14 @@ bm_status bm_gemm_plan_make(uint64_t m, uint64_t n, uint64_t k,
         plan_encode(plan);
         return status;
     }
+    // A product whose part blocks both keep the tile's width is left to fold:
+    // those blocks multiply the padding the fold would, so the split saves
+    // nothing and pays the restream. A sweep of edges 8 to 56 reads it 0.1 to
+    // 10.6 percent behind the fold from a side of 1024 up, and 1 to 2.9 percent
+    // ahead below that in float16 but behind in float32. Narrowing one part
+    // alone can still win, because the pass of the narrowed part is cheap
+    // enough to fill the wave the main pass leaves empty: 776x808x776 float16
+    // reads 157.4 us that way against 173.2 folded.
     if (split_mode == BM_GEMM_SPLIT_AUTO && !narrow_m && !narrow_n) {
         status = fold_pass(plan, tile);
         plan_encode(plan);
@@ -420,7 +428,13 @@ bm_status bm_gemm_plan_make(uint64_t m, uint64_t n, uint64_t k,
         2.0 * (double)k * ((double)padded_m * (double)padded_n - (double)m * (double)n);
     const double restream_bytes =
         (double)element_bytes * ((double)m * (double)k + (double)k * (double)n);
-    const double effective_flops = element_bytes == 2 ? 7.2e12 : 6.4e12;
+    // The fold's padding is multiplied at the rate a block on the edge of C
+    // reaches, which in float32 is lower than the rate the blocks inside C
+    // reach: the edge blocks bound-check every staged vector and their last
+    // block is a fraction of a wave. A sweep of edges 8 to 56 at sides of 512
+    // to 4160 puts the crossover between the two plans where this rate does
+    // (docs/gpu-gemm.md).
+    const double effective_flops = element_bytes == 2 ? 7.2e12 : 4.5e12;
     const double stream_bytes = 247e9;
     const double dispatch_ns = 2.0 * 8e3;
     const double waste_ns = waste_flops / effective_flops * 1e9;

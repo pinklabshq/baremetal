@@ -819,16 +819,97 @@ precisions. Only a part that takes a tile narrowed to it wins, which is why the
 rule still folds a product whose parts are wider than half a block, and why
 1001x1000x1000 folds too: its edges are 41 and 40, both wider than half of 64.
 
-**600³ and 2000³ in float32 still fold, and should not all.** In float32 the
-plan's restream term outweighs the padding for edges of 13 to 32, so 600³ (an
-edge of 24) and 2000³ (16) keep the fold that float16 drops. Forced with
-`--split parts`, the coordinator read 600³ float32 at 90.8 µs against the
-fold's 105.6, 2000³ at 2.448 ms against 2.537, 544³ at 80.3 against 83.7, and
-1950³ and 4000³ 0.4 to 0.5 percent faster, but 800³ (an edge of 32) 2.6 percent
-slower, 199.1 against 194.0. The restream costs less than the rate in the plan
-says once the part passes run beside the main one, but not so much less that
-every float32 edge should take them; the rule is left as it is until a sweep
-over float32 edges sets it.
+**Narrowing a wide part to the edge does not make it win either.** A part tile
+that takes the edge rounded up to 8 was built and measured on the shapes above:
+40-wide part blocks of a 64-wide tile, one simdgroup across them (`bn` 40), two
+or five, and the unnarrowed tile for comparison, all forced with
+`--split parts` against the fold in one binary, two readings each at the top
+power state, µs:
+
+| shape | precision | fold | one sg | five sg | unnarrowed |
+|---|---|---|---|---|---|
+| 1000³ | float16 | **307.9** | 321.0 | 314.5 | 324.4 |
+| 1000x1016x1000 | float16 | **308.4** | 341.2 | 341.0 | 324.5 |
+| 3000x1000x2000 | float16 | **1681.4** | 1753.1 | 1785.5 | 1712.2 |
+| 1000³ | float32 | **340.7** | 374.4 | 346.6 | 359.0 |
+| 1000x1016x1000 | float32 | **341.0** | 415.6 | 419.0 | 358.8 |
+| 3000x1000x2000 | float32 | **1868.0** | 2152.5 | 2080.1 | 1906.6 |
+
+The narrowest gap is 2 percent, at 1000³ in float32 with five simdgroups
+across the 40 columns, and nothing beats the fold. Narrowing costs the part
+blocks the width the multiply is wide, and a 40-wide block runs a whole wave
+of them below the rate of a 64-wide one: the padding the fold multiplies is
+cheaper than that. So the change was dropped and the rule still folds a wide
+part. What survives it is the pass count: narrowing one part while the other
+keeps the tile still wins at some shapes, because the narrowed pass is cheap
+enough to fill the wave the main pass leaves empty. 776x808x776 float16 reads
+157.4 µs that way against 173.2 folded, 2056x2088x2056 float16 2441.8 against
+2488.1, and the second of those is why the rule weighs a product whose parts
+differ instead of folding it on the wider part alone.
+
+**The float32 rule comes from a sweep of edges 8 to 56.** Every edge the tile
+can narrow to, at sides from 512 to 4160, fold against part passes in one
+binary, two readings each at the top power state, µs. Each side is a whole
+number of 64-blocks plus the edge:
+
+| side | edge | float16 fold / parts | float32 fold / parts |
+|---|---|---|---|
+| 520 | 8 | 71.4 / **56.8** | 81.6 / **62.1** |
+| 536 | 24 | 74.0 / **58.5** | 83.6 / **74.2** |
+| 552 | 40 | 76.2 / 75.4 | 86.0 / 86.2 |
+| 568 | 56 | 78.8 / 77.9 | 88.6 / 88.4 |
+| 776 | 8 | 172.8 / **154.1** | 191.6 / **170.4** |
+| 792 | 24 | 176.7 / **164.3** | 194.8 / **190.7** |
+| 808 | 40 | 180.4 / **175.6** | 198.3 / 213.2 |
+| 824 | 56 | 184.5 / **179.5** | 202.2 / 217.4 |
+| 1032 | 8 | 361.7 / **319.0** | 401.8 / **356.6** |
+| 1040 | 16 | 360.7 / **329.6** | 400.3 / **371.7** |
+| 1048 | 24 | 367.8 / **351.1** | 407.4 / **399.9** |
+| 1056 | 32 | 365.8 / **357.9** | 405.9 / 410.4 |
+| 1064 | 40 | **373.2** / 412.7 | **413.7** / 457.5 |
+| 1080 | 56 | **379.4** / 419.7 | **419.9** / 463.9 |
+| 2056 | 8 | 2487.9 / **2361.4** | 2772.4 / **2643.6** |
+| 2072 | 24 | 2507.3 / **2432.1** | 2795.8 / **2736.6** |
+| 2088 | 40 | **2526.9** / 2559.1 | **2818.8** / 2857.3 |
+| 2104 | 56 | **2546.3** / 2579.0 | **2847.2** / 2887.4 |
+| 4104 | 8 | 18811.9 / **18319.3** | 21055 / **20856** |
+| 4120 | 24 | 18886.4 / **18518.0** | 21201 / **21110** |
+| 4136 | 40 | 18959.7 / **18945.2** | **21340** / 21360 |
+| 4152 | 56 | 19034.3 / **19021.2** | **21396** / 21419 |
+
+Two things in that table set the rule. A part the tile cannot narrow to
+saves no padding (its blocks multiply what the fold's do), and from a side of
+1024 up a product with two such parts loses 1.3 to 10.6 percent in both
+precisions when it splits; below that it wins 1 to 2.9 percent in float16 and
+loses in float32. That is the rule the plan already had, and the sweep leaves
+it: a product whose parts are both wider than half the tile folds. Where only
+one part narrows, the split can still win, and not because the padding is
+saved: 776x808x776 float16 reads 157.4 µs split against 173.2 folded, and its
+wide part multiplies the padding anyway. The narrowed pass is cheap enough to
+fill the wave the main pass leaves empty, which is worth more than the second
+dispatch costs. So one narrowable part is enough to weigh the split, which is
+what the plan does.
+
+The second thing is where the crossover sits in float32. The plan's restream
+term put it at an edge of 13, so every float32 edge of 24 and 32 folded
+although the part passes win there: at sides of 1032 to 2080 the part passes
+read 1.4 to 11 percent faster than the fold at edges of 8 and 16, and 1.9 to
+2.2 percent at 24. They lose from an edge of 40. The restream the plan charges
+is not what a part pass pays once it runs beside the main pass, and the padding
+a float32 fold multiplies is dearer than the plan charges: the blocks on the
+edge of C bound-check every staged vector and their last block is a fraction of
+a wave, so they run below the rate of the blocks inside C. Charging the fold's
+padding 4.5 TFLOPS in float32 instead of 6.4 moves the crossover to where the
+sweep puts it. Every shape it then takes reads faster than main's binary,
+which folds them: 1040³ 400.0 to 373.2 µs, 1048³ 407.1 to 400.0, 792³
+194.8 to 191.0, 2072³ 2.796 to 2.737 ms, 600³ 105.6 to 90.7, 776x808x776 191.6
+to 176.1, 2056x2088x2056 2.775 to 2.723. The edges it declines are the ones the
+sweep reads level or worse on: 544³ and 2080³ read 3.2 and 1.4 percent faster
+with part passes, 800³ and 1056³ 2.3 and 1.1 percent slower, and the plan folds
+all four. The coordinator's own hold against a fresh main binary, five
+alternations, every pair faster: 528³ float32 62.99 µs against 81.33, 600x600x300
+50.19 against 56.38, 2000³ 2.442 ms against 2.537, 3088³ 8.852 against 9.024,
+4120³ 21.10 against 21.20; 800³, 544³ and every float16 shape level.
 
 **The narrower tile is not the win on its own.** Encoded one after another
 instead of concurrently, the same part passes lose to the fold. In one hold,
