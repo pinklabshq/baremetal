@@ -579,14 +579,85 @@ Fewer, larger threadgroups lose at 256³ however the sums are spread over them:
 16 threadgroups at 64 by 64 against 20 cores is a wave that leaves four idle.
 The plan's tile and 32 by 16 by 16 are level, and nothing read under 11.5 µs.
 With the tile, the multiply and the store's destination ruled out, the lever
-left at 256³ and 512³ is the float32-to-half detour itself, and the one known
-way to drop it is accumulating in half, which our check does not allow.
+this left at 256³ and 512³ was the float32-to-half detour itself. Removing that
+detour rather than reasoning about it finds it costs nothing (below), which
+leaves the k loop.
 
 A word on measuring these: one hold read every alternative tile at 42 to 133
 µs where the same tile reads 11.6 on its own, with MPS unmoved in the same
 process. The same tiles read correctly in the next hold, so a shape read four
 times its own time in a sweep is most likely another process on the GPU, not
 the tile.
+
+### What the store of C costs, and the floor under a dispatch
+
+The phase table above reads the store of C as the largest single part of 256³,
+4.1 of 11.7 µs. Taking the epilogue out of the whole kernel instead, leaving the
+addressing, the loads, the multiply and the barriers as they are, does not
+reproduce that: the guard `if (group == 0xffffffu)` around the store macro keeps
+the sums live, so the k loop cannot be dropped, and the difference between the
+two builds is the epilogue alone. Interleaved, three rounds a build, medians,
+every reading at the top power state, µs:
+
+| shape | whole kernel | epilogue never runs | the epilogue |
+|---|---|---|---|
+| 256³ float16 | 11.98 | 12.21 | 0 to -0.2, inside the spread |
+| 256³ float32 | 12.81 | 12.14 | 0.68 |
+| 1000³ float16 | 324.50 | 324.35 | 0.15 |
+| 4096x4096x17 float16 | 170.50 | 163.50 | 7.0, 4 percent |
+| 2049³ float32 | 2889.44 | 2851.25 | 38.2, 1.3 percent |
+
+The store is what it is worth only where C is the traffic, which is the one
+short-k shape: 32 MiB of C against 0.3 MiB of A and B. At 256³ it is inside the
+spread, and a float16 threadgroup's detour through threadgroup memory and its
+conversion are not where the 0.84 of MPS sits. The earlier table's store row
+stored a block of zeros, which leaves the multiply with nothing to feed, so the
+4.1 µs it attributes to the store is a kernel without the multiply's overlap in
+it.
+
+An empty kernel of the same grid, same threads, same threadgroup memory, from
+the same builds, measures what a dispatch costs before any arithmetic, µs:
+
+| shape | threadgroups | empty | whole | floor |
+|---|---|---|---|---|
+| 256³ | 64 | 3.23 | 12.00 | 27 percent |
+| 95x95x31 float16 | 144 | 3.44 | 4.63 | 74 percent |
+| 513x513x17 float16 | 289 | 3.96 | 9.63 | 41 percent |
+| 700x500x40 float16 | 352 | 4.04 | 13.33 | 30 percent |
+| 1000³ | 256 | 3.71 | 324.31 | 1 percent |
+
+Three microseconds of that is there at 64 threadgroups and 0.9 µs more at 352,
+so the floor is a constant per dispatch with a small grid-ramp term, not the
+threadgroup memory or the pipeline. It is 30 to 41 percent of the four worst
+shapes' time. At 513x513x17 MPS reads 8.2 to 8.6 µs; if it pays the same
+constant, its kernel does 4.4 µs of work against our 5.7.
+
+**Three ways to that gap, all measured and rejected.** A float16 sum can be
+rounded to half in the thread's own two registers, because
+`simdgroup_matrix::thread_elements()` returns the slot the thread holds, and
+stored straight to C with `simdgroup_store`: level at 256³, 512³ and 1000³
+float16 (main 12.17, 47.04 and 324.37 µs against 12.25, 47.23 and 322.80), 2.7
+percent faster at 700x500x40 float16 (13.25 against 12.90), and 22 percent slower at 4096x4096x17
+float16 (162.4 against 198.3) and 7 percent at 300x200x9. Scattering a block's
+rows across device memory costs more than the detour saves wherever the block's
+rows are long. Halving the threadgroup block of C whenever holding the whole of
+it is more memory than the staged slices, which is every float16 tile at 32 by
+32 by 8 and every 64 by 64 one, loses 1.3 to 2.6 percent at three of the four worst
+shapes and 5 at 4096x4096x17, so the block of C is not what limits the
+threadgroups in flight. And every tile at 256³, 512³, 1000³, 513x513x17 and 700x500x40 was
+level or worse than the plan's, in both precisions, with the deeper k step at
+1000³ 10 percent behind: 64 by 64 by 32 reads 356 µs against 323. A 64-wide
+block costs the grid more than its wider rows of C win: at 513x513x17 it reads
+12.25 to 18.19 µs against the 32 by 32 block's 9.54, on nine threadgroups a
+side against 17.
+
+**2049³ in float32 is its ragged edge, not its plan flags.** One dispatch over
+all of C with the last block row and column padded reads 2842.8 µs against the
+three passes' 2881.6, and 21871.6 against 21773.0 at 4097³, so the two
+alternatives are 1.4 percent apart in opposite directions and neither is worth
+a rule. 2049³ is 11.8 percent slower than 2048³ for 0.15 percent more work,
+which is the padding it multiplies: 63 of the last block row's 64 rows of C do
+not exist, and the same padding is in any block that covers the edge.
 
 What is left is float16 at the small cubes and the last few percent of the big
 ones. A float16 threadgroup now keeps its block of C in threadgroup memory once
