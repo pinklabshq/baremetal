@@ -490,29 +490,43 @@ bm_status bm_gemm_plan_make(uint64_t m, uint64_t n, uint64_t k,
         plan_encode(plan);
         return status;
     }
-    // A product whose part blocks both keep the tile's width would fold: those
-    // blocks multiply the padding the fold does, so the split saves nothing by
-    // narrowing and pays the restream. Whether it still wins is a question of
-    // how many blocks the fold's grid holds, not of the edge or of the flops
-    // the padding costs: a grid small enough leaves the array empty enough in
-    // its waves for the part blocks to fill them, and a larger one does not.
-    // Every float16 cube of 552 to 824 reads 0.4 to 13.7 percent faster with
-    // the part passes, and every one from 872 up, which is 14 block rows by 14
-    // block columns, 5.2 to 13.4 percent slower. A product whose two sides hold
-    // different numbers of blocks folds: those grids go either way at every
-    // size measured, 552x808x552 12.6 percent faster split but 876x508x64 4.0
-    // and 500x756x64 1.6 slower. A product small enough to be spent in its
+    // A product whose part blocks both keep the tile's width pays the restream
+    // for whatever the padding costs, so which plan wins is the same question
+    // as whether the fold multiplies enough padding to pay for the restream.
+    // Not the flops the padding costs: the two plans read the same elements of
+    // A and B a number of times that differs by less than the wave structure
+    // does, and what separates them over the sweeps in docs/gpu-gemm.md is the
+    // share of C's area the fold pads to. Every float16 cube of 552 to 824
+    // reads 0.4 to 13.7 percent faster with the part passes, and every one from
+    // 872 up, which is 14 block rows by 14 block columns, 5.2 to 13.4 percent
+    // slower; the padded share of those sides runs from 1.9 percent at 824 to
+    // 5.6 at 872. Across float16 products whose sides hold different numbers
+    // of blocks the padded share sorts them at every depth tried, with the
+    // crossover between 6.4 and 7 percent: 739x685x1663 pads 6.8 and reads 8
+    // percent slower split, and of 33 products the share takes, 32 read level
+    // or ahead and 547x755x67 1.2 percent behind. Float32 keeps the fold:
+    // 1505x610x785 and 547x1260x78 pad 7.1 and 7.0 percent and read 12 percent
+    // slower split. A product small enough to be spent in its
     // dispatch keeps the fold: 808x808x17 float16 reads 5.3 percent slower
-    // split. In float32 the same shapes read level or behind, so those fold. Narrowing one part alone can also win,
-    // which the weigh below decides: 776x808x776 float16 reads 157.4 us that
-    // way against 173.2 folded.
+    // split. Narrowing one part alone can also win, which the weigh below
+    // decides: 776x808x776 float16 reads 157.4 us that way against 173.2
+    // folded.
     const uint32_t block_rows = blocks(m, tile->bm);
     const uint32_t block_cols = blocks(n, tile->bn);
     const uint64_t fold_blocks = (uint64_t)block_rows * block_cols;
+    const uint64_t padded_m = (uint64_t)block_rows * tile->bm;
+    const uint64_t padded_n = (uint64_t)block_cols * tile->bn;
+    const double pad_share =
+        ((double)padded_m * (double)padded_n - (double)m * (double)n) /
+        ((double)m * (double)n);
     const int wide_parts =
-        !narrow_m && !narrow_n && element_bytes == 2 && tile->bm == 64 &&
-        tile->bn == 64 && 2 * m * n * k > BM_GEMM_TINY_FLOPS &&
-        block_rows == block_cols && fold_blocks <= BM_GEMM_WIDE_PARTS_BLOCKS;
+        !narrow_m && !narrow_n && tile->bm == 64 && tile->bn == 64 &&
+        2 * m * n * k > BM_GEMM_TINY_FLOPS &&
+        element_bytes == 2 &&
+        ((block_rows == block_cols &&
+          fold_blocks <= BM_GEMM_WIDE_PARTS_BLOCKS) ||
+         (block_rows > 8 && block_cols > 8 &&
+          pad_share >= BM_GEMM_WIDE_PARTS_PAD));
     if (split_mode == BM_GEMM_SPLIT_AUTO && !narrow_m && !narrow_n &&
         !wide_parts) {
         status = fold_pass(plan, tile);
@@ -530,8 +544,6 @@ bm_status bm_gemm_plan_make(uint64_t m, uint64_t n, uint64_t k,
     // that way, 1100x900x700 8 and 11. A product whose time is mostly its
     // dispatch pays for the second one whatever runs beside it, and 513x513x17
     // loses 1 to 4 percent there.
-    const uint64_t padded_m = (uint64_t)blocks(m, tile->bm) * tile->bm;
-    const uint64_t padded_n = (uint64_t)blocks(n, tile->bn) * tile->bn;
     const double waste_flops =
         2.0 * (double)k * ((double)padded_m * (double)padded_n - (double)m * (double)n);
     const double restream_bytes =

@@ -182,6 +182,26 @@ static void test_plan_limits(void)
     CHECK(bm_gemm_plan_make(4096, 4096, 17, &tile, 4, &plan) == BM_OK);
     CHECK(plan.pass_count == 1 && !plan.edge_m && !plan.edge_n && plan.edge_k);
 
+    // Parts too wide to narrow either way go either way by the share of C's
+    // area the fold pads to: in float16 at 7 percent and above they split,
+    // below it they fold, and float32 folds.
+    CHECK(bm_gemm_plan_make(552, 808, 552, &tile, 2, &plan) == BM_OK);
+    CHECK(plan.pass_count == 3 && plan.concurrent == 1);
+    CHECK(plan.passes[0].rows == 512 && plan.passes[0].cols == 768);
+    CHECK(plan.passes[1].cols == 40 && plan.passes[1].tile.bn == 64);
+    CHECK(bm_gemm_plan_make(552, 680, 300, &tile, 2, &plan) == BM_OK);
+    CHECK(plan.pass_count == 3 && plan.concurrent == 1);
+    CHECK(bm_gemm_plan_make(552, 680, 300, &tile, 4, &plan) == BM_OK);
+    CHECK(plan.pass_count == 1);
+    CHECK(bm_gemm_plan_make(616, 1000, 300, &tile, 2, &plan) == BM_OK);
+    CHECK(plan.pass_count == 1 && plan.passes[0].tiles_m == 10);
+    CHECK(bm_gemm_plan_make(872, 872, 300, &tile, 2, &plan) == BM_OK);
+    CHECK(plan.pass_count == 1);
+    CHECK(bm_gemm_plan_make(876, 508, 64, &tile, 2, &plan) == BM_OK);
+    CHECK(plan.pass_count == 1);
+    CHECK(bm_gemm_plan_make(500, 756, 64, &tile, 2, &plan) == BM_OK);
+    CHECK(plan.pass_count == 1);
+
     // A row range of a product, covered whole in one dispatch.
     CHECK(bm_gemm_plan_cover(300, 4096, 4096, &tile, 4, &plan) == BM_OK);
     CHECK(plan.pass_count == 1 && plan.small == 0);
@@ -594,14 +614,21 @@ static void test_parts_cover(void)
 static void test_wide_parts(void)
 {
     const bm_gemm_tile tile = {64, 64, 16, 2, 2, 4, 1, 2};
+    // Products whose sides hold different numbers of blocks, both parts too
+    // wide to narrow: the share of C's area the fold pads to decides in
+    // float16, and float32 folds.
     static const uint64_t split[][3] = {
-        {552, 552, 552}, {616, 616, 616}, {744, 744, 744}, {808, 808, 808},
-        {824, 824, 824}, {636, 612, 700}, {808, 808, 1000}, {820, 820, 64},
+        {552, 552, 552}, {552, 680, 300}, {552, 808, 552}, {616, 616, 616},
+    };
+    // Squares at most 13 by 13 blocks, which float16 takes on the grid alone.
+    static const uint64_t split_f16[][3] = {
+        {744, 744, 744}, {808, 808, 808}, {824, 824, 824},
+        {636, 612, 700}, {808, 808, 1000}, {820, 820, 64},
     };
     static const uint64_t fold[][3] = {
         {872, 872, 872}, {888, 888, 888}, {1000, 1000, 1000},
         {1016, 1016, 1016}, {1000, 680, 1000}, {744, 808, 744},
-        {808, 744, 808}, {808, 808, 17}, {552, 808, 552}, {680, 744, 680},
+        {808, 744, 808}, {808, 808, 17}, {616, 1000, 300}, {680, 744, 680},
         {876, 508, 64}, {500, 756, 64},
     };
     bm_gemm_plan plan;
@@ -611,19 +638,21 @@ static void test_wide_parts(void)
                                 &plan) == BM_OK);
         CHECK(plan.pass_count == 3 && plan.concurrent == 1);
         check_cover(&plan);
+        CHECK(bm_gemm_plan_make(split[s][0], split[s][1], split[s][2], &tile, 4,
+                                &plan) == BM_OK);
+        CHECK(plan.pass_count == 1);
+    }
+    for (size_t s = 0; s < sizeof split_f16 / sizeof split_f16[0]; s++) {
+        CHECK(bm_gemm_plan_make(split_f16[s][0], split_f16[s][1],
+                                split_f16[s][2], &tile, 2, &plan) == BM_OK);
+        CHECK(plan.pass_count == 3 && plan.concurrent == 1);
+        check_cover(&plan);
     }
     for (size_t s = 0; s < sizeof fold / sizeof fold[0]; s++) {
         CHECK(bm_gemm_plan_make(fold[s][0], fold[s][1], fold[s][2], &tile, 2,
                                 &plan) == BM_OK);
         CHECK(plan.pass_count == 1 && plan.concurrent == 0);
         check_cover(&plan);
-    }
-    // The same shapes in float32 fold: the split saves nothing for them and
-    // loses from an edge of 40.
-    for (size_t s = 0; s < sizeof split / sizeof split[0]; s++) {
-        CHECK(bm_gemm_plan_make(split[s][0], split[s][1], split[s][2], &tile, 4,
-                                &plan) == BM_OK);
-        CHECK(plan.pass_count == 1);
     }
 }
 

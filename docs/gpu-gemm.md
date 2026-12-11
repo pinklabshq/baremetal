@@ -1334,6 +1334,86 @@ whole of what the split costs. What the rule does not take, and the sweep reads
 faster split, is every grid whose two sides hold different numbers of blocks,
 552x808x552 among them.
 
+**The share of C the fold pads to, which is what decides a wide part.** The
+grid rule above holds only for products whose sides hold the same number of
+blocks, and the products whose sides do not went either way at every size
+tried. A sweep of those settles it on one number: how much area of C the fold
+rounds up to, which is what its edge blocks multiply and what the part blocks
+do not. Sides are a whole number of 64-blocks plus an edge of 0, 8, 21, 32, 40
+or 56, 9 to 18 blocks a side, deep enough that a dispatch is not most of the
+product's time; fold against part passes, interleaved in one binary, 40 samples
+a reading, two readings each, every reading at P15, µs. The share is the padded
+area over C's area, less one:
+
+| shape | blocks | edge | pads | float16 fold / parts | float32 fold / parts |
+|---|---|---|---|---|---|
+| 552x680x300 | 9 by 11 | 40, 40 | 8.0% | 53.7 / **47.0** | 56.7 / **51.4** |
+| 552x808x300 | 9 by 13 | 40, 40 | 7.5% | 61.1 / **54.1** | 64.1 / **58.3** |
+| 552x808x552 | 9 by 13 | 40, 40 | 7.5% | 102.0 / **89.0** | 111.5 / **99.6** |
+| 616x1100x300 | 10 by 18 | 40, 12 | 8.8% | 85.0 / **77.3** | 87.7 / **86.1** |
+| 616x808x300 | 10 by 13 | 40, 40 | 7.0% | 61.8 / **61.7** | — |
+| 744x808x300 | 12 by 13 | 40, 40 | 6.3% | 69.4 / **68.6** | — |
+| 680x744x300 | 11 by 12 | 40, 40 | 6.9% | 62.9 / **61.7** | — |
+| 616x1000x300 | 10 by 16 | 40, 40 | 6.4% | **71.3** / 74.0 | **72.3** / 79.5 |
+| 872x872x300 | 14 by 14 | 40, 40 | 5.6% | **84.9** / 87.5 | **87.4** / 94.2 |
+| 808x872x300 | 13 by 14 | 40, 40 | 5.8% | 84.8 / **80.8** | **87.3** / 90.3 |
+| 936x1000x300 | 15 by 16 | 40, 40 | 5.0% | **98.9** / 102.6 | **102.6** / 109.4 |
+| 1000x1000x300 | 16 by 16 | 40, 40 | 4.9% | **105.7** / 109.7 | **110.0** / 116.3 |
+| 776x808x776 | 13 by 13 | 8, 40 | 10.4% | 173.2 / **157.4** | 191.6 / **176.1** |
+| 1100x1032x300 | 18 by 17 | 12, 8 | 10.4% | 124.7 / **114.0** | 132.1 / **124.7** |
+
+In the sweep every shape that pads 6.5 percent or more reads level or faster
+split, in both precisions, and the two that pad least (4.9 and 5.0) are 3.7
+percent slower split. A random sample of products the rule changes moves the
+crossover in both precisions. In float32, 1505x610x785 (7.1 percent) read 12
+percent slower split and 547x1260x78 (7.0) 12 percent, so float32 keeps the
+fold and only float16 takes the rule. In float16, 739x685x1663, which pads 6.8
+percent, read 8 percent slower in all of eight alternations, so
+`BM_GEMM_WIDE_PARTS_PAD` sits at 7 percent; that gives up 680x744x680 (6.9
+percent, 1.2 percent faster split) and a few others of 1 to 3 percent. Depth
+does not move it: at a k of 64 the part passes read 1.01 to 1.13 times the fold
+at every side from 552 to 1100, and at a k of 1000 1.15 at 552x808, 0.95 at
+1000 cubed, 1.10 at 776x808 and 1.02 at 808x872, which is the same order as a
+k of 300. Nor does the rule need both sides past 8 blocks: below that a side's
+edge is a large share of the side itself, the part that covers it is narrow,
+and the weigh further down has measurements where this sweep has none.
+
+**What a reading is timed from.** Every number above is a `gemm.ours.*` case of
+`bm apple`, which times the command buffer's GPU timestamps. A case timed from
+before the command buffer is made to the return of `waitUntilCompleted` —
+MPSGraph's and the launch cases — reports its own wall time in `median_ns`, so
+that reading equals its `wall_median_ns` and is several times the GPU time of
+the same work. Every printed line now says `clock=gpu_timestamps` or
+`clock=mach_absolute_time`, which is what a swept reading has to be checked
+against before comparing it with another: a sweep reads the ours cases and
+compares them with each other, never with a wall-timed one.
+
+Against a fresh binary of main's, alternating per shape, four readings or
+more of 200 samples each, every reading at P15, over 33 float16 products whose
+plan the rule changes: the two the sweep started from, and 31 drawn at random
+with sides of 500 to 1600 and k of 17 to 4096. Ratio is this plan's time over
+main's, so below 1 is faster here:
+
+| shape | main, us | this, us | ratio |
+|---|---|---|---|
+| 552x808x552 | 101.96 | **89.16** | 0.875 |
+| 552x680x300 | 53.63 | **47.06** | 0.877 |
+| 554x934x325 | 76.42 | **68.69** | 0.899 |
+| 616x930x93 | 33.54 | **30.15** | 0.899 |
+| 685x552x112 | 24.91 | **22.71** | 0.912 |
+| 740x930x2013 | 489.83 | **447.58** | 0.914 |
+| 817x545x1516 | 274.89 | **262.17** | 0.954 |
+| 609x1254x2546 | 679.56 | **661.50** | 0.973 |
+| 1510x546x32 | 23.24 | **22.78** | 0.980 |
+| 806x740x3533 | 694.02 | 693.50 | 0.999 |
+| 612x1185x430 | 115.38 | 115.67 | 1.003 |
+| 547x755x67 | **21.24** | 21.49 | 1.012 |
+
+The other 21 read 0.932 to 1.001. 547x755x67 is the one that pays, 1.2 percent
+over eleven alternations on a call of 21 us; it pads 7.1 percent with a k of 67,
+and no other product of the sample with a short k loses (1510x546x32 0.980,
+1059x673x50 0.985, 875x612x74 0.932), so the rule takes it.
+
 The second thing is where the crossover sits in float32. The plan's restream
 term put it at an edge of 13, so every float32 edge of 24 and 32 folded
 although the part passes win there: at sides of 1032 to 2080 the part passes

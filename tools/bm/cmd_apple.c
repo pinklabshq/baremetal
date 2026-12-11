@@ -128,7 +128,10 @@ static void apple_usage(FILE *out)
             "timestamps.\nMPSGraph and launch cases are timed from before "
             "the command buffer is\nmade to the return of "
             "waitUntilCompleted, because MPSGraph can run work\nthe "
-            "timestamps do not see. CPU cases time back-to-back calls with "
+            "timestamps do not see; a reading on that clock equals its own\n"
+            "wall_median_ns and is not comparable with a GPU-timed one. Each\n"
+            "line names the clock its median came from in clock=.\nCPU cases "
+            "time back-to-back calls with "
             "the\nsystem counter, enough per sample to cover about 65536 "
             "elements or 4M\nflops, and report per call. Every result "
             "carries its raw samples, the\nclocks around the run, the load "
@@ -410,6 +413,14 @@ static void print_result(const bm_result *result, const apple_outcome *out)
            saved != NULL ? saved : "none", f273 != NULL ? f273 : "none",
            out->check_pass ? "pass" : "FAIL", out->check,
            param_of(result, "load_avg_1m"));
+    // Which clock median_ns came from: a case timed from before the command
+    // buffer is made to the return of waitUntilCompleted reads its own wall
+    // time here, so a reader comparing this line with another case's must know
+    // that the two are not on one clock.
+    const char *clock_name = param_of(result, "clock");
+    if (clock_name != NULL) {
+        printf(" clock=%s", clock_name);
+    }
     const char *gpu_median = param_of(result, "gpu_median_ns");
     if (gpu_median != NULL) {
         printf(" gpu_median_ns=%s wall_median_ns=%s split=%s", gpu_median,
@@ -613,7 +624,9 @@ int cmd_apple(int argc, char **argv)
 {
     const apple_case *chosen[CASE_COUNT];
     size_t chosen_count = 0;
-    char sizes[512] = "";
+    // A sweep of a few hundred sizes stays in one process, which is what makes
+    // its readings comparable.
+    char sizes[16384] = "";
     const char *json_path = NULL;
     int quick = 0;
     bm_gemm_tile tile;
@@ -666,11 +679,16 @@ int cmd_apple(int argc, char **argv)
         if (strcmp(arg, "--size") == 0) {
             uint64_t dims[3];
             int count = 0;
-            if (bm_apple_parse_size(value, dims, &count) != BM_OK ||
-                strlen(sizes) + strlen(value) + 2 > sizeof sizes) {
+            if (bm_apple_parse_size(value, dims, &count) != BM_OK) {
                 fprintf(stderr, "bm: apple: --size wants n, RxC or MxNxK, "
                                 "not '%s'\n",
                         value);
+                return 2;
+            }
+            if (strlen(sizes) + strlen(value) + 2 > sizeof sizes) {
+                fprintf(stderr, "bm: apple: --size list past %zu bytes; "
+                                "run the rest as a second invocation\n",
+                        sizeof sizes);
                 return 2;
             }
             strcat(sizes, sizes[0] != '\0' ? " " : "");

@@ -56,6 +56,15 @@ extern "C" {
 // waves the fold leaves partly empty.
 #define BM_GEMM_WIDE_PARTS_BLOCKS 169u
 
+// The share of C's area the 64-wide tile may round up to and still fold in
+// float16: at this share and above, a product whose part blocks keep the
+// tile's width takes the part passes beside the main pass. The fold multiplies
+// rows and columns C does not have, and the parts read A and B again instead.
+// 552x680x300 pads 8.0 percent and reads 53.7 us folded against 46.9 split,
+// 739x685x1663 6.8 percent and 298 against 322, 616x1000x300 6.4 percent and
+// 71.3 against 74.0 (docs/gpu-gemm.md).
+#define BM_GEMM_WIDE_PARTS_PAD 0.07
+
 // The most blocks of 64 a product's side may give and still take the 32 by 32
 // block where the last one is whole or half used: 13 a side in float16, 169
 // blocks of 64 being the largest grid the finer block still fills better than
