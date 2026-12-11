@@ -208,6 +208,66 @@ static bm_gemm_tile coarse_tile(uint64_t m, uint64_t n, uint64_t k,
     return (bm_gemm_tile){64, 64, 16, 2, 2, 4, 1, 2};
 }
 
+// The block a product takes when its grid of blocks is short of the machine:
+// the coarse block's threadgroups wait on their loads rather than multiply
+// them, and halving the block gives four times as many of them for twice the
+// reads of A and B. Below BM_GEMM_FEW_GRID blocks even the finer block cannot
+// cover the latency of a step, and the block halves again.
+static bm_gemm_tile grid_tile(bm_gemm_tile tile, uint64_t m, uint64_t n,
+                              uint64_t k, uint32_t element_bytes)
+{
+    if (tile.bm <= 16 || tile.bn <= 16) {
+        return tile;
+    }
+    const uint32_t rows = blocks(m, tile.bm);
+    const uint32_t cols = blocks(n, tile.bn);
+    if ((uint64_t)rows * cols >= BM_GEMM_FEW_BLOCKS) {
+        return tile;
+    }
+    // The finer grid reads A again per block column and B again per block row,
+    // and an operand past BM_GEMM_FEW_BYTES is read from DRAM rather than from
+    // the cache the whole GPU shares: in float32, 1801x72x2835 (A 19.5 MiB, 58
+    // blocks) reads 194.2 us on the coarse block against 211.9 on the finer
+    // one, and past 60 blocks 97x2343x3284 and 2343x97x3284 read 6 to 7
+    // percent slower the same way.
+    if (rows > 1 && cols > 1 &&
+        (k * n * element_bytes > BM_GEMM_FEW_BYTES ||
+         k * m * element_bytes > BM_GEMM_FEW_BYTES)) {
+        return tile;
+    }
+    if (tile.bm > 32) {
+        tile.bm = 32;
+    }
+    if (tile.bn > 32) {
+        tile.bn = 32;
+    }
+    // A side of at most 16 fits one 16-wide half block; keeping 32 would pad
+    // more than half of every block's rows or columns, whereas narrowing to 16
+    // matches what bm_gemm_plan_make already builds for a 64-wide tile.
+    if (m <= 16 && tile.bm > 16) {
+        tile.bm = 16;
+        tile.sg_m = 1;
+    }
+    if (n <= 16 && tile.bn > 16) {
+        tile.bn = 16;
+        tile.sg_n = 1;
+    }
+    // A float16 block of 32 by 32 (or 16 by 32 / 32 by 16) steps 32 deep
+    // through a long k, as the one of a product inside 512 cubed does.
+    if (element_bytes == 2 && k > 256 && tile.bk == 16) {
+        tile.bk = 32;
+    }
+    if ((uint64_t)blocks(m, tile.bm) * blocks(n, tile.bn) >=
+        BM_GEMM_FEW_GRID) {
+        return tile;
+    }
+    tile.bm = 16;
+    tile.bn = 16;
+    tile.sg_m = 2;
+    tile.sg_n = 2;
+    return tile;
+}
+
 // The tile bm_gemm_tile_override_set was handed, if any.
 static bm_gemm_tile override_tile;
 static int override_set;
@@ -276,6 +336,11 @@ static bm_gemm_tile chosen_tile(uint64_t m, uint64_t n, uint64_t k,
                                 uint32_t element_bytes)
 {
     bm_gemm_tile tile = coarse_tile(m, n, k, element_bytes);
+    // A product past the arithmetic a dispatch and a block prologue can explain
+    // takes the block its grid can fill rather than the coarse one.
+    if (2 * m * n * k > BM_GEMM_TINY_FLOPS) {
+        tile = grid_tile(tile, m, n, k, element_bytes);
+    }
     // A block that already steps deeper than 16 through a long k keeps it:
     // 200x200x400 in float16 read 15.7 us on its 32-deep 32 by 32 block and
     // 19.0 on 16 by 16 blocks stepping 16.

@@ -65,6 +65,32 @@ extern "C" {
 // 71.3 against 74.0 (docs/gpu-gemm.md).
 #define BM_GEMM_WIDE_PARTS_PAD 0.07
 
+// The fewest blocks of C a product past BM_GEMM_TINY_FLOPS may give the coarse
+// 64 by 64 block: two to each of the GPU's 20 cores. Below 40 blocks a
+// threadgroup waits on its loads rather than multiplying them, and the 32 by 32
+// block beside it (narrowed to 16 along a side of at most 16) buys four times
+// the grid for twice the reads of A and B: 1086x21x2551 reads 188.9 us on the
+// coarse block and 83.2 on the finer one in float32, 282x45x3926 111.4 against
+// 95.7 at a quarter of the block, and 88x798x539 in float16 40.1 against 23.8
+// (docs/gpu-gemm.md). From 40 blocks up the coarse block and its concurrent
+// narrow-edge passes can already fill the machine: 272x600x200 (50 blocks)
+// reads 10.6 percent slower on 32 by 32 in float16, 400x600x200 (70) 12.9
+// percent, and 12x3976x662 (63) 31.2 percent.
+#define BM_GEMM_FEW_BLOCKS 40u
+
+// The most bytes either A or B may hold for the finer block to replace the
+// coarse one when both sides span more than one block: past it the larger
+// operand is read from DRAM rather than from the cache the whole GPU shares,
+// and the finer grid's extra reads cost more than the threadgroups it buys.
+#define BM_GEMM_FEW_BYTES 16777216ull
+
+// The fewest blocks of C the 32 by 32 block may itself give before the block
+// halves again to 16 by 16: a grid of a handful of blocks cannot cover the
+// latency of a step even at the finer block. 282x45x3926 reads 100.6 us in
+// float16 on 32 by 32 against 54.3 on 16 by 16, and 227x46x3540 83.0 against
+// 47.1.
+#define BM_GEMM_FEW_GRID 20u
+
 // The most blocks of 64 a product's side may give and still take the 32 by 32
 // block where the last one is whole or half used: 13 a side in float16, 169
 // blocks of 64 being the largest grid the finer block still fills better than

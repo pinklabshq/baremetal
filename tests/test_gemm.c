@@ -409,6 +409,51 @@ static void test_choose(void)
     CHECK(bm_gemm_choose(640, 640, 64, 2).bm == 32);
     CHECK(bm_gemm_choose(640, 640, 300, 2).bm == 32);
     CHECK(bm_gemm_choose(672, 640, 100, 4).bm == 32);
+    // A product past the arithmetic its dispatch explains whose grid of 64 by 64
+    // blocks falls short of BM_GEMM_FEW_BLOCKS (40) takes the 32 by 32 block
+    // (narrowed to 16 on a side of at most 16), and one whose grid the finer
+    // block still leaves under 20 takes 16 by 16.
+    for (uint32_t bytes = 2; bytes <= 4; bytes += 2) {
+        const uint32_t depth = bytes == 2 ? 32 : 16;
+        bm_gemm_tile thin = bm_gemm_choose(1086, 21, 2551, bytes);
+        CHECK(thin.bm == 32 && thin.bn == 32 && thin.bk == depth);
+        CHECK(bm_gemm_choose(88, 798, 539, bytes).bm == 32);
+        CHECK(bm_gemm_choose(247, 548, 171, bytes).bm == 32);
+        bm_gemm_tile thin16 = bm_gemm_choose(16, 2200, 1000, bytes);
+        CHECK(thin16.bm == 16 && thin16.bn == 32 && thin16.sg_m == 1 &&
+              thin16.sg_n == 2);
+        bm_gemm_tile thin16n = bm_gemm_choose(2200, 16, 1000, bytes);
+        CHECK(thin16n.bm == 32 && thin16n.bn == 16 && thin16n.sg_m == 2 &&
+              thin16n.sg_n == 1);
+        bm_gemm_tile corner = bm_gemm_choose(282, 45, 3926, bytes);
+        CHECK(corner.bm == 16 && corner.bn == 16 && corner.sg_m == 2);
+        CHECK(corner.sg_n == 2 && corner.stages == 2);
+        // A product inside BM_GEMM_TINY_FLOPS keeps the block its dispatch and
+        // prologue are sized for, whatever the grid.
+        CHECK(bm_gemm_choose(142, 35, 2506, bytes).bm == 32);
+        // A product whose larger operand would be re-read from DRAM on the
+        // finer grid keeps the coarse block in either orientation.
+        CHECK(bm_gemm_choose(1152, 72, 3900, 4).bm == 64);
+        CHECK(bm_gemm_choose(72, 1152, 3900, 4).bm == 64);
+        CHECK(bm_gemm_choose(1152, 72, 3900, 2).bm == 32);
+        CHECK(bm_gemm_choose(72, 1152, 3900, 2).bm == 32);
+        // Thin-m products keep their 8 by 32 skinny block even past 40 MFLOP
+        // with fewer than 20 threadgroups.
+        bm_gemm_tile skinny = bm_gemm_choose(8, 512, 10000, bytes);
+        CHECK(skinny.bm == 8 && skinny.bn == 32 && skinny.sg_m == 1 &&
+              skinny.sg_n == 4);
+        // Grids of 40 blocks or more keep the coarse block and its narrow-edge
+        // part passes.
+        CHECK(bm_gemm_choose(272, 600, 200, bytes).bm == 64);
+        CHECK(bm_gemm_choose(400, 600, 200, bytes).bm == 64);
+        CHECK(bm_gemm_choose(12, 3400, 662, bytes).bm == 64);
+        // A product whose grid fills the machine keeps the coarse block.
+        CHECK(bm_gemm_choose(1024, 1024, 1024, bytes).bm == 64);
+        CHECK(bm_gemm_choose(513, 1024, 512, bytes).bm == 64);
+        // And so does one spent in its dispatch, whose block the finer choice
+        // above already sizes.
+        CHECK(bm_gemm_choose(560, 560, 17, 2).bk == 8);
+    }
 }
 
 // The direct kernel takes a float32 product whose every side is at most
