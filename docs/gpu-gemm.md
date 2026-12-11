@@ -755,6 +755,10 @@ tile and read 1.01 and 0.94 of MPS (see the tables below).
 
 ## Against MPS and MPSGraph
 
+The tables below record what each rule was tuned on. The ranking of our
+kernel against MPS over a random spread of shapes is the survey further
+down, which the rules of this section no longer match.
+
 One `bm apple` run per shape and precision, three rounds, `--reps 200`, ours,
 MPS and MPSGraph at Level0 in the same process, the 13 shapes the case table
 names for every GEMM case and 9 more: 520³, 528³, 600³, 900³, 1040³,
@@ -1506,6 +1510,201 @@ eight rows of eight contiguous elements. Neither side of the trade was separated
 how much of the 3.5 to 6 percent is the stage and how much is the load is not
 known. The variant was dropped rather than kept behind a flag that no shape
 takes; these are the numbers it was dropped on.
+
+## Against MPS over a random spread of shapes
+
+`MPSMatrixMultiplication` at its fastest public call is the measure, our own
+kernel the subject: `bm apple gemm.mps.P gemm.ours.P` with both precisions and
+four readings per shape in one process, alternating MPS and ours, and only the
+readings whose window sat in the top GPU power state kept (`gpu_state=P15`,
+the rest re-taken in a fresh process with a fixed sample count, because a
+process can land in the slow streaming mode for its whole life). The sample is
+120 shapes drawn once with a fixed seed, each side log-uniform in 16 to 4096
+and k log-uniform in 16 to 4096, plus the nine fixed shapes, in both
+precisions: 258 shape and precision pairs, 3.20 ms of lost time over the 227
+pairs that read more than 3 percent behind MPS.
+
+The fixed shapes first. They are what the rest of this document was tuned on,
+and they hold: the float16 cube at 1000 reads 0.928 of MPS, 520 0.902, 512
+0.941, 256 0.847, and the shapes whose fold or grid the rules were written for
+lead MPS outright, 8x4096x4096 at 1.328 in float16.
+
+| shape | prec | MPS | ours | MPS/ours | tile | passes | encode |
+|---|---|---|---|---|---|---|---|
+| 256x256x256 | f16 | 10.1 us | 12.0 us | 0.847 | 32x32x16 sg 2x2 pad 4 sw 1 st 2 | 1 | serial |
+| 256x256x256 | f32 | 12.9 us | 12.6 us | 1.018 | 32x32x16 sg 2x2 pad 4 sw 1 st 2 | 1 | serial |
+| 512x512x512 | f16 | 42.4 us | 45.1 us | 0.941 | 32x32x32 sg 2x2 pad 8 sw 1 st 2 | 1 | serial |
+| 512x512x512 | f32 | 51.0 us | 54.1 us | 0.942 | 32x32x16 sg 2x2 pad 4 sw 1 st 2 | 1 | serial |
+| 520x520x520 | f16 | 47.8 us | 53.0 us | 0.902 | 32x64x16 sg 2x2 pad 8 sw 1 st 2 | 3 | concurrent |
+| 520x520x520 | f32 | 56.1 us | 59.2 us | 0.948 | 32x64x16 sg 2x2 pad 4 sw 1 st 2 | 3 | concurrent |
+| 600x600x600 | f16 | 68.9 us | 77.2 us | 0.892 | 64x64x16 sg 2x2 pad 8 sw 1 st 2 | 3 | concurrent |
+| 600x600x600 | f32 | 84.2 us | 91.0 us | 0.924 | 32x32x16 sg 2x2 pad 4 sw 1 st 2 | 1 | serial |
+| 1000x1000x1000 | f16 | 285.8 us | 307.9 us | 0.928 | 64x64x16 sg 2x2 pad 8 sw 1 st 2 | 1 | serial |
+| 1000x1000x1000 | f32 | 328.8 us | 340.8 us | 0.965 | 64x64x16 sg 2x2 pad 4 sw 1 st 2 | 1 | serial |
+| 2048x2048x2048 | f16 | 2268.6 us | 2318.9 us | 0.978 | 64x64x16 sg 2x2 pad 8 sw 1 st 2 | 1 | serial |
+| 2048x2048x2048 | f32 | 2520.1 us | 2578.7 us | 0.977 | 64x64x16 sg 2x2 pad 4 sw 1 st 2 | 1 | serial |
+| 4096x4096x4096 | f16 | 18126.3 us | 18080.7 us | 1.003 | 64x64x16 sg 2x2 pad 8 sw 1 st 2 | 1 | serial |
+| 4096x4096x4096 | f32 | 19970.3 us | 20331.4 us | 0.982 | 64x64x16 sg 2x2 pad 4 sw 1 st 2 | 1 | serial |
+| 8x4096x4096 | f16 | 162.0 us | 122.0 us | 1.328 | 8x32x32 sg 1x4 pad 8 sw 1 st 2 | 1 | serial |
+| 8x4096x4096 | f32 | 270.7 us | 240.6 us | 1.125 | 8x32x32 sg 1x4 pad 4 sw 1 st 2 | 1 | serial |
+| 4096x4096x17 | f16 | 157.5 us | 162.5 us | 0.969 | 64x64x8 sg 2x2 pad 4 sw 1 st 2 | 1 | serial |
+| 4096x4096x17 | f32 | 265.0 us | 268.9 us | 0.986 | 64x64x16 sg 2x2 pad 4 sw 1 st 2 | 1 | serial |
+
+### The largest losses
+
+| shape | prec | MPS | ours | MPS/ours | lost | threadgroups | plan |
+|---|---|---|---|---|---|---|---|
+| 23x32x3815 | f16 | 15.3 us | 77.2 us | 0.198 | 61.9 us | 1 | 32x32x32 sg=2x2, 1 pass(es) |
+| 23x32x3815 | f32 | 16.2 us | 65.5 us | 0.248 | 49.3 us | 12 | 8x8x16 sg=1x1, 1 pass(es) |
+| 1086x21x2551 | f16 | 50.0 us | 178.6 us | 0.280 | 128.6 us | 17 | 64x24x16 sg=2x1, 1 pass(es) |
+| 142x35x2506 | f32 | 20.1 us | 69.2 us | 0.290 | 49.2 us | 10 | 32x32x16 sg=2x2, 1 pass(es) |
+| 1086x21x2551 | f32 | 57.0 us | 187.5 us | 0.304 | 130.5 us | 17 | 64x24x16 sg=2x1, 1 pass(es) |
+| 142x35x2506 | f16 | 18.8 us | 60.5 us | 0.310 | 41.8 us | 10 | 32x32x32 sg=2x2, 1 pass(es) |
+| 1392x30x957 | f16 | 23.5 us | 71.5 us | 0.329 | 48.0 us | 22 | 64x32x16 sg=2x1, 1 pass(es) |
+| 282x45x3926 | f32 | 40.7 us | 111.9 us | 0.364 | 71.2 us | 18 | 32x32x16 sg=2x2, 1 pass(es) |
+| 282x45x3926 | f16 | 38.0 us | 100.6 us | 0.378 | 62.6 us | 18 | 32x32x32 sg=2x2, 1 pass(es) |
+| 227x46x3540 | f32 | 37.4 us | 97.6 us | 0.383 | 60.2 us | 16 | 32x32x16 sg=2x2, 1 pass(es) |
+| 318x22x2079 | f32 | 24.4 us | 63.0 us | 0.387 | 38.6 us | 10 | 32x32x16 sg=2x2, 1 pass(es) |
+| 318x22x2079 | f16 | 23.0 us | 56.0 us | 0.412 | 32.9 us | 10 | 32x32x32 sg=2x2, 1 pass(es) |
+| 479x40x3988 | f32 | 51.6 us | 123.1 us | 0.419 | 71.5 us | 30 | 32x32x16 sg=2x2, 1 pass(es) |
+| 227x46x3540 | f16 | 35.9 us | 83.0 us | 0.432 | 47.1 us | 16 | 32x32x32 sg=2x2, 1 pass(es) |
+| 479x40x3988 | f16 | 48.5 us | 109.0 us | 0.444 | 60.6 us | 30 | 32x32x32 sg=2x2, 1 pass(es) |
+| 88x798x539 | f32 | 21.6 us | 47.4 us | 0.456 | 25.8 us | 26 | 64x64x16 sg=2x2, 3 pass(es) |
+| 1392x30x957 | f32 | 35.2 us | 72.6 us | 0.484 | 37.4 us | 22 | 64x64x16 sg=2x2, 1 pass(es) |
+| 1410x46x887 | f16 | 34.1 us | 68.1 us | 0.501 | 34.0 us | 23 | 64x64x16 sg=2x2, 1 pass(es) |
+| 88x798x539 | f16 | 21.4 us | 40.3 us | 0.530 | 18.9 us | 26 | 64x64x16 sg=2x2, 3 pass(es) |
+| 64x1462x37 | f32 | 5.6 us | 10.5 us | 0.534 | 4.9 us | 368 | 16x16x16 sg=1x1, 1 pass(es) |
+| 28x2576x1193 | f32 | 51.4 us | 94.2 us | 0.545 | 42.9 us | 41 | 64x16x16 sg=2x1, 2 pass(es) |
+| 834x18x394 | f16 | 11.0 us | 18.2 us | 0.600 | 7.3 us | 106 | 16x16x16 sg=1x1, 1 pass(es) |
+| 28x2576x1193 | f16 | 48.2 us | 79.0 us | 0.610 | 30.8 us | 41 | 64x16x16 sg=2x1, 2 pass(es) |
+| 254x45x533 | f32 | 12.5 us | 20.4 us | 0.613 | 7.9 us | 16 | 32x32x16 sg=2x2, 1 pass(es) |
+
+### What the losses share
+
+Grouping the 227 losing pairs by what they hold in common. `lost` is our time
+minus MPS's, summed over the group; the share is of the sample's 3.20 ms.
+
+| group | pairs | lost | share of lost time | median MPS/ours |
+|---|---|---|---|---|
+| fewer than 20 threadgroups | 31 | 0.87 ms | 27% | 0.66 |
+| 20 to 39 threadgroups | 36 | 0.58 ms | 18% | 0.73 |
+| 40 to 79 threadgroups | 39 | 0.47 ms | 15% | 0.84 |
+| 80 threadgroups or more | 121 | 1.26 ms | 40% | 0.84 |
+| inside 40 MFLOP | 133 | 0.61 ms | 19% | 0.80 |
+| k of 32 or less | 25 | 0.11 ms | 3% | 0.80 |
+| k of 64 or less | 57 | 0.26 ms | 8% | 0.80 |
+| a side of 128 or less | 156 | 2.02 ms | 64% | 0.74 |
+| a side of 128 or less, k past 256 | 76 | 1.87 ms | 59% | 0.68 |
+| float16 | 118 | 1.72 ms | 54% | 0.78 |
+| float32 | 109 | 1.45 ms | 46% | 0.82 |
+| one dispatch | 196 | 2.51 ms | 79% | 0.81 |
+| part passes | 29 | 0.59 ms | 19% | 0.79 |
+| 64 by 64 block | 69 | 1.73 ms | 54% | 0.82 |
+| 32 by 32 block | 70 | 0.86 ms | 27% | 0.76 |
+| 8 by 8 or 16 by 16 block | 81 | 0.19 ms | 6% | 0.84 |
+
+Two groups carry the losses, and they are different faults.
+
+- **A grid too small to fill the machine.** Sixty percent of the lost time
+  (1.91 ms) sits in the 106 losing pairs whose product runs fewer than 80
+  threadgroups, where a block row reads the same slices of A and B as the block
+  beside it and a handful of threadgroups cover none of the latency of a step.
+  This is where the worst ratios live: 23x32x3815 at 0.198 on a single
+  threadgroup in float16 (0.248 in float32), 1086x21x2551 at 0.280 and 0.304,
+  142x35x2506 at 0.290 and 0.310, 88x798x539 at 0.456 and 0.530. Its shape
+  signature is a side of 128 or less: 156 pairs, 64 percent of the lost time,
+  median ratio 0.74, and with k past 256, 76 pairs at 59 percent and a median
+  of 0.68. Fine blocks and part passes answer part of it (below); the rest
+  needs the k dimension split across threadgroups, which no plan rule can do.
+- **Everywhere else, ten to fifteen percent.** The 121 losing pairs whose grid
+  fills the machine still read behind, median 0.84, and no single property
+  sorts them: they are 40 percent of the lost time (1.26 ms) because there are
+  so many, not because any one is expensive. Their cost is the k loop: a k that
+  is not a multiple of the block's depth pads the last step, and sides that are
+  not multiples of 64 leave a block row part empty. 110x3732x1928 at 0.751 folds
+  a part block 46 rows wide into blocks 64 wide; 2638x417x1667 at 0.865 and
+  3809x2012x34 at 0.652 pad the same way.
+
+The next three levers, in the order the sample puts them: split k across
+threadgroups for the single-block shapes (1086x21x2551 would go from 3.4 times
+MPS to about 1.5 if the missing parallelism were recovered at MPS's rate);
+narrow the k-step padding; and stop folding part blocks into the coarse block
+when the padded share of C's area passes ten percent, which the sample reads on
+13 shapes with a side past 1500.
+
+### The finer block for a product whose grid is short
+
+The first lever the plan can pull itself, and what `bm_gemm_choose` now does:
+past `BM_GEMM_TINY_FLOPS`, a product whose chosen tile has both sides above 16
+(leaving the dedicated 8-row and 8-column skinny blocks untouched) and whose
+grid holds fewer than `BM_GEMM_FEW_BLOCKS` (40) threadgroups takes the 32 by 32
+block, narrowed to 16 by 32 when `m <= 16` or 32 by 16 when `n <= 16`, and
+halves again to 16 by 16 when that finer grid still falls below
+`BM_GEMM_FEW_GRID` (20). A product spanning more than one block on both sides
+whose A or B exceeds `BM_GEMM_FEW_BYTES` (16 MiB) keeps the coarse block so the
+finer grid does not re-read a DRAM-resident operand more often.
+
+Three measurements set those bounds:
+- **40 blocks (two per GPU core).** Extending the bound to 60 or 80 blocks
+  caught near-square and thin-edge shapes where `bm_gemm_plan_make` already
+  ran narrow concurrent passes: 400x600x200 (70 blocks) lost 12.9 percent in
+  float16, 272x600x200 (50) lost 10.6 percent, 336x600x200 (60) lost 6.7
+  percent, and 12x3976x662 (63) lost 31.2 percent. Below 40 blocks the GPU is
+  genuinely short of threadgroups.
+- **Narrowing `m <= 16` or `n <= 16` to 16.** Without it, 32 by 32 padded 12
+  to 16 rows up to 32 while the coarse plan narrowed them to 16 by 64; with
+  16 by 32 and 32 by 16, all eight random shapes tested with a side of 9 to 16
+  ran 15 to 40 percent faster (`1973x12x1688` f16 93.3 to 56.5 us,
+  `9x682x3996` f32 223.5 to 141.9 us).
+- **16 MiB operand cap on both A and B, and leaving `<= 16` tiles alone.**
+  Without the `tile.bm <= 16 || tile.bn <= 16` guard, `8x512x10000` lost 42.9
+  percent in float16 by replacing `8x32x32` with `16x16x32`. Without the
+  symmetric A/B cap, float32 `97x2343x3284` (B 30.8 MiB), `2343x97x3284` (A
+  30.8 MiB), and `1801x72x2835` (A 19.5 MiB) all ran 6 to 9 percent slower on
+  the finer grid.
+
+Alternating this change's Release binary and main's per shape (GPU timestamps,
+`P15` only): of the 20 survey pairs the final rule reaches, 19 run faster and
+1 is level (the nine fixed shapes do not change plan):
+
+| shape | prec | main | this change | main/ours |
+|---|---|---|---|---|
+| 1086x21x2551 | f16 | 179.2 us | 73.3 us | 2.45 |
+| 1392x30x957 | f16 | 71.4 us | 30.8 us | 2.32 |
+| 1086x21x2551 | f32 | 188.9 us | 83.2 us | 2.27 |
+| 1392x30x957 | f32 | 72.5 us | 33.8 us | 2.14 |
+| 282x45x3926 | f16 | 100.6 us | 54.3 us | 1.85 |
+| 88x798x539 | f32 | 47.2 us | 25.5 us | 1.85 |
+| 227x46x3540 | f16 | 83.0 us | 47.1 us | 1.76 |
+| 88x798x539 | f16 | 40.1 us | 23.8 us | 1.68 |
+| 1410x46x887 | f16 | 69.0 us | 42.3 us | 1.63 |
+| 1410x46x887 | f32 | 68.0 us | 45.4 us | 1.50 |
+| 60x1753x1203 | f16 | 86.1 us | 63.4 us | 1.36 |
+| 60x1753x1203 | f32 | 89.6 us | 69.8 us | 1.28 |
+| 1031x112x329 | f16 | 29.8 us | 24.0 us | 1.24 |
+| 247x548x171 | f16 | 19.6 us | 16.6 us | 1.18 |
+| 282x45x3926 | f32 | 111.4 us | 95.7 us | 1.16 |
+| 516x203x2846 | f16 | 173.7 us | 150.1 us | 1.16 |
+| 227x46x3540 | f32 | 97.5 us | 85.2 us | 1.14 |
+| 1031x112x329 | f32 | 29.2 us | 25.8 us | 1.13 |
+| 247x548x171 | f32 | 18.9 us | 17.4 us | 1.09 |
+| 516x203x2846 | f32 | 177.0 us | 176.2 us | 1.00 |
+
+On a separate seeded random sample of 24 changed shapes under the final rule
+(seed 5154, 12 float16 and 12 float32, including 16 shapes at 25 to 39 blocks
+and 8 with a side of 9 to 16), all 24 ran faster than main (0.518 to 0.899 of
+main's time; earlier random draws reached 4.36x on `25x607x2800` f16 and 2.64x
+on `25x546x3874` f32). One adversarial short-k narrow-edge shape
+(`208x528x200`, 36 blocks, 16-wide remainders on both sides) read 3.3 percent
+slower in float16 (16.79 to 17.35 us) while running 9.9 percent faster in
+float32 (18.96 to 17.08 us); `144x600x200` read level in both precisions.
+
+The shapes it does not reach that the group table names are the ones inside
+`BM_GEMM_TINY_FLOPS`, whose block the dispatch and the block prologue already
+size (142x35x2506 keeps 32 by 32 at 69.5 us, where 16 by 16 reads 59.8), and
+those whose C matrix is too small to fill the GPU even at fine blocks:
+23x32x3815 holds one 32 by 32 block in float16 and twelve 8 by 8 blocks in
+float32, and only splitting k recovers the missing parallelism.
 
 ## Gap to peak
 
