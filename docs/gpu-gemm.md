@@ -1706,6 +1706,112 @@ those whose C matrix is too small to fill the GPU even at fine blocks:
 23x32x3815 holds one 32 by 32 block in float16 and twelve 8 by 8 blocks in
 float32, and only splitting k recovers the missing parallelism.
 
+### Splitting k for small-C, long-k shapes
+
+When C holds fewer than `BM_GEMM_SPLITK_MAX_GROUPS` (80) blocks and k is long
+enough to amortize a reduction pass, the planner divides k into `plan->splits`
+contiguous slices aligned to `tile.bk` and runs two dispatches inside one
+serial `MTLComputeCommandEncoder` (no extra command buffer; `plan->concurrent`
+stays 0):
+
+1. **Partial sums (`BM_GEMM_SPLIT_K`).** Dispatches `(groups, splits, 1)`
+   threadgroups. Slice `s` walks `[k_start, k_end)` in balanced `tile.bk` steps
+   (with the last slice handling any partial remainder and empty slices writing
+   0) and writes its **float32** partial sums directly to
+   `scratch + s * (m * n)` in row-major order for both float16 and float32
+   inputs, keeping full float32 accumulation for float16. Because `k_start` is
+   a multiple of `tile.bk` (which is a multiple of 8), 16-byte staged loads
+   (`pad == 8`) remain aligned whenever `k % 8 == 0` and `n % 8 == 0`.
+2. **Reduction (`gemm_reduce`).** Sums the `splits` float32 partial slices per
+   element in deterministic slice order `0..splits-1` (compiled with
+   `MTLMathModeSafe`) and writes the final `float` or `half` to C. The private
+   scratch buffer (`bm_gemm_scratch_bytes`) is allocated once during
+   preparation and reused across timed calls.
+
+Measurements from sweeping `splits` in `{1, 2, 4, 8, 16, 32, 64}` and tiles set
+the rule in `src/gemm_plan.c`:
+
+- **Two occupancy regimes.** Below `BM_GEMM_SPLITK_CORES` (20) blocks, GPU
+  cores sit idle and k-splitting pays from `k >= 512` up (`23x32x512` 1.54 to
+  1.71x, `64x64x512` 1.30 to 1.38x, `142x35x512` 1.30 to 1.56x, while `k <= 256`
+  ties or loses to the ~3 us reduction dispatch). From 20 to 79 blocks all 20
+  cores are active and splitting only adds wave occupancy; exact-multiple tiles
+  like `192x192` and `256x256` lose at `k <= 1024`, tie near `k = 1536`, and
+  win cleanly from `k >= 2000` (`256x256x2048` +12 to 13 percent, `256x256x4096`
+  +23 to 24 percent, `479x40x3988` 1.96 to 1.98x).
+- **L2 scratch cap, slice depth, and DRAM guards.** Scratch is capped at
+  `BM_GEMM_SPLITK_SCRATCH_MAX` (2 MiB, inside the ~6.7 MiB shared L2; 8 MiB
+  spills L2 and jumps `256x256x256` from 30.7 to 60.7 us). Slices take power-of-
+  two counts up to 32 targeting 256 total threadgroups with at least
+  `max(96, 3 * bk)` elements of k per slice. From 20 blocks up, coarse 64 by 64
+  narrow-edge multi-pass shapes and DRAM-bound shapes with an operand past
+  `BM_GEMM_FEW_BYTES` (16 MiB) stay unsplit (`1152x72x3900` f32 lost 23 percent
+  if folded and split, `8x2048x4096` f32 lost 5 percent). Skinny 8-row/8-column
+  grids of 40 to 79 blocks require `k >= 3000`, as do float32 skinny `m <= 8`
+  grids from 28 blocks up (`8x1024x2000` lost 11.1 percent and `8x1248x2048`
+  16.4 percent once `B` exceeded the 6.7 MiB L2 at `k < 3000`, while
+  `8x768x2000` at 24 blocks gained 11.1 percent, `8x1024x3000` gained 9.8
+  percent, and float16 gained 11 to 42 percent across the same band).
+- **Single folded pass and tile retention.** Because split-K runs serially,
+  auto folds part passes into one Pass-1 dispatch (26 to 59 percent faster than
+  serial part passes on `70x70x3988`, `100x40x3988`, `142x35x2506`, and
+  `479x40x3988`). With split-K active, `< 20`-block shapes past 40 MFLOP
+  (which always have `k >= 1028` and `C <= 76 KiB`) keep 32 by 32 (or 16 by 32
+  / 32 by 16 for a side of at most 16) rather than halving to 16 by 16, gaining
+  13 to 61 percent in float32 (`128x128x4096` 37.3 vs 56.0 us, `282x45x3926`
+  44.3 vs 53.2 us). Tiny float16 products with `m <= 16 && n <= 16 && k > 256`
+  take 16 by 16 by 32 instead of 32 by 32 by 32 (`16x16x4096` 9.1 vs 11.8 us).
+
+Interleaved A/B against a fresh Release binary of main before split-K
+(`clock=gpu_timestamps`, `P15` only, 5 to 6 readings per side, `1024x1024x1024`
+control at 1.000x in both precisions): all 28 target pairs run 1.23x to 10.59x
+faster than before, and 22 of 28 beat `MPSMatrixMultiplication` outright (up to
+2.48x):
+
+| shape | prec | before | now | MPS | before/now | MPS/before | MPS/now |
+|---|---|---:|---:|---:|---:|---:|---:|
+| 23x32x3815 | f16 | 77.38 us | **11.25 us** | 15.69 us | 6.88x | 0.203 | **1.394** |
+| 23x32x3815 | f32 | 65.40 us | **11.83 us** | 16.79 us | 5.53x | 0.257 | **1.419** |
+| 142x35x2506 | f16 | 60.98 us | **21.70 us** | 22.46 us | 2.81x | 0.368 | **1.035** |
+| 142x35x2506 | f32 | 69.48 us | **22.65 us** | 23.71 us | 3.07x | 0.341 | **1.047** |
+| 318x22x2079 | f16 | 55.38 us | **21.48 us** | 23.15 us | 2.58x | 0.418 | **1.078** |
+| 318x22x2079 | f32 | 62.98 us | **22.29 us** | 24.40 us | 2.83x | 0.387 | **1.094** |
+| 479x40x3988 | f16 | 110.25 us | **56.33 us** | 52.29 us | 1.96x | 0.474 | 0.928 |
+| 479x40x3988 | f32 | 122.62 us | **62.00 us** | 55.48 us | 1.98x | 0.452 | 0.895 |
+| 282x45x3926 | f16 | 54.35 us | **41.40 us** | 37.94 us | 1.31x | 0.698 | 0.916 |
+| 282x45x3926 | f32 | 95.94 us | **44.25 us** | 40.62 us | 2.17x | 0.423 | 0.918 |
+| 227x46x3540 | f16 | 47.38 us | **34.54 us** | 36.02 us | 1.37x | 0.760 | **1.043** |
+| 227x46x3540 | f32 | 85.53 us | **37.29 us** | 37.50 us | 2.29x | 0.438 | **1.006** |
+| 1086x21x2551 | f16 | 73.88 us | **47.85 us** | 50.23 us | 1.54x | 0.680 | **1.050** |
+| 1086x21x2551 | f32 | 83.42 us | **51.71 us** | 57.12 us | 1.61x | 0.685 | **1.105** |
+| 64x64x4096 | f16 | 60.31 us | **14.92 us** | 23.17 us | 4.04x | 0.384 | **1.553** |
+| 64x64x4096 | f32 | 82.29 us | **21.42 us** | 24.38 us | 3.84x | 0.296 | **1.138** |
+| 128x128x4096 | f16 | 44.17 us | **32.91 us** | 42.76 us | 1.34x | 0.968 | **1.299** |
+| 128x128x4096 | f32 | 78.96 us | **37.33 us** | 44.88 us | 2.12x | 0.568 | **1.202** |
+| 16x16x4096 | f16 | 96.21 us | **9.08 us** | 22.50 us | 10.59x | 0.234 | **2.477** |
+| 16x16x4096 | f32 | 68.12 us | **10.38 us** | 23.62 us | 6.57x | 0.347 | **2.277** |
+| 32x64x3000 | f16 | 45.88 us | **11.38 us** | 14.44 us | 4.03x | 0.315 | **1.269** |
+| 32x64x3000 | f32 | 61.98 us | **11.81 us** | 14.79 us | 5.25x | 0.239 | **1.252** |
+| 8x512x10000 | f16 | 93.98 us | **32.67 us** | 53.75 us | 2.88x | 0.572 | **1.645** |
+| 8x512x10000 | f32 | 145.46 us | **84.81 us** | 72.88 us | 1.72x | 0.501 | 0.859 |
+| 512x8x10000 | f16 | 54.60 us | **43.06 us** | 66.48 us | 1.27x | 1.217 | **1.544** |
+| 512x8x10000 | f32 | 134.65 us | **84.76 us** | 143.62 us | 1.59x | 1.067 | **1.694** |
+| 256x256x4096 | f16 | 113.75 us | **92.40 us** | 109.02 us | 1.23x | 0.958 | **1.180** |
+| 256x256x4096 | f32 | 134.85 us | **109.23 us** | 114.50 us | 1.24x | 0.849 | **1.048** |
+
+Across 60,000 random shapes (120,000 pairs) comparing the old and new planner
+side by side, all 13 fixed shapes stay unchanged (`splits == 1`, level in A/B)
+and every invariant holds (`pad=8` alignment, `concurrent == 0` when split,
+scratch within 2 MiB, `bm_gemm_plan_cover` unsplit). On 16 seeded random shapes
+reaching `splits > 1` (seed 5353), all 32 `(shape, precision)` pairs run 1.35x
+to 8.28x faster than before. On a second seeded random sample of 28 changed
+pairs spanning all planner categories (seed 5354), 27 run 1.13x to 8.85x faster
+and one triple-boundary 72-block 64 by 64 shape near the 2 MiB scratch cap
+(`356x729x2092`, scratch 2.08 MB, `splits = 2`) reads level (+1.1 percent in
+float32, +1.8 percent in float16). Adversarial boundary checks (`16x16x300` f16
+1.79x, `65x65x512` f16 1.56x, `72x576x10000` f32 1.48x, `256x640x4096` 1.44 to
+1.47x, `16x960x4500` 1.99x) all win.
+
 ## Gap to peak
 
 Against the FMA peaks measured by `peak.f32` (7.85 TFLOPS) and `peak.f16`
