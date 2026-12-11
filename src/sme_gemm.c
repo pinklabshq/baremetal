@@ -9,6 +9,106 @@
 
 #include "sme_pool.h"
 
+#if defined(BM_SME_PHASES)
+#include <stdio.h>
+
+#include <baremetal/timing.h>
+#endif
+
+// What the parts of a call spend their time on, read from the counter between
+// phases. A build with BM_SME_PHASES defined reads the counter at every phase
+// boundary and prints, at exit, the mean of each phase over the calls it saw,
+// per part; a shipped build compiles every read away, so the only cost of the
+// instrumentation is the zeroed array in the job.
+enum {
+    PHASE_PACK_A,
+    PHASE_PACK_B,
+    PHASE_BARRIER,
+    PHASE_C_LOAD,
+    PHASE_MUL,
+    PHASE_C_STORE,
+    PHASE_COUNT
+};
+
+typedef struct {
+    uint64_t ns[PHASE_COUNT];
+} gemm_phases;
+
+static inline uint64_t phase_now(void)
+{
+#if defined(BM_SME_PHASES)
+    return bm_cpu_ticks();
+#else
+    return 0;
+#endif
+}
+
+static inline void phase_since(gemm_phases *ph, int which, uint64_t since)
+{
+#if defined(BM_SME_PHASES)
+    ph->ns[which] += bm_cpu_ticks() - since;
+#else
+    (void)ph;
+    (void)which;
+    (void)since;
+#endif
+}
+
+#if defined(BM_SME_PHASES)
+static _Atomic uint64_t phase_calls[BM_SME_MAX_THREADS];
+static _Atomic uint64_t phase_wall[BM_SME_MAX_THREADS];
+static _Atomic uint64_t phase_totals[BM_SME_MAX_THREADS][PHASE_COUNT];
+
+// One part's share of one call, added to the totals the report prints.
+static void phase_record(uint32_t part, const gemm_phases *ph, uint64_t wall)
+{
+    atomic_fetch_add_explicit(&phase_calls[part], 1, memory_order_relaxed);
+    atomic_fetch_add_explicit(&phase_wall[part], wall, memory_order_relaxed);
+    for (int i = 0; i < PHASE_COUNT; i++) {
+        if (ph->ns[i] != 0) {
+            atomic_fetch_add_explicit(&phase_totals[part][i], ph->ns[i],
+                                      memory_order_relaxed);
+        }
+    }
+}
+
+static void phase_print(void) __attribute__((destructor));
+
+static void phase_print(void)
+{
+    static const char *const names[PHASE_COUNT] = {
+        "pack_a", "pack_b", "barrier", "c_load", "mul", "c_store"};
+    for (uint32_t p = 0; p < BM_SME_MAX_THREADS; p++) {
+        const uint64_t calls = phase_calls[p];
+        uint64_t sum = 0;
+        if (calls == 0) {
+            continue;
+        }
+        for (int i = 0; i < PHASE_COUNT; i++) {
+            sum += phase_totals[p][i];
+        }
+        fprintf(stderr, "phases: part %u calls %llu", p,
+                (unsigned long long)calls);
+        for (int i = 0; i < PHASE_COUNT; i++) {
+            fprintf(stderr, " %s %llu", names[i],
+                    (unsigned long long)(phase_totals[p][i] / calls));
+        }
+        fprintf(stderr, " sum %llu wall %llu other %lld\n",
+                (unsigned long long)(sum / calls),
+                (unsigned long long)(phase_wall[p] / calls),
+                (long long)(phase_wall[p] / calls) - (long long)(sum / calls));
+    }
+}
+#else
+static inline void phase_record(uint32_t part, const gemm_phases *ph,
+                                uint64_t wall)
+{
+    (void)part;
+    (void)ph;
+    (void)wall;
+}
+#endif
+
 // One ZA tile holds 16 x 16 float32 sums at a 512-bit vector length. Two
 // arrangements of the four tiles cover the shapes:
 //   wide: one A vector against four B vectors, 16 rows x 64 columns of C per
@@ -144,6 +244,9 @@ typedef struct gemm_job {
     // once can share one, since they meet at a barrier over it.
     float *shared_panel;
     bm_sme_barrier bar;
+    // One slot per part for the phase counters, written by the part that owns
+    // the slot and read once the run is over.
+    gemm_phases phases[BM_SME_MAX_THREADS];
 } gemm_job;
 
 // Packs rows [0, rows) of A's columns [p0, p0 + kc) so that step p holds
@@ -332,12 +435,14 @@ wide_block(const float *ap, const float *b, size_t ldb, float *c, size_t ldc,
 // and 3 rows 16 to 31.
 static inline __attribute__((always_inline)) void
 square_block(const float *ap, const float *bp, float *c, size_t ldc,
-             uint32_t rows, size_t cols, size_t kc, int accumulate, int last)
+             uint32_t rows, size_t cols, size_t kc, int accumulate, int last,
+             gemm_phases *ph)
     __arm_streaming __arm_inout("za")
 {
     const svbool_t all = svptrue_b32();
     const svbool_t left = svwhilelt_b32_u64(0, cols);
     const svbool_t right = svwhilelt_b32_u64(TILE, cols);
+    uint64_t since = phase_now();
     if (accumulate) {
         for (uint32_t r = 0; r < TILE; r++) {
             const float *top = ROW_AT(r);
@@ -350,6 +455,8 @@ square_block(const float *ap, const float *bp, float *c, size_t ldc,
     } else {
         svzero_za();
     }
+    phase_since(ph, PHASE_C_LOAD, since);
+    since = phase_now();
     const svcount_t full = svptrue_c32();
     size_t p = 0;
     if (kc >= 4) {
@@ -377,6 +484,8 @@ square_block(const float *ap, const float *bp, float *c, size_t ldc,
         SQUARE_STEP(svget2(zn, 0), svget2(zn, 1), svget2(zm, 0),
                     svget2(zm, 1));
     }
+    phase_since(ph, PHASE_MUL, since);
+    since = phase_now();
     if (last && cols >= SQUARE) {
         // A store that skips the cache reads each row out of ZA first, which
         // costs more than it saves wherever the engines bound the call: 768^3
@@ -395,6 +504,7 @@ square_block(const float *ap, const float *bp, float *c, size_t ldc,
                            svcreate2(svread_hor_za32_f32_m(none, all, 2, r),
                                      svread_hor_za32_f32_m(none, all, 3, r)));
         }
+        phase_since(ph, PHASE_C_STORE, since);
         return;
     }
     for (uint32_t r = 0; r < TILE; r++) {
@@ -405,6 +515,7 @@ square_block(const float *ap, const float *bp, float *c, size_t ldc,
         svst1_hor_za32(2, r, ON_AT(r + TILE, left), bottom);
         svst1_hor_za32(3, r, ON_AT(r + TILE, right), bottom + TILE);
     }
+    phase_since(ph, PHASE_C_STORE, since);
 }
 
 // Rows of C for a k that fits one tile row: A's block of rows is transposed
@@ -457,11 +568,11 @@ static void wide_panel(const float *ap, const float *b, size_t ldb, float *c,
 __arm_locally_streaming __arm_new("za")
 static void square_panel(const float *ap, const float *bp, float *c,
                          size_t ldc, uint32_t rows, size_t cols, size_t kc,
-                         int accumulate, int last)
+                         int accumulate, int last, gemm_phases *ph)
 {
     for (size_t j = 0; j < cols; j += SQUARE) {
         square_block(ap, bp + j * kc, c + j, ldc, rows, cols - j, kc,
-                     accumulate, last);
+                     accumulate, last, ph);
     }
 }
 
@@ -518,6 +629,8 @@ static void gemm_rect(gemm_job *job, float *ap, uint32_t part, uint32_t share,
                       size_t r0, size_t r1, size_t c0, size_t c1)
 {
     const size_t n = job->n, k = job->k;
+    gemm_phases *ph = &job->phases[part];
+    uint64_t since = phase_now();
     if (r0 >= r1 || c0 >= c1) {
         return;
     }
@@ -570,6 +683,7 @@ static void gemm_rect(gemm_job *job, float *ap, uint32_t part, uint32_t share,
             for (size_t i0 = r0; i0 < r1; i0 += SQUARE) {
                 const uint32_t rows =
                     (uint32_t)(r1 - i0 < SQUARE ? r1 - i0 : SQUARE);
+                since = phase_now();
                 if (ahead) {
                     pack_a_ahead(job->a + i0 * k, k, rows, p0, kc, SQUARE,
                                  apass + (i0 - r0) * kc);
@@ -577,10 +691,12 @@ static void gemm_rect(gemm_job *job, float *ap, uint32_t part, uint32_t share,
                     pack_a(job->a + i0 * k, k, rows, p0, kc, SQUARE,
                            apass + (i0 - r0) * kc);
                 }
+                phase_since(ph, PHASE_PACK_A, since);
             }
         }
         for (size_t jc = c0; jc < c1; jc += ncmax) {
             const size_t nc = c1 - jc < ncmax ? c1 - jc : ncmax;
+            since = phase_now();
             if (share == 0) {
                 pack_b(job->b + p0 * n + jc, n, kc, nc, kc * nc, panel);
             } else {
@@ -590,28 +706,37 @@ static void gemm_rect(gemm_job *job, float *ap, uint32_t part, uint32_t share,
                     pack_b(job->b + p0 * n + jc + lo, n, kc, hi - lo, kc * nc,
                            panel + lo * kc);
                 }
+            }
+            phase_since(ph, PHASE_PACK_B, since);
+            since = phase_now();
+            if (share != 0) {
                 bm_sme_barrier_wait(&job->bar);
             }
+            phase_since(ph, PHASE_BARRIER, since);
             for (size_t i0 = r0; i0 < r1; i0 += SQUARE) {
                 const uint32_t rows =
                     (uint32_t)(r1 - i0 < SQUARE ? r1 - i0 : SQUARE);
                 const float *block =
                     apass != NULL ? apass + (i0 - r0) * kc : ap;
                 if (apass == NULL) {
+                    since = phase_now();
                     if (ahead) {
                         pack_a_ahead(job->a + i0 * k, k, rows, p0, kc, SQUARE,
                                      ap);
                     } else {
                         pack_a(job->a + i0 * k, k, rows, p0, kc, SQUARE, ap);
                     }
+                    phase_since(ph, PHASE_PACK_A, since);
                 }
                 square_panel(block, panel, job->c + i0 * n + jc, n, rows, nc,
-                             kc, p0 > 0, stream_c && p0 + kc == k);
+                             kc, p0 > 0, stream_c && p0 + kc == k, ph);
             }
             if (share != 0) {
                 // Nothing packs the next panel until every part has read this
                 // one to the end.
+                since = phase_now();
                 bm_sme_barrier_wait(&job->bar);
+                phase_since(ph, PHASE_BARRIER, since);
             }
         }
     }
@@ -657,6 +782,7 @@ static void gemm_part(void *ctx, uint32_t index)
 {
     gemm_job *job = ctx;
     float *ap = job->packs + job->pack_floats * index;
+    const uint64_t began = phase_now();
     // An even cut of the blocks rather than a run of whole chunks: chunks
     // rounded up leave the last parts with little or nothing, as ten parts of
     // four chunks did with 128 row blocks, rounded up to 160. One range per
@@ -674,6 +800,7 @@ static void gemm_part(void *ctx, uint32_t index)
         const size_t first = (size_t)index * job->blocks / job->parts;
         const size_t last = (size_t)(index + 1) * job->blocks / job->parts;
         gemm_blocks(job, ap, index, share, first, last);
+        phase_record(index, &job->phases[index], phase_now() - began);
         return;
     }
     for (uint32_t i = 0; i < job->parts; i++) {
@@ -688,6 +815,7 @@ static void gemm_part(void *ctx, uint32_t index)
                                            taken);
         }
     }
+    phase_record(index, &job->phases[index], phase_now() - began);
 }
 
 uint32_t bm_sme_sgemm_default_threads(size_t m, size_t n, size_t k)
