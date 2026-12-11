@@ -1066,16 +1066,22 @@ bm_status bm_sme_sgemm(size_t m, size_t n, size_t k, const float *a,
     // than the one short block that takes the wide path: 48x48x1000 on two
     // threads waited forever that way. The packer is one thread past the cut,
     // so a cut that already takes every thread the pool has gets none.
+    //
+    // A B past BM_SME_BIG_B pays the most for it: the pack of B there is 11% of
+    // the call against 5.5% at 1100x900x700, and with a packer each strip
+    // halves to a panel of about 3 to 4 MiB, so the two the packer keeps fit a
+    // cluster's L2. The bound on the blocks a part walks still stands over it,
+    // and 4096^3 with 64 blocks a part read 1% slower with the pack ahead than
+    // without.
     const size_t tail_rows =
         m - (size_t)(job.parts - 1) * blocks / job.parts * SQUARE;
+    const size_t blocks_a_part = (blocks + job.parts - 1) / job.parts;
     job.packers = job.merge && job.split_rows && job.parts > 1 &&
                           job.parts < BM_SME_MAX_THREADS && tail_rows > TILE &&
                           n >= AHEAD_MIN_COLS &&
-                          (blocks + job.parts - 1) / job.parts <=
-                              AHEAD_BLOCKS &&
+                          blocks_a_part <= AHEAD_BLOCKS &&
                           2.0 * (double)m * (double)n * (double)k >=
-                              AHEAD_MIN_FLOPS &&
-                          b_bytes <= (double)BM_SME_BIG_B
+                              AHEAD_MIN_FLOPS
                       ? 1
                       : 0;
     if (job.merge) {

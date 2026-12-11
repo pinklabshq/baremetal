@@ -221,6 +221,58 @@ static int check_gemm(size_t m, size_t n, size_t k, uint32_t threads)
     return failed;
 }
 
+// A product too large to give every entry of C a reference: sampled rows at
+// the first block, across the middle part cut and at the last block, crossed
+// with sampled columns at the start, middle and end of C, stand for the whole
+// so an uncomputed block stays NAN and a misaligned strip or cut fails.
+static int check_gemm_sampled(size_t m, size_t n, size_t k, uint32_t threads)
+{
+    guarded a = guarded_alloc(m * k, 1);
+    guarded b = guarded_alloc(k * n, 2);
+    guarded c = guarded_alloc(m * n, 3);
+    for (size_t i = 0; i < m * k; i++) {
+        a.p[i] = full_mantissa();
+    }
+    for (size_t i = 0; i < k * n; i++) {
+        b.p[i] = full_mantissa();
+    }
+    for (size_t i = 0; i < m * n; i++) {
+        c.p[i] = NAN;
+    }
+    int failed = bm_sme_sgemm(m, n, k, a.p, b.p, c.p, threads) != BM_OK;
+    const size_t rows[] = {0,     1,          16,    31,    32,     m / 2 - 1,
+                           m / 2, m - 33,     m - 32, m - 17, m - 2,  m - 1};
+    const size_t cols[] = {0,     1,          16,    31,    32,     n / 2 - 1,
+                           n / 2, n - 33,     n - 32, n - 17, n - 2,  n - 1};
+    for (size_t r = 0; r < sizeof rows / sizeof rows[0] && !failed; r++) {
+        const size_t i = rows[r];
+        for (size_t s = 0; s < sizeof cols / sizeof cols[0]; s++) {
+            const size_t j = cols[s];
+            double reference = 0.0, magnitude = 0.0;
+            for (size_t p = 0; p < k; p++) {
+                const double t = (double)a.p[i * k + p] * b.p[p * n + j];
+                reference += t;
+                magnitude += fabs(t);
+            }
+            const double got = c.p[i * n + j];
+            if (!(fabs(got - reference) <=
+                  (double)k * U_F32 * magnitude + U_F32 * fabs(reference))) {
+                fprintf(stderr,
+                        "sgemm %zux%zux%zu threads %u: C[%zu][%zu] = "
+                        "%.9g, want %.9g\n",
+                        m, n, k, threads, i, j, got, reference);
+                failed = 1;
+                break;
+            }
+        }
+    }
+    failed |= !guarded_intact(&c);
+    free(a.base);
+    free(b.base);
+    free(c.base);
+    return failed;
+}
+
 static void test_gemm(void)
 {
     static const size_t dims[] = {1, 2, 7, 8, 15, 16, 17, 31, 32, 33, 63, 64, 65};
@@ -284,6 +336,29 @@ static void test_gemm(void)
         failed += check_gemm(merged[s][0], merged[s][1], merged[s][2],
                              (uint32_t)merged[s][3]);
     }
+    CHECK(failed == 0);
+
+    // A cut by rows whose blocks do not divide evenly between the parts, which
+    // gives one part a block more than another: at a last part of one block or
+    // two, and with a k that goes in one pass and one that goes in two.
+    static const size_t shared[][4] = {
+        {96, 96, 64, 2},    {1500, 96, 64, 2},  {1500, 96, 64, 3},
+        {1500, 64, 64, 16}, {97, 96, 65, 2},    {150, 64, 5200, 2},
+    };
+    failed = 0;
+    for (size_t s = 0; s < sizeof shared / sizeof shared[0]; s++) {
+        failed += check_gemm(shared[s][0], shared[s][1], shared[s][2],
+                             (uint32_t)shared[s][3]);
+    }
+    CHECK(failed == 0);
+
+    // A B past 32 MiB, where the panels of B are packed a whole panel ahead of
+    // the multiply as well, at both ends of the thread count: too large to give
+    // every entry of C a reference, so a few rows and columns are checked.
+    failed = 0;
+    failed += check_gemm_sampled(1024, 1024, 8256, 2);
+    failed += check_gemm_sampled(1024, 1024, 8256, BM_SME_MAX_THREADS);
+    failed += check_gemm_sampled(1500, 1500, 1500, 2);
     CHECK(failed == 0);
 
     float c[6] = {1, 2, 3, 4, 5, 6};
@@ -423,6 +498,8 @@ static void test_pool_barrier(void)
 // barrier the parts meet at when they share a panel nor change an entry of C.
 typedef struct nested_gemm {
     size_t m, n, k;
+    uint32_t threads;
+    int long_k;
     int failed;
 } nested_gemm;
 
@@ -432,15 +509,27 @@ static void nested_gemm_part(void *ctx, uint32_t index)
     if (index == 0) {
         // This part holds the pool, so the product here has no helpers of its
         // own and runs its parts in order.
-        job->failed = check_gemm(job->m, job->n, job->k, 2);
+        job->failed = job->long_k
+                          ? check_gemm_sampled(job->m, job->n, job->k,
+                                               job->threads)
+                          : check_gemm(job->m, job->n, job->k, job->threads);
     }
 }
 
 static void test_gemm_pool_busy(void)
 {
-    nested_gemm runs = {.m = 1000, .n = 1000, .k = 1000};
+    nested_gemm runs = {.m = 1000, .n = 1000, .k = 1000, .threads = 2};
     bm_sme_pool_run(nested_gemm_part, &runs, 2);
     CHECK(runs.failed == 0);
+    // The same at a size whose pack of B has a thread of its own, which the
+    // serial run must leave packing each panel itself.
+    nested_gemm ahead = {.m = 1500,
+                         .n = 1500,
+                         .k = 1500,
+                         .threads = 2,
+                         .long_k = 1};
+    bm_sme_pool_run(nested_gemm_part, &ahead, 2);
+    CHECK(ahead.failed == 0);
 }
 
 int main(void)
