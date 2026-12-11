@@ -56,6 +56,15 @@ extern "C" {
 // waves the fold leaves partly empty.
 #define BM_GEMM_WIDE_PARTS_BLOCKS 169u
 
+// The most blocks of 64 a product's side may give and still take the 32 by 32
+// block where the last one is whole or half used: 13 a side in float16, 169
+// blocks of 64 being the largest grid the finer block still fills better than
+// the coarse one, and 12 in float32, whose slices of A and B are twice the bytes
+// for its doubled grid to read: 832 cubed reads 3.5 percent faster on the finer
+// block in float16 and 2.7 slower in float32 (docs/gpu-gemm.md).
+#define BM_GEMM_FINE_BLOCKS_F16 13u
+#define BM_GEMM_FINE_BLOCKS_F32 12u
+
 // How one threadgroup of the GEMM kernel covers C = A B, all row-major.
 // The threadgroup computes a bm by bn block of C, stepping through k bk at a
 // time: it stages a bm by bk block of A and a bk by bn block of B in

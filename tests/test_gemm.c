@@ -332,6 +332,41 @@ static void test_choose(void)
         CHECK(bm_gemm_choose(512, 512, 512, bytes).bm == 32);
         CHECK(bm_gemm_choose(513, 512, 512, bytes).bm == 64);
     }
+    // A product a little past 512 whose grid of 64 by 64 blocks is small takes
+    // the 32 by 32 block instead, at the depth its precision wants.
+    for (uint32_t bytes = 2; bytes <= 4; bytes += 2) {
+        const uint32_t depth = bytes == 2 ? 32 : 16;
+        bm_gemm_tile tile = bm_gemm_choose(560, 560, 560, bytes);
+        CHECK(tile.bm == 32 && tile.bn == 32 && tile.bk == depth);
+        CHECK(bm_gemm_choose(544, 544, 544, bytes).bm == 32);
+        CHECK(bm_gemm_choose(576, 576, 576, bytes).bm == 32);
+        CHECK(bm_gemm_choose(640, 640, 640, bytes).bm == 32);
+        CHECK(bm_gemm_choose(736, 736, 736, bytes).bm == 32);
+        CHECK(bm_gemm_choose(544, 736, 544, bytes).bm == 32);
+        // A last block of 64 less than half used leaves the coarse block the
+        // cheaper of the two for both precisions.
+        CHECK(bm_gemm_choose(600, 600, 600, bytes).bm == 64);
+        CHECK(bm_gemm_choose(520, 520, 520, bytes).bm == 64);
+        CHECK(bm_gemm_choose(720, 720, 720, bytes).bm == 64);
+        // So does a grid past the last side the finer block wins on.
+        CHECK(bm_gemm_choose(1000, 1000, 1000, bytes).bm == 64);
+        CHECK(bm_gemm_choose(1024, 1024, 1024, bytes).bm == 64);
+        // One side inside a single 512 square still reads A and B once per
+        // block row or column of the coarse block.
+        CHECK(bm_gemm_choose(512, 560, 560, bytes).bm == 64);
+    }
+    CHECK(bm_gemm_choose(832, 832, 832, 2).bm == 32);
+    CHECK(bm_gemm_choose(832, 832, 832, 4).bm == 64);
+    // A product spent in its dispatch takes the finest block its grid can use
+    // instead.
+    CHECK(bm_gemm_choose(560, 560, 17, 2).bk == 8);
+    // A float16 k that leaves the finer block's last step of 32 part used keeps
+    // the coarse block until k is long.
+    CHECK(bm_gemm_choose(832, 832, 40, 2).bm == 64);
+    CHECK(bm_gemm_choose(672, 640, 100, 2).bm == 64);
+    CHECK(bm_gemm_choose(640, 640, 64, 2).bm == 32);
+    CHECK(bm_gemm_choose(640, 640, 300, 2).bm == 32);
+    CHECK(bm_gemm_choose(672, 640, 100, 4).bm == 32);
 }
 
 // The direct kernel takes a float32 product whose every side is at most

@@ -84,6 +84,24 @@ static bm_gemm_tile tiny_tile(uint64_t m, uint64_t n)
     return (bm_gemm_tile){block, block, 16, 1, 1, 4, 1, 2};
 }
 
+// 1 for a side of C the finer 32 by 32 block covers better than a 64 by 64 one:
+// past a single 512 square, at most limit blocks of 64, and a last block of 64
+// either whole or exactly half used, or a grid of at most 9 blocks a side whose
+// last block is at least half used. A smaller last block, or a grid past the
+// limit, keeps the coarse block.
+static int fine_side(uint64_t side, uint32_t limit)
+{
+    if (side <= 512) {
+        return 0;
+    }
+    const uint32_t count = blocks(side, 64);
+    const uint32_t edge = (uint32_t)(side % 64);
+    if (count > limit) {
+        return 0;
+    }
+    return edge == 0 || edge == 32 || (count <= 9 && edge >= 32);
+}
+
 // The block a product takes when its arithmetic is worth more than a dispatch.
 static bm_gemm_tile coarse_tile(uint64_t m, uint64_t n, uint64_t k,
                                 uint32_t element_bytes)
@@ -112,6 +130,29 @@ static bm_gemm_tile coarse_tile(uint64_t m, uint64_t n, uint64_t k,
         return element_bytes == 2 && k > 256
                    ? (bm_gemm_tile){32, 32, 32, 2, 2, 4, 1, 2}
                    : (bm_gemm_tile){32, 32, 16, 2, 2, 4, 1, 2};
+    }
+    // Past 512 the coarse block stays the right one until its grid is small
+    // enough that the last wave it runs leaves most of the GPU idle and the
+    // blocks of C sit close enough together that reading A and B twice as often
+    // costs less than that wave: 560 cubed reads 4.67 TFLOPS on 64 by 64 blocks
+    // and 5.20 on 32 by 32, 640 cubed 5.52 and 6.46, 800 cubed 6.15 and 6.61,
+    // and 1000 cubed 6.49 and 6.23. A product spent in its dispatch keeps the
+    // coarse block, as does one whose last block of 64 is less than half used:
+    // 600 cubed, 10 blocks a side with a last one 24 wide, reads 76.98 us on
+    // 64 by 64 blocks and 78.06 on 32 by 32, because narrowing a part tile to
+    // the 24 columns restreams A and B cheaply where the doubled grid of the
+    // finer block does not pay for itself.
+    const uint32_t limit = element_bytes == 2 ? BM_GEMM_FINE_BLOCKS_F16
+                                              : BM_GEMM_FINE_BLOCKS_F32;
+    // In float16 the finer block steps through k 32 at a time, so a short k
+    // that leaves its last step part used pays for the whole step: 832x832x40
+    // reads 17 percent slower on it, 672x640x100 5 and 800x800x200 2, while
+    // k of 64 reads 11 to 16 percent faster and k past 256 3 to 18.
+    const int fine_k = element_bytes == 4 || k % 32 == 0 || k > 256;
+    if (2 * m * n * k > BM_GEMM_TINY_FLOPS && fine_k && fine_side(m, limit) &&
+        fine_side(n, limit)) {
+        return element_bytes == 2 ? (bm_gemm_tile){32, 32, 32, 2, 2, 4, 1, 2}
+                                  : (bm_gemm_tile){32, 32, 16, 2, 2, 4, 1, 2};
     }
     return (bm_gemm_tile){64, 64, 16, 2, 2, 4, 1, 2};
 }
