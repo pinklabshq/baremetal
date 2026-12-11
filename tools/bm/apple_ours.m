@@ -106,7 +106,15 @@ bm_status apple_ours_prepare(id<MTLDevice> device, int half, uint64_t m,
     }
     bm_gemm_plan copy = *plan;
     *encode = ^(id<MTLCommandBuffer> buffer) {
-      id<MTLComputeCommandEncoder> encoder = [buffer computeCommandEncoder];
+      // A concurrent encoder lets the threadgroups of one pass's dispatch run
+      // beside those of the next, so a pass of part blocks fills the last wave
+      // of the main pass rather than waiting for it. The passes write disjoint
+      // parts of C, so nothing needs an order between them.
+      id<MTLComputeCommandEncoder> encoder =
+          copy.concurrent
+              ? [buffer computeCommandEncoderWithDispatchType:
+                            MTLDispatchTypeConcurrent]
+              : [buffer computeCommandEncoder];
       bm_gemm_encode(encoder, built.state, &copy, a, b, c);
       [encoder endEncoding];
     };
@@ -253,6 +261,10 @@ bm_status apple_ours_judge(const bm_gemm_plan *plan,
     }
     if (status == BM_OK) {
         status = apple_param(result, "passes", "%u", plan->pass_count);
+    }
+    if (status == BM_OK) {
+        status = apple_param(result, "encode", "%s",
+                             plan->concurrent ? "concurrent" : "serial");
     }
     if (status == BM_OK) {
         status = apple_param(result, "threadgroups", "%u", groups);

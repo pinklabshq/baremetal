@@ -128,11 +128,17 @@ static void test_plan_limits(void)
     CHECK(plan.pass_count == 1 && plan.passes[0].tiles_n == 65);
     CHECK(bm_gemm_plan_make(4104, 4096, 4096, &tile, 4, &plan) == BM_OK);
     CHECK(plan.pass_count == 1 && plan.passes[0].tiles_m == 65);
+    // A part narrow enough to take a tile of its own, in a product large enough
+    // that a dispatch is not most of its time: the part blocks read A and B
+    // again for less than the padding costs, and their two passes run beside
+    // the main one.
     CHECK(bm_gemm_plan_make(1100, 900, 700, &tile, 4, &plan) == BM_OK);
-    CHECK(plan.pass_count == 1 && plan.passes[0].tiles_m == 18 &&
-          plan.passes[0].tiles_n == 15);
+    CHECK(plan.pass_count == 3 && plan.concurrent == 1);
+    CHECK(plan.passes[0].tiles_m == 17 && plan.passes[0].tiles_n == 14);
+    CHECK(plan.passes[1].cols == 4 && plan.passes[1].tile.bn == 8);
+    CHECK(plan.passes[2].rows == 12 && plan.passes[2].tile.bm == 16);
     CHECK(bm_gemm_plan_make(1100, 900, 700, &tile, 2, &plan) == BM_OK);
-    CHECK(plan.pass_count == 1);
+    CHECK(plan.pass_count == 3 && plan.concurrent == 1);
     // A part of one block row of a product that size: the part blocks read A
     // and B again for less than the padding would cost, so they take a
     // dispatch each.
@@ -420,6 +426,89 @@ static void test_tile_override(void)
     CHECK(memcmp(&taken, &before, sizeof before) == 0);
 }
 
+// The encode mode in force decides whether a plan's passes go into one
+// concurrent set, and a plan of one pass gains nothing by it.
+static void test_encode_mode(void)
+{
+    const bm_gemm_tile tile = {64, 64, 16, 2, 2, 4, 1, 2};
+    bm_gemm_plan plan;
+    CHECK(bm_gemm_encode_mode_get() == BM_GEMM_ENCODE_AUTO);
+    // 4096 cubed is a whole number of blocks, so it takes one dispatch.
+    CHECK(bm_gemm_plan_make(4096, 4096, 4096, &tile, 2, &plan) == BM_OK);
+    CHECK(plan.pass_count == 1 && plan.concurrent == 0);
+    // 4097 cubed takes the part passes, which auto encodes concurrently.
+    CHECK(bm_gemm_plan_make(4097, 4097, 4097, &tile, 2, &plan) == BM_OK);
+    CHECK(plan.pass_count == 3 && plan.concurrent == 1);
+    CHECK(bm_gemm_encode_mode_set(BM_GEMM_ENCODE_SERIAL) ==
+          BM_GEMM_ENCODE_SERIAL);
+    CHECK(bm_gemm_encode_mode_get() == BM_GEMM_ENCODE_SERIAL);
+    CHECK(bm_gemm_plan_make(4097, 4097, 4097, &tile, 2, &plan) == BM_OK);
+    CHECK(plan.pass_count == 3 && plan.concurrent == 0);
+    CHECK(bm_gemm_encode_mode_set(BM_GEMM_ENCODE_CONCURRENT) ==
+          BM_GEMM_ENCODE_CONCURRENT);
+    CHECK(bm_gemm_plan_make(4096, 4096, 4096, &tile, 2, &plan) == BM_OK);
+    CHECK(plan.pass_count == 1 && plan.concurrent == 1);
+    // A mode outside the three is refused and leaves the one in force.
+    CHECK(bm_gemm_encode_mode_set(7) == BM_GEMM_ENCODE_CONCURRENT);
+    CHECK(bm_gemm_encode_mode_set(-1) == BM_GEMM_ENCODE_CONCURRENT);
+    CHECK(bm_gemm_encode_mode_set(BM_GEMM_ENCODE_AUTO) ==
+          BM_GEMM_ENCODE_AUTO);
+    CHECK(bm_gemm_encode_mode_get() == BM_GEMM_ENCODE_AUTO);
+}
+
+// The split mode in force overrides the plan's own fold-or-parts decision, and
+// either plan covers C once.
+static void test_split_mode(void)
+{
+    const bm_gemm_tile tile = {64, 64, 16, 2, 2, 4, 1, 2};
+    bm_gemm_plan plan;
+    CHECK(bm_gemm_split_get() == BM_GEMM_SPLIT_AUTO);
+    // 1000 cubed leaves a 40-wide last block row and column, and auto folds
+    // them in.
+    CHECK(bm_gemm_plan_make(1000, 1000, 1000, &tile, 2, &plan) == BM_OK);
+    CHECK(plan.pass_count == 1 && plan.concurrent == 0);
+    CHECK(bm_gemm_split_set(BM_GEMM_SPLIT_PARTS) == BM_GEMM_SPLIT_PARTS);
+    CHECK(bm_gemm_split_get() == BM_GEMM_SPLIT_PARTS);
+    CHECK(bm_gemm_plan_make(1000, 1000, 1000, &tile, 2, &plan) == BM_OK);
+    CHECK(plan.pass_count == 3 && plan.concurrent == 1);
+    check_cover(&plan);
+    CHECK(bm_gemm_split_set(BM_GEMM_SPLIT_FOLD) == BM_GEMM_SPLIT_FOLD);
+    CHECK(bm_gemm_plan_make(4097, 4097, 4097, &tile, 2, &plan) == BM_OK);
+    CHECK(plan.pass_count == 1 && plan.concurrent == 0);
+    check_cover(&plan);
+    // A product the tile divides evenly takes one dispatch whatever is asked.
+    CHECK(bm_gemm_split_set(BM_GEMM_SPLIT_PARTS) == BM_GEMM_SPLIT_PARTS);
+    CHECK(bm_gemm_plan_make(1024, 1024, 1024, &tile, 2, &plan) == BM_OK);
+    CHECK(plan.pass_count == 1);
+    CHECK(bm_gemm_split_set(9) == BM_GEMM_SPLIT_PARTS);
+    CHECK(bm_gemm_split_set(BM_GEMM_SPLIT_AUTO) == BM_GEMM_SPLIT_AUTO);
+    CHECK(bm_gemm_split_get() == BM_GEMM_SPLIT_AUTO);
+}
+
+// A plan of part passes, encoded as one concurrent set, still covers every
+// element of C exactly once: the passes write disjoint rectangles of C, which
+// is what lets them run beside each other without an order between them.
+static void test_parts_cover(void)
+{
+    CHECK(bm_gemm_split_set(BM_GEMM_SPLIT_PARTS) == BM_GEMM_SPLIT_PARTS);
+    CHECK(bm_gemm_encode_mode_set(BM_GEMM_ENCODE_CONCURRENT) ==
+          BM_GEMM_ENCODE_CONCURRENT);
+    for (uint32_t bytes = 2; bytes <= 4; bytes += 2) {
+        for (size_t s = 0; s < SHAPE_COUNT; s++) {
+            bm_gemm_tile tile = bm_gemm_choose(shapes[s][0], shapes[s][1],
+                                               shapes[s][2], bytes);
+            bm_gemm_plan plan;
+            CHECK(bm_gemm_plan_make(shapes[s][0], shapes[s][1], shapes[s][2],
+                                    &tile, bytes, &plan) == BM_OK);
+            CHECK(plan.concurrent == 1);
+            check_cover(&plan);
+        }
+    }
+    CHECK(bm_gemm_encode_mode_set(BM_GEMM_ENCODE_AUTO) ==
+          BM_GEMM_ENCODE_AUTO);
+    CHECK(bm_gemm_split_set(BM_GEMM_SPLIT_AUTO) == BM_GEMM_SPLIT_AUTO);
+}
+
 static int run_unit(void)
 {
     test_tile_check();
@@ -429,6 +518,9 @@ static int run_unit(void)
     test_cover();
     test_choose();
     test_tile_override();
+    test_encode_mode();
+    test_split_mode();
+    test_parts_cover();
     if (failures == 0) {
         printf("test_gemm: all checks passed\n");
     }
@@ -475,22 +567,24 @@ static int field_shape(const char *line, uint64_t *m, uint64_t *n, uint64_t *k)
     return 1;
 }
 
-// Runs both kernels at every shape gemm_hw covers and expects each result to
-// pass the summation bound, to carry the exact-input verdict when the shape
-// fits that check, and to be timed from GPU timestamps rather than the wall
-// clock, which would put a launch in every sample.
-static int run_hardware(void)
+// Runs both kernels at every shape in list under options, and expects each
+// result to pass the summation bound, to carry the exact-input verdict when the
+// shape fits that check, and to be timed from GPU timestamps rather than the
+// wall clock, which would put a launch in every sample.
+static int run_shapes(const char *options, const uint64_t (*list)[3],
+                      size_t count)
 {
     char command[1024];
     int used = snprintf(command, sizeof command,
                         BM_BINARY " apple gemm.ours.f32 gemm.ours.f16"
-                                  " --reps 3");
-    for (size_t s = 0; s < HW_SHAPE_COUNT && used > 0; s++) {
+                                  " --reps 3 %s",
+                        options);
+    for (size_t s = 0; s < count && used > 0; s++) {
         used += snprintf(command + used, sizeof command - (size_t)used,
                          " --size %llux%llux%llu",
-                         (unsigned long long)hw_shapes[s][0],
-                         (unsigned long long)hw_shapes[s][1],
-                         (unsigned long long)hw_shapes[s][2]);
+                         (unsigned long long)list[s][0],
+                         (unsigned long long)list[s][1],
+                         (unsigned long long)list[s][2]);
     }
     FILE *pipe = popen(command, "r");
     CHECK(pipe != NULL);
@@ -523,7 +617,28 @@ static int run_hardware(void)
     }
     int status = pclose(pipe);
     CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
-    CHECK(results == 2 * (int)HW_SHAPE_COUNT);
+    CHECK(results == 2 * (int)count);
+    return failures == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
+}
+
+// The shapes gemm_hw multiplies with the part passes forced on, which every one
+// of them has: a product the tile divides evenly has none to force.
+static const uint64_t hw_edge_shapes[][3] = {
+    {1000, 1000, 1000},
+    {33, 65, 17},
+    {100, 7, 129},
+    {5, 300, 77},
+};
+
+#define HW_EDGE_COUNT (sizeof hw_edge_shapes / sizeof hw_edge_shapes[0])
+
+static int run_hardware(void)
+{
+    // The plan's own choices, then the same kernel with the last block row and
+    // column of C in passes of their own, encoded as one concurrent set.
+    run_shapes("", hw_shapes, HW_SHAPE_COUNT);
+    run_shapes("--split parts --encode concurrent", hw_edge_shapes,
+               HW_EDGE_COUNT);
     return failures == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
 }
 

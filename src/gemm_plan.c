@@ -136,6 +136,49 @@ int bm_gemm_tile_override_get(bm_gemm_tile *tile)
     return override_set;
 }
 
+// The encode mode in force, and the split mode in force.
+static int encode_mode = BM_GEMM_ENCODE_AUTO;
+static int split_mode = BM_GEMM_SPLIT_AUTO;
+
+static int mode_ok(int mode, int highest)
+{
+    return mode >= 0 && mode <= highest;
+}
+
+int bm_gemm_encode_mode_set(int mode)
+{
+    if (mode_ok(mode, BM_GEMM_ENCODE_CONCURRENT)) {
+        encode_mode = mode;
+    }
+    return encode_mode;
+}
+
+int bm_gemm_encode_mode_get(void)
+{
+    return encode_mode;
+}
+
+int bm_gemm_split_set(int mode)
+{
+    if (mode_ok(mode, BM_GEMM_SPLIT_PARTS)) {
+        split_mode = mode;
+    }
+    return split_mode;
+}
+
+int bm_gemm_split_get(void)
+{
+    return split_mode;
+}
+
+// Settles plan->concurrent from the encode mode in force.
+static void plan_encode(bm_gemm_plan *plan)
+{
+    plan->concurrent =
+        encode_mode == BM_GEMM_ENCODE_CONCURRENT ||
+        (encode_mode == BM_GEMM_ENCODE_AUTO && plan->pass_count > 1);
+}
+
 // The block a product takes, before its staged rows are padded for the kernel.
 static bm_gemm_tile chosen_tile(uint64_t m, uint64_t n, uint64_t k,
                                 uint32_t element_bytes)
@@ -286,6 +329,14 @@ static int passes_fit(const bm_gemm_plan *plan)
     return 1;
 }
 
+// Covers all of C in one dispatch of tile.
+static bm_status fold_pass(bm_gemm_plan *plan, const bm_gemm_tile *tile)
+{
+    plan->pass_count =
+        (uint32_t)add_pass(&plan->passes[0], tile, 0, 0, plan->m, plan->n);
+    return plan->pass_count == 0 || !passes_fit(plan) ? BM_ERR_ARG : BM_OK;
+}
+
 bm_status bm_gemm_plan_cover(uint64_t m, uint64_t n, uint64_t k,
                              const bm_gemm_tile *tile, uint32_t element_bytes,
                              bm_gemm_plan *plan)
@@ -295,8 +346,9 @@ bm_status bm_gemm_plan_cover(uint64_t m, uint64_t n, uint64_t k,
         return status;
     }
     plan->small = 0;
-    plan->pass_count = (uint32_t)add_pass(&plan->passes[0], tile, 0, 0, m, n);
-    return passes_fit(plan) ? BM_OK : BM_ERR_ARG;
+    status = fold_pass(plan, tile);
+    plan_encode(plan);
+    return status;
 }
 
 bm_status bm_gemm_plan_make(uint64_t m, uint64_t n, uint64_t k,
@@ -320,6 +372,7 @@ bm_status bm_gemm_plan_make(uint64_t m, uint64_t n, uint64_t k,
             .groups = (blocks_of_c + BM_GEMM_SMALL_SIMDGROUPS - 1) /
                       BM_GEMM_SMALL_SIMDGROUPS,
         };
+        plan_encode(plan);
         return BM_OK;
     }
     // The blocks tile divides evenly, then the part blocks of the last block
@@ -334,14 +387,33 @@ bm_status bm_gemm_plan_make(uint64_t m, uint64_t n, uint64_t k,
     const uint32_t edge_n = (uint32_t)(n - main_cols);
     const int narrow_m = edge_m != 0 && 2 * up_to_8(edge_m) <= tile->bm;
     const int narrow_n = edge_n != 0 && 2 * up_to_8(edge_n) <= tile->bn;
-    if (!narrow_m && !narrow_n) {
-        plan->pass_count = (uint32_t)add_pass(&plan->passes[0], tile, 0, 0, m, n);
-        return plan->pass_count == 0 || !passes_fit(plan) ? BM_ERR_ARG : BM_OK;
+    const int parts = split_mode == BM_GEMM_SPLIT_PARTS;
+    if (edge_m == 0 && edge_n == 0) {
+        status = fold_pass(plan, tile);
+        plan_encode(plan);
+        return status;
+    }
+    if (split_mode == BM_GEMM_SPLIT_FOLD) {
+        status = fold_pass(plan, tile);
+        plan_encode(plan);
+        return status;
+    }
+    if (split_mode == BM_GEMM_SPLIT_AUTO && !narrow_m && !narrow_n) {
+        status = fold_pass(plan, tile);
+        plan_encode(plan);
+        return status;
     }
     // Covering C in one dispatch leaves the blocks on the last block row and
     // column multiplying rows and columns of C that fall outside it: the
     // padding the tile rounds m and n up to. Their part blocks instead read A
     // and B a second time. Take whichever the measurements below make cheaper.
+    // A part pass that runs beside the main one pays no dispatch of its own and
+    // its blocks fill the wave the main pass leaves partly empty, so its cost
+    // is the restream alone wherever a dispatch is not most of the product's
+    // time: 520 cubed takes 20 percent less time in float16 and 24 in float32
+    // that way, 1100x900x700 8 and 11. A product whose time is mostly its
+    // dispatch pays for the second one whatever runs beside it, and 513x513x17
+    // loses 1 to 4 percent there.
     const uint64_t padded_m = (uint64_t)blocks(m, tile->bm) * tile->bm;
     const uint64_t padded_n = (uint64_t)blocks(n, tile->bn) * tile->bn;
     const double waste_flops =
@@ -352,10 +424,13 @@ bm_status bm_gemm_plan_make(uint64_t m, uint64_t n, uint64_t k,
     const double stream_bytes = 247e9;
     const double dispatch_ns = 2.0 * 8e3;
     const double waste_ns = waste_flops / effective_flops * 1e9;
-    const double part_ns = restream_bytes / stream_bytes * 1e9 + dispatch_ns;
-    if (waste_ns <= part_ns) {
-        plan->pass_count = (uint32_t)add_pass(&plan->passes[0], tile, 0, 0, m, n);
-        return plan->pass_count == 0 || !passes_fit(plan) ? BM_ERR_ARG : BM_OK;
+    const double part_ns =
+        restream_bytes / stream_bytes * 1e9 +
+        (2 * m * n * k <= BM_GEMM_TINY_FLOPS ? dispatch_ns : 0.0);
+    if (!parts && waste_ns <= part_ns) {
+        status = fold_pass(plan, tile);
+        plan_encode(plan);
+        return status;
     }
     const bm_gemm_tile part_m =
         narrow_m ? part_tile(tile, up_to_8(edge_m), 0) : *tile;
@@ -370,10 +445,11 @@ bm_status bm_gemm_plan_make(uint64_t m, uint64_t n, uint64_t k,
         count += (uint32_t)add_pass(&plan->passes[count], &part_m,
                                     (uint32_t)main_rows, 0, edge_m, main_cols);
     }
+    plan->pass_count = count;
     if (count == 0) {
         return BM_ERR_ARG;
     }
-    plan->pass_count = count;
+    plan_encode(plan);
     return passes_fit(plan) ? BM_OK : BM_ERR_ARG;
 }
 

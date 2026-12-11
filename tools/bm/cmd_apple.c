@@ -152,7 +152,14 @@ static void apple_usage(FILE *out)
             "  --tile <block>    run gemm.ours on this bm,bn,bk,sg_m,sg_n,pad,\n"
             "                    swizzle,stages instead of the block it\n"
             "                    chooses, so a sweep of alternatives stays in\n"
-            "                    one process\n\n"
+            "                    one process\n"
+            "  --encode <mode>   run gemm.ours with its passes encoded auto\n"
+            "                    (concurrent when it has more than one),\n"
+            "                    serial or concurrent\n"
+            "  --split <mode>    plan gemm.ours with the last blocks past the\n"
+            "                    edge of C folded into the main dispatch (fold),\n"
+            "                    in passes of their own (parts), or whichever\n"
+            "                    auto costs less\n\n"
             "cases and their default sizes:\n",
             cmd_apple_summary, BM_APPLE_SAXPY_GBS, BM_APPLE_CPU_GBS,
             BM_APPLE_PEAK_GBS);
@@ -570,6 +577,38 @@ static int parse_tile(const char *value, bm_gemm_tile *tile)
            bm_gemm_tile_check(tile, 4) == BM_OK;
 }
 
+// Reads the name of a mode into mode, the value it stands for. Returns 1 when
+// the name is one of serial, concurrent, auto.
+static int parse_encode(const char *value, int *mode)
+{
+    if (strcmp(value, "auto") == 0) {
+        *mode = BM_GEMM_ENCODE_AUTO;
+    } else if (strcmp(value, "serial") == 0) {
+        *mode = BM_GEMM_ENCODE_SERIAL;
+    } else if (strcmp(value, "concurrent") == 0) {
+        *mode = BM_GEMM_ENCODE_CONCURRENT;
+    } else {
+        return 0;
+    }
+    return 1;
+}
+
+// Reads the name of a mode into mode, the value it stands for. Returns 1 when
+// the name is one of auto, fold, parts.
+static int parse_split(const char *value, int *mode)
+{
+    if (strcmp(value, "auto") == 0) {
+        *mode = BM_GEMM_SPLIT_AUTO;
+    } else if (strcmp(value, "fold") == 0) {
+        *mode = BM_GEMM_SPLIT_FOLD;
+    } else if (strcmp(value, "parts") == 0) {
+        *mode = BM_GEMM_SPLIT_PARTS;
+    } else {
+        return 0;
+    }
+    return 1;
+}
+
 int cmd_apple(int argc, char **argv)
 {
     const apple_case *chosen[CASE_COUNT];
@@ -579,6 +618,8 @@ int cmd_apple(int argc, char **argv)
     int quick = 0;
     bm_gemm_tile tile;
     int have_tile = 0;
+    int encode_mode = BM_GEMM_ENCODE_AUTO;
+    int split_mode = BM_GEMM_SPLIT_AUTO;
     apple_session session = {0};
     for (int i = 0; i < argc; i++) {
         const char *arg = argv[i];
@@ -655,6 +696,20 @@ int cmd_apple(int argc, char **argv)
                 return 2;
             }
             have_tile = 1;
+        } else if (strcmp(arg, "--encode") == 0) {
+            if (!parse_encode(value, &encode_mode)) {
+                fprintf(stderr, "bm: apple: --encode wants auto, serial or "
+                                "concurrent, not '%s'\n",
+                        value);
+                return 2;
+            }
+        } else if (strcmp(arg, "--split") == 0) {
+            if (!parse_split(value, &split_mode)) {
+                fprintf(stderr, "bm: apple: --split wants auto, fold or "
+                                "parts, not '%s'\n",
+                        value);
+                return 2;
+            }
         } else if (strcmp(arg, "--json-out") == 0) {
             json_path = value;
         } else {
@@ -672,6 +727,8 @@ int cmd_apple(int argc, char **argv)
         session.reps = 10;
     }
     bm_gemm_tile_override_set(have_tile ? &tile : NULL);
+    bm_gemm_encode_mode_set(encode_mode);
+    bm_gemm_split_set(split_mode);
 
     int exit_code = EXIT_SUCCESS;
     char message[512] = "";

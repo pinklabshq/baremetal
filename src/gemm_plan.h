@@ -102,6 +102,38 @@ void bm_gemm_tile_override_set(const bm_gemm_tile *tile);
 // leaves tile alone when there is no override.
 int bm_gemm_tile_override_get(bm_gemm_tile *tile);
 
+// How a plan's passes are encoded. SERIAL runs them one after another, so a
+// pass's blocks wait for the last wave of the pass before it; CONCURRENT
+// encodes them as one concurrent set, whose dispatches' threadgroups share the
+// machine, so a pass of part blocks fills the last wave of the main pass
+// instead of following it. AUTO takes CONCURRENT for a plan of more than one
+// pass and SERIAL for a plan of one, where the choice costs nothing either way.
+// Concurrent passes must write disjoint parts of C, which every plan makes.
+#define BM_GEMM_ENCODE_AUTO 0
+#define BM_GEMM_ENCODE_SERIAL 1
+#define BM_GEMM_ENCODE_CONCURRENT 2
+
+// Makes every plan encoded after this take mode, or hands the choice back with
+// BM_GEMM_ENCODE_AUTO. A mode other than the three above is refused.
+// Returns the mode now in force.
+int bm_gemm_encode_mode_set(int mode);
+int bm_gemm_encode_mode_get(void);
+
+// How a product whose last blocks run past the edge of C is planned. FOLD
+// covers C in one dispatch of the tile, whose last blocks multiply the rows and
+// columns C does not have; PARTS dispatches the blocks the tile divides evenly
+// and then the last block column and row in passes of their own, whose blocks
+// restream A and B; AUTO weighs the two by the rates docs/gpu-gemm.md records.
+#define BM_GEMM_SPLIT_AUTO 0
+#define BM_GEMM_SPLIT_FOLD 1
+#define BM_GEMM_SPLIT_PARTS 2
+
+// Makes every plan made after this take mode, or hands the choice back with
+// BM_GEMM_SPLIT_AUTO. A mode other than the three above is refused.
+// Returns the mode now in force.
+int bm_gemm_split_set(int mode);
+int bm_gemm_split_get(void);
+
 // Whether a product runs on the direct kernel instead of a staged tile: every
 // side at most BM_GEMM_SMALL_SIDE and a whole number of 8 by 8 matrices, in
 // float32. Such a product is a few blocks of C, too few to fill the staged
@@ -143,6 +175,10 @@ typedef struct bm_gemm_plan {
     // kernel runs it as one pass, one 8 by 8 block of C per simdgroup, and
     // passes[0]'s tile, tiles_m and tiles_n say nothing about the dispatch.
     int small;
+    // Nonzero when the passes go into one concurrent set, as the encode mode
+    // in force decides (bm_gemm_encode_mode_set). The passes write disjoint
+    // parts of C, so none of them reads what another writes.
+    int concurrent;
 } bm_gemm_plan;
 
 // Plans C (m by n) = A (m by k) B (k by n) with tile. The kernel indexes
