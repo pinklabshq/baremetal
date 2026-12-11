@@ -753,9 +753,72 @@ by 96, 176 blocks, reads 358.4 and 361.4; 64 by 112, 144 blocks, 377.6 and
 380.8. That is 14 to 25 percent slower, more than any wave the smaller grid
 saves; each simdgroup of the wider blocks holds 20, 24 or 28 sums against 16,
 which is the likely cost, though these readings do not separate it from the
-staging. The coordinator re-read 64 by 80 at 1000³ against the plan's block in
-three alternations: 348.9 µs against 308.4. At 512x512x2048 the same three read 288.6, 277.6 and 335.3
-against the 32 by 32 by 32 block's 202.7.
+staging. At 512x512x2048 the same three read 288.6, 277.6 and 335.3 against the
+32 by 32 by 32 block's 202.7. The coordinator re-read 64 by 80 at 1000³ against
+the plan's block in three alternations: 348.9 µs against 308.4.
+
+### A transposed stage of B, and why it is not kept
+
+The k loop reads each 8 by 8 slice of the staged B as eight rows of eight
+elements. Staging B transposed — one row of threadgroup memory per column of B,
+k fastest — makes that slice eight rows of eight as well, but read with the
+transpose `simdgroup_load` takes, and it turns the stage's writes from whole
+vectors into single elements: a vector of 8 halfs or 4 floats is loaded
+along n from B, whose device rows are k, so it scatters one element per row of
+the transposed stage. That was built as a kernel variant beside the plain one,
+forced on or off from the environment so one binary ran both, and measured on
+the plan's own tiles, interleaved within one hold, every reading at the top
+power state, µs:
+
+| shape | f16 on | f16 off | f32 on | f32 off |
+|---|---|---|---|---|
+| 512³ | 48.6 | 45.5 | 58.6 | 54.4 |
+| 1000³ | 318.9 | 308.3 | 365.7 | 340.6 |
+| 1024³ | 314.6 | 305.0 | 367.0 | 338.5 |
+| 2048³ | 2378 | 2319 | 2758 | 2578 |
+| 4096³ | 18497 | 18079 | 21460 | 20142 |
+| 4096x4096x17 | 171.1 | 162.5 | 315.0 | 266.0 |
+| 512x512x2048 | 175.9 | 165.4 | 213.4 | 197.1 |
+| 2048x2048x16 | 39.8 | 38.3 | 52.9 | 51.7 |
+| 700x500x40 | 13.5 | 13.3 | 14.3 | 13.8 |
+| 513x513x17 | 10.3 | 9.5 | 11.2 | 10.6 |
+| 95x95x31 | 4.83 | 4.75 | 4.88 | 4.92 |
+| 33x65x17 | 4.88 | 4.50 | — | — |
+| 300x200x9 | 6.3 | 5.8 | 5.9 | 5.4 |
+| 4096x3x4096 | 144.5 | 146.1 | 297.1 | 272.6 |
+
+Each cell is the first of two alternating readings, which agree to 0.1 percent
+except on the smallest shapes and on 4096x3x4096, where the two pairs disagree
+by as much as they differ from each other and so say nothing either way. The
+transposed stage is 2.5 to 7.8 percent behind on every cube in both precisions,
+18.6 behind at 4096x4096x17 in float32, and level on the small shapes: no shape
+reads faster.
+
+The pad was chosen by measurement rather than by argument. Threads of a
+simdgroup that share a row of B sit 8 rows apart in the transposed stage in
+float16 and 4 in float32, so their writes move by that many rows of bk + pad
+elements. If threadgroup memory had 32 banks of 4 bytes, which Apple does not
+document, pad 0 or 8 would put all of them on one bank in both precisions and
+pad 4 or 12 would spread them over two. The sweep at 1000³ against the plain
+stage on the same tile does not follow that model:
+
+| pad | f16 on | f16 off | f32 on | f32 off |
+|---|---|---|---|---|
+| 0 | 324.7 | 311.8 | 366.8 | 345.8 |
+| 4 | 332.0 | 319.9 | 366.9 | 341.9 |
+| 8 | 320.3 | 309.6 | 390.8 | 352.3 |
+| 12 | — | — | 466.2 | 353.6 |
+| 16 | 321.6 | 310.4 | — | — |
+
+Pad 4 is the worst in float16, not the best, and the best pad is the plain
+stage's own, where the transposed stage stays 3.5 percent behind in float16 and
+6 in float32. Two costs are left that could explain it: the stage's four or
+eight single-element stores for what one store carried, and the transposed load,
+which has nothing to gain because the k loop already reads its slice of B as
+eight rows of eight contiguous elements. Neither side of the trade was separated from the other, so
+how much of the 3.5 to 6 percent is the stage and how much is the load is not
+known. The variant was dropped rather than kept behind a flag that no shape
+takes; these are the numbers it was dropped on.
 
 ## Gap to peak
 
