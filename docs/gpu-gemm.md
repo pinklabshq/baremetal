@@ -523,17 +523,22 @@ alternations).
   issued two steps ahead. Built and measured with the step's store placed
   before the multiply into the buffer the multiply two steps back last read,
   which one barrier per step still guards. It is level at 1000 cubed float16
-  (310.5 against 309.3 µs) and 1.3 percent slower at 2048 cubed (2348.8 against
-  2319.7), 1.5 percent at 32 by 32 by 32 and 512 cubed: the third buffer is
-  half again the threadgroup memory of the first two, 16 KiB against 10.5 at
-  64 by 64 by 16 with pad 8, which costs a threadgroup per core exactly where
-  the k loop's steps are already hidden behind the next step's loads.
+  (310.5 against 309.3 µs) and slower at 2048 cubed (2348.8 against 2319.7,
+  1.3 percent), at 512 cubed on the 32 by 32 by 32 block (46.83 against 45.50,
+  2.9 percent) and there on 64 by 64 by 16 (55.88 against 55.38, 0.9). The
+  third buffer is half again the threadgroup memory of the first two, 16 KiB
+  against 10.5 at 64 by 64 by 16 with pad 8, which costs a threadgroup per
+  core exactly where the k loop's steps are already hidden behind the next
+  step's loads.
 - **A wider or flatter block for the float16 mid cubes**, swept in one binary
-  through `--tile` at 1000 cubed and 2048 cubed against the 64 by 64 by 16 that
-  is chosen: 64 by 64 by 32 341.6 µs, 32 by 32 by 32 320.9, 4 by 2 simdgroups
-  331.1, 2 by 4 333.4, 128 by 64 346.5, 64 by 128 345.3, 64 by 64 by 8 343.2,
-  64 by 32 and 32 by 64 320.5 to 326.3, 64 by 64 with pad 0 317.4, all against
-  313.6. Swizzle 1, 2, 4 and 8 at 2048 cubed read 2.3196, 2.3202, 2.3204 and
+  through `--tile` against the block the plan chooses. At 1000 cubed float16
+  that is 313.6 µs, and against it: 64 by 64 by 32 341.6, 32 by 32 by 32 320.9,
+  4 by 2 simdgroups 331.1, 2 by 4 333.4, 128 by 64 346.5, 64 by 128 345.3,
+  64 by 64 by 8 343.2, 64 by 32 and 32 by 64 320.5 to 326.3, 64 by 64 with pad 0
+  317.4. At 1024 cubed, where the plan takes 64 by 64 by 16, that block reads
+  305.1 against 329.1 for 64 by 64 by 32 and 314.0 for 32 by 32 by 32; at 512
+  cubed, where it takes 32 by 32 by 32, 45.63 against 86.65 and 55.25 for those
+  two. Swizzle 1, 2, 4 and 8 at 2048 cubed read 2.3196, 2.3202, 2.3204 and
   2.3205 ms, inside 0.1 percent of each other.
 
 ### Where a float16 cube of 256 or 512 spends its time
