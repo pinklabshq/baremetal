@@ -214,7 +214,11 @@ microseconds with the array kernel, ours against MPS in the same loop:
 16x8x64 2x1 in float32 and 8x8x64 1x1 in float16; at most 40 million flops,
 the finest block below; float16 with k at most 32, 64x64x8 2x2; m and n at
 most 512, 32x32x32 2x2 in float16 with k past 256 and 32x32x16 2x2 otherwise;
-otherwise 64x64x16 with 2x2. All use pad 4, swizzle 1 and two stages.
+a product past 512 whose last block of 64 is whole or half used and whose grid
+a side is at most 13 blocks deep in float16 and 12 in float32, 32x32x32 2x2 in
+float16 and 32x32x16 2x2 in float32; otherwise 64x64x16 with 2x2. All use pad
+4, swizzle 1 and two stages, and 8 where `bm_gemm_choose` widens the staged
+rows.
 
 **The finest block for a product worth less than a dispatch's overhead.** Below
 `BM_GEMM_TINY_FLOPS` (40 million flops, 5 microseconds at the float16 peak and
@@ -353,6 +357,220 @@ the 64 by 64 block has blocks enough to fill the grid either way. The head of
 this doc's table was measured before the change and reads 0.66 at 256 cubed;
 with it, `bm apple` reads 0.995 (12.56 against 12.50 microseconds) in float32
 and 0.810 (12.25 against 9.92) in float16, and 0.938 and 0.825 at 512 cubed.
+
+**The block past 512.** The 32 by 32 block was kept below 512 because a 64 by
+64 one gave the grid too few blocks for the GPU's 20 cores, and it was dropped
+above it because a product that large reads A and B once per block of C rather
+than once per block row. The side where that trade turns over is what this
+sweep looks for: every side from 512 to 1024, both precisions, the plan's block
+against 32 by 32, 64 by 32 and 32 by 64 blocks at the same depth, one Release
+binary through `--tile` so every reading comes from one process, two readings a
+shape interleaved, every reading at the top GPU P-state. The float16 rows use
+8-element staged rows where k and n are multiples of 8, which is what the plan
+builds there. Side, the blocks of 64 a side holds, the width of its last block,
+microseconds on the plan's 64 by 64 by 16 block against the 32 by 32 block, and
+the ratio (>1 means the finer block is faster):
+
+| side | blocks | last block | 64x64x16 | 32x32x32 | ratio |
+|---|---|---|---|---|---|
+| 512 | 8 | 0 | 45.44 | 45.25 | 1.004 |
+| 520 | 9 | 8 | 56.60 | 57.46 | 0.985 |
+| 528 | 9 | 16 | 56.26 | 57.67 | 0.976 |
+| 544 | 9 | 32 | 60.13 | 54.02 | **1.113** |
+| 552 | 9 | 40 | 75.29 | 67.31 | **1.119** |
+| 560 | 9 | 48 | 75.20 | 67.54 | **1.113** |
+| 576 | 9 | 0 | 73.20 | 63.44 | **1.154** |
+| 600 | 10 | 24 | 76.98 | 78.06 | 0.986 |
+| 608 | 10 | 32 | 76.56 | 73.63 | **1.040** |
+| 616 | 10 | 40 | 84.67 | 88.60 | 0.956 |
+| 624 | 10 | 48 | 84.23 | 88.94 | 0.947 |
+| 632 | 10 | 56 | 86.63 | 90.31 | 0.959 |
+| 640 | 10 | 0 | 94.90 | 81.19 | **1.169** |
+| 648 | 11 | 8 | 97.50 | 99.56 | 0.979 |
+| 672 | 11 | 32 | 99.67 | 96.38 | **1.034** |
+| 688 | 11 | 48 | 118.27 | 114.02 | **1.037** |
+| 696 | 11 | 56 | 122.00 | 115.33 | **1.058** |
+| 700 | 11 | 60 | 127.46 | 121.27 | **1.051** |
+| 712 | 12 | 8 | 123.94 | 127.29 | 0.974 |
+| 720 | 12 | 16 | 122.90 | 127.54 | 0.964 |
+| 736 | 12 | 32 | 125.94 | 122.38 | **1.029** |
+| 744 | 12 | 40 | 145.52 | 141.46 | **1.029** |
+| 752 | 12 | 48 | 144.93 | 141.94 | **1.021** |
+| 760 | 12 | 56 | 149.00 | 143.49 | **1.038** |
+| 768 | 12 | 0 | 147.12 | 136.40 | **1.079** |
+| 800 | 13 | 32 | 166.44 | 155.02 | **1.074** |
+| 808 | 13 | 40 | 175.57 | 177.40 | 0.990 |
+| 816 | 13 | 48 | 174.90 | 177.99 | 0.983 |
+| 824 | 13 | 56 | 179.65 | 180.31 | 0.996 |
+| 832 | 13 | 0 | 177.03 | 171.13 | **1.035** |
+| 848 | 14 | 16 | 184.77 | 198.05 | 0.933 |
+| 896 | 14 | 0 | 209.46 | 214.13 | 0.978 |
+| 900 | 15 | 4 | 232.15 | 249.78 | 0.929 |
+| 960 | 15 | 0 | 265.25 | 261.52 | 1.014 |
+| 1000 | 16 | 40 | 308.03 | 320.98 | 0.960 |
+| 1024 | 16 | 0 | 304.92 | 313.73 | 0.972 |
+
+The same sweep in float32 against the 32 by 32 by 16 block:
+
+| side | blocks | last block | 64x64x16 | 32x32x16 | ratio |
+|---|---|---|---|---|---|
+| 512 | 8 | 0 | 54.19 | 54.17 | 1.000 |
+| 520 | 9 | 8 | 62.45 | 65.56 | 0.952 |
+| 528 | 9 | 16 | 63.25 | 65.29 | 0.969 |
+| 544 | 9 | 32 | 83.75 | 64.46 | **1.299** |
+| 552 | 9 | 40 | 86.61 | 77.01 | **1.125** |
+| 560 | 9 | 48 | 85.95 | 76.54 | **1.123** |
+| 576 | 9 | 0 | 83.08 | 75.63 | **1.099** |
+| 600 | 10 | 24 | 90.75 | 91.00 | 0.997 |
+| 608 | 10 | 32 | 105.13 | 87.79 | **1.197** |
+| 616 | 10 | 40 | 108.36 | 99.45 | **1.090** |
+| 624 | 10 | 48 | 107.60 | 101.22 | **1.063** |
+| 632 | 10 | 56 | 110.78 | 105.48 | **1.050** |
+| 640 | 10 | 0 | 106.60 | 96.90 | **1.100** |
+| 648 | 11 | 8 | 109.40 | 114.31 | 0.957 |
+| 672 | 11 | 32 | 128.03 | 114.56 | **1.118** |
+| 688 | 11 | 48 | 130.77 | 130.27 | 1.004 |
+| 696 | 11 | 56 | 134.38 | 134.79 | 0.997 |
+| 700 | 11 | 60 | 135.58 | 135.96 | 0.997 |
+| 712 | 12 | 8 | 136.73 | 146.35 | 0.934 |
+| 720 | 12 | 16 | 135.75 | 145.73 | 0.932 |
+| 736 | 12 | 32 | 161.46 | 144.98 | **1.114** |
+| 744 | 12 | 40 | 165.44 | 162.81 | **1.016** |
+| 752 | 12 | 48 | 164.55 | 162.66 | **1.012** |
+| 760 | 12 | 56 | 168.53 | 168.05 | 1.003 |
+| 768 | 12 | 0 | 163.41 | 161.48 | **1.010** |
+| 800 | 13 | 32 | 194.16 | 183.69 | **1.057** |
+| 824 | 13 | 56 | 202.25 | 210.06 | 0.963 |
+| 832 | 13 | 0 | 196.88 | 202.42 | 0.973 |
+| 848 | 14 | 16 | 209.22 | 226.82 | 0.922 |
+| 896 | 14 | 0 | 232.69 | 252.92 | 0.920 |
+| 900 | 15 | 4 | 246.43 | 279.50 | 0.882 |
+| 960 | 15 | 0 | 294.63 | 308.96 | 0.954 |
+| 1000 | 16 | 40 | 340.55 | 372.00 | 0.915 |
+| 1024 | 16 | 0 | 338.81 | 370.50 | 0.914 |
+
+Two columns of those tables carry the whole result. A last block of 64 that is
+whole or exactly half used reads faster on the finer block at every side where
+the grid is small enough, in both precisions, and one that is less than half
+used reads slower at every such side: 520, 528, 600, 648, 712, 720 and 848
+read 0.3 to 7.8 percent slower, because a part tile narrowed to 8, 16 or 24
+wide restreams A and B cheaply where the finer block's doubled grid does not
+pay for itself. The grid has to be small for the finer block to win at all: 848
+and above read level to 12 percent slower, which is where the coarse block's
+blocks of C reach the machine's short waves. Between those, the wide last
+blocks go either way with no cost model behind it — 616 to 632 and 808 to 824
+read 1 to 5 percent slower on the finer block while 688 to 700 and 744 to 760
+read 2 to 6 faster, at the same last-block width and one block of grid apart,
+so those stay on the coarse block.
+
+The rule `bm_gemm_choose` takes from that: past 512, with both sides in
+float16 at most 13 blocks of 64 deep and in float32 at most 12, and each side's
+last block of 64 whole or exactly half used, a product takes the 32 by 32 block
+at the depth its precision wants. A grid of at most 9 blocks a side also takes
+a wider last block, which is 544 to 576 wide: those read 11 to 15 percent faster
+with it in float16 and 10 to 30 in float32. Float32 stops a block earlier
+because its slices of A and B are twice the bytes, which its doubled grid reads:
+832 cubed reads 3.5 percent faster on the finer block in float16 and 2.7 slower
+in float32.
+
+**Checked against a binary of the branch before it, alternating per shape.**
+Both precisions, main then this one then this one then main at each shape, 100
+samples a reading, one hold, every reading listed with its power state. The
+sweep of blocks above reads the plan's block against the finer one in one
+binary; this reads two binaries against each other, which is the only reading
+that says a product did not get slower. Ratio is this branch over the other
+binary, so below 1 is faster here.
+
+| shape | float16 | float32 |
+|---|---|---|
+| 544 cubed | **0.900** | **0.769** |
+| 560 cubed | **0.900** | **0.895** |
+| 576 cubed | **0.869** | **0.915** |
+| 608 cubed | **0.965** | **0.836** |
+| 640 cubed | **0.857** | **0.909** |
+| 672 cubed | **0.969** | **0.895** |
+| 736 cubed | **0.972** | **0.898** |
+| 768 cubed | **0.926** | **0.990** |
+| 800 cubed | **0.933** | 1.001 |
+| 832 cubed | **0.967** | 1.000 |
+| 520 cubed | 1.002 | 1.001 |
+| 528 cubed | 1.000 | 1.000 |
+| 600 cubed | 0.999 | 0.999 |
+| 720 cubed | 1.000 | 1.000 |
+| 760 cubed | 1.000 | 0.999 |
+| 900 cubed | 0.999 | 0.999 |
+| 1000 cubed | 0.999 | 1.000 |
+| 1024 cubed | 1.000 | 1.000 |
+| 554x544x1947 | **0.793** | **0.818** |
+| 554x547x1004 | **0.884** | **0.882** |
+| 559x549x599 | **0.885** | **0.891** |
+| 572x552x1269 | **0.887** | **0.902** |
+| 572x576x161 | **0.964** | **0.886** |
+| 576x571x109 | **0.966** | **0.880** |
+| 640x567x1416 | **0.950** | **0.965** |
+| 736x571x1029 | **0.895** | **0.926** |
+| 768x563x1810 | **0.918** | **0.970** |
+
+The ten shapes from 554 to 768 are a random sample of the sides and depths the
+rule reaches, drawn from a fixed seed over sides 513 to 1100 and k of 40 to
+2000; every one of them reads faster here, the widest by 21 percent. Shapes the
+rule does not reach read the same kernel from both binaries and land within 1
+percent of each other in the same hold: 64, 128, 256, 512, 513, 620x620x1000,
+824, 872, 1100x900x700, 2048, 2049, 4096 cubed, 512x512x2048, 4096x4096x17,
+513x513x17, 700x500x40, 95x95x31, 33x65x17 and 300x200x9, in both precisions.
+
+**What it does for the gap.** MPS timed beside this branch's kernel in one
+process, 200 samples a reading, two rounds, every reading at the top GPU
+P-state. The two columns of ours are the two binaries' times from the
+alternating hold above, each over that same MPS reading, so a row whose two
+columns match is a shape the rule does not reach; MPS over ours, so above 1 is
+ours faster:
+
+| shape | float16 before | float16 now | float32 before | float32 now |
+|---|---|---|---|---|
+| 520 cubed | 0.85 | 0.84 | 0.90 | 0.90 |
+| 528 cubed | 0.88 | 0.88 | 0.89 | 0.89 |
+| 600 cubed | 0.90 | 0.90 | 0.93 | 0.93 |
+| 700 cubed | 0.81 | 0.81 | 0.92 | 0.92 |
+| 800 cubed | 0.88 | **0.95** | 0.86 | 0.86 |
+| 900 cubed | 0.91 | 0.91 | 1.01 | 1.01 |
+| 1000 cubed | 0.93 | 0.93 | 0.97 | 0.97 |
+
+A row whose two columns agree to a hundredth is a shape the rule does not
+reach, and there the two binaries compile the same kernel; the hundredth is
+what an MPS reading from another hold moves by. 800 cubed is the only one of
+the seven the rule reaches, and it closes 7 of the 12 points it was behind. The
+rest keep a last block of 64 that is less than half used (520, 528, 600) or a
+grid past 12 blocks a side (900, 1000), which the rule leaves alone.
+
+**A short float16 k keeps the coarse block.** The sweep above is of cubes,
+whose k is the side. In float16 the finer block steps through k 32 elements at
+a time against the coarse block's 16, so a k that leaves its last step part used
+pays for the whole of it, and over a few steps that is more than the grid wins.
+Against main's binary, alternating per shape, 832x832x40 read 20.83 µs on the
+finer block against 17.75, 736x768x40 17.92 against 16.46, 672x640x100 24.67
+against 23.62 and 800x800x200 1.9 percent slower, and staging the finer block
+16 deep instead read 832x832x40 7.5 percent and 736x768x40 2.0 percent slower,
+so depth is not the cure. A k that is a multiple of 32 or longer than 256 pays
+nothing for it: 640x640x64 reads 13.71 µs against 15.35, 832x563x96 23.75
+against 27.71, 573x608x192 27.17 against 31.83, 545x570x290 43.29 against
+46.62. So in float16 the finer block is taken only for such a k; float32 steps
+16 deep on either block and takes it at every k past the tiny-product line,
+568x576x64 reading 14.98 µs against 17.64.
+
+**Measured and not taken.** The 32 by 32 block is not the only alternative the
+sides just past 512 want. A 32 by 64 or 64 by 32 block reads 6 percent faster
+at 520 cubed in float16 (53.19 and 54.65 against 56.60) and 6 to 7 in float32
+(58.13 and 58.81 against 62.45), and 528 cubed reads 1.7 percent faster with
+them in float16; but 536 cubed reads 10 to 12 percent slower with them in
+float16, while 32 by 32 reads 7.4 percent faster there in float32 (68.69
+against 74.00) and slower in float16. A rule on the sides from
+513 to 543 would turn on 520 and lose at 536, so those sides keep the coarse
+block and 520 cubed pays the 6 percent. A depth of 32 is what the float16 finer
+block wants at the k measured: 11.13 against 11.98 on the 16-deep block at
+544x544x64, 18.64 against 20.13 at 544x544x2000, and level at 544x544x300
+(36.69 against 36.52), so the band takes it without the coarse branch's test on
+k.
 
 ## A small product: a block of C a simdgroup
 
