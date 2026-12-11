@@ -136,12 +136,10 @@ int bm_gemm_tile_override_get(bm_gemm_tile *tile)
     return override_set;
 }
 
-bm_gemm_tile bm_gemm_choose(uint64_t m, uint64_t n, uint64_t k,
-                            uint32_t element_bytes)
+// The block a product takes, before its staged rows are padded for the kernel.
+static bm_gemm_tile chosen_tile(uint64_t m, uint64_t n, uint64_t k,
+                                uint32_t element_bytes)
 {
-    if (override_set) {
-        return override_tile;
-    }
     bm_gemm_tile tile = coarse_tile(m, n, k, element_bytes);
     // A block that already steps deeper than 16 through a long k keeps it:
     // 200x200x400 in float16 read 15.7 us on its 32-deep 32 by 32 block and
@@ -165,6 +163,27 @@ bm_gemm_tile bm_gemm_choose(uint64_t m, uint64_t n, uint64_t k,
         return tile;
     }
     return fine;
+}
+
+bm_gemm_tile bm_gemm_choose(uint64_t m, uint64_t n, uint64_t k,
+                            uint32_t element_bytes)
+{
+    if (override_set) {
+        return override_tile;
+    }
+    bm_gemm_tile tile = chosen_tile(m, n, k, element_bytes);
+    // A float16 tile keeps 8 halfs to a staged row where the product lets it:
+    // its rows of A and B are then whole groups of 16 bytes, so staging a row
+    // takes one 16-byte access instead of two of 8. Rows that do not start on
+    // 16 bytes, which k and n decide, keep the 4-element load, and so does a
+    // product small enough to be spent in its prologue: there the wider rows'
+    // 16 percent more threadgroup memory costs more teams a core than the
+    // access saves (64 cubed float16 5 percent, 128 cubed 8).
+    if (element_bytes == 2 && k % 8 == 0 && n % 8 == 0 &&
+        2 * m * n * k > BM_GEMM_TINY_FLOPS) {
+        tile.pad = 8;
+    }
+    return tile;
 }
 
 int bm_gemm_small_applies(uint64_t m, uint64_t n, uint64_t k,

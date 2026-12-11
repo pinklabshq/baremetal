@@ -23,6 +23,14 @@ threadgroup per bm by bn block of C.
 - **Staging.** Each threadgroup steps through k bk at a time. Every thread
   loads its share of the bm by bk block of A and the bk by bn block of B as
   4-element vectors into registers, then stores them to threadgroup memory.
+  A float16 tile pads its staged rows to 8 halfs, whose 16 bytes are one
+  vector: a row of A and a row of B then stage as a single 16-byte access
+  instead of two of 8. That needs every row it loads to start on 16 bytes,
+  which the products' own k and n decide, and it needs the product to be
+  worth more than a dispatch: the wider rows leave a threadgroup 16 percent
+  larger, so `bm_gemm_choose` asks for them only where k and n are both
+  multiples of 8 and the product is past `BM_GEMM_TINY_FLOPS`, and every
+  other product keeps 4.
   With two stages the loads for the next step are issued before the current
   step is multiplied and land in the other buffer, so one barrier per step
   separates them; with one stage they share a buffer and take two barriers.
@@ -280,6 +288,39 @@ MPS's 173.8. With a short k the deeper step loses: 64 cubed 6.2 against 5.4,
 percent. So float16 takes it from k of 257 up. In float32 the same step is 18
 percent slower at 512 cubed (64.0 against 53.9 to 54.2) and 11 percent at 256,
 so float32 keeps 16.
+
+**16-byte staged loads in float16.** A float16 threadgroup used to stage its
+rows of A and B as two 4-element vectors, 8 bytes each. Padded to 8 halfs, a
+row stages as one 16-byte vector: half the load instructions and half the
+stores to threadgroup memory for the same bytes. It is only safe where every
+row it loads starts on 16 bytes, which is the products' own k for A and n for
+B, and it is only worth it where the product is past a dispatch: the wider rows
+make a threadgroup 16 percent larger, which is a team fewer on a core at the
+small cubes. Interleaved against main's Release binary per shape in one hold,
+the first rule (no floor on size) and the second, every reading at the top power
+state, µs and ours over main:
+
+| shape | before | after | ratio | with the floor |
+|---|---|---|---|---|
+| 64 cubed f16 | 4.88 | 5.12 | 1.051 | 4.71 (0.987) |
+| 128 cubed f16 | 6.21 | 6.70 | 1.079 | 6.33 (1.013) |
+| 256 cubed f16 | 12.12 | 12.12 | 1.000 | 12.08 (0.991) |
+| 512 cubed f16 | 47.12 | 45.42 | 0.964 | 45.50 (0.968) |
+| 1000 cubed f16 | 324.33 | 313.56 | 0.967 | 313.67 (0.967) |
+| 1024 cubed f16 | 313.25 | 304.92 | 0.973 | — |
+| 512x512x2048 f16 | 169.62 | 165.29 | 0.975 | — |
+| 2048 cubed f16 | 2359.19 | 2319.12 | 0.983 | — |
+| 512 cubed f32 | 54.21 | 54.25 | 1.001 | 54.25 (1.001) |
+| 1000 cubed f32 | 345.92 | 346.06 | 1.000 | 345.71 (1.000) |
+
+float32 is level because it already staged 16 bytes a vector. The 64 and 128
+cubes cost 5 and 8 percent without the floor on size and read level with it,
+which is why the rule has one. The shapes whose k or n is not a multiple of 8
+compile the source they had: 700x500x40 f16 13.12 against 13.25, 300x200x9 5.65
+against 5.75, 95x95x31 4.75 against 4.75. That leaves 1000 cubed at 0.91 of MPS,
+up from 0.88. At the 7.91 TFLOPS peak the 2 GFLOP of a 1000 cubed product
+take 253 µs of the 313.7 it reads, so about a fifth of the kernel is still not
+multiply.
 
 **The 32 by 32 block for small products.** A product of at most 512 cubed left
 the 64 by 64 tile with too few blocks to fill the GPU's 20 cores: 16

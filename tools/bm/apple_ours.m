@@ -72,6 +72,18 @@ bm_status apple_ours_prepare(id<MTLDevice> device, int half, uint64_t m,
 {
     uint32_t element_bytes = half ? 2 : 4;
     bm_gemm_tile tile = bm_gemm_choose(m, n, k, element_bytes);
+    // A float16 tile staged in rows of 8 halfs is loaded 16 bytes at a time,
+    // which faults on a row that does not start on one. Only a product whose k
+    // and n are multiples of 8 puts every row there, which is the only place
+    // bm_gemm_choose asks for such a tile; one named for any other product is
+    // refused rather than faulted.
+    if (element_bytes == 2 && tile.pad == 8 && (k % 8 != 0 || n % 8 != 0)) {
+        snprintf(message, message_size,
+                 "a float16 tile staged in rows of 8 halfs needs k and n "
+                 "multiples of 8, not %llu and %llu",
+                 (unsigned long long)k, (unsigned long long)n);
+        return BM_ERR_ARG;
+    }
     if (bm_gemm_plan_make(m, n, k, &tile, element_bytes, plan) != BM_OK) {
         snprintf(message, message_size,
                  "the GEMM kernel cannot index a %llux%llux%llu product",
