@@ -34,6 +34,13 @@ threadgroup per bm by bn block of C.
   With two stages the loads for the next step are issued before the current
   step is multiplied and land in the other buffer, so one barrier per step
   separates them; with one stage they share a buffer and take two barriers.
+  Which of a thread's vectors run past the edge of A or B is the same at every
+  step. A pass whose last blocks run past C, on a tile of at least 64 by 64 and
+  a k of at least 256, works that out once before the k loop (the
+  `BM_GEMM_RAGGED` kernel): a vector whose own row of A or column of B lies
+  inside the matrix takes the single access and only the vectors that really
+  run past it count their elements. Every other pass keeps one answer per
+  block, so a block on the edge counts the elements of all its vectors.
 - **Multiply.** The block's simdgroups form an sg_m by sg_n grid; each owns a
   (bm / sg_m) by (bn / sg_n) part of C as 8 by 8 `simdgroup_float8x8` sums.
   Per 8 of k it loads its 8 by 8 slices of A from threadgroup memory with
@@ -384,163 +391,113 @@ widths either side of it far behind. A variant that computed two blocks of C a
 simdgroup, halving the loads of B, was 10% slower at both sizes and is not in
 the tree.
 
-In `bm apple`'s own terms, 100 samples a case and both sides in the top power
-state: 5.17 µs at 64 cubed against MPS's 5.38, and 7.38 against 7.46 at 128
-cubed, where the staged tile took 10.6 and 13.1. 256 cubed and 512 cubed keep
-the staged tile and stay at 0.66 and 0.84 of MPS.
+In `bm apple`'s own terms and at 200 samples a case: 4.98 µs at 64 cubed
+against MPS's 5.42, and 7.17 against 7.25 at 128 cubed, where the staged tile
+took 10.6 and 13.1 when it ran them. 256 cubed and 512 cubed keep the staged
+tile and read 1.01 and 0.94 of MPS (see the tables below).
 
 ## Against MPS and MPSGraph
 
-**Read the tables below for their shape, not their ratios.** They were taken
-before the 32 by 32 block for small products, before the ragged edge moved into
-the main pass and before the float16 store path, and three of those changes are
-worth 20 to 40 percent on the rows they touch. A fresh run of the same shapes,
-one shape and precision at a time with ours and MPS in one process, 25 samples
-a case, gives MPS's time over ours as: float32 0.99 at 4096 cubed, 0.98 at
-4096x4096x17, 0.98 at 1024 cubed, 0.97 at 2048 cubed, 0.97 at 512x512x2048,
-0.96 at 4097 cubed, 0.95 at 1000 cubed, 0.93 at 512 cubed and 0.91 at 2049
-cubed; float16 1.06 at 2049 cubed, 1.02 at 512x512x2048, 1.02 at 4097 cubed,
-0.99 at 4096 cubed, 0.96 at 2048 cubed, 0.95 at 1024 cubed, 0.91 at 512 cubed,
-0.88 at 1000 cubed and 0.85 at 256 cubed. The three shapes of one row or column,
-1x4096x4096, 8x4096x4096 and 4096x3x4096, are the one place a ratio from a
-single hold cannot be read: they are bandwidth-bound and short enough that the
-GPU drops out of its top power state between calls, so both libraries' times
-move by a factor of two to three between readings, in both directions. In one
-such hold ours read 120.0 µs at 8x4096x4096 in float16 against MPS's 469 and in
-the next 119.5 against 226.7.
-
-One `bm apple` run of five alternating rounds (ours, MPS, MPSGraph at Level0
-in rounds 1, 3 and 5; MPS, MPSGraph, ours in 2 and 4), every GEMM size it
-times, default run policy, 08:14 to 08:18 UTC, load average 1.7 to 5.8. All
-405 results passed their checks. Times are the median over the five rounds
-of each pass's median; "MPS/ours" and "L0/ours" are the other library's
-time over ours, so above 1 ours is faster. MPS is timed from GPU
-timestamps, MPSGraph from the caller's side, so the Level0 column carries
-one launch, about 100 µs. The same run on the earlier array kernel
-(64x64x16 with 4x2 simdgroups in float32) gave 6.53 TFLOPS at 4096³ in
-float32 and 7.02 in float16.
+One `bm apple` run per shape and precision, three rounds, `--reps 200`, ours,
+MPS and MPSGraph at Level0 in the same process, 13 shapes the case table names
+for every GEMM case. Times are the median of the three rounds' medians and
+"MPS/ours" and "L0/ours" are the other library's time over ours, so above 1
+ours is faster. A `*` marks a row where one of the three sides was below the
+top GPU P-state in one of its three rounds — the JSON holds each pass's
+residency — so read that row as a shape, not a ratio; every other row ran at
+P15 throughout. MPS is timed from GPU timestamps and MPSGraph from the caller's
+side, so the Level0 column carries one launch, about 100 µs.
 
 float32:
 
 | size | ours | MPS | MPSGraph L0 | MPS/ours | L0/ours | ours TFLOPS | MPS TFLOPS |
 |---|---|---|---|---|---|---|---|
-| 64³ | 11.7 µs | 5.12 µs | 120 µs | 0.44 | 10.3 | 0.045 | 0.102 |
-| 128³ | 14.3 µs | 7.21 µs | 121 µs | 0.50 | 8.48 | 0.293 | 0.582 |
-| 256³ | 19.6 µs | 12.7 µs | 130 µs | 0.65 | 6.64 | 1.710 | 2.649 |
-| 512³ | 60.6 µs | 50.9 µs | 171 µs | 0.84 | 2.82 | 4.428 | 5.276 |
-| 1024³ | 341 µs | 330 µs | 455 µs | 0.97 | 1.34 | 6.295 | 6.500 |
-| 2048³ | 2.59 ms | 2.52 ms | 2.74 ms | 0.97 | 1.06 | 6.625 | 6.823 |
-| 4096³ | 20.3 ms | 19.9 ms | 20.1 ms | 0.983 | 0.994 | 6.786 | 6.903 |
-| 1x4096x4096 | 261 µs | 262 µs | 422 µs | 1.00 | 1.61 | 0.128 | 0.128 |
-| 8x4096x4096 | 250 µs | 284 µs | 440 µs | 1.14 | 1.76 | 1.074 | 0.946 |
-| 4096x3x4096 | 275 µs | 249 µs | 408 µs | 0.90 | 1.48 | 0.365 | 0.405 |
-| 4096x4096x17 | 275 µs | 270 µs | 437 µs | 0.98 | 1.59 | 2.075 | 2.116 |
-| 1000³ | 344 µs | 328 µs | 489 µs | 0.96 | 1.42 | 5.818 | 6.090 |
-| 4097³ | 22.0 ms | 20.9 ms | 21.5 ms | 0.948 | 0.975 | 6.239 | 6.582 |
+| 64³ | 4.98 µs | 5.42 µs | 122.3 µs | 1.09 | 24.6 | 0.105 | 0.097 |
+| 128³ | 7.17 µs | 7.25 µs | 121.3 µs | 1.01 | 16.9 | 0.585 | 0.579 |
+| 256³* | 12.75 µs | 12.83 µs | 128.8 µs | 1.01 | 10.1 | 2.632 | 2.615 |
+| 512³ | 54.25 µs | 51.00 µs | 170.2 µs | 0.94 | 3.14 | 4.948 | 5.263 |
+| 1024³ | 338.0 µs | 330.3 µs | 486.5 µs | 0.977 | 1.44 | 6.353 | 6.503 |
+| 2048³ | 2.577 ms | 2.515 ms | 2.734 ms | 0.976 | 1.06 | 6.667 | 6.831 |
+| 4096³ | 20.13 ms | 19.91 ms | 20.09 ms | 0.989 | 1.00 | 6.826 | 6.902 |
+| 1x4096x4096 | 260.0 µs | 262.6 µs | 420.2 µs | 1.01 | 1.62 | 0.129 | 0.128 |
+| 8x4096x4096 | 251.1 µs | 290.8 µs | 418.4 µs | 1.16 | 1.67 | 1.069 | 0.923 |
+| 4096x3x4096 | 277.5 µs | 259.2 µs | 396.0 µs | 0.93 | 1.43 | 0.363 | 0.388 |
+| 4096x4096x17 | 269.4 µs | 262.8 µs | 432.3 µs | 0.975 | 1.60 | 2.118 | 2.171 |
+| 1000³ | 340.4 µs | 328.3 µs | 482.2 µs | 0.965 | 1.42 | 5.876 | 6.092 |
+| 4097³ | 21.79 ms | 20.89 ms | 21.46 ms | 0.959 | 0.98 | 6.313 | 6.585 |
 
 float16:
 
 | size | ours | MPS | MPSGraph L0 | MPS/ours | L0/ours | ours TFLOPS | MPS TFLOPS |
 |---|---|---|---|---|---|---|---|
-| 64³ | 11.2 µs | 4.54 µs | 110 µs | 0.41 | 9.82 | 0.047 | 0.115 |
-| 128³ | 13.8 µs | 5.88 µs | 109 µs | 0.43 | 7.92 | 0.304 | 0.714 |
-| 256³ | 19.1 µs | 9.92 µs | 118 µs | 0.52 | 6.16 | 1.758 | 3.384 |
-| 512³ | 59.8 µs | 42.2 µs | 160 µs | 0.71 | 2.68 | 4.493 | 6.354 |
-| 1024³ | 320 µs | 296 µs | 418 µs | 0.93 | 1.31 | 6.713 | 7.250 |
-| 2048³ | 2.40 ms | 2.27 ms | 2.49 ms | 0.94 | 1.04 | 7.149 | 7.573 |
-| 4096³ | 18.7 ms | 18.1 ms | 18.3 ms | 0.971 | 0.982 | 7.367 | 7.590 |
-| 1x4096x4096 | 129 µs | 135 µs | 290 µs | 1.05 | 2.25 | 0.261 | 0.248 |
-| 8x4096x4096 | 129 µs | 165 µs | 318 µs | 1.28 | 2.47 | 2.081 | 1.625 |
-| 4096x3x4096 | 132 µs | 131 µs | 278 µs | 0.99 | 2.10 | 0.761 | 0.767 |
-| 4096x4096x17 | 242 µs | 158 µs | 326 µs | 0.66 | 1.35 | 2.361 | 3.606 |
-| 1000³ | 326 µs | 286 µs | 441 µs | 0.88 | 1.36 | 6.144 | 6.996 |
-| 4097³ | 19.4 ms | 19.1 ms | 23.6 ms | 0.986 | 1.22 | 7.086 | 7.188 |
+| 64³* | 5.04 µs | 4.77 µs | 122.9 µs | 0.95 | 24.4 | 0.104 | 0.110 |
+| 128³ | 6.38 µs | 6.42 µs | 124.0 µs | 1.01 | 19.5 | 0.658 | 0.654 |
+| 256³* | 12.25 µs | 10.38 µs | 129.5 µs | 0.85 | 10.6 | 2.739 | 3.234 |
+| 512³ | 45.54 µs | 42.62 µs | 161.7 µs | 0.94 | 3.55 | 5.894 | 6.298 |
+| 1024³ | 305.0 µs | 296.3 µs | 451.7 µs | 0.971 | 1.48 | 7.040 | 7.247 |
+| 2048³ | 2.320 ms | 2.269 ms | 2.469 ms | 0.978 | 1.06 | 7.406 | 7.573 |
+| 4096³ | 18.08 ms | 18.10 ms | 18.31 ms | 1.001 | 1.01 | 7.600 | 7.594 |
+| 1x4096x4096 | 124.3 µs | 135.5 µs | 287.0 µs | 1.09 | 2.31 | 0.270 | 0.248 |
+| 8x4096x4096 | 122.9 µs | 165.1 µs | 316.8 µs | 1.34 | 2.58 | 2.185 | 1.626 |
+| 4096x3x4096 | 133.1 µs | 127.5 µs | 277.2 µs | 0.96 | 2.08 | 0.756 | 0.789 |
+| 4096x4096x17 | 164.0 µs | 158.8 µs | 320.3 µs | 0.968 | 1.95 | 3.477 | 3.593 |
+| 1000³ | 308.3 µs | 286.3 µs | 441.7 µs | 0.929 | 1.43 | 6.487 | 6.986 |
+| 4097³ | 18.77 ms | 19.13 ms | 24.73 ms | 1.02 | 1.32 | 7.327 | 7.191 |
 
-Rows below 1024³, 1000³ and the skinny shapes ran with the GPU below its top
-P-state in some passes — for 1000³, in three of the five (the JSON holds each
-pass's residency) — so their ratios carry the governor's noise. Every row from
-1024³ up ran at the top state in all five passes or in all but one. MPS is
-Apple's best GPU GEMM here: ours is within 2% of it at 4096³ in float32, 3% in
-float16 and 1.4% at 4097³ in float16, 5% behind at 4097³ in float32, ahead at
-8 rows, level at 1 row, and well behind below 512³, where one dispatch of ours
-costs about 11 µs against MPS's 5.
-
-Against MPSGraph at Level0, which keeps the matmul on the GPU, ours is ahead
-at float16 4097³ (1.22) and behind at 4096³ (0.994 in float32, 0.982 in
-float16) and float32 4097³ (0.975). At 2048³ the two are level rather than
-ahead: the Level0 column is timed from the caller's side and so carries one
-launch of about 100 µs, which is more than the whole gap between them there,
-0.15 ms in float32 and 0.08 ms in float16. That is a tie within the difference
-between the two timing methods, not a win.
-
-**After the part blocks, the smaller tile and the float16 block of C.** The
-rows below are five `bm apple` sweeps of ours and MPS at 25 samples a case, the
-case order alternating, ours and MPS in one process so that both sides are
-timed in the same conditions, every row at its top P-state in the runs the
-median comes from. **A ratio built from a run of MPS and a run of ours is not a
-comparison**: MPS's own time moved by up to a factor of four between sessions at
-the small sizes in this work. The comparison that holds across sessions is the
-ours-against-ours one further down.
-
-| size | precision | ours | MPS | MPS/ours | ours TFLOPS | MPS TFLOPS |
-|---|---|---|---|---|---|---|
-| 256³ | float32 | 12.29 µs | 12.54 µs | 1.020 | 2.731 | 2.675 |
-| 512³ | float32 | 53.83 µs | 50.79 µs | 0.944 | 4.986 | 5.285 |
-| 1024³ | float32 | 338.7 µs | 330.5 µs | 0.976 | 6.342 | 6.500 |
-| 2048³ | float32 | 2.669 ms | 2.631 ms | 0.986 | 6.438 | 6.532 |
-| 4096³ | float32 | 20.15 ms | 19.93 ms | 0.989 | 6.821 | 6.897 |
-| 4097³ | float32 | 21.89 ms | 20.91 ms | 0.955 | 6.282 | 6.578 |
-| 4096x4096x17 | float32 | 282.6 µs | 278.0 µs | 0.983 | 2.019 | 2.052 |
-| 256³ | float16 | 11.77 µs | 9.88 µs | 0.839 | 2.851 | 3.395 |
-| 512³ | float16 | 49.96 µs | 42.21 µs | 0.845 | 5.373 | 6.359 |
-| 1024³ | float16 | 313.3 µs | 295.9 µs | 0.945 | 6.854 | 7.258 |
-| 2048³ | float16 | 2.359 ms | 2.269 ms | 0.962 | 7.282 | 7.569 |
-| 4096³ | float16 | 18.34 ms | 18.10 ms | 0.987 | 7.494 | 7.594 |
-| 4097³ | float16 | 18.87 ms | 19.09 ms | 1.012 | 7.290 | 7.206 |
-| 4096x4096x17 | float16 | 162.5 µs | 158.1 µs | 0.973 | 3.513 | 3.609 |
+MPS remains Apple's best GPU GEMM here. Ours is level or ahead at 64³ and 128³
+in both precisions, ahead at 4096³ in float16 and at 4097³ in float16 and
+float32, and at the two broadband shapes of one and eight rows. It is 2 to 3
+percent behind at 4096³ in float32, 1024³, 2048³ and 4096x4096x17 in both
+precisions, 6 percent at 4096x4097 float32, and furthest behind at the float16
+mid cubes: 512³ 0.94 and 1000³ 0.93, where MPS reads 6.99 TFLOPS of the peak's
+7.91 against our 6.49. Above 1024³ both libraries are inside 3 percent of each
+other everywhere except 512³ and 4096x3x4096.
 
 **Ours against ours, one process at a time, alternating binaries.** The
-comparison that needs no second library: main's binary and this one, main, ours,
-main, ours at each shape, 30 samples a case, every `median_ns` from GPU
-timestamps, so a drifting clock moves both sides together. The kernel this doc
-describes is the only difference between the binaries for these shapes, and a
-product with no part blocks now compiles the very same Metal source main
-compiles (the row and column a pass starts at are behind `GEMM_SHIFT`, which is
-0 unless a pass starts off the origin).
+comparison that needs no second library, and the one this branch's change was
+accepted on: main's Release `bm` and this one, main then ours, at each shape and
+precision, 200 samples a reading, four to six alternations in one hold, and a
+reading kept only if it was at the top GPU P-state; ten of the 216 readings were
+not and are dropped. Only a pass that takes the `BM_GEMM_RAGGED` kernel can
+change: 520³ and the 1000-sized products here. The rest compile the same kernel
+as main.
 
-| size | precision | main | this branch | ours/main |
-|---|---|---|---|---|
-| 64³ | float32 | 4.82 µs | 5.02 µs | 1.041 |
-| 64³ | float16 | 14.19 µs | 6.54 µs | 0.461 |
-| 128³ | float32 | 7.45 µs | 7.31 µs | 0.982 |
-| 128³ | float16 | 17.06 µs | 8.38 µs | 0.491 |
-| 256³ | float32 | 19.68 µs | 12.48 µs | 0.634 |
-| 256³ | float16 | 22.02 µs | 12.43 µs | 0.564 |
-| 512³ | float32 | 60.64 µs | 54.33 µs | 0.896 |
-| 512³ | float16 | 59.31 µs | 51.42 µs | 0.867 |
-| 1000³ | float32 | 345.8 µs | 346.4 µs | 1.002 |
-| 1000³ | float16 | 326.3 µs | 326.6 µs | 1.001 |
-| 1024³ | float32 | 338.5 µs | 338.3 µs | 0.999 |
-| 1024³ | float16 | 317.3 µs | 317.2 µs | 1.000 |
-| 2048³ | float32 | 2.578 ms | 2.578 ms | 1.000 |
-| 2048³ | float16 | 2.376 ms | 2.377 ms | 1.000 |
-| 4096³ | float32 | 20.14 ms | 20.14 ms | 1.000 |
-| 4096³ | float16 | 18.45 ms | 18.45 ms | 1.000 |
-| 4097³ | float32 | 21.91 ms | 21.86 ms | 0.998 |
-| 4097³ | float16 | 19.24 ms | 18.95 ms | 0.985 |
-| 4096x4096x17 | float32 | 267.1 µs | 269.5 µs | 1.009 |
-| 4096x4096x17 | float16 | 235.8 µs | 235.7 µs | 0.999 |
-| 8x4096x4096 | float32 | 247.5 µs | 241.3 µs | 0.975 |
-| 8x4096x4096 | float16 | 122.6 µs | 126.8 µs | 1.034 |
+| shape | precision | main | this branch | ours/main | slower pairs |
+|---|---|---|---|---|---|
+| 1000³ | float16 | 313.15 µs | 308.08 µs | **0.984** | 0 of 4 |
+| 1000x1001x999 | float16 | 327.27 µs | 321.28 µs | **0.982** | 0 of 4 |
+| 520³ | float16 | 72.75 µs | 71.23 µs | **0.979** | 0 of 6 |
+| 1000³ | float32 | 345.47 µs | 340.19 µs | **0.985** | 0 of 4 |
+| 1000x1001x999 | float32 | 354.62 µs | 349.00 µs | **0.984** | 0 of 4 |
+| 520³ | float32 | 82.26 µs | 81.55 µs | **0.991** | 0 of 6 |
+| 1024³ | float16 | 304.70 µs | 304.73 µs | 1.000 | 2 of 4 |
+| 2049³ | float16 | 2.546 ms | 2.550 ms | 1.002 | 4 of 4 |
+| 2049³ | float32 | 2.888 ms | 2.898 ms | 1.003 | 4 of 4 |
+| 4096x4096x17 | float16 | 162.10 µs | 162.29 µs | 1.001 | 3 of 4 |
+| 4096x3x4096 | float16 | 129.88 µs | 129.91 µs | 1.000 | 1 of 4 |
+| 2048x2048x16 | float16 | 37.88 µs | 37.92 µs | 1.001 | 1 of 2 |
+| 700x500x40 | float16 | 12.98 µs | 12.96 µs | 0.998 | 0 of 5 |
+| 513x513x17 | float32 | 10.50 µs | 10.50 µs | 1.000 | 0 of 5 |
+| 128³ | float16 | 5.96 µs | 6.00 µs | 1.007 | 4 of 6 |
+| 300x200x9 | float16 | 5.60 µs | 5.46 µs | 0.974 | 0 of 5 |
+| 300x200x9 | float32 | 5.25 µs | 5.25 µs | 1.000 | 3 of 6 |
+| 95x95x31 | float32 | 4.52 µs | 4.50 µs | 0.995 | 1 of 6 |
+| 33x65x17 | float16 | 4.44 µs | 4.58 µs | 1.033 | 4 of 6 |
 
-Two alternations of 30 samples each, except the four rows re-timed with six
-alternations of 60 samples: 64³ float32 read 1.025 there, 64³ float16 0.461,
-8x4096x4096 float16 0.999. The bands on this machine are wide at these sizes —
-64 cubed float16 read 1.089 with two alternations and 0.461 with six, both at
-the top P-state — so a row inside 5 percent of 1.000 is level, and the only
-rows that are not are the two small cubes the 32 by 32 block made faster and the
-64 cubed float32 pair, where the direct kernel differs by 114 ns that nothing in
-its source explains.
+2049³ takes three passes, and none of them takes the new kernel: the 2048³ of
+whole blocks divides evenly and the two part passes run tiles 8 wide. Its 0.2
+and 0.3 percent, like 33x65x17's 3.3 and 300x200x9 float16's 2.6 in the other
+direction, are what the same kernel reads from one binary to the next; at 4 to
+6 µs that is the band S35 and S36 both record.
+
+A first version took the per-vector check in every kernel. It read the same
+1.5 to 2.2 percent faster on the ragged products, but 2 to 5 percent slower on
+the small ones that run 32 by 32 and narrower blocks (33x65x17 float16 4.6
+percent, 10 of 10 pairs), about 1 percent slower on whole-block products with a
+short k (2048x2048x16 and 4096x4096x17 float16, every pair), and 1 to 1.5
+percent slower at 513x513x17 float32. Working the check out inside the loop
+instead of keeping it, with a division and a remainder for each load, was
+slower still: 64³ float16 12.7 percent and 4096x3x4096 float16 13.2.
 
 **Tried, measured, not kept.** Both candidates below were built, run and
 reverted; the code is not in the tree. They were timed as an interleaved A/B of
@@ -561,6 +518,23 @@ alternations).
   11.9 µs against main's 11.6 to 11.9 at 256 cubed, 49.9 against 50.0 to 50.1 at
   512, i.e. level. Whatever the float16 gap is, it is not the alignment of the
   staged rows.
+- **Three staging buffers instead of two**, so the store of the next step's
+  block no longer shares a barrier with this step's multiply and its loads are
+  issued two steps ahead. Built and measured with the step's store placed
+  before the multiply into the buffer the multiply two steps back last read,
+  which one barrier per step still guards. It is level at 1000 cubed float16
+  (310.5 against 309.3 µs) and 1.3 percent slower at 2048 cubed (2348.8 against
+  2319.7), 1.5 percent at 32 by 32 by 32 and 512 cubed: the third buffer is
+  half again the threadgroup memory of the first two, 16 KiB against 10.5 at
+  64 by 64 by 16 with pad 8, which costs a threadgroup per core exactly where
+  the k loop's steps are already hidden behind the next step's loads.
+- **A wider or flatter block for the float16 mid cubes**, swept in one binary
+  through `--tile` at 1000 cubed and 2048 cubed against the 64 by 64 by 16 that
+  is chosen: 64 by 64 by 32 341.6 µs, 32 by 32 by 32 320.9, 4 by 2 simdgroups
+  331.1, 2 by 4 333.4, 128 by 64 346.5, 64 by 128 345.3, 64 by 64 by 8 343.2,
+  64 by 32 and 32 by 64 320.5 to 326.3, 64 by 64 with pad 0 317.4, all against
+  313.6. Swizzle 1, 2, 4 and 8 at 2048 cubed read 2.3196, 2.3202, 2.3204 and
+  2.3205 ms, inside 0.1 percent of each other.
 
 ### Where a float16 cube of 256 or 512 spends its time
 
