@@ -35,6 +35,48 @@ uint64_t bm_sme_peak_fmas_per_iter(bm_sme_peak_kind kind);
 uint64_t bm_sme_peak_run(bm_sme_peak_kind kind, uint32_t tiles,
                          uint64_t iters, float *sink);
 
+// Variants of the square product's inner loop over packed panels: four outer
+// products a k step from two vectors of A and two of B, with no copy of A, no
+// pack of B and no move of C, so the only thing measured is the loop's own
+// issue rate. Every variant but the peak one reads 32 floats of each panel a
+// step, and the panels are read again on every pass, so the loop sees them
+// from the cache a product sees them from.
+typedef enum bm_sme_loop_kind {
+    // The four outer products from registers the call loaded once: what the
+    // engine does with no load in the loop at all.
+    BM_SME_LOOP_PEAK = 0,
+    // One four-register load of each panel a pair, used straight away.
+    BM_SME_LOOP_PAIR,
+    // Two sets of registers take turns, so a pair's loads go out eight outer
+    // products before they are read.
+    BM_SME_LOOP_TURNS2,
+    // Two-register loads, one k step a pair: four loads for four outer
+    // products instead of two.
+    BM_SME_LOOP_X2,
+    // Three sets take turns: twelve outer products of lead.
+    BM_SME_LOOP_TURNS3,
+    // Four sets take turns: sixteen.
+    BM_SME_LOOP_TURNS4,
+    // One vector of A against four of B, A packed 16 floats a step and B 64.
+    BM_SME_LOOP_WIDE,
+    // A read out of a ZA staging tile instead of by load, which leaves three
+    // tiles for C and three outer products a step.
+    BM_SME_LOOP_STAGE,
+    BM_SME_LOOP_KIND_COUNT
+} bm_sme_loop_kind;
+
+// The outer products one k step of kind does: four for every variant but the
+// staged one, which has three tiles.
+uint32_t bm_sme_loop_outer(bm_sme_loop_kind kind);
+
+// Runs steps k steps of kind's loop over the packed panels ap and bp and
+// returns the fused multiply-adds done. steps is clipped to a multiple of 24,
+// which every variant's loop covers exactly; six and eight k steps are the
+// coarsest turns here. A result that depends on every instruction goes to
+// *sink, so none can be dropped.
+uint64_t bm_sme_loop_run(bm_sme_loop_kind kind, const float *ap, const float *bp,
+                         uint64_t steps, float *sink);
+
 // Reads bytes (a multiple of 512) from buf passes times with four-register
 // streaming loads, adding each group into ZA, and returns the bytes read.
 uint64_t bm_sme_peak_load(const float *buf, size_t bytes, uint32_t passes,

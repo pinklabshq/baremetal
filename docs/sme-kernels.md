@@ -283,8 +283,9 @@ The pair at 1100, 900 and 700 is the odd one, cut by rows (1100x900x700) or by
 columns (900x1100x700) alike: its packing is the cheapest of the seven and its
 multiply the slowest, at 1.73 and 1.79 TFLOPS an engine against 1.90 at 2000^3
 for blocks of the same shape. What surrounds the multiply does not explain the
-difference, so the loss is in the multiply's own loop, and it is 5 to 9% of the
-rate rather than the half an earlier reading of this table showed. The shorter
+difference, and the loop itself is at the engine's rate (the section below on
+it), so the loss is the rate a call this short reaches, and it is 5 to 9% of
+the rate rather than the half an earlier reading of this table showed. The shorter
 call is the reason for that reading: a part that times itself reaches the
 streaming engine's fast state a few calls in, and a call of half a millisecond
 spends enough of its first samples in the slow one to double what the clock
@@ -309,6 +310,54 @@ and loses where the copy is bound by memory instead of by instructions, and a
 call that is faster at one size and slower at the next is not a change to make.
 Prefetching two or four rows ahead inside the copy was level with the build
 without it on the same five sizes, so the copy is not waiting on its own reads.
+
+## The multiply's loop runs at the engine's rate
+
+The paragraph above ends by naming the multiply's own loop as the cost at the
+mid sizes. `bm cpu sme-loop` measures that loop alone: a k step's four outer
+products from two vectors of A and two of B over packed panels, with no copy of
+A, no pack of B and no move of C, two footings of 2040 and 4080 k steps a call
+(255 and 510 KiB a panel, past the cache nearest the core and inside a cluster's
+L2 the way a product's panel of B is), the best of three blocks of 2000 calls.
+The last column is against the same run's loop with no load in it at all, which
+is the engine's own rate, so 1.000 there means the loop has nothing left:
+
+| variant | 255 KiB: ns/outer | GFLOPS | of peak | 510 KiB: ns/outer | GFLOPS | of peak |
+|---|---|---|---|---|---|---|
+| no load in the loop | 0.2676 | 1913 | 1.000 | 0.2608 | 1964 | 1.000 |
+| one load of each panel a pair | 0.2675 | 1914 | 1.000 | 0.2616 | 1957 | 0.997 |
+| two sets taking turns, 8 outer products | 0.2672 | 1916 | 1.001 | 0.2613 | 1959 | 0.998 |
+| two-register loads, a k step a pair | 0.2676 | 1913 | 1.000 | 0.2614 | 1958 | 0.997 |
+| three sets taking turns, 12 | 0.2673 | 1916 | 1.001 | 0.2610 | 1962 | 0.999 |
+| four sets taking turns, 16 | 0.2676 | 1913 | 1.000 | 0.2610 | 1961 | 0.999 |
+| one A vector against four of B | 0.5229 | 979 | 0.512 | 0.5164 | 992 | 0.505 |
+| A staged in the fourth tile, three for C | 1.7203 | 298 | 0.156 | 1.7091 | 300 | 0.153 |
+
+Every four-tile arrangement ties the load-free loop within half a percent at
+both footings, and so does the two-register one, which issues four loads where
+the kernel issues two: the loads are free. What a k step does pay is the number
+of vectors it loads at all — one A vector against four B vectors is twice the
+loads for the same four outer products and runs at half the rate — and reading A
+out of a column of ZA, which needs a staging tile and so three tiles for C, runs
+at a sixth of it.
+
+So the multiply is not short of the engine's rate, it is at it: 0.2608 ns per
+outer product is 1.19 cycles at the 4.442 GHz a chain of dependent adds measures
+beside this loop, and `bm cpu sme-peak` puts one thread's 4-tile FMOPA at 1959
+to 2004 GFLOPS. The 1.0 cycles per outer product quoted in the mid-size section
+assumed the engine issues one 4-tile outer product a cycle; it issues one in
+1.19, at both footings and with no load in the loop. Timed from inside the part
+over a scratch build, the multiply in the call reaches 1.88 TFLOPS an engine at
+2048^3 (96% of what two threads reach in `sme-peak`), 1.86 at 1536^3, 1.71 at
+1024^3, 1.65 at 1100x900x700 and 1.62 at 768^3. The shortfall there grows as the call
+shortens, which is the slow state a short call starts in rather than anything
+the loop does: the same loop, warm, holds the ceiling.
+
+The next lever on these shapes is therefore not in this loop. It is the copy of
+B, which is about a tenth of a call, and the moves of C, and the way neither
+overlaps the multiply: at 2048^3 the multiply is 4.56 ms of a 5.23 ms
+call and Accelerate's whole call is 5.00 ms, so it cannot be buying the same
+multiply more cheaply than ours, only packing alongside it.
 
 ## The row stride of C, and the shape's own edges
 

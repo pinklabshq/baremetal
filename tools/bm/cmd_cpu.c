@@ -29,6 +29,7 @@ static const char peak_summary[] =
 
 static int cmd_cache(int argc, char **argv);
 static int cmd_sme_peak(int argc, char **argv);
+static int cmd_sme_loop(int argc, char **argv);
 
 struct cpu_command {
     const char *name;
@@ -36,9 +37,13 @@ struct cpu_command {
     int (*run)(int argc, char **argv);
 };
 
+static const char loop_summary[] =
+    "the square product's inner loop over packed panels, a variant a row";
+
 static const struct cpu_command cpu_commands[] = {
     {"cache", cache_summary, cmd_cache},
     {"sme-peak", peak_summary, cmd_sme_peak},
+    {"sme-loop", loop_summary, cmd_sme_loop},
 };
 
 #define CPU_COMMAND_COUNT (sizeof cpu_commands / sizeof cpu_commands[0])
@@ -145,6 +150,26 @@ static void peak_usage(FILE *out)
             "finisher, so it undercounts when threads share an engine.\n\n"
             "  --quick            a fiftieth of the work per row\n",
             peak_summary);
+}
+
+static void loop_usage(FILE *out)
+{
+    fprintf(out,
+            "usage: bm cpu sme-loop [--steps <n>] [--quick]\n\n"
+            "%s.\n\n"
+            "Each row is one variant of the four-outer-product loop a k step of "
+            "the square\nproduct runs, over two packed panels of 32 floats a "
+            "step and nothing else: no\ncopy of A, no pack of B, no move of C. "
+            "Every row is the best of three blocks\nof calls, against the same "
+            "run's loop with no load in it, which is the engine's\nown rate, so "
+            "a row at 1.000x leaves the loop no headroom. The panels are read "
+            "as\none L1's worth of k steps and as one past it, since a product "
+            "reads its panel of B\nfrom outside the cache its copy filled.\n\n"
+            "  --steps <n>        k steps the wider pass runs, to 24 (4080)\n"
+            "  --quick            a twentieth of the calls per block\n\n"
+            "Exits 0; 1 when this CPU has no SME2 or the allocation fails, and "
+            "2 for a\nusage error.\n",
+            loop_summary);
 }
 
 static int is_help(const char *arg)
@@ -590,6 +615,131 @@ static double enter_ns(void (*fn)(void), uint32_t calls)
 __attribute__((noinline)) static void plain_call(void)
 {
     __asm__ volatile("" ::: "memory");
+}
+
+// The k steps a call runs, two footings. 2040 k steps of 32 floats is 255 KiB
+// a panel and 4080 510 KiB: both past the cache nearest the core and inside a
+// cluster's L2, which is where a product's panel of B is read from once the
+// copy has filled it. A shorter pass would measure the entry into streaming
+// mode as much as the loop.
+#define LOOP_STEPS 4080u
+#define LOOP_STEPS_SMALL 2040u
+#define LOOP_BLOCKS 2000u
+#define LOOP_WARM_NS 50000000u
+
+// One variant at one footing: the best of three blocks of calls, in ns per
+// outer product, the count taken from what bm_sme_loop_run reports it did.
+static double loop_row(bm_sme_loop_kind kind, const float *ap, const float *bp,
+                       uint32_t steps, uint32_t blocks)
+{
+    float sink = 0.0f;
+    const double outer =
+        (double)bm_sme_loop_run(kind, ap, bp, steps, &sink) / 256.0;
+    double low = 0.0;
+    for (uint32_t r = 0; r < PEAK_REPEATS; r++) {
+        const uint64_t start = bm_cpu_now_ns();
+        for (uint32_t b = 0; b < blocks; b++) {
+            bm_sme_loop_run(kind, ap, bp, steps, &sink);
+        }
+        const double took = (double)(bm_cpu_now_ns() - start);
+        if (low == 0.0 || took < low) {
+            low = took;
+        }
+    }
+    return low / (double)blocks / outer;
+}
+
+static int cmd_sme_loop(int argc, char **argv)
+{
+    static const struct {
+        const char *name;
+        bm_sme_loop_kind kind;
+    } rows[] = {
+        {"peak", BM_SME_LOOP_PEAK},     {"pair", BM_SME_LOOP_PAIR},
+        {"turns2", BM_SME_LOOP_TURNS2}, {"x2", BM_SME_LOOP_X2},
+        {"turns3", BM_SME_LOOP_TURNS3}, {"turns4", BM_SME_LOOP_TURNS4},
+        {"wide1x4", BM_SME_LOOP_WIDE},  {"stage3", BM_SME_LOOP_STAGE},
+    };
+    const size_t count = sizeof rows / sizeof rows[0];
+    uint32_t steps = LOOP_STEPS;
+    uint32_t blocks = LOOP_BLOCKS;
+    for (int i = 0; i < argc; i++) {
+        if (is_help(argv[i])) {
+            loop_usage(stdout);
+            return EXIT_SUCCESS;
+        }
+        if (strcmp(argv[i], "--quick") == 0) {
+            blocks = LOOP_BLOCKS / 20u;
+            continue;
+        }
+        if (strcmp(argv[i], "--steps") == 0 && i + 1 < argc) {
+            const long n = strtol(argv[++i], NULL, 10);
+            if (n <= 0 || n > 1 << 20) {
+                fprintf(stderr, "bm: cpu sme-loop: bad step count '%s'\n",
+                        argv[i]);
+                return 2;
+            }
+            steps = (uint32_t)n;
+            continue;
+        }
+        fprintf(stderr, "bm: cpu sme-loop: unknown option '%s'\n", argv[i]);
+        loop_usage(stderr);
+        return 2;
+    }
+    if (!bm_sme_present()) {
+        fprintf(stderr, "bm: cpu sme-loop: this CPU has no SME2\n");
+        return 1;
+    }
+    steps -= steps % 24u;
+    if (steps < 24u) {
+        steps = 24u;
+    }
+    const size_t floats = (size_t)steps * 96u;
+    float *panels = NULL;
+    if (posix_memalign((void **)&panels, 4096, 2u * floats * sizeof(float)) !=
+        0) {
+        fprintf(stderr, "bm: cpu sme-loop: cannot allocate %zu bytes\n",
+                2u * floats * sizeof(float));
+        return 1;
+    }
+    for (size_t i = 0; i < 2u * floats; i++) {
+        panels[i] = (float)(i % 61) * 0.015625f;
+    }
+    double load[3];
+    if (getloadavg(load, 3) != 3) {
+        load[0] = load[1] = load[2] = -1.0;
+    }
+    printf("streaming vector length %u bytes, load %.2f %.2f %.2f\n",
+           bm_sme_vector_bytes(), load[0], load[1], load[2]);
+    double outer_ns[sizeof rows / sizeof rows[0]];
+    for (unsigned footing = 0; footing < 2; footing++) {
+        const uint32_t at = footing == 0 ? LOOP_STEPS_SMALL : steps;
+        // The clock ramps over the first milliseconds of a run, so a row
+        // measured there reads a rate the run never reaches: spin on this
+        // footing for 50 ms first, and measure the load-free row last.
+        float sink = 0.0f;
+        const uint64_t warm = bm_cpu_now_ns();
+        while (bm_cpu_now_ns() - warm < LOOP_WARM_NS) {
+            bm_sme_loop_run(BM_SME_LOOP_PEAK, panels, panels + floats, at,
+                            &sink);
+        }
+        for (size_t r = 0; r < count; r++) {
+            outer_ns[r] = loop_row(rows[r].kind, panels, panels + floats, at,
+                                   blocks);
+        }
+        outer_ns[0] = loop_row(BM_SME_LOOP_PEAK, panels, panels + floats, at,
+                              blocks);
+        printf("%u k steps a call, %zu KiB a panel, best of %u blocks\n", at,
+               (size_t)at * 32u * sizeof(float) / 1024u, PEAK_REPEATS);
+        printf("%-9s %10s %10s %10s\n", "variant", "ns/outer", "GFLOPS",
+               "of peak");
+        for (size_t r = 0; r < count; r++) {
+            printf("%-9s %10.4f %10.1f %10.4f\n", rows[r].name, outer_ns[r],
+                   512.0 / outer_ns[r], outer_ns[0] / outer_ns[r]);
+        }
+    }
+    free(panels);
+    return EXIT_SUCCESS;
 }
 
 static int cmd_sme_peak(int argc, char **argv)
