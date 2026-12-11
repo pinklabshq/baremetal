@@ -68,6 +68,10 @@ static const char gemm_source[] =
     "    uint row_base;\n"
     "    uint col_base;\n"
     "#endif\n"
+    "#if GEMM_SPLIT_K\n"
+    "    uint k_q;\n"
+    "    uint k_r;\n"
+    "#endif\n"
     "};\n"
     "\n"
     "static inline TV load_vec(device const T *p, uint row, uint rows, uint col,\n"
@@ -171,10 +175,18 @@ static const char gemm_source[] =
     "                 device const T *b [[buffer(1)]],\n"
     "                 device GEMM_OUT *c [[buffer(2)]],\n"
     "                 constant gemm_shape &s [[buffer(3)]],\n"
+    "#if GEMM_SPLIT_K\n"
+    "                 uint2 tg_pos [[threadgroup_position_in_grid]],\n"
+    "#else\n"
     "                 uint group [[threadgroup_position_in_grid]],\n"
+    "#endif\n"
     "                 ushort tid [[thread_index_in_threadgroup]],\n"
     "                 ushort sg [[simdgroup_index_in_threadgroup]])\n"
     "{\n"
+    "#if GEMM_SPLIT_K\n"
+    "    uint group = tg_pos.x;\n"
+    "    uint slice = tg_pos.y;\n"
+    "#endif\n"
     "#if GEMM_VEC == 8\n"
     "    threadgroup float4 smem_vec[(SMEM_WORDS + 3) / 4];\n"
     "    threadgroup float *smem = (threadgroup float *)smem_vec;\n"
@@ -234,6 +246,82 @@ static const char gemm_source[] =
     "        bp[v] = b + r * s.n + col0 + q;\n"
     "        bo[v] = r * LDB + q;\n"
     "    }\n"
+    "#if GEMM_SPLIT_K\n"
+    "    uint step0 = slice * s.k_q + min(slice, s.k_r);\n"
+    "    uint step1 = step0 + s.k_q + (slice < s.k_r ? 1u : 0u);\n"
+    "    ulong k_start_u = ulong(step0) * ulong(GEMM_BK);\n"
+    "    ulong k_end_u = ulong(step1) * ulong(GEMM_BK);\n"
+    "    uint k_start = k_start_u < ulong(s.k) ? uint(k_start_u) : s.k;\n"
+    "    uint k_end = k_end_u < ulong(s.k) ? uint(k_end_u) : s.k;\n"
+    "    if (k_start < k_end) {\n"
+    "        bool first_full = k_end - k_start >= GEMM_BK;\n"
+    "        for (uint v = 0; v < A_VECS; v++) {\n"
+    "            uint idx = tid + v * THREADS;\n"
+    "            if (A_OWNS(idx)) {\n"
+    "                ra[v] = A_IN(v) && first_full\n"
+    "                            ? LOAD_FAST(ap[v] + k_start)\n"
+    "                            : load_vec(a, row0 + ao[v] / LDA, s.m,\n"
+    "                                       k_start + ao[v] % LDA, k_end,\n"
+    "                                       s.k);\n"
+    "            }\n"
+    "        }\n"
+    "        for (uint v = 0; v < B_VECS; v++) {\n"
+    "            uint idx = tid + v * THREADS;\n"
+    "            if (B_OWNS(idx)) {\n"
+    "                rb[v] = B_IN(v) && first_full\n"
+    "                            ? LOAD_FAST(bp[v] + k_start * s.n)\n"
+    "                            : load_vec(b, k_start + bo[v] / LDB, k_end,\n"
+    "                                       col0 + bo[v] % LDB, s.n, s.n);\n"
+    "            }\n"
+    "        }\n"
+    "        store_blocks(stage, tid, ra, rb);\n"
+    "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+    "        uint current = 0;\n"
+    "        for (uint k0 = k_start; k0 < k_end; k0 += GEMM_BK) {\n"
+    "            bool more = k0 + GEMM_BK < k_end;\n"
+    "            if (more) {\n"
+    "                bool next_full = k_end - k0 >= 2 * GEMM_BK;\n"
+    "                for (uint v = 0; v < A_VECS; v++) {\n"
+    "                    uint idx = tid + v * THREADS;\n"
+    "                    if (A_OWNS(idx)) {\n"
+    "                        ra[v] = A_IN(v) && next_full\n"
+    "                                    ? LOAD_FAST(ap[v] + k0 + GEMM_BK)\n"
+    "                                    : load_vec(a, row0 + ao[v] / LDA, s.m,\n"
+    "                                               k0 + GEMM_BK + ao[v] % LDA,\n"
+    "                                               k_end, s.k);\n"
+    "                    }\n"
+    "                }\n"
+    "                for (uint v = 0; v < B_VECS; v++) {\n"
+    "                    uint idx = tid + v * THREADS;\n"
+    "                    if (B_OWNS(idx)) {\n"
+    "                        rb[v] = B_IN(v) && next_full\n"
+    "                                    ? LOAD_FAST(bp[v] +\n"
+    "                                                (k0 + GEMM_BK) * s.n)\n"
+    "                                    : load_vec(b,\n"
+    "                                               k0 + GEMM_BK + bo[v] / LDB,\n"
+    "                                               k_end, col0 + bo[v] % LDB,\n"
+    "                                               s.n, s.n);\n"
+    "                    }\n"
+    "                }\n"
+    "            }\n"
+    "            threadgroup const T *staged = stage + current * STAGE_ELEMS;\n"
+    "            threadgroup const T *as = staged + sg_row * WM * LDA;\n"
+    "            threadgroup const T *bs = staged + GEMM_BM * LDA + sg_col * WN;\n"
+    "            for (uint kk = 0; kk < GEMM_BK; kk += 8) {\n"
+    "                GEMM_MULTIPLY_SUMS\n"
+    "            }\n"
+    "            if (more) {\n"
+    "#if GEMM_STAGES == 2\n"
+    "                current ^= 1;\n"
+    "#else\n"
+    "                threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+    "#endif\n"
+    "                store_blocks(stage + current * STAGE_ELEMS, tid, ra, rb);\n"
+    "            }\n"
+    "            threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+    "        }\n"
+    "    }\n"
+    "#else\n"
     "    for (uint v = 0; v < A_VECS; v++) {\n"
     "        uint idx = tid + v * THREADS;\n"
     "        if (A_OWNS(idx)) {\n"
@@ -297,8 +385,12 @@ static const char gemm_source[] =
     "        }\n"
     "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
     "    }\n"
+    "#endif\n"
     "\n"
     "#if GEMM_DIRECT\n"
+    "#if GEMM_SPLIT_K\n"
+    "    c += ulong(slice) * ulong(s.m) * ulong(s.n);\n"
+    "#endif\n"
     "    uint out_row = row0 + sg_row * WM;\n"
     "    uint out_col = col0 + sg_col * WN;\n"
     "    threadgroup float *mine = smem + sg * 64;\n"
@@ -410,6 +502,85 @@ id<MTLComputePipelineState> bm_gemm_small_pipeline(id<MTLDevice> device,
     return pipeline;
 }
 
+// Reduction kernel for split-K: sums plan->splits float32 partial slices per
+// element in deterministic slice order 0..splits-1 and writes float32 or
+// float16 to C.
+static const char gemm_reduce_source[] =
+    "#include <metal_stdlib>\n"
+    "using namespace metal;\n"
+    "\n"
+    "struct gemm_reduce_shape {\n"
+    "    uint count;\n"
+    "    uint splits;\n"
+    "};\n"
+    "\n"
+    "kernel void gemm_reduce(device const float *scratch [[buffer(0)]],\n"
+    "                        device GEMM_OUT *c [[buffer(1)]],\n"
+    "                        constant gemm_reduce_shape &s [[buffer(2)]],\n"
+    "                        uint idx [[thread_position_in_grid]])\n"
+    "{\n"
+    "    if (idx >= s.count) {\n"
+    "        return;\n"
+    "    }\n"
+    "    ulong stride = ulong(s.count);\n"
+    "    device const float *p = scratch + idx;\n"
+    "    float acc = p[0];\n"
+    "    uint slice = 1;\n"
+    "    for (; slice + 3 < s.splits; slice += 4) {\n"
+    "        float v0 = p[ulong(slice) * stride];\n"
+    "        float v1 = p[ulong(slice + 1) * stride];\n"
+    "        float v2 = p[ulong(slice + 2) * stride];\n"
+    "        float v3 = p[ulong(slice + 3) * stride];\n"
+    "        acc = (((acc + v0) + v1) + v2) + v3;\n"
+    "    }\n"
+    "    for (; slice < s.splits; slice++) {\n"
+    "        acc += p[ulong(slice) * stride];\n"
+    "    }\n"
+    "    c[idx] = GEMM_OUT(acc);\n"
+    "}\n";
+
+typedef struct gemm_reduce_shape {
+    uint32_t count;
+    uint32_t splits;
+} gemm_reduce_shape;
+
+id<MTLComputePipelineState> bm_gemm_reduce_pipeline(id<MTLDevice> device,
+                                                    uint32_t element_bytes,
+                                                    char *message,
+                                                    size_t message_size)
+{
+    if (device == nil || (element_bytes != 2 && element_bytes != 4)) {
+        snprintf(message, message_size,
+                 "cannot build the GEMM reduction kernel for %u-byte elements",
+                 element_bytes);
+        return nil;
+    }
+    NSError *error = nil;
+    MTLCompileOptions *options = [MTLCompileOptions new];
+    options.mathMode = MTLMathModeSafe;
+    options.preprocessorMacros = @{
+        @"GEMM_OUT" : element_bytes == 2 ? @"half" : @"float",
+    };
+    id<MTLLibrary> library =
+        [device newLibraryWithSource:@(gemm_reduce_source)
+                             options:options
+                               error:&error];
+    id<MTLFunction> function =
+        library == nil ? nil : [library newFunctionWithName:@"gemm_reduce"];
+    id<MTLComputePipelineState> pipeline =
+        function == nil ? nil
+                        : [device newComputePipelineStateWithFunction:function
+                                                                error:&error];
+    if (pipeline == nil) {
+        snprintf(message, message_size,
+                 "Metal refused the GEMM reduction kernel: %s",
+                 error != nil ? error.localizedDescription.UTF8String
+                              : "no reason given");
+        return nil;
+    }
+    return pipeline;
+}
+
 // The shape the kernel reads from buffer 3: what a product that runs as one
 // dispatch over all of C takes.
 typedef struct gemm_shape {
@@ -433,13 +604,37 @@ typedef struct gemm_shift_shape {
     uint32_t col_base;
 } gemm_shift_shape;
 
+typedef struct gemm_split_shape {
+    uint32_t m;
+    uint32_t n;
+    uint32_t k;
+    uint32_t tiles_m;
+    uint32_t tiles_n;
+    uint32_t k_q;
+    uint32_t k_r;
+} gemm_split_shape;
+
+typedef struct gemm_shift_split_shape {
+    uint32_t m;
+    uint32_t n;
+    uint32_t k;
+    uint32_t tiles_m;
+    uint32_t tiles_n;
+    uint32_t row_base;
+    uint32_t col_base;
+    uint32_t k_q;
+    uint32_t k_r;
+} gemm_shift_split_shape;
+
 // The kernel's source for tile: gemm_source after the statements that
 // declare, multiply and store one simdgroup's 8 by 8 sums, with one named
-// variable per sum. A float16 product keeps its sums in the threadgroup block
-// of C instead of writing each of them out. The same sums kept in an array ran
-// ten times slower once a simdgroup held 16 of them in float32. They are
-// #define lines rather than preprocessor options, which cannot hold spaces.
-static NSString *tile_source(const bm_gemm_tile *tile, int half)
+// variable per sum. A non-split float16 product keeps its sums in the
+// threadgroup block of C instead of writing each of them out; direct float32
+// and split-K float32-partial variants write each 8 by 8 sum straight out.
+// The same sums kept in an array ran ten times slower once a simdgroup held
+// 16 of them in float32. They are #define lines rather than preprocessor
+// options, which cannot hold spaces.
+static NSString *tile_source(const bm_gemm_tile *tile, int direct)
 {
     uint32_t rows = tile->bm / tile->sg_m / 8;
     uint32_t cols = tile->bn / tile->sg_n / 8;
@@ -454,7 +649,7 @@ static NSString *tile_source(const bm_gemm_tile *tile, int half)
             [declare appendFormat:@"simdgroup_matrix<float, 8, 8> sum%u_%u = "
                                   @"simdgroup_matrix<float, 8, 8>(0.0f); ",
                                   i, j];
-            if (half) {
+            if (!direct) {
                 [store appendFormat:@"keep_sum(sum%u_%u, cblk, cb_row + %u, "
                                     @"cb_col + %u); ",
                                     i, j, 8 * i, 8 * j];
@@ -498,6 +693,9 @@ unsigned bm_gemm_pass_variant(const bm_gemm_plan *plan,
         (pass->rows % tile->bm != 0 || pass->cols % tile->bn != 0)) {
         variant |= BM_GEMM_RAGGED;
     }
+    if (plan->splits > 1) {
+        variant |= BM_GEMM_SPLIT_K;
+    }
     return variant;
 }
 
@@ -513,6 +711,8 @@ id<MTLComputePipelineState> bm_gemm_pipeline(id<MTLDevice> device,
         return nil;
     }
     int half = element_bytes == 2;
+    int split_k = (variant & BM_GEMM_SPLIT_K) != 0;
+    int direct = !half || split_k;
     // A float16 tile whose staged rows are whole groups of 8 halfs stages them
     // 16 bytes at a time: one access a row where 4-element ones take two. Only
     // a product whose rows of A and B start on 16 bytes can take it, which
@@ -525,10 +725,10 @@ id<MTLComputePipelineState> bm_gemm_pipeline(id<MTLDevice> device,
     options.mathMode = MTLMathModeSafe;
     options.preprocessorMacros = @{
         @"GEMM_T" : half ? @"half" : @"float",
-        @"GEMM_OUT" : half ? @"half" : @"float",
+        @"GEMM_OUT" : direct ? @"float" : @"half",
         @"GEMM_P4" : half ? @"packed_half4" : @"packed_float4",
         @"GEMM_VEC" : @(wide ? 8 : 4),
-        @"GEMM_DIRECT" : half ? @0 : @1,
+        @"GEMM_DIRECT" : direct ? @1 : @0,
         @"GEMM_BM" : @(tile->bm),
         @"GEMM_BN" : @(tile->bn),
         @"GEMM_BK" : @(tile->bk),
@@ -539,10 +739,11 @@ id<MTLComputePipelineState> bm_gemm_pipeline(id<MTLDevice> device,
         @"GEMM_STAGES" : @(tile->stages),
         @"GEMM_SHIFT" : @((variant & BM_GEMM_SHIFTED) != 0),
         @"GEMM_RAGGED" : @((variant & BM_GEMM_RAGGED) != 0),
+        @"GEMM_SPLIT_K" : @(split_k),
     };
     NSError *error = nil;
     id<MTLLibrary> library =
-        [device newLibraryWithSource:tile_source(tile, half)
+        [device newLibraryWithSource:tile_source(tile, direct)
                              options:options
                                error:&error];
     id<MTLFunction> function = [library newFunctionWithName:@"gemm"];
@@ -613,4 +814,73 @@ void bm_gemm_encode(id<MTLComputeCommandEncoder> encoder,
         [encoder dispatchThreadgroups:MTLSizeMake(pass->groups, 1, 1)
                 threadsPerThreadgroup:MTLSizeMake(pass->threads, 1, 1)];
     }
+}
+
+void bm_gemm_encode_split(id<MTLComputeCommandEncoder> encoder,
+                          id<MTLComputePipelineState> const *pipelines,
+                          id<MTLComputePipelineState> reduce,
+                          const bm_gemm_plan *plan, id<MTLBuffer> a,
+                          id<MTLBuffer> b, id<MTLBuffer> c,
+                          id<MTLBuffer> scratch)
+{
+    if (plan->splits <= 1) {
+        bm_gemm_encode(encoder, pipelines, plan, a, b, c);
+        return;
+    }
+    for (uint32_t p = 0; p < plan->pass_count; p++) {
+        const bm_gemm_pass *pass = &plan->passes[p];
+        uint32_t total_steps =
+            (uint32_t)(((uint64_t)plan->k + pass->tile.bk - 1) /
+                       pass->tile.bk);
+        uint32_t k_q = total_steps / plan->splits;
+        uint32_t k_r = total_steps % plan->splits;
+        [encoder setComputePipelineState:pipelines[p]];
+        [encoder setBuffer:a offset:0 atIndex:0];
+        [encoder setBuffer:b offset:0 atIndex:1];
+        [encoder setBuffer:scratch offset:0 atIndex:2];
+        if (pass->row0 != 0 || pass->col0 != 0) {
+            gemm_shift_split_shape shape = {
+                .m = plan->m,
+                .n = plan->n,
+                .k = plan->k,
+                .tiles_m = pass->tiles_m,
+                .tiles_n = pass->tiles_n,
+                .row_base = pass->row0,
+                .col_base = pass->col0,
+                .k_q = k_q,
+                .k_r = k_r,
+            };
+            [encoder setBytes:&shape length:sizeof shape atIndex:3];
+        } else {
+            gemm_split_shape shape = {
+                .m = plan->m,
+                .n = plan->n,
+                .k = plan->k,
+                .tiles_m = pass->tiles_m,
+                .tiles_n = pass->tiles_n,
+                .k_q = k_q,
+                .k_r = k_r,
+            };
+            [encoder setBytes:&shape length:sizeof shape atIndex:3];
+        }
+        [encoder dispatchThreadgroups:MTLSizeMake(pass->groups, plan->splits, 1)
+                threadsPerThreadgroup:MTLSizeMake(pass->threads, 1, 1)];
+    }
+    uint32_t count = plan->m * plan->n;
+    uint32_t tg = count <= 1024 ? 32u : (count <= 8192 ? 64u : 128u);
+    NSUInteger max_tg = reduce.maxTotalThreadsPerThreadgroup;
+    if (tg > max_tg) {
+        tg = (uint32_t)max_tg;
+    }
+    uint32_t groups = (uint32_t)(((uint64_t)count + tg - 1) / tg);
+    gemm_reduce_shape rshape = {
+        .count = count,
+        .splits = plan->splits,
+    };
+    [encoder setComputePipelineState:reduce];
+    [encoder setBuffer:scratch offset:0 atIndex:0];
+    [encoder setBuffer:c offset:0 atIndex:1];
+    [encoder setBytes:&rshape length:sizeof rshape atIndex:2];
+    [encoder dispatchThreadgroups:MTLSizeMake(groups, 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
 }

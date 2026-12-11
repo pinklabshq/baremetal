@@ -11,8 +11,8 @@
 #include "gpu_gemm.h"
 
 // Pipelines built so far in this process, by tile and element size, with the
-// direct small-product kernel kept apart because it has no tile.
-#define PIPELINE_CACHE 8
+// direct small-product kernel and reduction kernels kept apart.
+#define PIPELINE_CACHE 32
 
 static id<MTLComputePipelineState> pipelines[PIPELINE_CACHE];
 static bm_gemm_tile pipeline_tiles[PIPELINE_CACHE];
@@ -21,6 +21,8 @@ static unsigned pipeline_variant[PIPELINE_CACHE];
 static size_t pipeline_count;
 static id<MTLComputePipelineState> small_pipeline;
 static int small_pipeline_built;
+static id<MTLComputePipelineState> reduce_pipelines[2];
+static int reduce_built[2];
 
 static id<MTLComputePipelineState> small_pipeline_for(id<MTLDevice> device,
                                                       char *message,
@@ -32,6 +34,22 @@ static id<MTLComputePipelineState> small_pipeline_for(id<MTLDevice> device,
         small_pipeline_built = 1;
     }
     return small_pipeline;
+}
+
+static id<MTLComputePipelineState> reduce_pipeline_for(id<MTLDevice> device,
+                                                       uint32_t element_bytes,
+                                                       char *message,
+                                                       size_t message_size)
+{
+    int slot = element_bytes == 2 ? 0 : 1;
+    if (!reduce_built[slot]) {
+        reduce_pipelines[slot] = bm_gemm_reduce_pipeline(
+            device, element_bytes, message, message_size);
+        if (reduce_pipelines[slot] != nil) {
+            reduce_built[slot] = 1;
+        }
+    }
+    return reduce_pipelines[slot];
 }
 
 static id<MTLComputePipelineState> pipeline_for(id<MTLDevice> device,
@@ -104,18 +122,40 @@ bm_status apple_ours_prepare(id<MTLDevice> device, int half, uint64_t m,
             return BM_ERR_METAL;
         }
     }
+    id<MTLComputePipelineState> reduce = nil;
+    id<MTLBuffer> scratch = nil;
+    size_t scratch_bytes = bm_gemm_scratch_bytes(plan);
+    if (scratch_bytes > 0) {
+        reduce =
+            reduce_pipeline_for(device, element_bytes, message, message_size);
+        if (reduce == nil) {
+            return BM_ERR_METAL;
+        }
+        scratch =
+            [device newBufferWithLength:scratch_bytes
+                                options:MTLResourceStorageModePrivate];
+        if (scratch == nil) {
+            snprintf(message, message_size,
+                     "cannot allocate %zu bytes of split-K scratch",
+                     scratch_bytes);
+            return BM_ERR_MEMORY;
+        }
+    }
     bm_gemm_plan copy = *plan;
     *encode = ^(id<MTLCommandBuffer> buffer) {
       // A concurrent encoder lets the threadgroups of one pass's dispatch run
       // beside those of the next, so a pass of part blocks fills the last wave
       // of the main pass rather than waiting for it. The passes write disjoint
-      // parts of C, so nothing needs an order between them.
+      // parts of C, so nothing needs an order between them. Split-K plans keep
+      // copy.concurrent == 0 so the reduction pass follows the partial sums in
+      // one serial encoder.
       id<MTLComputeCommandEncoder> encoder =
           copy.concurrent
               ? [buffer computeCommandEncoderWithDispatchType:
                             MTLDispatchTypeConcurrent]
               : [buffer computeCommandEncoder];
-      bm_gemm_encode(encoder, built.state, &copy, a, b, c);
+      bm_gemm_encode_split(encoder, built.state, reduce, &copy, a, b, c,
+                           scratch);
       [encoder endEncoding];
     };
     return BM_OK;
@@ -263,11 +303,15 @@ bm_status apple_ours_judge(const bm_gemm_plan *plan,
         status = apple_param(result, "passes", "%u", plan->pass_count);
     }
     if (status == BM_OK) {
+        status = apple_param(result, "splits", "%u", plan->splits);
+    }
+    if (status == BM_OK) {
         status = apple_param(result, "encode", "%s",
                              plan->concurrent ? "concurrent" : "serial");
     }
     if (status == BM_OK) {
-        status = apple_param(result, "threadgroups", "%u", groups);
+        status = apple_param(result, "threadgroups", "%llu",
+                             (unsigned long long)groups * plan->splits);
     }
     return status;
 }

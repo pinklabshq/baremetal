@@ -14,9 +14,12 @@
 // which is the kernel the tiles were measured as. BM_GEMM_RAGGED is the one
 // for a pass whose last blocks run past C, which reads whole every staged
 // vector that lies inside A or B, where the plain one reads a whole block's
-// vectors an element at a time once any of them runs past.
+// vectors an element at a time once any of them runs past. BM_GEMM_SPLIT_K
+// divides k across a 2-D grid of slices and writes float32 partial sums to a
+// scratch buffer for bm_gemm_reduce_pipeline to sum into C.
 #define BM_GEMM_SHIFTED 1u
 #define BM_GEMM_RAGGED 2u
+#define BM_GEMM_SPLIT_K 4u
 
 // The kernel variant pass of plan takes.
 unsigned bm_gemm_pass_variant(const bm_gemm_plan *plan,
@@ -24,9 +27,9 @@ unsigned bm_gemm_pass_variant(const bm_gemm_plan *plan,
 
 // Builds the GEMM kernel for tile on device. element_bytes is 4 for float32
 // inputs and output, or 2 for float16 inputs and output with products summed
-// in float32. variant holds BM_GEMM_SHIFTED and BM_GEMM_RAGGED flags. Returns
-// nil with the reason in message when the tile is refused or Metal cannot
-// build it.
+// in float32. variant holds BM_GEMM_SHIFTED, BM_GEMM_RAGGED and
+// BM_GEMM_SPLIT_K flags. Returns nil with the reason in message when the tile
+// is refused or Metal cannot build it.
 id<MTLComputePipelineState> bm_gemm_pipeline(id<MTLDevice> device,
                                              const bm_gemm_tile *tile,
                                              uint32_t element_bytes,
@@ -41,6 +44,15 @@ id<MTLComputePipelineState> bm_gemm_small_pipeline(id<MTLDevice> device,
                                                    char *message,
                                                    size_t message_size);
 
+// Builds the reduction kernel that sums plan->splits float32 partial slices
+// in deterministic slice order 0..splits-1 and writes float32 (element_bytes 4)
+// or float16 (element_bytes 2) results to C. Returns nil with the reason in
+// message when Metal refuses it.
+id<MTLComputePipelineState> bm_gemm_reduce_pipeline(id<MTLDevice> device,
+                                                    uint32_t element_bytes,
+                                                    char *message,
+                                                    size_t message_size);
+
 // Encodes the dispatches that compute C = A B for plan into encoder, one per
 // pass: pipelines holds plan->pass_count of them, each the one
 // bm_gemm_pipeline builds from that pass's tile, or for a plan whose small flag
@@ -50,5 +62,16 @@ void bm_gemm_encode(id<MTLComputeCommandEncoder> encoder,
                     id<MTLComputePipelineState> const *pipelines,
                     const bm_gemm_plan *plan, id<MTLBuffer> a, id<MTLBuffer> b,
                     id<MTLBuffer> c);
+
+// Encodes plan into a serial encoder, supporting both unsplit plans
+// (plan->splits <= 1, delegating to bm_gemm_encode) and split-K plans
+// (plan->splits > 1, writing float32 partial sums to scratch and reducing them
+// into c with reduce inside the same serial encoder).
+void bm_gemm_encode_split(id<MTLComputeCommandEncoder> encoder,
+                          id<MTLComputePipelineState> const *pipelines,
+                          id<MTLComputePipelineState> reduce,
+                          const bm_gemm_plan *plan, id<MTLBuffer> a,
+                          id<MTLBuffer> b, id<MTLBuffer> c,
+                          id<MTLBuffer> scratch);
 
 #endif

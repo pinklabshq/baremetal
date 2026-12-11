@@ -204,7 +204,8 @@ static void test_plan_limits(void)
 
     // A row range of a product, covered whole in one dispatch.
     CHECK(bm_gemm_plan_cover(300, 4096, 4096, &tile, 4, &plan) == BM_OK);
-    CHECK(plan.pass_count == 1 && plan.small == 0);
+    CHECK(plan.pass_count == 1 && plan.small == 0 && plan.splits == 1);
+    CHECK(bm_gemm_scratch_bytes(&plan) == 0);
     CHECK(plan.passes[0].rows == 300 && plan.passes[0].cols == 4096);
     CHECK(plan.passes[0].tiles_m == 5 && plan.passes[0].groups == 5 * 64);
 }
@@ -425,9 +426,15 @@ static void test_choose(void)
         bm_gemm_tile thin16n = bm_gemm_choose(2200, 16, 1000, bytes);
         CHECK(thin16n.bm == 32 && thin16n.bn == 16 && thin16n.sg_m == 2 &&
               thin16n.sg_n == 1);
+        // With split-K active, a <20-block product past 40 MFLOP keeps 32 by 32
+        // for arithmetic intensity; disabling split-K falls back to 16 by 16.
         bm_gemm_tile corner = bm_gemm_choose(282, 45, 3926, bytes);
-        CHECK(corner.bm == 16 && corner.bn == 16 && corner.sg_m == 2);
+        CHECK(corner.bm == 32 && corner.bn == 32 && corner.sg_m == 2);
         CHECK(corner.sg_n == 2 && corner.stages == 2);
+        CHECK(bm_gemm_splits_set(1) == 1);
+        bm_gemm_tile nosplit = bm_gemm_choose(282, 45, 3926, bytes);
+        CHECK(nosplit.bm == 16 && nosplit.bn == 16 && nosplit.sg_m == 2);
+        CHECK(bm_gemm_splits_set(0) == 0);
         // A product inside BM_GEMM_TINY_FLOPS keeps the block its dispatch and
         // prologue are sized for, whatever the grid.
         CHECK(bm_gemm_choose(142, 35, 2506, bytes).bm == 32);
@@ -701,6 +708,118 @@ static void test_wide_parts(void)
     }
 }
 
+// Split-K override, scratch buffer sizing, serial encoding when splits > 1,
+// and bm_gemm_plan_cover staying unsplit regardless of override.
+static void test_splits(void)
+{
+    const bm_gemm_tile tile = {32, 32, 16, 2, 2, 4, 1, 2};
+    bm_gemm_plan plan;
+    CHECK(bm_gemm_splits_get() == 0);
+    CHECK(bm_gemm_scratch_bytes(NULL) == 0);
+    CHECK(bm_gemm_splits_set(8) == 8);
+    CHECK(bm_gemm_splits_get() == 8);
+    // Counts past BM_GEMM_SPLITS_MAX are refused and leave the override alone.
+    CHECK(bm_gemm_splits_set(BM_GEMM_SPLITS_MAX + 1) == 8);
+    CHECK(bm_gemm_plan_make(23, 32, 3815, &tile, 2, &plan) == BM_OK);
+    CHECK(plan.splits == 8);
+    CHECK(plan.concurrent == 0);
+    CHECK(bm_gemm_scratch_bytes(&plan) == (size_t)8 * 23 * 32 * sizeof(float));
+    // Even with concurrent encoding and part passes forced, splits > 1 stays
+    // serial so the reduction follows all partial-sum dispatches.
+    CHECK(bm_gemm_encode_mode_set(BM_GEMM_ENCODE_CONCURRENT) ==
+          BM_GEMM_ENCODE_CONCURRENT);
+    CHECK(bm_gemm_split_set(BM_GEMM_SPLIT_PARTS) == BM_GEMM_SPLIT_PARTS);
+    CHECK(bm_gemm_plan_make(100, 77, 512, &tile, 4, &plan) == BM_OK);
+    CHECK(plan.splits == 8 && plan.concurrent == 0);
+    check_cover(&plan);
+    // Forcing splits > 1 overrides the direct small-product kernel.
+    CHECK(bm_gemm_plan_make(64, 64, 64, &tile, 4, &plan) == BM_OK);
+    CHECK(plan.small == 0 && plan.splits == 8 && plan.concurrent == 0);
+    // bm_gemm_plan_cover stays unsplit so row-range callers need no scratch.
+    CHECK(bm_gemm_plan_cover(128, 128, 512, &tile, 4, &plan) == BM_OK);
+    CHECK(plan.splits == 1 && bm_gemm_scratch_bytes(&plan) == 0);
+    CHECK(bm_gemm_encode_mode_set(BM_GEMM_ENCODE_AUTO) ==
+          BM_GEMM_ENCODE_AUTO);
+    CHECK(bm_gemm_split_set(BM_GEMM_SPLIT_AUTO) == BM_GEMM_SPLIT_AUTO);
+    CHECK(bm_gemm_splits_set(1) == 1);
+    CHECK(bm_gemm_plan_make(23, 32, 3815, &tile, 2, &plan) == BM_OK);
+    CHECK(plan.splits == 1 && bm_gemm_scratch_bytes(&plan) == 0);
+    CHECK(bm_gemm_splits_set(0) == 0);
+    CHECK(bm_gemm_splits_get() == 0);
+
+    // Automatic split-K policy: idle-core (<20 blocks) shapes split from k=512,
+    // busy-core (20..79 blocks) shapes split from k=2000 while capping scratch
+    // at 2 MiB and keeping DRAM-bound or >=80-block products unsplit.
+    for (uint32_t bytes = 2; bytes <= 4; bytes += 2) {
+        bm_gemm_tile t = bm_gemm_choose(23, 32, 3815, bytes);
+        CHECK(bm_gemm_plan_make(23, 32, 3815, &t, bytes, &plan) == BM_OK);
+        CHECK(plan.splits == 32 && plan.pass_count == 1 &&
+              plan.concurrent == 0);
+        CHECK(bm_gemm_scratch_bytes(&plan) <= BM_GEMM_SPLITK_SCRATCH_MAX);
+
+        t = bm_gemm_choose(142, 35, 2506, bytes);
+        CHECK(bm_gemm_plan_make(142, 35, 2506, &t, bytes, &plan) == BM_OK);
+        CHECK(plan.splits == 16 && plan.pass_count == 1 &&
+              plan.concurrent == 0);
+
+        t = bm_gemm_choose(479, 40, 3988, bytes);
+        CHECK(bm_gemm_plan_make(479, 40, 3988, &t, bytes, &plan) == BM_OK);
+        CHECK(plan.splits == 16 && plan.pass_count == 1);
+
+        t = bm_gemm_choose(1086, 21, 2551, bytes);
+        CHECK(bm_gemm_plan_make(1086, 21, 2551, &t, bytes, &plan) == BM_OK);
+        CHECK(plan.splits == 8 && plan.pass_count == 1);
+
+        // Short-k products stay unsplit even on a single block.
+        t = bm_gemm_choose(23, 32, 256, bytes);
+        CHECK(bm_gemm_plan_make(23, 32, 256, &t, bytes, &plan) == BM_OK);
+        CHECK(plan.splits == 1 && bm_gemm_scratch_bytes(&plan) == 0);
+
+        // 20..79 block products stay unsplit below k=2000 and split at k=2000+.
+        t = bm_gemm_choose(256, 256, 1024, bytes);
+        CHECK(bm_gemm_plan_make(256, 256, 1024, &t, bytes, &plan) == BM_OK);
+        CHECK(plan.splits == 1);
+        t = bm_gemm_choose(256, 256, 4096, bytes);
+        CHECK(bm_gemm_plan_make(256, 256, 4096, &t, bytes, &plan) == BM_OK);
+        CHECK(plan.splits == 4 &&
+              bm_gemm_scratch_bytes(&plan) <= BM_GEMM_SPLITK_SCRATCH_MAX);
+
+        // Narrow-edge shapes that auto-split fold into one Pass-1 dispatch.
+        t = bm_gemm_choose(70, 70, 3988, bytes);
+        CHECK(bm_gemm_plan_make(70, 70, 3988, &t, bytes, &plan) == BM_OK);
+        CHECK(plan.splits > 1 && plan.pass_count == 1 && plan.concurrent == 0);
+
+        // >=80 block products and fixed shapes stay unsplit.
+        t = bm_gemm_choose(8, 4096, 4096, bytes);
+        CHECK(bm_gemm_plan_make(8, 4096, 4096, &t, bytes, &plan) == BM_OK);
+        CHECK(plan.splits == 1);
+        t = bm_gemm_choose(1024, 1024, 1024, bytes);
+        CHECK(bm_gemm_plan_make(1024, 1024, 1024, &t, bytes, &plan) == BM_OK);
+        CHECK(plan.splits == 1);
+    }
+    // Tiny float16 long-k C (<=16x16) takes 16x16x32 instead of 32x32x32.
+    bm_gemm_tile tiny16 = bm_gemm_choose(16, 16, 4096, 2);
+    CHECK(tiny16.bm == 16 && tiny16.bn == 16 && tiny16.bk == 32);
+    // DRAM-bound 64x64 narrow-edge multi-pass stays unsplit.
+    bm_gemm_tile dram64 = bm_gemm_choose(1152, 72, 3900, 4);
+    CHECK(bm_gemm_plan_make(1152, 72, 3900, &dram64, 4, &plan) == BM_OK);
+    CHECK(plan.splits == 1 && plan.pass_count > 1 && plan.concurrent == 1);
+    // Float32 skinny m <= 8 grids from 28 blocks up stay unsplit below k=3000
+    // while <= 24 blocks, k >= 3000, and float16 split.
+    bm_gemm_tile skin = bm_gemm_choose(8, 1024, 2048, 4);
+    CHECK(bm_gemm_plan_make(8, 1024, 2048, &skin, 4, &plan) == BM_OK);
+    CHECK(plan.splits == 1);
+    skin = bm_gemm_choose(8, 1024, 2048, 2);
+    CHECK(bm_gemm_plan_make(8, 1024, 2048, &skin, 2, &plan) == BM_OK);
+    CHECK(plan.splits > 1);
+    skin = bm_gemm_choose(8, 768, 2000, 4);
+    CHECK(bm_gemm_plan_make(8, 768, 2000, &skin, 4, &plan) == BM_OK);
+    CHECK(plan.splits > 1);
+    skin = bm_gemm_choose(8, 1024, 3000, 4);
+    CHECK(bm_gemm_plan_make(8, 1024, 3000, &skin, 4, &plan) == BM_OK);
+    CHECK(plan.splits > 1);
+}
+
 static int run_unit(void)
 {
     test_tile_check();
@@ -714,6 +833,7 @@ static int run_unit(void)
     test_split_mode();
     test_wide_parts();
     test_parts_cover();
+    test_splits();
     if (failures == 0) {
         printf("test_gemm: all checks passed\n");
     }
@@ -825,13 +945,51 @@ static const uint64_t hw_edge_shapes[][3] = {
 
 #define HW_EDGE_COUNT (sizeof hw_edge_shapes / sizeof hw_edge_shapes[0])
 
+// Split-K shapes exercised on hardware: odd dimensions, non-multiple-of-bk k,
+// empty slices (33x65x17 with 4 splits), pad = 8 alignment (k % 8 == 0 and
+// n % 8 == 0 above BM_GEMM_TINY_FLOPS, both multiple and non-multiple of bk),
+// and skinny m <= 8 / n <= 8 tiles.
+static const uint64_t hw_splitk_shapes[][3] = {
+    {23, 32, 3815},  {142, 35, 2506}, {128, 128, 2048}, {256, 48, 2048},
+    {64, 128, 3000}, {33, 65, 17},    {100, 7, 129},    {5, 300, 77},
+};
+
+#define HW_SPLITK_COUNT (sizeof hw_splitk_shapes / sizeof hw_splitk_shapes[0])
+
+// Auto split-K shapes exercised on hardware without --splits override
+// (splits = 32, 16, and 4, including 16x16x32 in float16 and pad = 8).
+static const uint64_t hw_auto_splitk_shapes[][3] = {
+    {23, 32, 3815},
+    {16, 16, 4096},
+    {142, 35, 2506},
+    {256, 256, 2048},
+};
+
+#define HW_AUTO_SPLITK_COUNT                                                   \
+    (sizeof hw_auto_splitk_shapes / sizeof hw_auto_splitk_shapes[0])
+
+// Extreme empty-slice shapes (31 empty slices out of 32 at k = 1).
+static const uint64_t hw_empty_slice_shapes[][3] = {
+    {16, 16, 1},
+    {23, 32, 17},
+};
+
+#define HW_EMPTY_SLICE_COUNT                                                   \
+    (sizeof hw_empty_slice_shapes / sizeof hw_empty_slice_shapes[0])
+
 static int run_hardware(void)
 {
     // The plan's own choices, then the same kernel with the last block row and
-    // column of C in passes of their own, encoded as one concurrent set.
+    // column of C in passes of their own, encoded as one concurrent set, then
+    // auto and forced split-K across folded, empty-slice, and part-pass
+    // dispatches.
     run_shapes("", hw_shapes, HW_SHAPE_COUNT);
+    run_shapes("", hw_auto_splitk_shapes, HW_AUTO_SPLITK_COUNT);
     run_shapes("--split parts --encode concurrent", hw_edge_shapes,
                HW_EDGE_COUNT);
+    run_shapes("--splits 4", hw_splitk_shapes, HW_SPLITK_COUNT);
+    run_shapes("--splits 32", hw_empty_slice_shapes, HW_EMPTY_SLICE_COUNT);
+    run_shapes("--splits 8 --split parts", hw_edge_shapes, HW_EDGE_COUNT);
     return failures == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
 }
 

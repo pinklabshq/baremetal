@@ -162,10 +162,12 @@ static void apple_usage(FILE *out)
             "  --split <mode>    plan gemm.ours with the last blocks past the\n"
             "                    edge of C folded into the main dispatch (fold),\n"
             "                    in passes of their own (parts), or whichever\n"
-            "                    auto costs less\n\n"
+            "                    auto costs less\n"
+            "  --splits <n>      split k across n slices in gemm.ours (0 for\n"
+            "                    auto, 1 to disable, 2..%u to force)\n\n"
             "cases and their default sizes:\n",
             cmd_apple_summary, BM_APPLE_SAXPY_GBS, BM_APPLE_CPU_GBS,
-            BM_APPLE_PEAK_GBS);
+            BM_APPLE_PEAK_GBS, BM_GEMM_SPLITS_MAX);
     for (size_t c = 0; c < CASE_COUNT; c++) {
         fprintf(out, "  %-15s %s\n  %-15s sizes: %s\n", cases[c].name,
                 cases[c].about, "", cases[c].sizes);
@@ -633,6 +635,7 @@ int cmd_apple(int argc, char **argv)
     int have_tile = 0;
     int encode_mode = BM_GEMM_ENCODE_AUTO;
     int split_mode = BM_GEMM_SPLIT_AUTO;
+    uint32_t splits_override = 0;
     apple_session session = {0};
     for (int i = 0; i < argc; i++) {
         const char *arg = argv[i];
@@ -728,6 +731,18 @@ int cmd_apple(int argc, char **argv)
                         value);
                 return 2;
             }
+        } else if (strcmp(arg, "--splits") == 0) {
+            char *end = NULL;
+            errno = 0;
+            unsigned long count = strtoul(value, &end, 10);
+            if (value[0] < '0' || value[0] > '9' || *end != '\0' ||
+                errno != 0 || count > BM_GEMM_SPLITS_MAX) {
+                fprintf(stderr, "bm: apple: --splits wants a count from 0 to "
+                                "%u, not '%s'\n",
+                        BM_GEMM_SPLITS_MAX, value);
+                return 2;
+            }
+            splits_override = (uint32_t)count;
         } else if (strcmp(arg, "--json-out") == 0) {
             json_path = value;
         } else {
@@ -747,6 +762,7 @@ int cmd_apple(int argc, char **argv)
     bm_gemm_tile_override_set(have_tile ? &tile : NULL);
     bm_gemm_encode_mode_set(encode_mode);
     bm_gemm_split_set(split_mode);
+    bm_gemm_splits_set(splits_override);
 
     int exit_code = EXIT_SUCCESS;
     char message[512] = "";

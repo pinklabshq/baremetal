@@ -151,6 +151,13 @@ static bm_gemm_tile coarse_tile(uint64_t m, uint64_t n, uint64_t k,
     // The smaller block reads A and B more often per element of C, which the
     // grid more than makes up for at these sizes.
     if (m <= 512 && n <= 512) {
+        // A tiny float16 C block (at most 16 by 16) with a long k wastes three
+        // quarters of a 32 by 32 tile while bypassing tiny_tile (bk == 32);
+        // taking 16 by 16 by 32 trims 16x16x4096 from 11.8 us to 9.1 us and
+        // 16x16x300 (unsplit) from 12.1 us to 6.8 us.
+        if (element_bytes == 2 && k > 256 && m <= 16 && n <= 16) {
+            return (bm_gemm_tile){16, 16, 32, 2, 2, 4, 1, 2};
+        }
         // A float16 block with a long k takes twice the k step: half the
         // steps through the pipeline for the same loads, 6 percent at 512
         // cubed and 9 at 512x512x2048. With a short k the deeper step loses
@@ -208,11 +215,20 @@ static bm_gemm_tile coarse_tile(uint64_t m, uint64_t n, uint64_t k,
     return (bm_gemm_tile){64, 64, 16, 2, 2, 4, 1, 2};
 }
 
+// The encode mode in force, the edge-split mode in force, and the split-K
+// override in force (0 = auto).
+static int encode_mode = BM_GEMM_ENCODE_AUTO;
+static int split_mode = BM_GEMM_SPLIT_AUTO;
+static uint32_t splits_override;
+
 // The block a product takes when its grid of blocks is short of the machine:
 // the coarse block's threadgroups wait on their loads rather than multiply
 // them, and halving the block gives four times as many of them for twice the
-// reads of A and B. Below BM_GEMM_FEW_GRID blocks even the finer block cannot
-// cover the latency of a step, and the block halves again.
+// reads of A and B. Below BM_GEMM_FEW_GRID blocks past BM_GEMM_TINY_FLOPS,
+// k is always at least 1028 and C fits in 76 KiB, so split-K supplies the
+// missing threadgroups while keeping the 32 by 32 (or 16 by 32 / 32 by 16)
+// block's arithmetic intensity; only when k-splitting is explicitly disabled
+// (splits_override == 1) does the block halve again to 16 by 16.
 static bm_gemm_tile grid_tile(bm_gemm_tile tile, uint64_t m, uint64_t n,
                               uint64_t k, uint32_t element_bytes)
 {
@@ -257,8 +273,9 @@ static bm_gemm_tile grid_tile(bm_gemm_tile tile, uint64_t m, uint64_t n,
     if (element_bytes == 2 && k > 256 && tile.bk == 16) {
         tile.bk = 32;
     }
-    if ((uint64_t)blocks(m, tile.bm) * blocks(n, tile.bn) >=
-        BM_GEMM_FEW_GRID) {
+    if (splits_override != 1 ||
+        (uint64_t)blocks(m, tile.bm) * blocks(n, tile.bn) >=
+            BM_GEMM_FEW_GRID) {
         return tile;
     }
     tile.bm = 16;
@@ -287,10 +304,6 @@ int bm_gemm_tile_override_get(bm_gemm_tile *tile)
     }
     return override_set;
 }
-
-// The encode mode in force, and the split mode in force.
-static int encode_mode = BM_GEMM_ENCODE_AUTO;
-static int split_mode = BM_GEMM_SPLIT_AUTO;
 
 static int mode_ok(int mode, int highest)
 {
@@ -323,12 +336,114 @@ int bm_gemm_split_get(void)
     return split_mode;
 }
 
-// Settles plan->concurrent from the encode mode in force.
+uint32_t bm_gemm_splits_set(uint32_t splits)
+{
+    if (splits <= BM_GEMM_SPLITS_MAX) {
+        splits_override = splits;
+    }
+    return splits_override;
+}
+
+uint32_t bm_gemm_splits_get(void)
+{
+    return splits_override;
+}
+
+size_t bm_gemm_scratch_bytes(const bm_gemm_plan *plan)
+{
+    if (plan == NULL || plan->splits <= 1) {
+        return 0;
+    }
+    return (size_t)plan->splits * (size_t)plan->m * (size_t)plan->n *
+           sizeof(float);
+}
+
+// Settles plan->concurrent from the encode mode in force. Split-K plans always
+// run serially so the reduction pass follows the partial-sum dispatches.
 static void plan_encode(bm_gemm_plan *plan)
 {
     plan->concurrent =
-        encode_mode == BM_GEMM_ENCODE_CONCURRENT ||
-        (encode_mode == BM_GEMM_ENCODE_AUTO && plan->pass_count > 1);
+        plan->splits <= 1 &&
+        (encode_mode == BM_GEMM_ENCODE_CONCURRENT ||
+         (encode_mode == BM_GEMM_ENCODE_AUTO && plan->pass_count > 1));
+}
+
+// Chooses how many k-slices to split k into for a product covered by tile.
+// Below BM_GEMM_SPLITK_CORES blocks, GPU cores sit idle and splitting pays
+// from BM_GEMM_SPLITK_MIN_K_IDLE up; from 20 to 79 blocks all cores are active
+// and splitting fills out the waves when k reaches BM_GEMM_SPLITK_MIN_K_BUSY
+// and neither operand saturates DRAM past BM_GEMM_FEW_BYTES.
+static uint32_t choose_splits(uint64_t m, uint64_t n, uint64_t k,
+                              const bm_gemm_tile *tile, uint32_t element_bytes,
+                              int prefer_parts)
+{
+    if (splits_override >= 1) {
+        return splits_override;
+    }
+    const uint32_t rows = blocks(m, tile->bm);
+    const uint32_t cols = blocks(n, tile->bn);
+    const uint64_t groups = (uint64_t)rows * cols;
+    if (groups >= BM_GEMM_SPLITK_MAX_GROUPS) {
+        return 1;
+    }
+    const uint64_t min_k = groups < BM_GEMM_SPLITK_CORES
+                               ? BM_GEMM_SPLITK_MIN_K_IDLE
+                               : BM_GEMM_SPLITK_MIN_K_BUSY;
+    if (k < min_k) {
+        return 1;
+    }
+    if (groups >= BM_GEMM_SPLITK_CORES) {
+        const int big_operand =
+            m * k * element_bytes > BM_GEMM_FEW_BYTES ||
+            k * n * element_bytes > BM_GEMM_FEW_BYTES;
+        if (prefer_parts && tile->bm >= 64 && tile->bn >= 64) {
+            return 1;
+        }
+        if (big_operand &&
+            (groups >= BM_GEMM_FEW_BLOCKS || (rows > 1 && cols > 1))) {
+            return 1;
+        }
+        if (groups >= BM_GEMM_FEW_BLOCKS &&
+            (tile->bm <= 8 || tile->bn <= 8) && k < 3000) {
+            return 1;
+        }
+        // In float32, skinny m <= 8 grids from 28 blocks up stream > 6.7 MiB
+        // of B at k = 2000..2500 and already saturate memory bandwidth, so
+        // splitting loses 6.4 to 16.4 percent there (8x1024x2000 1.111,
+        // 8x1248x2048 1.164) while <= 24 blocks and k >= 3000 win 10 to 16
+        // percent.
+        if (element_bytes == 4 && tile->bm <= 8 && groups >= 28 && k < 3000) {
+            return 1;
+        }
+    }
+    const uint64_t c_bytes = m * n * sizeof(float);
+    uint64_t min_slice = 3ull * tile->bk;
+    if (min_slice < BM_GEMM_SPLITK_MIN_SLICE_K) {
+        min_slice = BM_GEMM_SPLITK_MIN_SLICE_K;
+    }
+    uint32_t best = 1;
+    for (uint32_t sp = 2; sp <= BM_GEMM_SPLITK_MAX_AUTO; sp *= 2) {
+        if (groups * (sp / 2) >= BM_GEMM_SPLITK_TARGET_GROUPS) {
+            break;
+        }
+        if (k / sp < min_slice) {
+            break;
+        }
+        if ((uint64_t)sp * c_bytes > BM_GEMM_SPLITK_SCRATCH_MAX) {
+            break;
+        }
+        best = sp;
+    }
+    return best;
+}
+
+// Settles plan->splits and plan->concurrent once the plan's passes are built.
+static void plan_finish(bm_gemm_plan *plan, uint32_t splits)
+{
+    if (!plan->small) {
+        plan->splits = splits;
+    }
+    plan_encode(plan);
 }
 
 // The block a product takes, before its staged rows are padded for the kernel.
@@ -421,6 +536,7 @@ static bm_status plan_begin(uint64_t m, uint64_t n, uint64_t k,
         .edge_n = n % tile->bn != 0,
         .edge_k = k % tile->bk != 0,
         .small = bm_gemm_small_applies(m, n, k, element_bytes),
+        .splits = 1,
     };
     return BM_OK;
 }
@@ -516,6 +632,9 @@ bm_status bm_gemm_plan_make(uint64_t m, uint64_t n, uint64_t k,
     if (status != BM_OK) {
         return status;
     }
+    if (splits_override > 1) {
+        plan->small = 0;
+    }
     if (plan->small) {
         uint32_t blocks_of_c = (uint32_t)((m / 8) * (n / 8));
         plan->pass_count = 1;
@@ -547,12 +666,14 @@ bm_status bm_gemm_plan_make(uint64_t m, uint64_t n, uint64_t k,
     const int parts = split_mode == BM_GEMM_SPLIT_PARTS;
     if (edge_m == 0 && edge_n == 0) {
         status = fold_pass(plan, tile);
-        plan_encode(plan);
+        plan_finish(plan,
+                    choose_splits(m, n, k, tile, element_bytes, 0));
         return status;
     }
     if (split_mode == BM_GEMM_SPLIT_FOLD) {
         status = fold_pass(plan, tile);
-        plan_encode(plan);
+        plan_finish(plan,
+                    choose_splits(m, n, k, tile, element_bytes, 0));
         return status;
     }
     // A product whose part blocks both keep the tile's width pays the restream
@@ -595,7 +716,8 @@ bm_status bm_gemm_plan_make(uint64_t m, uint64_t n, uint64_t k,
     if (split_mode == BM_GEMM_SPLIT_AUTO && !narrow_m && !narrow_n &&
         !wide_parts) {
         status = fold_pass(plan, tile);
-        plan_encode(plan);
+        plan_finish(plan,
+                    choose_splits(m, n, k, tile, element_bytes, 0));
         return status;
     }
     // Covering C in one dispatch leaves the blocks on the last block row and
@@ -626,9 +748,15 @@ bm_status bm_gemm_plan_make(uint64_t m, uint64_t n, uint64_t k,
     const double part_ns =
         restream_bytes / stream_bytes * 1e9 +
         (2 * m * n * k <= BM_GEMM_TINY_FLOPS ? dispatch_ns : 0.0);
-    if (!parts && !wide_parts && waste_ns <= part_ns) {
+    const int prefer_parts = parts || wide_parts || waste_ns > part_ns;
+    const uint32_t splits =
+        choose_splits(m, n, k, tile, element_bytes, prefer_parts);
+    // Split-K plans run serially so the reduction dispatch follows the partial
+    // sums; serial part passes lose 26 to 59 percent to one folded Pass-1
+    // dispatch, so auto folds whenever k is split.
+    if (!parts && (splits > 1 || !prefer_parts)) {
         status = fold_pass(plan, tile);
-        plan_encode(plan);
+        plan_finish(plan, splits);
         return status;
     }
     const bm_gemm_tile part_m =
@@ -648,7 +776,7 @@ bm_status bm_gemm_plan_make(uint64_t m, uint64_t n, uint64_t k,
     if (count == 0) {
         return BM_ERR_ARG;
     }
-    plan_encode(plan);
+    plan_finish(plan, splits);
     return passes_fit(plan) ? BM_OK : BM_ERR_ARG;
 }
 

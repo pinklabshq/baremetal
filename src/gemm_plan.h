@@ -85,11 +85,31 @@ extern "C" {
 #define BM_GEMM_FEW_BYTES 16777216ull
 
 // The fewest blocks of C the 32 by 32 block may itself give before the block
-// halves again to 16 by 16: a grid of a handful of blocks cannot cover the
-// latency of a step even at the finer block. 282x45x3926 reads 100.6 us in
-// float16 on 32 by 32 against 54.3 on 16 by 16, and 227x46x3540 83.0 against
-// 47.1.
+// halves again to 16 by 16 when k-splitting is disabled: a grid of a handful
+// of blocks cannot cover the latency of a step without splitting k. With
+// split-K active, keeping 32 by 32 (or 16 by 32 / 32 by 16 for a side of at
+// most 16) preserves twice the arithmetic per staged load and runs 13 to 61
+// percent faster in float32 (128x128x4096 37.2 vs 56.0 us, 282x45x3926 44.2
+// vs 53.2 us).
 #define BM_GEMM_FEW_GRID 20u
+
+// Split-K planner thresholds for this 20-core GPU (~6.7 MiB shared L2).
+// Below BM_GEMM_SPLITK_CORES (20) threadgroups, GPU cores sit idle, so
+// splitting k pays from BM_GEMM_SPLITK_MIN_K_IDLE (512) up. From 20 to
+// BM_GEMM_SPLITK_MAX_GROUPS - 1 (79, under four threadgroups per core), every
+// core is active and splitting k fills out the waves for latency hiding, which
+// pays past BM_GEMM_SPLITK_MIN_K_BUSY (2000). Slices keep at least
+// BM_GEMM_SPLITK_MIN_SLICE_K (96) and at least three bk steps each, total
+// threadgroups target BM_GEMM_SPLITK_TARGET_GROUPS (256), and float32 partial
+// scratch stays within BM_GEMM_SPLITK_SCRATCH_MAX (2 MiB) inside L2.
+#define BM_GEMM_SPLITK_CORES 20u
+#define BM_GEMM_SPLITK_MAX_GROUPS 80u
+#define BM_GEMM_SPLITK_TARGET_GROUPS 256u
+#define BM_GEMM_SPLITK_MIN_K_IDLE 512u
+#define BM_GEMM_SPLITK_MIN_K_BUSY 2000u
+#define BM_GEMM_SPLITK_MIN_SLICE_K 96u
+#define BM_GEMM_SPLITK_SCRATCH_MAX (2ull * 1024ull * 1024ull)
+#define BM_GEMM_SPLITK_MAX_AUTO 32u
 
 // The most blocks of 64 a product's side may give and still take the 32 by 32
 // block where the last one is whole or half used: 13 a side in float16, 169
@@ -205,6 +225,16 @@ int bm_gemm_encode_mode_get(void);
 int bm_gemm_split_set(int mode);
 int bm_gemm_split_get(void);
 
+// The most k-slices one plan may divide k into.
+#define BM_GEMM_SPLITS_MAX 128u
+
+// Overrides how many k-slices subsequent plans divide k into: 0 hands the
+// choice back to the planner, 1 disables k-splitting, and 2..BM_GEMM_SPLITS_MAX
+// forces that slice count. Counts past BM_GEMM_SPLITS_MAX are refused.
+// Returns the override now in force.
+uint32_t bm_gemm_splits_set(uint32_t splits);
+uint32_t bm_gemm_splits_get(void);
+
 // Whether a product runs on the direct kernel instead of a staged tile: every
 // side at most BM_GEMM_SMALL_SIDE and a whole number of 8 by 8 matrices, in
 // float32. Such a product is a few blocks of C, too few to fill the staged
@@ -248,9 +278,19 @@ typedef struct bm_gemm_plan {
     int small;
     // Nonzero when the passes go into one concurrent set, as the encode mode
     // in force decides (bm_gemm_encode_mode_set). The passes write disjoint
-    // parts of C, so none of them reads what another writes.
+    // parts of C, so none of them reads what another writes. Always 0 when
+    // splits > 1, because the reduction dispatch must follow the partial sums.
     int concurrent;
+    // Number of k-slices the plan divides k into (1 for no k-split; > 1 when
+    // each pass writes float32 partial sums to a scratch buffer and a second
+    // dispatch sums the slices into C).
+    uint32_t splits;
 } bm_gemm_plan;
+
+// Bytes of float32 scratch memory plan needs for its split-K partial sums:
+// 0 when plan is null or plan->splits <= 1, and
+// splits * m * n * sizeof(float) otherwise.
+size_t bm_gemm_scratch_bytes(const bm_gemm_plan *plan);
 
 // Plans C (m by n) = A (m by k) B (k by n) with tile. The kernel indexes
 // with 32-bit integers, so every matrix must hold fewer than 2^32 elements.
