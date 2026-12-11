@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include <math.h>
+#include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -28,19 +29,31 @@ static int failures;
 
 static uint32_t rng = 12345;
 
+static uint32_t next_random_state(uint32_t *state)
+{
+    uint32_t x = *state;
+    x ^= x << 13;
+    x ^= x >> 17;
+    x ^= x << 5;
+    *state = x;
+    return x;
+}
+
 static uint32_t next_random(void)
 {
-    rng ^= rng << 13;
-    rng ^= rng >> 17;
-    rng ^= rng << 5;
-    return rng;
+    return next_random_state(&rng);
 }
 
 // Values in [-1, 1) using all 24 bits of the significand, so a product is not
 // exact in float32 and an unfused multiply-add gives a different answer.
+static float full_mantissa_state(uint32_t *state)
+{
+    return (float)(next_random_state(state) >> 8) * (1.0f / 8388608.0f) - 1.0f;
+}
+
 static float full_mantissa(void)
 {
-    return (float)(next_random() >> 8) * (1.0f / 8388608.0f) - 1.0f;
+    return full_mantissa_state(&rng);
 }
 
 // A buffer of n floats starting offset floats into an allocation, with
@@ -225,25 +238,30 @@ static int check_gemm(size_t m, size_t n, size_t k, uint32_t threads)
 // the first block, across the middle part cut and at the last block, crossed
 // with sampled columns at the start, middle and end of C, stand for the whole
 // so an uncomputed block stays NAN and a misaligned strip or cut fails.
-static int check_gemm_sampled(size_t m, size_t n, size_t k, uint32_t threads)
+static int check_gemm_sampled_seeded(size_t m, size_t n, size_t k,
+                                     uint32_t threads, uint32_t seed)
 {
     guarded a = guarded_alloc(m * k, 1);
     guarded b = guarded_alloc(k * n, 2);
     guarded c = guarded_alloc(m * n, 3);
     for (size_t i = 0; i < m * k; i++) {
-        a.p[i] = full_mantissa();
+        a.p[i] = full_mantissa_state(&seed);
     }
     for (size_t i = 0; i < k * n; i++) {
-        b.p[i] = full_mantissa();
+        b.p[i] = full_mantissa_state(&seed);
     }
     for (size_t i = 0; i < m * n; i++) {
         c.p[i] = NAN;
     }
     int failed = bm_sme_sgemm(m, n, k, a.p, b.p, c.p, threads) != BM_OK;
-    const size_t rows[] = {0,     1,          16,    31,    32,     m / 2 - 1,
-                           m / 2, m - 33,     m - 32, m - 17, m - 2,  m - 1};
-    const size_t cols[] = {0,     1,          16,    31,    32,     n / 2 - 1,
-                           n / 2, n - 33,     n - 32, n - 17, n - 2,  n - 1};
+    const size_t rows[] = {0,      1,      16,     31,     32,
+                           m / 2 - 1, m / 2, m - 33, m - 32, m - 17,
+                           m - 2,  m - 1};
+    const size_t cols[] = {0,      1,      16,     31,     32,
+                           127 < n ? 127 : n - 1,
+                           128 < n ? 128 : n - 1,
+                           n / 2 - 1, n / 2, n - 33, n - 32, n - 17,
+                           n - 2,  n - 1};
     for (size_t r = 0; r < sizeof rows / sizeof rows[0] && !failed; r++) {
         const size_t i = rows[r];
         for (size_t s = 0; s < sizeof cols / sizeof cols[0]; s++) {
@@ -273,6 +291,11 @@ static int check_gemm_sampled(size_t m, size_t n, size_t k, uint32_t threads)
     return failed;
 }
 
+static int check_gemm_sampled(size_t m, size_t n, size_t k, uint32_t threads)
+{
+    return check_gemm_sampled_seeded(m, n, k, threads, next_random());
+}
+
 static void test_gemm(void)
 {
     static const size_t dims[] = {1, 2, 7, 8, 15, 16, 17, 31, 32, 33, 63, 64, 65};
@@ -297,6 +320,10 @@ static void test_gemm(void)
         {1, 97, 1025, 2},  {100, 100, 1, 0},   {64, 2000, 3, 0},
         {2048, 24, 5120, 0},
         {300, 200, 9, 4},  {77, 130, 16, 3},
+        // Partial bottom row blocks (16, 17, 31) across multiple k passes
+        // (k > KC_DEEP=4096) with non-multiple-of-32 k to exercise accumulate
+        // C load/store and pack_a_32 + tail composition.
+        {48, 65, 4101, 1}, {49, 65, 4101, 1}, {63, 65, 4101, 2},
     };
     failed = 0;
     for (size_t s = 0; s < sizeof shapes / sizeof shapes[0]; s++) {
@@ -357,8 +384,24 @@ static void test_gemm(void)
     // every entry of C a reference, so a few rows and columns are checked.
     failed = 0;
     failed += check_gemm_sampled(1024, 1024, 8256, 2);
+    failed += check_gemm_sampled(1024, 1024, 8256, BM_SME_MAX_THREADS - 1);
     failed += check_gemm_sampled(1024, 1024, 8256, BM_SME_MAX_THREADS);
+    // Single-pass two-engine dynamic row claiming with startup helpers: even
+    // and odd dimensions with and without the 128-column initial ramp-up strip,
+    // plus upper thread-count bounds (BM_SME_MAX_THREADS - 1 uses the multi-
+    // part ring buffer; BM_SME_MAX_THREADS leaves no thread for a packer).
     failed += check_gemm_sampled(1500, 1500, 1500, 2);
+    failed += check_gemm_sampled(1501, 1503, 1501, 2);
+    failed += check_gemm_sampled(1536, 1536, 1536, 2);
+    failed += check_gemm_sampled(2000, 1024, 1500, 2);
+    failed += check_gemm_sampled(1500, 1500, 1500, BM_SME_MAX_THREADS - 1);
+    failed += check_gemm_sampled(1500, 1500, 1500, BM_SME_MAX_THREADS);
+    // Multi-pass and multi-part ring-buffer pack-ahead with one odd row block
+    // (31 blocks = 15*2 + 1 and 10*3 + 1), alternating the remainder block
+    // across strips.
+    failed += check_gemm_sampled(991, 1025, 4100, 2);
+    failed += check_gemm_sampled(991, 1025, 4100, 3);
+    failed += check_gemm_sampled(991, 1025, 2050, 3);
     CHECK(failed == 0);
 
     float c[6] = {1, 2, 3, 4, 5, 6};
@@ -521,8 +564,9 @@ static void test_gemm_pool_busy(void)
     nested_gemm runs = {.m = 1000, .n = 1000, .k = 1000, .threads = 2};
     bm_sme_pool_run(nested_gemm_part, &runs, 2);
     CHECK(runs.failed == 0);
-    // The same at a size whose pack of B has a thread of its own, which the
-    // serial run must leave packing each panel itself.
+    // The same at sizes whose pack of B has a thread of its own (single-pass
+    // ramp-up with startup helpers, multi-pass odd-block ring buffer, and
+    // BM_SME_MAX_THREADS - 1), which the serial run must fall back cleanly on.
     nested_gemm ahead = {.m = 1500,
                          .n = 1500,
                          .k = 1500,
@@ -530,6 +574,54 @@ static void test_gemm_pool_busy(void)
                          .long_k = 1};
     bm_sme_pool_run(nested_gemm_part, &ahead, 2);
     CHECK(ahead.failed == 0);
+    nested_gemm multipass = {.m = 991,
+                             .n = 1025,
+                             .k = 4100,
+                             .threads = 2,
+                             .long_k = 1};
+    bm_sme_pool_run(nested_gemm_part, &multipass, 2);
+    CHECK(multipass.failed == 0);
+    nested_gemm maxm1 = {.m = 1500,
+                         .n = 1500,
+                         .k = 1500,
+                         .threads = BM_SME_MAX_THREADS - 1,
+                         .long_k = 1};
+    bm_sme_pool_run(nested_gemm_part, &maxm1, 2);
+    CHECK(maxm1.failed == 0);
+}
+
+typedef struct concurrent_gemm {
+    size_t m, n, k;
+    uint32_t threads;
+    uint32_t seed;
+    int failed;
+} concurrent_gemm;
+
+static void *concurrent_gemm_main(void *arg)
+{
+    concurrent_gemm *job = arg;
+    job->failed =
+        check_gemm_sampled_seeded(job->m, job->n, job->k, job->threads,
+                                  job->seed);
+    return NULL;
+}
+
+static void test_gemm_concurrent(void)
+{
+    concurrent_gemm jobs[3] = {
+        {.m = 1500, .n = 1500, .k = 1500, .threads = 2, .seed = 101},
+        {.m = 1501, .n = 1503, .k = 1501, .threads = 2, .seed = 202},
+        {.m = 991, .n = 1025, .k = 4100, .threads = 2, .seed = 303},
+    };
+    pthread_t threads[3];
+    for (size_t i = 0; i < 3; i++) {
+        CHECK(pthread_create(&threads[i], NULL, concurrent_gemm_main,
+                             &jobs[i]) == 0);
+    }
+    for (size_t i = 0; i < 3; i++) {
+        CHECK(pthread_join(threads[i], NULL) == 0);
+        CHECK(jobs[i].failed == 0);
+    }
 }
 
 int main(void)
@@ -550,6 +642,7 @@ int main(void)
     test_pool_join();
     test_pool_barrier();
     test_gemm_pool_busy();
+    test_gemm_concurrent();
     if (failures != 0) {
         fprintf(stderr, "%d checks failed\n", failures);
         return 1;
