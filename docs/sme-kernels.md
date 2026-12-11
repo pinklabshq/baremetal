@@ -1346,3 +1346,76 @@ hand each part a list of rectangles rather than one range, which the walk here
 does not do. The pack ahead itself is still a copy at 37 to 50 GB/s a part; a
 faster copy would now shorten only the packer's own work, which is not what a
 call waits on.
+
+## The pack ahead past 32 MiB of B
+
+The pack ahead stopped at a B of 32 MiB, where a part's panel of B is cut from
+the budget under that size. What decides it is not the size of B but how many
+blocks of rows a part walks. Past 32 MiB the pass follows k up to `KC_DEEP`
+(3072 k steps in one pass at 3072^3, 2752 in three passes at 1024x1024x8256),
+and halving the strips for the packer brings one panel to about 3 to 4 MiB: the
+two a packer keeps fit a cluster's L2. The copy is also the largest share of a
+call where B is large, 11.4% of 3072^3 against 5.5% of 1100x900x700, so there
+is more of it to hide there than anywhere it ran.
+
+The bound on the blocks a part walks is what keeps the pack ahead to the shapes
+it pays on, and it now stands on its own: 48 blocks. 4096^3, whose parts walk
+64, read 1% slower with the pack ahead over three runs (42.19 against 41.46 ms
+at the median, and 0.9% the other way in the first of them), so it keeps the
+two parts sharing one panel between them. 16384x2048x2048 and 32768x1024x1024,
+256 and 512 blocks a part, never reached the gate.
+
+Against main's Release binary, alternating per shape (`main, ours, ours, main`,
+2 to 3 pairs, median in microseconds per call; the last column is Accelerate's
+call over ours in the same session, above 1 meaning ours is faster):
+
+| shape | main | with the pack ahead | main over ours | against Accelerate |
+|---|---|---|---|---|
+| 3072^3 | 20,536 | 18,241 | 1.126 | 1.058 |
+| 1024x1024x8256 | 7,210 | 6,327 | 1.140 | 1.023 |
+| 2048x2048x8256 | 23,555 | 22,031 | 1.069 | 1.022 |
+| 3072x3072x4096 | 26,776 | 24,747 | 1.082 | 0.975 |
+| 2560x2560x4096 | 18,875 | 17,433 | 1.083 | 0.960 |
+| 3072x3072x2750 | 17,564 | 16,113 | 1.090 | 1.069 |
+| 3000^3 | 17,217 | 16,626 | 1.036 | 0.997 |
+| 3000x2800x3000 | 15,022 | 15,017 | 1.000 | 1.002 |
+| 3000x2600x3000 | 14,008 | 14,061 | 0.996 | 1.003 |
+| 2800x2800x3100 | 14,649 | 14,588 | 1.004 | 0.993 |
+
+Twelve shapes drawn at random (seed 5050) across the reached band
+(`1024 <= n <= m <= 3072`, B past 32 MiB) all ran faster than main, from 1.5%
+(`2757x2541x8577`, 38.24 against 38.83 ms, 1.013 of Accelerate) to 13.2%
+(`1176x1120x8759`, 7.26 against 8.36 ms, 1.087 of Accelerate), with the rest
+between 2.4% and 6.9% (`2918x1438x6995`, `2496x1761x8127`, `2371x1627x5780`,
+`2340x2095x4128`, `1799x1364x7016`, `3051x2307x4628`, `2459x1244x7986`,
+`2537x2399x5231`, `2504x1903x7235`, `1782x1570x6919`). Shapes outside the gate
+keep their path (`256^3` to `2048^3`, `4096^3`, `32768x1024x1024`,
+`16384x2048x2048`, skinny and short-k products). The pack ahead now puts
+`3072^3` above Accelerate (1.058 where it sat at 0.95).
+
+## The cut that will not divide evenly
+
+The wait at each panel for the part with more rows is the last thing the barrier
+column shows. At 1500^3 the cut hands the parts 23 blocks of 32 rows and 24, and
+the first part spends 76 us of a 2,058 us call waiting. A block of rows costs the
+engine the same outer products whatever width of a strip it covers, so the block
+two parts meet on can be split between them by columns: each part then walks half
+of that block and as many whole blocks as the other, so both issue the same
+number of outer products.
+
+That evens the multiply and does not shorten the call. On a build that reads the
+phases, 1500^3 moved from 1.647 and 1.726 ms of multiply in the two parts to 1.706
+and 1.686: the imbalance is gone, but the shared block is packed for A twice, both
+parts load and store a partial block of C, and the total the engines issued rose
+0.6%. Six paired holds of the whole call at 1500^3 read 1.018, 0.982, 0.984,
+0.987, 0.999 and 0.991 of main, a median of 0.989. The wait was cheaper than the
+even cut. It is not in the tree.
+
+What is left on the shapes under 3072^3 is therefore not the cut but the
+overhead around the multiply. At 1500^3 the part with 24 blocks spends 1,726 us
+of its 2,005 us call in the multiply, at 1.98 TFLOPS on its engine, and
+Accelerate's whole call in the same hold is 1,773: some 50 us of overhead against
+this kernel's 280, of which 64 are the pack of A, 70 the load and the store of C,
+and the rest the waits at the panels. Hiding the pack of B took the last 4% off
+those shapes; the next 7% is in what the engines are not doing while the rows of
+A are packed and the blocks of C are moved.
