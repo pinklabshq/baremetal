@@ -77,6 +77,22 @@ static const char gemm_source[] =
     "static inline TV load_vec(device const T *p, uint row, uint rows, uint col,\n"
     "                          uint cols, uint ld)\n"
     "{\n"
+    "#if GEMM_EDGE_VEC && GEMM_STAGES == 2 && (GEMM_BM >= 32 || GEMM_BN >= 32)\n"
+    "    if (row >= rows || col >= cols) {\n"
+    "        return TV(0);\n"
+    "    }\n"
+    "    device const T *r = p + row * ld + col;\n"
+    "    if (col + GEMM_VEC <= cols) {\n"
+    "        return LOAD_FAST(r);\n"
+    "    }\n"
+    "    TV v = TV(0);\n"
+    "    for (uint e = 0; e < GEMM_VEC; e++) {\n"
+    "        if (col + e < cols) {\n"
+    "            v[e] = r[e];\n"
+    "        }\n"
+    "    }\n"
+    "    return v;\n"
+    "#else\n"
     "    TV v = TV(0);\n"
     "    if (row < rows) {\n"
     "        device const T *r = p + row * ld;\n"
@@ -87,6 +103,7 @@ static const char gemm_source[] =
     "        }\n"
     "    }\n"
     "    return v;\n"
+    "#endif\n"
     "}\n"
     "\n"
     "static inline void store_blocks(threadgroup T *stage, ushort tid,\n"
@@ -160,6 +177,22 @@ static const char gemm_source[] =
     "        }\n"
     "        return;\n"
     "    }\n"
+    "#if GEMM_EDGE_VEC\n"
+    "    if (c0 + GEMM_BN <= s.n) {\n"
+    "        uint per_row4 = GEMM_BN / 4;\n"
+    "        for (uint idx = tid; idx < C_BAND * per_row4; idx += THREADS) {\n"
+    "            uint lr = idx / per_row4;\n"
+    "            if (r0 + lr < s.m) {\n"
+    "                uint lc = (idx - lr * per_row4) * 4;\n"
+    "                threadgroup const float *e = cblk + lr * C_STRIDE + lc;\n"
+    "                *(device GEMM_P4 *)(c + (r0 + lr) * s.n + c0 + lc) =\n"
+    "                    GEMM_P4(GEMM_OUT(e[0]), GEMM_OUT(e[1]),\n"
+    "                            GEMM_OUT(e[2]), GEMM_OUT(e[3]));\n"
+    "            }\n"
+    "        }\n"
+    "        return;\n"
+    "    }\n"
+    "#endif\n"
     "    for (uint idx = tid; idx < C_BAND * GEMM_BN; idx += THREADS) {\n"
     "        uint lr = idx / GEMM_BN;\n"
     "        uint lc = idx - lr * GEMM_BN;\n"
@@ -307,9 +340,17 @@ static const char gemm_source[] =
     "            threadgroup const T *staged = stage + current * STAGE_ELEMS;\n"
     "            threadgroup const T *as = staged + sg_row * WM * LDA;\n"
     "            threadgroup const T *bs = staged + GEMM_BM * LDA + sg_col * WN;\n"
+    "#if GEMM_EDGE_K\n"
+    "            for (uint kk = 0; kk < GEMM_BK; kk += 8) {\n"
+    "                if (kk == 0 || k0 + kk < k_end) {\n"
+    "                    GEMM_MULTIPLY_SUMS\n"
+    "                }\n"
+    "            }\n"
+    "#else\n"
     "            for (uint kk = 0; kk < GEMM_BK; kk += 8) {\n"
     "                GEMM_MULTIPLY_SUMS\n"
     "            }\n"
+    "#endif\n"
     "            if (more) {\n"
     "#if GEMM_STAGES == 2\n"
     "                current ^= 1;\n"
@@ -372,9 +413,17 @@ static const char gemm_source[] =
     "        threadgroup const T *staged = stage + current * STAGE_ELEMS;\n"
     "        threadgroup const T *as = staged + sg_row * WM * LDA;\n"
     "        threadgroup const T *bs = staged + GEMM_BM * LDA + sg_col * WN;\n"
+    "#if GEMM_EDGE_K\n"
+    "        for (uint kk = 0; kk < GEMM_BK; kk += 8) {\n"
+    "            if (kk == 0 || k0 + kk < s.k) {\n"
+    "                GEMM_MULTIPLY_SUMS\n"
+    "            }\n"
+    "        }\n"
+    "#else\n"
     "        for (uint kk = 0; kk < GEMM_BK; kk += 8) {\n"
     "            GEMM_MULTIPLY_SUMS\n"
     "        }\n"
+    "#endif\n"
     "        if (more) {\n"
     "#if GEMM_STAGES == 2\n"
     "            current ^= 1;\n"
@@ -696,6 +745,15 @@ unsigned bm_gemm_pass_variant(const bm_gemm_plan *plan,
     if (plan->splits > 1) {
         variant |= BM_GEMM_SPLIT_K;
     }
+    const uint32_t k_rem = plan->k % tile->bk;
+    if (tile->bm >= 32 && tile->bn >= 32 && tile->bk > 8 && plan->k <= 128 &&
+        k_rem != 0 && k_rem <= tile->bk - 8) {
+        variant |= BM_GEMM_EDGE_K;
+    }
+    if (pass->rows % tile->bm != 0 || pass->cols % tile->bn != 0 ||
+        k_rem != 0 || plan->n % 8 != 0) {
+        variant |= BM_GEMM_EDGE_VEC;
+    }
     return variant;
 }
 
@@ -740,6 +798,8 @@ id<MTLComputePipelineState> bm_gemm_pipeline(id<MTLDevice> device,
         @"GEMM_SHIFT" : @((variant & BM_GEMM_SHIFTED) != 0),
         @"GEMM_RAGGED" : @((variant & BM_GEMM_RAGGED) != 0),
         @"GEMM_SPLIT_K" : @(split_k),
+        @"GEMM_EDGE_K" : @((variant & BM_GEMM_EDGE_K) != 0),
+        @"GEMM_EDGE_VEC" : @((variant & BM_GEMM_EDGE_VEC) != 0),
     };
     NSError *error = nil;
     id<MTLLibrary> library =
