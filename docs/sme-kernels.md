@@ -1419,3 +1419,101 @@ this kernel's 280, of which 64 are the pack of A, 70 the load and the store of C
 and the rest the waits at the panels. Hiding the pack of B took the last 4% off
 those shapes; the next 7% is in what the engines are not doing while the rows of
 A are packed and the blocks of C are moved.
+
+## Cutting the overhead around the multiply
+
+Timing the outer `malloc`/`free` around the pool alongside per-part phases shows
+where the remaining 280 us at 1500^3 and ~460 us at 2000^3 actually sit:
+
+- **Scratch allocation is not the hot-path cost.** `malloc` returns in 0.14 to
+  0.65 us and `free` in 0.45 to 2.4 us even at 25 to 54 MiB because macOS
+  `libmalloc` recaches the buffer between calls. A 16 KiB-aligned reusable
+  scratch cache gave no hot-call gain and cost 10 to 50 us at 1500^3 from fixed
+  page-offset aliasing; it is not kept. Dropping unused per-part buffers for
+  packer parts still cuts peak scratch allocation by about 30% (22.1 to
+  16.5 MiB at 1500^3, 35.6 to 26.1 MiB at 2000^3, 77.5 to 54.3 MiB at 3072^3).
+- **The single packer does not stall the engines after panel 0**, but it runs on
+  one of the two performance clusters and slows that cluster's engine by 2 to 5%
+  per call; static row cuts expose both odd row-block counts and that cluster
+  asymmetry at every strip barrier.
+- **Half-line packing of A and predicated C loops.** `pack_a` walked rows 0..15
+  across the entire pass depth writing 64 bytes every 128 bytes across 256 to
+  512 KiB, then walked rows 16..31 a second time, thrashing L1D. `square_block`
+  loaded and stored all 32 rows inside a 16-iteration loop with per-row
+  predicate selection and address masking.
+
+Four changes remove those costs:
+
+1. **Four-tile full-line transpose (`pack_a_32`) and split C loops.** Full
+   32-row blocks transpose 32 k-steps across all four ZA tiles at once with
+   64-float lookahead prefetch, reading and writing full 128-byte cache lines.
+   That roughly halves `pack_a` (278 to 119 us at 2000^3, 340 to 158 us at
+   2048^3, 852 to 520 us at 3072^3) and speeds up `1024x1024x8256` by 11.0% and
+   `2048x512x2048` by 3.9%. It is gated on `kc > KCMAX` or `A >= 32 MiB` (two
+   16 MiB P-cluster L2 caches): where `kc <= KCMAX` and each cluster's half of
+   A fits in L2 (`48x48x1000`, `512^3`, `1024^3`, `2080x256x1024` +9.3%,
+   `2080x512x1024` +6.8%, `4096x512x1024` +5.5%), the 32-row prefetching
+   transpose adds cache conflict pressure, whereas from 32 MiB up A streams
+   from DRAM and it wins cleanly (`8192x512x1024` -3.2%, `8192x1024x1024` -6.8%,
+   `32768x1024x1024` -1.7%). Splitting `square_block`'s C load and store into top
+   (`0..min(rows, 16)`) and bottom (`16..rows`) loops saves 42 us at 2000^3 and
+   51 us at 2048^3.
+2. **Lock-free two-slot ring buffer.** Replacing the lockstep barrier in
+   `gemm_panels_ahead` with `panel_ready` and per-engine `part_done[]` lets the
+   packer exit as soon as its last panel is published (cutting process CPU time
+   4 to 12%) and lets engines overlap packing pass 0 of A with panel 0 of B.
+   Multi-pass and multi-part cuts with one odd row block alternate that block
+   across strips.
+3. **Two-ended dynamic row-block claiming.** On single-pass two-engine
+   pack-ahead cuts, both engines index one contiguous packed-A pass buffer by
+   global row block and claim blocks from opposite ends of each strip (0 upward
+   vs `blocks - 1` downward), keeping L2 locality at each end while balancing
+   both odd block counts and cluster interference to within 1 to 3 us between
+   engines.
+4. **Short-lived startup helpers and initial ramp-up strip.** On that same
+   single-pass two-engine path, up to three startup helpers (capped by
+   performance cores minus three) split panel 0 of B alongside the main packer,
+   using a 128-column initial strip when B fits in 32 MiB across six or more
+   strips with `nc >= 224`. Both engines SME-pack A blocks only until panel 0 is
+   ready (~16 us at 1500^3, ~27 us at 2000^3) and immediately launch strip 0,
+   while the startup helpers finish NEON-transposing remaining A blocks behind
+   per-block atomic state (`a_state[]`) and return within 80 to 210 us.
+
+Other variants tested and dropped: grouped cached `ldp`/`stp` in `pack_b` below
+`BIG_PANEL_FLOATS` (+15 to +35 us slower at 2000^3), widening strips by relaxing
+`strips *= 2` (slower across 1500^3 to 2048^3), and keeping two helper threads
+spinning for the full call (+25 to +30% CPU time and slower on 1500^3 to
+2048^3).
+
+Interleaved against `ddf62b5`'s Release binary (`main, ours, ours, main`, two
+pairs = four readings per side, `bm vs sme.sgemm --size S --sweeps 1`, median
+ours in us) and five alternating sweeps (`--sweeps 5`) on the target sizes:
+
+| shape | main (us) | ours (us) | delta vs main | `--sweeps 5` ratio vs Accelerate | CPU, Accelerate / ours (ms) |
+|---|---|---|---|---|---|
+| 1500^3 | 1,942 | **1,818** (1,815 on 5-sweep) | -6.4% | 0.977 (0.976-0.981) | 5.10 / 5.30 |
+| 1536^3 | 2,053 | **1,930** (1,929 on 5-sweep) | -6.0% | **1.021** (1.019-1.022) | 5.73 / 5.65 |
+| 2000^3 | 4,790 | **4,300** (4,294 on 5-sweep) | -10.2% | **1.015** (0.993-1.052) | 12.72 / 12.77 |
+| 2048^3 | 5,082 | **4,672** (4,675 on 5-sweep) | -8.1% | **1.073** (1.067-1.077) | 14.66 / 14.60 |
+| 3072^3 | 17,743 | **16,501** (16,582 on 5-sweep) | -7.0% | **1.079** (1.072-1.090) | 53.03 / 50.05 |
+| 4096^3 | 41,864 | **41,714** (41,512 on 5-sweep) | -0.4% | 0.998 (0.959-1.004) | 122.49 / 84.35 |
+| 1024x1024x8256 | 5,825 | **5,185** | -11.0% | 1.228 (1-sweep) | 18.04 / 14.78 |
+| 2048x2048x8256 | 21,778 | **20,599** | -5.4% | 1.054 (1-sweep) | 63.90 / 59.65 |
+| 2048x1024x2048 | 2,647 | **2,382** | -10.0% | 1.129 (1-sweep) | 7.90 / 7.40 |
+| 2048x512x2048 | 1,332 | **1,276** | -4.2% | 1.031 (1-sweep) | 3.83 / 2.52 |
+| 3000x2800x3000 | 15,039 | **14,423** | -4.1% | 1.041 (1-sweep) | 44.52 / 42.28 |
+| 32768x1024x1024 | 21,763 | **21,442** | -1.5% | 0.857 (1-sweep) | 55.20 / 42.68 |
+| 16384x2048x2048 | 40,320 | **39,754** | -1.4% | 0.923 (1-sweep) | 108.80 / 79.57 |
+
+Cold calls (`--cold`) also improved at 1500^3 (1,882 to 1,817 us, 0.974 of
+Accelerate) and 2000^3 (4,557 to 4,299 us, 0.996 of Accelerate). Small and
+L2-resident guards (`64^3`, `256^3`, `512^3`, `768^3`, `1024^3`, `48x48x1000`,
+`304x304x1000`, `1100x900x700`, `900x1100x700`, `1000x3000x1000`,
+`2080x256x1024`, `2080x512x1024`, `4096x512x1024`, `8x4096x4096`,
+`16x1024x1024`, `4096x4096x17`) all hold level or gain; eight seeded random
+shapes (seed `20261212`) across the reached paths improved by 0.5% to 6.6%, and
+a second seeded sample of ten shapes (seed `5252`) ran 1.4% to 8.8% faster on
+eight reached shapes and level on the two unsplit L2-resident shapes
+(`2340x442x948`, `2109x2557x1483`). At 1500^3 the bare strip multiply is
+1,784 us against Accelerate's 1,774 us whole call, leaving ~34 us of total
+startup and synchronization overhead.
