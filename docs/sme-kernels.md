@@ -1517,3 +1517,136 @@ eight reached shapes and level on the two unsplit L2-resident shapes
 (`2340x442x948`, `2109x2557x1483`). At 1500^3 the bare strip multiply is
 1,784 us against Accelerate's 1,774 us whole call, leaving ~34 us of total
 startup and synchronization overhead.
+
+## Wide and tall rectangular cuts
+
+Two rectangular regimes remained 6 to 14% behind Accelerate after the square
+overhead work: wide shapes (`m < n`) and tall single-pass shapes
+(`blocks_a_part > AHEAD_BLOCKS`).
+
+### Wide shapes (`m < n`) and tighter pack-ahead gates
+
+Previously `split_rows` required `m >= n`, so any wide shape (`m < n`, even by
+one row) fell back to a column cut. That disabled B sharing, disabled the
+lock-free B packer and startup helpers, and forced both clusters to pack all
+`m` rows of A twice.
+
+Switching wide shapes unconditionally to a row cut without pack-ahead loses
+2 to 44% (`64x4096x1024` +37%, `128x4096x1024` +24%, `256x4096x1024` +13%,
+`512x1024x700` +10%, `900x1100x700` +1.6%) because two barrier meetings per
+strip outweigh sharing a panel. With pack-ahead enabled, a sweep of `m` against
+wide `n` shows a clean crossover at `WIDE_ROW_SPLIT_MIN_M = 256`: below 256
+rows a single B-packer cannot stay ahead of two engines (`128x4096x1024` +23%,
+`160x4096x1024` +7%, `192x2048x2048` +0.3%), whereas from `m = 256` up
+row-split pack-ahead wins across every wide shape (-5% to -20%). Wide shapes
+with `blocks_a_part > AHEAD_BLOCKS` also take `split_rows = 1`, reaching either
+the tall pipeline below (`3200x3500x1024` -8.5%) or shared-panel row cuts when
+B exceeds 16 MiB (`4096x8192x1024` -3.1%).
+
+Because the lock-free ring buffer and startup helpers cut per-panel overhead,
+`AHEAD_MIN_FLOPS` lowers from 4.0 to 2.0 Gflop and `AHEAD_MIN_COLS` from 1,024
+to 768 when B spans more than one 2 MiB panel (`n * min(k, kcmax) >
+PANEL_FLOATS`). That brings `1000^3` (-2.6%), `1024^3` (-5.7%, 1.137x
+Accelerate), `1200^3` (-3.5%), and `2048x768x2048` (-8.7%, 1.017x Accelerate)
+onto pack-ahead while leaving sub-2 Gflop shapes (`896^3`, `960^3`,
+`900x1100x700`, `1100x900x700`) and single-panel short-`k` calls
+(`2048x2048x128`, `2048x2048x256`) on their existing paths. Padding
+`part_done[]` to 128-byte cache lines and waiting with `ldaxr` + `wfe`
+(falling back to `yield` under ThreadSanitizer) stops an idle helper from
+polling the cluster load queue and trimmed ~35 us and ~10% CPU time on
+`1000x3000x1000`.
+
+### Two-slot NEON macro-block pipeline for tall shapes (`m >> n`)
+
+Phase timing (`-DBM_SME_PHASES`) on tall shapes above `AHEAD_BLOCKS`
+(`8192x1024x1024`, `16384x1024x1024`, `32768x1024x1024`, `8192x2048x2048`,
+`16384x2048x2048`) exposed three costs:
+
+1. Synchronous `pack_a` on the two matrix engines (457 us at `8192x1024x1024`,
+   2,124 us at `32768x1024x1024`, 2,024 us at `16384x2048x2048`).
+2. `malloc`/`free` churn and DRAM spill of the 64 to 128 MiB full-pass A buffer
+   (~238 us at 64 MiB and ~660 to 703 us at 128 MiB of `vm_allocate` /
+   `vm_deallocate` plus reading packed A back from DRAM).
+3. Synchronous `pack_b` (88 to 601 us) while idle P-cores sat unused.
+
+`gemm_tall_ahead` replaces the full-pass A buffer on single-pass two-engine
+tall calls (`blocks_a_part > AHEAD_BLOCKS`, `n >= AHEAD_MIN_COLS`,
+`multi_panel_b`, `b_pad_cols * kc <= 16 MiB`, `flops >= 2.0 Gflop`):
+
+- Burst helpers split strip 0 of B (`panel0_slice`), pack the remaining 2 MiB B
+  strips (`TALL_STRIP_FLOATS = 524,288`) once in parallel into `tall_b_pass`,
+  and exit.
+- One persistent helper (`part == 2`) NEON-packs 16-block macro-blocks of A
+  (`TALL_MB = 16`, 512 rows per slot) into a two-slot ring (`tall_a_ring`, slot
+  `g & 1`) ahead of both engines, sleeping on `part_done[]` with `wait_ge_size`.
+- On macro-block 0, each engine SME-packs and multiplies its half directly in
+  slot 0 while B strips pack (~45 to 85 us). On macro-blocks `g >= 1`, both
+  engines share the ready slot and claim 32-row blocks from opposite ends of
+  every strip (`tall_claim[slot][st]`), balancing cluster skew to under 5 us.
+- Scratch overlays `job.packs` and stays under 32 MiB (avoiding VM churn) while
+  keeping the active A macro-block plus 2 MiB B strip inside each cluster's
+  16 MiB L2. When the pool is busy (`at_once < parts + packers`), the call
+  falls back cleanly to per-part buffers.
+
+Variants tested and rejected on tall shapes:
+
+- **Four-slot private per-engine macro-blocks:** 60 to 200 us slower across all
+  six tall targets with up to ~1 ms of cluster tail skew on `16384x2048x2048`
+  and twice the ring footprint.
+- **Wider B strips (4 or 8 MiB) or larger macro-blocks (`MB = 32, 64`):**
+  slower than 2 MiB strips and `MB = 16` across tall shapes due to L2 eviction.
+- **`dc zva` ahead of `C` writes on `C >= 32 MiB`:** 10 to 15% slower across
+  `8192..32768x1024x1024` and `8192..16384x2048x2048` from zero-line
+  serialization.
+- **Non-temporal `svstnt1` stores (`last = 1`) on `C >= 32 MiB`:** 2 to 4%
+  slower in `gemm_tall_ahead`.
+
+### Measured results
+
+Interleaved against `675eff5`'s Release binary (`main, ours, ours, main` twice,
+four readings per side, `bm vs sme.sgemm --size S --sweeps 1`, median ours in
+us) and five alternating sweeps (`--sweeps 5`) against Accelerate's fastest
+call in the same run:
+
+| shape | main (us) | ours (us) | delta vs main | `--sweeps 5` ratio vs Accelerate | CPU, Accelerate / ours (ms) |
+|---|---|---|---|---|---|
+| 900x1100x700 | 440.9 | 441.0 | +0.0% | 0.898 | 0.77 / 0.52 |
+| 1000x3000x1000 | 1,896.7 | **1,764.8** | -7.0% | 0.987 (0.990 cold) | 4.95 / 4.79 |
+| 1500x2000x1500 | 2,704.0 | **2,407.4** | -11.0% | 0.969 | 6.77 / 7.24 |
+| 1814x2260x1513 | 3,914.9 | **3,415.0** | -12.8% | **1.021** | 10.04 / 10.00 |
+| 2109x2557x1483 | 4,977.9 | **4,427.3** | -11.1% | 0.982 | 12.81 / 12.85 |
+| 2000x2048x2000 | 5,223.4 | **4,431.2** | -15.2% | **1.121** | 14.50 / 12.80 |
+| 1024x4096x2048 | 5,878.6 | **4,752.0** | -19.2% | **1.279** | 17.36 / 14.42 |
+| 1536x3072x1536 | 4,542.3 | **4,016.9** | -11.6% | **1.125** | 13.23 / 11.93 |
+| 2048x4096x2048 | 11,067.7 | **9,430.5** | -14.8% | **1.076** (1.074 cold) | 29.92 / 28.47 |
+| 512x2048x2048 | 1,459.0 | **1,243.9** | -14.7% | **1.423** | 4.95 / 3.87 |
+| 256x2048x2048 | 808.4 | **728.6** | -9.9% | **1.104** | 2.31 / 2.24 |
+| 256x4096x1024 | 875.9 | **730.8** | -16.6% | 1.109 (1-sweep) | 2.11 (ours) |
+| 1024x2048x8192 | 12,643.2 | **10,057.1** | -20.5% | 1.256 (1-sweep) | 29.11 (ours) |
+| 4096x1024x1024 | 2,553.0 | **2,366.7** | -7.3% | **1.036** | 7.20 / 7.14 |
+| 8192x1024x1024 | 5,277.4 | **4,688.2** | -11.2% | 0.997 (**1.000** cold) | 13.78 / 14.31 |
+| 16384x1024x1024 | 10,745.4 | **9,334.1** | -13.1% | 0.992 | 27.47 / 28.44 |
+| 32768x1024x1024 | 21,429.8 | **18,613.4** | -13.1% | **1.034** | 56.46 / 56.05 |
+| 8192x2048x2048 | 20,033.2 | **18,758.9** | -6.4% | **1.126** | 56.87 / 55.54 |
+| 16384x2048x2048 | 39,681.4 | **37,483.7** | -5.5% | 0.978 (0.977 cold) | 110.75 / 111.76 |
+| 1000^3 | 591.4 | **575.9** | -2.6% | 0.959 (1-sweep) | 1.64 (ours) |
+| 1024^3 | 641.9 | **605.5** | -5.7% | **1.137** | 1.86 / 1.78 |
+| 1200^3 | 987.4 | **953.1** | -3.5% | 0.987 (1-sweep) | 2.16 (ours) |
+| 2048x768x2048 | 1,963.8 | **1,792.7** | -8.7% | 1.017 (1-sweep) | 5.86 (ours) |
+
+Six-alternation checks (`--sweeps 3`) at every dispatch-window edge won 6 of 6
+runs each: `1000^3` (-3.0%), `256x4096x1024` (-16.4%), `2048x768x2048` (-8.8%),
+and `3104x1024x1024` (-6.1%). Twelve fresh unaligned random shapes (Python
+`random.Random(5555)`) across the wide, lowered-gate, and tall paths won 12 of
+12 against `675eff5` by 5.4% to 18.3% (`2015x2322x814` -7.6%, `1260x2453x1109`
+-8.2%, `1252x1776x1093` -5.4%, `597x2330x1801` -15.9% at 1.149x Accelerate,
+`489x1852x2056` -18.3% at 1.136x, `1479x890x1523` -7.8%, `2130x841x2070` -10.1%
+at 1.042x, `2253x804x1295` -6.0%, `16219x1564x777` -11.9%, `17685x1481x566`
+-9.8%, `14969x845x847` -16.0% at 1.004x, `7822x1708x863` -8.6%). All square
+and guard shapes (`256^3` to `768^3`, `1100x900x700`, `1500^3` to `4096^3`,
+`64x4096x1024`, `128x4096x1024`, `224x4096x1024`, `2048x512x2048`,
+`2080x256x1024`, `4096x512x1024`, `2048x2048x128`, `2048x2048x256`,
+`8192x1024x8192`, `1024x1024x8256`, `8x4096x4096`, `4096x4096x17`,
+`16x1024x1024`, `48x48x1000`) hold level. Remaining gaps are shapes below the
+2 Gflop pack-ahead threshold (`900x1100x700` 0.898x, `1100x900x700` 0.936x) and
+multi-pass tall shapes where `k > kc` (`8192x1024x8192` 0.895x).
