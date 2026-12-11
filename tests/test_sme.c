@@ -270,6 +270,14 @@ static void test_gemm(void)
         // parts must not meet over a shared panel of B.
         {48, 48, 1000, 0},     {48, 48, 1000, 2},    {40, 40, 600, 2},
         {304, 304, 1000, 10},
+        // Panels of B packed a whole panel ahead of the multiply: an n that
+        // takes whole panels, one whose last panel is narrower than the rest,
+        // a k that goes in one pass and one that goes in two, and more threads
+        // than there are engines to meet at the panels.
+        {2048, 1024, 2048, 0}, {1100, 1100, 2100, 0}, {512, 1024, 8192, 0},
+        {2048, 1024, 2048, 5}, {2048, 1024, 2048, BM_SME_MAX_THREADS},
+        // A B too narrow for the panel ahead.
+        {2048, 512, 2048, 0},
     };
     failed = 0;
     for (size_t s = 0; s < sizeof merged / sizeof merged[0]; s++) {
@@ -430,7 +438,7 @@ static void nested_gemm_part(void *ctx, uint32_t index)
 
 static void test_gemm_pool_busy(void)
 {
-    nested_gemm runs = {.m = 512, .n = 512, .k = 512};
+    nested_gemm runs = {.m = 1000, .n = 1000, .k = 1000};
     bm_sme_pool_run(nested_gemm_part, &runs, 2);
     CHECK(runs.failed == 0);
 }
