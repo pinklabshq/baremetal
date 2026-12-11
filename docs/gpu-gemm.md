@@ -757,6 +757,88 @@ staging. At 512x512x2048 the same three read 288.6, 277.6 and 335.3 against the
 32 by 32 by 32 block's 202.7. The coordinator re-read 64 by 80 at 1000³ against
 the plan's block in three alternations: 348.9 µs against 308.4.
 
+### Part passes beside the main pass, and what they win
+
+The wave a grid does not fill can be filled with other work instead of with a
+wider block. A product whose last blocks run past the edge of C is planned two
+ways: one dispatch over all of C, whose blocks on the last block row and column
+multiply rows and columns C does not have, or the blocks the tile divides evenly
+and then the part blocks in passes of their own. The second way used to pay for
+a dispatch of its own and for a tail of its own, which is why 520 cubed and
+1100x900x700 folded their edge in.
+
+Both costs go away if the passes go into one encoder made with
+`MTLDispatchTypeConcurrent`: Metal may then run the threadgroups of one dispatch
+beside another's, so the part blocks fill the wave the main pass leaves partly
+empty and their dispatch overlaps the main pass's rather than following it. The
+passes write disjoint rectangles of C and read A and B, so nothing needs an
+order between them. `bm_gemm_encode_mode_set` and `bm_gemm_split_set` force
+either decision, and `bm apple --encode` and `--split` force them per
+invocation, so both are measured in one binary.
+
+What is left to the part passes is the restream of A and B, so the plan weighs
+the padding the fold multiplies against the restream alone wherever a dispatch
+is not most of the product's time, and keeps the dispatch term below that point.
+Main's Release binary and this one, alternating per shape in one hold, 200
+samples a reading except where noted, every reading at the top power state:
+
+| shape | precision | main | parts beside | main/this |
+|---|---|---|---|---|
+| 520³ | float16 | 71.33 µs | **56.75** | 1.257 |
+| 520³ | float32 | 82.25 µs | **62.17** | 1.323 |
+| 600³ | float16 | 95.38 µs | **77.00** | 1.239 |
+| 600³ | float32 | 105.65 µs | 105.63 | 1.000 |
+| 900³ | float16 | 268.38 µs | **232.00** | 1.157 |
+| 900³ | float32 | 288.25 µs | **246.25** | 1.171 |
+| 1100x900x700 | float16 | 242.15 µs | **222.35** | 1.089 |
+| 1100x900x700 | float32 | 259.38 µs | **229.96** | 1.128 |
+| 2000³ | float16 | 2279.17 µs | **2162.29** | 1.054 |
+| 2000³ | float32 | 2537.38 µs | 2537.94 | 1.000 |
+| 2049³ | float16 | 2545.13 µs | **2413.92** | 1.054 |
+| 2049³ | float32 | 2882.56 µs | **2727.10** | 1.057 |
+| 4097³ | float16 | 18867.88 µs | **18646.65** | 1.012 |
+| 4097³ | float32 | 21787.50 µs | **21659.92** | 1.006 |
+
+Every pair above that moved did so in the same direction in all five
+alternations, and the coordinator's own hold against a fresh main binary
+reads the same ratios to within 1 percent: 520³ 56.88 µs against 71.42
+in float16 and 62.25 against 81.75 in float32, 2049³ 2.413 ms against 2.544 and
+2.724 against 2.878, 900³ 232.25 against 268.25 and 246.33 against 288.38. The products the rule does not move read within 1 percent of
+main's in both precisions, and compile the kernel main compiles: 64³, 128³,
+256³, 512³, 1000³, 1001x1000x1000, 1024³, 2048³, 4096³, 512x512x2048,
+4096x4096x17, 2048x2048x16, 513x513x17, 700x500x40, 95x95x31, 33x65x17,
+300x200x9 and 4096x3x4096. The shapes under 20 µs read 1 to 3 percent either
+side of main's depending on which binary ran first in the pair, which is the
+order they are timed in and not the code: their plan is one pass and their
+encoder is the one main makes.
+
+**Why 1000 cubed gains nothing.** Its part blocks are 40 wide, more than half
+the 64-wide tile, so they keep the tile and restream A and B without saving the
+padding: forced with `--split parts` it reads 0.96 to 0.98 of the fold in both
+precisions. Only a part that takes a tile narrowed to it wins, which is why the
+rule still folds a product whose parts are wider than half a block, and why
+1001x1000x1000 folds too: its edges are 41 and 40, both wider than half of 64.
+
+**600³ and 2000³ in float32 still fold, and should not all.** In float32 the
+plan's restream term outweighs the padding for edges of 13 to 32, so 600³ (an
+edge of 24) and 2000³ (16) keep the fold that float16 drops. Forced with
+`--split parts`, the coordinator read 600³ float32 at 90.8 µs against the
+fold's 105.6, 2000³ at 2.448 ms against 2.537, 544³ at 80.3 against 83.7, and
+1950³ and 4000³ 0.4 to 0.5 percent faster, but 800³ (an edge of 32) 2.6 percent
+slower, 199.1 against 194.0. The restream costs less than the rate in the plan
+says once the part passes run beside the main one, but not so much less that
+every float32 edge should take them; the rule is left as it is until a sweep
+over float32 edges sets it.
+
+**The narrower tile is not the win on its own.** Encoded one after another
+instead of concurrently, the same part passes lose to the fold. In one hold,
+two readings each, fold against serial part passes against concurrent ones:
+520³ float16 71.4, 99.6 to 100.3 and 56.8 µs; 520³ float32 81.5 to 81.8, 108.4
+and 62.2; 1100x900x700 float16 242.4, 265.9 to 272.9 and 222.4 to 222.7;
+1100x900x700 float32 259.4 to 259.5, 287.0 to 287.2 and 229.8 to 230.1. That is
+why the plan did not take them where the tile narrows. Running them
+concurrently is what turns them from a loss into a win.
+
 ### A transposed stage of B, and why it is not kept
 
 The k loop reads each 8 by 8 slice of the staged B as eight rows of eight
@@ -864,7 +946,10 @@ padding wins by a quarter of a percent, 21.83 ms folded against 21.81 with the
 part passes, and 19.19 against 18.87 in float16. Below it the trade goes the
 other way and the two extra dispatches help it: 2049 cubed is level, and
 1100x900x700 reads 0.911 of the part passes' time folded, 33x65x17 0.36 and
-5x300x77 0.39.
+5x300x77 0.39. Those two dispatches ran one after the other; a part pass that
+runs beside the main one costs less than that, which is why 1100x900x700 takes
+the part passes now and 1000 cubed still does not. The section on part passes
+beside the main pass has the readings.
 
 A guarded kernel that skips the 8 by 8 bands of C starting past the edge was
 built and measured as an alternative to the plain fold: same inputs, same
