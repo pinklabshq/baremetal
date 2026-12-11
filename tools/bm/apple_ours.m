@@ -17,7 +17,7 @@
 static id<MTLComputePipelineState> pipelines[PIPELINE_CACHE];
 static bm_gemm_tile pipeline_tiles[PIPELINE_CACHE];
 static uint32_t pipeline_bytes[PIPELINE_CACHE];
-static int pipeline_shifted[PIPELINE_CACHE];
+static unsigned pipeline_variant[PIPELINE_CACHE];
 static size_t pipeline_count;
 static id<MTLComputePipelineState> small_pipeline;
 static int small_pipeline_built;
@@ -37,24 +37,24 @@ static id<MTLComputePipelineState> small_pipeline_for(id<MTLDevice> device,
 static id<MTLComputePipelineState> pipeline_for(id<MTLDevice> device,
                                                 const bm_gemm_tile *tile,
                                                 uint32_t element_bytes,
-                                                int shifted, char *message,
+                                                unsigned variant, char *message,
                                                 size_t message_size)
 {
     for (size_t i = 0; i < pipeline_count; i++) {
         if (pipeline_bytes[i] == element_bytes &&
-            pipeline_shifted[i] == shifted &&
+            pipeline_variant[i] == variant &&
             memcmp(&pipeline_tiles[i], tile, sizeof *tile) == 0) {
             return pipelines[i];
         }
     }
     id<MTLComputePipelineState> pipeline =
-        bm_gemm_pipeline(device, tile, element_bytes, shifted, message,
+        bm_gemm_pipeline(device, tile, element_bytes, variant, message,
                          message_size);
     if (pipeline != nil && pipeline_count < PIPELINE_CACHE) {
         pipelines[pipeline_count] = pipeline;
         pipeline_tiles[pipeline_count] = *tile;
         pipeline_bytes[pipeline_count] = element_bytes;
-        pipeline_shifted[pipeline_count++] = shifted;
+        pipeline_variant[pipeline_count++] = variant;
     }
     return pipeline;
 }
@@ -94,11 +94,11 @@ bm_status apple_ours_prepare(id<MTLDevice> device, int half, uint64_t m,
     gemm_pipelines built;
     for (uint32_t p = 0; p < plan->pass_count; p++) {
         const bm_gemm_pass *pass = &plan->passes[p];
-        int shifted = pass->row0 != 0 || pass->col0 != 0;
         built.state[p] =
             plan->small
                 ? small_pipeline_for(device, message, message_size)
-                : pipeline_for(device, &pass->tile, element_bytes, shifted,
+                : pipeline_for(device, &pass->tile, element_bytes,
+                               bm_gemm_pass_variant(plan, pass),
                                message, message_size);
         if (built.state[p] == nil) {
             return BM_ERR_METAL;

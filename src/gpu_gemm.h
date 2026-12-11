@@ -8,17 +8,29 @@
 
 #include "gemm_plan.h"
 
+// The kernels bm_gemm_pipeline can build for one tile. BM_GEMM_SHIFTED is the
+// one a pass over part of C needs, whose blocks start at a row and column; a
+// whole product, and every pass that starts at the origin, takes the plain one,
+// which is the kernel the tiles were measured as. BM_GEMM_RAGGED is the one
+// for a pass whose last blocks run past C, which reads whole every staged
+// vector that lies inside A or B, where the plain one reads a whole block's
+// vectors an element at a time once any of them runs past.
+#define BM_GEMM_SHIFTED 1u
+#define BM_GEMM_RAGGED 2u
+
+// The kernel variant pass of plan takes.
+unsigned bm_gemm_pass_variant(const bm_gemm_plan *plan,
+                              const bm_gemm_pass *pass);
+
 // Builds the GEMM kernel for tile on device. element_bytes is 4 for float32
 // inputs and output, or 2 for float16 inputs and output with products summed
-// in float32. shifted asks for the kernel a pass over part of C needs, whose
-// blocks start at a row and column; a whole product, and every pass that starts
-// at the origin, takes the plain one, which is the kernel the tiles were
-// measured as. Returns nil with the reason in message when the tile is refused
-// or Metal cannot build it.
+// in float32. variant holds BM_GEMM_SHIFTED and BM_GEMM_RAGGED flags. Returns
+// nil with the reason in message when the tile is refused or Metal cannot
+// build it.
 id<MTLComputePipelineState> bm_gemm_pipeline(id<MTLDevice> device,
                                              const bm_gemm_tile *tile,
                                              uint32_t element_bytes,
-                                             int shifted, char *message,
+                                             unsigned variant, char *message,
                                              size_t message_size);
 
 // Builds the direct kernel a small product runs: one 8 by 8 block of C per

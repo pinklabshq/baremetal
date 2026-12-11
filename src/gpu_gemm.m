@@ -37,6 +37,16 @@ static const char gemm_source[] =
     "// A staged load of GEMM_VEC elements at a 16-byte boundary, which holds\n"
     "// because a tile staged in groups of 8 halfs is only given a product whose\n"
     "// rows of A and B are whole groups of them: those strides are k and n.\n"
+    "// Whether a staged vector lies wholly inside A or B, so it can be read\n"
+    "// whole. A product the tile divides answers once a block; one with part\n"
+    "// blocks keeps the answer for each vector, worked out before the k loop.\n"
+    "#if GEMM_RAGGED\n"
+    "#define A_IN(v) a_in[v]\n"
+    "#define B_IN(v) b_in[v]\n"
+    "#else\n"
+    "#define A_IN(v) inside_m\n"
+    "#define B_IN(v) inside_n\n"
+    "#endif\n"
     "#if GEMM_VEC == 8\n"
     "#define LOAD_FAST(p) TV(*(device const TV *)(p))\n"
     "#else\n"
@@ -200,10 +210,17 @@ static const char gemm_source[] =
     "    device const T *bp[B_VECS];\n"
     "    uint ao[A_VECS];\n"
     "    uint bo[B_VECS];\n"
+    "#if GEMM_RAGGED\n"
+    "    bool a_in[A_VECS];\n"
+    "    bool b_in[B_VECS];\n"
+    "#endif\n"
     "    for (uint v = 0; v < A_VECS; v++) {\n"
     "        uint idx = tid + v * THREADS;\n"
     "        uint r = idx / (GEMM_BK / GEMM_VEC);\n"
     "        uint q = (idx % (GEMM_BK / GEMM_VEC)) * GEMM_VEC;\n"
+    "#if GEMM_RAGGED\n"
+    "        a_in[v] = row0 + r < s.m;\n"
+    "#endif\n"
     "        ap[v] = a + (row0 + r) * s.k + q;\n"
     "        ao[v] = r * LDA + q;\n"
     "    }\n"
@@ -211,13 +228,16 @@ static const char gemm_source[] =
     "        uint idx = tid + v * THREADS;\n"
     "        uint r = idx / (GEMM_BN / GEMM_VEC);\n"
     "        uint q = (idx % (GEMM_BN / GEMM_VEC)) * GEMM_VEC;\n"
+    "#if GEMM_RAGGED\n"
+    "        b_in[v] = col0 + q + GEMM_VEC <= s.n;\n"
+    "#endif\n"
     "        bp[v] = b + r * s.n + col0 + q;\n"
     "        bo[v] = r * LDB + q;\n"
     "    }\n"
     "    for (uint v = 0; v < A_VECS; v++) {\n"
     "        uint idx = tid + v * THREADS;\n"
     "        if (A_OWNS(idx)) {\n"
-    "            ra[v] = inside_m && GEMM_BK <= s.k\n"
+    "            ra[v] = A_IN(v) && GEMM_BK <= s.k\n"
     "                        ? LOAD_FAST(ap[v])\n"
     "                        : load_vec(a, row0 + ao[v] / LDA, s.m,\n"
     "                                   ao[v] % LDA, s.k, s.k);\n"
@@ -226,7 +246,7 @@ static const char gemm_source[] =
     "    for (uint v = 0; v < B_VECS; v++) {\n"
     "        uint idx = tid + v * THREADS;\n"
     "        if (B_OWNS(idx)) {\n"
-    "            rb[v] = inside_n && GEMM_BK <= s.k\n"
+    "            rb[v] = B_IN(v) && GEMM_BK <= s.k\n"
     "                        ? LOAD_FAST(bp[v])\n"
     "                        : load_vec(b, bo[v] / LDB, s.k,\n"
     "                                   col0 + bo[v] % LDB, s.n, s.n);\n"
@@ -242,7 +262,7 @@ static const char gemm_source[] =
     "            for (uint v = 0; v < A_VECS; v++) {\n"
     "                uint idx = tid + v * THREADS;\n"
     "                if (A_OWNS(idx)) {\n"
-    "                    ra[v] = inside_m && next_full\n"
+    "                    ra[v] = A_IN(v) && next_full\n"
     "                                ? LOAD_FAST(ap[v] + k0 + GEMM_BK)\n"
     "                                : load_vec(a, row0 + ao[v] / LDA, s.m,\n"
     "                                           k0 + GEMM_BK + ao[v] % LDA, s.k,\n"
@@ -252,7 +272,7 @@ static const char gemm_source[] =
     "            for (uint v = 0; v < B_VECS; v++) {\n"
     "                uint idx = tid + v * THREADS;\n"
     "                if (B_OWNS(idx)) {\n"
-    "                    rb[v] = inside_n && next_full\n"
+    "                    rb[v] = B_IN(v) && next_full\n"
     "                                ? LOAD_FAST(bp[v] +\n"
     "                                            (k0 + GEMM_BK) * s.n)\n"
     "                                : load_vec(b, k0 + GEMM_BK + bo[v] / LDB,\n"
@@ -462,10 +482,29 @@ static NSString *tile_source(const bm_gemm_tile *tile, int half)
                                       declare, multiply, store, gemm_source];
 }
 
+unsigned bm_gemm_pass_variant(const bm_gemm_plan *plan,
+                              const bm_gemm_pass *pass)
+{
+    unsigned variant = pass->row0 != 0 || pass->col0 != 0 ? BM_GEMM_SHIFTED
+                                                          : 0;
+    // Keeping an answer for each staged vector costs registers and setup in
+    // every threadgroup, which a long k loop earns back: 1000 cubed reads 1.5
+    // to 1.7 percent faster with it. A short k goes either way (700x500x40
+    // float16 1.9 percent faster, 513x513x17 float32 1 to 1.5 slower), and the
+    // 32 by 32 and narrower blocks of the small products read 1 to 5 percent
+    // slower, so those keep the plain kernel.
+    const bm_gemm_tile *tile = &pass->tile;
+    if (tile->bm >= 64 && tile->bn >= 64 && plan->k >= 256 &&
+        (pass->rows % tile->bm != 0 || pass->cols % tile->bn != 0)) {
+        variant |= BM_GEMM_RAGGED;
+    }
+    return variant;
+}
+
 id<MTLComputePipelineState> bm_gemm_pipeline(id<MTLDevice> device,
                                              const bm_gemm_tile *tile,
                                              uint32_t element_bytes,
-                                             int shifted, char *message,
+                                             unsigned variant, char *message,
                                              size_t message_size)
 {
     if (device == nil || bm_gemm_tile_check(tile, element_bytes) != BM_OK) {
@@ -498,7 +537,8 @@ id<MTLComputePipelineState> bm_gemm_pipeline(id<MTLDevice> device,
         @"GEMM_PAD" : @(tile->pad),
         @"GEMM_SWIZZLE" : @(tile->swizzle),
         @"GEMM_STAGES" : @(tile->stages),
-        @"GEMM_SHIFT" : @(shifted != 0),
+        @"GEMM_SHIFT" : @((variant & BM_GEMM_SHIFTED) != 0),
+        @"GEMM_RAGGED" : @((variant & BM_GEMM_RAGGED) != 0),
     };
     NSError *error = nil;
     id<MTLLibrary> library =
