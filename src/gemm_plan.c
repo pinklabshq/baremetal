@@ -53,11 +53,23 @@ static uint32_t blocks(uint64_t size, uint32_t block)
 
 // The blocks of C a product at most BM_GEMM_TINY_FLOPS takes: the largest of 8,
 // 16 and 32 that still fills the grid, each simdgroup owning 8 by 8 sums one
-// wide at 8, four at 16 and 16 by 16 of C at 32. Fine blocks cost A and B a
-// read per block of C, which a product this small has room for and whose
-// dispatch and block prologue it cannot pay: 95x95x31 in float16 reads 2.4
-// times faster on 8 by 8 blocks than on 64 by 64, and 513x513x17 in float32
-// 1.2 times on 32 by 32.
+// wide at 8, four at 16 and eight of C at 32. Fine blocks cost A and B a read
+// per block of C, which a product this small has room for and whose dispatch
+// and block prologue it cannot pay: 95x95x31 in float16 reads 2.4 times faster
+// on 8 by 8 blocks than on 64 by 64, and 513x513x17 in float32 1.2 times on 32
+// by 32.
+//
+// A 32 by 32 block multiplies too little for its arithmetic to matter, so what
+// it pays is the read of its slices, the barriers between them and the store.
+// Two simdgroups then beat four: 64 threads stage 2688 bytes a step where 128
+// staged 9728, so several times as many threadgroups sit on a core at once, and
+// an 8-deep step has half the bytes of a 16-deep one to wait for. One buffer
+// rather than two takes the threadgroup memory down again, which is worth more
+// than the second barrier it adds. Interleaved readings of one shape and
+// precision at a time, every reading at the top power state: 513x513x17 reads
+// 10.75 us in float32 against 11.08 and 9.50 in float16 against 10.58,
+// 550x550x20 11.58 against 11.88 and 10.62 against 11.17, 700x500x40 13.67
+// against 15.00 and 13.17 against 14.17.
 static bm_gemm_tile tiny_tile(uint64_t m, uint64_t n)
 {
     uint32_t block = 8;
@@ -66,8 +78,10 @@ static bm_gemm_tile tiny_tile(uint64_t m, uint64_t n)
             block = b;
         }
     }
-    uint32_t sg = block == 32 ? 2 : 1;
-    return (bm_gemm_tile){block, block, 16, sg, sg, 4, 1, 2};
+    if (block == 32) {
+        return (bm_gemm_tile){32, 32, 8, 2, 1, 4, 1, 1};
+    }
+    return (bm_gemm_tile){block, block, 16, 1, 1, 4, 1, 2};
 }
 
 // The block a product takes when its arithmetic is worth more than a dispatch.

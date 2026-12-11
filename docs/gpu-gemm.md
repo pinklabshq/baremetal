@@ -206,8 +206,9 @@ otherwise 64x64x16 with 2x2. All use pad 4, swizzle 1 and two stages.
 6 at the float32 one) a product spends its time in the prologue of each block
 and in the grid, not in the multiply, so it takes the largest of 8, 16 and 32
 that still gives `BM_GEMM_TINY_BLOCKS` (100, five to a core) blocks of C: one
-8 by 8 sum per simdgroup at 8, four at 16, and a 16 by 16 part of C per
-simdgroup at 32, all stepping 16 deep. Only where the block the product would
+8 by 8 sum per simdgroup at 8 and four at 16, both stepping 16 deep in two
+stages, and at 32 a 16 by 32 part of C per simdgroup, two simdgroups a
+threadgroup, stepping 8 deep in one stage. Only where the block the product would
 otherwise take falls short of those 100: 640x640x20 in float16 already gives
 100 blocks of 64 and keeps them, because the fine block read 6.5 percent
 slower. Two blocks never give way: a float16 32 by 32 block stepping 32 deep
@@ -225,6 +226,36 @@ reads at the top P-state and only the column-to-column comparison holds:
 | 33x65x17 f32 | — | 18.7 | 13.9 | **13.8** |
 | 300x200x9 f16 | 9.8 | 6.3 | **6.1** | 7.4 |
 | 513x513x17 f32 | 52.8 | **43.3** | 52.9 | — |
+
+**Two simdgroups, an 8-deep step, one buffer, for a tiny product's 32 by 32
+block.** A product this small multiplies too little for its arithmetic to be
+what it spends, so the 32 by 32 block it takes pays for the read of its slices,
+the barriers between the steps and the store. Halving the threadgroup frees a
+core to hold several times as many of them, and halving the k step halves the
+bytes each step waits for, at the cost of a second barrier. Interleaved
+readings against the tile the plan took before, one shape and precision at a
+time, every reading at the top power state (µs):
+
+| shape | float32, before | after | float16, before | after |
+|---|---|---|---|---|
+| 513x513x17 | 11.08 | **10.75** | 10.62 | **9.50** |
+| 513x513x33 | 13.00 | **12.17** | 12.25 | **11.08** |
+| 550x550x20 | 11.75 | **11.38** | 11.62 | **10.62** |
+| 700x500x40 | 14.88 | **13.62** | 14.38 | **13.25** |
+
+Against MPS in the same process, in the order of the table, those four read
+0.80, 0.85, 0.82 and 0.87 of MPS in float32 and 0.90, 0.88, 0.87 and 0.83 in
+float16, from 0.82, 0.82, 0.80 and 0.80 and 0.82, 0.82, 0.80 and 0.79 in an
+earlier hold. MPS's own time moved between the two holds (513x513x17 in
+float32 read 9.04 us, then 8.58), which is why that row's ratio fell while
+ours got 3 percent faster; the table above is the measure of the change. A pad of 8 read level with the pad of
+4 and two stages level with one in float32 but 6 percent behind in float16. A
+product whose block already fills the grid keeps it, so 640x640 and 600x600 are
+untouched, as are the 8 and 16 by 16 blocks, which are not the block this
+reaches: the change moves only the 32 by 32 block of a tiny product, and a shape
+can take the 32 by 32 block of a product worth more than a dispatch only through
+the coarse rule, which is a different tile.
+
 
 In `bm apple`'s terms, alternating our binary with one built from the tree
 before the change, two alternations, 25 samples a case, every sample at the
@@ -318,6 +349,24 @@ cubed, where the staged tile took 10.6 and 13.1. 256 cubed and 512 cubed keep
 the staged tile and stay at 0.66 and 0.84 of MPS.
 
 ## Against MPS and MPSGraph
+
+**Read the tables below for their shape, not their ratios.** They were taken
+before the 32 by 32 block for small products, before the ragged edge moved into
+the main pass and before the float16 store path, and three of those changes are
+worth 20 to 40 percent on the rows they touch. A fresh run of the same shapes,
+one shape and precision at a time with ours and MPS in one process, 25 samples
+a case, gives MPS's time over ours as: float32 0.99 at 4096 cubed, 0.98 at
+4096x4096x17, 0.98 at 1024 cubed, 0.97 at 2048 cubed, 0.97 at 512x512x2048,
+0.96 at 4097 cubed, 0.95 at 1000 cubed, 0.93 at 512 cubed and 0.91 at 2049
+cubed; float16 1.06 at 2049 cubed, 1.02 at 512x512x2048, 1.02 at 4097 cubed,
+0.99 at 4096 cubed, 0.96 at 2048 cubed, 0.95 at 1024 cubed, 0.91 at 512 cubed,
+0.88 at 1000 cubed and 0.85 at 256 cubed. The three shapes of one row or column,
+1x4096x4096, 8x4096x4096 and 4096x3x4096, are the one place a ratio from a
+single hold cannot be read: they are bandwidth-bound and short enough that the
+GPU drops out of its top power state between calls, so both libraries' times
+move by a factor of two to three between readings, in both directions. In one
+such hold ours read 120.0 µs at 8x4096x4096 in float16 against MPS's 469 and in
+the next 119.5 against 226.7.
 
 One `bm apple` run of five alternating rounds (ours, MPS, MPSGraph at Level0
 in rounds 1, 3 and 5; MPS, MPSGraph, ours in 2 and 4), every GEMM size it

@@ -341,7 +341,8 @@ static void test_small(void)
 // A product whose arithmetic is worth less than a few dispatches takes the
 // finest block of C its grid can fill: the largest of 8, 16 and 32 with at
 // least BM_GEMM_TINY_BLOCKS blocks, one simdgroup per 8 wide block and 8 by 8
-// sums four at a time in the others, all stepping 16 deep.
+// sums four at a time in the others, all stepping 16 deep, except a 32 by 32
+// block, which takes two simdgroups and steps 8 deep in one buffer.
 static void test_tiny(void)
 {
     bm_gemm_tile tile = bm_gemm_choose(95, 95, 31, 2);
@@ -360,10 +361,15 @@ static void test_tiny(void)
     // A float16 block that steps 32 deep through a long k keeps it.
     tile = bm_gemm_choose(200, 200, 400, 2);
     CHECK(tile.bm == 32 && tile.bk == 32);
-    // 289 blocks of 32 against 81 of 64.
+    // 289 blocks of 32 against 81 of 64, two simdgroups a threadgroup stepping
+    // 8 deep in one buffer.
     tile = bm_gemm_choose(513, 513, 17, 4);
-    CHECK(tile.bm == 32 && tile.bn == 32 && tile.sg_m == 2);
-    CHECK(bm_gemm_tile_threads(&tile) == 128);
+    CHECK(tile.bm == 32 && tile.bn == 32 && tile.bk == 8);
+    CHECK(tile.sg_m == 2 && tile.sg_n == 1 && tile.stages == 1);
+    CHECK(bm_gemm_tile_threads(&tile) == 64);
+    tile = bm_gemm_choose(700, 500, 40, 2);
+    CHECK(tile.bm == 32 && tile.bn == 32 && tile.bk == 8);
+    CHECK(bm_gemm_tile_threads(&tile) == 64);
     // Past BM_GEMM_TINY_FLOPS the deeper block's reuse wins again: 512 cubed is
     // 268 million flops.
     CHECK(bm_gemm_choose(512, 512, 512, 4).bm == 32);
