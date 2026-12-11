@@ -208,12 +208,12 @@ static inline void phase_record(uint32_t part, const gemm_phases *ph,
 #define SHARE_FLOATS 65536u
 
 // The arithmetic from which a cut by rows hands the pack of B to a thread of
-// its own. The panel of B is the largest phase after the multiply, and a call
-// has to be long enough that a thread starting on one panel and a meeting per
-// panel cost less than the copy they hide: at 1000^3 the pack is 50 us of a
-// 593 us call and the call ran 1.4% slower with a thread on it, while 1500^3
-// onward it is 4 to 8% faster.
-#define AHEAD_MIN_FLOPS 4.0e9
+// its own, when B already spans more than one 2 MiB panel. With the lock-free
+// ring buffer and startup helpers, calls from 2 Gflop up gain cleanly (1000^3
+// -2.6%, 1024^3 -6.4%, 1200^3 -4.5%, 256x4096x1024 -12.5%), while shorter calls
+// (896^3, 960^3, 768x1536x768) and single-panel short-k calls (2048x2048x256,
+// 2048x2048x128) stay on their existing path.
+#define AHEAD_MIN_FLOPS 2.0e9
 
 // The block rows a part walks before the panel ahead stops paying: a part
 // reads the whole panel once a block, so a part with many blocks reads it
@@ -224,10 +224,16 @@ static inline void phase_record(uint32_t part, const gemm_phases *ph,
 #define AHEAD_BLOCKS 48u
 
 // The fewest columns of B for which the panel ahead pays. With a packer a strip
-// takes half the columns it would, and a narrow B then ends in narrow strips:
-// 2048x512x2048, strips of 256, ran 9% slower, while 2048x768x2048 read level
-// and 2048x1024x2048 5% faster.
-#define AHEAD_MIN_COLS 1024u
+// takes half the columns it would: 2048x512x2048 (strips of 256) ran 9% slower,
+// while with the lock-free ring buffer 2048x768x2048 (-9.0%), 1500x768x1500
+// (-6.9%), 768x768x2048 (-7.6%), and 2048x768x1024 (-2.8%) all win cleanly.
+#define AHEAD_MIN_COLS 768u
+
+// The fewest rows for which a wide product (m < n) switches from a column cut
+// to a row cut with pack-ahead. Below 256 rows a single B-packer thread cannot
+// stay ahead of two matrix engines (128x4096x1024 +23%, 160x4096x1024 +7%);
+// from 256 rows up row-cut pack-ahead wins across wide shapes (-5% to -21%).
+#define WIDE_ROW_SPLIT_MIN_M 256u
 
 // The size of A in bytes from which the four-tile full-line transpose pays
 // even at kc <= KCMAX: 32 MiB, matching the two 16 MiB P-cluster L2 caches.
@@ -247,6 +253,10 @@ static inline void phase_record(uint32_t part, const gemm_phases *ph,
 // four 32-column blocks (one per helper) keep panel-0 packing under ~30 us
 // while the remaining strips absorb at most one extra 32-column block each.
 #define RAMP0_COLS 128u
+
+typedef struct {
+    _Alignas(128) _Atomic size_t v;
+} padded_atomic_size;
 
 typedef struct gemm_job {
     size_t m, n, k;
@@ -301,7 +311,7 @@ typedef struct gemm_job {
     // Lock-free two-slot ring buffer state for pack-ahead: panel_ready counts
     // published panels, part_done[p] counts panels finished by engine part p.
     _Atomic size_t panel_ready;
-    _Atomic size_t part_done[BM_SME_MAX_THREADS];
+    padded_atomic_size part_done[BM_SME_MAX_THREADS];
     // Startup panel-0 completion count and per-block A readiness (0=unpacked,
     // 1=claimed, 2=ready) plus two-ended per-strip block ranges [lo, hi).
     _Atomic uint32_t b0_done_cnt;
@@ -1141,6 +1151,32 @@ static inline void pack_a_sme_claim(gemm_job *job, size_t b, float *sapass)
     atomic_store_explicit(&job->a_state[b], 2, memory_order_release);
 }
 
+// Waits until *addr >= want without hammering the cluster's load queue while a
+// helper thread sits idle ahead of the engines. Outside ThreadSanitizer, ldaxr
+// arms the local monitor and wfe halts the core until the release store clears
+// the cache line.
+static inline void wait_ge_size(_Atomic size_t *addr, size_t want)
+{
+    while (atomic_load_explicit(addr, memory_order_acquire) < want) {
+#if defined(__has_feature)
+#if __has_feature(thread_sanitizer)
+        __asm__ volatile("yield");
+        continue;
+#endif
+#endif
+        uint64_t val;
+        __asm__ volatile("ldaxr %0, [%1]\n\t"
+                         "cmp %0, %2\n\t"
+                         "b.hs 1f\n\t"
+                         "wfe\n\t"
+                         "1:\n\t"
+                         "clrex"
+                         : "=&r"(val)
+                         : "r"(addr), "r"((uint64_t)want)
+                         : "cc", "memory");
+    }
+}
+
 // Single-pass two-engine pack-ahead: startup helpers split panel 0 of B with
 // the main packer and finish transposing A on NEON while both engines begin
 // strip 0 as soon as panel 0 is ready, claiming row blocks from opposite ends
@@ -1155,12 +1191,8 @@ static void gemm_panels_ahead_dyn(gemm_job *job, uint32_t part, size_t strips)
         for (size_t t = 0; t < strips; t++) {
             if (t >= 2) {
                 const uint64_t b_since = phase_now();
-                while (atomic_load_explicit(&job->part_done[0],
-                                            memory_order_acquire) < t - 1 ||
-                       atomic_load_explicit(&job->part_done[1],
-                                            memory_order_acquire) < t - 1) {
-                    __asm__ volatile("yield");
-                }
+                wait_ge_size(&job->part_done[0].v, t - 1);
+                wait_ge_size(&job->part_done[1].v, t - 1);
                 phase_since(ph, PHASE_BARRIER, b_since);
             }
             size_t p0, pkc, jc, nc;
@@ -1281,7 +1313,7 @@ static void gemm_panels_ahead_dyn(gemm_job *job, uint32_t part, size_t strips)
             square_panel(sapass + b * SQUARE * pkc, panel,
                          job->c + i0 * n + jc, n, rows, nc, pkc, 0, 0, ph);
         }
-        atomic_store_explicit(&job->part_done[part], t + 1,
+        atomic_store_explicit(&job->part_done[part].v, t + 1,
                               memory_order_release);
     }
 }
@@ -1310,10 +1342,7 @@ static void gemm_panels_ahead(gemm_job *job, float *ap, uint32_t part,
             if (t >= 2) {
                 const uint64_t b_since = phase_now();
                 for (uint32_t p = 0; p < job->parts; p++) {
-                    while (atomic_load_explicit(&job->part_done[p],
-                                                memory_order_acquire) < t - 1) {
-                        __asm__ volatile("yield");
-                    }
+                    wait_ge_size(&job->part_done[p].v, t - 1);
                 }
                 phase_since(ph, PHASE_BARRIER, b_since);
             }
@@ -1392,7 +1421,7 @@ static void gemm_panels_ahead(gemm_job *job, float *ap, uint32_t part,
             square_panel(rblk, panel, job->c + rem_i0 * n + jc, n, rem_rows, nc,
                          kc, p0 > 0, 0, ph);
         }
-        atomic_store_explicit(&job->part_done[part], t + 1,
+        atomic_store_explicit(&job->part_done[part].v, t + 1,
                               memory_order_release);
     }
 }
@@ -1569,9 +1598,50 @@ bm_status bm_sme_sgemm(size_t m, size_t n, size_t k, const float *a,
     if (threads == 0) {
         threads = bm_sme_sgemm_default_threads(m, n, k);
     }
+    const int narrow = narrow_wide(m, n, k);
+    // Only the square arrangement, where the panels of B are the cost: a
+    // shape bound by memory or by transposing A keeps claiming chunks, and
+    // 2048x2048x16 ran 136 us merged against 72 chunked. Packing a panel of B
+    // once for a whole row range instead of once per chunk pays while B stays
+    // in a cluster's L2: 1024^3 went from 1.12 to 0.83 ms that way. It pays
+    // past L2 too: at 4096^3, where B is 64 MiB, five parts claiming four
+    // chunks each packed the whole of B twenty times, and two merged parts
+    // pack it twice.
+    const int merge = m > TILE && k > 32 && !narrow;
+    const double flops = 2.0 * (double)m * (double)n * (double)k;
+    // A deeper pass cuts how often a block of C is loaded and stored -- four
+    // passes of 256 move C seven times, one pass of 1024 once. Past that the
+    // depth follows k up to KC_DEEP and no further: the passes are made as even
+    // as k allows, since a last pass of one k step over the whole of C is the
+    // worst of both.
+    const double b_bytes = (double)n * (double)k * (double)sizeof(float);
+    const size_t kcmax = narrow ? NARROW_KC
+                         : b_bytes <= (double)BM_SME_BIG_B ? KCMAX
+                                                          : KCMAX_BIG;
+    const int multi_panel_b =
+        (double)n * (double)(kcmax < k ? kcmax : k) > (double)PANEL_FLOATS;
+    // Wide shapes (m < n) with at least WIDE_ROW_SPLIT_MIN_M rows switch to a
+    // row cut only when pack-ahead (or a tall shared panel past AHEAD_BLOCKS)
+    // will engage: a plain shared panel without pack-ahead adds two barriers
+    // per strip and loses 2 to 44% across m = 64..900, while row-cut pack-ahead
+    // cuts pack_a in half and hides pack_b behind the engines.
+    int split_rows = m > TILE && m >= n;
+    if (!split_rows && merge && m >= WIDE_ROW_SPLIT_MIN_M &&
+        n >= AHEAD_MIN_COLS && flops >= AHEAD_MIN_FLOPS && multi_panel_b) {
+        const size_t rblocks = (m + SQUARE - 1) / SQUARE;
+        const uint32_t rparts = threads < rblocks ? threads : (uint32_t)rblocks;
+        const size_t rtail =
+            m - (size_t)(rparts - 1) * rblocks / rparts * SQUARE;
+        const size_t rper = (rblocks + rparts - 1) / rparts;
+        if (rparts > 1 && rtail > TILE &&
+            ((rparts < BM_SME_MAX_THREADS && rper <= AHEAD_BLOCKS) ||
+             rper > AHEAD_BLOCKS)) {
+            split_rows = 1;
+        }
+    }
     gemm_job job = {
         .m = m, .n = n, .k = k, .a = a, .b = b, .c = c,
-        .split_rows = m > TILE && m >= n,
+        .split_rows = split_rows,
     };
     const size_t span = job.split_rows ? m : n;
     const size_t align = job.split_rows ? SQUARE : WIDE_COLS;
@@ -1583,25 +1653,7 @@ bm_status bm_sme_sgemm(size_t m, size_t n, size_t k, const float *a,
     for (uint32_t i = 0; i < BM_SME_MAX_THREADS; i++) {
         atomic_init(&job.claimed[i], 0);
     }
-    // Only the square arrangement, where the panels of B are the cost: a
-    // shape bound by memory or by transposing A keeps claiming chunks, and
-    // 2048x2048x16 ran 136 us merged against 72 chunked. Packing a panel of B
-    // once for a whole row range instead of once per chunk pays while B stays
-    // in a cluster's L2: 1024^3 went from 1.12 to 0.83 ms that way. It pays
-    // past L2 too: at 4096^3, where B is 64 MiB, five parts claiming four
-    // chunks each packed the whole of B twenty times, and two merged parts
-    // pack it twice.
-    job.merge = m > TILE && k > 32 && !narrow_wide(m, n, k);
-    // A deeper pass cuts how often a block of C is loaded and stored -- four
-    // passes of 256 move C seven times, one pass of 1024 once. Past that the
-    // depth follows k up to KC_DEEP and no further: the passes are made as even
-    // as k allows, since a last pass of one k step over the whole of C is the
-    // worst of both.
-    const double b_bytes = (double)n * (double)k * (double)sizeof(float);
-    const int narrow = narrow_wide(m, n, k);
-    const size_t kcmax = narrow ? NARROW_KC
-                         : b_bytes <= (double)BM_SME_BIG_B ? KCMAX
-                                                          : KCMAX_BIG;
+    job.merge = merge;
     size_t kc = kcmax;
     if (!narrow && k > kc) {
         const size_t deep = k < KC_DEEP ? k : KC_DEEP;
@@ -1636,8 +1688,7 @@ bm_status bm_sme_sgemm(size_t m, size_t n, size_t k, const float *a,
                           job.parts < BM_SME_MAX_THREADS && tail_rows > TILE &&
                           n >= AHEAD_MIN_COLS &&
                           blocks_a_part <= AHEAD_BLOCKS &&
-                          2.0 * (double)m * (double)n * (double)k >=
-                              AHEAD_MIN_FLOPS
+                          flops >= AHEAD_MIN_FLOPS && multi_panel_b
                       ? 1
                       : 0;
     if (job.merge) {
@@ -1786,7 +1837,7 @@ bm_status bm_sme_sgemm(size_t m, size_t n, size_t k, const float *a,
     atomic_init(&job.panel_ready, 0);
     atomic_init(&job.b0_done_cnt, 0);
     for (uint32_t i = 0; i < job.parts; i++) {
-        atomic_init(&job.part_done[i], 0);
+        atomic_init(&job.part_done[i].v, 0);
     }
     for (size_t b = 0; b < blocks && b < MAX_DYN_BLOCKS; b++) {
         atomic_init(&job.a_state[b], 0);
