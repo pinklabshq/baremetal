@@ -102,6 +102,35 @@ static int fine_side(uint64_t side, uint32_t limit)
     return edge == 0 || edge == 32 || (count <= 9 && edge >= 32);
 }
 
+// 1 for a side of C whose last block of 64 is a sliver: past a single 512
+// square, at most BM_GEMM_NARROW_BLOCKS blocks of 64 and a last one no wider
+// than BM_GEMM_NARROW_EDGE. The part tile that covers such an edge narrows to
+// those few columns, so its restream of A and B is a fraction of a wave, and the
+// rest of the side is one more block row of 64.
+static int narrow_side(uint64_t side)
+{
+    if (side <= 512) {
+        return 0;
+    }
+    const uint32_t edge = (uint32_t)(side % 64);
+    return edge != 0 && edge <= BM_GEMM_NARROW_EDGE &&
+           blocks(side, 64) <= BM_GEMM_NARROW_BLOCKS;
+}
+
+// 1 for a float32 side of C a 32 by 32 block covers better than a 64 by 64 one
+// even where fine_side leaves it alone: past 512, at most
+// BM_GEMM_WIDE_BLOCKS_F32 blocks of 64 and a last block at least
+// BM_GEMM_WIDE_EDGE_F32 wide. Above 512 the coarse block's grid leaves a wave
+// part used at these sides, and the float32 finer block fills it.
+static int wide_edge_side_f32(uint64_t side)
+{
+    if (side <= 512) {
+        return 0;
+    }
+    return blocks(side, 64) <= BM_GEMM_WIDE_BLOCKS_F32 &&
+           side % 64 >= BM_GEMM_WIDE_EDGE_F32;
+}
+
 // The block a product takes when its arithmetic is worth more than a dispatch.
 static bm_gemm_tile coarse_tile(uint64_t m, uint64_t n, uint64_t k,
                                 uint32_t element_bytes)
@@ -144,15 +173,37 @@ static bm_gemm_tile coarse_tile(uint64_t m, uint64_t n, uint64_t k,
     // finer block does not pay for itself.
     const uint32_t limit = element_bytes == 2 ? BM_GEMM_FINE_BLOCKS_F16
                                               : BM_GEMM_FINE_BLOCKS_F32;
+    // A side whose last block of 64 is a sliver leaves a part tile 8 wide, which
+    // restreams A and B for less than a wave, and the coarse block's grid then
+    // ends in a wave with most of the machine idle: halving the block along one
+    // side costs the doubled grid's slices of A and B and buys that wave back.
+    // The coarse block takes 1.109 times as long as a 32 by 64 block at 516
+    // cubed in float16, 1.063 at 520, 1.081 at 580 and 1.047 at 584, the four
+    // sides of 513 to 640 whose last block is 4 or 8 wide, and 1.048 to 1.060
+    // times in float32 at the same four. Only past a k of 64: with a k of 64 the same block reads
+    // 3.2 to 3.7 percent behind at three of the four in float16. A sliver 12 to
+    // 16 wide keeps the coarse block, which the 32 by 64 block reads 4 to 8
+    // percent behind in float32.
+    if (2 * m * n * k > BM_GEMM_TINY_FLOPS && k > 64 && narrow_side(m) &&
+        narrow_side(n)) {
+        return (bm_gemm_tile){32, 64, 16, 2, 2, 4, 1, 2};
+    }
     // In float16 the finer block steps through k 32 at a time, so a short k
     // that leaves its last step part used pays for the whole step: 832x832x40
     // reads 17 percent slower on it, 672x640x100 5 and 800x800x200 2, while
     // k of 64 reads 11 to 16 percent faster and k past 256 3 to 18.
-    const int fine_k = element_bytes == 4 || k % 32 == 0 || k > 256;
-    if (2 * m * n * k > BM_GEMM_TINY_FLOPS && fine_k && fine_side(m, limit) &&
-        fine_side(n, limit)) {
-        return element_bytes == 2 ? (bm_gemm_tile){32, 32, 32, 2, 2, 4, 1, 2}
-                                  : (bm_gemm_tile){32, 32, 16, 2, 2, 4, 1, 2};
+    const int f32 = element_bytes == 4;
+    const int fine_k = f32 || k % 32 == 0 || k > 256;
+    // Float32's finer block also wins on sides fine_side leaves alone whose last
+    // block is at least 20 wide: over sides 513 to 640, at most 10 blocks of 64,
+    // the coarse block takes 1.02 to 1.26 times as long, while past 10 blocks
+    // the coarse block is the faster one, by 4.3 percent at 664 cubed and 7.7
+    // at 728.
+    const int fine_m = fine_side(m, limit) || (f32 && wide_edge_side_f32(m));
+    const int fine_n = fine_side(n, limit) || (f32 && wide_edge_side_f32(n));
+    if (2 * m * n * k > BM_GEMM_TINY_FLOPS && fine_k && fine_m && fine_n) {
+        return f32 ? (bm_gemm_tile){32, 32, 16, 2, 2, 4, 1, 2}
+                   : (bm_gemm_tile){32, 32, 32, 2, 2, 4, 1, 2};
     }
     return (bm_gemm_tile){64, 64, 16, 2, 2, 4, 1, 2};
 }

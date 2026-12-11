@@ -214,9 +214,12 @@ microseconds with the array kernel, ours against MPS in the same loop:
 16x8x64 2x1 in float32 and 8x8x64 1x1 in float16; at most 40 million flops,
 the finest block below; float16 with k at most 32, 64x64x8 2x2; m and n at
 most 512, 32x32x32 2x2 in float16 with k past 256 and 32x32x16 2x2 otherwise;
-a product past 512 whose last block of 64 is whole or half used and whose grid
-a side is at most 13 blocks deep in float16 and 12 in float32, 32x32x32 2x2 in
-float16 and 32x32x16 2x2 in float32; otherwise 64x64x16 with 2x2. All use pad
+a product past 512 whose last block of 64 is a sliver — at most 10 blocks a side
+and a last one 4 or 8 wide — and a k past 64, 32x64x16 2x2; a product past 512
+whose last block of 64 is whole or half used and whose grid a side is at most 13
+blocks deep in float16 and 12 in float32, or in float32 at most 10 blocks deep
+with a last block 20 or more wide, 32x32x32 2x2 in float16 and 32x32x16 2x2 in
+float32; otherwise 64x64x16 with 2x2. All use pad
 4, swizzle 1 and two stages, and 8 where `bm_gemm_choose` widens the staged
 rows.
 
@@ -571,6 +574,142 @@ block wants at the k measured: 11.13 against 11.98 on the 16-deep block at
 544x544x64, 18.64 against 20.13 at 544x544x2000, and level at 544x544x300
 (36.69 against 36.52), so the band takes it without the coarse branch's test on
 k.
+
+### A sliver of a last block, and what the block beside it is worth
+
+The tables above take a side every 8 or every 4 and read its last block of 64
+only at the widths those steps give. A side that is 4 or 8 elements past a block
+boundary is the narrow end of the same question, and there the coarse block
+leaves a part pass 8 wide, whose restream of A and B is a fraction of a wave,
+while the grid it doubles is one more block row. The sweep: every side from 516
+to 640 in steps of 4 plus 664, 696 and 728, both precisions, one Release binary
+through `--tile` so a whole sweep comes from one process, ten blocks a side of
+C (64 by 64 by 16, 32 by 32 by 32 and 32 by 32 by 16, 32 by 64 by 16 and 64 by
+32 by 16 at 16 and 32 deep, and the half-width blocks at two simdgroups as well
+as four), two rounds in opposite order, every reading at the top GPU P-state
+and its power state recorded. Microseconds, the plan's own block against the
+halved one, both at the plan's own passes and split:
+
+| side | blocks | last block | float16 plan | 32x64 | float32 plan | 32x64 |
+|---|---|---|---|---|---|---|
+| 516 | 9 | 4 | 61.3 | **55.2** | 62.4 | **59.6** |
+| 520 | 9 | 8 | 56.9 | **53.5** | 62.4 | **58.8** |
+| 524 | 9 | 12 | 61.4 | 60.0 | 65.9 | 64.9 |
+| 528 | 9 | 16 | 56.6 | 56.5 | 63.0 | 68.2 |
+| 532 | 9 | 20 | 63.8 | 66.8 | 79.6 | 71.3 |
+| 536 | 9 | 24 | 58.6 | 66.5 | 74.1 | 70.9 |
+| 580 | 10 | 4 | 79.9 | **73.9** | 85.3 | **81.4** |
+| 584 | 10 | 8 | 75.2 | **71.8** | 85.2 | **81.2** |
+| 588 | 10 | 12 | 80.0 | 78.8 | 85.7 | 88.3 |
+| 592 | 10 | 16 | 74.8 | 72.2 | 84.5 | 91.6 |
+| 596 | 10 | 20 | 82.0 | 88.5 | 97.9 | 95.5 |
+| 600 | 10 | 24 | 77.1 | 87.8 | 92.6 | 95.0 |
+
+Four sides in the band of 513 to 640 have a last block 4 or 8 wide, and the
+halved block reads ahead of the coarse one at all four in both precisions: 516,
+520, 580 and 584. A last block of 12 or 16 is not a sliver any more, and one of
+20 or more belongs to the part pass the coarse block already takes. So
+`narrow_side` takes the 32 by 64 block past 512 for at most
+`BM_GEMM_NARROW_BLOCKS` (10) blocks of 64 with a last one no wider than
+`BM_GEMM_NARROW_EDGE` (8), and only past a k of 64: with a k of 64 the same
+block reads 3.2 to 3.7 percent behind at three of the four in float16
+(520x520x64 13.38 against 12.90, 516x516x64 13.79 against 13.33, 528x528x64
+13.33 against 12.92) and 11 percent ahead at 580x580x64 (14.46 against 16.04),
+which is one side of four and not a rule. A k past 64 pays the halved block at
+all four: 520x520x300 33.71 against 36.63, 516x516x300 35.00 against 39.60,
+580x580x300 42.00 against 45.79, 528x528x300 35.71 against 36.69, and at
+k of 2000 186.38 against 198.21, 190.50 against 205.88, 229.08 against 247.63
+and 198.79 against 198.31.
+
+**The float32 finer block past the last-block rule.** The same sweep reads the
+32 by 32 by 16 block of float32 ahead at thirteen more sides the last-block rule
+of the section above leaves on the coarse block, all of them at most 10 blocks
+of 64 a side with a last block at least 20 wide:
+
+| side | blocks | last block | coarse | 32x32x16 | ratio |
+|---|---|---|---|---|---|
+| 532 | 9 | 20 | 79.6 | **68.8** | 1.156 |
+| 536 | 9 | 24 | 74.1 | **68.8** | 1.078 |
+| 540 | 9 | 28 | 88.0 | **69.8** | 1.260 |
+| 596 | 10 | 20 | 97.9 | **91.1** | 1.074 |
+| 600 | 10 | 24 | 92.6 | 90.9 | 1.018 |
+| 604 | 10 | 28 | 107.2 | **92.1** | 1.164 |
+| 612 | 10 | 36 | 109.2 | **99.9** | 1.094 |
+| 616 | 10 | 40 | 108.5 | **99.2** | 1.094 |
+| 620 | 10 | 44 | 109.3 | **102.4** | 1.067 |
+| 624 | 10 | 48 | 107.8 | **100.5** | 1.073 |
+| 628 | 10 | 52 | 111.6 | **105.6** | 1.057 |
+| 632 | 10 | 56 | 111.0 | **105.2** | 1.055 |
+| 636 | 10 | 60 | 112.3 | **107.0** | 1.050 |
+
+Past 10 blocks a side it loses again: 664 cubed reads 118.0 against 113.0 and
+728 150.7 against 140.1, so `wide_edge_side_f32` stops at 10 blocks of 64 a
+side, as `narrow_side` does, and starts at a last block `BM_GEMM_WIDE_EDGE_F32`
+(20) wide. Float16
+keeps the coarse block at all thirteen: its finer block steps 32 deep, and there
+the doubled grid reads 5 to 9 percent behind (616 cubed 92.2 against 84.7).
+
+**Checked against main's own binary, alternating per shape.** Both precisions,
+main then this one then this one then main at each shape, 200 samples a reading
+(or 60 past a side of 1100 and 25 past 2100), one hold, every reading at the top
+GPU P-state. Ratio is this branch over main, so below 1 is faster here.
+
+| shape | float16 | float32 |
+|---|---|---|
+| 513 cubed | **0.900** | **0.955** |
+| 516 cubed | **0.902** | **0.957** |
+| 520 cubed | **0.932** | **0.945** |
+| 536 cubed | 0.999 | **0.931** |
+| 580 cubed | **0.923** | **0.958** |
+| 584 cubed | **0.951** | **0.951** |
+| 600 cubed | 1.003 | 1.005 |
+| 528 cubed | 1.001 | 1.000 |
+| 560 cubed | 0.999 | 1.000 |
+| 640 cubed | 1.000 | 0.999 |
+| 700 cubed | 1.000 | 0.999 |
+| 800 cubed | 1.000 | 0.999 |
+| 832 cubed | 1.000 | 1.000 |
+| 1000 cubed | 1.000 | 1.000 |
+| 1024 cubed | 1.000 | 1.000 |
+| 1100x900x700 | 1.000 | 1.002 |
+| 2048 cubed | 1.000 | 1.000 |
+| 4096 cubed | 1.000 | 1.000 |
+| 512x512x2048 | 1.000 | 1.001 |
+| 4096x4096x17 | 1.000 | 0.991 |
+| 513x513x17 | 0.994 | 1.006 |
+| 700x500x40 | 1.011 | 1.003 |
+| 512 cubed | 0.998 | 0.997 |
+| 256 cubed | 0.994 | 1.012 |
+| 64 cubed | 1.024 | 0.984 |
+
+Thirteen shapes the two rules change, drawn from a fixed seed over sides 513 to
+832 and k of 40 to 2000, every one of them faster here, all in float32 because
+the sliver band is only the sides 513 to 520 and 577 to 584: 736x597x356 0.964,
+625x624x1601 0.938, 768x596x1986 0.922, 736x602x449 0.882, 534x561x95 0.860,
+614x637x762 0.932, 576x537x183 0.856, 533x537x938 0.786, 598x571x258 0.926,
+552x636x1648 0.990, and the float16 sliver band 519x581x300 0.952, 516x583x2000
+0.995, 580x520x150 0.995, and two more in that band read level: 520x584x520
+1.004 and 519x579x1000 0.986 in float16.
+
+**The one loss.** 600 cubed in float32 reads 91.04 against main's 90.58, 0.5
+percent behind, in both readings of the pair. It is the only side of the
+thirteen in the sweep that `wide_edge_side_f32` reaches and that loses, and it is left on the finer block
+because the other twelve read 5 to 26 percent ahead; a rule that also demanded
+a last block 28 wide at 10 blocks a side would drop 596 cubed's 7.4 percent to
+lose this one. The smallest difference these pairs resolve is about 0.5 percent.
+
+**What it does for the gap.** MPS timed beside this branch's kernel in one
+process, 200 samples a reading, every reading at the top GPU P-state; ours is
+the alternating hold's time for each binary. MPS over ours, so above 1 is ours
+faster:
+
+| shape | float16 before | float16 now | float32 before | float32 now |
+|---|---|---|---|---|
+| 513 cubed | 0.78 | **0.86** | 0.89 | **0.94** |
+| 520 cubed | 0.84 | **0.90** | 0.90 | **0.96** |
+| 536 cubed | 0.86 | 0.86 | 0.79 | **0.85** |
+| 580 cubed | 0.81 | **0.87** | 0.99 | **1.03** |
+| 600 cubed | 0.89 | 0.89 | 0.93 | 0.92 |
 
 ## A small product: a block of C a simdgroup
 

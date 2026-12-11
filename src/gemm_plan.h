@@ -65,6 +65,25 @@ extern "C" {
 #define BM_GEMM_FINE_BLOCKS_F16 13u
 #define BM_GEMM_FINE_BLOCKS_F32 12u
 
+// The most blocks of 64 a product's side may give and still take the 32 by 64
+// block, and the widest last block it may leave: past 512 at most 10 blocks of
+// 64 with a last one no wider than 8. A sliver that narrow leaves a part tile
+// 8 wide, whose restream of A and B is under a wave, and the block halved along
+// one side is what the sweep in docs/gpu-gemm.md reads 5 to 11 percent ahead on
+// in both precisions. A last block of 12 to 16 is not: the 32 by 64 block reads
+// 4 to 8 percent behind it in float32, and one of 20 or more 5 to 12 behind in
+// both.
+#define BM_GEMM_NARROW_BLOCKS 10u
+#define BM_GEMM_NARROW_EDGE 8u
+
+// The most blocks of 64 a float32 product's side may give, and the narrowest
+// last block, for the 32 by 32 block to win past the last-block rule above:
+// float32's block covers a wider last block better than its coarse one does,
+// 2 to 26 percent over sides 513 to 640 that fine_side leaves alone, and loses
+// past 10 blocks a side (664 cubed 4.3 percent, 728 7.7).
+#define BM_GEMM_WIDE_BLOCKS_F32 10u
+#define BM_GEMM_WIDE_EDGE_F32 20u
+
 // How one threadgroup of the GEMM kernel covers C = A B, all row-major.
 // The threadgroup computes a bm by bn block of C, stepping through k bk at a
 // time: it stages a bm by bk block of A and a bk by bn block of B in

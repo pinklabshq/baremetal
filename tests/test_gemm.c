@@ -344,16 +344,38 @@ static void test_choose(void)
         CHECK(bm_gemm_choose(736, 736, 736, bytes).bm == 32);
         CHECK(bm_gemm_choose(544, 736, 544, bytes).bm == 32);
         // A last block of 64 less than half used leaves the coarse block the
-        // cheaper of the two for both precisions.
-        CHECK(bm_gemm_choose(600, 600, 600, bytes).bm == 64);
-        CHECK(bm_gemm_choose(520, 520, 520, bytes).bm == 64);
+        // cheaper of the two in float16, and in float32 from the width a part
+        // pass is worth its restream up.
+        CHECK(bm_gemm_choose(600, 600, 600, 2).bm == 64);
+        CHECK(bm_gemm_choose(600, 600, 600, 4).bm == 32);
         CHECK(bm_gemm_choose(720, 720, 720, bytes).bm == 64);
+        CHECK(bm_gemm_choose(664, 664, 664, 4).bm == 64);
         // So does a grid past the last side the finer block wins on.
         CHECK(bm_gemm_choose(1000, 1000, 1000, bytes).bm == 64);
         CHECK(bm_gemm_choose(1024, 1024, 1024, bytes).bm == 64);
         // One side inside a single 512 square still reads A and B once per
         // block row or column of the coarse block.
         CHECK(bm_gemm_choose(512, 560, 560, bytes).bm == 64);
+    }
+    // A side whose last block of 64 is a sliver takes the 32 by 64 block, which
+    // halves the work its edge leaves and costs little to restream.
+    for (uint32_t bytes = 2; bytes <= 4; bytes += 2) {
+        bm_gemm_tile tile = bm_gemm_choose(520, 520, 520, bytes);
+        CHECK(tile.bm == 32 && tile.bn == 64 && tile.bk == 16);
+        CHECK(tile.sg_m == 2 && tile.sg_n == 2 && tile.stages == 2);
+        CHECK(bm_gemm_choose(516, 516, 400, bytes).bn == 64);
+        CHECK(bm_gemm_choose(580, 580, 2000, bytes).bn == 64);
+        CHECK(bm_gemm_choose(584, 584, 300, bytes).bn == 64);
+        // A last block of 12 or 16 is wide enough for the part pass to pay and
+        // too wide for the halved block to save, so both keep the coarse one.
+        CHECK(bm_gemm_choose(524, 524, 524, bytes).bm == 64);
+        CHECK(bm_gemm_choose(528, 528, 528, bytes).bm == 64);
+        // So does a k of 64, where the halved block reads behind, a grid past 10
+        // blocks a side, and one side of a sliver.
+        CHECK(bm_gemm_choose(580, 580, 64, bytes).bm == 64);
+        CHECK(bm_gemm_choose(644, 644, 644, bytes).bm == 64);
+        CHECK(bm_gemm_choose(577, 577, 64, bytes).bm == 64);
+        CHECK(bm_gemm_choose(520, 560, 520, bytes).bm == 64);
     }
     CHECK(bm_gemm_choose(832, 832, 832, 2).bm == 32);
     CHECK(bm_gemm_choose(832, 832, 832, 4).bm == 64);
@@ -434,7 +456,7 @@ static void test_tiny(void)
     // Past BM_GEMM_TINY_FLOPS the deeper block's reuse wins again: 512 cubed is
     // 268 million flops.
     CHECK(bm_gemm_choose(512, 512, 512, 4).bm == 32);
-    CHECK(bm_gemm_choose(600, 600, 600, 4).bm == 64);
+    CHECK(bm_gemm_choose(720, 720, 720, 4).bm == 64);
     // A product whose block already fills the grid keeps it: 640 by 640 gives
     // 100 blocks of 64 in float16 with a k of 20.
     tile = bm_gemm_choose(640, 640, 20, 2);
