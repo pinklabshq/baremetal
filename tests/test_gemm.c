@@ -400,6 +400,26 @@ static void test_tiny(void)
     }
 }
 
+// An override makes every product take the tile it names, and clearing it hands
+// the choice back: a sweep of alternatives then runs in one process.
+static void test_tile_override(void)
+{
+    const bm_gemm_tile swept = {64, 64, 32, 2, 2, 8, 4, 2};
+    const bm_gemm_tile before = bm_gemm_choose(1000, 1000, 1000, 2);
+    bm_gemm_tile held;
+    CHECK(bm_gemm_tile_override_get(&held) == 0);
+    bm_gemm_tile_override_set(&swept);
+    CHECK(bm_gemm_tile_override_get(&held) == 1);
+    CHECK(memcmp(&held, &swept, sizeof swept) == 0);
+    bm_gemm_tile taken = bm_gemm_choose(1000, 1000, 1000, 2);
+    CHECK(memcmp(&taken, &swept, sizeof swept) == 0);
+    CHECK(bm_gemm_choose(64, 64, 64, 4).bm == 64);
+    bm_gemm_tile_override_set(NULL);
+    CHECK(bm_gemm_tile_override_get(&held) == 0);
+    taken = bm_gemm_choose(1000, 1000, 1000, 2);
+    CHECK(memcmp(&taken, &before, sizeof before) == 0);
+}
+
 static int run_unit(void)
 {
     test_tile_check();
@@ -408,6 +428,7 @@ static int run_unit(void)
     test_tiny();
     test_cover();
     test_choose();
+    test_tile_override();
     if (failures == 0) {
         printf("test_gemm: all checks passed\n");
     }

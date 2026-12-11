@@ -116,9 +116,32 @@ static bm_gemm_tile coarse_tile(uint64_t m, uint64_t n, uint64_t k,
     return (bm_gemm_tile){64, 64, 16, 2, 2, 4, 1, 2};
 }
 
+// The tile bm_gemm_tile_override_set was handed, if any.
+static bm_gemm_tile override_tile;
+static int override_set;
+
+void bm_gemm_tile_override_set(const bm_gemm_tile *tile)
+{
+    override_set = tile != NULL;
+    if (tile != NULL) {
+        override_tile = *tile;
+    }
+}
+
+int bm_gemm_tile_override_get(bm_gemm_tile *tile)
+{
+    if (tile != NULL && override_set) {
+        *tile = override_tile;
+    }
+    return override_set;
+}
+
 bm_gemm_tile bm_gemm_choose(uint64_t m, uint64_t n, uint64_t k,
                             uint32_t element_bytes)
 {
+    if (override_set) {
+        return override_tile;
+    }
     bm_gemm_tile tile = coarse_tile(m, n, k, element_bytes);
     // A block that already steps deeper than 16 through a long k keeps it:
     // 200x200x400 in float16 read 15.7 us on its 32-deep 32 by 32 block and

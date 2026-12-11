@@ -92,6 +92,16 @@ uint32_t bm_gemm_tile_memory(const bm_gemm_tile *tile, uint32_t element_bytes);
 bm_gemm_tile bm_gemm_choose(uint64_t m, uint64_t n, uint64_t k,
                             uint32_t element_bytes);
 
+// Makes every product take tile instead of the one bm_gemm_choose would pick,
+// or hands the choice back with tile NULL. A sweep of alternatives then runs in
+// one process, which is what makes its readings comparable. The tile still has
+// to pass bm_gemm_tile_check for the element size it is built for.
+void bm_gemm_tile_override_set(const bm_gemm_tile *tile);
+
+// Copies the tile an override names into tile and returns 1, or returns 0 and
+// leaves tile alone when there is no override.
+int bm_gemm_tile_override_get(bm_gemm_tile *tile);
+
 // Whether a product runs on the direct kernel instead of a staged tile: every
 // side at most BM_GEMM_SMALL_SIDE and a whole number of 8 by 8 matrices, in
 // float32. Such a product is a few blocks of C, too few to fill the staged

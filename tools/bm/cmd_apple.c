@@ -8,6 +8,7 @@
 
 #include "apple.h"
 #include "apple_gap.h"
+#include "gemm_plan.h"
 
 #include <baremetal/device.h>
 #include <baremetal/gpu_cache.h>
@@ -110,7 +111,8 @@ static void apple_usage(FILE *out)
     fprintf(out,
             "usage: bm apple <case>... | all | list [--size <s>]... "
             "[--reps <n>] [--quick]\n"
-            "                [--json-out <file>]\n\n%s.\n\n"
+            "                [--json-out <file>]\n"
+            "                [--tile bm,bn,bk,sg_m,sg_n,pad,swizzle,stages]\n\n%s.\n\n"
             "Runs each case at each size and checks its output against a CPU\n"
             "reference: bit for bit for adds and copies, inside the "
             "first-order\nsummation bound k * u * sum|ab| + u_out * |ref| for "
@@ -146,7 +148,11 @@ static void apple_usage(FILE *out)
             "  --reps <n>        exactly n samples after 5 warmup calls\n"
             "                    (default: at least 30 samples and 200 ms)\n"
             "  --quick           each case at one small size, 10 samples\n"
-            "  --json-out <file> write every result as a results document\n\n"
+            "  --json-out <file> write every result as a results document\n"
+            "  --tile <block>    run gemm.ours on this bm,bn,bk,sg_m,sg_n,pad,\n"
+            "                    swizzle,stages instead of the block it\n"
+            "                    chooses, so a sweep of alternatives stays in\n"
+            "                    one process\n\n"
             "cases and their default sizes:\n",
             cmd_apple_summary, BM_APPLE_SAXPY_GBS, BM_APPLE_CPU_GBS,
             BM_APPLE_PEAK_GBS);
@@ -532,6 +538,38 @@ static int write_document(const char *path, const apple_session *session)
     return 1;
 }
 
+// Reads "bm,bn,bk,sg_m,sg_n,pad,swizzle,stages" into tile. Returns 1 when all
+// eight fields are there and a kernel can be built for the tile in at least one
+// precision.
+static int parse_tile(const char *value, bm_gemm_tile *tile)
+{
+    uint32_t field[8];
+    const char *p = value;
+    for (int i = 0; i < 8; i++) {
+        char *end = NULL;
+        if (*p < '0' || *p > '9') {
+            return 0;
+        }
+        errno = 0;
+        unsigned long n = strtoul(p, &end, 10);
+        if (end == p || errno != 0 || n > 4096) {
+            return 0;
+        }
+        field[i] = (uint32_t)n;
+        if (i < 7 ? *end != ',' : *end != '\0') {
+            return 0;
+        }
+        p = end + 1;
+    }
+    *tile = (bm_gemm_tile){
+        .bm = field[0], .bn = field[1],      .bk = field[2],
+        .sg_m = field[3], .sg_n = field[4],  .pad = field[5],
+        .swizzle = field[6], .stages = field[7],
+    };
+    return bm_gemm_tile_check(tile, 2) == BM_OK ||
+           bm_gemm_tile_check(tile, 4) == BM_OK;
+}
+
 int cmd_apple(int argc, char **argv)
 {
     const apple_case *chosen[CASE_COUNT];
@@ -539,6 +577,8 @@ int cmd_apple(int argc, char **argv)
     char sizes[512] = "";
     const char *json_path = NULL;
     int quick = 0;
+    bm_gemm_tile tile;
+    int have_tile = 0;
     apple_session session = {0};
     for (int i = 0; i < argc; i++) {
         const char *arg = argv[i];
@@ -606,6 +646,15 @@ int cmd_apple(int argc, char **argv)
                 return 2;
             }
             session.reps = (uint32_t)reps;
+        } else if (strcmp(arg, "--tile") == 0) {
+            if (!parse_tile(value, &tile)) {
+                fprintf(stderr, "bm: apple: --tile wants "
+                                "bm,bn,bk,sg_m,sg_n,pad,swizzle,stages, not "
+                                "'%s'\n",
+                        value);
+                return 2;
+            }
+            have_tile = 1;
         } else if (strcmp(arg, "--json-out") == 0) {
             json_path = value;
         } else {
@@ -622,6 +671,7 @@ int cmd_apple(int argc, char **argv)
     if (quick && session.reps == 0) {
         session.reps = 10;
     }
+    bm_gemm_tile_override_set(have_tile ? &tile : NULL);
 
     int exit_code = EXIT_SUCCESS;
     char message[512] = "";
