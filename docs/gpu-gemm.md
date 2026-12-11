@@ -399,59 +399,109 @@ tile and read 1.01 and 0.94 of MPS (see the tables below).
 ## Against MPS and MPSGraph
 
 One `bm apple` run per shape and precision, three rounds, `--reps 200`, ours,
-MPS and MPSGraph at Level0 in the same process, 13 shapes the case table names
-for every GEMM case. Times are the median of the three rounds' medians and
-"MPS/ours" and "L0/ours" are the other library's time over ours, so above 1
-ours is faster. A `*` marks a row where one of the three sides was below the
-top GPU P-state in one of its three rounds — the JSON holds each pass's
-residency — so read that row as a shape, not a ratio; every other row ran at
-P15 throughout. MPS is timed from GPU timestamps and MPSGraph from the caller's
-side, so the Level0 column carries one launch, about 100 µs.
+MPS and MPSGraph at Level0 in the same process, the 13 shapes the case table
+names for every GEMM case and 9 more: 520³, 528³, 600³, 900³, 1040³,
+1100x900x700, 2000³, 2049³ and 3088³, the shapes the part passes and the fine
+blocks moved. Times are the median of the three rounds' medians and "MPS/ours"
+and "L0/ours" are the other library's time over ours, so above 1 ours is
+faster. A `*` marks a row where one of the three sides was below the top GPU
+P-state in one of its three rounds — the JSON holds each pass's residency — so
+read that row as a shape, not a ratio; every other row ran at P15 throughout.
+MPS is timed from GPU timestamps and MPSGraph from the caller's side, so the
+Level0 column carries one launch, about 100 µs.
 
 float32:
 
 | size | ours | MPS | MPSGraph L0 | MPS/ours | L0/ours | ours TFLOPS | MPS TFLOPS |
 |---|---|---|---|---|---|---|---|
-| 64³ | 4.98 µs | 5.42 µs | 122.3 µs | 1.09 | 24.6 | 0.105 | 0.097 |
-| 128³ | 7.17 µs | 7.25 µs | 121.3 µs | 1.01 | 16.9 | 0.585 | 0.579 |
-| 256³* | 12.75 µs | 12.83 µs | 128.8 µs | 1.01 | 10.1 | 2.632 | 2.615 |
-| 512³ | 54.25 µs | 51.00 µs | 170.2 µs | 0.94 | 3.14 | 4.948 | 5.263 |
-| 1024³ | 338.0 µs | 330.3 µs | 486.5 µs | 0.977 | 1.44 | 6.353 | 6.503 |
-| 2048³ | 2.577 ms | 2.515 ms | 2.734 ms | 0.976 | 1.06 | 6.667 | 6.831 |
-| 4096³ | 20.13 ms | 19.91 ms | 20.09 ms | 0.989 | 1.00 | 6.826 | 6.902 |
-| 1x4096x4096 | 260.0 µs | 262.6 µs | 420.2 µs | 1.01 | 1.62 | 0.129 | 0.128 |
-| 8x4096x4096 | 251.1 µs | 290.8 µs | 418.4 µs | 1.16 | 1.67 | 1.069 | 0.923 |
-| 4096x3x4096 | 277.5 µs | 259.2 µs | 396.0 µs | 0.93 | 1.43 | 0.363 | 0.388 |
-| 4096x4096x17 | 269.4 µs | 262.8 µs | 432.3 µs | 0.975 | 1.60 | 2.118 | 2.171 |
-| 1000³ | 340.4 µs | 328.3 µs | 482.2 µs | 0.965 | 1.42 | 5.876 | 6.092 |
-| 4097³ | 21.79 ms | 20.89 ms | 21.46 ms | 0.959 | 0.98 | 6.313 | 6.585 |
+| 64³ | 5.00 µs | 5.12 µs | 126.85 µs | 1.025 | 25.4 | 0.105 | 0.102 |
+| 128³ | 7.17 µs | 7.00 µs | 123.83 µs | 0.977 | 17.3 | 0.585 | 0.599 |
+| 256³ | 12.75 µs | 12.62 µs | 130.42 µs | 0.990 | 10.2 | 2.632 | 2.658 |
+| 512³ | 54.12 µs | 50.96 µs | 171.04 µs | 0.941 | 3.16 | 4.960 | 5.268 |
+| 1024³ | 338.38 µs | 330.04 µs | 456.83 µs | 0.975 | 1.35 | 6.346 | 6.507 |
+| 2048³ | 2.578 ms | 2.514 ms | 2.739 ms | 0.975 | 1.06 | 6.665 | 6.833 |
+| 4096³ | 20.137 ms | 19.889 ms | 20.123 ms | 0.988 | 1.00 | 6.825 | 6.910 |
+| 1x4096x4096* | 259.17 µs | 251.50 µs | 416.56 µs | 0.970 | 1.61 | 0.129 | 0.133 |
+| 8x4096x4096 | 240.27 µs | 271.08 µs | 436.94 µs | 1.128 | 1.82 | 1.117 | 0.990 |
+| 4096x3x4096* | 274.75 µs | 237.38 µs | 403.62 µs | 0.864 | 1.47 | 0.366 | 0.424 |
+| 4096x4096x17* | 268.25 µs | 265.79 µs | 437.75 µs | 0.991 | 1.63 | 2.126 | 2.146 |
+| 1000³* | 341.08 µs | 328.21 µs | 488.50 µs | 0.962 | 1.43 | 5.864 | 6.094 |
+| 4097³ | 21.649 ms | 20.884 ms | 21.475 ms | 0.965 | 0.99 | 6.353 | 6.586 |
+| 520³* | 62.62 µs | 55.92 µs | 213.42 µs | 0.893 | 3.41 | 4.490 | 5.029 |
+| 528³* | 63.25 µs | 55.88 µs | 212.21 µs | 0.883 | 3.36 | 4.654 | 5.269 |
+| 600³* | 91.04 µs | 84.10 µs | 241.65 µs | 0.924 | 2.65 | 4.745 | 5.136 |
+| 900³ | 246.67 µs | 249.75 µs | 410.08 µs | 1.012 | 1.66 | 5.911 | 5.838 |
+| 1040³ | 373.62 µs | 359.92 µs | 523.56 µs | 0.963 | 1.40 | 6.021 | 6.251 |
+| 1100x900x700* | 230.62 µs | 245.88 µs | 406.65 µs | 1.066 | 1.76 | 6.010 | 5.637 |
+| 2000³ | 2.443 ms | 2.431 ms | 2.651 ms | 0.995 | 1.09 | 6.550 | 6.583 |
+| 2049³ | 2.725 ms | 2.628 ms | 2.899 ms | 0.965 | 1.06 | 6.315 | 6.546 |
+| 3088³ | 8.858 ms | 8.811 ms | 9.031 ms | 0.995 | 1.02 | 6.649 | 6.684 |
 
 float16:
 
 | size | ours | MPS | MPSGraph L0 | MPS/ours | L0/ours | ours TFLOPS | MPS TFLOPS |
 |---|---|---|---|---|---|---|---|
-| 64³* | 5.04 µs | 4.77 µs | 122.9 µs | 0.95 | 24.4 | 0.104 | 0.110 |
-| 128³ | 6.38 µs | 6.42 µs | 124.0 µs | 1.01 | 19.5 | 0.658 | 0.654 |
-| 256³* | 12.25 µs | 10.38 µs | 129.5 µs | 0.85 | 10.6 | 2.739 | 3.234 |
-| 512³ | 45.54 µs | 42.62 µs | 161.7 µs | 0.94 | 3.55 | 5.894 | 6.298 |
-| 1024³ | 305.0 µs | 296.3 µs | 451.7 µs | 0.971 | 1.48 | 7.040 | 7.247 |
-| 2048³ | 2.320 ms | 2.269 ms | 2.469 ms | 0.978 | 1.06 | 7.406 | 7.573 |
-| 4096³ | 18.08 ms | 18.10 ms | 18.31 ms | 1.001 | 1.01 | 7.600 | 7.594 |
-| 1x4096x4096 | 124.3 µs | 135.5 µs | 287.0 µs | 1.09 | 2.31 | 0.270 | 0.248 |
-| 8x4096x4096 | 122.9 µs | 165.1 µs | 316.8 µs | 1.34 | 2.58 | 2.185 | 1.626 |
-| 4096x3x4096 | 133.1 µs | 127.5 µs | 277.2 µs | 0.96 | 2.08 | 0.756 | 0.789 |
-| 4096x4096x17 | 164.0 µs | 158.8 µs | 320.3 µs | 0.968 | 1.95 | 3.477 | 3.593 |
-| 1000³ | 308.3 µs | 286.3 µs | 441.7 µs | 0.929 | 1.43 | 6.487 | 6.986 |
-| 4097³ | 18.77 ms | 19.13 ms | 24.73 ms | 1.02 | 1.32 | 7.327 | 7.191 |
+| 64³ | 4.67 µs | 4.62 µs | 123.33 µs | 0.991 | 26.4 | 0.112 | 0.113 |
+| 128³ | 6.00 µs | 6.00 µs | 120.71 µs | 1.000 | 20.1 | 0.699 | 0.699 |
+| 256³ | 11.88 µs | 10.08 µs | 127.98 µs | 0.849 | 10.8 | 2.826 | 3.328 |
+| 512³ | 45.04 µs | 42.38 µs | 161.58 µs | 0.941 | 3.59 | 5.960 | 6.335 |
+| 1024³ | 304.79 µs | 296.21 µs | 420.29 µs | 0.972 | 1.38 | 7.046 | 7.250 |
+| 2048³ | 2.319 ms | 2.268 ms | 2.485 ms | 0.978 | 1.07 | 7.408 | 7.576 |
+| 4096³ | 18.079 ms | 18.122 ms | 18.346 ms | 1.002 | 1.01 | 7.602 | 7.584 |
+| 1x4096x4096 | 123.60 µs | 127.12 µs | 288.63 µs | 1.028 | 2.34 | 0.271 | 0.264 |
+| 8x4096x4096 | 122.67 µs | 158.96 µs | 321.83 µs | 1.296 | 2.62 | 2.188 | 1.689 |
+| 4096x3x4096 | 130.42 µs | 124.62 µs | 281.96 µs | 0.956 | 2.16 | 0.772 | 0.808 |
+| 4096x4096x17 | 162.62 µs | 157.75 µs | 330.29 µs | 0.970 | 2.03 | 3.508 | 3.616 |
+| 1000³ | 308.10 µs | 286.00 µs | 446.48 µs | 0.928 | 1.45 | 6.491 | 6.993 |
+| 4097³ | 18.630 ms | 19.072 ms | 24.207 ms | 1.024 | 1.30 | 7.383 | 7.212 |
+| 520³ | 57.08 µs | 47.75 µs | 203.96 µs | 0.837 | 3.57 | 4.926 | 5.889 |
+| 528³ | 56.67 µs | 49.62 µs | 200.35 µs | 0.876 | 3.54 | 5.195 | 5.932 |
+| 600³ | 77.25 µs | 68.83 µs | 222.79 µs | 0.891 | 2.88 | 5.592 | 6.276 |
+| 900³ | 232.38 µs | 211.56 µs | 371.42 µs | 0.910 | 1.60 | 6.274 | 6.892 |
+| 1040³ | 329.88 µs | 319.38 µs | 480.06 µs | 0.968 | 1.46 | 6.820 | 7.044 |
+| 1100x900x700* | 222.81 µs | 215.38 µs | 374.67 µs | 0.967 | 1.68 | 6.220 | 6.435 |
+| 2000³ | 2.164 ms | 2.298 ms | 2.502 ms | 1.062 | 1.16 | 7.394 | 6.962 |
+| 2049³ | 2.414 ms | 2.702 ms | 3.248 ms | 1.119 | 1.35 | 7.128 | 6.367 |
+| 3088³ | 7.821 ms | 8.272 ms | 8.483 ms | 1.058 | 1.08 | 7.530 | 7.120 |
 
-MPS remains Apple's best GPU GEMM here. Ours is level or ahead at 64³ and 128³
-in both precisions, ahead at 4096³ in float16 and at 4097³ in float16 and
-float32, and at the two broadband shapes of one and eight rows. It is 2 to 3
-percent behind at 4096³ in float32, 1024³, 2048³ and 4096x4096x17 in both
-precisions, 6 percent at 4096x4097 float32, and furthest behind at the float16
-mid cubes: 512³ 0.94 and 1000³ 0.93, where MPS reads 6.99 TFLOPS of the peak's
-7.91 against our 6.49. Above 1024³ both libraries are inside 3 percent of each
-other everywhere except 512³ and 4096x3x4096.
+MPS remains Apple's best GPU GEMM here, and the shape of the gap has not moved
+with the part passes: ours is level or ahead at 64³ and 128³ in both
+precisions, ahead at 4096³ in float16 and at 4097³ in float16, at the two
+broadband shapes of one and eight rows, and at every shape the part passes
+reduced to its restream alone (2049³ and 2000³ in float16, 1100x900x700 in
+float32). It is 1 to 4 percent behind the big cubes in float32, 3 percent at
+1024³ and 2048³ in both precisions, and furthest behind on the products whose
+edge is too wide to narrow and small enough for the padding to show: 520³ and
+528³ 0.84 to 0.89, 600³ 0.89 to 0.92, 900³ 0.91 in float16 and 1.01 in
+float32. Above 1024³ the two libraries are inside 4 percent of each other
+everywhere except 4096x3x4096.
+
+**Furthest behind, MPS over ours, float16 unless marked.** Each line is the
+row's ratio and what the sections below already know about it.
+
+| rank | shape | MPS/ours | what the gap is |
+|---|---|---|---|
+| 1 | 520³ f16 | 0.837 | the mid-cube float16 k loop: ours reads 4.93 TFLOPS against MPS's 5.89, and the 512³ it rounds up to costs 45.0 µs of its 57.1 |
+| 2 | 256³ f16 | 0.849 | dispatch and tail: 11.9 µs holds a 3.2 µs dispatch plus the last wave of a 64-threadgroup grid |
+| 3 | 4096x3x4096 f32* | 0.864 | one round at P4; a 3-column product stores 3 rows of C per block and reads B 4096 times |
+| 4 | 528³ f16 | 0.876 | the same mid-cube gap as 520³, one block further into the grid |
+| 5 | 528³ f32* | 0.883 | MPS read its time at OFF in round 1, so the pair is a shape, not a ratio |
+| 6 | 600³ f16 | 0.891 | mid cube again: 77.2 µs where MPS reads 6.28 TFLOPS against our 5.59 |
+| 7 | 520³ f32* | 0.893 | one MPSGraph round at OFF; ours 4.49 TFLOPS is the float32 mid cube |
+| 8 | 900³ f16 | 0.910 | 27 blocks a side, 6.27 TFLOPS against 6.89: still the k loop, not the grid |
+
+**Furthest ahead, MPS over ours.** Ours is faster on all of these.
+
+| rank | shape | MPS/ours | why |
+|---|---|---|---|
+| 1 | 8x4096x4096 f16 | 1.296 | MPS reads 1.69 TFLOPS where ours reads 2.19 on a product whose C is a single block row of eight |
+| 2 | 8x4096x4096 f32 | 1.128 | the same shape in float32: 271.1 µs against our 240.3 |
+| 3 | 2049³ f16 | 1.119 | 2049 is 32 blocks of 64 plus one: our part passes run beside the main pass and MPS reads 2.702 ms |
+| 4 | 1100x900x700 f32* | 1.066 | the narrow-edge split in float32 (900 is 14 blocks plus 4); one MPSGraph round at OFF does not touch the MPS column |
+| 5 | 2000³ f16 | 1.062 | 2000 is 31 blocks plus 16, and its parts narrow to 16: 2.164 ms against MPS's 2.298 |
+| 6 | 3088³ f16 | 1.058 | 3088 is 48 blocks plus 16 in every dimension, so all three parts narrow |
+| 7 | 1x4096x4096 f16 | 1.028 | one row of C: MPS spends 127.1 µs where ours spends 123.6 |
+| 8 | 64³ f32 | 1.025 | both libraries are dispatch-bound: 5.00 µs against 5.12, and MPSGraph's Level0 is 25 times that |
 
 **Ours against ours, one process at a time, alternating binaries.** The
 comparison that needs no second library, and the one this branch's change was
@@ -488,7 +538,7 @@ as main.
 whole blocks divides evenly and the two part passes run tiles 8 wide. Its 0.2
 and 0.3 percent, like 33x65x17's 3.3 and 300x200x9 float16's 2.6 in the other
 direction, are what the same kernel reads from one binary to the next; at 4 to
-6 µs that is the band S35 and S36 both record.
+6 µs that is the band earlier interleaved runs on these shapes record.
 
 A first version took the per-vector check in every kernel. It read the same
 1.5 to 2.2 percent faster on the ragged products, but 2 to 5 percent slower on
@@ -754,7 +804,7 @@ by 96, 176 blocks, reads 358.4 and 361.4; 64 by 112, 144 blocks, 377.6 and
 saves; each simdgroup of the wider blocks holds 20, 24 or 28 sums against 16,
 which is the likely cost, though these readings do not separate it from the
 staging. At 512x512x2048 the same three read 288.6, 277.6 and 335.3 against the
-32 by 32 by 32 block's 202.7. The coordinator re-read 64 by 80 at 1000³ against
+32 by 32 by 32 block's 202.7. A second hold re-read 64 by 80 at 1000³ against
 the plan's block in three alternations: 348.9 µs against 308.4.
 
 ### Part passes beside the main pass, and what they win
@@ -800,7 +850,7 @@ samples a reading except where noted, every reading at the top power state:
 | 4097³ | float32 | 21787.50 µs | **21659.92** | 1.006 |
 
 Every pair above that moved did so in the same direction in all five
-alternations, and the coordinator's own hold against a fresh main binary
+alternations, and a second hold against a fresh main binary
 reads the same ratios to within 1 percent: 520³ 56.88 µs against 71.42
 in float16 and 62.25 against 81.75 in float32, 2049³ 2.413 ms against 2.544 and
 2.724 against 2.878, 900³ 232.25 against 268.25 and 246.33 against 288.38. The products the rule does not move read within 1 percent of
@@ -877,18 +927,55 @@ number of 64-blocks plus the edge:
 | 4136 | 40 | 18959.7 / **18945.2** | **21340** / 21360 |
 | 4152 | 56 | 19034.3 / **19021.2** | **21396** / 21419 |
 
-Two things in that table set the rule. A part the tile cannot narrow to
-saves no padding (its blocks multiply what the fold's do), and from a side of
-1024 up a product with two such parts loses 1.3 to 10.6 percent in both
-precisions when it splits; below that it wins 1 to 2.9 percent in float16 and
-loses in float32. That is the rule the plan already had, and the sweep leaves
-it: a product whose parts are both wider than half the tile folds. Where only
-one part narrows, the split can still win, and not because the padding is
-saved: 776x808x776 float16 reads 157.4 µs split against 173.2 folded, and its
-wide part multiplies the padding anyway. The narrowed pass is cheap enough to
-fill the wave the main pass leaves empty, which is worth more than the second
-dispatch costs. So one narrowable part is enough to weigh the split, which is
-what the plan does.
+A part the tile cannot narrow to saves no padding — its blocks multiply what
+the fold's do — so the plan used to fold it whatever the shape. The sweep above
+says that is right in float32 and wrong in float16, where it is the size of the
+fold's grid, not the edge, that decides: every float16 cube of 552 to 824 reads
+0.4 to 13.7 percent faster with the part passes and every one from 872 up 5.2
+to 13.4 percent slower, and the flops the padding costs say nothing about
+either (they run at the same ratio, 0.83, at every one of those sides). What
+changes is how much of the GPU the part blocks find idle: a square grid of at
+most 13 by 13 blocks of the 64-wide tile leaves a wave partly free for them,
+and one of 14 by 14 or more does not. Where only one part narrows, the split can still win,
+and not because the padding is saved: 776x808x776 float16 reads 157.4 µs split
+against 173.2 folded, and its wide part multiplies the padding anyway. So one
+narrowable part is enough to weigh the split, which is what the plan does.
+
+**The float16 wide-edge sweep, and the grid it turns on.** Sides are a whole
+number of 64-blocks plus an edge of 40, 48 or 56, the edges too wide for the
+tile to narrow to; fold against part passes, two readings each, interleaved in
+one binary, every reading at P15. µs:
+
+| side | edge 40 | edge 48 | edge 56 |
+|---|---|---|---|
+| 552 / 560 / 568 | 76.12 / **75.75** | 75.88 / **75.62** | 78.50 / **78.21** |
+| 616 / 624 / 632 | 97.92 / **84.92** | 97.67 / **84.58** | 100.81 / **87.00** |
+| 680 / 688 / 696 | 120.35 / **119.17** | 119.75 / **118.62** | 123.17 / **122.33** |
+| 744 / 752 / 760 | 150.21 / **145.88** | 149.88 / **145.17** | 154.08 / **149.29** |
+| 808 / 816 / 824 | 180.42 / **176.00** | 179.75 / **175.25** | 184.38 / **179.79** |
+| 872 / 880 / 888 | **213.33** / 226.33 | **212.50** / 225.25 | **217.38** / 230.88 |
+| 936 / 944 / 952 | **267.60** / 303.21 | **266.69** / 301.98 | **272.50** / 309.12 |
+| 1000 / 1008 / 1016 | **308.67** / 324.33 | **307.10** / 322.92 | **313.31** / 329.79 |
+| 1064 / 1080 | **373.25** / 412.50 | **379.35** / 419.65 | — |
+
+The edge does not move the crossover and the side does: 13 block rows by 13
+block columns is the last grid the parts win on, at 2.5 percent, and 14 by 14
+is 6 percent behind. Products whose two sides hold different numbers of blocks
+go either way: 744x808x744 reads 150.50 folded and 150.94 split, 808x744x808
+162.96 and 163.25, while 680x744x680 (11 by 12) reads 125.75 folded and 123.62
+split and 552x808x552 102.0 against 89.3 against main's binary. A random sample
+of such grids against main's binary found 876x508x64 4.0 percent slower split
+(18.90 µs against 19.65, five pairs of five) and 500x756x64 1.6 percent, with
+no edge, depth or flop count that separates them from the ones that win. The
+plan therefore takes the part passes only when both sides hold the same number
+of blocks, at most 13 by 13; a random sample of 16 such shapes against main's
+binary read 0.86 to 1.00 of its time, 636x612x700 98.62 µs against 114.50,
+828x812x40 23.30 against 27.12, 820x820x64 25.50 against 28.21. Short-k products keep the fold: 808x808x17
+reads 15.17 folded against 15.25 split, and against a fresh binary of its own
+5.3 percent behind, because at 22 million flops the second dispatch is the
+whole of what the split costs. What the rule does not take, and the sweep reads
+faster split, is every grid whose two sides hold different numbers of blocks,
+552x808x552 among them.
 
 The second thing is where the crossover sits in float32. The plan's restream
 term put it at an edge of 13, so every float32 edge of 24 and 32 folded
@@ -906,7 +993,7 @@ which folds them: 1040³ 400.0 to 373.2 µs, 1048³ 407.1 to 400.0, 792³
 to 176.1, 2056x2088x2056 2.775 to 2.723. The edges it declines are the ones the
 sweep reads level or worse on: 544³ and 2080³ read 3.2 and 1.4 percent faster
 with part passes, 800³ and 1056³ 2.3 and 1.1 percent slower, and the plan folds
-all four. The coordinator's own hold against a fresh main binary, five
+all four. A second hold against a fresh main binary, five
 alternations, every pair faster: 528³ float32 62.99 µs against 81.33, 600x600x300
 50.19 against 56.38, 2000³ 2.442 ms against 2.537, 3088³ 8.852 against 9.024,
 4120³ 21.10 against 21.20; 800³, 544³ and every float16 shape level.
