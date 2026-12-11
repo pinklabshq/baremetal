@@ -688,6 +688,75 @@ C at 207 GB/s against MPS's 212. 256³ and 512³ remain the furthest behind, 0.8
 of MPS: 64 threadgroups at 256³ and 256 at 512³ against 20 cores is one wave and
 a quarter, and neither a 64 by 64 block nor a wider band helps them.
 
+### How many threadgroups a core holds, and what the last wave costs
+
+A grid does not divide the machine, so the question behind every wave argument
+is how many threadgroups of a given tile run at once. Metal has no public
+occupancy query, so it was measured with the kernel itself: a scratch build
+whose grid is a fixed number of teams and whose kernel loops `at = group;
+at < blocks; at += teams` around the whole block, one barrier at the end of
+each so a team's next block can reuse the staging buffer. While the team count
+is at most what the machine holds, a team runs its blocks back to back, so the
+time is the blocks a team runs by what one of them costs. float16, `bm apple
+gemm.ours.f16 --reps 200`, the plan's 64 by 64 by 16 block at two stages, 10.5
+KiB of threadgroup memory and 128 threads, µs:
+
+| teams | 1000³ | 1024³ | 2048³ | a block, 1000³ |
+|---|---|---|---|---|
+| 256 (the plan) | 308.5 | 304.9 | 2318 | — |
+| 32 | 505.2 | 466.4 | 3656 | 63.2 |
+| 40 | 503.8 | 491.8 | 3927 | 72.0 |
+| 48 | 438.7 | 414.6 | 3277 | 73.1 |
+| 60 | 425.8 | 425.3 | 3360 | 85.2 |
+| 64 | 420.1 | 404.2 | 3164 | 105.0 |
+| 80 | 338.3 | 326.9 | 2571 | 84.6 |
+| 96 | 337.1 | 330.2 | 2570 | 112.4 |
+| 128 | 354.1 | 343.6 | 2656 | 177.1 |
+
+Every reading passed its check. The 1000³ and 1024³ grids are 256 blocks, so a
+team runs 8 of them at 32 teams and 2 at 128, and the last column is the 1000³
+time divided by the blocks the busiest team runs. That cost rises with the
+teams (63 µs at 32, 112 at 96, 177 at 128), so the count the machine holds
+cannot be read off it directly. What does read is where adding teams stops
+paying: the time falls to 338 µs at 80 teams, stays at 337 at 96, and rises to
+354 at 128, at all three sizes. So the machine runs about 80 to 96 of these
+teams at once, four to five a core, and teams past that queue behind them. The
+readings do not say whether the block's 10.5 KiB of threadgroup memory, its 128
+threads' registers or the scheduler sets that limit.
+
+**A persistent grid is not kept.** At its best (80 or 96 teams) it reads 337
+against the plain grid's 308, and 505 at 32 teams: a tenth to two thirds slower
+wherever it is set. With 80 or 96 teams it keeps about as many teams on the
+machine as the plain grid does, so it does not lose by running fewer at once,
+and these readings do not show what it does lose by. One candidate, unmeasured:
+a persistent team starts each block's two-stage pipeline from empty behind a
+barrier, where the plain grid starts a fresh team in a slot as soon as one
+finishes. Either way, the wave that ends with part of the machine idle is
+cheaper than any grid tried here that fills it.
+
+The figures this leaves: 1000³, 1024³ and 512³ float16 all run 256 threadgroups,
+between two and a half and three waves of 80 to 96, and the part of the machine
+the last wave leaves idle is what a 256-block grid costs. Nor is it recovered by
+one staging buffer or by spreading the sums differently over the simdgroups: in
+one hold, at
+1000³, 1024³ and 2048³, the plan's own block read 420.1, 425.4 and 3362 µs
+(that hold ran 36 to 45 percent slower than the clean ones above, so only its
+own rows compare), one staging buffer 426.8, 432.4 and 3758, and four
+simdgroups across C in either direction 462.5, 463.2 and 3745 — 1.6 to 12
+percent and 9 to 11 percent behind.
+
+A block whose grid comes closer to whole waves does not pay for itself either.
+Widening the block along n to 80, 96 or 112 columns for 64 rows cuts the grid:
+at 1000³ and 1024³ a 64 by 80 block gives 208 blocks against 256 and reads 352.0
+and 356.2 µs against the 64 by 64 block's 309.9 and 304.9 in the same hold. 64
+by 96, 176 blocks, reads 358.4 and 361.4; 64 by 112, 144 blocks, 377.6 and
+380.8. That is 14 to 25 percent slower, more than any wave the smaller grid
+saves; each simdgroup of the wider blocks holds 20, 24 or 28 sums against 16,
+which is the likely cost, though these readings do not separate it from the
+staging. The coordinator re-read 64 by 80 at 1000³ against the plan's block in
+three alternations: 348.9 µs against 308.4. At 512x512x2048 the same three read 288.6, 277.6 and 335.3
+against the 32 by 32 by 32 block's 202.7.
+
 ## Gap to peak
 
 Against the FMA peaks measured by `peak.f32` (7.85 TFLOPS) and `peak.f16`
