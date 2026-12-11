@@ -1197,3 +1197,79 @@ strip instead of two. What is left behind them is the level of the copy of A,
 70 GB/s and bound by how fast instructions can touch ZA rather than by memory,
 and the multiply at 1.19 cycles an outer product against a floor of 1.0 that
 four accumulator tiles set: neither of those was reached by any of the five.
+
+## Reading the phases from inside a part, and one cheaper copy of B
+
+Every phase table above came from a scratch build with a phase switched off. A
+build with `BM_SME_PHASES` defined reads the counter at each boundary instead
+and prints what each part spent, per call, at exit: the pack of A, the pack of B,
+the meetings over the shared panel of B, the load of a block of C into ZA, the
+outer products, and the store of it back. The shipped build compiles every read
+away, so the only trace left in it is a zeroed array. The reads are not free:
+against the same binary without them, alternately in one hold, they cost 7.5% of
+a call at 1024^3, 7.4% at 1500^3, 5.4% at 2000^3 and 2.0% at 2048^3, a read at
+every boundary of every block, so read the table for the shape of a call rather
+than its level.
+
+One hold, `bm vs sme.sgemm --sweeps 1`, two parts, the mean over the calls each
+run made, in microseconds per call. The whole call is that build's own time, so
+it reads above what the shipped build takes on the same shape:
+
+| shape | whole call | pack A | pack B | meetings | zeroing and load of C | multiply | store of C | unaccounted |
+|---|---|---|---|---|---|---|---|---|
+| 1024^3 | 674 | 24.8 | 50.1 | 9.3 | 10.4 | 529 | 21.2 | 33 |
+| 1500^3 | 2,058 | 58.0 | 178.0 | 76.1 | 21.8 | 1,643 | 45.9 | 71 |
+| 1536^3 | 2,198 | 66.3 | 208.5 | 21.2 | 23.1 | 1,784 | 49.3 | 75 |
+| 2000^3 | 4,981 | 236 | 409 | 159 | 39.9 | 4,012 | 82.9 | 126 |
+| 2048^3 | 5,168 | 210 | 454 | 33.2 | 41.0 | 4,306 | 89.4 | 132 |
+| 3072^3 | 19,627 | 755 | 2,236 | 283 | 92.1 | 15,841 | 266 | 536 |
+| 1100x900x700 | 469 | 14.0 | 25.7 | 30.8 | 10.0 | 337 | 21.1 | 33 |
+
+The column for the load of C is the zeroing of ZA and not a read: `k` is under
+the depth of a pass on every shape here, so a block of C is never loaded back,
+only stored. The meetings column is the wait of the part that arrives first, so it is the
+imbalance of the two parts and not a cost of the barrier itself: at 1500^3 the
+row cut leaves the second part 24 blocks to the first's 23, 4.3% more multiply,
+and that part is 59 us behind on the multiply while the first part waits 76 us.
+
+The pack of B is the largest phase after the multiply at every size here, 5.5%
+of the call at 1100x900x700 and 11.4% at 3072^3. The multiply stays at the
+engine's rate through all of it: the k loop alone, without the load and the
+store of C that the earlier table folded into it, runs at 2.03 TFLOPS an engine
+at 1024^3, 2.05 at 1500^3, 1.99 at 2000^3 and 2048^3 and 1.83 at 3072^3, against
+the 1.96 to 2.00 `bm cpu sme-peak` gives a thread alone.
+
+**The copy of B is at the memory rate.** Each part packs half of the columns of
+B, since the two of them pack one panel between them: at 2048^3 that is 8.4 MB
+read and 8.4 MB written in 454 us, 37 GB/s a part and 75 GB/s between them, and
+at 1500^3 4.5 MB each way in 178 us, 50 GB/s a part. For scale, `bm cpu sme-peak`
+measures 122 GB/s of streaming loads on one thread and 195 on two. So the copy
+has room in it, and the way to it is not the walk of the copy: a step that
+reads a group's whole width of a row, 512 bytes rather than 128, so the copy
+visits each row of B a quarter as often and the prefetcher sees four lines
+advance instead of one, was built for every panel below `BIG_PANEL_FLOATS` with
+its stores left in the cache (a small panel is read back from L2, so it must not
+write past it). Against main's binary, alternating in one hold, two rounds,
+ours as the ratio of Accelerate's call to ours:
+
+| shape | main | the grouped copy |
+|---|---|---|
+| 1024^3 | 1.04, 1.07 | 1.17, 1.02 |
+| 1100x900x700 | 0.917, 0.937 | 0.850, 0.857 (-7 to -9%) |
+| 1500^3 | 0.891, 0.893 | 0.866, 0.867 (-3%) |
+| 2000^3 | 0.870, 0.867 | 0.812, 0.816 (-6%) |
+| 2048^3 | 0.958, 0.954 | 0.948, 0.955 (-1%) |
+
+It is not kept. The write side of the copy is the reason: one block of the panel
+is written a row at a time, so its stores walk one contiguous 32 KiB block and
+the copy has a single write stream, and grouping four blocks turns that into
+four streams `32 kc` floats apart, which costs more than the reads gain. The
+four-row-a-step copy below the big panels that was rejected earlier lost the
+same way.
+
+**What the table leaves is the overlap, not the copy.** At 2000^3 the multiply
+alone is 4,012 us and Accelerate's whole call is 4,254. Our multiply already
+runs at the engine's rate, so Accelerate's cannot be much cheaper, and its
+copies have to be hidden behind its multiply or not made at all. Everything that
+could be shaved off the copy of B is 2% of a call, and half of what the pack and
+the moves of C cost together is still less than the 15% these shapes are behind.
