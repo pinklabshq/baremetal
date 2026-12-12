@@ -290,7 +290,7 @@ if(NOT CMAKE_C_FLAGS MATCHES "-fsanitize" AND NOT BM_SANITIZE)
             $<TARGET_FILE:baremetal> $<TARGET_FILE:bm> $<TARGET_FILE:test_sme>
             $<TARGET_FILE:test_hgemm> $<TARGET_FILE:test_bfgemm>
             $<TARGET_FILE:test_igemm> $<TARGET_FILE:test_dgemm>
-            $<TARGET_FILE:test_qgemm>)
+            $<TARGET_FILE:test_qgemm> $<TARGET_FILE:test_mlops>)
   set_tests_properties(sme_streaming_only PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 # The listings under tests/sme say the check itself works: it must reject SVE
@@ -409,3 +409,19 @@ target_link_libraries(test_sdpa PRIVATE
   "-framework Foundation")
 add_test(NAME sdpa_hw COMMAND test_sdpa hw)
 set_tests_properties(sdpa_hw PROPERTIES LABELS hw TIMEOUT 300)
+
+# Transformer elementwise and reduction ops: CPU NEON checks cover FP32, FP16,
+# and BF16 across ragged dimensions, edge cases, aliasing, canaries, argument
+# validation, and 6-thread concurrency; mlops_hw covers Metal GPU ops,
+# single-command-buffer chaining, buffer bounds, and MPSGraph/Accelerate parity.
+bm_add_test(test_mlops SOURCES test_mlops.m)
+target_compile_options(test_mlops PRIVATE
+  $<$<COMPILE_LANGUAGE:OBJC>:-fobjc-arc>)
+target_link_libraries(test_mlops PRIVATE
+  "-framework Metal"
+  "-framework MetalPerformanceShaders"
+  "-framework MetalPerformanceShadersGraph"
+  "-framework Accelerate"
+  "-framework Foundation")
+add_test(NAME mlops_hw COMMAND test_mlops hw)
+set_tests_properties(mlops_hw PROPERTIES LABELS hw)
