@@ -46,6 +46,9 @@ typedef struct vs_case {
 #define IGEMM_SIZES                                                            \
     "256x256x256 512x512x512 1024x1024x1024 2048x2048x2048 4096x4096x4096 "    \
     "4097x4097x4097 8192x8192x8192"
+#define DGEMM_SIZES                                                            \
+    "256x256x256 512x512x512 1000x1000x1000 1024x1024x1024 1500x1500x1500 "    \
+    "2048x2048x2048 3072x3072x3072 4096x4096x4096 4097x4097x4097"
 
 // One line per case. A case on another device brings its own prepare.
 static const vs_case cases[] = {
@@ -128,6 +131,9 @@ static const vs_case cases[] = {
     {"sme.igemm",
      "MPSMatrixMultiplication (int8 -> float32)",
      "bm_sme_igemm_f32", IGEMM_SIZES, "256x256x256", vs_igemm_prepare},
+    {"sme.dgemm",
+     "cblas_dgemm, vDSP_mmulD, or for N, M or K of 1 cblas_dgemv or cblas_dger",
+     "bm_sme_dgemm", DGEMM_SIZES, "256x256x256", vs_cpu_prepare},
 };
 
 #define CASE_COUNT (sizeof cases / sizeof cases[0])

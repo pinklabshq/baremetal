@@ -24,7 +24,7 @@
 #define VS_TRIAL_SAMPLES 9
 #define VS_MAX_CANDIDATES 4
 
-typedef enum cpu_op { OP_VADD, OP_SDOT, OP_SAXPY, OP_SGEMM } cpu_op;
+typedef enum cpu_op { OP_VADD, OP_SDOT, OP_SAXPY, OP_SGEMM, OP_DGEMM } cpu_op;
 
 // Every call a side can make. Ours is the library's routine, the streaming
 // one or the split one; the rest are Accelerate's public calls that compute
@@ -44,6 +44,11 @@ typedef enum cpu_call {
     CALL_CBLAS_SGEMV,
     CALL_CBLAS_SGEMV_T,
     CALL_CBLAS_SGER,
+    CALL_CBLAS_DGEMM,
+    CALL_VDSP_MMULD,
+    CALL_CBLAS_DGEMV,
+    CALL_CBLAS_DGEMV_T,
+    CALL_CBLAS_DGER,
 } cpu_call;
 
 static const char *const call_names[] = {
@@ -61,6 +66,11 @@ static const char *const call_names[] = {
     [CALL_CBLAS_SGEMV] = "cblas_sgemv",
     [CALL_CBLAS_SGEMV_T] = "cblas_sgemv(trans)",
     [CALL_CBLAS_SGER] = "vDSP_vclr+cblas_sger",
+    [CALL_CBLAS_DGEMM] = "cblas_dgemm",
+    [CALL_VDSP_MMULD] = "vDSP_mmulD",
+    [CALL_CBLAS_DGEMV] = "cblas_dgemv",
+    [CALL_CBLAS_DGEMV_T] = "cblas_dgemv(trans)",
+    [CALL_CBLAS_DGER] = "vDSP_vclrD+cblas_dger",
 };
 
 typedef struct cpu_pair {
@@ -79,6 +89,9 @@ typedef struct cpu_pair {
     float *x[2];
     float *y[2];
     float *out[2];
+    double *xd[2];
+    double *yd[2];
+    double *outd[2];
     float dot[2];
     uint32_t calls;
     double tick_ns;
@@ -100,6 +113,9 @@ static bm_status run_calls(cpu_pair *p, int side, uint32_t calls)
     const float *x = p->x[side];
     const float *y = p->y[side];
     float *out = p->out[side];
+    const double *xd = p->xd[side];
+    const double *yd = p->yd[side];
+    double *outd = p->outd[side];
     int m = (int)p->m;
     int n = (int)p->n;
     int k = (int)p->k;
@@ -119,6 +135,14 @@ static bm_status run_calls(cpu_pair *p, int side, uint32_t calls)
                 break;
             case OP_SGEMM: {
                 bm_status status = bm_sme_sgemm(p->m, p->n, p->k, x, y, out, 0);
+                if (status != BM_OK) {
+                    return status;
+                }
+                break;
+            }
+            case OP_DGEMM: {
+                bm_status status =
+                    bm_sme_dgemm(p->m, p->n, p->k, xd, yd, outd, 0);
                 if (status != BM_OK) {
                     return status;
                 }
@@ -144,6 +168,8 @@ static bm_status run_calls(cpu_pair *p, int side, uint32_t calls)
                 }
                 break;
             }
+            case OP_DGEMM:
+                return BM_ERR_ARG;
             }
             break;
         case CALL_NEON:
@@ -165,6 +191,8 @@ static bm_status run_calls(cpu_pair *p, int side, uint32_t calls)
                 }
                 break;
             }
+            case OP_DGEMM:
+                return BM_ERR_ARG;
             }
             break;
         case CALL_VDSP_VADD:
@@ -204,6 +232,25 @@ static bm_status run_calls(cpu_pair *p, int side, uint32_t calls)
             vDSP_vclr(out, 1, p->m * p->n);
             cblas_sger(CblasRowMajor, m, n, 1.0f, x, 1, y, 1, out, n);
             break;
+        case CALL_CBLAS_DGEMM:
+            cblas_dgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans, m, n, k, 1.0,
+                        xd, k, yd, n, 0.0, outd, n);
+            break;
+        case CALL_VDSP_MMULD:
+            vDSP_mmulD(xd, 1, yd, 1, outd, 1, p->m, p->n, p->k);
+            break;
+        case CALL_CBLAS_DGEMV:
+            cblas_dgemv(CblasRowMajor, CblasNoTrans, m, k, 1.0, xd, k, yd, 1,
+                        0.0, outd, 1);
+            break;
+        case CALL_CBLAS_DGEMV_T:
+            cblas_dgemv(CblasRowMajor, CblasTrans, k, n, 1.0, yd, n, xd, 1, 0.0,
+                        outd, 1);
+            break;
+        case CALL_CBLAS_DGER:
+            vDSP_vclrD(outd, 1, p->m * p->n);
+            cblas_dger(CblasRowMajor, m, n, 1.0, xd, 1, yd, 1, outd, n);
+            break;
         }
     }
     return BM_OK;
@@ -229,6 +276,9 @@ static void cpu_release(void *state)
         free(p->x[side]);
         free(p->y[side]);
         free(p->out[side]);
+        free(p->xd[side]);
+        free(p->yd[side]);
+        free(p->outd[side]);
     }
     free(p);
 }
@@ -268,14 +318,51 @@ static void check_gemm(const cpu_pair *p, const float *c, int *pass,
              worst_tolerance);
 }
 
+// Inputs are k/1024 in [-1, 1): every product is an exact multiple of 2^-20,
+// so for K <= 2^30 every dot product in any summation order is bit-for-bit
+// exact in IEEE-754 double (max_err == 0).
+static void check_dgemm(const cpu_pair *p, const double *c, int *pass,
+                        char *text, size_t size)
+{
+    uint64_t index[VS_GEMM_CHECKS];
+    bm_apple_sample_indices(p->m, p->n, 0x51u, index, VS_GEMM_CHECKS);
+    double worst = 0.0;
+    uint64_t failed = 0;
+    for (size_t e = 0; e < VS_GEMM_CHECKS; e++) {
+        const uint64_t row = index[e] / p->n;
+        const uint64_t col = index[e] % p->n;
+        const double *ar = p->xd[0] + row * p->k;
+        const double *bc = p->yd[0] + col;
+        double ref = 0.0;
+        for (size_t i = 0; i < p->k; i++) {
+            ref += ar[i] * bc[i * p->n];
+        }
+        const double got = c[index[e]];
+        const double err = fabs(got - ref);
+        const int ok = isfinite(got) && got == ref;
+        failed += (uint64_t)!ok;
+        if (!isfinite(got)) {
+            worst = NAN;
+        } else if (!isnan(worst) && err > worst) {
+            worst = err;
+        }
+    }
+    *pass = failed == 0;
+    snprintf(text, size, "sampled=%d failed=%llu max_err=%.3g tol=0",
+             VS_GEMM_CHECKS, (unsigned long long)failed, worst);
+}
+
 // Runs one call of side, with its current call, on fresh outputs and checks
 // it. want holds x + y for vadd and the original y for saxpy.
 static bm_status check_side(cpu_pair *p, int side, const float *want,
                             int *pass, char *text, size_t size)
 {
-    size_t outputs = p->op == OP_SGEMM ? p->m * p->n : p->n;
+    size_t outputs =
+        (p->op == OP_SGEMM || p->op == OP_DGEMM) ? p->m * p->n : p->n;
     if (p->op == OP_SAXPY) {
         memcpy(p->out[side], want, p->n * sizeof(float));
+    } else if (p->op == OP_DGEMM && p->outd[side] != NULL) {
+        memset(p->outd[side], 0xff, outputs * sizeof(double));
     } else if (p->out[side] != NULL) {
         memset(p->out[side], 0xff, outputs * sizeof(float));
     }
@@ -288,6 +375,9 @@ static bm_status check_side(cpu_pair *p, int side, const float *want,
         p->dot[side] = NAN;
         if (p->out[side] != NULL) {
             p->out[side][0] = NAN;
+        }
+        if (p->outd[side] != NULL) {
+            p->outd[side][0] = NAN;
         }
     }
     switch (p->op) {
@@ -315,6 +405,9 @@ static bm_status check_side(cpu_pair *p, int side, const float *want,
     }
     case OP_SGEMM:
         check_gemm(p, p->out[side], pass, text, size);
+        break;
+    case OP_DGEMM:
+        check_dgemm(p, p->outd[side], pass, text, size);
         break;
     }
     return BM_OK;
@@ -379,6 +472,17 @@ static int candidates(const cpu_pair *p, cpu_call *out)
             out[count++] = CALL_CBLAS_SGEMV_T;
         } else if (p->k == 1) {
             out[count++] = CALL_CBLAS_SGER;
+        }
+        break;
+    case OP_DGEMM:
+        out[count++] = CALL_CBLAS_DGEMM;
+        out[count++] = CALL_VDSP_MMULD;
+        if (p->n == 1) {
+            out[count++] = CALL_CBLAS_DGEMV;
+        } else if (p->m == 1) {
+            out[count++] = CALL_CBLAS_DGEMV_T;
+        } else if (p->k == 1) {
+            out[count++] = CALL_CBLAS_DGER;
         }
         break;
     }
@@ -456,6 +560,23 @@ static float *alloc_floats(size_t count)
     return malloc((count > 0 ? count : 1) * sizeof(float));
 }
 
+static double *alloc_doubles(size_t count)
+{
+    return malloc((count > 0 ? count : 1) * sizeof(double));
+}
+
+static void fill_doubles(double *x, size_t n, uint32_t seed)
+{
+    uint32_t state = seed != 0 ? seed : 1;
+    for (size_t i = 0; i < n; i++) {
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+        const int k = (int)(state >> 21) - 1024;
+        x[i] = (double)k / 1024.0;
+    }
+}
+
 bm_status vs_cpu_prepare(const vs_request *request, vs_pair *pair,
                          char *message, size_t message_size)
 {
@@ -463,9 +584,9 @@ bm_status vs_cpu_prepare(const vs_request *request, vs_pair *pair,
     int split = strncmp(name, "split.", 6) == 0;
     int streaming = strncmp(name, "sme.", 4) == 0;
     int neon = strncmp(name, "neon.", 5) == 0;
-    // sgemm is the square product, which the skinny cases exclude by shape.
+    // sgemm/dgemm are whole products, which the skinny cases exclude by shape.
     int square = 0;
-    const char *op_name = split      ? name + 6
+    const char *op_name = split       ? name + 6
                           : streaming ? name + 4
                           : neon      ? name + 5
                                       : name;
@@ -481,6 +602,9 @@ bm_status vs_cpu_prepare(const vs_request *request, vs_pair *pair,
     } else if (strcmp(op_name, "sgemm") == 0) {
         op = OP_SGEMM;
         square = 1;
+    } else if (streaming && strcmp(op_name, "dgemm") == 0) {
+        op = OP_DGEMM;
+        square = 1;
     } else {
         snprintf(message, message_size, "no CPU case named '%s'", name);
         return BM_ERR_ARG;
@@ -489,7 +613,13 @@ bm_status vs_cpu_prepare(const vs_request *request, vs_pair *pair,
         snprintf(message, message_size, "%s: this CPU has no SME2", name);
         return BM_ERR_UNSUPPORTED;
     }
-    int dims = op == OP_SGEMM ? 3 : 1;
+    if (op == OP_DGEMM && !bm_sme_f64_present()) {
+        snprintf(message, message_size, "%s: this CPU has no FEAT_SME_F64F64",
+                 name);
+        return BM_ERR_UNSUPPORTED;
+    }
+    const int is_gemm = op == OP_SGEMM || op == OP_DGEMM;
+    int dims = is_gemm ? 3 : 1;
     if (request->dim_count != dims) {
         snprintf(message, message_size, "%s takes a size of %s", name,
                  dims == 3 ? "MxNxK" : "n");
@@ -519,7 +649,7 @@ bm_status vs_cpu_prepare(const vs_request *request, vs_pair *pair,
     p->a = 0.5f;
     p->tick_ns = 1e9 / (double)bm_cpu_counter_hz();
     size_t x_count, y_count, out_count;
-    if (op == OP_SGEMM) {
+    if (is_gemm) {
         p->m = request->dims[0];
         p->n = request->dims[1];
         p->k = request->dims[2];
@@ -534,8 +664,9 @@ bm_status vs_cpu_prepare(const vs_request *request, vs_pair *pair,
                      BM_SGEMM_SKINNY_MAX);
             return BM_ERR_ARG;
         }
-        pair->bytes = 4.0 * ((double)x_count + (double)y_count +
-                             (double)out_count);
+        const double elem = op == OP_DGEMM ? 8.0 : 4.0;
+        pair->bytes =
+            elem * ((double)x_count + (double)y_count + (double)out_count);
         pair->flops = 2.0 * (double)p->m * (double)p->n * (double)p->k;
     } else {
         p->n = request->dims[0];
@@ -546,29 +677,46 @@ bm_status vs_cpu_prepare(const vs_request *request, vs_pair *pair,
         pair->flops = (op == OP_VADD ? 1.0 : 2.0) * (double)p->n;
     }
     int allocated = 1;
-    for (int side = 0; side < 2; side++) {
-        p->x[side] = alloc_floats(x_count);
-        p->y[side] = alloc_floats(y_count);
-        if (out_count > 0) {
-            p->out[side] = alloc_floats(out_count);
-            allocated = allocated && p->out[side] != NULL;
+    if (op == OP_DGEMM) {
+        for (int side = 0; side < 2; side++) {
+            p->xd[side] = alloc_doubles(x_count);
+            p->yd[side] = alloc_doubles(y_count);
+            p->outd[side] = alloc_doubles(out_count);
+            allocated = allocated && p->xd[side] != NULL &&
+                        p->yd[side] != NULL && p->outd[side] != NULL;
         }
-        allocated = allocated && p->x[side] != NULL && p->y[side] != NULL;
+    } else {
+        for (int side = 0; side < 2; side++) {
+            p->x[side] = alloc_floats(x_count);
+            p->y[side] = alloc_floats(y_count);
+            if (out_count > 0) {
+                p->out[side] = alloc_floats(out_count);
+                allocated = allocated && p->out[side] != NULL;
+            }
+            allocated = allocated && p->x[side] != NULL && p->y[side] != NULL;
+        }
     }
-    float *want = alloc_floats(op == OP_SGEMM ? 0 : p->n);
+    float *want = alloc_floats(is_gemm ? 0 : p->n);
     if (!allocated || want == NULL) {
         free(want);
         cpu_release(p);
         snprintf(message, message_size, "%s: cannot allocate the arrays", name);
         return BM_ERR_MEMORY;
     }
-    bm_apple_fill(p->x[0], x_count, 0x9e3779b9u);
-    bm_apple_fill(p->y[0], y_count, 0x2545f491u);
-    memcpy(p->x[1], p->x[0], x_count * sizeof(float));
-    memcpy(p->y[1], p->y[0], y_count * sizeof(float));
+    if (op == OP_DGEMM) {
+        fill_doubles(p->xd[0], x_count, 0x9e3779b9u);
+        fill_doubles(p->yd[0], y_count, 0x2545f491u);
+        memcpy(p->xd[1], p->xd[0], x_count * sizeof(double));
+        memcpy(p->yd[1], p->yd[0], y_count * sizeof(double));
+    } else {
+        bm_apple_fill(p->x[0], x_count, 0x9e3779b9u);
+        bm_apple_fill(p->y[0], y_count, 0x2545f491u);
+        memcpy(p->x[1], p->x[0], x_count * sizeof(float));
+        memcpy(p->y[1], p->y[0], y_count * sizeof(float));
+    }
 
-    double per_sample = op == OP_SGEMM ? VS_FLOPS_PER_SAMPLE / pair->flops
-                                       : VS_ELEMENTS_PER_SAMPLE / (double)p->n;
+    double per_sample = is_gemm ? VS_FLOPS_PER_SAMPLE / pair->flops
+                                : VS_ELEMENTS_PER_SAMPLE / (double)p->n;
     p->calls = per_sample > 1.0 ? (uint32_t)per_sample : 1;
     bm_status status = check_and_choose(p, pair, want);
     free(want);
