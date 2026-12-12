@@ -1650,3 +1650,115 @@ and guard shapes (`256^3` to `768^3`, `1100x900x700`, `1500^3` to `4096^3`,
 `16x1024x1024`, `48x48x1000`) hold level. Remaining gaps are shapes below the
 2 Gflop pack-ahead threshold (`900x1100x700` 0.898x, `1100x900x700` 0.936x) and
 multi-pass tall shapes where `k > kc` (`8192x1024x8192` 0.895x).
+
+## Multi-pass tall, large-B column groups, and shallow-wide column pack-ahead
+
+A 78-shape survey against Accelerate on `e265daf` (60 log-uniform random shapes
+drawn with Python `random.Random(57)` over `64..8192` capped at 64 Gflop, plus
+18 fixed shapes from `256^3` through `4096^3` and rectangular tall/wide cuts)
+found 44 of 78 shapes beating Accelerate, 9 within 3%, and 25 more than 3%
+behind, for 11.794 ms total lost. Three regimes accounted for 89.7% of all ms
+lost:
+
+1. **Multi-pass tall products (`blocks_a_part > AHEAD_BLOCKS`, `k > kc`)**:
+   43.1% of total ms lost (`8192x1024x8192` at 0.886x, 5.08 ms lost; `pack_a`
+   4.19 ms and `pack_b` 1.09 ms synchronous on the two engines).
+2. **Large-B tall, tall-wide, and large-square products (`blocks_a_part >
+   AHEAD_BLOCKS`, `B > 16 MiB`)**: 34.5% of total ms lost (`8192x2048x4096` at
+   0.906x, 4.07 ms lost; `4096^3` paying 1.02 ms `pack_a` + 2.17 ms `pack_b`
+   synchronous; `3200x4096x2048`, `3546x4234x1203`, `4096x8192x1024`,
+   `8192x4096x2048` paying 1.0 to 2.4 ms synchronous packing).
+3. **Shallow-wide column cuts (`m in 17..255`, `n >= 1024`, `B >= 4 MiB`)**:
+   12.1% of total ms lost and 58.5% of random-shape ms lost, including the worst
+   ratios in the survey (`128x4711x2497` 0.610x, `116x2568x3130` 0.649x,
+   `70x2272x785` 0.663x, `131x1865x2128` 0.779x, `108x7445x198` 0.814x), where
+   each engine packed half of B synchronously while eight performance cores sat
+   idle.
+
+Three changes address all three regimes while keeping scratch bounded and
+preserving existing paths:
+
+1. **Multi-pass and column-group `gemm_tall_ahead`.** `gemm_tall_ahead` now
+   loops over outer column groups (`tall_ng` rounded to 32 columns, keeping each
+   group's packed B within 16 MiB) and outer `k` passes (`add = (pass > 0)`),
+   splitting row blocks evenly across `total_mg` macro-blocks (`b0 = g * blocks
+   / total_mg`) so the final macro-block never shrinks to a 1-to-4 block tail.
+   Burst helpers pack `outer = 0`'s B strips and exit; for every subsequent
+   outer pass or column group, the persistent NEON helper pre-packs macro-block
+   0 into the free `tall_a_ring` slot and streams each strip of B into
+   `tall_b_pass` right behind the engines' final macro-block via monotonic
+   per-strip counters (`tall_b_done[2]` -> `tall_b_ready[]`, `ldaxr`/`wfe` wait
+   outside ThreadSanitizer). For multi-outer passes deeper than `KCMAX_BIG`, B
+   strips widen to 4 MiB (`TALL_STRIP_DEEP_FLOATS`, `nc = 256` at `kc = 4096`)
+   and `pack_b` uses cached 4-block grouped stores (`ldp`/`stp`), eliminating
+   16 KiB/32 KiB single-line stride thrashing while keeping strips L2-resident.
+   Single-outer deep passes (`16384x1024x4096`, `32768x1024x4096`) keep 2 MiB
+   strips (4 MiB strips added +1.1% L2 pressure there; 8 MiB `stnp` strips lost
+   +3 to +6%; `MB = 8` lost +1.2% on `16384x1024x4096`).
+2. **Wide L2-resident `dyn_ahead` (`AHEAD_WIDE_BLOCKS = 64`).** Wide
+   single-pass shapes (`m < n`) with `blocks_a_part <= 64` and `A <= 32 MiB`
+   (`3715x5434x627`, `3546x4234x1203`, `3200x4096x2048`, `4096x8192x1024`) stay
+   on `gemm_panels_ahead_dyn` so A is packed once instead of per column group,
+   beating column-group `tall_ahead` by an additional 1.7 to 2.0% while leaving
+   tall `m >= n` shapes (`4096x1024x1024`) untouched.
+3. **Parallel column-cut B pack-ahead (`gemm_col_ahead`).** Shallow-wide shapes
+   (`m in 17..255`, `n >= 1024`, `B >= 4 MiB`, `parts == 2`) give each engine a
+   private two-slot 512 KiB B ring (`COL_AHEAD_STRIP_FLOATS = 131,072`) filled
+   in parallel by two helper threads (six threads total, gated on `pcores >= 6`
+   and `room >= 4`), with decoupled per-slot readiness (`col_slot_ready[2][2]`,
+   `col_pack_cnt[2][2]`). Parameter sweeps over helpers per engine (1, 2, 3) and
+   strip size (512 KiB, 1 MiB, 2 MiB) showed 1 helper/engine regressed
+   `17x1024x1024` (+15%) and `64x4096x1024` (+14%), while 2 helpers/engine with
+   512 KiB strips beat 1 MiB and 2 MiB on 9 of 12 tested shapes with zero
+   regressions.
+
+### Measured results (multi-pass tall, large-B, and shallow-wide)
+
+Interleaved against `e265daf`'s Release binary (`main, ours, ours, main` twice,
+four readings per side, `bm vs sme.sgemm --size S --sweeps 1`, median ours in
+us) and five alternating sweeps (`--sweeps 5`) against Accelerate:
+
+| shape | main (us) | ours (us) | delta vs main | `--sweeps 5` ratio vs Accelerate | CPU, Accelerate / ours (ms) |
+|---|---|---|---|---|---|
+| 8192x1024x8192 | 43,746.3 | **39,789.8** | -9.0% | **1.000** (1.142 cold) | 118.58 / 119.22 |
+| 4096x1024x8192 | 22,652.0 | **20,045.3** | -11.5% | **1.022** (1.022 cold) | 60.61 / 59.61 |
+| 16384x1024x4096 | 38,312.5 | 38,317.9 | +0.0% | 0.998 | 114.28 / 114.51 |
+| 8192x2048x4096 | 40,307.4 | **38,887.9** | -3.5% | **1.000** (1.174 cold) | 114.87 / 116.43 |
+| 8192x2048x8192 | 82,976.2 | **79,746.5** | -3.9% | 0.995 (1-sweep) | 239.75 (ours) |
+| 32768x1024x4096 | 76,740.7 | **76,521.8** | -0.3% | 1.004 (1-sweep) | 229.45 (ours) |
+| 3715x5434x627 | 7,636.3 | **7,460.8** | -2.3% | 0.945 | 20.88 / 22.08 |
+| 3546x4234x1203 | 10,710.0 | **10,146.0** | -5.3% | 0.989 (0.988 cold) | 29.87 / 30.92 |
+| 3200x4096x2048 | 16,194.4 | **14,885.5** | -8.1% | **1.052** (1.051 cold) | 45.82 / 44.94 |
+| 3200x4096x4096 | 33,494.9 | **30,788.3** | -8.1% | **1.075** | 97.00 / 92.72 |
+| 4096x8192x1024 | 20,414.9 | **19,267.5** | -5.6% | **1.063** | 60.34 / 57.97 |
+| 4096x4096x4096 | 41,144.4 | **39,597.5** | -3.8% | **1.057** (1.049 cold) | 123.72 / 118.58 |
+| 4097x4097x4097 | 43,812.0 | **40,640.8** | -7.2% | **1.073** | 129.07 / 122.36 |
+| 8192x4096x2048 | 40,551.7 | **38,611.9** | -4.8% | 0.983 | 112.91 / 114.87 |
+| 8192x8192x8192 | 325,670 | **322,150** | -1.1% | **1.018** (1-sweep) | 967.4 (ours) |
+| 128x4711x2497 | 1,802.1 | **1,141.9** | -36.6% | 0.969 (0.962 cold) | 3.20 / 5.78 |
+| 116x2568x3130 | 1,098.5 | **671.8** | -38.8% | **1.214** (1.174 cold) | 1.41 / 3.56 |
+| 131x1865x2128 | 728.6 | **415.4** | -43.0% | **1.113** | 0.81 / 1.29 |
+| 70x2272x785 | 158.1 | **107.9** | -31.7% | 0.961 | 0.19 / 0.24 |
+| 108x7445x198 | 175.1 | **143.3** | -18.2% | **1.018** | 0.28 / 0.40 |
+| 64x4096x1024 | 383.9 | **255.0** | -33.6% | 1.520 (1-sweep) | 1.14 (ours) |
+| 128x4096x1024 | 536.1 | **356.4** | -33.5% | **1.499** (1.494 cold) | 1.05 / 1.11 |
+| 224x4096x1024 | 764.7 | **593.5** | -22.4% | 1.321 (1-sweep) | 3.44 (ours) |
+| 128x1024x8192 | 1,486.8 | **838.5** | -43.6% | **1.368** | 3.17 / 4.41 |
+
+Six-alternation edge checks (`--sweeps 3`) won 6 of 6 at `3104x1024x4100`
+(-13.5%), `3104x2048x2052` (-8.3%), `3104x3200x1024` (-4.5%), and
+`255x1024x1024` (-9.8%), and held level at the extreme `m = 17` edge
+`17x1024x1024` (+0.4%, 0.2 us, max sweep 55.5 vs 56.7 us). Sixteen fresh
+unaligned random shapes (Python `random.Random(5757)`, four per new path) won
+16 of 16 against `e265daf` by 4.1% to 37.9%: multi-pass tall (`4956x1314x4173`
+-11.9%, `3695x1470x5627` -10.5%, `3357x789x7045` -16.9%, `4810x991x5415`
+-14.1%, all 1.030 to 1.091x Accelerate), large-B tall (`6199x2966x2071` -5.9%,
+`5931x1869x3646` -7.5%, `3538x2744x3732` -7.5%, `4140x3897x1695` -4.6%), wide
+L2 (`3128x3818x1261` -5.9%, `3635x6850x1079` -4.9%, `3372x5853x1074` -4.1%,
+`3677x5048x988` -5.5%), and shallow-wide (`79x4697x504` -32.1%, `104x5538x3416`
+-37.9%, `236x5512x1291` -16.3%, `227x4431x1621` -21.7%). All 27 square, wide,
+tall, and guard shapes (`256^3` to `3072^3`, `1024x4096x2048`, `2048x4096x2048`,
+`256x1024x4096`, `4096x1024x1024`, `8192x1024x1024`, `32768x1024x1024`,
+`16384x2048x2048`, `1024x1024x8256`, `2048x512x2048`, `2080x256x1024`,
+`4096x512x1024`, `8x4096x4096`, `4096x4096x17`, `16x1024x1024`, `48x48x1000`,
+`900x1100x700`, `1100x900x700`) hold level.
