@@ -413,6 +413,10 @@ static void test_gemm(void)
     failed += check_gemm_sampled(1003, 1501, 1005, BM_SME_MAX_THREADS);
     failed += check_gemm_sampled(1001, 771, 1401, 2);
     failed += check_gemm_sampled(129, 2051, 1027, 2);
+    failed += check_gemm_sampled(129, 2051, 1027, BM_SME_MAX_THREADS - 1);
+    failed += check_gemm_sampled(129, 2051, 1027, BM_SME_MAX_THREADS);
+    failed += check_gemm(17, 1027, 1025, 2);
+    failed += check_gemm_sampled(129, 1027, 4101, 2);
     failed += check_gemm_sampled(255, 2051, 2049, 2);
     failed += check_gemm_sampled(257, 1025, 4100, 2);
     // Tall rectangular shapes reaching the two-slot NEON macro-block pipeline:
@@ -662,6 +666,13 @@ static void test_gemm_pool_busy(void)
                            .long_k = 1};
     bm_sme_pool_run(nested_gemm_part, &wide_l2, 2);
     CHECK(wide_l2.failed == 0);
+    nested_gemm col_wide = {.m = 129,
+                            .n = 2051,
+                            .k = 1027,
+                            .threads = 2,
+                            .long_k = 1};
+    bm_sme_pool_run(nested_gemm_part, &col_wide, 2);
+    CHECK(col_wide.failed == 0);
 }
 
 typedef struct concurrent_gemm {
@@ -682,7 +693,7 @@ static void *concurrent_gemm_main(void *arg)
 
 static void test_gemm_concurrent(void)
 {
-    concurrent_gemm jobs[7] = {
+    concurrent_gemm jobs[8] = {
         {.m = 1500, .n = 1500, .k = 1500, .threads = 2, .seed = 101},
         {.m = 1501, .n = 1503, .k = 1501, .threads = 2, .seed = 202},
         {.m = 991, .n = 1025, .k = 4100, .threads = 2, .seed = 303},
@@ -690,13 +701,14 @@ static void test_gemm_concurrent(void)
         {.m = 3105, .n = 1027, .k = 1029, .threads = 2, .seed = 505},
         {.m = 3105, .n = 771, .k = 4101, .threads = 2, .seed = 606},
         {.m = 3105, .n = 2203, .k = 2049, .threads = 2, .seed = 707},
+        {.m = 129, .n = 2051, .k = 1027, .threads = 2, .seed = 808},
     };
-    pthread_t threads[7];
-    for (size_t i = 0; i < 7; i++) {
+    pthread_t threads[8];
+    for (size_t i = 0; i < 8; i++) {
         CHECK(pthread_create(&threads[i], NULL, concurrent_gemm_main,
                              &jobs[i]) == 0);
     }
-    for (size_t i = 0; i < 7; i++) {
+    for (size_t i = 0; i < 8; i++) {
         CHECK(pthread_join(threads[i], NULL) == 0);
         CHECK(jobs[i].failed == 0);
     }
