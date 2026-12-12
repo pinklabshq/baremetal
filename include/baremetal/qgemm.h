@@ -5,6 +5,10 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#ifdef __OBJC__
+#import <Metal/Metal.h>
+#endif
+
 #include <baremetal/status.h>
 
 #ifdef __cplusplus
@@ -68,6 +72,81 @@ bm_status bm_sme_qgemm_w4a16(uint32_t m, uint32_t n, uint32_t k,
 
 // Default thread count bm_sme_qgemm_w4a16 picks when threads == 0.
 uint32_t bm_sme_qgemm_w4a16_default_threads(uint32_t m, uint32_t n, uint32_t k);
+
+#ifdef __OBJC__
+
+// Standalone Metal GPU fused W4A16 decode GEMV and tiled prefill GEMM engine.
+// Compiles and caches MSL kernels per (group_size, has_zeros) at runtime with
+// zero dequantized FP16 weight matrix ever materialized in device memory.
+typedef struct bm_gpu_qgemm bm_gpu_qgemm;
+
+bm_status bm_gpu_qgemm_create(id<MTLDevice> device, id<MTLCommandQueue> queue,
+                              bm_gpu_qgemm **out, char *message,
+                              size_t message_size);
+
+void bm_gpu_qgemm_free(bm_gpu_qgemm *engine);
+
+// Pre-compiles and caches all GPU pipelines needed for (m, n, k, group_size,
+// has_zeros) so subsequent timed dispatches never trigger shader compilation.
+bm_status bm_gpu_qgemm_prepare(bm_gpu_qgemm *engine, uint32_t m, uint32_t n,
+                               uint32_t k, uint32_t group_size, int has_zeros,
+                               char *message, size_t message_size);
+
+// Encodes C[m, n] = A[m, k] * dequant(W_q[n, k])^T onto encoder. zeros_u4 may
+// be nil for symmetric mode (zero-point 0).
+bm_status bm_gpu_qgemm_encode(bm_gpu_qgemm *engine,
+                              id<MTLComputeCommandEncoder> encoder, uint32_t m,
+                              uint32_t n, uint32_t k, uint32_t group_size,
+                              id<MTLBuffer> a_f16, id<MTLBuffer> w_u4,
+                              id<MTLBuffer> scales_f16, id<MTLBuffer> zeros_u4,
+                              id<MTLBuffer> c_f16);
+
+// Encodes, commits, and waits for one GPU W4A16 call. When gpu_ns_out is
+// non-NULL, stores the command buffer's GPU execution duration in nanoseconds.
+bm_status bm_gpu_qgemm_run(bm_gpu_qgemm *engine, uint32_t m, uint32_t n,
+                           uint32_t k, uint32_t group_size, id<MTLBuffer> a_f16,
+                           id<MTLBuffer> w_u4, id<MTLBuffer> scales_f16,
+                           id<MTLBuffer> zeros_u4, id<MTLBuffer> c_f16,
+                           uint64_t *gpu_ns_out);
+
+// Passed as gpu_rows to size a whole-machine call's split from the rates the
+// calls before it measured.
+#define BM_QGEMM_HETERO_BALANCE UINT32_MAX
+
+typedef struct bm_qgemm_hetero bm_qgemm_hetero;
+
+typedef struct bm_qgemm_hetero_call {
+    uint32_t gpu_rows;
+    uint32_t cpu_rows;
+    uint64_t gpu_ns;
+    uint64_t cpu_ns;
+    uint64_t wall_ns;
+} bm_qgemm_hetero_call;
+
+// Whole-machine W4A16 engine splitting M rows dynamically across the Metal GPU
+// and CPU SME2/NEON simultaneously over unified MTLStorageModeShared buffers.
+bm_status bm_qgemm_hetero_create(id<MTLDevice> device,
+                                 id<MTLCommandQueue> queue, uint32_t m,
+                                 uint32_t n, uint32_t k, uint32_t group_size,
+                                 int has_zeros, bm_qgemm_hetero **out,
+                                 char *message, size_t message_size);
+
+void bm_qgemm_hetero_free(bm_qgemm_hetero *hetero);
+
+// Runs C = A * dequant(W_q)^T with rows [0, gpu_rows) on the Metal GPU and
+// [gpu_rows, m) on CPU SME2/NEON simultaneously. Rejects private buffers
+// (storageMode == MTLStorageModePrivate || contents == NULL) on every operand
+// and every split with BM_ERR_ARG.
+bm_status bm_qgemm_hetero_run(bm_qgemm_hetero *hetero, id<MTLBuffer> a_f16,
+                              id<MTLBuffer> w_u4, id<MTLBuffer> scales_f16,
+                              id<MTLBuffer> zeros_u4, id<MTLBuffer> c_f16,
+                              uint32_t gpu_rows, bm_qgemm_hetero_call *call);
+
+uint32_t bm_qgemm_hetero_split(const bm_qgemm_hetero *hetero);
+double bm_qgemm_hetero_gpu_rate(const bm_qgemm_hetero *hetero);
+double bm_qgemm_hetero_cpu_rate(const bm_qgemm_hetero *hetero);
+
+#endif
 
 #ifdef __cplusplus
 }

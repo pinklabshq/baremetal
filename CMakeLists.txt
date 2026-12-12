@@ -78,6 +78,8 @@ set(BAREMETAL_SOURCES
   src/sme_igemm.c
   src/sme_dgemm.c
   src/sme_qgemm.c
+  src/gpu_qgemm.m
+  src/qgemm_hetero.m
 )
 
 # One line per tool source file. Each subcommand adds its own cmd_<name>.c.
