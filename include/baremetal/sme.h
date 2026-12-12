@@ -116,6 +116,37 @@ bm_status bm_sme_bfgemm(size_t m, size_t n, size_t k, const uint16_t *a,
 // The thread count bm_sme_bfgemm uses for a shape when it is passed 0.
 uint32_t bm_sme_bfgemm_default_threads(size_t m, size_t n, size_t k);
 
+// 1 when this CPU reports FEAT_SME2 with a 64-byte streaming vector and
+// 8-bit signed integer to 32-bit integer outer products
+// (hw.optional.arm.SME_I8I32), else 0.
+int bm_sme_i8_present(void);
+
+// C = A * B for row-major signed 8-bit integer matrices A (m by k) and
+// B (k by n) into row-major signed 32-bit integer C (m by n), each densely
+// packed (leading dimension k, n and n), for any shape. Products accumulate as
+// exact 32-bit two's-complement integers in ZA tiles with SMOPA.
+// threads is how many threads share the call, the caller included, from 1 to
+// BM_SME_MAX_THREADS; 0 picks bm_sme_igemm_default_threads for the shape.
+// C must not overlap A or B. An m or n of 0 writes nothing, and a k of 0 sets
+// C to zeros.
+// Returns BM_OK; BM_ERR_ARG for a null matrix the shape reads or writes;
+// BM_ERR_RANGE for a thread count past BM_SME_MAX_THREADS or matrix bytes that
+// overflow a size_t; BM_ERR_UNSUPPORTED without int8 SME2; or BM_ERR_MEMORY
+// when scratch buffers cannot be allocated. Every error leaves C untouched.
+bm_status bm_sme_igemm(size_t m, size_t n, size_t k, const int8_t *a,
+                       const int8_t *b, int32_t *c, uint32_t threads);
+
+// C = (float)(A * B) for row-major signed 8-bit integer matrices A (m by k)
+// and B (k by n) into row-major float32 C (m by n), each densely packed.
+// Products accumulate strictly as exact 32-bit signed integers across the full
+// k depth (across all outer k passes) and convert once to float32 on store.
+// Argument rules, threading, and error returns match bm_sme_igemm.
+bm_status bm_sme_igemm_f32(size_t m, size_t n, size_t k, const int8_t *a,
+                           const int8_t *b, float *c, uint32_t threads);
+
+// The thread count bm_sme_igemm and bm_sme_igemm_f32 use when passed 0.
+uint32_t bm_sme_igemm_default_threads(size_t m, size_t n, size_t k);
+
 #ifdef __cplusplus
 }
 #endif
