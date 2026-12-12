@@ -417,7 +417,9 @@ static void test_gemm(void)
     failed += check_gemm_sampled(257, 1025, 4100, 2);
     // Tall rectangular shapes reaching the two-slot NEON macro-block pipeline:
     // odd m/n/k with partial bottom macro-blocks and partial tail strips, near
-    // AHEAD_MIN_COLS, multi-strip 2049x2047 B, and upper thread-count bounds.
+    // AHEAD_MIN_COLS, multi-strip 2049x2047 B, multi-pass k > kc (2 and 3
+    // passes), large-B multi-column-group (B > 16 MiB), combined multi-pass
+    // plus multi-column-group, and upper thread-count bounds.
     failed += check_gemm_sampled(3105, 1027, 1029, 0);
     failed += check_gemm_sampled(4097, 1025, 1027, 2);
     failed += check_gemm_sampled(4097, 1025, 1027, BM_SME_MAX_THREADS - 1);
@@ -425,6 +427,20 @@ static void test_gemm(void)
     failed += check_gemm_sampled(4112, 769, 1025, 2);
     failed += check_gemm_sampled(4097, 769, 513, 2);
     failed += check_gemm_sampled(3201, 2049, 2001, 2);
+    failed += check_gemm_sampled(3105, 771, 4101, 2);
+    failed += check_gemm_sampled(3105, 771, 8203, 2);
+    failed += check_gemm_sampled(3105, 2203, 2049, 2);
+    failed += check_gemm_sampled(3105, 2203, 2049, BM_SME_MAX_THREADS - 1);
+    failed += check_gemm_sampled(3105, 2203, 2049, BM_SME_MAX_THREADS);
+    failed += check_gemm_sampled(3105, 2103, 4101, 2);
+    failed += check_gemm_sampled(3105, 771, 4101, BM_SME_MAX_THREADS - 1);
+    failed += check_gemm_sampled(3105, 771, 4101, BM_SME_MAX_THREADS);
+    // Wide single-pass L2-resident A above AHEAD_BLOCKS (dyn_wide_l2) and
+    // wide large-A large-B falling onto tall column groups.
+    failed += check_gemm_sampled(3105, 3137, 1029, 2);
+    failed += check_gemm_sampled(3105, 3137, 1029, BM_SME_MAX_THREADS - 1);
+    failed += check_gemm_sampled(3105, 3137, 1029, BM_SME_MAX_THREADS);
+    failed += check_gemm_sampled(3105, 3137, 2753, 2);
     CHECK(failed == 0);
 
     float c[6] = {1, 2, 3, 4, 5, 6};
@@ -625,6 +641,27 @@ static void test_gemm_pool_busy(void)
                         .long_k = 1};
     bm_sme_pool_run(nested_gemm_part, &tall, 2);
     CHECK(tall.failed == 0);
+    nested_gemm tall_mp = {.m = 3105,
+                           .n = 771,
+                           .k = 4101,
+                           .threads = 2,
+                           .long_k = 1};
+    bm_sme_pool_run(nested_gemm_part, &tall_mp, 2);
+    CHECK(tall_mp.failed == 0);
+    nested_gemm tall_bigb = {.m = 3105,
+                             .n = 2203,
+                             .k = 2049,
+                             .threads = 2,
+                             .long_k = 1};
+    bm_sme_pool_run(nested_gemm_part, &tall_bigb, 2);
+    CHECK(tall_bigb.failed == 0);
+    nested_gemm wide_l2 = {.m = 3105,
+                           .n = 3137,
+                           .k = 1029,
+                           .threads = 2,
+                           .long_k = 1};
+    bm_sme_pool_run(nested_gemm_part, &wide_l2, 2);
+    CHECK(wide_l2.failed == 0);
 }
 
 typedef struct concurrent_gemm {
@@ -645,19 +682,21 @@ static void *concurrent_gemm_main(void *arg)
 
 static void test_gemm_concurrent(void)
 {
-    concurrent_gemm jobs[5] = {
+    concurrent_gemm jobs[7] = {
         {.m = 1500, .n = 1500, .k = 1500, .threads = 2, .seed = 101},
         {.m = 1501, .n = 1503, .k = 1501, .threads = 2, .seed = 202},
         {.m = 991, .n = 1025, .k = 4100, .threads = 2, .seed = 303},
         {.m = 513, .n = 2053, .k = 1027, .threads = 2, .seed = 404},
         {.m = 3105, .n = 1027, .k = 1029, .threads = 2, .seed = 505},
+        {.m = 3105, .n = 771, .k = 4101, .threads = 2, .seed = 606},
+        {.m = 3105, .n = 2203, .k = 2049, .threads = 2, .seed = 707},
     };
-    pthread_t threads[5];
-    for (size_t i = 0; i < 5; i++) {
+    pthread_t threads[7];
+    for (size_t i = 0; i < 7; i++) {
         CHECK(pthread_create(&threads[i], NULL, concurrent_gemm_main,
                              &jobs[i]) == 0);
     }
-    for (size_t i = 0; i < 5; i++) {
+    for (size_t i = 0; i < 7; i++) {
         CHECK(pthread_join(threads[i], NULL) == 0);
         CHECK(jobs[i].failed == 0);
     }

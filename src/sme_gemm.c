@@ -221,7 +221,10 @@ static inline void phase_record(uint32_t part, const gemm_phases *ph,
 // those reads for the cluster's L2 instead of filling an idle core. At 2048^3
 // a part walks 32 blocks and the pack is hidden; at 16384x2048x2048 it walks
 // 256 and the call ran 5% slower, and 32768x1024x1024, 512 blocks, 7% slower.
+// Wide single-pass shapes (m < n) whose A fits in the two 16 MiB cluster L2s
+// extend to AHEAD_WIDE_BLOCKS so A is packed once instead of per column group.
 #define AHEAD_BLOCKS 48u
+#define AHEAD_WIDE_BLOCKS 64u
 
 // The fewest columns of B for which the panel ahead pays. With a packer a strip
 // takes half the columns it would: 2048x512x2048 (strips of 256) ran 9% slower,
@@ -254,19 +257,24 @@ static inline void phase_record(uint32_t part, const gemm_phases *ph,
 // while the remaining strips absorb at most one extra 32-column block each.
 #define RAMP0_COLS 128u
 
-// Bounds on the single-pass two-engine tall macro-block pipeline (blocks_a_part
-// > AHEAD_BLOCKS). Keeping packed B for the pass within 16 MiB and the two-slot
-// A macro-block ring at 16 row blocks (4 to 16 MiB total) keeps scratch under
-// 32 MiB (avoiding vm_allocate/vm_deallocate churn) and keeps the active A + B
-// working set (3 to 4 MiB with 2 MiB B strips) inside each cluster's 16 MiB L2.
+// Bounds on the two-engine tall macro-block pipeline (blocks_a_part >
+// AHEAD_BLOCKS). Each outer column group keeps packed B within 16 MiB and the
+// two-slot A macro-block ring at 16 balanced row blocks (4 to 16 MiB total).
+// Passes deeper than KCMAX_BIG widen each B strip to 4 MiB so nc stays at 256
+// columns (4-block grouped reads in pack_b while strips stay L2-resident).
 #define TALL_MAX_B_FLOATS 4194304u
 #define TALL_STRIP_FLOATS 524288u
+#define TALL_STRIP_DEEP_FLOATS 1048576u
 #define TALL_MAX_STRIPS 16u
 #define TALL_MB 16u
 
 typedef struct {
     _Alignas(128) _Atomic size_t v;
 } padded_atomic_size;
+
+typedef struct {
+    _Alignas(128) _Atomic uint32_t s[TALL_MAX_STRIPS];
+} padded_strip_done;
 
 typedef struct gemm_job {
     size_t m, n, k;
@@ -277,10 +285,12 @@ typedef struct gemm_job {
     int fast_pack_a;
     int tall_ahead;
     size_t tall_mb;
+    size_t tall_ng;
     size_t tall_slot_floats;
     float *tall_a_ring;
     float *tall_b_pass;
-    _Alignas(128) _Atomic uint8_t tall_b_ready[TALL_MAX_STRIPS];
+    _Alignas(128) _Atomic uint32_t tall_b_ready[TALL_MAX_STRIPS];
+    padded_strip_done tall_b_done[2];
     _Alignas(128) _Atomic uint64_t tall_claim[2][TALL_MAX_STRIPS];
     // The split dimension goes in chunks_per_part chunks per part of
     // chunk_blocks blocks each. A part claims its own chunks first, so a
@@ -451,6 +461,22 @@ static inline void pack_b_block(float *dst, const float *src)
                        "memory");
 }
 
+static inline void pack_b_block_cached(float *dst, const float *src)
+{
+    __asm__ volatile("ldp q0, q1, [%1]\n\t"
+                     "ldp q2, q3, [%1, #32]\n\t"
+                     "ldp q4, q5, [%1, #64]\n\t"
+                     "ldp q6, q7, [%1, #96]\n\t"
+                     "stp q0, q1, [%0]\n\t"
+                     "stp q2, q3, [%0, #32]\n\t"
+                     "stp q4, q5, [%0, #64]\n\t"
+                     "stp q6, q7, [%0, #96]"
+                     :
+                     : "r"(dst), "r"(src)
+                     : "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7",
+                       "memory");
+}
+
 // Packs columns [0, cols) of rows [0, kc) of B, row stride ldb, into blocks
 // of 32 columns, each holding its kc rows of 32 floats in turn, the columns
 // past cols zero. panel_floats is the size of the whole panel the columns
@@ -479,6 +505,22 @@ static void pack_b(const float *b, size_t ldb, size_t kc, size_t cols,
                 float *dst = out + j0 * kc + p * SQUARE;
                 for (unsigned g = 0; g < PACK_B_GROUP; g++) {
                     pack_b_block(dst, src);
+                    dst += kc * SQUARE;
+                    src += SQUARE;
+                }
+            }
+        }
+        return;
+    }
+    if (kc > KCMAX_BIG && panel_floats >= TALL_STRIP_DEEP_FLOATS &&
+        cols % groups == 0 && ldb % SQUARE == 0 &&
+        ((uintptr_t)b & (SQUARE * sizeof(float) - 1)) == 0) {
+        for (size_t j0 = 0; j0 < cols; j0 += groups) {
+            for (size_t p = 0; p < kc; p++) {
+                const float *src = b + p * ldb + j0;
+                float *dst = out + j0 * kc + p * SQUARE;
+                for (unsigned g = 0; g < PACK_B_GROUP; g++) {
+                    pack_b_block_cached(dst, src);
                     dst += kc * SQUARE;
                     src += SQUARE;
                 }
@@ -1194,6 +1236,28 @@ static inline void wait_ge_size(_Atomic size_t *addr, size_t want)
     }
 }
 
+static inline void wait_ge_u32(_Atomic uint32_t *addr, uint32_t want)
+{
+    while (atomic_load_explicit(addr, memory_order_acquire) < want) {
+#if defined(__has_feature)
+#if __has_feature(thread_sanitizer)
+        __asm__ volatile("yield");
+        continue;
+#endif
+#endif
+        uint32_t val;
+        __asm__ volatile("ldaxr %w0, [%1]\n\t"
+                         "cmp %w0, %w2\n\t"
+                         "b.hs 1f\n\t"
+                         "wfe\n\t"
+                         "1:\n\t"
+                         "clrex"
+                         : "=&r"(val)
+                         : "r"(addr), "r"(want)
+                         : "cc", "memory");
+    }
+}
+
 // Single-pass two-engine pack-ahead: startup helpers split panel 0 of B with
 // the main packer and finish transposing A on NEON while both engines begin
 // strip 0 as soon as panel 0 is ready, claiming row blocks from opposite ends
@@ -1444,90 +1508,96 @@ static void gemm_panels_ahead(gemm_job *job, float *ap, uint32_t part,
 }
 
 static void pack_a_range_sme(const gemm_job *job, size_t b_start, size_t b_end,
-                             float *dst)
+                             size_t p0, size_t pkc, float *dst)
 {
     const size_t k = job->k;
     for (size_t b = b_start; b < b_end; b++) {
         const size_t i0 = b * SQUARE;
         const uint32_t rows =
             (uint32_t)(job->m - i0 < SQUARE ? job->m - i0 : SQUARE);
-        float *out = dst + (b - b_start) * SQUARE * k;
+        float *out = dst + (b - b_start) * SQUARE * pkc;
         if (job->fast_pack_a) {
-            pack_a_block(job->a + i0 * k, k, rows, 0, k, out);
+            pack_a_block(job->a + i0 * k, k, rows, p0, pkc, out);
         } else {
-            pack_a(job->a + i0 * k, k, rows, 0, k, SQUARE, out);
+            pack_a(job->a + i0 * k, k, rows, p0, pkc, SQUARE, out);
         }
     }
 }
 
 static void pack_a_range_neon(const gemm_job *job, size_t b_start, size_t b_end,
-                              float *dst)
+                              size_t p0, size_t pkc, float *dst)
 {
     const size_t k = job->k;
     for (size_t b = b_start; b < b_end; b++) {
         const size_t i0 = b * SQUARE;
         const uint32_t rows =
             (uint32_t)(job->m - i0 < SQUARE ? job->m - i0 : SQUARE);
-        pack_a_neon_block(job->a + i0 * k, k, rows, 0, k,
-                          dst + (b - b_start) * SQUARE * k);
+        pack_a_neon_block(job->a + i0 * k, k, rows, p0, pkc,
+                          dst + (b - b_start) * SQUARE * pkc);
     }
 }
 
-static inline void tall_wait_b_strip(gemm_job *job, gemm_phases *ph, size_t st)
+static inline void tall_wait_b_strip(gemm_job *job, gemm_phases *ph, size_t st,
+                                     uint32_t gen)
 {
-    if (st == 0) {
-        if (!b0_done(job)) {
-            const uint64_t w = phase_now();
-            while (!b0_done(job)) {
-                __asm__ volatile("yield");
-            }
-            phase_since(ph, PHASE_BARRIER, w);
-        }
-    } else if (atomic_load_explicit(&job->tall_b_ready[st],
-                                    memory_order_acquire) == 0) {
+    if (atomic_load_explicit(&job->tall_b_ready[st], memory_order_acquire) <
+        gen) {
         const uint64_t w = phase_now();
         while (atomic_load_explicit(&job->tall_b_ready[st],
-                                    memory_order_acquire) == 0) {
+                                    memory_order_acquire) < gen) {
             __asm__ volatile("yield");
         }
         phase_since(ph, PHASE_BARRIER, w);
     }
 }
 
-// Single-pass two-engine tall pipeline: helpers pack all B strips once in
-// parallel into tall_b_pass, then one persistent NEON helper fills a two-slot
-// A macro-block ring ahead of both engines. Both engines share each macro-block
-// and claim 32-row blocks from opposite ends of every strip so cluster skew
-// and odd block counts balance down to a single block while packed A stays in
-// L2 instead of spilling a 64 to 128 MiB pass buffer to DRAM.
+// Two-engine tall macro-block pipeline across outer column groups (keeping each
+// group's packed B within 16 MiB) and k passes: burst helpers pack group 0's
+// first pass of B in parallel and exit, while one persistent NEON helper fills
+// a two-slot A macro-block ring ahead of both engines and streams subsequent B
+// passes/groups strip-by-strip behind the engines' last macro-block.
 static void gemm_tall_ahead(gemm_job *job, uint32_t part)
 {
     gemm_phases *ph = &job->phases[part];
     const size_t n = job->n, k = job->k;
+    const size_t kc = job->kc;
     const size_t nc = job->nc;
-    const size_t nstrips = (n + nc - 1) / nc;
+    const size_t ng = job->tall_ng;
+    const size_t npasses = (k + kc - 1) / kc;
+    const size_t ngroups = (n + ng - 1) / ng;
+    const size_t total_outer = npasses * ngroups;
     const size_t mb = job->tall_mb;
     const size_t total_mg = (job->blocks + mb - 1) / mb;
     const size_t slot_floats = job->tall_slot_floats;
 
     if (part >= 2) {
         const uint32_t h = part - 2;
-        const size_t snc0 = n < nc ? n : nc;
+        const size_t gn0 = n < ng ? n : ng;
+        const size_t pkc0 = k < kc ? k : kc;
+        const size_t nstrips0 = (gn0 + nc - 1) / nc;
+        const size_t snc0 = gn0 < nc ? gn0 : nc;
         size_t lo, hi;
         panel0_slice(snc0, h, job->packers, &lo, &hi);
         const uint64_t since = phase_now();
         if (lo < hi) {
-            pack_b(job->b + lo, n, k, hi - lo, k * snc0,
-                   job->tall_b_pass + lo * k);
+            pack_b(job->b + lo, n, pkc0, hi - lo, pkc0 * snc0,
+                   job->tall_b_pass + lo * pkc0);
         }
         phase_since(ph, PHASE_PACK_B, since);
-        atomic_fetch_add_explicit(&job->b0_done_cnt, 1, memory_order_release);
-        for (size_t st = (h == 0 ? job->packers : h); st < nstrips;
+        if (atomic_fetch_add_explicit(&job->b0_done_cnt, 1,
+                                      memory_order_acq_rel) +
+                1 ==
+            job->packers) {
+            atomic_store_explicit(&job->tall_b_ready[0], 1,
+                                  memory_order_release);
+        }
+        for (size_t st = (h == 0 ? job->packers : h); st < nstrips0;
              st += job->packers) {
-            const size_t jc = st * nc;
-            const size_t snc = n - jc < nc ? n - jc : nc;
+            const size_t l_jc = st * nc;
+            const size_t snc = gn0 - l_jc < nc ? gn0 - l_jc : nc;
             const uint64_t s2 = phase_now();
-            pack_b(job->b + jc, n, k, snc, k * snc, job->tall_b_pass + jc * k);
+            pack_b(job->b + l_jc, n, pkc0, snc, pkc0 * snc,
+                   job->tall_b_pass + l_jc * kc);
             phase_since(ph, PHASE_PACK_B, s2);
             atomic_store_explicit(&job->tall_b_ready[st], 1,
                                   memory_order_release);
@@ -1535,83 +1605,143 @@ static void gemm_tall_ahead(gemm_job *job, uint32_t part)
         if (h > 0) {
             return;
         }
-        for (size_t g = 1; g < total_mg; g++) {
-            if (g >= 2) {
-                const uint64_t w = phase_now();
-                wait_ge_size(&job->part_done[0].v, g - 1);
-                wait_ge_size(&job->part_done[1].v, g - 1);
-                phase_since(ph, PHASE_BARRIER, w);
+        for (size_t outer = 0; outer < total_outer; outer++) {
+            const size_t cg = outer / npasses;
+            const size_t pass = outer - cg * npasses;
+            const size_t jc_grp = cg * ng;
+            const size_t gn = n - jc_grp < ng ? n - jc_grp : ng;
+            const size_t p0 = pass * kc;
+            const size_t pkc = k - p0 < kc ? k - p0 : kc;
+            const size_t nstrips = (gn + nc - 1) / nc;
+            const size_t g_start = outer == 0 ? 1 : 0;
+            for (size_t g = g_start; g < total_mg; g++) {
+                const size_t G = outer * total_mg + g;
+                if (G >= 2) {
+                    const uint64_t w = phase_now();
+                    wait_ge_size(&job->part_done[0].v, G - 1);
+                    wait_ge_size(&job->part_done[1].v, G - 1);
+                    phase_since(ph, PHASE_BARRIER, w);
+                }
+                const size_t slot = G & 1;
+                const size_t b0 = g * job->blocks / total_mg;
+                const size_t b1 = (g + 1) * job->blocks / total_mg;
+                const size_t cnt = b1 - b0;
+                const uint64_t pa = phase_now();
+                pack_a_range_neon(job, b0, b1, p0, pkc,
+                                  job->tall_a_ring + slot * slot_floats);
+                phase_since(ph, PHASE_PACK_A, pa);
+                for (size_t st = 0; st < nstrips; st++) {
+                    atomic_store_explicit(&job->tall_claim[slot][st],
+                                          (uint64_t)cnt << 32,
+                                          memory_order_relaxed);
+                }
+                atomic_store_explicit(&job->panel_ready, G + 1,
+                                      memory_order_release);
+                if (outer > 0 && g == 0) {
+                    for (size_t st = 0; st < nstrips; st++) {
+                        const uint64_t w = phase_now();
+                        wait_ge_u32(&job->tall_b_done[0].s[st],
+                                    (uint32_t)outer);
+                        wait_ge_u32(&job->tall_b_done[1].s[st],
+                                    (uint32_t)outer);
+                        phase_since(ph, PHASE_BARRIER, w);
+                        const size_t l_jc = st * nc;
+                        const size_t snc = gn - l_jc < nc ? gn - l_jc : nc;
+                        const uint64_t s2 = phase_now();
+                        pack_b(job->b + p0 * n + jc_grp + l_jc, n, pkc, snc,
+                               pkc * snc, job->tall_b_pass + l_jc * kc);
+                        phase_since(ph, PHASE_PACK_B, s2);
+                        atomic_store_explicit(&job->tall_b_ready[st],
+                                              (uint32_t)(outer + 1),
+                                              memory_order_release);
+                    }
+                }
             }
-            const size_t slot = g & 1;
-            const size_t b0 = g * mb;
-            const size_t b1 = b0 + mb < job->blocks ? b0 + mb : job->blocks;
-            const size_t cnt = b1 - b0;
-            const uint64_t pa = phase_now();
-            pack_a_range_neon(job, b0, b1,
-                              job->tall_a_ring + slot * slot_floats);
-            phase_since(ph, PHASE_PACK_A, pa);
-            for (size_t st = 0; st < nstrips; st++) {
-                atomic_store_explicit(&job->tall_claim[slot][st],
-                                      (uint64_t)cnt << 32,
-                                      memory_order_relaxed);
-            }
-            atomic_store_explicit(&job->panel_ready, g + 1,
-                                  memory_order_release);
         }
         return;
     }
 
-    const size_t cnt0 = mb < job->blocks ? mb : job->blocks;
-    const size_t half = cnt0 / 2;
-    const size_t my_lo = part == 0 ? 0 : half;
-    const size_t my_hi = part == 0 ? half : cnt0;
-    const uint64_t pa0 = phase_now();
-    pack_a_range_sme(job, my_lo, my_hi, job->tall_a_ring + my_lo * SQUARE * k);
-    phase_since(ph, PHASE_PACK_A, pa0);
-    for (size_t st = 0; st < nstrips; st++) {
-        tall_wait_b_strip(job, ph, st);
-        const size_t jc = st * nc;
-        const size_t snc = n - jc < nc ? n - jc : nc;
-        const float *panel = job->tall_b_pass + jc * k;
-        for (size_t b = my_lo; b < my_hi; b++) {
-            const size_t i0 = b * SQUARE;
-            const uint32_t rows =
-                (uint32_t)(job->m - i0 < SQUARE ? job->m - i0 : SQUARE);
-            square_panel(job->tall_a_ring + b * SQUARE * k, panel,
-                         job->c + i0 * n + jc, n, rows, snc, k, 0, 0, ph);
-        }
-    }
-    atomic_store_explicit(&job->part_done[part].v, 1, memory_order_release);
+    for (size_t outer = 0; outer < total_outer; outer++) {
+        const size_t cg = outer / npasses;
+        const size_t pass = outer - cg * npasses;
+        const size_t jc_grp = cg * ng;
+        const size_t gn = n - jc_grp < ng ? n - jc_grp : ng;
+        const size_t p0 = pass * kc;
+        const size_t pkc = k - p0 < kc ? k - p0 : kc;
+        const size_t nstrips = (gn + nc - 1) / nc;
+        const int add = pass > 0;
+        const uint32_t gen = (uint32_t)(outer + 1);
+        const int last_outer = outer + 1 == total_outer;
 
-    for (size_t g = 1; g < total_mg; g++) {
-        if (atomic_load_explicit(&job->panel_ready, memory_order_acquire) <=
-            g) {
-            const uint64_t w = phase_now();
-            while (atomic_load_explicit(&job->panel_ready,
-                                        memory_order_acquire) <= g) {
-                __asm__ volatile("yield");
+        size_t g_start = 0;
+        if (outer == 0) {
+            const size_t cnt0 = job->blocks / total_mg;
+            const size_t half = cnt0 / 2;
+            const size_t my_lo = part == 0 ? 0 : half;
+            const size_t my_hi = part == 0 ? half : cnt0;
+            const uint64_t pa0 = phase_now();
+            pack_a_range_sme(job, my_lo, my_hi, p0, pkc,
+                             job->tall_a_ring + my_lo * SQUARE * pkc);
+            phase_since(ph, PHASE_PACK_A, pa0);
+            for (size_t st = 0; st < nstrips; st++) {
+                tall_wait_b_strip(job, ph, st, gen);
+                const size_t l_jc = st * nc;
+                const size_t snc = gn - l_jc < nc ? gn - l_jc : nc;
+                const float *panel = job->tall_b_pass + l_jc * kc;
+                for (size_t b = my_lo; b < my_hi; b++) {
+                    const size_t i0 = b * SQUARE;
+                    const uint32_t rows =
+                        (uint32_t)(job->m - i0 < SQUARE ? job->m - i0 : SQUARE);
+                    square_panel(job->tall_a_ring + b * SQUARE * pkc, panel,
+                                 job->c + i0 * n + jc_grp + l_jc, n, rows, snc,
+                                 pkc, 0, 0, ph);
+                }
             }
-            phase_since(ph, PHASE_BARRIER, w);
+            atomic_store_explicit(&job->part_done[part].v, 1,
+                                  memory_order_release);
+            g_start = 1;
         }
-        const size_t slot = g & 1;
-        const size_t b0 = g * mb;
-        const float *a_slot = job->tall_a_ring + slot * slot_floats;
-        for (size_t st = 0; st < nstrips; st++) {
-            const size_t jc = st * nc;
-            const size_t snc = n - jc < nc ? n - jc : nc;
-            const float *panel = job->tall_b_pass + jc * k;
-            size_t lb = 0;
-            while (part == 0 ? claim_lo(&job->tall_claim[slot][st], &lb)
-                             : claim_hi(&job->tall_claim[slot][st], &lb)) {
-                const size_t i0 = (b0 + lb) * SQUARE;
-                const uint32_t rows =
-                    (uint32_t)(job->m - i0 < SQUARE ? job->m - i0 : SQUARE);
-                square_panel(a_slot + lb * SQUARE * k, panel,
-                             job->c + i0 * n + jc, n, rows, snc, k, 0, 0, ph);
+
+        for (size_t g = g_start; g < total_mg; g++) {
+            const size_t G = outer * total_mg + g;
+            if (atomic_load_explicit(&job->panel_ready, memory_order_acquire) <=
+                G) {
+                const uint64_t w = phase_now();
+                while (atomic_load_explicit(&job->panel_ready,
+                                            memory_order_acquire) <= G) {
+                    __asm__ volatile("yield");
+                }
+                phase_since(ph, PHASE_BARRIER, w);
             }
+            const size_t slot = G & 1;
+            const size_t b0 = g * job->blocks / total_mg;
+            const float *a_slot = job->tall_a_ring + slot * slot_floats;
+            const int mark_b_done = !last_outer && g + 1 == total_mg;
+            for (size_t st = 0; st < nstrips; st++) {
+                if (g == 0) {
+                    tall_wait_b_strip(job, ph, st, gen);
+                }
+                const size_t l_jc = st * nc;
+                const size_t snc = gn - l_jc < nc ? gn - l_jc : nc;
+                const float *panel = job->tall_b_pass + l_jc * kc;
+                size_t lb = 0;
+                while (part == 0 ? claim_lo(&job->tall_claim[slot][st], &lb)
+                                 : claim_hi(&job->tall_claim[slot][st], &lb)) {
+                    const size_t i0 = (b0 + lb) * SQUARE;
+                    const uint32_t rows =
+                        (uint32_t)(job->m - i0 < SQUARE ? job->m - i0 : SQUARE);
+                    square_panel(a_slot + lb * SQUARE * pkc, panel,
+                                 job->c + i0 * n + jc_grp + l_jc, n, rows, snc,
+                                 pkc, add, 0, ph);
+                }
+                if (mark_b_done) {
+                    atomic_store_explicit(&job->tall_b_done[part].s[st], gen,
+                                          memory_order_release);
+                }
+            }
+            atomic_store_explicit(&job->part_done[part].v, G + 1,
+                                  memory_order_release);
         }
-        atomic_store_explicit(&job->part_done[part].v, g + 1,
-                              memory_order_release);
     }
 }
 
@@ -1878,10 +2008,15 @@ bm_status bm_sme_sgemm(size_t m, size_t n, size_t k, const float *a,
     const size_t tail_rows =
         m - (size_t)(job.parts - 1) * blocks / job.parts * SQUARE;
     const size_t blocks_a_part = (blocks + job.parts - 1) / job.parts;
+    const int dyn_wide_l2 =
+        job.parts == 2 && job.k <= job.kc && m < n &&
+        blocks_a_part <= AHEAD_WIDE_BLOCKS &&
+        (double)m * (double)job.kc * (double)sizeof(float) <=
+            (double)FAST_PACK_A_MIN_BYTES;
     job.packers = job.merge && job.split_rows && job.parts > 1 &&
                           job.parts < BM_SME_MAX_THREADS && tail_rows > TILE &&
                           n >= AHEAD_MIN_COLS &&
-                          blocks_a_part <= AHEAD_BLOCKS &&
+                          (blocks_a_part <= AHEAD_BLOCKS || dyn_wide_l2) &&
                           flops >= AHEAD_MIN_FLOPS && multi_panel_b
                       ? 1
                       : 0;
@@ -1950,33 +2085,56 @@ bm_status bm_sme_sgemm(size_t m, size_t n, size_t k, const float *a,
     size_t tall_ring_floats = 0;
     const size_t b_pad_cols = (n + SQUARE - 1) / SQUARE * SQUARE;
     if (job.merge && job.split_rows && job.parts == 2 &&
-        job.parts < BM_SME_MAX_THREADS && job.packers == 0 && job.k <= job.kc &&
+        job.parts < BM_SME_MAX_THREADS && job.packers == 0 &&
         tail_rows > TILE && blocks_a_part > AHEAD_BLOCKS &&
         n >= AHEAD_MIN_COLS && multi_panel_b &&
-        (double)b_pad_cols * (double)job.kc <= (double)TALL_MAX_B_FLOATS &&
         flops >= AHEAD_MIN_FLOPS) {
+        const size_t max_ng = (TALL_MAX_B_FLOATS / job.kc) / SQUARE * SQUARE;
+        size_t tall_ng = n;
+        if (max_ng >= SQUARE && b_pad_cols > max_ng) {
+            const size_t ngroups = (n + max_ng - 1) / max_ng;
+            tall_ng =
+                ((n + ngroups - 1) / ngroups + SQUARE - 1) / SQUARE * SQUARE;
+            if (tall_ng > max_ng) {
+                tall_ng = max_ng;
+            }
+            if (tall_ng > n) {
+                tall_ng = n;
+            }
+        }
+        const size_t tall_ng_pad = (tall_ng + SQUARE - 1) / SQUARE * SQUARE;
+        const size_t tall_mb = TALL_MB;
+        const int tall_multi_outer = job.k > job.kc || tall_ng < n;
+        const size_t strip_budget =
+            (tall_multi_outer && job.kc > KCMAX_BIG)
+                ? (size_t)TALL_STRIP_DEEP_FLOATS
+                : (size_t)TALL_STRIP_FLOATS;
+        const size_t total_mg = (blocks + tall_mb - 1) / tall_mb;
         size_t tstrips =
-            (size_t)(((double)n * (double)job.kc + (double)TALL_STRIP_FLOATS -
+            (size_t)(((double)tall_ng * (double)job.kc + (double)strip_budget -
                       1.0) /
-                     (double)TALL_STRIP_FLOATS);
+                     (double)strip_budget);
         if (tstrips < 1) {
             tstrips = 1;
         }
-        if (tstrips <= TALL_MAX_STRIPS) {
+        if (max_ng >= SQUARE && total_mg >= 2 &&
+            (double)tall_ng_pad * (double)job.kc <= (double)TALL_MAX_B_FLOATS &&
+            tstrips <= TALL_MAX_STRIPS) {
             job.tall_ahead = 1;
-            job.nc = (n + tstrips - 1) / tstrips;
-            if (job.nc < n) {
+            job.tall_ng = tall_ng;
+            job.nc = (tall_ng + tstrips - 1) / tstrips;
+            if (job.nc < tall_ng) {
                 job.nc = (job.nc + SQUARE - 1) / SQUARE * SQUARE;
-                if (job.nc > n) {
-                    job.nc = n;
+                if (job.nc > tall_ng) {
+                    job.nc = tall_ng;
                 }
             }
             if (job.nc < SQUARE) {
-                job.nc = n < SQUARE ? n : SQUARE;
+                job.nc = tall_ng < SQUARE ? tall_ng : SQUARE;
             }
-            job.tall_mb = TALL_MB;
+            job.tall_mb = tall_mb;
             job.tall_slot_floats = job.tall_mb * SQUARE * job.kc;
-            tall_b_floats = b_pad_cols * job.kc;
+            tall_b_floats = tall_ng_pad * job.kc;
             tall_ring_floats = 2 * job.tall_slot_floats;
             const uint32_t pcores = perf_core_count();
             const uint32_t room = BM_SME_MAX_THREADS > job.parts + 1
@@ -2087,6 +2245,8 @@ bm_status bm_sme_sgemm(size_t m, size_t n, size_t k, const float *a,
     atomic_init(&job.b0_done_cnt, 0);
     for (uint32_t i = 0; i < TALL_MAX_STRIPS; i++) {
         atomic_init(&job.tall_b_ready[i], 0);
+        atomic_init(&job.tall_b_done[0].s[i], 0);
+        atomic_init(&job.tall_b_done[1].s[i], 0);
         atomic_init(&job.tall_claim[0][i], 0);
         atomic_init(&job.tall_claim[1][i], 0);
     }
