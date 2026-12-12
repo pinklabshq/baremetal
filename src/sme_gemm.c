@@ -277,6 +277,20 @@ static inline void phase_record(uint32_t part, const gemm_phases *ph,
 #define COL_AHEAD_MIN_B (4u << 20)
 #define COL_AHEAD_STRIP_FLOATS 131072u
 
+// Bounds on the unpacked-B streaming path for thin-m shapes (m in 17..64, or
+// 65..80 when m < n): reading B directly in place eliminates B packing traffic,
+// mixing 32x32 2x2 outer products with a 16x64 1x4 wide block for trailing
+// 1..16 rows over an L1/L2-hot 512-step k panel. Scales to all performance
+// cores once B meets the size floor (1 MiB for m <= 48, 4 MiB for m > 48) with
+// at least three column blocks per core, and four threads from twelve blocks.
+#define THIN_UNPACKED_MAX_M 64u
+#define THIN_UNPACKED_WIDE_M 80u
+#define THIN_UNPACKED_KC 512u
+#define THIN_A_MAX_FLOATS 4194304u
+#define THIN_MULTI_MIN_B (1u << 20)
+#define THIN_MULTI_WIDE_M 48u
+#define THIN_MULTI_WIDE_B (4u << 20)
+
 typedef struct {
     _Alignas(128) _Atomic size_t v;
 } padded_atomic_size;
@@ -298,6 +312,12 @@ typedef struct gemm_job {
     int fast_pack_a;
     int tall_ahead;
     int col_ahead;
+    int thin_unpacked;
+    float *thin_ap_shared;
+    size_t thin_m_pad;
+    size_t thin_chunk_cols;
+    size_t thin_nchunks;
+    _Atomic uint32_t thin_next_chunk;
     size_t tall_mb;
     size_t tall_ng;
     size_t tall_slot_floats;
@@ -789,6 +809,179 @@ static void square_panel(const float *ap, const float *bp, float *c,
     for (size_t j = 0; j < cols; j += SQUARE) {
         square_block(ap, bp + j * kc, c + j, ldc, rows, cols - j, kc,
                      accumulate, last, ph);
+    }
+}
+
+// C[0..rows) x [0..32) (+)= Ap * B[0..kc, 0..32) reading B unpacked in place
+// (32 floats = one 128-byte cache line per k step) with 2x2 outer products.
+static inline __attribute__((always_inline)) void
+square_unpacked_block(const float *ap, const float *b, size_t ldb, float *c,
+                      size_t ldc, uint32_t rows, size_t cols, size_t kc,
+                      int accumulate, int pf)
+    __arm_streaming __arm_inout("za")
+{
+    const svbool_t all = svptrue_b32();
+    const svcount_t full = svptrue_c32();
+    const svcount_t live = svwhilelt_c32_u64(0, cols, 2);
+    const svbool_t left = svwhilelt_b32_u64(0, cols);
+    const svbool_t right = svwhilelt_b32_u64(TILE, cols);
+    if (accumulate) {
+        if (rows < SQUARE) {
+            svzero_za();
+        }
+        const uint32_t top = rows < TILE ? rows : TILE;
+        const float *row = c;
+        for (uint32_t r = 0; r < top; r++) {
+            svld1_hor_za32(0, r, left, row);
+            svld1_hor_za32(1, r, right, row + TILE);
+            row += ldc;
+        }
+        for (uint32_t r = 0; r + TILE < rows; r++) {
+            svld1_hor_za32(2, r, left, row);
+            svld1_hor_za32(3, r, right, row + TILE);
+            row += ldc;
+        }
+    } else {
+        svzero_za();
+    }
+    size_t p = 0;
+    for (; p + 4 <= kc; p += 4) {
+        if (pf && p + 12 <= kc) {
+            __builtin_prefetch(b + (p + 8) * ldb);
+            __builtin_prefetch(b + (p + 9) * ldb);
+            __builtin_prefetch(b + (p + 10) * ldb);
+            __builtin_prefetch(b + (p + 11) * ldb);
+        }
+        const svfloat32x4_t zn0 = svld1_f32_x4(full, ap + p * SQUARE);
+        const svfloat32x4_t zn1 = svld1_f32_x4(full, ap + (p + 2) * SQUARE);
+        const svfloat32x2_t zm0 = svld1_f32_x2(live, b + p * ldb);
+        const svfloat32x2_t zm1 = svld1_f32_x2(live, b + (p + 1) * ldb);
+        const svfloat32x2_t zm2 = svld1_f32_x2(live, b + (p + 2) * ldb);
+        const svfloat32x2_t zm3 = svld1_f32_x2(live, b + (p + 3) * ldb);
+        SQUARE_STEP(svget4(zn0, 0), svget4(zn0, 1), svget2(zm0, 0),
+                    svget2(zm0, 1));
+        SQUARE_STEP(svget4(zn0, 2), svget4(zn0, 3), svget2(zm1, 0),
+                    svget2(zm1, 1));
+        SQUARE_STEP(svget4(zn1, 0), svget4(zn1, 1), svget2(zm2, 0),
+                    svget2(zm2, 1));
+        SQUARE_STEP(svget4(zn1, 2), svget4(zn1, 3), svget2(zm3, 0),
+                    svget2(zm3, 1));
+    }
+    for (; p < kc; p++) {
+        const svfloat32x2_t zn = svld1_f32_x2(full, ap + p * SQUARE);
+        const svfloat32x2_t zm = svld1_f32_x2(live, b + p * ldb);
+        SQUARE_STEP(svget2(zn, 0), svget2(zn, 1), svget2(zm, 0),
+                    svget2(zm, 1));
+    }
+    const uint32_t top = rows < TILE ? rows : TILE;
+    float *row = c;
+    for (uint32_t r = 0; r < top; r++) {
+        svst1_hor_za32(0, r, left, row);
+        svst1_hor_za32(1, r, right, row + TILE);
+        row += ldc;
+    }
+    for (uint32_t r = 0; r + TILE < rows; r++) {
+        svst1_hor_za32(2, r, left, row);
+        svst1_hor_za32(3, r, right, row + TILE);
+        row += ldc;
+    }
+}
+
+// Walks a column slice [0, cols) over unpacked B for one k pass: keeps each
+// 32- or 64-column strip of B hot in L1/L2 across all row blocks of A, using
+// 2x2 outer products for 32-row blocks and a 16x64 wide block for a trailing
+// 1..16-row remainder so partial rows avoid wasted tile work.
+__arm_locally_streaming __arm_new("za")
+static void thin_unpacked_panel(const float *ap_all, size_t m, const float *b,
+                                size_t ldb, float *c, size_t ldc, size_t cols,
+                                size_t kc, int accumulate)
+{
+    const size_t full32 = (m / SQUARE) * SQUARE;
+    const uint32_t tail = (uint32_t)(m - full32);
+    if (tail == 0 || tail > TILE) {
+        for (size_t j = 0; j < cols; j += SQUARE) {
+            for (size_t i0 = 0; i0 < m; i0 += SQUARE) {
+                const uint32_t rows =
+                    (uint32_t)(m - i0 < SQUARE ? m - i0 : SQUARE);
+                square_unpacked_block(ap_all + i0 * kc, b + j, ldb,
+                                      c + i0 * ldc + j, ldc, rows, cols - j, kc,
+                                      accumulate, i0 == 0);
+            }
+        }
+        return;
+    }
+    for (size_t j = 0; j < cols; j += WIDE_COLS) {
+        const size_t rem_cols = cols - j;
+        for (size_t i0 = 0; i0 < full32; i0 += SQUARE) {
+            square_unpacked_block(ap_all + i0 * kc, b + j, ldb,
+                                  c + i0 * ldc + j, ldc, SQUARE, rem_cols, kc,
+                                  accumulate, i0 == 0);
+            if (rem_cols > SQUARE) {
+                square_unpacked_block(ap_all + i0 * kc, b + j + SQUARE, ldb,
+                                      c + i0 * ldc + j + SQUARE, ldc, SQUARE,
+                                      rem_cols - SQUARE, kc, accumulate,
+                                      i0 == 0);
+            }
+        }
+        wide_block(ap_all + full32 * kc, b + j, ldb, c + full32 * ldc + j, ldc,
+                   tail, rem_cols, kc, accumulate);
+    }
+}
+
+static void thin_pack_a_pass(const float *a, size_t m, size_t k, size_t p0,
+                             size_t pkc, float *dst)
+{
+    const size_t full32 = (m / SQUARE) * SQUARE;
+    const uint32_t tail = (uint32_t)(m - full32);
+    for (size_t i0 = 0; i0 < full32; i0 += SQUARE) {
+        pack_a(a + i0 * k, k, SQUARE, p0, pkc, SQUARE, dst + i0 * pkc);
+    }
+    if (tail > TILE) {
+        pack_a(a + full32 * k, k, tail, p0, pkc, SQUARE, dst + full32 * pkc);
+    } else if (tail > 0) {
+        pack_a(a + full32 * k, k, tail, p0, pkc, TILE, dst + full32 * pkc);
+    }
+}
+
+static inline int thin_unpacked_shape(size_t m, size_t n, size_t k)
+{
+    return m > TILE && k > 32 && n > NARROW_COLS &&
+           (m <= THIN_UNPACKED_MAX_M ||
+            (m <= THIN_UNPACKED_WIDE_M && m < n));
+}
+
+static inline size_t thin_unpacked_align(size_t m)
+{
+    const size_t tail = m % SQUARE;
+    return (tail > 0 && tail <= TILE) ? WIDE_COLS : SQUARE;
+}
+
+static void gemm_thin_unpacked(gemm_job *job, float *ap_local)
+{
+    const size_t n = job->n, k = job->k;
+    const size_t m_pad = job->thin_m_pad;
+    for (;;) {
+        const uint32_t ch = atomic_fetch_add_explicit(&job->thin_next_chunk, 1,
+                                                      memory_order_relaxed);
+        if (ch >= job->thin_nchunks) {
+            break;
+        }
+        const size_t c0 = (size_t)ch * job->thin_chunk_cols;
+        const size_t c1 =
+            c0 + job->thin_chunk_cols < n ? c0 + job->thin_chunk_cols : n;
+        for (size_t p0 = 0; p0 < k; p0 += THIN_UNPACKED_KC) {
+            const size_t pkc =
+                k - p0 < THIN_UNPACKED_KC ? k - p0 : THIN_UNPACKED_KC;
+            const float *ap;
+            if (job->thin_ap_shared != NULL) {
+                ap = job->thin_ap_shared + p0 * m_pad;
+            } else {
+                thin_pack_a_pass(job->a, job->m, k, p0, pkc, ap_local);
+                ap = ap_local;
+            }
+            thin_unpacked_panel(ap, job->m, job->b + p0 * n + c0, n,
+                                job->c + c0, n, c1 - c0, pkc, p0 > 0);
+        }
     }
 }
 
@@ -1899,6 +2092,11 @@ static void gemm_part(void *ctx, uint32_t index)
     float *ap =
         index < job->parts ? job->packs + job->pack_floats * index : NULL;
     const uint64_t began = phase_now();
+    if (job->thin_unpacked) {
+        gemm_thin_unpacked(job, ap);
+        phase_record(index, &job->phases[index], phase_now() - began);
+        return;
+    }
     // An even cut of the blocks rather than a run of whole chunks: chunks
     // rounded up leave the last parts with little or nothing, as ten parts of
     // four chunks did with 128 row blocks, rounded up to 160. One range per
@@ -2007,6 +2205,25 @@ uint32_t bm_sme_sgemm_default_threads(size_t m, size_t n, size_t k)
         if (narrow_wide(m, n, k)) {
             return perf_core_count();
         }
+        if (thin_unpacked_shape(m, n, k)) {
+            const uint32_t pcores = perf_core_count();
+            const size_t align = thin_unpacked_align(m);
+            const size_t blks = (n + align - 1) / align;
+            const double b_bytes =
+                (double)n * (double)k * (double)sizeof(float);
+            const double min_b = m <= THIN_MULTI_WIDE_M
+                                     ? (double)THIN_MULTI_MIN_B
+                                     : (double)THIN_MULTI_WIDE_B;
+            if (b_bytes >= min_b) {
+                if (blks >= 3u * pcores) {
+                    return pcores;
+                }
+                if (blks >= 12u && pcores >= 4u) {
+                    return 4;
+                }
+            }
+            return 2;
+        }
         // One thread per engine, at every size: a part's panel of B is what a
         // part pays for, and a second part on the same cluster shares its L2
         // with the first. At 4096^3 two threads ran the even cut in 48.5 ms
@@ -2038,6 +2255,50 @@ bm_status bm_sme_sgemm(size_t m, size_t n, size_t k, const float *a,
     }
     if (threads == 0) {
         threads = bm_sme_sgemm_default_threads(m, n, k);
+    }
+    if (thin_unpacked_shape(m, n, k)) {
+        const size_t align = thin_unpacked_align(m);
+        const size_t blks = (n + align - 1) / align;
+        const uint32_t parts = threads < blks ? threads : (uint32_t)blks;
+        const size_t m_pad = (m + SQUARE - 1) / SQUARE * SQUARE;
+        const int share_a = k > 0 && m_pad <= THIN_A_MAX_FLOATS / k;
+        const size_t pass_kc = k < THIN_UNPACKED_KC ? k : THIN_UNPACKED_KC;
+        const size_t local_floats = m_pad * pass_kc;
+        const size_t alloc_floats =
+            share_a ? m_pad * k : local_floats * parts;
+        float *buf = malloc((alloc_floats + 1) * sizeof(float));
+        if (buf == NULL) {
+            return BM_ERR_MEMORY;
+        }
+        if (share_a) {
+            for (size_t p0 = 0; p0 < k; p0 += THIN_UNPACKED_KC) {
+                const size_t pkc =
+                    k - p0 < THIN_UNPACKED_KC ? k - p0 : THIN_UNPACKED_KC;
+                thin_pack_a_pass(a, m, k, p0, pkc, buf + p0 * m_pad);
+            }
+        }
+        const size_t nch = parts == 1 ? 1 : (size_t)parts * CHUNKS_PER_PART;
+        const size_t ch_blks = (blks + nch - 1) / nch;
+        gemm_job job = {
+            .m = m,
+            .n = n,
+            .k = k,
+            .a = a,
+            .b = b,
+            .c = c,
+            .parts = parts,
+            .thin_unpacked = 1,
+            .thin_ap_shared = share_a ? buf : NULL,
+            .thin_m_pad = m_pad,
+            .thin_chunk_cols = ch_blks * align,
+            .thin_nchunks = (blks + ch_blks - 1) / ch_blks,
+            .packs = buf,
+            .pack_floats = share_a ? 0 : local_floats,
+        };
+        atomic_init(&job.thin_next_chunk, 0);
+        bm_sme_pool_run_report(gemm_part, &job, parts, &job.at_once);
+        free(buf);
+        return BM_OK;
     }
     const int narrow = narrow_wide(m, n, k);
     // Only the square arrangement, where the panels of B are the cost: a

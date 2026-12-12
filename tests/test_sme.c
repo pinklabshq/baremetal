@@ -254,9 +254,18 @@ static int check_gemm_sampled_seeded(size_t m, size_t n, size_t k,
         c.p[i] = NAN;
     }
     int failed = bm_sme_sgemm(m, n, k, a.p, b.p, c.p, threads) != BM_OK;
-    const size_t rows[] = {0,      1,      16,     31,     32,
-                           m / 2 - 1, m / 2, m - 33, m - 32, m - 17,
-                           m - 2,  m - 1};
+    const size_t rows[] = {0,
+                           1 < m ? 1 : m - 1,
+                           16 < m ? 16 : m - 1,
+                           31 < m ? 31 : m - 1,
+                           32 < m ? 32 : m - 1,
+                           m / 2 > 0 ? m / 2 - 1 : 0,
+                           m / 2,
+                           m > 33 ? m - 33 : 0,
+                           m > 32 ? m - 32 : 0,
+                           m > 17 ? m - 17 : 0,
+                           m > 2 ? m - 2 : 0,
+                           m - 1};
     const size_t cols[] = {0,      1,      16,     31,     32,
                            127 < n ? 127 : n - 1,
                            128 < n ? 128 : n - 1,
@@ -445,6 +454,28 @@ static void test_gemm(void)
     failed += check_gemm_sampled(3105, 3137, 1029, BM_SME_MAX_THREADS - 1);
     failed += check_gemm_sampled(3105, 3137, 1029, BM_SME_MAX_THREADS);
     failed += check_gemm_sampled(3105, 3137, 2753, 2);
+    // Unpacked-B thin-m shapes covering 2x2-only (tail == 0 or 17..31), mixed
+    // 2x2 + 1x4 wide tail (tail 1..16), wide m = 65..80, multi-k passes
+    // across THIN_UNPACKED_KC = 512, small-n 2-thread, large-B all-P-core,
+    // explicit 1/2/max threads, and per-thread fallback past THIN_A_MAX_FLOATS.
+    failed += check_gemm(17, 131, 515, 0);
+    failed += check_gemm(23, 195, 513, 1);
+    failed += check_gemm(32, 97, 520, 2);
+    failed += check_gemm(33, 133, 517, 0);
+    failed += check_gemm(40, 199, 600, 0);
+    failed += check_gemm(48, 129, 513, 2);
+    failed += check_gemm(49, 131, 515, 0);
+    failed += check_gemm(64, 133, 513, 0);
+    failed += check_gemm(70, 199, 517, 0);
+    failed += check_gemm(79, 135, 515, 0);
+    failed += check_gemm(80, 193, 513, BM_SME_MAX_THREADS);
+    failed += check_gemm_sampled(23, 2051, 1029, 0);
+    failed += check_gemm_sampled(23, 2051, 1029, BM_SME_MAX_THREADS);
+    failed += check_gemm_sampled(40, 2053, 1027, 0);
+    failed += check_gemm_sampled(40, 2053, 1027, BM_SME_MAX_THREADS);
+    failed += check_gemm_sampled(64, 1539, 1025, 0);
+    failed += check_gemm_sampled(70, 2051, 785, 0);
+    failed += check_gemm_sampled(23, 67, 131100, 2);
     CHECK(failed == 0);
 
     float c[6] = {1, 2, 3, 4, 5, 6};
@@ -473,6 +504,11 @@ static void test_gemm(void)
     // A narrow B over many rows is bound by transposing A and takes more than
     // one thread per engine.
     CHECK(bm_sme_sgemm_default_threads(2048, 24, 5120) > 2);
+    // Unpacked-B thin-m shapes with large B and enough column blocks take all
+    // performance cores; narrow n stays on two threads.
+    CHECK(bm_sme_sgemm_default_threads(23, 7109, 7126) > 2);
+    CHECK(bm_sme_sgemm_default_threads(40, 4045, 2253) > 2);
+    CHECK(bm_sme_sgemm_default_threads(48, 512, 1024) == 2);
 }
 
 // One part of a pool call: long enough that no helper can have finished by the
@@ -673,6 +709,13 @@ static void test_gemm_pool_busy(void)
                             .long_k = 1};
     bm_sme_pool_run(nested_gemm_part, &col_wide, 2);
     CHECK(col_wide.failed == 0);
+    nested_gemm thin_unp = {.m = 40,
+                            .n = 2053,
+                            .k = 1027,
+                            .threads = 0,
+                            .long_k = 1};
+    bm_sme_pool_run(nested_gemm_part, &thin_unp, 2);
+    CHECK(thin_unp.failed == 0);
 }
 
 typedef struct concurrent_gemm {
@@ -693,7 +736,7 @@ static void *concurrent_gemm_main(void *arg)
 
 static void test_gemm_concurrent(void)
 {
-    concurrent_gemm jobs[8] = {
+    concurrent_gemm jobs[9] = {
         {.m = 1500, .n = 1500, .k = 1500, .threads = 2, .seed = 101},
         {.m = 1501, .n = 1503, .k = 1501, .threads = 2, .seed = 202},
         {.m = 991, .n = 1025, .k = 4100, .threads = 2, .seed = 303},
@@ -702,13 +745,14 @@ static void test_gemm_concurrent(void)
         {.m = 3105, .n = 771, .k = 4101, .threads = 2, .seed = 606},
         {.m = 3105, .n = 2203, .k = 2049, .threads = 2, .seed = 707},
         {.m = 129, .n = 2051, .k = 1027, .threads = 2, .seed = 808},
+        {.m = 40, .n = 2053, .k = 1027, .threads = 0, .seed = 909},
     };
-    pthread_t threads[8];
-    for (size_t i = 0; i < 8; i++) {
+    pthread_t threads[9];
+    for (size_t i = 0; i < 9; i++) {
         CHECK(pthread_create(&threads[i], NULL, concurrent_gemm_main,
                              &jobs[i]) == 0);
     }
-    for (size_t i = 0; i < 8; i++) {
+    for (size_t i = 0; i < 9; i++) {
         CHECK(pthread_join(threads[i], NULL) == 0);
         CHECK(jobs[i].failed == 0);
     }
