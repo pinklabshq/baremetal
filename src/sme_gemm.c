@@ -282,6 +282,12 @@ static inline void phase_record(uint32_t part, const gemm_phases *ph,
 #define NARROW_AHEAD_MIN_FLOPS 3.0e8
 #define NARROW_TALL_MB 6u
 #define NARROW_A_HELPERS 3u
+// Wide narrow-n multi-pass cuts (m < n, n in 128..767) switch from column cut
+// to row-cut pack-ahead when n <= 352 (where 64-column engine strips are narrow
+// or uneven) or when m >= 384 (>= 12 row blocks, tall_mb >= 4, enough depth to
+// hide B packing across macro-blocks against an even two-engine column cut).
+#define NARROW_WIDE_SMALL_N 352u
+#define NARROW_WIDE_MIN_M 384u
 
 // Bounds on the two-engine column-cut B pack-ahead pipeline for shallow wide
 // shapes (m in 17..255, B >= 4 MiB, n >= 1024): each engine keeps its own
@@ -298,6 +304,9 @@ static inline void phase_record(uint32_t part, const gemm_phases *ph,
 // 1..16 rows over an L1/L2-hot 512-step k panel. Scales to all performance
 // cores once B meets the size floor (1 MiB for m <= 48, 4 MiB for m > 48) with
 // at least three column blocks per core, and four threads from twelve blocks.
+// For m in 65..80 when col_ahead already engages (n >= 1024, B >= 4 MiB), keep
+// col_ahead below THIN_COL_AHEAD_MIN_N (20 wide blocks) where four unpacked-B
+// threads contend on a single SME cluster against col_ahead's two engines.
 #define THIN_UNPACKED_MAX_M 64u
 #define THIN_UNPACKED_WIDE_M 80u
 #define THIN_UNPACKED_KC 512u
@@ -305,6 +314,7 @@ static inline void phase_record(uint32_t part, const gemm_phases *ph,
 #define THIN_MULTI_MIN_B (1u << 20)
 #define THIN_MULTI_WIDE_M 48u
 #define THIN_MULTI_WIDE_B (4u << 20)
+#define THIN_COL_AHEAD_MIN_N 1280u
 
 typedef struct {
     _Alignas(128) _Atomic size_t v;
@@ -964,9 +974,21 @@ static void thin_pack_a_pass(const float *a, size_t m, size_t k, size_t p0,
 
 static inline int thin_unpacked_shape(size_t m, size_t n, size_t k)
 {
-    return m > TILE && k > 32 && n > NARROW_COLS &&
-           (m <= THIN_UNPACKED_MAX_M ||
-            (m <= THIN_UNPACKED_WIDE_M && m < n));
+    if (!(m > TILE && k > 32 && n > NARROW_COLS)) {
+        return 0;
+    }
+    if (m <= THIN_UNPACKED_MAX_M) {
+        return 1;
+    }
+    if (m > THIN_UNPACKED_WIDE_M || m >= n) {
+        return 0;
+    }
+    if (n >= COL_AHEAD_MIN_COLS && n < THIN_COL_AHEAD_MIN_N &&
+        (double)n * (double)k * (double)sizeof(float) >=
+            (double)COL_AHEAD_MIN_B) {
+        return 0;
+    }
+    return 1;
 }
 
 static inline size_t thin_unpacked_align(size_t m)
@@ -2450,7 +2472,8 @@ bm_status bm_sme_sgemm(size_t m, size_t n, size_t k, const float *a,
     }
     if (!split_rows && merge && m >= NARROW_AHEAD_MIN_M &&
         n >= NARROW_AHEAD_MIN_COLS && n < AHEAD_MIN_COLS && k > KC_DEEP &&
-        flops >= NARROW_AHEAD_MIN_FLOPS) {
+        flops >= NARROW_AHEAD_MIN_FLOPS &&
+        (n <= NARROW_WIDE_SMALL_N || m >= NARROW_WIDE_MIN_M)) {
         const size_t rblocks = (m + SQUARE - 1) / SQUARE;
         const uint32_t rparts = threads < rblocks ? threads : (uint32_t)rblocks;
         const size_t rtail =

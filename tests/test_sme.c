@@ -490,6 +490,11 @@ static void test_gemm(void)
     failed += check_gemm_sampled(791, 186, 7494, BM_SME_MAX_THREADS - 1);
     failed += check_gemm_sampled(791, 186, 7494, BM_SME_MAX_THREADS);
     failed += check_gemm_sampled(152, 300, 4486, BM_SME_MAX_THREADS);
+    failed += check_gemm_sampled(80, 1024, 1024, 0);
+    failed += check_gemm_sampled(80, 1280, 1024, 0);
+    failed += check_gemm_sampled(195, 364, 5803, 0);
+    failed += check_gemm_sampled(200, 767, 4100, 0);
+    failed += check_gemm_sampled(384, 767, 4100, 0);
     // Sub-2 Gflop dynamic pack-ahead with un-doubled strips (0.75..2 Gflop)
     // and widened dyn_wide_l2 (> 64 blocks/part, C >= STREAM_C, k <= KCMAX).
     failed += check_gemm_sampled(769, 771, 767, 0);
@@ -531,6 +536,8 @@ static void test_gemm(void)
     CHECK(bm_sme_sgemm_default_threads(23, 7109, 7126) > 2);
     CHECK(bm_sme_sgemm_default_threads(40, 4045, 2253) > 2);
     CHECK(bm_sme_sgemm_default_threads(48, 512, 1024) == 2);
+    CHECK(bm_sme_sgemm_default_threads(80, 1024, 1024) == 2);
+    CHECK(bm_sme_sgemm_default_threads(80, 1280, 1024) > 2);
 }
 
 // One part of a pool call: long enough that no helper can have finished by the
