@@ -49,6 +49,12 @@ typedef struct vs_case {
 #define DGEMM_SIZES                                                            \
     "256x256x256 512x512x512 1000x1000x1000 1024x1024x1024 1500x1500x1500 "    \
     "2048x2048x2048 3072x3072x3072 4096x4096x4096 4097x4097x4097"
+#define QGEMM_SIZES                                                            \
+    "1x4096x4096 1x14336x4096 8x4096x4096 128x4096x4096 512x4096x4096 "        \
+    "2048x4096x4096 4096x4096x4096"
+#define QGEMM_HETERO_SIZES                                                     \
+    "1x4096x4096 8x4096x4096 512x4096x4096 2048x4096x4096 4096x4096x4096 "     \
+    "2048x14336x4096"
 
 // One line per case. A case on another device brings its own prepare.
 static const vs_case cases[] = {
@@ -144,6 +150,17 @@ static const vs_case cases[] = {
      "MPSMatrixMultiplication (int8 -> float32)",
      "bm_igemm_f32_hetero", HETERO_SIZES, "512x512x512",
      vs_hetero_igemm_prepare},
+    // Blockwise 4-bit quantized W4A16 GEMM/GEMV against Apple's fastest
+    // MPSGraph dequantizeTensor(UInt4) + matmul.
+    {"gpu.w4a16",
+     "fastest of MPSGraph dequantizeTensor(UInt4) + matmul (Level1/Level0)",
+     "bm_gpu_qgemm", QGEMM_SIZES, "64x128x128", vs_qgemm_prepare},
+    {"sme.w4a16",
+     "fastest of MPSGraph dequantizeTensor(UInt4) + matmul (Level1/Level0)",
+     "bm_sme_qgemm_w4a16", QGEMM_SIZES, "64x128x128", vs_qgemm_prepare},
+    {"gemm.hetero.w4a16",
+     "fastest of MPSGraph dequantizeTensor(UInt4) + matmul (Level1/Level0)",
+     "bm_qgemm_hetero", QGEMM_HETERO_SIZES, "64x128x128", vs_qgemm_prepare},
 };
 
 #define CASE_COUNT (sizeof cases / sizeof cases[0])

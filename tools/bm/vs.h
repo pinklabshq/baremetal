@@ -164,4 +164,10 @@ bm_status vs_gpu_igemm_prepare(const vs_request *request, vs_pair *pair,
 bm_status vs_hetero_igemm_prepare(const vs_request *request, vs_pair *pair,
                                   char *message, size_t message_size);
 
+// Quantized W4A16 GEMM/GEMV cases (gpu.w4a16, sme.w4a16, gemm.hetero.w4a16)
+// raced head to head against Apple's fastest MPSGraph UInt4 dequantize +
+// matmul formulation.
+bm_status vs_qgemm_prepare(const vs_request *request, vs_pair *pair,
+                           char *message, size_t message_size);
+
 #endif
