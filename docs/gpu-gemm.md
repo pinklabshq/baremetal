@@ -1812,6 +1812,155 @@ float32, +1.8 percent in float16). Adversarial boundary checks (`16x16x300` f16
 1.79x, `65x65x512` f16 1.56x, `72x576x10000` f32 1.48x, `256x640x4096` 1.44 to
 1.47x, `16x960x4500` 1.99x) all win.
 
+### Short-k tails, vectorized edge I/O, thin-side grids, and 48-wide part tiles
+
+With small-grid occupancy addressed by finer blocks and split-K, the next
+largest gaps against `MPSMatrixMultiplication` fell into two buckets: short-k /
+unaligned edge I/O overhead and rectangular / thin-side fold padding.
+
+**Kernel changes (`src/gpu_gemm.h`, `src/gpu_gemm.m`).** Both changes are gated
+behind pass-variant flags in `bm_gemm_pass_variant` so whole-multiple passes
+(`rows % bm == 0`, `cols % bn == 0`, `k % bk == 0`, `n % 8 == 0`) compile the
+same minimal shader as before:
+
+- **Vectorized edge I/O (`BM_GEMM_EDGE_VEC`).** Previously, the float16
+  threadgroup-staged epilogue (`store_band`) fell back to 2-byte scalar stores
+  whenever `s.n % 8 != 0` (~87.5% of random widths), making `3809x2012x34`
+  float16 slower than float32 (172.7 vs 148.0 us). Adding a `packed_half4`
+  (`GEMM_P4`, 2-byte aligned) interior-column path (`c0 + GEMM_BN <= s.n`) cuts
+  float16 `3809x2012x34` to 133 us by itself (+30%) and lifts ragged float16
+  shapes (`513x513x17`, `700x500x40`, `550x550x20`) by 4 to 7%. On two-stage
+  tiles with `bm >= 32` or `bn >= 32`, `load_vec` also issues `LOAD_FAST`
+  whenever `col + GEMM_VEC <= cols` (keeping the scalar loop only for the
+  straddling vector) and returns `TV(0)` early past `rows`/`cols`, adding 1 to
+  8% across ragged shapes while keeping single-stage tiny tiles and
+  whole-multiple passes (`2048x2048x16` at 0.998 to 0.999x) untouched.
+- **Short-k tail trimming (`BM_GEMM_EDGE_K`).** When `tile->bm >= 32`,
+  `tile->bn >= 32`, `tile->bk > 8`, `k <= 128`, and `1 <= k % bk <= bk - 8`,
+  the kernel guards `GEMM_MULTIPLY_SUMS` with `if (kk == 0 || k0 + kk < s.k)`
+  (or `< k_end` under split-K) so empty 8-element k slices on the final step
+  are skipped without altering float32 accumulation order. Gating to `k <= 128`
+  keeps long-k shapes from losing compiler load/FMA pipelining (an ungated
+  guard lost 4 to 11% on `k ~ 900..4000`), while lifting short-k float32 shapes
+  (`3809x2012x34`, `2048x2048x34/40/50`, `4096x4096x40`) by 5 to 10%.
+
+**Planner changes (`src/gemm_plan.h`, `src/gemm_plan.c`):**
+
+- **Large-grid float16 short-k (`BM_GEMM_SHORT_K_F16 = 60`,
+  `BM_GEMM_SHORT_K_BLOCKS = 196`).** In float32, `64x64x16` with
+  `BM_GEMM_EDGE_K` beats `64x64x8` at every `k` from 17 to 72. In float16,
+  `64x64x8` wins past `k = 32` up to `k = 60` on grids of at least 196 coarse
+  blocks whenever `k % 16 != 0` because `bk <= 8` halves k-padding and writes C
+  in a single 64-row epilogue band (`3809x2012x34` 172.8 to 120.8 us,
+  `1024x1024x37` 27.1 to 21.4 us, `2048x2048x34/40/50` +16 to +23%,
+  `4096x4096x40` +19%, `2048x2048x49` +18%). At `k = 48` (`k % 16 == 0`),
+  `64x64x16` has zero k-padding and zero ragged k-loads and beats `64x64x8` by
+  1.0 to 3.9% (`896x896x48`, `2000x2000x48`, `2048x2048x48`, `4096x4096x48`),
+  so `k % 16 == 0` stays on `bk = 16`, as do smaller grids (`< 196` blocks) and
+  `m, n <= 512`.
+- **Tiny-FLOP short-k and thin long-k.** Inside `BM_GEMM_TINY_FLOPS`, a
+  16 by 16 grid takes single-stage `16x16x8` when `k <= 96` in float32 or
+  `k <= 64` with `1 <= k % 16 <= 8` in float16 (`64x1462x37` +10.3% f16,
+  +31.8% f32). When a thin side of 9 to 32 opposite a side past 512 falls
+  inside `BM_GEMM_TINY_FLOPS` only because of its narrow side (with `k >= 64`
+  for `fine.bm == 16` or `k >= 128` for `fine.bm == 32`, never displacing
+  `8x8`), the planner selects a 4-simdgroup `32x16` or `16x32` block
+  (`bk = 32` in float16 when `k >= 128` or `k % 32 == 0`, else `16`), cutting
+  `834x18x394` by 1.59x in float16 and 1.46x in float32.
+- **One-block-thin grids past 40 blocks and concurrent single-edge split.**
+  When `rows == 1 && m <= 32` or `cols == 1 && n <= 32`, `grid_tile` narrows a
+  coarse tile to `32x32` (or `16x32` / `32x16` when the thin side is at most
+  16) even at 40 or more coarse blocks, doubling wave count without re-reading
+  the wide operand. In `bm_gemm_plan_make`, a one-block-tall or one-block-wide
+  grid of at least 20 blocks (`tile->bm > 8 && tile->bn > 8`, leaving 8-tall
+  skinny tiles alone) splits out its single narrow edge threadgroup
+  concurrently (`28x2576x1193` 1.63x f16 / 1.76x f32, reaching 1.002x MPS in
+  f16; `12x3976x662` 1.30x / 1.25x, beating MPS in both; `16x3400x400` 1.26x /
+  1.20x, 1.25x / 1.10x MPS).
+- **48-wide part tiles for 33 to 48 edges on 64 by 64 grids.** Because 48 is a
+  multiple of 16, `48x64` and `64x48` keep `sg = 2x2` (128 threads, 12 sums per
+  simdgroup) while trimming 25% of the edge's compute. `bm_gemm_plan_make`
+  enables concurrent part passes for 64 by 64 grids past `BM_GEMM_TINY_FLOPS`
+  when a 2-block side carries a 33 to 48 edge (`f16`, or `k >= 200`/`256` in
+  `f32`), or in float16 when `fold_blocks >= 120` and
+  `pad_share >= BM_GEMM_WIDE_PARTS_PAD` (`110x3732x1928` drops from
+  342.5/368.3 us to 267.0/294.3 us, avoiding the 116-to-118-block wave step and
+  trimming row-1 compute; `2638x417x1667` f16 gains 6.0%; `1000^3` and
+  `< 120`-block shapes like `939x302x2662` keep folding).
+- **Thin 17 to 48 sides on 32 by 32 grids.** Under split-K, narrowing a 33 to
+  48 side to `32x24` (`sg = 2x1`) or `24x32` (`sg = 1x2`) keeps the same
+  2-block count and operand reuse while cutting a quarter of the padded area
+  (`479x40x3988` 1.22x / 1.20x, beating MPS at 1.13x / 1.08x; `282x45x3926`
+  1.15x / 1.11x, beating MPS at 1.06x / 1.02x). Without split-K and when the
+  wide operand fits inside `BM_GEMM_L2_BYTES` (6 MiB), a folded `n` in 33 to 48
+  (guarded so shapes whose `32x32` plan already splits into a narrow `32x8`
+  pass like `674x36x1844` f16 stay on `32x32`) narrows to `32x16` (`sg = 2x1`,
+  `1410x46x887` 1.16x / 1.14x), and a 20 to 48 block grid with a 17 to 32 side
+  narrows to `32x16` or `16x32` (`sg = 2x2`, `1392x30x957` 1.10x / 1.05x,
+  `1536x32x600` 1.10x / 1.06x). Above 48 blocks (`g32 = 49..59`), doubling the
+  grid spills past 5 waves of 20 cores and loses up to 9.0% in float32
+  (`1664x32x600` +9.0%, `32x1664x600` +8.2%, `1888x32x600` +7.7%,
+  `32x1850x800` +4.4%), so grids past 48 blocks keep `32x32` (gaining 1.5 to
+  4.6% from `BM_GEMM_EDGE_VEC` on ragged shapes like `1681x32x488` and
+  `24x1664x600`).
+
+Interleaved P15 A/B against a fresh Release binary of `main` prior to these
+changes (`clock=gpu_timestamps`, `P15 >= 50%`, 5 alternating sweeps per side,
+`1024x1024x1024` control at `1.000x` to `1.002x`):
+
+| shape | prec | before | now | MPS | before/now | MPS/now |
+|---|---|---:|---:|---:|---:|---:|
+| 64x1462x37 | f16 | 8.00 us | **7.25 us** | 5.62 us | 1.103x | 0.776 |
+| 64x1462x37 | f32 | 9.50 us | **7.21 us** | 5.88 us | 1.318x | 0.815 |
+| 3809x2012x34 | f16 | 172.65 us | **121.48 us** | 109.12 us | 1.421x | 0.898 |
+| 3809x2012x34 | f32 | 147.96 us | **136.38 us** | 125.65 us | 1.085x | 0.921 |
+| 834x18x394 | f16 | 18.25 us | **11.50 us** | 10.33 us | 1.587x | 0.899 |
+| 834x18x394 | f32 | 18.75 us | **12.88 us** | 11.25 us | 1.456x | 0.874 |
+| 2048x2048x34 | f16 | 82.88 us | **67.38 us** | 62.46 us | 1.230x | 0.927 |
+| 2048x2048x34 | f32 | 84.25 us | **78.33 us** | 67.96 us | 1.076x | 0.868 |
+| 2048x2048x40 | f16 | 75.51 us | **65.00 us** | 62.62 us | 1.162x | 0.963 |
+| 2048x2048x40 | f32 | 85.17 us | **77.50 us** | 68.27 us | 1.099x | 0.881 |
+| 2048x2048x50 | f16 | 101.46 us | **85.92 us** | 80.08 us | 1.181x | 0.932 |
+| 2048x2048x50 | f32 | 102.79 us | **97.50 us** | 87.50 us | 1.054x | 0.897 |
+| 1024x1024x37 | f16 | 27.12 us | **21.38 us** | 20.62 us | 1.269x | 0.965 |
+| 1024x1024x37 | f32 | 29.75 us | **28.33 us** | 26.25 us | 1.050x | 0.926 |
+| 4096x4096x40 | f16 | 272.10 us | **229.25 us** | 216.29 us | 1.187x | 0.943 |
+| 4096x4096x40 | f32 | 301.50 us | **282.35 us** | 285.50 us | 1.068x | **1.011** |
+| 28x2576x1193 | f16 | 78.81 us | **48.38 us** | 48.46 us | 1.629x | **1.002** |
+| 28x2576x1193 | f32 | 94.12 us | **53.50 us** | 51.65 us | 1.759x | 0.965 |
+| 12x3976x662 | f16 | 31.58 us | **24.33 us** | 25.12 us | 1.298x | **1.033** |
+| 12x3976x662 | f32 | 33.25 us | **26.71 us** | 29.12 us | 1.245x | **1.090** |
+| 16x3400x400 | f16 | 17.12 us | **13.62 us** | 17.00 us | 1.257x | **1.248** |
+| 16x3400x400 | f32 | 19.33 us | **16.08 us** | 17.71 us | 1.202x | **1.101** |
+| 110x3732x1928 | f16 | 342.50 us | **267.00 us** | 253.50 us | 1.283x | 0.949 |
+| 110x3732x1928 | f32 | 368.25 us | **294.33 us** | 275.12 us | 1.251x | 0.935 |
+| 2638x417x1667 | f16 | 636.62 us | **600.65 us** | 550.83 us | 1.060x | 0.917 |
+| 2638x417x1667 | f32 | 664.56 us | 664.04 us | 625.81 us | 1.001x | 0.942 |
+| 1392x30x957 | f16 | 30.75 us | **28.25 us** | 23.00 us | 1.088x | 0.814 |
+| 1392x30x957 | f32 | 33.88 us | **32.25 us** | 34.29 us | 1.050x | **1.063** |
+| 1410x46x887 | f16 | 42.33 us | **36.75 us** | 33.81 us | 1.152x | 0.920 |
+| 1410x46x887 | f32 | 45.42 us | **40.23 us** | 43.46 us | 1.129x | **1.080** |
+| 479x40x3988 | f16 | 56.38 us | **46.29 us** | 52.40 us | 1.218x | **1.132** |
+| 479x40x3988 | f32 | 61.96 us | **51.50 us** | 55.40 us | 1.203x | **1.076** |
+| 282x45x3926 | f16 | 41.25 us | **35.79 us** | 38.06 us | 1.152x | **1.063** |
+| 282x45x3926 | f32 | 44.25 us | **39.75 us** | 40.71 us | 1.113x | **1.024** |
+
+Nearby short-k shapes (`4096x4096x17`, `4096x4096x24`, `513x513x17`,
+`700x500x40`, `550x550x20`) run level in float32 (`1.003x` to `1.012x`) and
+level to `+7.2%` faster in float16 (`0.997x` to `1.072x`). Across 60,000
+log-uniform random shapes (120,000 pairs, seed 5456) comparing every pass of
+the old and new planners side by side, 0 of 26 fixed-shape pairs change,
+19,005 of 120,000 random pairs (15.84%) change across 11 plan categories, and 0
+invariant violations occur. In interleaved P15 A/B, all fixed shapes plus
+`2048x2048x16`, `8x1024x1024`, and `512x512x40` read level to `+1.6%`
+(`1000^3` gaining 1.5 to 1.6%, `4097^3` f16 gaining 0.5% to 1.031x MPS). Across
+64 pairs from 26 stratified seed-5455 random shapes plus 6 boundary checks
+(`0.994x` to `1.553x`), 33 fresh seed-5456 random pairs spanning all 11 changed
+categories, and 66 adversarial boundary checks (including `k = 48`, large-operand
+`one_thin` up to `1.85x`, short-k `rect_part48`, and `g32 = 36..59` after
+capping at `<= 48`), zero regressions remain (worst `1.008x` time ratio on
+`32x1888x600` f32).
+
 ## Gap to peak
 
 Against the FMA peaks measured by `peak.f32` (7.85 TFLOPS) and `peak.f16`
