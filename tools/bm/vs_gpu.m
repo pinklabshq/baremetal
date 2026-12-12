@@ -659,17 +659,21 @@ static bm_status chain_prepare(const vs_request *request, vs_pair *pair,
 
 // The Apple calls the base side races, each computing the whole product on one
 // device: MPSMatrixMultiplication, MPSGraph at its default optimization level
-// and at Level0, and Accelerate's own matrix product on the CPU.
+// and at Level0, Accelerate cblas_sgemm (float32), and Accelerate BNNSMatMul
+// (bfloat16).
 typedef enum hetero_base {
     BASE_MPS = 0,
     BASE_GRAPH,
     BASE_GRAPH0,
     BASE_CBLAS,
+    BASE_BNNS_BF16,
     BASE_COUNT
 } hetero_base;
 
-static const char *const base_names[BASE_COUNT] = {"mps.matrix", "mpsgraph",
-                                                   "mpsgraph0", "cblas.sgemm"};
+static const char *const base_names[BASE_COUNT] = {
+    "mps.matrix", "mpsgraph", "mpsgraph0", "cblas.sgemm", "bnns.bf16"};
+
+#define HETERO_U_BF16 (1.0 / 256.0)
 
 static id<MTLDevice> shared_device;
 static id<MTLCommandQueue> shared_queue;
@@ -678,7 +682,7 @@ typedef struct hetero_state {
     uint32_t m;
     uint32_t n;
     uint32_t k;
-    int half;
+    bm_gemm_dtype dtype;
     int corrupt;
     // Each side's own copy of the inputs and its own output.
     id<MTLBuffer> a[2];
@@ -699,6 +703,11 @@ typedef struct hetero_state {
     NSDictionary *feeds;
     NSDictionary *results;
     MPSGraphExecutionDescriptor *execution;
+    // Accelerate BNNSMatMul descriptors and workspace for bfloat16.
+    BNNSNDArrayDescriptor bnns_a;
+    BNNSNDArrayDescriptor bnns_b;
+    BNNSNDArrayDescriptor bnns_c;
+    void *bnns_workspace;
     // The split product, over the buffers of VS_OURS.
     bm_hetero *engine;
     hetero_base base;
@@ -763,6 +772,15 @@ static bm_status one_base_call(hetero_state *state)
                             state->b[VS_BASE].contents,
                             state->c[VS_BASE].contents);
         }
+        if (state->base == BASE_BNNS_BF16) {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+            int rc = BNNSMatMul(false, false, 1.0f, &state->bnns_a,
+                                &state->bnns_b, &state->bnns_c,
+                                state->bnns_workspace, NULL);
+#pragma clang diagnostic pop
+            return rc == 0 ? BM_OK : BM_ERR_UNSUPPORTED;
+        }
         id<MTLCommandBuffer> root = [shared_queue commandBuffer];
         if (root == nil) {
             return BM_ERR_METAL;
@@ -789,7 +807,12 @@ static bm_status one_base_call(hetero_state *state)
 
 static bm_status hetero_run_ours(hetero_state *state)
 {
-    if (state->half) {
+    if (state->dtype == BM_GEMM_BF16) {
+        return bm_bfgemm_hetero(state->engine, state->a[VS_OURS],
+                                state->b[VS_OURS], state->c[VS_OURS],
+                                BM_HETERO_BALANCE, NULL);
+    }
+    if (state->dtype == BM_GEMM_F16) {
         return bm_hgemm_hetero(state->engine, state->a[VS_OURS],
                                state->b[VS_OURS], state->c[VS_OURS],
                                BM_HETERO_BALANCE, NULL);
@@ -841,7 +864,28 @@ static void hetero_release(void *ctx)
     state->feeds = nil;
     state->results = nil;
     state->execution = nil;
+    free(state->bnns_workspace);
     free(state);
+}
+
+static uint16_t f32_to_bf16(float value)
+{
+    uint32_t bits;
+    memcpy(&bits, &value, sizeof bits);
+    if ((bits & 0x7fffffffu) > 0x7f800000u) {
+        return (uint16_t)((bits >> 16) | 0x0040u);
+    }
+    uint32_t lsb = (bits >> 16) & 1u;
+    bits += 0x7fffu + lsb;
+    return (uint16_t)(bits >> 16);
+}
+
+static float bf16_to_f32(uint16_t bits)
+{
+    uint32_t wide = (uint32_t)bits << 16;
+    float value;
+    memcpy(&value, &wide, sizeof value);
+    return value;
 }
 
 static void fill_half(void *dst, size_t count, uint32_t seed)
@@ -857,17 +901,34 @@ static void fill_half(void *dst, size_t count, uint32_t seed)
     }
 }
 
+static void fill_bf16(void *dst, size_t count, uint32_t seed)
+{
+    uint16_t *out = dst;
+    uint32_t state = seed != 0 ? seed : 1;
+    for (size_t i = 0; i < count; i++) {
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+        int k = (int)(state >> 24) - 128;
+        out[i] = f32_to_bf16((float)k / 128.0f);
+    }
+}
+
 static float hetero_c_at(const hetero_state *state, int side, uint64_t row,
                          uint64_t col)
 {
     if (side == VS_BASE && state->base == BASE_MPS && state->mps_c != nil) {
         const uint8_t *base = state->mps_c.contents;
-        const uint8_t *at =
-            base + row * state->mps_row_c + col * (state->half ? 2u : 4u);
-        return state->half ? (float)*(const _Float16 *)at
-                           : *(const float *)at;
+        const uint8_t *at = base + row * state->mps_row_c +
+                            col * bm_gemm_dtype_bytes(state->dtype);
+        return state->dtype == BM_GEMM_F16 ? (float)*(const _Float16 *)at
+                                           : *(const float *)at;
     }
-    if (state->half) {
+    if (state->dtype == BM_GEMM_BF16) {
+        return bf16_to_f32(((const uint16_t *)state->c[side].contents)
+                               [row * state->n + col]);
+    }
+    if (state->dtype == BM_GEMM_F16) {
         return (float)((const _Float16 *)state->c[side].contents)
             [row * state->n + col];
     }
@@ -879,16 +940,19 @@ static void hetero_c_set(const hetero_state *state, int side, uint64_t row,
 {
     if (side == VS_BASE && state->base == BASE_MPS && state->mps_c != nil) {
         uint8_t *base = state->mps_c.contents;
-        uint8_t *at =
-            base + row * state->mps_row_c + col * (state->half ? 2u : 4u);
-        if (state->half) {
+        uint8_t *at = base + row * state->mps_row_c +
+                      col * bm_gemm_dtype_bytes(state->dtype);
+        if (state->dtype == BM_GEMM_F16) {
             *(_Float16 *)at = (_Float16)value;
         } else {
             *(float *)at = value;
         }
         return;
     }
-    if (state->half) {
+    if (state->dtype == BM_GEMM_BF16) {
+        ((uint16_t *)state->c[side].contents)[row * state->n + col] =
+            f32_to_bf16(value);
+    } else if (state->dtype == BM_GEMM_F16) {
         ((_Float16 *)state->c[side].contents)[row * state->n + col] =
             (_Float16)value;
     } else {
@@ -916,9 +980,30 @@ static void check_dot_half(const _Float16 *a, const _Float16 *b, size_t n,
     check->pass = isfinite(got) && check->error <= check->tolerance;
 }
 
+static void check_dot_bf16(const uint16_t *a, const uint16_t *b, size_t n,
+                           size_t k, uint64_t row, uint64_t col, float got,
+                           double u_acc, double u_out,
+                           bm_apple_float_check *check)
+{
+    double reference = 0.0;
+    double magnitude = 0.0;
+    const uint16_t *arow = a + row * k;
+    const uint16_t *bcol = b + col;
+    for (size_t i = 0; i < k; i++) {
+        double term =
+            (double)bf16_to_f32(arow[i]) * (double)bf16_to_f32(bcol[i * n]);
+        reference += term;
+        magnitude += fabs(term);
+    }
+    check->reference = reference;
+    check->tolerance = (double)k * u_acc * magnitude + u_out * fabs(reference);
+    check->error = fabs((double)got - reference);
+    check->pass = isfinite(got) && check->error <= check->tolerance;
+}
+
 // HETERO_CHECKS entries of side's product against the first-order summation
-// bound, computed in double from the side's own inputs. Both precisions
-// enforce strict float32 accumulation (bound=acc_f32).
+// bound, computed in double from the side's own inputs. Every precision
+// enforces strict float32 accumulation (bound=acc_f32).
 static void check_entries(hetero_state *state, int side, int *pass, char *text,
                           size_t size)
 {
@@ -932,7 +1017,11 @@ static void check_entries(hetero_state *state, int side, int *pass, char *text,
         uint64_t col = index[e] % state->n;
         bm_apple_float_check check;
         float got = hetero_c_at(state, side, row, col);
-        if (state->half) {
+        if (state->dtype == BM_GEMM_BF16) {
+            check_dot_bf16(state->a[side].contents, state->b[side].contents,
+                           (size_t)state->n, (size_t)state->k, row, col, got,
+                           BM_APPLE_U_F32, HETERO_U_BF16, &check);
+        } else if (state->dtype == BM_GEMM_F16) {
             check_dot_half(state->a[side].contents, state->b[side].contents,
                            (size_t)state->n, (size_t)state->k, row, col, got,
                            BM_APPLE_U_F32, BM_APPLE_U_F16, &check);
@@ -950,7 +1039,7 @@ static void check_entries(hetero_state *state, int side, int *pass, char *text,
         }
     }
     *pass = failed == 0;
-    if (state->half) {
+    if (state->dtype != BM_GEMM_F32) {
         snprintf(text, size,
                  "sampled=%d failed=%llu bound=acc_f32 max_err=%.3g "
                  "tol_at_max=%.3g",
@@ -972,7 +1061,11 @@ static void prove_check_fails(hetero_state *state, int side, int *pass,
 {
     float kept = hetero_c_at(state, side, 0, 0);
     bm_apple_float_check loose;
-    if (state->half) {
+    if (state->dtype == BM_GEMM_BF16) {
+        check_dot_bf16(state->a[side].contents, state->b[side].contents,
+                       (size_t)state->n, (size_t)state->k, 0, 0, kept,
+                       HETERO_U_BF16, HETERO_U_BF16, &loose);
+    } else if (state->dtype == BM_GEMM_F16) {
         check_dot_half(state->a[side].contents, state->b[side].contents,
                        (size_t)state->n, (size_t)state->k, 0, 0, kept,
                        BM_APPLE_U_F16, BM_APPLE_U_F16, &loose);
@@ -994,26 +1087,27 @@ static void prove_check_fails(hetero_state *state, int side, int *pass,
 }
 
 // Every element of an exact product at HETERO_EXACT_SIDE: inputs of -1, 0 and
-// 1, whose partial sums are integers in [-2048, 2048] that both float32 and
-// binary16 hold exactly, so both halves and Accelerate must give the same bits
-// whatever the summation order. Runs at a few splits, one of them not a whole
-// number of block rows, on its own buffers and engine so the timed pair keeps
-// the inputs it measures with.
-static bm_status check_exact_probe(int half, char *text, size_t size,
+// 1, whose partial sums are integers in [-2048, 2048] that float32 holds
+// exactly whatever the summation order, so both halves and Accelerate must
+// produce identical bits after the single final store conversion. Runs at a
+// few splits, one of them not a whole number of block rows, on its own buffers
+// and engine so the timed pair keeps the inputs it measures with.
+static bm_status check_exact_probe(bm_gemm_dtype dtype, char *text, size_t size,
                                    char *message, size_t message_size)
 {
     uint32_t s = HETERO_EXACT_SIDE;
     size_t elements = (size_t)s * s;
-    size_t elem_bytes = half ? sizeof(_Float16) : sizeof(float);
+    int narrow = dtype != BM_GEMM_F32;
+    size_t elem_bytes = bm_gemm_dtype_bytes(dtype);
     id<MTLBuffer> a = new_buffer(elements * elem_bytes);
     id<MTLBuffer> b = new_buffer(elements * elem_bytes);
     id<MTLBuffer> c = new_buffer(elements * elem_bytes);
-    float *ref_a = half ? malloc(elements * sizeof(float)) : NULL;
-    float *ref_b = half ? malloc(elements * sizeof(float)) : NULL;
+    float *ref_a = narrow ? malloc(elements * sizeof(float)) : NULL;
+    float *ref_b = narrow ? malloc(elements * sizeof(float)) : NULL;
     float *want = malloc(elements * sizeof(float));
     bm_hetero *engine = NULL;
     if (a == nil || b == nil || c == nil || want == NULL ||
-        (half && (ref_a == NULL || ref_b == NULL))) {
+        (narrow && (ref_a == NULL || ref_b == NULL))) {
         free(ref_a);
         free(ref_b);
         free(want);
@@ -1030,7 +1124,12 @@ static bm_status check_exact_probe(int half, char *text, size_t size,
         state ^= state >> 17;
         state ^= state << 5;
         float bv = (float)((int)(state % 3u) - 1);
-        if (half) {
+        if (dtype == BM_GEMM_BF16) {
+            ((uint16_t *)a.contents)[i] = f32_to_bf16(av);
+            ((uint16_t *)b.contents)[i] = f32_to_bf16(bv);
+            ref_a[i] = av;
+            ref_b[i] = bv;
+        } else if (dtype == BM_GEMM_F16) {
             ((_Float16 *)a.contents)[i] = (_Float16)av;
             ((_Float16 *)b.contents)[i] = (_Float16)bv;
             ref_a[i] = av;
@@ -1041,18 +1140,24 @@ static bm_status check_exact_probe(int half, char *text, size_t size,
         }
     }
     bm_status status =
-        cpu_gemm(NULL, s, s, s, half ? ref_a : (const float *)a.contents,
-                 half ? ref_b : (const float *)b.contents, want);
+        cpu_gemm(NULL, s, s, s, narrow ? ref_a : (const float *)a.contents,
+                 narrow ? ref_b : (const float *)b.contents, want);
     free(ref_a);
     free(ref_b);
     if (status == BM_OK) {
-        status = half ? bm_hetero_create_f16(shared_device, shared_queue, s, s,
-                                             s, NULL, bm_hetero_cpu_sme_f16,
-                                             NULL, &engine, message,
-                                             message_size)
-                      : bm_hetero_create(shared_device, shared_queue, s, s, s,
-                                         NULL, bm_hetero_cpu_sme, NULL, &engine,
-                                         message, message_size);
+        if (dtype == BM_GEMM_BF16) {
+            status = bm_hetero_create_bf16(shared_device, shared_queue, s, s, s,
+                                           NULL, bm_hetero_cpu_sme_bf16, NULL,
+                                           &engine, message, message_size);
+        } else if (dtype == BM_GEMM_F16) {
+            status = bm_hetero_create_f16(shared_device, shared_queue, s, s, s,
+                                          NULL, bm_hetero_cpu_sme_f16, NULL,
+                                          &engine, message, message_size);
+        } else {
+            status = bm_hetero_create(shared_device, shared_queue, s, s, s,
+                                      NULL, bm_hetero_cpu_sme, NULL, &engine,
+                                      message, message_size);
+        }
     }
     uint64_t differ = 0;
     char splits[64] = "";
@@ -1062,10 +1167,20 @@ static bm_status check_exact_probe(int half, char *text, size_t size,
                             : attempt == 2 ? s - 1000
                                            : BM_HETERO_BALANCE;
         bm_hetero_call call = {0};
-        status = half ? bm_hgemm_hetero(engine, a, b, c, gpu_rows, &call)
-                      : bm_sgemm_hetero(engine, a, b, c, gpu_rows, &call);
+        if (dtype == BM_GEMM_BF16) {
+            status = bm_bfgemm_hetero(engine, a, b, c, gpu_rows, &call);
+        } else if (dtype == BM_GEMM_F16) {
+            status = bm_hgemm_hetero(engine, a, b, c, gpu_rows, &call);
+        } else {
+            status = bm_sgemm_hetero(engine, a, b, c, gpu_rows, &call);
+        }
         if (status == BM_OK) {
-            if (half) {
+            if (dtype == BM_GEMM_BF16) {
+                const uint16_t *got = c.contents;
+                for (size_t i = 0; i < elements; i++) {
+                    differ += got[i] != f32_to_bf16(want[i]);
+                }
+            } else if (dtype == BM_GEMM_F16) {
                 const _Float16 *got = c.contents;
                 for (size_t i = 0; i < elements; i++) {
                     _Float16 w = (_Float16)want[i];
@@ -1156,79 +1271,133 @@ static bm_status prepare_base(hetero_state *state, char *message,
     const uint32_t n = state->n;
     const uint32_t k = state->k;
     const MPSDataType type =
-        state->half ? MPSDataTypeFloat16 : MPSDataTypeFloat32;
-    const size_t elem = state->half ? sizeof(_Float16) : sizeof(float);
-    const NSUInteger tight_a = (NSUInteger)k * elem;
-    const NSUInteger tight_b = (NSUInteger)n * elem;
-    const NSUInteger tight_c = (NSUInteger)n * elem;
-    const NSUInteger row_a =
-        [MPSMatrixDescriptor rowBytesForColumns:k dataType:type];
-    const NSUInteger row_b =
-        [MPSMatrixDescriptor rowBytesForColumns:n dataType:type];
-    const NSUInteger row_c =
-        [MPSMatrixDescriptor rowBytesForColumns:n dataType:type];
-    id<MTLBuffer> buf_a = state->a[VS_BASE];
-    id<MTLBuffer> buf_b = state->b[VS_BASE];
-    id<MTLBuffer> buf_c = state->c[VS_BASE];
-    if (row_a != tight_a) {
-        state->mps_a = copy_padded_rows(buf_a, m, tight_a, row_a);
-        if (state->mps_a == nil) {
-            snprintf(message, message_size, "cannot allocate padded MPS A");
-            return BM_ERR_MEMORY;
+        state->dtype == BM_GEMM_BF16
+            ? MPSDataTypeBFloat16
+            : (state->dtype == BM_GEMM_F16 ? MPSDataTypeFloat16
+                                           : MPSDataTypeFloat32);
+    const size_t elem = bm_gemm_dtype_bytes(state->dtype);
+    if (state->dtype != BM_GEMM_BF16) {
+        const NSUInteger tight_a = (NSUInteger)k * elem;
+        const NSUInteger tight_b = (NSUInteger)n * elem;
+        const NSUInteger tight_c = (NSUInteger)n * elem;
+        const NSUInteger row_a =
+            [MPSMatrixDescriptor rowBytesForColumns:k dataType:type];
+        const NSUInteger row_b =
+            [MPSMatrixDescriptor rowBytesForColumns:n dataType:type];
+        const NSUInteger row_c =
+            [MPSMatrixDescriptor rowBytesForColumns:n dataType:type];
+        id<MTLBuffer> buf_a = state->a[VS_BASE];
+        id<MTLBuffer> buf_b = state->b[VS_BASE];
+        id<MTLBuffer> buf_c = state->c[VS_BASE];
+        if (row_a != tight_a) {
+            state->mps_a = copy_padded_rows(buf_a, m, tight_a, row_a);
+            if (state->mps_a == nil) {
+                snprintf(message, message_size, "cannot allocate padded MPS A");
+                return BM_ERR_MEMORY;
+            }
+            buf_a = state->mps_a;
         }
-        buf_a = state->mps_a;
-    }
-    if (row_b != tight_b) {
-        state->mps_b = copy_padded_rows(buf_b, k, tight_b, row_b);
-        if (state->mps_b == nil) {
-            snprintf(message, message_size, "cannot allocate padded MPS B");
-            return BM_ERR_MEMORY;
+        if (row_b != tight_b) {
+            state->mps_b = copy_padded_rows(buf_b, k, tight_b, row_b);
+            if (state->mps_b == nil) {
+                snprintf(message, message_size, "cannot allocate padded MPS B");
+                return BM_ERR_MEMORY;
+            }
+            buf_b = state->mps_b;
         }
-        buf_b = state->mps_b;
-    }
-    if (row_c != tight_c) {
-        state->mps_c = new_buffer((size_t)m * row_c);
-        if (state->mps_c == nil) {
-            snprintf(message, message_size, "cannot allocate padded MPS C");
-            return BM_ERR_MEMORY;
+        if (row_c != tight_c) {
+            state->mps_c = new_buffer((size_t)m * row_c);
+            if (state->mps_c == nil) {
+                snprintf(message, message_size, "cannot allocate padded MPS C");
+                return BM_ERR_MEMORY;
+            }
+            state->mps_row_c = row_c;
+            buf_c = state->mps_c;
         }
-        state->mps_row_c = row_c;
-        buf_c = state->mps_c;
-    }
-    MPSMatrixDescriptor *left =
-        [MPSMatrixDescriptor matrixDescriptorWithRows:m
-                                              columns:k
-                                             rowBytes:row_a
-                                             dataType:type];
-    MPSMatrixDescriptor *right =
-        [MPSMatrixDescriptor matrixDescriptorWithRows:k
-                                              columns:n
-                                             rowBytes:row_b
-                                             dataType:type];
-    MPSMatrixDescriptor *result =
-        [MPSMatrixDescriptor matrixDescriptorWithRows:m
-                                              columns:n
-                                             rowBytes:row_c
-                                             dataType:type];
-    if (left == nil || right == nil || result == nil) {
-        snprintf(message, message_size, "cannot describe the base's matrices");
-        return BM_ERR_METAL;
-    }
-    state->left = [[MPSMatrix alloc] initWithBuffer:buf_a descriptor:left];
-    state->right = [[MPSMatrix alloc] initWithBuffer:buf_b descriptor:right];
-    state->result = [[MPSMatrix alloc] initWithBuffer:buf_c descriptor:result];
-    state->mps = [[MPSMatrixMultiplication alloc] initWithDevice:shared_device
-                                                   transposeLeft:NO
-                                                  transposeRight:NO
-                                                      resultRows:m
-                                                   resultColumns:n
-                                                 interiorColumns:k
-                                                           alpha:1.0
-                                                            beta:0.0];
-    if (state->left == nil || state->right == nil || state->result == nil ||
-        state->mps == nil) {
-        snprintf(message, message_size, "cannot make the base's MPS product");
-        return BM_ERR_METAL;
+        MPSMatrixDescriptor *left =
+            [MPSMatrixDescriptor matrixDescriptorWithRows:m
+                                                  columns:k
+                                                 rowBytes:row_a
+                                                 dataType:type];
+        MPSMatrixDescriptor *right =
+            [MPSMatrixDescriptor matrixDescriptorWithRows:k
+                                                  columns:n
+                                                 rowBytes:row_b
+                                                 dataType:type];
+        MPSMatrixDescriptor *result =
+            [MPSMatrixDescriptor matrixDescriptorWithRows:m
+                                                  columns:n
+                                                 rowBytes:row_c
+                                                 dataType:type];
+        if (left == nil || right == nil || result == nil) {
+            snprintf(message, message_size,
+                     "cannot describe the base's matrices");
+            return BM_ERR_METAL;
+        }
+        state->left = [[MPSMatrix alloc] initWithBuffer:buf_a descriptor:left];
+        state->right =
+            [[MPSMatrix alloc] initWithBuffer:buf_b descriptor:right];
+        state->result =
+            [[MPSMatrix alloc] initWithBuffer:buf_c descriptor:result];
+        state->mps =
+            [[MPSMatrixMultiplication alloc] initWithDevice:shared_device
+                                              transposeLeft:NO
+                                             transposeRight:NO
+                                                 resultRows:m
+                                              resultColumns:n
+                                            interiorColumns:k
+                                                      alpha:1.0
+                                                       beta:0.0];
+        if (state->left == nil || state->right == nil || state->result == nil ||
+            state->mps == nil) {
+            snprintf(message, message_size,
+                     "cannot make the base's MPS product");
+            return BM_ERR_METAL;
+        }
+    } else {
+        state->bnns_a = (BNNSNDArrayDescriptor){
+            .flags = 0,
+            .layout = BNNSDataLayoutRowMajorMatrix,
+            .size = {k, m},
+            .stride = {1, k},
+            .data = state->a[VS_BASE].contents,
+            .data_type = BNNSDataTypeBFloat16,
+        };
+        state->bnns_b = (BNNSNDArrayDescriptor){
+            .flags = 0,
+            .layout = BNNSDataLayoutRowMajorMatrix,
+            .size = {n, k},
+            .stride = {1, n},
+            .data = state->b[VS_BASE].contents,
+            .data_type = BNNSDataTypeBFloat16,
+        };
+        state->bnns_c = (BNNSNDArrayDescriptor){
+            .flags = 0,
+            .layout = BNNSDataLayoutRowMajorMatrix,
+            .size = {n, m},
+            .stride = {1, n},
+            .data = state->c[VS_BASE].contents,
+            .data_type = BNNSDataTypeBFloat16,
+        };
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+        ssize_t ws_bytes = BNNSMatMulWorkspaceSize(
+            false, false, 1.0f, &state->bnns_a, &state->bnns_b, &state->bnns_c,
+            NULL);
+#pragma clang diagnostic pop
+        if (ws_bytes < 0) {
+            snprintf(message, message_size,
+                     "Accelerate BNNSMatMul refused bfloat16 workspace");
+            return BM_ERR_UNSUPPORTED;
+        }
+        if (ws_bytes > 0) {
+            state->bnns_workspace = malloc((size_t)ws_bytes);
+            if (state->bnns_workspace == NULL) {
+                snprintf(message, message_size,
+                         "cannot allocate BNNSMatMul workspace");
+                return BM_ERR_MEMORY;
+            }
+        }
     }
 
     MPSGraph *graph = [MPSGraph new];
@@ -1286,17 +1455,31 @@ static bm_status check_candidate(hetero_state *state, hetero_base candidate,
 static bm_status choose_base(hetero_state *state, vs_pair *pair,
                              char *message, size_t message_size)
 {
-    const int count = state->half ? BASE_CBLAS : BASE_COUNT;
-    int best = -1;
+    static const hetero_base f32_bases[] = {BASE_MPS, BASE_GRAPH, BASE_GRAPH0,
+                                            BASE_CBLAS};
+    static const hetero_base f16_bases[] = {BASE_MPS, BASE_GRAPH, BASE_GRAPH0};
+    static const hetero_base bf16_bases[] = {BASE_GRAPH, BASE_GRAPH0,
+                                             BASE_BNNS_BF16};
+    const hetero_base *candidates = f32_bases;
+    size_t count = sizeof f32_bases / sizeof f32_bases[0];
+    if (state->dtype == BM_GEMM_F16) {
+        candidates = f16_bases;
+        count = sizeof f16_bases / sizeof f16_bases[0];
+    } else if (state->dtype == BM_GEMM_BF16) {
+        candidates = bf16_bases;
+        count = sizeof bf16_bases / sizeof bf16_bases[0];
+    }
+    hetero_base best = candidates[0];
+    int have_best = 0;
     double best_ns = INFINITY;
     size_t used = 0;
     pair->trials[0] = '\0';
-    for (int candidate = 0; candidate < count; candidate++) {
+    for (size_t idx = 0; idx < count; idx++) {
+        hetero_base candidate = candidates[idx];
         int pass = 0;
         char text[sizeof pair->check[0]];
         bm_status status =
-            check_candidate(state, (hetero_base)candidate, &pass, text,
-                            sizeof text);
+            check_candidate(state, candidate, &pass, text, sizeof text);
         if (status != BM_OK) {
             snprintf(message, message_size, "%s: %s", base_names[candidate],
                      bm_status_str(status));
@@ -1304,26 +1487,27 @@ static bm_status choose_base(hetero_state *state, vs_pair *pair,
         }
         double ns = INFINITY;
         if (pass) {
-            status = trial_base(state, (hetero_base)candidate, &ns);
+            status = trial_base(state, candidate, &ns);
             if (status != BM_OK) {
                 return status;
             }
         }
         if (used < sizeof pair->trials) {
             used += (size_t)snprintf(pair->trials + used,
-                                     sizeof pair->trials - used,
-                                     "%s%s=%.4g", candidate == 0 ? "" : " ",
-                                     base_names[candidate], ns);
+                                     sizeof pair->trials - used, "%s%s=%.4g",
+                                     idx == 0 ? "" : " ", base_names[candidate],
+                                     ns);
         }
-        if (best < 0 || ns < best_ns) {
+        if (!have_best || ns < best_ns) {
             best = candidate;
+            have_best = 1;
             best_ns = ns;
         }
     }
     // Once more with the winner, so its output is the one left in its buffers
     // and its check is the one recorded.
-    return check_candidate(state, (hetero_base)best, &pair->check_pass[VS_BASE],
-                          pair->check[VS_BASE], sizeof pair->check[VS_BASE]);
+    return check_candidate(state, best, &pair->check_pass[VS_BASE],
+                           pair->check[VS_BASE], sizeof pair->check[VS_BASE]);
 }
 
 // Runs side once more and puts a NaN in its first output, so the check the
@@ -1347,9 +1531,11 @@ static bm_status hetero_prepare(const vs_request *request, vs_pair *pair,
     if (request == NULL || pair == NULL) {
         return BM_ERR_ARG;
     }
-    int half = 0;
-    if (strcmp(request->name, "gemm.hetero.f16") == 0) {
-        half = 1;
+    bm_gemm_dtype dtype = BM_GEMM_F32;
+    if (strcmp(request->name, "gemm.hetero.bf16") == 0) {
+        dtype = BM_GEMM_BF16;
+    } else if (strcmp(request->name, "gemm.hetero.f16") == 0) {
+        dtype = BM_GEMM_F16;
     } else if (strcmp(request->name, "gemm.hetero.f32") != 0) {
         snprintf(message, message_size, "no GPU case named '%s'", request->name);
         return BM_ERR_ARG;
@@ -1380,10 +1566,10 @@ static bm_status hetero_prepare(const vs_request *request, vs_pair *pair,
     state->m = (uint32_t)m;
     state->n = (uint32_t)n;
     state->k = (uint32_t)k;
-    state->half = half;
+    state->dtype = dtype;
     state->corrupt = request->corrupt;
-    state->base = BASE_MPS;
-    const size_t elem_bytes = half ? sizeof(_Float16) : sizeof(float);
+    state->base = dtype == BM_GEMM_BF16 ? BASE_GRAPH : BASE_MPS;
+    const size_t elem_bytes = bm_gemm_dtype_bytes(dtype);
     for (int side = 0; side < 2; side++) {
         state->a[side] = new_buffer((size_t)m * k * elem_bytes);
         state->b[side] = new_buffer((size_t)k * n * elem_bytes);
@@ -1397,7 +1583,10 @@ static bm_status hetero_prepare(const vs_request *request, vs_pair *pair,
         }
     }
     for (int side = 0; side < 2; side++) {
-        if (half) {
+        if (dtype == BM_GEMM_BF16) {
+            fill_bf16(state->a[side].contents, (size_t)m * k, 0x9e3779b9u);
+            fill_bf16(state->b[side].contents, (size_t)k * n, 0x2545f491u);
+        } else if (dtype == BM_GEMM_F16) {
             fill_half(state->a[side].contents, (size_t)m * k, 0x9e3779b9u);
             fill_half(state->b[side].contents, (size_t)k * n, 0x2545f491u);
         } else {
@@ -1405,14 +1594,22 @@ static bm_status hetero_prepare(const vs_request *request, vs_pair *pair,
             bm_apple_fill(state->b[side].contents, (size_t)k * n, 0x2545f491u);
         }
     }
-    status = half ? bm_hetero_create_f16(shared_device, shared_queue,
-                                         (uint32_t)m, (uint32_t)n, (uint32_t)k,
-                                         NULL, bm_hetero_cpu_sme_f16, NULL,
-                                         &state->engine, message, message_size)
-                  : bm_hetero_create(shared_device, shared_queue, (uint32_t)m,
-                                     (uint32_t)n, (uint32_t)k, NULL,
-                                     bm_hetero_cpu_sme, NULL, &state->engine,
-                                     message, message_size);
+    if (dtype == BM_GEMM_BF16) {
+        status = bm_hetero_create_bf16(shared_device, shared_queue, (uint32_t)m,
+                                       (uint32_t)n, (uint32_t)k, NULL,
+                                       bm_hetero_cpu_sme_bf16, NULL,
+                                       &state->engine, message, message_size);
+    } else if (dtype == BM_GEMM_F16) {
+        status = bm_hetero_create_f16(shared_device, shared_queue, (uint32_t)m,
+                                      (uint32_t)n, (uint32_t)k, NULL,
+                                      bm_hetero_cpu_sme_f16, NULL,
+                                      &state->engine, message, message_size);
+    } else {
+        status = bm_hetero_create(shared_device, shared_queue, (uint32_t)m,
+                                  (uint32_t)n, (uint32_t)k, NULL,
+                                  bm_hetero_cpu_sme, NULL, &state->engine,
+                                  message, message_size);
+    }
     if (status == BM_OK) {
         status = prepare_base(state, message, message_size);
     }
@@ -1439,7 +1636,7 @@ static bm_status hetero_prepare(const vs_request *request, vs_pair *pair,
         size_t room = used < sizeof pair->check[0]
                           ? sizeof pair->check[0] - used
                           : 0;
-        status = check_exact_probe(half, pair->check[VS_OURS] + used, room,
+        status = check_exact_probe(dtype, pair->check[VS_OURS] + used, room,
                                    message, message_size);
         if (status == BM_ERR_MISMATCH) {
             pair->check_pass[VS_OURS] = 0;
@@ -2081,7 +2278,8 @@ bm_status vs_gpu_prepare(const vs_request *request, vs_pair *pair,
 {
     if (request != NULL && request->name != NULL &&
         (strcmp(request->name, "gemm.hetero.f32") == 0 ||
-         strcmp(request->name, "gemm.hetero.f16") == 0)) {
+         strcmp(request->name, "gemm.hetero.f16") == 0 ||
+         strcmp(request->name, "gemm.hetero.bf16") == 0)) {
         return hetero_prepare(request, pair, message, message_size);
     }
     if (request != NULL && request->name != NULL &&
