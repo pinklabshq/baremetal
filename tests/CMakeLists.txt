@@ -288,7 +288,8 @@ if(NOT CMAKE_C_FLAGS MATCHES "-fsanitize" AND NOT BM_SANITIZE)
   add_test(NAME sme_streaming_only
     COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/check_streaming.sh
             $<TARGET_FILE:baremetal> $<TARGET_FILE:bm> $<TARGET_FILE:test_sme>
-            $<TARGET_FILE:test_hgemm> $<TARGET_FILE:test_bfgemm>)
+            $<TARGET_FILE:test_hgemm> $<TARGET_FILE:test_bfgemm>
+            $<TARGET_FILE:test_igemm>)
   set_tests_properties(sme_streaming_only PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 # The listings under tests/sme say the check itself works: it must reject SVE
@@ -344,3 +345,17 @@ target_link_libraries(test_bfgemm PRIVATE
 set_tests_properties(test_bfgemm PROPERTIES SKIP_RETURN_CODE 77)
 add_test(NAME bfgemm_hw COMMAND test_bfgemm hw)
 set_tests_properties(bfgemm_hw PROPERTIES LABELS hw)
+
+# Int8 SME2 CPU checks need no GPU; igemm_hw cross-checks bm_sme_igemm_f32
+# bit for bit against MPSMatrixMultiplication (int8 -> float32).
+bm_add_test(test_igemm SOURCES test_igemm.m)
+target_include_directories(test_igemm PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_compile_options(test_igemm PRIVATE
+  $<$<COMPILE_LANGUAGE:OBJC>:-fobjc-arc>)
+target_link_libraries(test_igemm PRIVATE
+  "-framework Metal"
+  "-framework MetalPerformanceShaders"
+  "-framework Foundation")
+set_tests_properties(test_igemm PROPERTIES SKIP_RETURN_CODE 77)
+add_test(NAME igemm_hw COMMAND test_igemm hw)
+set_tests_properties(igemm_hw PROPERTIES LABELS hw)
