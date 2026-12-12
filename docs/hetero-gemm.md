@@ -1,11 +1,13 @@
 # Whole-machine GEMM
 
-One matrix product, C = A B for dense row-major float32, float16, or bfloat16
-matrices (always with strict float32 accumulation), split by rows between the
-GPU and the CPU and run by both at the same time — 100% on baremetal code. Both
-halves read and write the same `MTLStorageModeShared` buffers: Apple Silicon's
-unified memory means the CPU reads A, B and the bottom of C at the addresses
-the GPU already has, so nothing is copied and no half waits for a staging step.
+One matrix product, C = A B for dense row-major float32, float16, bfloat16, or
+signed int8 (`int8 -> int32` and `int8 -> float32`) matrices — with strict
+float32 accumulation for floating-point formats and bit-for-bit exact 32-bit
+integer accumulation for int8 — split by rows between the GPU and the CPU and
+run by both at the same time, 100% on baremetal code. Both halves read and write
+the same `MTLStorageModeShared` buffers: Apple Silicon's unified memory means
+the CPU reads A, B and the bottom of C at the addresses the GPU already has, so
+nothing is copied and no half waits for a staging step.
 
 ```
 bm vs gemm.hetero.f32
@@ -14,22 +16,30 @@ bm vs gemm.hetero.f16
 bm vs gemm.hetero.f16 --size 4096x4096x4096 --reps 12 --sweeps 5 --cold
 bm vs gemm.hetero.bf16
 bm vs gemm.hetero.bf16 --size 4096x4096x4096 --reps 12 --sweeps 5 --cold
+bm vs gpu.igemm
+bm vs gpu.igemm --size 4096x4096x4096 --reps 12 --sweeps 5 --cold
+bm vs gemm.hetero.i8
+bm vs gemm.hetero.i8 --size 4096x4096x4096 --reps 12 --sweeps 5 --cold
 bm hetero --size 4096x4096x4096
 bm hetero --size 4096x4096x4096 --seconds 60
 bm hetero --f16 --size 4096x4096x4096 --seconds 60
 bm hetero --bf16 --size 4096x4096x4096 --seconds 60
+bm hetero --i8 --size 4096x4096x4096 --seconds 60
+bm hetero --i8-i32 --size 4096x4096x4096 --seconds 60
 bm hetero --size 4096x4096x4096 --cpu accelerate --seconds 0
 ```
 
 The code is `src/sgemm_hetero.{h,m}` (the engine: built-in SME CPU halves for
-float32, float16, and bfloat16, cached GPU kernel variants, split, join,
+float32, float16, bfloat16, and int8, cached GPU kernel variants, split, join,
 overhead-aware re-balance), `src/sme_hgemm.c` (widening SME2
 float16-into-float32 GEMM), `src/sme_bfgemm.c` (widening SME2
-bfloat16-into-float32 GEMM), `src/gpu_gemm.{h,m}` (Metal simdgroup-matrix
-kernels for float32, float16, and Metal 3.1 `bfloat`), `tools/bm/vs_gpu.m` (the
-head-to-head cases), `tools/bm/cmd_hetero.m` (`bm hetero`: interference, memory
-headroom, a held run), `tests/test_hetero.m`, `tests/test_hgemm.m`, and
-`tests/test_bfgemm.m`.
+bfloat16-into-float32 GEMM), `src/sme_igemm.c` (widening SME2 `SMOPA`
+int8-into-int32/float32 GEMM), `src/gpu_gemm.{h,m}` (Metal simdgroup-matrix
+kernels for float32, float16, Metal 3.1 `bfloat`, and exact chunk-accumulated
+int8), `tools/bm/vs_gpu.m` and `tools/bm/vs_igemm.m` (the head-to-head cases),
+`tools/bm/cmd_hetero.m` (`bm hetero`: interference, memory headroom, a held
+run), `tests/test_hetero.m`, `tests/test_hgemm.m`, `tests/test_bfgemm.m`,
+`tests/test_igemm.m`, and `tests/test_igemm_hetero.m`.
 
 ## How the split works
 
@@ -38,10 +48,37 @@ headroom, a held run), `tests/test_hetero.m`, `tests/test_hgemm.m`, and
   `src/gpu_gemm.m` and the CPU computes rows `[g, m)` with our own SME2 kernel
   (`bm_hetero_cpu_sme` -> `bm_sme_sgemm` for float32, `bm_hetero_cpu_sme_f16`
   -> `bm_sme_hgemm` for float16, `bm_hetero_cpu_sme_bf16` -> `bm_sme_bfgemm`
-  for bfloat16) over the same A and B. The two write disjoint rows of C, so one
-  buffer per matrix serves both. Private (`MTLResourceStorageModePrivate`)
-  buffers are rejected with `BM_ERR_ARG` on every split, including CPU-only
-  calls.
+  for bfloat16, `bm_hetero_cpu_sme_i8_i32` -> `bm_sme_igemm` for
+  `int8 -> int32`, and `bm_hetero_cpu_sme_i8_f32` -> `bm_sme_igemm_f32` for
+  `int8 -> float32`) over the same A and B. The two write disjoint rows of C,
+  so one buffer per matrix serves both. Private (`MTLResourceStorageModePrivate`)
+  buffers are rejected with `BM_ERR_ARG` on every split (checking both
+  `storageMode == MTLStorageModePrivate` and `contents == NULL`), including
+  CPU-only calls.
+- **Exact int8 accumulation and chunk flushing (`BM_GEMM_I8_I32`,
+  `BM_GEMM_I8_F32`).** Both halves of `bm_igemm_hetero` (`int8 -> int32`) and
+  `bm_igemm_f32_hetero` (`int8 -> float32`) read 1-byte signed `int8_t` inputs
+  (`A` of `m * k` bytes, `B` of `k * n` bytes) and write 4-byte outputs (`C` of
+  `m * n * 4` bytes). On the CPU, `bm_sme_igemm` and `bm_sme_igemm_f32` use
+  SME2 widening `SMOPA` (`svmopa_za32_s8_m`) into 32-bit ZA32 integer tiles. On
+  the GPU, every `int8_t` in `[-128, 127]` converts bit-for-bit identically to
+  IEEE `half` (which represents all integers in `[-2048, 2048]` exactly), and
+  every product satisfies `|a * b| <= 128 * 128 = 16,384 = 2^14`. Consequently,
+  any partial sum over at most `CHUNK_K = 1024` `k`-steps satisfies
+  `|sum| <= 2^24`, which is 100% exact in IEEE float32 regardless of summation
+  order. Every 1024 `k`-steps, the Metal kernel stages the
+  `simdgroup_matrix<float, 8, 8>` partial sums through the existing A/B
+  threadgroup staging buffer (zero extra threadgroup memory), converts to
+  32-bit integers, adds them with wrap-safe `uint` arithmetic into per-thread
+  private `uint4` accumulators, zeros the float accumulators, and continues;
+  final stores write `int(total)` (`BM_GEMM_I8_I32`) or `float(int(total))`
+  (`BM_GEMM_I8_F32`). Products with `k <= 1024` specialize via
+  `BM_GEMM_I8_NOCHUNK` with zero chunk flushes. Split-K dispatches write exact
+  4-byte `int32` partial sums per slice and reduce deterministically across
+  `0..splits-1` before the single output conversion. Int8 engines seed the
+  initial split at `0.5` because CPU SME2 (`7.4-7.7 TOPS`) and Metal GPU
+  (`7.3-7.4 TOPS`) are closely matched, and `bm_igemm_hetero` /
+  `bm_igemm_f32_hetero` enforce strict dtype matching with `BM_ERR_ARG`.
 - **Float16 and bfloat16 accumulation and guards.** Both halves of
   `bm_hgemm_hetero` and `bm_bfgemm_hetero` read 16-bit inputs and accumulate
   strictly in float32 before converting once to the output format on store
@@ -61,13 +98,17 @@ headroom, a held run), `tests/test_hetero.m`, `tests/test_hgemm.m`, and
   multiple of 8, and `bm_sgemm_hetero` / `bm_hgemm_hetero` / `bm_bfgemm_hetero`
   reject mismatched engine precisions with `BM_ERR_ARG`.
 - **GPU planning and pipeline cache.** Each GPU dispatch is planned with
-  `bm_gemm_plan_make` and built with `bm_gemm_pass_variant` (`BM_GEMM_FAST_K`,
-  `BM_GEMM_EDGE_VEC`, `BM_GEMM_EDGE_K`, `BM_GEMM_RAGGED`, `BM_GEMM_SPLIT_K`),
-  encoding multi-pass edge plans with `MTLDispatchTypeConcurrent` and split-K
-  plans with private scratch reduction. Pipelines are cached per engine by
-  `(tile, variant)` and pre-warmed in `bm_hetero_create` /
-  `bm_hetero_create_f16` / `bm_hetero_create_bf16` for both the seeded split
-  and the full GPU-only split so timed calls never compile a shader.
+  `bm_gemm_plan_make` and built with `bm_gemm_pass_variant_dtype`
+  (`BM_GEMM_FAST_K`, `BM_GEMM_EDGE_VEC`, `BM_GEMM_EDGE_K`, `BM_GEMM_RAGGED`,
+  `BM_GEMM_SPLIT_K`, plus `BM_GEMM_I8_NOCHUNK` for int8 slices with
+  `k <= 1024`), encoding multi-pass edge plans with
+  `MTLDispatchTypeConcurrent` and split-K plans with private scratch reduction.
+  Pipelines are cached per engine by `(tile, variant)` and pre-warmed in
+  `bm_hetero_create`, `bm_hetero_create_f16`, `bm_hetero_create_bf16`,
+  `bm_hetero_create_i8_i32`, and `bm_hetero_create_i8_f32` for both the seeded
+  split and the full GPU-only split so timed calls never compile a shader.
+  `BM_GEMM_F32`, `BM_GEMM_F16`, and `BM_GEMM_BF16` planner decisions and
+  generated MSL are unchanged.
 - **Size of the cut and convergence.** Every call times its GPU execution
   (`GPUStartTime`/`GPUEndTime`), its CPU execution (system counter), and the
   GPU's host-visible dispatch overhead (commit-to-start launch latency plus
@@ -86,11 +127,12 @@ headroom, a held run), `tests/test_hetero.m`, `tests/test_hgemm.m`, and
   shared event with a 60 s timeout (`BM_HETERO_JOIN_TIMEOUT_MS`) before calling
   `waitUntilCompleted` so Metal populates `GPUStartTime` and `GPUEndTime`.
 - **Pluggable CPU half.** `bm_hetero_cpu_sme` (float32),
-  `bm_hetero_cpu_sme_f16` (float16), and `bm_hetero_cpu_sme_bf16` (bfloat16)
-  are the built-in defaults; any `bm_hetero_cpu_gemm`, `bm_hetero_cpu_hgemm`,
-  or `bm_hetero_cpu_bfgemm` callback can still be supplied (including `NULL`
-  for a GPU-only engine, or `--cpu accelerate` in float32 `bm hetero` to
-  compare Accelerate directly beside our SME half).
+  `bm_hetero_cpu_sme_f16` (float16), `bm_hetero_cpu_sme_bf16` (bfloat16),
+  `bm_hetero_cpu_sme_i8_i32` (`int8 -> int32`), and `bm_hetero_cpu_sme_i8_f32`
+  (`int8 -> float32`) are the built-in defaults; any matching CPU callback can
+  still be supplied (including `NULL` for a GPU-only engine, or
+  `--cpu accelerate` in float32 `bm hetero` to compare Accelerate directly
+  beside our SME half).
 
 ## Tuning and rejected choices
 
@@ -151,13 +193,35 @@ keeping or dropping it:
   (~80-125 us) latency in `rebalance` improved `1024^3` by +12.0%, `1536^3` by
   +6.8%, and `2048^3` by +3.0% (`1.850 -> 1.796 ms`, `9.56 TFLOPS`), with zero
   regression on `3072^3`-`8192^3` (0.999-1.004x).
+- **Metal GPU int8 chunk-flush strategy and tile sizing.** All three exact
+  `CHUNK_K = 1024` accumulation designs pass 0-mismatch bit-for-bit exactness
+  on adversarial all-`-128 * -128` inputs up to `k = 16,385`: (A) in-place
+  `C`-buffer read-modify-write flush through the existing `A/B` threadgroup
+  staging area, (B) per-thread private `uint4` register accumulators flushed
+  through the existing `A/B` staging area with one final write to `C`, and (C)
+  a persistent threadgroup `uint` accumulator buffer. Under raw GPU timestamps
+  on this M4 Pro, Strategy B (`64x64x16`, `pad = 8`, `swizzle = 4`, 8-byte
+  `char` vector staging) reaches `7.38 TOPS` at `2048^3` (`2.328 ms`),
+  `7.56 TOPS` at `4096^3` (`18.182 ms`, `99.75%` of unchunked `18.137 ms /
+  7.58 TOPS`), `7.09 TOPS` at `4097^3` (`19.401 ms`), and `7.48 TOPS` at
+  `8192^3` (`147.091 ms`) — beating Strategy A (`2.365 / 18.445 / 19.507 ms`,
+  which adds 384 MiB of `C` read-modify-write traffic at `4096^3` and 3.58 GB
+  at `8192^3`), Strategy C (`2.490 / 19.427 ms`), `CHUNK_K = 512` (`19.003 ms`
+  at `4096^3`), and `64x64x32` (`2.358 / 18.414 / 19.554 ms`). Specializing
+  `k <= 1024` with `BM_GEMM_I8_NOCHUNK` eliminates chunk flushes completely
+  (`4096x4096x128`: `0.701 -> 0.593 ms`, +18%, `7.24 TOPS` raw GPU; `1024^3`:
+  `0.303 ms`, `7.10 TOPS`), while `32x32x32` beats `64x64x16` on `512^3`
+  (`0.206` vs `0.252 ms`), matching `bm_gemm_choose(..., 2)`'s half-staging
+  tile selection.
 - **Small-size crossover (P15).** At `512^3`, CPU-only SME beats both GPU-only
   and split execution (`92 us` in float32; `95 us` in float16, `2.08x` Apple;
-  `94 us` in bfloat16, `1.014x` Accelerate `BNNSMatMul`); from `768^3` up,
+  `94 us` in bfloat16, `1.014x` Accelerate `BNNSMatMul`; `57 us` in int8,
+  `4.16x` Apple MPS, and `15 us` / `8.06x` at `256^3`); from `768^3` up,
   whole-machine beats both devices alone (`1024^3`: `0.357 ms` / `6.02 TFLOPS`
   in f32, `0.365 ms` / `5.89 TFLOPS` in f16, `0.356 ms` / `6.03 TFLOPS` in
-  bf16; `1536^3`: `0.847 ms` / `8.56 TFLOPS` in f32, `0.785 ms` / `9.23 TFLOPS`
-  in f16, `0.790 ms` / `9.18 TFLOPS` in bf16).
+  bf16, `0.280 ms` / `7.66 TOPS` in int8; `1536^3`: `0.847 ms` / `8.56 TFLOPS`
+  in f32, `0.785 ms` / `9.23 TFLOPS` in f16, `0.790 ms` / `9.18 TFLOPS` in
+  bf16, `0.616 ms` / `11.76 TOPS` in int8).
 
 ## What the checks cover
 
@@ -177,25 +241,34 @@ keeping or dropping it:
   splits (`1344`, `1000`, `1048`), one of them not a whole number of block rows,
   covering the edge rows, cut boundary, and interiors.
 - `bm vs gemm.hetero.f32 --corrupt ours`, `bm vs gemm.hetero.f16 --corrupt
-  ours`, and `bm vs gemm.hetero.bf16 --corrupt ours` (or `base`) put a NaN in
-  the first output before the check, which fails and exits 1.
-- `tests/test_hetero.m` (float32), `tests/test_hgemm.m` (float16), and
-  `tests/test_bfgemm.m` (bfloat16) verify exact bit-for-bit equality across
-  aligned, ragged (`257^3`, `260x251x257`, `515x513x129`), multi-pass
-  (`k = 2049, 4097, 8193`, including canceling-sum tests up to `4097x4097x8193`
-  that fail under intermediate 16-bit truncation), multi-pass concurrent
-  (`648x648x256`), split-K (`128x128x512`), explicit-tile, non-multiple
-  `gpu_rows`, 6-thread pool contention, `pad = 8` alignment,
-  precision-mismatch, and private-buffer rejection cases.
+  ours`, `bm vs gemm.hetero.bf16 --corrupt ours`, `bm vs gpu.igemm --corrupt
+  ours`, and `bm vs gemm.hetero.i8 --corrupt ours` (or `base`) corrupt the
+  first output before the check, which fails and exits 1.
+- In `bm vs gpu.igemm` and `bm vs gemm.hetero.i8`, both sides are checked bit
+  for bit against exact `int32` inner products converted once to `float` on 256
+  sampled entries at every size, plus a full-matrix 4,194,304-element exact
+  `memcmp` probe at `2048^3` (across three splits `1024`, `700`, and `1344` in
+  `gemm.hetero.i8`), requiring `exact_mismatches=0`.
+- `tests/test_hetero.m` (float32), `tests/test_hgemm.m` (float16),
+  `tests/test_bfgemm.m` (bfloat16), and `tests/test_igemm_hetero.m` (int8)
+  verify exact bit-for-bit equality across aligned, ragged (`257^3`,
+  `260x251x257`, `515x513x129`, `65x67x2049`), multi-pass (`k = 2049, 4097,
+  8193`, including canceling-sum tests up to `4097x4097x8193` that fail under
+  intermediate 16-bit truncation and adversarial all-`-128 * -128` int8 checks
+  at `k = 1024, 1025, 2048, 4096, 8192`), multi-pass concurrent
+  (`648x648x256`), split-K (`128x128x512`, `splits = 2, 4, 8`), explicit-tile,
+  non-multiple `gpu_rows`, 6-thread pool contention, `pad = 8` alignment,
+  precision-mismatch, MPS parity, and private-buffer rejection cases.
 
 ## Interference
 
-`bm hetero`, `bm hetero --f16`, and `bm hetero --bf16` report each mode — every
-row on the GPU, every row on the CPU, and the balanced split — with its median
-per call and TFLOPS, and the GPU's mean clock and power with each CPU cluster's
-busy share over the same block. They then run four threads of a triad stream
-over three 32 MiB arrays alone and beside each mode: the GB/s the stream
-reaches is the DRAM bandwidth the product leaves a memory-bound workload.
+`bm hetero`, `bm hetero --f16`, `bm hetero --bf16`, `bm hetero --i8`, and
+`bm hetero --i8-i32` report each mode — every row on the GPU, every row on the
+CPU, and the balanced split — with its median per call and throughput (TFLOPS
+or TOPS), and the GPU's mean clock and power with each CPU cluster's busy share
+over the same block. They then run four threads of a triad stream over three
+32 MiB arrays alone and beside each mode: the GB/s the stream reaches is the
+DRAM bandwidth the product leaves a memory-bound workload.
 
 ## Where it stands
 
@@ -288,6 +361,65 @@ baseline trial (`bnns.bf16=inf`). On larger shapes where `BNNSMatMul` passes,
 it measures `75.5 ms` at `4096^3` (`6.22x` slower than our engine) and `862 ms`
 at `8192^3` (`8.91x` slower).
 
+### Standalone Metal GPU Int8 (`gpu.igemm`)
+
+Apple's `MPSMatrixMultiplication` supports `int8 -> float32` on the 20-core G16
+GPU (it asserts on `int8 -> int32`) and plateaus at `2.20-2.21 TOPS` (`1.49`
+and `1.81 TOPS` on odd sizes `2049^3` and `4097^3`). `bm vs gpu.igemm` races
+our standalone custom Metal GPU int8 kernel (`BM_GEMM_I8_F32`) directly against
+the fastest of `MPSMatrixMultiplication` with `waitUntilCompleted`
+(`mps.i8.wait`) vs `MTLSharedEvent` (`mps.i8.event`) on the exact same 20 GPU
+cores, reporting both wall latency and pure GPU execution time (`gpu_ns`) on
+both sides (`--reps 12 --sweeps 5 --cold`, `--reps 6` at `8192^3`):
+
+| size | base (fastest Apple call) | base wall ms | ours wall ms | ours GPU ms (TOPS) | hot ratio | 5-sweep spread | cold ratio |
+|---|---|---|---|---|---|---|---|
+| 512^3 | mps.i8.event | 0.236 | 0.124 | 0.045 (5.90) | 1.907x | 1.886-2.231 | 1.953x |
+| 1024^3 | mps.i8.event | 1.118 | 0.391 | 0.306 (7.03) | 2.861x | 2.843-2.895 | 2.799x |
+| 2048^3 | mps.i8.event | 8.019 | 2.490 | 2.401 (7.16) | 3.221x | 3.220-3.223 | 3.211x |
+| 2049^3 | mps.i8.event | 11.667 | 2.588 | 2.503 (6.88) | 4.509x | 4.496-4.535 | 4.489x |
+| 3072^3 | mps.i8.event | 26.584 | 8.053 | 7.956 (7.29) | 3.301x | 3.299-3.303 | 3.298x |
+| 4096^3 | mps.i8.event | 62.567 | 18.789 | 18.676 (7.36) | 3.330x | 3.327-3.332 | 3.330x |
+| 4097^3 | mps.i8.event | 76.241 | 19.386 | 19.276 (7.14) | 3.933x | 3.929-3.936 | 3.937x |
+| 8192^3 | mps.i8.event | 497.792 | 149.078 | 148.879 (7.39) | 3.339x | 3.339-3.339 | 3.340x |
+| 4096x8192x2048 | mps.i8.event | 62.542 | 18.778 | 18.661 (7.37) | 3.331x | 3.329-3.331 | 3.331x |
+| 8192x4096x2048 | mps.i8.event | 62.531 | 18.772 | 18.656 (7.37) | 3.331x | 3.328-3.332 | 3.331x |
+| 8192x1024x8192 | mps.i8.event | 62.657 | 18.923 | 18.810 (7.31) | 3.311x | 3.310-3.312 | 3.311x |
+| 4096x4096x128 | mps.i8.event | 2.080 | 0.704 | 0.612 (7.02) | 2.952x | 2.937-2.960 | 2.919x |
+
+On pure GPU execution timestamps, `BM_GEMM_I8_F32` runs `3.24x-4.63x` faster
+than `MPSMatrixMultiplication` on the exact same 20 GPU cores (`7.36-7.39 TOPS`
+at `4096^3`-`8192^3`, `7.14 TOPS` at `4097^3`), with `exact_mismatches=0`
+across all 4,194,304 elements at `2048^3` on every sweep.
+
+### Whole-Machine Int8 (`gemm.hetero.i8`)
+
+Combining our custom Metal GPU int8 kernel (`7.3-7.4 TOPS`) with our SME2
+`SMOPA` CPU kernel (`7.4-7.7 TOPS`), measured with `bm vs gemm.hetero.i8 --reps
+12 --sweeps 5 --cold` (`--reps 6 --sweeps 5 --cold` at `8192^3`):
+
+| size | base (fastest Apple call) | base ms | ours ms | ours TOPS | hot ratio | 5-sweep spread | cold ratio |
+|---|---|---|---|---|---|---|---|
+| 256^3 | mps.i8.event | 0.120 | 0.015 | 2.26 | 8.063x | 7.032-16.939 | 7.534x |
+| 512^3 | mps.i8.event | 0.236 | 0.057 | 4.74 | 4.161x | 3.855-6.083 | 3.864x |
+| 1024^3 | mps.i8.event | 1.118 | 0.280 | 7.66 | 3.986x | 3.650-4.467 | 4.004x |
+| 1536^3 | mps.i8.event | 3.458 | 0.616 | 11.76 | 5.611x | 5.585-5.619 | 5.602x |
+| 2048^3 | mps.i8.event | 8.037 | 1.333 | 12.88 | 6.027x | 6.009-6.293 | 6.271x |
+| 2049^3 | mps.i8.event | 11.963 | 1.390 | 12.38 | 8.605x | 8.449-9.119 | 8.858x |
+| 3072^3 | mps.i8.event / mps.i8.wait | 26.587 | 4.162 | 13.93 | 6.389x | 6.393-6.769 | 6.370x |
+| 4096^3 | mps.i8.event / mps.i8.wait | 62.569 | 9.631 | 14.27 | 6.497x | 6.496-7.241 | 6.494x |
+| 4097^3 | mps.i8.event | 76.398 | 9.826 | 14.00 | 7.775x | 7.773-8.167 | 7.754x |
+| 8192^3 | mps.i8.wait / mps.i8.event | 549.929 | 76.524 | 14.37 | 7.186x | 6.957-7.436 | 7.225x |
+| 4096x8192x2048 | mps.i8.event / mps.i8.wait | 62.547 | 9.677 | 14.20 | 6.463x | 6.466-7.087 | 6.479x |
+| 8192x4096x2048 | mps.i8.event / mps.i8.wait | 65.431 | 9.821 | 13.99 | 6.662x | 6.481-7.059 | 6.687x |
+| 8192x1024x8192 | mps.i8.event / mps.i8.wait | 65.789 | 9.504 | 14.46 | 6.922x | 6.672-7.274 | 6.916x |
+| 4096x4096x128 | mps.i8.event | 2.087 | 0.570 | 7.53 | 3.661x | 3.478-3.884 | 3.670x |
+| 16x4096x4096 | mps.i8.event | 0.709 | 0.253 | 2.12 | 2.798x | 2.758-2.944 | 2.727x |
+
+At `2048^3`, the exact full-matrix probe passes with `exact_mismatches=0`
+across all 4,194,304 elements at splits `1024`, `700`, and `1344` on every
+sweep. Cold `8192^3` reaches `74.937 ms` (`14.67 TOPS`, `7.225x` Apple MPS).
+
 ### Interference, memory headroom, and 60-second holds
 
 `bm hetero` splits the product three ways (twelve calls per block):
@@ -301,15 +433,22 @@ at `8192^3` (`8.91x` slower).
 | 8192^3 (f16, sme) | 141.98 ms, 7.74 TFLOPS | 284.25 ms, 3.87 TFLOPS | 96.14 ms, 11.44 TFLOPS | 5504 / 2688 | 1.477 | 0.985 |
 | 4096^3 (bf16, sme) | 18.17 ms, 7.57 TFLOPS | 35.20 ms, 3.90 TFLOPS | 12.13 ms, 11.33 TFLOPS (11.32 held) | 2688 / 1408 | 1.497 | 0.988 |
 | 8192^3 (bf16, sme) | 143.30 ms, 7.67 TFLOPS | 283.92 ms, 3.87 TFLOPS | 96.16 ms, 11.43 TFLOPS (11.43 peak) | 5440 / 2752 | 1.490 | 0.990 |
+| 4096^3 (i8, sme) | 18.90 ms, 7.27 TOPS | 18.50 ms, 7.43 TOPS | 9.60 ms, 14.31 TOPS (14.31 peak) | 1984 / 2112 | 1.968 | 0.973 |
+| 8192^3 (i8, sme) | 149.12 ms, 7.37 TOPS | 144.11 ms, 7.63 TOPS | 73.97 ms, 14.87 TOPS | 4032 / 4160 | 2.016 | 0.991 |
+| 4096^3 (i8-i32, sme) | 19.11 ms, 7.19 TOPS | 21.69 ms, 6.34 TOPS | 10.24 ms, 13.42 TOPS | 2176 / 1920 | 1.866 | 0.992 |
+| 8192^3 (i8-i32, sme) | 148.30 ms, 7.41 TOPS | 143.58 ms, 7.66 TOPS | 73.69 ms, 14.92 TOPS | 4032 / 4160 | 2.013 | 0.990 |
 
 Run apart, our GPU and SME CPU halves add up to `10.32` / `10.33 TFLOPS` in
-float32, `11.48` / `11.61 TFLOPS` in float16, and `11.47` / `11.55 TFLOPS` in
-bfloat16; together they reach `9.88-10.06` / `10.01 TFLOPS` in float32 (losing
-3.1-4.3%), `11.26` / `11.44 TFLOPS` in float16 (losing 1.5-2.0%), and `11.33` /
-`11.43 TFLOPS` in bfloat16 (losing only **1.0-1.2%** across the whole chip,
-thanks to halved memory traffic).
+float32, `11.48` / `11.61 TFLOPS` in float16, `11.47` / `11.55 TFLOPS` in
+bfloat16, and `14.70` / `15.00 TOPS` (`i8`) or `15.07 TOPS` (`i8-i32`, `8192^3`)
+in int8; together they reach `9.88-10.06` / `10.01 TFLOPS` in float32 (losing
+3.1-4.3%), `11.26` / `11.44 TFLOPS` in float16 (losing 1.5-2.0%), `11.33` /
+`11.43 TFLOPS` in bfloat16 (losing 1.0-1.2%), and **`14.31` / `14.87 TOPS`**
+(`i8`) to **`14.92 TOPS`** (`i8-i32`, `8192^3`) in int8 (losing only
+**0.8-2.7%** across the whole chip while nearly doubling standalone GPU
+throughput at `both / GPU = 1.97-2.02x`).
 
-Beside a four-thread 96 MiB triad stream (`296-323 GB/s` alone):
+Beside a four-thread 96 MiB triad stream (`272-323 GB/s` alone):
 
 - **Float32:** GPU alone leaves `245 GB/s` at `4096^3` (`204 GB/s` at `8192^3`),
   the SME CPU half leaves `183 GB/s` (`192 GB/s`), and both together leave
@@ -323,9 +462,19 @@ Beside a four-thread 96 MiB triad stream (`296-323 GB/s` alone):
   `8192^3`), the SME CPU half leaves `211.7 GB/s` (`205.2 GB/s`), and both
   together leave `177.5 GB/s` (`186.1 GB/s`) while sustaining `10.23 TFLOPS` at
   `4096^3` (`9.83 TFLOPS` at `8192^3`).
+- **Int8 (`--i8`, `int8 -> float32`):** GPU alone leaves `311.6 GB/s` at
+  `4096^3` (`301.2 GB/s` at `8192^3`, virtually zero DRAM contention on 1-byte
+  inputs), the SME CPU half leaves `223.8 GB/s` (`220.6 GB/s`), and both
+  together leave `191.8 GB/s` (`178.4 GB/s`) while sustaining `13.15 TOPS` at
+  `4096^3` (`10.37 TOPS` at `8192^3`).
+- **Int8 (`--i8-i32`, `int8 -> int32`):** GPU alone leaves `240.6 GB/s` at
+  `4096^3` (`304.0 GB/s` at `8192^3`), the SME CPU half leaves `161.3 GB/s`
+  (`213.8 GB/s`), and both together leave `158.3 GB/s` (`169.1 GB/s`) while
+  sustaining `7.90 TOPS` at `4096^3` (run thermally warm immediately following
+  the `8192^3` `--i8` hold) and `9.95 TOPS` at `8192^3`.
 
 Held for 60 seconds at the balanced split (`bm hetero --seconds 60`,
-`bm hetero --f16 --seconds 60`, and `bm hetero --bf16 --seconds 60`):
+`--f16`, `--bf16`, `--i8`, and `--i8-i32`):
 
 - **Float32 `4096^3`**: keeps **100.2%** of its opening rate over 30 two-second
   windows (`10.046` to `10.062 TFLOPS`, min `9.836`, max `10.066`), holding
@@ -351,6 +500,20 @@ Held for 60 seconds at the balanced split (`bm hetero --seconds 60`,
   TFLOPS`, min `11.366`, max `11.429`), holding `1575-1577 MHz`,
   `30.4-30.7 W`, and `5440` GPU rows for the full minute with both P clusters
   at 98-100% busy.
+- **Int8 (`--i8`) `4096^3`**: keeps **97.4%** over 30 windows (`14.297` to
+  `13.931 TOPS`, min `13.832`, max `14.313`), holding `1562-1577 MHz`,
+  `30.0-31.8 W`, and `1984-2048` GPU rows for the full minute with both P
+  clusters at 98.6-100% busy.
+- **Int8 (`--i8`) `8192^3`**: keeps **95.0%** over 30 windows (`12.202` to
+  `11.598 TOPS`, min `11.374`, max `13.353`), sustaining `11.4-13.4 TOPS` at
+  `1315-1342 MHz / 17.7-18.8 W` GPU power while the rebalancer shifts smoothly
+  between `3776` and `4416` GPU rows under continuous whole-chip load.
+- **Int8 (`--i8-i32`) `4096^3`**: keeps **127.4%** over 30 windows (`9.974` to
+  `12.709 TOPS`, max `12.733`), recovering smoothly from thermal soak (`1340`
+  to `1499 MHz`, `18.4` to `25.4 W`, `2176` GPU rows) as cooling catches up.
+- **Int8 (`--i8-i32`) `8192^3`**: keeps **110.4%** over 30 windows (`11.683` to
+  `12.898 TOPS`, max `13.593`), holding `12.8-13.6 TOPS` at `1400-1471 MHz /
+  21.7-24.7 W` GPU power with the rebalancer tracking `3968-4352` GPU rows.
 
 ## Energy per flop
 
@@ -359,8 +522,10 @@ TFLOPS` at `~36.9 W`, `4.34 W/TFLOPS` vs MPS `~6.9 TFLOPS` at `~34.4 W`,
 `4.99 W/TFLOPS`) showed ~13% less energy per flop than GPU-alone MPS because
 the CPU half buys rows at 7-15 W that the GPU would otherwise run at ~30 W.
 With `bm_sme_sgemm` raising balanced float32 throughput to `10.0-10.1 TFLOPS`
-at `32.7-33.9 W` GPU power, and `bm_sme_hgemm` / `bm_sme_bfgemm` lifting
-balanced 16-bit throughput to `11.25-11.43 TFLOPS` at only `29.0-30.7 W` GPU
-power (+12-14% higher throughput at ~10% lower GPU draw than float32),
-efficiency per flop improves further. `powermetrics` requires root (`sudo -n`,
-or `bm clocks --sudo-power`).
+at `32.7-33.9 W` GPU power, `bm_sme_hgemm` / `bm_sme_bfgemm` lifting balanced
+16-bit throughput to `11.25-11.43 TFLOPS` at `29.0-30.7 W` GPU power (+12-14%
+higher throughput at ~10% lower GPU draw than float32), and
+`bm_sme_igemm` / `bm_sme_igemm_f32` paired with our custom Metal int8 kernel
+reaching `14.31-14.92 TOPS` at `29.0-32.1 W` GPU power (`2.0x` GPU-alone
+throughput for the same GPU budget), efficiency per operation improves further.
+`powermetrics` requires root (`sudo -n`, or `bm clocks --sudo-power`).
