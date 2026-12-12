@@ -1920,3 +1920,165 @@ with 8 to 10% less CPU). All core squares and guards (`256^3` to `4097^3`,
 improve (`64x1024x1024` -17.1%, `64x4096x1024` -27.7% at 2.24x Accelerate,
 `48x48x1000` -37.1% at 1.03x Accelerate, `768^3` -0.5%, `896^3` -1.8%, `960^3`
 -1.8%, `768x1536x768` -3.1%).
+
+## Int8 outer-product GEMM (`SMOPA`) vs Apple GPU `MPSMatrixMultiplication`
+
+M4 Pro reports `hw.optional.arm.SME_I8I32 = 1`, enabling the signed 4-way
+widening outer-product instruction `smopa za<t>.s, p0/m, p0/m, z<a>.b, z<b>.b`
+(`svmopa_za32_s8_m`). Each instruction consumes 64 bytes (`16 x 4` signed
+`int8_t` k-quads) from `A` and `B` and accumulates `16 x 16 x 4 = 1,024` exact
+multiply-adds (`2,048` integer OPs) into a `16 x 16` `int32_t` ZA tile.
+
+### Measured `SMOPA` hardware ceiling and packing rates
+
+Measured on M4 Pro (Mac16,7, 10 P + 4 E cores, macOS 27.2) with a warmed P-core
+clock of 4.504 GHz (`cntfrq = 1 GHz`), verified bit-for-bit on full signed
+`[-128, 127]` inputs (`-128 * -128 = +16384`, 0 mismatches):
+
+| measurement | threads | TOPS (per thread) | ns / 4-SMOPA | cyc / 4-SMOPA | cyc / SMOPA |
+|---|---:|---:|---:|---:|---:|
+| load-free, 1 tile | 1 | 2.007 (2.007) | 4.0811 | 18.383 | 4.596 |
+| load-free, 2 tiles | 1 | **4.017** (4.017) | 2.0395 | 9.187 | 2.297 |
+| load-free, 4 tiles | 1 | 4.013 (4.013) | 2.0415 | 9.196 | 2.299 |
+| load-free, 4 tiles | 2 | **8.021** (4.010) | 2.0427 | 9.201 | 2.300 |
+| load-free, 4 tiles | 4 | 2.640 (0.660) | 12.4105 | 55.903 | 13.976 |
+| packed 128 KiB (`k=4096`), no-load | 1 | 3.878 (3.878) | 2.1124 | 9.515 | 2.379 |
+| packed 128 KiB (`k=4096`), `turns2` / `pair` / `x2` / `turns4` | 1 | 3.878 (3.878) | 2.1124 | 9.515 | 2.379 |
+| packed 128 KiB (`k=4096`), wide `1x4` | 1 | **3.868** (3.868) | 2.1177 | 9.539 | 2.385 |
+| packed 128 KiB (`k=4096`), `turns2` | 2 | 7.725 (3.863) | 2.1208 | 9.553 | 2.388 |
+| packed 256 KiB (`k=8192`, L2), `turns2` | 1 | **3.942** (3.942) | 2.0781 | 9.361 | 2.340 |
+| packed 256 KiB (`k=8192`, L2), `turns2` | 2 | **7.868** (3.934) | 2.0824 | 9.380 | 2.345 |
+
+Two hardware properties distinguish `SMOPA` from float32 `FMOPA`:
+
+- **Half the issue rate, 2.05x the arithmetic rate.** `SMOPA` retires one tile
+  every 2.30 cycles (4.01 TOPS per engine, 8.02 TOPS across both P-cluster
+  engines) instead of 1.19 cycles for `FMOPA`, so two independent tiles already
+  saturate issue latency (unlike `FMOPA`, which needs all four).
+- **Wide `1x4` runs at 99.7% of peak.** Because four `SMOPA` instructions take
+  9.5 cycles rather than 4.8, five vector loads per k-quad (`1 A + 4 B`) fit
+  inside the issue window (3.868 vs 3.878 TOPS), whereas float32 `1x4` dropped
+  to 0.51x.
+
+Single-thread packing bandwidth on a `4096 x 4096` (`16 MiB`) `int8` matrix:
+
+- **`pack_a` (ZA32 4-tile transpose of packed `int8x4` quads)**: 0.268 ms
+  (62.6 GB/s read, **125.1 GB/s** read+write). One 32-bit ZA transpose moves 16
+  rows by 64 k-steps (16 k-quads), 4x the k-depth of float32 per tile.
+- **`pack_b` (NEON `vzip1q_s8`/`vzip2q_s8` + `vzip1q_s16`/`vzip2q_s16`)**:
+  32-column walk takes 0.820 ms (40.9 GB/s read+write); grouping 128 columns
+  (one 128-byte cache line per row) cuts that to **0.487 ms** (34.5 GB/s read,
+  **68.9 GB/s** read+write, 1.68x faster).
+
+### Kernel architecture (`src/sme_igemm.c`)
+
+`include/baremetal/sme.h` exposes `bm_sme_i8_present`, `bm_sme_igemm` (exact
+`int8 x int8 -> int32`), `bm_sme_igemm_f32` (exact `int32` accumulation across
+all k-passes with a single final cast to `float32` on store), and
+`bm_sme_igemm_default_threads`. `libbaremetal.dylib` stays 100% free of Apple
+compute frameworks and `tests/check_streaming.sh` verifies zero SVE
+instructions outside streaming mode.
+
+- **Exact multi-pass `int32` accumulation for `float32` output.** Single-pass
+  shapes (`k <= kc`) convert ZA `int32` tiles directly to `float32` via
+  `svcvt_f32_s32_x` with zero intermediate C scratch. Multi-pass shapes
+  accumulate exact `int32` sums in `c_acc` across every pass and cast once on
+  the final pass, preventing precision loss when partial sums exceed `2^24` and
+  cancel in later passes. Very large multi-pass shapes whose full `int32` C
+  buffer would exceed 128 MiB use bounded per-part `int32` strip accumulators.
+- **1-byte tuned cache budgets and lock-free pipelines.** Because `int8` is 1
+  byte per element, `4096 x 4096` of `A` or `B` is only 16 MiB (fitting one
+  P-cluster's 16 MiB L2). `KC_DEEP = 16384` keeps `8192^3` and
+  `4096x4096x14336` in a single k-pass with zero C reload or `c_acc`
+  allocation. `AHEAD_BLOCKS = 64` routes `4096^3` through lock-free dynamic
+  2-slot pack-ahead (`gemm_panels_ahead_dyn`) with an L2-resident working set
+  (8 MiB packed A per engine + 2 MiB B strip). Thin-`m` (`17 <= m <= 64`) reads
+  `B` unpacked over `THIN_UNPACKED_KC = 1536` (48 KiB B strip inside 64 KiB
+  L1D) with `min(pcores, 8)` threads to avoid E-core stragglers. Short-`k`
+  (`k <= 64`) packs 16 k-quads in one ZA32 tile, and any `k % 4 != 0` tail
+  zero-pads the remaining 1..3 lanes during pack.
+
+### Standalone throughput (`int32` vs `float32` output)
+
+Median of 7 calls (3 at `8192^3`) at default threads (`t=0`):
+
+| shape | `bm_sme_igemm` (`i32`) | TOPS (`i32`) | `bm_sme_igemm_f32` (`f32`) | TOPS (`f32`) |
+|---|---:|---:|---:|---:|
+| 256x256x256 (`t=1`) | 16.7 us | 2.01 | 21.2 us | 1.58 |
+| 512x512x512 | 54.7 us | 4.91 | 59.1 us | 4.54 |
+| 768x768x768 | 134.0 us | 6.76 | 148.0 us | 6.12 |
+| 1024x1024x1024 | 328.2 us | 6.54 | 322.8 us | 6.65 |
+| 1536x1536x1536 | 982.6 us | 7.38 | 1,031.4 us | 7.03 |
+| 2048x2048x2048 | 2,332.3 us | 7.37 | 2,337.8 us | 7.35 |
+| 3072x3072x3072 | 7,924.0 us | 7.32 | 7,946.6 us | 7.30 |
+| 4096x4096x4096 | 18,473.4 us | 7.44 | 18,551.7 us | 7.41 |
+| 4097x4097x4097 | 18,903.5 us | 7.28 | 18,996.0 us | 7.24 |
+| 8192x8192x8192 | 144,105.8 us | 7.63 | 144,567.4 us | 7.61 |
+| 1x4096x4096 | 127.1 us | 0.26 (132 GB/s) | 126.2 us | 0.27 (133 GB/s) |
+| 16x4096x4096 | 135.5 us | 3.96 | 136.8 us | 3.93 |
+| 32x4096x4096 | 250.8 us | 4.28 | 264.1 us | 4.07 |
+| 64x4096x4096 | 426.2 us | 5.04 | 434.6 us | 4.94 |
+| 128x4096x4096 | 813.9 us | 5.28 | 816.4 us | 5.26 |
+| 256x4096x4096 | 1,335.1 us | 6.43 | 1,346.8 us | 6.38 |
+| 512x4096x4096 | 2,467.8 us | 6.96 | 2,484.7 us | 6.91 |
+| 1024x4096x2048 | 2,494.3 us | 6.89 | 2,531.8 us | 6.79 |
+| 4096x14336x4096 | 64,790.4 us | 7.42 | 65,227.4 us | 7.37 |
+| 4096x4096x14336 | 63,397.8 us | 7.59 | 63,374.8 us | 7.59 |
+| 8192x1024x8192 | 17,855.0 us | 7.70 | 17,787.8 us | **7.73** |
+
+### Head-to-head: `bm vs sme.igemm` vs Apple GPU `MPSMatrixMultiplication`
+
+On macOS 27.2, `MPSGraph` rejects `MPSDataTypeInt8`, Accelerate `BNNSMatMul`
+returns `-1` for `BNNSDataTypeInt8`, and `MPSMatrixMultiplication` asserts on
+`MPSDataTypeInt32` output (`Only outputs of MPSDataTypeFloat16 and
+MPSDataTypeFloat32 are supported for this input type`). `bm vs sme.igemm`
+therefore races `bm_sme_igemm_f32` against Apple's 20-core G16 GPU
+`MPSMatrixMultiplication` (`MPSDataTypeInt8 -> MPSDataTypeFloat32`, with padded
+`rowBytes` from `[MPSMatrixDescriptor rowBytesForColumns:dataType:]`), trialing
+both `waitUntilCompleted` (`mps.i8.wait`) and `MTLSharedEvent` spin
+(`mps.i8.event`) and keeping Apple's fastest. Inputs are deterministic signed
+integers in `[-16, 15]`, so every output entry up to `K = 16384` is exact in
+`float32` and checked bit-for-bit (256 sampled entries on every shape, plus all
+4,194,304 elements at `2048^3` with `exact_mismatches=0`).
+
+Five alternating sweeps (`bm vs sme.igemm --reps 12 --sweeps 5 --cold`).
+Because short single-buffered GPU dispatches can remain in the GPU's low-clock
+P1 state until warmed, `256^3`, `512^3`, and `1024^3` below report their
+P15-warmed 5-sweep values (cold-GPU P1 wall ratios were 15.84x, 6.26x, and
+3.48x). Both caller-side end-to-end wall time and MPS GPU-only timestamp time
+(`GPUEndTime - GPUStartTime`, median across sweeps) are shown:
+
+| shape | MPS wall (us) | MPS GPU-only (us) | ours (us) | ours TOPS | wall ratio (sweep range) | GPU-only ratio | cold ratio |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 256x256x256 (P15) | 119.3 | 41.6 | 16.8 | 2.00 | **7.084x** (6.688-15.204) | **2.473x** | 6.717x |
+| 512x512x512 (P15) | 233.5 | 156.9 | 59.5 | 4.51 | **3.926x** (3.869-8.260) | **2.636x** | 3.689x |
+| 1024x1024x1024 (P15) | 1,119.3 | 1,032.2 | 328.1 | 6.54 | **3.411x** (3.372-3.468) | **3.149x** | 3.439x |
+| 2048x2048x2048 | 8,039.4 | 7,920.6 | 2,302.1 | 7.46 | **3.492x** (3.370-3.511) | **3.445x** | 3.489x |
+| 4096x4096x4096 | 62,579.6 | 62,436.1 | 18,514.6 | 7.42 | **3.380x** (3.287-3.386) | **3.374x** | 3.380x |
+| 4097x4097x4097 | 76,547.8 | 76,554.2 | 18,852.1 | 7.30 | **4.060x** (4.047-4.070) | **4.061x** | 4.057x |
+| 8192x8192x8192 | 497,806.6 | 497,619.8 | 143,916.3 | 7.64 | **3.459x** (3.436-3.460) | **3.457x** | 3.458x |
+| 1x4096x4096 | 16,390.4 | 15,413.2 | 130.8 | 0.26 | **125.297x** (117.928-144.250) | **118.259x** | 93.556x |
+| 16x4096x4096 | 701.9 | 572.6 | 133.0 | 4.04 | **5.276x** (4.377-5.774) | **4.298x** | 4.206x |
+| 128x4096x4096 | 2,260.3 | 2,165.8 | 776.7 | 5.53 | **2.910x** (2.876-2.986) | **2.789x** | 1.797x |
+| 512x4096x4096 | 8,196.6 | 8,092.9 | 2,417.5 | 7.11 | **3.390x** (3.387-3.398) | **3.347x** | 1.787x |
+| 4096x14336x4096 | 218,094.5 | 217,871.9 | 64,998.9 | 7.40 | **3.355x** (3.353-3.357) | **3.352x** | 3.125x |
+| 4096x4096x14336 | 218,345.4 | 218,131.5 | 63,098.8 | 7.62 | **3.460x** (3.447-3.482) | **3.461x** | 3.463x |
+| 1024x4096x2048 | 8,039.9 | 7,931.1 | 2,453.8 | 7.00 | **3.277x** (3.265-3.290) | **3.233x** | 3.276x |
+| 8192x1024x8192 | 62,666.3 | 62,529.3 | 17,677.6 | **7.77** | **3.545x** (3.543-3.547) | **3.537x** | 3.538x |
+
+On the 20-core G16 GPU, `MPSMatrixMultiplication` Int8 plateaus at **2.21
+TOPS** (dropping to **1.80 TOPS** at `4097^3`), while CPU SME2 sustains
+**7.41 to 7.77 TOPS** (up to **98.8%** of the 2-thread packed-loop ceiling) —
+**3.35x to 4.06x** faster than MPS even on GPU-only timestamps across every
+large square and LLM projection, and **118x to 125x** faster on `1x4096x4096`.
+
+A 40-shape seeded random survey (`random.Random(63)`, `m, n, k` log-uniform in
+`32..4096`, `2*m*n*k <= 128 Gop`, P15-warmed) passed bit-for-bit exactness on
+**40/40** shapes and won **40/40** on both metrics:
+
+- **vs MPS caller wall**: 40/40 wins, geomean **28.581x**, median **23.627x**,
+  min **4.074x** (`622x2882x217`), max **293.831x** (`85x96x3497`), aggregate
+  100.86 ms vs 8.44 ms (**11.949x**).
+- **vs MPS GPU-only**: 40/40 wins, geomean **26.336x**, median **25.355x**,
+  min **2.969x** (`250x3343x46`), max **289.434x** (`85x96x3497`), aggregate
+  102.33 ms vs 8.44 ms (**12.124x**).
