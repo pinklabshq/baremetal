@@ -170,4 +170,10 @@ bm_status vs_hetero_igemm_prepare(const vs_request *request, vs_pair *pair,
 bm_status vs_qgemm_prepare(const vs_request *request, vs_pair *pair,
                            char *message, size_t message_size);
 
+// Fused Metal GPU scaled dot-product attention (bm_sdpa: FlashAttention
+// prefill, causal, GQA, and split-KV FlashDecoding) raced head to head against
+// Apple's fastest MPSGraph scaledDotProductAttention path.
+bm_status vs_sdpa_prepare(const vs_request *request, vs_pair *pair,
+                          char *message, size_t message_size);
+
 #endif

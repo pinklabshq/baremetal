@@ -55,6 +55,10 @@ typedef struct vs_case {
 #define QGEMM_HETERO_SIZES                                                     \
     "1x4096x4096 8x4096x4096 512x4096x4096 2048x4096x4096 4096x4096x4096 "     \
     "2048x14336x4096"
+#define SDPA_PREFILL_SIZES                                                     \
+    "16x512x64 32x1024x128 32x2048x128 32x4096x128 32x2049x128"
+#define SDPA_GQA_SIZES "32x1024x128 32x2048x128 32x4096x128"
+#define SDPA_DECODE_SIZES "32x1024x128 32x4096x128 32x8192x128 32x16384x128"
 
 // One line per case. A case on another device brings its own prepare.
 static const vs_case cases[] = {
@@ -161,6 +165,23 @@ static const vs_case cases[] = {
     {"gemm.hetero.w4a16",
      "fastest of MPSGraph dequantizeTensor(UInt4) + matmul (Level1/Level0)",
      "bm_qgemm_hetero", QGEMM_HETERO_SIZES, "64x128x128", vs_qgemm_prepare},
+    // Fused Metal GPU scaled dot-product attention (FlashAttention and
+    // split-KV FlashDecoding) against Apple's fastest MPSGraph SDPA path.
+    {"gpu.sdpa.f16",
+     "the fastest of MPSGraph SDPA at Level1, Level0, and compiled executable",
+     "bm_sdpa", SDPA_PREFILL_SIZES, "4x64x64", vs_sdpa_prepare},
+    {"gpu.sdpa.causal.f16",
+     "the fastest of MPSGraph causal SDPA (descriptor or mask) at Level1, "
+     "Level0, and compiled executable",
+     "bm_sdpa", SDPA_PREFILL_SIZES, "4x64x64", vs_sdpa_prepare},
+    {"gpu.sdpa.gqa.f16",
+     "the fastest of MPSGraph GQA causal SDPA (4D, 5D, broadcast, executable) "
+     "at Level1 and Level0",
+     "bm_sdpa", SDPA_GQA_SIZES, "4x64x64", vs_sdpa_prepare},
+    {"gpu.sdpa.decode.f16",
+     "the fastest of MPSGraph GQA decode SDPA (4D, 5D, broadcast, executable) "
+     "at Level1 and Level0",
+     "bm_sdpa", SDPA_DECODE_SIZES, "4x64x64", vs_sdpa_prepare},
 };
 
 #define CASE_COUNT (sizeof cases / sizeof cases[0])
