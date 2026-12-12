@@ -288,7 +288,7 @@ if(NOT CMAKE_C_FLAGS MATCHES "-fsanitize" AND NOT BM_SANITIZE)
   add_test(NAME sme_streaming_only
     COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/check_streaming.sh
             $<TARGET_FILE:baremetal> $<TARGET_FILE:bm> $<TARGET_FILE:test_sme>
-            $<TARGET_FILE:test_hgemm>)
+            $<TARGET_FILE:test_hgemm> $<TARGET_FILE:test_bfgemm>)
   set_tests_properties(sme_streaming_only PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 # The listings under tests/sme say the check itself works: it must reject SVE
@@ -331,3 +331,16 @@ target_link_libraries(test_hgemm PRIVATE
 set_tests_properties(test_hgemm PROPERTIES SKIP_RETURN_CODE 77)
 add_test(NAME hgemm_hw COMMAND test_hgemm hw)
 set_tests_properties(hgemm_hw PROPERTIES LABELS hw)
+
+# BFloat16 SME2 CPU checks need no GPU; bfgemm_hw exercises standalone Metal
+# bfloat16 kernels and the split bfloat16 GPU + CPU engine over shared buffers.
+bm_add_test(test_bfgemm SOURCES test_bfgemm.m)
+target_include_directories(test_bfgemm PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_compile_options(test_bfgemm PRIVATE
+  $<$<COMPILE_LANGUAGE:OBJC>:-fobjc-arc>)
+target_link_libraries(test_bfgemm PRIVATE
+  "-framework Metal"
+  "-framework Foundation")
+set_tests_properties(test_bfgemm PROPERTIES SKIP_RETURN_CODE 77)
+add_test(NAME bfgemm_hw COMMAND test_bfgemm hw)
+set_tests_properties(bfgemm_hw PROPERTIES LABELS hw)

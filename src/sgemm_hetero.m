@@ -55,6 +55,7 @@ struct bm_hetero {
     id<MTLBuffer> scratch;
     size_t scratch_bytes;
     bm_gemm_tile tile;
+    bm_gemm_dtype dtype;
     uint32_t element_bytes;
     uint32_t m;
     uint32_t n;
@@ -64,6 +65,7 @@ struct bm_hetero {
     uint64_t signal;
     bm_hetero_cpu_gemm cpu;
     bm_hetero_cpu_hgemm cpu_f16;
+    bm_hetero_cpu_bfgemm cpu_bf16;
     void *cpu_ctx;
     // Nanoseconds of one system counter tick.
     double tick_ns;
@@ -115,6 +117,17 @@ bm_status bm_hetero_cpu_sme_f16(void *ctx, uint32_t rows, uint32_t n,
     }
     uint32_t threads = ctx != NULL ? *(const uint32_t *)ctx : 0u;
     return bm_sme_hgemm(rows, n, k, a, b, c, threads);
+}
+
+bm_status bm_hetero_cpu_sme_bf16(void *ctx, uint32_t rows, uint32_t n,
+                                 uint32_t k, const uint16_t *a,
+                                 const uint16_t *b, uint16_t *c)
+{
+    if (!bm_sme_bf16_present()) {
+        return BM_ERR_UNSUPPORTED;
+    }
+    uint32_t threads = ctx != NULL ? *(const uint32_t *)ctx : 0u;
+    return bm_sme_bfgemm(rows, n, k, a, b, c, threads);
 }
 
 // The band of block rows the engine walks before it moves to the next band of
@@ -229,8 +242,8 @@ pipeline_for(bm_hetero *hetero, const bm_gemm_tile *tile, unsigned variant,
         }
     }
     id<MTLComputePipelineState> pipeline =
-        bm_gemm_pipeline(hetero->device, tile, hetero->element_bytes, variant,
-                         message, message_size);
+        bm_gemm_pipeline_dtype(hetero->device, tile, hetero->dtype, variant,
+                               message, message_size);
     if (pipeline != nil && hetero->pipeline_count < BM_HETERO_PIPELINE_CACHE) {
         hetero->pipelines[hetero->pipeline_count].tile = *tile;
         hetero->pipelines[hetero->pipeline_count].variant = variant;
@@ -276,8 +289,8 @@ prepare_gpu_plan(bm_hetero *hetero, uint32_t gpu_rows, bm_gemm_plan *plan,
     size_t scratch_bytes = bm_gemm_scratch_bytes(plan);
     if (scratch_bytes > 0) {
         if (!hetero->reduce_built) {
-            hetero->reduce_pipeline = bm_gemm_reduce_pipeline(
-                hetero->device, hetero->element_bytes, message, message_size);
+            hetero->reduce_pipeline = bm_gemm_reduce_pipeline_dtype(
+                hetero->device, hetero->dtype, message, message_size);
             if (hetero->reduce_pipeline != nil) {
                 hetero->reduce_built = 1;
             }
@@ -304,15 +317,17 @@ prepare_gpu_plan(bm_hetero *hetero, uint32_t gpu_rows, bm_gemm_plan *plan,
 static bm_status hetero_create_common(id<MTLDevice> device,
                                       id<MTLCommandQueue> queue, uint32_t m,
                                       uint32_t n, uint32_t k,
-                                      uint32_t element_bytes,
+                                      bm_gemm_dtype dtype,
                                       const bm_gemm_tile *tile,
                                       bm_hetero_cpu_gemm cpu,
-                                      bm_hetero_cpu_hgemm cpu_f16, void *ctx,
+                                      bm_hetero_cpu_hgemm cpu_f16,
+                                      bm_hetero_cpu_bfgemm cpu_bf16, void *ctx,
                                       bm_hetero **out, char *message,
                                       size_t message_size)
 {
+    uint32_t element_bytes = bm_gemm_dtype_bytes(dtype);
     if (out == NULL || device == nil || queue == nil || m == 0 || n == 0 ||
-        k == 0 || (element_bytes != 2 && element_bytes != 4)) {
+        k == 0 || element_bytes == 0) {
         return BM_ERR_ARG;
     }
     *out = NULL;
@@ -320,7 +335,7 @@ static bm_status hetero_create_common(id<MTLDevice> device,
         tile != NULL ? *tile : default_tile(m, n, k, element_bytes);
     if (element_bytes == 2 && chosen.pad == 8 && (k % 8 != 0 || n % 8 != 0)) {
         set_message(message, message_size,
-                    "a float16 tile staged in rows of 8 halfs needs k and n "
+                    "a 16-bit tile staged in rows of 8 elements needs k and n "
                     "multiples of 8");
         return BM_ERR_ARG;
     }
@@ -340,12 +355,14 @@ static bm_status hetero_create_common(id<MTLDevice> device,
     hetero->device = device;
     hetero->queue = queue;
     hetero->tile = chosen;
+    hetero->dtype = dtype;
     hetero->element_bytes = element_bytes;
     hetero->m = m;
     hetero->n = n;
     hetero->k = k;
     hetero->cpu = cpu;
     hetero->cpu_f16 = cpu_f16;
+    hetero->cpu_bf16 = cpu_bf16;
     hetero->cpu_ctx = ctx;
     hetero->tick_ns = 1e9 / (double)bm_cpu_counter_hz();
     hetero->split = seed_split(hetero);
@@ -386,8 +403,8 @@ bm_status bm_hetero_create(id<MTLDevice> device, id<MTLCommandQueue> queue,
                            void *ctx, bm_hetero **out, char *message,
                            size_t message_size)
 {
-    return hetero_create_common(device, queue, m, n, k, 4, tile, cpu, NULL, ctx,
-                                out, message, message_size);
+    return hetero_create_common(device, queue, m, n, k, BM_GEMM_F32, tile, cpu,
+                                NULL, NULL, ctx, out, message, message_size);
 }
 
 bm_status bm_hetero_create_f16(id<MTLDevice> device, id<MTLCommandQueue> queue,
@@ -397,13 +414,25 @@ bm_status bm_hetero_create_f16(id<MTLDevice> device, id<MTLCommandQueue> queue,
                                bm_hetero **out, char *message,
                                size_t message_size)
 {
-    return hetero_create_common(device, queue, m, n, k, 2, tile, NULL, cpu, ctx,
-                                out, message, message_size);
+    return hetero_create_common(device, queue, m, n, k, BM_GEMM_F16, tile, NULL,
+                                cpu, NULL, ctx, out, message, message_size);
+}
+
+bm_status bm_hetero_create_bf16(id<MTLDevice> device, id<MTLCommandQueue> queue,
+                                uint32_t m, uint32_t n, uint32_t k,
+                                const bm_gemm_tile *tile,
+                                bm_hetero_cpu_bfgemm cpu, void *ctx,
+                                bm_hetero **out, char *message,
+                                size_t message_size)
+{
+    return hetero_create_common(device, queue, m, n, k, BM_GEMM_BF16, tile,
+                                NULL, NULL, cpu, ctx, out, message,
+                                message_size);
 }
 
 void bm_hetero_set_cpu(bm_hetero *hetero, bm_hetero_cpu_gemm cpu, void *ctx)
 {
-    if (hetero == NULL || hetero->element_bytes != 4) {
+    if (hetero == NULL || hetero->dtype != BM_GEMM_F32) {
         return;
     }
     hetero->cpu = cpu;
@@ -417,10 +446,24 @@ void bm_hetero_set_cpu(bm_hetero *hetero, bm_hetero_cpu_gemm cpu, void *ctx)
 void bm_hetero_set_cpu_f16(bm_hetero *hetero, bm_hetero_cpu_hgemm cpu,
                            void *ctx)
 {
-    if (hetero == NULL || hetero->element_bytes != 2) {
+    if (hetero == NULL || hetero->dtype != BM_GEMM_F16) {
         return;
     }
     hetero->cpu_f16 = cpu;
+    hetero->cpu_ctx = ctx;
+    hetero->cpu_rate = 0.0;
+    hetero->gpu_wake_ns = 0.0;
+    hetero->gpu_calls = 0;
+    hetero->split = seed_split(hetero);
+}
+
+void bm_hetero_set_cpu_bf16(bm_hetero *hetero, bm_hetero_cpu_bfgemm cpu,
+                            void *ctx)
+{
+    if (hetero == NULL || hetero->dtype != BM_GEMM_BF16) {
+        return;
+    }
+    hetero->cpu_bf16 = cpu;
     hetero->cpu_ctx = ctx;
     hetero->cpu_rate = 0.0;
     hetero->gpu_wake_ns = 0.0;
@@ -445,13 +488,13 @@ void bm_hetero_free(bm_hetero *hetero)
     free(hetero);
 }
 
-static bm_status hetero_run_common(bm_hetero *hetero, uint32_t element_bytes,
+static bm_status hetero_run_common(bm_hetero *hetero, bm_gemm_dtype dtype,
                                    id<MTLBuffer> a, id<MTLBuffer> b,
                                    id<MTLBuffer> c, uint32_t gpu_rows,
                                    bm_hetero_call *out)
 {
-    if (hetero == NULL || hetero->element_bytes != element_bytes || a == nil ||
-        b == nil || c == nil) {
+    if (hetero == NULL || hetero->dtype != dtype || a == nil || b == nil ||
+        c == nil) {
         return BM_ERR_ARG;
     }
     if (gpu_rows == BM_HETERO_BALANCE) {
@@ -461,8 +504,10 @@ static bm_status hetero_run_common(bm_hetero *hetero, uint32_t element_bytes,
         return BM_ERR_ARG;
     }
     uint32_t cpu_rows = hetero->m - gpu_rows;
-    int has_cpu =
-        element_bytes == 2 ? (hetero->cpu_f16 != NULL) : (hetero->cpu != NULL);
+    int has_cpu = dtype == BM_GEMM_BF16
+                      ? (hetero->cpu_bf16 != NULL)
+                      : (dtype == BM_GEMM_F16 ? (hetero->cpu_f16 != NULL)
+                                              : (hetero->cpu != NULL));
     if ((cpu_rows > 0 && !has_cpu) || a.contents == NULL ||
         b.contents == NULL || c.contents == NULL) {
         return BM_ERR_ARG;
@@ -511,7 +556,16 @@ static bm_status hetero_run_common(bm_hetero *hetero, uint32_t element_bytes,
         uint64_t cpu_done_ns = commit_ns;
         if (cpu_rows > 0) {
             uint64_t begin = bm_cpu_ticks();
-            if (element_bytes == 2) {
+            if (dtype == BM_GEMM_BF16) {
+                const uint16_t *a_cpu =
+                    (const uint16_t *)a.contents + (size_t)gpu_rows * k;
+                uint16_t *c_cpu =
+                    (uint16_t *)c.contents + (size_t)gpu_rows * n;
+                cpu_status = hetero->cpu_bf16(hetero->cpu_ctx, cpu_rows, n, k,
+                                              a_cpu,
+                                              (const uint16_t *)b.contents,
+                                              c_cpu);
+            } else if (dtype == BM_GEMM_F16) {
                 const uint16_t *a_cpu =
                     (const uint16_t *)a.contents + (size_t)gpu_rows * k;
                 uint16_t *c_cpu =
@@ -593,14 +647,21 @@ bm_status bm_sgemm_hetero(bm_hetero *hetero, id<MTLBuffer> a, id<MTLBuffer> b,
                           id<MTLBuffer> c, uint32_t gpu_rows,
                           bm_hetero_call *out)
 {
-    return hetero_run_common(hetero, 4, a, b, c, gpu_rows, out);
+    return hetero_run_common(hetero, BM_GEMM_F32, a, b, c, gpu_rows, out);
 }
 
 bm_status bm_hgemm_hetero(bm_hetero *hetero, id<MTLBuffer> a, id<MTLBuffer> b,
                           id<MTLBuffer> c, uint32_t gpu_rows,
                           bm_hetero_call *out)
 {
-    return hetero_run_common(hetero, 2, a, b, c, gpu_rows, out);
+    return hetero_run_common(hetero, BM_GEMM_F16, a, b, c, gpu_rows, out);
+}
+
+bm_status bm_bfgemm_hetero(bm_hetero *hetero, id<MTLBuffer> a, id<MTLBuffer> b,
+                           id<MTLBuffer> c, uint32_t gpu_rows,
+                           bm_hetero_call *out)
+{
+    return hetero_run_common(hetero, BM_GEMM_BF16, a, b, c, gpu_rows, out);
 }
 
 uint32_t bm_hetero_split(const bm_hetero *hetero)
