@@ -208,12 +208,14 @@ static inline void phase_record(uint32_t part, const gemm_phases *ph,
 #define SHARE_FLOATS 65536u
 
 // The arithmetic from which a cut by rows hands the pack of B to a thread of
-// its own, when B already spans more than one 2 MiB panel. With the lock-free
-// ring buffer and startup helpers, calls from 2 Gflop up gain cleanly (1000^3
-// -2.6%, 1024^3 -6.4%, 1200^3 -4.5%, 256x4096x1024 -12.5%), while shorter calls
-// (896^3, 960^3, 768x1536x768) and single-panel short-k calls (2048x2048x256,
-// 2048x2048x128) stay on their existing path.
-#define AHEAD_MIN_FLOPS 2.0e9
+// its own, when B already spans more than one 2 MiB panel. Below
+// AHEAD_DOUBLE_STRIP_FLOPS (2 Gflop) strips keep their 2 MiB budget without
+// doubling, so sub-2 Gflop shapes (768^3, 896^3, 960^3, 900x1100x700,
+// 1100x900x700, 558x1417x556, 768x1536x768) gain 4 to 9% cleanly while smaller
+// calls (512^3, 512x1024x512, 640x1024x512) and single-panel short-k calls
+// (2048x2048x256, 2048x2048x128) stay on their existing path.
+#define AHEAD_MIN_FLOPS 7.5e8
+#define AHEAD_DOUBLE_STRIP_FLOPS 2.0e9
 
 // The block rows a part walks before the panel ahead stops paying: a part
 // reads the whole panel once a block, so a part with many blocks reads it
@@ -222,9 +224,10 @@ static inline void phase_record(uint32_t part, const gemm_phases *ph,
 // a part walks 32 blocks and the pack is hidden; at 16384x2048x2048 it walks
 // 256 and the call ran 5% slower, and 32768x1024x1024, 512 blocks, 7% slower.
 // Wide single-pass shapes (m < n) whose A fits in the two 16 MiB cluster L2s
-// extend to AHEAD_WIDE_BLOCKS so A is packed once instead of per column group.
+// extend to AHEAD_WIDE_BLOCKS so A is packed once instead of per column group
+// and B streams one L2-hot strip at a time.
 #define AHEAD_BLOCKS 48u
-#define AHEAD_WIDE_BLOCKS 64u
+#define AHEAD_WIDE_BLOCKS 128u
 
 // The fewest columns of B for which the panel ahead pays. With a packer a strip
 // takes half the columns it would: 2048x512x2048 (strips of 256) ran 9% slower,
@@ -248,9 +251,10 @@ static inline void phase_record(uint32_t part, const gemm_phases *ph,
 #define FAST_PACK_A_MIN_BYTES (32u << 20)
 
 // Bounds on the single-pass two-engine dynamic row-block claiming path and its
-// short-lived startup helpers. AHEAD_BLOCKS per engine bounds blocks to 96.
+// short-lived startup helpers. AHEAD_WIDE_BLOCKS per engine bounds blocks to
+// 256.
 #define MAX_DYN_STRIPS 64u
-#define MAX_DYN_BLOCKS 128u
+#define MAX_DYN_BLOCKS 256u
 #define MAX_BURST_HELPERS 3u
 // Width of the initial ramp-up strip when startup helpers split panel 0 of B:
 // four 32-column blocks (one per helper) keep panel-0 packing under ~30 us
@@ -2543,8 +2547,19 @@ bm_status bm_sme_sgemm(size_t m, size_t n, size_t k, const float *a,
         }
         if (job.packers != 0) {
             // Both panels of B a packer keeps are live at once, so a strip
-            // takes half the columns and two of them fit where one did.
-            strips *= 2;
+            // normally takes half the columns and two of them fit where one
+            // did. Keep the 2 MiB strip budget below AHEAD_DOUBLE_STRIP_FLOPS
+            // and on huge-C moderate-k single passes so sub-2 Gflop shapes
+            // avoid narrow strips and huge-C shapes walk half as many vertical
+            // passes over C.
+            const int keep_strips =
+                flops < AHEAD_DOUBLE_STRIP_FLOPS ||
+                ((double)m * (double)n * (double)sizeof(float) >=
+                     (double)STREAM_C &&
+                 job.k <= KCMAX && strips >= 4);
+            if (!keep_strips) {
+                strips *= 2;
+            }
         }
         job.nc = (n + strips - 1) / strips;
         if (job.nc < n) {

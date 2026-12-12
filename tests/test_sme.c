@@ -490,6 +490,14 @@ static void test_gemm(void)
     failed += check_gemm_sampled(791, 186, 7494, BM_SME_MAX_THREADS - 1);
     failed += check_gemm_sampled(791, 186, 7494, BM_SME_MAX_THREADS);
     failed += check_gemm_sampled(152, 300, 4486, BM_SME_MAX_THREADS);
+    // Sub-2 Gflop dynamic pack-ahead with un-doubled strips (0.75..2 Gflop)
+    // and widened dyn_wide_l2 (> 64 blocks/part, C >= STREAM_C, k <= KCMAX).
+    failed += check_gemm_sampled(769, 771, 767, 0);
+    failed += check_gemm_sampled(558, 1417, 556, 0);
+    failed += check_gemm_sampled(900, 1100, 700, 2);
+    failed += check_gemm_sampled(1100, 900, 700, BM_SME_MAX_THREADS);
+    failed += check_gemm_sampled(4129, 4161, 513, 2);
+    failed += check_gemm_sampled(4129, 4161, 513, BM_SME_MAX_THREADS);
     CHECK(failed == 0);
 
     float c[6] = {1, 2, 3, 4, 5, 6};
@@ -744,6 +752,13 @@ static void test_gemm_pool_busy(void)
                              .long_k = 1};
     bm_sme_pool_run(nested_gemm_part, &narrow_ms, 2);
     CHECK(narrow_ms.failed == 0);
+    nested_gemm wide_hugec = {.m = 4129,
+                              .n = 4161,
+                              .k = 513,
+                              .threads = 2,
+                              .long_k = 1};
+    bm_sme_pool_run(nested_gemm_part, &wide_hugec, 2);
+    CHECK(wide_hugec.failed == 0);
 }
 
 typedef struct concurrent_gemm {
@@ -764,7 +779,7 @@ static void *concurrent_gemm_main(void *arg)
 
 static void test_gemm_concurrent(void)
 {
-    concurrent_gemm jobs[11] = {
+    concurrent_gemm jobs[12] = {
         {.m = 1500, .n = 1500, .k = 1500, .threads = 2, .seed = 101},
         {.m = 1501, .n = 1503, .k = 1501, .threads = 2, .seed = 202},
         {.m = 991, .n = 1025, .k = 4100, .threads = 2, .seed = 303},
@@ -776,13 +791,14 @@ static void test_gemm_concurrent(void)
         {.m = 40, .n = 2053, .k = 1027, .threads = 0, .seed = 909},
         {.m = 791, .n = 186, .k = 7494, .threads = 2, .seed = 1010},
         {.m = 1201, .n = 401, .k = 7326, .threads = 2, .seed = 1111},
+        {.m = 4129, .n = 4161, .k = 513, .threads = 2, .seed = 1212},
     };
-    pthread_t threads[11];
-    for (size_t i = 0; i < 11; i++) {
+    pthread_t threads[12];
+    for (size_t i = 0; i < 12; i++) {
         CHECK(pthread_create(&threads[i], NULL, concurrent_gemm_main,
                              &jobs[i]) == 0);
     }
-    for (size_t i = 0; i < 11; i++) {
+    for (size_t i = 0; i < 12; i++) {
         CHECK(pthread_join(threads[i], NULL) == 0);
         CHECK(jobs[i].failed == 0);
     }
