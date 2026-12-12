@@ -149,4 +149,9 @@ bm_status vs_cpu_prepare(const vs_request *request, vs_pair *pair,
 bm_status vs_gpu_prepare(const vs_request *request, vs_pair *pair,
                          char *message, size_t message_size);
 
+// CPU SME2 int8 outer-product GEMM (bm_sme_igemm_f32) raced head to head
+// against Apple GPU MPSMatrixMultiplication (MPSDataTypeInt8 -> Float32).
+bm_status vs_igemm_prepare(const vs_request *request, vs_pair *pair,
+                           char *message, size_t message_size);
+
 #endif

@@ -106,6 +106,7 @@ set(BM_SOURCES
   tools/bm/vs_gpu.m
   tools/bm/cmd_hetero.m
   tools/bm/cmd_gpu_doorbell.m
+  tools/bm/vs_igemm.m
 )
 
 # Streaming-mode code needs the M4's SME2. -mcpu=apple-m4 enables it only

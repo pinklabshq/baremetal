@@ -43,6 +43,9 @@ typedef struct vs_case {
 #define SQUARE_SIZES                                                           \
     "256x256x256 1000x1000x1000 1024x1024x1024 2048x2048x2048 4096x4096x4096 "  \
     "4097x4097x4097 8192x8192x8192"
+#define IGEMM_SIZES                                                            \
+    "256x256x256 512x512x512 1024x1024x1024 2048x2048x2048 4096x4096x4096 "    \
+    "4097x4097x4097 8192x8192x8192"
 
 // One line per case. A case on another device brings its own prepare.
 static const vs_case cases[] = {
@@ -120,6 +123,11 @@ static const vs_case cases[] = {
      "the fastest of MPSGraph at Level1 and at Level0, and Accelerate "
      "BNNSMatMul",
      "bm_bfgemm_hetero", HETERO_SIZES, "512x512x512", vs_gpu_prepare},
+    // CPU SME2 int8 GEMM (SMOPA int8 x int8 -> int32 -> float32) against GPU
+    // MPSMatrixMultiplication (int8 -> float32).
+    {"sme.igemm",
+     "MPSMatrixMultiplication (int8 -> float32)",
+     "bm_sme_igemm_f32", IGEMM_SIZES, "256x256x256", vs_igemm_prepare},
 };
 
 #define CASE_COUNT (sizeof cases / sizeof cases[0])
