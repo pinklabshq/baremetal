@@ -1762,3 +1762,161 @@ tall, and guard shapes (`256^3` to `3072^3`, `1024x4096x2048`, `2048x4096x2048`,
 `16384x2048x2048`, `1024x1024x8256`, `2048x512x2048`, `2080x256x1024`,
 `4096x512x1024`, `8x4096x4096`, `4096x4096x17`, `16x1024x1024`, `48x48x1000`,
 `900x1100x700`, `1100x900x700`) hold level.
+
+## Unpacked-B thin-m, narrow multi-pass pack-ahead, and huge-C/sub-2G tuning
+
+Re-running the 78-shape Accelerate survey (60 `random.Random(57)` shapes over
+`64..8192` capped at 64 Gflop plus 18 fixed shapes) on `701b167` showed 47 of
+78 shapes beating Accelerate (60.3%), 10 within 3%, and 21 more than 3% behind,
+for 1.660 ms total lost (net -8.026 ms ahead of Accelerate, geomean 1.0552x).
+Adding thin-`m` and huge-`C` probes alongside `-DBM_SME_PHASES` profiles
+isolated three remaining gaps:
+
+1. **Ultra-thin `m = 17..80` with large `B`**: `23x7109x7126` ran 7.03 ms vs
+   Accelerate's 2.45 ms (0.348x, burning 42.7 ms CPU vs 6.6 ms) and
+   `40x4045x2253` ran 0.75 ms vs 0.55 ms (0.733x) because `m > 16` entered
+   `gemm_col_ahead` / `gemm_rect` and packed the entire B matrix (up to 193 MiB
+   of read+write traffic across four helpers) while engines spent up to 5.97 ms
+   waiting at the ring barrier for only 1.08 ms of FMOPA.
+2. **Narrow-`n` deep-`k` multi-pass `row_shared` (`n < 768`, `k > kc`)**:
+   59.5% of all ms lost in the 78-shape survey (0.988 ms), led by
+   `1881x558x4418` (0.907x), `1201x401x7326` (0.906x), `1029x280x7953`
+   (0.915x), `791x186x7494` (0.876x), and `897x189x5292` (0.905x). Blocked by
+   `AHEAD_MIN_COLS = 768`, both engines stopped every pass for 180 to 310 us of
+   synchronous `pack_a`, 150 to 400 us of synchronous `pack_b`, and up to 100 us
+   of odd-block barrier skew.
+3. **Huge-`C` moderate-`k` wide shapes and sub-2 Gflop multi-panel shapes**:
+   `4627x7850x805` (0.918x, `C = 145 MiB`, `A = 14.9 MiB`) and `4842x7598x634`
+   (0.942x, `C = 147 MiB`, `A = 12.3 MiB`) exceeded `AHEAD_WIDE_BLOCKS = 64`
+   (`bap = 73, 76`) and fell into two-group `tall_ahead`, packing A twice and
+   evicting 12.6 MiB of B from L2 across ten macro-blocks; `3715x5434x627`
+   doubled strips to 14 vertical passes over 81 MiB of C; and sub-2 Gflop
+   multi-panel shapes (`768^3`, `896^3`, `960^3`, `900x1100x700`, `1100x900x700`,
+   `558x1417x556`, `768x1536x768`) stayed off pack-ahead because doubling strips
+   made panels too narrow.
+
+Three changes close these gaps with zero regressions across all guards and
+boundary probes:
+
+1. **Unpacked-B thin-`m` streaming kernel (`square_unpacked_block`,
+   `thin_unpacked_panel`).** For `m = 17..64` (and wide `m = 65..80` with
+   `m < n`), `k > 32`, and `n > 32`, B is read directly in place with zero
+   packing over `THIN_UNPACKED_KC = 512`-step k panels (`kc = 512` beat 128 and
+   256 across the sweep). `square_unpacked_block` runs 2x2 FMOPA over 32-float
+   (128-byte) unpacked B lines with 8-row prefetch on the first row block; when
+   `m % 32` is in `1..16`, `thin_unpacked_panel` pairs 64-column strips of 2x2
+   blocks with a trailing 16x64 `wide_block` over the same L1/L2-hot B strip so
+   partial rows avoid wasted tile work. Packed A is shared across threads when
+   `m_pad * k <= 16 MiB` (`THIN_A_MAX_FLOATS`) and falls back to per-thread pass
+   buffers above that cap. Thread selection follows a three-tier rule with at
+   least three column blocks per thread: all performance cores when `blks >=
+   3 * pcores` and `B >= 1 MiB` (`m <= 48`) or `B >= 4 MiB` (`m > 48`), four
+   threads for `blks >= 12`, and two threads otherwise (keeping L2-resident
+   compute-bound shapes like `80x1280x256` and `80x1280x820` free of 5:1 engine
+   contention). For `m = 65..80` where column-cut B pack-ahead already engages
+   (`n >= 1024`, `B >= 4 MiB`), shapes below `THIN_COL_AHEAD_MIN_N = 1280`
+   (fewer than 20 wide blocks) stay on `col_ahead`, avoiding the 10 to 23%
+   four-thread cluster-contention regressions measured at
+   `65..80 x 1024..1088 x 1024..2048`.
+2. **Parallel-helper narrow-`n` multi-pass pipeline.** `gemm_tall_ahead`
+   extends to `n = 128..767` when `k > kc`, `blocks >= 4`, and `flops >= 0.3
+   Gflop` (also enabling `split_rows` for wide `m >= 128`, `m < n`,
+   `k > KC_DEEP` when `rparts == 2` and either `n <= 352`, where 64-column
+   engine strips are narrow or uneven, or `m >= 384` (`tall_mb >= 4`), avoiding
+   the 3 to 13% regressions measured at `128..320 x 364..767 x 4100..5803`). Up
+   to three
+   persistent NEON helpers (`NARROW_A_HELPERS`) split each `NARROW_TALL_MB =
+   6`-block A macro-block and subsequent B passes lock-free via 128-byte-padded
+   completion counters (`tall_a_cnt`, `tall_b_cnt`). When a narrow pass fits
+   one strip (`tstrips == 1`, `<= 4 MiB`), `tall_b_pass` double-buffers B so
+   helpers pre-pack pass `t + 1` while engines finish pass `t`, removing the
+   synchronous inter-pass stall.
+3. **Widened L2 dynamic pack-ahead and sub-2 Gflop threshold.** Raises
+   `AHEAD_WIDE_BLOCKS` from 64 to 128 and `MAX_DYN_BLOCKS` from 128 to 256
+   (keeping `A <= 32 MiB`), lowers `AHEAD_MIN_FLOPS` from 2.0 to 0.75 Gflop,
+   and skips `strips *= 2` below 2.0 Gflop and on huge-`C` moderate-`k` single
+   passes (`C >= STREAM_C`, `k <= KCMAX`, `strips >= 4`) so sub-2 Gflop panels
+   stay wide and huge-`C` calls walk half as many vertical passes over C.
+
+Variants tested and rejected:
+
+- **Non-temporal C stores (`svstnt1_f32_x2`) on huge-`C` moderate-`k`**: +2.9%
+  to +5.5% slower across `4627x7850x805` (+5.3%), `4842x7598x634` (+5.5%),
+  `3715x5434x627` (+5.5%), and `4096x8192x1024` (+2.9%); reading rows out of ZA
+  before `svstnt1` still costs more than cached `svst1_hor_za32`.
+- **4 MiB strips on huge-`C` moderate-`k`**: slower than un-doubled 2 MiB
+  strips on `4627x7850x805`, `4842x7598x634`, `3715x5434x627`, and
+  `4096x8192x1024` (two 4 MiB B slots plus packed A crowd L2).
+- **Single-pass narrow `tall_ahead` (`n < 768`, `k <= kc`)**: regressed
+  `2048x512x2048` (+4%), `2080x256x1024` (+6%), and `4096x512x1024` (+8%);
+  restricted strictly to multi-pass (`k > kc`).
+- **32-column `col_cut` alignment (`align = SQUARE`)**: gained on
+  `152x300x4486` (-12%) but regressed `213x341x1424` (+13%) and `900x1100x700`
+  (+2%); rejected.
+- **Separate constant-128B `memcpy` fast path in `pack_b`**: flat to +1.7%
+  slower on `1881x558x4418` and `4096x512x1024`; rejected.
+
+### Measured results (unpacked-B thin-m, narrow multi-pass, huge-C/sub-2G)
+
+Interleaved against `701b167`'s Release binary (`main, ours, ours, main` twice,
+four readings per side, `bm vs sme.sgemm --size S --sweeps 1`, median ours in
+us) and five alternating sweeps (`--sweeps 5`) against Accelerate on `30d05e6`:
+
+| shape | main (us) | ours (us) | delta vs main | `--sweeps 5` ratio vs Accelerate | CPU, Accelerate / ours (ms) |
+|---|---|---|---|---|---|
+| 23x7109x7126 | 7,029.8 | **1,659.1** | -76.4% | **1.480** (1.455 cold) | 6.76 / 16.13 |
+| 40x4045x2253 | 743.0 | **284.3** | -61.7% | **1.920** (1.788 cold) | 1.08 / 3.04 |
+| 17x1024x1024 | 53.7 | **25.1** | -53.3% | **1.568** | 0.04 / 0.16 |
+| 17x4096x256 | 53.8 | **23.2** | -57.0% | **2.003** | 0.05 / 0.12 |
+| 17x16384x64 | 49.1 | **36.8** | -25.0% | **1.855** (1-sweep) | 0.19 (ours) |
+| 32x2048x512 | 50.1 | **23.8** | -52.6% | **1.759** | 0.04 / 0.15 |
+| 32x8192x128 | 49.6 | **36.3** | -26.8% | **1.877** (1-sweep) | 0.20 (ours) |
+| 70x2272x785 | 107.8 | **82.2** | -23.8% | **1.256** (1-sweep) | 0.48 (ours) |
+| 72x138x2055 | 46.5 | **33.0** | -29.0% | **1.073** (1-sweep) | 0.04 (ours) |
+| 79x1119x70 | 8.9 | **7.2** | -19.2% | **1.202** (1-sweep) | 0.01 (ours) |
+| 1881x558x4418 | 3,266.2 | **2,858.1** | -12.5% | **1.041** (1.029 cold) | 8.63 / 13.45 |
+| 1201x401x7326 | 2,619.3 | **2,303.0** | -12.1% | **1.044** (1.044 cold) | 6.83 / 10.82 |
+| 1029x280x7953 | 1,801.8 | **1,500.9** | -16.7% | **1.108** | 4.63 / 7.01 |
+| 791x186x7494 | 966.1 | **755.0** | -21.9% | **1.129** | 2.29 / 3.57 |
+| 897x189x5292 | 728.8 | **602.6** | -17.3% | **1.091** | 1.28 / 2.96 |
+| 152x300x4486 | 238.9 | **212.9** | -10.9% | 0.943 | 0.36 / 1.03 |
+| 4627x7850x805 | 17,088.7 | **16,659.8** | -2.5% | 0.958 | 47.30 / 48.85 |
+| 4842x7598x634 | 13,661.5 | **13,391.6** | -2.0% | 0.973 | 38.42 / 38.80 |
+| 3715x5434x627 | 7,461.5 | **7,400.9** | -0.8% | 0.954 | 20.90 / 20.81 |
+| 900x1100x700 | 434.8 | **411.5** | -5.4% | 0.952 | 0.77 / 0.82 |
+| 1100x900x700 | 423.5 | **409.1** | -3.4% | 0.969 | 0.78 / 0.80 |
+| 558x1417x556 | 288.2 | **276.6** | -4.0% | 0.918 | 0.50 / 0.64 |
+| 768x768x768 | 261.7 | **260.4** | -0.5% | **1.001** | 0.50 / 0.59 |
+| 4096x4096x4096 | 39,566.6 | 40,032.7 | +1.2% | **1.041** | 123.14 / 120.36 |
+
+Re-running the 78-shape `seed=57` survey on `30d05e6` lifted shapes beating
+Accelerate from 47/78 (60.3%) to **53/78 (67.9%)** (60 random shapes from
+36/60 to **42/60 = 70.0%**), cut `>3%` losers from 21 to **14**, slashed
+`row_shared` ms lost by **92.4%** (0.988 to 0.075 ms), improved overall geomean
+from 1.0552x to **1.0830x** (random geomean **1.0959x**, median **1.0462x**),
+and extended net time ahead of Accelerate from -8.026 ms to **-9.794 ms**.
+
+Six-alternation adversarial boundary probes (`--sweeps 3`) won across every new
+threshold edge: `17x640x409` (-42.8%, 6/6), `17x608x432` (-43.6%, 6/6),
+`48x1280x256` (-39.5%, 6/6), `48x1024x1024` (-20.4%, 6/6), `64x64x1024`
+(-4.7%, 6/6), `64x1280x256` (-30.0%, 6/6), `64x1024x1024` (-19.1%, 6/6),
+`80x81x1024` (-19.8%, 6/6), `80x1280x256` (-37.4%, 6/6), `80x1280x820` (-2.9%,
+6/6), `80x1600x820` (-30.5%, 6/6), `80x2048x820` (-22.7%, 6/6), `256x128x4600`
+(-2.5%, 5/6), `128x300x4100` (-20.1%, 6/6), `1500x767x4100` (-11.5%, 6/6),
+`768x768x704` (-0.3%, 4/6), `256x2048x730` (-7.3%, 6/6), `256x1024x1450`
+(-8.6%, 6/6), `4128x4160x512` (-3.2%, 6/6), and `4096x4128x1024` (-0.5%, 6/6).
+Sixteen fresh unaligned random shapes (`random.Random(6060)`, four per new path)
+won 16 of 16 (64 of 64 alternations) against `701b167`: unpacked-B thin-`m`
+(`66x199x243` -24.9%, `60x2229x2689` -9.1%, `23x1750x1907` -41.5%, `76x226x438`
+-30.1%, all 1.04 to 1.54x Accelerate), narrow multi-pass (`904x177x6572`
+-20.7%, `313x304x5820` -3.7%, `149x229x8323` -2.1%, `558x210x4941` -9.5%),
+sub-2 Gflop (`568x1272x668` -2.5%, `824x1190x459` -5.2%, `716x1688x625` -4.8%,
+`818x1003x814` -4.5%), and huge-`C` wide (`4748x7523x753` -2.5%, `4314x6741x514`
+-2.9% at 1.009x Accelerate, `4272x4961x732` -3.7%, `5121x5895x516` -2.3%, all
+with 8 to 10% less CPU). All core squares and guards (`256^3` to `4097^3`,
+`1024x4096x2048`, `8192x1024x1024`, `8192x1024x8192`, `128x4096x1024`,
+`128x1024x8192`, `2048x512x2048`, `2080x256x1024`, `4096x512x1024`,
+`8x4096x4096`, `4096x4096x17`, `16x1024x1024`) hold level, while reached guards
+improve (`64x1024x1024` -17.1%, `64x4096x1024` -27.7% at 2.24x Accelerate,
+`48x48x1000` -37.1% at 1.03x Accelerate, `768^3` -0.5%, `896^3` -1.8%, `960^3`
+-1.8%, `768x1536x768` -3.1%).
