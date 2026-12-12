@@ -14,5 +14,6 @@
 #include <baremetal/linalg.h>
 #include <baremetal/sme.h>
 #include <baremetal/qgemm.h>
+#include <baremetal/sdpa.h>
 
 #endif
