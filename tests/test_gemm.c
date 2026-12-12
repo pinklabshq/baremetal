@@ -377,9 +377,12 @@ static void test_choose(void)
         // So does a grid past the last side the finer block wins on.
         CHECK(bm_gemm_choose(1000, 1000, 1000, bytes).bm == 64);
         CHECK(bm_gemm_choose(1024, 1024, 1024, bytes).bm == 64);
-        // One side inside a single 512 square still reads A and B once per
-        // block row or column of the coarse block.
-        CHECK(bm_gemm_choose(512, 560, 560, bytes).bm == 64);
+        // Mid-sized 40 to 79 block grids with whole or >= 25-wide 64-edges
+        // halve to 32 by 32 while >= 80-block grids and narrow <= 24-wide
+        // edges keep the coarse block.
+        CHECK(bm_gemm_choose(512, 560, 560, bytes).bm == 32);
+        CHECK(bm_gemm_choose(512, 648, 560, bytes).bm == 64);
+        CHECK(bm_gemm_choose(512, 600, 560, bytes).bm == 64);
     }
     // A side whose last block of 64 is a sliver takes the 32 by 64 block, which
     // halves the work its edge leaves and costs little to restream.
@@ -996,6 +999,97 @@ static void test_short_k_and_rect(void)
     CHECK(bm_gemm_choose(32, 1664, 600, 4).bm == 32);
     CHECK(bm_gemm_choose(1536, 32, 600, 4).bn == 16);
     CHECK(bm_gemm_choose(32, 1536, 600, 4).bm == 16);
+
+    // Mid-sized 40 to 79 block coarse grids halve to 32 by 32 on 2-block-thin
+    // shapes and >= 3 by 3 grids with whole or >= 25-wide edges (guarding
+    // 60..79-block grids on L2 residency), and 32 by 32 tiles with >= 10%
+    // padded area split narrow edges concurrently.
+    for (uint32_t bytes = 2; bytes <= 4; bytes += 2) {
+        t = bm_gemm_choose(106, 1310, 926, bytes);
+        CHECK(t.bm == 32 && t.bn == 32);
+        CHECK(bm_gemm_plan_make(106, 1310, 926, &t, bytes, &plan) == BM_OK);
+        CHECK(plan.pass_count == 3 && plan.concurrent == 1);
+        check_cover(&plan);
+
+        t = bm_gemm_choose(346, 666, 1886, bytes);
+        CHECK(t.bm == 32 && t.bn == 32);
+        CHECK(bm_gemm_plan_make(346, 666, 1886, &t, bytes, &plan) == BM_OK);
+        CHECK(plan.pass_count == 1);
+        check_cover(&plan);
+
+        t = bm_gemm_choose(208, 528, 200, bytes);
+        CHECK(t.bm == 32 && t.bn == 32);
+        CHECK(bm_gemm_plan_make(208, 528, 200, &t, bytes, &plan) == BM_OK);
+        CHECK(plan.pass_count == 3 && plan.concurrent == 1);
+        check_cover(&plan);
+    }
+    CHECK(bm_gemm_choose(112, 2194, 87, 2).bm == 64);
+    CHECK(bm_gemm_choose(112, 2194, 87, 4).bm == 32);
+    CHECK(bm_gemm_choose(939, 302, 2662, 2).bm == 32);
+    CHECK(bm_gemm_choose(939, 302, 2662, 4).bm == 64);
+    CHECK(bm_gemm_choose(128, 2400, 1600, 4).bm == 64);
+    CHECK(bm_gemm_choose(128, 2400, 3000, 2).bm == 32);
+    CHECK(bm_gemm_choose(100, 2200, 1500, 4).bm == 32);
+
+    // Low-block float16 products inside 512 by 512 take 16 by 16 by 32 while
+    // keeping all long-k split-K shapes (k >= 512 below 20 blocks of 32) on
+    // 32 by 32 by 32; float32 lowers idle/low-busy and 1-simdgroup 8 by 8
+    // split-K thresholds.
+    t = bm_gemm_choose(26, 47, 356, 2);
+    CHECK(t.bm == 16 && t.bn == 16 && t.bk == 32 && t.sg_m == 2 && t.sg_n == 2);
+    CHECK(bm_gemm_plan_make(26, 47, 356, &t, 2, &plan) == BM_OK);
+    CHECK(plan.splits == 1);
+    t = bm_gemm_choose(123, 139, 825, 2);
+    CHECK(t.bm == 16 && t.bn == 16 && t.bk == 32);
+    CHECK(bm_gemm_plan_make(123, 139, 825, &t, 2, &plan) == BM_OK);
+    CHECK(plan.splits == 1);
+    CHECK(bm_gemm_choose(58, 13, 512, 2).bm == 32);
+    t = bm_gemm_choose(110, 110, 1000, 2);
+    CHECK(t.bm == 32 && t.bn == 32 && t.bk == 32);
+    CHECK(bm_gemm_plan_make(110, 110, 1000, &t, 2, &plan) == BM_OK);
+    CHECK(plan.splits == 8);
+    t = bm_gemm_choose(100, 120, 1000, 2);
+    CHECK(t.bm == 32 && t.bn == 32 && t.bk == 32);
+    CHECK(bm_gemm_plan_make(100, 120, 1000, &t, 2, &plan) == BM_OK);
+    CHECK(plan.splits == 8);
+    t = bm_gemm_choose(26, 47, 356, 4);
+    CHECK(bm_gemm_plan_make(26, 47, 356, &t, 4, &plan) == BM_OK);
+    CHECK(plan.splits == 4);
+    t = bm_gemm_choose(123, 139, 825, 4);
+    CHECK(bm_gemm_plan_make(123, 139, 825, &t, 4, &plan) == BM_OK);
+    CHECK(plan.splits == 8);
+    t = bm_gemm_choose(192, 192, 512, 4);
+    CHECK(bm_gemm_plan_make(192, 192, 512, &t, 4, &plan) == BM_OK);
+    CHECK(plan.splits == 1);
+
+    // Tiny-FLOP thin sides up to 80 take 16 by 32 / 32 by 16 (2 by 2
+    // simdgroups) when bk = 16 has no wasted 8-slice tail, leaving shapes with
+    // k % 16 in 1..8 on 16 by 16 by 8 single-stage.
+    for (uint32_t bytes = 2; bytes <= 4; bytes += 2) {
+        t = bm_gemm_choose(59, 652, 106, bytes);
+        CHECK(t.bm == 16 && t.bn == 32 && t.sg_m == 2 && t.sg_n == 2);
+        t = bm_gemm_choose(531, 48, 275, bytes);
+        CHECK(t.bm == 32 && t.bn == 16 && t.sg_m == 2 && t.sg_n == 2);
+        t = bm_gemm_choose(1065, 18, 45, bytes);
+        CHECK(t.bm == 32 && t.bn == 16 && t.bk == 16 && t.sg_m == 2 &&
+              t.sg_n == 2);
+    }
+    CHECK(bm_gemm_choose(22, 2279, 50, 4).bm == 16);
+    CHECK(bm_gemm_choose(22, 2279, 50, 4).bn == 16);
+    CHECK(bm_gemm_choose(22, 2279, 50, 4).bk == 8);
+
+    // Light short-k float32 shapes up to 80 MFLOP and k <= 60 (excluding k = 48
+    // where 64 by 64 by 16 has no k-tail) take single-stage 32 by 32 by 8
+    // unless C exceeds BM_GEMM_FEW_BYTES.
+    t = bm_gemm_choose(2420, 154, 56, 4);
+    CHECK(t.bm == 32 && t.bn == 32 && t.bk == 8 && t.stages == 1);
+    CHECK(bm_gemm_plan_make(2420, 154, 56, &t, 4, &plan) == BM_OK);
+    CHECK(plan.pass_count == 1);
+    t = bm_gemm_choose(1024, 1024, 37, 4);
+    CHECK(t.bm == 32 && t.bn == 32 && t.bk == 8 && t.stages == 1);
+    CHECK(bm_gemm_choose(900, 900, 48, 4).bm == 64);
+    CHECK(bm_gemm_choose(1855, 3750, 2, 4).bm == 64);
+    CHECK(bm_gemm_choose(2420, 154, 56, 2).bm == 64);
 }
 
 static int run_unit(void)
@@ -1146,7 +1240,8 @@ static const uint64_t hw_tuned_shapes[][3] = {
     {900, 900, 34},   {64, 1462, 37},   {834, 18, 394},   {110, 1252, 260},
     {12, 3400, 662},  {45, 282, 1600},  {282, 45, 1600},  {1392, 30, 957},
     {1410, 46, 887},  {1024, 1024, 128},{520, 517, 160},  {520, 520, 157},
-    {645, 645, 261},
+    {645, 645, 261},  {106, 1310, 926}, {2420, 154, 56},  {26, 47, 356},
+    {59, 652, 106},   {123, 139, 825},
 };
 
 #define HW_TUNED_COUNT (sizeof hw_tuned_shapes / sizeof hw_tuned_shapes[0])

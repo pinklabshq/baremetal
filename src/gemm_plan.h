@@ -94,9 +94,36 @@ extern "C" {
 // half and writes C in one epilogue band, beating 64 by 64 by 16 up to k of 60
 // on grids of at least 14 by 14 blocks whenever k is not a multiple of 16
 // (excluding k = 48, where 64 by 64 by 16 has no k-tail and wins by 1 to 4
-// percent). Smaller grids stay on 16.
+// percent). Smaller grids stay on 16. For float32 products up to
+// BM_GEMM_SHORT_K_F32_FLOPS and k at most BM_GEMM_SHORT_K_F32, a single-stage
+// 32 by 32 by 8 tile with 2 simdgroups beats 64 by 64 by 16 by 11 to 43
+// percent by avoiding two-stage prologue overhead and cutting k-tail padding.
 #define BM_GEMM_SHORT_K_F16 60u
 #define BM_GEMM_SHORT_K_BLOCKS 196u
+#define BM_GEMM_SHORT_K_F32 60u
+#define BM_GEMM_SHORT_K_F32_FLOPS 80000000ull
+
+// Narrowest non-zero 64-wide edge for a 40 to 79 block coarse grid (at least
+// 3 by 3 blocks) to halve to 32 by 32 when both operands fit BM_GEMM_FEW_BYTES:
+// edges of 1 to 24 already split out cheaply on 64 by 64 (272x600, 400x600),
+// while whole multiples or edges from 25 up suffer wave underfill on 64 by 64.
+#define BM_GEMM_MID_EDGE 25u
+
+// Minimum padded-area share for a 32 by 32 tile past BM_GEMM_TINY_FLOPS with a
+// narrow (at most 16-wide) edge and operands inside BM_GEMM_FEW_BYTES to split
+// its edge passes concurrently rather than folding them into the main pass.
+#define BM_GEMM_NARROW32_PAD 0.10
+
+// Depth bounds and 32 by 32 block cap for low-block float16 products inside
+// 512 by 512 to take 16 by 16 by 32 (2 by 2 simdgroups), trading fourfold
+// grid occupancy against doubled A/B traffic inside L2 while leaving all
+// existing long-k split-K shapes (k >= 512 below BM_GEMM_SPLITK_CORES blocks
+// of 32) untouched.
+#define BM_GEMM_LOW16_MIN_K 160u
+#define BM_GEMM_LOW16_MAX_K_SMALL 511u
+#define BM_GEMM_LOW16_MAX_K_MED 1024u
+#define BM_GEMM_LOW16_MIN_MED_BLOCKS 20u
+#define BM_GEMM_LOW16_MAX_BLOCKS 30u
 
 // The fewest blocks of C the 32 by 32 block may itself give before the block
 // halves again to 16 by 16 when k-splitting is disabled: a grid of a handful
@@ -109,19 +136,25 @@ extern "C" {
 
 // Split-K planner thresholds for this 20-core GPU (~6.7 MiB shared L2).
 // Below BM_GEMM_SPLITK_CORES (20) threadgroups, GPU cores sit idle, so
-// splitting k pays from BM_GEMM_SPLITK_MIN_K_IDLE (512) up. From 20 to
-// BM_GEMM_SPLITK_MAX_GROUPS - 1 (79, under four threadgroups per core), every
-// core is active and splitting k fills out the waves for latency hiding, which
-// pays past BM_GEMM_SPLITK_MIN_K_BUSY (2000). Slices keep at least
-// BM_GEMM_SPLITK_MIN_SLICE_K (96) and at least three bk steps each, total
-// threadgroups target BM_GEMM_SPLITK_TARGET_GROUPS (256), and float32 partial
-// scratch stays within BM_GEMM_SPLITK_SCRATCH_MAX (2 MiB) inside L2.
+// splitting k pays from BM_GEMM_SPLITK_MIN_K_IDLE (512 in float16, or 300 in
+// float32 where bk is 16 and single-simdgroup 8 by 8 tiles also underfill up
+// to 79 blocks). From 20 to BM_GEMM_SPLITK_LOW_BUSY_GROUPS (25) in float32,
+// splitting pays from 700; up to BM_GEMM_SPLITK_MAX_GROUPS - 1 (79), splitting
+// fills out the waves past BM_GEMM_SPLITK_MIN_K_BUSY (2000). Slices keep at
+// least BM_GEMM_SPLITK_MIN_SLICE_K (96, or 64 for tiny float32 grids) and at
+// least three bk steps each, total threadgroups target
+// BM_GEMM_SPLITK_TARGET_GROUPS (256), and float32 partial scratch stays within
+// BM_GEMM_SPLITK_SCRATCH_MAX (2 MiB) inside L2.
 #define BM_GEMM_SPLITK_CORES 20u
+#define BM_GEMM_SPLITK_LOW_BUSY_GROUPS 25u
 #define BM_GEMM_SPLITK_MAX_GROUPS 80u
 #define BM_GEMM_SPLITK_TARGET_GROUPS 256u
 #define BM_GEMM_SPLITK_MIN_K_IDLE 512u
+#define BM_GEMM_SPLITK_MIN_K_IDLE_F32 300u
+#define BM_GEMM_SPLITK_MIN_K_LOW_BUSY_F32 700u
 #define BM_GEMM_SPLITK_MIN_K_BUSY 2000u
 #define BM_GEMM_SPLITK_MIN_SLICE_K 96u
+#define BM_GEMM_SPLITK_MIN_SLICE_K_TINY 64u
 #define BM_GEMM_SPLITK_SCRATCH_MAX (2ull * 1024ull * 1024ull)
 #define BM_GEMM_SPLITK_MAX_AUTO 32u
 
