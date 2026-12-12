@@ -175,6 +175,32 @@ static bm_gemm_tile coarse_tile(uint64_t m, uint64_t n, uint64_t k,
                 k <= BM_GEMM_LOW16_MAX_K_MED))))) {
             return (bm_gemm_tile){16, 16, 32, 2, 2, 4, 1, 2};
         }
+        // Low-block products inside 512 by 512 (20 to 64 blocks of 32 in
+        // float16, 20 to 49 in float32) double wave occupancy by halving the
+        // 32 by 32 block along the larger side (re-reading only the smaller
+        // L2-resident operand) without displacing any split-K shape or narrow
+        // concurrent part-pass shape.
+        const uint64_t half32_max = element_bytes == 2 ? BM_GEMM_HALF32_MAX_F16
+                                                       : BM_GEMM_HALF32_MAX_F32;
+        const int no_narrow32 =
+            (m % 32 == 0 || m % 32 > 16) && (n % 32 == 0 || n % 32 > 16);
+        const uint64_t mid_split_k =
+            no_narrow32 && g32 >= 31 ? BM_GEMM_SPLITK_MIN_K_BUSY
+                                     : BM_GEMM_SPLITK_MIN_K_MID;
+        const int half32_k_ok =
+            k >= BM_GEMM_HALF32_MIN_K && k < BM_GEMM_SPLITK_MIN_K_BUSY &&
+            (g32 <= BM_GEMM_HALF32_MAX_F32 || k <= BM_GEMM_LOW16_MAX_K_MED) &&
+            (g32 >= BM_GEMM_FEW_BLOCKS || k < mid_split_k) &&
+            (element_bytes == 2 || g32 > BM_GEMM_SPLITK_LOW_BUSY_GROUPS ||
+             k < BM_GEMM_SPLITK_MIN_K_LOW_BUSY_F32);
+        if (m > 16 && n > 16 && g32 >= BM_GEMM_SPLITK_CORES &&
+            g32 <= half32_max && half32_k_ok &&
+            m * k * element_bytes <= BM_GEMM_L2_BYTES &&
+            k * n * element_bytes <= BM_GEMM_L2_BYTES) {
+            const uint32_t bk = element_bytes == 2 && k >= 128 ? 32u : 16u;
+            return m < n ? (bm_gemm_tile){32, 16, bk, 2, 2, 4, 1, 2}
+                         : (bm_gemm_tile){16, 32, bk, 2, 2, 4, 1, 2};
+        }
         // A float16 block with a long k takes twice the k step: half the
         // steps through the pipeline for the same loads, 6 percent at 512
         // cubed and 9 at 512x512x2048. With a short k the deeper step loses
@@ -280,7 +306,19 @@ static bm_gemm_tile grid_tile(bm_gemm_tile tile, uint64_t m, uint64_t n,
         (m % 64 == 0 || m % 64 >= BM_GEMM_MID_EDGE) &&
         (n % 64 == 0 || n % 64 >= BM_GEMM_MID_EDGE) &&
         (grid < 60 || operands_l2);
-    if (!one_thin && !two_thin && !half_wave_64 && grid >= BM_GEMM_FEW_BLOCKS) {
+    const uint32_t rem_m64 = (uint32_t)(m % 64);
+    const uint32_t rem_n64 = (uint32_t)(n % 64);
+    const int three_thin_f32 =
+        element_bytes == 4 && tile.bm == 64 && tile.bn == 64 && operands_l2 &&
+        k >= 128 &&
+        ((rows == 3 &&
+          ((rem_m64 >= 1 && rem_m64 <= 8) ||
+           (rem_m64 >= BM_GEMM_MID_EDGE && rem_m64 <= 42))) ||
+         (cols == 3 &&
+          ((rem_n64 >= 1 && rem_n64 <= 8) ||
+           (rem_n64 >= BM_GEMM_MID_EDGE && rem_n64 <= 42))));
+    if (!one_thin && !two_thin && !half_wave_64 && !three_thin_f32 &&
+        grid >= BM_GEMM_FEW_BLOCKS) {
         return tile;
     }
     // The finer grid reads A again per block column and B again per block row,
@@ -496,6 +534,15 @@ static uint32_t choose_splits(uint64_t m, uint64_t n, uint64_t k,
         min_k = BM_GEMM_SPLITK_MIN_K_IDLE_F32;
     } else if (element_bytes == 4 && groups <= BM_GEMM_SPLITK_LOW_BUSY_GROUPS) {
         min_k = BM_GEMM_SPLITK_MIN_K_LOW_BUSY_F32;
+    } else if (groups < BM_GEMM_FEW_BLOCKS && tile->bm >= 16 &&
+               tile->bn >= 16 &&
+               m * k * element_bytes <= BM_GEMM_L2_BYTES &&
+               k * n * element_bytes <= BM_GEMM_L2_BYTES) {
+        const int hi_mid =
+            (rows > 1 && cols > 1 && groups >= 31) ||
+            ((rows == 1 || cols == 1) && groups >= 25 && m > 16 && n > 16);
+        min_k = hi_mid ? BM_GEMM_SPLITK_MIN_K_MID_HI
+                       : BM_GEMM_SPLITK_MIN_K_MID;
     }
     if (k < min_k) {
         return 1;
@@ -505,6 +552,9 @@ static uint32_t choose_splits(uint64_t m, uint64_t n, uint64_t k,
             m * k * element_bytes > BM_GEMM_FEW_BYTES ||
             k * n * element_bytes > BM_GEMM_FEW_BYTES;
         if (prefer_parts && tile->bm >= 64 && tile->bn >= 64) {
+            return 1;
+        }
+        if (prefer_parts && rows > 1 && cols > 1 && groups >= 30 && k < 1500) {
             return 1;
         }
         if (big_operand &&
@@ -582,6 +632,19 @@ static bm_gemm_tile chosen_tile(uint64_t m, uint64_t n, uint64_t k,
         (uint64_t)blocks(m, 32) * blocks(n, 32) >= BM_GEMM_TINY_BLOCKS) {
         return (bm_gemm_tile){32, 32, 8, 2, 1, 4, 1, 1};
     }
+    if (element_bytes == 2 && tile.bm == 64 && tile.bn == 64 &&
+        k <= BM_GEMM_SHORT_K_F16 && (k <= 32 || k % 16 != 0) &&
+        (uint64_t)blocks(m, 32) * blocks(n, 32) >= BM_GEMM_TINY_BLOCKS) {
+        const uint64_t g64 = (uint64_t)blocks(m, 64) * blocks(n, 64);
+        const uint64_t flops = 2 * m * n * k;
+        if ((g64 < BM_GEMM_SHORT_K_BLOCKS &&
+             (flops <= BM_GEMM_TINY_FLOPS ||
+              (k <= 45 && flops <= BM_GEMM_SHORT_K_F16_TINY_FLOPS))) ||
+            (k <= 32 && flops <= BM_GEMM_SHORT_K_F16_32_FLOPS &&
+             m * n * element_bytes <= BM_GEMM_SHORT_K_F16_32_C_BYTES)) {
+            return (bm_gemm_tile){32, 32, 8, 2, 1, 4, 1, 1};
+        }
+    }
     // A block that already steps deeper than 16 through a long k keeps it:
     // 200x200x400 in float16 read 15.7 us on its 32-deep 32 by 32 block and
     // 19.0 on 16 by 16 blocks stepping 16.
@@ -592,23 +655,24 @@ static bm_gemm_tile chosen_tile(uint64_t m, uint64_t n, uint64_t k,
         BM_GEMM_TINY_BLOCKS) {
         return tile;
     }
-    if (element_bytes == 4 && tile.bm == 32 &&
+    if (element_bytes == 4 && (tile.bm == 32 || tile.bn == 32) &&
         2 * m * n * k > BM_GEMM_F32_FINE_FLOPS) {
         return tile;
     }
-    // A 32 by 32 block gives way to 8 by 8 but not to 16 by 16: 300x200x9 in
-    // float32 read 5.4 us on 32 by 32 and 6.0 on 16 by 16, and 160x160x48 in
-    // float16 5.2 against 5.7.
+    // A 32 by 32 (or 16 by 32 / 32 by 16) block gives way to 8 by 8 but not to
+    // 16 by 16: 300x200x9 in float32 read 5.4 us on 32 by 32 and 6.0 on 16 by
+    // 16, and 160x160x48 in float16 5.2 against 5.7.
     const bm_gemm_tile fine = tiny_tile(m, n, k, element_bytes);
-    if (tile.bm == 32 && fine.bm == 16) {
+    if ((tile.bm == 32 || tile.bn == 32) && fine.bm == 16) {
         return tile;
     }
     // A thin side opposite a side past 512 sits inside BM_GEMM_TINY_FLOPS only
     // because of its narrow side, not because k is short: a 4-simdgroup 32 by
     // 16 or 16 by 32 block keeps high wave occupancy and half the wide-side
     // loads instead of falling to 1-simdgroup 16 by 16 (or 32 by 32 by 8 once
-    // k reaches 128). Shapes small enough for 8 by 8 keep 8 by 8 so their grid
-    // stays full.
+    // k reaches 128). At k >= 256, thin 9 to 32 sides also escape 1-simdgroup
+    // 8 by 8 (19x676x904 gains 29.5 percent in float16 on 16 by 16 by 32 and
+    // 12.5 percent in float32 on 16 by 32 by 16).
     if (tile.bm == 64 && tile.bn == 64) {
         const uint32_t bk =
             element_bytes == 2 && (k >= 128 || k % 32 == 0) ? 32u : 16u;
@@ -618,6 +682,22 @@ static bm_gemm_tile chosen_tile(uint64_t m, uint64_t n, uint64_t k,
               (k >= 24 && (fine.bk == 16 || k % 16 == 0 || k % 16 > 8)))) ||
             (fine.bm == 32 && k >= 128);
         const int thin80 = fine.bm == 16 && fine.bk == 16 && k >= 32;
+        if (fine.bm == 8 && k >= 256 &&
+            ((m > 512 && n > 8 && n <= 32) || (n > 512 && m > 8 && m <= 32))) {
+            if (element_bytes == 2 &&
+                (uint64_t)blocks(m, 16) * blocks(n, 16) >= BM_GEMM_FEW_BLOCKS) {
+                return (bm_gemm_tile){16, 16, 32, 2, 2, 4, 1, 2};
+            }
+            const bm_gemm_tile cand =
+                m > 512 ? (bm_gemm_tile){32, 16, bk, 2, 2, 4, 1, 2}
+                        : (bm_gemm_tile){16, 32, bk, 2, 2, 4, 1, 2};
+            const uint64_t g_thin =
+                (uint64_t)blocks(m, cand.bm) * blocks(n, cand.bn);
+            if (element_bytes == 2 || g_thin >= BM_GEMM_FEW_BLOCKS ||
+                choose_splits(m, n, k, &cand, element_bytes, 0) > 1) {
+                return cand;
+            }
+        }
         if (m > 512 && n > 8 && ((thin32 && n <= 32) || (thin80 && n <= 80))) {
             return (bm_gemm_tile){32, 16, bk, 2, 2, 4, 1, 2};
         }
@@ -918,10 +998,14 @@ bm_status bm_gemm_plan_make(uint64_t m, uint64_t n, uint64_t k,
     // long side splits out a single edge threadgroup that reads disjoint rows
     // or columns of the large operand and only shares the small thin operand.
     const int thin_edge =
-        tile->bm > 8 && tile->bn > 8 && 2 * m * n * k > BM_GEMM_TINY_FLOPS &&
-        ((block_rows == 1 && block_cols >= 20 && narrow_n) ||
-         (block_cols == 1 && block_rows >= 20 &&
-          ((main_cols != 0 && narrow_m) || part48_n)));
+        tile->bm > 8 && tile->bn > 8 &&
+        ((2 * m * n * k > BM_GEMM_TINY_FLOPS &&
+          ((block_rows == 1 && block_cols >= 20 && narrow_n) ||
+           (block_cols == 1 && block_rows >= 20 &&
+            ((main_cols != 0 && narrow_m) || part48_n)))) ||
+         (tile->stages == 2 && k >= 256 && 2 * m * n * k > 15000000ull &&
+          ((block_rows == 2 && block_cols >= 20 && edge_m == 0 && narrow_n) ||
+           (block_cols == 2 && block_rows >= 20 && edge_n == 0 && narrow_m))));
     const double restream_bytes =
         thin_edge ? 0.0
                   : (double)element_bytes *
@@ -938,7 +1022,7 @@ bm_status bm_gemm_plan_make(uint64_t m, uint64_t n, uint64_t k,
     const double waste_ns = waste_flops / effective_flops * 1e9;
     const double part_ns =
         restream_bytes / stream_bytes * 1e9 +
-        (2 * m * n * k <= BM_GEMM_TINY_FLOPS ? dispatch_ns : 0.0);
+        (!thin_edge && 2 * m * n * k <= BM_GEMM_TINY_FLOPS ? dispatch_ns : 0.0);
     const int narrow32_parts =
         tile->bm == 32 && tile->bn == 32 && tile->stages == 2 &&
         (narrow_m || narrow_n) && 2 * m * n * k > BM_GEMM_TINY_FLOPS &&

@@ -100,6 +100,9 @@ extern "C" {
 // percent by avoiding two-stage prologue overhead and cutting k-tail padding.
 #define BM_GEMM_SHORT_K_F16 60u
 #define BM_GEMM_SHORT_K_BLOCKS 196u
+#define BM_GEMM_SHORT_K_F16_TINY_FLOPS 60000000ull
+#define BM_GEMM_SHORT_K_F16_32_FLOPS 90000000ull
+#define BM_GEMM_SHORT_K_F16_32_C_BYTES (4ull * 1024ull * 1024ull)
 #define BM_GEMM_SHORT_K_F32 60u
 #define BM_GEMM_SHORT_K_F32_FLOPS 80000000ull
 
@@ -124,6 +127,17 @@ extern "C" {
 #define BM_GEMM_LOW16_MAX_K_MED 1024u
 #define BM_GEMM_LOW16_MIN_MED_BLOCKS 20u
 #define BM_GEMM_LOW16_MAX_BLOCKS 30u
+
+// Block and depth bounds for low-block products inside 512 by 512 (20 to 64
+// blocks of 32 in float16, 20 to 49 in float32 — 50 blocks doubles to 100
+// threadgroups and spills a wave in float32, losing 7 to 12 percent on
+// 320x160 and 160x320) to halve the 32 by 32 block along the larger side (16
+// by 32 when m >= n, 32 by 16 when m < n, 2 by 2 simdgroups), doubling wave
+// occupancy while re-reading only the smaller L2-resident operand and leaving
+// all split-K shapes untouched.
+#define BM_GEMM_HALF32_MAX_F16 64u
+#define BM_GEMM_HALF32_MAX_F32 49u
+#define BM_GEMM_HALF32_MIN_K 64u
 
 // The fewest blocks of C the 32 by 32 block may itself give before the block
 // halves again to 16 by 16 when k-splitting is disabled: a grid of a handful
@@ -152,6 +166,8 @@ extern "C" {
 #define BM_GEMM_SPLITK_MIN_K_IDLE 512u
 #define BM_GEMM_SPLITK_MIN_K_IDLE_F32 300u
 #define BM_GEMM_SPLITK_MIN_K_LOW_BUSY_F32 700u
+#define BM_GEMM_SPLITK_MIN_K_MID 1000u
+#define BM_GEMM_SPLITK_MIN_K_MID_HI 1500u
 #define BM_GEMM_SPLITK_MIN_K_BUSY 2000u
 #define BM_GEMM_SPLITK_MIN_SLICE_K 96u
 #define BM_GEMM_SPLITK_MIN_SLICE_K_TINY 64u

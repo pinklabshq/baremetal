@@ -410,8 +410,12 @@ static void test_choose(void)
     // instead.
     CHECK(bm_gemm_choose(560, 560, 17, 2).bk == 8);
     // A float16 k that leaves the finer block's last step of 32 part used keeps
-    // the coarse block until k is long.
-    CHECK(bm_gemm_choose(832, 832, 40, 2).bm == 64);
+    // the coarse block until k is long (except light <= 60 MFLOP short-k
+    // products with k <= 45, which take single-stage 32 by 32 by 8).
+    CHECK(bm_gemm_choose(832, 832, 40, 2).bm == 32);
+    CHECK(bm_gemm_choose(832, 832, 40, 2).bk == 8);
+    CHECK(bm_gemm_choose(832, 832, 40, 2).stages == 1);
+    CHECK(bm_gemm_choose(832, 832, 46, 2).bm == 64);
     CHECK(bm_gemm_choose(672, 640, 100, 2).bm == 64);
     CHECK(bm_gemm_choose(640, 640, 64, 2).bm == 32);
     CHECK(bm_gemm_choose(640, 640, 300, 2).bm == 32);
@@ -534,9 +538,12 @@ static void test_tiny(void)
     CHECK(tile.bm == 32 && tile.bn == 32);
     tile = bm_gemm_choose(160, 160, 48, 2);
     CHECK(tile.bm == 32 && tile.bn == 32);
-    // A float16 block that steps 32 deep through a long k keeps it.
+    // A float16 block that steps 32 deep through a long k keeps it, and low
+    // block grids inside 512 cubed halve along the larger side to double waves.
     tile = bm_gemm_choose(200, 200, 400, 2);
-    CHECK(tile.bm == 32 && tile.bk == 32);
+    CHECK(tile.bm == 16 && tile.bn == 32 && tile.bk == 32);
+    tile = bm_gemm_choose(320, 320, 400, 2);
+    CHECK(tile.bm == 32 && tile.bn == 32 && tile.bk == 32);
     // 289 blocks of 32 against 81 of 64, two simdgroups a threadgroup stepping
     // 8 deep in one buffer.
     tile = bm_gemm_choose(513, 513, 17, 4);
@@ -550,15 +557,19 @@ static void test_tiny(void)
     // 268 million flops.
     CHECK(bm_gemm_choose(512, 512, 512, 4).bm == 32);
     CHECK(bm_gemm_choose(720, 720, 720, 4).bm == 64);
-    // A product whose block already fills the grid keeps it: 640 by 640 gives
-    // 100 blocks of 64 in float16 with a k of 20.
+    // Light short-k float16 products with C <= 4 MiB take single-stage 32 by 32
+    // by 8, while larger C matrices keep 64 by 64 by 8.
     tile = bm_gemm_choose(640, 640, 20, 2);
-    CHECK(tile.bm == 64 && tile.bn == 64 && tile.bk == 8);
-    // Float32 above 8 million flops keeps the 32 by 32 block it already has:
-    // 256 cubed, where the finer block's extra traffic read 3 percent slower.
+    CHECK(tile.bm == 32 && tile.bn == 32 && tile.bk == 8 && tile.stages == 1);
+    tile = bm_gemm_choose(1472, 1472, 20, 2);
+    CHECK(tile.bm == 64 && tile.bn == 64 && tile.bk == 8 && tile.stages == 2);
+    // Float32 above 8 million flops keeps the 32 by 32 block at 64 blocks
+    // (256 cubed, past BM_GEMM_HALF32_MAX_F32), while float16 halves to 16 by
+    // 32 by 32 to double wave occupancy.
     tile = bm_gemm_choose(256, 256, 256, 4);
-    CHECK(tile.bm == 32 && tile.bk == 16);
-    CHECK(bm_gemm_choose(256, 256, 256, 2).bm == 32);
+    CHECK(tile.bm == 32 && tile.bn == 32 && tile.bk == 16);
+    tile = bm_gemm_choose(256, 256, 256, 2);
+    CHECK(tile.bm == 16 && tile.bn == 32 && tile.bk == 32);
     for (uint32_t bytes = 2; bytes <= 4; bytes += 2) {
         const uint64_t tiny[][3] = {
             {95, 95, 31}, {33, 65, 17}, {300, 200, 9}, {513, 513, 17},
@@ -860,7 +871,9 @@ static void test_short_k_and_rect(void)
     CHECK(t.bm == 64 && t.bn == 64 && t.bk == 8 && t.pad == 4);
     t = bm_gemm_choose(896, 896, 40, 2);
     CHECK(t.bm == 64 && t.bn == 64 && t.bk == 8);
-    CHECK(bm_gemm_choose(832, 832, 40, 2).bk == 16);
+    CHECK(bm_gemm_choose(832, 832, 40, 2).bm == 32);
+    CHECK(bm_gemm_choose(832, 832, 46, 2).bm == 64);
+    CHECK(bm_gemm_choose(832, 832, 46, 2).bk == 16);
     CHECK(bm_gemm_choose(896, 896, 48, 2).bk == 16);
     CHECK(bm_gemm_choose(2048, 2048, 48, 2).bk == 16);
     CHECK(bm_gemm_choose(2048, 2048, 49, 2).bk == 8);
@@ -1090,6 +1103,136 @@ static void test_short_k_and_rect(void)
     CHECK(bm_gemm_choose(900, 900, 48, 4).bm == 64);
     CHECK(bm_gemm_choose(1855, 3750, 2, 4).bm == 64);
     CHECK(bm_gemm_choose(2420, 154, 56, 2).bm == 64);
+
+    // Low-block <= 512x512 products halve 32 by 32 along the larger side
+    // (20..64 blocks in float16, 20..49 in float32, k >= 64, capping > 49-block
+    // float16 at k <= 1024) without touching split-K or <= 128 cubed shapes.
+    t = bm_gemm_choose(160, 287, 200, 2);
+    CHECK(t.bm == 32 && t.bn == 16 && t.bk == 32 && t.sg_m == 2 && t.sg_n == 2);
+    t = bm_gemm_choose(91, 287, 200, 4);
+    CHECK(t.bm == 32 && t.bn == 16 && t.bk == 16 && t.sg_m == 2 && t.sg_n == 2);
+    t = bm_gemm_choose(304, 114, 181, 2);
+    CHECK(t.bm == 16 && t.bn == 32 && t.bk == 32);
+    t = bm_gemm_choose(173, 125, 206, 4);
+    CHECK(t.bm == 16 && t.bn == 32 && t.bk == 16);
+    CHECK(bm_gemm_choose(168, 200, 115, 2).bk == 16);
+    CHECK(bm_gemm_choose(320, 192, 512, 2).bm == 16);
+    CHECK(bm_gemm_choose(320, 192, 512, 4).bm == 32);
+    CHECK(bm_gemm_choose(224, 224, 1800, 4).bm == 16);
+    CHECK(bm_gemm_choose(320, 160, 1800, 4).bm == 32);
+    CHECK(bm_gemm_choose(160, 320, 1800, 4).bn == 32);
+    CHECK(bm_gemm_choose(256, 224, 1024, 2).bm == 16);
+    CHECK(bm_gemm_choose(256, 224, 1025, 2).bm == 32);
+    CHECK(bm_gemm_choose(273, 194, 1812, 2).bm == 32);
+    CHECK(bm_gemm_choose(128, 128, 128, 2).bm == 8);
+
+    // Tiny-FLOP thin long-k (k >= 256, thin side in 9..32 opposite > 512)
+    // escapes 1-simdgroup 8 by 8 onto 16 by 16 by 32 or 16 by 32 / 32 by 16,
+    // keeping under-filled unsplit float32 grids (< 40 blocks, splits == 1) on
+    // 8 by 8.
+    t = bm_gemm_choose(19, 676, 904, 2);
+    CHECK(t.bm == 16 && t.bn == 16 && t.bk == 32 && t.sg_m == 2 && t.sg_n == 2);
+    t = bm_gemm_choose(19, 676, 904, 4);
+    CHECK(t.bm == 16 && t.bn == 32 && t.bk == 16 && t.sg_m == 2 && t.sg_n == 2);
+    t = bm_gemm_choose(542, 9, 1163, 4);
+    CHECK(t.bm == 32 && t.bn == 16 && t.bk == 16);
+    CHECK(bm_gemm_plan_make(542, 9, 1163, &t, 4, &plan) == BM_OK);
+    CHECK(plan.splits > 1);
+    CHECK(bm_gemm_choose(10, 677, 472, 2).bm == 16);
+    CHECK(bm_gemm_choose(10, 677, 472, 4).bm == 8);
+    CHECK(bm_gemm_choose(800, 11, 580, 4).bm == 8);
+    CHECK(bm_gemm_choose(991, 11, 580, 4).bm == 8);
+    CHECK(bm_gemm_choose(16, 991, 580, 4).bm == 8);
+    t = bm_gemm_choose(991, 11, 1050, 4);
+    CHECK(t.bm == 32 && t.bn == 16);
+    CHECK(bm_gemm_plan_make(991, 11, 1050, &t, 4, &plan) == BM_OK);
+    CHECK(plan.splits > 1);
+
+    // Mid-grid (20..39 blocks) L2-resident products split K from k = 1000,
+    // raising the threshold to k = 1500 where unsplit 16 by 32 / 32 by 16 or
+    // concurrent narrow-edge part passes beat split-K overhead.
+    for (uint32_t bytes = 2; bytes <= 4; bytes += 2) {
+        t = bm_gemm_choose(421, 42, 1276, bytes);
+        CHECK(t.bm == 32 && t.bn == 24);
+        CHECK(bm_gemm_plan_make(421, 42, 1276, &t, bytes, &plan) == BM_OK);
+        CHECK(plan.splits > 1 && plan.pass_count == 1);
+        check_cover(&plan);
+
+        t = bm_gemm_choose(353, 72, 1076, bytes);
+        CHECK(bm_gemm_plan_make(353, 72, 1076, &t, bytes, &plan) == BM_OK);
+        CHECK(plan.splits == 1 && plan.pass_count == 3 && plan.concurrent == 1);
+        check_cover(&plan);
+
+        t = bm_gemm_choose(192, 192, 1024, bytes);
+        CHECK(t.bm == 16 && t.bn == 32);
+        CHECK(bm_gemm_plan_make(192, 192, 1024, &t, bytes, &plan) == BM_OK);
+        CHECK(plan.splits == 1);
+
+        t = bm_gemm_choose(192, 192, 1600, bytes);
+        CHECK(t.bm == 16 && t.bn == 32);
+        CHECK(bm_gemm_plan_make(192, 192, 1600, &t, bytes, &plan) == BM_OK);
+        CHECK(plan.splits == 1);
+
+        t = bm_gemm_choose(256, 128, 1000, bytes);
+        CHECK(t.bm == 16 && t.bn == 32);
+        CHECK(bm_gemm_plan_make(256, 128, 1000, &t, bytes, &plan) == BM_OK);
+        CHECK(plan.splits == 1);
+
+        t = bm_gemm_choose(30, 1116, 1201, bytes);
+        CHECK(t.bm == 16 && t.bn == 32);
+        CHECK(bm_gemm_plan_make(30, 1116, 1201, &t, bytes, &plan) == BM_OK);
+        CHECK(plan.splits == 1);
+
+        t = bm_gemm_choose(30, 900, 1600, bytes);
+        CHECK(t.bm == 32 && t.bn == 32);
+        CHECK(bm_gemm_plan_make(30, 900, 1600, &t, bytes, &plan) == BM_OK);
+        CHECK(plan.splits > 1 && plan.pass_count == 1);
+    }
+    t = bm_gemm_choose(30, 1116, 1600, 2);
+    CHECK(t.bm == 32 && t.bn == 32);
+    CHECK(bm_gemm_plan_make(30, 1116, 1600, &t, 2, &plan) == BM_OK);
+    CHECK(plan.splits > 1 && plan.pass_count == 1);
+    t = bm_gemm_choose(353, 72, 1500, 2);
+    CHECK(bm_gemm_plan_make(353, 72, 1500, &t, 2, &plan) == BM_OK);
+    CHECK(plan.splits > 1 && plan.pass_count == 1);
+
+    // Light short-k float16 products take single-stage 32 by 32 by 8 while
+    // guarding k > 45 past 40 MFLOP and C > 4 MiB at k <= 32.
+    t = bm_gemm_choose(104, 4083, 39, 2);
+    CHECK(t.bm == 32 && t.bn == 32 && t.bk == 8 && t.stages == 1);
+    t = bm_gemm_choose(3609, 428, 27, 2);
+    CHECK(t.bm == 32 && t.bn == 32 && t.bk == 8 && t.stages == 1);
+    t = bm_gemm_choose(1024, 1024, 32, 2);
+    CHECK(t.bm == 32 && t.bn == 32 && t.bk == 8 && t.stages == 1);
+    CHECK(bm_gemm_choose(196, 2454, 60, 2).bm == 64);
+    CHECK(bm_gemm_choose(1440, 1440, 32, 2).bm == 64);
+    CHECK(bm_gemm_choose(2048, 2048, 16, 2).bm == 64);
+
+    // Two-block-thin grids with exact thin side split out a single narrow edge
+    // pass concurrently, and 3-block-thin L2-resident float32 grids with
+    // edge in 1..8 or 25..42 halve to 32 by 32 (keeping 9..24 on 64 by 64's
+    // concurrent edge pass).
+    for (uint32_t bytes = 2; bytes <= 4; bytes += 2) {
+        t = bm_gemm_choose(32, 869, 565, bytes);
+        CHECK(t.bm == 16 && t.bn == 32);
+        CHECK(bm_gemm_plan_make(32, 869, 565, &t, bytes, &plan) == BM_OK);
+        CHECK(plan.pass_count == 2 && plan.concurrent == 1);
+        check_cover(&plan);
+
+        t = bm_gemm_choose(64, 934, 473, bytes);
+        CHECK(t.bm == 32 && t.bn == 32);
+        CHECK(bm_gemm_plan_make(64, 934, 473, &t, bytes, &plan) == BM_OK);
+        CHECK(plan.pass_count == 2 && plan.concurrent == 1);
+        check_cover(&plan);
+    }
+    CHECK(bm_gemm_choose(136, 2048, 700, 4).bm == 32);
+    CHECK(bm_gemm_choose(140, 2048, 700, 4).bm == 64);
+    CHECK(bm_gemm_choose(152, 2048, 700, 4).bm == 64);
+    CHECK(bm_gemm_choose(2048, 144, 700, 4).bn == 64);
+    CHECK(bm_gemm_choose(156, 2791, 534, 4).bm == 32);
+    CHECK(bm_gemm_choose(156, 2791, 534, 2).bm == 64);
+    CHECK(bm_gemm_choose(170, 2048, 512, 4).bm == 32);
+    CHECK(bm_gemm_choose(171, 2048, 512, 4).bm == 64);
 }
 
 static int run_unit(void)
@@ -1246,6 +1389,21 @@ static const uint64_t hw_tuned_shapes[][3] = {
 
 #define HW_TUNED_COUNT (sizeof hw_tuned_shapes / sizeof hw_tuned_shapes[0])
 
+// Staged float32 output stores (aligned and unaligned), widened 32-wide ragged
+// fast-k, low-block 16 by 32 / 32 by 16 tiles, tiny thin-side long-k escape,
+// mid-grid split-K, 2-block thin-edge splits, 3-block-thin float32 halving,
+// light short-k float16, and single-stage fast-k exercised on hardware.
+static const uint64_t hw_staged_and_ragged_shapes[][3] = {
+    {256, 256, 16},  {257, 257, 17},  {512, 512, 16},  {257, 513, 34},
+    {458, 138, 200}, {91, 287, 200},  {173, 125, 206}, {421, 42, 1276},
+    {353, 72, 1076}, {19, 676, 904},  {32, 869, 565},  {156, 540, 200},
+    {640, 640, 20},  {832, 832, 40},  {195, 1314, 47}, {700, 500, 40},
+};
+
+#define HW_STAGED_AND_RAGGED_COUNT                                             \
+    (sizeof hw_staged_and_ragged_shapes /                                      \
+     sizeof hw_staged_and_ragged_shapes[0])
+
 // Auto split-K shapes exercised on hardware without --splits override
 // (splits = 32, 16, and 4, including 16x16x32 in float16 and pad = 8).
 static const uint64_t hw_auto_splitk_shapes[][3] = {
@@ -1275,6 +1433,7 @@ static int run_hardware(void)
     // dispatches.
     run_shapes("", hw_shapes, HW_SHAPE_COUNT);
     run_shapes("", hw_tuned_shapes, HW_TUNED_COUNT);
+    run_shapes("", hw_staged_and_ragged_shapes, HW_STAGED_AND_RAGGED_COUNT);
     run_shapes("", hw_auto_splitk_shapes, HW_AUTO_SPLITK_COUNT);
     run_shapes("--split parts --encode concurrent", hw_edge_shapes,
                HW_EDGE_COUNT);
