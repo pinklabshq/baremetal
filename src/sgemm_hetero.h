@@ -28,6 +28,13 @@ typedef bm_status (*bm_hetero_cpu_gemm)(void *ctx, uint32_t rows, uint32_t n,
                                         uint32_t k, const float *a,
                                         const float *b, float *c);
 
+// Built-in CPU half backed by bm_sme_sgemm. ctx may be null to use
+// bm_sme_sgemm's default thread policy, or point to a uint32_t thread count
+// passed directly to bm_sme_sgemm. Returns BM_ERR_UNSUPPORTED on a CPU without
+// FEAT_SME2.
+bm_status bm_hetero_cpu_sme(void *ctx, uint32_t rows, uint32_t n, uint32_t k,
+                            const float *a, const float *b, float *c);
+
 // Passed as gpu_rows to size a call's split from the rates the calls before it
 // measured.
 #define BM_HETERO_BALANCE UINT32_MAX

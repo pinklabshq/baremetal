@@ -10,6 +10,8 @@
 #include "gemm_plan.h"
 #include "sgemm_hetero.h"
 
+#include <baremetal/sme.h>
+
 static int failures;
 
 #define CHECK(cond)                                                            \
@@ -162,7 +164,9 @@ static void call_and_compare(buffers *buf, bm_hetero *hetero, uint32_t gpu_rows,
 // One shape at the whole product on the GPU, the whole product on the CPU, and
 // splits with rows on both sides, then a run of balanced calls whose split the
 // engine moves as it measures.
-static void test_shape(uint32_t m, uint32_t n, uint32_t k)
+static void test_shape_with(uint32_t m, uint32_t n, uint32_t k,
+                            const bm_gemm_tile *tile, bm_hetero_cpu_gemm cpu,
+                            void *ctx, const char *label)
 {
     buffers buf;
     if (!set_up(&buf, m, n, k)) {
@@ -172,35 +176,98 @@ static void test_shape(uint32_t m, uint32_t n, uint32_t k)
     }
     bm_hetero *hetero = NULL;
     char message[256] = "";
-    bm_status status = bm_hetero_create(device, queue, m, n, k, NULL,
-                                        reference_gemm, NULL, &hetero, message,
-                                        sizeof message);
+    bm_status status = bm_hetero_create(device, queue, m, n, k, tile, cpu, ctx,
+                                        &hetero, message, sizeof message);
     if (status != BM_OK) {
         CHECK(!"cannot build the engine");
-        fprintf(stderr, "%ux%ux%u: %s\n", m, n, k, message);
+        fprintf(stderr, "%s %ux%ux%u: %s\n", label, m, n, k, message);
         tear_down(&buf);
         return;
     }
-    uint32_t whole = (m / bm_hetero_tile(hetero).bm) * bm_hetero_tile(hetero).bm;
-    call_and_compare(&buf, hetero, m, "gpu only");
-    call_and_compare(&buf, hetero, 0, "cpu only");
-    if (whole > 0 && whole < m) {
-        call_and_compare(&buf, hetero, whole, "gpu above the edge rows");
+    bm_gemm_tile active = bm_hetero_tile(hetero);
+    if (tile != NULL) {
+        CHECK(memcmp(&active, tile, sizeof active) == 0);
     }
-    if (whole >= 2 * bm_hetero_tile(hetero).bm) {
-        call_and_compare(&buf, hetero, bm_hetero_tile(hetero).bm,
-                         "one block row on the GPU");
+    uint32_t whole = (m / active.bm) * active.bm;
+    call_and_compare(&buf, hetero, m, label);
+    call_and_compare(&buf, hetero, 0, label);
+    if (whole > 0 && whole < m) {
+        call_and_compare(&buf, hetero, whole, label);
+    }
+    if (whole >= 2 * active.bm) {
+        call_and_compare(&buf, hetero, active.bm, label);
+    }
+    // Non-multiple gpu_rows to exercise ragged GPU/CPU boundaries and on-demand
+    // pipeline caching.
+    if (m > 19) {
+        call_and_compare(&buf, hetero, 17, label);
+        call_and_compare(&buf, hetero, m - 1, label);
     }
     for (int i = 0; i < 6; i++) {
         uint32_t split = bm_hetero_split(hetero);
         CHECK(split <= m);
-        CHECK(split % bm_hetero_tile(hetero).bm == 0 || split == m);
-        call_and_compare(&buf, hetero, BM_HETERO_BALANCE, "balanced");
+        CHECK(split % active.bm == 0 || split == m);
+        call_and_compare(&buf, hetero, BM_HETERO_BALANCE, label);
     }
     CHECK(bm_hetero_gpu_rate(hetero) > 0.0);
     CHECK(bm_hetero_cpu_rate(hetero) > 0.0);
     bm_hetero_free(hetero);
     tear_down(&buf);
+}
+
+static void test_shape(uint32_t m, uint32_t n, uint32_t k)
+{
+    test_shape_with(m, n, k, NULL, reference_gemm, NULL, "reference");
+}
+
+// Exercises bm_hetero_cpu_sme across aligned, ragged, multi-pass concurrent,
+// split-K, and explicit-tile engines, checking every element bit for bit.
+static void test_sme_and_paths(void)
+{
+    if (!bm_sme_present()) {
+        return;
+    }
+    test_shape_with(64, 64, 64, NULL, bm_hetero_cpu_sme, NULL, "sme aligned");
+    test_shape_with(256, 256, 256, NULL, bm_hetero_cpu_sme, NULL,
+                    "sme aligned");
+    test_shape_with(257, 257, 257, NULL, bm_hetero_cpu_sme, NULL, "sme ragged");
+    test_shape_with(260, 251, 257, NULL, bm_hetero_cpu_sme, NULL, "sme ragged");
+    test_shape_with(515, 513, 129, NULL, bm_hetero_cpu_sme, NULL, "sme ragged");
+
+    // Multi-pass concurrent GPU plan: 648x648x256 with a 64x64 tile splits the
+    // 8-element edges into concurrent part passes.
+    bm_gemm_tile coarse = {64, 64, 16, 2, 2, 4, 2, 2};
+    bm_gemm_plan check_plan;
+    CHECK(bm_gemm_plan_make(648, 648, 256, &coarse, 4, &check_plan) == BM_OK);
+    CHECK(check_plan.pass_count > 1 && check_plan.concurrent);
+    test_shape_with(648, 648, 256, &coarse, bm_hetero_cpu_sme, NULL,
+                    "sme multi-pass");
+
+    // Split-K GPU plan: 128x128x512 on a 32x32 tile gives 16 blocks (< 20) and
+    // k >= 300, activating BM_GEMM_SPLIT_K + reduction.
+    bm_gemm_tile medium = {32, 32, 16, 2, 2, 4, 1, 2};
+    CHECK(bm_gemm_plan_make(128, 128, 512, &medium, 4, &check_plan) == BM_OK);
+    CHECK(check_plan.splits > 1);
+    test_shape_with(128, 128, 512, &medium, bm_hetero_cpu_sme, NULL,
+                    "sme split-k");
+
+    // Explicit thread cap passed via ctx, plus out-of-range thread refusal.
+    uint32_t one_thread = 1;
+    test_shape_with(257, 257, 129, NULL, bm_hetero_cpu_sme, &one_thread,
+                    "sme 1-thread");
+    uint32_t too_many = BM_SME_MAX_THREADS + 1;
+    buffers buf;
+    if (set_up(&buf, 128, 128, 64)) {
+        bm_hetero *hetero = NULL;
+        char message[256] = "";
+        CHECK(bm_hetero_create(device, queue, 128, 128, 64, NULL,
+                               bm_hetero_cpu_sme, &too_many, &hetero, message,
+                               sizeof message) == BM_OK);
+        CHECK(bm_sgemm_hetero(hetero, buf.a, buf.b, buf.c, 0, NULL) ==
+              BM_ERR_RANGE);
+        bm_hetero_free(hetero);
+        tear_down(&buf);
+    }
 }
 
 // The arguments a call must refuse.
@@ -290,6 +357,7 @@ int main(void)
         test_shape(256, 256, 256);
         test_shape(260, 251, 257);
         test_shape(1024, 129, 96);
+        test_sme_and_paths();
     }
     if (failures != 0) {
         fprintf(stderr, "%d check(s) failed\n", failures);

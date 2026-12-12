@@ -4,12 +4,14 @@
 
 #include <math.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "gemm_plan.h"
 #include "gpu_gemm.h"
 #include "sgemm_hetero.h"
 
+#include <baremetal/sme.h>
 #include <baremetal/timing.h>
 
 // How much of a fresh measurement a rate keeps against the one before it. The
@@ -18,14 +20,40 @@
 // calls.
 #define BM_HETERO_RATE_WEIGHT 0.5
 
+// Jump factor at which a faster rate or shorter dispatch latency replaces a
+// stale smoothed estimate directly, so recovery from a cold GPU P-state takes
+// one call rather than five.
+#define BM_HETERO_SNAP_RATIO 1.35
+
+// Upper bound on per-call dispatch launch or wake latency samples folded into
+// the split-balance overhead estimate, filtering OS preemption spikes.
+#define BM_HETERO_OVERHEAD_CAP_NS 2000000ull
+
 // How long a call waits for the GPU half to finish before it reports a
 // failure: a matrix product of this size finishes in milliseconds.
 #define BM_HETERO_JOIN_TIMEOUT_MS 60000
 
+// Pipelines cached per engine, keyed by tile and kernel variant.
+#define BM_HETERO_PIPELINE_CACHE 32
+
+typedef struct hetero_pipeline_entry {
+    bm_gemm_tile tile;
+    unsigned variant;
+    id<MTLComputePipelineState> pipeline;
+} hetero_pipeline_entry;
+
 struct bm_hetero {
+    id<MTLDevice> device;
     id<MTLCommandQueue> queue;
     id<MTLSharedEvent> event;
-    id<MTLComputePipelineState> pipeline;
+    hetero_pipeline_entry pipelines[BM_HETERO_PIPELINE_CACHE];
+    size_t pipeline_count;
+    id<MTLComputePipelineState> small_pipeline;
+    int small_built;
+    id<MTLComputePipelineState> reduce_pipeline;
+    int reduce_built;
+    id<MTLBuffer> scratch;
+    size_t scratch_bytes;
     bm_gemm_tile tile;
     uint32_t m;
     uint32_t n;
@@ -40,6 +68,13 @@ struct bm_hetero {
     // Flops per nanosecond each half measured with the other one running.
     double gpu_rate;
     double cpu_rate;
+    // Smoothed GPU commit-to-start and completion-to-wake overhead, in ns, so
+    // the balance equates host completion times rather than bare kernel times.
+    double gpu_launch_ns;
+    double gpu_wake_ns;
+    // Balanced GPU calls measured so far, gating zero-GPU fallback until the
+    // GPU has warmed past its cold P-state launch latency.
+    uint32_t gpu_calls;
     // Rows the next balanced call gives the GPU.
     uint32_t split;
 };
@@ -59,12 +94,23 @@ static void set_message(char *message, size_t message_size, const char *text)
     }
 }
 
+bm_status bm_hetero_cpu_sme(void *ctx, uint32_t rows, uint32_t n, uint32_t k,
+                            const float *a, const float *b, float *c)
+{
+    if (!bm_sme_present()) {
+        return BM_ERR_UNSUPPORTED;
+    }
+    uint32_t threads = ctx != NULL ? *(const uint32_t *)ctx : 0u;
+    return bm_sme_sgemm(rows, n, k, a, b, c, threads);
+}
+
 // The band of block rows the engine walks before it moves to the next band of
 // rows. A wider band lets the threadgroups in flight share more of A and B
 // through the caches, which cuts the DRAM traffic the GPU half asks for and
 // leaves bandwidth for the half the CPU is computing at the same time: at
-// 4096^3 a band of one block row left a four-thread stream 117 GB/s of the
-// 223 GB/s it reached alone, and a band of four left it 155.
+// 4096^3 a band of four holds ~10.06 TFLOPS and 140 GB/s of triad headroom
+// against 9.51 TFLOPS / 89 GB/s at a band of one, and beats bands of 8 and 16
+// at 8192^3 by 2.5 to 18.4 percent.
 #define BM_HETERO_BAND 4u
 
 // The tile the engine runs when its caller names none.
@@ -92,9 +138,9 @@ static uint32_t seed_split(const bm_hetero *hetero)
     if (whole == 0) {
         return hetero->m;
     }
-    uint32_t rows = (uint32_t)((double)hetero->m * (2.0 / 3.0) / hetero->tile.bm +
-                               0.5) *
-                    hetero->tile.bm;
+    uint32_t rows =
+        (uint32_t)((double)hetero->m * (2.0 / 3.0) / hetero->tile.bm + 0.5) *
+        hetero->tile.bm;
     if (rows < hetero->tile.bm) {
         rows = hetero->tile.bm;
     }
@@ -107,13 +153,29 @@ static void update_rate(double *rate, uint64_t flops, uint64_t ns)
         return;
     }
     double measured = (double)flops / (double)ns;
-    *rate = *rate > 0.0
-                ? (1.0 - BM_HETERO_RATE_WEIGHT) * *rate +
-                      BM_HETERO_RATE_WEIGHT * measured
-                : measured;
+    if (*rate <= 0.0 || measured > BM_HETERO_SNAP_RATIO * *rate) {
+        *rate = measured;
+    } else {
+        *rate = (1.0 - BM_HETERO_RATE_WEIGHT) * *rate +
+                BM_HETERO_RATE_WEIGHT * measured;
+    }
 }
 
-// Moves the split to where the measured rates finish together.
+static void update_latency(double *latency, uint64_t ns)
+{
+    if (ns == 0 || ns >= BM_HETERO_OVERHEAD_CAP_NS) {
+        return;
+    }
+    double measured = (double)ns;
+    if (*latency <= 0.0 || measured * BM_HETERO_SNAP_RATIO < *latency) {
+        *latency = measured;
+    } else {
+        *latency = (1.0 - BM_HETERO_RATE_WEIGHT) * *latency +
+                   BM_HETERO_RATE_WEIGHT * measured;
+    }
+}
+
+// Moves the split to where the two halves finish on the host together.
 static void rebalance(bm_hetero *hetero)
 {
     if (hetero->gpu_rate <= 0.0 || hetero->cpu_rate <= 0.0) {
@@ -124,10 +186,105 @@ static void rebalance(bm_hetero *hetero)
         return;
     }
     double share = hetero->gpu_rate / (hetero->gpu_rate + hetero->cpu_rate);
-    double blocks = floor((double)hetero->m * share / (double)hetero->tile.bm +
-                          0.5);
+    double target_rows = (double)hetero->m * share;
+    double overhead = hetero->gpu_launch_ns + hetero->gpu_wake_ns;
+    if (overhead > 0.0) {
+        double flops_per_row = 2.0 * (double)hetero->n * (double)hetero->k;
+        double eff_rate =
+            (hetero->gpu_rate * hetero->cpu_rate) /
+            (hetero->gpu_rate + hetero->cpu_rate);
+        double shift = overhead * eff_rate / flops_per_row;
+        target_rows = target_rows > shift ? target_rows - shift : 0.0;
+    }
+    double blocks = floor(target_rows / (double)hetero->tile.bm + 0.5);
     uint32_t rows = (uint32_t)blocks * hetero->tile.bm;
+    if (rows < hetero->tile.bm && hetero->gpu_calls < 2) {
+        rows = hetero->tile.bm;
+    }
     hetero->split = rows < whole ? rows : whole;
+}
+
+static id<MTLComputePipelineState>
+pipeline_for(bm_hetero *hetero, const bm_gemm_tile *tile, unsigned variant,
+             char *message, size_t message_size)
+{
+    for (size_t i = 0; i < hetero->pipeline_count; i++) {
+        if (hetero->pipelines[i].variant == variant &&
+            memcmp(&hetero->pipelines[i].tile, tile, sizeof *tile) == 0) {
+            return hetero->pipelines[i].pipeline;
+        }
+    }
+    id<MTLComputePipelineState> pipeline =
+        bm_gemm_pipeline(hetero->device, tile, 4, variant, message,
+                         message_size);
+    if (pipeline != nil && hetero->pipeline_count < BM_HETERO_PIPELINE_CACHE) {
+        hetero->pipelines[hetero->pipeline_count].tile = *tile;
+        hetero->pipelines[hetero->pipeline_count].variant = variant;
+        hetero->pipelines[hetero->pipeline_count].pipeline = pipeline;
+        hetero->pipeline_count++;
+    }
+    return pipeline;
+}
+
+static bm_status
+prepare_gpu_plan(bm_hetero *hetero, uint32_t gpu_rows, bm_gemm_plan *plan,
+                 id<MTLComputePipelineState> __strong pipelines[BM_GEMM_PASS_MAX],
+                 char *message, size_t message_size)
+{
+    bm_status status =
+        bm_gemm_plan_make(gpu_rows, hetero->n, hetero->k, &hetero->tile, 4,
+                          plan);
+    if (status != BM_OK) {
+        set_message(message, message_size,
+                    "the matrix product is not one the tile kernel can index");
+        return status;
+    }
+    for (uint32_t p = 0; p < plan->pass_count; p++) {
+        if (plan->small) {
+            if (!hetero->small_built) {
+                hetero->small_pipeline = bm_gemm_small_pipeline(
+                    hetero->device, message, message_size);
+                if (hetero->small_pipeline != nil) {
+                    hetero->small_built = 1;
+                }
+            }
+            pipelines[p] = hetero->small_pipeline;
+        } else {
+            const bm_gemm_pass *pass = &plan->passes[p];
+            unsigned variant = bm_gemm_pass_variant(plan, pass);
+            pipelines[p] = pipeline_for(hetero, &pass->tile, variant, message,
+                                        message_size);
+        }
+        if (pipelines[p] == nil) {
+            return BM_ERR_METAL;
+        }
+    }
+    size_t scratch_bytes = bm_gemm_scratch_bytes(plan);
+    if (scratch_bytes > 0) {
+        if (!hetero->reduce_built) {
+            hetero->reduce_pipeline = bm_gemm_reduce_pipeline(
+                hetero->device, 4, message, message_size);
+            if (hetero->reduce_pipeline != nil) {
+                hetero->reduce_built = 1;
+            }
+        }
+        if (hetero->reduce_pipeline == nil) {
+            return BM_ERR_METAL;
+        }
+        if (scratch_bytes > hetero->scratch_bytes) {
+            id<MTLBuffer> scratch = [hetero->device
+                newBufferWithLength:scratch_bytes
+                            options:MTLResourceStorageModePrivate];
+            if (scratch == nil) {
+                set_message(message, message_size,
+                            "cannot allocate split-K scratch");
+                return BM_ERR_MEMORY;
+            }
+            hetero->scratch = scratch;
+            hetero->scratch_bytes = scratch_bytes;
+        }
+    }
+    return BM_OK;
 }
 
 bm_status bm_hetero_create(id<MTLDevice> device, id<MTLCommandQueue> queue,
@@ -154,19 +311,7 @@ bm_status bm_hetero_create(id<MTLDevice> device, id<MTLCommandQueue> queue,
         set_message(message, message_size, "out of memory");
         return BM_ERR_MEMORY;
     }
-    hetero->pipeline = bm_gemm_pipeline(device, &chosen, 4, 0, message,
-                                        message_size);
-    if (hetero->pipeline == nil) {
-        free(hetero);
-        return BM_ERR_METAL;
-    }
-    hetero->event = [device newSharedEvent];
-    if (hetero->event == nil) {
-        set_message(message, message_size, "no shared event for the join");
-        hetero->pipeline = nil;
-        free(hetero);
-        return BM_ERR_METAL;
-    }
+    hetero->device = device;
     hetero->queue = queue;
     hetero->tile = chosen;
     hetero->m = m;
@@ -176,6 +321,33 @@ bm_status bm_hetero_create(id<MTLDevice> device, id<MTLCommandQueue> queue,
     hetero->cpu_ctx = ctx;
     hetero->tick_ns = 1e9 / (double)bm_cpu_counter_hz();
     hetero->split = seed_split(hetero);
+
+    hetero->event = [device newSharedEvent];
+    if (hetero->event == nil) {
+        set_message(message, message_size, "no shared event for the join");
+        bm_hetero_free(hetero);
+        return BM_ERR_METAL;
+    }
+
+    // Pre-warm both the seeded balanced split and the full GPU-only split so
+    // timed calls never trigger shader compilation.
+    id<MTLComputePipelineState> pipelines[BM_GEMM_PASS_MAX] = {nil};
+    if (hetero->split > 0) {
+        status = prepare_gpu_plan(hetero, hetero->split, &plan, pipelines,
+                                  message, message_size);
+        if (status != BM_OK) {
+            bm_hetero_free(hetero);
+            return status;
+        }
+    }
+    if (m != hetero->split) {
+        status = prepare_gpu_plan(hetero, m, &plan, pipelines, message,
+                                  message_size);
+        if (status != BM_OK) {
+            bm_hetero_free(hetero);
+            return status;
+        }
+    }
     *out = hetero;
     return BM_OK;
 }
@@ -188,6 +360,9 @@ void bm_hetero_set_cpu(bm_hetero *hetero, bm_hetero_cpu_gemm cpu, void *ctx)
     hetero->cpu = cpu;
     hetero->cpu_ctx = ctx;
     hetero->cpu_rate = 0.0;
+    hetero->gpu_wake_ns = 0.0;
+    hetero->gpu_calls = 0;
+    hetero->split = seed_split(hetero);
 }
 
 void bm_hetero_free(bm_hetero *hetero)
@@ -195,9 +370,15 @@ void bm_hetero_free(bm_hetero *hetero)
     if (hetero == NULL) {
         return;
     }
+    hetero->device = nil;
     hetero->queue = nil;
     hetero->event = nil;
-    hetero->pipeline = nil;
+    hetero->small_pipeline = nil;
+    hetero->reduce_pipeline = nil;
+    hetero->scratch = nil;
+    for (size_t i = 0; i < hetero->pipeline_count; i++) {
+        hetero->pipelines[i].pipeline = nil;
+    }
     free(hetero);
 }
 
@@ -225,34 +406,42 @@ bm_status bm_sgemm_hetero(bm_hetero *hetero, id<MTLBuffer> a, id<MTLBuffer> b,
     bm_hetero_call call = {0};
     bm_status status = BM_OK;
     bm_status cpu_status = BM_OK;
+    uint64_t launch_ns = 0;
+    uint64_t wake_ns = 0;
 
     @autoreleasepool {
         uint64_t start = bm_cpu_now_ns();
+        uint64_t commit_ns = start;
         id<MTLCommandBuffer> buffer = nil;
         if (gpu_rows > 0) {
             bm_gemm_plan plan;
-            status = bm_gemm_plan_cover(gpu_rows, n, k, &hetero->tile, 4,
-                                        &plan);
+            id<MTLComputePipelineState> pipelines[BM_GEMM_PASS_MAX] = {nil};
+            status = prepare_gpu_plan(hetero, gpu_rows, &plan, pipelines, NULL,
+                                      0);
             if (status != BM_OK) {
                 return status;
             }
-            // The GPU half is a row range whose size the split sets, not the
-            // whole product, so it keeps the staged tile this engine measured
-            // its balance with, in one dispatch.
             buffer = [hetero->queue commandBuffer];
-            id<MTLComputeCommandEncoder> encoder =
-                buffer == nil ? nil : [buffer computeCommandEncoder];
+            id<MTLComputeCommandEncoder> encoder = nil;
+            if (buffer != nil) {
+                encoder = plan.concurrent
+                              ? [buffer computeCommandEncoderWithDispatchType:
+                                            MTLDispatchTypeConcurrent]
+                              : [buffer computeCommandEncoder];
+            }
             if (encoder == nil) {
                 return BM_ERR_METAL;
             }
-            id<MTLComputePipelineState> pipeline = hetero->pipeline;
-            bm_gemm_encode(encoder, &pipeline, &plan, a, b, c);
+            bm_gemm_encode_split(encoder, pipelines, hetero->reduce_pipeline,
+                                 &plan, a, b, c, hetero->scratch);
             [encoder endEncoding];
             uint64_t signal = ++hetero->signal;
             [buffer encodeSignalEvent:hetero->event value:signal];
             [buffer commit];
+            commit_ns = bm_cpu_now_ns();
         }
 
+        uint64_t cpu_done_ns = commit_ns;
         if (cpu_rows > 0) {
             const float *a_cpu =
                 (const float *)a.contents + (size_t)gpu_rows * k;
@@ -262,7 +451,8 @@ bm_status bm_sgemm_hetero(bm_hetero *hetero, id<MTLBuffer> a, id<MTLBuffer> b,
                                      (const float *)b.contents, c_cpu);
             uint64_t end = bm_cpu_ticks();
             call.cpu_ns = (uint64_t)llround((double)(end - begin) *
-                                           hetero->tick_ns);
+                                            hetero->tick_ns);
+            cpu_done_ns = bm_cpu_now_ns();
         }
 
         if (buffer != nil) {
@@ -271,18 +461,26 @@ bm_status bm_sgemm_hetero(bm_hetero *hetero, id<MTLBuffer> a, id<MTLBuffer> b,
             // when its dispatch is done.
             BOOL signalled = [hetero->event
                 waitUntilSignaledValue:hetero->signal
-                            timeoutMS:BM_HETERO_JOIN_TIMEOUT_MS];
+                             timeoutMS:BM_HETERO_JOIN_TIMEOUT_MS];
             // Metal fills the GPU's timestamps in only once the buffer is
             // completed, which the event alone does not wait for.
             if (signalled) {
                 [buffer waitUntilCompleted];
             }
+            uint64_t joined_ns = bm_cpu_now_ns();
             if (!signalled || buffer.status != MTLCommandBufferStatusCompleted) {
                 status = BM_ERR_GPU;
             } else {
                 uint64_t gpu_start = host_seconds_ns(buffer.GPUStartTime);
                 uint64_t gpu_end = host_seconds_ns(buffer.GPUEndTime);
                 call.gpu_ns = gpu_end > gpu_start ? gpu_end - gpu_start : 0;
+                if (gpu_start > commit_ns) {
+                    launch_ns = gpu_start - commit_ns;
+                }
+                if (cpu_rows > 0 && cpu_done_ns < gpu_end &&
+                    joined_ns > gpu_end) {
+                    wake_ns = joined_ns - gpu_end;
+                }
             }
         }
         call.wall_ns = bm_cpu_now_ns() - start;
@@ -293,15 +491,18 @@ bm_status bm_sgemm_hetero(bm_hetero *hetero, id<MTLBuffer> a, id<MTLBuffer> b,
     if (status == BM_OK && cpu_status != BM_OK) {
         status = cpu_status;
     }
-    if (gpu_rows > 0) {
-        update_rate(&hetero->gpu_rate,
-                    2ull * gpu_rows * sides, call.gpu_ns);
+    if (status == BM_OK && gpu_rows > 0) {
+        update_rate(&hetero->gpu_rate, 2ull * gpu_rows * sides, call.gpu_ns);
+        update_latency(&hetero->gpu_launch_ns, launch_ns);
+        update_latency(&hetero->gpu_wake_ns, wake_ns);
+        if (cpu_rows > 0 && hetero->gpu_calls < UINT32_MAX) {
+            hetero->gpu_calls++;
+        }
     }
-    if (cpu_rows > 0) {
-        update_rate(&hetero->cpu_rate,
-                    2ull * cpu_rows * sides, call.cpu_ns);
+    if (status == BM_OK && cpu_rows > 0) {
+        update_rate(&hetero->cpu_rate, 2ull * cpu_rows * sides, call.cpu_ns);
     }
-    if (gpu_rows > 0 && cpu_rows > 0) {
+    if (status == BM_OK && gpu_rows > 0 && cpu_rows > 0) {
         rebalance(hetero);
     }
     if (out != NULL) {
