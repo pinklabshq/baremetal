@@ -51,8 +51,32 @@ typedef struct hetero_run {
     uint32_t m;
     uint32_t n;
     uint32_t k;
+    int half;
     double flops;
 } hetero_run;
+
+static bm_status run_call(const hetero_run *run, uint32_t gpu_rows,
+                          bm_hetero_call *call)
+{
+    if (run->half) {
+        return bm_hgemm_hetero(run->engine, run->a, run->b, run->c, gpu_rows,
+                               call);
+    }
+    return bm_sgemm_hetero(run->engine, run->a, run->b, run->c, gpu_rows, call);
+}
+
+static void fill_half(void *dst, size_t count, uint32_t seed)
+{
+    _Float16 *out = dst;
+    uint32_t state = seed != 0 ? seed : 1;
+    for (size_t i = 0; i < count; i++) {
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+        int k = (int)(state >> 21) - 1024;
+        out[i] = (_Float16)((float)k / 1024.0f);
+    }
+}
 
 static id<MTLBuffer> new_buffer(id<MTLDevice> device, size_t bytes)
 {
@@ -79,8 +103,7 @@ static int block(const hetero_run *run, uint32_t gpu_rows, const char *mode,
     // Three calls before the timed ones, so a balanced block is timed at the
     // split the rates have settled on rather than the one it started from.
     for (int i = 0; i < 3 && status == BM_OK; i++) {
-        status = bm_sgemm_hetero(run->engine, run->a, run->b, run->c, gpu_rows,
-                                 &call);
+        status = run_call(run, gpu_rows, &call);
     }
     if (status != BM_OK) {
         fprintf(stderr, "bm: hetero: %s: %s\n", mode, bm_status_str(status));
@@ -90,8 +113,7 @@ static int block(const hetero_run *run, uint32_t gpu_rows, const char *mode,
     int marked = bm_clocks_begin(&mark) == BM_OK;
     for (int i = 0; i < HETERO_BLOCK_CALLS && status == BM_OK; i++) {
         uint64_t begin = bm_cpu_now_ns();
-        status = bm_sgemm_hetero(run->engine, run->a, run->b, run->c, gpu_rows,
-                                 &call);
+        status = run_call(run, gpu_rows, &call);
         times[i] = (double)(bm_cpu_now_ns() - begin);
     }
     bm_clock_snapshot snapshot;
@@ -273,8 +295,7 @@ static int measure_memory(hetero_run *run, uint32_t m)
         uint64_t begin = bm_cpu_now_ns();
         uint32_t calls = 0;
         while (bm_cpu_now_ns() - begin < 1500000000ull) {
-            if (bm_sgemm_hetero(run->engine, run->a, run->b, run->c,
-                                splits[mode], NULL) != BM_OK) {
+            if (run_call(run, splits[mode], NULL) != BM_OK) {
                 probe_stop(&p);
                 fprintf(stderr, "bm: hetero: a call beside the stream failed\n");
                 return 0;
@@ -310,8 +331,7 @@ static int measure_hold(hetero_run *run, unsigned seconds)
         uint64_t begin = bm_cpu_now_ns();
         uint32_t calls = 0;
         while (bm_cpu_now_ns() - begin < HETERO_WINDOW_NS) {
-            if (bm_sgemm_hetero(run->engine, run->a, run->b, run->c,
-                                BM_HETERO_BALANCE, NULL) != BM_OK) {
+            if (run_call(run, BM_HETERO_BALANCE, NULL) != BM_OK) {
                 fprintf(stderr, "bm: hetero: a held call failed\n");
                 if (marked) {
                     bm_clocks_discard(&mark);
@@ -357,7 +377,7 @@ static int measure_hold(hetero_run *run, unsigned seconds)
 }
 
 static int study(uint64_t m, uint64_t n, uint64_t k, uint32_t swizzle,
-                 unsigned seconds, int use_accelerate)
+                 unsigned seconds, int use_accelerate, int half)
 {
     if (m == 0 || n == 0 || k == 0 || m > (1u << 30) || n > (1u << 30) ||
         k > (1u << 30)) {
@@ -370,12 +390,13 @@ static int study(uint64_t m, uint64_t n, uint64_t k, uint32_t swizzle,
         return 0;
     }
     id<MTLCommandQueue> queue = [device newCommandQueue];
+    uint32_t elem_bytes = half ? 2u : 4u;
     // The tile the GPU half runs: the one bm_gemm_choose picks, or the same
     // with its band of block rows set by --swizzle.
-    bm_gemm_tile tile = bm_gemm_choose(m, n, k, 4);
+    bm_gemm_tile tile = bm_gemm_choose(m, n, k, elem_bytes);
     if (swizzle != 0) {
         tile.swizzle = swizzle;
-        if (bm_gemm_tile_check(&tile, 4) != BM_OK) {
+        if (bm_gemm_tile_check(&tile, elem_bytes) != BM_OK) {
             fprintf(stderr, "bm: hetero: the kernel cannot run a band of %u "
                             "block rows\n",
                     swizzle);
@@ -385,36 +406,50 @@ static int study(uint64_t m, uint64_t n, uint64_t k, uint32_t swizzle,
     hetero_run run = {.m = (uint32_t)m,
                       .n = (uint32_t)n,
                       .k = (uint32_t)k,
+                      .half = half,
                       .flops = 2.0 * (double)m * (double)n * (double)k};
     bm_hetero_cpu_gemm cpu =
         use_accelerate ? cblas_cpu_gemm : bm_hetero_cpu_sme;
     char message[256] = "";
     int ok = 0;
     @autoreleasepool {
-        run.a = new_buffer(device, (size_t)m * k * sizeof(float));
-        run.b = new_buffer(device, (size_t)k * n * sizeof(float));
-        run.c = new_buffer(device, (size_t)m * n * sizeof(float));
+        run.a = new_buffer(device, (size_t)m * k * elem_bytes);
+        run.b = new_buffer(device, (size_t)k * n * elem_bytes);
+        run.c = new_buffer(device, (size_t)m * n * elem_bytes);
         if (queue == nil || run.a == nil || run.b == nil || run.c == nil) {
             fprintf(stderr, "bm: hetero: cannot allocate the buffers\n");
             return 0;
         }
-        bm_apple_fill(run.a.contents, (size_t)m * k, 0x9e3779b9u);
-        bm_apple_fill(run.b.contents, (size_t)k * n, 0x2545f491u);
-        if (bm_hetero_create(device, queue, run.m, run.n, run.k,
-                             swizzle != 0 ? &tile : NULL, cpu, NULL,
-                             &run.engine, message, sizeof message) != BM_OK) {
-            fprintf(stderr, "bm: hetero: %s\n", message);
-            return 0;
+        if (half) {
+            fill_half(run.a.contents, (size_t)m * k, 0x9e3779b9u);
+            fill_half(run.b.contents, (size_t)k * n, 0x2545f491u);
+            if (bm_hetero_create_f16(device, queue, run.m, run.n, run.k,
+                                     swizzle != 0 ? &tile : NULL,
+                                     bm_hetero_cpu_sme_f16, NULL, &run.engine,
+                                     message, sizeof message) != BM_OK) {
+                fprintf(stderr, "bm: hetero: %s\n", message);
+                return 0;
+            }
+        } else {
+            bm_apple_fill(run.a.contents, (size_t)m * k, 0x9e3779b9u);
+            bm_apple_fill(run.b.contents, (size_t)k * n, 0x2545f491u);
+            if (bm_hetero_create(device, queue, run.m, run.n, run.k,
+                                 swizzle != 0 ? &tile : NULL, cpu, NULL,
+                                 &run.engine, message,
+                                 sizeof message) != BM_OK) {
+                fprintf(stderr, "bm: hetero: %s\n", message);
+                return 0;
+            }
         }
         // The tile the engine runs, which is the one --swizzle names or the
         // one it picks for a memory-bound neighbour.
         bm_gemm_tile engine_tile = bm_hetero_tile(run.engine);
         printf("hetero tile bm=%u bn=%u bk=%u simdgroups=%ux%u pad=%u swizzle=%u"
-               " stages=%u cpu=%s\n",
+               " stages=%u cpu=%s dtype=%s\n",
                engine_tile.bm, engine_tile.bn, engine_tile.bk,
                engine_tile.sg_m, engine_tile.sg_n, engine_tile.pad,
                engine_tile.swizzle, engine_tile.stages,
-               use_accelerate ? "accelerate" : "sme");
+               use_accelerate ? "accelerate" : "sme", half ? "f16" : "f32");
         double tflops[3] = {0.0, 0.0, 0.0};
         uint32_t splits[3] = {run.m, 0, BM_HETERO_BALANCE};
         const char *names[3] = {"gpu", "cpu", "both"};
@@ -444,11 +479,12 @@ static int study(uint64_t m, uint64_t n, uint64_t k, uint32_t swizzle,
 static void hetero_usage(FILE *out)
 {
     fprintf(out,
-            "usage: bm hetero [--size MxNxK]... [--cpu sme|accelerate]\n"
+            "usage: bm hetero [--size MxNxK]... [--f16] [--cpu sme|accelerate]\n"
             "                 [--swizzle <n>] [--seconds <s>] [--help]\n\n"
-            "%s. One product C = A B of row-major float32 matrices is cut by\n"
-            "rows: the GPU's tile kernel takes the first rows and our SME\n"
-            "SGEMM (or Accelerate's cblas_sgemm with --cpu accelerate) the\n"
+            "%s. One product C = A B of row-major float32 (or binary16 with\n"
+            "--f16, accumulated strictly in float32) matrices is cut by rows:\n"
+            "the GPU's tile kernel takes the first rows and our SME GEMM (or\n"
+            "Accelerate's cblas_sgemm with --cpu accelerate in float32) the\n"
             "rest, at the same time over one MTLBuffer per matrix, joined on\n"
             "a shared event. The engine times each half of every call and\n"
             "moves the split to where the two halves finish together.\n\n"
@@ -463,13 +499,15 @@ static void hetero_usage(FILE *out)
             "rate, the GPU's clock and its power sat.\n\n"
             "  --size MxNxK          a product to study (repeatable, default\n"
             "                        4096x4096x4096)\n"
+            "  --f16                 run binary16 inputs/outputs with strict\n"
+            "                        float32 accumulation (default float32)\n"
             "  --cpu sme|accelerate  CPU half routine (default sme)\n"
             "  --swizzle <n>         band of block rows the GPU half's\n"
             "                        threadgroups walk one after another, 1 to\n"
             "                        64 (default: 4, or fewer if the grid is\n"
             "                        shorter)\n"
             "  --seconds <s>         seconds the hold runs for, 0 for none\n"
-            "                        (default 60)\n",
+            "                        (default 60; --hold is an alias)\n",
             cmd_hetero_summary);
 }
 
@@ -480,11 +518,16 @@ int cmd_hetero(int argc, char **argv)
     uint32_t swizzle = 0;
     unsigned seconds = 60;
     int use_accelerate = 0;
+    int half = 0;
     for (int i = 0; i < argc; i++) {
         const char *arg = argv[i];
         if (strcmp(arg, "-h") == 0 || strcmp(arg, "--help") == 0) {
             hetero_usage(stdout);
             return EXIT_SUCCESS;
+        }
+        if (strcmp(arg, "--f16") == 0) {
+            half = 1;
+            continue;
         }
         if (i + 1 == argc) {
             fprintf(stderr, "bm: hetero: %s needs a value\n", arg);
@@ -528,15 +571,16 @@ int cmd_hetero(int argc, char **argv)
                 return 2;
             }
             swizzle = (uint32_t)parsed;
-        } else if (strcmp(arg, "--seconds") == 0) {
+        } else if (strcmp(arg, "--seconds") == 0 ||
+                   strcmp(arg, "--hold") == 0) {
             char *end = NULL;
             unsigned long parsed = strtoul(value, &end, 10);
             if (value[0] < '0' || value[0] > '9' || *end != '\0' ||
                 parsed > 3600) {
                 fprintf(stderr,
-                        "bm: hetero: --seconds wants a count from 0 to 3600, "
+                        "bm: hetero: %s wants a count from 0 to 3600, "
                         "not '%s'\n",
-                        value);
+                        arg, value);
                 return 2;
             }
             seconds = (unsigned)parsed;
@@ -546,6 +590,11 @@ int cmd_hetero(int argc, char **argv)
             return 2;
         }
     }
+    if (half && use_accelerate) {
+        fprintf(stderr,
+                "bm: hetero: --cpu accelerate is not available with --f16\n");
+        return 2;
+    }
     if (size_count == 0) {
         sizes[0][0] = 4096;
         sizes[0][1] = 4096;
@@ -554,7 +603,7 @@ int cmd_hetero(int argc, char **argv)
     }
     for (int s = 0; s < size_count; s++) {
         if (!study(sizes[s][0], sizes[s][1], sizes[s][2], swizzle, seconds,
-                   use_accelerate)) {
+                   use_accelerate, half)) {
             return EXIT_FAILURE;
         }
     }

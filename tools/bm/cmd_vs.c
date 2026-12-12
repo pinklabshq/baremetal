@@ -113,6 +113,9 @@ static const vs_case cases[] = {
      "the fastest of MPSMatrixMultiplication, MPSGraph at Level1 and at Level0, "
      "and cblas_sgemm",
      "bm_sgemm_hetero", HETERO_SIZES, "512x512x512", vs_gpu_prepare},
+    {"gemm.hetero.f16",
+     "the fastest of MPSMatrixMultiplication, MPSGraph at Level1 and at Level0",
+     "bm_hgemm_hetero", HETERO_SIZES, "512x512x512", vs_gpu_prepare},
 };
 
 #define CASE_COUNT (sizeof cases / sizeof cases[0])
