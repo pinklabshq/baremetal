@@ -168,11 +168,12 @@ static void test_plan_limits(void)
     CHECK(plan.pass_count == 1 && plan.passes[0].tiles_n == 17);
     CHECK(bm_gemm_plan_make(800, 800, 800, &tile, 4, &plan) == BM_OK);
     CHECK(plan.pass_count == 1);
-    // One narrow part beside a wide one is still weighed, and wins: the narrow
-    // pass fills the wave the main one leaves empty.
+    // One narrow part beside a 33 to 48 part is still weighed, and wins: the
+    // narrow pass fills the wave the main one leaves empty, and the 40-wide
+    // edge narrows to a 48-wide part tile keeping both simdgroups.
     CHECK(bm_gemm_plan_make(776, 808, 776, &tile, 4, &plan) == BM_OK);
     CHECK(plan.pass_count == 3 && plan.passes[2].tile.bm == 8);
-    CHECK(plan.passes[1].tile.bn == 64);
+    CHECK(plan.passes[1].tile.bn == 48 && plan.passes[1].tile.sg_n == 2);
 
     CHECK(bm_gemm_plan_make(1, 4096, 4096, &tile, 4, &plan) == BM_OK);
     CHECK(plan.pass_count == 1);
@@ -182,13 +183,15 @@ static void test_plan_limits(void)
     CHECK(bm_gemm_plan_make(4096, 4096, 17, &tile, 4, &plan) == BM_OK);
     CHECK(plan.pass_count == 1 && !plan.edge_m && !plan.edge_n && plan.edge_k);
 
-    // Parts too wide to narrow either way go either way by the share of C's
-    // area the fold pads to: in float16 at 7 percent and above they split,
-    // below it they fold, and float32 folds.
+    // Parts wider than half the 64-wide tile go either way by the share of C's
+    // area the fold pads to: in float16 at 7 percent and above they split (with
+    // edges of 33 to 48 narrowing to a 48-wide part tile), below it they fold,
+    // and float32 folds unless a 2-block side carries a 33 to 48 edge.
     CHECK(bm_gemm_plan_make(552, 808, 552, &tile, 2, &plan) == BM_OK);
     CHECK(plan.pass_count == 3 && plan.concurrent == 1);
     CHECK(plan.passes[0].rows == 512 && plan.passes[0].cols == 768);
-    CHECK(plan.passes[1].cols == 40 && plan.passes[1].tile.bn == 64);
+    CHECK(plan.passes[1].cols == 40 && plan.passes[1].tile.bn == 48);
+    CHECK(plan.passes[2].rows == 40 && plan.passes[2].tile.bm == 48);
     CHECK(bm_gemm_plan_make(552, 680, 300, &tile, 2, &plan) == BM_OK);
     CHECK(plan.pass_count == 3 && plan.concurrent == 1);
     CHECK(bm_gemm_plan_make(552, 680, 300, &tile, 4, &plan) == BM_OK);
@@ -426,11 +429,19 @@ static void test_choose(void)
         bm_gemm_tile thin16n = bm_gemm_choose(2200, 16, 1000, bytes);
         CHECK(thin16n.bm == 32 && thin16n.bn == 16 && thin16n.sg_m == 2 &&
               thin16n.sg_n == 1);
-        // With split-K active, a <20-block product past 40 MFLOP keeps 32 by 32
-        // for arithmetic intensity; disabling split-K falls back to 16 by 16.
+        // With split-K active, a <20-block product past 40 MFLOP keeps a
+        // 32-wide tile (narrowing a 33 to 48 side to 24 to trim padding while
+        // keeping the same 2-block count); disabling split-K falls back to
+        // 16 by 16.
         bm_gemm_tile corner = bm_gemm_choose(282, 45, 3926, bytes);
-        CHECK(corner.bm == 32 && corner.bn == 32 && corner.sg_m == 2);
-        CHECK(corner.sg_n == 2 && corner.stages == 2);
+        CHECK(corner.bm == 32 && corner.bn == 24 && corner.sg_m == 2);
+        CHECK(corner.sg_n == 1 && corner.stages == 2);
+        bm_gemm_tile corner_m = bm_gemm_choose(45, 282, 3926, bytes);
+        CHECK(corner_m.bm == 24 && corner_m.bn == 32 && corner_m.sg_m == 1);
+        CHECK(corner_m.sg_n == 2 && corner_m.stages == 2);
+        bm_gemm_tile corner_wide = bm_gemm_choose(282, 50, 3926, bytes);
+        CHECK(corner_wide.bm == 32 && corner_wide.bn == 32 &&
+              corner_wide.sg_m == 2 && corner_wide.sg_n == 2);
         CHECK(bm_gemm_splits_set(1) == 1);
         bm_gemm_tile nosplit = bm_gemm_choose(282, 45, 3926, bytes);
         CHECK(nosplit.bm == 16 && nosplit.bn == 16 && nosplit.sg_m == 2);
@@ -449,11 +460,18 @@ static void test_choose(void)
         bm_gemm_tile skinny = bm_gemm_choose(8, 512, 10000, bytes);
         CHECK(skinny.bm == 8 && skinny.bn == 32 && skinny.sg_m == 1 &&
               skinny.sg_n == 4);
-        // Grids of 40 blocks or more keep the coarse block and its narrow-edge
-        // part passes.
+        // Grids of 40 blocks or more keep the coarse block unless one side
+        // fits in a single 32-wide block, where halving the wide side doubles
+        // the grid without re-reading the large operand.
         CHECK(bm_gemm_choose(272, 600, 200, bytes).bm == 64);
         CHECK(bm_gemm_choose(400, 600, 200, bytes).bm == 64);
-        CHECK(bm_gemm_choose(12, 3400, 662, bytes).bm == 64);
+        CHECK(bm_gemm_choose(40, 3400, 662, bytes).bm == 64);
+        bm_gemm_tile thin_wide = bm_gemm_choose(12, 3400, 662, bytes);
+        CHECK(thin_wide.bm == 16 && thin_wide.bn == 32 &&
+              thin_wide.sg_m == 1 && thin_wide.sg_n == 2);
+        bm_gemm_tile thin_wide32 = bm_gemm_choose(28, 2576, 1193, bytes);
+        CHECK(thin_wide32.bm == 32 && thin_wide32.bn == 32 &&
+              thin_wide32.sg_m == 2 && thin_wide32.sg_n == 2);
         // A product whose grid fills the machine keeps the coarse block.
         CHECK(bm_gemm_choose(1024, 1024, 1024, bytes).bm == 64);
         CHECK(bm_gemm_choose(513, 1024, 512, bytes).bm == 64);
@@ -820,6 +838,166 @@ static void test_splits(void)
     CHECK(plan.splits > 1);
 }
 
+// Short-k step sizing, tiny thin-side tiles, one-block-thin grids, 48-wide
+// part tiles on rectangular grids, and 17 to 48 side narrowing.
+static void test_short_k_and_rect(void)
+{
+    bm_gemm_plan plan;
+
+    // Large-grid float16 short-k takes 64 by 64 by 8 up to k = 60 at >= 196
+    // blocks, while float32, k > 60, m,n <= 512, and < 196-block grids stay
+    // on their existing depths.
+    bm_gemm_tile t = bm_gemm_choose(3809, 2012, 34, 2);
+    CHECK(t.bm == 64 && t.bn == 64 && t.bk == 8 && t.pad == 4);
+    t = bm_gemm_choose(2048, 2048, 40, 2);
+    CHECK(t.bm == 64 && t.bn == 64 && t.bk == 8 && t.pad == 8);
+    t = bm_gemm_choose(4096, 4096, 40, 2);
+    CHECK(t.bm == 64 && t.bn == 64 && t.bk == 8 && t.pad == 8);
+    t = bm_gemm_choose(1024, 1024, 37, 2);
+    CHECK(t.bm == 64 && t.bn == 64 && t.bk == 8 && t.pad == 4);
+    t = bm_gemm_choose(896, 896, 40, 2);
+    CHECK(t.bm == 64 && t.bn == 64 && t.bk == 8);
+    CHECK(bm_gemm_choose(832, 832, 40, 2).bk == 16);
+    CHECK(bm_gemm_choose(896, 896, 48, 2).bk == 16);
+    CHECK(bm_gemm_choose(2048, 2048, 48, 2).bk == 16);
+    CHECK(bm_gemm_choose(2048, 2048, 49, 2).bk == 8);
+    CHECK(bm_gemm_choose(2048, 2048, 64, 2).bk == 16);
+    CHECK(bm_gemm_choose(2048, 2048, 40, 4).bk == 16);
+    CHECK(bm_gemm_choose(512, 512, 40, 2).bm == 32);
+
+    // Tiny-FLOP short-k takes 16 by 16 by 8 single-stage when 16 by 16 is the
+    // grid's finest tile and k leaves an 8-slice tail (or <= 96 in float32).
+    for (uint32_t bytes = 2; bytes <= 4; bytes += 2) {
+        t = bm_gemm_choose(64, 1462, 37, bytes);
+        CHECK(t.bm == 16 && t.bn == 16 && t.bk == 8 && t.stages == 1);
+        CHECK(bm_gemm_plan_make(64, 1462, 37, &t, bytes, &plan) == BM_OK);
+        check_cover(&plan);
+    }
+    CHECK(bm_gemm_choose(64, 1462, 48, 2).bk == 16);
+    CHECK(bm_gemm_choose(64, 1462, 48, 4).bk == 8);
+
+    // Tiny-FLOP thin long-k keeps 4-simdgroup 32 by 16 or 16 by 32 blocks while
+    // leaving 8 by 8 shapes and shorter 32 by 32 shapes alone.
+    for (uint32_t bytes = 2; bytes <= 4; bytes += 2) {
+        const uint32_t depth = bytes == 2 ? 32u : 16u;
+        t = bm_gemm_choose(834, 18, 394, bytes);
+        CHECK(t.bm == 32 && t.bn == 16 && t.bk == depth && t.sg_m == 2 &&
+              t.sg_n == 2);
+        CHECK(bm_gemm_plan_make(834, 18, 394, &t, bytes, &plan) == BM_OK);
+        check_cover(&plan);
+        t = bm_gemm_choose(18, 834, 394, bytes);
+        CHECK(t.bm == 16 && t.bn == 32 && t.bk == depth && t.sg_m == 2 &&
+              t.sg_n == 2);
+        CHECK(bm_gemm_plan_make(18, 834, 394, &t, bytes, &plan) == BM_OK);
+        check_cover(&plan);
+        CHECK(bm_gemm_choose(19, 653, 141, bytes).bm == 8);
+        CHECK(bm_gemm_choose(702, 22, 72, bytes).bm == 8);
+        CHECK(bm_gemm_choose(3180, 22, 81, bytes).bm == 32);
+        CHECK(bm_gemm_choose(3180, 22, 81, bytes).bn == 32);
+    }
+
+    // One-block-thin grids past 40 blocks split out a single narrow edge
+    // threadgroup concurrently, while 8-tall skinny tiles stay single-pass.
+    for (uint32_t bytes = 2; bytes <= 4; bytes += 2) {
+        t = bm_gemm_choose(28, 2576, 1193, bytes);
+        CHECK(bm_gemm_plan_make(28, 2576, 1193, &t, bytes, &plan) == BM_OK);
+        CHECK(plan.pass_count == 2 && plan.concurrent == 1);
+        CHECK(plan.passes[0].cols == 16 && plan.passes[0].tile.bn == 16);
+        CHECK(plan.passes[1].cols == 2560 && plan.passes[1].tile.bn == 32);
+        check_cover(&plan);
+
+        t = bm_gemm_choose(12, 3976, 662, bytes);
+        CHECK(bm_gemm_plan_make(12, 3976, 662, &t, bytes, &plan) == BM_OK);
+        CHECK(plan.pass_count == 2 && plan.concurrent == 1);
+        CHECK(plan.passes[0].cols == 8 && plan.passes[0].tile.bn == 8);
+        CHECK(plan.passes[1].cols == 3968 && plan.passes[1].tile.bn == 32);
+        check_cover(&plan);
+
+        t = bm_gemm_choose(16, 3400, 400, bytes);
+        CHECK(bm_gemm_plan_make(16, 3400, 400, &t, bytes, &plan) == BM_OK);
+        CHECK(plan.pass_count == 2 && plan.concurrent == 1);
+        CHECK(plan.passes[1].cols == 8 && plan.passes[1].tile.bn == 8);
+        check_cover(&plan);
+
+        t = bm_gemm_choose(5, 2254, 2512, bytes);
+        CHECK(t.bm == 8 && t.bn == 32);
+        CHECK(bm_gemm_plan_make(5, 2254, 2512, &t, bytes, &plan) == BM_OK);
+        CHECK(plan.pass_count == 1);
+    }
+
+    // Rectangular 64 by 64 grids with a 33 to 48 edge take 48-wide part tiles
+    // concurrently when the fold wave or padding cost justifies it, while small
+    // grids and short-k float32 2-column grids keep folding.
+    for (uint32_t bytes = 2; bytes <= 4; bytes += 2) {
+        t = bm_gemm_choose(110, 3732, 1928, bytes);
+        CHECK(bm_gemm_plan_make(110, 3732, 1928, &t, bytes, &plan) == BM_OK);
+        CHECK(plan.pass_count == 3 && plan.concurrent == 1);
+        CHECK(plan.passes[1].tile.bn == 24);
+        CHECK(plan.passes[2].tile.bm == 48 && plan.passes[2].tile.sg_m == 2);
+        check_cover(&plan);
+    }
+    t = bm_gemm_choose(2638, 417, 1667, 2);
+    CHECK(bm_gemm_plan_make(2638, 417, 1667, &t, 2, &plan) == BM_OK);
+    CHECK(plan.pass_count == 3 && plan.concurrent == 1);
+    CHECK(plan.passes[1].tile.bn == 48 && plan.passes[2].tile.bm == 16);
+    check_cover(&plan);
+    t = bm_gemm_choose(2638, 417, 1667, 4);
+    CHECK(bm_gemm_plan_make(2638, 417, 1667, &t, 4, &plan) == BM_OK);
+    CHECK(plan.pass_count == 1);
+    t = bm_gemm_choose(3131, 98, 145, 2);
+    CHECK(bm_gemm_plan_make(3131, 98, 145, &t, 2, &plan) == BM_OK);
+    CHECK(plan.pass_count == 3 && plan.passes[1].tile.bn == 48);
+    t = bm_gemm_choose(3131, 98, 145, 4);
+    CHECK(bm_gemm_plan_make(3131, 98, 145, &t, 4, &plan) == BM_OK);
+    CHECK(plan.pass_count == 1);
+    t = bm_gemm_choose(939, 302, 2662, 2);
+    CHECK(bm_gemm_plan_make(939, 302, 2662, &t, 2, &plan) == BM_OK);
+    CHECK(plan.pass_count == 1);
+
+    // 32 by 32 thin-side narrowing: split-K narrows 33 to 48 to 24, unsplit
+    // L2-resident folds narrow n in 33 to 48 to 32 by 16 (unless 32 by 32
+    // already takes narrow part passes), and <= 48-block L2-resident 17 to 32
+    // sides narrow to 32 by 16 or 16 by 32 with 2 by 2 simdgroups.
+    for (uint32_t bytes = 2; bytes <= 4; bytes += 2) {
+        t = bm_gemm_choose(479, 40, 3988, bytes);
+        CHECK(t.bm == 32 && t.bn == 24 && t.sg_m == 2 && t.sg_n == 1);
+        CHECK(bm_gemm_plan_make(479, 40, 3988, &t, bytes, &plan) == BM_OK);
+        CHECK(plan.splits > 1);
+        check_cover(&plan);
+
+        t = bm_gemm_choose(1410, 46, 887, bytes);
+        CHECK(t.bm == 32 && t.bn == 16 && t.sg_m == 2 && t.sg_n == 1);
+        CHECK(bm_gemm_plan_make(1410, 46, 887, &t, bytes, &plan) == BM_OK);
+        CHECK(plan.splits == 1);
+        check_cover(&plan);
+
+        t = bm_gemm_choose(1392, 30, 957, bytes);
+        CHECK(t.bm == 32 && t.bn == 16 && t.sg_m == 2 && t.sg_n == 2);
+        CHECK(bm_gemm_plan_make(1392, 30, 957, &t, bytes, &plan) == BM_OK);
+        CHECK(plan.splits == 1);
+        check_cover(&plan);
+
+        t = bm_gemm_choose(30, 1392, 957, bytes);
+        CHECK(t.bm == 16 && t.bn == 32 && t.sg_m == 2 && t.sg_n == 2);
+        CHECK(bm_gemm_plan_make(30, 1392, 957, &t, bytes, &plan) == BM_OK);
+        CHECK(plan.splits == 1);
+        check_cover(&plan);
+    }
+    // When 32 by 32 already splits its 4-wide n edge into a 32 by 8 pass,
+    // keep 32 by 32 instead of narrowing to 32 by 16.
+    t = bm_gemm_choose(674, 36, 1844, 2);
+    CHECK(t.bm == 32 && t.bn == 32);
+    CHECK(bm_gemm_plan_make(674, 36, 1844, &t, 2, &plan) == BM_OK);
+    CHECK(plan.pass_count == 3 && plan.passes[1].tile.bn == 8);
+    // Above BM_GEMM_L2_BYTES or above 48 blocks on 17 to 32 sides, unsplit
+    // 32 by 32 does not narrow to 16.
+    CHECK(bm_gemm_choose(1410, 46, 3000, 4).bn == 32);
+    CHECK(bm_gemm_choose(1664, 32, 600, 4).bn == 32);
+    CHECK(bm_gemm_choose(32, 1664, 600, 4).bm == 32);
+    CHECK(bm_gemm_choose(1536, 32, 600, 4).bn == 16);
+    CHECK(bm_gemm_choose(32, 1536, 600, 4).bm == 16);
+}
+
 static int run_unit(void)
 {
     test_tile_check();
@@ -834,6 +1012,7 @@ static int run_unit(void)
     test_wide_parts();
     test_parts_cover();
     test_splits();
+    test_short_k_and_rect();
     if (failures == 0) {
         printf("test_gemm: all checks passed\n");
     }
@@ -946,15 +1125,27 @@ static const uint64_t hw_edge_shapes[][3] = {
 #define HW_EDGE_COUNT (sizeof hw_edge_shapes / sizeof hw_edge_shapes[0])
 
 // Split-K shapes exercised on hardware: odd dimensions, non-multiple-of-bk k,
-// empty slices (33x65x17 with 4 splits), pad = 8 alignment (k % 8 == 0 and
-// n % 8 == 0 above BM_GEMM_TINY_FLOPS, both multiple and non-multiple of bk),
-// and skinny m <= 8 / n <= 8 tiles.
+// empty slices (33x65x17 with 4 splits), short-k edge trimming under split-K
+// (128x128x34), pad = 8 alignment (k % 8 == 0 and n % 8 == 0 above
+// BM_GEMM_TINY_FLOPS, both multiple and non-multiple of bk), and skinny
+// m <= 8 / n <= 8 tiles.
 static const uint64_t hw_splitk_shapes[][3] = {
-    {23, 32, 3815},  {142, 35, 2506}, {128, 128, 2048}, {256, 48, 2048},
-    {64, 128, 3000}, {33, 65, 17},    {100, 7, 129},    {5, 300, 77},
+    {23, 32, 3815},  {142, 35, 2506}, {128, 128, 2048}, {128, 128, 34},
+    {256, 48, 2048}, {64, 128, 3000}, {33, 65, 17},     {100, 7, 129},
+    {5, 300, 77},
 };
 
 #define HW_SPLITK_COUNT (sizeof hw_splitk_shapes / sizeof hw_splitk_shapes[0])
+
+// Short-k, vectorized edge-store, 48-wide part-tile, one-block-thin, and
+// narrowed 32 by 16 / 32 by 24 / 24 by 32 shapes exercised on hardware.
+static const uint64_t hw_tuned_shapes[][3] = {
+    {900, 900, 34},   {64, 1462, 37},   {834, 18, 394},   {110, 1252, 260},
+    {12, 3400, 662},  {45, 282, 1600},  {282, 45, 1600},  {1392, 30, 957},
+    {1410, 46, 887},
+};
+
+#define HW_TUNED_COUNT (sizeof hw_tuned_shapes / sizeof hw_tuned_shapes[0])
 
 // Auto split-K shapes exercised on hardware without --splits override
 // (splits = 32, 16, and 4, including 16x16x32 in float16 and pad = 8).
@@ -984,6 +1175,7 @@ static int run_hardware(void)
     // auto and forced split-K across folded, empty-slice, and part-pass
     // dispatches.
     run_shapes("", hw_shapes, HW_SHAPE_COUNT);
+    run_shapes("", hw_tuned_shapes, HW_TUNED_COUNT);
     run_shapes("", hw_auto_splitk_shapes, HW_AUTO_SPLITK_COUNT);
     run_shapes("--split parts --encode concurrent", hw_edge_shapes,
                HW_EDGE_COUNT);

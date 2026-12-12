@@ -84,6 +84,20 @@ extern "C" {
 // and the finer grid's extra reads cost more than the threadgroups it buys.
 #define BM_GEMM_FEW_BYTES 16777216ull
 
+// The most bytes an operand may hold to fit in the ~6.7 MiB shared L2 when
+// narrowing a thin 17 to 48 side to a 16-wide tile that reads that operand
+// more than once without k-splitting.
+#define BM_GEMM_L2_BYTES 6291456ull
+
+// Deepest k and minimum 64 by 64 block grid for a float16 coarse product to
+// step 8 deep instead of 16 past k = 32: 64 by 64 by 8 cuts k-step padding in
+// half and writes C in one epilogue band, beating 64 by 64 by 16 up to k of 60
+// on grids of at least 14 by 14 blocks whenever k is not a multiple of 16
+// (excluding k = 48, where 64 by 64 by 16 has no k-tail and wins by 1 to 4
+// percent). Smaller grids stay on 16.
+#define BM_GEMM_SHORT_K_F16 60u
+#define BM_GEMM_SHORT_K_BLOCKS 196u
+
 // The fewest blocks of C the 32 by 32 block may itself give before the block
 // halves again to 16 by 16 when k-splitting is disabled: a grid of a handful
 // of blocks cannot cover the latency of a step without splitting k. With
