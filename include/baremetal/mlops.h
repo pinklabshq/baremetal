@@ -92,6 +92,126 @@ bm_status bm_cpu_rope_qk(const void *q_in, const void *k_in, void *q_out,
 bm_status bm_cpu_swiglu(const void *gate, const void *up, void *out,
                         uint64_t count, bm_mlops_dtype dtype, uint32_t threads);
 
+// ---------------------------------------------------------------------------
+// Metal GPU operators (C11-compatible opaque handles; void * accepts bridged
+// id<MTLDevice>, id<MTLCommandQueue>, id<MTLCommandBuffer>, and id<MTLBuffer>)
+// ---------------------------------------------------------------------------
+
+typedef struct bm_gpu_mlops bm_gpu_mlops;
+
+// Creates a GPU mlops engine caching compiled Metal pipelines per dtype.
+// Passing NULL for device or queue selects the default Metal device and a new
+// command queue; passing both requires queue.device == device.
+bm_status bm_gpu_mlops_create(void *device, void *queue, bm_gpu_mlops **out);
+
+// Releases all pipelines and resources held by engine. Accepts NULL.
+void bm_gpu_mlops_free(bm_gpu_mlops *engine);
+
+// Pre-compiles and caches every Metal pipeline for dtype so timed calls never
+// trigger runtime shader compilation.
+bm_status bm_gpu_mlops_prepare(bm_gpu_mlops *engine, bm_mlops_dtype dtype);
+
+// Direct encode entry points append a compute pass onto command_buffer without
+// committing or waiting, supporting byte offsets into shared arena buffers.
+// Matching *_run helpers encode, commit, wait, and optionally write pure GPU
+// execution duration in nanoseconds to *gpu_ns_out.
+
+bm_status bm_gpu_rmsnorm_encode(bm_gpu_mlops *engine, void *command_buffer,
+                                void *x, size_t x_offset, void *weight,
+                                size_t weight_offset, void *out,
+                                size_t out_offset, uint32_t rows, uint32_t dim,
+                                float eps, bm_mlops_dtype dtype);
+
+bm_status bm_gpu_rmsnorm_run(bm_gpu_mlops *engine, void *x, size_t x_offset,
+                             void *weight, size_t weight_offset, void *out,
+                             size_t out_offset, uint32_t rows, uint32_t dim,
+                             float eps, bm_mlops_dtype dtype,
+                             double *gpu_ns_out);
+
+bm_status bm_gpu_res_rmsnorm_encode(bm_gpu_mlops *engine, void *command_buffer,
+                                    void *x, size_t x_offset, void *residual,
+                                    size_t residual_offset, void *weight,
+                                    size_t weight_offset, void *res_out,
+                                    size_t res_out_offset, void *norm_out,
+                                    size_t norm_out_offset, uint32_t rows,
+                                    uint32_t dim, float eps,
+                                    bm_mlops_dtype dtype);
+
+bm_status bm_gpu_res_rmsnorm_run(bm_gpu_mlops *engine, void *x, size_t x_offset,
+                                 void *residual, size_t residual_offset,
+                                 void *weight, size_t weight_offset,
+                                 void *res_out, size_t res_out_offset,
+                                 void *norm_out, size_t norm_out_offset,
+                                 uint32_t rows, uint32_t dim, float eps,
+                                 bm_mlops_dtype dtype, double *gpu_ns_out);
+
+bm_status bm_gpu_layernorm_encode(bm_gpu_mlops *engine, void *command_buffer,
+                                  void *x, size_t x_offset, void *weight,
+                                  size_t weight_offset, void *bias,
+                                  size_t bias_offset, void *out,
+                                  size_t out_offset, uint32_t rows,
+                                  uint32_t dim, float eps,
+                                  bm_mlops_dtype dtype);
+
+bm_status bm_gpu_layernorm_run(bm_gpu_mlops *engine, void *x, size_t x_offset,
+                               void *weight, size_t weight_offset, void *bias,
+                               size_t bias_offset, void *out, size_t out_offset,
+                               uint32_t rows, uint32_t dim, float eps,
+                               bm_mlops_dtype dtype, double *gpu_ns_out);
+
+bm_status bm_gpu_softmax_encode(bm_gpu_mlops *engine, void *command_buffer,
+                                void *x, size_t x_offset, void *out,
+                                size_t out_offset, uint32_t rows, uint32_t dim,
+                                bm_mlops_dtype dtype);
+
+bm_status bm_gpu_softmax_run(bm_gpu_mlops *engine, void *x, size_t x_offset,
+                             void *out, size_t out_offset, uint32_t rows,
+                             uint32_t dim, bm_mlops_dtype dtype,
+                             double *gpu_ns_out);
+
+bm_status bm_gpu_rope_encode(bm_gpu_mlops *engine, void *command_buffer,
+                             void *x, size_t x_offset, void *out,
+                             size_t out_offset, void *cos_table,
+                             size_t cos_offset, void *sin_table,
+                             size_t sin_offset, uint32_t batch, uint32_t heads,
+                             uint32_t seq_len, uint32_t head_dim,
+                             uint32_t pos_offset, float theta_base,
+                             bm_rope_layout layout, bm_mlops_dtype dtype);
+
+bm_status bm_gpu_rope_run(bm_gpu_mlops *engine, void *x, size_t x_offset,
+                          void *out, size_t out_offset, void *cos_table,
+                          size_t cos_offset, void *sin_table, size_t sin_offset,
+                          uint32_t batch, uint32_t heads, uint32_t seq_len,
+                          uint32_t head_dim, uint32_t pos_offset,
+                          float theta_base, bm_rope_layout layout,
+                          bm_mlops_dtype dtype, double *gpu_ns_out);
+
+bm_status bm_gpu_rope_qk_encode(
+    bm_gpu_mlops *engine, void *command_buffer, void *q_in, size_t q_in_offset,
+    void *k_in, size_t k_in_offset, void *q_out, size_t q_out_offset,
+    void *k_out, size_t k_out_offset, void *cos_table, size_t cos_offset,
+    void *sin_table, size_t sin_offset, uint32_t batch, uint32_t heads_q,
+    uint32_t heads_kv, uint32_t seq_len, uint32_t head_dim, uint32_t pos_offset,
+    float theta_base, bm_rope_layout layout, bm_mlops_dtype dtype);
+
+bm_status bm_gpu_rope_qk_run(
+    bm_gpu_mlops *engine, void *q_in, size_t q_in_offset, void *k_in,
+    size_t k_in_offset, void *q_out, size_t q_out_offset, void *k_out,
+    size_t k_out_offset, void *cos_table, size_t cos_offset, void *sin_table,
+    size_t sin_offset, uint32_t batch, uint32_t heads_q, uint32_t heads_kv,
+    uint32_t seq_len, uint32_t head_dim, uint32_t pos_offset, float theta_base,
+    bm_rope_layout layout, bm_mlops_dtype dtype, double *gpu_ns_out);
+
+bm_status bm_gpu_swiglu_encode(bm_gpu_mlops *engine, void *command_buffer,
+                               void *gate, size_t gate_offset, void *up,
+                               size_t up_offset, void *out, size_t out_offset,
+                               uint64_t count, bm_mlops_dtype dtype);
+
+bm_status bm_gpu_swiglu_run(bm_gpu_mlops *engine, void *gate,
+                            size_t gate_offset, void *up, size_t up_offset,
+                            void *out, size_t out_offset, uint64_t count,
+                            bm_mlops_dtype dtype, double *gpu_ns_out);
+
 #ifdef __cplusplus
 }
 #endif
