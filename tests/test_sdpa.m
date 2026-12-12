@@ -1,0 +1,911 @@
+// SPDX-License-Identifier: Apache-2.0
+#import <Foundation/Foundation.h>
+#import <Metal/Metal.h>
+#import <MetalPerformanceShaders/MetalPerformanceShaders.h>
+#import <MetalPerformanceShadersGraph/MetalPerformanceShadersGraph.h>
+
+#include <limits.h>
+#include <math.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include <baremetal/sdpa.h>
+
+static int failures;
+
+#define CHECK(cond)                                                            \
+    do {                                                                       \
+        if (!(cond)) {                                                         \
+            fprintf(stderr, "%s:%d: check failed: %s\n", __FILE__, __LINE__,   \
+                    #cond);                                                    \
+            failures++;                                                        \
+        }                                                                      \
+    } while (0)
+
+static float f16_to_f32(uint16_t h)
+{
+    __fp16 v;
+    memcpy(&v, &h, sizeof v);
+    return (float)v;
+}
+
+static uint16_t f32_to_f16(float f)
+{
+    __fp16 v = (__fp16)f;
+    uint16_t h;
+    memcpy(&h, &v, sizeof h);
+    return h;
+}
+
+static float bf16_to_f32(uint16_t b)
+{
+    uint32_t u = (uint32_t)b << 16;
+    float f;
+    memcpy(&f, &u, sizeof f);
+    return f;
+}
+
+static uint16_t f32_to_bf16(float f)
+{
+    uint32_t u;
+    memcpy(&u, &f, sizeof u);
+    uint32_t lsb = (u >> 16) & 1u;
+    uint32_t bias = 0x7fffu + lsb;
+    return (uint16_t)((u + bias) >> 16);
+}
+
+static double load_elem(bm_sdpa_dtype dtype, const void *ptr, size_t idx)
+{
+    if (dtype == BM_SDPA_F16) {
+        return (double)f16_to_f32(((const uint16_t *)ptr)[idx]);
+    }
+    if (dtype == BM_SDPA_BF16) {
+        return (double)bf16_to_f32(((const uint16_t *)ptr)[idx]);
+    }
+    return (double)((const float *)ptr)[idx];
+}
+
+static void store_elem(bm_sdpa_dtype dtype, void *ptr, size_t idx, float val)
+{
+    if (dtype == BM_SDPA_F16) {
+        ((uint16_t *)ptr)[idx] = f32_to_f16(val);
+    } else if (dtype == BM_SDPA_BF16) {
+        ((uint16_t *)ptr)[idx] = f32_to_bf16(val);
+    } else {
+        ((float *)ptr)[idx] = val;
+    }
+}
+
+static void fill_pattern(bm_sdpa_dtype dtype, void *dst, size_t count,
+                         uint32_t seed, float amp, float bias)
+{
+    uint32_t s = seed != 0u ? seed : 1u;
+    for (size_t i = 0; i < count; i++) {
+        s ^= s << 13;
+        s ^= s >> 17;
+        s ^= s << 5;
+        float v = (((float)(int32_t)(s & 0x7ffu) - 1024.0f) / 1024.0f) * amp +
+                  bias;
+        store_elem(dtype, dst, i, v);
+    }
+}
+
+static void cpu_ref_row(const bm_sdpa_desc *d, const void *q, const void *k,
+                        const void *v, uint32_t bi, uint32_t hi, uint32_t qi,
+                        double *out_row)
+{
+    uint32_t kvh = hi / (d->heads_q / d->heads_kv);
+    uint32_t max_j = d->seq_kv;
+    if (d->causal) {
+        int64_t lim = (int64_t)qi + ((int64_t)d->seq_kv - (int64_t)d->seq_q) + 1;
+        max_j = lim <= 0 ? 0u
+                         : (uint32_t)(lim > (int64_t)d->seq_kv ? d->seq_kv : lim);
+    }
+    double *scores = malloc((size_t)d->seq_kv * sizeof(double));
+    if (scores == NULL) {
+        for (uint32_t c = 0; c < d->head_dim; c++) {
+            out_row[c] = NAN;
+        }
+        return;
+    }
+    double mmax = -INFINITY;
+    size_t qoff = (((size_t)bi * d->heads_q + hi) * d->seq_q + qi) * d->head_dim;
+    for (uint32_t j = 0; j < max_j; j++) {
+        size_t koff =
+            (((size_t)bi * d->heads_kv + kvh) * d->seq_kv + j) * d->head_dim;
+        double dot = 0.0;
+        for (uint32_t c = 0; c < d->head_dim; c++) {
+            dot += load_elem(d->dtype, q, qoff + c) *
+                   load_elem(d->dtype, k, koff + c);
+        }
+        double sc = dot * (double)d->scale;
+        scores[j] = sc;
+        if (sc > mmax) {
+            mmax = sc;
+        }
+    }
+    double sum = 0.0;
+    for (uint32_t j = 0; j < max_j; j++) {
+        scores[j] = exp(scores[j] - mmax);
+        sum += scores[j];
+    }
+    for (uint32_t c = 0; c < d->head_dim; c++) {
+        out_row[c] = 0.0;
+    }
+    for (uint32_t j = 0; j < max_j; j++) {
+        double w = sum > 0.0 ? scores[j] / sum : 0.0;
+        size_t voff =
+            (((size_t)bi * d->heads_kv + kvh) * d->seq_kv + j) * d->head_dim;
+        for (uint32_t c = 0; c < d->head_dim; c++) {
+            out_row[c] += w * load_elem(d->dtype, v, voff + c);
+        }
+    }
+    free(scores);
+}
+
+static void tol_for_dtype(bm_sdpa_dtype dtype, double *atol, double *rtol)
+{
+    if (dtype == BM_SDPA_F32) {
+        *atol = 1e-4;
+        *rtol = 1e-4;
+    } else if (dtype == BM_SDPA_F16) {
+        *atol = 2e-3;
+        *rtol = 2e-3;
+    } else {
+        *atol = 2e-2;
+        *rtol = 2e-2;
+    }
+}
+
+static int verify_vs_cpu(const bm_sdpa_desc *d, const void *q, const void *k,
+                         const void *v, const void *o, const char *tag,
+                         int full_check)
+{
+    double atol = 0.0, rtol = 0.0;
+    tol_for_dtype(d->dtype, &atol, &rtol);
+    double *ref = malloc((size_t)d->head_dim * sizeof(double));
+    if (ref == NULL) {
+        CHECK(!"malloc ref");
+        return 0;
+    }
+    int ok = 1;
+    double worst_err = 0.0;
+    double worst_ref = 0.0;
+
+    if (full_check) {
+        for (uint32_t bi = 0; bi < d->batch; bi++) {
+            for (uint32_t hi = 0; hi < d->heads_q; hi++) {
+                for (uint32_t qi = 0; qi < d->seq_q; qi++) {
+                    cpu_ref_row(d, q, k, v, bi, hi, qi, ref);
+                    size_t ooff =
+                        (((size_t)bi * d->heads_q + hi) * d->seq_q + qi) *
+                        d->head_dim;
+                    for (uint32_t c = 0; c < d->head_dim; c++) {
+                        double got = load_elem(d->dtype, o, ooff + c);
+                        double err = fabs(got - ref[c]);
+                        if (!isfinite(got) || err > atol + rtol * fabs(ref[c])) {
+                            if (ok) {
+                                fprintf(stderr,
+                                        "%s: mismatch at b=%u h=%u q=%u c=%u: "
+                                        "got=%.6g ref=%.6g err=%.3e\n",
+                                        tag, bi, hi, qi, c, got, ref[c], err);
+                            }
+                            ok = 0;
+                        }
+                        if (err > worst_err) {
+                            worst_err = err;
+                            worst_ref = ref[c];
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        // Sample corners, midpoints, and pseudo-random rows across batches/heads.
+        uint32_t q_list[8];
+        uint32_t q_cnt = 0;
+        q_list[q_cnt++] = 0u;
+        if (d->seq_q > 1u) {
+            q_list[q_cnt++] = d->seq_q - 1u;
+        }
+        if (d->seq_q > 2u) {
+            q_list[q_cnt++] = d->seq_q / 2u;
+        }
+        if (d->seq_q > 3u) {
+            q_list[q_cnt++] = 1u;
+        }
+        if (d->seq_q > 32u) {
+            q_list[q_cnt++] = 31u;
+            q_list[q_cnt++] = 32u;
+        }
+        if (d->seq_q > 64u) {
+            q_list[q_cnt++] = 63u;
+            q_list[q_cnt++] = 64u;
+        }
+        for (uint32_t bi = 0; bi < d->batch; bi++) {
+            for (uint32_t hi = 0; hi < d->heads_q; hi++) {
+                if (d->heads_q > 4u && hi != 0u && hi != 1u &&
+                    hi != d->heads_q / 2u && hi != d->heads_q - 1u) {
+                    continue;
+                }
+                for (uint32_t ri = 0; ri < q_cnt; ri++) {
+                    uint32_t qi = q_list[ri];
+                    cpu_ref_row(d, q, k, v, bi, hi, qi, ref);
+                    size_t ooff =
+                        (((size_t)bi * d->heads_q + hi) * d->seq_q + qi) *
+                        d->head_dim;
+                    for (uint32_t c = 0; c < d->head_dim; c++) {
+                        double got = load_elem(d->dtype, o, ooff + c);
+                        double err = fabs(got - ref[c]);
+                        if (!isfinite(got) || err > atol + rtol * fabs(ref[c])) {
+                            if (ok) {
+                                fprintf(stderr,
+                                        "%s: mismatch at b=%u h=%u q=%u c=%u: "
+                                        "got=%.6g ref=%.6g err=%.3e\n",
+                                        tag, bi, hi, qi, c, got, ref[c], err);
+                            }
+                            ok = 0;
+                        }
+                        if (err > worst_err) {
+                            worst_err = err;
+                            worst_ref = ref[c];
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (void)worst_ref;
+    free(ref);
+    if (!ok) {
+        fprintf(stderr, "%s: FAILED (worst_err=%.3e)\n", tag, worst_err);
+        failures++;
+    }
+    return ok;
+}
+
+static void test_plan_and_validation(void)
+{
+    bm_sdpa_desc base = {
+        .batch = 1,
+        .heads_q = 8,
+        .heads_kv = 2,
+        .seq_q = 128,
+        .seq_kv = 128,
+        .head_dim = 64,
+        .scale = 1.0f / 8.0f,
+        .causal = 1,
+        .dtype = BM_SDPA_F16,
+    };
+    bm_sdpa_plan plan = {0};
+
+    // NULL and invalid descriptor rejection.
+    CHECK(bm_sdpa_plan_make(NULL, &plan) == BM_ERR_ARG);
+    CHECK(bm_sdpa_plan_make(&base, NULL) == BM_OK);
+    CHECK(bm_sdpa_plan_make(&base, &plan) == BM_OK);
+
+    bm_sdpa_desc bad = base;
+    bad.batch = 0;
+    CHECK(bm_sdpa_plan_make(&bad, &plan) == BM_ERR_ARG);
+
+    bad = base;
+    bad.heads_q = 0;
+    CHECK(bm_sdpa_plan_make(&bad, &plan) == BM_ERR_ARG);
+
+    bad = base;
+    bad.heads_kv = 0;
+    CHECK(bm_sdpa_plan_make(&bad, &plan) == BM_ERR_ARG);
+
+    bad = base;
+    bad.heads_q = 6;
+    bad.heads_kv = 4;
+    CHECK(bm_sdpa_plan_make(&bad, &plan) == BM_ERR_ARG);
+
+    bad = base;
+    bad.heads_q = 2;
+    bad.heads_kv = 4;
+    CHECK(bm_sdpa_plan_make(&bad, &plan) == BM_ERR_ARG);
+
+    bad = base;
+    bad.seq_q = 0;
+    CHECK(bm_sdpa_plan_make(&bad, &plan) == BM_ERR_ARG);
+
+    bad = base;
+    bad.seq_kv = 0;
+    CHECK(bm_sdpa_plan_make(&bad, &plan) == BM_ERR_ARG);
+
+    uint32_t bad_dims[] = {0u, 16u, 32u, 48u, 96u, 256u};
+    for (size_t i = 0; i < sizeof bad_dims / sizeof bad_dims[0]; i++) {
+        bad = base;
+        bad.head_dim = bad_dims[i];
+        CHECK(bm_sdpa_plan_make(&bad, &plan) == BM_ERR_ARG);
+    }
+
+    bad = base;
+    bad.dtype = (bm_sdpa_dtype)99;
+    CHECK(bm_sdpa_plan_make(&bad, &plan) == BM_ERR_ARG);
+
+    float bad_scales[] = {0.0f, -0.125f, NAN, INFINITY, -INFINITY};
+    for (size_t i = 0; i < sizeof bad_scales / sizeof bad_scales[0]; i++) {
+        bad = base;
+        bad.scale = bad_scales[i];
+        CHECK(bm_sdpa_plan_make(&bad, &plan) == BM_ERR_ARG);
+    }
+
+    // Causal requires seq_kv >= seq_q.
+    bad = base;
+    bad.causal = 1;
+    bad.seq_q = 65;
+    bad.seq_kv = 64;
+    CHECK(bm_sdpa_plan_make(&bad, &plan) == BM_ERR_ARG);
+
+    // Non-causal permits seq_q > seq_kv.
+    bad.causal = 0;
+    CHECK(bm_sdpa_plan_make(&bad, &plan) == BM_OK);
+
+    // Signed-int range and multiplication overflow rejection.
+    bad = base;
+    bad.seq_kv = (uint32_t)INT32_MAX + 1u;
+    CHECK(bm_sdpa_plan_make(&bad, &plan) == BM_ERR_ARG);
+
+    bad = base;
+    bad.causal = 0;
+    bad.batch = 1000000u;
+    bad.heads_q = 1000000u;
+    bad.heads_kv = 1000000u;
+    bad.seq_q = 1000000u;
+    bad.seq_kv = 1000000u;
+    CHECK(bm_sdpa_plan_make(&bad, &plan) == BM_ERR_ARG);
+
+    // Prefill plan geometry invariants.
+    bm_sdpa_desc pf128 = {1, 32, 32, 2048, 2048, 128, 1.0f / sqrtf(128.0f), 0,
+                          BM_SDPA_F16};
+    CHECK(bm_sdpa_plan_make(&pf128, &plan) == BM_OK);
+    CHECK(plan.mode == BM_SDPA_MODE_PREFILL);
+    CHECK(plan.block_q == 64u && plan.block_kv == 32u && plan.simdgroups == 8u);
+    CHECK(plan.grid_mode == 0u && plan.scratch_bytes == 0u);
+    CHECK(plan.q_bytes == (size_t)32 * 2048 * 128 * 2);
+    CHECK(plan.kv_bytes == plan.q_bytes && plan.o_bytes == plan.q_bytes);
+
+    bm_sdpa_desc pf64_ca = {1, 16, 16, 512, 512, 64, 0.125f, 1, BM_SDPA_F16};
+    CHECK(bm_sdpa_plan_make(&pf64_ca, &plan) == BM_OK);
+    CHECK(plan.mode == BM_SDPA_MODE_PREFILL);
+    CHECK(plan.block_q == 32u && plan.simdgroups == 4u && plan.grid_mode == 1u);
+
+    bm_sdpa_desc pf32_128 = {1, 32, 32, 2048, 2048, 128, 0.088388f, 0,
+                             BM_SDPA_F32};
+    CHECK(bm_sdpa_plan_make(&pf32_128, &plan) == BM_OK);
+    CHECK(plan.mode == BM_SDPA_MODE_PREFILL);
+    CHECK(plan.block_q == 32u && plan.simdgroups == 8u);
+    CHECK(plan.q_bytes == (size_t)32 * 2048 * 128 * 4);
+
+    bm_sdpa_desc pf32_64 = {1, 16, 16, 256, 256, 64, 0.125f, 1, BM_SDPA_F32};
+    CHECK(bm_sdpa_plan_make(&pf32_64, &plan) == BM_OK);
+    CHECK(plan.mode == BM_SDPA_MODE_PREFILL);
+    CHECK(plan.block_q == 32u && plan.simdgroups == 4u);
+
+    // Split-KV decode heuristics invariants.
+    bm_sdpa_desc dec4 = {1, 32, 8, 1, 4096, 128, 1.0f / sqrtf(128.0f), 1,
+                         BM_SDPA_F16};
+    CHECK(bm_sdpa_plan_make(&dec4, &plan) == BM_OK);
+    CHECK(plan.mode == BM_SDPA_MODE_DECODE);
+    CHECK(plan.gqa_tile == 4u);
+    CHECK(plan.splits == 32u);
+    CHECK(plan.scratch_bytes > 0u);
+    CHECK(plan.q_bytes == (size_t)32 * 1 * 128 * 2);
+    CHECK(plan.kv_bytes == (size_t)8 * 4096 * 128 * 2);
+
+    // Decode with seq_kv = 1 uses 1 split.
+    bm_sdpa_desc dec1 = {1, 8, 4, 1, 1, 64, 0.125f, 1, BM_SDPA_BF16};
+    CHECK(bm_sdpa_plan_make(&dec1, &plan) == BM_OK);
+    CHECK(plan.mode == BM_SDPA_MODE_DECODE);
+    CHECK(plan.gqa_tile == 2u && plan.splits == 1u);
+
+    // Odd GQA ratio 3:1 falls back to gqa_tile == 1.
+    bm_sdpa_desc dec3 = {1, 6, 2, 1, 1024, 128, 0.088388f, 0, BM_SDPA_F16};
+    CHECK(bm_sdpa_plan_make(&dec3, &plan) == BM_OK);
+    CHECK(plan.mode == BM_SDPA_MODE_DECODE && plan.gqa_tile == 1u);
+
+    // Small multi-query decode selects split-KV mode.
+    bm_sdpa_desc dec_mq = {1, 32, 8, 4, 1024, 128, 0.088388f, 1, BM_SDPA_F16};
+    CHECK(bm_sdpa_plan_make(&dec_mq, &plan) == BM_OK);
+    CHECK(plan.mode == BM_SDPA_MODE_DECODE && plan.splits >= 1u);
+
+    // Engine NULL pointer safety.
+    CHECK(bm_sdpa_create(NULL, NULL, NULL) == BM_ERR_ARG);
+    bm_sdpa_free(NULL);
+    CHECK(bm_sdpa_prepare(NULL, &base) == BM_ERR_ARG);
+    CHECK(bm_sdpa_encode(NULL, NULL, &base, NULL, NULL, NULL, NULL) ==
+          BM_ERR_ARG);
+    CHECK(bm_sdpa_run(NULL, &base, NULL, NULL, NULL, NULL, NULL) == BM_ERR_ARG);
+}
+
+static void run_case_hw(bm_sdpa_engine *eng, id<MTLDevice> dev,
+                        const bm_sdpa_desc *d, float amp, float bias,
+                        int stress_large_logits, int full_check,
+                        const char *tag)
+{
+    @autoreleasepool {
+        bm_sdpa_plan plan;
+        CHECK(bm_sdpa_plan_make(d, &plan) == BM_OK);
+        if (bm_sdpa_plan_make(d, &plan) != BM_OK) {
+            return;
+        }
+        id<MTLBuffer> bq =
+            [dev newBufferWithLength:plan.q_bytes
+                             options:MTLResourceStorageModeShared];
+        id<MTLBuffer> bk =
+            [dev newBufferWithLength:plan.kv_bytes
+                             options:MTLResourceStorageModeShared];
+        id<MTLBuffer> bv =
+            [dev newBufferWithLength:plan.kv_bytes
+                             options:MTLResourceStorageModeShared];
+        id<MTLBuffer> bo =
+            [dev newBufferWithLength:plan.o_bytes
+                             options:MTLResourceStorageModeShared];
+        CHECK(bq != nil && bk != nil && bv != nil && bo != nil);
+        if (bq == nil || bk == nil || bv == nil || bo == nil) {
+            return;
+        }
+        size_t q_elems = (size_t)d->batch * d->heads_q * d->seq_q * d->head_dim;
+        size_t kv_elems =
+            (size_t)d->batch * d->heads_kv * d->seq_kv * d->head_dim;
+
+        if (stress_large_logits) {
+            // Craft Q and K so early KV blocks have negative logits (~ -30)
+            // and later KV blocks have large positive logits (~ +40), forcing
+            // repeated online softmax max-rescaling of O_acc.
+            fill_pattern(d->dtype, bq.contents, q_elems, 0x1234u, 0.2f, 1.0f);
+            fill_pattern(d->dtype, bv.contents, kv_elems, 0x5678u, 1.0f, 0.0f);
+            for (uint32_t bi = 0; bi < d->batch; bi++) {
+                for (uint32_t hi = 0; hi < d->heads_kv; hi++) {
+                    for (uint32_t j = 0; j < d->seq_kv; j++) {
+                        float kv_val = -2.5f + 7.5f * ((float)j /
+                                                       (float)(d->seq_kv > 1
+                                                                   ? d->seq_kv - 1
+                                                                   : 1));
+                        size_t base =
+                            (((size_t)bi * d->heads_kv + hi) * d->seq_kv + j) *
+                            d->head_dim;
+                        for (uint32_t c = 0; c < d->head_dim; c++) {
+                            float jitter =
+                                (((j * 17u + c * 31u) & 7u) - 3.5f) * 0.05f;
+                            store_elem(d->dtype, bk.contents, base + c,
+                                       kv_val + jitter);
+                        }
+                    }
+                }
+            }
+        } else {
+            fill_pattern(d->dtype, bq.contents, q_elems, 0x9e3779b9u, amp, bias);
+            fill_pattern(d->dtype, bk.contents, kv_elems, 0x2545f491u, amp,
+                         bias);
+            fill_pattern(d->dtype, bv.contents, kv_elems, 0x7f4a7c15u, amp,
+                         bias);
+        }
+        memset(bo.contents, 0xcd, plan.o_bytes);
+
+        CHECK(bm_sdpa_prepare(eng, d) == BM_OK);
+        double gpu_ns = -1.0;
+        bm_status st = bm_sdpa_run(eng, d, (__bridge void *)bq,
+                                   (__bridge void *)bk, (__bridge void *)bv,
+                                   (__bridge void *)bo, &gpu_ns);
+        CHECK(st == BM_OK);
+        CHECK(gpu_ns > 0.0);
+        if (st == BM_OK) {
+            verify_vs_cpu(d, bq.contents, bk.contents, bv.contents, bo.contents,
+                          tag, full_check);
+        }
+    }
+}
+
+static void check_mpsgraph_parity(bm_sdpa_engine *eng, id<MTLDevice> dev,
+                                  id<MTLCommandQueue> queue,
+                                  const bm_sdpa_desc *d, const char *tag)
+{
+    @autoreleasepool {
+        bm_sdpa_plan plan;
+        CHECK(bm_sdpa_plan_make(d, &plan) == BM_OK);
+        id<MTLBuffer> bq =
+            [dev newBufferWithLength:plan.q_bytes
+                             options:MTLResourceStorageModeShared];
+        id<MTLBuffer> bk =
+            [dev newBufferWithLength:plan.kv_bytes
+                             options:MTLResourceStorageModeShared];
+        id<MTLBuffer> bv =
+            [dev newBufferWithLength:plan.kv_bytes
+                             options:MTLResourceStorageModeShared];
+        id<MTLBuffer> bo_ours =
+            [dev newBufferWithLength:plan.o_bytes
+                             options:MTLResourceStorageModeShared];
+        id<MTLBuffer> bo_apple =
+            [dev newBufferWithLength:plan.o_bytes
+                             options:MTLResourceStorageModeShared];
+        CHECK(bq != nil && bk != nil && bv != nil && bo_ours != nil &&
+              bo_apple != nil);
+
+        size_t q_elems = (size_t)d->batch * d->heads_q * d->seq_q * d->head_dim;
+        size_t kv_elems =
+            (size_t)d->batch * d->heads_kv * d->seq_kv * d->head_dim;
+        fill_pattern(d->dtype, bq.contents, q_elems, 0x1111u, 1.0f, 0.0f);
+        fill_pattern(d->dtype, bk.contents, kv_elems, 0x2222u, 1.0f, 0.0f);
+        fill_pattern(d->dtype, bv.contents, kv_elems, 0x3333u, 1.0f, 0.0f);
+
+        CHECK(bm_sdpa_run(eng, d, (__bridge void *)bq, (__bridge void *)bk,
+                          (__bridge void *)bv, (__bridge void *)bo_ours,
+                          NULL) == BM_OK);
+
+        MPSDataType mdt = (d->dtype == BM_SDPA_F16)
+                              ? MPSDataTypeFloat16
+                              : ((d->dtype == BM_SDPA_BF16)
+                                     ? MPSDataTypeBFloat16
+                                     : MPSDataTypeFloat32);
+        MPSGraph *graph = [MPSGraph new];
+        NSArray<NSNumber *> *q_shape =
+            @[ @(d->batch), @(d->heads_q), @(d->seq_q), @(d->head_dim) ];
+        NSArray<NSNumber *> *kv_shape =
+            @[ @(d->batch), @(d->heads_kv), @(d->seq_kv), @(d->head_dim) ];
+        MPSGraphTensor *tq =
+            [graph placeholderWithShape:q_shape dataType:mdt name:@"q"];
+        MPSGraphTensor *tk =
+            [graph placeholderWithShape:kv_shape dataType:mdt name:@"k"];
+        MPSGraphTensor *tv =
+            [graph placeholderWithShape:kv_shape dataType:mdt name:@"v"];
+        MPSGraphTensor *tmask = nil;
+        id<MTLBuffer> bmask = nil;
+        MPSGraphTensor *tout = nil;
+
+        if (d->causal && d->seq_q > 1u) {
+            if (@available(macOS 27.0, *)) {
+                MPSGraphSDPADescriptor *sd =
+                    [MPSGraphSDPADescriptor new];
+                sd.scale = d->scale;
+                sd.isCausal = YES;
+                tout = [graph scaledDotProductAttentionWithQueryTensor:tq
+                                                             keyTensor:tk
+                                                           valueTensor:tv
+                                                            descriptor:sd
+                                                                  name:@"sdpa"];
+            } else {
+                NSArray<NSNumber *> *m_shape =
+                    @[ @1, @1, @(d->seq_q), @(d->seq_kv) ];
+                tmask = [graph placeholderWithShape:m_shape
+                                           dataType:mdt
+                                               name:@"mask"];
+                size_t me = (size_t)d->seq_q * d->seq_kv;
+                size_t es = (d->dtype == BM_SDPA_F32) ? 4u : 2u;
+                bmask = [dev newBufferWithLength:me * es
+                                         options:MTLResourceStorageModeShared];
+                int shift = (int)d->seq_kv - (int)d->seq_q;
+                for (uint32_t i = 0; i < d->seq_q; i++) {
+                    for (uint32_t j = 0; j < d->seq_kv; j++) {
+                        float mv = ((int)j <= (int)i + shift) ? 0.0f : -65504.0f;
+                        store_elem(d->dtype, bmask.contents,
+                                   (size_t)i * d->seq_kv + j, mv);
+                    }
+                }
+                tout = [graph scaledDotProductAttentionWithQueryTensor:tq
+                                                             keyTensor:tk
+                                                           valueTensor:tv
+                                                            maskTensor:tmask
+                                                                 scale:d->scale
+                                                                  name:@"sdpa"];
+            }
+        } else {
+            tout = [graph scaledDotProductAttentionWithQueryTensor:tq
+                                                         keyTensor:tk
+                                                       valueTensor:tv
+                                                        maskTensor:nil
+                                                             scale:d->scale
+                                                              name:@"sdpa"];
+        }
+
+        MPSGraphTensorData *dq =
+            [[MPSGraphTensorData alloc] initWithMTLBuffer:bq
+                                                    shape:q_shape
+                                                 dataType:mdt];
+        MPSGraphTensorData *dk =
+            [[MPSGraphTensorData alloc] initWithMTLBuffer:bk
+                                                    shape:kv_shape
+                                                 dataType:mdt];
+        MPSGraphTensorData *dv =
+            [[MPSGraphTensorData alloc] initWithMTLBuffer:bv
+                                                    shape:kv_shape
+                                                 dataType:mdt];
+        MPSGraphTensorData *dout =
+            [[MPSGraphTensorData alloc] initWithMTLBuffer:bo_apple
+                                                    shape:q_shape
+                                                 dataType:mdt];
+        NSMutableDictionary *feeds =
+            [NSMutableDictionary dictionaryWithDictionary:@{
+                tq : dq,
+                tk : dk,
+                tv : dv
+            }];
+        if (tmask != nil && bmask != nil) {
+            MPSGraphTensorData *dm = [[MPSGraphTensorData alloc]
+                initWithMTLBuffer:bmask
+                            shape:@[ @1, @1, @(d->seq_q), @(d->seq_kv) ]
+                         dataType:mdt];
+            feeds[tmask] = dm;
+        }
+        MPSCommandBuffer *mcb =
+            [MPSCommandBuffer commandBufferFromCommandQueue:queue];
+        [graph encodeToCommandBuffer:mcb
+                               feeds:feeds
+                    targetOperations:nil
+                   resultsDictionary:@{tout : dout}
+                 executionDescriptor:nil];
+        [mcb commit];
+        [mcb waitUntilCompleted];
+        CHECK(mcb.status == MTLCommandBufferStatusCompleted);
+
+        // Verify both sides against exact double-precision CPU reference and
+        // against each other.
+        int full = (q_elems <= 65536u);
+        verify_vs_cpu(d, bq.contents, bk.contents, bv.contents,
+                      bo_ours.contents, tag, full);
+        verify_vs_cpu(d, bq.contents, bk.contents, bv.contents,
+                      bo_apple.contents, tag, full);
+
+        double max_diff = 0.0;
+        for (size_t i = 0; i < q_elems; i++) {
+            double a = load_elem(d->dtype, bo_ours.contents, i);
+            double b = load_elem(d->dtype, bo_apple.contents, i);
+            double diff = fabs(a - b);
+            if (!isfinite(a) || !isfinite(b) || diff > max_diff) {
+                max_diff = diff;
+            }
+        }
+        double atol = 0.0, rtol = 0.0;
+        tol_for_dtype(d->dtype, &atol, &rtol);
+        if (!(max_diff <= atol * 2.0)) {
+            fprintf(stderr, "%s: ours vs MPSGraph max_diff=%.3e > %.3e\n", tag,
+                    max_diff, atol * 2.0);
+            failures++;
+        }
+    }
+}
+
+static void test_hw(void)
+{
+    @autoreleasepool {
+        id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
+        CHECK(dev != nil);
+        if (dev == nil) {
+            return;
+        }
+        id<MTLCommandQueue> queue = [dev newCommandQueue];
+        CHECK(queue != nil);
+
+        // Default-device creation path.
+        bm_sdpa_engine *default_eng = NULL;
+        CHECK(bm_sdpa_create(NULL, NULL, &default_eng) == BM_OK);
+        CHECK(default_eng != NULL);
+        bm_sdpa_free(default_eng);
+
+        bm_sdpa_engine *eng = NULL;
+        CHECK(bm_sdpa_create((__bridge void *)dev, (__bridge void *)queue,
+                             &eng) == BM_OK);
+        if (eng == NULL) {
+            return;
+        }
+
+        // 1. All three dtypes (F32, F16, BF16) x D=64 & D=128 x causal/non-causal.
+        bm_sdpa_dtype dtypes[] = {BM_SDPA_F32, BM_SDPA_F16, BM_SDPA_BF16};
+        uint32_t dims[] = {64u, 128u};
+        for (int ti = 0; ti < 3; ti++) {
+            for (int di = 0; di < 2; di++) {
+                uint32_t D = dims[di];
+                float sc = 1.0f / sqrtf((float)D);
+                bm_sdpa_desc d_nc = {1, 4, 4, 65, 65, D, sc, 0, dtypes[ti]};
+                bm_sdpa_desc d_ca = {1, 4, 4, 65, 65, D, sc, 1, dtypes[ti]};
+                bm_sdpa_desc d_dec = {1, 8, 2, 1, 257, D, sc, 1, dtypes[ti]};
+                char tag[96];
+                snprintf(tag, sizeof tag, "dtype=%d D=%u nc 65", (int)dtypes[ti],
+                         D);
+                run_case_hw(eng, dev, &d_nc, 1.0f, 0.0f, 0, 1, tag);
+                snprintf(tag, sizeof tag, "dtype=%d D=%u ca 65", (int)dtypes[ti],
+                         D);
+                run_case_hw(eng, dev, &d_ca, 1.0f, 0.0f, 0, 1, tag);
+                snprintf(tag, sizeof tag, "dtype=%d D=%u dec 257",
+                         (int)dtypes[ti], D);
+                run_case_hw(eng, dev, &d_dec, 1.0f, 0.0f, 0, 1, tag);
+            }
+        }
+
+        // 2. Ragged / non-multiple sequence lengths (prefill + decode + KV prefix).
+        const uint32_t ragged_n[] = {1u, 7u, 17u, 31u, 33u, 63u, 65u, 129u,
+                                     257u};
+        for (size_t i = 0; i < sizeof ragged_n / sizeof ragged_n[0]; i++) {
+            uint32_t n = ragged_n[i];
+            bm_sdpa_desc d_nc = {1, 4, 2, n, n, 128, 1.0f / sqrtf(128.0f), 0,
+                                 BM_SDPA_F16};
+            bm_sdpa_desc d_ca = {1, 4, 2, n, n, 128, 1.0f / sqrtf(128.0f), 1,
+                                 BM_SDPA_F16};
+            char tag[96];
+            snprintf(tag, sizeof tag, "ragged F16 D128 nc N=%u", n);
+            run_case_hw(eng, dev, &d_nc, 1.0f, 0.0f, 0, n <= 65u, tag);
+            snprintf(tag, sizeof tag, "ragged F16 D128 ca N=%u", n);
+            run_case_hw(eng, dev, &d_ca, 1.0f, 0.0f, 0, n <= 65u, tag);
+        }
+
+        // Large ragged KV lengths: 1025 and 2049 (prefill & decode).
+        bm_sdpa_desc ragged_big[] = {
+            {1, 4, 2, 1, 1025, 128, 1.0f / sqrtf(128.0f), 1, BM_SDPA_F16},
+            {1, 8, 2, 1, 2049, 128, 1.0f / sqrtf(128.0f), 1, BM_SDPA_F16},
+            {1, 8, 2, 1, 1025, 64, 0.125f, 1, BM_SDPA_F16},
+            {1, 4, 4, 65, 1025, 128, 1.0f / sqrtf(128.0f), 1, BM_SDPA_F16},
+            {1, 4, 2, 129, 2049, 128, 1.0f / sqrtf(128.0f), 1, BM_SDPA_F16},
+            {1, 4, 2, 17, 65, 64, 0.125f, 1, BM_SDPA_F16},
+            {1, 4, 2, 17, 65, 128, 1.0f / sqrtf(128.0f), 0, BM_SDPA_F32},
+            {1, 8, 2, 4, 513, 128, 1.0f / sqrtf(128.0f), 1, BM_SDPA_F16},
+        };
+        for (size_t i = 0; i < sizeof ragged_big / sizeof ragged_big[0]; i++) {
+            char tag[96];
+            snprintf(tag, sizeof tag, "ragged_big[%zu] Nq=%u Nkv=%u D=%u ca=%d",
+                     i, ragged_big[i].seq_q, ragged_big[i].seq_kv,
+                     ragged_big[i].head_dim, ragged_big[i].causal);
+            run_case_hw(eng, dev, &ragged_big[i], 1.0f, 0.0f, 0,
+                        ragged_big[i].seq_q <= 17u, tag);
+        }
+
+        // 3. GQA ratios 1, 2, 4, 8 and batch 1, 2, 3 (plus odd ratio 3:1).
+        bm_sdpa_desc gqa_batch[] = {
+            {2, 8, 8, 33, 33, 128, 1.0f / sqrtf(128.0f), 1, BM_SDPA_F16},
+            {2, 8, 4, 33, 65, 128, 1.0f / sqrtf(128.0f), 1, BM_SDPA_F16},
+            {3, 8, 2, 17, 33, 64, 0.125f, 1, BM_SDPA_F16},
+            {2, 8, 1, 33, 33, 128, 1.0f / sqrtf(128.0f), 0, BM_SDPA_F16},
+            {2, 8, 1, 1, 513, 128, 1.0f / sqrtf(128.0f), 1, BM_SDPA_F16},
+            {3, 6, 2, 1, 257, 128, 1.0f / sqrtf(128.0f), 1, BM_SDPA_F16},
+            {2, 8, 2, 33, 33, 128, 1.0f / sqrtf(128.0f), 1, BM_SDPA_F32},
+            {2, 8, 2, 33, 33, 64, 0.125f, 1, BM_SDPA_BF16},
+        };
+        for (size_t i = 0; i < sizeof gqa_batch / sizeof gqa_batch[0]; i++) {
+            char tag[96];
+            snprintf(tag, sizeof tag, "gqa_batch[%zu] B=%u Hq=%u Hkv=%u", i,
+                     gqa_batch[i].batch, gqa_batch[i].heads_q,
+                     gqa_batch[i].heads_kv);
+            run_case_hw(eng, dev, &gqa_batch[i], 1.0f, 0.0f, 0, 1, tag);
+        }
+
+        // 4. Numerical stress: large logits (+/- 40 forcing O_acc rescale),
+        //    all-zero inputs, negative-only inputs, and causal row-0 check.
+        for (int ti = 0; ti < 3; ti++) {
+            bm_sdpa_desc stress_pf = {1, 2, 2, 96, 128, 128,
+                                      1.0f / sqrtf(128.0f), 0, dtypes[ti]};
+            bm_sdpa_desc stress_ca = {1, 2, 2, 96, 96, 64, 0.125f, 1,
+                                      dtypes[ti]};
+            bm_sdpa_desc stress_dec = {1, 4, 1, 1, 256, 128,
+                                       1.0f / sqrtf(128.0f), 1, dtypes[ti]};
+            char tag[96];
+            snprintf(tag, sizeof tag, "stress_large_logit pf dtype=%d",
+                     (int)dtypes[ti]);
+            run_case_hw(eng, dev, &stress_pf, 0.0f, 0.0f, 1, 1, tag);
+            snprintf(tag, sizeof tag, "stress_large_logit ca dtype=%d",
+                     (int)dtypes[ti]);
+            run_case_hw(eng, dev, &stress_ca, 0.0f, 0.0f, 1, 1, tag);
+            snprintf(tag, sizeof tag, "stress_large_logit dec dtype=%d",
+                     (int)dtypes[ti]);
+            run_case_hw(eng, dev, &stress_dec, 0.0f, 0.0f, 1, 1, tag);
+        }
+
+        // All-zero and all-negative inputs.
+        bm_sdpa_desc z_desc = {1, 4, 2, 33, 65, 128, 1.0f / sqrtf(128.0f), 1,
+                               BM_SDPA_F16};
+        run_case_hw(eng, dev, &z_desc, 0.0f, 0.0f, 0, 1, "all_zero_ca");
+        run_case_hw(eng, dev, &z_desc, 0.5f, -1.5f, 0, 1, "all_negative_ca");
+        bm_sdpa_desc z_dec = {1, 4, 2, 1, 129, 128, 1.0f / sqrtf(128.0f), 1,
+                              BM_SDPA_F16};
+        run_case_hw(eng, dev, &z_dec, 0.0f, 0.0f, 0, 1, "all_zero_dec");
+        run_case_hw(eng, dev, &z_dec, 0.5f, -1.5f, 0, 1, "all_negative_dec");
+
+        // Explicit causal row-0 check (seq_q == seq_kv: row 0 sees only key 0,
+        // so O[0] must match V[0] closely).
+        {
+            bm_sdpa_desc r0 = {1, 2, 2, 64, 64, 128, 1.0f / sqrtf(128.0f), 1,
+                               BM_SDPA_F16};
+            bm_sdpa_plan plan;
+            CHECK(bm_sdpa_plan_make(&r0, &plan) == BM_OK);
+            id<MTLBuffer> bq =
+                [dev newBufferWithLength:plan.q_bytes
+                                 options:MTLResourceStorageModeShared];
+            id<MTLBuffer> bk =
+                [dev newBufferWithLength:plan.kv_bytes
+                                 options:MTLResourceStorageModeShared];
+            id<MTLBuffer> bv =
+                [dev newBufferWithLength:plan.kv_bytes
+                                 options:MTLResourceStorageModeShared];
+            id<MTLBuffer> bo =
+                [dev newBufferWithLength:plan.o_bytes
+                                 options:MTLResourceStorageModeShared];
+            fill_pattern(r0.dtype, bq.contents, plan.q_bytes / 2, 0xaaaau, 1.0f,
+                         0.0f);
+            fill_pattern(r0.dtype, bk.contents, plan.kv_bytes / 2, 0xbbbbu,
+                         1.0f, 0.0f);
+            fill_pattern(r0.dtype, bv.contents, plan.kv_bytes / 2, 0xccccu,
+                         1.0f, 0.0f);
+            CHECK(bm_sdpa_run(eng, &r0, (__bridge void *)bq,
+                              (__bridge void *)bk, (__bridge void *)bv,
+                              (__bridge void *)bo, NULL) == BM_OK);
+            for (uint32_t hi = 0; hi < r0.heads_q; hi++) {
+                size_t off = (size_t)hi * r0.seq_q * r0.head_dim;
+                for (uint32_t c = 0; c < r0.head_dim; c++) {
+                    double got = load_elem(r0.dtype, bo.contents, off + c);
+                    double want = load_elem(r0.dtype, bv.contents, off + c);
+                    CHECK(fabs(got - want) <= 2e-3);
+                }
+            }
+        }
+
+        // 5. Direct parity vs Apple MPSGraph scaledDotProductAttention.
+        bm_sdpa_desc mps_cases[] = {
+            {1, 4, 4, 128, 128, 64, 0.125f, 0, BM_SDPA_F16},
+            {1, 4, 4, 128, 128, 128, 1.0f / sqrtf(128.0f), 0, BM_SDPA_F16},
+            {1, 4, 4, 128, 128, 128, 1.0f / sqrtf(128.0f), 1, BM_SDPA_F16},
+            {1, 8, 2, 129, 129, 128, 1.0f / sqrtf(128.0f), 1, BM_SDPA_F16},
+            {1, 8, 2, 1, 1025, 128, 1.0f / sqrtf(128.0f), 1, BM_SDPA_F16},
+            {1, 4, 4, 65, 65, 128, 1.0f / sqrtf(128.0f), 1, BM_SDPA_F32},
+            {1, 4, 4, 65, 65, 128, 1.0f / sqrtf(128.0f), 0, BM_SDPA_BF16},
+        };
+        for (size_t i = 0; i < sizeof mps_cases / sizeof mps_cases[0]; i++) {
+            char tag[96];
+            snprintf(tag, sizeof tag, "mpsgraph_parity[%zu]", i);
+            check_mpsgraph_parity(eng, dev, queue, &mps_cases[i], tag);
+        }
+
+        // 6. Buffer-length boundary rejection on Q, K, V, and O.
+        {
+            bm_sdpa_desc bd = {1, 4, 2, 32, 64, 64, 0.125f, 0, BM_SDPA_F16};
+            bm_sdpa_plan plan;
+            CHECK(bm_sdpa_plan_make(&bd, &plan) == BM_OK);
+            id<MTLBuffer> ok_q =
+                [dev newBufferWithLength:plan.q_bytes
+                                 options:MTLResourceStorageModeShared];
+            id<MTLBuffer> ok_kv =
+                [dev newBufferWithLength:plan.kv_bytes
+                                 options:MTLResourceStorageModeShared];
+            id<MTLBuffer> short_q =
+                [dev newBufferWithLength:plan.q_bytes - 2u
+                                 options:MTLResourceStorageModeShared];
+            id<MTLBuffer> short_kv =
+                [dev newBufferWithLength:plan.kv_bytes - 2u
+                                 options:MTLResourceStorageModeShared];
+            CHECK(bm_sdpa_run(eng, &bd, (__bridge void *)short_q,
+                              (__bridge void *)ok_kv, (__bridge void *)ok_kv,
+                              (__bridge void *)ok_q, NULL) == BM_ERR_ARG);
+            CHECK(bm_sdpa_run(eng, &bd, (__bridge void *)ok_q,
+                              (__bridge void *)short_kv, (__bridge void *)ok_kv,
+                              (__bridge void *)ok_q, NULL) == BM_ERR_ARG);
+            CHECK(bm_sdpa_run(eng, &bd, (__bridge void *)ok_q,
+                              (__bridge void *)ok_kv, (__bridge void *)short_kv,
+                              (__bridge void *)ok_q, NULL) == BM_ERR_ARG);
+            CHECK(bm_sdpa_run(eng, &bd, (__bridge void *)ok_q,
+                              (__bridge void *)ok_kv, (__bridge void *)ok_kv,
+                              (__bridge void *)short_q, NULL) == BM_ERR_ARG);
+            id<MTLCommandBuffer> cb = [queue commandBuffer];
+            CHECK(bm_sdpa_encode(eng, (__bridge void *)cb, &bd,
+                                 (__bridge void *)short_q,
+                                 (__bridge void *)ok_kv, (__bridge void *)ok_kv,
+                                 (__bridge void *)ok_q) == BM_ERR_ARG);
+        }
+
+        bm_sdpa_free(eng);
+    }
+}
+
+int main(int argc, char **argv)
+{
+    if (argc > 1 && strcmp(argv[1], "hw") == 0) {
+        test_hw();
+    } else {
+        test_plan_and_validation();
+    }
+    if (failures != 0) {
+        fprintf(stderr, "%d check(s) failed\n", failures);
+        return EXIT_FAILURE;
+    }
+    return EXIT_SUCCESS;
+}

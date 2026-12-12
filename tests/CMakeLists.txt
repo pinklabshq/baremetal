@@ -396,3 +396,16 @@ target_link_libraries(test_qgemm PRIVATE
 set_tests_properties(test_qgemm PROPERTIES SKIP_RETURN_CODE 77)
 add_test(NAME qgemm_hw COMMAND test_qgemm hw)
 set_tests_properties(qgemm_hw PROPERTIES LABELS hw)
+
+# Descriptor validation and split-KV planner invariants need no GPU; sdpa_hw
+# verifies FP32, FP16, BF16, causal, GQA, decode, stress, and MPSGraph parity.
+bm_add_test(test_sdpa SOURCES test_sdpa.m)
+target_compile_options(test_sdpa PRIVATE
+  $<$<COMPILE_LANGUAGE:OBJC>:-fobjc-arc>)
+target_link_libraries(test_sdpa PRIVATE
+  "-framework Metal"
+  "-framework MetalPerformanceShaders"
+  "-framework MetalPerformanceShadersGraph"
+  "-framework Foundation")
+add_test(NAME sdpa_hw COMMAND test_sdpa hw)
+set_tests_properties(sdpa_hw PROPERTIES LABELS hw TIMEOUT 300)
