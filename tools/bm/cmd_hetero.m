@@ -58,6 +58,14 @@ typedef struct hetero_run {
 static bm_status run_call(const hetero_run *run, uint32_t gpu_rows,
                           bm_hetero_call *call)
 {
+    if (run->dtype == BM_GEMM_I8_I32) {
+        return bm_igemm_hetero(run->engine, run->a, run->b, run->c, gpu_rows,
+                               call);
+    }
+    if (run->dtype == BM_GEMM_I8_F32) {
+        return bm_igemm_f32_hetero(run->engine, run->a, run->b, run->c,
+                                   gpu_rows, call);
+    }
     if (run->dtype == BM_GEMM_BF16) {
         return bm_bfgemm_hetero(run->engine, run->a, run->b, run->c, gpu_rows,
                                 call);
@@ -104,6 +112,18 @@ static void fill_bf16(void *dst, size_t count, uint32_t seed)
         state ^= state << 5;
         int k = (int)(state >> 24) - 128;
         out[i] = f32_to_bf16((float)k / 128.0f);
+    }
+}
+
+static void fill_i8(void *dst, size_t count, uint32_t seed)
+{
+    int8_t *out = dst;
+    uint32_t state = seed != 0 ? seed : 1;
+    for (size_t i = 0; i < count; i++) {
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+        out[i] = (int8_t)(state & 0xffu);
     }
 }
 
@@ -408,14 +428,16 @@ static int measure_hold(hetero_run *run, unsigned seconds)
 static const char *dtype_name(bm_gemm_dtype dtype)
 {
     switch (dtype) {
+    case BM_GEMM_I8_I32:
+        return "i8-i32";
+    case BM_GEMM_I8_F32:
+        return "i8";
     case BM_GEMM_BF16:
         return "bf16";
     case BM_GEMM_F16:
         return "f16";
     case BM_GEMM_F32:
         return "f32";
-    default:
-        break;
     }
     return "?";
 }
@@ -435,6 +457,7 @@ static int study(uint64_t m, uint64_t n, uint64_t k, uint32_t swizzle,
     }
     id<MTLCommandQueue> queue = [device newCommandQueue];
     uint32_t elem_bytes = bm_gemm_dtype_bytes(dtype);
+    uint32_t out_bytes = bm_gemm_dtype_out_bytes(dtype);
     // The tile the GPU half runs: the one bm_gemm_choose picks, or the same
     // with its band of block rows set by --swizzle.
     bm_gemm_tile tile = bm_gemm_choose(m, n, k, elem_bytes);
@@ -459,12 +482,34 @@ static int study(uint64_t m, uint64_t n, uint64_t k, uint32_t swizzle,
     @autoreleasepool {
         run.a = new_buffer(device, (size_t)m * k * elem_bytes);
         run.b = new_buffer(device, (size_t)k * n * elem_bytes);
-        run.c = new_buffer(device, (size_t)m * n * elem_bytes);
+        run.c = new_buffer(device, (size_t)m * n * out_bytes);
         if (queue == nil || run.a == nil || run.b == nil || run.c == nil) {
             fprintf(stderr, "bm: hetero: cannot allocate the buffers\n");
             return 0;
         }
-        if (dtype == BM_GEMM_BF16) {
+        if (dtype == BM_GEMM_I8_I32) {
+            fill_i8(run.a.contents, (size_t)m * k, 0x9e3779b9u);
+            fill_i8(run.b.contents, (size_t)k * n, 0x2545f491u);
+            if (bm_hetero_create_i8_i32(device, queue, run.m, run.n, run.k,
+                                        swizzle != 0 ? &tile : NULL,
+                                        bm_hetero_cpu_sme_i8_i32, NULL,
+                                        &run.engine, message,
+                                        sizeof message) != BM_OK) {
+                fprintf(stderr, "bm: hetero: %s\n", message);
+                return 0;
+            }
+        } else if (dtype == BM_GEMM_I8_F32) {
+            fill_i8(run.a.contents, (size_t)m * k, 0x9e3779b9u);
+            fill_i8(run.b.contents, (size_t)k * n, 0x2545f491u);
+            if (bm_hetero_create_i8_f32(device, queue, run.m, run.n, run.k,
+                                        swizzle != 0 ? &tile : NULL,
+                                        bm_hetero_cpu_sme_i8_f32, NULL,
+                                        &run.engine, message,
+                                        sizeof message) != BM_OK) {
+                fprintf(stderr, "bm: hetero: %s\n", message);
+                return 0;
+            }
+        } else if (dtype == BM_GEMM_BF16) {
             fill_bf16(run.a.contents, (size_t)m * k, 0x9e3779b9u);
             fill_bf16(run.b.contents, (size_t)k * n, 0x2545f491u);
             if (bm_hetero_create_bf16(device, queue, run.m, run.n, run.k,
@@ -533,17 +578,18 @@ static int study(uint64_t m, uint64_t n, uint64_t k, uint32_t swizzle,
 static void hetero_usage(FILE *out)
 {
     fprintf(out,
-            "usage: bm hetero [--size MxNxK]... [--f16 | --bf16]\n"
+            "usage: bm hetero [--size MxNxK]... [--f16 | --bf16 | --i8 | "
+            "--i8-i32]\n"
             "                 [--cpu sme|accelerate] [--swizzle <n>]\n"
             "                 [--seconds <s>] [--help]\n\n"
             "%s. One product C = A B of row-major float32 (or binary16 with\n"
-            "--f16, or bfloat16 with --bf16, always accumulated strictly in\n"
-            "float32) matrices is cut by rows: the GPU's tile kernel takes\n"
-            "the first rows and our SME GEMM (or Accelerate's cblas_sgemm\n"
-            "with --cpu accelerate in float32) the rest, at the same time\n"
-            "over one MTLBuffer per matrix, joined on a shared event. The\n"
-            "engine times each half of every call and moves the split to\n"
-            "where the two halves finish together.\n\n"
+            "--f16, bfloat16 with --bf16, signed int8 -> float32 with --i8,\n"
+            "or signed int8 -> int32 with --i8-i32) matrices is cut by rows:\n"
+            "the GPU's tile kernel takes the first rows and our SME GEMM (or\n"
+            "Accelerate's cblas_sgemm with --cpu accelerate in float32) the\n"
+            "rest, at the same time over one MTLBuffer per matrix, joined on\n"
+            "a shared event. The engine times each half of every call and\n"
+            "moves the split to where the two halves finish together.\n\n"
             "The run reports each mode at every size: gpu (every row on the\n"
             "GPU), cpu (every row on the CPU) and both (the balanced split),\n"
             "with the median per call and its TFLOPS, and the GPU's mean clock\n"
@@ -559,6 +605,10 @@ static void hetero_usage(FILE *out)
             "                        float32 accumulation (default float32)\n"
             "  --bf16                run bfloat16 inputs/outputs with strict\n"
             "                        float32 accumulation (default float32)\n"
+            "  --i8                  run signed int8 inputs with exact int32\n"
+            "                        accumulation converted once to float32\n"
+            "  --i8-i32              run signed int8 inputs with exact int32\n"
+            "                        outputs\n"
             "  --cpu sme|accelerate  CPU half routine (default sme)\n"
             "  --swizzle <n>         band of block rows the GPU half's\n"
             "                        threadgroups walk one after another, 1 to\n"
@@ -578,6 +628,8 @@ int cmd_hetero(int argc, char **argv)
     int use_accelerate = 0;
     int want_f16 = 0;
     int want_bf16 = 0;
+    int want_i8 = 0;
+    int want_i8_i32 = 0;
     for (int i = 0; i < argc; i++) {
         const char *arg = argv[i];
         if (strcmp(arg, "-h") == 0 || strcmp(arg, "--help") == 0) {
@@ -590,6 +642,14 @@ int cmd_hetero(int argc, char **argv)
         }
         if (strcmp(arg, "--bf16") == 0) {
             want_bf16 = 1;
+            continue;
+        }
+        if (strcmp(arg, "--i8") == 0) {
+            want_i8 = 1;
+            continue;
+        }
+        if (strcmp(arg, "--i8-i32") == 0) {
+            want_i8_i32 = 1;
             continue;
         }
         if (i + 1 == argc) {
@@ -653,13 +713,22 @@ int cmd_hetero(int argc, char **argv)
             return 2;
         }
     }
-    if (want_f16 && want_bf16) {
+    if (want_f16 + want_bf16 + want_i8 + want_i8_i32 > 1) {
         fprintf(stderr,
-                "bm: hetero: choose at most one of --f16 and --bf16\n");
+                "bm: hetero: choose at most one of --f16, --bf16, --i8, and "
+                "--i8-i32\n");
         return 2;
     }
-    bm_gemm_dtype dtype =
-        want_bf16 ? BM_GEMM_BF16 : (want_f16 ? BM_GEMM_F16 : BM_GEMM_F32);
+    bm_gemm_dtype dtype = BM_GEMM_F32;
+    if (want_i8_i32) {
+        dtype = BM_GEMM_I8_I32;
+    } else if (want_i8) {
+        dtype = BM_GEMM_I8_F32;
+    } else if (want_bf16) {
+        dtype = BM_GEMM_BF16;
+    } else if (want_f16) {
+        dtype = BM_GEMM_F16;
+    }
     if (dtype != BM_GEMM_F32 && use_accelerate) {
         fprintf(stderr,
                 "bm: hetero: --cpu accelerate is not available with --%s\n",

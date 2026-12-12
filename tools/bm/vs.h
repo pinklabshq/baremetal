@@ -154,4 +154,14 @@ bm_status vs_gpu_prepare(const vs_request *request, vs_pair *pair,
 bm_status vs_igemm_prepare(const vs_request *request, vs_pair *pair,
                            char *message, size_t message_size);
 
+// Standalone Metal GPU int8 GEMM (BM_GEMM_I8_F32) raced head to head against
+// Apple GPU MPSMatrixMultiplication (MPSDataTypeInt8 -> Float32).
+bm_status vs_gpu_igemm_prepare(const vs_request *request, vs_pair *pair,
+                               char *message, size_t message_size);
+
+// Whole-machine int8 GEMM (bm_igemm_f32_hetero: Metal GPU int8 + CPU SME2
+// SMOPA) raced head to head against Apple GPU MPSMatrixMultiplication.
+bm_status vs_hetero_igemm_prepare(const vs_request *request, vs_pair *pair,
+                                  char *message, size_t message_size);
+
 #endif

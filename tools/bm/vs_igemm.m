@@ -13,6 +13,9 @@
 #include <string.h>
 
 #include "apple_gap.h"
+#include "gemm_plan.h"
+#include "gpu_gemm.h"
+#include "sgemm_hetero.h"
 #include "vs.h"
 
 #include <baremetal/sme.h>
@@ -24,6 +27,13 @@
 #define IGEMM_TRIAL_SAMPLES 5
 #define IGEMM_TRIAL_WARM_NS 15000000ull
 #define IGEMM_SPIN_TIMEOUT_NS 10000000000ull
+#define IGEMM_GPU_BAND 4u
+
+typedef enum igemm_kind {
+    IGEMM_SME = 0,
+    IGEMM_GPU = 1,
+    IGEMM_HETERO = 2,
+} igemm_kind;
 
 typedef enum igemm_base {
     IGEMM_BASE_WAIT = 0,
@@ -42,15 +52,27 @@ static id<MTLSharedEvent> igemm_event;
 static uint64_t igemm_signals;
 
 typedef struct igemm_state {
+    igemm_kind kind;
     uint32_t m;
     uint32_t n;
     uint32_t k;
     int corrupt;
     igemm_base base;
-    // Separate page-aligned buffers for ours (CPU SME2).
+    igemm_base ours_wait;
+    // Host pointers for ours (owned and freed for IGEMM_SME; aliases into
+    // ours_buf_* shared Metal buffers for IGEMM_GPU and IGEMM_HETERO).
     int8_t *ours_a;
     int8_t *ours_b;
     float *ours_c;
+    // Metal shared buffers and engine/pipelines for IGEMM_GPU and IGEMM_HETERO.
+    id<MTLBuffer> ours_buf_a;
+    id<MTLBuffer> ours_buf_b;
+    id<MTLBuffer> ours_buf_c;
+    bm_gemm_plan plan;
+    id<MTLComputePipelineState> pipelines[BM_GEMM_PASS_MAX];
+    id<MTLComputePipelineState> reduce;
+    id<MTLBuffer> scratch;
+    bm_hetero *hetero;
     // Separate Metal shared buffers for base (MPS GPU) with padded rowBytes.
     id<MTLBuffer> mps_a;
     id<MTLBuffer> mps_b;
@@ -63,6 +85,7 @@ typedef struct igemm_state {
     MPSMatrix *result;
     MPSMatrixMultiplication *mps;
     double gpu_median_ns;
+    double ours_gpu_median_ns;
 } igemm_state;
 
 static bm_status open_metal(char *message, size_t message_size)
@@ -158,6 +181,60 @@ static bm_status run_mps_once(const igemm_state *state, igemm_base mode,
     }
 }
 
+static bm_status run_ours_gpu_once(const igemm_state *state, igemm_base mode,
+                                   double *gpu_ns_out)
+{
+    @autoreleasepool {
+        id<MTLCommandBuffer> cb = [igemm_queue commandBuffer];
+        if (cb == nil) {
+            return BM_ERR_METAL;
+        }
+        id<MTLComputeCommandEncoder> enc =
+            state->plan.concurrent
+                ? [cb computeCommandEncoderWithDispatchType:
+                          MTLDispatchTypeConcurrent]
+                : [cb computeCommandEncoder];
+        if (enc == nil) {
+            return BM_ERR_METAL;
+        }
+        bm_gemm_encode_split(enc, state->pipelines, state->reduce, &state->plan,
+                             state->ours_buf_a, state->ours_buf_b,
+                             state->ours_buf_c, state->scratch);
+        [enc endEncoding];
+        if (mode == IGEMM_BASE_EVENT) {
+            uint64_t val = ++igemm_signals;
+            [cb encodeSignalEvent:igemm_event value:val];
+            [cb commit];
+            uint64_t deadline = bm_cpu_now_ns() + IGEMM_SPIN_TIMEOUT_NS;
+            while (igemm_event.signaledValue < val) {
+                if (bm_cpu_now_ns() > deadline) {
+                    [igemm_event waitUntilSignaledValue:val timeoutMS:1000];
+                    if (igemm_event.signaledValue < val) {
+                        return BM_ERR_GPU;
+                    }
+                    break;
+                }
+                __asm__ volatile("yield");
+            }
+            if (cb.status == MTLCommandBufferStatusError) {
+                return BM_ERR_GPU;
+            }
+            return BM_OK;
+        }
+        [cb commit];
+        [cb waitUntilCompleted];
+        if (cb.status == MTLCommandBufferStatusError) {
+            return BM_ERR_GPU;
+        }
+        if (gpu_ns_out != NULL) {
+            CFTimeInterval s = cb.GPUStartTime;
+            CFTimeInterval e = cb.GPUEndTime;
+            *gpu_ns_out = (e > s && s > 0.0) ? (e - s) * 1e9 : 0.0;
+        }
+        return BM_OK;
+    }
+}
+
 static bm_status igemm_sample(void *ctx, int side, uint32_t calls, uint64_t *ns)
 {
     igemm_state *state = ctx;
@@ -166,9 +243,17 @@ static bm_status igemm_sample(void *ctx, int side, uint32_t calls, uint64_t *ns)
         for (uint32_t i = 0; i < calls; i++) {
             bm_status status;
             if (side == VS_OURS) {
-                status = bm_sme_igemm_f32(state->m, state->n, state->k,
-                                          state->ours_a, state->ours_b,
-                                          state->ours_c, 0);
+                if (state->kind == IGEMM_GPU) {
+                    status = run_ours_gpu_once(state, state->ours_wait, NULL);
+                } else if (state->kind == IGEMM_HETERO) {
+                    status = bm_igemm_f32_hetero(
+                        state->hetero, state->ours_buf_a, state->ours_buf_b,
+                        state->ours_buf_c, BM_HETERO_BALANCE, NULL);
+                } else {
+                    status = bm_sme_igemm_f32(state->m, state->n, state->k,
+                                              state->ours_a, state->ours_b,
+                                              state->ours_c, 0);
+                }
             } else {
                 status = run_mps_once(state, state->base, NULL);
             }
@@ -187,9 +272,20 @@ static void igemm_release(void *ctx)
     if (state == NULL) {
         return;
     }
-    free(state->ours_a);
-    free(state->ours_b);
-    free(state->ours_c);
+    if (state->kind == IGEMM_SME) {
+        free(state->ours_a);
+        free(state->ours_b);
+        free(state->ours_c);
+    }
+    bm_hetero_free(state->hetero);
+    state->ours_buf_a = nil;
+    state->ours_buf_b = nil;
+    state->ours_buf_c = nil;
+    for (uint32_t p = 0; p < BM_GEMM_PASS_MAX; p++) {
+        state->pipelines[p] = nil;
+    }
+    state->reduce = nil;
+    state->scratch = nil;
     state->mps_a = nil;
     state->mps_b = nil;
     state->mps_c = nil;
@@ -262,6 +358,10 @@ static void check_entries(const igemm_state *state, int side, int *pass,
         snprintf(text, size, "exact sampled=%d failed=%llu gpu_ns=%.1f",
                  IGEMM_CHECKS, (unsigned long long)failed,
                  state->gpu_median_ns);
+    } else if (side == VS_OURS && state->ours_gpu_median_ns > 0.0) {
+        snprintf(text, size, "exact sampled=%d failed=%llu gpu_ns=%.1f",
+                 IGEMM_CHECKS, (unsigned long long)failed,
+                 state->ours_gpu_median_ns);
     } else {
         snprintf(text, size, "exact sampled=%d failed=%llu", IGEMM_CHECKS,
                  (unsigned long long)failed);
@@ -316,14 +416,55 @@ static bm_status check_exact_2048(const igemm_state *state, char *ours_text,
 
     uint64_t ours_diff = 0;
     uint64_t base_diff = 0;
+    char splits_text[64] = "";
+    if (state->kind == IGEMM_HETERO) {
+        static const uint32_t probe_splits[3] = {1024u, 700u, 1344u};
+        size_t pos = 0;
+        for (int sp = 0; sp < 3; sp++) {
+            memset(state->ours_c, 0, elems * sizeof(float));
+            bm_status st = bm_igemm_f32_hetero(
+                state->hetero, state->ours_buf_a, state->ours_buf_b,
+                state->ours_buf_c, probe_splits[sp], NULL);
+            if (st != BM_OK) {
+                free(want);
+                snprintf(message, message_size,
+                         "2048^3 hetero exact probe failed at split %u: %s",
+                         probe_splits[sp], bm_status_str(st));
+                return st;
+            }
+            for (size_t i = 0; i < elems; i++) {
+                ours_diff +=
+                    memcmp(&state->ours_c[i], &want[i], sizeof(float)) != 0;
+            }
+            if (pos < sizeof splits_text) {
+                pos += (size_t)snprintf(splits_text + pos,
+                                        sizeof splits_text - pos, "%s%u",
+                                        sp == 0 ? "" : ",", probe_splits[sp]);
+            }
+        }
+        // Leave ours_c holding a balanced call for any subsequent --corrupt.
+        bm_status st = bm_igemm_f32_hetero(state->hetero, state->ours_buf_a,
+                                           state->ours_buf_b, state->ours_buf_c,
+                                           BM_HETERO_BALANCE, NULL);
+        if (st != BM_OK) {
+            free(want);
+            return st;
+        }
+    } else {
+        for (uint32_t r = 0; r < s; r++) {
+            const float *wrow = want + (size_t)r * s;
+            const float *orow = state->ours_c + (size_t)r * s;
+            for (uint32_t j = 0; j < s; j++) {
+                ours_diff += memcmp(&orow[j], &wrow[j], sizeof(float)) != 0;
+            }
+        }
+    }
     for (uint32_t r = 0; r < s; r++) {
         const float *wrow = want + (size_t)r * s;
-        const float *orow = state->ours_c + (size_t)r * s;
         const float *brow =
             (const float *)((const uint8_t *)state->mps_c.contents +
                             (size_t)r * state->row_c);
         for (uint32_t j = 0; j < s; j++) {
-            ours_diff += memcmp(&orow[j], &wrow[j], sizeof(float)) != 0;
             base_diff += memcmp(&brow[j], &wrow[j], sizeof(float)) != 0;
         }
     }
@@ -331,9 +472,16 @@ static bm_status check_exact_2048(const igemm_state *state, char *ours_text,
 
     size_t u = strlen(ours_text);
     if (u < ours_size) {
-        snprintf(ours_text + u, ours_size - u,
-                 "; exact %u^3 elements=%zu exact_mismatches=%llu", s, elems,
-                 (unsigned long long)ours_diff);
+        if (state->kind == IGEMM_HETERO) {
+            snprintf(ours_text + u, ours_size - u,
+                     "; exact %u^3 elements=%zu gpu_rows=%s "
+                     "exact_mismatches=%llu",
+                     s, elems, splits_text, (unsigned long long)ours_diff);
+        } else {
+            snprintf(ours_text + u, ours_size - u,
+                     "; exact %u^3 elements=%zu exact_mismatches=%llu", s,
+                     elems, (unsigned long long)ours_diff);
+        }
     }
     u = strlen(base_text);
     if (u < base_size) {
@@ -395,15 +543,49 @@ static bm_status trial_mode(igemm_state *state, igemm_base mode,
     return BM_OK;
 }
 
-bm_status vs_igemm_prepare(const vs_request *request, vs_pair *pair,
-                           char *message, size_t message_size)
+static bm_status trial_ours_gpu(igemm_state *state, igemm_base mode,
+                                double *wall_ns_out, double *gpu_ns_out)
+{
+    uint64_t warmed = 0;
+    for (int w = 0; w < 3 || warmed < IGEMM_TRIAL_WARM_NS; w++) {
+        uint64_t t0 = bm_cpu_now_ns();
+        bm_status status = run_ours_gpu_once(state, mode, NULL);
+        if (status != BM_OK) {
+            return status;
+        }
+        uint64_t dt = bm_cpu_now_ns() - t0;
+        warmed += dt > 0 ? dt : 1;
+        if (w >= 256) {
+            break;
+        }
+    }
+    double walls[IGEMM_TRIAL_SAMPLES];
+    double gpus[IGEMM_TRIAL_SAMPLES];
+    for (int i = 0; i < IGEMM_TRIAL_SAMPLES; i++) {
+        double gns = 0.0;
+        uint64_t t0 = bm_cpu_now_ns();
+        bm_status status =
+            run_ours_gpu_once(state, mode, gpu_ns_out != NULL ? &gns : NULL);
+        if (status != BM_OK) {
+            return status;
+        }
+        walls[i] = (double)(bm_cpu_now_ns() - t0);
+        gpus[i] = gns;
+    }
+    qsort(walls, IGEMM_TRIAL_SAMPLES, sizeof walls[0], cmp_double);
+    *wall_ns_out = walls[IGEMM_TRIAL_SAMPLES / 2];
+    if (gpu_ns_out != NULL) {
+        qsort(gpus, IGEMM_TRIAL_SAMPLES, sizeof gpus[0], cmp_double);
+        *gpu_ns_out = gpus[IGEMM_TRIAL_SAMPLES / 2];
+    }
+    return BM_OK;
+}
+
+static bm_status prepare_igemm_kind(const vs_request *request, igemm_kind kind,
+                                    vs_pair *pair, char *message,
+                                    size_t message_size)
 {
     if (request == NULL || pair == NULL) {
-        return BM_ERR_ARG;
-    }
-    if (strcmp(request->name, "sme.igemm") != 0) {
-        snprintf(message, message_size, "unknown int8 GEMM case '%s'",
-                 request->name);
         return BM_ERR_ARG;
     }
     if (request->dim_count != 3) {
@@ -420,7 +602,7 @@ bm_status vs_igemm_prepare(const vs_request *request, vs_pair *pair,
                  request->name);
         return BM_ERR_ARG;
     }
-    if (!bm_sme_i8_present()) {
+    if (kind != IGEMM_GPU && !bm_sme_i8_present()) {
         snprintf(message, message_size,
                  "%s: CPU lacks SME2 int8 outer products", request->name);
         return BM_ERR_UNSUPPORTED;
@@ -436,15 +618,35 @@ bm_status vs_igemm_prepare(const vs_request *request, vs_pair *pair,
         snprintf(message, message_size, "%s: out of memory", request->name);
         return BM_ERR_MEMORY;
     }
+    state->kind = kind;
     state->m = (uint32_t)m;
     state->n = (uint32_t)n;
     state->k = (uint32_t)k;
     state->corrupt = request->corrupt;
     state->base = IGEMM_BASE_WAIT;
+    state->ours_wait = IGEMM_BASE_WAIT;
 
-    state->ours_a = alloc_aligned((size_t)m * k);
-    state->ours_b = alloc_aligned((size_t)k * n);
-    state->ours_c = alloc_aligned((size_t)m * n * sizeof(float));
+    if (kind == IGEMM_SME) {
+        state->ours_a = alloc_aligned((size_t)m * k);
+        state->ours_b = alloc_aligned((size_t)k * n);
+        state->ours_c = alloc_aligned((size_t)m * n * sizeof(float));
+    } else {
+        state->ours_buf_a =
+            [igemm_device newBufferWithLength:(size_t)m * k
+                                      options:MTLResourceStorageModeShared];
+        state->ours_buf_b =
+            [igemm_device newBufferWithLength:(size_t)k * n
+                                      options:MTLResourceStorageModeShared];
+        state->ours_buf_c =
+            [igemm_device newBufferWithLength:(size_t)m * n * sizeof(float)
+                                      options:MTLResourceStorageModeShared];
+        if (state->ours_buf_a != nil && state->ours_buf_b != nil &&
+            state->ours_buf_c != nil) {
+            state->ours_a = state->ours_buf_a.contents;
+            state->ours_b = state->ours_buf_b.contents;
+            state->ours_c = state->ours_buf_c.contents;
+        }
+    }
 
     state->row_a =
         [MPSMatrixDescriptor rowBytesForColumns:k dataType:MPSDataTypeInt8];
@@ -524,9 +726,79 @@ bm_status vs_igemm_prepare(const vs_request *request, vs_pair *pair,
         return BM_ERR_METAL;
     }
 
-    // Run and verify ours (CPU SME2).
-    status = bm_sme_igemm_f32(state->m, state->n, state->k, state->ours_a,
-                              state->ours_b, state->ours_c, 0);
+    if (kind == IGEMM_GPU) {
+        bm_gemm_tile tile = bm_gemm_choose(m, n, k, 1u);
+        uint32_t block_rows = (uint32_t)((m + tile.bm - 1) / tile.bm);
+        if (tile.swizzle < IGEMM_GPU_BAND && block_rows >= IGEMM_GPU_BAND) {
+            bm_gemm_tile banded = tile;
+            banded.swizzle = IGEMM_GPU_BAND;
+            if (bm_gemm_tile_check(&banded, 1u) == BM_OK) {
+                tile = banded;
+            }
+        }
+        status = bm_gemm_plan_make(m, n, k, &tile, 1u, &state->plan);
+        for (uint32_t p = 0; status == BM_OK && p < state->plan.pass_count;
+             p++) {
+            const bm_gemm_pass *pass = &state->plan.passes[p];
+            unsigned variant =
+                bm_gemm_pass_variant_dtype(&state->plan, pass, BM_GEMM_I8_F32);
+            state->pipelines[p] = bm_gemm_pipeline_dtype(
+                igemm_device, &pass->tile, BM_GEMM_I8_F32, variant, message,
+                message_size);
+            if (state->pipelines[p] == nil) {
+                status = BM_ERR_METAL;
+            }
+        }
+        size_t scratch_bytes = bm_gemm_scratch_bytes(&state->plan);
+        if (status == BM_OK && scratch_bytes > 0) {
+            state->reduce = bm_gemm_reduce_pipeline_dtype(
+                igemm_device, BM_GEMM_I8_F32, message, message_size);
+            state->scratch = [igemm_device
+                newBufferWithLength:scratch_bytes
+                            options:MTLResourceStorageModePrivate];
+            if (state->reduce == nil || state->scratch == nil) {
+                status = BM_ERR_METAL;
+            }
+        }
+        if (status == BM_OK) {
+            double our_wall[IGEMM_BASE_COUNT] = {INFINITY, INFINITY};
+            status = trial_ours_gpu(state, IGEMM_BASE_WAIT,
+                                    &our_wall[IGEMM_BASE_WAIT],
+                                    &state->ours_gpu_median_ns);
+            if (status == BM_OK) {
+                status = trial_ours_gpu(state, IGEMM_BASE_EVENT,
+                                        &our_wall[IGEMM_BASE_EVENT], NULL);
+            }
+            if (status == BM_OK) {
+                state->ours_wait =
+                    our_wall[IGEMM_BASE_EVENT] < our_wall[IGEMM_BASE_WAIT]
+                        ? IGEMM_BASE_EVENT
+                        : IGEMM_BASE_WAIT;
+                memset(state->ours_c, 0, (size_t)m * n * sizeof(float));
+                status = run_ours_gpu_once(state, state->ours_wait, NULL);
+            }
+        }
+    } else if (kind == IGEMM_HETERO) {
+        status = bm_hetero_create_i8_f32(
+            igemm_device, igemm_queue, state->m, state->n, state->k, NULL,
+            bm_hetero_cpu_sme_i8_f32, NULL, &state->hetero, message,
+            message_size);
+        for (int w = 0; status == BM_OK && w < 3; w++) {
+            status = bm_igemm_f32_hetero(state->hetero, state->ours_buf_a,
+                                         state->ours_buf_b, state->ours_buf_c,
+                                         BM_HETERO_BALANCE, NULL);
+        }
+        if (status == BM_OK) {
+            memset(state->ours_c, 0, (size_t)m * n * sizeof(float));
+            status = bm_igemm_f32_hetero(state->hetero, state->ours_buf_a,
+                                         state->ours_buf_b, state->ours_buf_c,
+                                         BM_HETERO_BALANCE, NULL);
+        }
+    } else {
+        status = bm_sme_igemm_f32(state->m, state->n, state->k, state->ours_a,
+                                  state->ours_b, state->ours_c, 0);
+    }
+
     if (status == BM_OK) {
         check_entries(state, VS_OURS, &pair->check_pass[VS_OURS],
                       pair->check[VS_OURS], sizeof pair->check[VS_OURS]);
@@ -600,4 +872,47 @@ bm_status vs_igemm_prepare(const vs_request *request, vs_pair *pair,
     pair->flops = 2.0 * (double)m * (double)n * (double)k;
     pair->calls = 1;
     return BM_OK;
+}
+
+bm_status vs_igemm_prepare(const vs_request *request, vs_pair *pair,
+                           char *message, size_t message_size)
+{
+    if (request == NULL || strcmp(request->name, "sme.igemm") != 0) {
+        if (message != NULL && message_size > 0) {
+            snprintf(message, message_size, "unknown int8 GEMM case '%s'",
+                     request != NULL && request->name != NULL ? request->name
+                                                              : "");
+        }
+        return BM_ERR_ARG;
+    }
+    return prepare_igemm_kind(request, IGEMM_SME, pair, message, message_size);
+}
+
+bm_status vs_gpu_igemm_prepare(const vs_request *request, vs_pair *pair,
+                               char *message, size_t message_size)
+{
+    if (request == NULL || strcmp(request->name, "gpu.igemm") != 0) {
+        if (message != NULL && message_size > 0) {
+            snprintf(message, message_size, "unknown int8 GEMM case '%s'",
+                     request != NULL && request->name != NULL ? request->name
+                                                              : "");
+        }
+        return BM_ERR_ARG;
+    }
+    return prepare_igemm_kind(request, IGEMM_GPU, pair, message, message_size);
+}
+
+bm_status vs_hetero_igemm_prepare(const vs_request *request, vs_pair *pair,
+                                  char *message, size_t message_size)
+{
+    if (request == NULL || strcmp(request->name, "gemm.hetero.i8") != 0) {
+        if (message != NULL && message_size > 0) {
+            snprintf(message, message_size, "unknown int8 GEMM case '%s'",
+                     request != NULL && request->name != NULL ? request->name
+                                                              : "");
+        }
+        return BM_ERR_ARG;
+    }
+    return prepare_igemm_kind(request, IGEMM_HETERO, pair, message,
+                              message_size);
 }

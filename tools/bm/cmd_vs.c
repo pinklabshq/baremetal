@@ -134,6 +134,16 @@ static const vs_case cases[] = {
     {"sme.dgemm",
      "cblas_dgemm, vDSP_mmulD, or for N, M or K of 1 cblas_dgemv or cblas_dger",
      "bm_sme_dgemm", DGEMM_SIZES, "256x256x256", vs_cpu_prepare},
+    // Standalone custom Metal GPU int8 GEMM against GPU MPSMatrixMultiplication.
+    {"gpu.igemm",
+     "MPSMatrixMultiplication (int8 -> float32)",
+     "bm_gemm_i8_f32", IGEMM_SIZES, "256x256x256", vs_gpu_igemm_prepare},
+    // Whole-machine int8 GEMM (Metal GPU int8 + CPU SME2 SMOPA) against GPU
+    // MPSMatrixMultiplication.
+    {"gemm.hetero.i8",
+     "MPSMatrixMultiplication (int8 -> float32)",
+     "bm_igemm_f32_hetero", HETERO_SIZES, "512x512x512",
+     vs_hetero_igemm_prepare},
 };
 
 #define CASE_COUNT (sizeof cases / sizeof cases[0])
