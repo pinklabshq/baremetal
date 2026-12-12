@@ -1961,6 +1961,221 @@ categories, and 66 adversarial boundary checks (including `k = 48`, large-operan
 capping at `<= 48`), zero regressions remain (worst `1.008x` time ratio on
 `32x1888x600` f32).
 
+### Post-tuning 258-pair MPS survey, k-loop pipelining, and wide unaligned float16 staging
+
+Re-running the exact 258-pair seed-51 survey (120 log-uniform shapes in
+16..4096 generated with `awk` `srand(51)` plus the 9 fixed shapes, both
+float16 and float32, `clock=gpu_timestamps`, `P15 >= 50%` only, strict float32
+accumulation `bound=acc_f32`) after the split-K, short-k, and thin-side changes
+showed that total lost time across `> 3%` losers had fallen 61.2% (3.173 ms to
+1.230 ms), while `>= 80`-threadgroup shapes now carried 74.1% of remaining lost
+time (0.911 ms across 120 pairs, with 64 by 64 blocks alone at 0.867 ms /
+70.5%) and split-K (`splits > 1`) had 0 losing pairs.
+
+**Kernel changes (`src/gpu_gemm.h`, `src/gpu_gemm.m`).** Both optimizations are
+gated behind pass-variant flags in `bm_gemm_pass_variant` and keep strict
+float32 accumulation (`bound=acc_f32`) for every float16 and float32 pass:
+
+- **Branch-free interior k-loop and cross-slice `simdgroup_load` pipelining
+  (`BM_GEMM_FAST_K`).** On 2-stage tiles with `bm >= 16`, `bn >= 16`, `k > 32`,
+  and `BM_GEMM_EDGE_K == 0`, interior blocks (`inside_m && inside_n`, plus the
+  per-vector interior loop when `BM_GEMM_RAGGED` is set) execute a branch-free
+  `full_steps` loop before handing off to the generic tail step. On aligned
+  whole-multiple 64 by 64 float16 tiles (`A_VECS == 1 && B_VECS == 1`,
+  `pad == 8`, non-split, non-ragged, `BM_GEMM_EDGE_VEC == 0`), unrolling the
+  two ping-pong stages 2x avoids stage toggle overhead (`1024^3` 296.7 us,
+  `2048^3` 2275.2 us, `4096^3` 17776.5 us = `1.017x` MPS). Whenever
+  `A_VECS > 1 || B_VECS > 1` (all float32 64 by 64 by 16 tiles and unaligned
+  float16 tiles), 2x stage unrolling or pointer mutation pushed register
+  pressure over a cliff (`4096^3` float32 lost 2.1% and unaligned float16 lost
+  3.5%), so all other `BM_GEMM_FAST_K` passes keep a 1x `current ^= 1` loop
+  with zero-extra-accumulator cross-slice `simdgroup_load` pipelining
+  (`GEMM_MULTIPLY_ALL_KK`, double-buffering `b0`/`b1` and reloading `a_i` for
+  `kk + 8` immediately after the last `j` FMA uses it). Gating `k > 32` avoids
+  prologue overhead on short-k shapes (`2048x2048x16` float16 stays at
+  `1.061x` MPS), and `bm >= 16 && bn >= 16` leaves 8-wide skinny tiles on the
+  exact prior shader.
+- **Wide unaligned float16 staging (`BM_GEMM_WIDE_STAGE`, `BM_GEMM_ALIGN_A8`,
+  `BM_GEMM_ALIGN_B8`).** All six largest non-fixed float16 survey losses had
+  `k % 8 != 0 || n % 8 != 0` and fell back to `pad = 4` (`A_VECS = 2`,
+  `B_VECS = 2`). Above `BM_GEMM_TINY_FLOPS` on tiles with `pad == 4`,
+  `bm >= 32`, `bn >= 32`, and `bk % 8 == 0 && bn % 8 == 0` (when
+  `pad_smem = 8` fits `BM_GEMM_THREADGROUP_BYTES`), the kernel stages 8 halfs
+  per thread into an 8-padded threadgroup buffer using 16-byte `half8` loads on
+  whichever operand is 8-aligned (`k % 8 == 0` for A, `n % 8 == 0 && col0 % 8 == 0`
+  for B) and two `packed_half4` loads on any unaligned operand, while keeping
+  `tile->pad == 4` in `bm_gemm_plan`. Combined with `BM_GEMM_FAST_K`, this
+  lifts the top six unaligned float16 survey shapes by 3.0 to 5.4%.
+
+**Rejected kernel and tile levers (measured on P15, not kept).**
+
+- **Transposed A stage** (`bk x (bm + pad)` with `simdgroup_load(..., true)`):
+  2.6 to 7.6% slower across both precisions due to scatter store overhead.
+- **Direct device `simdgroup_load` without threadgroup staging**: 3.5 to 46.1%
+  slower across `256^3..2048^3` (`512^3` -46.1%, `256^3` -12.8%, `1024^3`
+  -7.8%, `2048^3` -6.9%).
+- **Epilogue barrier trim and `float4` reads in `store_band`**: 0.0 to 1.3%
+  slower.
+- **Standalone inner-loop schedules without `BM_GEMM_FAST_K`** (register
+  double-buffered `b`, preload-all `a`/`b`, `b`-outer, interleaved `a`/`b`):
+  -1.4% to +0.9%; only the zero-extra-accumulator cross-slice pipeline won
+  consistently.
+- **Swizzle `2, 4, 8`** on `1024^3..4096^3` (both precisions): flat within
+  0.1%.
+- **Wider or deeper tiles** (`128x64x16`, `64x128x16`, `64x64x32` 1/2-stage,
+  `32x64x32`, `64x32x32`, `64x64x16` 1-stage or `pad = 0`): all slower than
+  the planner's selection across `256^3..4096^3`.
+
+**Planner changes (`src/gemm_plan.h`, `src/gemm_plan.c`):**
+
+- **40 to 79 block coarse grids (`BM_GEMM_MID_EDGE = 25`) and concurrent
+  32 by 32 narrow-edge splits (`BM_GEMM_NARROW32_PAD = 0.10`).** In
+  `grid_tile`, coarse 64 by 64 grids below 80 blocks halve to 32 by 32 on
+  2-block-thin shapes (`rows == 2 || cols == 2`, `f32` or `k > 128`, keeping
+  exact-multiple `m == 128`/`n == 128` float32 grids from 60 blocks up with
+  operands past `BM_GEMM_L2_BYTES` such as `128x2400x1600` on 64 by 64) and on
+  at least 3 by 3 grids (`f32` or `k > 256`) whose edges are 0 or at least 25
+  wide (keeping narrow edges like `272x600` and `400x600` on 64 by 64, and
+  requiring both operands inside `BM_GEMM_L2_BYTES` from 60 blocks up so
+  DRAM-streaming `939x302x2662` float32 stays on 64 by 64). In
+  `bm_gemm_plan_make`, 2-stage 32 by 32 tiles past `BM_GEMM_TINY_FLOPS` with a
+  narrow edge, at least 10% padded area, and operands inside
+  `BM_GEMM_FEW_BYTES` split their edge passes concurrently (`346x666x1886`
+  +21.1% / +16.9%, `106x1310x926` +20.5% / +24.7%, `73x1426x296` +29.8% /
+  +32.3%, `516x203x2846` +9.8% / +15.7%, `208x528x200` +19.3% / +15.0% beating
+  MPS in float16).
+- **Low-block float16 `16x16x32` and float32 split-K thresholds.** Inside
+  512 by 512, float16 grids up to 30 blocks of 32 take `16x16x32` (`sg = 2x2`)
+  for `k` in `160..511` below 20 blocks and `160..1024` from 20 blocks up
+  (leaving all existing `k >= 512` `< 20`-block split-K shapes untouched, where
+  8-way split-K on `32x32x32` beats unsplit ragged `16x16x32` by 13 to 18.5% on
+  `110x110x1000` and `100x120x1000`), cutting `26x47x356` by 39.4%,
+  `19x133x333` by 37.3%, and `123x139x825` by 38.5% (all beating MPS by 1.13x
+  to 1.14x). In float32, lowering split-K `min_k` to 300 for idle `< 20`-block
+  grids and 1-simdgroup `8x8x16` grids below 80 blocks (with `min_slice = 64`
+  for `k < 512` on tiny grids) and to 700 for 20 to 25 block grids lifts
+  `26x47x356` by 23.6%, `19x133x333` by 17.9%, `123x139x825` by 23.6%, and
+  `51x33x975` by 57.2%.
+- **Tiny-FLOP thin sides and light short-k float32 (`BM_GEMM_SHORT_K_F32 = 60`,
+  `BM_GEMM_SHORT_K_F32_FLOPS = 80000000`).** Inside `BM_GEMM_TINY_FLOPS`,
+  4-simdgroup `16x32` / `32x16` widens from thin sides `<= 32` to `<= 80` when
+  `fine.bm == 16 && fine.bk == 16 && k >= 32` (`59x652x106` +19.2% / +20.1%,
+  `531x48x275` +19.2% / +21.7%), and from `k >= 24` on thin sides `<= 32` when
+  `bk = 16` leaves no wasted 8-slice tail (`k % 16 == 0 || k % 16 > 8`,
+  keeping `22x2279x50` float32 on `16x16x8`). Light short-k float32 shapes up
+  to 80 MFLOP with `k <= 60` (`k != 48`, where `64x64x16` has zero k-tail and
+  half the k-steps, keeping `900x900x48` on 64 by 64) and `C` inside
+  `BM_GEMM_FEW_BYTES` (leaving huge output shapes like `1855x3750x2` on 64 by
+  64) take single-stage `32x32x8` (`sg = 2x1`), cutting `2420x154x56` float32
+  by 31.2% and `1024x1024x32/16` by 8.6 to 13.9%.
+
+**258-pair seed-51 survey scoreboard (`clock=gpu_timestamps`, `P15 >= 50%`):**
+
+| metric | initial baseline | post-split-K / short-k (`828a21f`) | current |
+|---|---:|---:|---:|
+| beating MPS (`> 1.00`) | 17 / 258 (6.6%) | 51 / 258 (19.8%) | **84 / 258 (32.6%)** |
+| within 3% (`0.97..1.00`) | 14 / 258 (5.4%) | 20 / 258 (7.8%) | **37 / 258 (14.3%)** |
+| beating or within 3% | 31 / 258 (12.0%) | 71 / 258 (27.5%) | **121 / 258 (46.9%)** |
+| losing `> 3%` (`< 0.97`) | 227 / 258 (88.0%) | 187 / 258 (72.5%) | **137 / 258 (53.1%)** |
+| lost time (`> 3%` losers) | 3.173 ms | 1.230 ms (-61.2%) | **0.385 ms (-87.9%)** |
+| net time across all 258 pairs | +3.420 ms | +1.208 ms | **-0.155 ms (ahead of MPS)** |
+| median `MPS/ours` (all 258) | 0.833 | 0.921 | **0.962** |
+| geomean `MPS/ours` (all 258) | 0.776 | 0.912 | **0.966** |
+| worst `MPS/ours` | 0.198 | 0.641 | **0.667** |
+| `64x64` losing `> 3%` | — | 49 pairs / 0.867 ms | **19 pairs / 0.136 ms** |
+| `< 80` tg losing `> 3%` | 106 pairs / 1.913 ms | 67 pairs / 0.319 ms | **45 pairs / 0.106 ms** |
+| `>= 80` tg losing `> 3%` | 121 pairs / 1.260 ms | 120 pairs / 0.911 ms | **92 pairs / 0.279 ms** |
+| split-K (`splits > 1`) losing `> 3%` | — | 0 pairs / 0.000 ms | **0 pairs / 0.000 ms** |
+
+**Interleaved P15 A/B against `828a21f` and `MPSMatrixMultiplication`** (4
+alternating pairs per side, `1024x1024x1024` control at start and end of every
+batch at `+2.65%..+2.68%` f16 / `+1.60%` f32, all `check=pass`, `bound=acc_f32`):
+
+Fixed and reference shapes (`8x4096x4096` verified with 6-pair 2-way A/B at
+`121.47 -> 120.36 us` f16 / `236.45 -> 236.50 us` f32, identical shader):
+
+| shape | prec | `828a21f` | current | MPS | delta | MPS/current |
+|---|---|---:|---:|---:|---:|---:|
+| 256^3 | f16 | 12.00 us | **11.21 us** | 10.35 us | +6.60% | 0.924 |
+| 256^3 | f32 | 12.59 us | **12.23 us** | 13.02 us | +2.90% | **1.065** |
+| 512^3 | f16 | 45.31 us | **42.92 us** | 42.52 us | +5.29% | 0.991 |
+| 512^3 | f32 | 54.00 us | **51.17 us** | 50.83 us | +5.25% | 0.993 |
+| 520^3 | f16 | 53.24 us | **51.19 us** | 47.73 us | +3.85% | 0.932 |
+| 520^3 | f32 | 58.75 us | **57.50 us** | 55.81 us | +2.13% | 0.971 |
+| 600^3 | f16 | 76.88 us | **74.83 us** | 68.88 us | +2.66% | 0.920 |
+| 600^3 | f32 | 89.33 us | **86.75 us** | 84.00 us | +2.89% | 0.968 |
+| 1000^3 | f16 | 303.40 us | **297.71 us** | 286.00 us | +1.87% | 0.961 |
+| 1000^3 | f32 | 335.62 us | **332.49 us** | 329.28 us | +0.93% | 0.990 |
+| 1024^3 | f16 | 304.83 us | **296.67 us** | 296.19 us | +2.68% | 0.998 |
+| 1024^3 | f32 | 338.45 us | **333.04 us** | 330.42 us | +1.60% | 0.992 |
+| 2048^3 | f16 | 2319.33 us | **2275.19 us** | 2268.49 us | +1.90% | 0.997 |
+| 2048^3 | f32 | 2577.50 us | **2549.78 us** | 2516.45 us | +1.08% | 0.987 |
+| 2049^3 | f16 | 2397.75 us | **2330.68 us** | 2700.42 us | +2.80% | **1.159** |
+| 2049^3 | f32 | 2716.92 us | **2628.18 us** | 2634.46 us | +3.27% | **1.002** |
+| 4096^3 | f16 | 18079.75 us | **17776.50 us** | 18078.81 us | +1.68% | **1.017** |
+| 4096^3 | f32 | 20134.71 us | **20032.75 us** | 19907.54 us | +0.51% | 0.994 |
+| 4097^3 | f16 | 18547.77 us | **18107.10 us** | 19094.06 us | +2.38% | **1.055** |
+| 4097^3 | f32 | 21607.44 us | **20700.83 us** | 20889.42 us | +4.20% | **1.009** |
+| 4096x4096x17 | f16 | 162.73 us | **160.28 us** | 158.36 us | +1.50% | 0.988 |
+| 2048x2048x34 | f16 | 67.29 us | **65.38 us** | 62.50 us | +2.85% | 0.956 |
+| 2048x2048x40 | f16 | 65.02 us | **63.30 us** | 62.31 us | +2.64% | 0.984 |
+| 110x3732x1928 | f16 | 266.65 us | **253.00 us** | 253.84 us | +5.12% | **1.003** |
+| 110x3732x1928 | f32 | 294.27 us | **285.09 us** | 275.60 us | +3.12% | 0.967 |
+| 28x2576x1193 | f16 | 48.38 us | **44.77 us** | 48.75 us | +7.45% | **1.089** |
+
+Top targeted survey shapes (all 34 pairs won 4/4 alternations):
+
+| shape | prec | `828a21f` | current | MPS | delta | MPS/current |
+|---|---|---:|---:|---:|---:|---:|
+| 2234x1248x2148 | f16 | 1737.84 us | **1678.09 us** | 1648.09 us | +3.44% | 0.982 |
+| 2234x1248x2148 | f32 | 1899.37 us | **1873.08 us** | 1836.22 us | +1.38% | 0.980 |
+| 2358x868x2780 | f16 | 1697.19 us | **1647.03 us** | 1632.92 us | +2.96% | 0.991 |
+| 2358x868x2780 | f32 | 1854.66 us | **1821.60 us** | 1845.73 us | +1.78% | **1.013** |
+| 809x2940x1192 | f16 | 848.15 us | **817.27 us** | 799.31 us | +3.64% | 0.978 |
+| 809x2940x1192 | f32 | 922.42 us | **905.68 us** | 886.20 us | +1.81% | 0.978 |
+| 2638x417x1667 | f16 | 599.85 us | **573.84 us** | 552.84 us | +4.34% | 0.963 |
+| 2638x417x1667 | f32 | 664.00 us | **640.08 us** | 624.92 us | +3.60% | 0.976 |
+| 1583x3302x265 | f16 | 429.57 us | **406.42 us** | 398.50 us | +5.39% | 0.981 |
+| 1583x3302x265 | f32 | 465.92 us | **450.41 us** | 462.14 us | +3.33% | **1.026** |
+| 1971x1068x308 | f16 | 212.52 us | **201.62 us** | 192.36 us | +5.13% | 0.954 |
+| 1971x1068x308 | f32 | 225.11 us | **221.62 us** | 217.99 us | +1.55% | 0.984 |
+| 516x203x2846 | f16 | 149.42 us | **134.71 us** | 111.15 us | +9.84% | 0.825 |
+| 516x203x2846 | f32 | 173.45 us | **146.17 us** | 124.33 us | +15.73% | 0.851 |
+| 346x666x1886 | f16 | 192.40 us | **151.80 us** | 148.97 us | +21.10% | 0.981 |
+| 346x666x1886 | f32 | 211.65 us | **175.81 us** | 163.53 us | +16.93% | 0.930 |
+| 106x1310x926 | f16 | 69.05 us | **54.90 us** | 54.69 us | +20.50% | 0.996 |
+| 106x1310x926 | f32 | 82.29 us | **61.95 us** | 58.79 us | +24.72% | 0.949 |
+| 73x1426x296 | f16 | 25.45 us | **17.85 us** | 18.23 us | +29.84% | **1.021** |
+| 73x1426x296 | f32 | 28.62 us | **19.38 us** | 19.88 us | +32.31% | **1.026** |
+| 2420x154x56 | f32 | 23.79 us | **16.38 us** | 14.96 us | +31.17% | 0.913 |
+| 123x139x825 | f16 | 25.10 us | **15.44 us** | 17.58 us | +38.51% | **1.139** |
+| 123x139x825 | f32 | 27.42 us | **20.96 us** | 18.92 us | +23.56% | 0.903 |
+| 26x47x356 | f16 | 13.10 us | **7.94 us** | 8.94 us | +39.43% | **1.126** |
+| 26x47x356 | f32 | 10.69 us | **8.17 us** | 9.27 us | +23.59% | **1.135** |
+| 19x133x333 | f16 | 12.33 us | **7.73 us** | 8.77 us | +37.33% | **1.135** |
+| 19x133x333 | f32 | 10.15 us | **8.33 us** | 9.94 us | +17.86% | **1.192** |
+| 59x652x106 | f16 | 9.12 us | **7.38 us** | 6.33 us | +19.18% | 0.859 |
+| 59x652x106 | f32 | 9.66 us | **7.72 us** | 7.10 us | +20.06% | 0.920 |
+| 531x48x275 | f16 | 12.25 us | **9.90 us** | 8.65 us | +19.22% | 0.874 |
+| 531x48x275 | f32 | 12.51 us | **9.79 us** | 9.39 us | +21.73% | 0.959 |
+| 208x528x200 | f16 | 15.79 us | **12.75 us** | 13.17 us | +19.26% | **1.033** |
+| 208x528x200 | f32 | 16.92 us | **14.38 us** | 14.04 us | +15.02% | 0.977 |
+
+Across 60,000 log-uniform random shapes (120,000 pairs, seeds 5656 and 5657)
+comparing every pass of the old and new planners side by side, 0 of 28
+fixed-shape pairs change, 10,403 of 120,000 random pairs (8.67%, seed 5657)
+change across 74 transition buckets, and 0 invariant violations occur. In
+interleaved P15 A/B across 67 seed-5656 random/boundary pairs, 32 fresh
+seed-5657 random changed-bucket pairs, and 57 adversarial boundary probes
+(after tightening the `C <= 16 MiB`, `>= 60`-block L2, `k % 16`, `k != 48`
+short-k f32, and `>= 20`-block low-block f16 guards on `1855x3750x2`,
+`939x302x2662`, `22x2279x50`, `110x110x1000`, `100x120x1000`, `128x2400x1600`,
+and `900x900x48`), all changed and boundary pairs run level to +237% faster
+(`107x13x1951` f32 `3.37x`, `59x43x940` f32 `2.02x`, `42x604x532` f16 `1.83x`,
+`15x78x1997` f32 +73.5%, `26x44x1205` f32 +63.0%, `51x33x975` f32 +57.2%,
+`25x41x755` f32 +44.6%, `368x38x1845` f32 +43.3%, `41x348x1412` f32 +41.0%,
+`89x1273x1066` f16 +35.6%) with zero regressions.
+
 ## Gap to peak
 
 Against the FMA peaks measured by `peak.f32` (7.85 TFLOPS) and `peak.f16`
