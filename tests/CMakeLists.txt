@@ -289,7 +289,8 @@ if(NOT CMAKE_C_FLAGS MATCHES "-fsanitize" AND NOT BM_SANITIZE)
     COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/check_streaming.sh
             $<TARGET_FILE:baremetal> $<TARGET_FILE:bm> $<TARGET_FILE:test_sme>
             $<TARGET_FILE:test_hgemm> $<TARGET_FILE:test_bfgemm>
-            $<TARGET_FILE:test_igemm> $<TARGET_FILE:test_dgemm>)
+            $<TARGET_FILE:test_igemm> $<TARGET_FILE:test_dgemm>
+            $<TARGET_FILE:test_qgemm>)
   set_tests_properties(sme_streaming_only PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 # The listings under tests/sme say the check itself works: it must reject SVE
@@ -378,3 +379,20 @@ target_link_libraries(test_igemm_hetero PRIVATE
   "-framework Foundation")
 add_test(NAME igemm_hetero_hw COMMAND test_igemm_hetero hw)
 set_tests_properties(igemm_hetero_hw PROPERTIES LABELS hw)
+
+# W4A16 quantized GEMM/GEMV checks cover CPU NEON/SME2 argument validation,
+# group sizes 32/64/128, symmetric and affine modes, multi-pass K, and 6-thread
+# TSan stress; qgemm_hw covers GPU, whole-machine hetero, private-buffer
+# rejection, and MPSGraph dequantization and matmul parity.
+bm_add_test(test_qgemm SOURCES test_qgemm.m)
+target_include_directories(test_qgemm PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_compile_options(test_qgemm PRIVATE
+  $<$<COMPILE_LANGUAGE:OBJC>:-fobjc-arc>)
+target_link_libraries(test_qgemm PRIVATE
+  "-framework Metal"
+  "-framework MetalPerformanceShaders"
+  "-framework MetalPerformanceShadersGraph"
+  "-framework Foundation")
+set_tests_properties(test_qgemm PROPERTIES SKIP_RETURN_CODE 77)
+add_test(NAME qgemm_hw COMMAND test_qgemm hw)
+set_tests_properties(qgemm_hw PROPERTIES LABELS hw)
