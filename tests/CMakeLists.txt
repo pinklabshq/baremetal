@@ -289,7 +289,7 @@ if(NOT CMAKE_C_FLAGS MATCHES "-fsanitize" AND NOT BM_SANITIZE)
     COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/check_streaming.sh
             $<TARGET_FILE:baremetal> $<TARGET_FILE:bm> $<TARGET_FILE:test_sme>
             $<TARGET_FILE:test_hgemm> $<TARGET_FILE:test_bfgemm>
-            $<TARGET_FILE:test_igemm>)
+            $<TARGET_FILE:test_igemm> $<TARGET_FILE:test_dgemm>)
   set_tests_properties(sme_streaming_only PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 # The listings under tests/sme say the check itself works: it must reject SVE
@@ -359,3 +359,8 @@ target_link_libraries(test_igemm PRIVATE
 set_tests_properties(test_igemm PROPERTIES SKIP_RETURN_CODE 77)
 add_test(NAME igemm_hw COMMAND test_igemm hw)
 set_tests_properties(igemm_hw PROPERTIES LABELS hw)
+
+# Double-precision SME2 CPU checks cover exact and non-exact FP64 accumulation,
+# non-multiple boundaries, multi-pass k, busy-pool fallback, and concurrency.
+bm_add_test(test_dgemm SOURCES test_dgemm.c)
+set_tests_properties(test_dgemm PROPERTIES SKIP_RETURN_CODE 77)
