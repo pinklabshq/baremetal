@@ -32,9 +32,10 @@ const char cmd_hetero_summary[] =
 #define HETERO_WINDOW_NS 2000000000ull
 #define HETERO_WINDOWS 64
 
-// The CPU half of the split product, the same call bm vs races.
-static bm_status cpu_gemm(void *ctx, uint32_t rows, uint32_t n, uint32_t k,
-                          const float *a, const float *b, float *c)
+// Optional Accelerate CPU half selected with --cpu accelerate.
+static bm_status cblas_cpu_gemm(void *ctx, uint32_t rows, uint32_t n,
+                                uint32_t k, const float *a, const float *b,
+                                float *c)
 {
     (void)ctx;
     cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans, (int)rows, (int)n,
@@ -356,7 +357,7 @@ static int measure_hold(hetero_run *run, unsigned seconds)
 }
 
 static int study(uint64_t m, uint64_t n, uint64_t k, uint32_t swizzle,
-                 unsigned seconds)
+                 unsigned seconds, int use_accelerate)
 {
     if (m == 0 || n == 0 || k == 0 || m > (1u << 30) || n > (1u << 30) ||
         k > (1u << 30)) {
@@ -385,6 +386,8 @@ static int study(uint64_t m, uint64_t n, uint64_t k, uint32_t swizzle,
                       .n = (uint32_t)n,
                       .k = (uint32_t)k,
                       .flops = 2.0 * (double)m * (double)n * (double)k};
+    bm_hetero_cpu_gemm cpu =
+        use_accelerate ? cblas_cpu_gemm : bm_hetero_cpu_sme;
     char message[256] = "";
     int ok = 0;
     @autoreleasepool {
@@ -398,7 +401,7 @@ static int study(uint64_t m, uint64_t n, uint64_t k, uint32_t swizzle,
         bm_apple_fill(run.a.contents, (size_t)m * k, 0x9e3779b9u);
         bm_apple_fill(run.b.contents, (size_t)k * n, 0x2545f491u);
         if (bm_hetero_create(device, queue, run.m, run.n, run.k,
-                             swizzle != 0 ? &tile : NULL, cpu_gemm, NULL,
+                             swizzle != 0 ? &tile : NULL, cpu, NULL,
                              &run.engine, message, sizeof message) != BM_OK) {
             fprintf(stderr, "bm: hetero: %s\n", message);
             return 0;
@@ -407,10 +410,11 @@ static int study(uint64_t m, uint64_t n, uint64_t k, uint32_t swizzle,
         // one it picks for a memory-bound neighbour.
         bm_gemm_tile engine_tile = bm_hetero_tile(run.engine);
         printf("hetero tile bm=%u bn=%u bk=%u simdgroups=%ux%u pad=%u swizzle=%u"
-               " stages=%u\n",
+               " stages=%u cpu=%s\n",
                engine_tile.bm, engine_tile.bn, engine_tile.bk,
                engine_tile.sg_m, engine_tile.sg_n, engine_tile.pad,
-               engine_tile.swizzle, engine_tile.stages);
+               engine_tile.swizzle, engine_tile.stages,
+               use_accelerate ? "accelerate" : "sme");
         double tflops[3] = {0.0, 0.0, 0.0};
         uint32_t splits[3] = {run.m, 0, BM_HETERO_BALANCE};
         const char *names[3] = {"gpu", "cpu", "both"};
@@ -440,14 +444,14 @@ static int study(uint64_t m, uint64_t n, uint64_t k, uint32_t swizzle,
 static void hetero_usage(FILE *out)
 {
     fprintf(out,
-            "usage: bm hetero [--size MxNxK]... [--swizzle <n>] [--seconds <s>]"
-            " [--help]\n\n"
+            "usage: bm hetero [--size MxNxK]... [--cpu sme|accelerate]\n"
+            "                 [--swizzle <n>] [--seconds <s>] [--help]\n\n"
             "%s. One product C = A B of row-major float32 matrices is cut by\n"
-            "rows: the GPU's tile kernel takes the first rows and Accelerate's\n"
-            "cblas_sgemm the rest, at the same time over one MTLBuffer per\n"
-            "matrix, joined on a shared event. The engine times each half of\n"
-            "every call and moves the split to where the two rates finish\n"
-            "together.\n\n"
+            "rows: the GPU's tile kernel takes the first rows and our SME\n"
+            "SGEMM (or Accelerate's cblas_sgemm with --cpu accelerate) the\n"
+            "rest, at the same time over one MTLBuffer per matrix, joined on\n"
+            "a shared event. The engine times each half of every call and\n"
+            "moves the split to where the two halves finish together.\n\n"
             "The run reports each mode at every size: gpu (every row on the\n"
             "GPU), cpu (every row on the CPU) and both (the balanced split),\n"
             "with the median per call and its TFLOPS, and the GPU's mean clock\n"
@@ -457,13 +461,15 @@ static void hetero_usage(FILE *out)
             "leaves a memory-bound workload. A hold then runs the balanced\n"
             "split for --seconds seconds in 2 s windows and reports where the\n"
             "rate, the GPU's clock and its power sat.\n\n"
-            "  --size MxNxK   a product to study (repeatable, default\n"
-            "                 4096x4096x4096)\n"
-            "  --swizzle <n>  band of block rows the GPU half's threadgroups\n"
-            "                 walk one after another, 1 to 64 (default: the one\n"
-            "                 bm_gemm_choose picks)\n"
-            "  --seconds <s>  seconds the hold runs for, 0 for none (default\n"
-            "                 60)\n",
+            "  --size MxNxK          a product to study (repeatable, default\n"
+            "                        4096x4096x4096)\n"
+            "  --cpu sme|accelerate  CPU half routine (default sme)\n"
+            "  --swizzle <n>         band of block rows the GPU half's\n"
+            "                        threadgroups walk one after another, 1 to\n"
+            "                        64 (default: 4, or fewer if the grid is\n"
+            "                        shorter)\n"
+            "  --seconds <s>         seconds the hold runs for, 0 for none\n"
+            "                        (default 60)\n",
             cmd_hetero_summary);
 }
 
@@ -473,6 +479,7 @@ int cmd_hetero(int argc, char **argv)
     int size_count = 0;
     uint32_t swizzle = 0;
     unsigned seconds = 60;
+    int use_accelerate = 0;
     for (int i = 0; i < argc; i++) {
         const char *arg = argv[i];
         if (strcmp(arg, "-h") == 0 || strcmp(arg, "--help") == 0) {
@@ -498,6 +505,17 @@ int cmd_hetero(int argc, char **argv)
                 sizes[size_count][d] = dims[d];
             }
             size_count++;
+        } else if (strcmp(arg, "--cpu") == 0) {
+            if (strcmp(value, "sme") == 0) {
+                use_accelerate = 0;
+            } else if (strcmp(value, "accelerate") == 0) {
+                use_accelerate = 1;
+            } else {
+                fprintf(stderr,
+                        "bm: hetero: --cpu wants sme or accelerate, not '%s'\n",
+                        value);
+                return 2;
+            }
         } else if (strcmp(arg, "--swizzle") == 0) {
             char *end = NULL;
             unsigned long parsed = strtoul(value, &end, 10);
@@ -535,7 +553,8 @@ int cmd_hetero(int argc, char **argv)
         size_count = 1;
     }
     for (int s = 0; s < size_count; s++) {
-        if (!study(sizes[s][0], sizes[s][1], sizes[s][2], swizzle, seconds)) {
+        if (!study(sizes[s][0], sizes[s][1], sizes[s][2], swizzle, seconds,
+                   use_accelerate)) {
             return EXIT_FAILURE;
         }
     }

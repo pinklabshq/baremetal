@@ -723,9 +723,8 @@ static id<MTLBuffer> new_buffer(size_t bytes)
                                       options:MTLResourceStorageModeShared];
 }
 
-// The CPU half of the split product: rows by n of C from rows by k of a and k
-// by n of b, row-major. It is the whole of what the CPU side does, and one
-// function, so a GEMM of our own replaces it without touching the engine.
+// Apple's Accelerate SGEMM, used for the BASE_CBLAS candidate and for the
+// independent exact-probe reference product.
 static bm_status cpu_gemm(void *ctx, uint32_t rows, uint32_t n, uint32_t k,
                           const float *a, const float *b, float *c)
 {
@@ -904,7 +903,7 @@ static bm_status check_exact_probe(char *text, size_t size, char *message,
         cpu_gemm(NULL, s, s, s, host_a, host_b, reference.contents);
     if (status == BM_OK) {
         status = bm_hetero_create(shared_device, shared_queue, s, s, s, NULL,
-                                  cpu_gemm, NULL, &engine, message,
+                                  bm_hetero_cpu_sme, NULL, &engine, message,
                                   message_size);
     }
     const float *want = reference.contents;
@@ -1185,8 +1184,8 @@ static bm_status hetero_prepare(const vs_request *request, vs_pair *pair,
         bm_apple_fill(state->b[side].contents, (size_t)k * n, 0x2545f491u);
     }
     status = bm_hetero_create(shared_device, shared_queue, (uint32_t)m,
-                             (uint32_t)n, (uint32_t)k, NULL, cpu_gemm, NULL,
-                             &state->engine, message, message_size);
+                             (uint32_t)n, (uint32_t)k, NULL, bm_hetero_cpu_sme,
+                             NULL, &state->engine, message, message_size);
     if (status == BM_OK) {
         status = prepare_base(state, message, message_size);
     }
