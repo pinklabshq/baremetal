@@ -28,8 +28,11 @@ static const char gemm_source[] =
     "#define STAGE_ELEMS (GEMM_BM * LDA + GEMM_BK * LDB)\n"
     "#define STAGED_ELEMS (STAGE_ELEMS * GEMM_STAGES)\n"
     "#define C_STRIDE (GEMM_BN + GEMM_PAD_SMEM)\n"
-    "#define C_BAND (GEMM_BM > 32 && GEMM_BK > 8 && GEMM_SGM % 2 == 0 \\\n"
-    "                    ? GEMM_BM / 2 : GEMM_BM)\n"
+    "#define C_BAND (GEMM_OUT_F32 \\\n"
+    "                    ? ((GEMM_BM * C_STRIDE <= STAGED_ELEMS || GEMM_BM <= 32 || \\\n"
+    "                        GEMM_SGM % 2 != 0) ? GEMM_BM : GEMM_BM / 2) \\\n"
+    "                    : (GEMM_BM > 32 && GEMM_BK > 8 && GEMM_SGM % 2 == 0 \\\n"
+    "                           ? GEMM_BM / 2 : GEMM_BM))\n"
     "#define C_ROUNDS (GEMM_BM / C_BAND)\n"
     "#define OUT_SLOTS (GEMM_DIRECT ? GEMM_SGM * GEMM_SGN * 64 : C_BAND * C_STRIDE)\n"
     "#define SMEM_WORDS (STAGED_ELEMS * sizeof(T) / 4 > OUT_SLOTS \\\n"
@@ -101,7 +104,7 @@ static const char gemm_source[] =
     "static inline TV load_vec(device const T *p, uint row, uint rows, uint col,\n"
     "                          uint cols, uint ld)\n"
     "{\n"
-    "#if GEMM_EDGE_VEC && GEMM_STAGES == 2 && (GEMM_BM >= 32 || GEMM_BN >= 32)\n"
+    "#if GEMM_EDGE_VEC && (GEMM_BM >= 16 || GEMM_BN >= 16)\n"
     "    if (row >= rows || col >= cols) {\n"
     "        return TV(0);\n"
     "    }\n"
@@ -188,6 +191,37 @@ static const char gemm_source[] =
     "                              threadgroup const float *cblk, uint r0,\n"
     "                              uint c0, ushort tid)\n"
     "{\n"
+    "#if GEMM_OUT_F32\n"
+    "    uint per_row4 = GEMM_BN / 4;\n"
+    "    if (r0 + C_BAND <= s.m && c0 + GEMM_BN <= s.n && s.n % 4 == 0) {\n"
+    "        for (uint idx = tid; idx < C_BAND * per_row4; idx += THREADS) {\n"
+    "            uint lr = idx / per_row4;\n"
+    "            uint lc = (idx - lr * per_row4) * 4;\n"
+    "            *(device float4 *)(c + (r0 + lr) * s.n + c0 + lc) =\n"
+    "                *(threadgroup const float4 *)(cblk + lr * C_STRIDE + lc);\n"
+    "        }\n"
+    "        return;\n"
+    "    }\n"
+    "    if (c0 + GEMM_BN <= s.n) {\n"
+    "        for (uint idx = tid; idx < C_BAND * per_row4; idx += THREADS) {\n"
+    "            uint lr = idx / per_row4;\n"
+    "            if (r0 + lr < s.m) {\n"
+    "                uint lc = (idx - lr * per_row4) * 4;\n"
+    "                float4 v = *(threadgroup const float4 *)(cblk + lr * C_STRIDE + lc);\n"
+    "                *(device packed_float4 *)(c + (r0 + lr) * s.n + c0 + lc) =\n"
+    "                    packed_float4(v.x, v.y, v.z, v.w);\n"
+    "            }\n"
+    "        }\n"
+    "        return;\n"
+    "    }\n"
+    "    for (uint idx = tid; idx < C_BAND * GEMM_BN; idx += THREADS) {\n"
+    "        uint lr = idx / GEMM_BN;\n"
+    "        uint lc = idx - lr * GEMM_BN;\n"
+    "        if (r0 + lr < s.m && c0 + lc < s.n) {\n"
+    "            c[(r0 + lr) * s.n + c0 + lc] = cblk[lr * C_STRIDE + lc];\n"
+    "        }\n"
+    "    }\n"
+    "#else\n"
     "    uint per_row = GEMM_BN / 8;\n"
     "    if (r0 + C_BAND <= s.m && c0 + GEMM_BN <= s.n && s.n % 8 == 0) {\n"
     "        for (uint idx = tid; idx < C_BAND * per_row; idx += THREADS) {\n"
@@ -225,6 +259,7 @@ static const char gemm_source[] =
     "                GEMM_OUT(cblk[lr * C_STRIDE + lc]);\n"
     "        }\n"
     "    }\n"
+    "#endif\n"
     "}\n"
     "#endif\n"
     "\n"
@@ -244,7 +279,7 @@ static const char gemm_source[] =
     "    uint group = tg_pos.x;\n"
     "    uint slice = tg_pos.y;\n"
     "#endif\n"
-    "#if GEMM_VEC == 8\n"
+    "#if GEMM_VEC == 8 || GEMM_OUT_F32\n"
     "    threadgroup float4 smem_vec[(SMEM_WORDS + 3) / 4];\n"
     "    threadgroup float *smem = (threadgroup float *)smem_vec;\n"
     "    threadgroup T *stage = (threadgroup T *)smem_vec;\n"
@@ -674,6 +709,81 @@ static const char gemm_source[] =
     "        }\n"
     "#endif\n"
     "    } else {\n"
+    "#elif GEMM_FAST_K && GEMM_STAGES == 1 && !GEMM_EDGE_K\n"
+    "    if (inside_m && inside_n && s.k >= GEMM_BK) {\n"
+    "        for (uint v = 0; v < A_VECS; v++) {\n"
+    "            uint idx = tid + v * THREADS;\n"
+    "            if (A_OWNS(idx)) {\n"
+    "                ra[v] = LOAD_FAST_A(ap[v]);\n"
+    "            }\n"
+    "        }\n"
+    "        for (uint v = 0; v < B_VECS; v++) {\n"
+    "            uint idx = tid + v * THREADS;\n"
+    "            if (B_OWNS(idx)) {\n"
+    "                rb[v] = LOAD_FAST_B(bp[v]);\n"
+    "            }\n"
+    "        }\n"
+    "        store_blocks(stage, tid, ra, rb);\n"
+    "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+    "        uint full_steps = s.k / GEMM_BK;\n"
+    "        uint step = 0;\n"
+    "        for (; step + 1 < full_steps; step++) {\n"
+    "            uint knext = (step + 1) * GEMM_BK;\n"
+    "            for (uint v = 0; v < A_VECS; v++) {\n"
+    "                uint idx = tid + v * THREADS;\n"
+    "                if (A_OWNS(idx)) {\n"
+    "                    ra[v] = LOAD_FAST_A(ap[v] + knext);\n"
+    "                }\n"
+    "            }\n"
+    "            for (uint v = 0; v < B_VECS; v++) {\n"
+    "                uint idx = tid + v * THREADS;\n"
+    "                if (B_OWNS(idx)) {\n"
+    "                    rb[v] = LOAD_FAST_B(bp[v] + knext * s.n);\n"
+    "                }\n"
+    "            }\n"
+    "            threadgroup const T *as = stage + sg_row * WM * LDA;\n"
+    "            threadgroup const T *bs = stage + GEMM_BM * LDA + sg_col * WN;\n"
+    "            GEMM_MULTIPLY_STEP\n"
+    "            threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+    "            store_blocks(stage, tid, ra, rb);\n"
+    "            threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+    "        }\n"
+    "        for (uint k0 = step * GEMM_BK; k0 < s.k; k0 += GEMM_BK) {\n"
+    "            bool more = k0 + GEMM_BK < s.k;\n"
+    "            if (more) {\n"
+    "                bool next_full = k0 + 2 * GEMM_BK <= s.k;\n"
+    "                for (uint v = 0; v < A_VECS; v++) {\n"
+    "                    uint idx = tid + v * THREADS;\n"
+    "                    if (A_OWNS(idx)) {\n"
+    "                        ra[v] = next_full\n"
+    "                                    ? LOAD_FAST_A(ap[v] + k0 + GEMM_BK)\n"
+    "                                    : load_vec(a, row0 + ao[v] / LDA, s.m,\n"
+    "                                               k0 + GEMM_BK + ao[v] % LDA,\n"
+    "                                               s.k, s.k);\n"
+    "                    }\n"
+    "                }\n"
+    "                for (uint v = 0; v < B_VECS; v++) {\n"
+    "                    uint idx = tid + v * THREADS;\n"
+    "                    if (B_OWNS(idx)) {\n"
+    "                        rb[v] = next_full\n"
+    "                                    ? LOAD_FAST_B(bp[v] +\n"
+    "                                                  (k0 + GEMM_BK) * s.n)\n"
+    "                                    : load_vec(b, k0 + GEMM_BK + bo[v] / LDB,\n"
+    "                                               s.k, col0 + bo[v] % LDB, s.n,\n"
+    "                                               s.n);\n"
+    "                    }\n"
+    "                }\n"
+    "            }\n"
+    "            threadgroup const T *as = stage + sg_row * WM * LDA;\n"
+    "            threadgroup const T *bs = stage + GEMM_BM * LDA + sg_col * WN;\n"
+    "            GEMM_MULTIPLY_STEP\n"
+    "            if (more) {\n"
+    "                threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+    "                store_blocks(stage, tid, ra, rb);\n"
+    "            }\n"
+    "            threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+    "        }\n"
+    "    } else {\n"
     "#endif\n"
     "    for (uint v = 0; v < A_VECS; v++) {\n"
     "        uint idx = tid + v * THREADS;\n"
@@ -744,7 +854,7 @@ static const char gemm_source[] =
     "        }\n"
     "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
     "    }\n"
-    "#if GEMM_FAST_K && GEMM_STAGES == 2 && !GEMM_EDGE_K\n"
+    "#if GEMM_FAST_K && !GEMM_EDGE_K\n"
     "    }\n"
     "#endif\n"
     "#endif\n"
@@ -768,7 +878,13 @@ static const char gemm_source[] =
     "        }\n"
     "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
     "        store_band(c, s, cblk, row0 + h * C_BAND, col0, tid);\n"
+    "#if GEMM_OUT_F32\n"
+    "        if (h + 1 < C_ROUNDS) {\n"
+    "            threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+    "        }\n"
+    "#else\n"
     "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+    "#endif\n"
     "    }\n"
     "#endif\n"
     "}\n";
@@ -1090,14 +1206,18 @@ unsigned bm_gemm_pass_variant(const bm_gemm_plan *plan,
 {
     unsigned variant = pass->row0 != 0 || pass->col0 != 0 ? BM_GEMM_SHIFTED
                                                           : 0;
-    // Keeping an answer for each staged vector costs registers and setup in
-    // every threadgroup, which a long k loop earns back: 1000 cubed reads 1.5
-    // to 1.7 percent faster with it. A short k goes either way (700x500x40
-    // float16 1.9 percent faster, 513x513x17 float32 1 to 1.5 slower), and the
-    // 32 by 32 and narrower blocks of the small products read 1 to 5 percent
-    // slower, so those keep the plain kernel.
+    // Ragged k-loop specialization hoists the interior-vs-edge row/column check
+    // out of the k loop so interior blocks (and every block along the exact
+    // side of a narrowed part pass) stay on the unpredicated fast-k path.
+    // Keeping it off on split-K (where slices are short and duplicating the k
+    // loop adds register pressure), below k = 128, and on tiny 16x16 / 8x8
+    // tiles avoids overhead on short-k and small products.
     const bm_gemm_tile *tile = &pass->tile;
-    if (tile->bm >= 64 && tile->bn >= 64 && plan->k >= 256 &&
+    const uint32_t threads = bm_gemm_tile_threads(tile);
+    const int shifted_wide =
+        (variant & BM_GEMM_SHIFTED) != 0 && (tile->bm >= 32 || tile->bn >= 32);
+    if (plan->splits <= 1 && tile->stages == 2 && plan->k >= 128 &&
+        (tile->bm >= 32 || tile->bn >= 32) &&
         (pass->rows % tile->bm != 0 || pass->cols % tile->bn != 0)) {
         variant |= BM_GEMM_RAGGED;
     }
@@ -1113,14 +1233,19 @@ unsigned bm_gemm_pass_variant(const bm_gemm_plan *plan,
         k_rem != 0 || plan->n % 8 != 0) {
         variant |= BM_GEMM_EDGE_VEC;
     }
-    if (tile->stages == 2 && tile->bm >= 16 && tile->bn >= 16 &&
+    if (((tile->stages == 2 &&
+          ((tile->bm >= 16 && tile->bn >= 16) || shifted_wide)) ||
+         (tile->stages == 1 && tile->bm >= 16 && tile->bn >= 16)) &&
         plan->k > 32 && (variant & BM_GEMM_EDGE_K) == 0) {
         variant |= BM_GEMM_FAST_K;
     }
     if (tile->pad == 4 && tile->bk % 8 == 0 && tile->bn % 8 == 0 &&
-        tile->bm >= 32 && tile->bn >= 32 &&
-        2ull * plan->m * plan->n * plan->k > BM_GEMM_TINY_FLOPS &&
-        (plan->k % 8 != 0 || plan->n % 8 != 0)) {
+        ((tile->bm >= 16 && tile->bn >= 16) || shifted_wide) &&
+        ((tile->bm >= 32 && tile->bn >= 32) ||
+         tile->bm * tile->bk / 4u > threads ||
+         tile->bk * tile->bn / 4u > threads) &&
+        (2ull * plan->m * plan->n * plan->k > BM_GEMM_TINY_FLOPS ||
+         plan->k >= 128)) {
         variant |= BM_GEMM_WIDE_STAGE;
         if (plan->k % 8 == 0) {
             variant |= BM_GEMM_ALIGN_A8;
@@ -1128,6 +1253,10 @@ unsigned bm_gemm_pass_variant(const bm_gemm_plan *plan,
         if (plan->n % 8 == 0 && pass->col0 % 8 == 0) {
             variant |= BM_GEMM_ALIGN_B8;
         }
+    }
+    if (plan->splits <= 1 && tile->bm >= 32 && tile->bn >= 32 &&
+        tile->bn % 4 == 0 && (uint64_t)plan->m * plan->n >= 65536ull) {
+        variant |= BM_GEMM_STAGED_STORE;
     }
     return variant;
 }
@@ -1145,7 +1274,17 @@ id<MTLComputePipelineState> bm_gemm_pipeline(id<MTLDevice> device,
     }
     int half = element_bytes == 2;
     int split_k = (variant & BM_GEMM_SPLIT_K) != 0;
-    int direct = !half || split_k;
+    int staged_f32 = 0;
+    if (!half && !split_k && (variant & BM_GEMM_STAGED_STORE) != 0 &&
+        tile->bn % 4 == 0) {
+        uint32_t band = tile->bm > 32 && tile->sg_m % 2 == 0 ? tile->bm / 2
+                                                             : tile->bm;
+        uint32_t out_bytes = band * (tile->bn + tile->pad) * 4u;
+        if (out_bytes <= BM_GEMM_THREADGROUP_BYTES) {
+            staged_f32 = 1;
+        }
+    }
+    int direct = (!half && !staged_f32) || split_k;
     // A float16 tile whose staged rows are whole groups of 8 halfs stages them
     // 16 bytes at a time: one access a row where 4-element ones take two. Only
     // a product whose rows of A and B start on 16 bytes can take it directly,
@@ -1175,7 +1314,9 @@ id<MTLComputePipelineState> bm_gemm_pipeline(id<MTLDevice> device,
     uint32_t b_total = tile->bk * tile->bn / (uint32_t)vec;
     uint32_t a_vecs = (a_total + threads - 1) / threads;
     uint32_t b_vecs = (b_total + threads - 1) / threads;
-    int fast_k = (variant & BM_GEMM_FAST_K) != 0 && tile->stages == 2 &&
+    int fast_k = (variant & BM_GEMM_FAST_K) != 0 &&
+                 (tile->stages == 2 || half || tile->bm >= 32 ||
+                  tile->bn >= 32) &&
                  (variant & BM_GEMM_EDGE_K) == 0;
     int unroll_2x = fast_k && half && !wide_stage && !split_k &&
                     (variant & BM_GEMM_RAGGED) == 0 &&
@@ -1187,10 +1328,11 @@ id<MTLComputePipelineState> bm_gemm_pipeline(id<MTLDevice> device,
     options.mathMode = MTLMathModeSafe;
     options.preprocessorMacros = @{
         @"GEMM_T" : half ? @"half" : @"float",
-        @"GEMM_OUT" : direct ? @"float" : @"half",
+        @"GEMM_OUT" : (!half || split_k) ? @"float" : @"half",
         @"GEMM_P4" : half ? @"packed_half4" : @"packed_float4",
         @"GEMM_VEC" : @(vec),
         @"GEMM_DIRECT" : direct ? @1 : @0,
+        @"GEMM_OUT_F32" : staged_f32 ? @1 : @0,
         @"GEMM_BM" : @(tile->bm),
         @"GEMM_BN" : @(tile->bn),
         @"GEMM_BK" : @(tile->bk),
