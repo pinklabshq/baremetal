@@ -176,4 +176,9 @@ bm_status vs_qgemm_prepare(const vs_request *request, vs_pair *pair,
 bm_status vs_sdpa_prepare(const vs_request *request, vs_pair *pair,
                           char *message, size_t message_size);
 
+// Fused Transformer elementwise and reduction ops (GPU FP16 against MPSGraph /
+// MPSMatrixSoftMax and CPU FP32 against Accelerate vDSP / cblas / BNNS).
+bm_status vs_mlops_prepare(const vs_request *request, vs_pair *pair,
+                           char *message, size_t message_size);
+
 #endif

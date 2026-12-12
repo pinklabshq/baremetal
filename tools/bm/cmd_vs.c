@@ -59,6 +59,18 @@ typedef struct vs_case {
     "16x512x64 32x1024x128 32x2048x128 32x4096x128 32x2049x128"
 #define SDPA_GQA_SIZES "32x1024x128 32x2048x128 32x4096x128"
 #define SDPA_DECODE_SIZES "32x1024x128 32x4096x128 32x8192x128 32x16384x128"
+#define MLOPS_RMS_GPU_SIZES                                                    \
+    "1x4096 32x4096 512x4096 2048x4096 4096x4096 4096x8192"
+#define MLOPS_SOFTMAX_GPU_SIZES                                                \
+    "1x32000 1x128256 32x4096 1024x4096 4096x4096 64x32000"
+#define MLOPS_ROPE_GPU_SIZES                                                   \
+    "32x1x128 32x512x128 32x2048x128 32x4096x128"
+#define MLOPS_SWIGLU_GPU_SIZES                                                 \
+    "1x14336 32x14336 512x14336 2048x14336 4096x14336"
+#define MLOPS_RMS_CPU_SIZES                                                    \
+    "1x4096 32x4096 512x4096 2048x4096 4096x4096"
+#define MLOPS_SOFTMAX_CPU_SIZES                                                \
+    "1x32000 1x128256 32x4096 1024x4096 4096x4096"
 
 // One line per case. A case on another device brings its own prepare.
 static const vs_case cases[] = {
@@ -182,6 +194,30 @@ static const vs_case cases[] = {
      "the fastest of MPSGraph GQA decode SDPA (4D, 5D, broadcast, executable) "
      "at Level1 and Level0",
      "bm_sdpa", SDPA_DECODE_SIZES, "4x64x64", vs_sdpa_prepare},
+    // Fused Transformer elementwise and reduction ops on Metal GPU (FP16) and
+    // multi-threaded CPU NEON (FP32) against MPSGraph, MPS, and Accelerate.
+    {"gpu.rmsnorm.f16",
+     "fastest of MPSGraph RMSNorm and normalizationWithTensor (Level1/Level0)",
+     "bm_gpu_rmsnorm", MLOPS_RMS_GPU_SIZES, "16x256", vs_mlops_prepare},
+    {"gpu.res_rmsnorm.f16",
+     "fastest of MPSGraph Residual+RMSNorm (Level1/Level0)",
+     "bm_gpu_res_rmsnorm", MLOPS_RMS_GPU_SIZES, "16x256", vs_mlops_prepare},
+    {"gpu.softmax.f16",
+     "fastest of MPSGraph softMaxWithTensor (Level1/Level0) and "
+     "MPSMatrixSoftMax",
+     "bm_gpu_softmax", MLOPS_SOFTMAX_GPU_SIZES, "16x256", vs_mlops_prepare},
+    {"gpu.rope.f16",
+     "fastest of MPSGraph half-split RoPE (Level1/Level0)",
+     "bm_gpu_rope", MLOPS_ROPE_GPU_SIZES, "4x32x64", vs_mlops_prepare},
+    {"gpu.swiglu.f16",
+     "fastest of MPSGraph SiLU(gate)*up (Level1/Level0)",
+     "bm_gpu_swiglu", MLOPS_SWIGLU_GPU_SIZES, "16x256", vs_mlops_prepare},
+    {"cpu.rmsnorm.f32",
+     "fastest of vDSP_svesq+vDSP and cblas_sdot+vDSP",
+     "bm_cpu_rmsnorm", MLOPS_RMS_CPU_SIZES, "16x256", vs_mlops_prepare},
+    {"cpu.softmax.f32",
+     "fastest of BNNS Softmax and vDSP+vvexpf",
+     "bm_cpu_softmax", MLOPS_SOFTMAX_CPU_SIZES, "16x256", vs_mlops_prepare},
 };
 
 #define CASE_COUNT (sizeof cases / sizeof cases[0])
