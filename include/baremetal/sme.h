@@ -66,6 +66,31 @@ bm_status bm_sme_sgemm(size_t m, size_t n, size_t k, const float *a,
 // The thread count bm_sme_sgemm uses for a shape when it is passed 0.
 uint32_t bm_sme_sgemm_default_threads(size_t m, size_t n, size_t k);
 
+// 1 when this CPU reports FEAT_SME2 with a 64-byte streaming vector and
+// float16-to-float32 widening outer products (hw.optional.arm.SME_F16F32),
+// else 0.
+int bm_sme_f16_present(void);
+
+// C = A * B for row-major IEEE-754 binary16 matrices encoded as uint16_t,
+// A m by k, B k by n and C m by n, each densely packed (leading dimension k, n
+// and n), for any shape. Products widen to float32 and accumulate strictly in
+// float32 across the full k depth before converting once to binary16 on store,
+// so every entry stays inside k * 2^-24 * sum|a b| + 2^-11 * |ref|.
+// threads is how many threads share the call, the caller included, from 1 to
+// BM_SME_MAX_THREADS; 0 picks bm_sme_hgemm_default_threads for the shape.
+// C must not overlap A or B. An m or n of 0 writes nothing, and a k of 0 sets
+// C to zeros.
+// Returns BM_OK; BM_ERR_ARG for a null matrix the shape reads or writes;
+// BM_ERR_RANGE for a thread count past BM_SME_MAX_THREADS or matrix bytes that
+// overflow a size_t; BM_ERR_UNSUPPORTED without widening float16 SME2; or
+// BM_ERR_MEMORY when scratch buffers cannot be allocated. Every error leaves C
+// untouched.
+bm_status bm_sme_hgemm(size_t m, size_t n, size_t k, const uint16_t *a,
+                       const uint16_t *b, uint16_t *c, uint32_t threads);
+
+// The thread count bm_sme_hgemm uses for a shape when it is passed 0.
+uint32_t bm_sme_hgemm_default_threads(size_t m, size_t n, size_t k);
+
 #ifdef __cplusplus
 }
 #endif
