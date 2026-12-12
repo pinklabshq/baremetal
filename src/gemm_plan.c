@@ -1,6 +1,18 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "gemm_plan.h"
 
+uint32_t bm_gemm_dtype_bytes(bm_gemm_dtype dtype)
+{
+    switch (dtype) {
+    case BM_GEMM_F32:
+        return 4u;
+    case BM_GEMM_F16:
+    case BM_GEMM_BF16:
+        return 2u;
+    }
+    return 0u;
+}
+
 uint32_t bm_gemm_tile_threads(const bm_gemm_tile *tile)
 {
     return tile->sg_m * tile->sg_n * 32u;

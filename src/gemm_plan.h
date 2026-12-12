@@ -11,6 +11,19 @@
 extern "C" {
 #endif
 
+// Element precision for the GPU GEMM planner and kernels. BM_GEMM_F16 and
+// BM_GEMM_BF16 share 2-byte storage and tile sizing while accumulating strictly
+// in float32.
+typedef enum bm_gemm_dtype {
+    BM_GEMM_F32 = 0,
+    BM_GEMM_F16 = 1,
+    BM_GEMM_BF16 = 2,
+} bm_gemm_dtype;
+
+// Element size in bytes for dtype (4 for BM_GEMM_F32, 2 for BM_GEMM_F16 and
+// BM_GEMM_BF16, 0 for an invalid value).
+uint32_t bm_gemm_dtype_bytes(bm_gemm_dtype dtype);
+
 // The most threadgroup memory a kernel may declare on this GPU, in bytes.
 #define BM_GEMM_THREADGROUP_BYTES 32768u
 

@@ -1022,22 +1022,28 @@ typedef struct gemm_reduce_shape {
     uint32_t splits;
 } gemm_reduce_shape;
 
-id<MTLComputePipelineState> bm_gemm_reduce_pipeline(id<MTLDevice> device,
-                                                    uint32_t element_bytes,
-                                                    char *message,
-                                                    size_t message_size)
+id<MTLComputePipelineState>
+bm_gemm_reduce_pipeline_dtype(id<MTLDevice> device, bm_gemm_dtype dtype,
+                              char *message, size_t message_size)
 {
-    if (device == nil || (element_bytes != 2 && element_bytes != 4)) {
+    uint32_t element_bytes = bm_gemm_dtype_bytes(dtype);
+    if (device == nil || element_bytes == 0) {
         snprintf(message, message_size,
-                 "cannot build the GEMM reduction kernel for %u-byte elements",
-                 element_bytes);
+                 "cannot build the GEMM reduction kernel for dtype %d",
+                 (int)dtype);
         return nil;
     }
     NSError *error = nil;
     MTLCompileOptions *options = [MTLCompileOptions new];
     options.mathMode = MTLMathModeSafe;
+    if (dtype == BM_GEMM_BF16) {
+        options.languageVersion = MTLLanguageVersion3_1;
+    }
+    NSString *out_type = dtype == BM_GEMM_BF16
+                             ? @"bfloat"
+                             : (dtype == BM_GEMM_F16 ? @"half" : @"float");
     options.preprocessorMacros = @{
-        @"GEMM_OUT" : element_bytes == 2 ? @"half" : @"float",
+        @"GEMM_OUT" : out_type,
     };
     id<MTLLibrary> library =
         [device newLibraryWithSource:@(gemm_reduce_source)
@@ -1057,6 +1063,22 @@ id<MTLComputePipelineState> bm_gemm_reduce_pipeline(id<MTLDevice> device,
         return nil;
     }
     return pipeline;
+}
+
+id<MTLComputePipelineState> bm_gemm_reduce_pipeline(id<MTLDevice> device,
+                                                    uint32_t element_bytes,
+                                                    char *message,
+                                                    size_t message_size)
+{
+    if (element_bytes != 2 && element_bytes != 4) {
+        snprintf(message, message_size,
+                 "cannot build the GEMM reduction kernel for %u-byte elements",
+                 element_bytes);
+        return nil;
+    }
+    return bm_gemm_reduce_pipeline_dtype(
+        device, element_bytes == 2 ? BM_GEMM_F16 : BM_GEMM_F32, message,
+        message_size);
 }
 
 // The shape the kernel reads from buffer 3: what a product that runs as one
@@ -1261,18 +1283,22 @@ unsigned bm_gemm_pass_variant(const bm_gemm_plan *plan,
     return variant;
 }
 
-id<MTLComputePipelineState> bm_gemm_pipeline(id<MTLDevice> device,
-                                             const bm_gemm_tile *tile,
-                                             uint32_t element_bytes,
-                                             unsigned variant, char *message,
-                                             size_t message_size)
+id<MTLComputePipelineState> bm_gemm_pipeline_dtype(id<MTLDevice> device,
+                                                   const bm_gemm_tile *tile,
+                                                   bm_gemm_dtype dtype,
+                                                   unsigned variant,
+                                                   char *message,
+                                                   size_t message_size)
 {
-    if (device == nil || bm_gemm_tile_check(tile, element_bytes) != BM_OK) {
+    uint32_t element_bytes = bm_gemm_dtype_bytes(dtype);
+    if (device == nil || element_bytes == 0 ||
+        bm_gemm_tile_check(tile, element_bytes) != BM_OK) {
         snprintf(message, message_size, "the GEMM tile is not one the kernel "
                                         "can be built for");
         return nil;
     }
     int half = element_bytes == 2;
+    int bf16 = dtype == BM_GEMM_BF16;
     int split_k = (variant & BM_GEMM_SPLIT_K) != 0;
     int staged_f32 = 0;
     if (!half && !split_k && (variant & BM_GEMM_STAGED_STORE) != 0 &&
@@ -1285,13 +1311,14 @@ id<MTLComputePipelineState> bm_gemm_pipeline(id<MTLDevice> device,
         }
     }
     int direct = (!half && !staged_f32) || split_k;
-    // A float16 tile whose staged rows are whole groups of 8 halfs stages them
-    // 16 bytes at a time: one access a row where 4-element ones take two. Only
-    // a product whose rows of A and B start on 16 bytes can take it directly,
-    // which bm_gemm_choose decides from k and n. When only one or neither
-    // operand is 8-aligned, BM_GEMM_WIDE_STAGE still stages 8 halfs per thread
-    // into an 8-padded threadgroup buffer using 16-byte loads for any aligned
-    // operand and two packed_half4 loads for any unaligned operand.
+    // A 16-bit tile whose staged rows are whole groups of 8 elements stages
+    // them 16 bytes at a time: one access a row where 4-element ones take two.
+    // Only a product whose rows of A and B start on 16 bytes can take it
+    // directly, which bm_gemm_choose decides from k and n. When only one or
+    // neither operand is 8-aligned, BM_GEMM_WIDE_STAGE still stages 8 elements
+    // per thread into an 8-padded threadgroup buffer using 16-byte loads for
+    // any aligned operand and two packed 4-element loads for any unaligned
+    // operand.
     int wide = half && tile->bk % 8 == 0 && tile->bn % 8 == 0 &&
                (tile->bk + tile->pad) % 8 == 0 &&
                (tile->bn + tile->pad) % 8 == 0;
@@ -1326,10 +1353,16 @@ id<MTLComputePipelineState> bm_gemm_pipeline(id<MTLDevice> device,
     int unroll_kk = fast_k && tile->bk >= 16 && !unroll_2x;
     MTLCompileOptions *options = [MTLCompileOptions new];
     options.mathMode = MTLMathModeSafe;
+    if (bf16) {
+        options.languageVersion = MTLLanguageVersion3_1;
+    }
+    NSString *elem_type = bf16 ? @"bfloat" : (half ? @"half" : @"float");
+    NSString *p4_type =
+        bf16 ? @"packed_bfloat4" : (half ? @"packed_half4" : @"packed_float4");
     options.preprocessorMacros = @{
-        @"GEMM_T" : half ? @"half" : @"float",
-        @"GEMM_OUT" : (!half || split_k) ? @"float" : @"half",
-        @"GEMM_P4" : half ? @"packed_half4" : @"packed_float4",
+        @"GEMM_T" : elem_type,
+        @"GEMM_OUT" : (!half || split_k) ? @"float" : elem_type,
+        @"GEMM_P4" : p4_type,
         @"GEMM_VEC" : @(vec),
         @"GEMM_DIRECT" : direct ? @1 : @0,
         @"GEMM_OUT_F32" : staged_f32 ? @1 : @0,
@@ -1380,6 +1413,22 @@ id<MTLComputePipelineState> bm_gemm_pipeline(id<MTLDevice> device,
         return nil;
     }
     return pipeline;
+}
+
+id<MTLComputePipelineState> bm_gemm_pipeline(id<MTLDevice> device,
+                                             const bm_gemm_tile *tile,
+                                             uint32_t element_bytes,
+                                             unsigned variant, char *message,
+                                             size_t message_size)
+{
+    if (element_bytes != 2 && element_bytes != 4) {
+        snprintf(message, message_size, "the GEMM tile is not one the kernel "
+                                        "can be built for");
+        return nil;
+    }
+    return bm_gemm_pipeline_dtype(
+        device, tile, element_bytes == 2 ? BM_GEMM_F16 : BM_GEMM_F32, variant,
+        message, message_size);
 }
 
 void bm_gemm_encode(id<MTLComputeCommandEncoder> encoder,
