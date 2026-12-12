@@ -9,6 +9,23 @@ uint32_t bm_gemm_dtype_bytes(bm_gemm_dtype dtype)
     case BM_GEMM_F16:
     case BM_GEMM_BF16:
         return 2u;
+    case BM_GEMM_I8_I32:
+    case BM_GEMM_I8_F32:
+        return 1u;
+    }
+    return 0u;
+}
+
+uint32_t bm_gemm_dtype_out_bytes(bm_gemm_dtype dtype)
+{
+    switch (dtype) {
+    case BM_GEMM_F32:
+    case BM_GEMM_I8_I32:
+    case BM_GEMM_I8_F32:
+        return 4u;
+    case BM_GEMM_F16:
+    case BM_GEMM_BF16:
+        return 2u;
     }
     return 0u;
 }
@@ -20,18 +37,20 @@ uint32_t bm_gemm_tile_threads(const bm_gemm_tile *tile)
 
 uint32_t bm_gemm_tile_memory(const bm_gemm_tile *tile, uint32_t element_bytes)
 {
+    uint32_t stage_bytes = element_bytes == 1 ? 2u : element_bytes;
     uint32_t staged = (tile->bm * (tile->bk + tile->pad) +
                        tile->bk * (tile->bn + tile->pad)) *
-                      element_bytes * tile->stages;
-    // A float16 threadgroup holds its block of C in float after the k loop, one
-    // row of the block per row of the buffer, half the block at a time when the
-    // k loop is long enough for the threadgroups in flight to matter and each
-    // half is whole rows of simdgroups; a float32 one keeps only one sum per
-    // simdgroup, which it writes straight out.
+                      stage_bytes * tile->stages;
+    // A float16/bfloat16 or int8 threadgroup holds its block of C in float
+    // after the k loop (or per 1024-step int8 chunk), one row of the block per
+    // row of the buffer, half the block at a time when the k loop is long
+    // enough for the threadgroups in flight to matter and each half is whole
+    // rows of simdgroups; a float32 one keeps only one sum per simdgroup,
+    // which it writes straight out.
     uint32_t band = tile->bm > 32 && tile->bk > 8 && tile->sg_m % 2 == 0
                         ? tile->bm / 2
                         : tile->bm;
-    uint32_t out = element_bytes == 2
+    uint32_t out = stage_bytes == 2
                        ? band * (tile->bn + tile->pad) * 4u
                        : tile->sg_m * tile->sg_n * 64u * 4u;
     return staged > out ? staged : out;
@@ -39,7 +58,8 @@ uint32_t bm_gemm_tile_memory(const bm_gemm_tile *tile, uint32_t element_bytes)
 
 bm_status bm_gemm_tile_check(const bm_gemm_tile *tile, uint32_t element_bytes)
 {
-    if (tile == NULL || (element_bytes != 2 && element_bytes != 4)) {
+    if (tile == NULL ||
+        (element_bytes != 1 && element_bytes != 2 && element_bytes != 4)) {
         return BM_ERR_ARG;
     }
     const bm_gemm_tile *t = tile;
@@ -96,7 +116,7 @@ static bm_gemm_tile tiny_tile(uint64_t m, uint64_t n, uint64_t k,
     }
     if (block == 16 &&
         ((element_bytes == 4 && k <= 96) ||
-         (element_bytes == 2 && k <= 64 && k % 16 != 0 && k % 16 <= 8))) {
+         (element_bytes <= 2 && k <= 64 && k % 16 != 0 && k % 16 <= 8))) {
         return (bm_gemm_tile){16, 16, 8, 1, 1, 4, 1, 1};
     }
     return (bm_gemm_tile){block, block, 16, 1, 1, 4, 1, 2};
@@ -157,10 +177,10 @@ static bm_gemm_tile coarse_tile(uint64_t m, uint64_t n, uint64_t k,
         return (bm_gemm_tile){8, 32, 32, 1, 4, 4, 1, 2};
     }
     if (n <= 8) {
-        return element_bytes == 2 ? (bm_gemm_tile){8, 8, 64, 1, 1, 4, 1, 2}
+        return element_bytes <= 2 ? (bm_gemm_tile){8, 8, 64, 1, 1, 4, 1, 2}
                                   : (bm_gemm_tile){16, 8, 64, 2, 1, 4, 1, 2};
     }
-    if (k <= 32 && element_bytes == 2) {
+    if (k <= 32 && element_bytes <= 2) {
         return (bm_gemm_tile){64, 64, 8, 2, 2, 4, 1, 2};
     }
     // A 64 by 64 block of C spreads a product of at most 512 cubed over too few
@@ -179,7 +199,7 @@ static bm_gemm_tile coarse_tile(uint64_t m, uint64_t n, uint64_t k,
         // split-K on 32 by 32 by 32 beats ragged unsplit 16 by 16 by 32 by 13
         // to 18.5 percent at 110x110x1000 and 100x120x1000) on 32 by 32 by 32.
         const uint64_t g32 = (uint64_t)blocks(m, 32) * blocks(n, 32);
-        if (element_bytes == 2 &&
+        if (element_bytes <= 2 &&
             ((k > 256 && m <= 16 && n <= 16) ||
              (k >= BM_GEMM_LOW16_MIN_K && g32 <= BM_GEMM_LOW16_MAX_BLOCKS &&
               (k <= BM_GEMM_LOW16_MAX_K_SMALL ||
@@ -192,7 +212,7 @@ static bm_gemm_tile coarse_tile(uint64_t m, uint64_t n, uint64_t k,
         // 32 by 32 block along the larger side (re-reading only the smaller
         // L2-resident operand) without displacing any split-K shape or narrow
         // concurrent part-pass shape.
-        const uint64_t half32_max = element_bytes == 2 ? BM_GEMM_HALF32_MAX_F16
+        const uint64_t half32_max = element_bytes <= 2 ? BM_GEMM_HALF32_MAX_F16
                                                        : BM_GEMM_HALF32_MAX_F32;
         const int no_narrow32 =
             (m % 32 == 0 || m % 32 > 16) && (n % 32 == 0 || n % 32 > 16);
@@ -203,13 +223,13 @@ static bm_gemm_tile coarse_tile(uint64_t m, uint64_t n, uint64_t k,
             k >= BM_GEMM_HALF32_MIN_K && k < BM_GEMM_SPLITK_MIN_K_BUSY &&
             (g32 <= BM_GEMM_HALF32_MAX_F32 || k <= BM_GEMM_LOW16_MAX_K_MED) &&
             (g32 >= BM_GEMM_FEW_BLOCKS || k < mid_split_k) &&
-            (element_bytes == 2 || g32 > BM_GEMM_SPLITK_LOW_BUSY_GROUPS ||
+            (element_bytes <= 2 || g32 > BM_GEMM_SPLITK_LOW_BUSY_GROUPS ||
              k < BM_GEMM_SPLITK_MIN_K_LOW_BUSY_F32);
         if (m > 16 && n > 16 && g32 >= BM_GEMM_SPLITK_CORES &&
             g32 <= half32_max && half32_k_ok &&
             m * k * element_bytes <= BM_GEMM_L2_BYTES &&
             k * n * element_bytes <= BM_GEMM_L2_BYTES) {
-            const uint32_t bk = element_bytes == 2 && k >= 128 ? 32u : 16u;
+            const uint32_t bk = element_bytes <= 2 && k >= 128 ? 32u : 16u;
             return m < n ? (bm_gemm_tile){32, 16, bk, 2, 2, 4, 1, 2}
                          : (bm_gemm_tile){16, 32, bk, 2, 2, 4, 1, 2};
         }
@@ -218,7 +238,7 @@ static bm_gemm_tile coarse_tile(uint64_t m, uint64_t n, uint64_t k,
         // cubed and 9 at 512x512x2048. With a short k the deeper step loses
         // (64 cubed 14 percent, 512x512x40 18), and in float32 it is 18
         // percent slower at 512 cubed, so those keep 16.
-        return element_bytes == 2 && k > 256
+        return element_bytes <= 2 && k > 256
                    ? (bm_gemm_tile){32, 32, 32, 2, 2, 4, 1, 2}
                    : (bm_gemm_tile){32, 32, 16, 2, 2, 4, 1, 2};
     }
@@ -233,7 +253,7 @@ static bm_gemm_tile coarse_tile(uint64_t m, uint64_t n, uint64_t k,
     // 64 by 64 blocks and 78.06 on 32 by 32, because narrowing a part tile to
     // the 24 columns restreams A and B cheaply where the doubled grid of the
     // finer block does not pay for itself.
-    const uint32_t limit = element_bytes == 2 ? BM_GEMM_FINE_BLOCKS_F16
+    const uint32_t limit = element_bytes <= 2 ? BM_GEMM_FINE_BLOCKS_F16
                                               : BM_GEMM_FINE_BLOCKS_F32;
     // A side whose last block of 64 is a sliver leaves a part tile 8 wide, which
     // restreams A and B for less than a wave, and the coarse block's grid then
@@ -310,7 +330,7 @@ static bm_gemm_tile grid_tile(bm_gemm_tile tile, uint64_t m, uint64_t n,
     const int two_thin =
         tile.bm == 64 && tile.bn == 64 && grid < BM_GEMM_SPLITK_MAX_GROUPS &&
         (rows == 2 || cols == 2) && (element_bytes == 4 || k > 128) &&
-        (grid < 60 || element_bytes == 2 || operands_l2 ||
+        (grid < 60 || element_bytes <= 2 || operands_l2 ||
          (rows == 2 && m % 64 != 0) || (cols == 2 && n % 64 != 0));
     const int half_wave_64 =
         tile.bm == 64 && tile.bn == 64 && grid < BM_GEMM_SPLITK_MAX_GROUPS &&
@@ -363,7 +383,7 @@ static bm_gemm_tile grid_tile(bm_gemm_tile tile, uint64_t m, uint64_t n,
     }
     // A float16 block of 32 by 32 (or 16 by 32 / 32 by 16) steps 32 deep
     // through a long k, as the one of a product inside 512 cubed does.
-    if (element_bytes == 2 && k > 256 && tile.bk == 16) {
+    if (element_bytes <= 2 && k > 256 && tile.bk == 16) {
         tile.bk = 32;
     }
     // A 32 by 32 block whose thin side sits in 33 to 48 pads up to 64 columns
@@ -401,7 +421,7 @@ static bm_gemm_tile grid_tile(bm_gemm_tile tile, uint64_t m, uint64_t n,
                 const uint64_t pn = (uint64_t)blocks(n, 32) * 32u;
                 const double waste_ns =
                     2.0 * (double)k * ((double)pm * (double)pn - (double)m * (double)n) /
-                    (element_bytes == 2 ? 7.2e12 : 4.5e12) * 1e9;
+                    (element_bytes <= 2 ? 7.2e12 : 4.5e12) * 1e9;
                 const double part_ns =
                     (double)element_bytes * ((double)m * (double)k + (double)k * (double)n) /
                     247e9 * 1e9;
@@ -644,16 +664,17 @@ static bm_gemm_tile chosen_tile(uint64_t m, uint64_t n, uint64_t k,
         (uint64_t)blocks(m, 32) * blocks(n, 32) >= BM_GEMM_TINY_BLOCKS) {
         return (bm_gemm_tile){32, 32, 8, 2, 1, 4, 1, 1};
     }
-    if (element_bytes == 2 && tile.bm == 64 && tile.bn == 64 &&
+    if (element_bytes <= 2 && tile.bm == 64 && tile.bn == 64 &&
         k <= BM_GEMM_SHORT_K_F16 && (k <= 32 || k % 16 != 0) &&
         (uint64_t)blocks(m, 32) * blocks(n, 32) >= BM_GEMM_TINY_BLOCKS) {
         const uint64_t g64 = (uint64_t)blocks(m, 64) * blocks(n, 64);
         const uint64_t flops = 2 * m * n * k;
+        const uint32_t out_bytes = element_bytes == 1 ? 4u : element_bytes;
         if ((g64 < BM_GEMM_SHORT_K_BLOCKS &&
              (flops <= BM_GEMM_TINY_FLOPS ||
               (k <= 45 && flops <= BM_GEMM_SHORT_K_F16_TINY_FLOPS))) ||
             (k <= 32 && flops <= BM_GEMM_SHORT_K_F16_32_FLOPS &&
-             m * n * element_bytes <= BM_GEMM_SHORT_K_F16_32_C_BYTES)) {
+             m * n * out_bytes <= BM_GEMM_SHORT_K_F16_32_C_BYTES)) {
             return (bm_gemm_tile){32, 32, 8, 2, 1, 4, 1, 1};
         }
     }
@@ -687,7 +708,7 @@ static bm_gemm_tile chosen_tile(uint64_t m, uint64_t n, uint64_t k,
     // 12.5 percent in float32 on 16 by 32 by 16).
     if (tile.bm == 64 && tile.bn == 64) {
         const uint32_t bk =
-            element_bytes == 2 && (k >= 128 || k % 32 == 0) ? 32u : 16u;
+            element_bytes <= 2 && (k >= 128 || k % 32 == 0) ? 32u : 16u;
         const int thin32 =
             (fine.bm == 16 &&
              (k >= 64 ||
@@ -696,7 +717,7 @@ static bm_gemm_tile chosen_tile(uint64_t m, uint64_t n, uint64_t k,
         const int thin80 = fine.bm == 16 && fine.bk == 16 && k >= 32;
         if (fine.bm == 8 && k >= 256 &&
             ((m > 512 && n > 8 && n <= 32) || (n > 512 && m > 8 && m <= 32))) {
-            if (element_bytes == 2 &&
+            if (element_bytes <= 2 &&
                 (uint64_t)blocks(m, 16) * blocks(n, 16) >= BM_GEMM_FEW_BLOCKS) {
                 return (bm_gemm_tile){16, 16, 32, 2, 2, 4, 1, 2};
             }
@@ -705,7 +726,7 @@ static bm_gemm_tile chosen_tile(uint64_t m, uint64_t n, uint64_t k,
                         : (bm_gemm_tile){16, 32, bk, 2, 2, 4, 1, 2};
             const uint64_t g_thin =
                 (uint64_t)blocks(m, cand.bm) * blocks(n, cand.bn);
-            if (element_bytes == 2 || g_thin >= BM_GEMM_FEW_BLOCKS ||
+            if (element_bytes <= 2 || g_thin >= BM_GEMM_FEW_BLOCKS ||
                 choose_splits(m, n, k, &cand, element_bytes, 0) > 1) {
                 return cand;
             }
@@ -734,7 +755,7 @@ bm_gemm_tile bm_gemm_choose(uint64_t m, uint64_t n, uint64_t k,
     // product small enough to be spent in its prologue: there the wider rows'
     // 16 percent more threadgroup memory costs more teams a core than the
     // access saves (64 cubed float16 5 percent, 128 cubed 8).
-    if (element_bytes == 2 && k % 8 == 0 && n % 8 == 0 &&
+    if (element_bytes <= 2 && k % 8 == 0 && n % 8 == 0 &&
         2 * m * n * k > BM_GEMM_TINY_FLOPS) {
         tile.pad = 8;
     }
@@ -973,15 +994,15 @@ bm_status bm_gemm_plan_make(uint64_t m, uint64_t n, uint64_t k,
     const int rect_part48 =
         tile->bm == 64 && tile->bn == 64 &&
         2 * m * n * k > BM_GEMM_TINY_FLOPS &&
-        ((block_rows == 2 && part48_m && (element_bytes == 2 || k >= 200)) ||
-         (block_cols == 2 && part48_n && (element_bytes == 2 || k >= 256)) ||
-         (element_bytes == 2 && (part48_m || part48_n) && block_rows >= 2 &&
+        ((block_rows == 2 && part48_m && (element_bytes <= 2 || k >= 200)) ||
+         (block_cols == 2 && part48_n && (element_bytes <= 2 || k >= 256)) ||
+         (element_bytes <= 2 && (part48_m || part48_n) && block_rows >= 2 &&
           block_cols >= 2 && fold_blocks >= 120 &&
           pad_share >= BM_GEMM_WIDE_PARTS_PAD));
     const int wide_parts =
         rect_part48 ||
         (!narrow_m && !narrow_n && tile->bm == 64 && tile->bn == 64 &&
-         2 * m * n * k > BM_GEMM_TINY_FLOPS && element_bytes == 2 &&
+         2 * m * n * k > BM_GEMM_TINY_FLOPS && element_bytes <= 2 &&
          ((block_rows == block_cols &&
            fold_blocks <= BM_GEMM_WIDE_PARTS_BLOCKS) ||
           (block_rows > 8 && block_cols > 8 &&
@@ -1028,7 +1049,7 @@ bm_status bm_gemm_plan_make(uint64_t m, uint64_t n, uint64_t k,
     // block is a fraction of a wave. A sweep of edges 8 to 56 at sides of 512
     // to 4160 puts the crossover between the two plans where this rate does
     // (docs/gpu-gemm.md).
-    const double effective_flops = element_bytes == 2 ? 7.2e12 : 4.5e12;
+    const double effective_flops = element_bytes <= 2 ? 7.2e12 : 4.5e12;
     const double stream_bytes = 247e9;
     const double dispatch_ns = 2.0 * 8e3;
     const double waste_ns = waste_flops / effective_flops * 1e9;

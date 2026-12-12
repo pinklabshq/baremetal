@@ -414,6 +414,8 @@ static const char *dtype_name(bm_gemm_dtype dtype)
         return "f16";
     case BM_GEMM_F32:
         return "f32";
+    default:
+        break;
     }
     return "?";
 }

@@ -40,10 +40,22 @@
 #define BM_GEMM_ALIGN_A8 128u
 #define BM_GEMM_ALIGN_B8 256u
 #define BM_GEMM_STAGED_STORE 512u
+// For BM_GEMM_I8_I32 and BM_GEMM_I8_F32 when every k slice is guaranteed to be
+// at most 1024 elements, omitting the 1024-step int32 chunk-flush accumulator
+// while remaining bit-for-bit exact. Leaving this flag unset always enables
+// exact 1024-step chunk flushing for arbitrarily large k.
+#define BM_GEMM_I8_NOCHUNK 1024u
 
 // The kernel variant pass of plan takes.
 unsigned bm_gemm_pass_variant(const bm_gemm_plan *plan,
                               const bm_gemm_pass *pass);
+
+// Same as bm_gemm_pass_variant, adding BM_GEMM_I8_NOCHUNK for int8 dtypes when
+// every k slice in plan fits inside one exact 1024-step chunk. Returns the
+// exact value of bm_gemm_pass_variant for F32, F16, and BF16.
+unsigned bm_gemm_pass_variant_dtype(const bm_gemm_plan *plan,
+                                    const bm_gemm_pass *pass,
+                                    bm_gemm_dtype dtype);
 
 // Builds the GEMM kernel for tile on device. element_bytes is 4 for float32
 // inputs and output, or 2 for float16 inputs and output with products summed
@@ -59,8 +71,9 @@ id<MTLComputePipelineState> bm_gemm_pipeline(id<MTLDevice> device,
                                              size_t message_size);
 
 // Same as bm_gemm_pipeline, selecting the exact input/output element type
-// (BM_GEMM_F32, BM_GEMM_F16, or BM_GEMM_BF16 with Metal 3.1+ bfloat matrices
-// accumulated strictly in float32).
+// (BM_GEMM_F32, BM_GEMM_F16, BM_GEMM_BF16 with Metal 3.1+ bfloat matrices
+// accumulated strictly in float32, or BM_GEMM_I8_I32 / BM_GEMM_I8_F32 with
+// lossless int8->half staging and exact 32-bit integer chunk accumulation).
 id<MTLComputePipelineState> bm_gemm_pipeline_dtype(id<MTLDevice> device,
                                                    const bm_gemm_tile *tile,
                                                    bm_gemm_dtype dtype,
@@ -85,8 +98,8 @@ id<MTLComputePipelineState> bm_gemm_reduce_pipeline(id<MTLDevice> device,
                                                     char *message,
                                                     size_t message_size);
 
-// Same as bm_gemm_reduce_pipeline for any bm_gemm_dtype (float32, float16, or
-// bfloat16).
+// Same as bm_gemm_reduce_pipeline for any bm_gemm_dtype (float32, float16,
+// bfloat16, or exact int32 partials for BM_GEMM_I8_I32 / BM_GEMM_I8_F32).
 id<MTLComputePipelineState>
 bm_gemm_reduce_pipeline_dtype(id<MTLDevice> device, bm_gemm_dtype dtype,
                               char *message, size_t message_size);

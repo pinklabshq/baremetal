@@ -13,16 +13,26 @@ extern "C" {
 
 // Element precision for the GPU GEMM planner and kernels. BM_GEMM_F16 and
 // BM_GEMM_BF16 share 2-byte storage and tile sizing while accumulating strictly
-// in float32.
+// in float32. BM_GEMM_I8_I32 and BM_GEMM_I8_F32 take 1-byte signed int8 inputs
+// staged to half in threadgroup memory, accumulate exact 32-bit integer sums
+// across 1024-step chunks, and write 4-byte int32 or float32 outputs.
 typedef enum bm_gemm_dtype {
     BM_GEMM_F32 = 0,
     BM_GEMM_F16 = 1,
     BM_GEMM_BF16 = 2,
+    BM_GEMM_I8_I32 = 3,
+    BM_GEMM_I8_F32 = 4,
 } bm_gemm_dtype;
 
-// Element size in bytes for dtype (4 for BM_GEMM_F32, 2 for BM_GEMM_F16 and
-// BM_GEMM_BF16, 0 for an invalid value).
+// Input element size in bytes for dtype (4 for BM_GEMM_F32, 2 for BM_GEMM_F16
+// and BM_GEMM_BF16, 1 for BM_GEMM_I8_I32 and BM_GEMM_I8_F32, 0 for an invalid
+// value).
 uint32_t bm_gemm_dtype_bytes(bm_gemm_dtype dtype);
+
+// Output element size in bytes for dtype (4 for BM_GEMM_F32, BM_GEMM_I8_I32,
+// and BM_GEMM_I8_F32, 2 for BM_GEMM_F16 and BM_GEMM_BF16, 0 for an invalid
+// value).
+uint32_t bm_gemm_dtype_out_bytes(bm_gemm_dtype dtype);
 
 // The most threadgroup memory a kernel may declare on this GPU, in bytes.
 #define BM_GEMM_THREADGROUP_BYTES 32768u
@@ -237,7 +247,7 @@ typedef struct bm_gemm_tile {
 } bm_gemm_tile;
 
 // Returns BM_OK when the kernel can be built for tile with inputs of
-// element_bytes (2 or 4): every part divides into 8 by 8 matrices, staged
+// element_bytes (1, 2, or 4): every part divides into 8 by 8 matrices, staged
 // rows stay 4-element aligned, at most 1024 threads, and the threadgroup
 // memory fits BM_GEMM_THREADGROUP_BYTES.
 // Returns BM_ERR_ARG otherwise, or for a null tile.

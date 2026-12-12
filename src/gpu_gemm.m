@@ -1017,6 +1017,47 @@ static const char gemm_reduce_source[] =
     "    c[idx] = GEMM_OUT(acc);\n"
     "}\n";
 
+static const char gemm_reduce_i8_source[] =
+    "#include <metal_stdlib>\n"
+    "using namespace metal;\n"
+    "\n"
+    "struct gemm_reduce_shape {\n"
+    "    uint count;\n"
+    "    uint splits;\n"
+    "};\n"
+    "\n"
+    "kernel void gemm_reduce(device const int *scratch [[buffer(0)]],\n"
+    "                        device GEMM_OUT *c [[buffer(1)]],\n"
+    "                        constant gemm_reduce_shape &s [[buffer(2)]],\n"
+    "                        uint idx [[thread_position_in_grid]])\n"
+    "{\n"
+    "    if (idx >= s.count) {\n"
+    "        return;\n"
+    "    }\n"
+    "    ulong stride = ulong(s.count);\n"
+    "    device const int *p = scratch + idx;\n"
+    "    uint acc = uint(p[0]);\n"
+    "    uint slice = 1;\n"
+    "    for (; slice + 3 < s.splits; slice += 4) {\n"
+    "        uint v0 = uint(p[ulong(slice) * stride]);\n"
+    "        uint v1 = uint(p[ulong(slice + 1) * stride]);\n"
+    "        uint v2 = uint(p[ulong(slice + 2) * stride]);\n"
+    "        uint v3 = uint(p[ulong(slice + 3) * stride]);\n"
+    "        acc += v0;\n"
+    "        acc += v1;\n"
+    "        acc += v2;\n"
+    "        acc += v3;\n"
+    "    }\n"
+    "    for (; slice < s.splits; slice++) {\n"
+    "        acc += uint(p[ulong(slice) * stride]);\n"
+    "    }\n"
+    "#if GEMM_OUT_I32\n"
+    "    c[idx] = int(acc);\n"
+    "#else\n"
+    "    c[idx] = float(int(acc));\n"
+    "#endif\n"
+    "}\n";
+
 typedef struct gemm_reduce_shape {
     uint32_t count;
     uint32_t splits;
@@ -1036,17 +1077,27 @@ bm_gemm_reduce_pipeline_dtype(id<MTLDevice> device, bm_gemm_dtype dtype,
     NSError *error = nil;
     MTLCompileOptions *options = [MTLCompileOptions new];
     options.mathMode = MTLMathModeSafe;
-    if (dtype == BM_GEMM_BF16) {
-        options.languageVersion = MTLLanguageVersion3_1;
+    const char *src = gemm_reduce_source;
+    if (dtype == BM_GEMM_I8_I32 || dtype == BM_GEMM_I8_F32) {
+        int out_i32 = dtype == BM_GEMM_I8_I32;
+        src = gemm_reduce_i8_source;
+        options.preprocessorMacros = @{
+            @"GEMM_OUT" : out_i32 ? @"int" : @"float",
+            @"GEMM_OUT_I32" : out_i32 ? @1 : @0,
+        };
+    } else {
+        if (dtype == BM_GEMM_BF16) {
+            options.languageVersion = MTLLanguageVersion3_1;
+        }
+        NSString *out_type = dtype == BM_GEMM_BF16
+                                 ? @"bfloat"
+                                 : (dtype == BM_GEMM_F16 ? @"half" : @"float");
+        options.preprocessorMacros = @{
+            @"GEMM_OUT" : out_type,
+        };
     }
-    NSString *out_type = dtype == BM_GEMM_BF16
-                             ? @"bfloat"
-                             : (dtype == BM_GEMM_F16 ? @"half" : @"float");
-    options.preprocessorMacros = @{
-        @"GEMM_OUT" : out_type,
-    };
     id<MTLLibrary> library =
-        [device newLibraryWithSource:@(gemm_reduce_source)
+        [device newLibraryWithSource:@(src)
                              options:options
                                error:&error];
     id<MTLFunction> function =
@@ -1283,6 +1334,820 @@ unsigned bm_gemm_pass_variant(const bm_gemm_plan *plan,
     return variant;
 }
 
+// Exact signed int8 GEMM kernel: reads 1-byte char operands from device memory,
+// stages lossless half blocks into threadgroup memory, accumulates 8x8 products
+// in simdgroup_matrix<float, 8, 8>, and flushes every <= 1024-step chunk (whose
+// worst-case |sum| <= 1024 * 128 * 128 = 2^24 is bit-for-bit exact in float32)
+// into per-thread wrap-safe uint4 accumulators before writing int32 or float32
+// outputs once at the end.
+static const char gemm_i8_source[] =
+    "#include <metal_stdlib>\n"
+    "using namespace metal;\n"
+    "\n"
+    "#define WM (GEMM_BM / GEMM_SGM)\n"
+    "#define WN (GEMM_BN / GEMM_SGN)\n"
+    "#define THREADS (GEMM_SGM * GEMM_SGN * 32)\n"
+    "#define LDA (GEMM_BK + GEMM_PAD_SMEM)\n"
+    "#define LDB (GEMM_BN + GEMM_PAD_SMEM)\n"
+    "#define A_TOTAL (GEMM_BM * GEMM_BK / GEMM_VEC)\n"
+    "#define B_TOTAL (GEMM_BK * GEMM_BN / GEMM_VEC)\n"
+    "#define A_VECS ((A_TOTAL + THREADS - 1) / THREADS)\n"
+    "#define B_VECS ((B_TOTAL + THREADS - 1) / THREADS)\n"
+    "#define A_OWNS(idx) (A_TOTAL % THREADS == 0 || (idx) < A_TOTAL)\n"
+    "#define B_OWNS(idx) (B_TOTAL % THREADS == 0 || (idx) < B_TOTAL)\n"
+    "#define STAGE_ELEMS (GEMM_BM * LDA + GEMM_BK * LDB)\n"
+    "#define STAGED_ELEMS (STAGE_ELEMS * GEMM_STAGES)\n"
+    "#define C_STRIDE (GEMM_BN + GEMM_PAD_SMEM)\n"
+    "#define C_BAND ((GEMM_BM * C_STRIDE <= STAGED_ELEMS / 2 || \\\n"
+    "                 GEMM_BM <= 32 || GEMM_BK <= 8 || GEMM_SGM % 2 != 0) \\\n"
+    "                    ? GEMM_BM : GEMM_BM / 2)\n"
+    "#define C_ROUNDS (GEMM_BM / C_BAND)\n"
+    "#define OUT_SLOTS (C_BAND * C_STRIDE)\n"
+    "#define SMEM_WORDS (STAGED_ELEMS / 2 > OUT_SLOTS ? STAGED_ELEMS / 2 \\\n"
+    "                                                 : OUT_SLOTS)\n"
+    "#define PER_ROW4 (GEMM_BN / 4)\n"
+    "#define BAND_TOTAL4 (C_BAND * PER_ROW4)\n"
+    "#define BAND_VECS4 ((BAND_TOTAL4 + THREADS - 1) / THREADS)\n"
+    "#define BAND_OWNS(idx) (BAND_TOTAL4 % THREADS == 0 || (idx) < BAND_TOTAL4)\n"
+    "#define CHUNK_K ((1024 / GEMM_BK) * GEMM_BK)\n"
+    "\n"
+    "#if GEMM_RAGGED\n"
+    "#define A_IN(v) a_in[v]\n"
+    "#define B_IN(v) b_in[v]\n"
+    "#else\n"
+    "#define A_IN(v) inside_m\n"
+    "#define B_IN(v) inside_n\n"
+    "#endif\n"
+    "\n"
+    "typedef half T;\n"
+    "typedef vec<half, GEMM_VEC> TV;\n"
+    "\n"
+    "#if GEMM_VEC == 8\n"
+    "#if GEMM_UNALIGNED_A\n"
+    "#define LOAD_FAST_A(p) TV(vec<half, 4>(*(device const packed_char4 *)(p)), \\\n"
+    "                          vec<half, 4>(*(device const packed_char4 *)((p) + 4)))\n"
+    "#else\n"
+    "#define LOAD_FAST_A(p) TV(*(device const vec<char, 8> *)(p))\n"
+    "#endif\n"
+    "#if GEMM_UNALIGNED_B\n"
+    "#define LOAD_FAST_B(p) TV(vec<half, 4>(*(device const packed_char4 *)(p)), \\\n"
+    "                          vec<half, 4>(*(device const packed_char4 *)((p) + 4)))\n"
+    "#else\n"
+    "#define LOAD_FAST_B(p) TV(*(device const vec<char, 8> *)(p))\n"
+    "#endif\n"
+    "#else\n"
+    "#define LOAD_FAST_A(p) TV(*(device const packed_char4 *)(p))\n"
+    "#define LOAD_FAST_B(p) TV(*(device const packed_char4 *)(p))\n"
+    "#endif\n"
+    "\n"
+    "#if GEMM_UNROLL_KK\n"
+    "#define GEMM_MULTIPLY_STEP GEMM_MULTIPLY_ALL_KK\n"
+    "#else\n"
+    "#define GEMM_MULTIPLY_STEP for (uint kk = 0; kk < GEMM_BK; kk += 8) { GEMM_MULTIPLY_SUMS }\n"
+    "#endif\n"
+    "\n"
+    "struct gemm_shape {\n"
+    "    uint m;\n"
+    "    uint n;\n"
+    "    uint k;\n"
+    "    uint tiles_m;\n"
+    "    uint tiles_n;\n"
+    "#if GEMM_SHIFT\n"
+    "    uint row_base;\n"
+    "    uint col_base;\n"
+    "#endif\n"
+    "#if GEMM_SPLIT_K\n"
+    "    uint k_q;\n"
+    "    uint k_r;\n"
+    "#endif\n"
+    "};\n"
+    "\n"
+    "static inline TV load_vec_i8(device const char *p, uint row, uint rows,\n"
+    "                             uint col, uint cols, uint ld)\n"
+    "{\n"
+    "    if (row >= rows || col >= cols) {\n"
+    "        return TV(0);\n"
+    "    }\n"
+    "    device const char *r = p + row * ld + col;\n"
+    "    if (col + GEMM_VEC <= cols) {\n"
+    "#if GEMM_VEC == 8\n"
+    "        return TV(vec<half, 4>(*(device const packed_char4 *)(r)),\n"
+    "                  vec<half, 4>(*(device const packed_char4 *)(r + 4)));\n"
+    "#else\n"
+    "        return TV(*(device const packed_char4 *)(r));\n"
+    "#endif\n"
+    "    }\n"
+    "    TV v = TV(0);\n"
+    "    for (uint e = 0; e < GEMM_VEC; e++) {\n"
+    "        if (col + e < cols) {\n"
+    "            v[e] = half(r[e]);\n"
+    "        }\n"
+    "    }\n"
+    "    return v;\n"
+    "}\n"
+    "\n"
+    "static inline void store_blocks_i8(threadgroup half *stage, ushort tid,\n"
+    "                                   thread TV *ra, thread TV *rb)\n"
+    "{\n"
+    "    threadgroup half *as = stage;\n"
+    "    threadgroup half *bs = stage + GEMM_BM * LDA;\n"
+    "    for (uint v = 0; v < A_VECS; v++) {\n"
+    "        uint idx = tid + v * THREADS;\n"
+    "        uint r = idx / (GEMM_BK / GEMM_VEC);\n"
+    "        uint q = (idx % (GEMM_BK / GEMM_VEC)) * GEMM_VEC;\n"
+    "        if (A_OWNS(idx)) {\n"
+    "            *(threadgroup TV *)(as + r * LDA + q) = ra[v];\n"
+    "        }\n"
+    "    }\n"
+    "    for (uint v = 0; v < B_VECS; v++) {\n"
+    "        uint idx = tid + v * THREADS;\n"
+    "        uint r = idx / (GEMM_BN / GEMM_VEC);\n"
+    "        uint q = (idx % (GEMM_BN / GEMM_VEC)) * GEMM_VEC;\n"
+    "        if (B_OWNS(idx)) {\n"
+    "            *(threadgroup TV *)(bs + r * LDB + q) = rb[v];\n"
+    "        }\n"
+    "    }\n"
+    "}\n"
+    "\n"
+    "static inline void keep_sum(simdgroup_matrix<float, 8, 8> sum,\n"
+    "                            threadgroup float *cblk, uint row, uint col)\n"
+    "{\n"
+    "    simdgroup_store(sum, cblk + row * C_STRIDE + col, C_STRIDE);\n"
+    "}\n"
+    "\n"
+    "kernel void gemm(device const char *a [[buffer(0)]],\n"
+    "                 device const char *b [[buffer(1)]],\n"
+    "                 device GEMM_OUT *c [[buffer(2)]],\n"
+    "                 constant gemm_shape &s [[buffer(3)]],\n"
+    "#if GEMM_SPLIT_K\n"
+    "                 uint2 tg_pos [[threadgroup_position_in_grid]],\n"
+    "#else\n"
+    "                 uint group [[threadgroup_position_in_grid]],\n"
+    "#endif\n"
+    "                 ushort tid [[thread_index_in_threadgroup]],\n"
+    "                 ushort sg [[simdgroup_index_in_threadgroup]])\n"
+    "{\n"
+    "#if GEMM_SPLIT_K\n"
+    "    uint group = tg_pos.x;\n"
+    "    uint slice = tg_pos.y;\n"
+    "#endif\n"
+    "    threadgroup float4 smem_vec[(SMEM_WORDS + 3) / 4];\n"
+    "    threadgroup float *smem = (threadgroup float *)smem_vec;\n"
+    "    threadgroup half *stage = (threadgroup half *)smem_vec;\n"
+    "\n"
+    "    uint span = GEMM_SWIZZLE * s.tiles_n;\n"
+    "    uint band = group / span;\n"
+    "    uint first = band * GEMM_SWIZZLE;\n"
+    "    uint rows = min((uint)GEMM_SWIZZLE, s.tiles_m - first);\n"
+    "    uint within = group - band * span;\n"
+    "#if GEMM_SHIFT\n"
+    "    uint row0 = s.row_base + (first + within % rows) * GEMM_BM;\n"
+    "    uint col0 = s.col_base + (within / rows) * GEMM_BN;\n"
+    "#else\n"
+    "    uint row0 = (first + within % rows) * GEMM_BM;\n"
+    "    uint col0 = (within / rows) * GEMM_BN;\n"
+    "#endif\n"
+    "\n"
+    "#if GEMM_SPLIT_K\n"
+    "    c += ulong(slice) * ulong(s.m) * ulong(s.n);\n"
+    "    uint step0 = slice * s.k_q + min(slice, s.k_r);\n"
+    "    uint step1 = step0 + s.k_q + (slice < s.k_r ? 1u : 0u);\n"
+    "    ulong k_start_u = ulong(step0) * ulong(GEMM_BK);\n"
+    "    ulong k_end_u = ulong(step1) * ulong(GEMM_BK);\n"
+    "    uint k_start = k_start_u < ulong(s.k) ? uint(k_start_u) : s.k;\n"
+    "    uint k_end = k_end_u < ulong(s.k) ? uint(k_end_u) : s.k;\n"
+    "    if (k_start >= k_end) {\n"
+    "        for (uint idx = tid; idx < GEMM_BM * PER_ROW4; idx += THREADS) {\n"
+    "            uint lr = idx / PER_ROW4;\n"
+    "            if (row0 + lr < s.m) {\n"
+    "                uint lc = (idx - lr * PER_ROW4) * 4;\n"
+    "                if (col0 + lc + 4 <= s.n) {\n"
+    "                    *(device packed_int4 *)(c + (row0 + lr) * s.n + col0 + lc) =\n"
+    "                        packed_int4(0, 0, 0, 0);\n"
+    "                } else {\n"
+    "                    for (uint e = 0; e < 4; e++) {\n"
+    "                        if (col0 + lc + e < s.n) {\n"
+    "                            c[(row0 + lr) * s.n + col0 + lc + e] = 0;\n"
+    "                        }\n"
+    "                    }\n"
+    "                }\n"
+    "            }\n"
+    "        }\n"
+    "        return;\n"
+    "    }\n"
+    "#else\n"
+    "    uint k_start = 0;\n"
+    "    uint k_end = s.k;\n"
+    "#endif\n"
+    "\n"
+    "    bool inside_m = row0 + GEMM_BM <= s.m;\n"
+    "    bool inside_n = col0 + GEMM_BN <= s.n;\n"
+    "    uint sg_row = sg / GEMM_SGN;\n"
+    "    uint sg_col = sg % GEMM_SGN;\n"
+    "\n"
+    "    GEMM_DECLARE_SUMS\n"
+    "#if GEMM_I8_CHUNKED\n"
+    "    uint4 acc[C_ROUNDS * BAND_VECS4];\n"
+    "#endif\n"
+    "\n"
+    "    TV ra[A_VECS];\n"
+    "    TV rb[B_VECS];\n"
+    "    device const char *ap[A_VECS];\n"
+    "    device const char *bp[B_VECS];\n"
+    "    uint ao[A_VECS];\n"
+    "    uint bo[B_VECS];\n"
+    "#if GEMM_RAGGED\n"
+    "    bool a_in[A_VECS];\n"
+    "    bool b_in[B_VECS];\n"
+    "#endif\n"
+    "    for (uint v = 0; v < A_VECS; v++) {\n"
+    "        uint idx = tid + v * THREADS;\n"
+    "        uint r = idx / (GEMM_BK / GEMM_VEC);\n"
+    "        uint q = (idx % (GEMM_BK / GEMM_VEC)) * GEMM_VEC;\n"
+    "#if GEMM_RAGGED\n"
+    "        a_in[v] = row0 + r < s.m;\n"
+    "#endif\n"
+    "        ap[v] = a + (row0 + r) * s.k + q;\n"
+    "        ao[v] = r * LDA + q;\n"
+    "    }\n"
+    "    for (uint v = 0; v < B_VECS; v++) {\n"
+    "        uint idx = tid + v * THREADS;\n"
+    "        uint r = idx / (GEMM_BN / GEMM_VEC);\n"
+    "        uint q = (idx % (GEMM_BN / GEMM_VEC)) * GEMM_VEC;\n"
+    "#if GEMM_RAGGED\n"
+    "        b_in[v] = col0 + q + GEMM_VEC <= s.n;\n"
+    "#endif\n"
+    "        bp[v] = b + r * s.n + col0 + q;\n"
+    "        bo[v] = r * LDB + q;\n"
+    "    }\n"
+    "\n"
+    "#if GEMM_I8_CHUNKED\n"
+    "    for (uint ck = k_start; ck < k_end; ck += CHUNK_K) {\n"
+    "        uint ck_end = min(ck + CHUNK_K, k_end);\n"
+    "        bool first_chunk = (ck == k_start);\n"
+    "        bool last_chunk = (ck_end == k_end);\n"
+    "        if (!first_chunk) {\n"
+    "            GEMM_ZERO_SUMS\n"
+    "        }\n"
+    "#else\n"
+    "    {\n"
+    "        uint ck = k_start;\n"
+    "        uint ck_end = k_end;\n"
+    "#endif\n"
+    "#if GEMM_FAST_K && !GEMM_EDGE_K\n"
+    "        if (inside_m && inside_n && ck_end - ck >= GEMM_BK) {\n"
+    "            for (uint v = 0; v < A_VECS; v++) {\n"
+    "                uint idx = tid + v * THREADS;\n"
+    "                if (A_OWNS(idx)) {\n"
+    "                    ra[v] = LOAD_FAST_A(ap[v] + ck);\n"
+    "                }\n"
+    "            }\n"
+    "            for (uint v = 0; v < B_VECS; v++) {\n"
+    "                uint idx = tid + v * THREADS;\n"
+    "                if (B_OWNS(idx)) {\n"
+    "                    rb[v] = LOAD_FAST_B(bp[v] + ck * s.n);\n"
+    "                }\n"
+    "            }\n"
+    "            store_blocks_i8(stage, tid, ra, rb);\n"
+    "            threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+    "            uint full_steps = (ck_end - ck) / GEMM_BK;\n"
+    "            uint current = 0;\n"
+    "            for (uint step = 0; step + 1 < full_steps; step++) {\n"
+    "                uint knext = ck + (step + 1) * GEMM_BK;\n"
+    "                for (uint v = 0; v < A_VECS; v++) {\n"
+    "                    uint idx = tid + v * THREADS;\n"
+    "                    if (A_OWNS(idx)) {\n"
+    "                        ra[v] = LOAD_FAST_A(ap[v] + knext);\n"
+    "                    }\n"
+    "                }\n"
+    "                for (uint v = 0; v < B_VECS; v++) {\n"
+    "                    uint idx = tid + v * THREADS;\n"
+    "                    if (B_OWNS(idx)) {\n"
+    "                        rb[v] = LOAD_FAST_B(bp[v] + knext * s.n);\n"
+    "                    }\n"
+    "                }\n"
+    "                threadgroup const half *staged = stage + current * STAGE_ELEMS;\n"
+    "                threadgroup const half *as = staged + sg_row * WM * LDA;\n"
+    "                threadgroup const half *bs = staged + GEMM_BM * LDA + sg_col * WN;\n"
+    "                GEMM_MULTIPLY_STEP\n"
+    "#if GEMM_STAGES == 2\n"
+    "                current ^= 1;\n"
+    "#else\n"
+    "                threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+    "#endif\n"
+    "                store_blocks_i8(stage + current * STAGE_ELEMS, tid, ra, rb);\n"
+    "                threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+    "            }\n"
+    "            uint k_rem_start = ck + full_steps * GEMM_BK;\n"
+    "            if (k_rem_start < ck_end) {\n"
+    "                for (uint v = 0; v < A_VECS; v++) {\n"
+    "                    uint idx = tid + v * THREADS;\n"
+    "                    if (A_OWNS(idx)) {\n"
+    "                        ra[v] = load_vec_i8(a, row0 + ao[v] / LDA, s.m,\n"
+    "                                            k_rem_start + ao[v] % LDA,\n"
+    "                                            ck_end, s.k);\n"
+    "                    }\n"
+    "                }\n"
+    "                for (uint v = 0; v < B_VECS; v++) {\n"
+    "                    uint idx = tid + v * THREADS;\n"
+    "                    if (B_OWNS(idx)) {\n"
+    "                        rb[v] = load_vec_i8(b, k_rem_start + bo[v] / LDB,\n"
+    "                                            ck_end, col0 + bo[v] % LDB, s.n,\n"
+    "                                            s.n);\n"
+    "                    }\n"
+    "                }\n"
+    "            }\n"
+    "            {\n"
+    "                threadgroup const half *staged = stage + current * STAGE_ELEMS;\n"
+    "                threadgroup const half *as = staged + sg_row * WM * LDA;\n"
+    "                threadgroup const half *bs = staged + GEMM_BM * LDA + sg_col * WN;\n"
+    "                GEMM_MULTIPLY_STEP\n"
+    "            }\n"
+    "            if (k_rem_start < ck_end) {\n"
+    "#if GEMM_STAGES == 2\n"
+    "                current ^= 1;\n"
+    "#else\n"
+    "                threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+    "#endif\n"
+    "                store_blocks_i8(stage + current * STAGE_ELEMS, tid, ra, rb);\n"
+    "                threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+    "                threadgroup const half *staged = stage + current * STAGE_ELEMS;\n"
+    "                threadgroup const half *as = staged + sg_row * WM * LDA;\n"
+    "                threadgroup const half *bs = staged + GEMM_BM * LDA + sg_col * WN;\n"
+    "                GEMM_MULTIPLY_STEP\n"
+    "            }\n"
+    "            threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+    "#if GEMM_RAGGED && GEMM_STAGES == 2\n"
+    "        } else if (ck_end - ck >= GEMM_BK) {\n"
+    "            for (uint v = 0; v < A_VECS; v++) {\n"
+    "                uint idx = tid + v * THREADS;\n"
+    "                if (A_OWNS(idx)) {\n"
+    "                    ra[v] = a_in[v] ? LOAD_FAST_A(ap[v] + ck) : TV(0);\n"
+    "                }\n"
+    "            }\n"
+    "            for (uint v = 0; v < B_VECS; v++) {\n"
+    "                uint idx = tid + v * THREADS;\n"
+    "                if (B_OWNS(idx)) {\n"
+    "                    rb[v] = b_in[v] ? LOAD_FAST_B(bp[v] + ck * s.n)\n"
+    "                                    : load_vec_i8(b, ck + bo[v] / LDB,\n"
+    "                                                  ck_end, col0 + bo[v] % LDB,\n"
+    "                                                  s.n, s.n);\n"
+    "                }\n"
+    "            }\n"
+    "            store_blocks_i8(stage, tid, ra, rb);\n"
+    "            threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+    "            uint full_steps = (ck_end - ck) / GEMM_BK;\n"
+    "            uint current = 0;\n"
+    "            for (uint step = 0; step + 1 < full_steps; step++) {\n"
+    "                uint knext = ck + (step + 1) * GEMM_BK;\n"
+    "                for (uint v = 0; v < A_VECS; v++) {\n"
+    "                    uint idx = tid + v * THREADS;\n"
+    "                    if (A_OWNS(idx)) {\n"
+    "                        ra[v] = a_in[v] ? LOAD_FAST_A(ap[v] + knext) : TV(0);\n"
+    "                    }\n"
+    "                }\n"
+    "                for (uint v = 0; v < B_VECS; v++) {\n"
+    "                    uint idx = tid + v * THREADS;\n"
+    "                    if (B_OWNS(idx)) {\n"
+    "                        rb[v] = b_in[v] ? LOAD_FAST_B(bp[v] + knext * s.n)\n"
+    "                                        : load_vec_i8(b, knext + bo[v] / LDB,\n"
+    "                                                      ck_end,\n"
+    "                                                      col0 + bo[v] % LDB, s.n,\n"
+    "                                                      s.n);\n"
+    "                    }\n"
+    "                }\n"
+    "                threadgroup const half *staged = stage + current * STAGE_ELEMS;\n"
+    "                threadgroup const half *as = staged + sg_row * WM * LDA;\n"
+    "                threadgroup const half *bs = staged + GEMM_BM * LDA + sg_col * WN;\n"
+    "                GEMM_MULTIPLY_STEP\n"
+    "                current ^= 1;\n"
+    "                store_blocks_i8(stage + current * STAGE_ELEMS, tid, ra, rb);\n"
+    "                threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+    "            }\n"
+    "            uint k_rem_start = ck + full_steps * GEMM_BK;\n"
+    "            if (k_rem_start < ck_end) {\n"
+    "                for (uint v = 0; v < A_VECS; v++) {\n"
+    "                    uint idx = tid + v * THREADS;\n"
+    "                    if (A_OWNS(idx)) {\n"
+    "                        ra[v] = load_vec_i8(a, row0 + ao[v] / LDA, s.m,\n"
+    "                                            k_rem_start + ao[v] % LDA,\n"
+    "                                            ck_end, s.k);\n"
+    "                    }\n"
+    "                }\n"
+    "                for (uint v = 0; v < B_VECS; v++) {\n"
+    "                    uint idx = tid + v * THREADS;\n"
+    "                    if (B_OWNS(idx)) {\n"
+    "                        rb[v] = load_vec_i8(b, k_rem_start + bo[v] / LDB,\n"
+    "                                            ck_end, col0 + bo[v] % LDB, s.n,\n"
+    "                                            s.n);\n"
+    "                    }\n"
+    "                }\n"
+    "            }\n"
+    "            {\n"
+    "                threadgroup const half *staged = stage + current * STAGE_ELEMS;\n"
+    "                threadgroup const half *as = staged + sg_row * WM * LDA;\n"
+    "                threadgroup const half *bs = staged + GEMM_BM * LDA + sg_col * WN;\n"
+    "                GEMM_MULTIPLY_STEP\n"
+    "            }\n"
+    "            if (k_rem_start < ck_end) {\n"
+    "                current ^= 1;\n"
+    "                store_blocks_i8(stage + current * STAGE_ELEMS, tid, ra, rb);\n"
+    "                threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+    "                threadgroup const half *staged = stage + current * STAGE_ELEMS;\n"
+    "                threadgroup const half *as = staged + sg_row * WM * LDA;\n"
+    "                threadgroup const half *bs = staged + GEMM_BM * LDA + sg_col * WN;\n"
+    "                GEMM_MULTIPLY_STEP\n"
+    "            }\n"
+    "            threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+    "#endif\n"
+    "        } else {\n"
+    "#endif\n"
+    "        bool first_full = ck_end - ck >= GEMM_BK;\n"
+    "        for (uint v = 0; v < A_VECS; v++) {\n"
+    "            uint idx = tid + v * THREADS;\n"
+    "            if (A_OWNS(idx)) {\n"
+    "                ra[v] = A_IN(v) && first_full\n"
+    "                            ? LOAD_FAST_A(ap[v] + ck)\n"
+    "                            : load_vec_i8(a, row0 + ao[v] / LDA, s.m,\n"
+    "                                          ck + ao[v] % LDA, ck_end, s.k);\n"
+    "            }\n"
+    "        }\n"
+    "        for (uint v = 0; v < B_VECS; v++) {\n"
+    "            uint idx = tid + v * THREADS;\n"
+    "            if (B_OWNS(idx)) {\n"
+    "                rb[v] = B_IN(v) && first_full\n"
+    "                            ? LOAD_FAST_B(bp[v] + ck * s.n)\n"
+    "                            : load_vec_i8(b, ck + bo[v] / LDB, ck_end,\n"
+    "                                          col0 + bo[v] % LDB, s.n, s.n);\n"
+    "            }\n"
+    "        }\n"
+    "        store_blocks_i8(stage, tid, ra, rb);\n"
+    "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+    "        uint current = 0;\n"
+    "        for (uint k0 = ck; k0 < ck_end; k0 += GEMM_BK) {\n"
+    "            bool more = k0 + GEMM_BK < ck_end;\n"
+    "            if (more) {\n"
+    "                bool next_full = ck_end - k0 >= 2 * GEMM_BK;\n"
+    "                for (uint v = 0; v < A_VECS; v++) {\n"
+    "                    uint idx = tid + v * THREADS;\n"
+    "                    if (A_OWNS(idx)) {\n"
+    "                        ra[v] = A_IN(v) && next_full\n"
+    "                                    ? LOAD_FAST_A(ap[v] + k0 + GEMM_BK)\n"
+    "                                    : load_vec_i8(a, row0 + ao[v] / LDA, s.m,\n"
+    "                                                  k0 + GEMM_BK + ao[v] % LDA,\n"
+    "                                                  ck_end, s.k);\n"
+    "                    }\n"
+    "                }\n"
+    "                for (uint v = 0; v < B_VECS; v++) {\n"
+    "                    uint idx = tid + v * THREADS;\n"
+    "                    if (B_OWNS(idx)) {\n"
+    "                        rb[v] = B_IN(v) && next_full\n"
+    "                                    ? LOAD_FAST_B(bp[v] + (k0 + GEMM_BK) * s.n)\n"
+    "                                    : load_vec_i8(b, k0 + GEMM_BK + bo[v] / LDB,\n"
+    "                                                  ck_end, col0 + bo[v] % LDB,\n"
+    "                                                  s.n, s.n);\n"
+    "                    }\n"
+    "                }\n"
+    "            }\n"
+    "            threadgroup const half *staged = stage + current * STAGE_ELEMS;\n"
+    "            threadgroup const half *as = staged + sg_row * WM * LDA;\n"
+    "            threadgroup const half *bs = staged + GEMM_BM * LDA + sg_col * WN;\n"
+    "#if GEMM_EDGE_K\n"
+    "            for (uint kk = 0; kk < GEMM_BK; kk += 8) {\n"
+    "                if (kk == 0 || k0 + kk < ck_end) {\n"
+    "                    GEMM_MULTIPLY_SUMS\n"
+    "                }\n"
+    "            }\n"
+    "#else\n"
+    "            GEMM_MULTIPLY_STEP\n"
+    "#endif\n"
+    "            if (more) {\n"
+    "#if GEMM_STAGES == 2\n"
+    "                current ^= 1;\n"
+    "#else\n"
+    "                threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+    "#endif\n"
+    "                store_blocks_i8(stage + current * STAGE_ELEMS, tid, ra, rb);\n"
+    "            }\n"
+    "            threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+    "        }\n"
+    "#if GEMM_FAST_K && !GEMM_EDGE_K\n"
+    "        }\n"
+    "#endif\n"
+    "\n"
+    "        threadgroup float *cblk = smem;\n"
+    "        uint cb_col = sg_col * WN;\n"
+    "        for (uint h = 0; h < C_ROUNDS; h++) {\n"
+    "            uint cb_row = sg_row * WM - h * C_BAND;\n"
+    "            if (cb_row < C_BAND) {\n"
+    "                GEMM_STORE_SUMS\n"
+    "            }\n"
+    "            threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+    "            uint r0 = row0 + h * C_BAND;\n"
+    "#if GEMM_I8_CHUNKED\n"
+    "            if (!last_chunk) {\n"
+    "                for (uint j = 0; j < BAND_VECS4; j++) {\n"
+    "                    uint idx = tid + j * THREADS;\n"
+    "                    if (BAND_OWNS(idx)) {\n"
+    "                        uint lr = idx / PER_ROW4;\n"
+    "                        uint lc = (idx - lr * PER_ROW4) * 4;\n"
+    "                        uint4 cur = uint4(int4(\n"
+    "                            *(threadgroup const float4 *)(cblk + lr * C_STRIDE + lc)));\n"
+    "                        acc[h * BAND_VECS4 + j] =\n"
+    "                            first_chunk ? cur : (acc[h * BAND_VECS4 + j] + cur);\n"
+    "                    }\n"
+    "                }\n"
+    "            } else\n"
+    "#endif\n"
+    "            {\n"
+    "                if (r0 + C_BAND <= s.m && col0 + GEMM_BN <= s.n && s.n % 4 == 0) {\n"
+    "                    for (uint j = 0; j < BAND_VECS4; j++) {\n"
+    "                        uint idx = tid + j * THREADS;\n"
+    "                        if (BAND_OWNS(idx)) {\n"
+    "                            uint lr = idx / PER_ROW4;\n"
+    "                            uint lc = (idx - lr * PER_ROW4) * 4;\n"
+    "                            uint4 cur = uint4(int4(\n"
+    "                                *(threadgroup const float4 *)(cblk + lr * C_STRIDE + lc)));\n"
+    "#if GEMM_I8_CHUNKED\n"
+    "                            uint4 tot =\n"
+    "                                first_chunk ? cur : (acc[h * BAND_VECS4 + j] + cur);\n"
+    "#else\n"
+    "                            uint4 tot = cur;\n"
+    "#endif\n"
+    "#if GEMM_OUT_I32\n"
+    "                            *(device int4 *)(c + (r0 + lr) * s.n + col0 + lc) =\n"
+    "                                int4(tot);\n"
+    "#else\n"
+    "                            *(device float4 *)(c + (r0 + lr) * s.n + col0 + lc) =\n"
+    "                                float4(int4(tot));\n"
+    "#endif\n"
+    "                        }\n"
+    "                    }\n"
+    "                } else if (col0 + GEMM_BN <= s.n) {\n"
+    "                    for (uint j = 0; j < BAND_VECS4; j++) {\n"
+    "                        uint idx = tid + j * THREADS;\n"
+    "                        if (BAND_OWNS(idx)) {\n"
+    "                            uint lr = idx / PER_ROW4;\n"
+    "                            if (r0 + lr < s.m) {\n"
+    "                                uint lc = (idx - lr * PER_ROW4) * 4;\n"
+    "                                uint4 cur = uint4(int4(\n"
+    "                                    *(threadgroup const float4 *)(cblk + lr * C_STRIDE + lc)));\n"
+    "#if GEMM_I8_CHUNKED\n"
+    "                                uint4 tot =\n"
+    "                                    first_chunk ? cur : (acc[h * BAND_VECS4 + j] + cur);\n"
+    "#else\n"
+    "                                uint4 tot = cur;\n"
+    "#endif\n"
+    "#if GEMM_OUT_I32\n"
+    "                                int4 ov = int4(tot);\n"
+    "                                *(device packed_int4 *)(c + (r0 + lr) * s.n + col0 + lc) =\n"
+    "                                    packed_int4(ov.x, ov.y, ov.z, ov.w);\n"
+    "#else\n"
+    "                                float4 ov = float4(int4(tot));\n"
+    "                                *(device packed_float4 *)(c + (r0 + lr) * s.n + col0 + lc) =\n"
+    "                                    packed_float4(ov.x, ov.y, ov.z, ov.w);\n"
+    "#endif\n"
+    "                            }\n"
+    "                        }\n"
+    "                    }\n"
+    "                } else {\n"
+    "                    for (uint j = 0; j < BAND_VECS4; j++) {\n"
+    "                        uint idx = tid + j * THREADS;\n"
+    "                        if (BAND_OWNS(idx)) {\n"
+    "                            uint lr = idx / PER_ROW4;\n"
+    "                            if (r0 + lr < s.m) {\n"
+    "                                uint lc = (idx - lr * PER_ROW4) * 4;\n"
+    "                                uint4 cur = uint4(int4(\n"
+    "                                    *(threadgroup const float4 *)(cblk + lr * C_STRIDE + lc)));\n"
+    "#if GEMM_I8_CHUNKED\n"
+    "                                uint4 tot =\n"
+    "                                    first_chunk ? cur : (acc[h * BAND_VECS4 + j] + cur);\n"
+    "#else\n"
+    "                                uint4 tot = cur;\n"
+    "#endif\n"
+    "#if GEMM_OUT_I32\n"
+    "                                int4 ov = int4(tot);\n"
+    "#else\n"
+    "                                float4 ov = float4(int4(tot));\n"
+    "#endif\n"
+    "                                if (col0 + lc + 0 < s.n)\n"
+    "                                    c[(r0 + lr) * s.n + col0 + lc + 0] = ov.x;\n"
+    "                                if (col0 + lc + 1 < s.n)\n"
+    "                                    c[(r0 + lr) * s.n + col0 + lc + 1] = ov.y;\n"
+    "                                if (col0 + lc + 2 < s.n)\n"
+    "                                    c[(r0 + lr) * s.n + col0 + lc + 2] = ov.z;\n"
+    "                                if (col0 + lc + 3 < s.n)\n"
+    "                                    c[(r0 + lr) * s.n + col0 + lc + 3] = ov.w;\n"
+    "                            }\n"
+    "                        }\n"
+    "                    }\n"
+    "                }\n"
+    "            }\n"
+    "#if GEMM_I8_CHUNKED\n"
+    "            if (h + 1 < C_ROUNDS || !last_chunk) {\n"
+    "                threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+    "            }\n"
+    "#else\n"
+    "            if (h + 1 < C_ROUNDS) {\n"
+    "                threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+    "            }\n"
+    "#endif\n"
+    "        }\n"
+    "    }\n"
+    "}\n";
+
+static NSString *tile_source_i8(const bm_gemm_tile *tile, int unroll_kk)
+{
+    uint32_t rows = tile->bm / tile->sg_m / 8;
+    uint32_t cols = tile->bn / tile->sg_n / 8;
+    NSMutableString *declare = [NSMutableString string];
+    NSMutableString *zero = [NSMutableString string];
+    NSMutableString *multiply = [NSMutableString string];
+    NSMutableString *multiply_all = [NSMutableString string];
+    NSMutableString *store = [NSMutableString string];
+    for (uint32_t i = 0; i < rows; i++) {
+        [multiply appendFormat:@"simdgroup_matrix<T, 8, 8> a%u; "
+                               @"simdgroup_load(a%u, as + %u * LDA + kk, LDA); ",
+                               i, i, 8 * i];
+        for (uint32_t j = 0; j < cols; j++) {
+            [declare appendFormat:@"simdgroup_matrix<float, 8, 8> sum%u_%u = "
+                                  @"simdgroup_matrix<float, 8, 8>(0.0f); ",
+                                  i, j];
+            [zero appendFormat:@"sum%u_%u = simdgroup_matrix<float, 8, 8>(0.0f); ",
+                               i, j];
+            [store appendFormat:@"keep_sum(sum%u_%u, cblk, cb_row + %u, "
+                                @"cb_col + %u); ",
+                                i, j, 8 * i, 8 * j];
+        }
+    }
+    for (uint32_t j = 0; j < cols; j++) {
+        [multiply appendFormat:@"{ simdgroup_matrix<T, 8, 8> b; "
+                               @"simdgroup_load(b, bs + kk * LDB + %u, LDB); ",
+                               8 * j];
+        for (uint32_t i = 0; i < rows; i++) {
+            [multiply appendFormat:@"simdgroup_multiply_accumulate(sum%u_%u, "
+                                   @"a%u, b, sum%u_%u); ",
+                                   i, j, i, i, j];
+        }
+        [multiply appendString:@"} "];
+    }
+    if (unroll_kk && tile->bk >= 16) {
+        [multiply_all appendString:@"{ "];
+        for (uint32_t i = 0; i < rows; i++) {
+            [multiply_all
+                appendFormat:@"simdgroup_matrix<T, 8, 8> a%u; "
+                             @"simdgroup_load(a%u, as + %u * LDA, LDA); ",
+                             i, i, 8 * i];
+        }
+        if (cols > 1) {
+            [multiply_all appendString:@"simdgroup_matrix<T, 8, 8> b0, b1; "];
+        } else {
+            [multiply_all appendString:@"simdgroup_matrix<T, 8, 8> b0; "];
+        }
+        for (uint32_t kk = 0; kk < tile->bk; kk += 8) {
+            int has_next = kk + 8 < tile->bk;
+            [multiply_all
+                appendFormat:@"simdgroup_load(b0, bs + %u * LDB, LDB); ", kk];
+            for (uint32_t j = 0; j < cols; j++) {
+                uint32_t cur = j & 1u;
+                uint32_t nxt = cur ^ 1u;
+                if (j + 1 < cols) {
+                    [multiply_all
+                        appendFormat:@"simdgroup_load(b%u, bs + %u * LDB + %u, "
+                                     @"LDB); ",
+                                     nxt, kk, 8 * (j + 1)];
+                }
+                for (uint32_t i = 0; i < rows; i++) {
+                    [multiply_all
+                        appendFormat:@"simdgroup_multiply_accumulate("
+                                     @"sum%u_%u, a%u, b%u, sum%u_%u); ",
+                                     i, j, i, cur, i, j];
+                    if (has_next && j + 1 == cols) {
+                        [multiply_all
+                            appendFormat:@"simdgroup_load(a%u, as + %u * LDA + "
+                                         @"%u, LDA); ",
+                                         i, 8 * i, kk + 8];
+                    }
+                }
+            }
+        }
+        [multiply_all appendString:@"} "];
+    }
+    return [NSString
+        stringWithFormat:@"#define GEMM_DECLARE_SUMS %@\n"
+                         @"#define GEMM_ZERO_SUMS %@\n"
+                         @"#define GEMM_MULTIPLY_SUMS %@\n"
+                         @"#define GEMM_MULTIPLY_ALL_KK %@\n"
+                         @"#define GEMM_STORE_SUMS %@\n%s",
+                         declare, zero, multiply, multiply_all, store,
+                         gemm_i8_source];
+}
+
+unsigned bm_gemm_pass_variant_dtype(const bm_gemm_plan *plan,
+                                    const bm_gemm_pass *pass,
+                                    bm_gemm_dtype dtype)
+{
+    unsigned variant = bm_gemm_pass_variant(plan, pass);
+    if (dtype == BM_GEMM_I8_I32 || dtype == BM_GEMM_I8_F32) {
+        uint32_t bk = pass->tile.bk;
+        uint32_t chunk_steps = 1024u / bk;
+        uint32_t chunk_k = chunk_steps * bk;
+        if (plan->splits <= 1) {
+            if (plan->k <= chunk_k) {
+                variant |= BM_GEMM_I8_NOCHUNK;
+            }
+        } else {
+            uint32_t total_steps =
+                (uint32_t)(((uint64_t)plan->k + bk - 1) / bk);
+            uint32_t max_steps = (total_steps + plan->splits - 1) / plan->splits;
+            if (max_steps <= chunk_steps) {
+                variant |= BM_GEMM_I8_NOCHUNK;
+            }
+        }
+    }
+    return variant;
+}
+
+static id<MTLComputePipelineState>
+gemm_i8_pipeline(id<MTLDevice> device, const bm_gemm_tile *tile,
+                 bm_gemm_dtype dtype, unsigned variant, char *message,
+                 size_t message_size)
+{
+    int split_k = (variant & BM_GEMM_SPLIT_K) != 0;
+    int out_i32 = (dtype == BM_GEMM_I8_I32) || split_k;
+    int chunked = (variant & BM_GEMM_I8_NOCHUNK) == 0;
+    int wide = tile->bk % 8 == 0 && tile->bn % 8 == 0 &&
+               (tile->bk + tile->pad) % 8 == 0 &&
+               (tile->bn + tile->pad) % 8 == 0;
+    int wide_stage = 0;
+    if (!wide && (variant & BM_GEMM_WIDE_STAGE) != 0 &&
+        tile->bk % 8 == 0 && tile->bn % 8 == 0) {
+        bm_gemm_tile wide_tile = *tile;
+        wide_tile.pad = 8;
+        if (bm_gemm_tile_memory(&wide_tile, 1u) <= BM_GEMM_THREADGROUP_BYTES) {
+            wide_stage = 1;
+        }
+    }
+    int vec = (wide || wide_stage) ? 8 : 4;
+    uint32_t pad_smem = wide_stage ? 8u : tile->pad;
+    int unaligned_a = wide_stage && (variant & BM_GEMM_ALIGN_A8) == 0;
+    int unaligned_b = wide_stage && (variant & BM_GEMM_ALIGN_B8) == 0;
+    int fast_k = (variant & BM_GEMM_FAST_K) != 0 &&
+                 (variant & BM_GEMM_EDGE_K) == 0;
+    int unroll_kk = fast_k && tile->bk >= 16;
+    MTLCompileOptions *options = [MTLCompileOptions new];
+    options.mathMode = MTLMathModeSafe;
+    options.preprocessorMacros = @{
+        @"GEMM_OUT" : out_i32 ? @"int" : @"float",
+        @"GEMM_OUT_I32" : out_i32 ? @1 : @0,
+        @"GEMM_I8_CHUNKED" : chunked ? @1 : @0,
+        @"GEMM_VEC" : @(vec),
+        @"GEMM_BM" : @(tile->bm),
+        @"GEMM_BN" : @(tile->bn),
+        @"GEMM_BK" : @(tile->bk),
+        @"GEMM_SGM" : @(tile->sg_m),
+        @"GEMM_SGN" : @(tile->sg_n),
+        @"GEMM_PAD" : @(tile->pad),
+        @"GEMM_PAD_SMEM" : @(pad_smem),
+        @"GEMM_SWIZZLE" : @(tile->swizzle),
+        @"GEMM_STAGES" : @(tile->stages),
+        @"GEMM_SHIFT" : @((variant & BM_GEMM_SHIFTED) != 0),
+        @"GEMM_RAGGED" : @((variant & BM_GEMM_RAGGED) != 0),
+        @"GEMM_SPLIT_K" : @(split_k),
+        @"GEMM_EDGE_K" : @((variant & BM_GEMM_EDGE_K) != 0),
+        @"GEMM_FAST_K" : @(fast_k),
+        @"GEMM_UNROLL_KK" : @(unroll_kk),
+        @"GEMM_UNALIGNED_A" : @(unaligned_a),
+        @"GEMM_UNALIGNED_B" : @(unaligned_b),
+    };
+    NSError *error = nil;
+    id<MTLLibrary> library =
+        [device newLibraryWithSource:tile_source_i8(tile, unroll_kk)
+                             options:options
+                               error:&error];
+    id<MTLFunction> function = [library newFunctionWithName:@"gemm"];
+    id<MTLComputePipelineState> pipeline =
+        function == nil ? nil
+                        : [device newComputePipelineStateWithFunction:function
+                                                                error:&error];
+    if (pipeline == nil) {
+        snprintf(message, message_size, "Metal refused the int8 GEMM kernel: %s",
+                 error != nil ? error.localizedDescription.UTF8String
+                              : "no reason given");
+        return nil;
+    }
+    if (pipeline.maxTotalThreadsPerThreadgroup <
+        bm_gemm_tile_threads(tile)) {
+        snprintf(message, message_size,
+                 "the int8 GEMM kernel runs at most %lu threads per "
+                 "threadgroup, not the tile's %u",
+                 (unsigned long)pipeline.maxTotalThreadsPerThreadgroup,
+                 bm_gemm_tile_threads(tile));
+        return nil;
+    }
+    return pipeline;
+}
+
 id<MTLComputePipelineState> bm_gemm_pipeline_dtype(id<MTLDevice> device,
                                                    const bm_gemm_tile *tile,
                                                    bm_gemm_dtype dtype,
@@ -1296,6 +2161,10 @@ id<MTLComputePipelineState> bm_gemm_pipeline_dtype(id<MTLDevice> device,
         snprintf(message, message_size, "the GEMM tile is not one the kernel "
                                         "can be built for");
         return nil;
+    }
+    if (dtype == BM_GEMM_I8_I32 || dtype == BM_GEMM_I8_F32) {
+        return gemm_i8_pipeline(device, tile, dtype, variant, message,
+                                message_size);
     }
     int half = element_bytes == 2;
     int bf16 = dtype == BM_GEMM_BF16;
