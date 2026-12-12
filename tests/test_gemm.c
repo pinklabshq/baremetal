@@ -1137,12 +1137,16 @@ static const uint64_t hw_splitk_shapes[][3] = {
 
 #define HW_SPLITK_COUNT (sizeof hw_splitk_shapes / sizeof hw_splitk_shapes[0])
 
-// Short-k, vectorized edge-store, 48-wide part-tile, one-block-thin, and
-// narrowed 32 by 16 / 32 by 24 / 24 by 32 shapes exercised on hardware.
+// Short-k, vectorized edge-store, 48-wide part-tile, one-block-thin,
+// narrowed 32 by 16 / 32 by 24 / 24 by 32, fast interior k-loop (2x unrolled
+// aligned and cross-slice pipelined), and unaligned float16 wide-staging
+// (A-only aligned, B-only aligned, neither aligned, ragged + k-tail) shapes
+// exercised on hardware.
 static const uint64_t hw_tuned_shapes[][3] = {
     {900, 900, 34},   {64, 1462, 37},   {834, 18, 394},   {110, 1252, 260},
     {12, 3400, 662},  {45, 282, 1600},  {282, 45, 1600},  {1392, 30, 957},
-    {1410, 46, 887},
+    {1410, 46, 887},  {1024, 1024, 128},{520, 517, 160},  {520, 520, 157},
+    {645, 645, 261},
 };
 
 #define HW_TUNED_COUNT (sizeof hw_tuned_shapes / sizeof hw_tuned_shapes[0])

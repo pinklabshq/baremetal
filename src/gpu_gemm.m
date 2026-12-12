@@ -17,8 +17,8 @@ static const char gemm_source[] =
     "#define TM (WM / 8)\n"
     "#define TN (WN / 8)\n"
     "#define THREADS (GEMM_SGM * GEMM_SGN * 32)\n"
-    "#define LDA (GEMM_BK + GEMM_PAD)\n"
-    "#define LDB (GEMM_BN + GEMM_PAD)\n"
+    "#define LDA (GEMM_BK + GEMM_PAD_SMEM)\n"
+    "#define LDB (GEMM_BN + GEMM_PAD_SMEM)\n"
     "#define A_TOTAL (GEMM_BM * GEMM_BK / GEMM_VEC)\n"
     "#define B_TOTAL (GEMM_BK * GEMM_BN / GEMM_VEC)\n"
     "#define A_VECS ((A_TOTAL + THREADS - 1) / THREADS)\n"
@@ -27,16 +27,15 @@ static const char gemm_source[] =
     "#define B_OWNS(idx) (B_TOTAL % THREADS == 0 || (idx) < B_TOTAL)\n"
     "#define STAGE_ELEMS (GEMM_BM * LDA + GEMM_BK * LDB)\n"
     "#define STAGED_ELEMS (STAGE_ELEMS * GEMM_STAGES)\n"
-    "#define C_STRIDE (GEMM_BN + GEMM_PAD)\n"
+    "#define C_STRIDE (GEMM_BN + GEMM_PAD_SMEM)\n"
     "#define C_BAND (GEMM_BM > 32 && GEMM_BK > 8 && GEMM_SGM % 2 == 0 \\\n"
     "                    ? GEMM_BM / 2 : GEMM_BM)\n"
     "#define C_ROUNDS (GEMM_BM / C_BAND)\n"
     "#define OUT_SLOTS (GEMM_DIRECT ? GEMM_SGM * GEMM_SGN * 64 : C_BAND * C_STRIDE)\n"
     "#define SMEM_WORDS (STAGED_ELEMS * sizeof(T) / 4 > OUT_SLOTS \\\n"
     "                        ? STAGED_ELEMS * sizeof(T) / 4 : OUT_SLOTS)\n"
-    "// A staged load of GEMM_VEC elements at a 16-byte boundary, which holds\n"
-    "// because a tile staged in groups of 8 halfs is only given a product whose\n"
-    "// rows of A and B are whole groups of them: those strides are k and n.\n"
+    "// A staged load of GEMM_VEC elements at a 16-byte boundary, or two\n"
+    "// packed_half4 loads when staging 8 halfs from unaligned rows.\n"
     "// Whether a staged vector lies wholly inside A or B, so it can be read\n"
     "// whole. A product the tile divides answers once a block; one with part\n"
     "// blocks keeps the answer for each vector, worked out before the k loop.\n"
@@ -48,9 +47,34 @@ static const char gemm_source[] =
     "#define B_IN(v) inside_n\n"
     "#endif\n"
     "#if GEMM_VEC == 8\n"
+    "#if GEMM_UNALIGNED_VEC8\n"
+    "#define LOAD_FAST(p) TV(vec<T, 4>(*(device const GEMM_P4 *)(p)), \\\n"
+    "                        vec<T, 4>(*(device const GEMM_P4 *)((p) + 4)))\n"
+    "#else\n"
     "#define LOAD_FAST(p) TV(*(device const TV *)(p))\n"
+    "#endif\n"
+    "#if GEMM_UNALIGNED_A\n"
+    "#define LOAD_FAST_A(p) TV(vec<T, 4>(*(device const GEMM_P4 *)(p)), \\\n"
+    "                          vec<T, 4>(*(device const GEMM_P4 *)((p) + 4)))\n"
+    "#else\n"
+    "#define LOAD_FAST_A(p) TV(*(device const TV *)(p))\n"
+    "#endif\n"
+    "#if GEMM_UNALIGNED_B\n"
+    "#define LOAD_FAST_B(p) TV(vec<T, 4>(*(device const GEMM_P4 *)(p)), \\\n"
+    "                          vec<T, 4>(*(device const GEMM_P4 *)((p) + 4)))\n"
+    "#else\n"
+    "#define LOAD_FAST_B(p) TV(*(device const TV *)(p))\n"
+    "#endif\n"
     "#else\n"
     "#define LOAD_FAST(p) TV(*(device const GEMM_P4 *)(p))\n"
+    "#define LOAD_FAST_A(p) LOAD_FAST(p)\n"
+    "#define LOAD_FAST_B(p) LOAD_FAST(p)\n"
+    "#endif\n"
+    "\n"
+    "#if GEMM_UNROLL_KK\n"
+    "#define GEMM_MULTIPLY_STEP GEMM_MULTIPLY_ALL_KK\n"
+    "#else\n"
+    "#define GEMM_MULTIPLY_STEP for (uint kk = 0; kk < GEMM_BK; kk += 8) { GEMM_MULTIPLY_SUMS }\n"
     "#endif\n"
     "\n"
     "typedef GEMM_T T;\n"
@@ -287,12 +311,92 @@ static const char gemm_source[] =
     "    uint k_start = k_start_u < ulong(s.k) ? uint(k_start_u) : s.k;\n"
     "    uint k_end = k_end_u < ulong(s.k) ? uint(k_end_u) : s.k;\n"
     "    if (k_start < k_end) {\n"
+    "#if GEMM_FAST_K && GEMM_STAGES == 2 && !GEMM_EDGE_K\n"
+    "        if (inside_m && inside_n && k_end - k_start >= GEMM_BK) {\n"
+    "            for (uint v = 0; v < A_VECS; v++) {\n"
+    "                uint idx = tid + v * THREADS;\n"
+    "                if (A_OWNS(idx)) {\n"
+    "                    ra[v] = LOAD_FAST_A(ap[v] + k_start);\n"
+    "                }\n"
+    "            }\n"
+    "            for (uint v = 0; v < B_VECS; v++) {\n"
+    "                uint idx = tid + v * THREADS;\n"
+    "                if (B_OWNS(idx)) {\n"
+    "                    rb[v] = LOAD_FAST_B(bp[v] + k_start * s.n);\n"
+    "                }\n"
+    "            }\n"
+    "            store_blocks(stage, tid, ra, rb);\n"
+    "            threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+    "            uint full_steps = (k_end - k_start) / GEMM_BK;\n"
+    "            uint current = 0;\n"
+    "            uint step = 0;\n"
+    "            for (; step + 1 < full_steps; step++) {\n"
+    "                uint knext = k_start + (step + 1) * GEMM_BK;\n"
+    "                for (uint v = 0; v < A_VECS; v++) {\n"
+    "                    uint idx = tid + v * THREADS;\n"
+    "                    if (A_OWNS(idx)) {\n"
+    "                        ra[v] = LOAD_FAST_A(ap[v] + knext);\n"
+    "                    }\n"
+    "                }\n"
+    "                for (uint v = 0; v < B_VECS; v++) {\n"
+    "                    uint idx = tid + v * THREADS;\n"
+    "                    if (B_OWNS(idx)) {\n"
+    "                        rb[v] = LOAD_FAST_B(bp[v] + knext * s.n);\n"
+    "                    }\n"
+    "                }\n"
+    "                threadgroup const T *staged = stage + current * STAGE_ELEMS;\n"
+    "                threadgroup const T *as = staged + sg_row * WM * LDA;\n"
+    "                threadgroup const T *bs = staged + GEMM_BM * LDA + sg_col * WN;\n"
+    "                GEMM_MULTIPLY_STEP\n"
+    "                current ^= 1;\n"
+    "                store_blocks(stage + current * STAGE_ELEMS, tid, ra, rb);\n"
+    "                threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+    "            }\n"
+    "            for (uint k0 = k_start + step * GEMM_BK; k0 < k_end; k0 += GEMM_BK) {\n"
+    "                bool more = k0 + GEMM_BK < k_end;\n"
+    "                if (more) {\n"
+    "                    bool next_full = k_end - k0 >= 2 * GEMM_BK;\n"
+    "                    for (uint v = 0; v < A_VECS; v++) {\n"
+    "                        uint idx = tid + v * THREADS;\n"
+    "                        if (A_OWNS(idx)) {\n"
+    "                            ra[v] = next_full\n"
+    "                                        ? LOAD_FAST_A(ap[v] + k0 + GEMM_BK)\n"
+    "                                        : load_vec(a, row0 + ao[v] / LDA, s.m,\n"
+    "                                                   k0 + GEMM_BK + ao[v] % LDA,\n"
+    "                                                   k_end, s.k);\n"
+    "                        }\n"
+    "                    }\n"
+    "                    for (uint v = 0; v < B_VECS; v++) {\n"
+    "                        uint idx = tid + v * THREADS;\n"
+    "                        if (B_OWNS(idx)) {\n"
+    "                            rb[v] = next_full\n"
+    "                                        ? LOAD_FAST_B(bp[v] +\n"
+    "                                                      (k0 + GEMM_BK) * s.n)\n"
+    "                                        : load_vec(b,\n"
+    "                                                   k0 + GEMM_BK + bo[v] / LDB,\n"
+    "                                                   k_end, col0 + bo[v] % LDB,\n"
+    "                                                   s.n, s.n);\n"
+    "                        }\n"
+    "                    }\n"
+    "                }\n"
+    "                threadgroup const T *staged = stage + current * STAGE_ELEMS;\n"
+    "                threadgroup const T *as = staged + sg_row * WM * LDA;\n"
+    "                threadgroup const T *bs = staged + GEMM_BM * LDA + sg_col * WN;\n"
+    "                GEMM_MULTIPLY_STEP\n"
+    "                if (more) {\n"
+    "                    current ^= 1;\n"
+    "                    store_blocks(stage + current * STAGE_ELEMS, tid, ra, rb);\n"
+    "                }\n"
+    "                threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+    "            }\n"
+    "        } else {\n"
+    "#endif\n"
     "        bool first_full = k_end - k_start >= GEMM_BK;\n"
     "        for (uint v = 0; v < A_VECS; v++) {\n"
     "            uint idx = tid + v * THREADS;\n"
     "            if (A_OWNS(idx)) {\n"
     "                ra[v] = A_IN(v) && first_full\n"
-    "                            ? LOAD_FAST(ap[v] + k_start)\n"
+    "                            ? LOAD_FAST_A(ap[v] + k_start)\n"
     "                            : load_vec(a, row0 + ao[v] / LDA, s.m,\n"
     "                                       k_start + ao[v] % LDA, k_end,\n"
     "                                       s.k);\n"
@@ -302,7 +406,7 @@ static const char gemm_source[] =
     "            uint idx = tid + v * THREADS;\n"
     "            if (B_OWNS(idx)) {\n"
     "                rb[v] = B_IN(v) && first_full\n"
-    "                            ? LOAD_FAST(bp[v] + k_start * s.n)\n"
+    "                            ? LOAD_FAST_B(bp[v] + k_start * s.n)\n"
     "                            : load_vec(b, k_start + bo[v] / LDB, k_end,\n"
     "                                       col0 + bo[v] % LDB, s.n, s.n);\n"
     "            }\n"
@@ -318,7 +422,7 @@ static const char gemm_source[] =
     "                    uint idx = tid + v * THREADS;\n"
     "                    if (A_OWNS(idx)) {\n"
     "                        ra[v] = A_IN(v) && next_full\n"
-    "                                    ? LOAD_FAST(ap[v] + k0 + GEMM_BK)\n"
+    "                                    ? LOAD_FAST_A(ap[v] + k0 + GEMM_BK)\n"
     "                                    : load_vec(a, row0 + ao[v] / LDA, s.m,\n"
     "                                               k0 + GEMM_BK + ao[v] % LDA,\n"
     "                                               k_end, s.k);\n"
@@ -328,8 +432,8 @@ static const char gemm_source[] =
     "                    uint idx = tid + v * THREADS;\n"
     "                    if (B_OWNS(idx)) {\n"
     "                        rb[v] = B_IN(v) && next_full\n"
-    "                                    ? LOAD_FAST(bp[v] +\n"
-    "                                                (k0 + GEMM_BK) * s.n)\n"
+    "                                    ? LOAD_FAST_B(bp[v] +\n"
+    "                                                  (k0 + GEMM_BK) * s.n)\n"
     "                                    : load_vec(b,\n"
     "                                               k0 + GEMM_BK + bo[v] / LDB,\n"
     "                                               k_end, col0 + bo[v] % LDB,\n"
@@ -347,9 +451,7 @@ static const char gemm_source[] =
     "                }\n"
     "            }\n"
     "#else\n"
-    "            for (uint kk = 0; kk < GEMM_BK; kk += 8) {\n"
-    "                GEMM_MULTIPLY_SUMS\n"
-    "            }\n"
+    "            GEMM_MULTIPLY_STEP\n"
     "#endif\n"
     "            if (more) {\n"
     "#if GEMM_STAGES == 2\n"
@@ -361,13 +463,223 @@ static const char gemm_source[] =
     "            }\n"
     "            threadgroup_barrier(mem_flags::mem_threadgroup);\n"
     "        }\n"
+    "#if GEMM_FAST_K && GEMM_STAGES == 2 && !GEMM_EDGE_K\n"
+    "        }\n"
+    "#endif\n"
     "    }\n"
     "#else\n"
+    "#if GEMM_FAST_K && GEMM_STAGES == 2 && !GEMM_EDGE_K\n"
+    "    if (inside_m && inside_n && s.k >= GEMM_BK) {\n"
+    "        for (uint v = 0; v < A_VECS; v++) {\n"
+    "            uint idx = tid + v * THREADS;\n"
+    "            if (A_OWNS(idx)) {\n"
+    "                ra[v] = LOAD_FAST_A(ap[v]);\n"
+    "            }\n"
+    "        }\n"
+    "        for (uint v = 0; v < B_VECS; v++) {\n"
+    "            uint idx = tid + v * THREADS;\n"
+    "            if (B_OWNS(idx)) {\n"
+    "                rb[v] = LOAD_FAST_B(bp[v]);\n"
+    "            }\n"
+    "        }\n"
+    "        store_blocks(stage, tid, ra, rb);\n"
+    "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+    "        uint full_steps = s.k / GEMM_BK;\n"
+    "        uint current = 0;\n"
+    "        uint step = 0;\n"
+    "#if GEMM_UNROLL_2X\n"
+    "        for (; step + 2 < full_steps; step += 2) {\n"
+    "            uint k1 = (step + 1) * GEMM_BK;\n"
+    "            for (uint v = 0; v < A_VECS; v++) {\n"
+    "                uint idx = tid + v * THREADS;\n"
+    "                if (A_OWNS(idx)) {\n"
+    "                    ra[v] = LOAD_FAST_A(ap[v] + k1);\n"
+    "                }\n"
+    "            }\n"
+    "            for (uint v = 0; v < B_VECS; v++) {\n"
+    "                uint idx = tid + v * THREADS;\n"
+    "                if (B_OWNS(idx)) {\n"
+    "                    rb[v] = LOAD_FAST_B(bp[v] + k1 * s.n);\n"
+    "                }\n"
+    "            }\n"
+    "            {\n"
+    "                threadgroup const T *as = stage + sg_row * WM * LDA;\n"
+    "                threadgroup const T *bs = stage + GEMM_BM * LDA + sg_col * WN;\n"
+    "                GEMM_MULTIPLY_STEP\n"
+    "            }\n"
+    "            store_blocks(stage + STAGE_ELEMS, tid, ra, rb);\n"
+    "            threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+    "            uint k2 = (step + 2) * GEMM_BK;\n"
+    "            for (uint v = 0; v < A_VECS; v++) {\n"
+    "                uint idx = tid + v * THREADS;\n"
+    "                if (A_OWNS(idx)) {\n"
+    "                    ra[v] = LOAD_FAST_A(ap[v] + k2);\n"
+    "                }\n"
+    "            }\n"
+    "            for (uint v = 0; v < B_VECS; v++) {\n"
+    "                uint idx = tid + v * THREADS;\n"
+    "                if (B_OWNS(idx)) {\n"
+    "                    rb[v] = LOAD_FAST_B(bp[v] + k2 * s.n);\n"
+    "                }\n"
+    "            }\n"
+    "            {\n"
+    "                threadgroup const T *as = stage + STAGE_ELEMS + sg_row * WM * LDA;\n"
+    "                threadgroup const T *bs = stage + STAGE_ELEMS + GEMM_BM * LDA + sg_col * WN;\n"
+    "                GEMM_MULTIPLY_STEP\n"
+    "            }\n"
+    "            store_blocks(stage, tid, ra, rb);\n"
+    "            threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+    "        }\n"
+    "#else\n"
+    "        for (; step + 1 < full_steps; step++) {\n"
+    "            uint knext = (step + 1) * GEMM_BK;\n"
+    "            for (uint v = 0; v < A_VECS; v++) {\n"
+    "                uint idx = tid + v * THREADS;\n"
+    "                if (A_OWNS(idx)) {\n"
+    "                    ra[v] = LOAD_FAST_A(ap[v] + knext);\n"
+    "                }\n"
+    "            }\n"
+    "            for (uint v = 0; v < B_VECS; v++) {\n"
+    "                uint idx = tid + v * THREADS;\n"
+    "                if (B_OWNS(idx)) {\n"
+    "                    rb[v] = LOAD_FAST_B(bp[v] + knext * s.n);\n"
+    "                }\n"
+    "            }\n"
+    "            threadgroup const T *staged = stage + current * STAGE_ELEMS;\n"
+    "            threadgroup const T *as = staged + sg_row * WM * LDA;\n"
+    "            threadgroup const T *bs = staged + GEMM_BM * LDA + sg_col * WN;\n"
+    "            GEMM_MULTIPLY_STEP\n"
+    "            current ^= 1;\n"
+    "            store_blocks(stage + current * STAGE_ELEMS, tid, ra, rb);\n"
+    "            threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+    "        }\n"
+    "#endif\n"
+    "        for (uint k0 = step * GEMM_BK; k0 < s.k; k0 += GEMM_BK) {\n"
+    "            bool more = k0 + GEMM_BK < s.k;\n"
+    "            if (more) {\n"
+    "                bool next_full = k0 + 2 * GEMM_BK <= s.k;\n"
+    "                for (uint v = 0; v < A_VECS; v++) {\n"
+    "                    uint idx = tid + v * THREADS;\n"
+    "                    if (A_OWNS(idx)) {\n"
+    "                        ra[v] = next_full\n"
+    "                                    ? LOAD_FAST_A(ap[v] + k0 + GEMM_BK)\n"
+    "                                    : load_vec(a, row0 + ao[v] / LDA, s.m,\n"
+    "                                               k0 + GEMM_BK + ao[v] % LDA,\n"
+    "                                               s.k, s.k);\n"
+    "                    }\n"
+    "                }\n"
+    "                for (uint v = 0; v < B_VECS; v++) {\n"
+    "                    uint idx = tid + v * THREADS;\n"
+    "                    if (B_OWNS(idx)) {\n"
+    "                        rb[v] = next_full\n"
+    "                                    ? LOAD_FAST_B(bp[v] +\n"
+    "                                                  (k0 + GEMM_BK) * s.n)\n"
+    "                                    : load_vec(b, k0 + GEMM_BK + bo[v] / LDB,\n"
+    "                                               s.k, col0 + bo[v] % LDB, s.n,\n"
+    "                                               s.n);\n"
+    "                    }\n"
+    "                }\n"
+    "            }\n"
+    "            threadgroup const T *staged = stage + current * STAGE_ELEMS;\n"
+    "            threadgroup const T *as = staged + sg_row * WM * LDA;\n"
+    "            threadgroup const T *bs = staged + GEMM_BM * LDA + sg_col * WN;\n"
+    "            GEMM_MULTIPLY_STEP\n"
+    "            if (more) {\n"
+    "                current ^= 1;\n"
+    "                store_blocks(stage + current * STAGE_ELEMS, tid, ra, rb);\n"
+    "            }\n"
+    "            threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+    "        }\n"
+    "#if GEMM_RAGGED\n"
+    "    } else if (s.k >= GEMM_BK) {\n"
+    "        for (uint v = 0; v < A_VECS; v++) {\n"
+    "            uint idx = tid + v * THREADS;\n"
+    "            if (A_OWNS(idx)) {\n"
+    "                ra[v] = a_in[v] ? LOAD_FAST_A(ap[v]) : TV(0);\n"
+    "            }\n"
+    "        }\n"
+    "        for (uint v = 0; v < B_VECS; v++) {\n"
+    "            uint idx = tid + v * THREADS;\n"
+    "            if (B_OWNS(idx)) {\n"
+    "                rb[v] = b_in[v] ? LOAD_FAST_B(bp[v])\n"
+    "                                : load_vec(b, bo[v] / LDB, s.k,\n"
+    "                                           col0 + bo[v] % LDB, s.n, s.n);\n"
+    "            }\n"
+    "        }\n"
+    "        store_blocks(stage, tid, ra, rb);\n"
+    "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+    "        uint full_steps = s.k / GEMM_BK;\n"
+    "        uint current = 0;\n"
+    "        uint step = 0;\n"
+    "        for (; step + 1 < full_steps; step++) {\n"
+    "            uint knext = (step + 1) * GEMM_BK;\n"
+    "            for (uint v = 0; v < A_VECS; v++) {\n"
+    "                uint idx = tid + v * THREADS;\n"
+    "                if (A_OWNS(idx)) {\n"
+    "                    ra[v] = a_in[v] ? LOAD_FAST_A(ap[v] + knext) : TV(0);\n"
+    "                }\n"
+    "            }\n"
+    "            for (uint v = 0; v < B_VECS; v++) {\n"
+    "                uint idx = tid + v * THREADS;\n"
+    "                if (B_OWNS(idx)) {\n"
+    "                    rb[v] = b_in[v]\n"
+    "                                ? LOAD_FAST_B(bp[v] + knext * s.n)\n"
+    "                                : load_vec(b, knext + bo[v] / LDB, s.k,\n"
+    "                                           col0 + bo[v] % LDB, s.n, s.n);\n"
+    "                }\n"
+    "            }\n"
+    "            threadgroup const T *staged = stage + current * STAGE_ELEMS;\n"
+    "            threadgroup const T *as = staged + sg_row * WM * LDA;\n"
+    "            threadgroup const T *bs = staged + GEMM_BM * LDA + sg_col * WN;\n"
+    "            GEMM_MULTIPLY_STEP\n"
+    "            current ^= 1;\n"
+    "            store_blocks(stage + current * STAGE_ELEMS, tid, ra, rb);\n"
+    "            threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+    "        }\n"
+    "        for (uint k0 = step * GEMM_BK; k0 < s.k; k0 += GEMM_BK) {\n"
+    "            bool more = k0 + GEMM_BK < s.k;\n"
+    "            if (more) {\n"
+    "                bool next_full = k0 + 2 * GEMM_BK <= s.k;\n"
+    "                for (uint v = 0; v < A_VECS; v++) {\n"
+    "                    uint idx = tid + v * THREADS;\n"
+    "                    if (A_OWNS(idx)) {\n"
+    "                        ra[v] = a_in[v] && next_full\n"
+    "                                    ? LOAD_FAST_A(ap[v] + k0 + GEMM_BK)\n"
+    "                                    : load_vec(a, row0 + ao[v] / LDA, s.m,\n"
+    "                                               k0 + GEMM_BK + ao[v] % LDA,\n"
+    "                                               s.k, s.k);\n"
+    "                    }\n"
+    "                }\n"
+    "                for (uint v = 0; v < B_VECS; v++) {\n"
+    "                    uint idx = tid + v * THREADS;\n"
+    "                    if (B_OWNS(idx)) {\n"
+    "                        rb[v] = b_in[v] && next_full\n"
+    "                                    ? LOAD_FAST_B(bp[v] +\n"
+    "                                                  (k0 + GEMM_BK) * s.n)\n"
+    "                                    : load_vec(b, k0 + GEMM_BK + bo[v] / LDB,\n"
+    "                                               s.k, col0 + bo[v] % LDB, s.n,\n"
+    "                                               s.n);\n"
+    "                    }\n"
+    "                }\n"
+    "            }\n"
+    "            threadgroup const T *staged = stage + current * STAGE_ELEMS;\n"
+    "            threadgroup const T *as = staged + sg_row * WM * LDA;\n"
+    "            threadgroup const T *bs = staged + GEMM_BM * LDA + sg_col * WN;\n"
+    "            GEMM_MULTIPLY_STEP\n"
+    "            if (more) {\n"
+    "                current ^= 1;\n"
+    "                store_blocks(stage + current * STAGE_ELEMS, tid, ra, rb);\n"
+    "            }\n"
+    "            threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+    "        }\n"
+    "#endif\n"
+    "    } else {\n"
+    "#endif\n"
     "    for (uint v = 0; v < A_VECS; v++) {\n"
     "        uint idx = tid + v * THREADS;\n"
     "        if (A_OWNS(idx)) {\n"
     "            ra[v] = A_IN(v) && GEMM_BK <= s.k\n"
-    "                        ? LOAD_FAST(ap[v])\n"
+    "                        ? LOAD_FAST_A(ap[v])\n"
     "                        : load_vec(a, row0 + ao[v] / LDA, s.m,\n"
     "                                   ao[v] % LDA, s.k, s.k);\n"
     "        }\n"
@@ -376,7 +688,7 @@ static const char gemm_source[] =
     "        uint idx = tid + v * THREADS;\n"
     "        if (B_OWNS(idx)) {\n"
     "            rb[v] = B_IN(v) && GEMM_BK <= s.k\n"
-    "                        ? LOAD_FAST(bp[v])\n"
+    "                        ? LOAD_FAST_B(bp[v])\n"
     "                        : load_vec(b, bo[v] / LDB, s.k,\n"
     "                                   col0 + bo[v] % LDB, s.n, s.n);\n"
     "        }\n"
@@ -392,7 +704,7 @@ static const char gemm_source[] =
     "                uint idx = tid + v * THREADS;\n"
     "                if (A_OWNS(idx)) {\n"
     "                    ra[v] = A_IN(v) && next_full\n"
-    "                                ? LOAD_FAST(ap[v] + k0 + GEMM_BK)\n"
+    "                                ? LOAD_FAST_A(ap[v] + k0 + GEMM_BK)\n"
     "                                : load_vec(a, row0 + ao[v] / LDA, s.m,\n"
     "                                           k0 + GEMM_BK + ao[v] % LDA, s.k,\n"
     "                                           s.k);\n"
@@ -402,8 +714,8 @@ static const char gemm_source[] =
     "                uint idx = tid + v * THREADS;\n"
     "                if (B_OWNS(idx)) {\n"
     "                    rb[v] = B_IN(v) && next_full\n"
-    "                                ? LOAD_FAST(bp[v] +\n"
-    "                                            (k0 + GEMM_BK) * s.n)\n"
+    "                                ? LOAD_FAST_B(bp[v] +\n"
+    "                                              (k0 + GEMM_BK) * s.n)\n"
     "                                : load_vec(b, k0 + GEMM_BK + bo[v] / LDB,\n"
     "                                           s.k, col0 + bo[v] % LDB, s.n,\n"
     "                                           s.n);\n"
@@ -420,9 +732,7 @@ static const char gemm_source[] =
     "            }\n"
     "        }\n"
     "#else\n"
-    "        for (uint kk = 0; kk < GEMM_BK; kk += 8) {\n"
-    "            GEMM_MULTIPLY_SUMS\n"
-    "        }\n"
+    "        GEMM_MULTIPLY_STEP\n"
     "#endif\n"
     "        if (more) {\n"
     "#if GEMM_STAGES == 2\n"
@@ -434,6 +744,9 @@ static const char gemm_source[] =
     "        }\n"
     "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
     "    }\n"
+    "#if GEMM_FAST_K && GEMM_STAGES == 2 && !GEMM_EDGE_K\n"
+    "    }\n"
+    "#endif\n"
     "#endif\n"
     "\n"
     "#if GEMM_DIRECT\n"
@@ -683,12 +996,14 @@ typedef struct gemm_shift_split_shape {
 // The same sums kept in an array ran ten times slower once a simdgroup held
 // 16 of them in float32. They are #define lines rather than preprocessor
 // options, which cannot hold spaces.
-static NSString *tile_source(const bm_gemm_tile *tile, int direct)
+static NSString *tile_source(const bm_gemm_tile *tile, int direct,
+                             int unroll_kk)
 {
     uint32_t rows = tile->bm / tile->sg_m / 8;
     uint32_t cols = tile->bn / tile->sg_n / 8;
     NSMutableString *declare = [NSMutableString string];
     NSMutableString *multiply = [NSMutableString string];
+    NSMutableString *multiply_all = [NSMutableString string];
     NSMutableString *store = [NSMutableString string];
     for (uint32_t i = 0; i < rows; i++) {
         [multiply appendFormat:@"simdgroup_matrix<T, 8, 8> a%u; "
@@ -720,10 +1035,54 @@ static NSString *tile_source(const bm_gemm_tile *tile, int direct)
         }
         [multiply appendString:@"} "];
     }
-    return [NSString stringWithFormat:@"#define GEMM_DECLARE_SUMS %@\n"
-                                      @"#define GEMM_MULTIPLY_SUMS %@\n"
-                                      @"#define GEMM_STORE_SUMS %@\n%s",
-                                      declare, multiply, store, gemm_source];
+    if (unroll_kk && tile->bk >= 16) {
+        [multiply_all appendString:@"{ "];
+        for (uint32_t i = 0; i < rows; i++) {
+            [multiply_all
+                appendFormat:@"simdgroup_matrix<T, 8, 8> a%u; "
+                             @"simdgroup_load(a%u, as + %u * LDA, LDA); ",
+                             i, i, 8 * i];
+        }
+        if (cols > 1) {
+            [multiply_all appendString:@"simdgroup_matrix<T, 8, 8> b0, b1; "];
+        } else {
+            [multiply_all appendString:@"simdgroup_matrix<T, 8, 8> b0; "];
+        }
+        for (uint32_t kk = 0; kk < tile->bk; kk += 8) {
+            int has_next = kk + 8 < tile->bk;
+            [multiply_all
+                appendFormat:@"simdgroup_load(b0, bs + %u * LDB, LDB); ", kk];
+            for (uint32_t j = 0; j < cols; j++) {
+                uint32_t cur = j & 1u;
+                uint32_t nxt = cur ^ 1u;
+                if (j + 1 < cols) {
+                    [multiply_all
+                        appendFormat:@"simdgroup_load(b%u, bs + %u * LDB + %u, "
+                                     @"LDB); ",
+                                     nxt, kk, 8 * (j + 1)];
+                }
+                for (uint32_t i = 0; i < rows; i++) {
+                    [multiply_all
+                        appendFormat:@"simdgroup_multiply_accumulate("
+                                     @"sum%u_%u, a%u, b%u, sum%u_%u); ",
+                                     i, j, i, cur, i, j];
+                    if (has_next && j + 1 == cols) {
+                        [multiply_all
+                            appendFormat:@"simdgroup_load(a%u, as + %u * LDA + "
+                                         @"%u, LDA); ",
+                                         i, 8 * i, kk + 8];
+                    }
+                }
+            }
+        }
+        [multiply_all appendString:@"} "];
+    }
+    return [NSString
+        stringWithFormat:@"#define GEMM_DECLARE_SUMS %@\n"
+                         @"#define GEMM_MULTIPLY_SUMS %@\n"
+                         @"#define GEMM_MULTIPLY_ALL_KK %@\n"
+                         @"#define GEMM_STORE_SUMS %@\n%s",
+                         declare, multiply, multiply_all, store, gemm_source];
 }
 
 unsigned bm_gemm_pass_variant(const bm_gemm_plan *plan,
@@ -754,6 +1113,22 @@ unsigned bm_gemm_pass_variant(const bm_gemm_plan *plan,
         k_rem != 0 || plan->n % 8 != 0) {
         variant |= BM_GEMM_EDGE_VEC;
     }
+    if (tile->stages == 2 && tile->bm >= 16 && tile->bn >= 16 &&
+        plan->k > 32 && (variant & BM_GEMM_EDGE_K) == 0) {
+        variant |= BM_GEMM_FAST_K;
+    }
+    if (tile->pad == 4 && tile->bk % 8 == 0 && tile->bn % 8 == 0 &&
+        tile->bm >= 32 && tile->bn >= 32 &&
+        2ull * plan->m * plan->n * plan->k > BM_GEMM_TINY_FLOPS &&
+        (plan->k % 8 != 0 || plan->n % 8 != 0)) {
+        variant |= BM_GEMM_WIDE_STAGE;
+        if (plan->k % 8 == 0) {
+            variant |= BM_GEMM_ALIGN_A8;
+        }
+        if (plan->n % 8 == 0 && pass->col0 % 8 == 0) {
+            variant |= BM_GEMM_ALIGN_B8;
+        }
+    }
     return variant;
 }
 
@@ -773,19 +1148,48 @@ id<MTLComputePipelineState> bm_gemm_pipeline(id<MTLDevice> device,
     int direct = !half || split_k;
     // A float16 tile whose staged rows are whole groups of 8 halfs stages them
     // 16 bytes at a time: one access a row where 4-element ones take two. Only
-    // a product whose rows of A and B start on 16 bytes can take it, which
-    // bm_gemm_choose decides from k and n, so a tile carrying the wider rows
-    // is the promise that both hold.
+    // a product whose rows of A and B start on 16 bytes can take it directly,
+    // which bm_gemm_choose decides from k and n. When only one or neither
+    // operand is 8-aligned, BM_GEMM_WIDE_STAGE still stages 8 halfs per thread
+    // into an 8-padded threadgroup buffer using 16-byte loads for any aligned
+    // operand and two packed_half4 loads for any unaligned operand.
     int wide = half && tile->bk % 8 == 0 && tile->bn % 8 == 0 &&
                (tile->bk + tile->pad) % 8 == 0 &&
                (tile->bn + tile->pad) % 8 == 0;
+    int wide_stage = 0;
+    if (half && !wide && (variant & BM_GEMM_WIDE_STAGE) != 0 &&
+        tile->bk % 8 == 0 && tile->bn % 8 == 0) {
+        bm_gemm_tile wide_tile = *tile;
+        wide_tile.pad = 8;
+        if (bm_gemm_tile_memory(&wide_tile, element_bytes) <=
+            BM_GEMM_THREADGROUP_BYTES) {
+            wide_stage = 1;
+        }
+    }
+    int vec = (wide || wide_stage) ? 8 : 4;
+    uint32_t pad_smem = wide_stage ? 8u : tile->pad;
+    int unaligned_a = wide_stage && (variant & BM_GEMM_ALIGN_A8) == 0;
+    int unaligned_b = wide_stage && (variant & BM_GEMM_ALIGN_B8) == 0;
+    uint32_t threads = bm_gemm_tile_threads(tile);
+    uint32_t a_total = tile->bm * tile->bk / (uint32_t)vec;
+    uint32_t b_total = tile->bk * tile->bn / (uint32_t)vec;
+    uint32_t a_vecs = (a_total + threads - 1) / threads;
+    uint32_t b_vecs = (b_total + threads - 1) / threads;
+    int fast_k = (variant & BM_GEMM_FAST_K) != 0 && tile->stages == 2 &&
+                 (variant & BM_GEMM_EDGE_K) == 0;
+    int unroll_2x = fast_k && half && !wide_stage && !split_k &&
+                    (variant & BM_GEMM_RAGGED) == 0 &&
+                    (variant & BM_GEMM_EDGE_VEC) == 0 &&
+                    tile->bm == 64 && tile->bn == 64 &&
+                    a_vecs == 1 && b_vecs == 1;
+    int unroll_kk = fast_k && tile->bk >= 16 && !unroll_2x;
     MTLCompileOptions *options = [MTLCompileOptions new];
     options.mathMode = MTLMathModeSafe;
     options.preprocessorMacros = @{
         @"GEMM_T" : half ? @"half" : @"float",
         @"GEMM_OUT" : direct ? @"float" : @"half",
         @"GEMM_P4" : half ? @"packed_half4" : @"packed_float4",
-        @"GEMM_VEC" : @(wide ? 8 : 4),
+        @"GEMM_VEC" : @(vec),
         @"GEMM_DIRECT" : direct ? @1 : @0,
         @"GEMM_BM" : @(tile->bm),
         @"GEMM_BN" : @(tile->bn),
@@ -793,6 +1197,7 @@ id<MTLComputePipelineState> bm_gemm_pipeline(id<MTLDevice> device,
         @"GEMM_SGM" : @(tile->sg_m),
         @"GEMM_SGN" : @(tile->sg_n),
         @"GEMM_PAD" : @(tile->pad),
+        @"GEMM_PAD_SMEM" : @(pad_smem),
         @"GEMM_SWIZZLE" : @(tile->swizzle),
         @"GEMM_STAGES" : @(tile->stages),
         @"GEMM_SHIFT" : @((variant & BM_GEMM_SHIFTED) != 0),
@@ -800,10 +1205,16 @@ id<MTLComputePipelineState> bm_gemm_pipeline(id<MTLDevice> device,
         @"GEMM_SPLIT_K" : @(split_k),
         @"GEMM_EDGE_K" : @((variant & BM_GEMM_EDGE_K) != 0),
         @"GEMM_EDGE_VEC" : @((variant & BM_GEMM_EDGE_VEC) != 0),
+        @"GEMM_FAST_K" : @(fast_k),
+        @"GEMM_UNROLL_2X" : @(unroll_2x),
+        @"GEMM_UNROLL_KK" : @(unroll_kk),
+        @"GEMM_UNALIGNED_VEC8" : @(wide_stage),
+        @"GEMM_UNALIGNED_A" : @(unaligned_a),
+        @"GEMM_UNALIGNED_B" : @(unaligned_b),
     };
     NSError *error = nil;
     id<MTLLibrary> library =
-        [device newLibraryWithSource:tile_source(tile, direct)
+        [device newLibraryWithSource:tile_source(tile, direct, unroll_kk)
                              options:options
                                error:&error];
     id<MTLFunction> function = [library newFunctionWithName:@"gemm"];

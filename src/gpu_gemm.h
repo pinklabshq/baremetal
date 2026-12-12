@@ -20,12 +20,22 @@
 // skips empty 8-element k slices on the final partial k step when k is not a
 // multiple of tile->bk. BM_GEMM_EDGE_VEC vectorizes in-bounds edge loads and
 // float16 stores on passes with ragged dimensions or non-8-aligned n, keeping
-// whole-multiple passes on the minimal kernel.
+// whole-multiple passes on the minimal kernel. BM_GEMM_FAST_K enables a
+// branch-free interior k loop and zero-extra-register cross-slice
+// simdgroup_load pipelining on 2-stage tiles with k > 32. BM_GEMM_WIDE_STAGE
+// stages 8 float16 elements per thread in an 8-padded threadgroup buffer when
+// k or n is not a multiple of 8, using 16-byte loads on whichever operand is
+// 8-aligned (BM_GEMM_ALIGN_A8 / BM_GEMM_ALIGN_B8) and two packed_half4 loads
+// on any unaligned operand.
 #define BM_GEMM_SHIFTED 1u
 #define BM_GEMM_RAGGED 2u
 #define BM_GEMM_SPLIT_K 4u
 #define BM_GEMM_EDGE_K 8u
 #define BM_GEMM_EDGE_VEC 16u
+#define BM_GEMM_FAST_K 32u
+#define BM_GEMM_WIDE_STAGE 64u
+#define BM_GEMM_ALIGN_A8 128u
+#define BM_GEMM_ALIGN_B8 256u
 
 // The kernel variant pass of plan takes.
 unsigned bm_gemm_pass_variant(const bm_gemm_plan *plan,
@@ -34,7 +44,8 @@ unsigned bm_gemm_pass_variant(const bm_gemm_plan *plan,
 // Builds the GEMM kernel for tile on device. element_bytes is 4 for float32
 // inputs and output, or 2 for float16 inputs and output with products summed
 // in float32. variant holds BM_GEMM_SHIFTED, BM_GEMM_RAGGED, BM_GEMM_SPLIT_K,
-// BM_GEMM_EDGE_K and BM_GEMM_EDGE_VEC flags. Returns nil with the reason in
+// BM_GEMM_EDGE_K, BM_GEMM_EDGE_VEC, BM_GEMM_FAST_K, BM_GEMM_WIDE_STAGE,
+// BM_GEMM_ALIGN_A8 and BM_GEMM_ALIGN_B8 flags. Returns nil with the reason in
 // message when the tile is refused or Metal cannot build it.
 id<MTLComputePipelineState> bm_gemm_pipeline(id<MTLDevice> device,
                                              const bm_gemm_tile *tile,
