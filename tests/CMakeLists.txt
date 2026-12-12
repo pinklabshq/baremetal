@@ -364,3 +364,17 @@ set_tests_properties(igemm_hw PROPERTIES LABELS hw)
 # non-multiple boundaries, multi-pass k, busy-pool fallback, and concurrency.
 bm_add_test(test_dgemm SOURCES test_dgemm.c)
 set_tests_properties(test_dgemm PROPERTIES SKIP_RETURN_CODE 77)
+
+# Int8 Metal GPU and whole-machine GPU + SME2 planner checks need no GPU;
+# igemm_hetero_hw runs standalone Metal int8, chunk-flush, split-K, hetero,
+# and MPS parity checks on hardware.
+bm_add_test(test_igemm_hetero SOURCES test_igemm_hetero.m)
+target_include_directories(test_igemm_hetero PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_compile_options(test_igemm_hetero PRIVATE
+  $<$<COMPILE_LANGUAGE:OBJC>:-fobjc-arc>)
+target_link_libraries(test_igemm_hetero PRIVATE
+  "-framework Metal"
+  "-framework MetalPerformanceShaders"
+  "-framework Foundation")
+add_test(NAME igemm_hetero_hw COMMAND test_igemm_hetero hw)
+set_tests_properties(igemm_hetero_hw PROPERTIES LABELS hw)

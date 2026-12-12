@@ -15,12 +15,12 @@
 extern "C" {
 #endif
 
-// One product C = A B of dense row-major float32, binary16, or bfloat16
-// matrices split between the GPU and the CPU: the rows of C are cut in two,
-// the GPU's tile kernel takes the first gpu_rows and the CPU's routine the
-// rest, and the two run at the same time over one MTLBuffer per matrix, which
-// both sides read and write where the other does not. Nothing is copied
-// between the two.
+// One product C = A B of dense row-major float32, binary16, bfloat16, or
+// signed int8 (exact int32 or float32 output) matrices split between the GPU
+// and the CPU: the rows of C are cut in two, the GPU's tile kernel takes the
+// first gpu_rows and the CPU's routine the rest, and the two run at the same
+// time over one MTLBuffer per matrix, which both sides read and write where
+// the other does not. Nothing is copied between the two.
 
 // The CPU half: rows by n of C from rows by k of a and k by n of b, all dense
 // row-major, on the calling thread, which returns BM_OK or an error. ctx is
@@ -40,6 +40,18 @@ typedef bm_status (*bm_hetero_cpu_hgemm)(void *ctx, uint32_t rows, uint32_t n,
 typedef bm_status (*bm_hetero_cpu_bfgemm)(void *ctx, uint32_t rows, uint32_t n,
                                           uint32_t k, const uint16_t *a,
                                           const uint16_t *b, uint16_t *c);
+
+// Signed int8 -> exact int32 CPU half: same contract as bm_hetero_cpu_gemm.
+typedef bm_status (*bm_hetero_cpu_igemm)(void *ctx, uint32_t rows, uint32_t n,
+                                         uint32_t k, const int8_t *a,
+                                         const int8_t *b, int32_t *c);
+
+// Signed int8 -> exact int32 -> float32 CPU half: same contract as
+// bm_hetero_cpu_gemm.
+typedef bm_status (*bm_hetero_cpu_igemm_f32)(void *ctx, uint32_t rows,
+                                             uint32_t n, uint32_t k,
+                                             const int8_t *a, const int8_t *b,
+                                             float *c);
 
 // Built-in CPU half backed by bm_sme_sgemm. ctx may be null to use
 // bm_sme_sgemm's default thread policy, or point to a uint32_t thread count
@@ -63,6 +75,20 @@ bm_status bm_hetero_cpu_sme_f16(void *ctx, uint32_t rows, uint32_t n,
 bm_status bm_hetero_cpu_sme_bf16(void *ctx, uint32_t rows, uint32_t n,
                                  uint32_t k, const uint16_t *a,
                                  const uint16_t *b, uint16_t *c);
+
+// Built-in signed int8 -> exact int32 CPU half backed by bm_sme_igemm. ctx may
+// be null for bm_sme_igemm's default thread policy or point to a uint32_t
+// thread count. Returns BM_ERR_UNSUPPORTED without int8 SME2.
+bm_status bm_hetero_cpu_sme_i8_i32(void *ctx, uint32_t rows, uint32_t n,
+                                   uint32_t k, const int8_t *a, const int8_t *b,
+                                   int32_t *c);
+
+// Built-in signed int8 -> exact int32 -> float32 CPU half backed by
+// bm_sme_igemm_f32. ctx may be null for bm_sme_igemm_default_threads or point
+// to a uint32_t thread count. Returns BM_ERR_UNSUPPORTED without int8 SME2.
+bm_status bm_hetero_cpu_sme_i8_f32(void *ctx, uint32_t rows, uint32_t n,
+                                   uint32_t k, const int8_t *a, const int8_t *b,
+                                   float *c);
 
 // Passed as gpu_rows to size a call's split from the rates the calls before it
 // measured.
@@ -116,6 +142,26 @@ bm_status bm_hetero_create_bf16(id<MTLDevice> device, id<MTLCommandQueue> queue,
                                 bm_hetero **out, char *message,
                                 size_t message_size);
 
+// Same as bm_hetero_create for signed int8 inputs and exact int32 outputs on
+// both the GPU and CPU halves.
+bm_status bm_hetero_create_i8_i32(id<MTLDevice> device,
+                                  id<MTLCommandQueue> queue, uint32_t m,
+                                  uint32_t n, uint32_t k,
+                                  const bm_gemm_tile *tile,
+                                  bm_hetero_cpu_igemm cpu, void *ctx,
+                                  bm_hetero **out, char *message,
+                                  size_t message_size);
+
+// Same as bm_hetero_create for signed int8 inputs accumulated as exact int32
+// and converted once to float32 on output on both the GPU and CPU halves.
+bm_status bm_hetero_create_i8_f32(id<MTLDevice> device,
+                                  id<MTLCommandQueue> queue, uint32_t m,
+                                  uint32_t n, uint32_t k,
+                                  const bm_gemm_tile *tile,
+                                  bm_hetero_cpu_igemm_f32 cpu, void *ctx,
+                                  bm_hetero **out, char *message,
+                                  size_t message_size);
+
 // Replaces the CPU half. The rates measured before it are dropped, since they
 // were another routine's. Ignored if hetero was created for another element
 // precision.
@@ -124,6 +170,10 @@ void bm_hetero_set_cpu_f16(bm_hetero *hetero, bm_hetero_cpu_hgemm cpu,
                            void *ctx);
 void bm_hetero_set_cpu_bf16(bm_hetero *hetero, bm_hetero_cpu_bfgemm cpu,
                             void *ctx);
+void bm_hetero_set_cpu_i8_i32(bm_hetero *hetero, bm_hetero_cpu_igemm cpu,
+                              void *ctx);
+void bm_hetero_set_cpu_i8_f32(bm_hetero *hetero, bm_hetero_cpu_igemm_f32 cpu,
+                              void *ctx);
 
 // Releases hetero. Accepts a null one.
 void bm_hetero_free(bm_hetero *hetero);
@@ -156,6 +206,14 @@ bm_status bm_hgemm_hetero(bm_hetero *hetero, id<MTLBuffer> a, id<MTLBuffer> b,
 bm_status bm_bfgemm_hetero(bm_hetero *hetero, id<MTLBuffer> a, id<MTLBuffer> b,
                            id<MTLBuffer> c, uint32_t gpu_rows,
                            bm_hetero_call *call);
+
+bm_status bm_igemm_hetero(bm_hetero *hetero, id<MTLBuffer> a, id<MTLBuffer> b,
+                          id<MTLBuffer> c, uint32_t gpu_rows,
+                          bm_hetero_call *call);
+
+bm_status bm_igemm_f32_hetero(bm_hetero *hetero, id<MTLBuffer> a,
+                              id<MTLBuffer> b, id<MTLBuffer> c,
+                              uint32_t gpu_rows, bm_hetero_call *call);
 
 // The rows the next balanced call gives the GPU, and the two rates the last
 // calls measured, in flops per nanosecond: 0 until a call has measured one.
