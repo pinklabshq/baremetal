@@ -15,11 +15,11 @@
 extern "C" {
 #endif
 
-// One product C = A B of dense row-major float32 matrices split between the
-// GPU and the CPU: the rows of C are cut in two, the GPU's tile kernel takes
-// the first gpu_rows and the CPU's routine the rest, and the two run at the
-// same time over one MTLBuffer per matrix, which both sides read and write
-// where the other does not. Nothing is copied between the two.
+// One product C = A B of dense row-major float32 or binary16 matrices split
+// between the GPU and the CPU: the rows of C are cut in two, the GPU's tile
+// kernel takes the first gpu_rows and the CPU's routine the rest, and the two
+// run at the same time over one MTLBuffer per matrix, which both sides read
+// and write where the other does not. Nothing is copied between the two.
 
 // The CPU half: rows by n of C from rows by k of a and k by n of b, all dense
 // row-major, on the calling thread, which returns BM_OK or an error. ctx is
@@ -28,12 +28,26 @@ typedef bm_status (*bm_hetero_cpu_gemm)(void *ctx, uint32_t rows, uint32_t n,
                                         uint32_t k, const float *a,
                                         const float *b, float *c);
 
+// Binary16 CPU half: same contract as bm_hetero_cpu_gemm over IEEE-754
+// binary16 elements stored as uint16_t.
+typedef bm_status (*bm_hetero_cpu_hgemm)(void *ctx, uint32_t rows, uint32_t n,
+                                         uint32_t k, const uint16_t *a,
+                                         const uint16_t *b, uint16_t *c);
+
 // Built-in CPU half backed by bm_sme_sgemm. ctx may be null to use
 // bm_sme_sgemm's default thread policy, or point to a uint32_t thread count
 // passed directly to bm_sme_sgemm. Returns BM_ERR_UNSUPPORTED on a CPU without
 // FEAT_SME2.
 bm_status bm_hetero_cpu_sme(void *ctx, uint32_t rows, uint32_t n, uint32_t k,
                             const float *a, const float *b, float *c);
+
+// Built-in binary16 CPU half backed by bm_sme_hgemm (strict float32
+// accumulation). ctx may be null for bm_sme_hgemm's default thread policy or
+// point to a uint32_t thread count. Returns BM_ERR_UNSUPPORTED without
+// widening float16 SME2.
+bm_status bm_hetero_cpu_sme_f16(void *ctx, uint32_t rows, uint32_t n,
+                                uint32_t k, const uint16_t *a,
+                                const uint16_t *b, uint16_t *c);
 
 // Passed as gpu_rows to size a call's split from the rates the calls before it
 // measured.
@@ -69,9 +83,21 @@ bm_status bm_hetero_create(id<MTLDevice> device, id<MTLCommandQueue> queue,
                            void *ctx, bm_hetero **out, char *message,
                            size_t message_size);
 
+// Same as bm_hetero_create for binary16 matrices with strict float32
+// accumulation on both the GPU and CPU halves.
+bm_status bm_hetero_create_f16(id<MTLDevice> device, id<MTLCommandQueue> queue,
+                               uint32_t m, uint32_t n, uint32_t k,
+                               const bm_gemm_tile *tile,
+                               bm_hetero_cpu_hgemm cpu, void *ctx,
+                               bm_hetero **out, char *message,
+                               size_t message_size);
+
 // Replaces the CPU half. The rates measured before it are dropped, since they
-// were another routine's.
+// were another routine's. Ignored if hetero was created for the other element
+// precision.
 void bm_hetero_set_cpu(bm_hetero *hetero, bm_hetero_cpu_gemm cpu, void *ctx);
+void bm_hetero_set_cpu_f16(bm_hetero *hetero, bm_hetero_cpu_hgemm cpu,
+                           void *ctx);
 
 // Releases hetero. Accepts a null one.
 void bm_hetero_free(bm_hetero *hetero);
@@ -83,16 +109,21 @@ void bm_hetero_free(bm_hetero *hetero);
 // and the shape's row count runs the GPU alone.
 //
 // a, b and c are MTLStorageModeShared buffers of m by k, k by n and m by n
-// float32 elements: the CPU half reads and writes them at their addresses
-// while the GPU works on the other rows, so the buffers must not be private.
-// call, when not null, receives what the call did.
+// elements matching the engine's precision: the CPU half reads and writes them
+// at their addresses while the GPU works on the other rows, so the buffers
+// must not be private. call, when not null, receives what the call did.
 //
-// Returns BM_OK; BM_ERR_ARG for a null argument, a gpu_rows above the shape's
-// rows, a buffer that cannot be read on the CPU, or an engine with no CPU half
-// given fewer rows than the shape's; BM_ERR_MEMORY when a plan cannot be made;
-// BM_ERR_GPU when a command buffer failed or the join timed out; or what the
-// CPU half returned, which leaves c part-written.
+// Returns BM_OK; BM_ERR_ARG for a null argument, a precision mismatch between
+// the call and engine, a gpu_rows above the shape's rows, a buffer that cannot
+// be read on the CPU, or an engine with no CPU half given fewer rows than the
+// shape's; BM_ERR_MEMORY when a plan cannot be made; BM_ERR_GPU when a command
+// buffer failed or the join timed out; or what the CPU half returned, which
+// leaves c part-written.
 bm_status bm_sgemm_hetero(bm_hetero *hetero, id<MTLBuffer> a, id<MTLBuffer> b,
+                          id<MTLBuffer> c, uint32_t gpu_rows,
+                          bm_hetero_call *call);
+
+bm_status bm_hgemm_hetero(bm_hetero *hetero, id<MTLBuffer> a, id<MTLBuffer> b,
                           id<MTLBuffer> c, uint32_t gpu_rows,
                           bm_hetero_call *call);
 
