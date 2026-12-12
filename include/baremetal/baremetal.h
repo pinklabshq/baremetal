@@ -13,5 +13,6 @@
 #include <baremetal/bandwidth.h>
 #include <baremetal/linalg.h>
 #include <baremetal/sme.h>
+#include <baremetal/qgemm.h>
 
 #endif
