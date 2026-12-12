@@ -76,6 +76,7 @@ set(BAREMETAL_SOURCES
   src/sme_hgemm.c
   src/sme_bfgemm.c
   src/sme_igemm.c
+  src/sme_dgemm.c
 )
 
 # One line per tool source file. Each subcommand adds its own cmd_<name>.c.
@@ -113,7 +114,7 @@ set(BM_SOURCES
 # inside streaming functions; an -march with +sme2 would also emit SVE in
 # normal mode, which this CPU does not run.
 set_source_files_properties(src/sme.c src/sme_gemm.c src/sme_hgemm.c
-  src/sme_bfgemm.c src/sme_igemm.c tools/bm/sme_peak.c
+  src/sme_bfgemm.c src/sme_igemm.c src/sme_dgemm.c tools/bm/sme_peak.c
   PROPERTIES COMPILE_OPTIONS -mcpu=apple-m4)
 
 add_library(baremetal SHARED ${BAREMETAL_SOURCES})

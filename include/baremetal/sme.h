@@ -147,6 +147,29 @@ bm_status bm_sme_igemm_f32(size_t m, size_t n, size_t k, const int8_t *a,
 // The thread count bm_sme_igemm and bm_sme_igemm_f32 use when passed 0.
 uint32_t bm_sme_igemm_default_threads(size_t m, size_t n, size_t k);
 
+// 1 when this CPU reports FEAT_SME2 with a 64-byte streaming vector and
+// double-precision outer products (hw.optional.arm.FEAT_SME_F64F64), else 0.
+int bm_sme_f64_present(void);
+
+// C = A * B for row-major IEEE-754 binary64 matrices, A m by k, B k by n and
+// C m by n, each densely packed (leading dimension k, n and n), for any shape.
+// The product accumulates in ZA64 tiles with FMOPA.D, one rounding per product
+// and sum, so every entry stays inside k * 2^-53 * sum|a b| + 2^-53 * |ref|.
+// threads is how many threads share the call, the caller included, from 1 to
+// BM_SME_MAX_THREADS; 0 picks bm_sme_dgemm_default_threads for the shape.
+// Helper threads are kept between calls. C must not overlap A or B. An m or n
+// of 0 writes nothing, and a k of 0 sets C to zeros.
+// Returns BM_OK; BM_ERR_ARG for a null matrix the shape reads or writes;
+// BM_ERR_RANGE for a thread count past BM_SME_MAX_THREADS or matrix bytes that
+// overflow a size_t; BM_ERR_UNSUPPORTED without FEAT_SME_F64F64; or
+// BM_ERR_MEMORY when scratch buffers cannot be allocated. Every error leaves C
+// untouched.
+bm_status bm_sme_dgemm(size_t m, size_t n, size_t k, const double *a,
+                       const double *b, double *c, uint32_t threads);
+
+// The thread count bm_sme_dgemm uses for a shape when it is passed 0.
+uint32_t bm_sme_dgemm_default_threads(size_t m, size_t n, size_t k);
+
 #ifdef __cplusplus
 }
 #endif
