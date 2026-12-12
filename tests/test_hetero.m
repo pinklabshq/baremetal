@@ -233,6 +233,27 @@ static void test_arguments(void)
     CHECK(bm_sgemm_hetero(NULL, buf.a, buf.b, buf.c, 0, NULL) == BM_ERR_ARG);
     CHECK(bm_sgemm_hetero(hetero, nil, buf.b, buf.c, 0, NULL) == BM_ERR_ARG);
     CHECK(bm_sgemm_hetero(hetero, buf.a, buf.b, buf.c, 129, NULL) == BM_ERR_ARG);
+    id<MTLBuffer> priv_a =
+        [device newBufferWithLength:(size_t)128 * 64 * sizeof(float)
+                            options:MTLResourceStorageModePrivate];
+    id<MTLBuffer> priv_b =
+        [device newBufferWithLength:(size_t)64 * 128 * sizeof(float)
+                            options:MTLResourceStorageModePrivate];
+    id<MTLBuffer> priv_c =
+        [device newBufferWithLength:(size_t)128 * 128 * sizeof(float)
+                            options:MTLResourceStorageModePrivate];
+    CHECK(priv_a != nil && priv_b != nil && priv_c != nil);
+    if (priv_a != nil && priv_b != nil && priv_c != nil) {
+        const uint32_t splits[] = {0, 64, 128, BM_HETERO_BALANCE};
+        for (size_t i = 0; i < sizeof splits / sizeof splits[0]; i++) {
+            CHECK(bm_sgemm_hetero(hetero, priv_a, buf.b, buf.c, splits[i],
+                                  NULL) == BM_ERR_ARG);
+            CHECK(bm_sgemm_hetero(hetero, buf.a, priv_b, buf.c, splits[i],
+                                  NULL) == BM_ERR_ARG);
+            CHECK(bm_sgemm_hetero(hetero, buf.a, buf.b, priv_c, splits[i],
+                                  NULL) == BM_ERR_ARG);
+        }
+    }
     bm_hetero_free(hetero);
 
     // An engine with no CPU half runs the GPU's rows alone and refuses a split

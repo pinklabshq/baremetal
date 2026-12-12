@@ -163,6 +163,7 @@ bm_status bm_hetero_create(id<MTLDevice> device, id<MTLCommandQueue> queue,
     hetero->event = [device newSharedEvent];
     if (hetero->event == nil) {
         set_message(message, message_size, "no shared event for the join");
+        hetero->pipeline = nil;
         free(hetero);
         return BM_ERR_METAL;
     }
@@ -191,6 +192,12 @@ void bm_hetero_set_cpu(bm_hetero *hetero, bm_hetero_cpu_gemm cpu, void *ctx)
 
 void bm_hetero_free(bm_hetero *hetero)
 {
+    if (hetero == NULL) {
+        return;
+    }
+    hetero->queue = nil;
+    hetero->event = nil;
+    hetero->pipeline = nil;
     free(hetero);
 }
 
@@ -208,8 +215,8 @@ bm_status bm_sgemm_hetero(bm_hetero *hetero, id<MTLBuffer> a, id<MTLBuffer> b,
         return BM_ERR_ARG;
     }
     uint32_t cpu_rows = hetero->m - gpu_rows;
-    if ((cpu_rows > 0 && hetero->cpu == NULL) ||
-        (gpu_rows > 0 && (a.contents == NULL || c.contents == NULL))) {
+    if ((cpu_rows > 0 && hetero->cpu == NULL) || a.contents == NULL ||
+        b.contents == NULL || c.contents == NULL) {
         return BM_ERR_ARG;
     }
     const uint32_t n = hetero->n;
