@@ -23,5 +23,6 @@
 #include <baremetal/llm_bitnet.h>
 #include <baremetal/i16gemm.h>
 #include <baremetal/moe.h>
+#include <baremetal/llm_moe.h>
 
 #endif
