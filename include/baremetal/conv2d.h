@@ -127,6 +127,58 @@ bm_status bm_cpu_conv2d_run_rows(bm_cpu_conv2d *plan, const void *input,
                                  void *output, uint32_t row_start,
                                  uint32_t row_count);
 
+// ---------------------------------------------------------------------------
+// Metal GPU & Whole-Machine (GPU + CPU SME2) 2D Convolution Engine
+// ---------------------------------------------------------------------------
+
+typedef struct bm_gpu_conv2d bm_gpu_conv2d;
+
+// Creates a Metal GPU / whole-machine convolution plan backed purely by custom
+// Metal shaders and baremetal CPU SME2/NEON kernels (zero MPS, MPSGraph, or
+// Accelerate compute). device and queue are bridged id<MTLDevice> and
+// id<MTLCommandQueue> handles; either or both may be NULL to use the system
+// default Metal device and a newly created command queue.
+bm_status bm_gpu_conv2d_create(void *device, void *queue,
+                               const bm_conv2d_desc *desc, bm_gpu_conv2d **out,
+                               char *message, size_t message_size);
+
+// Releases a GPU convolution plan created by bm_gpu_conv2d_create. Passing NULL
+// is a no-op.
+void bm_gpu_conv2d_free(bm_gpu_conv2d *plan);
+
+// Overrides the execution algorithm used by plan (BM_CONV2D_ALGO_AUTO restores
+// automatic selection). Must be called before bm_gpu_conv2d_prepare (or
+// followed by a fresh prepare). Returns BM_ERR_ARG if incompatible with desc.
+bm_status bm_gpu_conv2d_set_algo(bm_gpu_conv2d *plan, bm_conv2d_algo algo);
+
+// Compiles Metal pipelines, allocates private scratch, pre-transforms static
+// weights when weight_buf is non-NULL, and prepares the paired CPU plan when
+// mode is BM_CONV2D_CPU, BM_CONV2D_HETERO, or BM_CONV2D_AUTO. weight_buf may
+// be NULL for dynamic weights passed at encode/run time.
+bm_status bm_gpu_conv2d_prepare(bm_gpu_conv2d *plan, bm_conv2d_mode mode,
+                                void *weight_buf, size_t weight_off,
+                                char *message, size_t message_size);
+
+// Composable non-blocking single-command-buffer Metal encode accepting both
+// MTLStorageModePrivate and MTLStorageModeShared buffers with element-aligned
+// byte offsets. All required stages (including dynamic weight transform if
+// uncached) encode into one MTLComputeCommandEncoder on command_buffer.
+bm_status bm_gpu_conv2d_encode(bm_gpu_conv2d *plan, void *command_buffer,
+                               void *in_buf, size_t in_off, void *w_buf,
+                               size_t w_off, void *bias_buf, size_t bias_off,
+                               void *out_buf, size_t out_off);
+
+// Runs full convolution in the requested mode (AUTO, GPU, CPU, or HETERO).
+// Strictly rejects MTLStorageModePrivate buffers (BM_ERR_ARG) across all
+// buffer slots (in, w, bias when has_bias != 0, out) on BM_CONV2D_CPU and
+// BM_CONV2D_HETERO, and falls back to GPU on BM_CONV2D_AUTO with private
+// buffers. When gpu_ns_out is non-NULL and GPU execution occurred, writes the
+// command buffer's GPU timestamp duration in nanoseconds. Thread-safe across
+// concurrent callers sharing plan.
+bm_status bm_gpu_conv2d_run(bm_gpu_conv2d *plan, void *in_buf, void *w_buf,
+                            void *bias_buf, void *out_buf, bm_conv2d_mode mode,
+                            double *gpu_ns_out);
+
 #ifdef __cplusplus
 }
 #endif

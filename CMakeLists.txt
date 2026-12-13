@@ -100,6 +100,7 @@ set(BAREMETAL_SOURCES
   src/cpu_fft.c
   src/gpu_fft.m
   src/cpu_conv2d.c
+  src/gpu_conv2d.m
 )
 
 # One line per tool source file. Each subcommand adds its own cmd_<name>.c.
