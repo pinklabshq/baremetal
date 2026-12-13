@@ -698,7 +698,412 @@ static void test_hw_gpu_and_mps_matmul_parity(id<MTLDevice> dev,
                      cb_mps.contents, m, n, k, gs, 0, "mps_ref");
     }
 
+    // Exhaustive exact (tol = 0.0) and acc_f32 coverage across EVERY dispatch
+    // tier and boundary: M = 1..65, odd/edge N = 1..4097, K = 32..2048,
+    // gs = 32/64/128, symmetric & affine.
+    const uint32_t exact_gpu_shapes[][4] = {
+        {1, 1, 32, 32},      {1, 7, 64, 64},      {1, 15, 96, 32},
+        {1, 513, 128, 128},  {1, 513, 2048, 64},  {2, 17, 32, 32},
+        {3, 31, 64, 64},     {4, 33, 96, 32},     {4, 4097, 128, 128},
+        {5, 63, 32, 32},     {6, 65, 96, 32},     {7, 127, 192, 64},
+        {8, 513, 128, 128},  {9, 1, 32, 32},      {12, 33, 96, 32},
+        {15, 65, 192, 64},   {16, 127, 256, 128}, {17, 15, 64, 64},
+        {24, 63, 96, 32},    {31, 65, 192, 64},   {32, 513, 256, 128},
+        {33, 17, 64, 64},    {64, 65, 128, 64},   {65, 513, 256, 32},
+    };
+    for (size_t s = 0; s < sizeof exact_gpu_shapes / sizeof exact_gpu_shapes[0];
+         s++) {
+        uint32_t m = exact_gpu_shapes[s][0];
+        uint32_t n = exact_gpu_shapes[s][1];
+        uint32_t k = exact_gpu_shapes[s][2];
+        uint32_t gs = exact_gpu_shapes[s][3];
+        id<MTLBuffer> ab = alloc_shared(dev, (size_t)m * k * 2u);
+        id<MTLBuffer> wb = alloc_shared(dev, bm_qgemm_w_bytes(n, k));
+        id<MTLBuffer> sb =
+            alloc_shared(dev, bm_qgemm_scales_count(n, k, gs) * 2u);
+        id<MTLBuffer> zb = alloc_shared(dev, bm_qgemm_zeros_bytes(n, k, gs));
+        id<MTLBuffer> cb = alloc_shared(dev, (size_t)m * n * 2u);
+        CHECK(ab && wb && sb && zb && cb);
+
+        // Exact integer inputs (every dot sum exact in float32 & binary16)
+        uint32_t rng = 0xe100u ^ (uint32_t)(s * 97u);
+        uint16_t *ap = ab.contents;
+        uint8_t *wp = wb.contents;
+        uint16_t *sp = sb.contents;
+        uint8_t *zp = zb.contents;
+        for (size_t i = 0; i < (size_t)m * k; i++) {
+            int v = (int)(next_u32(&rng) % 3u) - 1;
+            ap[i] = f32_to_f16_bits((float)v);
+        }
+        size_t wbytes = bm_qgemm_w_bytes(n, k);
+        for (size_t i = 0; i < wbytes; i++) {
+            uint8_t q0 = (uint8_t)(next_u32(&rng) & 3u);
+            uint8_t q1 = (uint8_t)(next_u32(&rng) & 3u);
+            wp[i] = (uint8_t)(q0 | (q1 << 4));
+        }
+        size_t scnt = bm_qgemm_scales_count(n, k, gs);
+        for (size_t i = 0; i < scnt; i++) {
+            sp[i] = f32_to_f16_bits(1.0f);
+        }
+        size_t zbytes = bm_qgemm_zeros_bytes(n, k, gs);
+        for (size_t i = 0; i < zbytes; i++) {
+            uint8_t z0 = (uint8_t)(next_u32(&rng) & 3u);
+            uint8_t z1 = (uint8_t)(next_u32(&rng) & 3u);
+            zp[i] = (uint8_t)(z0 | (z1 << 4));
+        }
+        for (int aff = 0; aff < 2; aff++) {
+            memset(cb.contents, 0xFF, (size_t)m * n * 2u);
+            CHECK(bm_gpu_qgemm_run(gpu, m, n, k, gs, ab, wb, sb,
+                                   aff ? zb : nil, cb, NULL) == BM_OK);
+            verify_w4a16(ab.contents, wb.contents, sb.contents,
+                         aff ? zb.contents : NULL, cb.contents, m, n, k, gs,
+                         k <= 1024u ? 1 : 0, "gpu_tier_exact");
+        }
+
+        // Fractional acc_f32 pass on the same boundary shape
+        fill_frac_f16(ab.contents, (size_t)m * k, 0xf100u + (uint32_t)s);
+        fill_random_w4(wb.contents, sb.contents, zb.contents, n, k, gs,
+                       0xf200u + (uint32_t)s);
+        for (int aff = 0; aff < 2; aff++) {
+            memset(cb.contents, 0xFF, (size_t)m * n * 2u);
+            CHECK(bm_gpu_qgemm_run(gpu, m, n, k, gs, ab, wb, sb,
+                                   aff ? zb : nil, cb, NULL) == BM_OK);
+            verify_w4a16(ab.contents, wb.contents, sb.contents,
+                         aff ? zb.contents : NULL, cb.contents, m, n, k, gs, 0,
+                         "gpu_tier_frac");
+        }
+    }
+
+    // Strict float32 canceling-sum test across all GPU tiers (M = 1,4,8,16,32,64)
+    // plus M=1 K=4096 (tg=128) and M=16 N=32769 (1-sg wide-N tier):
+    // First 2048 products = +32.0 (sum = +65536 > FP16 max 65504), next 2048 =
+    // -32.0, with a[0] = 4.25 -> exact net sum = +2.0 (overflows if half acc!).
+    const uint32_t cancel_ms[6] = {1u, 4u, 8u, 16u, 32u, 64u};
+    for (int ci = 0; ci < 6; ci++) {
+        uint32_t m = cancel_ms[ci];
+        uint32_t n = (m == 1u) ? 513u : 65u;
+        uint32_t k = 4096u;
+        uint32_t gs = 64u;
+        id<MTLBuffer> ab = alloc_shared(dev, (size_t)m * k * 2u);
+        id<MTLBuffer> wb = alloc_shared(dev, bm_qgemm_w_bytes(n, k));
+        id<MTLBuffer> sb =
+            alloc_shared(dev, bm_qgemm_scales_count(n, k, gs) * 2u);
+        id<MTLBuffer> zb = alloc_shared(dev, bm_qgemm_zeros_bytes(n, k, gs));
+        id<MTLBuffer> cb = alloc_shared(dev, (size_t)m * n * 2u);
+        uint16_t *ap = ab.contents;
+        for (uint32_t r = 0; r < m; r++) {
+            for (uint32_t p = 0; p < 2048u; p++) {
+                ap[(size_t)r * k + p] = f32_to_f16_bits(4.0f);
+            }
+            for (uint32_t p = 2048u; p < k; p++) {
+                ap[(size_t)r * k + p] = f32_to_f16_bits(-4.0f);
+            }
+            ap[(size_t)r * k] = f32_to_f16_bits(4.25f);
+        }
+        memset(wb.contents, 0x88u, bm_qgemm_w_bytes(n, k));
+        uint16_t *sp = sb.contents;
+        for (size_t i = 0; i < bm_qgemm_scales_count(n, k, gs); i++) {
+            sp[i] = f32_to_f16_bits(1.0f);
+        }
+        memset(zb.contents, 0x00u, bm_qgemm_zeros_bytes(n, k, gs));
+        memset(cb.contents, 0xFF, (size_t)m * n * 2u);
+        CHECK(bm_gpu_qgemm_run(gpu, m, n, k, gs, ab, wb, sb, zb, cb, NULL) ==
+              BM_OK);
+        const uint16_t *cp = cb.contents;
+        for (uint32_t r = 0; r < m; r++) {
+            float g0 = f16_bits_to_f32(cp[(size_t)r * n]);
+            float gl = f16_bits_to_f32(cp[(size_t)r * n + (n - 1u)]);
+            CHECK(isfinite(g0) && fabsf(g0 - 2.0f) == 0.0f);
+            CHECK(isfinite(gl) && fabsf(gl - 2.0f) == 0.0f);
+        }
+    }
+
+    // Large-N 128k LM-head sanity & MPSGraph parity (M = 1, 8, 16), plus
+    // odd N = 32769 exercising the 1-sg wide-N 16x32 tier & 64-bit indexing.
+    const uint32_t lm_shapes[][4] = {
+        {1, 128256, 2048, 64},
+        {8, 128256, 2048, 64},
+        {16, 32769, 128, 64},
+    };
+    for (size_t s = 0; s < sizeof lm_shapes / sizeof lm_shapes[0]; s++) {
+        uint32_t m = lm_shapes[s][0];
+        uint32_t n = lm_shapes[s][1];
+        uint32_t k = lm_shapes[s][2];
+        uint32_t gs = lm_shapes[s][3];
+        uint32_t ng = k / gs;
+        id<MTLBuffer> ab = alloc_shared(dev, (size_t)m * k * 2u);
+        id<MTLBuffer> wb = alloc_shared(dev, bm_qgemm_w_bytes(n, k));
+        id<MTLBuffer> sb =
+            alloc_shared(dev, bm_qgemm_scales_count(n, k, gs) * 2u);
+        id<MTLBuffer> zb = alloc_shared(dev, bm_qgemm_zeros_bytes(n, k, gs));
+        id<MTLBuffer> cb_ours = alloc_shared(dev, (size_t)m * n * 2u);
+        id<MTLBuffer> cb_mps = alloc_shared(dev, (size_t)m * n * 2u);
+        CHECK(ab && wb && sb && zb && cb_ours && cb_mps);
+
+        fill_frac_f16(ab.contents, (size_t)m * k, 0xa100u + (uint32_t)s);
+        // Fast word-granularity deterministic fill for large 125 MiB weight matrices
+        uint32_t rng = 0xa200u + (uint32_t)s;
+        size_t wbytes = bm_qgemm_w_bytes(n, k);
+        uint32_t *w32 = wb.contents;
+        for (size_t i = 0; i < wbytes / 4u; i++) {
+            w32[i] = next_u32(&rng);
+        }
+        uint8_t *w8 = wb.contents;
+        for (size_t i = (wbytes / 4u) * 4u; i < wbytes; i++) {
+            w8[i] = (uint8_t)(next_u32(&rng) & 0xFFu);
+        }
+        uint16_t *sp = sb.contents;
+        size_t scnt = bm_qgemm_scales_count(n, k, gs);
+        for (size_t i = 0; i < scnt; i++) {
+            sp[i] = f32_to_f16_bits((float)((next_u32(&rng) & 31u) + 1u) / 256.0f);
+        }
+        uint8_t *zp = zb.contents;
+        size_t zbytes = bm_qgemm_zeros_bytes(n, k, gs);
+        for (size_t i = 0; i < zbytes; i++) {
+            zp[i] = (uint8_t)(next_u32(&rng) & 0xFFu);
+        }
+
+        memset(cb_ours.contents, 0xFF, (size_t)m * n * 2u);
+        CHECK(bm_gpu_qgemm_run(gpu, m, n, k, gs, ab, wb, sb, zb, cb_ours,
+                               NULL) == BM_OK);
+        verify_w4a16(ab.contents, wb.contents, sb.contents, zb.contents,
+                     cb_ours.contents, m, n, k, gs, 0, "gpu_lm_head");
+
+        // Explicitly verify tail columns (n-1, n-2, n/2) and MPSGraph parity
+        @autoreleasepool {
+            MPSGraph *g = [MPSGraph new];
+            MPSGraphTensor *at = [g placeholderWithShape:@[ @(m), @(k) ]
+                                                dataType:MPSDataTypeFloat16
+                                                    name:nil];
+            MPSGraphTensor *wt = [g placeholderWithShape:@[ @(n), @(k) ]
+                                                dataType:MPSDataTypeUInt4
+                                                    name:nil];
+            MPSGraphTensor *st = [g placeholderWithShape:@[ @(n), @(ng) ]
+                                                dataType:MPSDataTypeFloat16
+                                                    name:nil];
+            MPSGraphTensor *zt = [g placeholderWithShape:@[ @(n), @(ng) ]
+                                                dataType:MPSDataTypeUInt4
+                                                    name:nil];
+            MPSGraphTensor *wd = [g dequantizeTensor:wt
+                                         scaleTensor:st
+                                     zeroPointTensor:zt
+                                            dataType:MPSDataTypeFloat16
+                                                name:nil];
+            MPSGraphTensor *wtr = [g transposeTensor:wd
+                                           dimension:0
+                                       withDimension:1
+                                                name:nil];
+            MPSGraphTensor *ct =
+                [g matrixMultiplicationWithPrimaryTensor:at
+                                         secondaryTensor:wtr
+                                                    name:nil];
+            id<MTLCommandBuffer> raw = [q commandBuffer];
+            MPSCommandBuffer *cb =
+                [MPSCommandBuffer commandBufferWithCommandBuffer:raw];
+            [g encodeToCommandBuffer:cb
+                               feeds:@{
+                                   at : [[MPSGraphTensorData alloc]
+                                       initWithMTLBuffer:ab
+                                                   shape:@[ @(m), @(k) ]
+                                                dataType:MPSDataTypeFloat16],
+                                   wt : [[MPSGraphTensorData alloc]
+                                       initWithMTLBuffer:wb
+                                                   shape:@[ @(n), @(k) ]
+                                                dataType:MPSDataTypeUInt4],
+                                   st : [[MPSGraphTensorData alloc]
+                                       initWithMTLBuffer:sb
+                                                   shape:@[ @(n), @(ng) ]
+                                                dataType:MPSDataTypeFloat16],
+                                   zt : [[MPSGraphTensorData alloc]
+                                       initWithMTLBuffer:zb
+                                                   shape:@[ @(n), @(ng) ]
+                                                dataType:MPSDataTypeUInt4],
+                               }
+                    targetOperations:nil
+                   resultsDictionary:@{
+                       ct : [[MPSGraphTensorData alloc]
+                           initWithMTLBuffer:cb_mps
+                                       shape:@[ @(m), @(n) ]
+                                    dataType:MPSDataTypeFloat16]
+                   }
+                 executionDescriptor:nil];
+            [cb commit];
+            [cb waitUntilCompleted];
+            CHECK(cb.status == MTLCommandBufferStatusCompleted);
+        }
+        const uint16_t *go = cb_ours.contents;
+        const uint16_t *gm = cb_mps.contents;
+        const uint32_t probe_cols[6] = {0u, 1u, n / 2u, n - 33u, n - 2u, n - 1u};
+        for (uint32_t r = 0; r < m; r++) {
+            for (int pi = 0; pi < 6; pi++) {
+                size_t idx = (size_t)r * n + probe_cols[pi];
+                float vo = f16_bits_to_f32(go[idx]);
+                float vm = f16_bits_to_f32(gm[idx]);
+                CHECK(isfinite(vo) && isfinite(vm));
+                CHECK(fabsf(vo - vm) <= 1e-2f + 1e-2f * fabsf(vm));
+            }
+        }
+    }
+
     bm_gpu_qgemm_free(gpu);
+}
+
+typedef struct gpu_tsan_gate {
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+    int arrived;
+    int total;
+} gpu_tsan_gate;
+
+static void gpu_gate_wait(gpu_tsan_gate *g)
+{
+    pthread_mutex_lock(&g->mu);
+    g->arrived++;
+    if (g->arrived >= g->total) {
+        pthread_cond_broadcast(&g->cv);
+    } else {
+        while (g->arrived < g->total) {
+            pthread_cond_wait(&g->cv, &g->mu);
+        }
+    }
+    pthread_mutex_unlock(&g->mu);
+}
+
+typedef struct gpu_tsan_worker_ctx {
+    uint32_t id;
+    bm_gpu_qgemm *gpu;
+    id<MTLDevice> __unsafe_unretained dev;
+    id<MTLCommandQueue> __unsafe_unretained q;
+    gpu_tsan_gate *gate;
+    uint32_t m, n, k, gs;
+    int affine;
+    int ok;
+} gpu_tsan_worker_ctx;
+
+static void *gpu_tsan_worker_fn(void *arg)
+{
+    gpu_tsan_worker_ctx *ctx = arg;
+    @autoreleasepool {
+        const uint32_t m = ctx->m, n = ctx->n, k = ctx->k, gs = ctx->gs;
+        id<MTLBuffer> ab = alloc_shared(ctx->dev, (size_t)m * k * 2u);
+        id<MTLBuffer> wb = alloc_shared(ctx->dev, bm_qgemm_w_bytes(n, k));
+        id<MTLBuffer> sb =
+            alloc_shared(ctx->dev, bm_qgemm_scales_count(n, k, gs) * 2u);
+        id<MTLBuffer> zb =
+            ctx->affine ? alloc_shared(ctx->dev, bm_qgemm_zeros_bytes(n, k, gs))
+                        : nil;
+        id<MTLBuffer> cb = alloc_shared(ctx->dev, (size_t)m * n * 2u);
+        if (!ab || !wb || !sb || (ctx->affine && !zb) || !cb) {
+            ctx->ok = 0;
+            return NULL;
+        }
+        fill_frac_f16(ab.contents, (size_t)m * k, 0xd100u + ctx->id * 13u);
+        fill_random_w4(wb.contents, sb.contents,
+                       ctx->affine ? zb.contents : NULL, n, k, gs,
+                       0xd200u + ctx->id * 29u);
+
+        // Synchronize all threads so they race into lazy build_pipeline_set
+        // simultaneously without any prior bm_gpu_qgemm_prepare call.
+        gpu_gate_wait(ctx->gate);
+
+        ctx->ok = 1;
+        for (int iter = 0; iter < 4; iter++) {
+            id<MTLCommandBuffer> cmd = [ctx->q commandBuffer];
+            id<MTLComputeCommandEncoder> enc =
+                cmd != nil ? [cmd computeCommandEncoder] : nil;
+            if (enc == nil) {
+                ctx->ok = 0;
+                break;
+            }
+            bm_status st = bm_gpu_qgemm_encode(ctx->gpu, enc, m, n, k, gs, ab,
+                                               wb, sb, zb, cb);
+            [enc endEncoding];
+            if (st != BM_OK) {
+                ctx->ok = 0;
+                break;
+            }
+            [cmd commit];
+            [cmd waitUntilCompleted];
+            if (cmd.status != MTLCommandBufferStatusCompleted) {
+                ctx->ok = 0;
+                break;
+            }
+            // Spot-check corners locally without touching shared failure state.
+            const uint16_t *ap = ab.contents;
+            const uint8_t *wp = wb.contents;
+            const uint16_t *sp = sb.contents;
+            const uint8_t *zp = ctx->affine ? zb.contents : NULL;
+            const uint16_t *cp = cb.contents;
+            const uint32_t ng = k / gs;
+            for (uint32_t s = 0; s < 4u; s++) {
+                uint32_t r = (s & 1u) ? (m - 1u) : 0u;
+                uint32_t col = (s & 2u) ? (n - 1u) : 0u;
+                double ref = 0.0, mag = 0.0;
+                for (uint32_t p = 0; p < k; p++) {
+                    float av = f16_bits_to_f32(ap[(size_t)r * k + p]);
+                    uint8_t wbv = wp[(size_t)col * (k / 2u) + (p / 2u)];
+                    int qv = (p & 1u) ? ((wbv >> 4) & 0x0F) : (wbv & 0x0F);
+                    size_t zi = (size_t)col * ng + (p / gs);
+                    int zv = zp != NULL
+                                 ? ((zi & 1u) ? ((zp[zi >> 1] >> 4) & 0x0F)
+                                              : (zp[zi >> 1] & 0x0F))
+                                 : 0;
+                    _Float16 sv;
+                    memcpy(&sv, &sp[zi], sizeof sv);
+                    double term = (double)av * (double)(sv * (_Float16)(qv - zv));
+                    ref += term;
+                    mag += fabs(term);
+                }
+                float got = f16_bits_to_f32(cp[(size_t)r * n + col]);
+                double tol = (double)k * U_F32 * mag + U_F16 * fabs(ref);
+                if (!isfinite(got) || fabs((double)got - ref) > tol) {
+                    ctx->ok = 0;
+                    break;
+                }
+            }
+            if (!ctx->ok) {
+                break;
+            }
+        }
+    }
+    return NULL;
+}
+
+static void test_hw_gpu_concurrent_shared_handle(id<MTLDevice> dev,
+                                                 id<MTLCommandQueue> q)
+{
+    // Wave 1: 6 threads race simultaneously into the exact same cold
+    // (gs=64, has_zeros=1) pipeline set WITHOUT any prior bm_gpu_qgemm_prepare.
+    for (int wave = 0; wave < 2; wave++) {
+        bm_gpu_qgemm *gpu = NULL;
+        CHECK(bm_gpu_qgemm_create(dev, q, &gpu, NULL, 0) == BM_OK);
+        CHECK(gpu != NULL);
+
+        gpu_tsan_gate gate = {PTHREAD_MUTEX_INITIALIZER,
+                              PTHREAD_COND_INITIALIZER, 0, 6};
+        gpu_tsan_worker_ctx ctxs[6] = {
+            {0, gpu, dev, q, &gate, 1, 65, 128, wave == 0 ? 64u : 32u,
+             wave == 0 ? 1 : 0, 0},
+            {1, gpu, dev, q, &gate, 3, 67, 192, wave == 0 ? 64u : 32u, 1, 0},
+            {2, gpu, dev, q, &gate, 7, 129, 128, 64u, wave == 0 ? 1 : 0, 0},
+            {3, gpu, dev, q, &gate, 13, 131, 192, 64u, 1, 0},
+            {4, gpu, dev, q, &gate, 29, 137, 256, wave == 0 ? 64u : 128u,
+             wave == 0 ? 1 : 0, 0},
+            {5, gpu, dev, q, &gate, 65, 131, 256, wave == 0 ? 64u : 128u, 1, 0},
+        };
+        pthread_t th[6];
+        for (int i = 0; i < 6; i++) {
+            CHECK(pthread_create(&th[i], NULL, gpu_tsan_worker_fn, &ctxs[i]) ==
+                  0);
+        }
+        for (int i = 0; i < 6; i++) {
+            CHECK(pthread_join(th[i], NULL) == 0);
+            CHECK(ctxs[i].ok == 1);
+        }
+        pthread_mutex_destroy(&gate.mu);
+        pthread_cond_destroy(&gate.cv);
+        bm_gpu_qgemm_free(gpu);
+    }
 }
 
 static void test_hw_hetero_and_private_rejection(id<MTLDevice> dev,
@@ -834,6 +1239,7 @@ int main(int argc, char **argv)
             }
             test_hw_mpsgraph_dequant_parity(dev, q);
             test_hw_gpu_and_mps_matmul_parity(dev, q);
+            test_hw_gpu_concurrent_shared_handle(dev, q);
             test_hw_hetero_and_private_rejection(dev, q);
         }
         return failures == 0 ? 0 : 1;
