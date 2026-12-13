@@ -5,6 +5,7 @@
 #import <MetalPerformanceShadersGraph/MetalPerformanceShadersGraph.h>
 
 #include <math.h>
+#include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -2535,6 +2536,2002 @@ static void test_rejection_and_private_buffers(id<MTLDevice> dev,
     bm_llm_w4a16_free(llm);
 }
 
+// ---------------------------------------------------------------------------
+// Hardware test 7: Paged & quantized (Int8 / Q4) KV-cache & continuous batching
+// ---------------------------------------------------------------------------
+
+@interface BMTestLLMPagedKV : NSObject
+@property(nonatomic, assign) bm_sdpa_paged_plan plan;
+@property(nonatomic, strong) NSMutableArray<id<MTLBuffer>> *kCaches;
+@property(nonatomic, strong) NSMutableArray<id<MTLBuffer>> *vCaches;
+@property(nonatomic, strong) NSMutableArray<id<MTLBuffer>> *kScales;
+@property(nonatomic, strong) NSMutableArray<id<MTLBuffer>> *vScales;
+@property(nonatomic, strong) NSMutableArray<id<MTLBuffer>> *kZeros;
+@property(nonatomic, strong) NSMutableArray<id<MTLBuffer>> *vZeros;
+@property(nonatomic, strong) id<MTLBuffer> blockTables;
+@property(nonatomic, strong) id<MTLBuffer> seqLens;
+@property(nonatomic, strong) id<MTLBuffer> posOffsets;
+@end
+
+@implementation BMTestLLMPagedKV
+@end
+
+static BMTestLLMPagedKV *make_llm_paged_kv(
+    id<MTLDevice> dev, const bm_llm_w4a16_desc *d,
+    const bm_transformer_w4a16_paged_kv_desc *p, int with_pos_offsets)
+{
+    bm_sdpa_paged_plan plan;
+    CHECK(bm_transformer_w4a16_paged_kv_desc_check(&d->layer, p, &plan) ==
+          BM_OK);
+    const uint32_t L = d->num_layers;
+    BMTestLLMPagedKV *kv = [BMTestLLMPagedKV new];
+    kv.plan = plan;
+    kv.kCaches = [NSMutableArray arrayWithCapacity:L];
+    kv.vCaches = [NSMutableArray arrayWithCapacity:L];
+    if (plan.k_scale_bytes > 0u) {
+        kv.kScales = [NSMutableArray arrayWithCapacity:L];
+        kv.vScales = [NSMutableArray arrayWithCapacity:L];
+    }
+    if (plan.k_zero_bytes > 0u) {
+        kv.kZeros = [NSMutableArray arrayWithCapacity:L];
+        kv.vZeros = [NSMutableArray arrayWithCapacity:L];
+    }
+    for (uint32_t l = 0u; l < L; l++) {
+        [kv.kCaches
+            addObject:[dev newBufferWithLength:plan.k_cache_bytes
+                                       options:MTLResourceStorageModeShared]];
+        [kv.vCaches
+            addObject:[dev newBufferWithLength:plan.v_cache_bytes
+                                       options:MTLResourceStorageModeShared]];
+        if (plan.k_scale_bytes > 0u) {
+            [kv.kScales
+                addObject:[dev newBufferWithLength:plan.k_scale_bytes
+                                           options:MTLResourceStorageModeShared]];
+            [kv.vScales
+                addObject:[dev newBufferWithLength:plan.v_scale_bytes
+                                           options:MTLResourceStorageModeShared]];
+        }
+        if (plan.k_zero_bytes > 0u) {
+            [kv.kZeros
+                addObject:[dev newBufferWithLength:plan.k_zero_bytes
+                                           options:MTLResourceStorageModeShared]];
+            [kv.vZeros
+                addObject:[dev newBufferWithLength:plan.v_zero_bytes
+                                           options:MTLResourceStorageModeShared]];
+        }
+    }
+    kv.blockTables = [dev newBufferWithLength:plan.block_table_bytes
+                                      options:MTLResourceStorageModeShared];
+    kv.seqLens = [dev newBufferWithLength:plan.seq_lens_bytes
+                                  options:MTLResourceStorageModeShared];
+    if (with_pos_offsets) {
+        kv.posOffsets = [dev newBufferWithLength:plan.seq_lens_bytes
+                                         options:MTLResourceStorageModeShared];
+    }
+    return kv;
+}
+
+static void fill_llm_paged_handles(BMTestLLMPagedKV *kv, uint32_t L,
+                                   void **kc, void **vc, void **ks, void **vs,
+                                   void **kz, void **vz,
+                                   bm_llm_w4a16_paged_kv_cache *out)
+{
+    for (uint32_t l = 0u; l < L; l++) {
+        kc[l] = (__bridge void *)kv.kCaches[l];
+        vc[l] = (__bridge void *)kv.vCaches[l];
+        if (kv.kScales) {
+            ks[l] = (__bridge void *)kv.kScales[l];
+            vs[l] = (__bridge void *)kv.vScales[l];
+        }
+        if (kv.kZeros) {
+            kz[l] = (__bridge void *)kv.kZeros[l];
+            vz[l] = (__bridge void *)kv.vZeros[l];
+        }
+    }
+    *out = (bm_llm_w4a16_paged_kv_cache){
+        .k_cache = kc,
+        .v_cache = vc,
+        .k_scales = kv.kScales ? ks : NULL,
+        .v_scales = kv.vScales ? vs : NULL,
+        .k_zeros = kv.kZeros ? kz : NULL,
+        .v_zeros = kv.vZeros ? vz : NULL,
+        .block_tables = (__bridge void *)kv.blockTables,
+        .seq_lens = (__bridge void *)kv.seqLens,
+        .pos_offsets = (__bridge void *)kv.posOffsets,
+    };
+}
+
+static void fill_shuffled_pages(uint32_t *bt, uint32_t B, uint32_t mbps,
+                                uint32_t num_blocks, uint32_t seed)
+{
+    uint32_t *perm = malloc((size_t)num_blocks * sizeof(uint32_t));
+    for (uint32_t i = 0u; i < num_blocks; i++) {
+        perm[i] = i;
+    }
+    uint32_t s = seed | 1u;
+    for (uint32_t i = num_blocks; i > 1u; i--) {
+        uint32_t j = next_u32(&s) % i;
+        uint32_t t = perm[i - 1u];
+        perm[i - 1u] = perm[j];
+        perm[j] = t;
+    }
+    uint32_t cur = 0u;
+    for (uint32_t b = 0u; b < B; b++) {
+        for (uint32_t k = 0u; k < mbps; k++) {
+            bt[(size_t)b * mbps + k] = perm[cur % num_blocks];
+            cur++;
+        }
+    }
+    free(perm);
+}
+
+static void init_paged_kv_random(BMTestLLMPagedKV *kv,
+                                 const bm_llm_w4a16_desc *d,
+                                 const bm_transformer_w4a16_paged_kv_desc *p,
+                                 uint32_t seed)
+{
+    const uint32_t L = d->num_layers;
+    const size_t pool_elems = (size_t)p->num_blocks * d->layer.heads_kv *
+                              p->block_size * d->layer.head_dim;
+    uint16_t *kf = malloc(pool_elems * 2u);
+    uint16_t *vf = malloc(pool_elems * 2u);
+    for (uint32_t l = 0u; l < L; l++) {
+        fill_f16_range(kf, pool_elems, seed + l * 31u + 1u, -0.4f, 0.4f);
+        fill_f16_range(vf, pool_elems, seed + l * 31u + 2u, -0.4f, 0.4f);
+        if (p->kv_format == BM_SDPA_KV_NATIVE) {
+            memcpy(kv.kCaches[l].contents, kf, pool_elems * 2u);
+            memcpy(kv.vCaches[l].contents, vf, pool_elems * 2u);
+        } else if (p->kv_format == BM_SDPA_KV_I8) {
+            CHECK(bm_sdpa_quantize_kv_i8(
+                      p->num_blocks, d->layer.heads_kv, p->block_size,
+                      d->layer.head_dim, p->kv_group_size, p->kv_has_zeros, kf,
+                      kv.kCaches[l].contents, kv.kScales[l].contents,
+                      p->kv_has_zeros ? kv.kZeros[l].contents : NULL) == BM_OK);
+            CHECK(bm_sdpa_quantize_kv_i8(
+                      p->num_blocks, d->layer.heads_kv, p->block_size,
+                      d->layer.head_dim, p->kv_group_size, p->kv_has_zeros, vf,
+                      kv.vCaches[l].contents, kv.vScales[l].contents,
+                      p->kv_has_zeros ? kv.vZeros[l].contents : NULL) == BM_OK);
+        } else {
+            CHECK(bm_sdpa_quantize_kv_q4(
+                      p->num_blocks, d->layer.heads_kv, p->block_size,
+                      d->layer.head_dim, p->kv_group_size, p->kv_has_zeros, kf,
+                      kv.kCaches[l].contents, kv.kScales[l].contents,
+                      p->kv_has_zeros ? kv.kZeros[l].contents : NULL) == BM_OK);
+            CHECK(bm_sdpa_quantize_kv_q4(
+                      p->num_blocks, d->layer.heads_kv, p->block_size,
+                      d->layer.head_dim, p->kv_group_size, p->kv_has_zeros, vf,
+                      kv.vCaches[l].contents, kv.vScales[l].contents,
+                      p->kv_has_zeros ? kv.vZeros[l].contents : NULL) == BM_OK);
+        }
+    }
+    free(kf);
+    free(vf);
+}
+
+// Double-precision CPU reference for one sequence b in a paged multi-layer
+// forward pass using the post-append dequantized KV pools (so I8/Q4 quantization
+// is matched cleanly and end-to-end stacking accuracy is verified).
+static void ref_llm_paged_seq_f64(BMTestLLM *m,
+                                  const bm_transformer_w4a16_paged_kv_desc *p,
+                                  const uint32_t *seq_tokens,
+                                  const uint32_t *bt_row, uint32_t seq_len,
+                                  uint32_t rope_pos_offset,
+                                  int logits_last_only,
+                                  uint16_t *const *deq_k_layers,
+                                  uint16_t *const *deq_v_layers,
+                                  double *logits_out)
+{
+    const bm_llm_w4a16_desc d = m.desc;
+    const uint32_t L = d.num_layers;
+    const uint32_t V = d.vocab_size;
+    const uint32_t H = d.layer.hidden_dim;
+    const uint32_t inter = d.layer.intermediate_dim;
+    const uint32_t Hq = d.layer.heads_q;
+    const uint32_t Hkv = d.layer.heads_kv;
+    const uint32_t D = d.layer.head_dim;
+    const uint32_t hd = D / 2u;
+    const uint32_t gs = d.layer.group_size;
+    const uint32_t ng = H / gs;
+    const uint32_t SQ = p->seq_q;
+    const uint32_t BS = p->block_size;
+    const uint32_t n_qkv = H + 2u * Hkv * D;
+    const uint32_t n_gu = 2u * inter;
+
+    double *h_cur = malloc((size_t)SQ * H * sizeof(double));
+    double *h_nxt = malloc((size_t)SQ * H * sizeof(double));
+
+    // 1. Embedding
+    if (d.embed_is_w4a16) {
+        const uint8_t *ew = m.embedW.contents;
+        const uint16_t *es = m.embedS.contents;
+        const uint8_t *ez = m.embedZ ? m.embedZ.contents : NULL;
+        for (uint32_t s = 0u; s < SQ; s++) {
+            uint32_t tok = seq_tokens[s];
+            const uint8_t *wr = ew + (size_t)tok * (H / 2u);
+            const uint16_t *sr = es + (size_t)tok * ng;
+            double *dst = h_cur + (size_t)s * H;
+            for (uint32_t g = 0u; g < ng; g++) {
+                _Float16 s16;
+                memcpy(&s16, &sr[g], 2);
+                int zp = 0;
+                if (ez != NULL) {
+                    size_t zi = (size_t)tok * ng + g;
+                    zp = (zi & 1u) ? ((ez[zi >> 1] >> 4) & 0xFu)
+                                   : (ez[zi >> 1] & 0xFu);
+                }
+                uint32_t k0 = g * gs;
+                for (uint32_t j = 0u; j < gs; j += 2u) {
+                    uint8_t bv = wr[(k0 + j) >> 1];
+                    dst[k0 + j] = (double)(s16 * (_Float16)((int)(bv & 0xFu) - zp));
+                    dst[k0 + j + 1u] =
+                        (double)(s16 * (_Float16)((int)((bv >> 4) & 0xFu) - zp));
+                }
+            }
+        }
+    } else {
+        const uint16_t *ew = m.embedW.contents;
+        for (uint32_t s = 0u; s < SQ; s++) {
+            uint32_t tok = seq_tokens[s];
+            for (uint32_t j = 0u; j < H; j++) {
+                h_cur[(size_t)s * H + j] =
+                    (double)f16_to_f32(ew[(size_t)tok * H + j]);
+            }
+        }
+    }
+
+    double *h1 = malloc((size_t)SQ * H * sizeof(double));
+    double *qkv = malloc((size_t)SQ * n_qkv * sizeof(double));
+    double *q = malloc((size_t)Hq * SQ * D * sizeof(double));
+    double *attn = malloc((size_t)SQ * H * sizeof(double));
+    double *o_out = malloc((size_t)SQ * H * sizeof(double));
+    double *res_mid = malloc((size_t)SQ * H * sizeof(double));
+    double *h2 = malloc((size_t)SQ * H * sizeof(double));
+    double *gu = malloc((size_t)SQ * n_gu * sizeof(double));
+    double *ffn = malloc((size_t)SQ * inter * sizeof(double));
+    double *dn_out = malloc((size_t)SQ * H * sizeof(double));
+    double *scores = malloc((size_t)(seq_len > 0u ? seq_len : 1u) * sizeof(double));
+    double inv_freq[64];
+    for (uint32_t j = 0u; j < hd; j++) {
+        inv_freq[j] =
+            pow((double)d.layer.rope_theta, -2.0 * (double)j / (double)D);
+    }
+    const double scale = 1.0 / sqrt((double)D);
+    const uint32_t g_ratio = Hq / Hkv;
+
+    // 2. All L layers
+    for (uint32_t l = 0u; l < L; l++) {
+        BMTestLayerW *b = m.layers[l];
+        const uint16_t *naw = b.normAttnW.contents;
+        const uint16_t *nfw = b.normFfnW.contents;
+        for (uint32_t r = 0u; r < SQ; r++) {
+            double ss = 0.0;
+            for (uint32_t j = 0u; j < H; j++) {
+                double v = h_cur[(size_t)r * H + j];
+                ss += v * v;
+            }
+            double inv = 1.0 / sqrt(ss / (double)H + (double)d.layer.eps);
+            for (uint32_t j = 0u; j < H; j++) {
+                h1[(size_t)r * H + j] =
+                    h_cur[(size_t)r * H + j] * inv * (double)f16_to_f32(naw[j]);
+            }
+        }
+        ref_w4_matmul_f64(h1, SQ, n_qkv, H, gs, b.qkvW.contents, b.qkvS.contents,
+                          b.qkvZ ? b.qkvZ.contents : NULL, qkv);
+        for (uint32_t s = 0u; s < SQ; s++) {
+            uint32_t rpos = rope_pos_offset + s;
+            for (uint32_t h = 0u; h < Hq; h++) {
+                const double *src = qkv + (size_t)s * n_qkv + (size_t)h * D;
+                double *dst = q + ((size_t)h * SQ + s) * D;
+                for (uint32_t j = 0u; j < hd; j++) {
+                    double ang = (double)rpos * inv_freq[j];
+                    double cv = cos(ang), sv = sin(ang);
+                    uint32_t i0 = (d.layer.rope_layout == BM_ROPE_INTERLEAVED)
+                                      ? (2u * j)
+                                      : j;
+                    uint32_t i1 = (d.layer.rope_layout == BM_ROPE_INTERLEAVED)
+                                      ? (2u * j + 1u)
+                                      : (j + hd);
+                    dst[i0] = src[i0] * cv - src[i1] * sv;
+                    dst[i1] = src[i1] * cv + src[i0] * sv;
+                }
+            }
+        }
+        memset(attn, 0, (size_t)SQ * H * sizeof(double));
+        const uint16_t *kl = deq_k_layers[l];
+        const uint16_t *vl = deq_v_layers[l];
+        for (uint32_t h = 0u; h < Hq; h++) {
+            uint32_t kh = h / g_ratio;
+            for (uint32_t qi = 0u; qi < SQ; qi++) {
+                int max_j = (int)seq_len - (int)SQ + (int)qi;
+                if (max_j < 0 || seq_len == 0u) {
+                    continue;
+                }
+                uint32_t lim = (uint32_t)max_j + 1u;
+                const double *qr = q + ((size_t)h * SQ + qi) * D;
+                double mx = -INFINITY;
+                for (uint32_t j = 0u; j < lim; j++) {
+                    uint32_t pb = bt_row[j / BS];
+                    uint32_t off = j % BS;
+                    const uint16_t *kr =
+                        kl + (((size_t)pb * Hkv + kh) * BS + off) * D;
+                    double dot = 0.0;
+                    for (uint32_t c = 0u; c < D; c++) {
+                        dot += qr[c] * (double)f16_to_f32(kr[c]);
+                    }
+                    scores[j] = dot * scale;
+                    if (scores[j] > mx) {
+                        mx = scores[j];
+                    }
+                }
+                double sm = 0.0;
+                for (uint32_t j = 0u; j < lim; j++) {
+                    scores[j] = exp(scores[j] - mx);
+                    sm += scores[j];
+                }
+                double *ao = attn + (size_t)qi * H + (size_t)h * D;
+                for (uint32_t j = 0u; j < lim; j++) {
+                    double wt = scores[j] / sm;
+                    uint32_t pb = bt_row[j / BS];
+                    uint32_t off = j % BS;
+                    const uint16_t *vr =
+                        vl + (((size_t)pb * Hkv + kh) * BS + off) * D;
+                    for (uint32_t c = 0u; c < D; c++) {
+                        ao[c] += wt * (double)f16_to_f32(vr[c]);
+                    }
+                }
+            }
+        }
+        ref_w4_matmul_f64(attn, SQ, H, H, gs, b.oW.contents, b.oS.contents,
+                          b.oZ ? b.oZ.contents : NULL, o_out);
+        for (uint32_t r = 0u; r < SQ; r++) {
+            double ss = 0.0;
+            for (uint32_t j = 0u; j < H; j++) {
+                double v = h_cur[(size_t)r * H + j] + o_out[(size_t)r * H + j];
+                res_mid[(size_t)r * H + j] = v;
+                ss += v * v;
+            }
+            double inv = 1.0 / sqrt(ss / (double)H + (double)d.layer.eps);
+            for (uint32_t j = 0u; j < H; j++) {
+                h2[(size_t)r * H + j] =
+                    res_mid[(size_t)r * H + j] * inv * (double)f16_to_f32(nfw[j]);
+            }
+        }
+        ref_w4_matmul_f64(h2, SQ, n_gu, H, gs, b.guW.contents, b.guS.contents,
+                          b.guZ ? b.guZ.contents : NULL, gu);
+        for (uint32_t r = 0u; r < SQ; r++) {
+            for (uint32_t j = 0u; j < inter; j++) {
+                double gv = gu[(size_t)r * n_gu + j];
+                double uv = gu[(size_t)r * n_gu + inter + j];
+                ffn[(size_t)r * inter + j] = (gv / (1.0 + exp(-gv))) * uv;
+            }
+        }
+        ref_w4_matmul_f64(ffn, SQ, H, inter, gs, b.dnW.contents, b.dnS.contents,
+                          b.dnZ ? b.dnZ.contents : NULL, dn_out);
+        for (size_t i = 0u; i < (size_t)SQ * H; i++) {
+            h_nxt[i] = res_mid[i] + dn_out[i];
+        }
+        double *tmp = h_cur;
+        h_cur = h_nxt;
+        h_nxt = tmp;
+    }
+
+    // 3. Final RMSNorm + LM Head
+    const uint32_t rows = logits_last_only ? 1u : SQ;
+    const uint16_t *nfw = m.normFinalW.contents;
+    double *h_norm = malloc((size_t)rows * H * sizeof(double));
+    for (uint32_t r = 0u; r < rows; r++) {
+        const double *src =
+            h_cur + (size_t)(logits_last_only ? (SQ - 1u) : r) * H;
+        double ss = 0.0;
+        for (uint32_t j = 0u; j < H; j++) {
+            ss += src[j] * src[j];
+        }
+        double inv = 1.0 / sqrt(ss / (double)H + (double)d.layer.eps);
+        for (uint32_t j = 0u; j < H; j++) {
+            h_norm[(size_t)r * H + j] =
+                src[j] * inv * (double)f16_to_f32(nfw[j]);
+        }
+    }
+    if (d.lm_head_is_fp16) {
+        ref_f16_matmul_nt_f64(h_norm, rows, V, H, m.lmHeadW.contents,
+                              logits_out);
+    } else {
+        ref_w4_matmul_f64(h_norm, rows, V, H, gs, m.lmHeadW.contents,
+                          m.lmHeadS.contents,
+                          m.lmHeadZ ? m.lmHeadZ.contents : NULL, logits_out);
+    }
+
+    free(h_norm);
+    free(h1);
+    free(qkv);
+    free(q);
+    free(attn);
+    free(o_out);
+    free(res_mid);
+    free(h2);
+    free(gu);
+    free(ffn);
+    free(dn_out);
+    free(scores);
+    free(h_cur);
+    free(h_nxt);
+}
+
+static void dequant_llm_paged_kv(BMTestLLMPagedKV *kv,
+                                 const bm_llm_w4a16_desc *d,
+                                 const bm_transformer_w4a16_paged_kv_desc *p,
+                                 uint16_t **deq_k, uint16_t **deq_v)
+{
+    const uint32_t L = d->num_layers;
+    const size_t pool_elems = (size_t)p->num_blocks * d->layer.heads_kv *
+                              p->block_size * d->layer.head_dim;
+    for (uint32_t l = 0u; l < L; l++) {
+        deq_k[l] = malloc(pool_elems * 2u);
+        deq_v[l] = malloc(pool_elems * 2u);
+        if (p->kv_format == BM_SDPA_KV_NATIVE) {
+            memcpy(deq_k[l], kv.kCaches[l].contents, pool_elems * 2u);
+            memcpy(deq_v[l], kv.vCaches[l].contents, pool_elems * 2u);
+        } else if (p->kv_format == BM_SDPA_KV_I8) {
+            CHECK(bm_sdpa_dequantize_kv_i8(
+                      p->num_blocks, d->layer.heads_kv, p->block_size,
+                      d->layer.head_dim, p->kv_group_size, p->kv_has_zeros,
+                      kv.kCaches[l].contents, kv.kScales[l].contents,
+                      p->kv_has_zeros ? kv.kZeros[l].contents : NULL,
+                      deq_k[l]) == BM_OK);
+            CHECK(bm_sdpa_dequantize_kv_i8(
+                      p->num_blocks, d->layer.heads_kv, p->block_size,
+                      d->layer.head_dim, p->kv_group_size, p->kv_has_zeros,
+                      kv.vCaches[l].contents, kv.vScales[l].contents,
+                      p->kv_has_zeros ? kv.vZeros[l].contents : NULL,
+                      deq_v[l]) == BM_OK);
+        } else {
+            CHECK(bm_sdpa_dequantize_kv_q4(
+                      p->num_blocks, d->layer.heads_kv, p->block_size,
+                      d->layer.head_dim, p->kv_group_size, p->kv_has_zeros,
+                      kv.kCaches[l].contents, kv.kScales[l].contents,
+                      p->kv_has_zeros ? kv.kZeros[l].contents : NULL,
+                      deq_k[l]) == BM_OK);
+            CHECK(bm_sdpa_dequantize_kv_q4(
+                      p->num_blocks, d->layer.heads_kv, p->block_size,
+                      d->layer.head_dim, p->kv_group_size, p->kv_has_zeros,
+                      kv.vCaches[l].contents, kv.vScales[l].contents,
+                      p->kv_has_zeros ? kv.vZeros[l].contents : NULL,
+                      deq_v[l]) == BM_OK);
+        }
+    }
+}
+
+static void check_paged_llm_case(id<MTLDevice> dev, id<MTLCommandQueue> q,
+                                 const bm_llm_w4a16_desc *d, int tied,
+                                 int emb_hz,
+                                 const bm_transformer_w4a16_paged_kv_desc *p,
+                                 int logits_last_only, int use_pos_offsets,
+                                 int check_vs_contig, uint32_t seed,
+                                 const char *label)
+{
+    const uint32_t L = d->num_layers;
+    const uint32_t V = d->vocab_size;
+    const uint32_t B = p->batch;
+    const uint32_t SQ = p->seq_q;
+    const uint32_t BS = p->block_size;
+    const uint32_t mbps = p->max_blocks_per_seq;
+    const uint32_t lm_rows = logits_last_only ? B : (B * SQ);
+
+    BMTestLLM *m = make_test_llm(dev, d, tied, emb_hz, seed);
+    bm_transformer_w4a16_weights lw[BM_LLM_MAX_LAYERS];
+    void *ck_arr[BM_LLM_MAX_LAYERS], *cv_arr[BM_LLM_MAX_LAYERS];
+    bm_llm_w4a16_weights w;
+    bm_llm_w4a16_kv_cache ckv;
+    fill_llm_handles(m, lw, ck_arr, cv_arr, &w, &ckv);
+
+    BMTestLLMPagedKV *pkv = make_llm_paged_kv(dev, d, p, use_pos_offsets);
+    uint32_t *bt = pkv.blockTables.contents;
+    fill_shuffled_pages(bt, B, mbps, p->num_blocks, seed + 11u);
+    init_paged_kv_random(pkv, d, p, seed + 22u);
+
+    uint32_t *sl = pkv.seqLens.contents;
+    uint32_t *po = use_pos_offsets ? (uint32_t *)pkv.posOffsets.contents : NULL;
+    for (uint32_t b = 0u; b < B; b++) {
+        uint32_t len = SQ + 3u + (b * 13u) % (p->max_seq_kv - SQ - 2u);
+        sl[b] = len;
+        if (po) {
+            po[b] = (b * 7u + 19u) % (d->layer.max_seq_len - SQ);
+        }
+    }
+
+    uint32_t *toks = malloc((size_t)B * SQ * sizeof(uint32_t));
+    uint32_t ts = seed ^ 0x13572468u;
+    for (uint32_t i = 0u; i < B * SQ; i++) {
+        toks[i] = next_u32(&ts) % V;
+    }
+
+    // Snapshot pre-append native history if we also compare vs contiguous
+    size_t pool_elems = (size_t)p->num_blocks * d->layer.heads_kv * BS *
+                        d->layer.head_dim;
+    uint16_t *pre_k[BM_LLM_MAX_LAYERS] = {NULL};
+    uint16_t *pre_v[BM_LLM_MAX_LAYERS] = {NULL};
+    if (check_vs_contig && p->kv_format == BM_SDPA_KV_NATIVE &&
+        !use_pos_offsets) {
+        for (uint32_t l = 0u; l < L; l++) {
+            pre_k[l] = malloc(pool_elems * 2u);
+            pre_v[l] = malloc(pool_elems * 2u);
+            memcpy(pre_k[l], pkv.kCaches[l].contents, pool_elems * 2u);
+            memcpy(pre_v[l], pkv.vCaches[l].contents, pool_elems * 2u);
+        }
+    }
+
+    void *pkc[BM_LLM_MAX_LAYERS], *pvc[BM_LLM_MAX_LAYERS];
+    void *pks[BM_LLM_MAX_LAYERS], *pvs[BM_LLM_MAX_LAYERS];
+    void *pkz[BM_LLM_MAX_LAYERS], *pvz[BM_LLM_MAX_LAYERS];
+    bm_llm_w4a16_paged_kv_cache pkv_h;
+    fill_llm_paged_handles(pkv, L, pkc, pvc, pks, pvs, pkz, pvz, &pkv_h);
+
+    bm_llm_w4a16 *llm = NULL;
+    char msg[256] = "";
+    CHECK(bm_llm_w4a16_create((__bridge void *)dev, (__bridge void *)q, d, &llm,
+                              msg, sizeof msg) == BM_OK);
+    CHECK(bm_llm_w4a16_paged_prepare(llm, p, msg, sizeof msg) == BM_OK);
+
+    id<MTLBuffer> lg = [dev newBufferWithLength:(size_t)lm_rows * V * 2u
+                                        options:MTLResourceStorageModeShared];
+    uint32_t *arg_got = malloc((size_t)lm_rows * sizeof(uint32_t));
+    double gpu_ns = 0.0;
+    CHECK(bm_llm_w4a16_paged_forward(llm, &w, &pkv_h, toks, p, logits_last_only,
+                                     (__bridge void *)lg, arg_got,
+                                     &gpu_ns) == BM_OK);
+    CHECK(gpu_ns > 0.0);
+
+    // Check every row's GPU argmax matches exact CPU argmax of returned logits
+    const uint16_t *lgp = lg.contents;
+    for (uint32_t r = 0u; r < lm_rows; r++) {
+        CHECK(arg_got[r] == exact_cpu_argmax_f16(lgp + (size_t)r * V, V));
+    }
+
+    // Check logits_buf == NULL GPU-argmax-only path when allowed
+    if (logits_last_only || SQ == 1u) {
+        uint32_t *arg_only = malloc((size_t)B * sizeof(uint32_t));
+        // Running again on the exact same seq_lens/tokens overwrites the same
+        // slots deterministically and must yield identical argmax tokens!
+        CHECK(bm_llm_w4a16_paged_forward(llm, &w, &pkv_h, toks, p,
+                                         logits_last_only, NULL, arg_only,
+                                         NULL) == BM_OK);
+        for (uint32_t b = 0u; b < B; b++) {
+            CHECK(arg_only[b] == arg_got[b]);
+        }
+        free(arg_only);
+    }
+
+    // Verify all logits vs double-precision CPU reference
+    uint16_t *deq_k[BM_LLM_MAX_LAYERS] = {NULL};
+    uint16_t *deq_v[BM_LLM_MAX_LAYERS] = {NULL};
+    dequant_llm_paged_kv(pkv, d, p, deq_k, deq_v);
+    const uint32_t rows_per_seq = logits_last_only ? 1u : SQ;
+    double *ref_seq = malloc((size_t)rows_per_seq * V * sizeof(double));
+    for (uint32_t b = 0u; b < B; b++) {
+        uint32_t rpos = po ? po[b] : (sl[b] - SQ);
+        ref_llm_paged_seq_f64(m, p, toks + (size_t)b * SQ,
+                              bt + (size_t)b * mbps, sl[b], rpos,
+                              logits_last_only, deq_k, deq_v, ref_seq);
+        check_f16_vs_f64(lgp + (size_t)b * rows_per_seq * V, ref_seq,
+                         (size_t)rows_per_seq * V, 1.2e-2, 1.2e-2, label);
+    }
+    free(ref_seq);
+    for (uint32_t l = 0u; l < L; l++) {
+        free(deq_k[l]);
+        free(deq_v[l]);
+    }
+
+    // Direct parity vs contiguous bm_llm_w4a16_forward on NATIVE
+    if (check_vs_contig && p->kv_format == BM_SDPA_KV_NATIVE &&
+        !use_pos_offsets) {
+        id<MTLBuffer> lg_c =
+            [dev newBufferWithLength:(size_t)rows_per_seq * V * 2u
+                             options:MTLResourceStorageModeShared];
+        const uint32_t Hkv = d->layer.heads_kv;
+        const uint32_t D = d->layer.head_dim;
+        for (uint32_t b = 0u; b < B; b++) {
+            uint32_t pos = sl[b] - SQ;
+            for (uint32_t l = 0u; l < L; l++) {
+                memset(m.kCaches[l].contents, 0, m.kCaches[l].length);
+                memset(m.vCaches[l].contents, 0, m.vCaches[l].length);
+                for (uint32_t j = 0u; j < pos; j++) {
+                    uint32_t pb = bt[(size_t)b * mbps + j / BS];
+                    uint32_t off = j % BS;
+                    for (uint32_t h = 0u; h < Hkv; h++) {
+                        memcpy((uint16_t *)m.kCaches[l].contents +
+                                   ((size_t)h * d->layer.max_seq_len + j) * D,
+                               pre_k[l] + (((size_t)pb * Hkv + h) * BS + off) * D,
+                               (size_t)D * 2u);
+                        memcpy((uint16_t *)m.vCaches[l].contents +
+                                   ((size_t)h * d->layer.max_seq_len + j) * D,
+                               pre_v[l] + (((size_t)pb * Hkv + h) * BS + off) * D,
+                               (size_t)D * 2u);
+                    }
+                }
+            }
+            uint32_t arg_c = UINT32_MAX;
+            CHECK(bm_llm_w4a16_forward(llm, &w, &ckv, toks + (size_t)b * SQ, SQ,
+                                       pos, logits_last_only,
+                                       (__bridge void *)lg_c, &arg_c, BM_LLM_GPU,
+                                       NULL) == BM_OK);
+            check_f16_vs_f16(lgp + (size_t)b * rows_per_seq * V, lg_c.contents,
+                             (size_t)rows_per_seq * V, 2e-3, 2e-3,
+                             "paged_vs_contig_llm");
+            CHECK(arg_c == arg_got[(size_t)b * rows_per_seq + rows_per_seq - 1u]);
+        }
+        for (uint32_t l = 0u; l < L; l++) {
+            free(pre_k[l]);
+            free(pre_v[l]);
+        }
+    }
+
+    free(arg_got);
+    free(toks);
+    bm_llm_w4a16_free(llm);
+}
+
+static void test_paged_llm_matrix(id<MTLDevice> dev, id<MTLCommandQueue> q)
+{
+    // 1. Tied W4A16 affine, 3 layers, D=64 (gs=64 -> ng=1 for Q4/I8!), V=137
+    bm_llm_w4a16_desc d1 = {
+        .num_layers = 3u,
+        .vocab_size = 137u,
+        .layer =
+            {
+                .hidden_dim = 256u,
+                .intermediate_dim = 512u,
+                .heads_q = 4u,
+                .heads_kv = 2u,
+                .head_dim = 64u,
+                .group_size = 64u,
+                .max_seq_len = 64u,
+                .eps = 1e-5f,
+                .rope_theta = 500000.0f,
+                .rope_layout = BM_ROPE_HALF_SPLIT,
+                .has_zeros = 1,
+            },
+        .embed_is_w4a16 = 1,
+        .lm_head_has_zeros = 1,
+        .lm_head_is_fp16 = 0,
+    };
+    bm_transformer_w4a16_paged_kv_desc p1 = {
+        .batch = 4u,
+        .seq_q = 1u,
+        .max_seq_kv = 64u,
+        .block_size = 16u,
+        .num_blocks = 18u,
+        .max_blocks_per_seq = 4u,
+        .kv_format = BM_SDPA_KV_NATIVE,
+        .kv_group_size = 0u,
+        .kv_has_zeros = 0,
+    };
+    check_paged_llm_case(dev, q, &d1, 1, 1, &p1, 1, 0, 1, 4101u,
+                         "paged.native.b4.sq1");
+
+    // batch = 4, seq_q = 4, logits_last_only = 1 (exercises llm_gather_last_f16)
+    bm_transformer_w4a16_paged_kv_desc p2 = p1;
+    p2.seq_q = 4u;
+    check_paged_llm_case(dev, q, &d1, 1, 1, &p2, 1, 0, 1, 4102u,
+                         "paged.native.b4.sq4.last");
+    // batch = 4, seq_q = 4, logits_last_only = 0 (all B*SQ rows!)
+    check_paged_llm_case(dev, q, &d1, 1, 1, &p2, 0, 0, 1, 4103u,
+                         "paged.native.b4.sq4.all");
+
+    // I8 sym & affine, Q4 sym & affine (ng == 1 on D=64, gs=64)
+    bm_transformer_w4a16_paged_kv_desc pi8s = p2;
+    pi8s.kv_format = BM_SDPA_KV_I8;
+    pi8s.kv_group_size = 64u;
+    pi8s.kv_has_zeros = 0;
+    check_paged_llm_case(dev, q, &d1, 1, 1, &pi8s, 1, 0, 0, 4104u,
+                         "paged.i8.sym.b4.sq4");
+
+    bm_transformer_w4a16_paged_kv_desc pi8a = pi8s;
+    pi8a.kv_has_zeros = 1;
+    check_paged_llm_case(dev, q, &d1, 1, 1, &pi8a, 0, 0, 0, 4105u,
+                         "paged.i8.aff.b4.sq4.all");
+
+    bm_transformer_w4a16_paged_kv_desc pq4s = p2;
+    pq4s.kv_format = BM_SDPA_KV_Q4;
+    pq4s.kv_group_size = 64u;
+    pq4s.kv_has_zeros = 0;
+    check_paged_llm_case(dev, q, &d1, 1, 1, &pq4s, 1, 0, 0, 4106u,
+                         "paged.q4.sym.b4.sq4");
+
+    bm_transformer_w4a16_paged_kv_desc pq4a = pq4s;
+    pq4a.kv_has_zeros = 1;
+    check_paged_llm_case(dev, q, &d1, 1, 1, &pq4a, 1, 1, 0, 4107u,
+                         "paged.q4.aff.b4.sq4.po");
+
+    // 2. batch = 8, D = 128, gs = 64 (ng = 2), V = 2051 (multi-block 2-stage
+    //    GPU argmax across 8 rows!), FP16 embed + FP16 LM head, BS = 32
+    bm_llm_w4a16_desc d2 = {
+        .num_layers = 2u,
+        .vocab_size = 2051u,
+        .layer =
+            {
+                .hidden_dim = 256u,
+                .intermediate_dim = 512u,
+                .heads_q = 2u,
+                .heads_kv = 1u,
+                .head_dim = 128u,
+                .group_size = 64u,
+                .max_seq_len = 96u,
+                .eps = 1e-6f,
+                .rope_theta = 1000000.0f,
+                .rope_layout = BM_ROPE_INTERLEAVED,
+                .has_zeros = 0,
+            },
+        .embed_is_w4a16 = 0,
+        .lm_head_has_zeros = 0,
+        .lm_head_is_fp16 = 1,
+    };
+    bm_transformer_w4a16_paged_kv_desc p8 = {
+        .batch = 8u,
+        .seq_q = 1u,
+        .max_seq_kv = 96u,
+        .block_size = 32u,
+        .num_blocks = 26u,
+        .max_blocks_per_seq = 3u,
+        .kv_format = BM_SDPA_KV_Q4,
+        .kv_group_size = 64u,
+        .kv_has_zeros = 1,
+    };
+    check_paged_llm_case(dev, q, &d2, 0, 0, &p8, 1, 0, 0, 4108u,
+                         "paged.q4.b8.d128.v2051");
+
+    // 3. Multi-row cross-block GPU argmax tie-breaking across batch = 4
+    //    (V = 4099): craft per-row ties at distinct blocks so row b wins at
+    //    expected lowest index {100, 1200, 2300, 300}.
+    {
+        bm_llm_w4a16_desc dt = d1;
+        dt.num_layers = 1u;
+        dt.vocab_size = 4099u;
+        dt.embed_is_w4a16 = 0;
+        dt.lm_head_has_zeros = 0;
+        dt.lm_head_is_fp16 = 1;
+        const uint32_t H = dt.layer.hidden_dim;
+        const uint32_t V = dt.vocab_size;
+        BMTestLLM *mt = make_test_llm(dev, &dt, 0, 0, 4199u);
+        uint16_t *lmw = mt.lmHeadW.contents;
+        memset(lmw, 0, (size_t)V * H * 2u);
+        uint16_t *nfw = mt.normFinalW.contents;
+        for (uint32_t j = 0u; j < H; j++) {
+            nfw[j] = f32_to_f16(1.0f);
+        }
+        // Make rows 300 and 3500 identical positive vectors so every batch item
+        // has an exact tie across distant argmax blocks (block 0 vs block 3)!
+        for (uint32_t j = 0u; j < H; j++) {
+            lmw[(size_t)300u * H + j] = f32_to_f16(0.5f);
+            lmw[(size_t)3500u * H + j] = f32_to_f16(0.5f);
+        }
+        // Make embed rows positive so dot product with 0.5 is strictly positive
+        uint16_t *ew = mt.embedW.contents;
+        for (uint32_t t = 0u; t < 4u; t++) {
+            for (uint32_t j = 0u; j < H; j++) {
+                ew[(size_t)t * H + j] = f32_to_f16(0.6f + 0.05f * (float)t);
+            }
+        }
+        bm_transformer_w4a16_weights lwt[1];
+        void *kt[1], *vt[1];
+        bm_llm_w4a16_weights wt;
+        bm_llm_w4a16_kv_cache kvt;
+        fill_llm_handles(mt, lwt, kt, vt, &wt, &kvt);
+
+        bm_transformer_w4a16_paged_kv_desc pt = p1;
+        pt.batch = 4u;
+        pt.seq_q = 1u;
+        BMTestLLMPagedKV *pkvt = make_llm_paged_kv(dev, &dt, &pt, 0);
+        fill_shuffled_pages(pkvt.blockTables.contents, 4u, pt.max_blocks_per_seq,
+                            pt.num_blocks, 4198u);
+        for (uint32_t b = 0u; b < 4u; b++) {
+            ((uint32_t *)pkvt.seqLens.contents)[b] = 1u;
+        }
+        void *pkc[1], *pvc[1];
+        bm_llm_w4a16_paged_kv_cache pkvh;
+        fill_llm_paged_handles(pkvt, 1u, pkc, pvc, NULL, NULL, NULL, NULL, &pkvh);
+
+        bm_llm_w4a16 *llmt = NULL;
+        CHECK(bm_llm_w4a16_create((__bridge void *)dev, (__bridge void *)q, &dt,
+                                  &llmt, NULL, 0u) == BM_OK);
+        uint32_t toks4[4] = {0u, 1u, 2u, 3u};
+        id<MTLBuffer> lgt =
+            [dev newBufferWithLength:(size_t)4u * V * 2u
+                             options:MTLResourceStorageModeShared];
+        uint32_t args4[4] = {9999u, 9999u, 9999u, 9999u};
+        CHECK(bm_llm_w4a16_paged_forward(llmt, &wt, &pkvh, toks4, &pt, 1,
+                                         (__bridge void *)lgt, args4,
+                                         NULL) == BM_OK);
+        for (uint32_t b = 0u; b < 4u; b++) {
+            const uint16_t *row = (const uint16_t *)lgt.contents + (size_t)b * V;
+            float v300 = f16_to_f32(row[300u]);
+            float v3500 = f16_to_f32(row[3500u]);
+            if (v300 > 0.0f) {
+                CHECK(v300 == v3500 && args4[b] == 300u);
+            } else {
+                CHECK(args4[b] == exact_cpu_argmax_f16(row, V));
+            }
+        }
+        bm_llm_w4a16_free(llmt);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Hardware test 8: 3-layer batch=4 heterogeneous paged MPSGraph parity
+// ---------------------------------------------------------------------------
+
+static void check_paged_llm_mpsgraph_case(id<MTLDevice> dev,
+                                          id<MTLCommandQueue> q,
+                                          bm_sdpa_kv_format fmt,
+                                          uint32_t kv_gs, int kv_hz,
+                                          const char *label)
+{
+    const uint32_t B = 4u, BS = 16u, mbps = 4u, max_seq = 64u;
+    const uint32_t seq_lens[4] = {5u, 19u, 32u, 47u};
+    const uint32_t num_blocks = B * mbps + 2u;
+    const uint32_t padded_S = mbps * BS;
+
+    bm_llm_w4a16_desc d = {
+        .num_layers = 3u,
+        .vocab_size = 512u,
+        .layer =
+            {
+                .hidden_dim = 256u,
+                .intermediate_dim = 512u,
+                .heads_q = 4u,
+                .heads_kv = 2u,
+                .head_dim = 64u,
+                .group_size = 64u,
+                .max_seq_len = max_seq,
+                .eps = 1e-5f,
+                .rope_theta = 500000.0f,
+                .rope_layout = BM_ROPE_HALF_SPLIT,
+                .has_zeros = 1,
+            },
+        .embed_is_w4a16 = 1,
+        .lm_head_has_zeros = 1,
+        .lm_head_is_fp16 = 0,
+    };
+    bm_transformer_w4a16_paged_kv_desc p = {
+        .batch = B,
+        .seq_q = 1u,
+        .max_seq_kv = max_seq,
+        .block_size = BS,
+        .num_blocks = num_blocks,
+        .max_blocks_per_seq = mbps,
+        .kv_format = fmt,
+        .kv_group_size = kv_gs,
+        .kv_has_zeros = kv_hz,
+    };
+    const uint32_t L = d.num_layers, V = d.vocab_size, H = d.layer.hidden_dim;
+    const uint32_t inter = d.layer.intermediate_dim;
+    const uint32_t Hq = d.layer.heads_q, Hkv = d.layer.heads_kv;
+    const uint32_t D = d.layer.head_dim, gs = d.layer.group_size;
+    const uint32_t n_qkv = H + 2u * Hkv * D, n_gu = 2u * inter;
+
+    BMTestLLM *m = make_test_llm(dev, &d, 1, 1, 4500u + (uint32_t)fmt * 19u);
+    bm_transformer_w4a16_weights lw[3];
+    void *ck[3], *cv[3];
+    bm_llm_w4a16_weights w;
+    bm_llm_w4a16_kv_cache ckv;
+    fill_llm_handles(m, lw, ck, cv, &w, &ckv);
+
+    // Prepare identical pre-append paged pools for ours and MPSGraph
+    BMTestLLMPagedKV *pkv_ours = make_llm_paged_kv(dev, &d, &p, 0);
+    BMTestLLMPagedKV *pkv_mps = make_llm_paged_kv(dev, &d, &p, 0);
+    fill_shuffled_pages(pkv_ours.blockTables.contents, B, mbps, num_blocks,
+                        4510u + (uint32_t)fmt);
+    memcpy(pkv_mps.blockTables.contents, pkv_ours.blockTables.contents,
+           pkv_ours.plan.block_table_bytes);
+    memcpy(pkv_ours.seqLens.contents, seq_lens, sizeof seq_lens);
+    memcpy(pkv_mps.seqLens.contents, seq_lens, sizeof seq_lens);
+    init_paged_kv_random(pkv_ours, &d, &p, 4520u + (uint32_t)fmt);
+    for (uint32_t l = 0u; l < L; l++) {
+        memcpy(pkv_mps.kCaches[l].contents, pkv_ours.kCaches[l].contents,
+               pkv_ours.plan.k_cache_bytes);
+        memcpy(pkv_mps.vCaches[l].contents, pkv_ours.vCaches[l].contents,
+               pkv_ours.plan.v_cache_bytes);
+        if (pkv_ours.kScales) {
+            memcpy(pkv_mps.kScales[l].contents, pkv_ours.kScales[l].contents,
+                   pkv_ours.plan.k_scale_bytes);
+            memcpy(pkv_mps.vScales[l].contents, pkv_ours.vScales[l].contents,
+                   pkv_ours.plan.v_scale_bytes);
+        }
+        if (pkv_ours.kZeros) {
+            memcpy(pkv_mps.kZeros[l].contents, pkv_ours.kZeros[l].contents,
+                   pkv_ours.plan.k_zero_bytes);
+            memcpy(pkv_mps.vZeros[l].contents, pkv_ours.vZeros[l].contents,
+                   pkv_ours.plan.v_zero_bytes);
+        }
+    }
+
+    uint32_t toks[4] = {13u, 127u, 333u, 511u};
+    void *pkc[3], *pvc[3], *pks[3], *pvs[3], *pkz[3], *pvz[3];
+    bm_llm_w4a16_paged_kv_cache pkvh;
+    fill_llm_paged_handles(pkv_ours, L, pkc, pvc, pks, pvs, pkz, pvz, &pkvh);
+
+    bm_llm_w4a16 *llm = NULL;
+    CHECK(bm_llm_w4a16_create((__bridge void *)dev, (__bridge void *)q, &d,
+                              &llm, NULL, 0u) == BM_OK);
+    CHECK(bm_llm_w4a16_paged_prepare(llm, &p, NULL, 0u) == BM_OK);
+
+    // Run via caller-owned command buffer using paged_forward_encode!
+    id<MTLBuffer> tok_buf =
+        [dev newBufferWithLength:(size_t)B * sizeof(uint32_t)
+                         options:MTLResourceStorageModeShared];
+    memcpy(tok_buf.contents, toks, sizeof toks);
+    id<MTLBuffer> ours_lg =
+        [dev newBufferWithLength:(size_t)B * V * 2u
+                         options:MTLResourceStorageModeShared];
+    id<MTLBuffer> ours_arg =
+        [dev newBufferWithLength:(size_t)B * sizeof(uint32_t)
+                         options:MTLResourceStorageModeShared];
+    {
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+        CHECK(bm_llm_w4a16_paged_forward_encode(
+                  llm, (__bridge void *)cb, &w, &pkvh, (__bridge void *)tok_buf,
+                  &p, 1, (__bridge void *)ours_lg,
+                  (__bridge void *)ours_arg) == BM_OK);
+        [cb commit];
+        [cb waitUntilCompleted];
+        CHECK(cb.status == MTLCommandBufferStatusCompleted);
+    }
+
+    // Build 3-layer Apple MPSGraph paged + dequantizeTensor + masked SDPA!
+    id<MTLBuffer> tok_i32 =
+        [dev newBufferWithLength:(size_t)B * sizeof(int32_t)
+                         options:MTLResourceStorageModeShared];
+    id<MTLBuffer> bt_i32 =
+        [dev newBufferWithLength:(size_t)B * mbps * sizeof(int32_t)
+                         options:MTLResourceStorageModeShared];
+    for (uint32_t b = 0u; b < B; b++) {
+        ((int32_t *)tok_i32.contents)[b] = (int32_t)toks[b];
+        for (uint32_t k = 0u; k < mbps; k++) {
+            ((int32_t *)bt_i32.contents)[(size_t)b * mbps + k] =
+                (int32_t)((const uint32_t *)pkv_mps.blockTables.contents)
+                    [(size_t)b * mbps + k];
+        }
+    }
+    // Per-sequence RoPE cos/sin [B, 1, 1, D/2]
+    id<MTLBuffer> cos16 =
+        [dev newBufferWithLength:(size_t)B * (D / 2u) * 2u
+                         options:MTLResourceStorageModeShared];
+    id<MTLBuffer> sin16 =
+        [dev newBufferWithLength:(size_t)B * (D / 2u) * 2u
+                         options:MTLResourceStorageModeShared];
+    for (uint32_t b = 0u; b < B; b++) {
+        uint32_t pos = seq_lens[b] - 1u;
+        for (uint32_t j = 0u; j < D / 2u; j++) {
+            double invf = pow((double)d.layer.rope_theta, -2.0 * (double)j / D);
+            double ang = (double)pos * invf;
+            ((uint16_t *)cos16.contents)[(size_t)b * (D / 2u) + j] =
+                f32_to_f16((float)cos(ang));
+            ((uint16_t *)sin16.contents)[(size_t)b * (D / 2u) + j] =
+                f32_to_f16((float)sin(ang));
+        }
+    }
+    // Additive mask [B, 1, 1, padded_S + 1]:
+    //   0 for j < seq_lens[b] - 1, -65504 for [seq_lens[b] - 1, padded_S),
+    //   0 for j == padded_S (live appended token).
+    const uint32_t total_S = padded_S + 1u;
+    id<MTLBuffer> mask16 =
+        [dev newBufferWithLength:(size_t)B * total_S * 2u
+                         options:MTLResourceStorageModeShared];
+    for (uint32_t b = 0u; b < B; b++) {
+        uint16_t *mr = (uint16_t *)mask16.contents + (size_t)b * total_S;
+        for (uint32_t j = 0u; j < padded_S; j++) {
+            mr[j] = (j < seq_lens[b] - 1u) ? f32_to_f16(0.0f)
+                                           : f32_to_f16(-65504.0f);
+        }
+        mr[padded_S] = f32_to_f16(0.0f);
+    }
+
+    MPSGraph *g = [MPSGraph new];
+    NSMutableDictionary *feeds = [NSMutableDictionary dictionary];
+    void (^add_feed)(MPSGraphTensor *, id<MTLBuffer>, NSArray<NSNumber *> *,
+                     MPSDataType) =
+        ^(MPSGraphTensor *t, id<MTLBuffer> buf, NSArray<NSNumber *> *sh,
+          MPSDataType dt) {
+          feeds[t] = [[MPSGraphTensorData alloc] initWithMTLBuffer:buf
+                                                             shape:sh
+                                                          dataType:dt];
+        };
+
+    MPSGraphTensor *ttok = [g placeholderWithShape:@[ @(B) ]
+                                          dataType:MPSDataTypeInt32
+                                              name:@"tok"];
+    add_feed(ttok, tok_i32, @[ @(B) ], MPSDataTypeInt32);
+    MPSGraphTensor *tbt = [g placeholderWithShape:@[ @(B), @(mbps) ]
+                                         dataType:MPSDataTypeInt32
+                                             name:@"bt"];
+    add_feed(tbt, bt_i32, @[ @(B), @(mbps) ], MPSDataTypeInt32);
+    MPSGraphTensor *tcos = [g placeholderWithShape:@[ @(B), @1, @1, @(D / 2u) ]
+                                          dataType:MPSDataTypeFloat16
+                                              name:@"cos"];
+    MPSGraphTensor *tsin = [g placeholderWithShape:@[ @(B), @1, @1, @(D / 2u) ]
+                                          dataType:MPSDataTypeFloat16
+                                              name:@"sin"];
+    add_feed(tcos, cos16, @[ @(B), @1, @1, @(D / 2u) ], MPSDataTypeFloat16);
+    add_feed(tsin, sin16, @[ @(B), @1, @1, @(D / 2u) ], MPSDataTypeFloat16);
+    MPSGraphTensor *tmask = [g placeholderWithShape:@[ @(B), @1, @1, @(total_S) ]
+                                           dataType:MPSDataTypeFloat16
+                                               name:@"mask"];
+    add_feed(tmask, mask16, @[ @(B), @1, @1, @(total_S) ], MPSDataTypeFloat16);
+
+    // Tied W4A16 embedding
+    MPSGraphTensor *tew = [g placeholderWithShape:@[ @(V), @(H) ]
+                                         dataType:MPSDataTypeUInt4
+                                             name:@"ew"];
+    MPSGraphTensor *tes = [g placeholderWithShape:@[ @(V), @(H / gs) ]
+                                         dataType:MPSDataTypeFloat16
+                                             name:@"es"];
+    MPSGraphTensor *tez = [g placeholderWithShape:@[ @(V), @(H / gs) ]
+                                         dataType:MPSDataTypeUInt4
+                                             name:@"ez"];
+    add_feed(tew, m.embedW, @[ @(V), @(H) ], MPSDataTypeUInt4);
+    add_feed(tes, m.embedS, @[ @(V), @(H / gs) ], MPSDataTypeFloat16);
+    add_feed(tez, m.embedZ, @[ @(V), @(H / gs) ], MPSDataTypeUInt4);
+    MPSGraphTensor *emb_deq = [g dequantizeTensor:tew
+                                      scaleTensor:tes
+                                  zeroPointTensor:tez
+                                         dataType:MPSDataTypeFloat16
+                                             name:nil];
+    MPSGraphTensor *cur = [g gatherWithUpdatesTensor:emb_deq
+                                       indicesTensor:ttok
+                                                axis:0
+                                     batchDimensions:0
+                                                name:nil];
+
+    NSArray<NSNumber *> *kv_sh = @[ @(num_blocks), @(Hkv), @(BS), @(D) ];
+    const uint32_t ng_kv = (fmt == BM_SDPA_KV_NATIVE) ? 0u : (D / kv_gs);
+    NSArray<NSNumber *> *sc_sh = @[ @(num_blocks), @(Hkv), @(BS), @(ng_kv) ];
+    MPSDataType qdt = (fmt == BM_SDPA_KV_Q4)
+                          ? MPSDataTypeUInt4
+                          : (kv_hz ? MPSDataTypeUInt8 : MPSDataTypeInt8);
+
+    for (uint32_t l = 0u; l < L; l++) {
+        BMTestLayerW *bl = m.layers[l];
+        NSString *pL = [NSString stringWithFormat:@"l%u_", l];
+        MPSGraphTensor *tn1 =
+            [g placeholderWithShape:@[ @1, @(H) ]
+                           dataType:MPSDataTypeFloat16
+                               name:[pL stringByAppendingString:@"n1"]];
+        MPSGraphTensor *tn2 =
+            [g placeholderWithShape:@[ @1, @(H) ]
+                           dataType:MPSDataTypeFloat16
+                               name:[pL stringByAppendingString:@"n2"]];
+        add_feed(tn1, bl.normAttnW, @[ @1, @(H) ], MPSDataTypeFloat16);
+        add_feed(tn2, bl.normFfnW, @[ @1, @(H) ], MPSDataTypeFloat16);
+
+        MPSGraphTensor *twqkv =
+            [g placeholderWithShape:@[ @(n_qkv), @(H) ]
+                           dataType:MPSDataTypeUInt4
+                               name:[pL stringByAppendingString:@"wqkv"]];
+        MPSGraphTensor *tsqkv =
+            [g placeholderWithShape:@[ @(n_qkv), @(H / gs) ]
+                           dataType:MPSDataTypeFloat16
+                               name:[pL stringByAppendingString:@"sqkv"]];
+        MPSGraphTensor *tzqkv =
+            [g placeholderWithShape:@[ @(n_qkv), @(H / gs) ]
+                           dataType:MPSDataTypeUInt4
+                               name:[pL stringByAppendingString:@"zqkv"]];
+        add_feed(twqkv, bl.qkvW, @[ @(n_qkv), @(H) ], MPSDataTypeUInt4);
+        add_feed(tsqkv, bl.qkvS, @[ @(n_qkv), @(H / gs) ], MPSDataTypeFloat16);
+        add_feed(tzqkv, bl.qkvZ, @[ @(n_qkv), @(H / gs) ], MPSDataTypeUInt4);
+
+        MPSGraphTensor *two =
+            [g placeholderWithShape:@[ @(H), @(H) ]
+                           dataType:MPSDataTypeUInt4
+                               name:[pL stringByAppendingString:@"wo"]];
+        MPSGraphTensor *tso =
+            [g placeholderWithShape:@[ @(H), @(H / gs) ]
+                           dataType:MPSDataTypeFloat16
+                               name:[pL stringByAppendingString:@"so"]];
+        MPSGraphTensor *tzo =
+            [g placeholderWithShape:@[ @(H), @(H / gs) ]
+                           dataType:MPSDataTypeUInt4
+                               name:[pL stringByAppendingString:@"zo"]];
+        add_feed(two, bl.oW, @[ @(H), @(H) ], MPSDataTypeUInt4);
+        add_feed(tso, bl.oS, @[ @(H), @(H / gs) ], MPSDataTypeFloat16);
+        add_feed(tzo, bl.oZ, @[ @(H), @(H / gs) ], MPSDataTypeUInt4);
+
+        MPSGraphTensor *twgu =
+            [g placeholderWithShape:@[ @(n_gu), @(H) ]
+                           dataType:MPSDataTypeUInt4
+                               name:[pL stringByAppendingString:@"wgu"]];
+        MPSGraphTensor *tsgu =
+            [g placeholderWithShape:@[ @(n_gu), @(H / gs) ]
+                           dataType:MPSDataTypeFloat16
+                               name:[pL stringByAppendingString:@"sgu"]];
+        MPSGraphTensor *tzgu =
+            [g placeholderWithShape:@[ @(n_gu), @(H / gs) ]
+                           dataType:MPSDataTypeUInt4
+                               name:[pL stringByAppendingString:@"zgu"]];
+        add_feed(twgu, bl.guW, @[ @(n_gu), @(H) ], MPSDataTypeUInt4);
+        add_feed(tsgu, bl.guS, @[ @(n_gu), @(H / gs) ], MPSDataTypeFloat16);
+        add_feed(tzgu, bl.guZ, @[ @(n_gu), @(H / gs) ], MPSDataTypeUInt4);
+
+        MPSGraphTensor *twd =
+            [g placeholderWithShape:@[ @(H), @(inter) ]
+                           dataType:MPSDataTypeUInt4
+                               name:[pL stringByAppendingString:@"wd"]];
+        MPSGraphTensor *tsd =
+            [g placeholderWithShape:@[ @(H), @(inter / gs) ]
+                           dataType:MPSDataTypeFloat16
+                               name:[pL stringByAppendingString:@"sd"]];
+        MPSGraphTensor *tzd =
+            [g placeholderWithShape:@[ @(H), @(inter / gs) ]
+                           dataType:MPSDataTypeUInt4
+                               name:[pL stringByAppendingString:@"zd"]];
+        add_feed(twd, bl.dnW, @[ @(H), @(inter) ], MPSDataTypeUInt4);
+        add_feed(tsd, bl.dnS, @[ @(H), @(inter / gs) ], MPSDataTypeFloat16);
+        add_feed(tzd, bl.dnZ, @[ @(H), @(inter / gs) ], MPSDataTypeUInt4);
+
+        MPSGraphTensor *xf =
+            [g castTensor:cur toType:MPSDataTypeFloat32 name:nil];
+        MPSGraphTensor *h1 = [g
+            castTensor:mps_rmsnorm(
+                           g, xf,
+                           [g castTensor:tn1 toType:MPSDataTypeFloat32 name:nil],
+                           d.layer.eps)
+                toType:MPSDataTypeFloat16
+                  name:nil];
+        MPSGraphTensor *qkv = mps_w4_proj(g, h1, twqkv, tsqkv, tzqkv);
+        MPSGraphTensor *q4 = [g
+            reshapeTensor:[g sliceTensor:qkv dimension:1 start:0 length:H name:nil]
+                withShape:@[ @(B), @(Hq), @1, @(D) ]
+                     name:nil];
+        MPSGraphTensor *k4 = [g
+            reshapeTensor:[g sliceTensor:qkv
+                               dimension:1
+                                   start:H
+                                  length:Hkv * D
+                                    name:nil]
+                withShape:@[ @(B), @(Hkv), @1, @(D) ]
+                     name:nil];
+        MPSGraphTensor *v4 = [g
+            reshapeTensor:[g sliceTensor:qkv
+                               dimension:1
+                                   start:H + Hkv * D
+                                  length:Hkv * D
+                                    name:nil]
+                withShape:@[ @(B), @(Hkv), @1, @(D) ]
+                     name:nil];
+        MPSGraphTensor *qr = mps_rope_half(g, q4, tcos, tsin, D / 2u);
+        MPSGraphTensor *kr = mps_rope_half(g, k4, tcos, tsin, D / 2u);
+
+        // Dequantize (if quantized) then gather paged history
+        MPSGraphTensor *tk_f16 = nil, *tv_f16 = nil;
+        if (fmt == BM_SDPA_KV_NATIVE) {
+            tk_f16 = [g placeholderWithShape:kv_sh
+                                    dataType:MPSDataTypeFloat16
+                                        name:[pL stringByAppendingString:@"kc"]];
+            tv_f16 = [g placeholderWithShape:kv_sh
+                                    dataType:MPSDataTypeFloat16
+                                        name:[pL stringByAppendingString:@"vc"]];
+            add_feed(tk_f16, pkv_mps.kCaches[l], kv_sh, MPSDataTypeFloat16);
+            add_feed(tv_f16, pkv_mps.vCaches[l], kv_sh, MPSDataTypeFloat16);
+        } else {
+            MPSGraphTensor *tkq =
+                [g placeholderWithShape:kv_sh
+                               dataType:qdt
+                                   name:[pL stringByAppendingString:@"kq"]];
+            MPSGraphTensor *tvq =
+                [g placeholderWithShape:kv_sh
+                               dataType:qdt
+                                   name:[pL stringByAppendingString:@"vq"]];
+            MPSGraphTensor *tks =
+                [g placeholderWithShape:sc_sh
+                               dataType:MPSDataTypeFloat16
+                                   name:[pL stringByAppendingString:@"ks"]];
+            MPSGraphTensor *tvs =
+                [g placeholderWithShape:sc_sh
+                               dataType:MPSDataTypeFloat16
+                                   name:[pL stringByAppendingString:@"vs"]];
+            add_feed(tkq, pkv_mps.kCaches[l], kv_sh, qdt);
+            add_feed(tvq, pkv_mps.vCaches[l], kv_sh, qdt);
+            add_feed(tks, pkv_mps.kScales[l], sc_sh, MPSDataTypeFloat16);
+            add_feed(tvs, pkv_mps.vScales[l], sc_sh, MPSDataTypeFloat16);
+            if (kv_hz) {
+                MPSGraphTensor *tkz =
+                    [g placeholderWithShape:sc_sh
+                                   dataType:qdt
+                                       name:[pL stringByAppendingString:@"kz"]];
+                MPSGraphTensor *tvz =
+                    [g placeholderWithShape:sc_sh
+                                   dataType:qdt
+                                       name:[pL stringByAppendingString:@"vz"]];
+                add_feed(tkz, pkv_mps.kZeros[l], sc_sh, qdt);
+                add_feed(tvz, pkv_mps.vZeros[l], sc_sh, qdt);
+                tk_f16 = [g dequantizeTensor:tkq
+                                 scaleTensor:tks
+                             zeroPointTensor:tkz
+                                    dataType:MPSDataTypeFloat16
+                                        name:nil];
+                tv_f16 = [g dequantizeTensor:tvq
+                                 scaleTensor:tvs
+                             zeroPointTensor:tvz
+                                    dataType:MPSDataTypeFloat16
+                                        name:nil];
+            } else {
+                tk_f16 = [g dequantizeTensor:tkq
+                                 scaleTensor:tks
+                                    dataType:MPSDataTypeFloat16
+                                        name:nil];
+                tv_f16 = [g dequantizeTensor:tvq
+                                 scaleTensor:tvs
+                                    dataType:MPSDataTypeFloat16
+                                        name:nil];
+            }
+        }
+
+        MPSGraphTensor *kg = [g gatherWithUpdatesTensor:tk_f16
+                                          indicesTensor:tbt
+                                                   axis:0
+                                        batchDimensions:0
+                                                   name:nil];
+        MPSGraphTensor *vg = [g gatherWithUpdatesTensor:tv_f16
+                                          indicesTensor:tbt
+                                                   axis:0
+                                        batchDimensions:0
+                                                   name:nil];
+        MPSGraphTensor *kh = [g
+            reshapeTensor:[g transposeTensor:kg
+                                   dimension:1
+                               withDimension:2
+                                        name:nil]
+                withShape:@[ @(B), @(Hkv), @(padded_S), @(D) ]
+                     name:nil];
+        MPSGraphTensor *vh = [g
+            reshapeTensor:[g transposeTensor:vg
+                                   dimension:1
+                               withDimension:2
+                                        name:nil]
+                withShape:@[ @(B), @(Hkv), @(padded_S), @(D) ]
+                     name:nil];
+        MPSGraphTensor *k_all = [g concatTensors:@[ kh, kr ] dimension:2 name:nil];
+        MPSGraphTensor *v_all = [g concatTensors:@[ vh, v4 ] dimension:2 name:nil];
+
+        MPSGraphTensor *att4 =
+            [g scaledDotProductAttentionWithQueryTensor:qr
+                                              keyTensor:k_all
+                                            valueTensor:v_all
+                                             maskTensor:tmask
+                                                  scale:1.0f / sqrtf((float)D)
+                                                   name:nil];
+        MPSGraphTensor *att_f =
+            [g reshapeTensor:att4 withShape:@[ @(B), @(H) ] name:nil];
+        MPSGraphTensor *o_out = mps_w4_proj(g, att_f, two, tso, tzo);
+        MPSGraphTensor *res_f = [g
+            additionWithPrimaryTensor:xf
+                      secondaryTensor:[g castTensor:o_out
+                                             toType:MPSDataTypeFloat32
+                                               name:nil]
+                                 name:nil];
+        MPSGraphTensor *h2 = [g
+            castTensor:mps_rmsnorm(
+                           g, res_f,
+                           [g castTensor:tn2 toType:MPSDataTypeFloat32 name:nil],
+                           d.layer.eps)
+                toType:MPSDataTypeFloat16
+                  name:nil];
+        MPSGraphTensor *gu = mps_w4_proj(g, h2, twgu, tsgu, tzgu);
+        MPSGraphTensor *gf =
+            [g castTensor:[g sliceTensor:gu
+                               dimension:1
+                                   start:0
+                                  length:inter
+                                    name:nil]
+                   toType:MPSDataTypeFloat32
+                     name:nil];
+        MPSGraphTensor *uf =
+            [g castTensor:[g sliceTensor:gu
+                               dimension:1
+                                   start:inter
+                                  length:inter
+                                    name:nil]
+                   toType:MPSDataTypeFloat32
+                     name:nil];
+        MPSGraphTensor *silu = [g
+            multiplicationWithPrimaryTensor:gf
+                            secondaryTensor:[g sigmoidWithTensor:gf name:nil]
+                                       name:nil];
+        MPSGraphTensor *ffn = [g
+            castTensor:[g multiplicationWithPrimaryTensor:silu
+                                          secondaryTensor:uf
+                                                     name:nil]
+                toType:MPSDataTypeFloat16
+                  name:nil];
+        MPSGraphTensor *dn = mps_w4_proj(g, ffn, twd, tsd, tzd);
+        cur = [g
+            castTensor:[g additionWithPrimaryTensor:res_f
+                                    secondaryTensor:[g castTensor:dn
+                                                           toType:MPSDataTypeFloat32
+                                                             name:nil]
+                                               name:nil]
+                toType:MPSDataTypeFloat16
+                  name:nil];
+    }
+
+    MPSGraphTensor *tnf = [g placeholderWithShape:@[ @1, @(H) ]
+                                         dataType:MPSDataTypeFloat16
+                                             name:@"nf"];
+    add_feed(tnf, m.normFinalW, @[ @1, @(H) ], MPSDataTypeFloat16);
+    MPSGraphTensor *h_norm = [g
+        castTensor:mps_rmsnorm(
+                       g, [g castTensor:cur toType:MPSDataTypeFloat32 name:nil],
+                       [g castTensor:tnf toType:MPSDataTypeFloat32 name:nil],
+                       d.layer.eps)
+            toType:MPSDataTypeFloat16
+              name:nil];
+    MPSGraphTensor *wt =
+        [g transposeTensor:emb_deq dimension:0 withDimension:1 name:nil];
+    MPSGraphTensor *t_logits = [g matrixMultiplicationWithPrimaryTensor:h_norm
+                                                        secondaryTensor:wt
+                                                                   name:nil];
+    MPSGraphTensor *t_arg =
+        [g reductionArgMaximumWithTensor:t_logits axis:-1 name:nil];
+
+    id<MTLBuffer> mps_lg =
+        [dev newBufferWithLength:(size_t)B * V * 2u
+                         options:MTLResourceStorageModeShared];
+    id<MTLBuffer> mps_arg =
+        [dev newBufferWithLength:(size_t)B * sizeof(int32_t)
+                         options:MTLResourceStorageModeShared];
+    MPSGraphTensorData *d_lg =
+        [[MPSGraphTensorData alloc] initWithMTLBuffer:mps_lg
+                                                shape:@[ @(B), @(V) ]
+                                             dataType:MPSDataTypeFloat16];
+    MPSGraphTensorData *d_ag =
+        [[MPSGraphTensorData alloc] initWithMTLBuffer:mps_arg
+                                                shape:@[ @(B), @1 ]
+                                             dataType:MPSDataTypeInt32];
+    id<MTLCommandBuffer> raw = [q commandBuffer];
+    MPSCommandBuffer *mcb = [MPSCommandBuffer commandBufferWithCommandBuffer:raw];
+    [g encodeToCommandBuffer:mcb
+                       feeds:feeds
+            targetOperations:nil
+           resultsDictionary:@{t_logits : d_lg, t_arg : d_ag}
+         executionDescriptor:nil];
+    [mcb commit];
+    [mcb waitUntilCompleted];
+    CHECK(mcb.status == MTLCommandBufferStatusCompleted);
+
+    // Native FP16 and I8 match tightly; Q4 quantizes the single live appended
+    // token as well (contributing a tiny 1/seq_len delta vs MPSGraph FP16 live).
+    double tol = (fmt == BM_SDPA_KV_Q4) ? 5e-2 : 1.5e-2;
+    check_f16_vs_f16(ours_lg.contents, mps_lg.contents, (size_t)B * V, tol, tol,
+                     label);
+    const uint32_t *oa = ours_arg.contents;
+    const int32_t *ma = mps_arg.contents;
+    for (uint32_t b = 0u; b < B; b++) {
+        CHECK(oa[b] ==
+              exact_cpu_argmax_f16((const uint16_t *)ours_lg.contents +
+                                       (size_t)b * V,
+                                   V));
+        CHECK((uint32_t)ma[b] ==
+              exact_cpu_argmax_f16((const uint16_t *)mps_lg.contents +
+                                       (size_t)b * V,
+                                   V));
+    }
+
+    bm_llm_w4a16_free(llm);
+}
+
+static void test_paged_llm_mpsgraph_parity(id<MTLDevice> dev,
+                                           id<MTLCommandQueue> q)
+{
+    check_paged_llm_mpsgraph_case(dev, q, BM_SDPA_KV_NATIVE, 0u, 0,
+                                  "mps.paged.3L.b4.native");
+    check_paged_llm_mpsgraph_case(dev, q, BM_SDPA_KV_I8, 64u, 1,
+                                  "mps.paged.3L.b4.i8");
+    check_paged_llm_mpsgraph_case(dev, q, BM_SDPA_KV_Q4, 64u, 1,
+                                  "mps.paged.3L.b4.q4");
+}
+
+// ---------------------------------------------------------------------------
+// Hardware test 9: Multi-step continuous-batching generation (4 staggered seqs)
+// & interleaved contiguous <-> paged handle reuse
+// ---------------------------------------------------------------------------
+
+static void test_paged_llm_continuous_batching_gen(id<MTLDevice> dev,
+                                                   id<MTLCommandQueue> q)
+{
+    const uint32_t B = 4u, steps = 8u, BS = 32u, max_seq = 288u;
+    const uint32_t mbps = max_seq / BS; // 9
+    const uint32_t start_lens[4] = {17u, 65u, 129u, 256u};
+    const uint32_t init_toks[4] = {7u, 53u, 199u, 311u};
+
+    bm_llm_w4a16_desc d = {
+        .num_layers = 2u,
+        .vocab_size = 384u,
+        .layer =
+            {
+                .hidden_dim = 256u,
+                .intermediate_dim = 512u,
+                .heads_q = 4u,
+                .heads_kv = 2u,
+                .head_dim = 64u,
+                .group_size = 64u,
+                .max_seq_len = max_seq,
+                .eps = 1e-5f,
+                .rope_theta = 500000.0f,
+                .rope_layout = BM_ROPE_HALF_SPLIT,
+                .has_zeros = 1,
+            },
+        .embed_is_w4a16 = 1,
+        .lm_head_has_zeros = 1,
+        .lm_head_is_fp16 = 0,
+    };
+    const uint32_t L = d.num_layers, V = d.vocab_size;
+    const uint32_t Hkv = d.layer.heads_kv, D = d.layer.head_dim;
+
+    BMTestLLM *m = make_test_llm(dev, &d, 1, 1, 5100u);
+    bm_transformer_w4a16_weights lw[2];
+    void *ck[2], *cv[2];
+    bm_llm_w4a16_weights w;
+    bm_llm_w4a16_kv_cache ckv;
+    fill_llm_handles(m, lw, ck, cv, &w, &ckv);
+
+    bm_llm_w4a16 *llm = NULL;
+    CHECK(bm_llm_w4a16_create((__bridge void *)dev, (__bridge void *)q, &d,
+                              &llm, NULL, 0u) == BM_OK);
+
+    struct {
+        bm_sdpa_kv_format fmt;
+        uint32_t gs;
+        int hz;
+        const char *tag;
+    } modes[3] = {
+        {BM_SDPA_KV_NATIVE, 0u, 0, "cbgen.native"},
+        {BM_SDPA_KV_I8, 64u, 1, "cbgen.i8"},
+        {BM_SDPA_KV_Q4, 64u, 1, "cbgen.q4"},
+    };
+
+    for (int mi = 0; mi < 3; mi++) {
+        const uint32_t num_blocks = B * mbps + 4u;
+        bm_transformer_w4a16_paged_kv_desc pB = {
+            .batch = B,
+            .seq_q = 1u,
+            .max_seq_kv = max_seq,
+            .block_size = BS,
+            .num_blocks = num_blocks,
+            .max_blocks_per_seq = mbps,
+            .kv_format = modes[mi].fmt,
+            .kv_group_size = modes[mi].gs,
+            .kv_has_zeros = modes[mi].hz,
+        };
+        bm_transformer_w4a16_paged_kv_desc p1 = pB;
+        p1.batch = 1u;
+
+        BMTestLLMPagedKV *kvB = make_llm_paged_kv(dev, &d, &pB, 0);
+        BMTestLLMPagedKV *kv1 = make_llm_paged_kv(dev, &d, &p1, 0);
+        fill_shuffled_pages(kvB.blockTables.contents, B, mbps, num_blocks,
+                            5200u + (uint32_t)mi);
+        init_paged_kv_random(kvB, &d, &pB, 5300u + (uint32_t)mi);
+
+        // Save initial pool bytes so single-stream runs start from exact same
+        // pre-populated KV history for each sequence b!
+        uint8_t *init_k[2], *init_v[2];
+        uint8_t *init_ks[2] = {NULL}, *init_vs[2] = {NULL};
+        uint8_t *init_kz[2] = {NULL}, *init_vz[2] = {NULL};
+        for (uint32_t l = 0u; l < L; l++) {
+            init_k[l] = malloc(kvB.plan.k_cache_bytes);
+            init_v[l] = malloc(kvB.plan.v_cache_bytes);
+            memcpy(init_k[l], kvB.kCaches[l].contents, kvB.plan.k_cache_bytes);
+            memcpy(init_v[l], kvB.vCaches[l].contents, kvB.plan.v_cache_bytes);
+            if (kvB.kScales) {
+                init_ks[l] = malloc(kvB.plan.k_scale_bytes);
+                init_vs[l] = malloc(kvB.plan.v_scale_bytes);
+                memcpy(init_ks[l], kvB.kScales[l].contents,
+                       kvB.plan.k_scale_bytes);
+                memcpy(init_vs[l], kvB.vScales[l].contents,
+                       kvB.plan.v_scale_bytes);
+            }
+            if (kvB.kZeros) {
+                init_kz[l] = malloc(kvB.plan.k_zero_bytes);
+                init_vz[l] = malloc(kvB.plan.v_zero_bytes);
+                memcpy(init_kz[l], kvB.kZeros[l].contents,
+                       kvB.plan.k_zero_bytes);
+                memcpy(init_vz[l], kvB.vZeros[l].contents,
+                       kvB.plan.v_zero_bytes);
+            }
+        }
+
+        // Run 8 batched steps reading back ONLY 4 * B bytes (logits_buf == NULL)
+        // on steps 0..6, and full logits on step 7!
+        void *pkc[2], *pvc[2], *pks[2], *pvs[2], *pkz[2], *pvz[2];
+        bm_llm_w4a16_paged_kv_cache kvB_h;
+        fill_llm_paged_handles(kvB, L, pkc, pvc, pks, pvs, pkz, pvz, &kvB_h);
+        CHECK(bm_llm_w4a16_paged_prepare(llm, &pB, NULL, 0u) == BM_OK);
+
+        uint32_t cur_toks[4];
+        memcpy(cur_toks, init_toks, sizeof cur_toks);
+        uint32_t batch_gen[4][8];
+        id<MTLBuffer> lgB =
+            [dev newBufferWithLength:(size_t)B * V * 2u
+                             options:MTLResourceStorageModeShared];
+        for (uint32_t st = 0u; st < steps; st++) {
+            for (uint32_t b = 0u; b < B; b++) {
+                ((uint32_t *)kvB.seqLens.contents)[b] = start_lens[b] + st + 1u;
+            }
+            uint32_t next_toks[4] = {0};
+            void *lg_ptr = (st == steps - 1u) ? (__bridge void *)lgB : NULL;
+            CHECK(bm_llm_w4a16_paged_forward(llm, &w, &kvB_h, cur_toks, &pB, 1,
+                                             lg_ptr, next_toks,
+                                             NULL) == BM_OK);
+            for (uint32_t b = 0u; b < B; b++) {
+                batch_gen[b][st] = next_toks[b];
+                cur_toks[b] = next_toks[b];
+            }
+        }
+
+        // Now run each sequence b individually (batch = 1 paged, AND contiguous
+        // on NATIVE!) and verify every single generated token matches!
+        void *p1kc[2], *p1vc[2], *p1ks[2], *p1vs[2], *p1kz[2], *p1vz[2];
+        bm_llm_w4a16_paged_kv_cache kv1_h;
+        fill_llm_paged_handles(kv1, L, p1kc, p1vc, p1ks, p1vs, p1kz, p1vz,
+                               &kv1_h);
+        id<MTLBuffer> lg1 =
+            [dev newBufferWithLength:(size_t)V * 2u
+                             options:MTLResourceStorageModeShared];
+
+        for (uint32_t b = 0u; b < B; b++) {
+            // Restore initial pools and b's page table row
+            for (uint32_t l = 0u; l < L; l++) {
+                memcpy(kv1.kCaches[l].contents, init_k[l],
+                       kvB.plan.k_cache_bytes);
+                memcpy(kv1.vCaches[l].contents, init_v[l],
+                       kvB.plan.v_cache_bytes);
+                if (kv1.kScales) {
+                    memcpy(kv1.kScales[l].contents, init_ks[l],
+                           kvB.plan.k_scale_bytes);
+                    memcpy(kv1.vScales[l].contents, init_vs[l],
+                           kvB.plan.v_scale_bytes);
+                }
+                if (kv1.kZeros) {
+                    memcpy(kv1.kZeros[l].contents, init_kz[l],
+                           kvB.plan.k_zero_bytes);
+                    memcpy(kv1.vZeros[l].contents, init_vz[l],
+                           kvB.plan.v_zero_bytes);
+                }
+            }
+            const uint32_t *bt_row =
+                (const uint32_t *)kvB.blockTables.contents + (size_t)b * mbps;
+            memcpy(kv1.blockTables.contents, bt_row,
+                   (size_t)mbps * sizeof(uint32_t));
+
+            uint32_t tok = init_toks[b];
+            for (uint32_t st = 0u; st < steps; st++) {
+                ((uint32_t *)kv1.seqLens.contents)[0] = start_lens[b] + st + 1u;
+                uint32_t nxt = UINT32_MAX;
+                void *lp = (st == steps - 1u) ? (__bridge void *)lg1 : NULL;
+                CHECK(bm_llm_w4a16_paged_forward(llm, &w, &kv1_h, &tok, &p1, 1,
+                                                 lp, &nxt, NULL) == BM_OK);
+                CHECK(nxt == batch_gen[b][st]);
+                tok = nxt;
+            }
+            check_f16_vs_f16((const uint16_t *)lgB.contents + (size_t)b * V,
+                             lg1.contents, V, 2e-3, 2e-3, modes[mi].tag);
+
+            // On NATIVE, ALSO compare against contiguous bm_llm_w4a16_forward
+            // on the SAME llm handle (proving zero state corruption when
+            // interleaving contiguous <-> paged calls!)
+            if (modes[mi].fmt == BM_SDPA_KV_NATIVE) {
+                for (uint32_t l = 0u; l < L; l++) {
+                    memset(m.kCaches[l].contents, 0, m.kCaches[l].length);
+                    memset(m.vCaches[l].contents, 0, m.vCaches[l].length);
+                    const uint16_t *pk_src = (const uint16_t *)init_k[l];
+                    const uint16_t *pv_src = (const uint16_t *)init_v[l];
+                    for (uint32_t j = 0u; j < start_lens[b]; j++) {
+                        uint32_t pb = bt_row[j / BS];
+                        uint32_t off = j % BS;
+                        for (uint32_t h = 0u; h < Hkv; h++) {
+                            memcpy((uint16_t *)m.kCaches[l].contents +
+                                       ((size_t)h * max_seq + j) * D,
+                                   pk_src +
+                                       (((size_t)pb * Hkv + h) * BS + off) * D,
+                                   (size_t)D * 2u);
+                            memcpy((uint16_t *)m.vCaches[l].contents +
+                                       ((size_t)h * max_seq + j) * D,
+                                   pv_src +
+                                       (((size_t)pb * Hkv + h) * BS + off) * D,
+                                   (size_t)D * 2u);
+                        }
+                    }
+                }
+                uint32_t ctok = init_toks[b];
+                for (uint32_t st = 0u; st < steps; st++) {
+                    uint32_t cnxt = UINT32_MAX;
+                    void *lp = (st == steps - 1u) ? (__bridge void *)lg1 : NULL;
+                    CHECK(bm_llm_w4a16_forward(llm, &w, &ckv, &ctok, 1u,
+                                               start_lens[b] + st, 1, lp, &cnxt,
+                                               BM_LLM_GPU, NULL) == BM_OK);
+                    CHECK(cnxt == batch_gen[b][st]);
+                    ctok = cnxt;
+                }
+                check_f16_vs_f16((const uint16_t *)lgB.contents + (size_t)b * V,
+                                 lg1.contents, V, 2e-3, 2e-3,
+                                 "cbgen.native_vs_contig");
+            }
+        }
+
+        for (uint32_t l = 0u; l < L; l++) {
+            free(init_k[l]);
+            free(init_v[l]);
+            free(init_ks[l]);
+            free(init_vs[l]);
+            free(init_kz[l]);
+            free(init_vz[l]);
+        }
+    }
+
+    bm_llm_w4a16_free(llm);
+}
+
+// ---------------------------------------------------------------------------
+// Hardware test 10: Paged LLM validation & multi-threaded TSan shared-handle
+// ---------------------------------------------------------------------------
+
+typedef struct llm_paged_tsan_arg {
+    bm_llm_w4a16 *llm;
+    const bm_llm_w4a16_weights *w;
+    bm_llm_w4a16_paged_kv_cache pkv;
+    bm_llm_w4a16_kv_cache ckv;
+    bm_transformer_w4a16_paged_kv_desc pdesc;
+    uint32_t tokens[4];
+    void *logits_buf;
+    const uint16_t *golden_logits;
+    uint32_t golden_args[4];
+    uint32_t lm_rows;
+    uint32_t V;
+    int logits_last_only;
+    int is_contig;
+    int iters;
+    int ok;
+} llm_paged_tsan_arg;
+
+static void *llm_paged_tsan_worker(void *vp)
+{
+    llm_paged_tsan_arg *a = (llm_paged_tsan_arg *)vp;
+    a->ok = 1;
+    uint32_t got_args[4] = {0};
+    for (int i = 0; i < a->iters; i++) {
+        bm_status st;
+        if (a->is_contig) {
+            st = bm_llm_w4a16_forward(a->llm, a->w, &a->ckv, a->tokens, 1u, 3u,
+                                      1, a->logits_buf, &got_args[0],
+                                      BM_LLM_GPU, NULL);
+        } else {
+            st = bm_llm_w4a16_paged_forward(a->llm, a->w, &a->pkv, a->tokens,
+                                            &a->pdesc, a->logits_last_only,
+                                            a->logits_buf, got_args, NULL);
+        }
+        if (st != BM_OK) {
+            a->ok = 0;
+            break;
+        }
+        for (uint32_t r = 0u; r < a->lm_rows; r++) {
+            if (got_args[r] != a->golden_args[r]) {
+                a->ok = 0;
+                break;
+            }
+        }
+        if (!a->ok) {
+            break;
+        }
+        id<MTLBuffer> lb = (__bridge id<MTLBuffer>)a->logits_buf;
+        if (memcmp(lb.contents, a->golden_logits,
+                   (size_t)a->lm_rows * a->V * 2u) != 0) {
+            a->ok = 0;
+            break;
+        }
+    }
+    return NULL;
+}
+
+static void test_paged_llm_validation_and_tsan(id<MTLDevice> dev,
+                                               id<MTLCommandQueue> q)
+{
+    bm_llm_w4a16_desc d = {
+        .num_layers = 2u,
+        .vocab_size = 128u,
+        .layer =
+            {
+                .hidden_dim = 128u,
+                .intermediate_dim = 256u,
+                .heads_q = 2u,
+                .heads_kv = 1u,
+                .head_dim = 64u,
+                .group_size = 64u,
+                .max_seq_len = 32u,
+                .eps = 1e-5f,
+                .rope_theta = 500000.0f,
+                .rope_layout = BM_ROPE_HALF_SPLIT,
+                .has_zeros = 1,
+            },
+        .embed_is_w4a16 = 1,
+        .lm_head_has_zeros = 1,
+        .lm_head_is_fp16 = 0,
+    };
+    BMTestLLM *m = make_test_llm(dev, &d, 1, 1, 6100u);
+    bm_transformer_w4a16_weights lw[2];
+    void *ck[2], *cv[2];
+    bm_llm_w4a16_weights w;
+    bm_llm_w4a16_kv_cache ckv;
+    fill_llm_handles(m, lw, ck, cv, &w, &ckv);
+
+    bm_llm_w4a16 *llm = NULL;
+    CHECK(bm_llm_w4a16_create((__bridge void *)dev, (__bridge void *)q, &d,
+                              &llm, NULL, 0u) == BM_OK);
+
+    bm_transformer_w4a16_paged_kv_desc pq4 = {
+        .batch = 2u,
+        .seq_q = 2u,
+        .max_seq_kv = 32u,
+        .block_size = 16u,
+        .num_blocks = 4u,
+        .max_blocks_per_seq = 2u,
+        .kv_format = BM_SDPA_KV_Q4,
+        .kv_group_size = 64u,
+        .kv_has_zeros = 1,
+    };
+    BMTestLLMPagedKV *pkv = make_llm_paged_kv(dev, &d, &pq4, 1);
+    fill_shuffled_pages(pkv.blockTables.contents, 2u, 2u, 4u, 6101u);
+    ((uint32_t *)pkv.seqLens.contents)[0] = 4u;
+    ((uint32_t *)pkv.seqLens.contents)[1] = 6u;
+    ((uint32_t *)pkv.posOffsets.contents)[0] = 2u;
+    ((uint32_t *)pkv.posOffsets.contents)[1] = 4u;
+
+    void *pkc[2], *pvc[2], *pks[2], *pvs[2], *pkz[2], *pvz[2];
+    bm_llm_w4a16_paged_kv_cache pkvh;
+    fill_llm_paged_handles(pkv, 2u, pkc, pvc, pks, pvs, pkz, pvz, &pkvh);
+
+    id<MTLBuffer> lg_ok =
+        [dev newBufferWithLength:(size_t)4u * d.vocab_size * 2u
+                         options:MTLResourceStorageModeShared];
+    id<MTLBuffer> lg_small =
+        [dev newBufferWithLength:(size_t)2u * d.vocab_size * 2u - 2u
+                         options:MTLResourceStorageModeShared];
+    id<MTLBuffer> tiny =
+        [dev newBufferWithLength:4u options:MTLResourceStorageModeShared];
+    id<MTLBuffer> tok_buf =
+        [dev newBufferWithLength:16u options:MTLResourceStorageModeShared];
+    id<MTLBuffer> arg_buf =
+        [dev newBufferWithLength:16u options:MTLResourceStorageModeShared];
+
+    uint32_t good_toks[4] = {0u, 1u, 126u, 127u};
+    uint32_t bad_toks[4] = {0u, 1u, 128u, 2u};
+    uint32_t arg_out[4] = {0xCAFEu, 0xCAFEu, 0xCAFEu, 0xCAFEu};
+
+    // 1. OOB token IDs rejected BEFORE GPU dispatch (BM_ERR_RANGE)
+    CHECK(bm_llm_w4a16_paged_forward(llm, &w, &pkvh, bad_toks, &pq4, 1,
+                                     (__bridge void *)lg_ok, arg_out,
+                                     NULL) == BM_ERR_RANGE);
+    CHECK(arg_out[0] == 0xCAFEu);
+    memcpy(tok_buf.contents, bad_toks, sizeof bad_toks);
+    {
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+        CHECK(bm_llm_w4a16_paged_forward_encode(
+                  llm, (__bridge void *)cb, &w, &pkvh, (__bridge void *)tok_buf,
+                  &pq4, 1, (__bridge void *)lg_ok,
+                  (__bridge void *)arg_buf) == BM_ERR_RANGE);
+    }
+
+    // 2. NULL / invalid arguments & logits_buf == NULL constraints
+    CHECK(bm_llm_w4a16_paged_prepare(NULL, &pq4, NULL, 0u) == BM_ERR_ARG);
+    CHECK(bm_llm_w4a16_paged_prepare(llm, NULL, NULL, 0u) == BM_ERR_ARG);
+    CHECK(bm_llm_w4a16_paged_forward(llm, &w, &pkvh, good_toks, &pq4, 2,
+                                     (__bridge void *)lg_ok, arg_out,
+                                     NULL) == BM_ERR_ARG);
+    CHECK(bm_llm_w4a16_paged_forward(llm, &w, &pkvh, good_toks, &pq4, 1, NULL,
+                                     NULL, NULL) == BM_ERR_ARG);
+    // logits_last_only == 0 && seq_q > 1 forbids logits_buf == NULL
+    CHECK(bm_llm_w4a16_paged_forward(llm, &w, &pkvh, good_toks, &pq4, 0, NULL,
+                                     arg_out, NULL) == BM_ERR_ARG);
+    CHECK(bm_llm_w4a16_paged_forward(llm, &w, &pkvh, good_toks, &pq4, 1,
+                                     (__bridge void *)lg_small, arg_out,
+                                     NULL) == BM_ERR_ARG);
+    {
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+        memcpy(tok_buf.contents, good_toks, sizeof good_toks);
+        CHECK(bm_llm_w4a16_paged_forward_encode(
+                  llm, (__bridge void *)cb, &w, &pkvh, (__bridge void *)tok_buf,
+                  &pq4, 1, (__bridge void *)lg_ok,
+                  (__bridge void *)tiny) == BM_ERR_ARG);
+    }
+
+    // 3. Per-layer KV array & metadata rejection (layer 1 undersized / NULL)
+    {
+        bm_llm_w4a16_paged_kv_cache kb = pkvh;
+        kb.k_cache = NULL;
+        CHECK(bm_llm_w4a16_paged_forward(llm, &w, &kb, good_toks, &pq4, 1,
+                                         (__bridge void *)lg_ok, NULL,
+                                         NULL) == BM_ERR_ARG);
+        kb = pkvh;
+        kb.k_scales = NULL;
+        CHECK(bm_llm_w4a16_paged_forward(llm, &w, &kb, good_toks, &pq4, 1,
+                                         (__bridge void *)lg_ok, NULL,
+                                         NULL) == BM_ERR_ARG);
+        kb = pkvh;
+        kb.v_zeros = NULL;
+        CHECK(bm_llm_w4a16_paged_forward(llm, &w, &kb, good_toks, &pq4, 1,
+                                         (__bridge void *)lg_ok, NULL,
+                                         NULL) == BM_ERR_ARG);
+        kb = pkvh;
+        kb.block_tables = (__bridge void *)tiny;
+        CHECK(bm_llm_w4a16_paged_forward(llm, &w, &kb, good_toks, &pq4, 1,
+                                         (__bridge void *)lg_ok, NULL,
+                                         NULL) == BM_ERR_ARG);
+        kb = pkvh;
+        kb.seq_lens = (__bridge void *)tiny;
+        CHECK(bm_llm_w4a16_paged_forward(llm, &w, &kb, good_toks, &pq4, 1,
+                                         (__bridge void *)lg_ok, NULL,
+                                         NULL) == BM_ERR_ARG);
+        kb = pkvh;
+        kb.pos_offsets = (__bridge void *)tiny;
+        CHECK(bm_llm_w4a16_paged_forward(llm, &w, &kb, good_toks, &pq4, 1,
+                                         (__bridge void *)lg_ok, NULL,
+                                         NULL) == BM_ERR_ARG);
+
+        void *bad_arr[2] = {pkc[0], (__bridge void *)tiny};
+        kb = pkvh;
+        kb.k_cache = bad_arr;
+        CHECK(bm_llm_w4a16_paged_forward(llm, &w, &kb, good_toks, &pq4, 1,
+                                         (__bridge void *)lg_ok, NULL,
+                                         NULL) == BM_ERR_ARG);
+
+        // Unexpected non-NULL zeros when kv_has_zeros == 0
+        bm_transformer_w4a16_paged_kv_desc psym = pq4;
+        psym.kv_has_zeros = 0;
+        CHECK(bm_llm_w4a16_paged_forward(llm, &w, &pkvh, good_toks, &psym, 1,
+                                         (__bridge void *)lg_ok, NULL,
+                                         NULL) == BM_ERR_ARG);
+    }
+
+    // 4. MTLStorageModePrivate buffers (private tokens_buf with OOB token IDs
+    //    clamped safely + private logits_buf + private pos_offsets)
+    {
+        id<MTLBuffer> priv_tok =
+            [dev newBufferWithLength:16u options:MTLResourceStorageModePrivate];
+        id<MTLBuffer> priv_lg =
+            [dev newBufferWithLength:(size_t)2u * d.vocab_size * 2u
+                             options:MTLResourceStorageModePrivate];
+        id<MTLBuffer> priv_po =
+            [dev newBufferWithLength:8u options:MTLResourceStorageModePrivate];
+        ((uint32_t *)tok_buf.contents)[0] = 999999u;
+        ((uint32_t *)tok_buf.contents)[1] = 7u;
+        ((uint32_t *)tok_buf.contents)[2] = 999999u;
+        ((uint32_t *)tok_buf.contents)[3] = 5u;
+        bm_llm_w4a16_paged_kv_cache kb = pkvh;
+        kb.pos_offsets = (__bridge void *)priv_po;
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+        id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+        [blit copyFromBuffer:tok_buf
+                 sourceOffset:0
+                     toBuffer:priv_tok
+            destinationOffset:0
+                         size:16u];
+        [blit endEncoding];
+        CHECK(bm_llm_w4a16_paged_forward_encode(
+                  llm, (__bridge void *)cb, &w, &kb, (__bridge void *)priv_tok,
+                  &pq4, 1, (__bridge void *)priv_lg,
+                  (__bridge void *)arg_buf) == BM_OK);
+        [cb commit];
+        [cb waitUntilCompleted];
+        CHECK(cb.status == MTLCommandBufferStatusCompleted);
+    }
+
+    // 5. 4-pthread concurrent stress sharing ONE bm_llm_w4a16* handle:
+    //    thread 0: paged NATIVE (B=2, SQ=1, last=1)
+    //    thread 1: paged I8 aff (B=2, SQ=2, last=1)
+    //    thread 2: paged Q4 aff (B=2, SQ=2, last=0)
+    //    thread 3: contiguous bm_llm_w4a16_forward (SQ=1, pos=3)
+    {
+        bm_transformer_w4a16_paged_kv_desc descs[3] = {
+            {.batch = 2u,
+             .seq_q = 1u,
+             .max_seq_kv = 32u,
+             .block_size = 16u,
+             .num_blocks = 4u,
+             .max_blocks_per_seq = 2u,
+             .kv_format = BM_SDPA_KV_NATIVE,
+             .kv_group_size = 0u,
+             .kv_has_zeros = 0},
+            {.batch = 2u,
+             .seq_q = 2u,
+             .max_seq_kv = 32u,
+             .block_size = 16u,
+             .num_blocks = 4u,
+             .max_blocks_per_seq = 2u,
+             .kv_format = BM_SDPA_KV_I8,
+             .kv_group_size = 64u,
+             .kv_has_zeros = 1},
+            pq4,
+        };
+        const int lasts[3] = {1, 1, 0};
+        BMTestLLMPagedKV *kvs[3];
+        void *akc[3][2], *avc[3][2], *aks[3][2], *avs[3][2], *akz[3][2],
+            *avz[3][2];
+        id<MTLBuffer> lgs[4];
+        uint16_t *golds[4];
+        llm_paged_tsan_arg args[4];
+        memset(args, 0, sizeof args);
+
+        for (int t = 0; t < 3; t++) {
+            kvs[t] = make_llm_paged_kv(dev, &d, &descs[t], 0);
+            fill_shuffled_pages(kvs[t].blockTables.contents, descs[t].batch,
+                                descs[t].max_blocks_per_seq,
+                                descs[t].num_blocks, 6200u + (uint32_t)t);
+            init_paged_kv_random(kvs[t], &d, &descs[t], 6300u + (uint32_t)t);
+            for (uint32_t b = 0u; b < descs[t].batch; b++) {
+                ((uint32_t *)kvs[t].seqLens.contents)[b] =
+                    descs[t].seq_q + 2u + b * 3u;
+            }
+            bm_llm_w4a16_paged_kv_cache h;
+            fill_llm_paged_handles(kvs[t], 2u, akc[t], avc[t], aks[t], avs[t],
+                                   akz[t], avz[t], &h);
+            uint32_t lm_rows = lasts[t] ? descs[t].batch
+                                        : (descs[t].batch * descs[t].seq_q);
+            lgs[t] = [dev newBufferWithLength:(size_t)lm_rows * d.vocab_size * 2u
+                                      options:MTLResourceStorageModeShared];
+            args[t].llm = llm;
+            args[t].w = &w;
+            args[t].pkv = h;
+            args[t].pdesc = descs[t];
+            args[t].logits_buf = (__bridge void *)lgs[t];
+            args[t].lm_rows = lm_rows;
+            args[t].V = d.vocab_size;
+            args[t].logits_last_only = lasts[t];
+            args[t].is_contig = 0;
+            args[t].iters = 12;
+            for (uint32_t i = 0u; i < 4u; i++) {
+                args[t].tokens[i] = (uint32_t)(t * 17 + (int)i * 7) % d.vocab_size;
+            }
+            CHECK(bm_llm_w4a16_paged_forward(
+                      llm, &w, &h, args[t].tokens, &descs[t], lasts[t],
+                      args[t].logits_buf, args[t].golden_args,
+                      NULL) == BM_OK);
+            golds[t] = malloc((size_t)lm_rows * d.vocab_size * 2u);
+            memcpy(golds[t], lgs[t].contents,
+                   (size_t)lm_rows * d.vocab_size * 2u);
+            args[t].golden_logits = golds[t];
+        }
+        // Thread 3: contiguous forward sharing the exact same llm handle
+        lgs[3] = [dev newBufferWithLength:(size_t)d.vocab_size * 2u
+                                  options:MTLResourceStorageModeShared];
+        args[3].llm = llm;
+        args[3].w = &w;
+        args[3].ckv = ckv;
+        args[3].tokens[0] = 42u;
+        args[3].logits_buf = (__bridge void *)lgs[3];
+        args[3].lm_rows = 1u;
+        args[3].V = d.vocab_size;
+        args[3].logits_last_only = 1;
+        args[3].is_contig = 1;
+        args[3].iters = 12;
+        CHECK(bm_llm_w4a16_forward(llm, &w, &ckv, args[3].tokens, 1u, 3u, 1,
+                                   args[3].logits_buf, &args[3].golden_args[0],
+                                   BM_LLM_GPU, NULL) == BM_OK);
+        golds[3] = malloc((size_t)d.vocab_size * 2u);
+        memcpy(golds[3], lgs[3].contents, (size_t)d.vocab_size * 2u);
+        args[3].golden_logits = golds[3];
+
+        pthread_t th[4];
+        for (int t = 0; t < 4; t++) {
+            CHECK(pthread_create(&th[t], NULL, llm_paged_tsan_worker,
+                                 &args[t]) == 0);
+        }
+        for (int t = 0; t < 4; t++) {
+            CHECK(pthread_join(th[t], NULL) == 0);
+            CHECK(args[t].ok == 1);
+            free(golds[t]);
+        }
+    }
+
+    bm_llm_w4a16_free(llm);
+}
+
 int main(int argc, char **argv)
 {
     @autoreleasepool {
@@ -2549,6 +4546,10 @@ int main(int argc, char **argv)
                 test_gpu_vs_hetero_parity(dev, q);
                 test_mpsgraph_parity(dev, q);
                 test_rejection_and_private_buffers(dev, q);
+                test_paged_llm_matrix(dev, q);
+                test_paged_llm_mpsgraph_parity(dev, q);
+                test_paged_llm_continuous_batching_gen(dev, q);
+                test_paged_llm_validation_and_tsan(dev, q);
             }
         } else {
             test_desc_validation();
