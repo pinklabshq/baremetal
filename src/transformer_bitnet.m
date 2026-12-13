@@ -66,6 +66,37 @@ typedef struct bn_attn_tr_q_params {
     uint32_t has_sub_norm;
 } bn_attn_tr_q_params;
 
+typedef struct bn_qkv_rope_paged_params {
+    uint32_t batch;
+    uint32_t seq_q;
+    uint32_t max_seq_kv;
+    uint32_t rope_len;
+    uint32_t block_size;
+    uint32_t num_blocks;
+    uint32_t max_blocks_per_seq;
+    uint32_t hq;
+    uint32_t hkv;
+    uint32_t d;
+    uint32_t n_qkv;
+    uint32_t interleaved;
+    uint32_t group_size;
+    uint32_t ng;
+    uint32_t has_zeros;
+    uint32_t has_pos_offsets;
+} bn_qkv_rope_paged_params;
+
+typedef struct bn_attn_tr_q_batched_params {
+    uint32_t batch;
+    uint32_t seq_q;
+    uint32_t hq;
+    uint32_t d;
+    uint32_t dim;
+    uint32_t nvec;
+    float eps;
+    float qmax;
+    uint32_t has_sub_norm;
+} bn_attn_tr_q_batched_params;
+
 struct bm_transformer_bitnet {
     bm_transformer_bitnet_desc desc;
     uint32_t n_qkv;
@@ -86,8 +117,13 @@ struct bm_transformer_bitnet {
     id<MTLComputePipelineState> p_rmsnorm_q_1vec;
     id<MTLComputePipelineState> p_rmsnorm_q_stream;
     id<MTLComputePipelineState> p_qkv_rope;
+    id<MTLComputePipelineState> p_qkv_rope_paged_native;
+    id<MTLComputePipelineState> p_qkv_rope_paged_i8;
+    id<MTLComputePipelineState> p_qkv_rope_paged_q4;
     id<MTLComputePipelineState> p_attn_tr_q_1vec;
     id<MTLComputePipelineState> p_attn_tr_q_stream;
+    id<MTLComputePipelineState> p_attn_tr_q_batched_1vec;
+    id<MTLComputePipelineState> p_attn_tr_q_batched_stream;
     id<MTLComputePipelineState> p_res_rmsnorm_q_1vec;
     id<MTLComputePipelineState> p_res_rmsnorm_q_stream;
     id<MTLComputePipelineState> p_swiglu_q_1vec;
@@ -866,6 +902,689 @@ static const char bitnet_transformer_msl[] =
     "    a += df4[ulong(gid) * 2ul];\n"
     "    b += df4[ulong(gid) * 2ul + 1ul];\n"
     "    ((device vec<half, 8> *)out)[gid] = pack_h8(a, b);\n"
+    "}\n"
+    "\n"
+    "// ----------------------------------------------------------------------\n"
+    "// 7. Fused Float32 QKV RoPE + Paged/Quantized KV-Cache Append\n"
+    "// ----------------------------------------------------------------------\n"
+    "struct bn_qkv_rope_paged_params {\n"
+    "    uint batch;\n"
+    "    uint seq_q;\n"
+    "    uint max_seq_kv;\n"
+    "    uint rope_len;\n"
+    "    uint block_size;\n"
+    "    uint num_blocks;\n"
+    "    uint max_blocks_per_seq;\n"
+    "    uint hq;\n"
+    "    uint hkv;\n"
+    "    uint d;\n"
+    "    uint n_qkv;\n"
+    "    uint interleaved;\n"
+    "    uint group_size;\n"
+    "    uint ng;\n"
+    "    uint has_zeros;\n"
+    "    uint has_pos_offsets;\n"
+    "};\n"
+    "\n"
+    "struct bn_attn_tr_q_batched_params {\n"
+    "    uint batch;\n"
+    "    uint seq_q;\n"
+    "    uint hq;\n"
+    "    uint d;\n"
+    "    uint dim;\n"
+    "    uint nvec;\n"
+    "    float eps;\n"
+    "    float qmax;\n"
+    "    uint has_sub_norm;\n"
+    "};\n"
+    "\n"
+    "static inline uint bn_resolve_rope_pos(\n"
+    "    uint b, uint qi, int kv_pos_i,\n"
+    "    device const uint *pos_offsets,\n"
+    "    constant bn_qkv_rope_paged_params &p)\n"
+    "{\n"
+    "    ulong rp = 0ul;\n"
+    "    if (p.has_pos_offsets != 0u) {\n"
+    "        rp = ulong(pos_offsets[b]) + ulong(qi);\n"
+    "    } else if (kv_pos_i >= 0) {\n"
+    "        rp = ulong(uint(kv_pos_i));\n"
+    "    }\n"
+    "    if (p.rope_len == 0u) {\n"
+    "        return 0u;\n"
+    "    }\n"
+    "    if (rp >= ulong(p.rope_len)) {\n"
+    "        rp = ulong(p.rope_len - 1u);\n"
+    "    }\n"
+    "    return uint(rp);\n"
+    "}\n"
+    "\n"
+    "static inline float bn_load_kv_elem_f32(\n"
+    "    device const float *qkv,\n"
+    "    device const float *cos_tbl,\n"
+    "    device const float *sin_tbl,\n"
+    "    ulong src_base, ulong toff, uint d_idx, uint half_d,\n"
+    "    bool is_k, uint interleaved)\n"
+    "{\n"
+    "    if (!is_k) {\n"
+    "        return float(half(qkv[src_base + d_idx]));\n"
+    "    }\n"
+    "    if (interleaved == 0u) {\n"
+    "        bool upper = (d_idx >= half_d);\n"
+    "        uint j = upper ? (d_idx - half_d) : d_idx;\n"
+    "        float x0 = qkv[src_base + j];\n"
+    "        float x1 = qkv[src_base + half_d + j];\n"
+    "        float cv = cos_tbl[toff + j];\n"
+    "        float sv = sin_tbl[toff + j];\n"
+    "        half h = upper ? half(x1 * cv + x0 * sv) : half(x0 * cv - x1 * sv);\n"
+    "        return float(h);\n"
+    "    }\n"
+    "    uint j = d_idx >> 1;\n"
+    "    bool odd = (d_idx & 1u) != 0u;\n"
+    "    float x0 = qkv[src_base + (j << 1)];\n"
+    "    float x1 = qkv[src_base + (j << 1) + 1u];\n"
+    "    float cv = cos_tbl[toff + j];\n"
+    "    float sv = sin_tbl[toff + j];\n"
+    "    half h = odd ? half(x1 * cv + x0 * sv) : half(x0 * cv - x1 * sv);\n"
+    "    return float(h);\n"
+    "}\n"
+    "\n"
+    "static inline void bn_write_q_rope_sg(\n"
+    "    device const float *qkv,\n"
+    "    device half *q_out,\n"
+    "    device const float *cos_tbl,\n"
+    "    device const float *sin_tbl,\n"
+    "    uint m, uint b, uint qi, uint hh, uint rope_pos,\n"
+    "    constant bn_qkv_rope_paged_params &p, uint lid)\n"
+    "{\n"
+    "    uint half_d = p.d >> 1;\n"
+    "    ulong src_base = ulong(m) * p.n_qkv + ulong(hh) * p.d;\n"
+    "    ulong dst_base = ((ulong(b) * p.hq + hh) * p.seq_q + qi) * p.d;\n"
+    "    ulong toff = ulong(rope_pos) * half_d;\n"
+    "    for (uint j = lid; j < half_d; j += 32u) {\n"
+    "        float cv = cos_tbl[toff + j];\n"
+    "        float sv = sin_tbl[toff + j];\n"
+    "        if (p.interleaved == 0u) {\n"
+    "            float x0 = qkv[src_base + j];\n"
+    "            float x1 = qkv[src_base + half_d + j];\n"
+    "            q_out[dst_base + j] = half(x0 * cv - x1 * sv);\n"
+    "            q_out[dst_base + half_d + j] = half(x1 * cv + x0 * sv);\n"
+    "        } else {\n"
+    "            float x0 = qkv[src_base + (j << 1)];\n"
+    "            float x1 = qkv[src_base + (j << 1) + 1u];\n"
+    "            q_out[dst_base + (j << 1)] = half(x0 * cv - x1 * sv);\n"
+    "            q_out[dst_base + (j << 1) + 1u] = half(x1 * cv + x0 * sv);\n"
+    "        }\n"
+    "    }\n"
+    "}\n"
+    "\n"
+    "kernel void bn_qkv_rope_paged_native(\n"
+    "    device const float *qkv [[buffer(0)]],\n"
+    "    device half *q_out [[buffer(1)]],\n"
+    "    device half *k_cache [[buffer(2)]],\n"
+    "    device half *v_cache [[buffer(3)]],\n"
+    "    device const float *cos_tbl [[buffer(4)]],\n"
+    "    device const float *sin_tbl [[buffer(5)]],\n"
+    "    device const uint *block_tables [[buffer(6)]],\n"
+    "    device const uint *seq_lens [[buffer(7)]],\n"
+    "    device const uint *pos_offsets [[buffer(8)]],\n"
+    "    constant bn_qkv_rope_paged_params &p [[buffer(9)]],\n"
+    "    uint gid [[thread_position_in_grid]])\n"
+    "{\n"
+    "    uint d8 = p.d >> 3;\n"
+    "    uint total_heads = p.hq + 2u * p.hkv;\n"
+    "    uint M = p.batch * p.seq_q;\n"
+    "    ulong total = ulong(total_heads) * ulong(M) * ulong(d8);\n"
+    "    if (ulong(gid) >= total) {\n"
+    "        return;\n"
+    "    }\n"
+    "    uint v8 = gid % d8;\n"
+    "    uint tmp = gid / d8;\n"
+    "    uint m = tmp % M;\n"
+    "    uint hh = tmp / M;\n"
+    "    uint b = m / p.seq_q;\n"
+    "    uint qi = m - b * p.seq_q;\n"
+    "    uint sl = min(seq_lens[b], p.max_seq_kv);\n"
+    "    int kv_pos_i = int(sl) - int(p.seq_q) + int(qi);\n"
+    "    uint half_d = p.d >> 1;\n"
+    "\n"
+    "    if (hh < p.hq) {\n"
+    "        uint rpos = bn_resolve_rope_pos(b, qi, kv_pos_i, pos_offsets, p);\n"
+    "        ulong src_base = ulong(m) * p.n_qkv + ulong(hh) * p.d;\n"
+    "        ulong dst_base = ((ulong(b) * p.hq + hh) * p.seq_q + qi) * p.d;\n"
+    "        uint j = v8 << 2;\n"
+    "        ulong toff = ulong(rpos) * half_d + j;\n"
+    "        float4 cv = *(device const float4 *)(cos_tbl + toff);\n"
+    "        float4 sv = *(device const float4 *)(sin_tbl + toff);\n"
+    "        if (p.interleaved == 0u) {\n"
+    "            float4 x0 = *(device const float4 *)(qkv + src_base + j);\n"
+    "            float4 x1 = *(device const float4 *)(qkv + src_base + half_d + j);\n"
+    "            *(device half4 *)(q_out + dst_base + j) = half4(x0 * cv - x1 * sv);\n"
+    "            *(device half4 *)(q_out + dst_base + half_d + j) = half4(x1 * cv + x0 * sv);\n"
+    "        } else {\n"
+    "            float4 v0 = *(device const float4 *)(qkv + src_base + (j << 1));\n"
+    "            float4 v1 = *(device const float4 *)(qkv + src_base + (j << 1) + 4u);\n"
+    "            float4 x0 = float4(v0.x, v0.z, v1.x, v1.z);\n"
+    "            float4 x1 = float4(v0.y, v0.w, v1.y, v1.w);\n"
+    "            float4 y0 = x0 * cv - x1 * sv;\n"
+    "            float4 y1 = x1 * cv + x0 * sv;\n"
+    "            *(device vec<half, 8> *)(q_out + dst_base + (j << 1)) =\n"
+    "                vec<half, 8>(half(y0.x), half(y1.x), half(y0.y), half(y1.y),\n"
+    "                             half(y0.z), half(y1.z), half(y0.w), half(y1.w));\n"
+    "        }\n"
+    "        return;\n"
+    "    }\n"
+    "    if (kv_pos_i < 0) {\n"
+    "        return;\n"
+    "    }\n"
+    "    uint kv_pos = uint(kv_pos_i);\n"
+    "    uint lb = kv_pos / p.block_size;\n"
+    "    uint slot = kv_pos - lb * p.block_size;\n"
+    "    uint pb = block_tables[ulong(b) * p.max_blocks_per_seq + lb];\n"
+    "    if (pb >= p.num_blocks) {\n"
+    "        return;\n"
+    "    }\n"
+    "    if (hh < p.hq + p.hkv) {\n"
+    "        uint kh = hh - p.hq;\n"
+    "        uint rpos = bn_resolve_rope_pos(b, qi, kv_pos_i, pos_offsets, p);\n"
+    "        ulong src_base = ulong(m) * p.n_qkv + ulong(p.hq + kh) * p.d;\n"
+    "        ulong dst_cache = ((ulong(pb) * p.hkv + kh) * p.block_size + slot) * p.d;\n"
+    "        uint j = v8 << 2;\n"
+    "        ulong toff = ulong(rpos) * half_d + j;\n"
+    "        float4 cv = *(device const float4 *)(cos_tbl + toff);\n"
+    "        float4 sv = *(device const float4 *)(sin_tbl + toff);\n"
+    "        if (p.interleaved == 0u) {\n"
+    "            float4 x0 = *(device const float4 *)(qkv + src_base + j);\n"
+    "            float4 x1 = *(device const float4 *)(qkv + src_base + half_d + j);\n"
+    "            *(device half4 *)(k_cache + dst_cache + j) = half4(x0 * cv - x1 * sv);\n"
+    "            *(device half4 *)(k_cache + dst_cache + half_d + j) = half4(x1 * cv + x0 * sv);\n"
+    "        } else {\n"
+    "            float4 v0 = *(device const float4 *)(qkv + src_base + (j << 1));\n"
+    "            float4 v1 = *(device const float4 *)(qkv + src_base + (j << 1) + 4u);\n"
+    "            float4 x0 = float4(v0.x, v0.z, v1.x, v1.z);\n"
+    "            float4 x1 = float4(v0.y, v0.w, v1.y, v1.w);\n"
+    "            float4 y0 = x0 * cv - x1 * sv;\n"
+    "            float4 y1 = x1 * cv + x0 * sv;\n"
+    "            *(device vec<half, 8> *)(k_cache + dst_cache + (j << 1)) =\n"
+    "                vec<half, 8>(half(y0.x), half(y1.x), half(y0.y), half(y1.y),\n"
+    "                             half(y0.z), half(y1.z), half(y0.w), half(y1.w));\n"
+    "        }\n"
+    "    } else {\n"
+    "        uint vh = hh - (p.hq + p.hkv);\n"
+    "        uint off = v8 << 3;\n"
+    "        ulong src_off = ulong(m) * p.n_qkv + ulong(p.hq + p.hkv + vh) * p.d + off;\n"
+    "        ulong dst_cache = ((ulong(pb) * p.hkv + vh) * p.block_size + slot) * p.d + off;\n"
+    "        float4 v0 = *(device const float4 *)(qkv + src_off);\n"
+    "        float4 v1 = *(device const float4 *)(qkv + src_off + 4u);\n"
+    "        *(device vec<half, 8> *)(v_cache + dst_cache) = pack_h8(v0, v1);\n"
+    "    }\n"
+    "}\n"
+    "\n"
+    "kernel void bn_qkv_rope_paged_i8(\n"
+    "    device const float *qkv [[buffer(0)]],\n"
+    "    device half *q_out [[buffer(1)]],\n"
+    "    device uchar *k_cache [[buffer(2)]],\n"
+    "    device uchar *v_cache [[buffer(3)]],\n"
+    "    device half *k_scales [[buffer(4)]],\n"
+    "    device half *v_scales [[buffer(5)]],\n"
+    "    device uchar *k_zeros [[buffer(6)]],\n"
+    "    device uchar *v_zeros [[buffer(7)]],\n"
+    "    device const float *cos_tbl [[buffer(8)]],\n"
+    "    device const float *sin_tbl [[buffer(9)]],\n"
+    "    device const uint *block_tables [[buffer(10)]],\n"
+    "    device const uint *seq_lens [[buffer(11)]],\n"
+    "    device const uint *pos_offsets [[buffer(12)]],\n"
+    "    constant bn_qkv_rope_paged_params &p [[buffer(13)]],\n"
+    "    uint tgid [[threadgroup_position_in_grid]],\n"
+    "    uint sg [[simdgroup_index_in_threadgroup]],\n"
+    "    uint lid [[thread_index_in_simdgroup]])\n"
+    "{\n"
+    "    uint total_heads = p.hq + 2u * p.hkv;\n"
+    "    uint M = p.batch * p.seq_q;\n"
+    "    ulong sg_global = ulong(tgid) * 4ul + ulong(sg);\n"
+    "    ulong total_sgs = ulong(M) * ulong(total_heads);\n"
+    "    if (sg_global >= total_sgs) {\n"
+    "        return;\n"
+    "    }\n"
+    "    uint m = uint(sg_global / ulong(total_heads));\n"
+    "    uint hh = uint(sg_global - ulong(m) * ulong(total_heads));\n"
+    "    uint b = m / p.seq_q;\n"
+    "    uint qi = m - b * p.seq_q;\n"
+    "    uint sl = min(seq_lens[b], p.max_seq_kv);\n"
+    "    int kv_pos_i = int(sl) - int(p.seq_q) + int(qi);\n"
+    "    uint rpos = bn_resolve_rope_pos(b, qi, kv_pos_i, pos_offsets, p);\n"
+    "\n"
+    "    if (hh < p.hq) {\n"
+    "        bn_write_q_rope_sg(qkv, q_out, cos_tbl, sin_tbl, m, b, qi, hh, rpos, p, lid);\n"
+    "        return;\n"
+    "    }\n"
+    "    if (kv_pos_i < 0) {\n"
+    "        return;\n"
+    "    }\n"
+    "    uint kv_pos = uint(kv_pos_i);\n"
+    "    uint lb = kv_pos / p.block_size;\n"
+    "    uint slot = kv_pos - lb * p.block_size;\n"
+    "    uint pb = block_tables[ulong(b) * p.max_blocks_per_seq + lb];\n"
+    "    if (pb >= p.num_blocks) {\n"
+    "        return;\n"
+    "    }\n"
+    "    bool is_k = (hh < p.hq + p.hkv);\n"
+    "    uint kvh = is_k ? (hh - p.hq) : (hh - p.hq - p.hkv);\n"
+    "    ulong src_base = ulong(m) * p.n_qkv + ulong(hh) * p.d;\n"
+    "    ulong tok_idx = (ulong(pb) * p.hkv + kvh) * p.block_size + slot;\n"
+    "    device uchar *qrow = (is_k ? k_cache : v_cache) + tok_idx * p.d;\n"
+    "    device half *sc_buf = is_k ? k_scales : v_scales;\n"
+    "    device uchar *zp_buf = is_k ? k_zeros : v_zeros;\n"
+    "    uint half_d = p.d >> 1;\n"
+    "    ulong toff = ulong(rpos) * half_d;\n"
+    "    uint chunks = p.group_size >> 5;\n"
+    "\n"
+    "    for (uint g = 0u; g < p.ng; g++) {\n"
+    "        uint c0 = g * p.group_size;\n"
+    "        ulong gi = tok_idx * p.ng + g;\n"
+    "        float v0 = bn_load_kv_elem_f32(qkv, cos_tbl, sin_tbl, src_base, toff,\n"
+    "                                       c0 + lid, half_d, is_k, p.interleaved);\n"
+    "        float v1 = 0.0f, v2 = 0.0f, v3 = 0.0f;\n"
+    "        if (chunks >= 2u) {\n"
+    "            v1 = bn_load_kv_elem_f32(qkv, cos_tbl, sin_tbl, src_base, toff,\n"
+    "                                     c0 + 32u + lid, half_d, is_k, p.interleaved);\n"
+    "        }\n"
+    "        if (chunks == 4u) {\n"
+    "            v2 = bn_load_kv_elem_f32(qkv, cos_tbl, sin_tbl, src_base, toff,\n"
+    "                                     c0 + 64u + lid, half_d, is_k, p.interleaved);\n"
+    "            v3 = bn_load_kv_elem_f32(qkv, cos_tbl, sin_tbl, src_base, toff,\n"
+    "                                     c0 + 96u + lid, half_d, is_k, p.interleaved);\n"
+    "        }\n"
+    "        if (p.has_zeros == 0u) {\n"
+    "            float labs = fabs(v0);\n"
+    "            if (chunks >= 2u) labs = fmax(labs, fabs(v1));\n"
+    "            if (chunks == 4u) labs = fmax(labs, fmax(fabs(v2), fabs(v3)));\n"
+    "            float max_abs = simd_max(labs);\n"
+    "            float sc_raw = (max_abs > 0.0f) ? (max_abs / 127.0f) : 0.0f;\n"
+    "            half sc_h = half(sc_raw);\n"
+    "            float sc = float(sc_h);\n"
+    "            if (max_abs > 0.0f && sc == 0.0f) {\n"
+    "                sc_h = as_type<half>(ushort(0x0001u));\n"
+    "                sc = float(sc_h);\n"
+    "            }\n"
+    "            if (lid == 0u) {\n"
+    "                sc_buf[gi] = sc_h;\n"
+    "            }\n"
+    "            float inv = (sc > 0.0f) ? (1.0f / sc) : 0.0f;\n"
+    "            float s0 = v0 * inv;\n"
+    "            qrow[c0 + lid] = as_type<uchar>(char(isnan(s0) ? 0 : int(clamp(rint(s0), -127.0f, 127.0f))));\n"
+    "            if (chunks >= 2u) {\n"
+    "                float s1 = v1 * inv;\n"
+    "                qrow[c0 + 32u + lid] = as_type<uchar>(char(isnan(s1) ? 0 : int(clamp(rint(s1), -127.0f, 127.0f))));\n"
+    "            }\n"
+    "            if (chunks == 4u) {\n"
+    "                float s2 = v2 * inv;\n"
+    "                float s3 = v3 * inv;\n"
+    "                qrow[c0 + 64u + lid] = as_type<uchar>(char(isnan(s2) ? 0 : int(clamp(rint(s2), -127.0f, 127.0f))));\n"
+    "                qrow[c0 + 96u + lid] = as_type<uchar>(char(isnan(s3) ? 0 : int(clamp(rint(s3), -127.0f, 127.0f))));\n"
+    "            }\n"
+    "        } else {\n"
+    "            float lmin = v0, lmax = v0;\n"
+    "            if (chunks >= 2u) { lmin = fmin(lmin, v1); lmax = fmax(lmax, v1); }\n"
+    "            if (chunks == 4u) { lmin = fmin(lmin, fmin(v2, v3)); lmax = fmax(lmax, fmax(v2, v3)); }\n"
+    "            float vmin = simd_min(lmin);\n"
+    "            float vmax = simd_max(lmax);\n"
+    "            float span = vmax - vmin;\n"
+    "            if (span == 0.0f) {\n"
+    "                if (vmin == 0.0f) {\n"
+    "                    if (lid == 0u) { sc_buf[gi] = half(0.0h); zp_buf[gi] = 0u; }\n"
+    "                    qrow[c0 + lid] = 0u;\n"
+    "                    if (chunks >= 2u) qrow[c0 + 32u + lid] = 0u;\n"
+    "                    if (chunks == 4u) { qrow[c0 + 64u + lid] = 0u; qrow[c0 + 96u + lid] = 0u; }\n"
+    "                } else {\n"
+    "                    half sc_h = half(fabs(vmin) / 255.0f);\n"
+    "                    float sc = float(sc_h);\n"
+    "                    if (sc == 0.0f) {\n"
+    "                        sc_h = as_type<half>(ushort(0x0001u));\n"
+    "                        sc = float(sc_h);\n"
+    "                    }\n"
+    "                    uint zp = (vmin > 0.0f) ? 0u : 255u;\n"
+    "                    float dv = vmin / sc;\n"
+    "                    int qv = (isnan(dv) ? 0 : int(clamp(rint(dv), -512.0f, 512.0f))) + int(zp);\n"
+    "                    uchar qb = uchar(clamp(qv, 0, 255));\n"
+    "                    if (lid == 0u) { sc_buf[gi] = sc_h; zp_buf[gi] = uchar(zp); }\n"
+    "                    qrow[c0 + lid] = qb;\n"
+    "                    if (chunks >= 2u) qrow[c0 + 32u + lid] = qb;\n"
+    "                    if (chunks == 4u) { qrow[c0 + 64u + lid] = qb; qrow[c0 + 96u + lid] = qb; }\n"
+    "                }\n"
+    "            } else {\n"
+    "                half sc_h = half(span / 255.0f);\n"
+    "                float sc = float(sc_h);\n"
+    "                if (sc == 0.0f) {\n"
+    "                    sc_h = as_type<half>(ushort(0x0001u));\n"
+    "                    sc = float(sc_h);\n"
+    "                }\n"
+    "                float inv = 1.0f / sc;\n"
+    "                float zv = -vmin * inv;\n"
+    "                int z = isnan(zv) ? 0 : int(clamp(rint(zv), 0.0f, 255.0f));\n"
+    "                if (lid == 0u) { sc_buf[gi] = sc_h; zp_buf[gi] = uchar(z); }\n"
+    "                float s0 = v0 * inv;\n"
+    "                qrow[c0 + lid] = uchar(clamp((isnan(s0) ? 0 : int(clamp(rint(s0), -512.0f, 512.0f))) + z, 0, 255));\n"
+    "                if (chunks >= 2u) {\n"
+    "                    float s1 = v1 * inv;\n"
+    "                    qrow[c0 + 32u + lid] = uchar(clamp((isnan(s1) ? 0 : int(clamp(rint(s1), -512.0f, 512.0f))) + z, 0, 255));\n"
+    "                }\n"
+    "                if (chunks == 4u) {\n"
+    "                    float s2 = v2 * inv;\n"
+    "                    float s3 = v3 * inv;\n"
+    "                    qrow[c0 + 64u + lid] = uchar(clamp((isnan(s2) ? 0 : int(clamp(rint(s2), -512.0f, 512.0f))) + z, 0, 255));\n"
+    "                    qrow[c0 + 96u + lid] = uchar(clamp((isnan(s3) ? 0 : int(clamp(rint(s3), -512.0f, 512.0f))) + z, 0, 255));\n"
+    "                }\n"
+    "            }\n"
+    "        }\n"
+    "    }\n"
+    "}\n"
+    "\n"
+    "static inline void bn_pack_q4_chunk(device uchar *qrow, uint base_d,\n"
+    "                                    uint lid, float v, float inv, int z)\n"
+    "{\n"
+    "    float sv = v * inv;\n"
+    "    int qv = (inv > 0.0f)\n"
+    "                 ? ((isnan(sv) ? 0 : int(clamp(rint(sv), -64.0f, 64.0f))) + z)\n"
+    "                 : z;\n"
+    "    uint qu = uint(clamp(qv, 0, 15));\n"
+    "    uint q_hi = simd_shuffle_xor(qu, 1);\n"
+    "    if ((lid & 1u) == 0u) {\n"
+    "        qrow[(base_d + lid) >> 1] = uchar(qu | (q_hi << 4));\n"
+    "    }\n"
+    "}\n"
+    "\n"
+    "kernel void bn_qkv_rope_paged_q4(\n"
+    "    device const float *qkv [[buffer(0)]],\n"
+    "    device half *q_out [[buffer(1)]],\n"
+    "    device uchar *k_cache [[buffer(2)]],\n"
+    "    device uchar *v_cache [[buffer(3)]],\n"
+    "    device half *k_scales [[buffer(4)]],\n"
+    "    device half *v_scales [[buffer(5)]],\n"
+    "    device atomic_uint *k_zeros [[buffer(6)]],\n"
+    "    device atomic_uint *v_zeros [[buffer(7)]],\n"
+    "    device const float *cos_tbl [[buffer(8)]],\n"
+    "    device const float *sin_tbl [[buffer(9)]],\n"
+    "    device const uint *block_tables [[buffer(10)]],\n"
+    "    device const uint *seq_lens [[buffer(11)]],\n"
+    "    device const uint *pos_offsets [[buffer(12)]],\n"
+    "    constant bn_qkv_rope_paged_params &p [[buffer(13)]],\n"
+    "    uint tgid [[threadgroup_position_in_grid]],\n"
+    "    uint sg [[simdgroup_index_in_threadgroup]],\n"
+    "    uint lid [[thread_index_in_simdgroup]])\n"
+    "{\n"
+    "    uint total_heads = p.hq + 2u * p.hkv;\n"
+    "    uint M = p.batch * p.seq_q;\n"
+    "    ulong sg_global = ulong(tgid) * 4ul + ulong(sg);\n"
+    "    ulong total_sgs = ulong(M) * ulong(total_heads);\n"
+    "    if (sg_global >= total_sgs) {\n"
+    "        return;\n"
+    "    }\n"
+    "    uint m = uint(sg_global / ulong(total_heads));\n"
+    "    uint hh = uint(sg_global - ulong(m) * ulong(total_heads));\n"
+    "    uint b = m / p.seq_q;\n"
+    "    uint qi = m - b * p.seq_q;\n"
+    "    uint sl = min(seq_lens[b], p.max_seq_kv);\n"
+    "    int kv_pos_i = int(sl) - int(p.seq_q) + int(qi);\n"
+    "    uint rpos = bn_resolve_rope_pos(b, qi, kv_pos_i, pos_offsets, p);\n"
+    "\n"
+    "    if (hh < p.hq) {\n"
+    "        bn_write_q_rope_sg(qkv, q_out, cos_tbl, sin_tbl, m, b, qi, hh, rpos, p, lid);\n"
+    "        return;\n"
+    "    }\n"
+    "    if (kv_pos_i < 0) {\n"
+    "        return;\n"
+    "    }\n"
+    "    uint kv_pos = uint(kv_pos_i);\n"
+    "    uint lb = kv_pos / p.block_size;\n"
+    "    uint slot = kv_pos - lb * p.block_size;\n"
+    "    uint pb = block_tables[ulong(b) * p.max_blocks_per_seq + lb];\n"
+    "    if (pb >= p.num_blocks) {\n"
+    "        return;\n"
+    "    }\n"
+    "    bool is_k = (hh < p.hq + p.hkv);\n"
+    "    uint kvh = is_k ? (hh - p.hq) : (hh - p.hq - p.hkv);\n"
+    "    ulong src_base = ulong(m) * p.n_qkv + ulong(hh) * p.d;\n"
+    "    ulong tok_idx = (ulong(pb) * p.hkv + kvh) * p.block_size + slot;\n"
+    "    device uchar *qrow = (is_k ? k_cache : v_cache) + tok_idx * (p.d >> 1);\n"
+    "    device half *sc_buf = is_k ? k_scales : v_scales;\n"
+    "    device atomic_uint *zp_buf = is_k ? k_zeros : v_zeros;\n"
+    "    uint half_d = p.d >> 1;\n"
+    "    ulong toff = ulong(rpos) * half_d;\n"
+    "    uint chunks = p.group_size >> 5;\n"
+    "    ulong gi_base = tok_idx * p.ng;\n"
+    "    uint z_pack = 0u;\n"
+    "\n"
+    "    for (uint g = 0u; g < p.ng; g++) {\n"
+    "        uint c0 = g * p.group_size;\n"
+    "        ulong gi = gi_base + g;\n"
+    "        float v0 = bn_load_kv_elem_f32(qkv, cos_tbl, sin_tbl, src_base, toff,\n"
+    "                                       c0 + lid, half_d, is_k, p.interleaved);\n"
+    "        float v1 = 0.0f, v2 = 0.0f, v3 = 0.0f;\n"
+    "        if (chunks >= 2u) {\n"
+    "            v1 = bn_load_kv_elem_f32(qkv, cos_tbl, sin_tbl, src_base, toff,\n"
+    "                                     c0 + 32u + lid, half_d, is_k, p.interleaved);\n"
+    "        }\n"
+    "        if (chunks == 4u) {\n"
+    "            v2 = bn_load_kv_elem_f32(qkv, cos_tbl, sin_tbl, src_base, toff,\n"
+    "                                     c0 + 64u + lid, half_d, is_k, p.interleaved);\n"
+    "            v3 = bn_load_kv_elem_f32(qkv, cos_tbl, sin_tbl, src_base, toff,\n"
+    "                                     c0 + 96u + lid, half_d, is_k, p.interleaved);\n"
+    "        }\n"
+    "        float lmin = v0, lmax = v0;\n"
+    "        if (chunks >= 2u) { lmin = fmin(lmin, v1); lmax = fmax(lmax, v1); }\n"
+    "        if (chunks == 4u) { lmin = fmin(lmin, fmin(v2, v3)); lmax = fmax(lmax, fmax(v2, v3)); }\n"
+    "        float vmin = simd_min(lmin);\n"
+    "        float vmax = simd_max(lmax);\n"
+    "\n"
+    "        half sc_h = half(0.0h);\n"
+    "        int z = 0;\n"
+    "        float inv = 0.0f;\n"
+    "        if (p.has_zeros == 0u) {\n"
+    "            float hi = (vmax > 0.0f) ? vmax : 0.0f;\n"
+    "            sc_h = half(hi / 15.0f);\n"
+    "            float sc = float(sc_h);\n"
+    "            if (hi > 0.0f && sc == 0.0f) {\n"
+    "                sc_h = as_type<half>(ushort(0x0001u));\n"
+    "                sc = float(sc_h);\n"
+    "            }\n"
+    "            inv = (sc > 0.0f) ? (1.0f / sc) : 0.0f;\n"
+    "        } else {\n"
+    "            float span = vmax - vmin;\n"
+    "            if (span == 0.0f) {\n"
+    "                if (vmin == 0.0f) {\n"
+    "                    sc_h = half(0.0h);\n"
+    "                    z = 0;\n"
+    "                    inv = 0.0f;\n"
+    "                } else {\n"
+    "                    sc_h = half(fabs(vmin) / 15.0f);\n"
+    "                    float sc = float(sc_h);\n"
+    "                    if (sc == 0.0f) {\n"
+    "                        sc_h = as_type<half>(ushort(0x0001u));\n"
+    "                        sc = float(sc_h);\n"
+    "                    }\n"
+    "                    z = (vmin > 0.0f) ? 0 : 15;\n"
+    "                    inv = 1.0f / sc;\n"
+    "                }\n"
+    "            } else {\n"
+    "                sc_h = half(span / 15.0f);\n"
+    "                float sc = float(sc_h);\n"
+    "                if (sc == 0.0f) {\n"
+    "                    sc_h = as_type<half>(ushort(0x0001u));\n"
+    "                    sc = float(sc_h);\n"
+    "                }\n"
+    "                inv = 1.0f / sc;\n"
+    "                float zv = -vmin * inv;\n"
+    "                z = isnan(zv) ? 0 : int(clamp(rint(zv), 0.0f, 15.0f));\n"
+    "            }\n"
+    "            z_pack |= (uint(z) & 0xFu) << (g << 2);\n"
+    "        }\n"
+    "        if (lid == 0u) {\n"
+    "            sc_buf[gi] = sc_h;\n"
+    "        }\n"
+    "        bn_pack_q4_chunk(qrow, c0, lid, v0, inv, z);\n"
+    "        if (chunks >= 2u) {\n"
+    "            bn_pack_q4_chunk(qrow, c0 + 32u, lid, v1, inv, z);\n"
+    "        }\n"
+    "        if (chunks == 4u) {\n"
+    "            bn_pack_q4_chunk(qrow, c0 + 64u, lid, v2, inv, z);\n"
+    "            bn_pack_q4_chunk(qrow, c0 + 96u, lid, v3, inv, z);\n"
+    "        }\n"
+    "    }\n"
+    "    if (p.has_zeros != 0u && lid == 0u) {\n"
+    "        ulong widx = gi_base >> 3;\n"
+    "        uint shift = uint(gi_base & 7ul) << 2;\n"
+    "        uint wmask = (1u << (p.ng << 2)) - 1u;\n"
+    "        uint clear_mask = ~(wmask << shift);\n"
+    "        uint nv = (z_pack & wmask) << shift;\n"
+    "        uint old = atomic_load_explicit(zp_buf + widx, memory_order_relaxed);\n"
+    "        while (!atomic_compare_exchange_weak_explicit(\n"
+    "                   zp_buf + widx, &old, (old & clear_mask) | nv,\n"
+    "                   memory_order_relaxed, memory_order_relaxed)) {\n"
+    "        }\n"
+    "    }\n"
+    "}\n"
+    "\n"
+    "// ----------------------------------------------------------------------\n"
+    "// 8. Batched Attention Transpose + Optional SubLN + Absmax Quantization\n"
+    "//    Skips transpose at zero cost whenever seq_q == 1 for any batch >= 1\n"
+    "// ----------------------------------------------------------------------\n"
+    "kernel void bn_attn_transpose_quant_batched_1vec(\n"
+    "    device const half *attn [[buffer(0)]],\n"
+    "    device const half *sub_w [[buffer(1)]],\n"
+    "    device char *q_out [[buffer(2)]],\n"
+    "    device float *scales [[buffer(3)]],\n"
+    "    constant bn_attn_tr_q_batched_params &p [[buffer(4)]],\n"
+    "    uint tgid [[threadgroup_position_in_grid]],\n"
+    "    ushort tid [[thread_index_in_threadgroup]],\n"
+    "    ushort tg_sz [[threads_per_threadgroup]],\n"
+    "    ushort sg [[simdgroup_index_in_threadgroup]],\n"
+    "    ushort lid [[thread_index_in_simdgroup]])\n"
+    "{\n"
+    "    uint M = p.batch * p.seq_q;\n"
+    "    if (tgid >= M) return;\n"
+    "    threadgroup float sbuf[33];\n"
+    "    ushort n_sg = (tg_sz + 31u) >> 5;\n"
+    "    device const vec<half, 8> *wr = (device const vec<half, 8> *)sub_w;\n"
+    "    device vec<char, 8> *qr = (device vec<char, 8> *)(q_out + ulong(tgid) * p.dim);\n"
+    "    float4 a = float4(0.0f), b = float4(0.0f);\n"
+    "    bool active = tid < p.nvec;\n"
+    "    if (active) {\n"
+    "        if (p.seq_q == 1u) {\n"
+    "            unpack_h8(((device const vec<half, 8> *)(attn + ulong(tgid) * p.dim))[tid], a, b);\n"
+    "        } else {\n"
+    "            uint d8 = p.d >> 3;\n"
+    "            uint bi = tgid / p.seq_q;\n"
+    "            uint qi = tgid - bi * p.seq_q;\n"
+    "            uint h = uint(tid) / d8;\n"
+    "            uint v8 = uint(tid) - h * d8;\n"
+    "            ulong src_off = ((ulong(bi) * p.hq + h) * p.seq_q + qi) * p.d + (v8 << 3);\n"
+    "            unpack_h8(*(device const vec<half, 8> *)(attn + src_off), a, b);\n"
+    "        }\n"
+    "    }\n"
+    "    if (p.has_sub_norm != 0u) {\n"
+    "        float sum_sq = active ? (dot(a, a) + dot(b, b)) : 0.0f;\n"
+    "        float tot = tg_reduce_sum(sum_sq, sbuf, sg, lid, n_sg);\n"
+    "        float inv = 1.0f / sqrt(tot / float(p.dim) + p.eps);\n"
+    "        if (active) {\n"
+    "            float4 wa, wb;\n"
+    "            unpack_h8(wr[tid], wa, wb);\n"
+    "            a = (a * inv) * wa;\n"
+    "            b = (b * inv) * wb;\n"
+    "        }\n"
+    "    }\n"
+    "    float lmax = active ? max_abs8(a, b) : 0.0f;\n"
+    "    float amax = tg_reduce_max(lmax, sbuf, sg, lid, n_sg);\n"
+    "    float inv_s = (amax > 0.0f) ? (p.qmax / amax) : 0.0f;\n"
+    "    if (tid == 0u) {\n"
+    "        scales[tgid] = (amax > 0.0f) ? (amax / p.qmax) : 0.0f;\n"
+    "    }\n"
+    "    if (active) {\n"
+    "        qr[tid] = quant8_f32(a, b, inv_s, p.qmax);\n"
+    "    }\n"
+    "}\n"
+    "\n"
+    "kernel void bn_attn_transpose_quant_batched_stream(\n"
+    "    device const half *attn [[buffer(0)]],\n"
+    "    device const half *sub_w [[buffer(1)]],\n"
+    "    device char *q_out [[buffer(2)]],\n"
+    "    device float *scales [[buffer(3)]],\n"
+    "    constant bn_attn_tr_q_batched_params &p [[buffer(4)]],\n"
+    "    uint tgid [[threadgroup_position_in_grid]],\n"
+    "    ushort tid [[thread_index_in_threadgroup]],\n"
+    "    ushort tg_sz [[threads_per_threadgroup]],\n"
+    "    ushort sg [[simdgroup_index_in_threadgroup]],\n"
+    "    ushort lid [[thread_index_in_simdgroup]])\n"
+    "{\n"
+    "    uint M = p.batch * p.seq_q;\n"
+    "    if (tgid >= M) return;\n"
+    "    threadgroup float sbuf[33];\n"
+    "    ushort n_sg = (tg_sz + 31u) >> 5;\n"
+    "    uint d8 = p.d >> 3;\n"
+    "    uint bi = (p.seq_q == 1u) ? tgid : (tgid / p.seq_q);\n"
+    "    uint qi = (p.seq_q == 1u) ? 0u : (tgid - bi * p.seq_q);\n"
+    "    device const vec<half, 8> *wr = (device const vec<half, 8> *)sub_w;\n"
+    "    device vec<char, 8> *qr = (device vec<char, 8> *)(q_out + ulong(tgid) * p.dim);\n"
+    "    device const vec<half, 8> *ar = (device const vec<half, 8> *)(attn + ulong(tgid) * p.dim);\n"
+    "    float inv = 1.0f;\n"
+    "    if (p.has_sub_norm != 0u) {\n"
+    "        float sum_sq = 0.0f;\n"
+    "        for (uint i = tid; i < p.nvec; i += tg_sz) {\n"
+    "            float4 a, b;\n"
+    "            if (p.seq_q == 1u) {\n"
+    "                unpack_h8(ar[i], a, b);\n"
+    "            } else {\n"
+    "                uint h = i / d8;\n"
+    "                uint v8 = i - h * d8;\n"
+    "                ulong src_off = ((ulong(bi) * p.hq + h) * p.seq_q + qi) * p.d + (v8 << 3);\n"
+    "                unpack_h8(*(device const vec<half, 8> *)(attn + src_off), a, b);\n"
+    "            }\n"
+    "            sum_sq += dot(a, a) + dot(b, b);\n"
+    "        }\n"
+    "        float tot = tg_reduce_sum(sum_sq, sbuf, sg, lid, n_sg);\n"
+    "        inv = 1.0f / sqrt(tot / float(p.dim) + p.eps);\n"
+    "    }\n"
+    "    float lmax = 0.0f;\n"
+    "    for (uint i = tid; i < p.nvec; i += tg_sz) {\n"
+    "        float4 a, b;\n"
+    "        if (p.seq_q == 1u) {\n"
+    "            unpack_h8(ar[i], a, b);\n"
+    "        } else {\n"
+    "            uint h = i / d8;\n"
+    "            uint v8 = i - h * d8;\n"
+    "            ulong src_off = ((ulong(bi) * p.hq + h) * p.seq_q + qi) * p.d + (v8 << 3);\n"
+    "            unpack_h8(*(device const vec<half, 8> *)(attn + src_off), a, b);\n"
+    "        }\n"
+    "        if (p.has_sub_norm != 0u) {\n"
+    "            float4 wa, wb;\n"
+    "            unpack_h8(wr[i], wa, wb);\n"
+    "            a = (a * inv) * wa;\n"
+    "            b = (b * inv) * wb;\n"
+    "        }\n"
+    "        lmax = max(lmax, max_abs8(a, b));\n"
+    "    }\n"
+    "    float amax = tg_reduce_max(lmax, sbuf, sg, lid, n_sg);\n"
+    "    float inv_s = (amax > 0.0f) ? (p.qmax / amax) : 0.0f;\n"
+    "    if (tid == 0u) {\n"
+    "        scales[tgid] = (amax > 0.0f) ? (amax / p.qmax) : 0.0f;\n"
+    "    }\n"
+    "    for (uint i = tid; i < p.nvec; i += tg_sz) {\n"
+    "        float4 a, b;\n"
+    "        if (p.seq_q == 1u) {\n"
+    "            unpack_h8(ar[i], a, b);\n"
+    "        } else {\n"
+    "            uint h = i / d8;\n"
+    "            uint v8 = i - h * d8;\n"
+    "            ulong src_off = ((ulong(bi) * p.hq + h) * p.seq_q + qi) * p.d + (v8 << 3);\n"
+    "            unpack_h8(*(device const vec<half, 8> *)(attn + src_off), a, b);\n"
+    "        }\n"
+    "        if (p.has_sub_norm != 0u) {\n"
+    "            float4 wa, wb;\n"
+    "            unpack_h8(wr[i], wa, wb);\n"
+    "            a = (a * inv) * wa;\n"
+    "            b = (b * inv) * wb;\n"
+    "        }\n"
+    "        qr[i] = quant8_f32(a, b, inv_s, p.qmax);\n"
+    "    }\n"
     "}\n";
 
 // ---------------------------------------------------------------------------
@@ -1495,12 +2214,19 @@ bm_status bm_transformer_bitnet_create(void *device, void *queue,
         struct {
             NSString *name;
             id<MTLComputePipelineState> __strong *slot;
-        } targets[11] = {
+        } targets[16] = {
             {@"tr_bn_rmsnorm_quant_1vec", &layer->p_rmsnorm_q_1vec},
             {@"tr_bn_rmsnorm_quant_stream", &layer->p_rmsnorm_q_stream},
             {@"tr_bn_qkv_rope_kv", &layer->p_qkv_rope},
+            {@"bn_qkv_rope_paged_native", &layer->p_qkv_rope_paged_native},
+            {@"bn_qkv_rope_paged_i8", &layer->p_qkv_rope_paged_i8},
+            {@"bn_qkv_rope_paged_q4", &layer->p_qkv_rope_paged_q4},
             {@"tr_bn_attn_transpose_quant_1vec", &layer->p_attn_tr_q_1vec},
             {@"tr_bn_attn_transpose_quant_stream", &layer->p_attn_tr_q_stream},
+            {@"bn_attn_transpose_quant_batched_1vec",
+             &layer->p_attn_tr_q_batched_1vec},
+            {@"bn_attn_transpose_quant_batched_stream",
+             &layer->p_attn_tr_q_batched_stream},
             {@"tr_bn_res_rmsnorm_quant_1vec", &layer->p_res_rmsnorm_q_1vec},
             {@"tr_bn_res_rmsnorm_quant_stream", &layer->p_res_rmsnorm_q_stream},
             {@"tr_bn_swiglu_quant_1vec", &layer->p_swiglu_q_1vec},
@@ -1508,7 +2234,7 @@ bm_status bm_transformer_bitnet_create(void *device, void *queue,
             {@"tr_bn_swiglu_quant_stream", &layer->p_swiglu_q_stream},
             {@"tr_bn_res_add_f32_to_f16", &layer->p_res_add_f32_f16},
         };
-        for (int i = 0; i < 11; i++) {
+        for (int i = 0; i < 16; i++) {
             id<MTLFunction> fn = [lib newFunctionWithName:targets[i].name];
             if (fn == nil) {
                 set_msg(message, message_size,
@@ -1573,8 +2299,13 @@ void bm_transformer_bitnet_free(bm_transformer_bitnet *layer)
     layer->p_rmsnorm_q_1vec = nil;
     layer->p_rmsnorm_q_stream = nil;
     layer->p_qkv_rope = nil;
+    layer->p_qkv_rope_paged_native = nil;
+    layer->p_qkv_rope_paged_i8 = nil;
+    layer->p_qkv_rope_paged_q4 = nil;
     layer->p_attn_tr_q_1vec = nil;
     layer->p_attn_tr_q_stream = nil;
+    layer->p_attn_tr_q_batched_1vec = nil;
+    layer->p_attn_tr_q_batched_stream = nil;
     layer->p_res_rmsnorm_q_1vec = nil;
     layer->p_res_rmsnorm_q_stream = nil;
     layer->p_swiglu_q_1vec = nil;
@@ -1666,20 +2397,14 @@ static int buf_ok(void *ptr, size_t need, int require_shared)
     return 1;
 }
 
-static bm_status validate_operands(const bm_transformer_bitnet *layer,
-                                   const bm_transformer_bitnet_weights *w,
-                                   void *x_buf, void *k_cache_buf,
-                                   void *v_cache_buf, void *out_buf,
-                                   uint32_t seq_q, uint32_t pos_offset,
-                                   int require_shared)
+static bm_status validate_weights(const bm_transformer_bitnet *layer,
+                                  const bm_transformer_bitnet_weights *w,
+                                  int require_shared)
 {
     if (layer == NULL || w == NULL) {
         return BM_ERR_ARG;
     }
     const bm_transformer_bitnet_desc *d = &layer->desc;
-    if ((uint64_t)pos_offset + (uint64_t)seq_q > (uint64_t)d->max_seq_len) {
-        return BM_ERR_RANGE;
-    }
     if (!isfinite(w->qkv_scale) || !isfinite(w->o_scale) ||
         !isfinite(w->gate_up_scale) || !isfinite(w->down_scale)) {
         return BM_ERR_ARG;
@@ -1691,8 +2416,6 @@ static bm_status validate_operands(const bm_transformer_bitnet *layer,
         return BM_ERR_ARG;
     }
 
-    const size_t kv_b =
-        (size_t)d->heads_kv * (size_t)d->max_seq_len * (size_t)d->head_dim * 2u;
     const size_t nw_b = (size_t)d->hidden_dim * 2u;
     const size_t kw_h = bm_bitnet_k_words(d->hidden_dim);
     const size_t kw_i = bm_bitnet_k_words(d->intermediate_dim);
@@ -1701,9 +2424,7 @@ static bm_status validate_operands(const bm_transformer_bitnet *layer,
     const size_t gu_wb = (size_t)layer->n_gate_up * kw_h * sizeof(uint32_t);
     const size_t dn_wb = (size_t)d->hidden_dim * kw_i * sizeof(uint32_t);
 
-    if (!buf_ok(k_cache_buf, kv_b, require_shared) ||
-        !buf_ok(v_cache_buf, kv_b, require_shared) ||
-        !buf_ok(w->norm_attn_w, nw_b, require_shared) ||
+    if (!buf_ok(w->norm_attn_w, nw_b, require_shared) ||
         !buf_ok(w->norm_ffn_w, nw_b, require_shared) ||
         !buf_ok(w->qkv_pos, qkv_wb, require_shared) ||
         !buf_ok(w->qkv_neg, qkv_wb, require_shared) ||
@@ -1726,6 +2447,34 @@ static bm_status validate_operands(const bm_transformer_bitnet *layer,
         if (w->attn_sub_norm_w != NULL || w->ffn_sub_norm_w != NULL) {
             return BM_ERR_ARG;
         }
+    }
+    return BM_OK;
+}
+
+static bm_status validate_operands(const bm_transformer_bitnet *layer,
+                                   const bm_transformer_bitnet_weights *w,
+                                   void *x_buf, void *k_cache_buf,
+                                   void *v_cache_buf, void *out_buf,
+                                   uint32_t seq_q, uint32_t pos_offset,
+                                   int require_shared)
+{
+    if (layer == NULL || w == NULL) {
+        return BM_ERR_ARG;
+    }
+    const bm_transformer_bitnet_desc *d = &layer->desc;
+    if ((uint64_t)pos_offset + (uint64_t)seq_q > (uint64_t)d->max_seq_len) {
+        return BM_ERR_RANGE;
+    }
+
+    const size_t kv_b =
+        (size_t)d->heads_kv * (size_t)d->max_seq_len * (size_t)d->head_dim * 2u;
+    if (!buf_ok(k_cache_buf, kv_b, require_shared) ||
+        !buf_ok(v_cache_buf, kv_b, require_shared)) {
+        return BM_ERR_ARG;
+    }
+    bm_status wst = validate_weights(layer, w, require_shared);
+    if (wst != BM_OK) {
+        return wst;
     }
 
     if (seq_q == 0u) {
@@ -3507,6 +4256,543 @@ bm_status bm_transformer_bitnet_run(
             st = encode_gpu_locked(layer, (__bridge void *)cb, weights, x_buf,
                                    k_cache_buf, v_cache_buf, out_buf, seq_q,
                                    pos_offset);
+            if (st == BM_OK) {
+                st = wait_cb_locked(layer, cb, gpu_ns_out);
+            }
+        }
+    }
+    pthread_mutex_unlock(&layer->lock);
+    return st;
+}
+
+// ---------------------------------------------------------------------------
+// Paged & Quantized (Int8 / Q4) KV-Cache & Continuous-Batching Layer Path
+// ---------------------------------------------------------------------------
+
+static bm_sdpa_paged_desc
+make_paged_sdpa_desc(const bm_transformer_bitnet_desc *d,
+                     const bm_transformer_bitnet_paged_kv_desc *p)
+{
+    bm_sdpa_paged_desc sd = {
+        .batch = p->batch,
+        .heads_q = d->heads_q,
+        .heads_kv = d->heads_kv,
+        .seq_q = p->seq_q,
+        .max_seq_kv = p->max_seq_kv,
+        .head_dim = d->head_dim,
+        .block_size = p->block_size,
+        .num_blocks = p->num_blocks,
+        .max_blocks_per_seq = p->max_blocks_per_seq,
+        .group_size = p->kv_group_size,
+        .scale = 1.0f / sqrtf((float)d->head_dim),
+        .causal = (p->seq_q > 1u) ? 1 : 0,
+        .dtype = BM_SDPA_F16,
+        .kv_format = p->kv_format,
+        .has_zeros = p->kv_has_zeros,
+    };
+    return sd;
+}
+
+bm_status bm_transformer_bitnet_paged_kv_desc_check(
+    const bm_transformer_bitnet_desc *layer_desc,
+    const bm_transformer_bitnet_paged_kv_desc *paged,
+    bm_sdpa_paged_plan *plan_out)
+{
+    bm_status st = bm_transformer_bitnet_desc_check(layer_desc);
+    if (st != BM_OK) {
+        return st;
+    }
+    if (paged == NULL) {
+        return BM_ERR_ARG;
+    }
+    if (paged->batch == 0u || paged->seq_q == 0u || paged->seq_q > 16u) {
+        return BM_ERR_ARG;
+    }
+    if (paged->max_seq_kv == 0u ||
+        paged->max_seq_kv > layer_desc->max_seq_len) {
+        return BM_ERR_ARG;
+    }
+    if (paged->kv_has_zeros != 0 && paged->kv_has_zeros != 1) {
+        return BM_ERR_ARG;
+    }
+    const uint64_t m64 = (uint64_t)paged->batch * (uint64_t)paged->seq_q;
+    if (m64 == 0u || m64 > UINT32_MAX) {
+        return BM_ERR_RANGE;
+    }
+    const uint32_t m = (uint32_t)m64;
+    const uint32_t n_qkv =
+        layer_desc->hidden_dim + 2u * layer_desc->heads_kv * layer_desc->head_dim;
+    const uint32_t n_gu = 2u * layer_desc->intermediate_dim;
+    const uint32_t big_cols = n_gu > n_qkv ? n_gu : n_qkv;
+    const uint32_t max_k = layer_desc->intermediate_dim > layer_desc->hidden_dim
+                               ? layer_desc->intermediate_dim
+                               : layer_desc->hidden_dim;
+    const uint64_t total_heads =
+        (uint64_t)layer_desc->heads_q + 2ull * (uint64_t)layer_desc->heads_kv;
+
+    if (total_heads * m64 * (uint64_t)(layer_desc->head_dim >> 3) > UINT32_MAX ||
+        (((uint64_t)m * (uint64_t)layer_desc->hidden_dim) >> 3) > UINT32_MAX) {
+        return BM_ERR_RANGE;
+    }
+    size_t tmp = 0u;
+    if (mul_sz_ovf((size_t)m, (size_t)big_cols, &tmp) ||
+        mul_sz_ovf(tmp, sizeof(float), &tmp) ||
+        mul_sz_ovf((size_t)m, (size_t)layer_desc->hidden_dim, &tmp) ||
+        mul_sz_ovf(tmp, sizeof(float), &tmp) ||
+        mul_sz_ovf((size_t)m, (size_t)max_k, &tmp) ||
+        mul_sz_ovf((size_t)m, sizeof(float), &tmp)) {
+        return BM_ERR_RANGE;
+    }
+
+    bm_sdpa_paged_desc sd = make_paged_sdpa_desc(layer_desc, paged);
+    return bm_sdpa_paged_plan_make(&sd, plan_out);
+}
+
+static bm_status validate_paged_operands(
+    const bm_transformer_bitnet *layer, const bm_transformer_bitnet_weights *w,
+    const bm_transformer_bitnet_paged_kv_buffers *kv, void *x_buf,
+    void *out_buf, const bm_transformer_bitnet_paged_kv_desc *paged,
+    bm_sdpa_paged_plan *plan_out)
+{
+    if (layer == NULL || w == NULL || kv == NULL || paged == NULL) {
+        return BM_ERR_ARG;
+    }
+    bm_sdpa_paged_plan plan = {0};
+    bm_status st =
+        bm_transformer_bitnet_paged_kv_desc_check(&layer->desc, paged, &plan);
+    if (st != BM_OK) {
+        return st;
+    }
+    const size_t m = (size_t)paged->batch * (size_t)paged->seq_q;
+    const size_t x_b = m * (size_t)layer->desc.hidden_dim * 2u;
+    if (!buf_ok(x_buf, x_b, 0) || !buf_ok(out_buf, x_b, 0)) {
+        return BM_ERR_ARG;
+    }
+    if (!buf_ok(kv->k_cache, plan.k_cache_bytes, 0) ||
+        !buf_ok(kv->v_cache, plan.v_cache_bytes, 0) ||
+        !buf_ok(kv->block_tables, plan.block_table_bytes, 0) ||
+        !buf_ok(kv->seq_lens, plan.seq_lens_bytes, 0)) {
+        return BM_ERR_ARG;
+    }
+    if (kv->pos_offsets != NULL &&
+        !buf_ok(kv->pos_offsets, (size_t)paged->batch * sizeof(uint32_t), 0)) {
+        return BM_ERR_ARG;
+    }
+    if (paged->kv_format == BM_SDPA_KV_NATIVE) {
+        if (kv->k_scales != NULL || kv->v_scales != NULL ||
+            kv->k_zeros != NULL || kv->v_zeros != NULL) {
+            return BM_ERR_ARG;
+        }
+    } else {
+        if (!buf_ok(kv->k_scales, plan.k_scale_bytes, 0) ||
+            !buf_ok(kv->v_scales, plan.v_scale_bytes, 0)) {
+            return BM_ERR_ARG;
+        }
+        if (paged->kv_has_zeros) {
+            if (!buf_ok(kv->k_zeros, plan.k_zero_bytes, 0) ||
+                !buf_ok(kv->v_zeros, plan.v_zero_bytes, 0)) {
+                return BM_ERR_ARG;
+            }
+        } else if (kv->k_zeros != NULL || kv->v_zeros != NULL) {
+            return BM_ERR_ARG;
+        }
+    }
+    st = validate_weights(layer, w, 0);
+    if (st != BM_OK) {
+        return st;
+    }
+    if (plan_out != NULL) {
+        *plan_out = plan;
+    }
+    return BM_OK;
+}
+
+static void encode_qkv_rope_paged(
+    const bm_transformer_bitnet *layer, id<MTLComputeCommandEncoder> enc,
+    const bm_transformer_bitnet_paged_kv_buffers *kv,
+    const bm_transformer_bitnet_paged_kv_desc *paged, uint32_t ng)
+{
+    const bm_transformer_bitnet_desc *d = &layer->desc;
+    const uint32_t m = paged->batch * paged->seq_q;
+    bn_qkv_rope_paged_params qp = {
+        .batch = paged->batch,
+        .seq_q = paged->seq_q,
+        .max_seq_kv = paged->max_seq_kv,
+        .rope_len = layer->rope_filled,
+        .block_size = paged->block_size,
+        .num_blocks = paged->num_blocks,
+        .max_blocks_per_seq = paged->max_blocks_per_seq,
+        .hq = d->heads_q,
+        .hkv = d->heads_kv,
+        .d = d->head_dim,
+        .n_qkv = layer->n_qkv,
+        .interleaved = (d->rope_layout == BM_ROPE_INTERLEAVED) ? 1u : 0u,
+        .group_size = paged->kv_group_size,
+        .ng = ng,
+        .has_zeros = paged->kv_has_zeros ? 1u : 0u,
+        .has_pos_offsets = (kv->pos_offsets != NULL) ? 1u : 0u,
+    };
+    id<MTLBuffer> pos_b = (kv->pos_offsets != NULL)
+                              ? (__bridge id<MTLBuffer>)kv->pos_offsets
+                              : layer->dummy_w;
+
+    if (paged->kv_format == BM_SDPA_KV_NATIVE) {
+        const uint64_t qtot = (uint64_t)(d->heads_q + 2u * d->heads_kv) * m *
+                              (d->head_dim >> 3);
+        const uint32_t qtg = qtot < 256u ? 64u : 256u;
+        [enc setComputePipelineState:layer->p_qkv_rope_paged_native];
+        [enc setBuffer:layer->sc_big_f32 offset:0 atIndex:0];
+        [enc setBuffer:layer->sc_f16_0 offset:0 atIndex:1];
+        [enc setBuffer:(__bridge id<MTLBuffer>)kv->k_cache offset:0 atIndex:2];
+        [enc setBuffer:(__bridge id<MTLBuffer>)kv->v_cache offset:0 atIndex:3];
+        [enc setBuffer:layer->cos_tbl offset:0 atIndex:4];
+        [enc setBuffer:layer->sin_tbl offset:0 atIndex:5];
+        [enc setBuffer:(__bridge id<MTLBuffer>)kv->block_tables
+                offset:0
+               atIndex:6];
+        [enc setBuffer:(__bridge id<MTLBuffer>)kv->seq_lens offset:0 atIndex:7];
+        [enc setBuffer:pos_b offset:0 atIndex:8];
+        [enc setBytes:&qp length:sizeof qp atIndex:9];
+        [enc dispatchThreadgroups:MTLSizeMake(
+                                      (NSUInteger)((qtot + qtg - 1u) / qtg), 1u,
+                                      1u)
+            threadsPerThreadgroup:MTLSizeMake(qtg, 1u, 1u)];
+        return;
+    }
+
+    id<MTLBuffer> kz_b = (paged->kv_has_zeros && kv->k_zeros != NULL)
+                             ? (__bridge id<MTLBuffer>)kv->k_zeros
+                             : layer->dummy_w;
+    id<MTLBuffer> vz_b = (paged->kv_has_zeros && kv->v_zeros != NULL)
+                             ? (__bridge id<MTLBuffer>)kv->v_zeros
+                             : layer->dummy_w;
+    const uint64_t total_sgs =
+        (uint64_t)m * (uint64_t)(d->heads_q + 2u * d->heads_kv);
+    const uint64_t num_tgs = (total_sgs + 3u) / 4u;
+    [enc setComputePipelineState:(paged->kv_format == BM_SDPA_KV_I8)
+                                     ? layer->p_qkv_rope_paged_i8
+                                     : layer->p_qkv_rope_paged_q4];
+    [enc setBuffer:layer->sc_big_f32 offset:0 atIndex:0];
+    [enc setBuffer:layer->sc_f16_0 offset:0 atIndex:1];
+    [enc setBuffer:(__bridge id<MTLBuffer>)kv->k_cache offset:0 atIndex:2];
+    [enc setBuffer:(__bridge id<MTLBuffer>)kv->v_cache offset:0 atIndex:3];
+    [enc setBuffer:(__bridge id<MTLBuffer>)kv->k_scales offset:0 atIndex:4];
+    [enc setBuffer:(__bridge id<MTLBuffer>)kv->v_scales offset:0 atIndex:5];
+    [enc setBuffer:kz_b offset:0 atIndex:6];
+    [enc setBuffer:vz_b offset:0 atIndex:7];
+    [enc setBuffer:layer->cos_tbl offset:0 atIndex:8];
+    [enc setBuffer:layer->sin_tbl offset:0 atIndex:9];
+    [enc setBuffer:(__bridge id<MTLBuffer>)kv->block_tables offset:0 atIndex:10];
+    [enc setBuffer:(__bridge id<MTLBuffer>)kv->seq_lens offset:0 atIndex:11];
+    [enc setBuffer:pos_b offset:0 atIndex:12];
+    [enc setBytes:&qp length:sizeof qp atIndex:13];
+    [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)num_tgs, 1u, 1u)
+        threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
+}
+
+static void encode_attn_transpose_quant_batched(
+    const bm_transformer_bitnet *layer, id<MTLComputeCommandEncoder> enc,
+    id<MTLBuffer> sub_w, uint32_t batch, uint32_t seq_q)
+{
+    const bm_transformer_bitnet_desc *d = &layer->desc;
+    const uint32_t m = batch * seq_q;
+    // When seq_q == 1, SDPA output [batch, heads_q, 1, head_dim] is already
+    // byte-identical to [batch, hidden_dim]. For SubLN, reuse the branchless
+    // RMSNorm+Quant kernel directly with zero transpose overhead.
+    if (seq_q == 1u && d->has_sub_norm) {
+        encode_rmsnorm_quant(layer, enc, layer->sc_f16_1, sub_w, m);
+        return;
+    }
+    const uint32_t nvec = d->hidden_dim >> 3;
+    bn_attn_tr_q_batched_params p = {
+        .batch = batch,
+        .seq_q = seq_q,
+        .hq = d->heads_q,
+        .d = d->head_dim,
+        .dim = d->hidden_dim,
+        .nvec = nvec,
+        .eps = d->eps,
+        .qmax = layer->qmax,
+        .has_sub_norm = (uint32_t)d->has_sub_norm,
+    };
+    const int use_1vec = (nvec <= 1024u);
+    const uint32_t tg = use_1vec ? tg_align32(nvec) : 512u;
+    [enc setComputePipelineState:use_1vec ? layer->p_attn_tr_q_batched_1vec
+                                          : layer->p_attn_tr_q_batched_stream];
+    [enc setBuffer:layer->sc_f16_1 offset:0 atIndex:0];
+    [enc setBuffer:(d->has_sub_norm && sub_w != nil) ? sub_w : layer->dummy_w
+            offset:0
+           atIndex:1];
+    [enc setBuffer:layer->sc_q_i8 offset:0 atIndex:2];
+    [enc setBuffer:layer->sc_scales offset:0 atIndex:3];
+    [enc setBytes:&p length:sizeof p atIndex:4];
+    [enc dispatchThreadgroups:MTLSizeMake(m, 1u, 1u)
+        threadsPerThreadgroup:MTLSizeMake(tg, 1u, 1u)];
+}
+
+static uint32_t required_paged_rope_len(
+    const bm_transformer_bitnet_desc *d,
+    const bm_transformer_bitnet_paged_kv_buffers *kv,
+    const bm_transformer_bitnet_paged_kv_desc *paged)
+{
+    uint32_t need = paged->max_seq_kv;
+    if (kv != NULL && kv->pos_offsets != NULL) {
+        id<MTLBuffer> pb = (__bridge id<MTLBuffer>)kv->pos_offsets;
+        if (pb.storageMode == MTLStorageModePrivate || pb.contents == NULL) {
+            return d->max_seq_len;
+        }
+        const uint32_t *po = (const uint32_t *)pb.contents;
+        for (uint32_t b = 0u; b < paged->batch; b++) {
+            uint64_t end = (uint64_t)po[b] + (uint64_t)paged->seq_q;
+            if (end > (uint64_t)d->max_seq_len) {
+                end = (uint64_t)d->max_seq_len;
+            }
+            if ((uint32_t)end > need) {
+                need = (uint32_t)end;
+            }
+        }
+    }
+    return need;
+}
+
+bm_status bm_transformer_bitnet_paged_prepare(
+    bm_transformer_bitnet *layer,
+    const bm_transformer_bitnet_paged_kv_desc *paged, char *message,
+    size_t message_size)
+{
+    if (layer == NULL || paged == NULL) {
+        return BM_ERR_ARG;
+    }
+    bm_status st = bm_transformer_bitnet_paged_kv_desc_check(&layer->desc,
+                                                             paged, NULL);
+    if (st != BM_OK) {
+        set_msg(message, message_size, "invalid paged KV descriptor");
+        return st;
+    }
+    const bm_transformer_bitnet_desc *d = &layer->desc;
+    const uint32_t m = paged->batch * paged->seq_q;
+
+    pthread_mutex_lock(&layer->lock);
+    @autoreleasepool {
+        st = ensure_rope_tables(layer, paged->max_seq_kv, message,
+                                message_size);
+        if (st == BM_OK) {
+            st = ensure_scratch(layer, m, message, message_size);
+        }
+        if (st == BM_OK) {
+            bm_sdpa_paged_desc sd = make_paged_sdpa_desc(d, paged);
+            st = bm_sdpa_paged_prepare(layer->sdpa, &sd);
+            if (st != BM_OK) {
+                set_msg(message, message_size, "bm_sdpa_paged_prepare failed");
+            }
+        }
+        if (st == BM_OK) {
+            st = bm_gpu_bitnet_prepare(layer->gpu_bitnet, m, layer->n_qkv,
+                                       d->hidden_dim, 1, message, message_size);
+        }
+        if (st == BM_OK) {
+            st = bm_gpu_bitnet_prepare(layer->gpu_bitnet, m, d->hidden_dim,
+                                       d->hidden_dim, 1, message, message_size);
+        }
+        if (st == BM_OK) {
+            st = bm_gpu_bitnet_prepare(layer->gpu_bitnet, m, layer->n_gate_up,
+                                       d->hidden_dim, 1, message, message_size);
+        }
+        if (st == BM_OK) {
+            st = bm_gpu_bitnet_prepare(layer->gpu_bitnet, m, d->hidden_dim,
+                                       d->intermediate_dim, 1, message,
+                                       message_size);
+        }
+    }
+    pthread_mutex_unlock(&layer->lock);
+    return st;
+}
+
+static bm_status paged_encode_gpu_locked(
+    bm_transformer_bitnet *layer, void *command_buffer,
+    const bm_transformer_bitnet_weights *weights,
+    const bm_transformer_bitnet_paged_kv_buffers *kv, void *x_buf,
+    void *out_buf, const bm_transformer_bitnet_paged_kv_desc *paged,
+    const bm_sdpa_paged_plan *plan)
+{
+    const bm_transformer_bitnet_desc *d = &layer->desc;
+    const uint32_t m = paged->batch * paged->seq_q;
+
+    @autoreleasepool {
+        uint32_t rope_need = required_paged_rope_len(d, kv, paged);
+        bm_status st = ensure_rope_tables(layer, rope_need, NULL, 0u);
+        if (st == BM_OK) {
+            st = ensure_scratch(layer, m, NULL, 0u);
+        }
+        if (st != BM_OK) {
+            return st;
+        }
+
+        id<MTLCommandBuffer> cb = (__bridge id<MTLCommandBuffer>)command_buffer;
+        id<MTLBuffer> xb = (__bridge id<MTLBuffer>)x_buf;
+        id<MTLBuffer> ob = (__bridge id<MTLBuffer>)out_buf;
+
+        // 1. Fused Input RMSNorm + Absmax Quantization: x[M, H] -> sc_q_i8
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        if (enc == nil) {
+            return BM_ERR_METAL;
+        }
+        encode_rmsnorm_quant(layer, enc, xb,
+                             (__bridge id<MTLBuffer>)weights->norm_attn_w, m);
+        [enc endEncoding];
+
+        // 2. Fused QKV BitNet projection -> sc_big_f32 [M, n_qkv]
+        st = bm_gpu_bitnet_encode(
+            layer->gpu_bitnet, command_buffer, m, layer->n_qkv, d->hidden_dim,
+            (__bridge void *)layer->sc_q_i8, 0u, weights->qkv_pos, 0u,
+            weights->qkv_neg, 0u, (__bridge void *)layer->sc_scales, 0u,
+            weights->qkv_scale, (__bridge void *)layer->sc_big_f32, 0u, 1);
+        if (st != BM_OK) {
+            return st;
+        }
+
+        // 3. Fused QKV split + RoPE + paged/quantized KV-cache append
+        enc = [cb computeCommandEncoder];
+        if (enc == nil) {
+            return BM_ERR_METAL;
+        }
+        encode_qkv_rope_paged(layer, enc, kv, paged, plan->num_groups);
+        [enc endEncoding];
+
+        // 4. PagedAttention / Quantized Int8/Q4 FlashDecoding
+        bm_sdpa_paged_desc sd = make_paged_sdpa_desc(d, paged);
+        bm_sdpa_paged_buffers sb = {
+            .q = (__bridge void *)layer->sc_f16_0,
+            .k_cache = kv->k_cache,
+            .v_cache = kv->v_cache,
+            .k_scales = kv->k_scales,
+            .v_scales = kv->v_scales,
+            .k_zeros = kv->k_zeros,
+            .v_zeros = kv->v_zeros,
+            .block_tables = kv->block_tables,
+            .seq_lens = kv->seq_lens,
+            .o = (__bridge void *)layer->sc_f16_1,
+        };
+        st = bm_sdpa_paged_encode(layer->sdpa, command_buffer, &sd, &sb);
+        if (st != BM_OK) {
+            return st;
+        }
+
+        // 5. Fused Batched Attn Transpose (zero-cost when seq_q == 1 for any
+        //    batch >= 1) + Optional SubLN + Absmax Quantization
+        enc = [cb computeCommandEncoder];
+        if (enc == nil) {
+            return BM_ERR_METAL;
+        }
+        encode_attn_transpose_quant_batched(
+            layer, enc, (__bridge id<MTLBuffer>)weights->attn_sub_norm_w,
+            paged->batch, paged->seq_q);
+        [enc endEncoding];
+
+        // 6. O BitNet projection -> sc_f32_h [M, H]
+        st = bm_gpu_bitnet_encode(
+            layer->gpu_bitnet, command_buffer, m, d->hidden_dim, d->hidden_dim,
+            (__bridge void *)layer->sc_q_i8, 0u, weights->o_pos, 0u,
+            weights->o_neg, 0u, (__bridge void *)layer->sc_scales, 0u,
+            weights->o_scale, (__bridge void *)layer->sc_f32_h, 0u, 1);
+        if (st != BM_OK) {
+            return st;
+        }
+
+        // 7. Fused Residual (x + o_f32 -> sc_f16_0) + RMSNorm + Quantization
+        enc = [cb computeCommandEncoder];
+        if (enc == nil) {
+            return BM_ERR_METAL;
+        }
+        encode_res_rmsnorm_quant(layer, enc, xb,
+                                 (__bridge id<MTLBuffer>)weights->norm_ffn_w,
+                                 m);
+        [enc endEncoding];
+
+        // 8. Fused Gate+Up BitNet projection -> sc_big_f32 [M, 2*I]
+        st = bm_gpu_bitnet_encode(
+            layer->gpu_bitnet, command_buffer, m, layer->n_gate_up,
+            d->hidden_dim, (__bridge void *)layer->sc_q_i8, 0u,
+            weights->gate_up_pos, 0u, weights->gate_up_neg, 0u,
+            (__bridge void *)layer->sc_scales, 0u, weights->gate_up_scale,
+            (__bridge void *)layer->sc_big_f32, 0u, 1);
+        if (st != BM_OK) {
+            return st;
+        }
+
+        // 9. Fused SwiGLU + Optional SubLN + Absmax Quantization
+        enc = [cb computeCommandEncoder];
+        if (enc == nil) {
+            return BM_ERR_METAL;
+        }
+        encode_swiglu_quant(
+            layer, enc, (__bridge id<MTLBuffer>)weights->ffn_sub_norm_w, m);
+        [enc endEncoding];
+
+        // 10. Down BitNet projection -> sc_f32_h [M, H]
+        st = bm_gpu_bitnet_encode(
+            layer->gpu_bitnet, command_buffer, m, d->hidden_dim,
+            d->intermediate_dim, (__bridge void *)layer->sc_q_i8, 0u,
+            weights->down_pos, 0u, weights->down_neg, 0u,
+            (__bridge void *)layer->sc_scales, 0u, weights->down_scale,
+            (__bridge void *)layer->sc_f32_h, 0u, 1);
+        if (st != BM_OK) {
+            return st;
+        }
+
+        // 11. Final Residual Add: sc_f16_0 (res_mid) + sc_f32_h -> out
+        enc = [cb computeCommandEncoder];
+        if (enc == nil) {
+            return BM_ERR_METAL;
+        }
+        encode_res_add_f32_to_f16(layer, enc, ob, m);
+        [enc endEncoding];
+    }
+    return BM_OK;
+}
+
+bm_status bm_transformer_bitnet_paged_encode(
+    bm_transformer_bitnet *layer, void *command_buffer,
+    const bm_transformer_bitnet_weights *weights,
+    const bm_transformer_bitnet_paged_kv_buffers *kv, void *x_buf,
+    void *out_buf, const bm_transformer_bitnet_paged_kv_desc *paged)
+{
+    if (command_buffer == NULL) {
+        return BM_ERR_ARG;
+    }
+    bm_sdpa_paged_plan plan = {0};
+    bm_status st = validate_paged_operands(layer, weights, kv, x_buf, out_buf,
+                                           paged, &plan);
+    if (st != BM_OK) {
+        return st;
+    }
+    pthread_mutex_lock(&layer->lock);
+    st = paged_encode_gpu_locked(layer, command_buffer, weights, kv, x_buf,
+                                 out_buf, paged, &plan);
+    pthread_mutex_unlock(&layer->lock);
+    return st;
+}
+
+bm_status bm_transformer_bitnet_paged_run(
+    bm_transformer_bitnet *layer, const bm_transformer_bitnet_weights *weights,
+    const bm_transformer_bitnet_paged_kv_buffers *kv, void *x_buf,
+    void *out_buf, const bm_transformer_bitnet_paged_kv_desc *paged,
+    double *gpu_ns_out)
+{
+    bm_sdpa_paged_plan plan = {0};
+    bm_status st = validate_paged_operands(layer, weights, kv, x_buf, out_buf,
+                                           paged, &plan);
+    if (st != BM_OK) {
+        return st;
+    }
+    pthread_mutex_lock(&layer->lock);
+    @autoreleasepool {
+        id<MTLCommandBuffer> cb = [layer->queue commandBuffer];
+        if (cb == nil) {
+            st = BM_ERR_METAL;
+        } else {
+            st = paged_encode_gpu_locked(layer, (__bridge void *)cb, weights,
+                                         kv, x_buf, out_buf, paged, &plan);
             if (st == BM_OK) {
                 st = wait_cb_locked(layer, cb, gpu_ns_out);
             }

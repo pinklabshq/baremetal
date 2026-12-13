@@ -146,6 +146,54 @@ bm_status bm_transformer_bitnet_run(
     uint32_t seq_q, uint32_t pos_offset, bm_transformer_mode mode,
     double *gpu_ns_out);
 
+// ---------------------------------------------------------------------------
+// Paged & Quantized (Int8 / Q4) KV-Cache & Continuous-Batching Layer Path
+// ---------------------------------------------------------------------------
+
+// Unified paged KV descriptor and buffer structs shared with W4A16 layers so
+// callers manage one common paged KV pool layout across model families.
+typedef bm_transformer_w4a16_paged_kv_desc bm_transformer_bitnet_paged_kv_desc;
+typedef bm_transformer_w4a16_paged_kv_buffers
+    bm_transformer_bitnet_paged_kv_buffers;
+
+// Validates paged against layer_desc and optionally fills plan_out with the
+// exact minimum per-layer KV pool and metadata byte lengths.
+bm_status bm_transformer_bitnet_paged_kv_desc_check(
+    const bm_transformer_bitnet_desc *layer_desc,
+    const bm_transformer_bitnet_paged_kv_desc *paged,
+    bm_sdpa_paged_plan *plan_out);
+
+// Pre-allocates scratch buffers for M = batch * seq_q tokens, precomputes RoPE
+// cos/sin tables up to max_seq_kv, and pre-compiles all paged KV, BitNet, and
+// SDPA Metal pipelines so subsequent paged_encode/paged_run calls perform
+// neither allocation nor shader compilation. Thread-safe on shared handles.
+bm_status bm_transformer_bitnet_paged_prepare(
+    bm_transformer_bitnet *layer,
+    const bm_transformer_bitnet_paged_kv_desc *paged, char *message,
+    size_t message_size);
+
+// Encodes the full BitNet b1.58 Transformer layer (both W1.58A8 and W1.58A4,
+// with or without SubLN) with fused float32 QKV RoPE + paged/quantized
+// KV-cache append + PagedAttention into command_buffer without committing or
+// waiting. x_buf and out_buf have shape [batch * seq_q, hidden_dim] FP16
+// (row-major [batch, seq_q, hidden_dim]; out_buf may alias x_buf). Accepts
+// both MTLStorageModeShared and MTLStorageModePrivate buffers. Thread-safe.
+bm_status bm_transformer_bitnet_paged_encode(
+    bm_transformer_bitnet *layer, void *command_buffer,
+    const bm_transformer_bitnet_weights *weights,
+    const bm_transformer_bitnet_paged_kv_buffers *kv, void *x_buf,
+    void *out_buf, const bm_transformer_bitnet_paged_kv_desc *paged);
+
+// Executes the paged/quantized KV-cache BitNet b1.58 Transformer layer on the
+// engine's command queue and waits for completion. When gpu_ns_out is
+// non-NULL, writes measured Metal GPU execution duration in nanoseconds to
+// *gpu_ns_out. Thread-safe across concurrent callers sharing a layer handle.
+bm_status bm_transformer_bitnet_paged_run(
+    bm_transformer_bitnet *layer, const bm_transformer_bitnet_weights *weights,
+    const bm_transformer_bitnet_paged_kv_buffers *kv, void *x_buf,
+    void *out_buf, const bm_transformer_bitnet_paged_kv_desc *paged,
+    double *gpu_ns_out);
+
 #ifdef __cplusplus
 }
 #endif
