@@ -228,4 +228,10 @@ bm_status vs_llm_bitnet_prepare(const vs_request *request, vs_pair *pair,
 bm_status vs_i16gemm_prepare(const vs_request *request, vs_pair *pair,
                              char *message, size_t message_size);
 
+// Quantized W4A16 Mixture-of-Experts FFN layers (Qwen3-30B-A3B and Mixtral-8x7B,
+// decode and prefill) raced head to head against Apple's fastest passing exact
+// MPSGraph formulation.
+bm_status vs_moe_prepare(const vs_request *request, vs_pair *pair,
+                         char *message, size_t message_size);
+
 #endif

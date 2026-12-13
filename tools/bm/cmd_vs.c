@@ -103,6 +103,10 @@ typedef struct vs_case {
 #define I16GEMM_HETERO_SIZES                                                   \
     "256x256x256 512x512x512 1024x1024x1024 2048x2048x2048 4096x4096x4096 "    \
     "4097x4097x4097 8192x8192x8192"
+#define MOE_QWEN3_DECODE_SIZES "1 4 8 16"
+#define MOE_QWEN3_PREFILL_SIZES "64 256 512 1024"
+#define MOE_MIXTRAL_DECODE_SIZES "1 4 8"
+#define MOE_MIXTRAL_PREFILL_SIZES "64 256 512"
 
 // One line per case. A case on another device brings its own prepare.
 static const vs_case cases[] = {
@@ -404,6 +408,25 @@ static const vs_case cases[] = {
      "1x65536x1024 16x65536x1024 64x262144x1024 256x262144x1024 "
      "1024x262144x1024 256x1048576x1024 1024x1048576x1024 256x262144x3072",
      "64x1024x256", vs_bgemm_prepare},
+    // Quantized W4A16 Mixture-of-Experts FFN layers (Qwen3-30B-A3B and
+    // Mixtral-8x7B, decode and prefill) against Apple's fastest passing exact
+    // MPSGraph formulation.
+    {"moe.w4a16.qwen3.decode",
+     "fastest of MPSGraph active-expert UInt4 MoE (L1/L0/exec)",
+     "bm_moe_w4a16 (Qwen3-30B-A3B)", MOE_QWEN3_DECODE_SIZES, "1",
+     vs_moe_prepare},
+    {"moe.w4a16.qwen3.prefill",
+     "fastest of MPSGraph active-expert UInt4 MoE (L1/L0/exec)",
+     "bm_moe_w4a16 (Qwen3-30B-A3B)", MOE_QWEN3_PREFILL_SIZES, "32",
+     vs_moe_prepare},
+    {"moe.w4a16.mixtral.decode",
+     "fastest of MPSGraph active-expert and full-E UInt4 MoE (L1/L0/exec)",
+     "bm_moe_w4a16 (Mixtral-8x7B)", MOE_MIXTRAL_DECODE_SIZES, "1",
+     vs_moe_prepare},
+    {"moe.w4a16.mixtral.prefill",
+     "fastest of MPSGraph active-expert and full-E UInt4 MoE (L1/L0/exec)",
+     "bm_moe_w4a16 (Mixtral-8x7B)", MOE_MIXTRAL_PREFILL_SIZES, "32",
+     vs_moe_prepare},
 };
 
 #define CASE_COUNT (sizeof cases / sizeof cases[0])
