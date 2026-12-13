@@ -293,7 +293,7 @@ if(NOT CMAKE_C_FLAGS MATCHES "-fsanitize" AND NOT BM_SANITIZE)
             $<TARGET_FILE:test_qgemm> $<TARGET_FILE:test_mlops>
             $<TARGET_FILE:test_bgemm> $<TARGET_FILE:test_bitnet>
             $<TARGET_FILE:test_llm> $<TARGET_FILE:test_transformer_bitnet>
-            $<TARGET_FILE:test_llm_bitnet>)
+            $<TARGET_FILE:test_llm_bitnet> $<TARGET_FILE:test_i16gemm>)
   set_tests_properties(sme_streaming_only PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 # The listings under tests/sme say the check itself works: it must reject SVE
@@ -530,3 +530,20 @@ target_link_libraries(test_llm_bitnet PRIVATE
   "-framework Foundation")
 add_test(NAME llm_bitnet_hw COMMAND test_llm_bitnet hw)
 set_tests_properties(llm_bitnet_hw PROPERTIES LABELS hw TIMEOUT 300)
+
+# Int16 SME2 CPU checks cover exact int32 and int64 accumulation, signed
+# extremes and modular wrap, ragged boundaries, multi-pass k, guard canaries,
+# argument validation, busy-pool fallback, and 6-thread concurrency; i16gemm_hw
+# cross-checks against Accelerate cblas_dgemm/cblas_sgemm, MPS, and MPSGraph.
+bm_add_test(test_i16gemm SOURCES test_i16gemm.m)
+target_compile_options(test_i16gemm PRIVATE
+  $<$<COMPILE_LANGUAGE:OBJC>:-fobjc-arc>)
+target_link_libraries(test_i16gemm PRIVATE
+  "-framework Metal"
+  "-framework MetalPerformanceShaders"
+  "-framework MetalPerformanceShadersGraph"
+  "-framework Accelerate"
+  "-framework Foundation")
+set_tests_properties(test_i16gemm PROPERTIES SKIP_RETURN_CODE 77)
+add_test(NAME i16gemm_hw COMMAND test_i16gemm hw)
+set_tests_properties(i16gemm_hw PROPERTIES LABELS hw)
