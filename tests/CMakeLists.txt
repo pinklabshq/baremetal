@@ -294,7 +294,8 @@ if(NOT CMAKE_C_FLAGS MATCHES "-fsanitize" AND NOT BM_SANITIZE)
             $<TARGET_FILE:test_bgemm> $<TARGET_FILE:test_bitnet>
             $<TARGET_FILE:test_llm> $<TARGET_FILE:test_transformer_bitnet>
             $<TARGET_FILE:test_llm_bitnet> $<TARGET_FILE:test_i16gemm>
-            $<TARGET_FILE:test_i16gemm_hetero> $<TARGET_FILE:test_moe>)
+            $<TARGET_FILE:test_i16gemm_hetero> $<TARGET_FILE:test_moe>
+            $<TARGET_FILE:test_llm_moe>)
   set_tests_properties(sme_streaming_only PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 # The listings under tests/sme say the check itself works: it must reject SVE
@@ -583,3 +584,23 @@ target_link_libraries(test_moe PRIVATE
   "-framework Foundation")
 add_test(NAME moe_hw COMMAND test_moe hw)
 set_tests_properties(moe_hw PROPERTIES LABELS hw TIMEOUT 300)
+
+# End-to-end quantized W4A16 sparse MoE LLM checks cover Qwen3/Mixtral
+# descriptor and paged KV validation, overflow checks, and NULL guards
+# (non-hw), plus double-precision reference parity across decoupled q_dim != H
+# with QK-RMSNorm (Qwen3) and equal-dim without QK-RMSNorm (Mixtral), single-
+# and multi-layer prefill/decode/generate, GPU vs HETERO vs AUTO, tied/untied
+# W4A16 & FP16 embeddings and LM head, GPU argmax-only path, paged NATIVE/I8/Q4
+# (including atomic ng == 1 nibble preservation and NaN-poisoned unreferenced
+# slots), private/undersized/out-of-range rejection, MPSGraph parity, and
+# 4-caller TSan concurrency stress (hw).
+bm_add_test(test_llm_moe SOURCES test_llm_moe.m)
+target_compile_options(test_llm_moe PRIVATE
+  $<$<COMPILE_LANGUAGE:OBJC>:-fobjc-arc>)
+target_link_libraries(test_llm_moe PRIVATE
+  "-framework Metal"
+  "-framework MetalPerformanceShaders"
+  "-framework MetalPerformanceShadersGraph"
+  "-framework Foundation")
+add_test(NAME llm_moe_hw COMMAND test_llm_moe hw)
+set_tests_properties(llm_moe_hw PROPERTIES LABELS hw TIMEOUT 300)
