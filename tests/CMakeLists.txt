@@ -294,7 +294,7 @@ if(NOT CMAKE_C_FLAGS MATCHES "-fsanitize" AND NOT BM_SANITIZE)
             $<TARGET_FILE:test_bgemm> $<TARGET_FILE:test_bitnet>
             $<TARGET_FILE:test_llm> $<TARGET_FILE:test_transformer_bitnet>
             $<TARGET_FILE:test_llm_bitnet> $<TARGET_FILE:test_i16gemm>
-            $<TARGET_FILE:test_i16gemm_hetero>)
+            $<TARGET_FILE:test_i16gemm_hetero> $<TARGET_FILE:test_moe>)
   set_tests_properties(sme_streaming_only PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 # The listings under tests/sme say the check itself works: it must reject SVE
@@ -565,3 +565,21 @@ target_link_libraries(test_i16gemm_hetero PRIVATE
   "-framework Foundation")
 add_test(NAME i16gemm_hetero_hw COMMAND test_i16gemm_hetero hw)
 set_tests_properties(i16gemm_hetero_hw PROPERTIES LABELS hw)
+
+# Quantized W4A16 Mixture-of-Experts FFN checks cover descriptor validation,
+# byte-size/overflow invariants, and NULL handling (non-hw), plus double
+# reference across both router modes and equal-logit ties, group sizes
+# 32/64/128, symmetric and affine modes, all decode/prefill token regimes,
+# skewed 0%/100% routing, strict float32 accumulation, GPU/HETERO/AUTO parity,
+# composable 2-block single-CB encode, private/undersized buffer checks,
+# MPSGraph parity, and 4-caller TSan concurrency stress (hw).
+bm_add_test(test_moe SOURCES test_moe.m)
+target_compile_options(test_moe PRIVATE
+  $<$<COMPILE_LANGUAGE:OBJC>:-fobjc-arc>)
+target_link_libraries(test_moe PRIVATE
+  "-framework Metal"
+  "-framework MetalPerformanceShaders"
+  "-framework MetalPerformanceShadersGraph"
+  "-framework Foundation")
+add_test(NAME moe_hw COMMAND test_moe hw)
+set_tests_properties(moe_hw PROPERTIES LABELS hw TIMEOUT 300)
