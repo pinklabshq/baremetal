@@ -91,6 +91,7 @@ set(BAREMETAL_SOURCES
   src/llm_w4a16.m
   src/transformer_bitnet.m
   src/llm_bitnet.m
+  src/sme_i16gemm.c
 )
 
 # One line per tool source file. Each subcommand adds its own cmd_<name>.c.
@@ -138,7 +139,7 @@ set(BM_SOURCES
 # normal mode, which this CPU does not run.
 set_source_files_properties(src/sme.c src/sme_gemm.c src/sme_hgemm.c
   src/sme_bfgemm.c src/sme_igemm.c src/sme_dgemm.c src/sme_qgemm.c
-  src/sme_bgemm.c src/sme_bitnet.c tools/bm/sme_peak.c
+  src/sme_bgemm.c src/sme_bitnet.c src/sme_i16gemm.c tools/bm/sme_peak.c
   PROPERTIES COMPILE_OPTIONS -mcpu=apple-m4)
 
 add_library(baremetal SHARED ${BAREMETAL_SOURCES})

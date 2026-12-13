@@ -207,6 +207,47 @@ bm_status bm_sme_bgemm_f32(const uint32_t *a, const uint32_t *b, float *c,
 bm_status bm_sme_hamming(const uint32_t *a, const uint32_t *b, uint32_t *out,
                          size_t m, size_t n, size_t k_bits, uint32_t threads);
 
+// 1 when this CPU reports FEAT_SME2 with a 64-byte streaming vector and
+// 16-bit signed integer to 32-bit integer outer products
+// (hw.optional.arm.SME_I16I32), else 0.
+int bm_sme_i16i32_present(void);
+
+// 1 when this CPU reports FEAT_SME2 with a 64-byte streaming vector and
+// 16-bit signed integer to 64-bit integer outer products
+// (hw.optional.arm.FEAT_SME_I16I64), else 0.
+int bm_sme_i16i64_present(void);
+
+// C = A * B for row-major signed 16-bit integer matrices A (m by k) and
+// B (k by n) into row-major signed 32-bit integer C (m by n), each densely
+// packed (leading dimension k, n and n), for any shape. Products accumulate as
+// exact 32-bit two's-complement integers in ZA32 tiles with SMOPA.S.
+// threads is 0 for default (bm_sme_i16gemm_default_threads) or 1 to
+// BM_SME_MAX_THREADS. C must not overlap A or B. An m or n of 0 writes nothing,
+// and a k of 0 sets C to zeros.
+// Returns BM_OK; BM_ERR_ARG for a null matrix the shape reads or writes;
+// BM_ERR_RANGE for a thread count past BM_SME_MAX_THREADS or matrix bytes that
+// overflow a size_t; BM_ERR_UNSUPPORTED without FEAT_SME_I16I32; or
+// BM_ERR_MEMORY when scratch buffers cannot be allocated. Every error leaves C
+// untouched.
+bm_status bm_sme_i16gemm_i32(size_t m, size_t n, size_t k, const int16_t *a,
+                             const int16_t *b, int32_t *c, uint32_t threads);
+
+// C = A * B for row-major signed 16-bit integer matrices A (m by k) and
+// B (k by n) into row-major signed 64-bit integer C (m by n), each densely
+// packed (leading dimension k, n and n), for any shape. Products accumulate as
+// exact 64-bit signed integers in ZA64 tiles with SMOPA.D across the full k
+// depth without intermediate truncation or overflow.
+// Argument rules, threading (0 picks bm_sme_i16gemm_i64_default_threads), and
+// error returns match bm_sme_i16gemm_i32 (BM_ERR_UNSUPPORTED without
+// FEAT_SME_I16I64).
+bm_status bm_sme_i16gemm_i64(size_t m, size_t n, size_t k, const int16_t *a,
+                             const int16_t *b, int64_t *c, uint32_t threads);
+
+// The default thread counts bm_sme_i16gemm_i32 and bm_sme_i16gemm_i64 use when
+// passed threads == 0.
+uint32_t bm_sme_i16gemm_default_threads(size_t m, size_t n, size_t k);
+uint32_t bm_sme_i16gemm_i64_default_threads(size_t m, size_t n, size_t k);
+
 #ifdef __cplusplus
 }
 #endif
