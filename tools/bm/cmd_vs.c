@@ -77,6 +77,8 @@ typedef struct vs_case {
 #define HAMMING_SIZES                                                          \
     "256x256x1024 1024x1024x1024 2048x2048x2048 4096x4096x4096 "               \
     "4096x4096x16384 16x65536x1024 1024x65536x1024"
+#define TRANSFORMER_DECODE_SIZES "1x1024 1x4096 1x8192 8x1024 8x4096"
+#define TRANSFORMER_PREFILL_SIZES "128x128 512x512 1024x1024 2048x2048"
 
 // One line per case. A case on another device brings its own prepare.
 static const vs_case cases[] = {
@@ -234,6 +236,16 @@ static const vs_case cases[] = {
     {"sme.hamming",
      "10-core multi-threaded tiled NEON vcntq_u8 popcount",
      "bm_sme_hamming", HAMMING_SIZES, "128x128x256", vs_bgemm_prepare},
+    // End-to-end quantized W4A16 Llama-3 8B Transformer layer (decode and
+    // prefill) against Apple's fastest single-graph MPSGraph quantized layer.
+    {"transformer.w4a16.decode",
+     "fastest of MPSGraph quantized Llama-3 layer (sep/fused L1/L0/exec)",
+     "bm_transformer_w4a16", TRANSFORMER_DECODE_SIZES, "1x128",
+     vs_transformer_prepare},
+    {"transformer.w4a16.prefill",
+     "fastest of MPSGraph quantized Llama-3 layer (sep/fused L1/L0/exec)",
+     "bm_transformer_w4a16", TRANSFORMER_PREFILL_SIZES, "16x16",
+     vs_transformer_prepare},
 };
 
 #define CASE_COUNT (sizeof cases / sizeof cases[0])

@@ -188,4 +188,9 @@ bm_status vs_mlops_prepare(const vs_request *request, vs_pair *pair,
 bm_status vs_bgemm_prepare(const vs_request *request, vs_pair *pair,
                            char *message, size_t message_size);
 
+// End-to-end quantized W4A16 Llama-3 Transformer layer decode and prefill
+// raced head to head against Apple's fastest single-graph MPSGraph layer.
+bm_status vs_transformer_prepare(const vs_request *request, vs_pair *pair,
+                                 char *message, size_t message_size);
+
 #endif
