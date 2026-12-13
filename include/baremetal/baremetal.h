@@ -18,5 +18,6 @@
 #include <baremetal/mlops.h>
 #include <baremetal/transformer.h>
 #include <baremetal/bitnet.h>
+#include <baremetal/llm.h>
 
 #endif

@@ -88,6 +88,7 @@ set(BAREMETAL_SOURCES
   src/sme_bitnet.c
   src/gpu_bitnet.m
   src/bitnet_hetero.m
+  src/llm_w4a16.m
 )
 
 # One line per tool source file. Each subcommand adds its own cmd_<name>.c.
