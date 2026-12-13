@@ -28,8 +28,8 @@ Given input `x[seq_q, H]` (FP16), persistent KV cache `k_cache, v_cache [Hkv, ma
 
 1. **Fused Input RMSNorm + Absmax Quantization**: `(a1_q, s1) = Quant(RMSNorm(x, norm_attn_w, eps), act_mode)` in one single-pass kernel (threadgroup register cache for `H <= 8192`).
 2. **Fused `QKV` Ternary Projection**: `qkv_f32 = BitNet(a1_q, s1, W_qkv_pos, W_qkv_neg, qkv_wsum, qkv_scale)` (`[seq_q, H + 2*Hkv*D]` float32).
-3. **Fused Float32 `QKV` Split + RoPE + KV-Cache Append**: reads `qkv_f32` once, applies `BM_ROPE_HALF_SPLIT` or `BM_ROPE_INTERLEAVED` using precomputed float32 `cos`/`sin` tables, emits `Q[Hq, seq_q, D]` (FP16), appends rotated `K` and `V` at `[pos_offset, pos_offset + seq_q)`, and materializes a contiguous active view when `seq_kv < max_seq_len && Hkv > 1` (zero copy when `seq_kv == max_seq_len` or `Hkv == 1`).
-4. **Causal GQA Attention**: `attn[Hq, seq_q, D] = SDPA(Q, K_active, V_active, 1/sqrt(D), causal = (seq_q > 1))` via `bm_sdpa_encode` (GPU / prefill) or 10-core register-blocked split-KV NEON online-softmax GQA SDPA (CPU `M <= 8` decode).
+3. **Fused Float32 `QKV` Split + RoPE + KV-Cache Append**: reads `qkv_f32` once, applies `BM_ROPE_HALF_SPLIT` or `BM_ROPE_INTERLEAVED` using precomputed float32 `cos`/`sin` tables, emits `Q[Hq, seq_q, D]` (FP16), and appends rotated `K` and `V` directly at `[pos_offset, pos_offset + seq_q)`. Because attention strides directly across `max_seq_len`, no temporary KV-view buffer or prefix-copy pass is ever needed at partial occupancy (`seq_kv < max_seq_len`).
+4. **Zero-Copy Strided Causal GQA Attention**: `attn[Hq, seq_q, D] = SDPA(Q, k_cache, v_cache, kv_stride = max_seq_len, 1/sqrt(D), causal = (seq_q > 1))` via `bm_sdpa_encode_strided` (GPU / prefill) or 10-core register-blocked split-KV NEON online-softmax GQA SDPA (CPU `M <= 8` decode).
 5. **Fused Attention Transpose + Optional SubLN + Absmax Quantization**: `(a_o_q, s_o) = Quant(OptSubLN(transpose(attn), attn_sub_norm_w, eps), act_mode)` in one kernel.
 6. **`O` Ternary Projection**: `o_f32 = BitNet(a_o_q, s_o, W_o_pos, W_o_neg, o_wsum, o_scale)` (`[seq_q, H]` float32).
 7. **Fused Residual + Post-Attention RMSNorm + Absmax Quantization**: `res_mid = x + o_f32` (FP16) and `(a2_q, s2) = Quant(RMSNorm(res_mid, norm_ffn_w, eps), act_mode)` in one kernel.
@@ -113,21 +113,34 @@ All four cases evaluate the full Llama-3 8B BitNet b1.58 layer (`H=4096, I=14336
 
 | Size (`MxC`) | Winning Apple base | Base wall (us) | Ours wall (us) | Hot ratio | Sweep range | Cold ratio | Ours GB/s (`%` of 229) | Apple 32L tok/s | Ours 32L tok/s |
 | --- | --- | ---: | ---: | ---: | --- | ---: | --- | ---: | ---: |
-| `1x1024` | `mps.f16.{l0,exec}.ev` | 2,044.3 | **423.6** | **4.826x** | 4.759–4.958 | **4.950x** | 138.8 (**60.6%**) | 15.3 | **73.8** |
-| `1x4096` | `mps.f16.{exec,l1}.ev` | 2,199.5 | **463.8** | **4.743x** | 4.676–4.824 | **4.437x** | 153.9 (**67.2%**) | 14.2 | **67.4** |
-| `1x8192` | `mps.f16.{exec,l1}.ev` | 2,402.0 | **529.7** | **4.535x** | 4.469–4.570 | **4.316x** | 166.5 (**72.7%**) | 13.0 | **59.0** |
-| `8x1024` | `mps.f16.{l1,l0,exec}.ev` | 2,461.4 | **1,497.1** | **1.644x** | 1.633–1.669 | **1.606x** | 39.4 (17.2%) | 101.6 | **167.0** |
-| `8x4096` | `mps.f16.{exec,l1,l0}.ev` | 2,676.9 | **1,724.8** | **1.552x** | 1.527–1.585 | **1.539x** | 41.4 (18.1%) | 93.4 | **144.9** |
+| `1x1024` | `mps.f16.{exec,l1}.ev` | 2,068.9 | **388.9** | **5.320x** | 5.033–5.369 | **5.112x** | 151.2 (**66.0%**) | 15.1 | **80.4** |
+| `1x4096` | `mps.f16.{l1,l1.ev,exec.ev}` | 2,215.4 | **452.0** | **4.901x** | 4.675–5.151 | **4.868x** | 157.9 (**68.9%**) | 14.1 | **69.1** |
+| `1x8192` | `mps.f16.{exec,l1}.ev` | 2,420.4 | **505.3** | **4.790x** | 4.137–4.847 | **4.680x** | 174.5 (**76.2%**) | 12.9 | **61.8** |
+| `8x1024` | `mps.f16.{l1,exec}.ev` | 2,479.1 | **1,104.0** | **2.246x** | 2.221–2.260 | **2.245x** | 53.4 (23.3%) | 100.8 | **226.5** |
+| `8x4096` | `mps.f16.{l0,exec,l1}.ev` | 2,689.4 | **1,313.3** | **2.048x** | 2.016–2.076 | **2.021x** | 54.4 (23.8%) | 93.0 | **190.4** |
 
 ### 3.2 `transformer.bitnet.a4.decode` (`W1.58A4`)
 
 | Size (`MxC`) | Winning Apple base | Base wall (us) | Ours wall (us) | Hot ratio | Sweep range | Cold ratio | Ours path | Ours GB/s (`%` of 229) | Apple 32L tok/s | Ours 32L tok/s |
 | --- | --- | ---: | ---: | ---: | --- | ---: | --- | --- | ---: | ---: |
-| `1x1024` | `mps.f16.{l0,exec,l1}.ev` | 2,075.7 | **369.1** | **5.623x** | 5.550–5.646 | **5.199x** | CPU NEON | 159.2 (**69.5%**) | 15.1 | **84.7** |
-| `1x4096` | `mps.f16.exec.ev` | 2,212.7 | **447.9** | **4.940x** | 4.909–4.953 | **4.516x** | CPU NEON | 159.4 (**69.6%**) | 14.1 | **69.8** |
-| `1x8192` | `mps.f16.{exec,l0}.ev` | 2,405.1 | **533.1** | **4.512x** | 4.408–4.548 | **4.313x** | GPU CB | 165.4 (**72.2%**) | 13.0 | **58.6** |
-| `8x1024` | `mps.f16.exec.ev` | 2,461.7 | **1,493.5** | **1.648x** | 1.631–1.675 | **1.610x** | GPU CB | 39.4 (17.2%) | 101.6 | **167.4** |
-| `8x4096` | `mps.f16.{l1,l0,exec}.ev` | 2,686.8 | **1,722.3** | **1.560x** | 1.553–1.577 | **1.551x** | GPU CB | 41.4 (18.1%) | 93.0 | **145.2** |
+| `1x1024` | `mps.f16.{exec,l0}.ev` | 2,075.6 | **369.6** | **5.616x** | 5.565–5.661 | **5.190x** | CPU NEON | 159.1 (**69.5%**) | 15.1 | **84.6** |
+| `1x4096` | `mps.f16.{exec,l1}.ev` | 2,235.9 | **449.5** | **4.974x** | 4.918–4.993 | **4.528x** | CPU NEON | 158.8 (**69.3%**) | 14.0 | **69.5** |
+| `1x8192` | `mps.f16.{exec,l1}.ev` | 2,421.7 | **508.6** | **4.762x** | 4.580–4.919 | **4.726x** | GPU CB | 173.3 (**75.7%**) | 12.9 | **61.4** |
+| `8x1024` | `mps.f16.{exec,l1}.ev` | 2,473.2 | **969.9** | **2.550x** | 2.498–2.583 | **2.508x** | GPU CB | 60.7 (26.5%) | 101.1 | **257.8** |
+| `8x4096` | `mps.f16.{exec,l0}.ev` | 2,687.7 | **1,208.4** | **2.224x** | 2.212–2.252 | **2.212x** | GPU CB | 59.1 (25.8%) | 93.0 | **206.9** |
+
+With SWAR popcount `M = 1` GPU decode and 1-simdgroup col-major `BK = 32` batched MMA (`bitnet_gemm_8x32x32`) plus `M <= 8` SWAR popcount on skinny/deep-K shapes (`bitnet_dec_mb_pop_8r`), `W1.58A8` `1x1024` drops to **`388.9 us`** (`5.320x`), `8x1024` jumps to **`1,104.0 us`** (`2.246x`, **`226.5 tok/s`** projected across 32L), and `W1.58A4` `8x1024` reaches **`969.9 us`** (`2.550x`, **`257.8 tok/s`** projected across 32L — overtaking `W4A16`'s `1,137.4 us`).
+
+### 3.2b Zero-copy strided KV-cache benefit at partial occupancy (`max_seq_len = 8192`)
+
+Eliminating the per-layer KV prefix copy via `bm_sdpa_encode_strided(..., max_seq_len, ...)` removes up to **`10.93 ms` per token** during real 32-layer Llama-3.1 8B BitNet generation inside an 8K KV cache (`128,256`-vocab `W4A16` LM head + 2-stage GPU argmax):
+
+| Active `seq_kv` (`max = 8192`) | 1L GPU (us) | Full 32L 8B Wall (ms) | Full 32L 8B tok/s | Gain vs prefix-copy baseline |
+| --- | ---: | ---: | ---: | ---: |
+| `256` | 283.6 | **10.35** | **96.6** (`99.8` GPU) | **1.07x** (`-0.77 ms`) |
+| `1024` | 300.0 | **10.88** | **91.9** | **1.28x** (`-3.09 ms`) |
+| `4096` | 349.9 | **12.43** | **80.5** | **1.88x** (`-10.93 ms`) |
+| `8192` | 413.7 | **14.52** | **68.9** | **1.01x** (full cache) |
 
 ### 3.3 `transformer.bitnet.prefill` (`W1.58A8`)
 
@@ -152,9 +165,11 @@ All four cases evaluate the full Llama-3 8B BitNet b1.58 layer (`H=4096, I=14336
 | Metric (Llama-3 8B layer) | `W4A16` (`gs=64`, `112.1 MiB/L`) | `W1.58A8` (`52.0 MiB/L`) | `W1.58A4` (`52.0 MiB/L`) | `W1.58A4` vs `W4A16` |
 | --- | ---: | ---: | ---: | ---: |
 | Weight memory (32 layers) | 3.50 GiB | **1.63 GiB** | **1.63 GiB** | **2.16x smaller** |
-| Decode `1x1024` (32L tok/s) | 599.2 us (52.2 tok/s) | **423.6 us (73.8 tok/s)** | **369.1 us (84.7 tok/s)** | **1.62x faster** |
-| Decode `1x4096` (32L tok/s) | 648.5 us (48.2 tok/s) | **463.8 us (67.4 tok/s)** | **447.9 us (69.8 tok/s)** | **1.45x faster** |
-| Decode `1x8192` (32L tok/s) | 715.0 us (43.7 tok/s) | **529.7 us (59.0 tok/s)** | **533.1 us (58.6 tok/s)** | **1.34x faster** |
+| Decode `1x1024` (32L tok/s) | 599.2 us (52.2 tok/s) | **388.9 us (80.4 tok/s)** | **369.6 us (84.6 tok/s)** | **1.62x faster** |
+| Decode `1x4096` (32L tok/s) | 648.5 us (48.2 tok/s) | **452.0 us (69.1 tok/s)** | **449.5 us (69.5 tok/s)** | **1.44x faster** |
+| Decode `1x8192` (32L tok/s) | 715.0 us (43.7 tok/s) | **505.3 us (61.8 tok/s)** | **508.6 us (61.4 tok/s)** | **1.41x faster** |
+| Decode `8x1024` (32L tok/s) | 1,137.4 us (219.8 tok/s) | **1,104.0 us (226.5 tok/s)** | **969.9 us (257.8 tok/s)** | **1.17x faster** |
+| Decode `8x4096` (32L tok/s) | 1,360.2 us (183.8 tok/s) | **1,313.3 us (190.4 tok/s)** | **1,208.4 us (206.9 tok/s)** | **1.13x faster** |
 | Prefill `128x128` (TOPS) | 8.58 ms (6.52 TFLOPS) | 8.55 ms (6.56 TOPS) | **4.64 ms (12.10 TOPS)** | **1.85x faster** |
 | Prefill `512x512` (TOPS) | 24.53 ms (9.19 TFLOPS) | **17.66 ms (12.88 TOPS)** | **14.50 ms (15.69 TOPS)** | **1.69x faster** |
 | Prefill `1024x1024` (TOPS) | 45.99 ms (9.90 TFLOPS) | **34.89 ms (13.19 TOPS)** | **28.89 ms (15.93 TOPS)** | **1.59x faster** |
@@ -206,7 +221,7 @@ Standalone warmed benchmark comparing `bm_transformer_bitnet_run(BM_TRANSFORMER_
   - `transformer_bitnet_hw`:
     - Tie-free exact-quantization and all-zero row edge cases (`amax == 0 -> scale == 0`, exact `0.0f` outputs with zero NaNs/Infs; bit-tight Stage 1–3 KV parity `< 5e-4` between GPU and HETERO).
     - 10-configuration matrix vs independent pure-double CPU reference covering `W1.58A8` & `W1.58A4`, `has_sub_norm = 0 & 1`, `D in {64, 128}`, GQA & MHA, `BM_ROPE_HALF_SPLIT` & `BM_ROPE_INTERLEAVED`, in-place `out == x`, ragged `I = 513` scalar streaming tail, and `I = 10240` 2-vector single-pass `swiglu_quant`.
-    - Multi-step autoregressive equivalence (`W1.58A8` and `W1.58A4`): full causal prefill vs prefix + 1-by-1 decode vs chunked prefill.
+    - Multi-step autoregressive equivalence (`W1.58A8` and `W1.58A4`): full causal prefill vs prefix + 1-by-1 decode vs chunked prefill, plus strided partial-occupancy KV-cache tests with `NaN`-poisoned trailing slots `[seq_kv, max_seq_len)` verified untouched after decode and chunked prefill across both `BM_TRANSFORMER_GPU` and `BM_TRANSFORMER_HETERO`.
     - `BM_TRANSFORMER_GPU` vs `BM_TRANSFORMER_HETERO` parity across `M in {1, 8, 33, 128}` (`SubLN = 0 & 1`, both `w_sum != NULL` and auto-computed `w_sum == NULL`).
     - Two-layer stacked single-CB `bm_transformer_bitnet_encode` (both decode and prefill).
     - Direct end-to-end `MPSGraph` parity (`W1.58A8` & `W1.58A4`, decode & prefill, with and without SubLN).

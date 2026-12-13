@@ -69,24 +69,32 @@ Holding all four bit-plane accumulators simultaneously in `za0..za3` for one `16
 | NEON `pack_a4_neon` (`int8 -> 4 planes`) | `4096x4096` | 1 / 4 / 8 | `1.077 / 0.279 / 0.143 ms` | `23.4 / 90.2 / 176.0 GB/s` | Total read+write throughput |
 | NEON `unpack_w_smopa` (`2-bit -> int8`) | `4096x4096` | 1 / 4 / 8 | `0.543 / 0.141 / 0.078 ms` | `30.9 / 118.7 / 216.0 GB/s` | Unpacked output throughput |
 
-### 3.2 Decode (`M = 1`) and Prefill Kernel Shootouts
+### 3.2 Decode (`M = 1`), Batched Decode (`M = 2..16`), and Prefill Kernel Shootouts
 
 | Engine & Variant | Shape | Time | Rate | Notes |
 |---|---:|---:|---:|---|
-| CPU 10-core NEON fused `pop4` (`W1.58A4`) | `1x4096x4096` | `25.0 us` | `167.7 GB/s` | Shipped `W1.58A4` decode (`M <= 4`) |
-| CPU 10-core NEON `sdot` (`W1.58A8`) | `1x4096x4096` | `41.6 us` | `100.7 GB/s` | Shipped `W1.58A8` decode (`M <= 8`) |
+| CPU 10-core NEON fused `pop4` (`W1.58A4`) | `1x4096x4096` | `25.0 us` | `167.7 GB/s` | Shipped `W1.58A4` CPU decode (`M <= 4`) |
+| CPU 10-core NEON `sdot` (`W1.58A8`) | `1x4096x4096` | `41.6 us` | `100.7 GB/s` | Shipped `W1.58A8` CPU decode (`M <= 8`) |
 | CPU 10-core NEON fused `pop8` (`W1.58A8`) | `1x4096x4096` | `49.1 us` | `85.4 GB/s` | Slower than `sdot` |
 | CPU 10-core NEON fused `pop4` (`W1.58A4`) | `1x14336x4096` | `90.3 us` | `162.5 GB/s` | Zero launch overhead |
 | CPU 10-core NEON `sdot` (`W1.58A8`) | `1x14336x4096` | `143.8 us` | `102.1 GB/s` | Zero launch overhead |
-| Metal GPU `0x64006400u` `half2` FMA (batched P15) | `1x4096x4096` | `19.6 us` | `213.7 GB/s` | `bitnet_dec_m1_4r` at P15 (`1578 MHz`) |
-| Metal GPU `0x64006400u` `half2` FMA (batched P15) | `1x14336x4096` | `60.4 us` | `243.2 GB/s` | `98.5%` of `247 GB/s` stream ceiling |
-| Metal GPU `0x64006400u` `half2` FMA (batched P15) | `1x4096x14336` | `65.7 us` | `223.4 GB/s` | Exact zero-shift bit-to-`half2` unpack |
-| Metal GPU `64x64x16` LUT MMA (prefill) | `4096x4096x4096` | `18.74 ms` | `7.34 TOPS` | Branch-free interior, `MTLMathModeSafe` |
-| Metal GPU `64x64x16` `half2` MMA (prefill) | `4096x4096x4096` | `18.78 ms` | `7.32 TOPS` | Matches LUT within `0.3%` |
-| Metal GPU `64x64x32` LUT MMA (prefill) | `4096x4096x4096` | `18.80 ms` | `7.31 TOPS` | Higher smem pressure |
+| Metal GPU `bitnet_dec_m1_pop` (6-bank cold DRAM, `A8` / `A4`) | `1x28672x4096` | `117.9 / 117.8 us` | `250.1 / 250.3 GB/s` | 8r/sg, 2 sg/tg, 1-ptr + 4+4 row stream, SWAR bit-transpose + `popcount` |
+| Metal GPU `bitnet_dec_m1_pop` (6-bank cold DRAM, `A8` / `A4`) | `1x4096x14336` | `63.3 / 62.2 us` | `232.5 / 236.5 GB/s` | Dynamic `simd_all` 4-plane A4 skip; `+9.0%–10.9%` vs `half2` FMA |
+| Metal GPU `bitnet_dec_mb_pop_4r` (4 KiB smem SWAR popcount) | `4x4096x4096` | `54.8 us` | `2.45 TOPS` | `1.57x` faster than `8x32x32` MMA (`2.66x` at `M = 2`) |
+| Metal GPU `bitnet_gemm_8x32x32` (1-sg col-major `BK=32` MMA) | `8x14336x4096` | `189.0 us` | `4.97 TOPS` | 32t/tg, `simdgroup_barrier`, 1 thread per B row (zero duplicate reads) |
+| Metal GPU `bitnet_gemm_8x32x32` (1-sg col-major `BK=32` MMA) | `8x28672x4096` | `331.7 us` | `5.66 TOPS` | `3.2 KiB` 1-buf smem; `+22%` over 2-sg `8x32x32` |
+| Metal GPU `bitnet_gemm_16x32x32` (1-sg col-major `BK=32` MMA) | `16x28672x4096` | `577.4 us` | `6.51 TOPS` | `3.8 KiB` 1-buf smem; `+73%` over legacy `8x32x16` (`3.77 TOPS`) |
+| Metal GPU `bitnet_gemm_32x32x32` (2-buf `BK=32` LUT MMA) | `128x4096x4096` | `670.2 us` | `6.41 TOPS` | `+10.5%` over `32x32x16` (`5.80 TOPS`); halves `w_pos`/`w_neg` reads & barriers |
+| Metal GPU `bitnet_gemm_64x64x16` (2-buf LUT MMA, prefill) | `4096x4096x4096` | `18.74 ms` | `7.34 TOPS` | Branch-free interior, `MTLMathModeSafe` (`64x64x32` regressed smem pressure) |
+
+**Metal GPU Kernel Dispatch Architecture (`src/gpu_bitnet.m`):**
+- **`M == 1` (`bitnet_dec_m1_pop`)**: 64 threads (2 simdgroups, 8 output rows per simdgroup) load 32 `int8` activations per thread (`int4` / `uint4`), perform a 4-stage SWAR `8x8` bit-transpose into 8 bit-planes `ap[0..7]` with uniform-per-block dynamic `simd_all` 4-plane detection (skipping planes `4..7` whenever every activation in the 32-thread block lies in `[-8, +7]`, giving `W1.58A4` exact bit-identical speedups automatically without a separate API flag), and accumulate exact modular `uint` weighted `popcount(w & ap[b])` differences using a single base pointer per simdgroup plus 4+4 row streaming to minimize register pressure on cold DRAM.
+- **`M = 2..4` and skinny/deep-K `M = 5..8` (`bitnet_dec_mb_pop_4r` / `bitnet_dec_mb_pop_8r`)**: 128 threads (4 simdgroups, `BM = 4` tokens, 4 or 8 output rows per simdgroup) collaboratively bit-transpose 32 k-words per token into a `4 KiB` threadgroup tile (`smem_ap[4][8][32]`) with per-token `a4` flags, then stream `(w_pos, w_neg)` once across all 4 tokens (`bitnet_dec_mb_pop_8r` covers `N <= 3072 || K >= 2 * N` for `M = 5..8` and large `N >= 8192` for `M = 2..4`, where popcount's zero-unpack inner loop outperforms MMA).
+- **Wide `M = 5..16` (`bitnet_gemm_8x32x32` & `bitnet_gemm_16x32x32`)**: 1-simdgroup (`32`-thread) `BK = 32` LUT `simdgroup_matrix` kernels synchronized via lightweight `simdgroup_barrier` over a single `3.2 KiB` / `3.8 KiB` threadgroup buffer with col-major `B` (`transpose = false`, avoiding the 6–7% `transpose = true` load penalty on Apple G16). Each of the 32 threads owns one output row `n` and reads each 32-bit `(w_pos, w_neg)` word exactly once (zero duplicate weight reads, halving K-loop iterations vs legacy `BK = 16`). `bitnet_gemm_16x32x32` activates for `M = 9..16, N >= 8192` (`5.81–6.51 TOPS`).
+- **Medium/Large Prefill (`bitnet_gemm_32x32x32` & `bitnet_gemm_64x64x16`)**: `bitnet_gemm_32x32x32` (`BK = 32`, 2-buffered, 4-row band swizzle, `BIT4_LUT`) handles `M = 17..128` (`+10–11%` pure GPU over `32x32x16`), while `bitnet_gemm_64x64x16` handles large `M > 128` (`7.28–7.34 TOPS`).
 
 **Exact GPU Accumulation and Chunk-Flush (`src/gpu_bitnet.m`):**
-For signed `int8` activations (`|a| <= 128`) and ternary weights (`|w| <= 1`), every partial sum up to $K \le 131{,}072$ satisfies $|s| \le 128 \times 131{,}072 = 16{,}777{,}216 = 2^{24}$, which is 100% exact in IEEE-754 `float32` (`simdgroup_matrix<half, 8, 8> -> float`, `MTLMathModeSafe`). Thus every LLM shape with $K \le 131{,}072$ runs with `BITNET_NOCHUNK=1` and zero flush overhead. When $K > 131{,}072$, the runtime switches to `BITNET_NOCHUNK=0` (Strategy B), flushing `simdgroup_matrix` accumulators through threadgroup memory into exact `uint32` wrap-around accumulators every `131,072` k-steps (`1,024` loop iterations in decode), verified bit-exact against scalar `int64` at $K = 131{,}105$ (ragged) and $K = 131{,}112$ (aligned fast path) with adversarial `a = -128, w = -1` (sum `16,781,440 > 2^24`).
+For signed `int8` activations (`|a| <= 128`) and ternary weights (`|w| <= 1`), the popcount decode kernels (`bitnet_dec_m1_pop`, `bitnet_dec_mb_pop_4r`, `bitnet_dec_mb_pop_8r`) accumulate directly in exact modular `uint32` arithmetic with no `2^24` float mantissa boundary at any $K$. For the `simdgroup_matrix<half, 8, 8> -> float` kernels (`8x32x32`, `16x32x32`, `32x32x32`, `64x64x16`), every partial sum up to $K \le 131{,}072$ satisfies $|s| \le 128 \times 131{,}072 = 16{,}777{,}216 = 2^{24}$, which is 100% exact in IEEE-754 `float32` (`MTLMathModeSafe`). Thus every LLM shape with $K \le 131{,}072$ runs with `BITNET_NOCHUNK=1` and zero flush overhead. When $K > 131{,}072$, the runtime switches to `BITNET_NOCHUNK=0` (Strategy B), flushing `simdgroup_matrix` accumulators through threadgroup memory into exact `uint32` wrap-around accumulators every `131,072` k-steps (`4,096` iterations at `BK = 32`, `8,192` iterations at `BK = 16`), verified bit-exact against scalar `int64` across all seven GPU kernels at $K = 131{,}105$ (ragged) and $K = 131{,}112$ (aligned fast path) with adversarial `a = -128, w = -1` (sum `16,781,440 > 2^24`).
 
 **GPU DVFS Note on Single-CB Decode:**
 When timed synchronously one command buffer at a time (`bm vs`), `< 35 us` dispatches leave an inter-CB CPU/GPU gap that keeps macOS DVFS at P0 (`338 MHz`, `4.67x` slower than P15 `1578 MHz`). This affects both our Metal kernels and Apple's `MPS`/`MPSGraph` symmetrically, while CPU 10-core NEON pays zero launch latency and runs at full clock immediately (`25.9 us` for `W1.58A4`, `43.4 us` for `W1.58A8` on `1x4096x4096`).
@@ -98,21 +106,21 @@ All five `bm vs` cases trial nine exact `float32`-output Apple baselines per sha
 
 All 44 default shapes across the five cases passed `check=pass` with `0` exact mismatches, including full `4,194,304`-element exact 3-split checks (`auto`, `640`, `777`) at `2048x2048x2048`.
 
-### 4.1 `gpu.bitnet` (Standalone Metal GPU `W1.58A8`)
+### 4.1 `gpu.bitnet` (Standalone Metal GPU `W1.58A8`, `--sweeps 5 --cold`)
 
-| Shape | Fastest Apple Base | Base Time | Ours Time | Ratio | Ours Rate |
-|---|---|---:|---:|---:|---:|
-| `1x4096x4096` | `mps.f16.ev` | `230.8 us` | `176.5 us` | **`1.31x`** | `23.9 GB/s` (wall) |
-| `1x14336x4096` | `mps.f16.ev` | `534.6 us` | `139.0 us` | **`3.85x`** | `106.1 GB/s` (wall) |
-| `1x4096x14336` | `mps.f16.ev` | `537.9 us` | `141.5 us` | **`3.80x`** | `104.0 GB/s` (wall) |
-| `8x4096x4096` | `mps.f16.ev` | `362.0 us` | `389.3 us` | `0.93x` | `127.8 us` GPU (`3.94x` vs `503.4 us` base GPU) |
-| `128x4096x4096` | `mps.f16.ev` | `0.841 ms` | `0.775 ms` | **`1.09x`** | `5.54 TOPS` |
-| `512x4096x4096` | `mps.f16.ev` | `2.570 ms` | `2.546 ms` | **`1.01x`** | `6.75 TOPS` |
-| `2048x4096x4096` | `mps.f16.ev` | `9.651 ms` | `9.546 ms` | **`1.01x`** | `7.20 TOPS` |
-| `4096x4096x4096` | `mps.f16.ev` | `19.845 ms` | `18.873 ms` | **`1.05x`** | `7.28 TOPS` |
-| `4097x4097x4096` | `mps.f16.ev` | `19.286 ms` | `19.540 ms` | `0.99x` | `7.04 TOPS` |
+| Shape | Fastest Apple Base | Base Time | Ours Time | Hot Ratio | Sweep Range | Cold Ratio | Ours Rate |
+|---|---|---:|---:|---:|---|---:|---:|
+| `1x4096x4096` | `mps.f16.ev` | `230.4 us` | `166.1 us` | **`1.387x`** | `1.376–1.398` | **`2.140x`** | `25.3 GB/s` hot / `38.7 GB/s` cold |
+| `1x14336x4096` | `mps.f16.ev` | `545.0 us` | `132.5 us` | **`4.115x`** | `4.085–4.189` | **`3.796x`** | `111.3 GB/s` (wall) |
+| `1x4096x14336` | `mps.f16.ev` | `547.3 us` | `137.2 us` | **`3.990x`** | `3.182–3.995` | **`3.694x`** | `107.2 GB/s` (wall) |
+| `8x4096x4096` | `mps.f16.ev` | `391.6 us` | `315.5 us` | **`1.241x`** | `1.098–1.244` | **`1.276x`** | `98.7 us` GPU (`2.72 TOPS`) |
+| `128x4096x4096` | `mps.f16.ev` | `0.843 ms` | `0.775 ms` | **`1.087x`** | `1.085–1.090` | **`1.057x`** | `5.54 TOPS` |
+| `512x4096x4096` | `mps.f16.ev` | `2.571 ms` | `2.516 ms` | **`1.022x`** | `1.013–1.024` | **`1.015x`** | `6.83 TOPS` |
+| `2048x4096x4096` | `mps.f16.ev` | `9.656 ms` | `9.552 ms` | **`1.011x`** | `1.009–1.011` | **`1.009x`** | `7.20 TOPS` |
+| `4096x4096x4096` | `mps.f16.ev` | `19.867 ms` | `18.891 ms` | **`1.052x`** | `1.051–1.052` | **`1.052x`** | `7.28 TOPS` |
+| `4097x4097x4096` | `mps.f16.ev` | `19.285 ms` | `19.557 ms` | `0.986x` | `0.986–0.987` | `0.986x` | `7.03 TOPS` |
 
-Against `MPSGraph` `UInt4` (`mpsg.l1.ev` / `mpsg.l0.ev`), `gpu.bitnet` is `16.4x–16.7x` faster on `1x14336x4096` / `1x4096x14336` decode (`139–141 us` vs `2,321–2,325 us`) and `1.22x` faster on `4096^3` prefill (`18.87 ms` vs `23.08 ms`).
+Against `MPSGraph` `UInt4` (`mpsg.l1.ev` / `mpsg.l0.ev`), `gpu.bitnet` is `16.9x–17.6x` faster on `1x14336x4096` / `1x4096x14336` decode (`132.5–137.2 us` vs `2,323–2,336 us`) and `1.22x` faster on `4096^3` prefill (`18.89 ms` vs `23.06 ms`). On `8x4096x4096`, the 1-simdgroup `BK = 32` kernel flips a prior `0.93x` trailing wall time into a **`1.241x` hot / `1.276x` cold** win over Apple's `MPSMatrixMultiplication`.
 
 ### 4.2 `sme.bitnet` (`W1.58A8`) and `sme.bitnet.a4` (`W1.58A4`, Standalone CPU SME2 + NEON)
 

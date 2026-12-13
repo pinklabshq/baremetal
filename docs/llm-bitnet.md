@@ -85,7 +85,10 @@ Key findings:
 - **Stacking gain**: folding `L + 2` separate Metal command buffers into one `MTLCommandBuffer` reclaims **`1.35 ms`** on 1B (`1.46x`), **`2.40 ms`** on 3B (`1.41x`), and **`2.66 ms`** on 8B (`1.24x`).
 - **Tied `W4A16` vs tied `FP16` LM head (1B `1x4096`)**: quantizing the tied `[128256, 2048]` table from FP16 (`501.0 MiB`) to `W4A16` (`135.0 MiB`) accelerates full 1B decode from `5.118 ms` (`195.4 tok/s`) to **`3.386 ms` (`295.4 tok/s`, `1.51x` faster)** and cuts total model footprint from `733 MiB` to **`367 MiB`**.
 - **Fused 2-stage GPU argmax**: scanning `128,256` FP16 logits resident in GPU L2/SLC immediately after the LM head adds `<= 16 us` (`0.09%–0.55%` of total step time) while returning only 4 bytes to the host.
-- **Note on partial KV occupancy (`seq_kv < max_seq_len`)**: when `pos_offset + seq_q < max_seq_len`, `bm_transformer_bitnet` currently materializes a contiguous `[Hkv, seq_kv, D]` active view per layer (`~0.68 ms` across 16L on 1B at `1024/4096`, `~2.46 ms` across 32L on 8B at `1024/8192`). When `max_seq_len == seq_kv`, KV buffers are read directly with zero copy.
+- **Zero-copy strided KV caches at partial occupancy (`seq_kv < max_seq_len`)**: `bm_transformer_bitnet` passes `kv_stride = max_seq_len` directly into `bm_sdpa_encode_strided`, completely eliminating per-layer KV prefix copies across all `L` layers during autoregressive generation. Inside a fixed `max_seq_len = 8192` KV cache (`128,256`-vocab `W4A16` LM head + 2-stage GPU argmax), single-token latency scales strictly with active `seq_kv`:
+  - **Llama-3.2 1B (16L)**: `seq_kv = 256` -> **`2.71–2.76 ms` (`362–369 tok/s`, GPU `2.43 ms` = `411 tok/s`)**; `seq_kv = 1024` -> **`2.85–2.99 ms` (`334–351 tok/s`, `1.25x` faster vs prefix copy)**; `seq_kv = 4096` -> **`3.37–3.56 ms` (`281–297 tok/s`, `1.84x` faster)**.
+  - **Llama-3.2 3B (28L)**: `seq_kv = 256` -> **`5.38–5.69 ms` (`176–186 tok/s`, `1.14x`)**; `seq_kv = 1024` -> **`5.83–6.16 ms` (`162–172 tok/s`, `1.42x`)**; `seq_kv = 4096` -> **`7.40–7.69 ms` (`130–135 tok/s`, `2.28x` faster)**.
+  - **Llama-3.1 8B (32L)**: `seq_kv = 256` -> **`10.35 ms` (`96.6 tok/s`, GPU `10.02 ms` = `99.8 tok/s`, `1.07x`)**; `seq_kv = 1024` -> **`10.88 ms` (`91.9 tok/s`, `1.28x`)**; `seq_kv = 4096` -> **`12.43 ms` (`80.5 tok/s`, `1.88x` faster, `-10.93 ms/tok`)**; `seq_kv = 8192` -> **`14.52 ms` (`68.9 tok/s`)**.
 
 ### 2.4 Full 16-layer Llama-3.2 1B prefill `GPU` vs `HETERO` crossover
 
@@ -123,16 +126,16 @@ All four cases run the complete 16-layer Llama-3.2 1B BitNet b1.58 model (`L=16,
 
 | Case | Size (`MxC`) | Winning Apple base | Base (ms) | Ours (ms) | **Hot ratio** | 5-sweep range | **Cold ratio** | Apple tok/s | **Ours tok/s (hot/cold)** | `max_err` / `mae` / `argmax` |
 | --- | --- | --- | ---: | ---: | ---: | --- | ---: | ---: | --- | --- |
-| `llm.bitnet.decode` | `1x512` | `stk.l1.ev,stk.l0.ev,full.exec` | 15.127 | **2.795** | **5.412x** | 5.362–5.512 | **5.444x** | 66.1 | **357.8 / 359.8** | `1.38e-2` / `2.12e-3` / `19175` exact |
-| `llm.bitnet.decode` | `1x1024` | `stk.l0.ev` | 15.488 | **2.932** | **5.282x** | 5.243–5.304 | **5.355x** | 64.6 | **341.0 / 343.4** | `1.30e-2` / `2.20e-3` / `92648` exact |
-| `llm.bitnet.decode` | `1x4096` | `full.l0,full.exec.ev` | 16.681 | **3.409** | **4.893x** | 4.859–5.110 | **4.872x** | 59.9 | **293.3 / 293.3** | `1.18e-2` / `2.08e-3` / `123646` exact |
-| `llm.bitnet.decode` | `8x1024` | `stk.l0.ev,full.exec.ev` | 17.219 | **10.821** | **1.591x** | 1.576–1.608 | **1.585x** | 464.6 | **739.3 / 739.7** | `1.18e-2` / `1.92e-3` / `83019` exact |
-| `llm.bitnet.a4.decode` | `1x512` | `stk.l1.ev,stk.l0.ev` | 15.132 | **2.790** | **5.423x** | 5.404–5.451 | **5.454x** | 66.1 | **358.4 / 361.2** | `7.61e-2` / `1.25e-2` / `18384` exact |
-| `llm.bitnet.a4.decode` | `1x1024` | `stk.l0.ev,stk.l1.ev` | 15.501 | **2.939** | **5.274x** | 5.256–5.316 | **5.304x** | 64.5 | **340.2 / 341.4** | `6.75e-2` / `1.20e-2` / `123961` exact |
-| `llm.bitnet.a4.decode` | `1x4096` | `full.exec.ev,stk.l0.ev` | 16.640 | **3.413** | **4.876x** | 4.811–4.928 | **4.869x** | 60.1 | **293.0 / 293.1** | `7.62e-2` / `1.26e-2` / `73807` exact |
-| `llm.bitnet.a4.decode` | `8x1024` | `full.exec.ev,stk.l0.ev` | 17.147 | **10.821** | **1.585x** | 1.575–1.590 | **1.588x** | 466.5 | **739.3 / 739.3** | `8.73e-2` / `1.43e-2` / `112602` exact |
+| `llm.bitnet.decode` | `1x512` | `stk.l0.ev,stk.l1.ev` | 15.068 | **2.761** | **5.458x** | 5.441–5.513 | **5.493x** | 66.4 | **362.2 / 364.2** | `1.38e-2` / `2.12e-3` / `19175` exact |
+| `llm.bitnet.decode` | `1x1024` | `stk.l1.ev,stk.l0.ev` | 15.420 | **2.920** | **5.282x** | 5.263–5.310 | **5.356x** | 64.9 | **342.5 / 345.8** | `1.30e-2` / `2.20e-3` / `92648` exact |
+| `llm.bitnet.decode` | `1x4096` | `full.exec.ev,stk.l0.ev` | 16.587 | **3.466** | **4.785x** | 4.758–4.842 | **4.835x** | 60.3 | **288.5 / 291.3** | `1.18e-2` / `2.08e-3` / `123646` exact |
+| `llm.bitnet.decode` | `8x1024` | `full.exec.ev,stk.l0.ev,stk.l1.ev` | 17.185 | **7.560** | **2.273x** | 2.256–2.307 | **2.295x** | 465.5 | **1,058.2 / 1,071.4** | `1.18e-2` / `1.92e-3` / `83019` exact |
+| `llm.bitnet.a4.decode` | `1x512` | `stk.l1.ev,stk.l0.ev` | 15.133 | **2.686** | **5.634x** | 5.602–5.707 | **5.660x** | 66.1 | **372.3 / 373.6** | `7.61e-2` / `1.25e-2` / `18384` exact |
+| `llm.bitnet.a4.decode` | `1x1024` | `stk.l1.ev,stk.l0.ev` | 15.467 | **2.840** | **5.445x** | 5.446–5.467 | **5.492x** | 64.7 | **352.1 / 354.3** | `6.75e-2` / `1.20e-2` / `123961` exact |
+| `llm.bitnet.a4.decode` | `1x4096` | `full.exec.ev,stk.l1.ev,stk.l0.ev` | 16.638 | **3.386** | **4.914x** | 4.866–4.936 | **4.991x** | 60.1 | **295.3 / 299.8** | `7.62e-2` / `1.26e-2` / `73807` exact |
+| `llm.bitnet.a4.decode` | `8x1024` | `full.exec.ev,stk.l0.ev,stk.l1.ev` | 17.157 | **6.682** | **2.568x** | 2.523–2.592 | **2.607x** | 466.3 | **1,197.2 / 1,212.8** | `8.73e-2` / `1.43e-2` / `112602` exact |
 
-Apple's 16-layer `MPSGraph` FP16-ternary model must read `1.82 GiB` of unpacked FP16 weights per token (8x larger than 2-bit bitplanes) plus the `135 MiB` LM head (`~15.1–16.7 ms` per token, `60–66 tok/s`). Our `1-CB` stacked 2-bit ternary engine reads only `367 MiB + KV`, sustaining **`293–361 tok/s`** (`4.87x–5.45x` faster than Apple) on single-token decode and **`739 tok/s`** (`1.59x`) on batch-8 decode.
+Apple's 16-layer `MPSGraph` FP16-ternary model must read `1.82 GiB` of unpacked FP16 weights per token (8x larger than 2-bit bitplanes) plus the `135 MiB` LM head (`~15.1–16.6 ms` per token, `60–66 tok/s`). Our `1-CB` stacked 2-bit ternary engine reads only `367 MiB + KV`, sustaining **`289–374 tok/s`** (`4.79x–5.66x` faster than Apple) on single-token decode and **`1,058–1,071 tok/s`** (`2.27x–2.30x`, `W1.58A8`) / **`1,197–1,213 tok/s`** (`2.57x–2.61x`, `W1.58A4`) on batch-8 decode.
 
 ### 4.2 Prefill: `llm.bitnet.prefill` (`W1.58A8`) & `llm.bitnet.a4.prefill` (`W1.58A4`) (`--reps 6 --sweeps 5 --cold`)
 
@@ -192,7 +195,7 @@ Continuous autoregressive single-token generation on the full 32-layer Llama-3.1
 | `50.0–55.0` | 398 | 79.5 | 203.8 |
 | **Total (`60.01 s`)** | **`4,774`** | **Initial `79.7` / Steady `79.5` (`99.8%` kept, mean `79.6 tok/s`)** | **`204.1 GB/s` (`12.25 TB` read)** |
 
-Full end-to-end `bm_llm_bitnet_generate(8B, 64-tok prompt -> 64 generated tokens)` also ran cleanly (`status=ok`, prefill `144.1 ms` / `444 tok/s`, decode 63 steps `675.2 ms` / `93.3 tok/s`).
+Full end-to-end `bm_llm_bitnet_generate(8B, 64-tok prompt -> 64 generated tokens)` also ran cleanly (`status=ok`, prefill `144.1 ms` / `444 tok/s`, decode 63 steps `675.2 ms` / `93.3 tok/s`). In a 20-second real sequential-KV generation run inside a `max_seq_len = 4096` cache (`pos = 256 -> ~2050`, writing each step's KV pair and running the full 128k LM head + argmax via zero-copy strided FlashDecoding), 32-layer Llama-3.1 8B sustained **`87.7 tok/s`** (`1,754` tokens, `91.3 -> 85.5 tok/s` tracking KV growth) in `W1.58A8` and **`89.8 tok/s`** (`1,796` tokens, `91.5 -> 90.3 tok/s`) in `W1.58A4` with zero thermal throttling.
 
 ---
 

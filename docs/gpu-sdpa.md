@@ -7,16 +7,17 @@
 Contiguous row-major 4D buffers:
 
 - `Q`, `O`: `[batch, heads_q, seq_q, head_dim]`
-- `K`, `V`: `[batch, heads_kv, seq_kv, head_dim]`
+- `K`, `V`: `[batch, heads_kv, seq_kv, head_dim]` (contiguous) or `[batch, heads_kv, kv_stride, head_dim]` (strided KV cache, reading active prefix `[0, seq_kv)` per head)
 
-Key contracts (`bm_sdpa_desc` and `bm_sdpa_plan_make`):
+Key contracts (`bm_sdpa_desc`, `bm_sdpa_plan_make`, and strided entry points `bm_sdpa_plan_make_strided`, `bm_sdpa_encode_strided`, `bm_sdpa_run_strided`):
 
 - Supported `head_dim`: `64` and `128`.
 - Supported dtypes: `BM_SDPA_F32`, `BM_SDPA_F16`, `BM_SDPA_BF16`.
 - Grouped-Query Attention (GQA): any positive integer ratio `heads_q / heads_kv` (`heads_q % heads_kv == 0`).
+- Zero-copy strided KV caches: passing `kv_stride = 0` uses contiguous `seq_kv`; passing `kv_stride >= seq_kv` (up to `INT32_MAX`, with overflow-checked `plan.kv_bytes`) strides `K` and `V` head offsets directly across `kv_stride` (`[batch, heads_kv, max_seq_len, head_dim]`) while keeping all bounds and causal checks on `seq_kv`. `bm_sdpa_desc` and `bm_sdpa_plan` struct layouts are unchanged, and `kv_stride` only enters head base-pointer setup outside the inner attention loops (zero extra inner-loop instructions).
 - Causal alignment (`causal != 0`): bottom-right KV-cache alignment where query position `i` attends to key indices `j <= i + (seq_kv - seq_q)` (requires `seq_kv >= seq_q`). For square prefill (`seq_q == seq_kv`) this reduces to `j <= i`; for single-token decode (`seq_q == 1`) query `0` attends to all `0 .. seq_kv - 1`.
 - Zero allocation and zero compilation on timed calls: `bm_sdpa_prepare` pre-compiles and caches Metal compute pipelines and private split-KV scratch storage inside `bm_sdpa_engine`.
-- Strict argument validation: `BM_ERR_ARG` on `NULL` handles, zero dimensions, non-divisible GQA head counts, unsupported `head_dim` or `dtype`, non-finite or non-positive `scale`, `causal && seq_q > seq_kv`, byte-size multiplication overflow, or undersized `MTLBuffer` lengths.
+- Strict argument validation: `BM_ERR_ARG` on `NULL` handles, zero dimensions, non-divisible GQA head counts, unsupported `head_dim` or `dtype`, non-finite or non-positive `scale`, `causal && seq_q > seq_kv`, invalid `kv_stride` (`0 < kv_stride < seq_kv` or `kv_stride > INT32_MAX`), byte-size multiplication overflow, or undersized `MTLBuffer` lengths.
 
 ## Apple macOS 27.2 `MPSGraph` Baseline Characterization
 
@@ -160,6 +161,6 @@ Twenty shapes drawn from `random.Random(66)` (`Hq in {4,8,16,32}`, GQA ratios `{
 
 ## Verification
 
-- `test_sdpa`: non-hardware descriptor validation, overflow guards, and prefill/split-KV planner invariants.
-- `sdpa_hw`: double-precision CPU reference parity across `FP32`, `FP16`, and `BF16`, `D = 64` and `128`, ragged sequence lengths `1..2049`, KV-cache prefix alignment (`seq_q < seq_kv`), GQA ratios `1..8`, `batch = 1..3`, large-logit (`-30` to `+40`) online-softmax rescaling stress, all-zero and all-negative inputs, causal row-0 identity check, undersized `MTLBuffer` rejection, and direct `MPSGraph` cross-checks.
+- `test_sdpa`: non-hardware descriptor validation, strided `kv_stride` validation (`0`, `seq_kv`, `> seq_kv`, `< seq_kv`, overflow), and prefill/split-KV planner invariants.
+- `sdpa_hw`: double-precision CPU reference parity across `FP32`, `FP16`, and `BF16`, `D = 64` and `128`, ragged sequence lengths `1..2049`, KV-cache prefix alignment (`seq_q < seq_kv`), strided KV caches with `NaN`-poisoned trailing slots `[seq_kv, kv_stride)` across prefill and split-KV decode (proving zero reads past `seq_kv` and untouched sentinels), GQA ratios `1..8`, `batch = 1..3`, large-logit (`-30` to `+40`) online-softmax rescaling stress, all-zero and all-negative inputs, causal row-0 identity check, undersized `MTLBuffer` rejection, and direct `MPSGraph` cross-checks.
 - `bm vs --corrupt ours` and `--corrupt base`: inject a `NaN` into element `0` of the targeted output buffer before verification and exit `1` on all four `gpu.sdpa.*` cases.
