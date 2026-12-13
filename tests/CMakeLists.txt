@@ -295,7 +295,8 @@ if(NOT CMAKE_C_FLAGS MATCHES "-fsanitize" AND NOT BM_SANITIZE)
             $<TARGET_FILE:test_llm> $<TARGET_FILE:test_transformer_bitnet>
             $<TARGET_FILE:test_llm_bitnet> $<TARGET_FILE:test_i16gemm>
             $<TARGET_FILE:test_i16gemm_hetero> $<TARGET_FILE:test_moe>
-            $<TARGET_FILE:test_llm_moe> $<TARGET_FILE:test_spec_decode>)
+            $<TARGET_FILE:test_llm_moe> $<TARGET_FILE:test_spec_decode>
+            $<TARGET_FILE:test_fft>)
   set_tests_properties(sme_streaming_only PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 # The listings under tests/sme say the check itself works: it must reject SVE
@@ -620,3 +621,23 @@ target_link_libraries(test_spec_decode PRIVATE
   "-framework Foundation")
 add_test(NAME spec_decode_hw COMMAND test_spec_decode hw)
 set_tests_properties(spec_decode_hw PROPERTIES LABELS hw TIMEOUT 300)
+
+# Single-precision 1D and 2D FFT checks cover descriptor/overflow validation,
+# pure-double naive DFT exactness, double-precision vDSP parity up to 1M,
+# Parseval energy conservation, forward+inverse invertibility, in-place and
+# multi-thread parity, range slicing, and 4-thread CPU TSan stress (non-hw);
+# fft_hw covers all Metal GPU 1D/R2C/C2R/2D kernel tiers up to 4M and 4096^2,
+# non-zero byte offsets with guard canaries, Apple MPSGraph parity, whole-
+# machine hetero/auto parity, strict private/undersized buffer checks, and
+# 4-caller shared-handle TSan concurrency stress.
+bm_add_test(test_fft SOURCES test_fft.m)
+target_compile_options(test_fft PRIVATE
+  $<$<COMPILE_LANGUAGE:OBJC>:-fobjc-arc>)
+target_link_libraries(test_fft PRIVATE
+  "-framework Metal"
+  "-framework MetalPerformanceShaders"
+  "-framework MetalPerformanceShadersGraph"
+  "-framework Accelerate"
+  "-framework Foundation")
+add_test(NAME fft_hw COMMAND test_fft hw)
+set_tests_properties(fft_hw PROPERTIES LABELS hw TIMEOUT 120)
