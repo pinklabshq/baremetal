@@ -90,6 +90,7 @@ set(BAREMETAL_SOURCES
   src/bitnet_hetero.m
   src/llm_w4a16.m
   src/transformer_bitnet.m
+  src/llm_bitnet.m
 )
 
 # One line per tool source file. Each subcommand adds its own cmd_<name>.c.
