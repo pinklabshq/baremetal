@@ -898,7 +898,9 @@ static void neon_pop4_range(const neon_decode_job *job, size_t n0, size_t n1)
                 d3 += __builtin_popcount(ap3[full_words] & pv) -
                       __builtin_popcount(ap3[full_words] & nv);
             }
-            store_elem(job, 0u, j, d0 + (d1 << 1) + (d2 << 2) - (d3 << 3));
+            store_elem(job, 0u, j,
+                       (int32_t)((uint32_t)d0 + ((uint32_t)d1 << 1) +
+                                 ((uint32_t)d2 << 2) - ((uint32_t)d3 << 3)));
         }
         return;
     }
@@ -961,7 +963,9 @@ static void neon_pop4_range(const neon_decode_job *job, size_t n0, size_t n1)
                     }
                 }
                 store_elem(job, m0 + r, j,
-                           d[0] + (d[1] << 1) + (d[2] << 2) - (d[3] << 3));
+                           (int32_t)((uint32_t)d[0] + ((uint32_t)d[1] << 1) +
+                                     ((uint32_t)d[2] << 2) -
+                                     ((uint32_t)d[3] << 3)));
             }
         }
     }

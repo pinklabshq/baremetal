@@ -347,10 +347,14 @@ bm_status bm_bitnet_hetero_run(bm_bitnet_hetero *h, uint32_t m, uint32_t n,
     id<MTLBuffer> brs = (__bridge id<MTLBuffer>)row_scales_buf;
     id<MTLBuffer> bc = (__bridge id<MTLBuffer>)c_buf;
 
+    const uint64_t mn = (uint64_t)m * (uint64_t)n;
+    if (mn > UINT64_MAX / 4ull) {
+        return BM_ERR_RANGE;
+    }
     const uint64_t kw = (uint64_t)bm_bitnet_k_words(k);
     const uint64_t a_bytes = (uint64_t)m * (uint64_t)k;
     const uint64_t w_bytes = (uint64_t)n * kw * 4ull;
-    const uint64_t c_bytes = (uint64_t)m * (uint64_t)n * 4ull;
+    const uint64_t c_bytes = mn * 4ull;
     const uint64_t rs_bytes = (uint64_t)m * 4ull;
 
     // Enforce unified MTLStorageModeShared contract on EVERY operand and EVERY
@@ -436,11 +440,16 @@ bm_status bm_bitnet_hetero_run(bm_bitnet_hetero *h, uint32_t m, uint32_t n,
             if (status != BM_OK) {
                 return status;
             }
+            // Serialize event value assignment and command-buffer commit so
+            // monotonic signal values match FIFO execution order on h->queue
+            // even under concurrent callers sharing one handle.
+            pthread_mutex_lock(&h->lock);
             sig = atomic_fetch_add_explicit(&h->signal, 1ull,
                                             memory_order_relaxed) +
                   1ull;
             [cb encodeSignalEvent:h->event value:sig];
             [cb commit];
+            pthread_mutex_unlock(&h->lock);
             commit_ns = bm_cpu_now_ns();
         }
 

@@ -706,9 +706,10 @@ static void test_gpu_and_hetero_shapes(id<MTLDevice> dev, id<MTLCommandQueue> q)
         {16, 65, 97},    // gemm_8x32 M=16
         {17, 65, 131},   // gemm_32x32
         {65, 129, 257},  // gemm_32x32
-        {193, 257, 129}, // gemm_64x64 unaligned K & ragged M,N
-        {256, 256, 256}, // gemm_64x64 aligned fast path
-        {257, 257, 512}, // gemm_64x64 aligned K, ragged M,N
+        {193, 257, 129}, // gemm_32x32 unaligned K & ragged M,N
+        {256, 256, 256}, // gemm_32x32 aligned
+        {576, 576, 256}, // gemm_64x64 aligned fast path (9x9=81 >= 80 tiles)
+        {577, 577, 129}, // gemm_64x64 ragged M,N & unaligned K (10x10=100 tiles)
     };
 
     for (size_t si = 0; si < sizeof shapes / sizeof shapes[0]; si++) {
@@ -850,8 +851,7 @@ static void test_gpu_chunk_flush_k131105(id<MTLDevice> dev,
         {2, 9},     // dec_mbatch
         {8, 33},    // gemm_8x32x16
         {33, 33},   // gemm_32x32x16
-        {129, 129}, // gemm_64x64x16 (M > 128 -> hits 64x64x16? Wait: tm64*tn64=9<40!)
-        {385, 449}, // gemm_64x64x16 (tm64=7, tn64=8 -> 56 >= 40 tiles!)
+        {577, 577}, // gemm_64x64x16 ragged (tm64=10, tn64=10 -> 100 >= 80 tiles)
     };
 
     for (size_t si = 0; si < sizeof shapes / sizeof shapes[0]; si++) {
@@ -903,8 +903,8 @@ static void test_gpu_chunk_flush_k131105(id<MTLDevice> dev,
         CHECK(mismatches == 0);
 
         // Also check Hetero split across GPU + CPU on the largest chunk-flush case!
-        if (m == 385u) {
-            bm_bitnet_hetero_set_split(het, 192u);
+        if (m == 577u) {
+            bm_bitnet_hetero_set_split(het, 320u);
             memset(bc.contents, 0, (size_t)m * n * 4u);
             CHECK(bm_bitnet_hetero_run(het, m, n, k, BM_BITNET_A8,
                                        (__bridge void *)ba, 0,
@@ -927,10 +927,11 @@ static void test_gpu_chunk_flush_k131105(id<MTLDevice> dev,
         }
     }
 
-    // Also prove aligned fast-path 64x64x16 chunk-flush (m=384, n=448, k=131112,
-    // divisible by 8 so aligned_a == true, with partial final word rem=8).
+    // Also prove aligned fast-path 64x64x16 chunk-flush (m=576, n=576, k=131112,
+    // tm64*tn64 = 9*9 = 81 >= 80, divisible by 8 so aligned_a == true, with
+    // partial final word rem=8).
     {
-        const uint32_t m = 384u, n = 448u, ka = 131112u;
+        const uint32_t m = 576u, n = 576u, ka = 131112u;
         const uint32_t kwa = (uint32_t)bm_bitnet_k_words(ka);
         id<MTLBuffer> ba = alloc_shared(dev, (size_t)m * ka);
         id<MTLBuffer> bwp = alloc_shared(dev, (size_t)n * kwa * 4u);
@@ -1067,6 +1068,13 @@ static void test_private_buffer_and_bounds_rejection(id<MTLDevice> dev,
                                0, (__bridge void *)swp, 0, (__bridge void *)swn,
                                0, NULL, NULL, 0, 1.0f, (__bridge void *)sc, 0,
                                0, NULL) == BM_ERR_ARG);
+    // Overflow guard on m * n * 4 bytes.
+    bm_bitnet_hetero_set_split(het, 0u);
+    CHECK(bm_bitnet_hetero_run(het, 0x80000000u, 0x80000000u, 32u, BM_BITNET_A8,
+                               (__bridge void *)sa, 0, (__bridge void *)swp, 0,
+                               (__bridge void *)swn, 0, NULL, NULL, 0, 1.0f,
+                               (__bridge void *)sc, 0, 0, NULL) ==
+          BM_ERR_RANGE);
 
     bm_bitnet_hetero_free(het);
 }

@@ -1084,7 +1084,11 @@ bm_status bm_gpu_bitnet_encode(bm_gpu_bitnet *eng, void *command_buffer,
     id<MTLBuffer> brs = (__bridge id<MTLBuffer>)row_scales_buf;
     id<MTLBuffer> bc = (__bridge id<MTLBuffer>)c_buf;
 
-    const uint64_t c_bytes = (uint64_t)m * (uint64_t)n * 4ull;
+    const uint64_t mn = (uint64_t)m * (uint64_t)n;
+    if (mn > UINT64_MAX / 4ull) {
+        return BM_ERR_RANGE;
+    }
+    const uint64_t c_bytes = mn * 4ull;
     if ((c_off & 3u) != 0u || buf_range_bad(bc, c_off, c_bytes)) {
         return BM_ERR_ARG;
     }
