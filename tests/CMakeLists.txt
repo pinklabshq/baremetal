@@ -291,7 +291,8 @@ if(NOT CMAKE_C_FLAGS MATCHES "-fsanitize" AND NOT BM_SANITIZE)
             $<TARGET_FILE:test_hgemm> $<TARGET_FILE:test_bfgemm>
             $<TARGET_FILE:test_igemm> $<TARGET_FILE:test_dgemm>
             $<TARGET_FILE:test_qgemm> $<TARGET_FILE:test_mlops>
-            $<TARGET_FILE:test_bgemm> $<TARGET_FILE:test_bitnet>)
+            $<TARGET_FILE:test_bgemm> $<TARGET_FILE:test_bitnet>
+            $<TARGET_FILE:test_llm>)
   set_tests_properties(sme_streaming_only PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 # The listings under tests/sme say the check itself works: it must reject SVE
@@ -480,3 +481,19 @@ target_link_libraries(test_bitnet PRIVATE
 set_tests_properties(test_bitnet PROPERTIES SKIP_RETURN_CODE 77)
 add_test(NAME bitnet_hw COMMAND test_bitnet hw)
 set_tests_properties(bitnet_hw PROPERTIES LABELS hw)
+
+# Complete multi-layer W4A16 LLM engine checks cover descriptor validation and
+# strict float32 greedy/top-k/top-p sampling (non-hw), plus multi-layer
+# double-precision reference, 1-CB vs L-CB bit-exact equivalence, autoregressive
+# prompt+decode generation, GPU-vs-Hetero parity, 3-layer MPSGraph parity, and
+# out-of-range-token / undersized / private-buffer rejection (hw).
+bm_add_test(test_llm SOURCES test_llm.m)
+target_compile_options(test_llm PRIVATE
+  $<$<COMPILE_LANGUAGE:OBJC>:-fobjc-arc>)
+target_link_libraries(test_llm PRIVATE
+  "-framework Metal"
+  "-framework MetalPerformanceShaders"
+  "-framework MetalPerformanceShadersGraph"
+  "-framework Foundation")
+add_test(NAME llm_hw COMMAND test_llm hw)
+set_tests_properties(llm_hw PROPERTIES LABELS hw TIMEOUT 300)
