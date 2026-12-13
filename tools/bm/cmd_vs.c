@@ -92,6 +92,8 @@ typedef struct vs_case {
     "1x4096x4096 1x14336x4096 8x4096x4096 128x4096x4096 512x4096x4096 "        \
     "2048x2048x2048 2048x4096x4096 4096x4096x4096 2048x14336x4096 "            \
     "4096x14336x4096"
+#define LLM_DECODE_SIZES "1x512 1x1024 1x4096 8x1024"
+#define LLM_PREFILL_SIZES "128x128 512x512 1024x1024"
 
 // One line per case. A case on another device brings its own prepare.
 static const vs_case cases[] = {
@@ -286,6 +288,15 @@ static const vs_case cases[] = {
      "and MPSGraph UInt4)",
      "bm_bitnet_hetero (W1.58A4)", BITNET_HETERO_SIZES, "64x128x128",
      vs_bitnet_prepare},
+    // Complete 16-layer quantized W4A16 Llama-3.2 1B model (tokens -> 16 layers
+    // -> final RMSNorm -> 128k LM head -> logits + argmax) against Apple's
+    // fastest 16-layer MPSGraph model.
+    {"llm.w4a16.decode",
+     "fastest of 16-layer MPSGraph Llama-3.2 1B (full/stacked L1/L0/exec)",
+     "bm_llm_w4a16", LLM_DECODE_SIZES, "1x64", vs_llm_prepare},
+    {"llm.w4a16.prefill",
+     "fastest of 16-layer MPSGraph Llama-3.2 1B (full/stacked L1/L0/exec)",
+     "bm_llm_w4a16", LLM_PREFILL_SIZES, "16x16", vs_llm_prepare},
 };
 
 #define CASE_COUNT (sizeof cases / sizeof cases[0])
