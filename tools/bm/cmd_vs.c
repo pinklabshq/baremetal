@@ -97,6 +97,8 @@ typedef struct vs_case {
     "4096x14336x4096"
 #define LLM_DECODE_SIZES "1x512 1x1024 1x4096 8x1024"
 #define LLM_PREFILL_SIZES "128x128 512x512 1024x1024"
+#define LLM_PAGED_DECODE_SIZES "1x1024 1x4096 1x16384 1x32768"
+#define LLM_BATCH_DECODE_SIZES "4x4096 8x4096 16x4096 8x8192"
 #define I16GEMM_SIZES                                                          \
     "256x256x256 512x512x512 1024x1024x1024 2048x2048x2048 4096x4096x4096 "    \
     "4097x4097x4097"
@@ -326,6 +328,21 @@ static const vs_case cases[] = {
     {"llm.w4a16.prefill",
      "fastest of 16-layer MPSGraph Llama-3.2 1B (full/stacked L1/L0/exec)",
      "bm_llm_w4a16", LLM_PREFILL_SIZES, "16x16", vs_llm_prepare},
+    // Complete 16-layer W4A16 Llama-3.2 1B with paged FP16/Int8/Q4 KV cache
+    // and heterogeneous continuous-batching decode against Apple's fastest
+    // 16-layer MPSGraph paged/dequant formulations.
+    {"llm.w4a16.paged.decode",
+     "fastest of 16-layer MPSGraph Llama-3.2 1B paged FP16 (full/stk L1/L0/exec)",
+     "bm_llm_w4a16 (paged)", LLM_PAGED_DECODE_SIZES, "1x64", vs_llm_prepare},
+    {"llm.w4a16.kv8.decode",
+     "fastest of 16-layer MPSGraph Llama-3.2 1B paged Int8 (full/stk L1/L0/exec)",
+     "bm_llm_w4a16 (kv8)", LLM_PAGED_DECODE_SIZES, "1x64", vs_llm_prepare},
+    {"llm.w4a16.kv4.decode",
+     "fastest of 16-layer MPSGraph Llama-3.2 1B paged Q4 (full/stk L1/L0/exec)",
+     "bm_llm_w4a16 (kv4)", LLM_PAGED_DECODE_SIZES, "1x64", vs_llm_prepare},
+    {"llm.w4a16.batch.decode",
+     "fastest of 16-layer MPSGraph Llama-3.2 1B batched Q4 (full/stk L1/L0/exec)",
+     "bm_llm_w4a16 (batch)", LLM_BATCH_DECODE_SIZES, "2x64", vs_llm_prepare},
     // End-to-end BitNet b1.58 ternary Llama-3 8B Transformer layer (W1.58A8
     // and W1.58A4, decode and prefill) against Apple's fastest single-graph
     // MPSGraph BitNet b1.58 layer (FP16 and UInt4, L1/L0/exec).
