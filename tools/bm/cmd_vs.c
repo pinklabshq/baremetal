@@ -109,6 +109,9 @@ typedef struct vs_case {
 #define MOE_QWEN3_PREFILL_SIZES "64 256 512 1024"
 #define MOE_MIXTRAL_DECODE_SIZES "1 4 8"
 #define MOE_MIXTRAL_PREFILL_SIZES "64 256 512"
+#define TRANSFORMER_MOE_DECODE_SIZES "1x1024 1x4096 8x1024"
+#define LLM_MOE_QWEN3_DECODE_SIZES "1x512 1x1024 1x4096 8x1024"
+#define LLM_MOE_QWEN3_PREFILL_SIZES "64x64 256x256 512x512"
 
 // One line per case. A case on another device brings its own prepare.
 static const vs_case cases[] = {
@@ -444,6 +447,30 @@ static const vs_case cases[] = {
      "fastest of MPSGraph active-expert and full-E UInt4 MoE (L1/L0/exec)",
      "bm_moe_w4a16 (Mixtral-8x7B)", MOE_MIXTRAL_PREFILL_SIZES, "32",
      vs_moe_prepare},
+    // End-to-end quantized W4A16 sparse MoE Transformer layers (Qwen3-30B-A3B
+    // and Mixtral-8x7B) and multi-layer Qwen3-30B-A3B MoE LLM (L=8 distinct
+    // layers + 151,936-vocab W4A16 LM head + GPU argmax) against Apple's
+    // fastest passing exact MPSGraph formulations.
+    {"transformer.moe.qwen3.decode",
+     "fastest of MPSGraph Qwen3 attention + active-expert UInt4 MoE "
+     "(L1/L0/exec)",
+     "bm_moe_layer_w4a16 (Qwen3-30B-A3B)", TRANSFORMER_MOE_DECODE_SIZES, "1x64",
+     vs_llm_moe_prepare},
+    {"transformer.moe.mixtral.decode",
+     "fastest of MPSGraph Mixtral attention + active-expert or full-E UInt4 "
+     "MoE (L1/L0/exec)",
+     "bm_moe_layer_w4a16 (Mixtral-8x7B)", TRANSFORMER_MOE_DECODE_SIZES, "1x64",
+     vs_llm_moe_prepare},
+    {"llm.moe.qwen3.decode",
+     "fastest of 8-layer MPSGraph Qwen3-30B-A3B MoE LLM + 152k W4A16 LM head "
+     "(L1/L0/exec)",
+     "bm_llm_moe_w4a16 (Qwen3-30B-A3B 8L)", LLM_MOE_QWEN3_DECODE_SIZES, "1x64",
+     vs_llm_moe_prepare},
+    {"llm.moe.qwen3.prefill",
+     "fastest of 8-layer MPSGraph Qwen3-30B-A3B MoE LLM + 152k W4A16 LM head "
+     "(L1/L0/exec)",
+     "bm_llm_moe_w4a16 (Qwen3-30B-A3B 8L)", LLM_MOE_QWEN3_PREFILL_SIZES,
+     "16x16", vs_llm_moe_prepare},
 };
 
 #define CASE_COUNT (sizeof cases / sizeof cases[0])

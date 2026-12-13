@@ -234,4 +234,11 @@ bm_status vs_i16gemm_prepare(const vs_request *request, vs_pair *pair,
 bm_status vs_moe_prepare(const vs_request *request, vs_pair *pair,
                          char *message, size_t message_size);
 
+// End-to-end quantized W4A16 sparse MoE Transformer layers (Qwen3-30B-A3B and
+// Mixtral-8x7B) and multi-layer Qwen3-30B-A3B MoE LLM (L=8 distinct layers +
+// 151,936-vocab W4A16 LM head + GPU argmax, decode and prefill) raced head to
+// head against Apple's fastest exact MPSGraph formulations.
+bm_status vs_llm_moe_prepare(const vs_request *request, vs_pair *pair,
+                             char *message, size_t message_size);
+
 #endif
