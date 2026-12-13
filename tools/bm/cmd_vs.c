@@ -97,6 +97,9 @@ typedef struct vs_case {
 #define I16GEMM_SIZES                                                          \
     "256x256x256 512x512x512 1024x1024x1024 2048x2048x2048 4096x4096x4096 "    \
     "4097x4097x4097"
+#define I16GEMM_HETERO_SIZES                                                   \
+    "256x256x256 512x512x512 1024x1024x1024 2048x2048x2048 4096x4096x4096 "    \
+    "4097x4097x4097 8192x8192x8192"
 
 // One line per case. A case on another device brings its own prepare.
 static const vs_case cases[] = {
@@ -339,8 +342,9 @@ static const vs_case cases[] = {
      "fastest of 16-layer MPSGraph BitNet W1.58A4 1B (full/stacked L1/L0/exec)",
      "bm_llm_bitnet (W1.58A4)", LLM_PREFILL_SIZES, "16x16",
      vs_llm_bitnet_prepare},
-    // CPU SME2 int16 GEMM (SMOPA.S int16 -> int32 and SMOPA.D int16 -> int64)
-    // against every working exact Apple baseline plus 10-core NEON in trials.
+    // Exact int16 GEMM on CPU SME2, standalone Metal GPU, and whole-machine
+    // (Metal GPU + CPU SME2) against every working exact Apple baseline plus
+    // 10-core NEON in trials.
     {"sme.i16gemm.i32",
      "fastest exact Apple baseline (Accelerate cblas_sgemm e2e/pure, "
      "MPSMatrixMultiplication Int16->Float32, and MPSGraph cast->f32->i32)",
@@ -349,6 +353,24 @@ static const vs_case cases[] = {
      "fastest exact Apple baseline (Accelerate cblas_dgemm e2e/pure and "
      "1-wide BLAS-2)",
      "bm_sme_i16gemm_i64", I16GEMM_SIZES, "256x256x256", vs_i16gemm_prepare},
+    {"gpu.i16gemm.i32",
+     "fastest exact Apple baseline (Accelerate cblas_sgemm e2e/pure, "
+     "MPSMatrixMultiplication Int16->Float32, and MPSGraph cast->f32->i32)",
+     "bm_gpu_i16gemm (i32)", I16GEMM_SIZES, "256x256x256", vs_i16gemm_prepare},
+    {"gemm.hetero.i16.i32",
+     "fastest exact Apple baseline (Accelerate cblas_sgemm e2e/pure, "
+     "MPSMatrixMultiplication Int16->Float32, and MPSGraph cast->f32->i32)",
+     "bm_i16gemm_hetero (i32)", I16GEMM_HETERO_SIZES, "256x256x256",
+     vs_i16gemm_prepare},
+    {"gpu.i16gemm.i64",
+     "fastest exact Apple baseline (Accelerate cblas_dgemm e2e/pure and "
+     "1-wide BLAS-2)",
+     "bm_gpu_i16gemm (i64)", I16GEMM_SIZES, "256x256x256", vs_i16gemm_prepare},
+    {"gemm.hetero.i16.i64",
+     "fastest exact Apple baseline (Accelerate cblas_dgemm e2e/pure and "
+     "1-wide BLAS-2)",
+     "bm_i16gemm_hetero (i64)", I16GEMM_HETERO_SIZES, "256x256x256",
+     vs_i16gemm_prepare},
 };
 
 #define CASE_COUNT (sizeof cases / sizeof cases[0])

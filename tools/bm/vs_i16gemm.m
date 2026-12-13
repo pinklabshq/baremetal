@@ -21,6 +21,7 @@
 #include "apple_gap.h"
 #include "vs.h"
 
+#include <baremetal/i16gemm.h>
 #include <baremetal/sme.h>
 #include <baremetal/status.h>
 #include <baremetal/timing.h>
@@ -33,6 +34,12 @@
 #define I16_MAX_APPLE_BYTES (2ull << 30)
 #define I16_NEON_POOL_MAX 16u
 #define I16_NEON_SPIN_NS 50000ull
+
+typedef enum i16_ours_kind {
+    I16_OURS_SME = 0,
+    I16_OURS_GPU = 1,
+    I16_OURS_HETERO = 2,
+} i16_ours_kind;
 
 typedef enum i16_base_kind {
     I16_BASE_SGEMM_E2E = 0,
@@ -525,13 +532,22 @@ static void run_neon_exact(const int16_t *a, const int16_t *b, int32_t *c32,
 // ============================================================================
 
 @interface BMVsI16State : NSObject
+@property(nonatomic) i16_ours_kind oursKind;
 @property(nonatomic) int isI64;
 @property(nonatomic) uint32_t m;
 @property(nonatomic) uint32_t n;
 @property(nonatomic) uint32_t k;
 @property(nonatomic) int corrupt;
 @property(nonatomic) i16_base_kind base;
+@property(nonatomic) int oursUseEvent;
+@property(nonatomic) double oursGpuMedianNs;
 @property(nonatomic) double gpuMedianNs;
+
+@property(nonatomic) bm_gpu_i16gemm *gpuEng;
+@property(nonatomic) bm_i16gemm_hetero *hetEng;
+@property(nonatomic, strong) id<MTLBuffer> oursBufA;
+@property(nonatomic, strong) id<MTLBuffer> oursBufB;
+@property(nonatomic, strong) id<MTLBuffer> oursBufC;
 
 @property(nonatomic) int16_t *oursA;
 @property(nonatomic) int16_t *oursB;
@@ -575,10 +591,14 @@ static void run_neon_exact(const int16_t *a, const int16_t *b, int32_t *c32,
 @implementation BMVsI16State
 - (void)dealloc
 {
-    free(_oursA);
-    free(_oursB);
-    free(_oursC32);
-    free(_oursC64);
+    bm_gpu_i16gemm_free(_gpuEng);
+    bm_i16gemm_hetero_free(_hetEng);
+    if (_oursKind == I16_OURS_SME) {
+        free(_oursA);
+        free(_oursB);
+        free(_oursC32);
+        free(_oursC64);
+    }
     free(_baseA16);
     free(_baseB16);
     free(_baseC32);
@@ -1035,10 +1055,11 @@ static void check_entries(BMVsI16State *st, int side, int *pass, char *text,
         failed = count_sampled_mismatches_base(st, st.base);
     }
     *pass = failed == 0;
-    if (side == VS_BASE && st.gpuMedianNs > 0.0) {
+    const double gns = side == VS_BASE ? st.gpuMedianNs : st.oursGpuMedianNs;
+    if (gns > 0.0) {
         snprintf(text, size,
                  "exact sampled=%d exact_mismatches=%llu tol=0 gpu_ns=%.1f",
-                 I16_CHECKS, (unsigned long long)failed, st.gpuMedianNs);
+                 I16_CHECKS, (unsigned long long)failed, gns);
     } else {
         snprintf(text, size, "exact sampled=%d exact_mismatches=%llu tol=0",
                  I16_CHECKS, (unsigned long long)failed);
@@ -1243,6 +1264,103 @@ static int is_gpu_base(i16_base_kind kind)
            kind == I16_BASE_GRAPH_L0_WAIT || kind == I16_BASE_GRAPH_L0_EV;
 }
 
+static bm_status run_ours_gpu_once(BMVsI16State *st, int use_event,
+                                   double *gpu_ns_out)
+{
+    @autoreleasepool {
+        id<MTLCommandBuffer> cb = [g_i16_queue commandBuffer];
+        if (cb == nil) {
+            return BM_ERR_METAL;
+        }
+        const bm_i16gemm_out_mode om =
+            st.isI64 ? BM_I16GEMM_OUT_I64 : BM_I16GEMM_OUT_I32;
+        bm_status status = bm_gpu_i16gemm_encode(
+            st.gpuEng, (__bridge void *)cb, st.m, st.n, st.k,
+            (__bridge void *)st.oursBufA, 0u, (__bridge void *)st.oursBufB, 0u,
+            (__bridge void *)st.oursBufC, 0u, om);
+        if (status != BM_OK) {
+            return status;
+        }
+        if (use_event && gpu_ns_out == NULL) {
+            const uint64_t val = ++g_i16_signals;
+            [cb encodeSignalEvent:g_i16_event value:val];
+            [cb commit];
+            return wait_event_spin(cb, val);
+        }
+        [cb commit];
+        [cb waitUntilCompleted];
+        if (cb.status != MTLCommandBufferStatusCompleted) {
+            return BM_ERR_GPU;
+        }
+        if (gpu_ns_out != NULL) {
+            const CFTimeInterval s = cb.GPUStartTime;
+            const CFTimeInterval e = cb.GPUEndTime;
+            *gpu_ns_out = (e > s && s > 0.0) ? (e - s) * 1e9 : 0.0;
+        }
+        return BM_OK;
+    }
+}
+
+static bm_status trial_ours_gpu(BMVsI16State *st, int use_event,
+                                double *wall_ns_out, double *gpu_ns_out)
+{
+    uint64_t warmed = 0;
+    for (int w = 0; w < 3 || warmed < I16_TRIAL_WARM_NS; w++) {
+        const uint64_t t0 = bm_cpu_now_ns();
+        const bm_status rc = run_ours_gpu_once(st, use_event, NULL);
+        if (rc != BM_OK) {
+            return rc;
+        }
+        const uint64_t dt = bm_cpu_now_ns() - t0;
+        warmed += dt > 0 ? dt : 1;
+        if (w >= 31 || (w >= 0 && dt >= 50000000ull)) {
+            break;
+        }
+    }
+    double walls[I16_TRIAL_SAMPLES];
+    double gpus[I16_TRIAL_SAMPLES];
+    for (int i = 0; i < I16_TRIAL_SAMPLES; i++) {
+        double gns = 0.0;
+        const uint64_t t0 = bm_cpu_now_ns();
+        const bm_status rc =
+            run_ours_gpu_once(st, use_event, gpu_ns_out != NULL ? &gns : NULL);
+        if (rc != BM_OK) {
+            return rc;
+        }
+        walls[i] = (double)(bm_cpu_now_ns() - t0);
+        gpus[i] = gns;
+    }
+    qsort(walls, I16_TRIAL_SAMPLES, sizeof walls[0], cmp_double);
+    *wall_ns_out = walls[I16_TRIAL_SAMPLES / 2];
+    if (gpu_ns_out != NULL) {
+        qsort(gpus, I16_TRIAL_SAMPLES, sizeof gpus[0], cmp_double);
+        *gpu_ns_out = gpus[I16_TRIAL_SAMPLES / 2];
+    }
+    return BM_OK;
+}
+
+static bm_status run_ours_once(BMVsI16State *st)
+{
+    if (st.oursKind == I16_OURS_GPU) {
+        return run_ours_gpu_once(st, st.oursUseEvent, NULL);
+    }
+    if (st.oursKind == I16_OURS_HETERO) {
+        const bm_i16gemm_out_mode om =
+            st.isI64 ? BM_I16GEMM_OUT_I64 : BM_I16GEMM_OUT_I32;
+        return bm_i16gemm_hetero_run(st.hetEng, st.m, st.n, st.k,
+                                     (__bridge void *)st.oursBufA, 0u,
+                                     (__bridge void *)st.oursBufB, 0u,
+                                     (__bridge void *)st.oursBufC, 0u, om,
+                                     NULL);
+    }
+    if (st.isI64) {
+        return bm_sme_i16gemm_i64(st.m, st.n, st.k, st.oursA, st.oursB,
+                                  st.oursC64, 0);
+    }
+    return bm_sme_i16gemm_i32(st.m, st.n, st.k, st.oursA, st.oursB, st.oursC32,
+                              0);
+}
+
 static bm_status i16_vs_sample(void *ctx, int side, uint32_t calls,
                                uint64_t *ns)
 {
@@ -1250,18 +1368,9 @@ static bm_status i16_vs_sample(void *ctx, int side, uint32_t calls,
     @autoreleasepool {
         const uint64_t begin = bm_cpu_now_ns();
         for (uint32_t i = 0; i < calls; i++) {
-            bm_status status;
-            if (side == VS_OURS) {
-                if (st.isI64) {
-                    status = bm_sme_i16gemm_i64(st.m, st.n, st.k, st.oursA,
-                                                st.oursB, st.oursC64, 0);
-                } else {
-                    status = bm_sme_i16gemm_i32(st.m, st.n, st.k, st.oursA,
-                                                st.oursB, st.oursC32, 0);
-                }
-            } else {
-                status = run_base_candidate(st, st.base, NULL);
-            }
+            const bm_status status = side == VS_OURS
+                                         ? run_ours_once(st)
+                                         : run_base_candidate(st, st.base, NULL);
             if (status != BM_OK) {
                 return status;
             }
@@ -1281,8 +1390,10 @@ static void i16_vs_release(void *ctx)
 static double trial_neon_and_verify(BMVsI16State *st, int32_t *out32,
                                     int64_t *out64, int *exact_ok)
 {
+    const uint64_t v0 = bm_cpu_now_ns();
     run_neon_exact(st.oursA, st.oursB, out32, out64, st.m, st.n, st.k,
                    st.isI64);
+    const uint64_t first_dt = bm_cpu_now_ns() - v0;
     uint64_t index[I16_CHECKS];
     bm_apple_sample_indices(st.m, st.n, 0x74u, index, I16_CHECKS);
     uint64_t bad = 0;
@@ -1301,6 +1412,9 @@ static double trial_neon_and_verify(BMVsI16State *st, int32_t *out32,
     *exact_ok = bad == 0;
     if (bad != 0) {
         return INFINITY;
+    }
+    if (first_dt >= 500000000ull) {
+        return (double)first_dt;
     }
     uint64_t warmed = 0;
     int slow = 0;
@@ -1341,12 +1455,54 @@ static void check_exact_2048(BMVsI16State *st, const int32_t *ref32,
     const size_t elems = (size_t)I16_EXACT_SIDE * I16_EXACT_SIDE;
     uint64_t ours_diff = 0;
     uint64_t base_diff = 0;
-    if (st.isI64) {
+    const int is_hetero = (st.oursKind == I16_OURS_HETERO);
+    if (is_hetero) {
+        const uint32_t splits[3] = {BM_I16GEMM_HETERO_AUTO, 1024u, 777u};
+        const bm_i16gemm_out_mode om =
+            st.isI64 ? BM_I16GEMM_OUT_I64 : BM_I16GEMM_OUT_I32;
+        for (int sp = 0; sp < 3; sp++) {
+            bm_i16gemm_hetero_set_split(st.hetEng, splits[sp]);
+            memset(st.oursBufC.contents, 0,
+                   elems * (st.isI64 ? sizeof(int64_t) : sizeof(int32_t)));
+            if (bm_i16gemm_hetero_run(st.hetEng, I16_EXACT_SIDE, I16_EXACT_SIDE,
+                                      I16_EXACT_SIDE,
+                                      (__bridge void *)st.oursBufA, 0u,
+                                      (__bridge void *)st.oursBufB, 0u,
+                                      (__bridge void *)st.oursBufC, 0u, om,
+                                      NULL) != BM_OK) {
+                ours_diff += elems;
+                continue;
+            }
+            if (st.isI64) {
+                if (memcmp(st.oursC64, ref64, elems * sizeof(int64_t)) != 0) {
+                    for (size_t i = 0; i < elems; i++) {
+                        ours_diff += st.oursC64[i] != ref64[i];
+                    }
+                }
+            } else {
+                if (memcmp(st.oursC32, ref32, elems * sizeof(int32_t)) != 0) {
+                    for (size_t i = 0; i < elems; i++) {
+                        ours_diff += st.oursC32[i] != ref32[i];
+                    }
+                }
+            }
+        }
+        bm_i16gemm_hetero_set_split(st.hetEng, BM_I16GEMM_HETERO_AUTO);
+        (void)run_ours_once(st);
+    } else if (st.isI64) {
         if (memcmp(st.oursC64, ref64, elems * sizeof(int64_t)) != 0) {
             for (size_t i = 0; i < elems; i++) {
                 ours_diff += st.oursC64[i] != ref64[i];
             }
         }
+    } else {
+        if (memcmp(st.oursC32, ref32, elems * sizeof(int32_t)) != 0) {
+            for (size_t i = 0; i < elems; i++) {
+                ours_diff += st.oursC32[i] != ref32[i];
+            }
+        }
+    }
+    if (st.isI64) {
         for (size_t i = 0; i < elems; i++) {
             const uint64_t row = i / I16_EXACT_SIDE;
             const uint64_t col = i % I16_EXACT_SIDE;
@@ -1356,11 +1512,6 @@ static void check_exact_2048(BMVsI16State *st, const int32_t *ref32,
             }
         }
     } else {
-        if (memcmp(st.oursC32, ref32, elems * sizeof(int32_t)) != 0) {
-            for (size_t i = 0; i < elems; i++) {
-                ours_diff += st.oursC32[i] != ref32[i];
-            }
-        }
         for (size_t i = 0; i < elems; i++) {
             const uint64_t row = i / I16_EXACT_SIDE;
             const uint64_t col = i % I16_EXACT_SIDE;
@@ -1372,9 +1523,18 @@ static void check_exact_2048(BMVsI16State *st, const int32_t *ref32,
     }
     *ours_pass = ours_diff == 0;
     *base_pass = base_diff == 0;
-    snprintf(ours_text, ours_size,
-             "exact=%zu exact_mismatches=%llu tol=0", elems,
-             (unsigned long long)ours_diff);
+    if (is_hetero) {
+        snprintf(ours_text, ours_size,
+                 "exact=%zu splits=3 exact_mismatches=%llu tol=0", elems,
+                 (unsigned long long)ours_diff);
+    } else if (st.oursGpuMedianNs > 0.0) {
+        snprintf(ours_text, ours_size,
+                 "exact=%zu exact_mismatches=%llu tol=0 gpu_ns=%.1f", elems,
+                 (unsigned long long)ours_diff, st.oursGpuMedianNs);
+    } else {
+        snprintf(ours_text, ours_size, "exact=%zu exact_mismatches=%llu tol=0",
+                 elems, (unsigned long long)ours_diff);
+    }
     if (st.gpuMedianNs > 0.0) {
         snprintf(base_text, base_size,
                  "exact=%zu exact_mismatches=%llu tol=0 gpu_ns=%.1f", elems,
@@ -1392,25 +1552,45 @@ bm_status vs_i16gemm_prepare(const vs_request *request, vs_pair *pair,
     if (request == NULL || request->name == NULL || pair == NULL) {
         return BM_ERR_ARG;
     }
+    i16_ours_kind ours_kind = I16_OURS_SME;
     int is_i64 = 0;
     if (strcmp(request->name, "sme.i16gemm.i32") == 0) {
+        ours_kind = I16_OURS_SME;
         is_i64 = 0;
-        if (!bm_sme_i16i32_present()) {
-            snprintf(message, message_size,
-                     "CPU lacks FEAT_SME_I16I32 required for sme.i16gemm.i32");
-            return BM_ERR_UNSUPPORTED;
-        }
     } else if (strcmp(request->name, "sme.i16gemm.i64") == 0) {
+        ours_kind = I16_OURS_SME;
         is_i64 = 1;
-        if (!bm_sme_i16i64_present()) {
-            snprintf(message, message_size,
-                     "CPU lacks FEAT_SME_I16I64 required for sme.i16gemm.i64");
-            return BM_ERR_UNSUPPORTED;
-        }
+    } else if (strcmp(request->name, "gpu.i16gemm.i32") == 0) {
+        ours_kind = I16_OURS_GPU;
+        is_i64 = 0;
+    } else if (strcmp(request->name, "gpu.i16gemm.i64") == 0) {
+        ours_kind = I16_OURS_GPU;
+        is_i64 = 1;
+    } else if (strcmp(request->name, "gemm.hetero.i16.i32") == 0) {
+        ours_kind = I16_OURS_HETERO;
+        is_i64 = 0;
+    } else if (strcmp(request->name, "gemm.hetero.i16.i64") == 0) {
+        ours_kind = I16_OURS_HETERO;
+        is_i64 = 1;
     } else {
         snprintf(message, message_size, "unknown int16 GEMM case '%s'",
                  request->name);
         return BM_ERR_ARG;
+    }
+
+    if (ours_kind != I16_OURS_GPU) {
+        if (!is_i64 && !bm_sme_i16i32_present()) {
+            snprintf(message, message_size,
+                     "CPU lacks FEAT_SME_I16I32 required for %s",
+                     request->name);
+            return BM_ERR_UNSUPPORTED;
+        }
+        if (is_i64 && !bm_sme_i16i64_present()) {
+            snprintf(message, message_size,
+                     "CPU lacks FEAT_SME_I16I64 required for %s",
+                     request->name);
+            return BM_ERR_UNSUPPORTED;
+        }
     }
 
     if (request->dim_count != 3 || request->dims[0] == 0 ||
@@ -1427,8 +1607,8 @@ bm_status vs_i16gemm_prepare(const vs_request *request, vs_pair *pair,
     const uint64_t k64 = request->dims[2];
     if (is_i64 && k64 > (1ull << 23)) {
         snprintf(message, message_size,
-                 "sme.i16gemm.i64 requires k <= 8388608 so double reference "
-                 "stays exact");
+                 "%s requires k <= 8388608 so double reference stays exact",
+                 request->name);
         return BM_ERR_RANGE;
     }
     if (m64 > SIZE_MAX / 8u / k64 || k64 > SIZE_MAX / 8u / n64 ||
@@ -1441,23 +1621,58 @@ bm_status vs_i16gemm_prepare(const vs_request *request, vs_pair *pair,
     const size_t kn = (size_t)(k64 * n64);
     const size_t mn = (size_t)(m64 * n64);
 
+    if (ours_kind != I16_OURS_SME) {
+        bm_status mst = open_metal(message, message_size);
+        if (mst != BM_OK) {
+            return mst;
+        }
+    }
+
     @autoreleasepool {
         BMVsI16State *st = [[BMVsI16State alloc] init];
+        st.oursKind = ours_kind;
         st.isI64 = is_i64;
         st.m = (uint32_t)m64;
         st.n = (uint32_t)n64;
         st.k = (uint32_t)k64;
         st.corrupt = request->corrupt;
 
-        st.oursA = alloc_aligned(mk * sizeof(int16_t));
-        st.oursB = alloc_aligned(kn * sizeof(int16_t));
+        if (ours_kind == I16_OURS_SME) {
+            st.oursA = alloc_aligned(mk * sizeof(int16_t));
+            st.oursB = alloc_aligned(kn * sizeof(int16_t));
+            if (is_i64) {
+                st.oursC64 = alloc_aligned(mn * sizeof(int64_t));
+            } else {
+                st.oursC32 = alloc_aligned(mn * sizeof(int32_t));
+            }
+        } else {
+            st.oursBufA = [g_i16_device
+                newBufferWithLength:mk * sizeof(int16_t)
+                            options:MTLResourceStorageModeShared];
+            st.oursBufB = [g_i16_device
+                newBufferWithLength:kn * sizeof(int16_t)
+                            options:MTLResourceStorageModeShared];
+            st.oursBufC = [g_i16_device
+                newBufferWithLength:mn * (is_i64 ? sizeof(int64_t)
+                                                 : sizeof(int32_t))
+                            options:MTLResourceStorageModeShared];
+            if (st.oursBufA != nil && st.oursBufB != nil &&
+                st.oursBufC != nil) {
+                st.oursA = st.oursBufA.contents;
+                st.oursB = st.oursBufB.contents;
+                if (is_i64) {
+                    st.oursC64 = st.oursBufC.contents;
+                } else {
+                    st.oursC32 = st.oursBufC.contents;
+                }
+            }
+        }
+
         st.baseA16 = alloc_aligned(mk * sizeof(int16_t));
         st.baseB16 = alloc_aligned(kn * sizeof(int16_t));
         if (is_i64) {
-            st.oursC64 = alloc_aligned(mn * sizeof(int64_t));
             st.baseC64 = alloc_aligned(mn * sizeof(int64_t));
         } else {
-            st.oursC32 = alloc_aligned(mn * sizeof(int32_t));
             st.baseC32 = alloc_aligned(mn * sizeof(int32_t));
         }
         if (st.oursA == NULL || st.oursB == NULL || st.baseA16 == NULL ||
@@ -1477,11 +1692,61 @@ bm_status vs_i16gemm_prepare(const vs_request *request, vs_pair *pair,
         memcpy(st.baseA16, st.oursA, mk * sizeof(int16_t));
         memcpy(st.baseB16, st.oursB, kn * sizeof(int16_t));
 
-        bm_status status =
-            is_i64 ? bm_sme_i16gemm_i64(st.m, st.n, st.k, st.oursA, st.oursB,
-                                        st.oursC64, 0)
-                   : bm_sme_i16gemm_i32(st.m, st.n, st.k, st.oursA, st.oursB,
-                                        st.oursC32, 0);
+        bm_status status = BM_OK;
+        const bm_i16gemm_out_mode om =
+            is_i64 ? BM_I16GEMM_OUT_I64 : BM_I16GEMM_OUT_I32;
+        if (ours_kind == I16_OURS_GPU) {
+            bm_gpu_i16gemm *geng = NULL;
+            status = bm_gpu_i16gemm_create((__bridge void *)g_i16_device,
+                                           (__bridge void *)g_i16_queue, &geng,
+                                           message, message_size);
+            if (status != BM_OK) {
+                return status;
+            }
+            st.gpuEng = geng;
+            status = bm_gpu_i16gemm_prepare(st.gpuEng, st.m, st.n, st.k, om,
+                                            message, message_size);
+            if (status != BM_OK) {
+                return status;
+            }
+            double w_wait = INFINITY, w_ev = INFINITY, g_ns = 0.0;
+            if (trial_ours_gpu(st, 0, &w_wait, &g_ns) == BM_OK) {
+                (void)trial_ours_gpu(st, 1, &w_ev, NULL);
+                st.oursUseEvent = (w_ev < w_wait) ? 1 : 0;
+                st.oursGpuMedianNs = g_ns;
+            }
+        } else if (ours_kind == I16_OURS_HETERO) {
+            bm_i16gemm_hetero *heng = NULL;
+            status = bm_i16gemm_hetero_create((__bridge void *)g_i16_device,
+                                              (__bridge void *)g_i16_queue,
+                                              &heng, message, message_size);
+            if (status != BM_OK) {
+                return status;
+            }
+            st.hetEng = heng;
+            status = bm_i16gemm_hetero_prepare(st.hetEng, st.m, st.n, st.k, om,
+                                               message, message_size);
+            if (status != BM_OK) {
+                return status;
+            }
+            uint64_t warmed = 0;
+            for (int w = 0; w < 3 && warmed < I16_TRIAL_WARM_NS; w++) {
+                const uint64_t t0 = bm_cpu_now_ns();
+                status = run_ours_once(st);
+                if (status != BM_OK) {
+                    snprintf(message, message_size, "%s ours failed: %s",
+                             request->name, bm_status_str(status));
+                    return status;
+                }
+                const uint64_t dt = bm_cpu_now_ns() - t0;
+                warmed += dt > 0 ? dt : 1;
+                if (dt >= 50000000ull) {
+                    break;
+                }
+            }
+        }
+
+        status = run_ours_once(st);
         if (status != BM_OK) {
             snprintf(message, message_size, "%s ours failed: %s", request->name,
                      bm_status_str(status));
@@ -1505,11 +1770,19 @@ bm_status vs_i16gemm_prepare(const vs_request *request, vs_pair *pair,
             neon64 = alloc_aligned(mn * sizeof(int64_t));
             if (neon64 != NULL) {
                 neon_ns = trial_neon_and_verify(st, NULL, neon64, &neon_ok);
+                if (!do_exact_2048) {
+                    free(neon64);
+                    neon64 = NULL;
+                }
             }
         } else {
             neon32 = alloc_aligned(mn * sizeof(int32_t));
             if (neon32 != NULL) {
                 neon_ns = trial_neon_and_verify(st, neon32, NULL, &neon_ok);
+                if (!do_exact_2048) {
+                    free(neon32);
+                    neon32 = NULL;
+                }
             }
         }
         if (do_exact_2048 && !neon_ok) {
@@ -1928,7 +2201,7 @@ bm_status vs_i16gemm_prepare(const vs_request *request, vs_pair *pair,
                       (double)mn * (double)(is_i64 ? sizeof(int64_t)
                                                    : sizeof(int32_t));
         pair->flops = 2.0 * (double)m64 * (double)n64 * (double)k64;
-        if (!is_gpu_base(st.base)) {
+        if (ours_kind == I16_OURS_SME && !is_gpu_base(st.base)) {
             pair->calls = pair->flops < 1.0e6 ? 32u
                           : (pair->flops < 32.0e6 ? 8u : 1u);
         } else {
