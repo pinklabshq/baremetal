@@ -170,6 +170,43 @@ bm_status bm_sme_dgemm(size_t m, size_t n, size_t k, const double *a,
 // The thread count bm_sme_dgemm uses for a shape when it is passed 0.
 uint32_t bm_sme_dgemm_default_threads(size_t m, size_t n, size_t k);
 
+// 1 when this CPU reports FEAT_SME2 with a 64-byte streaming vector and
+// 1-bit binary outer products (hw.optional.arm.SME_BI32I32), else 0.
+int bm_sme_bi32_present(void);
+
+// The thread count bm_sme_bgemm_bipolar, bm_sme_bgemm_f32 and bm_sme_hamming
+// use for a shape when passed 0.
+uint32_t bm_sme_bgemm_default_threads(size_t m, size_t n, size_t k_bits);
+
+// Exact 1-bit bipolar ({-1, +1}) matrix product C = A * B^T into row-major
+// int32_t C (m by n). A is [m, k_words] and B is [n, k_words] row-major
+// uint32_t with k_words = (k_bits + 31) / 32; within each word bit b in
+// [0, 31] is (w >> b) & 1 where bit 1 encodes +1 and bit 0 encodes -1. Any
+// unused upper bits [k_bits % 32 .. 31] in word k_words - 1 are ignored.
+// Computes C[i, j] = sum_{t=0}^{k_bits-1} (bit(A[i], t) == bit(B[j], t) ? +1 :
+// -1), exact in [-k_bits, +k_bits]. threads is 0 for default or 1 to
+// BM_SME_MAX_THREADS. C must not overlap A or B.
+// Returns BM_OK; BM_ERR_ARG for null pointers, zero dimensions,
+// k_bits > INT32_MAX, threads > BM_SME_MAX_THREADS, or size_t overflow;
+// BM_ERR_UNSUPPORTED without FEAT_SME_BI32I32; or BM_ERR_MEMORY if scratch
+// allocation fails. Every error leaves C untouched.
+bm_status bm_sme_bgemm_bipolar(const uint32_t *a, const uint32_t *b, int32_t *c,
+                               size_t m, size_t n, size_t k_bits,
+                               uint32_t threads);
+
+// Exact 1-bit bipolar ({-1, +1}) matrix product C = (float)(A * B^T) into
+// row-major float32 C (m by n). Accumulates exact 32-bit integers across the
+// full k_bits depth (across all outer k passes) and converts once to float32
+// on store. Layout, threading, and error returns match bm_sme_bgemm_bipolar.
+bm_status bm_sme_bgemm_f32(const uint32_t *a, const uint32_t *b, float *c,
+                           size_t m, size_t n, size_t k_bits, uint32_t threads);
+
+// Exact binary Hamming distance matrix out[i, j] = popcount(A[i] ^ B[j]) over
+// k_bits bits into row-major uint32_t out (m by n). Layout, unused-tail-bit
+// masking, threading, and error returns match bm_sme_bgemm_bipolar.
+bm_status bm_sme_hamming(const uint32_t *a, const uint32_t *b, uint32_t *out,
+                         size_t m, size_t n, size_t k_bits, uint32_t threads);
+
 #ifdef __cplusplus
 }
 #endif
