@@ -47,10 +47,24 @@ typedef struct llm_f16_gemm_params {
     uint32_t tiles_n;
 } llm_f16_gemm_params;
 
+typedef struct llm_gather_last_params {
+    uint32_t batch;
+    uint32_t seq_q;
+    uint32_t hidden_dim;
+} llm_gather_last_params;
+
+typedef struct llm_argmax_batch_params {
+    uint32_t vocab_size;
+    uint32_t num_blocks;
+    uint32_t num_rows;
+} llm_argmax_batch_params;
+
 struct bm_llm_w4a16 {
     bm_llm_w4a16_desc desc;
     uint32_t n_qkv;
     uint32_t n_gate_up;
+    pthread_mutex_t lock;
+    int lock_init;
 
     id<MTLDevice> device;
     id<MTLCommandQueue> queue;
@@ -64,16 +78,22 @@ struct bm_llm_w4a16 {
 
     id<MTLComputePipelineState> p_embed_f16;
     id<MTLComputePipelineState> p_embed_w4a16;
+    id<MTLComputePipelineState> p_gather_last_f16;
     id<MTLComputePipelineState> p_argmax_s1;
     id<MTLComputePipelineState> p_argmax_s2;
+    id<MTLComputePipelineState> p_argmax_batch_s1;
+    id<MTLComputePipelineState> p_argmax_batch_s2;
     id<MTLComputePipelineState> p_f16_gemv_m1;
     id<MTLComputePipelineState> p_f16_gemm_nt;
 
     id<MTLBuffer> dummy_zeros;
+    uint32_t argmax_rows_cap;
     id<MTLBuffer> sc_argmax_v;
     id<MTLBuffer> sc_argmax_i;
     id<MTLBuffer> sc_argmax;
     id<MTLBuffer> sc_logits_1;
+    uint32_t logits_batch_cap;
+    id<MTLBuffer> sc_logits_batch;
 
     uint32_t scratch_seq_q;
     id<MTLBuffer> sc_tokens;
@@ -438,6 +458,150 @@ static const char llm_glue_msl[] =
     "            }\n"
     "        }\n"
     "    }\n"
+    "}\n"
+    "\n"
+    "struct llm_gather_last_params {\n"
+    "    uint batch;\n"
+    "    uint seq_q;\n"
+    "    uint hidden_dim;\n"
+    "};\n"
+    "\n"
+    "struct llm_argmax_batch_params {\n"
+    "    uint vocab_size;\n"
+    "    uint num_blocks;\n"
+    "    uint num_rows;\n"
+    "};\n"
+    "\n"
+    "kernel void llm_gather_last_f16(\n"
+    "    device const half *src [[buffer(0)]],\n"
+    "    device half *dst [[buffer(1)]],\n"
+    "    constant llm_gather_last_params &p [[buffer(2)]],\n"
+    "    uint gid [[thread_position_in_grid]])\n"
+    "{\n"
+    "    uint h8 = p.hidden_dim >> 3;\n"
+    "    ulong total = ulong(p.batch) * ulong(h8);\n"
+    "    if (ulong(gid) >= total) {\n"
+    "        return;\n"
+    "    }\n"
+    "    uint b = gid / h8;\n"
+    "    uint c = (gid - b * h8) << 3;\n"
+    "    ulong src_row = ulong(b) * ulong(p.seq_q) + ulong(p.seq_q - 1u);\n"
+    "    *(device vec<half, 8> *)(dst + ulong(b) * p.hidden_dim + c) =\n"
+    "        *(device const vec<half, 8> *)(src + src_row * p.hidden_dim + c);\n"
+    "}\n"
+    "\n"
+    "kernel void llm_argmax_batch_stage1(\n"
+    "    device const half *logits [[buffer(0)]],\n"
+    "    device float *part_v [[buffer(1)]],\n"
+    "    device uint *part_i [[buffer(2)]],\n"
+    "    device uint *out_idx [[buffer(3)]],\n"
+    "    constant llm_argmax_batch_params &p [[buffer(4)]],\n"
+    "    uint2 tgid [[threadgroup_position_in_grid]],\n"
+    "    ushort tid [[thread_index_in_threadgroup]],\n"
+    "    ushort sg [[simdgroup_index_in_threadgroup]],\n"
+    "    ushort simd_id [[thread_index_in_simdgroup]])\n"
+    "{\n"
+    "    uint row = tgid.y;\n"
+    "    uint blk = tgid.x;\n"
+    "    if (row >= p.num_rows || blk >= p.num_blocks) {\n"
+    "        return;\n"
+    "    }\n"
+    "    ulong row_off = ulong(row) * ulong(p.vocab_size);\n"
+    "    float best_v = -INFINITY;\n"
+    "    uint best_i = 0xFFFFFFFFu;\n"
+    "    uint stride = p.num_blocks * 256u;\n"
+    "    for (uint i = blk * 256u + uint(tid); i < p.vocab_size; i += stride) {\n"
+    "        float v = float(logits[row_off + ulong(i)]);\n"
+    "        if (!isnan(v) && argmax_better(v, i, best_v, best_i)) {\n"
+    "            best_v = v;\n"
+    "            best_i = i;\n"
+    "        }\n"
+    "    }\n"
+    "    for (ushort d = 16u; d > 0u; d >>= 1) {\n"
+    "        float ov = simd_shuffle_down(best_v, d);\n"
+    "        uint oi = simd_shuffle_down(best_i, d);\n"
+    "        if (argmax_better(ov, oi, best_v, best_i)) {\n"
+    "            best_v = ov;\n"
+    "            best_i = oi;\n"
+    "        }\n"
+    "    }\n"
+    "    threadgroup float sg_v[8];\n"
+    "    threadgroup uint sg_i[8];\n"
+    "    if (simd_id == 0u) {\n"
+    "        sg_v[sg] = best_v;\n"
+    "        sg_i[sg] = best_i;\n"
+    "    }\n"
+    "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+    "    if (sg == 0u) {\n"
+    "        best_v = (simd_id < 8u) ? sg_v[simd_id] : -INFINITY;\n"
+    "        best_i = (simd_id < 8u) ? sg_i[simd_id] : 0xFFFFFFFFu;\n"
+    "        for (ushort d = 4u; d > 0u; d >>= 1) {\n"
+    "            float ov = simd_shuffle_down(best_v, d);\n"
+    "            uint oi = simd_shuffle_down(best_i, d);\n"
+    "            if (argmax_better(ov, oi, best_v, best_i)) {\n"
+    "                best_v = ov;\n"
+    "                best_i = oi;\n"
+    "            }\n"
+    "        }\n"
+    "        if (simd_id == 0u) {\n"
+    "            if (p.num_blocks == 1u) {\n"
+    "                out_idx[row] = (best_i == 0xFFFFFFFFu) ? 0u : best_i;\n"
+    "            } else {\n"
+    "                ulong slot = ulong(row) * ulong(p.num_blocks) + ulong(blk);\n"
+    "                part_v[slot] = best_v;\n"
+    "                part_i[slot] = best_i;\n"
+    "            }\n"
+    "        }\n"
+    "    }\n"
+    "}\n"
+    "\n"
+    "kernel void llm_argmax_batch_stage2(\n"
+    "    device const float *part_v [[buffer(0)]],\n"
+    "    device const uint *part_i [[buffer(1)]],\n"
+    "    device uint *out_idx [[buffer(2)]],\n"
+    "    constant llm_argmax_batch_params &p [[buffer(3)]],\n"
+    "    uint2 tgid [[threadgroup_position_in_grid]],\n"
+    "    ushort tid [[thread_index_in_threadgroup]],\n"
+    "    ushort sg [[simdgroup_index_in_threadgroup]],\n"
+    "    ushort simd_id [[thread_index_in_simdgroup]])\n"
+    "{\n"
+    "    uint row = tgid.y;\n"
+    "    if (row >= p.num_rows) {\n"
+    "        return;\n"
+    "    }\n"
+    "    ulong base = ulong(row) * ulong(p.num_blocks);\n"
+    "    float best_v = (uint(tid) < p.num_blocks) ? part_v[base + uint(tid)] : -INFINITY;\n"
+    "    uint best_i = (uint(tid) < p.num_blocks) ? part_i[base + uint(tid)] : 0xFFFFFFFFu;\n"
+    "    for (ushort d = 16u; d > 0u; d >>= 1) {\n"
+    "        float ov = simd_shuffle_down(best_v, d);\n"
+    "        uint oi = simd_shuffle_down(best_i, d);\n"
+    "        if (argmax_better(ov, oi, best_v, best_i)) {\n"
+    "            best_v = ov;\n"
+    "            best_i = oi;\n"
+    "        }\n"
+    "    }\n"
+    "    threadgroup float sg_v[8];\n"
+    "    threadgroup uint sg_i[8];\n"
+    "    if (simd_id == 0u) {\n"
+    "        sg_v[sg] = best_v;\n"
+    "        sg_i[sg] = best_i;\n"
+    "    }\n"
+    "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+    "    if (sg == 0u) {\n"
+    "        best_v = (simd_id < 8u) ? sg_v[simd_id] : -INFINITY;\n"
+    "        best_i = (simd_id < 8u) ? sg_i[simd_id] : 0xFFFFFFFFu;\n"
+    "        for (ushort d = 4u; d > 0u; d >>= 1) {\n"
+    "            float ov = simd_shuffle_down(best_v, d);\n"
+    "            uint oi = simd_shuffle_down(best_i, d);\n"
+    "            if (argmax_better(ov, oi, best_v, best_i)) {\n"
+    "                best_v = ov;\n"
+    "                best_i = oi;\n"
+    "            }\n"
+    "        }\n"
+    "        if (simd_id == 0u) {\n"
+    "            out_idx[row] = (best_i == 0xFFFFFFFFu) ? 0u : best_i;\n"
+    "        }\n"
+    "    }\n"
     "}\n";
 
 static pthread_once_t llm_pcores_once = PTHREAD_ONCE_INIT;
@@ -643,6 +807,72 @@ static bm_status ensure_scratch(bm_llm_w4a16 *llm, uint32_t seq_q,
     return BM_OK;
 }
 
+static bm_status ensure_argmax_scratch(bm_llm_w4a16 *llm, uint32_t need_rows,
+                                       char *message, size_t message_size)
+{
+    if (need_rows <= llm->argmax_rows_cap && llm->sc_argmax_v != nil &&
+        llm->sc_argmax_i != nil && llm->sc_argmax != nil) {
+        return BM_OK;
+    }
+    size_t v_b = 0u, i_b = 0u, o_b = 0u;
+    if (mul_sz_ovf((size_t)need_rows, BM_LLM_ARGMAX_MAX_BLOCKS, &v_b) ||
+        mul_sz_ovf(v_b, sizeof(float), &v_b) ||
+        mul_sz_ovf((size_t)need_rows, BM_LLM_ARGMAX_MAX_BLOCKS, &i_b) ||
+        mul_sz_ovf(i_b, sizeof(uint32_t), &i_b) ||
+        mul_sz_ovf((size_t)need_rows, sizeof(uint32_t), &o_b)) {
+        set_msg(message, message_size, "argmax scratch byte overflow");
+        return BM_ERR_RANGE;
+    }
+    if (o_b < 16u) {
+        o_b = 16u;
+    }
+    id<MTLBuffer> av =
+        [llm->device newBufferWithLength:v_b
+                                 options:MTLResourceStorageModePrivate];
+    id<MTLBuffer> ai =
+        [llm->device newBufferWithLength:i_b
+                                 options:MTLResourceStorageModePrivate];
+    id<MTLBuffer> ao =
+        [llm->device newBufferWithLength:o_b
+                                 options:MTLResourceStorageModeShared];
+    if (av == nil || ai == nil || ao == nil) {
+        set_msg(message, message_size, "cannot allocate argmax scratch");
+        return BM_ERR_MEMORY;
+    }
+    memset(ao.contents, 0, o_b);
+    llm->sc_argmax_v = av;
+    llm->sc_argmax_i = ai;
+    llm->sc_argmax = ao;
+    llm->argmax_rows_cap = need_rows;
+    return BM_OK;
+}
+
+static bm_status ensure_logits_batch_scratch(bm_llm_w4a16 *llm,
+                                             uint32_t need_batch, char *message,
+                                             size_t message_size)
+{
+    if (need_batch <= llm->logits_batch_cap && llm->sc_logits_batch != nil) {
+        return BM_OK;
+    }
+    size_t lb = 0u;
+    if (mul_sz_ovf((size_t)need_batch, (size_t)llm->desc.vocab_size, &lb) ||
+        mul_sz_ovf(lb, 2u, &lb)) {
+        set_msg(message, message_size, "batch logits scratch byte overflow");
+        return BM_ERR_RANGE;
+    }
+    id<MTLBuffer> b =
+        [llm->device newBufferWithLength:lb
+                                 options:MTLResourceStorageModePrivate];
+    if (b == nil) {
+        set_msg(message, message_size,
+                "cannot allocate private batch logits scratch");
+        return BM_ERR_MEMORY;
+    }
+    llm->sc_logits_batch = b;
+    llm->logits_batch_cap = need_batch;
+    return BM_OK;
+}
+
 static bm_status ensure_hetero_lm_head(bm_llm_w4a16 *llm, uint32_t rows,
                                        char *message, size_t message_size)
 {
@@ -711,6 +941,12 @@ bm_status bm_llm_w4a16_create(void *device, void *queue,
             set_msg(message, message_size, "out of memory");
             return BM_ERR_MEMORY;
         }
+        if (pthread_mutex_init(&llm->lock, NULL) != 0) {
+            free(llm);
+            set_msg(message, message_size, "cannot initialize mutex");
+            return BM_ERR_MEMORY;
+        }
+        llm->lock_init = 1;
         llm->desc = *desc;
         llm->n_qkv = desc->layer.hidden_dim +
                      2u * desc->layer.heads_kv * desc->layer.head_dim;
@@ -737,15 +973,18 @@ bm_status bm_llm_w4a16_create(void *device, void *queue,
         struct {
             NSString *name;
             id<MTLComputePipelineState> __strong *slot;
-        } targets[6] = {
+        } targets[9] = {
             {@"llm_embed_f16", &llm->p_embed_f16},
             {@"llm_embed_w4a16", &llm->p_embed_w4a16},
+            {@"llm_gather_last_f16", &llm->p_gather_last_f16},
             {@"llm_argmax_stage1", &llm->p_argmax_s1},
             {@"llm_argmax_stage2", &llm->p_argmax_s2},
+            {@"llm_argmax_batch_stage1", &llm->p_argmax_batch_s1},
+            {@"llm_argmax_batch_stage2", &llm->p_argmax_batch_s2},
             {@"llm_f16_gemv_m1", &llm->p_f16_gemv_m1},
             {@"llm_f16_gemm_nt", &llm->p_f16_gemm_nt},
         };
-        for (int i = 0; i < 6; i++) {
+        for (int i = 0; i < 9; i++) {
             id<MTLFunction> fn = [lib newFunctionWithName:targets[i].name];
             if (fn == nil) {
                 set_msg(message, message_size, "missing LLM Metal function");
@@ -783,6 +1022,7 @@ bm_status bm_llm_w4a16_create(void *device, void *queue,
             bm_llm_w4a16_free(llm);
             return BM_ERR_MEMORY;
         }
+        llm->argmax_rows_cap = 1u;
         memset(llm->dummy_zeros.contents, 0, 16u);
         memset(llm->sc_argmax.contents, 0, 16u);
 
@@ -833,8 +1073,11 @@ void bm_llm_w4a16_free(bm_llm_w4a16 *llm)
 
     llm->p_embed_f16 = nil;
     llm->p_embed_w4a16 = nil;
+    llm->p_gather_last_f16 = nil;
     llm->p_argmax_s1 = nil;
     llm->p_argmax_s2 = nil;
+    llm->p_argmax_batch_s1 = nil;
+    llm->p_argmax_batch_s2 = nil;
     llm->p_f16_gemv_m1 = nil;
     llm->p_f16_gemm_nt = nil;
     llm->dummy_zeros = nil;
@@ -842,28 +1085,23 @@ void bm_llm_w4a16_free(bm_llm_w4a16 *llm)
     llm->sc_argmax_i = nil;
     llm->sc_argmax = nil;
     llm->sc_logits_1 = nil;
+    llm->sc_logits_batch = nil;
     llm->sc_tokens = nil;
     llm->sc_h[0] = nil;
     llm->sc_h[1] = nil;
     llm->event = nil;
     llm->queue = nil;
     llm->device = nil;
+    if (llm->lock_init) {
+        pthread_mutex_destroy(&llm->lock);
+    }
     free(llm);
 }
 
-bm_status bm_llm_w4a16_prepare(bm_llm_w4a16 *llm, uint32_t seq_q,
-                               uint32_t pos_offset, bm_llm_mode mode,
-                               char *message, size_t message_size)
+static bm_status prepare_locked(bm_llm_w4a16 *llm, uint32_t seq_q,
+                                uint32_t pos_offset, bm_llm_mode mode,
+                                char *message, size_t message_size)
 {
-    if (llm == NULL || seq_q == 0u || !valid_mode(mode)) {
-        return BM_ERR_ARG;
-    }
-    if ((uint64_t)pos_offset + (uint64_t)seq_q >
-        (uint64_t)llm->desc.layer.max_seq_len) {
-        set_msg(message, message_size, "pos_offset + seq_q exceeds max_seq_len");
-        return BM_ERR_ARG;
-    }
-
     @autoreleasepool {
         bm_status st = ensure_scratch(llm, seq_q, message, message_size);
         if (st != BM_OK) {
@@ -892,6 +1130,25 @@ bm_status bm_llm_w4a16_prepare(bm_llm_w4a16 *llm, uint32_t seq_q,
     return BM_OK;
 }
 
+bm_status bm_llm_w4a16_prepare(bm_llm_w4a16 *llm, uint32_t seq_q,
+                               uint32_t pos_offset, bm_llm_mode mode,
+                               char *message, size_t message_size)
+{
+    if (llm == NULL || seq_q == 0u || !valid_mode(mode)) {
+        return BM_ERR_ARG;
+    }
+    if ((uint64_t)pos_offset + (uint64_t)seq_q >
+        (uint64_t)llm->desc.layer.max_seq_len) {
+        set_msg(message, message_size, "pos_offset + seq_q exceeds max_seq_len");
+        return BM_ERR_ARG;
+    }
+    pthread_mutex_lock(&llm->lock);
+    bm_status st =
+        prepare_locked(llm, seq_q, pos_offset, mode, message, message_size);
+    pthread_mutex_unlock(&llm->lock);
+    return st;
+}
+
 static int buf_ok(void *ptr, size_t need, int require_shared)
 {
     if (ptr == NULL) {
@@ -908,55 +1165,12 @@ static int buf_ok(void *ptr, size_t need, int require_shared)
     return 1;
 }
 
-static int validate_operands(const bm_llm_w4a16 *llm,
-                             const bm_llm_w4a16_weights *w,
-                             const bm_llm_w4a16_kv_cache *kv, uint32_t seq_q,
-                             uint32_t pos_offset, int logits_last_only,
-                             void *logits_buf, int has_argmax, void *argmax_buf,
-                             int require_shared)
+static int validate_model_weights(const bm_llm_w4a16 *llm,
+                                  const bm_llm_w4a16_weights *w,
+                                  int require_shared)
 {
-    if (llm == NULL || w == NULL || kv == NULL || w->layers == NULL ||
-        kv->k == NULL || kv->v == NULL || seq_q == 0u) {
-        return 0;
-    }
-    if (logits_last_only != 0 && logits_last_only != 1) {
-        return 0;
-    }
     const bm_llm_w4a16_desc *d = &llm->desc;
     const bm_transformer_w4a16_desc *ld = &d->layer;
-    if ((uint64_t)pos_offset + (uint64_t)seq_q > (uint64_t)ld->max_seq_len) {
-        return 0;
-    }
-    if ((uint64_t)seq_q * (uint64_t)(ld->hidden_dim >> 3) > UINT32_MAX ||
-        (uint64_t)(ld->heads_q + 2u * ld->heads_kv) * seq_q *
-                (ld->head_dim >> 3) >
-            UINT32_MAX ||
-        (uint64_t)seq_q * (ld->intermediate_dim >> 3) > UINT32_MAX ||
-        2ull * (uint64_t)ld->heads_kv * pos_offset * (ld->head_dim >> 3) >
-            UINT32_MAX) {
-        return 0;
-    }
-
-    const uint32_t lm_rows = logits_last_only ? 1u : seq_q;
-    if (logits_buf == NULL) {
-        if (!has_argmax || lm_rows != 1u) {
-            return 0;
-        }
-    } else {
-        size_t logits_b = 0u;
-        if (mul_sz_ovf((size_t)lm_rows, (size_t)d->vocab_size, &logits_b) ||
-            mul_sz_ovf(logits_b, 2u, &logits_b)) {
-            return 0;
-        }
-        if (!buf_ok(logits_buf, logits_b, require_shared)) {
-            return 0;
-        }
-    }
-    if (argmax_buf != NULL && !buf_ok(argmax_buf, sizeof(uint32_t),
-                                      require_shared)) {
-        return 0;
-    }
-
     const size_t v = d->vocab_size;
     const size_t h = ld->hidden_dim;
     const size_t inter = ld->intermediate_dim;
@@ -1010,9 +1224,7 @@ static int validate_operands(const bm_llm_w4a16 *llm,
         }
     }
 
-    // All L layers' weights and KV caches
-    const size_t kv_b = (size_t)ld->heads_kv * (size_t)ld->max_seq_len *
-                        (size_t)ld->head_dim * 2u;
+    // All L layers' weights
     const size_t qkv_wb = bm_qgemm_w_bytes(llm->n_qkv, h);
     const size_t qkv_sb = bm_qgemm_scales_count(llm->n_qkv, h, gs) * 2u;
     const size_t o_wb = bm_qgemm_w_bytes(h, h);
@@ -1031,9 +1243,7 @@ static int validate_operands(const bm_llm_w4a16 *llm,
 
     for (uint32_t l = 0u; l < d->num_layers; l++) {
         const bm_transformer_w4a16_weights *lw = &w->layers[l];
-        if (!buf_ok(kv->k[l], kv_b, require_shared) ||
-            !buf_ok(kv->v[l], kv_b, require_shared) ||
-            !buf_ok(lw->norm_attn_w, nw_b, require_shared) ||
+        if (!buf_ok(lw->norm_attn_w, nw_b, require_shared) ||
             !buf_ok(lw->norm_ffn_w, nw_b, require_shared) ||
             !buf_ok(lw->qkv_w, qkv_wb, require_shared) ||
             !buf_ok(lw->qkv_s, qkv_sb, require_shared) ||
@@ -1054,6 +1264,70 @@ static int validate_operands(const bm_llm_w4a16 *llm,
             }
         } else if (lw->qkv_z != NULL || lw->o_z != NULL ||
                    lw->gate_up_z != NULL || lw->down_z != NULL) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static int validate_operands(const bm_llm_w4a16 *llm,
+                             const bm_llm_w4a16_weights *w,
+                             const bm_llm_w4a16_kv_cache *kv, uint32_t seq_q,
+                             uint32_t pos_offset, int logits_last_only,
+                             void *logits_buf, int has_argmax, void *argmax_buf,
+                             int require_shared)
+{
+    if (llm == NULL || w == NULL || kv == NULL || w->layers == NULL ||
+        kv->k == NULL || kv->v == NULL || seq_q == 0u) {
+        return 0;
+    }
+    if (logits_last_only != 0 && logits_last_only != 1) {
+        return 0;
+    }
+    const bm_llm_w4a16_desc *d = &llm->desc;
+    const bm_transformer_w4a16_desc *ld = &d->layer;
+    if ((uint64_t)pos_offset + (uint64_t)seq_q > (uint64_t)ld->max_seq_len) {
+        return 0;
+    }
+    if ((uint64_t)seq_q * (uint64_t)(ld->hidden_dim >> 3) > UINT32_MAX ||
+        (uint64_t)(ld->heads_q + 2u * ld->heads_kv) * seq_q *
+                (ld->head_dim >> 3) >
+            UINT32_MAX ||
+        (uint64_t)seq_q * (ld->intermediate_dim >> 3) > UINT32_MAX ||
+        2ull * (uint64_t)ld->heads_kv * pos_offset * (ld->head_dim >> 3) >
+            UINT32_MAX) {
+        return 0;
+    }
+
+    const uint32_t lm_rows = logits_last_only ? 1u : seq_q;
+    if (logits_buf == NULL) {
+        if (!has_argmax || lm_rows != 1u) {
+            return 0;
+        }
+    } else {
+        size_t logits_b = 0u;
+        if (mul_sz_ovf((size_t)lm_rows, (size_t)d->vocab_size, &logits_b) ||
+            mul_sz_ovf(logits_b, 2u, &logits_b)) {
+            return 0;
+        }
+        if (!buf_ok(logits_buf, logits_b, require_shared)) {
+            return 0;
+        }
+    }
+    if (argmax_buf != NULL && !buf_ok(argmax_buf, sizeof(uint32_t),
+                                      require_shared)) {
+        return 0;
+    }
+
+    if (!validate_model_weights(llm, w, require_shared)) {
+        return 0;
+    }
+
+    const size_t kv_b = (size_t)ld->heads_kv * (size_t)ld->max_seq_len *
+                        (size_t)ld->head_dim * 2u;
+    for (uint32_t l = 0u; l < d->num_layers; l++) {
+        if (!buf_ok(kv->k[l], kv_b, require_shared) ||
+            !buf_ok(kv->v[l], kv_b, require_shared)) {
             return 0;
         }
     }
@@ -1195,37 +1469,12 @@ static void encode_argmax_gpu(const bm_llm_w4a16 *llm,
     }
 }
 
-bm_status bm_llm_w4a16_forward_encode(
+static bm_status forward_encode_locked(
     bm_llm_w4a16 *llm, void *command_buffer,
     const bm_llm_w4a16_weights *weights, const bm_llm_w4a16_kv_cache *kv,
-    void *tokens_buf, uint32_t seq_q, uint32_t pos_offset, int logits_last_only,
-    void *logits_buf, void *argmax_buf)
+    id<MTLBuffer> tok_mtl, uint32_t seq_q, uint32_t pos_offset,
+    int logits_last_only, void *logits_buf, void *argmax_buf)
 {
-    if (command_buffer == NULL || tokens_buf == NULL) {
-        return BM_ERR_ARG;
-    }
-    if (!validate_operands(llm, weights, kv, seq_q, pos_offset,
-                           logits_last_only, logits_buf, argmax_buf != NULL,
-                           argmax_buf, 0)) {
-        return BM_ERR_ARG;
-    }
-    const size_t tok_bytes = (size_t)seq_q * sizeof(uint32_t);
-    if (!buf_ok(tokens_buf, tok_bytes, 0)) {
-        return BM_ERR_ARG;
-    }
-
-    // Validate token IDs on CPU whenever tokens_buf is host-accessible so an
-    // out-of-range token ID fails cleanly before any GPU dispatch.
-    id<MTLBuffer> tok_mtl = (__bridge id<MTLBuffer>)tokens_buf;
-    if (tok_mtl.storageMode != MTLStorageModePrivate &&
-        tok_mtl.contents != NULL) {
-        bm_status vst = validate_host_tokens((const uint32_t *)tok_mtl.contents,
-                                             seq_q, llm->desc.vocab_size);
-        if (vst != BM_OK) {
-            return vst;
-        }
-    }
-
     const bm_llm_w4a16_desc *d = &llm->desc;
     const uint32_t h = d->layer.hidden_dim;
     const uint32_t v = d->vocab_size;
@@ -1305,6 +1554,42 @@ bm_status bm_llm_w4a16_forward_encode(
         [enc endEncoding];
     }
     return BM_OK;
+}
+
+bm_status bm_llm_w4a16_forward_encode(
+    bm_llm_w4a16 *llm, void *command_buffer,
+    const bm_llm_w4a16_weights *weights, const bm_llm_w4a16_kv_cache *kv,
+    void *tokens_buf, uint32_t seq_q, uint32_t pos_offset, int logits_last_only,
+    void *logits_buf, void *argmax_buf)
+{
+    if (command_buffer == NULL || tokens_buf == NULL) {
+        return BM_ERR_ARG;
+    }
+    if (!validate_operands(llm, weights, kv, seq_q, pos_offset,
+                           logits_last_only, logits_buf, argmax_buf != NULL,
+                           argmax_buf, 0)) {
+        return BM_ERR_ARG;
+    }
+    const size_t tok_bytes = (size_t)seq_q * sizeof(uint32_t);
+    if (!buf_ok(tokens_buf, tok_bytes, 0)) {
+        return BM_ERR_ARG;
+    }
+    id<MTLBuffer> tok_mtl = (__bridge id<MTLBuffer>)tokens_buf;
+    if (tok_mtl.storageMode != MTLStorageModePrivate &&
+        tok_mtl.contents != NULL) {
+        bm_status vst = validate_host_tokens((const uint32_t *)tok_mtl.contents,
+                                             seq_q, llm->desc.vocab_size);
+        if (vst != BM_OK) {
+            return vst;
+        }
+    }
+    pthread_mutex_lock(&llm->lock);
+    bm_status st = forward_encode_locked(llm, command_buffer, weights, kv,
+                                         tok_mtl, seq_q, pos_offset,
+                                         logits_last_only, logits_buf,
+                                         argmax_buf);
+    pthread_mutex_unlock(&llm->lock);
+    return st;
 }
 
 static bm_status wait_cb(bm_llm_w4a16 *llm, id<MTLCommandBuffer> cb,
@@ -1567,28 +1852,14 @@ static bm_status run_hetero(bm_llm_w4a16 *llm,
     return BM_OK;
 }
 
-bm_status bm_llm_w4a16_forward(bm_llm_w4a16 *llm,
-                               const bm_llm_w4a16_weights *weights,
-                               const bm_llm_w4a16_kv_cache *kv,
-                               const uint32_t *tokens, uint32_t seq_q,
-                               uint32_t pos_offset, int logits_last_only,
-                               void *logits_buf, uint32_t *argmax_token_out,
-                               bm_llm_mode mode, double *gpu_ns_out)
+static bm_status forward_locked(bm_llm_w4a16 *llm,
+                                const bm_llm_w4a16_weights *weights,
+                                const bm_llm_w4a16_kv_cache *kv,
+                                const uint32_t *tokens, uint32_t seq_q,
+                                uint32_t pos_offset, int logits_last_only,
+                                void *logits_buf, uint32_t *argmax_token_out,
+                                bm_llm_mode mode, double *gpu_ns_out)
 {
-    if (!valid_mode(mode)) {
-        return BM_ERR_ARG;
-    }
-    const int req_shared = (mode == BM_LLM_HETERO) ? 1 : 0;
-    if (!validate_operands(llm, weights, kv, seq_q, pos_offset,
-                           logits_last_only, logits_buf,
-                           argmax_token_out != NULL, NULL, req_shared)) {
-        return BM_ERR_ARG;
-    }
-    bm_status vst = validate_host_tokens(tokens, seq_q, llm->desc.vocab_size);
-    if (vst != BM_OK) {
-        return vst;
-    }
-
     if (mode == BM_LLM_HETERO) {
         return run_hetero(llm, weights, kv, tokens, seq_q, pos_offset,
                           logits_last_only, logits_buf, argmax_token_out,
@@ -1614,10 +1885,9 @@ bm_status bm_llm_w4a16_forward(bm_llm_w4a16 *llm,
         if (cb == nil) {
             return BM_ERR_METAL;
         }
-        st = bm_llm_w4a16_forward_encode(
-            llm, (__bridge void *)cb, weights, kv,
-            (__bridge void *)llm->sc_tokens, seq_q, pos_offset,
-            logits_last_only, logits_buf,
+        st = forward_encode_locked(
+            llm, (__bridge void *)cb, weights, kv, llm->sc_tokens, seq_q,
+            pos_offset, logits_last_only, logits_buf,
             argmax_token_out != NULL ? (__bridge void *)llm->sc_argmax : NULL);
         if (st != BM_OK) {
             return st;
@@ -1631,6 +1901,36 @@ bm_status bm_llm_w4a16_forward(bm_llm_w4a16 *llm,
         }
     }
     return BM_OK;
+}
+
+bm_status bm_llm_w4a16_forward(bm_llm_w4a16 *llm,
+                               const bm_llm_w4a16_weights *weights,
+                               const bm_llm_w4a16_kv_cache *kv,
+                               const uint32_t *tokens, uint32_t seq_q,
+                               uint32_t pos_offset, int logits_last_only,
+                               void *logits_buf, uint32_t *argmax_token_out,
+                               bm_llm_mode mode, double *gpu_ns_out)
+{
+    if (!valid_mode(mode)) {
+        return BM_ERR_ARG;
+    }
+    const int req_shared = (mode == BM_LLM_HETERO) ? 1 : 0;
+    if (!validate_operands(llm, weights, kv, seq_q, pos_offset,
+                           logits_last_only, logits_buf,
+                           argmax_token_out != NULL, NULL, req_shared)) {
+        return BM_ERR_ARG;
+    }
+    bm_status vst = validate_host_tokens(tokens, seq_q, llm->desc.vocab_size);
+    if (vst != BM_OK) {
+        return vst;
+    }
+
+    pthread_mutex_lock(&llm->lock);
+    bm_status st = forward_locked(llm, weights, kv, tokens, seq_q, pos_offset,
+                                  logits_last_only, logits_buf,
+                                  argmax_token_out, mode, gpu_ns_out);
+    pthread_mutex_unlock(&llm->lock);
+    return st;
 }
 
 typedef struct llm_sample_cand {
@@ -1833,15 +2133,17 @@ bm_status bm_llm_w4a16_generate(bm_llm_w4a16 *llm,
     // Prepare full-horizon decode first (growing RoPE tables and compiling
     // decode pipelines), then prepare prefill so hetero engines match
     // prompt_len before timing begins.
+    pthread_mutex_lock(&llm->lock);
     if (max_new_tokens > 1u) {
-        st = bm_llm_w4a16_prepare(llm, 1u, (uint32_t)(total_kv - 1u), mode,
-                                  NULL, 0u);
+        st = prepare_locked(llm, 1u, (uint32_t)(total_kv - 1u), mode, NULL, 0u);
         if (st != BM_OK) {
+            pthread_mutex_unlock(&llm->lock);
             return st;
         }
     }
-    st = bm_llm_w4a16_prepare(llm, prompt_len, 0u, mode, NULL, 0u);
+    st = prepare_locked(llm, prompt_len, 0u, mode, NULL, 0u);
     if (st != BM_OK) {
+        pthread_mutex_unlock(&llm->lock);
         return st;
     }
 
@@ -1852,12 +2154,12 @@ bm_status bm_llm_w4a16_generate(bm_llm_w4a16 *llm,
     uint64_t t_pre0 = bm_cpu_now_ns();
     uint32_t tok = 0u;
     if (greedy) {
-        st = bm_llm_w4a16_forward(llm, weights, kv, prompt_tokens, prompt_len,
-                                  0u, 1, NULL, &tok, mode, NULL);
+        st = forward_locked(llm, weights, kv, prompt_tokens, prompt_len, 0u, 1,
+                            NULL, &tok, mode, NULL);
     } else {
-        st = bm_llm_w4a16_forward(llm, weights, kv, prompt_tokens, prompt_len,
-                                  0u, 1, (__bridge void *)llm->sc_logits_1,
-                                  NULL, mode, NULL);
+        st = forward_locked(llm, weights, kv, prompt_tokens, prompt_len, 0u, 1,
+                            (__bridge void *)llm->sc_logits_1, NULL, mode,
+                            NULL);
         if (st == BM_OK) {
             st = bm_llm_sample_f16(
                 (const uint16_t *)llm->sc_logits_1.contents, v, sample, &rng,
@@ -1866,6 +2168,7 @@ bm_status bm_llm_w4a16_generate(bm_llm_w4a16 *llm,
     }
     uint64_t t_pre1 = bm_cpu_now_ns();
     if (st != BM_OK) {
+        pthread_mutex_unlock(&llm->lock);
         return st;
     }
     out_tokens[0] = tok;
@@ -1878,12 +2181,12 @@ bm_status bm_llm_w4a16_generate(bm_llm_w4a16 *llm,
         uint32_t pos = prompt_len + step - 1u;
         uint32_t next_tok = 0u;
         if (greedy) {
-            st = bm_llm_w4a16_forward(llm, weights, kv, &tok, 1u, pos, 1, NULL,
-                                      &next_tok, mode, NULL);
+            st = forward_locked(llm, weights, kv, &tok, 1u, pos, 1, NULL,
+                                &next_tok, mode, NULL);
         } else {
-            st = bm_llm_w4a16_forward(llm, weights, kv, &tok, 1u, pos, 1,
-                                      (__bridge void *)llm->sc_logits_1, NULL,
-                                      mode, NULL);
+            st = forward_locked(llm, weights, kv, &tok, 1u, pos, 1,
+                                (__bridge void *)llm->sc_logits_1, NULL, mode,
+                                NULL);
             if (st == BM_OK) {
                 st = bm_llm_sample_f16(
                     (const uint16_t *)llm->sc_logits_1.contents, v, sample,
@@ -1891,15 +2194,447 @@ bm_status bm_llm_w4a16_generate(bm_llm_w4a16 *llm,
             }
         }
         if (st != BM_OK) {
+            pthread_mutex_unlock(&llm->lock);
             return st;
         }
         tok = next_tok;
         out_tokens[step] = tok;
     }
     uint64_t t_dec1 = bm_cpu_now_ns();
+    pthread_mutex_unlock(&llm->lock);
     if (decode_ns_out != NULL) {
         *decode_ns_out =
             max_new_tokens > 1u ? (double)(t_dec1 - t_dec0) : 0.0;
     }
     return BM_OK;
+}
+
+// ---------------------------------------------------------------------------
+// Paged & Quantized (Int8 / Q4) KV-Cache & Continuous-Batching LLM Engine
+// ---------------------------------------------------------------------------
+
+static int validate_paged_operands(
+    const bm_llm_w4a16 *llm, const bm_llm_w4a16_weights *w,
+    const bm_llm_w4a16_paged_kv_cache *kv,
+    const bm_transformer_w4a16_paged_kv_desc *paged, int logits_last_only,
+    void *logits_buf, int has_argmax, void *argmax_buf,
+    bm_sdpa_paged_plan *plan_out)
+{
+    if (llm == NULL || w == NULL || kv == NULL || w->layers == NULL ||
+        kv->k_cache == NULL || kv->v_cache == NULL || paged == NULL) {
+        return 0;
+    }
+    if (logits_last_only != 0 && logits_last_only != 1) {
+        return 0;
+    }
+    bm_sdpa_paged_plan plan = {0};
+    if (bm_transformer_w4a16_paged_kv_desc_check(&llm->desc.layer, paged,
+                                                 &plan) != BM_OK) {
+        return 0;
+    }
+    const bm_llm_w4a16_desc *d = &llm->desc;
+    const bm_transformer_w4a16_desc *ld = &d->layer;
+    const uint32_t m = paged->batch * paged->seq_q;
+    const uint32_t lm_rows = logits_last_only ? paged->batch : m;
+
+    if ((uint64_t)m * (uint64_t)(ld->hidden_dim >> 3) > UINT32_MAX) {
+        return 0;
+    }
+    if (logits_buf == NULL) {
+        if (!has_argmax || (!logits_last_only && paged->seq_q != 1u)) {
+            return 0;
+        }
+        size_t sc_b = 0u;
+        if (mul_sz_ovf((size_t)paged->batch, (size_t)d->vocab_size, &sc_b) ||
+            mul_sz_ovf(sc_b, 2u, &sc_b)) {
+            return 0;
+        }
+    } else {
+        size_t logits_b = 0u;
+        if (mul_sz_ovf((size_t)lm_rows, (size_t)d->vocab_size, &logits_b) ||
+            mul_sz_ovf(logits_b, 2u, &logits_b)) {
+            return 0;
+        }
+        if (!buf_ok(logits_buf, logits_b, 0)) {
+            return 0;
+        }
+    }
+    if (argmax_buf != NULL) {
+        size_t arg_b = 0u;
+        if (mul_sz_ovf((size_t)lm_rows, sizeof(uint32_t), &arg_b) ||
+            !buf_ok(argmax_buf, arg_b, 0)) {
+            return 0;
+        }
+    }
+    if (!buf_ok(kv->block_tables, plan.block_table_bytes, 0) ||
+        !buf_ok(kv->seq_lens, plan.seq_lens_bytes, 0)) {
+        return 0;
+    }
+    if (kv->pos_offsets != NULL &&
+        !buf_ok(kv->pos_offsets, (size_t)paged->batch * sizeof(uint32_t), 0)) {
+        return 0;
+    }
+    if (paged->kv_format == BM_SDPA_KV_NATIVE) {
+        if (kv->k_scales != NULL || kv->v_scales != NULL ||
+            kv->k_zeros != NULL || kv->v_zeros != NULL) {
+            return 0;
+        }
+    } else {
+        if (kv->k_scales == NULL || kv->v_scales == NULL) {
+            return 0;
+        }
+        if (paged->kv_has_zeros) {
+            if (kv->k_zeros == NULL || kv->v_zeros == NULL) {
+                return 0;
+            }
+        } else if (kv->k_zeros != NULL || kv->v_zeros != NULL) {
+            return 0;
+        }
+    }
+    if (!validate_model_weights(llm, w, 0)) {
+        return 0;
+    }
+    for (uint32_t l = 0u; l < d->num_layers; l++) {
+        if (!buf_ok(kv->k_cache[l], plan.k_cache_bytes, 0) ||
+            !buf_ok(kv->v_cache[l], plan.v_cache_bytes, 0)) {
+            return 0;
+        }
+        if (paged->kv_format != BM_SDPA_KV_NATIVE) {
+            if (!buf_ok(kv->k_scales[l], plan.k_scale_bytes, 0) ||
+                !buf_ok(kv->v_scales[l], plan.v_scale_bytes, 0)) {
+                return 0;
+            }
+            if (paged->kv_has_zeros) {
+                if (!buf_ok(kv->k_zeros[l], plan.k_zero_bytes, 0) ||
+                    !buf_ok(kv->v_zeros[l], plan.v_zero_bytes, 0)) {
+                    return 0;
+                }
+            }
+        }
+    }
+    if (plan_out != NULL) {
+        *plan_out = plan;
+    }
+    return 1;
+}
+
+static void encode_gather_last_gpu(const bm_llm_w4a16 *llm,
+                                   id<MTLComputeCommandEncoder> enc,
+                                   id<MTLBuffer> src, id<MTLBuffer> dst,
+                                   uint32_t batch, uint32_t seq_q)
+{
+    const uint32_t h = llm->desc.layer.hidden_dim;
+    llm_gather_last_params gp = {batch, seq_q, h};
+    const uint64_t tot = (uint64_t)batch * (uint64_t)(h >> 3);
+    const uint32_t tg = tot < 256u ? 64u : 256u;
+    [enc setComputePipelineState:llm->p_gather_last_f16];
+    [enc setBuffer:src offset:0 atIndex:0];
+    [enc setBuffer:dst offset:0 atIndex:1];
+    [enc setBytes:&gp length:sizeof gp atIndex:2];
+    [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)((tot + tg - 1u) / tg),
+                                          1u, 1u)
+        threadsPerThreadgroup:MTLSizeMake(tg, 1u, 1u)];
+}
+
+static void encode_argmax_batch_gpu(const bm_llm_w4a16 *llm,
+                                    id<MTLComputeCommandEncoder> enc,
+                                    id<MTLBuffer> logits_buf, uint32_t num_rows,
+                                    id<MTLBuffer> argmax_buf)
+{
+    const uint32_t v = llm->desc.vocab_size;
+    uint32_t blocks = (v + 1023u) / 1024u;
+    if (blocks == 0u) {
+        blocks = 1u;
+    }
+    if (blocks > BM_LLM_ARGMAX_MAX_BLOCKS) {
+        blocks = BM_LLM_ARGMAX_MAX_BLOCKS;
+    }
+    llm_argmax_batch_params ap = {
+        .vocab_size = v,
+        .num_blocks = blocks,
+        .num_rows = num_rows,
+    };
+    [enc setComputePipelineState:llm->p_argmax_batch_s1];
+    [enc setBuffer:logits_buf offset:0 atIndex:0];
+    [enc setBuffer:llm->sc_argmax_v offset:0 atIndex:1];
+    [enc setBuffer:llm->sc_argmax_i offset:0 atIndex:2];
+    [enc setBuffer:argmax_buf offset:0 atIndex:3];
+    [enc setBytes:&ap length:sizeof ap atIndex:4];
+    [enc dispatchThreadgroups:MTLSizeMake(blocks, num_rows, 1u)
+        threadsPerThreadgroup:MTLSizeMake(BM_LLM_ARGMAX_TG, 1u, 1u)];
+
+    if (blocks > 1u) {
+        [enc setComputePipelineState:llm->p_argmax_batch_s2];
+        [enc setBuffer:llm->sc_argmax_v offset:0 atIndex:0];
+        [enc setBuffer:llm->sc_argmax_i offset:0 atIndex:1];
+        [enc setBuffer:argmax_buf offset:0 atIndex:2];
+        [enc setBytes:&ap length:sizeof ap atIndex:3];
+        [enc dispatchThreadgroups:MTLSizeMake(1u, num_rows, 1u)
+            threadsPerThreadgroup:MTLSizeMake(BM_LLM_ARGMAX_TG, 1u, 1u)];
+    }
+}
+
+bm_status bm_llm_w4a16_paged_prepare(
+    bm_llm_w4a16 *llm, const bm_transformer_w4a16_paged_kv_desc *paged,
+    char *message, size_t message_size)
+{
+    if (llm == NULL || paged == NULL) {
+        return BM_ERR_ARG;
+    }
+    bm_status st = bm_transformer_w4a16_paged_kv_desc_check(&llm->desc.layer,
+                                                            paged, NULL);
+    if (st != BM_OK) {
+        set_msg(message, message_size, "invalid paged KV descriptor");
+        return st;
+    }
+    const uint32_t m = paged->batch * paged->seq_q;
+
+    pthread_mutex_lock(&llm->lock);
+    @autoreleasepool {
+        st = ensure_scratch(llm, m, message, message_size);
+        if (st == BM_OK) {
+            st = ensure_argmax_scratch(llm, m, message, message_size);
+        }
+        if (st == BM_OK) {
+            st = ensure_logits_batch_scratch(llm, paged->batch, message,
+                                             message_size);
+        }
+        if (st == BM_OK) {
+            st = bm_transformer_w4a16_paged_prepare(llm->layer_exec, paged,
+                                                    message, message_size);
+        }
+        if (st == BM_OK && !llm->desc.lm_head_is_fp16) {
+            st = bm_gpu_qgemm_prepare(
+                llm->gpu_qgemm, paged->batch, llm->desc.vocab_size,
+                llm->desc.layer.hidden_dim, llm->desc.layer.group_size,
+                llm->desc.lm_head_has_zeros, message, message_size);
+            if (st == BM_OK && m != paged->batch) {
+                st = bm_gpu_qgemm_prepare(
+                    llm->gpu_qgemm, m, llm->desc.vocab_size,
+                    llm->desc.layer.hidden_dim, llm->desc.layer.group_size,
+                    llm->desc.lm_head_has_zeros, message, message_size);
+            }
+        }
+    }
+    pthread_mutex_unlock(&llm->lock);
+    return st;
+}
+
+static bm_status paged_forward_encode_locked(
+    bm_llm_w4a16 *llm, void *command_buffer,
+    const bm_llm_w4a16_weights *weights, const bm_llm_w4a16_paged_kv_cache *kv,
+    id<MTLBuffer> tok_mtl, const bm_transformer_w4a16_paged_kv_desc *paged,
+    int logits_last_only, void *logits_buf, void *argmax_buf)
+{
+    const bm_llm_w4a16_desc *d = &llm->desc;
+    const uint32_t h = d->layer.hidden_dim;
+    const uint32_t v = d->vocab_size;
+    const uint32_t m = paged->batch * paged->seq_q;
+    const uint32_t lm_rows = logits_last_only ? paged->batch : m;
+
+    @autoreleasepool {
+        bm_status st = ensure_scratch(llm, m, NULL, 0u);
+        if (st != BM_OK) {
+            return st;
+        }
+        if (argmax_buf != NULL) {
+            st = ensure_argmax_scratch(llm, lm_rows, NULL, 0u);
+            if (st != BM_OK) {
+                return st;
+            }
+        }
+        if (logits_buf == NULL) {
+            st = ensure_logits_batch_scratch(llm, paged->batch, NULL, 0u);
+            if (st != BM_OK) {
+                return st;
+            }
+        }
+
+        id<MTLCommandBuffer> cb = (__bridge id<MTLCommandBuffer>)command_buffer;
+
+        // 1. Embedding lookup: tokens_buf[M] -> sc_h[0][M, H]
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        if (enc == nil) {
+            return BM_ERR_METAL;
+        }
+        encode_embed_gpu(llm, enc, weights, tok_mtl, m);
+        [enc endEncoding];
+
+        // 2. All L stacked paged/quantized Transformer layers sharing ONE
+        //    scratch executor inside the same single command buffer
+        for (uint32_t l = 0u; l < d->num_layers; l++) {
+            id<MTLBuffer> x_in = llm->sc_h[l & 1u];
+            id<MTLBuffer> x_out = llm->sc_h[(l + 1u) & 1u];
+            bm_transformer_w4a16_paged_kv_buffers lkv = {
+                .k_cache = kv->k_cache[l],
+                .v_cache = kv->v_cache[l],
+                .k_scales = kv->k_scales != NULL ? kv->k_scales[l] : NULL,
+                .v_scales = kv->v_scales != NULL ? kv->v_scales[l] : NULL,
+                .k_zeros = kv->k_zeros != NULL ? kv->k_zeros[l] : NULL,
+                .v_zeros = kv->v_zeros != NULL ? kv->v_zeros[l] : NULL,
+                .block_tables = kv->block_tables,
+                .seq_lens = kv->seq_lens,
+                .pos_offsets = kv->pos_offsets,
+            };
+            st = bm_transformer_w4a16_paged_encode(
+                llm->layer_exec, command_buffer, &weights->layers[l], &lkv,
+                (__bridge void *)x_in, (__bridge void *)x_out, paged);
+            if (st != BM_OK) {
+                return st;
+            }
+        }
+
+        // 3. Batch-aware Final RMSNorm
+        id<MTLBuffer> h_final = llm->sc_h[d->num_layers & 1u];
+        id<MTLBuffer> h_alt = llm->sc_h[(d->num_layers + 1u) & 1u];
+        id<MTLBuffer> h_norm = h_alt;
+        if (logits_last_only && paged->seq_q > 1u && paged->batch > 1u) {
+            enc = [cb computeCommandEncoder];
+            if (enc == nil) {
+                return BM_ERR_METAL;
+            }
+            encode_gather_last_gpu(llm, enc, h_final, h_alt, paged->batch,
+                                   paged->seq_q);
+            [enc endEncoding];
+            h_norm = h_final;
+            st = bm_gpu_rmsnorm_encode(
+                llm->mlops, command_buffer, (__bridge void *)h_alt, 0u,
+                weights->norm_final_w, 0u, (__bridge void *)h_norm, 0u,
+                paged->batch, h, d->layer.eps, BM_MLOPS_F16);
+        } else {
+            size_t norm_in_off =
+                (logits_last_only && paged->seq_q > 1u)
+                    ? ((size_t)(paged->seq_q - 1u) * (size_t)h * 2u)
+                    : 0u;
+            st = bm_gpu_rmsnorm_encode(
+                llm->mlops, command_buffer, (__bridge void *)h_final,
+                norm_in_off, weights->norm_final_w, 0u, (__bridge void *)h_norm,
+                0u, lm_rows, h, d->layer.eps, BM_MLOPS_F16);
+        }
+        if (st != BM_OK) {
+            return st;
+        }
+
+        // 4 & 5. LM head + optional multi-sequence 2-stage deterministic GPU
+        //        argmax inside one encoder
+        id<MTLBuffer> dst_logits = (logits_buf != NULL)
+                                       ? (__bridge id<MTLBuffer>)logits_buf
+                                       : llm->sc_logits_batch;
+        enc = [cb computeCommandEncoder];
+        if (enc == nil) {
+            return BM_ERR_METAL;
+        }
+        if (d->lm_head_is_fp16) {
+            encode_f16_lm_head(llm, enc, h_norm,
+                               (__bridge id<MTLBuffer>)weights->lm_head_w,
+                               dst_logits, lm_rows);
+        } else {
+            st = bm_gpu_qgemm_encode(
+                llm->gpu_qgemm, enc, lm_rows, v, h, d->layer.group_size, h_norm,
+                (__bridge id<MTLBuffer>)weights->lm_head_w,
+                (__bridge id<MTLBuffer>)weights->lm_head_s,
+                d->lm_head_has_zeros
+                    ? (__bridge id<MTLBuffer>)weights->lm_head_z
+                    : nil,
+                dst_logits);
+            if (st != BM_OK) {
+                [enc endEncoding];
+                return st;
+            }
+        }
+        if (argmax_buf != NULL) {
+            encode_argmax_batch_gpu(llm, enc, dst_logits, lm_rows,
+                                    (__bridge id<MTLBuffer>)argmax_buf);
+        }
+        [enc endEncoding];
+    }
+    return BM_OK;
+}
+
+bm_status bm_llm_w4a16_paged_forward_encode(
+    bm_llm_w4a16 *llm, void *command_buffer,
+    const bm_llm_w4a16_weights *weights, const bm_llm_w4a16_paged_kv_cache *kv,
+    void *tokens_buf, const bm_transformer_w4a16_paged_kv_desc *paged,
+    int logits_last_only, void *logits_buf, void *argmax_buf)
+{
+    if (command_buffer == NULL || tokens_buf == NULL) {
+        return BM_ERR_ARG;
+    }
+    if (!validate_paged_operands(llm, weights, kv, paged, logits_last_only,
+                                 logits_buf, argmax_buf != NULL, argmax_buf,
+                                 NULL)) {
+        return BM_ERR_ARG;
+    }
+    const uint32_t m = paged->batch * paged->seq_q;
+    const size_t tok_bytes = (size_t)m * sizeof(uint32_t);
+    if (!buf_ok(tokens_buf, tok_bytes, 0)) {
+        return BM_ERR_ARG;
+    }
+    id<MTLBuffer> tok_mtl = (__bridge id<MTLBuffer>)tokens_buf;
+    if (tok_mtl.storageMode != MTLStorageModePrivate &&
+        tok_mtl.contents != NULL) {
+        bm_status vst = validate_host_tokens((const uint32_t *)tok_mtl.contents,
+                                             m, llm->desc.vocab_size);
+        if (vst != BM_OK) {
+            return vst;
+        }
+    }
+    pthread_mutex_lock(&llm->lock);
+    bm_status st = paged_forward_encode_locked(
+        llm, command_buffer, weights, kv, tok_mtl, paged, logits_last_only,
+        logits_buf, argmax_buf);
+    pthread_mutex_unlock(&llm->lock);
+    return st;
+}
+
+bm_status bm_llm_w4a16_paged_forward(
+    bm_llm_w4a16 *llm, const bm_llm_w4a16_weights *weights,
+    const bm_llm_w4a16_paged_kv_cache *kv, const uint32_t *tokens,
+    const bm_transformer_w4a16_paged_kv_desc *paged, int logits_last_only,
+    void *logits_buf, uint32_t *argmax_tokens_out, double *gpu_ns_out)
+{
+    if (!validate_paged_operands(llm, weights, kv, paged, logits_last_only,
+                                 logits_buf, argmax_tokens_out != NULL, NULL,
+                                 NULL)) {
+        return BM_ERR_ARG;
+    }
+    const uint32_t m = paged->batch * paged->seq_q;
+    const uint32_t lm_rows = logits_last_only ? paged->batch : m;
+    bm_status vst = validate_host_tokens(tokens, m, llm->desc.vocab_size);
+    if (vst != BM_OK) {
+        return vst;
+    }
+
+    pthread_mutex_lock(&llm->lock);
+    bm_status st = BM_OK;
+    @autoreleasepool {
+        st = ensure_scratch(llm, m, NULL, 0u);
+        if (st == BM_OK && argmax_tokens_out != NULL) {
+            st = ensure_argmax_scratch(llm, lm_rows, NULL, 0u);
+        }
+        if (st == BM_OK) {
+            memcpy(llm->sc_tokens.contents, tokens,
+                   (size_t)m * sizeof(uint32_t));
+            id<MTLCommandBuffer> cb = [llm->queue commandBuffer];
+            if (cb == nil) {
+                st = BM_ERR_METAL;
+            } else {
+                st = paged_forward_encode_locked(
+                    llm, (__bridge void *)cb, weights, kv, llm->sc_tokens,
+                    paged, logits_last_only, logits_buf,
+                    argmax_tokens_out != NULL
+                        ? (__bridge void *)llm->sc_argmax
+                        : NULL);
+                if (st == BM_OK) {
+                    st = wait_cb(llm, cb, gpu_ns_out);
+                }
+                if (st == BM_OK && argmax_tokens_out != NULL) {
+                    memcpy(argmax_tokens_out, llm->sc_argmax.contents,
+                           (size_t)lm_rows * sizeof(uint32_t));
+                }
+            }
+        }
+    }
+    pthread_mutex_unlock(&llm->lock);
+    return st;
 }

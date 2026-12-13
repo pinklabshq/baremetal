@@ -164,6 +164,77 @@ bm_status bm_llm_w4a16_generate(bm_llm_w4a16 *llm,
                                 bm_llm_mode mode, uint32_t *out_tokens,
                                 double *prefill_ns_out, double *decode_ns_out);
 
+// ---------------------------------------------------------------------------
+// Paged & Quantized (Int8 / Q4) KV-Cache & Continuous-Batching LLM Engine
+// ---------------------------------------------------------------------------
+
+// Per-layer paged KV-cache pools (desc.num_layers entries per array) plus
+// batch metadata shared across all layers.
+// - k_cache, v_cache: required arrays of desc.num_layers bridged id<MTLBuffer>
+//   handles sized per bm_transformer_w4a16_paged_kv_desc_check.
+// - k_scales, v_scales: required arrays for BM_SDPA_KV_I8 / BM_SDPA_KV_Q4;
+//   must be NULL for BM_SDPA_KV_NATIVE.
+// - k_zeros, v_zeros: required arrays when kv_has_zeros == 1; must be NULL
+//   when kv_has_zeros == 0.
+// - block_tables: uint32_t [batch, max_blocks_per_seq] shared across layers.
+// - seq_lens: uint32_t [batch] post-append sequence lengths shared across
+//   layers (clamped safely to [0, max_seq_kv] on GPU).
+// - pos_offsets: optional uint32_t [batch] explicit per-sequence RoPE starting
+//   positions (NULL derives pos_offset_b = seq_lens[b] - seq_q).
+typedef struct bm_llm_w4a16_paged_kv_cache {
+    void **k_cache;
+    void **v_cache;
+    void **k_scales;
+    void **v_scales;
+    void **k_zeros;
+    void **v_zeros;
+    void *block_tables;
+    void *seq_lens;
+    void *pos_offsets;
+} bm_llm_w4a16_paged_kv_cache;
+
+// Pre-allocates all ping-pong activation, argmax, private batch logits, and
+// RoPE scratch buffers and pre-compiles all paged KV, layer, and LM-head
+// pipelines so subsequent paged_forward calls perform neither allocation nor
+// shader compilation. Thread-safe on shared llm handles.
+bm_status bm_llm_w4a16_paged_prepare(
+    bm_llm_w4a16 *llm, const bm_transformer_w4a16_paged_kv_desc *paged,
+    char *message, size_t message_size);
+
+// Encodes the full multi-layer continuous-batching forward pass (embedding ->
+// all L stacked paged/quantized Transformer layers -> batch-aware final
+// RMSNorm -> LM head -> optional multi-sequence 2-stage deterministic GPU
+// argmax) into one single command_buffer without committing or waiting.
+// - tokens_buf: >= batch * seq_q uint32_t token IDs in row-major [batch, seq_q].
+// - Let lm_rows = logits_last_only ? batch : (batch * seq_q).
+//   When logits_last_only == 1, extracts token qi = seq_q - 1 of every sequence
+//   b in [0, batch) before the final RMSNorm and LM head.
+//   When logits_last_only == 0, evaluates all batch * seq_q tokens.
+// - logits_buf (when non-NULL): [lm_rows, vocab_size] FP16 output logits.
+//   May be NULL when argmax_buf is non-NULL and (logits_last_only == 1 ||
+//   seq_q == 1), using internal private [batch, vocab_size] scratch so callers
+//   read back only 4 * batch bytes per step.
+// - argmax_buf (when non-NULL): [lm_rows] uint32_t deterministic argmax token
+//   IDs (lowest index wins ties). Thread-safe.
+bm_status bm_llm_w4a16_paged_forward_encode(
+    bm_llm_w4a16 *llm, void *command_buffer,
+    const bm_llm_w4a16_weights *weights, const bm_llm_w4a16_paged_kv_cache *kv,
+    void *tokens_buf, const bm_transformer_w4a16_paged_kv_desc *paged,
+    int logits_last_only, void *logits_buf, void *argmax_buf);
+
+// Executes a full multi-layer paged/quantized continuous-batching forward pass
+// from host token IDs [batch * seq_q] (row-major [batch, seq_q]) and waits for
+// completion. Validates every tokens[i] < vocab_size on CPU before any GPU
+// dispatch (returning BM_ERR_RANGE on out-of-range IDs). When
+// argmax_tokens_out is non-NULL, writes lm_rows = (logits_last_only ? batch :
+// batch * seq_q) deterministic argmax token IDs. When gpu_ns_out is non-NULL,
+// writes measured Metal GPU execution duration in nanoseconds. Thread-safe.
+bm_status bm_llm_w4a16_paged_forward(
+    bm_llm_w4a16 *llm, const bm_llm_w4a16_weights *weights,
+    const bm_llm_w4a16_paged_kv_cache *kv, const uint32_t *tokens,
+    const bm_transformer_w4a16_paged_kv_desc *paged, int logits_last_only,
+    void *logits_buf, uint32_t *argmax_tokens_out, double *gpu_ns_out);
+
 #ifdef __cplusplus
 }
 #endif
