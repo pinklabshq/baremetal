@@ -207,6 +207,36 @@ bm_status bm_sme_bgemm_f32(const uint32_t *a, const uint32_t *b, float *c,
 bm_status bm_sme_hamming(const uint32_t *a, const uint32_t *b, uint32_t *out,
                          size_t m, size_t n, size_t k_bits, uint32_t threads);
 
+// Exact binary Hamming distance Top-K search over k_bits bits.
+// A is [m, k_words] and B is [n, k_words] row-major uint32_t with
+// k_words = (k_bits + 31) / 32; unused upper bits [k_bits % 32 .. 31] in word
+// k_words - 1 are ignored. For each query i in [0, m), writes the topk smallest
+// exact Hamming distances popcount(A[i] ^ B[j]) to out_dist[i * topk + r] and
+// their corpus indices j in [0, n) to out_idx[i * topk + r], sorted strictly
+// ascending by (dist, idx) with unique indices. Memory is bounded O(panel + m *
+// topk); the m by n distance matrix is never materialized.
+// threads is 0 for default or 1 to BM_SME_MAX_THREADS.
+// Returns BM_OK; BM_ERR_ARG for null pointers, zero m/n/k_bits/topk, topk > n,
+// n > UINT32_MAX, k_bits > INT32_MAX, threads > BM_SME_MAX_THREADS, size_t
+// overflow, or aliasing outputs with inputs or each other; BM_ERR_UNSUPPORTED
+// without FEAT_SME_BI32I32; or BM_ERR_MEMORY on allocation failure. Every error
+// leaves outputs untouched.
+bm_status bm_sme_hamming_topk(const uint32_t *a, const uint32_t *b,
+                              uint32_t *out_dist, uint32_t *out_idx, size_t m,
+                              size_t n, size_t k_bits, size_t topk,
+                              uint32_t threads);
+
+// Exact 1-bit bipolar ({-1, +1}) inner-product Top-K search over k_bits bits.
+// Layout, tail-bit masking, threading, and error returns match
+// bm_sme_hamming_topk. For each query i in [0, m), writes the topk largest
+// exact bipolar dot products in [-k_bits, +k_bits] to out_dot[i * topk + r]
+// and their corpus indices j in [0, n) to out_idx[i * topk + r], sorted
+// strictly descending by dot product and ascending by idx on ties.
+bm_status bm_sme_bgemm_topk(const uint32_t *a, const uint32_t *b,
+                            int32_t *out_dot, uint32_t *out_idx, size_t m,
+                            size_t n, size_t k_bits, size_t topk,
+                            uint32_t threads);
+
 // 1 when this CPU reports FEAT_SME2 with a 64-byte streaming vector and
 // 16-bit signed integer to 32-bit integer outer products
 // (hw.optional.arm.SME_I16I32), else 0.

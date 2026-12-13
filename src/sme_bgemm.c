@@ -2661,3 +2661,2998 @@ bm_status bm_sme_hamming(const uint32_t *a, const uint32_t *b, uint32_t *out,
 {
     return bgemm_run(a, b, out, m, n, k_bits, BGEMM_HAMMING_U32, threads);
 }
+
+// ============================================================================
+// Fused SME2 1-bit BMOPA / BMOPS Top-K Binary Vector Retrieval
+// Zero O(M * N) distance matrix materialization; exact canonical (dist, idx)
+// ascending order (equivalently descending bipolar dot product, ascending idx).
+// ============================================================================
+
+#include <pthread/qos.h>
+
+#define TOPK_RING_SLOTS 32u
+#define TOPK_TILE_COLS 256u
+#define TOPK_PAD_STRIDE 288u
+#define TOPK_L1_COLS 1024u
+#define TOPK_L1_STRIDE 1056u
+#define TOPK_B_SLOTS 4u
+#define TOPK_MAX_CONS 4u
+#define TOPK_U16_MAX_KW 2047u
+#define TOPK_MP_STRIP 256u
+#define TOPK_A_BATCH_BYTES (8u << 20)
+#define TOPK_RING_BATCH 4u
+#define TOPK_V7_MAX_KW 256u
+
+static inline size_t topk_align128(size_t bytes)
+{
+    return (bytes + 127u) & ~(size_t)127u;
+}
+
+static int topk_ranges_overlap(const void *p1, size_t n1, const void *p2,
+                               size_t n2)
+{
+    const uintptr_t a = (uintptr_t)p1;
+    const uintptr_t b = (uintptr_t)p2;
+    if (a == b) {
+        return n1 > 0 && n2 > 0;
+    }
+    if (a < b) {
+        return (b - a) < n1;
+    }
+    return (a - b) < n2;
+}
+
+#if defined(__has_feature) && __has_feature(thread_sanitizer)
+static inline void topk_wait_ge_u64(_Atomic uint64_t *addr, uint64_t want)
+{
+    while (atomic_load_explicit(addr, memory_order_acquire) < want) {
+        sched_yield();
+    }
+}
+#endif
+
+typedef struct {
+    _Alignas(128) _Atomic uint64_t v;
+} padded_atomic_u64;
+
+typedef struct topk_state {
+    uint64_t *buf;
+    uint32_t k;
+    uint32_t cnt;
+    uint32_t thresh_dist;
+} topk_state;
+
+static inline void heap4_sift_down(uint64_t *h, uint32_t n, uint32_t i,
+                                   uint64_t v)
+{
+    for (;;) {
+        const uint32_t c = (i << 2) + 1u;
+        if (c >= n) {
+            break;
+        }
+        uint32_t best = c;
+        uint64_t bv = h[c];
+        const uint32_t end = c + 4u < n ? c + 4u : n;
+        for (uint32_t j = c + 1u; j < end; j++) {
+            if (h[j] > bv) {
+                bv = h[j];
+                best = j;
+            }
+        }
+        if (v >= bv) {
+            break;
+        }
+        h[i] = bv;
+        i = best;
+    }
+    h[i] = v;
+}
+
+static inline void heap4_build(uint64_t *h, uint32_t k)
+{
+    if (k < 2u) {
+        return;
+    }
+    for (uint32_t i = (k - 2u) >> 2;; i--) {
+        heap4_sift_down(h, k, i, h[i]);
+        if (i == 0u) {
+            break;
+        }
+    }
+}
+
+static inline void heap4_push_key(topk_state *st, uint64_t key)
+{
+    if (__builtin_expect(st->k == 1u, 0)) {
+        if (st->cnt == 0u || key < st->buf[0]) {
+            st->buf[0] = key;
+            st->cnt = 1u;
+            st->thresh_dist = (uint32_t)(key >> 32);
+        }
+        return;
+    }
+    if (__builtin_expect(st->cnt < st->k, 0)) {
+        st->buf[st->cnt++] = key;
+        if (st->cnt == st->k) {
+            heap4_build(st->buf, st->k);
+            st->thresh_dist = (uint32_t)(st->buf[0] >> 32);
+        }
+        return;
+    }
+    if (key < st->buf[0]) {
+        heap4_sift_down(st->buf, st->k, 0u, key);
+        st->thresh_dist = (uint32_t)(st->buf[0] >> 32);
+    }
+}
+
+static inline void heap4_push_dist(topk_state *st, uint32_t dist, uint32_t idx)
+{
+    heap4_push_key(st, ((uint64_t)dist << 32) | (uint64_t)idx);
+}
+
+static inline void heap4_push_xnor(topk_state *st, uint32_t xnor, uint32_t idx,
+                                   uint32_t init_ham)
+{
+    const uint32_t dist = init_ham - xnor;
+    heap4_push_key(st, ((uint64_t)dist << 32) | (uint64_t)idx);
+}
+
+static inline void heap4_sort_asc(uint64_t *h, uint32_t k)
+{
+    if (k < 2u) {
+        return;
+    }
+    for (uint32_t end = k; end > 1u; end--) {
+        const uint64_t last = h[end - 1u];
+        h[end - 1u] = h[0];
+        heap4_sift_down(h, end - 1u, 0u, last);
+    }
+}
+
+static inline void topk_write_sorted(const uint64_t *keys, size_t topk,
+                                     size_t k_bits, int is_bipolar,
+                                     void *out_val, uint32_t *out_idx)
+{
+    if (!is_bipolar) {
+        uint32_t *dst = (uint32_t *)out_val;
+        for (size_t r = 0; r < topk; r++) {
+            dst[r] = (uint32_t)(keys[r] >> 32);
+            out_idx[r] = (uint32_t)keys[r];
+        }
+    } else {
+        int32_t *dst = (int32_t *)out_val;
+        const int64_t kb = (int64_t)k_bits;
+        for (size_t r = 0; r < topk; r++) {
+            const int64_t dist = (int64_t)(uint32_t)(keys[r] >> 32);
+            dst[r] = (int32_t)(kb - 2ll * dist);
+            out_idx[r] = (uint32_t)keys[r];
+        }
+    }
+}
+
+// ============================================================================
+// Pure streaming SME2 BMOPA / BMOPS tile drain kernels (zero atomics, zero NEON)
+// ============================================================================
+
+static inline __attribute__((always_inline)) void
+bmopa_32x32_zero(const uint32_t *ap, const uint32_t *bp, size_t kw)
+    __arm_streaming __arm_inout("za")
+{
+    const svbool_t all = svptrue_b32();
+    const svcount_t full = svptrue_c32();
+    svzero_za();
+    size_t q = 0;
+    if (kw >= 4u) {
+        svuint32x4_t zn0 = svld1_u32_x4(full, ap);
+        svuint32x4_t zm0 = svld1_u32_x4(full, bp);
+        for (; q + 6u <= kw; q += 4u) {
+            const svuint32x4_t zn1 = svld1_u32_x4(full, ap + (q + 2u) * SQUARE);
+            const svuint32x4_t zm1 = svld1_u32_x4(full, bp + (q + 2u) * SQUARE);
+            BPAIR(svbmopa_za32_u32_m, zn0, zm0);
+            zn0 = svld1_u32_x4(full, ap + (q + 4u) * SQUARE);
+            zm0 = svld1_u32_x4(full, bp + (q + 4u) * SQUARE);
+            BPAIR(svbmopa_za32_u32_m, zn1, zm1);
+        }
+        BPAIR(svbmopa_za32_u32_m, zn0, zm0);
+        q += 2u;
+    }
+    for (; q < kw; q++) {
+        const svuint32x2_t zn = svld1_u32_x2(full, ap + q * SQUARE);
+        const svuint32x2_t zm = svld1_u32_x2(full, bp + q * SQUARE);
+        BSTEP(svbmopa_za32_u32_m, svget2(zn, 0), svget2(zn, 1), svget2(zm, 0),
+              svget2(zm, 1));
+    }
+}
+
+static inline __attribute__((always_inline)) void
+bmops_32x32_ham(const uint32_t *ap, const uint32_t *bp, size_t kw,
+                uint32_t init_ham) __arm_streaming __arm_inout("za")
+{
+    const svbool_t all = svptrue_b32();
+    const svcount_t full = svptrue_c32();
+    za_fill_u32(init_ham);
+    size_t q = 0;
+    if (kw >= 4u) {
+        svuint32x4_t zn0 = svld1_u32_x4(full, ap);
+        svuint32x4_t zm0 = svld1_u32_x4(full, bp);
+        for (; q + 6u <= kw; q += 4u) {
+            const svuint32x4_t zn1 = svld1_u32_x4(full, ap + (q + 2u) * SQUARE);
+            const svuint32x4_t zm1 = svld1_u32_x4(full, bp + (q + 2u) * SQUARE);
+            BPAIR(svbmops_za32_u32_m, zn0, zm0);
+            zn0 = svld1_u32_x4(full, ap + (q + 4u) * SQUARE);
+            zm0 = svld1_u32_x4(full, bp + (q + 4u) * SQUARE);
+            BPAIR(svbmops_za32_u32_m, zn1, zm1);
+        }
+        BPAIR(svbmops_za32_u32_m, zn0, zm0);
+        q += 2u;
+    }
+    for (; q < kw; q++) {
+        const svuint32x2_t zn = svld1_u32_x2(full, ap + q * SQUARE);
+        const svuint32x2_t zm = svld1_u32_x2(full, bp + q * SQUARE);
+        BSTEP(svbmops_za32_u32_m, svget2(zn, 0), svget2(zn, 1), svget2(zm, 0),
+              svget2(zm, 1));
+    }
+}
+
+static inline __attribute__((always_inline)) void
+bmopa_16x64_zero(const uint32_t *ap, const uint32_t *bp, size_t kw)
+    __arm_streaming __arm_inout("za")
+{
+    const svbool_t all = svptrue_b32();
+    const svcount_t full = svptrue_c32();
+    svzero_za();
+    size_t q = 0;
+    for (; q + 4u <= kw; q += 4u) {
+        const svuint32x4_t zn = svld1_u32_x4(full, ap + q * TILE);
+        const svuint32x4_t b0 = svld1_u32_x4(full, bp + (q + 0u) * WIDE_COLS);
+        const svuint32x4_t b1 = svld1_u32_x4(full, bp + (q + 1u) * WIDE_COLS);
+        svbmopa_za32_u32_m(0, all, all, svget4(zn, 0), svget4(b0, 0));
+        svbmopa_za32_u32_m(1, all, all, svget4(zn, 0), svget4(b0, 1));
+        svbmopa_za32_u32_m(2, all, all, svget4(zn, 0), svget4(b0, 2));
+        svbmopa_za32_u32_m(3, all, all, svget4(zn, 0), svget4(b0, 3));
+        const svuint32x4_t b2 = svld1_u32_x4(full, bp + (q + 2u) * WIDE_COLS);
+        svbmopa_za32_u32_m(0, all, all, svget4(zn, 1), svget4(b1, 0));
+        svbmopa_za32_u32_m(1, all, all, svget4(zn, 1), svget4(b1, 1));
+        svbmopa_za32_u32_m(2, all, all, svget4(zn, 1), svget4(b1, 2));
+        svbmopa_za32_u32_m(3, all, all, svget4(zn, 1), svget4(b1, 3));
+        const svuint32x4_t b3 = svld1_u32_x4(full, bp + (q + 3u) * WIDE_COLS);
+        svbmopa_za32_u32_m(0, all, all, svget4(zn, 2), svget4(b2, 0));
+        svbmopa_za32_u32_m(1, all, all, svget4(zn, 2), svget4(b2, 1));
+        svbmopa_za32_u32_m(2, all, all, svget4(zn, 2), svget4(b2, 2));
+        svbmopa_za32_u32_m(3, all, all, svget4(zn, 2), svget4(b2, 3));
+        svbmopa_za32_u32_m(0, all, all, svget4(zn, 3), svget4(b3, 0));
+        svbmopa_za32_u32_m(1, all, all, svget4(zn, 3), svget4(b3, 1));
+        svbmopa_za32_u32_m(2, all, all, svget4(zn, 3), svget4(b3, 2));
+        svbmopa_za32_u32_m(3, all, all, svget4(zn, 3), svget4(b3, 3));
+    }
+    for (; q < kw; q++) {
+        const svuint32_t zn = svld1_u32(all, ap + q * TILE);
+        const svuint32x4_t b0 = svld1_u32_x4(full, bp + q * WIDE_COLS);
+        svbmopa_za32_u32_m(0, all, all, zn, svget4(b0, 0));
+        svbmopa_za32_u32_m(1, all, all, zn, svget4(b0, 1));
+        svbmopa_za32_u32_m(2, all, all, zn, svget4(b0, 2));
+        svbmopa_za32_u32_m(3, all, all, zn, svget4(b0, 3));
+    }
+}
+
+static inline __attribute__((always_inline)) void
+bmops_16x64_ham(const uint32_t *ap, const uint32_t *bp, size_t kw,
+                uint32_t init_ham) __arm_streaming __arm_inout("za")
+{
+    const svbool_t all = svptrue_b32();
+    const svcount_t full = svptrue_c32();
+    za_fill_u32(init_ham);
+    size_t q = 0;
+    for (; q + 4u <= kw; q += 4u) {
+        const svuint32x4_t zn = svld1_u32_x4(full, ap + q * TILE);
+        const svuint32x4_t b0 = svld1_u32_x4(full, bp + (q + 0u) * WIDE_COLS);
+        const svuint32x4_t b1 = svld1_u32_x4(full, bp + (q + 1u) * WIDE_COLS);
+        svbmops_za32_u32_m(0, all, all, svget4(zn, 0), svget4(b0, 0));
+        svbmops_za32_u32_m(1, all, all, svget4(zn, 0), svget4(b0, 1));
+        svbmops_za32_u32_m(2, all, all, svget4(zn, 0), svget4(b0, 2));
+        svbmops_za32_u32_m(3, all, all, svget4(zn, 0), svget4(b0, 3));
+        const svuint32x4_t b2 = svld1_u32_x4(full, bp + (q + 2u) * WIDE_COLS);
+        svbmops_za32_u32_m(0, all, all, svget4(zn, 1), svget4(b1, 0));
+        svbmops_za32_u32_m(1, all, all, svget4(zn, 1), svget4(b1, 1));
+        svbmops_za32_u32_m(2, all, all, svget4(zn, 1), svget4(b1, 2));
+        svbmops_za32_u32_m(3, all, all, svget4(zn, 1), svget4(b1, 3));
+        const svuint32x4_t b3 = svld1_u32_x4(full, bp + (q + 3u) * WIDE_COLS);
+        svbmops_za32_u32_m(0, all, all, svget4(zn, 2), svget4(b2, 0));
+        svbmops_za32_u32_m(1, all, all, svget4(zn, 2), svget4(b2, 1));
+        svbmops_za32_u32_m(2, all, all, svget4(zn, 2), svget4(b2, 2));
+        svbmops_za32_u32_m(3, all, all, svget4(zn, 2), svget4(b2, 3));
+        svbmops_za32_u32_m(0, all, all, svget4(zn, 3), svget4(b3, 0));
+        svbmops_za32_u32_m(1, all, all, svget4(zn, 3), svget4(b3, 1));
+        svbmops_za32_u32_m(2, all, all, svget4(zn, 3), svget4(b3, 2));
+        svbmops_za32_u32_m(3, all, all, svget4(zn, 3), svget4(b3, 3));
+    }
+    for (; q < kw; q++) {
+        const svuint32_t zn = svld1_u32(all, ap + q * TILE);
+        const svuint32x4_t b0 = svld1_u32_x4(full, bp + q * WIDE_COLS);
+        svbmops_za32_u32_m(0, all, all, zn, svget4(b0, 0));
+        svbmops_za32_u32_m(1, all, all, zn, svget4(b0, 1));
+        svbmops_za32_u32_m(2, all, all, zn, svget4(b0, 2));
+        svbmops_za32_u32_m(3, all, all, zn, svget4(b0, 3));
+    }
+}
+
+static inline __attribute__((always_inline)) void
+drain_za_32x32_u16(uint16_t *buf16, size_t jj, size_t stride)
+    __arm_streaming __arm_inout("za")
+{
+    const svbool_t all16 = svptrue_b16();
+    for (uint32_t k = 0; k < 4u; k++) {
+        const svuint32x4_t a0 = svread_za32_u32_vg1x4(4u * k + 0u);
+        const svuint32x4_t a1 = svread_za32_u32_vg1x4(4u * k + 1u);
+        svst1_u16(all16, buf16 + (size_t)(k + 0u) * stride + jj,
+                  svuzp1_u16(svreinterpret_u16_u32(svget4(a0, 0)),
+                             svreinterpret_u16_u32(svget4(a1, 0))));
+        svst1_u16(all16, buf16 + (size_t)(k + 4u) * stride + jj,
+                  svuzp1_u16(svreinterpret_u16_u32(svget4(a0, 1)),
+                             svreinterpret_u16_u32(svget4(a1, 1))));
+        svst1_u16(all16, buf16 + (size_t)(k + 8u) * stride + jj,
+                  svuzp1_u16(svreinterpret_u16_u32(svget4(a0, 2)),
+                             svreinterpret_u16_u32(svget4(a1, 2))));
+        svst1_u16(all16, buf16 + (size_t)(k + 12u) * stride + jj,
+                  svuzp1_u16(svreinterpret_u16_u32(svget4(a0, 3)),
+                             svreinterpret_u16_u32(svget4(a1, 3))));
+        const svuint32x4_t b0 = svread_za32_u32_vg1x4(4u * k + 2u);
+        const svuint32x4_t b1 = svread_za32_u32_vg1x4(4u * k + 3u);
+        svst1_u16(all16, buf16 + (size_t)(16u + k + 0u) * stride + jj,
+                  svuzp1_u16(svreinterpret_u16_u32(svget4(b0, 0)),
+                             svreinterpret_u16_u32(svget4(b1, 0))));
+        svst1_u16(all16, buf16 + (size_t)(16u + k + 4u) * stride + jj,
+                  svuzp1_u16(svreinterpret_u16_u32(svget4(b0, 1)),
+                             svreinterpret_u16_u32(svget4(b1, 1))));
+        svst1_u16(all16, buf16 + (size_t)(16u + k + 8u) * stride + jj,
+                  svuzp1_u16(svreinterpret_u16_u32(svget4(b0, 2)),
+                             svreinterpret_u16_u32(svget4(b1, 2))));
+        svst1_u16(all16, buf16 + (size_t)(16u + k + 12u) * stride + jj,
+                  svuzp1_u16(svreinterpret_u16_u32(svget4(b0, 3)),
+                             svreinterpret_u16_u32(svget4(b1, 3))));
+    }
+}
+
+__attribute__((noinline)) __arm_locally_streaming __arm_new("za")
+static void sme_drain_32x_u16(const uint32_t *ap, const uint32_t *bp, size_t kw,
+                              size_t vcols, uint16_t *buf16, size_t stride)
+{
+    for (size_t jj = 0; jj < vcols; jj += SQUARE) {
+        bmopa_32x32_zero(ap, bp + jj * kw, kw);
+        drain_za_32x32_u16(buf16, jj, stride);
+    }
+}
+
+#if defined(__has_feature) && __has_feature(thread_sanitizer)
+__attribute__((noinline)) __arm_locally_streaming __arm_new("za")
+static void sme_drain_32x_u16_ring_batch(const uint32_t *ap,
+                                         const uint32_t *panel, size_t off0,
+                                         size_t nc, size_t kw,
+                                         uint16_t (*ring_data)[SQUARE * TOPK_PAD_STRIDE],
+                                         uint64_t seq0, uint32_t batch)
+{
+    for (uint32_t b = 0; b < batch; b++) {
+        const size_t off = off0 + (size_t)b * TOPK_TILE_COLS;
+        const size_t vcols =
+            nc - off < TOPK_TILE_COLS ? nc - off : TOPK_TILE_COLS;
+        const uint32_t rslot = (uint32_t)((seq0 + b) & (TOPK_RING_SLOTS - 1u));
+        uint16_t *buf16 = ring_data[rslot];
+        const uint32_t *bp_chunk = panel + off * kw;
+        for (size_t jj = 0; jj < vcols; jj += SQUARE) {
+            bmopa_32x32_zero(ap, bp_chunk + jj * kw, kw);
+            drain_za_32x32_u16(buf16, jj, TOPK_PAD_STRIDE);
+        }
+    }
+}
+#endif
+
+__attribute__((noinline)) __arm_locally_streaming __arm_new("za")
+static void sme_drain_32x_u32(const uint32_t *ap, const uint32_t *bp, size_t kw,
+                              uint32_t init_ham, uint32_t rows, size_t vcols,
+                              uint32_t *buf32, size_t stride)
+{
+    const svbool_t all = svptrue_b32();
+    const uint32_t top_rows = rows < TILE ? rows : TILE;
+    for (size_t jj = 0; jj < vcols; jj += SQUARE) {
+        bmops_32x32_ham(ap, bp + jj * kw, kw, init_ham);
+        uint32_t *brow = buf32 + jj;
+        for (uint32_t r = 0; r < top_rows; r++) {
+            svst1_hor_za32(0, r, all, brow);
+            svst1_hor_za32(1, r, all, brow + TILE);
+            brow += stride;
+        }
+        for (uint32_t r = 0; r + TILE < rows; r++) {
+            svst1_hor_za32(2, r, all, brow);
+            svst1_hor_za32(3, r, all, brow + TILE);
+            brow += stride;
+        }
+    }
+}
+
+__attribute__((noinline)) __arm_locally_streaming __arm_new("za")
+static void sme_drain_16x_u16(const uint32_t *ap, const uint32_t *bp, size_t kw,
+                              size_t vcols, uint16_t *buf16, size_t stride)
+{
+    const svbool_t all16 = svptrue_b16();
+    for (size_t jj = 0; jj < vcols; jj += WIDE_COLS) {
+        bmopa_16x64_zero(ap, bp + jj * kw, kw);
+        for (uint32_t k = 0; k < 4u; k++) {
+            const svuint32x4_t a0 = svread_za32_u32_vg1x4(4u * k + 0u);
+            const svuint32x4_t a1 = svread_za32_u32_vg1x4(4u * k + 1u);
+            const svuint32x4_t a2 = svread_za32_u32_vg1x4(4u * k + 2u);
+            const svuint32x4_t a3 = svread_za32_u32_vg1x4(4u * k + 3u);
+            svst1_u16(all16, buf16 + (size_t)(k + 0u) * stride + jj,
+                      svuzp1_u16(svreinterpret_u16_u32(svget4(a0, 0)),
+                                 svreinterpret_u16_u32(svget4(a1, 0))));
+            svst1_u16(all16, buf16 + (size_t)(k + 0u) * stride + jj + SQUARE,
+                      svuzp1_u16(svreinterpret_u16_u32(svget4(a2, 0)),
+                                 svreinterpret_u16_u32(svget4(a3, 0))));
+            svst1_u16(all16, buf16 + (size_t)(k + 4u) * stride + jj,
+                      svuzp1_u16(svreinterpret_u16_u32(svget4(a0, 1)),
+                                 svreinterpret_u16_u32(svget4(a1, 1))));
+            svst1_u16(all16, buf16 + (size_t)(k + 4u) * stride + jj + SQUARE,
+                      svuzp1_u16(svreinterpret_u16_u32(svget4(a2, 1)),
+                                 svreinterpret_u16_u32(svget4(a3, 1))));
+            svst1_u16(all16, buf16 + (size_t)(k + 8u) * stride + jj,
+                      svuzp1_u16(svreinterpret_u16_u32(svget4(a0, 2)),
+                                 svreinterpret_u16_u32(svget4(a1, 2))));
+            svst1_u16(all16, buf16 + (size_t)(k + 8u) * stride + jj + SQUARE,
+                      svuzp1_u16(svreinterpret_u16_u32(svget4(a2, 2)),
+                                 svreinterpret_u16_u32(svget4(a3, 2))));
+            svst1_u16(all16, buf16 + (size_t)(k + 12u) * stride + jj,
+                      svuzp1_u16(svreinterpret_u16_u32(svget4(a0, 3)),
+                                 svreinterpret_u16_u32(svget4(a1, 3))));
+            svst1_u16(all16, buf16 + (size_t)(k + 12u) * stride + jj + SQUARE,
+                      svuzp1_u16(svreinterpret_u16_u32(svget4(a2, 3)),
+                                 svreinterpret_u16_u32(svget4(a3, 3))));
+        }
+    }
+}
+
+__attribute__((noinline)) __arm_locally_streaming __arm_new("za")
+static void sme_drain_16x_u32(const uint32_t *ap, const uint32_t *bp, size_t kw,
+                              uint32_t init_ham, uint32_t rows, size_t vcols,
+                              uint32_t *buf32, size_t stride)
+{
+    const svbool_t all = svptrue_b32();
+    for (size_t jj = 0; jj < vcols; jj += WIDE_COLS) {
+        bmops_16x64_ham(ap, bp + jj * kw, kw, init_ham);
+        uint32_t *brow = buf32 + jj;
+        for (uint32_t r = 0; r < rows; r++) {
+            svst1_hor_za32(0, r, all, brow);
+            svst1_hor_za32(1, r, all, brow + TILE);
+            svst1_hor_za32(2, r, all, brow + 2u * TILE);
+            svst1_hor_za32(3, r, all, brow + 3u * TILE);
+            brow += stride;
+        }
+    }
+}
+
+// ============================================================================
+// Normal-mode NEON threshold-rejecting Top-K scanners (zero SVE)
+// ============================================================================
+
+__attribute__((noinline))
+static void neon_scan_u16_one_row_hit(const uint16_t *row, size_t cols,
+                                      uint32_t jbase, uint32_t init_ham,
+                                      uint32_t k, topk_state *st,
+                                      uint32_t *nxp)
+{
+    uint32_t nx = *nxp;
+    uint16x8_t vt = vdupq_n_u16((uint16_t)(nx <= 65535u ? nx : 65535u));
+    for (size_t c = 0; c < cols; c += 32u) {
+        const uint16x8_t h = vorrq_u16(
+            vorrq_u16(vcgeq_u16(vld1q_u16(row + c + 0u), vt),
+                      vcgeq_u16(vld1q_u16(row + c + 8u), vt)),
+            vorrq_u16(vcgeq_u16(vld1q_u16(row + c + 16u), vt),
+                      vcgeq_u16(vld1q_u16(row + c + 24u), vt)));
+        if (__builtin_expect(vmaxvq_u16(h) != 0u, 0)) {
+            for (size_t u = 0; u < 32u; u++) {
+                const uint32_t x = row[c + u];
+                if (x >= nx) {
+                    heap4_push_xnor(st, x, jbase + (uint32_t)(c + u), init_ham);
+                    nx = st->cnt < k ? 0u : (init_ham - st->thresh_dist + 1u);
+                    if (nx > init_ham) {
+                        *nxp = nx;
+                        return;
+                    }
+                    vt = vdupq_n_u16((uint16_t)nx);
+                }
+            }
+        }
+    }
+    *nxp = nx;
+}
+
+static inline void neon_scan_u16_one_row_full(const uint16_t *row, size_t cols,
+                                              uint32_t rmax, uint32_t jbase,
+                                              uint32_t init_ham, uint32_t k,
+                                              topk_state *st, uint32_t *nxp)
+{
+    if (__builtin_expect(rmax < *nxp, 1)) {
+        return;
+    }
+    neon_scan_u16_one_row_hit(row, cols, jbase, init_ham, k, st, nxp);
+}
+
+static inline void neon_scan_u16_rows_aligned(const uint16_t *buf16,
+                                              uint32_t r_lo, uint32_t ri_end,
+                                              size_t vcols, size_t stride,
+                                              uint32_t jbase, uint32_t init_ham,
+                                              uint32_t k, topk_state *sts,
+                                              uint32_t *nxrow)
+{
+    uint32_t ri = 0;
+    for (; ri + 2u <= ri_end; ri += 2u) {
+        const uint16_t *row0 = buf16 + (size_t)(r_lo + ri + 0u) * stride;
+        const uint16_t *row1 = buf16 + (size_t)(r_lo + ri + 1u) * stride;
+        uint16x8_t a0 = vld1q_u16(row0 + 0u);
+        uint16x8_t a1 = vld1q_u16(row0 + 8u);
+        uint16x8_t a2 = vld1q_u16(row0 + 16u);
+        uint16x8_t a3 = vld1q_u16(row0 + 24u);
+        uint16x8_t b0 = vld1q_u16(row1 + 0u);
+        uint16x8_t b1 = vld1q_u16(row1 + 8u);
+        uint16x8_t b2 = vld1q_u16(row1 + 16u);
+        uint16x8_t b3 = vld1q_u16(row1 + 24u);
+        for (size_t c = 32u; c < vcols; c += 32u) {
+            a0 = vmaxq_u16(a0, vld1q_u16(row0 + c + 0u));
+            a1 = vmaxq_u16(a1, vld1q_u16(row0 + c + 8u));
+            a2 = vmaxq_u16(a2, vld1q_u16(row0 + c + 16u));
+            a3 = vmaxq_u16(a3, vld1q_u16(row0 + c + 24u));
+            b0 = vmaxq_u16(b0, vld1q_u16(row1 + c + 0u));
+            b1 = vmaxq_u16(b1, vld1q_u16(row1 + c + 8u));
+            b2 = vmaxq_u16(b2, vld1q_u16(row1 + c + 16u));
+            b3 = vmaxq_u16(b3, vld1q_u16(row1 + c + 24u));
+        }
+        const uint32_t rmax0 =
+            vmaxvq_u16(vmaxq_u16(vmaxq_u16(a0, a1), vmaxq_u16(a2, a3)));
+        const uint32_t rmax1 =
+            vmaxvq_u16(vmaxq_u16(vmaxq_u16(b0, b1), vmaxq_u16(b2, b3)));
+        neon_scan_u16_one_row_full(row0, vcols, rmax0, jbase, init_ham, k,
+                                   &sts[ri + 0u], &nxrow[ri + 0u]);
+        neon_scan_u16_one_row_full(row1, vcols, rmax1, jbase, init_ham, k,
+                                   &sts[ri + 1u], &nxrow[ri + 1u]);
+    }
+    if (ri < ri_end) {
+        const uint16_t *row0 = buf16 + (size_t)(r_lo + ri) * stride;
+        uint16x8_t a0 = vld1q_u16(row0 + 0u);
+        uint16x8_t a1 = vld1q_u16(row0 + 8u);
+        uint16x8_t a2 = vld1q_u16(row0 + 16u);
+        uint16x8_t a3 = vld1q_u16(row0 + 24u);
+        for (size_t c = 32u; c < vcols; c += 32u) {
+            a0 = vmaxq_u16(a0, vld1q_u16(row0 + c + 0u));
+            a1 = vmaxq_u16(a1, vld1q_u16(row0 + c + 8u));
+            a2 = vmaxq_u16(a2, vld1q_u16(row0 + c + 16u));
+            a3 = vmaxq_u16(a3, vld1q_u16(row0 + c + 24u));
+        }
+        const uint32_t rmax0 =
+            vmaxvq_u16(vmaxq_u16(vmaxq_u16(a0, a1), vmaxq_u16(a2, a3)));
+        neon_scan_u16_one_row_full(row0, vcols, rmax0, jbase, init_ham, k,
+                                   &sts[ri], &nxrow[ri]);
+    }
+}
+
+static void neon_scan_u16_rows(const uint16_t *buf16, uint32_t r_lo,
+                               uint32_t ri_end, size_t vcols, size_t stride,
+                               uint32_t jbase, uint32_t init_ham, uint32_t k,
+                               topk_state *sts, uint32_t *nxrow)
+{
+    if (__builtin_expect(vcols == TOPK_TILE_COLS, 1)) {
+        neon_scan_u16_rows_aligned(buf16, r_lo, ri_end, TOPK_TILE_COLS, stride,
+                                   jbase, init_ham, k, sts, nxrow);
+        return;
+    }
+    if (vcols >= 32u && (vcols & 31u) == 0u) {
+        neon_scan_u16_rows_aligned(buf16, r_lo, ri_end, vcols, stride, jbase,
+                                   init_ham, k, sts, nxrow);
+        return;
+    }
+
+    // Ragged final chunk (1 <= vcols < 256): never read past vcols.
+    const size_t full32 = vcols & ~(size_t)31u;
+    for (uint32_t ri = 0; ri < ri_end; ri++) {
+        const uint16_t *row = buf16 + (size_t)(r_lo + ri) * stride;
+        uint32_t nx = nxrow[ri];
+        if (nx > init_ham) {
+            continue;
+        }
+        topk_state *st = &sts[ri];
+        if (full32 > 0u) {
+            uint16x8_t m0 = vld1q_u16(row + 0u);
+            uint16x8_t m1 = vld1q_u16(row + 8u);
+            uint16x8_t m2 = vld1q_u16(row + 16u);
+            uint16x8_t m3 = vld1q_u16(row + 24u);
+            for (size_t c = 32u; c < full32; c += 32u) {
+                m0 = vmaxq_u16(m0, vld1q_u16(row + c + 0u));
+                m1 = vmaxq_u16(m1, vld1q_u16(row + c + 8u));
+                m2 = vmaxq_u16(m2, vld1q_u16(row + c + 16u));
+                m3 = vmaxq_u16(m3, vld1q_u16(row + c + 24u));
+            }
+            const uint32_t rmax =
+                vmaxvq_u16(vmaxq_u16(vmaxq_u16(m0, m1), vmaxq_u16(m2, m3)));
+            if (rmax >= nx) {
+                uint16x8_t vt =
+                    vdupq_n_u16((uint16_t)(nx <= 65535u ? nx : 65535u));
+                for (size_t c = 0; c < full32; c += 32u) {
+                    const uint16x8_t h = vorrq_u16(
+                        vorrq_u16(vcgeq_u16(vld1q_u16(row + c + 0u), vt),
+                                  vcgeq_u16(vld1q_u16(row + c + 8u), vt)),
+                        vorrq_u16(vcgeq_u16(vld1q_u16(row + c + 16u), vt),
+                                  vcgeq_u16(vld1q_u16(row + c + 24u), vt)));
+                    if (vmaxvq_u16(h) != 0u) {
+                        for (size_t u = 0; u < 32u; u++) {
+                            const uint32_t x = row[c + u];
+                            if (x >= nx) {
+                                heap4_push_xnor(st, x, jbase + (uint32_t)(c + u),
+                                                init_ham);
+                                nx = st->cnt < k
+                                         ? 0u
+                                         : (init_ham - st->thresh_dist + 1u);
+                                if (nx > init_ham) {
+                                    nxrow[ri] = nx;
+                                    goto next_rag_row;
+                                }
+                                vt = vdupq_n_u16((uint16_t)nx);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for (size_t c = full32; c < vcols; c++) {
+            const uint32_t x = row[c];
+            if (x >= nx) {
+                heap4_push_xnor(st, x, jbase + (uint32_t)c, init_ham);
+                nx = st->cnt < k ? 0u : (init_ham - st->thresh_dist + 1u);
+                if (nx > init_ham) {
+                    break;
+                }
+            }
+        }
+        nxrow[ri] = nx;
+    next_rag_row:;
+    }
+}
+
+static void neon_scan_u32_dist_rows(const uint32_t *buf32, uint32_t rows,
+                                    size_t vcols, size_t stride, uint32_t jbase,
+                                    uint32_t k, topk_state *sts,
+                                    uint32_t *tdrow)
+{
+    const size_t full16 = vcols & ~(size_t)15u;
+    for (uint32_t ri = 0; ri < rows; ri++) {
+        uint32_t td = tdrow[ri];
+        if (td == 0u) {
+            continue;
+        }
+        const uint32_t *row = buf32 + (size_t)ri * stride;
+        topk_state *st = &sts[ri];
+        if (full16 > 0u) {
+            uint32x4_t m0 = vld1q_u32(row + 0u);
+            uint32x4_t m1 = vld1q_u32(row + 4u);
+            uint32x4_t m2 = vld1q_u32(row + 8u);
+            uint32x4_t m3 = vld1q_u32(row + 12u);
+            for (size_t c = 16u; c < full16; c += 16u) {
+                m0 = vminq_u32(m0, vld1q_u32(row + c + 0u));
+                m1 = vminq_u32(m1, vld1q_u32(row + c + 4u));
+                m2 = vminq_u32(m2, vld1q_u32(row + c + 8u));
+                m3 = vminq_u32(m3, vld1q_u32(row + c + 12u));
+            }
+            const uint32_t rmin =
+                vminvq_u32(vminq_u32(vminq_u32(m0, m1), vminq_u32(m2, m3)));
+            if (rmin < td) {
+                uint32x4_t vt = vdupq_n_u32(td);
+                for (size_t c = 0; c < full16; c += 16u) {
+                    const uint32x4_t h = vorrq_u32(
+                        vorrq_u32(vcltq_u32(vld1q_u32(row + c + 0u), vt),
+                                  vcltq_u32(vld1q_u32(row + c + 4u), vt)),
+                        vorrq_u32(vcltq_u32(vld1q_u32(row + c + 8u), vt),
+                                  vcltq_u32(vld1q_u32(row + c + 12u), vt)));
+                    if (__builtin_expect(vmaxvq_u32(h) != 0u, 0)) {
+                        for (size_t u = 0; u < 16u; u++) {
+                            const uint32_t d = row[c + u];
+                            if (d < td) {
+                                heap4_push_dist(st, d, jbase + (uint32_t)(c + u));
+                                td = st->cnt < k ? UINT32_MAX : st->thresh_dist;
+                                if (td == 0u) {
+                                    tdrow[ri] = 0u;
+                                    goto next_u32_row;
+                                }
+                                vt = vdupq_n_u32(td);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for (size_t c = full16; c < vcols; c++) {
+            const uint32_t d = row[c];
+            if (d < td) {
+                heap4_push_dist(st, d, jbase + (uint32_t)c);
+                td = st->cnt < k ? UINT32_MAX : st->thresh_dist;
+                if (td == 0u) {
+                    break;
+                }
+            }
+        }
+        tdrow[ri] = td;
+    next_u32_row:;
+    }
+}
+
+// ============================================================================
+// Path 1: Ultra-thin m <= 4 multi-threaded NEON vcntq_u8 + fused Top-K
+// ============================================================================
+
+static inline void neon_hamming_1x4(const uint32_t *a, const uint32_t *b0,
+                                    const uint32_t *b1, const uint32_t *b2,
+                                    const uint32_t *b3, size_t full_words,
+                                    int has_rem, uint32_t last_mask,
+                                    uint32_t out_d[4])
+{
+    const uint8_t *ab = (const uint8_t *)a;
+    const uint8_t *bb0 = (const uint8_t *)b0;
+    const uint8_t *bb1 = (const uint8_t *)b1;
+    const uint8_t *bb2 = (const uint8_t *)b2;
+    const uint8_t *bb3 = (const uint8_t *)b3;
+    const size_t full_bytes = full_words * 4u;
+    uint32x4_t t0 = vdupq_n_u32(0), t1 = vdupq_n_u32(0);
+    uint32x4_t t2 = vdupq_n_u32(0), t3 = vdupq_n_u32(0);
+    size_t off = 0;
+    while (off + 64u <= full_bytes) {
+        const size_t end =
+            off + 2048u <= full_bytes ? off + 2048u : full_bytes;
+        uint16x8_t c0 = vdupq_n_u16(0), c1 = vdupq_n_u16(0);
+        uint16x8_t c2 = vdupq_n_u16(0), c3 = vdupq_n_u16(0);
+        for (; off + 64u <= end; off += 64u) {
+            const uint8x16_t a0 = vld1q_u8(ab + off + 0u);
+            const uint8x16_t a1 = vld1q_u8(ab + off + 16u);
+            const uint8x16_t a2 = vld1q_u8(ab + off + 32u);
+            const uint8x16_t a3 = vld1q_u8(ab + off + 48u);
+#define ACC_1X4(acc, bp)                                                       \
+    do {                                                                       \
+        const uint8x16_t p0 = vcntq_u8(veorq_u8(a0, vld1q_u8((bp) + off)));    \
+        const uint8x16_t p1 =                                                  \
+            vcntq_u8(veorq_u8(a1, vld1q_u8((bp) + off + 16u)));                \
+        const uint8x16_t p2 =                                                  \
+            vcntq_u8(veorq_u8(a2, vld1q_u8((bp) + off + 32u)));                \
+        const uint8x16_t p3 =                                                  \
+            vcntq_u8(veorq_u8(a3, vld1q_u8((bp) + off + 48u)));                \
+        acc = vpadalq_u8(acc, vaddq_u8(vaddq_u8(p0, p1), vaddq_u8(p2, p3)));   \
+    } while (0)
+            ACC_1X4(c0, bb0);
+            ACC_1X4(c1, bb1);
+            ACC_1X4(c2, bb2);
+            ACC_1X4(c3, bb3);
+#undef ACC_1X4
+        }
+        t0 = vpadalq_u16(t0, c0);
+        t1 = vpadalq_u16(t1, c1);
+        t2 = vpadalq_u16(t2, c2);
+        t3 = vpadalq_u16(t3, c3);
+    }
+    if (off + 16u <= full_bytes) {
+        uint16x8_t c0 = vdupq_n_u16(0), c1 = vdupq_n_u16(0);
+        uint16x8_t c2 = vdupq_n_u16(0), c3 = vdupq_n_u16(0);
+        for (; off + 16u <= full_bytes; off += 16u) {
+            const uint8x16_t av = vld1q_u8(ab + off);
+            c0 = vpadalq_u8(c0, vcntq_u8(veorq_u8(av, vld1q_u8(bb0 + off))));
+            c1 = vpadalq_u8(c1, vcntq_u8(veorq_u8(av, vld1q_u8(bb1 + off))));
+            c2 = vpadalq_u8(c2, vcntq_u8(veorq_u8(av, vld1q_u8(bb2 + off))));
+            c3 = vpadalq_u8(c3, vcntq_u8(veorq_u8(av, vld1q_u8(bb3 + off))));
+        }
+        t0 = vpadalq_u16(t0, c0);
+        t1 = vpadalq_u16(t1, c1);
+        t2 = vpadalq_u16(t2, c2);
+        t3 = vpadalq_u16(t3, c3);
+    }
+    uint32_t d0 = vaddvq_u32(t0);
+    uint32_t d1 = vaddvq_u32(t1);
+    uint32_t d2 = vaddvq_u32(t2);
+    uint32_t d3 = vaddvq_u32(t3);
+    for (size_t w = off / 4u; w < full_words; w++) {
+        const uint32_t aw = a[w];
+        d0 += (uint32_t)__builtin_popcount(aw ^ b0[w]);
+        d1 += (uint32_t)__builtin_popcount(aw ^ b1[w]);
+        d2 += (uint32_t)__builtin_popcount(aw ^ b2[w]);
+        d3 += (uint32_t)__builtin_popcount(aw ^ b3[w]);
+    }
+    if (has_rem) {
+        const uint32_t aw = a[full_words];
+        d0 += (uint32_t)__builtin_popcount((aw ^ b0[full_words]) & last_mask);
+        d1 += (uint32_t)__builtin_popcount((aw ^ b1[full_words]) & last_mask);
+        d2 += (uint32_t)__builtin_popcount((aw ^ b2[full_words]) & last_mask);
+        d3 += (uint32_t)__builtin_popcount((aw ^ b3[full_words]) & last_mask);
+    }
+    out_d[0] = d0;
+    out_d[1] = d1;
+    out_d[2] = d2;
+    out_d[3] = d3;
+}
+
+typedef struct topk_neon_job {
+    const uint32_t *a;
+    const uint32_t *b;
+    uint64_t *part_keys;
+    size_t m, n, k_words, full_words, topk;
+    size_t total_cap;
+    size_t part_off[BM_SME_MAX_THREADS];
+    size_t part_j0[BM_SME_MAX_THREADS];
+    size_t part_j1[BM_SME_MAX_THREADS];
+    uint32_t part_cap[BM_SME_MAX_THREADS];
+    uint32_t last_mask;
+    int has_rem;
+    uint32_t parts;
+} topk_neon_job;
+
+static void topk_neon_thin_part(void *ctx, uint32_t idx)
+{
+    const topk_neon_job *job = ctx;
+    const size_t j0 = job->part_j0[idx];
+    const size_t j1 = job->part_j1[idx];
+    const uint32_t cap = job->part_cap[idx];
+    if (j0 >= j1 || cap == 0u) {
+        return;
+    }
+    const size_t kw = job->k_words;
+    const size_t full_words = job->full_words;
+    const size_t full_bytes = full_words * 4u;
+    const int has_rem = job->has_rem;
+    const uint32_t mask = job->last_mask;
+
+    if (job->m == 1u) {
+        uint64_t *dst = job->part_keys + job->part_off[idx];
+        const uint32_t *aw = job->a;
+        if (cap == 1u) {
+            uint32_t best_d = UINT32_MAX;
+            uint32_t best_j = 0u;
+            size_t j = j0;
+            for (; j + 4u <= j1; j += 4u) {
+                if (j + 8u < j1) {
+                    __builtin_prefetch(job->b + (j + 8u) * kw);
+                    __builtin_prefetch(job->b + (j + 9u) * kw);
+                }
+                uint32_t d[4];
+                neon_hamming_1x4(aw, job->b + (j + 0u) * kw,
+                                 job->b + (j + 1u) * kw,
+                                 job->b + (j + 2u) * kw,
+                                 job->b + (j + 3u) * kw, full_words, has_rem,
+                                 mask, d);
+                for (uint32_t u = 0; u < 4u; u++) {
+                    if (d[u] < best_d) {
+                        best_d = d[u];
+                        best_j = (uint32_t)(j + u);
+                    }
+                }
+            }
+            for (; j < j1; j++) {
+                const uint32_t d = neon_hamming_pair(aw, job->b + j * kw,
+                                                     full_words, has_rem, mask);
+                if (d < best_d) {
+                    best_d = d;
+                    best_j = (uint32_t)j;
+                }
+            }
+            dst[0] = ((uint64_t)best_d << 32) | (uint64_t)best_j;
+            return;
+        }
+        topk_state st = {dst, cap, 0u, UINT32_MAX};
+        uint32_t td = UINT32_MAX;
+        size_t j = j0;
+        for (; j + 4u <= j1; j += 4u) {
+            if (j + 8u < j1) {
+                __builtin_prefetch(job->b + (j + 8u) * kw);
+                __builtin_prefetch(job->b + (j + 9u) * kw);
+            }
+            uint32_t d[4];
+            neon_hamming_1x4(aw, job->b + (j + 0u) * kw, job->b + (j + 1u) * kw,
+                             job->b + (j + 2u) * kw, job->b + (j + 3u) * kw,
+                             full_words, has_rem, mask, d);
+            for (uint32_t u = 0; u < 4u; u++) {
+                if (d[u] < td) {
+                    heap4_push_dist(&st, d[u], (uint32_t)(j + u));
+                    td = st.cnt < cap ? UINT32_MAX : st.thresh_dist;
+                }
+            }
+        }
+        for (; j < j1; j++) {
+            const uint32_t d = neon_hamming_pair(aw, job->b + j * kw,
+                                                 full_words, has_rem, mask);
+            if (d < td) {
+                heap4_push_dist(&st, d, (uint32_t)j);
+                td = st.cnt < cap ? UINT32_MAX : st.thresh_dist;
+            }
+        }
+        return;
+    }
+
+    topk_state sts[NEON_THIN_MAX];
+    uint32_t tds[NEON_THIN_MAX];
+    for (size_t r = 0; r < job->m; r++) {
+        sts[r] = (topk_state){
+            job->part_keys + r * job->total_cap + job->part_off[idx], cap, 0u,
+            UINT32_MAX};
+        tds[r] = UINT32_MAX;
+    }
+
+    if (job->m == 4u && full_bytes >= 32u) {
+        const uint8_t *a0 = (const uint8_t *)(job->a + 0u * kw);
+        const uint8_t *a1 = (const uint8_t *)(job->a + 1u * kw);
+        const uint8_t *a2 = (const uint8_t *)(job->a + 2u * kw);
+        const uint8_t *a3 = (const uint8_t *)(job->a + 3u * kw);
+        size_t j = j0;
+        for (; j + 2u <= j1; j += 2u) {
+            const uint32_t *bw0 = job->b + (j + 0u) * kw;
+            const uint32_t *bw1 = job->b + (j + 1u) * kw;
+            const uint8_t *b0 = (const uint8_t *)bw0;
+            const uint8_t *b1 = (const uint8_t *)bw1;
+            uint32x4_t t00 = vdupq_n_u32(0), t01 = vdupq_n_u32(0);
+            uint32x4_t t10 = vdupq_n_u32(0), t11 = vdupq_n_u32(0);
+            uint32x4_t t20 = vdupq_n_u32(0), t21 = vdupq_n_u32(0);
+            uint32x4_t t30 = vdupq_n_u32(0), t31 = vdupq_n_u32(0);
+            size_t off = 0;
+            while (off + 32u <= full_bytes) {
+                const size_t end =
+                    off + 2048u <= full_bytes ? off + 2048u : full_bytes;
+                uint16x8_t c00 = vdupq_n_u16(0), c01 = vdupq_n_u16(0);
+                uint16x8_t c10 = vdupq_n_u16(0), c11 = vdupq_n_u16(0);
+                uint16x8_t c20 = vdupq_n_u16(0), c21 = vdupq_n_u16(0);
+                uint16x8_t c30 = vdupq_n_u16(0), c31 = vdupq_n_u16(0);
+                for (; off + 32u <= end; off += 32u) {
+                    const uint8x16_t va0l = vld1q_u8(a0 + off);
+                    const uint8x16_t va0h = vld1q_u8(a0 + off + 16u);
+                    const uint8x16_t va1l = vld1q_u8(a1 + off);
+                    const uint8x16_t va1h = vld1q_u8(a1 + off + 16u);
+                    const uint8x16_t va2l = vld1q_u8(a2 + off);
+                    const uint8x16_t va2h = vld1q_u8(a2 + off + 16u);
+                    const uint8x16_t va3l = vld1q_u8(a3 + off);
+                    const uint8x16_t va3h = vld1q_u8(a3 + off + 16u);
+                    const uint8x16_t vb0l = vld1q_u8(b0 + off);
+                    const uint8x16_t vb0h = vld1q_u8(b0 + off + 16u);
+                    const uint8x16_t vb1l = vld1q_u8(b1 + off);
+                    const uint8x16_t vb1h = vld1q_u8(b1 + off + 16u);
+                    c00 = vpadalq_u8(c00,
+                                     vaddq_u8(vcntq_u8(veorq_u8(va0l, vb0l)),
+                                              vcntq_u8(veorq_u8(va0h, vb0h))));
+                    c01 = vpadalq_u8(c01,
+                                     vaddq_u8(vcntq_u8(veorq_u8(va0l, vb1l)),
+                                              vcntq_u8(veorq_u8(va0h, vb1h))));
+                    c10 = vpadalq_u8(c10,
+                                     vaddq_u8(vcntq_u8(veorq_u8(va1l, vb0l)),
+                                              vcntq_u8(veorq_u8(va1h, vb0h))));
+                    c11 = vpadalq_u8(c11,
+                                     vaddq_u8(vcntq_u8(veorq_u8(va1l, vb1l)),
+                                              vcntq_u8(veorq_u8(va1h, vb1h))));
+                    c20 = vpadalq_u8(c20,
+                                     vaddq_u8(vcntq_u8(veorq_u8(va2l, vb0l)),
+                                              vcntq_u8(veorq_u8(va2h, vb0h))));
+                    c21 = vpadalq_u8(c21,
+                                     vaddq_u8(vcntq_u8(veorq_u8(va2l, vb1l)),
+                                              vcntq_u8(veorq_u8(va2h, vb1h))));
+                    c30 = vpadalq_u8(c30,
+                                     vaddq_u8(vcntq_u8(veorq_u8(va3l, vb0l)),
+                                              vcntq_u8(veorq_u8(va3h, vb0h))));
+                    c31 = vpadalq_u8(c31,
+                                     vaddq_u8(vcntq_u8(veorq_u8(va3l, vb1l)),
+                                              vcntq_u8(veorq_u8(va3h, vb1h))));
+                }
+                t00 = vpadalq_u16(t00, c00);
+                t01 = vpadalq_u16(t01, c01);
+                t10 = vpadalq_u16(t10, c10);
+                t11 = vpadalq_u16(t11, c11);
+                t20 = vpadalq_u16(t20, c20);
+                t21 = vpadalq_u16(t21, c21);
+                t30 = vpadalq_u16(t30, c30);
+                t31 = vpadalq_u16(t31, c31);
+            }
+            uint32_t d[4][2] = {
+                {vaddvq_u32(t00), vaddvq_u32(t01)},
+                {vaddvq_u32(t10), vaddvq_u32(t11)},
+                {vaddvq_u32(t20), vaddvq_u32(t21)},
+                {vaddvq_u32(t30), vaddvq_u32(t31)},
+            };
+            for (size_t w = off / 4u; w < full_words; w++) {
+                for (size_t r = 0; r < 4u; r++) {
+                    const uint32_t aw = job->a[r * kw + w];
+                    d[r][0] += (uint32_t)__builtin_popcount(aw ^ bw0[w]);
+                    d[r][1] += (uint32_t)__builtin_popcount(aw ^ bw1[w]);
+                }
+            }
+            if (has_rem) {
+                for (size_t r = 0; r < 4u; r++) {
+                    const uint32_t aw = job->a[r * kw + full_words];
+                    d[r][0] += (uint32_t)__builtin_popcount(
+                        (aw ^ bw0[full_words]) & mask);
+                    d[r][1] += (uint32_t)__builtin_popcount(
+                        (aw ^ bw1[full_words]) & mask);
+                }
+            }
+            for (size_t r = 0; r < 4u; r++) {
+                if (d[r][0] < tds[r]) {
+                    heap4_push_dist(&sts[r], d[r][0], (uint32_t)(j + 0u));
+                    tds[r] = sts[r].cnt < cap ? UINT32_MAX : sts[r].thresh_dist;
+                }
+                if (d[r][1] < tds[r]) {
+                    heap4_push_dist(&sts[r], d[r][1], (uint32_t)(j + 1u));
+                    tds[r] = sts[r].cnt < cap ? UINT32_MAX : sts[r].thresh_dist;
+                }
+            }
+        }
+        for (; j < j1; j++) {
+            const uint32_t *bw = job->b + j * kw;
+            for (size_t r = 0; r < 4u; r++) {
+                const uint32_t d = neon_hamming_pair(job->a + r * kw, bw,
+                                                     full_words, has_rem, mask);
+                if (d < tds[r]) {
+                    heap4_push_dist(&sts[r], d, (uint32_t)j);
+                    tds[r] = sts[r].cnt < cap ? UINT32_MAX : sts[r].thresh_dist;
+                }
+            }
+        }
+        return;
+    }
+
+    for (size_t j = j0; j < j1; j++) {
+        const uint32_t *bw = job->b + j * kw;
+        for (size_t r = 0; r < job->m; r++) {
+            const uint32_t d = neon_hamming_pair(job->a + r * kw, bw,
+                                                 full_words, has_rem, mask);
+            if (d < tds[r]) {
+                heap4_push_dist(&sts[r], d, (uint32_t)j);
+                tds[r] = sts[r].cnt < cap ? UINT32_MAX : sts[r].thresh_dist;
+            }
+        }
+    }
+}
+
+static bm_status topk_run_neon_thin(const uint32_t *a, const uint32_t *b,
+                                    void *out_val, uint32_t *out_idx, size_t m,
+                                    size_t n, size_t k_bits, size_t k_words,
+                                    size_t topk, int has_rem,
+                                    uint32_t last_mask, int is_bipolar,
+                                    uint32_t threads)
+{
+    uint32_t want = threads;
+    if (want == 0u) {
+        const uint32_t pcores = perf_core_count();
+        const double b_bytes = (double)n * (double)k_words * 4.0;
+        if (b_bytes >= (double)(64u << 10) && n >= 256u) {
+            want = pcores;
+        } else if (b_bytes >= (double)(16u << 10) && n >= 128u) {
+            want = pcores < 4u ? pcores : 4u;
+        } else {
+            want = 1u;
+        }
+    }
+    const size_t span = (n + 31u) / 32u;
+    uint32_t parts = want < span ? want : (uint32_t)span;
+    if (parts < 1u) {
+        parts = 1u;
+    }
+
+    topk_neon_job job = {
+        .a = a,
+        .b = b,
+        .m = m,
+        .n = n,
+        .k_words = k_words,
+        .full_words = k_bits / 32u,
+        .topk = topk,
+        .last_mask = last_mask,
+        .has_rem = has_rem,
+        .parts = parts,
+    };
+
+    size_t total_cap = 0;
+    for (uint32_t p = 0; p < parts; p++) {
+        const size_t j0 = ((size_t)p * span / parts) * 32u;
+        size_t j1 = ((size_t)(p + 1u) * span / parts) * 32u;
+        if (j1 > n) {
+            j1 = n;
+        }
+        job.part_j0[p] = j0;
+        job.part_j1[p] = j1;
+        const size_t len = j1 > j0 ? j1 - j0 : 0u;
+        const uint32_t cap = (uint32_t)(len < topk ? len : topk);
+        job.part_cap[p] = cap;
+        job.part_off[p] = total_cap;
+        total_cap += cap;
+    }
+    job.total_cap = total_cap;
+
+    const size_t part_bytes = topk_align128(m * total_cap * sizeof(uint64_t));
+    const size_t merge_bytes =
+        parts > 1u ? topk_align128(topk * sizeof(uint64_t)) : 0u;
+    scratch_lease lease = scratch_acquire(part_bytes + merge_bytes);
+    if (lease.ptr == NULL) {
+        return BM_ERR_MEMORY;
+    }
+    job.part_keys = (uint64_t *)lease.ptr;
+    uint64_t *merge_buf =
+        parts > 1u ? (uint64_t *)((uint8_t *)lease.ptr + part_bytes) : NULL;
+
+    if (parts == 1u) {
+        topk_neon_thin_part(&job, 0u);
+        for (size_t r = 0; r < m; r++) {
+            uint64_t *keys = job.part_keys + r * total_cap;
+            heap4_sort_asc(keys, (uint32_t)topk);
+            topk_write_sorted(keys, topk, k_bits, is_bipolar,
+                              (uint32_t *)out_val + r * topk,
+                              out_idx + r * topk);
+        }
+    } else {
+        bm_sme_pool_run(topk_neon_thin_part, &job, parts);
+        for (size_t r = 0; r < m; r++) {
+            const uint64_t *src = job.part_keys + r * total_cap;
+            topk_state dst = {merge_buf, (uint32_t)topk, 0u, UINT32_MAX};
+            for (size_t u = 0; u < total_cap; u++) {
+                heap4_push_key(&dst, src[u]);
+            }
+            heap4_sort_asc(merge_buf, (uint32_t)topk);
+            topk_write_sorted(merge_buf, topk, k_bits, is_bipolar,
+                              (uint32_t *)out_val + r * topk,
+                              out_idx + r * topk);
+        }
+    }
+
+    scratch_release(&lease);
+    return BM_OK;
+}
+
+// ============================================================================
+// Path 2: Multi-pass k_words > KCMAX (k_bits > 65536, m >= 5)
+// Strictly O(4 MiB + M * topk) L2-tiled uint32 accumulation + NEON Top-K.
+// ============================================================================
+
+typedef struct topk_mp_job {
+    const uint32_t *a;
+    const uint32_t *b;
+    void *out_val;
+    uint32_t *out_idx;
+    uint8_t *scratch;
+    size_t m, n, k_bits, k_words, kc, topk;
+    size_t work_bytes;
+    size_t keys_off;
+    size_t part_stride_keys;
+    uint32_t init_ham, last_mask;
+    int has_rem, is_bipolar;
+    int split_n;
+    int use_wide;
+    uint32_t parts;
+    size_t n_c0[2], n_c1[2];
+    uint32_t n_cap[2];
+} topk_mp_job;
+
+static void topk_mp_part(void *ctx, uint32_t part)
+{
+    const topk_mp_job *job = ctx;
+    const size_t kw = job->k_words;
+    const size_t kcmax = job->kc;
+    const size_t topk = job->topk;
+    uint8_t *work = job->scratch + (size_t)part * job->work_bytes;
+
+    if (job->use_wide) {
+        const size_t c0 = job->n_c0[part];
+        const size_t c1 = job->n_c1[part];
+        const uint32_t cap = job->n_cap[part];
+        if (c0 >= c1 || cap == 0u) {
+            return;
+        }
+        const uint32_t rows = (uint32_t)job->m;
+        uint32_t *ap = (uint32_t *)work;
+        uint32_t *bp = ap + kcmax * TILE;
+        uint32_t *c_tile = bp + kcmax * TOPK_MP_STRIP;
+        uint64_t *kbase = (uint64_t *)(job->scratch + job->keys_off) +
+                          (size_t)part * job->part_stride_keys;
+        topk_state sts[TILE];
+        uint32_t tds[TILE];
+        for (uint32_t r = 0; r < rows; r++) {
+            sts[r] = (topk_state){kbase + (size_t)r * cap, cap, 0u, UINT32_MAX};
+            tds[r] = UINT32_MAX;
+        }
+        for (size_t jc = c0; jc < c1; jc += TOPK_MP_STRIP) {
+            const size_t nc =
+                c1 - jc < TOPK_MP_STRIP ? c1 - jc : TOPK_MP_STRIP;
+            for (size_t p0 = 0; p0 < kw; p0 += kcmax) {
+                const size_t pkc = kw - p0 < kcmax ? kw - p0 : kcmax;
+                const int final_pass = p0 + pkc == kw;
+                const int mask_last = final_pass && job->has_rem;
+                pack_u32_za_block(job->a, kw, rows, p0, pkc, TILE, mask_last,
+                                  job->last_mask, ap);
+                pack_u32_za_panel(job->b + jc * kw, kw, nc, p0, pkc, WIDE_COLS,
+                                  mask_last, job->last_mask, bp);
+                wide_panel_1x4(ap, bp, c_tile, nc, c_tile, nc, rows, nc, pkc,
+                               BGEMM_HAMMING_U32, job->init_ham, 0u, p0 > 0u,
+                               final_pass);
+            }
+            neon_scan_u32_dist_rows(c_tile, rows, nc, nc, (uint32_t)jc, cap,
+                                    sts, tds);
+        }
+        if (job->parts == 1u) {
+            for (uint32_t r = 0; r < rows; r++) {
+                uint64_t *keys = kbase + (size_t)r * cap;
+                heap4_sort_asc(keys, cap);
+                topk_write_sorted(keys, topk, job->k_bits, job->is_bipolar,
+                                  (uint32_t *)job->out_val + (size_t)r * topk,
+                                  job->out_idx + (size_t)r * topk);
+            }
+        }
+        return;
+    }
+
+    // Square 2x2 (32 x 32) multi-pass.
+    uint32_t *ap = (uint32_t *)work;
+    uint32_t *bp = ap + kcmax * SQUARE;
+    uint32_t *c_tile = bp + kcmax * TOPK_MP_STRIP;
+
+    if (job->split_n) {
+        const size_t c0 = job->n_c0[part];
+        const size_t c1 = job->n_c1[part];
+        const uint32_t cap = job->n_cap[part];
+        if (c0 >= c1 || cap == 0u) {
+            return;
+        }
+        const uint32_t rows = (uint32_t)job->m;
+        uint64_t *kbase = (uint64_t *)(job->scratch + job->keys_off) +
+                          (size_t)part * job->part_stride_keys;
+        topk_state sts[SQUARE];
+        uint32_t tds[SQUARE];
+        for (uint32_t r = 0; r < rows; r++) {
+            sts[r] = (topk_state){kbase + (size_t)r * cap, cap, 0u, UINT32_MAX};
+            tds[r] = UINT32_MAX;
+        }
+        for (size_t jc = c0; jc < c1; jc += TOPK_MP_STRIP) {
+            const size_t nc =
+                c1 - jc < TOPK_MP_STRIP ? c1 - jc : TOPK_MP_STRIP;
+            for (size_t p0 = 0; p0 < kw; p0 += kcmax) {
+                const size_t pkc = kw - p0 < kcmax ? kw - p0 : kcmax;
+                const int final_pass = p0 + pkc == kw;
+                const int mask_last = final_pass && job->has_rem;
+                pack_u32_za_block(job->a, kw, rows, p0, pkc, SQUARE, mask_last,
+                                  job->last_mask, ap);
+                pack_u32_za_panel(job->b + jc * kw, kw, nc, p0, pkc, SQUARE,
+                                  mask_last, job->last_mask, bp);
+                square_panel(ap, bp, c_tile, nc, c_tile, nc, rows, nc, pkc,
+                             BGEMM_HAMMING_U32, job->init_ham, 0u, p0 > 0u,
+                             final_pass, 0);
+            }
+            neon_scan_u32_dist_rows(c_tile, rows, nc, nc, (uint32_t)jc, cap,
+                                    sts, tds);
+        }
+        return;
+    }
+
+    // M-row-split: each part owns disjoint 32-row blocks -> zero merge!
+    const size_t blocks = (job->m + SQUARE - 1u) / SQUARE;
+    const size_t b0 = (size_t)part * blocks / job->parts;
+    const size_t b1 = (size_t)(part + 1u) * blocks / job->parts;
+    uint64_t *kbase = (uint64_t *)(job->scratch + job->keys_off) +
+                      (size_t)part * job->part_stride_keys;
+    for (size_t blk = b0; blk < b1; blk++) {
+        const size_t r0 = blk * SQUARE;
+        const uint32_t rows =
+            (uint32_t)(job->m - r0 < SQUARE ? job->m - r0 : SQUARE);
+        topk_state sts[SQUARE];
+        uint32_t tds[SQUARE];
+        for (uint32_t r = 0; r < rows; r++) {
+            sts[r] = (topk_state){kbase + (size_t)r * topk, (uint32_t)topk, 0u,
+                                  UINT32_MAX};
+            tds[r] = UINT32_MAX;
+        }
+        for (size_t jc = 0; jc < job->n; jc += TOPK_MP_STRIP) {
+            const size_t nc =
+                job->n - jc < TOPK_MP_STRIP ? job->n - jc : TOPK_MP_STRIP;
+            for (size_t p0 = 0; p0 < kw; p0 += kcmax) {
+                const size_t pkc = kw - p0 < kcmax ? kw - p0 : kcmax;
+                const int final_pass = p0 + pkc == kw;
+                const int mask_last = final_pass && job->has_rem;
+                pack_u32_za_block(job->a + r0 * kw, kw, rows, p0, pkc, SQUARE,
+                                  mask_last, job->last_mask, ap);
+                pack_u32_za_panel(job->b + jc * kw, kw, nc, p0, pkc, SQUARE,
+                                  mask_last, job->last_mask, bp);
+                square_panel(ap, bp, c_tile, nc, c_tile, nc, rows, nc, pkc,
+                             BGEMM_HAMMING_U32, job->init_ham, 0u, p0 > 0u,
+                             final_pass, 0);
+            }
+            neon_scan_u32_dist_rows(c_tile, rows, nc, nc, (uint32_t)jc,
+                                    (uint32_t)topk, sts, tds);
+        }
+        for (uint32_t r = 0; r < rows; r++) {
+            uint64_t *keys = kbase + (size_t)r * topk;
+            heap4_sort_asc(keys, (uint32_t)topk);
+            topk_write_sorted(keys, topk, job->k_bits, job->is_bipolar,
+                              (uint32_t *)job->out_val + (r0 + r) * topk,
+                              job->out_idx + (r0 + r) * topk);
+        }
+    }
+}
+
+static bm_status topk_run_multipass(const uint32_t *a, const uint32_t *b,
+                                    void *out_val, uint32_t *out_idx, size_t m,
+                                    size_t n, size_t k_bits, size_t k_words,
+                                    size_t topk, int has_rem,
+                                    uint32_t last_mask, int is_bipolar,
+                                    uint32_t threads)
+{
+    const size_t passes = (k_words + KCMAX - 1u) / KCMAX;
+    size_t kc = (k_words + passes - 1u) / passes;
+    kc = (kc + 3u) & ~(size_t)3u;
+    if (kc > KCMAX) {
+        kc = KCMAX;
+    }
+    if (kc > k_words) {
+        kc = k_words;
+    }
+
+    const uint32_t max_eng = (threads == 1u) ? 1u : 2u;
+    const int use_wide = m <= TILE;
+    const size_t blocks = (m + SQUARE - 1u) / SQUARE;
+    int split_n = 0;
+    uint32_t parts = 1u;
+    size_t n_c0[2] = {0, 0}, n_c1[2] = {n, 0};
+    uint32_t n_cap[2] = {(uint32_t)topk, 0u};
+
+    if (use_wide) {
+        const size_t wblks = (n + WIDE_COLS - 1u) / WIDE_COLS;
+        parts = (max_eng == 2u && wblks >= 2u) ? 2u : 1u;
+        split_n = (parts == 2u);
+        if (parts == 2u) {
+            const size_t half = (wblks / 2u) * WIDE_COLS;
+            n_c0[0] = 0u;
+            n_c1[0] = half;
+            n_c0[1] = half;
+            n_c1[1] = n;
+            n_cap[0] = (uint32_t)(half < topk ? half : topk);
+            n_cap[1] = (uint32_t)(n - half < topk ? n - half : topk);
+        }
+    } else if (blocks == 1u) {
+        const size_t sblks = (n + SQUARE - 1u) / SQUARE;
+        parts = (max_eng == 2u && sblks >= 2u) ? 2u : 1u;
+        split_n = (parts == 2u);
+        if (parts == 2u) {
+            const size_t half = (sblks / 2u) * SQUARE;
+            n_c0[0] = 0u;
+            n_c1[0] = half;
+            n_c0[1] = half;
+            n_c1[1] = n;
+            n_cap[0] = (uint32_t)(half < topk ? half : topk);
+            n_cap[1] = (uint32_t)(n - half < topk ? n - half : topk);
+        }
+    } else {
+        parts = max_eng < blocks ? max_eng : (uint32_t)blocks;
+    }
+
+    const size_t a_w = use_wide ? TILE : SQUARE;
+    const size_t work_words =
+        kc * a_w + kc * TOPK_MP_STRIP + a_w * TOPK_MP_STRIP;
+    const size_t work_bytes = topk_align128(work_words * sizeof(uint32_t));
+    const size_t part_stride_keys =
+        split_n ? (m * topk) : (SQUARE * topk);
+    const size_t keys_off = work_bytes * parts;
+    const size_t keys_bytes =
+        topk_align128(parts * part_stride_keys * sizeof(uint64_t));
+    const size_t merge_bytes =
+        split_n ? topk_align128(topk * sizeof(uint64_t)) : 0u;
+
+    scratch_lease lease = scratch_acquire(keys_off + keys_bytes + merge_bytes);
+    if (lease.ptr == NULL) {
+        return BM_ERR_MEMORY;
+    }
+
+    topk_mp_job job = {
+        .a = a,
+        .b = b,
+        .out_val = out_val,
+        .out_idx = out_idx,
+        .scratch = (uint8_t *)lease.ptr,
+        .m = m,
+        .n = n,
+        .k_bits = k_bits,
+        .k_words = k_words,
+        .kc = kc,
+        .topk = topk,
+        .work_bytes = work_bytes,
+        .keys_off = keys_off,
+        .part_stride_keys = part_stride_keys,
+        .init_ham = (uint32_t)(32ull * (uint64_t)k_words),
+        .last_mask = last_mask,
+        .has_rem = has_rem,
+        .is_bipolar = is_bipolar,
+        .split_n = split_n,
+        .use_wide = use_wide,
+        .parts = parts,
+        .n_c0 = {n_c0[0], n_c0[1]},
+        .n_c1 = {n_c1[0], n_c1[1]},
+        .n_cap = {n_cap[0], n_cap[1]},
+    };
+
+    if (parts == 1u) {
+        topk_mp_part(&job, 0u);
+    } else {
+        bm_sme_pool_run(topk_mp_part, &job, parts);
+    }
+
+    if (split_n) {
+        const uint64_t *k0 = (const uint64_t *)(job.scratch + keys_off);
+        const uint64_t *k1 = k0 + part_stride_keys;
+        uint64_t *mbuf =
+            (uint64_t *)(job.scratch + keys_off + keys_bytes);
+        for (size_t r = 0; r < m; r++) {
+            topk_state dst = {mbuf, (uint32_t)topk, 0u, UINT32_MAX};
+            for (uint32_t u = 0; u < n_cap[0]; u++) {
+                heap4_push_key(&dst, k0[r * n_cap[0] + u]);
+            }
+            for (uint32_t u = 0; u < n_cap[1]; u++) {
+                heap4_push_key(&dst, k1[r * n_cap[1] + u]);
+            }
+            heap4_sort_asc(mbuf, (uint32_t)topk);
+            topk_write_sorted(mbuf, topk, k_bits, is_bipolar,
+                              (uint32_t *)out_val + r * topk,
+                              out_idx + r * topk);
+        }
+    }
+
+    scratch_release(&lease);
+    return BM_OK;
+}
+
+// ============================================================================
+// Single-pass Path 3 & Path 4: N-split SME2 (5 <= m <= 48, k_words <= KCMAX)
+// 1x4 wide (16x64) for 5 <= m <= 16; 2x2 square (32x32) for 17 <= m <= 48.
+// ============================================================================
+
+typedef struct topk_nsplit_job {
+    const uint32_t *a;
+    const uint32_t *b;
+    void *out_val;
+    uint32_t *out_idx;
+    uint32_t *ap;
+    uint32_t *b_rings;
+    uint8_t *l1_bufs;
+    uint64_t *part_keys;
+    size_t m, n, k_bits, k_words, nc, topk;
+    size_t panel_words;
+    size_t l1_stride_bytes;
+    size_t part_stride_keys;
+    uint32_t init_ham, last_mask;
+    uint32_t b_width;
+    int has_rem, is_bipolar, use_wide, use_u16;
+    uint32_t parts, hpe, live, at_once;
+    size_t c0[2], c1[2];
+    uint32_t cap[2];
+    padded_atomic_size col_ready[2][2];
+    padded_atomic_u32 col_pack_cnt[2][2];
+    padded_atomic_size eng_done[2];
+} topk_nsplit_job;
+
+static void topk_nsplit_run_range(const topk_nsplit_job *j, uint32_t *bp_local,
+                                  uint8_t *l1_buf, size_t c0, size_t c1,
+                                  uint32_t cap, uint64_t *kbase)
+{
+    const size_t kw = j->k_words;
+    const size_t ncmax = j->nc;
+    const uint32_t init_ham = j->init_ham;
+    topk_state sts[48];
+    uint32_t thr[48];
+    for (size_t r = 0; r < j->m; r++) {
+        sts[r] = (topk_state){kbase + r * cap, cap, 0u, UINT32_MAX};
+        thr[r] = j->use_u16 ? 0u : UINT32_MAX;
+    }
+
+    for (size_t jc = c0; jc < c1; jc += ncmax) {
+        const size_t snc = c1 - jc < ncmax ? c1 - jc : ncmax;
+        pack_u32_neon_panel(j->b + jc * kw, kw, snc, 0u, kw, j->b_width,
+                            j->has_rem, j->last_mask, bp_local);
+        const size_t step = j->use_u16 ? TOPK_L1_COLS : TOPK_TILE_COLS;
+        if (j->use_wide) {
+            for (size_t off = 0; off < snc; off += step) {
+                const size_t vc = snc - off < step ? snc - off : step;
+                if (j->use_u16) {
+                    uint16_t *b16 = (uint16_t *)l1_buf;
+                    sme_drain_16x_u16(j->ap, bp_local + off * kw, kw, vc, b16,
+                                      TOPK_L1_STRIDE);
+                    neon_scan_u16_rows(b16, 0u, (uint32_t)j->m, vc,
+                                       TOPK_L1_STRIDE, (uint32_t)(jc + off),
+                                       init_ham, cap, sts, thr);
+                } else {
+                    uint32_t *b32 = (uint32_t *)l1_buf;
+                    sme_drain_16x_u32(j->ap, bp_local + off * kw, kw, init_ham,
+                                      (uint32_t)j->m, vc, b32, TOPK_TILE_COLS);
+                    neon_scan_u32_dist_rows(b32, (uint32_t)j->m, vc,
+                                            TOPK_TILE_COLS,
+                                            (uint32_t)(jc + off), cap, sts,
+                                            thr);
+                }
+            }
+        } else {
+            const size_t nblk = (j->m + SQUARE - 1u) / SQUARE;
+            for (size_t blk = 0; blk < nblk; blk++) {
+                const size_t r0 = blk * SQUARE;
+                const uint32_t rows =
+                    (uint32_t)(j->m - r0 < SQUARE ? j->m - r0 : SQUARE);
+                const uint32_t *ap_blk = j->ap + blk * SQUARE * kw;
+                for (size_t off = 0; off < snc; off += step) {
+                    const size_t vc = snc - off < step ? snc - off : step;
+                    if (j->use_u16) {
+                        uint16_t *b16 = (uint16_t *)l1_buf;
+                        sme_drain_32x_u16(ap_blk, bp_local + off * kw, kw, vc,
+                                          b16, TOPK_L1_STRIDE);
+                        neon_scan_u16_rows(b16, 0u, rows, vc, TOPK_L1_STRIDE,
+                                           (uint32_t)(jc + off), init_ham, cap,
+                                           sts + r0, thr + r0);
+                    } else {
+                        uint32_t *b32 = (uint32_t *)l1_buf;
+                        sme_drain_32x_u32(ap_blk, bp_local + off * kw, kw,
+                                          init_ham, rows, vc, b32,
+                                          TOPK_TILE_COLS);
+                        neon_scan_u32_dist_rows(b32, rows, vc, TOPK_TILE_COLS,
+                                                (uint32_t)(jc + off), cap,
+                                                sts + r0, thr + r0);
+                    }
+                }
+            }
+        }
+    }
+}
+
+static void topk_nsplit_worker(void *ctx, uint32_t tid)
+{
+    topk_nsplit_job *j = ctx;
+    if (j->hpe > 0u && j->at_once != j->live) {
+        if (tid == 0u) {
+            for (uint32_t e = 0; e < j->parts; e++) {
+                topk_nsplit_run_range(
+                    j, j->b_rings + (size_t)e * 2u * j->panel_words,
+                    j->l1_bufs, j->c0[e], j->c1[e], j->cap[e],
+                    j->part_keys + (size_t)e * j->part_stride_keys);
+            }
+        }
+        return;
+    }
+
+    if (j->hpe == 0u) {
+        if (tid < j->parts) {
+            topk_nsplit_run_range(
+                j, j->b_rings + (size_t)tid * j->panel_words,
+                j->l1_bufs + (size_t)tid * j->l1_stride_bytes, j->c0[tid],
+                j->c1[tid], j->cap[tid],
+                j->part_keys + (size_t)tid * j->part_stride_keys);
+        }
+        return;
+    }
+
+    const uint32_t eng = tid < 2u ? tid : (tid - 2u) / j->hpe;
+    const size_t c0 = j->c0[eng];
+    const size_t c1 = j->c1[eng];
+    const size_t nc = j->nc;
+    const size_t kw = j->k_words;
+    const size_t estrips = (c1 - c0 + nc - 1u) / nc;
+    uint32_t *ring = j->b_rings + (size_t)eng * 2u * j->panel_words;
+
+    if (tid >= 2u) {
+        const uint32_t slice = (tid - 2u) % j->hpe;
+        for (size_t s = 0; s < estrips; s++) {
+            if (s >= 2u) {
+                wait_ge_size(&j->eng_done[eng].v, s - 1u);
+            }
+            const size_t jc = c0 + s * nc;
+            const size_t snc = c1 - jc < nc ? c1 - jc : nc;
+            const size_t slot = s & 1u;
+            size_t lo, hi;
+            panel0_slice(snc, slice, j->hpe, j->b_width, &lo, &hi);
+            if (lo < hi) {
+                pack_u32_neon_panel(j->b + (jc + lo) * kw, kw, hi - lo, 0u, kw,
+                                    j->b_width, j->has_rem, j->last_mask,
+                                    ring + slot * j->panel_words + lo * kw);
+            }
+            if (atomic_fetch_add_explicit(&j->col_pack_cnt[eng][slot].v, 1u,
+                                          memory_order_acq_rel) +
+                    1u ==
+                j->hpe) {
+                atomic_store_explicit(&j->col_pack_cnt[eng][slot].v, 0u,
+                                      memory_order_relaxed);
+                atomic_store_explicit(&j->col_ready[eng][slot].v, s + 1u,
+                                      memory_order_release);
+            }
+        }
+        return;
+    }
+
+    const uint32_t cap = j->cap[eng];
+    uint8_t *l1_buf = j->l1_bufs + (size_t)eng * j->l1_stride_bytes;
+    uint64_t *kbase = j->part_keys + (size_t)eng * j->part_stride_keys;
+    topk_state sts[48];
+    uint32_t thr[48];
+    for (size_t r = 0; r < j->m; r++) {
+        sts[r] = (topk_state){kbase + r * cap, cap, 0u, UINT32_MAX};
+        thr[r] = j->use_u16 ? 0u : UINT32_MAX;
+    }
+
+    const size_t step = j->use_u16 ? TOPK_L1_COLS : TOPK_TILE_COLS;
+    for (size_t s = 0; s < estrips; s++) {
+        const size_t jc = c0 + s * nc;
+        const size_t snc = c1 - jc < nc ? c1 - jc : nc;
+        const size_t slot = s & 1u;
+        wait_ge_size(&j->col_ready[eng][slot].v, s + 1u);
+        const uint32_t *panel = ring + slot * j->panel_words;
+        if (j->use_wide) {
+            for (size_t off = 0; off < snc; off += step) {
+                const size_t vc = snc - off < step ? snc - off : step;
+                if (j->use_u16) {
+                    uint16_t *b16 = (uint16_t *)l1_buf;
+                    sme_drain_16x_u16(j->ap, panel + off * kw, kw, vc, b16,
+                                      TOPK_L1_STRIDE);
+                    neon_scan_u16_rows(b16, 0u, (uint32_t)j->m, vc,
+                                       TOPK_L1_STRIDE, (uint32_t)(jc + off),
+                                       j->init_ham, cap, sts, thr);
+                } else {
+                    uint32_t *b32 = (uint32_t *)l1_buf;
+                    sme_drain_16x_u32(j->ap, panel + off * kw, kw, j->init_ham,
+                                      (uint32_t)j->m, vc, b32, TOPK_TILE_COLS);
+                    neon_scan_u32_dist_rows(b32, (uint32_t)j->m, vc,
+                                            TOPK_TILE_COLS,
+                                            (uint32_t)(jc + off), cap, sts,
+                                            thr);
+                }
+            }
+        } else {
+            const size_t nblk = (j->m + SQUARE - 1u) / SQUARE;
+            for (size_t blk = 0; blk < nblk; blk++) {
+                const size_t r0 = blk * SQUARE;
+                const uint32_t rows =
+                    (uint32_t)(j->m - r0 < SQUARE ? j->m - r0 : SQUARE);
+                const uint32_t *ap_blk = j->ap + blk * SQUARE * kw;
+                for (size_t off = 0; off < snc; off += step) {
+                    const size_t vc = snc - off < step ? snc - off : step;
+                    if (j->use_u16) {
+                        uint16_t *b16 = (uint16_t *)l1_buf;
+                        sme_drain_32x_u16(ap_blk, panel + off * kw, kw, vc, b16,
+                                          TOPK_L1_STRIDE);
+                        neon_scan_u16_rows(b16, 0u, rows, vc, TOPK_L1_STRIDE,
+                                           (uint32_t)(jc + off), j->init_ham,
+                                           cap, sts + r0, thr + r0);
+                    } else {
+                        uint32_t *b32 = (uint32_t *)l1_buf;
+                        sme_drain_32x_u32(ap_blk, panel + off * kw, kw,
+                                          j->init_ham, rows, vc, b32,
+                                          TOPK_TILE_COLS);
+                        neon_scan_u32_dist_rows(b32, rows, vc, TOPK_TILE_COLS,
+                                                (uint32_t)(jc + off), cap,
+                                                sts + r0, thr + r0);
+                    }
+                }
+            }
+        }
+        atomic_store_explicit(&j->eng_done[eng].v, s + 1u,
+                              memory_order_release);
+    }
+}
+
+static bm_status topk_run_nsplit(const uint32_t *a, const uint32_t *b,
+                                 void *out_val, uint32_t *out_idx, size_t m,
+                                 size_t n, size_t k_bits, size_t k_words,
+                                 size_t topk, int has_rem, uint32_t last_mask,
+                                 int is_bipolar, uint32_t threads)
+{
+    const int use_wide = m <= TILE;
+    const uint32_t b_width = use_wide ? WIDE_COLS : SQUARE;
+    const int use_u16 = k_words <= TOPK_U16_MAX_KW;
+    const size_t wblks = (n + b_width - 1u) / b_width;
+    const uint32_t parts = (threads != 1u && wblks >= 2u) ? 2u : 1u;
+
+    size_t c0[2] = {0u, 0u}, c1[2] = {n, 0u};
+    uint32_t cap[2] = {(uint32_t)topk, 0u};
+    if (parts == 2u) {
+        const size_t half = (wblks / 2u) * b_width;
+        c0[0] = 0u;
+        c1[0] = half;
+        c0[1] = half;
+        c1[1] = n;
+        cap[0] = (uint32_t)(half < topk ? half : topk);
+        cap[1] = (uint32_t)(n - half < topk ? n - half : topk);
+    }
+
+    const size_t eng_max_c =
+        parts == 2u ? ((c1[0] - c0[0] > c1[1] - c0[1]) ? (c1[0] - c0[0])
+                                                       : (c1[1] - c0[1]))
+                    : n;
+    const double b_bytes = (double)n * (double)k_words * 4.0;
+    const uint32_t pcores = perf_core_count();
+    uint32_t hpe = 0u;
+    size_t nc = (524288u / k_words) & ~(size_t)(TOPK_TILE_COLS - 1u);
+    if (nc < TOPK_TILE_COLS) {
+        nc = TOPK_TILE_COLS;
+    }
+    if (nc > eng_max_c) {
+        nc = eng_max_c;
+    }
+
+    if (parts == 2u && n >= 2048u && b_bytes >= (double)(256u << 10) &&
+        pcores >= 6u && (threads == 0u || threads >= 4u)) {
+        const uint32_t max_t =
+            threads == 0u ? (pcores < 8u ? pcores : 8u) : threads;
+        const uint32_t room = max_t > 2u ? max_t - 2u : 0u;
+        hpe = room >= 6u ? 3u : (room >= 4u ? 2u : (room >= 2u ? 1u : 0u));
+        if (hpe > 0u) {
+            size_t tnc = (131072u / k_words) & ~(size_t)(TOPK_TILE_COLS - 1u);
+            if (tnc < TOPK_TILE_COLS) {
+                tnc = TOPK_TILE_COLS;
+            }
+            if (tnc > 8192u) {
+                tnc = 8192u;
+            }
+            if (tnc > eng_max_c) {
+                tnc = eng_max_c;
+            }
+            const size_t estrips = (eng_max_c + tnc - 1u) / tnc;
+            if (estrips < 2u) {
+                hpe = 0u;
+            } else {
+                nc = tnc;
+            }
+        }
+    }
+
+    const size_t a_blocks = use_wide ? 1u : (m + SQUARE - 1u) / SQUARE;
+    const size_t a_width = use_wide ? TILE : SQUARE;
+    const size_t ap_bytes =
+        topk_align128(a_blocks * a_width * k_words * sizeof(uint32_t));
+    const size_t panel_cols =
+        ((nc + b_width - 1u) / b_width) * b_width;
+    const size_t panel_words = panel_cols * k_words;
+    const size_t b_slots_per_eng = hpe > 0u ? 2u : 1u;
+    const size_t b_bytes_alloc = topk_align128(
+        (size_t)parts * b_slots_per_eng * panel_words * sizeof(uint32_t));
+    const size_t l1_rows = use_wide ? TILE : SQUARE;
+    const size_t l1_elem = use_u16 ? (l1_rows * TOPK_L1_STRIDE * sizeof(uint16_t))
+                                   : (l1_rows * TOPK_TILE_COLS * sizeof(uint32_t));
+    const size_t l1_stride_bytes = topk_align128(l1_elem);
+    const size_t l1_total_bytes = l1_stride_bytes * parts;
+    const size_t part_stride_keys = m * topk;
+    const size_t keys_bytes =
+        topk_align128((size_t)parts * part_stride_keys * sizeof(uint64_t));
+    const size_t merge_bytes =
+        parts == 2u ? topk_align128(topk * sizeof(uint64_t)) : 0u;
+
+    scratch_lease lease = scratch_acquire(
+        ap_bytes + b_bytes_alloc + l1_total_bytes + keys_bytes + merge_bytes);
+    if (lease.ptr == NULL) {
+        return BM_ERR_MEMORY;
+    }
+
+    uint8_t *ptr = (uint8_t *)lease.ptr;
+    uint32_t *ap = (uint32_t *)ptr;
+    ptr += ap_bytes;
+    uint32_t *b_rings = (uint32_t *)ptr;
+    ptr += b_bytes_alloc;
+    uint8_t *l1_bufs = ptr;
+    ptr += l1_total_bytes;
+    uint64_t *part_keys = (uint64_t *)ptr;
+    ptr += keys_bytes;
+    uint64_t *merge_buf = parts == 2u ? (uint64_t *)ptr : NULL;
+
+    pack_u32_neon_panel(a, k_words, m, 0u, k_words, a_width, has_rem, last_mask,
+                        ap);
+
+    const uint32_t live = parts + parts * hpe;
+    topk_nsplit_job job = {
+        .a = a,
+        .b = b,
+        .out_val = out_val,
+        .out_idx = out_idx,
+        .ap = ap,
+        .b_rings = b_rings,
+        .l1_bufs = l1_bufs,
+        .part_keys = part_keys,
+        .m = m,
+        .n = n,
+        .k_bits = k_bits,
+        .k_words = k_words,
+        .nc = nc,
+        .topk = topk,
+        .panel_words = panel_words,
+        .l1_stride_bytes = l1_stride_bytes,
+        .part_stride_keys = part_stride_keys,
+        .init_ham = (uint32_t)(32ull * (uint64_t)k_words),
+        .last_mask = last_mask,
+        .b_width = b_width,
+        .has_rem = has_rem,
+        .is_bipolar = is_bipolar,
+        .use_wide = use_wide,
+        .use_u16 = use_u16,
+        .parts = parts,
+        .hpe = hpe,
+        .live = live,
+        .at_once = 0u,
+        .c0 = {c0[0], c0[1]},
+        .c1 = {c1[0], c1[1]},
+        .cap = {cap[0], cap[1]},
+    };
+    for (uint32_t e = 0; e < 2u; e++) {
+        atomic_init(&job.eng_done[e].v, 0u);
+        for (uint32_t s = 0; s < 2u; s++) {
+            atomic_init(&job.col_ready[e][s].v, 0u);
+            atomic_init(&job.col_pack_cnt[e][s].v, 0u);
+        }
+    }
+
+    if (live == 1u) {
+        job.at_once = 1u;
+        topk_nsplit_worker(&job, 0u);
+    } else {
+        bm_sme_pool_run_report(topk_nsplit_worker, &job, live, &job.at_once);
+    }
+
+    if (parts == 1u) {
+        for (size_t r = 0; r < m; r++) {
+            uint64_t *keys = part_keys + r * cap[0];
+            heap4_sort_asc(keys, cap[0]);
+            topk_write_sorted(keys, topk, k_bits, is_bipolar,
+                              (uint32_t *)out_val + r * topk,
+                              out_idx + r * topk);
+        }
+    } else {
+        const uint64_t *k0 = part_keys;
+        const uint64_t *k1 = part_keys + part_stride_keys;
+        for (size_t r = 0; r < m; r++) {
+            topk_state dst = {merge_buf, (uint32_t)topk, 0u, UINT32_MAX};
+            for (uint32_t u = 0; u < cap[0]; u++) {
+                heap4_push_key(&dst, k0[r * cap[0] + u]);
+            }
+            for (uint32_t u = 0; u < cap[1]; u++) {
+                heap4_push_key(&dst, k1[r * cap[1] + u]);
+            }
+            heap4_sort_asc(merge_buf, (uint32_t)topk);
+            topk_write_sorted(merge_buf, topk, k_bits, is_bipolar,
+                              (uint32_t *)out_val + r * topk,
+                              out_idx + r * topk);
+        }
+    }
+
+    scratch_release(&lease);
+    return BM_OK;
+}
+
+// ============================================================================
+// Single-pass Path 5: Core Batch M-row-split SME2 (m >= 49, k_words <= KCMAX)
+//   5A: Async 2-SME producers + 2..6 normal-mode NEON consumers + 1..4 B-packers
+//       over a 32-slot PAD_STRIDE=288 uint16 ring + 4-slot B-panel ring.
+//   5B: Barrier-free / 2-slot B-ring L1D-staged SME2 (explicit threads, small
+//       shapes, large k_words > 256, and exact k_words == 2048 uint32 path).
+// ============================================================================
+
+typedef struct topk_u16_ring {
+    uint16_t data[TOPK_RING_SLOTS][SQUARE * TOPK_PAD_STRIDE]
+        __attribute__((aligned(128)));
+    uint32_t blk_id[TOPK_RING_SLOTS];
+    uint32_t j_base[TOPK_RING_SLOTS];
+    uint16_t valid_cols[TOPK_RING_SLOTS];
+    uint8_t valid_rows[TOPK_RING_SLOTS];
+    padded_atomic_u64 prod_seq;
+    padded_atomic_u64 cons_done[TOPK_MAX_CONS];
+} topk_u16_ring;
+
+typedef struct topk_v7_job {
+    const uint32_t *a;
+    const uint32_t *b;
+    void *out_val;
+    uint32_t *out_idx;
+    uint32_t *ap;
+    uint32_t *b_ring;
+    topk_u16_ring *rings;
+    uint8_t *cons_mem;
+    size_t cons_stride;
+    size_t mb, n, k_bits, k_words, sc, nstrips, total_chunks, pwords, topk;
+    size_t blocks, b_mid;
+    uint32_t init_ham, last_mask;
+    int has_rem, is_bipolar, do_pair;
+    uint32_t ncons, npack, live, at_once;
+    uint32_t role[BM_SME_MAX_THREADS];
+    padded_atomic_u32 pair_arrived;
+    padded_atomic_u32 ping_turn;
+    padded_atomic_u32 ping_val;
+    padded_atomic_u32 roles_ready;
+    padded_atomic_size b_ready[TOPK_B_SLOTS];
+    padded_atomic_size eng_b_done[2];
+    padded_atomic_u32 b_pack_cnt[TOPK_B_SLOTS];
+} topk_v7_job;
+
+static void topk_square_serial_l1(const uint32_t *ap_base, const uint32_t *b,
+                                  void *out_val, uint32_t *out_idx, size_t mb,
+                                  size_t n, size_t k_bits, size_t kw, size_t sc,
+                                  size_t topk, uint32_t init_ham, int has_rem,
+                                  uint32_t last_mask, int is_bipolar,
+                                  int use_u16, int b_prepacked,
+                                  uint32_t *bp_buf, uint8_t *l1_buf,
+                                  uint64_t *keys_buf, size_t b0, size_t b1)
+{
+    const size_t nloc = b1 - b0;
+    const size_t nstrips = (n + sc - 1u) / sc;
+    const size_t step = use_u16 ? TOPK_L1_COLS : TOPK_TILE_COLS;
+    const size_t q_total = nloc * SQUARE;
+    topk_state *sts = NULL;
+    uint32_t *thr = NULL;
+    topk_state stack_sts[512];
+    uint32_t stack_thr[512];
+    int heap_meta = 0;
+    if (q_total <= 512u) {
+        sts = stack_sts;
+        thr = stack_thr;
+    } else {
+        sts = malloc(q_total * sizeof(topk_state));
+        thr = malloc(q_total * sizeof(uint32_t));
+        if (sts == NULL || thr == NULL) {
+            free(sts);
+            free(thr);
+            for (size_t blk = b0; blk < b1; blk++) {
+                const size_t r0 = blk * SQUARE;
+                const uint32_t rows =
+                    (uint32_t)(mb - r0 < SQUARE ? mb - r0 : SQUARE);
+                for (uint32_t r = 0; r < rows; r++) {
+                    stack_sts[r] = (topk_state){keys_buf + (size_t)r * topk,
+                                                (uint32_t)topk, 0u, UINT32_MAX};
+                    stack_thr[r] = use_u16 ? 0u : UINT32_MAX;
+                }
+                const uint32_t *ap = ap_base + blk * SQUARE * kw;
+                for (size_t s = 0; s < nstrips; s++) {
+                    const size_t jc = s * sc;
+                    const size_t snc = n - jc < sc ? n - jc : sc;
+                    if (!b_prepacked) {
+                        pack_u32_neon_panel(b + jc * kw, kw, snc, 0u, kw,
+                                            SQUARE, has_rem, last_mask, bp_buf);
+                    }
+                    for (size_t off = 0; off < snc; off += step) {
+                        const size_t vc = snc - off < step ? snc - off : step;
+                        if (use_u16) {
+                            uint16_t *b16 = (uint16_t *)l1_buf;
+                            sme_drain_32x_u16(ap, bp_buf + off * kw, kw, vc,
+                                              b16, TOPK_L1_STRIDE);
+                            neon_scan_u16_rows(
+                                b16, 0u, rows, vc, TOPK_L1_STRIDE,
+                                (uint32_t)(jc + off), init_ham, (uint32_t)topk,
+                                stack_sts, stack_thr);
+                        } else {
+                            uint32_t *b32 = (uint32_t *)l1_buf;
+                            sme_drain_32x_u32(ap, bp_buf + off * kw, kw,
+                                              init_ham, rows, vc, b32,
+                                              TOPK_TILE_COLS);
+                            neon_scan_u32_dist_rows(
+                                b32, rows, vc, TOPK_TILE_COLS,
+                                (uint32_t)(jc + off), (uint32_t)topk, stack_sts,
+                                stack_thr);
+                        }
+                    }
+                }
+                for (uint32_t r = 0; r < rows; r++) {
+                    uint64_t *kptr = keys_buf + (size_t)r * topk;
+                    heap4_sort_asc(kptr, (uint32_t)topk);
+                    topk_write_sorted(kptr, topk, k_bits, is_bipolar,
+                                      (uint32_t *)out_val + (r0 + r) * topk,
+                                      out_idx + (r0 + r) * topk);
+                }
+            }
+            return;
+        }
+        heap_meta = 1;
+    }
+
+    for (size_t i = 0; i < q_total; i++) {
+        sts[i] = (topk_state){keys_buf + i * topk, (uint32_t)topk, 0u,
+                              UINT32_MAX};
+        thr[i] = use_u16 ? 0u : UINT32_MAX;
+    }
+
+    for (size_t s = 0; s < nstrips; s++) {
+        const size_t jc = s * sc;
+        const size_t snc = n - jc < sc ? n - jc : sc;
+        if (!b_prepacked) {
+            pack_u32_neon_panel(b + jc * kw, kw, snc, 0u, kw, SQUARE, has_rem,
+                                last_mask, bp_buf);
+        }
+        for (size_t blk = b0; blk < b1; blk++) {
+            const size_t r0 = blk * SQUARE;
+            const uint32_t rows =
+                (uint32_t)(mb - r0 < SQUARE ? mb - r0 : SQUARE);
+            const size_t loc = blk - b0;
+            const uint32_t *ap = ap_base + blk * SQUARE * kw;
+            for (size_t off = 0; off < snc; off += step) {
+                const size_t vc = snc - off < step ? snc - off : step;
+                if (use_u16) {
+                    uint16_t *b16 = (uint16_t *)l1_buf;
+                    sme_drain_32x_u16(ap, bp_buf + off * kw, kw, vc, b16,
+                                      TOPK_L1_STRIDE);
+                    neon_scan_u16_rows(b16, 0u, rows, vc, TOPK_L1_STRIDE,
+                                       (uint32_t)(jc + off), init_ham,
+                                       (uint32_t)topk, sts + loc * SQUARE,
+                                       thr + loc * SQUARE);
+                } else {
+                    uint32_t *b32 = (uint32_t *)l1_buf;
+                    sme_drain_32x_u32(ap, bp_buf + off * kw, kw, init_ham, rows,
+                                      vc, b32, TOPK_TILE_COLS);
+                    neon_scan_u32_dist_rows(b32, rows, vc, TOPK_TILE_COLS,
+                                            (uint32_t)(jc + off),
+                                            (uint32_t)topk, sts + loc * SQUARE,
+                                            thr + loc * SQUARE);
+                }
+            }
+        }
+    }
+
+    for (size_t blk = b0; blk < b1; blk++) {
+        const size_t r0 = blk * SQUARE;
+        const uint32_t rows = (uint32_t)(mb - r0 < SQUARE ? mb - r0 : SQUARE);
+        const size_t loc = blk - b0;
+        for (uint32_t r = 0; r < rows; r++) {
+            uint64_t *kptr = keys_buf + (loc * SQUARE + r) * topk;
+            heap4_sort_asc(kptr, (uint32_t)topk);
+            topk_write_sorted(kptr, topk, k_bits, is_bipolar,
+                              (uint32_t *)out_val + (r0 + r) * topk,
+                              out_idx + (r0 + r) * topk);
+        }
+    }
+
+    if (heap_meta) {
+        free(sts);
+        free(thr);
+    }
+}
+
+#if !(defined(__has_feature) && __has_feature(thread_sanitizer))
+// Single-entry continuous streaming SME2 producer for Release/Debug/ASan:
+// enters streaming mode ONCE for the entire corpus scan (eliminating ~560 ns
+// per-batch SMSTART/SMSTOP overhead across thousands of tiles). Uses only
+// inline acquire/release loads/stores and yield, with zero external calls.
+__attribute__((noinline)) __arm_locally_streaming __arm_new("za")
+static void sme_prod_u16_ring_stream(const uint32_t *ap_base,
+                                     const uint32_t *b_ring, size_t mb,
+                                     size_t n, size_t b0, size_t b1,
+                                     size_t nstrips, size_t sc, size_t kw,
+                                     size_t pwords, uint32_t ncons,
+                                     padded_atomic_size *b_ready,
+                                     _Atomic size_t *eng_b_done,
+                                     topk_u16_ring *rg)
+{
+    uint64_t seq = 0u;
+    for (size_t s = 0; s < nstrips; s++) {
+        const size_t bslot = s & (TOPK_B_SLOTS - 1u);
+        while (atomic_load_explicit(&b_ready[bslot].v, memory_order_acquire) <=
+               s) {
+            __asm__ volatile("yield");
+        }
+        const uint32_t *panel = b_ring + bslot * pwords;
+        const size_t jc = s * sc;
+        const size_t snc = n - jc < sc ? n - jc : sc;
+        for (size_t blk = b0; blk < b1; blk++) {
+            const uint32_t *ap = ap_base + blk * SQUARE * kw;
+            const uint32_t loc_blk = (uint32_t)(blk - b0);
+            const uint8_t vrows =
+                (uint8_t)(mb - blk * SQUARE < SQUARE ? mb - blk * SQUARE
+                                                     : SQUARE);
+            for (size_t off = 0; off < snc; off += TOPK_TILE_COLS) {
+                if (seq >= TOPK_RING_SLOTS) {
+                    const uint64_t need = seq - TOPK_RING_SLOTS + 1u;
+                    for (uint32_t c = 0; c < ncons; c++) {
+                        while (atomic_load_explicit(&rg->cons_done[c].v,
+                                                    memory_order_acquire) <
+                               need) {
+                            __asm__ volatile("yield");
+                        }
+                    }
+                }
+                const size_t vc =
+                    snc - off < TOPK_TILE_COLS ? snc - off : TOPK_TILE_COLS;
+                const uint32_t rslot = (uint32_t)(seq & (TOPK_RING_SLOTS - 1u));
+                uint16_t *buf16 = rg->data[rslot];
+                const uint32_t *bp_chunk = panel + off * kw;
+                for (size_t jj = 0; jj < vc; jj += SQUARE) {
+                    bmopa_32x32_zero(ap, bp_chunk + jj * kw, kw);
+                    drain_za_32x32_u16(buf16, jj, TOPK_PAD_STRIDE);
+                }
+                rg->blk_id[rslot] = loc_blk;
+                rg->j_base[rslot] = (uint32_t)(jc + off);
+                rg->valid_cols[rslot] = (uint16_t)vc;
+                rg->valid_rows[rslot] = vrows;
+                seq++;
+                atomic_store_explicit(&rg->prod_seq.v, seq,
+                                      memory_order_release);
+            }
+        }
+        atomic_store_explicit(eng_b_done, s + 1u, memory_order_release);
+    }
+}
+#endif
+
+#if !(defined(__has_feature) && __has_feature(thread_sanitizer))
+static inline uint64_t topk_cntvct(void)
+{
+    uint64_t v;
+    __asm__ volatile("isb\n\tmrs %0, cntvct_el0" : "=r"(v));
+    return v;
+}
+#endif
+
+static void topk_v7_worker(void *ctx, uint32_t tid)
+{
+    topk_v7_job *j = ctx;
+    if (j->at_once != j->live) {
+        if (tid == 0u) {
+            topk_square_serial_l1(
+                j->ap, j->b, j->out_val, j->out_idx, j->mb, j->n, j->k_bits,
+                j->k_words, j->sc, j->topk, j->init_ham, j->has_rem,
+                j->last_mask, j->is_bipolar, 1, 0, j->b_ring,
+                (uint8_t *)j->rings[0].data[0], (uint64_t *)j->cons_mem, 0u,
+                j->blocks);
+        }
+        return;
+    }
+
+    const size_t sc = j->sc;
+    const size_t kw = j->k_words;
+    const size_t nstrips = j->nstrips;
+    const size_t pwords = j->pwords;
+
+    // Role encoding:
+    //   0           : SME2 producer 0
+    //   1           : SME2 producer 1
+    //   10 + sub    : NEON consumer `sub` paired with engine 0
+    //   20 + sub    : NEON consumer `sub` paired with engine 1
+    //   30 + psl    : NEON B-panel packer `psl`
+    uint32_t role;
+#if !(defined(__has_feature) && __has_feature(thread_sanitizer))
+    if (j->do_pair) {
+        atomic_fetch_add_explicit(&j->pair_arrived.v, 1u, memory_order_acq_rel);
+        while (atomic_load_explicit(&j->pair_arrived.v, memory_order_acquire) <
+               j->live) {
+            __asm__ volatile("yield");
+        }
+        if (tid == 0u) {
+            uint64_t lat[BM_SME_MAX_THREADS];
+            lat[0] = 0u;
+            for (uint32_t peer = 1u; peer < j->live; peer++) {
+                atomic_store_explicit(&j->ping_val.v, 0u, memory_order_relaxed);
+                atomic_store_explicit(&j->ping_turn.v, peer,
+                                      memory_order_release);
+                uint64_t t0 = 0u;
+                for (uint32_t it = 0u; it < 20u; it++) {
+                    if (it == 4u) {
+                        t0 = topk_cntvct();
+                    }
+                    atomic_store_explicit(&j->ping_val.v, 2u * it + 1u,
+                                          memory_order_release);
+                    while (atomic_load_explicit(&j->ping_val.v,
+                                                memory_order_acquire) !=
+                           2u * it + 2u) {
+                    }
+                }
+                lat[peer] = topk_cntvct() - t0;
+            }
+            atomic_store_explicit(&j->ping_turn.v, j->live,
+                                  memory_order_release);
+
+            // Normalize ping-pong latency (16 iterations) to nanoseconds via
+            // cntfrq_el0 so classification is portable across 24 MHz and 1 GHz
+            // Apple Silicon timers:
+            //   < 2400 ns        -> same P-cluster as tid=0 (clA, ~1250 ns)
+            //   2400 .. 5500 ns  -> opposite P-cluster (clB, ~3900 ns)
+            //   >= 5500 ns       -> E-core / preempted (clE)
+            uint64_t freq = 0u;
+            __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(freq));
+            if (freq == 0u) {
+                freq = 1000000000ull;
+            }
+            uint32_t clA[BM_SME_MAX_THREADS], clB[BM_SME_MAX_THREADS],
+                clE[BM_SME_MAX_THREADS];
+            uint32_t nA = 0u, nB = 0u, nE = 0u;
+            clA[nA++] = 0u;
+            for (uint32_t t = 1u; t < j->live; t++) {
+                const uint64_t ns = (lat[t] * 1000000000ull) / freq;
+                if (ns < 2400ull) {
+                    clA[nA++] = t;
+                } else if (ns < 5500ull) {
+                    clB[nB++] = t;
+                } else {
+                    clE[nE++] = t;
+                }
+            }
+            uint32_t ia = 0u, ib = 0u, ie = 0u;
+            j->role[clA[ia++]] = 0u;
+            const uint32_t p1 =
+                ib < nB ? clB[ib++] : (ia < nA ? clA[ia++] : clE[ie++]);
+            j->role[p1] = 1u;
+            for (uint32_t c = 0u; c < j->ncons; c++) {
+                const uint32_t t =
+                    ia < nA ? clA[ia++] : (ib < nB ? clB[ib++] : clE[ie++]);
+                j->role[t] = 10u + c;
+            }
+            for (uint32_t c = 0u; c < j->ncons; c++) {
+                const uint32_t t =
+                    ib < nB ? clB[ib++] : (ia < nA ? clA[ia++] : clE[ie++]);
+                j->role[t] = 20u + c;
+            }
+            for (uint32_t p = 0u; p < j->npack; p++) {
+                uint32_t t;
+                if (ia < nA && ((p & 1u) == 0u || ib >= nB)) {
+                    t = clA[ia++];
+                } else if (ib < nB) {
+                    t = clB[ib++];
+                } else {
+                    t = clE[ie++];
+                }
+                j->role[t] = 30u + p;
+            }
+            atomic_store_explicit(&j->roles_ready.v, 1u, memory_order_release);
+        } else {
+            while (atomic_load_explicit(&j->ping_turn.v, memory_order_acquire) <
+                   tid) {
+                __asm__ volatile("yield");
+            }
+            if (atomic_load_explicit(&j->ping_turn.v, memory_order_acquire) ==
+                tid) {
+                for (uint32_t it = 0u; it < 20u; it++) {
+                    while (atomic_load_explicit(&j->ping_val.v,
+                                                memory_order_acquire) !=
+                           2u * it + 1u) {
+                    }
+                    atomic_store_explicit(&j->ping_val.v, 2u * it + 2u,
+                                          memory_order_release);
+                }
+            }
+            while (atomic_load_explicit(&j->roles_ready.v,
+                                        memory_order_acquire) == 0u) {
+                __asm__ volatile("yield");
+            }
+        }
+        role = j->role[tid];
+    } else
+#endif
+    {
+        const uint32_t p0_cnt = j->npack / 2u;
+        const uint32_t half = 1u + j->ncons + p0_cnt;
+        if (tid == 0u) {
+            role = 0u;
+        } else if (tid == half) {
+            role = 1u;
+        } else if (tid >= 1u && tid <= j->ncons) {
+            role = 10u + (tid - 1u);
+        } else if (tid >= half + 1u && tid <= half + j->ncons) {
+            role = 20u + (tid - half - 1u);
+        } else {
+            const uint32_t psl =
+                tid < half ? (tid - 1u - j->ncons)
+                           : (p0_cnt + (tid - half - 1u - j->ncons));
+            role = 30u + psl;
+        }
+    }
+
+    // Role 1: Normal-mode NEON B-packers feeding the 4-slot B-panel ring.
+    if (role >= 30u) {
+        const uint32_t psl = role - 30u;
+        for (size_t s = 0; s < nstrips; s++) {
+            if (s >= TOPK_B_SLOTS) {
+                const size_t need = s - TOPK_B_SLOTS + 1u;
+                wait_ge_size(&j->eng_b_done[0].v, need);
+                wait_ge_size(&j->eng_b_done[1].v, need);
+            }
+            const size_t slot = s & (TOPK_B_SLOTS - 1u);
+            const size_t jc = s * sc;
+            const size_t snc = j->n - jc < sc ? j->n - jc : sc;
+            size_t lo, hi;
+            panel0_slice(snc, psl, j->npack, SQUARE, &lo, &hi);
+            if (lo < hi) {
+                pack_u32_neon_panel(j->b + (jc + lo) * kw, kw, hi - lo, 0u, kw,
+                                    SQUARE, j->has_rem, j->last_mask,
+                                    j->b_ring + slot * pwords + lo * kw);
+            }
+            if (atomic_fetch_add_explicit(&j->b_pack_cnt[slot].v, 1u,
+                                          memory_order_acq_rel) +
+                    1u ==
+                j->npack) {
+                atomic_store_explicit(&j->b_pack_cnt[slot].v, 0u,
+                                      memory_order_relaxed);
+                atomic_store_explicit(&j->b_ready[slot].v, s + 1u,
+                                      memory_order_release);
+            }
+        }
+        return;
+    }
+
+    // Role 2: 2 SME2 BMOPA producers draining into private 32-slot u16 rings.
+    if (role < 2u) {
+        const uint32_t prod_eng = role;
+        const size_t b0 = prod_eng == 0u ? 0u : j->b_mid;
+        const size_t b1 = prod_eng == 0u ? j->b_mid : j->blocks;
+        topk_u16_ring *rg = &j->rings[prod_eng];
+#if !(defined(__has_feature) && __has_feature(thread_sanitizer))
+        sme_prod_u16_ring_stream(j->ap, j->b_ring, j->mb, j->n, b0, b1, nstrips,
+                                 sc, kw, pwords, j->ncons, j->b_ready,
+                                 &j->eng_b_done[prod_eng].v, rg);
+#else
+        uint64_t seq = 0u;
+        for (size_t s = 0; s < nstrips; s++) {
+            const size_t bslot = s & (TOPK_B_SLOTS - 1u);
+            wait_ge_size(&j->b_ready[bslot].v, s + 1u);
+            const uint32_t *panel = j->b_ring + bslot * pwords;
+            const size_t jc = s * sc;
+            const size_t snc = j->n - jc < sc ? j->n - jc : sc;
+            const size_t chunks =
+                (snc + TOPK_TILE_COLS - 1u) / TOPK_TILE_COLS;
+            for (size_t blk = b0; blk < b1; blk++) {
+                const uint32_t *ap = j->ap + blk * SQUARE * kw;
+                const uint32_t loc_blk = (uint32_t)(blk - b0);
+                const uint8_t vrows =
+                    (uint8_t)(j->mb - blk * SQUARE < SQUARE
+                                  ? j->mb - blk * SQUARE
+                                  : SQUARE);
+                size_t ci = 0u;
+                while (ci < chunks) {
+                    uint64_t min_done = UINT64_MAX;
+                    for (uint32_t c = 0; c < j->ncons; c++) {
+                        const uint64_t d = atomic_load_explicit(
+                            &rg->cons_done[c].v, memory_order_acquire);
+                        if (d < min_done) {
+                            min_done = d;
+                        }
+                    }
+                    if (seq - min_done >= TOPK_RING_SLOTS) {
+                        const uint64_t need = seq - TOPK_RING_SLOTS + 1u;
+                        min_done = UINT64_MAX;
+                        for (uint32_t c = 0; c < j->ncons; c++) {
+                            topk_wait_ge_u64(&rg->cons_done[c].v, need);
+                            const uint64_t d = atomic_load_explicit(
+                                &rg->cons_done[c].v, memory_order_acquire);
+                            if (d < min_done) {
+                                min_done = d;
+                            }
+                        }
+                    }
+                    const uint64_t avail = TOPK_RING_SLOTS - (seq - min_done);
+                    uint32_t batch = seq == 0u ? 1u : TOPK_RING_BATCH;
+                    if ((uint64_t)batch > avail) {
+                        batch = (uint32_t)avail;
+                    }
+                    if ((size_t)batch > chunks - ci) {
+                        batch = (uint32_t)(chunks - ci);
+                    }
+                    const size_t off0 = ci * TOPK_TILE_COLS;
+                    sme_drain_32x_u16_ring_batch(ap, panel, off0, snc, kw,
+                                                 rg->data, seq, batch);
+                    for (uint32_t b = 0; b < batch; b++) {
+                        const size_t off = off0 + (size_t)b * TOPK_TILE_COLS;
+                        const size_t vc = snc - off < TOPK_TILE_COLS
+                                              ? snc - off
+                                              : TOPK_TILE_COLS;
+                        const uint32_t rslot =
+                            (uint32_t)((seq + b) & (TOPK_RING_SLOTS - 1u));
+                        rg->blk_id[rslot] = loc_blk;
+                        rg->j_base[rslot] = (uint32_t)(jc + off);
+                        rg->valid_cols[rslot] = (uint16_t)vc;
+                        rg->valid_rows[rslot] = vrows;
+                    }
+                    seq += batch;
+                    ci += batch;
+                    atomic_store_explicit(&rg->prod_seq.v, seq,
+                                          memory_order_release);
+                }
+            }
+            atomic_store_explicit(&j->eng_b_done[prod_eng].v, s + 1u,
+                                  memory_order_release);
+        }
+#endif
+        return;
+    }
+
+    // Role 3: Normal-mode NEON consumers scanning 32-row chunks via vmaxq_u16.
+    const uint32_t eng = role >= 20u ? 1u : 0u;
+    const uint32_t sub = role - (eng ? 20u : 10u);
+    const uint32_t cid = eng * j->ncons + sub;
+    const size_t b0 = eng == 0u ? 0u : j->b_mid;
+    const size_t b1 = eng == 0u ? j->b_mid : j->blocks;
+    const size_t nloc = b1 - b0;
+    const uint32_t r_lo = (sub * SQUARE) / j->ncons;
+    const uint32_t r_hi = ((sub + 1u) * SQUARE) / j->ncons;
+    const uint32_t nrows = r_hi - r_lo;
+    topk_u16_ring *rg = &j->rings[eng];
+    const uint64_t total_seq = (uint64_t)j->total_chunks * (uint64_t)nloc;
+    const uint32_t k = (uint32_t)j->topk;
+    const uint32_t init_ham = j->init_ham;
+
+    uint8_t *cmem = j->cons_mem + (size_t)cid * j->cons_stride;
+    const size_t q_cnt = nloc * nrows;
+    const size_t h_bytes = topk_align128(q_cnt * k * sizeof(uint64_t));
+    const size_t s_bytes = topk_align128(q_cnt * sizeof(topk_state));
+    uint64_t *hmem = (uint64_t *)cmem;
+    topk_state *sts = (topk_state *)(cmem + h_bytes);
+    uint32_t *nxmem = (uint32_t *)(cmem + h_bytes + s_bytes);
+    for (size_t i = 0; i < q_cnt; i++) {
+        sts[i] = (topk_state){hmem + i * k, k, 0u, UINT32_MAX};
+        nxmem[i] = 0u;
+    }
+
+    for (uint64_t seq = 0u; seq < total_seq; seq++) {
+#if defined(__has_feature) && __has_feature(thread_sanitizer)
+        topk_wait_ge_u64(&rg->prod_seq.v, seq + 1u);
+#else
+        while (atomic_load_explicit(&rg->prod_seq.v, memory_order_acquire) <=
+               seq) {
+            __asm__ volatile("yield");
+        }
+#endif
+        const uint32_t rslot = (uint32_t)(seq & (TOPK_RING_SLOTS - 1u));
+        const uint32_t loc_blk = rg->blk_id[rslot];
+        const uint32_t jbase = rg->j_base[rslot];
+        const size_t vcols = rg->valid_cols[rslot];
+        const uint32_t vrows = rg->valid_rows[rslot];
+        const uint32_t ri_end =
+            r_hi <= vrows ? nrows : (vrows > r_lo ? vrows - r_lo : 0u);
+        if (ri_end > 0u) {
+            neon_scan_u16_rows(rg->data[rslot], r_lo, ri_end, vcols,
+                               TOPK_PAD_STRIDE, jbase, init_ham, k,
+                               sts + (size_t)loc_blk * nrows,
+                               nxmem + (size_t)loc_blk * nrows);
+        }
+        atomic_store_explicit(&rg->cons_done[sub].v, seq + 1u,
+                              memory_order_release);
+    }
+
+    for (size_t loc = 0; loc < nloc; loc++) {
+        const size_t r0 = (b0 + loc) * SQUARE + r_lo;
+        for (uint32_t ri = 0; ri < nrows; ri++) {
+            const size_t q = r0 + ri;
+            if (q >= j->mb) {
+                break;
+            }
+            uint64_t *keys = hmem + (loc * nrows + ri) * k;
+            heap4_sort_asc(keys, k);
+            topk_write_sorted(keys, j->topk, j->k_bits, j->is_bipolar,
+                              (uint32_t *)j->out_val + q * j->topk,
+                              j->out_idx + q * j->topk);
+        }
+    }
+}
+
+typedef struct topk_l1_job {
+    const uint32_t *a;
+    const uint32_t *b;
+    void *out_val;
+    uint32_t *out_idx;
+    uint32_t *ap;
+    uint32_t *b_ring;
+    uint8_t *l1_bufs;
+    uint64_t *keys_mem;
+    size_t l1_stride, keys_stride;
+    size_t mb, n, k_bits, k_words, sc, nstrips, pwords, topk;
+    size_t blocks, b_mid;
+    uint32_t init_ham, last_mask;
+    int has_rem, is_bipolar, use_u16, b_shared;
+    uint32_t parts, npack, live, at_once;
+    padded_atomic_size b_ready[2];
+    padded_atomic_size eng_b_done[2];
+    padded_atomic_u32 b_pack_cnt[2];
+} topk_l1_job;
+
+static void topk_l1_worker(void *ctx, uint32_t tid)
+{
+    topk_l1_job *j = ctx;
+    if (j->npack > 0u && j->at_once != j->live) {
+        if (tid == 0u) {
+            topk_square_serial_l1(j->ap, j->b, j->out_val, j->out_idx, j->mb,
+                                  j->n, j->k_bits, j->k_words, j->sc, j->topk,
+                                  j->init_ham, j->has_rem, j->last_mask,
+                                  j->is_bipolar, j->use_u16, 0, j->b_ring,
+                                  j->l1_bufs, j->keys_mem, 0u, j->blocks);
+        }
+        return;
+    }
+
+    if (j->npack == 0u) {
+        if (tid >= j->parts) {
+            return;
+        }
+        const size_t b0 =
+            j->parts == 1u ? 0u : (tid == 0u ? 0u : j->b_mid);
+        const size_t b1 =
+            j->parts == 1u ? j->blocks : (tid == 0u ? j->b_mid : j->blocks);
+        if (b0 < b1) {
+            uint32_t *bp =
+                j->b_shared ? j->b_ring : (j->b_ring + (size_t)tid * j->pwords);
+            topk_square_serial_l1(
+                j->ap, j->b, j->out_val, j->out_idx, j->mb, j->n, j->k_bits,
+                j->k_words, j->sc, j->topk, j->init_ham, j->has_rem,
+                j->last_mask, j->is_bipolar, j->use_u16, j->b_shared, bp,
+                j->l1_bufs + (size_t)tid * j->l1_stride,
+                j->keys_mem + (size_t)tid * j->keys_stride, b0, b1);
+        }
+        return;
+    }
+
+    const size_t sc = j->sc;
+    const size_t kw = j->k_words;
+    const size_t nstrips = j->nstrips;
+    const size_t pwords = j->pwords;
+    const size_t step = j->use_u16 ? TOPK_L1_COLS : TOPK_TILE_COLS;
+
+    if (tid >= 2u) {
+        const uint32_t psl = tid - 2u;
+        for (size_t s = 0; s < nstrips; s++) {
+            if (s >= 2u) {
+                wait_ge_size(&j->eng_b_done[0].v, s - 1u);
+                wait_ge_size(&j->eng_b_done[1].v, s - 1u);
+            }
+            const size_t slot = s & 1u;
+            const size_t jc = s * sc;
+            const size_t snc = j->n - jc < sc ? j->n - jc : sc;
+            size_t lo, hi;
+            panel0_slice(snc, psl, j->npack, SQUARE, &lo, &hi);
+            if (lo < hi) {
+                pack_u32_neon_panel(j->b + (jc + lo) * kw, kw, hi - lo, 0u, kw,
+                                    SQUARE, j->has_rem, j->last_mask,
+                                    j->b_ring + slot * pwords + lo * kw);
+            }
+            if (atomic_fetch_add_explicit(&j->b_pack_cnt[slot].v, 1u,
+                                          memory_order_acq_rel) +
+                    1u ==
+                j->npack) {
+                atomic_store_explicit(&j->b_pack_cnt[slot].v, 0u,
+                                      memory_order_relaxed);
+                atomic_store_explicit(&j->b_ready[slot].v, s + 1u,
+                                      memory_order_release);
+            }
+        }
+        return;
+    }
+
+    const size_t b0 = tid == 0u ? 0u : j->b_mid;
+    const size_t b1 = tid == 0u ? j->b_mid : j->blocks;
+    const size_t nloc = b1 - b0;
+    uint8_t *l1_buf = j->l1_bufs + (size_t)tid * j->l1_stride;
+    uint64_t *kbase = j->keys_mem + (size_t)tid * j->keys_stride;
+    const size_t q_total = nloc * SQUARE;
+    topk_state stack_sts[512];
+    uint32_t stack_thr[512];
+    topk_state *sts = stack_sts;
+    uint32_t *thr = stack_thr;
+    int heap_meta = 0;
+    if (q_total > 512u) {
+        sts = malloc(q_total * sizeof(topk_state));
+        thr = malloc(q_total * sizeof(uint32_t));
+        if (sts != NULL && thr != NULL) {
+            heap_meta = 1;
+        } else {
+            free(sts);
+            free(thr);
+            sts = NULL;
+            thr = NULL;
+        }
+    }
+    if (sts != NULL) {
+        for (size_t i = 0; i < q_total; i++) {
+            sts[i] = (topk_state){kbase + i * j->topk, (uint32_t)j->topk, 0u,
+                                  UINT32_MAX};
+            thr[i] = j->use_u16 ? 0u : UINT32_MAX;
+        }
+    }
+    for (size_t s = 0; s < nstrips; s++) {
+        const size_t slot = s & 1u;
+        wait_ge_size(&j->b_ready[slot].v, s + 1u);
+        const uint32_t *panel = j->b_ring + slot * pwords;
+        const size_t jc = s * sc;
+        const size_t snc = j->n - jc < sc ? j->n - jc : sc;
+        if (sts != NULL) {
+            for (size_t blk = b0; blk < b1; blk++) {
+                const size_t r0 = blk * SQUARE;
+                const uint32_t rows =
+                    (uint32_t)(j->mb - r0 < SQUARE ? j->mb - r0 : SQUARE);
+                const size_t loc = blk - b0;
+                const uint32_t *ap = j->ap + blk * SQUARE * kw;
+                for (size_t off = 0; off < snc; off += step) {
+                    const size_t vc = snc - off < step ? snc - off : step;
+                    if (j->use_u16) {
+                        uint16_t *b16 = (uint16_t *)l1_buf;
+                        sme_drain_32x_u16(ap, panel + off * kw, kw, vc, b16,
+                                          TOPK_L1_STRIDE);
+                        neon_scan_u16_rows(b16, 0u, rows, vc, TOPK_L1_STRIDE,
+                                           (uint32_t)(jc + off), j->init_ham,
+                                           (uint32_t)j->topk,
+                                           sts + loc * SQUARE,
+                                           thr + loc * SQUARE);
+                    } else {
+                        uint32_t *b32 = (uint32_t *)l1_buf;
+                        sme_drain_32x_u32(ap, panel + off * kw, kw, j->init_ham,
+                                          rows, vc, b32, TOPK_TILE_COLS);
+                        neon_scan_u32_dist_rows(
+                            b32, rows, vc, TOPK_TILE_COLS, (uint32_t)(jc + off),
+                            (uint32_t)j->topk, sts + loc * SQUARE,
+                            thr + loc * SQUARE);
+                    }
+                }
+            }
+        }
+        atomic_store_explicit(&j->eng_b_done[tid].v, s + 1u,
+                              memory_order_release);
+    }
+    if (sts != NULL) {
+        for (size_t blk = b0; blk < b1; blk++) {
+            const size_t r0 = blk * SQUARE;
+            const uint32_t rows =
+                (uint32_t)(j->mb - r0 < SQUARE ? j->mb - r0 : SQUARE);
+            const size_t loc = blk - b0;
+            for (uint32_t r = 0; r < rows; r++) {
+                uint64_t *kptr = kbase + (loc * SQUARE + r) * j->topk;
+                heap4_sort_asc(kptr, (uint32_t)j->topk);
+                topk_write_sorted(kptr, j->topk, j->k_bits, j->is_bipolar,
+                                  (uint32_t *)j->out_val + (r0 + r) * j->topk,
+                                  j->out_idx + (r0 + r) * j->topk);
+            }
+        }
+        if (heap_meta) {
+            free(sts);
+            free(thr);
+        }
+    }
+}
+
+static bm_status topk_run_square_batch(const uint32_t *a, const uint32_t *b,
+                                       void *out_val, uint32_t *out_idx,
+                                       size_t mb, size_t n, size_t k_bits,
+                                       size_t k_words, size_t topk, int has_rem,
+                                       uint32_t last_mask, int is_bipolar,
+                                       uint32_t threads)
+{
+    const size_t blocks = (mb + SQUARE - 1u) / SQUARE;
+    const size_t b_mid = blocks / 2u;
+    const int use_u16 = k_words <= TOPK_U16_MAX_KW;
+    const uint32_t pcores = perf_core_count();
+    const double b_bytes = (double)n * (double)k_words * 4.0;
+    const double mn = (double)mb * (double)n;
+
+    // Choose strip size sc aligned to TOPK_TILE_COLS = 256 so each B-ring slot
+    // stays <= ~2-3 MiB (comfortably L2-resident across 4 slots).
+    size_t sc = (524288u / k_words) & ~(size_t)(TOPK_TILE_COLS - 1u);
+    if (k_words == 96u) {
+        sc = 8192u;
+    }
+    if (sc < TOPK_TILE_COLS) {
+        sc = TOPK_TILE_COLS;
+    }
+    if (sc > 16384u) {
+        sc = 16384u;
+    }
+    if (sc > n) {
+        sc = n;
+    }
+    const size_t nstrips = (n + sc - 1u) / sc;
+    const size_t panel_cols = ((sc + SQUARE - 1u) / SQUARE) * SQUARE;
+    const size_t pwords = panel_cols * k_words;
+
+    // Path 5A: Async 2-SME + 2..6 NEON consumer ring + 1..4 B-packers (v7).
+    const int allow_v7 =
+        use_u16 && k_words <= TOPK_V7_MAX_KW && blocks >= 2u && n >= 2048u &&
+        mn >= 262144.0 && pcores >= 8u && BM_SME_MAX_THREADS >= 9u &&
+        (threads == 0u || threads >= 8u);
+
+    if (allow_v7) {
+        // 8 active threads (2 SME producers + 2 cluster-local NEON consumers +
+        // 4 B-packers) exceed one 5-core P-cluster so XNU keeps both P-clusters
+        // populated while needing only 2 critical cores per cluster (P + C),
+        // guaranteeing intra-cluster L2 locality even under 5+3 splits.
+        uint32_t ncons = 1u;
+        uint32_t npack = 4u;
+        if (k_words < 24u && blocks >= 4u &&
+            !(blocks <= 3u && b_bytes >= (double)(4u << 20))) {
+            ncons = 2u;
+            npack = 2u;
+        }
+        const uint32_t live = 2u + 2u * ncons + npack;
+        const int do_pair = (n >= 4096u && mn * (double)k_bits >= 2.0e10);
+
+        size_t total_chunks = 0u;
+        for (size_t s = 0; s < nstrips; s++) {
+            const size_t jc = s * sc;
+            const size_t snc = n - jc < sc ? n - jc : sc;
+            total_chunks += (snc + TOPK_TILE_COLS - 1u) / TOPK_TILE_COLS;
+        }
+
+        const size_t ap_bytes =
+            topk_align128(blocks * SQUARE * k_words * sizeof(uint32_t));
+        const size_t b_ring_bytes =
+            topk_align128(TOPK_B_SLOTS * pwords * sizeof(uint32_t));
+        const size_t rings_bytes = topk_align128(2u * sizeof(topk_u16_ring));
+        const size_t max_nloc =
+            (blocks - b_mid > b_mid) ? (blocks - b_mid) : b_mid;
+        const size_t max_nrows = (SQUARE + ncons - 1u) / ncons;
+        const size_t max_q = max_nloc * max_nrows;
+        const size_t cons_stride =
+            topk_align128(max_q * topk * sizeof(uint64_t)) +
+            topk_align128(max_q * sizeof(topk_state)) +
+            topk_align128(max_q * sizeof(uint32_t));
+        const size_t fb_keys_bytes =
+            topk_align128(blocks * SQUARE * topk * sizeof(uint64_t));
+        size_t cons_total = cons_stride * (size_t)(2u * ncons);
+        if (cons_total < fb_keys_bytes) {
+            cons_total = fb_keys_bytes;
+        }
+
+        scratch_lease lease = scratch_acquire(ap_bytes + b_ring_bytes +
+                                              rings_bytes + cons_total);
+        if (lease.ptr == NULL) {
+            return BM_ERR_MEMORY;
+        }
+        uint8_t *ptr = (uint8_t *)lease.ptr;
+        uint32_t *ap = (uint32_t *)ptr;
+        ptr += ap_bytes;
+        uint32_t *b_ring = (uint32_t *)ptr;
+        ptr += b_ring_bytes;
+        topk_u16_ring *rings = (topk_u16_ring *)ptr;
+        ptr += rings_bytes;
+        uint8_t *cons_mem = ptr;
+
+        pack_u32_neon_panel(a, k_words, mb, 0u, k_words, SQUARE, has_rem,
+                            last_mask, ap);
+
+        topk_v7_job job = {
+            .a = a,
+            .b = b,
+            .out_val = out_val,
+            .out_idx = out_idx,
+            .ap = ap,
+            .b_ring = b_ring,
+            .rings = rings,
+            .cons_mem = cons_mem,
+            .cons_stride = cons_stride,
+            .mb = mb,
+            .n = n,
+            .k_bits = k_bits,
+            .k_words = k_words,
+            .sc = sc,
+            .nstrips = nstrips,
+            .total_chunks = total_chunks,
+            .pwords = pwords,
+            .topk = topk,
+            .blocks = blocks,
+            .b_mid = b_mid,
+            .init_ham = (uint32_t)(32ull * (uint64_t)k_words),
+            .last_mask = last_mask,
+            .has_rem = has_rem,
+            .is_bipolar = is_bipolar,
+            .do_pair = do_pair,
+            .ncons = ncons,
+            .npack = npack,
+            .live = live,
+            .at_once = 0u,
+        };
+        atomic_init(&job.pair_arrived.v, 0u);
+        atomic_init(&job.ping_turn.v, 0u);
+        atomic_init(&job.ping_val.v, 0u);
+        atomic_init(&job.roles_ready.v, 0u);
+        for (uint32_t s = 0; s < TOPK_B_SLOTS; s++) {
+            atomic_init(&job.b_ready[s].v, 0u);
+            atomic_init(&job.b_pack_cnt[s].v, 0u);
+        }
+        for (uint32_t e = 0; e < 2u; e++) {
+            atomic_init(&job.eng_b_done[e].v, 0u);
+            atomic_init(&rings[e].prod_seq.v, 0u);
+            for (uint32_t c = 0; c < TOPK_MAX_CONS; c++) {
+                atomic_init(&rings[e].cons_done[c].v, 0u);
+            }
+        }
+
+        pthread_override_t ov = pthread_override_qos_class_start_np(
+            pthread_self(), QOS_CLASS_USER_INTERACTIVE, 0);
+        bm_sme_pool_run_report(topk_v7_worker, &job, live, &job.at_once);
+        if (ov != NULL) {
+            pthread_override_qos_class_end_np(ov);
+        }
+        scratch_release(&lease);
+        return BM_OK;
+    }
+
+    // Path 5B: L1D-staged SME2 (1..2 SME engines + optional 1..2 B-packers).
+    const uint32_t max_eng = (threads == 1u) ? 1u : 2u;
+    const uint32_t parts = max_eng < blocks ? max_eng : (uint32_t)blocks;
+    uint32_t npack = 0u;
+    if (parts == 2u && nstrips >= 2u && n >= 2048u &&
+        b_bytes >= (double)(256u << 10) && pcores >= 4u &&
+        (threads == 0u || threads >= 3u)) {
+        npack = (threads == 0u || threads >= 4u) && b_bytes >= (double)(8u << 20)
+                    ? 2u
+                    : 1u;
+    }
+    const int b_shared = (npack == 0u && nstrips == 1u);
+    const uint32_t live = parts + npack;
+
+    const size_t ap_bytes =
+        topk_align128(blocks * SQUARE * k_words * sizeof(uint32_t));
+    const size_t b_slots = b_shared ? 1u : (npack > 0u ? 2u : (size_t)parts);
+    const size_t b_ring_bytes =
+        topk_align128(b_slots * pwords * sizeof(uint32_t));
+    const size_t l1_elem = use_u16
+                               ? (SQUARE * TOPK_L1_STRIDE * sizeof(uint16_t))
+                               : (SQUARE * TOPK_TILE_COLS * sizeof(uint32_t));
+    const size_t l1_stride = topk_align128(l1_elem);
+    const size_t l1_total = l1_stride * parts;
+    const size_t max_nloc =
+        parts == 1u ? blocks : ((blocks - b_mid > b_mid) ? (blocks - b_mid) : b_mid);
+    const size_t keys_stride =
+        topk_align128(max_nloc * SQUARE * topk * sizeof(uint64_t)) /
+        sizeof(uint64_t);
+    size_t keys_total_bytes = keys_stride * sizeof(uint64_t) * parts;
+    const size_t fb_keys_bytes =
+        topk_align128(blocks * SQUARE * topk * sizeof(uint64_t));
+    if (keys_total_bytes < fb_keys_bytes) {
+        keys_total_bytes = fb_keys_bytes;
+    }
+
+    scratch_lease lease =
+        scratch_acquire(ap_bytes + b_ring_bytes + l1_total + keys_total_bytes);
+    if (lease.ptr == NULL) {
+        return BM_ERR_MEMORY;
+    }
+    uint8_t *ptr = (uint8_t *)lease.ptr;
+    uint32_t *ap = (uint32_t *)ptr;
+    ptr += ap_bytes;
+    uint32_t *b_ring = (uint32_t *)ptr;
+    ptr += b_ring_bytes;
+    uint8_t *l1_bufs = ptr;
+    ptr += l1_total;
+    uint64_t *keys_mem = (uint64_t *)ptr;
+
+    pack_u32_neon_panel(a, k_words, mb, 0u, k_words, SQUARE, has_rem, last_mask,
+                        ap);
+    if (b_shared) {
+        pack_u32_neon_panel(b, k_words, n, 0u, k_words, SQUARE, has_rem,
+                            last_mask, b_ring);
+    }
+
+    topk_l1_job job = {
+        .a = a,
+        .b = b,
+        .out_val = out_val,
+        .out_idx = out_idx,
+        .ap = ap,
+        .b_ring = b_ring,
+        .l1_bufs = l1_bufs,
+        .keys_mem = keys_mem,
+        .l1_stride = l1_stride,
+        .keys_stride = keys_stride,
+        .mb = mb,
+        .n = n,
+        .k_bits = k_bits,
+        .k_words = k_words,
+        .sc = sc,
+        .nstrips = nstrips,
+        .pwords = pwords,
+        .topk = topk,
+        .blocks = blocks,
+        .b_mid = b_mid,
+        .init_ham = (uint32_t)(32ull * (uint64_t)k_words),
+        .last_mask = last_mask,
+        .has_rem = has_rem,
+        .is_bipolar = is_bipolar,
+        .use_u16 = use_u16,
+        .b_shared = b_shared,
+        .parts = parts,
+        .npack = npack,
+        .live = live,
+        .at_once = 0u,
+    };
+    for (uint32_t s = 0; s < 2u; s++) {
+        atomic_init(&job.b_ready[s].v, 0u);
+        atomic_init(&job.eng_b_done[s].v, 0u);
+        atomic_init(&job.b_pack_cnt[s].v, 0u);
+    }
+
+    if (live == 1u) {
+        job.at_once = 1u;
+        topk_l1_worker(&job, 0u);
+    } else {
+        bm_sme_pool_run_report(topk_l1_worker, &job, live, &job.at_once);
+    }
+
+    scratch_release(&lease);
+    return BM_OK;
+}
+
+static bm_status bgemm_topk_run(const uint32_t *a, const uint32_t *b,
+                                void *out_val, uint32_t *out_idx, size_t m,
+                                size_t n, size_t k_bits, size_t topk,
+                                int is_bipolar, uint32_t threads)
+{
+    if (a == NULL || b == NULL || out_val == NULL || out_idx == NULL) {
+        return BM_ERR_ARG;
+    }
+    if (m == 0u || n == 0u || k_bits == 0u || topk == 0u || topk > n ||
+        n > (size_t)UINT32_MAX || k_bits > (size_t)INT32_MAX ||
+        threads > BM_SME_MAX_THREADS) {
+        return BM_ERR_ARG;
+    }
+    if (m > SIZE_MAX - WIDE_COLS || n > SIZE_MAX - WIDE_COLS) {
+        return BM_ERR_ARG;
+    }
+    const size_t k_words = (k_bits + 31u) / 32u;
+    if (m > SIZE_MAX / sizeof(uint32_t) / k_words ||
+        n > SIZE_MAX / sizeof(uint32_t) / k_words ||
+        m > SIZE_MAX / sizeof(uint64_t) / topk) {
+        return BM_ERR_ARG;
+    }
+
+    const size_t a_bytes = m * k_words * sizeof(uint32_t);
+    const size_t b_bytes = n * k_words * sizeof(uint32_t);
+    const size_t out_bytes = m * topk * sizeof(uint32_t);
+    if (topk_ranges_overlap(out_val, out_bytes, out_idx, out_bytes) ||
+        topk_ranges_overlap(out_val, out_bytes, a, a_bytes) ||
+        topk_ranges_overlap(out_val, out_bytes, b, b_bytes) ||
+        topk_ranges_overlap(out_idx, out_bytes, a, a_bytes) ||
+        topk_ranges_overlap(out_idx, out_bytes, b, b_bytes)) {
+        return BM_ERR_ARG;
+    }
+
+    if (!bm_sme_bi32_present()) {
+        return BM_ERR_UNSUPPORTED;
+    }
+
+    const uint32_t rem_bits = (uint32_t)(k_bits & 31u);
+    const int has_rem = rem_bits != 0u;
+    const uint32_t last_mask = has_rem ? ((1u << rem_bits) - 1u) : 0xffffffffu;
+
+    // Path 1: Ultra-thin m <= 4 -> multi-threaded NEON vcntq_u8 + fused Top-K.
+    if (m <= NEON_THIN_MAX) {
+        return topk_run_neon_thin(a, b, out_val, out_idx, m, n, k_bits, k_words,
+                                  topk, has_rem, last_mask, is_bipolar,
+                                  threads);
+    }
+
+    // Path 2: Multi-pass k_words > KCMAX (k_bits > 65536) -> L2-tiled u32.
+    if (k_words > KCMAX) {
+        return topk_run_multipass(a, b, out_val, out_idx, m, n, k_bits, k_words,
+                                  topk, has_rem, last_mask, is_bipolar,
+                                  threads);
+    }
+
+    // Path 3 & Path 4: Thin/medium m <= 48 -> N-split SME2 (wide 16x64 for
+    // 5..16, square 32x32 for 17..48) with 2-way merge.
+    if (m <= 48u) {
+        return topk_run_nsplit(a, b, out_val, out_idx, m, n, k_bits, k_words,
+                               topk, has_rem, last_mask, is_bipolar, threads);
+    }
+
+    // Path 5: Core batch M-row-split SME2 (m >= 49). Super-batch M when
+    // pre-packed A + heap keys would exceed the L2/scratch budget.
+    const size_t per_row_bytes =
+        k_words * sizeof(uint32_t) + topk * sizeof(uint64_t);
+    size_t max_mb = m;
+    if (per_row_bytes > 0u && m > TOPK_A_BATCH_BYTES / per_row_bytes) {
+        max_mb = (TOPK_A_BATCH_BYTES / per_row_bytes) & ~(size_t)(2u * SQUARE - 1u);
+        if (max_mb < 2u * SQUARE) {
+            max_mb = 2u * SQUARE;
+        }
+    }
+    for (size_t m0 = 0; m0 < m; m0 += max_mb) {
+        const size_t mb = m - m0 < max_mb ? m - m0 : max_mb;
+        bm_status st = topk_run_square_batch(
+            a + m0 * k_words, b, (uint32_t *)out_val + m0 * topk,
+            out_idx + m0 * topk, mb, n, k_bits, k_words, topk, has_rem,
+            last_mask, is_bipolar, threads);
+        if (st != BM_OK) {
+            return st;
+        }
+    }
+    return BM_OK;
+}
+
+bm_status bm_sme_hamming_topk(const uint32_t *a, const uint32_t *b,
+                              uint32_t *out_dist, uint32_t *out_idx, size_t m,
+                              size_t n, size_t k_bits, size_t topk,
+                              uint32_t threads)
+{
+    return bgemm_topk_run(a, b, out_dist, out_idx, m, n, k_bits, topk, 0,
+                          threads);
+}
+
+bm_status bm_sme_bgemm_topk(const uint32_t *a, const uint32_t *b,
+                            int32_t *out_dot, uint32_t *out_idx, size_t m,
+                            size_t n, size_t k_bits, size_t topk,
+                            uint32_t threads)
+{
+    return bgemm_topk_run(a, b, out_dot, out_idx, m, n, k_bits, topk, 1,
+                          threads);
+}
