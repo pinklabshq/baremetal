@@ -24,6 +24,7 @@ typedef struct sdpa_gpu_params {
     uint32_t causal;
     uint32_t q_blocks;
     uint32_t splits;
+    uint32_t kv_stride;
 } sdpa_gpu_params;
 
 // Prefill FlashAttention kernel for FP16 and BF16:
@@ -56,6 +57,7 @@ static const char sdpa_prefill_st_msl[] =
     "    uint causal;\n"
     "    uint q_blocks;\n"
     "    uint splits;\n"
+    "    uint kv_stride;\n"
     "};\n"
     "static inline void tg_load_fast(device const T *base, threadgroup T *dst,\n"
     "                                uint k0, uint tid) {\n"
@@ -118,8 +120,8 @@ static const char sdpa_prefill_st_msl[] =
     "    if (q0 >= p.nq) return;\n"
     "    uint sg_q0 = q0 + sg_id * WM;\n"
     "    device const T *q_base = Q + ((size_t)b * p.hq + hq_idx) * p.nq * FA_D;\n"
-    "    device const T *k_base = K + ((size_t)b * p.hkv + hkv_idx) * p.nkv * FA_D;\n"
-    "    device const T *v_base = V + ((size_t)b * p.hkv + hkv_idx) * p.nkv * FA_D;\n"
+    "    device const T *k_base = K + ((size_t)b * p.hkv + hkv_idx) * p.kv_stride * FA_D;\n"
+    "    device const T *v_base = V + ((size_t)b * p.hkv + hkv_idx) * p.kv_stride * FA_D;\n"
     "    device T *o_base = O + ((size_t)b * p.hq + hq_idx) * p.nq * FA_D;\n"
     "    threadgroup T smem_k[FA_BC * LDKV];\n"
     "    threadgroup T smem_v[FA_BC * LDKV];\n"
@@ -462,6 +464,7 @@ static const char sdpa_prefill_f32_msl[] =
     "    uint causal;\n"
     "    uint q_blocks;\n"
     "    uint splits;\n"
+    "    uint kv_stride;\n"
     "};\n"
     "kernel void sdpa_prefill_f32(\n"
     "    device const T *Q [[buffer(0)]],\n"
@@ -503,8 +506,8 @@ static const char sdpa_prefill_f32_msl[] =
     "    uint d0 = sg_d * WD;\n"
     "    uint m0 = q0 + sg_m * WM;\n"
     "    device const T *q_base = Q + ((size_t)b * p.hq + hq_idx) * p.nq * FA_D;\n"
-    "    device const T *k_base = K + ((size_t)b * p.hkv + hkv_idx) * p.nkv * FA_D;\n"
-    "    device const T *v_base = V + ((size_t)b * p.hkv + hkv_idx) * p.nkv * FA_D;\n"
+    "    device const T *k_base = K + ((size_t)b * p.hkv + hkv_idx) * p.kv_stride * FA_D;\n"
+    "    device const T *v_base = V + ((size_t)b * p.hkv + hkv_idx) * p.kv_stride * FA_D;\n"
     "    device T *o_base = O + ((size_t)b * p.hq + hq_idx) * p.nq * FA_D;\n"
     "    threadgroup float smem_buf[BUF_FLOATS];\n"
     "    threadgroup float smem_p[FA_BR * LDP];\n"
@@ -890,6 +893,7 @@ static const char sdpa_decode_msl[] =
     "    uint causal;\n"
     "    uint q_blocks;\n"
     "    uint splits;\n"
+    "    uint kv_stride;\n"
     "};\n"
     "kernel void sdpa_decode_part(\n"
     "    device const T *Q [[buffer(0)]],\n"
@@ -936,8 +940,8 @@ static const char sdpa_decode_msl[] =
     "    float4 acc[G_TILE];\n"
     "    #pragma unroll\n"
     "    for (uint g = 0; g < G_TILE; g++) { m_st[g] = -INFINITY; l_st[g] = 0.0f; acc[g] = float4(0.0f); }\n"
-    "    device const T *k_base = K + ((size_t)b * p.hkv + hkv_idx) * p.nkv * DEC_D;\n"
-    "    device const T *v_base = V + ((size_t)b * p.hkv + hkv_idx) * p.nkv * DEC_D;\n"
+    "    device const T *k_base = K + ((size_t)b * p.hkv + hkv_idx) * p.kv_stride * DEC_D;\n"
+    "    device const T *v_base = V + ((size_t)b * p.hkv + hkv_idx) * p.kv_stride * DEC_D;\n"
     "    uint k = k_start + sg_id;\n"
     "    constexpr uint stride = NSG * UNROLL;\n"
     "    for (; k < k_end && (k_end - k) > NSG * (UNROLL - 1); k += stride) {\n"
@@ -1108,7 +1112,8 @@ static int decode_scratch_layout(const bm_sdpa_desc *desc, uint32_t splits,
     return 0;
 }
 
-bm_status bm_sdpa_plan_make(const bm_sdpa_desc *desc, bm_sdpa_plan *plan_out)
+bm_status bm_sdpa_plan_make_strided(const bm_sdpa_desc *desc,
+                                    uint32_t kv_stride, bm_sdpa_plan *plan_out)
 {
     if (desc == NULL) {
         return BM_ERR_ARG;
@@ -1134,10 +1139,15 @@ bm_status bm_sdpa_plan_make(const bm_sdpa_desc *desc, bm_sdpa_plan *plan_out)
         desc->seq_kv > (uint32_t)INT32_MAX) {
         return BM_ERR_ARG;
     }
+    if (kv_stride != 0u &&
+        (kv_stride < desc->seq_kv || kv_stride > (uint32_t)INT32_MAX)) {
+        return BM_ERR_ARG;
+    }
     if (desc->causal != 0 && desc->seq_q > desc->seq_kv) {
         return BM_ERR_ARG;
     }
 
+    uint32_t eff_stride = (kv_stride != 0u) ? kv_stride : desc->seq_kv;
     size_t elem_size = (desc->dtype == BM_SDPA_F32) ? 4u : 2u;
     size_t q_bytes = 0, kv_bytes = 0;
     if (mul_size_overflow((size_t)desc->batch, (size_t)desc->heads_q,
@@ -1149,7 +1159,7 @@ bm_status bm_sdpa_plan_make(const bm_sdpa_desc *desc, bm_sdpa_plan *plan_out)
     }
     if (mul_size_overflow((size_t)desc->batch, (size_t)desc->heads_kv,
                           &kv_bytes) ||
-        mul_size_overflow(kv_bytes, (size_t)desc->seq_kv, &kv_bytes) ||
+        mul_size_overflow(kv_bytes, (size_t)eff_stride, &kv_bytes) ||
         mul_size_overflow(kv_bytes, (size_t)desc->head_dim, &kv_bytes) ||
         mul_size_overflow(kv_bytes, elem_size, &kv_bytes)) {
         return BM_ERR_ARG;
@@ -1247,6 +1257,11 @@ bm_status bm_sdpa_plan_make(const bm_sdpa_desc *desc, bm_sdpa_plan *plan_out)
         *plan_out = plan;
     }
     return BM_OK;
+}
+
+bm_status bm_sdpa_plan_make(const bm_sdpa_desc *desc, bm_sdpa_plan *plan_out)
+{
+    return bm_sdpa_plan_make_strided(desc, 0u, plan_out);
 }
 
 @interface BMSDPAEngine : NSObject
@@ -1498,16 +1513,17 @@ bm_status bm_sdpa_prepare(bm_sdpa_engine *engine, const bm_sdpa_desc *desc)
     }
 }
 
-bm_status bm_sdpa_encode(bm_sdpa_engine *engine, void *command_buffer,
-                         const bm_sdpa_desc *desc, void *q_buf, void *k_buf,
-                         void *v_buf, void *o_buf)
+bm_status bm_sdpa_encode_strided(bm_sdpa_engine *engine, void *command_buffer,
+                                 const bm_sdpa_desc *desc, uint32_t kv_stride,
+                                 void *q_buf, void *k_buf, void *v_buf,
+                                 void *o_buf)
 {
     if (engine == NULL || command_buffer == NULL || desc == NULL ||
         q_buf == NULL || k_buf == NULL || v_buf == NULL || o_buf == NULL) {
         return BM_ERR_ARG;
     }
     bm_sdpa_plan plan;
-    bm_status status = bm_sdpa_plan_make(desc, &plan);
+    bm_status status = bm_sdpa_plan_make_strided(desc, kv_stride, &plan);
     if (status != BM_OK) {
         return status;
     }
@@ -1536,6 +1552,7 @@ bm_status bm_sdpa_encode(bm_sdpa_engine *engine, void *command_buffer,
         par.inv_scale_log2_6 = 6.0f / scale_log2;
         par.causal = desc->causal ? 1u : 0u;
         par.splits = plan.splits;
+        par.kv_stride = (kv_stride != 0u) ? kv_stride : desc->seq_kv;
 
         if (plan.mode == BM_SDPA_MODE_DECODE) {
             id<MTLComputePipelineState> p_part = nil;
@@ -1620,9 +1637,17 @@ bm_status bm_sdpa_encode(bm_sdpa_engine *engine, void *command_buffer,
     return BM_OK;
 }
 
-bm_status bm_sdpa_run(bm_sdpa_engine *engine, const bm_sdpa_desc *desc,
-                      void *q_buf, void *k_buf, void *v_buf, void *o_buf,
-                      double *gpu_ns_out)
+bm_status bm_sdpa_encode(bm_sdpa_engine *engine, void *command_buffer,
+                         const bm_sdpa_desc *desc, void *q_buf, void *k_buf,
+                         void *v_buf, void *o_buf)
+{
+    return bm_sdpa_encode_strided(engine, command_buffer, desc, 0u, q_buf,
+                                  k_buf, v_buf, o_buf);
+}
+
+bm_status bm_sdpa_run_strided(bm_sdpa_engine *engine, const bm_sdpa_desc *desc,
+                              uint32_t kv_stride, void *q_buf, void *k_buf,
+                              void *v_buf, void *o_buf, double *gpu_ns_out)
 {
     if (engine == NULL || desc == NULL || q_buf == NULL || k_buf == NULL ||
         v_buf == NULL || o_buf == NULL) {
@@ -1635,8 +1660,8 @@ bm_status bm_sdpa_run(bm_sdpa_engine *engine, const bm_sdpa_desc *desc,
             return BM_ERR_METAL;
         }
         bm_status status =
-            bm_sdpa_encode(engine, (__bridge void *)cb, desc, q_buf, k_buf,
-                           v_buf, o_buf);
+            bm_sdpa_encode_strided(engine, (__bridge void *)cb, desc, kv_stride,
+                                   q_buf, k_buf, v_buf, o_buf);
         if (status != BM_OK) {
             return status;
         }
@@ -1664,4 +1689,12 @@ bm_status bm_sdpa_run(bm_sdpa_engine *engine, const bm_sdpa_desc *desc,
         }
     }
     return BM_OK;
+}
+
+bm_status bm_sdpa_run(bm_sdpa_engine *engine, const bm_sdpa_desc *desc,
+                      void *q_buf, void *k_buf, void *v_buf, void *o_buf,
+                      double *gpu_ns_out)
+{
+    return bm_sdpa_run_strided(engine, desc, 0u, q_buf, k_buf, v_buf, o_buf,
+                               gpu_ns_out);
 }

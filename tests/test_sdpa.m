@@ -413,13 +413,49 @@ static void test_plan_and_validation(void)
     CHECK(bm_sdpa_plan_make(&dec_mq, &plan) == BM_OK);
     CHECK(plan.mode == BM_SDPA_MODE_DECODE && plan.splits >= 1u);
 
+    // Strided KV-cache planning and validation.
+    bm_sdpa_plan p_contig = {0}, p_zero = {0}, p_same = {0}, p_strided = {0};
+    CHECK(bm_sdpa_plan_make(&dec4, &p_contig) == BM_OK);
+    CHECK(bm_sdpa_plan_make_strided(&dec4, 0u, &p_zero) == BM_OK);
+    CHECK(bm_sdpa_plan_make_strided(&dec4, dec4.seq_kv, &p_same) == BM_OK);
+    CHECK(memcmp(&p_contig, &p_zero, sizeof p_contig) == 0);
+    CHECK(memcmp(&p_contig, &p_same, sizeof p_contig) == 0);
+    CHECK(bm_sdpa_plan_make_strided(&dec4, 8192u, &p_strided) == BM_OK);
+    CHECK(bm_sdpa_plan_make_strided(&dec4, 8192u, NULL) == BM_OK);
+    CHECK(p_strided.mode == p_contig.mode);
+    CHECK(p_strided.splits == p_contig.splits);
+    CHECK(p_strided.q_bytes == p_contig.q_bytes);
+    CHECK(p_strided.o_bytes == p_contig.o_bytes);
+    CHECK(p_strided.scratch_bytes == p_contig.scratch_bytes);
+    CHECK(p_strided.kv_bytes == (size_t)8 * 8192 * 128 * 2);
+
+    // Invalid kv_stride values: 0 < kv_stride < seq_kv, > INT32_MAX, overflow.
+    CHECK(bm_sdpa_plan_make_strided(NULL, 8192u, &p_strided) == BM_ERR_ARG);
+    CHECK(bm_sdpa_plan_make_strided(&dec4, 1u, &p_strided) == BM_ERR_ARG);
+    CHECK(bm_sdpa_plan_make_strided(&dec4, dec4.seq_kv - 1u, &p_strided) ==
+          BM_ERR_ARG);
+    CHECK(bm_sdpa_plan_make_strided(&dec4, (uint32_t)INT32_MAX + 1u,
+                                    &p_strided) == BM_ERR_ARG);
+    bm_sdpa_desc ovf_s = base;
+    ovf_s.batch = 1000000u;
+    ovf_s.heads_q = 1000000u;
+    ovf_s.heads_kv = 1000000u;
+    ovf_s.seq_q = 1u;
+    ovf_s.seq_kv = 1u;
+    CHECK(bm_sdpa_plan_make_strided(&ovf_s, (uint32_t)INT32_MAX, &p_strided) ==
+          BM_ERR_ARG);
+
     // Engine NULL pointer safety.
     CHECK(bm_sdpa_create(NULL, NULL, NULL) == BM_ERR_ARG);
     bm_sdpa_free(NULL);
     CHECK(bm_sdpa_prepare(NULL, &base) == BM_ERR_ARG);
     CHECK(bm_sdpa_encode(NULL, NULL, &base, NULL, NULL, NULL, NULL) ==
           BM_ERR_ARG);
+    CHECK(bm_sdpa_encode_strided(NULL, NULL, &base, 256u, NULL, NULL, NULL,
+                                 NULL) == BM_ERR_ARG);
     CHECK(bm_sdpa_run(NULL, &base, NULL, NULL, NULL, NULL, NULL) == BM_ERR_ARG);
+    CHECK(bm_sdpa_run_strided(NULL, &base, 256u, NULL, NULL, NULL, NULL,
+                              NULL) == BM_ERR_ARG);
 }
 
 static void run_case_hw(bm_sdpa_engine *eng, id<MTLDevice> dev,
@@ -498,6 +534,112 @@ static void run_case_hw(bm_sdpa_engine *eng, id<MTLDevice> dev,
             verify_vs_cpu(d, bq.contents, bk.contents, bv.contents, bo.contents,
                           tag, full_check);
         }
+    }
+}
+
+static void poison_nan(bm_sdpa_dtype dtype, void *dst, size_t count)
+{
+    if (dtype == BM_SDPA_F32) {
+        uint32_t *p = (uint32_t *)dst;
+        for (size_t i = 0; i < count; i++) {
+            p[i] = 0x7fc00000u;
+        }
+    } else if (dtype == BM_SDPA_F16) {
+        uint16_t *p = (uint16_t *)dst;
+        for (size_t i = 0; i < count; i++) {
+            p[i] = 0x7e00u;
+        }
+    } else {
+        uint16_t *p = (uint16_t *)dst;
+        for (size_t i = 0; i < count; i++) {
+            p[i] = 0x7fc0u;
+        }
+    }
+}
+
+static void run_case_strided_hw(bm_sdpa_engine *eng, id<MTLDevice> dev,
+                                const bm_sdpa_desc *d, uint32_t kv_stride,
+                                int full_check, const char *tag)
+{
+    @autoreleasepool {
+        bm_sdpa_plan plan_c = {0}, plan_s = {0};
+        CHECK(bm_sdpa_plan_make(d, &plan_c) == BM_OK);
+        CHECK(bm_sdpa_plan_make_strided(d, kv_stride, &plan_s) == BM_OK);
+        if (bm_sdpa_plan_make_strided(d, kv_stride, &plan_s) != BM_OK) {
+            return;
+        }
+        uint32_t eff_stride = (kv_stride != 0u) ? kv_stride : d->seq_kv;
+        size_t elem_size = (d->dtype == BM_SDPA_F32) ? 4u : 2u;
+        size_t q_elems = (size_t)d->batch * d->heads_q * d->seq_q * d->head_dim;
+        size_t kv_elems_c =
+            (size_t)d->batch * d->heads_kv * d->seq_kv * d->head_dim;
+        size_t kv_elems_s =
+            (size_t)d->batch * d->heads_kv * eff_stride * d->head_dim;
+
+        id<MTLBuffer> bq =
+            [dev newBufferWithLength:plan_s.q_bytes
+                             options:MTLResourceStorageModeShared];
+        id<MTLBuffer> bk_s =
+            [dev newBufferWithLength:plan_s.kv_bytes
+                             options:MTLResourceStorageModeShared];
+        id<MTLBuffer> bv_s =
+            [dev newBufferWithLength:plan_s.kv_bytes
+                             options:MTLResourceStorageModeShared];
+        id<MTLBuffer> bo =
+            [dev newBufferWithLength:plan_s.o_bytes
+                             options:MTLResourceStorageModeShared];
+        void *k_contig = malloc(plan_c.kv_bytes);
+        void *v_contig = malloc(plan_c.kv_bytes);
+        CHECK(bq != nil && bk_s != nil && bv_s != nil && bo != nil &&
+              k_contig != NULL && v_contig != NULL);
+        if (!bq || !bk_s || !bv_s || !bo || !k_contig || !v_contig) {
+            free(k_contig);
+            free(v_contig);
+            return;
+        }
+
+        fill_pattern(d->dtype, bq.contents, q_elems, 0x9e3779b9u ^ eff_stride,
+                     1.0f, 0.0f);
+        fill_pattern(d->dtype, k_contig, kv_elems_c, 0x2545f491u ^ eff_stride,
+                     1.0f, 0.0f);
+        fill_pattern(d->dtype, v_contig, kv_elems_c, 0x7f4a7c15u ^ eff_stride,
+                     1.0f, 0.0f);
+
+        // Poison the entire strided K/V buffers with NaN, then scatter only
+        // active [0, seq_kv) positions per (batch, head_kv). Any out-of-range
+        // read into [seq_kv, kv_stride) immediately taints O with NaN.
+        poison_nan(d->dtype, bk_s.contents, kv_elems_s);
+        poison_nan(d->dtype, bv_s.contents, kv_elems_s);
+        size_t row_bytes = (size_t)d->seq_kv * d->head_dim * elem_size;
+        for (uint32_t bi = 0; bi < d->batch; bi++) {
+            for (uint32_t hi = 0; hi < d->heads_kv; hi++) {
+                size_t head_idx = (size_t)bi * d->heads_kv + hi;
+                size_t src_off = head_idx * row_bytes;
+                size_t dst_off =
+                    head_idx * (size_t)eff_stride * d->head_dim * elem_size;
+                memcpy((uint8_t *)bk_s.contents + dst_off,
+                       (const uint8_t *)k_contig + src_off, row_bytes);
+                memcpy((uint8_t *)bv_s.contents + dst_off,
+                       (const uint8_t *)v_contig + src_off, row_bytes);
+            }
+        }
+        memset(bo.contents, 0xcd, plan_s.o_bytes);
+
+        CHECK(bm_sdpa_prepare(eng, d) == BM_OK);
+        double gpu_ns = -1.0;
+        bm_status st = bm_sdpa_run_strided(eng, d, kv_stride,
+                                           (__bridge void *)bq,
+                                           (__bridge void *)bk_s,
+                                           (__bridge void *)bv_s,
+                                           (__bridge void *)bo, &gpu_ns);
+        CHECK(st == BM_OK);
+        CHECK(gpu_ns > 0.0);
+        if (st == BM_OK) {
+            verify_vs_cpu(d, bq.contents, k_contig, v_contig, bo.contents, tag,
+                          full_check);
+        }
+        free(k_contig);
+        free(v_contig);
     }
 }
 
@@ -890,6 +1032,64 @@ static void test_hw(void)
                                  (__bridge void *)short_q,
                                  (__bridge void *)ok_kv, (__bridge void *)ok_kv,
                                  (__bridge void *)ok_q) == BM_ERR_ARG);
+            // Strided buffer-length rejection: contiguous-sized K/V must fail
+            // when kv_stride > seq_kv.
+            CHECK(bm_sdpa_run_strided(eng, &bd, 128u, (__bridge void *)ok_q,
+                                      (__bridge void *)ok_kv,
+                                      (__bridge void *)ok_kv,
+                                      (__bridge void *)ok_q,
+                                      NULL) == BM_ERR_ARG);
+            CHECK(bm_sdpa_encode_strided(eng, (__bridge void *)cb, &bd, 128u,
+                                         (__bridge void *)ok_q,
+                                         (__bridge void *)ok_kv,
+                                         (__bridge void *)ok_kv,
+                                         (__bridge void *)ok_q) == BM_ERR_ARG);
+            CHECK(bm_sdpa_run_strided(eng, &bd, bd.seq_kv - 1u,
+                                      (__bridge void *)ok_q,
+                                      (__bridge void *)ok_kv,
+                                      (__bridge void *)ok_kv,
+                                      (__bridge void *)ok_q,
+                                      NULL) == BM_ERR_ARG);
+        }
+
+        // 7. Zero-copy strided KV-cache parity with NaN-poisoned gap
+        //    [seq_kv, kv_stride) across all 3 dtypes, D=64/128, prefill
+        //    (causal & non-causal, GQA & batch>1) and split-KV decode.
+        for (int ti = 0; ti < 3; ti++) {
+            for (int di = 0; di < 2; di++) {
+                uint32_t D = dims[di];
+                float sc = 1.0f / sqrtf((float)D);
+                bm_sdpa_desc sp_nc = {2, 8, 2, 33, 65, D, sc, 0, dtypes[ti]};
+                bm_sdpa_desc sp_ca = {2, 8, 2, 33, 65, D, sc, 1, dtypes[ti]};
+                bm_sdpa_desc sp_dec = {2, 8, 2, 1, 65, D, sc, 1, dtypes[ti]};
+                char tag[96];
+                snprintf(tag, sizeof tag, "strided dtype=%d D=%u nc 65/256",
+                         (int)dtypes[ti], D);
+                run_case_strided_hw(eng, dev, &sp_nc, 256u, 1, tag);
+                snprintf(tag, sizeof tag, "strided dtype=%d D=%u ca 65/256",
+                         (int)dtypes[ti], D);
+                run_case_strided_hw(eng, dev, &sp_ca, 256u, 1, tag);
+                snprintf(tag, sizeof tag, "strided dtype=%d D=%u dec 65/256",
+                         (int)dtypes[ti], D);
+                run_case_strided_hw(eng, dev, &sp_dec, 256u, 1, tag);
+            }
+        }
+        // Long split-KV decode strided cases + kv_stride == 0 / == seq_kv.
+        const uint32_t dec_nkv[] = {17u, 65u, 513u, 1025u};
+        for (size_t i = 0; i < sizeof dec_nkv / sizeof dec_nkv[0]; i++) {
+            bm_sdpa_desc sd = {1, 8, 2, 1, dec_nkv[i], 128,
+                               1.0f / sqrtf(128.0f), 1, BM_SDPA_F16};
+            char tag[96];
+            snprintf(tag, sizeof tag, "strided dec F16 Nkv=%u/2048",
+                     dec_nkv[i]);
+            run_case_strided_hw(eng, dev, &sd, 2048u, 1, tag);
+        }
+        {
+            bm_sdpa_desc sd0 = {1, 8, 2, 17, 65, 128, 1.0f / sqrtf(128.0f), 1,
+                                BM_SDPA_F16};
+            run_case_strided_hw(eng, dev, &sd0, 0u, 1, "strided stride=0");
+            run_case_strided_hw(eng, dev, &sd0, sd0.seq_kv, 1,
+                                "strided stride=seq_kv");
         }
 
         bm_sdpa_free(eng);

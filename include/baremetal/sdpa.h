@@ -69,8 +69,19 @@ typedef struct bm_sdpa_plan {
 typedef struct bm_sdpa_engine bm_sdpa_engine;
 
 // Validates desc and computes the execution plan and minimum buffer byte
-// lengths. plan_out may be NULL when only validation is needed.
+// lengths for contiguous K/V ([batch, heads_kv, seq_kv, head_dim]).
+// plan_out may be NULL when only validation is needed.
 bm_status bm_sdpa_plan_make(const bm_sdpa_desc *desc, bm_sdpa_plan *plan_out);
+
+// Validates desc and kv_stride, computing the execution plan and minimum
+// buffer byte lengths for strided K/V ([batch, heads_kv, kv_stride, head_dim])
+// where only positions [0, desc->seq_kv) are read.
+// Passing kv_stride == 0 selects the contiguous stride desc->seq_kv; non-zero
+// kv_stride must satisfy desc->seq_kv <= kv_stride <= INT32_MAX.
+// plan_out may be NULL when only validation is needed.
+bm_status bm_sdpa_plan_make_strided(const bm_sdpa_desc *desc,
+                                    uint32_t kv_stride,
+                                    bm_sdpa_plan *plan_out);
 
 // Creates a Metal SDPA engine backed purely by custom Metal shaders (no MPS,
 // MPSGraph, or Accelerate compute). device and queue are bridged id<MTLDevice>
@@ -94,6 +105,16 @@ bm_status bm_sdpa_encode(bm_sdpa_engine *engine, void *command_buffer,
                          const bm_sdpa_desc *desc, void *q_buf, void *k_buf,
                          void *v_buf, void *o_buf);
 
+// Strided variant of bm_sdpa_encode for K/V buffers laid out as
+// [batch, heads_kv, kv_stride, head_dim] (kv_stride == 0 uses desc->seq_kv).
+// Only [0, desc->seq_kv) per KV head is read; trailing slots [seq_kv,
+// kv_stride) are never accessed. k_buf and v_buf lengths must meet or exceed
+// the kv_bytes reported by bm_sdpa_plan_make_strided.
+bm_status bm_sdpa_encode_strided(bm_sdpa_engine *engine, void *command_buffer,
+                                 const bm_sdpa_desc *desc, uint32_t kv_stride,
+                                 void *q_buf, void *k_buf, void *v_buf,
+                                 void *o_buf);
+
 // Encodes, commits, and waits for SDPA on the engine's command queue.
 // When gpu_ns_out is non-NULL, waits for command buffer completion and writes
 // (GPUEndTime - GPUStartTime) * 1e9 when available (0.0 otherwise).
@@ -102,6 +123,12 @@ bm_status bm_sdpa_encode(bm_sdpa_engine *engine, void *command_buffer,
 bm_status bm_sdpa_run(bm_sdpa_engine *engine, const bm_sdpa_desc *desc,
                       void *q_buf, void *k_buf, void *v_buf, void *o_buf,
                       double *gpu_ns_out);
+
+// Strided variant of bm_sdpa_run for K/V buffers laid out as
+// [batch, heads_kv, kv_stride, head_dim] (kv_stride == 0 uses desc->seq_kv).
+bm_status bm_sdpa_run_strided(bm_sdpa_engine *engine, const bm_sdpa_desc *desc,
+                              uint32_t kv_stride, void *q_buf, void *k_buf,
+                              void *v_buf, void *o_buf, double *gpu_ns_out);
 
 #ifdef __cplusplus
 }
