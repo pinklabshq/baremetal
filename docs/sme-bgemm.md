@@ -185,3 +185,115 @@ Selected survey highlights:
 - **Multi-pass huge depth (`k_bits = 131,073`)**: forces multiple `KCMAX = 2048`-word passes with `rem_bits = 1` and dirty padding bits across `bipolar`, `f32`, and `hamming`.
 - **Extremes, guards, and concurrency**: all-`0` / all-`1` extremes (`+k_bits`, `-k_bits`, `0`, `k_bits`), poison guard canaries flanking every output buffer, thread sweeps (`0, 1, 2, 3, 4, 10`), `BM_SME_MAX_THREADS`, busy-pool fallback, argument and overflow rejections (`BM_ERR_ARG`), and 6-thread concurrent stress clean under Release, Debug, ASan+UBSan, and ThreadSanitizer (`0` data races).
 - **Apple hardware parity (`bgemm_hw`)**: bit-for-bit agreement of `bm_sme_bgemm_f32` against `Accelerate cblas_sgemm` and `MPSMatrixMultiplication` (`FP16` and `Int8`) on `{-1, +1}` matrices.
+
+
+## Fused SME2 1-bit Top-K retrieval (`bm_sme_hamming_topk`, `bm_sme_bgemm_topk`)
+
+Exact fused 1-bit nearest-neighbor retrieval directly from SME2 `BMOPA` / `BMOPS` `ZA32` accumulators without ever materializing the $M \times N$ distance matrix:
+
+- `bm_status bm_sme_hamming_topk(const uint32_t *a, const uint32_t *b, uint32_t *out_dist, uint32_t *out_idx, size_t m, size_t n, size_t k_bits, size_t topk, uint32_t threads);`
+- `bm_status bm_sme_bgemm_topk(const uint32_t *a, const uint32_t *b, int32_t *out_dot, uint32_t *out_idx, size_t m, size_t n, size_t k_bits, size_t topk, uint32_t threads);`
+
+### Exact contract and memory footprint
+
+- **Canonical ordering and tie-breaking**: `bm_sme_hamming_topk` returns the `topk` smallest exact Hamming distances in ascending `(dist, idx)` order; `bm_sme_bgemm_topk` shares the identical core and returns the `topk` largest exact bipolar `{-1, +1}` dot products in descending `dot` / ascending `idx` order via `(int32_t)((int64_t)k_bits - 2ll * (int64_t)dist)`. Outputs are bit-for-bit invariant across every thread count `threads in 0..BM_SME_MAX_THREADS` and completely immune to arbitrary garbage bits in unused upper bits `[k_bits % 32 .. 31]`.
+- **Input validation and aliasing**: returns `BM_ERR_ARG` without touching `out_*` on `NULL` pointers, zero dimensions, `topk > n`, `n > UINT32_MAX`, `k_bits > INT32_MAX`, `threads > BM_SME_MAX_THREADS`, `size_t` overflow, or any byte-range overlap involving `out_dist`/`out_dot` and `out_idx` (while permitting `a == b` self-search).
+- **Zero `O(M * N)` allocation**: on `1024 x 1,048,576 x 1024` (`topk = 16`), an unchunked `uint32_t` distance matrix requires **4.0 GiB** (`4,294,967,296` bytes) and a `256 MiB` chunked GPU baseline still materializes `256 MiB` per pass. The fused SME2 Top-K engine streams `16,384`-column `B` panels through a 4-slot L2-resident ring (`8.0 MiB`) and drains `32 x 256` `uint16_t` tiles through two 32-slot rings (`1.15 MiB` total) into per-query 4-ary heaps (`0.13 MiB`) — **9.44 MiB total working set (`455x` smaller than `O(M * N)` and `27x` smaller than a `256 MiB` chunked matrix)**.
+
+### Hardware shootout findings on M4 Pro (macOS 27.2)
+
+1. **Streaming SVE filtering vs normal-mode NEON threshold rejection**: putting `svqsub_u16` / `svorr_u16` / `svptest_any` filtering directly on the SME2 producer thread stalls the SME pipeline and drops `1024x1048576x1024` throughput from `80+ TOPS` to `26–30 TOPS` (`~2.8x` slower). Keeping the two SME2 producers strictly on `BMOPA` + `svread_za32_u32_vg1x4` + `svuzp1_u16` + `svst1_u16` and offloading threshold-rejecting scans (`vmaxq_u16` over 2 interleaved rows -> single `vmaxvq_u16` branch -> `noinline` `vcgeq_u16` cold hit path) to normal-mode NEON cores sustains full dual-engine throughput.
+2. **Exact `uint16_t` narrowing and set-aliasing padding**: for `k_words <= 2047` (`k_bits <= 65,504`), raw XNOR-popcount sums satisfy `0 <= X <= 32 * 2047 = 65,504 <= 65,535`, so `svuzp1_u16` halves ring/L1D traffic with zero loss of precision. Using padded row stride `TOPK_PAD_STRIDE = 288` (`576` bytes) breaks 4 KiB L1D set aliasing on `256`-column tiles. At `k_words == 2048` (`k_bits == 65,536`, where `X = 65,536` overflows `uint16_t`), the engine automatically switches to exact `uint32_t` `BMOPS` staging; for `k_words > 2048` (`k_bits > 65,536`), an L2-tiled `256`-column multi-pass accumulator keeps scratch strictly `O(4 MiB + M * topk)`.
+3. **4-ary heap (`heap4`) and `topk == 1` argmin**: packing keys as `((uint64_t)dist << 32) | idx` makes canonical `(dist, idx)` comparison a single unsigned 64-bit integer compare. A cache-friendly 4-ary max-heap handles `topk = 2..100+` cleanly in L1D, while `topk == 1` on thin `m == 1` queries uses a pure register argmin loop.
+4. **Dual-cluster SME2 and L2 coherence pairing**: M4 Pro has two 5-core performance clusters (one SME2 engine and one 16 MiB L2 per cluster). Launching `<= 6` active threads lets XNU consolidate all non-SME threads onto one 5-core cluster, stranding the second SME producer alone and incurring `2x–3x` cross-cluster L2 snoop latency (`~35 ms` vs `~12.5 ms` consumer scan). Launching **8 active threads** (`2` SME producers + `2` NEON consumers + `4` B-packers for `k_words >= 24`, or `2` SME + `4` NEON consumers + `2` B-packers for `k_words < 24`) forces both clusters to stay populated while requiring only 2 critical cores (`P + C`) per cluster. On large calls (`M * N * k_bits >= 2e10`), a `~25 us` `cntfrq_el0`-normalized cache-line ping-pong partitions threads into same-cluster (`< 2400 ns` over 16 iterations, `~78 ns/iter`), opposite-cluster (`2400–5500 ns`, `~244 ns/iter`), and efficiency-core (`>= 5500 ns`) buckets, pairing each consumer onto its producer's L2 cache under a scoped `QOS_CLASS_USER_INTERACTIVE` override that restores the caller's original QoS on exit.
+5. **Apple macOS 27.2 `MPSGraph` `topK` findings**:
+   - At default `MPSGraphOptimizationLevel1`, fused FP16 `matrixMultiplication` + `topK` writes **packed 16-bit indices** (two `uint16_t` values per 32-bit word) into an output tensor whose `.dataType` still reports `MPSDataTypeInt32`, corrupting indices on small `N <= 1025` (reproduced on `17x1025x512` and `64x1024x256`) and on `1024x65536` chunks. `MPSGraphOptimizationLevel0` emits valid 32-bit indices; `bm vs sme.bgemm.topk` verifies every candidate during trial selection and automatically disqualifies any inaccurate candidate (`=inf`).
+   - Standalone `MPSGraph` FP16 `topK` returns unsorted, non-maximal `(val, idx)` tuples at `k = 32` under both `Level0` and `Level1` across `N in {1024, 1025, 2048, 4096}`, while `k = 16` is exact.
+   - `MPSGraph` GPU `topK` tie-breaking is non-canonical, and `Level1` is up to `3.6x` slower than `Level0` on `1024x1048576` chunks.
+
+### Five-path Top-K dispatch architecture
+
+1. **Path 1 (`m <= 4`)**: 10-core NEON `vcntq_u8` (`1x4` unrolled with register argmin for `m == 1, topk == 1`; `4x2` tiled for `m == 4`) with private `heap4` partitions and exact merge.
+2. **Path 2 (`k_words > 2048`, `m >= 5`)**: L2-tiled `256`-column multi-pass `uint32_t` Hamming accumulation reusing `square_panel` / `wide_panel_1x4` + NEON `vminq_u32` threshold rejection + `heap4`.
+3. **Paths 3 & 4 (`5 <= m <= 48`, `k_words <= 2048`)**: 2-engine SME2 `N`-split (`1x4` wide `16x64` for `5 <= m <= 16`, `2x2` square `32x32` for `17 <= m <= 48`) draining `1024`-column L1D-private `uint16_t` (or `256`-column `uint32_t`) stages with per-engine 2-slot B-rings, NEON packers, and exact 2-way merge.
+4. **Path 5A (`m >= 49`, `k_words <= 256`, large `M * N`)**: `M` super-batched (`<= 8 MiB` A + heaps) async 2-SME continuous `__arm_locally_streaming` producers + cluster-paired NEON consumers over 32-slot `PAD_STRIDE=288` `uint16_t` rings + 4-slot B-panel ring.
+5. **Path 5B (`m >= 49`, smaller shapes, explicit low thread counts, `k_words > 256`, or `k_words == 2048`)**: 1–2 SME engines with L1D-staged `1024`-column `uint16_t` / `256`-column `uint32_t` buffers and optional 2-slot B-ring packing (or shared pre-packed B for single-strip calls).
+
+### Head-to-head Top-K benchmarks (`--reps 12 --sweeps 5 --cold`, `topk = 16`)
+
+#### 1. `bm vs sme.hamming.topk` vs 10-Core Tiled NEON `vcntq_u8` + Fused Top-K
+
+Both sides consume identical 1-bit packed `uint32_t` inputs with zero `O(M * N)` allocation (`mismatches = 0`, `corrupt_caught = 1` on every shape):
+
+| Shape (`M x N x K_bits`) | 10T NEON hot | Ours hot | Hot ratio | Sweep ratios | Ours TOPS | 10T NEON cold | Ours cold | Cold ratio |
+| --- | ---: | ---: | ---: | --- | ---: | ---: | ---: | ---: |
+| `1x65536x1024` | 18.27 us | **16.00 us** | **1.142x** | 1.032–1.291 | *(524 GB/s)* | 34.40 us | **31.92 us** | **1.078x** |
+| `16x65536x1024` | 220.8 us | **109.4 us** | **2.019x** | 1.966–2.135 | 19.6 | 250.6 us | **128.4 us** | **1.952x** |
+| `64x262144x1024` | 3.974 ms | **0.812 ms** | **4.891x** | 4.278–6.626 | 42.3 | 3.985 ms | **0.887 ms** | **4.493x** |
+| `256x262144x1024` | 13.896 ms | **2.205 ms** | **6.302x** | 6.052–6.534 | 62.3 | 13.883 ms | **2.139 ms** | **6.489x** |
+| `1024x262144x1024` | 51.918 ms | **8.366 ms** | **6.206x** | 5.695–6.533 | 65.7 | 51.934 ms | **8.251 ms** | **6.294x** |
+| `256x1048576x1024` | 55.542 ms | **7.330 ms** | **7.577x** | 6.765–7.607 | **75.0** | 55.577 ms | **7.326 ms** | **7.586x** |
+| `1024x1048576x1024` | 209.267 ms | **36.043 ms** | **5.806x** | 5.548–5.993 | 61.0 | 209.662 ms | **39.426 ms** | **5.318x** |
+| `256x262144x3072` | 37.459 ms | **4.534 ms** | **8.262x** | 6.819–8.434 | **91.0** | 37.436 ms | **4.478 ms** | **8.360x** |
+
+Across all 8 retrieval shapes, `bm_sme_hamming_topk` beats 10-core NEON `vcntq_u8` + fused Top-K by **1.14x–8.26x** hot (**1.08x–8.36x** cold) while using **2.5x–8.8x less total CPU time**, reaching **92.1 TOPS** cold (**91.0 TOPS** hot) on `256x262144x3072`.
+
+#### 2. `bm vs sme.bgemm.topk` vs Fastest Exact Apple Chunked Engine
+
+Each shape races `bm_sme_bgemm_topk` against chunked (`M * chunk_n * 4 <= 256 MiB`) `MPSGraph` compiled executables (`mpsg.f16.topk.l1.ev` and `mpsg.f16.topk.l0.ev`), `MPSMatrixMultiplication` (`mps.f16.topk.ev` and `mps.i8.topk.ev` + vectorized CPU Top-K), and `Accelerate` (`cblas.topk`), with symmetric `MTLSharedEvent` `.ev` spin-wait and automatic accuracy gating (`mismatches = 0`, `corrupt_caught = 1` on every shape):
+
+| Shape (`M x N x K_bits`) | Fastest Exact Apple | Base hot | Ours hot | Hot ratio | Sweep ratios | Ours TOPS | Base cold | Ours cold | Cold ratio |
+| --- | --- | ---: | ---: | ---: | --- | ---: | ---: | ---: | ---: |
+| `1x65536x1024` | `mps.f16.topk.ev` | 631.5 us | **20.00 us** | **31.575x** | 30.55–37.64 | *(419 GB/s)* | 627.4 us | **37.19 us** | **16.870x** |
+| `16x65536x1024` | `mps.f16` / `mpsg.l0` | 2.549 ms | **114.5 us** | **22.259x** | 21.12–23.30 | 18.8 | 2.546 ms | **133.9 us** | **19.022x** |
+| `64x262144x1024` | `mpsg.l0` / `mps.f16` | 13.651 ms | **0.909 ms** | **15.022x** | 14.14–21.48 | 37.8 | 13.631 ms | **0.802 ms** | **17.003x** |
+| `256x262144x1024` | `mps.f16.topk.ev` | 29.128 ms | **2.166 ms** | **13.450x** | 12.29–14.03 | 63.5 | 29.119 ms | **2.172 ms** | **13.408x** |
+| `1024x262144x1024` | `mps.f16.topk.ev` | 92.134 ms | **8.349 ms** | **11.036x** | 10.89–11.07 | 65.8 | 92.101 ms | **8.299 ms** | **11.097x** |
+| `256x1048576x1024` | `mps.f16.topk.ev` | 116.196 ms | **7.343 ms** | **15.824x** | 15.52–15.97 | **74.9** | 117.222 ms | **7.214 ms** | **16.248x** |
+| `1024x1048576x1024` | `mps.f16.topk.ev` | 371.668 ms | **37.410 ms** | **9.935x** | 9.72–10.29 | 58.8 | 371.671 ms | **36.381 ms** | **10.216x** |
+| `256x262144x3072` | `mps.f16.topk.ev` | 81.702 ms | **4.399 ms** | **18.574x** | 17.62–19.12 | **93.8** | 81.682 ms | **4.481 ms** | **18.229x** |
+
+Across all 8 shapes, `bm_sme_bgemm_topk` runs **9.94x to 31.58x faster** hot (**10.22x to 19.02x** cold) than Apple's fastest exact GPU/CPU engine, reaching **93.8 TOPS** on `256x262144x3072` (`18.57x`) and **15.82x–16.25x** on `256x1048576x1024` (`74.9–76.2 TOPS`). On `1024x262144x1024` and `1024x1048576x1024`, `mpsg.f16.topk.l1.ev` was automatically disqualified by the accuracy check due to the macOS 27.2 packed-`Int16` index bug on `65,536`-column chunks.
+
+### `topk` sweep (`k_bits = 1024`, 10-rep median, quiet standalone calls)
+
+| `topk` | `256x262144x1024` median | `256x262144` TOPS | `256x262144` qps | `1024x1048576x1024` median | `1024x1048576` TOPS | `1024x1048576` qps |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `1` | **1.971 ms** | **69.73** | 129,874 | **25.335 ms** | **86.80** | 40,418 |
+| `8` | **1.957 ms** | **70.24** | 130,833 | **26.339 ms** | **83.49** | 38,878 |
+| `16` | **2.200 ms** | 62.48 | 116,376 | **27.409 ms** | **80.23** | 37,360 |
+| `32` | **2.767 ms** | 49.68 | 92,534 | **29.772 ms** | 73.86 | 34,394 |
+| `64` | **3.671 ms** | 37.43 | 69,727 | **33.903 ms** | 64.86 | 30,204 |
+| `100` | **4.936 ms** | 27.85 | 51,868 | **38.649 ms** | 56.90 | 26,495 |
+
+### 30-second sustained thermal hold (`1024 x 1,048,576 x 1024`, `topk = 16`)
+
+Continuous back-to-back calls over `30.02 s` on live M4 Pro silicon:
+
+- **Completed calls / queries**: `1,040` calls = **`1,064,960` exact 1M-vector RAG queries** (**`35,480.4` queries/s**).
+- **Throughput**: start median **`27.36 ms` (`80.39 TOPS`)**, end median **`27.53 ms` (`79.87 TOPS`)**, overall median **`27.51 ms` (`79.93 TOPS`)**, `p10 = 27.30 ms`, `p90 = 30.35 ms`, mean **`76.19 TOPS`**.
+- **Thermal retention (`kept = end_tops / start_tops`)**: **`0.994` (`99.4%`)**.
+
+### 20-shape seeded random survey (`seed = 80`, vs 10-core NEON `vcntq_u8` + Top-K)
+
+Twenty pseudorandom shapes spanning `M in [1, 768]`, `N in [65, 262144]`, `k_bits in [31, 8192]` (including ragged non-32-bit depths `31` and `127` and prime `M`/`N`), and `topk in [1, 100]`:
+
+- **Exactness**: **`20 / 20` bit-for-bit PASS** on both `bm_sme_hamming_topk` and `bm_sme_bgemm_topk`.
+- **Speedup vs 10-core NEON**: **`2.73x` geomean**, **`17 / 20` wins**, peaking at **`11.04x` (`76.38 TOPS`)** on `768x32768x1536 (topk=1)`, **`8.99x`** on `17x65x3072 (topk=4)`, and **`8.01x` (`58.02 TOPS`)** on `64x131072x8192 (topk=100)`.
+- **Sub-1.0x cases (`3 / 20`)**: `64x1025x256 (topk=100, 0.58x)`, `11x8192x256 (topk=100, 0.57x)`, and `768x1025x3072 (topk=64, 0.95x)`. All three combine small `N` or tiny `k_bits = 256` with high `topk / N` ratios (`6%–10%` of the corpus entering the heap), where 10-core NEON distributes heap churn across 10 cores vs 2 SME consumers; the absolute delta is `80–88 us`.
+
+### Untouched regression controls (interleaved A/B vs `origin/main`)
+
+Existing dense paths in `src/sme_bgemm.c` are untouched and show zero regression (`--reps 12 --sweeps 3`):
+
+| Control | `origin/main` | `bm_sme_*_topk` branch | Delta |
+| --- | ---: | ---: | ---: |
+| `sme.hamming 4096x4096x32768` | 11.559 ms | **11.548 ms** | **-0.10%** |
+| `sme.bgemm 2048x2048x2048` | 292.77 us (`9.016x`) | **293.23 us** (`8.979x`) | **+0.16%** |
+
+### Top-K verification coverage (`tests/test_bgemm.m`)
+
+- **Arguments, overflow, and aliasing**: `NULL` pointers, zero dimensions, `topk == 0`, `topk > n`, `k_bits > INT32_MAX`, `threads > BM_SME_MAX_THREADS`, `size_t` overflow, and overlapping `out_dist`/`out_idx`/`a`/`b` buffers leave pre-poisoned outputs untouched; `a == b` self-search succeeds.
+- **Adversarial tie-breaking and worst-case churn**: all-zero, all-`k_bits`, and mid-distance all-tie corpora verify exact `[0, 1, ..., topk-1]` index order; strictly descending corpora force worst-case heap churn on every vector.
+- **Exhaustive ragged shapes & `topk` sweep**: 132 odd/prime `(m, n, k_bits)` combinations across `topk in {1, 2, 7, 16, 32, 64, 100, n}`, dirty upper tail bits (`0xffffffff`, random garbage), exact `uint16_t` narrowing boundary (`k_bits in {65504, 65505, 65535, 65536}` including all-zero `X = 65536` vectors), multi-pass huge depth (`k_bits in {65537, 70000, 131073}`), thread-count invariance (`0, 1, 2, 4, 8, 9, 10, BM_SME_MAX_THREADS`), and exact Hamming-to-bipolar consistency.
+- **Hardware & concurrency gates (`bgemm_hw`)**: `64 x 262,144 x 1024 (topk=16)` large-N RAG verification, `MPSGraph` `Level0` parity on `64x4096x1024 (k=16)` and `17x1025x512 (k=16)` (`0` mismatches), and 4-caller concurrent stress clean under Release, Debug, ASan+UBSan, and ThreadSanitizer (`0` data races).
