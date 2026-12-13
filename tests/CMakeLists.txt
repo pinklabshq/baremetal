@@ -444,3 +444,19 @@ target_link_libraries(test_bgemm PRIVATE
 set_tests_properties(test_bgemm PROPERTIES SKIP_RETURN_CODE 77)
 add_test(NAME bgemm_hw COMMAND test_bgemm hw)
 set_tests_properties(bgemm_hw PROPERTIES LABELS hw)
+
+# End-to-end quantized W4A16 Transformer layer checks cover descriptor
+# validation and bit-exact host weight concatenation (non-hw), plus
+# double-precision reference, multi-step autoregressive KV-cache equivalence,
+# GPU vs whole-machine hetero parity, 2-layer single-command-buffer chaining,
+# MPSGraph parity, and private/undersized buffer rejection (hw).
+bm_add_test(test_transformer SOURCES test_transformer.m)
+target_compile_options(test_transformer PRIVATE
+  $<$<COMPILE_LANGUAGE:OBJC>:-fobjc-arc>)
+target_link_libraries(test_transformer PRIVATE
+  "-framework Metal"
+  "-framework MetalPerformanceShaders"
+  "-framework MetalPerformanceShadersGraph"
+  "-framework Foundation")
+add_test(NAME transformer_hw COMMAND test_transformer hw)
+set_tests_properties(transformer_hw PROPERTIES LABELS hw TIMEOUT 300)
