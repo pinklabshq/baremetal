@@ -171,8 +171,9 @@ bm_status vs_qgemm_prepare(const vs_request *request, vs_pair *pair,
                            char *message, size_t message_size);
 
 // Fused Metal GPU scaled dot-product attention (bm_sdpa: FlashAttention
-// prefill, causal, GQA, and split-KV FlashDecoding) raced head to head against
-// Apple's fastest MPSGraph scaledDotProductAttention path.
+// prefill, causal, GQA, split-KV FlashDecoding, PagedAttention, and quantized
+// Int8/Q4 KV-cache FlashDecoding) raced head to head against Apple's fastest
+// MPSGraph SDPA / gather / dequantizeTensor path.
 bm_status vs_sdpa_prepare(const vs_request *request, vs_pair *pair,
                           char *message, size_t message_size);
 

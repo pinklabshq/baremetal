@@ -59,6 +59,9 @@ typedef struct vs_case {
     "16x512x64 32x1024x128 32x2048x128 32x4096x128 32x2049x128"
 #define SDPA_GQA_SIZES "32x1024x128 32x2048x128 32x4096x128"
 #define SDPA_DECODE_SIZES "32x1024x128 32x4096x128 32x8192x128 32x16384x128"
+#define SDPA_PAGED_SIZES                                                       \
+    "32x4096x128 32x16384x128 32x32768x128 32x65536x128 32x131072x128"
+#define SDPA_PAGED_BATCH_SIZES "8x4096x128 16x4096x128 8x8192x128"
 #define MLOPS_RMS_GPU_SIZES                                                    \
     "1x4096 32x4096 512x4096 2048x4096 4096x4096 4096x8192"
 #define MLOPS_SOFTMAX_GPU_SIZES                                                \
@@ -223,6 +226,22 @@ static const vs_case cases[] = {
      "the fastest of MPSGraph GQA decode SDPA (4D, 5D, broadcast, executable) "
      "at Level1 and Level0",
      "bm_sdpa", SDPA_DECODE_SIZES, "4x64x64", vs_sdpa_prepare},
+    {"gpu.sdpa.paged.f16",
+     "the fastest of MPSGraph paged gather + SDPA (g2d/gnd at L1, L0, exec)",
+     "bm_sdpa_paged", SDPA_PAGED_SIZES, "4x64x64", vs_sdpa_prepare},
+    {"gpu.sdpa.kv8.f16",
+     "the fastest of MPSGraph Int8 dequantizeTensor + gather + SDPA "
+     "(dq+gather/gather+dq at L1, L0, exec)",
+     "bm_sdpa_paged (kv8)", SDPA_PAGED_SIZES, "4x64x64", vs_sdpa_prepare},
+    {"gpu.sdpa.kv4.f16",
+     "the fastest of MPSGraph UInt4 dequantizeTensor + gather + SDPA "
+     "(g2d/gnd at L1, L0, exec)",
+     "bm_sdpa_paged (kv4)", SDPA_PAGED_SIZES, "4x64x64", vs_sdpa_prepare},
+    {"gpu.sdpa.paged.batch.f16",
+     "the fastest of MPSGraph batched heterogeneous paged gather + masked SDPA "
+     "(g2d/gnd at L1, L0, exec)",
+     "bm_sdpa_paged (batch)", SDPA_PAGED_BATCH_SIZES, "2x64x64",
+     vs_sdpa_prepare},
     // Fused Transformer elementwise and reduction ops on Metal GPU (FP16) and
     // multi-threaded CPU NEON (FP32) against MPSGraph, MPS, and Accelerate.
     {"gpu.rmsnorm.f16",
