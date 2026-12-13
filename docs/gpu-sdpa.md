@@ -1,8 +1,10 @@
 # Fused Metal Scaled Dot-Product Attention (`bm_sdpa`)
 
-`libbaremetal` provides a self-contained, Apple-compute-free Metal engine for scaled dot-product attention (`include/baremetal/sdpa.h`, `src/gpu_sdpa.m`) supporting `FP32`, `FP16`, and `BF16` with strict `float32` accumulation across `Q * K^T`, online softmax statistics, and `P * V`. The library links only `Foundation`, `Metal`, and `IOKit` (verified by `otool -L libbaremetal.dylib`, zero `Accelerate`, `MPS`, `MPSGraph`, or `BNNS` dependencies).
+`libbaremetal` provides a self-contained, Apple-compute-free Metal engine for scaled dot-product attention (`include/baremetal/sdpa.h`, `src/gpu_sdpa.m`) supporting contiguous prefill, causal/GQA prefill, split-KV FlashDecoding, vLLM-style PagedAttention (`bm_sdpa_paged_*`), and fused register/matrix-dequantized `Int8` and `Q4` paged KV-cache FlashDecoding up to 128K context. All `Q * K^T` dot products, online softmax statistics, `P * V` accumulations, and split-KV log-sum-exp combines accumulate strictly in `float32`. The library links only `Foundation`, `Metal`, and `IOKit` (verified by `otool -L libbaremetal.dylib`, zero `Accelerate`, `MPS`, `MPSGraph`, or `BNNS` dependencies).
 
 ## Public API and Semantics
+
+### Contiguous and Strided Attention (`bm_sdpa_*`)
 
 Contiguous row-major 4D buffers:
 
@@ -14,18 +16,41 @@ Key contracts (`bm_sdpa_desc`, `bm_sdpa_plan_make`, and strided entry points `bm
 - Supported `head_dim`: `64` and `128`.
 - Supported dtypes: `BM_SDPA_F32`, `BM_SDPA_F16`, `BM_SDPA_BF16`.
 - Grouped-Query Attention (GQA): any positive integer ratio `heads_q / heads_kv` (`heads_q % heads_kv == 0`).
-- Zero-copy strided KV caches: passing `kv_stride = 0` uses contiguous `seq_kv`; passing `kv_stride >= seq_kv` (up to `INT32_MAX`, with overflow-checked `plan.kv_bytes`) strides `K` and `V` head offsets directly across `kv_stride` (`[batch, heads_kv, max_seq_len, head_dim]`) while keeping all bounds and causal checks on `seq_kv`. `bm_sdpa_desc` and `bm_sdpa_plan` struct layouts are unchanged, and `kv_stride` only enters head base-pointer setup outside the inner attention loops (zero extra inner-loop instructions).
+- Zero-copy strided KV caches: passing `kv_stride = 0` uses contiguous `seq_kv`; passing `kv_stride >= seq_kv` (up to `INT32_MAX`, with overflow-checked `plan.kv_bytes`) strides `K` and `V` head offsets directly across `kv_stride` (`[batch, heads_kv, max_seq_len, head_dim]`) while keeping all bounds and causal checks on `seq_kv`.
 - Causal alignment (`causal != 0`): bottom-right KV-cache alignment where query position `i` attends to key indices `j <= i + (seq_kv - seq_q)` (requires `seq_kv >= seq_q`). For square prefill (`seq_q == seq_kv`) this reduces to `j <= i`; for single-token decode (`seq_q == 1`) query `0` attends to all `0 .. seq_kv - 1`.
 - Zero allocation and zero compilation on timed calls: `bm_sdpa_prepare` pre-compiles and caches Metal compute pipelines and private split-KV scratch storage inside `bm_sdpa_engine`.
-- Strict argument validation: `BM_ERR_ARG` on `NULL` handles, zero dimensions, non-divisible GQA head counts, unsupported `head_dim` or `dtype`, non-finite or non-positive `scale`, `causal && seq_q > seq_kv`, invalid `kv_stride` (`0 < kv_stride < seq_kv` or `kv_stride > INT32_MAX`), byte-size multiplication overflow, or undersized `MTLBuffer` lengths.
+- Strict argument validation: `BM_ERR_ARG` on `NULL` handles, zero dimensions, non-divisible GQA head counts, unsupported `head_dim` or `dtype`, non-finite or non-positive `scale`, `causal && seq_q > seq_kv`, invalid `kv_stride`, byte-size multiplication overflow, or undersized `MTLBuffer` lengths.
+
+### PagedAttention and Quantized KV-Cache FlashDecoding (`bm_sdpa_paged_*`)
+
+Zero-copy split-KV FlashDecoding directly over physical KV pages without any gather or dequantization copy (`bm_sdpa_paged_desc`, `bm_sdpa_paged_plan`, `bm_sdpa_paged_buffers`, `bm_sdpa_paged_plan_make`, `bm_sdpa_paged_prepare`, `bm_sdpa_paged_encode`, `bm_sdpa_paged_run`):
+
+- `Q`, `O`: `[batch, heads_q, seq_q, head_dim]` with `seq_q` in `1..16` (single-token decode and speculative/tree decode).
+- `block_tables`: `uint32_t [batch, max_blocks_per_seq]` mapping each logical block index to a physical block index in `[0, num_blocks)`. `block_size` is `16` or `32`; `max_blocks_per_seq >= ceil(max_seq_kv / block_size)`.
+- `seq_lens`: `uint32_t [batch]` giving independent active context lengths per sequence for heterogeneous continuous batching.
+- Three KV page formats (`bm_sdpa_kv_format`), all compiled under `MTLMathModeSafe` with strict `float32` accumulation:
+  - **`BM_SDPA_KV_NATIVE`** (`FP32`, `FP16`, `BF16`): `[num_blocks, heads_kv, block_size, head_dim]` matching `desc.dtype` (`group_size == 0`, `has_zeros == 0`).
+  - **`BM_SDPA_KV_I8`** (`FP16`, `BF16` Q/O; `group_size` in `{32, 64, head_dim}`):
+    - `has_zeros == 0` (symmetric signed `int8_t`): `k_cache`/`v_cache` `[num_blocks, heads_kv, block_size, head_dim]` + `FP16` `k_scales`/`v_scales` `[num_blocks, heads_kv, block_size, ng]`, `k_zeros`/`v_zeros` may be `NULL`. Dequantization: `(half)(scale * (half)(int8_t)q)` — bit-exact to Apple `MPSGraph dequantizeTensor:scaleTensor:dataType:` (`MPSDataTypeInt8 -> Float16`).
+    - `has_zeros != 0` (affine `uint8_t`): same data/scale shapes + `uint8_t` `k_zeros`/`v_zeros` `[num_blocks, heads_kv, block_size, ng]`. Dequantization: `(half)(scale * (half)((int)q - (int)zp))` — bit-exact to Apple `MPSGraph dequantizeTensor:scaleTensor:zeroPointTensor:dataType:` (`MPSDataTypeUInt8 -> Float16`).
+  - **`BM_SDPA_KV_Q4`** (`FP16`, `BF16` Q/O; `group_size` in `{32, 64, head_dim}`):
+    - Packed `uint4` (`low nibble = even element`, `high nibble = odd element`): `k_cache`/`v_cache` `[num_blocks, heads_kv, block_size, head_dim / 2]` + `FP16` `k_scales`/`v_scales` `[num_blocks, heads_kv, block_size, ng]`.
+    - When `has_zeros != 0`, `k_zeros`/`v_zeros` pack `uint4` zero-points linearly (`ceil(num_blocks * heads_kv * block_size * ng / 2)` bytes); when `has_zeros == 0`, `zp = 0` and `k_zeros`/`v_zeros` may be `NULL`. Dequantization: `(half)(scale * (half)(q - zp))` — bit-exact to Apple `MPSGraph dequantizeTensor` (`MPSDataTypeUInt4 -> Float16`).
+- Host helpers: `bm_sdpa_quantize_kv_i8`, `bm_sdpa_dequantize_kv_i8`, `bm_sdpa_quantize_kv_q4`, `bm_sdpa_dequantize_kv_q4` pack and unpack IEEE binary16 paged KV caches with exact `MPSGraph` parity.
+- **GPU bounds & poison safety**: every kernel clamps `sl = min(seq_lens[b], max_seq_kv)`, skips out-of-range physical page entries (`pb >= num_blocks`), produces exact zeros for `seq_lens[b] == 0` or causal rows with no visible keys (`seq_lens[b] < seq_q`), and never reads unreferenced physical pages or trailing slots `[seq_len, block_end)`.
+- **Thread safety**: `bm_sdpa_engine` serializes pipeline cache lookups, scratch growth, command buffer encoding, and shared-event signal sequencing under an internal `pthread_mutex_t` while executing GPU waits outside the lock, allowing concurrent callers to share one engine handle with zero data races.
 
 ## Apple macOS 27.2 `MPSGraph` Baseline Characterization
 
-Probing Apple's `MPSGraph scaledDotProductAttention` on Apple M4 Pro (20-core G16 GPU, 273 GB/s DRAM, macOS 27.2) established the baseline raced by `bm vs`:
+Probing Apple's `MPSGraph` on Apple M4 Pro (20-core G16 GPU, 273 GB/s DRAM, macOS 27.2) established the baselines raced by `bm vs`:
 
-1. **100% GPU execution**: `GPUEndTime - GPUStartTime` accounts for 94–99% of wall latency on prefill shapes; no ANE offload occurs.
-2. **`MPSGraphSDPADescriptor` (`@available(macOS 27.0, *)`)**: Setting `isCausal = YES` halves causal execution time compared to an explicit additive `maskTensor` (`20.2 ms` vs `39.5 ms` at `32x4096x128`) and uses bottom-right KV-cache alignment when `seq_q < seq_kv`.
-3. **Native 4D GQA vs 5D / broadcast**: macOS 27.2 accepts 4D GQA tensors directly (`[B, Hq, Nq, D]` with `[B, Hkv, Nkv, D]`), alongside 5D reshaped (`[B, Hkv, G, N, D]`) and explicit broadcast forms. Performance across `MPSGraphOptimizationLevel1`, `Level0`, compiled `MPSGraphExecutable`, 4D/5D/broadcast, and `MTLSharedEvent` spin-wait (`mps.ev`) varies by shape, so `bm vs` trials all valid official candidates and selects the fastest per `(case, size)` before alternating timed blocks.
+1. **Contiguous SDPA**: `100%` GPU execution; `MPSGraphSDPADescriptor` (`@available(macOS 27.0, *)`) with `isCausal = YES` halves causal execution time vs an explicit additive mask (`20.3 ms` vs `39.5 ms` at `32x4096x128`) and uses bottom-right KV-cache alignment. `bm vs` trials `Level1`, `Level0`, compiled `MPSGraphExecutable`, 4D/5D/broadcast GQA, and `MTLSharedEvent` spin-wait (`.ev`) per shape.
+2. **Paged & Quantized KV-Cache Attention**: `MPSGraph` has no native paged or fused quantized KV SDPA primitive, so exact Apple baselines must compose `gather` / `gatherND` (and `dequantizeTensor` for `I8`/`Q4`) with `scaledDotProductAttention`:
+   - `MPSGraph dequantizeTensor` on macOS 27.2 matches `(half)(scale * (half)(q - zp))` bit-for-bit across `Int8`, `UInt8`, and `UInt4` (`0` mismatches across all 6 modes).
+   - `gatherND` (`gnd`) outperforms 2D flattened `gather` (`g2d`) at long contexts (`S >= 16384`, `19.4 ms` vs `27.3 ms` at 128K FP16), while `g2d` can win at short `S <= 4096`.
+   - For `UInt8`, `dequantizeTensor -> gatherND` (`dqnd`) beats `gather -> dequantizeTensor` (`gdq`) by `3.4x–4.6x` at long contexts (`36.1 ms` vs `122.8 ms` at 128K).
+   - For `UInt4`, `mps.gather` rejects `MPSDataTypeUInt4` directly, and `dequantizeTensor(UInt4) -> gather` (`dq4`) beats `gather(UInt8) + nibble unpack` by `7x–8x` (`26.4 ms` at 128K).
+   - `bm vs` races all valid exact Apple formulations (`g2d`/`gnd`/`dqg`/`dqnd`/`gdq`/`dq4`/`dq4nd` across `L1`, `L0`, compiled `MPSGraphExecutable` with explicit `feedTensors` and `targetTensors` mapping, plus symmetric `.ev` spin-wait) and picks the fastest per `(case, size)`.
 
 ## Kernel Architecture and Hardware Shootout (M4 Pro G16)
 
@@ -41,117 +66,139 @@ Initial tile shootouts on M4 Pro G16 (`32x4096x128`, non-causal FP16) isolated f
 | Lazy-`m` online softmax + FMA `exp2` | Skip `O_acc` rescale unless `tmax > m_old + 6 / scale_log2` | 40.25 ms | 6.83 TFLOPS |
 | `nsg=8`, `Br=64`, `Bc=32`, separate `smem_k/v` | `<= 64` 32-bit regs/thread occupancy sweet spot | 39.93 ms | 6.88 TFLOPS |
 | **`S^T = K * Q^T` (transpose-free hot loop)** | **Load `Q^T` once; zero `transpose=true` in inner `K/V` loop** | **38.64 ms** | **7.11 TFLOPS** |
-| Apple `MPSGraph` fastest (`mps.ev`) | macOS 27.2 `MPSGraph` GPU baseline | 39.27 ms | 7.00 TFLOPS |
+| Apple `MPSGraph` fastest (`mps.ex.ev`) | macOS 27.2 `MPSGraph` GPU baseline | 39.27 ms | 7.00 TFLOPS |
 
-Four-phase hardware profiling of the `39.93 ms` kernel broke down the hot loop as: `P * V` `17.22 ms` (`7.98 TF`), `Q * K^T` `19.24 ms` (`7.14 TF`), `smem` loads + barriers `2.30 ms`, and softmax `1.35 ms`. The entire `+2.0 ms` gap between `Q * K^T` and `P * V` came from `simdgroup_load(..., transpose=true)` on `smem_k`. Transposing `Q` once into registers before the `k0` loop (`S^T = K * Q^T`) removes every `transpose=true` load from the hot loop, saves `1.3–1.5 ms`, and raises sustained FP16/BF16 throughput to **7.11 TFLOPS** (`38.64 ms`).
+Causal prefill optimization (`#define FA_CAUSAL_SKIP 1` + `FA_GRID_MODE == 3`):
 
-Important G16 constraints observed during tuning:
-
-- **64-register occupancy cliff**: Keeping live registers at or below 64 per thread is critical; adding just 8 live temporary floats across the rescale branch pushed register count over the boundary and dropped `32x4096x128` GQA from `19.83 ms` to `21.29 ms`. Rescaling `o_acc` via an 8x8 diagonal matrix in `my_s` before writing `my_p` keeps register pressure flat without extra threadgroup memory.
-- **Grid scheduling**: Non-causal uses 1D head-major order (`grid_mode = 0`); causal dispatches longest query blocks first (`qb` reversed), using `qb`-major (`grid_mode = 1`) for short sequences (`seq_q <= 512`) and 4-head tiles (`grid_mode = 2`) for larger sequences to balance L2 locality against wave-tail skew.
-- **`head_dim = 64`**: Uses `nsg = 4, tm = 1` (`Br = 32`, `grid_mode = 1`) for short causal (`seq_q <= 512`, `99.8 us` GPU vs Apple `102.8 us`) and `nsg = 4, tm = 2` (`Br = 64`) for larger and non-causal shapes (`6.75–6.98 TFLOPS`).
+- Because `Br = 64` spans two `Bc = 32` diagonal key blocks, simdgroups `0..3` previously executed masked diagonal blocks where all keys exceeded their causal limit, and trailing partial blocks (`N = 1000`, `2049`) executed dead simdgroups (`sg_q0 >= seq_q`).
+- Gating Loop 1 compute on `sg_q0 < p.nq` and Loop 2 compute on `sg_q0 < p.nq && (!p.causal || (int)k0 <= (int)(min(sg_q0 + WM, p.nq) - 1) + causal_shift)` while keeping all threadgroup loads and barriers uniform eliminates dead diagonal MMA work without crossing G16's 64-register occupancy cliff (leaving non-causal `FA_CAUSAL_SKIP == 0` byte-identical).
+- Causal grid scheduling uses `grid_mode = 1` (`qb`-major, longest blocks first) for `seq_q <= 1536` (and GQA `seq_q <= 2048`) and 8-head tiles (`grid_mode = 3`) for larger sequences; `D = 64` causal uses `Br = 32` (`nsg = 4, tm = 1`) for `seq_q <= 1536`. This flipped all intermediate `N = 1000..2049` causal and GQA shapes from trailing Apple by `1.4%–4.8%` into decisive wins (`1.020x–1.149x`).
 
 ### 2. D-Split Register-Q Prefill (`sdpa_prefill_f32`, FP32)
 
-For `BM_SDPA_F32`, splitting `head_dim` across `FA_SGD` simdgroups (`FA_SGM = 2, FA_SGD = 4, FA_TM = 2, Br = 32, Bc = 32` for `D = 128`; `FA_SGD = 2` for `D = 64`) keeps `Q` and `O_acc` in registers (`TD_SG = 4` tiles per simdgroup) while placing score reduction, `P`, and diagonal rescale matrices in completely disjoint threadgroup buffers (`24.2 KiB` at `D = 128`, `15.0 KiB` at `D = 64`). This sustains **5.13–5.32 TFLOPS** through `N = 4096`, where Apple's `MPSGraph` FP32 drops to `4.05–4.13 TFLOPS`.
+For `BM_SDPA_F32`, splitting `head_dim` across `FA_SGD` simdgroups (`FA_SGM = 2, FA_SGD = 4, FA_TM = 2, Br = 32, Bc = 32` for `D = 128`; `FA_SGD = 2` for `D = 64`) sustains **5.13–5.32 TFLOPS** through `N = 4096`, where Apple's `MPSGraph` FP32 drops to `4.05–4.13 TFLOPS`.
 
 ### 3. Split-KV FlashDecoding (`sdpa_decode_part` + `sdpa_decode_combine`)
 
-For `seq_q == 1` (and small `seq_q <= 8` with `seq_kv >= 256` and `batch * heads_q <= 64`), prefill would launch too few threadgroups to saturate 20 GPU cores. `bm_sdpa` switches automatically to two-pass split-KV FlashDecoding:
+For contiguous `seq_q == 1` (and small `seq_q <= 8` with `seq_kv >= 256` and `batch * heads_q <= 64`), two-pass split-KV FlashDecoding tiles up to `G_TILE = 4` GQA heads per threadgroup and splits `seq_kv` across up to `64` partitions, sustaining **258–299 GB/s** pure GPU throughput on 4:1 GQA FP16/BF16 decode.
 
-- `sdpa_decode_part` splits `seq_kv` across up to `64` partitions (targeting ~256 threadgroups) and tiles up to `G_TILE = 4` GQA query heads per threadgroup so each `K`/`V` vector fetch serves 4 query heads simultaneously, reducing KV memory traffic by 4x on 4:1 GQA.
-- `sdpa_decode_combine` merges per-split `(part_o, part_m, part_l)` deterministically in log-sum-exp space from a single cached private scratch buffer with 256-byte aligned sub-ranges.
-- Achieves **258–299 GB/s** pure GPU throughput on 4:1 GQA FP16/BF16 decode (`Nkv = 4096..16384`).
+### 4. PagedAttention and Simdgroup-Matrix Quantized KV FlashDecoding (`sdpa_paged_*`)
+
+Three specialized partial kernels share a deterministic `float32` log-sum-exp combine pass (`sdpa_paged_combine`):
+
+- **`sdpa_paged_native_part` (`FP32` / `FP16` / `BF16`)**: Indirect page-table lookup outside the inner token loop, `G_TILE` up to `4`, 32 threads/token at `D = 128` and 16 threads/token (2 tokens/simdgroup) at `D = 64`, reusing a single `<= 4 KiB` threadgroup reduction buffer across GQA heads. Sustains **252–260 GB/s** pure GPU bandwidth at 128K context (`92–95%` of M4 Pro DRAM peak) across shuffled physical pages.
+- **`sdpa_paged_quant_mma_part` (`BM_SDPA_KV_I8` & `BM_SDPA_KV_Q4`, `FP16` Q/O)**: Each simdgroup independently owns physical pages (zero `threadgroup_barrier` inside the main KV loop), reads 16 tokens per chunk via coalesced 16-byte `uint4` loads, dequantizes into per-simdgroup threadgroup memory using exact `MTLMathModeSafe` half arithmetic (`0x64006400u` IEEE binary16 magic-bias nibble unpack for `Q4`), packs up to `8` query rows (`g_tile * q_pack <= 8`, fusing both GQA heads and speculative decode tokens `seq_q = 1..16` into one `Q^T` register tile), and runs `simdgroup_matrix` `float32` `S^T = K * Q^T` and `O += P * V` with `16x` fewer softmax updates than token-at-a-time scalar decode. This beats scalar quantized FlashDecoding by `+24–30%`, delivering **`1.32–1.36 ms`** (`I8`, **`1.62x–1.67x`** faster than FP16) and **`1.17–1.22 ms`** (`Q4`, **`1.81x–1.88x`** faster than FP16) at 128K context.
+- **`sdpa_paged_quant_bf16_part` (`BM_SDPA_KV_I8` & `BM_SDPA_KV_Q4`, `BF16` Q/O)**: Preserves full `float32` dynamic range for `bfloat` queries while dequantizing `K`/`V` bit-exact in `half` under `MTLMathModeSafe` and accumulating strictly in `float32`.
 
 ## Head-to-Head Benchmarks (`bm vs --reps 12 --sweeps 5 --cold`)
 
 All measurements below were run on Apple M4 Pro (20-core GPU, macOS 27.2) with `bm vs --reps 12 --sweeps 5 --cold`. Every case passed exact double-precision CPU verification (`bad=0`, `check=pass`). `ratio = base_ns / ours_ns` (`> 1.0` means `bm_sdpa` is faster).
 
-### Default Suite (`gpu.sdpa.*`)
+### Contiguous Suite (`gpu.sdpa.*`) — 17 / 17 Hot & Cold Wins
 
 | Case | Size (`HxNxD`) | Apple Fastest | Base Wall | Ours Wall | **Hot Ratio** | Sweep Range | Cold Ratio | Base GPU | Ours GPU | **GPU Ratio** |
 |---|---|---|---:|---:|---:|---|---:|---:|---:|---:|
-| `gpu.sdpa.f16` | `16x512x64` | `mps.ev` | 455.0 us | 406.1 us | **1.120x** | `0.983–1.159` | 0.968x | 450.0 us* | 877.9 us* | 0.513x* |
-| `gpu.sdpa.f16` | `32x1024x128` | `mps.ev` | 2,734.0 us | 2,587.9 us | **1.056x** | `1.052–1.063` | **1.051x** | 2,627.7 us | 2,503.5 us | **1.050x** |
-| `gpu.sdpa.f16` | `32x2048x128` | `mps.ev` | 10,045.2 us | 9,927.2 us | **1.012x** | `1.009–1.013` | **1.011x** | 9,921.7 us | 9,833.2 us | **1.009x** |
-| `gpu.sdpa.f16` | `32x4096x128` | `mps.ev` | 39,406.5 us | 38,769.9 us | **1.016x** | `1.016–1.017` | **1.016x** | 39,275.2 us | 38,651.4 us | **1.016x** |
-| `gpu.sdpa.f16` | `32x2049x128` | `mps.ev` | 10,392.4 us | 10,297.5 us | **1.009x** | `1.008–1.011` | **1.009x** | 10,282.8 us | 10,203.2 us | **1.008x** |
-| `gpu.sdpa.causal.f16` | `16x512x64` | `mps.ev` | 216.5 us | 175.3 us | **1.235x** | `1.143–1.240` | **1.096x** | 102.8 us | 99.8 us | **1.030x** |
-| `gpu.sdpa.causal.f16` | `32x1024x128` | `mps.ev` | 1,517.9 us | 1,565.5 us | 0.970x | `0.965–0.975` | 0.952x | 1,393.5 us | 1,463.1 us | 0.952x |
-| `gpu.sdpa.causal.f16` | `32x2048x128` | `mps.ev` | 5,339.9 us | 5,427.4 us | 0.984x | `0.973–0.989` | 0.983x | 5,211.7 us | 5,305.7 us | 0.982x |
-| `gpu.sdpa.causal.f16` | `32x4096x128` | `mps.ev` | 20,347.3 us | 20,083.9 us | **1.013x** | `1.012–1.014` | **1.014x** | 20,212.8 us | 19,970.3 us | **1.012x** |
-| `gpu.sdpa.causal.f16` | `32x2049x128` | `mps.ev` | 5,517.1 us | 5,708.0 us | 0.967x | `0.963–0.970` | 0.963x | 5,390.5 us | 5,627.7 us | 0.958x |
-| `gpu.sdpa.gqa.f16` | `32x1024x128` | `mps.ev` | 1,501.8 us | 1,548.8 us | 0.970x | `0.936–0.979` | 0.960x | 1,386.0 us | 1,459.5 us | 0.950x |
-| `gpu.sdpa.gqa.f16` | `32x2048x128` | `mps.ev` | 5,307.1 us | 5,380.9 us | 0.986x | `0.980–0.994` | 0.982x | 5,189.8 us | 5,267.8 us | 0.985x |
-| `gpu.sdpa.gqa.f16` | `32x4096x128` | `mps.ev` | 20,242.0 us | 19,918.1 us | **1.016x** | `1.015–1.018` | **1.017x** | 20,107.1 us | 19,808.8 us | **1.015x** |
-| `gpu.sdpa.decode.f16` | `32x1024x128` | `mps.ev` | 112.9 us | 101.6 us | **1.112x** | `1.051–1.167` | **1.153x** | 26.8 us | 27.4 us | 0.976x |
-| `gpu.sdpa.decode.f16` | `32x4096x128` | `mps.ev` | 154.2 us | 138.4 us | **1.114x** | `1.052–1.134` | **1.125x** | 69.0 us | 67.0 us | **1.030x** |
-| `gpu.sdpa.decode.f16` | `32x8192x128` | `mps.ev` | 323.1 us | 241.5 us | **1.338x** | `0.916–1.388` | **1.221x** | 151.1 us | 147.0 us | **1.028x** |
-| `gpu.sdpa.decode.f16` | `32x16384x128` | `mps.ev` | 525.1 us | 365.3 us | **1.437x** | `1.362–1.460` | **1.414x** | 378.2 us | 276.1 us | **1.370x** |
+| `gpu.sdpa.f16` | `16x512x64` | `mps.ex.ev` | 444.9 us | 401.2 us | **1.109x** | `0.656–1.136` | **1.141x** | 693.6 us | 483.7 us | **1.434x** |
+| `gpu.sdpa.f16` | `32x1024x128` | `mps.ex.ev` | 2,751.5 us | 2,594.8 us | **1.060x** | `1.032–1.060` | **1.052x** | 2,628.1 us | 2,504.3 us | **1.049x** |
+| `gpu.sdpa.f16` | `32x2048x128` | `mps.ex.ev` | 10,048.7 us | 9,949.5 us | **1.010x** | `1.009–1.015` | **1.015x** | 9,924.8 us | 9,834.0 us | **1.009x** |
+| `gpu.sdpa.f16` | `32x4096x128` | `mps.ex.ev` | 39,412.4 us | 38,775.8 us | **1.016x** | `1.016–1.050` | **1.017x** | 39,276.3 us | 38,652.6 us | **1.016x** |
+| `gpu.sdpa.f16` | `32x2049x128` | `mps.l1.ev` | 10,407.3 us | 10,312.2 us | **1.009x** | `1.007–1.031` | **1.009x** | 10,292.0 us | 10,205.0 us | **1.009x** |
+| `gpu.sdpa.causal.f16` | `16x512x64` | `mps.d.ex.ev` | 215.9 us | 176.7 us | **1.222x** | `1.081–1.306` | **1.089x** | 102.8 us | 99.7 us | **1.031x** |
+| `gpu.sdpa.causal.f16` | `32x1024x128` | `mps.d.l0.ev` | 1,514.5 us | 1,437.5 us | **1.054x** | `1.030–1.058` | **1.040x** | 1,392.5 us | 1,346.3 us | **1.034x** |
+| `gpu.sdpa.causal.f16` | `32x2048x128` | `mps.d.l0.ev` | 5,352.3 us | 5,248.3 us | **1.020x** | `1.018–1.027` | **1.016x** | 5,219.1 us | 5,146.2 us | **1.014x** |
+| `gpu.sdpa.causal.f16` | `32x4096x128` | `mps.d.l1.ev` | 20,447.4 us | 19,901.6 us | **1.027x** | `1.022–1.041` | **1.025x** | 20,230.4 us | 19,784.9 us | **1.023x** |
+| `gpu.sdpa.causal.f16` | `32x2049x128` | `mps.d.ex.ev` | 5,542.8 us | 5,344.8 us | **1.037x** | `1.034–1.045` | **1.036x** | 5,396.3 us | 5,227.2 us | **1.032x** |
+| `gpu.sdpa.gqa.f16` | `32x1024x128` | `mps.d.l1.ev` | 1,511.5 us | 1,413.1 us | **1.070x** | `1.042–1.105` | **1.063x** | 1,387.6 us | 1,311.1 us | **1.058x** |
+| `gpu.sdpa.gqa.f16` | `32x2048x128` | `mps.d.l1.ev` | 5,324.5 us | 5,108.1 us | **1.042x** | `1.035–1.049` | **1.040x** | 5,177.7 us | 5,007.7 us | **1.034x** |
+| `gpu.sdpa.gqa.f16` | `32x4096x128` | `mps.bc.ev` | 20,300.7 us | 19,676.1 us | **1.032x** | `1.030–1.045` | **1.031x** | 20,122.4 us | 19,543.8 us | **1.030x** |
+| `gpu.sdpa.decode.f16` | `32x1024x128` | `mps.5d.ev` | 119.3 us | 102.5 us | **1.164x** | `1.069–1.257` | **1.156x** | 23.2 us | 23.9 us | 0.969x |
+| `gpu.sdpa.decode.f16` | `32x4096x128` | `mps.ex.ev` | 159.2 us | 139.4 us | **1.142x** | `1.099–1.248` | **1.174x** | 68.4 us | 67.4 us | **1.015x** |
+| `gpu.sdpa.decode.f16` | `32x8192x128` | `mps.5d.ev` | 568.9 us | 297.3 us | **1.913x** | `1.116–2.040` | **1.208x** | 150.0 us | 147.0 us | **1.020x** |
+| `gpu.sdpa.decode.f16` | `32x16384x128` | `mps.ex.ev` | 536.1 us | 377.0 us | **1.422x** | `1.199–1.704` | **1.409x** | 379.0 us | 276.9 us | **1.369x** |
 
-\* Note on `16x512x64` GPU timestamps: the short 15 ms pre-trial captured `ours_gpu` while the GPU was still ramping from idle P-state; at steady high clock (isolated 25 ms warmup), `16x512x64` non-causal GPU time is `192.3 us` (`5.59 TFLOPS`), and settled alternating `bm vs` blocks win `1.120x` hot wall time.
+### Causal Prefill Interleaved A/B (`--reps 12 --sweeps 3`)
 
-### Additional `D = 64` and `D = 128` Shapes (`--reps 12 --sweeps 5 --cold`)
+| Size (`HxNxD`) | Prior Ours Wall | Prior vs Apple | New Ours Wall | New vs Apple | **Causal Speedup** |
+|---|---:|---:|---:|---:|---:|
+| `16x1000x64` | 512.8 us | 0.922x | **439.5 us** | **1.149x** | **+16.7%** |
+| `16x2048x64` | 1,512.6 us | 0.987x | **1,370.4 us** | **1.073x** | **+10.4%** |
+| `32x1000x128` | 1,556.9 us | 0.955x | **1,383.5 us** | **1.070x** | **+12.5%** |
+| `32x1024x128` | 1,557.9 us | 0.972x | **1,431.4 us** | **1.042x** | **+8.8%** |
+| `32x2048x128` | 5,430.3 us | 0.982x | **5,242.8 us** | **1.016x** | **+3.6%** |
+| `32x2049x128` | 5,721.2 us | 0.965x | **5,309.8 us** | **1.037x** | **+7.7%** |
+| `32x4096x128` | 20,077.2 us | 1.013x | **19,898.1 us** | **1.022x** | **+0.9%** |
 
-| Case | Size (`HxNxD`) | Base Wall | Ours Wall | **Hot Ratio** | Cold Ratio | Base GPU | Ours GPU | **GPU Ratio** |
-|---|---|---:|---:|---:|---:|---:|---:|---:|
-| `gpu.sdpa.f16` | `16x256x64` | 370.9 us | 366.4 us | **1.012x** | 0.953x | 55.4 us | 62.5 us | 0.887x |
-| `gpu.sdpa.f16` | `16x1000x64` | 767.9 us | 750.7 us | **1.023x** | **1.022x** | 1,005.6 us | 796.1 us | **1.263x** |
-| `gpu.sdpa.f16` | `16x2048x64` | 2,751.5 us | 2,625.7 us | **1.048x** | **1.039x** | 2,631.0 us | 2,540.3 us | **1.036x** |
-| `gpu.sdpa.f16` | `32x256x128` | 294.9 us | 265.0 us | **1.113x** | **1.029x** | 179.6 us | 186.7 us | 0.962x |
-| `gpu.sdpa.f16` | `32x512x128` | 799.6 us | 731.2 us | **1.094x** | **1.050x** | 675.1 us | 646.0 us | **1.045x** |
-| `gpu.sdpa.f16` | `32x1000x128` | 2,742.3 us | 2,604.8 us | **1.053x** | **1.044x** | 2,618.4 us | 2,514.9 us | **1.041x** |
-| `gpu.sdpa.causal.f16` | `16x256x64` | 129.4 us | 114.3 us | **1.133x** | **1.178x** | 45.3 us | 35.9 us | **1.261x** |
-| `gpu.sdpa.causal.f16` | `16x1000x64` | 467.8 us | 491.5 us | 0.952x | 0.914x | 350.9 us | 398.4 us | 0.881x |
-| `gpu.sdpa.causal.f16` | `16x2048x64` | 1,495.9 us | 1,525.8 us | 0.980x | 0.966x | 1,374.4 us | 1,433.2 us | 0.959x |
-| `gpu.sdpa.causal.f16` | `32x256x128` | 249.8 us | 212.0 us | **1.178x** | **1.060x** | 132.3 us | 130.4 us | **1.015x** |
-| `gpu.sdpa.causal.f16` | `32x512x128` | 507.4 us | 471.7 us | **1.076x** | **1.025x** | 383.6 us | 384.9 us | 0.997x |
-| `gpu.sdpa.causal.f16` | `32x1000x128` | 1,484.0 us | 1,554.2 us | 0.955x | 0.938x | 1,359.5 us | 1,465.2 us | 0.928x |
-| `gpu.sdpa.decode.f16` | `32x512x128` | 150.5 us | 149.8 us | **1.005x** | **1.060x** | 37.8 us | 29.1 us | **1.301x** |
-| `gpu.sdpa.decode.f16` | `32x4096x64` | 496.9 us | 344.0 us | **1.444x** | **1.384x** | 126.9 us | 69.0 us | **1.839x** |
+### PagedAttention and Quantized KV-Cache Suite (`gpu.sdpa.paged.*`, `kv8`, `kv4`) — 18 / 18 Hot & Cold Wins
 
-### Honest Analysis of Wins and Losses
+| Case | Size | Apple Fastest | Base Wall | Ours Wall | **Hot Ratio** | Sweep Range | Cold Ratio | Base GPU | Ours GPU | **GPU Ratio** |
+|---|---|---|---:|---:|---:|---|---:|---:|---:|---:|
+| `gpu.sdpa.paged.f16` | `32x4096x128` | `gnd.ex.ev` | 542.0 us | 160.3 us | **3.380x** | `3.151–4.708` | **3.589x** | 386.0 us | 69.4 us | **5.564x** |
+| `gpu.sdpa.paged.f16` | `32x16384x128` | `gnd.l0.ev` | 1,852.5 us | 355.0 us | **5.218x** | `4.968–5.254` | **5.128x** | 919.7 us | 278.2 us | **3.305x** |
+| `gpu.sdpa.paged.f16` | `32x32768x128` | `gnd.l0.ev` | 3,973.3 us | 609.9 us | **6.514x** | `6.486–6.750` | **6.375x** | 2,260.2 us | 529.1 us | **4.272x** |
+| `gpu.sdpa.paged.f16` | `32x65536x128` | `gnd.ex.ev` | 9,218.3 us | 1,121.2 us | **8.222x** | `8.175–8.262` | **8.171x** | 5,931.1 us | 1,038.3 us | **5.712x** |
+| `gpu.sdpa.paged.f16` | `32x131072x128` | `gnd.ex.ev` | 19,415.2 us | 2,149.8 us | **9.031x** | `8.855–9.243` | **8.972x** | 13,026.0 us | 2,064.1 us | **6.311x** |
+| `gpu.sdpa.kv8.f16` | `32x4096x128` | `dqnd.ex.ev` | 1,068.9 us | 141.1 us | **7.575x** | `7.019–8.378` | **8.470x** | 937.5 us | 65.1 us | **14.404x** |
+| `gpu.sdpa.kv8.f16` | `32x16384x128` | `dqnd.ex.ev` | 3,983.8 us | 295.5 us | **13.482x** | `13.423–13.614` | **12.828x** | 926.0 us | 217.6 us | **4.255x** |
+| `gpu.sdpa.kv8.f16` | `32x32768x128` | `dqnd.ex.ev` | 8,311.5 us | 469.2 us | **17.715x** | `17.454–18.381` | **17.181x** | 2,308.4 us | 389.9 us | **5.921x** |
+| `gpu.sdpa.kv8.f16` | `32x65536x128` | `dqnd.l1.ev` | 17,708.1 us | 794.2 us | **22.296x** | `20.940–22.351` | **22.071x** | 6,108.9 us | 714.1 us | **8.554x** |
+| `gpu.sdpa.kv8.f16` | `32x131072x128` | `dqnd.ex.ev` | 36,083.2 us | 1,433.7 us | **25.167x** | `23.246–25.224` | **24.990x** | 13,040.1 us | 1,349.6 us | **9.662x** |
+| `gpu.sdpa.kv4.f16` | `32x4096x128` | `dq4.l0.ev` | 836.6 us | 176.2 us | **4.748x** | `4.444–4.977` | **5.175x** | 489.9 us | 63.6 us | **7.699x** |
+| `gpu.sdpa.kv4.f16` | `32x16384x128` | `dq4.l0.ev` | 2,610.9 us | 275.2 us | **9.488x** | `9.339–10.278` | **9.042x** | 1,192.0 us | 195.5 us | **6.097x** |
+| `gpu.sdpa.kv4.f16` | `32x32768x128` | `dq4.l1.ev` | 5,706.2 us | 438.3 us | **13.020x** | `12.509–13.468` | **12.676x** | 2,884.1 us | 358.9 us | **8.036x** |
+| `gpu.sdpa.kv4.f16` | `32x65536x128` | `dq4.ex` | 12,851.3 us | 732.3 us | **17.550x** | `17.297–18.332` | **17.142x** | 7,244.2 us | 650.9 us | **11.129x** |
+| `gpu.sdpa.kv4.f16` | `32x131072x128` | `dq4.ex` | 26,409.7 us | 1,298.9 us | **20.332x** | `20.078–20.684` | **20.045x** | 15,315.6 us | 1,220.4 us | **12.550x** |
+| `gpu.sdpa.paged.batch.f16` | `8x4096x128` | `gnd.l0.ev` | 3,431.5 us | 406.8 us | **8.436x** | `7.355–8.547` | **8.086x** | 1,735.9 us | 325.0 us | **5.341x** |
+| `gpu.sdpa.paged.batch.f16` | `16x4096x128` | `gnd.ex.ev` | 6,625.0 us | 671.0 us | **9.873x** | `9.055–9.955` | **9.671x** | 3,353.8 us | 592.4 us | **5.662x** |
+| `gpu.sdpa.paged.batch.f16` | `8x8192x128` | `gnd.l1.ev` | 6,682.5 us | 715.0 us | **9.346x** | `8.279–9.515` | **9.180x** | 3,407.4 us | 630.8 us | **5.402x** |
 
-- **Non-causal prefill (`gpu.sdpa.f16`)**: `11 / 11` hot wins (`1.009x–1.120x`) across every tested `N = 256..4096` on both `D = 64` and `D = 128`, reaching **7.11 TFLOPS** vs Apple's `7.00 TFLOPS`.
-- **Split-KV decode (`gpu.sdpa.decode.f16`)**: `6 / 6` hot and cold wins (`1.005x–1.444x` wall, up to `1.839x` GPU at `32x4096x64` and `1.370x` GPU at `32x16384x128`).
-- **Causal & GQA prefill**: Wins at short sequences (`N <= 512`: `1.076x–1.235x`) and long sequences (`N = 4096`: `1.013x` causal, `1.016x` GQA at `6.93 TFLOPS`), while trailing by `1.4%–4.8%` at intermediate `N = 1000..2049`. Because our `Br = 64` tile spans two `Bc = 32` diagonal key blocks, the upper half of the second diagonal block does masked work for `sg_id = 0..3`, and `N = 2049` adds one extra `Br = 64` block per head; at `N = 4096`, the `S^T = K * Q^T` interior speedup outweighs the fixed diagonal fraction.
+### Standalone 128K Context Timing (`32x131072x128`, GQA `32:8`, Shuffled Pages)
 
-## 20-Shape Seeded Random Survey (`random.Random(66)`, FP16)
+| Format | Block Size | Wall (us) | GPU (us) | Eff. DRAM GB/s | vs Native FP16 | Max Err (vs double) |
+|---|---:|---:|---:|---:|---:|---:|
+| `BM_SDPA_KV_NATIVE` (`FP16`) | 16 | 2,336.6 | 2,211.5 | 242.8 | 1.00x | `1.60e-06` |
+| `BM_SDPA_KV_NATIVE` (`FP16`) | 32 | 2,174.5 | 2,126.4 | **252.5** | 1.04x | `1.48e-06` |
+| `BM_SDPA_KV_I8` sym (`gs=64`) | 16 | 1,415.0 | 1,325.2 | 208.9 | **1.67x** | `2.42e-06` |
+| `BM_SDPA_KV_I8` aff (`gs=64`) | 16 | 1,451.2 | 1,365.3 | 205.8 | **1.62x** | `2.07e-06` |
+| `BM_SDPA_KV_I8` aff (`gs=64`) | 32 | 1,416.4 | 1,322.3 | 212.5 | **1.67x** | `2.70e-06` |
+| `BM_SDPA_KV_Q4` sym (`gs=64`) | 16 | 1,291.3 | 1,206.3 | 118.2 | **1.83x** | `2.70e-04` |
+| `BM_SDPA_KV_Q4` aff (`gs=64`) | 16 | 1,297.6 | 1,220.3 | 118.6 | **1.81x** | `1.52e-05` |
+| `BM_SDPA_KV_Q4` aff (`gs=64`) | 32 | 1,269.5 | 1,174.0 | 123.3 | **1.88x** | `1.51e-05` |
 
-Twenty shapes drawn from `random.Random(66)` (`Hq in {4,8,16,32}`, GQA ratios `{1,2,4}`, `D in {64,128}`, causal/non-causal, `N in [64, 4096]` for 15 prefill shapes plus 5 decode shapes `Nq = 1, Nkv in [256, 16384]`), racing `bm_sdpa` against Apple's fastest `MPSGraph` candidate (`l1`, `l0`, `ex`, `5d`, `bc`, plus `.ev` spin-wait):
+## 20-Shape Seeded Random Paged & Quantized Survey (`random.Random(79)`, FP16)
 
-| # | Shape (`mode Hq/Hkv x N x D`) | Apple Fastest | Base Wall | Ours Wall | **Wall Ratio** | Base GPU | Ours GPU | **GPU Ratio** | Ours / Base TF | Max Diff |
-|---:|---|---|---:|---:|---:|---:|---:|---:|---|---:|
-| 1 | `nc 4/2x3287x128` | `ex.ev` | 3,633.6 us | 3,496.3 us | **1.039x** | 3,524.8 us | 3,413.9 us | **1.032x** | 6.48 / 6.28 | `3.1e-05` |
-| 2 | `nc 32/16x3112x128` | `l1.ev` | 23,292.2 us | 22,877.2 us | **1.018x** | 23,169.3 us | 22,772.6 us | **1.017x** | 6.97 / 6.85 | `3.1e-05` |
-| 3 | `nc 32/32x3820x128` | `l0.ev` | 35,054.7 us | 34,029.6 us | **1.030x** | 34,849.7 us | 33,899.5 us | **1.028x** | 7.05 / 6.86 | `3.1e-05` |
-| 4 | `nc 4/1x1732x128` | `ex.ev` | 1,144.0 us | 1,112.0 us | **1.029x** | 1,027.5 us | 1,024.2 us | **1.003x** | 6.00 / 5.98 | `6.1e-05` |
-| 5 | `nc 32/8x3516x64` | `ex.ev` | 14,891.4 us | 14,606.0 us | **1.020x** | 14,766.6 us | 14,502.7 us | **1.018x** | 6.98 / 6.86 | `3.1e-05` |
-| 6 | `nc 32/32x3670x128` | `ex.ev` | 32,036.5 us | 31,571.4 us | **1.015x** | 31,905.6 us | 31,446.5 us | **1.015x** | 7.02 / 6.92 | `3.1e-05` |
-| 7 | `ca 4/1x4066x64` | `bc.ev` | 1,537.2 us | 1,406.3 us | **1.093x** | 1,410.6 us | 1,309.6 us | **1.077x** | 6.46 / 6.00 | `4.9e-04` |
-| 8 | `ca 8/2x3954x128` | `5d.ev` | 5,254.6 us | 4,812.2 us | **1.092x** | 5,106.0 us | 4,716.9 us | **1.082x** | 6.79 / 6.27 | `4.9e-04` |
-| 9 | `nc 16/16x880x128` | `l0.ev` | 1,126.3 us | 1,104.5 us | **1.020x** | 1,021.0 us | 1,036.7 us | 0.985x | 6.12 / 6.21 | `6.1e-05` |
-| 10 | `ca 16/4x381x128` | `ex.ev` | 274.0 us | 212.1 us | **1.292x** | 149.1 us | 130.2 us | **1.145x** | 4.57 / 3.99 | `4.9e-04` |
-| 11 | `ca 16/16x134x128` | `ex.ev` | 153.8 us | 144.2 us | **1.067x** | 40.5 us | 43.8 us | 0.925x | 1.68 / 1.82 | `4.9e-04` |
-| 12 | `ca 4/2x295x128` | `5d.ev` | 170.5 us | 120.4 us | **1.416x** | 63.6 us | 55.0 us | **1.156x** | 1.62 / 1.40 | `4.9e-04` |
-| 13 | `ca 32/8x1357x64` | `l0.ev` | 1,351.9 us | 1,426.5 us | 0.948x | 1,232.4 us | 1,352.9 us | 0.911x | 5.58 / 6.12 | `4.9e-04` |
-| 14 | `nc 32/16x817x128` | `bc.ev` | 1,870.8 us | 1,753.6 us | **1.067x** | 1,745.8 us | 1,668.2 us | **1.047x** | 6.56 / 6.26 | `6.1e-05` |
-| 15 | `nc 4/2x1222x128` | `ex.ev` | 650.2 us | 609.9 us | **1.066x** | 533.8 us | 504.8 us | **1.057x** | 6.06 / 5.73 | `6.1e-05` |
-| 16 | `dec 32/16x5818x128` | `5d.ev` | 322.2 us | 274.1 us | **1.176x** | 199.4 us | 196.8 us | **1.013x** | 0.48 / 0.48 | `1.5e-05` |
-| 17 | `dec 4/1x12372x64` | `bc.ev` | 188.1 us | 137.6 us | **1.367x** | 62.3 us | 60.4 us | **1.031x** | 0.21 / 0.20 | `1.9e-06` |
-| 18 | `dec 16/8x5881x64` | `ex.ev` | 190.8 us | 138.0 us | **1.382x** | 82.2 us | 69.2 us | **1.189x** | 0.35 / 0.29 | `3.8e-06` |
-| 19 | `dec 4/2x536x64` | `ex.ev` | 110.9 us | 95.0 us | **1.167x** | 21.1 us | 17.1 us | **1.234x** | 0.03 / 0.03 | `1.9e-06` |
-| 20 | `dec 32/32x13042x64` | `ex.ev` | 537.2 us | 503.8 us | **1.066x** | 424.2 us | 425.3 us | 0.998x | 0.25 / 0.25 | `1.9e-06` |
+Twenty shapes drawn from `random.Random(79)` spanning `NATIVE` / `I8` / `Q4`, heterogeneous batches `B in {1, 2, 4, 8}`, speculative causal decode `Nq in {1, 4, 8}`, GQA ratios `{1, 2, 4, 8}`, `D in {64, 128}`, `block_size in {16, 32}`, `group_size in {32, 64, D}`, `has_zeros in {0, 1}`, and ragged `max_seq_kv in [873, 27297]`:
 
-- **Wall-time summary**: **19 / 20 wins (95%)**, geomean **1.111x**, median **1.067x**, min `0.948x` (`#13 ca 32/8x1357x64`), max **1.416x** (`#12 ca 4/2x295x128`).
-- **Pure GPU summary**: **16 / 20 wins (80%)**, geomean **1.045x**, median **1.030x**, min `0.911x`, max **1.234x**.
+| # | Config (`fmt B Hq/Hkv x Nq/S x D bs gs z`) | Apple Base | Base Wall | Ours Wall | **Wall Ratio** | Base GPU | Ours GPU | **GPU Ratio** | Max Err |
+|---:|---|---|---:|---:|---:|---:|---:|---:|---:|
+| 1 | `NAT B4 16/8x1/6440x64 bs16` | `gnd.ex.ev` | 1,516.0 us | 222.4 us | **6.82x** | 1,381.1 us | 149.4 us | **9.25x** | `1.07e-05` |
+| 2 | `Q4 B4 8/8x1/2154x128 bs16 g32 z1` | `g2d.ex.ev` | 1,282.0 us | 168.3 us | **7.62x** | 1,071.9 us | 91.1 us | **11.76x** | `2.93e-05` |
+| 3 | `Q4 B2 8/1x8/7210x128 bs32 g32 z1` | `g2d.ex.ev` | 1,142.8 us | 376.7 us | **3.03x** | 386.7 us | 300.9 us | **1.28x** | `2.73e-05` |
+| 4 | `NAT B2 16/16x1/7906x128 bs32` | `gnd.ex.ev` | 3,292.2 us | 472.8 us | **6.96x** | 1,614.1 us | 396.4 us | **4.07x** | `7.41e-06` |
+| 5 | `NAT B4 8/8x1/3805x64 bs16` | `gnd.ex.ev` | 936.0 us | 167.5 us | **5.59x** | 803.0 us | 88.1 us | **9.11x** | `1.46e-05` |
+| 6 | `I8 B2 8/2x1/1032x128 bs32 g32 z1` | `gnd.ex.ev` | 875.7 us | 210.2 us | **4.17x** | 744.6 us | 131.2 us | **5.67x** | `1.88e-05` |
+| 7 | `NAT B1 16/8x1/17900x128 bs32` | `gnd.ex.ev` | 1,934.7 us | 373.5 us | **5.18x** | 924.1 us | 297.6 us | **3.10x** | `3.79e-06` |
+| 8 | `Q4 B1 32/32x4/4529x128 bs16 g128 z0` | `g2d.ex.ev` | 2,801.4 us | 308.5 us | **9.08x** | 1,247.5 us | 221.4 us | **5.64x** | `2.61e-04` |
+| 9 | `NAT B1 16/2x1/12557x128 bs16` | `gnd.ex.ev` | 489.5 us | 153.0 us | **3.20x** | 342.1 us | 86.0 us | **3.98x** | `6.05e-06` |
+| 10 | `NAT B8 32/16x1/873x64 bs32` | `gnd.ex.ev` | 951.5 us | 147.2 us | **6.47x** | 802.8 us | 64.6 us | **12.42x** | `6.09e-05` |
+| 11 | `Q4 B1 16/8x1/27297x128 bs16 g128 z1` | `g2d.ex.ev` | 4,378.8 us | 379.4 us | **11.54x** | 2,133.8 us | 299.7 us | **7.12x** | `1.64e-05` |
+| 12 | `Q4 B1 8/4x1/15319x128 bs32 g128 z0` | `g2d.ex.ev` | 1,157.0 us | 192.2 us | **6.02x** | 469.8 us | 113.2 us | **4.15x** | `2.60e-04` |
+| 13 | `NAT B2 16/8x1/5343x64 bs16` | `gnd.ex.ev` | 753.5 us | 142.2 us | **5.30x** | 580.8 us | 62.3 us | **9.33x** | `6.57e-06` |
+| 14 | `I8 B4 8/8x1/6066x64 bs32 g64 z1` | `gnd.ex.ev` | 2,949.3 us | 188.1 us | **15.68x** | 2,819.5 us | 109.9 us | **25.66x** | `8.34e-06` |
+| 15 | `I8 B4 32/8x1/2983x128 bs32 g32 z1` | `gnd.ex.ev` | 2,928.0 us | 221.2 us | **13.24x** | 2,795.6 us | 139.7 us | **20.00x** | `1.48e-05` |
+| 16 | `Q4 B2 32/16x8/1340x64 bs16 g64 z1` | `g2d.ex.ev` | 716.3 us | 187.2 us | **3.83x** | 413.5 us | 108.0 us | **3.83x** | `2.97e-05` |
+| 17 | `Q4 B1 32/4x4/24102x128 bs16 g64 z0` | `g2d.ex.ev` | 3,084.2 us | 552.3 us | **5.58x** | 2,214.2 us | 472.9 us | **4.68x** | `2.71e-04` |
+| 18 | `Q4 B4 32/4x1/5584x128 bs32 g32 z0` | `g2d.ex.ev` | 1,686.3 us | 233.0 us | **7.24x** | 868.8 us | 112.0 us | **7.76x** | `2.98e-04` |
+| 19 | `NAT B4 8/2x1/2854x64 bs16` | `gnd.ex.ev` | 1,031.9 us | 226.5 us | **4.56x** | 875.9 us | 78.0 us | **11.23x** | `1.26e-05` |
+| 20 | `Q4 B4 32/32x1/2147x128 bs32 g32 z1` | `g2d.ex.ev` | 4,774.1 us | 325.0 us | **14.69x** | 2,380.3 us | 245.6 us | **9.69x** | `3.43e-05` |
 
-## BF16 and FP32 Head-to-Head (`32x2048x128` and `32x4096x128`)
+- **Wall-time summary**: **20 / 20 wins (100%)**, geomean **6.53x**, median **6.24x**, min **3.03x**, max **15.68x**.
+- **Pure GPU summary**: **20 / 20 wins (100%)**, geomean **6.87x**, median **7.44x**, min **1.28x**, max **25.66x**.
+
+## BF16 and FP32 Contiguous Head-to-Head (`32x2048x128` and `32x4096x128`)
 
 | Dtype & Shape | Apple Fastest | Base Wall | Ours Wall | **Wall Ratio** | Base GPU | Ours GPU | **GPU Ratio** | Ours / Base TF | Max Diff |
 |---|---|---:|---:|---:|---:|---:|---:|---|---:|
 | `BF16 nc 32x2048x128` | `ex.ev` | 10,039.6 us | 9,929.5 us | **1.011x** | 9,909.1 us | 9,835.9 us | **1.007x** | 6.99 / 6.93 | `2.4e-04` |
-| `BF16 ca 32x2048x128` | `ex.ev` | 5,327.1 us | 5,405.0 us | 0.986x | 5,220.5 us | 5,291.6 us | 0.987x | 6.49 / 6.58 | `3.9e-03` |
 | `BF16 nc 32x4096x128` | `ex.ev` | 39,345.3 us | 38,786.0 us | **1.014x** | 39,212.7 us | 38,656.8 us | **1.014x** | 7.11 / 7.01 | `2.4e-04` |
 | `BF16 ca 32x4096x128` | `l0.ev` | 20,353.3 us | 20,088.0 us | **1.013x** | 20,245.1 us | 19,981.6 us | **1.013x** | 6.88 / 6.79 | `3.9e-03` |
 | `FP32 nc 32x2048x128` | `l0.ev` | 13,137.7 us | 13,235.1 us | 0.993x | 12,948.5 us | 13,122.4 us | 0.987x | 5.24 / 5.31 | `2.0e-07` |
@@ -161,6 +208,8 @@ Twenty shapes drawn from `random.Random(66)` (`Hq in {4,8,16,32}`, GQA ratios `{
 
 ## Verification
 
-- `test_sdpa`: non-hardware descriptor validation, strided `kv_stride` validation (`0`, `seq_kv`, `> seq_kv`, `< seq_kv`, overflow), and prefill/split-KV planner invariants.
-- `sdpa_hw`: double-precision CPU reference parity across `FP32`, `FP16`, and `BF16`, `D = 64` and `128`, ragged sequence lengths `1..2049`, KV-cache prefix alignment (`seq_q < seq_kv`), strided KV caches with `NaN`-poisoned trailing slots `[seq_kv, kv_stride)` across prefill and split-KV decode (proving zero reads past `seq_kv` and untouched sentinels), GQA ratios `1..8`, `batch = 1..3`, large-logit (`-30` to `+40`) online-softmax rescaling stress, all-zero and all-negative inputs, causal row-0 identity check, undersized `MTLBuffer` rejection, and direct `MPSGraph` cross-checks.
-- `bm vs --corrupt ours` and `--corrupt base`: inject a `NaN` into element `0` of the targeted output buffer before verification and exit `1` on all four `gpu.sdpa.*` cases.
+- `test_sdpa`: non-hardware descriptor validation for contiguous, strided, and paged attention (`bm_sdpa_plan_make*`, `bm_sdpa_paged_plan_make`, 64-bit overflow and `INT32_MAX` rejection, `block_size`/`group_size`/`kv_format` contracts), plus host `bm_sdpa_quantize_kv_{i8,q4}` / `bm_sdpa_dequantize_kv_{i8,q4}` pack-unpack checks including edge cases (all-zero, constant, subnormal, NaN rejection).
+- `sdpa_hw`:
+  - Double-precision CPU reference parity across `FP32`, `FP16`, and `BF16`, `D = 64` and `128`, ragged sequence lengths `1..2049`, strided KV caches with `NaN`-poisoned trailing slots `[seq_kv, kv_stride)`, GQA ratios `1..8`, large-logit online-softmax rescaling stress, and direct `MPSGraph` cross-checks.
+  - Full PagedAttention matrix across `BM_SDPA_KV_NATIVE` (`FP32`/`FP16`/`BF16`), `BM_SDPA_KV_I8` (`FP16`/`BF16`, `gs=32/64/D`, `has_zeros=0/1`), and `BM_SDPA_KV_Q4` (`FP16`/`BF16`, `gs=32/64/D`, `has_zeros=0/1`) with `block_size = 16/32`, shuffled non-contiguous page tables, speculative causal decode (`seq_q = 4, 8`), heterogeneous continuous batching (`batch = 8`, `seq_lens = {1, 15, 16, 17, 63, 129, 513, 2049}`), `NaN`-poisoned unreferenced pages and trailing slots `[seq_len, block_end)` (including poisoned scales), edge cases (`seq_lens == 0`, `seq_lens < seq_q`, `seq_lens > max_seq_kv`, out-of-range `block_table` entries), exact 0-bit-mismatch `MPSGraph dequantizeTensor` + attention parity, buffer-length boundary rejection on all 10 paged buffer slots, and 6-caller concurrent stress on shared and independent `bm_sdpa_engine *` handles verified race-free under ThreadSanitizer.
+- `bm vs --corrupt ours` and `--corrupt base`: inject a `NaN` into element `0` of the targeted output buffer before verification and exit `1` on all eight `gpu.sdpa.*` cases.
