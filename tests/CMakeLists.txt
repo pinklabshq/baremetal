@@ -296,7 +296,7 @@ if(NOT CMAKE_C_FLAGS MATCHES "-fsanitize" AND NOT BM_SANITIZE)
             $<TARGET_FILE:test_llm_bitnet> $<TARGET_FILE:test_i16gemm>
             $<TARGET_FILE:test_i16gemm_hetero> $<TARGET_FILE:test_moe>
             $<TARGET_FILE:test_llm_moe> $<TARGET_FILE:test_spec_decode>
-            $<TARGET_FILE:test_fft>)
+            $<TARGET_FILE:test_fft> $<TARGET_FILE:test_conv2d>)
   set_tests_properties(sme_streaming_only PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 # The listings under tests/sme say the check itself works: it must reject SVE
@@ -641,3 +641,21 @@ target_link_libraries(test_fft PRIVATE
   "-framework Foundation")
 add_test(NAME fft_hw COMMAND test_fft hw)
 set_tests_properties(fft_hw PROPERTIES LABELS hw TIMEOUT 120)
+
+# 2D and depthwise convolution checks cover descriptor validation, strict
+# float32 accumulation traps, CPU SME2/NEON parity across 1x1/3x3/5x5/7x7,
+# Winograd F(2x2)/F(4x4), strided/dilated/grouped/depthwise, odd row slicing,
+# and 4-thread CPU concurrency without hardware, plus Metal GPU parity across
+# all algorithms, non-zero byte offsets with guard canaries, Apple MPSGraph
+# parity, whole-machine GPU+CPU hetero parity, MTLStorageModePrivate handling,
+# and 4-caller shared-handle TSan concurrency stress (hw).
+bm_add_test(test_conv2d SOURCES test_conv2d.m)
+target_compile_options(test_conv2d PRIVATE
+  $<$<COMPILE_LANGUAGE:OBJC>:-fobjc-arc>)
+target_link_libraries(test_conv2d PRIVATE
+  "-framework Metal"
+  "-framework MetalPerformanceShaders"
+  "-framework MetalPerformanceShadersGraph"
+  "-framework Foundation")
+add_test(NAME conv2d_hw COMMAND test_conv2d hw)
+set_tests_properties(conv2d_hw PROPERTIES LABELS hw TIMEOUT 300)
