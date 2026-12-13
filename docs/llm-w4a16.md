@@ -180,3 +180,111 @@ Continuous autoregressive single-token generation on the full 32-layer Llama-3.1
 
 - **`tests/test_llm.m`** (`test_llm` and `llm_hw`): validates descriptor checks, strict float32 `bm_llm_sample_f16` (greedy, deterministic seeded `top_k`/`top_p`, non-finite rejection), multi-layer `double`-precision CPU reference parity across tied `W4A16` affine, untied FP16 embed + symmetric `W4A16` head, `W4A16` embed + FP16 head, and ragged vocabularies (`V = 1, 137, 257, 1001, 4099`) including cross-block equal-max argmax tie-breaking, bit-exact `memcmp == 0` equivalence across `1-CB` shared executor vs `1-CB` `L` executors vs `L-CB` separate commits, autoregressive prompt+decode and `bm_llm_w4a16_generate`, `BM_LLM_GPU` vs `BM_LLM_HETERO` parity (`seq_q = 1, 17, 72`), 3-layer Apple `MPSGraph` parity, out-of-range token ID rejection on CPU before GPU dispatch, undersized buffers, and `MTLStorageModePrivate` rejection across every buffer slot in `BM_LLM_HETERO`.
 - **Static and sanitizer gates**: zero Apple compute frameworks in `otool -L libbaremetal.dylib`, zero SVE instructions outside streaming mode (`tests/check_streaming.sh` including `test_llm`), clean Release, Debug, and ASan+UBSan (`-DBM_SANITIZE=address,undefined`) builds with `-Wall -Wextra -Werror`, and all four `bm vs --corrupt` probes verified to fail with exit code `1`.
+
+---
+
+## 8. Paged & quantized (`Int8`/`Q4`) KV-cache & continuous-batching engine
+
+`include/baremetal/llm.h` and `src/llm_w4a16.m` extend `bm_llm_w4a16` with 100% ABI-compatible multi-layer paged KV-cache (`BM_SDPA_KV_NATIVE`, `BM_SDPA_KV_I8`, `BM_SDPA_KV_Q4`) and heterogeneous continuous-batching decode (`batch = 1..16`, `seq_q = 1..16`, single `MTLCommandBuffer` across all `L` layers + final RMSNorm + 128k LM head + batched 2-stage deterministic GPU argmax).
+
+### 8.1 Public API additions (`include/baremetal/llm.h`)
+
+- `bm_llm_w4a16_paged_kv_cache`: per-layer `k_cache`/`v_cache` (plus `k_scales`/`v_scales` for `I8`/`Q4` and `k_zeros`/`v_zeros` when `kv_has_zeros == 1`) paired with batch-shared `block_tables[batch, max_blocks_per_seq]`, post-append `seq_lens[batch]`, and optional explicit RoPE `pos_offsets[batch]`.
+- `bm_llm_w4a16_paged_prepare`: pre-allocates ping-pong activation buffers (`M = batch * seq_q`), private batched scratch logits (`[batch, vocab_size]`), multi-row GPU argmax scratch (`argmax_rows_cap`), and pre-compiles every paged layer, gather, and argmax pipeline so hot decode steps perform zero allocations and zero shader compilations.
+- `bm_llm_w4a16_paged_forward_encode` / `bm_llm_w4a16_paged_forward`:
+  - Accepts `[batch * seq_q]` `uint32_t` tokens in row-major `[batch, seq_q]` order (CPU range-checked `< vocab_size` before GPU dispatch, returning `BM_ERR_RANGE` on out-of-range IDs; GPU-clamped when `tokens_buf` is private).
+  - Stacks all `L` layers through the shared `bm_transformer_w4a16` executor via `bm_transformer_w4a16_paged_encode` into **one `MTLCommandBuffer`**.
+  - Let `lm_rows = logits_last_only ? batch : (batch * seq_q)`. When `logits_last_only == 1 && seq_q > 1 && batch > 1`, `llm_gather_last_f16` compacts token `qi = seq_q - 1` of every sequence `b in [0, batch)` into `[batch, H]` prior to final `RMSNorm` and LM head so the 128k projection runs at `M = batch` instead of `batch * seq_q`.
+  - When `logits_buf == NULL && argmax_buf != NULL && (logits_last_only == 1 || seq_q == 1)`, projects into private internal `[batch, vocab_size]` scratch and runs batched 2-stage deterministic GPU argmax (`llm_argmax_batch_stage1` + `llm_argmax_batch_stage2`, `grid.y = lm_rows`, lowest index wins ties), reading back only **`4 * batch` bytes** per decode step.
+  - Thread-safe across concurrent callers sharing one `bm_llm_w4a16*` handle via an internal `pthread_mutex_t`, supporting clean interleaving between contiguous and paged calls on the same handle (`0` TSan races).
+
+### 8.2 Head-to-head `bm vs` benchmarks (Full 16-layer Llama-3.2 1B, `--reps 10 --sweeps 5 --cold`)
+
+All four benchmarks run the complete 16-layer Llama-3.2 1B model (`L=16, H=2048, I=8192, Hq=32, Hkv=8, D=64, V=128256, gs=64`, tied `W4A16` embed & LM head, `block_size = 32`, shuffled physical pages), racing 6 official 16-layer Apple `MPSGraph` formulations (`full.l1`, `full.l0`, `full.exec`, `stk.l1`, `stk.l0`, plus `stk.gnd` or `stk.dqg`) with symmetric `.ev` spin-wait. Every run verifies all `batch * 128,256` logits AND all `batch` exact `argmax` tokens against the shared double-precision CPU reference (`0` failures across all 16 shapes; `8/8` `--corrupt ours` and `--corrupt base` probes exit `1`).
+
+#### `llm.w4a16.paged.decode` (FP16 paged KV, `block_size = 32`)
+
+| Size (`BxC`) | Winning Apple base | Base wall (ms) | Ours wall (ms) | **Hot ratio** | Sweep range | **Cold ratio** | Ours tok/s | Ours GB/s (`of_229`) |
+| --- | --- | ---: | ---: | ---: | --- | ---: | ---: | --- |
+| `1x1024` | `full.exec.ev,full.l0.ev` | 25.649 | **3.699** | **6.934x** | 6.838–7.010 | **6.968x** | **270.3** | 189.2 (`82.6%`) |
+| `1x4096` | `stk.gnd.ev` | 28.695 | **4.096** | **7.006x** | 6.994–7.084 | **7.103x** | **244.2** | 195.6 (`85.4%`) |
+| `1x16384` | `stk.gnd.ev` | 43.427 | **5.679** | **7.646x** | 7.493–7.712 | **7.714x** | **176.1** | 211.8 (`92.5%`) |
+| `1x32768` | `stk.gnd.ev` | 63.236 | **7.790** | **8.117x** | 8.013–8.432 | **8.171x** | **128.4** | **223.5 (`97.6%`)** |
+
+#### `llm.w4a16.kv8.decode` (`Int8` symmetric paged KV, `gs = 64`)
+
+| Size (`BxC`) | Winning Apple base | Base wall (ms) | Ours wall (ms) | **Hot ratio** | Sweep range | **Cold ratio** | Ours tok/s | Ours GB/s (`of_229`) |
+| --- | --- | ---: | ---: | ---: | --- | ---: | ---: | --- |
+| `1x1024` | `full.exec.ev` | 29.303 | **3.636** | **8.058x** | 8.030–8.126 | **8.172x** | **275.0** | 188.0 (`82.1%`) |
+| `1x4096` | `full.exec.ev,stk.l0.ev,stk.dqg.ev` | 43.826 | **3.919** | **11.183x** | 11.050–11.261 | **11.151x** | **255.2** | 187.8 (`82.0%`) |
+| `1x16384` | `stk.l1/l0.ev,full.l1/exec.ev` | 110.344 | **5.225** | **21.117x** | 20.965–21.184 | **21.200x** | **191.4** | 180.5 (`78.8%`) |
+| `1x32768` | `full.l1/exec.ev,stk.l0/l1.ev` | 201.151 | **6.604** | **30.459x** | 30.262–30.607 | **30.717x** | **151.4** | 184.8 (`80.7%`) |
+
+#### `llm.w4a16.kv4.decode` (`Q4` affine paged KV, `gs = 64`, `has_zeros = 1`)
+
+| Size (`BxC`) | Winning Apple base | Base wall (ms) | Ours wall (ms) | **Hot ratio** | Sweep range | **Cold ratio** | Ours tok/s | Ours GB/s (`of_229`) |
+| --- | --- | ---: | ---: | ---: | --- | ---: | ---: | --- |
+| `1x1024` | `full.exec,full.exec.ev` | 25.363 | **3.630** | **6.988x** | 6.873–7.185 | **6.995x** | **275.5** | 186.2 (`81.3%`) |
+| `1x4096` | `full.exec.ev,full.l1` | 28.627 | **3.939** | **7.268x** | 7.247–7.503 | **7.382x** | **253.9** | 178.4 (`77.9%`) |
+| `1x16384` | `full.exec.ev` | 47.488 | **5.222** | **9.094x** | 9.075–9.347 | **9.270x** | **191.5** | 155.3 (`67.8%`) |
+| `1x32768` | `full.l0,full.exec.ev,stk.l1.ev` | 74.967 | **6.587** | **11.382x** | 11.111–11.701 | **11.486x** | **151.8** | 145.2 (`63.4%`) |
+
+#### `llm.w4a16.batch.decode` (Heterogeneous continuous batching, `Q4` affine KV, staggered `C/4..C`)
+
+| Size (`BxC`) | Winning Apple base | Base wall (ms) | Ours wall (ms) | **Hot ratio** | Sweep range | **Cold ratio** | Apple sys tok/s | **Ours sys tok/s** |
+| --- | --- | ---: | ---: | ---: | --- | ---: | ---: | ---: |
+| `4x4096` | `full.exec.ev,stk.l0/l1.ev` | 42.846 | **6.212** | **6.898x** | 6.872–6.962 | **6.942x** | 93.4 | **644.0** |
+| `8x4096` | `stk.l0/l1.ev,full.exec` | 64.339 | **8.603** | **7.479x** | 7.377–7.782 | **7.537x** | 124.3 | **929.9** |
+| `16x4096` | `stk.l1/l0.ev,full.exec.ev` | 114.736 | **13.428** | **8.545x** | 8.496–8.657 | **8.544x** | 139.4 | **1,191.6** |
+| `8x8192` | `stk.l0.ev,stk.l1.ev` | 103.633 | **10.219** | **10.141x** | 10.104–10.187 | **10.177x** | 77.2 | **782.8** |
+
+### 8.3 Real 32-layer Llama-3.1 8B long-context (up to 128K) & continuous-batching study
+
+Measured on full 32-layer Llama-3.1 8B (`H=4096, I=14336, Hq=32, Hkv=8, D=128, V=128256, gs=64`, untied `W4A16` embedding & 128k `W4A16` LM head, `3.768 GiB` active weights, `logits_buf == NULL` with `4 * B`-byte GPU argmax readback, non-compressible random memory fill):
+
+#### Contiguous FP16 vs Paged FP16 (`block_size = 32`, shuffled pages) — zero paging overhead
+
+| Context (`1xC`) | Contiguous FP16 wall (ms / tok/s) | Paged FP16 wall (ms / tok/s) | Paged GPU (ms) | Effective DRAM BW | KV Footprint | Overhead |
+| --- | --- | --- | ---: | ---: | ---: | ---: |
+| `1x4096` | `19.00 ms` / `52.6` | **`18.94 ms` / `52.8`** | 18.99 | **242.0 GB/s** | `0.50 GiB` | `-0.3%` |
+| `1x16384` | `25.38 ms` / `39.4` | **`25.46 ms` / `39.3`** | 25.14 | **243.3 GB/s** | `2.00 GiB` | `+0.3%` |
+| `1x32768` | `33.68 ms` / `29.7` | **`33.65 ms` / `29.7`** | 33.28 | **247.8 GB/s** | `4.00 GiB` | `-0.1%` |
+
+#### `Int8` symmetric & `Q4` affine paged KV (`gs = 64`) up to 128K (`131,072` tokens)
+
+| Context (`1xC`) | `Int8` wall (ms) / **tok/s** | `Int8` GPU (ms) / eff GB/s | `Int8` KV | `Q4` wall (ms) / **tok/s** | `Q4` GPU (ms) / eff GB/s | **`Q4` KV** (vs FP16) |
+| --- | --- | --- | ---: | --- | --- | --- |
+| `1x4096` | `18.96` / **52.7** | `18.64` / `228.0` | `0.26 GiB` | `19.01` / **52.6** | `18.71` / `220.4` | `0.13 GiB` (`3.71x`) |
+| `1x16384` | `23.32` / **42.9** | `22.98` / `220.9` | `1.03 GiB` | `23.10` / **43.3** | `22.77` / `200.2` | `0.54 GiB` (`3.71x`) |
+| `1x32768` | `28.63` / **34.9** | `28.33` / `218.7` | `2.06 GiB` | `28.11` / **35.6** | `27.76` / `185.1` | `1.08 GiB` (`3.71x`) |
+| `1x65536` | `38.40` / **26.0** | `38.07` / `220.7` | `4.12 GiB` | `37.00` / **27.0** | `36.67` / `171.9` | `2.16 GiB` (`3.71x`) |
+| **`1x131072`** | `57.82` / **17.3** | `57.48` / **`223.2`** | `8.25 GiB` | **`54.50` / `18.3`** | `54.15` / `159.2` | **`4.31 GiB`** (vs `16.0 GiB`) |
+
+#### Continuous batching on 32-layer Llama-3.1 8B (`Q4` affine paged KV, `gs = 64`)
+
+| Batch × Max Context | Mode | Wall (ms) | GPU (ms) | **System tok/s** | Per-seq tok/s | Active KV |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| `4x4096` | Staggered `C/4..C` | 27.79 | 27.47 | **143.9** | 36.0 | `0.34 GiB` |
+| `8x4096` | Staggered `C/4..C` | 36.55 | 36.22 | **218.9** | 27.4 | `0.67 GiB` |
+| `16x4096` | Staggered `C/4..C` | 60.69 | 60.29 | **263.6** | 16.5 | `1.34 GiB` |
+| `8x16384` | Staggered `C/4..C` | 54.53 | 54.19 | **146.7** | 18.3 | `2.69 GiB` |
+| `4x4096` | Uniform full `C` | 29.01 | 28.70 | **137.9** | 34.5 | `0.54 GiB` |
+| `8x4096` | Uniform full `C` | 39.34 | 39.01 | **203.4** | 25.4 | `1.08 GiB` |
+| `16x4096` | Uniform full `C` | 66.61 | 66.26 | **240.2** | 15.0 | `2.16 GiB` |
+| `8x16384` | Uniform full `C` | 66.32 | 65.95 | **120.6** | 15.1 | `4.31 GiB` |
+
+#### 30-second sustained thermal hold (`32L Llama-3.1 8B`, `Q4` paged KV at `1x32768`)
+
+- **1,068 consecutive decode steps** in 30.0 s (`35.58 tok/s` average, `first_5s = 35.56 tok/s`, `last_5s = 35.58 tok/s`, **`kept = 1.0005` (`100.1%`)**) — zero throttling.
+
+### 8.4 Contiguous non-regression verification & paged test coverage
+
+Interleaved A/B/B/A runs against `origin/main` (`ff3c5b6`, `--reps 10 --sweeps 1`):
+
+| Case | Size | `origin/main` mean (ms) | Branch mean (ms) | Delta |
+| --- | --- | ---: | ---: | ---: |
+| `llm.w4a16.decode` | `1x512` | 3.622 | **3.488** | `-3.7%` (no regression) |
+| `llm.w4a16.decode` | `1x1024` | 3.703 | **3.648** | `-1.5%` (no regression) |
+| `llm.w4a16.decode` | `8x1024` | 7.597 | **7.521** | `-1.0%` (no regression) |
+
+- **Paged LLM verification (`tests/test_llm.m`)**: multi-layer paged `NATIVE`/`I8`/`Q4` matrix (`batch in {1, 4, 8}`, `seq_q in {1, 4}`, `logits_last_only in {0, 1}`, `logits_buf == NULL`, `pos_offsets`, `V in {137, 2051, 4099}` cross-block multi-row argmax tie-breaking, FP16 & W4A16 heads), direct 3-layer `batch = 4` heterogeneous `seq_lens = {5, 19, 32, 47}` Apple `MPSGraph` parity across `NATIVE`/`I8`/`Q4`, 8-step continuous-batching generation across 4 staggered sequences `{17, 65, 129, 256}` matching single-stream execution bit-for-bit plus interleaved contiguous/paged handle reuse, strict per-layer buffer/OOB-token validation, and 4-pthread concurrent shared-handle TSan stress (`0` races).

@@ -172,3 +172,44 @@ Standalone warmed benchmark (50 ms GPU warm-up, 11 samples, `group_size = 64`, a
   - `transformer_hw`: 6-configuration double-precision reference matrix (`D = 64/128`, GQA/MHA, `group_size = 32/64/128`, affine & symmetric, half-split & interleaved RoPE, zero-copy full-cache & strided partial-cache with `NaN`-poisoned unused KV slots `[seq_kv, max_seq_len)` verified untouched, in-place `out == x`), multi-step autoregressive equivalence (full 16-token prefill vs 10-token prefill + 6 single-token decode steps vs 10-token prefill + 6-token chunked prefill), GPU-vs-Hetero parity (`M = 1, 33, 128`, symmetric & affine, CPU & GPU SwiGLU paths), 2-layer stacked single-CB `bm_transformer_w4a16_encode` chaining, direct `MPSGraph` end-to-end decode & causal prefill parity, and strict undersized + `MTLStorageModePrivate` rejection across all 18 buffers (including `< 16 KiB` private buffers).
 - **Numerical accuracy**: across eight chained FP16 activation boundaries, observed max absolute error against the independent `double`-precision CPU reference is `1.12e-3..2.47e-3`, and direct parity against Apple `MPSGraph` is `9.77e-4..1.95e-3` across all four LLM geometries.
 - **Projected full-model throughput note**: projected `tok/s = M / (L * t_layer)` sums `L` identical quantized Transformer layers and does not include token embedding lookup, final RMSNorm, vocabulary LM-head projection, or token sampling. Stacking all `L` layers into a single `MTLCommandBuffer` via `bm_transformer_w4a16_encode` amortizes the ~65 us host launch floor across all `L` layers rather than per layer, pushing achievable 32-layer decode latency closer to the `578 us/layer` pure GPU time (`~54 tok/s` at 4K context for Llama-3 8B).
+
+---
+
+## 6. Paged & quantized (`Int8`/`Q4`) KV-cache and continuous-batching layer path
+
+`include/baremetal/transformer.h` and `src/transformer_w4a16.m` extend `bm_transformer_w4a16` with a 100% ABI-compatible paged & quantized KV-cache path wired directly to `bm_sdpa_paged_encode` (`BM_SDPA_KV_NATIVE`, `BM_SDPA_KV_I8`, `BM_SDPA_KV_Q4`), supporting heterogeneous continuous batching (`batch >= 1`, `seq_q in [1, 16]`, total active tokens `M = batch * seq_q`, `block_size in {16, 32}`) in a single `MTLCommandBuffer` with zero host waits.
+
+### 6.1 Public API additions (`include/baremetal/transformer.h`)
+
+- `bm_transformer_w4a16_paged_kv_desc`: specifies `batch`, `seq_q` (`1..16`), `max_seq_kv <= layer.max_seq_len`, `block_size` (`16` or `32`), `num_blocks`, `max_blocks_per_seq >= ceil(max_seq_kv / block_size)`, `kv_format` (`BM_SDPA_KV_NATIVE`, `BM_SDPA_KV_I8`, `BM_SDPA_KV_Q4`), `kv_group_size` (`0` for `NATIVE`; `32`, `64`, or `head_dim` for `I8`/`Q4`), and `kv_has_zeros` (`0` or `1`).
+- `bm_transformer_w4a16_paged_kv_buffers`: holds bridged `id<MTLBuffer>` handles for one layer's paged pools (`k_cache`, `v_cache`, optional `k_scales`/`v_scales`, optional `k_zeros`/`v_zeros`) and shared batch metadata (`block_tables[batch, max_blocks_per_seq]`, post-append `seq_lens[batch]`, optional explicit RoPE `pos_offsets[batch]`). When `pos_offsets == NULL`, query `qi in [0, seq_q)` of sequence `b` uses KV slot and RoPE position `seq_lens[b] - seq_q + qi`; when `pos_offsets != NULL`, KV slot remains `seq_lens[b] - seq_q + qi` while RoPE rotates with `pos_offsets[b] + qi` (clamped safely to `< max_seq_len`).
+- `bm_transformer_w4a16_paged_kv_desc_check`: validates descriptor invariants, checks `batch * seq_q` overflow (`BM_ERR_RANGE`), and optionally fills `bm_sdpa_paged_plan` with exact minimum per-layer pool and metadata byte lengths.
+- `bm_transformer_w4a16_paged_prepare` / `paged_encode` / `paged_run`: pre-allocates scratch buffers and pre-compiles all paged Metal pipelines, encodes the full layer into a caller-provided `MTLCommandBuffer`, or executes and waits (with optional `gpu_ns_out`). An internal `pthread_mutex_t` serializes shared-handle state across concurrent callers mixing contiguous and paged requests (`0` TSan data races).
+
+### 6.2 Fused `MTLMathModeSafe` RoPE + paged/quantized KV append kernels
+
+In **one compute dispatch per layer** (zero separate copy or quantization passes), three `MTLMathModeSafe` Metal kernels read the fused `[M = batch * seq_q, H + 2 * Hkv * D]` FP16 `QKV` output:
+
+1. **`tr_qkv_rope_paged_native`**: rotates `Q` into `[batch, Hq, seq_q, D]` FP16, rotates `K` in strict `float32` -> binary16, resolves physical page `pb = block_tables[b * max_blocks_per_seq + kv_pos / block_size]` and slot `off = kv_pos % block_size`, and writes `K` and `V` directly into `[num_blocks, Hkv, block_size, D]` FP16. Out-of-range `seq_lens` (`0`, `< seq_q`, `> max_seq_kv`) and out-of-range `block_tables` entries (`>= num_blocks`) are clamped/skipped safely without out-of-bounds access.
+2. **`tr_qkv_rope_paged_i8`**: computes rotated `K` (converted to binary16) and `V`, derives per-group `float32` min/max, FP16 scale, and optional `uint8` zero-point identically to `bm_sdpa_quantize_kv_i8`, and writes `int8` (symmetric) or `uint8` (affine) directly into the paged pool (`0` bit mismatches vs `bm_sdpa_quantize_kv_i8` and `MPSGraph dequantizeTensor`).
+3. **`tr_qkv_rope_paged_q4` (race-free atomic 32-bit CAS for `ng == 1` `zeros_u4`)**: packs `uint4` elements (`low nibble = even d`, `high nibble = odd d`) and FP16 scales with bit-exact parity to `bm_sdpa_quantize_kv_q4`. For affine `zeros_u4`, `k_zeros`/`v_zeros` are linearly bit-packed across `(block, head_kv, slot, group)`. Because `block_size in {16, 32}`, `zero_bytes` is always a multiple of 8 bytes (exact `uint32_t` words). When `ng = head_dim / kv_group_size == 1` (`kv_group_size == head_dim`, e.g., `D = 64, gs = 64` on Llama-3.2 1B or `D = 128, gs = 128`), adjacent slots `(2k, 2k + 1)` share one byte in `zeros_u4`. `tr_qkv_rope_paged_q4` binds `k_zeros`/`v_zeros` as `device atomic_uint *` and updates the owning `(ng * 4)`-bit slice with a 32-bit `atomic_compare_exchange_weak_explicit` loop, preserving pre-existing sibling nibbles across consecutive decode steps AND remaining 100% race-free across concurrent `seq_q > 1` writes in the same dispatch.
+4. **Zero-cost attention output transpose for `seq_q == 1`**: for any `batch >= 1` with `seq_q == 1`, `[batch, Hq, 1, D]` is byte-identical to `[batch, H]`, so `tr_attn_transpose_batched` is skipped completely; for `seq_q > 1`, `tr_attn_transpose_batched` maps `[batch, Hq, seq_q, D] -> [batch * seq_q, H]` in one vectorized `half4` pass.
+
+### 6.3 Paged layer verification (`tests/test_transformer.m`)
+
+- **Non-HW (`test_transformer`)**: validates `bm_transformer_w4a16_paged_kv_desc_check` across valid `NATIVE`/`I8`/`Q4` descriptors, exact `bm_sdpa_paged_plan` byte counts, invalid parameters, and `batch * seq_q` overflow (`BM_ERR_RANGE`).
+- **HW (`transformer_hw`)**:
+  - Contiguous-vs-paged `NATIVE` parity (`max_err <= 1e-3`) across `batch in {1, 4}`, `seq_q in {1, 4}`, `block_size in {16, 32}`, `D in {64, 128}`, half-split & interleaved RoPE, in-place `out == x`, shuffled page tables, and explicit `pos_offsets`.
+  - Bit-exact (`memcmp == 0`, `0` bit mismatches) `I8` (sym & affine) and `Q4` (sym & affine) KV writes vs `bm_sdpa_quantize_kv_{i8,q4}` and Apple `MPSGraph dequantizeTensor` across `ng in {1, 2, 4}`, including dedicated `ng == 1` sibling-nibble preservation checks for odd-slot appends, even-slot appends, page-boundary sequential steps, and concurrent `batch = 4, seq_q = 4` dispatches.
+  - Heterogeneous `batch = 8` (`seq_lens = {1, 17, 32, 33, 64, 100, 255, 512}`, `block_size = 32`, shuffled page tables) across `NATIVE`/`I8`/`Q4` with `NaN`-poisoned unreferenced pages, trailing slots, and scales verified 100% untouched, plus `seq_lens == 0`, `seq_lens < seq_q`, `seq_lens > max_seq_kv`, and OOB `block_tables` safety checks.
+  - 65-step autoregressive decode (`pos = 0..64`) across `NATIVE`, `I8` sym/affine, and `Q4` affine vs CPU `double` reference.
+  - Full buffer validation (NULL/undersized/unexpected scales or zeros, private buffer acceptance) and 4-pthread concurrent shared-handle stress mixing paged and contiguous calls (`0` races under TSan).
+
+### 6.4 Contiguous non-regression verification (`transformer.w4a16.decode`)
+
+Interleaved A/B/B/A runs against `origin/main` (`ff3c5b6`, `--reps 10 --sweeps 1`):
+
+| Case | Size | `origin/main` mean (us) | Branch mean (us) | Delta |
+| --- | --- | ---: | ---: | ---: |
+| `transformer.w4a16.decode` | `1x4096` | 633.3 | **629.3** | `-0.6%` (no regression) |
+| `transformer.w4a16.decode` | `8x1024` | 991.8 | **986.5** | `-0.5%` (no regression) |
