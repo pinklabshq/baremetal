@@ -1,0 +1,210 @@
+# Complete Multi-Layer Baremetal BitNet b1.58 Ternary LLM Engine (Metal GPU + CPU SME2)
+
+Apple-compute-free end-to-end multi-layer BitNet b1.58 ternary LLM inference engine (`include/baremetal/llm_bitnet.h`, `src/llm_bitnet.m`) for Apple Silicon M4 Pro. Composing `bm_transformer_bitnet`, `bm_gpu_qgemm`, `bm_qgemm_hetero`, `bm_sme_qgemm_w4a16`, and `bm_gpu_mlops` inside `libbaremetal.dylib`, `bm_llm_bitnet` executes the entire autoregressive ternary LLM pipeline from input token IDs to output logits and sampled next-token IDs for both **`W1.58A8`** (`int8` activations) and **`W1.58A4`** (`int4` activations):
+
+1. **Token Embedding Lookup (`llm_bn_embed_f16` / `llm_bn_embed_w4a16` / CPU NEON)**: gathers `[seq_q, H]` FP16 hidden states directly from either an FP16 `[V, H]` table or a quantized `W4A16` `[V, H]` table (supporting exact tied weights with a `W4A16` LM head via bit-exact nibble unpacking).
+2. **Single-Command-Buffer `L`-Layer BitNet b1.58 Stacking (`bm_transformer_bitnet_encode`)**: chains all `L` ternary Transformer layers (with optional BitNet SubLN before `O` and `Down` projections) back-to-back into **one `MTLCommandBuffer`** while sharing **a single `bm_transformer_bitnet` scratch executor** across all `L` layers (`(L - 1)x` activation scratch saved — `~100–300 MiB` total instead of `L * 100–300 MiB`). Hidden states ping-pong between two `[seq_q, H]` FP16 buffers (`sc_h[0]` and `sc_h[1]`), while per-layer 2-bit bitplane weights (`pos`/`neg`), norms, SubLN weights, and persistent FP16 KV caches (`k[l]`, `v[l]`) bind per layer.
+3. **Final `RMSNorm` (`bm_gpu_rmsnorm_encode` / CPU NEON)**: when `logits_last_only == 1` (default for prompt prefill and single-token decode), normalizes **only row `seq_q - 1`** via byte offset `(seq_q - 1) * H * 2` with zero slice copy, avoiding `(seq_q - 1) * V` wasted LM-head projections.
+4. **128k-Vocab `W4A16` or FP16 LM Head (`bm_gpu_qgemm_encode` / `llm_bn_f16_gemv_m1` / `llm_bn_f16_gemm_nt` / `bm_sme_qgemm_w4a16` / `bm_qgemm_hetero`)**: projects `[rows, H]` against `[V, H]` into FP16 `logits[rows, V]` with strict `float32` accumulation across `H`. Supports affine (`lm_head_has_zeros = 1`), symmetric (`lm_head_has_zeros = 0`), and FP16 (`lm_head_is_fp16 = 1`) LM heads.
+5. **Fused 2-Stage Deterministic GPU Argmax & Strict Float32 Sampler**:
+   - `llm_bn_argmax_stage1` + `llm_bn_argmax_stage2`: deterministic tie-breaking (lowest token index wins) GPU argmax appended inside the **same single `MTLCommandBuffer`**, reading back only **4 bytes (`uint32_t`)** on greedy decode.
+   - Reuses `bm_llm_sample_f16` (pure C11 strict `float32` greedy argmax and deterministic `splitmix64`-seeded temperature + `top_k` + `top_p` nucleus sampler) and provides `bm_llm_bitnet_generate` for complete prompt prefill + autoregressive decode loops with zero per-token allocations or shader compilations.
+
+`libbaremetal.dylib` links **zero** Apple compute frameworks (`otool -L` lists only `Foundation`, `Metal`, `IOKit`, `CoreFoundation`, `libobjc`, and `libSystem` — no `Accelerate`, `MetalPerformanceShaders`, `MetalPerformanceShadersGraph`, or `BNNS`). All reductions, norms, activation quantization scales, RoPE rotations, SDPA scores/softmax/values, SwiGLU, `int32` ternary dot products, LM-head accumulations, argmax comparisons, and sampling probabilities accumulate strictly in **`float32`** (or exact `int32` before `float32` scaling).
+
+All measurements were collected on Apple M4 Pro (`Mac16,7`, 20-core G16 GPU, 10 performance cores across two 16 MiB L2 clusters, ~273 GB/s GPU / ~229 GB/s CPU memory bandwidth, macOS 27.2).
+
+---
+
+## 1. Architecture, execution modes, and safety invariants
+
+### Execution modes (`bm_llm_mode`)
+
+- **`BM_LLM_GPU` (single-CB `L`-layer stacking)**: encodes embedding lookup, all `L` BitNet layers, final `RMSNorm`, LM head projection, and optional 2-stage GPU argmax into **one `MTLCommandBuffer`** (`bm_llm_bitnet_forward_encode`) with zero intermediate host waits. Completion uses `MTLSharedEvent` spin-wait (`<= 2 ms`) before sleeping.
+- **`BM_LLM_HETERO` (pure-CPU `M = 1` or whole-machine GPU + CPU SME2 prefill)**: runs CPU embedding lookup directly into `sc_h[0]`, all `L` BitNet layers through `bm_transformer_bitnet_run(..., BM_TRANSFORMER_HETERO, ...)` over unified `MTLStorageModeShared` buffers, CPU NEON final `RMSNorm`, and the fastest LM head (`bm_sme_qgemm_w4a16` for small `M = 1` vocabularies `V * H <= 8M`, GPU `bm_gpu_qgemm` for large `M = 1` vocabularies such as `128,256`, and `bm_qgemm_hetero` when `logits_last_only == 0 && seq_q >= 64`). When `seq_q == 1` and `V * H <= 8M`, the entire `L`-layer forward pass runs **zero-Metal pure-CPU** (`gpu_ns == 0.0`).
+- **`BM_LLM_AUTO`**: tuned empirically from the M4 Pro crossovers below:
+  - **`seq_q == 1` decode**: routes `W1.58A4` to zero-Metal pure-CPU (`BM_LLM_HETERO`) when the entire `L`-layer working set fits in P-core L2/SLC (`total_weights <= 32 MiB`, `total_kv <= 16 MiB`, and `V * H <= 8M` so no Metal submission is needed). Larger multi-layer models (1B / 3B / 8B, `367 MiB – 1.94 GiB` active) stream cold from DRAM and route to **`1-CB` stacked GPU** (`~2.0x` faster via 273 GB/s GPU DRAM bandwidth).
+  - **`seq_q > 1` prefill**: routes to whole-machine GPU + CPU SME2 (`BM_LLM_HETERO`) when all buffers are `MTLStorageModeShared` and:
+    - `W1.58A4`: `bm_sme_bi32_present() && seq_q >= 32 && layer_flops >= 2.0 GFLOP` (4-tile SME2 `BMOPA` + Metal GPU).
+    - `W1.58A8`: `bm_sme_i8_present() && seq_q >= 128 && layer_flops >= 20.0 GFLOP` (SME2 `SMOPA` + Metal GPU; keeps 1B `128x128` at `15.6 GFLOP` on `1-CB` GPU while routing 1B `256+` and 3B/8B `128+` to whole-machine hybrid).
+  - Automatically falls back to `BM_LLM_GPU` if any bound buffer uses `MTLStorageModePrivate`.
+
+### Public API and strict validation (`include/baremetal/llm_bitnet.h`)
+
+- `bm_llm_bitnet_desc_check`: validates `1 <= num_layers <= BM_LLM_MAX_LAYERS`, `1 <= vocab_size <= INT32_MAX`, nested `bm_transformer_bitnet_desc_check`, boolean option flags (`embed_is_w4a16`, `lm_head_has_zeros`, `lm_head_is_fp16`), `!(lm_head_is_fp16 && lm_head_has_zeros)`, `lm_head_group_size` validity whenever W4A16 is used, and 64-bit byte-size overflow checks.
+- **CPU token bounds validation before GPU dispatch**: `bm_llm_bitnet_forward`, `bm_llm_bitnet_generate`, and `bm_llm_bitnet_forward_encode` (for shared token buffers) verify every `tokens[i] < vocab_size` on the CPU before any dispatch (returning `BM_ERR_RANGE` with outputs untouched). Both GPU embedding kernels also clamp out-of-range IDs to zero as defense-in-depth.
+- **Atomic full-model buffer validation & thread safety**: validates every top-level, layer, SubLN, KV cache, logits, and argmax buffer before dispatch; explicitly checks `storageMode == MTLStorageModePrivate || contents == NULL` across every slot in `BM_LLM_HETERO`; serializes all mutable handle state and `signal_val` on an internal `pthread_mutex_t` for zero-race shared-handle concurrency.
+
+---
+
+## 2. Empirical crossovers, stacking ablation, and stage breakdown
+
+### 2.1 128k-vocab `W4A16` LM head shootout (`M = 1`, `gs = 64`, affine zeros)
+
+Single-token projection `[1, H] x [V, H]^T` on 10-core CPU NEON (`bm_sme_qgemm_w4a16_f16`) vs standalone Metal GPU (`bm_gpu_qgemm_run`):
+
+| Vocab `V` | Hidden `H` | Table size | CPU NEON (us) | GPU wall (us) | GPU kernel (us / GB/s) | Winner |
+| ---: | ---: | ---: | ---: | ---: | --- | --- |
+| `1,024` | `2,048` | `1.08 MiB` | **29.0** | 106.6 | 30.1 (`37.5 GB/s`) | **CPU 3.68x** |
+| `8,192` | `2,048` | `8.62 MiB` | 218.7 | **193.7** | 112.0 (`80.7 GB/s`) | **GPU 1.13x** |
+| `32,000` | `2,048` | `33.69 MiB` | 623.7 | **424.3** | 328.4 (`107.6 GB/s`) | **GPU 1.47x** |
+| `128,256` | `2,048` | `135.04 MiB` | 2,390.6 | **597.5** | **505.5** (`280.1 GB/s`) | **GPU 4.00x** |
+| `128,256` | `3,072` | `202.55 MiB` | 3,476.0 | **883.8** | **792.6** (`267.9 GB/s`) | **GPU 3.93x** |
+| `128,256` | `4,096` | `270.07 MiB` | 4,562.2 | **1,136.1** | **1,045.2** (`270.9 GB/s`) | **GPU 4.02x** |
+
+The CPU/GPU crossover falls at **`V * H ~= 8M` elements**: small vocabularies (`<= 8M` elements) avoid Metal launch latency and win up to `3.68x` on CPU, while 32k–128k LM heads saturate GPU memory bandwidth (`268–280 GB/s`) and beat CPU NEON by **`4.0x`**.
+
+### 2.2 `M = 1` `W1.58A4` small-to-large crossover (`1-CB` GPU vs zero-Metal pure-CPU)
+
+Warmed end-to-end single-token decode across model scales (separate GPU and CPU warmup loops):
+
+| Model | `L` | `H` | `V` | Total active weights | `1-CB` GPU wall (GPU ms) | `BM_LLM_HETERO` CPU (ms) | Winner (`GPU / HET`) |
+| --- | ---: | ---: | ---: | ---: | --- | ---: | --- |
+| `tiny-4L-H512` | 4 | 512 | 4,096 | `4.1 MiB` | 0.595 (`0.424`) | **0.140** | **CPU 4.24x** |
+| `small-6L-H768` | 6 | 768 | 4,096 | `10.6 MiB` | 0.695 (`0.504`) | **0.287** | **CPU 2.42x** |
+| `med-8L-H1024` | 8 | 1024 | 4,096 | `31.2 MiB` | 0.833 (`0.632`) | **0.654** | **CPU 1.27x** |
+| `med-12L-H1024` | 12 | 1024 | 32,000 | `60.3 MiB` | **1.095** (`0.857`) | 1.119 | **1-CB GPU 1.02x** |
+| `1B-1L-H2048` | 1 | 2048 | 4,096 | `18.8 MiB` | **0.335** (`0.192`) | 0.483 | **1-CB GPU 1.44x** |
+| `1B-4L-H2048` | 4 | 2048 | 4,096 | `62.3 MiB` | **0.723** (`0.550`) | 1.292 | **1-CB GPU 1.79x** |
+| `1B-16L-V4k` | 16 | 2048 | 4,096 | `236.3 MiB` | **2.375** (`2.110`) | 5.107 | **1-CB GPU 2.15x** |
+| `1B-16L-V128k` | 16 | 2048 | 128,256 | `367.0 MiB` | **2.864** (`2.595`) | 5.717 | **1-CB GPU 2.00x** |
+
+On single-layer benchmarks, one layer (`14–55 MiB`) fits inside P-core L2/SLC and pays a full Metal submit per layer, letting pure-CPU win. Across a complete `L`-layer production LLM (`367 MiB – 1.94 GiB`), total weights exceed CPU caches by `10x–60x` while `1-CB` stacking amortizes Metal submit overhead across all `L` layers (`~6–15 us/layer`) and streams at GPU DRAM bandwidth (`200–273 GB/s`), giving **`1-CB` GPU a `2.0x` advantage** on 1B/3B/8B while pure-CPU keeps up to **`4.24x`** advantage on compact L2-resident models (`<= 32 MiB`).
+
+### 2.3 `1-CB` stacked vs `L-CB` per-layer submission & per-stage GPU breakdown (`1x1024`)
+
+Complete end-to-end single-token decode (`tokens -> embed -> L SubLN BitNet layers -> final RMSNorm -> 128,256-vocab W4A16 LM head -> 2-stage GPU argmax`, tight KV `max_seq_len == seq_kv`):
+
+| Model (`L, H, I`) | Weights (`layers + LM`) | `1-CB` wall (ms) | `1-CB` GPU (ms) | **`1-CB` tok/s** | `L-CB` wall (ms) | **Stacking gain** | `1L` GPU (`x L` ms) | `128k` LM GPU (ms) | Argmax delta |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | --- | ---: | ---: |
+| **Llama-3.2 1B** (`16, 2048, 8192`) | `232.0 + 135.0` (`367.0 MiB`) | **2.865–2.901** | 2.608–2.630 | **344.7–349.1** | 4.250 | **1.46x** | 0.139 (`2.225`) | 0.536 | `0.016 ms` |
+| **Llama-3.2 3B** (`28, 3072, 8192`) | `672.0 + 202.6` (`874.6 MiB`) | **5.875–5.891** | 5.532–5.543 | **169.8–170.2** | 8.273 | **1.41x** | 0.178 (`4.978`) | 0.828 | `< 0.01 ms` |
+| **Llama-3.1 8B** (`32, 4096, 14336`) | `1664.0 + 270.1` (`1934.1 MiB`) | **10.873–10.994** | 10.519–10.630 | **91.0–92.0** | 13.651 | **1.24x** | 0.306 (`9.780`) | 1.080 | `0.010 ms` |
+
+Key findings:
+- **Stacking gain**: folding `L + 2` separate Metal command buffers into one `MTLCommandBuffer` reclaims **`1.35 ms`** on 1B (`1.46x`), **`2.40 ms`** on 3B (`1.41x`), and **`2.66 ms`** on 8B (`1.24x`).
+- **Tied `W4A16` vs tied `FP16` LM head (1B `1x4096`)**: quantizing the tied `[128256, 2048]` table from FP16 (`501.0 MiB`) to `W4A16` (`135.0 MiB`) accelerates full 1B decode from `5.118 ms` (`195.4 tok/s`) to **`3.386 ms` (`295.4 tok/s`, `1.51x` faster)** and cuts total model footprint from `733 MiB` to **`367 MiB`**.
+- **Fused 2-stage GPU argmax**: scanning `128,256` FP16 logits resident in GPU L2/SLC immediately after the LM head adds `<= 16 us` (`0.09%–0.55%` of total step time) while returning only 4 bytes to the host.
+- **Note on partial KV occupancy (`seq_kv < max_seq_len`)**: when `pos_offset + seq_q < max_seq_len`, `bm_transformer_bitnet` currently materializes a contiguous `[Hkv, seq_kv, D]` active view per layer (`~0.68 ms` across 16L on 1B at `1024/4096`, `~2.46 ms` across 32L on 8B at `1024/8192`). When `max_seq_len == seq_kv`, KV buffers are read directly with zero copy.
+
+### 2.4 Full 16-layer Llama-3.2 1B prefill `GPU` vs `HETERO` crossover
+
+End-to-end 16-layer Llama-3.2 1B prefill (`embed + 16 SubLN layers + final RMSNorm + last-token 128k LM head + argmax`):
+
+| Prompt (`M`) | `W1.58A8` GPU (ms) | `W1.58A8` HETERO (ms) | `A8` boost | `W1.58A4` GPU (ms) | `W1.58A4` HETERO (ms) | `A4` boost | `A4` tok/s |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `32` | **14.66** | 21.84 | 0.671x | 14.65 | **13.77** | **1.064x** | 2,324 |
+| `64` | **23.34** | 32.10 | 0.727x | 23.33 | **20.20** | **1.155x** | 3,168 |
+| `128` | **41.69** | 51.88 | 0.804x | 41.67 | **30.04** | **1.387x** | 4,262 |
+| `256` | 77.49 | **63.31** | **1.224x** | 77.45 | **51.10** | **1.516x** | 5,010 |
+| `512` | 148.65 | **103.11** | **1.442x** | 148.62 | **89.28** | **1.665x** | 5,735 |
+| `1024` | 299.13 | **191.63** | **1.561x** | 299.13 | **159.49** | **1.876x** | **6,421** |
+
+4-tile SME2 `BMOPA` (`W1.58A4`) crosses over to whole-machine hybrid at **`M = 32`** (`1.064x`) and reaches **`1.88x` (`6,421 tok/s`)** at `M = 1024`, while SME2 `SMOPA` (`W1.58A8`) crosses over between `M = 128` (`15.6 GFLOP/layer`, GPU wins) and `M = 256` (`31.1 GFLOP/layer`, HETERO wins `1.22x` up to `1.56x`).
+
+---
+
+## 3. Apple 16-layer `MPSGraph` BitNet b1.58 audit
+
+To give Apple's official framework its strongest formulation on full 16-layer Llama-3.2 1B BitNet b1.58, `tools/bm/vs_llm_bitnet.m` builds and races **five** complete 16-layer `MPSGraph` models using **pre-transposed FP16 ternary weights** (`[K, N]`, which outperform `UInt4` dequant by `~2.2x` in `MPSGraph` on M4 Pro) plus symmetric `MTLSharedEvent` `.ev` spin-wait (`<best>.ev`) on every sweep:
+
+1. **Bit-exact `UInt8` `W4A16` embedding gather**: because macOS 27.2 `mps.gather` rejects `MPSDataTypeUInt4`, Apple's baseline gathers only the active `M` token rows as `UInt8` (`[V, H/2]` and `[V, ng/2]`) + `Float16` (`[V, ng]`) and unpacks nibbles on those `M` rows bit-identically to `bm_qgemm_dequantize_w4a16`.
+2. **Monolithic 16-layer graph (`full.l1`, `full.l0`, `full.exec`)**: encodes the complete 16-layer BitNet model (W4A16 embed + 16 SubLN layers with exact per-token absmax `rint`/`clamp` activation quantization + final RMSNorm + 128k `W4A16` LM head + `argMax`), racing `OptimizationLevel1`, `OptimizationLevel0`, and pre-compiled `MPSGraphExecutable` with explicit mapping of both `exec.feedTensors` and `exec.targetTensors`.
+3. **Single-CB stacked 16-layer `MPSGraphExecutable`s (`stk.l1`, `stk.l0`)**: compiles one embedding executable, one reusable single-layer BitNet executable (encoded 16 times across ping-pong activation buffers), and one LM-head+argmax executable into **one single `MPSCommandBuffer`**.
+4. **Why racing all 5 matters**: `stk.l0.ev` and `stk.l1.ev` won short/medium decode (`1x512`, `1x1024`) and `128x128` prefill, while `full.exec.ev` / `full.l1` won `1x4096` decode and `512x512`–`1024x1024` prefill.
+
+---
+
+## 4. Head-to-head `bm vs` benchmarks (Full 16-layer Llama-3.2 1B BitNet b1.58)
+
+All four cases run the complete 16-layer Llama-3.2 1B BitNet b1.58 model (`L=16, H=2048, I=8192, Hq=32, Hkv=8, D=64, V=128256, gs=64, SubLN=1`, tied affine `W4A16` embed & LM head, `367.0 MiB` active weights). Every run verifies all `128,256` output logits (`max_err`, `mae`) **and** exact `argmax` token ID on both sides against one shared `double`-precision CPU reference (`0` failures across all 14 rows; all `8/8` `--corrupt ours` / `--corrupt base` probes exit `1`).
+
+### 4.1 Decode: `llm.bitnet.decode` (`W1.58A8`) & `llm.bitnet.a4.decode` (`W1.58A4`) (`--reps 10 --sweeps 5 --cold`)
+
+| Case | Size (`MxC`) | Winning Apple base | Base (ms) | Ours (ms) | **Hot ratio** | 5-sweep range | **Cold ratio** | Apple tok/s | **Ours tok/s (hot/cold)** | `max_err` / `mae` / `argmax` |
+| --- | --- | --- | ---: | ---: | ---: | --- | ---: | ---: | --- | --- |
+| `llm.bitnet.decode` | `1x512` | `stk.l1.ev,stk.l0.ev,full.exec` | 15.127 | **2.795** | **5.412x** | 5.362–5.512 | **5.444x** | 66.1 | **357.8 / 359.8** | `1.38e-2` / `2.12e-3` / `19175` exact |
+| `llm.bitnet.decode` | `1x1024` | `stk.l0.ev` | 15.488 | **2.932** | **5.282x** | 5.243–5.304 | **5.355x** | 64.6 | **341.0 / 343.4** | `1.30e-2` / `2.20e-3` / `92648` exact |
+| `llm.bitnet.decode` | `1x4096` | `full.l0,full.exec.ev` | 16.681 | **3.409** | **4.893x** | 4.859–5.110 | **4.872x** | 59.9 | **293.3 / 293.3** | `1.18e-2` / `2.08e-3` / `123646` exact |
+| `llm.bitnet.decode` | `8x1024` | `stk.l0.ev,full.exec.ev` | 17.219 | **10.821** | **1.591x** | 1.576–1.608 | **1.585x** | 464.6 | **739.3 / 739.7** | `1.18e-2` / `1.92e-3` / `83019` exact |
+| `llm.bitnet.a4.decode` | `1x512` | `stk.l1.ev,stk.l0.ev` | 15.132 | **2.790** | **5.423x** | 5.404–5.451 | **5.454x** | 66.1 | **358.4 / 361.2** | `7.61e-2` / `1.25e-2` / `18384` exact |
+| `llm.bitnet.a4.decode` | `1x1024` | `stk.l0.ev,stk.l1.ev` | 15.501 | **2.939** | **5.274x** | 5.256–5.316 | **5.304x** | 64.5 | **340.2 / 341.4** | `6.75e-2` / `1.20e-2` / `123961` exact |
+| `llm.bitnet.a4.decode` | `1x4096` | `full.exec.ev,stk.l0.ev` | 16.640 | **3.413** | **4.876x** | 4.811–4.928 | **4.869x** | 60.1 | **293.0 / 293.1** | `7.62e-2` / `1.26e-2` / `73807` exact |
+| `llm.bitnet.a4.decode` | `8x1024` | `full.exec.ev,stk.l0.ev` | 17.147 | **10.821** | **1.585x** | 1.575–1.590 | **1.588x** | 466.5 | **739.3 / 739.3** | `8.73e-2` / `1.43e-2` / `112602` exact |
+
+Apple's 16-layer `MPSGraph` FP16-ternary model must read `1.82 GiB` of unpacked FP16 weights per token (8x larger than 2-bit bitplanes) plus the `135 MiB` LM head (`~15.1–16.7 ms` per token, `60–66 tok/s`). Our `1-CB` stacked 2-bit ternary engine reads only `367 MiB + KV`, sustaining **`293–361 tok/s`** (`4.87x–5.45x` faster than Apple) on single-token decode and **`739 tok/s`** (`1.59x`) on batch-8 decode.
+
+### 4.2 Prefill: `llm.bitnet.prefill` (`W1.58A8`) & `llm.bitnet.a4.prefill` (`W1.58A4`) (`--reps 6 --sweeps 5 --cold`)
+
+| Case | Size (`MxC`) | Winning Apple base | Base (ms) | Ours (ms) | **Hot ratio** | 5-sweep range | **Cold ratio** | Ours mode | Apple tok/s | **Ours tok/s (hot/cold)** | `max_err` / `mae` / `argmax` |
+| --- | --- | --- | ---: | ---: | ---: | --- | ---: | --- | ---: | --- | --- |
+| `llm.bitnet.prefill` | `128x128` | `stk.l0.ev,stk.l1.ev,full.exec.ev` | 45.712 | **41.715** | **1.096x** | 1.095–1.097 | **1.096x** | `GPU` | 2,800 | **3,068 / 3,069** | `4.90e-2` / `8.81e-3` / `53527` exact |
+| `llm.bitnet.prefill` | `512x512` | `full.exec.ev` | 153.953 | **103.459** | **1.488x** | 1.421–1.493 | **1.485x** | `HETERO` | 3,326 | **4,949 / 4,934** | `4.30e-2` / `7.31e-3` / `122629` exact |
+| `llm.bitnet.prefill` | `1024x1024` | `full.exec.ev,full.l1` | 303.949 | **191.142** | **1.590x** | 1.399–1.595 | **1.575x** | `HETERO` | 3,369 | **5,357 / 5,301** | `3.63e-2` / `6.25e-3` / `16310` exact |
+| `llm.bitnet.a4.prefill` | `128x128` | `stk.l1.ev,stk.l0.ev` | 45.710 | **30.738** | **1.487x** | 1.259–1.498 | **1.496x** | `HETERO` | 2,800 | **4,164 / 4,185** | `8.69e-1` / `1.44e-1` / `127080` exact |
+| `llm.bitnet.a4.prefill` | `512x512` | `stk.l1,full.exec,full.exec.ev` | 153.931 | **89.276** | **1.724x** | 1.720–1.753 | **1.724x** | `HETERO` | 3,326 | **5,735 / 5,738** | `7.40e-1` / `1.28e-1` / `72767` exact |
+| `llm.bitnet.a4.prefill` | `1024x1024` | `stk.l1,full.l1,full.exec.ev` | 304.037 | **159.813** | **1.902x** | 1.899–1.907 | **1.905x** | `HETERO` | 3,368 | **6,407 / 6,423** | `7.17e-1` / `1.25e-1` / `85000` exact |
+
+---
+
+## 5. Full-model end-to-end throughput: BitNet b1.58 vs `W4A16` (1B / 3B / 8B)
+
+Direct apples-to-apples comparison on the same Apple M4 Pro (tight KV caches `max_seq_len == seq_kv`, full `128,256`-vocab `W4A16` LM head + 2-stage GPU argmax):
+
+### 5.1 Autoregressive decode (`1-CB` stacked GPU)
+
+| Model | `W4A16` weights | **BitNet weights** | Shape | `W4A16` (ms / tok/s) | **`W1.58A8` (ms / tok/s)** | **`W1.58A4` (ms / tok/s)** | **BitNet vs W4A16** | BitNet BW |
+| --- | ---: | ---: | --- | --- | --- | --- | ---: | ---: |
+| **Llama-3.2 1B** (`16L`) | `635.3 MiB` | **`367.0 MiB`** (`1.73x` smaller) | `1x1024` | `3.671 ms` / `272.4` | **`2.901 ms` / `344.7`** | **`2.865 ms` / `349.1`** | **1.28x** | `146.1 GB/s` |
+| **Llama-3.2 1B** (`16L`) | `635.3 MiB` | **`367.0 MiB`** | `1x4096` | `4.125 ms` / `242.4` | **`3.386 ms` / `295.4`** | **`3.402 ms` / `293.9`** | **1.22x** | `153.3 GB/s` |
+| **Llama-3.2 3B** (`28L`) | `1,651.6 MiB` | **`874.6 MiB`** (`1.89x` smaller) | `1x1024` | `8.382 ms` / `119.3` | **`5.875 ms` / `170.2`** | **`5.891 ms` / `169.8`** | **1.43x** | `176.1 GB/s` |
+| **Llama-3.2 3B** (`28L`) | `1,651.6 MiB` | **`874.6 MiB`** | `1x4096` | `9.857 ms` / `101.5` | **`7.363 ms` / `135.8`** | **`7.449 ms` / `134.2`** | **1.34x** | `188.4 GB/s` |
+| **Llama-3.1 8B** (`32L`) | `3,858.1 MiB` | **`1,934.1 MiB`** (`2.00x` smaller) | `1x1024` | `17.736 ms` / `56.4` | **`10.994 ms` / `91.0`** | **`10.873 ms` / `92.0`** | **1.63x** | `198.9 GB/s` |
+| **Llama-3.1 8B** (`32L`) | `3,858.1 MiB` | **`1,934.1 MiB`** | `1x4096` | `19.267 ms` / `51.9` | **`12.432 ms` / `80.4`** | **`12.541 ms` / `79.7`** | **1.55x** | `206.3 GB/s` |
+| **Llama-3.1 8B** (`32L`) | `3,858.1 MiB` | **`1,934.1 MiB`** | `1x8192` | — | **`14.587 ms` / `68.6`** | **`14.578 ms` / `68.6`** | — | **`212.8 GB/s`** |
+
+### 5.2 Prompt prefill (`1024x1024`, whole-machine GPU + CPU SME2 `BM_LLM_HETERO`)
+
+| Model | `W1.58A8` GPU (ms) | **`W1.58A8` HETERO (ms / tok/s)** | `A8` boost | **`W1.58A4` HETERO (ms / tok/s)** | **`A4` boost** |
+| --- | ---: | --- | ---: | --- | ---: |
+| **Llama-3.2 1B** (`16L`) | 299.1 | **`191.6 ms` / `5,344 tok/s`** | **1.561x** | **`159.5 ms` / `6,421 tok/s`** | **1.876x** |
+| **Llama-3.2 3B** (`28L`) | 849.0 | **`508.7 ms` / `2,013 tok/s`** | **1.669x** | **`431.2 ms` / `2,375 tok/s`** | **1.969x** |
+| **Llama-3.1 8B** (`32L`) | 2,044.2 | **`1,159.5 ms` / `883 tok/s`** | **1.763x** | **`940.8 ms` / `1,088 tok/s`** | **2.174x** |
+
+---
+
+## 6. 60-second sustained autoregressive generation thermal hold (Full 32-layer Llama-3.1 8B BitNet b1.58)
+
+Continuous autoregressive single-token generation on the full 32-layer Llama-3.1 8B BitNet b1.58 model (`1,664.0 MiB` 2-bit ternary layers + `270.1 MiB` 128k `W4A16` LM head + `512.0 MiB` 4K FP16 KV cache = **`2.39 GiB` active DRAM traffic per token**, feeding each generated `argmax` token directly into the next step):
+
+| Window (s) | Tokens | Throughput (tok/s) | Caller-observed DRAM BW (GB/s) |
+| --- | ---: | ---: | ---: |
+| `0.0–5.0` | 399 | **79.7** | 204.3 |
+| `5.0–10.0` | 397 | 79.3 | 203.3 |
+| `10.0–15.0` | 397 | 79.4 | 203.6 |
+| `15.0–20.0` | 398 | 79.6 | 204.1 |
+| `20.0–25.0` | 399 | 79.6 | 204.2 |
+| `25.0–30.0` | 399 | 79.7 | 204.3 |
+| `30.0–35.0` | 399 | 79.7 | 204.3 |
+| `35.0–40.0` | 399 | 79.6 | 204.3 |
+| `40.0–45.0` | 398 | 79.5 | 204.0 |
+| `45.0–50.0` | 398 | 79.6 | 204.1 |
+| `50.0–55.0` | 398 | 79.5 | 203.8 |
+| **Total (`60.01 s`)** | **`4,774`** | **Initial `79.7` / Steady `79.5` (`99.8%` kept, mean `79.6 tok/s`)** | **`204.1 GB/s` (`12.25 TB` read)** |
+
+Full end-to-end `bm_llm_bitnet_generate(8B, 64-tok prompt -> 64 generated tokens)` also ran cleanly (`status=ok`, prefill `144.1 ms` / `444 tok/s`, decode 63 steps `675.2 ms` / `93.3 tok/s`).
+
+---
+
+## 7. Verification
+
+- **`test_llm_bitnet` (non-hardware)**: exhaustive `bm_llm_bitnet_desc_check` validation across layer counts (`1..BM_LLM_MAX_LAYERS`), vocabulary bounds, boolean flags, `lm_head_group_size` rules, nested BitNet layer descriptors, and 64-bit byte-size overflow checks.
+- **`llm_bitnet_hw` (hardware)**:
+  1. Multi-layer `double`-precision CPU reference matrix covering `W1.58A8` & `W1.58A4`, `SubLN=1` & `SubLN=0`, tied/untied affine/symmetric `W4A16` & `FP16` embed/LM head, `logits_last_only=0/1`, `D=64/128`, half-split & interleaved RoPE, ragged vocabularies (`V = 1, 137, 193, 257, 1001, 4099`), and cross-block equal-max argmax tie-breaking.
+  2. Exact bit-for-bit (`memcmp == 0`) equivalence of `1-CB` shared `layer_exec` vs `L` separate `bm_transformer_bitnet` executors vs `L-CB` per-layer submission across logits and all `L` KV caches for both `W1.58A8` and `W1.58A4`.
+  3. Autoregressive prompt + single-token decode equivalence and `bm_llm_bitnet_generate` (greedy + seeded stochastic `top_k`/`top_p` + boundary `max_new_tokens == 1` and exact `max_seq_len`).
+  4. `BM_LLM_GPU` vs `BM_LLM_HETERO` parity across `seq_q = 1` (zero-Metal pure-CPU, `gpu_ns == 0.0`), `seq_q = 17` (NULL `w_sum` auto-computation), `seq_q = 72` (`logits_last_only = 0` hetero LM head), and FP16 LM head.
+  5. Direct 3-layer Apple `MPSGraph` BitNet b1.58 parity for both `W1.58A8` and `W1.58A4` (decode and prefill).
+  6. Exhaustive 24-slot NULL / undersized / `MTLStorageModePrivate` rejection in `BM_LLM_HETERO`, private-buffer acceptance in `BM_LLM_GPU` & `BM_LLM_AUTO` fallback, and out-of-range token ID rejection (`BM_ERR_RANGE`).
+  7. 6-caller concurrent independent-handle and shared-handle stress passing ThreadSanitizer (`TSAN_OPTIONS=halt_on_error=1`) with zero data races.
+- **Static & build hygiene**: `-Wall -Wextra -Werror` zero warnings across Release, Debug, ASan+UBSan, and TSan; `otool -L libbaremetal.dylib` 100% Apple-compute-free; `tests/check_streaming.sh` zero SVE instructions outside streaming mode (including `test_llm_bitnet`).
