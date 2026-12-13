@@ -79,6 +79,19 @@ typedef struct vs_case {
     "4096x4096x16384 16x65536x1024 1024x65536x1024"
 #define TRANSFORMER_DECODE_SIZES "1x1024 1x4096 1x8192 8x1024 8x4096"
 #define TRANSFORMER_PREFILL_SIZES "128x128 512x512 1024x1024 2048x2048"
+#define BITNET_GPU_SIZES                                                       \
+    "1x4096x4096 1x14336x4096 1x4096x14336 8x4096x4096 128x4096x4096 "         \
+    "512x4096x4096 2048x4096x4096 4096x4096x4096 4097x4097x4096"
+#define BITNET_SME_SIZES                                                       \
+    "1x4096x4096 1x14336x4096 128x4096x4096 512x4096x4096 2048x4096x4096 "     \
+    "4096x4096x4096 4097x4097x4096"
+#define BITNET_SME_A4_SIZES                                                    \
+    "1x4096x4096 1x14336x4096 128x4096x4096 512x4096x4096 2048x4096x4096 "     \
+    "4096x4096x4096 4097x4097x4096 4096x4096x16384"
+#define BITNET_HETERO_SIZES                                                    \
+    "1x4096x4096 1x14336x4096 8x4096x4096 128x4096x4096 512x4096x4096 "        \
+    "2048x2048x2048 2048x4096x4096 4096x4096x4096 2048x14336x4096 "            \
+    "4096x14336x4096"
 
 // One line per case. A case on another device brings its own prepare.
 static const vs_case cases[] = {
@@ -246,6 +259,33 @@ static const vs_case cases[] = {
      "fastest of MPSGraph quantized Llama-3 layer (sep/fused L1/L0/exec)",
      "bm_transformer_w4a16", TRANSFORMER_PREFILL_SIZES, "16x16",
      vs_transformer_prepare},
+    // BitNet b1.58 2-bit ternary GEMM/GEMV (W1.58A8 and W1.58A4) on Metal GPU,
+    // CPU SME2, and whole-machine (GPU + CPU SME2) against Apple's fastest
+    // exact matmul.
+    {"gpu.bitnet",
+     "the fastest exact Apple matmul (Accelerate cblas_sgemm, MPS FP16/Int8, "
+     "and MPSGraph UInt4)",
+     "bm_gpu_bitnet", BITNET_GPU_SIZES, "64x128x128", vs_bitnet_prepare},
+    {"sme.bitnet",
+     "the fastest exact Apple matmul (Accelerate cblas_sgemm, MPS FP16/Int8, "
+     "and MPSGraph UInt4)",
+     "bm_sme_bitnet_w158a8_f32", BITNET_SME_SIZES, "64x128x128",
+     vs_bitnet_prepare},
+    {"sme.bitnet.a4",
+     "the fastest exact Apple matmul (Accelerate cblas_sgemm, MPS FP16/Int8, "
+     "and MPSGraph UInt4)",
+     "bm_sme_bitnet_w158a4_f32", BITNET_SME_A4_SIZES, "64x128x128",
+     vs_bitnet_prepare},
+    {"gemm.hetero.bitnet",
+     "the fastest exact Apple matmul (Accelerate cblas_sgemm, MPS FP16/Int8, "
+     "and MPSGraph UInt4)",
+     "bm_bitnet_hetero (W1.58A8)", BITNET_HETERO_SIZES, "64x128x128",
+     vs_bitnet_prepare},
+    {"gemm.hetero.bitnet.a4",
+     "the fastest exact Apple matmul (Accelerate cblas_sgemm, MPS FP16/Int8, "
+     "and MPSGraph UInt4)",
+     "bm_bitnet_hetero (W1.58A4)", BITNET_HETERO_SIZES, "64x128x128",
+     vs_bitnet_prepare},
 };
 
 #define CASE_COUNT (sizeof cases / sizeof cases[0])

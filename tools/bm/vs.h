@@ -193,4 +193,11 @@ bm_status vs_bgemm_prepare(const vs_request *request, vs_pair *pair,
 bm_status vs_transformer_prepare(const vs_request *request, vs_pair *pair,
                                  char *message, size_t message_size);
 
+// BitNet b1.58 2-bit ternary GEMM/GEMV cases (gpu.bitnet, sme.bitnet,
+// sme.bitnet.a4, gemm.hetero.bitnet, gemm.hetero.bitnet.a4) raced head to head
+// against Apple's fastest exact matmul (Accelerate cblas_sgemm, MPS FP16/Int8,
+// and MPSGraph UInt4 dequantize + matmul).
+bm_status vs_bitnet_prepare(const vs_request *request, vs_pair *pair,
+                            char *message, size_t message_size);
+
 #endif
