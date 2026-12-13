@@ -241,4 +241,11 @@ bm_status vs_moe_prepare(const vs_request *request, vs_pair *pair,
 bm_status vs_llm_moe_prepare(const vs_request *request, vs_pair *pair,
                              char *message, size_t message_size);
 
+// Baremetal speculative decoding (4-layer Llama-3.2 1B-width draft + 8-layer
+// Llama-3.1 8B-width target, tied W4A16 embed/LM head, 1-CB GPU-chained) on
+// strided FP16 and paged Q4 KV caches raced head to head against Apple's
+// fastest exact MPSGraph speculative step.
+bm_status vs_spec_decode_prepare(const vs_request *request, vs_pair *pair,
+                                 char *message, size_t message_size);
+
 #endif

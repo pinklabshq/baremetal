@@ -112,6 +112,8 @@ typedef struct vs_case {
 #define TRANSFORMER_MOE_DECODE_SIZES "1x1024 1x4096 8x1024"
 #define LLM_MOE_QWEN3_DECODE_SIZES "1x512 1x1024 1x4096 8x1024"
 #define LLM_MOE_QWEN3_PREFILL_SIZES "64x64 256x256 512x512"
+#define LLM_SPEC_DECODE_SIZES "4x1024 4x4096 6x1024 6x4096"
+#define LLM_SPEC_PAGED_SIZES "4x1024 4x4096 6x4096"
 
 // One line per case. A case on another device brings its own prepare.
 static const vs_case cases[] = {
@@ -494,6 +496,17 @@ static const vs_case cases[] = {
      "(L1/L0/exec)",
      "bm_llm_moe_w4a16 (Qwen3-30B-A3B 8L)", LLM_MOE_QWEN3_PREFILL_SIZES,
      "16x16", vs_llm_moe_prepare},
+    // Baremetal speculative decoding (4L Llama-3.2 1B draft + 8L Llama-3.1 8B
+    // target, tied W4A16 embed/LM head, 1-CB GPU-chained) against Apple's
+    // fastest exact MPSGraph speculative step (strided FP16 and paged Q4 KV).
+    {"llm.spec.w4a16.decode",
+     "fastest of MPSGraph speculative decode (mps.spec.l1/l0/ex)",
+     "bm_spec_decode_w4a16", LLM_SPEC_DECODE_SIZES, "2x64",
+     vs_spec_decode_prepare},
+    {"llm.spec.w4a16.paged",
+     "fastest of MPSGraph paged Q4 speculative decode (mps.spec.q4.l1/l0/ex)",
+     "bm_spec_decode_w4a16 (paged Q4)", LLM_SPEC_PAGED_SIZES, "2x64",
+     vs_spec_decode_prepare},
 };
 
 #define CASE_COUNT (sizeof cases / sizeof cases[0])
