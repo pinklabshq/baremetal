@@ -17,5 +17,6 @@
 #include <baremetal/sdpa.h>
 #include <baremetal/mlops.h>
 #include <baremetal/transformer.h>
+#include <baremetal/bitnet.h>
 
 #endif
