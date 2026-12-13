@@ -827,11 +827,195 @@ static void test_gpu_and_hetero_shapes(id<MTLDevice> dev, id<MTLCommandQueue> q)
         free(ref4);
     }
 
+    // Exhaustive GPU M=1 decode, M=2..16 batched decode, and 32x32 prefill
+    // sweep covering odd M/N/K, dirty tail bits, unaligned a_off (1, 3, 5),
+    // A8, A4 (dynamic 4-plane fast path), and mixed A4/A8 rows & blocks!
+    {
+        const struct {
+            uint32_t m, n, k;
+            size_t a_off;
+            int mixed;
+        } sweep[] = {
+            {1, 1, 1, 1, 0},       // dec_m1_pop: minimal N=1, K=1, unaligned
+            {1, 7, 15, 3, 0},      // dec_m1_pop: N<8, K<32, unaligned
+            {1, 15, 31, 5, 0},     // dec_m1_pop: N<16, rem=31
+            {1, 16, 32, 0, 0},     // dec_m1_pop: exact 1 word, aligned
+            {1, 17, 1024, 0, 0},   // dec_m1_pop: exact 32-word uniform loop
+            {1, 33, 1025, 3, 0},   // dec_m1_pop: uniform loop + rem=1, unaligned
+            {1, 65, 2081, 0, 1},   // dec_m1_pop: mixed A4/A8 blocks + tail + rem
+            {2, 17, 17, 1, 0},     // dec_mb_pop_4r: M=2, K<32, unaligned
+            {3, 33, 1057, 3, 1},   // dec_mb_pop_4r: M=3, mixed A4/A8 rows
+            {4, 65, 1024, 0, 1},   // dec_mb_pop_4r: M=4, aligned, mixed A4/A8
+            {4, 8201, 65, 3, 1},   // dec_mb_pop_8r: M=4, N>8192, unaligned
+            {5, 19, 33, 5, 1},     // dec_mb_pop_4r: M=5 (2 M-tiles), N<=3072
+            {7, 3072, 65, 1, 0},   // dec_mb_pop_4r: M=7, N==3072 boundary
+            {7, 3073, 65, 3, 0},   // gemm_8x32x32: M=7, N>3072, K<2N
+            {8, 257, 1057, 0, 1},  // dec_mb_pop_4r: M=8, N<=3072, mixed A4/A8
+            {8, 4097, 129, 5, 0},  // gemm_8x32x32: M=8, N>3072, K<2N, unaligned
+            {9, 65, 33, 3, 0},     // gemm_8x32x32: M=9, N<8192
+            {9, 8192, 65, 0, 0},   // gemm_16x32x32: M=9, N==8192 boundary
+            {12, 8193, 97, 3, 0},  // gemm_16x32x32: M=12, ragged N & K
+            {15, 257, 97, 1, 0},   // gemm_8x32x32: M=15, N<8192
+            {16, 8201, 65, 0, 0},  // gemm_16x32x32: M=16, aligned
+            {17, 65, 65, 3, 0},    // gemm_32x32x32: M=17, unaligned
+            {31, 63, 64, 0, 0},    // gemm_32x32x32: M=31, aligned K=64
+            {33, 65, 129, 5, 0},   // gemm_32x32x32: M=33, unaligned
+        };
+        for (size_t si = 0; si < sizeof sweep / sizeof sweep[0]; si++) {
+            const uint32_t m = sweep[si].m;
+            const uint32_t n = sweep[si].n;
+            const uint32_t k = sweep[si].k;
+            const size_t a_off = sweep[si].a_off;
+            const uint32_t kw = (uint32_t)bm_bitnet_k_words(k);
+
+            id<MTLBuffer> ba = alloc_shared(dev, a_off + (size_t)m * k + 64u);
+            id<MTLBuffer> bwp = alloc_shared(dev, (size_t)n * kw * 4u + 64u);
+            id<MTLBuffer> bwn = alloc_shared(dev, (size_t)n * kw * 4u + 64u);
+            id<MTLBuffer> brs = alloc_shared(dev, (size_t)m * 4u + 64u);
+            id<MTLBuffer> bc = alloc_shared(dev, (size_t)m * n * 4u + 64u);
+
+            int8_t *w_i8 = malloc((size_t)n * k);
+            int32_t *ref = malloc((size_t)m * n * sizeof(int32_t));
+            CHECK(w_i8 && ref);
+            fill_ternary(w_i8, (size_t)n * k, &rng);
+            CHECK(bm_bitnet_pack_ternary(n, k, w_i8, k, bwp.contents,
+                                         bwn.contents, kw, NULL) == BM_OK);
+            poison_tail_bits(bwp.contents, bwn.contents, n, k, kw);
+            float *rs = brs.contents;
+            for (uint32_t i = 0; i < m; i++) {
+                rs[i] = ((float)((int)(rng_next(&rng) & 15u) - 8)) * 0.25f +
+                        0.375f;
+            }
+
+            // Test A8 (mode=0), A4 (mode=1), and mixed A4/A8 (mode=2 if enabled).
+            const int n_modes = sweep[si].mixed ? 3 : 2;
+            for (int mode = 0; mode < n_modes; mode++) {
+                int8_t *ap = (int8_t *)ba.contents + a_off;
+                if (mode == 0) {
+                    fill_a8(ap, (size_t)m * k, &rng);
+                } else if (mode == 1) {
+                    fill_a4(ap, (size_t)m * k, &rng);
+                } else {
+                    // Mix A4 and A8 across rows AND across 1024-element blocks!
+                    for (uint32_t i = 0; i < m; i++) {
+                        int8_t *row = ap + (size_t)i * k;
+                        for (uint32_t p = 0; p < k; p += 1024u) {
+                            const uint32_t len =
+                                (p + 1024u <= k) ? 1024u : (k - p);
+                            if (((i + (p / 1024u)) & 1u) == 0u) {
+                                fill_a4(row + p, len, &rng);
+                            } else {
+                                fill_a8(row + p, len, &rng);
+                            }
+                        }
+                    }
+                }
+                for (uint32_t i = 0; i < m; i++) {
+                    for (uint32_t j = 0; j < n; j++) {
+                        ref[(size_t)i * n + j] = ref_dot_i64(
+                            ap + (size_t)i * k, w_i8 + (size_t)j * k, k);
+                    }
+                }
+
+                // Exact int32
+                memset(bc.contents, 0x5A, bc.length);
+                CHECK(bm_gpu_bitnet_run(gpu, m, n, k, (__bridge void *)ba,
+                                        a_off, (__bridge void *)bwp, 0,
+                                        (__bridge void *)bwn, 0, NULL, 0, 1.0f,
+                                        (__bridge void *)bc, 0, 0,
+                                        NULL) == BM_OK);
+                const int32_t *gi = bc.contents;
+                int bad = 0;
+                for (size_t e = 0; e < (size_t)m * n; e++) {
+                    if (gi[e] != ref[e]) {
+                        bad++;
+                    }
+                }
+                CHECK(bad == 0);
+
+                // Exact scaled float32 (non-NULL row_scales and NULL row_scales)
+                const float ws = 0.625f;
+                memset(bc.contents, 0x5A, bc.length);
+                CHECK(bm_gpu_bitnet_run(gpu, m, n, k, (__bridge void *)ba,
+                                        a_off, (__bridge void *)bwp, 0,
+                                        (__bridge void *)bwn, 0,
+                                        (__bridge void *)brs, 0, ws,
+                                        (__bridge void *)bc, 0, 1,
+                                        NULL) == BM_OK);
+                const float *gf = bc.contents;
+                bad = 0;
+                for (uint32_t i = 0; i < m; i++) {
+                    const float sc = rs[i] * ws;
+                    for (uint32_t j = 0; j < n; j++) {
+                        const float want = (float)ref[(size_t)i * n + j] * sc;
+                        if (memcmp(&gf[(size_t)i * n + j], &want, 4) != 0) {
+                            bad++;
+                        }
+                    }
+                }
+                CHECK(bad == 0);
+
+                CHECK(bm_gpu_bitnet_run(gpu, m, n, k, (__bridge void *)ba,
+                                        a_off, (__bridge void *)bwp, 0,
+                                        (__bridge void *)bwn, 0, NULL, 0, ws,
+                                        (__bridge void *)bc, 0, 1,
+                                        NULL) == BM_OK);
+                bad = 0;
+                for (size_t e = 0; e < (size_t)m * n; e++) {
+                    const float want = (float)ref[e] * ws;
+                    if (memcmp(&gf[e], &want, 4) != 0) {
+                        bad++;
+                    }
+                }
+                CHECK(bad == 0);
+            }
+            free(w_i8);
+            free(ref);
+        }
+
+        // Deep-K M=8 shape hitting dec_mb_pop_8r (N=3073 > 3072, K=6147 >= 2*N),
+        // verified bit-exact against CPU SME2/NEON on both A8 and A4!
+        {
+            const uint32_t m = 8u, n = 3073u, k = 6147u;
+            const uint32_t kw = (uint32_t)bm_bitnet_k_words(k);
+            id<MTLBuffer> ba = alloc_shared(dev, (size_t)m * k + 16u);
+            id<MTLBuffer> bwp = alloc_shared(dev, (size_t)n * kw * 4u);
+            id<MTLBuffer> bwn = alloc_shared(dev, (size_t)n * kw * 4u);
+            id<MTLBuffer> bc = alloc_shared(dev, (size_t)m * n * 4u);
+            int8_t *w_i8 = malloc((size_t)n * k);
+            int32_t *cpu_ref = calloc((size_t)m * n, sizeof(int32_t));
+            CHECK(w_i8 && cpu_ref);
+            fill_ternary(w_i8, (size_t)n * k, &rng);
+            CHECK(bm_bitnet_pack_ternary(n, k, w_i8, k, bwp.contents,
+                                         bwn.contents, kw, NULL) == BM_OK);
+            poison_tail_bits(bwp.contents, bwn.contents, n, k, kw);
+            for (int a4 = 0; a4 <= 1; a4++) {
+                if (a4) {
+                    fill_a4(ba.contents, (size_t)m * k, &rng);
+                } else {
+                    fill_a8(ba.contents, (size_t)m * k, &rng);
+                }
+                CHECK(bm_sme_bitnet_w158a8_i32(m, n, k, ba.contents, k,
+                                               bwp.contents, bwn.contents, kw,
+                                               cpu_ref, n, 0) == BM_OK);
+                memset(bc.contents, 0x5A, bc.length);
+                CHECK(bm_gpu_bitnet_run(gpu, m, n, k, (__bridge void *)ba, 0,
+                                        (__bridge void *)bwp, 0,
+                                        (__bridge void *)bwn, 0, NULL, 0, 1.0f,
+                                        (__bridge void *)bc, 0, 0,
+                                        NULL) == BM_OK);
+                CHECK(memcmp(bc.contents, cpu_ref, (size_t)m * n * 4u) == 0);
+            }
+            free(w_i8);
+            free(cpu_ref);
+        }
+    }
+
     bm_bitnet_hetero_free(het);
     bm_gpu_bitnet_free(gpu);
 }
 
-// Adversarial K > 131,072 chunk-flush proof across ALL 5 GPU kernels + Hetero!
+// Adversarial K > 131,072 chunk-flush proof across ALL 7 GPU kernels + Hetero!
 // With a = -128 and w = -1, sum = 131,105 * 128 = 16,781,440 > 2^24 (16,777,216).
 // Unchunked float32 rounds past 2^24 and fails; Strategy B chunk-flush is exact.
 static void test_gpu_chunk_flush_k131105(id<MTLDevice> dev,
@@ -847,10 +1031,13 @@ static void test_gpu_chunk_flush_k131105(id<MTLDevice> dev,
     const uint32_t k = 131105u; // 4097 full words + 1 odd tail bit!
     const uint32_t kw = (uint32_t)bm_bitnet_k_words(k);
     const uint32_t shapes[][2] = {
-        {1, 17},    // dec_m1_4r
-        {2, 9},     // dec_mbatch
-        {8, 33},    // gemm_8x32x16
-        {33, 33},   // gemm_32x32x16
+        {1, 17},    // dec_m1_pop
+        {2, 9},     // dec_mb_pop_4r (m <= 4)
+        {8, 33},    // dec_mb_pop_4r (m <= 8, n <= 3072)
+        {5, 3073},  // dec_mb_pop_8r (m <= 8, n > 3072, k >= 2*n)
+        {10, 33},   // gemm_8x32x32  (9 <= m <= 16, n < 8192)
+        {12, 8193}, // gemm_16x32x32 (9 <= m <= 16, n >= 8192)
+        {33, 33},   // gemm_32x32x32
         {577, 577}, // gemm_64x64x16 ragged (tm64=10, tn64=10 -> 100 >= 80 tiles)
     };
 
@@ -927,52 +1114,63 @@ static void test_gpu_chunk_flush_k131105(id<MTLDevice> dev,
         }
     }
 
-    // Also prove aligned fast-path 64x64x16 chunk-flush (m=576, n=576, k=131112,
-    // tm64*tn64 = 9*9 = 81 >= 80, divisible by 8 so aligned_a == true, with
-    // partial final word rem=8).
+    // Also prove aligned fast-path chunk-flush (k = 131,112, divisible by 8 so
+    // aligned_a == true, partial final word rem = 8) across gemm_8x32x32,
+    // gemm_32x32x32, and gemm_64x64x16!
     {
-        const uint32_t m = 576u, n = 576u, ka = 131112u;
+        const uint32_t aligned_shapes[][2] = {
+            {10, 64},   // gemm_8x32x32 aligned
+            {32, 64},   // gemm_32x32x32 aligned
+            {576, 576}, // gemm_64x64x16 aligned (9x9 = 81 >= 80)
+        };
+        const uint32_t ka = 131112u;
         const uint32_t kwa = (uint32_t)bm_bitnet_k_words(ka);
-        id<MTLBuffer> ba = alloc_shared(dev, (size_t)m * ka);
-        id<MTLBuffer> bwp = alloc_shared(dev, (size_t)n * kwa * 4u);
-        id<MTLBuffer> bwn = alloc_shared(dev, (size_t)n * kwa * 4u);
-        id<MTLBuffer> bc = alloc_shared(dev, (size_t)m * n * 4u);
-        int8_t *ap = ba.contents;
-        for (uint32_t i = 0; i < m; i++) {
-            memset(ap + (size_t)i * ka,
-                   (i & 1u) ? (uint8_t)(int8_t)-128 : (uint8_t)127, ka);
-        }
-        uint32_t *wp = bwp.contents;
-        uint32_t *wn = bwn.contents;
-        memset(wp, 0, (size_t)n * kwa * 4u);
-        memset(wn, 0, (size_t)n * kwa * 4u);
-        const uint32_t lm = (1u << (ka & 31u)) - 1u;
-        for (uint32_t j = 0; j < n; j++) {
-            uint32_t *dst = (j & 1u) ? wn : wp;
-            for (uint32_t w = 0; w + 1u < kwa; w++) {
-                dst[(size_t)j * kwa + w] = 0xffffffffu;
+        for (size_t si = 0;
+             si < sizeof aligned_shapes / sizeof aligned_shapes[0]; si++) {
+            const uint32_t m = aligned_shapes[si][0];
+            const uint32_t n = aligned_shapes[si][1];
+            id<MTLBuffer> ba = alloc_shared(dev, (size_t)m * ka);
+            id<MTLBuffer> bwp = alloc_shared(dev, (size_t)n * kwa * 4u);
+            id<MTLBuffer> bwn = alloc_shared(dev, (size_t)n * kwa * 4u);
+            id<MTLBuffer> bc = alloc_shared(dev, (size_t)m * n * 4u);
+            int8_t *ap = ba.contents;
+            for (uint32_t i = 0; i < m; i++) {
+                memset(ap + (size_t)i * ka,
+                       (i & 1u) ? (uint8_t)(int8_t)-128 : (uint8_t)127, ka);
             }
-            dst[(size_t)j * kwa + kwa - 1u] = lm;
-        }
-        poison_tail_bits(wp, wn, n, ka, kwa);
-        CHECK(bm_gpu_bitnet_prepare(gpu, m, n, ka, 0, msg, sizeof msg) == BM_OK);
-        CHECK(bm_gpu_bitnet_run(gpu, m, n, ka, (__bridge void *)ba, 0,
-                                (__bridge void *)bwp, 0, (__bridge void *)bwn,
-                                0, NULL, 0, 1.0f, (__bridge void *)bc, 0, 0,
-                                NULL) == BM_OK);
-        const int32_t *got = bc.contents;
-        int mismatches = 0;
-        for (uint32_t i = 0; i < m; i++) {
-            const int64_t av = (i & 1u) ? -128 : 127;
+            uint32_t *wp = bwp.contents;
+            uint32_t *wn = bwn.contents;
+            memset(wp, 0, (size_t)n * kwa * 4u);
+            memset(wn, 0, (size_t)n * kwa * 4u);
+            const uint32_t lm = (1u << (ka & 31u)) - 1u;
             for (uint32_t j = 0; j < n; j++) {
-                const int64_t wv = (j & 1u) ? -1 : 1;
-                const int32_t want = (int32_t)(av * wv * (int64_t)ka);
-                if (got[(size_t)i * n + j] != want) {
-                    mismatches++;
+                uint32_t *dst = (j & 1u) ? wn : wp;
+                for (uint32_t w = 0; w + 1u < kwa; w++) {
+                    dst[(size_t)j * kwa + w] = 0xffffffffu;
+                }
+                dst[(size_t)j * kwa + kwa - 1u] = lm;
+            }
+            poison_tail_bits(wp, wn, n, ka, kwa);
+            CHECK(bm_gpu_bitnet_prepare(gpu, m, n, ka, 0, msg, sizeof msg) ==
+                  BM_OK);
+            CHECK(bm_gpu_bitnet_run(gpu, m, n, ka, (__bridge void *)ba, 0,
+                                    (__bridge void *)bwp, 0,
+                                    (__bridge void *)bwn, 0, NULL, 0, 1.0f,
+                                    (__bridge void *)bc, 0, 0, NULL) == BM_OK);
+            const int32_t *got = bc.contents;
+            int mismatches = 0;
+            for (uint32_t i = 0; i < m; i++) {
+                const int64_t av = (i & 1u) ? -128 : 127;
+                for (uint32_t j = 0; j < n; j++) {
+                    const int64_t wv = (j & 1u) ? -1 : 1;
+                    const int32_t want = (int32_t)(av * wv * (int64_t)ka);
+                    if (got[(size_t)i * n + j] != want) {
+                        mismatches++;
+                    }
                 }
             }
+            CHECK(mismatches == 0);
         }
-        CHECK(mismatches == 0);
     }
 
     bm_bitnet_hetero_free(het);
@@ -1371,6 +1569,12 @@ static void *hw_stress_worker(void *raw)
     hw_stress_arg *arg = raw;
     @autoreleasepool {
         uint32_t rng = 0x719900u + arg->tid * 53u;
+        const uint32_t gpu_shapes[4][3] = {
+            {1, 67, 129},   // dec_m1_pop
+            {4, 67, 129},   // dec_mb_pop_4r
+            {10, 67, 129},  // gemm_8x32x32
+            {12, 8193, 65}, // gemm_16x32x32
+        };
         const uint32_t m = 65u, n = 67u, k = 129u;
         const uint32_t kw = (uint32_t)bm_bitnet_k_words(k);
         id<MTLBuffer> ba = alloc_shared(arg->dev, (size_t)m * k);
@@ -1415,6 +1619,49 @@ static void *hw_stress_worker(void *raw)
             }
         }
         free(w);
+
+        // Also concurrently stress the new decode & batched GPU kernels!
+        for (int si = 0; si < 4; si++) {
+            const uint32_t gm = gpu_shapes[si][0];
+            const uint32_t gn = gpu_shapes[si][1];
+            const uint32_t gk = gpu_shapes[si][2];
+            const uint32_t gkw = (uint32_t)bm_bitnet_k_words(gk);
+            id<MTLBuffer> gba = alloc_shared(arg->dev, (size_t)gm * gk);
+            id<MTLBuffer> gbwp = alloc_shared(arg->dev, (size_t)gn * gkw * 4u);
+            id<MTLBuffer> gbwn = alloc_shared(arg->dev, (size_t)gn * gkw * 4u);
+            id<MTLBuffer> gbc = alloc_shared(arg->dev, (size_t)gm * gn * 4u);
+            int8_t *gw = malloc((size_t)gn * gk);
+            if (((arg->tid + (uint32_t)si) & 1u) != 0u) {
+                fill_a4(gba.contents, (size_t)gm * gk, &rng);
+            } else {
+                fill_a8(gba.contents, (size_t)gm * gk, &rng);
+            }
+            fill_ternary(gw, (size_t)gn * gk, &rng);
+            bm_bitnet_pack_ternary(gn, gk, gw, gk, gbwp.contents, gbwn.contents,
+                                   gkw, NULL);
+            poison_tail_bits(gbwp.contents, gbwn.contents, gn, gk, gkw);
+            bm_status st = bm_gpu_bitnet_run(
+                arg->gpu, gm, gn, gk, (__bridge void *)gba, 0,
+                (__bridge void *)gbwp, 0, (__bridge void *)gbwn, 0, NULL, 0,
+                1.0f, (__bridge void *)gbc, 0, 0, NULL);
+            if (st != BM_OK) {
+                arg->bad++;
+            } else {
+                const int32_t *got = gbc.contents;
+                const int8_t *ap = gba.contents;
+                const uint32_t jstep = (gn > 256u) ? 257u : 7u;
+                for (uint32_t i = 0; i < gm; i++) {
+                    for (uint32_t j = 0; j < gn; j += jstep) {
+                        const int32_t want = ref_dot_i64(
+                            ap + (size_t)i * gk, gw + (size_t)j * gk, gk);
+                        if (got[(size_t)i * gn + j] != want) {
+                            arg->bad++;
+                        }
+                    }
+                }
+            }
+            free(gw);
+        }
     }
     return NULL;
 }
