@@ -88,7 +88,7 @@ Key findings:
 - **Zero-copy strided KV caches at partial occupancy (`seq_kv < max_seq_len`)**: `bm_transformer_bitnet` passes `kv_stride = max_seq_len` directly into `bm_sdpa_encode_strided`, completely eliminating per-layer KV prefix copies across all `L` layers during autoregressive generation. Inside a fixed `max_seq_len = 8192` KV cache (`128,256`-vocab `W4A16` LM head + 2-stage GPU argmax), single-token latency scales strictly with active `seq_kv`:
   - **Llama-3.2 1B (16L)**: `seq_kv = 256` -> **`2.71–2.76 ms` (`362–369 tok/s`, GPU `2.43 ms` = `411 tok/s`)**; `seq_kv = 1024` -> **`2.85–2.99 ms` (`334–351 tok/s`, `1.25x` faster vs prefix copy)**; `seq_kv = 4096` -> **`3.37–3.56 ms` (`281–297 tok/s`, `1.84x` faster)**.
   - **Llama-3.2 3B (28L)**: `seq_kv = 256` -> **`5.38–5.69 ms` (`176–186 tok/s`, `1.14x`)**; `seq_kv = 1024` -> **`5.83–6.16 ms` (`162–172 tok/s`, `1.42x`)**; `seq_kv = 4096` -> **`7.40–7.69 ms` (`130–135 tok/s`, `2.28x` faster)**.
-  - **Llama-3.1 8B (32L)**: `seq_kv = 256` -> **`10.35 ms` (`96.6 tok/s`, GPU `10.02 ms` = `99.8 tok/s`, `1.07x`)**; `seq_kv = 1024` -> **`10.88 ms` (`91.9 tok/s`, `1.28x`)**; `seq_kv = 4096` -> **`12.43 ms` (`80.5 tok/s`, `1.88x` faster, `-10.93 ms/tok`)**; `seq_kv = 8192` -> **`14.52 ms` (`68.9 tok/s`)**.
+  - **Llama-3.1 8B (32L)**: `seq_kv = 256` -> **`10.43 ms` (`95.8–95.9 tok/s` wall, GPU `10.10 ms` = `99.0 tok/s`)** in `W1.58A4` and **`10.63 ms` (`94.1 tok/s` wall, GPU `10.43 ms` = `95.9 tok/s`)** in `W1.58A8`; `seq_kv = 1024` -> **`10.95 ms` (`91.3 tok/s`, `A4`) / `11.24 ms` (`89.0 tok/s`, `A8`)**; `seq_kv = 4096` -> **`12.56 ms` (`79.6 tok/s`, `A4`) / `12.57 ms` (`79.5 tok/s`, `A8`)**; `seq_kv = 8192` -> **`14.52 ms` (`68.9 tok/s`)**. On `M = 1`, the `270.1 MiB` `128k` `W4A16` LM head already runs at `1.057 ms` (`268.2 GB/s`, `98.2%` of M4 Pro hardware DRAM peak), saving `~11–30 us` vs `qgemv_m1_4r` and keeping `W1.58A4` `seq_kv = 256` GPU time at `10.10 ms` (`99.0 tok/s`); on full-sequence batched logits (`8x1024`, `logits_last_only = 0`, where the LM head runs `8 x 128256 x 4096`), `qgemm_8x32x64` cuts LM-head GPU time from `2.036 ms` to **`1.534 ms` (`1.33x`)**, saving `0.25–0.51 ms` end-to-end (`34.21 -> 33.70 ms` in `A8`, `30.49 -> 30.25 ms` in `A4`).
 
 ### 2.4 Full 16-layer Llama-3.2 1B prefill `GPU` vs `HETERO` crossover
 
@@ -122,18 +122,20 @@ To give Apple's official framework its strongest formulation on full 16-layer Ll
 
 All four cases run the complete 16-layer Llama-3.2 1B BitNet b1.58 model (`L=16, H=2048, I=8192, Hq=32, Hkv=8, D=64, V=128256, gs=64, SubLN=1`, tied affine `W4A16` embed & LM head, `367.0 MiB` active weights). Every run verifies all `128,256` output logits (`max_err`, `mae`) **and** exact `argmax` token ID on both sides against one shared `double`-precision CPU reference (`0` failures across all 14 rows; all `8/8` `--corrupt ours` / `--corrupt base` probes exit `1`).
 
-### 4.1 Decode: `llm.bitnet.decode` (`W1.58A8`) & `llm.bitnet.a4.decode` (`W1.58A4`) (`--reps 10 --sweeps 5 --cold`)
+### 4.1 Decode: `llm.bitnet.decode` (`W1.58A8`) & `llm.bitnet.a4.decode` (`W1.58A4`) (`--reps 12 --sweeps 5 --cold`)
 
 | Case | Size (`MxC`) | Winning Apple base | Base (ms) | Ours (ms) | **Hot ratio** | 5-sweep range | **Cold ratio** | Apple tok/s | **Ours tok/s (hot/cold)** | `max_err` / `mae` / `argmax` |
 | --- | --- | --- | ---: | ---: | ---: | --- | ---: | ---: | --- | --- |
-| `llm.bitnet.decode` | `1x512` | `stk.l0.ev,stk.l1.ev` | 15.068 | **2.761** | **5.458x** | 5.441–5.513 | **5.493x** | 66.4 | **362.2 / 364.2** | `1.38e-2` / `2.12e-3` / `19175` exact |
-| `llm.bitnet.decode` | `1x1024` | `stk.l1.ev,stk.l0.ev` | 15.420 | **2.920** | **5.282x** | 5.263–5.310 | **5.356x** | 64.9 | **342.5 / 345.8** | `1.30e-2` / `2.20e-3` / `92648` exact |
-| `llm.bitnet.decode` | `1x4096` | `full.exec.ev,stk.l0.ev` | 16.587 | **3.466** | **4.785x** | 4.758–4.842 | **4.835x** | 60.3 | **288.5 / 291.3** | `1.18e-2` / `2.08e-3` / `123646` exact |
-| `llm.bitnet.decode` | `8x1024` | `full.exec.ev,stk.l0.ev,stk.l1.ev` | 17.185 | **7.560** | **2.273x** | 2.256–2.307 | **2.295x** | 465.5 | **1,058.2 / 1,071.4** | `1.18e-2` / `1.92e-3` / `83019` exact |
-| `llm.bitnet.a4.decode` | `1x512` | `stk.l1.ev,stk.l0.ev` | 15.133 | **2.686** | **5.634x** | 5.602–5.707 | **5.660x** | 66.1 | **372.3 / 373.6** | `7.61e-2` / `1.25e-2` / `18384` exact |
-| `llm.bitnet.a4.decode` | `1x1024` | `stk.l1.ev,stk.l0.ev` | 15.467 | **2.840** | **5.445x** | 5.446–5.467 | **5.492x** | 64.7 | **352.1 / 354.3** | `6.75e-2` / `1.20e-2` / `123961` exact |
-| `llm.bitnet.a4.decode` | `1x4096` | `full.exec.ev,stk.l1.ev,stk.l0.ev` | 16.638 | **3.386** | **4.914x** | 4.866–4.936 | **4.991x** | 60.1 | **295.3 / 299.8** | `7.62e-2` / `1.26e-2` / `73807` exact |
-| `llm.bitnet.a4.decode` | `8x1024` | `full.exec.ev,stk.l0.ev,stk.l1.ev` | 17.157 | **6.682** | **2.568x** | 2.523–2.592 | **2.607x** | 466.3 | **1,197.2 / 1,212.8** | `8.73e-2` / `1.43e-2` / `112602` exact |
+| `llm.bitnet.decode` | `1x512` | `stk.l1.ev,stk.l0.ev` | 14.990 | **2.795** | **5.362x** | 5.316–5.448 | **5.419x** | 66.7 | **357.7 / 361.5** | `1.38e-2` / `2.12e-3` / `19175` exact |
+| `llm.bitnet.decode` | `1x1024` | `stk.l1.ev,full.exec.ev,stk.l0.ev` | 15.355 | **2.927** | **5.246x** | 5.177–5.356 | **5.276x** | 65.1 | **341.7 / 342.8** | `1.30e-2` / `2.20e-3` / `92648` exact |
+| `llm.bitnet.decode` | `1x4096` | `full.exec.ev,stk.l0.ev` | 16.519 | **3.455** | **4.781x** | 4.763–4.811 | **4.789x** | 60.5 | **289.4 / 289.8** | `1.18e-2` / `2.08e-3` / `123646` exact |
+| `llm.bitnet.decode` | `8x1024` | `stk.l1.ev,full.exec.ev,stk.l0.ev` | 16.950 | **7.541** | **2.248x** | 2.239–2.322 | **2.271x** | 472.0 | **1,060.9 / 1,071.3** | `1.18e-2` / `1.92e-3` / `83019` exact |
+| `llm.bitnet.a4.decode` | `1x512` | `stk.l1.ev,stk.l0.ev` | 14.982 | **2.697** | **5.556x** | 5.460–5.765 | **5.659x** | 66.7 | **370.8 / 377.0** | `7.61e-2` / `1.25e-2` / `18384` exact |
+| `llm.bitnet.a4.decode` | `1x1024` | `stk.l0.ev,stk.l1.ev` | 15.451 | **2.857** | **5.408x** | 5.353–5.454 | **5.475x** | 64.7 | **350.0 / 353.3** | `6.75e-2` / `1.20e-2` / `123961` exact |
+| `llm.bitnet.a4.decode` | `1x4096` | `stk.l1.ev,stk.l0.ev` | 16.541 | **3.385** | **4.887x** | 4.857–5.361 | **4.933x** | 60.5 | **295.4 / 297.9** | `7.62e-2` / `1.26e-2` / `73807` exact |
+| `llm.bitnet.a4.decode` | `8x1024` | `stk.l0.ev,full.exec.ev` | 17.058 | **6.650** | **2.565x** | 2.533–2.728 | **2.593x** | 469.0 | **1,203.0 / 1,216.8** | `8.73e-2` / `1.43e-2` / `112602` exact |
+
+*In interleaved A/B on `llm.bitnet.decode` / `llm.bitnet.a4.decode`, `qgemv_m1_2r` improves all `1x*` decode steps by `+0.4%–1.2%` (`2.705 -> 2.672 ms` at `A4 1x512`, `2.942 -> 2.909 ms` at `A8 1x1024`) while `8x1024` (`logits_last_only = 1`, which runs `M = 1` on the LM head) stays flat (`1.000x`, `6.642 -> 6.644 ms`). When callers request all `M` token logits (`logits_last_only = 0`), the standalone `8 x 128,256 x 2,048` LM head jumps `1.170x` (`991.6 -> 847.2 us`) and `16 x 128,256 x 2,048` jumps `2.191x` (`2.816 -> 1.285 ms`, `7.85x` vs Apple).*
 
 Apple's 16-layer `MPSGraph` FP16-ternary model must read `1.82 GiB` of unpacked FP16 weights per token (8x larger than 2-bit bitplanes) plus the `135 MiB` LM head (`~15.1–16.6 ms` per token, `60–66 tok/s`). Our `1-CB` stacked 2-bit ternary engine reads only `367 MiB + KV`, sustaining **`289–374 tok/s`** (`4.79x–5.66x` faster than Apple) on single-token decode and **`1,058–1,071 tok/s`** (`2.27x–2.30x`, `W1.58A8`) / **`1,197–1,213 tok/s`** (`2.57x–2.61x`, `W1.58A4`) on batch-8 decode.
 

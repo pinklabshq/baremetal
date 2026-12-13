@@ -104,31 +104,31 @@ Both cases evaluate the full Llama-3 8B layer (`H=4096, I=14336, Hq=32, Hkv=8, D
 
 | Size (`MxC`) | Winning Apple base | Base wall (us) | Ours wall (us) | Hot ratio | Sweep range | Cold ratio | Ours GPU (us) | Ours wall / GPU GB/s | Apple 32L tok/s | Ours 32L tok/s |
 | --- | --- | ---: | ---: | ---: | --- | ---: | ---: | --- | ---: | ---: |
-| `1x1024` | `mps.exec.ev` | 4,438.5 | **599.2** | **7.407x** | 7.354–7.482 | **7.256x** | 530.9 | 203.3 / **229.4** | 7.04 | **52.15** |
-| `1x4096` | `mps.sep.l1/exec/sep.l0.ev` | 4,612.8 | **648.5** | **7.113x** | 7.043–7.180 | **6.924x** | 578.0 | 207.2 / **232.5** | 6.77 | **48.19** |
-| `1x8192` | `mps.exec.ev,mps.fus.l1` | 4,797.5 | **715.0** | **6.710x** | 6.668–7.089 | **6.593x** | 641.9 | 211.4 / **235.5** | 6.51 | **43.71** |
-| `8x1024` | `mps.exec/fus.l0.ev` | 4,660.2 | **1,137.4** | **4.097x** | 4.066–4.172 | **4.048x** | 1,066.5 | 107.2 / 114.3 | 53.65 | **219.80** |
-| `8x4096` | `mps.exec.ev` | 4,842.1 | **1,360.2** | **3.560x** | 3.531–3.613 | **3.502x** | 1,285.8 | 98.9 / 104.6 | 51.63 | **183.79** |
+| `1x1024` | `mps.exec.ev,mps.sep.l1.ev` | 4,433.6 | **578.6** | **7.663x** | 7.630–7.814 | **7.462x** | 508.5 | 210.5 / **239.7** | 7.05 | **54.01** |
+| `1x4096` | `mps.exec.ev,mps.sep.l1` | 4,565.7 | **629.4** | **7.254x** | 7.226–7.541 | **7.085x** | 557.8 | 213.5 / **241.0** | 6.84 | **49.65** |
+| `1x8192` | `mps.sep.l1.ev,mps.exec` | 4,821.0 | **696.6** | **6.920x** | 6.746–7.008 | **6.804x** | 621.2 | 217.1 / **243.4** | 6.48 | **44.86** |
+| `8x1024` | `mps.exec/exec.ev/sep.l0.ev` | 4,653.9 | **981.0** | **4.744x** | 4.686–4.779 | **4.648x** | 908.3 | 124.2 / 134.1 | 53.72 | **254.84** |
+| `8x4096` | `mps.exec.ev/fus.l1.ev/fus.l0.ev` | 4,830.2 | **1,201.0** | **4.022x** | 3.994–4.093 | **3.960x** | 1,133.5 | 112.0 / 118.6 | 51.76 | **208.16** |
 
-Apple's single-graph `MPSGraph` `dequantizeTensor(UInt4) + matmul` decode path stalls at `26–32 GB/s` (`~4.4–4.8 ms` per layer even with `MPSGraphExecutable` + `.ev` spin-wait), whereas our fused single-CB W4A16 + Split-KV FlashDecoding + ML Ops layer sustains **`203–211 GB/s` caller-observed (`229–236 GB/s` pure GPU, 93–95% of DRAM ceiling)**, delivering **`6.71x–7.41x`** on single-token decode (`43.7–52.2 tok/s` projected across 32 Llama-3 8B layers) and **`3.56x–4.10x`** on batch-8 decode (`183.8–219.8 tok/s`).
+Apple's single-graph `MPSGraph` `dequantizeTensor(UInt4) + matmul` decode path stalls at `26–32 GB/s` (`~4.4–4.8 ms` per layer even with `MPSGraphExecutable` + `.ev` spin-wait), whereas our fused single-CB W4A16 + Split-KV FlashDecoding + ML Ops layer sustains **`210–217 GB/s` caller-observed (`240–243 GB/s` pure GPU)**, delivering **`6.92x–7.66x`** on single-token decode (`+2.1%–2.9%` interleaved A/B gain from `qgemv_m1_2r`) and **`4.02x–4.74x`** on batch-8 decode (`+12.2%–15.0%` interleaved A/B gain from `qgemm_8x32x64`, breaking the **sub-millisecond** barrier at `981 us` for a full 8B batch-8 layer).
 
 ### 3.1b Zero-copy strided KV-cache benefit at partial occupancy (`max_seq_len = 8192`)
 
 Real autoregressive generation runs inside a fixed-capacity KV cache (`seq_kv < max_seq_len`). Reading `k_cache`/`v_cache` directly via `bm_sdpa_encode_strided(..., max_seq_len, ...)` removes the per-layer prefix copy completely, keeping latency strictly monotonic with active `seq_kv` on full 32-layer Llama-3.1 8B W4A16 (`128,256`-vocab LM head + argmax):
 
-| Active `seq_kv` (`max = 8192`) | 1L GPU (us) | Full 32L 8B Wall (ms) | Full 32L 8B tok/s | Eliminated KV-copy overhead |
-| --- | ---: | ---: | ---: | ---: |
-| `256` | 510.5 | **17.54** | **57.0** | `-0.85 ms` (`1.05x`) |
-| `1024` | 526.7 | **18.19** | **55.0** | `-2.65 ms` (`1.15x`) |
-| `4096` | 577.0 | **19.74** | **50.7** | **`-11.12 ms` (`1.56x`)** |
-| `8192` | 640.9 | **21.82** | **45.8** | `0.00 ms` (`1.00x`, full cache) |
+| Active `seq_kv` (`max = 8192`) | Full 32L 8B Wall (ms) | Full 32L 8B GPU (ms) | Full 32L 8B tok/s (wall / GPU) | Interleaved A/B vs prev |
+| --- | ---: | ---: | --- | ---: |
+| `256` | **17.15** | 16.82 | **58.3 / 59.5** | **1.033x** (`17.72 -> 17.15 ms`) |
+| `1024` | **17.74** | 17.42 | **56.4 / 57.4** | **1.029x** (`18.25 -> 17.74 ms`) |
+| `4096` | **19.29** | 18.98 | **51.9 / 52.7** | **1.027x** (`19.80 -> 19.29 ms`) |
+| `8x1024` (`lo = 1`) | **30.60** | 30.29 | **261.4 / 264.1** | **1.158x** (`35.45 -> 30.60 ms`) |
 
 ### 3.2 `transformer.w4a16.prefill` (Whole-Machine GPU+SME2 vs fastest Apple `MPSGraph`)
 
 | Size (`MxC`) | Winning Apple base | Base wall (ms) | Ours wall (ms) | Hot ratio | Sweep range | Cold ratio | Ours mode | Base TFLOPS | Ours TFLOPS | Apple 32L tok/s | Ours 32L tok/s |
 | --- | --- | ---: | ---: | ---: | --- | ---: | --- | ---: | ---: | ---: | ---: |
-| `128x128` | `mps.exec/fus.l0.ev` | 11.068 | **8.578** | **1.290x** | 1.289–1.301 | **1.295x** | `GPU` | 5.06 | **6.52** | 361.4 | **466.3** |
-| `512x512` | `mps.exec/fus.l0.ev` | 34.641 | **24.532** | **1.412x** | 1.407–1.416 | **1.412x** | `HETERO` | 6.51 | **9.19** | 461.9 | **652.2** |
+| `128x128` | `mps.fus.l0.ev,mps.exec.ev` | 11.034 | **8.455** | **1.305x** | 1.304–1.308 | **1.311x** | `GPU` | 5.07 | **6.62** | 362.5 | **473.1** |
+| `512x512` | `mps.fus.l0/l1/exec.ev` | 34.692 | **24.500** | **1.416x** | 1.409–1.424 | **1.412x** | `HETERO` | 6.50 | **9.20** | 461.2 | **653.1** |
 | `1024x1024` | `mps.exec/fus.l0.ev` | 66.511 | **45.989** | **1.446x** | 1.445–1.450 | **1.446x** | `HETERO` | 6.85 | **9.90** | 481.1 | **695.8** |
 | `2048x2048` | `mps.sep.l0/exec/sep.l1.ev` | 132.098 | **91.087** | **1.450x** | 1.449–1.458 | **1.450x** | `HETERO` | 7.02 | **10.19** | 484.5 | **702.6** |
 

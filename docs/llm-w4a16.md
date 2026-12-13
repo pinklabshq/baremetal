@@ -101,22 +101,22 @@ To ensure Apple's official framework gets its absolute best formulation on full 
 
 Both benchmarks run the complete 16-layer Llama-3.2 1B model (`L=16, H=2048, I=8192, Hq=32, Hkv=8, D=64, V=128256, gs=64`, affine `uint4` zeros, tied `W4A16` embedding & LM head, `635.4 MiB` weights). Every run checks all `128,256` output logits AND the exact `argmax` token ID on both sides against a single shared `double`-precision CPU reference (`0` failures across all 7 shapes; `4/4` `--corrupt ours` and `--corrupt base` probes exit `1`).
 
-### 4.1 `llm.w4a16.decode` (`--reps 10 --sweeps 5 --cold`)
+### 4.1 `llm.w4a16.decode` (`--reps 12 --sweeps 5 --cold`)
 
 | Size (`MxC`) | Winning Apple base | Base wall (ms) | Ours wall (ms) | **Hot ratio** | Sweep range | **Cold ratio** | Ours GPU (ms) | Ours GB/s (hot/cold) | Apple tok/s | **Ours tok/s (hot/cold)** | `max_err` / `argmax` |
 | --- | --- | ---: | ---: | ---: | --- | ---: | ---: | --- | ---: | ---: | --- |
-| `1x512` | `full.exec.ev` | 23.772 | **3.668** | **6.480x** | 6.419–6.563 | **6.554x** | 3.52 | 186.3 / 188.6 | 42.1 | **272.6 / 275.9** | `7.22e-3` / `6218` exact |
-| `1x1024` | `full.exec.ev` | 24.215 | **3.835** | **6.315x** | 6.285–6.344 | **6.371x** | 3.74 | 182.6 / 184.1 | 41.3 | **260.8 / 262.9** | `6.66e-3` / `55592` exact |
-| `1x4096` | `full.exec.ev,stk.l1.ev` | 25.918 | **4.373** | **5.927x** | 5.921–6.028 | **6.010x** | 4.19 | 183.1 / 185.2 | 38.6 | **228.7 / 231.3** | `7.03e-3` / `81127` exact |
-| `8x1024` | `full.exec.ev` | 25.300 | **8.789** | **2.879x** | 2.848–2.889 | **2.871x** | 8.51 | 79.7 / 79.7 | 316.2 | **910.2 / 910.2** | `1.12e-2` / `111817` exact |
+| `1x512` | `full.exec.ev` | 23.705 | **3.530** | **6.715x** | 6.680–6.806 | **6.800x** | 3.38 | 193.5 / 195.9 | 42.2 | **283.3 / 286.7** | `7.22e-3` / `6218` exact |
+| `1x1024` | `full.exec.ev,full.l0.ev` | 24.150 | **3.702** | **6.523x** | 6.499–6.614 | **6.572x** | 3.60 | 189.2 / 190.8 | 41.4 | **270.1 / 272.4** | `6.66e-3` / `55592` exact |
+| `1x4096` | `full.exec.ev,stk.l1,stk.l0.ev` | 25.906 | **4.203** | **6.164x** | 6.142–6.410 | **6.202x** | 4.08 | 190.5 / 191.7 | 38.6 | **238.0 / 239.5** | `7.03e-3` / `81127` exact |
+| `8x1024` | `full.exec.ev` | 25.497 | **7.552** | **3.376x** | 3.321–3.592 | **3.366x** | 7.31 | 92.7 / 93.0 | 313.8 | **1,059.4 / 1,062.9** | `1.12e-2` / `111817` exact |
 
-Apple's 16-layer `MPSGraph` `UInt4` decode stalls at `28–31 GB/s` (`23.8–25.9 ms` per token, `38.6–42.1 tok/s`), while our single-CB stacked baremetal engine sustains **`183–189 GB/s` caller-observed** across all 16 layers + 128k LM head + argmax, delivering **`5.93x–6.48x` hot (`6.01x–6.55x` cold)** on single-token decode (`229–276 tok/s`) and **`2.88x`** on batch-8 decode (`910 tok/s`).
+Apple's 16-layer `MPSGraph` `UInt4` decode stalls at `28–31 GB/s` (`23.7–25.9 ms` per token, `38.6–42.2 tok/s`), while our single-CB stacked baremetal engine with `qgemv_m1_2r` and `qgemm_8x32x64` sustains **`189–196 GB/s` caller-observed** across all 16 layers + 128k LM head + argmax, delivering **`6.16x–6.72x` hot (`6.20x–6.80x` cold)** on single-token decode (`238–287 tok/s`, `+2.5%–4.2%` interleaved A/B) and **`3.38x`** on batch-8 decode (**`1,059–1,063 tok/s`**, **`+15.2%`** interleaved A/B gain).
 
-### 4.2 `llm.w4a16.prefill` (`--reps 6 --sweeps 5 --cold`)
+### 4.2 `llm.w4a16.prefill` (`--reps 12 --sweeps 5 --cold` on `128x128`; `--reps 6 --sweeps 5 --cold` on `512..1024`)
 
 | Size (`MxC`) | Winning Apple base | Base wall (ms) | Ours wall (ms) | **Hot ratio** | Sweep range | **Cold ratio** | Ours mode | Apple tok/s | **Ours tok/s (hot/cold)** | `max_err` / `argmax` |
 | --- | --- | ---: | ---: | ---: | --- | ---: | --- | ---: | ---: | --- |
-| `128x128` | `full.exec.ev,full.l0.ev,full.l1.ev` | 57.180 | **42.157** | **1.356x** | 1.350–1.378 | **1.354x** | `GPU` | 2,239 | **3,036 / 3,039** | `1.49e-2` / `115395` exact |
+| `128x128` | `full.exec.ev` | 56.830 | **41.861** | **1.358x** | 1.355–1.360 | **1.360x** | `GPU` | 2,252 | **3,058 / 3,061** | `1.49e-2` / `115395` exact |
 | `512x512` | `full.exec.ev,full.l1` | 164.419 | **120.821** | **1.361x** | 1.022–1.367* | **1.355x** | `HETERO` | 3,114 | **4,238 / 4,220** | `8.32e-3` / `44964` exact |
 | `1024x1024` | `stk.l0.ev,stk.l1.ev` | 310.704 | **226.249** | **1.373x** | 1.361–1.377 | **1.376x** | `HETERO` | 3,296 | **4,526 / 4,535** | `8.01e-3` / `14950` exact |
 
@@ -126,15 +126,17 @@ Apple's 16-layer `MPSGraph` `UInt4` decode stalls at `28–31 GB/s` (`23.8–25.
 
 ## 5. Full-model real end-to-end throughput (1B / 3B / 8B)
 
-Complete end-to-end throughput (embedding + all `L` layers + KV cache + final `RMSNorm` + `128,256`-vocab `W4A16` LM head + GPU argmax) across the three Llama-3 model sizes on M4 Pro:
+Complete end-to-end throughput (embedding + all `L` layers + persistent `max_seq_len = 8192` strided KV cache + final `RMSNorm` + `128,256`-vocab `W4A16` LM head + 2-stage GPU argmax) across the three Llama-3 model sizes on M4 Pro (interleaved A/B vs previous kernels, 100% identical argmax tokens across all 3 models and shapes):
 
-### 5.1 Autoregressive decode (`BM_LLM_GPU`, single-CB stacked)
+### 5.1 Autoregressive decode (`BM_LLM_GPU`, single-CB stacked, `max_seq_len = 8192`)
 
-| Model | Total weights | `1x1024` ms / **tok/s** | `1x4096` ms / **tok/s** | `1x4096` wall / GPU GB/s | `8x1024` ms / **tok/s** |
-| --- | ---: | --- | --- | --- | --- |
-| **Llama-3.2 1B** (`16L`, tied) | `635.4 MiB` | `3.816 ms` / **262.0 tok/s** | `4.317 ms` / **231.6 tok/s** | `185.4 / 190.3 GB/s` | `8.721 ms` / **917.3 tok/s** |
-| **Llama-3.2 3B** (`28L`, tied) | `1,651.9 MiB` | `8.780 ms` / **113.9 tok/s** | `10.271 ms` / **97.4 tok/s** | `214.4 / 220.3 GB/s` | `18.616 ms` / **429.7 tok/s** |
-| **Llama-3.1 8B** (`32L`, untied) | `4,128.6 MiB` | `18.312 ms` / **54.6 tok/s** | `19.831 ms` / **50.4 tok/s** | `231.1 / 234.6 GB/s` | `35.434 ms` / **225.8 tok/s** |
+| Model | Total weights | `1x256` ms / **tok/s** | `1x1024` ms / **tok/s** | `1x4096` ms / **tok/s** | `8x1024` (`lo=1`) ms / **tok/s** | `8x1024` (`lo=0`, `8x128k` logits) | `generate(256->32)` step / **tok/s** |
+| --- | ---: | --- | --- | --- | --- | --- | --- |
+| **Llama-3.2 1B** (`16L`, tied) | `635.4 MiB` | `3.449 ms` / **289.9** (`1.041x`) | `3.733 ms` / **267.9** (`1.021x`) | `4.279 ms` / **233.7** (`1.028x`) | `7.708 ms` / **1,037.9** (`1.150x`) | `7.949 ms` / **1,006.4** (`1.166x`) | `3.577 ms` / **279.6** (`1.028x`) |
+| **Llama-3.2 3B** (`28L`, tied) | `1,651.9 MiB` | `8.249 ms` / **121.2** (`1.019x`) | `8.748 ms` / **114.3** (`1.010x`) | `10.172 ms` / **98.3** (`1.017x`) | `16.163 ms` / **495.0** (`1.156x`) | `16.475 ms` / **485.6** (`1.166x`) | `8.270 ms` / **120.9** (`1.013x`) |
+| **Llama-3.1 8B** (`32L`, untied) | `4,128.6 MiB` | `17.151 ms` / **58.3** (`1.033x`) | `17.740 ms` / **56.4** (`1.029x`) | `19.285 ms` / **51.9** (`1.027x`) | `30.602 ms` / **261.4** (`1.158x`) | `31.067 ms` / **257.5** (`1.163x`) | `17.165 ms` / **58.3** (`1.032x`) |
+
+*Real sequential `bm_llm_w4a16_generate(prompt=256 -> 32 tokens, max_seq_len=8192)` also sped up prompt prefill cleanly across all three models (`1B`: `77.11 -> 75.88 ms`, `3B`: `213.34 -> 209.30 ms`, `8B`: `511.70 -> 501.76 ms`, `+1.6%–2.0%`), while 8B `1x4096` GPU time (`18.977 ms`) now sustains `241.3 GB/s` DRAM bandwidth end-to-end.*
 
 ### 5.2 Prompt prefill (`BM_LLM_GPU` vs whole-machine `BM_LLM_HETERO`)
 
