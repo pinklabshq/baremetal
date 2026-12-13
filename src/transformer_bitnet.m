@@ -47,23 +47,13 @@ typedef struct bn_norm_q_params {
 typedef struct bn_qkv_rope_params {
     uint32_t seq_q;
     uint32_t pos_offset;
-    uint32_t seq_kv;
     uint32_t max_seq_len;
     uint32_t hq;
     uint32_t hkv;
     uint32_t d;
     uint32_t n_qkv;
     uint32_t interleaved;
-    uint32_t write_view;
 } bn_qkv_rope_params;
-
-typedef struct bn_kv_copy_params {
-    uint32_t hkv;
-    uint32_t pos_offset;
-    uint32_t seq_kv;
-    uint32_t max_seq_len;
-    uint32_t d;
-} bn_kv_copy_params;
 
 typedef struct bn_attn_tr_q_params {
     uint32_t seq_q;
@@ -95,7 +85,6 @@ struct bm_transformer_bitnet {
 
     id<MTLComputePipelineState> p_rmsnorm_q_1vec;
     id<MTLComputePipelineState> p_rmsnorm_q_stream;
-    id<MTLComputePipelineState> p_kv_copy;
     id<MTLComputePipelineState> p_qkv_rope;
     id<MTLComputePipelineState> p_attn_tr_q_1vec;
     id<MTLComputePipelineState> p_attn_tr_q_stream;
@@ -120,11 +109,6 @@ struct bm_transformer_bitnet {
     id<MTLBuffer> sc_f32_h;   // [seq_q, H] float32
     id<MTLBuffer> sc_f16_0;   // [seq_q, H] FP16 (Q or res_mid)
     id<MTLBuffer> sc_f16_1;   // [seq_q, H] FP16 (attn_out)
-
-    // Contiguous active KV-cache view when seq_kv < max_seq_len && heads_kv > 1.
-    uint32_t view_seq_kv;
-    id<MTLBuffer> sc_k_view; // [heads_kv, seq_kv, head_dim] FP16
-    id<MTLBuffer> sc_v_view; // [heads_kv, seq_kv, head_dim] FP16
 
     // Per-thread CPU NEON row scratch (128B aligned per thread) and split-KV
     // partial softmax scratch.
@@ -161,22 +145,12 @@ static const char bitnet_transformer_msl[] =
     "struct bn_qkv_rope_params {\n"
     "    uint seq_q;\n"
     "    uint pos_offset;\n"
-    "    uint seq_kv;\n"
     "    uint max_seq_len;\n"
     "    uint hq;\n"
     "    uint hkv;\n"
     "    uint d;\n"
     "    uint n_qkv;\n"
     "    uint interleaved;\n"
-    "    uint write_view;\n"
-    "};\n"
-    "\n"
-    "struct bn_kv_copy_params {\n"
-    "    uint hkv;\n"
-    "    uint pos_offset;\n"
-    "    uint seq_kv;\n"
-    "    uint max_seq_len;\n"
-    "    uint d;\n"
     "};\n"
     "\n"
     "struct bn_attn_tr_q_params {\n"
@@ -339,47 +313,16 @@ static const char bitnet_transformer_msl[] =
     "}\n"
     "\n"
     "// ----------------------------------------------------------------------\n"
-    "// 2. KV-Cache Active View Copy + Fused Float32 QKV Split/RoPE/KV-Append\n"
+    "// 2. Fused Float32 QKV Split/RoPE/KV-Append\n"
     "// ----------------------------------------------------------------------\n"
-    "kernel void tr_bn_kv_copy_prefix(\n"
-    "    device const half *k_cache [[buffer(0)]],\n"
-    "    device const half *v_cache [[buffer(1)]],\n"
-    "    device half *k_view [[buffer(2)]],\n"
-    "    device half *v_view [[buffer(3)]],\n"
-    "    constant bn_kv_copy_params &p [[buffer(4)]],\n"
-    "    uint gid [[thread_position_in_grid]])\n"
-    "{\n"
-    "    uint d8 = p.d >> 3;\n"
-    "    ulong half_work = ulong(p.hkv) * ulong(p.pos_offset) * ulong(d8);\n"
-    "    if (ulong(gid) >= half_work * 2ul) return;\n"
-    "    bool is_v = ulong(gid) >= half_work;\n"
-    "    ulong idx = is_v ? (ulong(gid) - half_work) : ulong(gid);\n"
-    "    uint v8 = uint(idx % ulong(d8));\n"
-    "    ulong tmp = idx / ulong(d8);\n"
-    "    uint s = uint(tmp % ulong(p.pos_offset));\n"
-    "    uint h = uint(tmp / ulong(p.pos_offset));\n"
-    "    uint off = v8 << 3;\n"
-    "    ulong src_off = (ulong(h) * p.max_seq_len + s) * p.d + off;\n"
-    "    ulong dst_off = (ulong(h) * p.seq_kv + s) * p.d + off;\n"
-    "    if (is_v) {\n"
-    "        *(device vec<half, 8> *)(v_view + dst_off) =\n"
-    "            *(device const vec<half, 8> *)(v_cache + src_off);\n"
-    "    } else {\n"
-    "        *(device vec<half, 8> *)(k_view + dst_off) =\n"
-    "            *(device const vec<half, 8> *)(k_cache + src_off);\n"
-    "    }\n"
-    "}\n"
-    "\n"
     "kernel void tr_bn_qkv_rope_kv(\n"
     "    device const float *qkv [[buffer(0)]],\n"
     "    device half *q_out [[buffer(1)]],\n"
     "    device half *k_cache [[buffer(2)]],\n"
     "    device half *v_cache [[buffer(3)]],\n"
-    "    device half *k_view [[buffer(4)]],\n"
-    "    device half *v_view [[buffer(5)]],\n"
-    "    device const float *cos_tbl [[buffer(6)]],\n"
-    "    device const float *sin_tbl [[buffer(7)]],\n"
-    "    constant bn_qkv_rope_params &p [[buffer(8)]],\n"
+    "    device const float *cos_tbl [[buffer(4)]],\n"
+    "    device const float *sin_tbl [[buffer(5)]],\n"
+    "    constant bn_qkv_rope_params &p [[buffer(6)]],\n"
     "    uint gid [[thread_position_in_grid]])\n"
     "{\n"
     "    uint d8 = p.d >> 3;\n"
@@ -420,7 +363,6 @@ static const char bitnet_transformer_msl[] =
     "        uint kh = hh - p.hq;\n"
     "        ulong src_base = ulong(s) * p.n_qkv + ulong(p.hq + kh) * p.d;\n"
     "        ulong dst_cache = (ulong(kh) * p.max_seq_len + pos) * p.d;\n"
-    "        ulong dst_view = (ulong(kh) * p.seq_kv + pos) * p.d;\n"
     "        uint j = v8 << 2;\n"
     "        ulong toff = ulong(pos) * half_d + j;\n"
     "        float4 cv = *(device const float4 *)(cos_tbl + toff);\n"
@@ -428,14 +370,8 @@ static const char bitnet_transformer_msl[] =
     "        if (p.interleaved == 0u) {\n"
     "            float4 x0 = *(device const float4 *)(qkv + src_base + j);\n"
     "            float4 x1 = *(device const float4 *)(qkv + src_base + half_d + j);\n"
-    "            half4 y0 = half4(x0 * cv - x1 * sv);\n"
-    "            half4 y1 = half4(x1 * cv + x0 * sv);\n"
-    "            *(device half4 *)(k_cache + dst_cache + j) = y0;\n"
-    "            *(device half4 *)(k_cache + dst_cache + half_d + j) = y1;\n"
-    "            if (p.write_view != 0u) {\n"
-    "                *(device half4 *)(k_view + dst_view + j) = y0;\n"
-    "                *(device half4 *)(k_view + dst_view + half_d + j) = y1;\n"
-    "            }\n"
+    "            *(device half4 *)(k_cache + dst_cache + j) = half4(x0 * cv - x1 * sv);\n"
+    "            *(device half4 *)(k_cache + dst_cache + half_d + j) = half4(x1 * cv + x0 * sv);\n"
     "        } else {\n"
     "            float4 v0 = *(device const float4 *)(qkv + src_base + (j << 1));\n"
     "            float4 v1 = *(device const float4 *)(qkv + src_base + (j << 1) + 4u);\n"
@@ -443,13 +379,9 @@ static const char bitnet_transformer_msl[] =
     "            float4 x1 = float4(v0.y, v0.w, v1.y, v1.w);\n"
     "            float4 y0 = x0 * cv - x1 * sv;\n"
     "            float4 y1 = x1 * cv + x0 * sv;\n"
-    "            vec<half, 8> yv =\n"
+    "            *(device vec<half, 8> *)(k_cache + dst_cache + (j << 1)) =\n"
     "                vec<half, 8>(half(y0.x), half(y1.x), half(y0.y), half(y1.y),\n"
     "                             half(y0.z), half(y1.z), half(y0.w), half(y1.w));\n"
-    "            *(device vec<half, 8> *)(k_cache + dst_cache + (j << 1)) = yv;\n"
-    "            if (p.write_view != 0u) {\n"
-    "                *(device vec<half, 8> *)(k_view + dst_view + (j << 1)) = yv;\n"
-    "            }\n"
     "        }\n"
     "    } else {\n"
     "        uint vh = hh - (p.hq + p.hkv);\n"
@@ -458,12 +390,7 @@ static const char bitnet_transformer_msl[] =
     "        ulong dst_cache = (ulong(vh) * p.max_seq_len + pos) * p.d + off;\n"
     "        float4 v0 = *(device const float4 *)(qkv + src_off);\n"
     "        float4 v1 = *(device const float4 *)(qkv + src_off + 4u);\n"
-    "        vec<half, 8> hv = pack_h8(v0, v1);\n"
-    "        *(device vec<half, 8> *)(v_cache + dst_cache) = hv;\n"
-    "        if (p.write_view != 0u) {\n"
-    "            ulong dst_view = (ulong(vh) * p.seq_kv + pos) * p.d + off;\n"
-    "            *(device vec<half, 8> *)(v_view + dst_view) = hv;\n"
-    "        }\n"
+    "        *(device vec<half, 8> *)(v_cache + dst_cache) = pack_h8(v0, v1);\n"
     "    }\n"
     "}\n"
     "\n"
@@ -1355,8 +1282,7 @@ static bm_status ensure_cpu_scratch(bm_transformer_bitnet *layer, char *message,
 }
 
 static bm_status ensure_scratch(bm_transformer_bitnet *layer, uint32_t seq_q,
-                                uint32_t seq_kv, char *message,
-                                size_t message_size)
+                                char *message, size_t message_size)
 {
     const bm_transformer_bitnet_desc *d = &layer->desc;
     if (seq_q > layer->scratch_seq_q) {
@@ -1407,30 +1333,6 @@ static bm_status ensure_scratch(bm_transformer_bitnet *layer, uint32_t seq_q,
         layer->sc_f16_0 = h0;
         layer->sc_f16_1 = h1;
         layer->scratch_seq_q = seq_q;
-    }
-
-    const int need_view = (seq_kv < d->max_seq_len) && (d->heads_kv > 1u);
-    if (need_view && seq_kv > layer->view_seq_kv) {
-        size_t vb = 0u;
-        if (mul_sz_ovf((size_t)d->heads_kv, (size_t)seq_kv, &vb) ||
-            mul_sz_ovf(vb, (size_t)d->head_dim, &vb) ||
-            mul_sz_ovf(vb, 2u, &vb)) {
-            set_msg(message, message_size, "KV view byte overflow");
-            return BM_ERR_RANGE;
-        }
-        id<MTLBuffer> kv =
-            [layer->device newBufferWithLength:vb
-                                       options:MTLResourceStorageModeShared];
-        id<MTLBuffer> vv =
-            [layer->device newBufferWithLength:vb
-                                       options:MTLResourceStorageModeShared];
-        if (!kv || !vv) {
-            set_msg(message, message_size, "cannot allocate KV view buffers");
-            return BM_ERR_MEMORY;
-        }
-        layer->sc_k_view = kv;
-        layer->sc_v_view = vv;
-        layer->view_seq_kv = seq_kv;
     }
     return BM_OK;
 }
@@ -1593,10 +1495,9 @@ bm_status bm_transformer_bitnet_create(void *device, void *queue,
         struct {
             NSString *name;
             id<MTLComputePipelineState> __strong *slot;
-        } targets[12] = {
+        } targets[11] = {
             {@"tr_bn_rmsnorm_quant_1vec", &layer->p_rmsnorm_q_1vec},
             {@"tr_bn_rmsnorm_quant_stream", &layer->p_rmsnorm_q_stream},
-            {@"tr_bn_kv_copy_prefix", &layer->p_kv_copy},
             {@"tr_bn_qkv_rope_kv", &layer->p_qkv_rope},
             {@"tr_bn_attn_transpose_quant_1vec", &layer->p_attn_tr_q_1vec},
             {@"tr_bn_attn_transpose_quant_stream", &layer->p_attn_tr_q_stream},
@@ -1607,7 +1508,7 @@ bm_status bm_transformer_bitnet_create(void *device, void *queue,
             {@"tr_bn_swiglu_quant_stream", &layer->p_swiglu_q_stream},
             {@"tr_bn_res_add_f32_to_f16", &layer->p_res_add_f32_f16},
         };
-        for (int i = 0; i < 12; i++) {
+        for (int i = 0; i < 11; i++) {
             id<MTLFunction> fn = [lib newFunctionWithName:targets[i].name];
             if (fn == nil) {
                 set_msg(message, message_size,
@@ -1671,7 +1572,6 @@ void bm_transformer_bitnet_free(bm_transformer_bitnet *layer)
 
     layer->p_rmsnorm_q_1vec = nil;
     layer->p_rmsnorm_q_stream = nil;
-    layer->p_kv_copy = nil;
     layer->p_qkv_rope = nil;
     layer->p_attn_tr_q_1vec = nil;
     layer->p_attn_tr_q_stream = nil;
@@ -1690,8 +1590,6 @@ void bm_transformer_bitnet_free(bm_transformer_bitnet *layer)
     layer->sc_f32_h = nil;
     layer->sc_f16_0 = nil;
     layer->sc_f16_1 = nil;
-    layer->sc_k_view = nil;
-    layer->sc_v_view = nil;
     layer->dummy_w = nil;
     layer->event = nil;
     layer->queue = nil;
@@ -1723,7 +1621,7 @@ bm_status bm_transformer_bitnet_prepare(bm_transformer_bitnet *layer,
     @autoreleasepool {
         st = ensure_rope_tables(layer, seq_kv, message, message_size);
         if (st == BM_OK) {
-            st = ensure_scratch(layer, seq_q, seq_kv, message, message_size);
+            st = ensure_scratch(layer, seq_q, message, message_size);
         }
         if (st == BM_OK) {
             bm_sdpa_desc sd = make_sdpa_desc(&layer->desc, seq_q, seq_kv);
@@ -1842,8 +1740,6 @@ static bm_status validate_operands(const bm_transformer_bitnet *layer,
 
     if ((uint64_t)(d->heads_q + 2u * d->heads_kv) * seq_q * (d->head_dim >> 3) >
             UINT32_MAX ||
-        2ull * (uint64_t)d->heads_kv * pos_offset * (d->head_dim >> 3) >
-            UINT32_MAX ||
         (((uint64_t)seq_q * d->hidden_dim) >> 3) > UINT32_MAX) {
         return BM_ERR_RANGE;
     }
@@ -1895,48 +1791,18 @@ static void encode_rmsnorm_quant(const bm_transformer_bitnet *layer,
 static void encode_qkv_rope_and_kv(const bm_transformer_bitnet *layer,
                                    id<MTLComputeCommandEncoder> enc,
                                    id<MTLBuffer> k_cache, id<MTLBuffer> v_cache,
-                                   uint32_t seq_q, uint32_t pos_offset,
-                                   int need_view)
+                                   uint32_t seq_q, uint32_t pos_offset)
 {
     const bm_transformer_bitnet_desc *d = &layer->desc;
-    const uint32_t seq_kv = pos_offset + seq_q;
-    id<MTLBuffer> kv = need_view ? layer->sc_k_view : k_cache;
-    id<MTLBuffer> vv = need_view ? layer->sc_v_view : v_cache;
-
-    if (need_view && pos_offset > 0u) {
-        bn_kv_copy_params cp = {
-            .hkv = d->heads_kv,
-            .pos_offset = pos_offset,
-            .seq_kv = seq_kv,
-            .max_seq_len = d->max_seq_len,
-            .d = d->head_dim,
-        };
-        const uint64_t ctot =
-            2ull * (uint64_t)d->heads_kv * pos_offset * (d->head_dim >> 3);
-        const uint32_t ctg = ctot < 256u ? 64u : 256u;
-        [enc setComputePipelineState:layer->p_kv_copy];
-        [enc setBuffer:k_cache offset:0 atIndex:0];
-        [enc setBuffer:v_cache offset:0 atIndex:1];
-        [enc setBuffer:kv offset:0 atIndex:2];
-        [enc setBuffer:vv offset:0 atIndex:3];
-        [enc setBytes:&cp length:sizeof cp atIndex:4];
-        [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)((ctot + ctg - 1u) /
-                                                           ctg),
-                                              1u, 1u)
-            threadsPerThreadgroup:MTLSizeMake(ctg, 1u, 1u)];
-    }
-
     bn_qkv_rope_params qp = {
         .seq_q = seq_q,
         .pos_offset = pos_offset,
-        .seq_kv = seq_kv,
         .max_seq_len = d->max_seq_len,
         .hq = d->heads_q,
         .hkv = d->heads_kv,
         .d = d->head_dim,
         .n_qkv = layer->n_qkv,
         .interleaved = (d->rope_layout == BM_ROPE_INTERLEAVED) ? 1u : 0u,
-        .write_view = need_view ? 1u : 0u,
     };
     const uint64_t qtot = (uint64_t)(d->heads_q + 2u * d->heads_kv) * seq_q *
                           (d->head_dim >> 3);
@@ -1946,11 +1812,9 @@ static void encode_qkv_rope_and_kv(const bm_transformer_bitnet *layer,
     [enc setBuffer:layer->sc_f16_0 offset:0 atIndex:1];
     [enc setBuffer:k_cache offset:0 atIndex:2];
     [enc setBuffer:v_cache offset:0 atIndex:3];
-    [enc setBuffer:kv offset:0 atIndex:4];
-    [enc setBuffer:vv offset:0 atIndex:5];
-    [enc setBuffer:layer->cos_tbl offset:0 atIndex:6];
-    [enc setBuffer:layer->sin_tbl offset:0 atIndex:7];
-    [enc setBytes:&qp length:sizeof qp atIndex:8];
+    [enc setBuffer:layer->cos_tbl offset:0 atIndex:4];
+    [enc setBuffer:layer->sin_tbl offset:0 atIndex:5];
+    [enc setBytes:&qp length:sizeof qp atIndex:6];
     [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)((qtot + qtg - 1u) / qtg),
                                           1u, 1u)
         threadsPerThreadgroup:MTLSizeMake(qtg, 1u, 1u)];
@@ -2080,12 +1944,11 @@ static bm_status encode_gpu_locked(bm_transformer_bitnet *layer,
 {
     const bm_transformer_bitnet_desc *d = &layer->desc;
     const uint32_t seq_kv = pos_offset + seq_q;
-    const int need_view = (seq_kv < d->max_seq_len) && (d->heads_kv > 1u);
 
     @autoreleasepool {
         bm_status st = ensure_rope_tables(layer, seq_kv, NULL, 0u);
         if (st == BM_OK) {
-            st = ensure_scratch(layer, seq_q, seq_kv, NULL, 0u);
+            st = ensure_scratch(layer, seq_q, NULL, 0u);
         }
         if (st != BM_OK) {
             return st;
@@ -2118,24 +1981,21 @@ static bm_status encode_gpu_locked(bm_transformer_bitnet *layer,
             return st;
         }
 
-        // 3. Fused QKV split + RoPE + KV-cache append (+ active view if needed)
+        // 3. Fused QKV split + RoPE + KV-cache append
         enc = [cb computeCommandEncoder];
         if (enc == nil) {
             return BM_ERR_METAL;
         }
-        encode_qkv_rope_and_kv(layer, enc, k_cache, v_cache, seq_q, pos_offset,
-                               need_view);
+        encode_qkv_rope_and_kv(layer, enc, k_cache, v_cache, seq_q, pos_offset);
         [enc endEncoding];
 
-        // 4. Causal GQA FlashAttention / Split-KV FlashDecoding
+        // 4. Causal GQA FlashAttention / Split-KV FlashDecoding (zero-copy
+        // strided over [heads_kv, max_seq_len, head_dim])
         bm_sdpa_desc sd = make_sdpa_desc(d, seq_q, seq_kv);
-        id<MTLBuffer> k_active = need_view ? layer->sc_k_view : k_cache;
-        id<MTLBuffer> v_active = need_view ? layer->sc_v_view : v_cache;
-        st = bm_sdpa_encode(layer->sdpa, command_buffer, &sd,
-                            (__bridge void *)layer->sc_f16_0,
-                            (__bridge void *)k_active,
-                            (__bridge void *)v_active,
-                            (__bridge void *)layer->sc_f16_1);
+        st = bm_sdpa_encode_strided(
+            layer->sdpa, command_buffer, &sd, d->max_seq_len,
+            (__bridge void *)layer->sc_f16_0, (__bridge void *)k_cache,
+            (__bridge void *)v_cache, (__bridge void *)layer->sc_f16_1);
         if (st != BM_OK) {
             return st;
         }
@@ -3420,7 +3280,6 @@ static bm_status run_hetero_locked(bm_transformer_bitnet *layer,
 {
     const bm_transformer_bitnet_desc *d = &layer->desc;
     const uint32_t seq_kv = pos_offset + seq_q;
-    const int need_view = (seq_kv < d->max_seq_len) && (d->heads_kv > 1u);
     const int pure_cpu_m1 = (seq_q == 1u);
     const int track_gpu = (gpu_ns_out != NULL);
     double total_gpu_ns = 0.0;
@@ -3428,7 +3287,7 @@ static bm_status run_hetero_locked(bm_transformer_bitnet *layer,
     @autoreleasepool {
         bm_status st = ensure_rope_tables(layer, seq_kv, NULL, 0u);
         if (st == BM_OK) {
-            st = ensure_scratch(layer, seq_q, seq_kv, NULL, 0u);
+            st = ensure_scratch(layer, seq_q, NULL, 0u);
         }
         if (st == BM_OK) {
             st = pure_cpu_m1 ? ensure_cpu_scratch(layer, NULL, 0u)
@@ -3464,8 +3323,8 @@ static bm_status run_hetero_locked(bm_transformer_bitnet *layer,
         // 3, 4 & 5. Attention block:
         // - For decode (seq_q <= 8): 10-core CPU NEON RoPE + Split-KV GQA SDPA
         //   + AttnTranspose/SubLN/Quantize with ZERO Metal command buffer!
-        // - For prefill (seq_q > 8): 1 fused GPU CB [kv_copy + qkv_rope_kv ->
-        //   bm_sdpa_encode -> attn_transpose_quant]!
+        // - For prefill (seq_q > 8): 1 fused GPU CB [qkv_rope_kv ->
+        //   bm_sdpa_encode_strided -> attn_transpose_quant]!
         if (seq_q <= BM_TR_BN_CPU_DECODE_MAX_SEQ) {
             run_cpu_qkv_rope_kv(layer, (uint16_t *)k_cache.contents,
                                 (uint16_t *)v_cache.contents, seq_q,
@@ -3486,17 +3345,14 @@ static bm_status run_hetero_locked(bm_transformer_bitnet *layer,
                 return BM_ERR_METAL;
             }
             encode_qkv_rope_and_kv(layer, enc, k_cache, v_cache, seq_q,
-                                   pos_offset, need_view);
+                                   pos_offset);
             [enc endEncoding];
 
             bm_sdpa_desc sd = make_sdpa_desc(d, seq_q, seq_kv);
-            id<MTLBuffer> k_active = need_view ? layer->sc_k_view : k_cache;
-            id<MTLBuffer> v_active = need_view ? layer->sc_v_view : v_cache;
-            st = bm_sdpa_encode(layer->sdpa, (__bridge void *)cb, &sd,
-                                (__bridge void *)layer->sc_f16_0,
-                                (__bridge void *)k_active,
-                                (__bridge void *)v_active,
-                                (__bridge void *)layer->sc_f16_1);
+            st = bm_sdpa_encode_strided(
+                layer->sdpa, (__bridge void *)cb, &sd, d->max_seq_len,
+                (__bridge void *)layer->sc_f16_0, (__bridge void *)k_cache,
+                (__bridge void *)v_cache, (__bridge void *)layer->sc_f16_1);
             if (st != BM_OK) {
                 return st;
             }

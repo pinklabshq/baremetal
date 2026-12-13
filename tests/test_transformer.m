@@ -1878,6 +1878,170 @@ static void test_error_handling_and_private_buffers(id<MTLDevice> dev,
     bm_transformer_w4a16_free(layer);
 }
 
+static void test_strided_kv_poison(id<MTLDevice> dev, id<MTLCommandQueue> q)
+{
+    const uint32_t dims[2] = {64u, 128u};
+    const uint32_t ms[3] = {1u, 4u, 33u};
+    const uint32_t poss[3] = {37u, 37u, 19u};
+    const uint16_t nan_f16 = 0x7e00u;
+
+    for (int di = 0; di < 2; di++) {
+        const uint32_t D = dims[di];
+        bm_transformer_w4a16_desc desc = {
+            .hidden_dim = 8u * D,
+            .intermediate_dim = 16u * D,
+            .heads_q = 8u,
+            .heads_kv = 2u,
+            .head_dim = D,
+            .group_size = 64u,
+            .max_seq_len = 256u,
+            .eps = 1e-5f,
+            .rope_theta = 500000.0f,
+            .rope_layout = BM_ROPE_HALF_SPLIT,
+            .has_zeros = 1,
+        };
+        BMTestLayerBundle *b = make_bundle(dev, &desc, 0x9500u + D);
+        bm_transformer_w4a16_weights bw = bundle_weights(b);
+        host_weights hw = bundle_host_weights(b);
+        bm_transformer_w4a16 *layer = NULL;
+        CHECK(bm_transformer_w4a16_create((__bridge void *)dev,
+                                          (__bridge void *)q, &desc, &layer,
+                                          NULL, 0u) == BM_OK);
+        if (!layer) {
+            continue;
+        }
+        const size_t kv_elems =
+            (size_t)desc.heads_kv * desc.max_seq_len * desc.head_dim;
+
+        for (int ci = 0; ci < 3; ci++) {
+            const uint32_t M = ms[ci];
+            const uint32_t pos = poss[ci];
+            const uint32_t seq_kv = pos + M;
+            const size_t x_elems = (size_t)M * desc.hidden_dim;
+            id<MTLBuffer> xb = [dev
+                newBufferWithLength:x_elems * 2u
+                            options:MTLResourceStorageModeShared];
+            id<MTLBuffer> og = [dev
+                newBufferWithLength:x_elems * 2u
+                            options:MTLResourceStorageModeShared];
+            id<MTLBuffer> oh = [dev
+                newBufferWithLength:x_elems * 2u
+                            options:MTLResourceStorageModeShared];
+            id<MTLBuffer> kg = [dev
+                newBufferWithLength:kv_elems * 2u
+                            options:MTLResourceStorageModeShared];
+            id<MTLBuffer> vg = [dev
+                newBufferWithLength:kv_elems * 2u
+                            options:MTLResourceStorageModeShared];
+            id<MTLBuffer> kh = [dev
+                newBufferWithLength:kv_elems * 2u
+                            options:MTLResourceStorageModeShared];
+            id<MTLBuffer> vh = [dev
+                newBufferWithLength:kv_elems * 2u
+                            options:MTLResourceStorageModeShared];
+
+            fill_f16_range(xb.contents, x_elems, 0x9600u + D + M, -1.0f, 1.0f);
+            fill_f16_range(kg.contents, kv_elems, 0x9700u + D + M, -0.5f, 0.5f);
+            fill_f16_range(vg.contents, kv_elems, 0x9800u + D + M, -0.5f, 0.5f);
+
+            // Poison every unused KV slot [pos, max_seq_len) with FP16 NaN.
+            uint16_t *kgp = kg.contents, *vgp = vg.contents;
+            for (uint32_t h = 0u; h < desc.heads_kv; h++) {
+                for (uint32_t s = pos; s < desc.max_seq_len; s++) {
+                    size_t off = ((size_t)h * desc.max_seq_len + s) * D;
+                    for (uint32_t c = 0u; c < D; c++) {
+                        kgp[off + c] = nan_f16;
+                        vgp[off + c] = nan_f16;
+                    }
+                }
+            }
+            memcpy(kh.contents, kg.contents, kv_elems * 2u);
+            memcpy(vh.contents, vg.contents, kv_elems * 2u);
+
+            double *k_ref = calloc(kv_elems, sizeof(double));
+            double *v_ref = calloc(kv_elems, sizeof(double));
+            double *o_ref = calloc(x_elems, sizeof(double));
+            for (uint32_t h = 0u; h < desc.heads_kv; h++) {
+                for (uint32_t s = 0u; s < pos; s++) {
+                    size_t off = ((size_t)h * desc.max_seq_len + s) * D;
+                    for (uint32_t c = 0u; c < D; c++) {
+                        k_ref[off + c] = f16_to_f32(kgp[off + c]);
+                        v_ref[off + c] = f16_to_f32(vgp[off + c]);
+                    }
+                }
+            }
+            ref_transformer_layer_f64(&desc, &hw, xb.contents, k_ref, v_ref,
+                                      o_ref, M, pos);
+
+            CHECK(bm_transformer_w4a16_run(
+                      layer, &bw, (__bridge void *)xb, (__bridge void *)kg,
+                      (__bridge void *)vg, (__bridge void *)og, M, pos,
+                      BM_TRANSFORMER_GPU, NULL) == BM_OK);
+            check_f16_vs_f64(og.contents, o_ref, x_elems, 8e-3, 8e-3,
+                             "strided poison GPU out vs ref");
+
+            // Active KV [0, seq_kv) must match reference; trailing [seq_kv,
+            // max_seq_len) must still contain exact untouched NaN sentinels.
+            uint64_t touched_g = 0u;
+            for (uint32_t h = 0u; h < desc.heads_kv; h++) {
+                size_t head_off = (size_t)h * desc.max_seq_len * D;
+                check_f16_vs_f64(kgp + head_off, k_ref + head_off,
+                                 (size_t)seq_kv * D, 4e-3, 4e-3,
+                                 "strided poison GPU K active");
+                check_f16_vs_f64(vgp + head_off, v_ref + head_off,
+                                 (size_t)seq_kv * D, 4e-3, 4e-3,
+                                 "strided poison GPU V active");
+                for (uint32_t s = seq_kv; s < desc.max_seq_len; s++) {
+                    size_t off = head_off + (size_t)s * D;
+                    for (uint32_t c = 0u; c < D; c++) {
+                        if (kgp[off + c] != nan_f16 ||
+                            vgp[off + c] != nan_f16) {
+                            touched_g++;
+                        }
+                    }
+                }
+            }
+            CHECK(touched_g == 0u);
+
+            // Also test HETERO path on prefill (M == 33) with poisoned KV tail.
+            if (M == 33u) {
+                CHECK(bm_transformer_w4a16_run(
+                          layer, &bw, (__bridge void *)xb, (__bridge void *)kh,
+                          (__bridge void *)vh, (__bridge void *)oh, M, pos,
+                          BM_TRANSFORMER_HETERO, NULL) == BM_OK);
+                check_f16_vs_f64(oh.contents, o_ref, x_elems, 8e-3, 8e-3,
+                                 "strided poison HETERO out vs ref");
+                uint16_t *khp = kh.contents, *vhp = vh.contents;
+                uint64_t touched_h = 0u;
+                for (uint32_t h = 0u; h < desc.heads_kv; h++) {
+                    size_t head_off = (size_t)h * desc.max_seq_len * D;
+                    check_f16_vs_f64(khp + head_off, k_ref + head_off,
+                                     (size_t)seq_kv * D, 4e-3, 4e-3,
+                                     "strided poison HETERO K active");
+                    check_f16_vs_f64(vhp + head_off, v_ref + head_off,
+                                     (size_t)seq_kv * D, 4e-3, 4e-3,
+                                     "strided poison HETERO V active");
+                    for (uint32_t s = seq_kv; s < desc.max_seq_len; s++) {
+                        size_t off = head_off + (size_t)s * D;
+                        for (uint32_t c = 0u; c < D; c++) {
+                            if (khp[off + c] != nan_f16 ||
+                                vhp[off + c] != nan_f16) {
+                                touched_h++;
+                            }
+                        }
+                    }
+                }
+                CHECK(touched_h == 0u);
+            }
+
+            free(k_ref);
+            free(v_ref);
+            free(o_ref);
+        }
+        bm_transformer_w4a16_free(layer);
+    }
+}
+
 static void run_hw_tests(void)
 {
     @autoreleasepool {
@@ -1893,6 +2057,7 @@ static void run_hw_tests(void)
         test_autoregressive_equivalence(dev, q);
         test_gpu_vs_hetero_parity(dev, q);
         test_two_layer_stacked_encode(dev, q);
+        test_strided_kv_poison(dev, q);
         test_mpsgraph_parity_case(dev, q, 4u, 2u, 64u, 512u, 1u, 16u,
                                   "mpsgraph decode M=1 C=16");
         test_mpsgraph_parity_case(dev, q, 4u, 2u, 128u, 1024u, 32u, 32u,

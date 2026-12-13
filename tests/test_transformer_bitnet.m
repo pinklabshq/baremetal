@@ -2456,6 +2456,190 @@ static void test_concurrency_stress(id<MTLDevice> dev, id<MTLCommandQueue> q)
     }
 }
 
+static void test_strided_kv_poison(id<MTLDevice> dev, id<MTLCommandQueue> q)
+{
+    const uint32_t dims[2] = {64u, 128u};
+    const uint32_t ms[3] = {1u, 8u, 33u};
+    const uint32_t poss[3] = {37u, 37u, 19u};
+    const uint16_t nan_f16 = 0x7e00u;
+
+    for (int am_i = 0; am_i < 2; am_i++) {
+        bm_bitnet_act_mode am = (am_i == 0) ? BM_BITNET_A8 : BM_BITNET_A4;
+        for (int di = 0; di < 2; di++) {
+            const uint32_t D = dims[di];
+            bm_transformer_bitnet_desc desc = {
+                .hidden_dim = 8u * D,
+                .intermediate_dim = 16u * D,
+                .heads_q = 8u,
+                .heads_kv = 2u,
+                .head_dim = D,
+                .max_seq_len = 256u,
+                .eps = 1e-5f,
+                .rope_theta = 500000.0f,
+                .rope_layout = BM_ROPE_HALF_SPLIT,
+                .act_mode = am,
+                .has_sub_norm = (di == 1) ? 1 : 0,
+            };
+            BMBitNetTestBundle *b =
+                make_bundle(dev, &desc, 0xE100u + (uint32_t)am_i * 50u + D);
+            bm_transformer_bitnet_weights bw = bundle_weights(b, 1);
+            host_bn_weights hw = bundle_host_weights(b);
+            bm_transformer_bitnet *layer = NULL;
+            CHECK(bm_transformer_bitnet_create((__bridge void *)dev,
+                                               (__bridge void *)q, &desc,
+                                               &layer, NULL, 0u) == BM_OK);
+            if (!layer) {
+                continue;
+            }
+            const size_t kv_elems =
+                (size_t)desc.heads_kv * desc.max_seq_len * desc.head_dim;
+
+            for (int ci = 0; ci < 3; ci++) {
+                const uint32_t M = ms[ci];
+                const uint32_t pos = poss[ci];
+                const uint32_t seq_kv = pos + M;
+                const size_t x_elems = (size_t)M * desc.hidden_dim;
+                id<MTLBuffer> xb = [dev
+                    newBufferWithLength:x_elems * 2u
+                                options:MTLResourceStorageModeShared];
+                id<MTLBuffer> og = [dev
+                    newBufferWithLength:x_elems * 2u
+                                options:MTLResourceStorageModeShared];
+                id<MTLBuffer> oh = [dev
+                    newBufferWithLength:x_elems * 2u
+                                options:MTLResourceStorageModeShared];
+                id<MTLBuffer> kg = [dev
+                    newBufferWithLength:kv_elems * 2u
+                                options:MTLResourceStorageModeShared];
+                id<MTLBuffer> vg = [dev
+                    newBufferWithLength:kv_elems * 2u
+                                options:MTLResourceStorageModeShared];
+                id<MTLBuffer> kh = [dev
+                    newBufferWithLength:kv_elems * 2u
+                                options:MTLResourceStorageModeShared];
+                id<MTLBuffer> vh = [dev
+                    newBufferWithLength:kv_elems * 2u
+                                options:MTLResourceStorageModeShared];
+
+                fill_f16_range(xb.contents, x_elems, 0xE200u + D + M, -1.0f,
+                               1.0f);
+                fill_f16_range(kg.contents, kv_elems, 0xE300u + D + M, -0.5f,
+                               0.5f);
+                fill_f16_range(vg.contents, kv_elems, 0xE400u + D + M, -0.5f,
+                               0.5f);
+
+                // Poison every unused KV slot [pos, max_seq_len) with FP16 NaN.
+                uint16_t *kgp = kg.contents, *vgp = vg.contents;
+                for (uint32_t h = 0u; h < desc.heads_kv; h++) {
+                    for (uint32_t s = pos; s < desc.max_seq_len; s++) {
+                        size_t off = ((size_t)h * desc.max_seq_len + s) * D;
+                        for (uint32_t c = 0u; c < D; c++) {
+                            kgp[off + c] = nan_f16;
+                            vgp[off + c] = nan_f16;
+                        }
+                    }
+                }
+                memcpy(kh.contents, kg.contents, kv_elems * 2u);
+                memcpy(vh.contents, vg.contents, kv_elems * 2u);
+
+                double *k_ref = calloc(kv_elems, sizeof(double));
+                double *v_ref = calloc(kv_elems, sizeof(double));
+                double *o_ref = calloc(x_elems, sizeof(double));
+                for (uint32_t h = 0u; h < desc.heads_kv; h++) {
+                    for (uint32_t s = 0u; s < pos; s++) {
+                        size_t off = ((size_t)h * desc.max_seq_len + s) * D;
+                        for (uint32_t c = 0u; c < D; c++) {
+                            k_ref[off + c] = f16_to_f32(kgp[off + c]);
+                            v_ref[off + c] = f16_to_f32(vgp[off + c]);
+                        }
+                    }
+                }
+                ref_transformer_bitnet_f64(&desc, &hw, xb.contents, k_ref,
+                                           v_ref, o_ref, M, pos);
+
+                const double out_tol = (am == BM_BITNET_A8) ? 3.5e-2 : 3.2e-1;
+                const double out_mae = (am == BM_BITNET_A8) ? 4.0e-3 : 6.0e-2;
+                const double kv_tol = (am == BM_BITNET_A8) ? 3e-3 : 4e-2;
+                const double kv_mae = (am == BM_BITNET_A8) ? 1e-3 : 5e-3;
+
+                CHECK(bm_transformer_bitnet_run(
+                          layer, &bw, (__bridge void *)xb, (__bridge void *)kg,
+                          (__bridge void *)vg, (__bridge void *)og, M, pos,
+                          BM_TRANSFORMER_GPU, NULL) == BM_OK);
+                check_f16_vs_f64_mae(og.contents, o_ref, x_elems, out_tol,
+                                     out_tol, out_mae,
+                                     "bn strided poison GPU out vs ref");
+
+                uint64_t touched_g = 0u;
+                for (uint32_t h = 0u; h < desc.heads_kv; h++) {
+                    size_t head_off = (size_t)h * desc.max_seq_len * D;
+                    check_f16_vs_f64_mae(kgp + head_off, k_ref + head_off,
+                                         (size_t)seq_kv * D, kv_tol, kv_tol,
+                                         kv_mae, "bn strided poison GPU K");
+                    check_f16_vs_f64_mae(vgp + head_off, v_ref + head_off,
+                                         (size_t)seq_kv * D, kv_tol, kv_tol,
+                                         kv_mae, "bn strided poison GPU V");
+                    for (uint32_t s = seq_kv; s < desc.max_seq_len; s++) {
+                        size_t off = head_off + (size_t)s * D;
+                        for (uint32_t c = 0u; c < D; c++) {
+                            if (kgp[off + c] != nan_f16 ||
+                                vgp[off + c] != nan_f16) {
+                                touched_g++;
+                            }
+                        }
+                    }
+                }
+                CHECK(touched_g == 0u);
+
+                // Exercise HETERO (both M=1 CPU decode and M=33 GPU SDPA prefill)
+                if ((am == BM_BITNET_A4 && bm_sme_bi32_present()) ||
+                    (am == BM_BITNET_A8 && bm_sme_i8_present())) {
+                    CHECK(bm_transformer_bitnet_run(
+                              layer, &bw, (__bridge void *)xb,
+                              (__bridge void *)kh, (__bridge void *)vh,
+                              (__bridge void *)oh, M, pos,
+                              BM_TRANSFORMER_HETERO, NULL) == BM_OK);
+                    check_f16_vs_f64_mae(oh.contents, o_ref, x_elems, out_tol,
+                                         out_tol, out_mae,
+                                         "bn strided poison HETERO out vs ref");
+                    check_f16_vs_f16_mae(oh.contents, og.contents, x_elems,
+                                         out_tol, out_tol,
+                                         (am == BM_BITNET_A8) ? 4.0e-3 : 4.0e-2,
+                                         "bn strided poison HETERO vs GPU");
+                    uint16_t *khp = kh.contents, *vhp = vh.contents;
+                    uint64_t touched_h = 0u;
+                    for (uint32_t h = 0u; h < desc.heads_kv; h++) {
+                        size_t head_off = (size_t)h * desc.max_seq_len * D;
+                        check_f16_vs_f64_mae(
+                            khp + head_off, k_ref + head_off,
+                            (size_t)seq_kv * D, kv_tol, kv_tol, kv_mae,
+                            "bn strided poison HETERO K");
+                        check_f16_vs_f64_mae(
+                            vhp + head_off, v_ref + head_off,
+                            (size_t)seq_kv * D, kv_tol, kv_tol, kv_mae,
+                            "bn strided poison HETERO V");
+                        for (uint32_t s = seq_kv; s < desc.max_seq_len; s++) {
+                            size_t off = head_off + (size_t)s * D;
+                            for (uint32_t c = 0u; c < D; c++) {
+                                if (khp[off + c] != nan_f16 ||
+                                    vhp[off + c] != nan_f16) {
+                                    touched_h++;
+                                }
+                            }
+                        }
+                    }
+                    CHECK(touched_h == 0u);
+                }
+
+                free(k_ref);
+                free(v_ref);
+                free(o_ref);
+            }
+            bm_transformer_bitnet_free(layer);
+        }
+    }
+}
+
 static void run_hw_tests(void)
 {
     @autoreleasepool {
@@ -2475,6 +2659,7 @@ static void run_hw_tests(void)
         test_autoregressive_equivalence(dev, q);
         test_gpu_vs_hetero_parity(dev, q);
         test_two_layer_stacked_encode(dev, q);
+        test_strided_kv_poison(dev, q);
         test_mpsgraph_parity_case(dev, q, BM_BITNET_A8, 0, 1u, 64u,
                                   "mpsgraph A8 decode no-sub");
         test_mpsgraph_parity_case(dev, q, BM_BITNET_A8, 1, 16u, 16u,
