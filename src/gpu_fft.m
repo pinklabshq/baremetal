@@ -1710,6 +1710,40 @@ static id<MTLComputePipelineState> make_pipeline(id<MTLDevice> dev,
     return pso;
 }
 
+static pthread_mutex_t g_fft_lib_lock = PTHREAD_MUTEX_INITIALIZER;
+static id<MTLDevice> g_fft_lib_dev;
+static id<MTLLibrary> g_fft_libs[2];
+
+static id<MTLLibrary> get_fft_library(id<MTLDevice> dev, int inv_flag,
+                                      char *msg, size_t msg_sz) {
+    pthread_mutex_lock(&g_fft_lib_lock);
+    if (g_fft_lib_dev == dev && g_fft_libs[inv_flag] != nil) {
+        id<MTLLibrary> cached = g_fft_libs[inv_flag];
+        pthread_mutex_unlock(&g_fft_lib_lock);
+        return cached;
+    }
+    NSString *src = [NSString stringWithFormat:@"#define FFT_INV %d\n%s%s%s%s",
+                     inv_flag, fft_metal_part1, fft_metal_part2,
+                     fft_metal_part3, fft_metal_part4];
+    MTLCompileOptions *opts = [[MTLCompileOptions alloc] init];
+    NSError *err = nil;
+    id<MTLLibrary> lib = [dev newLibraryWithSource:src options:opts error:&err];
+    if (lib == nil) {
+        pthread_mutex_unlock(&g_fft_lib_lock);
+        set_msg(msg, msg_sz, err ? err.localizedDescription.UTF8String
+                                 : "Metal library compile failed");
+        return nil;
+    }
+    if (g_fft_lib_dev != dev) {
+        g_fft_lib_dev = dev;
+        g_fft_libs[0] = nil;
+        g_fft_libs[1] = nil;
+    }
+    g_fft_libs[inv_flag] = lib;
+    pthread_mutex_unlock(&g_fft_lib_lock);
+    return lib;
+}
+
 static bm_status ensure_gpu_prepared_locked(bm_gpu_fft *p, char *msg,
                                             size_t msg_sz) {
     if (p->gpu_ready) {
@@ -1717,17 +1751,8 @@ static bm_status ensure_gpu_prepared_locked(bm_gpu_fft *p, char *msg,
     }
     @autoreleasepool {
         int inv_flag = (p->desc.dir == BM_FFT_INVERSE) ? 1 : 0;
-        NSString *src = [NSString stringWithFormat:@"#define FFT_INV %d\n%s%s%s%s",
-                         inv_flag, fft_metal_part1, fft_metal_part2,
-                         fft_metal_part3, fft_metal_part4];
-        MTLCompileOptions *opts = [[MTLCompileOptions alloc] init];
-        NSError *err = nil;
-        id<MTLLibrary> lib = [p->device newLibraryWithSource:src
-                                                     options:opts
-                                                       error:&err];
+        id<MTLLibrary> lib = get_fft_library(p->device, inv_flag, msg, msg_sz);
         if (lib == nil) {
-            set_msg(msg, msg_sz, err ? err.localizedDescription.UTF8String
-                                     : "Metal library compile failed");
             return BM_ERR_METAL;
         }
         p->lib = lib;
