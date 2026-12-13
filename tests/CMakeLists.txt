@@ -290,7 +290,8 @@ if(NOT CMAKE_C_FLAGS MATCHES "-fsanitize" AND NOT BM_SANITIZE)
             $<TARGET_FILE:baremetal> $<TARGET_FILE:bm> $<TARGET_FILE:test_sme>
             $<TARGET_FILE:test_hgemm> $<TARGET_FILE:test_bfgemm>
             $<TARGET_FILE:test_igemm> $<TARGET_FILE:test_dgemm>
-            $<TARGET_FILE:test_qgemm> $<TARGET_FILE:test_mlops>)
+            $<TARGET_FILE:test_qgemm> $<TARGET_FILE:test_mlops>
+            $<TARGET_FILE:test_bgemm>)
   set_tests_properties(sme_streaming_only PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 # The listings under tests/sme say the check itself works: it must reject SVE
@@ -425,3 +426,21 @@ target_link_libraries(test_mlops PRIVATE
   "-framework Foundation")
 add_test(NAME mlops_hw COMMAND test_mlops hw)
 set_tests_properties(mlops_hw PROPERTIES LABELS hw)
+
+# 1-bit binary SME2 BMOPA/BMOPS CPU checks cover hardware tile semantics,
+# ragged dimensions, dirty unused tail bits, multi-pass k, extremes, guard
+# canaries, argument validation, and 6-thread concurrency; bgemm_hw checks
+# bit-for-bit parity against Accelerate cblas_sgemm and MPS (FP16 and Int8).
+bm_add_test(test_bgemm SOURCES test_bgemm.m)
+target_include_directories(test_bgemm PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_compile_options(test_bgemm PRIVATE
+  -mcpu=apple-m4
+  $<$<COMPILE_LANGUAGE:OBJC>:-fobjc-arc>)
+target_link_libraries(test_bgemm PRIVATE
+  "-framework Metal"
+  "-framework MetalPerformanceShaders"
+  "-framework Accelerate"
+  "-framework Foundation")
+set_tests_properties(test_bgemm PROPERTIES SKIP_RETURN_CODE 77)
+add_test(NAME bgemm_hw COMMAND test_bgemm hw)
+set_tests_properties(bgemm_hw PROPERTIES LABELS hw)
