@@ -228,3 +228,42 @@ Standalone warmed benchmark comparing `bm_transformer_bitnet_run(BM_TRANSFORMER_
     - Exhaustive NULL, undersized-buffer, and `MTLStorageModePrivate` rejection sweep across every operand buffer (including `< 16 KiB` norm weights), plus `BM_TRANSFORMER_AUTO` clean GPU fallback on private buffers.
     - 6-caller concurrent thread-safety stress across both independent and shared `bm_transformer_bitnet` handles.
 - **Sanitizers & hygiene**: zero warnings under `-Wall -Wextra -Werror` across Release, Debug, ASan+UBSan (`-DBM_SANITIZE=address,undefined`), and TSan (`-fsanitize=thread` on C & ObjC); `tests/check_streaming.sh` confirms zero SVE instructions outside SME streaming functions; `otool -L libbaremetal.dylib` confirms zero Apple compute framework links.
+
+---
+
+## 6. Paged & Quantized (`Int8`/`Q4`) KV-Cache and Continuous-Batching BitNet Layer Path
+
+`include/baremetal/transformer_bitnet.h` and `src/transformer_bitnet.m` extend `bm_transformer_bitnet` with a 100% ABI-compatible paged & quantized KV-cache path wired directly to `bm_sdpa_paged_encode` (`BM_SDPA_KV_NATIVE`, `BM_SDPA_KV_I8`, `BM_SDPA_KV_Q4`), supporting heterogeneous continuous batching (`batch >= 1`, `seq_q in [1, 16]`, total active tokens `M = batch * seq_q`, `block_size in {16, 32}`) for both **`BM_BITNET_A8`** and **`BM_BITNET_A4`** and both **`has_sub_norm == 0`** and **`has_sub_norm == 1`** in a single `MTLCommandBuffer` with zero host waits.
+
+### 6.1 Public API additions (`include/baremetal/transformer_bitnet.h`)
+
+- `bm_transformer_bitnet_paged_kv_desc`: specifies `batch`, `seq_q` (`1..16`), `max_seq_kv <= layer.max_seq_len`, `block_size` (`16` or `32`), `num_blocks`, `max_blocks_per_seq >= ceil(max_seq_kv / block_size)`, `kv_format` (`BM_SDPA_KV_NATIVE`, `BM_SDPA_KV_I8`, `BM_SDPA_KV_Q4`), `kv_group_size` (`0` for `NATIVE`; `32`, `64`, or `head_dim` for `I8`/`Q4`), and `kv_has_zeros` (`0` or `1`).
+- `bm_transformer_bitnet_paged_kv_buffers`: holds bridged `id<MTLBuffer>` handles for one layer's paged KV pools (`k_cache`, `v_cache`, optional `k_scales`/`v_scales`, optional `k_zeros`/`v_zeros`) and shared batch metadata (`block_tables[batch, max_blocks_per_seq]`, post-append `seq_lens[batch]`, optional explicit RoPE `pos_offsets[batch]`). When `pos_offsets == NULL`, query `qi in [0, seq_q)` of sequence `b` uses KV slot and RoPE position `seq_lens[b] - seq_q + qi`; when `pos_offsets != NULL`, KV slot remains `seq_lens[b] - seq_q + qi` while RoPE rotates with `pos_offsets[b] + qi` (clamped safely to `< max_seq_len`).
+- `bm_transformer_bitnet_paged_kv_desc_check`: validates descriptor invariants, checks `batch * seq_q` overflow (`BM_ERR_RANGE`), and optionally fills `bm_sdpa_paged_plan` with exact minimum per-layer pool and metadata byte lengths.
+- `bm_transformer_bitnet_paged_prepare` / `paged_encode` / `paged_run`: pre-allocates scratch buffers and pre-compiles all paged Metal pipelines, encodes all 11 BitNet layer stages into a caller-provided `MTLCommandBuffer`, or executes and waits (with optional `gpu_ns_out`). The internal `pthread_mutex_t` serializes shared-handle state across concurrent callers mixing contiguous and paged requests (`0` TSan data races).
+
+### 6.2 Fused `MTLMathModeSafe` BitNet RoPE + paged/quantized KV append kernels
+
+In **one compute dispatch per layer** (zero separate copy or quantization passes), three `MTLMathModeSafe` Metal kernels consume BitNet's `float32` ternary `QKV` output `[M = batch * seq_q, H + 2 * Hkv * D]` directly:
+
+1. **`bn_qkv_rope_paged_native`**: rotates `Q` into `[batch, Hq, seq_q, D]` FP16, rotates `K` in strict `float32` -> binary16, resolves physical page `pb = block_tables[b * max_blocks_per_seq + kv_pos / block_size]` and slot `off = kv_pos % block_size`, and writes `K` and `V` directly into `[num_blocks, Hkv, block_size, D]` FP16. Out-of-range `seq_lens` (`0`, `< seq_q`, `> max_seq_kv`) and out-of-range `block_tables` entries (`>= num_blocks`) are clamped/skipped safely without out-of-bounds memory access.
+2. **`bn_qkv_rope_paged_i8`**: computes rotated `K` (converted to binary16) and `V`, derives per-group `float32` min/max, FP16 scale, and optional `uint8` zero-point identically to `bm_sdpa_quantize_kv_i8`, and writes `int8` (symmetric) or `uint8` (affine) directly into the paged pool (`0` bit mismatches vs `bm_sdpa_quantize_kv_i8` and Apple `MPSGraph dequantizeTensor`).
+3. **`bn_qkv_rope_paged_q4` (race-free 32-bit atomic CAS on `zeros_u4`)**: packs `uint4` elements (`low nibble = even d`, `high nibble = odd d`) and FP16 scales with bit-exact parity to `bm_sdpa_quantize_kv_q4`. For affine `zeros_u4`, `k_zeros`/`v_zeros` are linearly bit-packed across `(block, head_kv, slot, group)`. Because `block_size in {16, 32}`, `zero_bytes` is always a multiple of 8 bytes (exact `uint32_t` words). When `ng = head_dim / kv_group_size == 1` (`kv_group_size == head_dim`, e.g., `D = 64, gs = 64` on Llama-3.2 1B or `D = 128, gs = 128`), adjacent slots `(2k, 2k + 1)` share one byte in `zeros_u4`; `bn_qkv_rope_paged_q4` binds `k_zeros`/`v_zeros` as `device atomic_uint *` and updates the owning `(ng * 4)`-bit slice with a 32-bit `atomic_compare_exchange_weak_explicit` loop, preserving pre-existing sibling nibbles across consecutive odd/even decode steps AND remaining 100% race-free across concurrent `batch > 1, seq_q > 1` writes in the same dispatch.
+4. **Zero-cost attention output transpose for `seq_q == 1` (`batch >= 1`)**: when `seq_q == 1`, `[batch, Hq, 1, D]` is byte-identical to `[batch, H]`. When `has_sub_norm == 1` and `seq_q == 1`, the layer reuses `tr_bn_rmsnorm_quant_{1vec,stream}` directly over `[batch, H]` with zero transpose; for `seq_q > 1` (or `has_sub_norm == 0`), `bn_attn_transpose_quant_batched_{1vec,stream}` fuses `[batch, Hq, seq_q, D] -> [batch * seq_q, H]`, optional SubLN, and `A8`/`A4` absmax quantization into one dispatch.
+
+### 6.3 Paged layer verification (`tests/test_transformer_bitnet.m`)
+
+- **Non-HW (`test_transformer_bitnet`)**: validates `bm_transformer_bitnet_paged_kv_desc_check` across valid `NATIVE`/`I8`/`Q4` descriptors, exact `bm_sdpa_paged_plan` byte lengths, invalid parameters, and `batch * seq_q` overflow (`BM_ERR_RANGE`).
+- **HW (`transformer_bitnet_hw`)**:
+  - Contiguous-vs-paged `NATIVE` parity across both `BM_BITNET_A8` & `BM_BITNET_A4`, `has_sub_norm = 0/1`, `batch in {1, 4}`, `seq_q in {1, 4}`, `block_size in {16, 32}`, `D in {64, 128}`, half-split & interleaved RoPE, in-place `out == x`, shuffled page tables, and explicit `pos_offsets`.
+  - Bit-exact (`memcmp == 0`, `0` bit mismatches) `I8` (symmetric & affine) and `Q4` (symmetric & affine) KV writes vs `bm_sdpa_quantize_kv_{i8,q4}` and Apple `MPSGraph dequantizeTensor` across `ng in {1, 2, 4}`, including dedicated `ng == 1` sibling-nibble preservation checks across 18 consecutive odd/even decode steps and concurrent `batch = 4, seq_q = 4` dispatches.
+  - Heterogeneous `batch = 8` (`seq_lens = {1, 17, 32, 33, 64, 100, 255, 512}`, `block_size = 32`, shuffled page tables) across `NATIVE`/`I8` with `NaN`-poisoned unreferenced pages, trailing slots, and scales verified 100% untouched, plus `seq_lens == 0`, `seq_lens < seq_q`, `seq_lens > max_seq_kv`, and OOB `block_tables` safety checks across `NATIVE`/`I8`/`Q4`.
+  - Strict buffer validation (NULL/undersized/unexpected scales or zeros, `MTLStorageModePrivate` acceptance) and 4-pthread concurrent shared-handle stress mixing paged and contiguous calls (`0` races under TSan with `TSAN_OPTIONS=halt_on_error=1`).
+
+### 6.4 Contiguous non-regression verification (`transformer.bitnet.decode`)
+
+Interleaved A/B/A/B/A/B runs against `origin/main` (`f700024`, `--reps 15 --sweeps 1`):
+
+| Case | Size | `origin/main` mean (us) | Branch mean (us) | GPU mean (us) | Delta |
+| --- | --- | ---: | ---: | ---: | ---: |
+| `transformer.bitnet.decode` | `1x4096` | 465.1 | **452.0** | `363.3` vs `363.4` | `-2.8%` (no regression) |
