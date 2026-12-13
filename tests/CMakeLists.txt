@@ -295,7 +295,7 @@ if(NOT CMAKE_C_FLAGS MATCHES "-fsanitize" AND NOT BM_SANITIZE)
             $<TARGET_FILE:test_llm> $<TARGET_FILE:test_transformer_bitnet>
             $<TARGET_FILE:test_llm_bitnet> $<TARGET_FILE:test_i16gemm>
             $<TARGET_FILE:test_i16gemm_hetero> $<TARGET_FILE:test_moe>
-            $<TARGET_FILE:test_llm_moe>)
+            $<TARGET_FILE:test_llm_moe> $<TARGET_FILE:test_spec_decode>)
   set_tests_properties(sme_streaming_only PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 # The listings under tests/sme say the check itself works: it must reject SVE
@@ -604,3 +604,19 @@ target_link_libraries(test_llm_moe PRIVATE
   "-framework Foundation")
 add_test(NAME llm_moe_hw COMMAND test_llm_moe hw)
 set_tests_properties(llm_moe_hw PROPERTIES LABELS hw TIMEOUT 300)
+
+# Speculative decoding checks cover descriptor validation, greedy and lossless
+# strict float32 rejection sampling (including statistical TV/chi-square
+# equivalence) without hardware, plus bit-exact greedy equivalence vs standalone
+# target across identical/perturbed/orthogonal/heterogeneous models, paged
+# NATIVE/I8/Q4 zero-copy rollback with NaN-poisoned spare pages, stochastic
+# end-to-end generation, 1-CB vs multi-CB and double-precision logit parity,
+# and 4-caller shared-handle TSan concurrency stress (hw).
+bm_add_test(test_spec_decode SOURCES test_spec_decode.m)
+target_compile_options(test_spec_decode PRIVATE
+  $<$<COMPILE_LANGUAGE:OBJC>:-fobjc-arc>)
+target_link_libraries(test_spec_decode PRIVATE
+  "-framework Metal"
+  "-framework Foundation")
+add_test(NAME spec_decode_hw COMMAND test_spec_decode hw)
+set_tests_properties(spec_decode_hw PROPERTIES LABELS hw TIMEOUT 300)
