@@ -291,7 +291,7 @@ if(NOT CMAKE_C_FLAGS MATCHES "-fsanitize" AND NOT BM_SANITIZE)
             $<TARGET_FILE:test_hgemm> $<TARGET_FILE:test_bfgemm>
             $<TARGET_FILE:test_igemm> $<TARGET_FILE:test_dgemm>
             $<TARGET_FILE:test_qgemm> $<TARGET_FILE:test_mlops>
-            $<TARGET_FILE:test_bgemm>)
+            $<TARGET_FILE:test_bgemm> $<TARGET_FILE:test_bitnet>)
   set_tests_properties(sme_streaming_only PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 # The listings under tests/sme say the check itself works: it must reject SVE
@@ -460,3 +460,23 @@ target_link_libraries(test_transformer PRIVATE
   "-framework Foundation")
 add_test(NAME transformer_hw COMMAND test_transformer hw)
 set_tests_properties(transformer_hw PROPERTIES LABELS hw TIMEOUT 300)
+
+# BitNet b1.58 ternary W1.58A8 and 4-tile BMOPA W1.58A4 CPU checks cover
+# hardware tile algebra, dirty unused tail bits, ragged shapes, multi-pass k,
+# extremes, guard canaries, validation, and 6-thread concurrency; bitnet_hw
+# covers Metal GPU, K > 131072 chunk-flush, whole-machine hetero, private
+# buffer rejection, and Accelerate/MPS/MPSGraph parity.
+bm_add_test(test_bitnet SOURCES test_bitnet.m)
+target_include_directories(test_bitnet PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_compile_options(test_bitnet PRIVATE
+  -mcpu=apple-m4
+  $<$<COMPILE_LANGUAGE:OBJC>:-fobjc-arc>)
+target_link_libraries(test_bitnet PRIVATE
+  "-framework Metal"
+  "-framework MetalPerformanceShaders"
+  "-framework MetalPerformanceShadersGraph"
+  "-framework Accelerate"
+  "-framework Foundation")
+set_tests_properties(test_bitnet PROPERTIES SKIP_RETURN_CODE 77)
+add_test(NAME bitnet_hw COMMAND test_bitnet hw)
+set_tests_properties(bitnet_hw PROPERTIES LABELS hw)
