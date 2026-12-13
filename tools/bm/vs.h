@@ -220,4 +220,12 @@ bm_status vs_transformer_bitnet_prepare(const vs_request *request,
 bm_status vs_llm_bitnet_prepare(const vs_request *request, vs_pair *pair,
                                 char *message, size_t message_size);
 
+// CPU SME2 int16 outer-product GEMM (sme.i16gemm.i32 via FEAT_SME_I16I32
+// SMOPA.S and sme.i16gemm.i64 via FEAT_SME_I16I64 SMOPA.D) raced head to head
+// against every working exact Apple baseline (Accelerate cblas_sgemm /
+// cblas_dgemm both end-to-end and pre-converted, MPSMatrixMultiplication, and
+// MPSGraph) plus a 10-core tiled NEON exact reference recorded in trials.
+bm_status vs_i16gemm_prepare(const vs_request *request, vs_pair *pair,
+                             char *message, size_t message_size);
+
 #endif
