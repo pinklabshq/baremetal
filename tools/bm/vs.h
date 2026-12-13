@@ -213,4 +213,11 @@ bm_status vs_transformer_bitnet_prepare(const vs_request *request,
                                         vs_pair *pair, char *message,
                                         size_t message_size);
 
+// Complete 16-layer BitNet b1.58 ternary Llama-3.2 1B model (W1.58A8 and
+// W1.58A4, decode and prefill: embedding -> 16 SubLN ternary layers -> final
+// RMSNorm -> 128,256-vocab W4A16 LM head -> logits + argmax) raced head to head
+// against Apple's fastest 16-layer MPSGraph model.
+bm_status vs_llm_bitnet_prepare(const vs_request *request, vs_pair *pair,
+                                char *message, size_t message_size);
+
 #endif
