@@ -25,5 +25,6 @@
 #include <baremetal/moe.h>
 #include <baremetal/llm_moe.h>
 #include <baremetal/spec_decode.h>
+#include <baremetal/fft.h>
 
 #endif
