@@ -110,6 +110,15 @@ static const char sdpa_prefill_st_msl[] =
     "    uint rem2 = rem - h_base * p.q_blocks;\n"
     "    raw_qb = rem2 / h_cnt;\n"
     "    hq_idx = h_base + (rem2 - raw_qb * h_cnt);\n"
+    "#elif FA_GRID_MODE == 3\n"
+    "    uint tile_h = min(8u, p.hq);\n"
+    "    uint per_tile = tile_h * p.q_blocks;\n"
+    "    uint h_tile = rem / per_tile;\n"
+    "    uint h_base = h_tile * tile_h;\n"
+    "    uint h_cnt = min(tile_h, p.hq - h_base);\n"
+    "    uint rem2 = rem - h_base * p.q_blocks;\n"
+    "    raw_qb = rem2 / h_cnt;\n"
+    "    hq_idx = h_base + (rem2 - raw_qb * h_cnt);\n"
     "#else\n"
     "    hq_idx = rem / p.q_blocks;\n"
     "    raw_qb = rem - hq_idx * p.q_blocks;\n"
@@ -186,6 +195,9 @@ static const char sdpa_prefill_st_msl[] =
     "        tg_load_fast(k_base, smem_k, k0, tid);\n"
     "        tg_load_fast(v_base, smem_v, k0, tid);\n"
     "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+    "#if FA_CAUSAL_SKIP\n"
+    "        if (sg_q0 < p.nq) {\n"
+    "#endif\n"
     "        {\n"
     "            simdgroup_matrix<T, 8, 8> k_cur, k_nxt;\n"
     "            simdgroup_load(k_cur, smem_k, LDKV);\n"
@@ -295,12 +307,18 @@ static const char sdpa_prefill_st_msl[] =
     "                }\n"
     "            }\n"
     "        }\n"
+    "#if FA_CAUSAL_SKIP\n"
+    "        }\n"
+    "#endif\n"
     "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
     "    }\n"
     "    for (uint k0 = k_fast_end; k0 < k_limit; k0 += FA_BC) {\n"
     "        tg_load_safe(k_base, smem_k, k0, p.nkv, tid);\n"
     "        tg_load_safe(v_base, smem_v, k0, p.nkv, tid);\n"
     "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+    "#if FA_CAUSAL_SKIP\n"
+    "        if (sg_q0 < p.nq && (!p.causal || (int)k0 <= (int)(min(sg_q0 + WM, p.nq) - 1) + causal_shift)) {\n"
+    "#endif\n"
     "        for (uint tc = 0; tc < TC; tc++) {\n"
     "            simdgroup_matrix<float, 8, 8> s_T[FA_TM];\n"
     "            #pragma unroll\n"
@@ -400,6 +418,9 @@ static const char sdpa_prefill_st_msl[] =
     "                    simdgroup_multiply_accumulate(o_acc[tm][td], pf[tm], vf, o_acc[tm][td]);\n"
     "            }\n"
     "        }\n"
+    "#if FA_CAUSAL_SKIP\n"
+    "        }\n"
+    "#endif\n"
     "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
     "    }\n"
     "    #pragma unroll\n"
@@ -486,6 +507,15 @@ static const char sdpa_prefill_f32_msl[] =
     "    hq_idx = rem - raw_qb * p.hq;\n"
     "#elif FA_GRID_MODE == 2\n"
     "    uint tile_h = min(4u, p.hq);\n"
+    "    uint per_tile = tile_h * p.q_blocks;\n"
+    "    uint h_tile = rem / per_tile;\n"
+    "    uint h_base = h_tile * tile_h;\n"
+    "    uint h_cnt = min(tile_h, p.hq - h_base);\n"
+    "    uint rem2 = rem - h_base * p.q_blocks;\n"
+    "    raw_qb = rem2 / h_cnt;\n"
+    "    hq_idx = h_base + (rem2 - raw_qb * h_cnt);\n"
+    "#elif FA_GRID_MODE == 3\n"
+    "    uint tile_h = min(8u, p.hq);\n"
     "    uint per_tile = tile_h * p.q_blocks;\n"
     "    uint h_tile = rem / per_tile;\n"
     "    uint h_base = h_tile * tile_h;\n"
@@ -1235,20 +1265,29 @@ bm_status bm_sdpa_plan_make_strided(const bm_sdpa_desc *desc,
             plan.block_q = 64u;
             plan.simdgroups = 8u;
             if (desc->causal != 0) {
-                plan.grid_mode = (desc->seq_q <= 512u) ? 1u : 2u;
+                if (desc->seq_q <= 1536u ||
+                    (desc->seq_q <= 2048u && desc->heads_kv < desc->heads_q)) {
+                    plan.grid_mode = 1u;
+                } else {
+                    plan.grid_mode = 3u;
+                }
             } else {
                 plan.grid_mode = 0u;
             }
         } else {
             // head_dim == 64, FP16/BF16
-            if (desc->causal != 0 && desc->seq_q <= 512u) {
+            if (desc->causal != 0 && desc->seq_q <= 1536u) {
                 plan.block_q = 32u;
                 plan.simdgroups = 4u;
                 plan.grid_mode = 1u;
+            } else if (desc->causal != 0) {
+                plan.block_q = 64u;
+                plan.simdgroups = 4u;
+                plan.grid_mode = (desc->seq_q <= 2048u) ? 1u : 3u;
             } else {
                 plan.block_q = 64u;
                 plan.simdgroups = 4u;
-                plan.grid_mode = (desc->causal != 0) ? 2u : 0u;
+                plan.grid_mode = 0u;
             }
         }
     }
@@ -1324,9 +1363,11 @@ static bm_status ensure_prefill_pipeline(BMSDPAEngine *eng,
     } else if (desc->head_dim == 64u) {
         tm = (plan->block_q == 64u) ? 2u : 1u;
     }
+    int causal_skip = (desc->dtype != BM_SDPA_F32 && desc->causal != 0) ? 1 : 0;
     NSString *key = [NSString
-        stringWithFormat:@"pf_%d_%u_%u_%u_%u", (int)desc->dtype, desc->head_dim,
-                         plan->simdgroups, tm, plan->grid_mode];
+        stringWithFormat:@"pf_%d_%u_%u_%u_%u_%d", (int)desc->dtype,
+                         desc->head_dim, plan->simdgroups, tm, plan->grid_mode,
+                         causal_skip];
     id<MTLComputePipelineState> pso = eng.pipelines[key];
     if (pso == nil) {
         NSString *src = nil;
@@ -1347,10 +1388,11 @@ static bm_status ensure_prefill_pipeline(BMSDPAEngine *eng,
                                   "#define FA_D %u\n#define FA_NSG %u\n"
                                   "#define FA_TM %u\n#define FA_BC 32\n"
                                   "#define FA_KVPAD 8\n#define FA_TPAD 1\n"
-                                  "#define FA_GRID_MODE %u\n%s",
+                                  "#define FA_GRID_MODE %u\n"
+                                  "#define FA_CAUSAL_SKIP %d\n%s",
                                  dtype_msl_name(desc->dtype), desc->head_dim,
                                  plan->simdgroups, tm, plan->grid_mode,
-                                 sdpa_prefill_st_msl];
+                                 causal_skip, sdpa_prefill_st_msl];
             fn = @"sdpa_prefill_st";
         }
         pso = compile_pipeline(eng.device, src, fn, desc->dtype);
