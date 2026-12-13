@@ -390,6 +390,20 @@ static const vs_case cases[] = {
      "1-wide BLAS-2)",
      "bm_i16gemm_hetero (i64)", I16GEMM_HETERO_SIZES, "256x256x256",
      vs_i16gemm_prepare},
+    // Fused zero-materialization SME2 1-bit binary Top-K retrieval (topk=16).
+    {"sme.hamming.topk",
+     "10-core multi-threaded tiled NEON vcntq_u8 + fused Top-K",
+     "bm_sme_hamming_topk",
+     "1x65536x1024 16x65536x1024 64x262144x1024 256x262144x1024 "
+     "1024x262144x1024 256x1048576x1024 1024x1048576x1024 256x262144x3072",
+     "64x1024x256", vs_bgemm_prepare},
+    {"sme.bgemm.topk",
+     "fastest exact chunked Apple bipolar matmul + Top-K (MPSGraph L1/L0, "
+     "MPS FP16/Int8, Accelerate cblas_sgemm)",
+     "bm_sme_bgemm_topk",
+     "1x65536x1024 16x65536x1024 64x262144x1024 256x262144x1024 "
+     "1024x262144x1024 256x1048576x1024 1024x1048576x1024 256x262144x3072",
+     "64x1024x256", vs_bgemm_prepare},
 };
 
 #define CASE_COUNT (sizeof cases / sizeof cases[0])
