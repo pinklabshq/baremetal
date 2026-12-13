@@ -84,6 +84,7 @@ set(BAREMETAL_SOURCES
   src/cpu_mlops.c
   src/gpu_mlops.m
   src/sme_bgemm.c
+  src/transformer_w4a16.m
 )
 
 # One line per tool source file. Each subcommand adds its own cmd_<name>.c.

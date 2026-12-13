@@ -16,5 +16,6 @@
 #include <baremetal/qgemm.h>
 #include <baremetal/sdpa.h>
 #include <baremetal/mlops.h>
+#include <baremetal/transformer.h>
 
 #endif
