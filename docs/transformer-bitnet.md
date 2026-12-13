@@ -1,0 +1,215 @@
+# Baremetal BitNet b1.58 Ternary Transformer Layer (`W1.58A8` & `W1.58A4`, Metal GPU + CPU SME2)
+
+Apple-compute-free end-to-end BitNet b1.58 ternary pre-norm Transformer layer (`include/baremetal/transformer_bitnet.h`, `src/transformer_bitnet.m`) for Apple Silicon M4 Pro composing `baremetal`'s whole-machine BitNet ternary engine (`include/baremetal/bitnet.h`), causal GQA FlashAttention / Split-KV FlashDecoding (`include/baremetal/sdpa.h`), and fused online per-token symmetric absmax quantization kernels (`RMSNorm + Quant`, `AttnTranspose + SubLN + Quant`, `Residual + RMSNorm + Quant`, `SwiGLU + SubLN + Quant`).
+
+`libbaremetal.dylib` links **zero** Apple compute frameworks (`otool -L` contains only `Foundation`, `Metal`, `IOKit`, and system C/ObjC libraries — no `Accelerate`, `MetalPerformanceShaders`, `MetalPerformanceShadersGraph`, `BNNS`, `vDSP`, or `vecLib`). All reductions, normalizations, quantization scales, RoPE rotations, softmax statistics, SwiGLU nonlinearities, ternary integer projections (`int32` scaled in `float32`), and residual additions accumulate strictly in **`float32`**, with IEEE-754 **FP16** hidden states, normalization weights, and KV caches, and 2-bit bit-plane ternary weights (`w_pos`, `w_neg` with `W = w_pos - w_neg in {-1, 0, +1}`).
+
+All measurements were collected on Apple M4 Pro (`Mac16,7`, 20-core G16 GPU, 10 performance cores across two 16 MiB L2 clusters, ~247 GB/s GPU / ~229 GB/s CPU memory bandwidth, macOS 27.2).
+
+---
+
+## 1. Exact Mathematical Contract and Layer Pipeline
+
+### 1.1 Per-token symmetric absmax quantization
+
+For each token row `v[r, 0..L-1]` in `float32` and activation mode `act_mode`:
+
+- **`BM_BITNET_A8`**: `qmax = 127.0f`, symmetric range `[-127, +127]`.
+- **`BM_BITNET_A4`**: `qmax = 7.0f`, symmetric range `[-7, +7]` (strictly inside the `[-8, +7]` signed 4-bit range consumed by 4-tile-in-ZA SME2 `BMOPA/BMOPS` and NEON fused `pop4` kernels).
+
+For each row `r`:
+1. `amax = max_{0 <= c < L} |v[r, c]|` in `float32`.
+2. If `amax == 0.0f`: `scale[r] = 0.0f` and `q[r, c] = 0` for all `c` (exact zero row, zero NaNs/Infs).
+3. Otherwise: `scale[r] = amax / qmax`, `inv_scale = qmax / amax`, and `q[r, c] = (int8_t)clamp(rint(v[r, c] * inv_scale), -qmax, qmax)` using IEEE nearest-even conversion (`rint` in Metal `MTLMathModeSafe`, `vcvtnq_s32_f32` in ARM64 NEON, and `rintf` for scalar tails).
+
+### 1.2 Eleven-stage BitNet b1.58 layer fusion
+
+Given input `x[seq_q, H]` (FP16), persistent KV cache `k_cache, v_cache [Hkv, max_seq_len, D]` (FP16), `pos_offset` (`seq_kv = pos_offset + seq_q <= max_seq_len`), and optional BitNet b1.58 SubLN weights `attn_sub_norm_w[H]` and `ffn_sub_norm_w[I]` (`has_sub_norm in {0, 1}`):
+
+1. **Fused Input RMSNorm + Absmax Quantization**: `(a1_q, s1) = Quant(RMSNorm(x, norm_attn_w, eps), act_mode)` in one single-pass kernel (threadgroup register cache for `H <= 8192`).
+2. **Fused `QKV` Ternary Projection**: `qkv_f32 = BitNet(a1_q, s1, W_qkv_pos, W_qkv_neg, qkv_wsum, qkv_scale)` (`[seq_q, H + 2*Hkv*D]` float32).
+3. **Fused Float32 `QKV` Split + RoPE + KV-Cache Append**: reads `qkv_f32` once, applies `BM_ROPE_HALF_SPLIT` or `BM_ROPE_INTERLEAVED` using precomputed float32 `cos`/`sin` tables, emits `Q[Hq, seq_q, D]` (FP16), appends rotated `K` and `V` at `[pos_offset, pos_offset + seq_q)`, and materializes a contiguous active view when `seq_kv < max_seq_len && Hkv > 1` (zero copy when `seq_kv == max_seq_len` or `Hkv == 1`).
+4. **Causal GQA Attention**: `attn[Hq, seq_q, D] = SDPA(Q, K_active, V_active, 1/sqrt(D), causal = (seq_q > 1))` via `bm_sdpa_encode` (GPU / prefill) or 10-core register-blocked split-KV NEON online-softmax GQA SDPA (CPU `M <= 8` decode).
+5. **Fused Attention Transpose + Optional SubLN + Absmax Quantization**: `(a_o_q, s_o) = Quant(OptSubLN(transpose(attn), attn_sub_norm_w, eps), act_mode)` in one kernel.
+6. **`O` Ternary Projection**: `o_f32 = BitNet(a_o_q, s_o, W_o_pos, W_o_neg, o_wsum, o_scale)` (`[seq_q, H]` float32).
+7. **Fused Residual + Post-Attention RMSNorm + Absmax Quantization**: `res_mid = x + o_f32` (FP16) and `(a2_q, s2) = Quant(RMSNorm(res_mid, norm_ffn_w, eps), act_mode)` in one kernel.
+8. **Fused `Gate+Up` Ternary Projection**: `gu_f32 = BitNet(a2_q, s2, W_gu_pos, W_gu_neg, gu_wsum, gu_scale)` (`[seq_q, 2*I]` float32).
+9. **Fused `SwiGLU` + Optional SubLN + Absmax Quantization**: `(a_d_q, s_d) = Quant(OptSubLN(SiLU(gate) * up, ffn_sub_norm_w, eps), act_mode)` in one kernel (single-pass 2-vector scalar-register variant covers `8192 < I <= 16384`, including Llama-3 8B `I = 14336`, with zero stack spill; streaming scalar fallback handles arbitrary ragged `I`).
+10. **`Down` Ternary Projection**: `down_f32 = BitNet(a_d_q, s_d, W_down_pos, W_down_neg, down_wsum, down_scale)` (`[seq_q, H]` float32).
+11. **Final Residual Add**: `out[seq_q, H] = (half)(res_mid + down_f32)` (supports in-place `out == x`).
+
+### 1.3 Execution modes (`bm_transformer_mode`)
+
+- **`BM_TRANSFORMER_GPU` (`bm_transformer_bitnet_encode`)**: encodes all 11 stages into **one `MTLCommandBuffer`** with zero intermediate host waits, zero per-call allocations or shader compilation, and composable multi-layer stacking into a single command buffer. Accepts both `MTLStorageModeShared` and `MTLStorageModePrivate` buffers.
+- **`BM_TRANSFORMER_HETERO`**:
+  - **Prefill (`seq_q > 8`)**: executes all four ternary projections across both the 20-core GPU and 10 CPU SME2 cores (`SMOPA` for `W1.58A8`, 4-tile-in-ZA `BMOPA` for `W1.58A4`) using four independent `bm_bitnet_hetero` handles (one per projection so each preserves its own converged GPU/CPU split). Coherent `MTLStorageModeShared` memory lets `RMSNorm+Quant`, `Residual+RMSNorm+Quant`, and final `Residual Add` run on 10-core CPU NEON with zero Metal synchronization; attention (`qkv_rope_kv -> bm_sdpa_encode -> attn_transpose_quant`) runs in one fused GPU CB, and large `SwiGLU+SubLN+Quant` (`seq_q * I >= 262,144`) runs in one GPU CB.
+  - **Single-token decode (`seq_q == 1`)**: runs all four projections directly on 10-core CPU NEON (`bm_sme_bitnet_w158a4_f32` fused `pop4` at ~165–170 GB/s), fused CPU NEON norm+quant/SwiGLU stages, and 10-core register-blocked split-KV online-softmax GQA SDPA with **zero Metal command-buffer submissions**.
+  - Strictly rejects `MTLStorageModePrivate` buffers across all operands (including small norm buffers) with `BM_ERR_ARG`.
+- **`BM_TRANSFORMER_AUTO`**:
+  - Routes `W1.58A4` single-token decode (`seq_q == 1`) to zero-Metal pure-CPU NEON when active KV cache `<= 20 MiB` and layer weights `<= 80 MiB` (covering `1x1024` and `1x4096` on Llama-3 8B / Qwen2.5-7B and up to `8192+` on 1B/3B models), and to single-CB GPU for larger KV caches (`1x8192+`) and batch-8 decode.
+  - Routes `W1.58A8` decode and `M < 256` prefill to single-CB GPU, and `W1.58A8` prefill `M >= 256` (`flops >= 2e9`) to whole-machine `HETERO`.
+  - Routes `W1.58A4` prefill `M >= 64` (`flops >= 1e9`) to whole-machine `HETERO`.
+  - Automatically falls back to `BM_TRANSFORMER_GPU` if any operand buffer uses `MTLStorageModePrivate`.
+
+---
+
+## 2. Apple `MPSGraph` Baseline Audit and Architecture Shootout
+
+### 2.1 Honest single-graph Apple `MPSGraph` baselines
+
+To give Apple's compute stack its strongest official baseline on every shape, `tools/bm/vs_transformer_bitnet.m` builds complete single-graph `MPSGraph` implementations of the **exact same BitNet b1.58 layer** (FP32 RMSNorm, per-token symmetric absmax quantization `clip(rint(v * qmax / amax), -qmax, qmax)`, RoPE, KV-cache history concatenation, macOS 27.2 `MPSGraphSDPADescriptor` causal GQA SDPA, SubLN, SwiGLU, and residual adds) and races all six official formulations plus symmetric `MTLSharedEvent` `.ev` spin-wait:
+
+1. **`mps.f16.{l1, l0, exec}`**: pre-transposed FP16 ternary weights `{-1, 0, +1}` with `MPSGraphOptimizationLevel1`, `Level0`, and compiled `MPSGraphExecutable` (explicitly mapping both `exec.feedTensors` and `exec.targetTensors` to guard against macOS 27.2 output reordering).
+2. **`mps.u4.{l1, l0, exec}`**: `MPSDataTypeUInt4` packed ternary weights (`0 -> -1, 1 -> 0, 2 -> +1`, `scale = 1.0`, `zeroPoint = 1`) via `dequantizeTensor:scaleTensor:zeroPointTensor:dataType:` with `L1`, `L0`, and `MPSGraphExecutable`.
+3. **Symmetric `.ev` completion**: trials `MTLSharedEvent` spin-wait against `waitUntilCompleted` on Apple's fastest candidate (`<cand>.ev`) and on our GPU path.
+
+Observed Apple behavior on Llama-3 8B:
+- `mps.f16.{exec,l0,l1}.ev` consistently beat `mps.u4.*` across every shape (`2.04–2.69 ms` vs `4.64–5.08 ms` on decode; `63.1 ms` vs `69.0 ms` at `1024x1024`; `128.5 ms` vs `137.3 ms` at `2048x2048`).
+- Adding symmetric `.ev` spin-wait cut Apple's decode latency by `~120–200 us` (`2.20 -> 2.04 ms` at `1x1024`), ensuring zero wait-mechanism asymmetry.
+
+### 2.2 Single-CB GPU per-stage timestamp breakdown (Llama-3 8B, `SubLN=1`, peak P15)
+
+| Stage | Decode `1x4096` GPU (us) | Share | Prefill `2048x2048` GPU (us) | Share |
+| --- | ---: | ---: | ---: | ---: |
+| Fused `QKV` BitNet (`6144 x 4096`, `6.00 MiB`) | 35.0 | 10.0% | 14,120.9 | 10.9% |
+| Causal GQA `bm_sdpa_encode` (`16.0 MiB` KV) | 73.8 | 21.1% | 5,253.3 | 4.1% |
+| `O` BitNet (`4096 x 4096`, `4.00 MiB`) | 25.7 | 7.3% | 9,453.4 | 7.3% |
+| Fused `Gate+Up` BitNet (`28672 x 4096`, `28.00 MiB`) | 124.2 | 35.5% | 65,551.6 | 50.7% |
+| `Down` BitNet (`4096 x 14336`, `14.00 MiB`) | 70.4 | 20.1% | 32,799.6 | 25.3% |
+| All 6 fused glue kernels combined (RMSNorm/SubLN/RoPE/SwiGLU/Quant/ResAdd) | 20.6 | 5.9% | 2,213.0 | 1.7% |
+| **Single-CB total GPU** | **349.6** | **100.0%** | **129,391.8** | **100.0%** |
+
+All six fused normalization, RoPE, SwiGLU, online quantization, and residual kernels together consume just **`20.6 us` (`5.9%`)** at `1x4096` decode and **`2.21 ms` (`1.7%`)** at `2048x2048` prefill.
+
+### 2.3 Single-CB `GPU` vs whole-machine `HETERO` crossover (Llama-3 8B, `SubLN=1`)
+
+Warmed steady-state medians on Llama-3 8B (`H=4096, I=14336, Hq=32, Hkv=8, D=128`, `52.00 MiB` ternary weights/layer):
+
+| Shape (`MxC`) | `W1.58A8` GPU (us) | `W1.58A8` HETERO (us) | `A8` GPU/HET | `W1.58A4` GPU (us) | `W1.58A4` HETERO (us) | `A4` GPU/HET | `AUTO` (`A8` / `A4`) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| `1x1024` | **423.6** | 600.2 | 0.71x | 505.0 | **368.9** | **1.37x** | `GPU` / `HETERO` (CPU) |
+| `1x4096` | **463.8** | 681.7 | 0.68x | 552.1 | **447.9** | **1.23x** | `GPU` / `HETERO` (CPU) |
+| `1x8192` | **529.7** | 793.4 | 0.67x | **500.7** | 580.3 | 0.86x | `GPU` / `GPU` |
+| `8x1024` | **1,497.1** | 3,401.6 | 0.44x | **1,474.8** | 2,511.0 | 0.59x | `GPU` / `GPU` |
+| `32x32` | **2,869.5** | 8,978.4 | 0.32x | **2,832.3** | 3,224.0 | 0.88x | `GPU` / `GPU` |
+| `64x64` | **4,846.3** | 5,694.4 | 0.85x | 4,670.2 | **3,402.2** | **1.37x** | `GPU` / `HETERO` |
+| `128x128` | **8,553.6** | 9,841.9 | 0.87x | 8,491.4 | **4,638.1** | **1.83x** | `GPU` / `HETERO` |
+| `256x256` | 16,304.9 | **12,671.1** | **1.29x** | 16,128.8 | **8,346.9** | **1.93x** | `HETERO` / `HETERO` |
+| `512x512` | 31,988.6 | **17,661.4** | **1.81x** | 32,012.7 | **14,498.9** | **2.21x** | `HETERO` / `HETERO` |
+| `1024x1024` | 64,052.8 | **34,887.7** | **1.84x** | 64,052.6 | **28,892.5** | **2.22x** | `HETERO` / `HETERO` |
+| `2048x2048` | 129,601.0 | **71,292.4** | **1.82x** | 129,547.0 | **57,595.7** | **2.25x** | `HETERO` / `HETERO` |
+
+Key architectural findings:
+- **Zero-Metal pure-CPU NEON beats single-CB GPU on `W1.58A4` `M=1` decode**: because `bm_sme_bitnet_w158a4_f32` runs fused NEON `pop4` at `~168 GB/s` with zero Metal submission latency and our register-blocked 10-core NEON GQA SDPA sustains `~152 GB/s`, `W1.58A4` `1x1024` finishes in **`369.1 us`** (`84.7 tok/s`, `1.37x` faster than GPU) and `1x4096` finishes in **`447.9 us`** (`69.8 tok/s`, `1.23x` faster than GPU). Above `20 MiB` active KV (`1x8192`), single-CB GPU's `227 GB/s` Split-KV FlashDecoding takes the lead (`533.1 us` vs `580.3 us`).
+- **4-tile BMOPA SME2 shifts the `W1.58A4` prefill crossover down to `M = 64`**: whole-machine `HETERO` beats single-CB GPU by `1.37x` at `64x64`, `1.83x` at `128x128`, and **`2.25x` at `2048x2048`** (`16.38 TOPS` end-to-end).
+
+---
+
+## 3. Head-to-Head `bm vs` Benchmarks (`--reps 12 --sweeps 5 --cold`)
+
+All four cases evaluate the full Llama-3 8B BitNet b1.58 layer (`H=4096, I=14336, Hq=32, Hkv=8, D=128`, `has_sub_norm=1`, `52.00 MiB` ternary weights/layer). Every run verifies sampled tokens (all `H = 4096` output values plus appended `K` and `V` cache slices) on both sides against one shared pure-double CPU reference (`0` failures across every sweep and shape; observed output `MAE = 0.0031–0.0043` on `W1.58A8` and `0.025–0.053` on `W1.58A4`). All `8/8` `--corrupt ours` / `--corrupt base` probes exit `1`.
+
+### 3.1 `transformer.bitnet.decode` (`W1.58A8`)
+
+| Size (`MxC`) | Winning Apple base | Base wall (us) | Ours wall (us) | Hot ratio | Sweep range | Cold ratio | Ours GB/s (`%` of 229) | Apple 32L tok/s | Ours 32L tok/s |
+| --- | --- | ---: | ---: | ---: | --- | ---: | --- | ---: | ---: |
+| `1x1024` | `mps.f16.{l0,exec}.ev` | 2,044.3 | **423.6** | **4.826x** | 4.759–4.958 | **4.950x** | 138.8 (**60.6%**) | 15.3 | **73.8** |
+| `1x4096` | `mps.f16.{exec,l1}.ev` | 2,199.5 | **463.8** | **4.743x** | 4.676–4.824 | **4.437x** | 153.9 (**67.2%**) | 14.2 | **67.4** |
+| `1x8192` | `mps.f16.{exec,l1}.ev` | 2,402.0 | **529.7** | **4.535x** | 4.469–4.570 | **4.316x** | 166.5 (**72.7%**) | 13.0 | **59.0** |
+| `8x1024` | `mps.f16.{l1,l0,exec}.ev` | 2,461.4 | **1,497.1** | **1.644x** | 1.633–1.669 | **1.606x** | 39.4 (17.2%) | 101.6 | **167.0** |
+| `8x4096` | `mps.f16.{exec,l1,l0}.ev` | 2,676.9 | **1,724.8** | **1.552x** | 1.527–1.585 | **1.539x** | 41.4 (18.1%) | 93.4 | **144.9** |
+
+### 3.2 `transformer.bitnet.a4.decode` (`W1.58A4`)
+
+| Size (`MxC`) | Winning Apple base | Base wall (us) | Ours wall (us) | Hot ratio | Sweep range | Cold ratio | Ours path | Ours GB/s (`%` of 229) | Apple 32L tok/s | Ours 32L tok/s |
+| --- | --- | ---: | ---: | ---: | --- | ---: | --- | --- | ---: | ---: |
+| `1x1024` | `mps.f16.{l0,exec,l1}.ev` | 2,075.7 | **369.1** | **5.623x** | 5.550–5.646 | **5.199x** | CPU NEON | 159.2 (**69.5%**) | 15.1 | **84.7** |
+| `1x4096` | `mps.f16.exec.ev` | 2,212.7 | **447.9** | **4.940x** | 4.909–4.953 | **4.516x** | CPU NEON | 159.4 (**69.6%**) | 14.1 | **69.8** |
+| `1x8192` | `mps.f16.{exec,l0}.ev` | 2,405.1 | **533.1** | **4.512x** | 4.408–4.548 | **4.313x** | GPU CB | 165.4 (**72.2%**) | 13.0 | **58.6** |
+| `8x1024` | `mps.f16.exec.ev` | 2,461.7 | **1,493.5** | **1.648x** | 1.631–1.675 | **1.610x** | GPU CB | 39.4 (17.2%) | 101.6 | **167.4** |
+| `8x4096` | `mps.f16.{l1,l0,exec}.ev` | 2,686.8 | **1,722.3** | **1.560x** | 1.553–1.577 | **1.551x** | GPU CB | 41.4 (18.1%) | 93.0 | **145.2** |
+
+### 3.3 `transformer.bitnet.prefill` (`W1.58A8`)
+
+| Size (`MxC`) | Winning Apple base | Base wall (ms) | Ours wall (ms) | Hot ratio | Sweep range | Cold ratio | Ours mode | Base TOPS | Ours TOPS | Apple 32L tok/s | Ours 32L tok/s |
+| --- | --- | ---: | ---: | ---: | --- | ---: | --- | ---: | ---: | ---: | ---: |
+| `128x128` | `mps.f16.{exec,l0}.ev` | 8.317 | 8.554 | 0.972x | 0.968–0.982 | 0.974x | `GPU` | 6.75 | 6.56 | 480.9 | 467.6 |
+| `512x512` | `mps.f16.{exec,l0}.ev` | 31.501 | **17.661** | **1.784x** | 1.782–1.785 | **1.784x** | `HETERO` | 7.22 | **12.88** | 507.9 | **905.9** |
+| `1024x1024` | `mps.f16.{exec,l0}.ev` | 63.145 | **34.888** | **1.810x** | 1.779–1.811 | **1.809x** | `HETERO` | 7.29 | **13.19** | 506.8 | **917.2** |
+| `2048x2048` | `mps.f16.{exec,l1}.ev` | 128.500 | **71.292** | **1.802x** | 1.799–1.810 | **1.792x** | `HETERO` | 7.34 | **13.23** | 498.1 | **897.7** |
+
+### 3.4 `transformer.bitnet.a4.prefill` (`W1.58A4`)
+
+| Size (`MxC`) | Winning Apple base | Base wall (ms) | Ours wall (ms) | Hot ratio | Sweep range | Cold ratio | Ours mode | Base TOPS | Ours TOPS | Apple 32L tok/s | Ours 32L tok/s |
+| --- | --- | ---: | ---: | ---: | --- | ---: | --- | ---: | ---: | ---: | ---: |
+| `128x128` | `mps.f16.exec.ev` | 8.316 | **4.638** | **1.793x** | 1.783–1.816 | **1.781x** | `HETERO` | 6.75 | **12.10** | 481.0 | **862.4** |
+| `512x512` | `mps.f16.{exec,l0,l1}.ev` | 31.530 | **14.499** | **2.175x** | 2.173–2.269 | **2.169x** | `HETERO` | 7.22 | **15.69** | 507.5 | **1,103.5** |
+| `1024x1024` | `mps.f16.{exec,l0,l1}.ev` | 63.172 | **28.893** | **2.186x** | 2.186–2.388 | **2.171x** | `HETERO` | 7.29 | **15.93** | 506.6 | **1,107.6** |
+| `2048x2048` | `mps.f16.exec.ev,mps.f16.l1` | 128.764 | **57.596** | **2.236x** | 2.230–2.453 | **2.246x** | `HETERO` | 7.33 | **16.38** | 497.0 | **1,111.2** |
+
+### 3.5 End-to-end comparison: `W1.58A8` vs `W1.58A4` vs `W4A16` (Llama-3 8B on M4 Pro)
+
+| Metric (Llama-3 8B layer) | `W4A16` (`gs=64`, `112.1 MiB/L`) | `W1.58A8` (`52.0 MiB/L`) | `W1.58A4` (`52.0 MiB/L`) | `W1.58A4` vs `W4A16` |
+| --- | ---: | ---: | ---: | ---: |
+| Weight memory (32 layers) | 3.50 GiB | **1.63 GiB** | **1.63 GiB** | **2.16x smaller** |
+| Decode `1x1024` (32L tok/s) | 599.2 us (52.2 tok/s) | **423.6 us (73.8 tok/s)** | **369.1 us (84.7 tok/s)** | **1.62x faster** |
+| Decode `1x4096` (32L tok/s) | 648.5 us (48.2 tok/s) | **463.8 us (67.4 tok/s)** | **447.9 us (69.8 tok/s)** | **1.45x faster** |
+| Decode `1x8192` (32L tok/s) | 715.0 us (43.7 tok/s) | **529.7 us (59.0 tok/s)** | **533.1 us (58.6 tok/s)** | **1.34x faster** |
+| Prefill `128x128` (TOPS) | 8.58 ms (6.52 TFLOPS) | 8.55 ms (6.56 TOPS) | **4.64 ms (12.10 TOPS)** | **1.85x faster** |
+| Prefill `512x512` (TOPS) | 24.53 ms (9.19 TFLOPS) | **17.66 ms (12.88 TOPS)** | **14.50 ms (15.69 TOPS)** | **1.69x faster** |
+| Prefill `1024x1024` (TOPS) | 45.99 ms (9.90 TFLOPS) | **34.89 ms (13.19 TOPS)** | **28.89 ms (15.93 TOPS)** | **1.59x faster** |
+| Prefill `2048x2048` (TOPS / 32L tok/s) | 91.09 ms (10.19 / 702.6) | **71.29 ms (13.23 / 897.7)** | **57.60 ms (16.38 / 1,111.2)** | **1.58x faster** |
+
+---
+
+## 4. Multi-Model Open-Weight BitNet b1.58 Layer Survey
+
+Standalone warmed benchmark comparing `bm_transformer_bitnet_run(BM_TRANSFORMER_AUTO)` against Apple's fastest single-graph `MPSGraph` (`f16.{l1,l0}` with symmetric `.ev` spin-wait) across four open-weight LLM layer geometries (`has_sub_norm = 1`), verifying direct output parity (`MAE` between `ours` and `MPSGraph`) on all 16 configurations:
+
+- **Llama-3.2 1B** (`16L`): `H=2048, I=8192, Hq=32, Hkv=8, D=64, theta=500000` (`14.5 MiB/L`)
+- **Llama-3.2 3B** (`28L`): `H=3072, I=8192, Hq=24, Hkv=8, D=128, theta=500000` (`24.0 MiB/L`)
+- **Llama-3.1 8B** (`32L`): `H=4096, I=14336, Hq=32, Hkv=8, D=128, theta=500000` (`52.0 MiB/L`)
+- **Qwen2.5-7B** (`28L`): `H=3584, I=18944, Hq=28, Hkv=4, D=128, theta=1000000` (`55.6 MiB/L`)
+
+### 4.1 Decode `1x4096` (4K context, single-token generation)
+
+| Model | Mode | Weights/L | Apple best (us) | Ours (us) | Speedup | Projected tok/s | Direct `MPSGraph` `MAE` |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Llama-3.2 1B (16L) | `W1.58A8` | 14.5 MiB | 944.0 | **305.1** | **3.09x** | **204.8** | `3.56e-3` |
+| Llama-3.2 1B (16L) | `W1.58A4` | 14.5 MiB | 1,004.9 | **163.8** | **6.14x** | **381.7** | `3.72e-3` |
+| Llama-3.2 3B (28L) | `W1.58A8` | 24.0 MiB | 1,291.8 | **336.8** | **3.84x** | **106.0** | `3.80e-3` |
+| Llama-3.2 3B (28L) | `W1.58A4` | 24.0 MiB | 1,370.2 | **256.1** | **5.35x** | **139.4** | `3.14e-3` |
+| Llama-3.1 8B (32L) | `W1.58A8` | 52.0 MiB | 2,233.5 | **449.5** | **4.97x** | **69.5** | `3.48e-3` |
+| Llama-3.1 8B (32L) | `W1.58A4` | 52.0 MiB | 2,275.6 | **449.2** | **5.07x** | **69.6** | `4.51e-2` |
+| Qwen2.5-7B (28L) | `W1.58A8` | 55.6 MiB | 2,380.7 | **484.7** | **4.91x** | **73.7** | `4.17e-3` |
+| Qwen2.5-7B (28L) | `W1.58A4` | 55.6 MiB | 2,399.5 | **465.2** | **5.16x** | **76.8** | `5.11e-2` |
+
+### 4.2 Prefill `1024x1024` (whole-machine GPU + CPU SME2 hybrid)
+
+| Model | Mode | Weights/L | Apple best (ms) | Ours (ms) | Speedup | Ours TOPS | Projected tok/s | Direct `MPSGraph` `MAE` |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Llama-3.2 1B (16L) | `W1.58A8` | 14.5 MiB | 18.78 | **11.77** | **1.60x** | **10.95** | **5,439** | `4.08e-3` |
+| Llama-3.2 1B (16L) | `W1.58A4` | 14.5 MiB | 18.77 | **9.72** | **1.93x** | **13.26** | **6,587** | `4.51e-2` |
+| Llama-3.2 3B (28L) | `W1.58A8` | 24.0 MiB | 30.17 | **18.16** | **1.66x** | **11.71** | **2,014** | `3.85e-3` |
+| Llama-3.2 3B (28L) | `W1.58A4` | 24.0 MiB | 30.23 | **15.11** | **2.00x** | **14.07** | **2,421** | `4.52e-2` |
+| Llama-3.1 8B (32L) | `W1.58A8` | 52.0 MiB | 63.10 | **35.15** | **1.80x** | **12.95** | **910** | `3.63e-3` |
+| Llama-3.1 8B (32L) | `W1.58A4` | 52.0 MiB | 63.11 | **29.98** | **2.11x** | **15.19** | **1,068** | `4.19e-2` |
+| Qwen2.5-7B (28L) | `W1.58A8` | 55.6 MiB | 71.08 | **37.69** | **1.89x** | **12.86** | **970** | `4.48e-3` |
+| Qwen2.5-7B (28L) | `W1.58A4` | 55.6 MiB | 71.06 | **30.52** | **2.33x** | **15.89** | **1,198** | `4.76e-2` |
+
+---
+
+## 5. Verification, Numerical Accuracy, and Safety Notes
+
+- **Test coverage (`tests/test_transformer_bitnet.m`)**:
+  - `test_transformer_bitnet` (non-hw): descriptor validation (`desc_check`), `concat_weights` row concatenation with tail-bit masking on non-multiple-of-32 `K`, `w_sum` concatenation, and overlap/NULL/overflow rejection.
+  - `transformer_bitnet_hw`:
+    - Tie-free exact-quantization and all-zero row edge cases (`amax == 0 -> scale == 0`, exact `0.0f` outputs with zero NaNs/Infs; bit-tight Stage 1–3 KV parity `< 5e-4` between GPU and HETERO).
+    - 10-configuration matrix vs independent pure-double CPU reference covering `W1.58A8` & `W1.58A4`, `has_sub_norm = 0 & 1`, `D in {64, 128}`, GQA & MHA, `BM_ROPE_HALF_SPLIT` & `BM_ROPE_INTERLEAVED`, in-place `out == x`, ragged `I = 513` scalar streaming tail, and `I = 10240` 2-vector single-pass `swiglu_quant`.
+    - Multi-step autoregressive equivalence (`W1.58A8` and `W1.58A4`): full causal prefill vs prefix + 1-by-1 decode vs chunked prefill.
+    - `BM_TRANSFORMER_GPU` vs `BM_TRANSFORMER_HETERO` parity across `M in {1, 8, 33, 128}` (`SubLN = 0 & 1`, both `w_sum != NULL` and auto-computed `w_sum == NULL`).
+    - Two-layer stacked single-CB `bm_transformer_bitnet_encode` (both decode and prefill).
+    - Direct end-to-end `MPSGraph` parity (`W1.58A8` & `W1.58A4`, decode & prefill, with and without SubLN).
+    - Exhaustive NULL, undersized-buffer, and `MTLStorageModePrivate` rejection sweep across every operand buffer (including `< 16 KiB` norm weights), plus `BM_TRANSFORMER_AUTO` clean GPU fallback on private buffers.
+    - 6-caller concurrent thread-safety stress across both independent and shared `bm_transformer_bitnet` handles.
+- **Sanitizers & hygiene**: zero warnings under `-Wall -Wextra -Werror` across Release, Debug, ASan+UBSan (`-DBM_SANITIZE=address,undefined`), and TSan (`-fsanitize=thread` on C & ObjC); `tests/check_streaming.sh` confirms zero SVE instructions outside SME streaming functions; `otool -L libbaremetal.dylib` confirms zero Apple compute framework links.
