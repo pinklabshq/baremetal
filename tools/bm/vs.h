@@ -255,4 +255,11 @@ bm_status vs_spec_decode_prepare(const vs_request *request, vs_pair *pair,
 bm_status vs_fft_prepare(const vs_request *request, vs_pair *pair,
                          char *message, size_t message_size);
 
+// Baremetal 2D and depthwise convolution cases (GPU FP16/FP32 Winograd +
+// Implicit-GEMM, GPU FP16 7x7 halo-tiled depthwise, CPU FP32 SME2/NEON, and
+// whole-machine GPU + CPU hetero) raced head to head against Apple's fastest
+// passing MPSGraph, MPSCNNConvolution, and Accelerate BNNS/cblas baselines.
+bm_status vs_conv2d_prepare(const vs_request *request, vs_pair *pair,
+                            char *message, size_t message_size);
+
 #endif

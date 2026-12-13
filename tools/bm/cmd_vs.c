@@ -124,6 +124,16 @@ typedef struct vs_case {
     "256x256 512x512 1024x1024 2048x2048 4096x4096"
 #define FFT_HETERO_SIZES                                                       \
     "1024x4096 2048x4096 512x16384 16x512x512 8x1024x1024"
+#define CONV2D_GPU_F16_SIZES                                                   \
+    "1x56x64 1x28x128 1x14x256 1x64x320 1x32x640 8x56x64 8x28x128 4x64x320"
+#define CONV2D_GPU_F32_SIZES                                                   \
+    "1x56x64 1x28x128 1x14x256 1x64x320 8x56x64 4x64x320"
+#define CONV2D_DW_F16_SIZES                                                    \
+    "1x56x96 1x28x192 1x14x384 1x7x768 8x56x96 8x28x192"
+#define CONV2D_CPU_F32_SIZES                                                   \
+    "1x56x64 1x28x128 1x14x256 1x64x320 4x56x64 4x28x128"
+#define CONV2D_HETERO_F16_SIZES                                                \
+    "4x64x320 8x56x64 8x28x128 8x14x256 4x32x640 16x28x256"
 
 // One line per case. A case on another device brings its own prepare.
 static const vs_case cases[] = {
@@ -535,6 +545,32 @@ static const vs_case cases[] = {
     {"fft.hetero.f32",
      "fastest single-device Apple FFT (MPSGraph L1/L0/exL1/exL0 + .ev, vDSP)",
      "bm_gpu_fft (hetero)", FFT_HETERO_SIZES, "8x256", vs_fft_prepare},
+    // Baremetal 2D and depthwise NHWC convolutions (strict float32 accumulation)
+    // across standalone Metal GPU, CPU SME2/NEON, and whole-machine GPU + CPU
+    // hetero against Apple's fastest passing MPSGraph, MPSCNNConvolution, and
+    // Accelerate BNNS / cblas_sgemm baselines.
+    {"gpu.conv2d.f16",
+     "fastest passing of MPSGraph (OIHW/HWIO L1/L0/exec) and MPSCNNConvolution",
+     "bm_gpu_conv2d (FP16)", CONV2D_GPU_F16_SIZES, "1x16x32",
+     vs_conv2d_prepare},
+    {"gpu.conv2d.f32",
+     "fastest passing of MPSGraph (OIHW/HWIO L1/L0/exec) and MPSCNNConvolution",
+     "bm_gpu_conv2d (FP32)", CONV2D_GPU_F32_SIZES, "1x16x32",
+     vs_conv2d_prepare},
+    {"gpu.dwconv2d.f16",
+     "fastest passing of MPSGraph depthwise/grouped (L1/L0/exec) and "
+     "MPSCNNConvolution",
+     "bm_gpu_conv2d (DW 7x7 FP16)", CONV2D_DW_F16_SIZES, "1x16x32",
+     vs_conv2d_prepare},
+    {"cpu.conv2d.f32",
+     "fastest of Accelerate BNNS convolution (pure/e2e NCHW) and "
+     "im2col+cblas_sgemm",
+     "bm_cpu_conv2d (SME2+NEON FP32)", CONV2D_CPU_F32_SIZES, "1x16x32",
+     vs_conv2d_prepare},
+    {"conv2d.hetero.f16",
+     "fastest passing of MPSGraph (OIHW/HWIO L1/L0/exec) and MPSCNNConvolution",
+     "bm_gpu_conv2d (GPU+CPU HETERO FP16)", CONV2D_HETERO_F16_SIZES, "2x16x32",
+     vs_conv2d_prepare},
 };
 
 #define CASE_COUNT (sizeof cases / sizeof cases[0])
