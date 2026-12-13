@@ -385,6 +385,29 @@ static const vs_case cases[] = {
      "fastest of 16-layer MPSGraph BitNet W1.58A4 1B (full/stacked L1/L0/exec)",
      "bm_llm_bitnet (W1.58A4)", LLM_PREFILL_SIZES, "16x16",
      vs_llm_bitnet_prepare},
+    // Complete 16-layer BitNet b1.58 W1.58A4 Llama-3.2 1B with paged
+    // FP16/Int8/Q4 KV cache and heterogeneous continuous-batching decode
+    // against Apple's fastest 16-layer MPSGraph BitNet paged/dequant models.
+    {"llm.bitnet.paged.decode",
+     "fastest of 16-layer MPSGraph BitNet W1.58A4 1B paged FP16 "
+     "(full/stk L1/L0/exec)",
+     "bm_llm_bitnet (paged)", LLM_PAGED_DECODE_SIZES, "1x64",
+     vs_llm_bitnet_prepare},
+    {"llm.bitnet.kv8.decode",
+     "fastest of 16-layer MPSGraph BitNet W1.58A4 1B paged Int8 "
+     "(full/stk L1/L0/exec)",
+     "bm_llm_bitnet (kv8)", LLM_PAGED_DECODE_SIZES, "1x64",
+     vs_llm_bitnet_prepare},
+    {"llm.bitnet.kv4.decode",
+     "fastest of 16-layer MPSGraph BitNet W1.58A4 1B paged Q4 "
+     "(full/stk L1/L0/exec)",
+     "bm_llm_bitnet (kv4)", LLM_PAGED_DECODE_SIZES, "1x64",
+     vs_llm_bitnet_prepare},
+    {"llm.bitnet.batch.decode",
+     "fastest of 16-layer MPSGraph BitNet W1.58A4 1B batched Q4 "
+     "(full/stk L1/L0/exec)",
+     "bm_llm_bitnet (batch)", LLM_BATCH_DECODE_SIZES, "2x64",
+     vs_llm_bitnet_prepare},
     // Exact int16 GEMM on CPU SME2, standalone Metal GPU, and whole-machine
     // (Metal GPU + CPU SME2) against every working exact Apple baseline plus
     // 10-core NEON in trials.
