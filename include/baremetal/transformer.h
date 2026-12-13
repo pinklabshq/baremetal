@@ -134,6 +134,101 @@ bm_status bm_transformer_w4a16_run(bm_transformer_w4a16 *layer,
                                    bm_transformer_mode mode,
                                    double *gpu_ns_out);
 
+// ---------------------------------------------------------------------------
+// Paged & Quantized (Int8 / Q4) KV-Cache & Continuous-Batching Decode Path
+// ---------------------------------------------------------------------------
+
+// Descriptor for single-command-buffer paged and/or quantized KV-cache layer
+// execution across batch independent sequences (total active tokens M =
+// batch * seq_q).
+//
+// Constraints:
+// - batch >= 1; seq_q in [1, 16]; batch * seq_q must not overflow uint32_t.
+// - 1 <= max_seq_kv <= layer_desc.max_seq_len.
+// - block_size must be 16 or 32; num_blocks in [1, INT32_MAX].
+// - max_blocks_per_seq >= ceil(max_seq_kv / block_size) and <= INT32_MAX.
+// - kv_format == BM_SDPA_KV_NATIVE requires kv_group_size == 0 and
+//   kv_has_zeros == 0.
+// - kv_format in {BM_SDPA_KV_I8, BM_SDPA_KV_Q4} requires kv_group_size in
+//   {32, 64, head_dim} dividing head_dim and kv_has_zeros in {0, 1}.
+typedef struct bm_transformer_w4a16_paged_kv_desc {
+    uint32_t batch;
+    uint32_t seq_q;
+    uint32_t max_seq_kv;
+    uint32_t block_size;
+    uint32_t num_blocks;
+    uint32_t max_blocks_per_seq;
+    bm_sdpa_kv_format kv_format;
+    uint32_t kv_group_size;
+    int kv_has_zeros;
+} bm_transformer_w4a16_paged_kv_desc;
+
+// Bridged id<MTLBuffer> handles for one layer's paged KV-cache pool and shared
+// batch metadata.
+// - k_cache, v_cache: paged pools sized per bm_sdpa_paged_plan_make
+//   ([num_blocks, heads_kv, block_size, ...] in BM_SDPA_KV_{NATIVE,I8,Q4}).
+// - k_scales, v_scales: FP16 [num_blocks, heads_kv, block_size, ng] for
+//   BM_SDPA_KV_I8 / BM_SDPA_KV_Q4; must be NULL for BM_SDPA_KV_NATIVE.
+// - k_zeros, v_zeros: uint8 (I8) or linearly packed uint4 (Q4) zero-points
+//   when kv_has_zeros == 1; must be NULL when kv_has_zeros == 0.
+// - block_tables: uint32_t [batch, max_blocks_per_seq] physical block IDs.
+//   Out-of-range block IDs (>= num_blocks) are safely skipped on GPU without
+//   out-of-bounds reads or writes.
+// - seq_lens: uint32_t [batch] post-append sequence length per sequence b
+//   (clamped to [0, max_seq_kv]). For query qi in [0, seq_q), logical KV slot
+//   is kv_pos = (int)sl - (int)seq_q + (int)qi; slots with kv_pos < 0 are
+//   skipped cleanly.
+// - pos_offsets: optional uint32_t [batch] explicit per-sequence RoPE starting
+//   position (token qi uses RoPE position pos_offsets[b] + qi, clamped to
+//   < max_seq_len). When NULL, RoPE uses the derived KV slot position kv_pos
+//   (or 0 when kv_pos < 0).
+typedef struct bm_transformer_w4a16_paged_kv_buffers {
+    void *k_cache;
+    void *v_cache;
+    void *k_scales;
+    void *v_scales;
+    void *k_zeros;
+    void *v_zeros;
+    void *block_tables;
+    void *seq_lens;
+    void *pos_offsets;
+} bm_transformer_w4a16_paged_kv_buffers;
+
+// Validates paged against layer_desc and optionally fills plan_out with the
+// exact minimum per-layer KV pool and metadata byte lengths.
+bm_status bm_transformer_w4a16_paged_kv_desc_check(
+    const bm_transformer_w4a16_desc *layer_desc,
+    const bm_transformer_w4a16_paged_kv_desc *paged,
+    bm_sdpa_paged_plan *plan_out);
+
+// Pre-allocates scratch buffers for M = batch * seq_q tokens, precomputes RoPE
+// cos/sin tables up to max_seq_kv, and pre-compiles all paged KV and W4A16
+// Metal pipelines so subsequent paged_encode/paged_run calls perform neither
+// allocation nor shader compilation. Thread-safe on shared layer handles.
+bm_status bm_transformer_w4a16_paged_prepare(
+    bm_transformer_w4a16 *layer,
+    const bm_transformer_w4a16_paged_kv_desc *paged, char *message,
+    size_t message_size);
+
+// Encodes the full W4A16 Transformer layer with fused RoPE + paged/quantized
+// KV-cache append + PagedAttention into command_buffer without committing or
+// waiting. x_buf and out_buf have shape [batch * seq_q, hidden_dim] FP16
+// (row-major [batch, seq_q, hidden_dim]; out_buf may alias x_buf). Thread-safe.
+bm_status bm_transformer_w4a16_paged_encode(
+    bm_transformer_w4a16 *layer, void *command_buffer,
+    const bm_transformer_w4a16_weights *weights,
+    const bm_transformer_w4a16_paged_kv_buffers *kv, void *x_buf, void *out_buf,
+    const bm_transformer_w4a16_paged_kv_desc *paged);
+
+// Executes the paged/quantized KV-cache Transformer layer on the engine's
+// command queue and waits for completion. When gpu_ns_out is non-NULL, writes
+// measured Metal GPU execution duration in nanoseconds to *gpu_ns_out.
+// Thread-safe across concurrent callers sharing a layer handle.
+bm_status bm_transformer_w4a16_paged_run(
+    bm_transformer_w4a16 *layer, const bm_transformer_w4a16_weights *weights,
+    const bm_transformer_w4a16_paged_kv_buffers *kv, void *x_buf, void *out_buf,
+    const bm_transformer_w4a16_paged_kv_desc *paged, double *gpu_ns_out);
+
 #ifdef __cplusplus
 }
 #endif
