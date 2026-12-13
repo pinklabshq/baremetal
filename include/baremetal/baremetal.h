@@ -21,5 +21,6 @@
 #include <baremetal/llm.h>
 #include <baremetal/transformer_bitnet.h>
 #include <baremetal/llm_bitnet.h>
+#include <baremetal/i16gemm.h>
 
 #endif
