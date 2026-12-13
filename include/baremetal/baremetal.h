@@ -19,5 +19,6 @@
 #include <baremetal/transformer.h>
 #include <baremetal/bitnet.h>
 #include <baremetal/llm.h>
+#include <baremetal/transformer_bitnet.h>
 
 #endif
