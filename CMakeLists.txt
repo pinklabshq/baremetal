@@ -94,6 +94,7 @@ set(BAREMETAL_SOURCES
   src/sme_i16gemm.c
   src/gpu_i16gemm.m
   src/i16gemm_hetero.m
+  src/moe_w4a16.m
 )
 
 # One line per tool source file. Each subcommand adds its own cmd_<name>.c.
