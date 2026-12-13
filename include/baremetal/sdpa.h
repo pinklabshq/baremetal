@@ -130,6 +130,187 @@ bm_status bm_sdpa_run_strided(bm_sdpa_engine *engine, const bm_sdpa_desc *desc,
                               uint32_t kv_stride, void *q_buf, void *k_buf,
                               void *v_buf, void *o_buf, double *gpu_ns_out);
 
+// ---------------------------------------------------------------------------
+// PagedAttention & Quantized (Int8 / Q4) KV-Cache FlashDecoding
+// ---------------------------------------------------------------------------
+
+// Storage format for paged K/V caches ([num_blocks, heads_kv, block_size, ...]).
+// All formats accumulate Q*K^T, online softmax statistics, P*V, and split-KV
+// merges strictly in float32. Quantized formats dequantize on the fly under
+// MTLMathModeSafe with bit-exact parity to Apple MPSGraph dequantizeTensor.
+typedef enum bm_sdpa_kv_format {
+    // Matches desc.dtype (FP32 / FP16 / BF16):
+    //   K_cache, V_cache: [num_blocks, heads_kv, block_size, head_dim]
+    //   group_size must be 0, has_zeros must be 0, scales/zeros NULL.
+    BM_SDPA_KV_NATIVE = 0,
+    // Per-group 8-bit quantized KV cache (group_size in {32, 64, head_dim}):
+    //   has_zeros == 0 (symmetric signed int8_t):
+    //     K_cache, V_cache: int8_t  [num_blocks, heads_kv, block_size, head_dim]
+    //     K_scales, V_scales: fp16  [num_blocks, heads_kv, block_size, ng]
+    //     K_zeros, V_zeros: NULL
+    //     Dequant: (half)(scale * (half)(int8_t)q)
+    //   has_zeros != 0 (affine unsigned uint8_t):
+    //     K_cache, V_cache: uint8_t [num_blocks, heads_kv, block_size, head_dim]
+    //     K_scales, V_scales: fp16  [num_blocks, heads_kv, block_size, ng]
+    //     K_zeros, V_zeros: uint8_t [num_blocks, heads_kv, block_size, ng]
+    //     Dequant: (half)(scale * (half)((int)q - (int)zp))
+    BM_SDPA_KV_I8 = 1,
+    // Per-group packed 4-bit quantized KV cache (group_size in {32, 64, head_dim}):
+    //   K_cache, V_cache: packed uint4 (low nibble=even d, high nibble=odd d)
+    //                     [num_blocks, heads_kv, block_size, head_dim / 2] bytes
+    //   K_scales, V_scales: fp16 [num_blocks, heads_kv, block_size, ng]
+    //   K_zeros, V_zeros: NULL when has_zeros == 0 (zp = 0); when has_zeros != 0,
+    //                     linearly packed uint4 (low nibble=even group, high=odd)
+    //                     (((num_blocks * heads_kv * block_size * ng) + 1) / 2) bytes
+    //   Dequant: (half)(scale * (half)((int)q - (int)zp))
+    BM_SDPA_KV_Q4 = 2,
+} bm_sdpa_kv_format;
+
+// Descriptor for zero-copy split-KV PagedAttention with per-sequence variable
+// context lengths seq_lens[batch] (each clamped to [0, max_seq_kv]) and
+// indirect physical page table block_tables[batch, max_blocks_per_seq].
+//
+// Constraints:
+// - batch, heads_q, heads_kv, max_seq_kv, num_blocks must be non-zero.
+// - seq_q must be in [1, 16] (single-token or speculative/tree decode).
+// - heads_q must be a positive multiple of heads_kv (GQA ratio >= 1).
+// - head_dim must be 64 or 128; block_size must be 16 or 32.
+// - max_blocks_per_seq must be >= ceil(max_seq_kv / block_size).
+// - max_seq_kv, num_blocks, max_blocks_per_seq must be <= INT32_MAX.
+// - scale must be finite and strictly positive.
+// - BM_SDPA_KV_NATIVE supports FP32/FP16/BF16 with group_size == 0 and
+//   has_zeros == 0. BM_SDPA_KV_I8 and BM_SDPA_KV_Q4 support FP16/BF16 Q/O
+//   with group_size in {32, 64, head_dim} (dividing head_dim).
+// - When causal != 0, query qi in [0, seq_q) of sequence b attends to keys
+//   j <= qi + (seq_len - seq_q) (bottom-right alignment; seq_q == 1 attends
+//   to all [0, seq_len)). Unreferenced pages and trailing slots [seq_len,
+//   block_end) are never read; out-of-range block_tables entries (>= num_blocks)
+//   are safely skipped; seq_len == 0 yields clean zero output.
+typedef struct bm_sdpa_paged_desc {
+    uint32_t batch;
+    uint32_t heads_q;
+    uint32_t heads_kv;
+    uint32_t seq_q;
+    uint32_t max_seq_kv;
+    uint32_t head_dim;
+    uint32_t block_size;
+    uint32_t num_blocks;
+    uint32_t max_blocks_per_seq;
+    uint32_t group_size;
+    float scale;
+    int causal;
+    bm_sdpa_dtype dtype;
+    bm_sdpa_kv_format kv_format;
+    int has_zeros;
+} bm_sdpa_paged_desc;
+
+// Execution plan and overflow-checked byte lengths for bm_sdpa_paged_*.
+typedef struct bm_sdpa_paged_plan {
+    uint32_t simdgroups;
+    uint32_t splits;
+    uint32_t gqa_tile;
+    uint32_t q_pack;
+    uint32_t num_groups;
+    size_t q_bytes;
+    size_t o_bytes;
+    size_t k_cache_bytes;
+    size_t v_cache_bytes;
+    size_t k_scale_bytes;
+    size_t v_scale_bytes;
+    size_t k_zero_bytes;
+    size_t v_zero_bytes;
+    size_t block_table_bytes;
+    size_t seq_lens_bytes;
+    size_t scratch_bytes;
+} bm_sdpa_paged_plan;
+
+// Bridged id<MTLBuffer> handles for bm_sdpa_paged_encode and bm_sdpa_paged_run.
+// k_scales/v_scales may be NULL for BM_SDPA_KV_NATIVE; k_zeros/v_zeros may be
+// NULL whenever has_zeros == 0.
+typedef struct bm_sdpa_paged_buffers {
+    void *q;
+    void *k_cache;
+    void *v_cache;
+    void *k_scales;
+    void *v_scales;
+    void *k_zeros;
+    void *v_zeros;
+    void *block_tables;
+    void *seq_lens;
+    void *o;
+} bm_sdpa_paged_buffers;
+
+// Validates desc and computes the paged split-KV execution plan and exact
+// minimum buffer byte lengths. plan_out may be NULL for validation only.
+bm_status bm_sdpa_paged_plan_make(const bm_sdpa_paged_desc *desc,
+                                  bm_sdpa_paged_plan *plan_out);
+
+// Pre-compiles and caches Metal compute pipelines and private scratch storage
+// for paged attention so subsequent encode/run calls perform neither shader
+// compilation nor buffer allocation. Thread-safe on shared engine handles.
+bm_status bm_sdpa_paged_prepare(bm_sdpa_engine *engine,
+                                const bm_sdpa_paged_desc *desc);
+
+// Encodes paged FlashDecoding into command_buffer (bridged id<MTLCommandBuffer>)
+// without committing or waiting. Validates all required buffer handles and
+// lengths against plan_out from bm_sdpa_paged_plan_make. Thread-safe.
+bm_status bm_sdpa_paged_encode(bm_sdpa_engine *engine, void *command_buffer,
+                               const bm_sdpa_paged_desc *desc,
+                               const bm_sdpa_paged_buffers *bufs);
+
+// Encodes, commits, and waits for paged FlashDecoding on engine's command queue.
+// When gpu_ns_out is non-NULL, waits for completion and writes GPU duration in
+// nanoseconds; when NULL, waits via the engine's shared event (60s timeout).
+// Thread-safe across concurrent callers sharing an engine handle.
+bm_status bm_sdpa_paged_run(bm_sdpa_engine *engine,
+                            const bm_sdpa_paged_desc *desc,
+                            const bm_sdpa_paged_buffers *bufs,
+                            double *gpu_ns_out);
+
+// Host helper: quantizes IEEE binary16 paged KV tensor
+// [num_blocks, heads_kv, block_size, head_dim] into BM_SDPA_KV_I8 format.
+// When has_zeros == 0, packs symmetric signed int8_t into dst_q and ignores
+// dst_zeros_u8 (may be NULL). When has_zeros != 0, packs affine uint8_t into
+// dst_q and uint8_t zero-points into dst_zeros_u8.
+bm_status bm_sdpa_quantize_kv_i8(uint32_t num_blocks, uint32_t heads_kv,
+                                 uint32_t block_size, uint32_t head_dim,
+                                 uint32_t group_size, int has_zeros,
+                                 const uint16_t *src_f16, uint8_t *dst_q,
+                                 uint16_t *dst_scales_f16,
+                                 uint8_t *dst_zeros_u8);
+
+// Host helper: dequantizes BM_SDPA_KV_I8 pages back to IEEE binary16, matching
+// Apple MPSGraph dequantizeTensor(Int8/UInt8 -> Float16) bit for bit.
+bm_status bm_sdpa_dequantize_kv_i8(uint32_t num_blocks, uint32_t heads_kv,
+                                   uint32_t block_size, uint32_t head_dim,
+                                   uint32_t group_size, int has_zeros,
+                                   const uint8_t *src_q,
+                                   const uint16_t *src_scales_f16,
+                                   const uint8_t *src_zeros_u8,
+                                   uint16_t *dst_f16);
+
+// Host helper: quantizes IEEE binary16 paged KV tensor
+// [num_blocks, heads_kv, block_size, head_dim] into BM_SDPA_KV_Q4 format
+// (packed uint4 low=even, high=odd). When has_zeros != 0, packs uint4
+// zero-points linearly into dst_zeros_u4; when has_zeros == 0, uses zp = 0
+// (symmetric non-negative) and dst_zeros_u4 may be NULL.
+bm_status bm_sdpa_quantize_kv_q4(uint32_t num_blocks, uint32_t heads_kv,
+                                 uint32_t block_size, uint32_t head_dim,
+                                 uint32_t group_size, int has_zeros,
+                                 const uint16_t *src_f16, uint8_t *dst_q_u4,
+                                 uint16_t *dst_scales_f16,
+                                 uint8_t *dst_zeros_u4);
+
+// Host helper: dequantizes BM_SDPA_KV_Q4 pages back to IEEE binary16, matching
+// Apple MPSGraph dequantizeTensor(UInt4 -> Float16) bit for bit.
+bm_status bm_sdpa_dequantize_kv_q4(uint32_t num_blocks, uint32_t heads_kv,
+                                   uint32_t block_size, uint32_t head_dim,
+                                   uint32_t group_size, int has_zeros,
+                                   const uint8_t *src_q_u4,
+                                   const uint16_t *src_scales_f16,
+                                   const uint8_t *src_zeros_u4,
+                                   uint16_t *dst_f16);
+
 #ifdef __cplusplus
 }
 #endif
