@@ -181,4 +181,11 @@ bm_status vs_sdpa_prepare(const vs_request *request, vs_pair *pair,
 bm_status vs_mlops_prepare(const vs_request *request, vs_pair *pair,
                            char *message, size_t message_size);
 
+// CPU SME2 1-bit binary outer-product GEMM (sme.bgemm: bm_sme_bgemm_f32 vs
+// fastest of Accelerate cblas_sgemm, MPS FP16, and MPS Int8) and binary
+// Hamming distance matrix (sme.hamming: bm_sme_hamming vs 10-core tiled NEON
+// vcnt popcount).
+bm_status vs_bgemm_prepare(const vs_request *request, vs_pair *pair,
+                           char *message, size_t message_size);
+
 #endif

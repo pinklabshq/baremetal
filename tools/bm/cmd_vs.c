@@ -71,6 +71,12 @@ typedef struct vs_case {
     "1x4096 32x4096 512x4096 2048x4096 4096x4096"
 #define MLOPS_SOFTMAX_CPU_SIZES                                                \
     "1x32000 1x128256 32x4096 1024x4096 4096x4096"
+#define BGEMM_SIZES                                                            \
+    "256x256x1024 1024x1024x1024 2048x2048x2048 4096x4096x4096 "               \
+    "4097x4097x4096 4096x4096x16384 16x65536x1024 1024x65536x1024"
+#define HAMMING_SIZES                                                          \
+    "256x256x1024 1024x1024x1024 2048x2048x2048 4096x4096x4096 "               \
+    "4096x4096x16384 16x65536x1024 1024x65536x1024"
 
 // One line per case. A case on another device brings its own prepare.
 static const vs_case cases[] = {
@@ -218,6 +224,16 @@ static const vs_case cases[] = {
     {"cpu.softmax.f32",
      "fastest of BNNS Softmax and vDSP+vvexpf",
      "bm_cpu_softmax", MLOPS_SOFTMAX_CPU_SIZES, "16x256", vs_mlops_prepare},
+    // CPU SME2 1-bit binary GEMM (BMOPA) against Apple's fastest exact bipolar
+    // matrix multiply, and binary Hamming distance (BMOPS) against 10-core
+    // tiled NEON vcnt popcount on the same packed bit-matrices.
+    {"sme.bgemm",
+     "the fastest of Accelerate cblas_sgemm, MPSMatrixMultiplication FP16, "
+     "and MPSMatrixMultiplication Int8",
+     "bm_sme_bgemm_f32", BGEMM_SIZES, "128x128x256", vs_bgemm_prepare},
+    {"sme.hamming",
+     "10-core multi-threaded tiled NEON vcntq_u8 popcount",
+     "bm_sme_hamming", HAMMING_SIZES, "128x128x256", vs_bgemm_prepare},
 };
 
 #define CASE_COUNT (sizeof cases / sizeof cases[0])
