@@ -108,6 +108,47 @@ bm_status bm_cpu_fft_run(bm_cpu_fft *plan, const void *in, void *out);
 bm_status bm_cpu_fft_run_range(bm_cpu_fft *plan, const void *in, void *out,
                                uint32_t batch_start, uint32_t batch_count);
 
+// ---------------------------------------------------------------------------
+// Metal GPU & Whole-Machine (GPU + 10-Core CPU) FFT engine
+// (void * accepts bridged id<MTLDevice>, id<MTLCommandQueue>,
+//  id<MTLCommandBuffer>, and id<MTLBuffer>)
+// ---------------------------------------------------------------------------
+
+typedef struct bm_gpu_fft bm_gpu_fft;
+
+// Creates a Metal GPU and whole-machine FFT plan for desc. Passing NULL for
+// device or queue selects the default Metal device and creates a command queue;
+// passing both requires queue.device == device.
+bm_status bm_gpu_fft_create(void *device, void *queue, const bm_fft_desc *desc,
+                            bm_gpu_fft **out, char *message,
+                            size_t message_size);
+
+// Releases all Metal pipelines, scratch buffers, and CPU plans held by plan.
+// Accepts NULL.
+void bm_gpu_fft_free(bm_gpu_fft *plan);
+
+// Precompiles Metal compute pipelines, uploads twiddle buffers, allocates
+// private GPU scratch, and initializes the CPU plan when mode uses CPU/HETERO.
+bm_status bm_gpu_fft_prepare(bm_gpu_fft *plan, bm_fft_mode mode, char *message,
+                             size_t message_size);
+
+// Appends all Metal FFT passes onto command_buffer without committing or
+// waiting. Accepts MTLStorageModePrivate and MTLStorageModeShared buffers with
+// arbitrary 4-byte-aligned byte offsets. Supports in-place (in_buf == out_buf
+// && in_off == out_off) for BM_FFT_C2C.
+bm_status bm_gpu_fft_encode(bm_gpu_fft *plan, void *command_buffer,
+                            void *in_buf, size_t in_off, void *out_buf,
+                            size_t out_off);
+
+// Executes plan according to mode (BM_FFT_AUTO, BM_FFT_GPU, BM_FFT_CPU, or
+// BM_FFT_HETERO). Strictly rejects MTLStorageModePrivate buffers on BM_FFT_CPU
+// and BM_FFT_HETERO (returning BM_ERR_ARG); BM_FFT_AUTO gracefully falls back
+// to GPU for private buffers. Safe for concurrent calls on a shared handle.
+// When gpu_ns_out is non-NULL and GPU execution occurred, writes pure GPU
+// execution duration in nanoseconds (0.0 on pure CPU runs).
+bm_status bm_gpu_fft_run(bm_gpu_fft *plan, void *in_buf, void *out_buf,
+                         bm_fft_mode mode, double *gpu_ns_out);
+
 #ifdef __cplusplus
 }
 #endif
