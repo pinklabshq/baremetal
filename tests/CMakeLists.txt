@@ -292,7 +292,7 @@ if(NOT CMAKE_C_FLAGS MATCHES "-fsanitize" AND NOT BM_SANITIZE)
             $<TARGET_FILE:test_igemm> $<TARGET_FILE:test_dgemm>
             $<TARGET_FILE:test_qgemm> $<TARGET_FILE:test_mlops>
             $<TARGET_FILE:test_bgemm> $<TARGET_FILE:test_bitnet>
-            $<TARGET_FILE:test_llm>)
+            $<TARGET_FILE:test_llm> $<TARGET_FILE:test_transformer_bitnet>)
   set_tests_properties(sme_streaming_only PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 # The listings under tests/sme say the check itself works: it must reject SVE
@@ -497,3 +497,19 @@ target_link_libraries(test_llm PRIVATE
   "-framework Foundation")
 add_test(NAME llm_hw COMMAND test_llm hw)
 set_tests_properties(llm_hw PROPERTIES LABELS hw TIMEOUT 300)
+
+# End-to-end BitNet b1.58 ternary Transformer layer checks cover descriptor
+# validation and bit-plane weight concatenation (non-hw), plus double-precision
+# reference, tie-free/zero-row quantization, autoregressive KV equivalence, GPU
+# vs whole-machine hetero parity, 2-layer stacked single-CB encode, MPSGraph
+# parity, strict private/undersized buffer rejection, and 6-caller TSan stress.
+bm_add_test(test_transformer_bitnet SOURCES test_transformer_bitnet.m)
+target_compile_options(test_transformer_bitnet PRIVATE
+  $<$<COMPILE_LANGUAGE:OBJC>:-fobjc-arc>)
+target_link_libraries(test_transformer_bitnet PRIVATE
+  "-framework Metal"
+  "-framework MetalPerformanceShaders"
+  "-framework MetalPerformanceShadersGraph"
+  "-framework Foundation")
+add_test(NAME transformer_bitnet_hw COMMAND test_transformer_bitnet hw)
+set_tests_properties(transformer_bitnet_hw PROPERTIES LABELS hw TIMEOUT 300)

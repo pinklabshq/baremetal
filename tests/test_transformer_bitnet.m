@@ -1,0 +1,2504 @@
+// SPDX-License-Identifier: Apache-2.0
+#import <Foundation/Foundation.h>
+#import <Metal/Metal.h>
+#import <MetalPerformanceShaders/MetalPerformanceShaders.h>
+#import <MetalPerformanceShadersGraph/MetalPerformanceShadersGraph.h>
+
+#include <math.h>
+#include <pthread.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include <baremetal/sme.h>
+#include <baremetal/transformer_bitnet.h>
+
+static int failures;
+
+#define CHECK(cond)                                                            \
+    do {                                                                       \
+        if (!(cond)) {                                                         \
+            fprintf(stderr, "%s:%d: check failed: %s\n", __FILE__, __LINE__,   \
+                    #cond);                                                    \
+            failures++;                                                        \
+        }                                                                      \
+    } while (0)
+
+static uint32_t next_u32(uint32_t *s)
+{
+    uint32_t x = *s;
+    x ^= x << 13;
+    x ^= x >> 17;
+    x ^= x << 5;
+    *s = x;
+    return x;
+}
+
+static inline uint16_t f32_to_f16(float v)
+{
+    _Float16 h = (_Float16)v;
+    uint16_t b;
+    memcpy(&b, &h, 2);
+    return b;
+}
+
+static inline float f16_to_f32(uint16_t b)
+{
+    _Float16 h;
+    memcpy(&h, &b, 2);
+    return (float)h;
+}
+
+static void fill_f16_range(uint16_t *p, size_t n, uint32_t seed, float lo,
+                           float hi)
+{
+    uint32_t s = seed | 1u;
+    float span = hi - lo;
+    for (size_t i = 0u; i < n; i++) {
+        float u = (float)(next_u32(&s) >> 16) / 65535.0f;
+        p[i] = f32_to_f16(lo + u * span);
+    }
+}
+
+static void fill_ternary_random(uint32_t *w_pos, uint32_t *w_neg,
+                                int32_t *w_sum, uint32_t n, uint32_t k,
+                                uint32_t seed)
+{
+    const size_t kw = bm_bitnet_k_words(k);
+    int8_t *tmp = malloc((size_t)n * k);
+    uint32_t s = seed | 1u;
+    for (size_t i = 0u; i < (size_t)n * k; i++) {
+        tmp[i] = (int8_t)((int)(next_u32(&s) % 3u) - 1);
+    }
+    CHECK(bm_bitnet_pack_ternary(n, k, tmp, k, w_pos, w_neg, (uint32_t)kw,
+                                 w_sum) == BM_OK);
+    free(tmp);
+}
+
+// ---------------------------------------------------------------------------
+// Non-hardware tests: descriptor validation and ternary weight concatenation
+// ---------------------------------------------------------------------------
+
+static void test_desc_validation(void)
+{
+    bm_transformer_bitnet_desc good = {
+        .hidden_dim = 256u,
+        .intermediate_dim = 512u,
+        .heads_q = 4u,
+        .heads_kv = 2u,
+        .head_dim = 64u,
+        .max_seq_len = 128u,
+        .eps = 1e-5f,
+        .rope_theta = 500000.0f,
+        .rope_layout = BM_ROPE_HALF_SPLIT,
+        .act_mode = BM_BITNET_A8,
+        .has_sub_norm = 0,
+    };
+    CHECK(bm_transformer_bitnet_desc_check(&good) == BM_OK);
+    CHECK(bm_transformer_bitnet_desc_check(NULL) == BM_ERR_ARG);
+
+    bm_transformer_bitnet_desc d = good;
+    d.eps = 0.0f;
+    d.rope_layout = BM_ROPE_INTERLEAVED;
+    d.act_mode = BM_BITNET_A4;
+    d.has_sub_norm = 1;
+    d.intermediate_dim = 513u; // ragged intermediate dim allowed
+    CHECK(bm_transformer_bitnet_desc_check(&d) == BM_OK);
+
+    d = good;
+    d.head_dim = 128u;
+    d.hidden_dim = 512u;
+    CHECK(bm_transformer_bitnet_desc_check(&d) == BM_OK);
+
+    d = good;
+    d.heads_q = 0u;
+    CHECK(bm_transformer_bitnet_desc_check(&d) == BM_ERR_ARG);
+
+    d = good;
+    d.heads_kv = 0u;
+    CHECK(bm_transformer_bitnet_desc_check(&d) == BM_ERR_ARG);
+
+    d = good;
+    d.heads_kv = 3u;
+    CHECK(bm_transformer_bitnet_desc_check(&d) == BM_ERR_ARG);
+
+    d = good;
+    d.head_dim = 96u;
+    d.hidden_dim = 384u;
+    CHECK(bm_transformer_bitnet_desc_check(&d) == BM_ERR_ARG);
+
+    d = good;
+    d.hidden_dim = 192u;
+    CHECK(bm_transformer_bitnet_desc_check(&d) == BM_ERR_ARG);
+
+    d = good;
+    d.intermediate_dim = 0u;
+    CHECK(bm_transformer_bitnet_desc_check(&d) == BM_ERR_ARG);
+
+    d = good;
+    d.max_seq_len = 0u;
+    CHECK(bm_transformer_bitnet_desc_check(&d) == BM_ERR_ARG);
+
+    d = good;
+    d.max_seq_len = (uint32_t)INT32_MAX + 1u;
+    CHECK(bm_transformer_bitnet_desc_check(&d) == BM_ERR_ARG);
+
+    d = good;
+    d.eps = -1e-5f;
+    CHECK(bm_transformer_bitnet_desc_check(&d) == BM_ERR_ARG);
+
+    d = good;
+    d.eps = NAN;
+    CHECK(bm_transformer_bitnet_desc_check(&d) == BM_ERR_ARG);
+
+    d = good;
+    d.eps = INFINITY;
+    CHECK(bm_transformer_bitnet_desc_check(&d) == BM_ERR_ARG);
+
+    d = good;
+    d.rope_theta = 0.0f;
+    CHECK(bm_transformer_bitnet_desc_check(&d) == BM_ERR_ARG);
+
+    d = good;
+    d.rope_theta = -10000.0f;
+    CHECK(bm_transformer_bitnet_desc_check(&d) == BM_ERR_ARG);
+
+    d = good;
+    d.rope_theta = NAN;
+    CHECK(bm_transformer_bitnet_desc_check(&d) == BM_ERR_ARG);
+
+    d = good;
+    d.rope_layout = (bm_rope_layout)7;
+    CHECK(bm_transformer_bitnet_desc_check(&d) == BM_ERR_ARG);
+
+    d = good;
+    d.act_mode = (bm_bitnet_act_mode)5;
+    CHECK(bm_transformer_bitnet_desc_check(&d) == BM_ERR_ARG);
+
+    d = good;
+    d.has_sub_norm = 2;
+    CHECK(bm_transformer_bitnet_desc_check(&d) == BM_ERR_ARG);
+
+    d = good;
+    d.intermediate_dim = 0x80000000u;
+    CHECK(bm_transformer_bitnet_desc_check(&d) == BM_ERR_RANGE);
+}
+
+static void check_concat_case(uint32_t na, uint32_t nb, uint32_t k,
+                              int with_wsum, uint32_t seed)
+{
+    const uint32_t nt = na + nb;
+    const size_t kw = bm_bitnet_k_words(k);
+    uint32_t *pa = malloc((size_t)na * kw * sizeof(uint32_t));
+    uint32_t *na_b = malloc((size_t)na * kw * sizeof(uint32_t));
+    uint32_t *pb = malloc((size_t)nb * kw * sizeof(uint32_t));
+    uint32_t *nb_b = malloc((size_t)nb * kw * sizeof(uint32_t));
+    uint32_t *po = malloc((size_t)nt * kw * sizeof(uint32_t));
+    uint32_t *no = malloc((size_t)nt * kw * sizeof(uint32_t));
+    int32_t *sa = with_wsum ? malloc((size_t)na * sizeof(int32_t)) : NULL;
+    int32_t *sb = with_wsum ? malloc((size_t)nb * sizeof(int32_t)) : NULL;
+    int32_t *so = with_wsum ? malloc((size_t)nt * sizeof(int32_t)) : NULL;
+
+    fill_ternary_random(pa, na_b, sa, na, k, seed);
+    fill_ternary_random(pb, nb_b, sb, nb, k, seed + 17u);
+
+    // Inject dirty high tail bits into inputs when k % 32 != 0 to confirm
+    // concat_weights clears unused high bits cleanly.
+    const uint32_t rem = k & 31u;
+    if (rem != 0u) {
+        const uint32_t dirty = ~((1u << rem) - 1u);
+        for (uint32_t r = 0u; r < na; r++) {
+            pa[(size_t)r * kw + kw - 1u] |= dirty;
+            na_b[(size_t)r * kw + kw - 1u] |= dirty;
+        }
+        for (uint32_t r = 0u; r < nb; r++) {
+            pb[(size_t)r * kw + kw - 1u] |= dirty;
+            nb_b[(size_t)r * kw + kw - 1u] |= dirty;
+        }
+    }
+
+    CHECK(bm_transformer_bitnet_concat_weights(na, nb, k, pa, na_b, sa, pb,
+                                               nb_b, sb, po, no, so) == BM_OK);
+
+    if (rem != 0u) {
+        const uint32_t dirty = ~((1u << rem) - 1u);
+        for (uint32_t r = 0u; r < nt; r++) {
+            CHECK((po[(size_t)r * kw + kw - 1u] & dirty) == 0u);
+            CHECK((no[(size_t)r * kw + kw - 1u] & dirty) == 0u);
+        }
+    }
+
+    int8_t *ua = malloc((size_t)na * k);
+    int8_t *ub = malloc((size_t)nb * k);
+    int8_t *uo = malloc((size_t)nt * k);
+    CHECK(bm_bitnet_unpack_ternary(na, k, pa, na_b, (uint32_t)kw, ua, k) ==
+          BM_OK);
+    CHECK(bm_bitnet_unpack_ternary(nb, k, pb, nb_b, (uint32_t)kw, ub, k) ==
+          BM_OK);
+    CHECK(bm_bitnet_unpack_ternary(nt, k, po, no, (uint32_t)kw, uo, k) ==
+          BM_OK);
+    CHECK(memcmp(uo, ua, (size_t)na * k) == 0);
+    CHECK(memcmp(uo + (size_t)na * k, ub, (size_t)nb * k) == 0);
+    if (with_wsum) {
+        CHECK(memcmp(so, sa, (size_t)na * sizeof(int32_t)) == 0);
+        CHECK(memcmp(so + na, sb, (size_t)nb * sizeof(int32_t)) == 0);
+    }
+
+    free(pa);
+    free(na_b);
+    free(pb);
+    free(nb_b);
+    free(po);
+    free(no);
+    free(sa);
+    free(sb);
+    free(so);
+    free(ua);
+    free(ub);
+    free(uo);
+}
+
+static void test_concat_weights(void)
+{
+    check_concat_case(4u, 4u, 64u, 1, 1u);
+    check_concat_case(3u, 5u, 128u, 1, 2u);
+    check_concat_case(7u, 2u, 33u, 1, 3u);
+    check_concat_case(5u, 6u, 95u, 0, 4u);
+    check_concat_case(1u, 1u, 47u, 1, 5u);
+
+    // 3-way Q+K+V concatenation + validation error cases
+    const uint32_t k = 77u, nq = 5u, nk = 3u, nv = 3u;
+    const size_t kw = bm_bitnet_k_words(k);
+    uint32_t *pq = malloc(nq * kw * 4u), *nqb = malloc(nq * kw * 4u);
+    uint32_t *pk = malloc(nk * kw * 4u), *nkb = malloc(nk * kw * 4u);
+    uint32_t *pv = malloc(nv * kw * 4u), *nvb = malloc(nv * kw * 4u);
+    uint32_t *pqk = malloc((nq + nk) * kw * 4u),
+             *nqkb = malloc((nq + nk) * kw * 4u);
+    uint32_t *pqkv = malloc((nq + nk + nv) * kw * 4u),
+             *nqkvb = malloc((nq + nk + nv) * kw * 4u);
+    int32_t *sq = malloc(nq * 4u), *sk = malloc(nk * 4u), *sv = malloc(nv * 4u);
+    int32_t *sqk = malloc((nq + nk) * 4u), *sqkv = malloc((nq + nk + nv) * 4u);
+
+    fill_ternary_random(pq, nqb, sq, nq, k, 101u);
+    fill_ternary_random(pk, nkb, sk, nk, k, 102u);
+    fill_ternary_random(pv, nvb, sv, nv, k, 103u);
+
+    CHECK(bm_transformer_bitnet_concat_weights(nq, nk, k, pq, nqb, sq, pk, nkb,
+                                               sk, pqk, nqkb, sqk) == BM_OK);
+    CHECK(bm_transformer_bitnet_concat_weights(nq + nk, nv, k, pqk, nqkb, sqk,
+                                               pv, nvb, sv, pqkv, nqkvb,
+                                               sqkv) == BM_OK);
+
+    int8_t *dq = malloc(nq * k), *dk = malloc(nk * k), *dv = malloc(nv * k),
+           *dqkv = malloc((nq + nk + nv) * k);
+    CHECK(bm_bitnet_unpack_ternary(nq, k, pq, nqb, (uint32_t)kw, dq, k) ==
+          BM_OK);
+    CHECK(bm_bitnet_unpack_ternary(nk, k, pk, nkb, (uint32_t)kw, dk, k) ==
+          BM_OK);
+    CHECK(bm_bitnet_unpack_ternary(nv, k, pv, nvb, (uint32_t)kw, dv, k) ==
+          BM_OK);
+    CHECK(bm_bitnet_unpack_ternary(nq + nk + nv, k, pqkv, nqkvb, (uint32_t)kw,
+                                   dqkv, k) == BM_OK);
+    CHECK(memcmp(dqkv, dq, nq * k) == 0);
+    CHECK(memcmp(dqkv + nq * k, dk, nk * k) == 0);
+    CHECK(memcmp(dqkv + (nq + nk) * k, dv, nv * k) == 0);
+
+    // Invalid args / range / overlap checks
+    CHECK(bm_transformer_bitnet_concat_weights(0u, 1u, k, pq, nqb, sq, pk, nkb,
+                                               sk, pqk, nqkb,
+                                               sqk) == BM_ERR_ARG);
+    CHECK(bm_transformer_bitnet_concat_weights(1u, 0u, k, pq, nqb, sq, pk, nkb,
+                                               sk, pqk, nqkb,
+                                               sqk) == BM_ERR_ARG);
+    CHECK(bm_transformer_bitnet_concat_weights(1u, 1u, 0u, pq, nqb, sq, pk, nkb,
+                                               sk, pqk, nqkb,
+                                               sqk) == BM_ERR_ARG);
+    CHECK(bm_transformer_bitnet_concat_weights(1u, 1u, k, NULL, nqb, sq, pk,
+                                               nkb, sk, pqk, nqkb,
+                                               sqk) == BM_ERR_ARG);
+    CHECK(bm_transformer_bitnet_concat_weights(1u, 1u, k, pq, nqb, sq, pk, nkb,
+                                               NULL, pqk, nqkb,
+                                               sqk) == BM_ERR_ARG);
+    CHECK(bm_transformer_bitnet_concat_weights(UINT32_MAX, 1u, k, pq, nqb, sq,
+                                               pk, nkb, sk, pqk, nqkb,
+                                               sqk) == BM_ERR_RANGE);
+    CHECK(bm_transformer_bitnet_concat_weights(1u, 1u, k, pqkv, nqb, sq, pk,
+                                               nkb, sk, pqkv, nqkb,
+                                               sqk) == BM_ERR_ARG);
+    CHECK(bm_transformer_bitnet_concat_weights(1u, 1u, k, pq, nqb, sq, pk, nkb,
+                                               sk, pqk, pqk,
+                                               sqk) == BM_ERR_ARG);
+    CHECK(bm_transformer_bitnet_concat_weights(1u, 1u, k, pq, nqb, sqkv, pk,
+                                               nkb, sk, pqk, nqkb,
+                                               sqkv) == BM_ERR_ARG);
+
+    free(pq);
+    free(nqb);
+    free(pk);
+    free(nkb);
+    free(pv);
+    free(nvb);
+    free(pqk);
+    free(nqkb);
+    free(pqkv);
+    free(nqkvb);
+    free(sq);
+    free(sk);
+    free(sv);
+    free(sqk);
+    free(sqkv);
+    free(dq);
+    free(dk);
+    free(dv);
+    free(dqkv);
+}
+
+// ---------------------------------------------------------------------------
+// Independent double-precision CPU reference for BitNet b1.58 layer
+// ---------------------------------------------------------------------------
+
+static void ref_quant_f64(const double *v, uint32_t rows, uint32_t dim,
+                          bm_bitnet_act_mode mode, int8_t *q_out,
+                          double *scale_out)
+{
+    const double qmax = (mode == BM_BITNET_A4) ? 7.0 : 127.0;
+    for (uint32_t r = 0u; r < rows; r++) {
+        const double *vr = v + (size_t)r * dim;
+        int8_t *qr = q_out + (size_t)r * dim;
+        double amax = 0.0;
+        for (uint32_t c = 0u; c < dim; c++) {
+            double a = fabs(vr[c]);
+            if (a > amax) {
+                amax = a;
+            }
+        }
+        if (!(amax > 0.0)) {
+            scale_out[r] = 0.0;
+            memset(qr, 0, dim);
+            continue;
+        }
+        scale_out[r] = amax / qmax;
+        double inv_s = qmax / amax;
+        for (uint32_t c = 0u; c < dim; c++) {
+            double q = rint(vr[c] * inv_s);
+            if (q > qmax) {
+                q = qmax;
+            } else if (q < -qmax) {
+                q = -qmax;
+            }
+            qr[c] = (int8_t)(int)q;
+        }
+    }
+}
+
+static void ref_bitnet_matmul_f64(const int8_t *a_q, const double *row_scales,
+                                  uint32_t m, uint32_t n, uint32_t k,
+                                  const uint32_t *w_pos, const uint32_t *w_neg,
+                                  float w_scale, double *c_out)
+{
+    const size_t kw = bm_bitnet_k_words(k);
+    const size_t full_w = k / 32u;
+    const uint32_t rem = k & 31u;
+    const uint32_t mask = rem == 0u ? 0xffffffffu : ((1u << rem) - 1u);
+    for (uint32_t r = 0u; r < m; r++) {
+        const int8_t *ar = a_q + (size_t)r * k;
+        double sc = row_scales[r] * (double)w_scale;
+        double *cr = c_out + (size_t)r * n;
+        for (uint32_t col = 0u; col < n; col++) {
+            const uint32_t *wp = w_pos + (size_t)col * kw;
+            const uint32_t *wn = w_neg + (size_t)col * kw;
+            int64_t acc = 0;
+            for (size_t w = 0u; w < full_w; w++) {
+                uint32_t pv = wp[w], nv = wn[w];
+                const int8_t *ab = ar + w * 32u;
+                for (uint32_t b = 0u; b < 32u; b++) {
+                    acc += (int64_t)ab[b] *
+                           ((int64_t)((pv >> b) & 1u) -
+                            (int64_t)((nv >> b) & 1u));
+                }
+            }
+            if (rem != 0u) {
+                uint32_t pv = wp[full_w] & mask;
+                uint32_t nv = wn[full_w] & mask;
+                const int8_t *ab = ar + full_w * 32u;
+                for (uint32_t b = 0u; b < rem; b++) {
+                    acc += (int64_t)ab[b] *
+                           ((int64_t)((pv >> b) & 1u) -
+                            (int64_t)((nv >> b) & 1u));
+                }
+            }
+            cr[col] = (double)(int32_t)acc * sc;
+        }
+    }
+}
+
+static void ref_rmsnorm_f64(const double *in, const uint16_t *w, double *out,
+                            uint32_t rows, uint32_t dim, float eps)
+{
+    for (uint32_t r = 0u; r < rows; r++) {
+        const double *ir = in + (size_t)r * dim;
+        double *orow = out + (size_t)r * dim;
+        double ss = 0.0;
+        for (uint32_t j = 0u; j < dim; j++) {
+            ss += ir[j] * ir[j];
+        }
+        double inv = 1.0 / sqrt(ss / (double)dim + (double)eps);
+        for (uint32_t j = 0u; j < dim; j++) {
+            orow[j] = (ir[j] * inv) * (double)f16_to_f32(w[j]);
+        }
+    }
+}
+
+typedef struct host_bn_weights {
+    const uint16_t *norm_attn_w;
+    const uint16_t *norm_ffn_w;
+    const uint16_t *attn_sub_norm_w;
+    const uint16_t *ffn_sub_norm_w;
+    const uint32_t *qkv_pos;
+    const uint32_t *qkv_neg;
+    float qkv_scale;
+    const uint32_t *o_pos;
+    const uint32_t *o_neg;
+    float o_scale;
+    const uint32_t *gu_pos;
+    const uint32_t *gu_neg;
+    float gu_scale;
+    const uint32_t *dn_pos;
+    const uint32_t *dn_neg;
+    float dn_scale;
+} host_bn_weights;
+
+static void ref_transformer_bitnet_f64(const bm_transformer_bitnet_desc *d,
+                                       const host_bn_weights *w,
+                                       const uint16_t *x_f16,
+                                       double *k_cache_f64, double *v_cache_f64,
+                                       double *out_f64, uint32_t seq_q,
+                                       uint32_t pos_offset)
+{
+    const uint32_t H = d->hidden_dim;
+    const uint32_t inter = d->intermediate_dim;
+    const uint32_t Hq = d->heads_q;
+    const uint32_t Hkv = d->heads_kv;
+    const uint32_t D = d->head_dim;
+    const uint32_t hd = D / 2u;
+    const uint32_t n_qkv = H + 2u * Hkv * D;
+    const uint32_t n_gu = 2u * inter;
+    const uint32_t seq_kv = pos_offset + seq_q;
+    const uint32_t max_q_cols = inter > H ? inter : H;
+
+    double *x = malloc((size_t)seq_q * H * sizeof(double));
+    double *h1 = malloc((size_t)seq_q * H * sizeof(double));
+    int8_t *aq = malloc((size_t)seq_q * max_q_cols);
+    double *sc = malloc((size_t)seq_q * sizeof(double));
+    double *qkv = malloc((size_t)seq_q * n_qkv * sizeof(double));
+    double *q = malloc((size_t)Hq * seq_q * D * sizeof(double));
+    double *attn = calloc((size_t)seq_q * H, sizeof(double));
+    double *attn_n = malloc((size_t)seq_q * H * sizeof(double));
+    double *o_out = malloc((size_t)seq_q * H * sizeof(double));
+    double *res_mid = malloc((size_t)seq_q * H * sizeof(double));
+    double *h2 = malloc((size_t)seq_q * H * sizeof(double));
+    double *gu = malloc((size_t)seq_q * n_gu * sizeof(double));
+    double *ffn = malloc((size_t)seq_q * inter * sizeof(double));
+    double *ffn_n = malloc((size_t)seq_q * inter * sizeof(double));
+    double *dn_out = malloc((size_t)seq_q * H * sizeof(double));
+    double *scores = malloc((size_t)seq_kv * sizeof(double));
+
+    for (size_t i = 0u; i < (size_t)seq_q * H; i++) {
+        x[i] = (double)f16_to_f32(x_f16[i]);
+    }
+
+    // 1. RMSNorm + Quant
+    ref_rmsnorm_f64(x, w->norm_attn_w, h1, seq_q, H, d->eps);
+    ref_quant_f64(h1, seq_q, H, d->act_mode, aq, sc);
+
+    // 2. QKV BitNet
+    ref_bitnet_matmul_f64(aq, sc, seq_q, n_qkv, H, w->qkv_pos, w->qkv_neg,
+                          w->qkv_scale, qkv);
+
+    // 3. RoPE + KV cache update
+    double inv_freq[64];
+    for (uint32_t j = 0u; j < hd; j++) {
+        inv_freq[j] = pow((double)d->rope_theta, -2.0 * (double)j / (double)D);
+    }
+    for (uint32_t s = 0u; s < seq_q; s++) {
+        const uint32_t pos = pos_offset + s;
+        for (uint32_t h = 0u; h < Hq; h++) {
+            const double *src = qkv + (size_t)s * n_qkv + (size_t)h * D;
+            double *dst = q + ((size_t)h * seq_q + s) * D;
+            for (uint32_t j = 0u; j < hd; j++) {
+                double ang = (double)pos * inv_freq[j];
+                double cv = cos(ang), sv = sin(ang);
+                uint32_t i0 = (d->rope_layout == BM_ROPE_INTERLEAVED) ? (2u * j)
+                                                                      : j;
+                uint32_t i1 = (d->rope_layout == BM_ROPE_INTERLEAVED)
+                                  ? (2u * j + 1u)
+                                  : (j + hd);
+                dst[i0] = src[i0] * cv - src[i1] * sv;
+                dst[i1] = src[i1] * cv + src[i0] * sv;
+            }
+        }
+        for (uint32_t h = 0u; h < Hkv; h++) {
+            const double *ksrc =
+                qkv + (size_t)s * n_qkv + (size_t)(Hq + h) * D;
+            const double *vsrc =
+                qkv + (size_t)s * n_qkv + (size_t)(Hq + Hkv + h) * D;
+            double *kdst = k_cache_f64 + ((size_t)h * d->max_seq_len + pos) * D;
+            double *vdst = v_cache_f64 + ((size_t)h * d->max_seq_len + pos) * D;
+            for (uint32_t j = 0u; j < hd; j++) {
+                double ang = (double)pos * inv_freq[j];
+                double cv = cos(ang), sv = sin(ang);
+                uint32_t i0 = (d->rope_layout == BM_ROPE_INTERLEAVED) ? (2u * j)
+                                                                      : j;
+                uint32_t i1 = (d->rope_layout == BM_ROPE_INTERLEAVED)
+                                  ? (2u * j + 1u)
+                                  : (j + hd);
+                kdst[i0] = ksrc[i0] * cv - ksrc[i1] * sv;
+                kdst[i1] = ksrc[i1] * cv + ksrc[i0] * sv;
+            }
+            memcpy(vdst, vsrc, (size_t)D * sizeof(double));
+        }
+    }
+
+    // 4. Causal GQA SDPA
+    const double scale = 1.0 / sqrt((double)D);
+    const uint32_t g_ratio = Hq / Hkv;
+    for (uint32_t h = 0u; h < Hq; h++) {
+        const uint32_t kh = h / g_ratio;
+        for (uint32_t qi = 0u; qi < seq_q; qi++) {
+            const uint32_t lim =
+                (seq_q > 1u) ? (pos_offset + qi + 1u) : seq_kv;
+            const double *qr = q + ((size_t)h * seq_q + qi) * D;
+            double mx = -INFINITY;
+            for (uint32_t j = 0u; j < lim; j++) {
+                const double *kr =
+                    k_cache_f64 + ((size_t)kh * d->max_seq_len + j) * D;
+                double dot = 0.0;
+                for (uint32_t c = 0u; c < D; c++) {
+                    dot += qr[c] * kr[c];
+                }
+                scores[j] = dot * scale;
+                if (scores[j] > mx) {
+                    mx = scores[j];
+                }
+            }
+            double sm = 0.0;
+            for (uint32_t j = 0u; j < lim; j++) {
+                scores[j] = exp(scores[j] - mx);
+                sm += scores[j];
+            }
+            double *ao = attn + (size_t)qi * H + (size_t)h * D;
+            for (uint32_t j = 0u; j < lim; j++) {
+                double wt = scores[j] / sm;
+                const double *vr =
+                    v_cache_f64 + ((size_t)kh * d->max_seq_len + j) * D;
+                for (uint32_t c = 0u; c < D; c++) {
+                    ao[c] += wt * vr[c];
+                }
+            }
+        }
+    }
+
+    // 5. Optional Attn SubLN + Quant + 6. O BitNet
+    if (d->has_sub_norm) {
+        ref_rmsnorm_f64(attn, w->attn_sub_norm_w, attn_n, seq_q, H, d->eps);
+        ref_quant_f64(attn_n, seq_q, H, d->act_mode, aq, sc);
+    } else {
+        ref_quant_f64(attn, seq_q, H, d->act_mode, aq, sc);
+    }
+    ref_bitnet_matmul_f64(aq, sc, seq_q, H, H, w->o_pos, w->o_neg, w->o_scale,
+                          o_out);
+
+    // 7. Residual + RMSNorm + Quant + 8. Gate+Up BitNet
+    for (size_t i = 0u; i < (size_t)seq_q * H; i++) {
+        res_mid[i] = x[i] + o_out[i];
+    }
+    ref_rmsnorm_f64(res_mid, w->norm_ffn_w, h2, seq_q, H, d->eps);
+    ref_quant_f64(h2, seq_q, H, d->act_mode, aq, sc);
+    ref_bitnet_matmul_f64(aq, sc, seq_q, n_gu, H, w->gu_pos, w->gu_neg,
+                          w->gu_scale, gu);
+
+    // 9. SwiGLU + Optional FFN SubLN + Quant + 10. Down BitNet
+    for (uint32_t r = 0u; r < seq_q; r++) {
+        for (uint32_t j = 0u; j < inter; j++) {
+            double gv = gu[(size_t)r * n_gu + j];
+            double uv = gu[(size_t)r * n_gu + inter + j];
+            ffn[(size_t)r * inter + j] = (gv / (1.0 + exp(-gv))) * uv;
+        }
+    }
+    if (d->has_sub_norm) {
+        ref_rmsnorm_f64(ffn, w->ffn_sub_norm_w, ffn_n, seq_q, inter, d->eps);
+        ref_quant_f64(ffn_n, seq_q, inter, d->act_mode, aq, sc);
+    } else {
+        ref_quant_f64(ffn, seq_q, inter, d->act_mode, aq, sc);
+    }
+    ref_bitnet_matmul_f64(aq, sc, seq_q, H, inter, w->dn_pos, w->dn_neg,
+                          w->dn_scale, dn_out);
+
+    // 11. Final Residual Add
+    for (size_t i = 0u; i < (size_t)seq_q * H; i++) {
+        out_f64[i] = res_mid[i] + dn_out[i];
+    }
+
+    free(x);
+    free(h1);
+    free(aq);
+    free(sc);
+    free(qkv);
+    free(q);
+    free(attn);
+    free(attn_n);
+    free(o_out);
+    free(res_mid);
+    free(h2);
+    free(gu);
+    free(ffn);
+    free(ffn_n);
+    free(dn_out);
+    free(scores);
+}
+
+// ---------------------------------------------------------------------------
+// Hardware test fixtures & helpers
+// ---------------------------------------------------------------------------
+
+@interface BMBitNetTestBundle : NSObject
+@property(nonatomic, assign) bm_transformer_bitnet_desc desc;
+@property(nonatomic, strong) id<MTLBuffer> normAttnW;
+@property(nonatomic, strong) id<MTLBuffer> normFfnW;
+@property(nonatomic, strong) id<MTLBuffer> attnSubW;
+@property(nonatomic, strong) id<MTLBuffer> ffnSubW;
+@property(nonatomic, strong) id<MTLBuffer> qkvPos;
+@property(nonatomic, strong) id<MTLBuffer> qkvNeg;
+@property(nonatomic, strong) id<MTLBuffer> oPos;
+@property(nonatomic, strong) id<MTLBuffer> oNeg;
+@property(nonatomic, strong) id<MTLBuffer> guPos;
+@property(nonatomic, strong) id<MTLBuffer> guNeg;
+@property(nonatomic, strong) id<MTLBuffer> dnPos;
+@property(nonatomic, strong) id<MTLBuffer> dnNeg;
+@property(nonatomic, assign) int32_t *qkvWsum;
+@property(nonatomic, assign) int32_t *oWsum;
+@property(nonatomic, assign) int32_t *guWsum;
+@property(nonatomic, assign) int32_t *dnWsum;
+@property(nonatomic, assign) float qkvScale;
+@property(nonatomic, assign) float oScale;
+@property(nonatomic, assign) float guScale;
+@property(nonatomic, assign) float dnScale;
+@end
+
+@implementation BMBitNetTestBundle
+- (void)dealloc
+{
+    free(_qkvWsum);
+    free(_oWsum);
+    free(_guWsum);
+    free(_dnWsum);
+}
+@end
+
+static BMBitNetTestBundle *make_bundle(id<MTLDevice> dev,
+                                       const bm_transformer_bitnet_desc *d,
+                                       uint32_t seed)
+{
+    const uint32_t H = d->hidden_dim;
+    const uint32_t inter = d->intermediate_dim;
+    const uint32_t n_qkv = H + 2u * d->heads_kv * d->head_dim;
+    const uint32_t n_gu = 2u * inter;
+    const size_t kw_h = bm_bitnet_k_words(H);
+    const size_t kw_i = bm_bitnet_k_words(inter);
+
+    BMBitNetTestBundle *b = [BMBitNetTestBundle new];
+    b.desc = *d;
+    b.normAttnW = [dev newBufferWithLength:(size_t)H * 2u
+                                   options:MTLResourceStorageModeShared];
+    b.normFfnW = [dev newBufferWithLength:(size_t)H * 2u
+                                  options:MTLResourceStorageModeShared];
+    fill_f16_range(b.normAttnW.contents, H, seed + 1u, 0.75f, 1.25f);
+    fill_f16_range(b.normFfnW.contents, H, seed + 2u, 0.75f, 1.25f);
+
+    if (d->has_sub_norm) {
+        b.attnSubW = [dev newBufferWithLength:(size_t)H * 2u
+                                      options:MTLResourceStorageModeShared];
+        b.ffnSubW = [dev newBufferWithLength:(size_t)inter * 2u
+                                     options:MTLResourceStorageModeShared];
+        fill_f16_range(b.attnSubW.contents, H, seed + 3u, 0.75f, 1.25f);
+        fill_f16_range(b.ffnSubW.contents, inter, seed + 4u, 0.75f, 1.25f);
+    }
+
+    b.qkvPos = [dev newBufferWithLength:(size_t)n_qkv * kw_h * 4u
+                                options:MTLResourceStorageModeShared];
+    b.qkvNeg = [dev newBufferWithLength:(size_t)n_qkv * kw_h * 4u
+                                options:MTLResourceStorageModeShared];
+    b.oPos = [dev newBufferWithLength:(size_t)H * kw_h * 4u
+                              options:MTLResourceStorageModeShared];
+    b.oNeg = [dev newBufferWithLength:(size_t)H * kw_h * 4u
+                              options:MTLResourceStorageModeShared];
+    b.guPos = [dev newBufferWithLength:(size_t)n_gu * kw_h * 4u
+                               options:MTLResourceStorageModeShared];
+    b.guNeg = [dev newBufferWithLength:(size_t)n_gu * kw_h * 4u
+                               options:MTLResourceStorageModeShared];
+    b.dnPos = [dev newBufferWithLength:(size_t)H * kw_i * 4u
+                               options:MTLResourceStorageModeShared];
+    b.dnNeg = [dev newBufferWithLength:(size_t)H * kw_i * 4u
+                               options:MTLResourceStorageModeShared];
+
+    b.qkvWsum = malloc((size_t)n_qkv * sizeof(int32_t));
+    b.oWsum = malloc((size_t)H * sizeof(int32_t));
+    b.guWsum = malloc((size_t)n_gu * sizeof(int32_t));
+    b.dnWsum = malloc((size_t)H * sizeof(int32_t));
+
+    fill_ternary_random(b.qkvPos.contents, b.qkvNeg.contents, b.qkvWsum, n_qkv,
+                        H, seed + 10u);
+    fill_ternary_random(b.oPos.contents, b.oNeg.contents, b.oWsum, H, H,
+                        seed + 20u);
+    fill_ternary_random(b.guPos.contents, b.guNeg.contents, b.guWsum, n_gu, H,
+                        seed + 30u);
+    fill_ternary_random(b.dnPos.contents, b.dnNeg.contents, b.dnWsum, H, inter,
+                        seed + 40u);
+
+    // Realistic BitNet b1.58 scales keeping activations O(1) across stages.
+    b.qkvScale = 0.35f / sqrtf((float)H);
+    b.oScale = 0.35f / sqrtf((float)H);
+    b.guScale = 0.35f / sqrtf((float)H);
+    b.dnScale = 0.30f / sqrtf((float)inter);
+    return b;
+}
+
+static bm_transformer_bitnet_weights bundle_weights(BMBitNetTestBundle *b,
+                                                    int include_wsum)
+{
+    bm_transformer_bitnet_weights w = {
+        .norm_attn_w = (__bridge void *)b.normAttnW,
+        .norm_ffn_w = (__bridge void *)b.normFfnW,
+        .attn_sub_norm_w = (__bridge void *)b.attnSubW,
+        .ffn_sub_norm_w = (__bridge void *)b.ffnSubW,
+        .qkv_pos = (__bridge void *)b.qkvPos,
+        .qkv_neg = (__bridge void *)b.qkvNeg,
+        .qkv_wsum = include_wsum ? b.qkvWsum : NULL,
+        .qkv_scale = b.qkvScale,
+        .o_pos = (__bridge void *)b.oPos,
+        .o_neg = (__bridge void *)b.oNeg,
+        .o_wsum = include_wsum ? b.oWsum : NULL,
+        .o_scale = b.oScale,
+        .gate_up_pos = (__bridge void *)b.guPos,
+        .gate_up_neg = (__bridge void *)b.guNeg,
+        .gate_up_wsum = include_wsum ? b.guWsum : NULL,
+        .gate_up_scale = b.guScale,
+        .down_pos = (__bridge void *)b.dnPos,
+        .down_neg = (__bridge void *)b.dnNeg,
+        .down_wsum = include_wsum ? b.dnWsum : NULL,
+        .down_scale = b.dnScale,
+    };
+    return w;
+}
+
+static host_bn_weights bundle_host_weights(BMBitNetTestBundle *b)
+{
+    host_bn_weights hw = {
+        .norm_attn_w = (const uint16_t *)b.normAttnW.contents,
+        .norm_ffn_w = (const uint16_t *)b.normFfnW.contents,
+        .attn_sub_norm_w =
+            b.attnSubW ? (const uint16_t *)b.attnSubW.contents : NULL,
+        .ffn_sub_norm_w =
+            b.ffnSubW ? (const uint16_t *)b.ffnSubW.contents : NULL,
+        .qkv_pos = (const uint32_t *)b.qkvPos.contents,
+        .qkv_neg = (const uint32_t *)b.qkvNeg.contents,
+        .qkv_scale = b.qkvScale,
+        .o_pos = (const uint32_t *)b.oPos.contents,
+        .o_neg = (const uint32_t *)b.oNeg.contents,
+        .o_scale = b.oScale,
+        .gu_pos = (const uint32_t *)b.guPos.contents,
+        .gu_neg = (const uint32_t *)b.guNeg.contents,
+        .gu_scale = b.guScale,
+        .dn_pos = (const uint32_t *)b.dnPos.contents,
+        .dn_neg = (const uint32_t *)b.dnNeg.contents,
+        .dn_scale = b.dnScale,
+    };
+    return hw;
+}
+
+static void check_f16_vs_f64_mae(const uint16_t *got, const double *ref,
+                                 size_t n, double atol, double rtol,
+                                 double mae_tol, const char *label)
+{
+    double max_err = 0.0;
+    double sum_err = 0.0;
+    uint64_t bad = 0u;
+    for (size_t i = 0u; i < n; i++) {
+        float gv = f16_to_f32(got[i]);
+        double err = fabs((double)gv - ref[i]);
+        double tol = atol + rtol * fabs(ref[i]);
+        if (!isfinite(gv) || err > tol) {
+            bad++;
+        }
+        if (isfinite(err)) {
+            sum_err += err;
+            if (err > max_err) {
+                max_err = err;
+            }
+        }
+    }
+    double mae = n > 0u ? (sum_err / (double)n) : 0.0;
+    if (bad > 0u || mae > mae_tol) {
+        fprintf(stderr,
+                "MISMATCH %s: bad=%llu/%zu max_err=%.3e mae=%.3e (mae_tol=%.3e)\n",
+                label, (unsigned long long)bad, n, max_err, mae, mae_tol);
+        int shown = 0;
+        for (size_t i = 0u; i < n && shown < 5; i++) {
+            float gv = f16_to_f32(got[i]);
+            double err = fabs((double)gv - ref[i]);
+            double tol = atol + rtol * fabs(ref[i]);
+            if (!isfinite(gv) || err > tol) {
+                fprintf(stderr, "  [%zu] got=%.6g ref=%.6g err=%.3e tol=%.3e\n",
+                        i, (double)gv, ref[i], err, tol);
+                shown++;
+            }
+        }
+    }
+    CHECK(bad == 0u);
+    CHECK(mae <= mae_tol);
+}
+
+static void check_f16_vs_f16_mae(const uint16_t *a, const uint16_t *b, size_t n,
+                                 double atol, double rtol, double mae_tol,
+                                 const char *label)
+{
+    double max_err = 0.0;
+    double sum_err = 0.0;
+    uint64_t bad = 0u;
+    for (size_t i = 0u; i < n; i++) {
+        float av = f16_to_f32(a[i]);
+        float bv = f16_to_f32(b[i]);
+        double err = fabs((double)av - (double)bv);
+        double tol = atol + rtol * fabs((double)bv);
+        if (!isfinite(av) || !isfinite(bv) || err > tol) {
+            bad++;
+        }
+        if (isfinite(err)) {
+            sum_err += err;
+            if (err > max_err) {
+                max_err = err;
+            }
+        }
+    }
+    double mae = n > 0u ? (sum_err / (double)n) : 0.0;
+    if (bad > 0u || mae > mae_tol) {
+        fprintf(stderr,
+                "MISMATCH %s: bad=%llu/%zu max_err=%.3e mae=%.3e (mae_tol=%.3e)\n",
+                label, (unsigned long long)bad, n, max_err, mae, mae_tol);
+        int shown = 0;
+        for (size_t i = 0u; i < n && shown < 5; i++) {
+            float av = f16_to_f32(a[i]);
+            float bv = f16_to_f32(b[i]);
+            double err = fabs((double)av - (double)bv);
+            double tol = atol + rtol * fabs((double)bv);
+            if (!isfinite(av) || !isfinite(bv) || err > tol) {
+                fprintf(stderr, "  [%zu] a=%.6g b=%.6g err=%.3e tol=%.3e\n", i,
+                        (double)av, (double)bv, err, tol);
+                shown++;
+            }
+        }
+    }
+    CHECK(bad == 0u);
+    CHECK(mae <= mae_tol);
+}
+
+static void check_f16_vs_f16(const uint16_t *a, const uint16_t *b, size_t n,
+                             double atol, double rtol, const char *label)
+{
+    check_f16_vs_f16_mae(a, b, n, atol, rtol, atol, label);
+}
+
+// ---------------------------------------------------------------------------
+// Hardware Test 1: Tie-free exact-quantization + all-zero row edge cases
+// ---------------------------------------------------------------------------
+
+static void test_tiefree_and_zero_rows(id<MTLDevice> dev, id<MTLCommandQueue> q)
+{
+    for (int m_idx = 0; m_idx < 2; m_idx++) {
+        bm_bitnet_act_mode am = (m_idx == 0) ? BM_BITNET_A8 : BM_BITNET_A4;
+        for (int sub = 0; sub < 2; sub++) {
+            bm_transformer_bitnet_desc desc = {
+                .hidden_dim = 256u,
+                .intermediate_dim = 512u,
+                .heads_q = 4u,
+                .heads_kv = 2u,
+                .head_dim = 64u,
+                .max_seq_len = 16u,
+                .eps = 1e-5f,
+                .rope_theta = 500000.0f,
+                .rope_layout = BM_ROPE_HALF_SPLIT,
+                .act_mode = am,
+                .has_sub_norm = sub,
+            };
+            BMBitNetTestBundle *b =
+                make_bundle(dev, &desc, 0x0900u + (uint32_t)(m_idx * 4 + sub));
+            // Use exact constant norm weights (1.0) and binary-exact x in
+            // {-1.0, 0.0, +1.0} so stage-1 RMSNorm stays far from .5 ties!
+            for (uint32_t j = 0u; j < desc.hidden_dim; j++) {
+                ((uint16_t *)b.normAttnW.contents)[j] = f32_to_f16(1.0f);
+                ((uint16_t *)b.normFfnW.contents)[j] = f32_to_f16(1.0f);
+                if (sub) {
+                    ((uint16_t *)b.attnSubW.contents)[j] = f32_to_f16(1.0f);
+                }
+            }
+            if (sub) {
+                for (uint32_t j = 0u; j < desc.intermediate_dim; j++) {
+                    ((uint16_t *)b.ffnSubW.contents)[j] = f32_to_f16(1.0f);
+                }
+            }
+
+            bm_transformer_bitnet *layer = NULL;
+            CHECK(bm_transformer_bitnet_create((__bridge void *)dev,
+                                               (__bridge void *)q, &desc,
+                                               &layer, NULL, 0u) == BM_OK);
+            if (layer == NULL) {
+                continue;
+            }
+            bm_transformer_bitnet_weights bw = bundle_weights(b, 1);
+            host_bn_weights hw = bundle_host_weights(b);
+
+            const uint32_t M = 4u, pos = 4u;
+            const size_t x_elems = (size_t)M * desc.hidden_dim;
+            const size_t kv_elems =
+                (size_t)desc.heads_kv * desc.max_seq_len * desc.head_dim;
+            id<MTLBuffer> xb = [dev
+                newBufferWithLength:x_elems * 2u
+                            options:MTLResourceStorageModeShared];
+            id<MTLBuffer> og = [dev
+                newBufferWithLength:x_elems * 2u
+                            options:MTLResourceStorageModeShared];
+            id<MTLBuffer> oh = [dev
+                newBufferWithLength:x_elems * 2u
+                            options:MTLResourceStorageModeShared];
+            id<MTLBuffer> kg = [dev
+                newBufferWithLength:kv_elems * 2u
+                            options:MTLResourceStorageModeShared];
+            id<MTLBuffer> vg = [dev
+                newBufferWithLength:kv_elems * 2u
+                            options:MTLResourceStorageModeShared];
+            id<MTLBuffer> kh = [dev
+                newBufferWithLength:kv_elems * 2u
+                            options:MTLResourceStorageModeShared];
+            id<MTLBuffer> vh = [dev
+                newBufferWithLength:kv_elems * 2u
+                            options:MTLResourceStorageModeShared];
+
+            // Row 0 = all zeros (tests amax == 0 -> scale = 0, no NaNs!);
+            // Rows 1..3 = exact {-1, 0, +1} values well away from .5 ties.
+            memset(xb.contents, 0, x_elems * 2u);
+            uint16_t *xp = xb.contents;
+            uint32_t rng = 0x12345u + (uint32_t)m_idx;
+            for (uint32_t r = 1u; r < M; r++) {
+                for (uint32_t j = 0u; j < desc.hidden_dim; j++) {
+                    int v = (int)(next_u32(&rng) % 3u) - 1;
+                    xp[(size_t)r * desc.hidden_dim + j] = f32_to_f16((float)v);
+                }
+            }
+            memset(kg.contents, 0, kv_elems * 2u);
+            memset(vg.contents, 0, kv_elems * 2u);
+            memcpy(kh.contents, kg.contents, kv_elems * 2u);
+            memcpy(vh.contents, vg.contents, kv_elems * 2u);
+
+            // seq_q == 0 must return BM_OK and set gpu_ns = 0.0 without
+            // mutating cache.
+            double g0 = 123.0;
+            CHECK(bm_transformer_bitnet_run(
+                      layer, &bw, (__bridge void *)xb, (__bridge void *)kg,
+                      (__bridge void *)vg, (__bridge void *)og, 0u, pos,
+                      BM_TRANSFORMER_GPU, &g0) == BM_OK);
+            CHECK(g0 == 0.0);
+            CHECK(bm_transformer_bitnet_run(
+                      layer, &bw, (__bridge void *)xb, (__bridge void *)kh,
+                      (__bridge void *)vh, (__bridge void *)oh, 0u, pos,
+                      BM_TRANSFORMER_HETERO, &g0) == BM_OK);
+            CHECK(g0 == 0.0);
+            // pos_offset + seq_q > max_seq_len must return BM_ERR_RANGE.
+            CHECK(bm_transformer_bitnet_prepare(layer, 10u, 10u,
+                                                BM_TRANSFORMER_GPU, NULL,
+                                                0u) == BM_ERR_RANGE);
+            CHECK(bm_transformer_bitnet_run(
+                      layer, &bw, (__bridge void *)xb, (__bridge void *)kg,
+                      (__bridge void *)vg, (__bridge void *)og, 10u, 10u,
+                      BM_TRANSFORMER_GPU, NULL) == BM_ERR_RANGE);
+
+            double *kr = calloc(kv_elems, sizeof(double));
+            double *vr = calloc(kv_elems, sizeof(double));
+            double *oref = calloc(x_elems, sizeof(double));
+            ref_transformer_bitnet_f64(&desc, &hw, xb.contents, kr, vr, oref, M,
+                                       pos);
+
+            CHECK(bm_transformer_bitnet_run(
+                      layer, &bw, (__bridge void *)xb, (__bridge void *)kg,
+                      (__bridge void *)vg, (__bridge void *)og, M, pos,
+                      BM_TRANSFORMER_GPU, NULL) == BM_OK);
+            CHECK(bm_transformer_bitnet_run(
+                      layer, &bw, (__bridge void *)xb, (__bridge void *)kh,
+                      (__bridge void *)vh, (__bridge void *)oh, M, pos,
+                      BM_TRANSFORMER_HETERO, NULL) == BM_OK);
+
+            // Row 0 must be identically 0.0 (no NaN/Inf from amax == 0)!
+            for (uint32_t j = 0u; j < desc.hidden_dim; j++) {
+                CHECK(f16_to_f32(((const uint16_t *)og.contents)[j]) == 0.0f);
+                CHECK(f16_to_f32(((const uint16_t *)oh.contents)[j]) == 0.0f);
+            }
+            // Stage 1->3 (K, V) is tie-free: enforce ultra-tight parity!
+            check_f16_vs_f64_mae(kg.contents, kr, kv_elems, 1e-3, 1e-3, 2e-4,
+                                 "tiefree k_cache gpu vs ref");
+            check_f16_vs_f64_mae(vg.contents, vr, kv_elems, 1e-3, 1e-3, 2e-4,
+                                 "tiefree v_cache gpu vs ref");
+            check_f16_vs_f16_mae(kh.contents, kg.contents, kv_elems, 5e-4, 5e-4,
+                                 1e-4, "tiefree k_cache hetero vs gpu");
+            check_f16_vs_f16_mae(vh.contents, vg.contents, kv_elems, 5e-4, 5e-4,
+                                 1e-4, "tiefree v_cache hetero vs gpu");
+            // Full 11-stage output crosses 4 cascaded rint() quantizers after
+            // FP16 SDPA: enforce both tight MAE and bounded max_err.
+            const double tol = (am == BM_BITNET_A8) ? 3.0e-2 : 3.0e-1;
+            const double mae_tol = (am == BM_BITNET_A8) ? 3.0e-3 : 3.5e-2;
+            check_f16_vs_f64_mae(og.contents, oref, x_elems, tol, tol, mae_tol,
+                                 "tiefree gpu vs ref");
+            check_f16_vs_f64_mae(oh.contents, oref, x_elems, tol, tol, mae_tol,
+                                 "tiefree hetero vs ref");
+            check_f16_vs_f16_mae(oh.contents, og.contents, x_elems, tol, tol,
+                                 mae_tol, "tiefree hetero vs gpu");
+
+            free(kr);
+            free(vr);
+            free(oref);
+            bm_transformer_bitnet_free(layer);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Hardware Test 2: Full configuration matrix vs double-precision reference
+// ---------------------------------------------------------------------------
+
+static void test_matrix_configs(id<MTLDevice> dev, id<MTLCommandQueue> q)
+{
+    struct {
+        uint32_t hq, hkv, d, inter, max_seq, seq_q, pos;
+        bm_rope_layout layout;
+        bm_bitnet_act_mode act_mode;
+        int has_sub_norm;
+        int inplace;
+    } cases[] = {
+        // 0: A8, no SubLN, D=64, GQA=4, half-split, seq_q=1 active view
+        {4u, 1u, 64u, 256u, 32u, 1u, 15u, BM_ROPE_HALF_SPLIT, BM_BITNET_A8, 0,
+         0},
+        // 1: A8, SubLN, D=64, GQA=2, interleaved, seq_q=3 active view
+        {4u, 2u, 64u, 384u, 32u, 3u, 10u, BM_ROPE_INTERLEAVED, BM_BITNET_A8, 1,
+         0},
+        // 2: A8, no SubLN, D=128, MHA, half-split, seq_q=7 full cache
+        {2u, 2u, 128u, 512u, 16u, 7u, 9u, BM_ROPE_HALF_SPLIT, BM_BITNET_A8, 0,
+         0},
+        // 3: A8, SubLN, D=128, GQA=4, interleaved, seq_q=17, in-place out==x
+        {4u, 1u, 128u, 512u, 64u, 17u, 20u, BM_ROPE_INTERLEAVED, BM_BITNET_A8,
+         1, 1},
+        // 4: A8, ragged inter=513 (tests scalar stream tail), seq_q=13
+        {4u, 2u, 64u, 513u, 32u, 13u, 0u, BM_ROPE_HALF_SPLIT, BM_BITNET_A8, 1,
+         0},
+        // 5: A4, no SubLN, D=64, GQA=4, half-split, seq_q=1 full cache
+        {4u, 1u, 64u, 256u, 32u, 1u, 31u, BM_ROPE_HALF_SPLIT, BM_BITNET_A4, 0,
+         0},
+        // 6: A4, SubLN, D=128, GQA=2, half-split, seq_q=5 active view
+        {4u, 2u, 128u, 512u, 32u, 5u, 12u, BM_ROPE_HALF_SPLIT, BM_BITNET_A4, 1,
+         0},
+        // 7: A4, SubLN, D=128, GQA=4, interleaved, seq_q=17, in-place out==x
+        {4u, 1u, 128u, 512u, 64u, 17u, 10u, BM_ROPE_INTERLEAVED, BM_BITNET_A4,
+         1, 1},
+        // 8: A4, no SubLN, D=64, GQA=2, seq_q=65 full prefill
+        {4u, 2u, 64u, 256u, 65u, 65u, 0u, BM_ROPE_HALF_SPLIT, BM_BITNET_A4, 0,
+         0},
+        // 9: A8, SubLN, large inter=10240 (>8192, exercises 2vec swiglu_quant!)
+        {4u, 2u, 64u, 10240u, 16u, 4u, 4u, BM_ROPE_HALF_SPLIT, BM_BITNET_A8, 1,
+         0},
+    };
+
+    for (size_t ci = 0u; ci < sizeof cases / sizeof cases[0]; ci++) {
+        bm_transformer_bitnet_desc desc = {
+            .hidden_dim = cases[ci].hq * cases[ci].d,
+            .intermediate_dim = cases[ci].inter,
+            .heads_q = cases[ci].hq,
+            .heads_kv = cases[ci].hkv,
+            .head_dim = cases[ci].d,
+            .max_seq_len = cases[ci].max_seq,
+            .eps = 1e-5f,
+            .rope_theta = 500000.0f,
+            .rope_layout = cases[ci].layout,
+            .act_mode = cases[ci].act_mode,
+            .has_sub_norm = cases[ci].has_sub_norm,
+        };
+        BMBitNetTestBundle *b =
+            make_bundle(dev, &desc, 0x1000u + (uint32_t)ci * 97u);
+        bm_transformer_bitnet *layer = NULL;
+        char msg[256] = "";
+        CHECK(bm_transformer_bitnet_create((__bridge void *)dev,
+                                           (__bridge void *)q, &desc, &layer,
+                                           msg, sizeof msg) == BM_OK);
+        if (layer == NULL) {
+            continue;
+        }
+        CHECK(bm_transformer_bitnet_prepare(layer, cases[ci].seq_q,
+                                            cases[ci].pos, BM_TRANSFORMER_GPU,
+                                            msg, sizeof msg) == BM_OK);
+
+        const size_t x_elems = (size_t)cases[ci].seq_q * desc.hidden_dim;
+        const size_t kv_elems =
+            (size_t)desc.heads_kv * desc.max_seq_len * desc.head_dim;
+        id<MTLBuffer> xb = [dev
+            newBufferWithLength:x_elems * 2u
+                        options:MTLResourceStorageModeShared];
+        id<MTLBuffer> ob =
+            cases[ci].inplace
+                ? xb
+                : [dev newBufferWithLength:x_elems * 2u
+                                   options:MTLResourceStorageModeShared];
+        id<MTLBuffer> kc = [dev
+            newBufferWithLength:kv_elems * 2u
+                        options:MTLResourceStorageModeShared];
+        id<MTLBuffer> vc = [dev
+            newBufferWithLength:kv_elems * 2u
+                        options:MTLResourceStorageModeShared];
+        fill_f16_range(xb.contents, x_elems, 0x2000u + (uint32_t)ci, -1.0f,
+                       1.0f);
+        fill_f16_range(kc.contents, kv_elems, 0x3000u + (uint32_t)ci, -0.5f,
+                       0.5f);
+        fill_f16_range(vc.contents, kv_elems, 0x4000u + (uint32_t)ci, -0.5f,
+                       0.5f);
+
+        uint16_t *x_copy = malloc(x_elems * 2u);
+        memcpy(x_copy, xb.contents, x_elems * 2u);
+        double *k_ref = malloc(kv_elems * sizeof(double));
+        double *v_ref = malloc(kv_elems * sizeof(double));
+        double *o_ref = malloc(x_elems * sizeof(double));
+        const uint16_t *kinit = kc.contents, *vinit = vc.contents;
+        for (size_t i = 0u; i < kv_elems; i++) {
+            k_ref[i] = f16_to_f32(kinit[i]);
+            v_ref[i] = f16_to_f32(vinit[i]);
+        }
+
+        host_bn_weights hw = bundle_host_weights(b);
+        ref_transformer_bitnet_f64(&desc, &hw, x_copy, k_ref, v_ref, o_ref,
+                                   cases[ci].seq_q, cases[ci].pos);
+
+        bm_transformer_bitnet_weights bw = bundle_weights(b, 1);
+        double gns = 0.0;
+        CHECK(bm_transformer_bitnet_run(
+                  layer, &bw, (__bridge void *)xb, (__bridge void *)kc,
+                  (__bridge void *)vc, (__bridge void *)ob, cases[ci].seq_q,
+                  cases[ci].pos, BM_TRANSFORMER_GPU, &gns) == BM_OK);
+        CHECK(gns > 0.0);
+
+        // Stage 1->3 has only 1 quantization site (tight KV tol); full layer
+        // passes 4 quantization sites (A4 has 1/7 discontinuous step flips when
+        // FP16 SDPA rounding crosses a half-integer tie). Enforce tight MAE!
+        const double out_tol =
+            (desc.act_mode == BM_BITNET_A8) ? 3.5e-2 : 3.0e-1;
+        const double out_mae =
+            (desc.act_mode == BM_BITNET_A8) ? 4.0e-3 : 3.5e-2;
+        const double kv_tol = (desc.act_mode == BM_BITNET_A8) ? 5e-3 : 4e-2;
+        const double kv_mae = (desc.act_mode == BM_BITNET_A8) ? 1e-3 : 5e-3;
+        char lbl[96];
+        snprintf(lbl, sizeof lbl, "matrix[%zu] out", ci);
+        check_f16_vs_f64_mae(ob.contents, o_ref, x_elems, out_tol, out_tol,
+                             out_mae, lbl);
+        snprintf(lbl, sizeof lbl, "matrix[%zu] k_cache", ci);
+        check_f16_vs_f64_mae(kc.contents, k_ref, kv_elems, kv_tol, kv_tol,
+                             kv_mae, lbl);
+        snprintf(lbl, sizeof lbl, "matrix[%zu] v_cache", ci);
+        check_f16_vs_f64_mae(vc.contents, v_ref, kv_elems, kv_tol, kv_tol,
+                             kv_mae, lbl);
+
+        free(x_copy);
+        free(k_ref);
+        free(v_ref);
+        free(o_ref);
+        bm_transformer_bitnet_free(layer);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Hardware Test 3: Multi-step autoregressive equivalence (A8 & A4)
+// ---------------------------------------------------------------------------
+
+static void test_autoregressive_equivalence(id<MTLDevice> dev,
+                                            id<MTLCommandQueue> q)
+{
+    for (int m_idx = 0; m_idx < 2; m_idx++) {
+        bm_transformer_bitnet_desc desc = {
+            .hidden_dim = 512u,
+            .intermediate_dim = 1024u,
+            .heads_q = 4u,
+            .heads_kv = 2u,
+            .head_dim = 128u,
+            .max_seq_len = 32u,
+            .eps = 1e-5f,
+            .rope_theta = 500000.0f,
+            .rope_layout = BM_ROPE_HALF_SPLIT,
+            .act_mode = (m_idx == 0) ? BM_BITNET_A8 : BM_BITNET_A4,
+            .has_sub_norm = m_idx,
+        };
+        BMBitNetTestBundle *b =
+            make_bundle(dev, &desc, 0x5500u + (uint32_t)m_idx * 37u);
+        bm_transformer_bitnet_weights bw = bundle_weights(b, 1);
+        bm_transformer_bitnet *layer = NULL;
+        CHECK(bm_transformer_bitnet_create((__bridge void *)dev,
+                                           (__bridge void *)q, &desc, &layer,
+                                           NULL, 0u) == BM_OK);
+        if (layer == NULL) {
+            continue;
+        }
+
+        const uint32_t total_toks = 16u;
+        const size_t x_elems = (size_t)total_toks * desc.hidden_dim;
+        const size_t kv_elems =
+            (size_t)desc.heads_kv * desc.max_seq_len * desc.head_dim;
+
+        id<MTLBuffer> x_all = [dev
+            newBufferWithLength:x_elems * 2u
+                        options:MTLResourceStorageModeShared];
+        fill_f16_range(x_all.contents, x_elems, 0x5510u + (uint32_t)m_idx,
+                       -1.0f, 1.0f);
+
+        // 1. Full 16-token causal prefill
+        id<MTLBuffer> out_full = [dev
+            newBufferWithLength:x_elems * 2u
+                        options:MTLResourceStorageModeShared];
+        id<MTLBuffer> k_full = [dev
+            newBufferWithLength:kv_elems * 2u
+                        options:MTLResourceStorageModeShared];
+        id<MTLBuffer> v_full = [dev
+            newBufferWithLength:kv_elems * 2u
+                        options:MTLResourceStorageModeShared];
+        memset(k_full.contents, 0, kv_elems * 2u);
+        memset(v_full.contents, 0, kv_elems * 2u);
+        CHECK(bm_transformer_bitnet_run(
+                  layer, &bw, (__bridge void *)x_all, (__bridge void *)k_full,
+                  (__bridge void *)v_full, (__bridge void *)out_full,
+                  total_toks, 0u, BM_TRANSFORMER_GPU, NULL) == BM_OK);
+
+        // 2. 10-token prefill + 6 single-token decode steps
+        id<MTLBuffer> k_dec = [dev
+            newBufferWithLength:kv_elems * 2u
+                        options:MTLResourceStorageModeShared];
+        id<MTLBuffer> v_dec = [dev
+            newBufferWithLength:kv_elems * 2u
+                        options:MTLResourceStorageModeShared];
+        memset(k_dec.contents, 0, kv_elems * 2u);
+        memset(v_dec.contents, 0, kv_elems * 2u);
+        id<MTLBuffer> x_pre = [dev
+            newBufferWithLength:(size_t)10u * desc.hidden_dim * 2u
+                        options:MTLResourceStorageModeShared];
+        id<MTLBuffer> o_pre = [dev
+            newBufferWithLength:(size_t)10u * desc.hidden_dim * 2u
+                        options:MTLResourceStorageModeShared];
+        memcpy(x_pre.contents, x_all.contents,
+               (size_t)10u * desc.hidden_dim * 2u);
+        CHECK(bm_transformer_bitnet_run(
+                  layer, &bw, (__bridge void *)x_pre, (__bridge void *)k_dec,
+                  (__bridge void *)v_dec, (__bridge void *)o_pre, 10u, 0u,
+                  BM_TRANSFORMER_GPU, NULL) == BM_OK);
+
+        uint16_t *out_step = calloc(x_elems, 2u);
+        memcpy(out_step, o_pre.contents, (size_t)10u * desc.hidden_dim * 2u);
+        id<MTLBuffer> x1 = [dev
+            newBufferWithLength:(size_t)desc.hidden_dim * 2u
+                        options:MTLResourceStorageModeShared];
+        id<MTLBuffer> o1 = [dev
+            newBufferWithLength:(size_t)desc.hidden_dim * 2u
+                        options:MTLResourceStorageModeShared];
+        for (uint32_t pos = 10u; pos < total_toks; pos++) {
+            memcpy(x1.contents,
+                   (const uint16_t *)x_all.contents +
+                       (size_t)pos * desc.hidden_dim,
+                   (size_t)desc.hidden_dim * 2u);
+            CHECK(bm_transformer_bitnet_run(
+                      layer, &bw, (__bridge void *)x1, (__bridge void *)k_dec,
+                      (__bridge void *)v_dec, (__bridge void *)o1, 1u, pos,
+                      BM_TRANSFORMER_GPU, NULL) == BM_OK);
+            memcpy(out_step + (size_t)pos * desc.hidden_dim, o1.contents,
+                   (size_t)desc.hidden_dim * 2u);
+        }
+
+        const double out_tol = (m_idx == 0) ? 1.2e-2 : 8e-2;
+        const double kv_tol = (m_idx == 0) ? 2e-3 : 2e-3;
+        // K and V are exact bit-for-bit identical in int32 dot (same per-token
+        // RMSNorm+Quant!), so KV parity is ultra-tight!
+        check_f16_vs_f16(out_step, out_full.contents, x_elems, out_tol, out_tol,
+                         "autoreg 1-by-1 vs full out");
+        check_f16_vs_f16(k_dec.contents, k_full.contents, kv_elems, kv_tol,
+                         kv_tol, "autoreg 1-by-1 vs full k_cache");
+        check_f16_vs_f16(v_dec.contents, v_full.contents, kv_elems, kv_tol,
+                         kv_tol, "autoreg 1-by-1 vs full v_cache");
+
+        // 3. 10-token prefill + 6-token chunked prefill
+        id<MTLBuffer> k_chk = [dev
+            newBufferWithLength:kv_elems * 2u
+                        options:MTLResourceStorageModeShared];
+        id<MTLBuffer> v_chk = [dev
+            newBufferWithLength:kv_elems * 2u
+                        options:MTLResourceStorageModeShared];
+        memset(k_chk.contents, 0, kv_elems * 2u);
+        memset(v_chk.contents, 0, kv_elems * 2u);
+        CHECK(bm_transformer_bitnet_run(
+                  layer, &bw, (__bridge void *)x_pre, (__bridge void *)k_chk,
+                  (__bridge void *)v_chk, (__bridge void *)o_pre, 10u, 0u,
+                  BM_TRANSFORMER_GPU, NULL) == BM_OK);
+        id<MTLBuffer> x6 = [dev
+            newBufferWithLength:(size_t)6u * desc.hidden_dim * 2u
+                        options:MTLResourceStorageModeShared];
+        id<MTLBuffer> o6 = [dev
+            newBufferWithLength:(size_t)6u * desc.hidden_dim * 2u
+                        options:MTLResourceStorageModeShared];
+        memcpy(x6.contents,
+               (const uint16_t *)x_all.contents + (size_t)10u * desc.hidden_dim,
+               (size_t)6u * desc.hidden_dim * 2u);
+        CHECK(bm_transformer_bitnet_run(
+                  layer, &bw, (__bridge void *)x6, (__bridge void *)k_chk,
+                  (__bridge void *)v_chk, (__bridge void *)o6, 6u, 10u,
+                  BM_TRANSFORMER_GPU, NULL) == BM_OK);
+        memcpy(out_step, o_pre.contents, (size_t)10u * desc.hidden_dim * 2u);
+        memcpy(out_step + (size_t)10u * desc.hidden_dim, o6.contents,
+               (size_t)6u * desc.hidden_dim * 2u);
+        check_f16_vs_f16(out_step, out_full.contents, x_elems, out_tol, out_tol,
+                         "autoreg chunked vs full out");
+        check_f16_vs_f16(k_chk.contents, k_full.contents, kv_elems, kv_tol,
+                         kv_tol, "autoreg chunked vs full k_cache");
+        check_f16_vs_f16(v_chk.contents, v_full.contents, kv_elems, kv_tol,
+                         kv_tol, "autoreg chunked vs full v_cache");
+
+        free(out_step);
+        bm_transformer_bitnet_free(layer);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Hardware Test 4: GPU vs Whole-Machine Hetero parity (A8 & A4, SubLN 0/1)
+// ---------------------------------------------------------------------------
+
+static void test_gpu_vs_hetero_parity(id<MTLDevice> dev, id<MTLCommandQueue> q)
+{
+    const uint32_t ms[] = {1u, 8u, 33u, 128u};
+    for (int am_i = 0; am_i < 2; am_i++) {
+        bm_bitnet_act_mode am = (am_i == 0) ? BM_BITNET_A8 : BM_BITNET_A4;
+        if ((am == BM_BITNET_A4 && !bm_sme_bi32_present()) ||
+            (am == BM_BITNET_A8 && !bm_sme_i8_present())) {
+            continue;
+        }
+        for (int sub = 0; sub < 2; sub++) {
+            // inter=2048 ensures M=128 hits GPU swiglu_quant (128*2048=262144),
+            // while M=1, 8, 33 exercise CPU NEON swiglu_quant & M=1,8 exercise
+            // 10-core CPU NEON GQA decode SDPA!
+            bm_transformer_bitnet_desc desc = {
+                .hidden_dim = 512u,
+                .intermediate_dim = 2048u,
+                .heads_q = 4u,
+                .heads_kv = 2u,
+                .head_dim = 128u,
+                .max_seq_len = 512u,
+                .eps = 1e-5f,
+                .rope_theta = 500000.0f,
+                .rope_layout =
+                    sub ? BM_ROPE_HALF_SPLIT : BM_ROPE_INTERLEAVED,
+                .act_mode = am,
+                .has_sub_norm = sub,
+            };
+            BMBitNetTestBundle *b = make_bundle(
+                dev, &desc, 0x6600u + (uint32_t)(am_i * 100 + sub * 31));
+            // Also test NULL w_sum auto-computation when sub == 0!
+            bm_transformer_bitnet_weights bw = bundle_weights(b, sub);
+            bm_transformer_bitnet *layer = NULL;
+            CHECK(bm_transformer_bitnet_create((__bridge void *)dev,
+                                               (__bridge void *)q, &desc,
+                                               &layer, NULL, 0u) == BM_OK);
+            if (layer == NULL) {
+                continue;
+            }
+            const size_t kv_elems =
+                (size_t)desc.heads_kv * desc.max_seq_len * desc.head_dim;
+
+            for (size_t mi = 0u; mi < sizeof ms / sizeof ms[0]; mi++) {
+                const uint32_t M = ms[mi];
+                // pos = 351 for M=1 tests split-KV CPU NEON SDPA (seq_kv=352>=320)!
+                const uint32_t pos = (M == 1u) ? 351u : 12u;
+                const size_t x_elems = (size_t)M * desc.hidden_dim;
+                id<MTLBuffer> xb = [dev
+                    newBufferWithLength:x_elems * 2u
+                                options:MTLResourceStorageModeShared];
+                id<MTLBuffer> og = [dev
+                    newBufferWithLength:x_elems * 2u
+                                options:MTLResourceStorageModeShared];
+                id<MTLBuffer> oh = [dev
+                    newBufferWithLength:x_elems * 2u
+                                options:MTLResourceStorageModeShared];
+                id<MTLBuffer> kg = [dev
+                    newBufferWithLength:kv_elems * 2u
+                                options:MTLResourceStorageModeShared];
+                id<MTLBuffer> vg = [dev
+                    newBufferWithLength:kv_elems * 2u
+                                options:MTLResourceStorageModeShared];
+                id<MTLBuffer> kh = [dev
+                    newBufferWithLength:kv_elems * 2u
+                                options:MTLResourceStorageModeShared];
+                id<MTLBuffer> vh = [dev
+                    newBufferWithLength:kv_elems * 2u
+                                options:MTLResourceStorageModeShared];
+                fill_f16_range(xb.contents, x_elems,
+                               0x6700u + M + (uint32_t)(am_i * 10 + sub), -1.0f,
+                               1.0f);
+                fill_f16_range(kg.contents, kv_elems, 0x6800u + M, -0.5f, 0.5f);
+                fill_f16_range(vg.contents, kv_elems, 0x6900u + M, -0.5f, 0.5f);
+                memcpy(kh.contents, kg.contents, kv_elems * 2u);
+                memcpy(vh.contents, vg.contents, kv_elems * 2u);
+
+                CHECK(bm_transformer_bitnet_prepare(
+                          layer, M, pos, BM_TRANSFORMER_HETERO, NULL, 0u) ==
+                      BM_OK);
+                double g_ns = 0.0, h_ns = -1.0;
+                CHECK(bm_transformer_bitnet_run(
+                          layer, &bw, (__bridge void *)xb, (__bridge void *)kg,
+                          (__bridge void *)vg, (__bridge void *)og, M, pos,
+                          BM_TRANSFORMER_GPU, &g_ns) == BM_OK);
+                CHECK(bm_transformer_bitnet_run(
+                          layer, &bw, (__bridge void *)xb, (__bridge void *)kh,
+                          (__bridge void *)vh, (__bridge void *)oh, M, pos,
+                          BM_TRANSFORMER_HETERO, &h_ns) == BM_OK);
+                CHECK(g_ns > 0.0);
+                if (M > 8u) {
+                    CHECK(h_ns > 0.0);
+                } else {
+                    CHECK(h_ns >= 0.0);
+                }
+
+                const double out_tol = (am == BM_BITNET_A8) ? 3.5e-2 : 3.2e-1;
+                const double out_mae = (am == BM_BITNET_A8) ? 4.0e-3 : 4.0e-2;
+                const double kv_tol = (am == BM_BITNET_A8) ? 3e-3 : 4e-2;
+                const double kv_mae = (am == BM_BITNET_A8) ? 1e-3 : 5e-3;
+                char lbl[96];
+                snprintf(lbl, sizeof lbl, "gpu_vs_hetero A%d sub=%d M=%u out",
+                         am == BM_BITNET_A4 ? 4 : 8, sub, M);
+                check_f16_vs_f16_mae(oh.contents, og.contents, x_elems, out_tol,
+                                     out_tol, out_mae, lbl);
+                snprintf(lbl, sizeof lbl, "gpu_vs_hetero A%d sub=%d M=%u k",
+                         am == BM_BITNET_A4 ? 4 : 8, sub, M);
+                check_f16_vs_f16_mae(kh.contents, kg.contents, kv_elems, kv_tol,
+                                     kv_tol, kv_mae, lbl);
+                snprintf(lbl, sizeof lbl, "gpu_vs_hetero A%d sub=%d M=%u v",
+                         am == BM_BITNET_A4 ? 4 : 8, sub, M);
+                check_f16_vs_f16_mae(vh.contents, vg.contents, kv_elems, kv_tol,
+                                     kv_tol, kv_mae, lbl);
+            }
+            bm_transformer_bitnet_free(layer);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Hardware Test 5: 2-Layer Stacked Single-CB bm_transformer_bitnet_encode
+// ---------------------------------------------------------------------------
+
+static void test_two_layer_stacked_encode(id<MTLDevice> dev,
+                                          id<MTLCommandQueue> q)
+{
+    bm_transformer_bitnet_desc desc = {
+        .hidden_dim = 256u,
+        .intermediate_dim = 512u,
+        .heads_q = 4u,
+        .heads_kv = 2u,
+        .head_dim = 64u,
+        .max_seq_len = 32u,
+        .eps = 1e-5f,
+        .rope_theta = 500000.0f,
+        .rope_layout = BM_ROPE_HALF_SPLIT,
+        .act_mode = BM_BITNET_A8,
+        .has_sub_norm = 1,
+    };
+    BMBitNetTestBundle *b0 = make_bundle(dev, &desc, 0x7100u);
+    BMBitNetTestBundle *b1 = make_bundle(dev, &desc, 0x7200u);
+    bm_transformer_bitnet_weights w0 = bundle_weights(b0, 1);
+    bm_transformer_bitnet_weights w1 = bundle_weights(b1, 1);
+    host_bn_weights hw0 = bundle_host_weights(b0);
+    host_bn_weights hw1 = bundle_host_weights(b1);
+
+    bm_transformer_bitnet *l0 = NULL, *l1 = NULL;
+    CHECK(bm_transformer_bitnet_create((__bridge void *)dev, (__bridge void *)q,
+                                       &desc, &l0, NULL, 0u) == BM_OK);
+    CHECK(bm_transformer_bitnet_create((__bridge void *)dev, (__bridge void *)q,
+                                       &desc, &l1, NULL, 0u) == BM_OK);
+    if (!l0 || !l1) {
+        bm_transformer_bitnet_free(l0);
+        bm_transformer_bitnet_free(l1);
+        return;
+    }
+
+    const uint32_t seqs[2] = {1u, 16u};
+    const uint32_t poss[2] = {15u, 0u};
+    const size_t kv_elems =
+        (size_t)desc.heads_kv * desc.max_seq_len * desc.head_dim;
+
+    for (int t = 0; t < 2; t++) {
+        const uint32_t M = seqs[t], pos = poss[t];
+        const size_t x_elems = (size_t)M * desc.hidden_dim;
+        CHECK(bm_transformer_bitnet_prepare(l0, M, pos, BM_TRANSFORMER_GPU,
+                                            NULL, 0u) == BM_OK);
+        CHECK(bm_transformer_bitnet_prepare(l1, M, pos, BM_TRANSFORMER_GPU,
+                                            NULL, 0u) == BM_OK);
+
+        id<MTLBuffer> xb = [dev
+            newBufferWithLength:x_elems * 2u
+                        options:MTLResourceStorageModeShared];
+        id<MTLBuffer> mid = [dev
+            newBufferWithLength:x_elems * 2u
+                        options:MTLResourceStorageModeShared];
+        id<MTLBuffer> ob = [dev
+            newBufferWithLength:x_elems * 2u
+                        options:MTLResourceStorageModeShared];
+        id<MTLBuffer> k0 = [dev
+            newBufferWithLength:kv_elems * 2u
+                        options:MTLResourceStorageModeShared];
+        id<MTLBuffer> v0 = [dev
+            newBufferWithLength:kv_elems * 2u
+                        options:MTLResourceStorageModeShared];
+        id<MTLBuffer> k1 = [dev
+            newBufferWithLength:kv_elems * 2u
+                        options:MTLResourceStorageModeShared];
+        id<MTLBuffer> v1 = [dev
+            newBufferWithLength:kv_elems * 2u
+                        options:MTLResourceStorageModeShared];
+        fill_f16_range(xb.contents, x_elems, 0x7300u + (uint32_t)t, -1.0f,
+                       1.0f);
+        fill_f16_range(k0.contents, kv_elems, 0x7400u + (uint32_t)t, -0.5f,
+                       0.5f);
+        fill_f16_range(v0.contents, kv_elems, 0x7500u + (uint32_t)t, -0.5f,
+                       0.5f);
+        fill_f16_range(k1.contents, kv_elems, 0x7600u + (uint32_t)t, -0.5f,
+                       0.5f);
+        fill_f16_range(v1.contents, kv_elems, 0x7700u + (uint32_t)t, -0.5f,
+                       0.5f);
+
+        double *k0r = malloc(kv_elems * sizeof(double));
+        double *v0r = malloc(kv_elems * sizeof(double));
+        double *k1r = malloc(kv_elems * sizeof(double));
+        double *v1r = malloc(kv_elems * sizeof(double));
+        double *m_ref = malloc(x_elems * sizeof(double));
+        double *o_ref = malloc(x_elems * sizeof(double));
+        uint16_t *m_f16 = malloc(x_elems * 2u);
+        for (size_t i = 0u; i < kv_elems; i++) {
+            k0r[i] = f16_to_f32(((const uint16_t *)k0.contents)[i]);
+            v0r[i] = f16_to_f32(((const uint16_t *)v0.contents)[i]);
+            k1r[i] = f16_to_f32(((const uint16_t *)k1.contents)[i]);
+            v1r[i] = f16_to_f32(((const uint16_t *)v1.contents)[i]);
+        }
+        ref_transformer_bitnet_f64(&desc, &hw0, xb.contents, k0r, v0r, m_ref, M,
+                                   pos);
+        for (size_t i = 0u; i < x_elems; i++) {
+            m_f16[i] = f32_to_f16((float)m_ref[i]);
+        }
+        ref_transformer_bitnet_f64(&desc, &hw1, m_f16, k1r, v1r, o_ref, M, pos);
+
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+        CHECK(cb != nil);
+        CHECK(bm_transformer_bitnet_encode(
+                  l0, (__bridge void *)cb, &w0, (__bridge void *)xb,
+                  (__bridge void *)k0, (__bridge void *)v0,
+                  (__bridge void *)mid, M, pos) == BM_OK);
+        CHECK(bm_transformer_bitnet_encode(
+                  l1, (__bridge void *)cb, &w1, (__bridge void *)mid,
+                  (__bridge void *)k1, (__bridge void *)v1, (__bridge void *)ob,
+                  M, pos) == BM_OK);
+        [cb commit];
+        [cb waitUntilCompleted];
+        CHECK(cb.status == MTLCommandBufferStatusCompleted);
+
+        check_f16_vs_f64_mae(ob.contents, o_ref, x_elems, 5e-2, 4e-2, 1.0e-2,
+                             t == 0 ? "2-layer decode out"
+                                    : "2-layer prefill out");
+        check_f16_vs_f64_mae(k1.contents, k1r, kv_elems, 1.5e-2, 1.5e-2, 2e-3,
+                             "2-layer k1_cache");
+        check_f16_vs_f64_mae(v1.contents, v1r, kv_elems, 1.5e-2, 1.5e-2, 2e-3,
+                             "2-layer v1_cache");
+
+        free(k0r);
+        free(v0r);
+        free(k1r);
+        free(v1r);
+        free(m_ref);
+        free(o_ref);
+        free(m_f16);
+    }
+
+    bm_transformer_bitnet_free(l0);
+    bm_transformer_bitnet_free(l1);
+}
+
+// ---------------------------------------------------------------------------
+// Hardware Test 6: Direct Apple MPSGraph BitNet b1.58 end-to-end parity
+// ---------------------------------------------------------------------------
+
+static MPSGraphTensor *mps_rmsnorm(MPSGraph *g, MPSGraphTensor *xf,
+                                   MPSGraphTensor *wf, float eps)
+{
+    MPSGraphTensor *mn = [g meanOfTensor:[g squareWithTensor:xf name:nil]
+                                    axes:@[ @(-1) ]
+                                    name:nil];
+    MPSGraphTensor *ep =
+        [g constantWithScalar:eps dataType:MPSDataTypeFloat32];
+    MPSGraphTensor *rs = [g
+        reciprocalSquareRootWithTensor:[g additionWithPrimaryTensor:mn
+                                                    secondaryTensor:ep
+                                                               name:nil]
+                                  name:nil];
+    return [g multiplicationWithPrimaryTensor:
+                  [g multiplicationWithPrimaryTensor:xf
+                                     secondaryTensor:rs
+                                                name:nil]
+                              secondaryTensor:wf
+                                         name:nil];
+}
+
+static MPSGraphTensor *mps_quant_and_proj(MPSGraph *g, MPSGraphTensor *vf,
+                                          MPSGraphTensor *wt_f16, float qmax,
+                                          float w_scale)
+{
+    MPSGraphTensor *absv = [g absoluteWithTensor:vf name:nil];
+    MPSGraphTensor *amax =
+        [g reductionMaximumWithTensor:absv axis:-1 name:nil];
+    MPSGraphTensor *zero =
+        [g constantWithScalar:0.0 dataType:MPSDataTypeFloat32];
+    MPSGraphTensor *tiny =
+        [g constantWithScalar:1e-30 dataType:MPSDataTypeFloat32];
+    MPSGraphTensor *cq =
+        [g constantWithScalar:qmax dataType:MPSDataTypeFloat32];
+    MPSGraphTensor *cnq =
+        [g constantWithScalar:-qmax dataType:MPSDataTypeFloat32];
+    MPSGraphTensor *safe =
+        [g maximumWithPrimaryTensor:amax secondaryTensor:tiny name:nil];
+    MPSGraphTensor *inv =
+        [g divisionWithPrimaryTensor:cq secondaryTensor:safe name:nil];
+    MPSGraphTensor *nz =
+        [g greaterThanWithPrimaryTensor:amax secondaryTensor:zero name:nil];
+    inv = [g selectWithPredicateTensor:nz
+                   truePredicateTensor:inv
+                  falsePredicateTensor:zero
+                                  name:nil];
+    MPSGraphTensor *scale =
+        [g divisionWithPrimaryTensor:amax secondaryTensor:cq name:nil];
+    MPSGraphTensor *q = [g
+        clampWithTensor:[g roundWithTensor:[g multiplicationWithPrimaryTensor:vf
+                                                              secondaryTensor:inv
+                                                                         name:nil]
+                                      name:nil]
+         minValueTensor:cnq
+         maxValueTensor:cq
+                   name:nil];
+    MPSGraphTensor *q_deq16 = [g
+        castTensor:[g multiplicationWithPrimaryTensor:q
+                                      secondaryTensor:scale
+                                                 name:nil]
+            toType:MPSDataTypeFloat16
+              name:nil];
+    MPSGraphTensor *mm = [g matrixMultiplicationWithPrimaryTensor:q_deq16
+                                                  secondaryTensor:wt_f16
+                                                             name:nil];
+    MPSGraphTensor *ws =
+        [g constantWithScalar:w_scale dataType:MPSDataTypeFloat32];
+    return [g multiplicationWithPrimaryTensor:[g castTensor:mm
+                                                     toType:MPSDataTypeFloat32
+                                                       name:nil]
+                              secondaryTensor:ws
+                                         name:nil];
+}
+
+static MPSGraphTensor *mps_rope_half_f32(MPSGraph *g, MPSGraphTensor *x4,
+                                         MPSGraphTensor *c, MPSGraphTensor *s,
+                                         uint32_t hd)
+{
+    MPSGraphTensor *x1 =
+        [g sliceTensor:x4 dimension:3 start:0 length:hd name:nil];
+    MPSGraphTensor *x2 =
+        [g sliceTensor:x4 dimension:3 start:hd length:hd name:nil];
+    MPSGraphTensor *y1 = [g
+        subtractionWithPrimaryTensor:[g multiplicationWithPrimaryTensor:x1
+                                                        secondaryTensor:c
+                                                                   name:nil]
+                     secondaryTensor:[g multiplicationWithPrimaryTensor:x2
+                                                        secondaryTensor:s
+                                                                   name:nil]
+                                name:nil];
+    MPSGraphTensor *y2 = [g
+        additionWithPrimaryTensor:[g multiplicationWithPrimaryTensor:x2
+                                                     secondaryTensor:c
+                                                                name:nil]
+                  secondaryTensor:[g multiplicationWithPrimaryTensor:x1
+                                                     secondaryTensor:s
+                                                                name:nil]
+                             name:nil];
+    return [g castTensor:[g concatTensors:@[ y1, y2 ] dimension:3 name:nil]
+                  toType:MPSDataTypeFloat16
+                    name:nil];
+}
+
+static id<MTLBuffer> unpack_ternary_to_f16_transposed(id<MTLDevice> dev,
+                                                      uint32_t n, uint32_t k,
+                                                      const uint32_t *wp,
+                                                      const uint32_t *wn)
+{
+    const size_t kw = bm_bitnet_k_words(k);
+    int8_t *wi8 = malloc((size_t)n * k);
+    CHECK(bm_bitnet_unpack_ternary(n, k, wp, wn, (uint32_t)kw, wi8, k) ==
+          BM_OK);
+    id<MTLBuffer> buf = [dev newBufferWithLength:(size_t)k * n * 2u
+                                         options:MTLResourceStorageModeShared];
+    uint16_t *dst = buf.contents;
+    for (uint32_t j = 0u; j < n; j++) {
+        for (uint32_t p = 0u; p < k; p++) {
+            dst[(size_t)p * n + j] = f32_to_f16((float)wi8[(size_t)j * k + p]);
+        }
+    }
+    free(wi8);
+    return buf;
+}
+
+static void test_mpsgraph_parity_case(id<MTLDevice> dev, id<MTLCommandQueue> q,
+                                      bm_bitnet_act_mode am, int sub,
+                                      uint32_t M, uint32_t C, const char *tag)
+{
+    const uint32_t Hq = 4u, Hkv = 2u, D = 128u, H = Hq * D, inter = 1024u;
+    const uint32_t pos = C - M;
+    const uint32_t n_qkv = H + 2u * Hkv * D;
+    const uint32_t n_gu = 2u * inter;
+    const float qmax = (am == BM_BITNET_A4) ? 7.0f : 127.0f;
+
+    bm_transformer_bitnet_desc desc = {
+        .hidden_dim = H,
+        .intermediate_dim = inter,
+        .heads_q = Hq,
+        .heads_kv = Hkv,
+        .head_dim = D,
+        .max_seq_len = C,
+        .eps = 1e-5f,
+        .rope_theta = 500000.0f,
+        .rope_layout = BM_ROPE_HALF_SPLIT,
+        .act_mode = am,
+        .has_sub_norm = sub,
+    };
+    BMBitNetTestBundle *b =
+        make_bundle(dev, &desc, 0x8100u + M * 13u + C + (uint32_t)am * 5u);
+    bm_transformer_bitnet_weights bw = bundle_weights(b, 1);
+    bm_transformer_bitnet *layer = NULL;
+    CHECK(bm_transformer_bitnet_create((__bridge void *)dev, (__bridge void *)q,
+                                       &desc, &layer, NULL, 0u) == BM_OK);
+    if (!layer) {
+        return;
+    }
+
+    const size_t x_elems = (size_t)M * H;
+    const size_t kv_elems = (size_t)Hkv * C * D;
+    id<MTLBuffer> xb = [dev newBufferWithLength:x_elems * 2u
+                                        options:MTLResourceStorageModeShared];
+    id<MTLBuffer> o_ours = [dev
+        newBufferWithLength:x_elems * 2u
+                    options:MTLResourceStorageModeShared];
+    id<MTLBuffer> o_mps = [dev
+        newBufferWithLength:x_elems * 2u
+                    options:MTLResourceStorageModeShared];
+    id<MTLBuffer> k_ours = [dev
+        newBufferWithLength:kv_elems * 2u
+                    options:MTLResourceStorageModeShared];
+    id<MTLBuffer> v_ours = [dev
+        newBufferWithLength:kv_elems * 2u
+                    options:MTLResourceStorageModeShared];
+    id<MTLBuffer> k_new = [dev
+        newBufferWithLength:(size_t)Hkv * M * D * 2u
+                    options:MTLResourceStorageModeShared];
+    id<MTLBuffer> v_new = [dev
+        newBufferWithLength:(size_t)Hkv * M * D * 2u
+                    options:MTLResourceStorageModeShared];
+    id<MTLBuffer> k_hist =
+        pos > 0u ? [dev newBufferWithLength:(size_t)Hkv * pos * D * 2u
+                                    options:MTLResourceStorageModeShared]
+                 : nil;
+    id<MTLBuffer> v_hist =
+        pos > 0u ? [dev newBufferWithLength:(size_t)Hkv * pos * D * 2u
+                                    options:MTLResourceStorageModeShared]
+                 : nil;
+
+    fill_f16_range(xb.contents, x_elems, 0x8200u + M, -1.0f, 1.0f);
+    fill_f16_range(k_ours.contents, kv_elems, 0x8300u + C, -0.5f, 0.5f);
+    fill_f16_range(v_ours.contents, kv_elems, 0x8400u + C, -0.5f, 0.5f);
+    if (pos > 0u) {
+        for (uint32_t h = 0u; h < Hkv; h++) {
+            memcpy((uint16_t *)k_hist.contents + (size_t)h * pos * D,
+                   (const uint16_t *)k_ours.contents + (size_t)h * C * D,
+                   (size_t)pos * D * 2u);
+            memcpy((uint16_t *)v_hist.contents + (size_t)h * pos * D,
+                   (const uint16_t *)v_ours.contents + (size_t)h * C * D,
+                   (size_t)pos * D * 2u);
+        }
+    }
+
+    CHECK(bm_transformer_bitnet_run(
+              layer, &bw, (__bridge void *)xb, (__bridge void *)k_ours,
+              (__bridge void *)v_ours, (__bridge void *)o_ours, M, pos,
+              BM_TRANSFORMER_GPU, NULL) == BM_OK);
+
+    id<MTLBuffer> wqkv16 = unpack_ternary_to_f16_transposed(
+        dev, n_qkv, H, b.qkvPos.contents, b.qkvNeg.contents);
+    id<MTLBuffer> wo16 = unpack_ternary_to_f16_transposed(
+        dev, H, H, b.oPos.contents, b.oNeg.contents);
+    id<MTLBuffer> wgu16 = unpack_ternary_to_f16_transposed(
+        dev, n_gu, H, b.guPos.contents, b.guNeg.contents);
+    id<MTLBuffer> wdn16 = unpack_ternary_to_f16_transposed(
+        dev, H, inter, b.dnPos.contents, b.dnNeg.contents);
+
+    id<MTLBuffer> c32 = [dev
+        newBufferWithLength:(size_t)M * (D / 2u) * 4u
+                    options:MTLResourceStorageModeShared];
+    id<MTLBuffer> s32 = [dev
+        newBufferWithLength:(size_t)M * (D / 2u) * 4u
+                    options:MTLResourceStorageModeShared];
+    float *cp = c32.contents, *sp = s32.contents;
+    for (uint32_t s = 0u; s < M; s++) {
+        for (uint32_t j = 0u; j < D / 2u; j++) {
+            double ang = (double)(pos + s) *
+                         pow((double)desc.rope_theta, -2.0 * (double)j / D);
+            cp[(size_t)s * (D / 2u) + j] = (float)cos(ang);
+            sp[(size_t)s * (D / 2u) + j] = (float)sin(ang);
+        }
+    }
+
+    MPSGraph *g = [MPSGraph new];
+    NSMutableDictionary *feeds = [NSMutableDictionary new];
+    void (^add_f)(MPSGraphTensor *, id<MTLBuffer>, NSArray *, MPSDataType) =
+        ^(MPSGraphTensor *t, id<MTLBuffer> buf, NSArray *sh, MPSDataType dt) {
+          feeds[t] = [[MPSGraphTensorData alloc] initWithMTLBuffer:buf
+                                                             shape:sh
+                                                          dataType:dt];
+        };
+    MPSGraphTensor *tx = [g placeholderWithShape:@[ @(M), @(H) ]
+                                        dataType:MPSDataTypeFloat16
+                                            name:@"x"];
+    MPSGraphTensor *tn1 = [g placeholderWithShape:@[ @1, @(H) ]
+                                         dataType:MPSDataTypeFloat16
+                                             name:@"n1"];
+    MPSGraphTensor *tn2 = [g placeholderWithShape:@[ @1, @(H) ]
+                                         dataType:MPSDataTypeFloat16
+                                             name:@"n2"];
+    MPSGraphTensor *tc = [g placeholderWithShape:@[ @1, @1, @(M), @(D / 2u) ]
+                                        dataType:MPSDataTypeFloat32
+                                            name:@"c"];
+    MPSGraphTensor *ts = [g placeholderWithShape:@[ @1, @1, @(M), @(D / 2u) ]
+                                        dataType:MPSDataTypeFloat32
+                                            name:@"s"];
+    MPSGraphTensor *twqkv = [g placeholderWithShape:@[ @(H), @(n_qkv) ]
+                                           dataType:MPSDataTypeFloat16
+                                               name:@"wqkv"];
+    MPSGraphTensor *two = [g placeholderWithShape:@[ @(H), @(H) ]
+                                         dataType:MPSDataTypeFloat16
+                                             name:@"wo"];
+    MPSGraphTensor *twgu = [g placeholderWithShape:@[ @(H), @(n_gu) ]
+                                          dataType:MPSDataTypeFloat16
+                                              name:@"wgu"];
+    MPSGraphTensor *twdn = [g placeholderWithShape:@[ @(inter), @(H) ]
+                                          dataType:MPSDataTypeFloat16
+                                              name:@"wdn"];
+    add_f(tx, xb, @[ @(M), @(H) ], MPSDataTypeFloat16);
+    add_f(tn1, b.normAttnW, @[ @1, @(H) ], MPSDataTypeFloat16);
+    add_f(tn2, b.normFfnW, @[ @1, @(H) ], MPSDataTypeFloat16);
+    add_f(tc, c32, @[ @1, @1, @(M), @(D / 2u) ], MPSDataTypeFloat32);
+    add_f(ts, s32, @[ @1, @1, @(M), @(D / 2u) ], MPSDataTypeFloat32);
+    add_f(twqkv, wqkv16, @[ @(H), @(n_qkv) ], MPSDataTypeFloat16);
+    add_f(two, wo16, @[ @(H), @(H) ], MPSDataTypeFloat16);
+    add_f(twgu, wgu16, @[ @(H), @(n_gu) ], MPSDataTypeFloat16);
+    add_f(twdn, wdn16, @[ @(inter), @(H) ], MPSDataTypeFloat16);
+
+    MPSGraphTensor *xf = [g castTensor:tx toType:MPSDataTypeFloat32 name:nil];
+    MPSGraphTensor *h1 = mps_rmsnorm(
+        g, xf, [g castTensor:tn1 toType:MPSDataTypeFloat32 name:nil], desc.eps);
+    MPSGraphTensor *qkv =
+        mps_quant_and_proj(g, h1, twqkv, qmax, b.qkvScale);
+
+    MPSGraphTensor *q4 = [g
+        transposeTensor:[g reshapeTensor:[g sliceTensor:qkv
+                                              dimension:1
+                                                  start:0
+                                                 length:H
+                                                   name:nil]
+                               withShape:@[ @1, @(M), @(Hq), @(D) ]
+                                    name:nil]
+              dimension:1
+          withDimension:2
+                   name:nil];
+    MPSGraphTensor *k4 = [g
+        transposeTensor:[g reshapeTensor:[g sliceTensor:qkv
+                                              dimension:1
+                                                  start:H
+                                                 length:Hkv * D
+                                                   name:nil]
+                               withShape:@[ @1, @(M), @(Hkv), @(D) ]
+                                    name:nil]
+              dimension:1
+          withDimension:2
+                   name:nil];
+    MPSGraphTensor *v4 = [g
+        castTensor:[g transposeTensor:[g reshapeTensor:
+                                             [g sliceTensor:qkv
+                                                  dimension:1
+                                                      start:H + Hkv * D
+                                                     length:Hkv * D
+                                                       name:nil]
+                                             withShape:@[ @1, @(M), @(Hkv),
+                                                          @(D) ]
+                                                  name:nil]
+                            dimension:1
+                        withDimension:2
+                                 name:nil]
+            toType:MPSDataTypeFloat16
+              name:nil];
+    MPSGraphTensor *qr = mps_rope_half_f32(g, q4, tc, ts, D / 2u);
+    MPSGraphTensor *kr = mps_rope_half_f32(g, k4, tc, ts, D / 2u);
+
+    MPSGraphTensor *k_all = kr, *v_all = v4;
+    if (pos > 0u) {
+        MPSGraphTensor *tkh =
+            [g placeholderWithShape:@[ @1, @(Hkv), @(pos), @(D) ]
+                           dataType:MPSDataTypeFloat16
+                               name:@"kh"];
+        MPSGraphTensor *tvh =
+            [g placeholderWithShape:@[ @1, @(Hkv), @(pos), @(D) ]
+                           dataType:MPSDataTypeFloat16
+                               name:@"vh"];
+        add_f(tkh, k_hist, @[ @1, @(Hkv), @(pos), @(D) ], MPSDataTypeFloat16);
+        add_f(tvh, v_hist, @[ @1, @(Hkv), @(pos), @(D) ], MPSDataTypeFloat16);
+        k_all = [g concatTensors:@[ tkh, kr ] dimension:2 name:nil];
+        v_all = [g concatTensors:@[ tvh, v4 ] dimension:2 name:nil];
+    }
+
+    MPSGraphTensor *att4 = nil;
+    if (M > 1u) {
+        if (@available(macOS 27.0, *)) {
+            MPSGraphSDPADescriptor *sdesc = [MPSGraphSDPADescriptor new];
+            sdesc.scale = 1.0f / sqrtf((float)D);
+            sdesc.isCausal = YES;
+            att4 = [g scaledDotProductAttentionWithQueryTensor:qr
+                                                     keyTensor:k_all
+                                                   valueTensor:v_all
+                                                    descriptor:sdesc
+                                                          name:nil];
+        } else {
+            att4 = [g scaledDotProductAttentionWithQueryTensor:qr
+                                                     keyTensor:k_all
+                                                   valueTensor:v_all
+                                                    maskTensor:nil
+                                                         scale:1.0f /
+                                                               sqrtf((float)D)
+                                                          name:nil];
+        }
+    } else {
+        att4 = [g scaledDotProductAttentionWithQueryTensor:qr
+                                                 keyTensor:k_all
+                                               valueTensor:v_all
+                                                maskTensor:nil
+                                                     scale:1.0f / sqrtf((float)D)
+                                                      name:nil];
+    }
+    MPSGraphTensor *att_f = [g
+        castTensor:[g reshapeTensor:[g transposeTensor:att4
+                                             dimension:1
+                                         withDimension:2
+                                                  name:nil]
+                          withShape:@[ @(M), @(H) ]
+                               name:nil]
+            toType:MPSDataTypeFloat32
+              name:nil];
+    if (sub) {
+        MPSGraphTensor *tas = [g placeholderWithShape:@[ @1, @(H) ]
+                                             dataType:MPSDataTypeFloat16
+                                                 name:@"as"];
+        add_f(tas, b.attnSubW, @[ @1, @(H) ], MPSDataTypeFloat16);
+        att_f = mps_rmsnorm(
+            g, att_f, [g castTensor:tas toType:MPSDataTypeFloat32 name:nil],
+            desc.eps);
+    }
+    MPSGraphTensor *o_f = mps_quant_and_proj(g, att_f, two, qmax, b.oScale);
+    MPSGraphTensor *res_f =
+        [g additionWithPrimaryTensor:xf secondaryTensor:o_f name:nil];
+    MPSGraphTensor *h2 = mps_rmsnorm(
+        g, res_f, [g castTensor:tn2 toType:MPSDataTypeFloat32 name:nil],
+        desc.eps);
+    MPSGraphTensor *gu_f = mps_quant_and_proj(g, h2, twgu, qmax, b.guScale);
+    MPSGraphTensor *gt =
+        [g sliceTensor:gu_f dimension:1 start:0 length:inter name:nil];
+    MPSGraphTensor *ut =
+        [g sliceTensor:gu_f dimension:1 start:inter length:inter name:nil];
+    MPSGraphTensor *ffn_f = [g
+        multiplicationWithPrimaryTensor:
+            [g multiplicationWithPrimaryTensor:gt
+                               secondaryTensor:[g sigmoidWithTensor:gt name:nil]
+                                          name:nil]
+                        secondaryTensor:ut
+                                   name:nil];
+    if (sub) {
+        MPSGraphTensor *tfs = [g placeholderWithShape:@[ @1, @(inter) ]
+                                             dataType:MPSDataTypeFloat16
+                                                 name:@"fs"];
+        add_f(tfs, b.ffnSubW, @[ @1, @(inter) ], MPSDataTypeFloat16);
+        ffn_f = mps_rmsnorm(
+            g, ffn_f, [g castTensor:tfs toType:MPSDataTypeFloat32 name:nil],
+            desc.eps);
+    }
+    MPSGraphTensor *dn_f = mps_quant_and_proj(g, ffn_f, twdn, qmax, b.dnScale);
+    MPSGraphTensor *yout = [g
+        castTensor:[g additionWithPrimaryTensor:res_f
+                                secondaryTensor:dn_f
+                                           name:nil]
+            toType:MPSDataTypeFloat16
+              name:nil];
+
+    NSDictionary *res = @{
+        yout : [[MPSGraphTensorData alloc] initWithMTLBuffer:o_mps
+                                                       shape:@[ @(M), @(H) ]
+                                                    dataType:MPSDataTypeFloat16],
+        kr : [[MPSGraphTensorData alloc]
+            initWithMTLBuffer:k_new
+                        shape:@[ @1, @(Hkv), @(M), @(D) ]
+                     dataType:MPSDataTypeFloat16],
+        v4 : [[MPSGraphTensorData alloc]
+            initWithMTLBuffer:v_new
+                        shape:@[ @1, @(Hkv), @(M), @(D) ]
+                     dataType:MPSDataTypeFloat16],
+    };
+    id<MTLCommandBuffer> raw = [q commandBuffer];
+    MPSCommandBuffer *mcb =
+        [MPSCommandBuffer commandBufferWithCommandBuffer:raw];
+    [g encodeToCommandBuffer:mcb
+                       feeds:feeds
+            targetOperations:nil
+           resultsDictionary:res
+         executionDescriptor:nil];
+    [mcb commit];
+    [mcb waitUntilCompleted];
+    CHECK(mcb.status == MTLCommandBufferStatusCompleted);
+
+    const double out_tol = (am == BM_BITNET_A8) ? 3.5e-2 : 3.5e-1;
+    const double out_mae = (am == BM_BITNET_A8) ? 4.0e-3 : 4.5e-2;
+    const double kv_tol = (am == BM_BITNET_A8) ? 5e-3 : 4e-2;
+    const double kv_mae = (am == BM_BITNET_A8) ? 1e-3 : 5e-3;
+    check_f16_vs_f16_mae(o_ours.contents, o_mps.contents, x_elems, out_tol,
+                         out_tol, out_mae, tag);
+    for (uint32_t h = 0u; h < Hkv; h++) {
+        const uint16_t *ko =
+            (const uint16_t *)k_ours.contents + ((size_t)h * C + pos) * D;
+        const uint16_t *km =
+            (const uint16_t *)k_new.contents + (size_t)h * M * D;
+        const uint16_t *vo =
+            (const uint16_t *)v_ours.contents + ((size_t)h * C + pos) * D;
+        const uint16_t *vm =
+            (const uint16_t *)v_new.contents + (size_t)h * M * D;
+        check_f16_vs_f16_mae(ko, km, (size_t)M * D, kv_tol, kv_tol, kv_mae,
+                             tag);
+        check_f16_vs_f16_mae(vo, vm, (size_t)M * D, kv_tol, kv_tol, kv_mae,
+                             tag);
+    }
+
+    bm_transformer_bitnet_free(layer);
+}
+
+// ---------------------------------------------------------------------------
+// Hardware Test 7: Strict Private, Undersized, NULL & Misc Buffer Rejection
+// ---------------------------------------------------------------------------
+
+static void test_buffer_validation_strict(id<MTLDevice> dev,
+                                          id<MTLCommandQueue> q)
+{
+    for (int sub = 0; sub < 2; sub++) {
+        // Small dims so norm_attn_w, attn_sub_norm_w, x, out are < 16 KiB!
+        bm_transformer_bitnet_desc desc = {
+            .hidden_dim = 256u,
+            .intermediate_dim = 512u,
+            .heads_q = 4u,
+            .heads_kv = 2u,
+            .head_dim = 64u,
+            .max_seq_len = 16u,
+            .eps = 1e-5f,
+            .rope_theta = 500000.0f,
+            .rope_layout = BM_ROPE_HALF_SPLIT,
+            .act_mode = sub ? BM_BITNET_A4 : BM_BITNET_A8,
+            .has_sub_norm = sub,
+        };
+        BMBitNetTestBundle *b = make_bundle(dev, &desc, 0x9100u + (uint32_t)sub);
+        bm_transformer_bitnet *layer = NULL;
+        CHECK(bm_transformer_bitnet_create((__bridge void *)dev,
+                                           (__bridge void *)q, &desc, &layer,
+                                           NULL, 0u) == BM_OK);
+        if (!layer) {
+            continue;
+        }
+        const uint32_t M = 2u, pos = 2u;
+        const size_t x_b = (size_t)M * desc.hidden_dim * 2u; // 1024 B (< 16 KiB)
+        const size_t kv_b = (size_t)desc.heads_kv * desc.max_seq_len *
+                            desc.head_dim * 2u; // 4096 B (< 16 KiB)
+        id<MTLBuffer> xb = [dev newBufferWithLength:x_b
+                                            options:MTLResourceStorageModeShared];
+        id<MTLBuffer> ob = [dev newBufferWithLength:x_b
+                                            options:MTLResourceStorageModeShared];
+        id<MTLBuffer> kc = [dev newBufferWithLength:kv_b
+                                            options:MTLResourceStorageModeShared];
+        id<MTLBuffer> vc = [dev newBufferWithLength:kv_b
+                                            options:MTLResourceStorageModeShared];
+        memset(xb.contents, 0, x_b);
+        memset(kc.contents, 0, kv_b);
+        memset(vc.contents, 0, kv_b);
+
+        bm_transformer_bitnet_weights base_w = bundle_weights(b, 1);
+
+        // Non-finite scale, invalid mode, misaligned wsum, sub_norm mismatch
+        bm_transformer_bitnet_weights bad_w = base_w;
+        bad_w.qkv_scale = NAN;
+        CHECK(bm_transformer_bitnet_run(
+                  layer, &bad_w, (__bridge void *)xb, (__bridge void *)kc,
+                  (__bridge void *)vc, (__bridge void *)ob, M, pos,
+                  BM_TRANSFORMER_GPU, NULL) == BM_ERR_ARG);
+        bad_w = base_w;
+        bad_w.down_scale = INFINITY;
+        CHECK(bm_transformer_bitnet_run(
+                  layer, &bad_w, (__bridge void *)xb, (__bridge void *)kc,
+                  (__bridge void *)vc, (__bridge void *)ob, M, pos,
+                  BM_TRANSFORMER_HETERO, NULL) == BM_ERR_ARG);
+        CHECK(bm_transformer_bitnet_run(
+                  layer, &base_w, (__bridge void *)xb, (__bridge void *)kc,
+                  (__bridge void *)vc, (__bridge void *)ob, M, pos,
+                  (bm_transformer_mode)99, NULL) == BM_ERR_ARG);
+        bad_w = base_w;
+        bad_w.o_wsum = (const int32_t *)((const uint8_t *)b.oWsum + 1);
+        CHECK(bm_transformer_bitnet_run(
+                  layer, &bad_w, (__bridge void *)xb, (__bridge void *)kc,
+                  (__bridge void *)vc, (__bridge void *)ob, M, pos,
+                  BM_TRANSFORMER_HETERO, NULL) == BM_ERR_ARG);
+        if (!sub) {
+            bad_w = base_w;
+            bad_w.attn_sub_norm_w = (__bridge void *)b.normAttnW;
+            CHECK(bm_transformer_bitnet_run(
+                      layer, &bad_w, (__bridge void *)xb, (__bridge void *)kc,
+                      (__bridge void *)vc, (__bridge void *)ob, M, pos,
+                      BM_TRANSFORMER_GPU, NULL) == BM_ERR_ARG);
+            bad_w = base_w;
+            bad_w.ffn_sub_norm_w = (__bridge void *)b.normAttnW;
+            CHECK(bm_transformer_bitnet_run(
+                      layer, &bad_w, (__bridge void *)xb, (__bridge void *)kc,
+                      (__bridge void *)vc, (__bridge void *)ob, M, pos,
+                      BM_TRANSFORMER_HETERO, NULL) == BM_ERR_ARG);
+        }
+
+        // Sweep every single MTLBuffer slot (14 without SubLN, 16 with SubLN):
+        // NULL, undersized, and MTLStorageModePrivate (including < 16 KiB!).
+        const int nslots = sub ? 16 : 14;
+        for (int slot = 0; slot < nslots; slot++) {
+            bm_transformer_bitnet_weights w = base_w;
+            void *x_p = (__bridge void *)xb;
+            void *k_p = (__bridge void *)kc;
+            void *v_p = (__bridge void *)vc;
+            void *o_p = (__bridge void *)ob;
+            void **target = NULL;
+            switch (slot) {
+            case 0: target = &x_p; break;
+            case 1: target = &k_p; break;
+            case 2: target = &v_p; break;
+            case 3: target = &o_p; break;
+            case 4: target = &w.norm_attn_w; break;
+            case 5: target = &w.norm_ffn_w; break;
+            case 6: target = &w.qkv_pos; break;
+            case 7: target = &w.qkv_neg; break;
+            case 8: target = &w.o_pos; break;
+            case 9: target = &w.o_neg; break;
+            case 10: target = &w.gate_up_pos; break;
+            case 11: target = &w.gate_up_neg; break;
+            case 12: target = &w.down_pos; break;
+            case 13: target = &w.down_neg; break;
+            case 14: target = &w.attn_sub_norm_w; break;
+            case 15: target = &w.ffn_sub_norm_w; break;
+            }
+            id<MTLBuffer> orig = (__bridge id<MTLBuffer>)(*target);
+            const size_t need = orig.length;
+
+            // 1. NULL -> BM_ERR_ARG in both GPU and HETERO
+            *target = NULL;
+            CHECK(bm_transformer_bitnet_run(layer, &w, x_p, k_p, v_p, o_p, M,
+                                            pos, BM_TRANSFORMER_GPU,
+                                            NULL) == BM_ERR_ARG);
+            CHECK(bm_transformer_bitnet_run(layer, &w, x_p, k_p, v_p, o_p, M,
+                                            pos, BM_TRANSFORMER_HETERO,
+                                            NULL) == BM_ERR_ARG);
+
+            // 2. Undersized -> BM_ERR_ARG in both GPU and HETERO
+            id<MTLBuffer> tiny = [dev
+                newBufferWithLength:need > 16u ? need - 16u : 4u
+                            options:MTLResourceStorageModeShared];
+            *target = (__bridge void *)tiny;
+            CHECK(bm_transformer_bitnet_run(layer, &w, x_p, k_p, v_p, o_p, M,
+                                            pos, BM_TRANSFORMER_GPU,
+                                            NULL) == BM_ERR_ARG);
+            CHECK(bm_transformer_bitnet_run(layer, &w, x_p, k_p, v_p, o_p, M,
+                                            pos, BM_TRANSFORMER_HETERO,
+                                            NULL) == BM_ERR_ARG);
+
+            // 3. MTLStorageModePrivate -> BM_ERR_ARG in HETERO (even < 16 KiB!),
+            //    BM_OK in GPU and BM_OK fallback in AUTO!
+            id<MTLBuffer> priv = [dev
+                newBufferWithLength:need
+                            options:MTLResourceStorageModePrivate];
+            id<MTLCommandBuffer> bcb = [q commandBuffer];
+            id<MTLBlitCommandEncoder> blit = [bcb blitCommandEncoder];
+            [blit copyFromBuffer:orig
+                    sourceOffset:0
+                        toBuffer:priv
+               destinationOffset:0
+                            size:need];
+            [blit endEncoding];
+            [bcb commit];
+            [bcb waitUntilCompleted];
+
+            *target = (__bridge void *)priv;
+            CHECK(bm_transformer_bitnet_run(layer, &w, x_p, k_p, v_p, o_p, M,
+                                            pos, BM_TRANSFORMER_HETERO,
+                                            NULL) == BM_ERR_ARG);
+            CHECK(bm_transformer_bitnet_run(layer, &w, x_p, k_p, v_p, o_p, M,
+                                            pos, BM_TRANSFORMER_GPU,
+                                            NULL) == BM_OK);
+            CHECK(bm_transformer_bitnet_run(layer, &w, x_p, k_p, v_p, o_p, M,
+                                            pos, BM_TRANSFORMER_AUTO,
+                                            NULL) == BM_OK);
+        }
+
+        bm_transformer_bitnet_free(layer);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Hardware Test 8: 6-Caller TSan Concurrency Stress
+// ---------------------------------------------------------------------------
+
+typedef struct stress_arg {
+    id<MTLDevice> dev;
+    id<MTLCommandQueue> q;
+    bm_transformer_bitnet *shared_layer; // NULL => per-thread layer
+    BMBitNetTestBundle *bundle;
+    bm_transformer_bitnet_desc desc;
+    uint32_t seq_q;
+    uint32_t pos;
+    bm_transformer_mode mode;
+    uint32_t tid;
+    int iters;
+    int bad;
+} stress_arg;
+
+static void *stress_worker(void *varg)
+{
+    stress_arg *a = varg;
+    @autoreleasepool {
+        bm_transformer_bitnet *layer = a->shared_layer;
+        if (layer == NULL) {
+            if (bm_transformer_bitnet_create(
+                    (__bridge void *)a->dev, (__bridge void *)a->q, &a->desc,
+                    &layer, NULL, 0u) != BM_OK) {
+                a->bad++;
+                return NULL;
+            }
+        }
+        bm_transformer_bitnet_weights bw = bundle_weights(a->bundle, 1);
+        const size_t x_elems = (size_t)a->seq_q * a->desc.hidden_dim;
+        const size_t kv_elems = (size_t)a->desc.heads_kv *
+                                a->desc.max_seq_len * a->desc.head_dim;
+        id<MTLBuffer> xb = [a->dev
+            newBufferWithLength:x_elems * 2u
+                        options:MTLResourceStorageModeShared];
+        id<MTLBuffer> ob = [a->dev
+            newBufferWithLength:x_elems * 2u
+                        options:MTLResourceStorageModeShared];
+        id<MTLBuffer> kc = [a->dev
+            newBufferWithLength:kv_elems * 2u
+                        options:MTLResourceStorageModeShared];
+        id<MTLBuffer> vc = [a->dev
+            newBufferWithLength:kv_elems * 2u
+                        options:MTLResourceStorageModeShared];
+        fill_f16_range(xb.contents, x_elems, 0xA000u + a->tid, -1.0f, 1.0f);
+        fill_f16_range(kc.contents, kv_elems, 0xB000u + a->tid, -0.4f, 0.4f);
+        fill_f16_range(vc.contents, kv_elems, 0xC000u + a->tid, -0.4f, 0.4f);
+
+        uint16_t *first_out = malloc(x_elems * 2u);
+        uint16_t *k_init = malloc(kv_elems * 2u);
+        uint16_t *v_init = malloc(kv_elems * 2u);
+        memcpy(k_init, kc.contents, kv_elems * 2u);
+        memcpy(v_init, vc.contents, kv_elems * 2u);
+
+        for (int it = 0; it < a->iters; it++) {
+            memcpy(kc.contents, k_init, kv_elems * 2u);
+            memcpy(vc.contents, v_init, kv_elems * 2u);
+            if (bm_transformer_bitnet_run(
+                    layer, &bw, (__bridge void *)xb, (__bridge void *)kc,
+                    (__bridge void *)vc, (__bridge void *)ob, a->seq_q, a->pos,
+                    a->mode, NULL) != BM_OK) {
+                a->bad++;
+                break;
+            }
+            if (it == 0) {
+                memcpy(first_out, ob.contents, x_elems * 2u);
+                const uint16_t *op = ob.contents;
+                for (size_t i = 0u; i < x_elems; i++) {
+                    if (!isfinite(f16_to_f32(op[i]))) {
+                        a->bad++;
+                        break;
+                    }
+                }
+            } else {
+                // Deterministic across repeated runs (tol allows GPU vs CPU
+                // split changes on adaptive hetero calls).
+                const uint16_t *op = ob.contents;
+                for (size_t i = 0u; i < x_elems; i++) {
+                    float d = fabsf(f16_to_f32(op[i]) - f16_to_f32(first_out[i]));
+                    if (!isfinite(d) || d > 5e-2f) {
+                        a->bad++;
+                        break;
+                    }
+                }
+            }
+        }
+        free(first_out);
+        free(k_init);
+        free(v_init);
+        if (a->shared_layer == NULL) {
+            bm_transformer_bitnet_free(layer);
+        }
+    }
+    return NULL;
+}
+
+static void test_concurrency_stress(id<MTLDevice> dev, id<MTLCommandQueue> q)
+{
+    bm_transformer_bitnet_desc d_a8 = {
+        .hidden_dim = 256u,
+        .intermediate_dim = 512u,
+        .heads_q = 4u,
+        .heads_kv = 2u,
+        .head_dim = 64u,
+        .max_seq_len = 80u,
+        .eps = 1e-5f,
+        .rope_theta = 500000.0f,
+        .rope_layout = BM_ROPE_HALF_SPLIT,
+        .act_mode = BM_BITNET_A8,
+        .has_sub_norm = 1,
+    };
+    bm_transformer_bitnet_desc d_a4 = d_a8;
+    d_a4.act_mode = BM_BITNET_A4;
+    d_a4.has_sub_norm = 0;
+
+    BMBitNetTestBundle *b_a8 = make_bundle(dev, &d_a8, 0xD100u);
+    BMBitNetTestBundle *b_a4 = make_bundle(dev, &d_a4, 0xD200u);
+
+    // Phase 1: 6 independent layers running concurrently across A8/A4,
+    // GPU/HETERO/AUTO, and M=1, 8, 64.
+    pthread_t th[6];
+    stress_arg args[6];
+    const uint32_t seqs[6] = {1u, 8u, 64u, 1u, 8u, 64u};
+    const bm_transformer_mode modes[6] = {
+        BM_TRANSFORMER_HETERO, BM_TRANSFORMER_GPU, BM_TRANSFORMER_HETERO,
+        BM_TRANSFORMER_HETERO, BM_TRANSFORMER_AUTO, BM_TRANSFORMER_GPU,
+    };
+    for (int i = 0; i < 6; i++) {
+        args[i] = (stress_arg){
+            .dev = dev,
+            .q = q,
+            .shared_layer = NULL,
+            .bundle = (i < 3) ? b_a8 : b_a4,
+            .desc = (i < 3) ? d_a8 : d_a4,
+            .seq_q = seqs[i],
+            .pos = 8u,
+            .mode = modes[i],
+            .tid = (uint32_t)i,
+            .iters = 4,
+            .bad = 0,
+        };
+        CHECK(pthread_create(&th[i], NULL, stress_worker, &args[i]) == 0);
+    }
+    for (int i = 0; i < 6; i++) {
+        pthread_join(th[i], NULL);
+        CHECK(args[i].bad == 0);
+    }
+
+    // Phase 2: 6 callers sharing ONE bm_transformer_bitnet handle concurrently!
+    bm_transformer_bitnet *shared = NULL;
+    CHECK(bm_transformer_bitnet_create((__bridge void *)dev, (__bridge void *)q,
+                                       &d_a4, &shared, NULL, 0u) == BM_OK);
+    if (shared != NULL) {
+        for (int i = 0; i < 6; i++) {
+            args[i] = (stress_arg){
+                .dev = dev,
+                .q = q,
+                .shared_layer = shared,
+                .bundle = b_a4,
+                .desc = d_a4,
+                .seq_q = (i % 2 == 0) ? 1u : 16u,
+                .pos = 4u,
+                .mode = (i % 2 == 0) ? BM_TRANSFORMER_HETERO
+                                     : BM_TRANSFORMER_GPU,
+                .tid = (uint32_t)(10 + i),
+                .iters = 3,
+                .bad = 0,
+            };
+            CHECK(pthread_create(&th[i], NULL, stress_worker, &args[i]) == 0);
+        }
+        for (int i = 0; i < 6; i++) {
+            pthread_join(th[i], NULL);
+            CHECK(args[i].bad == 0);
+        }
+        bm_transformer_bitnet_free(shared);
+    }
+}
+
+static void run_hw_tests(void)
+{
+    @autoreleasepool {
+        id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
+        CHECK(dev != nil);
+        if (dev == nil) {
+            return;
+        }
+        id<MTLCommandQueue> q = [dev newCommandQueue];
+        CHECK(q != nil);
+        if (q == nil) {
+            return;
+        }
+
+        test_tiefree_and_zero_rows(dev, q);
+        test_matrix_configs(dev, q);
+        test_autoregressive_equivalence(dev, q);
+        test_gpu_vs_hetero_parity(dev, q);
+        test_two_layer_stacked_encode(dev, q);
+        test_mpsgraph_parity_case(dev, q, BM_BITNET_A8, 0, 1u, 64u,
+                                  "mpsgraph A8 decode no-sub");
+        test_mpsgraph_parity_case(dev, q, BM_BITNET_A8, 1, 16u, 16u,
+                                  "mpsgraph A8 prefill sub");
+        test_mpsgraph_parity_case(dev, q, BM_BITNET_A4, 0, 1u, 64u,
+                                  "mpsgraph A4 decode no-sub");
+        test_mpsgraph_parity_case(dev, q, BM_BITNET_A4, 1, 16u, 16u,
+                                  "mpsgraph A4 prefill sub");
+        test_buffer_validation_strict(dev, q);
+        test_concurrency_stress(dev, q);
+    }
+}
+
+int main(int argc, char **argv)
+{
+    if (argc > 1 && strcmp(argv[1], "hw") == 0) {
+        run_hw_tests();
+    } else {
+        test_desc_validation();
+        test_concat_weights();
+    }
+    if (failures != 0) {
+        fprintf(stderr, "%d check(s) failed\n", failures);
+        return EXIT_FAILURE;
+    }
+    return EXIT_SUCCESS;
+}
