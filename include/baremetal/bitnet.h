@@ -11,7 +11,8 @@
 extern "C" {
 #endif
 
-// BitNet b1.58 ternary ({-1, 0, +1}, 2 bits per weight) matrix multiplication:
+// BitNet b1.58 ternary ({-1, 0, +1}, 2 bits per weight) matrix multiplication
+// across CPU SME2 + NEON, Metal GPU, and whole-machine (GPU + CPU SME2):
 //   C[m, n] = A[m, k] * W[n, k]^T
 //
 // Weight format (row-major N x k_words bit-planes, k_words = (k + 31) / 32):
@@ -29,6 +30,22 @@ extern "C" {
 // Accumulation is bit-for-bit exact int32 across all k before optional scaling.
 
 #define BM_BITNET_MAX_THREADS 16u
+#define BM_BITNET_HETERO_AUTO UINT32_MAX
+
+typedef enum bm_bitnet_act_mode {
+    // Signed 8-bit activations in [-128, +127].
+    BM_BITNET_A8 = 0,
+    // Signed 4-bit activations in [-8, +7] stored in int8_t.
+    BM_BITNET_A4 = 1,
+} bm_bitnet_act_mode;
+
+typedef struct bm_bitnet_hetero_call {
+    uint32_t gpu_rows;
+    uint32_t cpu_rows;
+    uint64_t gpu_ns;
+    uint64_t cpu_ns;
+    uint64_t wall_ns;
+} bm_bitnet_hetero_call;
 
 // Number of uint32_t bit-plane words per row for inner dimension k.
 size_t bm_bitnet_k_words(uint32_t k);
@@ -99,6 +116,84 @@ bm_status bm_sme_bitnet_w158a4_f32(uint32_t m, uint32_t n, uint32_t k,
                                    uint32_t ldw, const int32_t *w_sum,
                                    const float *row_scales, float w_scale,
                                    float *c, uint32_t ldc, uint32_t threads);
+
+// ---------------------------------------------------------------------------
+// Metal GPU engine (C11-compatible opaque handles; void * accepts bridged
+// id<MTLDevice>, id<MTLCommandQueue>, id<MTLCommandBuffer>, and id<MTLBuffer>)
+// ---------------------------------------------------------------------------
+
+typedef struct bm_gpu_bitnet bm_gpu_bitnet;
+
+bm_status bm_gpu_bitnet_create(void *device, void *queue, bm_gpu_bitnet **out,
+                               char *message, size_t message_size);
+
+void bm_gpu_bitnet_free(bm_gpu_bitnet *eng);
+
+// Pre-compiles and caches Metal pipelines for (m, n, k, output_f32) so timed
+// dispatches perform zero shader compilation or allocation.
+bm_status bm_gpu_bitnet_prepare(bm_gpu_bitnet *eng, uint32_t m, uint32_t n,
+                                uint32_t k, int output_f32, char *message,
+                                size_t message_size);
+
+// Encodes C[m, n] = A[m, k] * W[n, k]^T onto command_buffer without committing
+// or waiting. Tightly packed layouts (lda = k, ldw = k_words, ldc = n) with
+// caller-supplied byte offsets. Supports both W1.58A8 and W1.58A4 activations,
+// arbitrary k (exact chunk-flush for k > 131072), and exact int32 (output_f32
+// == 0) or scaled float32 (output_f32 != 0) output.
+bm_status bm_gpu_bitnet_encode(bm_gpu_bitnet *eng, void *command_buffer,
+                               uint32_t m, uint32_t n, uint32_t k, void *a_buf,
+                               size_t a_off, void *w_pos_buf, size_t w_pos_off,
+                               void *w_neg_buf, size_t w_neg_off,
+                               void *row_scales_buf, size_t row_scales_off,
+                               float w_scale, void *c_buf, size_t c_off,
+                               int output_f32);
+
+// Encodes, commits, and waits for one GPU BitNet matmul. When gpu_ns_out is
+// non-NULL, stores the command buffer's GPU execution duration in nanoseconds.
+bm_status bm_gpu_bitnet_run(bm_gpu_bitnet *eng, uint32_t m, uint32_t n,
+                            uint32_t k, void *a_buf, size_t a_off,
+                            void *w_pos_buf, size_t w_pos_off, void *w_neg_buf,
+                            size_t w_neg_off, void *row_scales_buf,
+                            size_t row_scales_off, float w_scale, void *c_buf,
+                            size_t c_off, int output_f32, double *gpu_ns_out);
+
+// ---------------------------------------------------------------------------
+// Whole-Machine Hetero Engine (Metal GPU + CPU SME2 simultaneously)
+// ---------------------------------------------------------------------------
+
+typedef struct bm_bitnet_hetero bm_bitnet_hetero;
+
+bm_status bm_bitnet_hetero_create(void *device, void *queue,
+                                  bm_bitnet_hetero **out, char *message,
+                                  size_t message_size);
+
+void bm_bitnet_hetero_free(bm_bitnet_hetero *h);
+
+bm_status bm_bitnet_hetero_prepare(bm_bitnet_hetero *h, uint32_t m, uint32_t n,
+                                   uint32_t k, bm_bitnet_act_mode act_mode,
+                                   int output_f32, char *message,
+                                   size_t message_size);
+
+// Returns the gpu_rows split used on the most recent call (or configured).
+uint32_t bm_bitnet_hetero_last_split(const bm_bitnet_hetero *h);
+
+// Sets an explicit gpu_rows override, or BM_BITNET_HETERO_AUTO to re-enable
+// adaptive split balancing.
+void bm_bitnet_hetero_set_split(bm_bitnet_hetero *h, uint32_t gpu_rows);
+
+// Runs C = A * W^T across Metal GPU (rows [0, m_gpu)) and CPU SME2/NEON (rows
+// [m_gpu, m)) simultaneously over unified MTLStorageModeShared buffers.
+// Rejects MTLStorageModePrivate buffers on every operand (a, w_pos, w_neg,
+// row_scales if non-NULL, c) and every split (including CPU-only m_gpu == 0)
+// with BM_ERR_ARG.
+bm_status bm_bitnet_hetero_run(bm_bitnet_hetero *h, uint32_t m, uint32_t n,
+                               uint32_t k, bm_bitnet_act_mode act_mode,
+                               void *a_buf, size_t a_off, void *w_pos_buf,
+                               size_t w_pos_off, void *w_neg_buf,
+                               size_t w_neg_off, const int32_t *w_sum,
+                               void *row_scales_buf, size_t row_scales_off,
+                               float w_scale, void *c_buf, size_t c_off,
+                               int output_f32, bm_bitnet_hetero_call *call_out);
 
 #ifdef __cplusplus
 }
