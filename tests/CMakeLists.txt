@@ -293,7 +293,8 @@ if(NOT CMAKE_C_FLAGS MATCHES "-fsanitize" AND NOT BM_SANITIZE)
             $<TARGET_FILE:test_qgemm> $<TARGET_FILE:test_mlops>
             $<TARGET_FILE:test_bgemm> $<TARGET_FILE:test_bitnet>
             $<TARGET_FILE:test_llm> $<TARGET_FILE:test_transformer_bitnet>
-            $<TARGET_FILE:test_llm_bitnet> $<TARGET_FILE:test_i16gemm>)
+            $<TARGET_FILE:test_llm_bitnet> $<TARGET_FILE:test_i16gemm>
+            $<TARGET_FILE:test_i16gemm_hetero>)
   set_tests_properties(sme_streaming_only PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 # The listings under tests/sme say the check itself works: it must reject SVE
@@ -547,3 +548,20 @@ target_link_libraries(test_i16gemm PRIVATE
 set_tests_properties(test_i16gemm PROPERTIES SKIP_RETURN_CODE 77)
 add_test(NAME i16gemm_hw COMMAND test_i16gemm hw)
 set_tests_properties(i16gemm_hw PROPERTIES LABELS hw)
+
+# Int16 Metal GPU and whole-machine GPU + SME2 checks cover Karatsuba algebra
+# and NULL validation (non-hw), plus exact bounded tiers, full-range extremes,
+# sparse single-outlier traps, odd/prime/1-wide shapes, non-zero offsets with
+# guard canaries, MTLStorageModePrivate handling, 2048^3 3-split invariance,
+# Apple MPSGraph/cblas_dgemm parity, and 6-caller TSan concurrency stress (hw).
+bm_add_test(test_i16gemm_hetero SOURCES test_i16gemm_hetero.m)
+target_compile_options(test_i16gemm_hetero PRIVATE
+  $<$<COMPILE_LANGUAGE:OBJC>:-fobjc-arc>)
+target_link_libraries(test_i16gemm_hetero PRIVATE
+  "-framework Metal"
+  "-framework MetalPerformanceShaders"
+  "-framework MetalPerformanceShadersGraph"
+  "-framework Accelerate"
+  "-framework Foundation")
+add_test(NAME i16gemm_hetero_hw COMMAND test_i16gemm_hetero hw)
+set_tests_properties(i16gemm_hetero_hw PROPERTIES LABELS hw)
