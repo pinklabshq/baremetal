@@ -248,4 +248,11 @@ bm_status vs_llm_moe_prepare(const vs_request *request, vs_pair *pair,
 bm_status vs_spec_decode_prepare(const vs_request *request, vs_pair *pair,
                                  char *message, size_t message_size);
 
+// Single-precision 1D C2C, 1D R2C, 2D C2C, and whole-machine (Metal GPU +
+// 10-core NEON CPU) FFT cases raced head to head against Apple's fastest
+// Accelerate vDSP (pure split-complex) and MPSGraph (+ shared-event spin-wait)
+// formulations.
+bm_status vs_fft_prepare(const vs_request *request, vs_pair *pair,
+                         char *message, size_t message_size);
+
 #endif

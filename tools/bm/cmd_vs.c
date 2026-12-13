@@ -114,6 +114,16 @@ typedef struct vs_case {
 #define LLM_MOE_QWEN3_PREFILL_SIZES "64x64 256x256 512x512"
 #define LLM_SPEC_DECODE_SIZES "4x1024 4x4096 6x1024 6x4096"
 #define LLM_SPEC_PAGED_SIZES "4x1024 4x4096 6x4096"
+#define FFT_CPU_1D_SIZES                                                       \
+    "1x4096 1x65536 1x1048576 64x4096 256x4096 64x16384"
+#define FFT_GPU_1D_SIZES                                                       \
+    "1x65536 1x1048576 1x4194304 64x4096 256x4096 1024x4096 256x16384"
+#define FFT_GPU_R2C_SIZES                                                      \
+    "1x131072 1x2097152 256x4096 1024x4096 256x16384"
+#define FFT_GPU_2D_SIZES                                                       \
+    "256x256 512x512 1024x1024 2048x2048 4096x4096"
+#define FFT_HETERO_SIZES                                                       \
+    "1024x4096 2048x4096 512x16384 16x512x512 8x1024x1024"
 
 // One line per case. A case on another device brings its own prepare.
 static const vs_case cases[] = {
@@ -507,6 +517,24 @@ static const vs_case cases[] = {
      "fastest of MPSGraph paged Q4 speculative decode (mps.spec.q4.l1/l0/ex)",
      "bm_spec_decode_w4a16 (paged Q4)", LLM_SPEC_PAGED_SIZES, "2x64",
      vs_spec_decode_prepare},
+    // Single-precision 1D C2C, 1D R2C, 2D C2C, and whole-machine (Metal GPU +
+    // 10-core NEON CPU) FFTs against Apple's fastest pure split-complex
+    // Accelerate vDSP and MPSGraph (+ shared-event spin-wait) formulations.
+    {"cpu.fft.1d.f32",
+     "fastest pure split-complex Accelerate vDSP (zop/zip/fftm/DFT)",
+     "bm_cpu_fft", FFT_CPU_1D_SIZES, "4x256", vs_fft_prepare},
+    {"gpu.fft.1d.f32",
+     "fastest of MPSGraph 1D C2C FFT (L1/L0/exL1/exL0 + .ev)",
+     "bm_gpu_fft (1D)", FFT_GPU_1D_SIZES, "4x256", vs_fft_prepare},
+    {"gpu.fft.r2c.f32",
+     "fastest of MPSGraph 1D R2C FFT (L1/L0/exL1/exL0 + .ev)",
+     "bm_gpu_fft (R2C)", FFT_GPU_R2C_SIZES, "4x256", vs_fft_prepare},
+    {"gpu.fft.2d.f32",
+     "fastest of MPSGraph 2D C2C FFT (L1/L0/exL1/exL0 + .ev)",
+     "bm_gpu_fft (2D)", FFT_GPU_2D_SIZES, "32x32", vs_fft_prepare},
+    {"fft.hetero.f32",
+     "fastest single-device Apple FFT (MPSGraph L1/L0/exL1/exL0 + .ev, vDSP)",
+     "bm_gpu_fft (hetero)", FFT_HETERO_SIZES, "8x256", vs_fft_prepare},
 };
 
 #define CASE_COUNT (sizeof cases / sizeof cases[0])
