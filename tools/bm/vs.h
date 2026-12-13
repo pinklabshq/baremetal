@@ -206,4 +206,11 @@ bm_status vs_bitnet_prepare(const vs_request *request, vs_pair *pair,
 bm_status vs_llm_prepare(const vs_request *request, vs_pair *pair,
                          char *message, size_t message_size);
 
+// End-to-end BitNet b1.58 ternary Llama-3 Transformer layer (W1.58A8 and
+// W1.58A4, decode and prefill) raced head to head against Apple's fastest
+// single-graph MPSGraph layer (FP16 and UInt4 ternary, L1/L0/executable).
+bm_status vs_transformer_bitnet_prepare(const vs_request *request,
+                                        vs_pair *pair, char *message,
+                                        size_t message_size);
+
 #endif

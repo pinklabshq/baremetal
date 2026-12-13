@@ -297,6 +297,25 @@ static const vs_case cases[] = {
     {"llm.w4a16.prefill",
      "fastest of 16-layer MPSGraph Llama-3.2 1B (full/stacked L1/L0/exec)",
      "bm_llm_w4a16", LLM_PREFILL_SIZES, "16x16", vs_llm_prepare},
+    // End-to-end BitNet b1.58 ternary Llama-3 8B Transformer layer (W1.58A8
+    // and W1.58A4, decode and prefill) against Apple's fastest single-graph
+    // MPSGraph BitNet b1.58 layer (FP16 and UInt4, L1/L0/exec).
+    {"transformer.bitnet.decode",
+     "fastest of MPSGraph BitNet b1.58 W1.58A8 layer (f16/u4 L1/L0/exec)",
+     "bm_transformer_bitnet (W1.58A8)", TRANSFORMER_DECODE_SIZES, "1x128",
+     vs_transformer_bitnet_prepare},
+    {"transformer.bitnet.prefill",
+     "fastest of MPSGraph BitNet b1.58 W1.58A8 layer (f16/u4 L1/L0/exec)",
+     "bm_transformer_bitnet (W1.58A8)", TRANSFORMER_PREFILL_SIZES, "16x16",
+     vs_transformer_bitnet_prepare},
+    {"transformer.bitnet.a4.decode",
+     "fastest of MPSGraph BitNet b1.58 W1.58A4 layer (f16/u4 L1/L0/exec)",
+     "bm_transformer_bitnet (W1.58A4)", TRANSFORMER_DECODE_SIZES, "1x128",
+     vs_transformer_bitnet_prepare},
+    {"transformer.bitnet.a4.prefill",
+     "fastest of MPSGraph BitNet b1.58 W1.58A4 layer (f16/u4 L1/L0/exec)",
+     "bm_transformer_bitnet (W1.58A4)", TRANSFORMER_PREFILL_SIZES, "16x16",
+     vs_transformer_bitnet_prepare},
 };
 
 #define CASE_COUNT (sizeof cases / sizeof cases[0])
