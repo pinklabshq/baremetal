@@ -35,5 +35,6 @@
 #include <baremetal/knn.h>
 #include <baremetal/eigen.h>
 #include <baremetal/ssm.h>
+#include <baremetal/img.h>
 
 #endif
