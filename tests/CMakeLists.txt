@@ -299,7 +299,8 @@ if(NOT CMAKE_C_FLAGS MATCHES "-fsanitize" AND NOT BM_SANITIZE)
             $<TARGET_FILE:test_fft> $<TARGET_FILE:test_conv2d>
             $<TARGET_FILE:test_sort> $<TARGET_FILE:test_lapack>
             $<TARGET_FILE:test_sparse> $<TARGET_FILE:test_vmath>
-            $<TARGET_FILE:test_qr> $<TARGET_FILE:test_knn>)
+            $<TARGET_FILE:test_qr> $<TARGET_FILE:test_knn>
+            $<TARGET_FILE:test_eigen>)
   set_tests_properties(sme_streaming_only PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 # The listings under tests/sme say the check itself works: it must reject SVE
@@ -778,3 +779,21 @@ target_link_libraries(test_knn PRIVATE
   "-framework Foundation")
 add_test(NAME knn_hw COMMAND test_knn hw)
 set_tests_properties(knn_hw PROPERTIES LABELS hw TIMEOUT 300)
+
+# Symmetric eigendecomposition, exact SVD, and randomized SVD (SYEVD, GESVD,
+# RSVD) cover capability/argument/overflow validation, pure-double backward
+# stability across square/tall/wide/odd/padded/adversarial/clustered/extreme-
+# scale/ill-conditioned matrices with NaN-poisoned unread opposite triangles,
+# Accelerate $NEWLAPACK parity, and 4-thread CPU TSan stress (non-hw);
+# eigen_hw covers Metal GPU and whole-machine hetero/auto/CPU parity up to
+# 1024^2 (including odd lda), strict MTLStorageModePrivate handling across
+# every active buffer slot, and 4-caller shared-handle TSan concurrency stress.
+bm_add_test(test_eigen SOURCES test_eigen.m)
+target_compile_options(test_eigen PRIVATE
+  $<$<COMPILE_LANGUAGE:OBJC>:-fobjc-arc>)
+target_link_libraries(test_eigen PRIVATE
+  "-framework Metal"
+  "-framework Accelerate"
+  "-framework Foundation")
+add_test(NAME eigen_hw COMMAND test_eigen hw)
+set_tests_properties(eigen_hw PROPERTIES LABELS hw TIMEOUT 300)
