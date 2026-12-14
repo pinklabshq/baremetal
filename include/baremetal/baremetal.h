@@ -30,5 +30,6 @@
 #include <baremetal/sort.h>
 #include <baremetal/lapack.h>
 #include <baremetal/sparse.h>
+#include <baremetal/vmath.h>
 
 #endif
