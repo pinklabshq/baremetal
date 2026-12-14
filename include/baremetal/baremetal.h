@@ -37,5 +37,6 @@
 #include <baremetal/ssm.h>
 #include <baremetal/img.h>
 #include <baremetal/dsp.h>
+#include <baremetal/train.h>
 
 #endif
