@@ -28,5 +28,6 @@
 #include <baremetal/fft.h>
 #include <baremetal/conv2d.h>
 #include <baremetal/sort.h>
+#include <baremetal/lapack.h>
 
 #endif
