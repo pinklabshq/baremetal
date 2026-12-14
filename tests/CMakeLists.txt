@@ -301,7 +301,8 @@ if(NOT CMAKE_C_FLAGS MATCHES "-fsanitize" AND NOT BM_SANITIZE)
             $<TARGET_FILE:test_sparse> $<TARGET_FILE:test_vmath>
             $<TARGET_FILE:test_qr> $<TARGET_FILE:test_knn>
             $<TARGET_FILE:test_eigen> $<TARGET_FILE:test_ssm>
-            $<TARGET_FILE:test_img> $<TARGET_FILE:test_dsp>)
+            $<TARGET_FILE:test_img> $<TARGET_FILE:test_dsp>
+            $<TARGET_FILE:test_train>)
   set_tests_properties(sme_streaming_only PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 # The listings under tests/sme say the check itself works: it must reject SVE
@@ -861,3 +862,24 @@ target_link_libraries(test_dsp PRIVATE
   "-framework Foundation")
 add_test(NAME dsp_hw COMMAND test_dsp hw)
 set_tests_properties(dsp_hw PROPERTIES LABELS hw TIMEOUT 300)
+
+# Whole-machine fused ML training and optimization checks cover descriptor and
+# aliasing validation, pure-double analytic and finite-difference gradient
+# checks across Cross-Entropy, FlashAttention-2 forward-with-LSE and backward,
+# RMSNorm backward, SwiGLU backward, decoupled AdamW and global L2 grad-norm,
+# ignore_index and label_smoothing, in-place aliasing, FP16 large-cancellation
+# traps, 0xA5 guard canaries, and 4-thread CPU concurrency (non-hw); train_hw
+# covers Metal GPU, whole-machine hetero/auto execution, single-CB composable
+# chaining at non-zero 4-byte-aligned offsets, strict MTLStorageModePrivate
+# checks across every active slot, Apple MPSGraph autograd parity, and 4-caller
+# shared-handle TSan concurrency stress.
+bm_add_test(test_train SOURCES test_train.m)
+target_compile_options(test_train PRIVATE
+  $<$<COMPILE_LANGUAGE:OBJC>:-fobjc-arc>)
+target_link_libraries(test_train PRIVATE
+  "-framework Metal"
+  "-framework MetalPerformanceShaders"
+  "-framework MetalPerformanceShadersGraph"
+  "-framework Foundation")
+add_test(NAME train_hw COMMAND test_train hw)
+set_tests_properties(train_hw PROPERTIES LABELS hw TIMEOUT 300)
