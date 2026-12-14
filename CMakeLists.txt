@@ -104,6 +104,7 @@ set(BAREMETAL_SOURCES
   src/cpu_sort.c
   src/gpu_sort.m
   src/cpu_lapack.c
+  src/gpu_lapack.m
 )
 
 # One line per tool source file. Each subcommand adds its own cmd_<name>.c.
