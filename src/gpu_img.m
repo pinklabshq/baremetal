@@ -65,7 +65,7 @@ bm_cpu_img_equalize_lut_rows(const bm_img_desc *src_desc, const void *src,
 #define IMG_HETERO_HYSTERESIS 0.02
 #define IMG_HETERO_MIN_FRAC 0.25
 #define IMG_HETERO_MAX_FRAC 0.94
-#define IMG_HIST_NTG 80u
+#define IMG_HIST_NTG 160u
 
 static void set_msg(char *msg, size_t sz, const char *text)
 {
@@ -451,6 +451,96 @@ static NSString *img_metal_source(void)
     "                }\n"
     "            }\n"
     "            dst[(ulong)gy * P.dst_stride + (ulong)gx] = quant_u8_4(a);\n"
+    "        }\n"
+    "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+    "        sb = w_add(sb, TY, rh);\n"
+    "    }\n"
+    "}\n"
+    "\n"
+    "// Fast 2px/thread 16x16 symmetric normalized U8 single-pass streaming ring\n"
+    "// (strict float32 acc, hardware unpack_unorm4x8_to_half & pack_float_to_unorm4x8)\n"
+    "kernel void sep_ring_u8_sym2_c4(const device uint *src [[buffer(0)]],\n"
+    "                                device uint *dst [[buffer(1)]],\n"
+    "                                constant SepP &P [[buffer(2)]],\n"
+    "                                threadgroup half4 *ring [[threadgroup(0)]],\n"
+    "                                uint2 tgid [[threadgroup_position_in_grid]],\n"
+    "                                uint2 tid [[thread_position_in_threadgroup]],\n"
+    "                                uint2 tgsz [[threads_per_threadgroup]]) {\n"
+    "    constexpr uint PX = 2u, W = 32u, RS = 32u;\n"
+    "    const uint TY = tgsz.y, r = P.radius, rh = P.ring_h;\n"
+    "    const int ir = int(r), wm1 = int(P.width) - 1, hm1 = int(P.height) - 1;\n"
+    "    const int gx0 = int(tgid.x * W + tid.x * PX);\n"
+    "    const int y0 = int(P.row_start + tgid.y * P.strip_h);\n"
+    "    if (y0 >= int(P.row_end)) return;\n"
+    "    const int y_end = min(int(P.row_end), y0 + int(P.strip_h));\n"
+    "    const bool in_x = (gx0 < int(P.width));\n"
+    "    const bool int_x = (gx0 >= ir && gx0 + 1 + ir <= wm1);\n"
+    "    const uint col = tid.x * PX;\n"
+    "    auto hrow2 = [&](int sy, uint slot) {\n"
+    "        threadgroup half4 *out = ring + slot * RS + col;\n"
+    "        if (!in_x || ((sy < 0 || sy > hm1) && P.border == 1u)) {\n"
+    "            out[0] = half4(0.0h); out[1] = half4(0.0h);\n"
+    "            return;\n"
+    "        }\n"
+    "        const device uint *rp = src + (ulong)clamp(sy, 0, hm1) * P.src_stride;\n"
+    "        float4 a0 = float4(0.0f), a1 = float4(0.0f);\n"
+    "        if (int_x) {\n"
+    "            const device uint *base = rp + gx0;\n"
+    "            half4 prev_l = unpack_unorm4x8_to_half(base[0]);\n"
+    "            half4 prev_r = unpack_unorm4x8_to_half(base[1]);\n"
+    "            a0 = float4(prev_l) * P.kx[r];\n"
+    "            a1 = float4(prev_r) * P.kx[r];\n"
+    "            for (int d = 1; d <= ir; d++) {\n"
+    "                half4 vl = unpack_unorm4x8_to_half(base[-d]);\n"
+    "                half4 vr = unpack_unorm4x8_to_half(base[1 + d]);\n"
+    "                float kw = P.kx[r - uint(d)];\n"
+    "                a0 = fma(float4(vl) + float4(prev_r), kw, a0);\n"
+    "                a1 = fma(float4(prev_l) + float4(vr), kw, a1);\n"
+    "                prev_l = vl; prev_r = vr;\n"
+    "            }\n"
+    "        } else {\n"
+    "            for (int t = -ir; t <= ir + 1; t++) {\n"
+    "                int sx = gx0 + t;\n"
+    "                half4 v = ((sx < 0 || sx > wm1) && P.border == 1u)\n"
+    "                              ? half4(0.0h)\n"
+    "                              : unpack_unorm4x8_to_half(rp[clamp(sx, 0, wm1)]);\n"
+    "                if (t <= ir) a0 = fma(float4(v), P.kx[t + ir], a0);\n"
+    "                if (t >= 1 - ir) a1 = fma(float4(v), P.kx[t - 1 + ir], a1);\n"
+    "            }\n"
+    "        }\n"
+    "        out[0] = half4(a0); out[1] = half4(a1);\n"
+    "    };\n"
+    "    const uint pre = 2u * r;\n"
+    "    for (uint t = tid.y; t < pre; t += TY) hrow2(y0 - ir + int(t), t);\n"
+    "    uint sb = pre; if (sb >= rh) sb -= rh;\n"
+    "    for (int yb = y0; yb < y_end; yb += int(TY)) {\n"
+    "        hrow2(yb + ir + int(tid.y), w_add(sb, tid.y, rh));\n"
+    "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+    "        int gy = yb + int(tid.y);\n"
+    "        if (in_x && gy < y_end) {\n"
+    "            uint c = w_add(w_sub(sb, r, rh), tid.y, rh);\n"
+    "            threadgroup half4 *rc = ring + c * RS + col;\n"
+    "            float4 a0 = float4(rc[0]) * P.ky[r];\n"
+    "            float4 a1 = float4(rc[1]) * P.ky[r];\n"
+    "            for (uint d = 1u; d <= r; d++) {\n"
+    "                threadgroup half4 *r0 = ring + w_sub(c, d, rh) * RS + col;\n"
+    "                threadgroup half4 *r1 = ring + w_add(c, d, rh) * RS + col;\n"
+    "                float kw = P.ky[r - d];\n"
+    "                a0 = fma(float4(r0[0]) + float4(r1[0]), kw, a0);\n"
+    "                a1 = fma(float4(r0[1]) + float4(r1[1]), kw, a1);\n"
+    "            }\n"
+    "            ulong bd = (ulong)gy * P.dst_stride + (ulong)gx0;\n"
+    "            uint p0 = pack_float_to_unorm4x8(a0);\n"
+    "            if (gx0 + 1 < int(P.width)) {\n"
+    "                uint p1 = pack_float_to_unorm4x8(a1);\n"
+    "                if (P.sym_x == 2u) {\n"
+    "                    *(device uint2 *)(dst + bd) = uint2(p0, p1);\n"
+    "                } else {\n"
+    "                    dst[bd] = p0; dst[bd + 1u] = p1;\n"
+    "                }\n"
+    "            } else {\n"
+    "                dst[bd] = p0;\n"
+    "            }\n"
     "        }\n"
     "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
     "        sb = w_add(sb, TY, rh);\n"
@@ -1144,19 +1234,20 @@ static NSString *img_metal_source(void)
     "}\n"
     "\n"
     "// ---- 5. 256-Bin Per-Channel Histogram & Exact Equalization (U8) ----\n"
-    "// 2x replicated channel-major 2-pass (zero blit, zero global atomics, 254 GB/s)\n"
+    "// 1 private 4 KB bank per SIMDgroup (4 SIMDgroups = 128 threads, 16 KB TG):\n"
+    "// preserves G16 intra-SIMDgroup hardware atomic coalescing with zero cross-SIMD contention!\n"
     "kernel void hist_ch2_part_c4(const device uint4 *src [[buffer(0)]],\n"
     "                             device uint *parts [[buffer(1)]],\n"
     "                             constant HistP &P [[buffer(2)]],\n"
     "                             uint tgid [[threadgroup_position_in_grid]],\n"
     "                             uint lid [[thread_index_in_threadgroup]],\n"
     "                             uint tgsz [[threads_per_threadgroup]]) {\n"
-    "    threadgroup atomic_uint sh[2048];\n"
-    "    for (uint i = lid; i < 2048u; i += tgsz) atomic_store_explicit(&sh[i], 0u, memory_order_relaxed);\n"
+    "    threadgroup atomic_uint sh[4096];\n"
+    "    for (uint i = lid; i < 4096u; i += tgsz) atomic_store_explicit(&sh[i], 0u, memory_order_relaxed);\n"
     "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
     "    uint chunk = (P.npix4 + P.ntg - 1u) / P.ntg;\n"
     "    uint lo = tgid * chunk, hi = min(lo + chunk, P.npix4);\n"
-    "    uint bank = (lid & 1u) * 1024u;\n"
+    "    uint bank = ((lid >> 5) & 3u) * 1024u;\n"
     "    ulong base4 = ((ulong)P.row_start * P.src_stride) >> 4;\n"
     "    for (uint i = lo + lid; i < hi; i += tgsz) {\n"
     "        uint4 v = src[base4 + i];\n"
@@ -1181,7 +1272,8 @@ static NSString *img_metal_source(void)
     "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
     "    device uint *dst = parts + tgid * 1024u;\n"
     "    for (uint i = lid; i < 1024u; i += tgsz)\n"
-    "        dst[i] = atomic_load_explicit(&sh[i], memory_order_relaxed) + atomic_load_explicit(&sh[1024u + i], memory_order_relaxed);\n"
+    "        dst[i] = atomic_load_explicit(&sh[i], memory_order_relaxed) + atomic_load_explicit(&sh[1024u + i], memory_order_relaxed) +\n"
+    "                 atomic_load_explicit(&sh[2048u + i], memory_order_relaxed) + atomic_load_explicit(&sh[3072u + i], memory_order_relaxed);\n"
     "}\n"
     "kernel void hist_row_part_gen(const device uchar *src [[buffer(0)]],\n"
     "                              device uint *parts [[buffer(1)]],\n"
@@ -1197,7 +1289,7 @@ static NSString *img_metal_source(void)
     "    uint rchunk = (nrows + P.ntg - 1u) / P.ntg;\n"
     "    uint y0 = P.row_start + tgid * rchunk;\n"
     "    uint y1 = min(P.row_end, y0 + rchunk);\n"
-    "    uint bank = (lid & 1u) * bins;\n"
+    "    uint bank = ((lid >> 5) & 1u) * bins;\n"
     "    for (uint y = y0; y < y1; y++) {\n"
     "        const device uchar *rp = src + (ulong)y * P.src_stride;\n"
     "        if (P.channels == 4u) {\n"
@@ -1293,6 +1385,7 @@ typedef struct img_gpu_cache {
     id<MTLDevice> dev;
     id<MTLLibrary> lib;
     id<MTLComputePipelineState> sep_ring_u8_c4;
+    id<MTLComputePipelineState> sep_ring_u8_sym2_c4;
     id<MTLComputePipelineState> sep_ring_f32_c4;
     id<MTLComputePipelineState> sep_ring_f16_c4;
     id<MTLComputePipelineState> sep_2p_h_c4;
@@ -1343,6 +1436,36 @@ make_pso(id<MTLDevice> dev, id<MTLLibrary> lib, NSString *name, char *msg,
     return pso;
 }
 
+static void clear_gpu_cache_node(img_gpu_cache *node)
+{
+    node->dev = nil;
+    node->lib = nil;
+    node->sep_ring_u8_c4 = nil;
+    node->sep_ring_u8_sym2_c4 = nil;
+    node->sep_ring_f32_c4 = nil;
+    node->sep_ring_f16_c4 = nil;
+    node->sep_2p_h_c4 = nil;
+    node->sep_2p_v_c4 = nil;
+    node->sep_2p_h_gen = nil;
+    node->sep_2p_v_gen = nil;
+    node->bilat_u8_c4 = nil;
+    node->bilat_f32_c4 = nil;
+    node->bilat_gen = nil;
+    node->res_build_lut16 = nil;
+    node->res_up_1p_c4 = nil;
+    node->res_2p_h_c4 = nil;
+    node->res_2p_v_c4 = nil;
+    node->res_2p_h_gen = nil;
+    node->res_2p_v_gen = nil;
+    node->sobel_c4 = nil;
+    node->sobel_gen = nil;
+    node->hist_ch2_part_c4 = nil;
+    node->hist_row_part_gen = nil;
+    node->hist_reduce = nil;
+    node->eq_build_lut = nil;
+    node->eq_apply = nil;
+}
+
 static img_gpu_cache *get_gpu_cache(id<MTLDevice> dev, char *msg, size_t msg_sz)
 {
     pthread_mutex_lock(&g_img_cache_lock);
@@ -1390,6 +1513,7 @@ static img_gpu_cache *get_gpu_cache(id<MTLDevice> dev, char *msg, size_t msg_sz)
     } while (0)
 
     LOAD_PSO(sep_ring_u8_c4, "sep_ring_u8_c4");
+    LOAD_PSO(sep_ring_u8_sym2_c4, "sep_ring_u8_sym2_c4");
     LOAD_PSO(sep_ring_f32_c4, "sep_ring_f32_c4");
     LOAD_PSO(sep_ring_f16_c4, "sep_ring_f16_c4");
     LOAD_PSO(sep_2p_h_c4, "sep_2p_h_c4");
@@ -1415,8 +1539,7 @@ static img_gpu_cache *get_gpu_cache(id<MTLDevice> dev, char *msg, size_t msg_sz)
 #undef LOAD_PSO
 
     if (!ok) {
-        node->dev = nil;
-        node->lib = nil;
+        clear_gpu_cache_node(node);
         free(node);
         pthread_mutex_unlock(&g_img_cache_lock);
         return NULL;
@@ -1640,11 +1763,11 @@ static void update_latency(double *slot, uint64_t ns)
 
 static double default_hetero_frac(int kind)
 {
-    // Measured M4 Pro ratios: GPU ~254 GB/s vs CPU ~55 GB/s on hist (0.82),
-    // GPU ~1.5 ms vs CPU ~2.0 ms on 4K F32 gaussian (0.60).
+    // Measured M4 Pro ratios: GPU ~254 GB/s vs CPU ~55 GB/s on hist (0.84),
+    // GPU ~1.5 ms vs CPU ~3.2 ms on 4K F32 gaussian (0.70).
     switch (kind) {
     case 0:
-        return 0.62; // sep/gaussian
+        return 0.70; // sep/gaussian
     case 1:
         return 0.85; // bilateral (GPU ALU dominates)
     case 2:
@@ -1652,7 +1775,7 @@ static double default_hetero_frac(int kind)
     case 3:
         return 0.65; // sobel
     case 4:
-        return 0.82; // histogram
+        return 0.84; // histogram
     default:
         return 0.75; // equalize
     }
@@ -1745,9 +1868,21 @@ static void record_hetero_timing(bm_gpu_img *eng, int kind, uint64_t key,
     tr->calls++;
     if (eng->pinned_split == 0.0f && tr->calls >= 2u && tr->gpu_rate > 0.0 &&
         tr->cpu_rate > 0.0) {
+        // Steady-state MTLSharedEvent launch+wake overhead is ~45 us (never
+        // allow cold call-1 wakeup or waitUntilCompleted Mach IPC to collapse
+        // GPU fraction on fast 4K/1080p kernels).
         double oh = tr->gpu_launch_ns + tr->gpu_wake_ns;
+        if (oh < 20000.0) {
+            oh = 40000.0;
+        }
+        if (oh > 50000.0) {
+            oh = 50000.0;
+        }
         double t_cpu_all = (double)total_rows / tr->cpu_rate;
         double t_gpu_all = (double)total_rows / tr->gpu_rate;
+        if (oh > 0.25 * t_cpu_all) {
+            oh = 0.25 * t_cpu_all;
+        }
         double f = (t_cpu_all - oh) / (t_gpu_all + t_cpu_all);
         if (f < IMG_HETERO_MIN_FRAC) {
             f = IMG_HETERO_MIN_FRAC;
@@ -1821,6 +1956,18 @@ static bm_status encode_sep_range(const bm_gpu_img *eng, id<MTLCommandBuffer> cb
     const uint32_t dst = img_stride(dst_desc);
     const uint32_t klen = 2u * radius + 1u;
     uint32_t sym_x = 1u, sym_y = 1u;
+    int nonneg_unit = 1;
+    double sum_x = 0.0, sum_y = 0.0;
+    for (uint32_t i = 0u; i < klen; i++) {
+        if (kx[i] < 0.0f || ky[i] < 0.0f) {
+            nonneg_unit = 0;
+        }
+        sum_x += (double)kx[i];
+        sum_y += (double)ky[i];
+    }
+    if (fabs(sum_x - 1.0) > 1e-4 || fabs(sum_y - 1.0) > 1e-4) {
+        nonneg_unit = 0;
+    }
     for (uint32_t d = 1u; d <= radius; d++) {
         if (kx[radius - d] != kx[radius + d]) {
             sym_x = 0u;
@@ -1832,6 +1979,9 @@ static bm_status encode_sep_range(const bm_gpu_img *eng, id<MTLCommandBuffer> cb
 
     const int aligned_c4 = is_aligned_c4(src_desc, soff, dst_desc, doff);
     const int use_ring = sep_can_ring_c4(src_desc, soff, dst_desc, doff, radius);
+    const int use_u8_sym2 =
+        use_ring && (src_desc->dtype == BM_IMG_U8) && sym_x && sym_y &&
+        nonneg_unit;
     const uint32_t nrows = row_end - row_start;
 
     uint32_t tmp_y0 = row_start > radius ? (row_start - radius) : 0u;
@@ -1841,18 +1991,26 @@ static bm_status encode_sep_range(const bm_gpu_img *eng, id<MTLCommandBuffer> cb
     }
     uint32_t tmp_h = tmp_y1 - tmp_y0;
 
-    uint32_t strip_h = 64u;
+    uint32_t strip_h = 128u;
     uint32_t ty = 8u;
-    if (src_desc->dtype == BM_IMG_U8 || radius > 6u) {
+    if (use_u8_sym2) {
+        strip_h = 256u;
+        ty = 16u;
+    } else if (src_desc->dtype == BM_IMG_U8 || radius > 6u) {
+        strip_h = 64u;
         ty = 4u;
     }
     uint32_t ring_h = 2u * radius + ty;
+    uint32_t dst_st_p = aligned_c4 ? (dst >> 2) : dst;
+    uint32_t sym_x_param =
+        (use_u8_sym2 && ((dst_st_p & 1u) == 0u) && ((doff & 7u) == 0u)) ? 2u
+                                                                        : sym_x;
 
     gpu_sep_params p = {
         .width = src_desc->width,
         .height = src_desc->height,
         .src_stride = aligned_c4 ? (sst >> 2) : sst,
-        .dst_stride = aligned_c4 ? (dst >> 2) : dst,
+        .dst_stride = dst_st_p,
         .channels = src_desc->channels,
         .dtype = (uint32_t)src_desc->dtype,
         .border = (uint32_t)border,
@@ -1863,7 +2021,7 @@ static bm_status encode_sep_range(const bm_gpu_img *eng, id<MTLCommandBuffer> cb
         .tmp_h = tmp_h,
         .strip_h = strip_h,
         .ring_h = ring_h,
-        .sym_x = sym_x,
+        .sym_x = sym_x_param,
         .sym_y = sym_y,
     };
     memcpy(p.kx, kx, (size_t)klen * sizeof(float));
@@ -1875,7 +2033,17 @@ static bm_status encode_sep_range(const bm_gpu_img *eng, id<MTLCommandBuffer> cb
     }
     const img_gpu_cache *c = eng->cache;
 
-    if (use_ring) {
+    if (use_u8_sym2) {
+        [enc setComputePipelineState:c->sep_ring_u8_sym2_c4];
+        [enc setBuffer:sb offset:soff atIndex:0];
+        [enc setBuffer:db offset:doff atIndex:1];
+        [enc setBytes:&p length:sizeof p atIndex:2];
+        [enc setThreadgroupMemoryLength:(size_t)ring_h * 32u * 8u atIndex:0];
+        [enc dispatchThreadgroups:MTLSizeMake((p.width + 31u) / 32u,
+                                              (nrows + strip_h - 1u) / strip_h,
+                                              1u)
+            threadsPerThreadgroup:MTLSizeMake(16u, ty, 1u)];
+    } else if (use_ring) {
         if (src_desc->dtype == BM_IMG_U8) {
             [enc setComputePipelineState:c->sep_ring_u8_c4];
             [enc setBuffer:sb offset:soff atIndex:0];
@@ -2252,8 +2420,11 @@ static uint32_t hist_choose_ntg(uint32_t width, uint32_t nrows)
     if (npix < 65536ull) {
         return 8u;
     }
-    if (npix < 262144ull) {
+    if (npix < 524288ull) {
         return 20u;
+    }
+    if (npix < 3000000ull) {
+        return 60u;
     }
     return IMG_HIST_NTG;
 }
@@ -2302,7 +2473,7 @@ static bm_status encode_hist_range(const bm_gpu_img *eng,
     [enc setBuffer:sc.auxBuf offset:0 atIndex:1];
     [enc setBytes:&p length:sizeof p atIndex:2];
     [enc dispatchThreadgroups:MTLSizeMake(ntg, 1u, 1u)
-        threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
+        threadsPerThreadgroup:MTLSizeMake(fast_c4 ? 128u : 64u, 1u, 1u)];
 
     uint32_t bins = src_desc->channels * 256u;
     [enc setComputePipelineState:c->hist_reduce];
@@ -3002,8 +3173,9 @@ bm_status bm_gpu_img_sep_conv2d(bm_gpu_img *eng, const bm_img_desc *src_desc,
         const uint32_t calls =
             (eng->track[0].key == key) ? eng->track[0].calls : 0u;
         const int need_ts =
-            (gpu_ns_out != NULL) || (calls >= 1u && calls < 5u) ||
-            (calls >= 5u && (calls & 63u) == 0u);
+            (gpu_ns_out != NULL) || (calls == 2u) || (calls == 4u) ||
+            (calls == 8u) || (calls == 16u) ||
+            (calls >= 32u && (calls & 63u) == 0u);
         uint64_t sig = 0ull;
         const uint64_t t_commit = bm_cpu_now_ns();
         if (!need_ts) {
@@ -3132,8 +3304,9 @@ bm_status bm_gpu_img_bilateral(bm_gpu_img *eng, const bm_img_desc *src_desc,
         const uint32_t calls =
             (eng->track[1].key == key) ? eng->track[1].calls : 0u;
         const int need_ts =
-            (gpu_ns_out != NULL) || (calls >= 1u && calls < 5u) ||
-            (calls >= 5u && (calls & 63u) == 0u);
+            (gpu_ns_out != NULL) || (calls == 2u) || (calls == 4u) ||
+            (calls == 8u) || (calls == 16u) ||
+            (calls >= 32u && (calls & 63u) == 0u);
         uint64_t sig = 0ull;
         const uint64_t t_commit = bm_cpu_now_ns();
         if (!need_ts) {
@@ -3255,8 +3428,9 @@ bm_status bm_gpu_img_resize(bm_gpu_img *eng, const bm_img_desc *src_desc,
         const uint32_t calls =
             (eng->track[2].key == key) ? eng->track[2].calls : 0u;
         const int need_ts =
-            (gpu_ns_out != NULL) || (calls >= 1u && calls < 5u) ||
-            (calls >= 5u && (calls & 63u) == 0u);
+            (gpu_ns_out != NULL) || (calls == 2u) || (calls == 4u) ||
+            (calls == 8u) || (calls == 16u) ||
+            (calls >= 32u && (calls & 63u) == 0u);
         uint64_t sig = 0ull;
         const uint64_t t_commit = bm_cpu_now_ns();
         if (!need_ts) {
@@ -3360,8 +3534,9 @@ bm_status bm_gpu_img_sobel(bm_gpu_img *eng, const bm_img_desc *src_desc,
         const uint32_t calls =
             (eng->track[3].key == key) ? eng->track[3].calls : 0u;
         const int need_ts =
-            (gpu_ns_out != NULL) || (calls >= 1u && calls < 5u) ||
-            (calls >= 5u && (calls & 63u) == 0u);
+            (gpu_ns_out != NULL) || (calls == 2u) || (calls == 4u) ||
+            (calls == 8u) || (calls == 16u) ||
+            (calls >= 32u && (calls & 63u) == 0u);
         uint64_t sig = 0ull;
         const uint64_t t_commit = bm_cpu_now_ns();
         if (!need_ts) {
@@ -3487,8 +3662,9 @@ bm_status bm_gpu_img_histogram(bm_gpu_img *eng, const bm_img_desc *src_desc,
         const uint32_t calls =
             (eng->track[4].key == key) ? eng->track[4].calls : 0u;
         const int need_ts =
-            (gpu_ns_out != NULL) || (calls >= 1u && calls < 5u) ||
-            (calls >= 5u && (calls & 63u) == 0u);
+            (gpu_ns_out != NULL) || (calls == 2u) || (calls == 4u) ||
+            (calls == 8u) || (calls == 16u) ||
+            (calls >= 32u && (calls & 63u) == 0u);
         uint64_t sig = 0ull;
         const uint64_t t_commit = bm_cpu_now_ns();
         if (!need_ts) {

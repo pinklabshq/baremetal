@@ -40,6 +40,75 @@ static uint32_t get_p_cores(void)
     return img_cached_p_cores;
 }
 
+// 4-slot mutex-protected reusable CPU scratch cache so hot repeated calls avoid
+// macOS MALLOC_LARGE mmap/munmap page-fault churn while remaining 100% TSan-safe.
+#define IMG_CPU_SCRATCH_SLOTS 4u
+
+typedef struct img_cpu_scratch_slot {
+    void *ptr;
+    size_t cap;
+    int in_use;
+} img_cpu_scratch_slot;
+
+static pthread_mutex_t g_img_scratch_lock = PTHREAD_MUTEX_INITIALIZER;
+static img_cpu_scratch_slot g_img_scratch[IMG_CPU_SCRATCH_SLOTS];
+
+static void *cpu_scratch_borrow(size_t bytes, int *slot_out)
+{
+    if (bytes == 0u) {
+        bytes = 64u;
+    }
+    *slot_out = -1;
+    // Cap cached buffers at 32 MiB so transient giant calls don't pin memory.
+    if (bytes <= 32u * 1024u * 1024u) {
+        pthread_mutex_lock(&g_img_scratch_lock);
+        for (uint32_t i = 0u; i < IMG_CPU_SCRATCH_SLOTS; i++) {
+            if (!g_img_scratch[i].in_use) {
+                if (g_img_scratch[i].cap < bytes) {
+                    size_t new_cap = bytes < 262144u ? 262144u : bytes;
+                    void *np = realloc(g_img_scratch[i].ptr, new_cap);
+                    if (np == NULL) {
+                        pthread_mutex_unlock(&g_img_scratch_lock);
+                        return NULL;
+                    }
+                    g_img_scratch[i].ptr = np;
+                    g_img_scratch[i].cap = new_cap;
+                }
+                g_img_scratch[i].in_use = 1;
+                *slot_out = (int)i;
+                void *res = g_img_scratch[i].ptr;
+                pthread_mutex_unlock(&g_img_scratch_lock);
+                return res;
+            }
+        }
+        pthread_mutex_unlock(&g_img_scratch_lock);
+    }
+    return malloc(bytes);
+}
+
+static void cpu_scratch_release(int slot, void *ptr)
+{
+    if (slot >= 0) {
+        pthread_mutex_lock(&g_img_scratch_lock);
+        g_img_scratch[slot].in_use = 0;
+        pthread_mutex_unlock(&g_img_scratch_lock);
+    } else {
+        free(ptr);
+    }
+}
+
+static __attribute__((destructor)) void cpu_img_scratch_cleanup(void)
+{
+    pthread_mutex_lock(&g_img_scratch_lock);
+    for (uint32_t i = 0u; i < IMG_CPU_SCRATCH_SLOTS; i++) {
+        free(g_img_scratch[i].ptr);
+        g_img_scratch[i].ptr = NULL;
+        g_img_scratch[i].cap = 0u;
+        g_img_scratch[i].in_use = 0;
+    }
+    pthread_mutex_unlock(&g_img_scratch_lock);
+}
+
 static inline size_t img_elem_bytes(bm_img_dtype dt)
 {
     switch (dt) {
@@ -832,7 +901,9 @@ bm_cpu_img_sep_conv2d_rows(const bm_img_desc *src_desc, const void *src,
         (size_t)(tile_w + 2u * radius) * ch + 32u;
     // Pad per-part stride to 128-byte cacheline multiple (32 floats)
     ring_floats = (ring_floats + 31u) & ~(size_t)31u;
-    float *pool = malloc((size_t)nt * ring_floats * sizeof(float));
+    int scratch_slot = -1;
+    float *pool = (float *)cpu_scratch_borrow(
+        (size_t)nt * ring_floats * sizeof(float), &scratch_slot);
     if (pool == NULL) {
         return BM_ERR_MEMORY;
     }
@@ -871,7 +942,7 @@ bm_cpu_img_sep_conv2d_rows(const bm_img_desc *src_desc, const void *src,
     } else {
         bm_sme_pool_run(sep_conv_worker, &ctx, nt);
     }
-    free(pool);
+    cpu_scratch_release(scratch_slot, pool);
     return BM_OK;
 }
 
@@ -2222,7 +2293,9 @@ bm_cpu_img_histogram_rows(const bm_img_desc *src_desc, const void *src,
     }
     uint32_t rows = row_end - row_start;
     uint32_t nt = choose_img_threads(threads, rows, src_desc->width, 16384u);
-    uint32_t *locals = malloc((size_t)nt * 4u * bins * sizeof(uint32_t));
+    int scratch_slot = -1;
+    uint32_t *locals = (uint32_t *)cpu_scratch_borrow(
+        (size_t)nt * 4u * bins * sizeof(uint32_t), &scratch_slot);
     if (locals == NULL) {
         return BM_ERR_MEMORY;
     }
@@ -2246,7 +2319,7 @@ bm_cpu_img_histogram_rows(const bm_img_desc *src_desc, const void *src,
             hist_out[b] += lt[b];
         }
     }
-    free(locals);
+    cpu_scratch_release(scratch_slot, locals);
     return BM_OK;
 }
 
