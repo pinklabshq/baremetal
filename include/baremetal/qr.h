@@ -115,6 +115,65 @@ bm_status bm_cpu_qr_tsqr_gels_f32(uint32_t m, uint32_t n, uint32_t nrhs,
                                   uint32_t ldb, float *x, uint32_t ldx,
                                   uint32_t threads);
 
+// ---------------------------------------------------------------------------
+// Metal GPU & Whole-Machine (GPU + CPU SME2 Lookahead) FP32 QR & TSQR Engine
+// ---------------------------------------------------------------------------
+
+typedef struct bm_gpu_qr bm_gpu_qr;
+
+// Reports whether (dtype, mode) is supported. Returns BM_ERR_UNSUPPORTED for
+// BM_QR_F64 on BM_QR_GPU or BM_QR_HETERO, and BM_ERR_ARG for invalid enums.
+bm_status bm_gpu_qr_supports(bm_qr_dtype dtype, bm_qr_mode mode);
+
+// Creates a thread-safe Metal GPU / whole-machine FP32 QR engine handle backed
+// purely by custom Metal shaders and baremetal CPU SME2/NEON kernels. device
+// and queue are bridged id<MTLDevice> and id<MTLCommandQueue> handles; either
+// or both may be NULL to use the default Metal device and a new command queue.
+bm_status bm_gpu_qr_create(void *device, void *queue, bm_qr_mode mode,
+                           bm_gpu_qr **out, char *message, size_t message_size);
+
+// Releases an engine handle created by bm_gpu_qr_create. Passing NULL is a
+// no-op.
+void bm_gpu_qr_free(bm_gpu_qr *eng);
+
+// Sets an explicit GPU trailing-update column fraction in (0, 1] for
+// BM_QR_HETERO, or restores automatic split calibration when gpu_frac <= 0.
+bm_status bm_gpu_qr_set_split(bm_gpu_qr *eng, float gpu_frac);
+
+// Computes FP32 Householder QR factorization A = Q * R in place in a_buf
+// (m x n, stride lda >= n), writing min(m, n) reflector weights into tau_buf.
+// Rejects MTLStorageModePrivate buffers with BM_ERR_ARG on BM_QR_CPU and
+// BM_QR_HETERO across every active buffer slot. Accepts MTLStorageModePrivate
+// on BM_QR_GPU and BM_QR_AUTO. If gpu_ns_out is non-NULL, stores GPU execution
+// nanoseconds (0.0 when executed purely on CPU). Thread-safe across callers.
+bm_status bm_gpu_qr_sgeqrf(bm_gpu_qr *eng, uint32_t m, uint32_t n, void *a_buf,
+                           uint32_t lda, void *tau_buf, double *gpu_ns_out);
+
+// Applies Q (BM_QR_NO_TRANS) or Q^T (BM_QR_TRANS) from the left in place to
+// c_buf (m x nrhs, ldc >= nrhs) using k <= m reflectors stored in a_buf
+// (m x k, lda >= k) and tau_buf (k floats). k == 0 is a valid identity no-op.
+bm_status bm_gpu_qr_sormqr(bm_gpu_qr *eng, bm_qr_trans trans, uint32_t m,
+                           uint32_t nrhs, uint32_t k, void *a_buf, uint32_t lda,
+                           void *tau_buf, void *c_buf, uint32_t ldc,
+                           double *gpu_ns_out);
+
+// Solves the overdetermined (m >= n) FP32 least-squares problem
+//   min_X ||A * X - B||_F
+// in place, overwriting a_buf and writing the n x nrhs solution X into the top
+// n rows of b_buf (m x nrhs, ldb >= nrhs). Returns BM_ERR_ARG for m < n or
+// invalid / private-on-CPU/HETERO buffers, and BM_ERR_RANGE if R is singular.
+bm_status bm_gpu_qr_sgels(bm_gpu_qr *eng, uint32_t m, uint32_t n, uint32_t nrhs,
+                          void *a_buf, uint32_t lda, void *b_buf, uint32_t ldb,
+                          double *gpu_ns_out);
+
+// Communication-avoiding FP32 Tall-Skinny QR (TSQR) for m >= n matrices. Reads
+// a_buf (m x n, lda >= n) without modifying it and writes the canonical n x n
+// upper-triangular factor R (non-negative diagonal, exact zeros below the
+// diagonal) into r_buf (ldr >= n).
+bm_status bm_gpu_qr_tsqr_f32(bm_gpu_qr *eng, uint32_t m, uint32_t n,
+                             void *a_buf, uint32_t lda, void *r_buf,
+                             uint32_t ldr, double *gpu_ns_out);
+
 #ifdef __cplusplus
 }
 #endif
