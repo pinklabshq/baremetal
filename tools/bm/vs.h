@@ -344,4 +344,13 @@ bm_status vs_img_prepare(const vs_request *request, vs_pair *pair,
 bm_status vs_dsp_prepare(const vs_request *request, vs_pair *pair,
                          char *message, size_t message_size);
 
+// Baremetal fused ML training and optimization cases (GPU online FP16
+// cross-entropy loss+dLogits, GPU and whole-machine GPU+CPU FP32 decoupled
+// AdamW, GPU atomic-free FlashAttention-2 backward, GPU persistent RMSNorm
+// backward, and GPU fused SwiGLU backward) raced head to head against Apple's
+// fastest passing MPSGraph (autograd and manual L1/L0/exL1/exL0 + .ev) and
+// 10-core Accelerate vDSP baselines.
+bm_status vs_train_prepare(const vs_request *request, vs_pair *pair,
+                           char *message, size_t message_size);
+
 #endif

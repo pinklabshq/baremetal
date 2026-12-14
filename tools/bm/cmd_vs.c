@@ -227,6 +227,16 @@ typedef struct vs_case {
 #define IMG_HETERO_HIST_U8_SIZES "1080x1920 2160x3840 4320x7680 6000x8000"
 #define IMG_HETERO_GAUSS_F32_SIZES                                             \
     "2160x3840x5 2160x3840x11 4320x7680x5 4320x7680x11"
+#define TRAIN_GPU_XENT_F16_SIZES                                               \
+    "64x128256 256x128256 512x128256 1024x32000"
+#define TRAIN_GPU_ADAMW_F32_SIZES "1048576 8388608 33554432 67108864"
+#define TRAIN_HETERO_ADAMW_F32_SIZES "8388608 16777216 33554432 67108864"
+#define TRAIN_GPU_SDPA_BWD_F16_SIZES                                           \
+    "8x512x128 8x1024x128 8x2048x128 4x4096x64"
+#define TRAIN_GPU_RMSNORM_BWD_F16_SIZES                                        \
+    "1024x4096 4096x4096 4096x8192 8192x4096"
+#define TRAIN_GPU_SWIGLU_BWD_F16_SIZES                                         \
+    "1024x14336 2048x14336 4096x14336 4096x8192"
 
 // One line per case. A case on another device brings its own prepare.
 static const vs_case cases[] = {
@@ -972,6 +982,41 @@ static const vs_case cases[] = {
      "16x480000x512x128 32x480000x512x128 64x480000x512x128 "
      "16x1440000x1024x128",
      "2x4096x256x32", vs_dsp_prepare},
+    // Whole-machine fused ML training and optimization ops: online FP16
+    // cross-entropy loss+dLogits, GPU and whole-machine GPU+CPU FP32 decoupled
+    // AdamW, atomic-free FlashAttention-2 backward, persistent RMSNorm
+    // backward, and fused SwiGLU backward raced against Apple's fastest passing
+    // MPSGraph (autograd & manual L1/L0/exL1/exL0 + .ev) and 10-core vDSP.
+    {"gpu.train.xent.f16",
+     "fastest passing of MPSGraph autograd and manual cross-entropy "
+     "(L1/L0/exL1/exL0 + .ev)",
+     "bm_gpu_train_xent (online FP16)", TRAIN_GPU_XENT_F16_SIZES, "16x256",
+     vs_train_prepare},
+    {"gpu.train.adamw.f32",
+     "fastest passing of MPSGraph AdamW (L1/L0/exL1/exL0 + .ev) and 10-core "
+     "Accelerate vDSP",
+     "bm_gpu_train_adamw (GPU FP32)", TRAIN_GPU_ADAMW_F32_SIZES, "4096",
+     vs_train_prepare},
+    {"train.hetero.adamw.f32",
+     "fastest passing single-device Apple baseline (MPSGraph AdamW + .ev and "
+     "10-core Accelerate vDSP)",
+     "bm_gpu_train_adamw (HETERO FP32)", TRAIN_HETERO_ADAMW_F32_SIZES, "65536",
+     vs_train_prepare},
+    {"gpu.train.sdpa_bwd.f16",
+     "fastest passing of MPSGraph SDPA autograd and manual backward "
+     "(L1/L0/exL1/exL0 + .ev)",
+     "bm_gpu_train_sdpa_bwd (atomic-free Flash-2 FP16)",
+     TRAIN_GPU_SDPA_BWD_F16_SIZES, "2x64x64", vs_train_prepare},
+    {"gpu.train.rmsnorm_bwd.f16",
+     "fastest passing of MPSGraph autograd and manual RMSNorm backward "
+     "(L1/L0/exL1/exL0 + .ev)",
+     "bm_gpu_train_rmsnorm_bwd (persistent FP16)",
+     TRAIN_GPU_RMSNORM_BWD_F16_SIZES, "32x256", vs_train_prepare},
+    {"gpu.train.swiglu_bwd.f16",
+     "fastest passing of MPSGraph autograd and manual SwiGLU backward "
+     "(L1/L0/exL1/exL0 + .ev)",
+     "bm_gpu_train_swiglu_bwd (fused FP16)", TRAIN_GPU_SWIGLU_BWD_F16_SIZES,
+     "32x256", vs_train_prepare},
 };
 
 #define CASE_COUNT (sizeof cases / sizeof cases[0])
