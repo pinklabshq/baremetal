@@ -296,7 +296,8 @@ if(NOT CMAKE_C_FLAGS MATCHES "-fsanitize" AND NOT BM_SANITIZE)
             $<TARGET_FILE:test_llm_bitnet> $<TARGET_FILE:test_i16gemm>
             $<TARGET_FILE:test_i16gemm_hetero> $<TARGET_FILE:test_moe>
             $<TARGET_FILE:test_llm_moe> $<TARGET_FILE:test_spec_decode>
-            $<TARGET_FILE:test_fft> $<TARGET_FILE:test_conv2d>)
+            $<TARGET_FILE:test_fft> $<TARGET_FILE:test_conv2d>
+            $<TARGET_FILE:test_sort>)
   set_tests_properties(sme_streaming_only PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 # The listings under tests/sme say the check itself works: it must reject SVE
@@ -659,3 +660,23 @@ target_link_libraries(test_conv2d PRIVATE
   "-framework Foundation")
 add_test(NAME conv2d_hw COMMAND test_conv2d hw)
 set_tests_properties(conv2d_hw PROPERTIES LABELS hw TIMEOUT 300)
+
+# Parallel radix sort, Top-K, and prefix scan checks cover descriptor and
+# overflow validation, exact key bijections, stability and lowest-index
+# tie-breaking across U32/I32/F32, adversarial duplicates and extreme floats,
+# in-place parity, partial batch slicing with guard canaries, and 4-thread CPU
+# TSan stress (non-hw); sort_hw covers single-TG and multi-block GPU kernels up
+# to 16M and 32x128256 Top-K, non-zero byte offsets with guard canaries, Apple
+# MPSGraph parity, whole-machine hetero/auto parity, strict private/undersized
+# buffer checks, and 4-caller shared-handle TSan concurrency stress.
+bm_add_test(test_sort SOURCES test_sort.m)
+target_compile_options(test_sort PRIVATE
+  $<$<COMPILE_LANGUAGE:OBJC>:-fobjc-arc>)
+target_link_libraries(test_sort PRIVATE
+  "-framework Metal"
+  "-framework MetalPerformanceShaders"
+  "-framework MetalPerformanceShadersGraph"
+  "-framework Accelerate"
+  "-framework Foundation")
+add_test(NAME sort_hw COMMAND test_sort hw)
+set_tests_properties(sort_hw PROPERTIES LABELS hw TIMEOUT 180)
