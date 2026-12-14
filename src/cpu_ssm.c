@@ -3,6 +3,7 @@
 #include <arm_sme.h>
 #include <math.h>
 #include <pthread.h>
+#include <pthread/qos.h>
 #include <stdatomic.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -20,7 +21,6 @@
 #define SSM_FACT_DA_LIMIT -16.0f
 #define SSM_FACT_X_LIMIT 1.0e18f
 #define SSM_CONV_C_TILE 256u
-#define SSM_GROUP_CHUNK_STRIP 8u
 
 // ============================================================================
 // Helpers: P-Core Count, Alignment, Overflow, Aliasing, FP16, NEON Math
@@ -72,6 +72,83 @@ static void *alloc128(size_t bytes)
         return NULL;
     }
     return p;
+}
+
+// Mutex-guarded reusable scratch pool (up to 4 concurrent callers) to avoid
+// per-call mmap/page-fault overhead while remaining 100% TSan-clean.
+#define SSM_CPU_POOL_SLOTS 4
+typedef struct ssm_cpu_pool_slot {
+    uint8_t *ptr;
+    size_t cap;
+    int in_use;
+} ssm_cpu_pool_slot;
+
+static pthread_mutex_t g_cpu_pool_lock = PTHREAD_MUTEX_INITIALIZER;
+static ssm_cpu_pool_slot g_cpu_pool[SSM_CPU_POOL_SLOTS];
+
+static uint8_t *cpu_scratch_acquire(size_t bytes, int *slot_out)
+{
+    const size_t need = bytes > 0u ? align128(bytes) : 128u;
+    int slot = -1;
+    uint8_t *p = NULL;
+    size_t cap = 0u;
+    pthread_mutex_lock(&g_cpu_pool_lock);
+    for (int i = 0; i < SSM_CPU_POOL_SLOTS; i++) {
+        if (!g_cpu_pool[i].in_use) {
+            g_cpu_pool[i].in_use = 1;
+            slot = i;
+            p = g_cpu_pool[i].ptr;
+            cap = g_cpu_pool[i].cap;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_cpu_pool_lock);
+
+    if (slot >= 0) {
+        if (cap < need) {
+            uint8_t *np = (uint8_t *)alloc128(need);
+            if (np == NULL) {
+                pthread_mutex_lock(&g_cpu_pool_lock);
+                g_cpu_pool[slot].in_use = 0;
+                pthread_mutex_unlock(&g_cpu_pool_lock);
+                *slot_out = -1;
+                return NULL;
+            }
+            free(p);
+            p = np;
+            pthread_mutex_lock(&g_cpu_pool_lock);
+            g_cpu_pool[slot].ptr = p;
+            g_cpu_pool[slot].cap = need;
+            pthread_mutex_unlock(&g_cpu_pool_lock);
+        }
+        *slot_out = slot;
+        return p;
+    }
+    *slot_out = -1;
+    return (uint8_t *)alloc128(need);
+}
+
+static void cpu_scratch_release(uint8_t *ptr, int slot)
+{
+    if (slot >= 0) {
+        pthread_mutex_lock(&g_cpu_pool_lock);
+        g_cpu_pool[slot].in_use = 0;
+        pthread_mutex_unlock(&g_cpu_pool_lock);
+    } else {
+        free(ptr);
+    }
+}
+
+__attribute__((destructor)) static void ssm_cpu_pool_fini(void)
+{
+    pthread_mutex_lock(&g_cpu_pool_lock);
+    for (int i = 0; i < SSM_CPU_POOL_SLOTS; i++) {
+        free(g_cpu_pool[i].ptr);
+        g_cpu_pool[i].ptr = NULL;
+        g_cpu_pool[i].cap = 0u;
+        g_cpu_pool[i].in_use = 0;
+    }
+    pthread_mutex_unlock(&g_cpu_pool_lock);
 }
 
 static int ranges_overlap(const void *a, size_t ab, const void *b, size_t bb)
@@ -174,10 +251,15 @@ static inline float32x4_t neon_siluf4(float32x4_t z)
     const float32x4_t one = vdupq_n_f32(1.0f);
     const float32x4_t zero = vdupq_n_f32(0.0f);
     float32x4_t e = neon_expf4(vnegq_f32(vabsq_f32(z)));
+    float32x4_t num = vbslq_f32(vcgeq_f32(z, zero), z, vmulq_f32(z, e));
+    // denom = 1 + exp(-|z|) is strictly in [1.0, 2.0]: 2 Newton-Raphson steps
+    // refine vrecpeq_f32 to full float32 precision (~2^-32 rel err) using
+    // fully pipelined NEON pipes instead of non-pipelined fdiv.
     float32x4_t denom = vaddq_f32(one, e);
-    float32x4_t ypos = vdivq_f32(z, denom);
-    float32x4_t yneg = vdivq_f32(vmulq_f32(z, e), denom);
-    return vbslq_f32(vcgeq_f32(z, zero), ypos, yneg);
+    float32x4_t r = vrecpeq_f32(denom);
+    r = vmulq_f32(vrecpsq_f32(denom, r), r);
+    r = vmulq_f32(vrecpsq_f32(denom, r), r);
+    return vmulq_f32(num, r);
 }
 
 static inline float silu_scalar(float z)
@@ -413,22 +495,37 @@ static bm_status validate_conv1d_ptrs(const bm_ssm_conv1d_desc *desc,
     } while (0)
 
 static inline __attribute__((always_inline)) void
-fmopa_32x32(const float *ap, const float *bp, float *C, uint32_t ldc,
-            uint32_t K, int accum) __arm_streaming __arm_inout("za")
+load_za_32x32(const float *C, uint32_t ldc) __arm_streaming __arm_inout("za")
+{
+    const svbool_t all = svptrue_b32();
+    for (uint32_t r = 0u; r < SSM_SME_TILE; r++) {
+        svld1_hor_za32(0, r, all, C + (size_t)r * ldc);
+        svld1_hor_za32(1, r, all, C + (size_t)r * ldc + SSM_SME_TILE);
+        svld1_hor_za32(2, r, all, C + (size_t)(r + SSM_SME_TILE) * ldc);
+        svld1_hor_za32(3, r, all,
+                       C + (size_t)(r + SSM_SME_TILE) * ldc + SSM_SME_TILE);
+    }
+}
+
+static inline __attribute__((always_inline)) void
+drain_za_32x32(float *C, uint32_t ldc) __arm_streaming __arm_inout("za")
+{
+    const svbool_t all = svptrue_b32();
+    for (uint32_t r = 0u; r < SSM_SME_TILE; r++) {
+        svst1_hor_za32(0, r, all, C + (size_t)r * ldc);
+        svst1_hor_za32(1, r, all, C + (size_t)r * ldc + SSM_SME_TILE);
+        svst1_hor_za32(2, r, all, C + (size_t)(r + SSM_SME_TILE) * ldc);
+        svst1_hor_za32(3, r, all,
+                       C + (size_t)(r + SSM_SME_TILE) * ldc + SSM_SME_TILE);
+    }
+}
+
+static inline __attribute__((always_inline)) void
+fmopa_32x32_accum(const float *ap, const float *bp, uint32_t K) __arm_streaming
+    __arm_inout("za")
 {
     const svbool_t all = svptrue_b32();
     const svcount_t full = svptrue_c32();
-    if (accum) {
-        for (uint32_t r = 0u; r < SSM_SME_TILE; r++) {
-            svld1_hor_za32(0, r, all, C + (size_t)r * ldc);
-            svld1_hor_za32(1, r, all, C + (size_t)r * ldc + SSM_SME_TILE);
-            svld1_hor_za32(2, r, all, C + (size_t)(r + SSM_SME_TILE) * ldc);
-            svld1_hor_za32(3, r, all,
-                           C + (size_t)(r + SSM_SME_TILE) * ldc + SSM_SME_TILE);
-        }
-    } else {
-        svzero_za();
-    }
     uint32_t p = 0u;
     if (K >= 4u) {
         svfloat32x4_t zn0 = svld1_f32_x4(full, ap);
@@ -464,13 +561,19 @@ fmopa_32x32(const float *ap, const float *bp, float *C, uint32_t ldc,
         svfloat32x2_t zm = svld1_f32_x2(full, bp + (size_t)p * 32u);
         SSM_SQ_STEP(svget2(zn, 0), svget2(zn, 1), svget2(zm, 0), svget2(zm, 1));
     }
-    for (uint32_t r = 0u; r < SSM_SME_TILE; r++) {
-        svst1_hor_za32(0, r, all, C + (size_t)r * ldc);
-        svst1_hor_za32(1, r, all, C + (size_t)r * ldc + SSM_SME_TILE);
-        svst1_hor_za32(2, r, all, C + (size_t)(r + SSM_SME_TILE) * ldc);
-        svst1_hor_za32(3, r, all,
-                       C + (size_t)(r + SSM_SME_TILE) * ldc + SSM_SME_TILE);
+}
+
+static inline __attribute__((always_inline)) void
+fmopa_32x32(const float *ap, const float *bp, float *C, uint32_t ldc,
+            uint32_t K, int accum) __arm_streaming __arm_inout("za")
+{
+    if (accum) {
+        load_za_32x32(C, ldc);
+    } else {
+        svzero_za();
     }
+    fmopa_32x32_accum(ap, bp, K);
+    drain_za_32x32(C, ldc);
 }
 
 static inline __attribute__((always_inline)) void
@@ -560,49 +663,6 @@ static void sme_group_prep_chunk(uint32_t Qp, uint32_t Np, const float *C_raw,
         }
         pack_a32(CB_raw + (size_t)i0 * Qp, Qp, i0 + SSM_SME_SQ,
                  CB_pack + (size_t)(i0 / SSM_SME_SQ) * Qp * SSM_SME_SQ);
-    }
-}
-
-// Factorized zero-exp single-entry streaming pass for one chunk of one head:
-//   Y_unscaled = C_pack @ H_prev^T + tril(CB_pack) @ X_hat_pack
-//   H_prev     = cdec * (H_prev + X_hat_pack^T_as_A @ B_pack)
-// X_hat_pack [Pp/32, Qp, 32] serves identically as B-pack of X_hat and A-pack
-// of X_hat^T. Qp, Pp, Np are multiples of 32.
-__arm_locally_streaming __arm_new("za")
-static void sme_head_chunk_factorized(uint32_t Qp, uint32_t Pp, uint32_t Np,
-                                      const float *C_pack, const float *B_pack,
-                                      const float *CB_pack,
-                                      const float *X_hat_pack, float cdec,
-                                      float *H_prev, float *Y_unscaled,
-                                      float *h_strip)
-{
-    const svbool_t all = svptrue_b32();
-    const svcount_t full = svptrue_c32();
-    for (uint32_t p0 = 0u; p0 < Pp; p0 += SSM_SME_SQ) {
-        pack_a32(H_prev + (size_t)p0 * Np, Np, Np, h_strip);
-        const float *xh = X_hat_pack + (size_t)(p0 / SSM_SME_SQ) * Qp * SSM_SME_SQ;
-        for (uint32_t q0 = 0u; q0 < Qp; q0 += SSM_SME_SQ) {
-            float *yc = Y_unscaled + (size_t)q0 * Pp + p0;
-            fmopa_32x32(C_pack + (size_t)(q0 / SSM_SME_SQ) * Np * SSM_SME_SQ,
-                        h_strip, yc, Pp, Np, 0);
-            fmopa_32x32(CB_pack + (size_t)(q0 / SSM_SME_SQ) * Qp * SSM_SME_SQ,
-                        xh, yc, Pp, q0 + SSM_SME_SQ, 1);
-        }
-    }
-    const svfloat32_t vdec = svdup_f32(cdec);
-    for (uint32_t p0 = 0u; p0 < Pp; p0 += SSM_SME_SQ) {
-        const float *xh = X_hat_pack + (size_t)(p0 / SSM_SME_SQ) * Qp * SSM_SME_SQ;
-        for (uint32_t n0 = 0u; n0 < Np; n0 += SSM_SME_SQ) {
-            float *hc = H_prev + (size_t)p0 * Np + n0;
-            fmopa_32x32(xh, B_pack + (size_t)(n0 / SSM_SME_SQ) * Qp * SSM_SME_SQ,
-                        hc, Np, Qp, 1);
-            for (uint32_t r = 0u; r < SSM_SME_SQ; r++) {
-                svfloat32x2_t hv = svld1_f32_x2(full, hc + (size_t)r * Np);
-                svst1_f32_x2(full, hc + (size_t)r * Np,
-                             svcreate2(svmul_f32_x(all, svget2(hv, 0), vdec),
-                                       svmul_f32_x(all, svget2(hv, 1), vdec)));
-            }
-        }
     }
 }
 
@@ -763,39 +823,6 @@ static void ssd_head_seq_neon(const bm_ssm_ssd_desc *desc, uint32_t b_idx,
 // and arbitrary contiguous head-slice [bh_begin, bh_end) for BM_SSM_HETERO)
 // ============================================================================
 
-static void gather_bc_chunk_padded(const void *B_in, const void *C_in,
-                                   bm_ssm_dtype dtype, uint32_t b_idx,
-                                   uint32_t g_idx, uint32_t L, uint32_t G,
-                                   uint32_t N, uint32_t t0, uint32_t Qc,
-                                   uint32_t Qp, uint32_t Np, float *B_raw,
-                                   float *C_raw)
-{
-    for (uint32_t i = 0u; i < Qc; i++) {
-        const size_t src = (((size_t)b_idx * L + (t0 + i)) * G + g_idx) * N;
-        float *bd = B_raw + (size_t)i * Np;
-        float *cd = C_raw + (size_t)i * Np;
-        uint32_t n = 0u;
-        for (; n + 4u <= N; n += 4u) {
-            vst1q_f32(bd + n, load4_f32(B_in, src + n, dtype));
-            vst1q_f32(cd + n, load4_f32(C_in, src + n, dtype));
-        }
-        for (; n < N; n++) {
-            bd[n] = load1_f32(B_in, src + n, dtype);
-            cd[n] = load1_f32(C_in, src + n, dtype);
-        }
-        for (uint32_t np = N; np < Np; np++) {
-            bd[np] = 0.0f;
-            cd[np] = 0.0f;
-        }
-    }
-    if (Qc < Qp) {
-        memset(B_raw + (size_t)Qc * Np, 0,
-               (size_t)(Qp - Qc) * Np * sizeof(float));
-        memset(C_raw + (size_t)Qc * Np, 0,
-               (size_t)(Qp - Qc) * Np * sizeof(float));
-    }
-}
-
 static void load_state_padded(const float *state_in, size_t bh_global,
                               uint32_t P, uint32_t N, uint32_t Pp, uint32_t Np,
                               float *H_pad)
@@ -837,166 +864,198 @@ static void store_state_padded(float *state_out, size_t bh_global, uint32_t P,
     }
 }
 
-static void run_head_chunk_cpu(const bm_ssm_ssd_desc *desc, uint32_t b_idx,
-                               uint32_t h_idx, uint32_t t0, uint32_t Qc,
-                               uint32_t Qp, uint32_t Pp, uint32_t Np,
-                               const void *x, const float *dt, const float *a,
-                               const float *d, const float *dt_bias,
-                               const void *z, void *y, const float *C_pack,
-                               const float *B_pack, const float *CB_raw,
-                               const float *CB_pack, float *H_pad,
-                               float *x_pack0, float *x_pack1, float *y_tmp0,
-                               float *y_tmp1, float *m_tmp, float *strip_tmp)
+// Dynamic-claiming continuous streaming Dual-SME2 pass over all factorized
+// heads in [0, hh_cnt) for one chunk: enters streaming mode ONCE per chunk per
+// P-core worker, balances both SME2 clusters via atomic_fetch_add, and uses
+// alias-breaking +32-float head strides so X_hat, Y, and H never hit L1D Set 0.
+__arm_locally_streaming __arm_new("za")
+static void sme_claim_heads_factorized(
+    uint32_t hh_cnt, uint32_t h_lo, uint32_t Hg, uint32_t g_first, uint32_t Qp,
+    uint32_t Pp, uint32_t Np, size_t qn_stride, size_t qq_stride,
+    size_t qp_stride, size_t pn_stride, int has_h, _Atomic uint32_t *next_hh,
+    const uint8_t *use_fact, const _Atomic uint32_t *x_ovf,
+    const float *cdec_c, const float *C_pack_all, const float *B_pack_all,
+    const float *CB_pack_all, const float *X_hat_all, float *H_all,
+    float *Y_all, float *h_strip)
 {
+    const svbool_t all = svptrue_b32();
+    const svcount_t full = svptrue_c32();
+
+    for (;;) {
+        const uint32_t hh =
+            atomic_fetch_add_explicit(next_hh, 1u, memory_order_relaxed);
+        if (hh >= hh_cnt) {
+            break;
+        }
+        if (!use_fact[hh] ||
+            atomic_load_explicit(&x_ovf[hh], memory_order_relaxed) != 0u) {
+            continue;
+        }
+        const uint32_t g_rel = ((h_lo + hh) / Hg) - g_first;
+        const float *C_pack = C_pack_all + (size_t)g_rel * qn_stride;
+        const float *B_pack = B_pack_all + (size_t)g_rel * qn_stride;
+        const float *CB_pack = CB_pack_all + (size_t)g_rel * qq_stride;
+        const float *X_hat = X_hat_all + (size_t)hh * qp_stride;
+        float *H_prev = H_all + (size_t)hh * pn_stride;
+        float *Y_unsc = Y_all + (size_t)hh * qp_stride;
+
+        for (uint32_t p0 = 0u; p0 < Pp; p0 += SSM_SME_SQ) {
+            if (has_h) {
+                pack_a32(H_prev + (size_t)p0 * Np, Np, Np, h_strip);
+            }
+            const float *xh =
+                X_hat + (size_t)(p0 / SSM_SME_SQ) * Qp * SSM_SME_SQ;
+            for (uint32_t q0 = 0u; q0 < Qp; q0 += SSM_SME_SQ) {
+                svzero_za();
+                if (has_h) {
+                    fmopa_32x32_accum(
+                        C_pack + (size_t)(q0 / SSM_SME_SQ) * Np * SSM_SME_SQ,
+                        h_strip, Np);
+                }
+                fmopa_32x32_accum(
+                    CB_pack + (size_t)(q0 / SSM_SME_SQ) * Qp * SSM_SME_SQ, xh,
+                    q0 + SSM_SME_SQ);
+                drain_za_32x32(Y_unsc + (size_t)q0 * Pp + p0, Pp);
+            }
+        }
+
+        const svfloat32_t vdec = svdup_f32(cdec_c[hh]);
+        for (uint32_t p0 = 0u; p0 < Pp; p0 += SSM_SME_SQ) {
+            const float *xh =
+                X_hat + (size_t)(p0 / SSM_SME_SQ) * Qp * SSM_SME_SQ;
+            for (uint32_t n0 = 0u; n0 < Np; n0 += SSM_SME_SQ) {
+                float *hc = H_prev + (size_t)p0 * Np + n0;
+                fmopa_32x32(xh,
+                            B_pack + (size_t)(n0 / SSM_SME_SQ) * Qp * SSM_SME_SQ,
+                            hc, Np, Qp, has_h);
+                for (uint32_t r = 0u; r < SSM_SME_SQ; r++) {
+                    svfloat32x2_t hv = svld1_f32_x2(full, hc + (size_t)r * Np);
+                    svst1_f32_x2(
+                        full, hc + (size_t)r * Np,
+                        svcreate2(svmul_f32_x(all, svget2(hv, 0), vdec),
+                                  svmul_f32_x(all, svget2(hv, 1), vdec)));
+                }
+            }
+        }
+    }
+}
+
+// Decoupled 2-Pass Contiguous-t (all-core NEON work-stealing) + Dedicated
+// Dual-SME2 (P-core work-stealing) Chunked SSD Engine. Zero spin-barriers:
+//   Pass A (all cores): dynamic 8-step contiguous-t Y(c-1) epilogue & X_hat(c)
+//                       gather overlapped with P-core SME2 CB(c) prep (1x!).
+//   Pass B (<=8 P-cores): dynamic Dual-SME2 FMOPA over L2-resident head tile,
+//                         leaving >=2 P-cores free for OS/Metal GPU driver.
+#define SSM_CPU_HEAD_TILE 80u
+#define SSM_CPU_K_WIN 32u
+#define SSM_Q_STRIP 8u
+
+typedef struct ssd_cm_job {
+    const bm_ssm_ssd_desc *desc;
+    const void *x;
+    const float *dt;
+    const float *a;
+    const void *b;
+    const void *c;
+    const float *d;
+    const float *dt_bias;
+    const void *z;
+    const float *state_in;
+    void *y;
+    float *state_out;
+    uint32_t b_idx;
+    uint32_t h_lo;
+    uint32_t hh_cnt;
+    uint32_t g_first;
+    uint32_t g_cnt;
+    uint32_t max_hh;
+    uint32_t Q;
+    uint32_t Qp;
+    uint32_t Pp;
+    uint32_t Np;
+    uint32_t K;
+    uint32_t c_win;
+    uint32_t w_len;
+    uint32_t wc;
+    uint32_t n_strips;
+    uint32_t sme_parts;
+    size_t qn_stride;
+    size_t qq_stride;
+    size_t qp_stride;
+    size_t pn_stride;
+
+    float *H_all;
+    float *X_hat_all;
+    float *Y_all;
+    float *C_raw_all;
+    float *B_raw_all;
+    float *C_pack_all;
+    float *B_pack_all;
+    float *CB_raw_all;
+    float *CB_pack_all;
+    float *epos_win;
+    float *eneg_dt_win;
+    float *cdec_win;
+    uint8_t *use_fact_win;
+    _Atomic uint32_t *x_ovf[2];
+    uint8_t *worker_scratch;
+    size_t worker_stride;
+
+    _Atomic uint32_t next_g;
+    _Atomic uint32_t next_qs;
+    _Atomic uint32_t next_hh;
+    _Atomic uint32_t next_fb;
+    _Atomic uint32_t has_segsum;
+    _Atomic uint32_t oom;
+} ssd_cm_job;
+
+static void ssd_cm_segsum_fallback(ssd_cm_job *job, uint32_t hh, uint32_t t0,
+                                   uint32_t Qc, const float *epos, float cdec,
+                                   float *strip_tmp)
+{
+    const bm_ssm_ssd_desc *desc = job->desc;
     const uint32_t L = desc->seq_len;
     const uint32_t H = desc->nheads;
     const uint32_t P = desc->headdim;
+    const uint32_t Hg = H / desc->ngroups;
+    const uint32_t Qp = job->Qp;
+    const uint32_t Pp = job->Pp;
+    const uint32_t Np = job->Np;
     const bm_ssm_dtype dtype = desc->dtype;
-    const float ah = a[h_idx];
-    const float dh = d != NULL ? d[h_idx] : 0.0f;
-    const float bh_bias = dt_bias != NULL ? dt_bias[h_idx] : 0.0f;
+    const uint32_t b_idx = job->b_idx;
+    const uint32_t h_idx = job->h_lo + hh;
+    const uint32_t g_rel = (h_idx / Hg) - job->g_first;
+    const float ah = job->a[h_idx];
+    const float dh = job->d != NULL ? job->d[h_idx] : 0.0f;
+    const float bhb = job->dt_bias != NULL ? job->dt_bias[h_idx] : 0.0f;
+
+    const float *C_pack = job->C_pack_all + (size_t)g_rel * job->qn_stride;
+    const float *B_pack = job->B_pack_all + (size_t)g_rel * job->qn_stride;
+    const float *CB_raw = job->CB_raw_all + (size_t)g_rel * job->qq_stride;
+    float *H_pad = job->H_all + (size_t)hh * job->pn_stride;
+
+    const size_t sz_qp = align128((size_t)Qp * Pp * sizeof(float));
+    const size_t sz_qq = align128((size_t)Qp * Qp * sizeof(float));
+    uint8_t *tmp = (uint8_t *)alloc128(4u * sz_qp + sz_qq);
+    if (tmp == NULL) {
+        atomic_store_explicit(&job->oom, 1u, memory_order_relaxed);
+        return;
+    }
+    float *x_pack0 = (float *)tmp;
+    float *x_pack1 = (float *)(tmp + sz_qp);
+    float *y_tmp0 = (float *)(tmp + 2u * sz_qp);
+    float *y_tmp1 = (float *)(tmp + 3u * sz_qp);
+    float *m_tmp = (float *)(tmp + 4u * sz_qp);
 
     float dtv[BM_SSM_MAX_CHUNK_SIZE];
     float da[BM_SSM_MAX_CHUNK_SIZE];
-    float cs[BM_SSM_MAX_CHUNK_SIZE];
-    float epos[BM_SSM_MAX_CHUNK_SIZE];
-    float eneg_dt[BM_SSM_MAX_CHUNK_SIZE];
-
-    float s = 0.0f;
-    float min_cs = 0.0f;
-    float max_cs = 0.0f;
-    float min_da = 0.0f;
     for (uint32_t i = 0u; i < Qc; i++) {
         const size_t dto = ((size_t)b_idx * L + (t0 + i)) * H + h_idx;
-        const float dv = dt_proc_scalar(dt[dto], bh_bias, desc->flags,
-                                        desc->dt_min, desc->dt_max);
-        const float dav = dv * ah;
-        dtv[i] = dv;
-        da[i] = dav;
-        s += dav;
-        cs[i] = s;
-        if (s < min_cs) {
-            min_cs = s;
-        }
-        if (s > max_cs) {
-            max_cs = s;
-        }
-        if (dav < min_da) {
-            min_da = dav;
-        }
-    }
-    for (uint32_t i = Qc; i < Qp; i++) {
-        dtv[i] = 0.0f;
-        da[i] = 0.0f;
-        cs[i] = s;
+        dtv[i] = dt_proc_scalar(job->dt[dto], bhb, desc->flags, desc->dt_min,
+                                desc->dt_max);
+        da[i] = dtv[i] * ah;
     }
 
-    int use_factorized = (min_cs >= -SSM_FACT_CS_LIMIT &&
-                          max_cs <= SSM_FACT_CS_LIMIT &&
-                          min_da >= SSM_FACT_DA_LIMIT);
-
-    // Check max |x| only for FP32 when factorized is candidate (FP16 max is
-    // 65504, so 65504 * exp(20) = 3.2e13 << 3.4e38 is always overflow-free).
-    if (use_factorized && dtype == BM_SSM_F32) {
-        const float *xf = (const float *)x;
-        float32x4_t vmax = vdupq_n_f32(0.0f);
-        for (uint32_t q = 0u; q < Qc; q++) {
-            const float *xr =
-                xf + (((size_t)b_idx * L + (t0 + q)) * H + h_idx) * P;
-            uint32_t p = 0u;
-            for (; p + 4u <= P; p += 4u) {
-                vmax = vmaxq_f32(vmax, vabsq_f32(vld1q_f32(xr + p)));
-            }
-            for (; p < P; p++) {
-                float ax = fabsf(xr[p]);
-                if (ax > SSM_FACT_X_LIMIT) {
-                    use_factorized = 0;
-                    break;
-                }
-            }
-            if (!use_factorized) {
-                break;
-            }
-        }
-        if (use_factorized && vmaxvq_f32(vmax) > SSM_FACT_X_LIMIT) {
-            use_factorized = 0;
-        }
-    }
-
-    for (uint32_t i = 0u; i < Qp; i += 4u) {
-        vst1q_f32(epos + i, neon_expf4(vld1q_f32(cs + i)));
-    }
-    const float cdec = epos[Qc - 1u];
-
-    if (use_factorized) {
-        for (uint32_t i = 0u; i < Qp; i += 4u) {
-            vst1q_f32(eneg_dt + i,
-                      vdivq_f32(vld1q_f32(dtv + i), vld1q_f32(epos + i)));
-        }
-        // Pack X_hat[p0/32][q*32 + pp] directly in NEON
-        for (uint32_t p0 = 0u; p0 < Pp; p0 += SSM_SME_SQ) {
-            float *strip =
-                x_pack0 + (size_t)(p0 / SSM_SME_SQ) * Qp * SSM_SME_SQ;
-            const uint32_t plen = P > p0 ? (P - p0 < SSM_SME_SQ ? P - p0 : SSM_SME_SQ) : 0u;
-            for (uint32_t q = 0u; q < Qc; q++) {
-                const size_t xbase =
-                    (((size_t)b_idx * L + (t0 + q)) * H + h_idx) * P + p0;
-                const float32x4_t vs = vdupq_n_f32(eneg_dt[q]);
-                float *dst = strip + (size_t)q * SSM_SME_SQ;
-                uint32_t pp = 0u;
-                for (; pp + 4u <= plen; pp += 4u) {
-                    vst1q_f32(dst + pp,
-                              vmulq_f32(load4_f32(x, xbase + pp, dtype), vs));
-                }
-                for (; pp < plen; pp++) {
-                    dst[pp] = load1_f32(x, xbase + pp, dtype) * eneg_dt[q];
-                }
-                for (; pp < SSM_SME_SQ; pp++) {
-                    dst[pp] = 0.0f;
-                }
-            }
-            if (Qc < Qp) {
-                memset(strip + (size_t)Qc * SSM_SME_SQ, 0,
-                       (size_t)(Qp - Qc) * SSM_SME_SQ * sizeof(float));
-            }
-        }
-
-        sme_head_chunk_factorized(Qp, Pp, Np, C_pack, B_pack, CB_pack, x_pack0,
-                                  cdec, H_pad, y_tmp0, strip_tmp);
-
-        const float32x4_t vdh = vdupq_n_f32(dh);
-        for (uint32_t i = 0u; i < Qc; i++) {
-            const size_t ybase =
-                (((size_t)b_idx * L + (t0 + i)) * H + h_idx) * P;
-            const float *yr = y_tmp0 + (size_t)i * Pp;
-            const float ea = epos[i];
-            const float32x4_t vea = vdupq_n_f32(ea);
-            uint32_t p = 0u;
-            for (; p + 4u <= P; p += 4u) {
-                float32x4_t v = vmulq_f32(vld1q_f32(yr + p), vea);
-                if (d != NULL) {
-                    v = vfmaq_f32(v, vdh, load4_f32(x, ybase + p, dtype));
-                }
-                if (z != NULL) {
-                    v = vmulq_f32(v, neon_siluf4(load4_f32(z, ybase + p, dtype)));
-                }
-                store4_f32(y, ybase + p, v, dtype);
-            }
-            for (; p < P; p++) {
-                float v = yr[p] * ea;
-                if (d != NULL) {
-                    v = fmaf(dh, load1_f32(x, ybase + p, dtype), v);
-                }
-                if (z != NULL) {
-                    v *= silu_scalar(load1_f32(z, ybase + p, dtype));
-                }
-                store1_f32(y, ybase + p, v, dtype);
-            }
-        }
-        return;
-    }
-
-    // Overflow-safe exact backwards segsum path (handles dA = -20, -100, etc.)
     float ts[BM_SSM_MAX_CHUNK_SIZE];
     float bsum = 0.0f;
     for (uint32_t jj = Qc; jj > 0u; jj--) {
@@ -1013,12 +1072,11 @@ static void run_head_chunk_cpu(const bm_ssm_ssd_desc *desc, uint32_t b_idx,
         ts[j] = 0.0f;
     }
 
-    // Build M_c[i, j] = CB_raw[i, j] * exp(segsum(i, j)) via exact backwards sum
     for (uint32_t i = 0u; i < Qc; i++) {
         float *mr = m_tmp + (size_t)i * Qp;
         const float *cbr = CB_raw + (size_t)i * Qp;
         float rsum = 0.0f;
-        mr[i] = cbr[i]; // exp(0) == 1.0f exactly
+        mr[i] = cbr[i];
         for (uint32_t jj = i; jj > 0u; jj--) {
             const uint32_t j = jj - 1u;
             rsum += da[j + 1u];
@@ -1042,11 +1100,11 @@ static void run_head_chunk_cpu(const bm_ssm_ssd_desc *desc, uint32_t b_idx,
                (size_t)(Qp - Qc) * Qp * sizeof(float));
     }
 
-    // Pack X_dt (x_pack0) and X_sc (x_pack1)
     for (uint32_t p0 = 0u; p0 < Pp; p0 += SSM_SME_SQ) {
         float *s_dt = x_pack0 + (size_t)(p0 / SSM_SME_SQ) * Qp * SSM_SME_SQ;
         float *s_sc = x_pack1 + (size_t)(p0 / SSM_SME_SQ) * Qp * SSM_SME_SQ;
-        const uint32_t plen = P > p0 ? (P - p0 < SSM_SME_SQ ? P - p0 : SSM_SME_SQ) : 0u;
+        const uint32_t plen =
+            P > p0 ? (P - p0 < SSM_SME_SQ ? P - p0 : SSM_SME_SQ) : 0u;
         for (uint32_t q = 0u; q < Qc; q++) {
             const size_t xbase =
                 (((size_t)b_idx * L + (t0 + q)) * H + h_idx) * P + p0;
@@ -1056,12 +1114,12 @@ static void run_head_chunk_cpu(const bm_ssm_ssd_desc *desc, uint32_t b_idx,
             float *dsc = s_sc + (size_t)q * SSM_SME_SQ;
             uint32_t pp = 0u;
             for (; pp + 4u <= plen; pp += 4u) {
-                float32x4_t xv = load4_f32(x, xbase + pp, dtype);
+                float32x4_t xv = load4_f32(job->x, xbase + pp, dtype);
                 vst1q_f32(ddt + pp, vmulq_f32(xv, vdt));
                 vst1q_f32(dsc + pp, vmulq_f32(xv, vts));
             }
             for (; pp < plen; pp++) {
-                float xv = load1_f32(x, xbase + pp, dtype);
+                float xv = load1_f32(job->x, xbase + pp, dtype);
                 ddt[pp] = xv * dtv[q];
                 dsc[pp] = xv * ts[q];
             }
@@ -1092,275 +1150,413 @@ static void run_head_chunk_cpu(const bm_ssm_ssd_desc *desc, uint32_t b_idx,
         for (; p + 4u <= P; p += 4u) {
             float32x4_t v =
                 vfmaq_f32(vld1q_f32(ydg + p), vea, vld1q_f32(yoff + p));
-            if (d != NULL) {
-                v = vfmaq_f32(v, vdh, load4_f32(x, ybase + p, dtype));
+            if (job->d != NULL) {
+                v = vfmaq_f32(v, vdh, load4_f32(job->x, ybase + p, dtype));
             }
-            if (z != NULL) {
-                v = vmulq_f32(v, neon_siluf4(load4_f32(z, ybase + p, dtype)));
+            if (job->z != NULL) {
+                v = vmulq_f32(v,
+                              neon_siluf4(load4_f32(job->z, ybase + p, dtype)));
             }
-            store4_f32(y, ybase + p, v, dtype);
+            store4_f32(job->y, ybase + p, v, dtype);
         }
         for (; p < P; p++) {
             float v = fmaf(ea, yoff[p], ydg[p]);
-            if (d != NULL) {
-                v = fmaf(dh, load1_f32(x, ybase + p, dtype), v);
+            if (job->d != NULL) {
+                v = fmaf(dh, load1_f32(job->x, ybase + p, dtype), v);
             }
-            if (z != NULL) {
-                v *= silu_scalar(load1_f32(z, ybase + p, dtype));
+            if (job->z != NULL) {
+                v *= silu_scalar(load1_f32(job->z, ybase + p, dtype));
             }
-            store1_f32(y, ybase + p, v, dtype);
+            store1_f32(job->y, ybase + p, v, dtype);
+        }
+    }
+    free(tmp);
+}
+
+static void ssd_pass0_worker(void *ctx, uint32_t tid)
+{
+    (void)tid;
+    ssd_cm_job *job = ctx;
+    const bm_ssm_ssd_desc *desc = job->desc;
+    const uint32_t L = desc->seq_len;
+    const uint32_t H = desc->nheads;
+    const uint32_t P = desc->headdim;
+    const uint32_t N = desc->dstate;
+    const uint32_t b_idx = job->b_idx;
+    const uint32_t h_lo = job->h_lo;
+    const uint32_t hh_cnt = job->hh_cnt;
+    const uint32_t max_hh = job->max_hh;
+    const uint32_t Q = job->Q;
+    const uint32_t Qp = job->Qp;
+    const uint32_t c_win = job->c_win;
+    const uint32_t w_len = job->w_len;
+
+    for (;;) {
+        const uint32_t hh = atomic_fetch_add_explicit(&job->next_hh, 1u,
+                                                      memory_order_relaxed);
+        if (hh >= hh_cnt) {
+            break;
+        }
+        const uint32_t h_idx = h_lo + hh;
+        if (c_win == 0u) {
+            load_state_padded(job->state_in, (size_t)b_idx * H + h_idx, P, N,
+                              job->Pp, job->Np,
+                              job->H_all + (size_t)hh * job->pn_stride);
+        }
+        const float ah = job->a[h_idx];
+        const float bhb = job->dt_bias != NULL ? job->dt_bias[h_idx] : 0.0f;
+        for (uint32_t wc = 0u; wc < w_len; wc++) {
+            const uint32_t c = c_win + wc;
+            const uint32_t t0 = c * Q;
+            const uint32_t Qc = (L - t0 < Q) ? (L - t0) : Q;
+            float *epos = job->epos_win + ((size_t)wc * max_hh + hh) * Qp;
+            float *eneg = job->eneg_dt_win + ((size_t)wc * max_hh + hh) * Qp;
+            float dtv[BM_SSM_MAX_CHUNK_SIZE];
+            float cs[BM_SSM_MAX_CHUNK_SIZE];
+            float s = 0.0f, mn_cs = 0.0f, mx_cs = 0.0f, mn_da = 0.0f;
+            for (uint32_t i = 0u; i < Qc; i++) {
+                const size_t dto = ((size_t)b_idx * L + (t0 + i)) * H + h_idx;
+                const float dv = dt_proc_scalar(job->dt[dto], bhb, desc->flags,
+                                                desc->dt_min, desc->dt_max);
+                const float dav = dv * ah;
+                dtv[i] = dv;
+                s += dav;
+                cs[i] = s;
+                if (s < mn_cs) mn_cs = s;
+                if (s > mx_cs) mx_cs = s;
+                if (dav < mn_da) mn_da = dav;
+            }
+            for (uint32_t i = Qc; i < Qp; i++) {
+                dtv[i] = 0.0f;
+                cs[i] = s;
+            }
+            for (uint32_t i = 0u; i < Qp; i += 4u) {
+                float32x4_t ve = neon_expf4(vld1q_f32(cs + i));
+                vst1q_f32(epos + i, ve);
+                vst1q_f32(eneg + i, vdivq_f32(vld1q_f32(dtv + i), ve));
+            }
+            job->cdec_win[(size_t)wc * max_hh + hh] = epos[Qc - 1u];
+            const uint8_t ok = (uint8_t)(mn_cs >= -SSM_FACT_CS_LIMIT &&
+                                         mx_cs <= SSM_FACT_CS_LIMIT &&
+                                         mn_da >= SSM_FACT_DA_LIMIT);
+            job->use_fact_win[(size_t)wc * max_hh + hh] = ok;
+            if (!ok) {
+                atomic_store_explicit(&job->has_segsum, 1u,
+                                      memory_order_relaxed);
+            }
         }
     }
 }
 
-// Job context for Case A (parallel by (b, g) groups, 100% L2-resident!)
-typedef struct ssd_group_job {
-    const bm_ssm_ssd_desc *desc;
-    const void *x;
-    const float *dt;
-    const float *a;
-    const void *b;
-    const void *c;
-    const float *d;
-    const float *dt_bias;
-    const void *z;
-    const float *state_in;
-    void *y;
-    float *state_out;
-    uint32_t bh_begin;
-    uint32_t bh_end;
-    uint32_t bg_begin;
-    uint32_t bg_count;
-    uint32_t Q;
-    uint32_t Qp;
-    uint32_t Pp;
-    uint32_t Np;
-    uint32_t parts;
-    uint8_t *scratch_base;
-    size_t worker_stride;
-} ssd_group_job;
-
-static void ssd_group_worker(void *ctx, uint32_t tid)
+static void ssd_pass_a_worker(void *ctx, uint32_t tid)
 {
-    ssd_group_job *job = ctx;
+    ssd_cm_job *job = ctx;
     const bm_ssm_ssd_desc *desc = job->desc;
     const uint32_t L = desc->seq_len;
     const uint32_t H = desc->nheads;
     const uint32_t P = desc->headdim;
     const uint32_t N = desc->dstate;
     const uint32_t G = desc->ngroups;
-    const uint32_t Hg = H / G;
+    const bm_ssm_dtype dtype = desc->dtype;
+    const uint32_t b_idx = job->b_idx;
+    const uint32_t h_lo = job->h_lo;
+    const uint32_t hh_cnt = job->hh_cnt;
+    const uint32_t max_hh = job->max_hh;
     const uint32_t Q = job->Q;
     const uint32_t Qp = job->Qp;
     const uint32_t Pp = job->Pp;
     const uint32_t Np = job->Np;
-    const uint32_t K = (L + Q - 1u) / Q;
+    const uint32_t wc = job->wc;
+    const uint32_t w_len = job->w_len;
+    const size_t qp_stride = job->qp_stride;
+    const size_t qn_stride = job->qn_stride;
+    const size_t qq_stride = job->qq_stride;
 
-    const uint32_t g0 =
-        job->bg_begin + (uint32_t)(((uint64_t)tid * job->bg_count) / job->parts);
-    const uint32_t g1 =
-        job->bg_begin +
-        (uint32_t)(((uint64_t)(tid + 1u) * job->bg_count) / job->parts);
-
-    uint8_t *ptr = job->scratch_base + (size_t)tid * job->worker_stride;
-    float *H_grp = (float *)ptr;
-    ptr += align128((size_t)Hg * Pp * Np * sizeof(float));
-    float *C_raw = (float *)ptr;
-    ptr += align128((size_t)Qp * Np * sizeof(float));
-    float *B_raw = (float *)ptr;
-    ptr += align128((size_t)Qp * Np * sizeof(float));
-    float *C_pack = (float *)ptr;
-    ptr += align128((size_t)Qp * Np * sizeof(float));
-    float *B_pack = (float *)ptr;
-    ptr += align128((size_t)Qp * Np * sizeof(float));
-    float *CB_raw = (float *)ptr;
-    ptr += align128((size_t)Qp * Qp * sizeof(float));
-    float *CB_pack = (float *)ptr;
-    ptr += align128((size_t)Qp * Qp * sizeof(float));
-    float *x_pack0 = (float *)ptr;
-    ptr += align128((size_t)Qp * Pp * sizeof(float));
-    float *x_pack1 = (float *)ptr;
-    ptr += align128((size_t)Qp * Pp * sizeof(float));
-    float *y_tmp0 = (float *)ptr;
-    ptr += align128((size_t)Qp * Pp * sizeof(float));
-    float *y_tmp1 = (float *)ptr;
-    ptr += align128((size_t)Qp * Pp * sizeof(float));
-    float *m_tmp = (float *)ptr;
-    ptr += align128((size_t)Qp * Qp * sizeof(float));
-    float *strip_tmp = (float *)ptr;
-
-    for (uint32_t bg = g0; bg < g1; bg++) {
-        const uint32_t b_idx = bg / G;
-        const uint32_t g_idx = bg - b_idx * G;
-        const uint32_t h_lo_all = b_idx * H + g_idx * Hg;
-        const uint32_t h_hi_all = h_lo_all + Hg;
-        const uint32_t h_lo =
-            h_lo_all > job->bh_begin ? h_lo_all : job->bh_begin;
-        const uint32_t h_hi = h_hi_all < job->bh_end ? h_hi_all : job->bh_end;
-        if (h_lo >= h_hi) {
-            continue;
+    // 1. P-core threads (tid < sme_parts) immediately run SME2 CB prep for
+    // chunk wc while higher-index threads stream Y(wc-1) and X_hat(wc) in NEON.
+    if (wc < w_len && tid < job->sme_parts) {
+        const uint32_t c_cur = job->c_win + wc;
+        const uint32_t t0_cur = c_cur * Q;
+        const uint32_t Qc_cur = (L - t0_cur < Q) ? (L - t0_cur) : Q;
+        float *strip_tmp = (float *)(job->worker_scratch +
+                                     (size_t)tid * job->worker_stride);
+        for (;;) {
+            const uint32_t gr = atomic_fetch_add_explicit(&job->next_g, 1u,
+                                                          memory_order_relaxed);
+            if (gr >= job->g_cnt) {
+                break;
+            }
+            const uint32_t g_idx = job->g_first + gr;
+            float *B_raw = job->B_raw_all + (size_t)gr * qn_stride;
+            float *C_raw = job->C_raw_all + (size_t)gr * qn_stride;
+            for (uint32_t q = 0u; q < Qc_cur; q++) {
+                const size_t src =
+                    (((size_t)b_idx * L + (t0_cur + q)) * G + g_idx) * N;
+                float *bd = B_raw + (size_t)q * Np;
+                float *cd = C_raw + (size_t)q * Np;
+                uint32_t n = 0u;
+                for (; n + 4u <= N; n += 4u) {
+                    vst1q_f32(bd + n, load4_f32(job->b, src + n, dtype));
+                    vst1q_f32(cd + n, load4_f32(job->c, src + n, dtype));
+                }
+                for (; n < N; n++) {
+                    bd[n] = load1_f32(job->b, src + n, dtype);
+                    cd[n] = load1_f32(job->c, src + n, dtype);
+                }
+                for (uint32_t np = N; np < Np; np++) {
+                    bd[np] = 0.0f;
+                    cd[np] = 0.0f;
+                }
+            }
+            if (Qc_cur < Qp) {
+                memset(B_raw + (size_t)Qc_cur * Np, 0,
+                       (size_t)(Qp - Qc_cur) * Np * sizeof(float));
+                memset(C_raw + (size_t)Qc_cur * Np, 0,
+                       (size_t)(Qp - Qc_cur) * Np * sizeof(float));
+            }
+            sme_group_prep_chunk(Qp, Np, C_raw, B_raw,
+                                 job->C_pack_all + (size_t)gr * qn_stride,
+                                 job->B_pack_all + (size_t)gr * qn_stride,
+                                 job->CB_raw_all + (size_t)gr * qq_stride,
+                                 job->CB_pack_all + (size_t)gr * qq_stride,
+                                 strip_tmp);
         }
-        const uint32_t hh_cnt = h_hi - h_lo;
-        for (uint32_t hh = 0u; hh < hh_cnt; hh++) {
-            load_state_padded(job->state_in, (size_t)(h_lo + hh), P, N, Pp, Np,
-                              H_grp + (size_t)hh * Pp * Np);
+    }
+
+    // 2. All cores dynamically steal 8-step contiguous-t strips for Y(wc-1)
+    // epilogue (2x-unrolled Newton-Raphson SiLU) and X_hat(wc) gather.
+    const uint32_t has_prev = (wc > 0u) ? 1u : 0u;
+    const uint32_t has_cur = (wc < w_len) ? 1u : 0u;
+    const uint32_t c_prev = has_prev ? (job->c_win + wc - 1u) : 0u;
+    const uint32_t t0_prev = c_prev * Q;
+    const uint32_t Qc_prev = has_prev ? ((L - t0_prev < Q) ? (L - t0_prev) : Q)
+                                      : 0u;
+    const uint8_t *uf_prev =
+        has_prev ? (job->use_fact_win + (size_t)(wc - 1u) * max_hh) : NULL;
+    const float *epos_prev =
+        has_prev ? (job->epos_win + (size_t)(wc - 1u) * max_hh * Qp) : NULL;
+    const _Atomic uint32_t *ovf_prev =
+        has_prev ? job->x_ovf[(wc - 1u) & 1u] : NULL;
+
+    const uint32_t c_cur = has_cur ? (job->c_win + wc) : 0u;
+    const uint32_t t0_cur = c_cur * Q;
+    const uint32_t Qc_cur = has_cur ? ((L - t0_cur < Q) ? (L - t0_cur) : Q)
+                                    : 0u;
+    const uint8_t *uf_cur =
+        has_cur ? (job->use_fact_win + (size_t)wc * max_hh) : NULL;
+    const float *eneg_cur =
+        has_cur ? (job->eneg_dt_win + (size_t)wc * max_hh * Qp) : NULL;
+    _Atomic uint32_t *ovf_cur = has_cur ? job->x_ovf[wc & 1u] : NULL;
+
+    for (;;) {
+        const uint32_t qs = atomic_fetch_add_explicit(&job->next_qs, 1u,
+                                                      memory_order_relaxed);
+        if (qs >= job->n_strips) {
+            break;
         }
-        for (uint32_t c = 0u; c < K; c++) {
-            const uint32_t t0 = c * Q;
-            const uint32_t Qc = L - t0 < Q ? (L - t0) : Q;
-            gather_bc_chunk_padded(job->b, job->c, desc->dtype, b_idx, g_idx, L,
-                                   G, N, t0, Qc, Qp, Np, B_raw, C_raw);
-            sme_group_prep_chunk(Qp, Np, C_raw, B_raw, C_pack, B_pack, CB_raw,
-                                 CB_pack, strip_tmp);
-            for (uint32_t hh = 0u; hh < hh_cnt; hh++) {
-                const uint32_t bh = h_lo + hh;
-                const uint32_t h_idx = bh - b_idx * H;
-                run_head_chunk_cpu(
-                    desc, b_idx, h_idx, t0, Qc, Qp, Pp, Np, job->x, job->dt,
-                    job->a, job->d, job->dt_bias, job->z, job->y, C_pack,
-                    B_pack, CB_raw, CB_pack, H_grp + (size_t)hh * Pp * Np,
-                    x_pack0, x_pack1, y_tmp0, y_tmp1, m_tmp, strip_tmp);
+        const uint32_t q_lo = qs * SSM_Q_STRIP;
+        const uint32_t q_hi =
+            (q_lo + SSM_Q_STRIP < Qp) ? (q_lo + SSM_Q_STRIP) : Qp;
+
+        if (has_prev) {
+            const uint32_t q_end = q_hi < Qc_prev ? q_hi : Qc_prev;
+            for (uint32_t q = q_lo; q < q_end; q++) {
+                const size_t row_base =
+                    (((size_t)b_idx * L + (t0_prev + q)) * H + h_lo) * P;
+                for (uint32_t hh = 0u; hh < hh_cnt; hh++) {
+                    if (!uf_prev[hh] ||
+                        atomic_load_explicit(&ovf_prev[hh],
+                                             memory_order_relaxed) != 0u) {
+                        continue;
+                    }
+                    const uint32_t h_idx = h_lo + hh;
+                    const float ea = epos_prev[(size_t)hh * Qp + q];
+                    const float dh = job->d != NULL ? job->d[h_idx] : 0.0f;
+                    const float32x4_t vea = vdupq_n_f32(ea);
+                    const float32x4_t vdh = vdupq_n_f32(dh);
+                    const size_t yoff = row_base + (size_t)hh * P;
+                    const float *yr = job->Y_all + (size_t)hh * qp_stride +
+                                      (size_t)q * Pp;
+                    uint32_t p = 0u;
+                    for (; p + 8u <= P; p += 8u) {
+                        float32x4_t v0 = vmulq_f32(vld1q_f32(yr + p), vea);
+                        float32x4_t v1 =
+                            vmulq_f32(vld1q_f32(yr + p + 4u), vea);
+                        if (job->d != NULL) {
+                            v0 = vfmaq_f32(v0, vdh,
+                                           load4_f32(job->x, yoff + p, dtype));
+                            v1 = vfmaq_f32(
+                                v1, vdh,
+                                load4_f32(job->x, yoff + p + 4u, dtype));
+                        }
+                        if (job->z != NULL) {
+                            v0 = vmulq_f32(
+                                v0,
+                                neon_siluf4(load4_f32(job->z, yoff + p, dtype)));
+                            v1 = vmulq_f32(
+                                v1, neon_siluf4(load4_f32(job->z, yoff + p + 4u,
+                                                          dtype)));
+                        }
+                        store4_f32(job->y, yoff + p, v0, dtype);
+                        store4_f32(job->y, yoff + p + 4u, v1, dtype);
+                    }
+                    for (; p + 4u <= P; p += 4u) {
+                        float32x4_t v = vmulq_f32(vld1q_f32(yr + p), vea);
+                        if (job->d != NULL) {
+                            v = vfmaq_f32(v, vdh,
+                                          load4_f32(job->x, yoff + p, dtype));
+                        }
+                        if (job->z != NULL) {
+                            v = vmulq_f32(
+                                v,
+                                neon_siluf4(load4_f32(job->z, yoff + p, dtype)));
+                        }
+                        store4_f32(job->y, yoff + p, v, dtype);
+                    }
+                    for (; p < P; p++) {
+                        float v = yr[p] * ea;
+                        if (job->d != NULL) {
+                            v = fmaf(dh, load1_f32(job->x, yoff + p, dtype), v);
+                        }
+                        if (job->z != NULL) {
+                            v *= silu_scalar(
+                                load1_f32(job->z, yoff + p, dtype));
+                        }
+                        store1_f32(job->y, yoff + p, v, dtype);
+                    }
+                }
             }
         }
-        if (job->state_out != NULL) {
-            for (uint32_t hh = 0u; hh < hh_cnt; hh++) {
-                store_state_padded(job->state_out, (size_t)(h_lo + hh), P, N,
-                                   Np, H_grp + (size_t)hh * Pp * Np);
+
+        if (has_cur) {
+            for (uint32_t q = q_lo; q < q_hi; q++) {
+                if (q < Qc_cur) {
+                    const size_t row_base =
+                        (((size_t)b_idx * L + (t0_cur + q)) * H + h_lo) * P;
+                    for (uint32_t hh = 0u; hh < hh_cnt; hh++) {
+                        if (!uf_cur[hh]) {
+                            continue;
+                        }
+                        const float sc = eneg_cur[(size_t)hh * Qp + q];
+                        const float32x4_t vsc = vdupq_n_f32(sc);
+                        const size_t xoff = row_base + (size_t)hh * P;
+                        float *xh_base =
+                            job->X_hat_all + (size_t)hh * qp_stride;
+                        float32x4_t vmax = vdupq_n_f32(0.0f);
+                        float max_t = 0.0f;
+                        for (uint32_t p0 = 0u; p0 < Pp; p0 += SSM_SME_SQ) {
+                            const uint32_t plen =
+                                P > p0
+                                    ? (P - p0 < SSM_SME_SQ ? P - p0 : SSM_SME_SQ)
+                                    : 0u;
+                            float *dst =
+                                xh_base +
+                                ((size_t)(p0 / SSM_SME_SQ) * Qp + q) *
+                                    SSM_SME_SQ;
+                            uint32_t pp = 0u;
+                            for (; pp + 4u <= plen; pp += 4u) {
+                                float32x4_t xv =
+                                    load4_f32(job->x, xoff + p0 + pp, dtype);
+                                if (dtype == BM_SSM_F32) {
+                                    vmax = vmaxq_f32(vmax, vabsq_f32(xv));
+                                }
+                                vst1q_f32(dst + pp, vmulq_f32(xv, vsc));
+                            }
+                            for (; pp < plen; pp++) {
+                                float xv =
+                                    load1_f32(job->x, xoff + p0 + pp, dtype);
+                                if (dtype == BM_SSM_F32) {
+                                    float ax = fabsf(xv);
+                                    if (ax > max_t) max_t = ax;
+                                }
+                                dst[pp] = xv * sc;
+                            }
+                            for (; pp < SSM_SME_SQ; pp++) {
+                                dst[pp] = 0.0f;
+                            }
+                        }
+                        if (dtype == BM_SSM_F32 &&
+                            (vmaxvq_f32(vmax) > SSM_FACT_X_LIMIT ||
+                             max_t > SSM_FACT_X_LIMIT)) {
+                            atomic_store_explicit(&ovf_cur[hh], 1u,
+                                                  memory_order_relaxed);
+                            atomic_store_explicit(&job->has_segsum, 1u,
+                                                  memory_order_relaxed);
+                        }
+                    }
+                } else {
+                    for (uint32_t hh = 0u; hh < hh_cnt; hh++) {
+                        if (!uf_cur[hh]) {
+                            continue;
+                        }
+                        float *xh_base =
+                            job->X_hat_all + (size_t)hh * qp_stride;
+                        for (uint32_t p0 = 0u; p0 < Pp; p0 += SSM_SME_SQ) {
+                            memset(xh_base +
+                                       ((size_t)(p0 / SSM_SME_SQ) * Qp + q) *
+                                           SSM_SME_SQ,
+                                   0, SSM_SME_SQ * sizeof(float));
+                        }
+                    }
+                }
             }
+        }
+    }
+
+    if (!has_cur && job->c_win + w_len == job->K && job->state_out != NULL) {
+        for (;;) {
+            const uint32_t hh = atomic_fetch_add_explicit(&job->next_hh, 1u,
+                                                          memory_order_relaxed);
+            if (hh >= hh_cnt) {
+                break;
+            }
+            store_state_padded(job->state_out,
+                               (size_t)b_idx * H + (h_lo + hh), P, N, Np,
+                               job->H_all + (size_t)hh * job->pn_stride);
         }
     }
 }
 
-// Job contexts for Case B (few groups, e.g., G=1 Mamba-2 2.7B: strip-batched
-// L2-resident group prep parallel over chunks + head pass parallel over heads!)
-typedef struct ssd_strip_bc_job {
-    const bm_ssm_ssd_desc *desc;
-    const void *b;
-    const void *c;
-    uint32_t b_idx;
-    uint32_t g_idx;
-    uint32_t c_begin;
-    uint32_t c_count;
-    uint32_t Q;
-    uint32_t Qp;
-    uint32_t Np;
-    uint32_t parts;
-    float *C_pack_strip;
-    float *B_pack_strip;
-    float *CB_raw_strip;
-    float *CB_pack_strip;
-    uint8_t *worker_scratch;
-    size_t worker_stride;
-} ssd_strip_bc_job;
-
-static void ssd_strip_bc_worker(void *ctx, uint32_t tid)
+static void ssd_pass_b_worker(void *ctx, uint32_t tid)
 {
-    ssd_strip_bc_job *job = ctx;
+    ssd_cm_job *job = ctx;
     const bm_ssm_ssd_desc *desc = job->desc;
-    const uint32_t Q = job->Q;
-    const uint32_t Qp = job->Qp;
-    const uint32_t Np = job->Np;
-    const uint32_t c0 =
-        (uint32_t)(((uint64_t)tid * job->c_count) / job->parts);
-    const uint32_t c1 =
-        (uint32_t)(((uint64_t)(tid + 1u) * job->c_count) / job->parts);
-
-    uint8_t *ptr = job->worker_scratch + (size_t)tid * job->worker_stride;
-    float *C_raw = (float *)ptr;
-    ptr += align128((size_t)Qp * Np * sizeof(float));
-    float *B_raw = (float *)ptr;
-    ptr += align128((size_t)Qp * Np * sizeof(float));
-    float *strip_tmp = (float *)ptr;
-
-    for (uint32_t ci = c0; ci < c1; ci++) {
-        const uint32_t c = job->c_begin + ci;
-        const uint32_t t0 = c * Q;
-        const uint32_t Qc =
-            desc->seq_len - t0 < Q ? (desc->seq_len - t0) : Q;
-        gather_bc_chunk_padded(job->b, job->c, desc->dtype, job->b_idx,
-                               job->g_idx, desc->seq_len, desc->ngroups,
-                               desc->dstate, t0, Qc, Qp, Np, B_raw, C_raw);
-        sme_group_prep_chunk(Qp, Np, C_raw, B_raw,
-                             job->C_pack_strip + (size_t)ci * Qp * Np,
-                             job->B_pack_strip + (size_t)ci * Qp * Np,
-                             job->CB_raw_strip + (size_t)ci * Qp * Qp,
-                             job->CB_pack_strip + (size_t)ci * Qp * Qp,
-                             strip_tmp);
-    }
-}
-
-typedef struct ssd_strip_head_job {
-    const bm_ssm_ssd_desc *desc;
-    const void *x;
-    const float *dt;
-    const float *a;
-    const float *d;
-    const float *dt_bias;
-    const void *z;
-    void *y;
-    uint32_t b_idx;
-    uint32_t h_lo;
-    uint32_t h_cnt;
-    uint32_t c_begin;
-    uint32_t c_count;
-    uint32_t Q;
-    uint32_t Qp;
-    uint32_t Pp;
-    uint32_t Np;
-    uint32_t parts;
-    const float *C_pack_strip;
-    const float *B_pack_strip;
-    const float *CB_raw_strip;
-    const float *CB_pack_strip;
-    float *H_grp;
-    uint8_t *worker_scratch;
-    size_t worker_stride;
-} ssd_strip_head_job;
-
-static void ssd_strip_head_worker(void *ctx, uint32_t tid)
-{
-    ssd_strip_head_job *job = ctx;
-    const bm_ssm_ssd_desc *desc = job->desc;
+    const uint32_t L = desc->seq_len;
     const uint32_t H = desc->nheads;
-    const uint32_t Q = job->Q;
-    const uint32_t Qp = job->Qp;
-    const uint32_t Pp = job->Pp;
-    const uint32_t Np = job->Np;
-    const uint32_t hh0 =
-        (uint32_t)(((uint64_t)tid * job->h_cnt) / job->parts);
-    const uint32_t hh1 =
-        (uint32_t)(((uint64_t)(tid + 1u) * job->h_cnt) / job->parts);
+    const uint32_t Hg = H / desc->ngroups;
+    const uint32_t wc = job->wc;
+    const uint32_t c = job->c_win + wc;
+    const uint32_t t0 = c * job->Q;
+    const uint32_t Qc = (L - t0 < job->Q) ? (L - t0) : job->Q;
+    const int has_h = (c > 0u) || (job->state_in != NULL);
+    const uint8_t *uf_c = job->use_fact_win + (size_t)wc * job->max_hh;
+    const float *epos_c =
+        job->epos_win + (size_t)wc * job->max_hh * job->Qp;
+    const float *cdec_c = job->cdec_win + (size_t)wc * job->max_hh;
+    const _Atomic uint32_t *ovf_c = job->x_ovf[wc & 1u];
 
-    uint8_t *ptr = job->worker_scratch + (size_t)tid * job->worker_stride;
-    float *x_pack0 = (float *)ptr;
-    ptr += align128((size_t)Qp * Pp * sizeof(float));
-    float *x_pack1 = (float *)ptr;
-    ptr += align128((size_t)Qp * Pp * sizeof(float));
-    float *y_tmp0 = (float *)ptr;
-    ptr += align128((size_t)Qp * Pp * sizeof(float));
-    float *y_tmp1 = (float *)ptr;
-    ptr += align128((size_t)Qp * Pp * sizeof(float));
-    float *m_tmp = (float *)ptr;
-    ptr += align128((size_t)Qp * Qp * sizeof(float));
-    float *strip_tmp = (float *)ptr;
+    float *strip_tmp = (float *)(job->worker_scratch +
+                                 (size_t)tid * job->worker_stride);
 
-    for (uint32_t hh = hh0; hh < hh1; hh++) {
-        const uint32_t bh = job->h_lo + hh;
-        const uint32_t h_idx = bh - job->b_idx * H;
-        float *Hp = job->H_grp + (size_t)hh * Pp * Np;
-        for (uint32_t ci = 0u; ci < job->c_count; ci++) {
-            const uint32_t c = job->c_begin + ci;
-            const uint32_t t0 = c * Q;
-            const uint32_t Qc =
-                desc->seq_len - t0 < Q ? (desc->seq_len - t0) : Q;
-            run_head_chunk_cpu(
-                desc, job->b_idx, h_idx, t0, Qc, Qp, Pp, Np, job->x, job->dt,
-                job->a, job->d, job->dt_bias, job->z, job->y,
-                job->C_pack_strip + (size_t)ci * Qp * Np,
-                job->B_pack_strip + (size_t)ci * Qp * Np,
-                job->CB_raw_strip + (size_t)ci * Qp * Qp,
-                job->CB_pack_strip + (size_t)ci * Qp * Qp, Hp, x_pack0, x_pack1,
-                y_tmp0, y_tmp1, m_tmp, strip_tmp);
+    sme_claim_heads_factorized(
+        job->hh_cnt, job->h_lo, Hg, job->g_first, job->Qp, job->Pp, job->Np,
+        job->qn_stride, job->qq_stride, job->qp_stride, job->pn_stride, has_h,
+        &job->next_hh, uf_c, ovf_c, cdec_c, job->C_pack_all, job->B_pack_all,
+        job->CB_pack_all, job->X_hat_all, job->H_all, job->Y_all, strip_tmp);
+
+    if (atomic_load_explicit(&job->has_segsum, memory_order_relaxed) != 0u) {
+        for (;;) {
+            const uint32_t hh = atomic_fetch_add_explicit(&job->next_fb, 1u,
+                                                          memory_order_relaxed);
+            if (hh >= job->hh_cnt) {
+                break;
+            }
+            if (!uf_c[hh] ||
+                atomic_load_explicit(&ovf_c[hh], memory_order_relaxed) != 0u) {
+                ssd_cm_segsum_fallback(job, hh, t0, Qc,
+                                       epos_c + (size_t)hh * job->Qp,
+                                       cdec_c[hh], strip_tmp);
+            }
         }
     }
 }
@@ -1473,201 +1669,236 @@ bm_cpu_ssm_ssd_slice(const bm_ssm_ssd_desc *desc, const void *x,
     const uint32_t Pp = (P + SSM_SME_SQ - 1u) & ~(SSM_SME_SQ - 1u);
     const uint32_t Np = (N + SSM_SME_SQ - 1u) & ~(SSM_SME_SQ - 1u);
     const uint32_t strip_k = (Np > Qp ? Np : Qp);
-
-    const uint32_t bg_first = bh_begin / Hg;
-    const uint32_t bg_last = (bh_end - 1u) / Hg;
-    const uint32_t bg_count = bg_last - bg_first + 1u;
-
-    // Default SME2 thread target: 8 threads on 10 P-cores gives peak dual-SME2
-    // + NEON balance without excessive streaming contention (measured 6.56ms vs
-    // Accelerate 9.81ms on L=4096 H=64 G=8!).
-    uint32_t sme_t = threads > 0u ? threads : (max_t > 8u ? 8u : max_t);
-    if (sme_t == 0u) {
-        sme_t = 1u;
-    }
-
-    // Case A: enough distinct (b, g) groups to feed workers cleanly in L2!
-    if (bg_count >= sme_t || bh_count == bg_count) {
-        uint32_t parts = sme_t < bg_count ? sme_t : bg_count;
-        if ((uint64_t)bh_count * L * P * N < 524288ull) {
-            parts = 1u;
-        }
-        const size_t w_stride =
-            align128((size_t)Hg * Pp * Np * sizeof(float)) +
-            4u * align128((size_t)Qp * Np * sizeof(float)) +
-            3u * align128((size_t)Qp * Qp * sizeof(float)) +
-            4u * align128((size_t)Qp * Pp * sizeof(float)) +
-            align128((size_t)strip_k * SSM_SME_SQ * sizeof(float));
-        uint8_t *sc = alloc128((size_t)parts * w_stride);
-        if (sc == NULL) {
-            return BM_ERR_MEMORY;
-        }
-        ssd_group_job job = {
-            .desc = desc,
-            .x = x,
-            .dt = dt,
-            .a = a,
-            .b = b,
-            .c = c,
-            .d = d,
-            .dt_bias = dt_bias,
-            .z = z,
-            .state_in = state_in,
-            .y = y,
-            .state_out = state_out,
-            .bh_begin = bh_begin,
-            .bh_end = bh_end,
-            .bg_begin = bg_first,
-            .bg_count = bg_count,
-            .Q = Q,
-            .Qp = Qp,
-            .Pp = Pp,
-            .Np = Np,
-            .parts = parts,
-            .scratch_base = sc,
-            .worker_stride = w_stride,
-        };
-        if (parts <= 1u) {
-            ssd_group_worker(&job, 0u);
-        } else {
-            bm_sme_pool_run(ssd_group_worker, &job, parts);
-        }
-        free(sc);
-        return BM_OK;
-    }
-
-    // Case B: few groups (e.g., G=1 Mamba-2 2.7B) with many heads per group.
-    // Process chunks in L2-resident strips of SSM_GROUP_CHUNK_STRIP so both
-    // B/C/CB prep AND per-head SSD parallelize across all SME2 workers!
     const uint32_t K = (L + Q - 1u) / Q;
-    const uint32_t c_strip = K < SSM_GROUP_CHUNK_STRIP ? K : SSM_GROUP_CHUNK_STRIP;
-    const uint32_t bc_parts = sme_t < c_strip ? sme_t : c_strip;
+    const uint32_t k_win = K < SSM_CPU_K_WIN ? K : SSM_CPU_K_WIN;
+    const uint32_t n_strips = (Qp + SSM_Q_STRIP - 1u) / SSM_Q_STRIP;
 
-    float *C_pack_strip =
-        alloc128((size_t)c_strip * Qp * Np * sizeof(float));
-    float *B_pack_strip =
-        alloc128((size_t)c_strip * Qp * Np * sizeof(float));
-    float *CB_raw_strip =
-        alloc128((size_t)c_strip * Qp * Qp * sizeof(float));
-    float *CB_pack_strip =
-        alloc128((size_t)c_strip * Qp * Qp * sizeof(float));
-    float *H_grp = alloc128((size_t)Hg * Pp * Np * sizeof(float));
-    const size_t bc_w_stride =
-        2u * align128((size_t)Qp * Np * sizeof(float)) +
-        align128((size_t)strip_k * SSM_SME_SQ * sizeof(float));
-    uint8_t *bc_sc = alloc128((size_t)bc_parts * bc_w_stride);
-    const size_t hd_w_stride =
-        4u * align128((size_t)Qp * Pp * sizeof(float)) +
-        align128((size_t)Qp * Qp * sizeof(float)) +
-        align128((size_t)strip_k * SSM_SME_SQ * sizeof(float));
-    uint8_t *hd_sc = alloc128((size_t)sme_t * hd_w_stride);
+    const uint32_t p_c = ssm_pcores();
+    const uint32_t def_t = (p_c > 8u) ? 8u : p_c;
+    uint32_t neon_parts = threads > 0u ? threads : def_t;
+    uint32_t sme_parts = threads > 0u ? (threads < p_c ? threads : p_c) : def_t;
+    if (neon_parts == 0u || (uint64_t)bh_count * L * P * N < 524288ull) {
+        neon_parts = 1u;
+        sme_parts = 1u;
+    }
+    if (sme_parts > neon_parts) {
+        sme_parts = neon_parts;
+    }
 
-    if (!C_pack_strip || !B_pack_strip || !CB_raw_strip || !CB_pack_strip ||
-        !H_grp || !bc_sc || !hd_sc) {
-        free(C_pack_strip);
-        free(B_pack_strip);
-        free(CB_raw_strip);
-        free(CB_pack_strip);
-        free(H_grp);
-        free(bc_sc);
-        free(hd_sc);
+    const uint32_t b_first = bh_begin / H;
+    const uint32_t b_last = (bh_end - 1u) / H;
+    uint32_t max_hh = 0u;
+    uint32_t max_gc = 0u;
+    for (uint32_t bi = b_first; bi <= b_last; bi++) {
+        const uint32_t h_b_lo =
+            bh_begin > bi * H ? (bh_begin - bi * H) : 0u;
+        const uint32_t h_b_hi =
+            bh_end < (bi + 1u) * H ? (bh_end - bi * H) : H;
+        for (uint32_t h_lo = h_b_lo; h_lo < h_b_hi; h_lo += SSM_CPU_HEAD_TILE) {
+            const uint32_t hh_cnt =
+                (h_b_hi - h_lo < SSM_CPU_HEAD_TILE) ? (h_b_hi - h_lo)
+                                                    : SSM_CPU_HEAD_TILE;
+            const uint32_t g_cnt =
+                ((h_lo + hh_cnt - 1u) / Hg) - (h_lo / Hg) + 1u;
+            if (hh_cnt > max_hh) {
+                max_hh = hh_cnt;
+            }
+            if (g_cnt > max_gc) {
+                max_gc = g_cnt;
+            }
+        }
+    }
+
+    // Odd +32-float (+128 B) strides break 16 KiB / 32 KiB L1D Set-0 aliasing
+    // across heads and groups while keeping every tile 128-byte aligned.
+    const size_t qn_stride = (size_t)Qp * Np + SSM_SME_SQ;
+    const size_t qq_stride = (size_t)Qp * Qp + SSM_SME_SQ;
+    const size_t qp_stride = (size_t)Qp * Pp + SSM_SME_SQ;
+    const size_t pn_stride = (size_t)Pp * Np + SSM_SME_SQ;
+
+    const size_t sz_hall = align128((size_t)max_hh * pn_stride * sizeof(float));
+    const size_t sz_xhat = align128((size_t)max_hh * qp_stride * sizeof(float));
+    const size_t sz_yall = align128((size_t)max_hh * qp_stride * sizeof(float));
+    const size_t sz_bc = align128((size_t)max_gc * qn_stride * sizeof(float));
+    const size_t sz_cb = align128((size_t)max_gc * qq_stride * sizeof(float));
+    const size_t sz_meta =
+        align128((size_t)k_win * max_hh * Qp * sizeof(float));
+    const size_t sz_cdec = align128((size_t)k_win * max_hh * sizeof(float));
+    const size_t sz_uf = align128((size_t)k_win * max_hh * sizeof(uint8_t));
+    const size_t sz_ovf = align128((size_t)max_hh * sizeof(_Atomic uint32_t));
+    const size_t w_stride =
+        align128((size_t)strip_k * SSM_SME_SQ * sizeof(float));
+    const size_t sz_work = align128((size_t)sme_parts * w_stride);
+
+    const size_t total_sc = sz_hall + sz_xhat + sz_yall + 4u * sz_bc +
+                            2u * sz_cb + 2u * sz_meta + sz_cdec + sz_uf +
+                            2u * sz_ovf + sz_work;
+    int pool_slot = -1;
+    uint8_t *sc = cpu_scratch_acquire(total_sc, &pool_slot);
+    if (sc == NULL) {
         return BM_ERR_MEMORY;
     }
 
-    for (uint32_t bg = bg_first; bg <= bg_last; bg++) {
-        const uint32_t b_idx = bg / G;
-        const uint32_t g_idx = bg - b_idx * G;
-        const uint32_t h_lo_all = b_idx * H + g_idx * Hg;
-        const uint32_t h_hi_all = h_lo_all + Hg;
-        const uint32_t h_lo = h_lo_all > bh_begin ? h_lo_all : bh_begin;
-        const uint32_t h_hi = h_hi_all < bh_end ? h_hi_all : bh_end;
-        if (h_lo >= h_hi) {
-            continue;
-        }
-        const uint32_t hh_cnt = h_hi - h_lo;
-        for (uint32_t hh = 0u; hh < hh_cnt; hh++) {
-            load_state_padded(state_in, (size_t)(h_lo + hh), P, N, Pp, Np,
-                              H_grp + (size_t)hh * Pp * Np);
-        }
+    uint8_t *ptr = sc;
+    float *H_all = (float *)ptr; ptr += sz_hall;
+    float *X_hat_all = (float *)ptr; ptr += sz_xhat;
+    float *Y_all = (float *)ptr; ptr += sz_yall;
+    float *C_raw_all = (float *)ptr; ptr += sz_bc;
+    float *B_raw_all = (float *)ptr; ptr += sz_bc;
+    float *C_pack_all = (float *)ptr; ptr += sz_bc;
+    float *B_pack_all = (float *)ptr; ptr += sz_bc;
+    float *CB_raw_all = (float *)ptr; ptr += sz_cb;
+    float *CB_pack_all = (float *)ptr; ptr += sz_cb;
+    float *epos_win = (float *)ptr; ptr += sz_meta;
+    float *eneg_dt_win = (float *)ptr; ptr += sz_meta;
+    float *cdec_win = (float *)ptr; ptr += sz_cdec;
+    uint8_t *use_fact_win = ptr; ptr += sz_uf;
+    _Atomic uint32_t *x_ovf0 = (_Atomic uint32_t *)ptr; ptr += sz_ovf;
+    _Atomic uint32_t *x_ovf1 = (_Atomic uint32_t *)ptr; ptr += sz_ovf;
+    uint8_t *w_sc = ptr;
 
-        const uint32_t hd_parts = sme_t < hh_cnt ? sme_t : hh_cnt;
-        for (uint32_t c0 = 0u; c0 < K; c0 += c_strip) {
-            const uint32_t cc = K - c0 < c_strip ? (K - c0) : c_strip;
-            const uint32_t bp = bc_parts < cc ? bc_parts : cc;
-            ssd_strip_bc_job bjob = {
-                .desc = desc,
-                .b = b,
-                .c = c,
-                .b_idx = b_idx,
-                .g_idx = g_idx,
-                .c_begin = c0,
-                .c_count = cc,
-                .Q = Q,
-                .Qp = Qp,
-                .Np = Np,
-                .parts = bp,
-                .C_pack_strip = C_pack_strip,
-                .B_pack_strip = B_pack_strip,
-                .CB_raw_strip = CB_raw_strip,
-                .CB_pack_strip = CB_pack_strip,
-                .worker_scratch = bc_sc,
-                .worker_stride = bc_w_stride,
-            };
-            if (bp <= 1u) {
-                ssd_strip_bc_worker(&bjob, 0u);
-            } else {
-                bm_sme_pool_run(ssd_strip_bc_worker, &bjob, bp);
-            }
+    pthread_override_t ov =
+        neon_parts > 1u ? pthread_override_qos_class_start_np(
+                              pthread_self(), QOS_CLASS_USER_INTERACTIVE, 0)
+                        : NULL;
 
-            ssd_strip_head_job hjob = {
+    for (uint32_t bi = b_first; bi <= b_last; bi++) {
+        const uint32_t h_b_lo =
+            bh_begin > bi * H ? (bh_begin - bi * H) : 0u;
+        const uint32_t h_b_hi =
+            bh_end < (bi + 1u) * H ? (bh_end - bi * H) : H;
+
+        for (uint32_t h_lo = h_b_lo; h_lo < h_b_hi; h_lo += SSM_CPU_HEAD_TILE) {
+            const uint32_t hh_cnt =
+                (h_b_hi - h_lo < SSM_CPU_HEAD_TILE) ? (h_b_hi - h_lo)
+                                                    : SSM_CPU_HEAD_TILE;
+            const uint32_t g_first = h_lo / Hg;
+            const uint32_t g_cnt =
+                ((h_lo + hh_cnt - 1u) / Hg) - g_first + 1u;
+
+            ssd_cm_job job = {
                 .desc = desc,
                 .x = x,
                 .dt = dt,
                 .a = a,
+                .b = b,
+                .c = c,
                 .d = d,
                 .dt_bias = dt_bias,
                 .z = z,
+                .state_in = state_in,
                 .y = y,
-                .b_idx = b_idx,
+                .state_out = state_out,
+                .b_idx = bi,
                 .h_lo = h_lo,
-                .h_cnt = hh_cnt,
-                .c_begin = c0,
-                .c_count = cc,
+                .hh_cnt = hh_cnt,
+                .g_first = g_first,
+                .g_cnt = g_cnt,
+                .max_hh = max_hh,
                 .Q = Q,
                 .Qp = Qp,
                 .Pp = Pp,
                 .Np = Np,
-                .parts = hd_parts,
-                .C_pack_strip = C_pack_strip,
-                .B_pack_strip = B_pack_strip,
-                .CB_raw_strip = CB_raw_strip,
-                .CB_pack_strip = CB_pack_strip,
-                .H_grp = H_grp,
-                .worker_scratch = hd_sc,
-                .worker_stride = hd_w_stride,
+                .K = K,
+                .c_win = 0u,
+                .w_len = 0u,
+                .wc = 0u,
+                .n_strips = n_strips,
+                .sme_parts = sme_parts,
+                .qn_stride = qn_stride,
+                .qq_stride = qq_stride,
+                .qp_stride = qp_stride,
+                .pn_stride = pn_stride,
+                .H_all = H_all,
+                .X_hat_all = X_hat_all,
+                .Y_all = Y_all,
+                .C_raw_all = C_raw_all,
+                .B_raw_all = B_raw_all,
+                .C_pack_all = C_pack_all,
+                .B_pack_all = B_pack_all,
+                .CB_raw_all = CB_raw_all,
+                .CB_pack_all = CB_pack_all,
+                .epos_win = epos_win,
+                .eneg_dt_win = eneg_dt_win,
+                .cdec_win = cdec_win,
+                .use_fact_win = use_fact_win,
+                .x_ovf = {x_ovf0, x_ovf1},
+                .worker_scratch = w_sc,
+                .worker_stride = w_stride,
             };
-            if (hd_parts <= 1u) {
-                ssd_strip_head_worker(&hjob, 0u);
-            } else {
-                bm_sme_pool_run(ssd_strip_head_worker, &hjob, hd_parts);
-            }
-        }
 
-        if (state_out != NULL) {
-            for (uint32_t hh = 0u; hh < hh_cnt; hh++) {
-                store_state_padded(state_out, (size_t)(h_lo + hh), P, N, Np,
-                                   H_grp + (size_t)hh * Pp * Np);
+            const uint32_t p0_parts =
+                neon_parts < hh_cnt ? neon_parts : hh_cnt;
+            const uint32_t pa_parts =
+                neon_parts < n_strips ? neon_parts : n_strips;
+            const uint32_t pb_parts = sme_parts < hh_cnt ? sme_parts : hh_cnt;
+            atomic_init(&job.oom, 0u);
+
+            for (uint32_t c_win = 0u; c_win < K; c_win += k_win) {
+                const uint32_t w_len =
+                    (K - c_win < k_win) ? (K - c_win) : k_win;
+                job.c_win = c_win;
+                job.w_len = w_len;
+                atomic_init(&job.has_segsum, 0u);
+                atomic_init(&job.next_hh, 0u);
+                if (p0_parts <= 1u) {
+                    ssd_pass0_worker(&job, 0u);
+                } else {
+                    bm_sme_pool_run(ssd_pass0_worker, &job, p0_parts);
+                }
+
+                for (uint32_t hh = 0u; hh < hh_cnt; hh++) {
+                    atomic_init(&x_ovf0[hh], 0u);
+                    atomic_init(&x_ovf1[hh], 0u);
+                }
+
+                for (uint32_t wc = 0u; wc <= w_len; wc++) {
+                    job.wc = wc;
+                    atomic_init(&job.next_g, 0u);
+                    atomic_init(&job.next_qs, 0u);
+                    atomic_init(&job.next_hh, 0u);
+                    if (wc < w_len && desc->dtype == BM_SSM_F32) {
+                        _Atomic uint32_t *ov = job.x_ovf[wc & 1u];
+                        for (uint32_t hh = 0u; hh < hh_cnt; hh++) {
+                            atomic_store_explicit(&ov[hh], 0u,
+                                                  memory_order_relaxed);
+                        }
+                    }
+                    const uint32_t run_a =
+                        pa_parts > sme_parts ? pa_parts : sme_parts;
+                    if (run_a <= 1u) {
+                        ssd_pass_a_worker(&job, 0u);
+                    } else {
+                        bm_sme_pool_run(ssd_pass_a_worker, &job, run_a);
+                    }
+
+                    if (wc < w_len) {
+                        atomic_init(&job.next_hh, 0u);
+                        atomic_init(&job.next_fb, 0u);
+                        if (pb_parts <= 1u) {
+                            ssd_pass_b_worker(&job, 0u);
+                        } else {
+                            bm_sme_pool_run(ssd_pass_b_worker, &job, pb_parts);
+                        }
+                        if (atomic_load_explicit(&job.oom,
+                                                 memory_order_relaxed) != 0u) {
+                            if (ov != NULL) {
+                                pthread_override_qos_class_end_np(ov);
+                            }
+                            cpu_scratch_release(sc, pool_slot);
+                            return BM_ERR_MEMORY;
+                        }
+                    }
+                }
             }
         }
     }
 
-    free(C_pack_strip);
-    free(B_pack_strip);
-    free(CB_raw_strip);
-    free(CB_pack_strip);
-    free(H_grp);
-    free(bc_sc);
-    free(hd_sc);
+    if (ov != NULL) {
+        pthread_override_qos_class_end_np(ov);
+    }
+
+    cpu_scratch_release(sc, pool_slot);
     return BM_OK;
 }
 
