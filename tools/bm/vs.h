@@ -15,7 +15,7 @@ enum { VS_BASE = 0, VS_OURS = 1 };
 // One (case, size) to set up.
 typedef struct vs_request {
     const char *name;
-    uint64_t dims[3];
+    uint64_t dims[4];
     int dim_count;
     // VS_BASE or VS_OURS to replace that side's first output with a NaN
     // before its check, so the check must fail; -1 for neither.
@@ -299,5 +299,13 @@ bm_status vs_vmath_prepare(const vs_request *request, vs_pair *pair,
 // equivalents) and legacy LAPACK baselines with zero layout tax.
 bm_status vs_qr_prepare(const vs_request *request, vs_pair *pair,
                         char *message, size_t message_size);
+
+// Baremetal fused zero-materialization dense vector similarity search (KNN)
+// cases (CPU NEON+SME2 FP32 L2, Metal GPU FP16 IP/Cosine/L2 and FP32 L2, and
+// whole-machine GPU + dual-SME2 FP16) raced head to head against Apple's
+// fastest passing Accelerate cblas, MPSMatrixMultiplication, and MPSGraph
+// (L1/L0/executable with symmetric shared-event spin-wait) baselines.
+bm_status vs_knn_prepare(const vs_request *request, vs_pair *pair,
+                         char *message, size_t message_size);
 
 #endif

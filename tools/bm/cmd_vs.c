@@ -182,6 +182,18 @@ typedef struct vs_case {
     "65536x64 131072x64 131072x128 262144x64 524288x64"
 #define QR_HETERO_F32_SIZES                                                    \
     "2048x2048 3072x3072 4096x4096 6144x6144 8192x4096"
+#define KNN_CPU_L2_F32_SIZES                                                   \
+    "1x65536x768x16 16x65536x768x16 64x131072x768x16 256x131072x768x16 "       \
+    "1x262144x1536x16"
+#define KNN_GPU_F16_SIZES                                                      \
+    "1x262144x1536x16 16x262144x1536x16 64x262144x1024x32 256x262144x768x16 "  \
+    "512x262144x768x16"
+#define KNN_GPU_L2_F32_SIZES                                                   \
+    "1x131072x768x16 16x131072x768x16 64x131072x768x32 256x131072x768x16 "     \
+    "256x262144x384x16"
+#define KNN_HETERO_F16_SIZES                                                   \
+    "64x262144x1536x16 256x262144x1024x16 512x262144x1024x32 "                 \
+    "256x524288x768x16 512x524288x768x16"
 
 // One line per case. A case on another device brings its own prepare.
 static const vs_case cases[] = {
@@ -759,6 +771,36 @@ static const vs_case cases[] = {
      "and legacy sgeqrf_ (pure column-major)",
      "bm_gpu_qr_sgeqrf (HETERO)", QR_HETERO_F32_SIZES, "512x512",
      vs_qr_prepare},
+    // Fused zero-materialization dense vector similarity search (KNN): CPU
+    // NEON + dual-SME2 FP32 L2, Metal GPU FP16 IP/Cosine/L2 and FP32 L2, and
+    // whole-machine GPU + dual-SME2 FP16 against Accelerate, MPS, and MPSGraph.
+    {"cpu.knn.l2.f32",
+     "Accelerate cblas_sgemm/sgemv + 10-core NEON L2 Top-K",
+     "bm_cpu_knn (NEON + dual-SME2 L2 FP32)", KNN_CPU_L2_F32_SIZES,
+     "8x256x64x8", vs_knn_prepare},
+    {"gpu.knn.ip.f16",
+     "fastest passing of MPSGraph (L1/L0/exL1/exL0 + .ev) and "
+     "MPSMatrixMultiplication + 10-core NEON Top-K",
+     "bm_gpu_knn (IP FP16)", KNN_GPU_F16_SIZES, "8x256x64x8", vs_knn_prepare},
+    {"gpu.knn.cosine.f16",
+     "fastest passing of MPSGraph (L1/L0/exL1/exL0 + .ev) and "
+     "MPSMatrixMultiplication + 10-core NEON Top-K",
+     "bm_gpu_knn (Cosine FP16)", KNN_GPU_F16_SIZES, "8x256x64x8",
+     vs_knn_prepare},
+    {"gpu.knn.l2.f16",
+     "fastest passing of MPSGraph (L1/L0/exL1/exL0 + .ev) and "
+     "MPSMatrixMultiplication + 10-core NEON Top-K",
+     "bm_gpu_knn (L2 FP16)", KNN_GPU_F16_SIZES, "8x256x64x8", vs_knn_prepare},
+    {"gpu.knn.l2.f32",
+     "fastest passing of MPSGraph (L1/L0/exL1/exL0 + .ev), "
+     "MPSMatrixMultiplication, and Accelerate cblas + NEON Top-K",
+     "bm_gpu_knn (L2 FP32)", KNN_GPU_L2_F32_SIZES, "8x256x64x8",
+     vs_knn_prepare},
+    {"knn.hetero.f16",
+     "fastest passing single-device Apple baseline (MPSGraph L1/L0/exec and "
+     "MPSMatrixMultiplication + .ev)",
+     "bm_gpu_knn (HETERO L2 FP16)", KNN_HETERO_F16_SIZES, "8x256x64x8",
+     vs_knn_prepare},
 };
 
 #define CASE_COUNT (sizeof cases / sizeof cases[0])
@@ -796,7 +838,8 @@ static void vs_usage(FILE *out)
             "The split cases time our routine on one thread against the same "
             "call\nsplit across every performance core at every size: where "
             "the split\nstarts to win is the parallel threshold.\n\n"
-            "  --size <s>        run only these sizes (repeatable): n or MxNxK"
+            "  --size <s>        run only these sizes (repeatable): n, MxNxK, "
+            "or MxNxDxK"
             "\n  --reps <n>        exactly n samples per side after 5 warmup "
             "samples\n                    (default: at least 30 and 200 ms of "
             "ours)\n"
@@ -1105,12 +1148,42 @@ static bm_result *push_result(vs_session *session)
     return result;
 }
 
+static bm_status parse_vs_size(const char *text, uint64_t dims[4], int *count)
+{
+    if (text == NULL || text[0] == '\0' || dims == NULL || count == NULL) {
+        return BM_ERR_ARG;
+    }
+    const char *p = text;
+    int n = 0;
+    while (n < 4) {
+        if (*p < '0' || *p > '9') {
+            return BM_ERR_ARG;
+        }
+        errno = 0;
+        char *end = NULL;
+        unsigned long long v = strtoull(p, &end, 10);
+        if (errno != 0 || end == p || v == 0ull) {
+            return BM_ERR_ARG;
+        }
+        dims[n++] = (uint64_t)v;
+        if (*end == '\0') {
+            *count = n;
+            return BM_OK;
+        }
+        if (*end != 'x' && *end != 'X') {
+            return BM_ERR_ARG;
+        }
+        p = end + 1;
+    }
+    return BM_ERR_ARG;
+}
+
 static bm_status run_one(vs_session *session, const vs_case *c,
                          const char *size, int sweep, int cold, char *message,
                          size_t message_size)
 {
     vs_request request = {.name = c->name, .corrupt = session->corrupt};
-    if (bm_apple_parse_size(size, request.dims, &request.dim_count) != BM_OK) {
+    if (parse_vs_size(size, request.dims, &request.dim_count) != BM_OK) {
         snprintf(message, message_size, "%s: bad size '%s'", c->name, size);
         return BM_ERR_ARG;
     }
@@ -1458,12 +1531,13 @@ int cmd_vs(int argc, char **argv)
         const char *value = argv[++i];
         unsigned long count = 0;
         if (strcmp(arg, "--size") == 0) {
-            uint64_t dims[3];
+            uint64_t dims[4];
             int dim_count = 0;
-            if (bm_apple_parse_size(value, dims, &dim_count) != BM_OK ||
+            if (parse_vs_size(value, dims, &dim_count) != BM_OK ||
                 strlen(sizes) + strlen(value) + 2 > sizeof sizes) {
                 fprintf(stderr,
-                        "bm: vs: --size wants n or MxNxK, not '%s'\n", value);
+                        "bm: vs: --size wants n, MxNxK, or MxNxDxK, not '%s'\n",
+                        value);
                 return 2;
             }
             strcat(sizes, sizes[0] != '\0' ? " " : "");
