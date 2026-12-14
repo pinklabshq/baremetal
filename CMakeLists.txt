@@ -161,6 +161,7 @@ set(BM_SOURCES
   tools/bm/vs_lapack.m
   tools/bm/vs_sparse.m
   tools/bm/vs_vmath.m
+  tools/bm/vs_qr.m
 )
 
 # Streaming-mode code needs the M4's SME2. -mcpu=apple-m4 enables it only

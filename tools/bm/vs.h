@@ -292,4 +292,12 @@ bm_status vs_sparse_prepare(const vs_request *request, vs_pair *pair,
 bm_status vs_vmath_prepare(const vs_request *request, vs_pair *pair,
                            char *message, size_t message_size);
 
+// Baremetal orthogonal factorization and least-squares cases (CPU FP64
+// SME2+NEON GEQRF, TSQR, GELS; Metal GPU FP32 GEQRF, TSQR; whole-machine
+// lookahead GPU+CPU FP32 GEQRF) raced head to head against Apple's fastest
+// passing Accelerate $NEWLAPACK (dgeqrf_/dgeqrt_/dlatsqr_/dgels_ and FP32
+// equivalents) and legacy LAPACK baselines with zero layout tax.
+bm_status vs_qr_prepare(const vs_request *request, vs_pair *pair,
+                        char *message, size_t message_size);
+
 #endif

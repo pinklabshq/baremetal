@@ -170,6 +170,18 @@ typedef struct vs_case {
 #define VMATH_GPU_SINCOS_F32_SIZES "262144 1048576 4194304 16777216 33554432"
 #define VMATH_GPU_ERF_F32_SIZES "262144 1048576 4194304 16777216 67108864"
 #define VMATH_HETERO_POW_F32_SIZES "1048576 4194304 16777216 33554432 67108864"
+#define QR_CPU_GEQRF_F64_SIZES                                                 \
+    "512x512 1024x1024 2048x2048 3072x3072 4096x4096 4096x1024"
+#define QR_CPU_TSQR_F64_SIZES                                                  \
+    "65536x64 131072x64 131072x128 262144x64 524288x32"
+#define QR_CPU_GELS_F64_SIZES                                                  \
+    "1024x512x64 2048x1024x128 4096x2048x128 4096x1024x256 65536x64x32"
+#define QR_GPU_GEQRF_F32_SIZES                                                 \
+    "1024x1024 2048x2048 3072x3072 4096x4096 6144x6144"
+#define QR_GPU_TSQR_F32_SIZES                                                  \
+    "65536x64 131072x64 131072x128 262144x64 524288x64"
+#define QR_HETERO_F32_SIZES                                                    \
+    "2048x2048 3072x3072 4096x4096 6144x6144 8192x4096"
 
 // One line per case. A case on another device brings its own prepare.
 static const vs_case cases[] = {
@@ -716,6 +728,37 @@ static const vs_case cases[] = {
      "fastest of MPSGraph power (L1/L0/exL1/exL0 + .ev) and vForce vvpowf",
      "bm_gpu_vmath_pow (HETERO)", VMATH_HETERO_POW_F32_SIZES, "4096",
      vs_vmath_prepare},
+    // Whole-machine orthogonal factorizations and linear least squares:
+    // CPU FP64 SME2+NEON GEQRF/TSQR/GELS, pure Metal GPU FP32 GEQRF/TSQR,
+    // and zero-copy lookahead GPU+CPU FP32 GEQRF raced against Apple's
+    // fastest passing Accelerate $NEWLAPACK and legacy LAPACK routines.
+    {"cpu.geqrf.f64",
+     "fastest of Accelerate $NEWLAPACK (dgeqrf_, dgeqrt_) and legacy "
+     "dgeqrf_ (pure column-major)",
+     "bm_cpu_qr_dgeqrf", QR_CPU_GEQRF_F64_SIZES, "128x128", vs_qr_prepare},
+    {"cpu.tsqr.f64",
+     "fastest of Accelerate $NEWLAPACK (dgeqrf_, dgeqrt_, dlatsqr_) "
+     "and legacy dgeqrf_ (pure column-major)",
+     "bm_cpu_qr_tsqr_f64", QR_CPU_TSQR_F64_SIZES, "4096x32", vs_qr_prepare},
+    {"cpu.gels.f64",
+     "fastest of Accelerate $NEWLAPACK dgels_ and legacy dgels_ "
+     "(pure column-major)",
+     "bm_cpu_qr_dgels", QR_CPU_GELS_F64_SIZES, "256x128x16", vs_qr_prepare},
+    {"gpu.geqrf.f32",
+     "fastest of Accelerate $NEWLAPACK (sgeqrf_, sgeqrt_) and legacy "
+     "sgeqrf_ (pure column-major)",
+     "bm_gpu_qr_sgeqrf (GPU)", QR_GPU_GEQRF_F32_SIZES, "256x256",
+     vs_qr_prepare},
+    {"gpu.tsqr.f32",
+     "fastest of Accelerate $NEWLAPACK (sgeqrf_, sgeqrt_, slatsqr_) "
+     "and legacy sgeqrf_ (pure column-major)",
+     "bm_gpu_qr_tsqr_f32 (GPU)", QR_GPU_TSQR_F32_SIZES, "4096x32",
+     vs_qr_prepare},
+    {"qr.hetero.f32",
+     "fastest single-device Accelerate $NEWLAPACK (sgeqrf_, sgeqrt_) "
+     "and legacy sgeqrf_ (pure column-major)",
+     "bm_gpu_qr_sgeqrf (HETERO)", QR_HETERO_F32_SIZES, "512x512",
+     vs_qr_prepare},
 };
 
 #define CASE_COUNT (sizeof cases / sizeof cases[0])
