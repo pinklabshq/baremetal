@@ -298,7 +298,8 @@ if(NOT CMAKE_C_FLAGS MATCHES "-fsanitize" AND NOT BM_SANITIZE)
             $<TARGET_FILE:test_llm_moe> $<TARGET_FILE:test_spec_decode>
             $<TARGET_FILE:test_fft> $<TARGET_FILE:test_conv2d>
             $<TARGET_FILE:test_sort> $<TARGET_FILE:test_lapack>
-            $<TARGET_FILE:test_sparse> $<TARGET_FILE:test_vmath>)
+            $<TARGET_FILE:test_sparse> $<TARGET_FILE:test_vmath>
+            $<TARGET_FILE:test_qr>)
   set_tests_properties(sme_streaming_only PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 # The listings under tests/sme say the check itself works: it must reject SVE
@@ -740,3 +741,21 @@ target_link_libraries(test_vmath PRIVATE
   "-framework Foundation")
 add_test(NAME vmath_hw COMMAND test_vmath hw)
 set_tests_properties(vmath_hw PROPERTIES LABELS hw TIMEOUT 180)
+
+# Orthogonal factorizations and linear least squares (GEQRF, ORMQR, GELS, TSQR)
+# cover argument/overflow/singularity validation, backward-stable reconstruction
+# and orthogonality across square/tall/wide/odd/padded/adversarial matrices,
+# ill-conditioned GELS and normal-equation orthogonality, Accelerate $NEWLAPACK
+# parity, and 4-thread CPU TSan stress (non-hw); qr_hw covers Metal GPU and
+# whole-machine lookahead hetero/auto parity up to 1024^2 (including odd lda),
+# 3-tier GPU TSQR, MTLStorageModePrivate handling, and 4-caller shared-handle
+# TSan concurrency stress.
+bm_add_test(test_qr SOURCES test_qr.m)
+target_compile_options(test_qr PRIVATE
+  $<$<COMPILE_LANGUAGE:OBJC>:-fobjc-arc>)
+target_link_libraries(test_qr PRIVATE
+  "-framework Metal"
+  "-framework Accelerate"
+  "-framework Foundation")
+add_test(NAME qr_hw COMMAND test_qr hw)
+set_tests_properties(qr_hw PROPERTIES LABELS hw TIMEOUT 300)
