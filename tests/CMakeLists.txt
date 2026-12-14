@@ -302,7 +302,7 @@ if(NOT CMAKE_C_FLAGS MATCHES "-fsanitize" AND NOT BM_SANITIZE)
             $<TARGET_FILE:test_qr> $<TARGET_FILE:test_knn>
             $<TARGET_FILE:test_eigen> $<TARGET_FILE:test_ssm>
             $<TARGET_FILE:test_img> $<TARGET_FILE:test_dsp>
-            $<TARGET_FILE:test_train>)
+            $<TARGET_FILE:test_train> $<TARGET_FILE:test_solver>)
   set_tests_properties(sme_streaming_only PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 # The listings under tests/sme say the check itself works: it must reject SVE
@@ -883,3 +883,23 @@ target_link_libraries(test_train PRIVATE
   "-framework Foundation")
 add_test(NAME train_hw COMMAND test_train hw)
 set_tests_properties(train_hw PROPERTIES LABELS hw TIMEOUT 300)
+
+# Iterative sparse linear solver (PCG, BiCGSTAB, restarted GMRES(m)) checks
+# cover descriptor/CSR/parameter validation, edge cases (nnz==0, n==1, diagonal,
+# zero-RHS, already-converged x0, max_iters stop, singular-diag, duplicates,
+# symmetric storage), pure-double true residual parity across 2D/3D SPD,
+# non-symmetric advection-diffusion, and power-law graphs, Accelerate
+# SparseSolve parity, and 4-thread CPU TSan stress (non-hw); solver_hw covers
+# single-CB batched Metal GPU kernels (1T/sub8/long-row), mixed-precision FP64
+# iterative refinement to 1e-12 true residual, ill-conditioned kappa=1e8 CPU
+# fallback, non-zero offsets with 0xA5 guard canaries, strict
+# MTLStorageModePrivate checks, and 4-caller GPU/HETERO TSan stress.
+bm_add_test(test_solver SOURCES test_solver.m)
+target_compile_options(test_solver PRIVATE
+  $<$<COMPILE_LANGUAGE:OBJC>:-fobjc-arc>)
+target_link_libraries(test_solver PRIVATE
+  "-framework Metal"
+  "-framework Accelerate"
+  "-framework Foundation")
+add_test(NAME solver_hw COMMAND test_solver hw)
+set_tests_properties(solver_hw PROPERTIES LABELS hw TIMEOUT 300)
