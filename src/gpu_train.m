@@ -214,6 +214,8 @@ typedef struct gpu_rms_bwd_params {
     uint32_t n_parts;
     float eps;
     float inv_dim;
+    uint32_t stride;
+    uint32_t pad0;
 } gpu_rms_bwd_params;
 
 typedef struct gpu_swiglu_bwd_params {
@@ -238,7 +240,7 @@ typedef struct gpu_sdpa_params {
     uint32_t kv_blocks;
     float scale;
     float scale_log2;
-    uint32_t pad0;
+    uint32_t aligned16;
 } gpu_sdpa_params;
 
 // ---------------------------------------------------------------------------
@@ -294,6 +296,7 @@ static NSString *train_common_metal_source(void)
     "struct RmsBwdP {\n"
     "    uint row_start, row_end, dim, nvec, dtype, n_parts;\n"
     "    float eps, inv_dim;\n"
+    "    uint stride, pad0;\n"
     "};\n"
     "\n"
     "struct SwigluBwdP {\n"
@@ -865,10 +868,81 @@ static NSString *train_common_metal_source(void)
     "        }\n"
     "    }\n"
     "    if (active) {\n"
-    "        device float4 *pw = (device float4 *)(part_dw + ulong(tgid) * p.dim);\n"
+    "        device float4 *pw = (device float4 *)(part_dw + ulong(tgid) * p.stride);\n"
     "        pw[2u * tid] = dwa;\n"
     "        pw[2u * tid + 1u] = dwb;\n"
     "    }\n"
+    "}\n"
+    "\n"
+    "kernel void rmsnorm_bwd_4vec_f16(\n"
+    "    device const h8_t *x [[buffer(0)]],\n"
+    "    device const h8_t *w [[buffer(1)]],\n"
+    "    device const h8_t *dy [[buffer(2)]],\n"
+    "    device h8_t *dx [[buffer(3)]],\n"
+    "    device float *part_dw [[buffer(4)]],\n"
+    "    constant RmsBwdP &p [[buffer(5)]],\n"
+    "    uint tgid [[threadgroup_position_in_grid]],\n"
+    "    ushort tid [[thread_index_in_threadgroup]],\n"
+    "    ushort tg_sz [[threads_per_threadgroup]],\n"
+    "    ushort sg [[simdgroup_index_in_threadgroup]],\n"
+    "    ushort lid [[thread_index_in_simdgroup]])\n"
+    "{\n"
+    "    if (tgid >= p.n_parts) return;\n"
+    "    uint total = p.row_end - p.row_start;\n"
+    "    uint r0 = p.row_start + uint((ulong(total) * tgid) / p.n_parts);\n"
+    "    uint r1 = p.row_start + uint((ulong(total) * (tgid + 1u)) / p.n_parts);\n"
+    "    uint s = uint(tg_sz);\n"
+    "    uint v0 = uint(tid), v1 = v0 + s, v2 = v1 + s, v3 = v2 + s;\n"
+    "    bool a0 = (v0 < p.nvec), a1 = (v1 < p.nvec), a2 = (v2 < p.nvec), a3 = (v3 < p.nvec);\n"
+    "    float4 w0a = float4(0.0f), w0b = float4(0.0f), w1a = float4(0.0f), w1b = float4(0.0f);\n"
+    "    float4 w2a = float4(0.0f), w2b = float4(0.0f), w3a = float4(0.0f), w3b = float4(0.0f);\n"
+    "    if (a0) unpack_h8(w[v0], w0a, w0b);\n"
+    "    if (a1) unpack_h8(w[v1], w1a, w1b);\n"
+    "    if (a2) unpack_h8(w[v2], w2a, w2b);\n"
+    "    if (a3) unpack_h8(w[v3], w3a, w3b);\n"
+    "    float4 d0a = float4(0.0f), d0b = float4(0.0f), d1a = float4(0.0f), d1b = float4(0.0f);\n"
+    "    float4 d2a = float4(0.0f), d2b = float4(0.0f), d3a = float4(0.0f), d3b = float4(0.0f);\n"
+    "    threadgroup float buf_sq[32], buf_yx[32];\n"
+    "    threadgroup float g_bcast[2];\n"
+    "    ushort n_sg = (tg_sz + 31u) >> 5;\n"
+    "    for (uint r = r0; r < r1; r++) {\n"
+    "        ulong off = ulong(r) * p.nvec;\n"
+    "        float4 x0a = float4(0.0f), x0b = float4(0.0f), x1a = float4(0.0f), x1b = float4(0.0f);\n"
+    "        float4 x2a = float4(0.0f), x2b = float4(0.0f), x3a = float4(0.0f), x3b = float4(0.0f);\n"
+    "        float4 g0a = float4(0.0f), g0b = float4(0.0f), g1a = float4(0.0f), g1b = float4(0.0f);\n"
+    "        float4 g2a = float4(0.0f), g2b = float4(0.0f), g3a = float4(0.0f), g3b = float4(0.0f);\n"
+    "        float lsq = 0.0f, lyx = 0.0f;\n"
+    "        if (a0) { unpack_h8(x[off + v0], x0a, x0b); unpack_h8(dy[off + v0], g0a, g0b); lsq += dot(x0a, x0a) + dot(x0b, x0b); lyx += dot(g0a * w0a, x0a) + dot(g0b * w0b, x0b); }\n"
+    "        if (a1) { unpack_h8(x[off + v1], x1a, x1b); unpack_h8(dy[off + v1], g1a, g1b); lsq += dot(x1a, x1a) + dot(x1b, x1b); lyx += dot(g1a * w1a, x1a) + dot(g1b * w1b, x1b); }\n"
+    "        if (a2) { unpack_h8(x[off + v2], x2a, x2b); unpack_h8(dy[off + v2], g2a, g2b); lsq += dot(x2a, x2a) + dot(x2b, x2b); lyx += dot(g2a * w2a, x2a) + dot(g2b * w2b, x2b); }\n"
+    "        if (a3) { unpack_h8(x[off + v3], x3a, x3b); unpack_h8(dy[off + v3], g3a, g3b); lsq += dot(x3a, x3a) + dot(x3b, x3b); lyx += dot(g3a * w3a, x3a) + dot(g3b * w3b, x3b); }\n"
+    "        float ssq = simd_sum(lsq);\n"
+    "        float syx = simd_sum(lyx);\n"
+    "        if (lid == 0u) { buf_sq[sg] = ssq; buf_yx[sg] = syx; }\n"
+    "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+    "        if (sg == 0u) {\n"
+    "            float fsq = simd_sum((lid < n_sg) ? buf_sq[lid] : 0.0f);\n"
+    "            float fyx = simd_sum((lid < n_sg) ? buf_yx[lid] : 0.0f);\n"
+    "            if (lid == 0u) {\n"
+    "                float inv = rsqrt(fsq * p.inv_dim + p.eps);\n"
+    "                g_bcast[0] = inv;\n"
+    "                g_bcast[1] = inv * inv * (fyx * p.inv_dim);\n"
+    "            }\n"
+    "        }\n"
+    "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+    "        float inv = g_bcast[0];\n"
+    "        float coeff = g_bcast[1];\n"
+    "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+    "        if (a0) { dx[off + v0] = pack_h8(inv * (g0a * w0a - coeff * x0a), inv * (g0b * w0b - coeff * x0b)); d0a = fma(g0a * x0a, inv, d0a); d0b = fma(g0b * x0b, inv, d0b); }\n"
+    "        if (a1) { dx[off + v1] = pack_h8(inv * (g1a * w1a - coeff * x1a), inv * (g1b * w1b - coeff * x1b)); d1a = fma(g1a * x1a, inv, d1a); d1b = fma(g1b * x1b, inv, d1b); }\n"
+    "        if (a2) { dx[off + v2] = pack_h8(inv * (g2a * w2a - coeff * x2a), inv * (g2b * w2b - coeff * x2b)); d2a = fma(g2a * x2a, inv, d2a); d2b = fma(g2b * x2b, inv, d2b); }\n"
+    "        if (a3) { dx[off + v3] = pack_h8(inv * (g3a * w3a - coeff * x3a), inv * (g3b * w3b - coeff * x3b)); d3a = fma(g3a * x3a, inv, d3a); d3b = fma(g3b * x3b, inv, d3b); }\n"
+    "    }\n"
+    "    device float4 *pw = (device float4 *)(part_dw + ulong(tgid) * p.stride);\n"
+    "    if (a0) { pw[2u * v0] = d0a; pw[2u * v0 + 1u] = d0b; }\n"
+    "    if (a1) { pw[2u * v1] = d1a; pw[2u * v1 + 1u] = d1b; }\n"
+    "    if (a2) { pw[2u * v2] = d2a; pw[2u * v2 + 1u] = d2b; }\n"
+    "    if (a3) { pw[2u * v3] = d3a; pw[2u * v3 + 1u] = d3b; }\n"
     "}\n"
     "\n"
     "kernel void rmsnorm_bwd_1vec_f32(\n"
@@ -926,7 +1000,7 @@ static NSString *train_common_metal_source(void)
     "            dw = fma(gv * xv, inv, dw);\n"
     "        }\n"
     "    }\n"
-    "    if (active) ((device float4 *)(part_dw + ulong(tgid) * p.dim))[tid] = dw;\n"
+    "    if (active) ((device float4 *)(part_dw + ulong(tgid) * p.stride))[tid] = dw;\n"
     "}\n"
     "\n"
     "kernel void rmsnorm_bwd_gen(\n"
@@ -946,7 +1020,7 @@ static NSString *train_common_metal_source(void)
     "    uint total = p.row_end - p.row_start;\n"
     "    uint r0 = p.row_start + uint((ulong(total) * tgid) / p.n_parts);\n"
     "    uint r1 = p.row_start + uint((ulong(total) * (tgid + 1u)) / p.n_parts);\n"
-    "    device float *pdw = part_dw + ulong(tgid) * p.dim;\n"
+    "    device float *pdw = part_dw + ulong(tgid) * p.stride;\n"
     "    for (uint j = tid; j < p.dim; j += tg_sz) pdw[j] = 0.0f;\n"
     "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
     "    threadgroup float buf_sq[32], buf_yx[32];\n"
@@ -1005,9 +1079,24 @@ static NSString *train_common_metal_source(void)
     "{\n"
     "    if (gid >= p.dim) return;\n"
     "    float acc = 0.0f;\n"
-    "    for (uint k = 0u; k < p.n_parts; k++) acc += part_dw[ulong(k) * p.dim + gid];\n"
+    "    for (uint k = 0u; k < p.n_parts; k++) acc += part_dw[ulong(k) * p.stride + gid];\n"
     "    if (p.dtype == 0u) ((device float *)dw_out)[gid] = acc;\n"
     "    else ((device half *)dw_out)[gid] = half(acc);\n"
+    "}\n"
+    "\n"
+    "kernel void rmsnorm_bwd_dw_reduce_f4(\n"
+    "    device const float *part_dw [[buffer(0)]],\n"
+    "    device uchar *dw_out [[buffer(1)]],\n"
+    "    constant RmsBwdP &p [[buffer(2)]],\n"
+    "    uint gid [[thread_position_in_grid]])\n"
+    "{\n"
+    "    if (gid >= (p.dim >> 2)) return;\n"
+    "    float4 acc = float4(0.0f);\n"
+    "    for (uint k = 0u; k < p.n_parts; k++) {\n"
+    "        acc += ((device const float4 *)(part_dw + ulong(k) * p.stride))[gid];\n"
+    "    }\n"
+    "    if (p.dtype == 0u) ((device float4 *)dw_out)[gid] = acc;\n"
+    "    else ((device half4 *)dw_out)[gid] = half4(acc);\n"
     "}\n"
     "\n"
     "// ----------------------------------------------------------------------\n"
@@ -1023,6 +1112,34 @@ static NSString *train_common_metal_source(void)
     "        dsilu = fma(silu, 1.0f - sig, sig);\n"
     "    }\n"
     "    return float2((dy * u) * dsilu, dy * silu);\n"
+    "}\n"
+    "\n"
+    "kernel void swiglu_bwd_f16_vec8(\n"
+    "    device const h8_t *gate [[buffer(0)]],\n"
+    "    device const h8_t *up [[buffer(1)]],\n"
+    "    device const h8_t *dy [[buffer(2)]],\n"
+    "    device h8_t *dgate [[buffer(3)]],\n"
+    "    device h8_t *dup [[buffer(4)]],\n"
+    "    constant SwigluBwdP &p [[buffer(5)]],\n"
+    "    uint gid [[thread_position_in_grid]])\n"
+    "{\n"
+    "    ulong i = ulong(gid);\n"
+    "    if (i >= p.nvec) return;\n"
+    "    ulong idx = (p.start >> 3) + i;\n"
+    "    float4 ga, gb, ua, ub, ya, yb;\n"
+    "    unpack_h8(gate[idx], ga, gb);\n"
+    "    unpack_h8(up[idx], ua, ub);\n"
+    "    unpack_h8(dy[idx], ya, yb);\n"
+    "    float2 r0 = swiglu_bwd_el(ga[0], ua[0], ya[0]);\n"
+    "    float2 r1 = swiglu_bwd_el(ga[1], ua[1], ya[1]);\n"
+    "    float2 r2 = swiglu_bwd_el(ga[2], ua[2], ya[2]);\n"
+    "    float2 r3 = swiglu_bwd_el(ga[3], ua[3], ya[3]);\n"
+    "    float2 r4 = swiglu_bwd_el(gb[0], ub[0], yb[0]);\n"
+    "    float2 r5 = swiglu_bwd_el(gb[1], ub[1], yb[1]);\n"
+    "    float2 r6 = swiglu_bwd_el(gb[2], ub[2], yb[2]);\n"
+    "    float2 r7 = swiglu_bwd_el(gb[3], ub[3], yb[3]);\n"
+    "    dgate[idx] = pack_h8(float4(r0.x, r1.x, r2.x, r3.x), float4(r4.x, r5.x, r6.x, r7.x));\n"
+    "    dup[idx] = pack_h8(float4(r0.y, r1.y, r2.y, r3.y), float4(r4.y, r5.y, r6.y, r7.y));\n"
     "}\n"
     "\n"
     "kernel void swiglu_bwd_f16_vec4(\n"
@@ -1097,7 +1214,7 @@ static NSString *train_common_metal_source(void)
     "    uint batch, hq, hkv, gqa, nq, nkv, causal;\n"
     "    uint g_start, g_count, q_blocks, kv_blocks;\n"
     "    float scale, scale_log2;\n"
-    "    uint pad0;\n"
+    "    uint aligned16;\n"
     "};\n"
     "\n"
     "kernel void sdpa_bwd_dvec_f16(\n"
@@ -1204,7 +1321,7 @@ static NSString *train_sdpa_metal_source(uint32_t head_dim, int is_f16)
     "    uint batch, hq, hkv, gqa, nq, nkv, causal;\n"
     "    uint g_start, g_count, q_blocks, kv_blocks;\n"
     "    float scale, scale_log2;\n"
-    "    uint pad0;\n"
+    "    uint aligned16;\n"
     "};\n"
     "\n"
     "static inline void load_tile_f32(device const elem_t *base, threadgroup float *dst,\n"
@@ -1228,6 +1345,9 @@ static NSString *train_sdpa_metal_source(uint32_t head_dim, int is_f16)
     "}\n"
     "\n"
     "#if FA_F16\n"
+    "typedef vec<half, 8> h8_t;\n"
+    "#define DS_SCALE 16.0f\n"
+    "#define INV_DS_SCALE 0.0625f\n"
     "static inline void load_tile_h16(device const half *base, threadgroup half *dst,\n"
     "                                 uint r0, uint nrows, uint limit, uint tid, uint nthr) {\n"
     "    constexpr uint vpr = FA_D / 4u;\n"
@@ -1244,21 +1364,23 @@ static NSString *train_sdpa_metal_source(uint32_t head_dim, int is_f16)
     "    }\n"
     "}\n"
     "\n"
-    "static inline void load_tile_both(device const half *base, threadgroup half *dh,\n"
-    "                                  threadgroup float *df, uint r0, uint nrows,\n"
-    "                                  uint limit, uint tid, uint nthr) {\n"
-    "    constexpr uint vpr = FA_D / 4u;\n"
-    "    uint total = nrows * vpr;\n"
-    "    for (uint idx = tid; idx < total; idx += nthr) {\n"
-    "        uint r = idx / vpr;\n"
-    "        uint c = (idx - r * vpr) * 4u;\n"
-    "        half4 h = half4(0.0h);\n"
-    "        if (r0 + r < limit) {\n"
-    "            packed_half4 ph = *(device const packed_half4 *)(base + ulong(r0 + r) * FA_D + c);\n"
-    "            h = half4(ph[0], ph[1], ph[2], ph[3]);\n"
+    "static inline void load_tile_h16_opt(device const half *base, threadgroup half *dst,\n"
+    "                                     uint r0, uint nrows, uint limit, uint tid,\n"
+    "                                     uint nthr, uint aligned16) {\n"
+    "    if (aligned16 != 0u) {\n"
+    "        constexpr uint vpr = FA_D / 8u;\n"
+    "        uint total = nrows * vpr;\n"
+    "        for (uint idx = tid; idx < total; idx += nthr) {\n"
+    "            uint r = idx / vpr;\n"
+    "            uint c = (idx - r * vpr) * 8u;\n"
+    "            h8_t h = h8_t(0.0h);\n"
+    "            if (r0 + r < limit) {\n"
+    "                h = *(device const h8_t *)(base + ulong(r0 + r) * FA_D + c);\n"
+    "            }\n"
+    "            *(threadgroup h8_t *)(dst + r * LDH + c) = h;\n"
     "        }\n"
-    "        *(threadgroup half4 *)(dh + r * LDH + c) = h;\n"
-    "        *(threadgroup float4 *)(df + r * LDF + c) = float4(h);\n"
+    "    } else {\n"
+    "        load_tile_h16(base, dst, r0, nrows, limit, tid, nthr);\n"
     "    }\n"
     "}\n"
     "#endif\n"
@@ -1463,9 +1585,360 @@ static NSString *train_sdpa_metal_source(uint32_t head_dim, int is_f16)
     "\n"
     "// ======================================================================\n"
     "// Kernel B: FlashAttention-2 Backward Pass 2 (KV-Outer dK, dV)\n"
-    "// Zero atomics, GQA loop inside TG, strict float32 P and dS.\n"
+    "// Zero atomics, GQA loop inside TG, causal-balanced grid, strict float32\n"
+    "// accumulation (half x half -> float MMA on FP16 with DS_SCALE=16).\n"
     "// ======================================================================\n"
-    "#if (!FA_F16 && FA_D == 128u)\n"
+    "#if FA_F16 && (FA_D == 64u)\n"
+    "#define DK_NSG 2u\n"
+    "#define DK_BC 32u\n"
+    "#define DK_NTHR 64u\n"
+    "kernel void sdpa_bwd_dkdv(\n"
+    "    device const half *Q [[buffer(0)]],\n"
+    "    device const half *K [[buffer(1)]],\n"
+    "    device const half *V [[buffer(2)]],\n"
+    "    device const half *dO [[buffer(3)]],\n"
+    "    device const float *LSE [[buffer(4)]],\n"
+    "    device const float *D_vec [[buffer(5)]],\n"
+    "    device half *dK [[buffer(6)]],\n"
+    "    device half *dV [[buffer(7)]],\n"
+    "    constant SdpaP &p [[buffer(8)]],\n"
+    "    uint tgid [[threadgroup_position_in_grid]],\n"
+    "    ushort tid [[thread_index_in_threadgroup]],\n"
+    "    ushort sg [[simdgroup_index_in_threadgroup]],\n"
+    "    ushort lid [[thread_index_in_simdgroup]])\n"
+    "{\n"
+    "    uint kb = tgid / p.g_count;\n"
+    "    uint g_rel = tgid - kb * p.g_count;\n"
+    "    if (kb >= p.kv_blocks) return;\n"
+    "    uint k0 = kb * DK_BC;\n"
+    "    if (k0 >= p.nkv) return;\n"
+    "    uint g = p.g_start + g_rel;\n"
+    "    uint b = g / p.hkv;\n"
+    "    uint hkv = g % p.hkv;\n"
+    "    uint sg_k0 = k0 + uint(sg) * 16u;\n"
+    "    device const half *k_base = K + ((ulong(b) * p.hkv + hkv) * p.nkv) * FA_D;\n"
+    "    device const half *v_base = V + ((ulong(b) * p.hkv + hkv) * p.nkv) * FA_D;\n"
+    "    device half *dk_base = dK + ((ulong(b) * p.hkv + hkv) * p.nkv) * FA_D;\n"
+    "    device half *dv_base = dV + ((ulong(b) * p.hkv + hkv) * p.nkv) * FA_D;\n"
+    "    threadgroup half smem_qh[16u * LDH];\n"
+    "    threadgroup half smem_doh[16u * LDH];\n"
+    "    threadgroup float smem_sg[DK_NSG * 512u];\n"
+    "    threadgroup float smem_lse2[16u];\n"
+    "    threadgroup float smem_d[16u];\n"
+    "    threadgroup float *my_s = smem_sg + uint(sg) * 512u;\n"
+    "    threadgroup float *my_dp = my_s + 256u;\n"
+    "#define DECL_KV2(i) \\\n"
+    "    simdgroup_matrix<half, 8, 8> kta_##i; simdgroup_matrix<half, 8, 8> ktb_##i; \\\n"
+    "    simdgroup_matrix<half, 8, 8> vta_##i; simdgroup_matrix<half, 8, 8> vtb_##i; \\\n"
+    "    simdgroup_matrix<float, 8, 8> dka_##i = make_filled_simdgroup_matrix<float, 8, 8>(0.0f); \\\n"
+    "    simdgroup_matrix<float, 8, 8> dkb_##i = make_filled_simdgroup_matrix<float, 8, 8>(0.0f); \\\n"
+    "    simdgroup_matrix<float, 8, 8> dva_##i = make_filled_simdgroup_matrix<float, 8, 8>(0.0f); \\\n"
+    "    simdgroup_matrix<float, 8, 8> dvb_##i = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);\n"
+    "    FOR_D(DECL_KV2)\n"
+    "#undef DECL_KV2\n"
+    "    load_tile_h16_opt(k_base, smem_qh, k0, 16u, p.nkv, tid, DK_NTHR, p.aligned16);\n"
+    "    load_tile_h16_opt(k_base, smem_doh, k0 + 16u, 16u, p.nkv, tid, DK_NTHR, p.aligned16);\n"
+    "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+    "    threadgroup half *ks = (sg == 0u) ? smem_qh : smem_doh;\n"
+    "#define LD_KT2(i) \\\n"
+    "    simdgroup_load(kta_##i, ks + (i) * 8u, LDH, ulong2(0, 0), true); \\\n"
+    "    simdgroup_load(ktb_##i, ks + 8u * LDH + (i) * 8u, LDH, ulong2(0, 0), true);\n"
+    "    FOR_D(LD_KT2)\n"
+    "#undef LD_KT2\n"
+    "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+    "    load_tile_h16_opt(v_base, smem_qh, k0, 16u, p.nkv, tid, DK_NTHR, p.aligned16);\n"
+    "    load_tile_h16_opt(v_base, smem_doh, k0 + 16u, 16u, p.nkv, tid, DK_NTHR, p.aligned16);\n"
+    "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+    "    threadgroup half *vs = (sg == 0u) ? smem_qh : smem_doh;\n"
+    "#define LD_VT2(i) \\\n"
+    "    simdgroup_load(vta_##i, vs + (i) * 8u, LDH, ulong2(0, 0), true); \\\n"
+    "    simdgroup_load(vtb_##i, vs + 8u * LDH + (i) * 8u, LDH, ulong2(0, 0), true);\n"
+    "    FOR_D(LD_VT2)\n"
+    "#undef LD_VT2\n"
+    "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+    "    int causal_shift = int(p.nkv) - int(p.nq);\n"
+    "    uint q_start = 0u;\n"
+    "    if (p.causal) {\n"
+    "        int qs = int(k0) - causal_shift;\n"
+    "        q_start = (qs <= 0) ? 0u : min(p.nq, (uint(qs) & ~15u));\n"
+    "    }\n"
+    "    uint k_c = lid & 15u; uint grp = lid >> 4; uint r0_q = grp * 8u; uint k_idx = sg_k0 + k_c;\n"
+    "    for (uint g_sub = 0u; g_sub < p.gqa; g_sub++) {\n"
+    "        uint hq = hkv * p.gqa + g_sub;\n"
+    "        uint h_rel = g_rel * p.gqa + g_sub;\n"
+    "        device const half *q_base = Q + ((ulong(b) * p.hq + hq) * p.nq) * FA_D;\n"
+    "        device const half *do_base = dO + ((ulong(b) * p.hq + hq) * p.nq) * FA_D;\n"
+    "        device const float *lse_base = LSE + (ulong(b) * p.hq + hq) * p.nq;\n"
+    "        device const float *d_base = D_vec + ulong(h_rel) * p.nq;\n"
+    "        for (uint q0 = q_start; q0 < p.nq; q0 += 16u) {\n"
+    "            load_tile_h16_opt(q_base, smem_qh, q0, 16u, p.nq, tid, DK_NTHR, p.aligned16);\n"
+    "            load_tile_h16_opt(do_base, smem_doh, q0, 16u, p.nq, tid, DK_NTHR, p.aligned16);\n"
+    "            if (tid < 16u) {\n"
+    "                uint qi = q0 + tid;\n"
+    "                smem_lse2[tid] = (qi < p.nq) ? (lse_base[qi] * LOG2E_F) : 0.0f;\n"
+    "                smem_d[tid] = (qi < p.nq) ? d_base[qi] : 0.0f;\n"
+    "            }\n"
+    "            threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+    "            simdgroup_matrix<float, 8, 8> s00 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);\n"
+    "            simdgroup_matrix<float, 8, 8> s01 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);\n"
+    "            simdgroup_matrix<float, 8, 8> s10 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);\n"
+    "            simdgroup_matrix<float, 8, 8> s11 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);\n"
+    "            simdgroup_matrix<float, 8, 8> p00 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);\n"
+    "            simdgroup_matrix<float, 8, 8> p01 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);\n"
+    "            simdgroup_matrix<float, 8, 8> p10 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);\n"
+    "            simdgroup_matrix<float, 8, 8> p11 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);\n"
+    "            simdgroup_matrix<half, 8, 8> qa0, qa1, da0, da1;\n"
+    "#define ACC_SDP2(i) \\\n"
+    "            simdgroup_load(qa0, smem_qh + (i) * 8u, LDH); \\\n"
+    "            simdgroup_load(qa1, smem_qh + 8u * LDH + (i) * 8u, LDH); \\\n"
+    "            simdgroup_multiply_accumulate(s00, qa0, kta_##i, s00); \\\n"
+    "            simdgroup_multiply_accumulate(s01, qa0, ktb_##i, s01); \\\n"
+    "            simdgroup_multiply_accumulate(s10, qa1, kta_##i, s10); \\\n"
+    "            simdgroup_multiply_accumulate(s11, qa1, ktb_##i, s11); \\\n"
+    "            simdgroup_load(da0, smem_doh + (i) * 8u, LDH); \\\n"
+    "            simdgroup_load(da1, smem_doh + 8u * LDH + (i) * 8u, LDH); \\\n"
+    "            simdgroup_multiply_accumulate(p00, da0, vta_##i, p00); \\\n"
+    "            simdgroup_multiply_accumulate(p01, da0, vtb_##i, p01); \\\n"
+    "            simdgroup_multiply_accumulate(p10, da1, vta_##i, p10); \\\n"
+    "            simdgroup_multiply_accumulate(p11, da1, vtb_##i, p11);\n"
+    "            FOR_D(ACC_SDP2)\n"
+    "#undef ACC_SDP2\n"
+    "            simdgroup_store(s00, my_s, 16u); simdgroup_store(s01, my_s + 8u, 16u);\n"
+    "            simdgroup_store(s10, my_s + 128u, 16u); simdgroup_store(s11, my_s + 136u, 16u);\n"
+    "            simdgroup_store(p00, my_dp, 16u); simdgroup_store(p01, my_dp + 8u, 16u);\n"
+    "            simdgroup_store(p10, my_dp + 128u, 16u); simdgroup_store(p11, my_dp + 136u, 16u);\n"
+    "            simdgroup_barrier(mem_flags::mem_threadgroup);\n"
+    "            bool unmasked = (!p.causal || (int(sg_k0 + 15u) <= int(q0) + causal_shift)) &&\n"
+    "                            (q0 + 16u <= p.nq) && (sg_k0 + 16u <= p.nkv);\n"
+    "            half pv[8], dv[8];\n"
+    "            if (unmasked) {\n"
+    "                for (uint t = 0u; t < 8u; t++) {\n"
+    "                    float p_val = exp2(fma(my_s[(r0_q + t) * 16u + k_c], p.scale_log2, -smem_lse2[r0_q + t]));\n"
+    "                    pv[t] = half(p_val);\n"
+    "                    dv[t] = half(p_val * (my_dp[(r0_q + t) * 16u + k_c] - smem_d[r0_q + t]) * DS_SCALE);\n"
+    "                }\n"
+    "            } else {\n"
+    "                for (uint t = 0u; t < 8u; t++) {\n"
+    "                    uint qi = q0 + r0_q + t;\n"
+    "                    float p_val = 0.0f, d_val = 0.0f;\n"
+    "                    if (k_idx < p.nkv && qi < p.nq && (!p.causal || int(k_idx) <= int(qi) + causal_shift)) {\n"
+    "                        p_val = exp2(fma(my_s[(r0_q + t) * 16u + k_c], p.scale_log2, -smem_lse2[r0_q + t]));\n"
+    "                        d_val = p_val * (my_dp[(r0_q + t) * 16u + k_c] - smem_d[r0_q + t]) * DS_SCALE;\n"
+    "                    }\n"
+    "                    pv[t] = half(p_val); dv[t] = half(d_val);\n"
+    "                }\n"
+    "            }\n"
+    "            simdgroup_barrier(mem_flags::mem_threadgroup);\n"
+    "            threadgroup half *my_ph = (threadgroup half *)my_s;\n"
+    "            threadgroup half *my_dsh = (threadgroup half *)my_dp;\n"
+    "            for (uint t = 0u; t < 8u; t++) {\n"
+    "                my_ph[k_c * 16u + r0_q + t] = pv[t];\n"
+    "                my_dsh[k_c * 16u + r0_q + t] = dv[t];\n"
+    "            }\n"
+    "            simdgroup_barrier(mem_flags::mem_threadgroup);\n"
+    "            simdgroup_matrix<half, 8, 8> pt00, pt01, pt10, pt11, ds00, ds01, ds10, ds11, bm0, bm1;\n"
+    "            simdgroup_load(pt00, my_ph, 16u); simdgroup_load(pt01, my_ph + 8u, 16u);\n"
+    "            simdgroup_load(pt10, my_ph + 128u, 16u); simdgroup_load(pt11, my_ph + 136u, 16u);\n"
+    "            simdgroup_load(ds00, my_dsh, 16u); simdgroup_load(ds01, my_dsh + 8u, 16u);\n"
+    "            simdgroup_load(ds10, my_dsh + 128u, 16u); simdgroup_load(ds11, my_dsh + 136u, 16u);\n"
+    "#define ACC_DKDV2(i) \\\n"
+    "            simdgroup_load(bm0, smem_doh + (i) * 8u, LDH); \\\n"
+    "            simdgroup_load(bm1, smem_doh + 8u * LDH + (i) * 8u, LDH); \\\n"
+    "            simdgroup_multiply_accumulate(dva_##i, pt00, bm0, dva_##i); \\\n"
+    "            simdgroup_multiply_accumulate(dva_##i, pt01, bm1, dva_##i); \\\n"
+    "            simdgroup_multiply_accumulate(dvb_##i, pt10, bm0, dvb_##i); \\\n"
+    "            simdgroup_multiply_accumulate(dvb_##i, pt11, bm1, dvb_##i); \\\n"
+    "            simdgroup_load(bm0, smem_qh + (i) * 8u, LDH); \\\n"
+    "            simdgroup_load(bm1, smem_qh + 8u * LDH + (i) * 8u, LDH); \\\n"
+    "            simdgroup_multiply_accumulate(dka_##i, ds00, bm0, dka_##i); \\\n"
+    "            simdgroup_multiply_accumulate(dka_##i, ds01, bm1, dka_##i); \\\n"
+    "            simdgroup_multiply_accumulate(dkb_##i, ds10, bm0, dkb_##i); \\\n"
+    "            simdgroup_multiply_accumulate(dkb_##i, ds11, bm1, dkb_##i);\n"
+    "            FOR_D(ACC_DKDV2)\n"
+    "#undef ACC_DKDV2\n"
+    "            threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+    "        }\n"
+    "    }\n"
+    "    float dk_sc = p.scale * INV_DS_SCALE;\n"
+    "#define ST_DKDV2(i) \\\n"
+    "    store_sg_tile(dka_##i, my_s, dk_base, sg_k0, (i) * 8u, p.nkv, dk_sc, lid); \\\n"
+    "    store_sg_tile(dkb_##i, my_s, dk_base, sg_k0 + 8u, (i) * 8u, p.nkv, dk_sc, lid); \\\n"
+    "    store_sg_tile(dva_##i, my_s, dv_base, sg_k0, (i) * 8u, p.nkv, 1.0f, lid); \\\n"
+    "    store_sg_tile(dvb_##i, my_s, dv_base, sg_k0 + 8u, (i) * 8u, p.nkv, 1.0f, lid);\n"
+    "    FOR_D(ST_DKDV2)\n"
+    "#undef ST_DKDV2\n"
+    "}\n"
+    "#elif FA_F16\n"
+    "#define DK_NSG 4u\n"
+    "#define DK_BC 32u\n"
+    "#define DK_NTHR 128u\n"
+    "kernel void sdpa_bwd_dkdv(\n"
+    "    device const half *Q [[buffer(0)]],\n"
+    "    device const half *K [[buffer(1)]],\n"
+    "    device const half *V [[buffer(2)]],\n"
+    "    device const half *dO [[buffer(3)]],\n"
+    "    device const float *LSE [[buffer(4)]],\n"
+    "    device const float *D_vec [[buffer(5)]],\n"
+    "    device half *dK [[buffer(6)]],\n"
+    "    device half *dV [[buffer(7)]],\n"
+    "    constant SdpaP &p [[buffer(8)]],\n"
+    "    uint tgid [[threadgroup_position_in_grid]],\n"
+    "    ushort tid [[thread_index_in_threadgroup]],\n"
+    "    ushort sg [[simdgroup_index_in_threadgroup]],\n"
+    "    ushort lid [[thread_index_in_simdgroup]])\n"
+    "{\n"
+    "    uint kb = tgid / p.g_count;\n"
+    "    uint g_rel = tgid - kb * p.g_count;\n"
+    "    if (kb >= p.kv_blocks) return;\n"
+    "    uint k0 = kb * DK_BC;\n"
+    "    if (k0 >= p.nkv) return;\n"
+    "    uint g = p.g_start + g_rel;\n"
+    "    uint b = g / p.hkv;\n"
+    "    uint hkv = g % p.hkv;\n"
+    "    uint sg_k0 = k0 + uint(sg) * 8u;\n"
+    "    device const half *k_base = K + ((ulong(b) * p.hkv + hkv) * p.nkv) * FA_D;\n"
+    "    device const half *v_base = V + ((ulong(b) * p.hkv + hkv) * p.nkv) * FA_D;\n"
+    "    device half *dk_base = dK + ((ulong(b) * p.hkv + hkv) * p.nkv) * FA_D;\n"
+    "    device half *dv_base = dV + ((ulong(b) * p.hkv + hkv) * p.nkv) * FA_D;\n"
+    "    threadgroup half smem_qh[16u * LDH];\n"
+    "    threadgroup half smem_doh[16u * LDH];\n"
+    "    threadgroup float smem_sg[DK_NSG * 2u * SG_SCRATCH];\n"
+    "    threadgroup float smem_lse2[16u];\n"
+    "    threadgroup float smem_d[16u];\n"
+    "    threadgroup float *my_s = smem_sg + uint(sg) * (2u * SG_SCRATCH);\n"
+    "    threadgroup float *my_dp = my_s + SG_SCRATCH;\n"
+    "#define DECL_KV(i) simdgroup_matrix<half, 8, 8> kt_##i; simdgroup_matrix<half, 8, 8> vt_##i;\n"
+    "    FOR_D(DECL_KV)\n"
+    "#undef DECL_KV\n"
+    "    load_tile_h16_opt(k_base, smem_qh, k0, 16u, p.nkv, tid, DK_NTHR, p.aligned16);\n"
+    "    load_tile_h16_opt(k_base, smem_doh, k0 + 16u, 16u, p.nkv, tid, DK_NTHR, p.aligned16);\n"
+    "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+    "    threadgroup half *k_src = (sg < 2u) ? (smem_qh + uint(sg) * 8u * LDH)\n"
+    "                                        : (smem_doh + uint(sg - 2u) * 8u * LDH);\n"
+    "#define LOAD_KT_H(i) simdgroup_load(kt_##i, k_src + (i) * 8u, LDH, ulong2(0, 0), true);\n"
+    "    FOR_D(LOAD_KT_H)\n"
+    "#undef LOAD_KT_H\n"
+    "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+    "    load_tile_h16_opt(v_base, smem_qh, k0, 16u, p.nkv, tid, DK_NTHR, p.aligned16);\n"
+    "    load_tile_h16_opt(v_base, smem_doh, k0 + 16u, 16u, p.nkv, tid, DK_NTHR, p.aligned16);\n"
+    "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+    "    threadgroup half *v_src = (sg < 2u) ? (smem_qh + uint(sg) * 8u * LDH)\n"
+    "                                        : (smem_doh + uint(sg - 2u) * 8u * LDH);\n"
+    "#define LOAD_VT_H(i) simdgroup_load(vt_##i, v_src + (i) * 8u, LDH, ulong2(0, 0), true);\n"
+    "    FOR_D(LOAD_VT_H)\n"
+    "#undef LOAD_VT_H\n"
+    "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+    "#define INIT_DKDV(i) \\\n"
+    "    simdgroup_matrix<float, 8, 8> dk_##i = make_filled_simdgroup_matrix<float, 8, 8>(0.0f); \\\n"
+    "    simdgroup_matrix<float, 8, 8> dv_##i = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);\n"
+    "    FOR_D(INIT_DKDV)\n"
+    "#undef INIT_DKDV\n"
+    "    int causal_shift = int(p.nkv) - int(p.nq);\n"
+    "    uint q_start = 0u;\n"
+    "    if (p.causal) {\n"
+    "        int qs = int(k0) - causal_shift;\n"
+    "        q_start = (qs <= 0) ? 0u : min(p.nq, (uint(qs) & ~15u));\n"
+    "    }\n"
+    "    uint k_c = lid & 7u; uint grp = lid >> 3; uint r0_q = grp * 4u; uint k_idx = sg_k0 + k_c;\n"
+    "    for (uint g_sub = 0u; g_sub < p.gqa; g_sub++) {\n"
+    "        uint hq = hkv * p.gqa + g_sub;\n"
+    "        uint h_rel = g_rel * p.gqa + g_sub;\n"
+    "        device const half *q_base = Q + ((ulong(b) * p.hq + hq) * p.nq) * FA_D;\n"
+    "        device const half *do_base = dO + ((ulong(b) * p.hq + hq) * p.nq) * FA_D;\n"
+    "        device const float *lse_base = LSE + (ulong(b) * p.hq + hq) * p.nq;\n"
+    "        device const float *d_base = D_vec + ulong(h_rel) * p.nq;\n"
+    "        for (uint q0 = q_start; q0 < p.nq; q0 += 16u) {\n"
+    "            load_tile_h16_opt(q_base, smem_qh, q0, 16u, p.nq, tid, DK_NTHR, p.aligned16);\n"
+    "            load_tile_h16_opt(do_base, smem_doh, q0, 16u, p.nq, tid, DK_NTHR, p.aligned16);\n"
+    "            if (tid < 16u) {\n"
+    "                uint qi = q0 + tid;\n"
+    "                smem_lse2[tid] = (qi < p.nq) ? (lse_base[qi] * LOG2E_F) : 0.0f;\n"
+    "                smem_d[tid] = (qi < p.nq) ? d_base[qi] : 0.0f;\n"
+    "            }\n"
+    "            threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+    "            simdgroup_matrix<float, 8, 8> s0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);\n"
+    "            simdgroup_matrix<float, 8, 8> s1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);\n"
+    "            simdgroup_matrix<float, 8, 8> dp0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);\n"
+    "            simdgroup_matrix<float, 8, 8> dp1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);\n"
+    "            simdgroup_matrix<half, 8, 8> qa0, qa1, da0, da1;\n"
+    "#define ACC_SDP_H(i) \\\n"
+    "            simdgroup_load(qa0, smem_qh + (i) * 8u, LDH); \\\n"
+    "            simdgroup_load(qa1, smem_qh + 8u * LDH + (i) * 8u, LDH); \\\n"
+    "            simdgroup_multiply_accumulate(s0, qa0, kt_##i, s0); \\\n"
+    "            simdgroup_multiply_accumulate(s1, qa1, kt_##i, s1); \\\n"
+    "            simdgroup_load(da0, smem_doh + (i) * 8u, LDH); \\\n"
+    "            simdgroup_load(da1, smem_doh + 8u * LDH + (i) * 8u, LDH); \\\n"
+    "            simdgroup_multiply_accumulate(dp0, da0, vt_##i, dp0); \\\n"
+    "            simdgroup_multiply_accumulate(dp1, da1, vt_##i, dp1);\n"
+    "            FOR_D(ACC_SDP_H)\n"
+    "#undef ACC_SDP_H\n"
+    "            simdgroup_store(s0, my_s, LDS); simdgroup_store(s1, my_s + 8u * LDS, LDS);\n"
+    "            simdgroup_store(dp0, my_dp, LDS); simdgroup_store(dp1, my_dp + 8u * LDS, LDS);\n"
+    "            simdgroup_barrier(mem_flags::mem_threadgroup);\n"
+    "            bool unmasked = (!p.causal || (int(sg_k0 + 7u) <= int(q0) + causal_shift)) &&\n"
+    "                            (q0 + 16u <= p.nq) && (sg_k0 + 8u <= p.nkv);\n"
+    "            float pv0 = 0.0f, pv1 = 0.0f, pv2 = 0.0f, pv3 = 0.0f;\n"
+    "            float ds0_v = 0.0f, ds1_v = 0.0f, ds2_v = 0.0f, ds3_v = 0.0f;\n"
+    "            if (unmasked) {\n"
+    "                pv0 = exp2(fma(my_s[(r0_q + 0u) * LDS + k_c], p.scale_log2, -smem_lse2[r0_q + 0u]));\n"
+    "                ds0_v = pv0 * (my_dp[(r0_q + 0u) * LDS + k_c] - smem_d[r0_q + 0u]) * DS_SCALE;\n"
+    "                pv1 = exp2(fma(my_s[(r0_q + 1u) * LDS + k_c], p.scale_log2, -smem_lse2[r0_q + 1u]));\n"
+    "                ds1_v = pv1 * (my_dp[(r0_q + 1u) * LDS + k_c] - smem_d[r0_q + 1u]) * DS_SCALE;\n"
+    "                pv2 = exp2(fma(my_s[(r0_q + 2u) * LDS + k_c], p.scale_log2, -smem_lse2[r0_q + 2u]));\n"
+    "                ds2_v = pv2 * (my_dp[(r0_q + 2u) * LDS + k_c] - smem_d[r0_q + 2u]) * DS_SCALE;\n"
+    "                pv3 = exp2(fma(my_s[(r0_q + 3u) * LDS + k_c], p.scale_log2, -smem_lse2[r0_q + 3u]));\n"
+    "                ds3_v = pv3 * (my_dp[(r0_q + 3u) * LDS + k_c] - smem_d[r0_q + 3u]) * DS_SCALE;\n"
+    "            } else if (k_idx < p.nkv) {\n"
+    "                for (uint t = 0u; t < 4u; t++) {\n"
+    "                    uint qi = q0 + r0_q + t;\n"
+    "                    if (qi < p.nq && (!p.causal || int(k_idx) <= int(qi) + causal_shift)) {\n"
+    "                        float pv = exp2(fma(my_s[(r0_q + t) * LDS + k_c], p.scale_log2, -smem_lse2[r0_q + t]));\n"
+    "                        float dv = pv * (my_dp[(r0_q + t) * LDS + k_c] - smem_d[r0_q + t]) * DS_SCALE;\n"
+    "                        if (t == 0u) { pv0 = pv; ds0_v = dv; }\n"
+    "                        else if (t == 1u) { pv1 = pv; ds1_v = dv; }\n"
+    "                        else if (t == 2u) { pv2 = pv; ds2_v = dv; }\n"
+    "                        else { pv3 = pv; ds3_v = dv; }\n"
+    "                    }\n"
+    "                }\n"
+    "            }\n"
+    "            simdgroup_barrier(mem_flags::mem_threadgroup);\n"
+    "            threadgroup half *my_ph = (threadgroup half *)my_s;\n"
+    "            threadgroup half *my_dsh = (threadgroup half *)my_dp;\n"
+    "            my_ph[k_c * 16u + r0_q + 0u] = half(pv0);\n"
+    "            my_ph[k_c * 16u + r0_q + 1u] = half(pv1);\n"
+    "            my_ph[k_c * 16u + r0_q + 2u] = half(pv2);\n"
+    "            my_ph[k_c * 16u + r0_q + 3u] = half(pv3);\n"
+    "            my_dsh[k_c * 16u + r0_q + 0u] = half(ds0_v);\n"
+    "            my_dsh[k_c * 16u + r0_q + 1u] = half(ds1_v);\n"
+    "            my_dsh[k_c * 16u + r0_q + 2u] = half(ds2_v);\n"
+    "            my_dsh[k_c * 16u + r0_q + 3u] = half(ds3_v);\n"
+    "            simdgroup_barrier(mem_flags::mem_threadgroup);\n"
+    "            simdgroup_matrix<half, 8, 8> pt0, pt1, dst0, dst1, bm0, bm1;\n"
+    "            simdgroup_load(pt0, my_ph, 16u); simdgroup_load(pt1, my_ph + 8u, 16u);\n"
+    "            simdgroup_load(dst0, my_dsh, 16u); simdgroup_load(dst1, my_dsh + 8u, 16u);\n"
+    "#define ACC_DKDV_H(i) \\\n"
+    "            simdgroup_load(bm0, smem_doh + (i) * 8u, LDH); \\\n"
+    "            simdgroup_load(bm1, smem_doh + 8u * LDH + (i) * 8u, LDH); \\\n"
+    "            simdgroup_multiply_accumulate(dv_##i, pt0, bm0, dv_##i); \\\n"
+    "            simdgroup_multiply_accumulate(dv_##i, pt1, bm1, dv_##i); \\\n"
+    "            simdgroup_load(bm0, smem_qh + (i) * 8u, LDH); \\\n"
+    "            simdgroup_load(bm1, smem_qh + 8u * LDH + (i) * 8u, LDH); \\\n"
+    "            simdgroup_multiply_accumulate(dk_##i, dst0, bm0, dk_##i); \\\n"
+    "            simdgroup_multiply_accumulate(dk_##i, dst1, bm1, dk_##i);\n"
+    "            FOR_D(ACC_DKDV_H)\n"
+    "#undef ACC_DKDV_H\n"
+    "            threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+    "        }\n"
+    "    }\n"
+    "    float dk_sc = p.scale * INV_DS_SCALE;\n"
+    "#define STORE_DKDV_H(i) \\\n"
+    "    store_sg_tile(dk_##i, my_s, dk_base, sg_k0, (i) * 8u, p.nkv, dk_sc, lid); \\\n"
+    "    store_sg_tile(dv_##i, my_s, dv_base, sg_k0, (i) * 8u, p.nkv, 1.0f, lid);\n"
+    "    FOR_D(STORE_DKDV_H)\n"
+    "#undef STORE_DKDV_H\n"
+    "}\n"
+    "#else\n"
+    "#if (FA_D == 128u)\n"
     "#define DK_NSG 2u\n"
     "#define DK_BC 16u\n"
     "#define DK_NTHR 64u\n"
@@ -1492,9 +1965,9 @@ static NSString *train_sdpa_metal_source(uint32_t head_dim, int is_f16)
     "    ushort sg [[simdgroup_index_in_threadgroup]],\n"
     "    ushort lid [[thread_index_in_simdgroup]])\n"
     "{\n"
-    "    uint g_rel = tgid / p.kv_blocks;\n"
-    "    uint kb = tgid - g_rel * p.kv_blocks;\n"
-    "    if (g_rel >= p.g_count) return;\n"
+    "    uint kb = tgid / p.g_count;\n"
+    "    uint g_rel = tgid - kb * p.g_count;\n"
+    "    if (kb >= p.kv_blocks) return;\n"
     "    uint k0 = kb * DK_BC;\n"
     "    if (k0 >= p.nkv) return;\n"
     "    uint g = p.g_start + g_rel;\n"
@@ -1508,10 +1981,6 @@ static NSString *train_sdpa_metal_source(uint32_t head_dim, int is_f16)
     "\n"
     "    threadgroup float smem_qf[16u * LDF];\n"
     "    threadgroup float smem_dof[16u * LDF];\n"
-    "#if FA_F16\n"
-    "    threadgroup half smem_qh[16u * LDH];\n"
-    "    threadgroup half smem_doh[16u * LDH];\n"
-    "#endif\n"
     "#if DK_K_IN_SMEM\n"
     "    threadgroup float smem_kt[FA_D * 20u];\n"
     "#endif\n"
@@ -1521,30 +1990,7 @@ static NSString *train_sdpa_metal_source(uint32_t head_dim, int is_f16)
     "    threadgroup float *my_s = smem_sg + uint(sg) * (2u * SG_SCRATCH);\n"
     "    threadgroup float *my_dp = my_s + SG_SCRATCH;\n"
     "\n"
-    "    // Stage K and V once before the Q loop into named scalars (or smem_kt for F32 D=128).\n"
-    "#if FA_F16\n"
-    "#define DECL_KV(i) simdgroup_matrix<half, 8, 8> kt_##i; simdgroup_matrix<half, 8, 8> vt_##i;\n"
-    "    FOR_D(DECL_KV)\n"
-    "#undef DECL_KV\n"
-    "    load_tile_h16(k_base, smem_qh, k0, 16u, p.nkv, tid, DK_NTHR);\n"
-    "    load_tile_h16(k_base, smem_doh, k0 + 16u, 16u, p.nkv, tid, DK_NTHR);\n"
-    "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
-    "    threadgroup half *k_src = (sg < 2u) ? (smem_qh + uint(sg) * 8u * LDH)\n"
-    "                                        : (smem_doh + uint(sg - 2u) * 8u * LDH);\n"
-    "#define LOAD_KT_H(i) simdgroup_load(kt_##i, k_src + (i) * 8u, LDH, ulong2(0, 0), true);\n"
-    "    FOR_D(LOAD_KT_H)\n"
-    "#undef LOAD_KT_H\n"
-    "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
-    "    load_tile_h16(v_base, smem_qh, k0, 16u, p.nkv, tid, DK_NTHR);\n"
-    "    load_tile_h16(v_base, smem_doh, k0 + 16u, 16u, p.nkv, tid, DK_NTHR);\n"
-    "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
-    "    threadgroup half *v_src = (sg < 2u) ? (smem_qh + uint(sg) * 8u * LDH)\n"
-    "                                        : (smem_doh + uint(sg - 2u) * 8u * LDH);\n"
-    "#define LOAD_VT_H(i) simdgroup_load(vt_##i, v_src + (i) * 8u, LDH, ulong2(0, 0), true);\n"
-    "    FOR_D(LOAD_VT_H)\n"
-    "#undef LOAD_VT_H\n"
-    "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
-    "#elif DK_K_IN_SMEM\n"
+    "#if DK_K_IN_SMEM\n"
     "#define DECL_V(i) simdgroup_matrix<float, 8, 8> vt_##i;\n"
     "    FOR_D(DECL_V)\n"
     "#undef DECL_V\n"
@@ -1611,13 +2057,8 @@ static NSString *train_sdpa_metal_source(uint32_t head_dim, int is_f16)
     "        device const float *d_base = D_vec + ulong(h_rel) * p.nq;\n"
     "\n"
     "        for (uint q0 = q_start; q0 < p.nq; q0 += 16u) {\n"
-    "#if FA_F16\n"
-    "            load_tile_both(q_base, smem_qh, smem_qf, q0, 16u, p.nq, tid, DK_NTHR);\n"
-    "            load_tile_both(do_base, smem_doh, smem_dof, q0, 16u, p.nq, tid, DK_NTHR);\n"
-    "#else\n"
     "            load_tile_f32(q_base, smem_qf, q0, 16u, p.nq, tid, DK_NTHR);\n"
     "            load_tile_f32(do_base, smem_dof, q0, 16u, p.nq, tid, DK_NTHR);\n"
-    "#endif\n"
     "            if (tid < 16u) {\n"
     "                uint qi = q0 + tid;\n"
     "                smem_lse2[tid] = (qi < p.nq) ? (lse_base[qi] * LOG2E_F) : 0.0f;\n"
@@ -1629,20 +2070,7 @@ static NSString *train_sdpa_metal_source(uint32_t head_dim, int is_f16)
     "            simdgroup_matrix<float, 8, 8> s1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);\n"
     "            simdgroup_matrix<float, 8, 8> dp0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);\n"
     "            simdgroup_matrix<float, 8, 8> dp1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);\n"
-    "#if FA_F16\n"
-    "            simdgroup_matrix<half, 8, 8> qa0, qa1, da0, da1;\n"
-    "#define ACC_SDP_H(i) \\\n"
-    "            simdgroup_load(qa0, smem_qh + (i) * 8u, LDH); \\\n"
-    "            simdgroup_load(qa1, smem_qh + 8u * LDH + (i) * 8u, LDH); \\\n"
-    "            simdgroup_multiply_accumulate(s0, qa0, kt_##i, s0); \\\n"
-    "            simdgroup_multiply_accumulate(s1, qa1, kt_##i, s1); \\\n"
-    "            simdgroup_load(da0, smem_doh + (i) * 8u, LDH); \\\n"
-    "            simdgroup_load(da1, smem_doh + 8u * LDH + (i) * 8u, LDH); \\\n"
-    "            simdgroup_multiply_accumulate(dp0, da0, vt_##i, dp0); \\\n"
-    "            simdgroup_multiply_accumulate(dp1, da1, vt_##i, dp1);\n"
-    "            FOR_D(ACC_SDP_H)\n"
-    "#undef ACC_SDP_H\n"
-    "#elif DK_K_IN_SMEM\n"
+    "#if DK_K_IN_SMEM\n"
     "            simdgroup_matrix<float, 8, 8> qa0, qa1, kt_tmp, da0, da1;\n"
     "#define ACC_SDP_KS(i) \\\n"
     "            simdgroup_load(kt_tmp, smem_kt + ((i) * 8u) * 20u + uint(sg) * 8u, 20u); \\\n"
@@ -1737,11 +2165,188 @@ static NSString *train_sdpa_metal_source(uint32_t head_dim, int is_f16)
     "    FOR_D(STORE_DKDV)\n"
     "#undef STORE_DKDV\n"
     "}\n"
+    "#endif\n"
     "\n"
     "// ======================================================================\n"
     "// Kernel C: FlashAttention-2 Backward Pass 3 (Q-Outer dQ, Zero Atomics)\n"
-    "// NSG = 4 (128 threads), Br = 32 (8 Q rows/sg), Bc = 16\n"
+    "// FP16: 16 Q rows/sg (2x2 tiles/sg), causal-balanced grid, half x half -> f32.\n"
+    "// FP32: NSG = 4 (128 threads), Br = 32 (8 Q rows/sg), Bc = 16.\n"
     "// ======================================================================\n"
+    "#if FA_F16\n"
+    "#if FA_D == 64u\n"
+    "#define DQ_NSG 2u\n"
+    "#define DQ_BR 32u\n"
+    "#define DQ_NTHR 64u\n"
+    "#else\n"
+    "#define DQ_NSG 4u\n"
+    "#define DQ_BR 64u\n"
+    "#define DQ_NTHR 128u\n"
+    "#endif\n"
+    "kernel void sdpa_bwd_dq(\n"
+    "    device const half *Q [[buffer(0)]],\n"
+    "    device const half *K [[buffer(1)]],\n"
+    "    device const half *V [[buffer(2)]],\n"
+    "    device const half *dO [[buffer(3)]],\n"
+    "    device const float *LSE [[buffer(4)]],\n"
+    "    device const float *D_vec [[buffer(5)]],\n"
+    "    device half *dQ [[buffer(6)]],\n"
+    "    constant SdpaP &p [[buffer(7)]],\n"
+    "    uint tgid [[threadgroup_position_in_grid]],\n"
+    "    ushort tid [[thread_index_in_threadgroup]],\n"
+    "    ushort sg [[simdgroup_index_in_threadgroup]],\n"
+    "    ushort lid [[thread_index_in_simdgroup]])\n"
+    "{\n"
+    "    uint total_h = p.g_count * p.gqa;\n"
+    "    uint raw_qb = tgid / total_h;\n"
+    "    uint h_rel = tgid - raw_qb * total_h;\n"
+    "    if (raw_qb >= p.q_blocks) return;\n"
+    "    uint qb = p.causal ? (p.q_blocks - 1u - raw_qb) : raw_qb;\n"
+    "    uint q0 = qb * DQ_BR;\n"
+    "    if (q0 >= p.nq) return;\n"
+    "    uint g = p.g_start + (h_rel / p.gqa);\n"
+    "    uint b = g / p.hkv;\n"
+    "    uint hkv = g % p.hkv;\n"
+    "    uint hq = hkv * p.gqa + (h_rel % p.gqa);\n"
+    "    uint sg_q0 = q0 + uint(sg) * 16u;\n"
+    "    device const half *q_base = Q + ((ulong(b) * p.hq + hq) * p.nq) * FA_D;\n"
+    "    device const half *k_base = K + ((ulong(b) * p.hkv + hkv) * p.nkv) * FA_D;\n"
+    "    device const half *v_base = V + ((ulong(b) * p.hkv + hkv) * p.nkv) * FA_D;\n"
+    "    device const half *do_base = dO + ((ulong(b) * p.hq + hq) * p.nq) * FA_D;\n"
+    "    device const float *lse_base = LSE + (ulong(b) * p.hq + hq) * p.nq;\n"
+    "    device const float *d_base = D_vec + ulong(h_rel) * p.nq;\n"
+    "    device half *dq_base = dQ + ((ulong(b) * p.hq + hq) * p.nq) * FA_D;\n"
+    "    threadgroup half smem_kh[16u * LDH];\n"
+    "    threadgroup half smem_vh[16u * LDH];\n"
+    "    threadgroup float smem_sg[DQ_NSG * 512u];\n"
+    "    threadgroup float *my_s = smem_sg + uint(sg) * 512u;\n"
+    "    threadgroup float *my_dp = my_s + 256u;\n"
+    "#define DECL_Q2(i) \\\n"
+    "    simdgroup_matrix<half, 8, 8> qta_##i; simdgroup_matrix<half, 8, 8> qtb_##i; \\\n"
+    "    simdgroup_matrix<half, 8, 8> doa_##i; simdgroup_matrix<half, 8, 8> dob_##i; \\\n"
+    "    simdgroup_matrix<float, 8, 8> dqa_##i = make_filled_simdgroup_matrix<float, 8, 8>(0.0f); \\\n"
+    "    simdgroup_matrix<float, 8, 8> dqb_##i = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);\n"
+    "    FOR_D(DECL_Q2)\n"
+    "#undef DECL_Q2\n"
+    "    for (uint s0 = 0u; s0 < DQ_BR; s0 += 32u) {\n"
+    "        load_tile_h16_opt(q_base, smem_kh, q0 + s0, 16u, p.nq, tid, DQ_NTHR, p.aligned16);\n"
+    "        load_tile_h16_opt(q_base, smem_vh, q0 + s0 + 16u, 16u, p.nq, tid, DQ_NTHR, p.aligned16);\n"
+    "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+    "        uint sg_r = uint(sg) * 16u;\n"
+    "        if (sg_r >= s0 && sg_r < s0 + 32u) {\n"
+    "            uint rel = sg_r - s0;\n"
+    "            threadgroup half *qs = (rel < 16u) ? (smem_kh + rel * LDH) : (smem_vh + (rel - 16u) * LDH);\n"
+    "#define LD_Q2(i) \\\n"
+    "            simdgroup_load(qta_##i, qs + (i) * 8u, LDH, ulong2(0, 0), true); \\\n"
+    "            simdgroup_load(qtb_##i, qs + 8u * LDH + (i) * 8u, LDH, ulong2(0, 0), true);\n"
+    "            FOR_D(LD_Q2)\n"
+    "#undef LD_Q2\n"
+    "        }\n"
+    "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+    "    }\n"
+    "    for (uint s0 = 0u; s0 < DQ_BR; s0 += 32u) {\n"
+    "        load_tile_h16_opt(do_base, smem_kh, q0 + s0, 16u, p.nq, tid, DQ_NTHR, p.aligned16);\n"
+    "        load_tile_h16_opt(do_base, smem_vh, q0 + s0 + 16u, 16u, p.nq, tid, DQ_NTHR, p.aligned16);\n"
+    "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+    "        uint sg_r = uint(sg) * 16u;\n"
+    "        if (sg_r >= s0 && sg_r < s0 + 32u) {\n"
+    "            uint rel = sg_r - s0;\n"
+    "            threadgroup half *ds = (rel < 16u) ? (smem_kh + rel * LDH) : (smem_vh + (rel - 16u) * LDH);\n"
+    "#define LD_DO2(i) \\\n"
+    "            simdgroup_load(doa_##i, ds + (i) * 8u, LDH, ulong2(0, 0), true); \\\n"
+    "            simdgroup_load(dob_##i, ds + 8u * LDH + (i) * 8u, LDH, ulong2(0, 0), true);\n"
+    "            FOR_D(LD_DO2)\n"
+    "#undef LD_DO2\n"
+    "        }\n"
+    "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+    "    }\n"
+    "    uint q_c = lid & 15u; uint grp = lid >> 4; uint r0_k = grp * 8u; uint q_idx = sg_q0 + q_c;\n"
+    "    float lse2_c = (q_idx < p.nq) ? (lse_base[q_idx] * LOG2E_F) : 0.0f;\n"
+    "    float d_c = (q_idx < p.nq) ? d_base[q_idx] : 0.0f;\n"
+    "    int causal_shift = int(p.nkv) - int(p.nq);\n"
+    "    uint q_end = min(q0 + DQ_BR, p.nq);\n"
+    "    uint k_limit = p.nkv;\n"
+    "    if (p.causal) {\n"
+    "        int last_v = int(q_end - 1u) + causal_shift + 1;\n"
+    "        k_limit = (last_v <= 0) ? 0u : min(p.nkv, uint(last_v));\n"
+    "    }\n"
+    "    for (uint k0 = 0u; k0 < k_limit; k0 += 16u) {\n"
+    "        load_tile_h16_opt(k_base, smem_kh, k0, 16u, p.nkv, tid, DQ_NTHR, p.aligned16);\n"
+    "        load_tile_h16_opt(v_base, smem_vh, k0, 16u, p.nkv, tid, DQ_NTHR, p.aligned16);\n"
+    "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+    "        simdgroup_matrix<float, 8, 8> s00 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);\n"
+    "        simdgroup_matrix<float, 8, 8> s01 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);\n"
+    "        simdgroup_matrix<float, 8, 8> s10 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);\n"
+    "        simdgroup_matrix<float, 8, 8> s11 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);\n"
+    "        simdgroup_matrix<float, 8, 8> p00 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);\n"
+    "        simdgroup_matrix<float, 8, 8> p01 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);\n"
+    "        simdgroup_matrix<float, 8, 8> p10 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);\n"
+    "        simdgroup_matrix<float, 8, 8> p11 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);\n"
+    "        simdgroup_matrix<half, 8, 8> km0, km1, vm0, vm1;\n"
+    "#define ACC_DQ2_SDP(i) \\\n"
+    "        simdgroup_load(km0, smem_kh + (i) * 8u, LDH); \\\n"
+    "        simdgroup_load(km1, smem_kh + 8u * LDH + (i) * 8u, LDH); \\\n"
+    "        simdgroup_multiply_accumulate(s00, km0, qta_##i, s00); \\\n"
+    "        simdgroup_multiply_accumulate(s01, km0, qtb_##i, s01); \\\n"
+    "        simdgroup_multiply_accumulate(s10, km1, qta_##i, s10); \\\n"
+    "        simdgroup_multiply_accumulate(s11, km1, qtb_##i, s11); \\\n"
+    "        simdgroup_load(vm0, smem_vh + (i) * 8u, LDH); \\\n"
+    "        simdgroup_load(vm1, smem_vh + 8u * LDH + (i) * 8u, LDH); \\\n"
+    "        simdgroup_multiply_accumulate(p00, vm0, doa_##i, p00); \\\n"
+    "        simdgroup_multiply_accumulate(p01, vm0, dob_##i, p01); \\\n"
+    "        simdgroup_multiply_accumulate(p10, vm1, doa_##i, p10); \\\n"
+    "        simdgroup_multiply_accumulate(p11, vm1, dob_##i, p11);\n"
+    "        FOR_D(ACC_DQ2_SDP)\n"
+    "#undef ACC_DQ2_SDP\n"
+    "        simdgroup_store(s00, my_s, 16u); simdgroup_store(s01, my_s + 8u, 16u);\n"
+    "        simdgroup_store(s10, my_s + 128u, 16u); simdgroup_store(s11, my_s + 136u, 16u);\n"
+    "        simdgroup_store(p00, my_dp, 16u); simdgroup_store(p01, my_dp + 8u, 16u);\n"
+    "        simdgroup_store(p10, my_dp + 128u, 16u); simdgroup_store(p11, my_dp + 136u, 16u);\n"
+    "        simdgroup_barrier(mem_flags::mem_threadgroup);\n"
+    "        bool unmasked = (!p.causal || (int(k0 + 15u) <= int(sg_q0) + causal_shift)) &&\n"
+    "                        (k0 + 16u <= p.nkv) && (sg_q0 + 16u <= p.nq);\n"
+    "        half ds_v[8];\n"
+    "        if (unmasked) {\n"
+    "            for (uint t = 0u; t < 8u; t++) {\n"
+    "                float pv = exp2(fma(my_s[(r0_k + t) * 16u + q_c], p.scale_log2, -lse2_c));\n"
+    "                ds_v[t] = half(pv * (my_dp[(r0_k + t) * 16u + q_c] - d_c) * DS_SCALE);\n"
+    "            }\n"
+    "        } else {\n"
+    "            for (uint t = 0u; t < 8u; t++) {\n"
+    "                uint ki = k0 + r0_k + t;\n"
+    "                float dv = 0.0f;\n"
+    "                if (q_idx < p.nq && ki < p.nkv && (!p.causal || int(ki) <= int(q_idx) + causal_shift)) {\n"
+    "                    float pv = exp2(fma(my_s[(r0_k + t) * 16u + q_c], p.scale_log2, -lse2_c));\n"
+    "                    dv = pv * (my_dp[(r0_k + t) * 16u + q_c] - d_c) * DS_SCALE;\n"
+    "                }\n"
+    "                ds_v[t] = half(dv);\n"
+    "            }\n"
+    "        }\n"
+    "        simdgroup_barrier(mem_flags::mem_threadgroup);\n"
+    "        threadgroup half *my_dsh = (threadgroup half *)my_s;\n"
+    "        for (uint t = 0u; t < 8u; t++) my_dsh[q_c * 16u + r0_k + t] = ds_v[t];\n"
+    "        simdgroup_barrier(mem_flags::mem_threadgroup);\n"
+    "        simdgroup_matrix<half, 8, 8> d00, d01, d10, d11;\n"
+    "        simdgroup_load(d00, my_dsh, 16u); simdgroup_load(d01, my_dsh + 8u, 16u);\n"
+    "        simdgroup_load(d10, my_dsh + 128u, 16u); simdgroup_load(d11, my_dsh + 136u, 16u);\n"
+    "#define ACC_DQ2(i) \\\n"
+    "        simdgroup_load(km0, smem_kh + (i) * 8u, LDH); \\\n"
+    "        simdgroup_load(km1, smem_kh + 8u * LDH + (i) * 8u, LDH); \\\n"
+    "        simdgroup_multiply_accumulate(dqa_##i, d00, km0, dqa_##i); \\\n"
+    "        simdgroup_multiply_accumulate(dqa_##i, d01, km1, dqa_##i); \\\n"
+    "        simdgroup_multiply_accumulate(dqb_##i, d10, km0, dqb_##i); \\\n"
+    "        simdgroup_multiply_accumulate(dqb_##i, d11, km1, dqb_##i);\n"
+    "        FOR_D(ACC_DQ2)\n"
+    "#undef ACC_DQ2\n"
+    "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+    "    }\n"
+    "    float dq_sc = p.scale * INV_DS_SCALE;\n"
+    "#define STORE_DQ2(i) \\\n"
+    "    store_sg_tile(dqa_##i, my_s, dq_base, sg_q0, (i) * 8u, p.nq, dq_sc, lid); \\\n"
+    "    store_sg_tile(dqb_##i, my_s, dq_base, sg_q0 + 8u, (i) * 8u, p.nq, dq_sc, lid);\n"
+    "    FOR_D(STORE_DQ2)\n"
+    "#undef STORE_DQ2\n"
+    "}\n"
+    "#else\n"
     "kernel void sdpa_bwd_dq(\n"
     "    device const elem_t *Q [[buffer(0)]],\n"
     "    device const elem_t *K [[buffer(1)]],\n"
@@ -1757,9 +2362,9 @@ static NSString *train_sdpa_metal_source(uint32_t head_dim, int is_f16)
     "    ushort lid [[thread_index_in_simdgroup]])\n"
     "{\n"
     "    uint total_h = p.g_count * p.gqa;\n"
-    "    uint h_rel = tgid / p.q_blocks;\n"
-    "    uint raw_qb = tgid - h_rel * p.q_blocks;\n"
-    "    if (h_rel >= total_h) return;\n"
+    "    uint raw_qb = tgid / total_h;\n"
+    "    uint h_rel = tgid - raw_qb * total_h;\n"
+    "    if (raw_qb >= p.q_blocks) return;\n"
     "    uint qb = p.causal ? (p.q_blocks - 1u - raw_qb) : raw_qb;\n"
     "    uint q0 = qb * 32u;\n"
     "    if (q0 >= p.nq) return;\n"
@@ -1778,11 +2383,7 @@ static NSString *train_sdpa_metal_source(uint32_t head_dim, int is_f16)
     "    device elem_t *dq_base = dQ + ((ulong(b) * p.hq + hq) * p.nq) * FA_D;\n"
     "\n"
     "    threadgroup float smem_kf[16u * LDF];\n"
-    "#if FA_F16\n"
-    "    threadgroup half smem_vh[16u * LDH];\n"
-    "#else\n"
     "    threadgroup float smem_vf[16u * LDF];\n"
-    "#endif\n"
     "    threadgroup float smem_sg[4u * 2u * SG_SCRATCH];\n"
     "    threadgroup float *my_s = smem_sg + uint(sg) * (2u * SG_SCRATCH);\n"
     "    threadgroup float *my_dp = my_s + SG_SCRATCH;\n"
@@ -1790,15 +2391,10 @@ static NSString *train_sdpa_metal_source(uint32_t head_dim, int is_f16)
     "#define DECL_QT_DQ(i) simdgroup_matrix<float, 8, 8> qt_##i;\n"
     "    FOR_D(DECL_QT_DQ)\n"
     "#undef DECL_QT_DQ\n"
-    "#if FA_F16\n"
-    "#define DECL_DOT(i) simdgroup_matrix<half, 8, 8> dot_##i;\n"
-    "#else\n"
     "#define DECL_DOT(i) simdgroup_matrix<float, 8, 8> dot_##i;\n"
-    "#endif\n"
     "    FOR_D(DECL_DOT)\n"
     "#undef DECL_DOT\n"
     "\n"
-    "    // Load Q_sg^T (two 16-row stages via smem_kf).\n"
     "    load_tile_f32(q_base, smem_kf, q0, 16u, p.nq, tid, 128u);\n"
     "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
     "    if (sg < 2u) {\n"
@@ -1817,28 +2413,6 @@ static NSString *train_sdpa_metal_source(uint32_t head_dim, int is_f16)
     "#undef LD_Q1\n"
     "    }\n"
     "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
-    "\n"
-    "    // Load dO_sg^T.\n"
-    "#if FA_F16\n"
-    "    load_tile_h16(do_base, smem_vh, q0, 16u, p.nq, tid, 128u);\n"
-    "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
-    "    if (sg < 2u) {\n"
-    "        threadgroup half *ds = smem_vh + uint(sg) * 8u * LDH;\n"
-    "#define LD_DO0H(i) simdgroup_load(dot_##i, ds + (i) * 8u, LDH, ulong2(0, 0), true);\n"
-    "        FOR_D(LD_DO0H)\n"
-    "#undef LD_DO0H\n"
-    "    }\n"
-    "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
-    "    load_tile_h16(do_base, smem_vh, q0 + 16u, 16u, p.nq, tid, 128u);\n"
-    "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
-    "    if (sg >= 2u) {\n"
-    "        threadgroup half *ds = smem_vh + uint(sg - 2u) * 8u * LDH;\n"
-    "#define LD_DO1H(i) simdgroup_load(dot_##i, ds + (i) * 8u, LDH, ulong2(0, 0), true);\n"
-    "        FOR_D(LD_DO1H)\n"
-    "#undef LD_DO1H\n"
-    "    }\n"
-    "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
-    "#else\n"
     "    load_tile_f32(do_base, smem_vf, q0, 16u, p.nq, tid, 128u);\n"
     "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
     "    if (sg < 2u) {\n"
@@ -1857,7 +2431,6 @@ static NSString *train_sdpa_metal_source(uint32_t head_dim, int is_f16)
     "#undef LD_DO1F\n"
     "    }\n"
     "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
-    "#endif\n"
     "\n"
     "#define INIT_DQ(i) simdgroup_matrix<float, 8, 8> dq_##i = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);\n"
     "    FOR_D(INIT_DQ)\n"
@@ -1879,31 +2452,14 @@ static NSString *train_sdpa_metal_source(uint32_t head_dim, int is_f16)
     "\n"
     "    for (uint k0 = 0u; k0 < k_limit; k0 += 16u) {\n"
     "        load_tile_f32(k_base, smem_kf, k0, 16u, p.nkv, tid, 128u);\n"
-    "#if FA_F16\n"
-    "        load_tile_h16(v_base, smem_vh, k0, 16u, p.nkv, tid, 128u);\n"
-    "#else\n"
     "        load_tile_f32(v_base, smem_vf, k0, 16u, p.nkv, tid, 128u);\n"
-    "#endif\n"
     "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
     "\n"
     "        simdgroup_matrix<float, 8, 8> s0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);\n"
     "        simdgroup_matrix<float, 8, 8> s1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);\n"
     "        simdgroup_matrix<float, 8, 8> dp0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);\n"
     "        simdgroup_matrix<float, 8, 8> dp1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);\n"
-    "        simdgroup_matrix<float, 8, 8> km0, km1;\n"
-    "#if FA_F16\n"
-    "        simdgroup_matrix<half, 8, 8> vm0, vm1;\n"
-    "#define ACC_DQ_SDP(i) \\\n"
-    "        simdgroup_load(km0, smem_kf + (i) * 8u, LDF); \\\n"
-    "        simdgroup_load(km1, smem_kf + 8u * LDF + (i) * 8u, LDF); \\\n"
-    "        simdgroup_multiply_accumulate(s0, km0, qt_##i, s0); \\\n"
-    "        simdgroup_multiply_accumulate(s1, km1, qt_##i, s1); \\\n"
-    "        simdgroup_load(vm0, smem_vh + (i) * 8u, LDH); \\\n"
-    "        simdgroup_load(vm1, smem_vh + 8u * LDH + (i) * 8u, LDH); \\\n"
-    "        simdgroup_multiply_accumulate(dp0, vm0, dot_##i, dp0); \\\n"
-    "        simdgroup_multiply_accumulate(dp1, vm1, dot_##i, dp1);\n"
-    "#else\n"
-    "        simdgroup_matrix<float, 8, 8> vm0, vm1;\n"
+    "        simdgroup_matrix<float, 8, 8> km0, km1, vm0, vm1;\n"
     "#define ACC_DQ_SDP(i) \\\n"
     "        simdgroup_load(km0, smem_kf + (i) * 8u, LDF); \\\n"
     "        simdgroup_load(km1, smem_kf + 8u * LDF + (i) * 8u, LDF); \\\n"
@@ -1913,7 +2469,6 @@ static NSString *train_sdpa_metal_source(uint32_t head_dim, int is_f16)
     "        simdgroup_load(vm1, smem_vf + 8u * LDF + (i) * 8u, LDF); \\\n"
     "        simdgroup_multiply_accumulate(dp0, vm0, dot_##i, dp0); \\\n"
     "        simdgroup_multiply_accumulate(dp1, vm1, dot_##i, dp1);\n"
-    "#endif\n"
     "        FOR_D(ACC_DQ_SDP)\n"
     "#undef ACC_DQ_SDP\n"
     "        simdgroup_store(s0, my_s, LDS);\n"
@@ -1969,7 +2524,8 @@ static NSString *train_sdpa_metal_source(uint32_t head_dim, int is_f16)
     "    store_sg_tile(dq_##i, my_s, dq_base, sg_q0, (i) * 8u, p.nq, p.scale, lid);\n"
     "    FOR_D(STORE_DQ)\n"
     "#undef STORE_DQ\n"
-    "}\n";
+    "}\n"
+    "#endif\n";
     return [hdr stringByAppendingString:body];
 }
 
@@ -1998,9 +2554,12 @@ typedef struct train_gpu_cache {
     id<MTLComputePipelineState> adamw_multi_f32;
     id<MTLComputePipelineState> adamw_multi_f16;
     id<MTLComputePipelineState> rms_bwd_1vec_f16;
+    id<MTLComputePipelineState> rms_bwd_4vec_f16;
     id<MTLComputePipelineState> rms_bwd_1vec_f32;
     id<MTLComputePipelineState> rms_bwd_gen;
     id<MTLComputePipelineState> rms_bwd_dw_reduce;
+    id<MTLComputePipelineState> rms_bwd_dw_reduce_f4;
+    id<MTLComputePipelineState> swiglu_bwd_f16_vec8;
     id<MTLComputePipelineState> swiglu_bwd_f16_vec4;
     id<MTLComputePipelineState> swiglu_bwd_f32;
     id<MTLComputePipelineState> swiglu_bwd_gen;
@@ -2050,9 +2609,12 @@ static void clear_gpu_cache_node(train_gpu_cache *node)
     node->adamw_multi_f32 = nil;
     node->adamw_multi_f16 = nil;
     node->rms_bwd_1vec_f16 = nil;
+    node->rms_bwd_4vec_f16 = nil;
     node->rms_bwd_1vec_f32 = nil;
     node->rms_bwd_gen = nil;
     node->rms_bwd_dw_reduce = nil;
+    node->rms_bwd_dw_reduce_f4 = nil;
+    node->swiglu_bwd_f16_vec8 = nil;
     node->swiglu_bwd_f16_vec4 = nil;
     node->swiglu_bwd_f32 = nil;
     node->swiglu_bwd_gen = nil;
@@ -2127,9 +2689,12 @@ static train_gpu_cache *get_gpu_cache(id<MTLDevice> dev, char *msg,
     LOAD_PSO(adamw_multi_f32, "adamw_multi_f32");
     LOAD_PSO(adamw_multi_f16, "adamw_multi_f16");
     LOAD_PSO(rms_bwd_1vec_f16, "rmsnorm_bwd_1vec_f16");
+    LOAD_PSO(rms_bwd_4vec_f16, "rmsnorm_bwd_4vec_f16");
     LOAD_PSO(rms_bwd_1vec_f32, "rmsnorm_bwd_1vec_f32");
     LOAD_PSO(rms_bwd_gen, "rmsnorm_bwd_gen");
     LOAD_PSO(rms_bwd_dw_reduce, "rmsnorm_bwd_dw_reduce");
+    LOAD_PSO(rms_bwd_dw_reduce_f4, "rmsnorm_bwd_dw_reduce_f4");
+    LOAD_PSO(swiglu_bwd_f16_vec8, "swiglu_bwd_f16_vec8");
     LOAD_PSO(swiglu_bwd_f16_vec4, "swiglu_bwd_f16_vec4");
     LOAD_PSO(swiglu_bwd_f32, "swiglu_bwd_f32");
     LOAD_PSO(swiglu_bwd_gen, "swiglu_bwd_gen");
@@ -2415,13 +2980,27 @@ static void update_latency(double *slot, uint64_t ns)
     }
 }
 
-static double default_hetero_frac(int kind)
+static double default_hetero_frac(int kind, uint64_t total)
 {
     switch (kind) {
     case 0:
         return 0.78; // xent
-    case 1:
-        return 0.85; // adamw (unified-memory DRAM optimal blend)
+    case 1: {
+        // Unified-memory L2/SLC CPU budget (~2.2M params ~= 62 MB total R/W
+        // traffic stays L2+SLC resident so CPU adds net bandwidth without
+        // contending for GPU LPDDR5X channels).
+        if (total > 8388608u) {
+            double f = 1.0 - 2200000.0 / (double)total;
+            if (f < 0.75) {
+                f = 0.75;
+            }
+            if (f > 0.95) {
+                f = 0.95;
+            }
+            return f;
+        }
+        return 0.75;
+    }
     case 2:
         return 0.70; // grad_norm
     case 3:
@@ -2443,7 +3022,7 @@ static uint64_t choose_split_count(const bm_gpu_train *eng, int kind,
                       : ((eng->track[kind].key == key &&
                           eng->track[kind].gpu_frac > 0.0)
                              ? eng->track[kind].gpu_frac
-                             : default_hetero_frac(kind));
+                             : default_hetero_frac(kind, total));
     uint64_t g = (uint64_t)llround(frac * (double)total);
     if (align_step > 1u && total >= 2u * align_step) {
         g = ((g + align_step / 2u) / align_step) * align_step;
@@ -2470,7 +3049,7 @@ static void record_hetero_timing(bm_gpu_train *eng, int kind, uint64_t key,
         tr->calls = 0u;
         tr->gpu_rate = 0.0;
         tr->cpu_rate = 0.0;
-        tr->gpu_frac = default_hetero_frac(kind);
+        tr->gpu_frac = default_hetero_frac(kind, total);
     }
     if (had_ts) {
         CFTimeInterval gs = cb.GPUStartTime, ge = cb.GPUEndTime;
@@ -2519,6 +3098,15 @@ static void record_hetero_timing(bm_gpu_train *eng, int kind, uint64_t key,
             oh = 0.25 * t_cpu_all;
         }
         double f = (t_cpu_all - oh) / (t_gpu_all + t_cpu_all);
+        if (kind == 1 && total > 8388608u) {
+            double slc_floor = 1.0 - 2400000.0 / (double)total;
+            if (slc_floor > 0.95) {
+                slc_floor = 0.95;
+            }
+            if (f < slc_floor) {
+                f = slc_floor;
+            }
+        }
         if (f < TRAIN_HETERO_MIN_FRAC) {
             f = TRAIN_HETERO_MIN_FRAC;
         }
@@ -2694,10 +3282,17 @@ static bm_status encode_xent_range(const bm_gpu_train *eng,
     }
     if (row_start < row_end) {
         uint32_t nrows = row_end - row_start;
-        uint32_t tg_sz = choose_xent_tg_size(nvec);
         id<MTLComputePipelineState> pso =
             vec_f16 ? c->xent_f16_vec8
                     : (vec_f32 ? c->xent_f32_vec4 : c->xent_gen);
+        uint32_t tg_sz = choose_xent_tg_size(nvec);
+        uint32_t max_tg = (uint32_t)(pso.maxTotalThreadsPerThreadgroup & ~31u);
+        if (max_tg < 32u) {
+            max_tg = 32u;
+        }
+        if (tg_sz > max_tg) {
+            tg_sz = max_tg;
+        }
         [enc setComputePipelineState:pso];
         [enc setBuffer:lb offset:loff atIndex:0];
         [enc setBuffer:tb offset:toff atIndex:1];
@@ -2989,10 +3584,18 @@ static bm_status encode_sdpa_bwd_groups(
     int di = (desc->head_dim == 128u) ? 1 : 0;
     int ti = (desc->dtype == BM_TRAIN_F16) ? 1 : 0;
     uint32_t gqa = desc->heads_q / desc->heads_kv;
-    uint32_t q_blocks = (desc->seq_q + 31u) / 32u;
     uint32_t dk_bc = (!ti && di == 1) ? 16u : 32u;
-    uint32_t dk_nthr = (!ti && di == 1) ? 64u : 128u;
+    uint32_t dk_nthr = (ti && di == 0) ? 64u : ((!ti && di == 1) ? 64u : 128u);
+    uint32_t dq_br = (ti && di == 1) ? 64u : 32u;
+    uint32_t dq_nthr = (ti && di == 0) ? 64u : 128u;
+    uint32_t q_blocks = (desc->seq_q + dq_br - 1u) / dq_br;
     uint32_t kv_blocks = (desc->seq_kv + dk_bc - 1u) / dk_bc;
+    uint32_t aligned16 =
+        (((bufs->q_off | bufs->k_off | bufs->v_off | bufs->do_off |
+           bufs->dq_off | bufs->dk_off | bufs->dv_off) &
+          15u) == 0u)
+            ? 1u
+            : 0u;
     gpu_sdpa_params p = {
         .batch = desc->batch,
         .hq = desc->heads_q,
@@ -3007,6 +3610,7 @@ static bm_status encode_sdpa_bwd_groups(
         .kv_blocks = kv_blocks,
         .scale = desc->scale,
         .scale_log2 = (float)((double)desc->scale * 1.44269504088896340736),
+        .aligned16 = aligned16,
     };
     uint32_t hd = desc->head_dim;
 
@@ -3064,7 +3668,7 @@ static bm_status encode_sdpa_bwd_groups(
     [enc setBytes:&p length:sizeof p atIndex:7];
     [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)g_count * gqa * q_blocks,
                                           1u, 1u)
-        threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
+        threadsPerThreadgroup:MTLSizeMake(dq_nthr, 1u, 1u)];
 
     [enc endEncoding];
     return BM_OK;
@@ -3072,11 +3676,17 @@ static bm_status encode_sdpa_bwd_groups(
 
 static uint32_t choose_rms_parts(uint32_t nrows, uint32_t dim)
 {
-    uint32_t target = (dim <= 4096u) ? 80u : 40u;
+    (void)dim;
+    uint32_t target = 80u;
     if (nrows < target) {
         return nrows > 0u ? nrows : 1u;
     }
     return target;
+}
+
+static uint32_t rms_part_stride(uint32_t dim)
+{
+    return ((dim + 15u) & ~15u) + 16u;
 }
 
 static bm_status encode_rmsnorm_bwd_range(
@@ -3091,22 +3701,72 @@ static bm_status encode_rmsnorm_bwd_range(
     }
     uint32_t nrows = row_end - row_start;
     uint32_t n_parts = choose_rms_parts(nrows, desc->dim);
-    int use_1vec_f16 = (desc->dtype == BM_TRAIN_F16) &&
-                       ((desc->dim & 7u) == 0u) && (desc->dim <= 8192u) &&
-                       ((xoff & 15u) == 0u) && ((woff & 15u) == 0u) &&
-                       ((dyoff & 15u) == 0u) && ((dxoff & 15u) == 0u);
-    int use_1vec_f32 = (desc->dtype == BM_TRAIN_F32) &&
-                       ((desc->dim & 3u) == 0u) && (desc->dim <= 4096u) &&
-                       ((xoff & 15u) == 0u) && ((woff & 15u) == 0u) &&
-                       ((dyoff & 15u) == 0u) && ((dxoff & 15u) == 0u);
-    uint32_t nvec = use_1vec_f16
+    uint32_t stride = rms_part_stride(desc->dim);
+    const train_gpu_cache *c = eng->cache;
+    int aligned16 = ((xoff & 15u) == 0u) && ((woff & 15u) == 0u) &&
+                    ((dyoff & 15u) == 0u) && ((dxoff & 15u) == 0u);
+    int use_4vec_f16 = (desc->dtype == BM_TRAIN_F16) && aligned16 &&
+                       ((desc->dim & 7u) == 0u) && (desc->dim >= 1024u) &&
+                       (desc->dim <= 32768u);
+    if (use_4vec_f16) {
+        uint32_t nv = desc->dim >> 3;
+        uint32_t need = (nv + 3u) >> 2;
+        uint32_t tg = (need + 31u) & ~31u;
+        if (tg < 32u) {
+            tg = 32u;
+        }
+        if ((NSUInteger)tg > c->rms_bwd_4vec_f16.maxTotalThreadsPerThreadgroup) {
+            use_4vec_f16 = 0;
+        }
+    }
+    int use_1vec_f16 = !use_4vec_f16 && (desc->dtype == BM_TRAIN_F16) &&
+                       aligned16 && ((desc->dim & 7u) == 0u) &&
+                       (desc->dim <= 8192u);
+    if (use_1vec_f16) {
+        uint32_t nv = desc->dim >> 3;
+        uint32_t tg = (nv + 31u) & ~31u;
+        if (tg < 32u) {
+            tg = 32u;
+        }
+        if ((NSUInteger)tg > c->rms_bwd_1vec_f16.maxTotalThreadsPerThreadgroup) {
+            use_1vec_f16 = 0;
+        }
+    }
+    int use_1vec_f32 = (desc->dtype == BM_TRAIN_F32) && aligned16 &&
+                       ((desc->dim & 3u) == 0u) && (desc->dim <= 4096u);
+    if (use_1vec_f32) {
+        uint32_t nv = desc->dim >> 2;
+        uint32_t tg = (nv + 31u) & ~31u;
+        if (tg < 32u) {
+            tg = 32u;
+        }
+        if ((NSUInteger)tg > c->rms_bwd_1vec_f32.maxTotalThreadsPerThreadgroup) {
+            use_1vec_f32 = 0;
+        }
+    }
+    uint32_t nvec = (use_4vec_f16 || use_1vec_f16)
                         ? (desc->dim >> 3)
                         : (use_1vec_f32 ? (desc->dim >> 2) : desc->dim);
     uint32_t tg_sz = 256u;
-    if (use_1vec_f16 || use_1vec_f32) {
+    if (use_4vec_f16) {
+        uint32_t need = (nvec + 3u) >> 2;
+        tg_sz = (need + 31u) & ~31u;
+        if (tg_sz < 32u) {
+            tg_sz = 32u;
+        }
+    } else if (use_1vec_f16 || use_1vec_f32) {
         tg_sz = (nvec + 31u) & ~31u;
         if (tg_sz < 32u) {
             tg_sz = 32u;
+        }
+    } else {
+        uint32_t max_tg =
+            (uint32_t)(c->rms_bwd_gen.maxTotalThreadsPerThreadgroup & ~31u);
+        if (max_tg < 32u) {
+            max_tg = 32u;
+        }
+        if (tg_sz > max_tg) {
+            tg_sz = max_tg;
         }
     }
 
@@ -3119,6 +3779,8 @@ static bm_status encode_rmsnorm_bwd_range(
         .n_parts = n_parts,
         .eps = desc->eps,
         .inv_dim = (float)(1.0 / (double)desc->dim),
+        .stride = stride,
+        .pad0 = 0u,
     };
     gpu_rms_bwd_params p_red = p;
     p_red.dtype = dw_out_dtype;
@@ -3127,10 +3789,12 @@ static bm_status encode_rmsnorm_bwd_range(
     if (enc == nil) {
         return BM_ERR_METAL;
     }
-    const train_gpu_cache *c = eng->cache;
     id<MTLComputePipelineState> pso =
-        use_1vec_f16 ? c->rms_bwd_1vec_f16
-                     : (use_1vec_f32 ? c->rms_bwd_1vec_f32 : c->rms_bwd_gen);
+        use_4vec_f16
+            ? c->rms_bwd_4vec_f16
+            : (use_1vec_f16
+                   ? c->rms_bwd_1vec_f16
+                   : (use_1vec_f32 ? c->rms_bwd_1vec_f32 : c->rms_bwd_gen));
     [enc setComputePipelineState:pso];
     [enc setBuffer:xb offset:xoff atIndex:0];
     [enc setBuffer:wb offset:woff atIndex:1];
@@ -3141,12 +3805,24 @@ static bm_status encode_rmsnorm_bwd_range(
     [enc dispatchThreadgroups:MTLSizeMake(n_parts, 1u, 1u)
         threadsPerThreadgroup:MTLSizeMake(tg_sz, 1u, 1u)];
 
-    [enc setComputePipelineState:c->rms_bwd_dw_reduce];
-    [enc setBuffer:part_dw_buf offset:0 atIndex:0];
-    [enc setBuffer:dwb offset:dwoff atIndex:1];
-    [enc setBytes:&p_red length:sizeof p_red atIndex:2];
-    [enc dispatchThreadgroups:MTLSizeMake((desc->dim + 255u) / 256u, 1u, 1u)
-        threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
+    int red_f4 = ((desc->dim & 3u) == 0u) &&
+                 ((dwoff & ((dw_out_dtype == 0u) ? 15u : 7u)) == 0u);
+    if (red_f4) {
+        uint32_t nvec4 = desc->dim >> 2;
+        [enc setComputePipelineState:c->rms_bwd_dw_reduce_f4];
+        [enc setBuffer:part_dw_buf offset:0 atIndex:0];
+        [enc setBuffer:dwb offset:dwoff atIndex:1];
+        [enc setBytes:&p_red length:sizeof p_red atIndex:2];
+        [enc dispatchThreadgroups:MTLSizeMake((nvec4 + 255u) / 256u, 1u, 1u)
+            threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
+    } else {
+        [enc setComputePipelineState:c->rms_bwd_dw_reduce];
+        [enc setBuffer:part_dw_buf offset:0 atIndex:0];
+        [enc setBuffer:dwb offset:dwoff atIndex:1];
+        [enc setBytes:&p_red length:sizeof p_red atIndex:2];
+        [enc dispatchThreadgroups:MTLSizeMake((desc->dim + 255u) / 256u, 1u, 1u)
+            threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
+    }
     [enc endEncoding];
     return BM_OK;
 }
@@ -3161,11 +3837,16 @@ static bm_status encode_swiglu_bwd_range(
     if (count == 0u) {
         return BM_OK;
     }
-    int vec4_f16 = (desc->dtype == BM_TRAIN_F16) && ((start & 3u) == 0u) &&
-                   ((count & 3u) == 0u) && ((goff & 7u) == 0u) &&
-                   ((uoff & 7u) == 0u) && ((dyoff & 7u) == 0u) &&
-                   ((dgoff & 7u) == 0u) && ((duoff & 7u) == 0u);
-    uint64_t work = vec4_f16 ? (count >> 2) : count;
+    int vec8_f16 = (desc->dtype == BM_TRAIN_F16) && ((start & 7u) == 0u) &&
+                   ((count & 7u) == 0u) && ((goff & 15u) == 0u) &&
+                   ((uoff & 15u) == 0u) && ((dyoff & 15u) == 0u) &&
+                   ((dgoff & 15u) == 0u) && ((duoff & 15u) == 0u);
+    int vec4_f16 = !vec8_f16 && (desc->dtype == BM_TRAIN_F16) &&
+                   ((start & 3u) == 0u) && ((count & 3u) == 0u) &&
+                   ((goff & 7u) == 0u) && ((uoff & 7u) == 0u) &&
+                   ((dyoff & 7u) == 0u) && ((dgoff & 7u) == 0u) &&
+                   ((duoff & 7u) == 0u);
+    uint64_t work = vec8_f16 ? (count >> 3) : (vec4_f16 ? (count >> 2) : count);
     uint32_t tg_sz = 256u;
     uint64_t ntg = (work + tg_sz - 1u) / tg_sz;
     if (ntg > UINT32_MAX) {
@@ -3184,9 +3865,12 @@ static bm_status encode_swiglu_bwd_range(
     }
     const train_gpu_cache *c = eng->cache;
     id<MTLComputePipelineState> pso =
-        vec4_f16 ? c->swiglu_bwd_f16_vec4
-                 : (desc->dtype == BM_TRAIN_F32 ? c->swiglu_bwd_f32
-                                                : c->swiglu_bwd_gen);
+        vec8_f16
+            ? c->swiglu_bwd_f16_vec8
+            : (vec4_f16
+                   ? c->swiglu_bwd_f16_vec4
+                   : (desc->dtype == BM_TRAIN_F32 ? c->swiglu_bwd_f32
+                                                  : c->swiglu_bwd_gen));
     [enc setComputePipelineState:pso];
     [enc setBuffer:gb offset:goff atIndex:0];
     [enc setBuffer:ub offset:uoff atIndex:1];
@@ -3814,7 +4498,8 @@ bm_status bm_gpu_train_rmsnorm_bwd_encode(
             return BM_ERR_ARG;
         }
         uint32_t n_parts = choose_rms_parts(desc->rows, desc->dim);
-        size_t part_b = (size_t)n_parts * desc->dim * sizeof(float);
+        size_t part_b =
+            (size_t)n_parts * rms_part_stride(desc->dim) * sizeof(float);
         BmTrainScratch *sc = [eng->encode_pool borrowForDevice:eng->dev
                                                      privBytes:part_b
                                                      metaBytes:0u];
@@ -4762,7 +5447,8 @@ bm_status bm_gpu_train_rmsnorm_bwd(bm_gpu_train *eng,
 
         pthread_mutex_lock(&eng->lock);
         uint32_t n_parts = choose_rms_parts(desc->rows, desc->dim);
-        size_t part_b = (size_t)n_parts * desc->dim * sizeof(float);
+        size_t part_b =
+            (size_t)n_parts * rms_part_stride(desc->dim) * sizeof(float);
         st = ensure_exec_scratch_locked(eng, part_b, 0u);
         if (st != BM_OK) {
             pthread_mutex_unlock(&eng->lock);

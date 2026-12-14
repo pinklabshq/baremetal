@@ -1086,14 +1086,15 @@ static void test_hw_xent_and_rmsnorm_and_swiglu(id<MTLDevice> dev,
         }
     }
 
-    // 2. RMSNorm Backward (1vec D=4096 F16, 1vec D=1024 F32, gen D=257 F16 +
-    //    FP16 cancellation trap!)
+    // 2. RMSNorm Backward (4vec D=4096 & D=32768 F16, 1vec D=1024 F32, gen
+    //    D=257 F16 + FP16 cancellation trap!)
     {
-        const uint32_t dims[3] = {4096u, 1024u, 257u};
-        const bm_train_dtype dts[3] = {BM_TRAIN_F16, BM_TRAIN_F32,
+        const uint32_t dims[4] = {4096u, 1024u, 257u, 32768u};
+        const uint32_t nrows[4] = {64u, 64u, 64u, 4u};
+        const bm_train_dtype dts[4] = {BM_TRAIN_F16, BM_TRAIN_F32, BM_TRAIN_F16,
                                        BM_TRAIN_F16};
-        for (int ci = 0; ci < 3; ci++) {
-            uint32_t N = 64u, D = dims[ci];
+        for (int ci = 0; ci < 4; ci++) {
+            uint32_t N = nrows[ci], D = dims[ci];
             bm_train_dtype dt = dts[ci];
             bm_train_rmsnorm_desc rd = {N, D, 1e-5f, dt};
             size_t eb = bm_train_dtype_bytes(dt);
