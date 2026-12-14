@@ -308,4 +308,12 @@ bm_status vs_qr_prepare(const vs_request *request, vs_pair *pair,
 bm_status vs_knn_prepare(const vs_request *request, vs_pair *pair,
                          char *message, size_t message_size);
 
+// Baremetal symmetric eigensolver, exact SVD, and randomized SVD cases
+// (CPU FP64 SME2+NEON SYEVD/GESVD, pure Metal GPU FP32 SYEVD, and whole-
+// machine GPU+CPU FP32 SYEVD/GESVD/RSVD) raced head to head against Apple's
+// fastest passing Accelerate $NEWLAPACK, legacy LAPACK, and MPSMatrix +
+// $NEWLAPACK HMT RSVD baselines with zero layout tax.
+bm_status vs_eigen_prepare(const vs_request *request, vs_pair *pair,
+                           char *message, size_t message_size);
+
 #endif

@@ -194,6 +194,15 @@ typedef struct vs_case {
 #define KNN_HETERO_F16_SIZES                                                   \
     "64x262144x1536x16 256x262144x1024x16 512x262144x1024x32 "                 \
     "256x524288x768x16 512x524288x768x16"
+#define EIGEN_CPU_SYEVD_F64_SIZES "512 1024 1536 2048 3072"
+#define EIGEN_CPU_GESVD_F64_SIZES                                              \
+    "512x512 1024x1024 2048x2048 4096x1024 8192x512"
+#define EIGEN_GPU_SYEVD_F32_SIZES "1024 2048 3072 4096"
+#define EIGEN_HETERO_SYEVD_F32_SIZES "1024 2048 3072 4096 5120"
+#define EIGEN_HETERO_GESVD_F32_SIZES                                           \
+    "1024x1024 2048x2048 3072x3072 4096x1024 8192x1024"
+#define EIGEN_HETERO_RSVD_F32_SIZES                                            \
+    "2048x2048x64 4096x4096x64 4096x4096x128 8192x4096x64 8192x8192x128"
 
 // One line per case. A case on another device brings its own prepare.
 static const vs_case cases[] = {
@@ -801,6 +810,41 @@ static const vs_case cases[] = {
      "MPSMatrixMultiplication + .ev)",
      "bm_gpu_knn (HETERO L2 FP16)", KNN_HETERO_F16_SIZES, "8x256x64x8",
      vs_knn_prepare},
+    // Whole-machine symmetric eigensolvers, exact SVD, and randomized SVD:
+    // CPU FP64 Dual-SME2 2-stage SYEVD/GESVD, pure Metal GPU FP32 SYEVD, and
+    // whole-machine GPU+SME2 FP32 SYEVD/GESVD/RSVD raced against Apple's
+    // fastest passing Accelerate $NEWLAPACK, legacy LAPACK, and MPS+LAPACK
+    // HMT RSVD baselines with zero layout tax.
+    {"cpu.syevd.f64",
+     "fastest of Accelerate $NEWLAPACK (dsyevd_, dsyevr_, dsyev_, "
+     "dsyevd_2stage_) and legacy dsyevd_",
+     "bm_cpu_eigen_dsyevd", EIGEN_CPU_SYEVD_F64_SIZES, "128",
+     vs_eigen_prepare},
+    {"cpu.gesvd.f64",
+     "fastest of Accelerate $NEWLAPACK (dgesdd_, dgesvd_, dgesvdq_) and "
+     "legacy dgesdd_ (pure column-major)",
+     "bm_cpu_eigen_dgesvd", EIGEN_CPU_GESVD_F64_SIZES, "128x128",
+     vs_eigen_prepare},
+    {"gpu.syevd.f32",
+     "fastest of Accelerate $NEWLAPACK (ssyevd_, ssyevr_, ssyev_, "
+     "ssyevd_2stage_) and legacy ssyevd_",
+     "bm_gpu_eigen_ssyevd (GPU)", EIGEN_GPU_SYEVD_F32_SIZES, "128",
+     vs_eigen_prepare},
+    {"eigen.hetero.syevd.f32",
+     "fastest single-device Accelerate $NEWLAPACK (ssyevd_, ssyevr_, ssyev_, "
+     "ssyevd_2stage_) and legacy ssyevd_",
+     "bm_gpu_eigen_ssyevd (HETERO)", EIGEN_HETERO_SYEVD_F32_SIZES, "128",
+     vs_eigen_prepare},
+    {"eigen.hetero.gesvd.f32",
+     "fastest single-device Accelerate $NEWLAPACK (sgesdd_, sgesvd_, "
+     "sgesvdq_) and legacy sgesdd_ (pure column-major)",
+     "bm_gpu_eigen_sgesvd (HETERO)", EIGEN_HETERO_GESVD_F32_SIZES, "128x128",
+     vs_eigen_prepare},
+    {"eigen.hetero.rsvd.f32",
+     "exact same HMT RSVD (p=16, q=2, identical Omega) on fastest of "
+     "MPSMatrixMultiplication (wait/.ev) and cblas_sgemm + $NEWLAPACK",
+     "bm_gpu_eigen_srsvd (HETERO)", EIGEN_HETERO_RSVD_F32_SIZES, "256x256x16",
+     vs_eigen_prepare},
 };
 
 #define CASE_COUNT (sizeof cases / sizeof cases[0])
