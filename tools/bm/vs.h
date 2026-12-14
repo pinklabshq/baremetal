@@ -325,4 +325,13 @@ bm_status vs_eigen_prepare(const vs_request *request, vs_pair *pair,
 bm_status vs_ssm_prepare(const vs_request *request, vs_pair *pair,
                          char *message, size_t message_size);
 
+// Baremetal image and vision processing cases (GPU single-pass halo Gaussian
+// blur, edge-preserving 2D bilateral filter, AA Lanczos-3 resize; 10-core NEON
+// L1-strip-fused CPU Gaussian blur; whole-machine GPU+CPU row-band histogram
+// and Gaussian blur) raced head to head against Apple Accelerate vImage,
+// MPSImage (zero-copy linear and pre-uploaded private textures + .ev), and
+// MPSGraph (+ .ev) baselines with zero layout or copy tax.
+bm_status vs_img_prepare(const vs_request *request, vs_pair *pair,
+                         char *message, size_t message_size);
+
 #endif

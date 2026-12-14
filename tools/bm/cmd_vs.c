@@ -215,6 +215,18 @@ typedef struct vs_case {
     "1x2048x5120x4 1x4096x5120x4 4x2048x4096x4 1x4096x8192x4"
 #define SSM_HETERO_SSD_F16_SIZES                                               \
     "1x2048x64x64 1x4096x64x64 2x4096x64x64 2x2048x80x64 1x4096x64x128"
+#define IMG_GPU_GAUSS_U8_SIZES                                                 \
+    "1080x1920x5 2160x3840x5 2160x3840x11 4320x7680x5"
+#define IMG_GPU_BILAT_U8_SIZES                                                 \
+    "1080x1920x4 2160x3840x4 2160x3840x7 4320x7680x4"
+#define IMG_GPU_RESIZE_F32_SIZES                                               \
+    "2160x3840x1080x1920 1080x1920x2160x3840 4320x7680x2160x3840 "             \
+    "2160x3840x1440x2560"
+#define IMG_CPU_GAUSS_F32_SIZES                                                \
+    "512x512x5 1080x1920x5 2160x3840x5 2160x3840x11"
+#define IMG_HETERO_HIST_U8_SIZES "1080x1920 2160x3840 4320x7680 6000x8000"
+#define IMG_HETERO_GAUSS_F32_SIZES                                             \
+    "2160x3840x5 2160x3840x11 4320x7680x5 4320x7680x11"
 
 // One line per case. A case on another device brings its own prepare.
 static const vs_case cases[] = {
@@ -887,6 +899,40 @@ static const vs_case cases[] = {
      "L1/L0/exec + .ev)",
      "bm_gpu_ssm_ssd (HETERO FP16)", SSM_HETERO_SSD_F16_SIZES, "1x64x8x64",
      vs_ssm_prepare},
+    // Whole-machine baremetal image and vision processing: single-pass
+    // threadgroup-halo GPU Gaussian blur, bilateral filter, and AA Lanczos-3
+    // resize; 10-core NEON L1-strip-fused CPU Gaussian blur; and zero-copy
+    // row-band GPU+CPU whole-machine histogram and Gaussian blur raced against
+    // Apple Accelerate vImage, MPSImage (+ .ev), and MPSGraph (+ .ev).
+    {"gpu.img.gaussian.u8",
+     "fastest passing of MPSImageGaussianBlur (lin/priv + .ev), separable "
+     "MPSImageConvolution, and vImageConvolve_ARGB8888",
+     "bm_gpu_img_gaussian (GPU U8)", IMG_GPU_GAUSS_U8_SIZES, "64x64x3",
+     vs_img_prepare},
+    {"gpu.img.bilateral.u8",
+     "fastest passing of MPSGraph bilateral (L1/L0/exL1/exL0 + .ev) and "
+     "10-core NEON CPU bilateral",
+     "bm_gpu_img_bilateral (GPU U8)", IMG_GPU_BILAT_U8_SIZES, "64x64x2",
+     vs_img_prepare},
+    {"gpu.img.resize.f32",
+     "fastest passing of MPSImageLanczosScale (lin/priv + .ev) and "
+     "vImageScale_ARGBFFFF",
+     "bm_gpu_img_resize (GPU Lanczos-3 F32)", IMG_GPU_RESIZE_F32_SIZES,
+     "64x64x32x32", vs_img_prepare},
+    {"cpu.img.gaussian.f32",
+     "fastest of separable and 2D Accelerate vImageConvolve_ARGBFFFF",
+     "bm_cpu_img_gaussian (10-core NEON F32)", IMG_CPU_GAUSS_F32_SIZES,
+     "64x64x3", vs_img_prepare},
+    {"img.hetero.histogram.u8",
+     "fastest single-device Apple baseline (MPSImageHistogram lin/priv + .ev "
+     "and vImageHistogramCalculation_ARGB8888)",
+     "bm_gpu_img_histogram (HETERO U8)", IMG_HETERO_HIST_U8_SIZES, "64x64",
+     vs_img_prepare},
+    {"img.hetero.gaussian.f32",
+     "fastest single-device Apple baseline (MPSImageGaussianBlur lin/priv + "
+     ".ev, separable MPSImageConvolution, and vImageConvolve_ARGBFFFF)",
+     "bm_gpu_img_gaussian (HETERO F32)", IMG_HETERO_GAUSS_F32_SIZES, "64x64x3",
+     vs_img_prepare},
 };
 
 #define CASE_COUNT (sizeof cases / sizeof cases[0])
