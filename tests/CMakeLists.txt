@@ -297,7 +297,8 @@ if(NOT CMAKE_C_FLAGS MATCHES "-fsanitize" AND NOT BM_SANITIZE)
             $<TARGET_FILE:test_i16gemm_hetero> $<TARGET_FILE:test_moe>
             $<TARGET_FILE:test_llm_moe> $<TARGET_FILE:test_spec_decode>
             $<TARGET_FILE:test_fft> $<TARGET_FILE:test_conv2d>
-            $<TARGET_FILE:test_sort> $<TARGET_FILE:test_lapack>)
+            $<TARGET_FILE:test_sort> $<TARGET_FILE:test_lapack>
+            $<TARGET_FILE:test_sparse>)
   set_tests_properties(sme_streaming_only PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 # The listings under tests/sme say the check itself works: it must reject SVE
@@ -700,3 +701,23 @@ target_link_libraries(test_lapack PRIVATE
   "-framework Foundation")
 add_test(NAME lapack_hw COMMAND test_lapack hw)
 set_tests_properties(lapack_hw PROPERTIES LABELS hw TIMEOUT 300)
+
+# Sparse linear algebra (CSR SpMV/SpMM and 8x8/16x16/32x32 BSR block-sparse
+# SpMM) checks cover descriptor/structure validation, strict float32/float64
+# accumulation traps, empty/odd/duplicate/unsorted and power-law hub-row
+# matrices, partial-row guard canaries, Accelerate Sparse BLAS parity, and
+# 4-thread CPU TSan stress (non-hw); sparse_hw covers Metal GPU kernels,
+# non-zero 4/16/64 B offset canaries, FP64 GPU rejection, MTLStorageModePrivate
+# checks, NNZ-balanced hetero parity, Accelerate/MPSGraph parity, and 4-caller
+# shared-handle TSan stress.
+bm_add_test(test_sparse SOURCES test_sparse.m)
+target_compile_options(test_sparse PRIVATE
+  $<$<COMPILE_LANGUAGE:OBJC>:-fobjc-arc>)
+target_link_libraries(test_sparse PRIVATE
+  "-framework Metal"
+  "-framework MetalPerformanceShaders"
+  "-framework MetalPerformanceShadersGraph"
+  "-framework Accelerate"
+  "-framework Foundation")
+add_test(NAME sparse_hw COMMAND test_sparse hw)
+set_tests_properties(sparse_hw PROPERTIES LABELS hw TIMEOUT 180)
