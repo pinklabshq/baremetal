@@ -33,5 +33,6 @@
 #include <baremetal/vmath.h>
 #include <baremetal/qr.h>
 #include <baremetal/knn.h>
+#include <baremetal/eigen.h>
 
 #endif
