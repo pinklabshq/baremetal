@@ -31,5 +31,6 @@
 #include <baremetal/lapack.h>
 #include <baremetal/sparse.h>
 #include <baremetal/vmath.h>
+#include <baremetal/qr.h>
 
 #endif

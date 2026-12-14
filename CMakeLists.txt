@@ -109,6 +109,7 @@ set(BAREMETAL_SOURCES
   src/gpu_sparse.m
   src/cpu_vmath.c
   src/gpu_vmath.m
+  src/cpu_qr.c
 )
 
 # One line per tool source file. Each subcommand adds its own cmd_<name>.c.
@@ -167,7 +168,7 @@ set(BM_SOURCES
 set_source_files_properties(src/sme.c src/sme_gemm.c src/sme_hgemm.c
   src/sme_bfgemm.c src/sme_igemm.c src/sme_dgemm.c src/sme_qgemm.c
   src/sme_bgemm.c src/sme_bitnet.c src/sme_i16gemm.c src/cpu_conv2d.c
-  src/cpu_lapack.c src/cpu_sparse.c tools/bm/sme_peak.c
+  src/cpu_lapack.c src/cpu_sparse.c src/cpu_qr.c tools/bm/sme_peak.c
   PROPERTIES COMPILE_OPTIONS -mcpu=apple-m4)
 
 add_library(baremetal SHARED ${BAREMETAL_SOURCES})
