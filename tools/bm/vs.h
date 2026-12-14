@@ -262,4 +262,11 @@ bm_status vs_fft_prepare(const vs_request *request, vs_pair *pair,
 bm_status vs_conv2d_prepare(const vs_request *request, vs_pair *pair,
                             char *message, size_t message_size);
 
+// Single-precision parallel radix sort, ArgSort, inclusive prefix scan,
+// batched Top-K, and whole-machine (Metal GPU + 10-core NEON CPU) cases raced
+// head to head against Apple Accelerate vDSP / qsort and MPSGraph (+ shared
+// event spin-wait).
+bm_status vs_sort_prepare(const vs_request *request, vs_pair *pair,
+                          char *message, size_t message_size);
+
 #endif

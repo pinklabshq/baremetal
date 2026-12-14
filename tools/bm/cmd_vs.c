@@ -134,6 +134,15 @@ typedef struct vs_case {
     "1x56x64 1x28x128 1x14x256 1x64x320 4x56x64 4x28x128"
 #define CONV2D_HETERO_F16_SIZES                                                \
     "4x64x320 8x56x64 8x28x128 8x14x256 4x32x640 16x28x256"
+#define SORT_CPU_SIZES "65536 1048576 4194304 16777216 33554432"
+#define SORT_GPU_SIZES "1048576 4194304 16777216 33554432 67108864"
+#define SORT_ARGSORT_SIZES "1048576 4194304 16777216 33554432"
+#define SORT_SCAN_SIZES "1048576 4194304 16777216 33554432 67108864"
+#define SORT_TOPK_SIZES                                                        \
+    "1x128256x64 8x128256x64 32x128256x64 64x65536x32 1x16777216x64 "          \
+    "16x131072x128"
+#define SORT_HETERO_SIZES                                                      \
+    "16777216 33554432 64x1048576 32x128256x64 64x131072x64"
 
 // One line per case. A case on another device brings its own prepare.
 static const vs_case cases[] = {
@@ -571,6 +580,29 @@ static const vs_case cases[] = {
      "fastest passing of MPSGraph (OIHW/HWIO L1/L0/exec) and MPSCNNConvolution",
      "bm_gpu_conv2d (GPU+CPU HETERO FP16)", CONV2D_HETERO_F16_SIZES, "2x16x32",
      vs_conv2d_prepare},
+    // Single-precision parallel radix sort, ArgSort, inclusive prefix scan,
+    // batched Top-K, and whole-machine (Metal GPU + 10-core NEON CPU) against
+    // Apple Accelerate vDSP / qsort and MPSGraph (+ shared-event spin-wait).
+    {"cpu.sort.f32",
+     "fastest of Accelerate vDSP_vsort and stdlib qsort",
+     "bm_cpu_sort", SORT_CPU_SIZES, "4096", vs_sort_prepare},
+    {"gpu.sort.f32",
+     "fastest of MPSGraph sortWithTensor (L1/L0/exL1/exL0 + .ev)",
+     "bm_gpu_sort (keys)", SORT_GPU_SIZES, "4096", vs_sort_prepare},
+    {"gpu.argsort.f32",
+     "fastest of MPSGraph argSortWithTensor (L1/L0/exL1/exL0 + .ev)",
+     "bm_gpu_sort (argsort)", SORT_ARGSORT_SIZES, "4096", vs_sort_prepare},
+    {"gpu.scan.f32",
+     "fastest of MPSGraph cumulativeSumWithTensor (L1/L0/exL1/exL0 + .ev) and "
+     "vDSP_vrsum",
+     "bm_gpu_sort (scan)", SORT_SCAN_SIZES, "4096", vs_sort_prepare},
+    {"gpu.topk.f32",
+     "fastest passing MPSGraph topKWithSourceTensor (L1/L0/exL1/exL0 + .ev)",
+     "bm_gpu_sort (topk)", SORT_TOPK_SIZES, "4x1024x16", vs_sort_prepare},
+    {"sort.hetero.f32",
+     "fastest single-device Apple baseline (MPSGraph L1/L0/exL1/exL0 + .ev, "
+     "vDSP)",
+     "bm_gpu_sort (hetero)", SORT_HETERO_SIZES, "4x4096", vs_sort_prepare},
 };
 
 #define CASE_COUNT (sizeof cases / sizeof cases[0])

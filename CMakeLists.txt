@@ -149,6 +149,7 @@ set(BM_SOURCES
   tools/bm/vs_spec_decode.m
   tools/bm/vs_fft.m
   tools/bm/vs_conv2d.m
+  tools/bm/vs_sort.m
 )
 
 # Streaming-mode code needs the M4's SME2. -mcpu=apple-m4 enables it only
