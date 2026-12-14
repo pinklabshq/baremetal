@@ -297,7 +297,7 @@ if(NOT CMAKE_C_FLAGS MATCHES "-fsanitize" AND NOT BM_SANITIZE)
             $<TARGET_FILE:test_i16gemm_hetero> $<TARGET_FILE:test_moe>
             $<TARGET_FILE:test_llm_moe> $<TARGET_FILE:test_spec_decode>
             $<TARGET_FILE:test_fft> $<TARGET_FILE:test_conv2d>
-            $<TARGET_FILE:test_sort>)
+            $<TARGET_FILE:test_sort> $<TARGET_FILE:test_lapack>)
   set_tests_properties(sme_streaming_only PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 # The listings under tests/sme say the check itself works: it must reject SVE
@@ -680,3 +680,23 @@ target_link_libraries(test_sort PRIVATE
   "-framework Foundation")
 add_test(NAME sort_hw COMMAND test_sort hw)
 set_tests_properties(sort_hw PROPERTIES LABELS hw TIMEOUT 180)
+
+# Dense linear algebra solver checks cover argument/bounds/offset validation,
+# backward-residual stability across all 16 TRSM modes, POTRF/POTRS and
+# GETRF/GETRS in FP32 and FP64, non-SPD and singular detection with exact
+# 1-based info, rectangular M!=N LU, NaN guard columns for lda>n, untouched
+# opposite triangle preservation, odd/prime sizes up to 1025, Accelerate
+# $NEWLAPACK parity, and 4-thread CPU concurrency (non-hw), plus pure Metal
+# GPU and whole-machine hetero/auto parity up to 2048, non-zero byte offsets
+# with guard canaries, MTLStorageModePrivate handling, Apple MPS parity, and
+# 4-caller shared-handle TSan concurrency stress (hw).
+bm_add_test(test_lapack SOURCES test_lapack.m)
+target_compile_options(test_lapack PRIVATE
+  $<$<COMPILE_LANGUAGE:OBJC>:-fobjc-arc>)
+target_link_libraries(test_lapack PRIVATE
+  "-framework Metal"
+  "-framework MetalPerformanceShaders"
+  "-framework Accelerate"
+  "-framework Foundation")
+add_test(NAME lapack_hw COMMAND test_lapack hw)
+set_tests_properties(lapack_hw PROPERTIES LABELS hw TIMEOUT 300)
