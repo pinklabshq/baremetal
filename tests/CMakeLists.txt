@@ -300,7 +300,8 @@ if(NOT CMAKE_C_FLAGS MATCHES "-fsanitize" AND NOT BM_SANITIZE)
             $<TARGET_FILE:test_sort> $<TARGET_FILE:test_lapack>
             $<TARGET_FILE:test_sparse> $<TARGET_FILE:test_vmath>
             $<TARGET_FILE:test_qr> $<TARGET_FILE:test_knn>
-            $<TARGET_FILE:test_eigen> $<TARGET_FILE:test_ssm>)
+            $<TARGET_FILE:test_eigen> $<TARGET_FILE:test_ssm>
+            $<TARGET_FILE:test_img>)
   set_tests_properties(sme_streaming_only PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 # The listings under tests/sme say the check itself works: it must reject SVE
@@ -817,3 +818,23 @@ target_link_libraries(test_ssm PRIVATE
   "-framework Foundation")
 add_test(NAME ssm_hw COMMAND test_ssm hw)
 set_tests_properties(ssm_hw PROPERTIES LABELS hw TIMEOUT 300)
+
+# Whole-machine image and vision processing checks cover descriptor and API
+# validation, 100%-element pure-double reference parity across U8/F16/F32,
+# 1/4 channels, CLAMP/ZERO borders, odd/prime dimensions, padded strides with
+# 0xA5 row-tail canaries, F16 strict float32 cancellation traps, alpha
+# preservation, Accelerate vImage parity, and 4-thread CPU concurrency (non-hw);
+# img_hw covers Metal GPU single-pass and 2-pass kernels, whole-machine hetero
+# row-band execution, single-command-buffer chaining at non-zero byte offsets
+# with guard bands, strict MTLStorageModePrivate handling, Apple MPSImage
+# parity, and 4-caller shared-handle TSan concurrency stress.
+bm_add_test(test_img SOURCES test_img.m)
+target_compile_options(test_img PRIVATE
+  $<$<COMPILE_LANGUAGE:OBJC>:-fobjc-arc>)
+target_link_libraries(test_img PRIVATE
+  "-framework Metal"
+  "-framework MetalPerformanceShaders"
+  "-framework Accelerate"
+  "-framework Foundation")
+add_test(NAME img_hw COMMAND test_img hw)
+set_tests_properties(img_hw PROPERTIES LABELS hw TIMEOUT 300)
