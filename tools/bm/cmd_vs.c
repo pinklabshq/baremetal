@@ -203,6 +203,18 @@ typedef struct vs_case {
     "1024x1024 2048x2048 3072x3072 4096x1024 8192x1024"
 #define EIGEN_HETERO_RSVD_F32_SIZES                                            \
     "2048x2048x64 4096x4096x64 4096x4096x128 8192x4096x64 8192x8192x128"
+#define SSM_STEP_F16_SIZES                                                     \
+    "1x80x64x128 4x80x64x128 16x80x64x128 32x64x64x128 1x128x64x128"
+#define SSM_GPU_SSD_F16_SIZES                                                  \
+    "1x512x64x64 1x2048x64x64 1x4096x64x64 2x2048x80x64 1x4096x64x128"
+#define SSM_GPU_SSD_F32_SIZES                                                  \
+    "1x512x64x64 1x2048x64x64 1x4096x64x64 2x2048x64x64"
+#define SSM_CPU_SSD_F32_SIZES                                                  \
+    "1x512x32x64 1x2048x64x64 1x4096x64x64 2x2048x64x64"
+#define SSM_CONV1D_F16_SIZES                                                   \
+    "1x2048x5120x4 1x4096x5120x4 4x2048x4096x4 1x4096x8192x4"
+#define SSM_HETERO_SSD_F16_SIZES                                               \
+    "1x2048x64x64 1x4096x64x64 2x4096x64x64 2x2048x80x64 1x4096x64x128"
 
 // One line per case. A case on another device brings its own prepare.
 static const vs_case cases[] = {
@@ -845,6 +857,36 @@ static const vs_case cases[] = {
      "MPSMatrixMultiplication (wait/.ev) and cblas_sgemm + $NEWLAPACK",
      "bm_gpu_eigen_srsvd (HETERO)", EIGEN_HETERO_RSVD_F32_SIZES, "256x256x16",
      vs_eigen_prepare},
+    // Mamba-2 / Structured State-Space Duality (SSM): Metal GPU FP16 decode
+    // step, Metal GPU FP16/FP32 chunked SSD, CPU Dual-SME2 + NEON FP32 chunked
+    // SSD, Metal GPU FP16 causal Conv1d + SiLU, and whole-machine GPU + CPU
+    // Dual-SME2 FP16 chunked SSD against Apple MPSGraph and Accelerate.
+    {"gpu.ssm.step.f16",
+     "fastest passing of MPSGraph fused step (L1/L0/exL1/exL0 + .ev)",
+     "bm_gpu_ssm_step (FP16)", SSM_STEP_F16_SIZES, "1x8x64x128",
+     vs_ssm_prepare},
+    {"gpu.ssm.ssd.f16",
+     "fastest passing of MPSGraph chunked SSD (Q=64/128 L1/L0/exec + .ev)",
+     "bm_gpu_ssm_ssd (FP16)", SSM_GPU_SSD_F16_SIZES, "1x64x8x64",
+     vs_ssm_prepare},
+    {"gpu.ssm.ssd.f32",
+     "fastest passing of MPSGraph chunked SSD (Q=64/128 L1/L0/exec + .ev)",
+     "bm_gpu_ssm_ssd (FP32)", SSM_GPU_SSD_F32_SIZES, "1x64x8x64",
+     vs_ssm_prepare},
+    {"cpu.ssm.ssd.f32",
+     "fastest of Accelerate cblas_sgemm + 10-core NEON chunked SSD (Q=64/128)",
+     "bm_cpu_ssm_ssd (Dual-SME2 + NEON FP32)", SSM_CPU_SSD_F32_SIZES,
+     "1x64x8x64", vs_ssm_prepare},
+    {"gpu.ssm.conv1d.f16",
+     "fastest passing of MPSGraph causal depthwise Conv1d + SiLU "
+     "(L1/L0/exL1/exL0 + .ev)",
+     "bm_gpu_ssm_conv1d (FP16)", SSM_CONV1D_F16_SIZES, "1x64x64x4",
+     vs_ssm_prepare},
+    {"ssm.hetero.ssd.f16",
+     "fastest passing single-device Apple baseline (MPSGraph Q=64/128 "
+     "L1/L0/exec + .ev)",
+     "bm_gpu_ssm_ssd (HETERO FP16)", SSM_HETERO_SSD_F16_SIZES, "1x64x8x64",
+     vs_ssm_prepare},
 };
 
 #define CASE_COUNT (sizeof cases / sizeof cases[0])

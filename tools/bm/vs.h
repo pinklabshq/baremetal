@@ -316,4 +316,13 @@ bm_status vs_knn_prepare(const vs_request *request, vs_pair *pair,
 bm_status vs_eigen_prepare(const vs_request *request, vs_pair *pair,
                            char *message, size_t message_size);
 
+// Baremetal Mamba-2 / State-Space Model (SSM) cases (Metal GPU FP16 recurrent
+// step, Metal GPU FP16/FP32 chunked SSD, CPU Dual-SME2 + NEON FP32 chunked SSD,
+// Metal GPU FP16 causal Conv1d + SiLU, and whole-machine GPU + Dual-SME2 FP16
+// chunked SSD) raced head to head against Apple's fastest passing MPSGraph
+// (L1/L0/executable with symmetric shared-event spin-wait) and Accelerate
+// cblas_sgemm baselines.
+bm_status vs_ssm_prepare(const vs_request *request, vs_pair *pair,
+                         char *message, size_t message_size);
+
 #endif
