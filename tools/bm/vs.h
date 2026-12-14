@@ -353,4 +353,14 @@ bm_status vs_dsp_prepare(const vs_request *request, vs_pair *pair,
 bm_status vs_train_prepare(const vs_request *request, vs_pair *pair,
                            char *message, size_t message_size);
 
+// Baremetal iterative sparse linear solver cases (10-core NEON single-epoch
+// fused CPU PCG and BiCGSTAB in FP64, single-command-buffer batched Metal GPU
+// PCG, BiCGSTAB, and restarted GMRES(30) in FP32, and whole-machine mixed-
+// precision FP64 iterative-refinement PCG) raced head to head against Apple
+// Accelerate SparseSolve (SparseConjugateGradient and SparseGMRES with
+// pre-built SparsePreconditionerDiagonal) to the exact same pure-double true
+// relative residual across 100% of rows.
+bm_status vs_solver_prepare(const vs_request *request, vs_pair *pair,
+                            char *message, size_t message_size);
+
 #endif

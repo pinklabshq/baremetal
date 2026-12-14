@@ -1017,6 +1017,40 @@ static const vs_case cases[] = {
      "(L1/L0/exL1/exL0 + .ev)",
      "bm_gpu_train_swiglu_bwd (fused FP16)", TRAIN_GPU_SWIGLU_BWD_F16_SIZES,
      "32x256", vs_train_prepare},
+    // Whole-machine iterative sparse linear solvers (10-core NEON single-epoch
+    // fused CPU PCG/BiCGSTAB, single-CB batched Metal GPU PCG/BiCGSTAB/GMRES,
+    // and whole-machine mixed-precision FP64 iterative-refinement PCG) raced
+    // against Apple Accelerate SparseSolve with pre-built diagonal preconditioner.
+    {"cpu.solver.pcg.f64",
+     "fastest of Accelerate SparseConjugateGradient (Ordinary/Symmetric) + "
+     "SparsePreconditionerDiagonal",
+     "bm_cpu_solver_pcg (10-core NEON fused FP64)",
+     "32x32x32 48x48x48 64x64x64 80x80x80", "16x16x16", vs_solver_prepare},
+    {"gpu.solver.pcg.f32",
+     "fastest of Accelerate SparseConjugateGradient (Ordinary/Symmetric) + "
+     "SparsePreconditionerDiagonal",
+     "bm_gpu_solver_pcg (single-CB batched GPU FP32)",
+     "48x48x48 64x64x64 80x80x80 100x100x100", "16x16x16", vs_solver_prepare},
+    {"solver.hetero.pcg.f64",
+     "fastest of Accelerate SparseConjugateGradient (Ordinary/Symmetric) + "
+     "SparsePreconditionerDiagonal",
+     "bm_gpu_solver_pcg (HETERO mixed-precision FP64)",
+     "48x48x48 64x64x64 80x80x80 100x100x100", "16x16x16", vs_solver_prepare},
+    {"gpu.solver.bicgstab.f32",
+     "fastest of Accelerate SparseGMRES (GMRES/DQGMRES) + "
+     "SparsePreconditionerDiagonal",
+     "bm_gpu_solver_bicgstab (single-CB batched GPU FP32)",
+     "48x48x48 64x64x64 80x80x80 96x96x96", "16x16x16", vs_solver_prepare},
+    {"gpu.solver.gmres.f32",
+     "fastest of Accelerate SparseGMRES (GMRES/DQGMRES, nvec=30) + "
+     "SparsePreconditionerDiagonal",
+     "bm_gpu_solver_gmres (single-CB GMRES(30) FP32)",
+     "32x32x32 48x48x48 64x64x64 80x80x80", "16x16x16", vs_solver_prepare},
+    {"cpu.solver.bicgstab.f64",
+     "fastest of Accelerate SparseGMRES (GMRES/DQGMRES) + "
+     "SparsePreconditionerDiagonal",
+     "bm_cpu_solver_bicgstab (10-core NEON fused FP64)",
+     "32x32x32 48x48x48 64x64x64 80x80x80", "16x16x16", vs_solver_prepare},
 };
 
 #define CASE_COUNT (sizeof cases / sizeof cases[0])
