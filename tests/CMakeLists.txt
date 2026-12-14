@@ -300,7 +300,7 @@ if(NOT CMAKE_C_FLAGS MATCHES "-fsanitize" AND NOT BM_SANITIZE)
             $<TARGET_FILE:test_sort> $<TARGET_FILE:test_lapack>
             $<TARGET_FILE:test_sparse> $<TARGET_FILE:test_vmath>
             $<TARGET_FILE:test_qr> $<TARGET_FILE:test_knn>
-            $<TARGET_FILE:test_eigen>)
+            $<TARGET_FILE:test_eigen> $<TARGET_FILE:test_ssm>)
   set_tests_properties(sme_streaming_only PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 # The listings under tests/sme say the check itself works: it must reject SVE
@@ -797,3 +797,23 @@ target_link_libraries(test_eigen PRIVATE
   "-framework Foundation")
 add_test(NAME eigen_hw COMMAND test_eigen hw)
 set_tests_properties(eigen_hw PROPERTIES LABELS hw TIMEOUT 300)
+
+# Mamba-2 / Structured State-Space Duality (SSM) checks cover descriptor and
+# aliasing validation, 100%-element pure-double sequential recurrence parity
+# across FP32/FP16 and odd/prime lengths, exact state-chaining (prefill ->
+# prefill -> decode step), FP16 canceling-sum and large-negative/zero decay
+# traps, causal Conv1d + SiLU streaming equivalence, and 4-thread CPU TSan
+# stress (non-hw); ssm_hw covers Metal GPU, whole-machine hetero/auto parity,
+# single-CB composable encode chaining with 4/16/64-byte 0xA5 guard canaries,
+# strict MTLStorageModePrivate checks across every buffer slot, MPSGraph
+# parity, and 4-caller shared-handle TSan concurrency stress.
+bm_add_test(test_ssm SOURCES test_ssm.m)
+target_compile_options(test_ssm PRIVATE
+  $<$<COMPILE_LANGUAGE:OBJC>:-fobjc-arc>)
+target_link_libraries(test_ssm PRIVATE
+  "-framework Metal"
+  "-framework MetalPerformanceShaders"
+  "-framework MetalPerformanceShadersGraph"
+  "-framework Foundation")
+add_test(NAME ssm_hw COMMAND test_ssm hw)
+set_tests_properties(ssm_hw PROPERTIES LABELS hw TIMEOUT 300)
