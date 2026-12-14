@@ -36,5 +36,6 @@
 #include <baremetal/eigen.h>
 #include <baremetal/ssm.h>
 #include <baremetal/img.h>
+#include <baremetal/dsp.h>
 
 #endif
