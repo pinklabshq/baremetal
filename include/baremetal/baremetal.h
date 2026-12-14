@@ -29,5 +29,6 @@
 #include <baremetal/conv2d.h>
 #include <baremetal/sort.h>
 #include <baremetal/lapack.h>
+#include <baremetal/sparse.h>
 
 #endif
