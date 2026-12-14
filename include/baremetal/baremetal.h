@@ -34,5 +34,6 @@
 #include <baremetal/qr.h>
 #include <baremetal/knn.h>
 #include <baremetal/eigen.h>
+#include <baremetal/ssm.h>
 
 #endif
