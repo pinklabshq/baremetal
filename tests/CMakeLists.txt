@@ -301,7 +301,7 @@ if(NOT CMAKE_C_FLAGS MATCHES "-fsanitize" AND NOT BM_SANITIZE)
             $<TARGET_FILE:test_sparse> $<TARGET_FILE:test_vmath>
             $<TARGET_FILE:test_qr> $<TARGET_FILE:test_knn>
             $<TARGET_FILE:test_eigen> $<TARGET_FILE:test_ssm>
-            $<TARGET_FILE:test_img>)
+            $<TARGET_FILE:test_img> $<TARGET_FILE:test_dsp>)
   set_tests_properties(sme_streaming_only PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 # The listings under tests/sme say the check itself works: it must reject SVE
@@ -838,3 +838,26 @@ target_link_libraries(test_img PRIVATE
   "-framework Foundation")
 add_test(NAME img_hw COMMAND test_img hw)
 set_tests_properties(img_hw PROPERTIES LABELS hw TIMEOUT 300)
+
+# Audio and digital signal processing (FIR, overlap-save FFT convolution,
+# parallel affine prefix-scan cascaded biquad IIR, fused STFT/ISTFT/Log-Mel,
+# and cross-/auto-correlation) checks cover descriptor/overflow/aliasing
+# validation, 100%-element pure-double parity across odd/prime lengths and
+# FP32/FP16 (with FP16 canceling-sum trap), resonant Q=10 r=0.995 biquads and
+# streaming state-chaining, exact COLA invertibility, vDSP parity, and 4-thread
+# CPU TSan stress (non-hw); dsp_hw covers Metal GPU across all kernel tiers,
+# non-zero offsets with 0xA5 guard canaries, single-CB composable encode
+# chaining, strict MTLStorageModePrivate handling across every active buffer
+# slot, whole-machine hetero parity, MPSGraph parity, and 4-caller shared-
+# handle GPU TSan concurrency stress.
+bm_add_test(test_dsp SOURCES test_dsp.m)
+target_compile_options(test_dsp PRIVATE
+  $<$<COMPILE_LANGUAGE:OBJC>:-fobjc-arc>)
+target_link_libraries(test_dsp PRIVATE
+  "-framework Metal"
+  "-framework MetalPerformanceShaders"
+  "-framework MetalPerformanceShadersGraph"
+  "-framework Accelerate"
+  "-framework Foundation")
+add_test(NAME dsp_hw COMMAND test_dsp hw)
+set_tests_properties(dsp_hw PROPERTIES LABELS hw TIMEOUT 300)
