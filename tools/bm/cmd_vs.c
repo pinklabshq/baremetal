@@ -933,6 +933,45 @@ static const vs_case cases[] = {
      ".ev, separable MPSImageConvolution, and vImageConvolve_ARGBFFFF)",
      "bm_gpu_img_gaussian (HETERO F32)", IMG_HETERO_GAUSS_F32_SIZES, "64x64x3",
      vs_img_prepare},
+    // Whole-machine audio and digital signal processing (FIR / overlap-save
+    // convolution, parallel affine prefix-scan cascaded biquad IIR, fused
+    // zero-materialization STFT and Whisper-scale Log-Mel spectrogram) against
+    // Apple Accelerate vDSP (1T & GCD, + cblas_sgemm/vvlogf) and MPSGraph.
+    {"cpu.dsp.biquad.f32",
+     "fastest of vDSP_biquad, vDSP_biquadm, and GCD-parallel vDSP_biquad",
+     "bm_cpu_dsp_biquad (10-core NEON affine scan)",
+     "1x1048576x4 2x1048576x8 8x262144x4 16x262144x8", "2x4096x4",
+     vs_dsp_prepare},
+    {"gpu.dsp.biquad.f32",
+     "fastest of vDSP_biquad, vDSP_biquadm, and GCD-parallel vDSP_biquad",
+     "bm_gpu_dsp_biquad (2-level affine scan)",
+     "1x1048576x4 2x1048576x8 8x262144x8 32x262144x4", "2x4096x4",
+     vs_dsp_prepare},
+    {"gpu.dsp.fir.f32",
+     "fastest passing of vDSP_conv (1T/GCD), vDSP OLS FFT (GCD), and "
+     "MPSGraph conv2d (L1/L0/exL1/exL0 + .ev)",
+     "bm_gpu_dsp_fir (direct + fused OLS)",
+     "1x1048576x64 8x262144x64 1x1048576x1024 8x262144x1024", "2x4096x64",
+     vs_dsp_prepare},
+    {"gpu.dsp.stft.f32",
+     "fastest passing of GCD vDSP_fft_zrip STFT and MPSGraph "
+     "realToHermiteanFFT (L1/L0/exL1/exL0 + .ev)",
+     "bm_gpu_dsp_stft (fused TG Stockham)",
+     "1x480000x512x160 16x480000x512x160 8x480000x2048x512 32x480000x512x160",
+     "2x4096x256x128", vs_dsp_prepare},
+    {"gpu.dsp.logmel.f32",
+     "fastest passing of GCD vDSP+cblas_sgemm+vvlogf and MPSGraph "
+     "(L1/L0/exL1/exL0 + .ev)",
+     "bm_gpu_dsp_logmel (fused STFT + Mel GEMM + log)",
+     "1x480000x512x128 16x480000x512x128 32x480000x512x128 64x480000x512x80",
+     "2x4096x256x32", vs_dsp_prepare},
+    {"dsp.hetero.logmel.f32",
+     "fastest passing single-device Apple baseline (GCD vDSP+sgemm+vvlogf and "
+     "MPSGraph L1/L0/exL1/exL0 + .ev)",
+     "bm_gpu_dsp_logmel (HETERO GPU + 10-core CPU)",
+     "16x480000x512x128 32x480000x512x128 64x480000x512x128 "
+     "16x1440000x1024x128",
+     "2x4096x256x32", vs_dsp_prepare},
 };
 
 #define CASE_COUNT (sizeof cases / sizeof cases[0])

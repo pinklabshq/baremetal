@@ -176,6 +176,7 @@ set(BM_SOURCES
   tools/bm/vs_eigen.m
   tools/bm/vs_ssm.m
   tools/bm/vs_img.m
+  tools/bm/vs_dsp.m
 )
 
 # Streaming-mode code needs the M4's SME2. -mcpu=apple-m4 enables it only

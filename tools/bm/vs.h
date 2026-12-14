@@ -334,4 +334,14 @@ bm_status vs_ssm_prepare(const vs_request *request, vs_pair *pair,
 bm_status vs_img_prepare(const vs_request *request, vs_pair *pair,
                          char *message, size_t message_size);
 
+// Baremetal audio and digital signal processing cases (CPU NEON parallel
+// prefix-scan biquad IIR, Metal GPU parallel affine-scan biquad IIR, Metal GPU
+// direct + fused overlap-save FIR convolution, fused Metal GPU STFT and
+// Whisper-scale Log-Mel spectrogram, and whole-machine GPU + 10-core CPU
+// Log-Mel) raced head to head against Apple Accelerate vDSP (single-threaded
+// and GCD multi-threaded, plus cblas_sgemm + vvlogf) and MPSGraph
+// (L1/L0/executable with symmetric shared-event spin-wait).
+bm_status vs_dsp_prepare(const vs_request *request, vs_pair *pair,
+                         char *message, size_t message_size);
+
 #endif
