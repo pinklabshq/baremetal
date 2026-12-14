@@ -299,7 +299,7 @@ if(NOT CMAKE_C_FLAGS MATCHES "-fsanitize" AND NOT BM_SANITIZE)
             $<TARGET_FILE:test_fft> $<TARGET_FILE:test_conv2d>
             $<TARGET_FILE:test_sort> $<TARGET_FILE:test_lapack>
             $<TARGET_FILE:test_sparse> $<TARGET_FILE:test_vmath>
-            $<TARGET_FILE:test_qr>)
+            $<TARGET_FILE:test_qr> $<TARGET_FILE:test_knn>)
   set_tests_properties(sme_streaming_only PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 # The listings under tests/sme say the check itself works: it must reject SVE
@@ -759,3 +759,22 @@ target_link_libraries(test_qr PRIVATE
   "-framework Foundation")
 add_test(NAME qr_hw COMMAND test_qr hw)
 set_tests_properties(qr_hw PROPERTIES LABELS hw TIMEOUT 300)
+
+# Fused dense vector similarity search (KNN) checks cover descriptor and API
+# validation, exactness against pure-double references across IP/Cosine/L2 in
+# FP32 and FP16, tie-breaking, zero-norm Cosine, duplicate L2, canceling-sum
+# strict float32 accumulation, guard canaries, Accelerate parity, and 4-thread
+# CPU concurrency (non-hw), plus Metal GPU and whole-machine hetero/auto parity,
+# non-zero byte offsets with single-CB chaining, MTLStorageModePrivate checks,
+# MPS/MPSGraph parity, and 4-caller shared-handle TSan stress (hw).
+bm_add_test(test_knn SOURCES test_knn.m)
+target_compile_options(test_knn PRIVATE
+  $<$<COMPILE_LANGUAGE:OBJC>:-fobjc-arc>)
+target_link_libraries(test_knn PRIVATE
+  "-framework Metal"
+  "-framework MetalPerformanceShaders"
+  "-framework MetalPerformanceShadersGraph"
+  "-framework Accelerate"
+  "-framework Foundation")
+add_test(NAME knn_hw COMMAND test_knn hw)
+set_tests_properties(knn_hw PROPERTIES LABELS hw TIMEOUT 300)
