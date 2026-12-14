@@ -32,5 +32,6 @@
 #include <baremetal/sparse.h>
 #include <baremetal/vmath.h>
 #include <baremetal/qr.h>
+#include <baremetal/knn.h>
 
 #endif
