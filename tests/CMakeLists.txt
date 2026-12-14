@@ -298,7 +298,7 @@ if(NOT CMAKE_C_FLAGS MATCHES "-fsanitize" AND NOT BM_SANITIZE)
             $<TARGET_FILE:test_llm_moe> $<TARGET_FILE:test_spec_decode>
             $<TARGET_FILE:test_fft> $<TARGET_FILE:test_conv2d>
             $<TARGET_FILE:test_sort> $<TARGET_FILE:test_lapack>
-            $<TARGET_FILE:test_sparse>)
+            $<TARGET_FILE:test_sparse> $<TARGET_FILE:test_vmath>)
   set_tests_properties(sme_streaming_only PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 # The listings under tests/sme say the check itself works: it must reject SVE
@@ -721,3 +721,22 @@ target_link_libraries(test_sparse PRIVATE
   "-framework Foundation")
 add_test(NAME sparse_hw COMMAND test_sparse hw)
 set_tests_properties(sparse_hw PROPERTIES LABELS hw TIMEOUT 180)
+
+# Vector transcendental math checks cover capability and argument validation,
+# 1M stratified ULP and IEEE-754 special-value verification across all 11 ops
+# in FP32 and FP64, odd/tail sizes, in-place aliasing, Accelerate vForce
+# parity, and 4-thread CPU TSan stress (non-hw), plus Metal GPU and whole-
+# machine hetero/auto parity, non-zero byte offsets with guard canaries,
+# single-CB composable encode chaining, strict MTLStorageModePrivate handling,
+# Apple MPSGraph parity, and 4-caller shared-handle TSan stress (hw).
+bm_add_test(test_vmath SOURCES test_vmath.m)
+target_compile_options(test_vmath PRIVATE
+  $<$<COMPILE_LANGUAGE:OBJC>:-fobjc-arc>)
+target_link_libraries(test_vmath PRIVATE
+  "-framework Metal"
+  "-framework MetalPerformanceShaders"
+  "-framework MetalPerformanceShadersGraph"
+  "-framework Accelerate"
+  "-framework Foundation")
+add_test(NAME vmath_hw COMMAND test_vmath hw)
+set_tests_properties(vmath_hw PROPERTIES LABELS hw TIMEOUT 180)
