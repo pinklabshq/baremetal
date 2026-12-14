@@ -285,4 +285,11 @@ bm_status vs_lapack_prepare(const vs_request *request, vs_pair *pair,
 bm_status vs_sparse_prepare(const vs_request *request, vs_pair *pair,
                             char *message, size_t message_size);
 
+// Baremetal vector transcendental math cases (CPU FP64 NEON exp and sincos,
+// Metal GPU FP32 exp, sincos, and erf, and whole-machine GPU+CPU FP32 pow)
+// raced head to head against Apple's fastest Accelerate vForce, libm, and
+// MPSGraph (L1/L0/executable with symmetric shared-event spin-wait) baselines.
+bm_status vs_vmath_prepare(const vs_request *request, vs_pair *pair,
+                           char *message, size_t message_size);
+
 #endif

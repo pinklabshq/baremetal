@@ -165,6 +165,11 @@ typedef struct vs_case {
     "1024x1024x1024 2048x2048x2048 4096x4096x4096 4096x1024x4096 4096x256x4096"
 #define SPARSE_HETERO_BSR_F16_SIZES                                            \
     "2048x2048x2048 4096x4096x4096 4096x2048x4096 8192x2048x8192 8192x4096x8192"
+#define VMATH_CPU_F64_SIZES "65536 262144 1048576 4194304 16777216"
+#define VMATH_GPU_EXP_F32_SIZES "262144 1048576 4194304 16777216 67108864"
+#define VMATH_GPU_SINCOS_F32_SIZES "262144 1048576 4194304 16777216 33554432"
+#define VMATH_GPU_ERF_F32_SIZES "262144 1048576 4194304 16777216 67108864"
+#define VMATH_HETERO_POW_F32_SIZES "1048576 4194304 16777216 33554432 67108864"
 
 // One line per case. A case on another device brings its own prepare.
 static const vs_case cases[] = {
@@ -684,6 +689,33 @@ static const vs_case cases[] = {
      "Accelerate BSR Sparse BLAS)",
      "bm_gpu_sparse (HETERO BSR 32x32 FP16)", SPARSE_HETERO_BSR_F16_SIZES,
      "256x128x256", vs_sparse_prepare},
+    // Vector transcendental math: 10-core CPU NEON FP64 exp/sincos, Metal GPU
+    // FP32 exp/sincos/erf, and whole-machine GPU+CPU FP32 pow against Apple
+    // Accelerate vForce, libm, and MPSGraph (L1/L0/exec with wait/.ev).
+    {"cpu.vmath.exp.f64",
+     "Accelerate vForce vvexp",
+     "bm_cpu_vmath_unary_f64 (exp)", VMATH_CPU_F64_SIZES, "4096",
+     vs_vmath_prepare},
+    {"cpu.vmath.sincos.f64",
+     "Accelerate vForce vvsincos",
+     "bm_cpu_vmath_sincos_f64", VMATH_CPU_F64_SIZES, "4096",
+     vs_vmath_prepare},
+    {"gpu.vmath.exp.f32",
+     "fastest of MPSGraph exponent (L1/L0/exL1/exL0 + .ev) and vForce vvexpf",
+     "bm_gpu_vmath_unary (exp)", VMATH_GPU_EXP_F32_SIZES, "4096",
+     vs_vmath_prepare},
+    {"gpu.vmath.sincos.f32",
+     "fastest of MPSGraph sin+cos (L1/L0/exL1/exL0 + .ev) and vForce vvsincosf",
+     "bm_gpu_vmath_sincos", VMATH_GPU_SINCOS_F32_SIZES, "4096",
+     vs_vmath_prepare},
+    {"gpu.vmath.erf.f32",
+     "fastest of MPSGraph erf (L1/L0/exL1/exL0 + .ev) and libm erff",
+     "bm_gpu_vmath_unary (erf)", VMATH_GPU_ERF_F32_SIZES, "4096",
+     vs_vmath_prepare},
+    {"vmath.hetero.pow.f32",
+     "fastest of MPSGraph power (L1/L0/exL1/exL0 + .ev) and vForce vvpowf",
+     "bm_gpu_vmath_pow (HETERO)", VMATH_HETERO_POW_F32_SIZES, "4096",
+     vs_vmath_prepare},
 };
 
 #define CASE_COUNT (sizeof cases / sizeof cases[0])
