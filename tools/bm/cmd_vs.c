@@ -143,6 +143,14 @@ typedef struct vs_case {
     "16x131072x128"
 #define SORT_HETERO_SIZES                                                      \
     "16777216 33554432 64x1048576 32x128256x64 64x131072x64"
+#define LAPACK_CPU_POTRF_F64_SIZES "256 512 1024 2048 4096"
+#define LAPACK_CPU_GETRF_F64_SIZES "256 512 1024 2048 4096"
+#define LAPACK_CPU_TRSM_F64_SIZES                                              \
+    "512x512 1024x1024 2048x2048 4096x4096 2048x512 512x2048"
+#define LAPACK_GPU_TRSM_F32_SIZES                                              \
+    "512x512 1024x1024 2048x2048 4096x4096 2048x512"
+#define LAPACK_HETERO_POTRF_F32_SIZES "512 1024 2048 4096 6144"
+#define LAPACK_HETERO_GETRF_F32_SIZES "512 1024 2048 4096 6144"
 
 // One line per case. A case on another device brings its own prepare.
 static const vs_case cases[] = {
@@ -603,6 +611,36 @@ static const vs_case cases[] = {
      "fastest single-device Apple baseline (MPSGraph L1/L0/exL1/exL0 + .ev, "
      "vDSP)",
      "bm_gpu_sort (hetero)", SORT_HETERO_SIZES, "4x4096", vs_sort_prepare},
+    // Dense linear algebra solvers: CPU FP64 SME2+NEON POTRF/GETRF/TRSM,
+    // pure Metal GPU FP32 TRSM, and whole-machine GPU+CPU FP32 POTRF/GETRF
+    // against Apple's fastest Accelerate $NEWLAPACK, legacy LAPACK, CBLAS, and
+    // MPSMatrixDecomposition / MPSMatrixSolveTriangular baselines.
+    {"cpu.potrf.f64",
+     "fastest of Accelerate $NEWLAPACK dpotrf_ and legacy dpotrf_ "
+     "(zero-transpose symmetric trick)",
+     "bm_cpu_dpotrf", LAPACK_CPU_POTRF_F64_SIZES, "128", vs_lapack_prepare},
+    {"cpu.getrf.f64",
+     "fastest of Accelerate $NEWLAPACK dgetrf_ and legacy dgetrf_ "
+     "(pure column-major)",
+     "bm_cpu_dgetrf", LAPACK_CPU_GETRF_F64_SIZES, "128", vs_lapack_prepare},
+    {"cpu.trsm.f64",
+     "Accelerate cblas_dtrsm (CblasRowMajor)",
+     "bm_cpu_dtrsm", LAPACK_CPU_TRSM_F64_SIZES, "128x128", vs_lapack_prepare},
+    {"gpu.trsm.f32",
+     "fastest of MPSMatrixSolveTriangular (wait/.ev) and Accelerate "
+     "cblas_strsm",
+     "bm_gpu_lapack_strsm (GPU)", LAPACK_GPU_TRSM_F32_SIZES, "128x128",
+     vs_lapack_prepare},
+    {"lapack.hetero.potrf.f32",
+     "fastest of Accelerate $NEWLAPACK/legacy spotrf_ and "
+     "MPSMatrixDecompositionCholesky (wait/.ev)",
+     "bm_gpu_lapack_spotrf (HETERO)", LAPACK_HETERO_POTRF_F32_SIZES, "128",
+     vs_lapack_prepare},
+    {"lapack.hetero.getrf.f32",
+     "fastest of Accelerate $NEWLAPACK/legacy sgetrf_ and "
+     "MPSMatrixDecompositionLU (wait/.ev)",
+     "bm_gpu_lapack_sgetrf (HETERO)", LAPACK_HETERO_GETRF_F32_SIZES, "128",
+     vs_lapack_prepare},
 };
 
 #define CASE_COUNT (sizeof cases / sizeof cases[0])

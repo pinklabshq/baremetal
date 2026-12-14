@@ -269,4 +269,12 @@ bm_status vs_conv2d_prepare(const vs_request *request, vs_pair *pair,
 bm_status vs_sort_prepare(const vs_request *request, vs_pair *pair,
                           char *message, size_t message_size);
 
+// Baremetal dense linear algebra solver cases (CPU FP64 SME2+NEON POTRF,
+// GETRF, TRSM; Metal GPU FP32 TRSM; whole-machine GPU+CPU FP32 POTRF and
+// GETRF) raced head to head against Apple's fastest Accelerate $NEWLAPACK,
+// legacy LAPACK, CBLAS, and MPSMatrixDecomposition / MPSMatrixSolveTriangular
+// baselines with zero layout tax.
+bm_status vs_lapack_prepare(const vs_request *request, vs_pair *pair,
+                            char *message, size_t message_size);
+
 #endif
