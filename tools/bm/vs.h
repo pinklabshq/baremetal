@@ -277,4 +277,12 @@ bm_status vs_sort_prepare(const vs_request *request, vs_pair *pair,
 bm_status vs_lapack_prepare(const vs_request *request, vs_pair *pair,
                             char *message, size_t message_size);
 
+// Baremetal sparse linear algebra cases (CSR FP64/FP32 SpMV on uniform and
+// power-law hub-row matrices, CSR FP32 SpMM, 32x32 BSR FP16/FP32 SpMM on Metal
+// GPU and CPU SME2, and whole-machine NNZ-balanced GPU + CPU SME2 BSR FP16
+// SpMM) raced head to head against Apple Accelerate Sparse BLAS, cblas_sgemm,
+// and MPS / MPSGraph (+ shared-event spin-wait).
+bm_status vs_sparse_prepare(const vs_request *request, vs_pair *pair,
+                            char *message, size_t message_size);
+
 #endif

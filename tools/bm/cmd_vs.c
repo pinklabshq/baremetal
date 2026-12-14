@@ -151,6 +151,20 @@ typedef struct vs_case {
     "512x512 1024x1024 2048x2048 4096x4096 2048x512"
 #define LAPACK_HETERO_POTRF_F32_SIZES "512 1024 2048 4096 6144"
 #define LAPACK_HETERO_GETRF_F32_SIZES "512 1024 2048 4096 6144"
+#define SPARSE_CPU_SPMV_F64_SIZES                                              \
+    "4096x4096x16 16384x16384x32 65536x65536x32 131072x131072x32 "             \
+    "32768x32768x64 65536x65536x64"
+#define SPARSE_GPU_SPMV_F32_SIZES                                              \
+    "16384x16384x32 65536x65536x32 131072x131072x64 262144x262144x32 "         \
+    "65536x65536x64"
+#define SPARSE_GPU_CSR_F32_SIZES                                               \
+    "4096x128x4096 4096x256x4096 8192x128x8192 16384x64x16384 16384x128x16384"
+#define SPARSE_GPU_BSR_F16_SIZES                                               \
+    "2048x2048x2048 4096x4096x4096 4096x1024x4096 4096x256x4096 8192x512x8192"
+#define SPARSE_CPU_BSR_F32_SIZES                                               \
+    "1024x1024x1024 2048x2048x2048 4096x4096x4096 4096x1024x4096 4096x256x4096"
+#define SPARSE_HETERO_BSR_F16_SIZES                                            \
+    "2048x2048x2048 4096x4096x4096 4096x2048x4096 8192x2048x8192 8192x4096x8192"
 
 // One line per case. A case on another device brings its own prepare.
 static const vs_case cases[] = {
@@ -641,6 +655,35 @@ static const vs_case cases[] = {
      "MPSMatrixDecompositionLU (wait/.ev)",
      "bm_gpu_lapack_sgetrf (HETERO)", LAPACK_HETERO_GETRF_F32_SIZES, "128",
      vs_lapack_prepare},
+    // Whole-machine baremetal sparse linear algebra (CSR SpMV/SpMM and 32x32
+    // BSR block-sparse SpMM) raced head to head against Apple Accelerate
+    // Sparse BLAS, cblas_sgemm, and dense MPS / MPSGraph (+ .ev spin-wait).
+    {"cpu.spmv.f64",
+     "fastest of Accelerate Sparse BLAS (BLAS.h and Solve.h SparseMultiply)",
+     "bm_cpu_sparse (CSR SpMV FP64)", SPARSE_CPU_SPMV_F64_SIZES, "512x512x16",
+     vs_sparse_prepare},
+    {"gpu.spmv.f32",
+     "fastest of Accelerate Sparse BLAS (BLAS.h and Solve.h SparseMultiply)",
+     "bm_gpu_sparse (CSR SpMV FP32)", SPARSE_GPU_SPMV_F32_SIZES, "512x512x16",
+     vs_sparse_prepare},
+    {"gpu.spmm.csr.f32",
+     "fastest of Accelerate Sparse BLAS and dense MPS/MPSGraph (+ .ev)",
+     "bm_gpu_sparse (CSR SpMM FP32)", SPARSE_GPU_CSR_F32_SIZES, "256x64x256",
+     vs_sparse_prepare},
+    {"gpu.spmm.bsr.f16",
+     "fastest passing of Accelerate BSR Sparse BLAS and dense MPS/MPSGraph "
+     "FP16 (+ .ev)",
+     "bm_gpu_sparse (BSR 32x32 FP16)", SPARSE_GPU_BSR_F16_SIZES, "256x128x256",
+     vs_sparse_prepare},
+    {"cpu.spmm.bsr.f32",
+     "fastest of Accelerate native 32x32 BSR Sparse BLAS and cblas_sgemm",
+     "bm_cpu_sparse (SME2 BSR 32x32 FP32)", SPARSE_CPU_BSR_F32_SIZES,
+     "256x128x256", vs_sparse_prepare},
+    {"sparse.hetero.bsr.f16",
+     "fastest single-device Apple baseline (MPS/MPSGraph FP16 + .ev and "
+     "Accelerate BSR Sparse BLAS)",
+     "bm_gpu_sparse (HETERO BSR 32x32 FP16)", SPARSE_HETERO_BSR_F16_SIZES,
+     "256x128x256", vs_sparse_prepare},
 };
 
 #define CASE_COUNT (sizeof cases / sizeof cases[0])
