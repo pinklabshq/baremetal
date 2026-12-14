@@ -120,6 +120,7 @@ set(BAREMETAL_SOURCES
   src/cpu_img.c
   src/gpu_img.m
   src/cpu_dsp.c
+  src/gpu_dsp.m
 )
 
 # One line per tool source file. Each subcommand adds its own cmd_<name>.c.
