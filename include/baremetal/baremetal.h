@@ -27,5 +27,6 @@
 #include <baremetal/spec_decode.h>
 #include <baremetal/fft.h>
 #include <baremetal/conv2d.h>
+#include <baremetal/sort.h>
 
 #endif
