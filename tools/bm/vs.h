@@ -442,4 +442,12 @@ bm_status vs_codec_prepare(const vs_request *request, vs_pair *pair,
 bm_status vs_olap_prepare(const vs_request *request, vs_pair *pair,
                           char *message, size_t message_size);
 
+// Whole-machine baremetal N-D tensor algebra, zero-copy permute, batched
+// strided GEMM (GPU, HETERO, and 10-core Dual-SME2 FP64), fused mode-n TTM,
+// and single-pass 3D MTTKRP cases raced head to head against Apple
+// MPSMatrixMultiplication, MPSGraph (L1/L0/exL1/exL0 + .ev), and Accelerate
+// (1T and 10-core GCD cblas / vDSP) baselines.
+bm_status vs_tensor_prepare(const vs_request *request, vs_pair *pair,
+                            char *message, size_t message_size);
+
 #endif

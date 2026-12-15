@@ -274,6 +274,18 @@ typedef struct vs_case {
 #define OLAP_HETERO_HASH_JOIN_U32_SIZES                                        \
     "2097152x16777216 4194304x33554432 4194304x67108864 8388608x33554432"
 #define OLAP_HETERO_FILTER_AGG_F32_SIZES "8388608 16777216 33554432 67108864"
+#define TENSOR_GPU_PERMUTE_F32_SIZES                                           \
+    "64x32x64x128 32x16x128x128 16x64x128x64 64x16x256x64"
+#define TENSOR_GPU_BMM_F32_SIZES                                               \
+    "64x256x256x256 128x128x128x128 32x512x512x512 256x64x64x64"
+#define TENSOR_HETERO_BMM_F32_SIZES                                            \
+    "64x512x512x512 128x256x256x256 256x256x256x256 32x1024x1024x1024"
+#define TENSOR_CPU_BMM_F64_SIZES                                               \
+    "32x256x256x256 64x128x128x128 16x512x512x512 128x128x128x128"
+#define TENSOR_GPU_MTTKRP_F32_SIZES                                            \
+    "128x128x128x64 256x128x128x64 256x256x128x64 256x256x256x32"
+#define TENSOR_HETERO_TTM_F32_SIZES                                            \
+    "64x128x128x64 128x128x128x64 128x256x128x64 64x256x256x64"
 
 // One line per case. A case on another device brings its own prepare.
 static const vs_case cases[] = {
@@ -1401,6 +1413,40 @@ static const vs_case cases[] = {
      ".ev, Accelerate vDSP 1T/GCD, and 10-core GCD)",
      "bm_gpu_olap_filter_agg (HETERO 1-pass F32)",
      OLAP_HETERO_FILTER_AGG_F32_SIZES, "65536", vs_olap_prepare},
+    // Whole-machine baremetal N-D tensor algebra, zero-copy permute, batched
+    // strided GEMM, fused mode-n TTM, and single-pass 3D MTTKRP raced against
+    // MPSMatrixMultiplication, MPSGraph (L1/L0/exL1/exL0 + .ev), and
+    // Accelerate (1T and 10-core GCD cblas / vDSP).
+    {"gpu.tensor.permute.f32",
+     "fastest passing of MPSGraph transposeTensor (L1/L0/exL1/exL0 + .ev) "
+     "and 1T/10-core GCD tiled copy",
+     "bm_gpu_tensor_permute_f32 (GPU bank-free 4D permute)",
+     TENSOR_GPU_PERMUTE_F32_SIZES, "4x8x16x16", vs_tensor_prepare},
+    {"gpu.tensor.bmm.f32",
+     "fastest passing of batched MPSMatrixMultiplication, MPSGraph matmul "
+     "(L1/L0/exL1/exL0 + .ev), and 1T/10-core Accelerate cblas_sgemm",
+     "bm_gpu_tensor_bmm_f32 (single-dispatch simdgroup BMM)",
+     TENSOR_GPU_BMM_F32_SIZES, "4x32x32x32", vs_tensor_prepare},
+    {"tensor.hetero.bmm.f32",
+     "fastest passing single-device Apple baseline (batched "
+     "MPSMatrixMultiplication, MPSGraph + .ev, 1T/10-core cblas_sgemm)",
+     "bm_gpu_tensor_bmm_f32 (HETERO GPU + Dual-SME2)",
+     TENSOR_HETERO_BMM_F32_SIZES, "8x64x64x64", vs_tensor_prepare},
+    {"cpu.tensor.bmm.f64",
+     "fastest passing of 1T, 10-core GCD, and B-way GCD Accelerate "
+     "cblas_dgemm and vDSP_mmulD",
+     "bm_cpu_tensor_bmm_f64 (Dual-SME2 FP64 BMM)",
+     TENSOR_CPU_BMM_F64_SIZES, "4x32x32x32", vs_tensor_prepare},
+    {"gpu.tensor.mttkrp.f32",
+     "fastest passing of MPSGraph factored & Khatri-Rao MTTKRP "
+     "(L1/L0/exL1/exL0 + .ev) and 1T/10-core Accelerate cblas+vDSP",
+     "bm_gpu_tensor_mttkrp_f32 (single-pass fused 3D MTTKRP)",
+     TENSOR_GPU_MTTKRP_F32_SIZES, "16x16x16x16", vs_tensor_prepare},
+    {"tensor.hetero.ttm.f32",
+     "fastest passing single-device Apple baseline (MPSGraph broadcast "
+     "matmul + .ev, MPSMatrixMultiplication, 1T/10-core cblas_sgemm)",
+     "bm_gpu_tensor_ttm_f32 (HETERO GPU + Dual-SME2 TTM)",
+     TENSOR_HETERO_TTM_F32_SIZES, "8x16x16x8", vs_tensor_prepare},
 };
 
 #define CASE_COUNT (sizeof cases / sizeof cases[0])
