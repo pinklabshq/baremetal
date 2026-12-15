@@ -450,4 +450,14 @@ bm_status vs_olap_prepare(const vs_request *request, vs_pair *pair,
 bm_status vs_tensor_prepare(const vs_request *request, vs_pair *pair,
                             char *message, size_t message_size);
 
+// Whole-machine baremetal computational genomics and sequence alignment cases
+// (GPU and whole-machine GPU + 10-core NEON affine-gap DNA Smith-Waterman,
+// GPU and whole-machine multi-word bit-parallel Myers edit distance, whole-
+// machine canonical (w, k)-minimizer extraction, and whole-machine checkpointed
+// DNA FM-Index backward search) raced head to head against 10-core GCD scalar
+// Gotoh DP, Wagner-Fischer DP, monotonic-deque sliding-window, and FM-Index
+// baselines.
+bm_status vs_bio_prepare(const vs_request *request, vs_pair *pair,
+                         char *message, size_t message_size);
+
 #endif

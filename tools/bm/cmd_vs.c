@@ -286,6 +286,19 @@ typedef struct vs_case {
     "128x128x128x64 256x128x128x64 256x256x128x64 256x256x256x32"
 #define TENSOR_HETERO_TTM_F32_SIZES                                            \
     "64x128x128x64 128x128x128x64 128x256x128x64 64x256x256x64"
+#define BIO_GPU_SW_DNA_SIZES                                                   \
+    "4096x150x150 16384x150x150 32768x256x256 16384x512x512"
+#define BIO_HETERO_SW_DNA_SIZES                                                \
+    "16384x256x256 32768x256x256 65536x256x256 32768x512x512"
+#define BIO_GPU_MYERS_ED_SIZES                                                 \
+    "16384x128x128 65536x128x128 65536x256x256 131072x256x256"
+#define BIO_HETERO_MYERS_ED_SIZES                                              \
+    "65536x256x256 131072x256x256 262144x256x256 131072x512x512"
+#define BIO_HETERO_MINIMIZERS_SIZES                                            \
+    "16777216x15x21 33554432x15x21 67108864x15x21 67108864x11x31"
+#define BIO_HETERO_FM_SEARCH_SIZES                                             \
+    "1048576x1000000x32 4194304x1000000x32 4194304x4000000x64 "                \
+    "8388608x4000000x32"
 
 // One line per case. A case on another device brings its own prepare.
 static const vs_case cases[] = {
@@ -1447,6 +1460,35 @@ static const vs_case cases[] = {
      "matmul + .ev, MPSMatrixMultiplication, 1T/10-core cblas_sgemm)",
      "bm_gpu_tensor_ttm_f32 (HETERO GPU + Dual-SME2 TTM)",
      TENSOR_HETERO_TTM_F32_SIZES, "8x16x16x8", vs_tensor_prepare},
+    // Whole-machine baremetal computational genomics and sequence alignment
+    // engine: GPU and whole-machine affine-gap DNA Smith-Waterman, GPU and
+    // whole-machine multi-word bit-parallel Myers edit distance, whole-machine
+    // canonical (w, k)-minimizer extraction, and whole-machine checkpointed
+    // DNA FM-Index backward search.
+    {"gpu.bio.sw.dna",
+     "fastest of 10-core GCD Gotoh affine-gap DP (int32/int16)",
+     "bm_gpu_bio_sw_score (simdgroup GPU DNA)", BIO_GPU_SW_DNA_SIZES,
+     "64x64x64", vs_bio_prepare},
+    {"bio.hetero.sw.dna",
+     "fastest of 10-core GCD Gotoh affine-gap DP (int32/int16)",
+     "bm_gpu_bio_sw_score (HETERO GPU + 10-core NEON)", BIO_HETERO_SW_DNA_SIZES,
+     "64x64x64", vs_bio_prepare},
+    {"gpu.bio.myers.ed",
+     "fastest of 10-core GCD Wagner-Fischer DP (uint32/uint16)",
+     "bm_gpu_bio_myers_ed (multi-word bit-parallel GPU)", BIO_GPU_MYERS_ED_SIZES,
+     "64x64x64", vs_bio_prepare},
+    {"bio.hetero.myers.ed",
+     "fastest of 10-core GCD Wagner-Fischer DP (uint32/uint16)",
+     "bm_gpu_bio_myers_ed (HETERO GPU + 10-core NEON+GPR)",
+     BIO_HETERO_MYERS_ED_SIZES, "64x64x64", vs_bio_prepare},
+    {"bio.hetero.minimizers",
+     "fastest of 10-core GCD sliding-window monotonic deque and scan",
+     "bm_gpu_bio_minimizers (HETERO GPU + 10-core CPU)",
+     BIO_HETERO_MINIMIZERS_SIZES, "4096x7x11", vs_bio_prepare},
+    {"bio.hetero.fm_search",
+     "fastest of 10-core GCD FM-Index backward search (std/same-block)",
+     "bm_gpu_bio_fm_count (HETERO shared-index GPU + 10-core CPU)",
+     BIO_HETERO_FM_SEARCH_SIZES, "1024x4096x16", vs_bio_prepare},
 };
 
 #define CASE_COUNT (sizeof cases / sizeof cases[0])
