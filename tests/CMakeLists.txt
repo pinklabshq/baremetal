@@ -304,7 +304,8 @@ if(NOT CMAKE_C_FLAGS MATCHES "-fsanitize" AND NOT BM_SANITIZE)
             $<TARGET_FILE:test_img> $<TARGET_FILE:test_dsp>
             $<TARGET_FILE:test_train> $<TARGET_FILE:test_solver>
             $<TARGET_FILE:test_rand> $<TARGET_FILE:test_grid3d>
-            $<TARGET_FILE:test_graph> $<TARGET_FILE:test_nbody>)
+            $<TARGET_FILE:test_graph> $<TARGET_FILE:test_nbody>
+            $<TARGET_FILE:test_cluster>)
   set_tests_properties(sme_streaming_only PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 # The listings under tests/sme say the check itself works: it must reject SVE
@@ -990,3 +991,25 @@ target_link_libraries(test_nbody PRIVATE
   "-framework Foundation")
 add_test(NAME nbody_hw COMMAND test_nbody hw)
 set_tests_properties(nbody_hw PROPERTIES LABELS hw TIMEOUT 300)
+
+# Clustering and statistical ML checks cover parameter/overlap validation,
+# pure-double exact verification across odd shapes for K-Means (assign, fit,
+# tie-breaking, large-offset cancellation, empty-cluster recovery, K-Means++
+# monotonicity), diagonal GMM EM (monotonic log-likelihood, shifted and direct
+# paths, reg_covar floor), L2 Logistic Regression (finite-difference gradient
+# check, extreme-logit softplus, L-BFGS convergence), 0xA5 guard canaries, and
+# 4-thread CPU TSan stress (non-hw); cluster_hw covers Metal GPU, adaptive and
+# extreme pinned-split hetero parity, single-CB composable encode chaining with
+# offset canaries, every-slot MTLStorageModePrivate matrix, Apple MPSGraph and
+# Accelerate parity, and 4-caller GPU/HETERO TSan stress.
+bm_add_test(test_cluster SOURCES test_cluster.m)
+target_compile_options(test_cluster PRIVATE
+  $<$<COMPILE_LANGUAGE:OBJC>:-fobjc-arc>)
+target_link_libraries(test_cluster PRIVATE
+  "-framework Metal"
+  "-framework MetalPerformanceShaders"
+  "-framework MetalPerformanceShadersGraph"
+  "-framework Accelerate"
+  "-framework Foundation")
+add_test(NAME cluster_hw COMMAND test_cluster hw)
+set_tests_properties(cluster_hw PROPERTIES LABELS hw TIMEOUT 300)
