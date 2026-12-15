@@ -399,4 +399,12 @@ bm_status vs_graph_prepare(const vs_request *request, vs_pair *pair,
 bm_status vs_nbody_prepare(const vs_request *request, vs_pair *pair,
                            char *message, size_t message_size);
 
+// Whole-machine baremetal clustering and statistical ML cases (GPU and
+// whole-machine GPU+CPU K-Means assignment and 10-iteration Lloyd's fit,
+// Dual-SME2 FP64 K-Means assignment, GPU and whole-machine GPU+CPU diagonal
+// GMM EM, and single-pass fused GPU L2 logistic regression) raced head to head
+// against Apple MPSGraph (L1/L0/exL1/exL0 + .ev) and 10-core Accelerate.
+bm_status vs_cluster_prepare(const vs_request *request, vs_pair *pair,
+                             char *message, size_t message_size);
+
 #endif

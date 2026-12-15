@@ -1206,6 +1206,46 @@ static const vs_case cases[] = {
      "cell-list LJ and MPSGraph cell-list LJ + .ev)",
      "bm_gpu_nbody_lj_forces (HETERO GPU + 10-core NEON)",
      NBODY_HETERO_LJ_F32_SIZES, "1024", vs_nbody_prepare},
+    // Whole-machine baremetal clustering and statistical ML engine: GPU and
+    // whole-machine GPU+CPU K-Means assignment & 10-step Lloyd's, Dual-SME2
+    // FP64 K-Means assignment, GPU and whole-machine GPU+CPU diagonal GMM EM,
+    // and fused L2 logistic regression raced against MPSGraph (+ .ev) and
+    // 10-core Accelerate.
+    {"gpu.cluster.kmeans_assign.f32",
+     "fastest of MPSGraph (L1/L0/exL1/exL0 + .ev) and Accelerate cblas_sgemm "
+     "+ vDSP",
+     "bm_gpu_cluster_kmeans_assign (simdgroup 8x8)",
+     "65536x256x128 131072x256x128 262144x512x128 131072x1024x128",
+     "256x16x32", vs_cluster_prepare},
+    {"cluster.hetero.kmeans_fit.f32",
+     "fastest single-device Apple baseline (unrolled 10-iter MPSGraph + .ev "
+     "and Accelerate cblas_sgemm + vDSP)",
+     "bm_gpu_cluster_kmeans_fit (HETERO 10-iter Lloyd)",
+     "65536x256x128 131072x256x128 262144x256x128 131072x512x128",
+     "256x16x32", vs_cluster_prepare},
+    {"cpu.cluster.kmeans_assign.f64",
+     "fastest of Accelerate cblas_dgemm + vDSP (chunked and full)",
+     "bm_cpu_cluster_kmeans_assign (Dual-SME2 FP64)",
+     "16384x128x64 32768x256x64 65536x256x64 32768x256x128",
+     "256x16x32", vs_cluster_prepare},
+    {"gpu.cluster.gmm_em.f32",
+     "fastest of MPSGraph (L1/L0/exL1/exL0 + .ev) and Accelerate cblas_sgemm "
+     "+ vForce",
+     "bm_gpu_cluster_gmm_em (zero-mat fused GPU)",
+     "65536x64x64 131072x64x64 131072x128x64 262144x64x64",
+     "256x8x16", vs_cluster_prepare},
+    {"cluster.hetero.gmm_em.f32",
+     "fastest single-device Apple baseline (MPSGraph + .ev and Accelerate "
+     "cblas_sgemm + vForce)",
+     "bm_gpu_cluster_gmm_em (HETERO GPU + SME2/NEON)",
+     "131072x64x64 262144x64x64 262144x128x64 524288x64x64",
+     "256x8x16", vs_cluster_prepare},
+    {"gpu.cluster.logreg.f32",
+     "fastest of MPSGraph (L1/L0/exL1/exL0 + .ev) and Accelerate cblas_sgemv "
+     "+ vForce (1T and 10-core GCD)",
+     "bm_gpu_cluster_logreg_grad (1-pass fused GPU)",
+     "65536x256 131072x256 262144x256 131072x512",
+     "256x32", vs_cluster_prepare},
 };
 
 #define CASE_COUNT (sizeof cases / sizeof cases[0])
