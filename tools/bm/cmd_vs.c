@@ -255,6 +255,15 @@ typedef struct vs_case {
 #define NBODY_GPU_VERLET_F32_SIZES "4096x10 8192x10 16384x4 16384x8"
 #define NBODY_GPU_LJ_F32_SIZES "16384 65536 131072 262144"
 #define NBODY_HETERO_LJ_F32_SIZES "65536 131072 262144 524288"
+#define OPT_GPU_KALMAN_F32_SIZES                                               \
+    "256x16x8x128 1024x16x8x128 2048x16x8x256 1024x32x16x128"
+#define OPT_HETERO_KALMAN_F32_SIZES                                            \
+    "1024x16x8x256 4096x16x8x256 2048x32x16x128 4096x32x16x128"
+#define OPT_GPU_QP_F32_SIZES "256x32x64 1024x32x64 1024x64x128 2048x64x128"
+#define OPT_HETERO_QP_F32_SIZES                                                \
+    "1024x64x128 2048x64x128 4096x64x128 1024x128x256"
+#define OPT_CPU_NNLS_F64_SIZES "512x128x16 1024x256x32 2048x512x32 4096x512x16"
+#define OPT_GPU_LBFGSB_F32_SIZES "16384x128 65536x128 65536x256 131072x256"
 
 // One line per case. A case on another device brings its own prepare.
 static const vs_case cases[] = {
@@ -1283,6 +1292,41 @@ static const vs_case cases[] = {
      "bm_gpu_geom_icp_fit (HETERO 10-iter Kabsch)",
      "65536x65536 131072x131072 262144x262144 524288x524288",
      "1024x1024", vs_geom_prepare},
+    // Whole-machine baremetal numerical optimization, Kalman filtering &
+    // quadratic programming: threadgroup-resident batched Joseph-form Kalman
+    // filter (GPU and whole-machine GPU + 10-core NEON), single-CB batched
+    // convex ADMM QP (GPU and whole-machine), 10-core Dual-SME2 FP64
+    // multi-RHS NNLS, and fused GPU box-constrained L-BFGS-B.
+    {"gpu.opt.kalman.f32",
+     "fastest passing of 10-core Accelerate cblas/$NEWLAPACK/vDSP and "
+     "MPSGraph (L1/L0/exL1/exL0 + .ev)",
+     "bm_gpu_opt_kalman_filter (TG-resident GPU FP32)",
+     OPT_GPU_KALMAN_F32_SIZES, "16x8x4x16", vs_opt_prepare},
+    {"opt.hetero.kalman.f32",
+     "fastest passing single-device Apple baseline (10-core Accelerate "
+     "cblas/$NEWLAPACK/vDSP and MPSGraph + .ev)",
+     "bm_gpu_opt_kalman_filter (HETERO GPU + 10-core NEON)",
+     OPT_HETERO_KALMAN_F32_SIZES, "32x8x4x16", vs_opt_prepare},
+    {"gpu.opt.qp.f32",
+     "fastest passing of 10-core Accelerate cblas/$NEWLAPACK ADMM and "
+     "MPSGraph (L1/L0/exL1/exL0 + .ev)",
+     "bm_gpu_opt_qp_admm (single-CB GPU FP32)", OPT_GPU_QP_F32_SIZES,
+     "16x16x32", vs_opt_prepare},
+    {"opt.hetero.qp.f32",
+     "fastest passing single-device Apple baseline (10-core Accelerate "
+     "cblas/$NEWLAPACK ADMM and MPSGraph + .ev)",
+     "bm_gpu_opt_qp_admm (HETERO GPU + 10-core NEON)", OPT_HETERO_QP_F32_SIZES,
+     "32x16x32", vs_opt_prepare},
+    {"cpu.opt.nnls.f64",
+     "fastest passing of 10-core Accelerate cblas_dsyrk/dgemm + $NEWLAPACK "
+     "BPP (dpotrf_/dposv_) and Lawson-Hanson",
+     "bm_cpu_opt_nnls_f64 (Dual-SME2 + 10-core BPP)", OPT_CPU_NNLS_F64_SIZES,
+     "64x32x4", vs_opt_prepare},
+    {"gpu.opt.lbfgsb.f32",
+     "fastest passing of MPSGraph manual/autograd L-BFGS-B (L1/L0/exL1/exL0 "
+     "+ .ev) and Accelerate cblas+vForce (1T and 10-core GCD)",
+     "bm_gpu_opt_lbfgsb (fused 1-pass GPU FP32)", OPT_GPU_LBFGSB_F32_SIZES,
+     "1024x32", vs_opt_prepare},
 };
 
 #define CASE_COUNT (sizeof cases / sizeof cases[0])

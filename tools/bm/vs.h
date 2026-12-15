@@ -415,4 +415,14 @@ bm_status vs_cluster_prepare(const vs_request *request, vs_pair *pair,
 bm_status vs_geom_prepare(const vs_request *request, vs_pair *pair,
                           char *message, size_t message_size);
 
+// Whole-machine baremetal numerical optimization, Kalman filtering, and
+// quadratic programming cases (GPU and whole-machine GPU + 10-core NEON
+// batched Joseph-form Kalman filter, GPU and whole-machine batched convex
+// ADMM QP solver, 10-core Dual-SME2/NEON FP64 multi-RHS NNLS, and fused GPU
+// box-constrained L-BFGS-B logistic regression) raced head to head against
+// Apple's fastest verified Accelerate ($NEWLAPACK/cblas/vDSP/vForce) and
+// MPSGraph (L1/L0/exL1/exL0 + .ev) baselines.
+bm_status vs_opt_prepare(const vs_request *request, vs_pair *pair,
+                         char *message, size_t message_size);
+
 #endif
