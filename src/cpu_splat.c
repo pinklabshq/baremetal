@@ -537,9 +537,9 @@ static inline void project_scalar_one(const bm_splat_project_desc *desc,
     const float pz = in->means3d[3u * i + 2u];
     const float op = in->opacities[i];
 
-    const float tx = V[0] * px + V[1] * py + V[2] * pz + V[3];
-    const float ty = V[4] * px + V[5] * py + V[6] * pz + V[7];
-    const float tz = V[8] * px + V[9] * py + V[10] * pz + V[11];
+    const float tx = fmaf(V[2], pz, fmaf(V[1], py, fmaf(V[0], px, V[3])));
+    const float ty = fmaf(V[6], pz, fmaf(V[5], py, fmaf(V[4], px, V[7])));
+    const float tz = fmaf(V[10], pz, fmaf(V[9], py, fmaf(V[8], px, V[11])));
 
     if (!(tz > desc->cam.near_z) || !(op >= BM_SPLAT_ALPHA_MIN)) {
         out->mean2d[2u * i + 0u] = 0.0f;
@@ -644,8 +644,8 @@ static inline void project_scalar_one(const bm_splat_project_desc *desc,
         return;
     }
 
-    const float u = desc->cam.fx * tx * inv_z + desc->cam.cx;
-    const float v = desc->cam.fy * ty * inv_z + desc->cam.cy;
+    const float u = fmaf(desc->cam.fx * tx, inv_z, desc->cam.cx);
+    const float v = fmaf(desc->cam.fy * ty, inv_z, desc->cam.cy);
     const float mid = 0.5f * (c00 + c11);
     const float hd = 0.5f * (c00 - c11);
     const float lmax = mid + sqrtf(hd * hd + c01 * c01);
