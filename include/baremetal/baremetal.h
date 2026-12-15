@@ -45,5 +45,6 @@
 #include <baremetal/nbody.h>
 #include <baremetal/cluster.h>
 #include <baremetal/geom.h>
+#include <baremetal/opt.h>
 
 #endif
