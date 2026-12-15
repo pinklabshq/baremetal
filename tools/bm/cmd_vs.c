@@ -1246,6 +1246,43 @@ static const vs_case cases[] = {
      "bm_gpu_cluster_logreg_grad (1-pass fused GPU)",
      "65536x256 131072x256 262144x256 131072x512",
      "256x32", vs_cluster_prepare},
+    // Whole-machine baremetal 3D computational geometry, Karras LBVH
+    // construction, watertight ray-triangle tracing, exact 3D point-cloud
+    // 1-NN and ball-radius search, and rigid 3D Kabsch ICP registration raced
+    // against Metal MTLAccelerationStructure / raytracing::intersector,
+    // MPSGraph, Accelerate, and 10-core GCD LBVH.
+    {"gpu.geom.bvh_build.f32",
+     "fastest of Metal MTLAccelerationStructure (fast/def + .ev) and 10-core "
+     "GCD LBVH",
+     "bm_gpu_geom_bvh_rebuild (Karras LBVH)",
+     "65536 262144 524288 1048576", "1024", vs_geom_prepare},
+    {"gpu.geom.raycast.f32",
+     "fastest of Metal raytracing::intersector (fi/def/fast + .ev) and "
+     "10-core GCD LBVH",
+     "bm_gpu_geom_raycast (GPU Karras LBVH)",
+     "131072x262144 262144x524288 524288x1048576 262144x2097152",
+     "1024x1024", vs_geom_prepare},
+    {"geom.hetero.raycast.f32",
+     "fastest single-device baseline (Metal raytracing::intersector + .ev and "
+     "10-core GCD LBVH)",
+     "bm_gpu_geom_raycast (HETERO GPU + 10-core NEON)",
+     "262144x524288 524288x1048576 524288x2097152 1048576x2097152",
+     "1024x1024", vs_geom_prepare},
+    {"gpu.geom.point_nn.f32",
+     "fastest of 10-core GCD LBVH and MPSGraph brute-force 1-NN",
+     "bm_gpu_geom_point_nn (GPU Karras LBVH)",
+     "131072x131072 262144x262144 524288x524288 1048576x262144",
+     "1024x1024", vs_geom_prepare},
+    {"geom.hetero.radius.f32",
+     "fastest single-device baseline (10-core GCD LBVH and MPSGraph)",
+     "bm_gpu_geom_radius_count (HETERO GPU + 10-core NEON)",
+     "262144x262144 524288x524288 1048576x524288 1048576x1048576",
+     "1024x1024", vs_geom_prepare},
+    {"geom.hetero.icp.f32",
+     "fastest of 10-core GCD LBVH + Accelerate dgesvd_ ICP (10-iter)",
+     "bm_gpu_geom_icp_fit (HETERO 10-iter Kabsch)",
+     "65536x65536 131072x131072 262144x262144 524288x524288",
+     "1024x1024", vs_geom_prepare},
 };
 
 #define CASE_COUNT (sizeof cases / sizeof cases[0])

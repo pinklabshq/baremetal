@@ -407,4 +407,12 @@ bm_status vs_nbody_prepare(const vs_request *request, vs_pair *pair,
 bm_status vs_cluster_prepare(const vs_request *request, vs_pair *pair,
                              char *message, size_t message_size);
 
+// Whole-machine baremetal 3D computational geometry, Karras LBVH ray-tracing,
+// exact 3D point-cloud 1-NN and ball-radius search, and rigid 3D ICP
+// registration cases raced head to head against Apple Metal hardware
+// raytracing (MTLAccelerationStructure / raytracing::intersector), MPSGraph,
+// Accelerate, and 10-core GCD LBVH baselines.
+bm_status vs_geom_prepare(const vs_request *request, vs_pair *pair,
+                          char *message, size_t message_size);
+
 #endif
