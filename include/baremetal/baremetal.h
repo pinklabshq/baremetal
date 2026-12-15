@@ -49,5 +49,6 @@
 #include <baremetal/codec.h>
 #include <baremetal/olap.h>
 #include <baremetal/tensor.h>
+#include <baremetal/bio.h>
 
 #endif
