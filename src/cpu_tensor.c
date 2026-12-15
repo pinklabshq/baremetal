@@ -20,7 +20,7 @@
 #define TENSOR_F32_TILE 16u
 #define TENSOR_F32_MR 32u
 #define TENSOR_F32_NR 32u
-#define TENSOR_F32_KC 512u
+#define TENSOR_F32_KC 1024u
 #define TENSOR_F32_NC 512u
 
 #define TENSOR_F16_TILE 16u
@@ -73,7 +73,8 @@ static uint32_t tensor_neon_threads(uint32_t req)
     return req < pc ? req : pc;
 }
 
-// Spanning both P-clusters on Apple Silicon needs at least pcores/2 + 1 threads.
+// Use all performance cores across both P-clusters so NEON packing on one core
+// overlaps with SME2 FMOPA execution on sibling cores in the same cluster.
 static uint32_t tensor_sme_threads(uint32_t req, uint32_t tasks)
 {
     const uint32_t pc = tensor_pcores();
@@ -84,10 +85,7 @@ static uint32_t tensor_sme_threads(uint32_t req, uint32_t tasks)
     if (req > 0u) {
         t = req < pc ? req : pc;
     } else {
-        t = (pc >= 2u) ? (pc / 2u + 1u) : 1u;
-        if (t > pc) {
-            t = pc;
-        }
+        t = pc;
     }
     if (tasks > 0u && t > tasks) {
         t = tasks;
@@ -1858,150 +1856,205 @@ static void pack_b_f32(const float *b, size_t ldb, uint32_t trans_b,
     }
 }
 
-// Streaming-mode SME2 FP32 32x32 FMOPA across all column strips of one 32-row
-// packed A block. If raw_acc != 0, writes raw A*B into c_dst (accumulating if
-// k_pass > 0); otherwise applies alpha * (A*B) + beta * C directly.
+// Streaming-mode SME2 FP32 32x32 FMOPA across m_blocks contiguous 32-row packed
+// A strips and all column strips of B. Supports both packed B and zero-copy
+// direct row-major B.
 __arm_locally_streaming __arm_new("za") static void
-sme_f32_row_strips(const float *ap_base, const float *bp_base, float *c_row,
-                   size_t ldc, uint32_t rows, uint32_t nc, uint32_t kc,
-                   float alpha, float beta, int raw_acc, int k_pass)
+sme_f32_row_strips(const float *ap_base, const float *bp_base,
+                   size_t b_row_str, size_t b_strip_str, float *c_base,
+                   size_t ldc, uint32_t m_total, uint32_t m_blocks, uint32_t nc,
+                   uint32_t kc, float alpha, float beta, int raw_acc,
+                   int k_pass)
 {
     const svbool_t all = svptrue_b32();
     const uint32_t TILE = TENSOR_F32_TILE;
     const uint32_t MR = TENSOR_F32_MR;
     const uint32_t NR = TENSOR_F32_NR;
     const uint32_t n_strips = (nc + NR - 1u) / NR;
+    const int allow_fast_store = (raw_acc || (alpha == 1.0f && beta == 0.0f));
 
-    uint32_t s = 0u;
+    uint32_t mb = 0u;
     do {
-        const uint32_t c0 = s * NR;
-        const uint32_t cols = (c0 + NR <= nc) ? NR : (nc - c0);
-        const svbool_t p_lo = svwhilelt_b32_u32(0u, cols);
-        const svbool_t p_hi =
-            (cols > TILE) ? svwhilelt_b32_u32(TILE, cols) : svpfalse_b();
-        float *cd = c_row + c0;
+        const uint32_t r0 = mb * MR;
+        const uint32_t rows = (r0 + MR <= m_total) ? MR : (m_total - r0);
+        const float *ap_blk = ap_base + (size_t)mb * kc * MR;
+        float *c_row = c_base + (size_t)r0 * ldc;
+        const int fast_store = (rows == MR && allow_fast_store);
 
-        if (raw_acc && k_pass > 0) {
-            for (uint32_t r = 0u; r < rows && r < TILE; r++) {
-                svld1_hor_za32(0, r, p_lo, cd + (size_t)r * ldc);
-                if (cols > TILE) {
-                    svld1_hor_za32(1, r, p_hi, cd + (size_t)r * ldc + TILE);
-                }
-            }
-            for (uint32_t r = TILE; r < rows; r++) {
-                svld1_hor_za32(2, r - TILE, p_lo, cd + (size_t)r * ldc);
-                if (cols > TILE) {
-                    svld1_hor_za32(3, r - TILE, p_hi,
-                                   cd + (size_t)r * ldc + TILE);
-                }
-            }
-        } else {
-            svzero_za();
-        }
+        uint32_t s = 0u;
+        do {
+            const uint32_t c0 = s * NR;
+            const uint32_t cols = (c0 + NR <= nc) ? NR : (nc - c0);
+            const svbool_t p_lo = svwhilelt_b32_u32(0u, cols);
+            const svbool_t p_hi =
+                (cols > TILE) ? svwhilelt_b32_u32(TILE, cols) : svpfalse_b();
+            float *cd = c_row + c0;
 
-        const float *ap = ap_base;
-        const float *bp = bp_base + (size_t)s * kc * NR;
-        uint32_t q = 0u;
-        for (; q + 4u <= kc; q += 4u) {
-            for (uint32_t u = 0u; u < 4u; u++) {
-                svfloat32_t a0 = svld1_f32(all, ap + u * MR);
-                svfloat32_t a1 = svld1_f32(all, ap + u * MR + TILE);
-                svfloat32_t b0 = svld1_f32(all, bp + u * NR);
-                svfloat32_t b1 = svld1_f32(all, bp + u * NR + TILE);
-                svmopa_za32_f32_m(0, all, all, a0, b0);
-                svmopa_za32_f32_m(1, all, all, a0, b1);
-                svmopa_za32_f32_m(2, all, all, a1, b0);
-                svmopa_za32_f32_m(3, all, all, a1, b1);
+            if (raw_acc && k_pass > 0) {
+                if (rows == MR && cols == NR) {
+                    for (uint32_t r = 0u; r < TILE; r++) {
+                        svld1_hor_za32(0, r, all, cd + (size_t)r * ldc);
+                        svld1_hor_za32(1, r, all, cd + (size_t)r * ldc + TILE);
+                        svld1_hor_za32(2, r, all,
+                                       cd + (size_t)(r + TILE) * ldc);
+                        svld1_hor_za32(3, r, all,
+                                       cd + (size_t)(r + TILE) * ldc + TILE);
+                    }
+                } else {
+                    for (uint32_t r = 0u; r < rows && r < TILE; r++) {
+                        svld1_hor_za32(0, r, p_lo, cd + (size_t)r * ldc);
+                        if (cols > TILE) {
+                            svld1_hor_za32(1, r, p_hi,
+                                           cd + (size_t)r * ldc + TILE);
+                        }
+                    }
+                    for (uint32_t r = TILE; r < rows; r++) {
+                        svld1_hor_za32(2, r - TILE, p_lo, cd + (size_t)r * ldc);
+                        if (cols > TILE) {
+                            svld1_hor_za32(3, r - TILE, p_hi,
+                                           cd + (size_t)r * ldc + TILE);
+                        }
+                    }
+                }
+            } else {
+                svzero_za();
             }
-            ap += 4u * MR;
-            bp += 4u * NR;
-        }
-        for (; q < kc; q++) {
-            svfloat32_t a0 = svld1_f32(all, ap);
-            svfloat32_t a1 = svld1_f32(all, ap + TILE);
-            svfloat32_t b0 = svld1_f32(all, bp);
-            svfloat32_t b1 = svld1_f32(all, bp + TILE);
-            svmopa_za32_f32_m(0, all, all, a0, b0);
-            svmopa_za32_f32_m(1, all, all, a0, b1);
-            svmopa_za32_f32_m(2, all, all, a1, b0);
-            svmopa_za32_f32_m(3, all, all, a1, b1);
-            ap += MR;
-            bp += NR;
-        }
 
-        if (raw_acc || (alpha == 1.0f && beta == 0.0f)) {
-            for (uint32_t r = 0u; r < rows && r < TILE; r++) {
-                svst1_hor_za32(0, r, p_lo, cd + (size_t)r * ldc);
-                if (cols > TILE) {
-                    svst1_hor_za32(1, r, p_hi, cd + (size_t)r * ldc + TILE);
+            const float *ap = ap_blk;
+            const float *bp = bp_base + (size_t)s * b_strip_str;
+            uint32_t q = 0u;
+            if (cols == NR) {
+                for (; q + 4u <= kc; q += 4u) {
+                    for (uint32_t u = 0u; u < 4u; u++) {
+                        svfloat32_t a0 = svld1_f32(all, ap + u * MR);
+                        svfloat32_t a1 = svld1_f32(all, ap + u * MR + TILE);
+                        svfloat32_t b0 =
+                            svld1_f32(all, bp + (size_t)u * b_row_str);
+                        svfloat32_t b1 =
+                            svld1_f32(all, bp + (size_t)u * b_row_str + TILE);
+                        svmopa_za32_f32_m(0, all, all, a0, b0);
+                        svmopa_za32_f32_m(1, all, all, a0, b1);
+                        svmopa_za32_f32_m(2, all, all, a1, b0);
+                        svmopa_za32_f32_m(3, all, all, a1, b1);
+                    }
+                    ap += 4u * MR;
+                    bp += 4u * b_row_str;
+                }
+                for (; q < kc; q++) {
+                    svfloat32_t a0 = svld1_f32(all, ap);
+                    svfloat32_t a1 = svld1_f32(all, ap + TILE);
+                    svfloat32_t b0 = svld1_f32(all, bp);
+                    svfloat32_t b1 = svld1_f32(all, bp + TILE);
+                    svmopa_za32_f32_m(0, all, all, a0, b0);
+                    svmopa_za32_f32_m(1, all, all, a0, b1);
+                    svmopa_za32_f32_m(2, all, all, a1, b0);
+                    svmopa_za32_f32_m(3, all, all, a1, b1);
+                    ap += MR;
+                    bp += b_row_str;
+                }
+            } else {
+                for (; q < kc; q++) {
+                    svfloat32_t a0 = svld1_f32(all, ap);
+                    svfloat32_t a1 = svld1_f32(all, ap + TILE);
+                    svfloat32_t b0 = svld1_f32(p_lo, bp);
+                    svfloat32_t b1 = svld1_f32(p_hi, bp + TILE);
+                    svmopa_za32_f32_m(0, all, p_lo, a0, b0);
+                    svmopa_za32_f32_m(1, all, p_hi, a0, b1);
+                    svmopa_za32_f32_m(2, all, p_lo, a1, b0);
+                    svmopa_za32_f32_m(3, all, p_hi, a1, b1);
+                    ap += MR;
+                    bp += b_row_str;
                 }
             }
-            for (uint32_t r = TILE; r < rows; r++) {
-                svst1_hor_za32(2, r - TILE, p_lo, cd + (size_t)r * ldc);
-                if (cols > TILE) {
-                    svst1_hor_za32(3, r - TILE, p_hi,
-                                   cd + (size_t)r * ldc + TILE);
+
+            if (fast_store && cols == NR) {
+                for (uint32_t r = 0u; r < TILE; r++) {
+                    svst1_hor_za32(0, r, all, cd + (size_t)r * ldc);
+                    svst1_hor_za32(1, r, all, cd + (size_t)r * ldc + TILE);
+                    svst1_hor_za32(2, r, all, cd + (size_t)(r + TILE) * ldc);
+                    svst1_hor_za32(3, r, all,
+                                   cd + (size_t)(r + TILE) * ldc + TILE);
                 }
-            }
-        } else if (beta == 0.0f) {
-            const svfloat32_t va = svdup_n_f32(alpha);
-            for (uint32_t r = 0u; r < rows && r < TILE; r++) {
-                svfloat32_t v0 = svread_hor_za32_f32_m(svundef_f32(), p_lo, 0, r);
-                svst1_f32(p_lo, cd + (size_t)r * ldc, svmul_f32_x(p_lo, v0, va));
-                if (cols > TILE) {
-                    svfloat32_t v1 =
-                        svread_hor_za32_f32_m(svundef_f32(), p_hi, 1, r);
-                    svst1_f32(p_hi, cd + (size_t)r * ldc + TILE,
-                              svmul_f32_x(p_hi, v1, va));
+            } else if (raw_acc || (alpha == 1.0f && beta == 0.0f)) {
+                for (uint32_t r = 0u; r < rows && r < TILE; r++) {
+                    svst1_hor_za32(0, r, p_lo, cd + (size_t)r * ldc);
+                    if (cols > TILE) {
+                        svst1_hor_za32(1, r, p_hi, cd + (size_t)r * ldc + TILE);
+                    }
                 }
-            }
-            for (uint32_t r = TILE; r < rows; r++) {
-                svfloat32_t v0 =
-                    svread_hor_za32_f32_m(svundef_f32(), p_lo, 2, r - TILE);
-                svst1_f32(p_lo, cd + (size_t)r * ldc, svmul_f32_x(p_lo, v0, va));
-                if (cols > TILE) {
-                    svfloat32_t v1 = svread_hor_za32_f32_m(svundef_f32(), p_hi,
-                                                           3, r - TILE);
-                    svst1_f32(p_hi, cd + (size_t)r * ldc + TILE,
-                              svmul_f32_x(p_hi, v1, va));
+                for (uint32_t r = TILE; r < rows; r++) {
+                    svst1_hor_za32(2, r - TILE, p_lo, cd + (size_t)r * ldc);
+                    if (cols > TILE) {
+                        svst1_hor_za32(3, r - TILE, p_hi,
+                                       cd + (size_t)r * ldc + TILE);
+                    }
                 }
-            }
-        } else {
-            const svfloat32_t va = svdup_n_f32(alpha);
-            const svfloat32_t vb = svdup_n_f32(beta);
-            for (uint32_t r = 0u; r < rows && r < TILE; r++) {
-                float *cr = cd + (size_t)r * ldc;
-                svfloat32_t v0 = svread_hor_za32_f32_m(svundef_f32(), p_lo, 0, r);
-                svfloat32_t o0 = svld1_f32(p_lo, cr);
-                svst1_f32(p_lo, cr,
-                          svmla_f32_x(p_lo, svmul_f32_x(p_lo, o0, vb), v0, va));
-                if (cols > TILE) {
-                    svfloat32_t v1 =
-                        svread_hor_za32_f32_m(svundef_f32(), p_hi, 1, r);
-                    svfloat32_t o1 = svld1_f32(p_hi, cr + TILE);
+            } else if (beta == 0.0f) {
+                const svfloat32_t va = svdup_n_f32(alpha);
+                for (uint32_t r = 0u; r < rows && r < TILE; r++) {
+                    svfloat32_t v0 =
+                        svread_hor_za32_f32_m(svundef_f32(), p_lo, 0, r);
+                    svst1_f32(p_lo, cd + (size_t)r * ldc,
+                              svmul_f32_x(p_lo, v0, va));
+                    if (cols > TILE) {
+                        svfloat32_t v1 =
+                            svread_hor_za32_f32_m(svundef_f32(), p_hi, 1, r);
+                        svst1_f32(p_hi, cd + (size_t)r * ldc + TILE,
+                                  svmul_f32_x(p_hi, v1, va));
+                    }
+                }
+                for (uint32_t r = TILE; r < rows; r++) {
+                    svfloat32_t v0 = svread_hor_za32_f32_m(svundef_f32(), p_lo,
+                                                           2, r - TILE);
+                    svst1_f32(p_lo, cd + (size_t)r * ldc,
+                              svmul_f32_x(p_lo, v0, va));
+                    if (cols > TILE) {
+                        svfloat32_t v1 = svread_hor_za32_f32_m(
+                            svundef_f32(), p_hi, 3, r - TILE);
+                        svst1_f32(p_hi, cd + (size_t)r * ldc + TILE,
+                                  svmul_f32_x(p_hi, v1, va));
+                    }
+                }
+            } else {
+                const svfloat32_t va = svdup_n_f32(alpha);
+                const svfloat32_t vb = svdup_n_f32(beta);
+                for (uint32_t r = 0u; r < rows && r < TILE; r++) {
+                    float *cr = cd + (size_t)r * ldc;
+                    svfloat32_t v0 =
+                        svread_hor_za32_f32_m(svundef_f32(), p_lo, 0, r);
+                    svfloat32_t o0 = svld1_f32(p_lo, cr);
                     svst1_f32(
-                        p_hi, cr + TILE,
-                        svmla_f32_x(p_hi, svmul_f32_x(p_hi, o1, vb), v1, va));
+                        p_lo, cr,
+                        svmla_f32_x(p_lo, svmul_f32_x(p_lo, o0, vb), v0, va));
+                    if (cols > TILE) {
+                        svfloat32_t v1 =
+                            svread_hor_za32_f32_m(svundef_f32(), p_hi, 1, r);
+                        svfloat32_t o1 = svld1_f32(p_hi, cr + TILE);
+                        svst1_f32(p_hi, cr + TILE,
+                                  svmla_f32_x(p_hi, svmul_f32_x(p_hi, o1, vb),
+                                              v1, va));
+                    }
                 }
-            }
-            for (uint32_t r = TILE; r < rows; r++) {
-                float *cr = cd + (size_t)r * ldc;
-                svfloat32_t v0 =
-                    svread_hor_za32_f32_m(svundef_f32(), p_lo, 2, r - TILE);
-                svfloat32_t o0 = svld1_f32(p_lo, cr);
-                svst1_f32(p_lo, cr,
-                          svmla_f32_x(p_lo, svmul_f32_x(p_lo, o0, vb), v0, va));
-                if (cols > TILE) {
-                    svfloat32_t v1 = svread_hor_za32_f32_m(svundef_f32(), p_hi,
-                                                           3, r - TILE);
-                    svfloat32_t o1 = svld1_f32(p_hi, cr + TILE);
+                for (uint32_t r = TILE; r < rows; r++) {
+                    float *cr = cd + (size_t)r * ldc;
+                    svfloat32_t v0 = svread_hor_za32_f32_m(svundef_f32(), p_lo,
+                                                           2, r - TILE);
+                    svfloat32_t o0 = svld1_f32(p_lo, cr);
                     svst1_f32(
-                        p_hi, cr + TILE,
-                        svmla_f32_x(p_hi, svmul_f32_x(p_hi, o1, vb), v1, va));
+                        p_lo, cr,
+                        svmla_f32_x(p_lo, svmul_f32_x(p_lo, o0, vb), v0, va));
+                    if (cols > TILE) {
+                        svfloat32_t v1 = svread_hor_za32_f32_m(
+                            svundef_f32(), p_hi, 3, r - TILE);
+                        svfloat32_t o1 = svld1_f32(p_hi, cr + TILE);
+                        svst1_f32(p_hi, cr + TILE,
+                                  svmla_f32_x(p_hi, svmul_f32_x(p_hi, o1, vb),
+                                              v1, va));
+                    }
                 }
             }
-        }
-    } while (++s < n_strips);
+        } while (++s < n_strips);
+    } while (++mb < m_blocks);
 }
 
 // Normal-mode NEON packing for FP16 A -> k-paired [k_pairs, 2*32].
@@ -2255,6 +2308,37 @@ static void pack_a_f64(const double *a, size_t lda, uint32_t trans_a,
         return;
     }
     uint32_t q = 0u;
+    for (; q + 8u <= kc; q += 8u) {
+        double *dst = out + (size_t)q * MR;
+        uint32_t r = 0u;
+        for (; r + 2u <= rows; r += 2u) {
+            const double *s0 = a + (size_t)(m0 + r) * lda + (k0 + q);
+            const double *s1 = a + (size_t)(m0 + r + 1u) * lda + (k0 + q);
+            float64x2_t a0 = vld1q_f64(s0 + 0u), b0 = vld1q_f64(s1 + 0u);
+            float64x2_t a1 = vld1q_f64(s0 + 2u), b1 = vld1q_f64(s1 + 2u);
+            float64x2_t a2 = vld1q_f64(s0 + 4u), b2 = vld1q_f64(s1 + 4u);
+            float64x2_t a3 = vld1q_f64(s0 + 6u), b3 = vld1q_f64(s1 + 6u);
+            vst1q_f64(dst + 0u * MR + r, vtrn1q_f64(a0, b0));
+            vst1q_f64(dst + 1u * MR + r, vtrn2q_f64(a0, b0));
+            vst1q_f64(dst + 2u * MR + r, vtrn1q_f64(a1, b1));
+            vst1q_f64(dst + 3u * MR + r, vtrn2q_f64(a1, b1));
+            vst1q_f64(dst + 4u * MR + r, vtrn1q_f64(a2, b2));
+            vst1q_f64(dst + 5u * MR + r, vtrn2q_f64(a2, b2));
+            vst1q_f64(dst + 6u * MR + r, vtrn1q_f64(a3, b3));
+            vst1q_f64(dst + 7u * MR + r, vtrn2q_f64(a3, b3));
+        }
+        for (; r < rows; r++) {
+            const double *sr = a + (size_t)(m0 + r) * lda + (k0 + q);
+            for (uint32_t u = 0u; u < 8u; u++) {
+                dst[u * MR + r] = sr[u];
+            }
+        }
+        for (; r < MR; r++) {
+            for (uint32_t u = 0u; u < 8u; u++) {
+                dst[u * MR + r] = 0.0;
+            }
+        }
+    }
     for (; q + 2u <= kc; q += 2u) {
         double *dst = out + (size_t)q * MR;
         uint32_t r = 0u;
@@ -2357,108 +2441,169 @@ static void pack_b_f64(const double *b, size_t ldb, uint32_t trans_b,
 }
 
 // Streaming-mode SME2 FP64 8-tile 2x4 (MR=16, NR=32) FMOPA.D microkernel across
-// all column strips of one 16-row packed A block (99% hardware ceiling).
+// m_blocks contiguous 16-row packed A blocks and all column strips of B.
 __arm_locally_streaming __arm_new("za") static void
-sme_f64_row_strips(const double *ap_base, const double *bp_base, double *c_row,
-                   size_t ldc, uint32_t rows, uint32_t nc, uint32_t kc,
-                   double alpha, double beta, int raw_acc, int k_pass)
+sme_f64_row_strips(const double *ap_base, const double *bp_base,
+                   size_t b_row_str, size_t b_strip_str, double *c_base,
+                   size_t ldc, uint32_t m_total, uint32_t m_blocks, uint32_t nc,
+                   uint32_t kc, double alpha, double beta, int raw_acc,
+                   int k_pass)
 {
     const svbool_t all = svptrue_b64();
     const uint32_t TILE = TENSOR_F64_TILE;
     const uint32_t MR = TENSOR_F64_MR;
     const uint32_t NR = TENSOR_F64_NR;
     const uint32_t n_strips = (nc + NR - 1u) / NR;
+    const int allow_fast_store = (raw_acc || (alpha == 1.0 && beta == 0.0));
 
-    uint32_t s = 0u;
+    uint32_t mb = 0u;
     do {
-        const uint32_t c0 = s * NR;
-        const uint32_t cols = (c0 + NR <= nc) ? NR : (nc - c0);
-        const svbool_t p0 = svwhilelt_b64_u32(0u, cols);
-        const svbool_t p1 =
-            (cols > 1u * TILE) ? svwhilelt_b64_u32(1u * TILE, cols)
-                               : svpfalse_b();
-        const svbool_t p2 =
-            (cols > 2u * TILE) ? svwhilelt_b64_u32(2u * TILE, cols)
-                               : svpfalse_b();
-        const svbool_t p3 =
-            (cols > 3u * TILE) ? svwhilelt_b64_u32(3u * TILE, cols)
-                               : svpfalse_b();
-        double *cd = c_row + c0;
+        const uint32_t r0 = mb * MR;
+        const uint32_t rows = (r0 + MR <= m_total) ? MR : (m_total - r0);
+        const double *ap_blk = ap_base + (size_t)mb * kc * MR;
+        double *c_row = c_base + (size_t)r0 * ldc;
+        const int fast_store = (rows == MR && allow_fast_store);
 
-        if (raw_acc && k_pass > 0) {
-            for (uint32_t r = 0u; r < rows && r < TILE; r++) {
-                double *cr = cd + (size_t)r * ldc;
-                svld1_hor_za64(0, r, p0, cr);
-                if (cols > TILE) {
-                    svld1_hor_za64(1, r, p1, cr + TILE);
+        uint32_t s = 0u;
+        do {
+            const uint32_t c0 = s * NR;
+            const uint32_t cols = (c0 + NR <= nc) ? NR : (nc - c0);
+            const svbool_t p0 = svwhilelt_b64_u32(0u, cols);
+            const svbool_t p1 =
+                (cols > 1u * TILE) ? svwhilelt_b64_u32(1u * TILE, cols)
+                                   : svpfalse_b();
+            const svbool_t p2 =
+                (cols > 2u * TILE) ? svwhilelt_b64_u32(2u * TILE, cols)
+                                   : svpfalse_b();
+            const svbool_t p3 =
+                (cols > 3u * TILE) ? svwhilelt_b64_u32(3u * TILE, cols)
+                                   : svpfalse_b();
+            double *cd = c_row + c0;
+
+            if (raw_acc && k_pass > 0) {
+                if (rows == MR && cols == NR) {
+                    for (uint32_t r = 0u; r < TILE; r++) {
+                        double *cr0 = cd + (size_t)r * ldc;
+                        double *cr1 = cd + (size_t)(r + TILE) * ldc;
+                        svld1_hor_za64(0, r, all, cr0);
+                        svld1_hor_za64(1, r, all, cr0 + TILE);
+                        svld1_hor_za64(2, r, all, cr0 + 2u * TILE);
+                        svld1_hor_za64(3, r, all, cr0 + 3u * TILE);
+                        svld1_hor_za64(4, r, all, cr1);
+                        svld1_hor_za64(5, r, all, cr1 + TILE);
+                        svld1_hor_za64(6, r, all, cr1 + 2u * TILE);
+                        svld1_hor_za64(7, r, all, cr1 + 3u * TILE);
+                    }
+                } else {
+                    for (uint32_t r = 0u; r < rows && r < TILE; r++) {
+                        double *cr = cd + (size_t)r * ldc;
+                        svld1_hor_za64(0, r, p0, cr);
+                        if (cols > TILE) {
+                            svld1_hor_za64(1, r, p1, cr + TILE);
+                        }
+                        if (cols > 2u * TILE) {
+                            svld1_hor_za64(2, r, p2, cr + 2u * TILE);
+                        }
+                        if (cols > 3u * TILE) {
+                            svld1_hor_za64(3, r, p3, cr + 3u * TILE);
+                        }
+                    }
+                    for (uint32_t r = TILE; r < rows; r++) {
+                        double *cr = cd + (size_t)r * ldc;
+                        svld1_hor_za64(4, r - TILE, p0, cr);
+                        if (cols > TILE) {
+                            svld1_hor_za64(5, r - TILE, p1, cr + TILE);
+                        }
+                        if (cols > 2u * TILE) {
+                            svld1_hor_za64(6, r - TILE, p2, cr + 2u * TILE);
+                        }
+                        if (cols > 3u * TILE) {
+                            svld1_hor_za64(7, r - TILE, p3, cr + 3u * TILE);
+                        }
+                    }
                 }
-                if (cols > 2u * TILE) {
-                    svld1_hor_za64(2, r, p2, cr + 2u * TILE);
+            } else {
+                svzero_za();
+            }
+
+            const double *ap = ap_blk;
+            const double *bp = bp_base + (size_t)s * b_strip_str;
+            uint32_t q = 0u;
+            if (cols == NR) {
+                for (; q + 4u <= kc; q += 4u) {
+                    for (uint32_t u = 0u; u < 4u; u++) {
+                        svfloat64_t a0 = svld1_f64(all, ap + u * MR);
+                        svfloat64_t a1 = svld1_f64(all, ap + u * MR + TILE);
+                        const double *bpu = bp + (size_t)u * b_row_str;
+                        svfloat64_t b0 = svld1_f64(all, bpu);
+                        svfloat64_t b1 = svld1_f64(all, bpu + TILE);
+                        svfloat64_t b2 = svld1_f64(all, bpu + 2u * TILE);
+                        svfloat64_t b3 = svld1_f64(all, bpu + 3u * TILE);
+                        svmopa_za64_f64_m(0, all, all, a0, b0);
+                        svmopa_za64_f64_m(1, all, all, a0, b1);
+                        svmopa_za64_f64_m(2, all, all, a0, b2);
+                        svmopa_za64_f64_m(3, all, all, a0, b3);
+                        svmopa_za64_f64_m(4, all, all, a1, b0);
+                        svmopa_za64_f64_m(5, all, all, a1, b1);
+                        svmopa_za64_f64_m(6, all, all, a1, b2);
+                        svmopa_za64_f64_m(7, all, all, a1, b3);
+                    }
+                    ap += 4u * MR;
+                    bp += 4u * b_row_str;
                 }
-                if (cols > 3u * TILE) {
-                    svld1_hor_za64(3, r, p3, cr + 3u * TILE);
+                for (; q < kc; q++) {
+                    svfloat64_t a0 = svld1_f64(all, ap);
+                    svfloat64_t a1 = svld1_f64(all, ap + TILE);
+                    svfloat64_t b0 = svld1_f64(all, bp);
+                    svfloat64_t b1 = svld1_f64(all, bp + TILE);
+                    svfloat64_t b2 = svld1_f64(all, bp + 2u * TILE);
+                    svfloat64_t b3 = svld1_f64(all, bp + 3u * TILE);
+                    svmopa_za64_f64_m(0, all, all, a0, b0);
+                    svmopa_za64_f64_m(1, all, all, a0, b1);
+                    svmopa_za64_f64_m(2, all, all, a0, b2);
+                    svmopa_za64_f64_m(3, all, all, a0, b3);
+                    svmopa_za64_f64_m(4, all, all, a1, b0);
+                    svmopa_za64_f64_m(5, all, all, a1, b1);
+                    svmopa_za64_f64_m(6, all, all, a1, b2);
+                    svmopa_za64_f64_m(7, all, all, a1, b3);
+                    ap += MR;
+                    bp += b_row_str;
+                }
+            } else {
+                for (; q < kc; q++) {
+                    svfloat64_t a0 = svld1_f64(all, ap);
+                    svfloat64_t a1 = svld1_f64(all, ap + TILE);
+                    svfloat64_t b0 = svld1_f64(p0, bp);
+                    svfloat64_t b1 = svld1_f64(p1, bp + TILE);
+                    svfloat64_t b2 = svld1_f64(p2, bp + 2u * TILE);
+                    svfloat64_t b3 = svld1_f64(p3, bp + 3u * TILE);
+                    svmopa_za64_f64_m(0, all, p0, a0, b0);
+                    svmopa_za64_f64_m(1, all, p1, a0, b1);
+                    svmopa_za64_f64_m(2, all, p2, a0, b2);
+                    svmopa_za64_f64_m(3, all, p3, a0, b3);
+                    svmopa_za64_f64_m(4, all, p0, a1, b0);
+                    svmopa_za64_f64_m(5, all, p1, a1, b1);
+                    svmopa_za64_f64_m(6, all, p2, a1, b2);
+                    svmopa_za64_f64_m(7, all, p3, a1, b3);
+                    ap += MR;
+                    bp += b_row_str;
                 }
             }
-            for (uint32_t r = TILE; r < rows; r++) {
-                double *cr = cd + (size_t)r * ldc;
-                svld1_hor_za64(4, r - TILE, p0, cr);
-                if (cols > TILE) {
-                    svld1_hor_za64(5, r - TILE, p1, cr + TILE);
-                }
-                if (cols > 2u * TILE) {
-                    svld1_hor_za64(6, r - TILE, p2, cr + 2u * TILE);
-                }
-                if (cols > 3u * TILE) {
-                    svld1_hor_za64(7, r - TILE, p3, cr + 3u * TILE);
-                }
-            }
-        } else {
-            svzero_za();
-        }
 
-        const double *ap = ap_base;
-        const double *bp = bp_base + (size_t)s * kc * NR;
-        uint32_t q = 0u;
-        for (; q + 4u <= kc; q += 4u) {
-            for (uint32_t u = 0u; u < 4u; u++) {
-                svfloat64_t a0 = svld1_f64(all, ap + u * MR);
-                svfloat64_t a1 = svld1_f64(all, ap + u * MR + TILE);
-                svfloat64_t b0 = svld1_f64(all, bp + u * NR);
-                svfloat64_t b1 = svld1_f64(all, bp + u * NR + TILE);
-                svfloat64_t b2 = svld1_f64(all, bp + u * NR + 2u * TILE);
-                svfloat64_t b3 = svld1_f64(all, bp + u * NR + 3u * TILE);
-                svmopa_za64_f64_m(0, all, all, a0, b0);
-                svmopa_za64_f64_m(1, all, all, a0, b1);
-                svmopa_za64_f64_m(2, all, all, a0, b2);
-                svmopa_za64_f64_m(3, all, all, a0, b3);
-                svmopa_za64_f64_m(4, all, all, a1, b0);
-                svmopa_za64_f64_m(5, all, all, a1, b1);
-                svmopa_za64_f64_m(6, all, all, a1, b2);
-                svmopa_za64_f64_m(7, all, all, a1, b3);
-            }
-            ap += 4u * MR;
-            bp += 4u * NR;
-        }
-        for (; q < kc; q++) {
-            svfloat64_t a0 = svld1_f64(all, ap);
-            svfloat64_t a1 = svld1_f64(all, ap + TILE);
-            svfloat64_t b0 = svld1_f64(all, bp);
-            svfloat64_t b1 = svld1_f64(all, bp + TILE);
-            svfloat64_t b2 = svld1_f64(all, bp + 2u * TILE);
-            svfloat64_t b3 = svld1_f64(all, bp + 3u * TILE);
-            svmopa_za64_f64_m(0, all, all, a0, b0);
-            svmopa_za64_f64_m(1, all, all, a0, b1);
-            svmopa_za64_f64_m(2, all, all, a0, b2);
-            svmopa_za64_f64_m(3, all, all, a0, b3);
-            svmopa_za64_f64_m(4, all, all, a1, b0);
-            svmopa_za64_f64_m(5, all, all, a1, b1);
-            svmopa_za64_f64_m(6, all, all, a1, b2);
-            svmopa_za64_f64_m(7, all, all, a1, b3);
-            ap += MR;
-            bp += NR;
-        }
-
-        if (raw_acc || (alpha == 1.0 && beta == 0.0)) {
+            if (fast_store && cols == NR) {
+                for (uint32_t r = 0u; r < TILE; r++) {
+                    double *cr0 = cd + (size_t)r * ldc;
+                    double *cr1 = cd + (size_t)(r + TILE) * ldc;
+                    svst1_hor_za64(0, r, all, cr0);
+                    svst1_hor_za64(1, r, all, cr0 + TILE);
+                    svst1_hor_za64(2, r, all, cr0 + 2u * TILE);
+                    svst1_hor_za64(3, r, all, cr0 + 3u * TILE);
+                    svst1_hor_za64(4, r, all, cr1);
+                    svst1_hor_za64(5, r, all, cr1 + TILE);
+                    svst1_hor_za64(6, r, all, cr1 + 2u * TILE);
+                    svst1_hor_za64(7, r, all, cr1 + 3u * TILE);
+                }
+            } else if (raw_acc || (alpha == 1.0 && beta == 0.0)) {
             for (uint32_t r = 0u; r < rows && r < TILE; r++) {
                 double *cr = cd + (size_t)r * ldc;
                 svst1_hor_za64(0, r, p0, cr);
@@ -2623,9 +2768,10 @@ sme_f64_row_strips(const double *ap_base, const double *bp_base, double *c_row,
                             svmul_f64_x(p3, svld1_f64(p3, cr + 3u * TILE), vb),
                             v3, va));
                 }
+                }
             }
-        }
-    } while (++s < n_strips);
+        } while (++s < n_strips);
+    } while (++mb < m_blocks);
 }
 
 // ---------------------------------------------------------------------------
@@ -2658,23 +2804,47 @@ static void gemm_one_f32_sme(uint32_t m_start, uint32_t m_end, uint32_t n,
                              uint32_t k, uint32_t ta, uint32_t tb,
                              const float *a, size_t lda, const float *b,
                              size_t ldb, float *c, size_t ldc, float alpha,
-                             float beta, float *a_buf, float *b_buf,
-                             float *acc_buf)
+                             float beta, float *a_buf, uint32_t a_blks,
+                             float *b_buf, float *acc_buf)
 {
     const uint32_t MR = TENSOR_F32_MR;
+    const uint32_t NR = TENSOR_F32_NR;
     const uint32_t KC = TENSOR_F32_KC;
     const uint32_t NC = TENSOR_F32_NC;
     const int multi_k = (k > KC);
+    const int direct_b =
+        (tb == 0u && (ldb < 512u || (m_end - m_start) <= 128u));
+    const uint32_t m_step = (a_blks > 0u ? a_blks : 1u) * MR;
 
     if (!multi_k) {
         for (uint32_t n0 = 0u; n0 < n; n0 += NC) {
             const uint32_t nc = (n0 + NC <= n) ? NC : (n - n0);
-            pack_b_f32(b, ldb, tb, 0u, k, n0, nc, b_buf);
-            for (uint32_t m0 = m_start; m0 < m_end; m0 += MR) {
-                const uint32_t rows = (m0 + MR <= m_end) ? MR : (m_end - m0);
-                pack_a_f32(a, lda, ta, m0, rows, 0u, k, a_buf);
-                sme_f32_row_strips(a_buf, b_buf, c + (size_t)m0 * ldc + n0, ldc,
-                                   rows, nc, k, alpha, beta, 0, 0);
+            const float *bp_use;
+            size_t b_rstr, b_sstr;
+            if (direct_b) {
+                bp_use = b + n0;
+                b_rstr = ldb;
+                b_sstr = NR;
+            } else {
+                pack_b_f32(b, ldb, tb, 0u, k, n0, nc, b_buf);
+                bp_use = b_buf;
+                b_rstr = NR;
+                b_sstr = (size_t)k * NR;
+            }
+            for (uint32_t m0 = m_start; m0 < m_end; m0 += m_step) {
+                const uint32_t m_chunk =
+                    (m0 + m_step <= m_end) ? m_step : (m_end - m0);
+                const uint32_t nblks = (m_chunk + MR - 1u) / MR;
+                for (uint32_t mb = 0u; mb < nblks; mb++) {
+                    const uint32_t mr0 = m0 + mb * MR;
+                    const uint32_t rows =
+                        (mr0 + MR <= m_end) ? MR : (m_end - mr0);
+                    pack_a_f32(a, lda, ta, mr0, rows, 0u, k,
+                               a_buf + (size_t)mb * k * MR);
+                }
+                sme_f32_row_strips(a_buf, bp_use, b_rstr, b_sstr,
+                                   c + (size_t)m0 * ldc + n0, ldc, m_chunk,
+                                   nblks, nc, k, alpha, beta, 0, 0);
             }
         }
         return;
@@ -2690,13 +2860,32 @@ static void gemm_one_f32_sme(uint32_t m_start, uint32_t m_end, uint32_t n,
             const int kp = k0 > 0u ? 1 : 0;
             for (uint32_t n0 = 0u; n0 < n; n0 += NC) {
                 const uint32_t nc = (n0 + NC <= n) ? NC : (n - n0);
-                pack_b_f32(b, ldb, tb, k0, kc, n0, nc, b_buf);
-                for (uint32_t m0 = m_start; m0 < m_end; m0 += MR) {
-                    const uint32_t rows =
-                        (m0 + MR <= m_end) ? MR : (m_end - m0);
-                    pack_a_f32(a, lda, ta, m0, rows, k0, kc, a_buf);
-                    sme_f32_row_strips(a_buf, b_buf, c + (size_t)m0 * ldc + n0,
-                                       ldc, rows, nc, kc, 1.0f, 0.0f, 1, kp);
+                const float *bp_use;
+                size_t b_rstr, b_sstr;
+                if (direct_b) {
+                    bp_use = b + (size_t)k0 * ldb + n0;
+                    b_rstr = ldb;
+                    b_sstr = NR;
+                } else {
+                    pack_b_f32(b, ldb, tb, k0, kc, n0, nc, b_buf);
+                    bp_use = b_buf;
+                    b_rstr = NR;
+                    b_sstr = (size_t)kc * NR;
+                }
+                for (uint32_t m0 = m_start; m0 < m_end; m0 += m_step) {
+                    const uint32_t m_chunk =
+                        (m0 + m_step <= m_end) ? m_step : (m_end - m0);
+                    const uint32_t nblks = (m_chunk + MR - 1u) / MR;
+                    for (uint32_t mb = 0u; mb < nblks; mb++) {
+                        const uint32_t mr0 = m0 + mb * MR;
+                        const uint32_t rows =
+                            (mr0 + MR <= m_end) ? MR : (m_end - mr0);
+                        pack_a_f32(a, lda, ta, mr0, rows, k0, kc,
+                                   a_buf + (size_t)mb * kc * MR);
+                    }
+                    sme_f32_row_strips(a_buf, bp_use, b_rstr, b_sstr,
+                                       c + (size_t)m0 * ldc + n0, ldc, m_chunk,
+                                       nblks, nc, kc, 1.0f, 0.0f, 1, kp);
                 }
             }
         }
@@ -2709,10 +2898,22 @@ static void gemm_one_f32_sme(uint32_t m_start, uint32_t m_end, uint32_t n,
             const uint32_t rows = (m0 + MR <= m_end) ? MR : (m_end - m0);
             for (uint32_t k0 = 0u; k0 < k; k0 += KC) {
                 const uint32_t kc = (k0 + KC <= k) ? KC : (k - k0);
-                pack_b_f32(b, ldb, tb, k0, kc, n0, nc, b_buf);
+                const float *bp_use;
+                size_t b_rstr, b_sstr;
+                if (direct_b) {
+                    bp_use = b + (size_t)k0 * ldb + n0;
+                    b_rstr = ldb;
+                    b_sstr = NR;
+                } else {
+                    pack_b_f32(b, ldb, tb, k0, kc, n0, nc, b_buf);
+                    bp_use = b_buf;
+                    b_rstr = NR;
+                    b_sstr = (size_t)kc * NR;
+                }
                 pack_a_f32(a, lda, ta, m0, rows, k0, kc, a_buf);
-                sme_f32_row_strips(a_buf, b_buf, acc_buf, nc, rows, nc, kc,
-                                   1.0f, 0.0f, 1, k0 > 0u ? 1 : 0);
+                sme_f32_row_strips(a_buf, bp_use, b_rstr, b_sstr, acc_buf, nc,
+                                   rows, 1u, nc, kc, 1.0f, 0.0f, 1,
+                                   k0 > 0u ? 1 : 0);
             }
             for (uint32_t r = 0u; r < rows; r++) {
                 const float *ar = acc_buf + (size_t)r * nc;
@@ -2895,23 +3096,47 @@ static void gemm_one_f64_sme(uint32_t m_start, uint32_t m_end, uint32_t n,
                              uint32_t k, uint32_t ta, uint32_t tb,
                              const double *a, size_t lda, const double *b,
                              size_t ldb, double *c, size_t ldc, double alpha,
-                             double beta, double *a_buf, double *b_buf,
-                             double *acc_buf)
+                             double beta, double *a_buf, uint32_t a_blks,
+                             double *b_buf, double *acc_buf)
 {
     const uint32_t MR = TENSOR_F64_MR;
+    const uint32_t NR = TENSOR_F64_NR;
     const uint32_t KC = TENSOR_F64_KC;
     const uint32_t NC = TENSOR_F64_NC;
     const int multi_k = (k > KC);
+    const int direct_b =
+        (tb == 0u && (ldb < 512u || (m_end - m_start) <= 128u));
+    const uint32_t m_step = (a_blks > 0u ? a_blks : 1u) * MR;
 
     if (!multi_k) {
         for (uint32_t n0 = 0u; n0 < n; n0 += NC) {
             const uint32_t nc = (n0 + NC <= n) ? NC : (n - n0);
-            pack_b_f64(b, ldb, tb, 0u, k, n0, nc, b_buf);
-            for (uint32_t m0 = m_start; m0 < m_end; m0 += MR) {
-                const uint32_t rows = (m0 + MR <= m_end) ? MR : (m_end - m0);
-                pack_a_f64(a, lda, ta, m0, rows, 0u, k, a_buf);
-                sme_f64_row_strips(a_buf, b_buf, c + (size_t)m0 * ldc + n0, ldc,
-                                   rows, nc, k, alpha, beta, 0, 0);
+            const double *bp_use;
+            size_t b_rstr, b_sstr;
+            if (direct_b) {
+                bp_use = b + n0;
+                b_rstr = ldb;
+                b_sstr = NR;
+            } else {
+                pack_b_f64(b, ldb, tb, 0u, k, n0, nc, b_buf);
+                bp_use = b_buf;
+                b_rstr = NR;
+                b_sstr = (size_t)k * NR;
+            }
+            for (uint32_t m0 = m_start; m0 < m_end; m0 += m_step) {
+                const uint32_t m_chunk =
+                    (m0 + m_step <= m_end) ? m_step : (m_end - m0);
+                const uint32_t nblks = (m_chunk + MR - 1u) / MR;
+                for (uint32_t mb = 0u; mb < nblks; mb++) {
+                    const uint32_t mr0 = m0 + mb * MR;
+                    const uint32_t rows =
+                        (mr0 + MR <= m_end) ? MR : (m_end - mr0);
+                    pack_a_f64(a, lda, ta, mr0, rows, 0u, k,
+                               a_buf + (size_t)mb * k * MR);
+                }
+                sme_f64_row_strips(a_buf, bp_use, b_rstr, b_sstr,
+                                   c + (size_t)m0 * ldc + n0, ldc, m_chunk,
+                                   nblks, nc, k, alpha, beta, 0, 0);
             }
         }
         return;
@@ -2923,13 +3148,32 @@ static void gemm_one_f64_sme(uint32_t m_start, uint32_t m_end, uint32_t n,
             const int kp = k0 > 0u ? 1 : 0;
             for (uint32_t n0 = 0u; n0 < n; n0 += NC) {
                 const uint32_t nc = (n0 + NC <= n) ? NC : (n - n0);
-                pack_b_f64(b, ldb, tb, k0, kc, n0, nc, b_buf);
-                for (uint32_t m0 = m_start; m0 < m_end; m0 += MR) {
-                    const uint32_t rows =
-                        (m0 + MR <= m_end) ? MR : (m_end - m0);
-                    pack_a_f64(a, lda, ta, m0, rows, k0, kc, a_buf);
-                    sme_f64_row_strips(a_buf, b_buf, c + (size_t)m0 * ldc + n0,
-                                       ldc, rows, nc, kc, 1.0, 0.0, 1, kp);
+                const double *bp_use;
+                size_t b_rstr, b_sstr;
+                if (direct_b) {
+                    bp_use = b + (size_t)k0 * ldb + n0;
+                    b_rstr = ldb;
+                    b_sstr = NR;
+                } else {
+                    pack_b_f64(b, ldb, tb, k0, kc, n0, nc, b_buf);
+                    bp_use = b_buf;
+                    b_rstr = NR;
+                    b_sstr = (size_t)kc * NR;
+                }
+                for (uint32_t m0 = m_start; m0 < m_end; m0 += m_step) {
+                    const uint32_t m_chunk =
+                        (m0 + m_step <= m_end) ? m_step : (m_end - m0);
+                    const uint32_t nblks = (m_chunk + MR - 1u) / MR;
+                    for (uint32_t mb = 0u; mb < nblks; mb++) {
+                        const uint32_t mr0 = m0 + mb * MR;
+                        const uint32_t rows =
+                            (mr0 + MR <= m_end) ? MR : (m_end - mr0);
+                        pack_a_f64(a, lda, ta, mr0, rows, k0, kc,
+                                   a_buf + (size_t)mb * kc * MR);
+                    }
+                    sme_f64_row_strips(a_buf, bp_use, b_rstr, b_sstr,
+                                       c + (size_t)m0 * ldc + n0, ldc, m_chunk,
+                                       nblks, nc, kc, 1.0, 0.0, 1, kp);
                 }
             }
         }
@@ -2942,10 +3186,22 @@ static void gemm_one_f64_sme(uint32_t m_start, uint32_t m_end, uint32_t n,
             const uint32_t rows = (m0 + MR <= m_end) ? MR : (m_end - m0);
             for (uint32_t k0 = 0u; k0 < k; k0 += KC) {
                 const uint32_t kc = (k0 + KC <= k) ? KC : (k - k0);
-                pack_b_f64(b, ldb, tb, k0, kc, n0, nc, b_buf);
+                const double *bp_use;
+                size_t b_rstr, b_sstr;
+                if (direct_b) {
+                    bp_use = b + (size_t)k0 * ldb + n0;
+                    b_rstr = ldb;
+                    b_sstr = NR;
+                } else {
+                    pack_b_f64(b, ldb, tb, k0, kc, n0, nc, b_buf);
+                    bp_use = b_buf;
+                    b_rstr = NR;
+                    b_sstr = (size_t)kc * NR;
+                }
                 pack_a_f64(a, lda, ta, m0, rows, k0, kc, a_buf);
-                sme_f64_row_strips(a_buf, b_buf, acc_buf, nc, rows, nc, kc, 1.0,
-                                   0.0, 1, k0 > 0u ? 1 : 0);
+                sme_f64_row_strips(a_buf, bp_use, b_rstr, b_sstr, acc_buf, nc,
+                                   rows, 1u, nc, kc, 1.0, 0.0, 1,
+                                   k0 > 0u ? 1 : 0);
             }
             for (uint32_t r = 0u; r < rows; r++) {
                 const double *ar = acc_buf + (size_t)r * nc;
@@ -2981,6 +3237,7 @@ typedef struct bmm_job {
     uint32_t row_tile;    // > 0 when splitting (batch, m_tile) tasks
     uint32_t m_tiles;     // row tiles per batch
     uint32_t total_tasks; // (b_end - b_start) * m_tiles
+    uint32_t a_blks;      // packed A strips per streaming call
     int use_sme;
     uint8_t *scratch_base;
     size_t per_thread_bytes;
@@ -3018,7 +3275,7 @@ static void bmm_worker(void *ctx, uint32_t tid)
                 gemm_one_f32_sme(ms, me, r->n, r->k, r->trans_a, r->trans_b, ab,
                                  r->lda, bb, r->ldb, cb, r->ldc,
                                  (float)r->alpha, (float)r->beta,
-                                 (float *)(ts + job->a_off),
+                                 (float *)(ts + job->a_off), job->a_blks,
                                  (float *)(ts + job->b_off),
                                  (float *)(ts + job->acc_off));
             } else {
@@ -3050,7 +3307,7 @@ static void bmm_worker(void *ctx, uint32_t tid)
                 gemm_one_f64_sme(ms, me, r->n, r->k, r->trans_a, r->trans_b, ab,
                                  r->lda, bb, r->ldb, cb, r->ldc, r->alpha,
                                  r->beta, (double *)(ts + job->a_off),
-                                 (double *)(ts + job->b_off),
+                                 job->a_blks, (double *)(ts + job->b_off),
                                  (double *)(ts + job->acc_off));
             } else {
                 gemm_one_f64_neon(ms, me, r->n, r->k, r->trans_a, r->trans_b,
@@ -3153,15 +3410,16 @@ static bm_status cpu_bmm_impl(const bm_tensor_bmm_desc *desc, bm_tensor_dtype dt
     job.m_end = m_end;
     job.use_sme = use_sme;
 
-    // Choose task granularity: whole-batch claiming when batch >= 12 (packs B
-    // once per matrix); cooperative row-slab claiming when batch < 12 so both
-    // SME2 clusters stay 100% loaded with zero straggler tail.
+    // Choose task granularity: whole-batch claiming when batch >= 30 (ample
+    // dynamic balance across 10 P-cores); cooperative row-slab claiming when
+    // batch < 30 so both SME2 clusters stay 100% loaded with zero straggler tail.
     const uint32_t mr = (dt == BM_TENSOR_F64) ? TENSOR_F64_MR : TENSOR_F32_MR;
-    if (nb >= 12u || nm <= 2u * mr) {
+    const uint32_t target_tasks = tensor_pcores() * 2u;
+    if (nb >= target_tasks || nm <= 2u * mr) {
         job.row_tile = nm;
         job.m_tiles = 1u;
     } else {
-        uint32_t want_tiles = (12u + nb - 1u) / nb;
+        uint32_t want_tiles = (target_tasks + nb - 1u) / nb;
         uint32_t rt = (nm + want_tiles - 1u) / want_tiles;
         rt = ((rt + mr - 1u) / mr) * mr;
         if (rt < mr) {
@@ -3180,17 +3438,37 @@ static bm_status cpu_bmm_impl(const bm_tensor_bmm_desc *desc, bm_tensor_dtype dt
 
     void *scratch = NULL;
     size_t scratch_cap = 0u;
+    job.a_blks = 1u;
     if (use_sme) {
         uint32_t kc_eff, nc_eff, nr;
         size_t a_sz, b_sz, acc_sz;
+        const int direct_b =
+            (r.trans_b == 0u && (r.ldb < 512u || job.row_tile <= 128u));
+        const uint32_t tile_blks = (job.row_tile + mr - 1u) / mr;
         if (dt == BM_TENSOR_F32) {
             kc_eff = r.k < TENSOR_F32_KC ? r.k : TENSOR_F32_KC;
             nc_eff = r.n < TENSOR_F32_NC ? r.n : TENSOR_F32_NC;
             nr = TENSOR_F32_NR;
+            const size_t blk_bytes =
+                (size_t)TENSOR_F32_MR * kc_eff * sizeof(float);
+            uint32_t ab = (blk_bytes > 0u) ? (uint32_t)(262144u / blk_bytes) : 1u;
+            if (ab < 1u) {
+                ab = 1u;
+            }
+            if (ab > tile_blks) {
+                ab = tile_blks;
+            }
+            if (ab > 16u) {
+                ab = 16u;
+            }
+            job.a_blks = ab;
             uint32_t n_strips = (nc_eff + nr - 1u) / nr;
-            a_sz = (size_t)TENSOR_F32_MR * kc_eff * sizeof(float);
-            b_sz = (size_t)n_strips * kc_eff * nr * sizeof(float);
-            acc_sz = (size_t)TENSOR_F32_MR * nc_eff * sizeof(float);
+            a_sz = (size_t)job.a_blks * TENSOR_F32_MR * kc_eff * sizeof(float);
+            b_sz = direct_b ? 0u : (size_t)n_strips * kc_eff * nr * sizeof(float);
+            const int need_acc =
+                (r.k > TENSOR_F32_KC && !(r.alpha == 1.0 && r.beta == 0.0));
+            acc_sz =
+                need_acc ? (size_t)TENSOR_F32_MR * nc_eff * sizeof(float) : 0u;
         } else if (dt == BM_TENSOR_F16) {
             kc_eff = r.k < TENSOR_F16_KC ? r.k : TENSOR_F16_KC;
             nc_eff = r.n < TENSOR_F16_NC ? r.n : TENSOR_F16_NC;
@@ -3204,10 +3482,26 @@ static bm_status cpu_bmm_impl(const bm_tensor_bmm_desc *desc, bm_tensor_dtype dt
             kc_eff = r.k < TENSOR_F64_KC ? r.k : TENSOR_F64_KC;
             nc_eff = r.n < TENSOR_F64_NC ? r.n : TENSOR_F64_NC;
             nr = TENSOR_F64_NR;
+            const size_t blk_bytes =
+                (size_t)TENSOR_F64_MR * kc_eff * sizeof(double);
+            uint32_t ab = (blk_bytes > 0u) ? (uint32_t)(262144u / blk_bytes) : 1u;
+            if (ab < 1u) {
+                ab = 1u;
+            }
+            if (ab > tile_blks) {
+                ab = tile_blks;
+            }
+            if (ab > 16u) {
+                ab = 16u;
+            }
+            job.a_blks = ab;
             uint32_t n_strips = (nc_eff + nr - 1u) / nr;
-            a_sz = (size_t)TENSOR_F64_MR * kc_eff * sizeof(double);
-            b_sz = (size_t)n_strips * kc_eff * nr * sizeof(double);
-            acc_sz = (size_t)TENSOR_F64_MR * nc_eff * sizeof(double);
+            a_sz = (size_t)job.a_blks * TENSOR_F64_MR * kc_eff * sizeof(double);
+            b_sz = direct_b ? 0u : (size_t)n_strips * kc_eff * nr * sizeof(double);
+            const int need_acc =
+                (r.k > TENSOR_F64_KC && !(r.alpha == 1.0 && r.beta == 0.0));
+            acc_sz =
+                need_acc ? (size_t)TENSOR_F64_MR * nc_eff * sizeof(double) : 0u;
         }
         job.a_off = 0u;
         job.b_off = align_up_sz(a_sz, 128u);
@@ -3556,13 +3850,17 @@ static void ttm_worker_sme(void *ctx, uint32_t tid)
 {
     ttm_job *job = (ttm_job *)ctx;
     const uint32_t MR = TENSOR_F32_MR;
+    const uint32_t NR = TENSOR_F32_NR;
     const uint32_t NC = TENSOR_F32_NC;
     const uint32_t R = job->rank;
     const uint32_t K = job->k_mode;
     const uint32_t J = job->inner;
     const size_t x_slice = (size_t)K * J;
     const size_t y_slice = (size_t)R * J;
-    float *b_buf = (float *)(job->scratch_base + (size_t)tid * job->per_thread_bytes);
+    const int direct_b = (J < 512u || R <= 128u);
+    float *b_buf = direct_b ? NULL
+                            : (float *)(job->scratch_base +
+                                        (size_t)tid * job->per_thread_bytes);
 
     for (;;) {
         uint32_t o =
@@ -3574,14 +3872,21 @@ static void ttm_worker_sme(void *ctx, uint32_t tid)
         float *yo = job->y + (size_t)o * y_slice;
         for (uint32_t n0 = 0u; n0 < J; n0 += NC) {
             const uint32_t nc = (n0 + NC <= J) ? NC : (J - n0);
-            pack_b_f32(xo, J, 0u, 0u, K, n0, nc, b_buf);
-            for (uint32_t r0 = 0u; r0 < R; r0 += MR) {
-                const uint32_t rows = (r0 + MR <= R) ? MR : (R - r0);
-                const float *up =
-                    job->u_packed + (size_t)(r0 / MR) * K * MR;
-                sme_f32_row_strips(up, b_buf, yo + (size_t)r0 * J + n0, J, rows,
-                                   nc, K, 1.0f, 0.0f, 0, 0);
+            const float *bp_use;
+            size_t b_rstr, b_sstr;
+            if (direct_b) {
+                bp_use = xo + n0;
+                b_rstr = J;
+                b_sstr = NR;
+            } else {
+                pack_b_f32(xo, J, 0u, 0u, K, n0, nc, b_buf);
+                bp_use = b_buf;
+                b_rstr = NR;
+                b_sstr = (size_t)K * NR;
             }
+            const uint32_t r_blocks = (R + MR - 1u) / MR;
+            sme_f32_row_strips(job->u_packed, bp_use, b_rstr, b_sstr, yo + n0,
+                               J, R, r_blocks, nc, K, 1.0f, 0.0f, 0, 0);
         }
     }
 }
@@ -3663,8 +3968,12 @@ bm_cpu_tensor_ttm_range_f32(const bm_tensor_ttm_desc *desc, const float *x,
         const uint32_t n_strips = (nc_eff + NR - 1u) / NR;
         const size_t u_pack_bytes =
             align_up_sz((size_t)r_blocks * r.k_mode * MR * sizeof(float), 128u);
+        const int direct_b = (r.inner < 512ull || r.rank <= 128u);
         const size_t b_per_t =
-            align_up_sz((size_t)n_strips * r.k_mode * NR * sizeof(float), 128u);
+            direct_b ? 0u
+                     : align_up_sz((size_t)n_strips * r.k_mode * NR *
+                                       sizeof(float),
+                                   128u);
         const double flops =
             2.0 * (double)no * (double)r.rank * (double)r.k_mode * (double)r.inner;
         uint32_t nth = (flops >= 1.5e6) ? tensor_sme_threads(threads, no) : 1u;
@@ -3800,8 +4109,9 @@ static void mttkrp_worker(void *ctx, uint32_t tid)
                     for (uint32_t j0 = 0u; j0 < J; j0 += MR) {
                         const uint32_t jb = (j0 + MR <= J) ? MR : (J - j0);
                         pack_a_f32(xi, K, 0u, j0, jb, 0u, K, a_buf);
-                        sme_f32_row_strips(a_buf, job->f2_packed, t_buf, R, jb,
-                                           R, K, 1.0f, 0.0f, 0, 0);
+                        sme_f32_row_strips(a_buf, job->f2_packed, TENSOR_F32_NR,
+                                           (size_t)K * TENSOR_F32_NR, t_buf, R,
+                                           jb, 1u, R, K, 1.0f, 0.0f, 0, 0);
                         for (uint32_t jj = 0u; jj < jb; jj++) {
                             const float *tj = t_buf + (size_t)jj * R;
                             const float *bj = job->f1 + (size_t)(j0 + jj) * R;
@@ -3854,8 +4164,9 @@ static void mttkrp_worker(void *ctx, uint32_t tid)
                     const float *xi = job->x + (size_t)i * J * K;
                     const float *ai = job->f1 + (size_t)i * R;
                     pack_a_f32(xi, K, 0u, row0, jb, 0u, K, a_buf);
-                    sme_f32_row_strips(a_buf, job->f2_packed, t_buf, R, jb, R,
-                                       K, 1.0f, 0.0f, 0, 0);
+                    sme_f32_row_strips(a_buf, job->f2_packed, TENSOR_F32_NR,
+                                       (size_t)K * TENSOR_F32_NR, t_buf, R, jb,
+                                       1u, R, K, 1.0f, 0.0f, 0, 0);
                     for (uint32_t jj = 0u; jj < jb; jj++) {
                         const float *tj = t_buf + (size_t)jj * R;
                         float *mj = job->out + (size_t)(row0 + jj) * R;
@@ -3900,8 +4211,9 @@ static void mttkrp_worker(void *ctx, uint32_t tid)
                     const float *ai = job->f1 + (size_t)i * R;
                     // X[i]^T has shape [K, J] stored as [J, K] -> trans_a = 1!
                     pack_a_f32(xi, K, 1u, row0, kb, 0u, J, a_buf);
-                    sme_f32_row_strips(a_buf, job->f2_packed, t_buf, R, kb, R,
-                                       J, 1.0f, 0.0f, 0, 0);
+                    sme_f32_row_strips(a_buf, job->f2_packed, TENSOR_F32_NR,
+                                       (size_t)J * TENSOR_F32_NR, t_buf, R, kb,
+                                       1u, R, J, 1.0f, 0.0f, 0, 0);
                     for (uint32_t kk = 0u; kk < kb; kk++) {
                         const float *tk_row = t_buf + (size_t)kk * R;
                         float *mk = job->out + (size_t)(row0 + kk) * R;

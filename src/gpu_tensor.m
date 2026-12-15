@@ -363,7 +363,8 @@ static NSString *tensor_perm_metal_source(void)
         "}\n"
         "\n"
         "// Zero-SMEM coalesced inner-vector permute for [outer..., T, H, D]\n"
-        "// with contiguous D. Tiling (t, h) preserves L2/TLB locality.\n"
+        "// with contiguous D and is_t <= is_h: threads span (dh, d4) while\n"
+        "// looping contiguously along dt so BOTH reads and writes coalesce.\n"
         "kernel void perm_bhtd_f32(device const float *in [[buffer(0)]],\n"
         "                          device float *out [[buffer(1)]],\n"
         "                          constant PermBhtdP &p [[buffer(2)]],\n"
@@ -373,43 +374,43 @@ static NSString *tensor_perm_metal_source(void)
         "    if (p.outer_ndim > 0u) {\n"
         "        outer_offsets(ulong(tgp.z), p.outer_ndim, p.oshape, p.oistr, p.oostr, io, oo);\n"
         "    }\n"
-        "    const uint h0 = tgp.x * p.tile_h;\n"
-        "    const uint t0 = tgp.y * p.tile_t;\n"
+        "    const uint t0 = tgp.x * p.tile_t;\n"
+        "    const uint h0 = tgp.y * p.tile_h;\n"
         "    const uint rt = p.row_threads;\n"
-        "    const uint dt = uint(tid) / rt;\n"
-        "    const uint rd = uint(tid) - dt * rt;\n"
-        "    const uint t = t0 + dt;\n"
-        "    if (t >= p.T) return;\n"
-        "    const ulong in_t = io + ulong(t) * p.is_t;\n"
-        "    const ulong out_t = oo + ulong(t) * p.os_t;\n"
-        "    const uint h_lim = min(p.tile_h, p.H - h0);\n"
+        "    const uint dh = uint(tid) / rt;\n"
+        "    const uint rd = uint(tid) - dh * rt;\n"
+        "    const uint h = h0 + dh;\n"
+        "    if (h >= p.H) return;\n"
+        "    const ulong in_h = io + ulong(h) * p.is_h;\n"
+        "    const ulong out_h = oo + ulong(h) * p.os_h;\n"
+        "    const uint t_lim = min(p.tile_t, p.T - t0);\n"
         "    if (p.aligned_vec != 0u) {\n"
         "        const uint d4_n = p.D >> 2;\n"
         "        for (uint d4 = rd; d4 < d4_n; d4 += rt) {\n"
         "            const ulong d_el = ulong(d4) << 2;\n"
-        "            uint dh = 0u;\n"
-        "            for (; dh + 4u <= h_lim; dh += 4u) {\n"
-        "                ulong ib0 = in_t + ulong(h0 + dh) * p.is_h + d_el;\n"
+        "            uint dt = 0u;\n"
+        "            for (; dt + 4u <= t_lim; dt += 4u) {\n"
+        "                ulong ib0 = in_h + ulong(t0 + dt) * p.is_t + d_el;\n"
         "                float4 v0 = *(device const float4 *)(in + ib0);\n"
-        "                float4 v1 = *(device const float4 *)(in + ib0 + p.is_h);\n"
-        "                float4 v2 = *(device const float4 *)(in + ib0 + 2ul * p.is_h);\n"
-        "                float4 v3 = *(device const float4 *)(in + ib0 + 3ul * p.is_h);\n"
-        "                ulong ob0 = out_t + ulong(h0 + dh) * p.os_h + d_el;\n"
+        "                float4 v1 = *(device const float4 *)(in + ib0 + p.is_t);\n"
+        "                float4 v2 = *(device const float4 *)(in + ib0 + 2ul * p.is_t);\n"
+        "                float4 v3 = *(device const float4 *)(in + ib0 + 3ul * p.is_t);\n"
+        "                ulong ob0 = out_h + ulong(t0 + dt) * p.os_t + d_el;\n"
         "                *(device float4 *)(out + ob0) = v0;\n"
-        "                *(device float4 *)(out + ob0 + p.os_h) = v1;\n"
-        "                *(device float4 *)(out + ob0 + 2ul * p.os_h) = v2;\n"
-        "                *(device float4 *)(out + ob0 + 3ul * p.os_h) = v3;\n"
+        "                *(device float4 *)(out + ob0 + p.os_t) = v1;\n"
+        "                *(device float4 *)(out + ob0 + 2ul * p.os_t) = v2;\n"
+        "                *(device float4 *)(out + ob0 + 3ul * p.os_t) = v3;\n"
         "            }\n"
-        "            for (; dh < h_lim; dh++) {\n"
-        "                *(device float4 *)(out + out_t + ulong(h0 + dh) * p.os_h + d_el) =\n"
-        "                    *(device const float4 *)(in + in_t + ulong(h0 + dh) * p.is_h + d_el);\n"
+        "            for (; dt < t_lim; dt++) {\n"
+        "                *(device float4 *)(out + out_h + ulong(t0 + dt) * p.os_t + d_el) =\n"
+        "                    *(device const float4 *)(in + in_h + ulong(t0 + dt) * p.is_t + d_el);\n"
         "            }\n"
         "        }\n"
         "    } else {\n"
         "        for (uint d = rd; d < p.D; d += rt) {\n"
-        "            for (uint dh = 0u; dh < h_lim; dh++) {\n"
-        "                out[out_t + ulong(h0 + dh) * p.os_h + d] =\n"
-        "                    in[in_t + ulong(h0 + dh) * p.is_h + d];\n"
+        "            for (uint dt = 0u; dt < t_lim; dt++) {\n"
+        "                out[out_h + ulong(t0 + dt) * p.os_t + d] =\n"
+        "                    in[in_h + ulong(t0 + dt) * p.is_t + d];\n"
         "            }\n"
         "        }\n"
         "    }\n"
@@ -424,30 +425,30 @@ static NSString *tensor_perm_metal_source(void)
         "    if (p.outer_ndim > 0u) {\n"
         "        outer_offsets(ulong(tgp.z), p.outer_ndim, p.oshape, p.oistr, p.oostr, io, oo);\n"
         "    }\n"
-        "    const uint h0 = tgp.x * p.tile_h;\n"
-        "    const uint t0 = tgp.y * p.tile_t;\n"
+        "    const uint t0 = tgp.x * p.tile_t;\n"
+        "    const uint h0 = tgp.y * p.tile_h;\n"
         "    const uint rt = p.row_threads;\n"
-        "    const uint dt = uint(tid) / rt;\n"
-        "    const uint rd = uint(tid) - dt * rt;\n"
-        "    const uint t = t0 + dt;\n"
-        "    if (t >= p.T) return;\n"
-        "    const ulong in_t = io + ulong(t) * p.is_t;\n"
-        "    const ulong out_t = oo + ulong(t) * p.os_t;\n"
-        "    const uint h_lim = min(p.tile_h, p.H - h0);\n"
+        "    const uint dh = uint(tid) / rt;\n"
+        "    const uint rd = uint(tid) - dh * rt;\n"
+        "    const uint h = h0 + dh;\n"
+        "    if (h >= p.H) return;\n"
+        "    const ulong in_h = io + ulong(h) * p.is_h;\n"
+        "    const ulong out_h = oo + ulong(h) * p.os_h;\n"
+        "    const uint t_lim = min(p.tile_t, p.T - t0);\n"
         "    if (p.aligned_vec != 0u) {\n"
         "        const uint d4_n = p.D >> 2;\n"
         "        for (uint d4 = rd; d4 < d4_n; d4 += rt) {\n"
         "            const ulong d_el = ulong(d4) << 2;\n"
-        "            for (uint dh = 0u; dh < h_lim; dh++) {\n"
-        "                *(device half4 *)(out + out_t + ulong(h0 + dh) * p.os_h + d_el) =\n"
-        "                    *(device const half4 *)(in + in_t + ulong(h0 + dh) * p.is_h + d_el);\n"
+        "            for (uint dt = 0u; dt < t_lim; dt++) {\n"
+        "                *(device half4 *)(out + out_h + ulong(t0 + dt) * p.os_t + d_el) =\n"
+        "                    *(device const half4 *)(in + in_h + ulong(t0 + dt) * p.is_t + d_el);\n"
         "            }\n"
         "        }\n"
         "    } else {\n"
         "        for (uint d = rd; d < p.D; d += rt) {\n"
-        "            for (uint dh = 0u; dh < h_lim; dh++) {\n"
-        "                out[out_t + ulong(h0 + dh) * p.os_h + d] =\n"
-        "                    in[in_t + ulong(h0 + dh) * p.is_h + d];\n"
+        "            for (uint dt = 0u; dt < t_lim; dt++) {\n"
+        "                out[out_h + ulong(t0 + dt) * p.os_t + d] =\n"
+        "                    in[in_h + ulong(t0 + dt) * p.is_t + d];\n"
         "            }\n"
         "        }\n"
         "    }\n"
@@ -462,20 +463,20 @@ static NSString *tensor_perm_metal_source(void)
         "    if (p.outer_ndim > 0u) {\n"
         "        outer_offsets(ulong(tgp.z), p.outer_ndim, p.oshape, p.oistr, p.oostr, io, oo);\n"
         "    }\n"
-        "    const uint h0 = tgp.x * p.tile_h;\n"
-        "    const uint t0 = tgp.y * p.tile_t;\n"
+        "    const uint t0 = tgp.x * p.tile_t;\n"
+        "    const uint h0 = tgp.y * p.tile_h;\n"
         "    const uint rt = p.row_threads;\n"
-        "    const uint dt = uint(tid) / rt;\n"
-        "    const uint rd = uint(tid) - dt * rt;\n"
-        "    const uint t = t0 + dt;\n"
-        "    if (t >= p.T) return;\n"
-        "    const ulong in_t = io + ulong(t) * p.is_t;\n"
-        "    const ulong out_t = oo + ulong(t) * p.os_t;\n"
-        "    const uint h_lim = min(p.tile_h, p.H - h0);\n"
+        "    const uint dh = uint(tid) / rt;\n"
+        "    const uint rd = uint(tid) - dh * rt;\n"
+        "    const uint h = h0 + dh;\n"
+        "    if (h >= p.H) return;\n"
+        "    const ulong in_h = io + ulong(h) * p.is_h;\n"
+        "    const ulong out_h = oo + ulong(h) * p.os_h;\n"
+        "    const uint t_lim = min(p.tile_t, p.T - t0);\n"
         "    for (uint d = rd; d < p.D; d += rt) {\n"
-        "        for (uint dh = 0u; dh < h_lim; dh++) {\n"
-        "            out[out_t + ulong(h0 + dh) * p.os_h + d] =\n"
-        "                in[in_t + ulong(h0 + dh) * p.is_h + d];\n"
+        "        for (uint dt = 0u; dt < t_lim; dt++) {\n"
+        "            out[out_h + ulong(t0 + dt) * p.os_t + d] =\n"
+        "                in[in_h + ulong(t0 + dt) * p.is_t + d];\n"
         "        }\n"
         "    }\n"
         "}\n"
@@ -739,16 +740,43 @@ static NSString *tensor_mma_metal_source(void)
         "}\n"
         "\n"
         "#define MMA_64X64_STEP(SA, SB, LDA, LDB, SGR, SGC) do { \\\n"
-        "    for (uint kk = 0u; kk < 16u; kk += 8u) { \\\n"
+        "    { \\\n"
         "        simdgroup_float8x8 a0, a1, a2, a3, b0, b1, b2, b3; \\\n"
-        "        simdgroup_load(a0, SA + (SGR + 0u) * LDA + kk, LDA); \\\n"
-        "        simdgroup_load(a1, SA + (SGR + 8u) * LDA + kk, LDA); \\\n"
-        "        simdgroup_load(a2, SA + (SGR + 16u) * LDA + kk, LDA); \\\n"
-        "        simdgroup_load(a3, SA + (SGR + 24u) * LDA + kk, LDA); \\\n"
-        "        simdgroup_load(b0, SB + kk * LDB + (SGC + 0u), LDB); \\\n"
-        "        simdgroup_load(b1, SB + kk * LDB + (SGC + 8u), LDB); \\\n"
-        "        simdgroup_load(b2, SB + kk * LDB + (SGC + 16u), LDB); \\\n"
-        "        simdgroup_load(b3, SB + kk * LDB + (SGC + 24u), LDB); \\\n"
+        "        simdgroup_load(a0, SA + (SGR + 0u) * LDA + 0u, LDA); \\\n"
+        "        simdgroup_load(a1, SA + (SGR + 8u) * LDA + 0u, LDA); \\\n"
+        "        simdgroup_load(a2, SA + (SGR + 16u) * LDA + 0u, LDA); \\\n"
+        "        simdgroup_load(a3, SA + (SGR + 24u) * LDA + 0u, LDA); \\\n"
+        "        simdgroup_load(b0, SB + 0u * LDB + (SGC + 0u), LDB); \\\n"
+        "        simdgroup_load(b1, SB + 0u * LDB + (SGC + 8u), LDB); \\\n"
+        "        simdgroup_load(b2, SB + 0u * LDB + (SGC + 16u), LDB); \\\n"
+        "        simdgroup_load(b3, SB + 0u * LDB + (SGC + 24u), LDB); \\\n"
+        "        simdgroup_multiply_accumulate(c00, a0, b0, c00); \\\n"
+        "        simdgroup_multiply_accumulate(c01, a0, b1, c01); \\\n"
+        "        simdgroup_multiply_accumulate(c02, a0, b2, c02); \\\n"
+        "        simdgroup_multiply_accumulate(c03, a0, b3, c03); \\\n"
+        "        simdgroup_multiply_accumulate(c10, a1, b0, c10); \\\n"
+        "        simdgroup_multiply_accumulate(c11, a1, b1, c11); \\\n"
+        "        simdgroup_multiply_accumulate(c12, a1, b2, c12); \\\n"
+        "        simdgroup_multiply_accumulate(c13, a1, b3, c13); \\\n"
+        "        simdgroup_multiply_accumulate(c20, a2, b0, c20); \\\n"
+        "        simdgroup_multiply_accumulate(c21, a2, b1, c21); \\\n"
+        "        simdgroup_multiply_accumulate(c22, a2, b2, c22); \\\n"
+        "        simdgroup_multiply_accumulate(c23, a2, b3, c23); \\\n"
+        "        simdgroup_multiply_accumulate(c30, a3, b0, c30); \\\n"
+        "        simdgroup_multiply_accumulate(c31, a3, b1, c31); \\\n"
+        "        simdgroup_multiply_accumulate(c32, a3, b2, c32); \\\n"
+        "        simdgroup_multiply_accumulate(c33, a3, b3, c33); \\\n"
+        "    } \\\n"
+        "    { \\\n"
+        "        simdgroup_float8x8 a0, a1, a2, a3, b0, b1, b2, b3; \\\n"
+        "        simdgroup_load(a0, SA + (SGR + 0u) * LDA + 8u, LDA); \\\n"
+        "        simdgroup_load(a1, SA + (SGR + 8u) * LDA + 8u, LDA); \\\n"
+        "        simdgroup_load(a2, SA + (SGR + 16u) * LDA + 8u, LDA); \\\n"
+        "        simdgroup_load(a3, SA + (SGR + 24u) * LDA + 8u, LDA); \\\n"
+        "        simdgroup_load(b0, SB + 8u * LDB + (SGC + 0u), LDB); \\\n"
+        "        simdgroup_load(b1, SB + 8u * LDB + (SGC + 8u), LDB); \\\n"
+        "        simdgroup_load(b2, SB + 8u * LDB + (SGC + 16u), LDB); \\\n"
+        "        simdgroup_load(b3, SB + 8u * LDB + (SGC + 24u), LDB); \\\n"
         "        simdgroup_multiply_accumulate(c00, a0, b0, c00); \\\n"
         "        simdgroup_multiply_accumulate(c01, a0, b1, c01); \\\n"
         "        simdgroup_multiply_accumulate(c02, a0, b2, c02); \\\n"
@@ -797,25 +825,109 @@ static NSString *tensor_mma_metal_source(void)
         "    simdgroup_float8x8 c30(0.0f), c31(0.0f), c32(0.0f), c33(0.0f);\n"
         "\n"
         "    const uint stg_elems = 64u * 20u + 16u * 68u;\n"
-        "    stage_a64_f32(A, p.lda, p.trans_a, r0, m_lim, 0u, p.k, sm, tid);\n"
-        "    stage_b64_f32(B, p.ldb, p.trans_b, c0, p.n, 0u, p.k, sm + 64u * 20u, tid);\n"
-        "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "    const bool inside = (r0 + 64u <= m_lim && c0 + 64u <= p.n);\n"
+        "    if (inside && p.trans_a == 0u && p.trans_b == 0u && p.k >= 16u) {\n"
+        "        const uint a0_idx = uint(tid);\n"
+        "        const uint a1_idx = uint(tid) + 128u;\n"
+        "        const uint ar0 = a0_idx >> 2, aq0 = (a0_idx & 3u) << 2;\n"
+        "        const uint ar1 = a1_idx >> 2, aq1 = (a1_idx & 3u) << 2;\n"
+        "        device const float *ap0 = A + ulong(r0 + ar0) * p.lda + aq0;\n"
+        "        device const float *ap1 = A + ulong(r0 + ar1) * p.lda + aq1;\n"
+        "        const uint ao0 = ar0 * 20u + aq0;\n"
+        "        const uint ao1 = ar1 * 20u + aq1;\n"
         "\n"
-        "    uint cur = 0u;\n"
-        "    for (uint k0 = 0u; k0 < p.k; k0 += 16u) {\n"
-        "        const uint nxt = cur ^ 1u;\n"
-        "        if (k0 + 16u < p.k) {\n"
-        "            threadgroup float *sn = sm + nxt * stg_elems;\n"
-        "            stage_a64_f32(A, p.lda, p.trans_a, r0, m_lim, k0 + 16u, p.k, sn, tid);\n"
-        "            stage_b64_f32(B, p.ldb, p.trans_b, c0, p.n, k0 + 16u, p.k, sn + 64u * 20u, tid);\n"
-        "        }\n"
-        "        threadgroup float *sc = sm + cur * stg_elems;\n"
-        "        MMA_64X64_STEP(sc, sc + 64u * 20u, 20u, 68u, sg_r, sg_c);\n"
+        "        const uint br0 = a0_idx >> 4, bq0 = (a0_idx & 15u) << 2;\n"
+        "        const uint br1 = a1_idx >> 4, bq1 = (a1_idx & 15u) << 2;\n"
+        "        device const float *bp0 = B + ulong(br0) * p.ldb + c0 + bq0;\n"
+        "        device const float *bp1 = B + ulong(br1) * p.ldb + c0 + bq1;\n"
+        "        const uint bo0 = 64u * 20u + br0 * 68u + bq0;\n"
+        "        const uint bo1 = 64u * 20u + br1 * 68u + bq1;\n"
+        "        const ulong b_kstep = ulong(16u) * ulong(p.ldb);\n"
+        "\n"
+        "        float4 ra0 = float4(*(device const packed_float4 *)ap0);\n"
+        "        float4 ra1 = float4(*(device const packed_float4 *)ap1);\n"
+        "        float4 rb0 = float4(*(device const packed_float4 *)bp0);\n"
+        "        float4 rb1 = float4(*(device const packed_float4 *)bp1);\n"
+        "        *(threadgroup float4 *)(sm + ao0) = ra0;\n"
+        "        *(threadgroup float4 *)(sm + ao1) = ra1;\n"
+        "        *(threadgroup float4 *)(sm + bo0) = rb0;\n"
+        "        *(threadgroup float4 *)(sm + bo1) = rb1;\n"
         "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
-        "        cur = nxt;\n"
+        "\n"
+        "        const uint full_steps = p.k >> 4;\n"
+        "        uint cur = 0u;\n"
+        "        for (uint step = 0u; step + 1u < full_steps; step++) {\n"
+        "            ap0 += 16u; ap1 += 16u;\n"
+        "            bp0 += b_kstep; bp1 += b_kstep;\n"
+        "            ra0 = float4(*(device const packed_float4 *)ap0);\n"
+        "            ra1 = float4(*(device const packed_float4 *)ap1);\n"
+        "            rb0 = float4(*(device const packed_float4 *)bp0);\n"
+        "            rb1 = float4(*(device const packed_float4 *)bp1);\n"
+        "            threadgroup float *sc = sm + cur * stg_elems;\n"
+        "            MMA_64X64_STEP(sc, sc + 64u * 20u, 20u, 68u, sg_r, sg_c);\n"
+        "            cur ^= 1u;\n"
+        "            threadgroup float *sn = sm + cur * stg_elems;\n"
+        "            *(threadgroup float4 *)(sn + ao0) = ra0;\n"
+        "            *(threadgroup float4 *)(sn + ao1) = ra1;\n"
+        "            *(threadgroup float4 *)(sn + bo0) = rb0;\n"
+        "            *(threadgroup float4 *)(sn + bo1) = rb1;\n"
+        "            threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "        }\n"
+        "        {\n"
+        "            threadgroup float *sc = sm + cur * stg_elems;\n"
+        "            MMA_64X64_STEP(sc, sc + 64u * 20u, 20u, 68u, sg_r, sg_c);\n"
+        "        }\n"
+        "        const uint k_tail = full_steps << 4;\n"
+        "        if (k_tail < p.k) {\n"
+        "            threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "            stage_a64_f32(A, p.lda, 0u, r0, m_lim, k_tail, p.k, sm, tid);\n"
+        "            stage_b64_f32(B, p.ldb, 0u, c0, p.n, k_tail, p.k, sm + 64u * 20u, tid);\n"
+        "            threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "            MMA_64X64_STEP(sm, sm + 64u * 20u, 20u, 68u, sg_r, sg_c);\n"
+        "        }\n"
+        "    } else {\n"
+        "        stage_a64_f32(A, p.lda, p.trans_a, r0, m_lim, 0u, p.k, sm, tid);\n"
+        "        stage_b64_f32(B, p.ldb, p.trans_b, c0, p.n, 0u, p.k, sm + 64u * 20u, tid);\n"
+        "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "        uint cur = 0u;\n"
+        "        for (uint k0 = 0u; k0 < p.k; k0 += 16u) {\n"
+        "            const uint nxt = cur ^ 1u;\n"
+        "            if (k0 + 16u < p.k) {\n"
+        "                threadgroup float *sn = sm + nxt * stg_elems;\n"
+        "                stage_a64_f32(A, p.lda, p.trans_a, r0, m_lim, k0 + 16u, p.k, sn, tid);\n"
+        "                stage_b64_f32(B, p.ldb, p.trans_b, c0, p.n, k0 + 16u, p.k, sn + 64u * 20u, tid);\n"
+        "            }\n"
+        "            threadgroup float *sc = sm + cur * stg_elems;\n"
+        "            MMA_64X64_STEP(sc, sc + 64u * 20u, 20u, 68u, sg_r, sg_c);\n"
+        "            threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "            cur = nxt;\n"
+        "        }\n"
+        "    }\n"
+        "\n"
+        "    if (inside && p.alpha == 1.0f && p.beta == 0.0f) {\n"
+        "        device float *cd = C + ulong(r0 + sg_r) * p.ldc + c0 + sg_c;\n"
+        "        const ulong ls = ulong(p.ldc);\n"
+        "        simdgroup_store(c00, cd + 0ul * ls + 0u, p.ldc);\n"
+        "        simdgroup_store(c01, cd + 0ul * ls + 8u, p.ldc);\n"
+        "        simdgroup_store(c02, cd + 0ul * ls + 16u, p.ldc);\n"
+        "        simdgroup_store(c03, cd + 0ul * ls + 24u, p.ldc);\n"
+        "        simdgroup_store(c10, cd + 8ul * ls + 0u, p.ldc);\n"
+        "        simdgroup_store(c11, cd + 8ul * ls + 8u, p.ldc);\n"
+        "        simdgroup_store(c12, cd + 8ul * ls + 16u, p.ldc);\n"
+        "        simdgroup_store(c13, cd + 8ul * ls + 24u, p.ldc);\n"
+        "        simdgroup_store(c20, cd + 16ul * ls + 0u, p.ldc);\n"
+        "        simdgroup_store(c21, cd + 16ul * ls + 8u, p.ldc);\n"
+        "        simdgroup_store(c22, cd + 16ul * ls + 16u, p.ldc);\n"
+        "        simdgroup_store(c23, cd + 16ul * ls + 24u, p.ldc);\n"
+        "        simdgroup_store(c30, cd + 24ul * ls + 0u, p.ldc);\n"
+        "        simdgroup_store(c31, cd + 24ul * ls + 8u, p.ldc);\n"
+        "        simdgroup_store(c32, cd + 24ul * ls + 16u, p.ldc);\n"
+        "        simdgroup_store(c33, cd + 24ul * ls + 24u, p.ldc);\n"
+        "        return;\n"
         "    }\n"
         "\n"
         "    // Reuse smem (4736 floats >= 64*68 = 4352 floats) for coalesced epilogue\n"
+        "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
         "    const uint c_str = 68u;\n"
         "    simdgroup_store(c00, sm + (sg_r + 0u) * c_str + (sg_c + 0u), c_str);\n"
         "    simdgroup_store(c01, sm + (sg_r + 0u) * c_str + (sg_c + 8u), c_str);\n"
@@ -835,7 +947,7 @@ static NSString *tensor_mma_metal_source(void)
         "    simdgroup_store(c33, sm + (sg_r + 24u) * c_str + (sg_c + 24u), c_str);\n"
         "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
         "\n"
-        "    if (r0 + 64u <= m_lim && c0 + 64u <= p.n) {\n"
+        "    if (inside) {\n"
         "        for (uint idx = uint(tid); idx < 64u * 16u; idx += 128u) {\n"
         "            uint lr = idx >> 4;\n"
         "            uint lc = (idx & 15u) << 2;\n"
@@ -863,7 +975,32 @@ static NSString *tensor_mma_metal_source(void)
         "    }\n"
         "}\n"
         "\n"
-        "// Batched Strided FP32 GEMM: 32x32x16 (2x2 simdgroups, 128 threads)\n"
+        "#define MMA_32X32_STEP(SA, SB, LDA, LDB, SGR, SGC) do { \\\n"
+        "    { \\\n"
+        "        simdgroup_float8x8 a0, a1, b0, b1; \\\n"
+        "        simdgroup_load(a0, SA + (SGR + 0u) * LDA + 0u, LDA); \\\n"
+        "        simdgroup_load(a1, SA + (SGR + 8u) * LDA + 0u, LDA); \\\n"
+        "        simdgroup_load(b0, SB + 0u * LDB + (SGC + 0u), LDB); \\\n"
+        "        simdgroup_load(b1, SB + 0u * LDB + (SGC + 8u), LDB); \\\n"
+        "        simdgroup_multiply_accumulate(c00, a0, b0, c00); \\\n"
+        "        simdgroup_multiply_accumulate(c01, a0, b1, c01); \\\n"
+        "        simdgroup_multiply_accumulate(c10, a1, b0, c10); \\\n"
+        "        simdgroup_multiply_accumulate(c11, a1, b1, c11); \\\n"
+        "    } \\\n"
+        "    { \\\n"
+        "        simdgroup_float8x8 a0, a1, b0, b1; \\\n"
+        "        simdgroup_load(a0, SA + (SGR + 0u) * LDA + 8u, LDA); \\\n"
+        "        simdgroup_load(a1, SA + (SGR + 8u) * LDA + 8u, LDA); \\\n"
+        "        simdgroup_load(b0, SB + 8u * LDB + (SGC + 0u), LDB); \\\n"
+        "        simdgroup_load(b1, SB + 8u * LDB + (SGC + 8u), LDB); \\\n"
+        "        simdgroup_multiply_accumulate(c00, a0, b0, c00); \\\n"
+        "        simdgroup_multiply_accumulate(c01, a0, b1, c01); \\\n"
+        "        simdgroup_multiply_accumulate(c10, a1, b0, c10); \\\n"
+        "        simdgroup_multiply_accumulate(c11, a1, b1, c11); \\\n"
+        "    } \\\n"
+        "} while (0)\n"
+        "\n"
+        "// Batched Strided FP32 GEMM: 32x32x16 (2x2 simdgroups, 128 threads, 9.7 KiB TG)\n"
         "kernel void bmm_32x32_f32(device const float *A_all [[buffer(0)]],\n"
         "                          device const float *B_all [[buffer(1)]],\n"
         "                          device float *C_all [[buffer(2)]],\n"
@@ -888,60 +1025,113 @@ static NSString *tensor_mma_metal_source(void)
         "\n"
         "    simdgroup_float8x8 c00(0.0f), c01(0.0f), c10(0.0f), c11(0.0f);\n"
         "    const uint stg_elems = 32u * 20u + 16u * 36u; // 1216 floats\n"
+        "    const bool inside = (r0 + 32u <= m_lim && c0 + 32u <= p.n);\n"
         "\n"
-        "    for (uint k0 = 0u; k0 < p.k; k0 += 16u) {\n"
-        "        uint cur = (k0 >> 4) & 1u;\n"
-        "        threadgroup float *sa = sm + cur * stg_elems;\n"
-        "        threadgroup float *sb = sa + 32u * 20u;\n"
-        "        // 32*16 = 512 floats = 128 float4s -> 1 per thread\n"
+        "    if (inside && p.trans_a == 0u && p.trans_b == 0u && p.k >= 16u) {\n"
+        "        const uint ar = uint(tid) >> 2, aq = (uint(tid) & 3u) << 2;\n"
+        "        const uint br = uint(tid) >> 3, bq = (uint(tid) & 7u) << 2;\n"
+        "        device const float *ap = A + ulong(r0 + ar) * p.lda + aq;\n"
+        "        device const float *bp = B + ulong(br) * p.ldb + c0 + bq;\n"
+        "        const uint ao = ar * 20u + aq;\n"
+        "        const uint bo = 32u * 20u + br * 36u + bq;\n"
+        "        const ulong b_kstep = ulong(16u) * ulong(p.ldb);\n"
+        "\n"
+        "        float4 ra = float4(*(device const packed_float4 *)ap);\n"
+        "        float4 rb = float4(*(device const packed_float4 *)bp);\n"
+        "        *(threadgroup float4 *)(sm + ao) = ra;\n"
+        "        *(threadgroup float4 *)(sm + bo) = rb;\n"
+        "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "\n"
+        "        const uint full_steps = p.k >> 4;\n"
+        "        uint cur = 0u;\n"
+        "        for (uint step = 0u; step + 1u < full_steps; step++) {\n"
+        "            ap += 16u;\n"
+        "            bp += b_kstep;\n"
+        "            ra = float4(*(device const packed_float4 *)ap);\n"
+        "            rb = float4(*(device const packed_float4 *)bp);\n"
+        "            threadgroup float *sc = sm + cur * stg_elems;\n"
+        "            MMA_32X32_STEP(sc, sc + 32u * 20u, 20u, 36u, sg_r, sg_c);\n"
+        "            cur ^= 1u;\n"
+        "            threadgroup float *sn = sm + cur * stg_elems;\n"
+        "            *(threadgroup float4 *)(sn + ao) = ra;\n"
+        "            *(threadgroup float4 *)(sn + bo) = rb;\n"
+        "            threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "        }\n"
         "        {\n"
-        "            uint r = uint(tid) >> 2;\n"
-        "            uint q = (uint(tid) & 3u) << 2;\n"
-        "            float4 val(0.0f);\n"
-        "            if (r0 + r < m_lim) {\n"
-        "                if (p.trans_a == 0u) {\n"
-        "                    for (uint e = 0u; e < 4u; e++) {\n"
-        "                        if (k0 + q + e < p.k) val[e] = A[ulong(r0 + r) * p.lda + k0 + q + e];\n"
-        "                    }\n"
-        "                } else {\n"
-        "                    for (uint e = 0u; e < 4u; e++) {\n"
-        "                        if (k0 + q + e < p.k) val[e] = A[ulong(k0 + q + e) * p.lda + r0 + r];\n"
+        "            threadgroup float *sc = sm + cur * stg_elems;\n"
+        "            MMA_32X32_STEP(sc, sc + 32u * 20u, 20u, 36u, sg_r, sg_c);\n"
+        "        }\n"
+        "        const uint k_tail = full_steps << 4;\n"
+        "        if (k_tail < p.k) {\n"
+        "            threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "            float4 va(0.0f), vb(0.0f);\n"
+        "            for (uint e = 0u; e < 4u; e++) {\n"
+        "                if (k_tail + aq + e < p.k) va[e] = A[ulong(r0 + ar) * p.lda + k_tail + aq + e];\n"
+        "            }\n"
+        "            if (k_tail + br < p.k) {\n"
+        "                vb = float4(*(device const packed_float4 *)(B + ulong(k_tail + br) * p.ldb + c0 + bq));\n"
+        "            }\n"
+        "            *(threadgroup float4 *)(sm + ao) = va;\n"
+        "            *(threadgroup float4 *)(sm + bo) = vb;\n"
+        "            threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "            MMA_32X32_STEP(sm, sm + 32u * 20u, 20u, 36u, sg_r, sg_c);\n"
+        "        }\n"
+        "    } else {\n"
+        "        for (uint k0 = 0u; k0 < p.k; k0 += 16u) {\n"
+        "            uint cur = (k0 >> 4) & 1u;\n"
+        "            threadgroup float *sa = sm + cur * stg_elems;\n"
+        "            threadgroup float *sb = sa + 32u * 20u;\n"
+        "            {\n"
+        "                uint r = uint(tid) >> 2;\n"
+        "                uint q = (uint(tid) & 3u) << 2;\n"
+        "                float4 val(0.0f);\n"
+        "                if (r0 + r < m_lim) {\n"
+        "                    if (p.trans_a == 0u) {\n"
+        "                        for (uint e = 0u; e < 4u; e++) {\n"
+        "                            if (k0 + q + e < p.k) val[e] = A[ulong(r0 + r) * p.lda + k0 + q + e];\n"
+        "                        }\n"
+        "                    } else {\n"
+        "                        for (uint e = 0u; e < 4u; e++) {\n"
+        "                            if (k0 + q + e < p.k) val[e] = A[ulong(k0 + q + e) * p.lda + r0 + r];\n"
+        "                        }\n"
         "                    }\n"
         "                }\n"
+        "                *(threadgroup float4 *)(sa + r * 20u + q) = val;\n"
         "            }\n"
-        "            *(threadgroup float4 *)(sa + r * 20u + q) = val;\n"
-        "        }\n"
-        "        {\n"
-        "            uint r = uint(tid) >> 3;\n"
-        "            uint q = (uint(tid) & 7u) << 2;\n"
-        "            float4 val(0.0f);\n"
-        "            if (k0 + r < p.k) {\n"
-        "                if (p.trans_b == 0u) {\n"
-        "                    for (uint e = 0u; e < 4u; e++) {\n"
-        "                        if (c0 + q + e < p.n) val[e] = B[ulong(k0 + r) * p.ldb + c0 + q + e];\n"
-        "                    }\n"
-        "                } else {\n"
-        "                    for (uint e = 0u; e < 4u; e++) {\n"
-        "                        if (c0 + q + e < p.n) val[e] = B[ulong(c0 + q + e) * p.ldb + k0 + r];\n"
+        "            {\n"
+        "                uint r = uint(tid) >> 3;\n"
+        "                uint q = (uint(tid) & 7u) << 2;\n"
+        "                float4 val(0.0f);\n"
+        "                if (k0 + r < p.k) {\n"
+        "                    if (p.trans_b == 0u) {\n"
+        "                        for (uint e = 0u; e < 4u; e++) {\n"
+        "                            if (c0 + q + e < p.n) val[e] = B[ulong(k0 + r) * p.ldb + c0 + q + e];\n"
+        "                        }\n"
+        "                    } else {\n"
+        "                        for (uint e = 0u; e < 4u; e++) {\n"
+        "                            if (c0 + q + e < p.n) val[e] = B[ulong(c0 + q + e) * p.ldb + k0 + r];\n"
+        "                        }\n"
         "                    }\n"
         "                }\n"
+        "                *(threadgroup float4 *)(sb + r * 36u + q) = val;\n"
         "            }\n"
-        "            *(threadgroup float4 *)(sb + r * 36u + q) = val;\n"
+        "            threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "            MMA_32X32_STEP(sa, sb, 20u, 36u, sg_r, sg_c);\n"
+        "            threadgroup_barrier(mem_flags::mem_threadgroup);\n"
         "        }\n"
-        "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
-        "        for (uint kk = 0u; kk < 16u; kk += 8u) {\n"
-        "            simdgroup_float8x8 a0, a1, b0, b1;\n"
-        "            simdgroup_load(a0, sa + (sg_r + 0u) * 20u + kk, 20u);\n"
-        "            simdgroup_load(a1, sa + (sg_r + 8u) * 20u + kk, 20u);\n"
-        "            simdgroup_load(b0, sb + kk * 36u + (sg_c + 0u), 36u);\n"
-        "            simdgroup_load(b1, sb + kk * 36u + (sg_c + 8u), 36u);\n"
-        "            simdgroup_multiply_accumulate(c00, a0, b0, c00);\n"
-        "            simdgroup_multiply_accumulate(c01, a0, b1, c01);\n"
-        "            simdgroup_multiply_accumulate(c10, a1, b0, c10);\n"
-        "            simdgroup_multiply_accumulate(c11, a1, b1, c11);\n"
-        "        }\n"
-        "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
         "    }\n"
+        "\n"
+        "    if (inside && p.alpha == 1.0f && p.beta == 0.0f) {\n"
+        "        device float *cd = C + ulong(r0 + sg_r) * p.ldc + c0 + sg_c;\n"
+        "        const ulong ls = ulong(p.ldc);\n"
+        "        simdgroup_store(c00, cd + 0ul * ls + 0u, p.ldc);\n"
+        "        simdgroup_store(c01, cd + 0ul * ls + 8u, p.ldc);\n"
+        "        simdgroup_store(c10, cd + 8ul * ls + 0u, p.ldc);\n"
+        "        simdgroup_store(c11, cd + 8ul * ls + 8u, p.ldc);\n"
+        "        return;\n"
+        "    }\n"
+        "\n"
+        "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
         "    const uint c_str = 36u;\n"
         "    simdgroup_store(c00, sm + (sg_r + 0u) * c_str + (sg_c + 0u), c_str);\n"
         "    simdgroup_store(c01, sm + (sg_r + 0u) * c_str + (sg_c + 8u), c_str);\n"
@@ -1239,7 +1429,6 @@ static NSString *tensor_mma_metal_source(void)
         "                               ushort sg [[simdgroup_index_in_threadgroup]]) {\n"
         "    threadgroup float4 sm_vec[1184];\n"
         "    threadgroup float *sm = (threadgroup float *)sm_vec;\n"
-        "    threadgroup float red_buf[128];\n"
         "\n"
         "    const uint r0 = tgp.x * 64u;\n"
         "    const uint i = p.r_start + tgp.y;\n"
@@ -1255,6 +1444,17 @@ static NSString *tensor_mma_metal_source(void)
         "    const uint stg_elems = 64u * 20u + 16u * 68u;\n"
         "    const uint my_col = uint(tid) & 63u;\n"
         "    const uint my_half = uint(tid) >> 6;\n"
+        "    const uint a0_idx = uint(tid), a1_idx = uint(tid) + 128u;\n"
+        "    const uint ar0 = a0_idx >> 2, aq0 = (a0_idx & 3u) << 2;\n"
+        "    const uint ar1 = a1_idx >> 2, aq1 = (a1_idx & 3u) << 2;\n"
+        "    const uint ao0 = ar0 * 20u + aq0, ao1 = ar1 * 20u + aq1;\n"
+        "    const uint br0 = a0_idx >> 4, bq0 = (a0_idx & 15u) << 2;\n"
+        "    const uint br1 = a1_idx >> 4, bq1 = (a1_idx & 15u) << 2;\n"
+        "    const uint bo0 = 64u * 20u + br0 * 68u + bq0;\n"
+        "    const uint bo1 = 64u * 20u + br1 * 68u + bq1;\n"
+        "    const ulong c_kstep = ulong(16u) * ulong(p.rank);\n"
+        "    const uint full_steps = p.d2 >> 4;\n"
+        "    const uint k_tail = full_steps << 4;\n"
         "    float acc_m = 0.0f;\n"
         "\n"
         "    for (uint jb = jb_lo; jb < jb_hi; jb++) {\n"
@@ -1264,21 +1464,67 @@ static NSString *tensor_mma_metal_source(void)
         "        simdgroup_float8x8 c20(0.0f), c21(0.0f), c22(0.0f), c23(0.0f);\n"
         "        simdgroup_float8x8 c30(0.0f), c31(0.0f), c32(0.0f), c33(0.0f);\n"
         "\n"
-        "        stage_a64_f32(Xi, p.d2, 0u, j0, p.d1, 0u, p.d2, sm, tid);\n"
-        "        stage_b64_f32(C, p.rank, 0u, r0, p.rank, 0u, p.d2, sm + 64u * 20u, tid);\n"
-        "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
-        "        uint cur = 0u;\n"
-        "        for (uint k0 = 0u; k0 < p.d2; k0 += 16u) {\n"
-        "            const uint nxt = cur ^ 1u;\n"
-        "            if (k0 + 16u < p.d2) {\n"
-        "                threadgroup float *sn = sm + nxt * stg_elems;\n"
-        "                stage_a64_f32(Xi, p.d2, 0u, j0, p.d1, k0 + 16u, p.d2, sn, tid);\n"
-        "                stage_b64_f32(C, p.rank, 0u, r0, p.rank, k0 + 16u, p.d2, sn + 64u * 20u, tid);\n"
-        "            }\n"
-        "            threadgroup float *sc = sm + cur * stg_elems;\n"
-        "            MMA_64X64_STEP(sc, sc + 64u * 20u, 20u, 68u, sg_r, sg_c);\n"
+        "        if (j0 + 64u <= p.d1 && r0 + 64u <= p.rank && p.d2 >= 16u) {\n"
+        "            device const float *ap0 = Xi + ulong(j0 + ar0) * p.d2 + aq0;\n"
+        "            device const float *ap1 = Xi + ulong(j0 + ar1) * p.d2 + aq1;\n"
+        "            device const float *bp0 = C + ulong(br0) * p.rank + r0 + bq0;\n"
+        "            device const float *bp1 = C + ulong(br1) * p.rank + r0 + bq1;\n"
+        "            float4 ra0 = float4(*(device const packed_float4 *)ap0);\n"
+        "            float4 ra1 = float4(*(device const packed_float4 *)ap1);\n"
+        "            float4 rb0 = float4(*(device const packed_float4 *)bp0);\n"
+        "            float4 rb1 = float4(*(device const packed_float4 *)bp1);\n"
+        "            *(threadgroup float4 *)(sm + ao0) = ra0;\n"
+        "            *(threadgroup float4 *)(sm + ao1) = ra1;\n"
+        "            *(threadgroup float4 *)(sm + bo0) = rb0;\n"
+        "            *(threadgroup float4 *)(sm + bo1) = rb1;\n"
         "            threadgroup_barrier(mem_flags::mem_threadgroup);\n"
-        "            cur = nxt;\n"
+        "            uint cur = 0u;\n"
+        "            for (uint step = 0u; step + 1u < full_steps; step++) {\n"
+        "                ap0 += 16u; ap1 += 16u;\n"
+        "                bp0 += c_kstep; bp1 += c_kstep;\n"
+        "                ra0 = float4(*(device const packed_float4 *)ap0);\n"
+        "                ra1 = float4(*(device const packed_float4 *)ap1);\n"
+        "                rb0 = float4(*(device const packed_float4 *)bp0);\n"
+        "                rb1 = float4(*(device const packed_float4 *)bp1);\n"
+        "                threadgroup float *sc = sm + cur * stg_elems;\n"
+        "                MMA_64X64_STEP(sc, sc + 64u * 20u, 20u, 68u, sg_r, sg_c);\n"
+        "                cur ^= 1u;\n"
+        "                threadgroup float *sn = sm + cur * stg_elems;\n"
+        "                *(threadgroup float4 *)(sn + ao0) = ra0;\n"
+        "                *(threadgroup float4 *)(sn + ao1) = ra1;\n"
+        "                *(threadgroup float4 *)(sn + bo0) = rb0;\n"
+        "                *(threadgroup float4 *)(sn + bo1) = rb1;\n"
+        "                threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "            }\n"
+        "            {\n"
+        "                threadgroup float *sc = sm + cur * stg_elems;\n"
+        "                MMA_64X64_STEP(sc, sc + 64u * 20u, 20u, 68u, sg_r, sg_c);\n"
+        "            }\n"
+        "            if (k_tail < p.d2) {\n"
+        "                threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "                stage_a64_f32(Xi, p.d2, 0u, j0, p.d1, k_tail, p.d2, sm, tid);\n"
+        "                stage_b64_f32(C, p.rank, 0u, r0, p.rank, k_tail, p.d2, sm + 64u * 20u, tid);\n"
+        "                threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "                MMA_64X64_STEP(sm, sm + 64u * 20u, 20u, 68u, sg_r, sg_c);\n"
+        "            }\n"
+        "            threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "        } else {\n"
+        "            stage_a64_f32(Xi, p.d2, 0u, j0, p.d1, 0u, p.d2, sm, tid);\n"
+        "            stage_b64_f32(C, p.rank, 0u, r0, p.rank, 0u, p.d2, sm + 64u * 20u, tid);\n"
+        "            threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "            uint cur = 0u;\n"
+        "            for (uint k0 = 0u; k0 < p.d2; k0 += 16u) {\n"
+        "                const uint nxt = cur ^ 1u;\n"
+        "                if (k0 + 16u < p.d2) {\n"
+        "                    threadgroup float *sn = sm + nxt * stg_elems;\n"
+        "                    stage_a64_f32(Xi, p.d2, 0u, j0, p.d1, k0 + 16u, p.d2, sn, tid);\n"
+        "                    stage_b64_f32(C, p.rank, 0u, r0, p.rank, k0 + 16u, p.d2, sn + 64u * 20u, tid);\n"
+        "                }\n"
+        "                threadgroup float *sc = sm + cur * stg_elems;\n"
+        "                MMA_64X64_STEP(sc, sc + 64u * 20u, 20u, 68u, sg_r, sg_c);\n"
+        "                threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "                cur = nxt;\n"
+        "            }\n"
         "        }\n"
         "        const uint c_str = 68u;\n"
         "        simdgroup_store(c00, sm + (sg_r + 0u) * c_str + (sg_c + 0u), c_str);\n"
@@ -1302,18 +1548,21 @@ static NSString *tensor_mma_metal_source(void)
         "        if (r0 + my_col < p.rank) {\n"
         "            const uint jj_start = my_half * 32u;\n"
         "            const uint jj_end = min(jj_start + 32u, p.d1 - j0);\n"
+        "            device const float *bp = B + ulong(j0 + jj_start) * p.rank + r0 + my_col;\n"
+        "            threadgroup const float *sp = sm + jj_start * c_str + my_col;\n"
         "            for (uint jj = jj_start; jj < jj_end; jj++) {\n"
-        "                acc_m = fma(sm[jj * c_str + my_col],\n"
-        "                            B[ulong(j0 + jj) * p.rank + r0 + my_col], acc_m);\n"
+        "                acc_m = fma(*sp, *bp, acc_m);\n"
+        "                sp += c_str;\n"
+        "                bp += p.rank;\n"
         "            }\n"
         "        }\n"
         "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
         "    }\n"
         "\n"
-        "    red_buf[tid] = acc_m;\n"
+        "    sm[tid] = acc_m;\n"
         "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
         "    if (my_half == 0u && r0 + my_col < p.rank) {\n"
-        "        float tot = red_buf[my_col] + red_buf[my_col + 64u];\n"
+        "        float tot = sm[my_col] + sm[my_col + 64u];\n"
         "        if (p.j_splits == 1u) {\n"
         "            M_out[ulong(i) * p.rank + r0 + my_col] = tot;\n"
         "        } else {\n"
@@ -1323,7 +1572,7 @@ static NSString *tensor_mma_metal_source(void)
         "    }\n"
         "}\n"
         "\n"
-        "// Compact 64x32 Mode-0 MTTKRP (64 threads, 2x1 simdgroups, high occupancy for R <= 32)\n"
+        "// Compact 64x32 Mode-0 MTTKRP (64 threads, 2x1 simdgroups, 14.8 KiB TG)\n"
         "kernel void mttkrp_mode0_64x32(device const float *X [[buffer(0)]],\n"
         "                               device const float *B [[buffer(1)]],\n"
         "                               device const float *C [[buffer(2)]],\n"
@@ -1335,7 +1584,6 @@ static NSString *tensor_mma_metal_source(void)
         "    // 2 stages * (64*20 + 16*36) = 3712 floats = 14848 B (< 16 KiB!)\n"
         "    threadgroup float4 sm_vec[928];\n"
         "    threadgroup float *sm = (threadgroup float *)sm_vec;\n"
-        "    threadgroup float red_buf[64];\n"
         "\n"
         "    const uint r0 = tgp.x * 32u;\n"
         "    const uint i = p.r_start + tgp.y;\n"
@@ -1350,6 +1598,17 @@ static NSString *tensor_mma_metal_source(void)
         "    const uint stg_elems = 64u * 20u + 16u * 36u;\n"
         "    const uint my_col = uint(tid) & 31u;\n"
         "    const uint my_half = uint(tid) >> 5;\n"
+        "    const uint ar0 = uint(tid) >> 2, aq = (uint(tid) & 3u) << 2;\n"
+        "    const uint ao0 = ar0 * 20u + aq;\n"
+        "    const uint ao1 = (ar0 + 16u) * 20u + aq;\n"
+        "    const uint ao2 = (ar0 + 32u) * 20u + aq;\n"
+        "    const uint ao3 = (ar0 + 48u) * 20u + aq;\n"
+        "    const uint br0 = uint(tid) >> 3, bq = (uint(tid) & 7u) << 2;\n"
+        "    const uint bo0 = 64u * 20u + br0 * 36u + bq;\n"
+        "    const uint bo1 = 64u * 20u + (br0 + 8u) * 36u + bq;\n"
+        "    const ulong c_kstep = ulong(16u) * ulong(p.rank);\n"
+        "    const uint full_steps = p.d2 >> 4;\n"
+        "    const uint k_tail = full_steps << 4;\n"
         "    float acc_m = 0.0f;\n"
         "\n"
         "    for (uint jb = jb_lo; jb < jb_hi; jb++) {\n"
@@ -1359,47 +1618,114 @@ static NSString *tensor_mma_metal_source(void)
         "        simdgroup_float8x8 c20(0.0f), c21(0.0f), c22(0.0f), c23(0.0f);\n"
         "        simdgroup_float8x8 c30(0.0f), c31(0.0f), c32(0.0f), c33(0.0f);\n"
         "\n"
-        "        for (uint k0 = 0u; k0 < p.d2; k0 += 16u) {\n"
-        "            uint cur = (k0 >> 4) & 1u;\n"
-        "            threadgroup float *sa = sm + cur * stg_elems;\n"
-        "            threadgroup float *sb = sa + 64u * 20u;\n"
-        "            // 64x16 = 256 float4s -> 4 per thread (64 threads)\n"
-        "            for (uint v = 0u; v < 4u; v++) {\n"
-        "                uint idx = uint(tid) + v * 64u;\n"
-        "                uint r = idx >> 2;\n"
-        "                uint q = (idx & 3u) << 2;\n"
-        "                float4 val(0.0f);\n"
-        "                if (j0 + r < p.d1) {\n"
-        "                    if (k0 + q + 4u <= p.d2) {\n"
-        "                        val = float4(*(device const packed_float4 *)(Xi + ulong(j0 + r) * p.d2 + k0 + q));\n"
-        "                    } else {\n"
-        "                        for (uint e = 0u; e < 4u; e++) {\n"
-        "                            if (k0 + q + e < p.d2) val[e] = Xi[ulong(j0 + r) * p.d2 + k0 + q + e];\n"
-        "                        }\n"
-        "                    }\n"
-        "                }\n"
-        "                *(threadgroup float4 *)(sa + r * 20u + q) = val;\n"
+        "        if (j0 + 64u <= p.d1 && r0 + 32u <= p.rank && p.d2 >= 16u) {\n"
+        "            device const float *ap0 = Xi + ulong(j0 + ar0) * p.d2 + aq;\n"
+        "            device const float *ap1 = ap0 + 16ul * p.d2;\n"
+        "            device const float *ap2 = ap0 + 32ul * p.d2;\n"
+        "            device const float *ap3 = ap0 + 48ul * p.d2;\n"
+        "            device const float *bp0 = C + ulong(br0) * p.rank + r0 + bq;\n"
+        "            device const float *bp1 = bp0 + 8ul * p.rank;\n"
+        "            float4 ra0 = float4(*(device const packed_float4 *)ap0);\n"
+        "            float4 ra1 = float4(*(device const packed_float4 *)ap1);\n"
+        "            float4 ra2 = float4(*(device const packed_float4 *)ap2);\n"
+        "            float4 ra3 = float4(*(device const packed_float4 *)ap3);\n"
+        "            float4 rb0 = float4(*(device const packed_float4 *)bp0);\n"
+        "            float4 rb1 = float4(*(device const packed_float4 *)bp1);\n"
+        "            *(threadgroup float4 *)(sm + ao0) = ra0;\n"
+        "            *(threadgroup float4 *)(sm + ao1) = ra1;\n"
+        "            *(threadgroup float4 *)(sm + ao2) = ra2;\n"
+        "            *(threadgroup float4 *)(sm + ao3) = ra3;\n"
+        "            *(threadgroup float4 *)(sm + bo0) = rb0;\n"
+        "            *(threadgroup float4 *)(sm + bo1) = rb1;\n"
+        "            threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "            uint cur = 0u;\n"
+        "            for (uint step = 0u; step + 1u < full_steps; step++) {\n"
+        "                ap0 += 16u; ap1 += 16u; ap2 += 16u; ap3 += 16u;\n"
+        "                bp0 += c_kstep; bp1 += c_kstep;\n"
+        "                ra0 = float4(*(device const packed_float4 *)ap0);\n"
+        "                ra1 = float4(*(device const packed_float4 *)ap1);\n"
+        "                ra2 = float4(*(device const packed_float4 *)ap2);\n"
+        "                ra3 = float4(*(device const packed_float4 *)ap3);\n"
+        "                rb0 = float4(*(device const packed_float4 *)bp0);\n"
+        "                rb1 = float4(*(device const packed_float4 *)bp1);\n"
+        "                threadgroup float *sc = sm + cur * stg_elems;\n"
+        "                MMA_64X64_STEP(sc, sc + 64u * 20u, 20u, 36u, sg_r, 0u);\n"
+        "                cur ^= 1u;\n"
+        "                threadgroup float *sn = sm + cur * stg_elems;\n"
+        "                *(threadgroup float4 *)(sn + ao0) = ra0;\n"
+        "                *(threadgroup float4 *)(sn + ao1) = ra1;\n"
+        "                *(threadgroup float4 *)(sn + ao2) = ra2;\n"
+        "                *(threadgroup float4 *)(sn + ao3) = ra3;\n"
+        "                *(threadgroup float4 *)(sn + bo0) = rb0;\n"
+        "                *(threadgroup float4 *)(sn + bo1) = rb1;\n"
+        "                threadgroup_barrier(mem_flags::mem_threadgroup);\n"
         "            }\n"
-        "            // 16x32 = 128 float4s -> 2 per thread\n"
-        "            for (uint v = 0u; v < 2u; v++) {\n"
-        "                uint idx = uint(tid) + v * 64u;\n"
-        "                uint r = idx >> 3;\n"
-        "                uint q = (idx & 7u) << 2;\n"
-        "                float4 val(0.0f);\n"
-        "                if (k0 + r < p.d2) {\n"
-        "                    if (r0 + q + 4u <= p.rank) {\n"
-        "                        val = float4(*(device const packed_float4 *)(C + ulong(k0 + r) * p.rank + r0 + q));\n"
-        "                    } else {\n"
-        "                        for (uint e = 0u; e < 4u; e++) {\n"
-        "                            if (r0 + q + e < p.rank) val[e] = C[ulong(k0 + r) * p.rank + r0 + q + e];\n"
-        "                        }\n"
+        "            {\n"
+        "                threadgroup float *sc = sm + cur * stg_elems;\n"
+        "                MMA_64X64_STEP(sc, sc + 64u * 20u, 20u, 36u, sg_r, 0u);\n"
+        "            }\n"
+        "            if (k_tail < p.d2) {\n"
+        "                threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "                for (uint v = 0u; v < 4u; v++) {\n"
+        "                    uint r = ar0 + v * 16u;\n"
+        "                    float4 val(0.0f);\n"
+        "                    for (uint e = 0u; e < 4u; e++) {\n"
+        "                        if (k_tail + aq + e < p.d2) val[e] = Xi[ulong(j0 + r) * p.d2 + k_tail + aq + e];\n"
         "                    }\n"
+        "                    *(threadgroup float4 *)(sm + r * 20u + aq) = val;\n"
         "                }\n"
-        "                *(threadgroup float4 *)(sb + r * 36u + q) = val;\n"
+        "                for (uint v = 0u; v < 2u; v++) {\n"
+        "                    uint r = br0 + v * 8u;\n"
+        "                    float4 val = (k_tail + r < p.d2)\n"
+        "                        ? float4(*(device const packed_float4 *)(C + ulong(k_tail + r) * p.rank + r0 + bq))\n"
+        "                        : float4(0.0f);\n"
+        "                    *(threadgroup float4 *)(sm + 64u * 20u + r * 36u + bq) = val;\n"
+        "                }\n"
+        "                threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "                MMA_64X64_STEP(sm, sm + 64u * 20u, 20u, 36u, sg_r, 0u);\n"
         "            }\n"
         "            threadgroup_barrier(mem_flags::mem_threadgroup);\n"
-        "            MMA_64X64_STEP(sa, sb, 20u, 36u, sg_r, 0u);\n"
-        "            threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "        } else {\n"
+        "            for (uint k0 = 0u; k0 < p.d2; k0 += 16u) {\n"
+        "                uint cur = (k0 >> 4) & 1u;\n"
+        "                threadgroup float *sa = sm + cur * stg_elems;\n"
+        "                threadgroup float *sb = sa + 64u * 20u;\n"
+        "                for (uint v = 0u; v < 4u; v++) {\n"
+        "                    uint idx = uint(tid) + v * 64u;\n"
+        "                    uint r = idx >> 2;\n"
+        "                    uint q = (idx & 3u) << 2;\n"
+        "                    float4 val(0.0f);\n"
+        "                    if (j0 + r < p.d1) {\n"
+        "                        if (k0 + q + 4u <= p.d2) {\n"
+        "                            val = float4(*(device const packed_float4 *)(Xi + ulong(j0 + r) * p.d2 + k0 + q));\n"
+        "                        } else {\n"
+        "                            for (uint e = 0u; e < 4u; e++) {\n"
+        "                                if (k0 + q + e < p.d2) val[e] = Xi[ulong(j0 + r) * p.d2 + k0 + q + e];\n"
+        "                            }\n"
+        "                        }\n"
+        "                    }\n"
+        "                    *(threadgroup float4 *)(sa + r * 20u + q) = val;\n"
+        "                }\n"
+        "                for (uint v = 0u; v < 2u; v++) {\n"
+        "                    uint idx = uint(tid) + v * 64u;\n"
+        "                    uint r = idx >> 3;\n"
+        "                    uint q = (idx & 7u) << 2;\n"
+        "                    float4 val(0.0f);\n"
+        "                    if (k0 + r < p.d2) {\n"
+        "                        if (r0 + q + 4u <= p.rank) {\n"
+        "                            val = float4(*(device const packed_float4 *)(C + ulong(k0 + r) * p.rank + r0 + q));\n"
+        "                        } else {\n"
+        "                            for (uint e = 0u; e < 4u; e++) {\n"
+        "                                if (r0 + q + e < p.rank) val[e] = C[ulong(k0 + r) * p.rank + r0 + q + e];\n"
+        "                            }\n"
+        "                        }\n"
+        "                    }\n"
+        "                    *(threadgroup float4 *)(sb + r * 36u + q) = val;\n"
+        "                }\n"
+        "                threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "                MMA_64X64_STEP(sa, sb, 20u, 36u, sg_r, 0u);\n"
+        "                threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "            }\n"
         "        }\n"
         "        const uint c_str = 36u;\n"
         "        simdgroup_store(c00, sm + (sg_r + 0u) * c_str + 0u, c_str);\n"
@@ -1422,17 +1748,20 @@ static NSString *tensor_mma_metal_source(void)
         "        if (r0 + my_col < p.rank) {\n"
         "            const uint jj_start = my_half * 32u;\n"
         "            const uint jj_end = min(jj_start + 32u, p.d1 - j0);\n"
+        "            device const float *bp = B + ulong(j0 + jj_start) * p.rank + r0 + my_col;\n"
+        "            threadgroup const float *sp = sm + jj_start * c_str + my_col;\n"
         "            for (uint jj = jj_start; jj < jj_end; jj++) {\n"
-        "                acc_m = fma(sm[jj * c_str + my_col],\n"
-        "                            B[ulong(j0 + jj) * p.rank + r0 + my_col], acc_m);\n"
+        "                acc_m = fma(*sp, *bp, acc_m);\n"
+        "                sp += c_str;\n"
+        "                bp += p.rank;\n"
         "            }\n"
         "        }\n"
         "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
         "    }\n"
-        "    red_buf[tid] = acc_m;\n"
+        "    sm[tid] = acc_m;\n"
         "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
         "    if (my_half == 0u && r0 + my_col < p.rank) {\n"
-        "        float tot = red_buf[my_col] + red_buf[my_col + 32u];\n"
+        "        float tot = sm[my_col] + sm[my_col + 32u];\n"
         "        if (p.j_splits == 1u) {\n"
         "            M_out[ulong(i) * p.rank + r0 + my_col] = tot;\n"
         "        } else {\n"
@@ -1616,6 +1945,468 @@ static NSString *tensor_mma_metal_source(void)
         "    }\n"
         "}\n"
         "\n"
+        "// Dedicated zero-branch fast-path kernels (b0/b1 ping-pong + interleaved\n"
+        "// kk=8 a-preload + 32-bit inner offsets + direct simdgroup_store, zero\n"
+        "// fallback branch register bloat).\n"
+        "#define MMA_64X64_PP(SA, SB, LDA, LDB, SGR, SGC) do { \\\n"
+        "    simdgroup_float8x8 a0, a1, a2, a3, b0, b1; \\\n"
+        "    simdgroup_load(a0, SA + (SGR + 0u) * LDA, LDA); \\\n"
+        "    simdgroup_load(a1, SA + (SGR + 8u) * LDA, LDA); \\\n"
+        "    simdgroup_load(a2, SA + (SGR + 16u) * LDA, LDA); \\\n"
+        "    simdgroup_load(a3, SA + (SGR + 24u) * LDA, LDA); \\\n"
+        "    simdgroup_load(b0, SB + (SGC + 0u), LDB); \\\n"
+        "    simdgroup_load(b1, SB + (SGC + 8u), LDB); \\\n"
+        "    simdgroup_multiply_accumulate(c00, a0, b0, c00); \\\n"
+        "    simdgroup_multiply_accumulate(c10, a1, b0, c10); \\\n"
+        "    simdgroup_multiply_accumulate(c20, a2, b0, c20); \\\n"
+        "    simdgroup_multiply_accumulate(c30, a3, b0, c30); \\\n"
+        "    simdgroup_load(b0, SB + (SGC + 16u), LDB); \\\n"
+        "    simdgroup_multiply_accumulate(c01, a0, b1, c01); \\\n"
+        "    simdgroup_multiply_accumulate(c11, a1, b1, c11); \\\n"
+        "    simdgroup_multiply_accumulate(c21, a2, b1, c21); \\\n"
+        "    simdgroup_multiply_accumulate(c31, a3, b1, c31); \\\n"
+        "    simdgroup_load(b1, SB + (SGC + 24u), LDB); \\\n"
+        "    simdgroup_multiply_accumulate(c02, a0, b0, c02); \\\n"
+        "    simdgroup_multiply_accumulate(c12, a1, b0, c12); \\\n"
+        "    simdgroup_multiply_accumulate(c22, a2, b0, c22); \\\n"
+        "    simdgroup_multiply_accumulate(c32, a3, b0, c32); \\\n"
+        "    simdgroup_multiply_accumulate(c03, a0, b1, c03); \\\n"
+        "    simdgroup_load(a0, SA + (SGR + 0u) * LDA + 8u, LDA); \\\n"
+        "    simdgroup_multiply_accumulate(c13, a1, b1, c13); \\\n"
+        "    simdgroup_load(a1, SA + (SGR + 8u) * LDA + 8u, LDA); \\\n"
+        "    simdgroup_multiply_accumulate(c23, a2, b1, c23); \\\n"
+        "    simdgroup_load(a2, SA + (SGR + 16u) * LDA + 8u, LDA); \\\n"
+        "    simdgroup_multiply_accumulate(c33, a3, b1, c33); \\\n"
+        "    simdgroup_load(a3, SA + (SGR + 24u) * LDA + 8u, LDA); \\\n"
+        "    simdgroup_load(b0, SB + 8u * LDB + (SGC + 0u), LDB); \\\n"
+        "    simdgroup_load(b1, SB + 8u * LDB + (SGC + 8u), LDB); \\\n"
+        "    simdgroup_multiply_accumulate(c00, a0, b0, c00); \\\n"
+        "    simdgroup_multiply_accumulate(c10, a1, b0, c10); \\\n"
+        "    simdgroup_multiply_accumulate(c20, a2, b0, c20); \\\n"
+        "    simdgroup_multiply_accumulate(c30, a3, b0, c30); \\\n"
+        "    simdgroup_load(b0, SB + 8u * LDB + (SGC + 16u), LDB); \\\n"
+        "    simdgroup_multiply_accumulate(c01, a0, b1, c01); \\\n"
+        "    simdgroup_multiply_accumulate(c11, a1, b1, c11); \\\n"
+        "    simdgroup_multiply_accumulate(c21, a2, b1, c21); \\\n"
+        "    simdgroup_multiply_accumulate(c31, a3, b1, c31); \\\n"
+        "    simdgroup_load(b1, SB + 8u * LDB + (SGC + 24u), LDB); \\\n"
+        "    simdgroup_multiply_accumulate(c02, a0, b0, c02); \\\n"
+        "    simdgroup_multiply_accumulate(c12, a1, b0, c12); \\\n"
+        "    simdgroup_multiply_accumulate(c22, a2, b0, c22); \\\n"
+        "    simdgroup_multiply_accumulate(c32, a3, b0, c32); \\\n"
+        "    simdgroup_multiply_accumulate(c03, a0, b1, c03); \\\n"
+        "    simdgroup_multiply_accumulate(c13, a1, b1, c13); \\\n"
+        "    simdgroup_multiply_accumulate(c23, a2, b1, c23); \\\n"
+        "    simdgroup_multiply_accumulate(c33, a3, b1, c33); \\\n"
+        "} while (0)\n"
+        "\n"
+        "#define MMA_32X32_PP(SA, SB, LDA, LDB, SGR, SGC) do { \\\n"
+        "    simdgroup_float8x8 a0, a1, b0, b1; \\\n"
+        "    simdgroup_load(a0, SA + (SGR + 0u) * LDA, LDA); \\\n"
+        "    simdgroup_load(a1, SA + (SGR + 8u) * LDA, LDA); \\\n"
+        "    simdgroup_load(b0, SB + (SGC + 0u), LDB); \\\n"
+        "    simdgroup_load(b1, SB + (SGC + 8u), LDB); \\\n"
+        "    simdgroup_multiply_accumulate(c00, a0, b0, c00); \\\n"
+        "    simdgroup_multiply_accumulate(c10, a1, b0, c10); \\\n"
+        "    simdgroup_multiply_accumulate(c01, a0, b1, c01); \\\n"
+        "    simdgroup_load(a0, SA + (SGR + 0u) * LDA + 8u, LDA); \\\n"
+        "    simdgroup_multiply_accumulate(c11, a1, b1, c11); \\\n"
+        "    simdgroup_load(a1, SA + (SGR + 8u) * LDA + 8u, LDA); \\\n"
+        "    simdgroup_load(b0, SB + 8u * LDB + (SGC + 0u), LDB); \\\n"
+        "    simdgroup_load(b1, SB + 8u * LDB + (SGC + 8u), LDB); \\\n"
+        "    simdgroup_multiply_accumulate(c00, a0, b0, c00); \\\n"
+        "    simdgroup_multiply_accumulate(c10, a1, b0, c10); \\\n"
+        "    simdgroup_multiply_accumulate(c01, a0, b1, c01); \\\n"
+        "    simdgroup_multiply_accumulate(c11, a1, b1, c11); \\\n"
+        "} while (0)\n"
+        "\n"
+        "kernel void bmm_64x64_fast_f32(device const float *A_all [[buffer(0)]],\n"
+        "                               device const float *B_all [[buffer(1)]],\n"
+        "                               device float *C_all [[buffer(2)]],\n"
+        "                               constant BmmP &p [[buffer(3)]],\n"
+        "                               uint2 tgp [[threadgroup_position_in_grid]],\n"
+        "                               ushort tid [[thread_index_in_threadgroup]],\n"
+        "                               ushort sg [[simdgroup_index_in_threadgroup]]) {\n"
+        "    threadgroup float4 sm_vec[1184];\n"
+        "    threadgroup float *sm = (threadgroup float *)sm_vec;\n"
+        "    const uint b_idx = p.b_start + tgp.y;\n"
+        "    const uint a_b = (p.b_div > 1u) ? (b_idx / p.b_div) : b_idx;\n"
+        "    device const float *A = A_all + ulong(a_b) * p.stride_a;\n"
+        "    device const float *B = B_all + ulong(b_idx) * p.stride_b;\n"
+        "    device float *C = C_all + ulong(b_idx) * p.stride_c;\n"
+        "\n"
+        "    uint2 rc = swizzle_tile(tgp.x, p.tiles_m, p.tiles_n, p.swizzle);\n"
+        "    const uint r0 = p.m_start + rc.x * 64u;\n"
+        "    const uint c0 = rc.y * 64u;\n"
+        "    const uint sg_r = (uint(sg) >> 1) * 32u;\n"
+        "    const uint sg_c = (uint(sg) & 1u) * 32u;\n"
+        "\n"
+        "    simdgroup_float8x8 c00(0.0f), c01(0.0f), c02(0.0f), c03(0.0f);\n"
+        "    simdgroup_float8x8 c10(0.0f), c11(0.0f), c12(0.0f), c13(0.0f);\n"
+        "    simdgroup_float8x8 c20(0.0f), c21(0.0f), c22(0.0f), c23(0.0f);\n"
+        "    simdgroup_float8x8 c30(0.0f), c31(0.0f), c32(0.0f), c33(0.0f);\n"
+        "\n"
+        "    const uint stg_elems = 64u * 20u + 16u * 68u;\n"
+        "    const uint a0_idx = uint(tid), a1_idx = uint(tid) + 128u;\n"
+        "    const uint ar0 = a0_idx >> 2, aq0 = (a0_idx & 3u) << 2;\n"
+        "    const uint ar1 = a1_idx >> 2, aq1 = (a1_idx & 3u) << 2;\n"
+        "    device const float *ap0 = A + (r0 + ar0) * p.lda + aq0;\n"
+        "    device const float *ap1 = A + (r0 + ar1) * p.lda + aq1;\n"
+        "    const uint ao0 = ar0 * 20u + aq0, ao1 = ar1 * 20u + aq1;\n"
+        "\n"
+        "    const uint br0 = a0_idx >> 4, bq0 = (a0_idx & 15u) << 2;\n"
+        "    const uint br1 = a1_idx >> 4, bq1 = (a1_idx & 15u) << 2;\n"
+        "    device const float *bp0 = B + br0 * p.ldb + c0 + bq0;\n"
+        "    device const float *bp1 = B + br1 * p.ldb + c0 + bq1;\n"
+        "    const uint bo0 = 64u * 20u + br0 * 68u + bq0;\n"
+        "    const uint bo1 = 64u * 20u + br1 * 68u + bq1;\n"
+        "    const uint b_kstep = 16u * p.ldb;\n"
+        "\n"
+        "    float4 ra0 = *(device const float4 *)ap0;\n"
+        "    float4 ra1 = *(device const float4 *)ap1;\n"
+        "    float4 rb0 = *(device const float4 *)bp0;\n"
+        "    float4 rb1 = *(device const float4 *)bp1;\n"
+        "    *(threadgroup float4 *)(sm + ao0) = ra0;\n"
+        "    *(threadgroup float4 *)(sm + ao1) = ra1;\n"
+        "    *(threadgroup float4 *)(sm + bo0) = rb0;\n"
+        "    *(threadgroup float4 *)(sm + bo1) = rb1;\n"
+        "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "\n"
+        "    const uint full_steps = p.k >> 4;\n"
+        "    uint cur = 0u;\n"
+        "    for (uint step = 1u; step < full_steps; step++) {\n"
+        "        ap0 += 16u; ap1 += 16u;\n"
+        "        bp0 += b_kstep; bp1 += b_kstep;\n"
+        "        ra0 = *(device const float4 *)ap0;\n"
+        "        ra1 = *(device const float4 *)ap1;\n"
+        "        rb0 = *(device const float4 *)bp0;\n"
+        "        rb1 = *(device const float4 *)bp1;\n"
+        "        threadgroup float *sc = sm + cur * stg_elems;\n"
+        "        MMA_64X64_PP(sc, sc + 64u * 20u, 20u, 68u, sg_r, sg_c);\n"
+        "        cur ^= 1u;\n"
+        "        threadgroup float *sn = sm + cur * stg_elems;\n"
+        "        *(threadgroup float4 *)(sn + ao0) = ra0;\n"
+        "        *(threadgroup float4 *)(sn + ao1) = ra1;\n"
+        "        *(threadgroup float4 *)(sn + bo0) = rb0;\n"
+        "        *(threadgroup float4 *)(sn + bo1) = rb1;\n"
+        "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "    }\n"
+        "    {\n"
+        "        threadgroup float *sc = sm + cur * stg_elems;\n"
+        "        MMA_64X64_PP(sc, sc + 64u * 20u, 20u, 68u, sg_r, sg_c);\n"
+        "    }\n"
+        "    device float *cd = C + (r0 + sg_r) * p.ldc + c0 + sg_c;\n"
+        "    const uint ls = p.ldc;\n"
+        "    simdgroup_store(c00, cd + 0u * ls + 0u, ls);\n"
+        "    simdgroup_store(c01, cd + 0u * ls + 8u, ls);\n"
+        "    simdgroup_store(c02, cd + 0u * ls + 16u, ls);\n"
+        "    simdgroup_store(c03, cd + 0u * ls + 24u, ls);\n"
+        "    simdgroup_store(c10, cd + 8u * ls + 0u, ls);\n"
+        "    simdgroup_store(c11, cd + 8u * ls + 8u, ls);\n"
+        "    simdgroup_store(c12, cd + 8u * ls + 16u, ls);\n"
+        "    simdgroup_store(c13, cd + 8u * ls + 24u, ls);\n"
+        "    simdgroup_store(c20, cd + 16u * ls + 0u, ls);\n"
+        "    simdgroup_store(c21, cd + 16u * ls + 8u, ls);\n"
+        "    simdgroup_store(c22, cd + 16u * ls + 16u, ls);\n"
+        "    simdgroup_store(c23, cd + 16u * ls + 24u, ls);\n"
+        "    simdgroup_store(c30, cd + 24u * ls + 0u, ls);\n"
+        "    simdgroup_store(c31, cd + 24u * ls + 8u, ls);\n"
+        "    simdgroup_store(c32, cd + 24u * ls + 16u, ls);\n"
+        "    simdgroup_store(c33, cd + 24u * ls + 24u, ls);\n"
+        "}\n"
+        "\n"
+        "kernel void bmm_32x32_fast_f32(device const float *A_all [[buffer(0)]],\n"
+        "                               device const float *B_all [[buffer(1)]],\n"
+        "                               device float *C_all [[buffer(2)]],\n"
+        "                               constant BmmP &p [[buffer(3)]],\n"
+        "                               uint2 tgp [[threadgroup_position_in_grid]],\n"
+        "                               ushort tid [[thread_index_in_threadgroup]],\n"
+        "                               ushort sg [[simdgroup_index_in_threadgroup]]) {\n"
+        "    threadgroup float4 sm_vec[608];\n"
+        "    threadgroup float *sm = (threadgroup float *)sm_vec;\n"
+        "    const uint b_idx = p.b_start + tgp.y;\n"
+        "    const uint a_b = (p.b_div > 1u) ? (b_idx / p.b_div) : b_idx;\n"
+        "    device const float *A = A_all + ulong(a_b) * p.stride_a;\n"
+        "    device const float *B = B_all + ulong(b_idx) * p.stride_b;\n"
+        "    device float *C = C_all + ulong(b_idx) * p.stride_c;\n"
+        "\n"
+        "    uint2 rc = swizzle_tile(tgp.x, p.tiles_m, p.tiles_n, p.swizzle);\n"
+        "    const uint r0 = p.m_start + rc.x * 32u;\n"
+        "    const uint c0 = rc.y * 32u;\n"
+        "    const uint sg_r = (uint(sg) >> 1) * 16u;\n"
+        "    const uint sg_c = (uint(sg) & 1u) * 16u;\n"
+        "\n"
+        "    simdgroup_float8x8 c00(0.0f), c01(0.0f), c10(0.0f), c11(0.0f);\n"
+        "    const uint stg_elems = 32u * 20u + 16u * 36u;\n"
+        "    const uint ar = uint(tid) >> 2, aq = (uint(tid) & 3u) << 2;\n"
+        "    const uint br = uint(tid) >> 3, bq = (uint(tid) & 7u) << 2;\n"
+        "    device const float *ap = A + (r0 + ar) * p.lda + aq;\n"
+        "    device const float *bp = B + br * p.ldb + c0 + bq;\n"
+        "    const uint ao = ar * 20u + aq;\n"
+        "    const uint bo = 32u * 20u + br * 36u + bq;\n"
+        "    const uint b_kstep = 16u * p.ldb;\n"
+        "\n"
+        "    float4 ra = *(device const float4 *)ap;\n"
+        "    float4 rb = *(device const float4 *)bp;\n"
+        "    *(threadgroup float4 *)(sm + ao) = ra;\n"
+        "    *(threadgroup float4 *)(sm + bo) = rb;\n"
+        "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "\n"
+        "    const uint full_steps = p.k >> 4;\n"
+        "    uint cur = 0u;\n"
+        "    for (uint step = 1u; step < full_steps; step++) {\n"
+        "        ap += 16u; bp += b_kstep;\n"
+        "        ra = *(device const float4 *)ap;\n"
+        "        rb = *(device const float4 *)bp;\n"
+        "        threadgroup float *sc = sm + cur * stg_elems;\n"
+        "        MMA_32X32_PP(sc, sc + 32u * 20u, 20u, 36u, sg_r, sg_c);\n"
+        "        cur ^= 1u;\n"
+        "        threadgroup float *sn = sm + cur * stg_elems;\n"
+        "        *(threadgroup float4 *)(sn + ao) = ra;\n"
+        "        *(threadgroup float4 *)(sn + bo) = rb;\n"
+        "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "    }\n"
+        "    {\n"
+        "        threadgroup float *sc = sm + cur * stg_elems;\n"
+        "        MMA_32X32_PP(sc, sc + 32u * 20u, 20u, 36u, sg_r, sg_c);\n"
+        "    }\n"
+        "    device float *cd = C + (r0 + sg_r) * p.ldc + c0 + sg_c;\n"
+        "    const uint ls = p.ldc;\n"
+        "    simdgroup_store(c00, cd + 0u * ls + 0u, ls);\n"
+        "    simdgroup_store(c01, cd + 0u * ls + 8u, ls);\n"
+        "    simdgroup_store(c10, cd + 8u * ls + 0u, ls);\n"
+        "    simdgroup_store(c11, cd + 8u * ls + 8u, ls);\n"
+        "}\n"
+        "\n"
+        "kernel void mttkrp_mode0_64x64_fast(device const float *X [[buffer(0)]],\n"
+        "                                    device const float *B [[buffer(1)]],\n"
+        "                                    device const float *C [[buffer(2)]],\n"
+        "                                    device float *M_out [[buffer(3)]],\n"
+        "                                    constant MttkrpP &p [[buffer(4)]],\n"
+        "                                    uint3 tgp [[threadgroup_position_in_grid]],\n"
+        "                                    ushort tid [[thread_index_in_threadgroup]],\n"
+        "                                    ushort sg [[simdgroup_index_in_threadgroup]]) {\n"
+        "    threadgroup float4 sm_vec[1184];\n"
+        "    threadgroup float *sm = (threadgroup float *)sm_vec;\n"
+        "    const uint r0 = tgp.x * 64u;\n"
+        "    const uint i = p.r_start + tgp.y;\n"
+        "    const uint js = tgp.z;\n"
+        "    device const float *Xi = X + ulong(i) * ulong(p.d1) * ulong(p.d2);\n"
+        "    const uint j_blocks = p.d1 >> 6;\n"
+        "    const uint jb_lo = (j_blocks * js) / p.j_splits;\n"
+        "    const uint jb_hi = (j_blocks * (js + 1u)) / p.j_splits;\n"
+        "    const uint sg_r = (uint(sg) >> 1) * 32u;\n"
+        "    const uint sg_c = (uint(sg) & 1u) * 32u;\n"
+        "    const uint stg_elems = 64u * 20u + 16u * 68u;\n"
+        "    const uint my_col = uint(tid) & 63u;\n"
+        "    const uint my_half = uint(tid) >> 6;\n"
+        "    const uint a0_idx = uint(tid), a1_idx = uint(tid) + 128u;\n"
+        "    const uint ar0 = a0_idx >> 2, aq0 = (a0_idx & 3u) << 2;\n"
+        "    const uint ar1 = a1_idx >> 2, aq1 = (a1_idx & 3u) << 2;\n"
+        "    const uint ao0 = ar0 * 20u + aq0, ao1 = ar1 * 20u + aq1;\n"
+        "    const uint br0 = a0_idx >> 4, bq0 = (a0_idx & 15u) << 2;\n"
+        "    const uint br1 = a1_idx >> 4, bq1 = (a1_idx & 15u) << 2;\n"
+        "    const uint bo0 = 64u * 20u + br0 * 68u + bq0;\n"
+        "    const uint bo1 = 64u * 20u + br1 * 68u + bq1;\n"
+        "    const uint c_kstep = 16u * p.rank;\n"
+        "    const uint full_steps = p.d2 >> 4;\n"
+        "    float acc_m = 0.0f;\n"
+        "    for (uint jb = jb_lo; jb < jb_hi; jb++) {\n"
+        "        const uint j0 = jb << 6;\n"
+        "        simdgroup_float8x8 c00(0.0f), c01(0.0f), c02(0.0f), c03(0.0f);\n"
+        "        simdgroup_float8x8 c10(0.0f), c11(0.0f), c12(0.0f), c13(0.0f);\n"
+        "        simdgroup_float8x8 c20(0.0f), c21(0.0f), c22(0.0f), c23(0.0f);\n"
+        "        simdgroup_float8x8 c30(0.0f), c31(0.0f), c32(0.0f), c33(0.0f);\n"
+        "        device const float *ap0 = Xi + (j0 + ar0) * p.d2 + aq0;\n"
+        "        device const float *ap1 = Xi + (j0 + ar1) * p.d2 + aq1;\n"
+        "        device const float *bp0 = C + br0 * p.rank + r0 + bq0;\n"
+        "        device const float *bp1 = C + br1 * p.rank + r0 + bq1;\n"
+        "        float4 ra0 = float4(*(device const packed_float4 *)ap0);\n"
+        "        float4 ra1 = float4(*(device const packed_float4 *)ap1);\n"
+        "        float4 rb0 = float4(*(device const packed_float4 *)bp0);\n"
+        "        float4 rb1 = float4(*(device const packed_float4 *)bp1);\n"
+        "        *(threadgroup float4 *)(sm + ao0) = ra0;\n"
+        "        *(threadgroup float4 *)(sm + ao1) = ra1;\n"
+        "        *(threadgroup float4 *)(sm + bo0) = rb0;\n"
+        "        *(threadgroup float4 *)(sm + bo1) = rb1;\n"
+        "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "        uint cur = 0u;\n"
+        "        for (uint step = 1u; step < full_steps; step++) {\n"
+        "            ap0 += 16u; ap1 += 16u;\n"
+        "            bp0 += c_kstep; bp1 += c_kstep;\n"
+        "            ra0 = float4(*(device const packed_float4 *)ap0);\n"
+        "            ra1 = float4(*(device const packed_float4 *)ap1);\n"
+        "            rb0 = float4(*(device const packed_float4 *)bp0);\n"
+        "            rb1 = float4(*(device const packed_float4 *)bp1);\n"
+        "            threadgroup float *sc = sm + cur * stg_elems;\n"
+        "            MMA_64X64_PP(sc, sc + 64u * 20u, 20u, 68u, sg_r, sg_c);\n"
+        "            cur ^= 1u;\n"
+        "            threadgroup float *sn = sm + cur * stg_elems;\n"
+        "            *(threadgroup float4 *)(sn + ao0) = ra0;\n"
+        "            *(threadgroup float4 *)(sn + ao1) = ra1;\n"
+        "            *(threadgroup float4 *)(sn + bo0) = rb0;\n"
+        "            *(threadgroup float4 *)(sn + bo1) = rb1;\n"
+        "            threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "        }\n"
+        "        {\n"
+        "            threadgroup float *sc = sm + cur * stg_elems;\n"
+        "            MMA_64X64_PP(sc, sc + 64u * 20u, 20u, 68u, sg_r, sg_c);\n"
+        "        }\n"
+        "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "        const uint c_str = 68u;\n"
+        "        simdgroup_store(c00, sm + (sg_r + 0u) * c_str + (sg_c + 0u), c_str);\n"
+        "        simdgroup_store(c01, sm + (sg_r + 0u) * c_str + (sg_c + 8u), c_str);\n"
+        "        simdgroup_store(c02, sm + (sg_r + 0u) * c_str + (sg_c + 16u), c_str);\n"
+        "        simdgroup_store(c03, sm + (sg_r + 0u) * c_str + (sg_c + 24u), c_str);\n"
+        "        simdgroup_store(c10, sm + (sg_r + 8u) * c_str + (sg_c + 0u), c_str);\n"
+        "        simdgroup_store(c11, sm + (sg_r + 8u) * c_str + (sg_c + 8u), c_str);\n"
+        "        simdgroup_store(c12, sm + (sg_r + 8u) * c_str + (sg_c + 16u), c_str);\n"
+        "        simdgroup_store(c13, sm + (sg_r + 8u) * c_str + (sg_c + 24u), c_str);\n"
+        "        simdgroup_store(c20, sm + (sg_r + 16u) * c_str + (sg_c + 0u), c_str);\n"
+        "        simdgroup_store(c21, sm + (sg_r + 16u) * c_str + (sg_c + 8u), c_str);\n"
+        "        simdgroup_store(c22, sm + (sg_r + 16u) * c_str + (sg_c + 16u), c_str);\n"
+        "        simdgroup_store(c23, sm + (sg_r + 16u) * c_str + (sg_c + 24u), c_str);\n"
+        "        simdgroup_store(c30, sm + (sg_r + 24u) * c_str + (sg_c + 0u), c_str);\n"
+        "        simdgroup_store(c31, sm + (sg_r + 24u) * c_str + (sg_c + 8u), c_str);\n"
+        "        simdgroup_store(c32, sm + (sg_r + 24u) * c_str + (sg_c + 16u), c_str);\n"
+        "        simdgroup_store(c33, sm + (sg_r + 24u) * c_str + (sg_c + 24u), c_str);\n"
+        "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "        const uint jj_start = my_half * 32u;\n"
+        "        device const float *bp = B + (j0 + jj_start) * p.rank + r0 + my_col;\n"
+        "        threadgroup const float *sp = sm + jj_start * c_str + my_col;\n"
+        "        for (uint jj = 0u; jj < 32u; jj++) {\n"
+        "            acc_m = fma(*sp, *bp, acc_m);\n"
+        "            sp += c_str;\n"
+        "            bp += p.rank;\n"
+        "        }\n"
+        "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "    }\n"
+        "    sm[tid] = acc_m;\n"
+        "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "    if (my_half == 0u) {\n"
+        "        float tot = sm[my_col] + sm[my_col + 64u];\n"
+        "        if (p.j_splits == 1u) {\n"
+        "            M_out[ulong(i) * p.rank + r0 + my_col] = tot;\n"
+        "        } else {\n"
+        "            ulong out_rows = ulong(p.r_end - p.r_start);\n"
+        "            M_out[(ulong(js) * out_rows + ulong(i - p.r_start)) * p.rank + r0 + my_col] = tot;\n"
+        "        }\n"
+        "    }\n"
+        "}\n"
+        "\n"
+        "kernel void mttkrp_mode0_64x32_fast(device const float *X [[buffer(0)]],\n"
+        "                                    device const float *B [[buffer(1)]],\n"
+        "                                    device const float *C [[buffer(2)]],\n"
+        "                                    device float *M_out [[buffer(3)]],\n"
+        "                                    constant MttkrpP &p [[buffer(4)]],\n"
+        "                                    uint3 tgp [[threadgroup_position_in_grid]],\n"
+        "                                    ushort tid [[thread_index_in_threadgroup]],\n"
+        "                                    ushort sg [[simdgroup_index_in_threadgroup]]) {\n"
+        "    threadgroup float4 sm_vec[928];\n"
+        "    threadgroup float *sm = (threadgroup float *)sm_vec;\n"
+        "    const uint r0 = tgp.x * 32u;\n"
+        "    const uint i = p.r_start + tgp.y;\n"
+        "    const uint js = tgp.z;\n"
+        "    device const float *Xi = X + ulong(i) * ulong(p.d1) * ulong(p.d2);\n"
+        "    const uint j_blocks = p.d1 >> 6;\n"
+        "    const uint jb_lo = (j_blocks * js) / p.j_splits;\n"
+        "    const uint jb_hi = (j_blocks * (js + 1u)) / p.j_splits;\n"
+        "    const uint sg_r = uint(sg) * 32u;\n"
+        "    const uint stg_elems = 64u * 20u + 16u * 36u;\n"
+        "    const uint my_col = uint(tid) & 31u;\n"
+        "    const uint my_half = uint(tid) >> 5;\n"
+        "    const uint ar0 = uint(tid) >> 2, aq = (uint(tid) & 3u) << 2;\n"
+        "    const uint ao0 = ar0 * 20u + aq;\n"
+        "    const uint br0 = uint(tid) >> 3, bq = (uint(tid) & 7u) << 2;\n"
+        "    const uint bo0 = 64u * 20u + br0 * 36u + bq;\n"
+        "    const uint a_rstep = 16u * p.d2;\n"
+        "    const uint b_rstep = 8u * p.rank;\n"
+        "    const uint c_kstep = 16u * p.rank;\n"
+        "    const uint full_steps = p.d2 >> 4;\n"
+        "    float acc_m = 0.0f;\n"
+        "    for (uint jb = jb_lo; jb < jb_hi; jb++) {\n"
+        "        const uint j0 = jb << 6;\n"
+        "        simdgroup_float8x8 c00(0.0f), c01(0.0f), c02(0.0f), c03(0.0f);\n"
+        "        simdgroup_float8x8 c10(0.0f), c11(0.0f), c12(0.0f), c13(0.0f);\n"
+        "        simdgroup_float8x8 c20(0.0f), c21(0.0f), c22(0.0f), c23(0.0f);\n"
+        "        simdgroup_float8x8 c30(0.0f), c31(0.0f), c32(0.0f), c33(0.0f);\n"
+        "        device const float *ap = Xi + (j0 + ar0) * p.d2 + aq;\n"
+        "        device const float *bp = C + br0 * p.rank + r0 + bq;\n"
+        "        *(threadgroup float4 *)(sm + ao0) = float4(*(device const packed_float4 *)ap);\n"
+        "        *(threadgroup float4 *)(sm + ao0 + 16u * 20u) = float4(*(device const packed_float4 *)(ap + a_rstep));\n"
+        "        *(threadgroup float4 *)(sm + ao0 + 32u * 20u) = float4(*(device const packed_float4 *)(ap + 2u * a_rstep));\n"
+        "        *(threadgroup float4 *)(sm + ao0 + 48u * 20u) = float4(*(device const packed_float4 *)(ap + 3u * a_rstep));\n"
+        "        *(threadgroup float4 *)(sm + bo0) = float4(*(device const packed_float4 *)bp);\n"
+        "        *(threadgroup float4 *)(sm + bo0 + 8u * 36u) = float4(*(device const packed_float4 *)(bp + b_rstep));\n"
+        "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "        uint cur = 0u;\n"
+        "        for (uint step = 1u; step < full_steps; step++) {\n"
+        "            ap += 16u;\n"
+        "            bp += c_kstep;\n"
+        "            float4 ra0 = float4(*(device const packed_float4 *)ap);\n"
+        "            float4 ra1 = float4(*(device const packed_float4 *)(ap + a_rstep));\n"
+        "            float4 ra2 = float4(*(device const packed_float4 *)(ap + 2u * a_rstep));\n"
+        "            float4 ra3 = float4(*(device const packed_float4 *)(ap + 3u * a_rstep));\n"
+        "            float4 rb0 = float4(*(device const packed_float4 *)bp);\n"
+        "            float4 rb1 = float4(*(device const packed_float4 *)(bp + b_rstep));\n"
+        "            threadgroup float *sc = sm + cur * stg_elems;\n"
+        "            MMA_64X64_PP(sc, sc + 64u * 20u, 20u, 36u, sg_r, 0u);\n"
+        "            cur ^= 1u;\n"
+        "            threadgroup float *sn = sm + cur * stg_elems;\n"
+        "            *(threadgroup float4 *)(sn + ao0) = ra0;\n"
+        "            *(threadgroup float4 *)(sn + ao0 + 16u * 20u) = ra1;\n"
+        "            *(threadgroup float4 *)(sn + ao0 + 32u * 20u) = ra2;\n"
+        "            *(threadgroup float4 *)(sn + ao0 + 48u * 20u) = ra3;\n"
+        "            *(threadgroup float4 *)(sn + bo0) = rb0;\n"
+        "            *(threadgroup float4 *)(sn + bo0 + 8u * 36u) = rb1;\n"
+        "            threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "        }\n"
+        "        {\n"
+        "            threadgroup float *sc = sm + cur * stg_elems;\n"
+        "            MMA_64X64_PP(sc, sc + 64u * 20u, 20u, 36u, sg_r, 0u);\n"
+        "        }\n"
+        "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "        const uint c_str = 36u;\n"
+        "        simdgroup_store(c00, sm + (sg_r + 0u) * c_str + 0u, c_str);\n"
+        "        simdgroup_store(c01, sm + (sg_r + 0u) * c_str + 8u, c_str);\n"
+        "        simdgroup_store(c02, sm + (sg_r + 0u) * c_str + 16u, c_str);\n"
+        "        simdgroup_store(c03, sm + (sg_r + 0u) * c_str + 24u, c_str);\n"
+        "        simdgroup_store(c10, sm + (sg_r + 8u) * c_str + 0u, c_str);\n"
+        "        simdgroup_store(c11, sm + (sg_r + 8u) * c_str + 8u, c_str);\n"
+        "        simdgroup_store(c12, sm + (sg_r + 8u) * c_str + 16u, c_str);\n"
+        "        simdgroup_store(c13, sm + (sg_r + 8u) * c_str + 24u, c_str);\n"
+        "        simdgroup_store(c20, sm + (sg_r + 16u) * c_str + 0u, c_str);\n"
+        "        simdgroup_store(c21, sm + (sg_r + 16u) * c_str + 8u, c_str);\n"
+        "        simdgroup_store(c22, sm + (sg_r + 16u) * c_str + 16u, c_str);\n"
+        "        simdgroup_store(c23, sm + (sg_r + 16u) * c_str + 24u, c_str);\n"
+        "        simdgroup_store(c30, sm + (sg_r + 24u) * c_str + 0u, c_str);\n"
+        "        simdgroup_store(c31, sm + (sg_r + 24u) * c_str + 8u, c_str);\n"
+        "        simdgroup_store(c32, sm + (sg_r + 24u) * c_str + 16u, c_str);\n"
+        "        simdgroup_store(c33, sm + (sg_r + 24u) * c_str + 24u, c_str);\n"
+        "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "        const uint jj_start = my_half * 32u;\n"
+        "        device const float *bp2 = B + (j0 + jj_start) * p.rank + r0 + my_col;\n"
+        "        threadgroup const float *sp = sm + jj_start * c_str + my_col;\n"
+        "        for (uint jj = 0u; jj < 32u; jj++) {\n"
+        "            acc_m = fma(*sp, *bp2, acc_m);\n"
+        "            sp += c_str;\n"
+        "            bp2 += p.rank;\n"
+        "        }\n"
+        "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "    }\n"
+        "    sm[tid] = acc_m;\n"
+        "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "    if (my_half == 0u) {\n"
+        "        float tot = sm[my_col] + sm[my_col + 32u];\n"
+        "        if (p.j_splits == 1u) {\n"
+        "            M_out[ulong(i) * p.rank + r0 + my_col] = tot;\n"
+        "        } else {\n"
+        "            ulong out_rows = ulong(p.r_end - p.r_start);\n"
+        "            M_out[(ulong(js) * out_rows + ulong(i - p.r_start)) * p.rank + r0 + my_col] = tot;\n"
+        "        }\n"
+        "    }\n"
+        "}\n"
+        "\n"
         "kernel void mttkrp_reduce_f32(device const float *part [[buffer(0)]],\n"
         "                              device float *M_out [[buffer(1)]],\n"
         "                              constant MttkrpP &p [[buffer(2)]],\n"
@@ -1657,11 +2448,15 @@ typedef struct tensor_gpu_cache {
     id<MTLComputePipelineState> perm_gen_f64;
     id<MTLComputePipelineState> axpby_f32;
     id<MTLComputePipelineState> bmm_64x64_f32;
+    id<MTLComputePipelineState> bmm_64x64_fast_f32;
     id<MTLComputePipelineState> bmm_32x32_f32;
+    id<MTLComputePipelineState> bmm_32x32_fast_f32;
     id<MTLComputePipelineState> bmm_64x64_f16;
     id<MTLComputePipelineState> bmm_32x32_f16;
     id<MTLComputePipelineState> mttkrp_mode0_64x64;
+    id<MTLComputePipelineState> mttkrp_mode0_64x64_fast;
     id<MTLComputePipelineState> mttkrp_mode0_64x32;
+    id<MTLComputePipelineState> mttkrp_mode0_64x32_fast;
     id<MTLComputePipelineState> mttkrp_mode1_32x32;
     id<MTLComputePipelineState> mttkrp_mode2_32x32;
     id<MTLComputePipelineState> mttkrp_reduce_f32;
@@ -1692,11 +2487,15 @@ static void clear_tensor_cache(tensor_gpu_cache *c)
     c->perm_gen_f64 = nil;
     c->axpby_f32 = nil;
     c->bmm_64x64_f32 = nil;
+    c->bmm_64x64_fast_f32 = nil;
     c->bmm_32x32_f32 = nil;
+    c->bmm_32x32_fast_f32 = nil;
     c->bmm_64x64_f16 = nil;
     c->bmm_32x32_f16 = nil;
     c->mttkrp_mode0_64x64 = nil;
+    c->mttkrp_mode0_64x64_fast = nil;
     c->mttkrp_mode0_64x32 = nil;
+    c->mttkrp_mode0_64x32_fast = nil;
     c->mttkrp_mode1_32x32 = nil;
     c->mttkrp_mode2_32x32 = nil;
     c->mttkrp_reduce_f32 = nil;
@@ -1784,13 +2583,21 @@ static tensor_gpu_cache *get_tensor_gpu_cache(id<MTLDevice> dev, char *msg,
     node->perm_gen_f64 = make_pso(dev, lib_perm, @"perm_gen_f64", msg, msz);
     node->axpby_f32 = make_pso(dev, lib_perm, @"axpby_f32", msg, msz);
     node->bmm_64x64_f32 = make_pso(dev, lib_mma, @"bmm_64x64_f32", msg, msz);
+    node->bmm_64x64_fast_f32 =
+        make_pso(dev, lib_mma, @"bmm_64x64_fast_f32", msg, msz);
     node->bmm_32x32_f32 = make_pso(dev, lib_mma, @"bmm_32x32_f32", msg, msz);
+    node->bmm_32x32_fast_f32 =
+        make_pso(dev, lib_mma, @"bmm_32x32_fast_f32", msg, msz);
     node->bmm_64x64_f16 = make_pso(dev, lib_mma, @"bmm_64x64_f16", msg, msz);
     node->bmm_32x32_f16 = make_pso(dev, lib_mma, @"bmm_32x32_f16", msg, msz);
     node->mttkrp_mode0_64x64 =
         make_pso(dev, lib_mma, @"mttkrp_mode0_64x64", msg, msz);
+    node->mttkrp_mode0_64x64_fast =
+        make_pso(dev, lib_mma, @"mttkrp_mode0_64x64_fast", msg, msz);
     node->mttkrp_mode0_64x32 =
         make_pso(dev, lib_mma, @"mttkrp_mode0_64x32", msg, msz);
+    node->mttkrp_mode0_64x32_fast =
+        make_pso(dev, lib_mma, @"mttkrp_mode0_64x32_fast", msg, msz);
     node->mttkrp_mode1_32x32 =
         make_pso(dev, lib_mma, @"mttkrp_mode1_32x32", msg, msz);
     node->mttkrp_mode2_32x32 =
@@ -1805,10 +2612,15 @@ static tensor_gpu_cache *get_tensor_gpu_cache(id<MTLDevice> dev, char *msg,
                     node->perm_mat2d_f64 != nil && node->perm_gen_f32 != nil &&
                     node->perm_gen_f16 != nil && node->perm_gen_f64 != nil &&
                     node->axpby_f32 != nil && node->bmm_64x64_f32 != nil &&
-                    node->bmm_32x32_f32 != nil && node->bmm_64x64_f16 != nil &&
+                    node->bmm_64x64_fast_f32 != nil &&
+                    node->bmm_32x32_f32 != nil &&
+                    node->bmm_32x32_fast_f32 != nil &&
+                    node->bmm_64x64_f16 != nil &&
                     node->bmm_32x32_f16 != nil &&
                     node->mttkrp_mode0_64x64 != nil &&
+                    node->mttkrp_mode0_64x64_fast != nil &&
                     node->mttkrp_mode0_64x32 != nil &&
+                    node->mttkrp_mode0_64x32_fast != nil &&
                     node->mttkrp_mode1_32x32 != nil &&
                     node->mttkrp_mode2_32x32 != nil &&
                     node->mttkrp_reduce_f32 != nil);
@@ -2525,6 +3337,19 @@ static bm_status encode_permute_on_cb(bm_gpu_tensor *eng,
                 }
             }
         }
+        // Orient (T, H) so is_t <= is_h: the inner dt loop always reads
+        // contiguous input rows while threadgroup simdgroups span h.
+        if (p.H > 1u && p.is_t > p.is_h) {
+            uint32_t tmp_d = p.T;
+            p.T = p.H;
+            p.H = tmp_d;
+            uint64_t tmp_is = p.is_t;
+            p.is_t = p.is_h;
+            p.is_h = tmp_is;
+            uint64_t tmp_os = p.os_t;
+            p.os_t = p.os_h;
+            p.os_h = tmp_os;
+        }
         p.aligned_vec = (uint32_t)av;
         const uint32_t work_d = av ? (p.D >> 2) : p.D;
         uint32_t rt = 4u;
@@ -2536,10 +3361,10 @@ static bm_status encode_permute_on_cb(bm_gpu_tensor *eng,
             rt = 8u;
         }
         p.row_threads = rt;
-        p.tile_t = tg_threads / rt;
-        p.tile_h = (p.H >= 8u) ? 8u : p.H;
-        const uint32_t gx = (p.H + p.tile_h - 1u) / p.tile_h;
-        const uint32_t gy = (p.T + p.tile_t - 1u) / p.tile_t;
+        p.tile_h = tg_threads / rt;
+        p.tile_t = (p.T >= 4u) ? 4u : p.T;
+        const uint32_t gx = (p.T + p.tile_t - 1u) / p.tile_t;
+        const uint32_t gy = (p.H + p.tile_h - 1u) / p.tile_h;
 
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
         if (enc == nil) {
@@ -2667,12 +3492,24 @@ static bm_status encode_bmm_on_cb(bm_gpu_tensor *eng, id<MTLCommandBuffer> cb,
     const uint32_t tm64 = (m_rows + 63u) >> 6;
     const uint32_t tn64 = (desc->n + 63u) >> 6;
     const uint64_t grid64 = (uint64_t)b_count * tm64 * tn64;
-    const int use_64 = (m_rows >= 48u && desc->n >= 48u && grid64 >= 40ull) ||
-                       (m_rows >= 64u && desc->n >= 64u && grid64 >= 16ull);
+    const int use_64 = (m_rows >= 256u && desc->n >= 256u && grid64 >= 20ull) ||
+                       (m_rows >= 64u && desc->n >= 256u && grid64 >= 64ull) ||
+                       (m_rows >= 256u && desc->n >= 64u && grid64 >= 64ull);
     const uint32_t tile = use_64 ? 64u : 32u;
+    const int fast_f32 =
+        (dt == BM_TENSOR_F32 && ta == 0u && tb == 0u && desc->alpha == 1.0 &&
+         desc->beta == 0.0 && (a_off & 15u) == 0u && (b_off & 15u) == 0u &&
+         (lda & 3u) == 0u && (ldb & 3u) == 0u &&
+         (desc->stride_a & 3ull) == 0ull && (desc->stride_b & 3ull) == 0ull &&
+         (m_rows & (tile - 1u)) == 0u && (desc->n & (tile - 1u)) == 0u &&
+         desc->k >= 16u && (desc->k & 15u) == 0u &&
+         (uint64_t)(m_start + m_rows) * lda <= UINT32_MAX &&
+         (uint64_t)desc->k * ldb <= UINT32_MAX &&
+         (uint64_t)(m_start + m_rows) * ldc <= UINT32_MAX);
     id<MTLComputePipelineState> pso =
         (dt == BM_TENSOR_F32)
-            ? (use_64 ? c->bmm_64x64_f32 : c->bmm_32x32_f32)
+            ? (use_64 ? (fast_f32 ? c->bmm_64x64_fast_f32 : c->bmm_64x64_f32)
+                      : (fast_f32 ? c->bmm_32x32_fast_f32 : c->bmm_32x32_f32))
             : (use_64 ? c->bmm_64x64_f16 : c->bmm_32x32_f16);
     if (!pso_supports_tg(pso, 128u)) {
         return BM_ERR_UNSUPPORTED;
@@ -3021,7 +3858,50 @@ static bm_status encode_contract_f32_on_cb(
                                 a_off, c_buf, c_off);
     }
 
-    // General path: allocate needed scratch slots in sc, permute -> BMM -> permute
+    // General path: validate range, build permute plans, and pre-allocate all
+    // scratch slots before opening any encoder on cb so an allocation or range
+    // error never leaves a partially encoded command buffer referencing sc.
+    if (pl->need_perm_c && desc->beta != 0.0 && pl->c_elems > UINT32_MAX) {
+        return BM_ERR_RANGE;
+    }
+    gpu_perm_plan pa, pb, pc;
+    bm_status st = BM_OK;
+    if (pl->need_perm_a) {
+        st = build_gpu_perm_plan(&pl->perm_a, 0u, 0u, 1, &pa);
+        if (st != BM_OK) {
+            return st;
+        }
+        if (!ensure_t_priv(sc, eng->dev, TSC_PRIV_A,
+                           (size_t)pl->a_elems * sizeof(float))) {
+            return BM_ERR_MEMORY;
+        }
+    }
+    if (pl->need_perm_b) {
+        st = build_gpu_perm_plan(&pl->perm_b, 0u, 0u, 1, &pb);
+        if (st != BM_OK) {
+            return st;
+        }
+        if (!ensure_t_priv(sc, eng->dev, TSC_PRIV_B,
+                           (size_t)pl->b_elems * sizeof(float))) {
+            return BM_ERR_MEMORY;
+        }
+    }
+    if (pl->need_perm_c) {
+        st = build_gpu_perm_plan(&pl->perm_c, 0u, 0u, 1, &pc);
+        if (st != BM_OK) {
+            return st;
+        }
+        if (!ensure_t_priv(sc, eng->dev, TSC_PRIV_C,
+                           (size_t)pl->c_elems * sizeof(float))) {
+            return BM_ERR_MEMORY;
+        }
+        if (desc->beta != 0.0 &&
+            !ensure_t_priv(sc, eng->dev, TSC_PRIV_C2,
+                           (size_t)pl->c_elems * sizeof(float))) {
+            return BM_ERR_MEMORY;
+        }
+    }
+
     id<MTLBuffer> a_use = a_buf;
     size_t a_uoff = a_off;
     id<MTLBuffer> b_use = b_buf;
@@ -3030,15 +3910,6 @@ static bm_status encode_contract_f32_on_cb(
     size_t c_uoff = c_off;
 
     if (pl->need_perm_a) {
-        if (!ensure_t_priv(sc, eng->dev, TSC_PRIV_A,
-                           (size_t)pl->a_elems * sizeof(float))) {
-            return BM_ERR_MEMORY;
-        }
-        gpu_perm_plan pa;
-        bm_status st = build_gpu_perm_plan(&pl->perm_a, 0u, 0u, 1, &pa);
-        if (st != BM_OK) {
-            return st;
-        }
         st = encode_permute_on_cb(eng, cb, &pa, BM_TENSOR_F32, a_buf, a_off,
                                   sc->_priv[TSC_PRIV_A], 0u);
         if (st != BM_OK) {
@@ -3048,15 +3919,6 @@ static bm_status encode_contract_f32_on_cb(
         a_uoff = 0u;
     }
     if (pl->need_perm_b) {
-        if (!ensure_t_priv(sc, eng->dev, TSC_PRIV_B,
-                           (size_t)pl->b_elems * sizeof(float))) {
-            return BM_ERR_MEMORY;
-        }
-        gpu_perm_plan pb;
-        bm_status st = build_gpu_perm_plan(&pl->perm_b, 0u, 0u, 1, &pb);
-        if (st != BM_OK) {
-            return st;
-        }
         st = encode_permute_on_cb(eng, cb, &pb, BM_TENSOR_F32, b_buf, b_off,
                                   sc->_priv[TSC_PRIV_B], 0u);
         if (st != BM_OK) {
@@ -3066,10 +3928,6 @@ static bm_status encode_contract_f32_on_cb(
         b_uoff = 0u;
     }
     if (pl->need_perm_c) {
-        if (!ensure_t_priv(sc, eng->dev, TSC_PRIV_C,
-                           (size_t)pl->c_elems * sizeof(float))) {
-            return BM_ERR_MEMORY;
-        }
         c_use = sc->_priv[TSC_PRIV_C];
         c_uoff = 0u;
     }
@@ -3086,34 +3944,21 @@ static bm_status encode_contract_f32_on_cb(
     bd.stride_c = pl->M_sz * pl->N_sz;
     bd.alpha = desc->alpha;
     bd.beta = pl->need_perm_c ? 0.0 : desc->beta;
-    bm_status st = encode_bmm_on_cb(eng, cb, &bd, BM_TENSOR_F32, 0u, bd.batch,
-                                    0u, bd.m, 0u, a_use, a_uoff, b_use, b_uoff,
-                                    c_use, c_uoff);
+    st = encode_bmm_on_cb(eng, cb, &bd, BM_TENSOR_F32, 0u, bd.batch, 0u, bd.m,
+                          0u, a_use, a_uoff, b_use, b_uoff, c_use, c_uoff);
     if (st != BM_OK) {
         return st;
     }
 
     if (pl->need_perm_c) {
-        gpu_perm_plan pc;
-        st = build_gpu_perm_plan(&pl->perm_c, 0u, 0u, 1, &pc);
-        if (st != BM_OK) {
-            return st;
-        }
         if (desc->beta == 0.0) {
             return encode_permute_on_cb(eng, cb, &pc, BM_TENSOR_F32, c_use, 0u,
                                         c_buf, c_off);
-        }
-        if (!ensure_t_priv(sc, eng->dev, TSC_PRIV_C2,
-                           (size_t)pl->c_elems * sizeof(float))) {
-            return BM_ERR_MEMORY;
         }
         st = encode_permute_on_cb(eng, cb, &pc, BM_TENSOR_F32, c_use, 0u,
                                   sc->_priv[TSC_PRIV_C2], 0u);
         if (st != BM_OK) {
             return st;
-        }
-        if (pl->c_elems > UINT32_MAX) {
-            return BM_ERR_RANGE;
         }
         id<MTLComputePipelineState> pso = eng->cache->axpby_f32;
         uint32_t tg = clamp_tg(pso, 256u);
@@ -3214,11 +4059,22 @@ static bm_status encode_mttkrp_f32_on_cb(bm_gpu_tensor *eng,
                       .pad0 = 0u};
 
     if (desc->mode == 0u) {
-        const int use_32 = (desc->rank <= 32u);
-        id<MTLComputePipelineState> pso =
-            use_32 ? c->mttkrp_mode0_64x32 : c->mttkrp_mode0_64x64;
-        const uint32_t tg_w = use_32 ? 64u : 128u;
+        const uint64_t grid64 = (uint64_t)rows * ((desc->rank + 63u) >> 6);
+        const int use_32 =
+            (desc->rank <= 32u) || (desc->rank <= 64u && grid64 <= 160ull);
         const uint32_t br = use_32 ? 32u : 64u;
+        const int fast_m0 =
+            ((desc->dim1 & 63u) == 0u && (desc->rank & (br - 1u)) == 0u &&
+             desc->dim2 >= 16u && (desc->dim2 & 15u) == 0u &&
+             (uint64_t)desc->dim1 * desc->dim2 <= UINT32_MAX &&
+             (uint64_t)desc->dim2 * desc->rank <= UINT32_MAX &&
+             (uint64_t)desc->dim1 * desc->rank <= UINT32_MAX);
+        id<MTLComputePipelineState> pso =
+            use_32 ? (fast_m0 ? c->mttkrp_mode0_64x32_fast
+                              : c->mttkrp_mode0_64x32)
+                   : (fast_m0 ? c->mttkrp_mode0_64x64_fast
+                              : c->mttkrp_mode0_64x64);
+        const uint32_t tg_w = use_32 ? 64u : 128u;
         if (!pso_supports_tg(pso, tg_w)) {
             return BM_ERR_UNSUPPORTED;
         }
@@ -3241,9 +4097,13 @@ static bm_status encode_mttkrp_f32_on_cb(bm_gpu_tensor *eng,
 
         id<MTLBuffer> dst_buf = out_buf;
         size_t dst_off = out_off;
+        const uint64_t n_el = (uint64_t)rows * desc->rank;
         if (js > 1u) {
-            const size_t part_bytes =
-                (size_t)js * rows * desc->rank * sizeof(float);
+            if (n_el > UINT32_MAX ||
+                (uint64_t)js * n_el > SIZE_MAX / sizeof(float)) {
+                return BM_ERR_RANGE;
+            }
+            const size_t part_bytes = (size_t)((uint64_t)js * n_el) * sizeof(float);
             if (!ensure_t_priv(sc, eng->dev, TSC_PRIV_RED, part_bytes)) {
                 return BM_ERR_MEMORY;
             }
@@ -3264,11 +4124,6 @@ static bm_status encode_mttkrp_f32_on_cb(bm_gpu_tensor *eng,
         [enc dispatchThreadgroups:MTLSizeMake(r_tiles, rows, js)
             threadsPerThreadgroup:MTLSizeMake(tg_w, 1u, 1u)];
         if (js > 1u) {
-            const uint64_t n_el = (uint64_t)rows * desc->rank;
-            if (n_el > UINT32_MAX) {
-                [enc endEncoding];
-                return BM_ERR_RANGE;
-            }
             id<MTLComputePipelineState> rpso = c->mttkrp_reduce_f32;
             uint32_t rtg = clamp_tg(rpso, 256u);
             [enc setComputePipelineState:rpso];
