@@ -306,7 +306,7 @@ if(NOT CMAKE_C_FLAGS MATCHES "-fsanitize" AND NOT BM_SANITIZE)
             $<TARGET_FILE:test_rand> $<TARGET_FILE:test_grid3d>
             $<TARGET_FILE:test_graph> $<TARGET_FILE:test_nbody>
             $<TARGET_FILE:test_cluster> $<TARGET_FILE:test_geom>
-            $<TARGET_FILE:test_opt>)
+            $<TARGET_FILE:test_opt> $<TARGET_FILE:test_codec>)
   set_tests_properties(sme_streaming_only PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 # The listings under tests/sme say the check itself works: it must reject SVE
@@ -1054,3 +1054,21 @@ target_link_libraries(test_opt PRIVATE
   "-framework Foundation")
 add_test(NAME opt_hw COMMAND test_opt hw)
 set_tests_properties(opt_hw PROPERTIES LABELS hw TIMEOUT 300)
+
+# Columnar compression, bit-packing, Delta-FOR, Parquet BYTE_STREAM_SPLIT,
+# hardware Castagnoli CRC32C, and parallel BLAKE3-256 checks cover official RFC
+# 3720 CRC32C and BLAKE3-256 KAT vectors, Apple COMPRESSION_LZ4_RAW
+# bidirectional interop, hostile LZ4 fuzz bounds checks, 1..32-bit bitpack /
+# Delta-FOR / BSS exact parity on odd sizes, and 4-thread CPU TSan stress
+# (non-hw); codec_hw covers Metal GPU and extreme 0.01/0.99 hetero parity,
+# 0xA5 offset guard canaries with single-CB encode chaining, every-slot
+# MTLStorageModePrivate matrix, and 4-caller GPU/HETERO TSan stress.
+bm_add_test(test_codec SOURCES test_codec.m)
+target_compile_options(test_codec PRIVATE
+  $<$<COMPILE_LANGUAGE:OBJC>:-fobjc-arc>)
+target_link_libraries(test_codec PRIVATE
+  "-framework Metal"
+  "-framework Foundation"
+  compression)
+add_test(NAME codec_hw COMMAND test_codec hw)
+set_tests_properties(codec_hw PROPERTIES LABELS hw TIMEOUT 300)
