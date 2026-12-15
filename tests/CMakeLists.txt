@@ -303,7 +303,7 @@ if(NOT CMAKE_C_FLAGS MATCHES "-fsanitize" AND NOT BM_SANITIZE)
             $<TARGET_FILE:test_eigen> $<TARGET_FILE:test_ssm>
             $<TARGET_FILE:test_img> $<TARGET_FILE:test_dsp>
             $<TARGET_FILE:test_train> $<TARGET_FILE:test_solver>
-            $<TARGET_FILE:test_rand>)
+            $<TARGET_FILE:test_rand> $<TARGET_FILE:test_grid3d>)
   set_tests_properties(sme_streaming_only PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 # The listings under tests/sme say the check itself works: it must reject SVE
@@ -925,3 +925,25 @@ target_link_libraries(test_rand PRIVATE
   "-framework Foundation")
 add_test(NAME rand_hw COMMAND test_rand hw)
 set_tests_properties(rand_hw PROPERTIES LABELS hw TIMEOUT 300)
+
+# Whole-machine 3D volumetric compute checks cover descriptor/overflow/overlap
+# validation, pure-double 3D DFT exactness and Parseval energy conservation,
+# R2C/C2R invertibility, 7/27-point stencils (FP32 and FP64) across all three
+# boundary conditions, analytical heat decay and discrete acoustic wave energy
+# conservation (orders 2/4/8, damping/PML), separable and depthwise 3D conv,
+# and 4-thread CPU TSan stress (non-hw); grid3d_hw covers Metal GPU across all
+# FFT/stencil/TB=4 PDE/conv tiers, non-zero byte offsets with 0xA5 canaries,
+# single-CB composable encode chaining, strict MTLStorageModePrivate handling
+# on every active slot, Apple MPSGraph parity, and 4-caller shared-handle TSan
+# concurrency stress.
+bm_add_test(test_grid3d SOURCES test_grid3d.m)
+target_compile_options(test_grid3d PRIVATE
+  $<$<COMPILE_LANGUAGE:OBJC>:-fobjc-arc>)
+target_link_libraries(test_grid3d PRIVATE
+  "-framework Metal"
+  "-framework MetalPerformanceShaders"
+  "-framework MetalPerformanceShadersGraph"
+  "-framework Accelerate"
+  "-framework Foundation")
+add_test(NAME grid3d_hw COMMAND test_grid3d hw)
+set_tests_properties(grid3d_hw PROPERTIES LABELS hw TIMEOUT 300)
