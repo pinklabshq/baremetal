@@ -306,7 +306,8 @@ if(NOT CMAKE_C_FLAGS MATCHES "-fsanitize" AND NOT BM_SANITIZE)
             $<TARGET_FILE:test_rand> $<TARGET_FILE:test_grid3d>
             $<TARGET_FILE:test_graph> $<TARGET_FILE:test_nbody>
             $<TARGET_FILE:test_cluster> $<TARGET_FILE:test_geom>
-            $<TARGET_FILE:test_opt> $<TARGET_FILE:test_codec>)
+            $<TARGET_FILE:test_opt> $<TARGET_FILE:test_codec>
+            $<TARGET_FILE:test_olap>)
   set_tests_properties(sme_streaming_only PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 # The listings under tests/sme say the check itself works: it must reject SVE
@@ -1072,3 +1073,22 @@ target_link_libraries(test_codec PRIVATE
   compression)
 add_test(NAME codec_hw COMMAND test_codec hw)
 set_tests_properties(codec_hw PROPERTIES LABELS hw TIMEOUT 300)
+
+# Whole-machine columnar relational analytics and OLAP query engine checks
+# cover descriptor/bounds/overlap validation, 100%-row exact parity across
+# 0%/1%/50%/100% selectivities and NaN/extreme comparisons, heavy-hitter
+# Zipfian skew, 0x00000000 and 0xFFFFFFFF sentinel keys, exact int64 and
+# canceling-sum double accumulation, sorted-merge verified INNER/SEMI/ANTI
+# unique and duplicate hash joins, and 4-thread CPU TSan stress (non-hw);
+# olap_hw covers Metal GPU and whole-machine hetero/auto parity across extreme
+# 0.01/0.99 splits on odd row counts, L2-hot partitioned join and duplicate
+# fallback, single-CB composable encode chaining with 0xA5 guard canaries,
+# every-slot MTLStorageModePrivate matrix, and 4-caller GPU/HETERO TSan stress.
+bm_add_test(test_olap SOURCES test_olap.m)
+target_compile_options(test_olap PRIVATE
+  $<$<COMPILE_LANGUAGE:OBJC>:-fobjc-arc>)
+target_link_libraries(test_olap PRIVATE
+  "-framework Metal"
+  "-framework Foundation")
+add_test(NAME olap_hw COMMAND test_olap hw)
+set_tests_properties(olap_hw PROPERTIES LABELS hw TIMEOUT 300)
