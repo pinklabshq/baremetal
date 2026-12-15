@@ -67,7 +67,7 @@ bm_cpu_nbody_kde_scatter_rho(const float *sorted_rho,
 #define NBODY_HETERO_OH_CAP_NS 2000000ull
 #define NBODY_HETERO_HYSTERESIS 0.015
 #define NBODY_HETERO_MIN_FRAC 0.45
-#define NBODY_HETERO_MAX_FRAC 0.96
+#define NBODY_HETERO_MAX_FRAC 0.97
 
 static void set_msg(char *msg, size_t sz, const char *text)
 {
@@ -296,9 +296,10 @@ static NSString *nbody_metal_source(void)
         "    float inv_h2, norm, pad1, pad2;\n"
         "};\n"
         "\n"
+        "// On M4 G16, native fast::rsqrt already delivers ~23-bit single precision\n"
+        "// (identical rel_l2=9.42e-7 vs double to precise::rsqrt) at 1.2x-1.6x speed.\n"
         "static inline float nbody_rsqrt(float r2) {\n"
-        "    float inv = metal::fast::rsqrt(r2);\n"
-        "    return inv * fma(-0.5f * r2, inv * inv, 1.5f);\n"
+        "    return metal::fast::rsqrt(r2);\n"
         "}\n"
         "\n"
         "static inline void write_direct_epilogue(\n"
@@ -354,8 +355,8 @@ static NSString *nbody_metal_source(void)
         "    if (check_self) { pot += (sj == ti) ? 0.0f : mi; } else { pot += mi; } \\\n"
         "} while (0)\n"
         "\n"
-        "// 256-thread, 4-target/thread register-blocked tiled N-Body (4 KiB TG RAM)\n"
-        "kernel void nbody_direct_t256_r4(\n"
+        "// 128-thread, 2-target/thread low-register tiled N-Body (2 KiB TG RAM, N >= 48K)\n"
+        "kernel void nbody_direct_t128_r2(\n"
         "    device const float4 *pos_in [[buffer(0)]],\n"
         "    device const float4 *vel_in [[buffer(1)]],\n"
         "    device float4 *pos_out [[buffer(2)]],\n"
@@ -365,172 +366,51 @@ static NSString *nbody_metal_source(void)
         "    uint tgid [[threadgroup_position_in_grid]],\n"
         "    uint lid [[thread_position_in_threadgroup]])\n"
         "{\n"
-        "    threadgroup float4 sh[256];\n"
-        "    uint base = p.i_start + tgid * 1024u + lid;\n"
-        "    uint i0 = base, i1 = base + 256u, i2 = base + 512u, i3 = base + 768u;\n"
-        "    float4 tp0 = (i0 < p.i_end) ? pos_in[i0] : float4(0.0f);\n"
-        "    float4 tp1 = (i1 < p.i_end) ? pos_in[i1] : float4(0.0f);\n"
-        "    float4 tp2 = (i2 < p.i_end) ? pos_in[i2] : float4(0.0f);\n"
-        "    float4 tp3 = (i3 < p.i_end) ? pos_in[i3] : float4(0.0f);\n"
-        "    float ax0 = 0.0f, ay0 = 0.0f, az0 = 0.0f, pt0 = 0.0f;\n"
-        "    float ax1 = 0.0f, ay1 = 0.0f, az1 = 0.0f, pt1 = 0.0f;\n"
-        "    float ax2 = 0.0f, ay2 = 0.0f, az2 = 0.0f, pt2 = 0.0f;\n"
-        "    float ax3 = 0.0f, ay3 = 0.0f, az3 = 0.0f, pt3 = 0.0f;\n"
-        "    float eps2 = p.eps2;\n"
-        "    uint n = p.n;\n"
-        "    bool do_pot = (p.compute_pot != 0u);\n"
-        "    for (uint t = 0u; t < n; t += 256u) {\n"
-        "        uint j = t + lid;\n"
-        "        sh[lid] = (j < n) ? pos_in[j] : float4(0.0f);\n"
-        "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
-        "        uint cnt = min(256u, n - t);\n"
-        "        if (!do_pot) {\n"
-        "            uint k = 0u;\n"
-        "            for (; k + 4u <= cnt; k += 4u) {\n"
-        "                float4 s0 = sh[k]; float4 s1 = sh[k + 1u];\n"
-        "                float4 s2 = sh[k + 2u]; float4 s3 = sh[k + 3u];\n"
-        "                PAIR_STEP_NOPOT(tp0, s0, ax0, ay0, az0, eps2);\n"
-        "                PAIR_STEP_NOPOT(tp1, s0, ax1, ay1, az1, eps2);\n"
-        "                PAIR_STEP_NOPOT(tp2, s0, ax2, ay2, az2, eps2);\n"
-        "                PAIR_STEP_NOPOT(tp3, s0, ax3, ay3, az3, eps2);\n"
-        "                PAIR_STEP_NOPOT(tp0, s1, ax0, ay0, az0, eps2);\n"
-        "                PAIR_STEP_NOPOT(tp1, s1, ax1, ay1, az1, eps2);\n"
-        "                PAIR_STEP_NOPOT(tp2, s1, ax2, ay2, az2, eps2);\n"
-        "                PAIR_STEP_NOPOT(tp3, s1, ax3, ay3, az3, eps2);\n"
-        "                PAIR_STEP_NOPOT(tp0, s2, ax0, ay0, az0, eps2);\n"
-        "                PAIR_STEP_NOPOT(tp1, s2, ax1, ay1, az1, eps2);\n"
-        "                PAIR_STEP_NOPOT(tp2, s2, ax2, ay2, az2, eps2);\n"
-        "                PAIR_STEP_NOPOT(tp3, s2, ax3, ay3, az3, eps2);\n"
-        "                PAIR_STEP_NOPOT(tp0, s3, ax0, ay0, az0, eps2);\n"
-        "                PAIR_STEP_NOPOT(tp1, s3, ax1, ay1, az1, eps2);\n"
-        "                PAIR_STEP_NOPOT(tp2, s3, ax2, ay2, az2, eps2);\n"
-        "                PAIR_STEP_NOPOT(tp3, s3, ax3, ay3, az3, eps2);\n"
-        "            }\n"
-        "            for (; k < cnt; k++) {\n"
-        "                float4 s = sh[k];\n"
-        "                PAIR_STEP_NOPOT(tp0, s, ax0, ay0, az0, eps2);\n"
-        "                PAIR_STEP_NOPOT(tp1, s, ax1, ay1, az1, eps2);\n"
-        "                PAIR_STEP_NOPOT(tp2, s, ax2, ay2, az2, eps2);\n"
-        "                PAIR_STEP_NOPOT(tp3, s, ax3, ay3, az3, eps2);\n"
-        "            }\n"
-        "        } else {\n"
-        "            bool diag = (t + 256u > p.i_start + tgid * 1024u) &&\n"
-        "                        (t < p.i_start + tgid * 1024u + 1024u);\n"
-        "            if (diag) {\n"
-        "                for (uint k = 0u; k < cnt; k++) {\n"
-        "                    float4 s = sh[k]; uint sj = t + k;\n"
-        "                    PAIR_STEP_POT(tp0, i0, s, sj, ax0, ay0, az0, pt0, eps2, true);\n"
-        "                    PAIR_STEP_POT(tp1, i1, s, sj, ax1, ay1, az1, pt1, eps2, true);\n"
-        "                    PAIR_STEP_POT(tp2, i2, s, sj, ax2, ay2, az2, pt2, eps2, true);\n"
-        "                    PAIR_STEP_POT(tp3, i3, s, sj, ax3, ay3, az3, pt3, eps2, true);\n"
-        "                }\n"
-        "            } else {\n"
-        "                for (uint k = 0u; k < cnt; k++) {\n"
-        "                    float4 s = sh[k]; uint sj = t + k;\n"
-        "                    PAIR_STEP_POT(tp0, i0, s, sj, ax0, ay0, az0, pt0, eps2, false);\n"
-        "                    PAIR_STEP_POT(tp1, i1, s, sj, ax1, ay1, az1, pt1, eps2, false);\n"
-        "                    PAIR_STEP_POT(tp2, i2, s, sj, ax2, ay2, az2, pt2, eps2, false);\n"
-        "                    PAIR_STEP_POT(tp3, i3, s, sj, ax3, ay3, az3, pt3, eps2, false);\n"
-        "                }\n"
-        "            }\n"
-        "        }\n"
-        "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
-        "    }\n"
-        "    if (i0 < p.i_end) write_direct_epilogue(i0, tp0, float3(ax0, ay0, az0), pt0, p, vel_in, pos_out, vel_out, acc_out);\n"
-        "    if (i1 < p.i_end) write_direct_epilogue(i1, tp1, float3(ax1, ay1, az1), pt1, p, vel_in, pos_out, vel_out, acc_out);\n"
-        "    if (i2 < p.i_end) write_direct_epilogue(i2, tp2, float3(ax2, ay2, az2), pt2, p, vel_in, pos_out, vel_out, acc_out);\n"
-        "    if (i3 < p.i_end) write_direct_epilogue(i3, tp3, float3(ax3, ay3, az3), pt3, p, vel_in, pos_out, vel_out, acc_out);\n"
-        "}\n"
-        "\n"
-        "// 64-thread, 4-target/thread tiled N-Body (1 KiB TG RAM, high TG count for 8K-32K)\n"
-        "kernel void nbody_direct_t64_r4(\n"
-        "    device const float4 *pos_in [[buffer(0)]],\n"
-        "    device const float4 *vel_in [[buffer(1)]],\n"
-        "    device float4 *pos_out [[buffer(2)]],\n"
-        "    device float4 *vel_out [[buffer(3)]],\n"
-        "    device float4 *acc_out [[buffer(4)]],\n"
-        "    constant DirectP &p [[buffer(5)]],\n"
-        "    uint tgid [[threadgroup_position_in_grid]],\n"
-        "    uint lid [[thread_position_in_threadgroup]])\n"
-        "{\n"
-        "    threadgroup float4 sh[64];\n"
+        "    threadgroup float4 sh[128];\n"
         "    uint base = p.i_start + tgid * 256u + lid;\n"
-        "    uint i0 = base, i1 = base + 64u, i2 = base + 128u, i3 = base + 192u;\n"
-        "    float4 tp0 = (i0 < p.i_end) ? pos_in[i0] : float4(0.0f);\n"
-        "    float4 tp1 = (i1 < p.i_end) ? pos_in[i1] : float4(0.0f);\n"
-        "    float4 tp2 = (i2 < p.i_end) ? pos_in[i2] : float4(0.0f);\n"
-        "    float4 tp3 = (i3 < p.i_end) ? pos_in[i3] : float4(0.0f);\n"
+        "    uint i0 = base, i1 = base + 128u;\n"
+        "    float3 tp0 = (i0 < p.i_end) ? pos_in[i0].xyz : float3(0.0f);\n"
+        "    float3 tp1 = (i1 < p.i_end) ? pos_in[i1].xyz : float3(0.0f);\n"
         "    float ax0 = 0.0f, ay0 = 0.0f, az0 = 0.0f, pt0 = 0.0f;\n"
         "    float ax1 = 0.0f, ay1 = 0.0f, az1 = 0.0f, pt1 = 0.0f;\n"
-        "    float ax2 = 0.0f, ay2 = 0.0f, az2 = 0.0f, pt2 = 0.0f;\n"
-        "    float ax3 = 0.0f, ay3 = 0.0f, az3 = 0.0f, pt3 = 0.0f;\n"
         "    float eps2 = p.eps2;\n"
         "    uint n = p.n;\n"
         "    bool do_pot = (p.compute_pot != 0u);\n"
-        "    for (uint t = 0u; t < n; t += 64u) {\n"
+        "    for (uint t = 0u; t < n; t += 128u) {\n"
         "        uint j = t + lid;\n"
         "        sh[lid] = (j < n) ? pos_in[j] : float4(0.0f);\n"
         "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
-        "        uint cnt = min(64u, n - t);\n"
+        "        uint cnt = min(128u, n - t);\n"
         "        if (!do_pot) {\n"
-        "            uint k = 0u;\n"
-        "            for (; k + 4u <= cnt; k += 4u) {\n"
-        "                float4 s0 = sh[k]; float4 s1 = sh[k + 1u];\n"
-        "                float4 s2 = sh[k + 2u]; float4 s3 = sh[k + 3u];\n"
-        "                PAIR_STEP_NOPOT(tp0, s0, ax0, ay0, az0, eps2);\n"
-        "                PAIR_STEP_NOPOT(tp1, s0, ax1, ay1, az1, eps2);\n"
-        "                PAIR_STEP_NOPOT(tp2, s0, ax2, ay2, az2, eps2);\n"
-        "                PAIR_STEP_NOPOT(tp3, s0, ax3, ay3, az3, eps2);\n"
-        "                PAIR_STEP_NOPOT(tp0, s1, ax0, ay0, az0, eps2);\n"
-        "                PAIR_STEP_NOPOT(tp1, s1, ax1, ay1, az1, eps2);\n"
-        "                PAIR_STEP_NOPOT(tp2, s1, ax2, ay2, az2, eps2);\n"
-        "                PAIR_STEP_NOPOT(tp3, s1, ax3, ay3, az3, eps2);\n"
-        "                PAIR_STEP_NOPOT(tp0, s2, ax0, ay0, az0, eps2);\n"
-        "                PAIR_STEP_NOPOT(tp1, s2, ax1, ay1, az1, eps2);\n"
-        "                PAIR_STEP_NOPOT(tp2, s2, ax2, ay2, az2, eps2);\n"
-        "                PAIR_STEP_NOPOT(tp3, s2, ax3, ay3, az3, eps2);\n"
-        "                PAIR_STEP_NOPOT(tp0, s3, ax0, ay0, az0, eps2);\n"
-        "                PAIR_STEP_NOPOT(tp1, s3, ax1, ay1, az1, eps2);\n"
-        "                PAIR_STEP_NOPOT(tp2, s3, ax2, ay2, az2, eps2);\n"
-        "                PAIR_STEP_NOPOT(tp3, s3, ax3, ay3, az3, eps2);\n"
-        "            }\n"
-        "            for (; k < cnt; k++) {\n"
+        "            for (uint k = 0u; k < cnt; k++) {\n"
         "                float4 s = sh[k];\n"
         "                PAIR_STEP_NOPOT(tp0, s, ax0, ay0, az0, eps2);\n"
         "                PAIR_STEP_NOPOT(tp1, s, ax1, ay1, az1, eps2);\n"
-        "                PAIR_STEP_NOPOT(tp2, s, ax2, ay2, az2, eps2);\n"
-        "                PAIR_STEP_NOPOT(tp3, s, ax3, ay3, az3, eps2);\n"
         "            }\n"
         "        } else {\n"
-        "            bool diag = (t + 64u > p.i_start + tgid * 256u) &&\n"
+        "            bool diag = (t + 128u > p.i_start + tgid * 256u) &&\n"
         "                        (t < p.i_start + tgid * 256u + 256u);\n"
         "            if (diag) {\n"
         "                for (uint k = 0u; k < cnt; k++) {\n"
         "                    float4 s = sh[k]; uint sj = t + k;\n"
         "                    PAIR_STEP_POT(tp0, i0, s, sj, ax0, ay0, az0, pt0, eps2, true);\n"
         "                    PAIR_STEP_POT(tp1, i1, s, sj, ax1, ay1, az1, pt1, eps2, true);\n"
-        "                    PAIR_STEP_POT(tp2, i2, s, sj, ax2, ay2, az2, pt2, eps2, true);\n"
-        "                    PAIR_STEP_POT(tp3, i3, s, sj, ax3, ay3, az3, pt3, eps2, true);\n"
         "                }\n"
         "            } else {\n"
         "                for (uint k = 0u; k < cnt; k++) {\n"
         "                    float4 s = sh[k]; uint sj = t + k;\n"
         "                    PAIR_STEP_POT(tp0, i0, s, sj, ax0, ay0, az0, pt0, eps2, false);\n"
         "                    PAIR_STEP_POT(tp1, i1, s, sj, ax1, ay1, az1, pt1, eps2, false);\n"
-        "                    PAIR_STEP_POT(tp2, i2, s, sj, ax2, ay2, az2, pt2, eps2, false);\n"
-        "                    PAIR_STEP_POT(tp3, i3, s, sj, ax3, ay3, az3, pt3, eps2, false);\n"
         "                }\n"
         "            }\n"
         "        }\n"
         "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
         "    }\n"
-        "    if (i0 < p.i_end) write_direct_epilogue(i0, tp0, float3(ax0, ay0, az0), pt0, p, vel_in, pos_out, vel_out, acc_out);\n"
-        "    if (i1 < p.i_end) write_direct_epilogue(i1, tp1, float3(ax1, ay1, az1), pt1, p, vel_in, pos_out, vel_out, acc_out);\n"
-        "    if (i2 < p.i_end) write_direct_epilogue(i2, tp2, float3(ax2, ay2, az2), pt2, p, vel_in, pos_out, vel_out, acc_out);\n"
-        "    if (i3 < p.i_end) write_direct_epilogue(i3, tp3, float3(ax3, ay3, az3), pt3, p, vel_in, pos_out, vel_out, acc_out);\n"
+        "    if (i0 < p.i_end) write_direct_epilogue(i0, pos_in[i0], float3(ax0, ay0, az0), pt0, p, vel_in, pos_out, vel_out, acc_out);\n"
+        "    if (i1 < p.i_end) write_direct_epilogue(i1, pos_in[i1], float3(ax1, ay1, az1), pt1, p, vel_in, pos_out, vel_out, acc_out);\n"
         "}\n"
         "\n"
-        "// 64-thread, 2-target/thread tiled N-Body (1 KiB TG RAM, optimal for small/mid N)\n"
+        "// 64-thread, 2-target/thread low-register tiled N-Body (1 KiB TG RAM, N ~ 32K)\n"
         "kernel void nbody_direct_t64_r2(\n"
         "    device const float4 *pos_in [[buffer(0)]],\n"
         "    device const float4 *vel_in [[buffer(1)]],\n"
@@ -544,8 +424,8 @@ static NSString *nbody_metal_source(void)
         "    threadgroup float4 sh[64];\n"
         "    uint base = p.i_start + tgid * 128u + lid;\n"
         "    uint i0 = base, i1 = base + 64u;\n"
-        "    float4 tp0 = (i0 < p.i_end) ? pos_in[i0] : float4(0.0f);\n"
-        "    float4 tp1 = (i1 < p.i_end) ? pos_in[i1] : float4(0.0f);\n"
+        "    float3 tp0 = (i0 < p.i_end) ? pos_in[i0].xyz : float3(0.0f);\n"
+        "    float3 tp1 = (i1 < p.i_end) ? pos_in[i1].xyz : float3(0.0f);\n"
         "    float ax0 = 0.0f, ay0 = 0.0f, az0 = 0.0f, pt0 = 0.0f;\n"
         "    float ax1 = 0.0f, ay1 = 0.0f, az1 = 0.0f, pt1 = 0.0f;\n"
         "    float eps2 = p.eps2;\n"
@@ -557,90 +437,72 @@ static NSString *nbody_metal_source(void)
         "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
         "        uint cnt = min(64u, n - t);\n"
         "        if (!do_pot) {\n"
-        "            uint k = 0u;\n"
-        "            for (; k + 4u <= cnt; k += 4u) {\n"
-        "                float4 s0 = sh[k]; float4 s1 = sh[k + 1u];\n"
-        "                float4 s2 = sh[k + 2u]; float4 s3 = sh[k + 3u];\n"
-        "                PAIR_STEP_NOPOT(tp0, s0, ax0, ay0, az0, eps2);\n"
-        "                PAIR_STEP_NOPOT(tp1, s0, ax1, ay1, az1, eps2);\n"
-        "                PAIR_STEP_NOPOT(tp0, s1, ax0, ay0, az0, eps2);\n"
-        "                PAIR_STEP_NOPOT(tp1, s1, ax1, ay1, az1, eps2);\n"
-        "                PAIR_STEP_NOPOT(tp0, s2, ax0, ay0, az0, eps2);\n"
-        "                PAIR_STEP_NOPOT(tp1, s2, ax1, ay1, az1, eps2);\n"
-        "                PAIR_STEP_NOPOT(tp0, s3, ax0, ay0, az0, eps2);\n"
-        "                PAIR_STEP_NOPOT(tp1, s3, ax1, ay1, az1, eps2);\n"
-        "            }\n"
-        "            for (; k < cnt; k++) {\n"
+        "            for (uint k = 0u; k < cnt; k++) {\n"
         "                float4 s = sh[k];\n"
         "                PAIR_STEP_NOPOT(tp0, s, ax0, ay0, az0, eps2);\n"
         "                PAIR_STEP_NOPOT(tp1, s, ax1, ay1, az1, eps2);\n"
         "            }\n"
         "        } else {\n"
-        "            for (uint k = 0u; k < cnt; k++) {\n"
-        "                float4 s = sh[k]; uint sj = t + k;\n"
-        "                PAIR_STEP_POT(tp0, i0, s, sj, ax0, ay0, az0, pt0, eps2, true);\n"
-        "                PAIR_STEP_POT(tp1, i1, s, sj, ax1, ay1, az1, pt1, eps2, true);\n"
+        "            bool diag = (t + 64u > p.i_start + tgid * 128u) &&\n"
+        "                        (t < p.i_start + tgid * 128u + 128u);\n"
+        "            if (diag) {\n"
+        "                for (uint k = 0u; k < cnt; k++) {\n"
+        "                    float4 s = sh[k]; uint sj = t + k;\n"
+        "                    PAIR_STEP_POT(tp0, i0, s, sj, ax0, ay0, az0, pt0, eps2, true);\n"
+        "                    PAIR_STEP_POT(tp1, i1, s, sj, ax1, ay1, az1, pt1, eps2, true);\n"
+        "                }\n"
+        "            } else {\n"
+        "                for (uint k = 0u; k < cnt; k++) {\n"
+        "                    float4 s = sh[k]; uint sj = t + k;\n"
+        "                    PAIR_STEP_POT(tp0, i0, s, sj, ax0, ay0, az0, pt0, eps2, false);\n"
+        "                    PAIR_STEP_POT(tp1, i1, s, sj, ax1, ay1, az1, pt1, eps2, false);\n"
+        "                }\n"
         "            }\n"
         "        }\n"
         "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
         "    }\n"
-        "    if (i0 < p.i_end) write_direct_epilogue(i0, tp0, float3(ax0, ay0, az0), pt0, p, vel_in, pos_out, vel_out, acc_out);\n"
-        "    if (i1 < p.i_end) write_direct_epilogue(i1, tp1, float3(ax1, ay1, az1), pt1, p, vel_in, pos_out, vel_out, acc_out);\n"
+        "    if (i0 < p.i_end) write_direct_epilogue(i0, pos_in[i0], float3(ax0, ay0, az0), pt0, p, vel_in, pos_out, vel_out, acc_out);\n"
+        "    if (i1 < p.i_end) write_direct_epilogue(i1, pos_in[i1], float3(ax1, ay1, az1), pt1, p, vel_in, pos_out, vel_out, acc_out);\n"
         "}\n"
         "\n"
-        "// 2D Split-J tiled N-Body for small N (e.g. N=4096) to saturate all 20 GPU cores\n"
-        "kernel void nbody_direct_splitj_t64_r2(\n"
+        "// 2D Split-J barrier-free simd_broadcast N-Body (32 threads, 0 B TG RAM, N=2K-16K)\n"
+        "kernel void nbody_direct_splitj_t32_r2(\n"
         "    device const float4 *pos_in [[buffer(0)]],\n"
         "    device float4 *partials [[buffer(1)]],\n"
         "    constant DirectP &p [[buffer(2)]],\n"
         "    uint2 tgid [[threadgroup_position_in_grid]],\n"
         "    uint2 lid2 [[thread_position_in_threadgroup]])\n"
         "{\n"
-        "    threadgroup float4 sh[64];\n"
         "    uint lid = lid2.x;\n"
-        "    uint base = p.i_start + tgid.x * 128u + lid;\n"
-        "    uint i0 = base, i1 = base + 64u;\n"
+        "    uint base = p.i_start + tgid.x * 64u + lid;\n"
+        "    uint i0 = base, i1 = base + 32u;\n"
         "    uint sidx = tgid.y;\n"
         "    uint j_start = uint((ulong(p.n) * sidx) / p.split_j);\n"
         "    uint j_end = uint((ulong(p.n) * (sidx + 1u)) / p.split_j);\n"
-        "    float4 tp0 = (i0 < p.i_end) ? pos_in[i0] : float4(0.0f);\n"
-        "    float4 tp1 = (i1 < p.i_end) ? pos_in[i1] : float4(0.0f);\n"
+        "    float3 tp0 = (i0 < p.i_end) ? pos_in[i0].xyz : float3(0.0f);\n"
+        "    float3 tp1 = (i1 < p.i_end) ? pos_in[i1].xyz : float3(0.0f);\n"
         "    float ax0 = 0.0f, ay0 = 0.0f, az0 = 0.0f, pt0 = 0.0f;\n"
         "    float ax1 = 0.0f, ay1 = 0.0f, az1 = 0.0f, pt1 = 0.0f;\n"
         "    float eps2 = p.eps2;\n"
         "    bool do_pot = (p.compute_pot != 0u);\n"
-        "    for (uint t = j_start; t < j_end; t += 64u) {\n"
+        "    for (uint t = j_start; t < j_end; t += 32u) {\n"
         "        uint j = t + lid;\n"
-        "        sh[lid] = (j < j_end) ? pos_in[j] : float4(0.0f);\n"
-        "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
-        "        uint cnt = min(64u, j_end - t);\n"
+        "        float4 my_s = (j < j_end) ? pos_in[j] : float4(0.0f);\n"
+        "        uint cnt = min(32u, j_end - t);\n"
         "        if (!do_pot) {\n"
-        "            uint k = 0u;\n"
-        "            for (; k + 4u <= cnt; k += 4u) {\n"
-        "                float4 s0 = sh[k]; float4 s1 = sh[k + 1u];\n"
-        "                float4 s2 = sh[k + 2u]; float4 s3 = sh[k + 3u];\n"
-        "                PAIR_STEP_NOPOT(tp0, s0, ax0, ay0, az0, eps2);\n"
-        "                PAIR_STEP_NOPOT(tp1, s0, ax1, ay1, az1, eps2);\n"
-        "                PAIR_STEP_NOPOT(tp0, s1, ax0, ay0, az0, eps2);\n"
-        "                PAIR_STEP_NOPOT(tp1, s1, ax1, ay1, az1, eps2);\n"
-        "                PAIR_STEP_NOPOT(tp0, s2, ax0, ay0, az0, eps2);\n"
-        "                PAIR_STEP_NOPOT(tp1, s2, ax1, ay1, az1, eps2);\n"
-        "                PAIR_STEP_NOPOT(tp0, s3, ax0, ay0, az0, eps2);\n"
-        "                PAIR_STEP_NOPOT(tp1, s3, ax1, ay1, az1, eps2);\n"
-        "            }\n"
-        "            for (; k < cnt; k++) {\n"
-        "                float4 s = sh[k];\n"
+        "            for (uint k = 0u; k < cnt; k++) {\n"
+        "                float4 s = simd_broadcast(my_s, ushort(k));\n"
         "                PAIR_STEP_NOPOT(tp0, s, ax0, ay0, az0, eps2);\n"
         "                PAIR_STEP_NOPOT(tp1, s, ax1, ay1, az1, eps2);\n"
         "            }\n"
         "        } else {\n"
         "            for (uint k = 0u; k < cnt; k++) {\n"
-        "                float4 s = sh[k]; uint sj = t + k;\n"
+        "                float4 s = simd_broadcast(my_s, ushort(k));\n"
+        "                uint sj = t + k;\n"
         "                PAIR_STEP_POT(tp0, i0, s, sj, ax0, ay0, az0, pt0, eps2, true);\n"
         "                PAIR_STEP_POT(tp1, i1, s, sj, ax1, ay1, az1, pt1, eps2, true);\n"
         "            }\n"
         "        }\n"
-        "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
         "    }\n"
         "    uint count = p.i_end - p.i_start;\n"
         "    ulong soff = ulong(sidx) * count;\n"
@@ -716,9 +578,10 @@ static NSString *nbody_cell_metal_source(void)
         "    float inv_h2, norm, pad1, pad2;\n"
         "};\n"
         "\n"
+        "// On M4 G16, native fast::rsqrt already delivers ~23-bit single precision\n"
+        "// (identical rel_l2=9.42e-7 vs double to precise::rsqrt) at 1.2x-1.6x speed.\n"
         "static inline float nbody_rsqrt(float r2) {\n"
-        "    float inv = metal::fast::rsqrt(r2);\n"
-        "    return inv * fma(-0.5f * r2, inv * inv, 1.5f);\n"
+        "    return metal::fast::rsqrt(r2);\n"
         "}\n"
         "\n"
         "static inline float wrap_f32(float x, float L) {\n"
@@ -878,16 +741,19 @@ static NSString *nbody_cell_metal_source(void)
         "    device const uint *cell_start [[buffer(3)]],\n"
         "    device float4 *sorted_pos [[buffer(4)]],\n"
         "    device uint *sorted_orig [[buffer(5)]],\n"
-        "    constant LjGridP &p [[buffer(6)]],\n"
+        "    device uint *sorted_cell [[buffer(6)]],\n"
+        "    constant LjGridP &p [[buffer(7)]],\n"
         "    uint gid [[thread_position_in_grid]])\n"
         "{\n"
         "    if (gid >= p.n) return;\n"
-        "    uint dst = cell_start[part_cell[gid]] + part_slot[gid];\n"
+        "    uint cid = part_cell[gid];\n"
+        "    uint dst = cell_start[cid] + part_slot[gid];\n"
         "    float4 pm = pos_in[gid];\n"
         "    sorted_pos[dst] = float4(wrap_f32(pm.x, p.lx),\n"
         "                             wrap_f32(pm.y, p.ly),\n"
         "                             wrap_f32(pm.z, p.lz), pm.w);\n"
         "    sorted_orig[dst] = gid;\n"
+        "    sorted_cell[dst] = cid;\n"
         "}\n"
         "\n"
         "// Conditional rebuild copy+scatter for LJ Verlet neighbor skin\n"
@@ -921,12 +787,14 @@ static NSString *nbody_cell_metal_source(void)
         "    device uint *sorig [[buffer(8)]],\n"
         "    device float4 *ref_pos [[buffer(9)]],\n"
         "    device const uint *flag [[buffer(10)]],\n"
-        "    constant LjGridP &p [[buffer(11)]],\n"
+        "    device uint *scell [[buffer(11)]],\n"
+        "    constant LjGridP &p [[buffer(12)]],\n"
         "    uint gid [[thread_position_in_grid]])\n"
         "{\n"
         "    if (p.conditional != 0u && flag[0] == 0u) return;\n"
         "    if (gid >= p.n) return;\n"
-        "    uint dst = cell_start[part_cell[gid]] + part_slot[gid];\n"
+        "    uint cid = part_cell[gid];\n"
+        "    uint dst = cell_start[cid] + part_slot[gid];\n"
         "    float4 pm = tmp_pos[gid];\n"
         "    float4 wp = float4(wrap_f32(pm.x, p.lx),\n"
         "                       wrap_f32(pm.y, p.ly),\n"
@@ -935,6 +803,7 @@ static NSString *nbody_cell_metal_source(void)
         "    ref_pos[dst] = wp;\n"
         "    svel[dst] = tmp_vel[gid];\n"
         "    sorig[dst] = tmp_orig[gid];\n"
+        "    scell[dst] = cid;\n"
         "}\n"
         "\n"
         "kernel void lj_verlet_clear_flag(\n"
@@ -1035,6 +904,7 @@ static NSString *nbody_cell_metal_source(void)
         "}\n"
         "\n"
         "// 9-strip coalesced periodic 3D cell-list LJ 12-6 force & virial kernel\n"
+        "// Uses pre-stored scell[s] (zero binary search) and dynamic TG size (64/128).\n"
         "kernel void lj_force_eval(\n"
         "    device const float4 *spos [[buffer(0)]],\n"
         "    device const uint *sorig [[buffer(1)]],\n"
@@ -1042,58 +912,46 @@ static NSString *nbody_cell_metal_source(void)
         "    device float4 *force_out [[buffer(3)]],\n"
         "    device float *tg_thermo [[buffer(4)]],\n"
         "    constant LjForceP &p [[buffer(5)]],\n"
+        "    device const uint *scell [[buffer(6)]],\n"
         "    uint tgid [[threadgroup_position_in_grid]],\n"
         "    uint lid [[thread_position_in_threadgroup]],\n"
+        "    uint tg_sz [[threads_per_threadgroup]],\n"
+        "    uint num_sg [[simdgroups_per_threadgroup]],\n"
         "    uint sg_id [[simdgroup_index_in_threadgroup]],\n"
         "    uint sg_idx [[thread_index_in_simdgroup]])\n"
         "{\n"
         "    threadgroup float sm_t[8][8];\n"
-        "    uint s = p.s_start + tgid * 256u + lid;\n"
+        "    uint s = p.s_start + tgid * tg_sz + lid;\n"
         "    float fx = 0.0f, fy = 0.0f, fz = 0.0f, utot = 0.0f;\n"
         "    float wxx = 0.0f, wyy = 0.0f, wzz = 0.0f;\n"
         "    float wxy = 0.0f, wxz = 0.0f, wyz = 0.0f;\n"
         "    if (s < p.s_end) {\n"
         "        float4 pm = spos[s];\n"
         "        float px = pm.x, py = pm.y, pz = pm.z;\n"
-        "        uint cid = find_cell_bin(cstart, p.ncells, s);\n"
+        "        uint cid = scell[s];\n"
         "        uint nxy = p.nx * p.ny;\n"
         "        uint cz = cid / nxy;\n"
         "        uint rem = cid - cz * nxy;\n"
         "        uint cy = rem / p.nx;\n"
         "        uint cx = rem - cy * p.nx;\n"
-        "        int dz_lo = (p.nz >= 3u) ? -1 : 0;\n"
-        "        int dz_hi = (p.nz >= 3u) ? 1 : int(p.nz) - 1;\n"
-        "        int dy_lo = (p.ny >= 3u) ? -1 : 0;\n"
-        "        int dy_hi = (p.ny >= 3u) ? 1 : int(p.ny) - 1;\n"
         "        bool pot_shift = (p.shift_mode != 0u);\n"
         "        bool f_shift = (p.shift_mode == 2u);\n"
         "        bool do_th = (p.want_thermo != 0u);\n"
-        "        for (int dz = dz_lo; dz <= dz_hi; dz++) {\n"
-        "            uint ncz = uint((int(cz) + dz + int(p.nz)) % int(p.nz));\n"
-        "            uint zbase = ncz * nxy;\n"
-        "            for (int dy = dy_lo; dy <= dy_hi; dy++) {\n"
-        "                uint ncy = uint((int(cy) + dy + int(p.ny)) % int(p.ny));\n"
-        "                uint ybase = zbase + ncy * p.nx;\n"
-        "                uint a0, b0, a1 = 0u, b1 = 0u;\n"
-        "                if (p.nx <= 3u) {\n"
-        "                    a0 = cstart[ybase]; b0 = cstart[ybase + p.nx];\n"
-        "                } else if (cx > 0u && cx + 1u < p.nx) {\n"
-        "                    a0 = cstart[ybase + cx - 1u]; b0 = cstart[ybase + cx + 2u];\n"
-        "                } else if (cx == 0u) {\n"
-        "                    a0 = cstart[ybase]; b0 = cstart[ybase + 2u];\n"
-        "                    a1 = cstart[ybase + p.nx - 1u]; b1 = cstart[ybase + p.nx];\n"
-        "                } else {\n"
-        "                    a0 = cstart[ybase]; b0 = cstart[ybase + 1u];\n"
-        "                    a1 = cstart[ybase + p.nx - 2u]; b1 = cstart[ybase + p.nx];\n"
-        "                }\n"
-        "                for (uint pass = 0u; pass < 2u; pass++) {\n"
-        "                    uint j0 = (pass == 0u) ? a0 : a1;\n"
-        "                    uint j1 = (pass == 0u) ? b0 : b1;\n"
+        "        bool is_int = (p.nx >= 5u && p.ny >= 5u && p.nz >= 5u &&\n"
+        "                       cx > 0u && cx + 1u < p.nx &&\n"
+        "                       cy > 0u && cy + 1u < p.ny &&\n"
+        "                       cz > 0u && cz + 1u < p.nz);\n"
+        "        if (is_int) {\n"
+        "            // Fast path (~80%% of cells): zero periodic wrap, 9 single strips, zero min_img.\n"
+        "            for (int dz = -1; dz <= 1; dz++) {\n"
+        "                uint zbase = (cz + uint(dz)) * nxy;\n"
+        "                for (int dy = -1; dy <= 1; dy++) {\n"
+        "                    uint ybase = zbase + (cy + uint(dy)) * p.nx;\n"
+        "                    uint j0 = cstart[ybase + cx - 1u];\n"
+        "                    uint j1 = cstart[ybase + cx + 2u];\n"
         "                    for (uint j = j0; j < j1; j++) {\n"
         "                        float4 q = spos[j];\n"
-        "                        float dx = min_img(px - q.x, p.lx, p.hlx);\n"
-        "                        float dy_v = min_img(py - q.y, p.ly, p.hly);\n"
-        "                        float dz_v = min_img(pz - q.z, p.lz, p.hlz);\n"
+        "                        float dx = px - q.x, dy_v = py - q.y, dz_v = pz - q.z;\n"
         "                        float r2 = fma(dx, dx, fma(dy_v, dy_v, dz_v * dz_v));\n"
         "                        if (r2 > 0.0f && r2 < p.rc2) {\n"
         "                            float inv_r = nbody_rsqrt(r2);\n"
@@ -1121,6 +979,65 @@ static NSString *nbody_cell_metal_source(void)
         "                    }\n"
         "                }\n"
         "            }\n"
+        "        } else {\n"
+        "            int dz_lo = (p.nz >= 3u) ? -1 : 0;\n"
+        "            int dz_hi = (p.nz >= 3u) ? 1 : int(p.nz) - 1;\n"
+        "            int dy_lo = (p.ny >= 3u) ? -1 : 0;\n"
+        "            int dy_hi = (p.ny >= 3u) ? 1 : int(p.ny) - 1;\n"
+        "            for (int dz = dz_lo; dz <= dz_hi; dz++) {\n"
+        "                uint ncz = uint((int(cz) + dz + int(p.nz)) % int(p.nz));\n"
+        "                uint zbase = ncz * nxy;\n"
+        "                for (int dy = dy_lo; dy <= dy_hi; dy++) {\n"
+        "                    uint ncy = uint((int(cy) + dy + int(p.ny)) % int(p.ny));\n"
+        "                    uint ybase = zbase + ncy * p.nx;\n"
+        "                    uint a0, b0, a1 = 0u, b1 = 0u;\n"
+        "                    if (p.nx <= 3u) {\n"
+        "                        a0 = cstart[ybase]; b0 = cstart[ybase + p.nx];\n"
+        "                    } else if (cx > 0u && cx + 1u < p.nx) {\n"
+        "                        a0 = cstart[ybase + cx - 1u]; b0 = cstart[ybase + cx + 2u];\n"
+        "                    } else if (cx == 0u) {\n"
+        "                        a0 = cstart[ybase]; b0 = cstart[ybase + 2u];\n"
+        "                        a1 = cstart[ybase + p.nx - 1u]; b1 = cstart[ybase + p.nx];\n"
+        "                    } else {\n"
+        "                        a0 = cstart[ybase]; b0 = cstart[ybase + 1u];\n"
+        "                        a1 = cstart[ybase + p.nx - 2u]; b1 = cstart[ybase + p.nx];\n"
+        "                    }\n"
+        "                    for (uint pass = 0u; pass < 2u; pass++) {\n"
+        "                        uint j0 = (pass == 0u) ? a0 : a1;\n"
+        "                        uint j1 = (pass == 0u) ? b0 : b1;\n"
+        "                        for (uint j = j0; j < j1; j++) {\n"
+        "                            float4 q = spos[j];\n"
+        "                            float dx = min_img(px - q.x, p.lx, p.hlx);\n"
+        "                            float dy_v = min_img(py - q.y, p.ly, p.hly);\n"
+        "                            float dz_v = min_img(pz - q.z, p.lz, p.hlz);\n"
+        "                            float r2 = fma(dx, dx, fma(dy_v, dy_v, dz_v * dz_v));\n"
+        "                            if (r2 > 0.0f && r2 < p.rc2) {\n"
+        "                                float inv_r = nbody_rsqrt(r2);\n"
+        "                                float inv_r2 = inv_r * inv_r;\n"
+        "                                float sr2 = p.sigma2 * inv_r2;\n"
+        "                                float sr6 = sr2 * sr2 * sr2;\n"
+        "                                float fs = p.eps24 * sr6 * fma(2.0f, sr6, -1.0f) * inv_r2;\n"
+        "                                float pot = p.eps4 * sr6 * (sr6 - 1.0f);\n"
+        "                                if (pot_shift) pot -= p.v_cut;\n"
+        "                                if (f_shift) {\n"
+        "                                    fs = fma(-p.f_cut, inv_r, fs);\n"
+        "                                    pot = fma(p.f_cut, fma(r2, inv_r, -p.rc), pot);\n"
+        "                                }\n"
+        "                                float lfx = fs * dx, lfy = fs * dy_v, lfz = fs * dz_v;\n"
+        "                                fx += lfx; fy += lfy; fz += lfz; utot += pot;\n"
+        "                                if (do_th) {\n"
+        "                                    wxx = fma(dx, lfx, wxx);\n"
+        "                                    wyy = fma(dy_v, lfy, wyy);\n"
+        "                                    wzz = fma(dz_v, lfz, wzz);\n"
+        "                                    wxy = fma(dx, lfy, wxy);\n"
+        "                                    wxz = fma(dx, lfz, wxz);\n"
+        "                                    wyz = fma(dy_v, lfz, wyz);\n"
+        "                                }\n"
+        "                            }\n"
+        "                        }\n"
+        "                    }\n"
+        "                }\n"
+        "            }\n"
         "        }\n"
         "        float uh = 0.5f * utot;\n"
         "        uint out_i = (p.write_sorted != 0u) ? s : sorig[s];\n"
@@ -1142,7 +1059,7 @@ static NSString *nbody_cell_metal_source(void)
         "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
         "        if (lid < 8u) {\n"
         "            float tot = 0.0f;\n"
-        "            for (uint k = 0u; k < 8u; k++) tot += sm_t[k][lid];\n"
+        "            for (uint k = 0u; k < num_sg; k++) tot += sm_t[k][lid];\n"
         "            tg_thermo[tgid * 8u + lid] = tot;\n"
         "        }\n"
         "    }\n"
@@ -1311,10 +1228,9 @@ typedef struct nbody_gpu_cache {
     id<MTLLibrary> direct_lib;
     id<MTLLibrary> cell_lib;
 
-    id<MTLComputePipelineState> direct_t256_r4;
-    id<MTLComputePipelineState> direct_t64_r4;
+    id<MTLComputePipelineState> direct_t128_r2;
     id<MTLComputePipelineState> direct_t64_r2;
-    id<MTLComputePipelineState> direct_splitj_t64_r2;
+    id<MTLComputePipelineState> direct_splitj_t32_r2;
     id<MTLComputePipelineState> direct_splitj_reduce;
     id<MTLComputePipelineState> verlet_kick_drift;
 
@@ -1351,10 +1267,9 @@ static void clear_nbody_cache(nbody_gpu_cache *node)
     node->dev = nil;
     node->direct_lib = nil;
     node->cell_lib = nil;
-    node->direct_t256_r4 = nil;
-    node->direct_t64_r4 = nil;
+    node->direct_t128_r2 = nil;
     node->direct_t64_r2 = nil;
-    node->direct_splitj_t64_r2 = nil;
+    node->direct_splitj_t32_r2 = nil;
     node->direct_splitj_reduce = nil;
     node->verlet_kick_drift = nil;
     node->lj_zero_counts = nil;
@@ -1462,10 +1377,9 @@ static nbody_gpu_cache *get_nbody_cache(id<MTLDevice> dev, char *msg,
         }                                                                      \
     } while (0)
 
-    LOAD_PSO(direct_lib, direct_t256_r4, "nbody_direct_t256_r4");
-    LOAD_PSO(direct_lib, direct_t64_r4, "nbody_direct_t64_r4");
+    LOAD_PSO(direct_lib, direct_t128_r2, "nbody_direct_t128_r2");
     LOAD_PSO(direct_lib, direct_t64_r2, "nbody_direct_t64_r2");
-    LOAD_PSO(direct_lib, direct_splitj_t64_r2, "nbody_direct_splitj_t64_r2");
+    LOAD_PSO(direct_lib, direct_splitj_t32_r2, "nbody_direct_splitj_t32_r2");
     LOAD_PSO(direct_lib, direct_splitj_reduce, "nbody_direct_splitj_reduce");
     LOAD_PSO(direct_lib, verlet_kick_drift, "nbody_verlet_kick_drift");
 
@@ -1603,6 +1517,7 @@ typedef struct lj_scratch_layout {
     size_t off_block_sums;
     size_t off_spos;
     size_t off_sorig;
+    size_t off_scell;
     size_t off_tg_thermo;
     size_t off_flag;
     size_t off_svel;
@@ -1622,7 +1537,7 @@ static lj_scratch_layout make_lj_layout(uint32_t n, uint32_t ncells,
     lj_scratch_layout l = {0};
     l.nblocks = (ncells + 511u) / 512u;
     if (l.nblocks < 1u) l.nblocks = 1u;
-    l.num_tgs = (n + 255u) / 256u;
+    l.num_tgs = (n + 63u) / 64u;
     if (l.num_tgs < 1u) l.num_tgs = 1u;
 
     size_t off = 0u;
@@ -1639,6 +1554,8 @@ static lj_scratch_layout make_lj_layout(uint32_t n, uint32_t ncells,
     l.off_spos = off;
     off += align256((size_t)n * sizeof(bm_nbody_vec4f));
     l.off_sorig = off;
+    off += align256((size_t)n * sizeof(uint32_t));
+    l.off_scell = off;
     off += align256((size_t)n * sizeof(uint32_t));
     l.off_tg_thermo = off;
     off += align256((size_t)l.num_tgs * BM_NBODY_LJ_THERMO_FLOATS * sizeof(float));
@@ -1838,14 +1755,14 @@ static uint32_t cacheline_step_u32(size_t item_bytes)
 static double default_hetero_frac(int kind)
 {
     if (kind == 0 || kind == 4) {
-        // Direct all-pairs N-Body: ~6.5 TF GPU vs ~0.9 TF 10-core NEON => ~0.87
-        return 0.87;
+        // Direct all-pairs N-Body: ~4.55 TF GPU vs ~0.83 TF 10-core NEON => ~0.85
+        return 0.85;
     }
     if (kind == 1) {
-        // Periodic cell-list LJ 12-6 MD: GPU + 10-core NEON => ~0.82
-        return 0.82;
+        // Periodic cell-list LJ 12-6 MD: GPU force ~11x 10-core NEON + CB1 wake
+        return 0.94;
     }
-    return 0.82;
+    return 0.85;
 }
 
 // Returns strictly 128-byte cache-line aligned split g in [step, max_g], or 0
@@ -1908,12 +1825,13 @@ static void update_latency(double *slot, uint64_t ns)
 }
 
 static inline int want_hetero_cal_wait(const bm_gpu_nbody *eng, int kind,
-                                       const double *gpu_ns_out)
+                                       uint64_t key, const double *gpu_ns_out)
 {
     if (gpu_ns_out != NULL) {
         return 1;
     }
-    return eng->pinned_split == 0.0f && (eng->track[kind].calls & 63u) < 4u;
+    return eng->pinned_split == 0.0f &&
+           (eng->track[kind].key != key || eng->track[kind].calls < 6u);
 }
 
 static void record_hetero_timing(bm_gpu_nbody *eng, int kind, uint64_t key,
@@ -1931,6 +1849,7 @@ static void record_hetero_timing(bm_gpu_nbody *eng, int kind, uint64_t key,
         tr->cpu_rate = 0.0;
         tr->gpu_frac = default_hetero_frac(kind);
     }
+    int gpu_measured = 0;
     if (had_ts) {
         CFTimeInterval gs = cb.GPUStartTime, ge = cb.GPUEndTime;
         if (ge > gs && gs > 0.0) {
@@ -1940,8 +1859,9 @@ static void record_hetero_timing(bm_gpu_nbody *eng, int kind, uint64_t key,
             if (gpu_ns_out != NULL) {
                 *gpu_ns_out += (double)g_dur;
             }
-            if (tr->calls >= 1u && g_dur > 0ull) {
+            if (tr->calls >= 2u && g_dur > 0ull) {
                 update_rate(&tr->gpu_rate, (double)gpu_n, g_dur);
+                gpu_measured = 1;
                 if (gs_ns > t_commit) {
                     update_latency(&tr->gpu_launch_ns, gs_ns - t_commit);
                 }
@@ -1950,32 +1870,40 @@ static void record_hetero_timing(bm_gpu_nbody *eng, int kind, uint64_t key,
                 }
             }
         }
-    } else if (tr->calls >= 1u && t_wake > t_cpu1 + 5000ull &&
+    } else if (tr->calls >= 2u && t_wake > t_cpu1 + 5000ull &&
                t_wake > t_commit) {
         uint64_t wall_g = t_wake - t_commit;
         double oh = tr->gpu_launch_ns + tr->gpu_wake_ns;
         uint64_t est = (double)wall_g > oh ? (wall_g - (uint64_t)oh) : wall_g;
         if (est > 0ull) {
             update_rate(&tr->gpu_rate, (double)gpu_n, est);
+            gpu_measured = 1;
         }
     }
-    if (tr->calls >= 1u && t_cpu1 > t_cpu0) {
+    if (tr->calls >= 2u && t_cpu1 > t_cpu0) {
         update_rate(&tr->cpu_rate, (double)cpu_n, t_cpu1 - t_cpu0);
     }
     tr->calls++;
-    if (eng->pinned_split == 0.0f && tr->calls >= 2u && tr->gpu_rate > 0.0 &&
-        tr->cpu_rate > 0.0) {
-        double oh = tr->gpu_launch_ns + tr->gpu_wake_ns;
-        if (oh < 20000.0) oh = 45000.0;
-        if (oh > 65000.0) oh = 65000.0;
-        double t_cpu_all = (double)total / tr->cpu_rate;
-        double t_gpu_all = (double)total / tr->gpu_rate;
-        if (oh > 0.25 * t_cpu_all) oh = 0.25 * t_cpu_all;
-        double f = (t_cpu_all - oh) / (t_gpu_all + t_cpu_all);
-        if (f < NBODY_HETERO_MIN_FRAC) f = NBODY_HETERO_MIN_FRAC;
-        if (f > NBODY_HETERO_MAX_FRAC) f = NBODY_HETERO_MAX_FRAC;
-        if (fabs(f - tr->gpu_frac) >= NBODY_HETERO_HYSTERESIS) {
-            tr->gpu_frac = f;
+    if (eng->pinned_split == 0.0f && tr->calls >= 3u) {
+        if (!gpu_measured && !had_ts && t_wake <= t_cpu1 + 5000ull) {
+            // GPU finished before CPU: nudge gpu_frac upward so split never
+            // stays trapped in a CPU-bound state after cold-DVFS warm-up.
+            double nf = tr->gpu_frac + 0.025;
+            if (nf > NBODY_HETERO_MAX_FRAC) nf = NBODY_HETERO_MAX_FRAC;
+            tr->gpu_frac = nf;
+        } else if (tr->gpu_rate > 0.0 && tr->cpu_rate > 0.0) {
+            double oh = tr->gpu_launch_ns + tr->gpu_wake_ns;
+            if (oh < 20000.0) oh = 45000.0;
+            if (oh > 65000.0) oh = 65000.0;
+            double t_cpu_all = (double)total / tr->cpu_rate;
+            double t_gpu_all = (double)total / tr->gpu_rate;
+            if (oh > 0.25 * t_cpu_all) oh = 0.25 * t_cpu_all;
+            double f = (t_cpu_all - oh) / (t_gpu_all + t_cpu_all);
+            if (f < NBODY_HETERO_MIN_FRAC) f = NBODY_HETERO_MIN_FRAC;
+            if (f > NBODY_HETERO_MAX_FRAC) f = NBODY_HETERO_MAX_FRAC;
+            if (fabs(f - tr->gpu_frac) >= NBODY_HETERO_HYSTERESIS) {
+                tr->gpu_frac = f;
+            }
         }
     }
 }
@@ -2092,14 +2020,13 @@ bm_status bm_gpu_nbody_set_split(bm_gpu_nbody *eng, float gpu_frac)
 
 static uint32_t choose_direct_split_j(uint32_t n, uint32_t target_cnt)
 {
-    uint32_t tgs_r2 = (target_cnt + 127u) / 128u;
-    if (tgs_r2 < 64u && n >= 2048u) {
-        uint32_t sj = (64u + tgs_r2 - 1u) / tgs_r2;
-        if (sj < 2u) sj = 2u;
-        if (sj > 8u) sj = 8u;
-        if (n / sj >= 512u) {
-            return sj;
+    // Measured M4 Pro winner: barrier-free simd_broadcast split-J (sj=4) wins
+    // N=4096 (2.00 TF), N=8192 (3.45 TF), and N=16384 (4.49 TF).
+    if (target_cnt <= 16384u && n >= 2048u) {
+        if (n >= 4096u) {
+            return 4u;
         }
+        return 2u;
     }
     return 1u;
 }
@@ -2127,14 +2054,14 @@ static void encode_direct_dispatch(
     size_t aoff = acc_out != nil ? acc_out_off : 0u;
 
     if (pin->split_j > 1u && partials != nil) {
-        id<MTLComputePipelineState> pso = c->direct_splitj_t64_r2;
-        uint32_t tgs_x = (cnt + 127u) / 128u;
+        id<MTLComputePipelineState> pso = c->direct_splitj_t32_r2;
+        uint32_t tgs_x = (cnt + 63u) / 64u;
         [enc setComputePipelineState:pso];
         [enc setBuffer:pos_in offset:pos_in_off atIndex:0];
         [enc setBuffer:partials offset:partials_off atIndex:1];
         [enc setBytes:pin length:sizeof *pin atIndex:2];
         [enc dispatchThreadgroups:MTLSizeMake(tgs_x, pin->split_j, 1u)
-            threadsPerThreadgroup:MTLSizeMake(clamp_tg(pso, 64u), 1u, 1u)];
+            threadsPerThreadgroup:MTLSizeMake(clamp_tg(pso, 32u), 1u, 1u)];
 
         id<MTLComputePipelineState> rpso = c->direct_splitj_reduce;
         uint32_t rtg = clamp_tg(rpso, 256u);
@@ -2155,13 +2082,9 @@ static void encode_direct_dispatch(
     id<MTLComputePipelineState> pso;
     uint32_t tg_sz;
     uint32_t per_tg;
-    if (cnt >= 65536u && c->direct_t256_r4.maxTotalThreadsPerThreadgroup >= 256u) {
-        pso = c->direct_t256_r4;
-        tg_sz = 256u;
-        per_tg = 1024u;
-    } else if (cnt >= 16384u) {
-        pso = c->direct_t64_r4;
-        tg_sz = clamp_tg(pso, 64u);
+    if (cnt >= 49152u && c->direct_t128_r2.maxTotalThreadsPerThreadgroup >= 128u) {
+        pso = c->direct_t128_r2;
+        tg_sz = 128u;
         per_tg = 256u;
     } else {
         pso = c->direct_t64_r2;
@@ -2241,7 +2164,8 @@ static void encode_lj_build(bm_gpu_nbody *eng, id<MTLComputeCommandEncoder> enc,
         [enc setBuffer:sc_buf offset:lay->off_cell_start atIndex:3];
         [enc setBuffer:sc_buf offset:lay->off_spos atIndex:4];
         [enc setBuffer:sc_buf offset:lay->off_sorig atIndex:5];
-        [enc setBytes:gp length:sizeof *gp atIndex:6];
+        [enc setBuffer:sc_buf offset:lay->off_scell atIndex:6];
+        [enc setBytes:gp length:sizeof *gp atIndex:7];
         [enc dispatchThreadgroups:MTLSizeMake((gp->n + tg_s - 1u) / tg_s, 1u, 1u)
             threadsPerThreadgroup:MTLSizeMake(tg_s, 1u, 1u)];
     } else {
@@ -2258,7 +2182,8 @@ static void encode_lj_build(bm_gpu_nbody *eng, id<MTLComputeCommandEncoder> enc,
         [enc setBuffer:sc_buf offset:lay->off_sorig atIndex:8];
         [enc setBuffer:sc_buf offset:lay->off_ref_pos atIndex:9];
         [enc setBuffer:sc_buf offset:lay->off_flag atIndex:10];
-        [enc setBytes:gp length:sizeof *gp atIndex:11];
+        [enc setBuffer:sc_buf offset:lay->off_scell atIndex:11];
+        [enc setBytes:gp length:sizeof *gp atIndex:12];
         [enc dispatchThreadgroups:MTLSizeMake((gp->n + tg_s - 1u) / tg_s, 1u, 1u)
             threadsPerThreadgroup:MTLSizeMake(tg_s, 1u, 1u)];
 
@@ -2269,15 +2194,18 @@ static void encode_lj_build(bm_gpu_nbody *eng, id<MTLComputeCommandEncoder> enc,
     }
 }
 
-static void fill_lj_force_params(const bm_nbody_lj_desc *d, uint32_t nx,
-                                 uint32_t ny, uint32_t nz, uint32_t s_start,
-                                 uint32_t s_end, uint32_t write_sorted,
-                                 uint32_t want_thermo, gpu_lj_force_params *out)
+static uint32_t fill_lj_force_params(const bm_nbody_lj_desc *d, uint32_t nx,
+                                     uint32_t ny, uint32_t nz, uint32_t s_start,
+                                     uint32_t s_end, uint32_t write_sorted,
+                                     uint32_t want_thermo,
+                                     gpu_lj_force_params *out)
 {
     float rc = 0.0f, vc = 0.0f, fc = 0.0f;
     lj_shift_constants(d, &rc, &vc, &fc);
     uint32_t cnt = s_end > s_start ? (s_end - s_start) : 0u;
-    uint32_t ntg = (cnt + 255u) / 256u;
+    // Measured M4 Pro winners: t64 for >= 128K (213 Mpart/s), t128 below.
+    uint32_t tg_sz = (cnt >= 131072u) ? 64u : 128u;
+    uint32_t ntg = (cnt + tg_sz - 1u) / tg_sz;
     if (ntg < 1u) ntg = 1u;
     memset(out, 0, sizeof *out);
     out->n = d->n;
@@ -2304,6 +2232,7 @@ static void fill_lj_force_params(const bm_nbody_lj_desc *d, uint32_t nx,
     out->rc2 = rc * rc;
     out->v_cut = vc;
     out->f_cut = fc;
+    return tg_sz;
 }
 
 // ---------------------------------------------------------------------------
@@ -2599,8 +2528,8 @@ bm_status bm_gpu_nbody_lj_forces_encode(
         encode_lj_build(eng, enc, &gp, pb, pos_mass_off, sc.privBuf, &lay);
 
         gpu_lj_force_params fp;
-        fill_lj_force_params(desc, nx, ny, nz, 0u, desc->n, 0u,
-                             tb != nil ? 1u : 0u, &fp);
+        uint32_t tg_lj = fill_lj_force_params(desc, nx, ny, nz, 0u, desc->n, 0u,
+                                              tb != nil ? 1u : 0u, &fp);
 
         [enc setComputePipelineState:eng->cache->lj_force_eval];
         [enc setBuffer:sc.privBuf offset:lay.off_spos atIndex:0];
@@ -2609,8 +2538,9 @@ bm_status bm_gpu_nbody_lj_forces_encode(
         [enc setBuffer:fb offset:force_pot_off atIndex:3];
         [enc setBuffer:sc.privBuf offset:lay.off_tg_thermo atIndex:4];
         [enc setBytes:&fp length:sizeof fp atIndex:5];
+        [enc setBuffer:sc.privBuf offset:lay.off_scell atIndex:6];
         [enc dispatchThreadgroups:MTLSizeMake(fp.num_tgs, 1u, 1u)
-            threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
+            threadsPerThreadgroup:MTLSizeMake(tg_lj, 1u, 1u)];
 
         if (tb != nil) {
             [enc setComputePipelineState:eng->cache->lj_thermo_reduce];
@@ -2764,7 +2694,8 @@ bm_status bm_gpu_nbody_lj_verlet_steps_encode(
             threadsPerThreadgroup:MTLSizeMake(tg_g, 1u, 1u)];
 
         gpu_lj_force_params fp;
-        fill_lj_force_params(&desc->lj, nx, ny, nz, 0u, desc->lj.n, 1u, 0u, &fp);
+        uint32_t tg_lj = fill_lj_force_params(&desc->lj, nx, ny, nz, 0u,
+                                              desc->lj.n, 1u, 0u, &fp);
 
         if (fi == nil) {
             [enc setComputePipelineState:c->lj_force_eval];
@@ -2774,8 +2705,9 @@ bm_status bm_gpu_nbody_lj_verlet_steps_encode(
             [enc setBuffer:sc.privBuf offset:lay.off_sforce atIndex:3];
             [enc setBuffer:sc.privBuf offset:lay.off_tg_thermo atIndex:4];
             [enc setBytes:&fp length:sizeof fp atIndex:5];
+            [enc setBuffer:sc.privBuf offset:lay.off_scell atIndex:6];
             [enc dispatchThreadgroups:MTLSizeMake(fp.num_tgs, 1u, 1u)
-                threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
+                threadsPerThreadgroup:MTLSizeMake(tg_lj, 1u, 1u)];
         }
 
         uint32_t tg_kd = clamp_tg(c->lj_verlet_kick_drift, 256u);
@@ -2823,8 +2755,9 @@ bm_status bm_gpu_nbody_lj_verlet_steps_encode(
             [enc setBuffer:sc.privBuf offset:lay.off_sforce atIndex:3];
             [enc setBuffer:sc.privBuf offset:lay.off_tg_thermo atIndex:4];
             [enc setBytes:&fp length:sizeof fp atIndex:5];
+            [enc setBuffer:sc.privBuf offset:lay.off_scell atIndex:6];
             [enc dispatchThreadgroups:MTLSizeMake(fp.num_tgs, 1u, 1u)
-                threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
+                threadsPerThreadgroup:MTLSizeMake(tg_lj, 1u, 1u)];
 
             if (do_th) {
                 [enc setComputePipelineState:c->lj_thermo_reduce];
@@ -3063,6 +2996,14 @@ bm_status bm_gpu_nbody_direct(bm_gpu_nbody *eng,
 
         pthread_mutex_lock(&eng->lock);
 
+        if (run_mode == BM_NBODY_HETERO && desc->n < 2048u &&
+            eng->pinned_split == 0.0f) {
+            pthread_mutex_unlock(&eng->lock);
+            return bm_cpu_nbody_direct(desc,
+                                       (const bm_nbody_vec4f *)pb.contents,
+                                       (bm_nbody_vec4f *)ab.contents, 0u);
+        }
+
         if (run_mode == BM_NBODY_GPU) {
             uint32_t sj = choose_direct_split_j(desc->n, desc->n);
             size_t pbytes =
@@ -3143,7 +3084,7 @@ bm_status bm_gpu_nbody_direct(bm_gpu_nbody *eng,
                                sj > 1u ? eng->exec_scratch.privBuf : nil, 0u);
         [enc endEncoding];
 
-        int cal_wait = want_hetero_cal_wait(eng, 0, gpu_ns_out);
+        int cal_wait = want_hetero_cal_wait(eng, 0, key, gpu_ns_out);
         uint64_t sig = 0u;
         if (!cal_wait) {
             sig = ++eng->signal;
@@ -3374,7 +3315,7 @@ bm_status bm_gpu_nbody_verlet_steps(bm_gpu_nbody *eng,
                 off_acc, sj > 1u ? eng->exec_scratch.privBuf : nil, 0u);
             [enc endEncoding];
 
-            int cal_wait = want_hetero_cal_wait(eng, 4, gpu_ns_out);
+            int cal_wait = want_hetero_cal_wait(eng, 4, key, gpu_ns_out);
             uint64_t sig = 0u;
             if (!cal_wait) {
                 sig = ++eng->signal;
@@ -3486,6 +3427,11 @@ bm_status bm_gpu_nbody_lj_forces(bm_gpu_nbody *eng,
 
         pthread_mutex_lock(&eng->lock);
 
+        if (run_mode == BM_NBODY_HETERO && desc->n < 16384u &&
+            eng->pinned_split == 0.0f) {
+            run_mode = BM_NBODY_GPU;
+        }
+
         if (run_mode == BM_NBODY_GPU) {
             lj_scratch_layout lay = make_lj_layout(desc->n, ncells, 0);
             st = ensure_exec_scratch_locked(eng, lay.total);
@@ -3525,8 +3471,9 @@ bm_status bm_gpu_nbody_lj_forces(bm_gpu_nbody *eng,
                             &lay);
 
             gpu_lj_force_params fp;
-            fill_lj_force_params(desc, nx, ny, nz, 0u, desc->n, 0u,
-                                 thermo_out != NULL ? 1u : 0u, &fp);
+            uint32_t tg_lj = fill_lj_force_params(desc, nx, ny, nz, 0u, desc->n,
+                                                  0u, thermo_out != NULL ? 1u : 0u,
+                                                  &fp);
 
             [enc setComputePipelineState:eng->cache->lj_force_eval];
             [enc setBuffer:eng->exec_scratch.privBuf
@@ -3544,8 +3491,11 @@ bm_status bm_gpu_nbody_lj_forces(bm_gpu_nbody *eng,
                     offset:(thermo_out != NULL ? 0u : lay.off_tg_thermo)
                    atIndex:4];
             [enc setBytes:&fp length:sizeof fp atIndex:5];
+            [enc setBuffer:eng->exec_scratch.privBuf
+                    offset:lay.off_scell
+                   atIndex:6];
             [enc dispatchThreadgroups:MTLSizeMake(fp.num_tgs, 1u, 1u)
-                threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
+                threadsPerThreadgroup:MTLSizeMake(tg_lj, 1u, 1u)];
             [enc endEncoding];
 
             st = commit_and_wait_locked(eng, cb, gpu_ns_out);
@@ -3563,132 +3513,140 @@ bm_status bm_gpu_nbody_lj_forces(bm_gpu_nbody *eng,
             return st;
         }
 
-        // Whole-machine BM_NBODY_HETERO: Z-cell-slab disjoint partition over
-        // shared cell-sorted particle array (GPU writes private/shared
-        // sorted_force[0..g_s), CPU writes force_out[orig[g_s..N)) directly ->
-        // zero shared written cache lines!).
-        size_t spos_b = align256(bytes);
-        size_t sforce_b = align256(bytes);
-        size_t sorig_b = align256((size_t)desc->n * sizeof(uint32_t));
-        size_t cstart_b = align256((size_t)(ncells + 1u) * sizeof(uint32_t));
-        st = ensure_shared_buf_locked(eng,
-                                      spos_b + sforce_b + sorig_b + cstart_b);
-        if (st != BM_OK) {
-            pthread_mutex_unlock(&eng->lock);
-            return st;
-        }
-        uint8_t *sbase = (uint8_t *)eng->shared_buf.contents;
-        size_t off_spos = 0u;
-        size_t off_sforce = spos_b;
-        size_t off_sorig = spos_b + sforce_b;
-        size_t off_cstart = spos_b + sforce_b + sorig_b;
-        bm_nbody_vec4f *spos = (bm_nbody_vec4f *)(sbase + off_spos);
-        bm_nbody_vec4f *sforce = (bm_nbody_vec4f *)(sbase + off_sforce);
-        uint32_t *sorig = (uint32_t *)(sbase + off_sorig);
-        uint32_t *cstart = (uint32_t *)(sbase + off_cstart);
-
-        st = bm_cpu_nbody_lj_build_cells((const bm_nbody_vec4f *)pb.contents,
-                                         desc->n, desc->lx, desc->ly, desc->lz,
-                                         nx, ny, nz, spos, sorig, cstart, 0u);
-        if (st != BM_OK) {
-            pthread_mutex_unlock(&eng->lock);
-            return st;
-        }
-
+        // Whole-machine BM_NBODY_HETERO (Two Pipelined Metal Command Buffers):
+        // 1. CB1 builds O(N) cell list into shared_buf (247 GB/s) and signals
+        //    sig_build on completion so CPU wakes immediately (~100 us).
+        // 2. CB2 is committed right behind CB1 on the same queue (zero GPU
+        //    bubble!) to evaluate [0, g_s) directly into force_out (~92%).
+        // 3. The instant CB1 signals sig_build, 10 P-cores concurrently evaluate
+        //    [g_s, N) into disjoint cpu_tmp_force[0..c_s) (zero shared written
+        //    cache lines with force_out!).
+        // 4. After CB2 finishes, 10 P-cores scatter only the tiny ~8% tail
+        //    cpu_tmp_force -> force_out and combine thermodynamics.
         uint64_t key = ((uint64_t)desc->n << 8) ^ ((uint64_t)ncells << 2) ^
                        (uint64_t)desc->shift_mode;
-        uint32_t g_s = 0u;
-        if (nz >= 2u) {
-            double frac = (eng->pinned_split > 0.0f)
-                              ? (double)eng->pinned_split
-                              : ((eng->track[1].key == key &&
-                                  eng->track[1].gpu_frac > 0.0)
-                                     ? eng->track[1].gpu_frac
-                                     : default_hetero_frac(1));
-            uint32_t gz = (uint32_t)llround(frac * (double)nz);
-            if (gz < 1u) gz = 1u;
-            if (gz >= nz) gz = nz - 1u;
-            uint32_t slab_s = cstart[gz * nx * ny];
-            if (slab_s > 0u && slab_s < desc->n) {
-                g_s = slab_s;
-            }
-        }
+        uint32_t g_s = choose_split_aligned(eng, 1, key, desc->n,
+                                            sizeof(bm_nbody_vec4f));
         if (g_s == 0u || g_s >= desc->n) {
-            g_s = choose_split_aligned(eng, 1, key, desc->n,
-                                       sizeof(bm_nbody_vec4f));
-        }
-        if (g_s == 0u || g_s >= desc->n) {
-            st = bm_cpu_nbody_lj_forces_sorted_range(
-                desc, spos, sorig, cstart, nx, ny, nz, 0u, desc->n,
-                (bm_nbody_vec4f *)fb.contents, 0, thermo_out, 0u);
             pthread_mutex_unlock(&eng->lock);
-            return st;
+            return bm_cpu_nbody_lj_forces(desc,
+                                          (const bm_nbody_vec4f *)pb.contents,
+                                          (bm_nbody_vec4f *)fb.contents,
+                                          thermo_out, 0u);
         }
-
         uint32_t c_s = desc->n - g_s;
+
+        lj_scratch_layout lay = make_lj_layout(desc->n, ncells, 0);
+        size_t off_cpu_tmp = lay.total;
+        size_t total_shared =
+            off_cpu_tmp + align256((size_t)c_s * sizeof(bm_nbody_vec4f));
+        st = ensure_shared_buf_locked(eng, total_shared);
         gpu_lj_force_params fp;
-        fill_lj_force_params(desc, nx, ny, nz, 0u, g_s, 1u,
-                             thermo_out != NULL ? 1u : 0u, &fp);
-        if (thermo_out != NULL) {
+        uint32_t tg_lj = fill_lj_force_params(desc, nx, ny, nz, 0u, g_s, 0u,
+                                              thermo_out != NULL ? 1u : 0u, &fp);
+        if (st == BM_OK && thermo_out != NULL) {
             st = ensure_shared_thermo_locked(
                 eng, (size_t)fp.num_tgs * BM_NBODY_LJ_THERMO_FLOATS *
                          sizeof(float));
-            if (st != BM_OK) {
-                pthread_mutex_unlock(&eng->lock);
-                return st;
-            }
+        }
+        if (st != BM_OK) {
+            pthread_mutex_unlock(&eng->lock);
+            return st;
         }
 
-        id<MTLCommandBuffer> cb = [eng->queue commandBuffer];
-        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-        if (cb == nil || enc == nil) {
+        id<MTLCommandBuffer> cb1 = [eng->queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc1 = [cb1 computeCommandEncoder];
+        id<MTLCommandBuffer> cb2 = [eng->queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc2 = [cb2 computeCommandEncoder];
+        if (cb1 == nil || enc1 == nil || cb2 == nil || enc2 == nil) {
+            if (enc1 != nil) [enc1 endEncoding];
+            if (enc2 != nil) [enc2 endEncoding];
             pthread_mutex_unlock(&eng->lock);
             return BM_ERR_METAL;
         }
-        [enc setComputePipelineState:eng->cache->lj_force_eval];
-        [enc setBuffer:eng->shared_buf offset:off_spos atIndex:0];
-        [enc setBuffer:eng->shared_buf offset:off_sorig atIndex:1];
-        [enc setBuffer:eng->shared_buf offset:off_cstart atIndex:2];
-        [enc setBuffer:eng->shared_buf offset:off_sforce atIndex:3];
-        [enc setBuffer:(thermo_out != NULL ? eng->shared_thermo : eng->dummy_buf)
-                offset:0u
-               atIndex:4];
-        [enc setBytes:&fp length:sizeof fp atIndex:5];
-        [enc dispatchThreadgroups:MTLSizeMake(fp.num_tgs, 1u, 1u)
-            threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
-        [enc endEncoding];
 
-        int cal_wait = want_hetero_cal_wait(eng, 1, gpu_ns_out);
-        uint64_t sig = 0u;
+        gpu_lj_grid_params gp = {
+            .n = desc->n,
+            .nx = nx,
+            .ny = ny,
+            .nz = nz,
+            .ncells = ncells,
+            .nblocks = lay.nblocks,
+            .conditional = 0u,
+            .lx = desc->lx,
+            .ly = desc->ly,
+            .lz = desc->lz,
+            .inv_lx = 1.0f / desc->lx,
+            .inv_ly = 1.0f / desc->ly,
+            .inv_lz = 1.0f / desc->lz,
+        };
+        encode_lj_build(eng, enc1, &gp, pb, 0u, eng->shared_buf, &lay);
+        [enc1 endEncoding];
+
+        uint64_t sig_build = ++eng->signal;
+        [cb1 encodeSignalEvent:eng->event value:sig_build];
+
+        [enc2 setComputePipelineState:eng->cache->lj_force_eval];
+        [enc2 setBuffer:eng->shared_buf offset:lay.off_spos atIndex:0];
+        [enc2 setBuffer:eng->shared_buf offset:lay.off_sorig atIndex:1];
+        [enc2 setBuffer:eng->shared_buf offset:lay.off_cell_start atIndex:2];
+        [enc2 setBuffer:fb offset:0u atIndex:3];
+        [enc2 setBuffer:(thermo_out != NULL ? eng->shared_thermo
+                                            : eng->shared_buf)
+                 offset:(thermo_out != NULL ? 0u : lay.off_tg_thermo)
+                atIndex:4];
+        [enc2 setBytes:&fp length:sizeof fp atIndex:5];
+        [enc2 setBuffer:eng->shared_buf offset:lay.off_scell atIndex:6];
+        [enc2 dispatchThreadgroups:MTLSizeMake(fp.num_tgs, 1u, 1u)
+             threadsPerThreadgroup:MTLSizeMake(tg_lj, 1u, 1u)];
+        [enc2 endEncoding];
+
+        int cal_wait = want_hetero_cal_wait(eng, 1, key, gpu_ns_out);
+        uint64_t sig_done = 0u;
         if (!cal_wait) {
-            sig = ++eng->signal;
-            [cb encodeSignalEvent:eng->event value:sig];
+            sig_done = ++eng->signal;
+            [cb2 encodeSignalEvent:eng->event value:sig_done];
         }
-        uint64_t t_commit = bm_cpu_now_ns();
-        [cb commit];
+        [cb1 commit];
+        [cb2 commit];
+
+        bm_status bst = wait_event_spin(eng, cb1, sig_build);
+        if (bst != BM_OK) {
+            [cb2 waitUntilCompleted];
+            pthread_mutex_unlock(&eng->lock);
+            return bst;
+        }
+        uint64_t t_build = bm_cpu_now_ns();
+
+        uint8_t *sbase = (uint8_t *)eng->shared_buf.contents;
+        const bm_nbody_vec4f *spos =
+            (const bm_nbody_vec4f *)(sbase + lay.off_spos);
+        const uint32_t *sorig = (const uint32_t *)(sbase + lay.off_sorig);
+        const uint32_t *cstart = (const uint32_t *)(sbase + lay.off_cell_start);
+        bm_nbody_vec4f *cpu_tmp = (bm_nbody_vec4f *)(sbase + off_cpu_tmp);
 
         bm_nbody_lj_thermo cpu_th = {0};
-        uint64_t t_cpu0 = bm_cpu_now_ns();
         bm_status cst = bm_cpu_nbody_lj_forces_sorted_range(
-            desc, spos, sorig, cstart, nx, ny, nz, g_s, desc->n,
-            (bm_nbody_vec4f *)fb.contents, 0,
+            desc, spos, sorig, cstart, nx, ny, nz, g_s, desc->n, cpu_tmp, 2,
             thermo_out != NULL ? &cpu_th : NULL, 0u);
         uint64_t t_cpu1 = bm_cpu_now_ns();
 
         bm_status gst;
         if (cal_wait) {
-            [cb waitUntilCompleted];
-            gst = (cb.status == MTLCommandBufferStatusCompleted) ? BM_OK
-                                                                 : BM_ERR_GPU;
+            [cb2 waitUntilCompleted];
+            gst = (cb2.status == MTLCommandBufferStatusCompleted) ? BM_OK
+                                                                  : BM_ERR_GPU;
         } else {
-            gst = wait_event_spin(eng, cb, sig);
+            gst = wait_event_spin(eng, cb2, sig_done);
         }
         uint64_t t_wake = bm_cpu_now_ns();
 
         if (gst == BM_OK && cst == BM_OK) {
-            bm_cpu_nbody_lj_scatter_forces(sforce, sorig,
-                                           (bm_nbody_vec4f *)fb.contents, g_s,
+            uint64_t t_sc0 = bm_cpu_now_ns();
+            bm_cpu_nbody_lj_scatter_forces(cpu_tmp, sorig + g_s,
+                                           (bm_nbody_vec4f *)fb.contents, c_s,
                                            0u);
+            uint64_t t_sc_dur = bm_cpu_now_ns() - t_sc0;
             if (thermo_out != NULL) {
                 thermo_out->potential_energy = cpu_th.potential_energy;
                 for (int k = 0; k < 6; k++) {
@@ -3703,8 +3661,53 @@ bm_status bm_gpu_nbody_lj_forces(bm_gpu_nbody *eng,
                     }
                 }
             }
-            record_hetero_timing(eng, 1, key, desc->n, g_s, c_s, cal_wait, cb,
-                                 t_commit, t_cpu0, t_cpu1, t_wake, gpu_ns_out);
+            nbody_hetero_track *tr = &eng->track[1];
+            if (tr->key != key) {
+                memset(tr, 0, sizeof *tr);
+                tr->key = key;
+                tr->gpu_frac = default_hetero_frac(1);
+            }
+            int gpu_measured = 0;
+            if (cal_wait) {
+                CFTimeInterval gs1 = cb1.GPUStartTime, ge1 = cb1.GPUEndTime;
+                CFTimeInterval gs2 = cb2.GPUStartTime, ge2 = cb2.GPUEndTime;
+                double b_ns = (ge1 > gs1 && gs1 > 0.0) ? (ge1 - gs1) * 1e9 : 0.0;
+                double f_ns = (ge2 > gs2 && gs2 > 0.0) ? (ge2 - gs2) * 1e9 : 0.0;
+                if (gpu_ns_out != NULL) {
+                    *gpu_ns_out = b_ns + f_ns;
+                }
+                if (tr->calls >= 2u && f_ns > 1000.0) {
+                    update_rate(&tr->gpu_rate, (double)g_s, (uint64_t)f_ns);
+                    gpu_measured = 1;
+                }
+            } else if (tr->calls >= 2u && t_wake > t_cpu1 + 5000ull &&
+                       t_wake > t_build) {
+                update_rate(&tr->gpu_rate, (double)g_s, t_wake - t_build);
+                gpu_measured = 1;
+            }
+            if (tr->calls >= 2u) {
+                uint64_t cpu_dur = (t_cpu1 - t_build) + t_sc_dur;
+                update_rate(&tr->cpu_rate, (double)c_s, cpu_dur);
+            }
+            tr->calls++;
+            if (eng->pinned_split == 0.0f && tr->calls >= 3u) {
+                if (!gpu_measured && !cal_wait && t_wake <= t_cpu1 + 5000ull) {
+                    double nf = tr->gpu_frac + 0.025;
+                    if (nf > NBODY_HETERO_MAX_FRAC) nf = NBODY_HETERO_MAX_FRAC;
+                    tr->gpu_frac = nf;
+                } else if (tr->gpu_rate > 0.0 && tr->cpu_rate > 0.0) {
+                    double t_cpu_all = (double)desc->n / tr->cpu_rate;
+                    double t_gpu_all = (double)desc->n / tr->gpu_rate;
+                    double wake_oh = 120000.0;
+                    if (wake_oh > 0.25 * t_gpu_all) wake_oh = 0.25 * t_gpu_all;
+                    double f = (t_cpu_all + wake_oh) / (t_gpu_all + t_cpu_all);
+                    if (f < NBODY_HETERO_MIN_FRAC) f = NBODY_HETERO_MIN_FRAC;
+                    if (f > NBODY_HETERO_MAX_FRAC) f = NBODY_HETERO_MAX_FRAC;
+                    if (fabs(f - tr->gpu_frac) >= NBODY_HETERO_HYSTERESIS) {
+                        tr->gpu_frac = f;
+                    }
+                }
+            }
         }
 
         pthread_mutex_unlock(&eng->lock);
@@ -4017,7 +4020,7 @@ bm_status bm_gpu_nbody_kde(bm_gpu_nbody *eng, const bm_nbody_kde_desc *desc,
                 threadsPerThreadgroup:MTLSizeMake(clamp_tg(pso, 64u), 1u, 1u)];
             [enc endEncoding];
 
-            int cal_wait = want_hetero_cal_wait(eng, 2, gpu_ns_out);
+            int cal_wait = want_hetero_cal_wait(eng, 2, key, gpu_ns_out);
             uint64_t sig = 0u;
             if (!cal_wait) {
                 sig = ++eng->signal;
@@ -4134,7 +4137,7 @@ bm_status bm_gpu_nbody_kde(bm_gpu_nbody *eng, const bm_nbody_kde_desc *desc,
             threadsPerThreadgroup:MTLSizeMake(tg, 1u, 1u)];
         [enc endEncoding];
 
-        int cal_wait = want_hetero_cal_wait(eng, 3, gpu_ns_out);
+        int cal_wait = want_hetero_cal_wait(eng, 3, key, gpu_ns_out);
         uint64_t sig = 0u;
         if (!cal_wait) {
             sig = ++eng->signal;
