@@ -308,7 +308,7 @@ if(NOT CMAKE_C_FLAGS MATCHES "-fsanitize" AND NOT BM_SANITIZE)
             $<TARGET_FILE:test_cluster> $<TARGET_FILE:test_geom>
             $<TARGET_FILE:test_opt> $<TARGET_FILE:test_codec>
             $<TARGET_FILE:test_olap> $<TARGET_FILE:test_tensor>
-            $<TARGET_FILE:test_bio>)
+            $<TARGET_FILE:test_bio> $<TARGET_FILE:test_crypto>)
   set_tests_properties(sme_streaming_only PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 # The listings under tests/sme say the check itself works: it must reject SVE
@@ -1132,3 +1132,20 @@ target_link_libraries(test_bio PRIVATE
   "-framework Foundation")
 add_test(NAME bio_hw COMMAND test_bio hw)
 set_tests_properties(bio_hw PROPERTIES LABELS hw TIMEOUT 300)
+
+# Whole-machine cryptography, authenticated encryption, and post-quantum NTT
+# checks cover official NIST SP 800-38A/38D AES-256-CTR/GCM KATs, RFC 8439
+# ChaCha20-Poly1305 KATs, FIPS 180-4 SHA-256 and Merkle tree KATs, tampered-tag
+# rejection without plaintext leakage, exact schoolbook polynomial parity for
+# FIPS 203 ML-KEM Kyber and 32-bit FHE NTTs (n=256..4096), odd lengths, and
+# 4-thread CPU TSan stress (non-hw); crypto_hw covers GPU/HETERO/AUTO parity,
+# extreme 0.01/0.99 splits, shape-key reuse, single-CB 0xA5 offset canaries,
+# every-slot MTLStorageModePrivate matrix, and 4-caller GPU/HETERO TSan stress.
+bm_add_test(test_crypto SOURCES test_crypto.m)
+target_compile_options(test_crypto PRIVATE
+  $<$<COMPILE_LANGUAGE:OBJC>:-fobjc-arc>)
+target_link_libraries(test_crypto PRIVATE
+  "-framework Metal"
+  "-framework Foundation")
+add_test(NAME crypto_hw COMMAND test_crypto hw)
+set_tests_properties(crypto_hw PROPERTIES LABELS hw TIMEOUT 300)
