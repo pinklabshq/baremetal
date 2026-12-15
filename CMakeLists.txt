@@ -206,6 +206,7 @@ set(BM_SOURCES
   tools/bm/vs_cluster.m
   tools/bm/vs_geom.m
   tools/bm/vs_opt.m
+  tools/bm/vs_codec.m
 )
 
 # Streaming-mode code needs the M4's SME2. -mcpu=apple-m4 enables it only
@@ -248,7 +249,8 @@ target_link_libraries(bm PRIVATE
   "-framework Metal"
   "-framework MetalPerformanceShaders"
   "-framework MetalPerformanceShadersGraph"
-  "-framework Accelerate")
+  "-framework Accelerate"
+  compression)
 set_target_properties(bm PROPERTIES
   INSTALL_RPATH "@loader_path/../${CMAKE_INSTALL_LIBDIR}")
 

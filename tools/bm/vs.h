@@ -425,4 +425,12 @@ bm_status vs_geom_prepare(const vs_request *request, vs_pair *pair,
 bm_status vs_opt_prepare(const vs_request *request, vs_pair *pair,
                          char *message, size_t message_size);
 
+// Whole-machine baremetal data compression, columnar SIMD bit-packing, Parquet
+// BYTE_STREAM_SPLIT, hardware Castagnoli CRC32C, and parallel BLAKE3-256
+// hashing cases raced head to head against Apple Compression.framework
+// (COMPRESSION_LZ4_RAW), CommonCrypto (CC_SHA256), Accelerate (vImage / vDSP),
+// and 10-core GCD baselines.
+bm_status vs_codec_prepare(const vs_request *request, vs_pair *pair,
+                           char *message, size_t message_size);
+
 #endif
