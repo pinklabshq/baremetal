@@ -51,5 +51,6 @@
 #include <baremetal/tensor.h>
 #include <baremetal/bio.h>
 #include <baremetal/crypto.h>
+#include <baremetal/splat.h>
 
 #endif
