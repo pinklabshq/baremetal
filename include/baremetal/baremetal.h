@@ -46,5 +46,6 @@
 #include <baremetal/cluster.h>
 #include <baremetal/geom.h>
 #include <baremetal/opt.h>
+#include <baremetal/codec.h>
 
 #endif
