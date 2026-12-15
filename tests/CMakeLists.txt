@@ -307,7 +307,8 @@ if(NOT CMAKE_C_FLAGS MATCHES "-fsanitize" AND NOT BM_SANITIZE)
             $<TARGET_FILE:test_graph> $<TARGET_FILE:test_nbody>
             $<TARGET_FILE:test_cluster> $<TARGET_FILE:test_geom>
             $<TARGET_FILE:test_opt> $<TARGET_FILE:test_codec>
-            $<TARGET_FILE:test_olap> $<TARGET_FILE:test_tensor>)
+            $<TARGET_FILE:test_olap> $<TARGET_FILE:test_tensor>
+            $<TARGET_FILE:test_bio>)
   set_tests_properties(sme_streaming_only PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 # The listings under tests/sme say the check itself works: it must reject SVE
@@ -1111,3 +1112,23 @@ target_link_libraries(test_tensor PRIVATE
   "-framework Foundation")
 add_test(NAME tensor_hw COMMAND test_tensor hw)
 set_tests_properties(tensor_hw PROPERTIES LABELS hw TIMEOUT 300)
+
+# Whole-machine computational genomics and sequence alignment checks cover
+# descriptor/bounds/overlap validation, 100%-exact scalar int64 Gotoh SW/NW
+# parity on DNA and BLOSUM62 protein (including zero-score, all-mismatch,
+# long-gap, variable-length, asymmetric, and int16-overflow boundary cases),
+# 100%-exact Wagner-Fischer parity on 1..577-bp multi-word Myers global and
+# semi-global edit distance, exact canonical k-mer (k=1..31) and (w, k)-
+# minimizer parity with N-skipping, exact brute-force FM-Index backward-search
+# parity, and 4-thread CPU TSan stress (non-hw); bio_hw covers Metal GPU and
+# extreme 0.01/0.99 hetero splits on odd batch counts, single-CB encode
+# chaining with 0xA5 offset guard canaries, every-slot MTLStorageModePrivate
+# matrix, and 4-caller shared-handle GPU/HETERO TSan stress.
+bm_add_test(test_bio SOURCES test_bio.m)
+target_compile_options(test_bio PRIVATE
+  $<$<COMPILE_LANGUAGE:OBJC>:-fobjc-arc>)
+target_link_libraries(test_bio PRIVATE
+  "-framework Metal"
+  "-framework Foundation")
+add_test(NAME bio_hw COMMAND test_bio hw)
+set_tests_properties(bio_hw PROPERTIES LABELS hw TIMEOUT 300)
