@@ -302,7 +302,8 @@ if(NOT CMAKE_C_FLAGS MATCHES "-fsanitize" AND NOT BM_SANITIZE)
             $<TARGET_FILE:test_qr> $<TARGET_FILE:test_knn>
             $<TARGET_FILE:test_eigen> $<TARGET_FILE:test_ssm>
             $<TARGET_FILE:test_img> $<TARGET_FILE:test_dsp>
-            $<TARGET_FILE:test_train> $<TARGET_FILE:test_solver>)
+            $<TARGET_FILE:test_train> $<TARGET_FILE:test_solver>
+            $<TARGET_FILE:test_rand>)
   set_tests_properties(sme_streaming_only PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 # The listings under tests/sme say the check itself works: it must reject SVE
@@ -903,3 +904,24 @@ target_link_libraries(test_solver PRIVATE
   "-framework Foundation")
 add_test(NAME solver_hw COMMAND test_solver hw)
 set_tests_properties(solver_hw PROPERTIES LABELS hw TIMEOUT 300)
+
+# Counter-based PRNG (Philox-4x32-10), Box-Muller / Truncated Normal, Joe-Kuo
+# Sobol QMC, Gumbel-Max Categorical sampling, and zero-materialization GBM
+# Monte Carlo checks cover Salmon SC11 KAT vectors, validation, 1T/10T and
+# odd-offset skip-ahead determinism, 64D Sobol stratification, 1M-sample
+# statistical moments/chi-squared, Black-Scholes & antithetic variance checks,
+# and 4-thread CPU TSan stress (non-hw); rand_hw covers bit-for-bit CPU == GPU
+# == HETERO determinism, non-zero offset 0xA5 guard canaries, single-CB
+# composable encode chaining, every-slot MTLStorageModePrivate checks, Apple
+# MPSMatrixRandom/MPSGraph parity, and 4-caller GPU/HETERO TSan stress.
+bm_add_test(test_rand SOURCES test_rand.m)
+target_compile_options(test_rand PRIVATE
+  $<$<COMPILE_LANGUAGE:OBJC>:-fobjc-arc>)
+target_link_libraries(test_rand PRIVATE
+  "-framework Metal"
+  "-framework MetalPerformanceShaders"
+  "-framework MetalPerformanceShadersGraph"
+  "-framework Accelerate"
+  "-framework Foundation")
+add_test(NAME rand_hw COMMAND test_rand hw)
+set_tests_properties(rand_hw PROPERTIES LABELS hw TIMEOUT 300)
