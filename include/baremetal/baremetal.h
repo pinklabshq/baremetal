@@ -39,5 +39,6 @@
 #include <baremetal/dsp.h>
 #include <baremetal/train.h>
 #include <baremetal/solver.h>
+#include <baremetal/rand.h>
 
 #endif
