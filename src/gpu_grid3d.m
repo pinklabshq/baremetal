@@ -573,8 +573,108 @@ static NSString *grid3d_fft_metal_source(int inv)
         "}\n"
         "DEF_FFT3D_ROW(16, 32)\n"
         "DEF_FFT3D_ROW(32, 16)\n"
-        "DEF_FFT3D_ROW(64, 8)\n"
-        "DEF_FFT3D_ROW(128, 4)\n"
+        "\n"
+        "// 1-barrier radix-8 x radix-8 8-row 64-pt Row FFT (64T, 4 KiB)\n"
+        "kernel void fft3d_row_64(\n"
+        "    device const float2 *in [[buffer(0)]], device float2 *out [[buffer(1)]],\n"
+        "    device const float2 *tw [[buffer(2)]], constant gpu_fft_row_params &p [[buffer(3)]],\n"
+        "    uint tgid [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]])\n"
+        "{\n"
+        "    threadgroup float2 sm[512];\n"
+        "    uint local_b = uint(tid) >> 3, t = uint(tid) & 7u;\n"
+        "    uint b = tgid * 8u + local_b;\n"
+        "    uint base = local_b * 64u;\n"
+        "    bool active = (b < p.count);\n"
+        "    float2 v0=0,v1=0,v2=0,v3=0,v4=0,v5=0,v6=0,v7=0;\n"
+        "    if (active) {\n"
+        "        device const float2 *xi = in + ulong(p.in_off_elems) + ulong(b) * p.in_stride;\n"
+        "        v0=xi[t+ 0u]; v1=xi[t+ 8u]; v2=xi[t+16u]; v3=xi[t+24u];\n"
+        "        v4=xi[t+32u]; v5=xi[t+40u]; v6=xi[t+48u]; v7=xi[t+56u];\n"
+        "    }\n"
+        "    radix8(v0,v1,v2,v3,v4,v5,v6,v7);\n"
+        "    uint o0 = t * 8u;\n"
+        "    sm[base+swz16(o0+0u)]=v0; sm[base+swz16(o0+1u)]=v1;\n"
+        "    sm[base+swz16(o0+2u)]=v2; sm[base+swz16(o0+3u)]=v3;\n"
+        "    sm[base+swz16(o0+4u)]=v4; sm[base+swz16(o0+5u)]=v5;\n"
+        "    sm[base+swz16(o0+6u)]=v6; sm[base+swz16(o0+7u)]=v7;\n"
+        "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "    if (active) {\n"
+        "        float2 z0 = sm[base + swz16(t +  0u)];\n"
+        "        float2 z1 = cmul(sm[base + swz16(t +  8u)], tw[(1u * t) & 63u]);\n"
+        "        float2 z2 = cmul(sm[base + swz16(t + 16u)], tw[(2u * t) & 63u]);\n"
+        "        float2 z3 = cmul(sm[base + swz16(t + 24u)], tw[(3u * t) & 63u]);\n"
+        "        float2 z4 = cmul(sm[base + swz16(t + 32u)], tw[(4u * t) & 63u]);\n"
+        "        float2 z5 = cmul(sm[base + swz16(t + 40u)], tw[(5u * t) & 63u]);\n"
+        "        float2 z6 = cmul(sm[base + swz16(t + 48u)], tw[(6u * t) & 63u]);\n"
+        "        float2 z7 = cmul(sm[base + swz16(t + 56u)], tw[(7u * t) & 63u]);\n"
+        "        radix8(z0,z1,z2,z3,z4,z5,z6,z7);\n"
+        "        device float2 *xo = out + ulong(p.out_off_elems) + ulong(b) * p.out_stride;\n"
+        "        float sc = p.scale;\n"
+        "        xo[t+ 0u]=z0*sc; xo[t+ 8u]=z1*sc; xo[t+16u]=z2*sc; xo[t+24u]=z3*sc;\n"
+        "        xo[t+32u]=z4*sc; xo[t+40u]=z5*sc; xo[t+48u]=z6*sc; xo[t+56u]=z7*sc;\n"
+        "    }\n"
+        "}\n"
+        "\n"
+        "// 1-barrier radix-16 x radix-8 8-row 128-pt Row FFT (64T, 8 KiB)\n"
+        "kernel void fft3d_row_128(\n"
+        "    device const float2 *in [[buffer(0)]], device float2 *out [[buffer(1)]],\n"
+        "    device const float2 *tw [[buffer(2)]], constant gpu_fft_row_params &p [[buffer(3)]],\n"
+        "    uint tgid [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]])\n"
+        "{\n"
+        "    threadgroup float2 sm[1024];\n"
+        "    uint local_b = uint(tid) >> 3, t = uint(tid) & 7u;\n"
+        "    uint b = tgid * 8u + local_b;\n"
+        "    uint base = local_b * 128u;\n"
+        "    bool active = (b < p.count);\n"
+        "    float2 v0=0,v1=0,v2=0,v3=0,v4=0,v5=0,v6=0,v7=0;\n"
+        "    float2 v8=0,v9=0,v10=0,v11=0,v12=0,v13=0,v14=0,v15=0;\n"
+        "    if (active) {\n"
+        "        device const float2 *xi = in + ulong(p.in_off_elems) + ulong(b) * p.in_stride;\n"
+        "        v0=xi[t+  0u]; v1=xi[t+  8u]; v2=xi[t+ 16u]; v3=xi[t+ 24u];\n"
+        "        v4=xi[t+ 32u]; v5=xi[t+ 40u]; v6=xi[t+ 48u]; v7=xi[t+ 56u];\n"
+        "        v8=xi[t+ 64u]; v9=xi[t+ 72u]; v10=xi[t+80u]; v11=xi[t+88u];\n"
+        "        v12=xi[t+96u]; v13=xi[t+104u];v14=xi[t+112u];v15=xi[t+120u];\n"
+        "    }\n"
+        "    radix16(v0,v1,v2,v3,v4,v5,v6,v7,v8,v9,v10,v11,v12,v13,v14,v15);\n"
+        "    uint o0 = t * 16u;\n"
+        "    sm[base+swz16(o0+ 0u)]=v0;  sm[base+swz16(o0+ 1u)]=v1;\n"
+        "    sm[base+swz16(o0+ 2u)]=v2;  sm[base+swz16(o0+ 3u)]=v3;\n"
+        "    sm[base+swz16(o0+ 4u)]=v4;  sm[base+swz16(o0+ 5u)]=v5;\n"
+        "    sm[base+swz16(o0+ 6u)]=v6;  sm[base+swz16(o0+ 7u)]=v7;\n"
+        "    sm[base+swz16(o0+ 8u)]=v8;  sm[base+swz16(o0+ 9u)]=v9;\n"
+        "    sm[base+swz16(o0+10u)]=v10; sm[base+swz16(o0+11u)]=v11;\n"
+        "    sm[base+swz16(o0+12u)]=v12; sm[base+swz16(o0+13u)]=v13;\n"
+        "    sm[base+swz16(o0+14u)]=v14; sm[base+swz16(o0+15u)]=v15;\n"
+        "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "    if (active) {\n"
+        "        device float2 *xo = out + ulong(p.out_off_elems) + ulong(b) * p.out_stride;\n"
+        "        float sc = p.scale;\n"
+        "        uint k1a = t;\n"
+        "        float2 a0 = sm[base + swz16(k1a +   0u)];\n"
+        "        float2 a1 = cmul(sm[base + swz16(k1a +  16u)], tw[(1u * k1a) & 127u]);\n"
+        "        float2 a2 = cmul(sm[base + swz16(k1a +  32u)], tw[(2u * k1a) & 127u]);\n"
+        "        float2 a3 = cmul(sm[base + swz16(k1a +  48u)], tw[(3u * k1a) & 127u]);\n"
+        "        float2 a4 = cmul(sm[base + swz16(k1a +  64u)], tw[(4u * k1a) & 127u]);\n"
+        "        float2 a5 = cmul(sm[base + swz16(k1a +  80u)], tw[(5u * k1a) & 127u]);\n"
+        "        float2 a6 = cmul(sm[base + swz16(k1a +  96u)], tw[(6u * k1a) & 127u]);\n"
+        "        float2 a7 = cmul(sm[base + swz16(k1a + 112u)], tw[(7u * k1a) & 127u]);\n"
+        "        radix8(a0,a1,a2,a3,a4,a5,a6,a7);\n"
+        "        xo[k1a+  0u]=a0*sc; xo[k1a+ 16u]=a1*sc; xo[k1a+ 32u]=a2*sc; xo[k1a+ 48u]=a3*sc;\n"
+        "        xo[k1a+ 64u]=a4*sc; xo[k1a+ 80u]=a5*sc; xo[k1a+ 96u]=a6*sc; xo[k1a+112u]=a7*sc;\n"
+        "        uint k1b = t + 8u;\n"
+        "        float2 b0 = sm[base + swz16(k1b +   0u)];\n"
+        "        float2 b1 = cmul(sm[base + swz16(k1b +  16u)], tw[(1u * k1b) & 127u]);\n"
+        "        float2 b2 = cmul(sm[base + swz16(k1b +  32u)], tw[(2u * k1b) & 127u]);\n"
+        "        float2 b3 = cmul(sm[base + swz16(k1b +  48u)], tw[(3u * k1b) & 127u]);\n"
+        "        float2 b4 = cmul(sm[base + swz16(k1b +  64u)], tw[(4u * k1b) & 127u]);\n"
+        "        float2 b5 = cmul(sm[base + swz16(k1b +  80u)], tw[(5u * k1b) & 127u]);\n"
+        "        float2 b6 = cmul(sm[base + swz16(k1b +  96u)], tw[(6u * k1b) & 127u]);\n"
+        "        float2 b7 = cmul(sm[base + swz16(k1b + 112u)], tw[(7u * k1b) & 127u]);\n"
+        "        radix8(b0,b1,b2,b3,b4,b5,b6,b7);\n"
+        "        xo[k1b+  0u]=b0*sc; xo[k1b+ 16u]=b1*sc; xo[k1b+ 32u]=b2*sc; xo[k1b+ 48u]=b3*sc;\n"
+        "        xo[k1b+ 64u]=b4*sc; xo[k1b+ 80u]=b5*sc; xo[k1b+ 96u]=b6*sc; xo[k1b+112u]=b7*sc;\n"
+        "    }\n"
+        "}\n"
         "\n"
         "// 1-barrier radix-16 x radix-16 4-row 256-pt Row FFT (64T, 8 KiB)\n"
         "kernel void fft3d_row_256(\n"
@@ -893,18 +993,138 @@ static NSString *grid3d_fft_metal_source(int inv)
         "}\n"
         "DEF_FFT3D_PENCIL(16, 16)\n"
         "DEF_FFT3D_PENCIL(32, 16)\n"
-        "DEF_FFT3D_PENCIL(64, 16)\n"
-        "DEF_FFT3D_PENCIL(128, 16)\n"
         "\n"
-        "// 1-barrier radix-16 x radix-16 8-column 256-pt Pencil FFT (128T, 16 KiB)\n"
-        "kernel void fft3d_pencil_256(\n"
+        "// 1-barrier radix-8 x radix-8 16-column 64-pt Pencil FFT (128T, 8 KiB)\n"
+        "kernel void fft3d_pencil_64(\n"
+        "    device const float2 *in [[buffer(0)]], device float2 *out [[buffer(1)]],\n"
+        "    device const float2 *tw [[buffer(2)]], constant gpu_fft_pencil_params &p [[buffer(3)]],\n"
+        "    uint2 tgid [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]])\n"
+        "{\n"
+        "    threadgroup float2 sm[1024];\n"
+        "    uint cl = uint(tid) & 15u, t = uint(tid) >> 4;\n"
+        "    uint lc = tgid.x * 16u + cl;\n"
+        "    uint ob = tgid.y;\n"
+        "    uint base = cl * 64u;\n"
+        "    bool active = (ob < p.outer_count && lc < p.col_count);\n"
+        "    uint col = p.col_start + lc;\n"
+        "    device const float2 *xi = in + ulong(p.in_off_elems) + ulong(ob) * p.in_outer_stride + col;\n"
+        "    device float2 *xo = out + ulong(p.out_off_elems) + ulong(ob) * p.out_outer_stride + col;\n"
+        "    float2 v0=0,v1=0,v2=0,v3=0,v4=0,v5=0,v6=0,v7=0;\n"
+        "    if (active) {\n"
+        "        ulong rs = p.in_row_stride;\n"
+        "        v0=xi[ulong(t+ 0u)*rs]; v1=xi[ulong(t+ 8u)*rs];\n"
+        "        v2=xi[ulong(t+16u)*rs]; v3=xi[ulong(t+24u)*rs];\n"
+        "        v4=xi[ulong(t+32u)*rs]; v5=xi[ulong(t+40u)*rs];\n"
+        "        v6=xi[ulong(t+48u)*rs]; v7=xi[ulong(t+56u)*rs];\n"
+        "    }\n"
+        "    radix8(v0,v1,v2,v3,v4,v5,v6,v7);\n"
+        "    uint o0 = t * 8u;\n"
+        "    sm[base+swz16(o0+0u)]=v0; sm[base+swz16(o0+1u)]=v1;\n"
+        "    sm[base+swz16(o0+2u)]=v2; sm[base+swz16(o0+3u)]=v3;\n"
+        "    sm[base+swz16(o0+4u)]=v4; sm[base+swz16(o0+5u)]=v5;\n"
+        "    sm[base+swz16(o0+6u)]=v6; sm[base+swz16(o0+7u)]=v7;\n"
+        "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "    if (active) {\n"
+        "        float2 z0 = sm[base + swz16(t +  0u)];\n"
+        "        float2 z1 = cmul(sm[base + swz16(t +  8u)], tw[(1u * t) & 63u]);\n"
+        "        float2 z2 = cmul(sm[base + swz16(t + 16u)], tw[(2u * t) & 63u]);\n"
+        "        float2 z3 = cmul(sm[base + swz16(t + 24u)], tw[(3u * t) & 63u]);\n"
+        "        float2 z4 = cmul(sm[base + swz16(t + 32u)], tw[(4u * t) & 63u]);\n"
+        "        float2 z5 = cmul(sm[base + swz16(t + 40u)], tw[(5u * t) & 63u]);\n"
+        "        float2 z6 = cmul(sm[base + swz16(t + 48u)], tw[(6u * t) & 63u]);\n"
+        "        float2 z7 = cmul(sm[base + swz16(t + 56u)], tw[(7u * t) & 63u]);\n"
+        "        radix8(z0,z1,z2,z3,z4,z5,z6,z7);\n"
+        "        float sc = p.scale;\n"
+        "        ulong os = p.out_row_stride;\n"
+        "        xo[ulong(t+ 0u)*os]=z0*sc; xo[ulong(t+ 8u)*os]=z1*sc;\n"
+        "        xo[ulong(t+16u)*os]=z2*sc; xo[ulong(t+24u)*os]=z3*sc;\n"
+        "        xo[ulong(t+32u)*os]=z4*sc; xo[ulong(t+40u)*os]=z5*sc;\n"
+        "        xo[ulong(t+48u)*os]=z6*sc; xo[ulong(t+56u)*os]=z7*sc;\n"
+        "    }\n"
+        "}\n"
+        "\n"
+        "// 1-barrier radix-16 x radix-8 16-column 128-pt Pencil FFT (128T, 16 KiB)\n"
+        "kernel void fft3d_pencil_128(\n"
         "    device const float2 *in [[buffer(0)]], device float2 *out [[buffer(1)]],\n"
         "    device const float2 *tw [[buffer(2)]], constant gpu_fft_pencil_params &p [[buffer(3)]],\n"
         "    uint2 tgid [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]])\n"
         "{\n"
         "    threadgroup float2 sm[2048];\n"
-        "    uint cl = uint(tid) & 7u, t = uint(tid) >> 3;\n"
-        "    uint lc = tgid.x * 8u + cl;\n"
+        "    uint cl = uint(tid) & 15u, t = uint(tid) >> 4;\n"
+        "    uint lc = tgid.x * 16u + cl;\n"
+        "    uint ob = tgid.y;\n"
+        "    uint base = cl * 128u;\n"
+        "    bool active = (ob < p.outer_count && lc < p.col_count);\n"
+        "    uint col = p.col_start + lc;\n"
+        "    device const float2 *xi = in + ulong(p.in_off_elems) + ulong(ob) * p.in_outer_stride + col;\n"
+        "    device float2 *xo = out + ulong(p.out_off_elems) + ulong(ob) * p.out_outer_stride + col;\n"
+        "    float2 v0=0,v1=0,v2=0,v3=0,v4=0,v5=0,v6=0,v7=0;\n"
+        "    float2 v8=0,v9=0,v10=0,v11=0,v12=0,v13=0,v14=0,v15=0;\n"
+        "    if (active) {\n"
+        "        ulong rs = p.in_row_stride;\n"
+        "        v0=xi[ulong(t+  0u)*rs]; v1=xi[ulong(t+  8u)*rs];\n"
+        "        v2=xi[ulong(t+ 16u)*rs]; v3=xi[ulong(t+ 24u)*rs];\n"
+        "        v4=xi[ulong(t+ 32u)*rs]; v5=xi[ulong(t+ 40u)*rs];\n"
+        "        v6=xi[ulong(t+ 48u)*rs]; v7=xi[ulong(t+ 56u)*rs];\n"
+        "        v8=xi[ulong(t+ 64u)*rs]; v9=xi[ulong(t+ 72u)*rs];\n"
+        "        v10=xi[ulong(t+80u)*rs]; v11=xi[ulong(t+88u)*rs];\n"
+        "        v12=xi[ulong(t+96u)*rs]; v13=xi[ulong(t+104u)*rs];\n"
+        "        v14=xi[ulong(t+112u)*rs];v15=xi[ulong(t+120u)*rs];\n"
+        "    }\n"
+        "    radix16(v0,v1,v2,v3,v4,v5,v6,v7,v8,v9,v10,v11,v12,v13,v14,v15);\n"
+        "    uint o0 = t * 16u;\n"
+        "    sm[base+swz16(o0+ 0u)]=v0;  sm[base+swz16(o0+ 1u)]=v1;\n"
+        "    sm[base+swz16(o0+ 2u)]=v2;  sm[base+swz16(o0+ 3u)]=v3;\n"
+        "    sm[base+swz16(o0+ 4u)]=v4;  sm[base+swz16(o0+ 5u)]=v5;\n"
+        "    sm[base+swz16(o0+ 6u)]=v6;  sm[base+swz16(o0+ 7u)]=v7;\n"
+        "    sm[base+swz16(o0+ 8u)]=v8;  sm[base+swz16(o0+ 9u)]=v9;\n"
+        "    sm[base+swz16(o0+10u)]=v10; sm[base+swz16(o0+11u)]=v11;\n"
+        "    sm[base+swz16(o0+12u)]=v12; sm[base+swz16(o0+13u)]=v13;\n"
+        "    sm[base+swz16(o0+14u)]=v14; sm[base+swz16(o0+15u)]=v15;\n"
+        "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "    if (active) {\n"
+        "        float sc = p.scale;\n"
+        "        ulong os = p.out_row_stride;\n"
+        "        uint k1a = t;\n"
+        "        float2 a0 = sm[base + swz16(k1a +   0u)];\n"
+        "        float2 a1 = cmul(sm[base + swz16(k1a +  16u)], tw[(1u * k1a) & 127u]);\n"
+        "        float2 a2 = cmul(sm[base + swz16(k1a +  32u)], tw[(2u * k1a) & 127u]);\n"
+        "        float2 a3 = cmul(sm[base + swz16(k1a +  48u)], tw[(3u * k1a) & 127u]);\n"
+        "        float2 a4 = cmul(sm[base + swz16(k1a +  64u)], tw[(4u * k1a) & 127u]);\n"
+        "        float2 a5 = cmul(sm[base + swz16(k1a +  80u)], tw[(5u * k1a) & 127u]);\n"
+        "        float2 a6 = cmul(sm[base + swz16(k1a +  96u)], tw[(6u * k1a) & 127u]);\n"
+        "        float2 a7 = cmul(sm[base + swz16(k1a + 112u)], tw[(7u * k1a) & 127u]);\n"
+        "        radix8(a0,a1,a2,a3,a4,a5,a6,a7);\n"
+        "        xo[ulong(k1a+  0u)*os]=a0*sc; xo[ulong(k1a+ 16u)*os]=a1*sc;\n"
+        "        xo[ulong(k1a+ 32u)*os]=a2*sc; xo[ulong(k1a+ 48u)*os]=a3*sc;\n"
+        "        xo[ulong(k1a+ 64u)*os]=a4*sc; xo[ulong(k1a+ 80u)*os]=a5*sc;\n"
+        "        xo[ulong(k1a+ 96u)*os]=a6*sc; xo[ulong(k1a+112u)*os]=a7*sc;\n"
+        "        uint k1b = t + 8u;\n"
+        "        float2 b0 = sm[base + swz16(k1b +   0u)];\n"
+        "        float2 b1 = cmul(sm[base + swz16(k1b +  16u)], tw[(1u * k1b) & 127u]);\n"
+        "        float2 b2 = cmul(sm[base + swz16(k1b +  32u)], tw[(2u * k1b) & 127u]);\n"
+        "        float2 b3 = cmul(sm[base + swz16(k1b +  48u)], tw[(3u * k1b) & 127u]);\n"
+        "        float2 b4 = cmul(sm[base + swz16(k1b +  64u)], tw[(4u * k1b) & 127u]);\n"
+        "        float2 b5 = cmul(sm[base + swz16(k1b +  80u)], tw[(5u * k1b) & 127u]);\n"
+        "        float2 b6 = cmul(sm[base + swz16(k1b +  96u)], tw[(6u * k1b) & 127u]);\n"
+        "        float2 b7 = cmul(sm[base + swz16(k1b + 112u)], tw[(7u * k1b) & 127u]);\n"
+        "        radix8(b0,b1,b2,b3,b4,b5,b6,b7);\n"
+        "        xo[ulong(k1b+  0u)*os]=b0*sc; xo[ulong(k1b+ 16u)*os]=b1*sc;\n"
+        "        xo[ulong(k1b+ 32u)*os]=b2*sc; xo[ulong(k1b+ 48u)*os]=b3*sc;\n"
+        "        xo[ulong(k1b+ 64u)*os]=b4*sc; xo[ulong(k1b+ 80u)*os]=b5*sc;\n"
+        "        xo[ulong(k1b+ 96u)*os]=b6*sc; xo[ulong(k1b+112u)*os]=b7*sc;\n"
+        "    }\n"
+        "}\n"
+        "\n"
+        "// 1-barrier radix-16 x radix-16 16-column 256-pt Pencil FFT (256T, 32 KiB, 128B aligned)\n"
+        "kernel void fft3d_pencil_256(\n"
+        "    device const float2 *in [[buffer(0)]], device float2 *out [[buffer(1)]],\n"
+        "    device const float2 *tw [[buffer(2)]], constant gpu_fft_pencil_params &p [[buffer(3)]],\n"
+        "    uint2 tgid [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]])\n"
+        "{\n"
+        "    threadgroup float2 sm[4096];\n"
+        "    uint cl = uint(tid) & 15u, t = uint(tid) >> 4;\n"
+        "    uint lc = tgid.x * 16u + cl;\n"
         "    uint ob = tgid.y;\n"
         "    uint base = cl * 256u;\n"
         "    bool active = (ob < p.outer_count && lc < p.col_count);\n"
@@ -1170,33 +1390,166 @@ static NSString *grid3d_vol_metal_source(void)
         "    }\n"
         "}\n"
         "\n"
-        "// -------------------------------------------------------------------\n"
-        "// 2. 2.5D 4-Slot 1-Barrier-Per-Plane Ring 27-Point Stencil (32x8 = 256T)\n"
-        "// -------------------------------------------------------------------\n"
-        "static inline void load_halo_plane_34x10(\n"
-        "    device const float *in, threadgroup float (&sm)[10][35],\n"
-        "    int z, int bx, int by, uint dz, uint dy, uint dx, uint bc,\n"
-        "    ushort tid, bool fast_xy)\n"
+        "// 1b. Zero-SMEM, Zero-Barrier float4 X-Vectorized 2-Row/Thread 7-Pt Stencil\n"
+        "//     32x8 = 256T covering 128x16 XY tile (dx % 4 == 0, 16B aligned offsets)\n"
+        "static inline float4 load_f4(device const float4 *in4, int z, int y, int x4,\n"
+        "                             uint dz, uint dy, uint dx4, uint bc) {\n"
+        "    if (bc == 0u) {\n"
+        "        if (uint(z) >= dz || uint(y) >= dy || uint(x4) >= dx4) return float4(0.0f);\n"
+        "        return in4[(ulong(z) * dy + uint(y)) * dx4 + uint(x4)];\n"
+        "    }\n"
+        "    int zi = bc_idx(z, dz, bc), yi = bc_idx(y, dy, bc), xi = bc_idx(x4, dx4, bc);\n"
+        "    return in4[(ulong(zi) * dy + uint(yi)) * dx4 + uint(xi)];\n"
+        "}\n"
+        "\n"
+        "kernel void stencil7_zstream_f4(\n"
+        "    device const float *in [[buffer(0)]],\n"
+        "    device float *out [[buffer(1)]],\n"
+        "    constant gpu_stencil7_params &p [[buffer(2)]],\n"
+        "    uint3 tgid [[threadgroup_position_in_grid]],\n"
+        "    ushort3 lid [[thread_position_in_threadgroup]])\n"
         "{\n"
+        "    uint tx = lid.x, ty = lid.y;\n"
+        "    uint dx = p.dx, dy = p.dy, dz = p.dz, bc = p.bc;\n"
+        "    uint dx4 = dx >> 2;\n"
+        "    uint gx4 = tgid.x * 32u + tx;\n"
+        "    uint gy0 = tgid.y * 16u + ty * 2u;\n"
+        "    uint gy1 = gy0 + 1u;\n"
+        "    uint z0 = p.z_start + tgid.z * p.z_chunk;\n"
+        "    uint z1 = min(z0 + p.z_chunk, p.z_end);\n"
+        "    if (z0 >= z1) return;\n"
+        "    device const float4 *in4 = (device const float4 *)in;\n"
+        "    device float4 *out4 = (device float4 *)out;\n"
         "    ulong plane = ulong(dy) * dx;\n"
-        "    int zi = bc_idx(z, dz, bc);\n"
-        "    for (uint idx = tid; idx < 340u; idx += 256u) {\n"
-        "        uint ly = idx / 34u;\n"
-        "        uint lx = idx - ly * 34u;\n"
-        "        int gy = by + int(ly) - 1;\n"
-        "        int gx = bx + int(lx) - 1;\n"
-        "        float v;\n"
-        "        if (zi < 0) {\n"
-        "            v = 0.0f;\n"
-        "        } else if (fast_xy) {\n"
-        "            v = in[ulong(zi) * plane + ulong(gy) * dx + uint(gx)];\n"
-        "        } else {\n"
-        "            int yi = bc_idx(gy, dy, bc);\n"
-        "            int xi = bc_idx(gx, dx, bc);\n"
-        "            v = (yi < 0 || xi < 0) ? 0.0f\n"
-        "                                   : in[ulong(zi) * plane + ulong(yi) * dx + uint(xi)];\n"
+        "    ulong plane4 = ulong(dy) * dx4;\n"
+        "    float w0 = p.w[0], w1 = p.w[1], w2 = p.w[2], w3 = p.w[3];\n"
+        "    float w4 = p.w[4], w5 = p.w[5], w6 = p.w[6];\n"
+        "    bool in_x = (gx4 < dx4);\n"
+        "    bool in_y0 = (gy0 < dy), in_y1 = (gy1 < dy);\n"
+        "\n"
+        "    float4 prev0 = load_f4(in4, int(z0) - 1, int(gy0), int(gx4), dz, dy, dx4, bc);\n"
+        "    float4 prev1 = load_f4(in4, int(z0) - 1, int(gy1), int(gx4), dz, dy, dx4, bc);\n"
+        "    float4 curr0 = load_f4(in4, int(z0),     int(gy0), int(gx4), dz, dy, dx4, bc);\n"
+        "    float4 curr1 = load_f4(in4, int(z0),     int(gy1), int(gx4), dz, dy, dx4, bc);\n"
+        "\n"
+        "    for (uint z = z0; z < z1; z++) {\n"
+        "        uint zp = z + 1u;\n"
+        "        float4 next0 = (zp < dz && in_x && in_y0)\n"
+        "                           ? in4[ulong(zp) * plane4 + ulong(gy0) * dx4 + gx4]\n"
+        "                           : load_f4(in4, int(zp), int(gy0), int(gx4), dz, dy, dx4, bc);\n"
+        "        float4 next1 = (zp < dz && in_x && in_y1)\n"
+        "                           ? in4[ulong(zp) * plane4 + ulong(gy1) * dx4 + gx4]\n"
+        "                           : load_f4(in4, int(zp), int(gy1), int(gx4), dz, dy, dx4, bc);\n"
+        "\n"
+        "        float l0 = simd_shuffle_up(curr0.w, 1);\n"
+        "        float r0 = simd_shuffle_down(curr0.x, 1);\n"
+        "        float l1 = simd_shuffle_up(curr1.w, 1);\n"
+        "        float r1 = simd_shuffle_down(curr1.x, 1);\n"
+        "\n"
+        "        if (in_x && in_y0) {\n"
+        "            if (tx == 0u) {\n"
+        "                if (gx4 > 0u) l0 = in[ulong(z) * plane + ulong(gy0) * dx + gx4 * 4u - 1u];\n"
+        "                else if (bc == 0u) l0 = 0.0f;\n"
+        "                else if (bc == 1u) l0 = curr0.x;\n"
+        "                else l0 = in[ulong(z) * plane + ulong(gy0) * dx + dx - 1u];\n"
+        "            }\n"
+        "            if (tx == 31u || gx4 + 1u == dx4) {\n"
+        "                if (gx4 + 1u < dx4) r0 = in[ulong(z) * plane + ulong(gy0) * dx + (gx4 + 1u) * 4u];\n"
+        "                else if (bc == 0u) r0 = 0.0f;\n"
+        "                else if (bc == 1u) r0 = curr0.w;\n"
+        "                else r0 = in[ulong(z) * plane + ulong(gy0) * dx];\n"
+        "            }\n"
+        "            float4 ym0 = (gy0 > 0u)\n"
+        "                             ? in4[ulong(z) * plane4 + ulong(gy0 - 1u) * dx4 + gx4]\n"
+        "                             : load_f4(in4, int(z), -1, int(gx4), dz, dy, dx4, bc);\n"
+        "            float4 yp0 = in_y1 ? curr1 : load_f4(in4, int(z), int(gy0) + 1, int(gx4), dz, dy, dx4, bc);\n"
+        "            float4 xm0 = float4(l0, curr0.x, curr0.y, curr0.z);\n"
+        "            float4 xp0 = float4(curr0.y, curr0.z, curr0.w, r0);\n"
+        "            float4 a0 = w0 * curr0;\n"
+        "            a0 = fma(w1, xm0, a0); a0 = fma(w2, xp0, a0);\n"
+        "            a0 = fma(w3, ym0, a0); a0 = fma(w4, yp0, a0);\n"
+        "            a0 = fma(w5, prev0, a0); a0 = fma(w6, next0, a0);\n"
+        "            out4[ulong(z) * plane4 + ulong(gy0) * dx4 + gx4] = a0;\n"
         "        }\n"
-        "        sm[ly][lx] = v;\n"
+        "        if (in_x && in_y1) {\n"
+        "            if (tx == 0u) {\n"
+        "                if (gx4 > 0u) l1 = in[ulong(z) * plane + ulong(gy1) * dx + gx4 * 4u - 1u];\n"
+        "                else if (bc == 0u) l1 = 0.0f;\n"
+        "                else if (bc == 1u) l1 = curr1.x;\n"
+        "                else l1 = in[ulong(z) * plane + ulong(gy1) * dx + dx - 1u];\n"
+        "            }\n"
+        "            if (tx == 31u || gx4 + 1u == dx4) {\n"
+        "                if (gx4 + 1u < dx4) r1 = in[ulong(z) * plane + ulong(gy1) * dx + (gx4 + 1u) * 4u];\n"
+        "                else if (bc == 0u) r1 = 0.0f;\n"
+        "                else if (bc == 1u) r1 = curr1.w;\n"
+        "                else r1 = in[ulong(z) * plane + ulong(gy1) * dx];\n"
+        "            }\n"
+        "            float4 yp1 = (gy1 + 1u < dy)\n"
+        "                             ? in4[ulong(z) * plane4 + ulong(gy1 + 1u) * dx4 + gx4]\n"
+        "                             : load_f4(in4, int(z), int(gy1) + 1, int(gx4), dz, dy, dx4, bc);\n"
+        "            float4 xm1 = float4(l1, curr1.x, curr1.y, curr1.z);\n"
+        "            float4 xp1 = float4(curr1.y, curr1.z, curr1.w, r1);\n"
+        "            float4 a1 = w0 * curr1;\n"
+        "            a1 = fma(w1, xm1, a1); a1 = fma(w2, xp1, a1);\n"
+        "            a1 = fma(w3, curr0, a1); a1 = fma(w4, yp1, a1);\n"
+        "            a1 = fma(w5, prev1, a1); a1 = fma(w6, next1, a1);\n"
+        "            out4[ulong(z) * plane4 + ulong(gy1) * dx4 + gx4] = a1;\n"
+        "        }\n"
+        "        prev0 = curr0; curr0 = next0;\n"
+        "        prev1 = curr1; curr1 = next1;\n"
+        "    }\n"
+        "}\n"
+        "\n"
+        "// -------------------------------------------------------------------\n"
+        "// 2. 2.5D 4-Slot 1-Barrier-Per-Plane Ring 27-Point Stencil (32x16, 256T)\n"
+        "//    Zero-division coalesced loader + 2 Y-rows/thread weight reuse\n"
+        "// -------------------------------------------------------------------\n"
+        "static inline float load2d_bc(device const float *zp, int gy, int gx,\n"
+        "                              uint dy, uint dx, uint bc) {\n"
+        "    if (bc == 0u) {\n"
+        "        return (uint(gy) < dy && uint(gx) < dx)\n"
+        "                   ? zp[ulong(uint(gy)) * dx + uint(gx)] : 0.0f;\n"
+        "    }\n"
+        "    int yi = bc_idx(gy, dy, bc), xi = bc_idx(gx, dx, bc);\n"
+        "    return zp[ulong(uint(yi)) * dx + uint(xi)];\n"
+        "}\n"
+        "\n"
+        "static inline void load_halo_plane_34x18(\n"
+        "    device const float *in, threadgroup float (&sm)[18][34],\n"
+        "    int z, int bx, int by, uint dz, uint dy, uint dx, uint bc,\n"
+        "    uint tx, uint ty, ushort tid)\n"
+        "{\n"
+        "    int zi = (bc == 0u) ? ((uint(z) < dz) ? z : -1) : bc_idx(z, dz, bc);\n"
+        "    if (zi < 0) {\n"
+        "        sm[ty + 1u][tx + 1u] = 0.0f;\n"
+        "        sm[ty + 9u][tx + 1u] = 0.0f;\n"
+        "        if (tid < 32u) sm[0][tid + 1u] = 0.0f;\n"
+        "        else if (tid < 64u) sm[17][tid - 31u] = 0.0f;\n"
+        "        else if (tid < 100u) {\n"
+        "            uint h = uint(tid) - 64u;\n"
+        "            sm[h >> 1][(h & 1u) ? 33u : 0u] = 0.0f;\n"
+        "        }\n"
+        "        return;\n"
+        "    }\n"
+        "    ulong plane = ulong(dy) * dx;\n"
+        "    device const float *zp = in + ulong(uint(zi)) * plane;\n"
+        "    int gx = bx + int(tx);\n"
+        "    int gy0 = by + int(ty), gy1 = gy0 + 8;\n"
+        "    sm[ty + 1u][tx + 1u] = (uint(gx) < dx && uint(gy0) < dy)\n"
+        "                               ? zp[ulong(uint(gy0)) * dx + uint(gx)]\n"
+        "                               : ((bc == 0u) ? 0.0f : load2d_bc(zp, gy0, gx, dy, dx, bc));\n"
+        "    sm[ty + 9u][tx + 1u] = (uint(gx) < dx && uint(gy1) < dy)\n"
+        "                               ? zp[ulong(uint(gy1)) * dx + uint(gx)]\n"
+        "                               : ((bc == 0u) ? 0.0f : load2d_bc(zp, gy1, gx, dy, dx, bc));\n"
+        "    if (tid < 32u) {\n"
+        "        sm[0][tid + 1u] = load2d_bc(zp, by - 1, bx + int(tid), dy, dx, bc);\n"
+        "    } else if (tid < 64u) {\n"
+        "        sm[17][tid - 31u] = load2d_bc(zp, by + 16, bx + int(tid - 32u), dy, dx, bc);\n"
+        "    } else if (tid < 100u) {\n"
+        "        uint h = uint(tid) - 64u;\n"
+        "        uint ly = h >> 1;\n"
+        "        uint is_r = h & 1u;\n"
+        "        sm[ly][is_r ? 33u : 0u] = load2d_bc(zp, by + int(ly) - 1, bx + (is_r ? 32 : -1), dy, dx, bc);\n"
         "    }\n"
         "}\n"
         "\n"
@@ -1208,17 +1561,19 @@ static NSString *grid3d_vol_metal_source(void)
         "    ushort3 lid [[thread_position_in_threadgroup]],\n"
         "    ushort tid [[thread_index_in_threadgroup]])\n"
         "{\n"
-        "    threadgroup float sm[4][10][35];\n"
+        "    threadgroup float sm[4][18][34];\n"
         "    uint tx = lid.x, ty = lid.y;\n"
-        "    int bx = int(tgid.x * 32u), by = int(tgid.y * 8u);\n"
-        "    int gx = bx + int(tx), gy = by + int(ty);\n"
+        "    int bx = int(tgid.x * 32u), by = int(tgid.y * 16u);\n"
+        "    int gx = bx + int(tx);\n"
+        "    int gy0 = by + int(ty), gy1 = gy0 + 8;\n"
         "    uint z0 = p.z_start + tgid.z * p.z_chunk;\n"
         "    uint z1 = min(z0 + p.z_chunk, p.z_end);\n"
         "    if (z0 >= z1) return;\n"
         "    uint dz = p.dz, dy = p.dy, dx = p.dx, bc = p.bc;\n"
         "    ulong plane = ulong(dy) * dx;\n"
-        "    bool in_xy = (gx < int(dx) && gy < int(dy));\n"
-        "    bool fast_xy = (bx > 0 && bx + 33 <= int(dx) && by > 0 && by + 9 <= int(dy));\n"
+        "    bool in_x = (gx < int(dx));\n"
+        "    bool in_y0 = (in_x && gy0 < int(dy));\n"
+        "    bool in_y1 = (in_x && gy1 < int(dy));\n"
         "\n"
         "    float w00=p.w[0],  w01=p.w[1],  w02=p.w[2],  w03=p.w[3],  w04=p.w[4],\n"
         "          w05=p.w[5],  w06=p.w[6],  w07=p.w[7],  w08=p.w[8];\n"
@@ -1227,44 +1582,161 @@ static NSString *grid3d_vol_metal_source(void)
         "    float w18=p.w[18], w19=p.w[19], w20=p.w[20], w21=p.w[21], w22=p.w[22],\n"
         "          w23=p.w[23], w24=p.w[24], w25=p.w[25], w26=p.w[26];\n"
         "\n"
-        "    load_halo_plane_34x10(in, sm[0], int(z0) - 1, bx, by, dz, dy, dx, bc, tid, fast_xy);\n"
-        "    load_halo_plane_34x10(in, sm[1], int(z0),     bx, by, dz, dy, dx, bc, tid, fast_xy);\n"
+        "    load_halo_plane_34x18(in, sm[0], int(z0) - 1, bx, by, dz, dy, dx, bc, tx, ty, tid);\n"
+        "    load_halo_plane_34x18(in, sm[1], int(z0),     bx, by, dz, dy, dx, bc, tx, ty, tid);\n"
         "\n"
         "    uint nplanes = z1 - z0;\n"
         "    for (uint k = 0u; k < nplanes; k++) {\n"
         "        uint z = z0 + k;\n"
         "        uint s0 = k & 3u, s1 = (k + 1u) & 3u, s2 = (k + 2u) & 3u;\n"
-        "        load_halo_plane_34x10(in, sm[s2], int(z) + 1, bx, by, dz, dy, dx, bc, tid, fast_xy);\n"
+        "        load_halo_plane_34x18(in, sm[s2], int(z) + 1, bx, by, dz, dy, dx, bc, tx, ty, tid);\n"
         "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "        if (in_y0) {\n"
+        "            float a = w00 * sm[s0][ty][tx];\n"
+        "            a = fma(w01, sm[s0][ty][tx + 1u], a);      a = fma(w02, sm[s0][ty][tx + 2u], a);\n"
+        "            a = fma(w03, sm[s0][ty + 1u][tx], a);      a = fma(w04, sm[s0][ty + 1u][tx + 1u], a);\n"
+        "            a = fma(w05, sm[s0][ty + 1u][tx + 2u], a); a = fma(w06, sm[s0][ty + 2u][tx], a);\n"
+        "            a = fma(w07, sm[s0][ty + 2u][tx + 1u], a); a = fma(w08, sm[s0][ty + 2u][tx + 2u], a);\n"
+        "            a = fma(w09, sm[s1][ty][tx], a);           a = fma(w10, sm[s1][ty][tx + 1u], a);\n"
+        "            a = fma(w11, sm[s1][ty][tx + 2u], a);      a = fma(w12, sm[s1][ty + 1u][tx], a);\n"
+        "            a = fma(w13, sm[s1][ty + 1u][tx + 1u], a); a = fma(w14, sm[s1][ty + 1u][tx + 2u], a);\n"
+        "            a = fma(w15, sm[s1][ty + 2u][tx], a);      a = fma(w16, sm[s1][ty + 2u][tx + 1u], a);\n"
+        "            a = fma(w17, sm[s1][ty + 2u][tx + 2u], a);\n"
+        "            a = fma(w18, sm[s2][ty][tx], a);           a = fma(w19, sm[s2][ty][tx + 1u], a);\n"
+        "            a = fma(w20, sm[s2][ty][tx + 2u], a);      a = fma(w21, sm[s2][ty + 1u][tx], a);\n"
+        "            a = fma(w22, sm[s2][ty + 1u][tx + 1u], a); a = fma(w23, sm[s2][ty + 1u][tx + 2u], a);\n"
+        "            a = fma(w24, sm[s2][ty + 2u][tx], a);      a = fma(w25, sm[s2][ty + 2u][tx + 1u], a);\n"
+        "            a = fma(w26, sm[s2][ty + 2u][tx + 2u], a);\n"
+        "            out[ulong(z) * plane + ulong(gy0) * dx + uint(gx)] = a;\n"
+        "        }\n"
+        "        if (in_y1) {\n"
+        "            uint r = ty + 8u;\n"
+        "            float a = w00 * sm[s0][r][tx];\n"
+        "            a = fma(w01, sm[s0][r][tx + 1u], a);      a = fma(w02, sm[s0][r][tx + 2u], a);\n"
+        "            a = fma(w03, sm[s0][r + 1u][tx], a);      a = fma(w04, sm[s0][r + 1u][tx + 1u], a);\n"
+        "            a = fma(w05, sm[s0][r + 1u][tx + 2u], a); a = fma(w06, sm[s0][r + 2u][tx], a);\n"
+        "            a = fma(w07, sm[s0][r + 2u][tx + 1u], a); a = fma(w08, sm[s0][r + 2u][tx + 2u], a);\n"
+        "            a = fma(w09, sm[s1][r][tx], a);           a = fma(w10, sm[s1][r][tx + 1u], a);\n"
+        "            a = fma(w11, sm[s1][r][tx + 2u], a);      a = fma(w12, sm[s1][r + 1u][tx], a);\n"
+        "            a = fma(w13, sm[s1][r + 1u][tx + 1u], a); a = fma(w14, sm[s1][r + 1u][tx + 2u], a);\n"
+        "            a = fma(w15, sm[s1][r + 2u][tx], a);      a = fma(w16, sm[s1][r + 2u][tx + 1u], a);\n"
+        "            a = fma(w17, sm[s1][r + 2u][tx + 2u], a);\n"
+        "            a = fma(w18, sm[s2][r][tx], a);           a = fma(w19, sm[s2][r][tx + 1u], a);\n"
+        "            a = fma(w20, sm[s2][r][tx + 2u], a);      a = fma(w21, sm[s2][r + 1u][tx], a);\n"
+        "            a = fma(w22, sm[s2][r + 1u][tx + 1u], a); a = fma(w23, sm[s2][r + 1u][tx + 2u], a);\n"
+        "            a = fma(w24, sm[s2][r + 2u][tx], a);      a = fma(w25, sm[s2][r + 2u][tx + 1u], a);\n"
+        "            a = fma(w26, sm[s2][r + 2u][tx + 2u], a);\n"
+        "            out[ulong(z) * plane + ulong(gy1) * dx + uint(gx)] = a;\n"
+        "        }\n"
+        "    }\n"
+        "}\n"
+        "\n"
+        "// 2b. Zero-SMEM Zero-Barrier float4 Z-Accumulator 27-Point Stencil (128x8, 256T)\n"
+        "static inline float load_edge_scalar(device const float *zp, int gy, uint dy, uint dx,\n"
+        "                                     uint gx4, uint bc, bool is_left, float fallback) {\n"
+        "    int yi = (bc == 0u) ? ((uint(gy) < dy) ? gy : -1) : bc_idx(gy, dy, bc);\n"
+        "    if (yi < 0) return 0.0f;\n"
+        "    device const float *row = zp + ulong(uint(yi)) * dx;\n"
+        "    if (is_left) {\n"
+        "        if (gx4 > 0u) return row[gx4 * 4u - 1u];\n"
+        "        if (bc == 0u) return 0.0f;\n"
+        "        if (bc == 1u) return fallback;\n"
+        "        return row[dx - 1u];\n"
+        "    } else {\n"
+        "        if ((gx4 + 1u) * 4u < dx) return row[(gx4 + 1u) * 4u];\n"
+        "        if (bc == 0u) return 0.0f;\n"
+        "        if (bc == 1u) return fallback;\n"
+        "        return row[0];\n"
+        "    }\n"
+        "}\n"
+        "\n"
+        "static inline float4 conv3x3_plane_f4(\n"
+        "    float4 mL, float4 ym, float4 mR,\n"
+        "    float4 cL, float4 yc, float4 cR,\n"
+        "    float4 pL, float4 yp, float4 pR,\n"
+        "    float w0, float w1, float w2, float w3, float w4,\n"
+        "    float w5, float w6, float w7, float w8)\n"
+        "{\n"
+        "    float4 a = w0 * mL;\n"
+        "    a = fma(w1, ym, a); a = fma(w2, mR, a);\n"
+        "    a = fma(w3, cL, a); a = fma(w4, yc, a); a = fma(w5, cR, a);\n"
+        "    a = fma(w6, pL, a); a = fma(w7, yp, a); a = fma(w8, pR, a);\n"
+        "    return a;\n"
+        "}\n"
+        "\n"
+        "kernel void stencil27_zstream_f4(\n"
+        "    device const float *in [[buffer(0)]],\n"
+        "    device float *out [[buffer(1)]],\n"
+        "    constant gpu_stencil27_params &p [[buffer(2)]],\n"
+        "    uint3 tgid [[threadgroup_position_in_grid]],\n"
+        "    ushort3 lid [[thread_position_in_threadgroup]])\n"
+        "{\n"
+        "    uint tx = lid.x, ty = lid.y;\n"
+        "    uint dz = p.dz, dy = p.dy, dx = p.dx, bc = p.bc;\n"
+        "    uint dx4 = dx >> 2;\n"
+        "    uint gx4 = tgid.x * 32u + tx;\n"
+        "    uint gy = tgid.y * 8u + ty;\n"
+        "    uint z0 = p.z_start + tgid.z * p.z_chunk;\n"
+        "    uint z1 = min(z0 + p.z_chunk, p.z_end);\n"
+        "    if (z0 >= z1) return;\n"
+        "    device const float4 *in4 = (device const float4 *)in;\n"
+        "    device float4 *out4 = (device float4 *)out;\n"
+        "    ulong plane = ulong(dy) * dx;\n"
+        "    ulong plane4 = ulong(dy) * dx4;\n"
+        "    bool in_xy = (gx4 < dx4 && gy < dy);\n"
+        "    bool is_r_edge = (tx == 31u || gx4 + 1u == dx4);\n"
+        "\n"
+        "    float w00=p.w[0],  w01=p.w[1],  w02=p.w[2],  w03=p.w[3],  w04=p.w[4],\n"
+        "          w05=p.w[5],  w06=p.w[6],  w07=p.w[7],  w08=p.w[8];\n"
+        "    float w09=p.w[9],  w10=p.w[10], w11=p.w[11], w12=p.w[12], w13=p.w[13],\n"
+        "          w14=p.w[14], w15=p.w[15], w16=p.w[16], w17=p.w[17];\n"
+        "    float w18=p.w[18], w19=p.w[19], w20=p.w[20], w21=p.w[21], w22=p.w[22],\n"
+        "          w23=p.w[23], w24=p.w[24], w25=p.w[25], w26=p.w[26];\n"
+        "\n"
+        "    float4 acc_m = float4(0.0f), acc_c = float4(0.0f);\n"
+        "    int z_last = int(z1);\n"
+        "    for (int zi_cur = int(z0) - 1; zi_cur <= z_last; zi_cur++) {\n"
+        "        int zi = (bc == 0u) ? ((uint(zi_cur) < dz) ? zi_cur : -1) : bc_idx(zi_cur, dz, bc);\n"
+        "        float4 ym = float4(0.0f), yc = float4(0.0f), yp = float4(0.0f);\n"
+        "        if (zi >= 0 && in_xy) {\n"
+        "            device const float4 *zp4 = in4 + ulong(uint(zi)) * plane4;\n"
+        "            yc = zp4[ulong(gy) * dx4 + gx4];\n"
+        "            ym = (gy > 0u) ? zp4[ulong(gy - 1u) * dx4 + gx4]\n"
+        "                           : load_f4(in4, zi, -1, int(gx4), dz, dy, dx4, bc);\n"
+        "            yp = (gy + 1u < dy) ? zp4[ulong(gy + 1u) * dx4 + gx4]\n"
+        "                                : load_f4(in4, zi, int(gy) + 1, int(gx4), dz, dy, dx4, bc);\n"
+        "        }\n"
+        "        float ml = simd_shuffle_up(ym.w, 1), mr = simd_shuffle_down(ym.x, 1);\n"
+        "        float cl = simd_shuffle_up(yc.w, 1), cr = simd_shuffle_down(yc.x, 1);\n"
+        "        float pl = simd_shuffle_up(yp.w, 1), pr = simd_shuffle_down(yp.x, 1);\n"
         "        if (in_xy) {\n"
-        "            float acc = w00 * sm[s0][ty][tx];\n"
-        "            acc = fma(w01, sm[s0][ty][tx + 1u], acc);\n"
-        "            acc = fma(w02, sm[s0][ty][tx + 2u], acc);\n"
-        "            acc = fma(w03, sm[s0][ty + 1u][tx], acc);\n"
-        "            acc = fma(w04, sm[s0][ty + 1u][tx + 1u], acc);\n"
-        "            acc = fma(w05, sm[s0][ty + 1u][tx + 2u], acc);\n"
-        "            acc = fma(w06, sm[s0][ty + 2u][tx], acc);\n"
-        "            acc = fma(w07, sm[s0][ty + 2u][tx + 1u], acc);\n"
-        "            acc = fma(w08, sm[s0][ty + 2u][tx + 2u], acc);\n"
-        "            acc = fma(w09, sm[s1][ty][tx], acc);\n"
-        "            acc = fma(w10, sm[s1][ty][tx + 1u], acc);\n"
-        "            acc = fma(w11, sm[s1][ty][tx + 2u], acc);\n"
-        "            acc = fma(w12, sm[s1][ty + 1u][tx], acc);\n"
-        "            acc = fma(w13, sm[s1][ty + 1u][tx + 1u], acc);\n"
-        "            acc = fma(w14, sm[s1][ty + 1u][tx + 2u], acc);\n"
-        "            acc = fma(w15, sm[s1][ty + 2u][tx], acc);\n"
-        "            acc = fma(w16, sm[s1][ty + 2u][tx + 1u], acc);\n"
-        "            acc = fma(w17, sm[s1][ty + 2u][tx + 2u], acc);\n"
-        "            acc = fma(w18, sm[s2][ty][tx], acc);\n"
-        "            acc = fma(w19, sm[s2][ty][tx + 1u], acc);\n"
-        "            acc = fma(w20, sm[s2][ty][tx + 2u], acc);\n"
-        "            acc = fma(w21, sm[s2][ty + 1u][tx], acc);\n"
-        "            acc = fma(w22, sm[s2][ty + 1u][tx + 1u], acc);\n"
-        "            acc = fma(w23, sm[s2][ty + 1u][tx + 2u], acc);\n"
-        "            acc = fma(w24, sm[s2][ty + 2u][tx], acc);\n"
-        "            acc = fma(w25, sm[s2][ty + 2u][tx + 1u], acc);\n"
-        "            acc = fma(w26, sm[s2][ty + 2u][tx + 2u], acc);\n"
-        "            out[ulong(z) * plane + ulong(gy) * dx + uint(gx)] = acc;\n"
+        "            if (zi >= 0) {\n"
+        "                device const float *zp = in + ulong(uint(zi)) * plane;\n"
+        "                if (tx == 0u) {\n"
+        "                    ml = load_edge_scalar(zp, int(gy) - 1, dy, dx, gx4, bc, true, ym.x);\n"
+        "                    cl = load_edge_scalar(zp, int(gy),     dy, dx, gx4, bc, true, yc.x);\n"
+        "                    pl = load_edge_scalar(zp, int(gy) + 1, dy, dx, gx4, bc, true, yp.x);\n"
+        "                }\n"
+        "                if (is_r_edge) {\n"
+        "                    mr = load_edge_scalar(zp, int(gy) - 1, dy, dx, gx4, bc, false, ym.w);\n"
+        "                    cr = load_edge_scalar(zp, int(gy),     dy, dx, gx4, bc, false, yc.w);\n"
+        "                    pr = load_edge_scalar(zp, int(gy) + 1, dy, dx, gx4, bc, false, yp.w);\n"
+        "                }\n"
+        "            } else {\n"
+        "                ml = 0.0f; mr = 0.0f; cl = 0.0f; cr = 0.0f; pl = 0.0f; pr = 0.0f;\n"
+        "            }\n"
+        "            float4 mL = float4(ml, ym.x, ym.y, ym.z), mR = float4(ym.y, ym.z, ym.w, mr);\n"
+        "            float4 cL = float4(cl, yc.x, yc.y, yc.z), cR = float4(yc.y, yc.z, yc.w, cr);\n"
+        "            float4 pL = float4(pl, yp.x, yp.y, yp.z), pR = float4(yp.y, yp.z, yp.w, pr);\n"
+        "            if (zi_cur >= int(z0) + 1) {\n"
+        "                float4 done = acc_m + conv3x3_plane_f4(mL, ym, mR, cL, yc, cR, pL, yp, pR,\n"
+        "                                                       w18,w19,w20,w21,w22,w23,w24,w25,w26);\n"
+        "                out4[ulong(uint(zi_cur - 1)) * plane4 + ulong(gy) * dx4 + gx4] = done;\n"
+        "            }\n"
+        "            acc_m = acc_c + conv3x3_plane_f4(mL, ym, mR, cL, yc, cR, pL, yp, pR,\n"
+        "                                             w09,w10,w11,w12,w13,w14,w15,w16,w17);\n"
+        "            acc_c = conv3x3_plane_f4(mL, ym, mR, cL, yc, cR, pL, yp, pR,\n"
+        "                                     w00,w01,w02,w03,w04,w05,w06,w07,w08);\n"
         "        }\n"
         "    }\n"
         "}\n"
@@ -1618,6 +2090,200 @@ static NSString *grid3d_vol_metal_source(void)
         "    }\n"
         "}\n"
         "\n"
+        "// 4b. Specialized Order-2 BC_ZERO Undamped Wave FDTD: TB=4 (16 KiB exact, simd_shuffle X)\n"
+        "kernel void wave_tb4_zero(\n"
+        "    device const float *u_prev [[buffer(0)]],\n"
+        "    device const float *u_curr [[buffer(1)]],\n"
+        "    device float *out_curr [[buffer(2)]],\n"
+        "    device float *out_prev [[buffer(3)]],\n"
+        "    constant gpu_wave_params &p [[buffer(4)]],\n"
+        "    uint3 tgid [[threadgroup_position_in_grid]],\n"
+        "    ushort tid [[thread_index_in_threadgroup]])\n"
+        "{\n"
+        "    threadgroup float sm0[32][32], sm1[32][32], sm2[32][32], sm3[32][32];\n"
+        "    uint lx = tid & 31u;\n"
+        "    uint ly0 = (tid >> 5) * 2u;\n"
+        "    uint ly1 = ly0 + 1u;\n"
+        "    int bx = int(tgid.x * 24u), by = int(tgid.y * 24u);\n"
+        "    int gx = bx + int(lx) - 4;\n"
+        "    int gy0 = by + int(ly0) - 4, gy1 = gy0 + 1;\n"
+        "    uint dz = p.dz, dy = p.dy, dx = p.dx;\n"
+        "    uint z_st = p.z_start + tgid.z * p.z_chunk;\n"
+        "    uint z_en = min(z_st + p.z_chunk, p.z_end);\n"
+        "    if (z_st >= z_en) return;\n"
+        "    ulong plane = ulong(dy) * dx;\n"
+        "    float c2 = p.c2, w0 = 2.0f - 6.0f * c2;\n"
+        "    uint wr_prev = p.write_prev;\n"
+        "    bool in_x = (uint(gx) < dx);\n"
+        "    bool dom0 = (in_x && uint(gy0) < dy);\n"
+        "    bool dom1 = (in_x && uint(gy1) < dy);\n"
+        "    ulong xy0 = dom0 ? (ulong(uint(gy0)) * dx + uint(gx)) : 0ul;\n"
+        "    ulong xy1 = dom1 ? (ulong(uint(gy1)) * dx + uint(gx)) : 0ul;\n"
+        "    int z_first = int(z_st) - 3, z_last = int(z_en) + 2;\n"
+        "\n"
+        "    float s0m0 = (dom0 && uint(z_first - 1) < dz) ? u_curr[ulong(uint(z_first - 1)) * plane + xy0] : 0.0f;\n"
+        "    float s0m1 = (dom1 && uint(z_first - 1) < dz) ? u_curr[ulong(uint(z_first - 1)) * plane + xy1] : 0.0f;\n"
+        "    float s0c0 = (dom0 && uint(z_first)     < dz) ? u_curr[ulong(uint(z_first))     * plane + xy0] : 0.0f;\n"
+        "    float s0c1 = (dom1 && uint(z_first)     < dz) ? u_curr[ulong(uint(z_first))     * plane + xy1] : 0.0f;\n"
+        "    float s0p0 = (dom0 && uint(z_first + 1) < dz) ? u_curr[ulong(uint(z_first + 1)) * plane + xy0] : 0.0f;\n"
+        "    float s0p1 = (dom1 && uint(z_first + 1) < dz) ? u_curr[ulong(uint(z_first + 1)) * plane + xy1] : 0.0f;\n"
+        "    sm0[ly0][lx] = s0c0; sm0[ly1][lx] = s0c1;\n"
+        "    float s1m0 = 0.0f, s1m1 = 0.0f, s1c0 = 0.0f, s1c1 = 0.0f;\n"
+        "    float s2m0 = 0.0f, s2m1 = 0.0f, s2c0 = 0.0f, s2c1 = 0.0f;\n"
+        "    float s3m0 = 0.0f, s3m1 = 0.0f, s3c0 = 0.0f, s3c1 = 0.0f;\n"
+        "    sm1[ly0][lx] = 0.0f; sm1[ly1][lx] = 0.0f;\n"
+        "    sm2[ly0][lx] = 0.0f; sm2[ly1][lx] = 0.0f;\n"
+        "    sm3[ly0][lx] = 0.0f; sm3[ly1][lx] = 0.0f;\n"
+        "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "\n"
+        "    bool out_x = (lx >= 4u && lx < 28u && in_x);\n"
+        "    bool out_y0 = (out_x && ly0 >= 4u && ly0 < 28u && dom0);\n"
+        "    bool out_y1 = (out_x && ly1 >= 4u && ly1 < 28u && dom1);\n"
+        "    bool has_xm = (lx > 0u), has_xp = (lx < 31u);\n"
+        "    bool has_ym0 = (ly0 > 0u), has_yp1 = (ly1 < 31u);\n"
+        "\n"
+        "    for (int z = z_first; z <= z_last; z++) {\n"
+        "        // Stage 1: s0 -> p1\n"
+        "        float up0 = (dom0 && uint(z) < dz) ? u_prev[ulong(uint(z)) * plane + xy0] : 0.0f;\n"
+        "        float up1 = (dom1 && uint(z) < dz) ? u_prev[ulong(uint(z)) * plane + xy1] : 0.0f;\n"
+        "        float s0_0u = simd_shuffle_up(s0c0, 1), s0_0d = simd_shuffle_down(s0c0, 1);\n"
+        "        float s0_1u = simd_shuffle_up(s0c1, 1), s0_1d = simd_shuffle_down(s0c1, 1);\n"
+        "        float x0m = has_xm ? s0_0u : 0.0f, x0p = has_xp ? s0_0d : 0.0f;\n"
+        "        float x1m = has_xm ? s0_1u : 0.0f, x1p = has_xp ? s0_1d : 0.0f;\n"
+        "        float p1_0 = (dom0 && uint(z) < dz)\n"
+        "                         ? fma(c2, (x0m + x0p) + ((has_ym0 ? sm0[ly0 - 1u][lx] : 0.0f) + s0c1) + (s0m0 + s0p0), fma(w0, s0c0, -up0))\n"
+        "                         : 0.0f;\n"
+        "        float p1_1 = (dom1 && uint(z) < dz)\n"
+        "                         ? fma(c2, (x1m + x1p) + (s0c0 + (has_yp1 ? sm0[ly1 + 1u][lx] : 0.0f)) + (s0m1 + s0p1), fma(w0, s0c1, -up1))\n"
+        "                         : 0.0f;\n"
+        "        // Stage 2: s1 -> p2\n"
+        "        float s1_0u = simd_shuffle_up(s1c0, 1), s1_0d = simd_shuffle_down(s1c0, 1);\n"
+        "        float s1_1u = simd_shuffle_up(s1c1, 1), s1_1d = simd_shuffle_down(s1c1, 1);\n"
+        "        float y1m = has_xm ? s1_0u : 0.0f, y1p = has_xp ? s1_0d : 0.0f;\n"
+        "        float y2m = has_xm ? s1_1u : 0.0f, y2p = has_xp ? s1_1d : 0.0f;\n"
+        "        float p2_0 = (dom0 && uint(z - 1) < dz)\n"
+        "                         ? fma(c2, (y1m + y1p) + ((has_ym0 ? sm1[ly0 - 1u][lx] : 0.0f) + s1c1) + (s1m0 + p1_0), fma(w0, s1c0, -s0m0))\n"
+        "                         : 0.0f;\n"
+        "        float p2_1 = (dom1 && uint(z - 1) < dz)\n"
+        "                         ? fma(c2, (y2m + y2p) + (s1c0 + (has_yp1 ? sm1[ly1 + 1u][lx] : 0.0f)) + (s1m1 + p1_1), fma(w0, s1c1, -s0m1))\n"
+        "                         : 0.0f;\n"
+        "        // Stage 3: s2 -> p3\n"
+        "        float s2_0u = simd_shuffle_up(s2c0, 1), s2_0d = simd_shuffle_down(s2c0, 1);\n"
+        "        float s2_1u = simd_shuffle_up(s2c1, 1), s2_1d = simd_shuffle_down(s2c1, 1);\n"
+        "        float z1m = has_xm ? s2_0u : 0.0f, z1p = has_xp ? s2_0d : 0.0f;\n"
+        "        float z2m = has_xm ? s2_1u : 0.0f, z2p = has_xp ? s2_1d : 0.0f;\n"
+        "        float p3_0 = (dom0 && uint(z - 2) < dz)\n"
+        "                         ? fma(c2, (z1m + z1p) + ((has_ym0 ? sm2[ly0 - 1u][lx] : 0.0f) + s2c1) + (s2m0 + p2_0), fma(w0, s2c0, -s1m0))\n"
+        "                         : 0.0f;\n"
+        "        float p3_1 = (dom1 && uint(z - 2) < dz)\n"
+        "                         ? fma(c2, (z2m + z2p) + (s2c0 + (has_yp1 ? sm2[ly1 + 1u][lx] : 0.0f)) + (s2m1 + p2_1), fma(w0, s2c1, -s1m1))\n"
+        "                         : 0.0f;\n"
+        "        // Stage 4: s3 -> out\n"
+        "        float s3_0u = simd_shuffle_up(s3c0, 1), s3_0d = simd_shuffle_down(s3c0, 1);\n"
+        "        float s3_1u = simd_shuffle_up(s3c1, 1), s3_1d = simd_shuffle_down(s3c1, 1);\n"
+        "        float q1m = has_xm ? s3_0u : 0.0f, q1p = has_xp ? s3_0d : 0.0f;\n"
+        "        float q2m = has_xm ? s3_1u : 0.0f, q2p = has_xp ? s3_1d : 0.0f;\n"
+        "        int oz = z - 3;\n"
+        "        if (oz >= int(z_st) && oz < int(z_en)) {\n"
+        "            ulong zb = ulong(uint(oz)) * plane;\n"
+        "            if (out_y0) {\n"
+        "                float p4_0 = fma(c2, (q1m + q1p) + (sm3[ly0 - 1u][lx] + s3c1) + (s3m0 + p3_0), fma(w0, s3c0, -s2m0));\n"
+        "                out_curr[zb + xy0] = p4_0;\n"
+        "                if (wr_prev != 0u) out_prev[zb + xy0] = s3c0;\n"
+        "            }\n"
+        "            if (out_y1) {\n"
+        "                float p4_1 = fma(c2, (q2m + q2p) + (s3c0 + sm3[ly1 + 1u][lx]) + (s3m1 + p3_1), fma(w0, s3c1, -s2m1));\n"
+        "                out_curr[zb + xy1] = p4_1;\n"
+        "                if (wr_prev != 0u) out_prev[zb + xy1] = s3c1;\n"
+        "            }\n"
+        "        }\n"
+        "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "        int zn = z + 2;\n"
+        "        float n0 = (dom0 && uint(zn) < dz) ? u_curr[ulong(uint(zn)) * plane + xy0] : 0.0f;\n"
+        "        float n1 = (dom1 && uint(zn) < dz) ? u_curr[ulong(uint(zn)) * plane + xy1] : 0.0f;\n"
+        "        s0m0 = s0c0; s0c0 = s0p0; s0p0 = n0;\n"
+        "        s0m1 = s0c1; s0c1 = s0p1; s0p1 = n1;\n"
+        "        sm0[ly0][lx] = s0c0; sm0[ly1][lx] = s0c1;\n"
+        "        s1m0 = s1c0; s1c0 = p1_0; sm1[ly0][lx] = p1_0;\n"
+        "        s1m1 = s1c1; s1c1 = p1_1; sm1[ly1][lx] = p1_1;\n"
+        "        s2m0 = s2c0; s2c0 = p2_0; sm2[ly0][lx] = p2_0;\n"
+        "        s2m1 = s2c1; s2c1 = p2_1; sm2[ly1][lx] = p2_1;\n"
+        "        s3m0 = s3c0; s3c0 = p3_0; sm3[ly0][lx] = p3_0;\n"
+        "        s3m1 = s3c1; s3c1 = p3_1; sm3[ly1][lx] = p3_1;\n"
+        "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "    }\n"
+        "}\n"
+        "\n"
+        "// 4c. Zero-SMEM Zero-Barrier float4 1-Step Order-2 BC_ZERO Undamped Wave\n"
+        "kernel void wave_step1_o2_f4(\n"
+        "    device const float *u_prev [[buffer(0)]],\n"
+        "    device const float *u_curr [[buffer(1)]],\n"
+        "    device float *out_curr [[buffer(2)]],\n"
+        "    device float *out_prev [[buffer(3)]],\n"
+        "    constant gpu_wave_params &p [[buffer(4)]],\n"
+        "    uint3 tgid [[threadgroup_position_in_grid]],\n"
+        "    ushort3 lid [[thread_position_in_threadgroup]])\n"
+        "{\n"
+        "    uint tx = lid.x, ty = lid.y;\n"
+        "    uint dx = p.dx, dy = p.dy, dz = p.dz;\n"
+        "    uint dx4 = dx >> 2;\n"
+        "    uint gx4 = tgid.x * 32u + tx;\n"
+        "    uint gy0 = tgid.y * 16u + ty * 2u;\n"
+        "    uint gy1 = gy0 + 1u;\n"
+        "    uint z0 = p.z_start + tgid.z * p.z_chunk;\n"
+        "    uint z1 = min(z0 + p.z_chunk, p.z_end);\n"
+        "    if (z0 >= z1) return;\n"
+        "    device const float4 *up4 = (device const float4 *)u_prev;\n"
+        "    device const float4 *uc4 = (device const float4 *)u_curr;\n"
+        "    device float4 *oc4 = (device float4 *)out_curr;\n"
+        "    device float4 *op4 = (device float4 *)out_prev;\n"
+        "    ulong plane = ulong(dy) * dx;\n"
+        "    ulong plane4 = ulong(dy) * dx4;\n"
+        "    float c2 = p.c2, w0 = 2.0f - 6.0f * c2;\n"
+        "    uint wr_prev = p.write_prev;\n"
+        "    bool in_x = (gx4 < dx4);\n"
+        "    bool in_y0 = (in_x && gy0 < dy), in_y1 = (in_x && gy1 < dy);\n"
+        "\n"
+        "    float4 prev0 = (in_y0 && z0 > 0u) ? uc4[ulong(z0 - 1u) * plane4 + ulong(gy0) * dx4 + gx4] : float4(0.0f);\n"
+        "    float4 prev1 = (in_y1 && z0 > 0u) ? uc4[ulong(z0 - 1u) * plane4 + ulong(gy1) * dx4 + gx4] : float4(0.0f);\n"
+        "    float4 curr0 = in_y0 ? uc4[ulong(z0) * plane4 + ulong(gy0) * dx4 + gx4] : float4(0.0f);\n"
+        "    float4 curr1 = in_y1 ? uc4[ulong(z0) * plane4 + ulong(gy1) * dx4 + gx4] : float4(0.0f);\n"
+        "\n"
+        "    for (uint z = z0; z < z1; z++) {\n"
+        "        uint zp = z + 1u;\n"
+        "        float4 next0 = (in_y0 && zp < dz) ? uc4[ulong(zp) * plane4 + ulong(gy0) * dx4 + gx4] : float4(0.0f);\n"
+        "        float4 next1 = (in_y1 && zp < dz) ? uc4[ulong(zp) * plane4 + ulong(gy1) * dx4 + gx4] : float4(0.0f);\n"
+        "        float l0 = simd_shuffle_up(curr0.w, 1);\n"
+        "        float r0 = simd_shuffle_down(curr0.x, 1);\n"
+        "        float l1 = simd_shuffle_up(curr1.w, 1);\n"
+        "        float r1 = simd_shuffle_down(curr1.x, 1);\n"
+        "        if (in_y0) {\n"
+        "            if (tx == 0u) l0 = (gx4 > 0u) ? u_curr[ulong(z) * plane + ulong(gy0) * dx + gx4 * 4u - 1u] : 0.0f;\n"
+        "            if (tx == 31u || gx4 + 1u == dx4) r0 = (gx4 + 1u < dx4) ? u_curr[ulong(z) * plane + ulong(gy0) * dx + (gx4 + 1u) * 4u] : 0.0f;\n"
+        "            float4 ym0 = (gy0 > 0u) ? uc4[ulong(z) * plane4 + ulong(gy0 - 1u) * dx4 + gx4] : float4(0.0f);\n"
+        "            float4 xm0 = float4(l0, curr0.x, curr0.y, curr0.z);\n"
+        "            float4 xp0 = float4(curr0.y, curr0.z, curr0.w, r0);\n"
+        "            ulong oidx = ulong(z) * plane4 + ulong(gy0) * dx4 + gx4;\n"
+        "            float4 a0 = fma(c2, (xm0 + xp0) + (ym0 + curr1) + (prev0 + next0), fma(w0, curr0, -up4[oidx]));\n"
+        "            oc4[oidx] = a0;\n"
+        "            if (wr_prev != 0u) op4[oidx] = curr0;\n"
+        "        }\n"
+        "        if (in_y1) {\n"
+        "            if (tx == 0u) l1 = (gx4 > 0u) ? u_curr[ulong(z) * plane + ulong(gy1) * dx + gx4 * 4u - 1u] : 0.0f;\n"
+        "            if (tx == 31u || gx4 + 1u == dx4) r1 = (gx4 + 1u < dx4) ? u_curr[ulong(z) * plane + ulong(gy1) * dx + (gx4 + 1u) * 4u] : 0.0f;\n"
+        "            float4 yp1 = (gy1 + 1u < dy) ? uc4[ulong(z) * plane4 + ulong(gy1 + 1u) * dx4 + gx4] : float4(0.0f);\n"
+        "            float4 xm1 = float4(l1, curr1.x, curr1.y, curr1.z);\n"
+        "            float4 xp1 = float4(curr1.y, curr1.z, curr1.w, r1);\n"
+        "            ulong oidx = ulong(z) * plane4 + ulong(gy1) * dx4 + gx4;\n"
+        "            float4 a1 = fma(c2, (xm1 + xp1) + (curr0 + yp1) + (prev1 + next1), fma(w0, curr1, -up4[oidx]));\n"
+        "            oc4[oidx] = a1;\n"
+        "            if (wr_prev != 0u) op4[oidx] = curr1;\n"
+        "        }\n"
+        "        prev0 = curr0; curr0 = next0;\n"
+        "        prev1 = curr1; curr1 = next1;\n"
+        "    }\n"
+        "}\n"
+        "\n"
         "// -------------------------------------------------------------------\n"
         "// 5. Fused XY-Plane + Coalesced Z-Streaming 3D Separable Conv\n"
         "// -------------------------------------------------------------------\n"
@@ -1727,7 +2393,7 @@ static NSString *grid3d_vol_metal_source(void)
         "    ushort3 lid [[thread_position_in_threadgroup]],\n"
         "    ushort tid [[thread_index_in_threadgroup]])\n"
         "{\n"
-        "    threadgroup float sm[4][10][35];\n"
+        "    threadgroup float sm[4][18][34];\n"
         "    uint tx = lid.x, ty = lid.y;\n"
         "    uint zcnt = p.z_end - p.z_start;\n"
         "    uint nchunks = (zcnt + p.z_chunk - 1u) / p.z_chunk;\n"
@@ -1745,10 +2411,12 @@ static NSString *grid3d_vol_metal_source(void)
         "    device float *cout = out + ulong(bc_i) * vol;\n"
         "    device const float *w = weights + ulong(ch) * 27u;\n"
         "    float bval = (p.has_bias != 0u) ? bias[ch] : 0.0f;\n"
-        "    int bx = int(tgid.x * 32u), by = int(tgid.y * 8u);\n"
-        "    int gx = bx + int(tx), gy = by + int(ty);\n"
-        "    bool in_xy = (gx < int(dx) && gy < int(dy));\n"
-        "    bool fast_xy = (bx > 0 && bx + 33 <= int(dx) && by > 0 && by + 9 <= int(dy));\n"
+        "    int bx = int(tgid.x * 32u), by = int(tgid.y * 16u);\n"
+        "    int gx = bx + int(tx);\n"
+        "    int gy0 = by + int(ty), gy1 = gy0 + 8;\n"
+        "    bool in_x = (gx < int(dx));\n"
+        "    bool in_y0 = (in_x && gy0 < int(dy));\n"
+        "    bool in_y1 = (in_x && gy1 < int(dy));\n"
         "\n"
         "    float w00=w[0],  w01=w[1],  w02=w[2],  w03=w[3],  w04=w[4],\n"
         "          w05=w[5],  w06=w[6],  w07=w[7],  w08=w[8];\n"
@@ -1757,45 +2425,146 @@ static NSString *grid3d_vol_metal_source(void)
         "    float w18=w[18], w19=w[19], w20=w[20], w21=w[21], w22=w[22],\n"
         "          w23=w[23], w24=w[24], w25=w[25], w26=w[26];\n"
         "\n"
-        "    load_halo_plane_34x10(cin, sm[0], int(z0) - 1, bx, by, dz, dy, dx, bc, tid, fast_xy);\n"
-        "    load_halo_plane_34x10(cin, sm[1], int(z0),     bx, by, dz, dy, dx, bc, tid, fast_xy);\n"
+        "    load_halo_plane_34x18(cin, sm[0], int(z0) - 1, bx, by, dz, dy, dx, bc, tx, ty, tid);\n"
+        "    load_halo_plane_34x18(cin, sm[1], int(z0),     bx, by, dz, dy, dx, bc, tx, ty, tid);\n"
         "\n"
         "    uint nplanes = z1 - z0;\n"
         "    for (uint k = 0u; k < nplanes; k++) {\n"
         "        uint z = z0 + k;\n"
         "        uint s0 = k & 3u, s1 = (k + 1u) & 3u, s2 = (k + 2u) & 3u;\n"
-        "        load_halo_plane_34x10(cin, sm[s2], int(z) + 1, bx, by, dz, dy, dx, bc, tid, fast_xy);\n"
+        "        load_halo_plane_34x18(cin, sm[s2], int(z) + 1, bx, by, dz, dy, dx, bc, tx, ty, tid);\n"
         "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "        if (in_y0) {\n"
+        "            float a = bval;\n"
+        "            a = fma(w00, sm[s0][ty][tx], a);           a = fma(w01, sm[s0][ty][tx + 1u], a);\n"
+        "            a = fma(w02, sm[s0][ty][tx + 2u], a);      a = fma(w03, sm[s0][ty + 1u][tx], a);\n"
+        "            a = fma(w04, sm[s0][ty + 1u][tx + 1u], a); a = fma(w05, sm[s0][ty + 1u][tx + 2u], a);\n"
+        "            a = fma(w06, sm[s0][ty + 2u][tx], a);      a = fma(w07, sm[s0][ty + 2u][tx + 1u], a);\n"
+        "            a = fma(w08, sm[s0][ty + 2u][tx + 2u], a);\n"
+        "            a = fma(w09, sm[s1][ty][tx], a);           a = fma(w10, sm[s1][ty][tx + 1u], a);\n"
+        "            a = fma(w11, sm[s1][ty][tx + 2u], a);      a = fma(w12, sm[s1][ty + 1u][tx], a);\n"
+        "            a = fma(w13, sm[s1][ty + 1u][tx + 1u], a); a = fma(w14, sm[s1][ty + 1u][tx + 2u], a);\n"
+        "            a = fma(w15, sm[s1][ty + 2u][tx], a);      a = fma(w16, sm[s1][ty + 2u][tx + 1u], a);\n"
+        "            a = fma(w17, sm[s1][ty + 2u][tx + 2u], a);\n"
+        "            a = fma(w18, sm[s2][ty][tx], a);           a = fma(w19, sm[s2][ty][tx + 1u], a);\n"
+        "            a = fma(w20, sm[s2][ty][tx + 2u], a);      a = fma(w21, sm[s2][ty + 1u][tx], a);\n"
+        "            a = fma(w22, sm[s2][ty + 1u][tx + 1u], a); a = fma(w23, sm[s2][ty + 1u][tx + 2u], a);\n"
+        "            a = fma(w24, sm[s2][ty + 2u][tx], a);      a = fma(w25, sm[s2][ty + 2u][tx + 1u], a);\n"
+        "            a = fma(w26, sm[s2][ty + 2u][tx + 2u], a);\n"
+        "            cout[ulong(z) * plane + ulong(gy0) * dx + uint(gx)] = apply_act_gpu(a, p.act);\n"
+        "        }\n"
+        "        if (in_y1) {\n"
+        "            uint r = ty + 8u;\n"
+        "            float a = bval;\n"
+        "            a = fma(w00, sm[s0][r][tx], a);           a = fma(w01, sm[s0][r][tx + 1u], a);\n"
+        "            a = fma(w02, sm[s0][r][tx + 2u], a);      a = fma(w03, sm[s0][r + 1u][tx], a);\n"
+        "            a = fma(w04, sm[s0][r + 1u][tx + 1u], a); a = fma(w05, sm[s0][r + 1u][tx + 2u], a);\n"
+        "            a = fma(w06, sm[s0][r + 2u][tx], a);      a = fma(w07, sm[s0][r + 2u][tx + 1u], a);\n"
+        "            a = fma(w08, sm[s0][r + 2u][tx + 2u], a);\n"
+        "            a = fma(w09, sm[s1][r][tx], a);           a = fma(w10, sm[s1][r][tx + 1u], a);\n"
+        "            a = fma(w11, sm[s1][r][tx + 2u], a);      a = fma(w12, sm[s1][r + 1u][tx], a);\n"
+        "            a = fma(w13, sm[s1][r + 1u][tx + 1u], a); a = fma(w14, sm[s1][r + 1u][tx + 2u], a);\n"
+        "            a = fma(w15, sm[s1][r + 2u][tx], a);      a = fma(w16, sm[s1][r + 2u][tx + 1u], a);\n"
+        "            a = fma(w17, sm[s1][r + 2u][tx + 2u], a);\n"
+        "            a = fma(w18, sm[s2][r][tx], a);           a = fma(w19, sm[s2][r][tx + 1u], a);\n"
+        "            a = fma(w20, sm[s2][r][tx + 2u], a);      a = fma(w21, sm[s2][r + 1u][tx], a);\n"
+        "            a = fma(w22, sm[s2][r + 1u][tx + 1u], a); a = fma(w23, sm[s2][r + 1u][tx + 2u], a);\n"
+        "            a = fma(w24, sm[s2][r + 2u][tx], a);      a = fma(w25, sm[s2][r + 2u][tx + 1u], a);\n"
+        "            a = fma(w26, sm[s2][r + 2u][tx + 2u], a);\n"
+        "            cout[ulong(z) * plane + ulong(gy1) * dx + uint(gx)] = apply_act_gpu(a, p.act);\n"
+        "        }\n"
+        "    }\n"
+        "}\n"
+        "\n"
+        "// Zero-SMEM Zero-Barrier float4 Z-Accumulator 3x3x3 Depthwise Conv3D (128x8, 256T)\n"
+        "kernel void dw_conv3d_k3_f4(\n"
+        "    device const float *in [[buffer(0)]],\n"
+        "    device const float *weights [[buffer(1)]],\n"
+        "    device const float *bias [[buffer(2)]],\n"
+        "    device float *out [[buffer(3)]],\n"
+        "    constant gpu_dw3d_params &p [[buffer(4)]],\n"
+        "    uint3 tgid [[threadgroup_position_in_grid]],\n"
+        "    ushort3 lid [[thread_position_in_threadgroup]])\n"
+        "{\n"
+        "    uint tx = lid.x, ty = lid.y;\n"
+        "    uint zcnt = p.z_end - p.z_start;\n"
+        "    uint nchunks = (zcnt + p.z_chunk - 1u) / p.z_chunk;\n"
+        "    uint bc_i = tgid.z / nchunks;\n"
+        "    uint ci = tgid.z - bc_i * nchunks;\n"
+        "    if (bc_i >= p.batch * p.channels) return;\n"
+        "    uint ch = bc_i % p.channels;\n"
+        "    uint z0 = p.z_start + ci * p.z_chunk;\n"
+        "    uint z1 = min(z0 + p.z_chunk, p.z_end);\n"
+        "    if (z0 >= z1) return;\n"
+        "    uint dz = p.dz, dy = p.dy, dx = p.dx, bc = p.bc;\n"
+        "    uint dx4 = dx >> 2;\n"
+        "    uint gx4 = tgid.x * 32u + tx;\n"
+        "    uint gy = tgid.y * 8u + ty;\n"
+        "    ulong plane = ulong(dy) * dx;\n"
+        "    ulong plane4 = ulong(dy) * dx4;\n"
+        "    ulong vol = ulong(dz) * plane;\n"
+        "    ulong vol4 = ulong(dz) * plane4;\n"
+        "    device const float *cin = in + ulong(bc_i) * vol;\n"
+        "    device const float4 *cin4 = (device const float4 *)in + ulong(bc_i) * vol4;\n"
+        "    device float4 *cout4 = (device float4 *)out + ulong(bc_i) * vol4;\n"
+        "    device const float *w = weights + ulong(ch) * 27u;\n"
+        "    float4 bvec = float4((p.has_bias != 0u) ? bias[ch] : 0.0f);\n"
+        "    bool in_xy = (gx4 < dx4 && gy < dy);\n"
+        "    bool is_r_edge = (tx == 31u || gx4 + 1u == dx4);\n"
+        "\n"
+        "    float w00=w[0],  w01=w[1],  w02=w[2],  w03=w[3],  w04=w[4],\n"
+        "          w05=w[5],  w06=w[6],  w07=w[7],  w08=w[8];\n"
+        "    float w09=w[9],  w10=w[10], w11=w[11], w12=w[12], w13=w[13],\n"
+        "          w14=w[14], w15=w[15], w16=w[16], w17=w[17];\n"
+        "    float w18=w[18], w19=w[19], w20=w[20], w21=w[21], w22=w[22],\n"
+        "          w23=w[23], w24=w[24], w25=w[25], w26=w[26];\n"
+        "\n"
+        "    float4 acc_m = float4(0.0f), acc_c = float4(0.0f);\n"
+        "    int z_last = int(z1);\n"
+        "    for (int zi_cur = int(z0) - 1; zi_cur <= z_last; zi_cur++) {\n"
+        "        int zi = (bc == 0u) ? ((uint(zi_cur) < dz) ? zi_cur : -1) : bc_idx(zi_cur, dz, bc);\n"
+        "        float4 ym = float4(0.0f), yc = float4(0.0f), yp = float4(0.0f);\n"
+        "        if (zi >= 0 && in_xy) {\n"
+        "            device const float4 *zp4 = cin4 + ulong(uint(zi)) * plane4;\n"
+        "            yc = zp4[ulong(gy) * dx4 + gx4];\n"
+        "            ym = (gy > 0u) ? zp4[ulong(gy - 1u) * dx4 + gx4]\n"
+        "                           : load_f4(cin4, zi, -1, int(gx4), dz, dy, dx4, bc);\n"
+        "            yp = (gy + 1u < dy) ? zp4[ulong(gy + 1u) * dx4 + gx4]\n"
+        "                                : load_f4(cin4, zi, int(gy) + 1, int(gx4), dz, dy, dx4, bc);\n"
+        "        }\n"
+        "        float ml = simd_shuffle_up(ym.w, 1), mr = simd_shuffle_down(ym.x, 1);\n"
+        "        float cl = simd_shuffle_up(yc.w, 1), cr = simd_shuffle_down(yc.x, 1);\n"
+        "        float pl = simd_shuffle_up(yp.w, 1), pr = simd_shuffle_down(yp.x, 1);\n"
         "        if (in_xy) {\n"
-        "            float acc = bval;\n"
-        "            acc = fma(w00, sm[s0][ty][tx], acc);\n"
-        "            acc = fma(w01, sm[s0][ty][tx + 1u], acc);\n"
-        "            acc = fma(w02, sm[s0][ty][tx + 2u], acc);\n"
-        "            acc = fma(w03, sm[s0][ty + 1u][tx], acc);\n"
-        "            acc = fma(w04, sm[s0][ty + 1u][tx + 1u], acc);\n"
-        "            acc = fma(w05, sm[s0][ty + 1u][tx + 2u], acc);\n"
-        "            acc = fma(w06, sm[s0][ty + 2u][tx], acc);\n"
-        "            acc = fma(w07, sm[s0][ty + 2u][tx + 1u], acc);\n"
-        "            acc = fma(w08, sm[s0][ty + 2u][tx + 2u], acc);\n"
-        "            acc = fma(w09, sm[s1][ty][tx], acc);\n"
-        "            acc = fma(w10, sm[s1][ty][tx + 1u], acc);\n"
-        "            acc = fma(w11, sm[s1][ty][tx + 2u], acc);\n"
-        "            acc = fma(w12, sm[s1][ty + 1u][tx], acc);\n"
-        "            acc = fma(w13, sm[s1][ty + 1u][tx + 1u], acc);\n"
-        "            acc = fma(w14, sm[s1][ty + 1u][tx + 2u], acc);\n"
-        "            acc = fma(w15, sm[s1][ty + 2u][tx], acc);\n"
-        "            acc = fma(w16, sm[s1][ty + 2u][tx + 1u], acc);\n"
-        "            acc = fma(w17, sm[s1][ty + 2u][tx + 2u], acc);\n"
-        "            acc = fma(w18, sm[s2][ty][tx], acc);\n"
-        "            acc = fma(w19, sm[s2][ty][tx + 1u], acc);\n"
-        "            acc = fma(w20, sm[s2][ty][tx + 2u], acc);\n"
-        "            acc = fma(w21, sm[s2][ty + 1u][tx], acc);\n"
-        "            acc = fma(w22, sm[s2][ty + 1u][tx + 1u], acc);\n"
-        "            acc = fma(w23, sm[s2][ty + 1u][tx + 2u], acc);\n"
-        "            acc = fma(w24, sm[s2][ty + 2u][tx], acc);\n"
-        "            acc = fma(w25, sm[s2][ty + 2u][tx + 1u], acc);\n"
-        "            acc = fma(w26, sm[s2][ty + 2u][tx + 2u], acc);\n"
-        "            cout[ulong(z) * plane + ulong(gy) * dx + uint(gx)] = apply_act_gpu(acc, p.act);\n"
+        "            if (zi >= 0) {\n"
+        "                device const float *zp = cin + ulong(uint(zi)) * plane;\n"
+        "                if (tx == 0u) {\n"
+        "                    ml = load_edge_scalar(zp, int(gy) - 1, dy, dx, gx4, bc, true, ym.x);\n"
+        "                    cl = load_edge_scalar(zp, int(gy),     dy, dx, gx4, bc, true, yc.x);\n"
+        "                    pl = load_edge_scalar(zp, int(gy) + 1, dy, dx, gx4, bc, true, yp.x);\n"
+        "                }\n"
+        "                if (is_r_edge) {\n"
+        "                    mr = load_edge_scalar(zp, int(gy) - 1, dy, dx, gx4, bc, false, ym.w);\n"
+        "                    cr = load_edge_scalar(zp, int(gy),     dy, dx, gx4, bc, false, yc.w);\n"
+        "                    pr = load_edge_scalar(zp, int(gy) + 1, dy, dx, gx4, bc, false, yp.w);\n"
+        "                }\n"
+        "            } else {\n"
+        "                ml = 0.0f; mr = 0.0f; cl = 0.0f; cr = 0.0f; pl = 0.0f; pr = 0.0f;\n"
+        "            }\n"
+        "            float4 mL = float4(ml, ym.x, ym.y, ym.z), mR = float4(ym.y, ym.z, ym.w, mr);\n"
+        "            float4 cL = float4(cl, yc.x, yc.y, yc.z), cR = float4(yc.y, yc.z, yc.w, cr);\n"
+        "            float4 pL = float4(pl, yp.x, yp.y, yp.z), pR = float4(yp.y, yp.z, yp.w, pr);\n"
+        "            if (zi_cur >= int(z0) + 1) {\n"
+        "                float4 done = acc_m + bvec + conv3x3_plane_f4(mL, ym, mR, cL, yc, cR, pL, yp, pR,\n"
+        "                                                              w18,w19,w20,w21,w22,w23,w24,w25,w26);\n"
+        "                if (p.act == 1u) done = max(done, float4(0.0f));\n"
+        "                else if (p.act == 2u) done = done / (float4(1.0f) + exp(-done));\n"
+        "                cout4[ulong(uint(zi_cur - 1)) * plane4 + ulong(gy) * dx4 + gx4] = done;\n"
+        "            }\n"
+        "            acc_m = acc_c + conv3x3_plane_f4(mL, ym, mR, cL, yc, cR, pL, yp, pR,\n"
+        "                                             w09,w10,w11,w12,w13,w14,w15,w16,w17);\n"
+        "            acc_c = conv3x3_plane_f4(mL, ym, mR, cL, yc, cR, pL, yp, pR,\n"
+        "                                     w00,w01,w02,w03,w04,w05,w06,w07,w08);\n"
         "        }\n"
         "    }\n"
         "}\n"
@@ -1919,13 +2688,18 @@ typedef struct grid3d_gpu_cache {
     id<MTLComputePipelineState> fft_c2r_row2;
 
     id<MTLComputePipelineState> stencil7_zstream;
+    id<MTLComputePipelineState> stencil7_zstream_f4;
     id<MTLComputePipelineState> stencil27_zstream;
+    id<MTLComputePipelineState> stencil27_zstream_f4;
     id<MTLComputePipelineState> heat_tb4;
     id<MTLComputePipelineState> wave_tb4;
+    id<MTLComputePipelineState> wave_tb4_zero;
     id<MTLComputePipelineState> wave_step1;
+    id<MTLComputePipelineState> wave_step1_o2_f4;
     id<MTLComputePipelineState> sep_conv_xy;
     id<MTLComputePipelineState> sep_conv_z;
     id<MTLComputePipelineState> dw_conv3d_k3;
+    id<MTLComputePipelineState> dw_conv3d_k3_f4;
     id<MTLComputePipelineState> dw_conv3d_k5;
 
     struct grid3d_gpu_cache *next;
@@ -1956,13 +2730,18 @@ static void clear_grid3d_cache(grid3d_gpu_cache *node)
     node->fft_c2r_pack = nil;
     node->fft_c2r_row2 = nil;
     node->stencil7_zstream = nil;
+    node->stencil7_zstream_f4 = nil;
     node->stencil27_zstream = nil;
+    node->stencil27_zstream_f4 = nil;
     node->heat_tb4 = nil;
     node->wave_tb4 = nil;
+    node->wave_tb4_zero = nil;
     node->wave_step1 = nil;
+    node->wave_step1_o2_f4 = nil;
     node->sep_conv_xy = nil;
     node->sep_conv_z = nil;
     node->dw_conv3d_k3 = nil;
+    node->dw_conv3d_k3_f4 = nil;
     node->dw_conv3d_k5 = nil;
 }
 
@@ -2091,13 +2870,18 @@ static grid3d_gpu_cache *get_grid3d_cache(id<MTLDevice> dev, char *msg,
     } while (0)
 
     LOAD_VOL_PSO(stencil7_zstream, "stencil7_zstream");
+    LOAD_VOL_PSO(stencil7_zstream_f4, "stencil7_zstream_f4");
     LOAD_VOL_PSO(stencil27_zstream, "stencil27_zstream");
+    LOAD_VOL_PSO(stencil27_zstream_f4, "stencil27_zstream_f4");
     LOAD_VOL_PSO(heat_tb4, "heat_tb4");
     LOAD_VOL_PSO(wave_tb4, "wave_tb4");
+    LOAD_VOL_PSO(wave_tb4_zero, "wave_tb4_zero");
     LOAD_VOL_PSO(wave_step1, "wave_step1");
+    LOAD_VOL_PSO(wave_step1_o2_f4, "wave_step1_o2_f4");
     LOAD_VOL_PSO(sep_conv_xy, "sep_conv_xy");
     LOAD_VOL_PSO(sep_conv_z, "sep_conv_z");
     LOAD_VOL_PSO(dw_conv3d_k3, "dw_conv3d_k3");
+    LOAD_VOL_PSO(dw_conv3d_k3_f4, "dw_conv3d_k3_f4");
     LOAD_VOL_PSO(dw_conv3d_k5, "dw_conv3d_k5");
 #undef LOAD_VOL_PSO
 
@@ -2687,7 +3471,7 @@ static void fft_row_geometry(uint32_t n, uint32_t *k_per_tg, uint32_t *tg_sz)
         *tg_sz = 64u;
         return;
     case 128u:
-        *k_per_tg = 4u;
+        *k_per_tg = 8u;
         *tg_sz = 64u;
         return;
     case 256u:
@@ -2724,11 +3508,11 @@ static void fft_pencil_geometry(uint32_t n, uint32_t *b_cols, uint32_t *tg_sz)
         return;
     case 128u:
         *b_cols = 16u;
-        *tg_sz = 256u;
+        *tg_sz = 128u;
         return;
     case 256u:
-        *b_cols = 8u;
-        *tg_sz = 128u;
+        *b_cols = 16u;
+        *tg_sz = 256u;
         return;
     default: // 512
         *b_cols = 4u;
@@ -2816,7 +3600,13 @@ static size_t fft_slab_scratch_bytes(uint32_t dz, uint32_t dy, uint32_t stride_x
                                      uint32_t *chunk_z_out)
 {
     size_t one_slab = (size_t)dy * stride_x * sizeof(bm_cfloat);
-    uint32_t cz = (uint32_t)(GRID3D_FFT_L2_SLAB_BUDGET / one_slab);
+    size_t total_b = (size_t)dz * one_slab;
+    // Small/medium volumes (<= 32 MiB) stay inside per-partition GPU L2 (4 MiB);
+    // larger out-of-L2 volumes (e.g. 256^3 = 128 MiB) step up to 16 MiB SLC
+    // chunks to cut serial encoder barriers 4x while staying SLC-resident.
+    size_t budget = (total_b > (32u << 20)) ? (16u << 20)
+                                            : GRID3D_FFT_L2_SLAB_BUDGET;
+    uint32_t cz = (uint32_t)(budget / one_slab);
     if (cz < 1u) cz = 1u;
     if (cz > dz) cz = dz;
     *chunk_z_out = cz;
@@ -2824,7 +3614,7 @@ static size_t fft_slab_scratch_bytes(uint32_t dz, uint32_t dy, uint32_t stride_x
 }
 
 // Encode XY passes on Z-slabs [z_start, z_end) for C2C (in -> out_tmp) using
-// either fused 64x64 single-pass SMEM slab or L2-chunked X->slab->Y.
+// either fused 64x64 single-pass SMEM slab or L2/SLC-chunked X->slab->Y.
 static bm_status encode_fft_c2c_xy(const bm_gpu_grid3d *eng,
                                    id<MTLComputeCommandEncoder> enc,
                                    const bm_grid3d_fft_desc *desc,
@@ -3071,15 +3861,23 @@ static bm_status encode_fft_c2r_yx(const bm_gpu_grid3d *eng,
 // Internal Volumetric Stencil / PDE / Conv GPU Encoders
 // ---------------------------------------------------------------------------
 
+static uint32_t choose_z_chunk_ex(uint32_t dz, uint32_t dy, uint32_t dx,
+                                  uint32_t bx, uint32_t by, uint32_t outer_mult)
+{
+    uint64_t xy_tgs = (uint64_t)((dx + bx - 1u) / bx) *
+                      (uint64_t)((dy + by - 1u) / by) * (uint64_t)outer_mult;
+    uint32_t cz = 32u;
+    if (xy_tgs < 128u) cz = 16u;
+    if (xy_tgs <= 64u) cz = 8u;
+    if (xy_tgs < 16u) cz = 4u;
+    if (cz > dz) cz = dz;
+    return cz < 1u ? 1u : cz;
+}
+
 static uint32_t choose_z_chunk(uint32_t dz, uint32_t dy, uint32_t dx,
                                uint32_t bx, uint32_t by)
 {
-    uint32_t xy_tgs = ((dx + bx - 1u) / bx) * ((dy + by - 1u) / by);
-    uint32_t cz = 32u;
-    if (xy_tgs < 128u) cz = 16u;
-    if (xy_tgs < 32u) cz = 8u;
-    if (cz > dz) cz = dz;
-    return cz < 1u ? 1u : cz;
+    return choose_z_chunk_ex(dz, dy, dx, bx, by, 1u);
 }
 
 static bm_status encode_stencil7_range(const bm_gpu_grid3d *eng,
@@ -3091,13 +3889,19 @@ static bm_status encode_stencil7_range(const bm_gpu_grid3d *eng,
                                        uint32_t z_end)
 {
     if (z_start >= z_end) return BM_OK;
-    id<MTLComputePipelineState> pso = eng->cache->stencil7_zstream;
+    int use_f4 = ((desc->dx & 3u) == 0u && desc->dx >= 4u &&
+                  (in_off & 15u) == 0u && (out_off & 15u) == 0u &&
+                  check_fixed_tg(eng->cache->stencil7_zstream_f4, 32u, 8u));
+    id<MTLComputePipelineState> pso =
+        use_f4 ? eng->cache->stencil7_zstream_f4 : eng->cache->stencil7_zstream;
     if (!check_fixed_tg(pso, 32u, 8u)) return BM_ERR_GPU;
     id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
     if (enc == nil) return BM_ERR_METAL;
 
     uint32_t zcnt = z_end - z_start;
-    uint32_t cz = choose_z_chunk(zcnt, desc->dy, desc->dx, 32u, 8u);
+    uint32_t bx = use_f4 ? 128u : 32u;
+    uint32_t by = use_f4 ? 16u : 8u;
+    uint32_t cz = choose_z_chunk(zcnt, desc->dy, desc->dx, bx, by);
     gpu_stencil7_params p;
     memset(&p, 0, sizeof p);
     p.dz = desc->dz;
@@ -3113,8 +3917,8 @@ static bm_status encode_stencil7_range(const bm_gpu_grid3d *eng,
     [enc setBuffer:in_b offset:in_off atIndex:0];
     [enc setBuffer:out_b offset:out_off atIndex:1];
     [enc setBytes:&p length:sizeof p atIndex:2];
-    [enc dispatchThreadgroups:MTLSizeMake((desc->dx + 31u) / 32u,
-                                          (desc->dy + 7u) / 8u,
+    [enc dispatchThreadgroups:MTLSizeMake((desc->dx + bx - 1u) / bx,
+                                          (desc->dy + by - 1u) / by,
                                           (zcnt + cz - 1u) / cz)
         threadsPerThreadgroup:MTLSizeMake(32u, 8u, 1u)];
     [enc endEncoding];
@@ -3130,13 +3934,19 @@ static bm_status encode_stencil27_range(const bm_gpu_grid3d *eng,
                                         uint32_t z_start, uint32_t z_end)
 {
     if (z_start >= z_end) return BM_OK;
-    id<MTLComputePipelineState> pso = eng->cache->stencil27_zstream;
+    int use_f4 = ((desc->dx & 3u) == 0u && desc->dx >= 128u &&
+                  (in_off & 15u) == 0u && (out_off & 15u) == 0u &&
+                  check_fixed_tg(eng->cache->stencil27_zstream_f4, 32u, 8u));
+    id<MTLComputePipelineState> pso = use_f4 ? eng->cache->stencil27_zstream_f4
+                                             : eng->cache->stencil27_zstream;
     if (!check_fixed_tg(pso, 32u, 8u)) return BM_ERR_GPU;
     id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
     if (enc == nil) return BM_ERR_METAL;
 
     uint32_t zcnt = z_end - z_start;
-    uint32_t cz = choose_z_chunk(zcnt, desc->dy, desc->dx, 32u, 8u);
+    uint32_t bx = use_f4 ? 128u : 32u;
+    uint32_t by = use_f4 ? 8u : 16u;
+    uint32_t cz = choose_z_chunk(zcnt, desc->dy, desc->dx, bx, by);
     gpu_stencil27_params p;
     memset(&p, 0, sizeof p);
     p.dz = desc->dz;
@@ -3152,8 +3962,8 @@ static bm_status encode_stencil27_range(const bm_gpu_grid3d *eng,
     [enc setBuffer:in_b offset:in_off atIndex:0];
     [enc setBuffer:out_b offset:out_off atIndex:1];
     [enc setBytes:&p length:sizeof p atIndex:2];
-    [enc dispatchThreadgroups:MTLSizeMake((desc->dx + 31u) / 32u,
-                                          (desc->dy + 7u) / 8u,
+    [enc dispatchThreadgroups:MTLSizeMake((desc->dx + bx - 1u) / bx,
+                                          (desc->dy + by - 1u) / by,
                                           (zcnt + cz - 1u) / cz)
         threadsPerThreadgroup:MTLSizeMake(32u, 8u, 1u)];
     [enc endEncoding];
@@ -3236,6 +4046,25 @@ static bm_status encode_heat_steps_internal(const bm_gpu_grid3d *eng,
     return BM_OK;
 }
 
+static inline int wave_want_tb4(const bm_grid3d_wave_desc *desc,
+                                uint32_t z_start, uint32_t z_end)
+{
+    if (desc->order != BM_GRID3D_WAVE_ORDER2 || desc->dx < 8u ||
+        desc->dy < 8u || desc->dz < 8u || z_start != 0u ||
+        z_end != desc->dz) {
+        return 0;
+    }
+    // Small BC_ZERO undamped grids (<= 16 MiB) stay inside the 24 MiB SLC,
+    // where zero-SMEM zero-barrier float4 TB=1 outruns TB=4's halo overhead;
+    // out-of-SLC grids (> 16 MiB) win strongly with 4-step temporal blocking.
+    uint64_t vol = (uint64_t)desc->dz * desc->dy * desc->dx;
+    if (desc->bc == BM_GRID3D_BC_ZERO && desc->damping == 0.0f &&
+        (desc->dx & 3u) == 0u && vol <= 4194304u) {
+        return 0;
+    }
+    return 1;
+}
+
 static bm_status encode_wave_steps_internal(
     const bm_gpu_grid3d *eng, id<MTLCommandBuffer> cb, BmGrid3dScratch *sc,
     const bm_grid3d_wave_desc *desc, id<MTLBuffer> up_b, size_t up_off,
@@ -3243,9 +4072,9 @@ static bm_status encode_wave_steps_internal(
     id<MTLBuffer> op_b, size_t op_off, uint32_t z_start, uint32_t z_end)
 {
     const grid3d_gpu_cache *c = eng->cache;
-    int allow_tb4 = (desc->order == BM_GRID3D_WAVE_ORDER2 && desc->dx >= 8u &&
-                     desc->dy >= 8u && desc->dz >= 8u && z_start == 0u &&
-                     z_end == desc->dz && check_fixed_tg(c->wave_tb4, 512u, 1u));
+    int allow_tb4 =
+        (wave_want_tb4(desc, z_start, z_end) &&
+         check_fixed_tg(c->wave_tb4, 512u, 1u));
     if (!check_fixed_tg(c->wave_step1, 32u, 8u)) return BM_ERR_GPU;
 
     uint32_t n4 = allow_tb4 ? (desc->n_steps / 4u) : 0u;
@@ -3253,7 +4082,10 @@ static bm_status encode_wave_steps_internal(
     uint32_t total_passes = n4 + n1;
     uint32_t zcnt = z_end - z_start;
     uint32_t cz4 = choose_z_chunk(zcnt, desc->dy, desc->dx, 24u, 24u);
-    uint32_t cz1 = choose_z_chunk(zcnt, desc->dy, desc->dx, 32u, 8u);
+    if (zcnt >= 64u &&
+        ((desc->dx + 23u) / 24u) * ((desc->dy + 23u) / 24u) >= 64u) {
+        cz4 = 64u;
+    }
 
     id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
     if (enc == nil) return BM_ERR_METAL;
@@ -3302,7 +4134,12 @@ static bm_status encode_wave_steps_internal(
                 z_end, cz4, (uint32_t)desc->order, desc->pml_width, wr_prev,
                 4u, 0u, desc->c2, desc->damping,
             };
-            [enc setComputePipelineState:c->wave_tb4];
+            id<MTLComputePipelineState> wpso =
+                (desc->bc == BM_GRID3D_BC_ZERO && desc->damping == 0.0f &&
+                 check_fixed_tg(c->wave_tb4_zero, 512u, 1u))
+                    ? c->wave_tb4_zero
+                    : c->wave_tb4;
+            [enc setComputePipelineState:wpso];
             [enc setBuffer:cur_p offset:cur_p_off atIndex:0];
             [enc setBuffer:cur_c offset:cur_c_off atIndex:1];
             [enc setBuffer:dst_c offset:dst_c_off atIndex:2];
@@ -3340,20 +4177,31 @@ static bm_status encode_wave_steps_internal(
                 dst_c = tmp2;
                 dst_c_off = 0u;
             }
+            int use_s1_f4 =
+                (desc->order == BM_GRID3D_WAVE_ORDER2 &&
+                 desc->bc == BM_GRID3D_BC_ZERO && desc->damping == 0.0f &&
+                 (desc->dx & 3u) == 0u && desc->dx >= 4u &&
+                 (cur_p_off & 15u) == 0u && (cur_c_off & 15u) == 0u &&
+                 (dst_c_off & 15u) == 0u && (dst_p_off & 15u) == 0u &&
+                 check_fixed_tg(c->wave_step1_o2_f4, 32u, 8u));
+            uint32_t bx1 = use_s1_f4 ? 128u : 32u;
+            uint32_t by1 = use_s1_f4 ? 16u : 8u;
+            uint32_t cz1_use = choose_z_chunk(zcnt, desc->dy, desc->dx, bx1, by1);
             gpu_wave_params wp = {
                 desc->dz, desc->dy, desc->dx, (uint32_t)desc->bc, z_start,
-                z_end, cz1, (uint32_t)desc->order, desc->pml_width, wr_prev,
+                z_end, cz1_use, (uint32_t)desc->order, desc->pml_width, wr_prev,
                 1u, 0u, desc->c2, desc->damping,
             };
-            [enc setComputePipelineState:c->wave_step1];
+            [enc setComputePipelineState:(use_s1_f4 ? c->wave_step1_o2_f4
+                                                    : c->wave_step1)];
             [enc setBuffer:cur_p offset:cur_p_off atIndex:0];
             [enc setBuffer:cur_c offset:cur_c_off atIndex:1];
             [enc setBuffer:dst_c offset:dst_c_off atIndex:2];
             [enc setBuffer:dst_p offset:dst_p_off atIndex:3];
             [enc setBytes:&wp length:sizeof wp atIndex:4];
-            [enc dispatchThreadgroups:MTLSizeMake((desc->dx + 31u) / 32u,
-                                                  (desc->dy + 7u) / 8u,
-                                                  (zcnt + cz1 - 1u) / cz1)
+            [enc dispatchThreadgroups:MTLSizeMake((desc->dx + bx1 - 1u) / bx1,
+                                                  (desc->dy + by1 - 1u) / by1,
+                                                  (zcnt + cz1_use - 1u) / cz1_use)
                 threadsPerThreadgroup:MTLSizeMake(32u, 8u, 1u)];
             cur_p = cur_c;
             cur_p_off = cur_c_off;
@@ -3435,14 +4283,22 @@ static bm_status encode_dw_conv3d_range(
 {
     if (z_start >= z_end) return BM_OK;
     const grid3d_gpu_cache *c = eng->cache;
+    int use_k3_f4 = (desc->ksize == 3u && (desc->dx & 3u) == 0u &&
+                     desc->dx >= 128u && (in_off & 15u) == 0u &&
+                     (out_off & 15u) == 0u &&
+                     check_fixed_tg(c->dw_conv3d_k3_f4, 32u, 8u));
     id<MTLComputePipelineState> pso =
-        (desc->ksize == 3u) ? c->dw_conv3d_k3 : c->dw_conv3d_k5;
+        use_k3_f4 ? c->dw_conv3d_k3_f4
+                  : ((desc->ksize == 3u) ? c->dw_conv3d_k3 : c->dw_conv3d_k5);
     if (!check_fixed_tg(pso, 32u, 8u)) return BM_ERR_GPU;
     id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
     if (enc == nil) return BM_ERR_METAL;
 
     uint32_t zcnt = z_end - z_start;
-    uint32_t cz = choose_z_chunk(zcnt, desc->dy, desc->dx, 32u, 8u);
+    uint32_t bx = use_k3_f4 ? 128u : 32u;
+    uint32_t by = use_k3_f4 ? 8u : ((desc->ksize == 3u) ? 16u : 8u);
+    uint32_t cz = choose_z_chunk_ex(zcnt, desc->dy, desc->dx, bx, by,
+                                    desc->batch * desc->channels);
     uint32_t nchunks = (zcnt + cz - 1u) / cz;
     gpu_dw3d_params p = {
         desc->batch, desc->channels, desc->dz, desc->dy, desc->dx, desc->ksize,
@@ -3458,8 +4314,8 @@ static bm_status encode_dw_conv3d_range(
            atIndex:2];
     [enc setBuffer:out_b offset:out_off atIndex:3];
     [enc setBytes:&p length:sizeof p atIndex:4];
-    [enc dispatchThreadgroups:MTLSizeMake((desc->dx + 31u) / 32u,
-                                          (desc->dy + 7u) / 8u,
+    [enc dispatchThreadgroups:MTLSizeMake((desc->dx + bx - 1u) / bx,
+                                          (desc->dy + by - 1u) / by,
                                           desc->batch * desc->channels * nchunks)
         threadsPerThreadgroup:MTLSizeMake(32u, 8u, 1u)];
     [enc endEncoding];
@@ -3889,8 +4745,7 @@ bm_status bm_gpu_grid3d_wave_steps_encode(
         if (cb.device != eng->dev) return BM_ERR_ARG;
 
         size_t bytes = (size_t)desc->dz * desc->dy * desc->dx * sizeof(float);
-        int allow_tb4 = (desc->order == BM_GRID3D_WAVE_ORDER2 &&
-                         desc->dx >= 8u && desc->dy >= 8u && desc->dz >= 8u);
+        int allow_tb4 = wave_want_tb4(desc, 0u, desc->dz);
         uint32_t np = allow_tb4 ? (desc->n_steps / 4u + desc->n_steps % 4u)
                                 : desc->n_steps;
         if (np <= 1u) {
@@ -4699,9 +5554,7 @@ bm_status bm_gpu_grid3d_wave_steps(bm_gpu_grid3d *eng,
 
         pthread_mutex_lock(&eng->lock);
         if (eff == BM_GRID3D_GPU) {
-            int allow_tb4 = (desc->order == BM_GRID3D_WAVE_ORDER2 &&
-                             desc->dx >= 8u && desc->dy >= 8u &&
-                             desc->dz >= 8u);
+            int allow_tb4 = wave_want_tb4(desc, 0u, desc->dz);
             uint32_t np = allow_tb4 ? (desc->n_steps / 4u + desc->n_steps % 4u)
                                     : desc->n_steps;
             if (np > 1u) {
