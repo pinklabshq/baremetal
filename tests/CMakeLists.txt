@@ -308,7 +308,8 @@ if(NOT CMAKE_C_FLAGS MATCHES "-fsanitize" AND NOT BM_SANITIZE)
             $<TARGET_FILE:test_cluster> $<TARGET_FILE:test_geom>
             $<TARGET_FILE:test_opt> $<TARGET_FILE:test_codec>
             $<TARGET_FILE:test_olap> $<TARGET_FILE:test_tensor>
-            $<TARGET_FILE:test_bio> $<TARGET_FILE:test_crypto>)
+            $<TARGET_FILE:test_bio> $<TARGET_FILE:test_crypto>
+            $<TARGET_FILE:test_splat>)
   set_tests_properties(sme_streaming_only PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 # The listings under tests/sme say the check itself works: it must reject SVE
@@ -1149,3 +1150,23 @@ target_link_libraries(test_crypto PRIVATE
   "-framework Foundation")
 add_test(NAME crypto_hw COMMAND test_crypto hw)
 set_tests_properties(crypto_hw PROPERTIES LABELS hw TIMEOUT 300)
+
+# Whole-machine 3D Gaussian Splatting and differentiable tile rasterizer checks
+# cover descriptor/bounds/overlap validation, pure-double EWA covariance and
+# degree-0..3 spherical harmonics parity with frustum/near-plane/opacity
+# culling, exact 64-bit tile-depth radix sort stability and BM_ERR_RANGE
+# capacity rejection, front-to-back alpha-blending and early-T termination
+# parity, analytical backward verified against both pure-double backward and
+# central finite differences across rgb/opacity/mean2d/conic, and 4-thread CPU
+# TSan stress (non-hw); splat_hw covers Metal GPU kernels, extreme 0.01/0.99
+# odd-shape hetero splits with shape-key recalibration, single-CB composable
+# _encode chaining with 0xA5 offset guard canaries, every-slot
+# MTLStorageModePrivate matrix, and 4-caller shared-handle GPU/HETERO TSan.
+bm_add_test(test_splat SOURCES test_splat.m)
+target_compile_options(test_splat PRIVATE
+  $<$<COMPILE_LANGUAGE:OBJC>:-fobjc-arc>)
+target_link_libraries(test_splat PRIVATE
+  "-framework Metal"
+  "-framework Foundation")
+add_test(NAME splat_hw COMMAND test_splat hw)
+set_tests_properties(splat_hw PROPERTIES LABELS hw TIMEOUT 300)
