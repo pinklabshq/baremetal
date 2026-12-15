@@ -237,6 +237,18 @@ typedef struct vs_case {
     "1024x4096 4096x4096 4096x8192 8192x4096"
 #define TRAIN_GPU_SWIGLU_BWD_F16_SIZES                                         \
     "1024x14336 2048x14336 4096x14336 4096x8192"
+#define GRID3D_GPU_FFT3D_F32_SIZES                                             \
+    "64x64x64 128x128x128 64x128x256 256x256x256"
+#define GRID3D_GPU_STENCIL7_F32_SIZES                                          \
+    "128x128x128 256x256x256 128x256x512 384x384x384"
+#define GRID3D_HETERO_STENCIL7_F32_SIZES                                       \
+    "256x256x256 128x256x512 384x384x384 512x512x256"
+#define GRID3D_GPU_STENCIL27_F32_SIZES                                         \
+    "128x128x128 256x256x256 128x256x512 384x384x384"
+#define GRID3D_GPU_WAVE3D_F32_SIZES                                            \
+    "128x128x128x8 256x256x256x8 256x256x256x16 384x384x384x4"
+#define GRID3D_GPU_DWCONV3D_F32_SIZES                                          \
+    "16x64x64x64 32x64x64x64 16x128x128x128 8x128x256x256"
 
 // One line per case. A case on another device brings its own prepare.
 static const vs_case cases[] = {
@@ -1085,6 +1097,40 @@ static const vs_case cases[] = {
      "bm_gpu_rand_mc_gbm (zero-mat fused GBM)",
      "16x65536x64 16x262144x64 32x262144x128 16x524288x252", "4x1024x16",
      vs_rand_prepare},
+    // Whole-machine baremetal 3D volumetric compute: 3D C2C FFT, 2.5D
+    // Z-streaming 7-pt and 27-pt 3D stencils, whole-machine GPU + 10-core NEON
+    // 7-pt stencil, multi-step temporal-blocked 3D Acoustic Wave FDTD, and
+    // 3x3x3 depthwise 3D convolution raced against Apple MPSGraph and vDSP.
+    {"gpu.grid3d.fft3d.f32",
+     "fastest passing of MPSGraph 3D FFT (L1/L0/exL1/exL0 + .ev) and 10-core "
+     "Accelerate vDSP 3D FFT",
+     "bm_gpu_grid3d_fft_c2c (GPU FP32)", GRID3D_GPU_FFT3D_F32_SIZES,
+     "16x16x16", vs_grid3d_prepare},
+    {"gpu.grid3d.stencil7.f32",
+     "fastest passing of MPSGraph conv3d & slice-shift (L1/L0/exL1/exL0 + .ev) "
+     "and 10-core Accelerate vDSP",
+     "bm_gpu_grid3d_stencil7 (2.5D Z-stream FP32)",
+     GRID3D_GPU_STENCIL7_F32_SIZES, "16x16x16", vs_grid3d_prepare},
+    {"grid3d.hetero.stencil7.f32",
+     "fastest passing single-device Apple baseline (MPSGraph conv3d & "
+     "slice-shift + .ev, 10-core vDSP)",
+     "bm_gpu_grid3d_stencil7 (HETERO GPU + 10-core NEON)",
+     GRID3D_HETERO_STENCIL7_F32_SIZES, "16x16x16", vs_grid3d_prepare},
+    {"gpu.grid3d.stencil27.f32",
+     "fastest passing of MPSGraph conv3d (L1/L0/exL1/exL0 + .ev) and 10-core "
+     "Accelerate vDSP",
+     "bm_gpu_grid3d_stencil27 (4-slot ring FP32)",
+     GRID3D_GPU_STENCIL27_F32_SIZES, "16x16x16", vs_grid3d_prepare},
+    {"gpu.grid3d.wave3d.f32",
+     "fastest passing of unrolled multi-step MPSGraph conv3d & slice-shift "
+     "(L1/L0/exL1/exL0 + .ev)",
+     "bm_gpu_grid3d_wave_steps (TB4 FDTD FP32)", GRID3D_GPU_WAVE3D_F32_SIZES,
+     "16x16x16x4", vs_grid3d_prepare},
+    {"gpu.grid3d.dwconv3d.f32",
+     "fastest passing of MPSGraph grouped conv3d + bias + ReLU "
+     "(L1/L0/exL1/exL0 + .ev) and 10-core vDSP",
+     "bm_gpu_grid3d_dw_conv3d (2.5D Z-stream FP32)",
+     GRID3D_GPU_DWCONV3D_F32_SIZES, "4x16x16x16", vs_grid3d_prepare},
 };
 
 #define CASE_COUNT (sizeof cases / sizeof cases[0])

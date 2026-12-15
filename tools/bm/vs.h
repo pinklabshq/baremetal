@@ -372,4 +372,12 @@ bm_status vs_solver_prepare(const vs_request *request, vs_pair *pair,
 bm_status vs_rand_prepare(const vs_request *request, vs_pair *pair,
                           char *message, size_t message_size);
 
+// Whole-machine baremetal 3D volumetric compute cases (3D C2C FFT, 2.5D
+// Z-streaming 7-pt and 27-pt 3D stencils, whole-machine GPU + 10-core NEON
+// 7-pt 3D stencil, multi-step temporal-blocked 3D Acoustic Wave FDTD, and
+// 3x3x3 depthwise 3D convolution) raced head to head against Apple's fastest
+// passing MPSGraph (L1/L0/exL1/exL0 + .ev) and 10-core Accelerate vDSP.
+bm_status vs_grid3d_prepare(const vs_request *request, vs_pair *pair,
+                            char *message, size_t message_size);
+
 #endif
