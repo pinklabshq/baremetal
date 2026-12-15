@@ -194,6 +194,7 @@ set(BM_SOURCES
   tools/bm/vs_rand.m
   tools/bm/vs_grid3d.m
   tools/bm/vs_graph.m
+  tools/bm/vs_nbody.m
 )
 
 # Streaming-mode code needs the M4's SME2. -mcpu=apple-m4 enables it only

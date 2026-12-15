@@ -249,6 +249,12 @@ typedef struct vs_case {
     "128x128x128x8 256x256x256x8 256x256x256x16 384x384x384x4"
 #define GRID3D_GPU_DWCONV3D_F32_SIZES                                          \
     "16x64x64x64 32x64x64x64 16x128x128x128 8x128x256x256"
+#define NBODY_GPU_DIRECT_F32_SIZES "4096 8192 16384 32768"
+#define NBODY_HETERO_DIRECT_F32_SIZES "8192 16384 32768 65536"
+#define NBODY_CPU_DIRECT_F64_SIZES "1024 2048 4096 8192"
+#define NBODY_GPU_VERLET_F32_SIZES "4096x10 8192x10 16384x4 16384x8"
+#define NBODY_GPU_LJ_F32_SIZES "16384 65536 131072 262144"
+#define NBODY_HETERO_LJ_F32_SIZES "65536 131072 262144 524288"
 
 // One line per case. A case on another device brings its own prepare.
 static const vs_case cases[] = {
@@ -1166,6 +1172,40 @@ static const vs_case cases[] = {
      "and 1-thread DAG merge-path",
      "bm_gpu_graph_triangles (HETERO GPU + 10-core NEON)",
      "65536x16 131072x16 262144x16 64x64x64", "1024x8", vs_graph_prepare},
+    // Whole-machine baremetal classical particle physics, N-Body & molecular
+    // dynamics: tiled register-blocked all-pairs Plummer N-Body (GPU FP32,
+    // whole-machine GPU + 10-core NEON FP32, and 10-core NEON FP64), single-CB
+    // multi-step Velocity-Verlet, and O(N) periodic 3D cell-list Lennard-Jones
+    // 12-6 MD forces (GPU and whole-machine GPU + 10-core NEON).
+    {"gpu.nbody.direct.f32",
+     "fastest passing of MPSGraph pairwise/matmul (L1/L0/exL1/exL0 + .ev) and "
+     "10-core Accelerate vForce",
+     "bm_gpu_nbody_direct (tiled GPU FP32)", NBODY_GPU_DIRECT_F32_SIZES, "512",
+     vs_nbody_prepare},
+    {"nbody.hetero.direct.f32",
+     "fastest passing single-device Apple baseline (MPSGraph L1/L0/exL1/exL0 "
+     "+ .ev and 10-core vForce)",
+     "bm_gpu_nbody_direct (HETERO GPU + 10-core NEON)",
+     NBODY_HETERO_DIRECT_F32_SIZES, "512", vs_nbody_prepare},
+    {"cpu.nbody.direct.f64",
+     "fastest of 10-core Accelerate vForce vvrsqrt + vDSP (B=256/512/1024)",
+     "bm_cpu_nbody_direct_f64 (10-core NEON FP64)", NBODY_CPU_DIRECT_F64_SIZES,
+     "256", vs_nbody_prepare},
+    {"gpu.nbody.verlet.f32",
+     "fastest passing of MPSGraph multi-step Velocity-Verlet "
+     "(L1/L0/exL1/exL0 + .ev) and 10-core vForce",
+     "bm_gpu_nbody_verlet_steps (single-CB GPU FP32)",
+     NBODY_GPU_VERLET_F32_SIZES, "256x4", vs_nbody_prepare},
+    {"gpu.nbody.lj.f32",
+     "fastest passing of 10-core Accelerate cell-list LJ and MPSGraph "
+     "cell-list LJ (L1/L0/exL1/exL0 + .ev)",
+     "bm_gpu_nbody_lj_forces (9-strip GPU FP32)", NBODY_GPU_LJ_F32_SIZES,
+     "1024", vs_nbody_prepare},
+    {"nbody.hetero.lj.f32",
+     "fastest passing single-device Apple baseline (10-core Accelerate "
+     "cell-list LJ and MPSGraph cell-list LJ + .ev)",
+     "bm_gpu_nbody_lj_forces (HETERO GPU + 10-core NEON)",
+     NBODY_HETERO_LJ_F32_SIZES, "1024", vs_nbody_prepare},
 };
 
 #define CASE_COUNT (sizeof cases / sizeof cases[0])

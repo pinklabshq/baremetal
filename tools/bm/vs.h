@@ -389,4 +389,14 @@ bm_status vs_grid3d_prepare(const vs_request *request, vs_pair *pair,
 bm_status vs_graph_prepare(const vs_request *request, vs_pair *pair,
                            char *message, size_t message_size);
 
+// Whole-machine baremetal classical particle physics, N-Body & molecular
+// dynamics cases (direct all-pairs Plummer N-Body in GPU FP32, whole-machine
+// GPU + 10-core NEON FP32, and 10-core NEON FP64; single-command-buffer
+// multi-step Velocity-Verlet; and O(N) periodic 3D cell-list Lennard-Jones
+// 12-6 MD forces on GPU and whole-machine GPU + 10-core NEON) raced head to
+// head against Apple's fastest passing MPSGraph (L1/L0/exL1/exL0 + .ev) and
+// 10-core Accelerate vForce/vDSP baselines.
+bm_status vs_nbody_prepare(const vs_request *request, vs_pair *pair,
+                           char *message, size_t message_size);
+
 #endif
