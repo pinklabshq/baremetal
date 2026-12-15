@@ -307,7 +307,7 @@ if(NOT CMAKE_C_FLAGS MATCHES "-fsanitize" AND NOT BM_SANITIZE)
             $<TARGET_FILE:test_graph> $<TARGET_FILE:test_nbody>
             $<TARGET_FILE:test_cluster> $<TARGET_FILE:test_geom>
             $<TARGET_FILE:test_opt> $<TARGET_FILE:test_codec>
-            $<TARGET_FILE:test_olap>)
+            $<TARGET_FILE:test_olap> $<TARGET_FILE:test_tensor>)
   set_tests_properties(sme_streaming_only PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 # The listings under tests/sme say the check itself works: it must reject SVE
@@ -1092,3 +1092,22 @@ target_link_libraries(test_olap PRIVATE
   "-framework Foundation")
 add_test(NAME olap_hw COMMAND test_olap hw)
 set_tests_properties(olap_hw PROPERTIES LABELS hw TIMEOUT 300)
+
+# Whole-machine N-D tensor algebra checks cover 1D..8D permute bijections and
+# stride collapse, batched and broadcast strided GEMM (FP32/FP16/FP64 with
+# strict FP32 accumulation traps), multi-index einsum contractions, mode-n TTM
+# and 3D MTTKRP across all modes, and 4-thread CPU TSan stress (non-hw);
+# tensor_hw covers Metal GPU kernels, single-CB 0xA5 offset guard canaries,
+# extreme 0.01/0.99 odd-ragged hetero splits, every-slot MTLStorageModePrivate
+# matrix, Apple MPS/MPSGraph/Accelerate parity, and 4-caller GPU/HETERO TSan.
+bm_add_test(test_tensor SOURCES test_tensor.m)
+target_compile_options(test_tensor PRIVATE
+  $<$<COMPILE_LANGUAGE:OBJC>:-fobjc-arc>)
+target_link_libraries(test_tensor PRIVATE
+  "-framework Metal"
+  "-framework MetalPerformanceShaders"
+  "-framework MetalPerformanceShadersGraph"
+  "-framework Accelerate"
+  "-framework Foundation")
+add_test(NAME tensor_hw COMMAND test_tensor hw)
+set_tests_properties(tensor_hw PROPERTIES LABELS hw TIMEOUT 300)
