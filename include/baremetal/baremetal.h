@@ -50,5 +50,6 @@
 #include <baremetal/olap.h>
 #include <baremetal/tensor.h>
 #include <baremetal/bio.h>
+#include <baremetal/crypto.h>
 
 #endif
