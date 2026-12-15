@@ -1051,6 +1051,40 @@ static const vs_case cases[] = {
      "SparsePreconditionerDiagonal",
      "bm_cpu_solver_bicgstab (10-core NEON fused FP64)",
      "32x32x32 48x48x48 64x64x64 80x80x80", "16x16x16", vs_solver_prepare},
+    // Whole-machine counter-based PRNG (Philox-4x32-10 Uniform and fused
+    // Box-Muller Normal), single-pass Gumbel-Max Categorical sampling, and
+    // zero-materialization GBM Monte Carlo option pricing raced against Apple
+    // MPSMatrixRandom, MPSGraph (L1/L0/exec + .ev), and Accelerate BNNS/vForce.
+    {"cpu.rand.normal.f32",
+     "fastest of BNNSRandomFillNormalFloat (1T/GCD) and vForce Box-Muller GCD",
+     "bm_cpu_rand_normal (10-core NEON Philox+BM)",
+     "1048576 4194304 16777216 67108864", "4096", vs_rand_prepare},
+    {"gpu.rand.uniform.f32",
+     "fastest of MPSMatrixRandom (Philox/MTGP32) and MPSGraph Uniform "
+     "(L1/L0/exL1/exL0 + .ev)",
+     "bm_gpu_rand_uniform (Philox-4x32-10)",
+     "4194304 16777216 67108864 134217728", "4096", vs_rand_prepare},
+    {"gpu.rand.normal.f32",
+     "fastest of MPSMatrixRandom (Philox/MTGP32) and MPSGraph Normal "
+     "(BM/InvCDF L1/L0/exec + .ev)",
+     "bm_gpu_rand_normal (fused Philox+BM)",
+     "4194304 16777216 67108864 134217728", "4096", vs_rand_prepare},
+    {"rand.hetero.normal.f32",
+     "fastest single-device Apple baseline (MPSMatrixRandom, MPSGraph + .ev, "
+     "and BNNSRandom GCD)",
+     "bm_gpu_rand_normal (HETERO GPU + 10-core CPU)",
+     "16777216 67108864 134217728 268435456", "16384", vs_rand_prepare},
+    {"gpu.rand.categorical.f32",
+     "fastest of MPSGraph Gumbel-Max (L1/L0/exL1/exL0 + .ev), "
+     "BNNSRandomFillCategorical GCD, and vDSP+vForce GCD",
+     "bm_gpu_rand_categorical (1-pass Gumbel-Max)",
+     "64x32000 256x32000 64x128256 256x128256", "16x1024", vs_rand_prepare},
+    {"gpu.rand.mc_gbm.f32",
+     "fastest of MPSGraph GBM Monte Carlo (L1/L0/exL1/exL0 + .ev) and "
+     "10-core CPU NEON",
+     "bm_gpu_rand_mc_gbm (zero-mat fused GBM)",
+     "16x65536x64 16x262144x64 32x262144x128 16x524288x252", "4x1024x16",
+     vs_rand_prepare},
 };
 
 #define CASE_COUNT (sizeof cases / sizeof cases[0])

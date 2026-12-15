@@ -363,4 +363,13 @@ bm_status vs_train_prepare(const vs_request *request, vs_pair *pair,
 bm_status vs_solver_prepare(const vs_request *request, vs_pair *pair,
                             char *message, size_t message_size);
 
+// Whole-machine counter-based PRNG, Quasi-Monte Carlo, and fused Monte Carlo
+// cases (10-core NEON and Metal GPU Philox-4x32-10 Uniform and Box-Muller
+// Normal, whole-machine GPU + 10-core CPU Normal, single-pass Gumbel-Max
+// Categorical sampling, and zero-materialization GBM option pricing) raced
+// head to head against Apple MPSMatrixRandom, MPSGraph (L1/L0/executable +
+// shared-event spin-wait), and Accelerate BNNSRandom / vForce / vDSP.
+bm_status vs_rand_prepare(const vs_request *request, vs_pair *pair,
+                          char *message, size_t message_size);
+
 #endif
