@@ -303,7 +303,8 @@ if(NOT CMAKE_C_FLAGS MATCHES "-fsanitize" AND NOT BM_SANITIZE)
             $<TARGET_FILE:test_eigen> $<TARGET_FILE:test_ssm>
             $<TARGET_FILE:test_img> $<TARGET_FILE:test_dsp>
             $<TARGET_FILE:test_train> $<TARGET_FILE:test_solver>
-            $<TARGET_FILE:test_rand> $<TARGET_FILE:test_grid3d>)
+            $<TARGET_FILE:test_rand> $<TARGET_FILE:test_grid3d>
+            $<TARGET_FILE:test_graph>)
   set_tests_properties(sme_streaming_only PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 # The listings under tests/sme say the check itself works: it must reject SVE
@@ -947,3 +948,22 @@ target_link_libraries(test_grid3d PRIVATE
   "-framework Foundation")
 add_test(NAME grid3d_hw COMMAND test_grid3d hw)
 set_tests_properties(grid3d_hw PROPERTIES LABELS hw TIMEOUT 300)
+
+# Parallel graph analytics and shortest-path checks cover descriptor, CSR, and
+# weight validation, empty/single/disconnected/self-loop/multi-edge/chain/
+# clique/directed-dangling/RMAT/3D-grid exact parity across Push-Pull BFS (with
+# parent tree verification), double-precision Dijkstra SSSP, pure-double and
+# Accelerate Sparse BLAS PageRank (mass conservation), canonical min-ID CC,
+# exact 64-bit Triangle Counting, and 4-thread CPU TSan stress (non-hw);
+# graph_hw covers Metal GPU, whole-machine hetero/auto parity, single-CB
+# composable encode chaining with 0xA5 guard canaries, every-slot
+# MTLStorageModePrivate matrix, and 4-caller GPU/HETERO TSan stress.
+bm_add_test(test_graph SOURCES test_graph.m)
+target_compile_options(test_graph PRIVATE
+  $<$<COMPILE_LANGUAGE:OBJC>:-fobjc-arc>)
+target_link_libraries(test_graph PRIVATE
+  "-framework Metal"
+  "-framework Accelerate"
+  "-framework Foundation")
+add_test(NAME graph_hw COMMAND test_graph hw)
+set_tests_properties(graph_hw PROPERTIES LABELS hw TIMEOUT 300)
