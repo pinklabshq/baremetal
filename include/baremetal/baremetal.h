@@ -41,5 +41,6 @@
 #include <baremetal/solver.h>
 #include <baremetal/rand.h>
 #include <baremetal/grid3d.h>
+#include <baremetal/graph.h>
 
 #endif
