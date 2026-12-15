@@ -299,6 +299,15 @@ typedef struct vs_case {
 #define BIO_HETERO_FM_SEARCH_SIZES                                             \
     "1048576x1000000x32 4194304x1000000x32 4194304x4000000x64 "                \
     "8388608x4000000x32"
+#define CRYPTO_CPU_AES_GCM_SIZES "1048576 16777216 67108864 268435456"
+#define CRYPTO_HETERO_CHACHA_SIZES "4194304 16777216 67108864 268435456"
+#define CRYPTO_GPU_SHA_BATCH_SIZES                                             \
+    "65536x64 262144x256 524288x256 1048576x128"
+#define CRYPTO_HETERO_MERKLE_SIZES                                             \
+    "65536x256 262144x256 1048576x64 1048576x256"
+#define CRYPTO_HETERO_NTT_KYBER_SIZES "16384 65536 262144 1048576"
+#define CRYPTO_HETERO_NTT_U32_SIZES                                            \
+    "4096x1024 16384x1024 16384x4096 65536x2048"
 
 // One line per case. A case on another device brings its own prepare.
 static const vs_case cases[] = {
@@ -1489,6 +1498,36 @@ static const vs_case cases[] = {
      "fastest of 10-core GCD FM-Index backward search (std/same-block)",
      "bm_gpu_bio_fm_count (HETERO shared-index GPU + 10-core CPU)",
      BIO_HETERO_FM_SEARCH_SIZES, "1024x4096x16", vs_bio_prepare},
+    // Whole-machine baremetal cryptography, authenticated encryption, and
+    // post-quantum NTT engine: 10-core ARMv8 Crypto AES-256-GCM, whole-machine
+    // ChaCha20-Poly1305 AEAD, Metal GPU batched SHA-256, whole-machine binary
+    // SHA-256 Merkle tree, and whole-machine FIPS 203 ML-KEM Kyber & 32-bit
+    // FHE negacyclic NTT raced against Apple CommonCrypto and 10-core GCD.
+    {"cpu.crypto.aes256_gcm",
+     "fastest of 10-core GCD and 1T Apple CommonCrypto AES-256-CTR + exact "
+     "GHASH",
+     "bm_cpu_crypto_aes256_gcm_enc (10-core vaeseq+vmull_p64)",
+     CRYPTO_CPU_AES_GCM_SIZES, "65536", vs_crypto_prepare},
+    {"crypto.hetero.chacha20",
+     "fastest of 10-core GCD and 1T RFC 8439 ChaCha20-Poly1305 AEAD",
+     "bm_gpu_crypto_chacha20_poly1305_enc (HETERO GPU + 10-core NEON)",
+     CRYPTO_HETERO_CHACHA_SIZES, "65536", vs_crypto_prepare},
+    {"gpu.crypto.sha256.batch",
+     "fastest of 10-core GCD and 1T Apple CommonCrypto CC_SHA256 batch",
+     "bm_gpu_crypto_sha256_batch (GPU coalesced TG-staged)",
+     CRYPTO_GPU_SHA_BATCH_SIZES, "1024x64", vs_crypto_prepare},
+    {"crypto.hetero.merkle",
+     "fastest of 10-core GCD and 1T Apple CommonCrypto CC_SHA256 Merkle tree",
+     "bm_gpu_crypto_merkle_sha256 (HETERO GPU + 10-core vsha256)",
+     CRYPTO_HETERO_MERKLE_SIZES, "1024x64", vs_crypto_prepare},
+    {"crypto.hetero.ntt.kyber",
+     "fastest of 10-core GCD and 1T FIPS 203 ML-KEM NTT + INTT",
+     "bm_gpu_crypto_ntt_kyber (HETERO GPU + 10-core NEON)",
+     CRYPTO_HETERO_NTT_KYBER_SIZES, "1024", vs_crypto_prepare},
+    {"crypto.hetero.ntt.u32",
+     "fastest of 10-core GCD and 1T 32-bit negacyclic NTT (q=998244353)",
+     "bm_gpu_crypto_ntt_u32 (HETERO GPU + 10-core Shoup NEON)",
+     CRYPTO_HETERO_NTT_U32_SIZES, "64x256", vs_crypto_prepare},
 };
 
 #define CASE_COUNT (sizeof cases / sizeof cases[0])

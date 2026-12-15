@@ -460,4 +460,13 @@ bm_status vs_tensor_prepare(const vs_request *request, vs_pair *pair,
 bm_status vs_bio_prepare(const vs_request *request, vs_pair *pair,
                          char *message, size_t message_size);
 
+// Whole-machine baremetal cryptography, authenticated encryption, and
+// post-quantum NTT cases (10-core ARMv8 Crypto AES-256-GCM, whole-machine
+// ChaCha20-Poly1305 AEAD, Metal GPU batched SHA-256, whole-machine binary
+// SHA-256 Merkle tree, and whole-machine FIPS 203 ML-KEM Kyber & 32-bit FHE
+// negacyclic NTT) raced head to head against Apple CommonCrypto (1T & 10-core
+// GCD) and 10-core GCD reference implementations.
+bm_status vs_crypto_prepare(const vs_request *request, vs_pair *pair,
+                            char *message, size_t message_size);
+
 #endif
