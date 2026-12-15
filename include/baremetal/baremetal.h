@@ -48,5 +48,6 @@
 #include <baremetal/opt.h>
 #include <baremetal/codec.h>
 #include <baremetal/olap.h>
+#include <baremetal/tensor.h>
 
 #endif
