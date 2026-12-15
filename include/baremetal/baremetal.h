@@ -40,5 +40,6 @@
 #include <baremetal/train.h>
 #include <baremetal/solver.h>
 #include <baremetal/rand.h>
+#include <baremetal/grid3d.h>
 
 #endif

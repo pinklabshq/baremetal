@@ -127,6 +127,7 @@ set(BAREMETAL_SOURCES
   src/gpu_solver.m
   src/cpu_rand.c
   src/gpu_rand.m
+  src/cpu_grid3d.c
 )
 
 # One line per tool source file. Each subcommand adds its own cmd_<name>.c.
