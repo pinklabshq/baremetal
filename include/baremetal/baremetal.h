@@ -47,5 +47,6 @@
 #include <baremetal/geom.h>
 #include <baremetal/opt.h>
 #include <baremetal/codec.h>
+#include <baremetal/olap.h>
 
 #endif
