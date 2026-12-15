@@ -305,7 +305,7 @@ if(NOT CMAKE_C_FLAGS MATCHES "-fsanitize" AND NOT BM_SANITIZE)
             $<TARGET_FILE:test_train> $<TARGET_FILE:test_solver>
             $<TARGET_FILE:test_rand> $<TARGET_FILE:test_grid3d>
             $<TARGET_FILE:test_graph> $<TARGET_FILE:test_nbody>
-            $<TARGET_FILE:test_cluster>)
+            $<TARGET_FILE:test_cluster> $<TARGET_FILE:test_geom>)
   set_tests_properties(sme_streaming_only PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 # The listings under tests/sme say the check itself works: it must reject SVE
@@ -1013,3 +1013,20 @@ target_link_libraries(test_cluster PRIVATE
   "-framework Foundation")
 add_test(NAME cluster_hw COMMAND test_cluster hw)
 set_tests_properties(cluster_hw PROPERTIES LABELS hw TIMEOUT 300)
+
+# 3D computational geometry, Karras LBVH ray-tracing, point-cloud search, and
+# rigid ICP checks cover descriptor/bounds/overlap validation, exact brute-force
+# pure-double raycast/anyhit parity on degenerate, coplanar, axis-aligned,
+# parallel, and zero-dir rays, duplicate-Morton tie-breaks, known rigid ICP
+# recovery with det(R) == +1, and 4-thread CPU TSan stress (non-hw); geom_hw
+# covers Metal GPU LBVH build/rebuild/refit, extreme 0.01/0.99 hetero splits on
+# odd query counts, 0xA5 offset guard canaries with single-CB encode chaining,
+# every-slot MTLStorageModePrivate matrix, and 4-caller GPU/HETERO TSan stress.
+bm_add_test(test_geom SOURCES test_geom.m)
+target_compile_options(test_geom PRIVATE
+  $<$<COMPILE_LANGUAGE:OBJC>:-fobjc-arc>)
+target_link_libraries(test_geom PRIVATE
+  "-framework Metal"
+  "-framework Foundation")
+add_test(NAME geom_hw COMMAND test_geom hw)
+set_tests_properties(geom_hw PROPERTIES LABELS hw TIMEOUT 300)
