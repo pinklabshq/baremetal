@@ -380,4 +380,13 @@ bm_status vs_rand_prepare(const vs_request *request, vs_pair *pair,
 bm_status vs_grid3d_prepare(const vs_request *request, vs_pair *pair,
                             char *message, size_t message_size);
 
+// Whole-machine parallel graph analytics and shortest-path cases (Metal GPU
+// and whole-machine GPU + 10-core CPU PageRank, 10-core CPU Beamer push-pull
+// BFS, Metal GPU batched-frontier SSSP, Metal GPU Afforest/SV connected
+// components, and whole-machine GPU + 10-core CPU degree-ordered DAG triangle
+// counting) raced head to head against Apple Accelerate Sparse BLAS, vDSP,
+// MPSGraph (L1/L0/executable + shared-event spin-wait), and 10-core Apple GCD.
+bm_status vs_graph_prepare(const vs_request *request, vs_pair *pair,
+                           char *message, size_t message_size);
+
 #endif

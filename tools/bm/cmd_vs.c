@@ -1131,6 +1131,41 @@ static const vs_case cases[] = {
      "(L1/L0/exL1/exL0 + .ev) and 10-core vDSP",
      "bm_gpu_grid3d_dw_conv3d (2.5D Z-stream FP32)",
      GRID3D_GPU_DWCONV3D_F32_SIZES, "4x16x16x16", vs_grid3d_prepare},
+    // Whole-machine parallel graph analytics and shortest-path engine: GPU and
+    // whole-machine GPU+CPU PageRank, 10-core CPU Beamer push-pull BFS, GPU
+    // batched-frontier SSSP, GPU Afforest/SV connected components, and
+    // whole-machine GPU+CPU degree-ordered DAG triangle counting raced against
+    // Apple Accelerate Sparse BLAS, vDSP, MPSGraph (+ .ev), and 10-core GCD.
+    {"gpu.graph.pagerank.f32",
+     "fastest of Accelerate Sparse BLAS (Solve/BLAS + vDSP) and MPSGraph "
+     "(L1/L0/exL1/exL0 + .ev)",
+     "bm_gpu_graph_pagerank (GPU 3-bucket 1-CB)",
+     "65536x16 262144x16 524288x16 64x64x64", "1024x8", vs_graph_prepare},
+    {"graph.hetero.pagerank.f32",
+     "fastest single-device Apple baseline (Accelerate Sparse BLAS + vDSP and "
+     "MPSGraph + .ev)",
+     "bm_gpu_graph_pagerank (HETERO GPU + 10-core CPU)",
+     "262144x16 524288x16 1048576x16 80x80x80", "1024x8", vs_graph_prepare},
+    {"cpu.graph.bfs",
+     "fastest of Accelerate SparseMultiply BFS, 10-core GCD push BFS, and "
+     "1-thread queue BFS",
+     "bm_cpu_graph_bfs (10-core Beamer push-pull)",
+     "262144x16 524288x16 1048576x16 80x80x80", "1024x8", vs_graph_prepare},
+    {"gpu.graph.sssp.f32",
+     "fastest of MPSGraph min-plus scatter (L1/L0/exec + .ev), 10-core GCD "
+     "frontier Bellman-Ford, and 1-thread 4-ary heap Dijkstra",
+     "bm_gpu_graph_sssp (GPU batched frontier)",
+     "131072x16 262144x16 64x64x64 80x80x80", "1024x8", vs_graph_prepare},
+    {"gpu.graph.cc",
+     "fastest of MPSGraph min-label + pointer-jump (L1/L0/exec + .ev), "
+     "10-core GCD union-find, and 1-thread union-find",
+     "bm_gpu_graph_cc (GPU Afforest/SV 1-CB)",
+     "262144x16 524288x16 1048576x16 80x80x80", "1024x8", vs_graph_prepare},
+    {"graph.hetero.triangles",
+     "fastest of 10-core GCD DAG merge-path, 10-core GCD DAG binary-search, "
+     "and 1-thread DAG merge-path",
+     "bm_gpu_graph_triangles (HETERO GPU + 10-core NEON)",
+     "65536x16 131072x16 262144x16 64x64x64", "1024x8", vs_graph_prepare},
 };
 
 #define CASE_COUNT (sizeof cases / sizeof cases[0])
