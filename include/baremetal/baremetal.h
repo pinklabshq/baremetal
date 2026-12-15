@@ -42,5 +42,6 @@
 #include <baremetal/rand.h>
 #include <baremetal/grid3d.h>
 #include <baremetal/graph.h>
+#include <baremetal/nbody.h>
 
 #endif
