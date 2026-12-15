@@ -433,4 +433,13 @@ bm_status vs_opt_prepare(const vs_request *request, vs_pair *pair,
 bm_status vs_codec_prepare(const vs_request *request, vs_pair *pair,
                            char *message, size_t message_size);
 
+// Whole-machine baremetal columnar relational analytics and OLAP query engine
+// cases (GPU predicate filter & order-preserving index compaction, GPU and
+// whole-machine GPU + 10-core CPU GROUP BY SUM/MIN/MAX/COUNT, GPU and
+// whole-machine PK-FK inner equi-join, and whole-machine single-pass fused
+// filtered aggregation) raced head to head against Apple MPSGraph
+// (L1/L0/exL1/exL0 + .ev), Accelerate vDSP, and 10-core GCD baselines.
+bm_status vs_olap_prepare(const vs_request *request, vs_pair *pair,
+                          char *message, size_t message_size);
+
 #endif

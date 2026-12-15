@@ -264,6 +264,16 @@ typedef struct vs_case {
     "1024x64x128 2048x64x128 4096x64x128 1024x128x256"
 #define OPT_CPU_NNLS_F64_SIZES "512x128x16 1024x256x32 2048x512x32 4096x512x16"
 #define OPT_GPU_LBFGSB_F32_SIZES "16384x128 65536x128 65536x256 131072x256"
+#define OLAP_GPU_FILTER_F32_SIZES "4194304 16777216 33554432 67108864"
+#define OLAP_GPU_GROUP_AGG_F32_SIZES                                           \
+    "4194304x256 16777216x1024 33554432x4096 16777216x65536"
+#define OLAP_HETERO_GROUP_AGG_F32_SIZES                                        \
+    "16777216x1024 33554432x4096 67108864x4096 33554432x65536"
+#define OLAP_GPU_HASH_JOIN_U32_SIZES                                           \
+    "1048576x4194304 2097152x16777216 4194304x33554432 1048576x33554432"
+#define OLAP_HETERO_HASH_JOIN_U32_SIZES                                        \
+    "2097152x16777216 4194304x33554432 4194304x67108864 8388608x33554432"
+#define OLAP_HETERO_FILTER_AGG_F32_SIZES "8388608 16777216 33554432 67108864"
 
 // One line per case. A case on another device brings its own prepare.
 static const vs_case cases[] = {
@@ -1356,6 +1366,41 @@ static const vs_case cases[] = {
      "fastest of Accelerate vImage (10c/auto), vDSP_mtrans, and 10-core GCD",
      "bm_gpu_codec_bss (HETERO GPU + 10-core NEON)",
      "16777216 33554432 67108864 134217728", "65536", vs_codec_prepare},
+    // Whole-machine baremetal columnar relational analytics and OLAP query
+    // engine: GPU predicate filter & order-preserving index compaction, GPU
+    // and whole-machine GPU + 10-core CPU GROUP BY SUM/MIN/MAX/COUNT, GPU and
+    // whole-machine L2-hot partitioned PK-FK inner equi-join, and single-pass
+    // zero-materialization whole-machine filtered aggregation.
+    {"gpu.olap.filter.f32",
+     "fastest passing of MPSGraph nonZero/cumsum+scatter (L1/L0/exL1/exL0 + "
+     ".ev), Accelerate vDSP+GCD, and 10-core GCD compaction",
+     "bm_gpu_olap_filter_f32 (1-bit ballot GPU)", OLAP_GPU_FILTER_F32_SIZES,
+     "65536", vs_olap_prepare},
+    {"gpu.olap.group_agg.f32",
+     "fastest passing of MPSGraph scatterAlongAxis (L1/L0/exL1/exL0 + .ev) "
+     "and 10-core GCD privatized/partitioned GROUP BY",
+     "bm_gpu_olap_group_agg (TG/part GPU F32)", OLAP_GPU_GROUP_AGG_F32_SIZES,
+     "65536x64", vs_olap_prepare},
+    {"olap.hetero.group_agg.f32",
+     "fastest passing single-device baseline (MPSGraph scatterAlongAxis + .ev "
+     "and 10-core GCD GROUP BY)",
+     "bm_gpu_olap_group_agg (HETERO GPU + 10-core NEON)",
+     OLAP_HETERO_GROUP_AGG_F32_SIZES, "65536x64", vs_olap_prepare},
+    {"gpu.olap.hash_join.u32",
+     "fastest passing of 10-core GCD flat/64-part radix hash join and "
+     "MPSGraph scatter+gather+nonZero (+ .ev)",
+     "bm_gpu_olap_hash_join (L2-hot radix GPU)", OLAP_GPU_HASH_JOIN_U32_SIZES,
+     "4096x16384", vs_olap_prepare},
+    {"olap.hetero.hash_join.u32",
+     "fastest passing single-device baseline (10-core GCD flat/64-part radix "
+     "hash join and MPSGraph + .ev)",
+     "bm_gpu_olap_hash_join (HETERO GPU + 10-core NEON)",
+     OLAP_HETERO_HASH_JOIN_U32_SIZES, "4096x16384", vs_olap_prepare},
+    {"olap.hetero.filter_agg.f32",
+     "fastest passing single-device baseline (MPSGraph masked reduction + "
+     ".ev, Accelerate vDSP 1T/GCD, and 10-core GCD)",
+     "bm_gpu_olap_filter_agg (HETERO 1-pass F32)",
+     OLAP_HETERO_FILTER_AGG_F32_SIZES, "65536", vs_olap_prepare},
 };
 
 #define CASE_COUNT (sizeof cases / sizeof cases[0])
