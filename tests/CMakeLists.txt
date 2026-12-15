@@ -304,7 +304,7 @@ if(NOT CMAKE_C_FLAGS MATCHES "-fsanitize" AND NOT BM_SANITIZE)
             $<TARGET_FILE:test_img> $<TARGET_FILE:test_dsp>
             $<TARGET_FILE:test_train> $<TARGET_FILE:test_solver>
             $<TARGET_FILE:test_rand> $<TARGET_FILE:test_grid3d>
-            $<TARGET_FILE:test_graph>)
+            $<TARGET_FILE:test_graph> $<TARGET_FILE:test_nbody>)
   set_tests_properties(sme_streaming_only PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 # The listings under tests/sme say the check itself works: it must reject SVE
@@ -967,3 +967,26 @@ target_link_libraries(test_graph PRIVATE
   "-framework Foundation")
 add_test(NAME graph_hw COMMAND test_graph hw)
 set_tests_properties(graph_hw PROPERTIES LABELS hw TIMEOUT 300)
+
+# Whole-machine classical particle physics, N-Body, and molecular dynamics
+# checks cover descriptor/bounds/aliasing validation, exact pure-double force
+# and potential parity across N=1, 7, 63, 257, 2048 in FP32 and FP64, Newton's
+# 3rd law momentum conservation, 100-step Kepler and Plummer Velocity-Verlet
+# energy conservation and time-reversibility, periodic minimum-image LJ 12-6
+# parity vs O(N^2) pure-double reference (forces, virial, potential, skin
+# rebuild), 3D KDE/SPH parity, and 4-thread CPU TSan stress (non-hw); nbody_hw
+# covers Metal GPU tiers, extreme pinned-split 128B cache-line disjoint HETERO,
+# 0xA5 offset guard canaries, single-CB composable encode chaining, every-slot
+# MTLStorageModePrivate matrix, MPSGraph parity, and 4-caller shared-handle
+# GPU/HETERO TSan stress.
+bm_add_test(test_nbody SOURCES test_nbody.m)
+target_compile_options(test_nbody PRIVATE
+  $<$<COMPILE_LANGUAGE:OBJC>:-fobjc-arc>)
+target_link_libraries(test_nbody PRIVATE
+  "-framework Metal"
+  "-framework MetalPerformanceShaders"
+  "-framework MetalPerformanceShadersGraph"
+  "-framework Accelerate"
+  "-framework Foundation")
+add_test(NAME nbody_hw COMMAND test_nbody hw)
+set_tests_properties(nbody_hw PROPERTIES LABELS hw TIMEOUT 300)
