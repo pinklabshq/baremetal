@@ -148,6 +148,7 @@ set(BAREMETAL_SOURCES
   src/cpu_bio.c
   src/gpu_bio.m
   src/cpu_crypto.c
+  src/gpu_crypto.m
 )
 
 # One line per tool source file. Each subcommand adds its own cmd_<name>.c.
