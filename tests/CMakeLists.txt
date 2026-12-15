@@ -305,7 +305,8 @@ if(NOT CMAKE_C_FLAGS MATCHES "-fsanitize" AND NOT BM_SANITIZE)
             $<TARGET_FILE:test_train> $<TARGET_FILE:test_solver>
             $<TARGET_FILE:test_rand> $<TARGET_FILE:test_grid3d>
             $<TARGET_FILE:test_graph> $<TARGET_FILE:test_nbody>
-            $<TARGET_FILE:test_cluster> $<TARGET_FILE:test_geom>)
+            $<TARGET_FILE:test_cluster> $<TARGET_FILE:test_geom>
+            $<TARGET_FILE:test_opt>)
   set_tests_properties(sme_streaming_only PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 # The listings under tests/sme say the check itself works: it must reject SVE
@@ -1030,3 +1031,26 @@ target_link_libraries(test_geom PRIVATE
   "-framework Foundation")
 add_test(NAME geom_hw COMMAND test_geom hw)
 set_tests_properties(geom_hw PROPERTIES LABELS hw TIMEOUT 300)
+
+# Whole-machine numerical optimization, Kalman filtering, and convex quadratic
+# programming checks cover descriptor/bounds/aliasing validation, exact KKT
+# primal/dual/complementarity checks on QP ADMM and multi-RHS NNLS across
+# active/inactive/degenerate bounds in FP32 and FP64, exact pure-double Joseph-
+# form Kalman filter and RTS smoother parity with PSD covariance and log-
+# likelihood checks, box-constrained L-BFGS-B checks across all 6 objectives,
+# and 4-thread CPU TSan stress (non-hw); opt_hw covers all Metal GPU tiers,
+# extreme pinned-split odd-batch 128B cache-line disjoint HETERO with 8-call
+# steady-state spin-wait checks, 0xA5 offset guard canaries, single-CB encode
+# chaining, every-slot MTLStorageModePrivate matrix, Accelerate/MPSGraph parity,
+# and 4-caller shared-handle GPU/HETERO TSan concurrency stress.
+bm_add_test(test_opt SOURCES test_opt.m)
+target_compile_options(test_opt PRIVATE
+  $<$<COMPILE_LANGUAGE:OBJC>:-fobjc-arc>)
+target_link_libraries(test_opt PRIVATE
+  "-framework Metal"
+  "-framework MetalPerformanceShaders"
+  "-framework MetalPerformanceShadersGraph"
+  "-framework Accelerate"
+  "-framework Foundation")
+add_test(NAME opt_hw COMMAND test_opt hw)
+set_tests_properties(opt_hw PROPERTIES LABELS hw TIMEOUT 300)
