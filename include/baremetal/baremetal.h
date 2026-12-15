@@ -43,5 +43,6 @@
 #include <baremetal/grid3d.h>
 #include <baremetal/graph.h>
 #include <baremetal/nbody.h>
+#include <baremetal/cluster.h>
 
 #endif
