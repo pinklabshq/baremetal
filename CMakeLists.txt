@@ -142,6 +142,7 @@ set(BAREMETAL_SOURCES
   src/cpu_codec.c
   src/gpu_codec.m
   src/cpu_olap.c
+  src/gpu_olap.m
 )
 
 # One line per tool source file. Each subcommand adds its own cmd_<name>.c.
