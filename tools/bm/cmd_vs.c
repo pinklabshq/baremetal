@@ -350,6 +350,13 @@ typedef struct vs_case {
     "64x512x32 128x512x64 64x1024x64 64x512x128"
 #define SEQ_HETERO_BEAM_SIZES                                                  \
     "64x256x1024x8 128x256x2048x8 64x512x4096x8 64x256x8192x16"
+#define FEM_GPU_NH_SIZES "32x32x32 48x48x48 64x64x64 80x80x80"
+#define FEM_HETERO_NH_SIZES "48x48x48 64x64x64 80x80x80 96x96x96"
+#define FEM_GPU_STIFF_SIZES "32x32x32 48x48x48 64x64x64 80x80x80"
+#define FEM_HETERO_STIFF_SIZES "48x48x48 64x64x64 80x80x80 96x96x96"
+#define FEM_GPU_PCG_SIZES "24x24x24 32x32x32 48x48x48 64x64x64"
+#define FEM_GPU_EXPLICIT_SIZES                                                 \
+    "32x32x32x16 48x48x48x16 64x64x64x16 80x80x80x8"
 
 // One line per case. A case on another device brings its own prepare.
 static const vs_case cases[] = {
@@ -1756,6 +1763,33 @@ static const vs_case cases[] = {
      "fastest of 10-core Accelerate/GCD and 1T CTC prefix beam search",
      "bm_gpu_seq_ctc_beam_search_f32 (HETERO GPU + 10-core NEON)",
      SEQ_HETERO_BEAM_SIZES, "8x16x64x4", vs_seq_prepare},
+    // Whole-machine 3D Matrix-Free Tetrahedral FEM & Hyperelastic Solid
+    // Mechanics: Stable Neo-Hookean forces + energy, linear elasticity K * u,
+    // single-CB 3x3 Block-Jacobi PCG, and single-CB explicit Verlet dynamics.
+    {"gpu.fem.neohookean.f32",
+     "fastest of MPSGraph (L1/L0/exL1/exL0 + .ev) and 10-core GCD Neo-Hookean",
+     "bm_gpu_fem_tet_neohookean_f32 (GPU Stable Neo-Hookean)",
+     FEM_GPU_NH_SIZES, "16x16x16", vs_fem_prepare},
+    {"fem.hetero.neohookean.f32",
+     "fastest single-device baseline (MPSGraph + .ev and 10-core GCD)",
+     "bm_gpu_fem_tet_neohookean_f32 (HETERO GPU + 10-core NEON)",
+     FEM_HETERO_NH_SIZES, "16x16x16", vs_fem_prepare},
+    {"gpu.fem.stiffness.f32",
+     "fastest of Apple Accelerate Sparse BLAS (sym/ord) and 10-core GCD K * u",
+     "bm_gpu_fem_tet_stiffness_f32 (GPU matrix-free K * u)",
+     FEM_GPU_STIFF_SIZES, "16x16x16", vs_fem_prepare},
+    {"fem.hetero.stiffness.f32",
+     "fastest single-device baseline (Accelerate Sparse BLAS and 10-core GCD)",
+     "bm_gpu_fem_tet_stiffness_f32 (HETERO GPU + 10-core NEON K * u)",
+     FEM_HETERO_STIFF_SIZES, "16x16x16", vs_fem_prepare},
+    {"gpu.fem.pcg.f32",
+     "fastest of Apple Accelerate SparseSolve CG (sym/ord) and 10-core GCD PCG",
+     "bm_gpu_fem_tet_pcg_solve_f32 (single-CB GPU Block-Jacobi PCG)",
+     FEM_GPU_PCG_SIZES, "12x12x12", vs_fem_prepare},
+    {"gpu.fem.explicit.f32",
+     "fastest of 10-core GCD and 1T multi-step Velocity-Verlet hyperelasticity",
+     "bm_gpu_fem_tet_explicit_steps_f32 (single-CB GPU Verlet)",
+     FEM_GPU_EXPLICIT_SIZES, "16x16x16x4", vs_fem_prepare},
 };
 
 #define CASE_COUNT (sizeof cases / sizeof cases[0])

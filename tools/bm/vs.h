@@ -524,4 +524,14 @@ bm_status vs_ot_prepare(const vs_request *request, vs_pair *pair,
 bm_status vs_seq_prepare(const vs_request *request, vs_pair *pair,
                          char *message, size_t message_size);
 
+// Whole-machine baremetal 3D Matrix-Free Tetrahedral FEM & Hyperelastic Solid
+// Mechanics cases (GPU and whole-machine Stable Neo-Hookean forces + energy,
+// GPU and whole-machine matrix-free linear elasticity K * u, single-CB GPU
+// 3x3 Block-Jacobi PCG static elasticity solve, and single-CB multi-step
+// explicit Velocity-Verlet hyperelastic dynamics) raced head to head against
+// Apple Accelerate Sparse BLAS (SparseMultiply / SparseSolve), MPSGraph
+// (L1/L0/exL1/exL0 + .ev), and zero-malloc 10-core GCD baselines.
+bm_status vs_fem_prepare(const vs_request *request, vs_pair *pair,
+                         char *message, size_t message_size);
+
 #endif
