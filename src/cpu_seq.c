@@ -1134,19 +1134,7 @@ static void cpu_sdtw_worker(void *ctx, uint32_t tid)
                         d_ring + 2u * K_pad + 2u};
     float *ring_e[3] = {d_ring + 3u * K_pad + 2u, d_ring + 4u * K_pad + 2u,
                         d_ring + 5u * K_pad + 2u};
-    float *ring_rn[2] = {d_ring + 6u * K_pad + 2u, d_ring + 7u * K_pad + 2u};
-    float *ring_cn[2] = {d_ring + 8u * K_pad + 2u, NULL};
-    float *cn_extra =
-        need_bwd && !hard ? (float *)malloc((size_t)K_pad * sizeof(float)) : NULL;
-    if (need_bwd && !hard && cn_extra == NULL) {
-        free(d_ring);
-        free(R_diag);
-        free(C_diag);
-        free(E_row);
-        job->err = BM_ERR_MEMORY;
-        return;
-    }
-    ring_cn[1] = cn_extra != NULL ? (cn_extra + 2u) : NULL;
+    float *ring_cn[2] = {d_ring + 6u * K_pad + 2u, d_ring + 7u * K_pad + 2u};
 
     const float32x4_t vgam = vdupq_n_f32(gamma);
     const float32x4_t vigam = vdupq_n_f32(inv_gamma);
@@ -1176,7 +1164,7 @@ static void cpu_sdtw_worker(void *ctx, uint32_t tid)
             }
             if (need_bwd) {
                 if (!hard) {
-                    C_diag[0] = c00;
+                    C_diag[0] = 0.0f;
                     R_diag[0] = c00;
                 } else {
                     dir_diag[0] = 0u;
@@ -1224,11 +1212,12 @@ static void cpu_sdtw_worker(void *ctx, uint32_t tid)
                     float32x4_t vd =
                         d >= 2u ? vld1q_f32(rp2 + (int32_t)k + sh_dg)
                                 : vdupq_n_f32(INFINITY);
-                    float32x4_t vr = vaddq_f32(
-                        vc, neon_min_gamma3_f32x4(vu, vl, vd, vgam, vigam));
+                    float32x4_t mg =
+                        neon_min_gamma3_f32x4(vu, vl, vd, vgam, vigam);
+                    float32x4_t vr = vaddq_f32(vc, mg);
                     vst1q_f32(rcur + k, vr);
                     if (need_bwd) {
-                        vst1q_f32(cd_ptr + k, vc);
+                        vst1q_f32(cd_ptr + k, mg);
                         vst1q_f32(rd_ptr + k, vr);
                     }
                 }
@@ -1240,11 +1229,11 @@ static void cpu_sdtw_worker(void *ctx, uint32_t tid)
                     float vu = rp1[(int32_t)k + sh_up];
                     float vl = rp1[(int32_t)k + sh_up + 1];
                     float vd = d >= 2u ? rp2[(int32_t)k + sh_dg] : INFINITY;
-                    float vr =
-                        c + seq_min_gamma3(vu, vl, vd, gamma, inv_gamma);
+                    float mg = seq_min_gamma3(vu, vl, vd, gamma, inv_gamma);
+                    float vr = c + mg;
                     rcur[k] = vr;
                     if (need_bwd) {
-                        cd_ptr[k] = c;
+                        cd_ptr[k] = mg;
                         rd_ptr[k] = vr;
                     }
                 }
@@ -1351,16 +1340,14 @@ static void cpu_sdtw_worker(void *ctx, uint32_t tid)
         }
 
         // Reverse anti-diagonal wavefront E[i, j] for gamma > 0.
-        // Sentinels for R_next hold -INFINITY so exp((-inf - C - R)/gamma) == 0.
+        // C_diag holds exact m_gamma[d] = R[d] - C[d]; sentinels hold -INFINITY.
         for (uint32_t r = 0u; r < 3u; r++) {
             ring_e[r][-1] = 0.0f;
             ring_e[r][-2] = 0.0f;
         }
         for (uint32_t r = 0u; r < 2u; r++) {
-            ring_rn[r][-1] = -INFINITY;
-            ring_rn[r][-2] = -INFINITY;
-            ring_cn[r][-1] = 0.0f;
-            ring_cn[r][-2] = 0.0f;
+            ring_cn[r][-1] = -INFINITY;
+            ring_cn[r][-2] = -INFINITY;
         }
 
         // d = n_diag - 1: cell (N-1, M-1), E = 1.0f.
@@ -1368,12 +1355,10 @@ static void cpu_sdtw_worker(void *ctx, uint32_t tid)
             uint32_t dlast = n_diag - 1u;
             size_t doff = sdtw_diag_off(dlast, N, M);
             ring_e[dlast % 3u][0] = 1.0f;
-            ring_rn[dlast & 1u][0] = R_diag[doff];
             ring_cn[dlast & 1u][0] = C_diag[doff];
             for (uint32_t p = 1u; p <= 4u; p++) {
                 ring_e[dlast % 3u][p] = 0.0f;
-                ring_rn[dlast & 1u][p] = -INFINITY;
-                ring_cn[dlast & 1u][p] = 0.0f;
+                ring_cn[dlast & 1u][p] = -INFINITY;
             }
             E_row[(size_t)(N - 1u) * M + (M - 1u)] = 1.0f;
         }
@@ -1381,8 +1366,7 @@ static void cpu_sdtw_worker(void *ctx, uint32_t tid)
         // Initialize d+2 buffer for the first reverse step (n_diag - 2).
         for (uint32_t k = 0u; k <= (N < M ? N : M) + 4u; k++) {
             ring_e[(n_diag) % 3u][k] = 0.0f;
-            ring_rn[(n_diag) & 1u][k] = -INFINITY;
-            ring_cn[(n_diag) & 1u][k] = 0.0f;
+            ring_cn[(n_diag) & 1u][k] = -INFINITY;
         }
 
         for (uint32_t rev = 1u; rev < n_diag; rev++) {
@@ -1401,35 +1385,24 @@ static void cpu_sdtw_worker(void *ctx, uint32_t tid)
             float *ecur = ring_e[d % 3u];
             const float *en1 = ring_e[(d + 1u) % 3u];
             const float *en2 = ring_e[(d + 2u) % 3u];
-            const float *rn1 = ring_rn[(d + 1u) & 1u];
-            const float *cn1 = ring_cn[(d + 1u) & 1u];
-
-            // For d+2, load directly into ring_rn[(d+2)&1] (note (d+2)&1 == d&1)!
-            // Wait: ring_rn[d&1] STILL holds d+2 from two steps ago!
-            const float *rn2 = ring_rn[d & 1u];
-            const float *cn2 = ring_cn[d & 1u];
+            const float *mn1 = ring_cn[(d + 1u) & 1u];
+            const float *mn2 = ring_cn[d & 1u];
 
             const size_t doff = sdtw_diag_off(d, N, M);
             const float *rc_ptr = R_diag + doff;
-            const float *cc_ptr = C_diag + doff;
+            const float *mc_ptr = C_diag + doff;
 
             uint32_t k = 0u;
             for (; k + 4u <= len; k += 4u) {
                 float32x4_t rcur = vld1q_f32(rc_ptr + k);
 
                 float32x4_t a_rt = vmulq_f32(
-                    vsubq_f32(vsubq_f32(vld1q_f32(rn1 + (int32_t)k + sh_rt),
-                                        vld1q_f32(cn1 + (int32_t)k + sh_rt)),
-                              rcur),
-                    vigam);
+                    vsubq_f32(vld1q_f32(mn1 + (int32_t)k + sh_rt), rcur), vigam);
                 a_rt = vminq_f32(a_rt, vzero);
                 float32x4_t w_rt = neon_exp_f32x4(a_rt);
 
                 float32x4_t a_dn = vmulq_f32(
-                    vsubq_f32(vsubq_f32(vld1q_f32(rn1 + (int32_t)k + sh_dn),
-                                        vld1q_f32(cn1 + (int32_t)k + sh_dn)),
-                              rcur),
-                    vigam);
+                    vsubq_f32(vld1q_f32(mn1 + (int32_t)k + sh_dn), rcur), vigam);
                 a_dn = vminq_f32(a_dn, vzero);
                 float32x4_t w_dn = neon_exp_f32x4(a_dn);
 
@@ -1439,9 +1412,7 @@ static void cpu_sdtw_worker(void *ctx, uint32_t tid)
 
                 if (has_n2) {
                     float32x4_t a_dg = vmulq_f32(
-                        vsubq_f32(vsubq_f32(vld1q_f32(rn2 + (int32_t)k + sh_dg),
-                                            vld1q_f32(cn2 + (int32_t)k + sh_dg)),
-                                  rcur),
+                        vsubq_f32(vld1q_f32(mn2 + (int32_t)k + sh_dg), rcur),
                         vigam);
                     a_dg = vminq_f32(a_dg, vzero);
                     float32x4_t w_dg = neon_exp_f32x4(a_dg);
@@ -1463,9 +1434,7 @@ static void cpu_sdtw_worker(void *ctx, uint32_t tid)
                 float acc = 0.0f;
                 float e_rt = en1[(int32_t)k + sh_rt];
                 if (e_rt != 0.0f) {
-                    float a = (rn1[(int32_t)k + sh_rt] -
-                               cn1[(int32_t)k + sh_rt] - rcur) *
-                              inv_gamma;
+                    float a = (mn1[(int32_t)k + sh_rt] - rcur) * inv_gamma;
                     if (a > 0.0f) {
                         a = 0.0f;
                     }
@@ -1473,9 +1442,7 @@ static void cpu_sdtw_worker(void *ctx, uint32_t tid)
                 }
                 float e_dn = en1[(int32_t)k + sh_dn];
                 if (e_dn != 0.0f) {
-                    float a = (rn1[(int32_t)k + sh_dn] -
-                               cn1[(int32_t)k + sh_dn] - rcur) *
-                              inv_gamma;
+                    float a = (mn1[(int32_t)k + sh_dn] - rcur) * inv_gamma;
                     if (a > 0.0f) {
                         a = 0.0f;
                     }
@@ -1484,9 +1451,7 @@ static void cpu_sdtw_worker(void *ctx, uint32_t tid)
                 if (has_n2) {
                     float e_dg = en2[(int32_t)k + sh_dg];
                     if (e_dg != 0.0f) {
-                        float a = (rn2[(int32_t)k + sh_dg] -
-                                   cn2[(int32_t)k + sh_dg] - rcur) *
-                                  inv_gamma;
+                        float a = (mn2[(int32_t)k + sh_dg] - rcur) * inv_gamma;
                         if (a > 0.0f) {
                             a = 0.0f;
                         }
@@ -1503,17 +1468,11 @@ static void cpu_sdtw_worker(void *ctx, uint32_t tid)
                 ecur[len + p] = 0.0f;
             }
 
-            // Now overwrite ring_rn[d & 1] and ring_cn[d & 1] with diagonal d
-            // (d+2 is no longer needed once d finishes!).
-            float *rn_dst = ring_rn[d & 1u];
-            float *cn_dst = ring_cn[d & 1u];
-            memcpy(rn_dst, rc_ptr, (size_t)len * sizeof(float));
-            memcpy(cn_dst, cc_ptr, (size_t)len * sizeof(float));
-            rn_dst[-1] = -INFINITY;
-            cn_dst[-1] = 0.0f;
+            float *mn_dst = ring_cn[d & 1u];
+            memcpy(mn_dst, mc_ptr, (size_t)len * sizeof(float));
+            mn_dst[-1] = -INFINITY;
             for (uint32_t p = 0u; p < 4u; p++) {
-                rn_dst[len + p] = -INFINITY;
-                cn_dst[len + p] = 0.0f;
+                mn_dst[len + p] = -INFINITY;
             }
         }
 
@@ -1571,7 +1530,6 @@ static void cpu_sdtw_worker(void *ctx, uint32_t tid)
         }
     }
 
-    free(cn_extra);
     free(d_ring);
     free(R_diag);
     free(C_diag);
