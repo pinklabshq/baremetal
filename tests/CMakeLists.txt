@@ -311,7 +311,7 @@ if(NOT CMAKE_C_FLAGS MATCHES "-fsanitize" AND NOT BM_SANITIZE)
             $<TARGET_FILE:test_bio> $<TARGET_FILE:test_crypto>
             $<TARGET_FILE:test_splat> $<TARGET_FILE:test_cfd>
             $<TARGET_FILE:test_zk> $<TARGET_FILE:test_gbdt>
-            $<TARGET_FILE:test_ot>)
+            $<TARGET_FILE:test_ot> $<TARGET_FILE:test_seq>)
   set_tests_properties(sme_streaming_only PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 # The listings under tests/sme say the check itself works: it must reject SVE
@@ -1247,3 +1247,21 @@ target_link_libraries(test_ot PRIVATE
   "-framework Foundation")
 add_test(NAME ot_hw COMMAND test_ot hw)
 set_tests_properties(ot_hw PROPERTIES LABELS hw TIMEOUT 300)
+
+# Whole-machine sequence DP (log-domain CTC loss+grad, anti-diagonal Soft-DTW
+# and hard DTW, linear-chain CRF/HMM forward-backward and Viterbi decoding, and
+# CTC prefix beam search) checks cover descriptor/bounds/overlap validation,
+# pure-double and central finite-difference gradient proofs, repeated-label,
+# zero-length, impossible-length, tie-breaking, and brute-force V^T beam
+# parity, plus 4-thread CPU TSan stress (non-hw); seq_hw covers all Metal GPU
+# tiers, extreme 0.01/0.99 odd-batch hetero splits, single-CB 0xA5 offset guard
+# canaries across all 5 encoders, every-slot MTLStorageModePrivate matrix at
+# B=1/T=1/N=1, and 4-caller shared-handle GPU/HETERO TSan stress.
+bm_add_test(test_seq SOURCES test_seq.m)
+target_compile_options(test_seq PRIVATE
+  $<$<COMPILE_LANGUAGE:OBJC>:-fobjc-arc>)
+target_link_libraries(test_seq PRIVATE
+  "-framework Metal"
+  "-framework Foundation")
+add_test(NAME seq_hw COMMAND test_seq hw)
+set_tests_properties(seq_hw PROPERTIES LABELS hw TIMEOUT 300)
