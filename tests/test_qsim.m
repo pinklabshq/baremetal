@@ -1307,10 +1307,28 @@ static void test_gpu_parity_all_pillars(id<MTLDevice> dev,
         }
         CHECK(mism <= 1u, "gpu vs cpu born n=18 multi-chunk mismatches=%u",
               mism);
+
+        // GPU Born-rule negative checks: zero-norm -> BM_ERR_RANGE,
+        // NaN with finite nonzero companion amplitude -> BM_ERR_NONFINITE.
+        id<MTLBuffer> b_bad = make_shared(dev, 8u * sizeof(bm_qsim_c32));
+        memset(b_bad.contents, 0, 8u * sizeof(bm_qsim_c32));
+        bm_qsim_sample_params sp_bad = {3u, 16u, 7ull, 0u, 0u};
+        CHECK(bm_gpu_qsim_sample_shots_f32(eng, (__bridge void *)b_bad,
+                                           (__bridge void *)b_shots, &sp_bad,
+                                           NULL) == BM_ERR_RANGE,
+              "gpu born zero norm");
+        ((bm_qsim_c32 *)b_bad.contents)[0].re = 1.0f;
+        ((bm_qsim_c32 *)b_bad.contents)[3].re = NAN;
+        CHECK(bm_gpu_qsim_sample_shots_f32(eng, (__bridge void *)b_bad,
+                                           (__bridge void *)b_shots, &sp_bad,
+                                           NULL) == BM_ERR_NONFINITE,
+              "gpu born nan with finite companion");
     }
 
-    // 5. Adjoint differentiation on GPU (n=2, n=5, n=10, including MCPHASE & shared param).
-    const uint32_t adj_ns[] = {2u, 5u, 10u};
+    // 5. Adjoint differentiation on GPU (n=2, 5, 6, 9, 10 — covering
+    //    adj_block_small, partial-simdgroup adj_block6 at nb=1, coalesced
+    //    adj_block6_coalesced, MCPHASE, and shared params).
+    const uint32_t adj_ns[] = {2u, 5u, 6u, 9u, 10u};
     for (size_t ai = 0u; ai < sizeof(adj_ns) / sizeof(adj_ns[0]); ai++) {
         const uint32_t nq = adj_ns[ai];
         const uint64_t N = 1ull << nq;

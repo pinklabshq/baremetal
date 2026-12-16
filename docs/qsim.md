@@ -21,13 +21,13 @@ For an `n`-qubit complex64 statevector (`N = 2^n` amplitudes, `8 * N` bytes):
   - Effective gate throughput: `Ggates/s = (2^n * G) / t_sec / 1e9`
   - For adjoint differentiation (forward statevector + reverse statevector + adjoint co-state sweep): `GB/s_eff = (6 * 8 * 2^n * G) / t_sec / 1e9`
 - **Why `k <= 6` fusion breaks the DRAM wall:** fusing `g` gates acting on `k <= 6` qubits into a single register-shuffle / threadgroup-SRAM pass replaces `g` full DRAM sweeps with `1` DRAM sweep, amplifying effective bandwidth by up to `g`x (`23.4x` pass reduction on `22x12` brickwork -> **`4,391 GB/s` GPU**, **`4,703 GB/s` whole-machine HETERO**, **`271.7 Ggates/s`**).
-- **Memory bounds on 24 GiB unified memory:** `BM_QSIM_MAX_QUBITS = 28` (`2^28 * 8 B = 2.0 GiB` per statevector); all benchmark shapes stay strictly `<= 6 GiB` total RSS (`n <= 25`, `256 MiB` per statevector).
+- **Memory bounds on 24 GiB unified memory:** `BM_QSIM_MAX_QUBITS = 30` (`2^30 * 8 B = 8.0 GiB` max single-statevector API bound); all benchmark shapes stay strictly `<= 6 GiB` total RSS (`n <= 25`, `256 MiB` per statevector, harness cap `n <= 28`).
 
 ## Architecture (5 Pillars)
 
 ### Pillar 1: Core Gate Primitives (`1q`, `2q`, `diag` / `MCPHASE`)
 
-- **CPU (`src/cpu_qsim.c`):** 10-core normal-mode ARM64 NEON (`vld2q_f32` / `vst2q_f32` deinterleaved complex FMA) for contiguous strides (`q >= 2` for 1q, `q_lo >= 2` for 2q), with exact scalar fallback for low-bit strides and in-place / out-of-place parity. Multi-controlled phase (`BM_QSIM_DIAG_MCPHASE`), small-table (`BM_QSIM_DIAG_TABLE`, `<= 10` targets), and full-diagonal (`BM_QSIM_DIAG_FULL`) operators share a unified range executor.
+- **CPU (`src/cpu_qsim.c`):** 10-core normal-mode ARM64 NEON (`vld2q_f32` / `vst2q_f32` deinterleaved complex FMA) for contiguous strides (`q >= 2` for 1q, `q_lo >= 2` for 2q), with exact scalar fallback for low-bit strides and in-place / out-of-place parity. Multi-controlled phase (`BM_QSIM_DIAG_MCPHASE`), small-table (`BM_QSIM_DIAG_TABLE`, `<= 12` targets), and full-diagonal (`BM_QSIM_DIAG_FULL`) operators share a unified range executor.
 - **GPU (`src/gpu_qsim.m`):** `qsim_apply_1q_f32`, `qsim_apply_2q_f32`, and `qsim_apply_diag_f32` execute directly on Metal buffers with `MTLMathModeSafe`. All complex64 and float buffers enforce strict alignment (`8 B` / `4 B`), range, overlap, and `pso.maxTotalThreadsPerThreadgroup` checks prior to opening any command encoder.
 
 ### Pillar 2: DAG Topological Multi-Qubit Fusion (`k <= 6`) and Diagonal Phase Batching
@@ -38,7 +38,7 @@ For an `n`-qubit complex64 statevector (`N = 2^n` amplitudes, `8 * N` bytes):
   3. Pads blocks on `n >= 6` circuits to `k = 6` using the lowest unused qubits so every fused block executes on a uniform `64`-amplitude SIMD-group tile.
 - **GPU execution:**
   - `qsim_block6_direct_f32`: 128 threads (`4` SIMD-groups), each 32-thread SIMD-group holds all `64` amplitudes of a `k = 6` block in registers (`a0`, `a1`) and executes `q0..q4` via `simd_shuffle_xor` and `q5` in-register with zero threadgroup barriers.
-  - `qsim_block6_coalesced_f32`: when `qubits[0] >= 4`, stages `16` consecutive blocks into conflict-free `s_tile[64][17]` (`8.7 KiB` TG SRAM) to achieve 100% coalesced 128-byte DRAM loads/stores before running the register-shuffle gate sequence.
+  - `qsim_block6_coalesced_f32`: when at most `2` of the lowest `4` qubits belong to the block (and `b_count >= 16`), stages `16` consecutive blocks into conflict-free `tg_re[64 * 17]` / `tg_im[64 * 17]` (`8.7 KiB` TG SRAM) to achieve coalesced DRAM loads/stores before running the register-shuffle gate sequence.
   - `qsim_diag_batch_f32`: stages up to `256` `DiagOp` entries into threadgroup SRAM (`s_ops[256]`) and accumulates phase in exact 32-bit unsigned fixed-point turns (`uint32_t`, `2^-32` turns = `1.46e-9 rad` resolution, exact hardware mod-1 wraparound, zero double-float carry overhead), followed by a single `cos` / `sin` per amplitude.
 - **CPU execution:** 4-wide NEON (`exec_block_gates_neon4`) for both high-qubit (`qubits[0] >= 2`) and low-qubit (`qubits[0] < 2`) blocks, plus 32-bit fixed-point phase accumulation in `diag_batch_part`.
 - **Zero-wait composable encoders (`*_encode`):** every pillar exposes a single-command-buffer Metal encoder backed by an `MTLSharedEvent`-synchronized per-slot scratch pool (`BmQsimScratchPool`, zero `[cb addCompletedHandler:...]`), enabling multi-pillar chaining on `MTLStorageModePrivate` or `MTLStorageModeShared` buffers with arbitrary aligned offsets.
@@ -59,7 +59,7 @@ Each Hamiltonian term `c_m * P_m` is encoded in symplectic `(x_mask, z_mask)` bi
 
 ### Pillar 5: Differentiable Adjoint-State Gradient Engine (`O(1)` Memory)
 
-Computes exact `E(theta) = <psi(theta)| H |psi(theta)>` and `dE/dtheta_p = 2 Re(<lambda_k | (dU_k / dtheta_p) | psi_{k-1}>)` for all parameterized gates (`RX`, `RY`, `RZ`, `PHASE`, `CPHASE`, `RZZ`, `MCPHASE`) in a single Metal command buffer using only **two** statevectors (`psi_w` and `lam_w`), regardless of circuit depth:
+Computes exact `E(theta) = <psi(theta)| H |psi(theta)>` and `dE/dtheta_p = 2 Re(<lambda_k | (dU_k / dtheta_p) | psi_{k-1}>)` for all 12 parameterized gate kinds (`RX`, `RY`, `RZ`, `PHASE`, `CPHASE`, `CRX`, `CRY`, `CRZ`, `RXX`, `RYY`, `RZZ`, `MCPHASE`) in a single Metal command buffer using only **two** statevectors (`psi_w` and `lam_w`), regardless of circuit depth:
 
 1. Forward fused sweep into `psi_w`.
 2. Hamiltonian application `|lam_w> = H |psi_w>` and `E = Re(<psi_w | lam_w>)`.

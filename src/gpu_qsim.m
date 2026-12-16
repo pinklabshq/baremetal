@@ -1190,14 +1190,15 @@ static NSString *qsim_metal_source(void)
         "    uint gid [[thread_position_in_grid]]) {\n"
         "    if (gid != 0u) return;\n"
         "    float2 tot = top_sums[0];\n"
-        "    block_cdf[P.n_blocks] = tot;\n"
+        "    uint nf = nf_flag[0];\n"
+        "    float tv = tot.x + tot.y;\n"
+        "    bool bad_nf = (nf != 0u) || !isfinite(tv);\n"
+        "    block_cdf[P.n_blocks] = bad_nf ? float2(0.0f, 0.0f) : tot;\n"
         "    if (P.want_summary != 0u) {\n"
-        "        float tv = tot.x + tot.y;\n"
-        "        uint nf = nf_flag[0];\n"
         "        summary_out[0] = tv;\n"
         "        summary_out[1] = 0.0f;\n"
         "        summary_out[2] = 0.0f;\n"
-        "        summary_out[3] = (nf != 0u || !isfinite(tv) || tv <= 0.0f) ? 2.0f : 0.0f;\n"
+        "        summary_out[3] = bad_nf ? 1.0f : ((tv <= 0.0f) ? 2.0f : 0.0f);\n"
         "    }\n"
         "}\n"
         "\n"
@@ -1326,7 +1327,7 @@ static NSString *qsim_metal_source(void)
         "    uint sg_i [[thread_index_in_simdgroup]]) {\n"
         "    threadgroup float2 sg_g[4 * 64];\n"
         "    uint np = P.blk_n_params;\n"
-        "    for (uint i = lid; i < 4u * np; i += 128u) sg_g[i] = float2(0.0f, 0.0f);\n"
+        "    for (uint i = lid; i < 256u; i += 128u) sg_g[i] = float2(0.0f, 0.0f);\n"
         "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
         "    ulong stride_sg = ulong(P.ntg) * 4ul;\n"
         "    ulong off0 = 0ul;\n"
@@ -1513,7 +1514,7 @@ static NSString *qsim_metal_source(void)
         "    threadgroup float2 s_lam[64][9];\n"
         "    threadgroup float2 sg_g[4 * 64];\n"
         "    uint np = P.blk_n_params;\n"
-        "    for (uint i = lid; i < 4u * np; i += 128u) sg_g[i] = float2(0.0f, 0.0f);\n"
+        "    for (uint i = lid; i < 256u; i += 128u) sg_g[i] = float2(0.0f, 0.0f);\n"
         "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
         "    ulong ngrp = P.b_count >> 3;\n"
         "    uint col = lid & 7u;\n"
@@ -4950,15 +4951,30 @@ bm_status bm_gpu_qsim_sample_shots_f32(bm_gpu_qsim *ctx, void *psi_buf,
                      threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
                 [enc1 endEncoding];
 
-                const uint64_t sig1 = ++ctx->signal;
-                [cb1 encodeSignalEvent:ctx->event value:sig1];
+                uint64_t sig1 = 0ull;
+                if (info == NULL) {
+                    sig1 = ++ctx->signal;
+                    [cb1 encodeSignalEvent:ctx->event value:sig1];
+                }
                 [cb1 commit];
                 st = bm_cpu_qsim_born_blocks_range(
                     (const bm_qsim_c32 *)psi_b.contents, params->n_qubits,
                     g_blk, n_blocks, block_cdf_d, params->threads);
-                bm_status wst1 = wait_event_spin(ctx, sig1);
-                if (wst1 != BM_OK || cb1.status == MTLCommandBufferStatusError) {
-                    st = BM_ERR_GPU;
+                if (info != NULL) {
+                    [cb1 waitUntilCompleted];
+                    if (cb1.status != MTLCommandBufferStatusCompleted) {
+                        st = BM_ERR_GPU;
+                    } else if (cb1.GPUEndTime > cb1.GPUStartTime &&
+                               cb1.GPUStartTime > 0.0) {
+                        gpu_ns_tot +=
+                            (cb1.GPUEndTime - cb1.GPUStartTime) * 1e9;
+                    }
+                } else {
+                    bm_status wst1 = wait_event_spin(ctx, sig1);
+                    if (wst1 != BM_OK ||
+                        cb1.status == MTLCommandBufferStatusError) {
+                        st = BM_ERR_GPU;
+                    }
                 }
                 if (st == BM_OK) {
                     const uint32_t *nfp =
@@ -5120,8 +5136,9 @@ bm_status bm_gpu_qsim_sample_shots_f32(bm_gpu_qsim *ctx, void *psi_buf,
             const float *sm =
                 (const float *)ctx->sync_scratch->_sh[QSIM_SC_SH_STAT].contents;
             if (sm[3] != 0.0f) {
-                st = (!isfinite(sm[0]) || sm[0] < 0.0f) ? BM_ERR_NONFINITE
-                                                        : BM_ERR_RANGE;
+                st = (sm[3] == 1.0f || !isfinite(sm[0]) || sm[0] < 0.0f)
+                         ? BM_ERR_NONFINITE
+                         : BM_ERR_RANGE;
             } else if (info != NULL) {
                 info->total_prob = (double)sm[0];
                 info->gpu_ns = gpu_ns;
