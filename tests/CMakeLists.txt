@@ -309,7 +309,7 @@ if(NOT CMAKE_C_FLAGS MATCHES "-fsanitize" AND NOT BM_SANITIZE)
             $<TARGET_FILE:test_opt> $<TARGET_FILE:test_codec>
             $<TARGET_FILE:test_olap> $<TARGET_FILE:test_tensor>
             $<TARGET_FILE:test_bio> $<TARGET_FILE:test_crypto>
-            $<TARGET_FILE:test_splat>)
+            $<TARGET_FILE:test_splat> $<TARGET_FILE:test_cfd>)
   set_tests_properties(sme_streaming_only PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 # The listings under tests/sme say the check itself works: it must reject SVE
@@ -1170,3 +1170,21 @@ target_link_libraries(test_splat PRIVATE
   "-framework Foundation")
 add_test(NAME splat_hw COMMAND test_splat hw)
 set_tests_properties(splat_hw PROPERTIES LABELS hw TIMEOUT 300)
+
+# Whole-machine 3D CFD (D3Q19 Lattice-Boltzmann, Semi-Lagrangian/MacCormack
+# advection, Geometric Multigrid Poisson, and Chorin Navier-Stokes projection)
+# checks cover descriptor/overlap validation, exact mass conservation, half-way
+# bounce-back obstacle reflection, Poiseuille parabolic velocity profile,
+# MacCormack boundedness, analytical 3D sinusoidal eigenmode convergence with
+# O(1) V-cycle contraction, discrete incompressibility projection, odd grids,
+# and 4-thread CPU TSan stress (non-hw); cfd_hw covers GPU/HETERO/AUTO parity,
+# extreme 0.01/0.99 splits, single-CB 0xA5 offset guard canaries across all 8
+# encoders, every-slot MTLStorageModePrivate matrix, and 4-caller TSan stress.
+bm_add_test(test_cfd SOURCES test_cfd.m)
+target_compile_options(test_cfd PRIVATE
+  $<$<COMPILE_LANGUAGE:OBJC>:-fobjc-arc>)
+target_link_libraries(test_cfd PRIVATE
+  "-framework Metal"
+  "-framework Foundation")
+add_test(NAME cfd_hw COMMAND test_cfd hw)
+set_tests_properties(cfd_hw PROPERTIES LABELS hw TIMEOUT 300)
