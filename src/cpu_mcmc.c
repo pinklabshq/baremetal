@@ -1907,14 +1907,15 @@ bm_status bm_cpu_mcmc_hmc_f32(const bm_mcmc_model_desc *model,
     }
     if (info != NULL) {
         const double inv_c = 1.0 / (double)params->n_chains;
-        const double total_draws =
-            (double)params->n_chains * (double)params->n_draws;
+        const uint64_t total_draws_u64 =
+            (uint64_t)params->n_chains * (uint64_t)params->n_draws;
+        const double total_draws = (double)total_draws_u64;
         info->mean_accept_prob = acc_sum * inv_c;
         info->mean_step_size = step_sum * inv_c;
         info->mean_abs_energy_err =
             total_draws > 0.0 ? (dh_sum / total_draws) : 0.0;
         info->divergent_transitions = div_cnt;
-        info->status_flag = (div_cnt == (uint32_t)total_draws)
+        info->status_flag = ((uint64_t)div_cnt >= total_draws_u64)
                                 ? BM_MCMC_STATUS_BREAKDOWN
                                 : BM_MCMC_STATUS_OK;
         info->gpu_ns = 0.0;
@@ -2414,15 +2415,16 @@ bm_status bm_cpu_mcmc_nuts_f32(const bm_mcmc_model_desc *model,
     }
     if (info != NULL) {
         const double inv_c = 1.0 / (double)params->n_chains;
-        const double total_draws =
-            (double)params->n_chains * (double)params->n_draws;
+        const uint64_t total_draws_u64 =
+            (uint64_t)params->n_chains * (uint64_t)params->n_draws;
+        const double total_draws = (double)total_draws_u64;
         info->mean_accept_prob = acc * inv_c;
         info->mean_tree_depth = total_draws > 0.0 ? (dep / total_draws) : 0.0;
         info->mean_leapfrog_steps =
             total_draws > 0.0 ? (stp / total_draws) : 0.0;
         info->mean_step_size = eps * inv_c;
         info->divergent_transitions = dv;
-        info->status_flag = (dv == (uint32_t)total_draws)
+        info->status_flag = ((uint64_t)dv >= total_draws_u64)
                                 ? BM_MCMC_STATUS_BREAKDOWN
                                 : BM_MCMC_STATUS_OK;
         info->gpu_ns = 0.0;

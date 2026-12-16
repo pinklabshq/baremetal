@@ -655,11 +655,11 @@ static NSString *mcmc_metal_source(void)
         "    bool has_im = (P.hflags & 4u) != 0u;\n"
         "    bool has_draws = (P.hflags & 8u) != 0u;\n"
         "    bool has_acc = (P.hflags & 16u) != 0u;\n"
-        "    // Stage transposed P^T[k, j] = prec[j * D + k] once into smP.\n"
+        "    // Stage P[k, j] (symmetric SPD precision) once into smP.\n"
         "    for (uint idx = lid; idx < 64u * 64u; idx += 128u) {\n"
         "        uint k = idx >> 6u;\n"
         "        uint j = idx & 63u;\n"
-        "        float v = (j < D && k < D) ? prec[j * D + k] : 0.0f;\n"
+        "        float v = (j < D && k < D) ? prec[k * D + j] : 0.0f;\n"
         "        smP[k * 68u + j] = v;\n"
         "    }\n"
         "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
@@ -873,7 +873,7 @@ static NSString *mcmc_metal_source(void)
         "    uint lid [[thread_index_in_threadgroup]],\n"
         "    uint sg_id [[simdgroup_index_in_threadgroup]]) {\n"
         "    threadgroup float smR[32 * 132];\n"
-        "    threadgroup float smP[32 * 132];\n"
+        "    threadgroup float smP[16 * 132];\n"
         "    uint D = P.m.dim;\n"
         "    bool has_mu = (P.m.flags & 1u) != 0u;\n"
         "    bool adapt = (P.hflags & 1u) != 0u;\n"
@@ -905,15 +905,15 @@ static NSString *mcmc_metal_source(void)
         "    {\n"
         "        simdgroup_float8x8 acc[8];\n"
         "        for (uint nb = 0u; nb < 8u; nb++) acc[nb] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);\n"
-        "        for (uint kk = 0u; kk < D; kk += 32u) {\n"
-        "            for (uint idx = lid; idx < 32u * 128u; idx += 256u) {\n"
+        "        for (uint kk = 0u; kk < D; kk += 16u) {\n"
+        "            for (uint idx = lid; idx < 16u * 128u; idx += 256u) {\n"
         "                uint kl = idx >> 7u;\n"
         "                uint j = idx & 127u;\n"
         "                uint kg = kk + kl;\n"
-        "                smP[kl * 132u + j] = (kg < D && j < D) ? prec[j * D + kg] : 0.0f;\n"
+        "                smP[kl * 132u + j] = (kg < D && j < D) ? prec[kg * D + j] : 0.0f;\n"
         "            }\n"
         "            threadgroup_barrier(mem_flags::mem_threadgroup);\n"
-        "            uint ks = min(32u, D - kk);\n"
+        "            uint ks = min(16u, D - kk);\n"
         "            for (uint k8 = 0u; k8 < ks; k8 += 8u) {\n"
         "                simdgroup_float8x8 a;\n"
         "                simdgroup_load(a, smR + sg_row * 132u + kk + k8, 132u);\n"
@@ -992,15 +992,15 @@ static NSString *mcmc_metal_source(void)
         "            threadgroup_barrier(mem_flags::mem_threadgroup);\n"
         "            simdgroup_float8x8 acc[8];\n"
         "            for (uint nb = 0u; nb < 8u; nb++) acc[nb] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);\n"
-        "            for (uint kk = 0u; kk < D; kk += 32u) {\n"
-        "                for (uint idx = lid; idx < 32u * 128u; idx += 256u) {\n"
+        "            for (uint kk = 0u; kk < D; kk += 16u) {\n"
+        "                for (uint idx = lid; idx < 16u * 128u; idx += 256u) {\n"
         "                    uint kl = idx >> 7u;\n"
         "                    uint j = idx & 127u;\n"
         "                    uint kg = kk + kl;\n"
-        "                    smP[kl * 132u + j] = (kg < D && j < D) ? prec[j * D + kg] : 0.0f;\n"
+        "                    smP[kl * 132u + j] = (kg < D && j < D) ? prec[kg * D + j] : 0.0f;\n"
         "                }\n"
         "                threadgroup_barrier(mem_flags::mem_threadgroup);\n"
-        "                uint ks = min(32u, D - kk);\n"
+        "                uint ks = min(16u, D - kk);\n"
         "                for (uint k8 = 0u; k8 < ks; k8 += 8u) {\n"
         "                    simdgroup_float8x8 a;\n"
         "                    simdgroup_load(a, smR + sg_row * 132u + kk + k8, 132u);\n"
@@ -3129,11 +3129,11 @@ static NSString *mcmc_metal_source(void)
         "    device atomic<float> *qsum [[buffer(3)]],\n"
         "    device atomic<uint> *dim_nf [[buffer(4)]],\n"
         "    uint2 tgid [[threadgroup_position_in_grid]],\n"
-        "    uint lid [[thread_index_in_threadgroup]]) {\n"
+        "    uint lid [[thread_index_in_threadgroup]],\n"
+        "    uint sg_i [[thread_index_in_simdgroup]],\n"
+        "    uint sg_id [[simdgroup_index_in_threadgroup]]) {\n"
         "    threadgroup float sm_re[4096];\n"
         "    threadgroup float sm_im[4096];\n"
-        "    threadgroup float2 rd0[256];\n"
-        "    threadgroup float2 rd1[256];\n"
         "    uint d_loc = tgid.x;\n"
         "    uint c = tgid.y;\n"
         "    if (d_loc >= P.d_count || c >= P.n_chains) return;\n"
@@ -3157,18 +3157,22 @@ static NSString *mcmc_metal_source(void)
         "        s1 = dd_add(s1, v1);\n"
         "    }\n"
         "    if (nf != 0u) atomic_fetch_or_explicit(&dim_nf[d_loc], 1u, memory_order_relaxed);\n"
-        "    rd0[lid] = s0; rd1[lid] = s1;\n"
-        "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
-        "    for (uint st = 128u; st > 0u; st >>= 1u) {\n"
-        "        if (lid < st) {\n"
-        "            rd0[lid] = dd_add2(rd0[lid], rd0[lid + st]);\n"
-        "            rd1[lid] = dd_add2(rd1[lid], rd1[lid + st]);\n"
-        "        }\n"
-        "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "    s0 = simd_dd_sum(s0); s1 = simd_dd_sum(s1);\n"
+        "    // N <= 2048 here, so [4064..4079] is disjoint from [0..N-1] and cleared on zero-pad.\n"
+        "    if (sg_i == 0u) {\n"
+        "        sm_re[4064u + sg_id * 2u + 0u] = s0.x;\n"
+        "        sm_re[4064u + sg_id * 2u + 1u] = s0.y;\n"
+        "        sm_im[4064u + sg_id * 2u + 0u] = s1.x;\n"
+        "        sm_im[4064u + sg_id * 2u + 1u] = s1.y;\n"
         "    }\n"
+        "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "    float2 t0 = (sg_i < 8u) ? float2(sm_re[4064u + sg_i * 2u], sm_re[4064u + sg_i * 2u + 1u]) : float2(0.0f, 0.0f);\n"
+        "    float2 t1 = (sg_i < 8u) ? float2(sm_im[4064u + sg_i * 2u], sm_im[4064u + sg_i * 2u + 1u]) : float2(0.0f, 0.0f);\n"
+        "    t0 = simd_dd_sum(t0); t1 = simd_dd_sum(t1);\n"
         "    float inv_n = 1.0f / float(N);\n"
-        "    float m0 = (rd0[0].x + rd0[0].y) * inv_n;\n"
-        "    float m1 = (rd1[0].x + rd1[0].y) * inv_n;\n"
+        "    float m0 = simd_broadcast(t0.x + t0.y, 0) * inv_n;\n"
+        "    float m1 = simd_broadcast(t1.x + t1.y, 0) * inv_n;\n"
+        "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
         "    float2 ss0 = float2(0.0f, 0.0f);\n"
         "    float2 ss1 = float2(0.0f, 0.0f);\n"
         "    for (uint n = lid; n < N; n += 256u) {\n"
@@ -3179,24 +3183,28 @@ static NSString *mcmc_metal_source(void)
         "        ss0 = dd_add(ss0, d0 * d0);\n"
         "        ss1 = dd_add(ss1, d1 * d1);\n"
         "    }\n"
-        "    for (uint n = N + lid; n < L; n += 256u) { sm_re[n] = 0.0f; sm_im[n] = 0.0f; }\n"
-        "    rd0[lid] = ss0; rd1[lid] = ss1;\n"
-        "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
-        "    for (uint st = 128u; st > 0u; st >>= 1u) {\n"
-        "        if (lid < st) {\n"
-        "            rd0[lid] = dd_add2(rd0[lid], rd0[lid + st]);\n"
-        "            rd1[lid] = dd_add2(rd1[lid], rd1[lid + st]);\n"
-        "        }\n"
-        "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "    ss0 = simd_dd_sum(ss0); ss1 = simd_dd_sum(ss1);\n"
+        "    if (sg_i == 0u) {\n"
+        "        sm_re[4064u + sg_id * 2u + 0u] = ss0.x;\n"
+        "        sm_re[4064u + sg_id * 2u + 1u] = ss0.y;\n"
+        "        sm_im[4064u + sg_id * 2u + 0u] = ss1.x;\n"
+        "        sm_im[4064u + sg_id * 2u + 1u] = ss1.y;\n"
         "    }\n"
+        "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "    float2 v0 = (sg_i < 8u) ? float2(sm_re[4064u + sg_i * 2u], sm_re[4064u + sg_i * 2u + 1u]) : float2(0.0f, 0.0f);\n"
+        "    float2 v1 = (sg_i < 8u) ? float2(sm_im[4064u + sg_i * 2u], sm_im[4064u + sg_i * 2u + 1u]) : float2(0.0f, 0.0f);\n"
+        "    v0 = simd_dd_sum(v0); v1 = simd_dd_sum(v1);\n"
         "    if (lid == 0u) {\n"
         "        float inv_nm1 = 1.0f / float(N - 1u);\n"
         "        ulong mv_b = (ulong(d_loc) * ulong(P.n_chains) + ulong(c)) * 4ul;\n"
         "        chain_mv[mv_b + 0ul] = m0;\n"
-        "        chain_mv[mv_b + 1ul] = (rd0[0].x + rd0[0].y) * inv_nm1;\n"
+        "        chain_mv[mv_b + 1ul] = (v0.x + v0.y) * inv_nm1;\n"
         "        chain_mv[mv_b + 2ul] = m1;\n"
-        "        chain_mv[mv_b + 3ul] = (rd1[0].x + rd1[0].y) * inv_nm1;\n"
+        "        chain_mv[mv_b + 3ul] = (v1.x + v1.y) * inv_nm1;\n"
         "    }\n"
+        "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "    for (uint n = N + lid; n < L; n += 256u) { sm_re[n] = 0.0f; sm_im[n] = 0.0f; }\n"
+        "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
         "    tg_fft_complex(sm_re, sm_im, L, false, lid);\n"
         "    ulong qb = ulong(d_loc) * ulong(L);\n"
         "    for (uint k = lid; k < L; k += 256u) {\n"
@@ -3310,10 +3318,11 @@ static NSString *mcmc_metal_source(void)
         "    device atomic<float> *qsum [[buffer(3)]],\n"
         "    device atomic<uint> *dim_nf [[buffer(4)]],\n"
         "    uint2 tgid [[threadgroup_position_in_grid]],\n"
-        "    uint lid [[thread_index_in_threadgroup]]) {\n"
+        "    uint lid [[thread_index_in_threadgroup]],\n"
+        "    uint sg_i [[thread_index_in_simdgroup]],\n"
+        "    uint sg_id [[simdgroup_index_in_threadgroup]]) {\n"
         "    threadgroup float sm_re[4096];\n"
         "    threadgroup float sm_im[4096];\n"
-        "    threadgroup float2 rd0[256];\n"
         "    uint d_loc = tgid.x;\n"
         "    uint c = tgid.y;\n"
         "    if (d_loc >= P.d_count || c >= P.n_chains) return;\n"
@@ -3336,13 +3345,17 @@ static NSString *mcmc_metal_source(void)
         "            else sm_im[half_idx] = v;\n"
         "        }\n"
         "        if (nf != 0u) atomic_fetch_or_explicit(&dim_nf[d_loc], 1u, memory_order_relaxed);\n"
-        "        rd0[lid] = sm;\n"
-        "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
-        "        for (uint st = 128u; st > 0u; st >>= 1u) {\n"
-        "            if (lid < st) rd0[lid] = dd_add2(rd0[lid], rd0[lid + st]);\n"
-        "            threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "        sm = simd_dd_sum(sm);\n"
+        "        // half_idx <= 2047 (since N <= 4096), so [4064..4079] is unused until zero-pad.\n"
+        "        if (sg_i == 0u) {\n"
+        "            sm_re[4064u + sg_id * 2u + 0u] = sm.x;\n"
+        "            sm_re[4064u + sg_id * 2u + 1u] = sm.y;\n"
         "        }\n"
-        "        float mean_h = (rd0[0].x + rd0[0].y) / float(N);\n"
+        "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "        float2 tm = (sg_i < 8u) ? float2(sm_re[4064u + sg_i * 2u], sm_re[4064u + sg_i * 2u + 1u]) : float2(0.0f, 0.0f);\n"
+        "        tm = simd_dd_sum(tm);\n"
+        "        float mean_h = simd_broadcast(tm.x + tm.y, 0) / float(N);\n"
+        "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
         "        float2 ss = float2(0.0f, 0.0f);\n"
         "        for (uint idx = lid; idx < 4096u; idx += 256u) {\n"
         "            uint n0 = idx << 1u;\n"
@@ -3354,17 +3367,23 @@ static NSString *mcmc_metal_source(void)
         "            if (n0 < N) ss = dd_add(ss, x0 * x0);\n"
         "            if (n1 < N) ss = dd_add(ss, x1 * x1);\n"
         "        }\n"
-        "        rd0[lid] = ss;\n"
+        "        ss = simd_dd_sum(ss);\n"
         "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
-        "        for (uint st = 128u; st > 0u; st >>= 1u) {\n"
-        "            if (lid < st) rd0[lid] = dd_add2(rd0[lid], rd0[lid + st]);\n"
-        "            threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "        if (sg_i == 0u) {\n"
+        "            sm_re[4064u + sg_id * 2u + 0u] = ss.x;\n"
+        "            sm_re[4064u + sg_id * 2u + 1u] = ss.y;\n"
         "        }\n"
+        "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "        float2 tv = (sg_i < 8u) ? float2(sm_re[4064u + sg_i * 2u], sm_re[4064u + sg_i * 2u + 1u]) : float2(0.0f, 0.0f);\n"
+        "        tv = simd_dd_sum(tv);\n"
         "        if (lid == 0u) {\n"
         "            ulong mv_b = (ulong(d_loc) * ulong(P.n_chains) + ulong(c)) * 4ul + ulong(h) * 2ul;\n"
         "            chain_mv[mv_b + 0ul] = mean_h;\n"
-        "            chain_mv[mv_b + 1ul] = (rd0[0].x + rd0[0].y) / float(N - 1u);\n"
+        "            chain_mv[mv_b + 1ul] = (tv.x + tv.y) / float(N - 1u);\n"
         "        }\n"
+        "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "        if (lid < 16u) sm_re[4064u + lid] = 0.0f;\n"
+        "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
         "        tg_fft_complex(sm_re, sm_im, 4096u, false, lid);\n"
         "        if (lid == 0u) {\n"
         "            float zr = sm_re[0], zi = sm_im[0];\n"
@@ -5193,15 +5212,20 @@ bm_status bm_gpu_mcmc_hmc_f32(bm_gpu_mcmc *ctx, const bm_mcmc_model_desc *model,
                 acc_s += (double)st_ptr[(size_t)i * 4u + 0u];
                 step_s += (double)st_ptr[(size_t)i * 4u + 1u];
                 dh_s += (double)st_ptr[(size_t)i * 4u + 2u];
-                div_s += (uint32_t)llround((double)st_ptr[(size_t)i * 4u + 3u]);
+                const double dv = (double)st_ptr[(size_t)i * 4u + 3u];
+                if (isfinite(dv) && dv > 0.0 && dv < 4.2e9) {
+                    div_s += (uint32_t)llround(dv);
+                }
             }
-            const double total_draws = (double)C * (double)params->n_draws;
+            const uint64_t total_draws_u64 =
+                (uint64_t)C * (uint64_t)params->n_draws;
+            const double total_draws = (double)total_draws_u64;
             info->mean_accept_prob = acc_s / (double)C;
             info->mean_step_size = step_s / (double)C;
             info->mean_abs_energy_err =
                 total_draws > 0.0 ? (dh_s / total_draws) : 0.0;
             info->divergent_transitions = div_s;
-            info->status_flag = (div_s == (uint32_t)total_draws)
+            info->status_flag = ((uint64_t)div_s >= total_draws_u64)
                                     ? BM_MCMC_STATUS_BREAKDOWN
                                     : BM_MCMC_STATUS_OK;
             info->gpu_ns = gpu_ns;
@@ -5626,10 +5650,15 @@ bm_status bm_gpu_mcmc_nuts_f32(bm_gpu_mcmc *ctx,
                 acc_s += (double)st_ptr[(size_t)i * 5u + 0u];
                 dep_s += (double)st_ptr[(size_t)i * 5u + 1u];
                 stp_s += (double)st_ptr[(size_t)i * 5u + 2u];
-                div_s += (uint32_t)llround((double)st_ptr[(size_t)i * 5u + 3u]);
+                const double dv = (double)st_ptr[(size_t)i * 5u + 3u];
+                if (isfinite(dv) && dv > 0.0 && dv < 4.2e9) {
+                    div_s += (uint32_t)llround(dv);
+                }
                 eps_s += (double)st_ptr[(size_t)i * 5u + 4u];
             }
-            const double total_draws = (double)C * (double)params->n_draws;
+            const uint64_t total_draws_u64 =
+                (uint64_t)C * (uint64_t)params->n_draws;
+            const double total_draws = (double)total_draws_u64;
             info->mean_accept_prob = acc_s / (double)C;
             info->mean_tree_depth =
                 total_draws > 0.0 ? (dep_s / total_draws) : 0.0;
@@ -5637,7 +5666,7 @@ bm_status bm_gpu_mcmc_nuts_f32(bm_gpu_mcmc *ctx,
                 total_draws > 0.0 ? (stp_s / total_draws) : 0.0;
             info->mean_step_size = eps_s / (double)C;
             info->divergent_transitions = div_s;
-            info->status_flag = (div_s == (uint32_t)total_draws)
+            info->status_flag = ((uint64_t)div_s >= total_draws_u64)
                                     ? BM_MCMC_STATUS_BREAKDOWN
                                     : BM_MCMC_STATUS_OK;
             info->gpu_ns = gpu_ns;
@@ -6015,16 +6044,26 @@ bm_status bm_gpu_mcmc_svgd_f32(bm_gpu_mcmc *ctx,
             if (g_m > 0u && g_m < M) {
                 BmMcmcScratch *sc = ctx->sync_scratch;
                 const size_t md_bytes = (size_t)M * (size_t)D * sizeof(float);
+                const size_t md_aligned = (md_bytes + 127u) & ~(size_t)127u;
                 const size_t m_bytes = (size_t)M * sizeof(float);
                 const size_t d_bytes = (size_t)D * sizeof(float);
                 const int use_flash = (D <= 128u && M >= 32u);
+                if (!check_tg_fit(ctx->cache->svgd_eval, 128u) ||
+                    !check_tg_fit(ctx->cache->svgd_h_mean, 256u) ||
+                    !check_tg_fit(ctx->cache->svgd_prep_xv, 128u) ||
+                    (use_flash && !check_tg_fit(ctx->cache->svgd_flash, 128u)) ||
+                    (!use_flash &&
+                     !check_tg_fit(ctx->cache->svgd_generic, 128u))) {
+                    pthread_mutex_unlock(&ctx->lock);
+                    return BM_ERR_UNSUPPORTED;
+                }
                 if (!ensure_sh(sc, ctx->dev, MCMC_SC_SH_STAT,
-                               md_bytes * 2u + 256u) || // X_cur + V_cur
+                               md_aligned + md_bytes + 128u) || // V_cur + X_ping (128B aligned)
                     !ensure_sh(sc, ctx->dev, MCMC_SC_SH_META,
-                               64u + (ac == nil &&
-                                              params->opt != BM_MCMC_SVGD_OPT_SGD
-                                          ? md_bytes
-                                          : 64u)) ||
+                               128u + (ac == nil &&
+                                               params->opt != BM_MCMC_SVGD_OPT_SGD
+                                           ? md_bytes
+                                           : 128u)) ||
                     !ensure_sh(sc, ctx->dev, MCMC_SC_SH_EXTRA, md_bytes) ||
                     !ensure_priv(sc, ctx->dev, MCMC_SC_PRIV_1, md_bytes) ||
                     !ensure_priv(sc, ctx->dev, MCMC_SC_PRIV_2, m_bytes) ||
@@ -6035,18 +6074,18 @@ bm_status bm_gpu_mcmc_svgd_f32(bm_gpu_mcmc *ctx,
                     pthread_mutex_unlock(&ctx->lock);
                     return BM_ERR_MEMORY;
                 }
-                // Shared buffers:
-                // sh[0]: [0..md_bytes) = V_buf, [md_bytes..2*md_bytes) = X_ping
-                // sh[1]: [0..15] meta, [16..19] phi2, [32..35] nf, [64..] acc
+                // Shared buffers (strictly 128-byte cache-line separated):
+                // sh[0]: [0..md_bytes) = V_buf, [md_aligned..] = X_ping
+                // sh[1]: [0..15] meta, [16..19] phi2, [32..35] nf, [128..] acc
                 // sh[2]: X_pong
                 id<MTLBuffer> v_sh = sc->_sh[MCMC_SC_SH_STAT];
                 id<MTLBuffer> meta_sh = sc->_sh[MCMC_SC_SH_META];
                 id<MTLBuffer> xpong_sh = sc->_sh[MCMC_SC_SH_EXTRA];
                 id<MTLBuffer> acc_use = ac != nil ? ac : meta_sh;
-                const size_t acc_off_use = ac != nil ? 0u : 64u;
-                memset(meta_sh.contents, 0, 64u);
+                const size_t acc_off_use = ac != nil ? 0u : 128u;
+                memset(meta_sh.contents, 0, 128u);
                 if (ac == nil && params->opt != BM_MCMC_SVGD_OPT_SGD) {
-                    memset((uint8_t *)meta_sh.contents + 64u, 0, md_bytes);
+                    memset((uint8_t *)meta_sh.contents + 128u, 0, md_bytes);
                 }
                 double total_gpu_ns = 0.0;
                 double last_cpu_phi2 = 0.0;
@@ -6073,7 +6112,7 @@ bm_status bm_gpu_mcmc_svgd_f32(bm_gpu_mcmc *ctx,
                         x_in_off = 0u;
                     } else if ((it & 1u) == 1u) {
                         x_in = v_sh;
-                        x_in_off = md_bytes;
+                        x_in_off = md_aligned;
                     } else {
                         x_in = xpong_sh;
                         x_in_off = 0u;
@@ -6083,7 +6122,7 @@ bm_status bm_gpu_mcmc_svgd_f32(bm_gpu_mcmc *ctx,
                         x_out_off = 0u;
                     } else if ((it & 1u) == 0u) {
                         x_out = v_sh;
-                        x_out_off = md_bytes;
+                        x_out_off = md_aligned;
                     } else {
                         x_out = xpong_sh;
                         x_out_off = 0u;
@@ -6103,6 +6142,10 @@ bm_status bm_gpu_mcmc_svgd_f32(bm_gpu_mcmc *ctx,
                     }
                     id<MTLComputeCommandEncoder> e1 =
                         [cb1 computeCommandEncoder];
+                    if (e1 == nil) {
+                        pthread_mutex_unlock(&ctx->lock);
+                        return BM_ERR_METAL;
+                    }
                     [e1 setComputePipelineState:ctx->cache->svgd_eval];
                     [e1 setBytes:&sp length:sizeof sp atIndex:0u];
                     [e1 setBuffer:rm.mu offset:rm.mu_off atIndex:1u];
@@ -6170,6 +6213,10 @@ bm_status bm_gpu_mcmc_svgd_f32(bm_gpu_mcmc *ctx,
                     }
                     id<MTLComputeCommandEncoder> e2 =
                         [cb2 computeCommandEncoder];
+                    if (e2 == nil) {
+                        pthread_mutex_unlock(&ctx->lock);
+                        return BM_ERR_METAL;
+                    }
                     if (use_flash) {
                         [e2 setComputePipelineState:ctx->cache->svgd_flash];
                         [e2 setBytes:&sp length:sizeof sp atIndex:0u];
@@ -6429,7 +6476,7 @@ static bm_status validate_pt_buffers(
     int priv = rm->any_private || is_private_buf(b_buf) ||
                is_private_buf(st_buf) || is_private_buf(qi_buf) ||
                is_private_buf(qf_buf) || is_private_buf(cd_buf) ||
-               is_private_buf(ac_buf) || (swb > 0u && is_private_buf(sw_buf)) ||
+               is_private_buf(ac_buf) || is_private_buf(sw_buf) ||
                is_private_buf(sm_buf);
     if (any_priv_out != NULL) *any_priv_out = priv;
     return BM_OK;
@@ -7332,8 +7379,18 @@ bm_status bm_gpu_mcmc_diagnostics_f32(bm_gpu_mcmc *ctx, void *draws_buf,
             pthread_mutex_unlock(&ctx->lock);
             return BM_ERR_METAL;
         }
+        const int need_priv_sum =
+            (info != NULL && (is_private_buf(rh) || is_private_buf(es)));
+        id<MTLBuffer> sum_sh = nil;
+        if (need_priv_sum) {
+            if (!ensure_sh(ctx->sync_scratch, ctx->dev, MCMC_SC_SH_META, 64u)) {
+                pthread_mutex_unlock(&ctx->lock);
+                return BM_ERR_MEMORY;
+            }
+            sum_sh = ctx->sync_scratch->_sh[MCMC_SC_SH_META];
+        }
         st = encode_diag_range_internal(ctx, cb, ctx->sync_scratch, dr, 0u, rh,
-                                        0u, es, 0u, mn, 0u, vr, 0u, nil, 0u,
+                                        0u, es, 0u, mn, 0u, vr, 0u, sum_sh, 0u,
                                         params, 0u, g_d);
         if (st != BM_OK) {
             pthread_mutex_unlock(&ctx->lock);
@@ -7397,7 +7454,8 @@ bm_status bm_gpu_mcmc_diagnostics_f32(bm_gpu_mcmc *ctx, void *draws_buf,
         if (st == BM_OK && info != NULL) {
             double mr = 0.0, me = INFINITY;
             uint32_t nf = 0u;
-            if (!is_private_buf(rh) && !is_private_buf(es)) {
+            uint32_t sflag = BM_MCMC_STATUS_OK;
+            if (!need_priv_sum) {
                 const float *rp = (const float *)rh.contents;
                 const float *ep = (const float *)es.contents;
                 for (uint32_t d = 0u; d < D; d++) {
@@ -7408,14 +7466,20 @@ bm_status bm_gpu_mcmc_diagnostics_f32(bm_gpu_mcmc *ctx, void *draws_buf,
                         if ((double)ep[d] < me) me = (double)ep[d];
                     }
                 }
+                sflag = nf != 0u
+                            ? BM_MCMC_STATUS_BREAKDOWN
+                            : (mr > 0.0 && mr <= 1.05
+                                   ? BM_MCMC_STATUS_CONVERGED
+                                   : BM_MCMC_STATUS_OK);
+            } else {
+                const uint32_t *su = (const uint32_t *)sum_sh.contents;
+                nf = su[0];
+                sflag = su[3];
             }
             info->max_rhat = mr;
             info->min_ess = isfinite(me) ? me : 0.0;
             info->n_nonfinite = nf;
-            info->status_flag =
-                nf != 0u ? BM_MCMC_STATUS_BREAKDOWN
-                         : (mr > 0.0 && mr <= 1.05 ? BM_MCMC_STATUS_CONVERGED
-                                                   : BM_MCMC_STATUS_OK);
+            info->status_flag = sflag;
             info->gpu_ns = gpu_ns;
         }
         pthread_mutex_unlock(&ctx->lock);
