@@ -989,10 +989,53 @@ static void pot_batch_worker(void *ctx, uint32_t part)
     }
 }
 
+static inline float32x4_t mcmc_expf_neg_neon4(float32x4_t x)
+{
+    const uint32x4_t under = vcleq_f32(x, vdupq_n_f32(-87.3365478515625f));
+    const float32x4_t xc = vmaxq_f32(x, vdupq_n_f32(-87.0f));
+    const float32x4_t kf = vrndnq_f32(vmulq_n_f32(xc, 1.4426950408889634f));
+    float32x4_t r = vfmaq_n_f32(xc, kf, -0.693145751953125f);
+    r = vfmaq_n_f32(r, kf, -1.428606765330187e-6f);
+    float32x4_t p = vdupq_n_f32(1.9841269841269841e-4f);
+    p = vfmaq_f32(vdupq_n_f32(1.3888888888888889e-3f), p, r);
+    p = vfmaq_f32(vdupq_n_f32(8.3333333333333332e-3f), p, r);
+    p = vfmaq_f32(vdupq_n_f32(4.1666666666666664e-2f), p, r);
+    p = vfmaq_f32(vdupq_n_f32(1.6666666666666666e-1f), p, r);
+    p = vfmaq_f32(vdupq_n_f32(0.5f), p, r);
+    p = vfmaq_f32(vaddq_f32(r, vdupq_n_f32(1.0f)), p, vmulq_f32(r, r));
+    const int32x4_t k = vaddq_s32(vcvtq_s32_f32(kf), vdupq_n_s32(127));
+    const float32x4_t sc =
+        vreinterpretq_f32_u32(vshlq_n_u32(vreinterpretq_u32_s32(k), 23));
+    return vbslq_f32(under, vdupq_n_f32(0.0f), vmulq_f32(p, sc));
+}
+
+static inline float32x4_t mcmc_log1pf_pos01_neon4(float32x4_t e)
+{
+    const float32x4_t one = vdupq_n_f32(1.0f);
+    float32x4_t tp = vfmaq_n_f32(vdupq_n_f32(0.3333333333f), e, -0.25f);
+    tp = vfmaq_f32(vdupq_n_f32(-0.5f), e, tp);
+    tp = vfmaq_f32(one, e, tp);
+    const float32x4_t small_l = vmulq_f32(e, tp);
+
+    float32x4_t m = vaddq_f32(one, e);
+    const uint32x4_t hi = vcgeq_f32(m, vdupq_n_f32(1.4142135623730951f));
+    m = vbslq_f32(hi, vmulq_n_f32(m, 0.5f), m);
+    const float32x4_t t = vdivq_f32(vsubq_f32(m, one), vaddq_f32(m, one));
+    const float32x4_t s = vmulq_f32(t, t);
+    float32x4_t lp = vfmaq_n_f32(vdupq_n_f32(0.1428571429f), s, 0.1111111111f);
+    lp = vfmaq_f32(vdupq_n_f32(0.2f), s, lp);
+    lp = vfmaq_f32(vdupq_n_f32(0.3333333333f), s, lp);
+    const float32x4_t two_t = vaddq_f32(t, t);
+    const float32x4_t lm = vfmaq_f32(two_t, vmulq_f32(two_t, s), lp);
+    const float32x4_t big_l =
+        vbslq_f32(hi, vaddq_f32(lm, vdupq_n_f32(0.6931471805599453f)), lm);
+    const uint32x4_t is_small = vcltq_f32(e, vdupq_n_f32(1e-2f));
+    return vbslq_f32(is_small, small_l, big_l);
+}
+
 typedef struct logreg_act_job {
-    const float *Z;   // [nb, C]
+    float *Z;         // [C, nb] row-major, overwritten in-place with R = sig(Z) - y
     const float *y;   // [nb]
-    float *R_T;       // [C, nb]
     double *U_acc;    // [C]
     uint32_t nb;
     uint32_t C;
@@ -1005,19 +1048,54 @@ static void logreg_act_worker(void *ctx, uint32_t part)
     const uint32_t c0 = (uint32_t)(((uint64_t)j->C * part) / j->n_parts);
     const uint32_t c1 = (uint32_t)(((uint64_t)j->C * (part + 1u)) / j->n_parts);
     const uint32_t nb = j->nb;
-    const uint32_t C = j->C;
+    const float *y = j->y;
+    const float32x4_t zero = vdupq_n_f32(0.0f);
+    const float32x4_t one = vdupq_n_f32(1.0f);
+    const uint32x4_t abs_mask = vdupq_n_u32(0x7FFFFFFFu);
+    const uint32x4_t inf_bits = vdupq_n_u32(0x7F800000u);
+
     for (uint32_t c = c0; c < c1; c++) {
-        double acc = j->U_acc[c];
-        float *rt_row = j->R_T + (size_t)c * nb;
-        for (uint32_t r = 0u; r < nb; r++) {
-            const float z = j->Z[(size_t)r * C + c];
+        float *zrow = j->Z + (size_t)c * nb;
+        float64x2_t acc_v = vdupq_n_f64(0.0);
+        double acc_s = j->U_acc[c];
+        uint32_t r = 0u;
+        for (; r + 4u <= nb; r += 4u) {
+            const float32x4_t vz = vld1q_f32(zrow + r);
+            const uint32x4_t fin = vcltq_u32(
+                vandq_u32(vreinterpretq_u32_f32(vz), abs_mask), inf_bits);
+            if (vminvq_u32(fin) != 0u) {
+                const float32x4_t vy = vld1q_f32(y + r);
+                const float32x4_t az = vabsq_f32(vz);
+                const float32x4_t ve = mcmc_expf_neg_neon4(vnegq_f32(az));
+                const float32x4_t inv1pe = vdivq_f32(one, vaddq_f32(one, ve));
+                const float32x4_t vsig = vbslq_f32(
+                    vcgeq_f32(vz, zero), inv1pe, vmulq_f32(ve, inv1pe));
+                const float32x4_t vsp =
+                    vaddq_f32(vmaxq_f32(vz, zero), mcmc_log1pf_pos01_neon4(ve));
+                const float32x4_t vloss = vmlsq_f32(vsp, vy, vz);
+                acc_v = vaddq_f64(acc_v, vcvt_f64_f32(vget_low_f32(vloss)));
+                acc_v = vaddq_f64(acc_v, vcvt_f64_f32(vget_high_f32(vloss)));
+                vst1q_f32(zrow + r, vsubq_f32(vsig, vy));
+            } else {
+                for (uint32_t u = 0u; u < 4u; u++) {
+                    const float z = zrow[r + u];
+                    float sp, sig;
+                    mcmc_softplus_sigmoid(z, &sp, &sig);
+                    const float yr = y[r + u];
+                    acc_s += (double)(sp - yr * z);
+                    zrow[r + u] = sig - yr;
+                }
+            }
+        }
+        for (; r < nb; r++) {
+            const float z = zrow[r];
             float sp, sig;
             mcmc_softplus_sigmoid(z, &sp, &sig);
-            const float yr = j->y[r];
-            acc += (double)(sp - yr * z);
-            rt_row[r] = sig - yr;
+            const float yr = y[r];
+            acc_s += (double)(sp - yr * z);
+            zrow[r] = sig - yr;
         }
-        j->U_acc[c] = acc;
+        j->U_acc[c] = acc_s + vaddvq_f64(acc_v);
     }
 }
 
@@ -1043,82 +1121,147 @@ static void vec_add_worker(void *ctx, uint32_t part)
     }
 }
 
-static bm_status eval_potential_batch_fast(
-    const bm_mcmc_model_desc *m, const bm_mcmc_cpu_model *d, uint32_t C,
-    const float *Q, float *U_out, float *G_out, uint32_t threads)
+static void transpose_f32_blocked(const float *src, float *dst, uint32_t rows,
+                                  uint32_t cols)
+{
+    for (uint32_t r0 = 0u; r0 < rows; r0 += 32u) {
+        const uint32_t r1 = (rows - r0 < 32u) ? rows : (r0 + 32u);
+        for (uint32_t c0 = 0u; c0 < cols; c0 += 32u) {
+            const uint32_t c1 = (cols - c0 < 32u) ? cols : (c0 + 32u);
+            for (uint32_t r = r0; r < r1; r++) {
+                const float *srow = src + (size_t)r * cols;
+                for (uint32_t c = c0; c < c1; c++) {
+                    dst[(size_t)c * rows + r] = srow[c];
+                }
+            }
+        }
+    }
+}
+
+static bm_status eval_potential_batch_ex(
+    const bm_mcmc_model_desc *m, const bm_mcmc_cpu_model *d,
+    const float *x_t_opt, uint32_t C, const float *Q, float *U_out,
+    double *U_out_f64, float *G_out, uint32_t threads)
 {
     const uint32_t D = m->dim;
     if (m->kind == BM_MCMC_MODEL_BAYES_LOGREG && C >= 16u && m->n_data >= 64u &&
         D >= 16u && G_out != NULL && bm_sme_present()) {
         const uint32_t N = m->n_data;
         const float pp = m->prior_prec;
-        uint32_t nb = (uint32_t)(524288u / (C > 0u ? C : 1u));
-        if (nb < 64u) nb = 64u;
-        if (nb > 1024u) nb = 1024u;
-        if (nb > N) nb = N;
+        const size_t cn_bytes = (size_t)C * (size_t)N * sizeof(float);
+        const int single_pass = (cn_bytes <= (24u * 1024u * 1024u));
+        uint32_t nb = N;
+        if (!single_pass) {
+            nb = (uint32_t)((12u * 1024u * 1024u) /
+                            ((size_t)C * sizeof(float)));
+            if (nb < 64u) nb = 64u;
+            if (nb > N) nb = N;
+        }
 
-        const size_t qt_f = (size_t)D * C;
-        const size_t zb_f = (size_t)nb * C;
-        const size_t gt_f = (size_t)C * D;
-        const size_t need_bytes = (qt_f + 2u * zb_f + gt_f) * sizeof(float) +
+        const size_t zb_f = (size_t)C * nb;
+        const size_t xt_need_f =
+            (x_t_opt == NULL) ? (size_t)D * N
+                              : (single_pass ? 0u : (size_t)D * nb);
+        const size_t gt_f = single_pass ? 0u : (size_t)C * D;
+        const size_t need_bytes = (zb_f + xt_need_f + gt_f) * sizeof(float) +
                                   (size_t)C * sizeof(double) + 128u;
         int slot = -1;
         uint8_t *raw = (uint8_t *)mcmc_scratch_borrow(need_bytes, &slot);
         if (raw == NULL) {
             return BM_ERR_MEMORY;
         }
-        float *Q_T = (float *)raw;
-        float *Z_blk = Q_T + qt_f;
-        float *R_T = Z_blk + zb_f;
-        float *G_tmp = R_T + zb_f;
+        float *Z_blk = (float *)raw;
+        float *X_T_ws = Z_blk + zb_f;
+        float *G_tmp = X_T_ws + xt_need_f;
         uintptr_t uptr = (uintptr_t)(G_tmp + gt_f);
         uptr = (uptr + 7u) & ~(uintptr_t)7u;
         double *U_acc = (double *)uptr;
 
-        for (uint32_t c = 0u; c < C; c++) {
-            const float *qc = Q + (size_t)c * D;
-            float *gc = G_out + (size_t)c * D;
-            double q2 = 0.0;
-            for (uint32_t j = 0u; j < D; j++) {
-                const float v = qc[j];
-                Q_T[(size_t)j * C + c] = v;
-                gc[j] = pp * v;
-                q2 += (double)v * (double)v;
-            }
-            U_acc[c] = 0.5 * (double)pp * q2;
+        const float *X_T_full = x_t_opt;
+        if (X_T_full == NULL) {
+            transpose_f32_blocked(d->x_data, X_T_ws, N, D);
+            X_T_full = X_T_ws;
         }
 
         const uint32_t act_nt = resolve_threads(threads, C, 4u);
-        const uint32_t add_nt = resolve_threads(threads, (size_t)C * D, 4096u);
         bm_status st = BM_OK;
-        for (uint32_t i0 = 0u; i0 < N; i0 += nb) {
-            const uint32_t cur_nb = (N - i0 < nb) ? (N - i0) : nb;
-            const float *X_blk = d->x_data + (size_t)i0 * D;
-            st = bm_sme_sgemm(cur_nb, C, D, X_blk, Q_T, Z_blk, threads);
-            if (st != BM_OK) {
-                break;
+        if (single_pass) {
+            memset(U_acc, 0, (size_t)C * sizeof(double));
+            st = bm_sme_sgemm(C, N, D, Q, X_T_full, Z_blk, threads);
+            if (st == BM_OK) {
+                logreg_act_job aj = {Z_blk, d->y_data, U_acc, N, C, act_nt};
+                if (act_nt <= 1u) {
+                    logreg_act_worker(&aj, 0u);
+                } else {
+                    bm_sme_pool_run(logreg_act_worker, &aj, act_nt);
+                }
+                st = bm_sme_sgemm(C, D, N, Z_blk, d->x_data, G_out, threads);
             }
-            logreg_act_job aj = {Z_blk, d->y_data + i0, R_T, U_acc, cur_nb, C,
-                                 act_nt};
-            if (act_nt <= 1u) {
-                logreg_act_worker(&aj, 0u);
-            } else {
-                bm_sme_pool_run(logreg_act_worker, &aj, act_nt);
+            if (st == BM_OK) {
+                for (uint32_t c = 0u; c < C; c++) {
+                    const float *qc = Q + (size_t)c * D;
+                    float *gc = G_out + (size_t)c * D;
+                    double q2 = 0.0;
+                    for (uint32_t j = 0u; j < D; j++) {
+                        const float v = qc[j];
+                        gc[j] = fmaf(pp, v, gc[j]);
+                        q2 += (double)v * (double)v;
+                    }
+                    const double tot_u = U_acc[c] + 0.5 * (double)pp * q2;
+                    if (U_out != NULL) U_out[c] = (float)tot_u;
+                    if (U_out_f64 != NULL) U_out_f64[c] = tot_u;
+                }
             }
-            st = bm_sme_sgemm(C, D, cur_nb, R_T, X_blk, G_tmp, threads);
-            if (st != BM_OK) {
-                break;
-            }
-            vec_add_job vj = {G_out, G_tmp, (size_t)C * D, add_nt};
-            if (add_nt <= 1u) {
-                vec_add_worker(&vj, 0u);
-            } else {
-                bm_sme_pool_run(vec_add_worker, &vj, add_nt);
-            }
-        }
-        if (st == BM_OK && U_out != NULL) {
+        } else {
             for (uint32_t c = 0u; c < C; c++) {
-                U_out[c] = (float)U_acc[c];
+                const float *qc = Q + (size_t)c * D;
+                float *gc = G_out + (size_t)c * D;
+                double q2 = 0.0;
+                for (uint32_t j = 0u; j < D; j++) {
+                    const float v = qc[j];
+                    gc[j] = pp * v;
+                    q2 += (double)v * (double)v;
+                }
+                U_acc[c] = 0.5 * (double)pp * q2;
+            }
+            const uint32_t add_nt =
+                resolve_threads(threads, (size_t)C * D, 4096u);
+            for (uint32_t i0 = 0u; i0 < N; i0 += nb) {
+                const uint32_t cur_nb = (N - i0 < nb) ? (N - i0) : nb;
+                const float *X_blk = d->x_data + (size_t)i0 * D;
+                float *xt_blk = X_T_ws;
+                if (x_t_opt != NULL) {
+                    for (uint32_t j = 0u; j < D; j++) {
+                        memcpy(xt_blk + (size_t)j * cur_nb,
+                               x_t_opt + (size_t)j * N + i0,
+                               (size_t)cur_nb * sizeof(float));
+                    }
+                } else {
+                    transpose_f32_blocked(X_blk, xt_blk, cur_nb, D);
+                }
+                st = bm_sme_sgemm(C, cur_nb, D, Q, xt_blk, Z_blk, threads);
+                if (st != BM_OK) break;
+                logreg_act_job aj = {Z_blk, d->y_data + i0, U_acc, cur_nb, C,
+                                     act_nt};
+                if (act_nt <= 1u) {
+                    logreg_act_worker(&aj, 0u);
+                } else {
+                    bm_sme_pool_run(logreg_act_worker, &aj, act_nt);
+                }
+                st = bm_sme_sgemm(C, D, cur_nb, Z_blk, X_blk, G_tmp, threads);
+                if (st != BM_OK) break;
+                vec_add_job vj = {G_out, G_tmp, (size_t)C * D, add_nt};
+                if (add_nt <= 1u) {
+                    vec_add_worker(&vj, 0u);
+                } else {
+                    bm_sme_pool_run(vec_add_worker, &vj, add_nt);
+                }
+            }
+            if (st == BM_OK) {
+                for (uint32_t c = 0u; c < C; c++) {
+                    if (U_out != NULL) U_out[c] = (float)U_acc[c];
+                    if (U_out_f64 != NULL) U_out_f64[c] = U_acc[c];
+                }
             }
         }
         mcmc_scratch_release(slot, raw);
@@ -1154,7 +1297,7 @@ static bm_status eval_potential_batch_fast(
             memcpy(R, Q, cd * sizeof(float));
         }
         bm_status st = bm_sme_sgemm(C, D, D, R, P_T, G_out, threads);
-        if (st == BM_OK && U_out != NULL) {
+        if (st == BM_OK && (U_out != NULL || U_out_f64 != NULL)) {
             for (uint32_t c = 0u; c < C; c++) {
                 const float *rc = R + (size_t)c * D;
                 const float *gc = G_out + (size_t)c * D;
@@ -1167,7 +1310,8 @@ static bm_status eval_potential_batch_fast(
                 for (; j < D; j++) {
                     acc = fmaf(rc[j], gc[j], acc);
                 }
-                U_out[c] = 0.5f * acc;
+                if (U_out != NULL) U_out[c] = 0.5f * acc;
+                if (U_out_f64 != NULL) U_out_f64[c] = 0.5 * (double)acc;
             }
         }
         mcmc_scratch_release(slot, sc);
@@ -1181,7 +1325,18 @@ static bm_status eval_potential_batch_fast(
     } else {
         bm_sme_pool_run(pot_batch_worker, &job, nt);
     }
+    if (U_out_f64 != NULL && U_out != NULL) {
+        for (uint32_t c = 0u; c < C; c++) U_out_f64[c] = (double)U_out[c];
+    }
     return BM_OK;
+}
+
+static bm_status eval_potential_batch_fast(
+    const bm_mcmc_model_desc *m, const bm_mcmc_cpu_model *d, uint32_t C,
+    const float *Q, float *U_out, float *G_out, uint32_t threads)
+{
+    return eval_potential_batch_ex(m, d, NULL, C, Q, U_out, NULL, G_out,
+                                   threads);
 }
 
 bm_status bm_cpu_mcmc_potential_f32(const bm_mcmc_model_desc *model,
@@ -1595,23 +1750,34 @@ static bm_status hmc_range_batched_sme(
     const float target_acc =
         par->target_accept == 0.0f ? 0.65f : par->target_accept;
 
-    const size_t n_floats = 5u * cd + 7u * (size_t)C;
-    float *buf = (float *)malloc(n_floats * sizeof(float));
-    if (buf == NULL) {
+    const size_t n_floats = 5u * cd + 5u * (size_t)C;
+    const size_t xt_floats =
+        (m->kind == BM_MCMC_MODEL_BAYES_LOGREG) ? ((size_t)D * m->n_data) : 0u;
+    const size_t total_bytes = (n_floats + xt_floats) * sizeof(float) +
+                               2u * (size_t)C * sizeof(double) + 16u;
+    uint8_t *raw = (uint8_t *)malloc(total_bytes);
+    if (raw == NULL) {
         return BM_ERR_MEMORY;
     }
+    float *buf = (float *)raw;
     float *q_cur = buf;
     float *g_cur = q_cur + cd;
     float *q_prop = g_cur + cd;
     float *p_mom = q_prop + cd;
     float *g_prop = p_mom + cd;
-    float *u_cur = g_prop + cd;
-    float *u_prop = u_cur + C;
-    float *ke0 = u_prop + C;
+    float *ke0 = g_prop + cd;
     float *dt_arr = ke0 + C;
     float *log_eps_bar = dt_arr + C;
     float *h_bar = log_eps_bar + C;
     float *chain_acc = h_bar + C;
+    float *x_t_pre = xt_floats > 0u ? (buf + n_floats) : NULL;
+    uintptr_t uptr = (uintptr_t)(buf + n_floats + xt_floats);
+    uptr = (uptr + 7u) & ~(uintptr_t)7u;
+    double *u_cur = (double *)uptr;
+    double *u_prop = u_cur + C;
+    if (x_t_pre != NULL) {
+        transpose_f32_blocked(d->x_data, x_t_pre, m->n_data, D);
+    }
 
     memcpy(q_cur, q_init + (size_t)c_start * D, cd * sizeof(float));
     const float mu_da = mcmc_logf(10.0f * par->step_size);
@@ -1623,10 +1789,10 @@ static bm_status hmc_range_batched_sme(
         chain_acc[i] = 0.0f;
     }
 
-    bm_status st = eval_potential_batch_fast(m, d, C, q_cur, u_cur, g_cur,
-                                             par->threads);
+    bm_status st = eval_potential_batch_ex(m, d, x_t_pre, C, q_cur, NULL,
+                                           u_cur, g_cur, par->threads);
     if (st != BM_OK) {
-        free(buf);
+        free(raw);
         return st;
     }
 
@@ -1658,10 +1824,10 @@ static bm_status hmc_range_batched_sme(
                     qp[j] = fmaf(dt, im * pm[j], qp[j]);
                 }
             }
-            st = eval_potential_batch_fast(m, d, C, q_prop, u_prop, g_prop,
-                                           par->threads);
+            st = eval_potential_batch_ex(m, d, x_t_pre, C, q_prop, NULL,
+                                         u_prop, g_prop, par->threads);
             if (st != BM_OK) {
-                free(buf);
+                free(raw);
                 return st;
             }
             const int last = (lf + 1u == par->n_leapfrog);
@@ -1677,9 +1843,11 @@ static bm_status hmc_range_batched_sme(
         for (uint32_t i = 0u; i < C; i++) {
             const uint32_t cid = c_start + i;
             const float ke1 = kinetic_energy(p_mom + (size_t)i * D, inv_mass, D);
-            const float h0 = u_cur[i] + ke0[i];
-            const float h1 = u_prop[i] + ke1;
-            const float dh = h1 - h0;
+            const double h1_d = u_prop[i] + (double)ke1;
+            const double dh_d = (u_prop[i] - u_cur[i]) +
+                                ((double)ke1 - (double)ke0[i]);
+            const float h1 = (float)h1_d;
+            const float dh = (float)dh_d;
             const int is_div = (!isfinite(h1) || !isfinite(dh) || dh > 1000.0f);
             float alpha = 0.0f;
             if (!is_div) {
@@ -1724,7 +1892,7 @@ static bm_status hmc_range_batched_sme(
                 const uint32_t di = s - par->n_warmup;
                 chain_acc[i] += alpha;
                 if (isfinite(dh)) {
-                    dh_sum += fabs((double)dh);
+                    dh_sum += fabs(dh_d);
                 }
                 if (is_div) {
                     div_cnt++;
@@ -1752,7 +1920,7 @@ static bm_status hmc_range_batched_sme(
     *step_sum_out = step_sum;
     *dh_sum_out = dh_sum;
     *div_out = div_cnt;
-    free(buf);
+    free(raw);
     return BM_OK;
 }
 
@@ -3364,15 +3532,31 @@ static void diag_range_worker(void *ctx, uint32_t part)
     const uint32_t M = 2u * C;
     const uint32_t half1_off = S - N;
 
+    // Block up to 32 contiguous dims (128B cache line) per DRAM scan of draws.
+    uint32_t tile_w = 32u;
+    if ((size_t)tile_w * (size_t)L * sizeof(double) > (2u * 1024u * 1024u)) {
+        size_t lim = (2u * 1024u * 1024u) / ((size_t)L * sizeof(double));
+        tile_w = (uint32_t)((lim / 4u) * 4u);
+        if (tile_w < 4u) tile_w = 4u;
+    }
+    if (tile_w > d1 - d0) {
+        tile_w = ((d1 - d0) + 3u) & ~3u;
+        if (tile_w > 32u) tile_w = 32u;
+    }
+
     float *re = (float *)malloc((size_t)L * 4u * sizeof(float));
     float *im = (float *)malloc((size_t)L * 4u * sizeof(float));
-    double *qsum = (double *)malloc((size_t)L * 4u * sizeof(double));
-    double *c_means = (double *)malloc((size_t)M * 4u * sizeof(double));
-    double *c_vars = (double *)malloc((size_t)M * 4u * sizeof(double));
-    if (re == NULL || im == NULL || qsum == NULL || c_means == NULL ||
-        c_vars == NULL) {
+    float *ctile0 = (float *)malloc((size_t)N * tile_w * sizeof(float));
+    float *ctile1 = (float *)malloc((size_t)N * tile_w * sizeof(float));
+    double *qsum = (double *)malloc((size_t)L * tile_w * sizeof(double));
+    double *c_means = (double *)malloc((size_t)M * tile_w * sizeof(double));
+    double *c_vars = (double *)malloc((size_t)M * tile_w * sizeof(double));
+    if (re == NULL || im == NULL || ctile0 == NULL || ctile1 == NULL ||
+        qsum == NULL || c_means == NULL || c_vars == NULL) {
         free(re);
         free(im);
+        free(ctile0);
+        free(ctile1);
         free(qsum);
         free(c_means);
         free(c_vars);
@@ -3384,22 +3568,32 @@ static void diag_range_worker(void *ctx, uint32_t part)
     double local_min_ess = INFINITY;
     uint32_t local_nf = 0u;
 
-    for (uint32_t db = d0; db < d1; db += 4u) {
-        const uint32_t w = (d1 - db >= 4u) ? 4u : (d1 - db);
-        uint32_t nf_dim[4] = {0u, 0u, 0u, 0u};
-        memset(qsum, 0, (size_t)L * 4u * sizeof(double));
+    for (uint32_t dblk = d0; dblk < d1; dblk += tile_w) {
+        const uint32_t cur_w =
+            (d1 - dblk >= tile_w) ? tile_w : (d1 - dblk);
+        const uint32_t n_grps = (cur_w + 3u) / 4u;
+        uint32_t nf_dim[32];
+        memset(nf_dim, 0, sizeof nf_dim);
+        memset(qsum, 0, (size_t)L * (size_t)n_grps * 4u * sizeof(double));
 
         for (uint32_t c = 0u; c < C; c++) {
             const float *chain_base = j->draws + (size_t)c * S * D;
-            double sum0[4] = {0.0, 0.0, 0.0, 0.0};
-            double sum1[4] = {0.0, 0.0, 0.0, 0.0};
+            double sum0[32], sum1[32];
+            memset(sum0, 0, cur_w * sizeof(double));
+            memset(sum1, 0, cur_w * sizeof(double));
+
+            // Single cache-line-coalesced DRAM pass over draws[c, 0..S-1, dblk..+cur_w].
             for (uint32_t n = 0u; n < N; n++) {
-                const float *p0 = chain_base + (size_t)n * D + db;
+                const float *p0 = chain_base + (size_t)n * D + dblk;
                 const float *p1 =
-                    chain_base + (size_t)(half1_off + n) * D + db;
-                for (uint32_t u = 0u; u < w; u++) {
+                    chain_base + (size_t)(half1_off + n) * D + dblk;
+                float *t0 = ctile0 + (size_t)n * cur_w;
+                float *t1 = ctile1 + (size_t)n * cur_w;
+                for (uint32_t u = 0u; u < cur_w; u++) {
                     const float v0 = p0[u];
                     const float v1 = p1[u];
+                    t0[u] = v0;
+                    t1[u] = v1;
                     if (!isfinite(v0) || !isfinite(v1)) {
                         nf_dim[u] = 1u;
                     }
@@ -3407,158 +3601,176 @@ static void diag_range_worker(void *ctx, uint32_t part)
                     sum1[u] += (double)v1;
                 }
             }
-            double m0[4], m1[4];
-            double ss0[4] = {0.0, 0.0, 0.0, 0.0};
-            double ss1[4] = {0.0, 0.0, 0.0, 0.0};
-            for (uint32_t u = 0u; u < w; u++) {
-                m0[u] = sum0[u] / (double)N;
-                m1[u] = sum1[u] / (double)N;
-                c_means[(size_t)(2u * c) * 4u + u] = m0[u];
-                c_means[(size_t)(2u * c + 1u) * 4u + u] = m1[u];
-            }
-            for (uint32_t n = 0u; n < N; n++) {
-                const float *p0 = chain_base + (size_t)n * D + db;
-                const float *p1 =
-                    chain_base + (size_t)(half1_off + n) * D + db;
-                float *rptr = re + (size_t)n * 4u;
-                float *iptr = im + (size_t)n * 4u;
-                for (uint32_t u = 0u; u < w; u++) {
-                    const double d_a = (double)p0[u] - m0[u];
-                    const double d_b = (double)p1[u] - m1[u];
-                    ss0[u] += d_a * d_a;
-                    ss1[u] += d_b * d_b;
-                    rptr[u] = (float)d_a;
-                    iptr[u] = (float)d_b;
-                }
-                for (uint32_t u = w; u < 4u; u++) {
-                    rptr[u] = 0.0f;
-                    iptr[u] = 0.0f;
-                }
-            }
-            for (uint32_t u = 0u; u < w; u++) {
-                c_vars[(size_t)(2u * c) * 4u + u] = ss0[u] / (double)(N - 1u);
-                c_vars[(size_t)(2u * c + 1u) * 4u + u] =
-                    ss1[u] / (double)(N - 1u);
-            }
-            memset(re + (size_t)N * 4u, 0, (size_t)(L - N) * 4u * sizeof(float));
-            memset(im + (size_t)N * 4u, 0, (size_t)(L - N) * 4u * sizeof(float));
 
-            // Pack both real halves a[n] + i * b[n] into one complex FFT.
-            fft_neon4(re, im, L, j->bitrev, j->tw_re, j->tw_im, 0);
-
-            for (uint32_t k = 0u; k < L; k++) {
-                const float *rk = re + (size_t)k * 4u;
-                const float *ik = im + (size_t)k * 4u;
-                double *qk = qsum + (size_t)k * 4u;
+            for (uint32_t g = 0u; g < n_grps; g++) {
+                const uint32_t g0 = g * 4u;
+                const uint32_t w = (cur_w - g0 >= 4u) ? 4u : (cur_w - g0);
+                double *cm_g = c_means + (size_t)g * M * 4u;
+                double *cv_g = c_vars + (size_t)g * M * 4u;
+                double *qs_g = qsum + (size_t)g * L * 4u;
+                double m0[4], m1[4];
+                double ss0[4] = {0.0, 0.0, 0.0, 0.0};
+                double ss1[4] = {0.0, 0.0, 0.0, 0.0};
                 for (uint32_t u = 0u; u < w; u++) {
-                    const double rv = (double)rk[u];
-                    const double iv = (double)ik[u];
-                    qk[u] += rv * rv + iv * iv;
+                    m0[u] = sum0[g0 + u] / (double)N;
+                    m1[u] = sum1[g0 + u] / (double)N;
+                    cm_g[(size_t)(2u * c) * 4u + u] = m0[u];
+                    cm_g[(size_t)(2u * c + 1u) * 4u + u] = m1[u];
+                }
+                for (uint32_t n = 0u; n < N; n++) {
+                    const float *t0 = ctile0 + (size_t)n * cur_w + g0;
+                    const float *t1 = ctile1 + (size_t)n * cur_w + g0;
+                    float *rptr = re + (size_t)n * 4u;
+                    float *iptr = im + (size_t)n * 4u;
+                    for (uint32_t u = 0u; u < w; u++) {
+                        const double d_a = (double)t0[u] - m0[u];
+                        const double d_b = (double)t1[u] - m1[u];
+                        ss0[u] += d_a * d_a;
+                        ss1[u] += d_b * d_b;
+                        rptr[u] = (float)d_a;
+                        iptr[u] = (float)d_b;
+                    }
+                    for (uint32_t u = w; u < 4u; u++) {
+                        rptr[u] = 0.0f;
+                        iptr[u] = 0.0f;
+                    }
+                }
+                for (uint32_t u = 0u; u < w; u++) {
+                    cv_g[(size_t)(2u * c) * 4u + u] = ss0[u] / (double)(N - 1u);
+                    cv_g[(size_t)(2u * c + 1u) * 4u + u] =
+                        ss1[u] / (double)(N - 1u);
+                }
+                memset(re + (size_t)N * 4u, 0,
+                       (size_t)(L - N) * 4u * sizeof(float));
+                memset(im + (size_t)N * 4u, 0,
+                       (size_t)(L - N) * 4u * sizeof(float));
+
+                // Pack both real halves a[n] + i * b[n] into one complex FFT.
+                fft_neon4(re, im, L, j->bitrev, j->tw_re, j->tw_im, 0);
+
+                for (uint32_t k = 0u; k < L; k++) {
+                    const float *rk = re + (size_t)k * 4u;
+                    const float *ik = im + (size_t)k * 4u;
+                    double *qk = qs_g + (size_t)k * 4u;
+                    for (uint32_t u = 0u; u < w; u++) {
+                        const double rv = (double)rk[u];
+                        const double iv = (double)ik[u];
+                        qk[u] += rv * rv + iv * iv;
+                    }
                 }
             }
         }
-
-        // Exact two-real power spectrum recovery:
-        // |A[k]|^2 + |B[k]|^2 = 0.5 * (|W[k]|^2 + |W[(L - k) % L]|^2).
-        for (uint32_t k = 0u; k < L; k++) {
-            const uint32_t km = (L - k) & (L - 1u);
-            const double *q0 = qsum + (size_t)k * 4u;
-            const double *q1 = qsum + (size_t)km * 4u;
-            float *rk = re + (size_t)k * 4u;
-            float *ik = im + (size_t)k * 4u;
-            for (uint32_t u = 0u; u < w; u++) {
-                rk[u] = (float)(0.5 * (q0[u] + q1[u]));
-                ik[u] = 0.0f;
-            }
-            for (uint32_t u = w; u < 4u; u++) {
-                rk[u] = 0.0f;
-                ik[u] = 0.0f;
-            }
-        }
-
-        // One inverse FFT recovers summed autocovariance across all 2C halves.
-        fft_neon4(re, im, L, j->bitrev, j->tw_re, j->tw_im, 1);
 
         const double inv_l_m_nm1 =
             1.0 / ((double)L * (double)M * (double)(N - 1u));
-        for (uint32_t u = 0u; u < w; u++) {
-            const uint32_t d = db + u;
-            if (nf_dim[u] != 0u) {
-                local_nf++;
-                j->rhat_out[d] = NAN;
-                j->ess_out[d] = NAN;
-                if (j->mean_out != NULL) j->mean_out[d] = NAN;
-                if (j->var_out != NULL) j->var_out[d] = NAN;
-                continue;
-            }
-            double grand_mean = 0.0;
-            double W = 0.0;
-            for (uint32_t m_idx = 0u; m_idx < M; m_idx++) {
-                grand_mean += c_means[(size_t)m_idx * 4u + u];
-                W += c_vars[(size_t)m_idx * 4u + u];
-            }
-            grand_mean /= (double)M;
-            W /= (double)M;
+        for (uint32_t g = 0u; g < n_grps; g++) {
+            const uint32_t g0 = g * 4u;
+            const uint32_t db = dblk + g0;
+            const uint32_t w = (cur_w - g0 >= 4u) ? 4u : (cur_w - g0);
+            const double *cm_g = c_means + (size_t)g * M * 4u;
+            const double *cv_g = c_vars + (size_t)g * M * 4u;
+            const double *qs_g = qsum + (size_t)g * L * 4u;
 
-            double b_ss = 0.0;
-            for (uint32_t m_idx = 0u; m_idx < M; m_idx++) {
-                const double dm = c_means[(size_t)m_idx * 4u + u] - grand_mean;
-                b_ss += dm * dm;
-            }
-            const double B = ((double)N / (double)(M - 1u)) * b_ss;
-            const double var_plus =
-                ((double)(N - 1u) / (double)N) * W + B / (double)N;
-
-            if (j->mean_out != NULL) j->mean_out[d] = (float)grand_mean;
-            if (j->var_out != NULL) j->var_out[d] = (float)var_plus;
-
-            double rhat = 1.0;
-            double ess = 0.0;
-            if (W > 0.0 && var_plus > 0.0) {
-                rhat = sqrt(var_plus / W);
-                const uint32_t max_pairs = N / 2u;
-                double sum_p = 0.0;
-                uint32_t accepted_pairs = 0u;
-                double rho1 = 0.0;
-                for (uint32_t k = 0u; k < max_pairs; k++) {
-                    const uint32_t l0 = 2u * k;
-                    const uint32_t l1 = 2u * k + 1u;
-                    const double ac0 =
-                        l0 == 0u ? W
-                                 : ((double)re[(size_t)l0 * 4u + u] *
-                                    inv_l_m_nm1);
-                    const double ac1 =
-                        (double)re[(size_t)l1 * 4u + u] * inv_l_m_nm1;
-                    const double r0 = 1.0 - (W - ac0) / var_plus;
-                    const double r1 = 1.0 - (W - ac1) / var_plus;
-                    if (k == 0u) {
-                        rho1 = r1;
-                    }
-                    const double pk = r0 + r1;
-                    if (pk <= 0.0) {
-                        break;
-                    }
-                    sum_p += pk;
-                    accepted_pairs++;
+            // Exact two-real power spectrum recovery:
+            // |A[k]|^2 + |B[k]|^2 = 0.5 * (|W[k]|^2 + |W[(L - k) % L]|^2).
+            for (uint32_t k = 0u; k < L; k++) {
+                const uint32_t km = (L - k) & (L - 1u);
+                const double *q0 = qs_g + (size_t)k * 4u;
+                const double *q1 = qs_g + (size_t)km * 4u;
+                float *rk = re + (size_t)k * 4u;
+                float *ik = im + (size_t)k * 4u;
+                for (uint32_t u = 0u; u < w; u++) {
+                    rk[u] = (float)(0.5 * (q0[u] + q1[u]));
+                    ik[u] = 0.0f;
                 }
-                double tau = accepted_pairs > 0u ? (-1.0 + 2.0 * sum_p)
-                                                 : (1.0 + 2.0 * rho1);
-                if (tau < 1e-6) {
-                    tau = 1e-6;
+                for (uint32_t u = w; u < 4u; u++) {
+                    rk[u] = 0.0f;
+                    ik[u] = 0.0f;
                 }
-                ess = ((double)M * (double)N) / tau;
-            } else if (W == 0.0 && B > 0.0) {
-                rhat = INFINITY;
-                ess = 0.0;
             }
 
-            j->rhat_out[d] = (float)rhat;
-            j->ess_out[d] = (float)ess;
-            if (isfinite(rhat) && rhat > local_max_rhat) {
-                local_max_rhat = rhat;
-            }
-            if (isfinite(ess) && ess < local_min_ess) {
-                local_min_ess = ess;
+            // One inverse FFT recovers summed autocovariance across all 2C halves.
+            fft_neon4(re, im, L, j->bitrev, j->tw_re, j->tw_im, 1);
+
+            for (uint32_t u = 0u; u < w; u++) {
+                const uint32_t d = db + u;
+                if (nf_dim[g0 + u] != 0u) {
+                    local_nf++;
+                    j->rhat_out[d] = NAN;
+                    j->ess_out[d] = NAN;
+                    if (j->mean_out != NULL) j->mean_out[d] = NAN;
+                    if (j->var_out != NULL) j->var_out[d] = NAN;
+                    continue;
+                }
+                double grand_mean = 0.0;
+                double W = 0.0;
+                for (uint32_t m_idx = 0u; m_idx < M; m_idx++) {
+                    grand_mean += cm_g[(size_t)m_idx * 4u + u];
+                    W += cv_g[(size_t)m_idx * 4u + u];
+                }
+                grand_mean /= (double)M;
+                W /= (double)M;
+
+                double b_ss = 0.0;
+                for (uint32_t m_idx = 0u; m_idx < M; m_idx++) {
+                    const double dm = cm_g[(size_t)m_idx * 4u + u] - grand_mean;
+                    b_ss += dm * dm;
+                }
+                const double B = ((double)N / (double)(M - 1u)) * b_ss;
+                const double var_plus =
+                    ((double)(N - 1u) / (double)N) * W + B / (double)N;
+
+                if (j->mean_out != NULL) j->mean_out[d] = (float)grand_mean;
+                if (j->var_out != NULL) j->var_out[d] = (float)var_plus;
+
+                double rhat = 1.0;
+                double ess = 0.0;
+                if (W > 0.0 && var_plus > 0.0) {
+                    rhat = sqrt(var_plus / W);
+                    const uint32_t max_pairs = N / 2u;
+                    double sum_p = 0.0;
+                    uint32_t accepted_pairs = 0u;
+                    double rho1 = 0.0;
+                    for (uint32_t k = 0u; k < max_pairs; k++) {
+                        const uint32_t l0 = 2u * k;
+                        const uint32_t l1 = 2u * k + 1u;
+                        const double ac0 =
+                            l0 == 0u ? W
+                                     : ((double)re[(size_t)l0 * 4u + u] *
+                                        inv_l_m_nm1);
+                        const double ac1 =
+                            (double)re[(size_t)l1 * 4u + u] * inv_l_m_nm1;
+                        const double r0 = 1.0 - (W - ac0) / var_plus;
+                        const double r1 = 1.0 - (W - ac1) / var_plus;
+                        if (k == 0u) {
+                            rho1 = r1;
+                        }
+                        const double pk = r0 + r1;
+                        if (pk <= 0.0) {
+                            break;
+                        }
+                        sum_p += pk;
+                        accepted_pairs++;
+                    }
+                    double tau = accepted_pairs > 0u ? (-1.0 + 2.0 * sum_p)
+                                                     : (1.0 + 2.0 * rho1);
+                    if (tau < 1e-6) {
+                        tau = 1e-6;
+                    }
+                    ess = ((double)M * (double)N) / tau;
+                } else if (W == 0.0 && B > 0.0) {
+                    rhat = INFINITY;
+                    ess = 0.0;
+                }
+
+                j->rhat_out[d] = (float)rhat;
+                j->ess_out[d] = (float)ess;
+                if (isfinite(rhat) && rhat > local_max_rhat) {
+                    local_max_rhat = rhat;
+                }
+                if (isfinite(ess) && ess < local_min_ess) {
+                    local_min_ess = ess;
+                }
             }
         }
     }
@@ -3569,6 +3781,8 @@ static void diag_range_worker(void *ctx, uint32_t part)
 
     free(re);
     free(im);
+    free(ctile0);
+    free(ctile1);
     free(qsum);
     free(c_means);
     free(c_vars);
