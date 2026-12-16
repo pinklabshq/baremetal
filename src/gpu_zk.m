@@ -70,7 +70,7 @@ bm_cpu_zk_poseidon2_merkle_reduce_top(bm_zk_fe256 *nodes, uint64_t level_n,
 #define ZK_HETERO_MAX_FRAC 0.96
 #define ZK_HETERO_CAL_CALLS 4u
 #define ZK_MSM_RADIX_TILE 2048u
-#define ZK_MSM_SUM_CHUNK 64u
+#define ZK_MSM_SUM_CHUNK 32u
 
 static void set_msg(char *msg, size_t sz, const char *text)
 {
@@ -240,14 +240,9 @@ static NSString *zk_field_ntt_metal_source(void)
         "};\n"
         "\n"
         "static inline uint mac_cc(uint a, uint b, uint x, uint y, thread uint &hi_out) {\n"
-        "    uint lo = a * b;\n"
-        "    uint hi = mulhi(a, b);\n"
-        "    lo += x;\n"
-        "    hi += uint(lo < x);\n"
-        "    lo += y;\n"
-        "    hi += uint(lo < y);\n"
-        "    hi_out = hi;\n"
-        "    return lo;\n"
+        "    ulong p = (ulong)a * (ulong)b + (ulong)x + (ulong)y;\n"
+        "    hi_out = (uint)(p >> 32);\n"
+        "    return (uint)p;\n"
         "}\n"
         "\n"
         "static inline fe32 fe_zero() {\n"
@@ -298,67 +293,51 @@ static NSString *zk_field_ntt_metal_source(void)
         "\n"
         "static inline fe32 fr_cond_sub(fe32 a) {\n"
         "    fe32 d;\n"
-        "    uint bw = 0u;\n"
+        "    ulong bw = 0ul;\n"
         "    for (int i = 0; i < 8; i++) {\n"
-        "        uint ai = a.w[i];\n"
-        "        uint mi = FR_MOD[i];\n"
-        "        uint sub1 = ai - mi;\n"
-        "        uint b1 = uint(ai < mi);\n"
-        "        uint sub2 = sub1 - bw;\n"
-        "        uint b2 = uint(sub1 < bw);\n"
-        "        d.w[i] = sub2;\n"
-        "        bw = b1 + b2;\n"
+        "        ulong ai = (ulong)a.w[i];\n"
+        "        ulong sub = (ulong)FR_MOD[i] + bw;\n"
+        "        d.w[i] = (uint)(ai - sub);\n"
+        "        bw = (ai < sub) ? 1ul : 0ul;\n"
         "    }\n"
         "    fe32 r;\n"
-        "    for (int i = 0; i < 8; i++) r.w[i] = (bw != 0u) ? a.w[i] : d.w[i];\n"
+        "    for (int i = 0; i < 8; i++) r.w[i] = (bw != 0ul) ? a.w[i] : d.w[i];\n"
         "    return r;\n"
         "}\n"
         "\n"
         "static inline fe32 fr_add(fe32 a, fe32 b) {\n"
         "    fe32 s;\n"
-        "    uint cy = 0u;\n"
+        "    ulong cy = 0ul;\n"
         "    for (int i = 0; i < 8; i++) {\n"
-        "        uint ai = a.w[i];\n"
-        "        uint sum1 = ai + b.w[i];\n"
-        "        uint c1 = uint(sum1 < ai);\n"
-        "        uint sum2 = sum1 + cy;\n"
-        "        uint c2 = uint(sum2 < sum1);\n"
-        "        s.w[i] = sum2;\n"
-        "        cy = c1 + c2;\n"
+        "        ulong sum = (ulong)a.w[i] + (ulong)b.w[i] + cy;\n"
+        "        s.w[i] = (uint)sum;\n"
+        "        cy = sum >> 32;\n"
         "    }\n"
         "    return fr_cond_sub(s);\n"
         "}\n"
         "\n"
         "static inline fe32 fr_sub(fe32 a, fe32 b) {\n"
         "    fe32 d;\n"
-        "    uint bw = 0u;\n"
+        "    ulong bw = 0ul;\n"
         "    for (int i = 0; i < 8; i++) {\n"
-        "        uint ai = a.w[i];\n"
-        "        uint bi = b.w[i];\n"
-        "        uint sub1 = ai - bi;\n"
-        "        uint b1 = uint(ai < bi);\n"
-        "        uint sub2 = sub1 - bw;\n"
-        "        uint b2 = uint(sub1 < bw);\n"
-        "        d.w[i] = sub2;\n"
-        "        bw = b1 + b2;\n"
+        "        ulong ai = (ulong)a.w[i];\n"
+        "        ulong sub = (ulong)b.w[i] + bw;\n"
+        "        d.w[i] = (uint)(ai - sub);\n"
+        "        bw = (ai < sub) ? 1ul : 0ul;\n"
         "    }\n"
-        "    if (bw != 0u) {\n"
-        "        uint cy = 0u;\n"
+        "    if (bw != 0ul) {\n"
+        "        ulong cy = 0ul;\n"
         "        for (int i = 0; i < 8; i++) {\n"
-        "            uint di = d.w[i];\n"
-        "            uint sum1 = di + FR_MOD[i];\n"
-        "            uint c1 = uint(sum1 < di);\n"
-        "            uint sum2 = sum1 + cy;\n"
-        "            uint c2 = uint(sum2 < sum1);\n"
-        "            d.w[i] = sum2;\n"
-        "            cy = c1 + c2;\n"
+        "            ulong sum = (ulong)d.w[i] + (ulong)FR_MOD[i] + cy;\n"
+        "            d.w[i] = (uint)sum;\n"
+        "            cy = sum >> 32;\n"
         "        }\n"
         "    }\n"
         "    return d;\n"
         "}\n"
         "\n"
         "// Spare-bit 8x32-bit CIOS Montgomery multiplication over BN254 Fr (r < 2^254).\n"
-        "static __attribute__((noinline)) fe32 fr_mul(fe32 a, fe32 b) {\n"
+        "static inline fe32 fr_mul(fe32 a, fe32 b) {\n"
         "    uint t0 = 0u, t1 = 0u, t2 = 0u, t3 = 0u;\n"
         "    uint t4 = 0u, t5 = 0u, t6 = 0u, t7 = 0u;\n"
         "    #pragma clang loop unroll(full)\n"
@@ -392,7 +371,7 @@ static NSString *zk_field_ntt_metal_source(void)
         "    return fr_cond_sub(res);\n"
         "}\n"
         "\n"
-        "static __attribute__((noinline)) fe32 fr_inv_fermat(fe32 a) {\n"
+        "static inline fe32 fr_inv_fermat(fe32 a) {\n"
         "    if (fe_is_zero(a)) return fe_zero();\n"
         "    fe32 acc = fr_one_mont();\n"
         "    bool started = false;\n"
@@ -643,11 +622,13 @@ static NSString *zk_field_ntt_metal_source(void)
         "\n"
         "    if (p.is_inv == 0u) {\n"
         "        // Cooley-Tukey DIT forward NTT.\n"
+        "        #pragma clang loop unroll(disable)\n"
         "        for (uint stage = 0u; stage < p.logn; stage++) {\n"
         "            const uint half_w = 1u << stage;\n"
         "            const uint m = half_w << 1;\n"
         "            const uint step = n >> (stage + 1u);\n"
         "            const uint n_bf = n >> 1;\n"
+        "            #pragma clang loop unroll(disable)\n"
         "            for (uint bf = lid; bf < n_bf; bf += tgsz) {\n"
         "                const uint grp = bf >> stage;\n"
         "                const uint j = bf & (half_w - 1u);\n"
@@ -666,11 +647,13 @@ static NSString *zk_field_ntt_metal_source(void)
         "        }\n"
         "    } else {\n"
         "        // Gentleman-Sande DIF inverse NTT.\n"
+        "        #pragma clang loop unroll(disable)\n"
         "        for (int stage = (int)p.logn - 1; stage >= 0; stage--) {\n"
         "            const uint half_w = 1u << stage;\n"
         "            const uint m = half_w << 1;\n"
         "            const uint step = n >> (stage + 1u);\n"
         "            const uint n_bf = n >> 1;\n"
+        "            #pragma clang loop unroll(disable)\n"
         "            for (uint bf = lid; bf < n_bf; bf += tgsz) {\n"
         "                const uint grp = bf >> stage;\n"
         "                const uint j = bf & (half_w - 1u);\n"
@@ -696,6 +679,7 @@ static NSString *zk_field_ntt_metal_source(void)
         "    const uint j2 = p.row_offset + tgid;\n"
         "\n"
         "    // Coalesced global store (reads bitrev for inverse so output is natural).\n"
+        "    #pragma clang loop unroll(disable)\n"
         "    for (uint i = lid; i < n; i += tgsz) {\n"
         "        uint src = (p.is_inv != 0u) ? bitrev_u(i, p.logn) : i;\n"
         "        fe32 v = ntt_sm_read(sm, cap, swz_mask, src);\n"
@@ -854,14 +838,9 @@ static NSString *zk_msm_metal_source(void)
         "};\n"
         "\n"
         "static inline uint mac_cc(uint a, uint b, uint x, uint y, thread uint &hi_out) {\n"
-        "    uint lo = a * b;\n"
-        "    uint hi = mulhi(a, b);\n"
-        "    lo += x;\n"
-        "    hi += uint(lo < x);\n"
-        "    lo += y;\n"
-        "    hi += uint(lo < y);\n"
-        "    hi_out = hi;\n"
-        "    return lo;\n"
+        "    ulong p = (ulong)a * (ulong)b + (ulong)x + (ulong)y;\n"
+        "    hi_out = (uint)(p >> 32);\n"
+        "    return (uint)p;\n"
         "}\n"
         "\n"
         "static inline fe32 fe_zero() {\n"
@@ -923,60 +902,44 @@ static NSString *zk_msm_metal_source(void)
         "\n"
         "static inline fe32 fq_cond_sub(fe32 a) {\n"
         "    fe32 d;\n"
-        "    uint bw = 0u;\n"
+        "    ulong bw = 0ul;\n"
         "    for (int i = 0; i < 8; i++) {\n"
-        "        uint ai = a.w[i];\n"
-        "        uint mi = FQ_MOD[i];\n"
-        "        uint sub1 = ai - mi;\n"
-        "        uint b1 = uint(ai < mi);\n"
-        "        uint sub2 = sub1 - bw;\n"
-        "        uint b2 = uint(sub1 < bw);\n"
-        "        d.w[i] = sub2;\n"
-        "        bw = b1 + b2;\n"
+        "        ulong ai = (ulong)a.w[i];\n"
+        "        ulong sub = (ulong)FQ_MOD[i] + bw;\n"
+        "        d.w[i] = (uint)(ai - sub);\n"
+        "        bw = (ai < sub) ? 1ul : 0ul;\n"
         "    }\n"
         "    fe32 r;\n"
-        "    for (int i = 0; i < 8; i++) r.w[i] = (bw != 0u) ? a.w[i] : d.w[i];\n"
+        "    for (int i = 0; i < 8; i++) r.w[i] = (bw != 0ul) ? a.w[i] : d.w[i];\n"
         "    return r;\n"
         "}\n"
         "\n"
         "static inline fe32 fq_add(fe32 a, fe32 b) {\n"
         "    fe32 s;\n"
-        "    uint cy = 0u;\n"
+        "    ulong cy = 0ul;\n"
         "    for (int i = 0; i < 8; i++) {\n"
-        "        uint ai = a.w[i];\n"
-        "        uint sum1 = ai + b.w[i];\n"
-        "        uint c1 = uint(sum1 < ai);\n"
-        "        uint sum2 = sum1 + cy;\n"
-        "        uint c2 = uint(sum2 < sum1);\n"
-        "        s.w[i] = sum2;\n"
-        "        cy = c1 + c2;\n"
+        "        ulong sum = (ulong)a.w[i] + (ulong)b.w[i] + cy;\n"
+        "        s.w[i] = (uint)sum;\n"
+        "        cy = sum >> 32;\n"
         "    }\n"
         "    return fq_cond_sub(s);\n"
         "}\n"
         "\n"
         "static inline fe32 fq_sub(fe32 a, fe32 b) {\n"
         "    fe32 d;\n"
-        "    uint bw = 0u;\n"
+        "    ulong bw = 0ul;\n"
         "    for (int i = 0; i < 8; i++) {\n"
-        "        uint ai = a.w[i];\n"
-        "        uint bi = b.w[i];\n"
-        "        uint sub1 = ai - bi;\n"
-        "        uint b1 = uint(ai < bi);\n"
-        "        uint sub2 = sub1 - bw;\n"
-        "        uint b2 = uint(sub1 < bw);\n"
-        "        d.w[i] = sub2;\n"
-        "        bw = b1 + b2;\n"
+        "        ulong ai = (ulong)a.w[i];\n"
+        "        ulong sub = (ulong)b.w[i] + bw;\n"
+        "        d.w[i] = (uint)(ai - sub);\n"
+        "        bw = (ai < sub) ? 1ul : 0ul;\n"
         "    }\n"
-        "    if (bw != 0u) {\n"
-        "        uint cy = 0u;\n"
+        "    if (bw != 0ul) {\n"
+        "        ulong cy = 0ul;\n"
         "        for (int i = 0; i < 8; i++) {\n"
-        "            uint di = d.w[i];\n"
-        "            uint sum1 = di + FQ_MOD[i];\n"
-        "            uint c1 = uint(sum1 < di);\n"
-        "            uint sum2 = sum1 + cy;\n"
-        "            uint c2 = uint(sum2 < sum1);\n"
-        "            d.w[i] = sum2;\n"
-        "            cy = c1 + c2;\n"
+        "            ulong sum = (ulong)d.w[i] + (ulong)FQ_MOD[i] + cy;\n"
+        "            d.w[i] = (uint)sum;\n"
+        "            cy = sum >> 32;\n"
         "        }\n"
         "    }\n"
         "    return d;\n"
@@ -991,7 +954,7 @@ static NSString *zk_msm_metal_source(void)
         "\n"
         "static inline fe32 fq_dbl(fe32 a) { return fq_add(a, a); }\n"
         "\n"
-        "static __attribute__((noinline)) fe32 fq_mul(fe32 a, fe32 b) {\n"
+        "static inline fe32 fq_mul(fe32 a, fe32 b) {\n"
         "    uint t0 = 0u, t1 = 0u, t2 = 0u, t3 = 0u;\n"
         "    uint t4 = 0u, t5 = 0u, t6 = 0u, t7 = 0u;\n"
         "    #pragma clang loop unroll(full)\n"
@@ -1027,7 +990,7 @@ static NSString *zk_msm_metal_source(void)
         "\n"
         "static inline fe32 fq_sqr(fe32 a) { return fq_mul(a, a); }\n"
         "\n"
-        "static __attribute__((noinline)) fe32 fq_inv_fermat(fe32 a) {\n"
+        "static inline fe32 fq_inv_fermat(fe32 a) {\n"
         "    if (fe_is_zero(a)) return fe_zero();\n"
         "    fe32 acc = fq_one_mont();\n"
         "    bool started = false;\n"
@@ -1070,8 +1033,8 @@ static NSString *zk_msm_metal_source(void)
         "    store_fe_u4(buf, idx * 4ul + 3ul, p.zzz);\n"
         "}\n"
         "\n"
-        "static __attribute__((noinline)) g1_xyzz xyzz_dbl(g1_xyzz p) {\n"
-        "    if (fe_is_zero(p.zz) || fe_is_zero(p.y)) return xyzz_inf();\n"
+        "static __attribute__((noinline)) void xyzz_dbl_into(thread const g1_xyzz &p, thread g1_xyzz &r) {\n"
+        "    if (fe_is_zero(p.zz) || fe_is_zero(p.y)) { r = xyzz_inf(); return; }\n"
         "    fe32 u = fq_dbl(p.y);\n"
         "    fe32 v = fq_sqr(u);\n"
         "    fe32 w = fq_mul(u, v);\n"
@@ -1080,12 +1043,16 @@ static NSString *zk_msm_metal_source(void)
         "    fe32 m = fq_add(fq_dbl(xx), xx);\n"
         "    fe32 x3 = fq_sub(fq_sqr(m), fq_dbl(s));\n"
         "    fe32 y3 = fq_sub(fq_mul(m, fq_sub(s, x3)), fq_mul(w, p.y));\n"
-        "    g1_xyzz r;\n"
         "    r.x = x3; r.y = y3; r.zz = fq_mul(v, p.zz); r.zzz = fq_mul(w, p.zzz);\n"
+        "}\n"
+        "\n"
+        "static inline g1_xyzz xyzz_dbl(g1_xyzz p) {\n"
+        "    g1_xyzz r;\n"
+        "    xyzz_dbl_into(p, r);\n"
         "    return r;\n"
         "}\n"
         "\n"
-        "static __attribute__((noinline)) g1_xyzz xyzz_mdbl(g1_aff p) {\n"
+        "static inline g1_xyzz xyzz_mdbl(g1_aff p) {\n"
         "    if ((fe_is_zero(p.x) && fe_is_zero(p.y)) || fe_is_zero(p.y)) return xyzz_inf();\n"
         "    fe32 u = fq_dbl(p.y);\n"
         "    fe32 v = fq_sqr(u);\n"
@@ -1100,7 +1067,7 @@ static NSString *zk_msm_metal_source(void)
         "    return r;\n"
         "}\n"
         "\n"
-        "static __attribute__((noinline)) g1_xyzz xyzz_madd(g1_xyzz p1, g1_aff p2) {\n"
+        "static inline g1_xyzz xyzz_madd(g1_xyzz p1, g1_aff p2) {\n"
         "    if (fe_is_zero(p2.x) && fe_is_zero(p2.y)) return p1;\n"
         "    if (fe_is_zero(p1.zz)) {\n"
         "        g1_xyzz r;\n"
@@ -1125,9 +1092,9 @@ static NSString *zk_msm_metal_source(void)
         "    return r;\n"
         "}\n"
         "\n"
-        "static __attribute__((noinline)) g1_xyzz xyzz_add(g1_xyzz p1, g1_xyzz p2) {\n"
-        "    if (fe_is_zero(p1.zz)) return p2;\n"
-        "    if (fe_is_zero(p2.zz)) return p1;\n"
+        "static __attribute__((noinline)) void xyzz_add_into(thread const g1_xyzz &p1, thread const g1_xyzz &p2, thread g1_xyzz &r) {\n"
+        "    if (fe_is_zero(p1.zz)) { r = p2; return; }\n"
+        "    if (fe_is_zero(p2.zz)) { r = p1; return; }\n"
         "    fe32 u1 = fq_mul(p1.x, p2.zz);\n"
         "    fe32 u2 = fq_mul(p2.x, p1.zz);\n"
         "    fe32 s1 = fq_mul(p1.y, p2.zzz);\n"
@@ -1135,18 +1102,22 @@ static NSString *zk_msm_metal_source(void)
         "    fe32 dp = fq_sub(u2, u1);\n"
         "    fe32 dr = fq_sub(s2, s1);\n"
         "    if (fe_is_zero(dp)) {\n"
-        "        if (fe_is_zero(dr)) return xyzz_dbl(p1);\n"
-        "        return xyzz_inf();\n"
+        "        if (fe_is_zero(dr)) { xyzz_dbl_into(p1, r); return; }\n"
+        "        r = xyzz_inf(); return;\n"
         "    }\n"
         "    fe32 pp = fq_sqr(dp);\n"
         "    fe32 ppp = fq_mul(dp, pp);\n"
         "    fe32 q = fq_mul(u1, pp);\n"
         "    fe32 x3 = fq_sub(fq_sub(fq_sqr(dr), ppp), fq_dbl(q));\n"
         "    fe32 y3 = fq_sub(fq_mul(dr, fq_sub(q, x3)), fq_mul(s1, ppp));\n"
-        "    g1_xyzz r;\n"
         "    r.x = x3; r.y = y3;\n"
         "    r.zz = fq_mul(fq_mul(p1.zz, p2.zz), pp);\n"
         "    r.zzz = fq_mul(fq_mul(p1.zzz, p2.zzz), ppp);\n"
+        "}\n"
+        "\n"
+        "static inline g1_xyzz xyzz_add(g1_xyzz p1, g1_xyzz p2) {\n"
+        "    g1_xyzz r;\n"
+        "    xyzz_add_into(p1, p2, r);\n"
         "    return r;\n"
         "}\n"
         "\n"
@@ -1454,8 +1425,8 @@ static NSString *zk_msm_metal_source(void)
         "    const ulong bbase = (ulong)w * (ulong)p.n_buckets;\n"
         "    const ulong cpos = (ulong)w * (ulong)p.n_chunks + (ulong)cidx;\n"
         "\n"
-        "    const uint lo = cidx * 64u;\n"
-        "    const uint hi = min(lo + 64u, p.n);\n"
+        "    const uint lo = cidx * 32u;\n"
+        "    const uint hi = min(lo + 32u, p.n);\n"
         "    ushort first_key = keys[wbase + (ulong)lo];\n"
         "    if ((uint)first_key >= p.n_buckets) {\n"
         "        carry_keys[cpos] = 0xFFFFu;\n"
@@ -1467,6 +1438,7 @@ static NSString *zk_msm_metal_source(void)
         "    g1_xyzz acc = xyzz_inf();\n"
         "    bool wrote_carry = false;\n"
         "\n"
+        "    #pragma clang loop unroll(disable)\n"
         "    for (uint i = lo; i < hi; i++) {\n"
         "        ushort k = keys[wbase + (ulong)i];\n"
         "        if ((uint)k >= p.n_buckets) break;\n"
@@ -1533,6 +1505,7 @@ static NSString *zk_msm_metal_source(void)
         "    ushort cur_k = 0xFFFFu;\n"
         "    g1_xyzz acc = xyzz_inf();\n"
         "    if (p.final_pass != 0u) {\n"
+        "        #pragma clang loop unroll(disable)\n"
         "        for (uint i = lo; i < hi; i++) {\n"
         "            ushort k = in_keys[ibase + (ulong)i];\n"
         "            if (k >= p.n_buckets) continue;\n"
@@ -1563,6 +1536,7 @@ static NSString *zk_msm_metal_source(void)
         "    out_keys[o0 + 1ul] = 0xFFFFu;\n"
         "\n"
         "    uint n_runs = 0u;\n"
+        "    #pragma clang loop unroll(disable)\n"
         "    for (uint i = lo; i < hi; i++) {\n"
         "        ushort k = in_keys[ibase + (ulong)i];\n"
         "        if (k >= p.n_buckets) continue;\n"
@@ -1622,6 +1596,7 @@ static NSString *zk_msm_metal_source(void)
         "\n"
         "    g1_xyzz run = xyzz_inf();\n"
         "    g1_xyzz wsum = xyzz_inf();\n"
+        "    #pragma clang loop unroll(disable)\n"
         "    for (int b = (int)hi - 1; b >= (int)lo; b--) {\n"
         "        g1_xyzz bp = load_xyzz(buckets, bbase + (ulong)b);\n"
         "        if (!fe_is_zero(bp.zz)) {\n"
@@ -1631,28 +1606,40 @@ static NSString *zk_msm_metal_source(void)
         "            wsum = xyzz_add(wsum, run);\n"
         "        }\n"
         "    }\n"
-        "    const ulong sbase = (ulong)w * (ulong)p.g_threads * 2ul;\n"
-        "    store_xyzz(slice_scratch, sbase + (ulong)lid * 2ul + 0ul, run);\n"
-        "    store_xyzz(slice_scratch, sbase + (ulong)lid * 2ul + 1ul, wsum);\n"
+        "    // Parallel log2(G)-step binary tree reduction of (S, T, W) where:\n"
+        "    //   S = sum s_j, T = sum j * s_j, W = sum w_j.\n"
+        "    const ulong sbase = (ulong)w * (ulong)p.g_threads * 3ul;\n"
+        "    store_xyzz(slice_scratch, sbase + (ulong)lid * 3ul + 0ul, run);\n"
+        "    store_xyzz(slice_scratch, sbase + (ulong)lid * 3ul + 1ul, xyzz_inf());\n"
+        "    store_xyzz(slice_scratch, sbase + (ulong)lid * 3ul + 2ul, wsum);\n"
+        "    #pragma clang loop unroll(disable)\n"
+        "    for (uint step = 0u; (1u << step) < p.g_threads; step++) {\n"
+        "        threadgroup_barrier(mem_flags::mem_device);\n"
+        "        const uint stride = 1u << step;\n"
+        "        if ((lid & ((stride << 1) - 1u)) == 0u && lid + stride < p.g_threads) {\n"
+        "            g1_xyzz sl = load_xyzz(slice_scratch, sbase + (ulong)lid * 3ul + 0ul);\n"
+        "            g1_xyzz tl = load_xyzz(slice_scratch, sbase + (ulong)lid * 3ul + 1ul);\n"
+        "            g1_xyzz wl = load_xyzz(slice_scratch, sbase + (ulong)lid * 3ul + 2ul);\n"
+        "            g1_xyzz sr = load_xyzz(slice_scratch, sbase + (ulong)(lid + stride) * 3ul + 0ul);\n"
+        "            g1_xyzz tr = load_xyzz(slice_scratch, sbase + (ulong)(lid + stride) * 3ul + 1ul);\n"
+        "            g1_xyzz wr = load_xyzz(slice_scratch, sbase + (ulong)(lid + stride) * 3ul + 2ul);\n"
+        "            g1_xyzz ksr = sr;\n"
+        "            #pragma clang loop unroll(disable)\n"
+        "            for (uint d = 0u; d < step; d++) ksr = xyzz_dbl(ksr);\n"
+        "            store_xyzz(slice_scratch, sbase + (ulong)lid * 3ul + 0ul, xyzz_add(sl, sr));\n"
+        "            store_xyzz(slice_scratch, sbase + (ulong)lid * 3ul + 1ul, xyzz_add(xyzz_add(tl, tr), ksr));\n"
+        "            store_xyzz(slice_scratch, sbase + (ulong)lid * 3ul + 2ul, xyzz_add(wl, wr));\n"
+        "        }\n"
+        "    }\n"
         "    threadgroup_barrier(mem_flags::mem_device);\n"
-        "\n"
         "    if (lid == 0u) {\n"
-        "        g1_xyzz total_w = xyzz_inf();\n"
-        "        g1_xyzz s_run = xyzz_inf();\n"
-        "        g1_xyzz s_weighted = xyzz_inf();\n"
-        "        for (int g = (int)p.g_threads - 1; g >= 0; g--) {\n"
-        "            g1_xyzz sg = load_xyzz(slice_scratch, sbase + (ulong)g * 2ul + 0ul);\n"
-        "            g1_xyzz wg = load_xyzz(slice_scratch, sbase + (ulong)g * 2ul + 1ul);\n"
-        "            total_w = xyzz_add(total_w, wg);\n"
-        "            if (g > 0) {\n"
-        "                s_run = xyzz_add(s_run, sg);\n"
-        "                s_weighted = xyzz_add(s_weighted, s_run);\n"
-        "            }\n"
-        "        }\n"
+        "        g1_xyzz t_tot = load_xyzz(slice_scratch, sbase + 1ul);\n"
+        "        g1_xyzz w_tot = load_xyzz(slice_scratch, sbase + 2ul);\n"
+        "        #pragma clang loop unroll(disable)\n"
         "        for (uint k = 0u; k < p.log_l; k++) {\n"
-        "            s_weighted = xyzz_dbl(s_weighted);\n"
+        "            t_tot = xyzz_dbl(t_tot);\n"
         "        }\n"
-        "        store_xyzz(win_sums, (ulong)w, xyzz_add(total_w, s_weighted));\n"
+        "        store_xyzz(win_sums, (ulong)w, xyzz_add(w_tot, t_tot));\n"
         "    }\n"
         "}\n"
         "\n"
@@ -1681,7 +1668,9 @@ static NSString *zk_msm_metal_source(void)
         "        return;\n"
         "    }\n"
         "    g1_xyzz total = load_xyzz(win_sums, (ulong)(p.n_wins - 1u));\n"
+        "    #pragma clang loop unroll(disable)\n"
         "    for (int w = (int)p.n_wins - 2; w >= 0; w--) {\n"
+        "        #pragma clang loop unroll(disable)\n"
         "        for (uint k = 0u; k < p.c_bits; k++) {\n"
         "            total = xyzz_dbl(total);\n"
         "        }\n"
@@ -1733,14 +1722,9 @@ static NSString *zk_poseidon2_metal_source(void)
         "};\n"
         "\n"
         "static inline uint mac_cc(uint a, uint b, uint x, uint y, thread uint &hi_out) {\n"
-        "    uint lo = a * b;\n"
-        "    uint hi = mulhi(a, b);\n"
-        "    lo += x;\n"
-        "    hi += uint(lo < x);\n"
-        "    lo += y;\n"
-        "    hi += uint(lo < y);\n"
-        "    hi_out = hi;\n"
-        "    return lo;\n"
+        "    ulong p = (ulong)a * (ulong)b + (ulong)x + (ulong)y;\n"
+        "    hi_out = (uint)(p >> 32);\n"
+        "    return (uint)p;\n"
         "}\n"
         "\n"
         "static inline fe32 fe_zero() {\n"
@@ -1789,40 +1773,42 @@ static NSString *zk_poseidon2_metal_source(void)
         "    for (int i = 0; i < 8; i++) p[i] = v.w[i];\n"
         "}\n"
         "\n"
+        "static inline fe32 load_fe_const(constant uint *base, ulong elem_idx) {\n"
+        "    constant uint4 *p = (constant uint4 *)(base + elem_idx * 8ul);\n"
+        "    uint4 v0 = p[0];\n"
+        "    uint4 v1 = p[1];\n"
+        "    fe32 r;\n"
+        "    r.w[0] = v0.x; r.w[1] = v0.y; r.w[2] = v0.z; r.w[3] = v0.w;\n"
+        "    r.w[4] = v1.x; r.w[5] = v1.y; r.w[6] = v1.z; r.w[7] = v1.w;\n"
+        "    return r;\n"
+        "}\n"
+        "\n"
         "static inline fe32 fr_cond_sub(fe32 a) {\n"
         "    fe32 d;\n"
-        "    uint bw = 0u;\n"
+        "    ulong bw = 0ul;\n"
         "    for (int i = 0; i < 8; i++) {\n"
-        "        uint ai = a.w[i];\n"
-        "        uint mi = FR_MOD[i];\n"
-        "        uint sub1 = ai - mi;\n"
-        "        uint b1 = uint(ai < mi);\n"
-        "        uint sub2 = sub1 - bw;\n"
-        "        uint b2 = uint(sub1 < bw);\n"
-        "        d.w[i] = sub2;\n"
-        "        bw = b1 + b2;\n"
+        "        ulong ai = (ulong)a.w[i];\n"
+        "        ulong sub = (ulong)FR_MOD[i] + bw;\n"
+        "        d.w[i] = (uint)(ai - sub);\n"
+        "        bw = (ai < sub) ? 1ul : 0ul;\n"
         "    }\n"
         "    fe32 r;\n"
-        "    for (int i = 0; i < 8; i++) r.w[i] = (bw != 0u) ? a.w[i] : d.w[i];\n"
+        "    for (int i = 0; i < 8; i++) r.w[i] = (bw != 0ul) ? a.w[i] : d.w[i];\n"
         "    return r;\n"
         "}\n"
         "\n"
         "static inline fe32 fr_add(fe32 a, fe32 b) {\n"
         "    fe32 s;\n"
-        "    uint cy = 0u;\n"
+        "    ulong cy = 0ul;\n"
         "    for (int i = 0; i < 8; i++) {\n"
-        "        uint ai = a.w[i];\n"
-        "        uint sum1 = ai + b.w[i];\n"
-        "        uint c1 = uint(sum1 < ai);\n"
-        "        uint sum2 = sum1 + cy;\n"
-        "        uint c2 = uint(sum2 < sum1);\n"
-        "        s.w[i] = sum2;\n"
-        "        cy = c1 + c2;\n"
+        "        ulong sum = (ulong)a.w[i] + (ulong)b.w[i] + cy;\n"
+        "        s.w[i] = (uint)sum;\n"
+        "        cy = sum >> 32;\n"
         "    }\n"
         "    return fr_cond_sub(s);\n"
         "}\n"
         "\n"
-        "static __attribute__((noinline)) fe32 fr_mul(fe32 a, fe32 b) {\n"
+        "static inline fe32 fr_mul(fe32 a, fe32 b) {\n"
         "    uint t0 = 0u, t1 = 0u, t2 = 0u, t3 = 0u;\n"
         "    uint t4 = 0u, t5 = 0u, t6 = 0u, t7 = 0u;\n"
         "    #pragma clang loop unroll(full)\n"
@@ -1864,7 +1850,7 @@ static NSString *zk_poseidon2_metal_source(void)
         "\n"
         "// p2_consts layout: [0..23] = 8 * 3 external constants (Mont),\n"
         "//                   [24..79] = 56 internal constants (Mont).\n"
-        "static __attribute__((noinline)) fe32 p2_hash2_mont(fe32 lm, fe32 rm, device const uint *consts) {\n"
+        "static inline fe32 p2_hash2_mont(fe32 lm, fe32 rm, constant uint *consts) {\n"
         "    fe32 s0 = lm;\n"
         "    fe32 s1 = rm;\n"
         "    fe32 s2 = fe_zero();\n"
@@ -1879,9 +1865,9 @@ static NSString *zk_poseidon2_metal_source(void)
         "    // First 4 external steps.\n"
         "    #pragma clang loop unroll(disable)\n"
         "    for (uint k = 0u; k < 4u; k++) {\n"
-        "        fe32 c0 = load_fe_u4(consts, (ulong)(k * 3u + 0u));\n"
-        "        fe32 c1 = load_fe_u4(consts, (ulong)(k * 3u + 1u));\n"
-        "        fe32 c2 = load_fe_u4(consts, (ulong)(k * 3u + 2u));\n"
+        "        fe32 c0 = load_fe_const(consts, (ulong)(k * 3u + 0u));\n"
+        "        fe32 c1 = load_fe_const(consts, (ulong)(k * 3u + 1u));\n"
+        "        fe32 c2 = load_fe_const(consts, (ulong)(k * 3u + 2u));\n"
         "        s0 = fr_sbox5(fr_add(s0, c0));\n"
         "        s1 = fr_sbox5(fr_add(s1, c1));\n"
         "        s2 = fr_sbox5(fr_add(s2, c2));\n"
@@ -1893,7 +1879,7 @@ static NSString *zk_poseidon2_metal_source(void)
         "    // 56 internal steps (partial S-box on element 0, M_I = J_3 + diag(1,1,2)).\n"
         "    #pragma clang loop unroll(disable)\n"
         "    for (uint k = 0u; k < 56u; k++) {\n"
-        "        fe32 ci = load_fe_u4(consts, (ulong)(24u + k));\n"
+        "        fe32 ci = load_fe_const(consts, (ulong)(24u + k));\n"
         "        s0 = fr_sbox5(fr_add(s0, ci));\n"
         "        fe32 sum = fr_add(fr_add(s0, s1), s2);\n"
         "        s0 = fr_add(s0, sum);\n"
@@ -1903,9 +1889,9 @@ static NSString *zk_poseidon2_metal_source(void)
         "    // Final 4 external steps.\n"
         "    #pragma clang loop unroll(disable)\n"
         "    for (uint k = 4u; k < 8u; k++) {\n"
-        "        fe32 c0 = load_fe_u4(consts, (ulong)(k * 3u + 0u));\n"
-        "        fe32 c1 = load_fe_u4(consts, (ulong)(k * 3u + 1u));\n"
-        "        fe32 c2 = load_fe_u4(consts, (ulong)(k * 3u + 2u));\n"
+        "        fe32 c0 = load_fe_const(consts, (ulong)(k * 3u + 0u));\n"
+        "        fe32 c1 = load_fe_const(consts, (ulong)(k * 3u + 1u));\n"
+        "        fe32 c2 = load_fe_const(consts, (ulong)(k * 3u + 2u));\n"
         "        s0 = fr_sbox5(fr_add(s0, c0));\n"
         "        s1 = fr_sbox5(fr_add(s1, c1));\n"
         "        s2 = fr_sbox5(fr_add(s2, c2));\n"
@@ -1927,7 +1913,7 @@ static NSString *zk_poseidon2_metal_source(void)
         "    device const uint *left [[buffer(0)]],\n"
         "    device const uint *right [[buffer(1)]],\n"
         "    device uint *out [[buffer(2)]],\n"
-        "    device const uint *consts [[buffer(3)]],\n"
+        "    constant uint *consts [[buffer(3)]],\n"
         "    constant p2_batch_params &p [[buffer(4)]],\n"
         "    uint gid [[thread_position_in_grid]])\n"
         "{\n"
@@ -1965,7 +1951,7 @@ static NSString *zk_poseidon2_metal_source(void)
         "    device const uint *src [[buffer(0)]],\n"
         "    device uint *dst [[buffer(1)]],\n"
         "    device uint *heap_out [[buffer(2)]],\n"
-        "    device const uint *consts [[buffer(3)]],\n"
+        "    constant uint *consts [[buffer(3)]],\n"
         "    constant p2_merkle_lvl_params &p [[buffer(4)]],\n"
         "    uint gid [[thread_position_in_grid]])\n"
         "{\n"
@@ -2002,6 +1988,92 @@ static NSString *zk_poseidon2_metal_source(void)
         "        else store_fe_u1(heap_out, p.heap_dst_off + (ulong)gid, hs);\n"
         "    }\n"
         "}\n"
+        "\n"
+        "// Fused 64-leaf subtree (6 Merkle levels) in 1 KiB TG SRAM (1 simdgroup = 32 threads).\n"
+        "struct p2_merkle_sub64_params {\n"
+        "    ulong n_sub;\n"
+        "    ulong lvl_total_in;\n"
+        "    uint src_is_std;\n"
+        "    uint dst_is_std;\n"
+        "    uint write_heap;\n"
+        "    uint copy_leaves_heap;\n"
+        "    uint src_aligned16;\n"
+        "    uint dst_aligned16;\n"
+        "    uint heap_aligned16;\n"
+        "    uint pad;\n"
+        "};\n"
+        "\n"
+        "kernel void zk_poseidon2_merkle_sub64_kernel(\n"
+        "    device const uint *src [[buffer(0)]],\n"
+        "    device uint *dst [[buffer(1)]],\n"
+        "    device uint *heap_out [[buffer(2)]],\n"
+        "    constant uint *consts [[buffer(3)]],\n"
+        "    constant p2_merkle_sub64_params &p [[buffer(4)]],\n"
+        "    uint lid [[thread_position_in_threadgroup]],\n"
+        "    uint tgid [[threadgroup_position_in_grid]])\n"
+        "{\n"
+        "    if ((ulong)tgid >= p.n_sub) return;\n"
+        "    threadgroup uint sm[32 * 8];\n"
+        "    const ulong sub = (ulong)tgid;\n"
+        "    const ulong i0 = sub * 64ul + (ulong)lid * 2ul;\n"
+        "    const ulong i1 = i0 + 1ul;\n"
+        "    fe32 l = (p.src_aligned16 != 0u) ? load_fe_u4(src, i0) : load_fe_u1(src, i0);\n"
+        "    fe32 r = (p.src_aligned16 != 0u) ? load_fe_u4(src, i1) : load_fe_u1(src, i1);\n"
+        "    if (p.copy_leaves_heap != 0u) {\n"
+        "        const ulong hleaf = (p.lvl_total_in - 1ul) + i0;\n"
+        "        if (p.heap_aligned16 != 0u) {\n"
+        "            store_fe_u4(heap_out, hleaf, l);\n"
+        "            store_fe_u4(heap_out, hleaf + 1ul, r);\n"
+        "        } else {\n"
+        "            store_fe_u1(heap_out, hleaf, l);\n"
+        "            store_fe_u1(heap_out, hleaf + 1ul, r);\n"
+        "        }\n"
+        "    }\n"
+        "    fe32 lm = l;\n"
+        "    fe32 rm = r;\n"
+        "    if (p.src_is_std != 0u) {\n"
+        "        fe32 r2 = fr_r2();\n"
+        "        lm = fr_mul(l, r2);\n"
+        "        rm = fr_mul(r, r2);\n"
+        "    }\n"
+        "    fe32 hm = p2_hash2_mont(lm, rm, consts);\n"
+        "    for (uint w = 0u; w < 8u; w++) sm[lid * 8u + w] = hm.w[w];\n"
+        "    if (p.write_heap != 0u) {\n"
+        "        fe32 hs = fr_mul(hm, fe_one_std());\n"
+        "        const ulong hdst = ((p.lvl_total_in >> 1) - 1ul) + sub * 32ul + (ulong)lid;\n"
+        "        if (p.heap_aligned16 != 0u) store_fe_u4(heap_out, hdst, hs);\n"
+        "        else store_fe_u1(heap_out, hdst, hs);\n"
+        "    }\n"
+        "    #pragma clang loop unroll(disable)\n"
+        "    for (uint step = 1u; step < 6u; step++) {\n"
+        "        simdgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "        const uint half_c = 32u >> step;\n"
+        "        if (lid < half_c) {\n"
+        "            fe32 a, b;\n"
+        "            for (uint w = 0u; w < 8u; w++) {\n"
+        "                a.w[w] = sm[(lid * 2u + 0u) * 8u + w];\n"
+        "                b.w[w] = sm[(lid * 2u + 1u) * 8u + w];\n"
+        "            }\n"
+        "            hm = p2_hash2_mont(a, b, consts);\n"
+        "        }\n"
+        "        simdgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "        if (lid < half_c) {\n"
+        "            for (uint w = 0u; w < 8u; w++) sm[lid * 8u + w] = hm.w[w];\n"
+        "            if (p.write_heap != 0u) {\n"
+        "                fe32 hs = fr_mul(hm, fe_one_std());\n"
+        "                const ulong hdst = ((p.lvl_total_in >> (step + 1u)) - 1ul) +\n"
+        "                                   sub * (ulong)half_c + (ulong)lid;\n"
+        "                if (p.heap_aligned16 != 0u) store_fe_u4(heap_out, hdst, hs);\n"
+        "                else store_fe_u1(heap_out, hdst, hs);\n"
+        "            }\n"
+        "        }\n"
+        "    }\n"
+        "    if (lid == 0u) {\n"
+        "        fe32 dv = (p.dst_is_std != 0u) ? fr_mul(hm, fe_one_std()) : hm;\n"
+        "        if (p.dst_aligned16 != 0u) store_fe_u4(dst, sub, dv);\n"
+        "        else store_fe_u1(dst, sub, dv);\n"
+        "    }\n"
+        "}\n"
         "";
 }
 
@@ -2035,6 +2107,7 @@ typedef struct zk_gpu_cache {
     id<MTLComputePipelineState> msm_window_fold;
     id<MTLComputePipelineState> p2_batch;
     id<MTLComputePipelineState> p2_merkle_lvl;
+    id<MTLComputePipelineState> p2_merkle_sub64;
     id<MTLBuffer> p2_consts_buf;
     struct zk_gpu_cache *next;
 } zk_gpu_cache;
@@ -2048,6 +2121,7 @@ static void clear_zk_cache(zk_gpu_cache *node)
         return;
     }
     node->p2_consts_buf = nil;
+    node->p2_merkle_sub64 = nil;
     node->p2_merkle_lvl = nil;
     node->p2_batch = nil;
     node->msm_window_fold = nil;
@@ -2195,6 +2269,8 @@ static zk_gpu_cache *get_zk_gpu_cache(id<MTLDevice> dev, char *msg, size_t msz)
         make_pso(dev, lib_p2, @"zk_poseidon2_batch_kernel", msg, msz);
     node->p2_merkle_lvl =
         make_pso(dev, lib_p2, @"zk_poseidon2_merkle_lvl_kernel", msg, msz);
+    node->p2_merkle_sub64 =
+        make_pso(dev, lib_p2, @"zk_poseidon2_merkle_sub64_kernel", msg, msz);
 
     bm_zk_fe256 ext_m[BM_ZK_POSEIDON2_EXT_STEPS][BM_ZK_POSEIDON2_WIDTH];
     bm_zk_fe256 int_m[BM_ZK_POSEIDON2_INT_STEPS];
@@ -2224,7 +2300,8 @@ static zk_gpu_cache *get_zk_gpu_cache(id<MTLDevice> dev, char *msg, size_t msz)
          node->msm_zero_buckets != nil && node->msm_bucket_chunk_sum != nil &&
          node->msm_merge_carries != nil && node->msm_bucket_reduce != nil &&
          node->msm_window_fold != nil && node->p2_batch != nil &&
-         node->p2_merkle_lvl != nil && node->p2_consts_buf != nil);
+         node->p2_merkle_lvl != nil && node->p2_merkle_sub64 != nil &&
+         node->p2_consts_buf != nil);
     if (!ok) {
         clear_zk_cache(node);
         free(node);
@@ -2918,6 +2995,19 @@ typedef struct gpu_p2_merkle_lvl_p {
     uint32_t pad;
 } gpu_p2_merkle_lvl_p;
 
+typedef struct gpu_p2_merkle_sub64_p {
+    uint64_t n_sub;
+    uint64_t lvl_total_in;
+    uint32_t src_is_std;
+    uint32_t dst_is_std;
+    uint32_t write_heap;
+    uint32_t copy_leaves_heap;
+    uint32_t src_aligned16;
+    uint32_t dst_aligned16;
+    uint32_t heap_aligned16;
+    uint32_t pad;
+} gpu_p2_merkle_sub64_p;
+
 static inline void fe_to_u32_8(const bm_zk_fe256 *fe, uint32_t out[8])
 {
     for (int i = 0; i < 4; i++) {
@@ -2930,10 +3020,10 @@ static inline uint32_t choose_gpu_msm_c(uint64_t n)
 {
     if (n <= 1024ull) return 8u;
     if (n <= 8192ull) return 10u;
-    if (n <= 32768ull) return 11u;
-    if (n <= 131072ull) return 12u;
-    if (n <= 524288ull) return 13u;
-    return 14u;
+    if (n <= 32768ull) return 12u;
+    if (n <= 131072ull) return 13u;
+    if (n <= 524288ull) return 14u;
+    return 15u;
 }
 
 static inline uint32_t next_pow2_gt(uint32_t v)
@@ -3164,6 +3254,137 @@ static bm_status encode_fr_inv_core(bm_gpu_zk *ctx, id<MTLCommandBuffer> cb,
     return BM_OK;
 }
 
+typedef struct fr_inv_host_plan {
+    uint64_t n;
+    uint32_t ch1;
+    uint64_t m1;
+    uint64_t ntg1;
+    int two_lvl;
+    uint32_t ch2;
+    uint64_t m2;
+    uint64_t ntg2;
+    uint64_t m_top;
+    uint32_t al16;
+} fr_inv_host_plan;
+
+static bm_status encode_fr_inv_fwd_top(bm_gpu_zk *ctx, id<MTLCommandBuffer> cb,
+                                       BmZkScratch *sc, id<MTLBuffer> ib,
+                                       size_t i_off, uint64_t n,
+                                       fr_inv_host_plan *plan)
+{
+    if (!pso_supports_tg(ctx->cache->fr_inv_fwd, 128u) ||
+        !pso_supports_tg(ctx->cache->fr_inv_bwd, 128u)) {
+        return BM_ERR_UNSUPPORTED;
+    }
+    const uint32_t ch1 =
+        (n <= 131072ull) ? 8u : ((n <= 524288ull) ? 16u : 32u);
+    const uint64_t m1 = inv_warp_threads(n, ch1);
+    const uint64_t ntg1 = (m1 + 127ull) >> 7;
+    const int two_lvl = (m1 > 32768ull) ? 1 : 0;
+    const uint32_t ch2 = (m1 <= 65536ull) ? 16u : 64u;
+    const uint64_t m2 = two_lvl ? inv_warp_threads(m1, ch2) : 0ull;
+    const uint64_t ntg2 = two_lvl ? ((m2 + 127ull) >> 7) : 0ull;
+    const uint64_t m_top = two_lvl ? m2 : m1;
+    if (m1 > (uint64_t)UINT32_MAX || ntg1 > (uint64_t)UINT32_MAX ||
+        m2 > (uint64_t)UINT32_MAX || ntg2 > (uint64_t)UINT32_MAX) {
+        return BM_ERR_RANGE;
+    }
+    if (!ensure_z_priv(sc, ctx->dev, ZSC_PRIV_A, (size_t)(n * 32ull)) ||
+        !ensure_z_sh(sc, ctx->dev, ZSC_SH_SMALL, (size_t)(m_top * 32ull))) {
+        return BM_ERR_MEMORY;
+    }
+    if (two_lvl) {
+        if (!ensure_z_priv(sc, ctx->dev, ZSC_PRIV_B, (size_t)(m1 * 32ull)) ||
+            !ensure_z_priv(sc, ctx->dev, ZSC_PRIV_C, (size_t)(m1 * 32ull)) ||
+            !ensure_z_priv(sc, ctx->dev, ZSC_PRIV_G, (size_t)(m1 * 32ull))) {
+            return BM_ERR_MEMORY;
+        }
+    }
+    plan->n = n;
+    plan->ch1 = ch1;
+    plan->m1 = m1;
+    plan->ntg1 = ntg1;
+    plan->two_lvl = two_lvl;
+    plan->ch2 = ch2;
+    plan->m2 = m2;
+    plan->ntg2 = ntg2;
+    plan->m_top = m_top;
+    plan->al16 = ((i_off & 15u) == 0u) ? 1u : 0u;
+
+    {
+        gpu_fr_inv_p p = {n, ch1, (uint32_t)m1, plan->al16, 0u};
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        if (enc == nil) return BM_ERR_METAL;
+        [enc setComputePipelineState:ctx->cache->fr_inv_fwd];
+        [enc setBuffer:ib offset:i_off atIndex:0];
+        [enc setBuffer:sc->_priv[ZSC_PRIV_A] offset:0 atIndex:1];
+        [enc setBuffer:(two_lvl ? sc->_priv[ZSC_PRIV_B]
+                                : sc->_sh[ZSC_SH_SMALL])
+                offset:0
+               atIndex:2];
+        [enc setBytes:&p length:sizeof p atIndex:3];
+        [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)ntg1, 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        [enc endEncoding];
+    }
+    if (two_lvl) {
+        gpu_fr_inv_p p = {m1, ch2, (uint32_t)m2, 1u, 0u};
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        if (enc == nil) return BM_ERR_METAL;
+        [enc setComputePipelineState:ctx->cache->fr_inv_fwd];
+        [enc setBuffer:sc->_priv[ZSC_PRIV_B] offset:0 atIndex:0];
+        [enc setBuffer:sc->_priv[ZSC_PRIV_C] offset:0 atIndex:1];
+        [enc setBuffer:sc->_sh[ZSC_SH_SMALL] offset:0 atIndex:2];
+        [enc setBytes:&p length:sizeof p atIndex:3];
+        [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)ntg2, 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        [enc endEncoding];
+    }
+    return BM_OK;
+}
+
+static bm_status encode_fr_inv_bwd_top(bm_gpu_zk *ctx, id<MTLCommandBuffer> cb,
+                                       BmZkScratch *sc, id<MTLBuffer> ib,
+                                       size_t i_off, id<MTLBuffer> ob,
+                                       size_t o_off,
+                                       const fr_inv_host_plan *plan)
+{
+    if (plan->two_lvl) {
+        gpu_fr_inv_p p = {plan->m1, plan->ch2, (uint32_t)plan->m2, 1u, 0u};
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        if (enc == nil) return BM_ERR_METAL;
+        [enc setComputePipelineState:ctx->cache->fr_inv_bwd];
+        [enc setBuffer:sc->_priv[ZSC_PRIV_B] offset:0 atIndex:0];
+        [enc setBuffer:sc->_priv[ZSC_PRIV_C] offset:0 atIndex:1];
+        [enc setBuffer:sc->_sh[ZSC_SH_SMALL] offset:0 atIndex:2];
+        [enc setBuffer:sc->_priv[ZSC_PRIV_G] offset:0 atIndex:3];
+        [enc setBytes:&p length:sizeof p atIndex:4];
+        [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)plan->ntg2, 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        [enc endEncoding];
+    }
+    {
+        const uint32_t al16 =
+            ((i_off & 15u) == 0u && (o_off & 15u) == 0u) ? 1u : 0u;
+        gpu_fr_inv_p p = {plan->n, plan->ch1, (uint32_t)plan->m1, al16, 0u};
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        if (enc == nil) return BM_ERR_METAL;
+        [enc setComputePipelineState:ctx->cache->fr_inv_bwd];
+        [enc setBuffer:ib offset:i_off atIndex:0];
+        [enc setBuffer:sc->_priv[ZSC_PRIV_A] offset:0 atIndex:1];
+        [enc setBuffer:(plan->two_lvl ? sc->_priv[ZSC_PRIV_G]
+                                      : sc->_sh[ZSC_SH_SMALL])
+                offset:0
+               atIndex:2];
+        [enc setBuffer:ob offset:o_off atIndex:3];
+        [enc setBytes:&p length:sizeof p atIndex:4];
+        [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)plan->ntg1, 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        [enc endEncoding];
+    }
+    return BM_OK;
+}
+
 static bm_status encode_ntt_small_dispatch(
     bm_gpu_zk *ctx, id<MTLCommandBuffer> cb, id<MTLBuffer> ib, size_t i_off,
     id<MTLBuffer> ob, size_t o_off, uint32_t batch, uint32_t n,
@@ -3355,17 +3576,140 @@ static bm_status encode_fr_ntt_core(bm_gpu_zk *ctx, id<MTLCommandBuffer> cb,
                                      n);
 }
 
+typedef struct host_xyzz {
+    bm_zk_fe256 x, y, zz, zzz;
+} host_xyzz;
+
+static inline int host_fe_is_zero(const bm_zk_fe256 *a)
+{
+    return (a->limb[0] | a->limb[1] | a->limb[2] | a->limb[3]) == 0ull;
+}
+
+static void host_xyzz_dbl(const host_xyzz *p, host_xyzz *r)
+{
+    if (host_fe_is_zero(&p->zz) || host_fe_is_zero(&p->y)) {
+        memset(r, 0, sizeof *r);
+        return;
+    }
+    bm_zk_fe256 u, v, w, s, xx, m, mm, ss, x3, sx, msx, wy, y3, zz3, zzz3;
+    bm_zk_fq_add(&p->y, &p->y, &u);
+    bm_zk_fq_mul_mont(&u, &u, &v);
+    bm_zk_fq_mul_mont(&u, &v, &w);
+    bm_zk_fq_mul_mont(&p->x, &v, &s);
+    bm_zk_fq_mul_mont(&p->x, &p->x, &xx);
+    bm_zk_fq_add(&xx, &xx, &m);
+    bm_zk_fq_add(&m, &xx, &m);
+    bm_zk_fq_mul_mont(&m, &m, &mm);
+    bm_zk_fq_add(&s, &s, &ss);
+    bm_zk_fq_sub(&mm, &ss, &x3);
+    bm_zk_fq_sub(&s, &x3, &sx);
+    bm_zk_fq_mul_mont(&m, &sx, &msx);
+    bm_zk_fq_mul_mont(&w, &p->y, &wy);
+    bm_zk_fq_sub(&msx, &wy, &y3);
+    bm_zk_fq_mul_mont(&v, &p->zz, &zz3);
+    bm_zk_fq_mul_mont(&w, &p->zzz, &zzz3);
+    r->x = x3;
+    r->y = y3;
+    r->zz = zz3;
+    r->zzz = zzz3;
+}
+
+static void host_xyzz_add(const host_xyzz *p1, const host_xyzz *p2,
+                          host_xyzz *r)
+{
+    if (host_fe_is_zero(&p1->zz)) {
+        *r = *p2;
+        return;
+    }
+    if (host_fe_is_zero(&p2->zz)) {
+        *r = *p1;
+        return;
+    }
+    bm_zk_fe256 u1, u2, s1, s2, dp, dr;
+    bm_zk_fq_mul_mont(&p1->x, &p2->zz, &u1);
+    bm_zk_fq_mul_mont(&p2->x, &p1->zz, &u2);
+    bm_zk_fq_mul_mont(&p1->y, &p2->zzz, &s1);
+    bm_zk_fq_mul_mont(&p2->y, &p1->zzz, &s2);
+    bm_zk_fq_sub(&u2, &u1, &dp);
+    bm_zk_fq_sub(&s2, &s1, &dr);
+    if (host_fe_is_zero(&dp)) {
+        if (host_fe_is_zero(&dr)) {
+            host_xyzz_dbl(p1, r);
+        } else {
+            memset(r, 0, sizeof *r);
+        }
+        return;
+    }
+    bm_zk_fe256 pp, ppp, q, qq, dr2, t1, x3, qx, dqx, sp, y3, zz12, zz3, zzz12,
+        zzz3;
+    bm_zk_fq_mul_mont(&dp, &dp, &pp);
+    bm_zk_fq_mul_mont(&dp, &pp, &ppp);
+    bm_zk_fq_mul_mont(&u1, &pp, &q);
+    bm_zk_fq_add(&q, &q, &qq);
+    bm_zk_fq_mul_mont(&dr, &dr, &dr2);
+    bm_zk_fq_sub(&dr2, &ppp, &t1);
+    bm_zk_fq_sub(&t1, &qq, &x3);
+    bm_zk_fq_sub(&q, &x3, &qx);
+    bm_zk_fq_mul_mont(&dr, &qx, &dqx);
+    bm_zk_fq_mul_mont(&s1, &ppp, &sp);
+    bm_zk_fq_sub(&dqx, &sp, &y3);
+    bm_zk_fq_mul_mont(&p1->zz, &p2->zz, &zz12);
+    bm_zk_fq_mul_mont(&zz12, &pp, &zz3);
+    bm_zk_fq_mul_mont(&p1->zzz, &p2->zzz, &zzz12);
+    bm_zk_fq_mul_mont(&zzz12, &ppp, &zzz3);
+    r->x = x3;
+    r->y = y3;
+    r->zz = zz3;
+    r->zzz = zzz3;
+}
+
+static void host_fold_xyzz_wins_to_affine(const host_xyzz *wins,
+                                          uint32_t n_wins, uint32_t c_bits,
+                                          bm_zk_g1_affine *out)
+{
+    memset(out, 0, sizeof *out);
+    if (n_wins == 0u) {
+        return;
+    }
+    host_xyzz total = wins[n_wins - 1u];
+    for (int w = (int)n_wins - 2; w >= 0; w--) {
+        for (uint32_t k = 0u; k < c_bits; k++) {
+            host_xyzz_dbl(&total, &total);
+        }
+        host_xyzz_add(&total, &wins[w], &total);
+    }
+    if (host_fe_is_zero(&total.zz)) {
+        return;
+    }
+    bm_zk_fe256 prod, t, inv_zz, inv_zzz, xm, ym;
+    bm_zk_fq_mul_mont(&total.zz, &total.zzz, &prod);
+    bm_zk_fq_inv_mont(&prod, &t);
+    bm_zk_fq_mul_mont(&t, &total.zzz, &inv_zz);
+    bm_zk_fq_mul_mont(&t, &total.zz, &inv_zzz);
+    bm_zk_fq_mul_mont(&total.x, &inv_zz, &xm);
+    bm_zk_fq_mul_mont(&total.y, &inv_zzz, &ym);
+    bm_zk_fq_from_mont(&xm, &out->x);
+    bm_zk_fq_from_mont(&ym, &out->y);
+}
+
 static bm_status encode_bn254_msm_core(bm_gpu_zk *ctx, id<MTLCommandBuffer> cb,
                                        BmZkScratch *sc, id<MTLBuffer> sb,
                                        size_t s_off, id<MTLBuffer> pb,
                                        size_t p_off, uint64_t n,
-                                       id<MTLBuffer> ob, size_t o_off)
+                                       id<MTLBuffer> ob, size_t o_off,
+                                       int host_fold, uint32_t *out_c_bits,
+                                       uint32_t *out_n_wins)
 {
-    if (!pso_supports_tg(ctx->cache->msm_window_fold, 1u)) {
+    if (!host_fold && !pso_supports_tg(ctx->cache->msm_window_fold, 1u)) {
         return BM_ERR_UNSUPPORTED;
     }
     const uint32_t o_al16 = ((o_off & 15u) == 0u) ? 1u : 0u;
     if (n == 0ull) {
+        if (out_c_bits != NULL) *out_c_bits = 0u;
+        if (out_n_wins != NULL) *out_n_wins = 0u;
+        if (host_fold) {
+            return BM_OK;
+        }
         if (!ensure_z_priv(sc, ctx->dev, ZSC_PRIV_DUM, 128u)) {
             return BM_ERR_MEMORY;
         }
@@ -3386,6 +3730,8 @@ static bm_status encode_bn254_msm_core(bm_gpu_zk *ctx, id<MTLCommandBuffer> cb,
     }
     const uint32_t c_bits = choose_gpu_msm_c(n);
     const uint32_t n_wins = (254u + c_bits) / c_bits;
+    if (out_c_bits != NULL) *out_c_bits = c_bits;
+    if (out_n_wins != NULL) *out_n_wins = n_wins;
     const uint32_t n_buckets = 1u << (c_bits - 1u);
     const uint32_t g_threads = (n_buckets >= 64u) ? 64u : n_buckets;
     const uint32_t slice_len = n_buckets / g_threads;
@@ -3437,7 +3783,7 @@ static bm_status encode_bn254_msm_core(bm_gpu_zk *ctx, id<MTLCommandBuffer> cb,
         !ensure_z_priv(sc, ctx->dev, ZSC_PRIV_K, (size_t)(carry_b_n * 2ull)) ||
         !ensure_z_priv(sc, ctx->dev, ZSC_PRIV_L, (size_t)(carry_b_n * 128ull)) ||
         !ensure_z_priv(sc, ctx->dev, ZSC_PRIV_M,
-                       (size_t)((uint64_t)n_wins * g_threads * 2ull * 128ull)) ||
+                       (size_t)((uint64_t)n_wins * g_threads * 3ull * 128ull)) ||
         !ensure_z_priv(sc, ctx->dev, ZSC_PRIV_N,
                        (size_t)((uint64_t)n_wins * 128ull))) {
         return BM_ERR_MEMORY;
@@ -3593,14 +3939,16 @@ static bm_status encode_bn254_msm_core(bm_gpu_zk *ctx, id<MTLCommandBuffer> cb,
         [enc endEncoding];
     }
 
-    // 5. Parallel running-sum reduction per window.
+    // 5. Parallel binary-tree running-sum reduction per window.
     {
         gpu_msm_reduce_p rp = {n_buckets, n_wins, g_threads, log_l};
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
         if (enc == nil) return BM_ERR_METAL;
         [enc setComputePipelineState:ctx->cache->msm_bucket_reduce];
         [enc setBuffer:sc->_priv[ZSC_PRIV_H] offset:0 atIndex:0];
-        [enc setBuffer:sc->_priv[ZSC_PRIV_N] offset:0 atIndex:1];
+        [enc setBuffer:(host_fold ? ob : sc->_priv[ZSC_PRIV_N])
+                offset:(host_fold ? o_off : 0u)
+               atIndex:1];
         [enc setBuffer:sc->_priv[ZSC_PRIV_M] offset:0 atIndex:2];
         [enc setBytes:&rp length:sizeof rp atIndex:3];
         [enc dispatchThreadgroups:MTLSizeMake(n_wins, 1, 1)
@@ -3608,8 +3956,9 @@ static bm_status encode_bn254_msm_core(bm_gpu_zk *ctx, id<MTLCommandBuffer> cb,
         [enc endEncoding];
     }
 
-    // 6. Final Horner window fold + XYZZ -> canonical standard affine output.
-    {
+    // 6. Final Horner window fold + XYZZ -> canonical standard affine output
+    //    (skipped on GPU when host_fold != 0 so ARM64 CPU folds <=32 wins in ~12 us).
+    if (!host_fold) {
         gpu_msm_fold_p fp = {c_bits, n_wins, 0u, o_al16};
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
         if (enc == nil) return BM_ERR_METAL;
@@ -3710,7 +4059,8 @@ static bm_status encode_p2_merkle_core(
         return BM_OK;
     }
 
-    if (!pso_supports_tg(ctx->cache->p2_merkle_lvl, 64u)) {
+    if (!pso_supports_tg(ctx->cache->p2_merkle_lvl, 64u) ||
+        !pso_supports_tg(ctx->cache->p2_merkle_sub64, 32u)) {
         return BM_ERR_UNSUPPORTED;
     }
     const uint64_t p0 = g_leaves >> 1;
@@ -3740,14 +4090,62 @@ static bm_status encode_p2_merkle_core(
     uint64_t lvl_total = total_leaves >> 1;
     id<MTLBuffer> cur_src = leaves_b;
     size_t cur_src_off = leaves_off;
+    uint32_t lvl = 0u;
+    uint32_t pass_idx = 0u;
 
-    for (uint32_t lvl = 0u; lvl < total_lvls; lvl++) {
+    while (lvl < total_lvls) {
+        const uint32_t rem = total_lvls - lvl;
         const int is_first = (lvl == 0u);
+        if (rem == 6u && cur_parents == 32ull) {
+            const uint64_t n_sub = cur_parents >> 5;
+            const int is_last = (lvl + 6u == total_lvls);
+            id<MTLBuffer> cur_dst =
+                is_last ? root_b
+                        : ((pass_idx & 1u) == 0u ? sc->_priv[ZSC_PRIV_A]
+                                                 : sc->_priv[ZSC_PRIV_B]);
+            const size_t cur_dst_off = is_last ? root_off : 0u;
+
+            gpu_p2_merkle_sub64_p sp;
+            memset(&sp, 0, sizeof sp);
+            sp.n_sub = n_sub;
+            sp.lvl_total_in = lvl_total << 1;
+            sp.src_is_std = is_first ? 1u : 0u;
+            sp.dst_is_std = is_last ? 1u : 0u;
+            sp.write_heap = (heap_b != nil) ? 1u : 0u;
+            sp.copy_leaves_heap = (heap_b != nil && is_first) ? 1u : 0u;
+            sp.src_aligned16 = ((cur_src_off & 15u) == 0u) ? 1u : 0u;
+            sp.dst_aligned16 = ((cur_dst_off & 15u) == 0u) ? 1u : 0u;
+            sp.heap_aligned16 =
+                (heap_b != nil && (heap_off & 15u) == 0u) ? 1u : 0u;
+
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            if (enc == nil) return BM_ERR_METAL;
+            [enc setComputePipelineState:ctx->cache->p2_merkle_sub64];
+            [enc setBuffer:cur_src offset:cur_src_off atIndex:0];
+            [enc setBuffer:cur_dst offset:cur_dst_off atIndex:1];
+            [enc setBuffer:(heap_b != nil ? heap_b : sc->_priv[ZSC_PRIV_DUM])
+                    offset:(heap_b != nil ? heap_off : 0u)
+                   atIndex:2];
+            [enc setBuffer:ctx->cache->p2_consts_buf offset:0 atIndex:3];
+            [enc setBytes:&sp length:sizeof sp atIndex:4];
+            [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)n_sub, 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+            [enc endEncoding];
+
+            cur_src = cur_dst;
+            cur_src_off = cur_dst_off;
+            cur_parents >>= 6;
+            lvl_total >>= 6;
+            lvl += 6u;
+            pass_idx++;
+            continue;
+        }
+
         const int is_last = (lvl + 1u == total_lvls);
         id<MTLBuffer> cur_dst =
             is_last ? root_b
-                    : ((lvl & 1u) == 0u ? sc->_priv[ZSC_PRIV_A]
-                                        : sc->_priv[ZSC_PRIV_B]);
+                    : ((pass_idx & 1u) == 0u ? sc->_priv[ZSC_PRIV_A]
+                                             : sc->_priv[ZSC_PRIV_B]);
         const size_t cur_dst_off = is_last ? root_off : 0u;
 
         gpu_p2_merkle_lvl_p mp;
@@ -3785,6 +4183,8 @@ static bm_status encode_p2_merkle_core(
         cur_src_off = cur_dst_off;
         cur_parents >>= 1;
         lvl_total >>= 1;
+        lvl++;
+        pass_idx++;
     }
     return BM_OK;
 }
@@ -3950,7 +4350,8 @@ bm_status bm_gpu_zk_bn254_msm_encode(bm_gpu_zk *ctx, void *cb_ptr,
         return BM_ERR_MEMORY;
     }
     bm_status st = encode_bn254_msm_core(ctx, cb, sc, sb, scalars_off, pb,
-                                         points_off, n, ob, out_off);
+                                         points_off, n, ob, out_off, 0, NULL,
+                                         NULL);
     if (st == BM_OK) {
         const uint64_t next_sig = sc.doneSig + 1ull;
         sc.doneSig = next_sig;
@@ -4236,8 +4637,10 @@ bm_status bm_gpu_zk_fr_inv_batch(bm_gpu_zk *ctx, void *in_buf, void *out_buf,
     pthread_mutex_lock(&ctx->lock);
     if (eff == BM_ZK_HETERO) {
         const uint64_t key_h = hash_u64(0xF12002ull, n);
+        const double init_f =
+            (n <= 98304ull) ? 0.25 : ((n <= 393216ull) ? 0.42 : 0.72);
         const double frac =
-            hetero_choose_frac(ctx, ZK_OP_FR_INV, key_h, (double)n, 0.72);
+            hetero_choose_frac(ctx, ZK_OP_FR_INV, key_h, (double)n, init_f);
         const uint64_t g_n = hetero_aligned_split_u64(n, align, frac);
         if (g_n == 0ull) {
             pthread_mutex_unlock(&ctx->lock);
@@ -4245,45 +4648,43 @@ bm_status bm_gpu_zk_fr_inv_batch(bm_gpu_zk *ctx, void *in_buf, void *out_buf,
                                           (bm_zk_fe256 *)ob.contents, n, params);
         }
         const int cal_w = want_hetero_cal_wait(ctx, ZK_OP_FR_INV, key_h);
-        id<MTLCommandBuffer> cb = [ctx->queue commandBuffer];
-        if (cb == nil) {
+        const uint64_t cpu_mid = g_n + ((n - g_n) >> 1);
+        fr_inv_host_plan plan;
+        id<MTLCommandBuffer> cb1 = [ctx->queue commandBuffer];
+        if (cb1 == nil) {
             pthread_mutex_unlock(&ctx->lock);
             return BM_ERR_METAL;
         }
-        st = encode_fr_inv_core(ctx, cb, ctx->sync_scratch, ib, 0u, ob, 0u, g_n);
+        st = encode_fr_inv_fwd_top(ctx, cb1, ctx->sync_scratch, ib, 0u, g_n,
+                                   &plan);
         if (st != BM_OK) {
             pthread_mutex_unlock(&ctx->lock);
             return st;
         }
         const uint64_t t_commit = host_uptime_ns();
         const uint64_t t0 = bm_cpu_now_ns();
-        uint64_t sig = 0ull;
+        uint64_t sig1 = 0ull;
         if (cal_w || info != NULL) {
-            [cb commit];
+            [cb1 commit];
         } else {
-            sig = ++ctx->signal;
-            [cb encodeSignalEvent:ctx->event value:sig];
-            [cb commit];
+            sig1 = ++ctx->signal;
+            [cb1 encodeSignalEvent:ctx->event value:sig1];
+            [cb1 commit];
         }
         const uint64_t c0 = bm_cpu_now_ns();
         bm_cpu_zk_fr_inv_slice((const bm_zk_fe256 *)ib.contents,
-                               (bm_zk_fe256 *)ob.contents, g_n, n, threads);
-        const uint64_t c_dur = bm_cpu_now_ns() - c0;
-        int gpu_early = 0;
+                               (bm_zk_fe256 *)ob.contents, g_n, cpu_mid,
+                               threads);
+        const uint64_t c_dur1 = bm_cpu_now_ns() - c0;
         if (cal_w || info != NULL) {
-            [cb waitUntilCompleted];
-            if (cb.status != MTLCommandBufferStatusCompleted) {
+            [cb1 waitUntilCompleted];
+            if (cb1.status != MTLCommandBufferStatusCompleted) {
                 pthread_mutex_unlock(&ctx->lock);
                 return BM_ERR_GPU;
             }
-            if (info != NULL) {
-                const CFTimeInterval gs = cb.GPUStartTime, ge = cb.GPUEndTime;
-                info->gpu_ns = (ge > gs && gs > 0.0) ? (ge - gs) * 1e9 : 0.0;
-            }
         } else {
-            gpu_early = (ctx->event.signaledValue >= sig) ? 1 : 0;
-            st = wait_event_spin(ctx, sig);
-            if (st == BM_OK && cb.status == MTLCommandBufferStatusError) {
+            st = wait_event_spin(ctx, sig1);
+            if (st == BM_OK && cb1.status == MTLCommandBufferStatusError) {
                 st = BM_ERR_GPU;
             }
             if (st != BM_OK) {
@@ -4291,22 +4692,118 @@ bm_status bm_gpu_zk_fr_inv_batch(bm_gpu_zk *ctx, void *in_buf, void *out_buf,
                 return st;
             }
         }
-        const uint64_t g_wall = bm_cpu_now_ns() - t0;
-        hetero_record(ctx, ZK_OP_FR_INV, key_h, (double)g_n, (double)(n - g_n),
-                      t_commit, cb, c_dur, g_wall, cal_w || (info != NULL),
-                      gpu_early);
+        // Invert top <= 2048 chunk products in ~10 us on ARM64!
+        bm_zk_fe256 *sh =
+            (bm_zk_fe256 *)ctx->sync_scratch->_sh[ZSC_SH_SMALL].contents;
+        bm_cpu_zk_fr_inv_slice(sh, sh, 0ull, plan.m_top, threads);
+
+        id<MTLCommandBuffer> cb2 = [ctx->queue commandBuffer];
+        if (cb2 == nil) {
+            pthread_mutex_unlock(&ctx->lock);
+            return BM_ERR_METAL;
+        }
+        st = encode_fr_inv_bwd_top(ctx, cb2, ctx->sync_scratch, ib, 0u, ob, 0u,
+                                   &plan);
+        if (st != BM_OK) {
+            pthread_mutex_unlock(&ctx->lock);
+            return st;
+        }
+        uint64_t sig2 = 0ull;
+        if (cal_w || info != NULL) {
+            [cb2 commit];
+        } else {
+            sig2 = ++ctx->signal;
+            [cb2 encodeSignalEvent:ctx->event value:sig2];
+            [cb2 commit];
+        }
+        const uint64_t c1 = bm_cpu_now_ns();
+        bm_cpu_zk_fr_inv_slice((const bm_zk_fe256 *)ib.contents,
+                               (bm_zk_fe256 *)ob.contents, cpu_mid, n, threads);
+        const uint64_t c_dur = c_dur1 + (bm_cpu_now_ns() - c1);
+        int gpu_early = 0;
+        if (cal_w || info != NULL) {
+            [cb2 waitUntilCompleted];
+            if (cb2.status != MTLCommandBufferStatusCompleted) {
+                pthread_mutex_unlock(&ctx->lock);
+                return BM_ERR_GPU;
+            }
+            const uint64_t g1_ns =
+                (cb1.GPUEndTime > cb1.GPUStartTime && cb1.GPUStartTime > 0.0)
+                    ? host_sec_ns(cb1.GPUEndTime - cb1.GPUStartTime)
+                    : 0ull;
+            const uint64_t g2_ns =
+                (cb2.GPUEndTime > cb2.GPUStartTime && cb2.GPUStartTime > 0.0)
+                    ? host_sec_ns(cb2.GPUEndTime - cb2.GPUStartTime)
+                    : 0ull;
+            if (info != NULL) {
+                info->gpu_ns = (double)(g1_ns + g2_ns);
+            }
+            if (ctx->user_split_frac <= 0.0f) {
+                zk_hetero_state *tr = &ctx->hetero[ZK_OP_FR_INV];
+                if (tr->key == key_h) {
+                    const uint32_t prev = tr->calls++;
+                    if (prev > 0u) {
+                        update_rate(&tr->cpu_rate, (double)(n - g_n), c_dur);
+                        tr->recal = 0u;
+                        tr->early_streak = 0u;
+                        if (g1_ns + g2_ns > 0ull) {
+                            update_rate(&tr->gpu_rate, (double)g_n,
+                                        g1_ns + g2_ns);
+                            const uint64_t gs1 = host_sec_ns(cb1.GPUStartTime);
+                            if (gs1 > t_commit) {
+                                update_latency(&tr->gpu_launch_ns,
+                                               (gs1 - t_commit) * 2ull);
+                            }
+                            tr->analytical_pending = 1u;
+                        }
+                    }
+                }
+            }
+        } else {
+            gpu_early = (ctx->event.signaledValue >= sig2) ? 1 : 0;
+            st = wait_event_spin(ctx, sig2);
+            if (st == BM_OK && cb2.status == MTLCommandBufferStatusError) {
+                st = BM_ERR_GPU;
+            }
+            if (st != BM_OK) {
+                pthread_mutex_unlock(&ctx->lock);
+                return st;
+            }
+            const uint64_t g_wall = bm_cpu_now_ns() - t0;
+            hetero_record(ctx, ZK_OP_FR_INV, key_h, (double)g_n,
+                          (double)(n - g_n), t_commit, cb2, c_dur, g_wall, 0,
+                          gpu_early);
+        }
         pthread_mutex_unlock(&ctx->lock);
         return BM_OK;
     }
-    id<MTLCommandBuffer> cb = [ctx->queue commandBuffer];
-    if (cb == nil) {
+    // Pure GPU path (native MTLStorageModePrivate supported via shared m_top).
+    fr_inv_host_plan plan;
+    id<MTLCommandBuffer> cb1 = [ctx->queue commandBuffer];
+    if (cb1 == nil) {
         pthread_mutex_unlock(&ctx->lock);
         return BM_ERR_METAL;
     }
-    st = encode_fr_inv_core(ctx, cb, ctx->sync_scratch, ib, 0u, ob, 0u, n);
+    st = encode_fr_inv_fwd_top(ctx, cb1, ctx->sync_scratch, ib, 0u, n, &plan);
     if (st == BM_OK) {
-        st = commit_and_wait_locked(ctx, cb, 0,
+        st = commit_and_wait_locked(ctx, cb1, 0,
                                     info != NULL ? &info->gpu_ns : NULL);
+    }
+    if (st == BM_OK) {
+        bm_zk_fe256 *sh =
+            (bm_zk_fe256 *)ctx->sync_scratch->_sh[ZSC_SH_SMALL].contents;
+        bm_cpu_zk_fr_inv_slice(sh, sh, 0ull, plan.m_top, threads);
+        id<MTLCommandBuffer> cb2 = [ctx->queue commandBuffer];
+        if (cb2 == nil) {
+            pthread_mutex_unlock(&ctx->lock);
+            return BM_ERR_METAL;
+        }
+        st = encode_fr_inv_bwd_top(ctx, cb2, ctx->sync_scratch, ib, 0u, ob, 0u,
+                                   &plan);
+        if (st == BM_OK) {
+            st = commit_and_wait_locked(ctx, cb2, 0,
+                                        info != NULL ? &info->gpu_ns : NULL);
+        }
     }
     pthread_mutex_unlock(&ctx->lock);
     return st;
@@ -4681,14 +5178,16 @@ bm_status bm_gpu_zk_bn254_msm(bm_gpu_zk *ctx, void *scalars_buf,
                                    params);
     }
     pthread_mutex_lock(&ctx->lock);
-    if (!ensure_z_sh(ctx->sync_scratch, ctx->dev, ZSC_SH_SMALL, 64u)) {
+    if (!ensure_z_sh(ctx->sync_scratch, ctx->dev, ZSC_SH_SMALL, 64u * 128u)) {
         pthread_mutex_unlock(&ctx->lock);
         return BM_ERR_MEMORY;
     }
     if (eff == BM_ZK_HETERO) {
         const uint64_t key_h = hash_u64(0xB25401ull, n);
+        const double init_f =
+            (n <= 32768ull) ? 0.32 : ((n <= 131072ull) ? 0.50 : 0.65);
         const double frac =
-            hetero_choose_frac(ctx, ZK_OP_MSM, key_h, (double)n, 0.55);
+            hetero_choose_frac(ctx, ZK_OP_MSM, key_h, (double)n, init_f);
         const uint64_t g_n = hetero_aligned_split_u64(n, align, frac);
         if (g_n == 0ull) {
             pthread_mutex_unlock(&ctx->lock);
@@ -4702,9 +5201,10 @@ bm_status bm_gpu_zk_bn254_msm(bm_gpu_zk *ctx, void *scalars_buf,
             pthread_mutex_unlock(&ctx->lock);
             return BM_ERR_METAL;
         }
+        uint32_t g_c = 0u, g_wins = 0u;
         st = encode_bn254_msm_core(ctx, cb, ctx->sync_scratch, sb, 0u, pb, 0u,
                                    g_n, ctx->sync_scratch->_sh[ZSC_SH_SMALL],
-                                   0u);
+                                   0u, 1, &g_c, &g_wins);
         if (st != BM_OK) {
             pthread_mutex_unlock(&ctx->lock);
             return st;
@@ -4753,7 +5253,9 @@ bm_status bm_gpu_zk_bn254_msm(bm_gpu_zk *ctx, void *scalars_buf,
         }
         const uint64_t g_wall = bm_cpu_now_ns() - t0;
         bm_zk_g1_affine r_gpu;
-        memcpy(&r_gpu, ctx->sync_scratch->_sh[ZSC_SH_SMALL].contents, 64u);
+        host_fold_xyzz_wins_to_affine(
+            (const host_xyzz *)ctx->sync_scratch->_sh[ZSC_SH_SMALL].contents,
+            g_wins, g_c, &r_gpu);
         bm_zk_g1_add(&r_gpu, &r_cpu, out);
         hetero_record(ctx, ZK_OP_MSM, key_h, (double)g_n, (double)(n - g_n),
                       t_commit, cb, c_dur, g_wall, cal_w || (info != NULL),
@@ -4768,14 +5270,18 @@ bm_status bm_gpu_zk_bn254_msm(bm_gpu_zk *ctx, void *scalars_buf,
         pthread_mutex_unlock(&ctx->lock);
         return BM_ERR_METAL;
     }
+    uint32_t g_c = 0u, g_wins = 0u;
     st = encode_bn254_msm_core(ctx, cb, ctx->sync_scratch, sb, 0u, pb, 0u, n,
-                               ctx->sync_scratch->_sh[ZSC_SH_SMALL], 0u);
+                               ctx->sync_scratch->_sh[ZSC_SH_SMALL], 0u, 1,
+                               &g_c, &g_wins);
     if (st == BM_OK) {
         st = commit_and_wait_locked(ctx, cb, 0,
                                     info != NULL ? &info->gpu_ns : NULL);
     }
     if (st == BM_OK) {
-        memcpy(out, ctx->sync_scratch->_sh[ZSC_SH_SMALL].contents, 64u);
+        host_fold_xyzz_wins_to_affine(
+            (const host_xyzz *)ctx->sync_scratch->_sh[ZSC_SH_SMALL].contents,
+            g_wins, g_c, out);
     }
     pthread_mutex_unlock(&ctx->lock);
     return st;
@@ -4961,8 +5467,8 @@ bm_status bm_gpu_zk_poseidon2_merkle(bm_gpu_zk *ctx, void *leaves_buf,
     // cache-line disjoint in sub_roots). When nodes_out != NULL, reserve a
     // 4-subtree guard gap (gap_end = g_sub + 4) filled after GPU join so every
     // level of the 0-based heap stays strictly 128B cache-line disjoint!
-    const uint64_t sub_sz = 64ull;
-    const uint32_t sub_lvls = 6u;
+    const uint64_t sub_sz = (n_leaves >= 16384ull) ? 256ull : 64ull;
+    const uint32_t sub_lvls = (n_leaves >= 16384ull) ? 8u : 6u;
     const uint64_t min_hetero_leaves = (nb != nil) ? 1024ull : 512ull;
     if (eff == BM_ZK_CPU ||
         (eff == BM_ZK_HETERO && n_leaves < min_hetero_leaves)) {
@@ -4977,7 +5483,7 @@ bm_status bm_gpu_zk_poseidon2_merkle(bm_gpu_zk *ctx, void *leaves_buf,
         const uint64_t key_h =
             hash_u64(0x905E02ull, (n_leaves << 1) | (nb != nil ? 1ull : 0ull));
         const double frac =
-            hetero_choose_frac(ctx, ZK_OP_P2_MERKLE, key_h, (double)n_sub, 0.72);
+            hetero_choose_frac(ctx, ZK_OP_P2_MERKLE, key_h, (double)n_sub, 0.78);
         const uint64_t g_sub = hetero_aligned_split_u64(n_sub, sub_align, frac);
         if (g_sub == 0ull) {
             pthread_mutex_unlock(&ctx->lock);

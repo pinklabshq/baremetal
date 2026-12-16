@@ -1947,6 +1947,51 @@ static void msm_win_worker(void *vctx, uint32_t idx)
         if (w >= ctx->n_wins) {
             break;
         }
+        // When a window has <= 256 possible buckets (e.g. a narrow top window
+        // where 254 - w*c <= 8, or small c <= 9), accumulate directly into
+        // L1-resident XYZZ buckets to avoid small-batch inversion collisions.
+        if (n_buckets <= 256u || (uint64_t)w * (uint64_t)c_bits >= 246ull) {
+            uint32_t active_bkt = n_buckets;
+            if (n_buckets > 256u) {
+                const uint32_t bit_lo = w * c_bits;
+                active_bkt =
+                    (bit_lo >= 254u) ? 1u : (1u << (254u - bit_lo));
+                if (active_bkt > n_buckets) {
+                    active_bkt = n_buckets;
+                }
+            }
+            g1_xyzz small_bkts[256];
+            memset(small_bkts, 0, (size_t)active_bkt * sizeof(g1_xyzz));
+            for (uint64_t i = 0ull; i < ctx->count; i++) {
+                const bm_zk_g1_affine pm = ctx->pts_m[i];
+                if (g1_aff_is_inf(&pm)) {
+                    continue;
+                }
+                const int32_t d = scalar_signed_digit(
+                    &ctx->scalars[ctx->start + i], w, c_bits);
+                if (d == 0) {
+                    continue;
+                }
+                const uint32_t b = (uint32_t)(d > 0 ? d : -d) - 1u;
+                bm_zk_g1_affine pt = pm;
+                if (d < 0) {
+                    pt.y = fq_neg(pt.y);
+                }
+                small_bkts[b] = xyzz_madd(small_bkts[b], pt);
+            }
+            g1_xyzz running = xyzz_inf();
+            g1_xyzz wsum = xyzz_inf();
+            for (uint32_t b = active_bkt; b > 0u; b--) {
+                if (!xyzz_is_inf(&small_bkts[b - 1u])) {
+                    running = xyzz_add(running, small_bkts[b - 1u]);
+                }
+                if (!xyzz_is_inf(&running)) {
+                    wsum = xyzz_add(wsum, running);
+                }
+            }
+            ctx->win_sums[w] = wsum;
+            continue;
+        }
         memset(buckets, 0, (size_t)n_buckets * sizeof(bm_zk_g1_affine));
         memset(in_batch, 0, ctx->bitset_words * sizeof(uint64_t));
         uint32_t bcnt = 0u;
@@ -2478,9 +2523,9 @@ static void p2_merkle_sub_worker(void *vctx, uint32_t idx)
         c->start_sub + (c->count_sub * (uint64_t)idx) / c->parts;
     const uint64_t hi =
         c->start_sub + (c->count_sub * (uint64_t)(idx + 1u)) / c->parts;
-    const uint64_t sub_sz = c->sub_sz; // <= 128
+    const uint64_t sub_sz = c->sub_sz; // <= 256
     const uint64_t n_sub = c->total_leaves / sub_sz;
-    bm_zk_fe256 buf[128];
+    bm_zk_fe256 buf[256];
 
     for (uint64_t s = lo; s < hi; s++) {
         const uint64_t leaf_base = s * sub_sz;
@@ -2553,6 +2598,33 @@ static void p2_merkle_lvl_worker(void *vctx, uint32_t idx)
     }
 }
 
+typedef struct p2_merkle_flat_ctx {
+    bm_zk_fe256 *nodes;
+    uint64_t chunk_sz;
+    uint32_t n_chunks;
+    bm_zk_fe256 *chunk_roots;
+} p2_merkle_flat_ctx;
+
+static void p2_merkle_flat_worker(void *vctx, uint32_t idx)
+{
+    const p2_merkle_flat_ctx *c = (const p2_merkle_flat_ctx *)vctx;
+    bm_zk_fe256 *base = c->nodes + (uint64_t)idx * c->chunk_sz;
+    const uint64_t half0 = c->chunk_sz >> 1;
+    for (uint64_t i = 0ull; i < half0; i++) {
+        base[i] = p2_hash2_mont(fr_to_mont(base[2ull * i]),
+                                fr_to_mont(base[2ull * i + 1ull]));
+    }
+    uint64_t cur = half0;
+    while (cur > 1ull) {
+        const uint64_t h = cur >> 1;
+        for (uint64_t i = 0ull; i < h; i++) {
+            base[i] = p2_hash2_mont(base[2ull * i], base[2ull * i + 1ull]);
+        }
+        cur = h;
+    }
+    c->chunk_roots[idx] = fr_from_mont(base[0]);
+}
+
 __attribute__((visibility("hidden"))) void
 bm_cpu_zk_poseidon2_merkle_reduce_top(bm_zk_fe256 *nodes, uint64_t level_n,
                                       bm_zk_fe256 *root_out, int is_heap_nodes,
@@ -2560,6 +2632,25 @@ bm_cpu_zk_poseidon2_merkle_reduce_top(bm_zk_fe256 *nodes, uint64_t level_n,
 {
     p2_ensure_init();
     const uint32_t nt = zk_resolve_threads(threads);
+    if (!is_heap_nodes && nt > 1u && level_n >= 128ull) {
+        const uint32_t n_chunks = (level_n >= 512ull) ? 64u : 16u;
+        bm_zk_fe256 chunk_roots[64];
+        p2_merkle_flat_ctx fctx = {nodes, level_n / (uint64_t)n_chunks,
+                                   n_chunks, chunk_roots};
+        bm_sme_pool_run(p2_merkle_flat_worker, &fctx, n_chunks);
+        uint64_t cur = (uint64_t)n_chunks;
+        while (cur > 1ull) {
+            const uint64_t parents = cur >> 1;
+            for (uint64_t i = 0ull; i < parents; i++) {
+                chunk_roots[i] = fr_from_mont(
+                    p2_hash2_mont(fr_to_mont(chunk_roots[2ull * i]),
+                                  fr_to_mont(chunk_roots[2ull * i + 1ull])));
+            }
+            cur = parents;
+        }
+        *root_out = chunk_roots[0];
+        return;
+    }
     uint64_t cur = level_n;
     while (cur > 1ull) {
         const uint64_t parents = cur >> 1;
