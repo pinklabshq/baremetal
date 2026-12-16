@@ -60,5 +60,6 @@
 #include <baremetal/fem.h>
 #include <baremetal/tomo.h>
 #include <baremetal/mcmc.h>
+#include <baremetal/em.h>
 
 #endif
