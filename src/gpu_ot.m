@@ -71,8 +71,8 @@ __attribute__((visibility("hidden"))) bm_status bm_cpu_ot_sw_slice_f32(
 #define OT_HETERO_CAL_CALLS 4u
 #define OT_LN2 0.693147180559945309417232121458176568
 #define OT_LOG2E 1.442695040888963407359924681001892137
-#define OT_AUC_SWEEPS_PER_CB 128u
-#define OT_AUC_ENCODE_SWEEPS 256u
+#define OT_AUC_SWEEPS_PER_CB 64u
+#define OT_AUC_ENCODE_SWEEPS 128u
 
 static void set_msg(char *msg, size_t sz, const char *text)
 {
@@ -359,7 +359,7 @@ typedef struct gpu_ot_auc_state {
     float total_cost_hi;
     float total_cost_lo;
     uint32_t max_iters;
-    uint32_t pad0;
+    uint32_t tail_thresh;
 } gpu_ot_auc_state;
 
 typedef struct gpu_ot_auc_p {
@@ -576,9 +576,9 @@ static NSString *ot_sinkhorn_bary_metal_source(void)
         "    }\n"
         "}\n"
         "\n"
-        "// Zero-materialization 64x64x16 Flash-Sinkhorn LSE half-step.\n"
+        "// Zero-materialization 64x64x16 Flash-Sinkhorn LSE half-step (row-major float4 + HW transpose).\n"
         "// 256 threads (8 simdgroups = 4x2 of 16x32), explicit named scalar\n"
-        "// accumulators c00..c13 (ZERO indexed arrays), 9.3 KiB TG SRAM.\n"
+        "// accumulators c00..c13 (ZERO indexed arrays), 11.0 KiB TG SRAM (2-3 TGs/core).\n"
         "kernel void ot_flash_lse_64x64_f32(\n"
         "    const device float *P_row [[buffer(0)]],\n"
         "    const device float *P_col [[buffer(1)]],\n"
@@ -596,7 +596,7 @@ static NSString *ot_sinkhorn_bary_metal_source(void)
         "    uint sgl [[thread_index_in_simdgroup]]) {\n"
         "    if (P.check_conv != 0u && st->converged != 0u) return;\n"
         "\n"
-        "    threadgroup float smem[2128]; // [64*17] + [16*65] aliased as [8*8*33]\n"
+        "    threadgroup float smem[2560]; // [64*20] + [64*20] aliased as [8*8*33]\n"
         "    threadgroup float tg_rn[64];\n"
         "    threadgroup float tg_cn[64];\n"
         "    threadgroup float tg_cv[64];\n"
@@ -610,6 +610,10 @@ static NSString *ot_sinkhorn_bary_metal_source(void)
         "    const uint r8 = sgl >> 2;          // 0..7\n"
         "    const uint c_grp = (sgl & 3u) * 8u; // 0,8,16,24\n"
         "    const bool d_aligned4 = ((d & 3u) == 0u);\n"
+        "    const bool d_aligned16 = ((d & 15u) == 0u);\n"
+        "    const bool full_r = (r_base + 64u <= P.r_count);\n"
+        "    const uint metric = P.metric;\n"
+        "    const float ie = P.inv_eps_l2;\n"
         "\n"
         "    if (lid < 64u) {\n"
         "        uint lr = r_base + lid;\n"
@@ -623,10 +627,15 @@ static NSString *ot_sinkhorn_bary_metal_source(void)
         "    float m1 = -INFINITY, l1 = 0.0f;\n"
         "\n"
         "    threadgroup float *smem_a = smem;\n"
-        "    threadgroup float *smem_b = smem + 1088u;\n"
+        "    threadgroup float *smem_b = smem + 1280u;\n"
         "    threadgroup float *smem_s = smem + sg * 264u; // 8 * 33\n"
+        "    const uint r_l = lid >> 2;         // 0..63\n"
+        "    const uint d4 = (lid & 3u) << 2;   // 0,4,8,12\n"
+        "    const uint lr = r_base + r_l;\n"
+        "    const device float *xr = (lr < P.r_count) ? (P_row + (ulong)(P.r_start + lr) * d) : nullptr;\n"
         "\n"
         "    for (uint c0 = 0u; c0 < c_cnt; c0 += 64u) {\n"
+        "        const bool full_c = (c0 + 64u <= c_cnt);\n"
         "        if (lid < 64u) {\n"
         "            uint cc = c0 + lid;\n"
         "            tg_cn[lid] = (cc < c_cnt) ? col_norm[cc] : 0.0f;\n"
@@ -635,59 +644,55 @@ static NSString *ot_sinkhorn_bary_metal_source(void)
         "        simdgroup_float8x8 c00(0.0f), c01(0.0f), c02(0.0f), c03(0.0f);\n"
         "        simdgroup_float8x8 c10(0.0f), c11(0.0f), c12(0.0f), c13(0.0f);\n"
         "\n"
-        "        const uint r_l = lid >> 2;         // 0..63\n"
-        "        const uint d4 = (lid & 3u) << 2;   // 0,4,8,12\n"
-        "        const uint lr = r_base + r_l;\n"
         "        const uint cc_l = c0 + r_l;\n"
+        "        const device float *yr = (cc_l < c_cnt) ? (P_col + (ulong)cc_l * d) : nullptr;\n"
         "\n"
         "        for (uint d0 = 0u; d0 < d; d0 += 16u) {\n"
         "            const uint gd = d0 + d4;\n"
         "            float4 xv = float4(0.0f);\n"
-        "            if (lr < P.r_count) {\n"
-        "                const device float *xr = P_row + (ulong)(P.r_start + lr) * d;\n"
-        "                if (d_aligned4 && gd + 4u <= d) {\n"
-        "                    xv = *reinterpret_cast<const device float4 *>(xr + gd);\n"
-        "                } else {\n"
-        "                    if (gd + 0u < d) xv.x = xr[gd + 0u];\n"
-        "                    if (gd + 1u < d) xv.y = xr[gd + 1u];\n"
-        "                    if (gd + 2u < d) xv.z = xr[gd + 2u];\n"
-        "                    if (gd + 3u < d) xv.w = xr[gd + 3u];\n"
-        "                }\n"
-        "            }\n"
-        "            threadgroup float *da = smem_a + r_l * 17u + d4;\n"
-        "            da[0] = xv.x; da[1] = xv.y; da[2] = xv.z; da[3] = xv.w;\n"
-        "\n"
         "            float4 yv = float4(0.0f);\n"
-        "            if (cc_l < c_cnt) {\n"
-        "                const device float *yr = P_col + (ulong)cc_l * d;\n"
-        "                if (d_aligned4 && gd + 4u <= d) {\n"
-        "                    yv = *reinterpret_cast<const device float4 *>(yr + gd);\n"
-        "                } else {\n"
-        "                    if (gd + 0u < d) yv.x = yr[gd + 0u];\n"
-        "                    if (gd + 1u < d) yv.y = yr[gd + 1u];\n"
-        "                    if (gd + 2u < d) yv.z = yr[gd + 2u];\n"
-        "                    if (gd + 3u < d) yv.w = yr[gd + 3u];\n"
+        "            if (full_r && full_c && d_aligned16) {\n"
+        "                xv = *reinterpret_cast<const device float4 *>(xr + gd);\n"
+        "                yv = *reinterpret_cast<const device float4 *>(yr + gd);\n"
+        "            } else {\n"
+        "                if (lr < P.r_count) {\n"
+        "                    if (d_aligned4 && gd + 4u <= d) {\n"
+        "                        xv = *reinterpret_cast<const device float4 *>(xr + gd);\n"
+        "                    } else {\n"
+        "                        if (gd + 0u < d) xv.x = xr[gd + 0u];\n"
+        "                        if (gd + 1u < d) xv.y = xr[gd + 1u];\n"
+        "                        if (gd + 2u < d) xv.z = xr[gd + 2u];\n"
+        "                        if (gd + 3u < d) xv.w = xr[gd + 3u];\n"
+        "                    }\n"
+        "                }\n"
+        "                if (cc_l < c_cnt) {\n"
+        "                    if (d_aligned4 && gd + 4u <= d) {\n"
+        "                        yv = *reinterpret_cast<const device float4 *>(yr + gd);\n"
+        "                    } else {\n"
+        "                        if (gd + 0u < d) yv.x = yr[gd + 0u];\n"
+        "                        if (gd + 1u < d) yv.y = yr[gd + 1u];\n"
+        "                        if (gd + 2u < d) yv.z = yr[gd + 2u];\n"
+        "                        if (gd + 3u < d) yv.w = yr[gd + 3u];\n"
+        "                    }\n"
         "                }\n"
         "            }\n"
-        "            smem_b[(d4 + 0u) * 65u + r_l] = yv.x;\n"
-        "            smem_b[(d4 + 1u) * 65u + r_l] = yv.y;\n"
-        "            smem_b[(d4 + 2u) * 65u + r_l] = yv.z;\n"
-        "            smem_b[(d4 + 3u) * 65u + r_l] = yv.w;\n"
+        "            *reinterpret_cast<threadgroup float4 *>(smem_a + r_l * 20u + d4) = xv;\n"
+        "            *reinterpret_cast<threadgroup float4 *>(smem_b + r_l * 20u + d4) = yv;\n"
         "\n"
         "            threadgroup_barrier(mem_flags::mem_threadgroup);\n"
         "\n"
         "            for (uint kk = 0u; kk < 16u; kk += 8u) {\n"
         "                simdgroup_float8x8 a0, a1, b0, b1;\n"
-        "                simdgroup_load(a0, smem_a + (sg_r + 0u) * 17u + kk, 17u);\n"
-        "                simdgroup_load(a1, smem_a + (sg_r + 8u) * 17u + kk, 17u);\n"
-        "                simdgroup_load(b0, smem_b + kk * 65u + sg_c + 0u, 65u);\n"
-        "                simdgroup_load(b1, smem_b + kk * 65u + sg_c + 8u, 65u);\n"
+        "                simdgroup_load(a0, smem_a + (sg_r + 0u) * 20u + kk, 20u);\n"
+        "                simdgroup_load(a1, smem_a + (sg_r + 8u) * 20u + kk, 20u);\n"
+        "                simdgroup_load(b0, smem_b + (sg_c + 0u) * 20u + kk, 20u, ulong2(0, 0), true);\n"
+        "                simdgroup_load(b1, smem_b + (sg_c + 8u) * 20u + kk, 20u, ulong2(0, 0), true);\n"
         "                simdgroup_multiply_accumulate(c00, a0, b0, c00);\n"
         "                simdgroup_multiply_accumulate(c10, a1, b0, c10);\n"
-        "                simdgroup_load(b0, smem_b + kk * 65u + sg_c + 16u, 65u);\n"
+        "                simdgroup_load(b0, smem_b + (sg_c + 16u) * 20u + kk, 20u, ulong2(0, 0), true);\n"
         "                simdgroup_multiply_accumulate(c01, a0, b1, c01);\n"
         "                simdgroup_multiply_accumulate(c11, a1, b1, c11);\n"
-        "                simdgroup_load(b1, smem_b + kk * 65u + sg_c + 24u, 65u);\n"
+        "                simdgroup_load(b1, smem_b + (sg_c + 24u) * 20u + kk, 20u, ulong2(0, 0), true);\n"
         "                simdgroup_multiply_accumulate(c02, a0, b0, c02);\n"
         "                simdgroup_multiply_accumulate(c12, a1, b0, c12);\n"
         "                simdgroup_multiply_accumulate(c03, a0, b1, c03);\n"
@@ -707,15 +712,24 @@ static NSString *ot_sinkhorn_bary_metal_source(void)
         "            const threadgroup float *dr = smem_s + r8 * 33u + c_grp;\n"
         "            float zv[8];\n"
         "            float tm = -INFINITY;\n"
-        "            for (uint u = 0u; u < 8u; u++) {\n"
-        "                uint gj = col_base + u;\n"
-        "                if (gj < c_cnt) {\n"
-        "                    float cv = ot_cost_val(dr[u], rn0, tg_cn[sg_c + c_grp + u], P.metric);\n"
-        "                    float z = fma(-cv, P.inv_eps_l2, tg_cv[sg_c + c_grp + u]);\n"
+        "            if (full_c && metric == 0u) {\n"
+        "                for (uint u = 0u; u < 8u; u++) {\n"
+        "                    float cv = max(0.0f, fma(-2.0f, dr[u], rn0 + tg_cn[sg_c + c_grp + u]));\n"
+        "                    float z = fma(-cv, ie, tg_cv[sg_c + c_grp + u]);\n"
         "                    zv[u] = z;\n"
         "                    tm = max(tm, z);\n"
-        "                } else {\n"
-        "                    zv[u] = -INFINITY;\n"
+        "                }\n"
+        "            } else {\n"
+        "                for (uint u = 0u; u < 8u; u++) {\n"
+        "                    uint gj = col_base + u;\n"
+        "                    if (gj < c_cnt) {\n"
+        "                        float cv = ot_cost_val(dr[u], rn0, tg_cn[sg_c + c_grp + u], metric);\n"
+        "                        float z = fma(-cv, ie, tg_cv[sg_c + c_grp + u]);\n"
+        "                        zv[u] = z;\n"
+        "                        tm = max(tm, z);\n"
+        "                    } else {\n"
+        "                        zv[u] = -INFINITY;\n"
+        "                    }\n"
         "                }\n"
         "            }\n"
         "            tm = max(tm, simd_shuffle_xor(tm, 1u));\n"
@@ -723,12 +737,14 @@ static NSString *ot_sinkhorn_bary_metal_source(void)
         "            float nm = max(m0, tm);\n"
         "            if (l0 > 0.0f && nm > m0) l0 *= exp2(m0 - nm);\n"
         "            float ts = 0.0f;\n"
-        "            if (isfinite(nm)) {\n"
+        "            if (full_c) {\n"
+        "                ts = (exp2(zv[0] - nm) + exp2(zv[1] - nm)) +\n"
+        "                     (exp2(zv[2] - nm) + exp2(zv[3] - nm)) +\n"
+        "                     (exp2(zv[4] - nm) + exp2(zv[5] - nm)) +\n"
+        "                     (exp2(zv[6] - nm) + exp2(zv[7] - nm));\n"
+        "            } else if (isfinite(nm)) {\n"
         "                for (uint u = 0u; u < 8u; u++) {\n"
-        "                    if (col_base + u < c_cnt) {\n"
-        "                        float dv = zv[u] - nm;\n"
-        "                        if (dv > -126.0f) ts += exp2(dv);\n"
-        "                    }\n"
+        "                    if (col_base + u < c_cnt) ts += exp2(zv[u] - nm);\n"
         "                }\n"
         "            }\n"
         "            ts += simd_shuffle_xor(ts, 1u);\n"
@@ -748,15 +764,24 @@ static NSString *ot_sinkhorn_bary_metal_source(void)
         "            const threadgroup float *dr = smem_s + r8 * 33u + c_grp;\n"
         "            float zv[8];\n"
         "            float tm = -INFINITY;\n"
-        "            for (uint u = 0u; u < 8u; u++) {\n"
-        "                uint gj = col_base + u;\n"
-        "                if (gj < c_cnt) {\n"
-        "                    float cv = ot_cost_val(dr[u], rn1, tg_cn[sg_c + c_grp + u], P.metric);\n"
-        "                    float z = fma(-cv, P.inv_eps_l2, tg_cv[sg_c + c_grp + u]);\n"
+        "            if (full_c && metric == 0u) {\n"
+        "                for (uint u = 0u; u < 8u; u++) {\n"
+        "                    float cv = max(0.0f, fma(-2.0f, dr[u], rn1 + tg_cn[sg_c + c_grp + u]));\n"
+        "                    float z = fma(-cv, ie, tg_cv[sg_c + c_grp + u]);\n"
         "                    zv[u] = z;\n"
         "                    tm = max(tm, z);\n"
-        "                } else {\n"
-        "                    zv[u] = -INFINITY;\n"
+        "                }\n"
+        "            } else {\n"
+        "                for (uint u = 0u; u < 8u; u++) {\n"
+        "                    uint gj = col_base + u;\n"
+        "                    if (gj < c_cnt) {\n"
+        "                        float cv = ot_cost_val(dr[u], rn1, tg_cn[sg_c + c_grp + u], metric);\n"
+        "                        float z = fma(-cv, ie, tg_cv[sg_c + c_grp + u]);\n"
+        "                        zv[u] = z;\n"
+        "                        tm = max(tm, z);\n"
+        "                    } else {\n"
+        "                        zv[u] = -INFINITY;\n"
+        "                    }\n"
         "                }\n"
         "            }\n"
         "            tm = max(tm, simd_shuffle_xor(tm, 1u));\n"
@@ -764,12 +789,14 @@ static NSString *ot_sinkhorn_bary_metal_source(void)
         "            float nm = max(m1, tm);\n"
         "            if (l1 > 0.0f && nm > m1) l1 *= exp2(m1 - nm);\n"
         "            float ts = 0.0f;\n"
-        "            if (isfinite(nm)) {\n"
+        "            if (full_c) {\n"
+        "                ts = (exp2(zv[0] - nm) + exp2(zv[1] - nm)) +\n"
+        "                     (exp2(zv[2] - nm) + exp2(zv[3] - nm)) +\n"
+        "                     (exp2(zv[4] - nm) + exp2(zv[5] - nm)) +\n"
+        "                     (exp2(zv[6] - nm) + exp2(zv[7] - nm));\n"
+        "            } else if (isfinite(nm)) {\n"
         "                for (uint u = 0u; u < 8u; u++) {\n"
-        "                    if (col_base + u < c_cnt) {\n"
-        "                        float dv = zv[u] - nm;\n"
-        "                        if (dv > -126.0f) ts += exp2(dv);\n"
-        "                    }\n"
+        "                    if (col_base + u < c_cnt) ts += exp2(zv[u] - nm);\n"
         "                }\n"
         "            }\n"
         "            ts += simd_shuffle_xor(ts, 1u);\n"
@@ -826,6 +853,232 @@ static NSString *ot_sinkhorn_bary_metal_source(void)
         "            float tot = 0.0f;\n"
         "            for (uint s = 0u; s < 8u; s++) tot += smem[256u + s];\n"
         "            err_part[tgid] = tot;\n"
+        "        }\n"
+        "    }\n"
+        "}\n"
+        "\n"
+        "// High-occupancy register-resident Flash-Sinkhorn for d <= 64:\n"
+        "// 128 threads = 4 SGs x 8 rows = 32 rows/TG, X loaded ONCE into q0..q7,\n"
+        "// BC = 32, 13.7 KiB TG SRAM (2+ TGs/core!), ONLY 2 TG barriers per tile!\n"
+        "kernel void ot_flash_lse_d64_f32(\n"
+        "    const device float *P_row [[buffer(0)]],\n"
+        "    const device float *P_col [[buffer(1)]],\n"
+        "    const device float *row_norm [[buffer(2)]],\n"
+        "    const device float *col_norm [[buffer(3)]],\n"
+        "    const device float *col_vec [[buffer(4)]],\n"
+        "    const device float *row_w [[buffer(5)]],\n"
+        "    device float *out_u [[buffer(6)]],\n"
+        "    device float *err_part [[buffer(7)]],\n"
+        "    const device SkState *st [[buffer(8)]],\n"
+        "    constant FlashP &P [[buffer(9)]],\n"
+        "    uint tgid [[threadgroup_position_in_grid]],\n"
+        "    uint lid [[thread_index_in_threadgroup]],\n"
+        "    uint sg [[simdgroup_index_in_threadgroup]],\n"
+        "    uint sgl [[thread_index_in_simdgroup]]) {\n"
+        "    if (P.check_conv != 0u && st->converged != 0u) return;\n"
+        "    const uint r_base = tgid * 32u;\n"
+        "    if (r_base >= P.r_count) return;\n"
+        "    threadgroup float smem_y[32 * 68];\n"
+        "    threadgroup float smem_s[4 * 32 * 9];\n"
+        "    threadgroup float tg_rn[32], tg_cn[32], tg_cv[32], tg_err[4];\n"
+        "\n"
+        "    const uint d = P.d;\n"
+        "    const uint c_cnt = P.c_count;\n"
+        "    const uint sg_r = sg * 8u;\n"
+        "    const uint r8 = sgl & 7u;\n"
+        "    const uint grp = sgl >> 3;\n"
+        "    const uint c_grp = grp * 8u;\n"
+        "    const bool d_eq64 = (d == 64u);\n"
+        "    const bool d_al4 = ((d & 3u) == 0u);\n"
+        "    const uint r_l = lid >> 2;\n"
+        "    const uint d4_base = (lid & 3u) << 2;\n"
+        "\n"
+        "    if (lid < 32u) {\n"
+        "        uint lr = r_base + lid;\n"
+        "        tg_rn[lid] = (lr < P.r_count) ? row_norm[P.r_start + lr] : 0.0f;\n"
+        "    }\n"
+        "    // Stage X[r_base..r_base+31, 0..d) ONCE into smem_y -> q0..q7 (transposed!).\n"
+        "    {\n"
+        "        uint lr = r_base + r_l;\n"
+        "        threadgroup float *dst = smem_y + r_l * 68u;\n"
+        "        if (lr < P.r_count) {\n"
+        "            const device float *xr = P_row + (ulong)(P.r_start + lr) * d;\n"
+        "            if (d_eq64) {\n"
+        "                *reinterpret_cast<threadgroup float4 *>(dst + d4_base +  0u) = *reinterpret_cast<const device float4 *>(xr + d4_base +  0u);\n"
+        "                *reinterpret_cast<threadgroup float4 *>(dst + d4_base + 16u) = *reinterpret_cast<const device float4 *>(xr + d4_base + 16u);\n"
+        "                *reinterpret_cast<threadgroup float4 *>(dst + d4_base + 32u) = *reinterpret_cast<const device float4 *>(xr + d4_base + 32u);\n"
+        "                *reinterpret_cast<threadgroup float4 *>(dst + d4_base + 48u) = *reinterpret_cast<const device float4 *>(xr + d4_base + 48u);\n"
+        "            } else {\n"
+        "                for (uint q = d4_base; q < 64u; q += 16u) {\n"
+        "                    float4 v = float4(0.0f);\n"
+        "                    if (d_al4 && q + 4u <= d) v = *reinterpret_cast<const device float4 *>(xr + q);\n"
+        "                    else {\n"
+        "                        if (q + 0u < d) v.x = xr[q + 0u];\n"
+        "                        if (q + 1u < d) v.y = xr[q + 1u];\n"
+        "                        if (q + 2u < d) v.z = xr[q + 2u];\n"
+        "                        if (q + 3u < d) v.w = xr[q + 3u];\n"
+        "                    }\n"
+        "                    *reinterpret_cast<threadgroup float4 *>(dst + q) = v;\n"
+        "                }\n"
+        "            }\n"
+        "        } else {\n"
+        "            *reinterpret_cast<threadgroup float4 *>(dst + d4_base +  0u) = float4(0.0f);\n"
+        "            *reinterpret_cast<threadgroup float4 *>(dst + d4_base + 16u) = float4(0.0f);\n"
+        "            *reinterpret_cast<threadgroup float4 *>(dst + d4_base + 32u) = float4(0.0f);\n"
+        "            *reinterpret_cast<threadgroup float4 *>(dst + d4_base + 48u) = float4(0.0f);\n"
+        "        }\n"
+        "    }\n"
+        "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "\n"
+        "    simdgroup_float8x8 q0, q1, q2, q3, q4, q5, q6, q7;\n"
+        "    simdgroup_load(q0, smem_y + sg_r * 68u +  0u, 68u, ulong2(0, 0), true);\n"
+        "    simdgroup_load(q1, smem_y + sg_r * 68u +  8u, 68u, ulong2(0, 0), true);\n"
+        "    simdgroup_load(q2, smem_y + sg_r * 68u + 16u, 68u, ulong2(0, 0), true);\n"
+        "    simdgroup_load(q3, smem_y + sg_r * 68u + 24u, 68u, ulong2(0, 0), true);\n"
+        "    simdgroup_load(q4, smem_y + sg_r * 68u + 32u, 68u, ulong2(0, 0), true);\n"
+        "    simdgroup_load(q5, smem_y + sg_r * 68u + 40u, 68u, ulong2(0, 0), true);\n"
+        "    simdgroup_load(q6, smem_y + sg_r * 68u + 48u, 68u, ulong2(0, 0), true);\n"
+        "    simdgroup_load(q7, smem_y + sg_r * 68u + 56u, 68u, ulong2(0, 0), true);\n"
+        "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "\n"
+        "    const float my_rn = tg_rn[sg_r + r8];\n"
+        "    const float ie = P.inv_eps_l2;\n"
+        "    const uint metric = P.metric;\n"
+        "    float mv = -INFINITY, lv = 0.0f;\n"
+        "    threadgroup float *my_s = smem_s + sg * (32u * 9u);\n"
+        "\n"
+        "    for (uint c0 = 0u; c0 < c_cnt; c0 += 32u) {\n"
+        "        const bool full_c = (c0 + 32u <= c_cnt);\n"
+        "        if (lid < 32u) {\n"
+        "            uint cc = c0 + lid;\n"
+        "            tg_cn[lid] = (cc < c_cnt) ? col_norm[cc] : 0.0f;\n"
+        "            tg_cv[lid] = (cc < c_cnt) ? col_vec[cc] : -1e30f;\n"
+        "        }\n"
+        "        {\n"
+        "            uint cc = c0 + r_l;\n"
+        "            threadgroup float *dst = smem_y + r_l * 68u;\n"
+        "            if (full_c && d_eq64) {\n"
+        "                const device float *yr = P_col + (ulong)cc * 64u;\n"
+        "                *reinterpret_cast<threadgroup float4 *>(dst + d4_base +  0u) = *reinterpret_cast<const device float4 *>(yr + d4_base +  0u);\n"
+        "                *reinterpret_cast<threadgroup float4 *>(dst + d4_base + 16u) = *reinterpret_cast<const device float4 *>(yr + d4_base + 16u);\n"
+        "                *reinterpret_cast<threadgroup float4 *>(dst + d4_base + 32u) = *reinterpret_cast<const device float4 *>(yr + d4_base + 32u);\n"
+        "                *reinterpret_cast<threadgroup float4 *>(dst + d4_base + 48u) = *reinterpret_cast<const device float4 *>(yr + d4_base + 48u);\n"
+        "            } else if (cc < c_cnt) {\n"
+        "                const device float *yr = P_col + (ulong)cc * d;\n"
+        "                for (uint q = d4_base; q < 64u; q += 16u) {\n"
+        "                    float4 v = float4(0.0f);\n"
+        "                    if (d_al4 && q + 4u <= d) v = *reinterpret_cast<const device float4 *>(yr + q);\n"
+        "                    else {\n"
+        "                        if (q + 0u < d) v.x = yr[q + 0u];\n"
+        "                        if (q + 1u < d) v.y = yr[q + 1u];\n"
+        "                        if (q + 2u < d) v.z = yr[q + 2u];\n"
+        "                        if (q + 3u < d) v.w = yr[q + 3u];\n"
+        "                    }\n"
+        "                    *reinterpret_cast<threadgroup float4 *>(dst + q) = v;\n"
+        "                }\n"
+        "            } else {\n"
+        "                *reinterpret_cast<threadgroup float4 *>(dst + d4_base +  0u) = float4(0.0f);\n"
+        "                *reinterpret_cast<threadgroup float4 *>(dst + d4_base + 16u) = float4(0.0f);\n"
+        "                *reinterpret_cast<threadgroup float4 *>(dst + d4_base + 32u) = float4(0.0f);\n"
+        "                *reinterpret_cast<threadgroup float4 *>(dst + d4_base + 48u) = float4(0.0f);\n"
+        "            }\n"
+        "        }\n"
+        "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "\n"
+        "        simdgroup_float8x8 s0(0.0f), s1(0.0f), s2(0.0f), s3(0.0f);\n"
+        "        simdgroup_float8x8 y0, y1, y2, y3;\n"
+        "        #define OT_D64_KSTEP(OFF, QMAT) \\\n"
+        "            simdgroup_load(y0, smem_y +  0u * 68u + (OFF), 68u); \\\n"
+        "            simdgroup_load(y1, smem_y +  8u * 68u + (OFF), 68u); \\\n"
+        "            simdgroup_multiply_accumulate(s0, y0, (QMAT), s0); \\\n"
+        "            simdgroup_load(y2, smem_y + 16u * 68u + (OFF), 68u); \\\n"
+        "            simdgroup_multiply_accumulate(s1, y1, (QMAT), s1); \\\n"
+        "            simdgroup_load(y3, smem_y + 24u * 68u + (OFF), 68u); \\\n"
+        "            simdgroup_multiply_accumulate(s2, y2, (QMAT), s2); \\\n"
+        "            simdgroup_multiply_accumulate(s3, y3, (QMAT), s3)\n"
+        "        OT_D64_KSTEP( 0u, q0);\n"
+        "        if (d >  8u) { OT_D64_KSTEP( 8u, q1); }\n"
+        "        if (d > 16u) { OT_D64_KSTEP(16u, q2); }\n"
+        "        if (d > 24u) { OT_D64_KSTEP(24u, q3); }\n"
+        "        if (d > 32u) { OT_D64_KSTEP(32u, q4); }\n"
+        "        if (d > 40u) { OT_D64_KSTEP(40u, q5); }\n"
+        "        if (d > 48u) { OT_D64_KSTEP(48u, q6); }\n"
+        "        if (d > 56u) { OT_D64_KSTEP(56u, q7); }\n"
+        "        #undef OT_D64_KSTEP\n"
+        "\n"
+        "        simdgroup_store(s0, my_s +  0u * 9u, 9u);\n"
+        "        simdgroup_store(s1, my_s +  8u * 9u, 9u);\n"
+        "        simdgroup_store(s2, my_s + 16u * 9u, 9u);\n"
+        "        simdgroup_store(s3, my_s + 24u * 9u, 9u);\n"
+        "        simdgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "\n"
+        "        float zv[8];\n"
+        "        float tm = -INFINITY;\n"
+        "        if (full_c && metric == 0u) {\n"
+        "            for (uint u = 0u; u < 8u; u++) {\n"
+        "                float dp = my_s[(c_grp + u) * 9u + r8];\n"
+        "                float cv = max(0.0f, fma(-2.0f, dp, my_rn + tg_cn[c_grp + u]));\n"
+        "                float z = fma(-cv, ie, tg_cv[c_grp + u]);\n"
+        "                zv[u] = z;\n"
+        "                tm = max(tm, z);\n"
+        "            }\n"
+        "        } else {\n"
+        "            for (uint u = 0u; u < 8u; u++) {\n"
+        "                if (c0 + c_grp + u < c_cnt) {\n"
+        "                    float dp = my_s[(c_grp + u) * 9u + r8];\n"
+        "                    float cv = ot_cost_val(dp, my_rn, tg_cn[c_grp + u], metric);\n"
+        "                    float z = fma(-cv, ie, tg_cv[c_grp + u]);\n"
+        "                    zv[u] = z;\n"
+        "                    tm = max(tm, z);\n"
+        "                } else {\n"
+        "                    zv[u] = -INFINITY;\n"
+        "                }\n"
+        "            }\n"
+        "        }\n"
+        "        tm = max(tm, simd_shuffle_xor(tm, 8u));\n"
+        "        tm = max(tm, simd_shuffle_xor(tm, 16u));\n"
+        "        float nm = max(mv, tm);\n"
+        "        if (lv > 0.0f && nm > mv) lv *= exp2(mv - nm);\n"
+        "        float ts = 0.0f;\n"
+        "        if (full_c) {\n"
+        "            ts = (exp2(zv[0] - nm) + exp2(zv[1] - nm)) +\n"
+        "                 (exp2(zv[2] - nm) + exp2(zv[3] - nm)) +\n"
+        "                 (exp2(zv[4] - nm) + exp2(zv[5] - nm)) +\n"
+        "                 (exp2(zv[6] - nm) + exp2(zv[7] - nm));\n"
+        "        } else if (isfinite(nm)) {\n"
+        "            for (uint u = 0u; u < 8u; u++) {\n"
+        "                if (c0 + c_grp + u < c_cnt) ts += exp2(zv[u] - nm);\n"
+        "            }\n"
+        "        }\n"
+        "        ts += simd_shuffle_xor(ts, 8u);\n"
+        "        ts += simd_shuffle_xor(ts, 16u);\n"
+        "        mv = nm;\n"
+        "        lv += ts;\n"
+        "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "    }\n"
+        "\n"
+        "    float my_err = 0.0f;\n"
+        "    if (grp == 0u) {\n"
+        "        uint lr = r_base + sg_r + r8;\n"
+        "        if (lr < P.r_count) {\n"
+        "            float lse2 = mv + log2(lv);\n"
+        "            uint gi = P.r_start + lr;\n"
+        "            if (P.compute_err != 0u) {\n"
+        "                float old_u = out_u[gi];\n"
+        "                float w = row_w[gi];\n"
+        "                float rsum = w * exp2(fma(old_u, ie, lse2));\n"
+        "                float tgt = (P.rho > 0.0f) ? (w * exp(-old_u / P.rho)) : w;\n"
+        "                my_err = fabs(rsum - tgt);\n"
+        "            }\n"
+        "            out_u[gi] = P.scale_out * lse2;\n"
+        "        }\n"
+        "    }\n"
+        "    if (P.compute_err != 0u) {\n"
+        "        float sg_e = simd_sum(my_err);\n"
+        "        if (sgl == 0u) tg_err[sg] = sg_e;\n"
+        "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "        if (lid == 0u) {\n"
+        "            err_part[tgid] = tg_err[0] + tg_err[1] + tg_err[2] + tg_err[3];\n"
         "        }\n"
         "    }\n"
         "}\n"
@@ -1607,6 +1860,570 @@ static NSString *ot_sinkhorn_bary_metal_source(void)
         "            }\n"
         "        }\n"
         "    }\n"
+        "}\n"
+        "\n"
+        "// Register-resident Flash Barycentric Map for d <= 64, k <= 64 (128 threads):\n"
+        "// X loaded ONCE into q0..q7, ZERO X reloads, 19.5 KiB TG SRAM.\n"
+        "kernel void ot_bary_flash_d64_f32(\n"
+        "    const device float *X [[buffer(0)]],\n"
+        "    const device float *Y [[buffer(1)]],\n"
+        "    const device float *x_norm [[buffer(2)]],\n"
+        "    const device float *y_norm [[buffer(3)]],\n"
+        "    const device float *col_vec [[buffer(4)]],\n"
+        "    const device float *V [[buffer(5)]],\n"
+        "    device float *T_out [[buffer(6)]],\n"
+        "    constant BaryP &P [[buffer(7)]],\n"
+        "    uint2 tgid [[threadgroup_position_in_grid]],\n"
+        "    uint lid [[thread_index_in_threadgroup]],\n"
+        "    uint sg [[simdgroup_index_in_threadgroup]],\n"
+        "    uint sgl [[thread_index_in_simdgroup]]) {\n"
+        "    const uint r_base = tgid.x * 32u;\n"
+        "    const uint k_base = tgid.y * 64u;\n"
+        "    if (r_base >= P.r_count || k_base >= P.k) return;\n"
+        "    threadgroup float smem_yv[32 * 68];\n"
+        "    threadgroup float smem_s[4 * 32 * 9];\n"
+        "    threadgroup float smem_w[4 * 8 * 33];\n"
+        "    threadgroup float smem_dm[4 * 64];\n"
+        "    threadgroup float tg_rn[32], tg_cn[32], tg_cv[32];\n"
+        "\n"
+        "    const uint d = P.d, m = P.m, k = P.k;\n"
+        "    const uint sg_r = sg * 8u;\n"
+        "    const uint r8 = sgl & 7u, grp = sgl >> 3, c_grp = grp * 8u;\n"
+        "    const bool d_eq64 = (d == 64u), d_al4 = ((d & 3u) == 0u);\n"
+        "    const bool k_eq64 = (k == 64u), k_al4 = ((k & 3u) == 0u);\n"
+        "    const uint r_l = lid >> 2, d4_base = (lid & 3u) << 2;\n"
+        "\n"
+        "    if (lid < 32u) {\n"
+        "        uint lr = r_base + lid;\n"
+        "        tg_rn[lid] = (lr < P.r_count) ? x_norm[P.r_start + lr] : 0.0f;\n"
+        "    }\n"
+        "    {\n"
+        "        uint lr = r_base + r_l;\n"
+        "        threadgroup float *dst = smem_yv + r_l * 68u;\n"
+        "        if (lr < P.r_count) {\n"
+        "            const device float *xr = X + (ulong)(P.r_start + lr) * d;\n"
+        "            for (uint q = d4_base; q < 64u; q += 16u) {\n"
+        "                float4 v = float4(0.0f);\n"
+        "                if (d_eq64 || (d_al4 && q + 4u <= d)) v = *reinterpret_cast<const device float4 *>(xr + q);\n"
+        "                else {\n"
+        "                    if (q + 0u < d) v.x = xr[q + 0u];\n"
+        "                    if (q + 1u < d) v.y = xr[q + 1u];\n"
+        "                    if (q + 2u < d) v.z = xr[q + 2u];\n"
+        "                    if (q + 3u < d) v.w = xr[q + 3u];\n"
+        "                }\n"
+        "                *reinterpret_cast<threadgroup float4 *>(dst + q) = v;\n"
+        "            }\n"
+        "        } else {\n"
+        "            for (uint q = d4_base; q < 64u; q += 16u) *reinterpret_cast<threadgroup float4 *>(dst + q) = float4(0.0f);\n"
+        "        }\n"
+        "    }\n"
+        "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "\n"
+        "    simdgroup_float8x8 q0, q1, q2, q3, q4, q5, q6, q7;\n"
+        "    simdgroup_load(q0, smem_yv + sg_r * 68u +  0u, 68u, ulong2(0, 0), true);\n"
+        "    simdgroup_load(q1, smem_yv + sg_r * 68u +  8u, 68u, ulong2(0, 0), true);\n"
+        "    simdgroup_load(q2, smem_yv + sg_r * 68u + 16u, 68u, ulong2(0, 0), true);\n"
+        "    simdgroup_load(q3, smem_yv + sg_r * 68u + 24u, 68u, ulong2(0, 0), true);\n"
+        "    simdgroup_load(q4, smem_yv + sg_r * 68u + 32u, 68u, ulong2(0, 0), true);\n"
+        "    simdgroup_load(q5, smem_yv + sg_r * 68u + 40u, 68u, ulong2(0, 0), true);\n"
+        "    simdgroup_load(q6, smem_yv + sg_r * 68u + 48u, 68u, ulong2(0, 0), true);\n"
+        "    simdgroup_load(q7, smem_yv + sg_r * 68u + 56u, 68u, ulong2(0, 0), true);\n"
+        "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "\n"
+        "    const float my_rn = tg_rn[sg_r + r8];\n"
+        "    const float ie = P.inv_eps_l2;\n"
+        "    const uint metric = P.metric;\n"
+        "    float mv = -INFINITY, lv = 0.0f;\n"
+        "    simdgroup_float8x8 o0(0.0f), o1(0.0f), o2(0.0f), o3(0.0f);\n"
+        "    simdgroup_float8x8 o4(0.0f), o5(0.0f), o6(0.0f), o7(0.0f);\n"
+        "    threadgroup float *my_s = smem_s + sg * (32u * 9u);\n"
+        "    threadgroup float *my_w = smem_w + sg * (8u * 33u);\n"
+        "    threadgroup float *my_dm = smem_dm + sg * 64u;\n"
+        "\n"
+        "    for (uint c0 = 0u; c0 < m; c0 += 32u) {\n"
+        "        const bool full_c = (c0 + 32u <= m);\n"
+        "        if (lid < 32u) {\n"
+        "            uint cc = c0 + lid;\n"
+        "            tg_cn[lid] = (cc < m) ? y_norm[cc] : 0.0f;\n"
+        "            tg_cv[lid] = (cc < m) ? col_vec[cc] : -1e30f;\n"
+        "        }\n"
+        "        {\n"
+        "            uint cc = c0 + r_l;\n"
+        "            threadgroup float *dst = smem_yv + r_l * 68u;\n"
+        "            if (full_c && d_eq64) {\n"
+        "                const device float *yr = Y + (ulong)cc * 64u;\n"
+        "                *reinterpret_cast<threadgroup float4 *>(dst + d4_base +  0u) = *reinterpret_cast<const device float4 *>(yr + d4_base +  0u);\n"
+        "                *reinterpret_cast<threadgroup float4 *>(dst + d4_base + 16u) = *reinterpret_cast<const device float4 *>(yr + d4_base + 16u);\n"
+        "                *reinterpret_cast<threadgroup float4 *>(dst + d4_base + 32u) = *reinterpret_cast<const device float4 *>(yr + d4_base + 32u);\n"
+        "                *reinterpret_cast<threadgroup float4 *>(dst + d4_base + 48u) = *reinterpret_cast<const device float4 *>(yr + d4_base + 48u);\n"
+        "            } else if (cc < m) {\n"
+        "                const device float *yr = Y + (ulong)cc * d;\n"
+        "                for (uint q = d4_base; q < 64u; q += 16u) {\n"
+        "                    float4 v = float4(0.0f);\n"
+        "                    if (d_al4 && q + 4u <= d) v = *reinterpret_cast<const device float4 *>(yr + q);\n"
+        "                    else {\n"
+        "                        if (q + 0u < d) v.x = yr[q + 0u];\n"
+        "                        if (q + 1u < d) v.y = yr[q + 1u];\n"
+        "                        if (q + 2u < d) v.z = yr[q + 2u];\n"
+        "                        if (q + 3u < d) v.w = yr[q + 3u];\n"
+        "                    }\n"
+        "                    *reinterpret_cast<threadgroup float4 *>(dst + q) = v;\n"
+        "                }\n"
+        "            } else {\n"
+        "                for (uint q = d4_base; q < 64u; q += 16u) *reinterpret_cast<threadgroup float4 *>(dst + q) = float4(0.0f);\n"
+        "            }\n"
+        "        }\n"
+        "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "\n"
+        "        simdgroup_float8x8 s0(0.0f), s1(0.0f), s2(0.0f), s3(0.0f);\n"
+        "        simdgroup_float8x8 y0, y1, y2, y3;\n"
+        "        #define OT_B64_KSTEP(OFF, QMAT) \\\n"
+        "            simdgroup_load(y0, smem_yv +  0u * 68u + (OFF), 68u); \\\n"
+        "            simdgroup_load(y1, smem_yv +  8u * 68u + (OFF), 68u); \\\n"
+        "            simdgroup_multiply_accumulate(s0, y0, (QMAT), s0); \\\n"
+        "            simdgroup_load(y2, smem_yv + 16u * 68u + (OFF), 68u); \\\n"
+        "            simdgroup_multiply_accumulate(s1, y1, (QMAT), s1); \\\n"
+        "            simdgroup_load(y3, smem_yv + 24u * 68u + (OFF), 68u); \\\n"
+        "            simdgroup_multiply_accumulate(s2, y2, (QMAT), s2); \\\n"
+        "            simdgroup_multiply_accumulate(s3, y3, (QMAT), s3)\n"
+        "        OT_B64_KSTEP( 0u, q0);\n"
+        "        if (d >  8u) { OT_B64_KSTEP( 8u, q1); }\n"
+        "        if (d > 16u) { OT_B64_KSTEP(16u, q2); }\n"
+        "        if (d > 24u) { OT_B64_KSTEP(24u, q3); }\n"
+        "        if (d > 32u) { OT_B64_KSTEP(32u, q4); }\n"
+        "        if (d > 40u) { OT_B64_KSTEP(40u, q5); }\n"
+        "        if (d > 48u) { OT_B64_KSTEP(48u, q6); }\n"
+        "        if (d > 56u) { OT_B64_KSTEP(56u, q7); }\n"
+        "        #undef OT_B64_KSTEP\n"
+        "\n"
+        "        simdgroup_store(s0, my_s +  0u * 9u, 9u);\n"
+        "        simdgroup_store(s1, my_s +  8u * 9u, 9u);\n"
+        "        simdgroup_store(s2, my_s + 16u * 9u, 9u);\n"
+        "        simdgroup_store(s3, my_s + 24u * 9u, 9u);\n"
+        "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "\n"
+        "        // Load V[c0..c0+31, k_base..k_base+63] into smem_yv concurrently with softmax.\n"
+        "        {\n"
+        "            uint gv = c0 + r_l;\n"
+        "            threadgroup float *dst = smem_yv + r_l * 68u;\n"
+        "            if (full_c && k_eq64 && k_base == 0u) {\n"
+        "                const device float *vr = V + (ulong)gv * 64u;\n"
+        "                *reinterpret_cast<threadgroup float4 *>(dst + d4_base +  0u) = *reinterpret_cast<const device float4 *>(vr + d4_base +  0u);\n"
+        "                *reinterpret_cast<threadgroup float4 *>(dst + d4_base + 16u) = *reinterpret_cast<const device float4 *>(vr + d4_base + 16u);\n"
+        "                *reinterpret_cast<threadgroup float4 *>(dst + d4_base + 32u) = *reinterpret_cast<const device float4 *>(vr + d4_base + 32u);\n"
+        "                *reinterpret_cast<threadgroup float4 *>(dst + d4_base + 48u) = *reinterpret_cast<const device float4 *>(vr + d4_base + 48u);\n"
+        "            } else if (gv < m) {\n"
+        "                const device float *vr = V + (ulong)gv * k;\n"
+        "                for (uint q = d4_base; q < 64u; q += 16u) {\n"
+        "                    uint gk = k_base + q;\n"
+        "                    float4 vv = float4(0.0f);\n"
+        "                    if (k_al4 && gk + 4u <= k) vv = *reinterpret_cast<const device float4 *>(vr + gk);\n"
+        "                    else {\n"
+        "                        if (gk + 0u < k) vv.x = vr[gk + 0u];\n"
+        "                        if (gk + 1u < k) vv.y = vr[gk + 1u];\n"
+        "                        if (gk + 2u < k) vv.z = vr[gk + 2u];\n"
+        "                        if (gk + 3u < k) vv.w = vr[gk + 3u];\n"
+        "                    }\n"
+        "                    *reinterpret_cast<threadgroup float4 *>(dst + q) = vv;\n"
+        "                }\n"
+        "            } else {\n"
+        "                for (uint q = d4_base; q < 64u; q += 16u) *reinterpret_cast<threadgroup float4 *>(dst + q) = float4(0.0f);\n"
+        "            }\n"
+        "        }\n"
+        "\n"
+        "        float zv[8];\n"
+        "        float tm = -INFINITY;\n"
+        "        if (full_c && metric == 0u) {\n"
+        "            for (uint u = 0u; u < 8u; u++) {\n"
+        "                float dp = my_s[(c_grp + u) * 9u + r8];\n"
+        "                float cv = max(0.0f, fma(-2.0f, dp, my_rn + tg_cn[c_grp + u]));\n"
+        "                float z = fma(-cv, ie, tg_cv[c_grp + u]);\n"
+        "                zv[u] = z;\n"
+        "                tm = max(tm, z);\n"
+        "            }\n"
+        "        } else {\n"
+        "            for (uint u = 0u; u < 8u; u++) {\n"
+        "                if (c0 + c_grp + u < m) {\n"
+        "                    float dp = my_s[(c_grp + u) * 9u + r8];\n"
+        "                    float cv = ot_cost_val(dp, my_rn, tg_cn[c_grp + u], metric);\n"
+        "                    float z = fma(-cv, ie, tg_cv[c_grp + u]);\n"
+        "                    zv[u] = z;\n"
+        "                    tm = max(tm, z);\n"
+        "                } else {\n"
+        "                    zv[u] = -INFINITY;\n"
+        "                }\n"
+        "            }\n"
+        "        }\n"
+        "        tm = max(tm, simd_shuffle_xor(tm, 8u));\n"
+        "        tm = max(tm, simd_shuffle_xor(tm, 16u));\n"
+        "        float nm = max(mv, tm);\n"
+        "        float alpha = (lv > 0.0f && nm > mv) ? exp2(mv - nm) : 1.0f;\n"
+        "        if (simd_any(alpha != 1.0f)) {\n"
+        "            my_dm[sgl] = 0.0f; my_dm[sgl + 32u] = 0.0f;\n"
+        "            simdgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "            if (grp == 0u) my_dm[r8 * 8u + r8] = alpha;\n"
+        "            simdgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "            simdgroup_float8x8 dm, tmp;\n"
+        "            simdgroup_load(dm, my_dm, 8u);\n"
+        "            simdgroup_multiply(tmp, dm, o0); o0 = tmp;\n"
+        "            simdgroup_multiply(tmp, dm, o1); o1 = tmp;\n"
+        "            simdgroup_multiply(tmp, dm, o2); o2 = tmp;\n"
+        "            simdgroup_multiply(tmp, dm, o3); o3 = tmp;\n"
+        "            simdgroup_multiply(tmp, dm, o4); o4 = tmp;\n"
+        "            simdgroup_multiply(tmp, dm, o5); o5 = tmp;\n"
+        "            simdgroup_multiply(tmp, dm, o6); o6 = tmp;\n"
+        "            simdgroup_multiply(tmp, dm, o7); o7 = tmp;\n"
+        "        }\n"
+        "        lv *= alpha;\n"
+        "        float ts = 0.0f;\n"
+        "        threadgroup float *wr = my_w + r8 * 33u + c_grp;\n"
+        "        if (full_c) {\n"
+        "            for (uint u = 0u; u < 8u; u++) {\n"
+        "                float wv = exp2(zv[u] - nm);\n"
+        "                wr[u] = wv;\n"
+        "                ts += wv;\n"
+        "            }\n"
+        "        } else {\n"
+        "            for (uint u = 0u; u < 8u; u++) {\n"
+        "                float wv = (c0 + c_grp + u < m && isfinite(nm)) ? exp2(zv[u] - nm) : 0.0f;\n"
+        "                wr[u] = wv;\n"
+        "                ts += wv;\n"
+        "            }\n"
+        "        }\n"
+        "        ts += simd_shuffle_xor(ts, 8u);\n"
+        "        ts += simd_shuffle_xor(ts, 16u);\n"
+        "        mv = nm;\n"
+        "        lv += ts;\n"
+        "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "\n"
+        "        for (uint kk = 0u; kk < 32u; kk += 8u) {\n"
+        "            simdgroup_float8x8 w0, v0, v1;\n"
+        "            simdgroup_load(w0, my_w + kk, 33u);\n"
+        "            simdgroup_load(v0, smem_yv + kk * 68u +  0u, 68u);\n"
+        "            simdgroup_load(v1, smem_yv + kk * 68u +  8u, 68u);\n"
+        "            simdgroup_multiply_accumulate(o0, w0, v0, o0);\n"
+        "            simdgroup_load(v0, smem_yv + kk * 68u + 16u, 68u);\n"
+        "            simdgroup_multiply_accumulate(o1, w0, v1, o1);\n"
+        "            simdgroup_load(v1, smem_yv + kk * 68u + 24u, 68u);\n"
+        "            simdgroup_multiply_accumulate(o2, w0, v0, o2);\n"
+        "            simdgroup_load(v0, smem_yv + kk * 68u + 32u, 68u);\n"
+        "            simdgroup_multiply_accumulate(o3, w0, v1, o3);\n"
+        "            simdgroup_load(v1, smem_yv + kk * 68u + 40u, 68u);\n"
+        "            simdgroup_multiply_accumulate(o4, w0, v0, o4);\n"
+        "            simdgroup_load(v0, smem_yv + kk * 68u + 48u, 68u);\n"
+        "            simdgroup_multiply_accumulate(o5, w0, v1, o5);\n"
+        "            simdgroup_load(v1, smem_yv + kk * 68u + 56u, 68u);\n"
+        "            simdgroup_multiply_accumulate(o6, w0, v0, o6);\n"
+        "            simdgroup_multiply_accumulate(o7, w0, v1, o7);\n"
+        "        }\n"
+        "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "    }\n"
+        "\n"
+        "    const float inv_l = (lv > 0.0f) ? (1.0f / lv) : 0.0f;\n"
+        "    simdgroup_store(o0, my_w +  0u, 33u);\n"
+        "    simdgroup_store(o1, my_w +  8u, 33u);\n"
+        "    simdgroup_store(o2, my_w + 16u, 33u);\n"
+        "    simdgroup_store(o3, my_w + 24u, 33u);\n"
+        "    simdgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "    {\n"
+        "        uint lr = r_base + sg_r + r8;\n"
+        "        if (lr < P.r_count) {\n"
+        "            device float *tr = T_out + (ulong)(P.r_start + lr) * k;\n"
+        "            const threadgroup float *sr = my_w + r8 * 33u + c_grp;\n"
+        "            for (uint u = 0u; u < 8u; u++) {\n"
+        "                uint gk = k_base + c_grp + u;\n"
+        "                if (gk < k) tr[gk] = sr[u] * inv_l;\n"
+        "            }\n"
+        "        }\n"
+        "    }\n"
+        "    simdgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "    simdgroup_store(o4, my_w +  0u, 33u);\n"
+        "    simdgroup_store(o5, my_w +  8u, 33u);\n"
+        "    simdgroup_store(o6, my_w + 16u, 33u);\n"
+        "    simdgroup_store(o7, my_w + 24u, 33u);\n"
+        "    simdgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "    {\n"
+        "        uint lr = r_base + sg_r + r8;\n"
+        "        if (lr < P.r_count) {\n"
+        "            device float *tr = T_out + (ulong)(P.r_start + lr) * k;\n"
+        "            const threadgroup float *sr = my_w + r8 * 33u + c_grp;\n"
+        "            for (uint u = 0u; u < 8u; u++) {\n"
+        "                uint gk = k_base + 32u + c_grp + u;\n"
+        "                if (gk < k) tr[gk] = sr[u] * inv_l;\n"
+        "            }\n"
+        "        }\n"
+        "    }\n"
+        "}\n"
+        "\n"
+        "// Single-pass 32x128 Flash Barycentric Map for k > 64 (zero-spill K=32 streaming).\n"
+        "// 256 threads = 4 row-groups x 2 K-groups (64 K-cols each) -> computes\n"
+        "// X*Y^T and exp2 ONCE per 128 K-cols with ZERO q0..q15 register spilling!\n"
+        "kernel void ot_bary_flash_32x128_f32(\n"
+        "    const device float *X [[buffer(0)]],\n"
+        "    const device float *Y [[buffer(1)]],\n"
+        "    const device float *x_norm [[buffer(2)]],\n"
+        "    const device float *y_norm [[buffer(3)]],\n"
+        "    const device float *col_vec [[buffer(4)]],\n"
+        "    const device float *V [[buffer(5)]],\n"
+        "    device float *T_out [[buffer(6)]],\n"
+        "    constant BaryP &P [[buffer(7)]],\n"
+        "    uint2 tgid [[threadgroup_position_in_grid]],\n"
+        "    uint lid [[thread_index_in_threadgroup]],\n"
+        "    uint sg [[simdgroup_index_in_threadgroup]],\n"
+        "    uint sgl [[thread_index_in_simdgroup]]) {\n"
+        "    const uint r_base = tgid.x * 32u;\n"
+        "    const uint k_base = tgid.y * 128u;\n"
+        "    if (r_base >= P.r_count || k_base >= P.k) return;\n"
+        "    threadgroup float smem_yv[32 * 132]; // aliased as smem_x[32*36] + smem_y[32*36]\n"
+        "    threadgroup float smem_s[4 * 32 * 9];\n"
+        "    threadgroup float smem_w[4 * 8 * 33];\n"
+        "    threadgroup float smem_dm[8 * 64];\n"
+        "    threadgroup float tg_rn[32], tg_cn[32], tg_cv[32];\n"
+        "\n"
+        "    const uint d = P.d, m = P.m, k = P.k;\n"
+        "    const uint rg = sg >> 1;      // 0..3 -> rows rg*8..rg*8+7\n"
+        "    const uint kg = sg & 1u;      // 0..1 -> K cols kg*64..kg*64+63\n"
+        "    const uint sg_r = rg * 8u;\n"
+        "    const uint r8 = sgl & 7u, grp = sgl >> 3, c_grp = grp * 8u;\n"
+        "    const bool d_al32 = ((d & 31u) == 0u), d_al4 = ((d & 3u) == 0u);\n"
+        "    const bool k_eq128 = (k == 128u), k_al4 = ((k & 3u) == 0u);\n"
+        "    const bool full_r = (r_base + 32u <= P.r_count);\n"
+        "    const uint r_l = lid >> 3;\n"
+        "    const uint q_base = (lid & 7u) << 2; // 0,4,8,...,28 (1 float4 per thread for K=32!)\n"
+        "    const uint lr_l = r_base + r_l;\n"
+        "    const device float *xr = (lr_l < P.r_count) ? (X + (ulong)(P.r_start + lr_l) * d) : nullptr;\n"
+        "\n"
+        "    if (lid < 32u) {\n"
+        "        uint lr = r_base + lid;\n"
+        "        tg_rn[lid] = (lr < P.r_count) ? x_norm[P.r_start + lr] : 0.0f;\n"
+        "    }\n"
+        "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "\n"
+        "    const float my_rn = tg_rn[sg_r + r8];\n"
+        "    const float ie = P.inv_eps_l2;\n"
+        "    const uint metric = P.metric;\n"
+        "    float mv = -INFINITY, lv = 0.0f;\n"
+        "    simdgroup_float8x8 o0(0.0f), o1(0.0f), o2(0.0f), o3(0.0f);\n"
+        "    simdgroup_float8x8 o4(0.0f), o5(0.0f), o6(0.0f), o7(0.0f);\n"
+        "    threadgroup float *smem_x = smem_yv;\n"
+        "    threadgroup float *smem_y = smem_yv + 32u * 36u;\n"
+        "    threadgroup float *rg_s = smem_s + rg * (32u * 9u);\n"
+        "    threadgroup float *rg_w = smem_w + rg * (8u * 33u);\n"
+        "    threadgroup float *my_dm = smem_dm + sg * 64u;\n"
+        "    const uint y_row_off = kg * 16u;\n"
+        "\n"
+        "    for (uint c0 = 0u; c0 < m; c0 += 32u) {\n"
+        "        const bool full_c = (c0 + 32u <= m);\n"
+        "        if (lid < 32u) {\n"
+        "            uint cc = c0 + lid;\n"
+        "            tg_cn[lid] = (cc < m) ? y_norm[cc] : 0.0f;\n"
+        "            tg_cv[lid] = (cc < m) ? col_vec[cc] : -1e30f;\n"
+        "        }\n"
+        "        const uint cc_l = c0 + r_l;\n"
+        "        const device float *yr = (cc_l < m) ? (Y + (ulong)cc_l * d) : nullptr;\n"
+        "        simdgroup_float8x8 s0(0.0f), s1(0.0f);\n"
+        "\n"
+        "        for (uint d0 = 0u; d0 < d; d0 += 32u) {\n"
+        "            const uint gd = d0 + q_base;\n"
+        "            float4 xv = float4(0.0f);\n"
+        "            float4 yv = float4(0.0f);\n"
+        "            if (full_r && full_c && d_al32) {\n"
+        "                xv = *reinterpret_cast<const device float4 *>(xr + gd);\n"
+        "                yv = *reinterpret_cast<const device float4 *>(yr + gd);\n"
+        "            } else {\n"
+        "                if (lr_l < P.r_count) {\n"
+        "                    if (d_al4 && gd + 4u <= d) xv = *reinterpret_cast<const device float4 *>(xr + gd);\n"
+        "                    else {\n"
+        "                        if (gd + 0u < d) xv.x = xr[gd + 0u];\n"
+        "                        if (gd + 1u < d) xv.y = xr[gd + 1u];\n"
+        "                        if (gd + 2u < d) xv.z = xr[gd + 2u];\n"
+        "                        if (gd + 3u < d) xv.w = xr[gd + 3u];\n"
+        "                    }\n"
+        "                }\n"
+        "                if (cc_l < m) {\n"
+        "                    if (d_al4 && gd + 4u <= d) yv = *reinterpret_cast<const device float4 *>(yr + gd);\n"
+        "                    else {\n"
+        "                        if (gd + 0u < d) yv.x = yr[gd + 0u];\n"
+        "                        if (gd + 1u < d) yv.y = yr[gd + 1u];\n"
+        "                        if (gd + 2u < d) yv.z = yr[gd + 2u];\n"
+        "                        if (gd + 3u < d) yv.w = yr[gd + 3u];\n"
+        "                    }\n"
+        "                }\n"
+        "            }\n"
+        "            *reinterpret_cast<threadgroup float4 *>(smem_x + r_l * 36u + q_base) = xv;\n"
+        "            *reinterpret_cast<threadgroup float4 *>(smem_y + r_l * 36u + q_base) = yv;\n"
+        "            threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "\n"
+        "            for (uint kk = 0u; kk < 32u; kk += 8u) {\n"
+        "                simdgroup_float8x8 qm, y0, y1;\n"
+        "                simdgroup_load(qm, smem_x + sg_r * 36u + kk, 36u, ulong2(0, 0), true);\n"
+        "                simdgroup_load(y0, smem_y + (y_row_off + 0u) * 36u + kk, 36u);\n"
+        "                simdgroup_load(y1, smem_y + (y_row_off + 8u) * 36u + kk, 36u);\n"
+        "                simdgroup_multiply_accumulate(s0, y0, qm, s0);\n"
+        "                simdgroup_multiply_accumulate(s1, y1, qm, s1);\n"
+        "            }\n"
+        "            threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "        }\n"
+        "\n"
+        "        simdgroup_store(s0, rg_s + (y_row_off + 0u) * 9u, 9u);\n"
+        "        simdgroup_store(s1, rg_s + (y_row_off + 8u) * 9u, 9u);\n"
+        "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "\n"
+        "        // Stage V[c0..c0+31, k_base..k_base+127] into smem_yv.\n"
+        "        {\n"
+        "            uint gv = c0 + r_l;\n"
+        "            threadgroup float *dst = smem_yv + r_l * 132u;\n"
+        "            if (full_c && k_eq128 && k_base == 0u) {\n"
+        "                const device float *vr = V + (ulong)gv * 128u;\n"
+        "                *reinterpret_cast<threadgroup float4 *>(dst + q_base +  0u) = *reinterpret_cast<const device float4 *>(vr + q_base +  0u);\n"
+        "                *reinterpret_cast<threadgroup float4 *>(dst + q_base + 32u) = *reinterpret_cast<const device float4 *>(vr + q_base + 32u);\n"
+        "                *reinterpret_cast<threadgroup float4 *>(dst + q_base + 64u) = *reinterpret_cast<const device float4 *>(vr + q_base + 64u);\n"
+        "                *reinterpret_cast<threadgroup float4 *>(dst + q_base + 96u) = *reinterpret_cast<const device float4 *>(vr + q_base + 96u);\n"
+        "            } else if (gv < m) {\n"
+        "                const device float *vr = V + (ulong)gv * k;\n"
+        "                for (uint q = q_base; q < 128u; q += 32u) {\n"
+        "                    uint gk = k_base + q;\n"
+        "                    float4 vv = float4(0.0f);\n"
+        "                    if (k_al4 && gk + 4u <= k) vv = *reinterpret_cast<const device float4 *>(vr + gk);\n"
+        "                    else {\n"
+        "                        if (gk + 0u < k) vv.x = vr[gk + 0u];\n"
+        "                        if (gk + 1u < k) vv.y = vr[gk + 1u];\n"
+        "                        if (gk + 2u < k) vv.z = vr[gk + 2u];\n"
+        "                        if (gk + 3u < k) vv.w = vr[gk + 3u];\n"
+        "                    }\n"
+        "                    *reinterpret_cast<threadgroup float4 *>(dst + q) = vv;\n"
+        "                }\n"
+        "            } else {\n"
+        "                for (uint q = q_base; q < 128u; q += 32u) *reinterpret_cast<threadgroup float4 *>(dst + q) = float4(0.0f);\n"
+        "            }\n"
+        "        }\n"
+        "\n"
+        "        float zv[8];\n"
+        "        float tm = -INFINITY;\n"
+        "        if (full_c && metric == 0u) {\n"
+        "            for (uint u = 0u; u < 8u; u++) {\n"
+        "                float dp = rg_s[(c_grp + u) * 9u + r8];\n"
+        "                float cv = max(0.0f, fma(-2.0f, dp, my_rn + tg_cn[c_grp + u]));\n"
+        "                float z = fma(-cv, ie, tg_cv[c_grp + u]);\n"
+        "                zv[u] = z;\n"
+        "                tm = max(tm, z);\n"
+        "            }\n"
+        "        } else {\n"
+        "            for (uint u = 0u; u < 8u; u++) {\n"
+        "                if (c0 + c_grp + u < m) {\n"
+        "                    float dp = rg_s[(c_grp + u) * 9u + r8];\n"
+        "                    float cv = ot_cost_val(dp, my_rn, tg_cn[c_grp + u], metric);\n"
+        "                    float z = fma(-cv, ie, tg_cv[c_grp + u]);\n"
+        "                    zv[u] = z;\n"
+        "                    tm = max(tm, z);\n"
+        "                } else {\n"
+        "                    zv[u] = -INFINITY;\n"
+        "                }\n"
+        "            }\n"
+        "        }\n"
+        "        tm = max(tm, simd_shuffle_xor(tm, 8u));\n"
+        "        tm = max(tm, simd_shuffle_xor(tm, 16u));\n"
+        "        float nm = max(mv, tm);\n"
+        "        float alpha = (lv > 0.0f && nm > mv) ? exp2(mv - nm) : 1.0f;\n"
+        "        if (simd_any(alpha != 1.0f)) {\n"
+        "            my_dm[sgl] = 0.0f; my_dm[sgl + 32u] = 0.0f;\n"
+        "            simdgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "            if (grp == 0u) my_dm[r8 * 8u + r8] = alpha;\n"
+        "            simdgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "            simdgroup_float8x8 dm, tmp;\n"
+        "            simdgroup_load(dm, my_dm, 8u);\n"
+        "            simdgroup_multiply(tmp, dm, o0); o0 = tmp;\n"
+        "            simdgroup_multiply(tmp, dm, o1); o1 = tmp;\n"
+        "            simdgroup_multiply(tmp, dm, o2); o2 = tmp;\n"
+        "            simdgroup_multiply(tmp, dm, o3); o3 = tmp;\n"
+        "            simdgroup_multiply(tmp, dm, o4); o4 = tmp;\n"
+        "            simdgroup_multiply(tmp, dm, o5); o5 = tmp;\n"
+        "            simdgroup_multiply(tmp, dm, o6); o6 = tmp;\n"
+        "            simdgroup_multiply(tmp, dm, o7); o7 = tmp;\n"
+        "        }\n"
+        "        lv *= alpha;\n"
+        "        float ts = 0.0f;\n"
+        "        threadgroup float *wr = rg_w + r8 * 33u + c_grp;\n"
+        "        if (full_c) {\n"
+        "            for (uint u = 0u; u < 8u; u++) {\n"
+        "                float wv = exp2(zv[u] - nm);\n"
+        "                if (kg == 0u) wr[u] = wv;\n"
+        "                ts += wv;\n"
+        "            }\n"
+        "        } else {\n"
+        "            for (uint u = 0u; u < 8u; u++) {\n"
+        "                float wv = (c0 + c_grp + u < m && isfinite(nm)) ? exp2(zv[u] - nm) : 0.0f;\n"
+        "                if (kg == 0u) wr[u] = wv;\n"
+        "                ts += wv;\n"
+        "            }\n"
+        "        }\n"
+        "        ts += simd_shuffle_xor(ts, 8u);\n"
+        "        ts += simd_shuffle_xor(ts, 16u);\n"
+        "        mv = nm;\n"
+        "        lv += ts;\n"
+        "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "\n"
+        "        const uint k_col_off = kg * 64u;\n"
+        "        for (uint kk = 0u; kk < 32u; kk += 8u) {\n"
+        "            simdgroup_float8x8 w0, v0, v1;\n"
+        "            simdgroup_load(w0, rg_w + kk, 33u);\n"
+        "            simdgroup_load(v0, smem_yv + kk * 132u + k_col_off +  0u, 132u);\n"
+        "            simdgroup_load(v1, smem_yv + kk * 132u + k_col_off +  8u, 132u);\n"
+        "            simdgroup_multiply_accumulate(o0, w0, v0, o0);\n"
+        "            simdgroup_load(v0, smem_yv + kk * 132u + k_col_off + 16u, 132u);\n"
+        "            simdgroup_multiply_accumulate(o1, w0, v1, o1);\n"
+        "            simdgroup_load(v1, smem_yv + kk * 132u + k_col_off + 24u, 132u);\n"
+        "            simdgroup_multiply_accumulate(o2, w0, v0, o2);\n"
+        "            simdgroup_load(v0, smem_yv + kk * 132u + k_col_off + 32u, 132u);\n"
+        "            simdgroup_multiply_accumulate(o3, w0, v1, o3);\n"
+        "            simdgroup_load(v1, smem_yv + kk * 132u + k_col_off + 40u, 132u);\n"
+        "            simdgroup_multiply_accumulate(o4, w0, v0, o4);\n"
+        "            simdgroup_load(v0, smem_yv + kk * 132u + k_col_off + 48u, 132u);\n"
+        "            simdgroup_multiply_accumulate(o5, w0, v1, o5);\n"
+        "            simdgroup_load(v1, smem_yv + kk * 132u + k_col_off + 56u, 132u);\n"
+        "            simdgroup_multiply_accumulate(o6, w0, v0, o6);\n"
+        "            simdgroup_multiply_accumulate(o7, w0, v1, o7);\n"
+        "        }\n"
+        "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "    }\n"
+        "\n"
+        "    // Each of the 8 SGs uses its own disjoint 8*33 slice of smem_yv for output!\n"
+        "    const float inv_l = (lv > 0.0f) ? (1.0f / lv) : 0.0f;\n"
+        "    threadgroup float *my_out = smem_yv + sg * (8u * 33u);\n"
+        "    const uint kb = k_base + kg * 64u;\n"
+        "    simdgroup_store(o0, my_out +  0u, 33u);\n"
+        "    simdgroup_store(o1, my_out +  8u, 33u);\n"
+        "    simdgroup_store(o2, my_out + 16u, 33u);\n"
+        "    simdgroup_store(o3, my_out + 24u, 33u);\n"
+        "    simdgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "    {\n"
+        "        uint lr = r_base + sg_r + r8;\n"
+        "        if (lr < P.r_count) {\n"
+        "            device float *tr = T_out + (ulong)(P.r_start + lr) * k;\n"
+        "            const threadgroup float *sr = my_out + r8 * 33u + c_grp;\n"
+        "            for (uint u = 0u; u < 8u; u++) {\n"
+        "                uint gk = kb + c_grp + u;\n"
+        "                if (gk < k) tr[gk] = sr[u] * inv_l;\n"
+        "            }\n"
+        "        }\n"
+        "    }\n"
+        "    simdgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "    simdgroup_store(o4, my_out +  0u, 33u);\n"
+        "    simdgroup_store(o5, my_out +  8u, 33u);\n"
+        "    simdgroup_store(o6, my_out + 16u, 33u);\n"
+        "    simdgroup_store(o7, my_out + 24u, 33u);\n"
+        "    simdgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "    {\n"
+        "        uint lr = r_base + sg_r + r8;\n"
+        "        if (lr < P.r_count) {\n"
+        "            device float *tr = T_out + (ulong)(P.r_start + lr) * k;\n"
+        "            const threadgroup float *sr = my_out + r8 * 33u + c_grp;\n"
+        "            for (uint u = 0u; u < 8u; u++) {\n"
+        "                uint gk = kb + 32u + c_grp + u;\n"
+        "                if (gk < k) tr[gk] = sr[u] * inv_l;\n"
+        "            }\n"
+        "        }\n"
+        "    }\n"
         "}\n";
 }
 
@@ -2327,7 +3144,7 @@ static NSString *ot_auction_metal_source(void)
         "    float total_cost_hi;\n"
         "    float total_cost_lo;\n"
         "    uint max_iters;\n"
-        "    uint pad0;\n"
+        "    uint tail_thresh;\n"
         "};\n"
         "\n"
         "struct AucP {\n"
@@ -2511,6 +3328,8 @@ static NSString *ot_auction_metal_source(void)
         "        st->eps_factor = P.eps_factor;\n"
         "        st->c_max_red = gmx;\n"
         "        st->max_iters = P.max_iters;\n"
+        "        uint tth = (n <= 64u) ? n : ((n <= 2048u) ? 32u : 0u);\n"
+        "        st->tail_thresh = tth;\n"
         "        atomic_store_explicit(&st->next_cnt, 0u, memory_order_relaxed);\n"
         "        st->ind_reset[0] = 0u; st->ind_reset[1] = 1u; st->ind_reset[2] = 1u;\n"
         "        if (bad != 0u || n <= 1u || gmx == 0.0f) {\n"
@@ -2531,7 +3350,7 @@ static NSString *ot_auction_metal_source(void)
         "                                               : (mean_gap > 0.0f ? mean_gap * 2.0f : gmx * 0.1f);\n"
         "            if (e0 < gmx * 1e-6f) e0 = gmx * 0.05f;\n"
         "            float ef = (P.eps_final_req > 0.0f) ? P.eps_final_req\n"
-        "                                                : ((mean_gap > 0.0f ? mean_gap : gmx) / ((float)n * 20.0f));\n"
+        "                                                : ((mean_gap > 0.0f ? mean_gap : gmx) / ((float)n * 8.0f));\n"
         "            if (P.eps_final_req == 0.0f && ef < gmx * 1e-7f) ef = gmx * 1e-7f;\n"
         "            if (ef > e0) e0 = ef;\n"
         "            st->eps = e0;\n"
@@ -2539,50 +3358,9 @@ static NSString *ot_auction_metal_source(void)
         "            st->done = 0u;\n"
         "            st->converged = 0u;\n"
         "            st->active_cnt = n;\n"
-        "            st->ind_bid[0] = n; st->ind_bid[1] = 1u; st->ind_bid[2] = 1u;\n"
-        "            st->ind_rows[0] = (n + 255u) >> 8; st->ind_rows[1] = 1u; st->ind_rows[2] = 1u;\n"
+        "            st->ind_bid[0] = (n > tth) ? n : 0u; st->ind_bid[1] = 1u; st->ind_bid[2] = 1u;\n"
+        "            st->ind_rows[0] = 1u; st->ind_rows[1] = 1u; st->ind_rows[2] = 1u;\n"
         "        }\n"
-        "    }\n"
-        "}\n"
-        "\n"
-        "// Indirect-dispatched ONLY when ind_reset.x == 1 (stage transition!).\n"
-        "kernel void ot_auc_stage_reset_f32(\n"
-        "    device float *price [[buffer(0)]],\n"
-        "    device uint *assign_out [[buffer(1)]],\n"
-        "    device uint *col_owner [[buffer(2)]],\n"
-        "    device uint *col_max_bid [[buffer(3)]],\n"
-        "    device uint *col_winner [[buffer(4)]],\n"
-        "    device uint *active0 [[buffer(5)]],\n"
-        "    device AucState *st [[buffer(6)]],\n"
-        "    constant AucP &P [[buffer(7)]],\n"
-        "    uint lid [[thread_index_in_threadgroup]],\n"
-        "    uint sg [[simdgroup_index_in_threadgroup]],\n"
-        "    uint sgl [[thread_index_in_simdgroup]]) {\n"
-        "    threadgroup float sh_min[8];\n"
-        "    const uint n = P.n;\n"
-        "    float pm = INFINITY;\n"
-        "    for (uint j = lid; j < n; j += 256u) pm = min(pm, price[j]);\n"
-        "    pm = simd_min(pm);\n"
-        "    if (sgl == 0u) sh_min[sg] = pm;\n"
-        "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
-        "    float gmin = sh_min[0];\n"
-        "    for (uint s = 1u; s < 8u; s++) gmin = min(gmin, sh_min[s]);\n"
-        "    for (uint i = lid; i < n; i += 256u) {\n"
-        "        float np = price[i] - gmin;\n"
-        "        price[i] = (np > 0.0f) ? np : 0.0f;\n"
-        "        assign_out[i] = AUC_UNASSIGNED;\n"
-        "        col_owner[i] = AUC_UNASSIGNED;\n"
-        "        col_max_bid[i] = 0u;\n"
-        "        col_winner[i] = AUC_UNASSIGNED;\n"
-        "        active0[i] = i;\n"
-        "    }\n"
-        "    if (lid == 0u) {\n"
-        "        st->parity = 0u;\n"
-        "        st->active_cnt = n;\n"
-        "        atomic_store_explicit(&st->next_cnt, 0u, memory_order_relaxed);\n"
-        "        st->ind_reset[0] = 0u;\n"
-        "        st->ind_bid[0] = n;\n"
-        "        st->ind_rows[0] = (n + 255u) >> 8;\n"
         "    }\n"
         "}\n"
         "\n"
@@ -2609,7 +3387,7 @@ static NSString *ot_auction_metal_source(void)
         "    const device float *row = C_red + (ulong)i * n;\n"
         "    float v1 = INFINITY, v2 = INFINITY;\n"
         "    uint j1 = 0xFFFFFFFFu;\n"
-        "    if ((n & 3u) == 0u) {\n"
+        "    if ((n & 3u) == 0u && n >= 1024u) {\n"
         "        for (uint j = lid * 4u; j < n; j += 1024u) {\n"
         "            float4 cv = *reinterpret_cast<const device float4 *>(row + j);\n"
         "            float4 pv = *reinterpret_cast<const device float4 *>(price + j);\n"
@@ -2669,101 +3447,295 @@ static NSString *ot_auction_metal_source(void)
         "    }\n"
         "}\n"
         "\n"
-        "// Indirect-dispatched Deterministic Lowest-Row Tie Claim.\n"
-        "kernel void ot_auc_claim_f32(\n"
-        "    const device uint *active0 [[buffer(0)]],\n"
-        "    const device uint *active1 [[buffer(1)]],\n"
-        "    const device uint *row_target [[buffer(2)]],\n"
-        "    const device uint *row_bid_bits [[buffer(3)]],\n"
-        "    const device atomic_uint *col_max_bid [[buffer(4)]],\n"
+        "// Fused single-TG Bulk Claim+Commit+Ctrl + In-SRAM Gauss-Seidel Tail Solver.\n"
+        "// Eliminates 3 dispatches/sweep and runs active <= tail_thresh (and full\n"
+        "// n <= 64) inside 24.2 KiB TG SRAM at ~100 ns per row bid.\n"
+        "kernel void ot_auc_resolve_and_tail_f32(\n"
+        "    const device float *C_red [[buffer(0)]],\n"
+        "    device float *price [[buffer(1)]],\n"
+        "    device uint *assign_out [[buffer(2)]],\n"
+        "    device uint *col_owner [[buffer(3)]],\n"
+        "    device atomic_uint *col_max_bid [[buffer(4)]],\n"
         "    device atomic_uint *col_winner [[buffer(5)]],\n"
-        "    const device AucState *st [[buffer(6)]],\n"
-        "    uint tid [[thread_position_in_grid]]) {\n"
-        "    if (tid >= st->active_cnt) return;\n"
-        "    const uint i = (st->parity == 0u) ? active0[tid] : active1[tid];\n"
-        "    const uint j1 = row_target[tid];\n"
-        "    const uint mb = atomic_load_explicit(&col_max_bid[j1], memory_order_relaxed);\n"
-        "    if (row_bid_bits[tid] == mb) {\n"
-        "        atomic_fetch_min_explicit(&col_winner[j1], i, memory_order_relaxed);\n"
-        "    }\n"
-        "}\n"
+        "    device uint *active0 [[buffer(6)]],\n"
+        "    device uint *active1 [[buffer(7)]],\n"
+        "    const device uint *row_target [[buffer(8)]],\n"
+        "    const device uint *row_bid_bits [[buffer(9)]],\n"
+        "    device AucState *st [[buffer(10)]],\n"
+        "    constant AucP &P [[buffer(11)]],\n"
+        "    uint lid [[thread_index_in_threadgroup]],\n"
+        "    uint sg [[simdgroup_index_in_threadgroup]],\n"
+        "    uint sgl [[thread_index_in_simdgroup]]) {\n"
+        "    if (st->done != 0u) return;\n"
+        "    threadgroup float tg_p[2048];\n"
+        "    threadgroup uint tg_own[2048];\n"
+        "    threadgroup uint tg_q[2048];\n"
+        "    threadgroup float sh_v1[8], sh_v2[8];\n"
+        "    threadgroup uint sh_j1[8];\n"
+        "    threadgroup uint tg_need_reset;\n"
+        "    threadgroup uint tg_head, tg_tail, tg_qcnt, tg_done, tg_wave, tg_bulk_exit;\n"
+        "    threadgroup float tg_eps;\n"
         "\n"
-        "// Indirect-dispatched Commit & Compact Next Active Queue.\n"
-        "kernel void ot_auc_commit_f32(\n"
-        "    device float *price [[buffer(0)]],\n"
-        "    device uint *assign_out [[buffer(1)]],\n"
-        "    device uint *col_owner [[buffer(2)]],\n"
-        "    device atomic_uint *col_max_bid [[buffer(3)]],\n"
-        "    device atomic_uint *col_winner [[buffer(4)]],\n"
-        "    device uint *active0 [[buffer(5)]],\n"
-        "    device uint *active1 [[buffer(6)]],\n"
-        "    const device uint *row_target [[buffer(7)]],\n"
-        "    device AucState *st [[buffer(8)]],\n"
-        "    uint tid [[thread_position_in_grid]]) {\n"
-        "    if (tid >= st->active_cnt) return;\n"
-        "    const uint par = st->parity;\n"
-        "    const uint i = (par == 0u) ? active0[tid] : active1[tid];\n"
-        "    device uint *next_q = (par == 0u) ? active1 : active0;\n"
-        "    const uint j1 = row_target[tid];\n"
-        "    const uint win = atomic_load_explicit(&col_winner[j1], memory_order_relaxed);\n"
-        "    if (win == i) {\n"
-        "        uint mb = atomic_load_explicit(&col_max_bid[j1], memory_order_relaxed);\n"
-        "        price[j1] = as_type<float>(mb);\n"
-        "        uint prev = col_owner[j1];\n"
-        "        col_owner[j1] = i;\n"
-        "        assign_out[i] = j1;\n"
-        "        atomic_store_explicit(&col_max_bid[j1], 0u, memory_order_relaxed);\n"
-        "        atomic_store_explicit(&col_winner[j1], AUC_UNASSIGNED, memory_order_relaxed);\n"
-        "        if (prev != AUC_UNASSIGNED) {\n"
-        "            assign_out[prev] = AUC_UNASSIGNED;\n"
-        "            uint pos = atomic_fetch_add_explicit(&st->next_cnt, 1u, memory_order_relaxed);\n"
-        "            next_q[pos] = prev;\n"
+        "    const uint n = P.n;\n"
+        "    const uint tth = st->tail_thresh;\n"
+        "\n"
+        "    // Phase 1: Resolve bulk parallel bid wave (when active_cnt > tail_thresh).\n"
+        "    if (st->active_cnt > tth) {\n"
+        "        const uint ac = st->active_cnt;\n"
+        "        const uint par = st->parity;\n"
+        "        device uint *cur_q = (par == 0u) ? active0 : active1;\n"
+        "        device uint *nxt_q = (par == 0u) ? active1 : active0;\n"
+        "        for (uint t = lid; t < ac; t += 256u) {\n"
+        "            uint i = cur_q[t];\n"
+        "            uint j1 = row_target[t];\n"
+        "            uint mb = atomic_load_explicit(&col_max_bid[j1], memory_order_relaxed);\n"
+        "            if (row_bid_bits[t] == mb) {\n"
+        "                atomic_fetch_min_explicit(&col_winner[j1], i, memory_order_relaxed);\n"
+        "            }\n"
         "        }\n"
-        "    } else {\n"
-        "        uint pos = atomic_fetch_add_explicit(&st->next_cnt, 1u, memory_order_relaxed);\n"
-        "        next_q[pos] = i;\n"
+        "        threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);\n"
+        "        for (uint t = lid; t < ac; t += 256u) {\n"
+        "            uint i = cur_q[t];\n"
+        "            uint j1 = row_target[t];\n"
+        "            uint win = atomic_load_explicit(&col_winner[j1], memory_order_relaxed);\n"
+        "            if (win == i) {\n"
+        "                uint mb = atomic_load_explicit(&col_max_bid[j1], memory_order_relaxed);\n"
+        "                price[j1] = as_type<float>(mb);\n"
+        "                uint prev = col_owner[j1];\n"
+        "                col_owner[j1] = i;\n"
+        "                assign_out[i] = j1;\n"
+        "                atomic_store_explicit(&col_max_bid[j1], 0u, memory_order_relaxed);\n"
+        "                atomic_store_explicit(&col_winner[j1], AUC_UNASSIGNED, memory_order_relaxed);\n"
+        "                if (prev != AUC_UNASSIGNED) {\n"
+        "                    assign_out[prev] = AUC_UNASSIGNED;\n"
+        "                    uint pos = atomic_fetch_add_explicit(&st->next_cnt, 1u, memory_order_relaxed);\n"
+        "                    nxt_q[pos] = prev;\n"
+        "                }\n"
+        "            } else {\n"
+        "                uint pos = atomic_fetch_add_explicit(&st->next_cnt, 1u, memory_order_relaxed);\n"
+        "                nxt_q[pos] = i;\n"
+        "            }\n"
+        "        }\n"
+        "        threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);\n"
+        "        if (lid == 0u) {\n"
+        "            tg_need_reset = 0u;\n"
+        "            uint nc = atomic_load_explicit(&st->next_cnt, memory_order_relaxed);\n"
+        "            atomic_store_explicit(&st->next_cnt, 0u, memory_order_relaxed);\n"
+        "            st->iters_done += 1u;\n"
+        "            if (nc > 0u) {\n"
+        "                st->parity ^= 1u;\n"
+        "                st->active_cnt = nc;\n"
+        "                if (st->iters_done >= st->max_iters) {\n"
+        "                    st->done = 1u;\n"
+        "                    st->converged = 0u;\n"
+        "                }\n"
+        "            } else {\n"
+        "                if (st->eps <= st->eps_final * 1.0001f || st->iters_done >= st->max_iters) {\n"
+        "                    st->done = 1u;\n"
+        "                    st->converged = (st->eps <= st->eps_final * 1.0001f) ? 1u : 0u;\n"
+        "                    st->active_cnt = 0u;\n"
+        "                } else {\n"
+        "                    float ne = st->eps / st->eps_factor;\n"
+        "                    if (ne < st->eps_final) ne = st->eps_final;\n"
+        "                    st->eps = ne;\n"
+        "                    st->eps_stages += 1u;\n"
+        "                    tg_need_reset = 1u;\n"
+        "                }\n"
+        "            }\n"
+        "        }\n"
+        "        threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);\n"
+        "        if (tg_need_reset != 0u) {\n"
+        "            float pm = INFINITY;\n"
+        "            for (uint j = lid; j < n; j += 256u) pm = min(pm, price[j]);\n"
+        "            pm = simd_min(pm);\n"
+        "            if (sgl == 0u) sh_v1[sg] = pm;\n"
+        "            threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "            float gmin = sh_v1[0];\n"
+        "            for (uint s = 1u; s < 8u; s++) gmin = min(gmin, sh_v1[s]);\n"
+        "            for (uint i = lid; i < n; i += 256u) {\n"
+        "                float np = price[i] - gmin;\n"
+        "                price[i] = (np > 0.0f) ? np : 0.0f;\n"
+        "                assign_out[i] = AUC_UNASSIGNED;\n"
+        "                col_owner[i] = AUC_UNASSIGNED;\n"
+        "                atomic_store_explicit(&col_max_bid[i], 0u, memory_order_relaxed);\n"
+        "                atomic_store_explicit(&col_winner[i], AUC_UNASSIGNED, memory_order_relaxed);\n"
+        "                active0[i] = i;\n"
+        "            }\n"
+        "            if (lid == 0u) { st->parity = 0u; st->active_cnt = n; }\n"
+        "            threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);\n"
+        "        }\n"
         "    }\n"
-        "}\n"
         "\n"
-        "// Single-thread step controller: swaps parity, transitions eps stage or stops.\n"
-        "kernel void ot_auc_step_ctrl_f32(\n"
-        "    device AucState *st [[buffer(0)]],\n"
-        "    uint tid [[thread_position_in_grid]]) {\n"
-        "    if (tid != 0u || st->done != 0u) return;\n"
-        "    uint nc = atomic_load_explicit(&st->next_cnt, memory_order_relaxed);\n"
-        "    atomic_store_explicit(&st->next_cnt, 0u, memory_order_relaxed);\n"
-        "    st->iters_done += 1u;\n"
-        "    if (nc > 0u) {\n"
-        "        st->parity ^= 1u;\n"
-        "        st->active_cnt = nc;\n"
-        "        st->ind_reset[0] = 0u;\n"
-        "        if (st->iters_done >= st->max_iters) {\n"
-        "            st->done = 1u;\n"
-        "            st->converged = 0u;\n"
+        "    // Phase 2: In-SRAM Gauss-Seidel Tail (and full solve for n <= 256!).\n"
+        "    if (st->done == 0u && st->active_cnt > 0u && st->active_cnt <= tth && n <= 2048u) {\n"
+        "        const uint ac = st->active_cnt;\n"
+        "        device uint *cur_q = (st->parity == 0u) ? active0 : active1;\n"
+        "        for (uint j = lid; j < n; j += 256u) {\n"
+        "            tg_p[j] = price[j];\n"
+        "            tg_own[j] = col_owner[j];\n"
+        "        }\n"
+        "        for (uint t = lid; t < ac; t += 256u) tg_q[t] = cur_q[t];\n"
+        "        if (lid == 0u) {\n"
+        "            tg_head = 0u;\n"
+        "            tg_tail = ac & 2047u;\n"
+        "            tg_qcnt = ac;\n"
+        "            tg_wave = ac;\n"
+        "            tg_eps = st->eps;\n"
+        "            tg_done = 0u;\n"
+        "            tg_bulk_exit = 0u;\n"
+        "        }\n"
+        "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "\n"
+        "        const bool n_al4 = ((n & 3u) == 0u && n >= 1024u);\n"
+        "        for (uint step = 0u; step < 32768u; step++) {\n"
+        "            if (tg_done != 0u) break;\n"
+        "            if (tg_qcnt == 0u) {\n"
+        "                if (lid == 0u) {\n"
+        "                    st->iters_done += 1u;\n"
+        "                    if (tg_eps <= st->eps_final * 1.0001f || st->iters_done >= st->max_iters) {\n"
+        "                        st->done = 1u;\n"
+        "                        st->converged = (tg_eps <= st->eps_final * 1.0001f) ? 1u : 0u;\n"
+        "                        st->active_cnt = 0u;\n"
+        "                        tg_done = 1u;\n"
+        "                    } else {\n"
+        "                        float ne = tg_eps / st->eps_factor;\n"
+        "                        if (ne < st->eps_final) ne = st->eps_final;\n"
+        "                        tg_eps = ne;\n"
+        "                        st->eps = ne;\n"
+        "                        st->eps_stages += 1u;\n"
+        "                    }\n"
+        "                }\n"
+        "                threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "                if (tg_done != 0u) break;\n"
+        "                float pm = INFINITY;\n"
+        "                for (uint j = lid; j < n; j += 256u) pm = min(pm, tg_p[j]);\n"
+        "                pm = simd_min(pm);\n"
+        "                if (sgl == 0u) sh_v1[sg] = pm;\n"
+        "                threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "                float gmin = sh_v1[0];\n"
+        "                for (uint s = 1u; s < 8u; s++) gmin = min(gmin, sh_v1[s]);\n"
+        "                for (uint i = lid; i < n; i += 256u) {\n"
+        "                    float np = tg_p[i] - gmin;\n"
+        "                    tg_p[i] = (np > 0.0f) ? np : 0.0f;\n"
+        "                    tg_own[i] = AUC_UNASSIGNED;\n"
+        "                    assign_out[i] = AUC_UNASSIGNED;\n"
+        "                    atomic_store_explicit(&col_max_bid[i], 0u, memory_order_relaxed);\n"
+        "                    atomic_store_explicit(&col_winner[i], AUC_UNASSIGNED, memory_order_relaxed);\n"
+        "                    active0[i] = i;\n"
+        "                    if (n <= tth) tg_q[i] = i;\n"
+        "                }\n"
+        "                if (lid == 0u) {\n"
+        "                    st->parity = 0u;\n"
+        "                    st->active_cnt = n;\n"
+        "                    if (n <= tth) {\n"
+        "                        tg_head = 0u; tg_tail = n & 2047u; tg_qcnt = n; tg_wave = n;\n"
+        "                    } else {\n"
+        "                        tg_done = 1u; // exit to 20-core bulk parallel phase!\n"
+        "                        tg_bulk_exit = 1u;\n"
+        "                    }\n"
+        "                }\n"
+        "                threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "                if (tg_done != 0u) break;\n"
+        "            }\n"
+        "\n"
+        "            const uint row_i = tg_q[tg_head];\n"
+        "            const device float *row = C_red + (ulong)row_i * n;\n"
+        "            float v1 = INFINITY, v2 = INFINITY;\n"
+        "            uint j1 = 0xFFFFFFFFu;\n"
+        "            if (n_al4) {\n"
+        "                for (uint j = lid * 4u; j < n; j += 1024u) {\n"
+        "                    float4 cv = *reinterpret_cast<const device float4 *>(row + j);\n"
+        "                    float4 pv = *reinterpret_cast<const threadgroup float4 *>(tg_p + j);\n"
+        "                    float4 vv = cv + pv;\n"
+        "                    float a0 = vv.x, a1 = vv.y, a2 = vv.z, a3 = vv.w;\n"
+        "                    if (a0 < v1 || (a0 == v1 && (j+0u) < j1)) { v2 = v1; v1 = a0; j1 = j+0u; } else if (a0 < v2) v2 = a0;\n"
+        "                    if (a1 < v1 || (a1 == v1 && (j+1u) < j1)) { v2 = v1; v1 = a1; j1 = j+1u; } else if (a1 < v2) v2 = a1;\n"
+        "                    if (a2 < v1 || (a2 == v1 && (j+2u) < j1)) { v2 = v1; v1 = a2; j1 = j+2u; } else if (a2 < v2) v2 = a2;\n"
+        "                    if (a3 < v1 || (a3 == v1 && (j+3u) < j1)) { v2 = v1; v1 = a3; j1 = j+3u; } else if (a3 < v2) v2 = a3;\n"
+        "                }\n"
+        "            } else {\n"
+        "                for (uint j = lid; j < n; j += 256u) {\n"
+        "                    float a = row[j] + tg_p[j];\n"
+        "                    if (a < v1 || (a == v1 && j < j1)) { v2 = v1; v1 = a; j1 = j; }\n"
+        "                    else if (a < v2) { v2 = a; }\n"
+        "                }\n"
+        "            }\n"
+        "            for (uint off = 16u; off > 0u; off >>= 1) {\n"
+        "                float ov1 = simd_shuffle_xor(v1, off);\n"
+        "                float ov2 = simd_shuffle_xor(v2, off);\n"
+        "                uint oj1 = simd_shuffle_xor(j1, off);\n"
+        "                if (ov1 < v1 || (ov1 == v1 && oj1 < j1)) {\n"
+        "                    v2 = min(v1, ov2); v1 = ov1; j1 = oj1;\n"
+        "                } else {\n"
+        "                    v2 = min(v2, ov1);\n"
+        "                }\n"
+        "            }\n"
+        "            if (sgl == 0u) { sh_v1[sg] = v1; sh_v2[sg] = v2; sh_j1[sg] = j1; }\n"
+        "            threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "            if (lid == 0u) {\n"
+        "                float bv1 = INFINITY, bv2 = INFINITY;\n"
+        "                uint bj1 = 0u;\n"
+        "                for (uint s = 0u; s < 8u; s++) {\n"
+        "                    float a = sh_v1[s], b = sh_v2[s];\n"
+        "                    uint ja = sh_j1[s];\n"
+        "                    if (ja == 0xFFFFFFFFu) continue;\n"
+        "                    if (a < bv1 || (a == bv1 && ja < bj1)) {\n"
+        "                        bv2 = min(bv1, b); bv1 = a; bj1 = ja;\n"
+        "                    } else {\n"
+        "                        bv2 = min(bv2, a);\n"
+        "                    }\n"
+        "                }\n"
+        "                float p_old = tg_p[bj1];\n"
+        "                float np = p_old + (bv2 - bv1) + tg_eps;\n"
+        "                if (!isfinite(np)) np = FLT_MAX;\n"
+        "                if (!(np > p_old)) np = as_type<float>(as_type<uint>(p_old) + 1u);\n"
+        "                tg_p[bj1] = np;\n"
+        "                uint prev = tg_own[bj1];\n"
+        "                tg_own[bj1] = row_i;\n"
+        "                assign_out[row_i] = bj1;\n"
+        "                tg_head = (tg_head + 1u) & 2047u;\n"
+        "                tg_qcnt -= 1u;\n"
+        "                if (prev != AUC_UNASSIGNED) {\n"
+        "                    assign_out[prev] = AUC_UNASSIGNED;\n"
+        "                    tg_q[tg_tail] = prev;\n"
+        "                    tg_tail = (tg_tail + 1u) & 2047u;\n"
+        "                    tg_qcnt += 1u;\n"
+        "                }\n"
+        "                if (tg_wave > 0u) tg_wave -= 1u;\n"
+        "                if (tg_wave == 0u) {\n"
+        "                    st->iters_done += 1u;\n"
+        "                    tg_wave = (tg_qcnt > 0u) ? tg_qcnt : 1u;\n"
+        "                    if (st->iters_done >= st->max_iters && tg_qcnt > 0u) {\n"
+        "                        st->done = 1u;\n"
+        "                        st->converged = 0u;\n"
+        "                        tg_done = 1u;\n"
+        "                    }\n"
+        "                }\n"
+        "            }\n"
+        "            threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "        }\n"
+        "\n"
+        "        for (uint j = lid; j < n; j += 256u) {\n"
+        "            price[j] = tg_p[j];\n"
+        "            col_owner[j] = tg_own[j];\n"
+        "        }\n"
+        "        if (st->done == 0u && tg_bulk_exit == 0u && tg_qcnt > 0u) {\n"
+        "            device uint *wq = (st->parity == 0u) ? active0 : active1;\n"
+        "            for (uint t = lid; t < tg_qcnt; t += 256u) {\n"
+        "                wq[t] = tg_q[(tg_head + t) & 2047u];\n"
+        "            }\n"
+        "            if (lid == 0u) st->active_cnt = tg_qcnt;\n"
+        "        }\n"
+        "        threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);\n"
+        "    }\n"
+        "\n"
+        "    if (lid == 0u) {\n"
+        "        if (st->done != 0u) {\n"
         "            st->ind_bid[0] = 0u;\n"
         "            st->ind_rows[0] = 0u;\n"
         "        } else {\n"
-        "            st->ind_bid[0] = nc;\n"
-        "            st->ind_rows[0] = (nc + 255u) >> 8;\n"
-        "        }\n"
-        "    } else {\n"
-        "        // Stage completed!\n"
-        "        if (st->eps <= st->eps_final * 1.0001f || st->iters_done >= st->max_iters) {\n"
-        "            st->done = 1u;\n"
-        "            st->converged = (st->eps <= st->eps_final * 1.0001f) ? 1u : 0u;\n"
-        "            st->active_cnt = 0u;\n"
-        "            st->ind_bid[0] = 0u;\n"
-        "            st->ind_rows[0] = 0u;\n"
-        "            st->ind_reset[0] = 0u;\n"
-        "        } else {\n"
-        "            float ne = st->eps / st->eps_factor;\n"
-        "            if (ne < st->eps_final) ne = st->eps_final;\n"
-        "            st->eps = ne;\n"
-        "            st->eps_stages += 1u;\n"
-        "            st->active_cnt = 0u;\n"
-        "            st->ind_bid[0] = 0u;\n"
-        "            st->ind_rows[0] = 0u;\n"
-        "            st->ind_reset[0] = 1u;\n"
+        "            st->ind_bid[0] = (st->active_cnt > tth) ? st->active_cnt : 0u;\n"
+        "            st->ind_rows[0] = 1u;\n"
         "        }\n"
         "    }\n"
         "}\n"
@@ -2835,6 +3807,7 @@ typedef struct ot_gpu_cache {
     id<MTLComputePipelineState> sk_init;
     id<MTLComputePipelineState> prep_colvec;
     id<MTLComputePipelineState> flash_lse;
+    id<MTLComputePipelineState> flash_lse_d64;
     id<MTLComputePipelineState> flash_cost;
     id<MTLComputePipelineState> sk_err_reduce;
     id<MTLComputePipelineState> sk_finalize;
@@ -2843,6 +3816,8 @@ typedef struct ot_gpu_cache {
     id<MTLComputePipelineState> dense_lse_col_merge;
     id<MTLComputePipelineState> dense_plan_cost;
     id<MTLComputePipelineState> bary_flash;
+    id<MTLComputePipelineState> bary_flash_d64;
+    id<MTLComputePipelineState> bary_flash_32x128;
     // Library 2: Sliced Wasserstein
     id<MTLComputePipelineState> sw_gen_theta;
     id<MTLComputePipelineState> sw_ortho_theta;
@@ -2860,11 +3835,8 @@ typedef struct ot_gpu_cache {
     id<MTLComputePipelineState> auc_col_min;
     id<MTLComputePipelineState> auc_col_sub;
     id<MTLComputePipelineState> auc_init_state;
-    id<MTLComputePipelineState> auc_stage_reset;
     id<MTLComputePipelineState> auc_bid;
-    id<MTLComputePipelineState> auc_claim;
-    id<MTLComputePipelineState> auc_commit;
-    id<MTLComputePipelineState> auc_step_ctrl;
+    id<MTLComputePipelineState> auc_resolve_tail;
     id<MTLComputePipelineState> auc_finalize;
 } ot_gpu_cache;
 
@@ -2883,6 +3855,7 @@ static void clear_ot_cache(ot_gpu_cache *c)
     c->sk_init = nil;
     c->prep_colvec = nil;
     c->flash_lse = nil;
+    c->flash_lse_d64 = nil;
     c->flash_cost = nil;
     c->sk_err_reduce = nil;
     c->sk_finalize = nil;
@@ -2891,6 +3864,8 @@ static void clear_ot_cache(ot_gpu_cache *c)
     c->dense_lse_col_merge = nil;
     c->dense_plan_cost = nil;
     c->bary_flash = nil;
+    c->bary_flash_d64 = nil;
+    c->bary_flash_32x128 = nil;
     c->sw_gen_theta = nil;
     c->sw_ortho_theta = nil;
     c->sw_proj = nil;
@@ -2906,11 +3881,8 @@ static void clear_ot_cache(ot_gpu_cache *c)
     c->auc_col_min = nil;
     c->auc_col_sub = nil;
     c->auc_init_state = nil;
-    c->auc_stage_reset = nil;
     c->auc_bid = nil;
-    c->auc_claim = nil;
-    c->auc_commit = nil;
-    c->auc_step_ctrl = nil;
+    c->auc_resolve_tail = nil;
     c->auc_finalize = nil;
 }
 
@@ -2995,6 +3967,8 @@ static ot_gpu_cache *get_ot_gpu_cache(id<MTLDevice> dev, char *message,
                                      message, message_size);
         c->flash_lse = make_ot_pso(dev, c->lib_sk, @"ot_flash_lse_64x64_f32",
                                    message, message_size);
+        c->flash_lse_d64 = make_ot_pso(dev, c->lib_sk, @"ot_flash_lse_d64_f32",
+                                       message, message_size);
         c->flash_cost = make_ot_pso(dev, c->lib_sk, @"ot_flash_cost_64x64_f32",
                                     message, message_size);
         c->sk_err_reduce = make_ot_pso(dev, c->lib_sk, @"ot_sk_err_reduce_f32",
@@ -3013,6 +3987,10 @@ static ot_gpu_cache *get_ot_gpu_cache(id<MTLDevice> dev, char *message,
             dev, c->lib_sk, @"ot_dense_plan_cost_f32", message, message_size);
         c->bary_flash = make_ot_pso(dev, c->lib_sk, @"ot_bary_flash_32x64_f32",
                                     message, message_size);
+        c->bary_flash_d64 = make_ot_pso(
+            dev, c->lib_sk, @"ot_bary_flash_d64_f32", message, message_size);
+        c->bary_flash_32x128 = make_ot_pso(
+            dev, c->lib_sk, @"ot_bary_flash_32x128_f32", message, message_size);
 
         c->sw_gen_theta = make_ot_pso(dev, c->lib_sw, @"ot_sw_gen_theta_f32",
                                       message, message_size);
@@ -3045,35 +4023,31 @@ static ot_gpu_cache *get_ot_gpu_cache(id<MTLDevice> dev, char *message,
                                      message, message_size);
         c->auc_init_state = make_ot_pso(
             dev, c->lib_auc, @"ot_auc_init_state_f32", message, message_size);
-        c->auc_stage_reset = make_ot_pso(
-            dev, c->lib_auc, @"ot_auc_stage_reset_f32", message, message_size);
         c->auc_bid = make_ot_pso(dev, c->lib_auc, @"ot_auc_bid_f32", message,
                                  message_size);
-        c->auc_claim = make_ot_pso(dev, c->lib_auc, @"ot_auc_claim_f32",
-                                   message, message_size);
-        c->auc_commit = make_ot_pso(dev, c->lib_auc, @"ot_auc_commit_f32",
-                                    message, message_size);
-        c->auc_step_ctrl = make_ot_pso(dev, c->lib_auc, @"ot_auc_step_ctrl_f32",
-                                       message, message_size);
+        c->auc_resolve_tail = make_ot_pso(
+            dev, c->lib_auc, @"ot_auc_resolve_and_tail_f32", message,
+            message_size);
         c->auc_finalize = make_ot_pso(dev, c->lib_auc, @"ot_auc_finalize_f32",
                                       message, message_size);
     }
 
     if (c->norm == nil || c->sk_init == nil || c->prep_colvec == nil ||
-        c->flash_lse == nil || c->flash_cost == nil ||
+        c->flash_lse == nil || c->flash_lse_d64 == nil ||
+        c->flash_cost == nil ||
         c->sk_err_reduce == nil || c->sk_finalize == nil ||
         c->dense_lse_row == nil || c->dense_lse_col_chunk == nil ||
         c->dense_lse_col_merge == nil || c->dense_plan_cost == nil ||
-        c->bary_flash == nil || c->sw_gen_theta == nil ||
+        c->bary_flash == nil || c->bary_flash_d64 == nil ||
+        c->bary_flash_32x128 == nil || c->sw_gen_theta == nil ||
         c->sw_ortho_theta == nil || c->sw_proj == nil ||
         c->sw_radix_single == nil || c->sw_radix_hist == nil ||
         c->sw_radix_scan == nil || c->sw_radix_scatter == nil ||
         c->sw_wp_eq == nil || c->sw_prefix_cdf == nil || c->sw_wp_mp == nil ||
         c->sw_reduce_final == nil || c->auc_row_min == nil ||
         c->auc_col_min == nil || c->auc_col_sub == nil ||
-        c->auc_init_state == nil || c->auc_stage_reset == nil ||
-        c->auc_bid == nil || c->auc_claim == nil || c->auc_commit == nil ||
-        c->auc_step_ctrl == nil || c->auc_finalize == nil) {
+        c->auc_init_state == nil || c->auc_bid == nil ||
+        c->auc_resolve_tail == nil || c->auc_finalize == nil) {
         clear_ot_cache(c);
         pthread_mutex_unlock(&g_ot_cache_mu);
         return NULL;
@@ -3544,9 +4518,13 @@ static bm_status encode_flash_sinkhorn_core(
     const ot_gpu_sk_cfg *cfg)
 {
     ot_gpu_cache *c = ctx->cache;
+    id<MTLComputePipelineState> lse_pso =
+        (d <= 64u) ? c->flash_lse_d64 : c->flash_lse;
+    const uint32_t lse_tg = (d <= 64u) ? 128u : 256u;
+    const uint32_t lse_br = (d <= 64u) ? 32u : 64u;
     if (!pso_supports_tg(c->norm, 128u) || !pso_supports_tg(c->sk_init, 256u) ||
         !pso_supports_tg(c->prep_colvec, 256u) ||
-        !pso_supports_tg(c->flash_lse, 256u) ||
+        !pso_supports_tg(lse_pso, lse_tg) ||
         !pso_supports_tg(c->flash_cost, 256u) ||
         !pso_supports_tg(c->sk_err_reduce, 256u) ||
         !pso_supports_tg(c->sk_finalize, 256u)) {
@@ -3554,9 +4532,10 @@ static bm_status encode_flash_sinkhorn_core(
     }
 
     const uint32_t ntg_n = (n + 63u) >> 6;
-    const uint32_t ntg_m = (m + 63u) >> 6;
+    const uint32_t ntg_lse_n = (n + lse_br - 1u) / lse_br;
+    const uint32_t ntg_lse_m = (m + lse_br - 1u) / lse_br;
     const uint32_t max_nm = n > m ? n : m;
-    const uint32_t max_ntg = ntg_n > ntg_m ? ntg_n : ntg_m;
+    const uint32_t max_ntg = ntg_lse_n > ntg_lse_m ? ntg_lse_n : ntg_lse_m;
     const uint32_t need_sum = (sum_b != nil || compute_summary) ? 1u : 0u;
 
     // Pre-allocate ALL scratch buffers BEFORE opening any compute encoder!
@@ -3651,7 +4630,7 @@ static bm_status encode_flash_sinkhorn_core(
                                  .scale_out = scale_out,
                                  .eps = eps_t,
                                  .rho = cfg->rho};
-            [enc setComputePipelineState:c->flash_lse];
+            [enc setComputePipelineState:lse_pso];
             [enc setBuffer:xb offset:x_off atIndex:0];
             [enc setBuffer:yb offset:y_off atIndex:1];
             [enc setBuffer:sc->_priv[OSC_PRIV_0] offset:0 atIndex:2];
@@ -3662,8 +4641,8 @@ static bm_status encode_flash_sinkhorn_core(
             [enc setBuffer:sc->_priv[OSC_PRIV_5] offset:0 atIndex:7];
             [enc setBuffer:sc->_sh[OSC_SH_STATE] offset:0 atIndex:8];
             [enc setBytes:&fp length:sizeof fp atIndex:9];
-            [enc dispatchThreadgroups:MTLSizeMake(ntg_n, 1, 1)
-                threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            [enc dispatchThreadgroups:MTLSizeMake(ntg_lse_n, 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(lse_tg, 1, 1)];
         }
         // Prep f_vec -> update g
         {
@@ -3691,7 +4670,7 @@ static bm_status encode_flash_sinkhorn_core(
                                  .scale_out = scale_out,
                                  .eps = eps_t,
                                  .rho = cfg->rho};
-            [enc setComputePipelineState:c->flash_lse];
+            [enc setComputePipelineState:lse_pso];
             [enc setBuffer:yb offset:y_off atIndex:0];
             [enc setBuffer:xb offset:x_off atIndex:1];
             [enc setBuffer:sc->_priv[OSC_PRIV_1] offset:0 atIndex:2];
@@ -3702,11 +4681,11 @@ static bm_status encode_flash_sinkhorn_core(
             [enc setBuffer:sc->_priv[OSC_PRIV_5] offset:0 atIndex:7];
             [enc setBuffer:sc->_sh[OSC_SH_STATE] offset:0 atIndex:8];
             [enc setBytes:&fp length:sizeof fp atIndex:9];
-            [enc dispatchThreadgroups:MTLSizeMake(ntg_m, 1, 1)
-                threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            [enc dispatchThreadgroups:MTLSizeMake(ntg_lse_m, 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(lse_tg, 1, 1)];
         }
         if (do_chk != 0u) {
-            uint32_t info[4] = {ntg_n, it + 1u, 0u, 0u};
+            uint32_t info[4] = {ntg_lse_n, it + 1u, 0u, 0u};
             float tol_f = (float)cfg->tol;
             [enc setComputePipelineState:c->sk_err_reduce];
             [enc setBuffer:sc->_priv[OSC_PRIV_5] offset:0 atIndex:0];
@@ -4024,9 +5003,21 @@ static bm_status encode_barycentric_core(
     bm_ot_metric metric, float eps)
 {
     ot_gpu_cache *c = ctx->cache;
+    id<MTLComputePipelineState> bary_pso = c->bary_flash;
+    uint32_t bary_tg = 128u;
+    uint32_t bary_bk = 64u;
+    if (d <= 64u && k <= 64u) {
+        bary_pso = c->bary_flash_d64;
+        bary_tg = 128u;
+        bary_bk = 64u;
+    } else if (k > 64u) {
+        bary_pso = c->bary_flash_32x128;
+        bary_tg = 256u;
+        bary_bk = 128u;
+    }
     if (!pso_supports_tg(c->norm, 128u) || !pso_supports_tg(c->sk_init, 256u) ||
         !pso_supports_tg(c->prep_colvec, 256u) ||
-        !pso_supports_tg(c->bary_flash, 128u)) {
+        !pso_supports_tg(bary_pso, bary_tg)) {
         return BM_ERR_UNSUPPORTED;
     }
 
@@ -4098,7 +5089,7 @@ static bm_status encode_barycentric_core(
                             .metric = (uint32_t)metric,
                             .inv_eps_l2 = inv_eps_l2,
                             .pad0 = 0u};
-        [enc setComputePipelineState:c->bary_flash];
+        [enc setComputePipelineState:bary_pso];
         [enc setBuffer:xb offset:x_off atIndex:0];
         [enc setBuffer:yb offset:y_off atIndex:1];
         [enc setBuffer:sc->_priv[OSC_PRIV_0] offset:0 atIndex:2];
@@ -4108,8 +5099,8 @@ static bm_status encode_barycentric_core(
         [enc setBuffer:tb offset:t_off atIndex:6];
         [enc setBytes:&bp length:sizeof bp atIndex:7];
         [enc dispatchThreadgroups:MTLSizeMake((r_count + 31u) >> 5,
-                                              (k + 63u) >> 6, 1)
-            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                                              (k + bary_bk - 1u) / bary_bk, 1)
+            threadsPerThreadgroup:MTLSizeMake(bary_tg, 1, 1)];
     }
 
     [enc endEncoding];
@@ -4404,11 +5395,8 @@ static bm_status encode_auction_prep_and_sweeps(
         !pso_supports_tg(c->auc_col_min, 256u) ||
         !pso_supports_tg(c->auc_col_sub, 256u) ||
         !pso_supports_tg(c->auc_init_state, 256u) ||
-        !pso_supports_tg(c->auc_stage_reset, 256u) ||
         !pso_supports_tg(c->auc_bid, 256u) ||
-        !pso_supports_tg(c->auc_claim, 256u) ||
-        !pso_supports_tg(c->auc_commit, 256u) ||
-        !pso_supports_tg(c->auc_step_ctrl, 1u) ||
+        !pso_supports_tg(c->auc_resolve_tail, 256u) ||
         !pso_supports_tg(c->auc_finalize, 256u)) {
         return BM_ERR_UNSUPPORTED;
     }
@@ -4445,7 +5433,7 @@ static bm_status encode_auction_prep_and_sweeps(
         (params != NULL && params->max_iters > 0u) ? params->max_iters : 20000u;
     const float eps_factor =
         (params != NULL && params->eps_factor > 1.0f) ? params->eps_factor
-                                                      : 6.0f;
+                                                      : 7.0f;
     gpu_ot_auc_p ap = {
         .n = n,
         .max_iters = max_iters,
@@ -4514,52 +5502,22 @@ static bm_status encode_auction_prep_and_sweeps(
                                indirectBufferOffset:0
                               threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
-        // Claim lowest-row tie winner (indirect: off 16 = ind_rows)
-        [enc setComputePipelineState:c->auc_claim];
-        [enc setBuffer:sc->_priv[OSC_PRIV_8] offset:0 atIndex:0];
-        [enc setBuffer:sc->_priv[OSC_PRIV_9] offset:0 atIndex:1];
-        [enc setBuffer:sc->_priv[OSC_PRIV_10] offset:0 atIndex:2];
-        [enc setBuffer:sc->_priv[OSC_PRIV_11] offset:0 atIndex:3];
+        // Fused claim + commit + step_ctrl + stage_reset + in-SRAM GS tail (off 16)
+        [enc setComputePipelineState:c->auc_resolve_tail];
+        [enc setBuffer:sc->_priv[OSC_PRIV_0] offset:0 atIndex:0];
+        [enc setBuffer:sc->_priv[OSC_PRIV_4] offset:0 atIndex:1];
+        [enc setBuffer:assign_b offset:assign_off atIndex:2];
+        [enc setBuffer:sc->_priv[OSC_PRIV_5] offset:0 atIndex:3];
         [enc setBuffer:sc->_priv[OSC_PRIV_6] offset:0 atIndex:4];
         [enc setBuffer:sc->_priv[OSC_PRIV_7] offset:0 atIndex:5];
-        [enc setBuffer:st_buf offset:0 atIndex:6];
+        [enc setBuffer:sc->_priv[OSC_PRIV_8] offset:0 atIndex:6];
+        [enc setBuffer:sc->_priv[OSC_PRIV_9] offset:0 atIndex:7];
+        [enc setBuffer:sc->_priv[OSC_PRIV_10] offset:0 atIndex:8];
+        [enc setBuffer:sc->_priv[OSC_PRIV_11] offset:0 atIndex:9];
+        [enc setBuffer:st_buf offset:0 atIndex:10];
+        [enc setBytes:&ap length:sizeof ap atIndex:11];
         [enc dispatchThreadgroupsWithIndirectBuffer:st_buf
                                indirectBufferOffset:16
-                              threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-
-        // Commit winners & compact next active queue (indirect: off 16)
-        [enc setComputePipelineState:c->auc_commit];
-        [enc setBuffer:sc->_priv[OSC_PRIV_4] offset:0 atIndex:0];
-        [enc setBuffer:assign_b offset:assign_off atIndex:1];
-        [enc setBuffer:sc->_priv[OSC_PRIV_5] offset:0 atIndex:2];
-        [enc setBuffer:sc->_priv[OSC_PRIV_6] offset:0 atIndex:3];
-        [enc setBuffer:sc->_priv[OSC_PRIV_7] offset:0 atIndex:4];
-        [enc setBuffer:sc->_priv[OSC_PRIV_8] offset:0 atIndex:5];
-        [enc setBuffer:sc->_priv[OSC_PRIV_9] offset:0 atIndex:6];
-        [enc setBuffer:sc->_priv[OSC_PRIV_10] offset:0 atIndex:7];
-        [enc setBuffer:st_buf offset:0 atIndex:8];
-        [enc dispatchThreadgroupsWithIndirectBuffer:st_buf
-                               indirectBufferOffset:16
-                              threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-
-        // Step controller (1 thread)
-        [enc setComputePipelineState:c->auc_step_ctrl];
-        [enc setBuffer:st_buf offset:0 atIndex:0];
-        [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1)
-            threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
-
-        // Conditional stage reset (indirect: off 32 = ind_reset, 0 TGs normally!)
-        [enc setComputePipelineState:c->auc_stage_reset];
-        [enc setBuffer:sc->_priv[OSC_PRIV_4] offset:0 atIndex:0];
-        [enc setBuffer:assign_b offset:assign_off atIndex:1];
-        [enc setBuffer:sc->_priv[OSC_PRIV_5] offset:0 atIndex:2];
-        [enc setBuffer:sc->_priv[OSC_PRIV_6] offset:0 atIndex:3];
-        [enc setBuffer:sc->_priv[OSC_PRIV_7] offset:0 atIndex:4];
-        [enc setBuffer:sc->_priv[OSC_PRIV_8] offset:0 atIndex:5];
-        [enc setBuffer:st_buf offset:0 atIndex:6];
-        [enc setBytes:&ap length:sizeof ap atIndex:7];
-        [enc dispatchThreadgroupsWithIndirectBuffer:st_buf
-                               indirectBufferOffset:32
                               threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     }
 
@@ -5104,10 +6062,10 @@ bm_status bm_gpu_ot_sinkhorn_f32(bm_gpu_ot *ctx, uint32_t n, uint32_t m,
             hash_u64(hash_u64(hash_u64(n, m), d),
                      ((uint64_t)cfg.metric << 32) | cfg.max_iters);
         const double frac = hetero_choose_frac(ctx, OT_OP_FLASH_SINKHORN, key,
-                                               (double)flops_half, 0.65);
-        const uint32_t g_n =
+                                               (double)flops_half, 0.85);
+        uint32_t g_n =
             (uint32_t)hetero_aligned_split_u64(n, align_f, frac);
-        const uint32_t g_m =
+        uint32_t g_m =
             (uint32_t)hetero_aligned_split_u64(m, align_f, frac);
         if (g_n >= align_f && g_n < n && g_m >= align_f && g_m < m) {
             const int cal_wait =
@@ -5120,12 +6078,22 @@ bm_status bm_gpu_ot_sinkhorn_f32(bm_gpu_ot *ctx, uint32_t n, uint32_t m,
             float *fp_h = (float *)fb.contents;
             float *gp_h = (float *)gb.contents;
 
+            ot_gpu_cache *c = ctx->cache;
+            id<MTLComputePipelineState> lse_pso =
+                (d <= 64u) ? c->flash_lse_d64 : c->flash_lse;
+            const uint32_t lse_tg = (d <= 64u) ? 128u : 256u;
+            const uint32_t lse_br = (d <= 64u) ? 32u : 64u;
+            if (!pso_supports_tg(lse_pso, lse_tg) ||
+                !pso_supports_tg(c->flash_cost, 256u) ||
+                !pso_supports_tg(c->sk_err_reduce, 256u)) {
+                pthread_mutex_unlock(&ctx->lock);
+                return BM_ERR_UNSUPPORTED;
+            }
+
             const uint32_t max_nm = n > m ? n : m;
             const uint32_t n_pad = (n + 31u) & ~31u;
             const uint32_t m_pad = (m + 31u) & ~31u;
-            const uint32_t ntg_gn = (g_n + 63u) >> 6;
-            const uint32_t ntg_gm = (g_m + 63u) >> 6;
-            const uint32_t max_ntg = ntg_gn > ntg_gm ? ntg_gn : ntg_gm;
+            const uint32_t max_ntg = (max_nm + lse_br - 1u) / lse_br;
 
             // Pre-allocate shared norms/log2/col_vec & CPU packed panels ONCE.
             BmOtScratch *sc = ctx->sync_scratch;
@@ -5179,14 +6147,6 @@ bm_status bm_gpu_ot_sinkhorn_f32(bm_gpu_ot *ctx, uint32_t n, uint32_t m,
             bm_cpu_ot_prepare_norms_pack_f32(yp, m, d, cfg.metric, y_norm,
                                              y_pack, 1u, cfg.threads);
 
-            ot_gpu_cache *c = ctx->cache;
-            if (!pso_supports_tg(c->flash_lse, 256u) ||
-                !pso_supports_tg(c->flash_cost, 256u) ||
-                !pso_supports_tg(c->sk_err_reduce, 256u)) {
-                pthread_mutex_unlock(&ctx->lock);
-                return BM_ERR_UNSUPPORTED;
-            }
-
             gpu_ot_sk_state *hst =
                 (gpu_ot_sk_state *)sc->_sh[OSC_SH_STATE].contents;
             memset(hst, 0, sizeof *hst);
@@ -5198,6 +6158,22 @@ bm_status bm_gpu_ot_sinkhorn_f32(bm_gpu_ot *ctx, uint32_t n, uint32_t m,
             id<MTLBuffer> sh_aux = sc->_sh[OSC_SH_AUX];
 
             for (uint32_t it = 0u; it < cfg.max_iters; it++) {
+                if (it == 3u && cal_wait && ctx->user_split_frac <= 0.0f) {
+                    const double nf = hetero_choose_frac(
+                        ctx, OT_OP_FLASH_SINKHORN, key, (double)flops_half,
+                        0.85);
+                    const uint32_t ng_n =
+                        (uint32_t)hetero_aligned_split_u64(n, align_f, nf);
+                    const uint32_t ng_m =
+                        (uint32_t)hetero_aligned_split_u64(m, align_f, nf);
+                    if (ng_n >= align_f && ng_n < n && ng_m >= align_f &&
+                        ng_m < m) {
+                        g_n = ng_n;
+                        g_m = ng_m;
+                    }
+                }
+                const uint32_t ntg_gn = (g_n + lse_br - 1u) / lse_br;
+                const uint32_t ntg_gm = (g_m + lse_br - 1u) / lse_br;
                 const float eps_t = gpu_eps_at_iter(&cfg, it);
                 const float tau_t = gpu_tau_for_eps(cfg.rho, eps_t);
                 const float inv_eps_l2 = (float)(OT_LOG2E / (double)eps_t);
@@ -5234,7 +6210,7 @@ bm_status bm_gpu_ot_sinkhorn_f32(bm_gpu_ot *ctx, uint32_t n, uint32_t m,
                                       .scale_out = scale_out,
                                       .eps = eps_t,
                                       .rho = cfg.rho};
-                [enc1 setComputePipelineState:c->flash_lse];
+                [enc1 setComputePipelineState:lse_pso];
                 [enc1 setBuffer:xb offset:0 atIndex:0];
                 [enc1 setBuffer:yb offset:0 atIndex:1];
                 [enc1 setBuffer:sh_aux offset:x_norm_off atIndex:2];
@@ -5246,7 +6222,7 @@ bm_status bm_gpu_ot_sinkhorn_f32(bm_gpu_ot *ctx, uint32_t n, uint32_t m,
                 [enc1 setBuffer:sc->_sh[OSC_SH_STATE] offset:0 atIndex:8];
                 [enc1 setBytes:&fp1 length:sizeof fp1 atIndex:9];
                 [enc1 dispatchThreadgroups:MTLSizeMake(ntg_gn, 1, 1)
-                     threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                     threadsPerThreadgroup:MTLSizeMake(lse_tg, 1, 1)];
                 if (do_chk) {
                     uint32_t ei[4] = {ntg_gn, it + 1u, 1u, 0u};
                     float tf = (float)cfg.tol;
@@ -5260,7 +6236,7 @@ bm_status bm_gpu_ot_sinkhorn_f32(bm_gpu_ot *ctx, uint32_t n, uint32_t m,
                 }
                 [enc1 endEncoding];
 
-                const int rec_this = (it == 0u);
+                const int rec_this = (it == 1u || (it == 2u && cal_wait));
                 const int wait_ts1 = (cal_wait && rec_this) || (info != NULL);
                 uint64_t sig1 = 0ull;
                 const uint64_t t_commit = host_uptime_ns();
@@ -5334,7 +6310,7 @@ bm_status bm_gpu_ot_sinkhorn_f32(bm_gpu_ot *ctx, uint32_t n, uint32_t m,
                                       .scale_out = scale_out,
                                       .eps = eps_t,
                                       .rho = cfg.rho};
-                [enc2 setComputePipelineState:c->flash_lse];
+                [enc2 setComputePipelineState:lse_pso];
                 [enc2 setBuffer:yb offset:0 atIndex:0];
                 [enc2 setBuffer:xb offset:0 atIndex:1];
                 [enc2 setBuffer:sh_aux offset:y_norm_off atIndex:2];
@@ -5346,7 +6322,7 @@ bm_status bm_gpu_ot_sinkhorn_f32(bm_gpu_ot *ctx, uint32_t n, uint32_t m,
                 [enc2 setBuffer:sc->_sh[OSC_SH_STATE] offset:0 atIndex:8];
                 [enc2 setBytes:&fp2 length:sizeof fp2 atIndex:9];
                 [enc2 dispatchThreadgroups:MTLSizeMake(ntg_gm, 1, 1)
-                     threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                     threadsPerThreadgroup:MTLSizeMake(lse_tg, 1, 1)];
                 [enc2 endEncoding];
 
                 const int wait_ts2 = (info != NULL);

@@ -18,8 +18,8 @@
 #define OT_TILE32 16u
 #define OT_MR32 32u
 #define OT_NR32 32u
-#define OT_MC32 128u
-#define OT_KT32 256u
+#define OT_MC32 64u
+#define OT_KT32 128u
 #define OT_KC_MAX 1024u
 #define OT_SCRATCH_CAP_BYTES ((size_t)32u << 20)
 #define OT_SCRATCH_SLOTS 2
@@ -1132,8 +1132,7 @@ __attribute__((visibility("hidden"))) bm_status bm_cpu_ot_flash_lse_slice_f32(
         bm_sme_present() && col_pack != NULL &&
         (uint64_t)r_count * (uint64_t)c_count * (uint64_t)d >= 32768ull;
     const uint32_t nblks = (r_count + OT_MC32 - 1u) / OT_MC32;
-    uint32_t nt =
-        can_sme ? ot_sme_span_threads(threads) : ot_neon_threads(threads);
+    uint32_t nt = ot_neon_threads(threads);
     if (nt > nblks) {
         nt = nblks;
     }
@@ -1475,8 +1474,7 @@ __attribute__((visibility("hidden"))) bm_status bm_cpu_ot_flash_cost_slice_f32(
         bm_sme_present() && y_pack != NULL &&
         (uint64_t)r_count * (uint64_t)m * (uint64_t)d >= 32768ull;
     const uint32_t nblks = (r_count + OT_MC32 - 1u) / OT_MC32;
-    uint32_t nt =
-        can_sme ? ot_sme_span_threads(threads) : ot_neon_threads(threads);
+    uint32_t nt = ot_neon_threads(threads);
     if (nt > nblks) nt = nblks;
     if ((uint64_t)r_count * m * d < 65536ull) nt = 1u;
     if (nt < 1u) nt = 1u;
