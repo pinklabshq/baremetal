@@ -292,10 +292,10 @@ typedef struct gpu_qsim_diag_op {
     uint32_t kind;
     uint32_t q0;
     uint32_t q1;
-    float turns_hi;
-    float turns_lo;
+    uint32_t turns_u32;
     uint32_t pad0;
     uint32_t pad1;
+    uint32_t pad2;
 } gpu_qsim_diag_op;
 
 typedef struct gpu_qsim_diag_batch_p {
@@ -316,6 +316,13 @@ typedef struct gpu_qsim_pauli_term {
     uint32_t pad2;
 } gpu_qsim_pauli_term;
 
+typedef struct gpu_qsim_pauli_grp {
+    uint32_t x_mask;
+    uint32_t msb_bit;
+    uint32_t t_off;
+    uint32_t t_cnt;
+} gpu_qsim_pauli_grp;
+
 typedef struct gpu_qsim_pauli_p {
     uint64_t i_start;
     uint64_t i_end;
@@ -323,6 +330,8 @@ typedef struct gpu_qsim_pauli_p {
     uint32_t ntg;
     uint32_t want_terms;
     uint32_t want_summary;
+    uint32_t n_exp_parts;
+    uint32_t h_ntg;
 } gpu_qsim_pauli_p;
 
 typedef struct gpu_qsim_born_p {
@@ -388,7 +397,7 @@ static NSString *qsim_metal_source(void)
         "};\n"
         "struct DiagOp {\n"
         "    uint mask0; uint kind; uint q0; uint q1;\n"
-        "    float turns_hi; float turns_lo; uint pad0; uint pad1;\n"
+        "    uint turns_u32; uint pad0; uint pad1; uint pad2;\n"
         "};\n"
         "struct DiagBatchP {\n"
         "    ulong i_start; ulong i_count; uint op_off; uint n_ops;\n"
@@ -397,9 +406,13 @@ static NSString *qsim_metal_source(void)
         "    uint x_mask; uint z_mask; uint ny4; uint msb;\n"
         "    float coeff; uint pad0; uint pad1; uint pad2;\n"
         "};\n"
+        "struct PauliGrp {\n"
+        "    uint x_mask; uint msb_bit; uint t_off; uint t_cnt;\n"
+        "};\n"
         "struct PauliP {\n"
         "    ulong i_start; ulong i_end;\n"
         "    uint n_terms; uint ntg; uint want_terms; uint want_summary;\n"
+        "    uint n_exp_parts; uint h_ntg;\n"
         "};\n"
         "struct BornP {\n"
         "    ulong n_amps; ulong n_blocks; ulong b_start; ulong b_count;\n"
@@ -799,30 +812,37 @@ static NSString *qsim_metal_source(void)
         "    device const float2 *psi_in [[buffer(1)]],\n"
         "    device float2 *psi_out [[buffer(2)]],\n"
         "    device const DiagOp *ops [[buffer(3)]],\n"
-        "    uint gid [[thread_position_in_grid]]) {\n"
+        "    uint gid [[thread_position_in_grid]],\n"
+        "    uint lid [[thread_index_in_threadgroup]],\n"
+        "    uint tg_size [[threads_per_threadgroup]]) {\n"
+        "    threadgroup DiagOp s_ops[256];\n"
         "    ulong k = ulong(gid);\n"
-        "    if (k >= P.i_count) return;\n"
         "    ulong idx = P.i_start + k;\n"
         "    uint u = uint(idx);\n"
-        "    float2 turns = float2(0.0f, 0.0f);\n"
-        "    for (uint i = 0u; i < P.n_ops; i++) {\n"
-        "        DiagOp op = ops[P.op_off + i];\n"
-        "        if (op.kind == 0u) {\n"
-        "            if ((u & op.mask0) == op.mask0) {\n"
-        "                turns = dd_add_dd(turns, float2(op.turns_hi, op.turns_lo));\n"
-        "            }\n"
-        "        } else if (op.kind == 1u) {\n"
-        "            float s = ((u >> op.q0) & 1u) != 0u ? 1.0f : -1.0f;\n"
-        "            turns = dd_add_dd(turns, float2(s * op.turns_hi, s * op.turns_lo));\n"
-        "        } else {\n"
-        "            float s = (((u >> op.q0) ^ (u >> op.q1)) & 1u) != 0u ? 1.0f : -1.0f;\n"
-        "            turns = dd_add_dd(turns, float2(s * op.turns_hi, s * op.turns_lo));\n"
+        "    uint ph_u = 0u;\n"
+        "    for (uint base_o = 0u; base_o < P.n_ops; base_o += 256u) {\n"
+        "        uint cnt = min(256u, P.n_ops - base_o);\n"
+        "        for (uint j = lid; j < cnt; j += tg_size) {\n"
+        "            s_ops[j] = ops[P.op_off + base_o + j];\n"
         "        }\n"
+        "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "        if (k < P.i_count) {\n"
+        "            for (uint j = 0u; j < cnt; j++) {\n"
+        "                DiagOp op = s_ops[j];\n"
+        "                if (op.kind == 0u) {\n"
+        "                    ph_u += ((u & op.mask0) == op.mask0) ? op.turns_u32 : 0u;\n"
+        "                } else if (op.kind == 1u) {\n"
+        "                    ph_u += (((u >> op.q0) & 1u) != 0u) ? op.turns_u32 : (0u - op.turns_u32);\n"
+        "                } else {\n"
+        "                    ph_u += ((((u >> op.q0) ^ (u >> op.q1)) & 1u) != 0u) ? op.turns_u32 : (0u - op.turns_u32);\n"
+        "                }\n"
+        "            }\n"
+        "        }\n"
+        "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
         "    }\n"
-        "    float fl = floor(turns.x);\n"
-        "    float frac = (turns.x - fl) + turns.y;\n"
-        "    frac = frac - floor(frac);\n"
-        "    float ang = frac * 6.28318530717958647692f;\n"
+        "    if (k >= P.i_count) return;\n"
+        "    float ang = float(ph_u >> 8) * 3.7450702829239288e-7f +\n"
+        "                float(ph_u & 255u) * 1.4629180792671597e-9f;\n"
         "    float2 ph = float2(precise::cos(ang), precise::sin(ang));\n"
         "    psi_out[idx] = cmul(psi_in[idx], ph);\n"
         "}\n"
@@ -972,6 +992,53 @@ static NSString *qsim_metal_source(void)
         "    (void)sg_id; (void)sg_i;\n"
         "}\n"
         "\n"
+        "kernel void qsim_pauli_high_xm_f32(\n"
+        "    constant PauliP &P [[buffer(0)]],\n"
+        "    device const float2 *psi [[buffer(1)]],\n"
+        "    device const PauliTerm *terms [[buffer(2)]],\n"
+        "    device const PauliGrp *groups [[buffer(3)]],\n"
+        "    device float2 *part_exp [[buffer(4)]],\n"
+        "    uint2 tgid [[threadgroup_position_in_grid]],\n"
+        "    uint lid [[thread_index_in_threadgroup]]) {\n"
+        "    threadgroup float2 s_red[256];\n"
+        "    PauliGrp grp = groups[tgid.y];\n"
+        "    ulong bit = 1ul << grp.msb_bit;\n"
+        "    ulong mask_lo = bit - 1ul;\n"
+        "    ulong mask_2 = (bit << 1) - 1ul;\n"
+        "    ulong p_start = ((P.i_start >> (grp.msb_bit + 1u)) << grp.msb_bit) +\n"
+        "                    min(P.i_start & mask_2, bit);\n"
+        "    ulong p_end = ((P.i_end >> (grp.msb_bit + 1u)) << grp.msb_bit) +\n"
+        "                  min(P.i_end & mask_2, bit);\n"
+        "    ulong xm = ulong(grp.x_mask);\n"
+        "    ulong stride = ulong(P.h_ntg) * 256ul;\n"
+        "    float2 acc = float2(0.0f, 0.0f);\n"
+        "    for (ulong p = p_start + ulong(tgid.x) * 256ul + ulong(lid); p < p_end; p += stride) {\n"
+        "        ulong u = ((p & ~mask_lo) << 1) | (p & mask_lo);\n"
+        "        float2 a = psi[u];\n"
+        "        float2 b = psi[u ^ xm];\n"
+        "        float dot = fma(b.x, a.x, b.y * a.y);\n"
+        "        float cr = fma(b.y, a.x, -b.x * a.y);\n"
+        "        float e = 0.0f;\n"
+        "        uint u32 = uint(u);\n"
+        "        for (uint j = 0u; j < grp.t_cnt; j++) {\n"
+        "            PauliTerm tm = terms[grp.t_off + j];\n"
+        "            float sgn = ((popcount(u32 & tm.z_mask) & 1u) != 0u) ? -2.0f : 2.0f;\n"
+        "            float v = (tm.ny4 == 0u) ? dot : ((tm.ny4 == 2u) ? -dot : ((tm.ny4 == 1u) ? cr : -cr));\n"
+        "            e = fma(tm.coeff * sgn, v, e);\n"
+        "        }\n"
+        "        acc = dd_add(acc, e);\n"
+        "    }\n"
+        "    s_red[lid] = acc;\n"
+        "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "    for (uint st = 128u; st > 0u; st >>= 1u) {\n"
+        "        if (lid < st) s_red[lid] = dd_add_dd(s_red[lid], s_red[lid + st]);\n"
+        "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "    }\n"
+        "    if (lid == 0u) {\n"
+        "        part_exp[ulong(P.ntg) + ulong(tgid.y) * ulong(P.h_ntg) + ulong(tgid.x)] = s_red[0];\n"
+        "    }\n"
+        "}\n"
+        "\n"
         "kernel void qsim_pauli_expect_reduce_f32(\n"
         "    constant PauliP &P [[buffer(0)]],\n"
         "    device const float2 *part_exp [[buffer(1)]],\n"
@@ -981,14 +1048,27 @@ static NSString *qsim_metal_source(void)
         "    device float *term_out [[buffer(5)]],\n"
         "    device float *summary_out [[buffer(6)]],\n"
         "    uint lid [[thread_index_in_threadgroup]]) {\n"
-        "    if (lid == 0u) {\n"
-        "        float2 se = float2(0.0f, 0.0f), sn = float2(0.0f, 0.0f);\n"
-        "        for (uint i = 0u; i < P.ntg; i++) {\n"
-        "            se = dd_add_dd(se, part_exp[i]);\n"
-        "            sn = dd_add_dd(sn, part_n2[i]);\n"
+        "    threadgroup float2 s_e[256];\n"
+        "    threadgroup float2 s_n[256];\n"
+        "    float2 le = float2(0.0f, 0.0f), ln = float2(0.0f, 0.0f);\n"
+        "    for (uint i = lid; i < P.n_exp_parts; i += 256u) {\n"
+        "        le = dd_add_dd(le, part_exp[i]);\n"
+        "    }\n"
+        "    for (uint i = lid; i < P.ntg; i += 256u) {\n"
+        "        ln = dd_add_dd(ln, part_n2[i]);\n"
+        "    }\n"
+        "    s_e[lid] = le; s_n[lid] = ln;\n"
+        "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "    for (uint st = 128u; st > 0u; st >>= 1u) {\n"
+        "        if (lid < st) {\n"
+        "            s_e[lid] = dd_add_dd(s_e[lid], s_e[lid + st]);\n"
+        "            s_n[lid] = dd_add_dd(s_n[lid], s_n[lid + st]);\n"
         "        }\n"
-        "        float ev = se.x + se.y;\n"
-        "        float nv = sn.x + sn.y;\n"
+        "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "    }\n"
+        "    if (lid == 0u) {\n"
+        "        float ev = s_e[0].x + s_e[0].y;\n"
+        "        float nv = s_n[0].x + s_n[0].y;\n"
         "        expect_out[0] = ev;\n"
         "        if (P.want_summary != 0u) {\n"
         "            summary_out[0] = ev;\n"
@@ -1417,6 +1497,199 @@ static NSString *qsim_metal_source(void)
         "    }\n"
         "}\n"
         "\n"
+        "// TG-coalesced 8-block k=6 adjoint backward block (11.0 KiB SRAM, 2x occupancy, 0 bank conflicts).\n"
+        "kernel void qsim_adj_block6_coalesced_f32(\n"
+        "    constant BlkP &P [[buffer(0)]],\n"
+        "    device float2 *psi [[buffer(1)]],\n"
+        "    device float2 *lam [[buffer(2)]],\n"
+        "    device const BlkGate *gates [[buffer(3)]],\n"
+        "    device const float2 *mats [[buffer(4)]],\n"
+        "    device float2 *grad_parts [[buffer(5)]],\n"
+        "    uint tgid [[threadgroup_position_in_grid]],\n"
+        "    uint lid [[thread_index_in_threadgroup]],\n"
+        "    uint sg_id [[simdgroup_index_in_threadgroup]],\n"
+        "    uint sg_i [[thread_index_in_simdgroup]]) {\n"
+        "    threadgroup float2 s_psi[64][9];\n"
+        "    threadgroup float2 s_lam[64][9];\n"
+        "    threadgroup float2 sg_g[4 * 64];\n"
+        "    uint np = P.blk_n_params;\n"
+        "    for (uint i = lid; i < 4u * np; i += 128u) sg_g[i] = float2(0.0f, 0.0f);\n"
+        "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "    ulong ngrp = P.b_count >> 3;\n"
+        "    uint col = lid & 7u;\n"
+        "    uint r0 = lid >> 3;\n"
+        "    ulong r_offs[4];\n"
+        "    for (uint k = 0u; k < 4u; k++) {\n"
+        "        uint r = r0 + k * 16u;\n"
+        "        ulong o = 0ul;\n"
+        "        for (uint j = 0u; j < 6u; j++) {\n"
+        "            if (((r >> j) & 1u) != 0u) o |= (1ul << P.qubits[j]);\n"
+        "        }\n"
+        "        r_offs[k] = o;\n"
+        "    }\n"
+        "    for (ulong grp = ulong(tgid); grp < ngrp; grp += ulong(P.ntg)) {\n"
+        "        ulong base0 = insert_zeros(P.b_start + (grp << 3), P.qubits, 6u);\n"
+        "        for (uint k = 0u; k < 4u; k++) {\n"
+        "            uint r = r0 + k * 16u;\n"
+        "            ulong idx = base0 + r_offs[k] + ulong(col);\n"
+        "            s_psi[r][col] = psi[idx];\n"
+        "            s_lam[r][col] = lam[idx];\n"
+        "        }\n"
+        "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "        for (uint bc = 0u; bc < 2u; bc++) {\n"
+        "            uint c = sg_id * 2u + bc;\n"
+        "            float2 p0 = s_psi[sg_i][c], p1 = s_psi[sg_i + 32u][c];\n"
+        "            float2 l0 = s_lam[sg_i][c], l1 = s_lam[sg_i + 32u][c];\n"
+        "            for (uint g = 0u; g < P.n_gates; g++) {\n"
+        "                BlkGate bg = gates[P.gate_off + g];\n"
+        "                if (bg.op == 0u) {\n"
+        "                    uint lq = bg.lq0;\n"
+        "                    device const float2 *U = mats + bg.mat_off;\n"
+        "                    if (lq == 5u) {\n"
+        "                        float2 np0 = cmul(U[0], p0) + cmul(U[1], p1);\n"
+        "                        float2 np1 = cmul(U[2], p0) + cmul(U[3], p1);\n"
+        "                        p0 = np0; p1 = np1;\n"
+        "                        if (bg.has_param != 0u) {\n"
+        "                            device const float2 *D = mats + bg.dmat_off;\n"
+        "                            float2 d0 = cmul(D[0], p0) + cmul(D[1], p1);\n"
+        "                            float2 d1 = cmul(D[2], p0) + cmul(D[3], p1);\n"
+        "                            float ssum = simd_sum(2.0f * (fma(l0.x, d0.x, l0.y * d0.y) + fma(l1.x, d1.x, l1.y * d1.y)));\n"
+        "                            if (sg_i == 0u) { uint slot = sg_id * 64u + bg.local_pidx; sg_g[slot] = dd_add(sg_g[slot], ssum); }\n"
+        "                        }\n"
+        "                        float2 nl0 = cmul(U[0], l0) + cmul(U[1], l1);\n"
+        "                        float2 nl1 = cmul(U[2], l0) + cmul(U[3], l1);\n"
+        "                        l0 = nl0; l1 = nl1;\n"
+        "                    } else {\n"
+        "                        ushort mk = ushort(1u << lq);\n"
+        "                        uint b = (sg_i >> lq) & 1u;\n"
+        "                        float2 us = U[b*2u + b], uf = U[b*2u + (b^1u)];\n"
+        "                        float2 fp0 = shuf_xor_f2(p0, mk), fp1 = shuf_xor_f2(p1, mk);\n"
+        "                        p0 = cmul(us, p0) + cmul(uf, fp0);\n"
+        "                        p1 = cmul(us, p1) + cmul(uf, fp1);\n"
+        "                        if (bg.has_param != 0u) {\n"
+        "                            device const float2 *D = mats + bg.dmat_off;\n"
+        "                            float2 ds = D[b*2u + b], df = D[b*2u + (b^1u)];\n"
+        "                            float2 dp0 = shuf_xor_f2(p0, mk), dp1 = shuf_xor_f2(p1, mk);\n"
+        "                            float2 d0 = cmul(ds, p0) + cmul(df, dp0);\n"
+        "                            float2 d1 = cmul(ds, p1) + cmul(df, dp1);\n"
+        "                            float ssum = simd_sum(2.0f * (fma(l0.x, d0.x, l0.y * d0.y) + fma(l1.x, d1.x, l1.y * d1.y)));\n"
+        "                            if (sg_i == 0u) { uint slot = sg_id * 64u + bg.local_pidx; sg_g[slot] = dd_add(sg_g[slot], ssum); }\n"
+        "                        }\n"
+        "                        float2 fl0 = shuf_xor_f2(l0, mk), fl1 = shuf_xor_f2(l1, mk);\n"
+        "                        l0 = cmul(us, l0) + cmul(uf, fl0);\n"
+        "                        l1 = cmul(us, l1) + cmul(uf, fl1);\n"
+        "                    }\n"
+        "                } else if (bg.op == 1u) {\n"
+        "                    uint lq0 = bg.lq0, lq1 = bg.lq1;\n"
+        "                    device const float2 *U = mats + bg.mat_off;\n"
+        "                    if (lq0 == 5u) {\n"
+        "                        ushort m1 = ushort(1u << lq1); uint b1 = (sg_i >> lq1) & 1u;\n"
+        "                        uint r0 = b1, r1 = 2u + b1;\n"
+        "                        float2 fp0 = shuf_xor_f2(p0, m1), fp1 = shuf_xor_f2(p1, m1);\n"
+        "                        float2 v00 = b1==0u?p0:fp0, v01 = b1==0u?fp0:p0, v10 = b1==0u?p1:fp1, v11 = b1==0u?fp1:p1;\n"
+        "                        p0 = cmul(U[r0*4u+0u],v00)+cmul(U[r0*4u+1u],v01)+cmul(U[r0*4u+2u],v10)+cmul(U[r0*4u+3u],v11);\n"
+        "                        p1 = cmul(U[r1*4u+0u],v00)+cmul(U[r1*4u+1u],v01)+cmul(U[r1*4u+2u],v10)+cmul(U[r1*4u+3u],v11);\n"
+        "                        if (bg.has_param != 0u) {\n"
+        "                            device const float2 *D = mats + bg.dmat_off;\n"
+        "                            float2 df0 = shuf_xor_f2(p0, m1), df1 = shuf_xor_f2(p1, m1);\n"
+        "                            float2 w00 = b1==0u?p0:df0, w01 = b1==0u?df0:p0, w10 = b1==0u?p1:df1, w11 = b1==0u?df1:p1;\n"
+        "                            float2 d0 = cmul(D[r0*4u+0u],w00)+cmul(D[r0*4u+1u],w01)+cmul(D[r0*4u+2u],w10)+cmul(D[r0*4u+3u],w11);\n"
+        "                            float2 d1 = cmul(D[r1*4u+0u],w00)+cmul(D[r1*4u+1u],w01)+cmul(D[r1*4u+2u],w10)+cmul(D[r1*4u+3u],w11);\n"
+        "                            float ssum = simd_sum(2.0f * (fma(l0.x,d0.x,l0.y*d0.y)+fma(l1.x,d1.x,l1.y*d1.y)));\n"
+        "                            if (sg_i == 0u) { uint slot = sg_id*64u+bg.local_pidx; sg_g[slot]=dd_add(sg_g[slot], ssum); }\n"
+        "                        }\n"
+        "                        float2 fl0 = shuf_xor_f2(l0, m1), fl1 = shuf_xor_f2(l1, m1);\n"
+        "                        float2 z00 = b1==0u?l0:fl0, z01 = b1==0u?fl0:l0, z10 = b1==0u?l1:fl1, z11 = b1==0u?fl1:l1;\n"
+        "                        l0 = cmul(U[r0*4u+0u],z00)+cmul(U[r0*4u+1u],z01)+cmul(U[r0*4u+2u],z10)+cmul(U[r0*4u+3u],z11);\n"
+        "                        l1 = cmul(U[r1*4u+0u],z00)+cmul(U[r1*4u+1u],z01)+cmul(U[r1*4u+2u],z10)+cmul(U[r1*4u+3u],z11);\n"
+        "                    } else if (lq1 == 5u) {\n"
+        "                        ushort m0 = ushort(1u << lq0); uint b0 = (sg_i >> lq0) & 1u;\n"
+        "                        uint r0 = (b0 << 1), r1 = r0 | 1u;\n"
+        "                        float2 fp0 = shuf_xor_f2(p0, m0), fp1 = shuf_xor_f2(p1, m0);\n"
+        "                        float2 v00 = b0==0u?p0:fp0, v01 = b0==0u?p1:fp1, v10 = b0==0u?fp0:p0, v11 = b0==0u?fp1:p1;\n"
+        "                        p0 = cmul(U[r0*4u+0u],v00)+cmul(U[r0*4u+1u],v01)+cmul(U[r0*4u+2u],v10)+cmul(U[r0*4u+3u],v11);\n"
+        "                        p1 = cmul(U[r1*4u+0u],v00)+cmul(U[r1*4u+1u],v01)+cmul(U[r1*4u+2u],v10)+cmul(U[r1*4u+3u],v11);\n"
+        "                        if (bg.has_param != 0u) {\n"
+        "                            device const float2 *D = mats + bg.dmat_off;\n"
+        "                            float2 df0 = shuf_xor_f2(p0, m0), df1 = shuf_xor_f2(p1, m0);\n"
+        "                            float2 w00 = b0==0u?p0:df0, w01 = b0==0u?p1:df1, w10 = b0==0u?df0:p0, w11 = b0==0u?df1:p1;\n"
+        "                            float2 d0 = cmul(D[r0*4u+0u],w00)+cmul(D[r0*4u+1u],w01)+cmul(D[r0*4u+2u],w10)+cmul(D[r0*4u+3u],w11);\n"
+        "                            float2 d1 = cmul(D[r1*4u+0u],w00)+cmul(D[r1*4u+1u],w01)+cmul(D[r1*4u+2u],w10)+cmul(D[r1*4u+3u],w11);\n"
+        "                            float ssum = simd_sum(2.0f * (fma(l0.x,d0.x,l0.y*d0.y)+fma(l1.x,d1.x,l1.y*d1.y)));\n"
+        "                            if (sg_i == 0u) { uint slot = sg_id*64u+bg.local_pidx; sg_g[slot]=dd_add(sg_g[slot], ssum); }\n"
+        "                        }\n"
+        "                        float2 fl0 = shuf_xor_f2(l0, m0), fl1 = shuf_xor_f2(l1, m0);\n"
+        "                        float2 z00 = b0==0u?l0:fl0, z01 = b0==0u?l1:fl1, z10 = b0==0u?fl0:l0, z11 = b0==0u?fl1:l1;\n"
+        "                        l0 = cmul(U[r0*4u+0u],z00)+cmul(U[r0*4u+1u],z01)+cmul(U[r0*4u+2u],z10)+cmul(U[r0*4u+3u],z11);\n"
+        "                        l1 = cmul(U[r1*4u+0u],z00)+cmul(U[r1*4u+1u],z01)+cmul(U[r1*4u+2u],z10)+cmul(U[r1*4u+3u],z11);\n"
+        "                    } else {\n"
+        "                        ushort m0 = ushort(1u << lq0), m1 = ushort(1u << lq1), m01 = m0 | m1;\n"
+        "                        uint r = (((sg_i >> lq0) & 1u) << 1) | ((sg_i >> lq1) & 1u);\n"
+        "                        float2 u0 = U[r*4u+r], u1 = U[r*4u+(r^1u)], u2 = U[r*4u+(r^2u)], u3 = U[r*4u+(r^3u)];\n"
+        "                        float2 f1_0 = shuf_xor_f2(p0, m1), f1_1 = shuf_xor_f2(p1, m1);\n"
+        "                        float2 f0_0 = shuf_xor_f2(p0, m0), f0_1 = shuf_xor_f2(p1, m0);\n"
+        "                        float2 f01_0 = shuf_xor_f2(p0, m01), f01_1 = shuf_xor_f2(p1, m01);\n"
+        "                        p0 = cmul(u0,p0)+cmul(u1,f1_0)+cmul(u2,f0_0)+cmul(u3,f01_0);\n"
+        "                        p1 = cmul(u0,p1)+cmul(u1,f1_1)+cmul(u2,f0_1)+cmul(u3,f01_1);\n"
+        "                        if (bg.has_param != 0u) {\n"
+        "                            device const float2 *D = mats + bg.dmat_off;\n"
+        "                            float2 d0c = D[r*4u+r], d1c = D[r*4u+(r^1u)], d2c = D[r*4u+(r^2u)], d3c = D[r*4u+(r^3u)];\n"
+        "                            float2 g1_0 = shuf_xor_f2(p0, m1), g1_1 = shuf_xor_f2(p1, m1);\n"
+        "                            float2 g0_0 = shuf_xor_f2(p0, m0), g0_1 = shuf_xor_f2(p1, m0);\n"
+        "                            float2 g01_0 = shuf_xor_f2(p0, m01), g01_1 = shuf_xor_f2(p1, m01);\n"
+        "                            float2 d0 = cmul(d0c,p0)+cmul(d1c,g1_0)+cmul(d2c,g0_0)+cmul(d3c,g01_0);\n"
+        "                            float2 d1 = cmul(d0c,p1)+cmul(d1c,g1_1)+cmul(d2c,g0_1)+cmul(d3c,g01_1);\n"
+        "                            float ssum = simd_sum(2.0f * (fma(l0.x,d0.x,l0.y*d0.y)+fma(l1.x,d1.x,l1.y*d1.y)));\n"
+        "                            if (sg_i == 0u) { uint slot = sg_id*64u+bg.local_pidx; sg_g[slot]=dd_add(sg_g[slot], ssum); }\n"
+        "                        }\n"
+        "                        float2 k1_0 = shuf_xor_f2(l0, m1), k1_1 = shuf_xor_f2(l1, m1);\n"
+        "                        float2 k0_0 = shuf_xor_f2(l0, m0), k0_1 = shuf_xor_f2(l1, m0);\n"
+        "                        float2 k01_0 = shuf_xor_f2(l0, m01), k01_1 = shuf_xor_f2(l1, m01);\n"
+        "                        l0 = cmul(u0,l0)+cmul(u1,k1_0)+cmul(u2,k0_0)+cmul(u3,k01_0);\n"
+        "                        l1 = cmul(u0,l1)+cmul(u1,k1_1)+cmul(u2,k0_1)+cmul(u3,k01_1);\n"
+        "                    }\n"
+        "                } else if (bg.op == 2u) {\n"
+        "                    uint lc0 = bg.lq0, lc1 = bg.lq1, lt = bg.lq2;\n"
+        "                    if (lt == 5u) {\n"
+        "                        if ((((sg_i>>lc0)&1u)!=0u) && (((sg_i>>lc1)&1u)!=0u)) {\n"
+        "                            float2 tp = p0; p0 = p1; p1 = tp;\n"
+        "                            float2 tl = l0; l0 = l1; l1 = tl;\n"
+        "                        }\n"
+        "                    } else {\n"
+        "                        ushort mt = ushort(1u << lt);\n"
+        "                        float2 sp0 = shuf_xor_f2(p0, mt), sp1 = shuf_xor_f2(p1, mt);\n"
+        "                        float2 sl0 = shuf_xor_f2(l0, mt), sl1 = shuf_xor_f2(l1, mt);\n"
+        "                        bool c0 = (lc0!=5u)&&(((sg_i>>lc0)&1u)!=0u)&&(lc1!=5u)&&(((sg_i>>lc1)&1u)!=0u);\n"
+        "                        bool c1 = ((lc0==5u)||(((sg_i>>lc0)&1u)!=0u))&&((lc1==5u)||(((sg_i>>lc1)&1u)!=0u));\n"
+        "                        if (c0) { p0 = sp0; l0 = sl0; }\n"
+        "                        if (c1) { p1 = sp1; l1 = sl1; }\n"
+        "                    }\n"
+        "                } else if (bg.op == 3u) {\n"
+        "                    uint cm = bg.lq0; float2 ph = float2(bg.cs, bg.sn);\n"
+        "                    if ((sg_i & cm) == cm) { p0 = cmul(p0, ph); l0 = cmul(l0, ph); }\n"
+        "                    if (((sg_i | 32u) & cm) == cm) { p1 = cmul(p1, ph); l1 = cmul(l1, ph); }\n"
+        "                }\n"
+        "            }\n"
+        "            s_psi[sg_i][c] = p0; s_psi[sg_i + 32u][c] = p1;\n"
+        "            s_lam[sg_i][c] = l0; s_lam[sg_i + 32u][c] = l1;\n"
+        "        }\n"
+        "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "        for (uint k = 0u; k < 4u; k++) {\n"
+        "            uint r = r0 + k * 16u;\n"
+        "            ulong idx = base0 + r_offs[k] + ulong(col);\n"
+        "            psi[idx] = s_psi[r][col];\n"
+        "            lam[idx] = s_lam[r][col];\n"
+        "        }\n"
+        "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "    }\n"
+        "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "    if (lid < np) {\n"
+        "        float2 s = dd_add_dd(dd_add_dd(sg_g[lid], sg_g[64u + lid]),\n"
+        "                             dd_add_dd(sg_g[128u + lid], sg_g[192u + lid]));\n"
+        "        grad_parts[ulong(tgid) * ulong(np) + ulong(lid)] = s;\n"
+        "    }\n"
+        "}\n"
+        "\n"
         "// Small k in 1..5 adjoint backward block (supports n_qubits = 1..5 & NO_FUSE).\n"
         "kernel void qsim_adj_block_small_f32(\n"
         "    constant BlkP &P [[buffer(0)]],\n"
@@ -1606,6 +1879,7 @@ typedef struct qsim_gpu_cache {
     id<MTLComputePipelineState> block_small;
     id<MTLComputePipelineState> diag_batch;
     id<MTLComputePipelineState> pauli_part;
+    id<MTLComputePipelineState> pauli_high_xm;
     id<MTLComputePipelineState> pauli_reduce;
     id<MTLComputePipelineState> born_blocks;
     id<MTLComputePipelineState> born_scan_chunk;
@@ -1615,6 +1889,7 @@ typedef struct qsim_gpu_cache {
     id<MTLComputePipelineState> apply_ham;
     id<MTLComputePipelineState> ham_reduce_e;
     id<MTLComputePipelineState> adj_block6;
+    id<MTLComputePipelineState> adj_block6_coalesced;
     id<MTLComputePipelineState> adj_block_small;
     id<MTLComputePipelineState> adj_mcphase;
     id<MTLComputePipelineState> adj_accum_grad;
@@ -1643,6 +1918,7 @@ static void clear_qsim_cache(qsim_gpu_cache *n)
     n->block_small = nil;
     n->diag_batch = nil;
     n->pauli_part = nil;
+    n->pauli_high_xm = nil;
     n->pauli_reduce = nil;
     n->born_blocks = nil;
     n->born_scan_chunk = nil;
@@ -1652,6 +1928,7 @@ static void clear_qsim_cache(qsim_gpu_cache *n)
     n->apply_ham = nil;
     n->ham_reduce_e = nil;
     n->adj_block6 = nil;
+    n->adj_block6_coalesced = nil;
     n->adj_block_small = nil;
     n->adj_mcphase = nil;
     n->adj_accum_grad = nil;
@@ -1732,6 +2009,7 @@ static qsim_gpu_cache *get_qsim_gpu_cache(id<MTLDevice> dev, char *msg,
     n->diag_batch = make_pso(dev, lib, @"qsim_diag_batch_f32", msg, msz);
     n->pauli_part =
         make_pso(dev, lib, @"qsim_pauli_expect_part_f32", msg, msz);
+    n->pauli_high_xm = make_pso(dev, lib, @"qsim_pauli_high_xm_f32", msg, msz);
     n->pauli_reduce =
         make_pso(dev, lib, @"qsim_pauli_expect_reduce_f32", msg, msz);
     n->born_blocks = make_pso(dev, lib, @"qsim_born_blocks_f32", msg, msz);
@@ -1744,6 +2022,8 @@ static qsim_gpu_cache *get_qsim_gpu_cache(id<MTLDevice> dev, char *msg,
     n->apply_ham = make_pso(dev, lib, @"qsim_apply_ham_f32", msg, msz);
     n->ham_reduce_e = make_pso(dev, lib, @"qsim_ham_reduce_e_f32", msg, msz);
     n->adj_block6 = make_pso(dev, lib, @"qsim_adj_block6_f32", msg, msz);
+    n->adj_block6_coalesced =
+        make_pso(dev, lib, @"qsim_adj_block6_coalesced_f32", msg, msz);
     n->adj_block_small =
         make_pso(dev, lib, @"qsim_adj_block_small_f32", msg, msz);
     n->adj_mcphase = make_pso(dev, lib, @"qsim_adj_mcphase_f32", msg, msz);
@@ -1757,11 +2037,12 @@ static qsim_gpu_cache *get_qsim_gpu_cache(id<MTLDevice> dev, char *msg,
          n->apply_2q != nil && n->apply_diag != nil &&
          n->block6_direct != nil && n->block6_coalesced != nil &&
          n->block_small != nil && n->diag_batch != nil &&
-         n->pauli_part != nil && n->pauli_reduce != nil &&
-         n->born_blocks != nil && n->born_scan_chunk != nil &&
-         n->born_scan_add != nil && n->born_set_total != nil &&
-         n->born_shots != nil && n->apply_ham != nil &&
-         n->ham_reduce_e != nil && n->adj_block6 != nil &&
+         n->pauli_part != nil && n->pauli_high_xm != nil &&
+         n->pauli_reduce != nil && n->born_blocks != nil &&
+         n->born_scan_chunk != nil && n->born_scan_add != nil &&
+         n->born_set_total != nil && n->born_shots != nil &&
+         n->apply_ham != nil && n->ham_reduce_e != nil &&
+         n->adj_block6 != nil && n->adj_block6_coalesced != nil &&
          n->adj_block_small != nil && n->adj_mcphase != nil &&
          n->adj_accum_grad != nil && n->adj_finalize != nil);
     if (!ok) {
@@ -2035,6 +2316,21 @@ static double hetero_choose_frac(bm_gpu_qsim *eng, int op, uint64_t key,
     return tr->gpu_frac > 0.0 ? tr->gpu_frac : init_frac;
 }
 
+static uint64_t measure_gpu_launch_ns(id<MTLCommandBuffer> cb, uint64_t wall,
+                                      uint64_t gns, uint64_t cpu_ns)
+{
+    if (cb.GPUStartTime > cb.kernelStartTime && cb.kernelStartTime > 0.0) {
+        const double d = (cb.GPUStartTime - cb.kernelStartTime) * 1e9;
+        if (d > 0.0 && d < (double)QSIM_HETERO_OH_CAP_NS) {
+            return (uint64_t)d;
+        }
+    }
+    if (wall > cpu_ns + 5000ull && wall > gns) {
+        return wall - gns;
+    }
+    return 20000ull;
+}
+
 static void hetero_record(bm_gpu_qsim *eng, int op, uint64_t key,
                           double gpu_work, double cpu_work, uint64_t gpu_ns,
                           uint64_t cpu_ns, uint64_t launch_ns)
@@ -2278,10 +2574,8 @@ static void plan_gpu_pack(const qsim_plan *plan, gpu_qsim_blk_gate *bg_out,
                 dst.kind = src->kind;
                 dst.q0 = src->q0;
                 dst.q1 = src->q1;
-                const float hi = (float)src->turns0;
-                const float lo = (float)(src->turns0 - (double)hi);
-                dst.turns_hi = hi;
-                dst.turns_lo = lo;
+                const double fr = src->turns0 - floor(src->turns0);
+                dst.turns_u32 = (uint32_t)(uint64_t)llround(fr * 4294967296.0);
                 dops_out[dop_c++] = dst;
             }
         } else if (st->kind == QSIM_STEP_MCPHASE_ADJ && st->mc_param_idx >= 0) {
@@ -2696,6 +2990,13 @@ bm_status bm_gpu_qsim_run_circuit_f32_encode(
     }
 }
 
+static int cmp_gpu_pauli_xm(const void *a, const void *b)
+{
+    const uint32_t xa = ((const gpu_qsim_pauli_term *)a)->x_mask;
+    const uint32_t xb = ((const gpu_qsim_pauli_term *)b)->x_mask;
+    return (xa > xb) - (xa < xb);
+}
+
 static bm_status encode_pauli_with_scratch(
     bm_gpu_qsim *ctx, id<MTLCommandBuffer> mcb, BmQsimScratch *sc,
     id<MTLBuffer> psi_b, size_t psi_off, const bm_qsim_pauli_term *terms,
@@ -2705,43 +3006,139 @@ static bm_status encode_pauli_with_scratch(
 {
     qsim_gpu_cache *c = ctx->cache;
     if (!check_tg_fit(c->pauli_part, 256u) ||
+        !check_tg_fit(c->pauli_high_xm, 256u) ||
         !check_tg_fit(c->pauli_reduce, 256u)) {
         return BM_ERR_UNSUPPORTED;
     }
-    const uint64_t n_tiles = ((i_end - i_start) + 255ull) / 256ull;
+    const uint64_t span = i_end > i_start ? (i_end - i_start) : 0ull;
+    const uint64_t n_tiles = (span + 255ull) / 256ull;
     const uint32_t ntg =
         n_tiles == 0ull
             ? 1u
             : (n_tiles < QSIM_PAU_MAX_NTG ? (uint32_t)n_tiles
                                           : QSIM_PAU_MAX_NTG);
+
+    // Pre-group x_mask >= 256 terms on host when term_b == nil so every unique
+    // high-stride x_mask runs 100% coalesced over N/2 active pairs!
+    uint32_t n_local = n_terms;
+    uint32_t n_hgroups = 0u;
+    uint32_t h_ntg = 0u;
+    gpu_qsim_pauli_term *packed_tmp = NULL;
+    gpu_qsim_pauli_grp *grps_tmp = NULL;
+
+    if (term_b == nil && n_terms > 0u) {
+        packed_tmp = (gpu_qsim_pauli_term *)malloc(
+            (size_t)n_terms * sizeof(gpu_qsim_pauli_term));
+        grps_tmp = (gpu_qsim_pauli_grp *)malloc(
+            (size_t)n_terms * sizeof(gpu_qsim_pauli_grp));
+        if (packed_tmp == NULL || grps_tmp == NULL) {
+            free(packed_tmp);
+            free(grps_tmp);
+            return BM_ERR_MEMORY;
+        }
+        uint32_t loc_c = 0u;
+        uint32_t hi_c = 0u;
+        for (uint32_t m = 0u; m < n_terms; m++) {
+            gpu_qsim_pauli_term pt;
+            pack_pauli_terms(&terms[m], 1u, &pt);
+            if (pt.x_mask < 256u) {
+                packed_tmp[loc_c++] = pt;
+            } else {
+                packed_tmp[n_terms - 1u - hi_c] = pt;
+                hi_c++;
+            }
+        }
+        n_local = loc_c;
+        if (hi_c > 0u) {
+            gpu_qsim_pauli_term *hptr = packed_tmp + n_local;
+            qsort(hptr, hi_c, sizeof(gpu_qsim_pauli_term), cmp_gpu_pauli_xm);
+            uint32_t i = 0u;
+            while (i < hi_c) {
+                const uint32_t xm = hptr[i].x_mask;
+                uint32_t j = i + 1u;
+                while (j < hi_c && hptr[j].x_mask == xm) j++;
+                grps_tmp[n_hgroups].x_mask = xm;
+                grps_tmp[n_hgroups].msb_bit =
+                    31u - (uint32_t)__builtin_clz(xm);
+                grps_tmp[n_hgroups].t_off = n_local + i;
+                grps_tmp[n_hgroups].t_cnt = j - i;
+                n_hgroups++;
+                i = j;
+            }
+            const uint64_t max_pairs = (span + 1ull) >> 1;
+            const uint64_t h_tiles = (max_pairs + 255ull) / 256ull;
+            h_ntg = h_tiles == 0ull ? 1u
+                                    : (h_tiles < 128ull ? (uint32_t)h_tiles
+                                                        : 128u);
+        }
+    }
+
+    size_t n_exp_parts = (size_t)ntg;
+    if (n_hgroups > 0u) {
+        size_t h_parts = 0u;
+        if (mul_overflow_sz((size_t)n_hgroups, (size_t)h_ntg, &h_parts) ||
+            n_exp_parts > SIZE_MAX - h_parts) {
+            free(packed_tmp);
+            free(grps_tmp);
+            return BM_ERR_RANGE;
+        }
+        n_exp_parts += h_parts;
+    }
+
     const size_t t_bytes = (size_t)n_terms * sizeof(gpu_qsim_pauli_term);
-    const size_t p_bytes = (size_t)ntg * sizeof(bm_qsim_c32);
+    const size_t grp_bytes = (size_t)(n_hgroups > 0u ? n_hgroups : 1u) *
+                             sizeof(gpu_qsim_pauli_grp);
+    size_t p_exp_bytes = 0u;
+    if (mul_overflow_sz(n_exp_parts, sizeof(bm_qsim_c32), &p_exp_bytes)) {
+        free(packed_tmp);
+        free(grps_tmp);
+        return BM_ERR_RANGE;
+    }
+    const size_t p_n2_bytes = (size_t)ntg * sizeof(bm_qsim_c32);
     size_t pt_bytes = 64u;
     if (term_b != nil) {
         size_t cnt = 0u;
         if (mul_overflow_sz((size_t)ntg, (size_t)n_terms, &cnt) ||
             mul_overflow_sz(cnt, sizeof(bm_qsim_c32), &pt_bytes)) {
+            free(packed_tmp);
+            free(grps_tmp);
             return BM_ERR_RANGE;
         }
     }
     if (!ensure_sh(sc, ctx->dev, QSIM_SC_SH_GATES, t_bytes) ||
-        !ensure_priv(sc, ctx->dev, QSIM_SC_PRIV_0, p_bytes) ||
-        !ensure_priv(sc, ctx->dev, QSIM_SC_PRIV_1, p_bytes) ||
+        !ensure_sh(sc, ctx->dev, QSIM_SC_SH_DIAG, grp_bytes) ||
+        !ensure_priv(sc, ctx->dev, QSIM_SC_PRIV_0, p_exp_bytes) ||
+        !ensure_priv(sc, ctx->dev, QSIM_SC_PRIV_1, p_n2_bytes) ||
         !ensure_priv(sc, ctx->dev, QSIM_SC_PRIV_2, pt_bytes)) {
+        free(packed_tmp);
+        free(grps_tmp);
         return BM_ERR_MEMORY;
     }
-    pack_pauli_terms(terms, n_terms,
-                     (gpu_qsim_pauli_term *)sc->_sh[QSIM_SC_SH_GATES].contents);
+    if (packed_tmp != NULL) {
+        memcpy(sc->_sh[QSIM_SC_SH_GATES].contents, packed_tmp, t_bytes);
+        if (n_hgroups > 0u) {
+            memcpy(sc->_sh[QSIM_SC_SH_DIAG].contents, grps_tmp,
+                   (size_t)n_hgroups * sizeof(gpu_qsim_pauli_grp));
+        }
+        free(packed_tmp);
+        free(grps_tmp);
+    } else {
+        pack_pauli_terms(
+            terms, n_terms,
+            (gpu_qsim_pauli_term *)sc->_sh[QSIM_SC_SH_GATES].contents);
+    }
     (void)n_qubits;
 
     id<MTLComputeCommandEncoder> enc = [mcb computeCommandEncoder];
     if (enc == nil) return BM_ERR_METAL;
     gpu_qsim_pauli_p pp = {i_start,
                            i_end,
-                           n_terms,
+                           term_b != nil ? n_terms : n_local,
                            ntg,
                            term_b != nil ? 1u : 0u,
-                           sum_b != nil ? 1u : 0u};
+                           sum_b != nil ? 1u : 0u,
+                           (uint32_t)n_exp_parts,
+                           h_ntg};
     [enc setComputePipelineState:c->pauli_part];
     [enc setBytes:&pp length:sizeof pp atIndex:0];
     [enc setBuffer:psi_b offset:psi_off atIndex:1];
@@ -2752,8 +3149,21 @@ static bm_status encode_pauli_with_scratch(
     [enc dispatchThreadgroups:MTLSizeMake(ntg, 1u, 1u)
         threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
 
+    if (term_b == nil && n_hgroups > 0u) {
+        [enc setComputePipelineState:c->pauli_high_xm];
+        [enc setBytes:&pp length:sizeof pp atIndex:0];
+        [enc setBuffer:psi_b offset:psi_off atIndex:1];
+        [enc setBuffer:sc->_sh[QSIM_SC_SH_GATES] offset:0u atIndex:2];
+        [enc setBuffer:sc->_sh[QSIM_SC_SH_DIAG] offset:0u atIndex:3];
+        [enc setBuffer:sc->_priv[QSIM_SC_PRIV_0] offset:0u atIndex:4];
+        [enc dispatchThreadgroups:MTLSizeMake(h_ntg, n_hgroups, 1u)
+            threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
+    }
+
+    gpu_qsim_pauli_p rpp = pp;
+    rpp.n_terms = n_terms;
     [enc setComputePipelineState:c->pauli_reduce];
-    [enc setBytes:&pp length:sizeof pp atIndex:0];
+    [enc setBytes:&rpp length:sizeof rpp atIndex:0];
     [enc setBuffer:sc->_priv[QSIM_SC_PRIV_0] offset:0u atIndex:1];
     [enc setBuffer:sc->_priv[QSIM_SC_PRIV_1] offset:0u atIndex:2];
     [enc setBuffer:sc->_priv[QSIM_SC_PRIV_2] offset:0u atIndex:3];
@@ -3039,6 +3449,7 @@ static bm_status encode_adjoint_with_scratch(
         !check_tg_fit(c->apply_ham, 256u) ||
         !check_tg_fit(c->ham_reduce_e, 32u) ||
         !check_tg_fit(c->adj_block6, 128u) ||
+        !check_tg_fit(c->adj_block6_coalesced, 128u) ||
         !check_tg_fit(c->adj_block_small, 32u) ||
         !check_tg_fit(c->adj_mcphase, 256u) ||
         !check_tg_fit(c->adj_accum_grad, 32u) ||
@@ -3219,7 +3630,7 @@ static bm_status encode_adjoint_with_scratch(
     }
 
     // 2. |lam_w> = H |psi_w> and E = Re(<psi_w | lam_w>).
-    gpu_qsim_pauli_p hp = {0ull, n_amps, params->n_terms, h_ntg, 0u, 0u};
+    gpu_qsim_pauli_p hp = {0ull, n_amps, params->n_terms, h_ntg, 0u, 0u, h_ntg, 0u};
     [enc setComputePipelineState:c->apply_ham];
     [enc setBytes:&hp length:sizeof hp atIndex:0];
     [enc setBuffer:psi_w offset:0u atIndex:1];
@@ -3252,7 +3663,22 @@ static bm_status encode_adjoint_with_scratch(
             for (uint32_t i = 0u; i < step->k; i++) bp.qubits[i] = step->qubits[i];
 
             uint32_t ntg;
-            if (step->k == 6u) {
+            if (step->k == 6u && step->qubits[0] >= 3u && nb >= 8ull &&
+                (nb & 7ull) == 0ull) {
+                const uint64_t ngrp = nb >> 3;
+                ntg = ngrp < QSIM_ADJ_MAX_NTG ? (uint32_t)ngrp
+                                              : QSIM_ADJ_MAX_NTG;
+                bp.ntg = ntg;
+                [enc setComputePipelineState:c->adj_block6_coalesced];
+                [enc setBytes:&bp length:sizeof bp atIndex:0];
+                [enc setBuffer:psi_w offset:0u atIndex:1];
+                [enc setBuffer:lam_w offset:0u atIndex:2];
+                [enc setBuffer:sc->_sh[QSIM_SC_SH_GATES] offset:0u atIndex:3];
+                [enc setBuffer:sc->_sh[QSIM_SC_SH_MATS] offset:0u atIndex:4];
+                [enc setBuffer:gparts offset:0u atIndex:5];
+                [enc dispatchThreadgroups:MTLSizeMake(ntg, 1u, 1u)
+                    threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
+            } else if (step->k == 6u) {
                 const uint64_t need_tg = (nb + 3ull) / 4ull;
                 ntg = need_tg < QSIM_ADJ_MAX_NTG ? (uint32_t)need_tg
                                                  : QSIM_ADJ_MAX_NTG;
@@ -3537,7 +3963,8 @@ bm_status bm_gpu_qsim_apply_1q_f32(bm_gpu_qsim *ctx, void *psi_in_buf,
                             ? (cb.GPUEndTime - cb.GPUStartTime) * 1e9
                             : (double)wall;
                     const uint64_t gns = gdur > 1.0 ? (uint64_t)gdur : 1ull;
-                    const uint64_t lns = wall > gns ? wall - gns : 0ull;
+                    const uint64_t lns =
+                        measure_gpu_launch_ns(cb, wall, gns, cpu_ns);
                     hetero_record(ctx, QSIM_OP_GATE, key, (double)g_pairs,
                                   (double)(n_pairs - g_pairs), gns, cpu_ns, lns);
                 }
@@ -3675,7 +4102,8 @@ bm_status bm_gpu_qsim_apply_2q_f32(bm_gpu_qsim *ctx, void *psi_in_buf,
                             ? (cb.GPUEndTime - cb.GPUStartTime) * 1e9
                             : (double)wall;
                     const uint64_t gns = gdur > 1.0 ? (uint64_t)gdur : 1ull;
-                    const uint64_t lns = wall > gns ? wall - gns : 0ull;
+                    const uint64_t lns =
+                        measure_gpu_launch_ns(cb, wall, gns, cpu_ns);
                     hetero_record(ctx, QSIM_OP_GATE, key, (double)g_quads,
                                   (double)(n_quads - g_quads), gns, cpu_ns, lns);
                 }
@@ -3837,7 +4265,8 @@ bm_status bm_gpu_qsim_apply_diag_f32(bm_gpu_qsim *ctx, void *psi_in_buf,
                             ? (cb.GPUEndTime - cb.GPUStartTime) * 1e9
                             : (double)wall;
                     const uint64_t gns = gdur > 1.0 ? (uint64_t)gdur : 1ull;
-                    const uint64_t lns = wall > gns ? wall - gns : 0ull;
+                    const uint64_t lns =
+                        measure_gpu_launch_ns(cb, wall, gns, cpu_ns);
                     hetero_record(ctx, QSIM_OP_GATE, key, (double)g_n,
                                   (double)(n_amps - g_n), gns, cpu_ns, lns);
                 }
@@ -3916,16 +4345,48 @@ bm_status bm_gpu_qsim_run_circuit_f32(bm_gpu_qsim *ctx, void *psi_in_buf,
             const uint64_t key =
                 shape_key_qsim(params->n_qubits, params->n_gates, plan.n_steps,
                                params->max_block_qubits);
-            const double frac = hetero_choose_frac(
-                ctx, QSIM_OP_CIRCUIT, key,
-                (double)n_amps * (double)plan.n_steps, 0.72);
-            if (frac <= 0.0) {
+            int use_single_cb_gpu = 0;
+            if (ctx->user_split_frac == 0.0f && plan.n_steps > 1u) {
+                if (params->n_qubits < 24u) {
+                    // Statevectors <= 64 MiB keep strong GPU L2/SLC locality
+                    // across fused steps in a single command buffer without
+                    // per-step CPU/GPU cache-coherency invalidations.
+                    use_single_cb_gpu = 1;
+                } else {
+                    qsim_hetero_state *tr = &ctx->hetero[QSIM_OP_CIRCUIT];
+                    if (tr->key == key && tr->recal == 0u &&
+                        tr->gpu_rate > 0.0 && tr->cpu_rate > 0.0) {
+                        const double total_w =
+                            (double)n_amps * (double)plan.n_steps;
+                        const double l_step = tr->gpu_launch_ns > 20000.0
+                                                  ? tr->gpu_launch_ns
+                                                  : 20000.0;
+                        const double t_single_cb =
+                            l_step + total_w / tr->gpu_rate;
+                        const double t_split =
+                            (double)plan.n_steps * l_step +
+                            total_w / (tr->gpu_rate + tr->cpu_rate);
+                        if (t_single_cb <= t_split) {
+                            use_single_cb_gpu = 1;
+                            tr->calls++;
+                            tr->recal = ((tr->calls & 63u) == 0u) ? 1u : 0u;
+                        }
+                    }
+                }
+            }
+            const double frac =
+                use_single_cb_gpu
+                    ? 1.0
+                    : hetero_choose_frac(ctx, QSIM_OP_CIRCUIT, key,
+                                         (double)n_amps, 0.78);
+            if (!use_single_cb_gpu && frac <= 0.0) {
                 pthread_mutex_unlock(&ctx->lock);
                 bm_qsim_plan_free(&plan);
                 return bm_cpu_qsim_run_circuit_f32(
                     in_b != nil ? (const bm_qsim_c32 *)in_b.contents : NULL,
                     (bm_qsim_c32 *)out_b.contents, gates, params, info);
             }
+            if (!use_single_cb_gpu) {
 
             // Pre-allocate ALL host and GPU scratch BEFORE creating any CB!
             uint32_t tot_bg = 0u, tot_mats = 0u, tot_dops = 0u, tot_pm = 0u;
@@ -4024,12 +4485,14 @@ bm_status bm_gpu_qsim_run_circuit_f32(bm_gpu_qsim *ctx, void *psi_in_buf,
                         [cb encodeSignalEvent:ctx->event value:sig];
                     }
                     [cb commit];
+                    uint64_t step_cpu_ns = 0ull;
                     if (g_nb < nb) {
                         const uint64_t tc0 = bm_cpu_now_ns();
                         st = bm_cpu_qsim_exec_block_range(
                             sptr, out_ptr, params->n_qubits, step, g_nb, nb,
                             params->threads);
-                        cpu_ns_tot += bm_cpu_now_ns() - tc0;
+                        step_cpu_ns = bm_cpu_now_ns() - tc0;
+                        cpu_ns_tot += step_cpu_ns;
                     }
                     if (cal_w || info != NULL) {
                         [cb waitUntilCompleted];
@@ -4044,7 +4507,8 @@ bm_status bm_gpu_qsim_run_circuit_f32(bm_gpu_qsim *ctx, void *psi_in_buf,
                                     : (double)wall;
                             gpu_ns_tot += gd;
                             const uint64_t gns = gd > 1.0 ? (uint64_t)gd : 1ull;
-                            if (wall > gns) launch_ns_tot += wall - gns;
+                            launch_ns_tot += measure_gpu_launch_ns(
+                                cb, wall, gns, step_cpu_ns);
                         }
                     } else {
                         bm_status wst = wait_event_spin(ctx, sig);
@@ -4087,12 +4551,14 @@ bm_status bm_gpu_qsim_run_circuit_f32(bm_gpu_qsim *ctx, void *psi_in_buf,
                         [cb encodeSignalEvent:ctx->event value:sig];
                     }
                     [cb commit];
+                    uint64_t step_cpu_ns = 0ull;
                     if (g_n < n_amps) {
                         const uint64_t tc0 = bm_cpu_now_ns();
                         st = bm_cpu_qsim_exec_diag_batch_range(
                             sptr, out_ptr, params->n_qubits, step, g_n, n_amps,
                             params->threads);
-                        cpu_ns_tot += bm_cpu_now_ns() - tc0;
+                        step_cpu_ns = bm_cpu_now_ns() - tc0;
+                        cpu_ns_tot += step_cpu_ns;
                     }
                     if (cal_w || info != NULL) {
                         [cb waitUntilCompleted];
@@ -4107,7 +4573,8 @@ bm_status bm_gpu_qsim_run_circuit_f32(bm_gpu_qsim *ctx, void *psi_in_buf,
                                     : (double)wall;
                             gpu_ns_tot += gd;
                             const uint64_t gns = gd > 1.0 ? (uint64_t)gd : 1ull;
-                            if (wall > gns) launch_ns_tot += wall - gns;
+                            launch_ns_tot += measure_gpu_launch_ns(
+                                cb, wall, gns, step_cpu_ns);
                         }
                     } else {
                         bm_status wst = wait_event_spin(ctx, sig);
@@ -4137,6 +4604,7 @@ bm_status bm_gpu_qsim_run_circuit_f32(bm_gpu_qsim *ctx, void *psi_in_buf,
             pthread_mutex_unlock(&ctx->lock);
             bm_qsim_plan_free(&plan);
             return st;
+            }
         }
 
         // Pure GPU single-command-buffer path.
@@ -4209,7 +4677,7 @@ bm_status bm_gpu_qsim_pauli_expect_f32(bm_gpu_qsim *ctx, void *psi_buf,
             const uint64_t key = shape_key_qsim(
                 params->n_qubits, params->n_terms, term_b != nil ? 1u : 0u, 0u);
             const double frac = hetero_choose_frac(ctx, QSIM_OP_PAULI, key,
-                                                   (double)n_amps, 0.72);
+                                                   (double)n_amps, 0.78);
             if (frac <= 0.0) {
                 pthread_mutex_unlock(&ctx->lock);
                 return bm_cpu_qsim_pauli_expect_f32(
@@ -4283,7 +4751,8 @@ bm_status bm_gpu_qsim_pauli_expect_f32(bm_gpu_qsim *ctx, void *psi_buf,
                     if (cal_w) {
                         const uint64_t gns =
                             gpu_ns > 1.0 ? (uint64_t)gpu_ns : 1ull;
-                        const uint64_t lns = wall > gns ? wall - gns : 0ull;
+                        const uint64_t lns =
+                            measure_gpu_launch_ns(cb, wall, gns, cpu_ns);
                         hetero_record(ctx, QSIM_OP_PAULI, key, (double)g_n,
                                       (double)(n_amps - g_n), gns, cpu_ns, lns);
                     }
@@ -4607,7 +5076,8 @@ bm_status bm_gpu_qsim_sample_shots_f32(bm_gpu_qsim *ctx, void *psi_buf,
                     gpu_ns_tot += gd;
                     if (cal_w) {
                         const uint64_t gns = gd > 1.0 ? (uint64_t)gd : 1ull;
-                        const uint64_t lns = wall > gns ? wall - gns : 0ull;
+                        const uint64_t lns =
+                            measure_gpu_launch_ns(cb2, wall, gns, cpu_ns);
                         hetero_record(ctx, QSIM_OP_SAMPLE, key, (double)g_s,
                                       (double)(params->n_shots - g_s), gns,
                                       cpu_ns, lns);

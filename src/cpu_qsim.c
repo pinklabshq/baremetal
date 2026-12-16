@@ -2321,8 +2321,38 @@ static void blk_exec_part(void *ctx, uint32_t idx)
             }
         }
     } else {
+        float32x4_t re[64], im[64];
+        uint64_t b = bs;
+        for (; b + 4ull <= be; b += 4ull) {
+            const uint64_t base0 = insert_zero_bits(b, step->qubits, k);
+            const uint64_t base1 = insert_zero_bits(b + 1ull, step->qubits, k);
+            const uint64_t base2 = insert_zero_bits(b + 2ull, step->qubits, k);
+            const uint64_t base3 = insert_zero_bits(b + 3ull, step->qubits, k);
+            for (uint32_t m = 0u; m < m_cnt; m++) {
+                const uint64_t o = offs[m];
+                const bm_qsim_c32 v0 = j->in[base0 + o];
+                const bm_qsim_c32 v1 = j->in[base1 + o];
+                const bm_qsim_c32 v2 = j->in[base2 + o];
+                const bm_qsim_c32 v3 = j->in[base3 + o];
+                const float tr[4] = {v0.re, v1.re, v2.re, v3.re};
+                const float ti[4] = {v0.im, v1.im, v2.im, v3.im};
+                re[m] = vld1q_f32(tr);
+                im[m] = vld1q_f32(ti);
+            }
+            exec_block_gates_neon4(re, im, m_cnt, step);
+            for (uint32_t m = 0u; m < m_cnt; m++) {
+                const uint64_t o = offs[m];
+                float tr[4], ti[4];
+                vst1q_f32(tr, re[m]);
+                vst1q_f32(ti, im[m]);
+                j->out[base0 + o] = (bm_qsim_c32){tr[0], ti[0]};
+                j->out[base1 + o] = (bm_qsim_c32){tr[1], ti[1]};
+                j->out[base2 + o] = (bm_qsim_c32){tr[2], ti[2]};
+                j->out[base3 + o] = (bm_qsim_c32){tr[3], ti[3]};
+            }
+        }
         float sre[64], sim[64];
-        for (uint64_t b = bs; b < be; b++) {
+        for (; b < be; b++) {
             const uint64_t base = insert_zero_bits(b, step->qubits, k);
             for (uint32_t m = 0u; m < m_cnt; m++) {
                 const bm_qsim_c32 v = j->in[base + offs[m]];
@@ -2365,6 +2395,12 @@ typedef struct diag_batch_job {
     uint32_t parts;
 } diag_batch_job;
 
+static inline uint32_t turns_to_u32(double turns)
+{
+    double frac = turns - floor(turns);
+    return (uint32_t)(uint64_t)llround(frac * 4294967296.0);
+}
+
 static void diag_batch_part(void *ctx, uint32_t idx)
 {
     diag_batch_job *j = (diag_batch_job *)ctx;
@@ -2374,25 +2410,48 @@ static void diag_batch_part(void *ctx, uint32_t idx)
     const qsim_diag_op *ops = j->step->diag_ops;
     const uint32_t n_ops = j->step->n_gates;
 
+    uint32_t tu[256];
+    const int use_u32 = (n_ops <= 256u);
+    if (use_u32) {
+        for (uint32_t g = 0u; g < n_ops; g++) {
+            tu[g] = turns_to_u32(ops[g].turns0);
+        }
+    }
+    const double u32_to_rad = (2.0 * QSIM_PI_D) / 4294967296.0;
+
     for (uint64_t i = s; i < e; i++) {
         const uint32_t u = (uint32_t)i;
-        double turns = 0.0;
-        for (uint32_t g = 0u; g < n_ops; g++) {
-            const qsim_diag_op *op = &ops[g];
-            if (op->kind == 0u) {
-                if ((u & op->mask0) == op->mask0) {
-                    turns += op->turns0;
+        double ang;
+        if (use_u32) {
+            uint32_t ph = 0u;
+            for (uint32_t g = 0u; g < n_ops; g++) {
+                const qsim_diag_op *op = &ops[g];
+                const uint32_t d = tu[g];
+                if (op->kind == 0u) {
+                    if ((u & op->mask0) == op->mask0) ph += d;
+                } else if (op->kind == 1u) {
+                    ph += ((u >> op->q0) & 1u) ? d : (0u - d);
+                } else {
+                    ph += (((u >> op->q0) ^ (u >> op->q1)) & 1u) ? d : (0u - d);
                 }
-            } else if (op->kind == 1u) {
-                const uint32_t b = (u >> op->q0) & 1u;
-                turns += b ? op->turns0 : -op->turns0;
-            } else {
-                const uint32_t b = ((u >> op->q0) ^ (u >> op->q1)) & 1u;
-                turns += b ? op->turns0 : -op->turns0;
             }
+            ang = (double)ph * u32_to_rad;
+        } else {
+            double turns = 0.0;
+            for (uint32_t g = 0u; g < n_ops; g++) {
+                const qsim_diag_op *op = &ops[g];
+                if (op->kind == 0u) {
+                    if ((u & op->mask0) == op->mask0) turns += op->turns0;
+                } else if (op->kind == 1u) {
+                    turns += ((u >> op->q0) & 1u) ? op->turns0 : -op->turns0;
+                } else {
+                    turns += (((u >> op->q0) ^ (u >> op->q1)) & 1u) ? op->turns0
+                                                                     : -op->turns0;
+                }
+            }
+            turns -= floor(turns);
+            ang = 2.0 * QSIM_PI_D * turns;
         }
-        turns -= floor(turns);
-        const double ang = 2.0 * QSIM_PI_D * turns;
         const float cr = (float)cos(ang);
         const float ci = (float)sin(ang);
         const float ar = j->in[i].re, ai = j->in[i].im;
@@ -2532,6 +2591,12 @@ static void pauli_part(void *ctx, uint32_t idx)
     // Loop over aligned 256-amplitude L1-resident tiles so psi is read once
     // from DRAM and every msb >= 256 bit is constant across the entire tile,
     // keeping GPU + CPU msb half-skip predicates 100% identical for any split!
+    static const float sgn4_tbl[4][4] = {
+        {1.0f, 1.0f, 1.0f, 1.0f},
+        {1.0f, -1.0f, 1.0f, -1.0f},
+        {1.0f, 1.0f, -1.0f, -1.0f},
+        {1.0f, -1.0f, -1.0f, 1.0f},
+    };
     const uint64_t tile = 256ull;
     for (uint64_t b0 = s; b0 < e;) {
         const uint64_t next_align = (b0 + tile) & ~(tile - 1ull);
@@ -2539,21 +2604,63 @@ static void pauli_part(void *ctx, uint32_t idx)
         const uint32_t cnt = (uint32_t)(b1 - b0);
         float p_buf[256];
         double tile_n2 = 0.0;
-        for (uint32_t k = 0u; k < cnt; k++) {
-            const float r = j->psi[b0 + k].re, im = j->psi[b0 + k].im;
-            const float pv = r * r + im * im;
-            p_buf[k] = pv;
-            tile_n2 += (double)pv;
+        {
+            uint32_t k = 0u;
+            float32x4_t vn2 = vdupq_n_f32(0.0f);
+            for (; k + 4u <= cnt; k += 4u) {
+                float32x4x2_t a = vld2q_f32((const float *)(j->psi + b0 + k));
+                float32x4_t pv =
+                    vfmaq_f32(vmulq_f32(a.val[0], a.val[0]), a.val[1], a.val[1]);
+                vst1q_f32(p_buf + k, pv);
+                vn2 = vaddq_f32(vn2, pv);
+            }
+            float tn[4];
+            vst1q_f32(tn, vn2);
+            tile_n2 = ((double)tn[0] + (double)tn[1]) +
+                      ((double)tn[2] + (double)tn[3]);
+            for (; k < cnt; k++) {
+                const float r = j->psi[b0 + k].re, im = j->psi[b0 + k].im;
+                const float pv = r * r + im * im;
+                p_buf[k] = pv;
+                tile_n2 += (double)pv;
+            }
         }
         sum_n2 += tile_n2;
+        const int aligned4 = ((b0 & 3ull) == 0ull);
         for (uint32_t m = 0u; m < j->n_terms; m++) {
             const uint32_t xm = j->terms[m].x_mask;
             const uint32_t zm = j->terms[m].z_mask;
             const double cm = (double)j->terms[m].coeff;
             double term_s = 0.0;
             if (xm == 0u) {
-                if (zm == 0u) {
-                    term_s = tile_n2;
+                if ((zm & 255u) == 0u) {
+                    const double sgn =
+                        (zm != 0u && (popcount_u32((uint32_t)b0 & zm) & 1u))
+                            ? -1.0
+                            : 1.0;
+                    term_s = sgn * tile_n2;
+                } else if (aligned4) {
+                    const float32x4_t vs0 = vld1q_f32(sgn4_tbl[zm & 3u]);
+                    const uint32_t zm_hi = zm & ~3u;
+                    float32x4_t vac = vdupq_n_f32(0.0f);
+                    uint32_t k = 0u;
+                    for (; k + 4u <= cnt; k += 4u) {
+                        const uint32_t u = (uint32_t)(b0 + k);
+                        float32x4_t pv = vld1q_f32(p_buf + k);
+                        float32x4_t sv =
+                            (popcount_u32(u & zm_hi) & 1u) ? vnegq_f32(vs0) : vs0;
+                        vac = vfmaq_f32(vac, pv, sv);
+                    }
+                    float tmp[4];
+                    vst1q_f32(tmp, vac);
+                    term_s = ((double)tmp[0] + (double)tmp[1]) +
+                             ((double)tmp[2] + (double)tmp[3]);
+                    for (; k < cnt; k++) {
+                        const uint32_t u = (uint32_t)(b0 + k);
+                        const double sgn =
+                            (popcount_u32(u & zm) & 1u) ? -1.0 : 1.0;
+                        term_s += sgn * (double)p_buf[k];
+                    }
                 } else {
                     for (uint32_t k = 0u; k < cnt; k++) {
                         const uint32_t u = (uint32_t)(b0 + k);
@@ -2573,55 +2680,68 @@ static void pauli_part(void *ctx, uint32_t idx)
                     }
                 }
                 const double mul = use_half ? 2.0 : 1.0;
-                if (ny4 == 0u || ny4 == 2u) {
-                    const double base_s = (ny4 == 0u) ? mul : -mul;
-                    if (zm == 0u && (xm & 3u) == 0u && (b0 & 3ull) == 0ull) {
-                        float32x4_t vac = vdupq_n_f32(0.0f);
-                        uint32_t k = 0u;
-                        for (; k + 4u <= cnt; k += 4u) {
-                            const uint32_t u = (uint32_t)(b0 + k);
-                            float32x4x2_t a =
-                                vld2q_f32((const float *)(j->psi + u));
-                            float32x4x2_t b =
-                                vld2q_f32((const float *)(j->psi + (u ^ xm)));
-                            vac = vfmaq_f32(vac, a.val[0], b.val[0]);
-                            vac = vfmaq_f32(vac, a.val[1], b.val[1]);
-                        }
-                        float tmp[4];
-                        vst1q_f32(tmp, vac);
-                        double loc = ((double)tmp[0] + (double)tmp[1]) +
-                                     ((double)tmp[2] + (double)tmp[3]);
-                        for (; k < cnt; k++) {
-                            const uint32_t u = (uint32_t)(b0 + k);
-                            const bm_qsim_c32 a = j->psi[u];
-                            const bm_qsim_c32 b = j->psi[u ^ xm];
-                            loc += (double)b.re * (double)a.re +
-                                   (double)b.im * (double)a.im;
-                        }
-                        term_s = base_s * loc;
-                    } else {
-                        for (uint32_t k = 0u; k < cnt; k++) {
-                            const uint32_t u = (uint32_t)(b0 + k);
-                            const bm_qsim_c32 a = j->psi[u];
-                            const bm_qsim_c32 b = j->psi[u ^ xm];
-                            const double sgn =
-                                (popcount_u32(u & zm) & 1u) ? -base_s : base_s;
-                            const double dot = (double)b.re * (double)a.re +
-                                               (double)b.im * (double)a.im;
-                            term_s += sgn * dot;
+                const int is_dot = (ny4 == 0u || ny4 == 2u);
+                const double base_s =
+                    is_dot ? ((ny4 == 0u) ? mul : -mul)
+                           : ((ny4 == 1u) ? mul : -mul);
+                if (aligned4 && (xm & 3u) == 0u) {
+                    const float32x4_t vs0 = vld1q_f32(sgn4_tbl[zm & 3u]);
+                    const uint32_t zm_hi = zm & ~3u;
+                    const int const_z = ((zm & 255u) == 0u);
+                    const double tile_zsgn =
+                        (const_z && (popcount_u32((uint32_t)b0 & zm) & 1u))
+                            ? -1.0
+                            : 1.0;
+                    float32x4_t vac = vdupq_n_f32(0.0f);
+                    uint32_t k = 0u;
+                    for (; k + 4u <= cnt; k += 4u) {
+                        const uint32_t u = (uint32_t)(b0 + k);
+                        float32x4x2_t a = vld2q_f32((const float *)(j->psi + u));
+                        float32x4x2_t b =
+                            vld2q_f32((const float *)(j->psi + (u ^ xm)));
+                        float32x4_t val =
+                            is_dot
+                                ? vfmaq_f32(vmulq_f32(a.val[0], b.val[0]),
+                                            a.val[1], b.val[1])
+                                : vfmsq_f32(vmulq_f32(a.val[0], b.val[1]),
+                                            a.val[1], b.val[0]);
+                        if (const_z) {
+                            vac = vaddq_f32(vac, val);
+                        } else {
+                            float32x4_t sv = (popcount_u32(u & zm_hi) & 1u)
+                                                 ? vnegq_f32(vs0)
+                                                 : vs0;
+                            vac = vfmaq_f32(vac, val, sv);
                         }
                     }
+                    float tmp[4];
+                    vst1q_f32(tmp, vac);
+                    double loc = ((double)tmp[0] + (double)tmp[1]) +
+                                 ((double)tmp[2] + (double)tmp[3]);
+                    if (const_z) loc *= tile_zsgn;
+                    for (; k < cnt; k++) {
+                        const uint32_t u = (uint32_t)(b0 + k);
+                        const bm_qsim_c32 a = j->psi[u];
+                        const bm_qsim_c32 b = j->psi[u ^ xm];
+                        const double sgn =
+                            (popcount_u32(u & zm) & 1u) ? -1.0 : 1.0;
+                        const double v =
+                            is_dot ? ((double)b.re * a.re + (double)b.im * a.im)
+                                   : ((double)b.im * a.re - (double)b.re * a.im);
+                        loc += sgn * v;
+                    }
+                    term_s = base_s * loc;
                 } else {
-                    const double base_s = (ny4 == 1u) ? mul : -mul;
                     for (uint32_t k = 0u; k < cnt; k++) {
                         const uint32_t u = (uint32_t)(b0 + k);
                         const bm_qsim_c32 a = j->psi[u];
                         const bm_qsim_c32 b = j->psi[u ^ xm];
                         const double sgn =
                             (popcount_u32(u & zm) & 1u) ? -base_s : base_s;
-                        const double cr = (double)b.im * (double)a.re -
-                                          (double)b.re * (double)a.im;
-                        term_s += sgn * cr;
+                        const double v =
+                            is_dot ? ((double)b.re * a.re + (double)b.im * a.im)
+                                   : ((double)b.im * a.re - (double)b.re * a.im);
+                        term_s += sgn * v;
                     }
                 }
             }
