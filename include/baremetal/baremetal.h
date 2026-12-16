@@ -62,5 +62,6 @@
 #include <baremetal/mcmc.h>
 #include <baremetal/em.h>
 #include <baremetal/qsim.h>
+#include <baremetal/fin.h>
 
 #endif
