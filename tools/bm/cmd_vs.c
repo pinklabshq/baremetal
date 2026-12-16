@@ -328,6 +328,16 @@ typedef struct vs_case {
     "131072x32x6x20 262144x64x6x20 524288x64x6x20 1048576x64x6x10"
 #define GBDT_PREDICT_SIZES                                                     \
     "262144x64x6x100 524288x64x6x100 1048576x64x6x100 1048576x64x8x100"
+#define OT_GPU_SINKHORN_SIZES                                                  \
+    "2048x2048x64 4096x4096x64 8192x8192x64 16384x16384x64"
+#define OT_HETERO_SINKHORN_SIZES                                               \
+    "4096x4096x64 8192x8192x64 8192x8192x128 16384x16384x64"
+#define OT_GPU_BARYCENTRIC_SIZES                                               \
+    "4096x4096x64 8192x8192x64 8192x8192x128 16384x16384x64"
+#define OT_GPU_DENSE_SIZES "1024x1024 2048x2048 4096x4096 8192x8192"
+#define OT_HETERO_SW2_SIZES                                                    \
+    "16384x64x128 65536x64x128 131072x64x128 262144x64x128"
+#define OT_GPU_AUCTION_SIZES "256x256 512x512 1024x1024 2048x2048"
 
 // One line per case. A case on another device brings its own prepare.
 static const vs_case cases[] = {
@@ -1673,6 +1683,33 @@ static const vs_case cases[] = {
      ".ev and 10-core GCD / 1T forest inference)",
      "bm_gpu_gbdt_predict_packed_f32 (HETERO GPU + 10-core NEON)",
      GBDT_PREDICT_SIZES, "4096x16x4x16", vs_gbdt_prepare},
+    // Whole-machine Optimal Transport: zero-materialization Flash-Sinkhorn,
+    // Flash barycentric transport map, explicit dense-cost Sinkhorn, Sliced
+    // Wasserstein-2, and parallel Bertsekas Auction linear assignment.
+    {"gpu.ot.sinkhorn.f32",
+     "fastest of MPSGraph explicit-cost Sinkhorn and Accelerate sgemm+GCD",
+     "bm_gpu_ot_sinkhorn_f32 (GPU 64x64 Flash-Sinkhorn)", OT_GPU_SINKHORN_SIZES,
+     "2048x2048x64", vs_ot_prepare},
+    {"ot.hetero.sinkhorn.f32",
+     "fastest of MPSGraph explicit-cost Sinkhorn and Accelerate sgemm+GCD",
+     "bm_gpu_ot_sinkhorn_f32 (HETERO GPU + Dual-SME2 Flash-Sinkhorn)",
+     OT_HETERO_SINKHORN_SIZES, "4096x4096x64", vs_ot_prepare},
+    {"gpu.ot.barycentric.f32",
+     "fastest of MPSGraph softmax*V and Accelerate tiled sgemm+GCD",
+     "bm_gpu_ot_barycentric_map_f32 (GPU Flash Barycentric Map)",
+     OT_GPU_BARYCENTRIC_SIZES, "4096x4096x64", vs_ot_prepare},
+    {"gpu.ot.sinkhorn_dense.f32",
+     "fastest of MPSGraph logsumexp and Accelerate vForce+GCD",
+     "bm_gpu_ot_sinkhorn_dense_f32 (GPU single-CB coalesced Sinkhorn)",
+     OT_GPU_DENSE_SIZES, "1024x1024", vs_ot_prepare},
+    {"ot.hetero.sliced_w2.f32",
+     "fastest of MPSGraph matmul+sort and Accelerate sgemm+vDSP_vsort",
+     "bm_gpu_ot_sliced_wasserstein_f32 (HETERO GPU 2D-Radix + Dual-SME2)",
+     OT_HETERO_SW2_SIZES, "16384x64x128", vs_ot_prepare},
+    {"gpu.ot.auction.f32",
+     "fastest of 10-core GCD Auction and 1T exact Kuhn-Munkres Hungarian",
+     "bm_gpu_ot_auction_f32 (GPU indirect-queue Bertsekas Auction)",
+     OT_GPU_AUCTION_SIZES, "256x256", vs_ot_prepare},
 };
 
 #define CASE_COUNT (sizeof cases / sizeof cases[0])

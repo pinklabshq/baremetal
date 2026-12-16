@@ -506,4 +506,13 @@ bm_status vs_zk_prepare(const vs_request *request, vs_pair *pair,
 bm_status vs_gbdt_prepare(const vs_request *request, vs_pair *pair,
                           char *message, size_t message_size);
 
+// Whole-machine baremetal Optimal Transport cases (zero-materialization GPU
+// and whole-machine Flash-Sinkhorn log-domain OT, Flash barycentric transport
+// map, explicit dense-cost Sinkhorn, whole-machine Sliced Wasserstein-2, and
+// parallel Bertsekas epsilon-scaling Auction assignment) raced head to head
+// against Apple MPSGraph (L1/L0/exL1/exL0 + .ev), Accelerate (cblas_sgemm,
+// vForce, vDSP_vsort), and 10-core GCD / exact Hungarian baselines.
+bm_status vs_ot_prepare(const vs_request *request, vs_pair *pair,
+                        char *message, size_t message_size);
+
 #endif
