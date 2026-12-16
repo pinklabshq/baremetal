@@ -497,4 +497,13 @@ bm_status vs_cfd_prepare(const vs_request *request, vs_pair *pair,
 bm_status vs_zk_prepare(const vs_request *request, vs_pair *pair,
                         char *message, size_t message_size);
 
+// Whole-machine baremetal histogram GBDT and forest inference cases (GPU and
+// whole-machine GPU + 10-core NEON 256-bin histogram build, whole-machine
+// quantile binning & transposition, single-CB GPU multi-tree L2 histogram
+// training with exact sibling subtraction, and GPU & whole-machine batched
+// tree-ensemble inference) raced head to head against Apple MPSGraph
+// (L1/L0/exL1/exL0 + .ev), Accelerate vDSP, and 1T/10-core GCD baselines.
+bm_status vs_gbdt_prepare(const vs_request *request, vs_pair *pair,
+                          char *message, size_t message_size);
+
 #endif

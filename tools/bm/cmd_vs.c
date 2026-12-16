@@ -322,6 +322,12 @@ typedef struct vs_case {
 #define ZK_NTT_SIZES "16384 65536 262144 1048576"
 #define ZK_MSM_SIZES "16384 65536 262144 1048576"
 #define ZK_MERKLE_SIZES "16384 65536 262144 1048576"
+#define GBDT_HIST_SIZES "262144x64 524288x64 1048576x64 1048576x128"
+#define GBDT_QUANTIZE_SIZES "262144x64 524288x64 1048576x64 1048576x128"
+#define GBDT_TRAIN_SIZES                                                       \
+    "131072x32x6x20 262144x64x6x20 524288x64x6x20 1048576x64x6x10"
+#define GBDT_PREDICT_SIZES                                                     \
+    "262144x64x6x100 524288x64x6x100 1048576x64x6x100 1048576x64x8x100"
 
 // One line per case. A case on another device brings its own prepare.
 static const vs_case cases[] = {
@@ -1634,6 +1640,39 @@ static const vs_case cases[] = {
      "fastest of 10-core GCD and 1T portable BN254 Fr Poseidon2 Merkle tree",
      "bm_gpu_zk_poseidon2_merkle (HETERO GPU + 10-core Poseidon2)",
      ZK_MERKLE_SIZES, "4096", vs_zk_prepare},
+    // Whole-machine baremetal histogram GBDT and forest inference engine:
+    // GPU and whole-machine 256-bin histogram build, whole-machine quantile
+    // binning, single-CB GPU multi-tree training, and GPU & whole-machine
+    // batched forest inference raced against MPSGraph, Accelerate, and GCD.
+    {"gpu.gbdt.hist.f32",
+     "fastest passing of MPSGraph scatterAlongAxis (L1/L0/exL1/exL0 + .ev) "
+     "and 10-core GCD / 1T histogram build",
+     "bm_gpu_gbdt_hist_f32 (4-bank GPU histogram)", GBDT_HIST_SIZES,
+     "4096x16", vs_gbdt_prepare},
+    {"gbdt.hetero.hist.f32",
+     "fastest passing single-device baseline (MPSGraph scatterAlongAxis + .ev "
+     "and 10-core GCD / 1T histogram build)",
+     "bm_gpu_gbdt_hist_f32 (HETERO GPU + 10-core NEON)", GBDT_HIST_SIZES,
+     "4096x16", vs_gbdt_prepare},
+    {"gbdt.hetero.quantize.f32",
+     "fastest passing of MPSGraph binary-search (L1/L0/exL1/exL0 + .ev), "
+     "Accelerate vDSP_mtrans + GCD, and 10-core GCD / 1T quantize",
+     "bm_gpu_gbdt_quantize_f32 (HETERO GPU + 10-core NEON)",
+     GBDT_QUANTIZE_SIZES, "4096x16", vs_gbdt_prepare},
+    {"gpu.gbdt.train.f32",
+     "fastest of 10-core GCD and 1T histogram GBDT trainer (exact sibling sub)",
+     "bm_gpu_gbdt_train_f32 (single-CB GPU multi-tree trainer)",
+     GBDT_TRAIN_SIZES, "2048x16x4x4", vs_gbdt_prepare},
+    {"gpu.gbdt.predict.f32",
+     "fastest passing of MPSGraph tree-ensemble gather (L1/L0/exL1/exL0 + .ev) "
+     "and 10-core GCD / 1T forest inference",
+     "bm_gpu_gbdt_predict_packed_f32 (TG-staged GPU forest)",
+     GBDT_PREDICT_SIZES, "4096x16x4x16", vs_gbdt_prepare},
+    {"gbdt.hetero.predict.f32",
+     "fastest passing single-device baseline (MPSGraph tree-ensemble gather + "
+     ".ev and 10-core GCD / 1T forest inference)",
+     "bm_gpu_gbdt_predict_packed_f32 (HETERO GPU + 10-core NEON)",
+     GBDT_PREDICT_SIZES, "4096x16x4x16", vs_gbdt_prepare},
 };
 
 #define CASE_COUNT (sizeof cases / sizeof cases[0])
