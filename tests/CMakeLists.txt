@@ -314,7 +314,7 @@ if(NOT CMAKE_C_FLAGS MATCHES "-fsanitize" AND NOT BM_SANITIZE)
             $<TARGET_FILE:test_ot> $<TARGET_FILE:test_seq>
             $<TARGET_FILE:test_fem> $<TARGET_FILE:test_tomo>
             $<TARGET_FILE:test_mcmc> $<TARGET_FILE:test_em>
-            $<TARGET_FILE:test_qsim>)
+            $<TARGET_FILE:test_qsim> $<TARGET_FILE:test_fin>)
   set_tests_properties(sme_streaming_only PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 # The listings under tests/sme say the check itself works: it must reject SVE
@@ -1369,3 +1369,24 @@ target_link_libraries(test_qsim PRIVATE
   "-framework Foundation")
 add_test(NAME qsim_hw COMMAND test_qsim hw)
 set_tests_properties(qsim_hw PROPERTIES LABELS hw TIMEOUT 300)
+
+# Whole-machine baremetal quantitative finance, PDE pricing (Crank-Nicolson /
+# Heston ADI), Longstaff-Schwartz American Monte Carlo, and Portfolio VaR/CVaR
+# checks cover descriptor/contract/overflow/overlap/extreme-ratio validation,
+# pure-double parity across all 5 pillars, put-call parity and central FD
+# Greeks, extreme moneyness and IV status parity, analytical BSM/barrier
+# formulas, CRR binomial American convergence, Albrecher semi-analytic Heston
+# Fourier integral proof, analytical Gaussian VaR/CVaR and CVaR >= VaR
+# coherence, and 4-thread CPU TSan stress (non-hw); fin_hw covers all Metal GPU
+# tiers, minimal N=1/B=1 and full-slot MTLStorageModePrivate matrices, extreme
+# 0.01/0.99 odd-size hetero splits with shape-key recalibration, single-CB
+# 6-encoder chaining with 0xA5 guard canaries (including off=8u), and 4-caller
+# shared-handle GPU/HETERO/_encode TSan stress.
+bm_add_test(test_fin SOURCES test_fin.m)
+target_compile_options(test_fin PRIVATE
+  $<$<COMPILE_LANGUAGE:OBJC>:-fobjc-arc>)
+target_link_libraries(test_fin PRIVATE
+  "-framework Metal"
+  "-framework Foundation")
+add_test(NAME fin_hw COMMAND test_fin hw)
+set_tests_properties(fin_hw PROPERTIES LABELS hw TIMEOUT 300)
