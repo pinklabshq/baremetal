@@ -59,5 +59,6 @@
 #include <baremetal/seq.h>
 #include <baremetal/fem.h>
 #include <baremetal/tomo.h>
+#include <baremetal/mcmc.h>
 
 #endif
