@@ -311,7 +311,8 @@ if(NOT CMAKE_C_FLAGS MATCHES "-fsanitize" AND NOT BM_SANITIZE)
             $<TARGET_FILE:test_bio> $<TARGET_FILE:test_crypto>
             $<TARGET_FILE:test_splat> $<TARGET_FILE:test_cfd>
             $<TARGET_FILE:test_zk> $<TARGET_FILE:test_gbdt>
-            $<TARGET_FILE:test_ot> $<TARGET_FILE:test_seq>)
+            $<TARGET_FILE:test_ot> $<TARGET_FILE:test_seq>
+            $<TARGET_FILE:test_fem>)
   set_tests_properties(sme_streaming_only PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 # The listings under tests/sme say the check itself works: it must reject SVE
@@ -1265,3 +1266,23 @@ target_link_libraries(test_seq PRIVATE
   "-framework Foundation")
 add_test(NAME seq_hw COMMAND test_seq hw)
 set_tests_properties(seq_hw PROPERTIES LABELS hw TIMEOUT 300)
+
+# Whole-machine 3D matrix-free tetrahedral FEM and hyperelastic solid mechanics
+# checks cover parameter/overlap/degenerate/OOB validation, pure-double
+# rest-pose Dm_inv and mass conservation, Stable Neo-Hookean zero-rest,
+# Newton 3rd law, torque-free, rigid-rotation invariance, inverted-tet J < 0
+# safety, central finite-difference gradient checks, linear-elasticity symmetry,
+# 6-DOF rigid nullspace, Neo-Hookean Jacobian parity, 3x3 block-Jacobi inverse,
+# PCG convergence with Dirichlet BCs, multi-step explicit Verlet momentum and
+# energy conservation, and 4-thread CPU TSan stress (non-hw); fem_hw covers
+# Metal GPU/AUTO/HETERO parity including N_t == 1, full-slot private-buffer
+# matrix, extreme 0.01/0.99 odd-mesh hetero splits with shape-key recalibration,
+# single-CB 6-encoder chaining with 0xA5 guard canaries, and 4-caller TSan.
+bm_add_test(test_fem SOURCES test_fem.m)
+target_compile_options(test_fem PRIVATE
+  $<$<COMPILE_LANGUAGE:OBJC>:-fobjc-arc>)
+target_link_libraries(test_fem PRIVATE
+  "-framework Metal"
+  "-framework Foundation")
+add_test(NAME fem_hw COMMAND test_fem hw)
+set_tests_properties(fem_hw PROPERTIES LABELS hw TIMEOUT 300)
