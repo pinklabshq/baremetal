@@ -58,5 +58,6 @@
 #include <baremetal/ot.h>
 #include <baremetal/seq.h>
 #include <baremetal/fem.h>
+#include <baremetal/tomo.h>
 
 #endif
