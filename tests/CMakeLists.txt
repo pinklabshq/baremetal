@@ -309,7 +309,8 @@ if(NOT CMAKE_C_FLAGS MATCHES "-fsanitize" AND NOT BM_SANITIZE)
             $<TARGET_FILE:test_opt> $<TARGET_FILE:test_codec>
             $<TARGET_FILE:test_olap> $<TARGET_FILE:test_tensor>
             $<TARGET_FILE:test_bio> $<TARGET_FILE:test_crypto>
-            $<TARGET_FILE:test_splat> $<TARGET_FILE:test_cfd>)
+            $<TARGET_FILE:test_splat> $<TARGET_FILE:test_cfd>
+            $<TARGET_FILE:test_zk>)
   set_tests_properties(sme_streaming_only PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 # The listings under tests/sme say the check itself works: it must reject SVE
@@ -1188,3 +1189,22 @@ target_link_libraries(test_cfd PRIVATE
   "-framework Foundation")
 add_test(NAME cfd_hw COMMAND test_cfd hw)
 set_tests_properties(cfd_hw PROPERTIES LABELS hw TIMEOUT 300)
+
+# Whole-machine 256-bit BN254 prime-field Montgomery arithmetic, cyclic NTT,
+# G1 signed-window Pippenger MSM, and Poseidon2 Merkle checks cover Fq/Fr
+# field axioms and carry boundaries, Fermat a^(r-2) vs batch inversion parity,
+# exact schoolbook Fr[X]/(X^N - 1) polynomial multiplication parity, G1 curve
+# equation y^2 == x^3 + 3 and r*G == O plus double-and-add MSM parity across
+# zero/duplicate/infinity/cancellation cases, Poseidon2 Grain-LFSR S-box and
+# Merkle heap parity, and 4-thread CPU TSan stress (non-hw); zk_hw covers Metal
+# GPU kernels, extreme 0.01/0.99 hetero splits and 4-subtree Merkle guard gap,
+# single-CB composable _encode chaining with 0xA5 offset guard canaries,
+# every-slot MTLStorageModePrivate matrix, and 4-caller GPU/HETERO TSan stress.
+bm_add_test(test_zk SOURCES test_zk.m)
+target_compile_options(test_zk PRIVATE
+  $<$<COMPILE_LANGUAGE:OBJC>:-fobjc-arc>)
+target_link_libraries(test_zk PRIVATE
+  "-framework Metal"
+  "-framework Foundation")
+add_test(NAME zk_hw COMMAND test_zk hw)
+set_tests_properties(zk_hw PROPERTIES LABELS hw TIMEOUT 300)
