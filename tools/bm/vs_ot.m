@@ -2252,10 +2252,21 @@ bm_status vs_ot_prepare(const vs_request *request, vs_pair *pair, char *message,
             return BM_ERR_RANGE;
         }
     } else if (kind == OTVS_GPU_BARYCENTRIC) {
+        uint64_t nm_bytes = 0ull;
         if (otvs_mul_u64_ovf(n, d, &tmp64) ||
-            otvs_mul_u64_ovf(tmp64, 32ull, &est_ram)) {
+            otvs_mul_u64_ovf(tmp64, 32ull, &est_ram) ||
+            otvs_mul_u64_ovf(n, m, &nm_bytes) ||
+            otvs_mul_u64_ovf(nm_bytes, 8ull, &nm_bytes)) {
             snprintf(message, message_size, "%s size overflow", request->name);
             return BM_ERR_RANGE;
+        }
+        if ((uint64_t)n * (uint64_t)m <= 16384ull * 16384ull) {
+            if (est_ram > UINT64_MAX - nm_bytes) {
+                snprintf(message, message_size, "%s size overflow",
+                         request->name);
+                return BM_ERR_RANGE;
+            }
+            est_ram += nm_bytes;
         }
     } else if (kind == OTVS_GPU_SINKHORN_DENSE || kind == OTVS_GPU_AUCTION) {
         if (otvs_mul_u64_ovf(n, m, &tmp64) ||
@@ -2466,11 +2477,13 @@ bm_status vs_ot_prepare(const vs_request *request, vs_pair *pair, char *message,
             return BM_ERR_MEMORY;
         }
 
-        build_mpsg_barycentric(st);
-        add_cand(st, OC_MPSG_L1, "mpsg.L1");
-        add_cand(st, OC_MPSG_L0, "mpsg.L0");
-        if (st->ex_l1) add_cand(st, OC_MPSG_EX_L1, "mpsg.exL1");
-        if (st->ex_l0) add_cand(st, OC_MPSG_EX_L0, "mpsg.exL0");
+        if ((uint64_t)n * (uint64_t)m <= 16384ull * 16384ull) {
+            build_mpsg_barycentric(st);
+            add_cand(st, OC_MPSG_L1, "mpsg.L1");
+            add_cand(st, OC_MPSG_L0, "mpsg.L0");
+            if (st->ex_l1) add_cand(st, OC_MPSG_EX_L1, "mpsg.exL1");
+            if (st->ex_l0) add_cand(st, OC_MPSG_EX_L0, "mpsg.exL0");
+        }
         add_cand(st, OC_ACC_GCD, "acc.sgemm+gcd");
 
         pair->bytes = (2.0 * (double)(n + m) * (double)d +

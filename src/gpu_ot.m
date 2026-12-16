@@ -514,11 +514,12 @@ static NSString *ot_sinkhorn_bary_metal_source(void)
         "    device float *f_out [[buffer(4)]],\n"
         "    device float *g_out [[buffer(5)]],\n"
         "    device SkState *st [[buffer(6)]],\n"
-        "    constant uint4 &info [[buffer(7)]], // x=n, y=m, z=zero_fg, w=0\n"
+        "    constant uint4 &info [[buffer(7)]], // x=n, y=m, z=zero_fg, w=check_simplex\n"
         "    uint lid [[thread_index_in_threadgroup]],\n"
         "    uint sg [[simdgroup_index_in_threadgroup]],\n"
         "    uint sgl [[thread_index_in_simdgroup]]) {\n"
         "    threadgroup uint tg_bad[8];\n"
+        "    threadgroup float tg_sa[8], tg_sb[8];\n"
         "    if (lid == 0u) {\n"
         "        st->converged = 0u;\n"
         "        st->iters_done = 0u;\n"
@@ -532,10 +533,12 @@ static NSString *ot_sinkhorn_bary_metal_source(void)
         "        st->entropic_cost_lo = 0.0f;\n"
         "    }\n"
         "    uint bad = 0u;\n"
+        "    float sa = 0.0f, sb = 0.0f;\n"
         "    for (uint i = lid; i < info.x; i += 256u) {\n"
         "        float av = a[i];\n"
         "        if (av > 0.0f && isfinite(av)) {\n"
         "            log2_a[i] = log2(av);\n"
+        "            sa += av;\n"
         "        } else {\n"
         "            log2_a[i] = -1000.0f;\n"
         "            bad = 1u;\n"
@@ -546,6 +549,7 @@ static NSString *ot_sinkhorn_bary_metal_source(void)
         "        float bv = b[j];\n"
         "        if (bv > 0.0f && isfinite(bv)) {\n"
         "            log2_b[j] = log2(bv);\n"
+        "            sb += bv;\n"
         "        } else {\n"
         "            log2_b[j] = -1000.0f;\n"
         "            bad = 1u;\n"
@@ -553,11 +557,20 @@ static NSString *ot_sinkhorn_bary_metal_source(void)
         "        if (info.z != 0u) g_out[j] = 0.0f;\n"
         "    }\n"
         "    uint sg_b = simd_any(bad != 0u) ? 1u : 0u;\n"
-        "    if (sgl == 0u) tg_bad[sg] = sg_b;\n"
+        "    float sg_sa = simd_sum(sa);\n"
+        "    float sg_sb = simd_sum(sb);\n"
+        "    if (sgl == 0u) { tg_bad[sg] = sg_b; tg_sa[sg] = sg_sa; tg_sb[sg] = sg_sb; }\n"
         "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
         "    if (lid == 0u) {\n"
         "        uint any_b = 0u;\n"
-        "        for (uint s = 0u; s < 8u; s++) any_b |= tg_bad[s];\n"
+        "        float ta = 0.0f, tb = 0.0f;\n"
+        "        for (uint s = 0u; s < 8u; s++) {\n"
+        "            any_b |= tg_bad[s];\n"
+        "            ta += tg_sa[s];\n"
+        "            tb += tg_sb[s];\n"
+        "        }\n"
+        "        if (!isfinite(ta) || ta <= 0.0f || !isfinite(tb) || tb <= 0.0f) any_b = 1u;\n"
+        "        if (info.w != 0u && (fabs(ta - 1.0f) > 1e-2f || fabs(tb - 1.0f) > 1e-2f)) any_b = 1u;\n"
         "        st->bad_weights = any_b;\n"
         "    }\n"
         "}\n"
@@ -3312,7 +3325,7 @@ static NSString *ot_auction_metal_source(void)
         "    mx = simd_max(mx);\n"
         "    uint sg_bad = simd_any(lbad != 0u) ? 1u : 0u;\n"
         "    if (sgl == 0u) { sh_gap[sg] = gap; sh_mx[sg] = mx; sh_bad[sg] = sg_bad; }\n"
-        "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "    threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);\n"
         "    if (lid == 0u) {\n"
         "        float tot_gap = 0.0f, gmx = 0.0f;\n"
         "        uint bad = 0u;\n"
@@ -3342,7 +3355,7 @@ static NSString *ot_auction_metal_source(void)
         "            st->ind_rows[0] = 0u; st->ind_rows[1] = 1u; st->ind_rows[2] = 1u;\n"
         "            if (bad == 0u) {\n"
         "                st->iters_done = 1u;\n"
-        "                for (uint i = 0u; i < n; i++) assign_out[i] = i;\n"
+        "                for (uint i = 0u; i < n; i++) { assign_out[i] = i; col_owner[i] = i; }\n"
         "            }\n"
         "        } else {\n"
         "            float mean_gap = tot_gap / (float)n;\n"
@@ -3440,7 +3453,10 @@ static NSString *ot_auction_metal_source(void)
         "        float next_p = p_old + (bv2 - bv1) + st->eps;\n"
         "        if (!isfinite(next_p)) next_p = FLT_MAX;\n"
         "        uint bits = as_type<uint>(next_p);\n"
-        "        if (!(next_p > p_old)) bits = as_type<uint>(p_old) + 1u;\n"
+        "        if (!(next_p > p_old)) {\n"
+        "            uint ob = as_type<uint>(p_old);\n"
+        "            bits = (ob < 0x7F7FFFFFu) ? (ob + 1u) : 0x7F7FFFFFu;\n"
+        "        }\n"
         "        row_target[tgid] = bj1;\n"
         "        row_bid_bits[tgid] = bits;\n"
         "        atomic_fetch_max_explicit(&col_max_bid[bj1], bits, memory_order_relaxed);\n"
@@ -3634,7 +3650,7 @@ static NSString *ot_auction_metal_source(void)
         "                        tg_bulk_exit = 1u;\n"
         "                    }\n"
         "                }\n"
-        "                threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "                threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);\n"
         "                if (tg_done != 0u) break;\n"
         "            }\n"
         "\n"
@@ -3688,7 +3704,10 @@ static NSString *ot_auction_metal_source(void)
         "                float p_old = tg_p[bj1];\n"
         "                float np = p_old + (bv2 - bv1) + tg_eps;\n"
         "                if (!isfinite(np)) np = FLT_MAX;\n"
-        "                if (!(np > p_old)) np = as_type<float>(as_type<uint>(p_old) + 1u);\n"
+        "                if (!(np > p_old)) {\n"
+        "                    uint ob = as_type<uint>(p_old);\n"
+        "                    np = as_type<float>((ob < 0x7F7FFFFFu) ? (ob + 1u) : 0x7F7FFFFFu);\n"
+        "                }\n"
         "                tg_p[bj1] = np;\n"
         "                uint prev = tg_own[bj1];\n"
         "                tg_own[bj1] = row_i;\n"
@@ -4576,7 +4595,7 @@ static bm_status encode_flash_sinkhorn_core(
             threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
     }
     {
-        uint32_t info[4] = {n, m, 1u, 0u};
+        uint32_t info[4] = {n, m, 1u, (cfg->rho == 0.0f) ? 1u : 0u};
         [enc setComputePipelineState:c->sk_init];
         [enc setBuffer:ab offset:a_off atIndex:0];
         [enc setBuffer:bb offset:b_off atIndex:1];
@@ -4807,7 +4826,7 @@ static bm_status encode_dense_sinkhorn_core(
     }
 
     {
-        uint32_t info[4] = {n, m, 1u, 0u};
+        uint32_t info[4] = {n, m, 1u, (cfg->rho == 0.0f) ? 1u : 0u};
         [enc setComputePipelineState:c->sk_init];
         [enc setBuffer:ab offset:a_off atIndex:0];
         [enc setBuffer:bb offset:b_off atIndex:1];
@@ -5693,6 +5712,8 @@ bm_status bm_gpu_ot_sinkhorn_dense_encode(
     if (sb != nil && (bufs_overlap(sb, summary_off, s4, fb, f_off, n4) ||
                       bufs_overlap(sb, summary_off, s4, gb, g_off, m4) ||
                       bufs_overlap(sb, summary_off, s4, cm, c_off, c_bytes) ||
+                      bufs_overlap(sb, summary_off, s4, ab, a_off, n4) ||
+                      bufs_overlap(sb, summary_off, s4, bb, b_off, m4) ||
                       (pb != nil &&
                        bufs_overlap(sb, summary_off, s4, pb, p_off, c_bytes)))) {
         return BM_ERR_ARG;
@@ -6190,12 +6211,12 @@ bm_status bm_gpu_ot_sinkhorn_f32(bm_gpu_ot *ctx, uint32_t n, uint32_t m,
                 }
                 id<MTLCommandBuffer> cb1 = [ctx->queue commandBuffer];
                 if (cb1 == nil) {
-                        pthread_mutex_unlock(&ctx->lock);
+                    pthread_mutex_unlock(&ctx->lock);
                     return BM_ERR_METAL;
                 }
                 id<MTLComputeCommandEncoder> enc1 = [cb1 computeCommandEncoder];
                 if (enc1 == nil) {
-                        pthread_mutex_unlock(&ctx->lock);
+                    pthread_mutex_unlock(&ctx->lock);
                     return BM_ERR_METAL;
                 }
                 gpu_ot_flash_p fp1 = {.r_start = 0u,
@@ -6271,7 +6292,7 @@ bm_status bm_gpu_ot_sinkhorn_f32(bm_gpu_ot *ctx, uint32_t n, uint32_t m,
                 }
                 const uint64_t t_join = bm_cpu_now_ns();
                 if (st != BM_OK) {
-                        pthread_mutex_unlock(&ctx->lock);
+                    pthread_mutex_unlock(&ctx->lock);
                     return st;
                 }
                 if (rec_this) {
@@ -6290,12 +6311,12 @@ bm_status bm_gpu_ot_sinkhorn_f32(bm_gpu_ot *ctx, uint32_t n, uint32_t m,
                 }
                 id<MTLCommandBuffer> cb2 = [ctx->queue commandBuffer];
                 if (cb2 == nil) {
-                        pthread_mutex_unlock(&ctx->lock);
+                    pthread_mutex_unlock(&ctx->lock);
                     return BM_ERR_METAL;
                 }
                 id<MTLComputeCommandEncoder> enc2 = [cb2 computeCommandEncoder];
                 if (enc2 == nil) {
-                        pthread_mutex_unlock(&ctx->lock);
+                    pthread_mutex_unlock(&ctx->lock);
                     return BM_ERR_METAL;
                 }
                 gpu_ot_flash_p fp2 = {.r_start = 0u,
@@ -6352,7 +6373,7 @@ bm_status bm_gpu_ot_sinkhorn_f32(bm_gpu_ot *ctx, uint32_t n, uint32_t m,
                         st = BM_ERR_GPU;
                 }
                 if (st != BM_OK) {
-                        pthread_mutex_unlock(&ctx->lock);
+                    pthread_mutex_unlock(&ctx->lock);
                     return st;
                 }
 
@@ -6376,7 +6397,7 @@ bm_status bm_gpu_ot_sinkhorn_f32(bm_gpu_ot *ctx, uint32_t n, uint32_t m,
                     fp_h, gp_h, 0u, n, n, m, d, cfg.metric, cfg.eps, cfg.rho,
                     &tc, &ml1, &pmass, cfg.threads);
                 if (st != BM_OK) {
-                        pthread_mutex_unlock(&ctx->lock);
+                    pthread_mutex_unlock(&ctx->lock);
                     return st;
                 }
                 info->transport_cost = tc;
@@ -6415,7 +6436,7 @@ bm_status bm_gpu_ot_sinkhorn_f32(bm_gpu_ot *ctx, uint32_t n, uint32_t m,
                         }
                     }
                     if (st != BM_OK) {
-                                pthread_mutex_unlock(&ctx->lock);
+                        pthread_mutex_unlock(&ctx->lock);
                         return st;
                     }
                     info->sinkhorn_div =
@@ -7093,6 +7114,14 @@ bm_status bm_gpu_ot_barycentric_map_f32(
     double gpu_ns = 0.0;
     st = commit_and_wait_locked(ctx, cb, info != NULL,
                                 info != NULL ? &gpu_ns : NULL);
+    if (st == BM_OK && any_priv) {
+        const gpu_ot_sk_state *hst_chk =
+            (const gpu_ot_sk_state *)ctx->sync_scratch->_sh[OSC_SH_STATE]
+                .contents;
+        if (hst_chk->bad_weights != 0u) {
+            st = BM_ERR_ARG;
+        }
+    }
     if (st == BM_OK && info != NULL) {
         memset(info, 0, sizeof *info);
         info->gpu_ns = gpu_ns;

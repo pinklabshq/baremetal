@@ -1515,6 +1515,16 @@ static void test_hw_parity(id<MTLDevice> dev, id<MTLCommandQueue> q)
         CHECK(fabs(got_i - opt_i) < 1e-3,
               "hw gpu auction int n=%u got=%.3f opt=%.3f", n, got_i, opt_i);
 
+        // Constant cost matrix on GPU (exercises gmx==0 fast path + device barrier)
+        for (uint32_t i = 0u; i < n * n; i++) ((float *)cb.contents)[i] = 7.5f;
+        CHECK(bm_gpu_ot_auction_f32(eng_gpu, n, (__bridge void *)cb,
+                                    (__bridge void *)asgb, NULL, &info) == BM_OK,
+              "hw gpu auction const n=%u", n);
+        CHECK(verify_bijection((const uint32_t *)asgb.contents, n),
+              "hw gpu const bijection n=%u", n);
+        CHECK(fabs(info.total_cost - 7.5 * (double)n) < 1e-3,
+              "hw gpu const cost n=%u got=%.4f", n, info.total_cost);
+
         // NaN rejection on GPU
         if (n >= 2u) {
             ((float *)cb.contents)[n + 1u] = NAN;
@@ -1761,6 +1771,18 @@ static void test_hw_encode_canaries(id<MTLDevice> dev, id<MTLCommandQueue> q)
               (__bridge void *)gb1, off, NULL, 0u, &bad_div) ==
               BM_ERR_UNSUPPORTED,
           "encode divergence rejected");
+    CHECK(bm_gpu_ot_sinkhorn_dense_encode(
+              eng, (__bridge void *)bad_cb, n, m, (__bridge void *)cb_d, off,
+              (__bridge void *)ab, off, (__bridge void *)bb, off,
+              (__bridge void *)fb2, off, (__bridge void *)gb2, off, NULL, 0u,
+              (__bridge void *)ab, off, NULL) == BM_ERR_ARG,
+          "dense encode summary/a overlap rejected");
+    CHECK(bm_gpu_ot_sinkhorn_dense_encode(
+              eng, (__bridge void *)bad_cb, n, m, (__bridge void *)cb_d, off,
+              (__bridge void *)ab, off, (__bridge void *)bb, off,
+              (__bridge void *)fb2, off, (__bridge void *)gb2, off, NULL, 0u,
+              (__bridge void *)bb, off, NULL) == BM_ERR_ARG,
+          "dense encode summary/b overlap rejected");
 
     // Chain ALL 5 _encode APIs in ONE single command buffer!
     // Notably, barycentric_map_encode consumes fb1/gb1 written by sinkhorn_encode!
@@ -2122,6 +2144,41 @@ static void test_hw_private_matrix(id<MTLDevice> dev, id<MTLCommandQueue> q)
         [ecb waitUntilCompleted];
         CHECK(ecb.status == MTLCommandBufferStatusCompleted,
               "priv enc CB completed n=%u", n);
+
+        // 4. Private-buffer invalid weight rejection (simplex + negative weight)
+        if (sz == 0) {
+            float *bad_neg = (float *)malloc((size_t)n * 4u);
+            float *bad_ns = (float *)malloc((size_t)n * 4u);
+            for (uint32_t i = 0u; i < n; i++) {
+                bad_neg[i] = (i == 0u) ? -0.1f : (1.1f / (float)(n - 1u));
+                bad_ns[i] = 0.01f; // sums to 0.37 != 1.0
+            }
+            id<MTLBuffer> ap_neg =
+                make_private_copy(dev, q, bad_neg, (size_t)n * 4u);
+            id<MTLBuffer> ap_ns =
+                make_private_copy(dev, q, bad_ns, (size_t)n * 4u);
+            CHECK(bm_gpu_ot_barycentric_map_f32(
+                      eng_gpu, n, m, d, k, (__bridge void *)xp,
+                      (__bridge void *)yp, (__bridge void *)ap_neg,
+                      (__bridge void *)bp, (__bridge void *)fp,
+                      (__bridge void *)gp, (__bridge void *)vp,
+                      (__bridge void *)tp, &bp_p, NULL) == BM_ERR_ARG,
+                  "priv bary negative weight rejected");
+            CHECK(bm_gpu_ot_sinkhorn_f32(
+                      eng_gpu, n, m, d, (__bridge void *)xp,
+                      (__bridge void *)yp, (__bridge void *)ap_ns,
+                      (__bridge void *)bp, (__bridge void *)fp,
+                      (__bridge void *)gp, &sp, NULL) == BM_ERR_ARG,
+                  "priv flash non-simplex rejected");
+            CHECK(bm_gpu_ot_sinkhorn_dense_f32(
+                      eng_gpu, n, m, (__bridge void *)cp,
+                      (__bridge void *)ap_ns, (__bridge void *)bp,
+                      (__bridge void *)fp, (__bridge void *)gp, NULL, &sp,
+                      NULL) == BM_ERR_ARG,
+                  "priv dense non-simplex rejected");
+            free(bad_neg);
+            free(bad_ns);
+        }
         (void)distb;
     }
 

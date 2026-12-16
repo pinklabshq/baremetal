@@ -3699,10 +3699,11 @@ static void ot_auction_bid_worker(void *vctx, uint32_t tid)
                                   &j1, &v2);
         float p_old = j->price[j1];
         float next_p = p_old + (v2 - v1) + eps;
+        if (!isfinite(next_p)) next_p = FLT_MAX;
         if (!(next_p > p_old)) {
             uint32_t bits;
             memcpy(&bits, &p_old, sizeof bits);
-            bits += 1u;
+            if (bits < 0x7F7FFFFFu) bits += 1u;
             memcpy(&next_p, &bits, sizeof next_p);
         }
         j->row_target[idx] = j1;
@@ -3914,10 +3915,11 @@ bm_status bm_cpu_ot_auction_f32(uint32_t n, const float *c,
                                               &v1, &j1, &v2);
                     float p_old = price[j1];
                     float next_p = p_old + (v2 - v1) + eps;
+                    if (!isfinite(next_p)) next_p = FLT_MAX;
                     if (!(next_p > p_old)) {
                         uint32_t bits;
                         memcpy(&bits, &p_old, sizeof bits);
-                        bits += 1u;
+                        if (bits < 0x7F7FFFFFu) bits += 1u;
                         memcpy(&next_p, &bits, sizeof next_p);
                     }
                     price[j1] = next_p;
