@@ -544,4 +544,14 @@ bm_status vs_fem_prepare(const vs_request *request, vs_pair *pair,
 bm_status vs_tomo_prepare(const vs_request *request, vs_pair *pair,
                           char *message, size_t message_size);
 
+// Whole-machine baremetal Bayesian inference and MCMC cases (single-CB GPU
+// dense-precision MVN HMC, whole-machine Bayesian logistic regression HMC,
+// whole-machine stack-free iterative NUTS, zero-materialization online-tiled
+// GPU SVGD, single-CB Parallel-Tempering MALA on multi-modal GMM, and
+// whole-machine Split-R_hat + Geyer-IPS FFT ESS diagnostics) raced head to
+// head against Apple Accelerate (cblas_sgemm, vDSP_fft, vForce), MPSGraph
+// (L1/L0/exL1/exL0 + .ev), and zero-malloc 10-core GCD baselines.
+bm_status vs_mcmc_prepare(const vs_request *request, vs_pair *pair,
+                          char *message, size_t message_size);
+
 #endif

@@ -369,6 +369,18 @@ typedef struct vs_case {
     "256x256x256x360 384x384x384x360 512x512x256x360 512x512x512x360"
 #define TOMO_GPU_TV3D_SIZES                                                    \
     "128x128x128x20 192x192x192x20 256x256x256x20 384x384x256x15"
+#define MCMC_GPU_HMC_MVN_SIZES                                                 \
+    "2048x64x32x16 4096x64x32x16 4096x128x32x16 8192x128x32x16"
+#define MCMC_HETERO_LOGREG_SIZES                                               \
+    "512x64x4096x10 1024x64x4096x10 1024x128x4096x10 2048x128x4096x10"
+#define MCMC_HETERO_NUTS_SIZES                                                 \
+    "1024x32x16x6 2048x64x16x6 4096x64x16x6 4096x128x16x6"
+#define MCMC_GPU_SVGD_SIZES                                                    \
+    "2048x64x20 4096x64x20 8192x64x15 8192x128x15"
+#define MCMC_GPU_PT_MALA_SIZES                                                 \
+    "256x16x64x64 512x16x64x64 512x32x64x64 1024x16x128x64"
+#define MCMC_HETERO_DIAG_SIZES                                                 \
+    "64x4096x64 64x4096x256 128x4096x256 128x8192x256"
 
 // One line per case. A case on another device brings its own prepare.
 static const vs_case cases[] = {
@@ -1835,6 +1847,38 @@ static const vs_case cases[] = {
      "GCD Chambolle-Pock TV3D",
      "bm_gpu_tomo_tv_denoise_f32 (single-CB 2.5D GPU TV3D)",
      TOMO_GPU_TV3D_SIZES, "16x16x16x8", vs_tomo_prepare},
+    // Whole-machine baremetal Bayesian inference, HMC/NUTS, SVGD, PT-MALA, and
+    // multi-chain convergence diagnostics raced against Apple Accelerate
+    // (cblas_sgemm, vDSP_fft, vForce), MPSGraph (L1/L0/exL1/exL0 + .ev), and
+    // zero-malloc 10-core GCD baselines.
+    {"gpu.mcmc.hmc_mvn.f32",
+     "fastest of Accelerate cblas_sgemm, 10-core GCD, and MPSGraph "
+     "(L1/L0/exL1/exL0 + .ev)",
+     "bm_gpu_mcmc_hmc_f32 (single-CB GPU MVN HMC)", MCMC_GPU_HMC_MVN_SIZES,
+     "128x32x4x4", vs_mcmc_prepare},
+    {"mcmc.hetero.hmc_logreg.f32",
+     "fastest single-device baseline (Accelerate cblas_sgemm + vForce and "
+     "MPSGraph + .ev)",
+     "bm_gpu_mcmc_hmc_f32 (HETERO GPU + Dual-SME2 LogReg HMC)",
+     MCMC_HETERO_LOGREG_SIZES, "64x32x256x4", vs_mcmc_prepare},
+    {"mcmc.hetero.nuts.f32",
+     "fastest of 10-core GCD NUTS, Accelerate cblas_sgemm NUTS, and 1T NUTS",
+     "bm_gpu_mcmc_nuts_f32 (HETERO GPU + 10-core NEON NUTS)",
+     MCMC_HETERO_NUTS_SIZES, "64x32x4x4", vs_mcmc_prepare},
+    {"gpu.mcmc.svgd.f32",
+     "fastest of Accelerate cblas_sgemm + vForce and MPSGraph O(M^2) "
+     "(L1/L0/exL1/exL0 + .ev)",
+     "bm_gpu_mcmc_svgd_f32 (zero-mat tiled GPU SVGD)", MCMC_GPU_SVGD_SIZES,
+     "64x32x4", vs_mcmc_prepare},
+    {"gpu.mcmc.pt_mala.f32",
+     "fastest of 10-core GCD PT-MALA and MPSGraph (L1/L0/exL1/exL0 + .ev)",
+     "bm_gpu_mcmc_pt_mala_f32 (single-CB GPU PT-MALA)", MCMC_GPU_PT_MALA_SIZES,
+     "16x4x16x8", vs_mcmc_prepare},
+    {"mcmc.hetero.diagnostics.f32",
+     "fastest of Accelerate vDSP_fft (10-core/1T) and MPSGraph FFT "
+     "(L1/L0/exL1/exL0 + .ev)",
+     "bm_gpu_mcmc_diagnostics_f32 (HETERO GPU + 10-core NEON FFT)",
+     MCMC_HETERO_DIAG_SIZES, "4x64x16", vs_mcmc_prepare},
 };
 
 #define CASE_COUNT (sizeof cases / sizeof cases[0])
