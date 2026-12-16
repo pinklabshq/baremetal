@@ -479,4 +479,14 @@ bm_status vs_crypto_prepare(const vs_request *request, vs_pair *pair,
 bm_status vs_splat_prepare(const vs_request *request, vs_pair *pair,
                            char *message, size_t message_size);
 
+// Whole-machine baremetal 3D Computational Fluid Dynamics cases (GPU 4-step
+// and whole-machine single-step D3Q19 Lattice-Boltzmann BGK, whole-machine
+// 3D MacCormack velocity advection, GPU 2-V-cycle 3D Geometric Multigrid
+// pressure Poisson, whole-machine 3D divergence + pressure-gradient
+// projection, and single-CB 3D Navier-Stokes Chorin projection step) raced
+// head to head against Apple MPSGraph (L1/L0/exL1/exL0 + .ev) and 1T/10-core
+// GCD reference implementations.
+bm_status vs_cfd_prepare(const vs_request *request, vs_pair *pair,
+                         char *message, size_t message_size);
+
 #endif

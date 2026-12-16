@@ -312,6 +312,11 @@ typedef struct vs_case {
 #define SPLAT_BIN_SORT_SIZES "262144 524288 1048576 2097152"
 #define SPLAT_RASTER_SIZES                                                     \
     "100000x1280x720 250000x1280x720 500000x1920x1080 1000000x1920x1080"
+#define CFD_LBM_SIZES "64x64x64 128x128x64 128x128x128 256x128x128"
+#define CFD_ADVECT_SIZES "64x64x64 128x128x64 128x128x128 256x128x128"
+#define CFD_POISSON_MG_SIZES "64x64x64 128x128x64 128x128x128 256x128x128"
+#define CFD_DIV_PROJ_SIZES "64x64x64 128x128x128 256x128x128 256x256x128"
+#define CFD_NS_STEP_SIZES "64x64x64 128x128x64 128x128x128 256x128x128"
 
 // One line per case. A case on another device brings its own prepare.
 static const vs_case cases[] = {
@@ -1564,6 +1569,38 @@ static const vs_case cases[] = {
      "10-core GCD end-to-end project + radix bin_sort + tiled raster_fwd",
      "bm_gpu_splat_render_f32 (single-CB GPU pipeline)", SPLAT_RASTER_SIZES,
      "2048x128x128", vs_splat_prepare},
+    // Whole-machine baremetal 3D Computational Fluid Dynamics engine:
+    // GPU 4-step and whole-machine single-step D3Q19 Lattice-Boltzmann BGK,
+    // whole-machine 3D MacCormack advection, GPU 2-V-cycle 3D Geometric
+    // Multigrid Poisson, whole-machine 3D divergence + pressure-gradient
+    // projection, and single-CB 3D Navier-Stokes Chorin step raced against
+    // Apple MPSGraph (L1/L0/exL1/exL0 + .ev) and 1T/10-core GCD baselines.
+    {"gpu.cfd.lbm.d3q19.f32",
+     "fastest of 10-core GCD and 1T 4-step D3Q19 LBM BGK",
+     "bm_gpu_cfd_lbm_d3q19_step_f32 (GPU 4-step SoA)", CFD_LBM_SIZES,
+     "16x16x16", vs_cfd_prepare},
+    {"cfd.hetero.lbm.d3q19.f32",
+     "fastest of 10-core GCD and 1T single-step D3Q19 LBM BGK",
+     "bm_gpu_cfd_lbm_d3q19_step_f32 (HETERO GPU + 10-core NEON)",
+     CFD_LBM_SIZES, "16x16x16", vs_cfd_prepare},
+    {"cfd.hetero.advect.f32",
+     "fastest of 10-core GCD and 1T 3D MacCormack velocity advection",
+     "bm_gpu_cfd_advect_f32 (HETERO GPU + 10-core CPU)", CFD_ADVECT_SIZES,
+     "16x16x16", vs_cfd_prepare},
+    {"gpu.cfd.poisson_mg.f32",
+     "fastest passing of 10-core GCD / 1T 2-V-cycle Geometric Multigrid and "
+     "MPSGraph RBGS V-cycle (L1/L0/exL1/exL0 + .ev)",
+     "bm_gpu_cfd_poisson_mg_f32 (GPU 2-V-cycle MG)", CFD_POISSON_MG_SIZES,
+     "16x16x16", vs_cfd_prepare},
+    {"cfd.hetero.divergence.f32",
+     "fastest passing of MPSGraph div+project (L1/L0/exL1/exL0 + .ev), "
+     "10-core GCD, and 1T",
+     "bm_gpu_cfd_divergence+project (HETERO GPU + 10-core NEON)",
+     CFD_DIV_PROJ_SIZES, "16x16x16", vs_cfd_prepare},
+    {"gpu.cfd.ns_step.f32",
+     "fastest of 10-core GCD and 1T 3D Navier-Stokes Chorin step",
+     "bm_gpu_cfd_ns_step_f32 (single-CB GPU Chorin step)", CFD_NS_STEP_SIZES,
+     "16x16x16", vs_cfd_prepare},
 };
 
 #define CASE_COUNT (sizeof cases / sizeof cases[0])
