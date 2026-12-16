@@ -381,6 +381,18 @@ typedef struct vs_case {
     "256x16x64x64 512x16x64x64 512x32x64x64 1024x16x128x64"
 #define MCMC_HETERO_DIAG_SIZES                                                 \
     "64x4096x64 64x4096x256 128x4096x256 128x8192x256"
+#define EM_GPU_YEE_SIZES                                                       \
+    "64x64x64x16 128x128x128x16 192x192x128x8 256x192x128x8"
+#define EM_HETERO_YEE_SIZES                                                    \
+    "96x96x96x1 128x128x128x1 192x192x128x1 256x192x128x1"
+#define EM_GPU_CPML_SIZES                                                      \
+    "64x64x64x16 128x128x128x16 192x192x128x8 256x192x128x8"
+#define EM_GPU_ADE_SIZES                                                       \
+    "64x64x64x16 128x128x128x16 192x192x128x8 256x192x128x8"
+#define EM_GPU_DFT_SIZES                                                       \
+    "128x128x64x16 256x256x32x16 256x256x64x8 512x256x32x8"
+#define EM_HETERO_POYNTING_SIZES                                               \
+    "128x128x64 256x256x32 256x256x64 512x256x64"
 
 // One line per case. A case on another device brings its own prepare.
 static const vs_case cases[] = {
@@ -1879,6 +1891,41 @@ static const vs_case cases[] = {
      "(L1/L0/exL1/exL0 + .ev)",
      "bm_gpu_mcmc_diagnostics_f32 (HETERO GPU + 10-core NEON FFT)",
      MCMC_HETERO_DIAG_SIZES, "4x64x16", vs_mcmc_prepare},
+    // Whole-machine baremetal 3D Yee Maxwell FDTD electromagnetics, uniaxial
+    // CPML absorbing boundaries, Drude-Lorentz ADE dispersion, and running
+    // DFT / Poynting flux engine raced against Apple MPSGraph
+    // (L1/L0/exL1/exL0 + .ev), Accelerate (cblas_sgemm / vDSP), and
+    // zero-malloc 10-core GCD baselines.
+    {"gpu.em.yee.f32",
+     "fastest passing of MPSGraph slice-shift (L1/L0/exL1/exL0 + .ev), "
+     "10-core vDSP/GCD, and 10-core GCD 3D Yee",
+     "bm_gpu_em_fdtd_step_f32 (single-CB 2.5D GPU Yee)", EM_GPU_YEE_SIZES,
+     "16x16x16x4", vs_em_prepare},
+    {"em.hetero.yee.f32",
+     "fastest passing single-device baseline (MPSGraph + .ev, 10-core "
+     "vDSP/GCD, and 10-core GCD 3D Yee)",
+     "bm_gpu_em_fdtd_step_f32 (HETERO Z-slab GPU + 10-core NEON)",
+     EM_HETERO_YEE_SIZES, "16x16x16x1", vs_em_prepare},
+    {"gpu.em.cpml.f32",
+     "fastest passing of MPSGraph compact-psi CPML (L1/L0/exL1/exL0 + .ev) "
+     "and 10-core GCD / 1T CPML",
+     "bm_gpu_em_cpml_step_f32 (single-CB 2.5D GPU CPML)", EM_GPU_CPML_SIZES,
+     "16x16x16x2", vs_em_prepare},
+    {"gpu.em.ade.f32",
+     "fastest passing of MPSGraph 2-pole Drude-Lorentz (L1/L0/exL1/exL0 + "
+     ".ev) and 10-core GCD / 1T ADE",
+     "bm_gpu_em_ade_step_f32 (single-CB 2.5D GPU ADE)", EM_GPU_ADE_SIZES,
+     "16x16x16x2", vs_em_prepare},
+    {"gpu.em.dft.f32",
+     "fastest passing of Accelerate cblas_sgemm, 10-core vDSP/GCD, and "
+     "MPSGraph matmul+add (L1/L0/exL1/exL0 + .ev)",
+     "bm_gpu_em_dft_accum_f32 (8-freq tiled GPU DFT)", EM_GPU_DFT_SIZES,
+     "16x16x8x4", vs_em_prepare},
+    {"em.hetero.poynting.f32",
+     "fastest passing single-device baseline (MPSGraph + .ev, 10-core "
+     "vDSP/GCD, and 10-core GCD Poynting)",
+     "bm_gpu_em_poynting_f32 (HETERO F-slab GPU + 10-core NEON)",
+     EM_HETERO_POYNTING_SIZES, "16x16x8", vs_em_prepare},
 };
 
 #define CASE_COUNT (sizeof cases / sizeof cases[0])

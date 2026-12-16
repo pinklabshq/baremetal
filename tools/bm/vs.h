@@ -554,4 +554,15 @@ bm_status vs_tomo_prepare(const vs_request *request, vs_pair *pair,
 bm_status vs_mcmc_prepare(const vs_request *request, vs_pair *pair,
                           char *message, size_t message_size);
 
+// Whole-machine baremetal 3D Yee Maxwell FDTD electromagnetics, uniaxial CPML
+// absorbing boundaries, Drude-Lorentz ADE dispersion, and running DFT /
+// Poynting flux cases (GPU multi-step and whole-machine Z-slab 3D Yee curl
+// leapfrog, GPU 6-face compact-psi CPML leapfrog, GPU 2-pole Drude-Lorentz ADE
+// dispersive leapfrog, GPU multi-frequency planar running DFT accumulation,
+// and whole-machine complex Poynting vector + flux reduction) raced head to
+// head against Apple MPSGraph (L1/L0/exL1/exL0 + .ev), Accelerate
+// (cblas_sgemm / vDSP), and zero-malloc 10-core GCD baselines.
+bm_status vs_em_prepare(const vs_request *request, vs_pair *pair,
+                        char *message, size_t message_size);
+
 #endif
