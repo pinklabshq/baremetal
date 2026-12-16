@@ -313,7 +313,8 @@ if(NOT CMAKE_C_FLAGS MATCHES "-fsanitize" AND NOT BM_SANITIZE)
             $<TARGET_FILE:test_zk> $<TARGET_FILE:test_gbdt>
             $<TARGET_FILE:test_ot> $<TARGET_FILE:test_seq>
             $<TARGET_FILE:test_fem> $<TARGET_FILE:test_tomo>
-            $<TARGET_FILE:test_mcmc> $<TARGET_FILE:test_em>)
+            $<TARGET_FILE:test_mcmc> $<TARGET_FILE:test_em>
+            $<TARGET_FILE:test_qsim>)
   set_tests_properties(sme_streaming_only PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 # The listings under tests/sme say the check itself works: it must reject SVE
@@ -1347,3 +1348,24 @@ target_link_libraries(test_em PRIVATE
   "-framework Foundation")
 add_test(NAME em_hw COMMAND test_em hw)
 set_tests_properties(em_hw PROPERTIES LABELS hw TIMEOUT 300)
+
+# Whole-machine quantum circuit statevector simulator, fused multi-qubit gate
+# block executor, multi-term Pauli Hamiltonian expectation, Born-rule Philox
+# shot sampler, and exact adjoint-state differentiation checks cover parameter
+# and overlap validation, Bell/GHZ/Toffoli/QFT closed-form analytical proofs,
+# unitarity conservation, exact 2-shift and 4-shift Quantum Parameter-Shift
+# Rule and central finite-difference gradient proofs, Ising/Heisenberg
+# eigenvalues, Born chi-squared and determinism, and 4-thread CPU TSan stress
+# (non-hw); qsim_hw covers Metal GPU parity across all 5 pillars, multi-chunk
+# Born scan, minimal n_qubits = 1..2 and full-slot MTLStorageModePrivate
+# matrix across GPU/AUTO/CPU/HETERO, extreme 0.01/0.99 hetero splits with
+# shape-key recalibration, single-CB 7-encoder chaining with 0xA5 guard
+# canaries at off=8u, and 4-caller shared-handle GPU/HETERO TSan stress.
+bm_add_test(test_qsim SOURCES test_qsim.m)
+target_compile_options(test_qsim PRIVATE
+  $<$<COMPILE_LANGUAGE:OBJC>:-fobjc-arc>)
+target_link_libraries(test_qsim PRIVATE
+  "-framework Metal"
+  "-framework Foundation")
+add_test(NAME qsim_hw COMMAND test_qsim hw)
+set_tests_properties(qsim_hw PROPERTIES LABELS hw TIMEOUT 300)
