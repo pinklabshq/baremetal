@@ -310,7 +310,8 @@ if(NOT CMAKE_C_FLAGS MATCHES "-fsanitize" AND NOT BM_SANITIZE)
             $<TARGET_FILE:test_olap> $<TARGET_FILE:test_tensor>
             $<TARGET_FILE:test_bio> $<TARGET_FILE:test_crypto>
             $<TARGET_FILE:test_splat> $<TARGET_FILE:test_cfd>
-            $<TARGET_FILE:test_zk> $<TARGET_FILE:test_gbdt>)
+            $<TARGET_FILE:test_zk> $<TARGET_FILE:test_gbdt>
+            $<TARGET_FILE:test_ot>)
   set_tests_properties(sme_streaming_only PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 # The listings under tests/sme say the check itself works: it must reject SVE
@@ -1226,3 +1227,23 @@ target_link_libraries(test_gbdt PRIVATE
   "-framework Foundation")
 add_test(NAME gbdt_hw COMMAND test_gbdt hw)
 set_tests_properties(gbdt_hw PROPERTIES LABELS hw TIMEOUT 300)
+
+# Whole-machine Optimal Transport (Flash-Sinkhorn, Dense Sinkhorn, Barycentric
+# Map, Exact 1D & Sliced Wasserstein-p, and Parallel Bertsekas Auction LSAP)
+# checks cover parameter/overlap/non-finite validation, pure-double Sinkhorn
+# marginal conservation and primal-dual optimality parity (balanced, unbalanced
+# KL, geometric annealing, L2^2/L2/Cosine, Feydy debiased divergence), Dirac
+# barycentric identity, exact 1D/multi-D/Gaussian Sliced Wasserstein-p, exact
+# O(N^3) Kuhn-Munkres Hungarian parity, and 4-thread CPU TSan stress (non-hw);
+# ot_hw covers Metal GPU/HETERO/AUTO parity, extreme 0.01/0.99 splits and
+# shape-key recalibration, single-CB composable _encode chaining with 0xA5
+# offset guard canaries, every-slot MTLStorageModePrivate matrix including n=1,
+# and 4-caller shared-handle GPU/HETERO TSan stress.
+bm_add_test(test_ot SOURCES test_ot.m)
+target_compile_options(test_ot PRIVATE
+  $<$<COMPILE_LANGUAGE:OBJC>:-fobjc-arc>)
+target_link_libraries(test_ot PRIVATE
+  "-framework Metal"
+  "-framework Foundation")
+add_test(NAME ot_hw COMMAND test_ot hw)
+set_tests_properties(ot_hw PROPERTIES LABELS hw TIMEOUT 300)
