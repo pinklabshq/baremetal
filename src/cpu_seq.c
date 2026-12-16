@@ -2033,7 +2033,7 @@ static void cpu_crf_worker(void *ctx, uint32_t tid)
 
             for (uint32_t j = 0u; j < K; j++) {
                 if (sum_v[j] > 1e-20f && isfinite(job->col_max[j])) {
-                    a_cur[j] = em[j] + ma + job->col_max[j] + logf(sum_v[j]);
+                    a_cur[j] = ma + ((em[j] + job->col_max[j]) + logf(sum_v[j]));
                 } else {
                     // Exact log-domain fallback under extreme dynamic range.
                     float m = -INFINITY;
@@ -2126,20 +2126,22 @@ static void cpu_crf_worker(void *ctx, uint32_t tid)
                     float ma = neon_row_max_f32(ap, K);
                     if (isfinite(ma)) {
                         const float32x4_t vma = vdupq_n_f32(ma);
-                        const float32x4_t vsh =
-                            vdupq_n_f32(ma + job->a_max - log_z);
+                        const float32x4_t vlz = vdupq_n_f32(log_z);
+                        const float32x4_t vam = vdupq_n_f32(job->a_max);
                         uint32_t k = 0u;
                         for (; k + 4u <= K; k += 4u) {
                             vst1q_f32(
                                 tilde + k,
                                 neon_exp_f32x4(vsubq_f32(vld1q_f32(ap + k), vma)));
-                            vst1q_f32(v_row + k,
-                                      neon_exp_f32x4(
-                                          vaddq_f32(vld1q_f32(eb_row + k), vsh)));
+                            float32x4_t varg = vaddq_f32(
+                                vsubq_f32(vaddq_f32(vld1q_f32(eb_row + k), vma),
+                                          vlz),
+                                vam);
+                            vst1q_f32(v_row + k, neon_exp_f32x4(varg));
                         }
                         for (; k < K; k++) {
                             tilde[k] = expf(ap[k] - ma);
-                            v_row[k] = expf(eb_row[k] + ma + job->a_max - log_z);
+                            v_row[k] = expf(((eb_row[k] + ma) - log_z) + job->a_max);
                         }
                         for (uint32_t i = 0u; i < K; i++) {
                             float ui = tilde[i];
@@ -2228,7 +2230,7 @@ static void cpu_crf_worker(void *ctx, uint32_t tid)
                 }
                 for (uint32_t i = 0u; i < K; i++) {
                     if (sum_v[i] > 1e-20f && isfinite(job->row_max[i])) {
-                        bprv[i] = mb + job->row_max[i] + logf(sum_v[i]);
+                        bprv[i] = mb + (job->row_max[i] + logf(sum_v[i]));
                     } else {
                         float m = -INFINITY;
                         const float *ar = A + (size_t)i * K;
