@@ -43,15 +43,15 @@ bm_cpu_gbdt_predict_packed_rows_range(const bm_gbdt_predict_desc *desc,
 #define GBDT_HETERO_CAL_CALLS 4u
 #define GBDT_HETERO_RATE_WEIGHT 0.5
 #define GBDT_HETERO_SNAP_RATIO 1.35
-#define GBDT_HETERO_OH_CAP_NS 2000000ull
-#define GBDT_HETERO_HYSTERESIS 0.02
+#define GBDT_HETERO_OH_CAP_NS 250000ull
+#define GBDT_HETERO_HYSTERESIS 0.004
 #define GBDT_HETERO_MIN_FRAC 0.20
-#define GBDT_HETERO_MAX_FRAC 0.98
+#define GBDT_HETERO_MAX_FRAC 0.985
 
 #define GBDT_PACKED_MAGIC 0x47424454u
 #define GBDT_PACKED_VERSION 1u
 #define GBDT_PACKED_HEADER_BYTES 64u
-#define GBDT_TRAIN_HIST_BIN_BYTES 24u // ulong g_bits, ulong h_bits, uint c, uint p
+#define GBDT_TRAIN_HIST_BIN_BYTES 24u // float2 g, float2 h, uint c, uint p
 #define GBDT_TRAIN_MAX_HIST_BYTES (64u * 1024u * 1024u)
 
 typedef struct gpu_packed_hdr {
@@ -252,10 +252,9 @@ static const char kGbdtF64CommonMsl[] =
     "\n"
     "static inline float2 two_sum_add(float2 acc, float x) {\n"
     "    float s = acc.x + x;\n"
-    "    if (!isfinite(s)) return float2(s, 0.0f);\n"
     "    float v = s - acc.x;\n"
     "    float e = (acc.x - (s - v)) + (x - v);\n"
-    "    return float2(s, acc.y + e);\n"
+    "    return isfinite(s) ? float2(s, acc.y + e) : float2(s, 0.0f);\n"
     "}\n"
     "\n"
     "static inline float2 two_sum_merge(float2 a, float2 b) {\n"
@@ -265,6 +264,89 @@ static const char kGbdtF64CommonMsl[] =
     "    float s = r.x + r.y;\n"
     "    if (!isfinite(s)) return float2(s, 0.0f);\n"
     "    return float2(s, r.y - (s - r.x));\n"
+    "}\n"
+    "\n"
+    "// Hardware FP32 48-bit double-float arithmetic (exact under MTLMathModeSafe).\n"
+    "static inline float2 df_quick_two_sum(float a, float b) {\n"
+    "    float s = a + b;\n"
+    "    if (!isfinite(s)) return float2(s, 0.0f);\n"
+    "    return float2(s, b - (s - a));\n"
+    "}\n"
+    "\n"
+    "static inline float2 df_two_sum(float a, float b) {\n"
+    "    float s = a + b;\n"
+    "    if (!isfinite(s)) return float2(s, 0.0f);\n"
+    "    float v = s - a;\n"
+    "    return float2(s, (a - (s - v)) + (b - v));\n"
+    "}\n"
+    "\n"
+    "static inline float2 df_add(float2 a, float2 b) {\n"
+    "    float2 s = df_two_sum(a.x, b.x);\n"
+    "    if (!isfinite(s.x)) return s;\n"
+    "    float2 t = df_two_sum(a.y, b.y);\n"
+    "    s.y += t.x;\n"
+    "    s = df_quick_two_sum(s.x, s.y);\n"
+    "    s.y += t.y;\n"
+    "    return df_quick_two_sum(s.x, s.y);\n"
+    "}\n"
+    "\n"
+    "static inline float2 df_sub(float2 a, float2 b) {\n"
+    "    return df_add(a, float2(-b.x, -b.y));\n"
+    "}\n"
+    "\n"
+    "static inline float2 df_two_prod(float a, float b) {\n"
+    "    float p = a * b;\n"
+    "    if (!isfinite(p)) return float2(p, 0.0f);\n"
+    "    return float2(p, fma(a, b, -p));\n"
+    "}\n"
+    "\n"
+    "static inline float2 df_mul(float2 a, float2 b) {\n"
+    "    float2 p = df_two_prod(a.x, b.x);\n"
+    "    if (!isfinite(p.x)) return p;\n"
+    "    p.y += fma(a.x, b.y, a.y * b.x);\n"
+    "    return df_quick_two_sum(p.x, p.y);\n"
+    "}\n"
+    "\n"
+    "static inline float2 df_div(float2 a, float2 b) {\n"
+    "    float q1 = a.x / b.x;\n"
+    "    if (!isfinite(q1)) return float2(q1, 0.0f);\n"
+    "    float2 r = df_sub(a, df_mul(b, float2(q1, 0.0f)));\n"
+    "    float q2 = r.x / b.x;\n"
+    "    return df_quick_two_sum(q1, q2);\n"
+    "}\n"
+    "\n"
+    "static inline bool df_gt(float2 a, float2 b) {\n"
+    "    return (a.x > b.x) || (a.x == b.x && a.y > b.y);\n"
+    "}\n"
+    "\n"
+    "static inline bool df_ge(float2 a, float2 b) {\n"
+    "    return (a.x > b.x) || (a.x == b.x && a.y >= b.y);\n"
+    "}\n"
+    "\n"
+    "static inline float2 df_soft_thresh(float2 g, float2 alp) {\n"
+    "    if (df_gt(g, alp)) return df_sub(g, alp);\n"
+    "    float2 na = float2(-alp.x, -alp.y);\n"
+    "    if (df_gt(na, g)) return df_add(g, alp);\n"
+    "    return float2(0.0f, 0.0f);\n"
+    "}\n"
+    "\n"
+    "static inline float2 df_leaf_weight(float2 g, float2 h, float2 lam, float2 alp) {\n"
+    "    float2 denom = df_add(h, lam);\n"
+    "    if (!df_gt(denom, float2(0.0f, 0.0f))) return float2(0.0f, 0.0f);\n"
+    "    float2 st = df_soft_thresh(g, alp);\n"
+    "    if (st.x == 0.0f && st.y == 0.0f) return float2(0.0f, 0.0f);\n"
+    "    float2 w = df_div(st, denom);\n"
+    "    return float2(-w.x, -w.y);\n"
+    "}\n"
+    "\n"
+    "static inline float2 df_leaf_score(float2 g, float2 h, float2 lam, float2 alp) {\n"
+    "    float2 denom = df_add(h, lam);\n"
+    "    if (!df_gt(denom, float2(0.0f, 0.0f))) return float2(0.0f, 0.0f);\n"
+    "    float2 st = df_soft_thresh(g, alp);\n"
+    "    if (st.x == 0.0f && st.y == 0.0f) return float2(0.0f, 0.0f);\n"
+    "    float2 q = df_div(st, denom);\n"
+    "    float2 p = df_mul(st, q);\n"
+    "    return float2(0.5f * p.x, 0.5f * p.y);\n"
     "}\n"
     "\n"
     "static inline ulong f32_to_f64_bits(float x) {\n"
@@ -649,9 +731,9 @@ static NSString *gbdt_core_metal_source(void)
         "    }\n"
         "}\n"
         "\n"
-        "// 256-bin histogram Pass 1: 4 private SIMDgroup banks (128T, 12.5 KiB TG)\n"
-        "// + in-TG bucket scatter + exact 48-bit register TwoSum (zero global atomics,\n"
-        "// zero atomic_float). tgid.x = feature offset (shared L2 hit on grad/hess).\n"
+        "// 256-bin histogram Pass 1: 128T (4 private SIMDgroup banks, zero bank\n"
+        "// sharing, 12.5 KiB TG = high occupancy) + 1024-sample bucket-scatter +\n"
+        "// branchless 48-bit TwoSum (zero global atomics, zero atomic_float).\n"
         "kernel void gbdt_hist_pass1(\n"
         "    device const uchar *x_bin_col [[buffer(0)]],\n"
         "    device const float *grad [[buffer(1)]],\n"
@@ -666,7 +748,7 @@ static NSString *gbdt_core_metal_source(void)
         "    uint f = P.f_start + lf;\n"
         "    uint sg = lid >> 5, ln = lid & 31u;\n"
         "    uint bank = sg * 256u;\n"
-        "    uint b0 = lid * 2u, b1 = b0 + 1u;\n"
+        "    uint b0 = lid, b1 = lid + 128u;\n"
         "    float2 rg0 = float2(0.0f, 0.0f), rh0 = float2(0.0f, 0.0f);\n"
         "    float2 rg1 = float2(0.0f, 0.0f), rh1 = float2(0.0f, 0.0f);\n"
         "    uint rc0 = 0u, rc1 = 0u;\n"
@@ -692,21 +774,18 @@ static NSString *gbdt_core_metal_source(void)
         "        if (lid == 0u) atomic_store_explicit(&heavy_n, 0u, memory_order_relaxed);\n"
         "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
         "\n"
-        "        ushort rb[8];\n"
-        "        ushort rpos[8];\n"
+        "        ushort rb[8], rpos[8];\n"
         "        float gv[8], hv[8];\n"
         "        if (P.has_idx == 0u) {\n"
         "            if (tbase + 1024u <= hi) {\n"
         "                uint base_i = tbase + lid * 4u;\n"
-        "                device const packed_uchar4 *c4a = (device const packed_uchar4 *)(col + base_i);\n"
-        "                device const packed_float4 *g4a = (device const packed_float4 *)(grad + base_i);\n"
-        "                device const packed_float4 *h4a = (device const packed_float4 *)(hess + base_i);\n"
-        "                uchar4 ba = uchar4(c4a[0]); float4 ga = float4(g4a[0]); float4 ha = float4(h4a[0]);\n"
+        "                uchar4 ba = uchar4(((device const packed_uchar4 *)(col + base_i))[0]);\n"
+        "                float4 ga = float4(((device const packed_float4 *)(grad + base_i))[0]);\n"
+        "                float4 ha = float4(((device const packed_float4 *)(hess + base_i))[0]);\n"
         "                uint base_b = base_i + 512u;\n"
-        "                device const packed_uchar4 *c4b = (device const packed_uchar4 *)(col + base_b);\n"
-        "                device const packed_float4 *g4b = (device const packed_float4 *)(grad + base_b);\n"
-        "                device const packed_float4 *h4b = (device const packed_float4 *)(hess + base_b);\n"
-        "                uchar4 bb = uchar4(c4b[0]); float4 gb = float4(g4b[0]); float4 hb = float4(h4b[0]);\n"
+        "                uchar4 bb = uchar4(((device const packed_uchar4 *)(col + base_b))[0]);\n"
+        "                float4 gb = float4(((device const packed_float4 *)(grad + base_b))[0]);\n"
+        "                float4 hb = float4(((device const packed_float4 *)(hess + base_b))[0]);\n"
         "                rb[0]=ba.x; gv[0]=ga.x; hv[0]=ha.x; rb[1]=ba.y; gv[1]=ga.y; hv[1]=ha.y;\n"
         "                rb[2]=ba.z; gv[2]=ga.z; hv[2]=ha.z; rb[3]=ba.w; gv[3]=ga.w; hv[3]=ha.w;\n"
         "                rb[4]=bb.x; gv[4]=gb.x; hv[4]=hb.x; rb[5]=bb.y; gv[5]=gb.y; hv[5]=hb.y;\n"
@@ -721,9 +800,7 @@ static NSString *gbdt_core_metal_source(void)
         "                        uint bv = uint(col[idx]);\n"
         "                        rb[w] = ushort(bv); gv[w] = grad[idx]; hv[w] = hess[idx];\n"
         "                        rpos[w] = ushort(atomic_fetch_add_explicit(&tg_cnt[bank + bv], 1u, memory_order_relaxed));\n"
-        "                    } else {\n"
-        "                        rb[w] = 256u; gv[w] = 0.0f; hv[w] = 0.0f; rpos[w] = 0u;\n"
-        "                    }\n"
+        "                    } else { rb[w] = 256u; gv[w] = 0.0f; hv[w] = 0.0f; rpos[w] = 0u; }\n"
         "                }\n"
         "            }\n"
         "        } else {\n"
@@ -735,12 +812,8 @@ static NSString *gbdt_core_metal_source(void)
         "                        uint bv = uint(col[row]);\n"
         "                        rb[w] = ushort(bv); gv[w] = grad[row]; hv[w] = hess[row];\n"
         "                        rpos[w] = ushort(atomic_fetch_add_explicit(&tg_cnt[bank + bv], 1u, memory_order_relaxed));\n"
-        "                    } else {\n"
-        "                        rb[w] = 256u; gv[w] = 0.0f; hv[w] = 0.0f; rpos[w] = 0u;\n"
-        "                    }\n"
-        "                } else {\n"
-        "                    rb[w] = 256u; gv[w] = 0.0f; hv[w] = 0.0f; rpos[w] = 0u;\n"
-        "                }\n"
+        "                    } else { rb[w] = 256u; gv[w] = 0.0f; hv[w] = 0.0f; rpos[w] = 0u; }\n"
+        "                } else { rb[w] = 256u; gv[w] = 0.0f; hv[w] = 0.0f; rpos[w] = 0u; }\n"
         "            }\n"
         "        }\n"
         "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
@@ -793,6 +866,7 @@ static NSString *gbdt_core_metal_source(void)
         "            }\n"
         "        }\n"
         "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "        uint hn = atomic_load_explicit(&heavy_n, memory_order_relaxed);\n"
         "\n"
         "        if (tot0 > 0u && tot0 <= 64u) {\n"
         "            rc0 += tot0;\n"
@@ -808,8 +882,6 @@ static NSString *gbdt_core_metal_source(void)
         "                rh1 = two_sum_add(rh1, tg_h[base1 + j]);\n"
         "            }\n"
         "        }\n"
-        "\n"
-        "        uint hn = atomic_load_explicit(&heavy_n, memory_order_relaxed);\n"
         "        for (uint h = 0u; h < hn; h++) {\n"
         "            uint hb_id = heavy_b[h], hc = heavy_c[h], hbase = heavy_base[h];\n"
         "            float2 lg = float2(0.0f, 0.0f), lh = float2(0.0f, 0.0f);\n"
@@ -846,7 +918,7 @@ static NSString *gbdt_core_metal_source(void)
         "    parts[pout + b1] = hp1;\n"
         "}\n"
         "\n"
-        "// Pass 2: Exact f64-widened merge across threadgroup partials.\n"
+        "// Pass 2: Hardware 48-bit double-float merge across threadgroup partials.\n"
         "kernel void gbdt_hist_merge(\n"
         "    device const HistPart *parts [[buffer(0)]],\n"
         "    device HistBin *hist_out [[buffer(1)]],\n"
@@ -854,18 +926,18 @@ static NSString *gbdt_core_metal_source(void)
         "    uint lf [[threadgroup_position_in_grid]],\n"
         "    uint b [[thread_index_in_threadgroup]]) {\n"
         "    if (lf >= P.f_count) return;\n"
-        "    ulong sg = 0ull, sh = 0ull;\n"
+        "    float2 sg = float2(0.0f, 0.0f), sh = float2(0.0f, 0.0f);\n"
         "    uint sc = 0u;\n"
         "    for (uint t = 0u; t < P.n_tiles; t++) {\n"
         "        HistPart hp = parts[(ulong(t) * P.f_count + lf) * 256ul + b];\n"
-        "        sg = f64_add_bits(sg, two_sum_to_f64(float2(hp.g_hi, hp.g_lo)));\n"
-        "        sh = f64_add_bits(sh, two_sum_to_f64(float2(hp.h_hi, hp.h_lo)));\n"
+        "        sg = df_add(sg, float2(hp.g_hi, hp.g_lo));\n"
+        "        sh = df_add(sh, float2(hp.h_hi, hp.h_lo));\n"
         "        sc += hp.count;\n"
         "    }\n"
         "    uint f = P.f_start + lf;\n"
         "    HistBin hb;\n"
-        "    hb.sum_g = f64_to_f32(sg);\n"
-        "    hb.sum_h = f64_to_f32(sh);\n"
+        "    hb.sum_g = sg.x + sg.y;\n"
+        "    hb.sum_h = sh.x + sh.y;\n"
         "    hb.count = sc;\n"
         "    hb.reserved = 0u;\n"
         "    hist_out[ulong(f) * 256ul + b] = hb;\n"
@@ -896,13 +968,13 @@ static NSString *gbdt_core_metal_source(void)
         "    hout[gid] = o;\n"
         "}\n"
         "\n"
-        "// Exact IEEE-754 f64 regularized best-split finder (1 TG = 128T per node).\n"
-        "static inline bool split_better(ulong g1, int f1, uint b1, uint dl1,\n"
-        "                                ulong g2, int f2, uint b2, uint dl2) {\n"
+        "// Hardware 48-bit double-float regularized best-split finder (1 TG = 128T per node).\n"
+        "static inline bool split_better(float2 g1, int f1, uint b1, uint dl1,\n"
+        "                                float2 g2, int f2, uint b2, uint dl2) {\n"
         "    if (f1 < 0) return false;\n"
         "    if (f2 < 0) return true;\n"
-        "    if (f64_gt(g1, g2)) return true;\n"
-        "    if (f64_gt(g2, g1)) return false;\n"
+        "    if (df_gt(g1, g2)) return true;\n"
+        "    if (df_gt(g2, g1)) return false;\n"
         "    if (f1 != f2) return f1 < f2;\n"
         "    if (b1 != b2) return b1 < b2;\n"
         "    return dl1 > dl2;\n"
@@ -916,81 +988,84 @@ static NSString *gbdt_core_metal_source(void)
         "    uint node [[threadgroup_position_in_grid]],\n"
         "    uint lid [[thread_index_in_threadgroup]]) {\n"
         "    if (node >= P.n_nodes) return;\n"
-        "    ulong lam = f32_to_f64_bits(P.reg_lambda);\n"
-        "    ulong alp = f32_to_f64_bits(P.reg_alpha);\n"
-        "    ulong mcw = f32_to_f64_bits(P.min_child_weight);\n"
-        "    ulong gam = f32_to_f64_bits(P.min_split_gain);\n"
+        "    float2 lam = float2(P.reg_lambda, 0.0f);\n"
+        "    float2 alp = float2(P.reg_alpha, 0.0f);\n"
+        "    float2 mcw = float2(P.min_child_weight, 0.0f);\n"
+        "    float2 gam = float2(P.min_split_gain, 0.0f);\n"
+        "    float2 z0 = float2(0.0f, 0.0f);\n"
         "    uint mcs = P.min_child_samples;\n"
         "    device const HistBin *nh = hist + ulong(node) * ulong(P.n_features) * 256ul;\n"
         "\n"
         "    int best_f = -1;\n"
         "    uint best_b = 0u, best_dl = 1u;\n"
-        "    ulong best_gain = 0ull, best_lw = 0ull, best_rw = 0ull;\n"
-        "    ulong local_pw = 0ull;\n"
+        "    float2 best_gain = z0, best_lw = z0, best_rw = z0;\n"
+        "    float2 local_pw = z0;\n"
         "    uint local_pw_f = 0xFFFFFFFFu;\n"
         "\n"
         "    for (uint f = lid; f < P.n_features; f += 128u) {\n"
         "        if (P.has_mask != 0u && fmask[f] == 0u) continue;\n"
         "        device const HistBin *hb = nh + ulong(f) * 256ul;\n"
-        "        ulong g_fin = 0ull, h_fin = 0ull;\n"
+        "        float2 g_fin = z0, h_fin = z0;\n"
         "        uint c_fin = 0u;\n"
         "        for (uint b = 0u; b < 255u; b++) {\n"
-        "            g_fin = f64_add_bits(g_fin, f32_to_f64_bits(hb[b].sum_g));\n"
-        "            h_fin = f64_add_bits(h_fin, f32_to_f64_bits(hb[b].sum_h));\n"
+        "            g_fin = two_sum_add(g_fin, hb[b].sum_g);\n"
+        "            h_fin = two_sum_add(h_fin, hb[b].sum_h);\n"
         "            c_fin += hb[b].count;\n"
         "        }\n"
-        "        ulong g_miss = f32_to_f64_bits(hb[255].sum_g);\n"
-        "        ulong h_miss = f32_to_f64_bits(hb[255].sum_h);\n"
+        "        g_fin = df_quick_two_sum(g_fin.x, g_fin.y);\n"
+        "        h_fin = df_quick_two_sum(h_fin.x, h_fin.y);\n"
+        "        float2 g_miss = float2(hb[255].sum_g, 0.0f);\n"
+        "        float2 h_miss = float2(hb[255].sum_h, 0.0f);\n"
         "        uint c_miss = hb[255].count;\n"
-        "        ulong g_tot = f64_add_bits(g_fin, g_miss);\n"
-        "        ulong h_tot = f64_add_bits(h_fin, h_miss);\n"
+        "        float2 g_tot = df_add(g_fin, g_miss);\n"
+        "        float2 h_tot = df_add(h_fin, h_miss);\n"
         "        if (local_pw_f == 0xFFFFFFFFu) {\n"
-        "            local_pw = f64_leaf_weight(g_tot, h_tot, lam, alp);\n"
+        "            local_pw = df_leaf_weight(g_tot, h_tot, lam, alp);\n"
         "            local_pw_f = f;\n"
         "        }\n"
-        "        ulong p_score = f64_leaf_score(g_tot, h_tot, lam, alp);\n"
-        "        ulong g0 = 0ull, h0 = 0ull;\n"
+        "        float2 p_score = df_leaf_score(g_tot, h_tot, lam, alp);\n"
+        "        float2 g0 = z0, h0 = z0;\n"
         "        uint c0 = 0u;\n"
         "        for (uint b = 0u; b < 255u; b++) {\n"
-        "            g0 = f64_add_bits(g0, f32_to_f64_bits(hb[b].sum_g));\n"
-        "            h0 = f64_add_bits(h0, f32_to_f64_bits(hb[b].sum_h));\n"
+        "            g0 = df_add(g0, float2(hb[b].sum_g, 0.0f));\n"
+        "            h0 = df_add(h0, float2(hb[b].sum_h, 0.0f));\n"
         "            c0 += hb[b].count;\n"
-        "            ulong g1 = f64_sub_bits(g_fin, g0);\n"
-        "            ulong h1 = f64_sub_bits(h_fin, h0);\n"
+        "            float2 g1 = df_sub(g_fin, g0);\n"
+        "            float2 h1 = df_sub(h_fin, h0);\n"
         "            uint c1 = c_fin - c0;\n"
         "            if (b < 254u) {\n"
         "                uint cl = c0 + c_miss, cr = c1;\n"
-        "                ulong hl = f64_add_bits(h0, h_miss), hr = h1;\n"
-        "                if (cl >= mcs && cr >= mcs && f64_ge(hl, mcw) && f64_ge(hr, mcw)) {\n"
-        "                    ulong gl = f64_add_bits(g0, g_miss), gr = g1;\n"
-        "                    ulong sc = f64_add_bits(f64_leaf_score(gl, hl, lam, alp),\n"
-        "                                            f64_leaf_score(gr, hr, lam, alp));\n"
-        "                    ulong gain = f64_sub_bits(f64_sub_bits(sc, p_score), gam);\n"
-        "                    if (f64_gt(gain, 0ull) && split_better(gain, int(f), b, 1u, best_gain, best_f, best_b, best_dl)) {\n"
+        "                float2 hl = df_add(h0, h_miss), hr = h1;\n"
+        "                if (cl >= mcs && cr >= mcs && df_ge(hl, mcw) && df_ge(hr, mcw)) {\n"
+        "                    float2 gl = df_add(g0, g_miss), gr = g1;\n"
+        "                    float2 sc = df_add(df_leaf_score(gl, hl, lam, alp),\n"
+        "                                       df_leaf_score(gr, hr, lam, alp));\n"
+        "                    float2 gain = df_sub(df_sub(sc, p_score), gam);\n"
+        "                    if (df_gt(gain, z0) && split_better(gain, int(f), b, 1u, best_gain, best_f, best_b, best_dl)) {\n"
         "                        best_gain = gain; best_f = int(f); best_b = b; best_dl = 1u;\n"
-        "                        best_lw = f64_leaf_weight(gl, hl, lam, alp);\n"
-        "                        best_rw = f64_leaf_weight(gr, hr, lam, alp);\n"
+        "                        best_lw = df_leaf_weight(gl, hl, lam, alp);\n"
+        "                        best_rw = df_leaf_weight(gr, hr, lam, alp);\n"
         "                    }\n"
         "                }\n"
         "            }\n"
         "            if (c_miss > 0u) {\n"
         "                uint cl = c0, cr = c1 + c_miss;\n"
-        "                ulong hl = h0, hr = f64_add_bits(h1, h_miss);\n"
-        "                if (cl >= mcs && cr >= mcs && f64_ge(hl, mcw) && f64_ge(hr, mcw)) {\n"
-        "                    ulong gl = g0, gr = f64_add_bits(g1, g_miss);\n"
-        "                    ulong sc = f64_add_bits(f64_leaf_score(gl, hl, lam, alp),\n"
-        "                                            f64_leaf_score(gr, hr, lam, alp));\n"
-        "                    ulong gain = f64_sub_bits(f64_sub_bits(sc, p_score), gam);\n"
-        "                    if (f64_gt(gain, 0ull) && split_better(gain, int(f), b, 0u, best_gain, best_f, best_b, best_dl)) {\n"
+        "                float2 hl = h0, hr = df_add(h1, h_miss);\n"
+        "                if (cl >= mcs && cr >= mcs && df_ge(hl, mcw) && df_ge(hr, mcw)) {\n"
+        "                    float2 gl = g0, gr = df_add(g1, g_miss);\n"
+        "                    float2 sc = df_add(df_leaf_score(gl, hl, lam, alp),\n"
+        "                                       df_leaf_score(gr, hr, lam, alp));\n"
+        "                    float2 gain = df_sub(df_sub(sc, p_score), gam);\n"
+        "                    if (df_gt(gain, z0) && split_better(gain, int(f), b, 0u, best_gain, best_f, best_b, best_dl)) {\n"
         "                        best_gain = gain; best_f = int(f); best_b = b; best_dl = 0u;\n"
-        "                        best_lw = f64_leaf_weight(gl, hl, lam, alp);\n"
-        "                        best_rw = f64_leaf_weight(gr, hr, lam, alp);\n"
+        "                        best_lw = df_leaf_weight(gl, hl, lam, alp);\n"
+        "                        best_rw = df_leaf_weight(gr, hr, lam, alp);\n"
         "                    }\n"
         "                }\n"
         "            }\n"
         "        }\n"
         "    }\n"
-        "    threadgroup ulong s_gain[128], s_lw[128], s_rw[128], s_pw[128];\n"
+        "    threadgroup float2 s_gain[128], s_lw[128], s_rw[128], s_pw[128];\n"
         "    threadgroup int s_f[128];\n"
         "    threadgroup uint s_b[128], s_dl[128], s_pwf[128];\n"
         "    s_gain[lid] = best_gain; s_lw[lid] = best_lw; s_rw[lid] = best_rw;\n"
@@ -1015,14 +1090,14 @@ static NSString *gbdt_core_metal_source(void)
         "        SplitRes sr;\n"
         "        if (s_f[0] >= 0) {\n"
         "            sr.feature = s_f[0]; sr.bin = s_b[0]; sr.default_left = s_dl[0]; sr.valid = 1u;\n"
-        "            sr.gain = f64_to_f32(s_gain[0]);\n"
-        "            sr.left_weight = f64_to_f32(s_lw[0]);\n"
-        "            sr.right_weight = f64_to_f32(s_rw[0]);\n"
-        "            sr.parent_weight = f64_to_f32(s_pw[0]);\n"
+        "            sr.gain = s_gain[0].x + s_gain[0].y;\n"
+        "            sr.left_weight = s_lw[0].x + s_lw[0].y;\n"
+        "            sr.right_weight = s_rw[0].x + s_rw[0].y;\n"
+        "            sr.parent_weight = s_pw[0].x + s_pw[0].y;\n"
         "        } else {\n"
         "            sr.feature = -1; sr.bin = 0u; sr.default_left = 1u; sr.valid = 0u;\n"
         "            sr.gain = 0.0f; sr.left_weight = 0.0f; sr.right_weight = 0.0f;\n"
-        "            sr.parent_weight = f64_to_f32(s_pw[0]);\n"
+        "            sr.parent_weight = s_pw[0].x + s_pw[0].y;\n"
         "        }\n"
         "        out[node] = sr;\n"
         "    }\n"
@@ -1179,9 +1254,19 @@ static NSString *gbdt_train_predict_metal_source(void)
         "    float min_child_weight, min_split_gain;\n"
         "};\n"
         "struct TrainHistBin {\n"
-        "    ulong g_bits;\n"
-        "    ulong h_bits;\n"
+        "    float2 g;\n"
+        "    float2 h;\n"
         "    uint count;\n"
+        "    uint pad0;\n"
+        "};\n"
+        "struct FeatSplit {\n"
+        "    float2 gain;\n"
+        "    float2 lw;\n"
+        "    float2 rw;\n"
+        "    float2 pw;\n"
+        "    uint bin;\n"
+        "    uint dl;\n"
+        "    uint valid;\n"
         "    uint pad0;\n"
         "};\n"
         "struct HistPart {\n"
@@ -1205,12 +1290,12 @@ static NSString *gbdt_train_predict_metal_source(void)
         "struct FlatNode { float val; uint meta; };\n"
         "struct GenNode { float val; uint meta; int left; int right; };\n"
         "\n"
-        "static inline bool tr_split_better(ulong g1, int f1, uint b1, uint dl1,\n"
-        "                                   ulong g2, int f2, uint b2, uint dl2) {\n"
+        "static inline bool tr_split_better(float2 g1, int f1, uint b1, uint dl1,\n"
+        "                                   float2 g2, int f2, uint b2, uint dl2) {\n"
         "    if (f1 < 0) return false;\n"
         "    if (f2 < 0) return true;\n"
-        "    if (f64_gt(g1, g2)) return true;\n"
-        "    if (f64_gt(g2, g1)) return false;\n"
+        "    if (df_gt(g1, g2)) return true;\n"
+        "    if (df_gt(g2, g1)) return false;\n"
         "    if (f1 != f2) return f1 < f2;\n"
         "    if (b1 != b2) return b1 < b2;\n"
         "    return dl1 > dl2;\n"
@@ -1332,7 +1417,7 @@ static NSString *gbdt_train_predict_metal_source(void)
         "    }\n"
         "}\n"
         "\n"
-        "// Batched 4-bank SIMDgroup bucket-scatter + TwoSum histogram for all small nodes.\n"
+        "// Batched 128T (4 private SIMDgroup banks, 12.5 KiB TG) bucket-scatter + TwoSum.\n"
         "kernel void gbdt_train_hist_batch(\n"
         "    device const uchar *x_bin_col [[buffer(0)]],\n"
         "    device const float2 *gh [[buffer(1)]],\n"
@@ -1351,7 +1436,7 @@ static NSString *gbdt_train_predict_metal_source(void)
         "    uint lo = jb.y, hi = jb.z;\n"
         "    uint sg = lid >> 5, ln = lid & 31u;\n"
         "    uint bank = sg * 256u;\n"
-        "    uint b0 = lid * 2u, b1 = b0 + 1u;\n"
+        "    uint b0 = lid, b1 = lid + 128u;\n"
         "    float2 rg0 = float2(0.0f, 0.0f), rh0 = float2(0.0f, 0.0f);\n"
         "    float2 rg1 = float2(0.0f, 0.0f), rh1 = float2(0.0f, 0.0f);\n"
         "    uint rc0 = 0u, rc1 = 0u;\n"
@@ -1459,6 +1544,7 @@ static NSString *gbdt_train_predict_metal_source(void)
         "            }\n"
         "        }\n"
         "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "        uint hn = atomic_load_explicit(&heavy_n, memory_order_relaxed);\n"
         "\n"
         "        if (tot0 > 0u && tot0 <= 64u) {\n"
         "            rc0 += tot0;\n"
@@ -1474,7 +1560,6 @@ static NSString *gbdt_train_predict_metal_source(void)
         "                rh1 = two_sum_add(rh1, tg_h[base1 + j]);\n"
         "            }\n"
         "        }\n"
-        "        uint hn = atomic_load_explicit(&heavy_n, memory_order_relaxed);\n"
         "        for (uint h = 0u; h < hn; h++) {\n"
         "            uint hb_id = heavy_b[h], hc = heavy_c[h], hbase = heavy_base[h];\n"
         "            float2 lg = float2(0.0f, 0.0f), lh = float2(0.0f, 0.0f);\n"
@@ -1511,7 +1596,7 @@ static NSString *gbdt_train_predict_metal_source(void)
         "    parts[pout + b1] = hp1;\n"
         "}\n"
         "\n"
-        "// Merges partials into exact IEEE-754 f64 internal node histograms.\n"
+        "// Merges partials into hardware 48-bit double-float internal node histograms.\n"
         "kernel void gbdt_train_hist_merge(\n"
         "    device const HistPart *parts [[buffer(0)]],\n"
         "    device const uchar *tmask [[buffer(1)]],\n"
@@ -1525,13 +1610,13 @@ static NSString *gbdt_train_predict_metal_source(void)
         "    if (f >= P.n_features || loc >= k_cur) return;\n"
         "    uint2 sp = small_spans[loc];\n"
         "    if (sp.x >= sp.y) return;\n"
-        "    ulong sg = 0ull, sh = 0ull;\n"
+        "    float2 sg = float2(0.0f, 0.0f), sh = float2(0.0f, 0.0f);\n"
         "    uint sc = 0u;\n"
         "    if (tmask[f] != 0u) {\n"
         "        for (uint c = sp.x; c < sp.y; c++) {\n"
         "            HistPart hp = parts[(ulong(c) * P.n_features + f) * 256ul + b];\n"
-        "            sg = f64_add_bits(sg, two_sum_to_f64(float2(hp.g_hi, hp.g_lo)));\n"
-        "            sh = f64_add_bits(sh, two_sum_to_f64(float2(hp.h_hi, hp.h_lo)));\n"
+        "            sg = df_add(sg, float2(hp.g_hi, hp.g_lo));\n"
+        "            sh = df_add(sh, float2(hp.h_hi, hp.h_lo));\n"
         "            sc += hp.count;\n"
         "        }\n"
         "    }\n"
@@ -1539,7 +1624,7 @@ static NSString *gbdt_train_predict_metal_source(void)
         "    hist_cur[(ulong(loc) * P.n_features + f) * 256ul + b] = tb;\n"
         "}\n"
         "\n"
-        "// Exact f64 sibling subtraction H[large] = H[parent] - H[small].\n"
+        "// Hardware 48-bit double-float sibling subtraction H[large] = H[parent] - H[small].\n"
         "kernel void gbdt_train_hist_sub(\n"
         "    device const TrainHistBin *hist_prev [[buffer(0)]],\n"
         "    device const uchar *tmask [[buffer(1)]],\n"
@@ -1557,16 +1642,155 @@ static NSString *gbdt_train_predict_metal_source(void)
         "    TrainHistBin hp = hist_prev[(ulong(sp.x) * P.n_features + f) * 256ul + b];\n"
         "    TrainHistBin hs = hist_cur[(ulong(sp.y) * P.n_features + f) * 256ul + b];\n"
         "    TrainHistBin hl;\n"
-        "    hl.g_bits = f64_sub_bits(hp.g_bits, hs.g_bits);\n"
-        "    hl.h_bits = f64_sub_bits(hp.h_bits, hs.h_bits);\n"
+        "    hl.g = df_sub(hp.g, hs.g);\n"
+        "    hl.h = df_sub(hp.h, hs.h);\n"
         "    hl.count = (hp.count >= hs.count) ? (hp.count - hs.count) : 0u;\n"
         "    hl.pad0 = 0u;\n"
         "    hist_cur[(ulong(sp.z) * P.n_features + f) * 256ul + b] = hl;\n"
         "}\n"
         "\n"
-        "// Exact f64 split finder for all active nodes at depth d (writes directly to model).\n"
-        "kernel void gbdt_train_find_splits(\n"
+        "// Stage 1 parallel split scan: 1 TG (256T = 1 thread/bin) per (feature, node).\n"
+        "// 100% coalesced reads + 8-step 48-bit parallel prefix scan + 1-step gain eval.\n"
+        "kernel void gbdt_train_find_splits_feat(\n"
         "    device const TrainHistBin *hist_cur [[buffer(0)]],\n"
+        "    device const uchar *tmask [[buffer(1)]],\n"
+        "    device const NodeRange *ranges [[buffer(2)]],\n"
+        "    device FeatSplit *feat_out [[buffer(3)]],\n"
+        "    constant TrainP &P [[buffer(4)]],\n"
+        "    uint2 tgid [[threadgroup_position_in_grid]],\n"
+        "    uint b [[thread_index_in_threadgroup]]) {\n"
+        "    uint f = tgid.x, loc = tgid.y;\n"
+        "    uint k_cur = 1u << P.depth;\n"
+        "    if (f >= P.n_features || loc >= k_cur) return;\n"
+        "    uint u = (k_cur - 1u) + loc;\n"
+        "    if (ranges[u].active != 1u) return;\n"
+        "    ulong fo = ulong(loc) * P.n_features + f;\n"
+        "    float2 z0 = float2(0.0f, 0.0f);\n"
+        "    if (tmask[f] == 0u) {\n"
+        "        if (b == 0u) { FeatSplit fs = {z0, z0, z0, z0, 0u, 1u, 0u, 0u}; feat_out[fo] = fs; }\n"
+        "        return;\n"
+        "    }\n"
+        "    TrainHistBin my_b = hist_cur[(ulong(loc) * P.n_features + f) * 256ul + b];\n"
+        "    float2 gv = (b < 255u) ? my_b.g : z0;\n"
+        "    float2 hv = (b < 255u) ? my_b.h : z0;\n"
+        "    uint cv = (b < 255u) ? my_b.count : 0u;\n"
+        "    uint sg = b >> 5, ln = b & 31u;\n"
+        "    for (ushort d = 1u; d < 32u; d <<= 1) {\n"
+        "        float2 pg = float2(simd_shuffle_up(gv.x, d), simd_shuffle_up(gv.y, d));\n"
+        "        float2 ph = float2(simd_shuffle_up(hv.x, d), simd_shuffle_up(hv.y, d));\n"
+        "        uint pc = simd_shuffle_up(cv, d);\n"
+        "        if (ln >= d) { gv = df_add(gv, pg); hv = df_add(hv, ph); cv += pc; }\n"
+        "    }\n"
+        "    threadgroup float2 s_pg[8], s_ph[8];\n"
+        "    threadgroup uint s_pc[8];\n"
+        "    threadgroup float2 tg_gfin, tg_hfin, tg_gmiss, tg_hmiss;\n"
+        "    threadgroup uint tg_cfin, tg_cmiss;\n"
+        "    if (ln == 31u) { s_pg[sg] = gv; s_ph[sg] = hv; s_pc[sg] = cv; }\n"
+        "    if (b == 255u) { tg_gmiss = my_b.g; tg_hmiss = my_b.h; tg_cmiss = my_b.count; }\n"
+        "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "    if (sg == 0u) {\n"
+        "        float2 eg = (ln < 8u) ? s_pg[ln] : z0;\n"
+        "        float2 eh = (ln < 8u) ? s_ph[ln] : z0;\n"
+        "        uint ec = (ln < 8u) ? s_pc[ln] : 0u;\n"
+        "        for (ushort d = 1u; d < 8u; d <<= 1) {\n"
+        "            float2 pg = float2(simd_shuffle_up(eg.x, d), simd_shuffle_up(eg.y, d));\n"
+        "            float2 ph = float2(simd_shuffle_up(eh.x, d), simd_shuffle_up(eh.y, d));\n"
+        "            uint pc = simd_shuffle_up(ec, d);\n"
+        "            if (ln >= d) { eg = df_add(eg, pg); eh = df_add(eh, ph); ec += pc; }\n"
+        "        }\n"
+        "        if (ln == 7u) { tg_gfin = eg; tg_hfin = eh; tg_cfin = ec; }\n"
+        "        float2 xg = (ln == 0u) ? z0 : float2(simd_shuffle_up(eg.x, 1u), simd_shuffle_up(eg.y, 1u));\n"
+        "        float2 xh = (ln == 0u) ? z0 : float2(simd_shuffle_up(eh.x, 1u), simd_shuffle_up(eh.y, 1u));\n"
+        "        uint xc = (ln == 0u) ? 0u : simd_shuffle_up(ec, 1u);\n"
+        "        if (ln < 8u) { s_pg[ln] = xg; s_ph[ln] = xh; s_pc[ln] = xc; }\n"
+        "    }\n"
+        "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "\n"
+        "    float2 lam = float2(P.reg_lambda, 0.0f);\n"
+        "    float2 alp = float2(P.reg_alpha, 0.0f);\n"
+        "    float2 mcw = float2(P.min_child_weight, 0.0f);\n"
+        "    float2 gam = float2(P.min_split_gain, 0.0f);\n"
+        "    uint mcs = P.min_child_samples;\n"
+        "    float2 g_fin = tg_gfin, h_fin = tg_hfin;\n"
+        "    uint c_fin = tg_cfin;\n"
+        "    float2 g_miss = tg_gmiss, h_miss = tg_hmiss;\n"
+        "    uint c_miss = tg_cmiss;\n"
+        "    float2 g_tot = df_add(g_fin, g_miss);\n"
+        "    float2 h_tot = df_add(h_fin, h_miss);\n"
+        "    float2 p_score = df_leaf_score(g_tot, h_tot, lam, alp);\n"
+        "\n"
+        "    float2 bg = z0, blw = z0, brw = z0;\n"
+        "    uint bvalid = 0u, bdl = 1u;\n"
+        "    if (b < 255u) {\n"
+        "        float2 g0 = df_add(s_pg[sg], gv);\n"
+        "        float2 h0 = df_add(s_ph[sg], hv);\n"
+        "        uint c0 = s_pc[sg] + cv;\n"
+        "        float2 g1 = df_sub(g_fin, g0);\n"
+        "        float2 h1 = df_sub(h_fin, h0);\n"
+        "        uint c1 = c_fin - c0;\n"
+        "        if (b < 254u) {\n"
+        "            uint cl = c0 + c_miss, cr = c1;\n"
+        "            float2 hl = df_add(h0, h_miss), hr = h1;\n"
+        "            if (cl >= mcs && cr >= mcs && df_ge(hl, mcw) && df_ge(hr, mcw)) {\n"
+        "                float2 gl = df_add(g0, g_miss), gr = g1;\n"
+        "                float2 sc = df_add(df_leaf_score(gl, hl, lam, alp),\n"
+        "                                   df_leaf_score(gr, hr, lam, alp));\n"
+        "                float2 gain = df_sub(df_sub(sc, p_score), gam);\n"
+        "                if (df_gt(gain, z0)) {\n"
+        "                    bg = gain; bdl = 1u; bvalid = 1u;\n"
+        "                    blw = df_leaf_weight(gl, hl, lam, alp);\n"
+        "                    brw = df_leaf_weight(gr, hr, lam, alp);\n"
+        "                }\n"
+        "            }\n"
+        "        }\n"
+        "        if (c_miss > 0u) {\n"
+        "            uint cl = c0, cr = c1 + c_miss;\n"
+        "            float2 hl = h0, hr = df_add(h1, h_miss);\n"
+        "            if (cl >= mcs && cr >= mcs && df_ge(hl, mcw) && df_ge(hr, mcw)) {\n"
+        "                float2 gl = g0, gr = df_add(g1, g_miss);\n"
+        "                float2 sc = df_add(df_leaf_score(gl, hl, lam, alp),\n"
+        "                                   df_leaf_score(gr, hr, lam, alp));\n"
+        "                float2 gain = df_sub(df_sub(sc, p_score), gam);\n"
+        "                if (df_gt(gain, z0) && (bvalid == 0u || df_gt(gain, bg))) {\n"
+        "                    bg = gain; bdl = 0u; bvalid = 1u;\n"
+        "                    blw = df_leaf_weight(gl, hl, lam, alp);\n"
+        "                    brw = df_leaf_weight(gr, hr, lam, alp);\n"
+        "                }\n"
+        "            }\n"
+        "        }\n"
+        "    }\n"
+        "    threadgroup float2 r_g[256], r_lw[256], r_rw[256];\n"
+        "    threadgroup uint r_b[256], r_dl[256], r_v[256];\n"
+        "    r_g[b] = bg; r_lw[b] = blw; r_rw[b] = brw;\n"
+        "    r_b[b] = b; r_dl[b] = bdl; r_v[b] = bvalid;\n"
+        "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "    for (uint stride = 128u; stride > 0u; stride >>= 1) {\n"
+        "        if (b < stride) {\n"
+        "            uint o = b + stride;\n"
+        "            bool take = false;\n"
+        "            if (r_v[o] != 0u) {\n"
+        "                if (r_v[b] == 0u || df_gt(r_g[o], r_g[b])) take = true;\n"
+        "                else if (!df_gt(r_g[b], r_g[o])) {\n"
+        "                    if (r_b[o] < r_b[b] || (r_b[o] == r_b[b] && r_dl[o] > r_dl[b])) take = true;\n"
+        "                }\n"
+        "            }\n"
+        "            if (take) {\n"
+        "                r_g[b] = r_g[o]; r_lw[b] = r_lw[o]; r_rw[b] = r_rw[o];\n"
+        "                r_b[b] = r_b[o]; r_dl[b] = r_dl[o]; r_v[b] = 1u;\n"
+        "            }\n"
+        "        }\n"
+        "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "    }\n"
+        "    if (b == 0u) {\n"
+        "        float2 pw = df_leaf_weight(g_tot, h_tot, lam, alp);\n"
+        "        FeatSplit fs = {r_g[0], r_lw[0], r_rw[0], pw, r_b[0], r_dl[0], r_v[0], 0u};\n"
+        "        feat_out[fo] = fs;\n"
+        "    }\n"
+        "}\n"
+        "\n"
+        "// Stage 2 split reduce: reduces F per-feature bests per active node.\n"
+        "kernel void gbdt_train_find_splits(\n"
+        "    device const FeatSplit *feat_in [[buffer(0)]],\n"
         "    device const uchar *tmask [[buffer(1)]],\n"
         "    device const float *edges [[buffer(2)]],\n"
         "    device NodeRange *ranges [[buffer(3)]],\n"
@@ -1585,82 +1809,26 @@ static NSString *gbdt_train_predict_metal_source(void)
         "    uint u = (k_cur - 1u) + loc;\n"
         "    if (ranges[u].active != 1u) return;\n"
         "\n"
-        "    ulong lam = f32_to_f64_bits(P.reg_lambda);\n"
-        "    ulong alp = f32_to_f64_bits(P.reg_alpha);\n"
-        "    ulong mcw = f32_to_f64_bits(P.min_child_weight);\n"
-        "    ulong gam = f32_to_f64_bits(P.min_split_gain);\n"
-        "    ulong eta = f32_to_f64_bits(P.learning_rate);\n"
-        "    uint mcs = P.min_child_samples;\n"
-        "    device const TrainHistBin *nh = hist_cur + ulong(loc) * ulong(P.n_features) * 256ul;\n"
+        "    float2 eta = float2(P.learning_rate, 0.0f);\n"
+        "    float2 z0 = float2(0.0f, 0.0f);\n"
+        "    device const FeatSplit *nf = feat_in + ulong(loc) * P.n_features;\n"
         "\n"
         "    int best_f = -1;\n"
         "    uint best_b = 0u, best_dl = 1u;\n"
-        "    ulong best_gain = 0ull, best_lw = 0ull, best_rw = 0ull;\n"
-        "    ulong local_pw = 0ull;\n"
+        "    float2 best_gain = z0, best_lw = z0, best_rw = z0;\n"
+        "    float2 local_pw = z0;\n"
         "    uint local_pw_f = 0xFFFFFFFFu;\n"
         "\n"
         "    for (uint f = lid; f < P.n_features; f += 128u) {\n"
         "        if (tmask[f] == 0u) continue;\n"
-        "        device const TrainHistBin *hb = nh + ulong(f) * 256ul;\n"
-        "        ulong g_fin = 0ull, h_fin = 0ull;\n"
-        "        uint c_fin = 0u;\n"
-        "        for (uint b = 0u; b < 255u; b++) {\n"
-        "            g_fin = f64_add_bits(g_fin, hb[b].g_bits);\n"
-        "            h_fin = f64_add_bits(h_fin, hb[b].h_bits);\n"
-        "            c_fin += hb[b].count;\n"
-        "        }\n"
-        "        ulong g_miss = hb[255].g_bits;\n"
-        "        ulong h_miss = hb[255].h_bits;\n"
-        "        uint c_miss = hb[255].count;\n"
-        "        ulong g_tot = f64_add_bits(g_fin, g_miss);\n"
-        "        ulong h_tot = f64_add_bits(h_fin, h_miss);\n"
-        "        if (local_pw_f == 0xFFFFFFFFu) {\n"
-        "            local_pw = f64_leaf_weight(g_tot, h_tot, lam, alp);\n"
-        "            local_pw_f = f;\n"
-        "        }\n"
-        "        ulong p_score = f64_leaf_score(g_tot, h_tot, lam, alp);\n"
-        "        ulong g0 = 0ull, h0 = 0ull;\n"
-        "        uint c0 = 0u;\n"
-        "        for (uint b = 0u; b < 255u; b++) {\n"
-        "            g0 = f64_add_bits(g0, hb[b].g_bits);\n"
-        "            h0 = f64_add_bits(h0, hb[b].h_bits);\n"
-        "            c0 += hb[b].count;\n"
-        "            ulong g1 = f64_sub_bits(g_fin, g0);\n"
-        "            ulong h1 = f64_sub_bits(h_fin, h0);\n"
-        "            uint c1 = c_fin - c0;\n"
-        "            if (b < 254u) {\n"
-        "                uint cl = c0 + c_miss, cr = c1;\n"
-        "                ulong hl = f64_add_bits(h0, h_miss), hr = h1;\n"
-        "                if (cl >= mcs && cr >= mcs && f64_ge(hl, mcw) && f64_ge(hr, mcw)) {\n"
-        "                    ulong gl = f64_add_bits(g0, g_miss), gr = g1;\n"
-        "                    ulong sc = f64_add_bits(f64_leaf_score(gl, hl, lam, alp),\n"
-        "                                            f64_leaf_score(gr, hr, lam, alp));\n"
-        "                    ulong gain = f64_sub_bits(f64_sub_bits(sc, p_score), gam);\n"
-        "                    if (f64_gt(gain, 0ull) && tr_split_better(gain, int(f), b, 1u, best_gain, best_f, best_b, best_dl)) {\n"
-        "                        best_gain = gain; best_f = int(f); best_b = b; best_dl = 1u;\n"
-        "                        best_lw = f64_leaf_weight(gl, hl, lam, alp);\n"
-        "                        best_rw = f64_leaf_weight(gr, hr, lam, alp);\n"
-        "                    }\n"
-        "                }\n"
-        "            }\n"
-        "            if (c_miss > 0u) {\n"
-        "                uint cl = c0, cr = c1 + c_miss;\n"
-        "                ulong hl = h0, hr = f64_add_bits(h1, h_miss);\n"
-        "                if (cl >= mcs && cr >= mcs && f64_ge(hl, mcw) && f64_ge(hr, mcw)) {\n"
-        "                    ulong gl = g0, gr = f64_add_bits(g1, g_miss);\n"
-        "                    ulong sc = f64_add_bits(f64_leaf_score(gl, hl, lam, alp),\n"
-        "                                            f64_leaf_score(gr, hr, lam, alp));\n"
-        "                    ulong gain = f64_sub_bits(f64_sub_bits(sc, p_score), gam);\n"
-        "                    if (f64_gt(gain, 0ull) && tr_split_better(gain, int(f), b, 0u, best_gain, best_f, best_b, best_dl)) {\n"
-        "                        best_gain = gain; best_f = int(f); best_b = b; best_dl = 0u;\n"
-        "                        best_lw = f64_leaf_weight(gl, hl, lam, alp);\n"
-        "                        best_rw = f64_leaf_weight(gr, hr, lam, alp);\n"
-        "                    }\n"
-        "                }\n"
-        "            }\n"
+        "        FeatSplit fs = nf[f];\n"
+        "        if (local_pw_f == 0xFFFFFFFFu) { local_pw = fs.pw; local_pw_f = f; }\n"
+        "        if (fs.valid != 0u && tr_split_better(fs.gain, int(f), fs.bin, fs.dl, best_gain, best_f, best_b, best_dl)) {\n"
+        "            best_gain = fs.gain; best_f = int(f); best_b = fs.bin; best_dl = fs.dl;\n"
+        "            best_lw = fs.lw; best_rw = fs.rw;\n"
         "        }\n"
         "    }\n"
-        "    threadgroup ulong s_gain[128], s_lw[128], s_rw[128], s_pw[128];\n"
+        "    threadgroup float2 s_gain[128], s_lw[128], s_rw[128], s_pw[128];\n"
         "    threadgroup int s_f[128];\n"
         "    threadgroup uint s_b[128], s_dl[128], s_pwf[128];\n"
         "    s_gain[lid] = best_gain; s_lw[lid] = best_lw; s_rw[lid] = best_rw;\n"
@@ -1693,12 +1861,15 @@ static NSString *gbdt_train_predict_metal_source(void)
         "            right_c[mu] = int(ru);\n"
         "            ranges[u].active = 2u;\n"
         "            if (P.depth + 1u >= P.max_depth) {\n"
-        "                leaf_v[ulong(P.tree_idx) * P.npt + lu] = f64_to_f32(f64_mul_bits(eta, s_lw[0]));\n"
-        "                leaf_v[ulong(P.tree_idx) * P.npt + ru] = f64_to_f32(f64_mul_bits(eta, s_rw[0]));\n"
+        "                float2 lw = df_mul(eta, s_lw[0]);\n"
+        "                float2 rw = df_mul(eta, s_rw[0]);\n"
+        "                leaf_v[ulong(P.tree_idx) * P.npt + lu] = lw.x + lw.y;\n"
+        "                leaf_v[ulong(P.tree_idx) * P.npt + ru] = rw.x + rw.y;\n"
         "            }\n"
         "        } else {\n"
         "            ranges[u].active = 0u;\n"
-        "            leaf_v[mu] = f64_to_f32(f64_mul_bits(eta, s_pw[0]));\n"
+        "            float2 pw = df_mul(eta, s_pw[0]);\n"
+        "            leaf_v[mu] = pw.x + pw.y;\n"
         "        }\n"
         "    }\n"
         "}\n"
@@ -1979,10 +2150,23 @@ static NSString *gbdt_train_predict_metal_source(void)
         "    uint F = P.n_features;\n"
         "    uint f_pad = P.f_pad;\n"
         "    uint tot_elems = rc * F;\n"
-        "    for (uint idx = lid; idx < tot_elems; idx += 128u) {\n"
-        "        uint lr = idx / F;\n"
-        "        uint lf = idx - lr * F;\n"
-        "        sx[lr * f_pad + lf] = x[ulong(r0 + lr) * F + lf];\n"
+        "    if ((F & 3u) == 0u) {\n"
+        "        uint tot_v = tot_elems >> 2;\n"
+        "        uint fv = F >> 2;\n"
+        "        for (uint idx = lid; idx < tot_v; idx += 128u) {\n"
+        "            uint lr = idx / fv;\n"
+        "            uint lf = (idx - lr * fv) << 2;\n"
+        "            float4 v = float4(((device const packed_float4 *)(x + ulong(r0 + lr) * F + lf))[0]);\n"
+        "            uint sbase = lr * f_pad + lf;\n"
+        "            sx[sbase + 0u] = v.x; sx[sbase + 1u] = v.y;\n"
+        "            sx[sbase + 2u] = v.z; sx[sbase + 3u] = v.w;\n"
+        "        }\n"
+        "    } else {\n"
+        "        for (uint idx = lid; idx < tot_elems; idx += 128u) {\n"
+        "            uint lr = idx / F;\n"
+        "            uint lf = idx - lr * F;\n"
+        "            sx[lr * f_pad + lf] = x[ulong(r0 + lr) * F + lf];\n"
+        "        }\n"
         "    }\n"
         "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
         "\n"
@@ -1996,7 +2180,25 @@ static NSString *gbdt_train_predict_metal_source(void)
         "        if (hdr->is_level_order != 0u) {\n"
         "            device const FlatNode *nodes = (device const FlatNode *)(packed + hdr->nodes_byte_off);\n"
         "            uint npt = hdr->nodes_per_tree;\n"
-        "            for (uint t = sg; t < T; t += 4u) {\n"
+        "            uint t = sg;\n"
+        "            for (; t + 4u < T; t += 8u) {\n"
+        "                device const FlatNode *tn0 = nodes + ulong(t) * npt;\n"
+        "                device const FlatNode *tn1 = nodes + ulong(t + 4u) * npt;\n"
+        "                uint u0 = 0u, u1 = 0u;\n"
+        "                for (uint d = 0u; d < D; d++) {\n"
+        "                    FlatNode nd0 = tn0[u0];\n"
+        "                    FlatNode nd1 = tn1[u1];\n"
+        "                    uint m0 = nd0.meta, m1 = nd1.meta;\n"
+        "                    float x0 = xr[m0 & 0x3FFFFFFFu];\n"
+        "                    float x1 = xr[m1 & 0x3FFFFFFFu];\n"
+        "                    uint gr0 = isnan(x0) ? (((m0 >> 30) & 1u) ^ 1u) : uint(x0 > nd0.val);\n"
+        "                    uint gr1 = isnan(x1) ? (((m1 >> 30) & 1u) ^ 1u) : uint(x1 > nd1.val);\n"
+        "                    u0 += ((m0 >> 31) != 0u) ? 0u : (u0 + 1u + gr0);\n"
+        "                    u1 += ((m1 >> 31) != 0u) ? 0u : (u1 + 1u + gr1);\n"
+        "                }\n"
+        "                acc += tn0[u0].val + tn1[u1].val;\n"
+        "            }\n"
+        "            for (; t < T; t += 4u) {\n"
         "                device const FlatNode *tn = nodes + ulong(t) * npt;\n"
         "                uint u = 0u;\n"
         "                for (uint d = 0u; d < D; d++) {\n"
@@ -2144,6 +2346,7 @@ typedef struct gbdt_gpu_cache {
     id<MTLComputePipelineState> pso_tr_hist_batch;
     id<MTLComputePipelineState> pso_tr_hist_merge;
     id<MTLComputePipelineState> pso_tr_hist_sub;
+    id<MTLComputePipelineState> pso_tr_find_splits_feat;
     id<MTLComputePipelineState> pso_tr_find_splits;
     id<MTLComputePipelineState> pso_tr_plan_part;
     id<MTLComputePipelineState> pso_tr_part_count;
@@ -2179,6 +2382,7 @@ static void clear_gbdt_cache(gbdt_gpu_cache *c)
     c->pso_tr_hist_batch = nil;
     c->pso_tr_hist_merge = nil;
     c->pso_tr_hist_sub = nil;
+    c->pso_tr_find_splits_feat = nil;
     c->pso_tr_find_splits = nil;
     c->pso_tr_plan_part = nil;
     c->pso_tr_part_count = nil;
@@ -2294,6 +2498,8 @@ static bm_status get_or_build_cache(id<MTLDevice> dev, gbdt_gpu_cache **out,
         make_pso(dev, lib2, @"gbdt_train_hist_merge", msg, msg_sz);
     c->pso_tr_hist_sub =
         make_pso(dev, lib2, @"gbdt_train_hist_sub", msg, msg_sz);
+    c->pso_tr_find_splits_feat =
+        make_pso(dev, lib2, @"gbdt_train_find_splits_feat", msg, msg_sz);
     c->pso_tr_find_splits =
         make_pso(dev, lib2, @"gbdt_train_find_splits", msg, msg_sz);
     c->pso_tr_plan_part =
@@ -2325,7 +2531,8 @@ static bm_status get_or_build_cache(id<MTLDevice> dev, gbdt_gpu_cache **out,
         c->pso_tr_init_pred_gh == nil || c->pso_tr_init_tree == nil ||
         c->pso_tr_plan_level == nil || c->pso_tr_hist_batch == nil ||
         c->pso_tr_hist_merge == nil || c->pso_tr_hist_sub == nil ||
-        c->pso_tr_find_splits == nil || c->pso_tr_plan_part == nil ||
+        c->pso_tr_find_splits_feat == nil || c->pso_tr_find_splits == nil ||
+        c->pso_tr_plan_part == nil ||
         c->pso_tr_part_count == nil || c->pso_tr_part_scan == nil ||
         c->pso_tr_part_scatter == nil || c->pso_tr_apply_gh == nil ||
         c->pso_tr_reduce_loss == nil || c->pso_pred_tgx == nil ||
@@ -2346,7 +2553,7 @@ static bm_status get_or_build_cache(id<MTLDevice> dev, gbdt_gpu_cache **out,
 // Per-Slot MTLSharedEvent Scratch Pool (Zero addCompletedHandler!)
 // ---------------------------------------------------------------------------
 
-#define GBDT_PRIV_SLOTS 16
+#define GBDT_PRIV_SLOTS 17
 #define GBDT_SH_SLOTS 10
 
 @interface BmGbdtScratch : NSObject {
@@ -2644,21 +2851,19 @@ static void hetero_record(bm_gpu_gbdt *eng, int op, uint64_t key,
         }
     } else if (gpu_early) {
         tr->early_streak++;
-        if (tr->gpu_frac < GBDT_HETERO_MAX_FRAC - 0.005) {
-            if (tr->recal_done == 0u) {
-                double nf = tr->gpu_frac + 0.04;
-                if (nf > GBDT_HETERO_MAX_FRAC) {
-                    nf = GBDT_HETERO_MAX_FRAC;
-                }
-                tr->gpu_frac = nf;
-            } else if (tr->early_streak >= 3u) {
-                double nf = tr->gpu_frac + 0.01;
-                if (nf > GBDT_HETERO_MAX_FRAC) {
-                    nf = GBDT_HETERO_MAX_FRAC;
-                }
-                tr->gpu_frac = nf;
-                tr->early_streak = 0u;
+        if (tr->gpu_frac < GBDT_HETERO_MAX_FRAC - 0.002) {
+            double step = 0.25 * (1.0 - tr->gpu_frac);
+            if (step < 0.004) {
+                step = 0.004;
             }
+            if (step > 0.04) {
+                step = 0.04;
+            }
+            double nf = tr->gpu_frac + step;
+            if (nf > GBDT_HETERO_MAX_FRAC) {
+                nf = GBDT_HETERO_MAX_FRAC;
+            }
+            tr->gpu_frac = nf;
         }
     } else if (gpu_wall_ns > 0ull && cpu_dur_ns > 0ull) {
         tr->early_streak = 0u;
@@ -2670,9 +2875,13 @@ static void hetero_record(bm_gpu_gbdt *eng, int op, uint64_t key,
             (double)gpu_wall_ns > (total_work / tr->cpu_rate) * 1.03) {
             tr->gpu_frac = 0.0;
         } else if (scale > 0.0 && diff > 0.04 * scale) {
-            double step = -0.20 * (diff / scale);
-            if (step < -0.08) {
-                step = -0.08;
+            double rem = 1.0 - tr->gpu_frac;
+            if (rem < 0.015) {
+                rem = 0.015;
+            }
+            double step = -0.35 * rem * (diff / scale);
+            if (step < -0.06) {
+                step = -0.06;
             }
             double nf = tr->gpu_frac + step;
             if (nf < GBDT_HETERO_MIN_FRAC) {
@@ -4452,8 +4661,15 @@ static bm_status train_gpu_single_cb(bm_gpu_gbdt *ctx,
     const uint32_t npt = (1u << (D + 1u)) - 1u;
     const uint32_t tot_nodes = T * npt;
     const uint32_t max_level_nodes = 1u << (D - 1u);
+    uint32_t target_ch = (N + 8191u) / 8192u;
+    if (target_ch < 1u) {
+        target_ch = 1u;
+    }
+    if (target_ch > 64u) {
+        target_ch = 64u;
+    }
     const uint32_t max_hist_chunks =
-        max_level_nodes > 64u ? max_level_nodes : 64u;
+        max_level_nodes > target_ch ? max_level_nodes : target_ch;
     const uint32_t max_part_tiles = (N + 4095u) / 4096u + max_level_nodes;
     uint32_t loss_tgs = (N + 255u) / 256u;
     if (loss_tgs > 256u) {
@@ -4470,6 +4686,7 @@ static bm_status train_gpu_single_cb(bm_gpu_gbdt *ctx,
         c->pso_tr_hist_batch.maxTotalThreadsPerThreadgroup < 128u ||
         c->pso_tr_hist_merge.maxTotalThreadsPerThreadgroup < 256u ||
         c->pso_tr_hist_sub.maxTotalThreadsPerThreadgroup < 256u ||
+        c->pso_tr_find_splits_feat.maxTotalThreadsPerThreadgroup < 256u ||
         c->pso_tr_find_splits.maxTotalThreadsPerThreadgroup < 128u ||
         c->pso_tr_plan_part.maxTotalThreadsPerThreadgroup < 1u ||
         c->pso_tr_part_count.maxTotalThreadsPerThreadgroup < 256u ||
@@ -4497,6 +4714,7 @@ static bm_status train_gpu_single_cb(bm_gpu_gbdt *ctx,
     size_t tc_bytes = (size_t)max_part_tiles * sizeof(uint32_t);
     size_t nl_bytes = (size_t)max_level_nodes * sizeof(uint32_t);
     size_t lp_bytes = (size_t)loss_tgs * 2u * sizeof(float);
+    size_t fs_bytes = (size_t)max_level_nodes * F * 48u;
 
     if (!ensure_priv(sc, ctx->dev, 0, pred_bytes) ||
         !ensure_priv(sc, ctx->dev, 1, gh_bytes) ||
@@ -4513,7 +4731,8 @@ static bm_status train_gpu_single_cb(bm_gpu_gbdt *ctx,
         !ensure_priv(sc, ctx->dev, 12, bm_bytes) ||
         !ensure_priv(sc, ctx->dev, 13, tc_bytes) ||
         !ensure_priv(sc, ctx->dev, 14, nl_bytes) ||
-        !ensure_priv(sc, ctx->dev, 15, lp_bytes)) {
+        !ensure_priv(sc, ctx->dev, 15, lp_bytes) ||
+        !ensure_priv(sc, ctx->dev, 16, fs_bytes)) {
         return BM_ERR_MEMORY;
     }
 
@@ -4615,7 +4834,7 @@ static bm_status train_gpu_single_cb(bm_gpu_gbdt *ctx,
                     threadsPerThreadgroup:MTLSizeMake(1u, 1u, 1u)];
             }
 
-            // Batched 4-bank SIMDgroup histograms for all small nodes at depth d.
+            // Batched 128T 4-private-bank SIMDgroup histograms for all small nodes at depth d.
             [enc setComputePipelineState:c->pso_tr_hist_batch];
             [enc setBuffer:xbb offset:0u atIndex:0];
             [enc setBuffer:sc->_priv[1] offset:0u atIndex:1];
@@ -4648,8 +4867,17 @@ static bm_status train_gpu_single_cb(bm_gpu_gbdt *ctx,
                     threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
             }
 
-            [enc setComputePipelineState:c->pso_tr_find_splits];
+            [enc setComputePipelineState:c->pso_tr_find_splits_feat];
             [enc setBuffer:hist_cur offset:0u atIndex:0];
+            [enc setBuffer:sc->_sh[7] offset:mask_off atIndex:1];
+            [enc setBuffer:sc->_priv[4] offset:0u atIndex:2];
+            [enc setBuffer:sc->_priv[16] offset:0u atIndex:3];
+            [enc setBytes:&tp length:sizeof tp atIndex:4];
+            [enc dispatchThreadgroups:MTLSizeMake(F, k_cur, 1u)
+                threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
+
+            [enc setComputePipelineState:c->pso_tr_find_splits];
+            [enc setBuffer:sc->_priv[16] offset:0u atIndex:0];
             [enc setBuffer:sc->_sh[7] offset:mask_off atIndex:1];
             [enc setBuffer:edges_bind offset:0u atIndex:2];
             [enc setBuffer:sc->_priv[4] offset:0u atIndex:3];
@@ -5137,8 +5365,9 @@ static bm_status predict_packed_sync_impl(bm_gpu_gbdt *ctx,
     if (eff == BM_GBDT_HETERO) {
         uint64_t key = shape_key_4(desc->n_samples, desc->n_features,
                                    n_trees_est, max_depth_est);
+        double init_f = (max_depth_est >= 7u) ? 0.962 : 0.952;
         double frac = hetero_choose_frac(ctx, GBDT_OP_PREDICT, key,
-                                         (double)work_evals, 0.72);
+                                         (double)work_evals, init_f);
         if (frac <= 0.0 && ctx->user_split_frac <= 0.0f) {
             pthread_mutex_unlock(&ctx->lock);
             return bm_cpu_gbdt_predict_packed_rows_range(

@@ -22,7 +22,7 @@
 //   - Exact L1/L2 regularized split-gain evaluation with missing-value routing
 //   - 10-core order-preserving 2-way NEON/branchless sample partitioning
 //   - Multi-tree L2 / binary logistic trainer with exact subtraction trick
-//   - 8-row interleaved L1-tiled branchless forest inference
+//   - 4-row interleaved root-hoisted L1-tiled branchless forest inference
 
 #define GBDT_MAX_BYTES ((size_t)4u << 30)
 #define GBDT_CPU_SCRATCH_SLOTS 4u
@@ -1244,6 +1244,14 @@ bm_status bm_cpu_gbdt_quantize_f32(const bm_gbdt_quantize_desc *desc,
 // 2. 4-Feature L1-Resident Double-Precision Histogram Builder + Subtraction
 // ---------------------------------------------------------------------------
 
+static inline void dhist_accum_neon(gbdt_dhist_bin *h, uint32_t b,
+                                    float64x2_t gh)
+{
+    double *p = &h[b].sum_g;
+    vst1q_f64(p, vaddq_f64(vld1q_f64(p), gh));
+    h[b].count++;
+}
+
 static void hist_build_4feat_contig(const uint8_t *col0, const uint8_t *col1,
                                     const uint8_t *col2, const uint8_t *col3,
                                     const float *grad, const float *hess,
@@ -1258,79 +1266,33 @@ static void hist_build_4feat_contig(const uint8_t *col0, const uint8_t *col1,
         memcpy(&w1, col1 + i, 4u);
         memcpy(&w2, col2 + i, 4u);
         memcpy(&w3, col3 + i, 4u);
-        double g0 = (double)grad[i + 0u], s0 = (double)hess[i + 0u];
-        double g1 = (double)grad[i + 1u], s1 = (double)hess[i + 1u];
-        double g2 = (double)grad[i + 2u], s2 = (double)hess[i + 2u];
-        double g3 = (double)grad[i + 3u], s3 = (double)hess[i + 3u];
+        float32x4_t gv = vld1q_f32(grad + i);
+        float32x4_t hv = vld1q_f32(hess + i);
+        float32x4x2_t z = vzipq_f32(gv, hv);
+        float64x2_t v0 = vcvt_f64_f32(vget_low_f32(z.val[0]));
+        float64x2_t v1 = vcvt_f64_f32(vget_high_f32(z.val[0]));
+        float64x2_t v2 = vcvt_f64_f32(vget_low_f32(z.val[1]));
+        float64x2_t v3 = vcvt_f64_f32(vget_high_f32(z.val[1]));
 
-        uint32_t b;
-        b = w0 & 0xFFu;
-        h0[b].sum_g += g0;
-        h0[b].sum_h += s0;
-        h0[b].count++;
-        b = (w0 >> 8) & 0xFFu;
-        h0[b].sum_g += g1;
-        h0[b].sum_h += s1;
-        h0[b].count++;
-        b = (w0 >> 16) & 0xFFu;
-        h0[b].sum_g += g2;
-        h0[b].sum_h += s2;
-        h0[b].count++;
-        b = (w0 >> 24) & 0xFFu;
-        h0[b].sum_g += g3;
-        h0[b].sum_h += s3;
-        h0[b].count++;
+        dhist_accum_neon(h0, w0 & 0xFFu, v0);
+        dhist_accum_neon(h0, (w0 >> 8) & 0xFFu, v1);
+        dhist_accum_neon(h0, (w0 >> 16) & 0xFFu, v2);
+        dhist_accum_neon(h0, (w0 >> 24) & 0xFFu, v3);
 
-        b = w1 & 0xFFu;
-        h1[b].sum_g += g0;
-        h1[b].sum_h += s0;
-        h1[b].count++;
-        b = (w1 >> 8) & 0xFFu;
-        h1[b].sum_g += g1;
-        h1[b].sum_h += s1;
-        h1[b].count++;
-        b = (w1 >> 16) & 0xFFu;
-        h1[b].sum_g += g2;
-        h1[b].sum_h += s2;
-        h1[b].count++;
-        b = (w1 >> 24) & 0xFFu;
-        h1[b].sum_g += g3;
-        h1[b].sum_h += s3;
-        h1[b].count++;
+        dhist_accum_neon(h1, w1 & 0xFFu, v0);
+        dhist_accum_neon(h1, (w1 >> 8) & 0xFFu, v1);
+        dhist_accum_neon(h1, (w1 >> 16) & 0xFFu, v2);
+        dhist_accum_neon(h1, (w1 >> 24) & 0xFFu, v3);
 
-        b = w2 & 0xFFu;
-        h2[b].sum_g += g0;
-        h2[b].sum_h += s0;
-        h2[b].count++;
-        b = (w2 >> 8) & 0xFFu;
-        h2[b].sum_g += g1;
-        h2[b].sum_h += s1;
-        h2[b].count++;
-        b = (w2 >> 16) & 0xFFu;
-        h2[b].sum_g += g2;
-        h2[b].sum_h += s2;
-        h2[b].count++;
-        b = (w2 >> 24) & 0xFFu;
-        h2[b].sum_g += g3;
-        h2[b].sum_h += s3;
-        h2[b].count++;
+        dhist_accum_neon(h2, w2 & 0xFFu, v0);
+        dhist_accum_neon(h2, (w2 >> 8) & 0xFFu, v1);
+        dhist_accum_neon(h2, (w2 >> 16) & 0xFFu, v2);
+        dhist_accum_neon(h2, (w2 >> 24) & 0xFFu, v3);
 
-        b = w3 & 0xFFu;
-        h3[b].sum_g += g0;
-        h3[b].sum_h += s0;
-        h3[b].count++;
-        b = (w3 >> 8) & 0xFFu;
-        h3[b].sum_g += g1;
-        h3[b].sum_h += s1;
-        h3[b].count++;
-        b = (w3 >> 16) & 0xFFu;
-        h3[b].sum_g += g2;
-        h3[b].sum_h += s2;
-        h3[b].count++;
-        b = (w3 >> 24) & 0xFFu;
-        h3[b].sum_g += g3;
-        h3[b].sum_h += s3;
-        h3[b].count++;
+        dhist_accum_neon(h3, w3 & 0xFFu, v0);
+        dhist_accum_neon(h3, (w3 >> 8) & 0xFFu, v1);
+        dhist_accum_neon(h3, (w3 >> 16) & 0xFFu, v2);
+        dhist_accum_neon(h3, (w3 >> 24) & 0xFFu, v3);
     }
     for (; i < n_end; i++) {
         double g = (double)grad[i], s = (double)hess[i];
@@ -2911,51 +2873,47 @@ static void predict_packed_worker(void *ctx, uint32_t tid)
                     t1 = T;
                 }
                 uint32_t i = 0u;
-                for (; i + 8u <= rc; i += 8u) {
+                for (; i + 4u <= rc; i += 4u) {
                     const float *x0 = x + (size_t)(rs + i + 0u) * F;
                     const float *x1 = x + (size_t)(rs + i + 1u) * F;
                     const float *x2 = x + (size_t)(rs + i + 2u) * F;
                     const float *x3 = x + (size_t)(rs + i + 3u) * F;
-                    const float *x4 = x + (size_t)(rs + i + 4u) * F;
-                    const float *x5 = x + (size_t)(rs + i + 5u) * F;
-                    const float *x6 = x + (size_t)(rs + i + 6u) * F;
-                    const float *x7 = x + (size_t)(rs + i + 7u) * F;
                     float a0 = acc[i + 0u], a1 = acc[i + 1u];
                     float a2 = acc[i + 2u], a3 = acc[i + 3u];
-                    float a4 = acc[i + 4u], a5 = acc[i + 5u];
-                    float a6 = acc[i + 6u], a7 = acc[i + 7u];
 
                     for (uint32_t t = t0; t < t1; t++) {
                         const gbdt_flat_node *tn = all_nodes + (size_t)t * npt;
-                        uint32_t u0 = 0u, u1 = 0u, u2 = 0u, u3 = 0u;
-                        uint32_t u4 = 0u, u5 = 0u, u6 = 0u, u7 = 0u;
-                        for (uint32_t d = 0u; d < D; d++) {
+                        // Hoist root node load once across all 4 rows.
+                        uint32_t rm = tn[0].meta;
+                        float rt = tn[0].val;
+                        uint32_t rf = rm & GBDT_META_FEAT_MASK;
+                        uint32_t rdl = ((rm >> 30) & 1u) ^ 1u;
+                        uint32_t r_is_l = rm >> 31;
+                        float rv0 = x0[rf], rv1 = x1[rf], rv2 = x2[rf],
+                              rv3 = x3[rf];
+                        uint32_t u0 = r_is_l ? 0u
+                                             : (1u + ((rv0 != rv0) ? rdl : (uint32_t)(rv0 > rt)));
+                        uint32_t u1 = r_is_l ? 0u
+                                             : (1u + ((rv1 != rv1) ? rdl : (uint32_t)(rv1 > rt)));
+                        uint32_t u2 = r_is_l ? 0u
+                                             : (1u + ((rv2 != rv2) ? rdl : (uint32_t)(rv2 > rt)));
+                        uint32_t u3 = r_is_l ? 0u
+                                             : (1u + ((rv3 != rv3) ? rdl : (uint32_t)(rv3 > rt)));
+                        for (uint32_t d = 1u; d < D; d++) {
                             u0 = flat_step_branchless(tn, u0, x0);
                             u1 = flat_step_branchless(tn, u1, x1);
                             u2 = flat_step_branchless(tn, u2, x2);
                             u3 = flat_step_branchless(tn, u3, x3);
-                            u4 = flat_step_branchless(tn, u4, x4);
-                            u5 = flat_step_branchless(tn, u5, x5);
-                            u6 = flat_step_branchless(tn, u6, x6);
-                            u7 = flat_step_branchless(tn, u7, x7);
                         }
                         a0 += tn[u0].val;
                         a1 += tn[u1].val;
                         a2 += tn[u2].val;
                         a3 += tn[u3].val;
-                        a4 += tn[u4].val;
-                        a5 += tn[u5].val;
-                        a6 += tn[u6].val;
-                        a7 += tn[u7].val;
                     }
                     acc[i + 0u] = a0;
                     acc[i + 1u] = a1;
                     acc[i + 2u] = a2;
                     acc[i + 3u] = a3;
-                    acc[i + 4u] = a4;
-                    acc[i + 5u] = a5;
-                    acc[i + 6u] = a6;
-                    acc[i + 7u] = a7;
                 }
                 for (; i < rc; i++) {
                     const float *xr = x + (size_t)(rs + i) * F;
