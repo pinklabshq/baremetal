@@ -312,7 +312,7 @@ if(NOT CMAKE_C_FLAGS MATCHES "-fsanitize" AND NOT BM_SANITIZE)
             $<TARGET_FILE:test_splat> $<TARGET_FILE:test_cfd>
             $<TARGET_FILE:test_zk> $<TARGET_FILE:test_gbdt>
             $<TARGET_FILE:test_ot> $<TARGET_FILE:test_seq>
-            $<TARGET_FILE:test_fem>)
+            $<TARGET_FILE:test_fem> $<TARGET_FILE:test_tomo>)
   set_tests_properties(sme_streaming_only PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 # The listings under tests/sme say the check itself works: it must reject SVE
@@ -1286,3 +1286,24 @@ target_link_libraries(test_fem PRIVATE
   "-framework Foundation")
 add_test(NAME fem_hw COMMAND test_fem hw)
 set_tests_properties(fem_hw PROPERTIES LABELS hw TIMEOUT 300)
+
+# Whole-machine baremetal Computed Tomography and Inverse Radon checks cover
+# descriptor/overflow/overlap validation, pure-double parity across 2D Radon,
+# analytical Shepp-Logan ellipse integrals, exact <R x, y> == <x, R^T y>
+# adjoint consistency, baremetal radix-2/4 real FFT ramp filtering across all
+# 6 windows, SIRT/OS-SART monotonic residual decay, 3D cone-beam FDK and
+# analytical 3D sphere reconstruction, 2D/3D Chambolle-Pock TV constant
+# preservation and primal-dual duality gap convergence, plus 4-thread CPU TSan
+# stress (non-hw); tomo_hw covers Metal GPU single-TG (up to 8192) and global
+# Stockham FFT tiers, extreme 0.01/0.99 odd-shape hetero splits and shape-key
+# recalibration, single-CB composable _encode chaining with 0xA5 offset guard
+# canaries, every-slot MTLStorageModePrivate matrix at 1x1 and n_angles == 1,
+# and 4-caller shared-handle GPU/HETERO/_encode TSan stress.
+bm_add_test(test_tomo SOURCES test_tomo.m)
+target_compile_options(test_tomo PRIVATE
+  $<$<COMPILE_LANGUAGE:OBJC>:-fobjc-arc>)
+target_link_libraries(test_tomo PRIVATE
+  "-framework Metal"
+  "-framework Foundation")
+add_test(NAME tomo_hw COMMAND test_tomo hw)
+set_tests_properties(tomo_hw PROPERTIES LABELS hw TIMEOUT 300)
