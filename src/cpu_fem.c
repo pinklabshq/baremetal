@@ -598,6 +598,26 @@ typedef struct fem_bbox_scan_ctx {
     fem_bbox_plan *plan;
 } fem_bbox_scan_ctx;
 
+static inline float32x4_t load3_neon(const float *p)
+{
+    const float tmp[4] = {p[0], p[1], p[2], 0.0f};
+    return vld1q_f32(tmp);
+}
+
+static inline void add3_neon(float *p, float32x4_t v)
+{
+    p[0] += v[0];
+    p[1] += v[1];
+    p[2] += v[2];
+}
+
+static inline void sub3_neon(float *p, float32x4_t v)
+{
+    p[0] -= v[0];
+    p[1] -= v[1];
+    p[2] -= v[2];
+}
+
 static void fem_bbox_scan_worker(void *vctx, uint32_t tid)
 {
     fem_bbox_scan_ctx *c = (fem_bbox_scan_ctx *)vctx;
@@ -606,29 +626,35 @@ static void fem_bbox_scan_worker(void *vctx, uint32_t tid)
     const uint32_t hi = p->t_hi[tid];
     const uint32_t nv = c->n_verts;
     const uint32_t *tets = c->tets;
-    uint32_t vmin = nv;
-    uint32_t vmax = 0u;
-    uint32_t bad = 0u;
-    for (uint32_t e = lo; e < hi; e++) {
-        const uint32_t v0 = tets[4u * e + 0u];
-        const uint32_t v1 = tets[4u * e + 1u];
-        const uint32_t v2 = tets[4u * e + 2u];
-        const uint32_t v3 = tets[4u * e + 3u];
-        uint32_t mn = v0 < v1 ? v0 : v1;
-        uint32_t mn2 = v2 < v3 ? v2 : v3;
-        if (mn2 < mn) mn = mn2;
-        uint32_t mx = v0 > v1 ? v0 : v1;
-        uint32_t mx2 = v2 > v3 ? v2 : v3;
-        if (mx2 > mx) mx = mx2;
-        if (mx >= nv) {
-            bad = 1u;
-        } else {
-            if (mn < vmin) vmin = mn;
-            if (mx > vmax) vmax = mx;
+    if (lo >= hi) {
+        p->v_lo[tid] = 0u;
+        p->v_hi[tid] = 0u;
+        return;
+    }
+    uint32x4_t vmn = vdupq_n_u32(nv);
+    uint32x4_t vmx = vdupq_n_u32(0u);
+    uint32_t e = lo;
+    for (; e + 4u <= hi; e += 4u) {
+        const uint32_t *tp = tets + 4u * (size_t)e;
+        uint32x4_t a = vld1q_u32(tp);
+        uint32x4_t b = vld1q_u32(tp + 4u);
+        uint32x4_t d = vld1q_u32(tp + 8u);
+        uint32x4_t f = vld1q_u32(tp + 12u);
+        vmn = vminq_u32(vmn, vminq_u32(vminq_u32(a, b), vminq_u32(d, f)));
+        vmx = vmaxq_u32(vmx, vmaxq_u32(vmaxq_u32(a, b), vmaxq_u32(d, f)));
+    }
+    uint32_t vmin = vminvq_u32(vmn);
+    uint32_t vmax = vmaxvq_u32(vmx);
+    for (; e < hi; e++) {
+        const uint32_t *tp = tets + 4u * (size_t)e;
+        for (int k = 0; k < 4; k++) {
+            const uint32_t v = tp[k];
+            if (v < vmin) vmin = v;
+            if (v > vmax) vmax = v;
         }
     }
-    if (bad != 0u || lo >= hi) {
-        p->v_lo[tid] = bad != 0u ? UINT32_MAX : 0u;
+    if (vmax >= nv) {
+        p->v_lo[tid] = UINT32_MAX;
         p->v_hi[tid] = 0u;
     } else {
         p->v_lo[tid] = vmin;
@@ -728,6 +754,50 @@ static void fem_bbox_merge_worker(void *vctx, uint32_t tid)
             d[i] += s[i];
         }
     }
+}
+
+// Staged CPU scratch descriptor for 1-pass direct merge after GPU join in
+// whole-machine unified-memory execution (zero double-merge, zero shared
+// writable cache lines while GPU is active).
+typedef struct bm_fem_cpu_staged {
+    fem_bbox_plan plan;
+    float *sc;
+    int sc_slot;
+    uint32_t g_vlo;
+    uint32_t g_vhi;
+    uint32_t fpv;
+} bm_fem_cpu_staged;
+
+__attribute__((visibility("hidden"))) void
+bm_cpu_fem_staged_release(bm_fem_cpu_staged *st)
+{
+    if (st != NULL && st->sc != NULL) {
+        fem_scratch_release(st->sc_slot, st->sc);
+        st->sc = NULL;
+        st->sc_slot = -1;
+    }
+}
+
+__attribute__((visibility("hidden"))) void
+bm_cpu_fem_staged_merge_release(bm_fem_cpu_staged *st, float *dst,
+                                uint32_t threads)
+{
+    if (st == NULL || st->sc == NULL) {
+        return;
+    }
+    if (dst != NULL && st->g_vhi > st->g_vlo) {
+        uint32_t mt = resolve_threads(threads, st->g_vhi - st->g_vlo, 4096u);
+        fem_bbox_merge_ctx mc = {dst,      st->sc,  &st->plan, st->g_vlo,
+                                 st->g_vhi, st->fpv, mt,        0};
+        if (mt <= 1u) {
+            fem_bbox_merge_worker(&mc, 0u);
+        } else {
+            bm_sme_pool_run(fem_bbox_merge_worker, &mc, mt);
+        }
+    }
+    fem_scratch_release(st->sc_slot, st->sc);
+    st->sc = NULL;
+    st->sc_slot = -1;
 }
 
 // ---------------------------------------------------------------------------
@@ -1046,305 +1116,90 @@ bm_status bm_cpu_fem_tet_prep_f32(uint32_t n_verts, uint32_t n_tets,
 }
 
 // ---------------------------------------------------------------------------
-// 2. Stable Neo-Hookean Hyperelastic Forces & Strain Energy (4-Tet NEON)
+// 2. Stable Neo-Hookean Hyperelastic Forces & Strain Energy (3-Vector NEON)
 // ---------------------------------------------------------------------------
 
-static inline double nh_tet_scalar(uint32_t e, const float *x,
-                                   const uint32_t *tets, const float *dm_inv,
-                                   const float *vol, float mu_g, float lam_g,
-                                   const float *tet_lame, uint32_t v0_base,
-                                   float *floc)
+static inline float32x4_t cross3_neon(float32x4_t a, float32x4_t b)
 {
-    const uint32_t i0 = tets[4u * e + 0u];
-    const uint32_t i1 = tets[4u * e + 1u];
-    const uint32_t i2 = tets[4u * e + 2u];
-    const uint32_t i3 = tets[4u * e + 3u];
-    const float *p0 = x + (size_t)i0 * 3u;
-    const float *p1 = x + (size_t)i1 * 3u;
-    const float *p2 = x + (size_t)i2 * 3u;
-    const float *p3 = x + (size_t)i3 * 3u;
+    const float32x4_t a_yzx = {a[1], a[2], a[0], 0.0f};
+    const float32x4_t b_yzx = {b[1], b[2], b[0], 0.0f};
+    const float32x4_t c = vfmsq_f32(vmulq_f32(a, b_yzx), a_yzx, b);
+    const float32x4_t r = {c[1], c[2], c[0], 0.0f};
+    return r;
+}
 
-    const float ds00 = p1[0] - p0[0], ds01 = p2[0] - p0[0], ds02 = p3[0] - p0[0];
-    const float ds10 = p1[1] - p0[1], ds11 = p2[1] - p0[1], ds12 = p3[1] - p0[1];
-    const float ds20 = p1[2] - p0[2], ds21 = p2[2] - p0[2], ds22 = p3[2] - p0[2];
+static inline float dot3_neon(float32x4_t a, float32x4_t b)
+{
+    const float32x4_t p = vmulq_f32(a, b);
+    return p[0] + p[1] + p[2];
+}
+
+static inline double nh_tet_neon3(uint32_t e, const float *x,
+                                  const uint32_t *tets, const float *dm_inv,
+                                  const float *vol, float mu_g, float lam_g,
+                                  const float *tet_lame, uint32_t v0_base,
+                                  float *floc, int want_energy)
+{
+    const uint32_t i0 = tets[4u * (size_t)e + 0u];
+    const uint32_t i1 = tets[4u * (size_t)e + 1u];
+    const uint32_t i2 = tets[4u * (size_t)e + 2u];
+    const uint32_t i3 = tets[4u * (size_t)e + 3u];
+    const float32x4_t p0 = load3_neon(x + (size_t)i0 * 3u);
+    const float32x4_t d0 = vsubq_f32(load3_neon(x + (size_t)i1 * 3u), p0);
+    const float32x4_t d1 = vsubq_f32(load3_neon(x + (size_t)i2 * 3u), p0);
+    const float32x4_t d2 = vsubq_f32(load3_neon(x + (size_t)i3 * 3u), p0);
 
     const float *m = dm_inv + (size_t)e * 9u;
     const float m00 = m[0], m01 = m[1], m02 = m[2];
     const float m10 = m[3], m11 = m[4], m12 = m[5];
     const float m20 = m[6], m21 = m[7], m22 = m[8];
 
-    const float f00 = fmaf(ds00, m00, fmaf(ds01, m10, ds02 * m20));
-    const float f01 = fmaf(ds00, m01, fmaf(ds01, m11, ds02 * m21));
-    const float f02 = fmaf(ds00, m02, fmaf(ds01, m12, ds02 * m22));
-    const float f10 = fmaf(ds10, m00, fmaf(ds11, m10, ds12 * m20));
-    const float f11 = fmaf(ds10, m01, fmaf(ds11, m11, ds12 * m21));
-    const float f12 = fmaf(ds10, m02, fmaf(ds11, m12, ds12 * m22));
-    const float f20 = fmaf(ds20, m00, fmaf(ds21, m10, ds22 * m20));
-    const float f21 = fmaf(ds20, m01, fmaf(ds21, m11, ds22 * m21));
-    const float f22 = fmaf(ds20, m02, fmaf(ds21, m12, ds22 * m22));
+    const float32x4_t fc0 =
+        vfmaq_n_f32(vfmaq_n_f32(vmulq_n_f32(d2, m20), d1, m10), d0, m00);
+    const float32x4_t fc1 =
+        vfmaq_n_f32(vfmaq_n_f32(vmulq_n_f32(d2, m21), d1, m11), d0, m01);
+    const float32x4_t fc2 =
+        vfmaq_n_f32(vfmaq_n_f32(vmulq_n_f32(d2, m22), d1, m12), d0, m02);
 
-    const float c00 = fmaf(f11, f22, -f21 * f12);
-    const float c10 = fmaf(f21, f02, -f01 * f22);
-    const float c20 = fmaf(f01, f12, -f11 * f02);
-    const float c01 = fmaf(f12, f20, -f22 * f10);
-    const float c11 = fmaf(f22, f00, -f02 * f20);
-    const float c21 = fmaf(f02, f10, -f12 * f00);
-    const float c02 = fmaf(f10, f21, -f20 * f11);
-    const float c12 = fmaf(f20, f01, -f00 * f21);
-    const float c22 = fmaf(f00, f11, -f10 * f01);
+    const float32x4_t c0 = cross3_neon(fc1, fc2);
+    const float32x4_t c1 = cross3_neon(fc2, fc0);
+    const float32x4_t c2 = cross3_neon(fc0, fc1);
 
-    const float J = fmaf(f00, c00, fmaf(f10, c10, f20 * c20));
+    const float J = dot3_neon(fc0, c0);
     const float jm1 = J - 1.0f;
-    const float ic = fmaf(f00, f00,
-                          fmaf(f01, f01,
-                               fmaf(f02, f02,
-                                    fmaf(f10, f10,
-                                         fmaf(f11, f11,
-                                              fmaf(f12, f12,
-                                                   fmaf(f20, f20,
-                                                        fmaf(f21, f21,
-                                                             f22 * f22))))))));
-
     const float mu = tet_lame != NULL ? tet_lame[2u * (size_t)e + 0u] : mu_g;
     const float lam = tet_lame != NULL ? tet_lame[2u * (size_t)e + 1u] : lam_g;
     const float lamt = lam + mu;
-    const float ve = vol[e];
     const float sc = fmaf(lamt, jm1, -mu);
 
-    const float P00 = fmaf(mu, f00, sc * c00);
-    const float P01 = fmaf(mu, f01, sc * c01);
-    const float P02 = fmaf(mu, f02, sc * c02);
-    const float P10 = fmaf(mu, f10, sc * c10);
-    const float P11 = fmaf(mu, f11, sc * c11);
-    const float P12 = fmaf(mu, f12, sc * c12);
-    const float P20 = fmaf(mu, f20, sc * c20);
-    const float P21 = fmaf(mu, f21, sc * c21);
-    const float P22 = fmaf(mu, f22, sc * c22);
+    const float32x4_t P0 = vfmaq_n_f32(vmulq_n_f32(c0, sc), fc0, mu);
+    const float32x4_t P1 = vfmaq_n_f32(vmulq_n_f32(c1, sc), fc1, mu);
+    const float32x4_t P2 = vfmaq_n_f32(vmulq_n_f32(c2, sc), fc2, mu);
 
+    const float ve = vol[e];
     const float nv = -ve;
-    const float f1x = nv * fmaf(P00, m00, fmaf(P01, m01, P02 * m02));
-    const float f1y = nv * fmaf(P10, m00, fmaf(P11, m01, P12 * m02));
-    const float f1z = nv * fmaf(P20, m00, fmaf(P21, m01, P22 * m02));
-    const float f2x = nv * fmaf(P00, m10, fmaf(P01, m11, P02 * m12));
-    const float f2y = nv * fmaf(P10, m10, fmaf(P11, m11, P12 * m12));
-    const float f2z = nv * fmaf(P20, m10, fmaf(P21, m11, P22 * m12));
-    const float f3x = nv * fmaf(P00, m20, fmaf(P01, m21, P02 * m22));
-    const float f3y = nv * fmaf(P10, m20, fmaf(P11, m21, P12 * m22));
-    const float f3z = nv * fmaf(P20, m20, fmaf(P21, m21, P22 * m22));
+    const float32x4_t f1 = vmulq_n_f32(
+        vfmaq_n_f32(vfmaq_n_f32(vmulq_n_f32(P2, m02), P1, m01), P0, m00), nv);
+    const float32x4_t f2 = vmulq_n_f32(
+        vfmaq_n_f32(vfmaq_n_f32(vmulq_n_f32(P2, m12), P1, m11), P0, m10), nv);
+    const float32x4_t f3 = vmulq_n_f32(
+        vfmaq_n_f32(vfmaq_n_f32(vmulq_n_f32(P2, m22), P1, m21), P0, m20), nv);
+    const float32x4_t f0 = vaddq_f32(vaddq_f32(f1, f2), f3);
 
-    float *q0 = floc + (size_t)(i0 - v0_base) * 3u;
-    float *q1 = floc + (size_t)(i1 - v0_base) * 3u;
-    float *q2 = floc + (size_t)(i2 - v0_base) * 3u;
-    float *q3 = floc + (size_t)(i3 - v0_base) * 3u;
-    q0[0] -= (f1x + f2x + f3x);
-    q0[1] -= (f1y + f2y + f3y);
-    q0[2] -= (f1z + f2z + f3z);
-    q1[0] += f1x;
-    q1[1] += f1y;
-    q1[2] += f1z;
-    q2[0] += f2x;
-    q2[1] += f2y;
-    q2[2] += f2z;
-    q3[0] += f3x;
-    q3[1] += f3y;
-    q3[2] += f3z;
-
-    const double psi = 0.5 * (double)mu * ((double)ic - 3.0) -
-                       (double)mu * (double)jm1 +
-                       0.5 * (double)lamt * (double)jm1 * (double)jm1;
-    return (double)ve * psi;
-}
-
-static double nh_tet4_neon(const uint32_t e4[4], const float *x,
-                           const uint32_t *tets, const float *dm_inv,
-                           const float *vol, float mu_g, float lam_g,
-                           const float *tet_lame, uint32_t v0_base, float *floc,
-                           int want_energy)
-{
-    uint32_t i0[4], i1[4], i2[4], i3[4];
-    float ds00a[4], ds01a[4], ds02a[4];
-    float ds10a[4], ds11a[4], ds12a[4];
-    float ds20a[4], ds21a[4], ds22a[4];
-    float m00a[4], m01a[4], m02a[4];
-    float m10a[4], m11a[4], m12a[4];
-    float m20a[4], m21a[4], m22a[4];
-    float va[4], mua[4], lama[4];
-
-    for (int k = 0; k < 4; k++) {
-        const uint32_t e = e4[k];
-        i0[k] = tets[4u * e + 0u];
-        i1[k] = tets[4u * e + 1u];
-        i2[k] = tets[4u * e + 2u];
-        i3[k] = tets[4u * e + 3u];
-        const float *p0 = x + (size_t)i0[k] * 3u;
-        const float *p1 = x + (size_t)i1[k] * 3u;
-        const float *p2 = x + (size_t)i2[k] * 3u;
-        const float *p3 = x + (size_t)i3[k] * 3u;
-        ds00a[k] = p1[0] - p0[0];
-        ds01a[k] = p2[0] - p0[0];
-        ds02a[k] = p3[0] - p0[0];
-        ds10a[k] = p1[1] - p0[1];
-        ds11a[k] = p2[1] - p0[1];
-        ds12a[k] = p3[1] - p0[1];
-        ds20a[k] = p1[2] - p0[2];
-        ds21a[k] = p2[2] - p0[2];
-        ds22a[k] = p3[2] - p0[2];
-        const float *m = dm_inv + (size_t)e * 9u;
-        m00a[k] = m[0];
-        m01a[k] = m[1];
-        m02a[k] = m[2];
-        m10a[k] = m[3];
-        m11a[k] = m[4];
-        m12a[k] = m[5];
-        m20a[k] = m[6];
-        m21a[k] = m[7];
-        m22a[k] = m[8];
-        va[k] = vol[e];
-        if (tet_lame != NULL) {
-            mua[k] = tet_lame[2u * (size_t)e + 0u];
-            lama[k] = tet_lame[2u * (size_t)e + 1u];
-        }
-    }
-
-    const float32x4_t ds00 = vld1q_f32(ds00a), ds01 = vld1q_f32(ds01a),
-                      ds02 = vld1q_f32(ds02a);
-    const float32x4_t ds10 = vld1q_f32(ds10a), ds11 = vld1q_f32(ds11a),
-                      ds12 = vld1q_f32(ds12a);
-    const float32x4_t ds20 = vld1q_f32(ds20a), ds21 = vld1q_f32(ds21a),
-                      ds22 = vld1q_f32(ds22a);
-    const float32x4_t m00 = vld1q_f32(m00a), m01 = vld1q_f32(m01a),
-                      m02 = vld1q_f32(m02a);
-    const float32x4_t m10 = vld1q_f32(m10a), m11 = vld1q_f32(m11a),
-                      m12 = vld1q_f32(m12a);
-    const float32x4_t m20 = vld1q_f32(m20a), m21 = vld1q_f32(m21a),
-                      m22 = vld1q_f32(m22a);
-
-    const float32x4_t f00 = vfmaq_f32(vfmaq_f32(vmulq_f32(ds02, m20), ds01, m10),
-                                      ds00, m00);
-    const float32x4_t f01 = vfmaq_f32(vfmaq_f32(vmulq_f32(ds02, m21), ds01, m11),
-                                      ds00, m01);
-    const float32x4_t f02 = vfmaq_f32(vfmaq_f32(vmulq_f32(ds02, m22), ds01, m12),
-                                      ds00, m02);
-    const float32x4_t f10 = vfmaq_f32(vfmaq_f32(vmulq_f32(ds12, m20), ds11, m10),
-                                      ds10, m00);
-    const float32x4_t f11 = vfmaq_f32(vfmaq_f32(vmulq_f32(ds12, m21), ds11, m11),
-                                      ds10, m01);
-    const float32x4_t f12 = vfmaq_f32(vfmaq_f32(vmulq_f32(ds12, m22), ds11, m12),
-                                      ds10, m02);
-    const float32x4_t f20 = vfmaq_f32(vfmaq_f32(vmulq_f32(ds22, m20), ds21, m10),
-                                      ds20, m00);
-    const float32x4_t f21 = vfmaq_f32(vfmaq_f32(vmulq_f32(ds22, m21), ds21, m11),
-                                      ds20, m01);
-    const float32x4_t f22 = vfmaq_f32(vfmaq_f32(vmulq_f32(ds22, m22), ds21, m12),
-                                      ds20, m02);
-
-    const float32x4_t c00 = vfmsq_f32(vmulq_f32(f11, f22), f21, f12);
-    const float32x4_t c10 = vfmsq_f32(vmulq_f32(f21, f02), f01, f22);
-    const float32x4_t c20 = vfmsq_f32(vmulq_f32(f01, f12), f11, f02);
-    const float32x4_t c01 = vfmsq_f32(vmulq_f32(f12, f20), f22, f10);
-    const float32x4_t c11 = vfmsq_f32(vmulq_f32(f22, f00), f02, f20);
-    const float32x4_t c21 = vfmsq_f32(vmulq_f32(f02, f10), f12, f00);
-    const float32x4_t c02 = vfmsq_f32(vmulq_f32(f10, f21), f20, f11);
-    const float32x4_t c12 = vfmsq_f32(vmulq_f32(f20, f01), f00, f21);
-    const float32x4_t c22 = vfmsq_f32(vmulq_f32(f00, f11), f10, f01);
-
-    const float32x4_t J =
-        vfmaq_f32(vfmaq_f32(vmulq_f32(f20, c20), f10, c10), f00, c00);
-    const float32x4_t jm1 = vsubq_f32(J, vdupq_n_f32(1.0f));
-
-    const float32x4_t vmu =
-        tet_lame != NULL ? vld1q_f32(mua) : vdupq_n_f32(mu_g);
-    const float32x4_t vlam =
-        tet_lame != NULL ? vld1q_f32(lama) : vdupq_n_f32(lam_g);
-    const float32x4_t vlamt = vaddq_f32(vlam, vmu);
-    const float32x4_t sc = vfmaq_f32(vnegq_f32(vmu), vlamt, jm1);
-    const float32x4_t nv = vnegq_f32(vld1q_f32(va));
-
-    const float32x4_t P00 = vfmaq_f32(vmulq_f32(sc, c00), vmu, f00);
-    const float32x4_t P01 = vfmaq_f32(vmulq_f32(sc, c01), vmu, f01);
-    const float32x4_t P02 = vfmaq_f32(vmulq_f32(sc, c02), vmu, f02);
-    const float32x4_t P10 = vfmaq_f32(vmulq_f32(sc, c10), vmu, f10);
-    const float32x4_t P11 = vfmaq_f32(vmulq_f32(sc, c11), vmu, f11);
-    const float32x4_t P12 = vfmaq_f32(vmulq_f32(sc, c12), vmu, f12);
-    const float32x4_t P20 = vfmaq_f32(vmulq_f32(sc, c20), vmu, f20);
-    const float32x4_t P21 = vfmaq_f32(vmulq_f32(sc, c21), vmu, f21);
-    const float32x4_t P22 = vfmaq_f32(vmulq_f32(sc, c22), vmu, f22);
-
-    float h1x[4], h1y[4], h1z[4];
-    float h2x[4], h2y[4], h2z[4];
-    float h3x[4], h3y[4], h3z[4];
-    vst1q_f32(h1x, vmulq_f32(nv, vfmaq_f32(vfmaq_f32(vmulq_f32(P02, m02), P01,
-                                                     m01),
-                                           P00, m00)));
-    vst1q_f32(h1y, vmulq_f32(nv, vfmaq_f32(vfmaq_f32(vmulq_f32(P12, m02), P11,
-                                                     m01),
-                                           P10, m00)));
-    vst1q_f32(h1z, vmulq_f32(nv, vfmaq_f32(vfmaq_f32(vmulq_f32(P22, m02), P21,
-                                                     m01),
-                                           P20, m00)));
-    vst1q_f32(h2x, vmulq_f32(nv, vfmaq_f32(vfmaq_f32(vmulq_f32(P02, m12), P01,
-                                                     m11),
-                                           P00, m10)));
-    vst1q_f32(h2y, vmulq_f32(nv, vfmaq_f32(vfmaq_f32(vmulq_f32(P12, m12), P11,
-                                                     m11),
-                                           P10, m10)));
-    vst1q_f32(h2z, vmulq_f32(nv, vfmaq_f32(vfmaq_f32(vmulq_f32(P22, m12), P21,
-                                                     m11),
-                                           P20, m10)));
-    vst1q_f32(h3x, vmulq_f32(nv, vfmaq_f32(vfmaq_f32(vmulq_f32(P02, m22), P01,
-                                                     m21),
-                                           P00, m20)));
-    vst1q_f32(h3y, vmulq_f32(nv, vfmaq_f32(vfmaq_f32(vmulq_f32(P12, m22), P11,
-                                                     m21),
-                                           P10, m20)));
-    vst1q_f32(h3z, vmulq_f32(nv, vfmaq_f32(vfmaq_f32(vmulq_f32(P22, m22), P21,
-                                                     m21),
-                                           P20, m20)));
-
-    for (int k = 0; k < 4; k++) {
-        float *q0 = floc + (size_t)(i0[k] - v0_base) * 3u;
-        float *q1 = floc + (size_t)(i1[k] - v0_base) * 3u;
-        float *q2 = floc + (size_t)(i2[k] - v0_base) * 3u;
-        float *q3 = floc + (size_t)(i3[k] - v0_base) * 3u;
-        q0[0] -= (h1x[k] + h2x[k] + h3x[k]);
-        q0[1] -= (h1y[k] + h2y[k] + h3y[k]);
-        q0[2] -= (h1z[k] + h2z[k] + h3z[k]);
-        q1[0] += h1x[k];
-        q1[1] += h1y[k];
-        q1[2] += h1z[k];
-        q2[0] += h2x[k];
-        q2[1] += h2y[k];
-        q2[2] += h2z[k];
-        q3[0] += h3x[k];
-        q3[1] += h3y[k];
-        q3[2] += h3z[k];
-    }
+    sub3_neon(floc + (size_t)(i0 - v0_base) * 3u, f0);
+    add3_neon(floc + (size_t)(i1 - v0_base) * 3u, f1);
+    add3_neon(floc + (size_t)(i2 - v0_base) * 3u, f2);
+    add3_neon(floc + (size_t)(i3 - v0_base) * 3u, f3);
 
     if (!want_energy) {
         return 0.0;
     }
-    float32x4_t ic = vmulq_f32(f00, f00);
-    ic = vfmaq_f32(ic, f01, f01);
-    ic = vfmaq_f32(ic, f02, f02);
-    ic = vfmaq_f32(ic, f10, f10);
-    ic = vfmaq_f32(ic, f11, f11);
-    ic = vfmaq_f32(ic, f12, f12);
-    ic = vfmaq_f32(ic, f20, f20);
-    ic = vfmaq_f32(ic, f21, f21);
-    ic = vfmaq_f32(ic, f22, f22);
-    float ica[4], jm1a[4];
-    vst1q_f32(ica, ic);
-    vst1q_f32(jm1a, jm1);
-    double esum = 0.0;
-    for (int k = 0; k < 4; k++) {
-        const double mu = tet_lame != NULL ? (double)mua[k] : (double)mu_g;
-        const double lam = tet_lame != NULL ? (double)lama[k] : (double)lam_g;
-        const double jm = (double)jm1a[k];
-        const double psi = 0.5 * mu * ((double)ica[k] - 3.0) - mu * jm +
-                           0.5 * (lam + mu) * jm * jm;
-        esum += (double)va[k] * psi;
-    }
-    return esum;
+    const float ic =
+        dot3_neon(fc0, fc0) + dot3_neon(fc1, fc1) + dot3_neon(fc2, fc2);
+    const double jm = (double)jm1;
+    const double psi = 0.5 * (double)mu * ((double)ic - 3.0) -
+                       (double)mu * jm + 0.5 * (double)lamt * jm * jm;
+    return (double)ve * psi;
 }
 
 typedef struct fem_nh_bbox_ctx {
@@ -1374,16 +1229,10 @@ static void fem_nh_bbox_worker(void *vctx, uint32_t tid)
         memset(floc, 0, span * 3u * sizeof(float));
     }
     double esum = 0.0;
-    uint32_t e = lo;
-    for (; e + 4u <= hi; e += 4u) {
-        const uint32_t e4[4] = {e, e + 1u, e + 2u, e + 3u};
-        esum += nh_tet4_neon(e4, c->x, c->tets, c->dm_inv, c->vol, c->mu,
-                             c->lam, c->tet_lame, v0_base, floc,
-                             c->want_energy);
-    }
-    for (; e < hi; e++) {
-        esum += nh_tet_scalar(e, c->x, c->tets, c->dm_inv, c->vol, c->mu,
-                              c->lam, c->tet_lame, v0_base, floc);
+    const int we = c->want_energy;
+    for (uint32_t e = lo; e < hi; e++) {
+        esum += nh_tet_neon3(e, c->x, c->tets, c->dm_inv, c->vol, c->mu, c->lam,
+                             c->tet_lame, v0_base, floc, we);
     }
     c->energy[tid] = esum;
 }
@@ -1414,33 +1263,108 @@ static void fem_nh_color_worker(void *vctx, uint32_t tid)
     const uint32_t hi =
         c->c_lo + (uint32_t)(((uint64_t)cnt * (tid + 1u)) / c->threads);
     double esum = 0.0;
-    uint32_t k = lo;
+    const int we = c->want_energy;
     if (c->tet_order == NULL) {
-        for (; k + 4u <= hi; k += 4u) {
-            const uint32_t e4[4] = {k, k + 1u, k + 2u, k + 3u};
-            esum += nh_tet4_neon(e4, c->x, c->tets, c->dm_inv, c->vol, c->mu,
-                                 c->lam, c->tet_lame, 0u, c->f_out,
-                                 c->want_energy);
-        }
-        for (; k < hi; k++) {
-            esum += nh_tet_scalar(k, c->x, c->tets, c->dm_inv, c->vol, c->mu,
-                                  c->lam, c->tet_lame, 0u, c->f_out);
+        for (uint32_t k = lo; k < hi; k++) {
+            esum += nh_tet_neon3(k, c->x, c->tets, c->dm_inv, c->vol, c->mu,
+                                 c->lam, c->tet_lame, 0u, c->f_out, we);
         }
     } else {
-        for (; k + 4u <= hi; k += 4u) {
-            const uint32_t e4[4] = {c->tet_order[k], c->tet_order[k + 1u],
-                                    c->tet_order[k + 2u], c->tet_order[k + 3u]};
-            esum += nh_tet4_neon(e4, c->x, c->tets, c->dm_inv, c->vol, c->mu,
-                                 c->lam, c->tet_lame, 0u, c->f_out,
-                                 c->want_energy);
-        }
-        for (; k < hi; k++) {
-            esum += nh_tet_scalar(c->tet_order[k], c->x, c->tets, c->dm_inv,
-                                  c->vol, c->mu, c->lam, c->tet_lame, 0u,
-                                  c->f_out);
+        for (uint32_t k = lo; k < hi; k++) {
+            esum += nh_tet_neon3(c->tet_order[k], c->x, c->tets, c->dm_inv,
+                                 c->vol, c->mu, c->lam, c->tet_lame, 0u,
+                                 c->f_out, we);
         }
     }
     c->energy[tid] = esum;
+}
+
+__attribute__((visibility("hidden"))) bm_status
+bm_cpu_fem_tet_neohookean_stage(uint32_t n_verts, const float *x,
+                                const uint32_t *tets, const float *dm_inv,
+                                const float *vol, float mu, float lam,
+                                const float *tet_lame, uint32_t t_start,
+                                uint32_t t_end, uint32_t threads,
+                                int want_energy, double *energy_out,
+                                bm_fem_cpu_staged *staged_out)
+{
+    if (energy_out) *energy_out = 0.0;
+    memset(staged_out, 0, sizeof *staged_out);
+    staged_out->sc_slot = -1;
+    staged_out->fpv = 3u;
+    if (t_start >= t_end) {
+        return BM_OK;
+    }
+
+    const uint32_t count = t_end - t_start;
+    uint32_t n_parts = resolve_threads(threads, count, 1024u);
+    fem_plan_bboxes(tets, n_verts, t_start, t_end, n_parts, 3u,
+                    &staged_out->plan);
+    if (staged_out->plan.oob_found != 0u) {
+        return BM_ERR_RANGE;
+    }
+    while (n_parts > 1u &&
+           staged_out->plan.total_floats * sizeof(float) >
+               FEM_CPU_BBOX_LIMIT_BYTES) {
+        n_parts = (n_parts + 1u) / 2u;
+        fem_plan_bboxes(tets, n_verts, t_start, t_end, n_parts, 3u,
+                        &staged_out->plan);
+    }
+    if (staged_out->plan.total_floats * sizeof(float) >
+        FEM_CPU_BBOX_LIMIT_BYTES) {
+        return BM_ERR_MEMORY;
+    }
+
+    const size_t bytes =
+        (staged_out->plan.total_floats > 0u ? staged_out->plan.total_floats
+                                            : 32u) *
+        sizeof(float);
+    staged_out->sc =
+        (float *)fem_scratch_borrow(bytes, &staged_out->sc_slot);
+    if (staged_out->sc == NULL) {
+        return BM_ERR_MEMORY;
+    }
+
+    fem_nh_bbox_ctx ctx;
+    memset(&ctx, 0, sizeof ctx);
+    ctx.x = x;
+    ctx.tets = tets;
+    ctx.dm_inv = dm_inv;
+    ctx.vol = vol;
+    ctx.mu = mu;
+    ctx.lam = lam;
+    ctx.tet_lame = tet_lame;
+    ctx.scratch = staged_out->sc;
+    ctx.plan = &staged_out->plan;
+    ctx.want_energy = want_energy;
+    if (n_parts <= 1u) {
+        fem_nh_bbox_worker(&ctx, 0u);
+    } else {
+        bm_sme_pool_run(fem_nh_bbox_worker, &ctx, n_parts);
+    }
+
+    double esum = 0.0;
+    uint32_t g_vlo = n_verts;
+    uint32_t g_vhi = 0u;
+    for (uint32_t i = 0u; i < n_parts; i++) {
+        esum += ctx.energy[i];
+        if (staged_out->plan.v_hi[i] > staged_out->plan.v_lo[i]) {
+            if (staged_out->plan.v_lo[i] < g_vlo) {
+                g_vlo = staged_out->plan.v_lo[i];
+            }
+            if (staged_out->plan.v_hi[i] > g_vhi) {
+                g_vhi = staged_out->plan.v_hi[i];
+            }
+        }
+    }
+    if (g_vlo >= g_vhi) {
+        g_vlo = 0u;
+        g_vhi = 0u;
+    }
+    staged_out->g_vlo = g_vlo;
+    staged_out->g_vhi = g_vhi;
+    if (energy_out) *energy_out = esum;
+    return BM_OK;
 }
 
 __attribute__((visibility("hidden"))) bm_status
@@ -1491,15 +1415,9 @@ bm_cpu_fem_tet_neohookean_range(uint32_t n_verts, const float *x,
             }
         }
         double esum = 0.0;
-        uint32_t e = t_start;
-        for (; e + 4u <= t_end; e += 4u) {
-            const uint32_t e4[4] = {e, e + 1u, e + 2u, e + 3u};
-            esum += nh_tet4_neon(e4, x, tets, dm_inv, vol, mu, lam, tet_lame,
-                                 0u, f_out, want_energy);
-        }
-        for (; e < t_end; e++) {
-            esum += nh_tet_scalar(e, x, tets, dm_inv, vol, mu, lam, tet_lame,
-                                  0u, f_out);
+        for (uint32_t e = t_start; e < t_end; e++) {
+            esum += nh_tet_neon3(e, x, tets, dm_inv, vol, mu, lam, tet_lame, 0u,
+                                 f_out, want_energy);
         }
         if (energy_out) *energy_out = esum;
         if (vmin_out) *vmin_out = vlo;
@@ -1691,228 +1609,64 @@ bm_status bm_cpu_fem_tet_neohookean_f32(
 // 3. Matrix-Free Linear Elasticity Operator y = (alpha_m * M + K) * u
 // ---------------------------------------------------------------------------
 
-static inline void stiff_tet_scalar(uint32_t e, const float *u,
-                                    const uint32_t *tets, const float *dm_inv,
-                                    const float *vol, float mu_g, float lam_g,
-                                    const float *tet_lame, uint32_t v0_base,
-                                    float *yloc)
+static inline void stiff_tet_neon3(uint32_t e, const float *u,
+                                   const uint32_t *tets, const float *dm_inv,
+                                   const float *vol, float mu_g, float lam_g,
+                                   const float *tet_lame, uint32_t v0_base,
+                                   float *yloc)
 {
-    const uint32_t i0 = tets[4u * e + 0u];
-    const uint32_t i1 = tets[4u * e + 1u];
-    const uint32_t i2 = tets[4u * e + 2u];
-    const uint32_t i3 = tets[4u * e + 3u];
-    const float *u0 = u + (size_t)i0 * 3u;
-    const float *u1 = u + (size_t)i1 * 3u;
-    const float *u2 = u + (size_t)i2 * 3u;
-    const float *u3 = u + (size_t)i3 * 3u;
-
-    const float du00 = u1[0] - u0[0], du01 = u2[0] - u0[0], du02 = u3[0] - u0[0];
-    const float du10 = u1[1] - u0[1], du11 = u2[1] - u0[1], du12 = u3[1] - u0[1];
-    const float du20 = u1[2] - u0[2], du21 = u2[2] - u0[2], du22 = u3[2] - u0[2];
+    const uint32_t i0 = tets[4u * (size_t)e + 0u];
+    const uint32_t i1 = tets[4u * (size_t)e + 1u];
+    const uint32_t i2 = tets[4u * (size_t)e + 2u];
+    const uint32_t i3 = tets[4u * (size_t)e + 3u];
+    const float32x4_t u0 = load3_neon(u + (size_t)i0 * 3u);
+    const float32x4_t d0 = vsubq_f32(load3_neon(u + (size_t)i1 * 3u), u0);
+    const float32x4_t d1 = vsubq_f32(load3_neon(u + (size_t)i2 * 3u), u0);
+    const float32x4_t d2 = vsubq_f32(load3_neon(u + (size_t)i3 * 3u), u0);
 
     const float *m = dm_inv + (size_t)e * 9u;
     const float m00 = m[0], m01 = m[1], m02 = m[2];
     const float m10 = m[3], m11 = m[4], m12 = m[5];
     const float m20 = m[6], m21 = m[7], m22 = m[8];
 
-    const float g00 = fmaf(du00, m00, fmaf(du01, m10, du02 * m20));
-    const float g01 = fmaf(du00, m01, fmaf(du01, m11, du02 * m21));
-    const float g02 = fmaf(du00, m02, fmaf(du01, m12, du02 * m22));
-    const float g10 = fmaf(du10, m00, fmaf(du11, m10, du12 * m20));
-    const float g11 = fmaf(du10, m01, fmaf(du11, m11, du12 * m21));
-    const float g12 = fmaf(du10, m02, fmaf(du11, m12, du12 * m22));
-    const float g20 = fmaf(du20, m00, fmaf(du21, m10, du22 * m20));
-    const float g21 = fmaf(du20, m01, fmaf(du21, m11, du22 * m21));
-    const float g22 = fmaf(du20, m02, fmaf(du21, m12, du22 * m22));
+    const float32x4_t gc0 =
+        vfmaq_n_f32(vfmaq_n_f32(vmulq_n_f32(d2, m20), d1, m10), d0, m00);
+    const float32x4_t gc1 =
+        vfmaq_n_f32(vfmaq_n_f32(vmulq_n_f32(d2, m21), d1, m11), d0, m01);
+    const float32x4_t gc2 =
+        vfmaq_n_f32(vfmaq_n_f32(vmulq_n_f32(d2, m22), d1, m12), d0, m02);
 
     const float mu = tet_lame != NULL ? tet_lame[2u * (size_t)e + 0u] : mu_g;
     const float lam = tet_lame != NULL ? tet_lame[2u * (size_t)e + 1u] : lam_g;
     const float two_mu = 2.0f * mu;
-    const float ltr = lam * (g00 + g11 + g22);
+    const float ltr = lam * (gc0[0] + gc1[1] + gc2[2]);
 
-    const float s00 = fmaf(two_mu, g00, ltr);
-    const float s11 = fmaf(two_mu, g11, ltr);
-    const float s22 = fmaf(two_mu, g22, ltr);
-    const float s01 = mu * (g01 + g10);
-    const float s02 = mu * (g02 + g20);
-    const float s12 = mu * (g12 + g21);
+    const float s00 = fmaf(two_mu, gc0[0], ltr);
+    const float s11 = fmaf(two_mu, gc1[1], ltr);
+    const float s22 = fmaf(two_mu, gc2[2], ltr);
+    const float s01 = mu * (gc1[0] + gc0[1]);
+    const float s02 = mu * (gc2[0] + gc0[2]);
+    const float s12 = mu * (gc2[1] + gc1[2]);
 
+    const float32x4_t sc0 = {s00, s01, s02, 0.0f};
+    const float32x4_t sc1 = {s01, s11, s12, 0.0f};
+    const float32x4_t sc2 = {s02, s12, s22, 0.0f};
     const float ve = vol[e];
-    const float y1x = ve * fmaf(s00, m00, fmaf(s01, m01, s02 * m02));
-    const float y1y = ve * fmaf(s01, m00, fmaf(s11, m01, s12 * m02));
-    const float y1z = ve * fmaf(s02, m00, fmaf(s12, m01, s22 * m02));
-    const float y2x = ve * fmaf(s00, m10, fmaf(s01, m11, s02 * m12));
-    const float y2y = ve * fmaf(s01, m10, fmaf(s11, m11, s12 * m12));
-    const float y2z = ve * fmaf(s02, m10, fmaf(s12, m11, s22 * m12));
-    const float y3x = ve * fmaf(s00, m20, fmaf(s01, m21, s02 * m22));
-    const float y3y = ve * fmaf(s01, m20, fmaf(s11, m21, s12 * m22));
-    const float y3z = ve * fmaf(s02, m20, fmaf(s12, m21, s22 * m22));
+    const float32x4_t y1 = vmulq_n_f32(
+        vfmaq_n_f32(vfmaq_n_f32(vmulq_n_f32(sc2, m02), sc1, m01), sc0, m00),
+        ve);
+    const float32x4_t y2 = vmulq_n_f32(
+        vfmaq_n_f32(vfmaq_n_f32(vmulq_n_f32(sc2, m12), sc1, m11), sc0, m10),
+        ve);
+    const float32x4_t y3 = vmulq_n_f32(
+        vfmaq_n_f32(vfmaq_n_f32(vmulq_n_f32(sc2, m22), sc1, m21), sc0, m20),
+        ve);
+    const float32x4_t y0 = vaddq_f32(vaddq_f32(y1, y2), y3);
 
-    float *q0 = yloc + (size_t)(i0 - v0_base) * 3u;
-    float *q1 = yloc + (size_t)(i1 - v0_base) * 3u;
-    float *q2 = yloc + (size_t)(i2 - v0_base) * 3u;
-    float *q3 = yloc + (size_t)(i3 - v0_base) * 3u;
-    q0[0] -= (y1x + y2x + y3x);
-    q0[1] -= (y1y + y2y + y3y);
-    q0[2] -= (y1z + y2z + y3z);
-    q1[0] += y1x;
-    q1[1] += y1y;
-    q1[2] += y1z;
-    q2[0] += y2x;
-    q2[1] += y2y;
-    q2[2] += y2z;
-    q3[0] += y3x;
-    q3[1] += y3y;
-    q3[2] += y3z;
-}
-
-static void stiff_tet4_neon(const uint32_t e4[4], const float *u,
-                            const uint32_t *tets, const float *dm_inv,
-                            const float *vol, float mu_g, float lam_g,
-                            const float *tet_lame, uint32_t v0_base,
-                            float *yloc)
-{
-    uint32_t i0[4], i1[4], i2[4], i3[4];
-    float du00a[4], du01a[4], du02a[4];
-    float du10a[4], du11a[4], du12a[4];
-    float du20a[4], du21a[4], du22a[4];
-    float m00a[4], m01a[4], m02a[4];
-    float m10a[4], m11a[4], m12a[4];
-    float m20a[4], m21a[4], m22a[4];
-    float va[4], mua[4], lama[4];
-
-    for (int k = 0; k < 4; k++) {
-        const uint32_t e = e4[k];
-        i0[k] = tets[4u * e + 0u];
-        i1[k] = tets[4u * e + 1u];
-        i2[k] = tets[4u * e + 2u];
-        i3[k] = tets[4u * e + 3u];
-        const float *u0 = u + (size_t)i0[k] * 3u;
-        const float *u1 = u + (size_t)i1[k] * 3u;
-        const float *u2 = u + (size_t)i2[k] * 3u;
-        const float *u3 = u + (size_t)i3[k] * 3u;
-        du00a[k] = u1[0] - u0[0];
-        du01a[k] = u2[0] - u0[0];
-        du02a[k] = u3[0] - u0[0];
-        du10a[k] = u1[1] - u0[1];
-        du11a[k] = u2[1] - u0[1];
-        du12a[k] = u3[1] - u0[1];
-        du20a[k] = u1[2] - u0[2];
-        du21a[k] = u2[2] - u0[2];
-        du22a[k] = u3[2] - u0[2];
-        const float *m = dm_inv + (size_t)e * 9u;
-        m00a[k] = m[0];
-        m01a[k] = m[1];
-        m02a[k] = m[2];
-        m10a[k] = m[3];
-        m11a[k] = m[4];
-        m12a[k] = m[5];
-        m20a[k] = m[6];
-        m21a[k] = m[7];
-        m22a[k] = m[8];
-        va[k] = vol[e];
-        if (tet_lame != NULL) {
-            mua[k] = tet_lame[2u * (size_t)e + 0u];
-            lama[k] = tet_lame[2u * (size_t)e + 1u];
-        }
-    }
-
-    const float32x4_t du00 = vld1q_f32(du00a), du01 = vld1q_f32(du01a),
-                      du02 = vld1q_f32(du02a);
-    const float32x4_t du10 = vld1q_f32(du10a), du11 = vld1q_f32(du11a),
-                      du12 = vld1q_f32(du12a);
-    const float32x4_t du20 = vld1q_f32(du20a), du21 = vld1q_f32(du21a),
-                      du22 = vld1q_f32(du22a);
-    const float32x4_t m00 = vld1q_f32(m00a), m01 = vld1q_f32(m01a),
-                      m02 = vld1q_f32(m02a);
-    const float32x4_t m10 = vld1q_f32(m10a), m11 = vld1q_f32(m11a),
-                      m12 = vld1q_f32(m12a);
-    const float32x4_t m20 = vld1q_f32(m20a), m21 = vld1q_f32(m21a),
-                      m22 = vld1q_f32(m22a);
-
-    const float32x4_t g00 =
-        vfmaq_f32(vfmaq_f32(vmulq_f32(du02, m20), du01, m10), du00, m00);
-    const float32x4_t g01 =
-        vfmaq_f32(vfmaq_f32(vmulq_f32(du02, m21), du01, m11), du00, m01);
-    const float32x4_t g02 =
-        vfmaq_f32(vfmaq_f32(vmulq_f32(du02, m22), du01, m12), du00, m02);
-    const float32x4_t g10 =
-        vfmaq_f32(vfmaq_f32(vmulq_f32(du12, m20), du11, m10), du10, m00);
-    const float32x4_t g11 =
-        vfmaq_f32(vfmaq_f32(vmulq_f32(du12, m21), du11, m11), du10, m01);
-    const float32x4_t g12 =
-        vfmaq_f32(vfmaq_f32(vmulq_f32(du12, m22), du11, m12), du10, m02);
-    const float32x4_t g20 =
-        vfmaq_f32(vfmaq_f32(vmulq_f32(du22, m20), du21, m10), du20, m00);
-    const float32x4_t g21 =
-        vfmaq_f32(vfmaq_f32(vmulq_f32(du22, m21), du21, m11), du20, m01);
-    const float32x4_t g22 =
-        vfmaq_f32(vfmaq_f32(vmulq_f32(du22, m22), du21, m12), du20, m02);
-
-    const float32x4_t vmu =
-        tet_lame != NULL ? vld1q_f32(mua) : vdupq_n_f32(mu_g);
-    const float32x4_t vlam =
-        tet_lame != NULL ? vld1q_f32(lama) : vdupq_n_f32(lam_g);
-    const float32x4_t v2mu = vaddq_f32(vmu, vmu);
-    const float32x4_t ltr = vmulq_f32(vlam, vaddq_f32(vaddq_f32(g00, g11), g22));
-
-    const float32x4_t s00 = vfmaq_f32(ltr, v2mu, g00);
-    const float32x4_t s11 = vfmaq_f32(ltr, v2mu, g11);
-    const float32x4_t s22 = vfmaq_f32(ltr, v2mu, g22);
-    const float32x4_t s01 = vmulq_f32(vmu, vaddq_f32(g01, g10));
-    const float32x4_t s02 = vmulq_f32(vmu, vaddq_f32(g02, g20));
-    const float32x4_t s12 = vmulq_f32(vmu, vaddq_f32(g12, g21));
-    const float32x4_t vv = vld1q_f32(va);
-
-    float y1x[4], y1y[4], y1z[4];
-    float y2x[4], y2y[4], y2z[4];
-    float y3x[4], y3y[4], y3z[4];
-    vst1q_f32(y1x, vmulq_f32(vv, vfmaq_f32(vfmaq_f32(vmulq_f32(s02, m02), s01,
-                                                     m01),
-                                           s00, m00)));
-    vst1q_f32(y1y, vmulq_f32(vv, vfmaq_f32(vfmaq_f32(vmulq_f32(s12, m02), s11,
-                                                     m01),
-                                           s01, m00)));
-    vst1q_f32(y1z, vmulq_f32(vv, vfmaq_f32(vfmaq_f32(vmulq_f32(s22, m02), s12,
-                                                     m01),
-                                           s02, m00)));
-    vst1q_f32(y2x, vmulq_f32(vv, vfmaq_f32(vfmaq_f32(vmulq_f32(s02, m12), s01,
-                                                     m11),
-                                           s00, m10)));
-    vst1q_f32(y2y, vmulq_f32(vv, vfmaq_f32(vfmaq_f32(vmulq_f32(s12, m12), s11,
-                                                     m11),
-                                           s01, m10)));
-    vst1q_f32(y2z, vmulq_f32(vv, vfmaq_f32(vfmaq_f32(vmulq_f32(s22, m12), s12,
-                                                     m11),
-                                           s02, m10)));
-    vst1q_f32(y3x, vmulq_f32(vv, vfmaq_f32(vfmaq_f32(vmulq_f32(s02, m22), s01,
-                                                     m21),
-                                           s00, m20)));
-    vst1q_f32(y3y, vmulq_f32(vv, vfmaq_f32(vfmaq_f32(vmulq_f32(s12, m22), s11,
-                                                     m21),
-                                           s01, m20)));
-    vst1q_f32(y3z, vmulq_f32(vv, vfmaq_f32(vfmaq_f32(vmulq_f32(s22, m22), s12,
-                                                     m21),
-                                           s02, m20)));
-
-    for (int k = 0; k < 4; k++) {
-        float *q0 = yloc + (size_t)(i0[k] - v0_base) * 3u;
-        float *q1 = yloc + (size_t)(i1[k] - v0_base) * 3u;
-        float *q2 = yloc + (size_t)(i2[k] - v0_base) * 3u;
-        float *q3 = yloc + (size_t)(i3[k] - v0_base) * 3u;
-        q0[0] -= (y1x[k] + y2x[k] + y3x[k]);
-        q0[1] -= (y1y[k] + y2y[k] + y3y[k]);
-        q0[2] -= (y1z[k] + y2z[k] + y3z[k]);
-        q1[0] += y1x[k];
-        q1[1] += y1y[k];
-        q1[2] += y1z[k];
-        q2[0] += y2x[k];
-        q2[1] += y2y[k];
-        q2[2] += y2z[k];
-        q3[0] += y3x[k];
-        q3[1] += y3y[k];
-        q3[2] += y3z[k];
-    }
+    sub3_neon(yloc + (size_t)(i0 - v0_base) * 3u, y0);
+    add3_neon(yloc + (size_t)(i1 - v0_base) * 3u, y1);
+    add3_neon(yloc + (size_t)(i2 - v0_base) * 3u, y2);
+    add3_neon(yloc + (size_t)(i3 - v0_base) * 3u, y3);
 }
 
 typedef struct fem_stiff_bbox_ctx {
@@ -1939,15 +1693,9 @@ static void fem_stiff_bbox_worker(void *vctx, uint32_t tid)
     if (span > 0u) {
         memset(yloc, 0, span * 3u * sizeof(float));
     }
-    uint32_t e = lo;
-    for (; e + 4u <= hi; e += 4u) {
-        const uint32_t e4[4] = {e, e + 1u, e + 2u, e + 3u};
-        stiff_tet4_neon(e4, c->u, c->tets, c->dm_inv, c->vol, c->mu, c->lam,
+    for (uint32_t e = lo; e < hi; e++) {
+        stiff_tet_neon3(e, c->u, c->tets, c->dm_inv, c->vol, c->mu, c->lam,
                         c->tet_lame, v0_base, yloc);
-    }
-    for (; e < hi; e++) {
-        stiff_tet_scalar(e, c->u, c->tets, c->dm_inv, c->vol, c->mu, c->lam,
-                         c->tet_lame, v0_base, yloc);
     }
 }
 
@@ -1974,29 +1722,90 @@ static void fem_stiff_color_worker(void *vctx, uint32_t tid)
         c->c_lo + (uint32_t)(((uint64_t)cnt * tid) / c->threads);
     const uint32_t hi =
         c->c_lo + (uint32_t)(((uint64_t)cnt * (tid + 1u)) / c->threads);
-    uint32_t k = lo;
     if (c->tet_order == NULL) {
-        for (; k + 4u <= hi; k += 4u) {
-            const uint32_t e4[4] = {k, k + 1u, k + 2u, k + 3u};
-            stiff_tet4_neon(e4, c->u, c->tets, c->dm_inv, c->vol, c->mu, c->lam,
+        for (uint32_t k = lo; k < hi; k++) {
+            stiff_tet_neon3(k, c->u, c->tets, c->dm_inv, c->vol, c->mu, c->lam,
                             c->tet_lame, 0u, c->y_out);
-        }
-        for (; k < hi; k++) {
-            stiff_tet_scalar(k, c->u, c->tets, c->dm_inv, c->vol, c->mu, c->lam,
-                             c->tet_lame, 0u, c->y_out);
         }
     } else {
-        for (; k + 4u <= hi; k += 4u) {
-            const uint32_t e4[4] = {c->tet_order[k], c->tet_order[k + 1u],
-                                    c->tet_order[k + 2u], c->tet_order[k + 3u]};
-            stiff_tet4_neon(e4, c->u, c->tets, c->dm_inv, c->vol, c->mu, c->lam,
-                            c->tet_lame, 0u, c->y_out);
-        }
-        for (; k < hi; k++) {
-            stiff_tet_scalar(c->tet_order[k], c->u, c->tets, c->dm_inv, c->vol,
-                             c->mu, c->lam, c->tet_lame, 0u, c->y_out);
+        for (uint32_t k = lo; k < hi; k++) {
+            stiff_tet_neon3(c->tet_order[k], c->u, c->tets, c->dm_inv, c->vol,
+                            c->mu, c->lam, c->tet_lame, 0u, c->y_out);
         }
     }
+}
+
+__attribute__((visibility("hidden"))) bm_status
+bm_cpu_fem_tet_stiffness_stage(uint32_t n_verts, const float *u,
+                               const uint32_t *tets, const float *dm_inv,
+                               const float *vol, float mu, float lam,
+                               const float *tet_lame, uint32_t t_start,
+                               uint32_t t_end, uint32_t threads,
+                               bm_fem_cpu_staged *staged_out)
+{
+    memset(staged_out, 0, sizeof *staged_out);
+    staged_out->sc_slot = -1;
+    staged_out->fpv = 3u;
+    if (t_start >= t_end) {
+        return BM_OK;
+    }
+
+    const uint32_t count = t_end - t_start;
+    uint32_t n_parts = resolve_threads(threads, count, 1024u);
+    fem_plan_bboxes(tets, n_verts, t_start, t_end, n_parts, 3u,
+                    &staged_out->plan);
+    if (staged_out->plan.oob_found != 0u) {
+        return BM_ERR_RANGE;
+    }
+    while (n_parts > 1u &&
+           staged_out->plan.total_floats * sizeof(float) >
+               FEM_CPU_BBOX_LIMIT_BYTES) {
+        n_parts = (n_parts + 1u) / 2u;
+        fem_plan_bboxes(tets, n_verts, t_start, t_end, n_parts, 3u,
+                        &staged_out->plan);
+    }
+    if (staged_out->plan.total_floats * sizeof(float) >
+        FEM_CPU_BBOX_LIMIT_BYTES) {
+        return BM_ERR_MEMORY;
+    }
+
+    const size_t bytes =
+        (staged_out->plan.total_floats > 0u ? staged_out->plan.total_floats
+                                            : 32u) *
+        sizeof(float);
+    staged_out->sc =
+        (float *)fem_scratch_borrow(bytes, &staged_out->sc_slot);
+    if (staged_out->sc == NULL) {
+        return BM_ERR_MEMORY;
+    }
+
+    fem_stiff_bbox_ctx ctx = {u,   tets,     dm_inv,        vol, mu,
+                              lam, tet_lame, staged_out->sc, &staged_out->plan};
+    if (n_parts <= 1u) {
+        fem_stiff_bbox_worker(&ctx, 0u);
+    } else {
+        bm_sme_pool_run(fem_stiff_bbox_worker, &ctx, n_parts);
+    }
+
+    uint32_t g_vlo = n_verts;
+    uint32_t g_vhi = 0u;
+    for (uint32_t i = 0u; i < n_parts; i++) {
+        if (staged_out->plan.v_hi[i] > staged_out->plan.v_lo[i]) {
+            if (staged_out->plan.v_lo[i] < g_vlo) {
+                g_vlo = staged_out->plan.v_lo[i];
+            }
+            if (staged_out->plan.v_hi[i] > g_vhi) {
+                g_vhi = staged_out->plan.v_hi[i];
+            }
+        }
+    }
+    if (g_vlo >= g_vhi) {
+        g_vlo = 0u;
+        g_vhi = 0u;
+    }
+    staged_out->g_vlo = g_vlo;
+    staged_out->g_vhi = g_vhi;
+    return BM_OK;
 }
 
 typedef struct fem_mass_add_ctx {
@@ -2086,15 +1895,9 @@ bm_cpu_fem_tet_stiffness_range(uint32_t n_verts, const float *u,
                 memset(y_out, 0, (size_t)n_verts * 3u * sizeof(float));
             }
         }
-        uint32_t e = t_start;
-        for (; e + 4u <= t_end; e += 4u) {
-            const uint32_t e4[4] = {e, e + 1u, e + 2u, e + 3u};
-            stiff_tet4_neon(e4, u, tets, dm_inv, vol, mu, lam, tet_lame, 0u,
+        for (uint32_t e = t_start; e < t_end; e++) {
+            stiff_tet_neon3(e, u, tets, dm_inv, vol, mu, lam, tet_lame, 0u,
                             y_out);
-        }
-        for (; e < t_end; e++) {
-            stiff_tet_scalar(e, u, tets, dm_inv, vol, mu, lam, tet_lame, 0u,
-                             y_out);
         }
         if (vmin_out) *vmin_out = vlo;
         if (vmax_out) *vmax_out = vhi;
@@ -2483,6 +2286,78 @@ bm_cpu_fem_tet_diag_sym6_range(uint32_t n_verts, const uint32_t *tets,
 
     if (vmin_out) *vmin_out = g_vlo;
     if (vmax_out) *vmax_out = g_vhi;
+    return BM_OK;
+}
+
+__attribute__((visibility("hidden"))) bm_status
+bm_cpu_fem_tet_diag_sym6_stage(uint32_t n_verts, const uint32_t *tets,
+                               const float *dm_inv, const float *vol, float mu,
+                               float lam, const float *tet_lame,
+                               uint32_t t_start, uint32_t t_end,
+                               uint32_t threads, bm_fem_cpu_staged *staged_out)
+{
+    memset(staged_out, 0, sizeof *staged_out);
+    staged_out->sc_slot = -1;
+    staged_out->fpv = 6u;
+    if (t_start >= t_end) {
+        return BM_OK;
+    }
+
+    const uint32_t count = t_end - t_start;
+    uint32_t n_parts = resolve_threads(threads, count, 1024u);
+    fem_plan_bboxes(tets, n_verts, t_start, t_end, n_parts, 6u,
+                    &staged_out->plan);
+    if (staged_out->plan.oob_found != 0u) {
+        return BM_ERR_RANGE;
+    }
+    while (n_parts > 1u &&
+           staged_out->plan.total_floats * sizeof(float) >
+               FEM_CPU_BBOX_LIMIT_BYTES) {
+        n_parts = (n_parts + 1u) / 2u;
+        fem_plan_bboxes(tets, n_verts, t_start, t_end, n_parts, 6u,
+                        &staged_out->plan);
+    }
+    if (staged_out->plan.total_floats * sizeof(float) >
+        FEM_CPU_BBOX_LIMIT_BYTES) {
+        return BM_ERR_MEMORY;
+    }
+
+    const size_t bytes =
+        (staged_out->plan.total_floats > 0u ? staged_out->plan.total_floats
+                                            : 32u) *
+        sizeof(float);
+    staged_out->sc =
+        (float *)fem_scratch_borrow(bytes, &staged_out->sc_slot);
+    if (staged_out->sc == NULL) {
+        return BM_ERR_MEMORY;
+    }
+    fem_diag_bbox_ctx ctx = {tets,     dm_inv,        vol, mu,
+                             lam,      tet_lame, staged_out->sc,
+                             &staged_out->plan};
+    if (n_parts <= 1u) {
+        fem_diag_bbox_worker(&ctx, 0u);
+    } else {
+        bm_sme_pool_run(fem_diag_bbox_worker, &ctx, n_parts);
+    }
+
+    uint32_t g_vlo = n_verts;
+    uint32_t g_vhi = 0u;
+    for (uint32_t i = 0u; i < n_parts; i++) {
+        if (staged_out->plan.v_hi[i] > staged_out->plan.v_lo[i]) {
+            if (staged_out->plan.v_lo[i] < g_vlo) {
+                g_vlo = staged_out->plan.v_lo[i];
+            }
+            if (staged_out->plan.v_hi[i] > g_vhi) {
+                g_vhi = staged_out->plan.v_hi[i];
+            }
+        }
+    }
+    if (g_vlo >= g_vhi) {
+        g_vlo = 0u;
+        g_vhi = 0u;
+    }
+    staged_out->g_vlo = g_vlo;
+    staged_out->g_vhi = g_vhi;
     return BM_OK;
 }
 

@@ -64,17 +64,69 @@ bm_cpu_fem_diag_invert_sym6(uint32_t n_verts, const float *sym6,
                             const float *mass, float alpha_m,
                             float *diag_inv_out, uint32_t threads);
 
+typedef struct bm_fem_cpu_bbox_plan {
+    uint32_t n_parts;
+    uint32_t t_lo[BM_FEM_MAX_THREADS];
+    uint32_t t_hi[BM_FEM_MAX_THREADS];
+    uint32_t v_lo[BM_FEM_MAX_THREADS];
+    uint32_t v_hi[BM_FEM_MAX_THREADS];
+    size_t buf_off[BM_FEM_MAX_THREADS];
+    size_t total_floats;
+    uint32_t oob_found;
+} bm_fem_cpu_bbox_plan;
+
+typedef struct bm_fem_cpu_staged {
+    bm_fem_cpu_bbox_plan plan;
+    float *sc;
+    int sc_slot;
+    uint32_t g_vlo;
+    uint32_t g_vhi;
+    uint32_t fpv;
+} bm_fem_cpu_staged;
+
+__attribute__((visibility("hidden"))) void
+bm_cpu_fem_staged_release(bm_fem_cpu_staged *st);
+
+__attribute__((visibility("hidden"))) void
+bm_cpu_fem_staged_merge_release(bm_fem_cpu_staged *st, float *dst,
+                                uint32_t threads);
+
+__attribute__((visibility("hidden"))) bm_status
+bm_cpu_fem_tet_neohookean_stage(uint32_t n_verts, const float *x,
+                                const uint32_t *tets, const float *dm_inv,
+                                const float *vol, float mu, float lam,
+                                const float *tet_lame, uint32_t t_start,
+                                uint32_t t_end, uint32_t threads,
+                                int want_energy, double *energy_out,
+                                bm_fem_cpu_staged *staged_out);
+
+__attribute__((visibility("hidden"))) bm_status
+bm_cpu_fem_tet_stiffness_stage(uint32_t n_verts, const float *u,
+                               const uint32_t *tets, const float *dm_inv,
+                               const float *vol, float mu, float lam,
+                               const float *tet_lame, uint32_t t_start,
+                               uint32_t t_end, uint32_t threads,
+                               bm_fem_cpu_staged *staged_out);
+
+__attribute__((visibility("hidden"))) bm_status
+bm_cpu_fem_tet_diag_sym6_stage(uint32_t n_verts, const uint32_t *tets,
+                               const float *dm_inv, const float *vol, float mu,
+                               float lam, const float *tet_lame,
+                               uint32_t t_start, uint32_t t_end,
+                               uint32_t threads, bm_fem_cpu_staged *staged_out);
+
 #define FEM_GPU_SPIN_TIMEOUT_NS 60000000000ull
-#define FEM_HETERO_CAL_CALLS 4u
+#define FEM_HETERO_CAL_CALLS 6u
 #define FEM_HETERO_RATE_WEIGHT 0.5
-#define FEM_HETERO_SNAP_RATIO 1.35
-#define FEM_HETERO_OH_CAP_NS 2000000ull
+#define FEM_HETERO_SNAP_RATIO 1.10
+#define FEM_HETERO_OH_CAP_NS 80000ull
 #define FEM_HETERO_HYSTERESIS 0.02
-#define FEM_HETERO_MIN_FRAC 0.25
+#define FEM_HETERO_MIN_FRAC 0.50
 #define FEM_HETERO_MAX_FRAC 0.98
 #define FEM_MAX_ELEMS ((size_t)1u << 30)
 #define FEM_RED_TG 256u
 #define FEM_TET_TG 256u
+#define FEM_KPT 5u
 #define FEM_MAX_RED_GROUPS 1024u
 
 static void set_msg(char *msg, size_t sz, const char *text)
@@ -262,6 +314,10 @@ typedef struct gpu_fem_pcg_state {
     uint32_t pad0;
     uint32_t pad1;
     uint32_t pad2;
+    uint32_t ind_t[4];  // offset 64: indirect args for stiff_atomic
+    uint32_t ind_v[4];  // offset 80: indirect args for mask_pq / update_urz
+    uint32_t ind_vf[4]; // offset 96: indirect args for update_p_zero_q
+    uint32_t ind_1[4];  // offset 112: indirect args for alpha / beta
 } gpu_fem_pcg_state;
 
 typedef struct gpu_fem_pcg_p {
@@ -270,6 +326,8 @@ typedef struct gpu_fem_pcg_p {
     float alpha_m;
     float rtol2;
     uint32_t n_groups;
+    uint32_t tet_groups;
+    uint32_t vec_groups;
     uint32_t pad0;
 } gpu_fem_pcg_p;
 
@@ -311,10 +369,14 @@ static NSString *fem_metal_source(void)
         "    float r_hi, r_lo, r0_hi, r0_lo;\n"
         "    float tol2, alpha, beta;\n"
         "    uint converged, iters_done, pad0, pad1, pad2;\n"
+        "    uint ind_t[4];\n"
+        "    uint ind_v[4];\n"
+        "    uint ind_vf[4];\n"
+        "    uint ind_1[4];\n"
         "};\n"
         "struct PcgP {\n"
         "    uint n_verts; uint flags; float alpha_m; float rtol2;\n"
-        "    uint n_groups; uint pad0;\n"
+        "    uint n_groups; uint tet_groups; uint vec_groups; uint pad0;\n"
         "};\n"
         "struct ExpP {\n"
         "    uint n_verts; uint flags; float dt; float damp;\n"
@@ -344,6 +406,25 @@ static NSString *fem_metal_source(void)
         "}\n"
         "static inline void atomic_add_f32(device atomic<float> *dst, float val) {\n"
         "    atomic_fetch_add_explicit(dst, val, memory_order_relaxed);\n"
+        "}\n"
+        "static inline void atomic_add3_f32(device atomic<float> *dst, uint v, float3 f) {\n"
+        "    ulong b = ulong(v) * 3ul;\n"
+        "    atomic_add_f32(&dst[b + 0ul], f.x);\n"
+        "    atomic_add_f32(&dst[b + 1ul], f.y);\n"
+        "    atomic_add_f32(&dst[b + 2ul], f.z);\n"
+        "}\n"
+        "static inline void ring8_add3(uint v, float3 f, thread uint *cv, thread float3 *cf,\n"
+        "                              thread uint &n_used, thread uint &evict,\n"
+        "                              device atomic<float> *dst) {\n"
+        "    for (uint i = 0u; i < 8u; i++) {\n"
+        "        if (cv[i] == v) { cf[i] += f; return; }\n"
+        "    }\n"
+        "    if (n_used < 8u) {\n"
+        "        cv[n_used] = v; cf[n_used] = f; n_used++; return;\n"
+        "    }\n"
+        "    uint s = evict & 7u; evict++;\n"
+        "    atomic_add3_f32(dst, cv[s], cf[s]);\n"
+        "    cv[s] = v; cf[s] = f;\n"
         "}\n"
         "\n"
         "kernel void fem_zero_f32(device float *buf [[buffer(0)]],\n"
@@ -540,28 +621,29 @@ static NSString *fem_metal_source(void)
         "    bool want_e = (P.flags & 2u) != 0u;\n"
         "    float2 acc = float2(0.0f, 0.0f);\n"
         "    uint cnt = P.t_end - P.t_start;\n"
+        "    uint n_chunks = (cnt + 4u) / 5u;\n"
         "    uint stride = n_g * 256u;\n"
-        "    for (uint off = gid; off < cnt; off += stride) {\n"
-        "        uint e = P.t_start + off;\n"
-        "        uint4 vi; float3 f1, f2, f3;\n"
-        "        float en = eval_nh_tet(e, P.n_verts, x, tets, dm_inv, vol, tet_lame,\n"
-        "                               P.mu, P.lambda, per_lame, vi, f1, f2, f3);\n"
-        "        if (vi.x < P.n_verts && vi.y < P.n_verts && vi.z < P.n_verts && vi.w < P.n_verts) {\n"
-        "            float3 f0 = -(f1 + f2 + f3);\n"
-        "            atomic_add_f32(&f_out[3ul*vi.x + 0ul], f0.x);\n"
-        "            atomic_add_f32(&f_out[3ul*vi.x + 1ul], f0.y);\n"
-        "            atomic_add_f32(&f_out[3ul*vi.x + 2ul], f0.z);\n"
-        "            atomic_add_f32(&f_out[3ul*vi.y + 0ul], f1.x);\n"
-        "            atomic_add_f32(&f_out[3ul*vi.y + 1ul], f1.y);\n"
-        "            atomic_add_f32(&f_out[3ul*vi.y + 2ul], f1.z);\n"
-        "            atomic_add_f32(&f_out[3ul*vi.z + 0ul], f2.x);\n"
-        "            atomic_add_f32(&f_out[3ul*vi.z + 1ul], f2.y);\n"
-        "            atomic_add_f32(&f_out[3ul*vi.z + 2ul], f2.z);\n"
-        "            atomic_add_f32(&f_out[3ul*vi.w + 0ul], f3.x);\n"
-        "            atomic_add_f32(&f_out[3ul*vi.w + 1ul], f3.y);\n"
-        "            atomic_add_f32(&f_out[3ul*vi.w + 2ul], f3.z);\n"
-        "            if (want_e) acc = dd_add(acc, en);\n"
+        "    for (uint ch = gid; ch < n_chunks; ch += stride) {\n"
+        "        uint base = P.t_start + ch * 5u;\n"
+        "        uint end = min(base + 5u, P.t_end);\n"
+        "        uint cv[8] = {0xFFFFFFFFu,0xFFFFFFFFu,0xFFFFFFFFu,0xFFFFFFFFu,\n"
+        "                      0xFFFFFFFFu,0xFFFFFFFFu,0xFFFFFFFFu,0xFFFFFFFFu};\n"
+        "        float3 cf[8];\n"
+        "        uint n_used = 0u, evict = 0u;\n"
+        "        for (uint e = base; e < end; e++) {\n"
+        "            uint4 vi; float3 f1, f2, f3;\n"
+        "            float en = eval_nh_tet(e, P.n_verts, x, tets, dm_inv, vol, tet_lame,\n"
+        "                                   P.mu, P.lambda, per_lame, vi, f1, f2, f3);\n"
+        "            if (vi.x < P.n_verts && vi.y < P.n_verts && vi.z < P.n_verts && vi.w < P.n_verts) {\n"
+        "                float3 f0 = -(f1 + f2 + f3);\n"
+        "                ring8_add3(vi.x, f0, cv, cf, n_used, evict, f_out);\n"
+        "                ring8_add3(vi.y, f1, cv, cf, n_used, evict, f_out);\n"
+        "                ring8_add3(vi.z, f2, cv, cf, n_used, evict, f_out);\n"
+        "                ring8_add3(vi.w, f3, cv, cf, n_used, evict, f_out);\n"
+        "                if (want_e) acc = dd_add(acc, en);\n"
+        "            }\n"
         "        }\n"
+        "        for (uint i = 0u; i < n_used; i++) atomic_add3_f32(f_out, cv[i], cf[i]);\n"
         "    }\n"
         "    if (want_e) {\n"
         "        acc = simd_dd_sum(acc);\n"
@@ -573,6 +655,38 @@ static NSString *fem_metal_source(void)
         "            e_part[tid_g] = tot;\n"
         "        }\n"
         "    }\n"
+        "}\n"
+        "\n"
+        "kernel void fem_nh_atomic_noe_f32(\n"
+        "    device const float *x [[buffer(0)]],\n"
+        "    device const uint *tets [[buffer(1)]],\n"
+        "    device const float *dm_inv [[buffer(2)]],\n"
+        "    device const float *vol [[buffer(3)]],\n"
+        "    device const float *tet_lame [[buffer(4)]],\n"
+        "    device atomic<float> *f_out [[buffer(5)]],\n"
+        "    constant NhP &P [[buffer(6)]],\n"
+        "    uint gid [[thread_position_in_grid]]) {\n"
+        "    uint base = P.t_start + gid * 5u;\n"
+        "    if (base >= P.t_end) return;\n"
+        "    uint end = min(base + 5u, P.t_end);\n"
+        "    bool per_lame = (P.flags & 1u) != 0u;\n"
+        "    uint cv[8] = {0xFFFFFFFFu,0xFFFFFFFFu,0xFFFFFFFFu,0xFFFFFFFFu,\n"
+        "                  0xFFFFFFFFu,0xFFFFFFFFu,0xFFFFFFFFu,0xFFFFFFFFu};\n"
+        "    float3 cf[8];\n"
+        "    uint n_used = 0u, evict = 0u;\n"
+        "    for (uint e = base; e < end; e++) {\n"
+        "        uint4 vi; float3 f1, f2, f3;\n"
+        "        (void)eval_nh_tet(e, P.n_verts, x, tets, dm_inv, vol, tet_lame,\n"
+        "                          P.mu, P.lambda, per_lame, vi, f1, f2, f3);\n"
+        "        if (vi.x < P.n_verts && vi.y < P.n_verts && vi.z < P.n_verts && vi.w < P.n_verts) {\n"
+        "            float3 f0 = -(f1 + f2 + f3);\n"
+        "            ring8_add3(vi.x, f0, cv, cf, n_used, evict, f_out);\n"
+        "            ring8_add3(vi.y, f1, cv, cf, n_used, evict, f_out);\n"
+        "            ring8_add3(vi.z, f2, cv, cf, n_used, evict, f_out);\n"
+        "            ring8_add3(vi.w, f3, cv, cf, n_used, evict, f_out);\n"
+        "        }\n"
+        "    }\n"
+        "    for (uint i = 0u; i < n_used; i++) atomic_add3_f32(f_out, cv[i], cf[i]);\n"
         "}\n"
         "\n"
         "kernel void fem_nh_colored_f32(\n"
@@ -701,26 +815,27 @@ static NSString *fem_metal_source(void)
         "    constant StiffP &P [[buffer(7)]],\n"
         "    uint gid [[thread_position_in_grid]]) {\n"
         "    if ((P.flags & 4u) != 0u && pcg_st->converged != 0u) return;\n"
-        "    uint e = P.t_start + gid;\n"
-        "    if (e >= P.t_end) return;\n"
-        "    uint4 vi; float3 y1, y2, y3;\n"
-        "    eval_stiff_tet(e, P.n_verts, u, tets, dm_inv, vol, tet_lame,\n"
-        "                   P.mu, P.lambda, (P.flags & 1u) != 0u, vi, y1, y2, y3);\n"
-        "    if (vi.x < P.n_verts && vi.y < P.n_verts && vi.z < P.n_verts && vi.w < P.n_verts) {\n"
-        "        float3 y0 = -(y1 + y2 + y3);\n"
-        "        atomic_add_f32(&y_out[3ul*vi.x + 0ul], y0.x);\n"
-        "        atomic_add_f32(&y_out[3ul*vi.x + 1ul], y0.y);\n"
-        "        atomic_add_f32(&y_out[3ul*vi.x + 2ul], y0.z);\n"
-        "        atomic_add_f32(&y_out[3ul*vi.y + 0ul], y1.x);\n"
-        "        atomic_add_f32(&y_out[3ul*vi.y + 1ul], y1.y);\n"
-        "        atomic_add_f32(&y_out[3ul*vi.y + 2ul], y1.z);\n"
-        "        atomic_add_f32(&y_out[3ul*vi.z + 0ul], y2.x);\n"
-        "        atomic_add_f32(&y_out[3ul*vi.z + 1ul], y2.y);\n"
-        "        atomic_add_f32(&y_out[3ul*vi.z + 2ul], y2.z);\n"
-        "        atomic_add_f32(&y_out[3ul*vi.w + 0ul], y3.x);\n"
-        "        atomic_add_f32(&y_out[3ul*vi.w + 1ul], y3.y);\n"
-        "        atomic_add_f32(&y_out[3ul*vi.w + 2ul], y3.z);\n"
+        "    uint base = P.t_start + gid * 5u;\n"
+        "    if (base >= P.t_end) return;\n"
+        "    uint end = min(base + 5u, P.t_end);\n"
+        "    bool per_lame = (P.flags & 1u) != 0u;\n"
+        "    uint cv[8] = {0xFFFFFFFFu,0xFFFFFFFFu,0xFFFFFFFFu,0xFFFFFFFFu,\n"
+        "                  0xFFFFFFFFu,0xFFFFFFFFu,0xFFFFFFFFu,0xFFFFFFFFu};\n"
+        "    float3 cf[8];\n"
+        "    uint n_used = 0u, evict = 0u;\n"
+        "    for (uint e = base; e < end; e++) {\n"
+        "        uint4 vi; float3 y1, y2, y3;\n"
+        "        eval_stiff_tet(e, P.n_verts, u, tets, dm_inv, vol, tet_lame,\n"
+        "                       P.mu, P.lambda, per_lame, vi, y1, y2, y3);\n"
+        "        if (vi.x < P.n_verts && vi.y < P.n_verts && vi.z < P.n_verts && vi.w < P.n_verts) {\n"
+        "            float3 y0 = -(y1 + y2 + y3);\n"
+        "            ring8_add3(vi.x, y0, cv, cf, n_used, evict, y_out);\n"
+        "            ring8_add3(vi.y, y1, cv, cf, n_used, evict, y_out);\n"
+        "            ring8_add3(vi.z, y2, cv, cf, n_used, evict, y_out);\n"
+        "            ring8_add3(vi.w, y3, cv, cf, n_used, evict, y_out);\n"
+        "        }\n"
         "    }\n"
+        "    for (uint i = 0u; i < n_used; i++) atomic_add3_f32(y_out, cv[i], cf[i]);\n"
         "}\n"
         "\n"
         "kernel void fem_stiff_colored_f32(\n"
@@ -764,16 +879,32 @@ static NSString *fem_metal_source(void)
         "    y[b + 2ul] = fma(w, u[b + 2ul], y[b + 2ul]);\n"
         "}\n"
         "\n"
-        "static inline void add_diag_atomic(device atomic<float> *s6, uint v,\n"
-        "                                   float vmu, float vlm, float3 g) {\n"
-        "    float sm = vmu * dot(g, g);\n"
+        "static inline void atomic_add6_f32(device atomic<float> *s6, uint v,\n"
+        "                                   float3 lo, float3 hi) {\n"
         "    ulong b = ulong(v) * 6ul;\n"
-        "    atomic_add_f32(&s6[b + 0ul], fma(vlm * g.x, g.x, sm));\n"
-        "    atomic_add_f32(&s6[b + 1ul], vlm * g.x * g.y);\n"
-        "    atomic_add_f32(&s6[b + 2ul], vlm * g.x * g.z);\n"
-        "    atomic_add_f32(&s6[b + 3ul], fma(vlm * g.y, g.y, sm));\n"
-        "    atomic_add_f32(&s6[b + 4ul], vlm * g.y * g.z);\n"
-        "    atomic_add_f32(&s6[b + 5ul], fma(vlm * g.z, g.z, sm));\n"
+        "    atomic_add_f32(&s6[b + 0ul], lo.x);\n"
+        "    atomic_add_f32(&s6[b + 1ul], lo.y);\n"
+        "    atomic_add_f32(&s6[b + 2ul], lo.z);\n"
+        "    atomic_add_f32(&s6[b + 3ul], hi.x);\n"
+        "    atomic_add_f32(&s6[b + 4ul], hi.y);\n"
+        "    atomic_add_f32(&s6[b + 5ul], hi.z);\n"
+        "}\n"
+        "static inline void ring8_add_diag(uint v, float vmu, float vlm, float3 g,\n"
+        "                                  thread uint *cv, thread float3 *clo,\n"
+        "                                  thread float3 *chi, thread uint &n_used,\n"
+        "                                  thread uint &evict, device atomic<float> *s6) {\n"
+        "    float sm = vmu * dot(g, g);\n"
+        "    float3 lo = float3(fma(vlm * g.x, g.x, sm), vlm * g.x * g.y, vlm * g.x * g.z);\n"
+        "    float3 hi = float3(fma(vlm * g.y, g.y, sm), vlm * g.y * g.z, fma(vlm * g.z, g.z, sm));\n"
+        "    for (uint i = 0u; i < 8u; i++) {\n"
+        "        if (cv[i] == v) { clo[i] += lo; chi[i] += hi; return; }\n"
+        "    }\n"
+        "    if (n_used < 8u) {\n"
+        "        cv[n_used] = v; clo[n_used] = lo; chi[n_used] = hi; n_used++; return;\n"
+        "    }\n"
+        "    uint s = evict & 7u; evict++;\n"
+        "    atomic_add6_f32(s6, cv[s], clo[s], chi[s]);\n"
+        "    cv[s] = v; clo[s] = lo; chi[s] = hi;\n"
         "}\n"
         "\n"
         "kernel void fem_diag_atomic_f32(\n"
@@ -784,25 +915,33 @@ static NSString *fem_metal_source(void)
         "    device atomic<float> *sym6 [[buffer(4)]],\n"
         "    constant StiffP &P [[buffer(5)]],\n"
         "    uint gid [[thread_position_in_grid]]) {\n"
-        "    uint e = P.t_start + gid;\n"
-        "    if (e >= P.t_end) return;\n"
-        "    uint i0 = tets[4u * e + 0u], i1 = tets[4u * e + 1u];\n"
-        "    uint i2 = tets[4u * e + 2u], i3 = tets[4u * e + 3u];\n"
-        "    if (i0 >= P.n_verts || i1 >= P.n_verts || i2 >= P.n_verts || i3 >= P.n_verts) return;\n"
-        "    device const float *m = dm_inv + ulong(e) * 9ul;\n"
-        "    float3 g1 = float3(m[0], m[1], m[2]);\n"
-        "    float3 g2 = float3(m[3], m[4], m[5]);\n"
-        "    float3 g3 = float3(m[6], m[7], m[8]);\n"
-        "    float3 g0 = -(g1 + g2 + g3);\n"
+        "    uint base = P.t_start + gid * 5u;\n"
+        "    if (base >= P.t_end) return;\n"
+        "    uint end = min(base + 5u, P.t_end);\n"
         "    bool per_lame = (P.flags & 1u) != 0u;\n"
-        "    float mu = per_lame ? tet_lame[2ul * e] : P.mu;\n"
-        "    float lam = per_lame ? tet_lame[2ul * e + 1ul] : P.lambda;\n"
-        "    float ve = vol[e];\n"
-        "    float vmu = ve * mu, vlm = ve * (lam + mu);\n"
-        "    add_diag_atomic(sym6, i0, vmu, vlm, g0);\n"
-        "    add_diag_atomic(sym6, i1, vmu, vlm, g1);\n"
-        "    add_diag_atomic(sym6, i2, vmu, vlm, g2);\n"
-        "    add_diag_atomic(sym6, i3, vmu, vlm, g3);\n"
+        "    uint cv[8] = {0xFFFFFFFFu,0xFFFFFFFFu,0xFFFFFFFFu,0xFFFFFFFFu,\n"
+        "                  0xFFFFFFFFu,0xFFFFFFFFu,0xFFFFFFFFu,0xFFFFFFFFu};\n"
+        "    float3 clo[8], chi[8];\n"
+        "    uint n_used = 0u, evict = 0u;\n"
+        "    for (uint e = base; e < end; e++) {\n"
+        "        uint i0 = tets[4u * e + 0u], i1 = tets[4u * e + 1u];\n"
+        "        uint i2 = tets[4u * e + 2u], i3 = tets[4u * e + 3u];\n"
+        "        if (i0 >= P.n_verts || i1 >= P.n_verts || i2 >= P.n_verts || i3 >= P.n_verts) continue;\n"
+        "        device const float *m = dm_inv + ulong(e) * 9ul;\n"
+        "        float3 g1 = float3(m[0], m[1], m[2]);\n"
+        "        float3 g2 = float3(m[3], m[4], m[5]);\n"
+        "        float3 g3 = float3(m[6], m[7], m[8]);\n"
+        "        float3 g0 = -(g1 + g2 + g3);\n"
+        "        float mu = per_lame ? tet_lame[2ul * e] : P.mu;\n"
+        "        float lam = per_lame ? tet_lame[2ul * e + 1ul] : P.lambda;\n"
+        "        float ve = vol[e];\n"
+        "        float vmu = ve * mu, vlm = ve * (lam + mu);\n"
+        "        ring8_add_diag(i0, vmu, vlm, g0, cv, clo, chi, n_used, evict, sym6);\n"
+        "        ring8_add_diag(i1, vmu, vlm, g1, cv, clo, chi, n_used, evict, sym6);\n"
+        "        ring8_add_diag(i2, vmu, vlm, g2, cv, clo, chi, n_used, evict, sym6);\n"
+        "        ring8_add_diag(i3, vmu, vlm, g3, cv, clo, chi, n_used, evict, sym6);\n"
+        "    }\n"
+        "    for (uint i = 0u; i < n_used; i++) atomic_add6_f32(sym6, cv[i], clo[i], chi[i]);\n"
         "}\n"
         "\n"
         "kernel void fem_diag_invert_f32(\n"
@@ -954,8 +1093,13 @@ static NSString *fem_metal_source(void)
         "        float tol2 = P.rtol2 * r0_2;\n"
         "        st->tol2 = tol2;\n"
         "        bool fixed_it = (P.flags & 8u) != 0u;\n"
-        "        st->converged = (r0_2 == 0.0f || (!fixed_it && r0_2 <= tol2)) ? 1u : 0u;\n"
+        "        uint conv = (r0_2 == 0.0f || (!fixed_it && r0_2 <= tol2)) ? 1u : 0u;\n"
+        "        st->converged = conv;\n"
         "        st->iters_done = 0u;\n"
+        "        st->ind_t[0] = (conv == 0u) ? P.tet_groups : 0u; st->ind_t[1] = 1u; st->ind_t[2] = 1u; st->ind_t[3] = 0u;\n"
+        "        st->ind_v[0] = (conv == 0u) ? P.n_groups : 0u;   st->ind_v[1] = 1u; st->ind_v[2] = 1u; st->ind_v[3] = 0u;\n"
+        "        st->ind_vf[0] = (conv == 0u) ? P.vec_groups : 0u; st->ind_vf[1] = 1u; st->ind_vf[2] = 1u; st->ind_vf[3] = 0u;\n"
+        "        st->ind_1[0] = (conv == 0u) ? 1u : 0u;           st->ind_1[1] = 1u; st->ind_1[2] = 1u; st->ind_1[3] = 0u;\n"
         "    }\n"
         "}\n"
         "\n"
@@ -1029,6 +1173,7 @@ static NSString *fem_metal_source(void)
         "        } else {\n"
         "            st->alpha = 0.0f;\n"
         "            st->converged = 1u;\n"
+        "            st->ind_t[0] = 0u; st->ind_v[0] = 0u; st->ind_vf[0] = 0u; st->ind_1[0] = 0u;\n"
         "        }\n"
         "    }\n"
         "}\n"
@@ -1119,6 +1264,7 @@ static NSString *fem_metal_source(void)
         "        if (!fixed_it && r2 <= st->tol2) {\n"
         "            st->converged = 1u;\n"
         "            st->beta = 0.0f;\n"
+        "            st->ind_t[0] = 0u; st->ind_v[0] = 0u; st->ind_vf[0] = 0u; st->ind_1[0] = 0u;\n"
         "        } else {\n"
         "            st->beta = (rz_old > 0.0f && isfinite(rz_new)) ? (rz_new / rz_old) : 0.0f;\n"
         "        }\n"
@@ -1323,6 +1469,7 @@ typedef struct fem_gpu_cache {
     id<MTLComputePipelineState> tet_prep;
     id<MTLComputePipelineState> prep_finalize;
     id<MTLComputePipelineState> nh_atomic;
+    id<MTLComputePipelineState> nh_atomic_noe;
     id<MTLComputePipelineState> nh_colored;
     id<MTLComputePipelineState> reduce_dd;
     id<MTLComputePipelineState> stiff_atomic;
@@ -1360,6 +1507,7 @@ static void clear_fem_cache(fem_gpu_cache *c)
     c->tet_prep = nil;
     c->prep_finalize = nil;
     c->nh_atomic = nil;
+    c->nh_atomic_noe = nil;
     c->nh_colored = nil;
     c->reduce_dd = nil;
     c->stiff_atomic = nil;
@@ -1446,6 +1594,7 @@ static fem_gpu_cache *get_fem_gpu_cache(id<MTLDevice> dev, char *msg,
     n->tet_prep = make_pso(dev, lib, @"fem_tet_prep_f32", msg, msz);
     n->prep_finalize = make_pso(dev, lib, @"fem_prep_finalize_f32", msg, msz);
     n->nh_atomic = make_pso(dev, lib, @"fem_nh_atomic_f32", msg, msz);
+    n->nh_atomic_noe = make_pso(dev, lib, @"fem_nh_atomic_noe_f32", msg, msz);
     n->nh_colored = make_pso(dev, lib, @"fem_nh_colored_f32", msg, msz);
     n->reduce_dd = make_pso(dev, lib, @"fem_reduce_dd_f32", msg, msz);
     n->stiff_atomic = make_pso(dev, lib, @"fem_stiff_atomic_f32", msg, msz);
@@ -1477,7 +1626,8 @@ static fem_gpu_cache *get_fem_gpu_cache(id<MTLDevice> dev, char *msg,
         (n->ro_dummy != nil && n->zero_f32 != nil && n->add_f32 != nil &&
          n->prep_clear != nil && n->tet_prep != nil &&
          n->prep_finalize != nil && n->nh_atomic != nil &&
-         n->nh_colored != nil && n->reduce_dd != nil &&
+         n->nh_atomic_noe != nil && n->nh_colored != nil &&
+         n->reduce_dd != nil &&
          n->stiff_atomic != nil && n->stiff_colored != nil &&
          n->mass_add != nil && n->diag_atomic != nil &&
          n->diag_invert != nil && n->pcg_init_u != nil &&
@@ -1719,13 +1869,12 @@ static void update_rate(double *slot, double work, uint64_t dur_ns)
 static void update_latency(double *slot, uint64_t ns)
 {
     if (ns > FEM_HETERO_OH_CAP_NS) {
-        return;
+        ns = FEM_HETERO_OH_CAP_NS;
     }
-    if (*slot <= 0.0 || (double)ns * FEM_HETERO_SNAP_RATIO < *slot) {
+    if (*slot <= 0.0 || (double)ns < *slot) {
         *slot = (double)ns;
     } else {
-        *slot = FEM_HETERO_RATE_WEIGHT * (double)ns +
-                (1.0 - FEM_HETERO_RATE_WEIGHT) * (*slot);
+        *slot = 0.25 * (double)ns + 0.75 * (*slot);
     }
 }
 
@@ -1770,8 +1919,12 @@ static double hetero_choose_frac(bm_gpu_fem *eng, int op, uint64_t key,
         double f = (tr->gpu_rate / denom) *
                    (1.0 - (tr->cpu_rate * tr->gpu_launch_ns) / total_work);
         if (f <= 0.0) {
-            tr->gpu_frac = 0.0;
-            return 0.0;
+            if (total_work >= 32768.0) {
+                f = FEM_HETERO_MIN_FRAC;
+            } else {
+                tr->gpu_frac = 0.0;
+                return 0.0;
+            }
         }
         if (f < FEM_HETERO_MIN_FRAC) f = FEM_HETERO_MIN_FRAC;
         if (f > FEM_HETERO_MAX_FRAC) f = FEM_HETERO_MAX_FRAC;
@@ -1819,12 +1972,15 @@ static void hetero_record(bm_gpu_fem *eng, int op, uint64_t key,
     } else if (gpu_early) {
         tr->early_streak++;
         if (tr->gpu_frac < FEM_HETERO_MAX_FRAC - 0.005) {
-            if (tr->recal_done == 0u) {
-                double nf = tr->gpu_frac + 0.04;
+            if (tr->recal_done == 0u && tr->early_streak >= 2u) {
+                tr->recal = 1u;
+                tr->recal_done = 1u;
+                tr->early_streak = 0u;
+                double nf = tr->gpu_frac + 0.08;
                 if (nf > FEM_HETERO_MAX_FRAC) nf = FEM_HETERO_MAX_FRAC;
                 tr->gpu_frac = nf;
-            } else if (tr->early_streak >= 3u) {
-                double nf = tr->gpu_frac + 0.01;
+            } else if (tr->early_streak >= 2u) {
+                double nf = tr->gpu_frac + 0.04;
                 if (nf > FEM_HETERO_MAX_FRAC) nf = FEM_HETERO_MAX_FRAC;
                 tr->gpu_frac = nf;
                 tr->early_streak = 0u;
@@ -2064,29 +2220,43 @@ static void encode_nh_core(id<MTLComputeCommandEncoder> enc, fem_gpu_cache *c,
     const uint32_t per_lame = lame_b != nil ? 1u : 0u;
     const uint32_t cnt = t_end - t_start;
     if (coloring == NULL) {
-        const uint32_t ng = red_groups_for(cnt);
-        gpu_fem_nh_p p = {n_verts,
-                          t_start,
-                          t_end,
-                          per_lame | (want_energy ? 2u : 0u),
-                          mu,
-                          lam,
-                          ng,
-                          0u};
-        [enc setComputePipelineState:c->nh_atomic];
-        [enc setBuffer:x_b offset:x_off atIndex:0];
-        [enc setBuffer:tets_b offset:tets_off atIndex:1];
-        [enc setBuffer:dm_b offset:dm_off atIndex:2];
-        [enc setBuffer:vol_b offset:vol_off atIndex:3];
-        [enc setBuffer:(lame_b != nil ? lame_b : c->ro_dummy)
-                offset:(lame_b != nil ? lame_off : 0u)
-               atIndex:4];
-        [enc setBuffer:f_b offset:f_off atIndex:5];
-        [enc setBuffer:e_part_b offset:0u atIndex:6];
-        [enc setBytes:&p length:sizeof p atIndex:7];
-        [enc dispatchThreadgroups:MTLSizeMake(ng, 1u, 1u)
-            threadsPerThreadgroup:MTLSizeMake(FEM_RED_TG, 1u, 1u)];
-        if (want_energy) {
+        const uint32_t n_chunks = (cnt + FEM_KPT - 1u) / FEM_KPT;
+        if (!want_energy) {
+            gpu_fem_nh_p p = {n_verts, t_start, t_end, per_lame,
+                              mu,      lam,     0u,    0u};
+            [enc setComputePipelineState:c->nh_atomic_noe];
+            [enc setBuffer:x_b offset:x_off atIndex:0];
+            [enc setBuffer:tets_b offset:tets_off atIndex:1];
+            [enc setBuffer:dm_b offset:dm_off atIndex:2];
+            [enc setBuffer:vol_b offset:vol_off atIndex:3];
+            [enc setBuffer:(lame_b != nil ? lame_b : c->ro_dummy)
+                    offset:(lame_b != nil ? lame_off : 0u)
+                   atIndex:4];
+            [enc setBuffer:f_b offset:f_off atIndex:5];
+            [enc setBytes:&p length:sizeof p atIndex:6];
+            NSUInteger tg = FEM_TET_TG;
+            if (tg > c->nh_atomic_noe.maxTotalThreadsPerThreadgroup) {
+                tg = c->nh_atomic_noe.maxTotalThreadsPerThreadgroup;
+            }
+            [enc dispatchThreads:MTLSizeMake(n_chunks, 1u, 1u)
+                threadsPerThreadgroup:MTLSizeMake(tg, 1u, 1u)];
+        } else {
+            const uint32_t ng = red_groups_for(n_chunks);
+            gpu_fem_nh_p p = {n_verts, t_start, t_end, per_lame | 2u,
+                              mu,      lam,     ng,    0u};
+            [enc setComputePipelineState:c->nh_atomic];
+            [enc setBuffer:x_b offset:x_off atIndex:0];
+            [enc setBuffer:tets_b offset:tets_off atIndex:1];
+            [enc setBuffer:dm_b offset:dm_off atIndex:2];
+            [enc setBuffer:vol_b offset:vol_off atIndex:3];
+            [enc setBuffer:(lame_b != nil ? lame_b : c->ro_dummy)
+                    offset:(lame_b != nil ? lame_off : 0u)
+                   atIndex:4];
+            [enc setBuffer:f_b offset:f_off atIndex:5];
+            [enc setBuffer:e_part_b offset:0u atIndex:6];
+            [enc setBytes:&p length:sizeof p atIndex:7];
+            [enc dispatchThreadgroups:MTLSizeMake(ng, 1u, 1u)
+                threadsPerThreadgroup:MTLSizeMake(FEM_RED_TG, 1u, 1u)];
             uint32_t rinfo[2] = {ng, e_out_b != nil ? 1u : 0u};
             [enc setComputePipelineState:c->reduce_dd];
             [enc setBuffer:e_part_b offset:0u atIndex:0];
@@ -2167,6 +2337,7 @@ static void encode_stiff_tet_only(
     if (coloring == NULL) {
         const uint32_t cnt = t_end - t_start;
         if (cnt == 0u) return;
+        const uint32_t n_chunks = (cnt + FEM_KPT - 1u) / FEM_KPT;
         gpu_fem_stiff_p sp = {n_verts, t_start, t_end, per_lame | chk,
                               mu,      lam,     0.0f,  0u};
         [enc setComputePipelineState:c->stiff_atomic];
@@ -2186,8 +2357,14 @@ static void encode_stiff_tet_only(
         if (tg > c->stiff_atomic.maxTotalThreadsPerThreadgroup) {
             tg = c->stiff_atomic.maxTotalThreadsPerThreadgroup;
         }
-        [enc dispatchThreads:MTLSizeMake(cnt, 1u, 1u)
-            threadsPerThreadgroup:MTLSizeMake(tg, 1u, 1u)];
+        if (check_pcg && pcg_st_b != nil) {
+            [enc dispatchThreadgroupsWithIndirectBuffer:pcg_st_b
+                                   indirectBufferOffset:64u
+                                  threadsPerThreadgroup:MTLSizeMake(tg, 1u, 1u)];
+        } else {
+            [enc dispatchThreads:MTLSizeMake(n_chunks, 1u, 1u)
+                threadsPerThreadgroup:MTLSizeMake(tg, 1u, 1u)];
+        }
     } else {
         const uint32_t use_ord = (coloring->tet_order != NULL) ? 2u : 0u;
         NSUInteger tg = FEM_TET_TG;
@@ -2271,7 +2448,8 @@ static void encode_diag_core(id<MTLComputeCommandEncoder> enc, fem_gpu_cache *c,
         if (tg > c->diag_atomic.maxTotalThreadsPerThreadgroup) {
             tg = c->diag_atomic.maxTotalThreadsPerThreadgroup;
         }
-        [enc dispatchThreads:MTLSizeMake(cnt, 1u, 1u)
+        const uint32_t n_chunks = (cnt + FEM_KPT - 1u) / FEM_KPT;
+        [enc dispatchThreads:MTLSizeMake(n_chunks, 1u, 1u)
             threadsPerThreadgroup:MTLSizeMake(tg, 1u, 1u)];
     }
     if (do_invert) {
@@ -2334,10 +2512,20 @@ static void encode_pcg_core(
     const uint32_t has_mass = (mass_b != nil && alpha_m > 0.0f) ? 4u : 0u;
     const uint32_t f_it = fixed_iters ? 8u : 0u;
     const uint32_t ng = red_groups_for(n_verts);
+    const uint32_t n_chunks = (n_tets + FEM_KPT - 1u) / FEM_KPT;
+    NSUInteger stiff_tg = FEM_TET_TG;
+    if (stiff_tg > c->stiff_atomic.maxTotalThreadsPerThreadgroup) {
+        stiff_tg = c->stiff_atomic.maxTotalThreadsPerThreadgroup;
+    }
+    const uint32_t tet_groups =
+        (n_chunks + (uint32_t)stiff_tg - 1u) / (uint32_t)stiff_tg;
+    const uint32_t vec_groups = (n_verts * 3u + 255u) / 256u;
     const float rtol2 = (float)(rtol * rtol);
 
-    gpu_fem_pcg_p pp = {n_verts, has_fix | has_bc | has_mass | f_it, alpha_m,
-                        rtol2,   ng,                                 0u};
+    gpu_fem_pcg_p pp = {n_verts,    has_fix | has_bc | has_mass | f_it,
+                        alpha_m,    rtol2,
+                        ng,         tet_groups,
+                        vec_groups, 0u};
     [enc setComputePipelineState:c->pcg_init_u];
     [enc setBuffer:(fixed_b != nil ? fixed_b : c->ro_dummy)
             offset:(fixed_b != nil ? fixed_off : 0u)
@@ -2407,15 +2595,19 @@ static void encode_pcg_core(
         [enc setBuffer:pa_b offset:0u atIndex:4];
         [enc setBuffer:st_b offset:0u atIndex:5];
         [enc setBytes:&pp length:sizeof pp atIndex:6];
-        [enc dispatchThreadgroups:MTLSizeMake(ng, 1u, 1u)
-            threadsPerThreadgroup:MTLSizeMake(FEM_RED_TG, 1u, 1u)];
+        [enc dispatchThreadgroupsWithIndirectBuffer:st_b
+                               indirectBufferOffset:80u
+                              threadsPerThreadgroup:MTLSizeMake(FEM_RED_TG, 1u,
+                                                                1u)];
 
         [enc setComputePipelineState:c->pcg_alpha];
         [enc setBuffer:pa_b offset:0u atIndex:0];
         [enc setBuffer:st_b offset:0u atIndex:1];
         [enc setBytes:&pp length:sizeof pp atIndex:2];
-        [enc dispatchThreadgroups:MTLSizeMake(1u, 1u, 1u)
-            threadsPerThreadgroup:MTLSizeMake(FEM_RED_TG, 1u, 1u)];
+        [enc dispatchThreadgroupsWithIndirectBuffer:st_b
+                               indirectBufferOffset:112u
+                              threadsPerThreadgroup:MTLSizeMake(FEM_RED_TG, 1u,
+                                                                1u)];
 
         [enc setComputePipelineState:c->pcg_update_urz];
         [enc setBuffer:(fixed_b != nil ? fixed_b : c->ro_dummy)
@@ -2431,16 +2623,20 @@ static void encode_pcg_core(
         [enc setBuffer:pb_b offset:0u atIndex:8];
         [enc setBuffer:st_b offset:0u atIndex:9];
         [enc setBytes:&pp length:sizeof pp atIndex:10];
-        [enc dispatchThreadgroups:MTLSizeMake(ng, 1u, 1u)
-            threadsPerThreadgroup:MTLSizeMake(FEM_RED_TG, 1u, 1u)];
+        [enc dispatchThreadgroupsWithIndirectBuffer:st_b
+                               indirectBufferOffset:80u
+                              threadsPerThreadgroup:MTLSizeMake(FEM_RED_TG, 1u,
+                                                                1u)];
 
         [enc setComputePipelineState:c->pcg_beta];
         [enc setBuffer:pa_b offset:0u atIndex:0];
         [enc setBuffer:pb_b offset:0u atIndex:1];
         [enc setBuffer:st_b offset:0u atIndex:2];
         [enc setBytes:&pp length:sizeof pp atIndex:3];
-        [enc dispatchThreadgroups:MTLSizeMake(1u, 1u, 1u)
-            threadsPerThreadgroup:MTLSizeMake(FEM_RED_TG, 1u, 1u)];
+        [enc dispatchThreadgroupsWithIndirectBuffer:st_b
+                               indirectBufferOffset:112u
+                              threadsPerThreadgroup:MTLSizeMake(FEM_RED_TG, 1u,
+                                                                1u)];
 
         if (it + 1u < max_iters) {
             [enc setComputePipelineState:c->pcg_update_p_zero_q];
@@ -2449,8 +2645,10 @@ static void encode_pcg_core(
             [enc setBuffer:q_b offset:0u atIndex:2];
             [enc setBuffer:st_b offset:0u atIndex:3];
             [enc setBytes:&vp3 length:sizeof vp3 atIndex:4];
-            [enc dispatchThreads:MTLSizeMake(vp3.n, 1u, 1u)
-                threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
+            [enc dispatchThreadgroupsWithIndirectBuffer:st_b
+                                   indirectBufferOffset:96u
+                                  threadsPerThreadgroup:MTLSizeMake(256u, 1u,
+                                                                    1u)];
         }
     }
 
@@ -2484,7 +2682,7 @@ static void encode_explicit_core(
     const uint32_t has_fix = fixed_b != nil ? 1u : 0u;
     const uint32_t has_ext = fext_b != nil ? 2u : 0u;
     const uint32_t v_ng = red_groups_for(n_verts);
-    uint32_t pe_ng = red_groups_for(n_tets);
+    uint32_t pe_ng = red_groups_for((n_tets + FEM_KPT - 1u) / FEM_KPT);
     if (coloring != NULL) {
         uint32_t max_col = 0u;
         for (uint32_t col = 0u; col < coloring->n_colors; col++) {
@@ -2613,6 +2811,7 @@ static bm_status check_nh_psos(fem_gpu_cache *c, int colored)
     if (check_pso_tg(c->zero_f32, 1u) != BM_OK ||
         check_pso_tg(colored ? c->nh_colored : c->nh_atomic, FEM_RED_TG) !=
             BM_OK ||
+        (!colored && check_pso_tg(c->nh_atomic_noe, 1u) != BM_OK) ||
         check_pso_tg(c->reduce_dd, FEM_RED_TG) != BM_OK) {
         return BM_ERR_UNSUPPORTED;
     }
@@ -3629,10 +3828,9 @@ bm_status bm_gpu_fem_tet_neohookean_f32(
             const uint64_t key =
                 shape_key_fem(n_verts, n_tets, (lb != nil ? 2u : 0u) | (want_e ? 1u : 0u));
             const double frac = hetero_choose_frac(ctx, FEM_OP_NEOHOOKEAN, key,
-                                                   (double)n_tets, 0.72);
+                                                   (double)n_tets, 0.78);
             const uint32_t gpu_tets = plan_hetero_tet_split(n_tets, frac);
-            if (gpu_tets > 0u && gpu_tets < n_tets &&
-                ensure_sh(sc, ctx->dev, FEM_SC_SH_CPU, x_b)) {
+            if (gpu_tets > 0u && gpu_tets < n_tets) {
                 const int cal_wait =
                     want_hetero_cal_wait(ctx, FEM_OP_NEOHOOKEAN, key) ||
                     (info != NULL);
@@ -3659,14 +3857,31 @@ bm_status bm_gpu_fem_tet_neohookean_f32(
 
                 double cpu_e = 0.0;
                 uint32_t vmin = 0u, vmax = 0u;
-                float *f_cpu = (float *)sc->_sh[FEM_SC_SH_CPU].contents;
+                bm_fem_cpu_staged staged;
+                memset(&staged, 0, sizeof staged);
+                staged.sc_slot = -1;
+                int used_staged = 1;
                 const uint64_t tc0 = bm_cpu_now_ns();
-                bm_status cst = bm_cpu_fem_tet_neohookean_range(
+                bm_status cst = bm_cpu_fem_tet_neohookean_stage(
                     n_verts, (const float *)xb.contents,
                     (const uint32_t *)tb.contents, (const float *)dmb.contents,
                     (const float *)vb.contents, mu, lam,
-                    lb != nil ? (const float *)lb.contents : NULL, f_cpu, 0,
-                    gpu_tets, n_tets, req_t, want_e, &cpu_e, &vmin, &vmax);
+                    lb != nil ? (const float *)lb.contents : NULL, gpu_tets,
+                    n_tets, req_t, want_e, &cpu_e, &staged);
+                if (cst == BM_ERR_MEMORY) {
+                    used_staged = 0;
+                    if (ensure_sh(sc, ctx->dev, FEM_SC_SH_CPU, x_b)) {
+                        float *f_cpu = (float *)sc->_sh[FEM_SC_SH_CPU].contents;
+                        cst = bm_cpu_fem_tet_neohookean_range(
+                            n_verts, (const float *)xb.contents,
+                            (const uint32_t *)tb.contents,
+                            (const float *)dmb.contents,
+                            (const float *)vb.contents, mu, lam,
+                            lb != nil ? (const float *)lb.contents : NULL,
+                            f_cpu, 0, gpu_tets, n_tets, req_t, want_e, &cpu_e,
+                            &vmin, &vmax);
+                    }
+                }
                 const uint64_t tc1 = bm_cpu_now_ns();
 
                 int gpu_early = 0;
@@ -3689,6 +3904,7 @@ bm_status bm_gpu_fem_tet_neohookean_f32(
                 }
                 const uint64_t t_join = bm_cpu_now_ns();
                 if (gst != BM_OK || cst != BM_OK) {
+                    if (used_staged) bm_cpu_fem_staged_release(&staged);
                     pthread_mutex_unlock(&ctx->lock);
                     return gst != BM_OK ? gst : cst;
                 }
@@ -3697,7 +3913,11 @@ bm_status bm_gpu_fem_tet_neohookean_f32(
                               tc1 - tc0, t_join - t_commit, cal_wait,
                               gpu_early);
 
-                if (vmax > vmin) {
+                if (used_staged) {
+                    bm_cpu_fem_staged_merge_release(
+                        &staged, (float *)fb.contents, req_t);
+                } else if (vmax > vmin) {
+                    float *f_cpu = (float *)sc->_sh[FEM_SC_SH_CPU].contents;
                     bm_cpu_fem_vec_add_neon((float *)fb.contents +
                                                 (size_t)vmin * 3u,
                                             f_cpu + (size_t)vmin * 3u,
@@ -3846,8 +4066,7 @@ bm_status bm_gpu_fem_tet_stiffness_f32(
             const double frac = hetero_choose_frac(ctx, FEM_OP_STIFFNESS, key,
                                                    (double)n_tets, 0.72);
             const uint32_t gpu_tets = plan_hetero_tet_split(n_tets, frac);
-            if (gpu_tets > 0u && gpu_tets < n_tets &&
-                ensure_sh(sc, ctx->dev, FEM_SC_SH_CPU, x_b)) {
+            if (gpu_tets > 0u && gpu_tets < n_tets) {
                 const int cal_wait =
                     want_hetero_cal_wait(ctx, FEM_OP_STIFFNESS, key) ||
                     (info != NULL);
@@ -3878,14 +4097,30 @@ bm_status bm_gpu_fem_tet_stiffness_f32(
                 [cb commit];
 
                 uint32_t vmin = 0u, vmax = 0u;
-                float *y_cpu = (float *)sc->_sh[FEM_SC_SH_CPU].contents;
+                bm_fem_cpu_staged staged;
+                memset(&staged, 0, sizeof staged);
+                staged.sc_slot = -1;
+                int used_staged = 1;
                 const uint64_t tc0 = bm_cpu_now_ns();
-                bm_status cst = bm_cpu_fem_tet_stiffness_range(
+                bm_status cst = bm_cpu_fem_tet_stiffness_stage(
                     n_verts, (const float *)ub.contents,
                     (const uint32_t *)tb.contents, (const float *)dmb.contents,
                     (const float *)vb.contents, mu, lam,
-                    lb != nil ? (const float *)lb.contents : NULL, y_cpu, 0,
-                    gpu_tets, n_tets, req_t, &vmin, &vmax);
+                    lb != nil ? (const float *)lb.contents : NULL, gpu_tets,
+                    n_tets, req_t, &staged);
+                if (cst == BM_ERR_MEMORY) {
+                    used_staged = 0;
+                    if (ensure_sh(sc, ctx->dev, FEM_SC_SH_CPU, x_b)) {
+                        float *y_cpu = (float *)sc->_sh[FEM_SC_SH_CPU].contents;
+                        cst = bm_cpu_fem_tet_stiffness_range(
+                            n_verts, (const float *)ub.contents,
+                            (const uint32_t *)tb.contents,
+                            (const float *)dmb.contents,
+                            (const float *)vb.contents, mu, lam,
+                            lb != nil ? (const float *)lb.contents : NULL,
+                            y_cpu, 0, gpu_tets, n_tets, req_t, &vmin, &vmax);
+                    }
+                }
                 const uint64_t tc1 = bm_cpu_now_ns();
 
                 int gpu_early = 0;
@@ -3908,6 +4143,7 @@ bm_status bm_gpu_fem_tet_stiffness_f32(
                 }
                 const uint64_t t_join = bm_cpu_now_ns();
                 if (gst != BM_OK || cst != BM_OK) {
+                    if (used_staged) bm_cpu_fem_staged_release(&staged);
                     pthread_mutex_unlock(&ctx->lock);
                     return gst != BM_OK ? gst : cst;
                 }
@@ -3916,7 +4152,11 @@ bm_status bm_gpu_fem_tet_stiffness_f32(
                               tc1 - tc0, t_join - t_commit, cal_wait,
                               gpu_early);
 
-                if (vmax > vmin) {
+                if (used_staged) {
+                    bm_cpu_fem_staged_merge_release(
+                        &staged, (float *)yb.contents, req_t);
+                } else if (vmax > vmin) {
+                    float *y_cpu = (float *)sc->_sh[FEM_SC_SH_CPU].contents;
                     bm_cpu_fem_vec_add_neon((float *)yb.contents +
                                                 (size_t)vmin * 3u,
                                             y_cpu + (size_t)vmin * 3u,
@@ -4036,11 +4276,10 @@ bm_status bm_gpu_fem_tet_diag_f32(
             const uint64_t key =
                 shape_key_fem(n_verts, n_tets, lb != nil ? 1u : 0u);
             const double frac =
-                hetero_choose_frac(ctx, FEM_OP_DIAG, key, (double)n_tets, 0.72);
+                hetero_choose_frac(ctx, FEM_OP_DIAG, key, (double)n_tets, 0.75);
             const uint32_t gpu_tets = plan_hetero_tet_split(n_tets, frac);
             if (gpu_tets > 0u && gpu_tets < n_tets &&
-                ensure_sh(sc, ctx->dev, FEM_SC_SH_ORDER, s6_b) &&
-                ensure_sh(sc, ctx->dev, FEM_SC_SH_CPU, s6_b)) {
+                ensure_sh(sc, ctx->dev, FEM_SC_SH_ORDER, s6_b)) {
                 const int cal_wait = want_hetero_cal_wait(ctx, FEM_OP_DIAG, key);
                 id<MTLCommandBuffer> cb = [ctx->queue commandBuffer];
                 id<MTLComputeCommandEncoder> enc =
@@ -4062,13 +4301,29 @@ bm_status bm_gpu_fem_tet_diag_f32(
                 [cb commit];
 
                 uint32_t vmin = 0u, vmax = 0u;
-                float *s6_cpu = (float *)sc->_sh[FEM_SC_SH_CPU].contents;
+                bm_fem_cpu_staged staged;
+                memset(&staged, 0, sizeof staged);
+                staged.sc_slot = -1;
+                int used_staged = 1;
                 const uint64_t tc0 = bm_cpu_now_ns();
-                bm_status cst = bm_cpu_fem_tet_diag_sym6_range(
+                bm_status cst = bm_cpu_fem_tet_diag_sym6_stage(
                     n_verts, (const uint32_t *)tb.contents,
                     (const float *)dmb.contents, (const float *)vb.contents, mu,
-                    lam, lb != nil ? (const float *)lb.contents : NULL, s6_cpu,
-                    0, gpu_tets, n_tets, req_t, &vmin, &vmax);
+                    lam, lb != nil ? (const float *)lb.contents : NULL,
+                    gpu_tets, n_tets, req_t, &staged);
+                if (cst == BM_ERR_MEMORY) {
+                    used_staged = 0;
+                    if (ensure_sh(sc, ctx->dev, FEM_SC_SH_CPU, s6_b)) {
+                        float *s6_cpu =
+                            (float *)sc->_sh[FEM_SC_SH_CPU].contents;
+                        cst = bm_cpu_fem_tet_diag_sym6_range(
+                            n_verts, (const uint32_t *)tb.contents,
+                            (const float *)dmb.contents,
+                            (const float *)vb.contents, mu, lam,
+                            lb != nil ? (const float *)lb.contents : NULL,
+                            s6_cpu, 0, gpu_tets, n_tets, req_t, &vmin, &vmax);
+                    }
+                }
                 const uint64_t tc1 = bm_cpu_now_ns();
 
                 int gpu_early = 0;
@@ -4087,6 +4342,7 @@ bm_status bm_gpu_fem_tet_diag_f32(
                 }
                 const uint64_t t_join = bm_cpu_now_ns();
                 if (gst != BM_OK || cst != BM_OK) {
+                    if (used_staged) bm_cpu_fem_staged_release(&staged);
                     pthread_mutex_unlock(&ctx->lock);
                     return gst != BM_OK ? gst : cst;
                 }
@@ -4096,7 +4352,10 @@ bm_status bm_gpu_fem_tet_diag_f32(
                               gpu_early);
 
                 float *s6_gpu = (float *)sc->_sh[FEM_SC_SH_ORDER].contents;
-                if (vmax > vmin) {
+                if (used_staged) {
+                    bm_cpu_fem_staged_merge_release(&staged, s6_gpu, req_t);
+                } else if (vmax > vmin) {
+                    float *s6_cpu = (float *)sc->_sh[FEM_SC_SH_CPU].contents;
                     bm_cpu_fem_vec_add_neon(s6_gpu + (size_t)vmin * 6u,
                                             s6_cpu + (size_t)vmin * 6u,
                                             (size_t)(vmax - vmin) * 6u, req_t);
