@@ -52,5 +52,6 @@
 #include <baremetal/bio.h>
 #include <baremetal/crypto.h>
 #include <baremetal/splat.h>
+#include <baremetal/cfd.h>
 
 #endif
