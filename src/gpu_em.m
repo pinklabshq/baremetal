@@ -3830,6 +3830,15 @@ bm_status bm_gpu_em_dft_accum_f32(bm_gpu_em *ctx, const bm_em_dft_desc *desc,
             ctx->mode, any_priv, (pix * desc->n_freqs >= 524288ull));
         const uint32_t threads = params ? params->threads : 0u;
 
+        if (!is_private_buf(freqs_b)) {
+            const float *fp = (const float *)freqs_b.contents;
+            for (uint32_t f = 0u; f < desc->n_freqs; f++) {
+                if (!isfinite(fp[f])) {
+                    return BM_ERR_NONFINITE;
+                }
+            }
+        }
+
         if (eff == BM_EM_CPU) {
             st = bm_cpu_em_dft_accum_f32(
                 desc, (const float *)e_b.contents, (const float *)h_b.contents,

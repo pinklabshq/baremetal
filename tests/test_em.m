@@ -824,8 +824,43 @@ static void test_validation(void)
 
     bm_em_poynting_desc pd = {8u, 8u, 4u, BM_EM_AXIS_Z, 0.0f, 1.0f};
     CHECK(bm_em_poynting_desc_check(&pd) == BM_ERR_RANGE, "normal_sign == 0");
+    pd.normal_sign = 1e20f;
+    pd.cell_area = 1e20f;
+    CHECK(bm_em_poynting_desc_check(&pd) == BM_ERR_RANGE,
+          "poynting normal_sign*cell_area overflow");
     pd.normal_sign = 1.0f;
+    pd.cell_area = 1.0f;
     CHECK(bm_em_poynting_desc_check(&pd) == BM_OK, "valid poynting desc");
+
+    // Extreme float32 ratio overflow & uint32 step wraparound guards
+    bm_em_fdtd_desc fd_sub = fd;
+    fd_sub.dx = 1e-39f;
+    CHECK(bm_em_fdtd_desc_check(&fd_sub) == BM_ERR_RANGE,
+          "subnormal dx inverse overflow");
+    CHECK(bm_em_cfl_dt(1e38f, 1e38f, 1e38f, 1e-40f) == 0.0f,
+          "cfl dt overflow returns 0");
+    CHECK(bm_em_material_e_coeffs(1e-38f, 0.0f, 1e38f, &ca, &cb) ==
+              BM_ERR_RANGE,
+          "mat e cb overflow rejected");
+    CHECK(bm_em_material_h_coeffs(1e-38f, 0.0f, 1e38f, &da, &db) ==
+              BM_ERR_RANGE,
+          "mat h db overflow rejected");
+    bm_em_ade_desc ad_ovf = ad;
+    ad_ovf.n_poles = 1u;
+    ad_ovf.eps0 = 1e20f;
+    ad_ovf.poles[0].kind = BM_EM_POLE_DRUDE;
+    ad_ovf.poles[0].omega_p = 1e20f;
+    ad_ovf.poles[0].gamma = 0.0f;
+    CHECK(bm_em_ade_desc_check(&ad_ovf) == BM_ERR_RANGE,
+          "ade pole bp overflow rejected");
+    bm_em_dft_desc dft_wrap = dft;
+    dft_wrap.step_start = UINT32_MAX;
+    dft_wrap.n_steps = 1u;
+    CHECK(bm_em_dft_desc_check(&dft_wrap) == BM_OK,
+          "dft step_start==UINT32_MAX n_steps==1 ok");
+    dft_wrap.n_steps = 2u;
+    CHECK(bm_em_dft_desc_check(&dft_wrap) == BM_ERR_RANGE,
+          "dft step_start+n_steps uint32 wrap rejected");
 }
 
 static void test_cpu_double_parity(void)
@@ -2296,6 +2331,31 @@ static void test_hw_private_buffer_matrix(id<MTLDevice> dev,
                                       (__bridge void *)pr[4], NULL, NULL) ==
                   BM_OK,
               "dft 1x1x1 all-priv AUTO");
+
+        // Shared-buffer non-finite freqs[0] parity across CPU, GPU, and HETERO
+        ((float *)sh[2].contents)[0] = NAN;
+        CHECK(bm_gpu_em_dft_accum_f32(e_cpu, &dft, (__bridge void *)sh[0],
+                                      (__bridge void *)sh[1],
+                                      (__bridge void *)sh[2],
+                                      (__bridge void *)sh[3],
+                                      (__bridge void *)sh[4], NULL, NULL) ==
+                  BM_ERR_NONFINITE,
+              "dft shared NaN freq rejected on CPU");
+        CHECK(bm_gpu_em_dft_accum_f32(e_gpu, &dft, (__bridge void *)sh[0],
+                                      (__bridge void *)sh[1],
+                                      (__bridge void *)sh[2],
+                                      (__bridge void *)sh[3],
+                                      (__bridge void *)sh[4], NULL, NULL) ==
+                  BM_ERR_NONFINITE,
+              "dft shared NaN freq rejected on GPU");
+        CHECK(bm_gpu_em_dft_accum_f32(e_het, &dft, (__bridge void *)sh[0],
+                                      (__bridge void *)sh[1],
+                                      (__bridge void *)sh[2],
+                                      (__bridge void *)sh[3],
+                                      (__bridge void *)sh[4], NULL, NULL) ==
+                  BM_ERR_NONFINITE,
+              "dft shared NaN freq rejected on HETERO");
+        ((float *)sh[2].contents)[0] = 0.1f;
 
         bm_em_poynting_desc pd = {2u, 2u, 2u, BM_EM_AXIS_Z, 1.0f, 1.0f};
         size_t sb = bm_em_poynting_vec_bytes(&pd);

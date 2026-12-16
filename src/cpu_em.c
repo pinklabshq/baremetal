@@ -360,7 +360,9 @@ static bm_status check_fdtd_common(const bm_em_fdtd_desc *desc, int allow_cpml)
     }
     if (!isfinite(desc->dx) || desc->dx <= 0.0f || !isfinite(desc->dy) ||
         desc->dy <= 0.0f || !isfinite(desc->dz) || desc->dz <= 0.0f ||
-        !isfinite(desc->dt) || desc->dt <= 0.0f) {
+        !isfinite(desc->dt) || desc->dt <= 0.0f ||
+        !isfinite(1.0f / desc->dx) || !isfinite(1.0f / desc->dy) ||
+        !isfinite(1.0f / desc->dz)) {
         return BM_ERR_RANGE;
     }
     if (!isfinite(desc->ca) || !isfinite(desc->cb) || !isfinite(desc->da) ||
@@ -440,7 +442,8 @@ bm_status bm_em_cpml_desc_check(const bm_em_cpml_desc *desc)
         !isfinite(desc->sigma_max_y) || desc->sigma_max_y < 0.0f ||
         !isfinite(desc->sigma_max_z) || desc->sigma_max_z < 0.0f ||
         !isfinite(desc->alpha_max) || desc->alpha_max < 0.0f ||
-        !isfinite(desc->eps0) || desc->eps0 <= 0.0f) {
+        !isfinite(desc->eps0) || desc->eps0 <= 0.0f ||
+        !isfinite((double)desc->fdtd.dt / (double)desc->eps0)) {
         return BM_ERR_RANGE;
     }
     bm_em_cpml_layout L;
@@ -504,6 +507,16 @@ bm_status bm_em_ade_desc_check(const bm_em_ade_desc *desc)
         sb > EM_MAX_BYTES) {
         return BM_ERR_RANGE;
     }
+    bm_em_ade_coeffs C;
+    bm_em_ade_precompute(desc, &C);
+    if (!isfinite(C.ca_ade) || !isfinite(C.cb_ade) || !isfinite(C.dt_half)) {
+        return BM_ERR_RANGE;
+    }
+    for (uint32_t p = 0u; p < desc->n_poles; p++) {
+        if (!isfinite(C.kp[p]) || !isfinite(C.gp[p]) || !isfinite(C.bp[p])) {
+            return BM_ERR_RANGE;
+        }
+    }
     return BM_OK;
 }
 
@@ -514,7 +527,9 @@ bm_status bm_em_dft_desc_check(const bm_em_dft_desc *desc)
     }
     if (desc->nx == 0u || desc->ny == 0u || desc->nz == 0u ||
         desc->width == 0u || desc->height == 0u || desc->n_freqs == 0u ||
-        desc->n_freqs > BM_EM_MAX_FREQS || desc->n_steps == 0u) {
+        desc->n_freqs > BM_EM_MAX_FREQS || desc->n_steps == 0u ||
+        (uint64_t)desc->step_start + (uint64_t)(desc->n_steps - 1u) >
+            (uint64_t)UINT32_MAX) {
         return BM_ERR_RANGE;
     }
     if (!valid_axis(desc->normal_axis)) {
@@ -574,7 +589,8 @@ bm_status bm_em_poynting_desc_check(const bm_em_poynting_desc *desc)
         return BM_ERR_ARG;
     }
     if (!isfinite(desc->normal_sign) || desc->normal_sign == 0.0f ||
-        !isfinite(desc->cell_area) || desc->cell_area <= 0.0f) {
+        !isfinite(desc->cell_area) || desc->cell_area <= 0.0f ||
+        !isfinite(desc->normal_sign * desc->cell_area)) {
         return BM_ERR_RANGE;
     }
     size_t pix = 0u, fp = 0u, db = 0u;
@@ -783,7 +799,9 @@ float bm_em_cfl_dt(float dx, float dy, float dz, float c_max)
     const double ix = 1.0 / (double)dx;
     const double iy = 1.0 / (double)dy;
     const double iz = 1.0 / (double)dz;
-    return (float)(1.0 / ((double)c_max * sqrt(ix * ix + iy * iy + iz * iz)));
+    const float dt =
+        (float)(1.0 / ((double)c_max * sqrt(ix * ix + iy * iy + iz * iz)));
+    return isfinite(dt) ? dt : 0.0f;
 }
 
 bm_status bm_em_material_e_coeffs(float eps, float sigma_e, float dt,
@@ -798,8 +816,13 @@ bm_status bm_em_material_e_coeffs(float eps, float sigma_e, float dt,
     }
     const double g = ((double)sigma_e * (double)dt) / (2.0 * (double)eps);
     const double inv = 1.0 / (1.0 + g);
-    *ca_out = (float)((1.0 - g) * inv);
-    *cb_out = (float)(((double)dt / (double)eps) * inv);
+    const float ca = (float)((1.0 - g) * inv);
+    const float cb = (float)(((double)dt / (double)eps) * inv);
+    if (!isfinite(g) || !isfinite(ca) || !isfinite(cb)) {
+        return BM_ERR_RANGE;
+    }
+    *ca_out = ca;
+    *cb_out = cb;
     return BM_OK;
 }
 
@@ -815,8 +838,13 @@ bm_status bm_em_material_h_coeffs(float mu, float sigma_m, float dt,
     }
     const double g = ((double)sigma_m * (double)dt) / (2.0 * (double)mu);
     const double inv = 1.0 / (1.0 + g);
-    *da_out = (float)((1.0 - g) * inv);
-    *db_out = (float)(((double)dt / (double)mu) * inv);
+    const float da = (float)((1.0 - g) * inv);
+    const float db = (float)(((double)dt / (double)mu) * inv);
+    if (!isfinite(g) || !isfinite(da) || !isfinite(db)) {
+        return BM_ERR_RANGE;
+    }
+    *da_out = da;
+    *db_out = db;
     return BM_OK;
 }
 

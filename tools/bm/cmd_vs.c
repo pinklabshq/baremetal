@@ -1919,7 +1919,7 @@ static const vs_case cases[] = {
     {"gpu.em.dft.f32",
      "fastest passing of Accelerate cblas_sgemm, 10-core vDSP/GCD, and "
      "MPSGraph matmul+add (L1/L0/exL1/exL0 + .ev)",
-     "bm_gpu_em_dft_accum_f32 (8-freq tiled GPU DFT)", EM_GPU_DFT_SIZES,
+     "bm_gpu_em_dft_accum_f32 (4-freq TG-staged GPU DFT)", EM_GPU_DFT_SIZES,
      "16x16x8x4", vs_em_prepare},
     {"em.hetero.poynting.f32",
      "fastest passing single-device baseline (MPSGraph + .ev, 10-core "
