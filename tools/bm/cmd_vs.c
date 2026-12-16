@@ -357,6 +357,18 @@ typedef struct vs_case {
 #define FEM_GPU_PCG_SIZES "24x24x24 32x32x32 48x48x48 64x64x64"
 #define FEM_GPU_EXPLICIT_SIZES                                                 \
     "32x32x32x16 48x48x48x16 64x64x64x16 80x80x80x8"
+#define TOMO_GPU_RADON2D_SIZES                                                 \
+    "512x512x360 1024x1024x720 1024x1024x1024 2048x2048x1024"
+#define TOMO_GPU_FBP2D_SIZES                                                   \
+    "512x512x360 1024x1024x720 1024x1024x1024 2048x2048x1024"
+#define TOMO_GPU_SIRT2D_SIZES                                                  \
+    "256x256x180x20 512x512x360x20 1024x1024x512x10 1024x1024x720x10"
+#define TOMO_GPU_FDK3D_SIZES                                                   \
+    "128x128x128x180 256x256x256x360 384x384x384x360 512x512x256x360"
+#define TOMO_HETERO_FDK3D_SIZES                                                \
+    "256x256x256x360 384x384x384x360 512x512x256x360 512x512x512x360"
+#define TOMO_GPU_TV3D_SIZES                                                    \
+    "128x128x128x20 192x192x192x20 256x256x256x20 384x384x256x15"
 
 // One line per case. A case on another device brings its own prepare.
 static const vs_case cases[] = {
@@ -1790,6 +1802,39 @@ static const vs_case cases[] = {
      "fastest of 10-core GCD and 1T multi-step Velocity-Verlet hyperelasticity",
      "bm_gpu_fem_tet_explicit_steps_f32 (single-CB GPU Verlet)",
      FEM_GPU_EXPLICIT_SIZES, "16x16x16x4", vs_fem_prepare},
+    // Whole-machine baremetal computed tomography and inverse Radon engine:
+    // 2D parallel-beam Radon forward projection, single-CB 2D FBP with
+    // baremetal FFT ramp filter, single-CB iterative SIRT, GPU & whole-machine
+    // 3D circular cone-beam FDK, and single-CB 3D Chambolle-Pock TV denoising
+    // raced against Apple Accelerate vDSP, MPSGraph (L1/L0/exL1/exL0 + .ev),
+    // and zero-malloc 10-core GCD baselines.
+    {"gpu.tomo.radon2d.f32",
+     "fastest passing of MPSGraph sampleGrid (L1/L0/exL1/exL0 + .ev) and "
+     "10-core GCD Radon2D",
+     "bm_gpu_tomo_radon2d_f32 (GPU ray-driven bilinear)",
+     TOMO_GPU_RADON2D_SIZES, "64x64x32", vs_tomo_prepare},
+    {"gpu.tomo.fbp2d.f32",
+     "fastest passing of MPSGraph FFT+sampleGrid (L1/L0/exL1/exL0 + .ev) and "
+     "vDSP_fft + 10-core GCD FBP2D",
+     "bm_gpu_tomo_fbp2d_f32 (single-CB GPU FFT+BP)", TOMO_GPU_FBP2D_SIZES,
+     "64x64x32", vs_tomo_prepare},
+    {"gpu.tomo.sirt2d.f32",
+     "10-core zero-malloc GCD exact-adjoint SIRT2D",
+     "bm_gpu_tomo_sirt2d_f32 (single-CB GPU SIRT)", TOMO_GPU_SIRT2D_SIZES,
+     "32x32x24x4", vs_tomo_prepare},
+    {"gpu.tomo.fdk3d.f32",
+     "Accelerate vDSP_fft + 10-core Z-amortized GCD 3D FDK",
+     "bm_gpu_tomo_fdk3d_f32 (single-CB GPU 8Z FDK)", TOMO_GPU_FDK3D_SIZES,
+     "32x32x32x24", vs_tomo_prepare},
+    {"tomo.hetero.fdk3d.f32",
+     "Accelerate vDSP_fft + 10-core Z-amortized GCD 3D FDK",
+     "bm_gpu_tomo_fdk3d_f32 (HETERO GPU + 10-core NEON 3D FDK)",
+     TOMO_HETERO_FDK3D_SIZES, "32x32x32x24", vs_tomo_prepare},
+    {"gpu.tomo.tv3d.f32",
+     "fastest passing of MPSGraph TV3D (L1/L0/exL1/exL0 + .ev) and 10-core "
+     "GCD Chambolle-Pock TV3D",
+     "bm_gpu_tomo_tv_denoise_f32 (single-CB 2.5D GPU TV3D)",
+     TOMO_GPU_TV3D_SIZES, "16x16x16x8", vs_tomo_prepare},
 };
 
 #define CASE_COUNT (sizeof cases / sizeof cases[0])

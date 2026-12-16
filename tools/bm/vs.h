@@ -534,4 +534,14 @@ bm_status vs_seq_prepare(const vs_request *request, vs_pair *pair,
 bm_status vs_fem_prepare(const vs_request *request, vs_pair *pair,
                          char *message, size_t message_size);
 
+// Whole-machine baremetal computed tomography and inverse Radon reconstruction
+// cases (2D parallel-beam Radon forward projection, single-CB 2D Filtered
+// Back-Projection with baremetal FFT ramp filter, single-CB iterative SIRT,
+// GPU and whole-machine 3D circular cone-beam FDK, and single-CB 3D
+// Chambolle-Pock isotropic TV denoising) raced head to head against Apple
+// Accelerate vDSP, MPSGraph (L1/L0/exL1/exL0 + .ev), and zero-malloc 10-core
+// GCD baselines.
+bm_status vs_tomo_prepare(const vs_request *request, vs_pair *pair,
+                          char *message, size_t message_size);
+
 #endif
