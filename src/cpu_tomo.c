@@ -294,7 +294,14 @@ bm_status bm_tomo_radon2d_desc_check(const bm_tomo_radon2d_desc *desc)
     }
     double ds_p = (double)desc->ds / (double)desc->pix_size;
     double diag = hypot((double)desc->width, (double)desc->height);
-    if (!isfinite(ds_p) || ds_p <= 0.0 || diag / ds_p > TOMO_MAX_RAY_STEPS) {
+    float ds_p_f = (float)ds_p;
+    float inv_ds_p_f = (ds_p_f > 0.0f) ? (1.0f / ds_p_f) : 0.0f;
+    float pitch_p_f = desc->det_pitch / desc->pix_size;
+    float inv_pitch_p_f = desc->pix_size / desc->det_pitch;
+    if (!isfinite(ds_p) || ds_p <= 0.0 || !isfinite(ds_p_f) || ds_p_f <= 0.0f ||
+        !isfinite(inv_ds_p_f) || inv_ds_p_f <= 0.0f || !isfinite(pitch_p_f) ||
+        pitch_p_f <= 0.0f || !isfinite(inv_pitch_p_f) ||
+        inv_pitch_p_f <= 0.0f || diag / ds_p > TOMO_MAX_RAY_STEPS) {
         return BM_ERR_RANGE;
     }
     size_t hw = 0u, img_el = 0u, ad = 0u, sino_el = 0u;
@@ -398,6 +405,16 @@ bm_status bm_tomo_fdk3d_desc_check(const bm_tomo_fdk3d_desc *desc)
         desc->cutoff < 0.0f || desc->cutoff > 1.0f ||
         !isfinite(desc->bp_scale) || desc->bp_scale < 0.0f) {
         return BM_ERR_ARG;
+    }
+    float inv_sid_f = 1.0f / desc->sid;
+    float mag_u_f = (desc->sdd / desc->sid) / desc->det_u_pitch;
+    float mag_v_f = (desc->sdd / desc->sid) / desc->det_v_pitch;
+    double eff_pitch =
+        (double)desc->det_u_pitch * ((double)desc->sid / (double)desc->sdd);
+    if (!isfinite(inv_sid_f) || inv_sid_f <= 0.0f || !isfinite(mag_u_f) ||
+        mag_u_f <= 0.0f || !isfinite(mag_v_f) || mag_v_f <= 0.0f ||
+        !isfinite(eff_pitch) || eff_pitch <= 0.0) {
+        return BM_ERR_RANGE;
     }
     size_t xy = 0u, vox = 0u, uv = 0u, proj_el = 0u;
     if (mul_sz_ovf((size_t)desc->nx, (size_t)desc->ny, &xy) ||

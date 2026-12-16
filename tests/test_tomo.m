@@ -919,6 +919,16 @@ static int test_validation(void)
     r.ds = 1e-8f;
     CHECK(bm_tomo_radon2d_desc_check(&r) == BM_ERR_RANGE, "tiny ds range");
     r.ds = 0.5f;
+    r.det_pitch = 1e35f;
+    r.pix_size = 1e-35f;
+    CHECK(bm_tomo_radon2d_desc_check(&r) == BM_ERR_RANGE,
+          "extreme det_pitch/pix_size overflow");
+    r.det_pitch = 1e-35f;
+    r.pix_size = 1e35f;
+    CHECK(bm_tomo_radon2d_desc_check(&r) == BM_ERR_RANGE,
+          "extreme pix_size/det_pitch overflow");
+    r.det_pitch = 1.0f;
+    r.pix_size = 1.0f;
     r.n_det = BM_TOMO_MAX_DET + 1u;
     CHECK(bm_tomo_radon2d_desc_check(&r) == BM_ERR_ARG, "n_det overflow");
     r.n_det = 24u;
@@ -947,6 +957,18 @@ static int test_validation(void)
     CHECK(bm_tomo_fdk3d_desc_check(&fdk) == BM_OK, "valid fdk");
     fdk.sid = 0.0f;
     CHECK(bm_tomo_fdk3d_desc_check(&fdk) == BM_ERR_ARG, "sid=0");
+    fdk.sid = 1.0f;
+    fdk.sdd = 1e35f;
+    fdk.det_u_pitch = 1e-35f;
+    CHECK(bm_tomo_fdk3d_desc_check(&fdk) == BM_ERR_RANGE,
+          "fdk mag_u ratio overflow");
+    fdk.det_u_pitch = 1.0f;
+    fdk.det_v_pitch = 1e-35f;
+    CHECK(bm_tomo_fdk3d_desc_check(&fdk) == BM_ERR_RANGE,
+          "fdk mag_v ratio overflow");
+    fdk.sdd = 300.0f;
+    fdk.sid = 200.0f;
+    fdk.det_v_pitch = 1.0f;
 
     bm_tomo_tv_desc tv = {1u, 8u, 8u, 8u, 10u, 0.1f, 0.0f, 0.0f, 0.0f, 1u};
     CHECK(bm_tomo_tv_desc_check(&tv) == BM_OK, "valid tv");
@@ -1650,16 +1672,30 @@ static int test_hw_parity_and_fft_tiers(id<MTLDevice> dev,
                     CHECK(bm_gpu_tomo_set_split(eng_het, splits[si]) == BM_OK,
                           "set_split fbp");
                     memset(b_out.contents, 0, im_n * 4u);
+                    double h_gns = 0.0;
                     CHECK(bm_gpu_tomo_fbp2d_f32(
                               eng_het, &fd, (__bridge void *)b_si,
                               (__bridge void *)b_th, (__bridge void *)b_out,
-                              NULL) == BM_OK,
+                              &h_gns) == BM_OK,
                           "het fbp split %.2f", splits[si]);
+                    CHECK(h_gns > 0.0, "het fbp gpu_ns > 0 split %.2f",
+                          splits[si]);
                     CHECK(compare_f32_vs_f64((float *)b_out.contents, ref_im,
                                              im_n, 1e-4, 1e-4, &rl, &ma),
                           "het fbp split %.2f rl=%.3e ma=%.3e", splits[si], rl,
                           ma);
                 }
+                bm_tomo_backproj2d_desc bp_f = {g, BM_TOMO_FILTER_RAM_LAK,
+                                                0.9f};
+                double bp_gns = 0.0;
+                CHECK(bm_gpu_tomo_set_split(eng_het, 0.50f) == BM_OK,
+                      "set_split bp filt");
+                CHECK(bm_gpu_tomo_backproj2d_f32(
+                          eng_het, &bp_f, (__bridge void *)b_si,
+                          (__bridge void *)b_th, (__bridge void *)b_out,
+                          &bp_gns) == BM_OK,
+                      "het bp2d filt");
+                CHECK(bp_gns > 0.0, "het bp2d filt gpu_ns > 0");
             }
             free(ref_im);
         }
@@ -1774,10 +1810,13 @@ static int test_hw_parity_and_fft_tiers(id<MTLDevice> dev,
                 CHECK(bm_gpu_tomo_set_split(eng_het, sp[k]) == BM_OK,
                       "fdk split");
                 memset(b_v.contents, 0, vn * 4u);
+                double fdk_gns = 0.0;
                 CHECK(bm_gpu_tomo_fdk3d_f32(eng_het, &d, (__bridge void *)b_p,
                                             (__bridge void *)b_th,
-                                            (__bridge void *)b_v, NULL) == BM_OK,
+                                            (__bridge void *)b_v,
+                                            &fdk_gns) == BM_OK,
                       "het fdk3d sp=%.2f", sp[k]);
+                CHECK(fdk_gns > 0.0, "het fdk3d gpu_ns > 0 sp=%.2f", sp[k]);
                 CHECK(compare_f32_vs_f64((float *)b_v.contents, ref, vn, 1e-4,
                                          1e-4, &rl, &ma),
                       "het fdk3d zi=%d sp=%.2f rl=%.3e ma=%.3e", zi, sp[k], rl,
@@ -1827,6 +1866,36 @@ static int test_hw_parity_and_fft_tiers(id<MTLDevice> dev,
                                      &rl, &ma),
                   "het tv nx=%u rl=%.3e ma=%.3e", nxs[xi], rl, ma);
             free(ref);
+        }
+        // Tiny-lambda (< 1e-30) parity across GPU float4 (nx=16), GPU gen (nx=15), and CPU.
+        const uint32_t tiny_nxs[2] = {16u, 15u};
+        for (int ti = 0; ti < 2; ti++) {
+            bm_tomo_tv_desc d = {1u, 6u, 6u, tiny_nxs[ti], 8u, 1e-35f, 0.0f,
+                                 0.0f, 0.0f, 1u};
+            size_t n = (size_t)d.nz * d.ny * d.nx;
+            id<MTLBuffer> b_f = make_shared(dev, n * 4u);
+            id<MTLBuffer> b_u = make_shared(dev, n * 4u);
+            float *u_cpu = (float *)malloc(n * sizeof(float));
+            CHECK(u_cpu != NULL, "alloc tiny lambda cpu");
+            for (size_t i = 0u; i < n; i++) {
+                ((float *)b_f.contents)[i] = rand_f32(&rng, -1e-32f, 1e-32f);
+            }
+            CHECK(bm_cpu_tomo_tv_denoise_f32(&d, (const float *)b_f.contents,
+                                             u_cpu, 0u) == BM_OK,
+                  "cpu tv tiny lambda nx=%u", tiny_nxs[ti]);
+            CHECK(bm_gpu_tomo_tv_denoise_f32(eng_gpu, &d, (__bridge void *)b_f,
+                                             (__bridge void *)b_u,
+                                             NULL) == BM_OK,
+                  "gpu tv tiny lambda nx=%u", tiny_nxs[ti]);
+            const float *u_gpu = (const float *)b_u.contents;
+            for (size_t i = 0u; i < n; i++) {
+                double diff = fabs((double)u_gpu[i] - (double)u_cpu[i]);
+                double denom = fabs((double)u_cpu[i]) + 1e-36;
+                CHECK(isfinite(u_gpu[i]) && diff / denom < 1e-3,
+                      "tiny lambda tv mismatch nx=%u i=%zu gpu=%.3e cpu=%.3e",
+                      tiny_nxs[ti], i, (double)u_gpu[i], (double)u_cpu[i]);
+            }
+            free(u_cpu);
         }
     }
 

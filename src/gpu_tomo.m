@@ -757,24 +757,26 @@ static NSString *tomo_2d_metal_source(void)
         "            int ki_lo = max(k_lo, int(clamp(ceil(in_lo / ds_p), -262144.0f, 262144.0f)) + 1);\n"
         "            int ki_hi = min(k_hi, int(clamp(floor(in_hi / ds_p), -262144.0f, 262144.0f)) - 1);\n"
         "            if (ki_lo <= ki_hi) {\n"
-        "                float px_a = fma(float(ki_lo) * ds_p, dx, px0);\n"
-        "                float py_a = fma(float(ki_lo) * ds_p, dy, py0);\n"
-        "                float px_b = fma(float(ki_hi) * ds_p, dx, px0);\n"
-        "                float py_b = fma(float(ki_hi) * ds_p, dy, py0);\n"
+        "                float step_x = ds_p * dx;\n"
+        "                float step_y = ds_p * dy;\n"
+        "                float px_a = fma(float(ki_lo), step_x, px0);\n"
+        "                float py_a = fma(float(ki_lo), step_y, py0);\n"
+        "                float px_b = fma(float(ki_hi), step_x, px0);\n"
+        "                float py_b = fma(float(ki_hi), step_y, py0);\n"
         "                if (px_a >= 0.0f && px_a < max_x && py_a >= 0.0f && py_a < max_y &&\n"
         "                    px_b >= 0.0f && px_b < max_x && py_b >= 0.0f && py_b < max_y) {\n"
         "                    for (; k < ki_lo; k++) {\n"
         "                        float s = float(k) * ds_p;\n"
         "                        acc += bilinear_img_zero_g(im, W, H, fma(s, dx, px0), fma(s, dy, py0), false);\n"
         "                    }\n"
-        "                    float step_x = ds_p * dx;\n"
-        "                    float step_y = ds_p * dy;\n"
+        "                    float max_x0 = float(W - 2u);\n"
+        "                    float max_y0 = float(H - 2u);\n"
         "                    for (; k <= ki_hi; k++) {\n"
         "                        float fk = float(k);\n"
         "                        float px = fma(fk, step_x, px0);\n"
         "                        float py = fma(fk, step_y, py0);\n"
-        "                        uint x0 = uint(floor(px));\n"
-        "                        uint y0 = uint(floor(py));\n"
+        "                        uint x0 = uint(clamp(floor(px), 0.0f, max_x0));\n"
+        "                        uint y0 = uint(clamp(floor(py), 0.0f, max_y0));\n"
         "                        float fx = px - float(x0);\n"
         "                        float fy = py - float(y0);\n"
         "                        ulong r0 = ulong(y0) * W;\n"
@@ -1318,7 +1320,8 @@ static NSString *tomo_3d_metal_source(void)
         "            n2 = fma(qz, qz, n2);\n"
         "        }\n"
         "        float4 norm = precise::sqrt(n2);\n"
-        "        float4 sc = select(float4(1.0f), P.lambda / max(norm, float4(1e-30f)), norm > P.lambda);\n"
+        "        float4 safe_n = select(float4(1.0f), norm, norm > P.lambda);\n"
+        "        float4 sc = select(float4(1.0f), P.lambda / safe_n, norm > P.lambda);\n"
         "        px4[po] = qx * sc;\n"
         "        py4[po] = qy * sc;\n"
         "        if (is_3d) pz4[po] = qz * sc;\n"
@@ -2497,6 +2500,12 @@ bm_status bm_gpu_tomo_radon2d_f32(bm_gpu_tomo *eng,
                                             (double)desc->height);
             const double frac = hetero_choose_frac(eng, TOMO_OP_RADON2D, key,
                                                    total_work, 0.85);
+            if (eng->user_split_frac == 0.0f && frac <= 0.0) {
+                pthread_mutex_unlock(&eng->lock);
+                return bm_cpu_tomo_radon2d_f32(
+                    desc, (const float *)img_b.contents,
+                    (const float *)th_b.contents, (float *)sino_b.contents, 0u);
+            }
             int split_batch = (desc->batch > 1u);
             uint64_t step = split_batch
                                 ? cacheline_step_u64((uint64_t)desc->n_angles *
@@ -2787,6 +2796,12 @@ bm_status bm_gpu_tomo_backproj2d_f32(bm_gpu_tomo *eng,
                                       (double)g->width * (double)g->n_angles;
             const double frac = hetero_choose_frac(eng, TOMO_OP_BACKPROJ2D, key,
                                                    total_work, 0.85);
+            if (eng->user_split_frac == 0.0f && frac <= 0.0) {
+                pthread_mutex_unlock(&eng->lock);
+                return bm_cpu_tomo_backproj2d_f32(
+                    desc, (const float *)sino_b.contents,
+                    (const float *)th_b.contents, (float *)img_b.contents, 0u);
+            }
             int split_batch = (g->batch > 1u);
             uint64_t step = split_batch
                                 ? cacheline_step_u64((uint64_t)g->height *
@@ -2882,6 +2897,8 @@ bm_status bm_gpu_tomo_backproj2d_f32(bm_gpu_tomo *eng,
                         cst = BM_ERR_GPU;
                     }
                 }
+                uint64_t t_c0_up =
+                    host_sec_ns([NSProcessInfo processInfo].systemUptime);
                 uint64_t t_c0 = bm_cpu_now_ns();
                 if (cst == BM_OK) {
                     cst = bm_cpu_tomo_backproj2d_f32_row_range(
@@ -2894,14 +2911,27 @@ bm_status bm_gpu_tomo_backproj2d_f32(bm_gpu_tomo *eng,
 
                 int gpu_early = 0;
                 if (cal_wait) {
+                    if (has_cb1) {
+                        [cb1 waitUntilCompleted];
+                    }
                     [cb2 waitUntilCompleted];
-                    if (cb2.status != MTLCommandBufferStatusCompleted) {
+                    if ((has_cb1 &&
+                         cb1.status != MTLCommandBufferStatusCompleted) ||
+                        cb2.status != MTLCommandBufferStatusCompleted) {
                         st = BM_ERR_GPU;
                     } else if (gpu_ns_out != NULL) {
-                        CFTimeInterval gs = cb2.GPUStartTime;
-                        CFTimeInterval ge = cb2.GPUEndTime;
-                        *gpu_ns_out =
-                            (ge > gs && gs > 0.0) ? (ge - gs) * 1e9 : 0.0;
+                        double d1 = 0.0;
+                        if (has_cb1) {
+                            CFTimeInterval gs1 = cb1.GPUStartTime;
+                            CFTimeInterval ge1 = cb1.GPUEndTime;
+                            d1 = (ge1 > gs1 && gs1 > 0.0) ? (ge1 - gs1) * 1e9
+                                                          : 0.0;
+                        }
+                        CFTimeInterval gs2 = cb2.GPUStartTime;
+                        CFTimeInterval ge2 = cb2.GPUEndTime;
+                        double d2 = (ge2 > gs2 && gs2 > 0.0) ? (ge2 - gs2) * 1e9
+                                                             : 0.0;
+                        *gpu_ns_out = d1 + d2;
                     }
                 } else {
                     gpu_early = (eng->event.signaledValue >= done_sig) ? 1 : 0;
@@ -2911,12 +2941,14 @@ bm_status bm_gpu_tomo_backproj2d_f32(bm_gpu_tomo *eng,
                         st = BM_ERR_GPU;
                     }
                 }
-                uint64_t gpu_wall = bm_cpu_now_ns() - t_commit;
+                uint64_t gpu_wall =
+                    bm_cpu_now_ns() - (has_cb1 ? t_c0 : t_commit);
                 if (st == BM_OK && cst == BM_OK) {
                     double gw = total_work * ((double)sp.gpu_count /
                                               (double)total_u);
                     hetero_record(eng, TOMO_OP_BACKPROJ2D, key, gw,
-                                  total_work - gw, t_commit_up, cb2, cpu_dur,
+                                  total_work - gw,
+                                  has_cb1 ? t_c0_up : t_commit_up, cb2, cpu_dur,
                                   gpu_wall, cal_wait, gpu_early);
                 }
                 pthread_mutex_unlock(&eng->lock);
@@ -3120,6 +3152,12 @@ bm_status bm_gpu_tomo_fbp2d_f32(bm_gpu_tomo *eng,
                                       (double)g->width * (double)g->n_angles;
             const double frac = hetero_choose_frac(eng, TOMO_OP_FBP2D, key,
                                                    total_work, 0.85);
+            if (eng->user_split_frac == 0.0f && frac <= 0.0) {
+                pthread_mutex_unlock(&eng->lock);
+                return bm_cpu_tomo_fbp2d_f32(
+                    desc, (const float *)sino_b.contents,
+                    (const float *)th_b.contents, (float *)img_b.contents, 0u);
+            }
             int split_batch = (g->batch > 1u);
             uint64_t step = split_batch
                                 ? cacheline_step_u64((uint64_t)g->height *
@@ -3214,6 +3252,8 @@ bm_status bm_gpu_tomo_fbp2d_f32(bm_gpu_tomo *eng,
                         cst = BM_ERR_GPU;
                     }
                 }
+                uint64_t t_c0_up =
+                    host_sec_ns([NSProcessInfo processInfo].systemUptime);
                 uint64_t t_c0 = bm_cpu_now_ns();
                 if (cst == BM_OK) {
                     cst = bm_cpu_tomo_fbp2d_bp_f32_row_range(
@@ -3226,14 +3266,27 @@ bm_status bm_gpu_tomo_fbp2d_f32(bm_gpu_tomo *eng,
 
                 int gpu_early = 0;
                 if (cal_wait) {
+                    if (has_cb1) {
+                        [cb1 waitUntilCompleted];
+                    }
                     [cb2 waitUntilCompleted];
-                    if (cb2.status != MTLCommandBufferStatusCompleted) {
+                    if ((has_cb1 &&
+                         cb1.status != MTLCommandBufferStatusCompleted) ||
+                        cb2.status != MTLCommandBufferStatusCompleted) {
                         st = BM_ERR_GPU;
                     } else if (gpu_ns_out != NULL) {
-                        CFTimeInterval gs = cb2.GPUStartTime;
-                        CFTimeInterval ge = cb2.GPUEndTime;
-                        *gpu_ns_out =
-                            (ge > gs && gs > 0.0) ? (ge - gs) * 1e9 : 0.0;
+                        double d1 = 0.0;
+                        if (has_cb1) {
+                            CFTimeInterval gs1 = cb1.GPUStartTime;
+                            CFTimeInterval ge1 = cb1.GPUEndTime;
+                            d1 = (ge1 > gs1 && gs1 > 0.0) ? (ge1 - gs1) * 1e9
+                                                          : 0.0;
+                        }
+                        CFTimeInterval gs2 = cb2.GPUStartTime;
+                        CFTimeInterval ge2 = cb2.GPUEndTime;
+                        double d2 = (ge2 > gs2 && gs2 > 0.0) ? (ge2 - gs2) * 1e9
+                                                             : 0.0;
+                        *gpu_ns_out = d1 + d2;
                     }
                 } else {
                     gpu_early = (eng->event.signaledValue >= done_sig) ? 1 : 0;
@@ -3243,13 +3296,14 @@ bm_status bm_gpu_tomo_fbp2d_f32(bm_gpu_tomo *eng,
                         st = BM_ERR_GPU;
                     }
                 }
-                uint64_t gpu_wall = bm_cpu_now_ns() - t_commit;
+                uint64_t gpu_wall =
+                    bm_cpu_now_ns() - (has_cb1 ? t_c0 : t_commit);
                 if (st == BM_OK && cst == BM_OK) {
                     double gw = total_work * ((double)sp.gpu_count /
                                               (double)total_u);
                     hetero_record(eng, TOMO_OP_FBP2D, key, gw, total_work - gw,
-                                  t_commit_up, cb2, cpu_dur, gpu_wall, cal_wait,
-                                  gpu_early);
+                                  has_cb1 ? t_c0_up : t_commit_up, cb2, cpu_dur,
+                                  gpu_wall, cal_wait, gpu_early);
                 }
                 pthread_mutex_unlock(&eng->lock);
                 return st != BM_OK ? st : cst;
@@ -3502,6 +3556,12 @@ bm_status bm_gpu_tomo_sirt2d_f32(bm_gpu_tomo *eng,
                                       (double)desc->n_iters;
             const double frac = hetero_choose_frac(eng, TOMO_OP_SIRT2D, key,
                                                    total_work, 0.85);
+            if (eng->user_split_frac == 0.0f && frac <= 0.0) {
+                pthread_mutex_unlock(&eng->lock);
+                return bm_cpu_tomo_sirt2d_f32(
+                    desc, (const float *)sino_b.contents,
+                    (const float *)th_b.contents, (float *)img_b.contents, 0u);
+            }
             uint64_t step =
                 cacheline_step_u64((uint64_t)g->height * (uint64_t)g->width * 4u);
             tomo_split_plan sp = plan_disjoint_split(g->batch, step, frac);
@@ -3794,6 +3854,12 @@ bm_status bm_gpu_tomo_fdk3d_f32(bm_gpu_tomo *eng,
                                       (double)desc->nz * (double)desc->n_angles;
             const double frac = hetero_choose_frac(eng, TOMO_OP_FDK3D, key,
                                                    total_work, 0.92);
+            if (eng->user_split_frac == 0.0f && frac <= 0.0) {
+                pthread_mutex_unlock(&eng->lock);
+                return bm_cpu_tomo_fdk3d_f32(
+                    desc, (const float *)proj_b.contents,
+                    (const float *)th_b.contents, (float *)vol_b.contents, 0u);
+            }
             const uint64_t z_step =
                 cacheline_step_u64((uint64_t)desc->ny * (uint64_t)desc->nx * 4u);
             tomo_split_plan sp = plan_disjoint_split(desc->nz, z_step, frac);
@@ -3862,9 +3928,6 @@ bm_status bm_gpu_tomo_fdk3d_f32(bm_gpu_tomo *eng,
                     [cb2 encodeSignalEvent:eng->event value:done_sig];
                 }
                 [cb1 commit];
-                uint64_t t_commit_up =
-                    host_sec_ns([NSProcessInfo processInfo].systemUptime);
-                uint64_t t_commit = bm_cpu_now_ns();
                 [cb2 commit];
 
                 bm_status cst = wait_event_spin(eng, filt_sig);
@@ -3872,6 +3935,8 @@ bm_status bm_gpu_tomo_fdk3d_f32(bm_gpu_tomo *eng,
                     cb1.status == MTLCommandBufferStatusError) {
                     cst = BM_ERR_GPU;
                 }
+                uint64_t t_c0_up =
+                    host_sec_ns([NSProcessInfo processInfo].systemUptime);
                 uint64_t t_c0 = bm_cpu_now_ns();
                 if (cst == BM_OK) {
                     cst = bm_cpu_tomo_fdk3d_bp_f32_z_range(
@@ -3884,8 +3949,10 @@ bm_status bm_gpu_tomo_fdk3d_f32(bm_gpu_tomo *eng,
 
                 int gpu_early = 0;
                 if (cal_wait) {
+                    [cb1 waitUntilCompleted];
                     [cb2 waitUntilCompleted];
-                    if (cb2.status != MTLCommandBufferStatusCompleted) {
+                    if (cb1.status != MTLCommandBufferStatusCompleted ||
+                        cb2.status != MTLCommandBufferStatusCompleted) {
                         st = BM_ERR_GPU;
                     } else if (gpu_ns_out != NULL) {
                         CFTimeInterval gs1 = cb1.GPUStartTime;
@@ -3906,12 +3973,12 @@ bm_status bm_gpu_tomo_fdk3d_f32(bm_gpu_tomo *eng,
                         st = BM_ERR_GPU;
                     }
                 }
-                uint64_t gpu_wall = bm_cpu_now_ns() - t_commit;
+                uint64_t gpu_wall = bm_cpu_now_ns() - t_c0;
                 if (st == BM_OK && cst == BM_OK) {
                     double gw = total_work * ((double)sp.gpu_count /
                                               (double)desc->nz);
                     hetero_record(eng, TOMO_OP_FDK3D, key, gw, total_work - gw,
-                                  t_commit_up, cb2, cpu_dur, gpu_wall, cal_wait,
+                                  t_c0_up, cb2, cpu_dur, gpu_wall, cal_wait,
                                   gpu_early);
                 }
                 pthread_mutex_unlock(&eng->lock);
@@ -4185,6 +4252,12 @@ bm_status bm_gpu_tomo_tv_denoise_f32(bm_gpu_tomo *eng,
                                       (double)desc->n_iters;
             const double frac = hetero_choose_frac(eng, TOMO_OP_TV, key,
                                                    total_work, 0.85);
+            if (eng->user_split_frac == 0.0f && frac <= 0.0) {
+                pthread_mutex_unlock(&eng->lock);
+                return bm_cpu_tomo_tv_denoise_f32(
+                    desc, (const float *)f_b.contents, (float *)u_b.contents,
+                    0u);
+            }
             const uint64_t vol_bytes = (uint64_t)desc->nz * (uint64_t)desc->ny *
                                        (uint64_t)desc->nx * 4u;
             const uint64_t step = cacheline_step_u64(vol_bytes);

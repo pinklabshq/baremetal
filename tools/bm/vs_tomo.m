@@ -2802,6 +2802,7 @@ static int build_tomo_ref(tomo_vs_state *st, tomo_vs_ref *ref)
         const uint32_t n_fft = st->n_fft;
         const uint32_t half = n_fft >> 1u;
 
+        __block int ref_oom = 0;
         dispatch_apply(parts, q, ^(size_t tid) {
           uint32_t a0 = (uint32_t)(((uint64_t)tid * g->n_angles) / parts);
           uint32_t a1 =
@@ -2809,6 +2810,7 @@ static int build_tomo_ref(tomo_vs_state *st, tomo_vs_ref *ref)
           double *re = (double *)malloc((size_t)n_fft * sizeof(double));
           double *im = (double *)malloc((size_t)n_fft * sizeof(double));
           if (re == NULL || im == NULL) {
+              __atomic_store_n(&ref_oom, 1, __ATOMIC_RELAXED);
               free(re);
               free(im);
               return;
@@ -2844,6 +2846,11 @@ static int build_tomo_ref(tomo_vs_state *st, tomo_vs_ref *ref)
           free(re);
           free(im);
         });
+        if (__atomic_load_n(&ref_oom, __ATOMIC_RELAXED) != 0) {
+            free(sf);
+            free(out);
+            return 0;
+        }
 
         const double cx = 0.5 * (double)(g->width - 1u);
         const double cy = 0.5 * (double)(g->height - 1u);
@@ -3017,12 +3024,14 @@ static int build_tomo_ref(tomo_vs_state *st, tomo_vs_ref *ref)
         const double eff_pitch =
             (double)d->det_u_pitch * ((double)d->sid / (double)d->sdd);
 
+        __block int ref_oom = 0;
         dispatch_apply(parts, q, ^(size_t tid) {
           size_t r0 = (tid * n_rows) / parts;
           size_t r1 = ((tid + 1u) * n_rows) / parts;
           double *re = (double *)malloc((size_t)n_fft * sizeof(double));
           double *im = (double *)malloc((size_t)n_fft * sizeof(double));
           if (re == NULL || im == NULL) {
+              __atomic_store_n(&ref_oom, 1, __ATOMIC_RELAXED);
               free(re);
               free(im);
               return;
@@ -3062,6 +3071,11 @@ static int build_tomo_ref(tomo_vs_state *st, tomo_vs_ref *ref)
           free(re);
           free(im);
         });
+        if (__atomic_load_n(&ref_oom, __ATOMIC_RELAXED) != 0) {
+            free(pf);
+            free(out);
+            return 0;
+        }
 
         double *cs64 =
             (double *)malloc((size_t)d->n_angles * 2u * sizeof(double));
