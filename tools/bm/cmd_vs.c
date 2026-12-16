@@ -338,6 +338,18 @@ typedef struct vs_case {
 #define OT_HETERO_SW2_SIZES                                                    \
     "16384x64x128 65536x64x128 131072x64x128 262144x64x128"
 #define OT_GPU_AUCTION_SIZES "256x256 512x512 1024x1024 2048x2048"
+#define SEQ_GPU_CTC_SIZES                                                      \
+    "32x256x64x64 64x512x128x128 32x512x256x1024 64x256x64x4096"
+#define SEQ_HETERO_CTC_SIZES                                                   \
+    "64x512x128x128 128x512x128x256 64x512x128x1024 64x256x64x4096"
+#define SEQ_GPU_SDTW_SIZES                                                     \
+    "64x256x256x16 128x256x256x32 64x512x512x32 32x1024x1024x16"
+#define SEQ_HETERO_SDTW_SIZES                                                  \
+    "128x256x256x32 64x512x512x32 128x512x512x16 32x1024x1024x32"
+#define SEQ_GPU_CRF_VIT_SIZES                                                  \
+    "64x512x32 128x512x64 64x1024x64 64x512x128"
+#define SEQ_HETERO_BEAM_SIZES                                                  \
+    "64x256x1024x8 128x256x2048x8 64x512x4096x8 64x256x8192x16"
 
 // One line per case. A case on another device brings its own prepare.
 static const vs_case cases[] = {
@@ -1710,6 +1722,40 @@ static const vs_case cases[] = {
      "fastest of 10-core GCD Auction and 1T exact Kuhn-Munkres Hungarian",
      "bm_gpu_ot_auction_f32 (GPU indirect-queue Bertsekas Auction)",
      OT_GPU_AUCTION_SIZES, "256x256", vs_ot_prepare},
+    // Whole-machine baremetal sequence DP and structured prediction engine:
+    // GPU and whole-machine log-domain CTC loss+grad, GPU and whole-machine
+    // anti-diagonal Soft-DTW forward+backward, single-CB GPU CRF marginals +
+    // Viterbi decoding, and whole-machine CTC prefix beam search raced against
+    // Apple MPSGraph (L1/L0/exL1/exL0 + .ev) and 10-core Accelerate/GCD.
+    {"gpu.seq.ctc.f32",
+     "fastest passing of MPSGraph CTC (L1/L0/exL1/exL0 + .ev) and 10-core "
+     "Accelerate/GCD CTC loss+grad",
+     "bm_gpu_seq_ctc_loss_grad_f32 (fused GPU CTC)", SEQ_GPU_CTC_SIZES,
+     "4x16x4x16", vs_seq_prepare},
+    {"seq.hetero.ctc.f32",
+     "fastest passing single-device baseline (MPSGraph CTC + .ev and 10-core "
+     "Accelerate/GCD CTC loss+grad)",
+     "bm_gpu_seq_ctc_loss_grad_f32 (HETERO GPU + 10-core NEON)",
+     SEQ_HETERO_CTC_SIZES, "8x16x4x16", vs_seq_prepare},
+    {"gpu.seq.soft_dtw.f32",
+     "fastest passing of 10-core Accelerate/GCD Soft-DTW and MPSGraph "
+     "(L1/L0/exL1/exL0 + .ev)",
+     "bm_gpu_seq_soft_dtw_f32 (wavefront GPU Soft-DTW)", SEQ_GPU_SDTW_SIZES,
+     "4x16x16x8", vs_seq_prepare},
+    {"seq.hetero.soft_dtw.f32",
+     "fastest passing single-device baseline (10-core Accelerate/GCD Soft-DTW "
+     "and MPSGraph + .ev)",
+     "bm_gpu_seq_soft_dtw_f32 (HETERO GPU + 10-core NEON)",
+     SEQ_HETERO_SDTW_SIZES, "8x16x16x8", vs_seq_prepare},
+    {"gpu.seq.crf_viterbi.f32",
+     "fastest passing of MPSGraph CRF+Viterbi (L1/L0/exL1/exL0 + .ev) and "
+     "10-core Accelerate/GCD CRF+Viterbi",
+     "bm_gpu_seq_crf+viterbi_encode (single-CB GPU)", SEQ_GPU_CRF_VIT_SIZES,
+     "4x16x8", vs_seq_prepare},
+    {"seq.hetero.ctc_beam.f32",
+     "fastest of 10-core Accelerate/GCD and 1T CTC prefix beam search",
+     "bm_gpu_seq_ctc_beam_search_f32 (HETERO GPU + 10-core NEON)",
+     SEQ_HETERO_BEAM_SIZES, "8x16x64x4", vs_seq_prepare},
 };
 
 #define CASE_COUNT (sizeof cases / sizeof cases[0])

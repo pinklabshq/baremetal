@@ -515,4 +515,13 @@ bm_status vs_gbdt_prepare(const vs_request *request, vs_pair *pair,
 bm_status vs_ot_prepare(const vs_request *request, vs_pair *pair,
                         char *message, size_t message_size);
 
+// Whole-machine baremetal sequence dynamic programming and structured
+// prediction cases (GPU and whole-machine log-domain CTC loss+grad, GPU and
+// whole-machine anti-diagonal Soft-DTW forward+backward, single-CB GPU linear-
+// chain CRF marginals + Viterbi decoding, and whole-machine CTC prefix beam
+// search) raced head to head against Apple MPSGraph (L1/L0/exL1/exL0 + .ev)
+// and zero-malloc 10-core Accelerate/GCD baselines.
+bm_status vs_seq_prepare(const vs_request *request, vs_pair *pair,
+                         char *message, size_t message_size);
+
 #endif
