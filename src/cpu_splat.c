@@ -1543,12 +1543,21 @@ static void raster_fwd_tile(const rfwd_worker_ctx *c, uint32_t tx, uint32_t ty)
         const float32x4_t v_sb = vdupq_n_f32(sb);
         const uint32x4_t v_k1 = vdupq_n_u32(k + 1u);
         const int op_le_1 = (op <= 1.0f);
+        const float min_pwr =
+            op_le_1 ? (logf(BM_SPLAT_ALPHA_MIN / op) - 0.05f) : -1e30f;
+        const float det_c = ca * cc - cb * cb;
+        const float row_k =
+            (op_le_1 && ca > 1e-6f && det_c > 0.0f) ? (-0.5f * det_c / ca)
+                                                    : 0.0f;
 
         for (uint32_t ly = 0u; ly < th; ly++) {
             if (row_alive[ly] == 0u) {
                 continue;
             }
             const float dy = (float)(py0 + ly) + 0.5f - my;
+            if (row_k < 0.0f && row_k * dy * dy < min_pwr) {
+                continue;
+            }
             const float c_dy2 = cc * dy * dy;
             const float b_dy = cb * dy;
             const float32x4_t v_cdy2 = vdupq_n_f32(c_dy2);
@@ -1568,7 +1577,7 @@ static void raster_fwd_tile(const rfwd_worker_ctx *c, uint32_t tx, uint32_t ty)
                     vfmsq_f32(vmulq_f32(v_mhalf, vfmaq_f32(v_cdy2, v_ca, vmulq_f32(dx, dx))),
                               v_bdy, dx);
                 // Fast cull: skip exp if all 4 pixels are below alpha threshold.
-                if (op_le_1 && vmaxvq_f32(pwr) < -5.56f) {
+                if (op_le_1 && vmaxvq_f32(pwr) < min_pwr) {
                     continue;
                 }
                 uint32x4_t p_ok = vcleq_f32(pwr, v_zero);

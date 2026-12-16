@@ -39,7 +39,7 @@ bm_cpu_splat_raster_bwd_range_f32(const bm_splat_raster_desc *desc,
 
 #define SPLAT_GPU_SPIN_TIMEOUT_NS 60000000000ull
 #define SPLAT_HETERO_RATE_WEIGHT 0.5
-#define SPLAT_HETERO_SNAP_RATIO 1.35
+#define SPLAT_HETERO_SNAP_RATIO 1.25
 #define SPLAT_HETERO_OH_CAP_NS 2000000ull
 #define SPLAT_HETERO_HYSTERESIS 0.015
 #define SPLAT_HETERO_MIN_FRAC 0.15
@@ -1111,6 +1111,7 @@ static NSString *splat_raster_metal_source(void)
         "        for (uint step = batch_cnt; step > 0u; step--) {\n"
         "            uint k = step - 1u;\n"
         "            uint local_idx = batch_start + k;\n"
+        "            if (local_idx >= sm) continue;\n"
         "            float4 g0 = tg_g0[k];\n"
         "            float4 g1 = tg_g1[k];\n"
         "            float cb_col = tg_b[k];\n"
@@ -1611,6 +1612,8 @@ static splat_render_layout make_render_layout(uint32_t N, uint32_t max_isects,
 typedef struct splat_hetero_track {
     uint64_t key;
     uint32_t calls;
+    uint32_t gpu_ahead_streak;
+    int recal;
     double gpu_frac;
     double gpu_rate;
     double cpu_rate;
@@ -1720,8 +1723,8 @@ static bm_status ensure_cpu_tmp_locked(bm_gpu_splat *eng, size_t bytes)
 static double default_hetero_frac(int kind)
 {
     if (kind == 0) return 0.72; // project (DRAM-bandwidth + SH)
-    if (kind == 1) return 0.85; // raster_fwd (compute-heavy exp)
-    return 0.88;                // raster_bwd
+    if (kind == 1) return 0.94; // raster_fwd (GPU ~10-15x faster than 10c NEON)
+    return 0.80;                // raster_bwd (GPU ~4x faster than 10c NEON)
 }
 
 static uint32_t choose_split_aligned(const bm_gpu_splat *eng, int kind,
@@ -1749,6 +1752,66 @@ static uint32_t choose_split_aligned(const bm_gpu_splat *eng, int kind,
     return g;
 }
 
+// Intersection-weighted 128B-aligned tile-row split using tile_ranges so
+// perspective scene density (dense center vs sparse edges) never fools the
+// adaptive GPU/CPU rate tracker.
+static uint32_t choose_split_by_tile_work(
+    const bm_gpu_splat *eng, int kind, uint64_t key, uint32_t gx, uint32_t gy,
+    uint32_t max_isects, const bm_splat_tile_range *ranges, uint32_t step,
+    double *total_work_out, double *gpu_work_out, double *cpu_work_out)
+{
+    if (step == 0u) step = 1u;
+    if (gy <= step) {
+        *total_work_out = (double)gy;
+        *gpu_work_out = 0.0;
+        *cpu_work_out = (double)gy;
+        return 0u;
+    }
+    uint32_t min_g = step;
+    uint32_t max_g = ((gy - step) / step) * step;
+    if (max_g < min_g) {
+        *total_work_out = (double)gy;
+        *gpu_work_out = 0.0;
+        *cpu_work_out = (double)gy;
+        return 0u;
+    }
+
+    uint64_t pref[1025];
+    pref[0] = 0ull;
+    const uint64_t row_floor = (uint64_t)gx;
+    for (uint32_t ty = 0u; ty < gy; ty++) {
+        const bm_splat_tile_range *row = ranges + (size_t)ty * gx;
+        uint64_t w = row_floor;
+        for (uint32_t tx = 0u; tx < gx; tx++) {
+            uint32_t s = row[tx].start < max_isects ? row[tx].start : max_isects;
+            uint32_t e = row[tx].end < max_isects ? row[tx].end : max_isects;
+            if (e > s) w += (uint64_t)(e - s);
+        }
+        pref[ty + 1u] = pref[ty] + w;
+    }
+    const double total_w = (double)pref[gy];
+    double frac = (eng->pinned_split > 0.0f)
+                      ? (double)eng->pinned_split
+                      : ((eng->track[kind].key == key &&
+                          eng->track[kind].gpu_frac > 0.0)
+                             ? eng->track[kind].gpu_frac
+                             : default_hetero_frac(kind));
+    const double target = frac * total_w;
+    uint32_t best_g = min_g;
+    double best_diff = fabs((double)pref[min_g] - target);
+    for (uint32_t g = min_g + step; g <= max_g; g += step) {
+        double d = fabs((double)pref[g] - target);
+        if (d < best_diff) {
+            best_diff = d;
+            best_g = g;
+        }
+    }
+    *total_work_out = total_w;
+    *gpu_work_out = (double)pref[best_g];
+    *cpu_work_out = total_w - (double)pref[best_g];
+    return best_g;
+}
+
 static void update_rate(double *slot, double work, uint64_t dur_ns)
 {
     if (dur_ns == 0ull || work <= 0.0) return;
@@ -1773,18 +1836,21 @@ static void update_latency(double *slot, uint64_t ns)
     }
 }
 
-// Shape-key-aware calibration wait on calls 0..3 for ALL BM_SPLAT_HETERO ops.
+// Shape-key-aware calibration wait on calls 0..7 (and DVFS recalibration)
+// for ALL BM_SPLAT_HETERO ops.
 static inline int want_hetero_cal_wait(const bm_gpu_splat *eng, int kind,
                                        uint64_t key, const double *gpu_ns_out)
 {
     if (gpu_ns_out != NULL) return 1;
     return eng->pinned_split == 0.0f &&
-           (eng->track[kind].key != key || eng->track[kind].calls < 4u);
+           (eng->track[kind].key != key || eng->track[kind].calls < 5u ||
+            eng->track[kind].recal != 0);
 }
 
 static void record_hetero_timing(bm_gpu_splat *eng, int kind, uint64_t key,
-                                 uint32_t total, uint32_t gpu_n, uint32_t cpu_n,
-                                 int had_ts, id<MTLCommandBuffer> cb,
+                                 double total_work, double gpu_work,
+                                 double cpu_work, int had_ts,
+                                 int gpu_already_done, id<MTLCommandBuffer> cb,
                                  uint64_t t_commit, uint64_t t_cpu0,
                                  uint64_t t_cpu1, uint64_t t_wake,
                                  double *gpu_ns_out)
@@ -1793,39 +1859,56 @@ static void record_hetero_timing(bm_gpu_splat *eng, int kind, uint64_t key,
     if (tr->key != key) {
         tr->key = key;
         tr->calls = 0u;
+        tr->gpu_ahead_streak = 0u;
+        tr->recal = 0;
         tr->gpu_rate = 0.0;
         tr->cpu_rate = 0.0;
+        tr->gpu_launch_ns = 0.0;
+        tr->gpu_wake_ns = 0.0;
         tr->gpu_frac = default_hetero_frac(kind);
     }
     tr->calls++;
     uint64_t cpu_ns = t_cpu1 > t_cpu0 ? (t_cpu1 - t_cpu0) : 1ull;
-    if (cpu_n > 0u) {
-        update_rate(&tr->cpu_rate, (double)cpu_n, cpu_ns);
+    if (cpu_work > 0.0) {
+        update_rate(&tr->cpu_rate, cpu_work, cpu_ns);
     }
     if (had_ts) {
+        tr->recal = 0;
+        tr->gpu_ahead_streak = 0u;
         CFTimeInterval gs = cb.GPUStartTime, ge = cb.GPUEndTime;
         double gpu_ns_d = (ge > gs && gs > 0.0) ? (ge - gs) * 1e9 : 0.0;
         if (gpu_ns_out != NULL) {
             *gpu_ns_out = gpu_ns_d;
         }
         uint64_t gpu_ns = gpu_ns_d > 0.0 ? (uint64_t)(gpu_ns_d + 0.5) : 0ull;
-        if (gpu_ns > 0ull && gpu_n > 0u) {
-            update_rate(&tr->gpu_rate, (double)gpu_n, gpu_ns);
+        if (gpu_ns > 0ull && gpu_work > 0.0) {
+            update_rate(&tr->gpu_rate, gpu_work, gpu_ns);
             uint64_t gs_ns = host_sec_ns(gs);
             uint64_t ge_ns = host_sec_ns(ge);
             if (gs_ns > t_commit) {
                 update_latency(&tr->gpu_launch_ns, gs_ns - t_commit);
             }
-            if (t_wake > ge_ns) {
+            // Only measure GPU wake latency when CPU actually waited on GPU.
+            if (ge_ns >= t_cpu1 && t_wake > ge_ns) {
                 update_latency(&tr->gpu_wake_ns, t_wake - ge_ns);
             }
         }
+    } else if (gpu_already_done) {
+        tr->gpu_ahead_streak++;
+        if (tr->gpu_ahead_streak >= 3u &&
+            (tr->calls < 32u || (tr->calls & 7u) == 0u)) {
+            tr->recal = 1;
+            tr->gpu_ahead_streak = 0u;
+        }
+    } else {
+        tr->gpu_ahead_streak = 0u;
     }
-    if (eng->pinned_split == 0.0f && tr->gpu_rate > 0.0 && tr->cpu_rate > 0.0) {
+    if (eng->pinned_split == 0.0f && total_work > 0.0 && tr->gpu_rate > 0.0 &&
+        tr->cpu_rate > 0.0) {
         double oh = tr->gpu_launch_ns + tr->gpu_wake_ns;
-        double num = (double)total / tr->cpu_rate - oh;
+        double num = total_work / tr->cpu_rate - oh;
         double den = (1.0 / tr->gpu_rate) + (1.0 / tr->cpu_rate);
-        double f = (num / den) / (double)total;
+        double f = (num / den) / total_work;
         if (f < SPLAT_HETERO_MIN_FRAC) f = SPLAT_HETERO_MIN_FRAC;
         if (f > SPLAT_HETERO_MAX_FRAC) f = SPLAT_HETERO_MAX_FRAC;
         if (fabs(f - tr->gpu_frac) > SPLAT_HETERO_HYSTERESIS) {
@@ -3109,19 +3192,22 @@ bm_status bm_gpu_splat_project_f32(bm_gpu_splat *eng,
     uint64_t t_cpu1 = bm_cpu_now_ns();
 
     bm_status gst = BM_OK;
+    int gpu_already_done = 0;
     if (cal_wait) {
         [cb waitUntilCompleted];
         gst = (cb.status == MTLCommandBufferStatusCompleted) ? BM_OK
                                                              : BM_ERR_GPU;
     } else {
+        gpu_already_done = (eng->event.signaledValue >= sig);
         gst = wait_event_spin(eng, cb, sig);
     }
     uint64_t t_wake = bm_cpu_now_ns();
 
     if (gst == BM_OK && cst == BM_OK) {
-        record_hetero_timing(eng, 0, key, desc->n_gaussians, g_n,
-                             desc->n_gaussians - g_n, cal_wait, cb, t_commit,
-                             t_cpu0, t_cpu1, t_wake, gpu_ns_out);
+        record_hetero_timing(eng, 0, key, (double)desc->n_gaussians,
+                             (double)g_n, (double)(desc->n_gaussians - g_n),
+                             cal_wait, gpu_already_done, cb, t_commit, t_cpu0,
+                             t_cpu1, t_wake, gpu_ns_out);
     }
     pthread_mutex_unlock(&eng->lock);
     return gst != BM_OK ? gst : cst;
@@ -3334,9 +3420,16 @@ bm_status bm_gpu_splat_raster_fwd_f32(bm_gpu_splat *eng,
     uint64_t key = ((uint64_t)desc->n_gaussians << 32) ^
                    ((uint64_t)desc->width << 16) ^ (uint64_t)desc->height ^
                    ((uint64_t)(desc->n_isects >> 10) << 48);
-    uint32_t g_ty = (run_mode == BM_SPLAT_HETERO && offs_ok)
-                        ? choose_split_aligned(eng, 1, key, gy, step)
-                        : gy;
+    double total_work = (double)gy, gpu_work = (double)gy, cpu_work = 0.0;
+    uint32_t g_ty = gy;
+    if (run_mode == BM_SPLAT_HETERO && offs_ok) {
+        const bm_splat_tile_range *ranges =
+            (const bm_splat_tile_range *)shared_ptr(bufs->tile_ranges,
+                                                    bufs->tile_ranges_off);
+        g_ty = choose_split_by_tile_work(
+            eng, 1, key, bm_splat_grid_x(desc->width), gy, desc->n_isects,
+            ranges, step, &total_work, &gpu_work, &cpu_work);
+    }
 
     if (g_ty == 0u) {
         pthread_mutex_unlock(&eng->lock);
@@ -3417,18 +3510,21 @@ bm_status bm_gpu_splat_raster_fwd_f32(bm_gpu_splat *eng,
     uint64_t t_cpu1 = bm_cpu_now_ns();
 
     bm_status gst = BM_OK;
+    int gpu_already_done = 0;
     if (cal_wait) {
         [cb waitUntilCompleted];
         gst = (cb.status == MTLCommandBufferStatusCompleted) ? BM_OK
                                                              : BM_ERR_GPU;
     } else {
+        gpu_already_done = (eng->event.signaledValue >= sig);
         gst = wait_event_spin(eng, cb, sig);
     }
     uint64_t t_wake = bm_cpu_now_ns();
 
     if (gst == BM_OK && cst == BM_OK) {
-        record_hetero_timing(eng, 1, key, gy, g_ty, gy - g_ty, cal_wait, cb,
-                             t_commit, t_cpu0, t_cpu1, t_wake, gpu_ns_out);
+        record_hetero_timing(eng, 1, key, total_work, gpu_work, cpu_work,
+                             cal_wait, gpu_already_done, cb, t_commit, t_cpu0,
+                             t_cpu1, t_wake, gpu_ns_out);
     }
     pthread_mutex_unlock(&eng->lock);
     return gst != BM_OK ? gst : cst;
@@ -3503,9 +3599,16 @@ bm_status bm_gpu_splat_raster_bwd_f32(bm_gpu_splat *eng,
     uint64_t key = ((uint64_t)desc->n_gaussians << 32) ^
                    ((uint64_t)desc->width << 16) ^ (uint64_t)desc->height ^
                    ((uint64_t)(desc->n_isects >> 10) << 48);
-    uint32_t g_ty = (run_mode == BM_SPLAT_HETERO && desc->n_isects > 0u)
-                        ? choose_split_aligned(eng, 2, key, gy, 1u)
-                        : gy;
+    double total_work = (double)gy, gpu_work = (double)gy, cpu_work = 0.0;
+    uint32_t g_ty = gy;
+    if (run_mode == BM_SPLAT_HETERO && desc->n_isects > 0u) {
+        const bm_splat_tile_range *ranges =
+            (const bm_splat_tile_range *)shared_ptr(bufs->tile_ranges,
+                                                    bufs->tile_ranges_off);
+        g_ty = choose_split_by_tile_work(
+            eng, 2, key, bm_splat_grid_x(desc->width), gy, desc->n_isects,
+            ranges, 1u, &total_work, &gpu_work, &cpu_work);
+    }
 
     if (g_ty == 0u) {
         pthread_mutex_unlock(&eng->lock);
@@ -3614,11 +3717,13 @@ bm_status bm_gpu_splat_raster_bwd_f32(bm_gpu_splat *eng,
     uint64_t t_cpu1 = bm_cpu_now_ns();
 
     bm_status gst = BM_OK;
+    int gpu_already_done = 0;
     if (cal_wait) {
         [cb waitUntilCompleted];
         gst = (cb.status == MTLCommandBufferStatusCompleted) ? BM_OK
                                                              : BM_ERR_GPU;
     } else {
+        gpu_already_done = (eng->event.signaledValue >= sig);
         gst = wait_event_spin(eng, cb, sig);
     }
     uint64_t t_wake = bm_cpu_now_ns();
@@ -3633,8 +3738,9 @@ bm_status bm_gpu_splat_raster_bwd_f32(bm_gpu_splat *eng,
                         tmp_out.d_mean2d, N * 2u);
         add_float_array((float *)shared_ptr(bufs->d_conic, bufs->d_conic_off),
                         tmp_out.d_conic, N * 3u);
-        record_hetero_timing(eng, 2, key, gy, g_ty, gy - g_ty, cal_wait, cb,
-                             t_commit, t_cpu0, t_cpu1, t_wake, gpu_ns_out);
+        record_hetero_timing(eng, 2, key, total_work, gpu_work, cpu_work,
+                             cal_wait, gpu_already_done, cb, t_commit, t_cpu0,
+                             t_cpu1, t_wake, gpu_ns_out);
     }
     pthread_mutex_unlock(&eng->lock);
     return gst != BM_OK ? gst : cst;
