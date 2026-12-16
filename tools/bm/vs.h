@@ -489,4 +489,12 @@ bm_status vs_splat_prepare(const vs_request *request, vs_pair *pair,
 bm_status vs_cfd_prepare(const vs_request *request, vs_pair *pair,
                          char *message, size_t message_size);
 
+// Whole-machine baremetal 256-bit BN254 Montgomery prime-field arithmetic
+// (Fr mul & O(N) batch inversion), large single-polynomial BN254 Fr NTT,
+// GPU and whole-machine BN254 G1 signed-window Pippenger MSM, and whole-
+// machine Poseidon2 binary ZK Merkle tree cases raced head to head against
+// 1T and strong zero-malloc 10-core GCD reference baselines.
+bm_status vs_zk_prepare(const vs_request *request, vs_pair *pair,
+                        char *message, size_t message_size);
+
 #endif

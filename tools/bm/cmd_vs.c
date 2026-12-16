@@ -317,6 +317,11 @@ typedef struct vs_case {
 #define CFD_POISSON_MG_SIZES "64x64x64 128x128x64 128x128x128 256x128x128"
 #define CFD_DIV_PROJ_SIZES "64x64x64 128x128x128 256x128x128 256x256x128"
 #define CFD_NS_STEP_SIZES "64x64x64 128x128x64 128x128x128 256x128x128"
+#define ZK_FR_MUL_SIZES "262144 1048576 4194304 8388608"
+#define ZK_FR_INV_SIZES "65536 262144 1048576 4194304"
+#define ZK_NTT_SIZES "16384 65536 262144 1048576"
+#define ZK_MSM_SIZES "16384 65536 262144 1048576"
+#define ZK_MERKLE_SIZES "16384 65536 262144 1048576"
 
 // One line per case. A case on another device brings its own prepare.
 static const vs_case cases[] = {
@@ -1601,6 +1606,34 @@ static const vs_case cases[] = {
      "fastest of 10-core GCD and 1T 3D Navier-Stokes Chorin step",
      "bm_gpu_cfd_ns_step_f32 (single-CB GPU Chorin step)", CFD_NS_STEP_SIZES,
      "16x16x16", vs_cfd_prepare},
+    // Whole-machine baremetal 256-bit BN254 Montgomery prime-field arithmetic,
+    // large single-polynomial BN254 Fr NTT, GPU and whole-machine BN254 G1
+    // signed-window Pippenger MSM, and whole-machine Poseidon2 binary ZK
+    // Merkle tree.
+    {"zk.hetero.fr_mul",
+     "fastest of 10-core GCD and 1T portable 256-bit BN254 Fr CIOS mul",
+     "bm_gpu_zk_fr_mul (HETERO GPU + 10-core ARM64 CIOS)", ZK_FR_MUL_SIZES,
+     "65536", vs_zk_prepare},
+    {"zk.hetero.fr_inv",
+     "fastest of 10-core GCD and 1T portable BN254 Fr Montgomery batch inv",
+     "bm_gpu_zk_fr_inv_batch (HETERO GPU + 10-core L1-tiled inv)",
+     ZK_FR_INV_SIZES, "16384", vs_zk_prepare},
+    {"zk.hetero.ntt.bn254",
+     "fastest of 10-core GCD and 1T portable BN254 Fr Cooley-Tukey NTT",
+     "bm_gpu_zk_fr_ntt (HETERO Two-CB Four-Step GPU + 10-core)", ZK_NTT_SIZES,
+     "16384", vs_zk_prepare},
+    {"gpu.zk.msm.bn254",
+     "fastest of 10-core GCD and 1T signed-window Pippenger BN254 G1 MSM",
+     "bm_gpu_zk_bn254_msm (GPU radix-sorted Pippenger)", ZK_MSM_SIZES, "4096",
+     vs_zk_prepare},
+    {"zk.hetero.msm.bn254",
+     "fastest of 10-core GCD and 1T signed-window Pippenger BN254 G1 MSM",
+     "bm_gpu_zk_bn254_msm (HETERO GPU + 10-core Batch-Affine Pippenger)",
+     ZK_MSM_SIZES, "4096", vs_zk_prepare},
+    {"zk.hetero.poseidon2.merkle",
+     "fastest of 10-core GCD and 1T portable BN254 Fr Poseidon2 Merkle tree",
+     "bm_gpu_zk_poseidon2_merkle (HETERO GPU + 10-core Poseidon2)",
+     ZK_MERKLE_SIZES, "4096", vs_zk_prepare},
 };
 
 #define CASE_COUNT (sizeof cases / sizeof cases[0])
