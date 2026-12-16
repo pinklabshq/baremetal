@@ -393,6 +393,12 @@ typedef struct vs_case {
     "128x128x64x16 256x256x32x16 256x256x64x8 512x256x32x8"
 #define EM_HETERO_POYNTING_SIZES                                               \
     "128x128x64 256x256x32 256x256x64 512x256x64"
+#define QSIM_GPU_GATE2Q_SIZES "20 22 24 25"
+#define QSIM_GPU_CIRCUIT_SIZES "18x12 20x12 22x12 24x8"
+#define QSIM_HETERO_CIRCUIT_SIZES "20x12 22x12 24x8 25x6"
+#define QSIM_GPU_QFT_SIZES "18 20 22 24"
+#define QSIM_HETERO_PAULI_SIZES "18x64 20x64 22x64 24x32"
+#define QSIM_GPU_ADJOINT_SIZES "16x8 18x8 20x8 22x6"
 
 // One line per case. A case on another device brings its own prepare.
 static const vs_case cases[] = {
@@ -1926,6 +1932,38 @@ static const vs_case cases[] = {
      "vDSP/GCD, and 10-core GCD Poynting)",
      "bm_gpu_em_poynting_f32 (HETERO F-slab GPU + 10-core NEON)",
      EM_HETERO_POYNTING_SIZES, "16x16x8", vs_em_prepare},
+    // Whole-machine baremetal quantum circuit statevector simulator, fused
+    // multi-qubit gate-block executor, Pauli Hamiltonian expectation, and
+    // O(2)-statevector adjoint-state differentiation raced against Apple
+    // MPSGraph (L1/L0/exL1/exL0 + .ev), Accelerate (cblas_cgemm, vDSP), and
+    // zero-malloc 10-core GCD baselines.
+    {"gpu.qsim.gate2q.f32",
+     "fastest of MPSGraph matmul (L1/L0/exL1/exL0 + .ev), Accelerate "
+     "cblas_cgemm, and 10-core GCD",
+     "bm_gpu_qsim_apply_2q_f32 (GPU U(4) gate)", QSIM_GPU_GATE2Q_SIZES, "14",
+     vs_qsim_prepare},
+    {"gpu.qsim.circuit.f32",
+     "fastest of MPSGraph circuit (L1/L0/exL1/exL0 + .ev) and 10-core GCD",
+     "bm_gpu_qsim_run_circuit_f32 (GPU k<=6 fused)", QSIM_GPU_CIRCUIT_SIZES,
+     "12x4", vs_qsim_prepare},
+    {"qsim.hetero.circuit.f32",
+     "fastest single-device baseline (MPSGraph + .ev and 10-core GCD)",
+     "bm_gpu_qsim_run_circuit_f32 (HETERO GPU + 10-core NEON)",
+     QSIM_HETERO_CIRCUIT_SIZES, "14x4", vs_qsim_prepare},
+    {"gpu.qsim.qft.f32",
+     "fastest of MPSGraph QFT (L1/L0/exL1/exL0 + .ev) and 10-core GCD",
+     "bm_gpu_qsim_run_circuit_f32 (GPU fused QFT)", QSIM_GPU_QFT_SIZES, "12",
+     vs_qsim_prepare},
+    {"qsim.hetero.pauli.f32",
+     "fastest single-device baseline (MPSGraph + .ev, Accelerate vDSP, and "
+     "10-core GCD)",
+     "bm_gpu_qsim_pauli_expect_f32 (HETERO 1-pass F32)",
+     QSIM_HETERO_PAULI_SIZES, "14x16", vs_qsim_prepare},
+    {"gpu.qsim.adjoint.f32",
+     "fastest of MPSGraph autodiff adjoint (L1/L0/exL1/exL0 + .ev) and "
+     "10-core GCD",
+     "bm_gpu_qsim_adjoint_grad_f32 (single-CB GPU adjoint)",
+     QSIM_GPU_ADJOINT_SIZES, "10x3", vs_qsim_prepare},
 };
 
 #define CASE_COUNT (sizeof cases / sizeof cases[0])

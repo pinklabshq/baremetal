@@ -565,4 +565,14 @@ bm_status vs_mcmc_prepare(const vs_request *request, vs_pair *pair,
 bm_status vs_em_prepare(const vs_request *request, vs_pair *pair,
                         char *message, size_t message_size);
 
+// Whole-machine baremetal quantum circuit statevector simulator and adjoint
+// differentiation cases (arbitrary U(4) 2-qubit gate, fused GPU and
+// whole-machine brickwork VQE/QAOA circuits, full QFT circuit, whole-machine
+// multi-term Pauli Hamiltonian expectation, and single-CB O(2)-statevector
+// adjoint-state gradient) raced head to head against Apple MPSGraph
+// (L1/L0/exL1/exL0 + .ev), Accelerate (cblas_cgemm, vDSP), and zero-malloc
+// 10-core GCD baselines.
+bm_status vs_qsim_prepare(const vs_request *request, vs_pair *pair,
+                          char *message, size_t message_size);
+
 #endif
