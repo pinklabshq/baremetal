@@ -5107,10 +5107,44 @@ bm_status bm_gpu_zk_fr_ntt(bm_gpu_zk *ctx, void *in_buf, void *out_buf,
             return cst;
         }
         const uint64_t g2_wall = bm_cpu_now_ns() - t2;
-        hetero_record(ctx, op_id, key_h, (double)(g_j2 + g_k1),
-                      (double)((n2 - g_j2) + (n1 - g_k1)), t_commit, cb1,
-                      c1_dur + c2_dur, g1_wall + g2_wall,
-                      cal_w || (info != NULL), gpu_early1 && gpu_early2);
+        if (cal_w || info != NULL) {
+            const uint64_t g1_ns =
+                (cb1.GPUEndTime > cb1.GPUStartTime && cb1.GPUStartTime > 0.0)
+                    ? host_sec_ns(cb1.GPUEndTime - cb1.GPUStartTime)
+                    : 0ull;
+            const uint64_t g2_ns =
+                (cb2.GPUEndTime > cb2.GPUStartTime && cb2.GPUStartTime > 0.0)
+                    ? host_sec_ns(cb2.GPUEndTime - cb2.GPUStartTime)
+                    : 0ull;
+            if (ctx->user_split_frac <= 0.0f) {
+                zk_hetero_state *tr = &ctx->hetero[op_id];
+                if (tr->key == key_h) {
+                    const uint32_t prev = tr->calls++;
+                    if (prev > 0u) {
+                        update_rate(&tr->cpu_rate,
+                                    (double)((n2 - g_j2) + (n1 - g_k1)),
+                                    c1_dur + c2_dur);
+                        tr->recal = 0u;
+                        tr->early_streak = 0u;
+                        if (g1_ns + g2_ns > 0ull) {
+                            update_rate(&tr->gpu_rate,
+                                        (double)(g_j2 + g_k1), g1_ns + g2_ns);
+                            const uint64_t gs1 = host_sec_ns(cb1.GPUStartTime);
+                            if (gs1 > t_commit) {
+                                update_latency(&tr->gpu_launch_ns,
+                                               (gs1 - t_commit) * 2ull);
+                            }
+                            tr->analytical_pending = 1u;
+                        }
+                    }
+                }
+            }
+        } else {
+            hetero_record(ctx, op_id, key_h, (double)(g_j2 + g_k1),
+                          (double)((n2 - g_j2) + (n1 - g_k1)), t_commit, cb2,
+                          c1_dur + c2_dur, g1_wall + g2_wall, 0,
+                          gpu_early1 && gpu_early2);
+        }
         pthread_mutex_unlock(&ctx->lock);
         return BM_OK;
     }
