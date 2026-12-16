@@ -314,7 +314,8 @@ if(NOT CMAKE_C_FLAGS MATCHES "-fsanitize" AND NOT BM_SANITIZE)
             $<TARGET_FILE:test_ot> $<TARGET_FILE:test_seq>
             $<TARGET_FILE:test_fem> $<TARGET_FILE:test_tomo>
             $<TARGET_FILE:test_mcmc> $<TARGET_FILE:test_em>
-            $<TARGET_FILE:test_qsim> $<TARGET_FILE:test_fin>)
+            $<TARGET_FILE:test_qsim> $<TARGET_FILE:test_fin>
+            $<TARGET_FILE:test_robotics>)
   set_tests_properties(sme_streaming_only PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 # The listings under tests/sme say the check itself works: it must reject SVE
@@ -1390,3 +1391,25 @@ target_link_libraries(test_fin PRIVATE
   "-framework Foundation")
 add_test(NAME fin_hw COMMAND test_fin hw)
 set_tests_properties(fin_hw PROPERTIES LABELS hw TIMEOUT 300)
+
+# Whole-machine articulated rigid-body dynamics (FK, geometric Jacobian, RNEA,
+# CRBA, O(N) ABA), multi-step PGS Coulomb friction-cone contact LCP rollout,
+# and batched finite-horizon iLQR trajectory optimization checks cover model
+# and parameter validation, extreme mass/inertia/float-ratio guards, pure-
+# double parity, central finite-difference Jacobian proof, exact RNEA(ABA)==tau
+# and M*ABA+bias==tau identities, Signorini/Coulomb contact invariants, zero-
+# gravity free-floating conservation, discrete Riccati LQR optimality, box-
+# constrained nonlinear iLQR convergence, and 4-thread CPU TSan stress (non-hw);
+# robotics_hw covers Metal GPU parity across all kernel tiers (including B=1
+# and >32-DOF/10-sphere fallbacks), distinct non-finite vs range summary codes,
+# full-slot MTLStorageModePrivate matrix at B=1 and B=33, extreme 0.01/0.99
+# hetero splits with shape-key recalibration, single-CB 6-encoder chaining with
+# 0xA5 guard canaries at off=4u and off=16u, and 4-caller shared-handle TSan.
+bm_add_test(test_robotics SOURCES test_robotics.m)
+target_compile_options(test_robotics PRIVATE
+  $<$<COMPILE_LANGUAGE:OBJC>:-fobjc-arc>)
+target_link_libraries(test_robotics PRIVATE
+  "-framework Metal"
+  "-framework Foundation")
+add_test(NAME robotics_hw COMMAND test_robotics hw)
+set_tests_properties(robotics_hw PROPERTIES LABELS hw TIMEOUT 300)

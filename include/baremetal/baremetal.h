@@ -63,5 +63,6 @@
 #include <baremetal/em.h>
 #include <baremetal/qsim.h>
 #include <baremetal/fin.h>
+#include <baremetal/robotics.h>
 
 #endif
