@@ -313,7 +313,7 @@ if(NOT CMAKE_C_FLAGS MATCHES "-fsanitize" AND NOT BM_SANITIZE)
             $<TARGET_FILE:test_zk> $<TARGET_FILE:test_gbdt>
             $<TARGET_FILE:test_ot> $<TARGET_FILE:test_seq>
             $<TARGET_FILE:test_fem> $<TARGET_FILE:test_tomo>
-            $<TARGET_FILE:test_mcmc>)
+            $<TARGET_FILE:test_mcmc> $<TARGET_FILE:test_em>)
   set_tests_properties(sme_streaming_only PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 # The listings under tests/sme say the check itself works: it must reject SVE
@@ -1327,3 +1327,23 @@ target_link_libraries(test_mcmc PRIVATE
   "-framework Foundation")
 add_test(NAME mcmc_hw COMMAND test_mcmc hw)
 set_tests_properties(mcmc_hw PROPERTIES LABELS hw TIMEOUT 300)
+
+# Whole-machine baremetal 3D Yee Maxwell FDTD, Uniaxial CPML, Drude-Lorentz
+# ADE dispersion, and running DFT / Poynting flux checks cover descriptor,
+# overflow, and overlap validation, pure-double parity across PEC/periodic/
+# CPML/Drude/Lorentz/soft+hard sources, exact 3D PEC cavity eigenmode and
+# div(B) == 0 proofs, CFL stability, < -55 dB CPML absorption, analytical
+# Fresnel slab reflection/transmission, Parseval and Huygens Poynting energy
+# conservation, and 4-thread CPU TSan stress (non-hw); em_hw covers Metal GPU
+# parity across all modes, minimal-grid and full-slot MTLStorageModePrivate
+# matrices, extreme 0.01/0.99 odd-Z hetero splits with shape-key recalibration,
+# single-CB 5-encoder chaining with 0xA5 guard canaries (including off=4u),
+# and 4-caller shared-handle GPU/HETERO/_encode TSan stress.
+bm_add_test(test_em SOURCES test_em.m)
+target_compile_options(test_em PRIVATE
+  $<$<COMPILE_LANGUAGE:OBJC>:-fobjc-arc>)
+target_link_libraries(test_em PRIVATE
+  "-framework Metal"
+  "-framework Foundation")
+add_test(NAME em_hw COMMAND test_em hw)
+set_tests_properties(em_hw PROPERTIES LABELS hw TIMEOUT 300)
