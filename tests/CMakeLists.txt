@@ -312,7 +312,8 @@ if(NOT CMAKE_C_FLAGS MATCHES "-fsanitize" AND NOT BM_SANITIZE)
             $<TARGET_FILE:test_splat> $<TARGET_FILE:test_cfd>
             $<TARGET_FILE:test_zk> $<TARGET_FILE:test_gbdt>
             $<TARGET_FILE:test_ot> $<TARGET_FILE:test_seq>
-            $<TARGET_FILE:test_fem> $<TARGET_FILE:test_tomo>)
+            $<TARGET_FILE:test_fem> $<TARGET_FILE:test_tomo>
+            $<TARGET_FILE:test_mcmc>)
   set_tests_properties(sme_streaming_only PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 # The listings under tests/sme say the check itself works: it must reject SVE
@@ -1307,3 +1308,22 @@ target_link_libraries(test_tomo PRIVATE
   "-framework Foundation")
 add_test(NAME tomo_hw COMMAND test_tomo hw)
 set_tests_properties(tomo_hw PROPERTIES LABELS hw TIMEOUT 300)
+
+# Whole-machine Bayesian inference, HMC/NUTS, SVGD, PT-MALA, and multi-chain
+# convergence diagnostics checks cover descriptor/bounds/overlap validation,
+# exact symplectic time-reversibility and O(dt^2) Hamiltonian energy scaling,
+# pure-double HMC/NUTS/SVGD/PT-MALA/diagnostics parity, analytical MVN and
+# Neal's Funnel moment recovery, zero-drift SVGD symmetry, bimodal GMM mode
+# mixing, white-noise Split-R_hat/Geyer-IPS ESS, and 4-thread CPU TSan stress
+# (non-hw); mcmc_hw covers all Metal GPU tiers (including 4K/8K-R2C/global FFT),
+# full-slot MTLStorageModePrivate matrix at C=1/M=1/D=1/R=1/S=4, extreme
+# 0.01/0.99 odd-size hetero splits with shape-key recalibration, single-CB
+# 5-encoder chaining with 0xA5 guard canaries at off=4u, and 4-caller TSan.
+bm_add_test(test_mcmc SOURCES test_mcmc.m)
+target_compile_options(test_mcmc PRIVATE
+  $<$<COMPILE_LANGUAGE:OBJC>:-fobjc-arc>)
+target_link_libraries(test_mcmc PRIVATE
+  "-framework Metal"
+  "-framework Foundation")
+add_test(NAME mcmc_hw COMMAND test_mcmc hw)
+set_tests_properties(mcmc_hw PROPERTIES LABELS hw TIMEOUT 300)
