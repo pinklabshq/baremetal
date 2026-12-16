@@ -157,6 +157,7 @@ set(BAREMETAL_SOURCES
   src/gpu_zk.m
   src/cpu_gbdt.c
   src/gpu_gbdt.m
+  src/cpu_ot.c
 )
 
 # One line per tool source file. Each subcommand adds its own cmd_<name>.c.
@@ -241,7 +242,7 @@ set_source_files_properties(src/sme.c src/sme_gemm.c src/sme_hgemm.c
   src/sme_bgemm.c src/sme_bitnet.c src/sme_i16gemm.c src/cpu_conv2d.c
   src/cpu_lapack.c src/cpu_sparse.c src/cpu_qr.c src/cpu_knn.c
   src/cpu_eigen.c src/cpu_ssm.c src/cpu_cluster.c src/cpu_opt.c
-  src/cpu_tensor.c src/cpu_crypto.c
+  src/cpu_tensor.c src/cpu_crypto.c src/cpu_ot.c
   tools/bm/sme_peak.c
   PROPERTIES COMPILE_OPTIONS -mcpu=apple-m4)
 

@@ -55,5 +55,6 @@
 #include <baremetal/cfd.h>
 #include <baremetal/zk.h>
 #include <baremetal/gbdt.h>
+#include <baremetal/ot.h>
 
 #endif
