@@ -310,7 +310,7 @@ if(NOT CMAKE_C_FLAGS MATCHES "-fsanitize" AND NOT BM_SANITIZE)
             $<TARGET_FILE:test_olap> $<TARGET_FILE:test_tensor>
             $<TARGET_FILE:test_bio> $<TARGET_FILE:test_crypto>
             $<TARGET_FILE:test_splat> $<TARGET_FILE:test_cfd>
-            $<TARGET_FILE:test_zk>)
+            $<TARGET_FILE:test_zk> $<TARGET_FILE:test_gbdt>)
   set_tests_properties(sme_streaming_only PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 # The listings under tests/sme say the check itself works: it must reject SVE
@@ -1208,3 +1208,21 @@ target_link_libraries(test_zk PRIVATE
   "-framework Foundation")
 add_test(NAME zk_hw COMMAND test_zk hw)
 set_tests_properties(zk_hw PROPERTIES LABELS hw TIMEOUT 300)
+
+# Whole-machine histogram GBDT training and batched forest inference checks
+# cover descriptor/model validation, pure-double quantile binning with NaNs,
+# 256-bin histogram construction and exact sibling subtraction, L1/L2/missing
+# split-gain parity and deterministic tie-breaking, order-preserving 2-way
+# partitioning, L2/logistic multi-tree trainer parity and monotonic loss, flat
+# and general forest inference, and 4-thread CPU TSan stress (non-hw); gbdt_hw
+# covers Metal GPU and extreme 0.01/0.99 odd-shape hetero splits, shape-key
+# reuse, single-CB 0xA5 offset guard canaries across all 6 encoders, every-slot
+# MTLStorageModePrivate matrix, and 4-caller GPU/HETERO TSan stress.
+bm_add_test(test_gbdt SOURCES test_gbdt.m)
+target_compile_options(test_gbdt PRIVATE
+  $<$<COMPILE_LANGUAGE:OBJC>:-fobjc-arc>)
+target_link_libraries(test_gbdt PRIVATE
+  "-framework Metal"
+  "-framework Foundation")
+add_test(NAME gbdt_hw COMMAND test_gbdt hw)
+set_tests_properties(gbdt_hw PROPERTIES LABELS hw TIMEOUT 300)
