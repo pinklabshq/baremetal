@@ -209,6 +209,13 @@ static int check_coloring(const bm_fem_tet_coloring *c, uint32_t n_verts,
             return 0;
         }
     }
+    if (c->tet_order != NULL) {
+        for (uint32_t k = 0u; k < n_tets; k++) {
+            if (c->tet_order[k] >= n_tets) {
+                return 0;
+            }
+        }
+    }
     return 1;
 }
 
@@ -470,17 +477,36 @@ bm_status bm_fem_tet_reorder_f32(const bm_fem_tet_coloring *src_coloring,
     if ((tet_lame_in == NULL) != (tet_lame_out == NULL)) {
         return BM_ERR_ARG;
     }
+    if (dst_coloring_out != NULL && dst_coloring_out == src_coloring) {
+        return BM_ERR_ARG;
+    }
     const uint32_t n_tets = src_coloring->n_tets;
     const size_t tb = (size_t)n_tets * 4u * sizeof(uint32_t);
     const size_t db = (size_t)n_tets * 9u * sizeof(float);
     const size_t vb = (size_t)n_tets * sizeof(float);
     const size_t lb = (size_t)n_tets * 2u * sizeof(float);
-    if (ptrs_overlap(tets_out, tb, tets_in, tb) ||
-        ptrs_overlap(dm_inv_out, db, dm_inv_in, db) ||
-        ptrs_overlap(vol_out, vb, vol_in, vb) ||
-        (tet_lame_in != NULL &&
-         ptrs_overlap(tet_lame_out, lb, tet_lame_in, lb))) {
-        return BM_ERR_ARG;
+    const void *in_ptrs[4] = {tets_in, dm_inv_in, vol_in, tet_lame_in};
+    const size_t in_lens[4] = {tb, db, vb, tet_lame_in != NULL ? lb : 0u};
+    void *out_ptrs[4] = {tets_out, dm_inv_out, vol_out, tet_lame_out};
+    const size_t out_lens[4] = {tb, db, vb, tet_lame_out != NULL ? lb : 0u};
+    for (int oi = 0; oi < 4; oi++) {
+        if (out_ptrs[oi] == NULL) {
+            continue;
+        }
+        for (int oj = oi + 1; oj < 4; oj++) {
+            if (out_ptrs[oj] != NULL &&
+                ptrs_overlap(out_ptrs[oi], out_lens[oi], out_ptrs[oj],
+                             out_lens[oj])) {
+                return BM_ERR_ARG;
+            }
+        }
+        for (int ii = 0; ii < 4; ii++) {
+            if (in_ptrs[ii] != NULL &&
+                ptrs_overlap(out_ptrs[oi], out_lens[oi], in_ptrs[ii],
+                             in_lens[ii])) {
+                return BM_ERR_ARG;
+            }
+        }
     }
 
     for (uint32_t k = 0u; k < n_tets; k++) {

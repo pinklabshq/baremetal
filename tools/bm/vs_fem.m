@@ -1441,6 +1441,7 @@ typedef struct femvs_state {
     float *x_init;
     float *v_init;
     double ours_last_e;
+    uint32_t ours_pcg_iters;
 
     // Base inputs/outputs/scratch (100% pre-allocated, zero malloc in sample!)
     float *base_x;
@@ -1484,7 +1485,7 @@ typedef struct femvs_state {
     femvs_cand base_cand;
 } femvs_state;
 
-static bm_status run_ours_once(femvs_state *st)
+static bm_status run_ours_once(femvs_state *st, bm_fem_pcg_info *pcg_info)
 {
     const bm_fem_material mat = {.mu = st->mu, .lambda = st->lam};
     const bm_fem_tet_coloring *col = st->use_coloring ? &st->ours_col : NULL;
@@ -1516,7 +1517,7 @@ static bm_status run_ours_once(femvs_state *st)
             (__bridge void *)st->dm_buf, (__bridge void *)st->vol_buf,
             (__bridge void *)st->mass_buf, NULL, (__bridge void *)st->fixed_buf,
             NULL, (__bridge void *)st->rhs_buf, (__bridge void *)st->diag_buf,
-            col, (__bridge void *)st->out_buf, &pp, NULL);
+            col, (__bridge void *)st->out_buf, &pp, pcg_info);
     }
     bm_fem_explicit_params ep = {.mu = st->mu,
                                  .lambda = st->lam,
@@ -1628,7 +1629,7 @@ static bm_status femvs_sample(void *vstate, int side, uint32_t calls,
                 memset(st->out_buf.contents, 0, x_b);
             }
             const uint64_t t0 = bm_cpu_now_ns();
-            bm_status s = run_ours_once(st);
+            bm_status s = run_ours_once(st, NULL);
             const uint64_t t1 = bm_cpu_now_ns();
             if (s != BM_OK) return s;
             total += (t1 - t0);
@@ -2124,7 +2125,12 @@ bm_status vs_fem_prepare(const vs_request *request, vs_pair *pair,
     } else if (kind == FVS_GPU_PCG) {
         memset(st->out_buf.contents, 0, x_b);
     }
-    bm_status os = run_ours_once(st);
+    bm_fem_pcg_info pinfo;
+    memset(&pinfo, 0, sizeof pinfo);
+    bm_status os = run_ours_once(st, kind == FVS_GPU_PCG ? &pinfo : NULL);
+    if (kind == FVS_GPU_PCG) {
+        st->ours_pcg_iters = pinfo.iters > 0u ? pinfo.iters : 1u;
+    }
     if (os != BM_OK) {
         free(ref_a); free(ref_b); free(xd);
         snprintf(message, message_size, "ours execution failed (%d)", (int)os);
@@ -2387,8 +2393,10 @@ bm_status vs_fem_prepare(const vs_request *request, vs_pair *pair,
         pair->bytes = ideal_tet_bytes + (double)st->nv * 4.0;
         pair->flops = (double)st->nt * 168.0 + (double)st->nv * 6.0;
     } else if (kind == FVS_GPU_PCG) {
-        pair->bytes = (ideal_tet_bytes + (double)st->nv * 120.0) * 80.0;
-        pair->flops = (double)st->nt * 168.0 * 80.0;
+        const double iters =
+            (double)(st->ours_pcg_iters > 0u ? st->ours_pcg_iters : 1u);
+        pair->bytes = (ideal_tet_bytes + (double)st->nv * 120.0) * iters;
+        pair->flops = (double)st->nt * 168.0 * iters;
     } else {
         pair->bytes =
             (ideal_tet_bytes + (double)st->nv * 40.0) * (double)(st->n_steps + 1u);

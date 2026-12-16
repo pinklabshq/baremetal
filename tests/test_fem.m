@@ -648,6 +648,31 @@ static void test_cpu_neohookean_physics(void)
     CHECK(bm_fem_tet_reorder_f32(&col, m.tets, m.dm_inv, m.vol, lame, t_re,
                                  dm_re, v_re, lame_re, &col_re) == BM_OK,
           "reorder ok");
+    CHECK(bm_fem_tet_reorder_f32(&col, m.tets, m.dm_inv, m.vol, lame, t_re,
+                                 dm_re, v_re, lame_re, &col) == BM_ERR_ARG,
+          "reorder dst_coloring == src_coloring must return BM_ERR_ARG");
+    CHECK(bm_fem_tet_reorder_f32(&col, m.tets, m.dm_inv, m.vol, lame,
+                                 (uint32_t *)dm_re, dm_re, v_re, lame_re,
+                                 NULL) == BM_ERR_ARG,
+          "reorder overlapping outputs must return BM_ERR_ARG");
+    CHECK(bm_fem_tet_reorder_f32(&col, m.tets, m.dm_inv, m.vol, lame,
+                                 (uint32_t *)m.dm_inv, dm_re, v_re, lame_re,
+                                 NULL) == BM_ERR_ARG,
+          "reorder cross-overlapping out/in must return BM_ERR_ARG");
+    {
+        uint32_t bad_ord = col.tet_order[0];
+        col.tet_order[0] = m.nt;
+        CHECK(bm_fem_tet_reorder_f32(&col, m.tets, m.dm_inv, m.vol, lame, t_re,
+                                     dm_re, v_re, lame_re, NULL) == BM_ERR_ARG,
+              "reorder OOB tet_order must return BM_ERR_ARG");
+        float *di_tmp = (float *)malloc((size_t)m.nv * 9u * sizeof(float));
+        CHECK(bm_cpu_fem_tet_diag_f32(m.nv, m.nt, m.tets, m.dm_inv, m.vol,
+                                      m.mass, 1.0f, &mat, NULL, &col, di_tmp,
+                                      NULL) == BM_ERR_ARG,
+              "diag OOB tet_order must return BM_ERR_ARG");
+        free(di_tmp);
+        col.tet_order[0] = bad_ord;
+    }
     double e_lame_ref = ref_neohookean_f64(m.nv, m.nt, xd, m.tets, m.dm_inv,
                                            m.vol, 1.0, 1.0, lame, fd, 0);
     double e_lame = 0.0;
@@ -1020,6 +1045,43 @@ static void test_cpu_stiffness_diag_pcg_explicit(void)
     CHECK(dL < 1e-4, "free-body angular momentum conservation dL=%.3e", dL);
     CHECK(fabs(e1_tot - e0_tot) < 5e-3 * fabs(e0_tot),
           "symplectic energy conservation e0=%.6f e1=%.6f", e0_tot, e1_tot);
+
+    // 7. Explicit Symplectic Euler (flags == 0) CPU parity vs pure-double ref.
+    for (uint32_t i = 0u; i < m.nv; i++) {
+        xe[3u * i + 0u] = m.x0[3u * i + 0u] * 1.03f;
+        xe[3u * i + 1u] = m.x0[3u * i + 1u] * 0.98f;
+        xe[3u * i + 2u] = m.x0[3u * i + 2u] * 1.01f;
+        ve[3u * i + 0u] = 0.05f;
+        ve[3u * i + 1u] = -0.04f;
+        ve[3u * i + 2u] = 0.02f;
+        for (int k = 0; k < 3; k++) {
+            xed[3u * i + k] = (double)xe[3u * i + k];
+            ved[3u * i + k] = (double)ve[3u * i + k];
+        }
+    }
+    bm_fem_explicit_params ep_eul = {.mu = mat.mu,
+                                     .lambda = mat.lambda,
+                                     .dt = 1.0e-3f,
+                                     .damping = 0.15f,
+                                     .gx = 0.0f,
+                                     .gy = -9.8f,
+                                     .gz = 0.0f,
+                                     .n_steps = 10u,
+                                     .threads = 0u,
+                                     .flags = 0u};
+    CHECK(bm_cpu_fem_tet_explicit_steps_f32(m.nv, m.nt, m.tets, m.dm_inv, m.vol,
+                                            m.mass, NULL, fixed, NULL, NULL, xe,
+                                            ve, ku, &ep_eul, &einfo) == BM_OK,
+          "cpu euler 10 steps ok");
+    ref_explicit_f64(m.nv, m.nt, m.tets, m.dm_inv, m.vol, m.mass, NULL, fixed,
+                     NULL, xed, ved, mat.mu, mat.lambda, ep_eul.dt,
+                     ep_eul.damping, ep_eul.gx, ep_eul.gy, ep_eul.gz,
+                     ep_eul.n_steps, 0);
+    CHECK(rel_l2_f32_f64(xe, xed, n3) < 1e-5 &&
+              rel_l2_f32_f64(ve, ved, n3) < 1e-4 &&
+              isfinite(einfo.kinetic_energy) && isfinite(einfo.elastic_energy),
+          "cpu euler parity x=%.3e v=%.3e", rel_l2_f32_f64(xe, xed, n3),
+          rel_l2_f32_f64(ve, ved, n3));
 
     free(xe);
     free(ve);
@@ -1528,6 +1590,97 @@ static void test_hw_gpu_and_private_matrix(id<MTLDevice> dev,
                                   &bpi) == BM_ERR_FORMAT &&
               bpi.degenerate_tets == 1u,
           "private degenerate tet must return BM_ERR_FORMAT");
+
+    // GPU Symplectic Euler (flags == 0) parity + GPU PCG NaN breakdown check.
+    {
+        test_mesh em;
+        mesh_build_cube(&em, 4u, 4u, 4u, 1.5f, 0.04, 11819ull);
+        const size_t x_b = (size_t)em.nv * 3u * sizeof(float);
+        const size_t t_b = (size_t)em.nt * 4u * sizeof(uint32_t);
+        const size_t d_b = (size_t)em.nt * 9u * sizeof(float);
+        const size_t v_b = (size_t)em.nt * sizeof(float);
+        const size_t m_b = (size_t)em.nv * sizeof(float);
+        float *xe = (float *)malloc(x_b);
+        float *ve = (float *)malloc(x_b);
+        uint8_t *fx = (uint8_t *)calloc(em.nv, 1u);
+        double *xed = (double *)malloc((size_t)em.nv * 3u * sizeof(double));
+        double *ved = (double *)malloc((size_t)em.nv * 3u * sizeof(double));
+        for (uint32_t i = 0u; i < em.nv; i++) {
+            xe[3u * i + 0u] = em.x0[3u * i + 0u] * 1.04f;
+            xe[3u * i + 1u] = em.x0[3u * i + 1u] * 0.97f;
+            xe[3u * i + 2u] = em.x0[3u * i + 2u] * 1.02f;
+            ve[3u * i + 0u] = 0.04f;
+            ve[3u * i + 1u] = -0.03f;
+            ve[3u * i + 2u] = 0.01f;
+            if (em.x0[3u * i + 2u] < 1e-5f) fx[i] = 1u;
+            for (int k = 0; k < 3; k++) {
+                xed[3u * i + k] = (double)xe[3u * i + k];
+                ved[3u * i + k] = (double)ve[3u * i + k];
+            }
+        }
+        id<MTLBuffer> st = make_sh(dev, em.tets, t_b);
+        id<MTLBuffer> sdm = make_sh(dev, em.dm_inv, d_b);
+        id<MTLBuffer> sv = make_sh(dev, em.vol, v_b);
+        id<MTLBuffer> sm = make_sh(dev, em.mass, m_b);
+        id<MTLBuffer> sfx = make_sh(dev, fx, em.nv);
+        id<MTLBuffer> sxe = make_sh(dev, xe, x_b);
+        id<MTLBuffer> sve = make_sh(dev, ve, x_b);
+        id<MTLBuffer> sf = make_sh(dev, NULL, x_b);
+        bm_fem_explicit_params ep_eul = {.mu = 8.0f,
+                                         .lambda = 16.0f,
+                                         .dt = 1e-3f,
+                                         .damping = 0.1f,
+                                         .gx = 0.0f,
+                                         .gy = -9.8f,
+                                         .gz = 0.0f,
+                                         .n_steps = 6u,
+                                         .flags = 0u};
+        bm_fem_explicit_info ei;
+        CHECK(bm_gpu_fem_tet_explicit_steps_f32(
+                  gpu, em.nv, em.nt, (__bridge void *)st, (__bridge void *)sdm,
+                  (__bridge void *)sv, (__bridge void *)sm, NULL,
+                  (__bridge void *)sfx, NULL, NULL, (__bridge void *)sxe,
+                  (__bridge void *)sve, (__bridge void *)sf, &ep_eul,
+                  &ei) == BM_OK,
+              "gpu euler ok");
+        ref_explicit_f64(em.nv, em.nt, em.tets, em.dm_inv, em.vol, em.mass,
+                         NULL, fx, NULL, xed, ved, ep_eul.mu, ep_eul.lambda,
+                         ep_eul.dt, ep_eul.damping, ep_eul.gx, ep_eul.gy,
+                         ep_eul.gz, ep_eul.n_steps, 0);
+        CHECK(rel_l2_f32_f64((const float *)sxe.contents, xed,
+                             (size_t)em.nv * 3u) < 2e-5 &&
+                  rel_l2_f32_f64((const float *)sve.contents, ved,
+                                 (size_t)em.nv * 3u) < 1e-4 &&
+                  isfinite(ei.kinetic_energy) && isfinite(ei.elastic_energy),
+              "gpu euler parity");
+
+        // NaN RHS must trigger PCG breakdown with converged == 0 (never 1!).
+        float *nan_rhs = (float *)calloc(em.nv * 3u, sizeof(float));
+        nan_rhs[em.nv * 3u - 1u] = NAN;
+        id<MTLBuffer> snr = make_sh(dev, nan_rhs, x_b);
+        id<MTLBuffer> su = make_sh(dev, NULL, x_b);
+        bm_fem_pcg_params pp = {.mu = 8.0f,
+                                .lambda = 16.0f,
+                                .alpha_m = 1.0f,
+                                .max_iters = 10u,
+                                .rtol = 1e-5};
+        bm_fem_pcg_info pi_nan;
+        CHECK(bm_gpu_fem_tet_pcg_solve_f32(
+                  gpu, em.nv, em.nt, (__bridge void *)st, (__bridge void *)sdm,
+                  (__bridge void *)sv, (__bridge void *)sm, NULL,
+                  (__bridge void *)sfx, NULL, (__bridge void *)snr, NULL, NULL,
+                  (__bridge void *)su, &pp, &pi_nan) == BM_OK &&
+                  pi_nan.converged == 0,
+              "gpu pcg NaN breakdown must report converged==0 (got %d)",
+              pi_nan.converged);
+        free(nan_rhs);
+        free(xe);
+        free(ve);
+        free(fx);
+        free(xed);
+        free(ved);
+        mesh_free(&em);
+    }
 
     bm_gpu_fem_free(gpu);
     bm_gpu_fem_free(auto_ctx);

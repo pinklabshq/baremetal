@@ -1172,7 +1172,7 @@ static NSString *fem_metal_source(void)
         "            st->alpha = rz / pq;\n"
         "        } else {\n"
         "            st->alpha = 0.0f;\n"
-        "            st->converged = 1u;\n"
+        "            st->converged = 2u;\n"
         "            st->ind_t[0] = 0u; st->ind_v[0] = 0u; st->ind_vf[0] = 0u; st->ind_1[0] = 0u;\n"
         "        }\n"
         "    }\n"
@@ -1292,7 +1292,7 @@ static NSString *fem_metal_source(void)
         "    float rn = sqrt(max(0.0f, st->r_hi + st->r_lo));\n"
         "    summary_out[0] = (r0 > 0.0f) ? (rn / r0) : 0.0f;\n"
         "    summary_out[1] = float(st->iters_done);\n"
-        "    summary_out[2] = float(st->converged);\n"
+        "    summary_out[2] = (st->converged == 1u) ? 1.0f : 0.0f;\n"
         "    summary_out[3] = r0;\n"
         "}\n"
         "\n"
@@ -4818,7 +4818,7 @@ bm_status bm_gpu_fem_tet_pcg_solve_f32(
             const double r0 = r0_2 > 0.0 ? sqrt(r0_2) : 0.0;
             const double rn = r_2 > 0.0 ? sqrt(r_2) : 0.0;
             info->iters = ps->iters_done;
-            info->converged = ps->converged != 0u ? 1 : 0;
+            info->converged = ps->converged == 1u ? 1 : 0;
             info->rhs_norm = r0;
             info->rel_residual = r0 > 0.0 ? (rn / r0) : 0.0;
             info->gpu_ns = gpu_ns;

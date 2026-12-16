@@ -201,7 +201,7 @@ Continuous 30.0-second execution comparing the first 5 s (`early`) against the f
 - **Strict C11 Header:** `clang -std=c11 -Wall -Wextra -Werror -pedantic -fsyntax-only -Iinclude include/baremetal/fem.h` passes with 0 warnings.
 - **Linkage & Streaming Safety:** `otool -L` and `nm -u` on `libbaremetal.dylib` confirm zero Apple compute framework dependencies; `tests/check_streaming.sh` confirms `0` SVE instructions outside streaming mode across `libbaremetal.dylib`, `bm`, and `tests/test_fem`.
 - **Four-Build Matrix (`-Wall -Wextra -Werror`, 0 warnings on all 4):**
-  - **Release:** `109/109` non-hw `ctest` tests pass (`sme_streaming_only` included), plus `test_fem`, `fem_hw`, and `vs_hw` pass.
+  - **Release:** `90/90` non-hw `ctest` tests pass (`sme_streaming_only` included), plus `test_fem`, `fem_hw`, and `vs_hw` pass.
   - **Debug:** `test_fem` and `test_fem hw` pass.
   - **ASan+UBSan (`-DBM_SANITIZE=address,undefined`, `halt_on_error=1`):** `test_fem` and `test_fem hw` pass with 0 errors.
   - **TSan (`-DBM_SANITIZE=thread`, `halt_on_error=1`):** `test_fem` and `test_fem hw` pass with 0 data races (including 4-thread CPU and 4-caller GPU/HETERO stress).
