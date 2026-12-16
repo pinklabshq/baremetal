@@ -62,7 +62,7 @@ bm_cpu_mcmc_diagnostics_range(const float *draws, float *rhat_out,
                               uint32_t *nf_out);
 
 #define MCMC_GPU_SPIN_TIMEOUT_NS 60000000000ull
-#define MCMC_HETERO_CAL_CALLS 2u
+#define MCMC_HETERO_CAL_CALLS 4u
 #define MCMC_HETERO_RATE_WEIGHT 0.5
 #define MCMC_HETERO_SNAP_RATIO 1.15
 #define MCMC_HETERO_OH_CAP_NS 80000ull
