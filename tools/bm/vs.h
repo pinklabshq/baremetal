@@ -575,4 +575,12 @@ bm_status vs_em_prepare(const vs_request *request, vs_pair *pair,
 bm_status vs_qsim_prepare(const vs_request *request, vs_pair *pair,
                           char *message, size_t message_size);
 
+// Whole-machine baremetal quantitative finance, PDE pricing (1D Crank-Nicolson
+// + Rannacher American PDE, 2D Heston Craig-Sneyd ADI), Longstaff-Schwartz
+// American Monte Carlo, and correlated Portfolio VaR/CVaR cases raced head to
+// head against Apple MPSGraph (L1/L0/exL1/exL0 + .ev), Accelerate (vForce,
+// cblas_sgemm, vDSP_vsort, $NEWLAPACK), and zero-malloc 10-core GCD baselines.
+bm_status vs_fin_prepare(const vs_request *request, vs_pair *pair,
+                         char *message, size_t message_size);
+
 #endif

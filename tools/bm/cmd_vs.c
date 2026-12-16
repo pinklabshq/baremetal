@@ -399,6 +399,13 @@ typedef struct vs_case {
 #define QSIM_GPU_QFT_SIZES "18 20 22 24"
 #define QSIM_HETERO_PAULI_SIZES "18x64 20x64 22x64 24x32"
 #define QSIM_GPU_ADJOINT_SIZES "16x8 18x8 20x8 22x6"
+#define FIN_HETERO_BSM_SIZES "1048576 4194304 8388608 16777216"
+#define FIN_GPU_IV_SIZES "524288 2097152 4194304 8388608"
+#define FIN_GPU_PDE1D_SIZES "256x256x200 512x256x200 1024x256x200 1024x512x200"
+#define FIN_GPU_HESTON_SIZES                                                   \
+    "16x128x64x100 32x128x64x100 64x128x64x100 64x256x64x100"
+#define FIN_GPU_LSM_SIZES "65536x50 131072x50 262144x50 524288x50"
+#define FIN_HETERO_VAR_SIZES "262144x64 524288x64 1048576x64 1048576x128"
 
 // One line per case. A case on another device brings its own prepare.
 static const vs_case cases[] = {
@@ -1964,6 +1971,41 @@ static const vs_case cases[] = {
      "10-core GCD",
      "bm_gpu_qsim_adjoint_grad_f32 (single-CB GPU adjoint)",
      QSIM_GPU_ADJOINT_SIZES, "10x3", vs_qsim_prepare},
+    // Whole-machine baremetal quantitative finance, PDE pricing (1D
+    // Crank-Nicolson / Rannacher American PDE, 2D Heston Craig-Sneyd ADI),
+    // Longstaff-Schwartz American Monte Carlo, and Portfolio VaR/CVaR engine
+    // raced against Apple MPSGraph (L1/L0/exL1/exL0 + .ev), Accelerate
+    // (vForce, cblas_sgemm, vDSP_vsort), and zero-malloc 10-core GCD.
+    {"fin.hetero.bsm_greeks.f32",
+     "fastest passing single-device baseline (MPSGraph + .ev, 10-core "
+     "Accelerate vForce, and 10-core GCD)",
+     "bm_gpu_fin_bsm_greeks_f32 (HETERO GPU + 10-core NEON)",
+     FIN_HETERO_BSM_SIZES, "4096", vs_fin_prepare},
+    {"gpu.fin.implied_vol.f32",
+     "fastest passing of MPSGraph (L1/L0/exL1/exL0 + .ev), 10-core "
+     "Accelerate vForce/GCD, and 10-core GCD Halley IV",
+     "bm_gpu_fin_implied_vol_f32 (GPU Halley/log-price IV)", FIN_GPU_IV_SIZES,
+     "2048", vs_fin_prepare},
+    {"gpu.fin.pde1d_american.f32",
+     "fastest passing of 10-core zero-malloc GCD Brennan-Schwartz and "
+     "MPSGraph (L1/L0/exL1/exL0 + .ev)",
+     "bm_gpu_fin_pde_1d_f32 (GPU simdgroup Howard LCP)", FIN_GPU_PDE1D_SIZES,
+     "8x32x16", vs_fin_prepare},
+    {"gpu.fin.heston_adi.f32",
+     "fastest passing of 10-core zero-malloc GCD Craig-Sneyd ADI and "
+     "MPSGraph (L1/L0/exL1/exL0 + .ev)",
+     "bm_gpu_fin_heston_adi_f32 (single-CB GPU Craig-Sneyd ADI)",
+     FIN_GPU_HESTON_SIZES, "2x32x16x8", vs_fin_prepare},
+    {"gpu.fin.lsm_american.f32",
+     "fastest passing of 10-core Accelerate/GCD LSM and MPSGraph "
+     "(L1/L0/exL1/exL0 + .ev)",
+     "bm_gpu_fin_lsm_american_f32 (single-CB GPU Laguerre LSM)",
+     FIN_GPU_LSM_SIZES, "1024x8", vs_fin_prepare},
+    {"fin.hetero.portfolio_var.f32",
+     "fastest passing single-device baseline (Accelerate tiled/full "
+     "cblas_sgemm+vForce+vDSP_vsort and MPSGraph + .ev)",
+     "bm_gpu_fin_portfolio_var_f32 (HETERO MMA + 10-core NEON VaR)",
+     FIN_HETERO_VAR_SIZES, "4096x16", vs_fin_prepare},
 };
 
 #define CASE_COUNT (sizeof cases / sizeof cases[0])
