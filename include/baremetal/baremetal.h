@@ -57,5 +57,6 @@
 #include <baremetal/gbdt.h>
 #include <baremetal/ot.h>
 #include <baremetal/seq.h>
+#include <baremetal/fem.h>
 
 #endif
