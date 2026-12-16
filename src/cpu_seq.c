@@ -641,7 +641,7 @@ static void cpu_ctc_worker(void *ctx, uint32_t tid)
     if (fbuf == NULL || ubuf == NULL) {
         free(fbuf);
         free(ubuf);
-        job->err = BM_ERR_MEMORY;
+        __atomic_store_n(&job->err, BM_ERR_MEMORY, __ATOMIC_RELAXED);
         return;
     }
 
@@ -960,7 +960,7 @@ bm_cpu_seq_ctc_loss_grad_f32_range(const bm_seq_ctc_desc *desc,
     } else {
         bm_sme_pool_run(cpu_ctc_worker, &job, parts);
     }
-    return job.err;
+    return __atomic_load_n(&job.err, __ATOMIC_RELAXED);
 }
 
 bm_status bm_cpu_seq_ctc_loss_grad_f32(const bm_seq_ctc_desc *desc,
@@ -1104,7 +1104,7 @@ static void cpu_sdtw_worker(void *ctx, uint32_t tid)
     uint8_t *dir_diag = NULL;
     float *d_ring = (float *)malloc(9u * (size_t)K_pad * sizeof(float));
     if (d_ring == NULL) {
-        job->err = BM_ERR_MEMORY;
+        __atomic_store_n(&job->err, BM_ERR_MEMORY, __ATOMIC_RELAXED);
         return;
     }
     if (need_bwd) {
@@ -1117,14 +1117,14 @@ static void cpu_sdtw_worker(void *ctx, uint32_t tid)
                 free(R_diag);
                 free(C_diag);
                 free(E_row);
-                job->err = BM_ERR_MEMORY;
+                __atomic_store_n(&job->err, BM_ERR_MEMORY, __ATOMIC_RELAXED);
                 return;
             }
         } else {
             dir_diag = (uint8_t *)malloc(NM_max);
             if (dir_diag == NULL) {
                 free(d_ring);
-                job->err = BM_ERR_MEMORY;
+                __atomic_store_n(&job->err, BM_ERR_MEMORY, __ATOMIC_RELAXED);
                 return;
             }
         }
@@ -1587,7 +1587,7 @@ bm_cpu_seq_soft_dtw_f32_range(const bm_seq_soft_dtw_desc *desc, const float *x,
     } else {
         bm_sme_pool_run(cpu_sdtw_worker, &job, parts);
     }
-    return job.err;
+    return __atomic_load_n(&job.err, __ATOMIC_RELAXED);
 }
 
 bm_status bm_cpu_seq_soft_dtw_f32(const bm_seq_soft_dtw_desc *desc,
@@ -1679,7 +1679,7 @@ static void cpu_viterbi_worker(void *ctx, uint32_t tid)
     if (v_prev == NULL || bp == NULL) {
         free(v_prev);
         free(bp);
-        job->err = BM_ERR_MEMORY;
+        __atomic_store_n(&job->err, BM_ERR_MEMORY, __ATOMIC_RELAXED);
         return;
     }
     float *v_cur = v_prev + K;
@@ -1825,7 +1825,7 @@ bm_cpu_seq_viterbi_f32_range(const bm_seq_crf_desc *desc, const float *emit,
     } else {
         bm_sme_pool_run(cpu_viterbi_worker, &job, parts);
     }
-    return job.err;
+    return __atomic_load_n(&job.err, __ATOMIC_RELAXED);
 }
 
 bm_status bm_cpu_seq_viterbi_f32(const bm_seq_crf_desc *desc, const float *emit,
@@ -1951,7 +1951,7 @@ static void cpu_crf_worker(void *ctx, uint32_t tid)
         6u * (size_t)K + ((tm_acc != NULL && job->fast_tm) ? kk : 0u) + 16u;
     float *fbuf = (float *)malloc((alpha_elems + extra_elems) * sizeof(float));
     if (fbuf == NULL) {
-        job->err = BM_ERR_MEMORY;
+        __atomic_store_n(&job->err, BM_ERR_MEMORY, __ATOMIC_RELAXED);
         return;
     }
 
@@ -2399,7 +2399,8 @@ bm_cpu_seq_crf_f32_range(const bm_seq_crf_desc *desc, const float *emit,
         bm_sme_pool_run(cpu_crf_worker, &job, parts);
     }
 
-    if (job.err == BM_OK && trans_marg_accum_f64 != NULL) {
+    bm_status jerr = __atomic_load_n(&job.err, __ATOMIC_RELAXED);
+    if (jerr == BM_OK && trans_marg_accum_f64 != NULL) {
         memset(trans_marg_accum_f64, 0, kk * sizeof(double));
         for (uint32_t p = 0u; p < parts; p++) {
             const double *src = tm_thr + (size_t)p * kk;
@@ -2410,7 +2411,7 @@ bm_cpu_seq_crf_f32_range(const bm_seq_crf_desc *desc, const float *emit,
     }
 
     seq_scratch_return(sc, sc_slot);
-    return job.err;
+    return jerr;
 }
 
 bm_status bm_cpu_seq_crf_f32(const bm_seq_crf_desc *desc, const float *emit,
@@ -2695,7 +2696,7 @@ static void cpu_beam_worker(void *ctx, uint32_t tid)
         free(top_ids);
         free(tmp_a);
         free(tmp_b);
-        job->err = BM_ERR_MEMORY;
+        __atomic_store_n(&job->err, BM_ERR_MEMORY, __ATOMIC_RELAXED);
         return;
     }
 
@@ -2944,7 +2945,7 @@ bm_cpu_seq_ctc_beam_search_f32_range(const bm_seq_ctc_beam_desc *desc,
     } else {
         bm_sme_pool_run(cpu_beam_worker, &job, parts);
     }
-    return job.err;
+    return __atomic_load_n(&job.err, __ATOMIC_RELAXED);
 }
 
 bm_status bm_cpu_seq_ctc_beam_search_f32(const bm_seq_ctc_beam_desc *desc,

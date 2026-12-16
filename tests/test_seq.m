@@ -1656,6 +1656,96 @@ static void test_hw_gpu_and_tiers(id<MTLDevice> dev, id<MTLCommandQueue> q)
             free(ref_nm);
             free(ref_tm);
         }
+
+        // 3b. Divergent simdgroup log-domain fallback in seq_crf_fb_tg32 (K=16):
+        // normal transitions everywhere except column j=7 and row i=3 set to -180
+        // plus one extreme emission, forcing some lanes into fallback while peers
+        // take the fast rescaled path. Must match pure-double ref_crf_f64!
+        {
+            const uint32_t B = 4u, T = 10u, K = 16u;
+            bm_seq_crf_desc desc = {B, T, K};
+            size_t ne = (size_t)B * T * K, na = (size_t)K * K;
+            id<MTLBuffer> be = mk_sh(dev, ne * 4u);
+            id<MTLBuffer> ba = mk_sh(dev, na * 4u);
+            id<MTLBuffer> blz = mk_sh(dev, B * 4u);
+            id<MTLBuffer> bnm = mk_sh(dev, ne * 4u);
+            id<MTLBuffer> btm = mk_sh(dev, na * 4u);
+            float *ep = (float *)be.contents;
+            float *ap = (float *)ba.contents;
+            double *ed = (double *)malloc(ne * sizeof(double));
+            double *ad = (double *)malloc(na * sizeof(double));
+            for (size_t i = 0u; i < ne; i++) {
+                ep[i] = rand_f32(&rng, -1.5f, 1.5f);
+            }
+            ep[(size_t)4u * K + 5u] = -180.0f;
+            for (uint32_t i = 0u; i < K; i++) {
+                for (uint32_t j = 0u; j < K; j++) {
+                    float v = rand_f32(&rng, -1.0f, 1.0f);
+                    if (j == 7u || i == 3u) {
+                        v = -180.0f;
+                    }
+                    ap[(size_t)i * K + j] = v;
+                }
+            }
+            for (size_t i = 0u; i < ne; i++) {
+                ed[i] = (double)ep[i];
+            }
+            for (size_t i = 0u; i < na; i++) {
+                ad[i] = (double)ap[i];
+            }
+            CHECK(bm_gpu_seq_crf_f32(gpu, &desc, (__bridge void *)be,
+                                     (__bridge void *)ba, NULL, NULL, NULL,
+                                     (__bridge void *)blz, (__bridge void *)bnm,
+                                     (__bridge void *)btm, NULL) == BM_OK,
+                  "gpu crf tg32 divergent fallback");
+            double *rlz = (double *)malloc(B * sizeof(double));
+            double *rnm = (double *)malloc(ne * sizeof(double));
+            double *rtm = (double *)malloc(na * sizeof(double));
+            ref_crf_f64(&desc, ed, ad, NULL, NULL, NULL, rlz, rnm, rtm);
+            check_vec_strict((const float *)blz.contents, rlz, B, 2e-5, 2e-5,
+                             "gpu crf tg32 div log_z");
+            check_vec_strict((const float *)bnm.contents, rnm, ne, 3e-5, 3e-5,
+                             "gpu crf tg32 div node_marg");
+            check_vec_strict((const float *)btm.contents, rtm, na, 4e-5, 4e-5,
+                             "gpu crf tg32 div trans_marg");
+            free(ed);
+            free(ad);
+            free(rlz);
+            free(rnm);
+            free(rtm);
+        }
+
+        // 3c. Viterbi tg32 (K=16) NaN-emission safety: must not OOB on ctz(0).
+        {
+            const uint32_t B = 2u, T = 6u, K = 16u;
+            bm_seq_crf_desc desc = {B, T, K};
+            size_t ne = (size_t)B * T * K, na = (size_t)K * K;
+            id<MTLBuffer> be = mk_sh(dev, ne * 4u);
+            id<MTLBuffer> ba = mk_sh(dev, na * 4u);
+            id<MTLBuffer> bp = mk_sh(dev, (size_t)B * T * 4u);
+            id<MTLBuffer> bsc = mk_sh(dev, B * 4u);
+            float *ep = (float *)be.contents;
+            float *ap = (float *)ba.contents;
+            for (size_t i = 0u; i < ne; i++) {
+                ep[i] = 0.0f;
+            }
+            for (size_t i = 0u; i < na; i++) {
+                ap[i] = 0.0f;
+            }
+            for (uint32_t k = 0u; k < K; k++) {
+                ep[(size_t)(T - 1u) * K + k] = NAN;
+            }
+            CHECK(bm_gpu_seq_viterbi_f32(gpu, &desc, (__bridge void *)be,
+                                         (__bridge void *)ba, NULL, NULL, NULL,
+                                         (__bridge void *)bp,
+                                         (__bridge void *)bsc, NULL) == BM_OK,
+                  "gpu viterbi tg32 NaN safe");
+            const int32_t *gp = (const int32_t *)bp.contents;
+            for (size_t i = 0u; i < (size_t)B * T; i++) {
+                CHECK(gp[i] >= 0 && gp[i] < (int32_t)K,
+                      "gpu viterbi tg32 NaN path[%zu]=%d in bounds", i, gp[i]);
+            }
+        }
     }
 
     // 4. CTC Beam Search: brute-force exact small (T=4,V=4), large V=2000 pruning,
@@ -2348,6 +2438,71 @@ static void test_hw_single_cb_encode_canaries(id<MTLDevice> dev,
                  "enc beam len");
     check_canary((const uint8_t *)b_sc.contents, off, b_lb, b_sc.length,
                  "enc beam sc");
+
+    // Verify 4-byte-aligned (non-16B-aligned) offsets + odd V=11 work cleanly
+    // across CTC and CTC Beam Search _encode with 0xA5 guard canaries & parity.
+    {
+        const size_t off4 = 4u;
+        id<MTLBuffer> u_log = mk_sh(dev, off4 + c_log_b + pad);
+        id<MTLBuffer> u_tgt = mk_sh(dev, off4 + c_tgt_b + pad);
+        id<MTLBuffer> u_loss = mk_sh(dev, off4 + c_loss_b + pad);
+        id<MTLBuffer> u_dlog = mk_sh(dev, off4 + c_log_b + pad);
+        id<MTLBuffer> u_btok = mk_sh(dev, off4 + b_tb + pad);
+        id<MTLBuffer> u_blen = mk_sh(dev, off4 + b_lb + pad);
+        id<MTLBuffer> u_bsc = mk_sh(dev, off4 + b_lb + pad);
+        memset(u_loss.contents, 0xA5, u_loss.length);
+        memset(u_dlog.contents, 0xA5, u_dlog.length);
+        memset(u_btok.contents, 0xA5, u_btok.length);
+        memset(u_blen.contents, 0xA5, u_blen.length);
+        memset(u_bsc.contents, 0xA5, u_bsc.length);
+        memcpy((uint8_t *)u_log.contents + off4,
+               (const uint8_t *)c_log.contents + off, c_log_b);
+        memcpy((uint8_t *)u_tgt.contents + off4,
+               (const uint8_t *)c_tgt.contents + off, c_tgt_b);
+
+        id<MTLCommandBuffer> cb4 = [q commandBuffer];
+        CHECK(bm_gpu_seq_ctc_loss_grad_f32_encode(
+                  eng, (__bridge void *)cb4, &cd, (__bridge void *)u_log, off4,
+                  NULL, 0u, (__bridge void *)u_tgt, off4, NULL, 0u,
+                  (__bridge void *)u_loss, off4, (__bridge void *)u_dlog,
+                  off4) == BM_OK,
+              "encode ctc off=4 odd V");
+        CHECK(bm_gpu_seq_ctc_beam_search_f32_encode(
+                  eng, (__bridge void *)cb4, &bd, (__bridge void *)u_log, off4,
+                  NULL, 0u, (__bridge void *)u_btok, off4,
+                  (__bridge void *)u_blen, off4, (__bridge void *)u_bsc,
+                  off4) == BM_OK,
+              "encode beam off=4 odd V");
+        [cb4 commit];
+        [cb4 waitUntilCompleted];
+        CHECK(cb4.status == MTLCommandBufferStatusCompleted,
+              "off=4 odd V CB status");
+        check_canary((const uint8_t *)u_loss.contents, off4, c_loss_b,
+                     u_loss.length, "enc4 ctc loss");
+        check_canary((const uint8_t *)u_dlog.contents, off4, c_log_b,
+                     u_dlog.length, "enc4 ctc dlog");
+        check_canary((const uint8_t *)u_btok.contents, off4, b_tb,
+                     u_btok.length, "enc4 beam tok");
+        check_canary((const uint8_t *)u_blen.contents, off4, b_lb,
+                     u_blen.length, "enc4 beam len");
+        check_canary((const uint8_t *)u_bsc.contents, off4, b_lb, u_bsc.length,
+                     "enc4 beam sc");
+        CHECK(memcmp((const uint8_t *)u_loss.contents + off4,
+                     (const uint8_t *)c_loss.contents + off, c_loss_b) == 0,
+              "enc4 ctc loss exact parity");
+        CHECK(memcmp((const uint8_t *)u_dlog.contents + off4,
+                     (const uint8_t *)c_dlog.contents + off, c_log_b) == 0,
+              "enc4 ctc dlog exact parity");
+        CHECK(memcmp((const uint8_t *)u_btok.contents + off4,
+                     (const uint8_t *)b_tok.contents + off, b_tb) == 0,
+              "enc4 beam tok exact parity");
+        CHECK(memcmp((const uint8_t *)u_blen.contents + off4,
+                     (const uint8_t *)b_len.contents + off, b_lb) == 0,
+              "enc4 beam len exact parity");
+        CHECK(memcmp((const uint8_t *)u_bsc.contents + off4,
+                     (const uint8_t *)b_sc.contents + off, b_lb) == 0,
+              "enc4 beam sc exact parity");
+    }
 
     // Verify unaligned offset rejection (must return BM_ERR_ARG before encoding).
     id<MTLCommandBuffer> cb_err = [q commandBuffer];
