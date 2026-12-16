@@ -469,4 +469,14 @@ bm_status vs_bio_prepare(const vs_request *request, vs_pair *pair,
 bm_status vs_crypto_prepare(const vs_request *request, vs_pair *pair,
                             char *message, size_t message_size);
 
+// Whole-machine baremetal 3D Gaussian Splatting and differentiable tiled
+// rasterizer cases (whole-machine GPU + 10-core NEON degree-3 SH EWA
+// projection, GPU 64-bit tile-depth radix sort and range extraction, GPU and
+// whole-machine 16x16 tiled forward alpha-blending rasterizer, GPU
+// differentiable back-to-front backward rasterizer, and single-command-buffer
+// end-to-end render pipeline) raced head to head against Apple MPSGraph
+// (L1/L0/exL1/exL0 + .ev), Accelerate vForce, and 10-core GCD baselines.
+bm_status vs_splat_prepare(const vs_request *request, vs_pair *pair,
+                           char *message, size_t message_size);
+
 #endif

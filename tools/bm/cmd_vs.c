@@ -308,6 +308,10 @@ typedef struct vs_case {
 #define CRYPTO_HETERO_NTT_KYBER_SIZES "16384 65536 262144 1048576"
 #define CRYPTO_HETERO_NTT_U32_SIZES                                            \
     "4096x1024 16384x1024 16384x4096 65536x2048"
+#define SPLAT_PROJECT_SIZES "262144 524288 1048576 2097152"
+#define SPLAT_BIN_SORT_SIZES "262144 524288 1048576 2097152"
+#define SPLAT_RASTER_SIZES                                                     \
+    "100000x1280x720 250000x1280x720 500000x1920x1080 1000000x1920x1080"
 
 // One line per case. A case on another device brings its own prepare.
 static const vs_case cases[] = {
@@ -1528,6 +1532,38 @@ static const vs_case cases[] = {
      "fastest of 10-core GCD and 1T 32-bit negacyclic NTT (q=998244353)",
      "bm_gpu_crypto_ntt_u32 (HETERO GPU + 10-core Shoup NEON)",
      CRYPTO_HETERO_NTT_U32_SIZES, "64x256", vs_crypto_prepare},
+    // Whole-machine baremetal 3D Gaussian Splatting and differentiable tiled
+    // rasterizer: whole-machine degree-3 SH EWA projection, GPU 64-bit
+    // tile-depth radix sort and range extraction, GPU and whole-machine 16x16
+    // forward alpha-blending rasterizer, differentiable back-to-front backward
+    // rasterizer, and single-command-buffer end-to-end render pipeline.
+    {"splat.hetero.project.f32",
+     "fastest passing of MPSGraph (L1/L0/exL1/exL0 + .ev) and 1T/10-core "
+     "Accelerate vForce",
+     "bm_gpu_splat_project_f32 (HETERO GPU + 10-core NEON)",
+     SPLAT_PROJECT_SIZES, "4096", vs_splat_prepare},
+    {"gpu.splat.bin_sort",
+     "fastest passing of 1T/10-core GCD radix sort and MPSGraph argSort "
+     "(L1/L0/exec + .ev)",
+     "bm_gpu_splat_bin_sort (8-bank 64-bit GPU radix)", SPLAT_BIN_SORT_SIZES,
+     "4096", vs_splat_prepare},
+    {"gpu.splat.raster_fwd.f32",
+     "fastest of 10-core GCD tiled alpha-blending rasterizer (scalar/vForce)",
+     "bm_gpu_splat_raster_fwd_f32 (16x16 TG-staged GPU)", SPLAT_RASTER_SIZES,
+     "2048x128x128", vs_splat_prepare},
+    {"splat.hetero.raster_fwd.f32",
+     "fastest of 10-core GCD tiled alpha-blending rasterizer (scalar/vForce)",
+     "bm_gpu_splat_raster_fwd_f32 (HETERO GPU + 10-core NEON)",
+     SPLAT_RASTER_SIZES, "2048x128x128", vs_splat_prepare},
+    {"gpu.splat.raster_bwd.f32",
+     "fastest of 10-core GCD back-to-front tiled backward rasterizer "
+     "(scalar/vForce)",
+     "bm_gpu_splat_raster_bwd_f32 (simdgroup-reduced GPU)", SPLAT_RASTER_SIZES,
+     "2048x128x128", vs_splat_prepare},
+    {"gpu.splat.render_e2e.f32",
+     "10-core GCD end-to-end project + radix bin_sort + tiled raster_fwd",
+     "bm_gpu_splat_render_f32 (single-CB GPU pipeline)", SPLAT_RASTER_SIZES,
+     "2048x128x128", vs_splat_prepare},
 };
 
 #define CASE_COUNT (sizeof cases / sizeof cases[0])
