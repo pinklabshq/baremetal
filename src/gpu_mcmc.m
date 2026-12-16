@@ -5955,9 +5955,11 @@ static bm_status encode_hmc_range_internal(
         m->n_data >= 128u && D >= 16u && rm->x_off == 0u &&
         (uint64_t)n_chains * (uint64_t)m->n_data * sizeof(float) <=
             (64ull << 20) &&
+        check_tg_fit(cache->hmc_batch_prep, 256u) &&
         check_tg_fit(cache->logreg_x_tr, 256u) &&
         check_tg_fit(cache->logreg_act_inplace, 256u) &&
         check_tg_fit(cache->logreg_add_prior, 128u) &&
+        check_tg_fit(cache->logreg_prior_lf, 256u) &&
         check_tg_fit(cache->hmc_batch_draw_start, 32u) &&
         check_tg_fit(cache->hmc_batch_mh, 32u)) {
         const bm_gemm_tile t1 = bm_gemm_choose(n_chains, m->n_data, D, 4u);
@@ -5984,7 +5986,11 @@ static bm_status encode_hmc_range_internal(
     if (use_flash_lr &&
         ((lr_is_64 && !check_tg_fit(cache->logreg_flash64, 128u)) ||
          (!lr_is_64 && !check_tg_fit(cache->logreg_flash128, 256u)) ||
+         !check_tg_fit(cache->zero_f32, 256u) ||
+         !check_tg_fit(cache->logreg_reduce_u, 256u) ||
+         !check_tg_fit(cache->hmc_batch_prep, 256u) ||
          !check_tg_fit(cache->hmc_batch_draw_start, 32u) ||
+         !check_tg_fit(cache->hmc_batch_lf_step, 256u) ||
          !check_tg_fit(cache->hmc_batch_mh, 32u))) {
         return BM_ERR_UNSUPPORTED;
     }
@@ -7219,8 +7225,12 @@ static bm_status encode_svgd_internal(
         (m->kind == BM_MCMC_MODEL_MVN_PREC && D <= 128u && M >= 32u);
     const int lr_is_64 = (D <= 64u);
 
-    if (!check_tg_fit(cache->svgd_eval, 128u) ||
+    if (!check_tg_fit(cache->zero_f32, 256u) ||
+        !check_tg_fit(cache->zero_u32, 256u) ||
+        !check_tg_fit(cache->svgd_eval, 128u) ||
         (use_mvn_eval && !check_tg_fit(cache->svgd_eval_mvn, 256u)) ||
+        (p->bandwidth == 0.0f && M >= 2u &&
+         !check_tg_fit(cache->svgd_med_d2, 256u)) ||
         !check_tg_fit(cache->svgd_h_mean, 256u) ||
         !check_tg_fit(cache->svgd_prep_xv, 128u)) {
         return BM_ERR_UNSUPPORTED;
@@ -7564,6 +7574,8 @@ bm_status bm_gpu_mcmc_svgd_f32(bm_gpu_mcmc *ctx,
                 const int use_flash128 = (D > 64u && D <= 128u && M >= 32u);
                 const int use_flash = use_flash64 || use_flash128;
                 if (!check_tg_fit(ctx->cache->svgd_eval, 128u) ||
+                    (params->bandwidth == 0.0f && M >= 2u &&
+                     !check_tg_fit(ctx->cache->svgd_med_d2, 256u)) ||
                     !check_tg_fit(ctx->cache->svgd_h_mean, 256u) ||
                     !check_tg_fit(ctx->cache->svgd_prep_xv, 128u) ||
                     (use_flash64 &&
@@ -7978,6 +7990,20 @@ static bm_status validate_pt_buffers(
                 (const float *)((const uint8_t *)st_buf.contents + st_off);
             for (uint32_t r = 0u; r < R; r++) {
                 if (!isfinite(sv[r]) || !(sv[r] > 0.0f)) return BM_ERR_ARG;
+                const float s2 = sv[r] * sv[r];
+                if (!isfinite(s2) || !(s2 > 0.0f) || !isfinite(0.5f / s2)) {
+                    return BM_ERR_RANGE;
+                }
+            }
+        }
+    } else if (b_buf != nil && !is_private_buf(b_buf)) {
+        const float *bv =
+            (const float *)((const uint8_t *)b_buf.contents + b_off);
+        for (uint32_t r = 0u; r < R; r++) {
+            const float s = p->step_size / sqrtf(bv[r]);
+            const float s2 = s * s;
+            if (!isfinite(s2) || !(s2 > 0.0f) || !isfinite(0.5f / s2)) {
+                return BM_ERR_RANGE;
             }
         }
     }
@@ -8039,8 +8065,15 @@ static bm_status encode_pt_range_internal(
         (R <= 32u && D <= 128u && m->kind != BM_MCMC_MODEL_BAYES_LOGREG &&
          check_tg_fit(cache->pt_fused, (NSUInteger)R * 32u));
 
+    if (!check_tg_fit(cache->pt_ladders, 64u) ||
+        !check_tg_fit(cache->zero_u32, 256u)) {
+        return BM_ERR_UNSUPPORTED;
+    }
     if (!can_fuse && (!check_tg_fit(cache->pt_gen_init, 32u) ||
-                      !check_tg_fit(cache->pt_gen_step, 32u))) {
+                      !check_tg_fit(cache->pt_gen_step, 32u) ||
+                      !check_tg_fit(cache->pt_gen_swap, 128u) ||
+                      !check_tg_fit(cache->pt_gen_cold, 256u) ||
+                      !check_tg_fit(cache->pt_gen_finish, 256u))) {
         return BM_ERR_UNSUPPORTED;
     }
     if ((sm_buf != nil || (sw_buf != nil && R > 1u)) &&
@@ -8409,8 +8442,30 @@ bm_status bm_gpu_mcmc_pt_mala_f32(
             }
         }
 
+        float *b_arr = NULL;
+        double *cpu_sw_acc = NULL;
+        double *cpu_sw_att = NULL;
+        if (eff == BM_MCMC_HETERO && g_ens < C) {
+            b_arr = (float *)malloc(2u * (size_t)R * sizeof(float));
+            if (R > 1u) {
+                cpu_sw_acc = (double *)calloc((size_t)(R - 1u), sizeof(double));
+                cpu_sw_att = (double *)calloc((size_t)(R - 1u), sizeof(double));
+            }
+            if (b_arr == NULL ||
+                (R > 1u && (cpu_sw_acc == NULL || cpu_sw_att == NULL))) {
+                free(b_arr);
+                free(cpu_sw_acc);
+                free(cpu_sw_att);
+                pthread_mutex_unlock(&ctx->lock);
+                return BM_ERR_MEMORY;
+            }
+        }
+
         id<MTLCommandBuffer> cb = [ctx->queue commandBuffer];
         if (cb == nil) {
+            free(b_arr);
+            free(cpu_sw_acc);
+            free(cpu_sw_att);
             pthread_mutex_unlock(&ctx->lock);
             return BM_ERR_METAL;
         }
@@ -8425,6 +8480,9 @@ bm_status bm_gpu_mcmc_pt_mala_f32(
                                       ac, 0u, gpu_sw_out, 0u, nil, 0u, params,
                                       0u, g_ens, want_stat);
         if (st != BM_OK) {
+            free(b_arr);
+            free(cpu_sw_acc);
+            free(cpu_sw_att);
             pthread_mutex_unlock(&ctx->lock);
             return st;
         }
@@ -8432,22 +8490,7 @@ bm_status bm_gpu_mcmc_pt_mala_f32(
         double gpu_ns = 0.0;
         double cpu_cold_acc = 0.0, cpu_cold_u = 0.0;
         uint32_t cpu_nf = 0u;
-        double *cpu_sw_acc = NULL;
-        double *cpu_sw_att = NULL;
         if (eff == BM_MCMC_HETERO && g_ens < C) {
-            float *b_arr = (float *)malloc(2u * (size_t)R * sizeof(float));
-            if (R > 1u) {
-                cpu_sw_acc = (double *)calloc((size_t)(R - 1u), sizeof(double));
-                cpu_sw_att = (double *)calloc((size_t)(R - 1u), sizeof(double));
-            }
-            if (b_arr == NULL ||
-                (R > 1u && (cpu_sw_acc == NULL || cpu_sw_att == NULL))) {
-                free(b_arr);
-                free(cpu_sw_acc);
-                free(cpu_sw_att);
-                pthread_mutex_unlock(&ctx->lock);
-                return BM_ERR_MEMORY;
-            }
             float *s_arr = b_arr + R;
             const float mb = params->min_beta == 0.0f ? 0.05f : params->min_beta;
             if (bb != nil) {
@@ -8645,7 +8688,26 @@ static bm_status encode_diag_range_internal(
         if (max_d > d_count) max_d = d_count;
         if (max_d >= 4u) tr_chunk = (uint32_t)max_d;
     }
+    uint32_t big_chunk = d_count;
+    size_t big_per_d_fwd = 0u;
+    size_t big_per_d_inv = 0u;
+    if (L > 8192u) {
+        size_t cl = 0u;
+        if (mul_overflow_sz((size_t)C, (size_t)L, &cl) ||
+            mul_overflow_sz(cl, 2u * sizeof(float), &big_per_d_fwd) ||
+            mul_overflow_sz((size_t)L, 2u * sizeof(float), &big_per_d_inv)) {
+            return BM_ERR_RANGE;
+        }
+        size_t max_d = (64u * 1024u * 1024u) / big_per_d_fwd;
+        if (max_d < 1u) max_d = 1u;
+        if (max_d > d_count) max_d = d_count;
+        big_chunk = (uint32_t)max_d;
+    }
 
+    if (!check_tg_fit(cache->zero_f32, 256u) ||
+        !check_tg_fit(cache->zero_u32, 256u)) {
+        return BM_ERR_UNSUPPORTED;
+    }
     if (L <= 4096u) {
         if (!check_tg_fit(cache->diag_p1_4k, 256u) ||
             !check_tg_fit(cache->diag_p2_4k, 256u))
@@ -8655,7 +8717,10 @@ static bm_status encode_diag_range_internal(
             !check_tg_fit(cache->diag_p2_8k, 256u))
             return BM_ERR_UNSUPPORTED;
     } else {
-        if (!check_tg_fit(cache->diag_big_prep, 256u))
+        if (!check_tg_fit(cache->diag_big_prep, 256u) ||
+            !check_tg_fit(cache->diag_big_stage, 256u) ||
+            !check_tg_fit(cache->diag_big_sym, 256u) ||
+            !check_tg_fit(cache->diag_big_finish, 64u))
             return BM_ERR_UNSUPPORTED;
     }
     if (tr_chunk >= 4u && !check_tg_fit(cache->diag_transpose, 256u))
@@ -8664,7 +8729,8 @@ static bm_status encode_diag_range_internal(
         return BM_ERR_UNSUPPORTED;
 
     // Pre-allocate ALL scratch BEFORE opening any encoder!
-    const uint32_t work_d = (tr_chunk >= 4u) ? tr_chunk : d_count;
+    const uint32_t work_d =
+        (L > 8192u) ? big_chunk : ((tr_chunk >= 4u) ? tr_chunk : d_count);
     const size_t mv_bytes = (size_t)work_d * (size_t)C * 4u * sizeof(float);
     const size_t nf_bytes = (size_t)work_d * sizeof(uint32_t);
     if (!ensure_priv(sc, eng->dev, MCMC_SC_PRIV_0, mv_bytes) ||
@@ -8687,9 +8753,11 @@ static bm_status encode_diag_range_internal(
         if (!ensure_priv(sc, eng->dev, MCMC_SC_PRIV_2, qs_bytes))
             return BM_ERR_MEMORY;
     } else {
-        const size_t fwd_bytes =
-            (size_t)d_count * (size_t)C * (size_t)L * 2u * sizeof(float);
-        const size_t inv_bytes = (size_t)d_count * (size_t)L * 2u * sizeof(float);
+        size_t fwd_bytes = 0u, inv_bytes = 0u;
+        if (mul_overflow_sz((size_t)big_chunk, big_per_d_fwd, &fwd_bytes) ||
+            mul_overflow_sz((size_t)big_chunk, big_per_d_inv, &inv_bytes)) {
+            return BM_ERR_RANGE;
+        }
         if (!ensure_priv(sc, eng->dev, MCMC_SC_PRIV_2, fwd_bytes) ||
             !ensure_priv(sc, eng->dev, MCMC_SC_PRIV_3, inv_bytes)) {
             return BM_ERR_MEMORY;
@@ -8819,57 +8887,65 @@ static bm_status encode_diag_range_internal(
         [enc dispatchThreadgroups:MTLSizeMake(d_count, 1u, 1u)
             threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
     } else {
-        encode_zero_u32(enc, cache, sc->_priv[MCMC_SC_PRIV_1], d_count);
-        [enc setComputePipelineState:cache->diag_big_prep];
-        [enc setBytes:&dp length:sizeof dp atIndex:0u];
-        [enc setBuffer:dr_buf offset:dr_off atIndex:1u];
-        [enc setBuffer:sc->_priv[MCMC_SC_PRIV_0] offset:0u atIndex:2u];
-        [enc setBuffer:sc->_priv[MCMC_SC_PRIV_2] offset:0u atIndex:3u];
-        [enc setBuffer:sc->_priv[MCMC_SC_PRIV_1] offset:0u atIndex:4u];
-        [enc dispatchThreadgroups:MTLSizeMake(d_count, C, 1u)
-            threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
-
-        dp.inv_flag = 0u;
         const uint32_t half_l = L >> 1u;
-        const uint32_t fwd_batches = d_count * C;
-        [enc setComputePipelineState:cache->diag_big_stage];
-        for (uint32_t m_st = 2u; m_st <= L; m_st <<= 1u) {
-            dp.stage_m = m_st;
+        for (uint32_t d_off = 0u; d_off < d_count; d_off += big_chunk) {
+            const uint32_t cur_dc =
+                (d_count - d_off < big_chunk) ? (d_count - d_off) : big_chunk;
+            dp.d_start = d_start + d_off;
+            dp.d_count = cur_dc;
+            dp.dflags = base_dflags;
+
+            encode_zero_u32(enc, cache, sc->_priv[MCMC_SC_PRIV_1], cur_dc);
+            [enc setComputePipelineState:cache->diag_big_prep];
+            [enc setBytes:&dp length:sizeof dp atIndex:0u];
+            [enc setBuffer:dr_buf offset:dr_off atIndex:1u];
+            [enc setBuffer:sc->_priv[MCMC_SC_PRIV_0] offset:0u atIndex:2u];
+            [enc setBuffer:sc->_priv[MCMC_SC_PRIV_2] offset:0u atIndex:3u];
+            [enc setBuffer:sc->_priv[MCMC_SC_PRIV_1] offset:0u atIndex:4u];
+            [enc dispatchThreadgroups:MTLSizeMake(cur_dc, C, 1u)
+                threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
+
+            dp.inv_flag = 0u;
+            const uint32_t fwd_batches = cur_dc * C;
+            [enc setComputePipelineState:cache->diag_big_stage];
+            for (uint32_t m_st = 2u; m_st <= L; m_st <<= 1u) {
+                dp.stage_m = m_st;
+                [enc setBytes:&dp length:sizeof dp atIndex:0u];
+                [enc setBuffer:sc->_priv[MCMC_SC_PRIV_2] offset:0u atIndex:1u];
+                [enc dispatchThreads:MTLSizeMake(half_l, fwd_batches, 1u)
+                    threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
+            }
+
+            [enc setComputePipelineState:cache->diag_big_sym];
             [enc setBytes:&dp length:sizeof dp atIndex:0u];
             [enc setBuffer:sc->_priv[MCMC_SC_PRIV_2] offset:0u atIndex:1u];
-            [enc dispatchThreads:MTLSizeMake(half_l, fwd_batches, 1u)
+            [enc setBuffer:sc->_priv[MCMC_SC_PRIV_3] offset:0u atIndex:2u];
+            [enc dispatchThreads:MTLSizeMake(L, cur_dc, 1u)
                 threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
-        }
 
-        [enc setComputePipelineState:cache->diag_big_sym];
-        [enc setBytes:&dp length:sizeof dp atIndex:0u];
-        [enc setBuffer:sc->_priv[MCMC_SC_PRIV_2] offset:0u atIndex:1u];
-        [enc setBuffer:sc->_priv[MCMC_SC_PRIV_3] offset:0u atIndex:2u];
-        [enc dispatchThreads:MTLSizeMake(L, d_count, 1u)
-            threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
+            dp.inv_flag = 1u;
+            [enc setComputePipelineState:cache->diag_big_stage];
+            for (uint32_t m_st = 2u; m_st <= L; m_st <<= 1u) {
+                dp.stage_m = m_st;
+                [enc setBytes:&dp length:sizeof dp atIndex:0u];
+                [enc setBuffer:sc->_priv[MCMC_SC_PRIV_3] offset:0u atIndex:1u];
+                [enc dispatchThreads:MTLSizeMake(half_l, cur_dc, 1u)
+                    threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
+            }
 
-        dp.inv_flag = 1u;
-        [enc setComputePipelineState:cache->diag_big_stage];
-        for (uint32_t m_st = 2u; m_st <= L; m_st <<= 1u) {
-            dp.stage_m = m_st;
+            [enc setComputePipelineState:cache->diag_big_finish];
             [enc setBytes:&dp length:sizeof dp atIndex:0u];
-            [enc setBuffer:sc->_priv[MCMC_SC_PRIV_3] offset:0u atIndex:1u];
-            [enc dispatchThreads:MTLSizeMake(half_l, d_count, 1u)
-                threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
+            [enc setBuffer:sc->_priv[MCMC_SC_PRIV_0] offset:0u atIndex:1u];
+            [enc setBuffer:sc->_priv[MCMC_SC_PRIV_3] offset:0u atIndex:2u];
+            [enc setBuffer:sc->_priv[MCMC_SC_PRIV_1] offset:0u atIndex:3u];
+            [enc setBuffer:rh_buf offset:rh_off atIndex:4u];
+            [enc setBuffer:es_buf offset:es_off atIndex:5u];
+            [enc setBuffer:mn_bind offset:mn_o atIndex:6u];
+            [enc setBuffer:vr_bind offset:vr_o atIndex:7u];
+            [enc dispatchThreads:MTLSizeMake(cur_dc, 1u, 1u)
+                threadsPerThreadgroup:MTLSizeMake(cur_dc < 64u ? cur_dc : 64u,
+                                                  1u, 1u)];
         }
-
-        [enc setComputePipelineState:cache->diag_big_finish];
-        [enc setBytes:&dp length:sizeof dp atIndex:0u];
-        [enc setBuffer:sc->_priv[MCMC_SC_PRIV_0] offset:0u atIndex:1u];
-        [enc setBuffer:sc->_priv[MCMC_SC_PRIV_3] offset:0u atIndex:2u];
-        [enc setBuffer:sc->_priv[MCMC_SC_PRIV_1] offset:0u atIndex:3u];
-        [enc setBuffer:rh_buf offset:rh_off atIndex:4u];
-        [enc setBuffer:es_buf offset:es_off atIndex:5u];
-        [enc setBuffer:mn_bind offset:mn_o atIndex:6u];
-        [enc setBuffer:vr_bind offset:vr_o atIndex:7u];
-        [enc dispatchThreads:MTLSizeMake(d_count, 1u, 1u)
-            threadsPerThreadgroup:MTLSizeMake(d_count < 64u ? d_count : 64u,
-                                              1u, 1u)];
     }
 
     if (sm_buf != nil) {

@@ -449,6 +449,10 @@ bm_status bm_mcmc_model_desc_check(const bm_mcmc_model_desc *desc)
         if (!isfinite(sv) || !(sv > 0.0f)) {
             return BM_ERR_ARG;
         }
+        const float sv2 = sv * sv;
+        if (!isfinite(sv2) || !(sv2 > 0.0f) || !isfinite(1.0f / sv2)) {
+            return BM_ERR_RANGE;
+        }
         return BM_OK;
     }
     case BM_MCMC_MODEL_GMM: {
@@ -569,6 +573,14 @@ bm_status bm_mcmc_pt_mala_params_check(const bm_mcmc_pt_mala_params *p)
     const float mb = p->min_beta == 0.0f ? 0.05f : p->min_beta;
     if (!isfinite(mb) || !(mb > 0.0f) || !(mb < 1.0f)) {
         return BM_ERR_ARG;
+    }
+    const float eps_cold2 = p->step_size * p->step_size;
+    const float eps_hot = p->step_size / sqrtf(mb);
+    const float eps_hot2 = eps_hot * eps_hot;
+    if (!isfinite(eps_cold2) || !(eps_cold2 > 0.0f) ||
+        !isfinite(0.5f / eps_cold2) || !isfinite(eps_hot2) ||
+        !(eps_hot2 > 0.0f) || !isfinite(0.5f / eps_hot2)) {
+        return BM_ERR_RANGE;
     }
     if ((uint64_t)p->n_warmup + (uint64_t)p->n_steps > UINT32_MAX) {
         return BM_ERR_RANGE;
@@ -2673,6 +2685,7 @@ typedef struct svgd_step_job {
     uint32_t n_parts;
     double part_phi2[BM_MCMC_MAX_THREADS];
     uint32_t part_nf[BM_MCMC_MAX_THREADS];
+    int err;
 } svgd_step_job;
 
 static void svgd_step_worker(void *ctx, uint32_t part)
@@ -2690,7 +2703,7 @@ static void svgd_step_worker(void *ctx, uint32_t part)
     float *phi =
         D <= 256u ? phi_stack : (float *)malloc((size_t)D * sizeof(float));
     if (phi == NULL) {
-        j->part_nf[part] = 1u;
+        __atomic_store_n(&j->err, (int)BM_ERR_MEMORY, __ATOMIC_RELEASE);
         return;
     }
 
@@ -2804,6 +2817,10 @@ bm_cpu_mcmc_svgd_iter_range(const float *X, const float *V, float *X_next,
         svgd_step_worker(&job, 0u);
     } else {
         bm_sme_pool_run(svgd_step_worker, &job, nt);
+    }
+    int err = __atomic_load_n(&job.err, __ATOMIC_ACQUIRE);
+    if (err != 0) {
+        return (bm_status)err;
     }
     double p2 = 0.0;
     uint32_t nf = 0u;
@@ -2962,11 +2979,20 @@ static bm_status build_pt_ladders(uint32_t R, float step0, float min_beta,
             if (!isfinite(steps_in[r]) || !(steps_in[r] > 0.0f)) {
                 return BM_ERR_ARG;
             }
+            const float s2 = steps_in[r] * steps_in[r];
+            if (!isfinite(s2) || !(s2 > 0.0f) || !isfinite(0.5f / s2)) {
+                return BM_ERR_RANGE;
+            }
             steps_out[r] = steps_in[r];
         }
     } else {
         for (uint32_t r = 0u; r < R; r++) {
-            steps_out[r] = step0 / sqrtf(betas_out[r]);
+            const float s = step0 / sqrtf(betas_out[r]);
+            const float s2 = s * s;
+            if (!isfinite(s2) || !(s2 > 0.0f) || !isfinite(0.5f / s2)) {
+                return BM_ERR_RANGE;
+            }
+            steps_out[r] = s;
         }
     }
     return BM_OK;
@@ -3765,11 +3791,15 @@ static void diag_range_worker(void *ctx, uint32_t part)
 
                 j->rhat_out[d] = (float)rhat;
                 j->ess_out[d] = (float)ess;
-                if (isfinite(rhat) && rhat > local_max_rhat) {
-                    local_max_rhat = rhat;
-                }
-                if (isfinite(ess) && ess < local_min_ess) {
-                    local_min_ess = ess;
+                if (!isfinite(rhat) || !isfinite(ess)) {
+                    local_nf++;
+                } else {
+                    if (rhat > local_max_rhat) {
+                        local_max_rhat = rhat;
+                    }
+                    if (ess < local_min_ess) {
+                        local_min_ess = ess;
+                    }
                 }
             }
         }
@@ -3907,8 +3937,8 @@ bm_status bm_cpu_mcmc_diagnostics_f32(const float *draws, float *rhat_out,
         info->n_nonfinite = nf;
         info->status_flag =
             nf != 0u ? BM_MCMC_STATUS_BREAKDOWN
-                     : (mr <= 1.05 ? BM_MCMC_STATUS_CONVERGED
-                                   : BM_MCMC_STATUS_OK);
+                     : (mr > 0.0 && mr <= 1.05 ? BM_MCMC_STATUS_CONVERGED
+                                               : BM_MCMC_STATUS_OK);
         info->gpu_ns = 0.0;
     }
     return BM_OK;

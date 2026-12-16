@@ -783,6 +783,20 @@ static void test_validation(void)
     CHECK(bm_cpu_mcmc_pt_mala_f32(&m, NULL, bad_betas, NULL, ptq, ptf, NULL,
                                   NULL, NULL, &pp, NULL) == BM_ERR_ARG,
           "pt non-monotonic betas");
+
+    // Extreme float-ratio overflow/underflow range guards.
+    bm_mcmc_model_desc fm_bad = {BM_MCMC_MODEL_FUNNEL, 4u, 0u, 0u, 0.0f,
+                                 1e-25f, 0.0f, 0.0f};
+    CHECK(bm_mcmc_model_desc_check(&fm_bad) == BM_ERR_RANGE,
+          "funnel tiny sigma_v range");
+    bm_mcmc_pt_mala_params pp_bad = pp;
+    pp_bad.step_size = 1e-25f;
+    CHECK(bm_mcmc_pt_mala_params_check(&pp_bad) == BM_ERR_RANGE,
+          "pt tiny step_size range");
+    float bad_steps[4] = {1e-25f, 0.1f, 0.1f, 0.1f};
+    CHECK(bm_cpu_mcmc_pt_mala_f32(&m, NULL, NULL, bad_steps, ptq, ptf, NULL,
+                                  NULL, NULL, &pp, NULL) == BM_ERR_RANGE,
+          "pt tiny per-replica step range");
 }
 
 static void test_symplectic_and_energy_scaling(void)
@@ -1166,6 +1180,21 @@ static void test_cpu_parity_and_moments(void)
                   dinfo.status_flag == BM_MCMC_STATUS_BREAKDOWN,
               "diag nan breakdown nf=%u st=%u", dinfo.n_nonfinite,
               dinfo.status_flag);
+        // W == 0 && B > 0 (stuck chains at distinct constants) -> rhat=Inf, BREAKDOWN!
+        for (uint32_t c = 0u; c < C; c++) {
+            for (uint32_t s = 0u; s < S; s++) {
+                for (uint32_t d = 0u; d < D; d++) {
+                    dr[((size_t)c * S + s) * D + d] = (float)(c + 1u);
+                }
+            }
+        }
+        CHECK(bm_cpu_mcmc_diagnostics_f32(dr, rh, es, mn, vr, &dp, &dinfo) == BM_OK,
+              "diag stuck chains ok");
+        CHECK(isinf(rh[0]) && rh[0] > 0.0f && es[0] == 0.0f &&
+                  dinfo.n_nonfinite == D &&
+                  dinfo.status_flag == BM_MCMC_STATUS_BREAKDOWN,
+              "diag stuck chains breakdown nf=%u st=%u rh=%.3f",
+              dinfo.n_nonfinite, dinfo.status_flag, rh[0]);
         free(dr);
     }
 }
@@ -1445,11 +1474,11 @@ static void test_gpu_parity_all_tiers(id<MTLDevice> dev, id<MTLCommandQueue> q)
         }
     }
 
-    // 3. SVGD Flash (M=64, D=64) & Generic (M=16, D=144) parity vs pure-double.
+    // 3. SVGD Flash64 (M=64, D=64), Flash128 (M=64, D=96), & Generic (M=16, D=144).
     {
-        const uint32_t Ms[2] = {64u, 16u};
-        const uint32_t Ds[2] = {64u, 144u};
-        for (int ti = 0; ti < 2; ti++) {
+        const uint32_t Ms[3] = {64u, 64u, 16u};
+        const uint32_t Ds[3] = {64u, 96u, 144u};
+        for (int ti = 0; ti < 3; ti++) {
             const uint32_t M = Ms[ti], D = Ds[ti];
             id<MTLBuffer> xi_b = make_shared(dev, (size_t)M * D * 4u);
             id<MTLBuffer> xf_g = make_shared(dev, (size_t)M * D * 4u);
@@ -1516,11 +1545,11 @@ static void test_gpu_parity_all_tiers(id<MTLDevice> dev, id<MTLCommandQueue> q)
         }
     }
 
-    // 5. Diagnostics across ALL 3 GPU FFT tiers: 4K (S=512), 8K R2C (S=8192), Global (S=10000)!
+    // 5. Diagnostics across ALL 3 GPU FFT tiers: 4K (S=512), 8K R2C (S=8192), Global (S=10000, multi-chunk)!
     {
         const uint32_t Ss[3] = {512u, 8192u, 10000u};
-        const uint32_t Cs[3] = {8u, 4u, 2u};
-        const uint32_t Ds[3] = {32u, 16u, 8u};
+        const uint32_t Cs[3] = {8u, 4u, 16u};
+        const uint32_t Ds[3] = {32u, 16u, 40u};
         for (int ti = 0; ti < 3; ti++) {
             const uint32_t C = Cs[ti], S = Ss[ti], D = Ds[ti];
             id<MTLBuffer> dr_b = make_shared(dev, (size_t)C * S * D * 4u);
@@ -1539,7 +1568,7 @@ static void test_gpu_parity_all_tiers(id<MTLDevice> dev, id<MTLCommandQueue> q)
                     }
                 }
             }
-            float rh_c[32], es_c[32], mn_c[32], vr_c[32];
+            float rh_c[40], es_c[40], mn_c[40], vr_c[40];
             bm_mcmc_diag_params dp = {C, S, D, 0u, 0u};
             CHECK(bm_cpu_mcmc_diagnostics_f32(dr, rh_c, es_c, mn_c, vr_c, &dp,
                                               NULL) == BM_OK,
@@ -1557,6 +1586,31 @@ static void test_gpu_parity_all_tiers(id<MTLDevice> dev, id<MTLCommandQueue> q)
             CHECK(rl1 < 1e-5 && rl2 < 1e-4,
                   "diag gpu vs cpu tier=%d (S=%u) rhat_rl=%.3e ess_rl=%.3e",
                   ti, S, rl1, rl2);
+        }
+
+        // Cross-device W == 0 && B > 0 stuck-chains breakdown parity on GPU.
+        {
+            const uint32_t C = 4u, S = 16u, D = 8u;
+            id<MTLBuffer> dr_b = make_shared(dev, (size_t)C * S * D * 4u);
+            id<MTLBuffer> rh_g = make_shared(dev, D * 4u);
+            id<MTLBuffer> es_g = make_shared(dev, D * 4u);
+            float *dr = (float *)dr_b.contents;
+            for (uint32_t c = 0u; c < C; c++)
+                for (uint32_t s = 0u; s < S; s++)
+                    for (uint32_t d = 0u; d < D; d++)
+                        dr[((size_t)c * S + s) * D + d] = (float)(c + 1u);
+            bm_mcmc_diag_params dp = {C, S, D, 0u, 0u};
+            bm_mcmc_diag_info gi;
+            CHECK(bm_gpu_mcmc_diagnostics_f32(eng_gpu, (__bridge void *)dr_b,
+                                              (__bridge void *)rh_g,
+                                              (__bridge void *)es_g, NULL, NULL,
+                                              &dp, &gi) == BM_OK,
+                  "diag gpu stuck chains");
+            const float *rhp = (const float *)rh_g.contents;
+            CHECK(isinf(rhp[0]) && rhp[0] > 0.0f && gi.n_nonfinite == D &&
+                      gi.status_flag == BM_MCMC_STATUS_BREAKDOWN,
+                  "diag gpu stuck breakdown nf=%u st=%u", gi.n_nonfinite,
+                  gi.status_flag);
         }
     }
 

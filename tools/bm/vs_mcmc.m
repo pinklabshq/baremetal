@@ -561,14 +561,15 @@ static bm_status ref_hmc_logreg_f64(uint32_t C, uint32_t D, uint32_t N,
     return BM_OK;
 }
 
-static void ref_nuts_mvn_f64(uint32_t C, uint32_t D, uint32_t draws,
-                             uint32_t max_d, float dt_f, uint64_t seed,
-                             const float *mu, const float *prec,
-                             const float *q_init, double *q_out,
-                             double *acc_out, uint32_t *dep_out)
+static bm_status ref_nuts_mvn_f64(uint32_t C, uint32_t D, uint32_t draws,
+                                  uint32_t max_d, float dt_f, uint64_t seed,
+                                  const float *mu, const float *prec,
+                                  const float *q_init, double *q_out,
+                                  double *acc_out, uint32_t *dep_out)
 {
     const uint32_t k0 = (uint32_t)seed, k1 = (uint32_t)(seed >> 32);
     const double dt = (double)dt_f;
+    __block int ref_oom = 0;
     dispatch_queue_t dq =
         dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0);
     dispatch_apply(MCMCVS_CPU_THREADS, dq, ^(size_t part) {
@@ -581,6 +582,7 @@ static void ref_nuts_mvn_f64(uint32_t C, uint32_t D, uint32_t draws,
         double *ckq = (double *)malloc((size_t)max_d * D * sizeof(double));
         double *ckp = (double *)malloc((size_t)max_d * D * sizeof(double));
         if (!ckq || !ckp) {
+            __atomic_store_n(&ref_oom, 1, __ATOMIC_RELEASE);
             free(ckq);
             free(ckp);
             return;
@@ -725,6 +727,7 @@ static void ref_nuts_mvn_f64(uint32_t C, uint32_t D, uint32_t draws,
         free(ckq);
         free(ckp);
     });
+    return __atomic_load_n(&ref_oom, __ATOMIC_ACQUIRE) ? BM_ERR_MEMORY : BM_OK;
 }
 
 static bm_status ref_svgd_mvn_f64(uint32_t M, uint32_t D, uint32_t iters,
@@ -873,13 +876,13 @@ static bm_status ref_svgd_mvn_f64(uint32_t M, uint32_t D, uint32_t iters,
     return BM_OK;
 }
 
-static void ref_pt_mala_gmm_f64(uint32_t C, uint32_t R, uint32_t D,
-                                uint32_t steps, uint32_t K, float step0,
-                                float min_beta, uint64_t seed,
-                                const float *means, const float *iv,
-                                const float *lw, const float *q_init,
-                                double *q_final, double *acc_out,
-                                double *sw_out)
+static bm_status ref_pt_mala_gmm_f64(uint32_t C, uint32_t R, uint32_t D,
+                                     uint32_t steps, uint32_t K, float step0,
+                                     float min_beta, uint64_t seed,
+                                     const float *means, const float *iv,
+                                     const float *lw, const float *q_init,
+                                     double *q_final, double *acc_out,
+                                     double *sw_out)
 {
     const uint32_t k0 = (uint32_t)seed, k1 = (uint32_t)(seed >> 32);
     double betas[64], stps[64];
@@ -893,6 +896,12 @@ static void ref_pt_mala_gmm_f64(uint32_t C, uint32_t R, uint32_t D,
 
     double *p_sa = (double *)calloc((size_t)MCMCVS_CPU_THREADS * R, sizeof(double));
     double *p_st = (double *)calloc((size_t)MCMCVS_CPU_THREADS * R, sizeof(double));
+    if (!p_sa || !p_st) {
+        free(p_sa);
+        free(p_st);
+        return BM_ERR_MEMORY;
+    }
+    __block int ref_oom = 0;
     dispatch_queue_t dq =
         dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0);
     dispatch_apply(MCMCVS_CPU_THREADS, dq, ^(size_t part) {
@@ -901,6 +910,12 @@ static void ref_pt_mala_gmm_f64(uint32_t C, uint32_t R, uint32_t D,
             (uint32_t)(((uint64_t)C * (part + 1u)) / MCMCVS_CPU_THREADS);
         double *qs = (double *)malloc((size_t)R * D * sizeof(double));
         double *gs = (double *)malloc((size_t)R * D * sizeof(double));
+        if (!qs || !gs) {
+            __atomic_store_n(&ref_oom, 1, __ATOMIC_RELEASE);
+            free(qs);
+            free(gs);
+            return;
+        }
         double qp[256], gp[256], zv[256], us[64], racc[64];
         uint32_t t2s[64], s2t[64];
         for (uint32_t e = e0; e < e1; e++) {
@@ -987,6 +1002,7 @@ static void ref_pt_mala_gmm_f64(uint32_t C, uint32_t R, uint32_t D,
     }
     free(p_sa);
     free(p_st);
+    return __atomic_load_n(&ref_oom, __ATOMIC_ACQUIRE) ? BM_ERR_MEMORY : BM_OK;
 }
 
 static bm_status ref_diag_f64(const float *draws, uint32_t C, uint32_t S,
@@ -1001,6 +1017,7 @@ static bm_status ref_diag_f64(const float *draws, uint32_t C, uint32_t S,
     FFTSetupD setup = vDSP_create_fftsetupD(lg, kFFTRadix2);
     if (!setup) return BM_ERR_MEMORY;
 
+    __block int ref_oom = 0;
     dispatch_queue_t dq =
         dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0);
     dispatch_apply(MCMCVS_CPU_THREADS, dq, ^(size_t part) {
@@ -1015,6 +1032,7 @@ static bm_status ref_diag_f64(const float *draws, uint32_t C, uint32_t S,
         double *cm = (double *)malloc(M * sizeof(double));
         double *cv = (double *)malloc(M * sizeof(double));
         if (!ir || !ii || !or_ || !oi || !ps || !cm || !cv) {
+            __atomic_store_n(&ref_oom, 1, __ATOMIC_RELEASE);
             free(ir); free(ii); free(or_); free(oi); free(ps); free(cm); free(cv);
             return;
         }
@@ -1084,7 +1102,7 @@ static bm_status ref_diag_f64(const float *draws, uint32_t C, uint32_t S,
         free(ir); free(ii); free(or_); free(oi); free(ps); free(cm); free(cv);
     });
     vDSP_destroy_fftsetupD(setup);
-    return BM_OK;
+    return __atomic_load_n(&ref_oom, __ATOMIC_ACQUIRE) ? BM_ERR_MEMORY : BM_OK;
 }
 
 // ---------------------------------------------------------------------------
@@ -4646,6 +4664,15 @@ bm_status vs_mcmc_prepare(const vs_request *request, vs_pair *pair,
             const size_t dd = (size_t)st->D * st->D;
             const size_t per_t =
                 (16u + 2u * (size_t)st->max_depth) * (size_t)st->D;
+            const uint64_t est_ram =
+                (uint64_t)(cd * 6u + dd * 4u +
+                           (size_t)MCMCVS_CPU_THREADS * per_t) *
+                4ull;
+            if (est_ram > MCMCVS_MAX_RAM_BYTES) {
+                snprintf(message, message_size, "size exceeds 6 GiB RAM cap");
+                mcmcvs_release(st);
+                return BM_ERR_RANGE;
+            }
             st->step_size = 0.14f;
             st->seed = 12003ull;
             st->base_mu = (float *)malloc(st->D * sizeof(float));
@@ -4693,9 +4720,16 @@ bm_status vs_mcmc_prepare(const vs_request *request, vs_pair *pair,
             st->nuts_p = (bm_mcmc_nuts_params){st->C, st->draws, 0u,
                                                st->max_depth, st->step_size,
                                                0.80f, 1000.0f, st->seed, 0u, 0u};
-            ref_nuts_mvn_f64(st->C, st->D, st->draws, st->max_depth,
-                             st->step_size, st->seed, st->base_mu,
-                             st->base_prec, st->base_in, ref0, ref1, ref_u32);
+            ms = ref_nuts_mvn_f64(st->C, st->D, st->draws, st->max_depth,
+                                  st->step_size, st->seed, st->base_mu,
+                                  st->base_prec, st->base_in, ref0, ref1,
+                                  ref_u32);
+            if (ms != BM_OK) {
+                free(ref0); free(ref1); free(ref_u32);
+                snprintf(message, message_size, "OOM in nuts reference");
+                mcmcvs_release(st);
+                return ms;
+            }
             st->has_mpsg = 0;
         } else if (kind == MVS_GPU_SVGD) {
             const size_t md = (size_t)st->M_part * st->D;
@@ -4763,6 +4797,15 @@ bm_status vs_mcmc_prepare(const vs_request *request, vs_pair *pair,
             const size_t kd = (size_t)st->K_gmm * st->D;
             const size_t f_str = 2u * (size_t)st->R_rep * st->D +
                                  3u * (size_t)st->D + 2u * (size_t)st->R_rep;
+            const uint64_t est_ram =
+                (uint64_t)(crd * 6u + kd * 4u +
+                           (size_t)MCMCVS_CPU_THREADS * f_str) *
+                4ull;
+            if (est_ram > MCMCVS_MAX_RAM_BYTES) {
+                snprintf(message, message_size, "size exceeds 6 GiB RAM cap");
+                mcmcvs_release(st);
+                return BM_ERR_RANGE;
+            }
             st->step_size = 0.22f;
             st->min_beta = 0.05f;
             st->seed = 12005ull;
@@ -4835,10 +4878,17 @@ bm_status vs_mcmc_prepare(const vs_request *request, vs_pair *pair,
             st->pt_p = (bm_mcmc_pt_mala_params){
                 st->C, st->R_rep, st->steps, 0u, 1u, st->step_size,
                 st->min_beta, st->seed, 0u, 0u};
-            ref_pt_mala_gmm_f64(st->C, st->R_rep, st->D, st->steps, st->K_gmm,
-                                st->step_size, st->min_beta, st->seed,
-                                st->base_gm, st->base_giv, st->base_glw,
-                                st->base_in, ref0, ref1, ref2);
+            ms = ref_pt_mala_gmm_f64(st->C, st->R_rep, st->D, st->steps,
+                                     st->K_gmm, st->step_size, st->min_beta,
+                                     st->seed, st->base_gm, st->base_giv,
+                                     st->base_glw, st->base_in, ref0, ref1,
+                                     ref2);
+            if (ms != BM_OK) {
+                free(ref0); free(ref1); free(ref2);
+                snprintf(message, message_size, "OOM in pt_mala reference");
+                mcmcvs_release(st);
+                return ms;
+            }
             st->has_mpsg = build_mpsg_pt_mala(st);
         } else {
             // MVS_HETERO_DIAG
