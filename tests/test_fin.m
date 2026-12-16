@@ -3374,34 +3374,34 @@ static void test_hetero_extreme_splits(id<MTLDevice> dev,
 }
 
 // ---------------------------------------------------------------------------
-// 11. Single-CB Chaining of ALL 6 _encode APIs + 0xA5 Guard Canaries (off=8u)
+// 11. Single-CB Chaining of ALL 6 _encode APIs + 0xA5 Guard Canaries (off=4u)
 // ---------------------------------------------------------------------------
 
 static void test_single_cb_encode_canaries(id<MTLDevice> dev,
                                            id<MTLCommandQueue> q,
                                            bm_gpu_fin *gpu_ctx)
 {
-    const size_t off8 = 8u;
+    const size_t off4 = 4u;
     const size_t off1 = 1u;
     const size_t pad = 64u;
     uint64_t rng = 0x3141592653589793ull;
 
-    // 1. BSM inputs & canary output (n=131, out_off=8u)
+    // 1. BSM inputs & canary output (n=131, out_off=4u)
     const uint32_t n_bsm = 131u;
-    id<MTLBuffer> bsm_s = alloc_shared(dev, off8 + n_bsm * 4u + pad);
-    id<MTLBuffer> bsm_k = alloc_shared(dev, off8 + n_bsm * 4u + pad);
-    id<MTLBuffer> bsm_r = alloc_shared(dev, off8 + n_bsm * 4u + pad);
-    id<MTLBuffer> bsm_v = alloc_shared(dev, off8 + n_bsm * 4u + pad);
-    id<MTLBuffer> bsm_t = alloc_shared(dev, off8 + n_bsm * 4u + pad);
+    id<MTLBuffer> bsm_s = alloc_shared(dev, off4 + n_bsm * 4u + pad);
+    id<MTLBuffer> bsm_k = alloc_shared(dev, off4 + n_bsm * 4u + pad);
+    id<MTLBuffer> bsm_r = alloc_shared(dev, off4 + n_bsm * 4u + pad);
+    id<MTLBuffer> bsm_v = alloc_shared(dev, off4 + n_bsm * 4u + pad);
+    id<MTLBuffer> bsm_t = alloc_shared(dev, off4 + n_bsm * 4u + pad);
     size_t bsm_out_bytes = (size_t)n_bsm * 24u;
-    size_t bsm_out_tot = off8 + bsm_out_bytes + pad;
+    size_t bsm_out_tot = off4 + bsm_out_bytes + pad;
     id<MTLBuffer> bsm_out = alloc_shared(dev, bsm_out_tot);
     memset(bsm_out.contents, 0xA5, bsm_out_tot);
-    float *fs = (float *)((uint8_t *)bsm_s.contents + off8);
-    float *fk = (float *)((uint8_t *)bsm_k.contents + off8);
-    float *fr = (float *)((uint8_t *)bsm_r.contents + off8);
-    float *fv = (float *)((uint8_t *)bsm_v.contents + off8);
-    float *ft = (float *)((uint8_t *)bsm_t.contents + off8);
+    float *fs = (float *)((uint8_t *)bsm_s.contents + off4);
+    float *fk = (float *)((uint8_t *)bsm_k.contents + off4);
+    float *fr = (float *)((uint8_t *)bsm_r.contents + off4);
+    float *fv = (float *)((uint8_t *)bsm_v.contents + off4);
+    float *ft = (float *)((uint8_t *)bsm_t.contents + off4);
     for (uint32_t i = 0u; i < n_bsm; i++) {
         fs[i] = 100.0f;
         fk[i] = 85.0f + 0.25f * (float)i;
@@ -3410,20 +3410,20 @@ static void test_single_cb_encode_canaries(id<MTLDevice> dev,
         ft[i] = 1.0f;
     }
 
-    // 2. IV chained directly from BSM price plane! (iv_off=8u, status_off=1u)
-    size_t iv_out_tot = off8 + (size_t)n_bsm * 4u + pad;
+    // 2. IV chained directly from BSM price plane! (iv_off=4u, status_off=1u)
+    size_t iv_out_tot = off4 + (size_t)n_bsm * 4u + pad;
     size_t iv_st_tot = off1 + (size_t)n_bsm + pad;
     id<MTLBuffer> iv_out = alloc_shared(dev, iv_out_tot);
     id<MTLBuffer> iv_st = alloc_shared(dev, iv_st_tot);
     memset(iv_out.contents, 0xA5, iv_out_tot);
     memset(iv_st.contents, 0xA5, iv_st_tot);
 
-    // 3. PDE1D (B=5, out_off=8u on price/delta/gamma)
+    // 3. PDE1D (B=5, out_off=4u on price/delta/gamma)
     const uint32_t b_pde = 5u;
     id<MTLBuffer> pde_c =
-        alloc_shared(dev, off8 + b_pde * sizeof(bm_fin_pde1d_contract) + pad);
+        alloc_shared(dev, off4 + b_pde * sizeof(bm_fin_pde1d_contract) + pad);
     bm_fin_pde1d_contract *pcs =
-        (bm_fin_pde1d_contract *)((uint8_t *)pde_c.contents + off8);
+        (bm_fin_pde1d_contract *)((uint8_t *)pde_c.contents + off4);
     for (uint32_t b = 0u; b < b_pde; b++) {
         memset(&pcs[b], 0, sizeof pcs[b]);
         pcs[b].spot = 100.0f;
@@ -3434,7 +3434,7 @@ static void test_single_cb_encode_canaries(id<MTLDevice> dev,
         pcs[b].is_put = b & 1u;
         pcs[b].exercise = BM_FIN_AMERICAN;
     }
-    size_t pde_out_tot = off8 + (size_t)b_pde * 4u + pad;
+    size_t pde_out_tot = off4 + (size_t)b_pde * 4u + pad;
     id<MTLBuffer> pde_p = alloc_shared(dev, pde_out_tot);
     id<MTLBuffer> pde_d = alloc_shared(dev, pde_out_tot);
     id<MTLBuffer> pde_g = alloc_shared(dev, pde_out_tot);
@@ -3442,12 +3442,12 @@ static void test_single_cb_encode_canaries(id<MTLDevice> dev,
     memset(pde_d.contents, 0xA5, pde_out_tot);
     memset(pde_g.contents, 0xA5, pde_out_tot);
 
-    // 4. Heston ADI (B=3, out_off=8u)
+    // 4. Heston ADI (B=3, out_off=4u)
     const uint32_t b_hes = 3u;
     id<MTLBuffer> hes_c =
-        alloc_shared(dev, off8 + b_hes * sizeof(bm_fin_heston_contract) + pad);
+        alloc_shared(dev, off4 + b_hes * sizeof(bm_fin_heston_contract) + pad);
     bm_fin_heston_contract *hcs =
-        (bm_fin_heston_contract *)((uint8_t *)hes_c.contents + off8);
+        (bm_fin_heston_contract *)((uint8_t *)hes_c.contents + off4);
     for (uint32_t b = 0u; b < b_hes; b++) {
         memset(&hcs[b], 0, sizeof hcs[b]);
         hcs[b].spot = 100.0f;
@@ -3460,26 +3460,26 @@ static void test_single_cb_encode_canaries(id<MTLDevice> dev,
         hcs[b].rho = -0.7f;
         hcs[b].maturity = 1.0f;
     }
-    size_t hes_out_tot = off8 + (size_t)b_hes * 4u + pad;
+    size_t hes_out_tot = off4 + (size_t)b_hes * 4u + pad;
     id<MTLBuffer> hes_p = alloc_shared(dev, hes_out_tot);
     memset(hes_p.contents, 0xA5, hes_out_tot);
 
-    // 5. LSM (summary_out_off=8u, 16 B)
-    size_t lsm_out_tot = off8 + 16u + pad;
+    // 5. LSM (summary_out_off=4u, 16 B)
+    size_t lsm_out_tot = off4 + 16u + pad;
     id<MTLBuffer> lsm_sum = alloc_shared(dev, lsm_out_tot);
     memset(lsm_sum.contents, 0xA5, lsm_out_tot);
 
-    // 6. Portfolio VaR (pnl_out_off=8u, summary_out_off=8u, 16 B)
+    // 6. Portfolio VaR (pnl_out_off=4u, summary_out_off=4u, 16 B)
     const uint32_t n_var = 2048u, m_var = 16u;
-    id<MTLBuffer> var_l = alloc_shared(dev, off8 + m_var * m_var * 4u + pad);
-    id<MTLBuffer> var_d = alloc_shared(dev, off8 + m_var * 4u + pad);
-    build_test_chol(m_var, &rng, (float *)((uint8_t *)var_l.contents + off8));
-    float *vd_ptr = (float *)((uint8_t *)var_d.contents + off8);
+    id<MTLBuffer> var_l = alloc_shared(dev, off4 + m_var * m_var * 4u + pad);
+    id<MTLBuffer> var_d = alloc_shared(dev, off4 + m_var * 4u + pad);
+    build_test_chol(m_var, &rng, (float *)((uint8_t *)var_l.contents + off4));
+    float *vd_ptr = (float *)((uint8_t *)var_d.contents + off4);
     for (uint32_t i = 0u; i < m_var; i++) {
         vd_ptr[i] = 100.0f;
     }
-    size_t var_pnl_tot = off8 + (size_t)n_var * 4u + pad;
-    size_t var_sum_tot = off8 + 16u + pad;
+    size_t var_pnl_tot = off4 + (size_t)n_var * 4u + pad;
+    size_t var_sum_tot = off4 + 16u + pad;
     id<MTLBuffer> var_pnl = alloc_shared(dev, var_pnl_tot);
     id<MTLBuffer> var_sum = alloc_shared(dev, var_sum_tot);
     memset(var_pnl.contents, 0xA5, var_pnl_tot);
@@ -3510,54 +3510,54 @@ static void test_single_cb_encode_canaries(id<MTLDevice> dev,
     // Chain ALL 6 encoders into ONE command buffer!
     id<MTLCommandBuffer> cb = [q commandBuffer];
     CHECK(bm_gpu_fin_bsm_greeks_f32_encode(
-              gpu_ctx, (__bridge void *)cb, &bd, (__bridge void *)bsm_s, off8,
-              (__bridge void *)bsm_k, off8, (__bridge void *)bsm_r, off8, NULL,
-              0u, (__bridge void *)bsm_v, off8, (__bridge void *)bsm_t, off8,
-              NULL, 0u, (__bridge void *)bsm_out, off8) == BM_OK,
+              gpu_ctx, (__bridge void *)cb, &bd, (__bridge void *)bsm_s, off4,
+              (__bridge void *)bsm_k, off4, (__bridge void *)bsm_r, off4, NULL,
+              0u, (__bridge void *)bsm_v, off4, (__bridge void *)bsm_t, off4,
+              NULL, 0u, (__bridge void *)bsm_out, off4) == BM_OK,
           "encode 1 bsm");
     CHECK(bm_gpu_fin_implied_vol_f32_encode(
-              gpu_ctx, (__bridge void *)cb, &ivd, (__bridge void *)bsm_out, off8,
-              (__bridge void *)bsm_s, off8, (__bridge void *)bsm_k, off8,
-              (__bridge void *)bsm_r, off8, NULL, 0u, (__bridge void *)bsm_t,
-              off8, NULL, 0u, (__bridge void *)iv_out, off8,
+              gpu_ctx, (__bridge void *)cb, &ivd, (__bridge void *)bsm_out, off4,
+              (__bridge void *)bsm_s, off4, (__bridge void *)bsm_k, off4,
+              (__bridge void *)bsm_r, off4, NULL, 0u, (__bridge void *)bsm_t,
+              off4, NULL, 0u, (__bridge void *)iv_out, off4,
               (__bridge void *)iv_st, off1) == BM_OK,
           "encode 2 iv chained from bsm");
     CHECK(bm_gpu_fin_pde_1d_f32_encode(
-              gpu_ctx, (__bridge void *)cb, &pd, (__bridge void *)pde_c, off8,
-              (__bridge void *)pde_p, off8, (__bridge void *)pde_d, off8,
-              (__bridge void *)pde_g, off8) == BM_OK,
+              gpu_ctx, (__bridge void *)cb, &pd, (__bridge void *)pde_c, off4,
+              (__bridge void *)pde_p, off4, (__bridge void *)pde_d, off4,
+              (__bridge void *)pde_g, off4) == BM_OK,
           "encode 3 pde1d");
     CHECK(bm_gpu_fin_heston_adi_f32_encode(
-              gpu_ctx, (__bridge void *)cb, &hd, (__bridge void *)hes_c, off8,
-              (__bridge void *)hes_p, off8) == BM_OK,
+              gpu_ctx, (__bridge void *)cb, &hd, (__bridge void *)hes_c, off4,
+              (__bridge void *)hes_p, off4) == BM_OK,
           "encode 4 heston");
     CHECK(bm_gpu_fin_lsm_american_f32_encode(
               gpu_ctx, (__bridge void *)cb, &ld, (__bridge void *)lsm_sum,
-              off8) == BM_OK,
+              off4) == BM_OK,
           "encode 5 lsm");
     CHECK(bm_gpu_fin_portfolio_var_f32_encode(
-              gpu_ctx, (__bridge void *)cb, &vd, (__bridge void *)var_l, off8,
-              NULL, 0u, (__bridge void *)var_d, off8, NULL, 0u, NULL, 0u,
-              (__bridge void *)var_pnl, off8, (__bridge void *)var_sum,
-              off8) == BM_OK,
+              gpu_ctx, (__bridge void *)cb, &vd, (__bridge void *)var_l, off4,
+              NULL, 0u, (__bridge void *)var_d, off4, NULL, 0u, NULL, 0u,
+              (__bridge void *)var_pnl, off4, (__bridge void *)var_sum,
+              off4) == BM_OK,
           "encode 6 var");
     [cb commit];
     [cb waitUntilCompleted];
     CHECK(cb.status == MTLCommandBufferStatusCompleted, "single-CB status ok");
 
-    check_canaries(bsm_out, off8, bsm_out_bytes, bsm_out_tot, "bsm_out");
-    check_canaries(iv_out, off8, (size_t)n_bsm * 4u, iv_out_tot, "iv_out");
+    check_canaries(bsm_out, off4, bsm_out_bytes, bsm_out_tot, "bsm_out");
+    check_canaries(iv_out, off4, (size_t)n_bsm * 4u, iv_out_tot, "iv_out");
     check_canaries(iv_st, off1, (size_t)n_bsm, iv_st_tot, "iv_st");
-    check_canaries(pde_p, off8, (size_t)b_pde * 4u, pde_out_tot, "pde_p");
-    check_canaries(pde_d, off8, (size_t)b_pde * 4u, pde_out_tot, "pde_d");
-    check_canaries(pde_g, off8, (size_t)b_pde * 4u, pde_out_tot, "pde_g");
-    check_canaries(hes_p, off8, (size_t)b_hes * 4u, hes_out_tot, "hes_p");
-    check_canaries(lsm_sum, off8, 16u, lsm_out_tot, "lsm_sum");
-    check_canaries(var_pnl, off8, (size_t)n_var * 4u, var_pnl_tot, "var_pnl");
-    check_canaries(var_sum, off8, 16u, var_sum_tot, "var_sum");
+    check_canaries(pde_p, off4, (size_t)b_pde * 4u, pde_out_tot, "pde_p");
+    check_canaries(pde_d, off4, (size_t)b_pde * 4u, pde_out_tot, "pde_d");
+    check_canaries(pde_g, off4, (size_t)b_pde * 4u, pde_out_tot, "pde_g");
+    check_canaries(hes_p, off4, (size_t)b_hes * 4u, hes_out_tot, "hes_p");
+    check_canaries(lsm_sum, off4, 16u, lsm_out_tot, "lsm_sum");
+    check_canaries(var_pnl, off4, (size_t)n_var * 4u, var_pnl_tot, "var_pnl");
+    check_canaries(var_sum, off4, 16u, var_sum_tot, "var_sum");
 
     // Verify chained IV recovered exact 0.25 volatility from BSM output
-    const float *got_iv = (const float *)((const uint8_t *)iv_out.contents + off8);
+    const float *got_iv = (const float *)((const uint8_t *)iv_out.contents + off4);
     const uint8_t *got_st = (const uint8_t *)iv_st.contents + off1;
     for (uint32_t i = 0u; i < n_bsm; i++) {
         CHECK(got_st[i] == BM_FIN_IV_CONVERGED &&
@@ -3565,7 +3565,7 @@ static void test_single_cb_encode_canaries(id<MTLDevice> dev,
               "chained iv[%u]=%.6f", i, got_iv[i]);
     }
     const float *got_var =
-        (const float *)((const uint8_t *)var_sum.contents + off8);
+        (const float *)((const uint8_t *)var_sum.contents + off4);
     CHECK(got_var[1] >= got_var[0] && isfinite(got_var[0]),
           "chained var coherent");
 }

@@ -3965,6 +3965,20 @@ bm_status vs_fin_prepare(const vs_request *request, vs_pair *pair,
             }
             const size_t cb = (size_t)B * sizeof(bm_fin_pde1d_contract);
             const size_t ob = (size_t)B * sizeof(float);
+            size_t est = 0u, ref_b = 0u, sc_b = 0u;
+            if (mul_sz_ovf(cb, 2u, &est) || mul_sz_ovf(ob, 6u, &ref_b) ||
+                add_sz_ovf(est, ref_b, &est) ||
+                mul_sz_ovf((size_t)B, 3u * sizeof(double), &ref_b) ||
+                add_sz_ovf(est, ref_b, &est) ||
+                mul_sz_ovf((size_t)FIN_VS_GCD_PARTS * 5u,
+                           (size_t)n_s * sizeof(float), &sc_b) ||
+                add_sz_ovf(est, sc_b, &est) || est > FIN_VS_MAX_MEM_BYTES) {
+                snprintf(message, message_size,
+                         "%s: %ux%ux%u exceeds 6 GiB cap", request->name, B,
+                         n_s, n_t);
+                fin_vs_release(st);
+                return BM_ERR_RANGE;
+            }
             st->o_in0 = new_shared_buf(cb);
             st->o_out0 = new_shared_buf(ob);
             st->o_out1 = new_shared_buf(ob);
