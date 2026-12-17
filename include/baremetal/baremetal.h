@@ -77,5 +77,6 @@
 #include <baremetal/sph.h>
 #include <baremetal/mpm.h>
 #include <baremetal/astro.h>
+#include <baremetal/chem.h>
 
 #endif
