@@ -646,4 +646,13 @@ bm_status vs_gp_prepare(const vs_request *request, vs_pair *pair,
 bm_status vs_mesh_prepare(const vs_request *request, vs_pair *pair,
                           char *message, size_t message_size);
 
+// Whole-machine baremetal sparse-dense graph neural network cases (GCN SpMM
+// and multi-head SDDMM split across GPU and CPU, and GPU GraphSAGE, GATv2
+// forward and analytical backward, and segmented edge softmax) raced head to
+// head against Apple MPSGraph (L1/L0/exL1/exL0 + .ev), Accelerate (Sparse
+// BLAS, SparseMultiply, cblas_sgemm, vForce, vDSP), and zero-malloc 10-core
+// GCD baselines on Barabasi-Albert power-law graphs.
+bm_status vs_gnn_prepare(const vs_request *request, vs_pair *pair,
+                         char *message, size_t message_size);
+
 #endif

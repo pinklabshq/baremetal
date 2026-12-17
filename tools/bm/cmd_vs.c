@@ -456,6 +456,20 @@ typedef struct vs_case {
 #define MESH_GPU_IMPLICIT_SIZES "40962x50 163842x50 163842x100 655362x50"
 #define MESH_GPU_GEODESIC_SIZES "10242 40962 163842 655362"
 #define MESH_GPU_ARAP_SIZES "10242x10 40962x10 163842x10 163842x20"
+#define GNN_HETERO_SPMM_SIZES                                                  \
+    "65536x1048576x64 65536x1048576x128 131072x2097152x64 131072x2097152x128"
+#define GNN_GPU_SAGE_SIZES                                                     \
+    "32768x524288x128 65536x1048576x128 65536x1048576x256 131072x2097152x128"
+#define GNN_GPU_GATV2_FWD_SIZES                                                \
+    "16384x262144x8x32 32768x524288x8x32 65536x1048576x4x64 "                  \
+    "65536x1048576x8x32"
+#define GNN_GPU_GATV2_BWD_SIZES                                                \
+    "8192x131072x8x32 16384x262144x8x32 32768x524288x4x64 32768x524288x8x32"
+#define GNN_HETERO_SDDMM_SIZES                                                 \
+    "32768x1048576x8x32 65536x2097152x8x32 65536x2097152x8x64 "                \
+    "131072x4194304x8x32"
+#define GNN_GPU_EDGE_SOFTMAX_SIZES                                             \
+    "32768x1048576x8 65536x2097152x8 131072x4194304x8 131072x4194304x16"
 
 // One line per case. A case on another device brings its own prepare.
 static const vs_case cases[] = {
@@ -2297,6 +2311,42 @@ static const vs_case cases[] = {
      "zero-malloc 10-core GCD",
      "bm_gpu_mesh_arap_f32 (single-CB GPU polar-SVD + pinned-PCG ARAP)",
      MESH_GPU_ARAP_SIZES, "642x4", vs_mesh_prepare},
+    // Whole-machine baremetal sparse-dense graph neural networks (GCN SpMM,
+    // GraphSAGE, multi-head GATv2 forward and analytical backward, SDDMM,
+    // and segmented edge softmax) on Barabasi-Albert power-law graphs, raced
+    // against Apple MPSGraph gather/scatter (L1/L0/exL1/exL0 + .ev),
+    // Accelerate (Sparse BLAS, SparseMultiply, cblas_sgemm, vForce, vDSP),
+    // and zero-malloc 10-core GCD baselines.
+    {"gnn.hetero.spmm_gcn.f32",
+     "fastest passing single-device baseline (MPSGraph gather/scatter + .ev, "
+     "Accelerate Sparse BLAS / SparseMultiply, and 10-core GCD)",
+     "bm_gpu_gnn_spmm_f32 (HETERO GPU + 10-core NEON GCN_SYM)",
+     GNN_HETERO_SPMM_SIZES, "4096x65536x32", vs_gnn_prepare},
+    {"gpu.gnn.sage_layer.f32",
+     "fastest passing of MPSGraph (L1/L0/exL1/exL0 + .ev) and 10-core GCD / "
+     "Sparse BLAS aggregation + Accelerate cblas_sgemm",
+     "bm_gpu_gnn_sage_f32 (GPU fused MEAN + simdgroup-MMA + GELU)",
+     GNN_GPU_SAGE_SIZES, "4096x65536x64", vs_gnn_prepare},
+    {"gpu.gnn.gatv2_fwd.f32",
+     "fastest passing of MPSGraph (L1/L0/exL1/exL0 + .ev) and zero-malloc "
+     "10-core GCD / GCD + vForce",
+     "bm_gpu_gnn_gatv2_fwd_f32 (GPU online edge softmax, no [E,H,D])",
+     GNN_GPU_GATV2_FWD_SIZES, "2048x32768x4x16", vs_gnn_prepare},
+    {"gpu.gnn.gatv2_bwd.f32",
+     "fastest passing of MPSGraph (L1/L0/exL1/exL0 + .ev) and zero-malloc "
+     "10-core GCD / GCD + vForce",
+     "bm_gpu_gnn_gatv2_bwd_f32 (GPU analytical dQ/dK/dV/da)",
+     GNN_GPU_GATV2_BWD_SIZES, "2048x32768x4x16", vs_gnn_prepare},
+    {"gnn.hetero.sddmm.f32",
+     "fastest passing single-device baseline (MPSGraph + .ev and zero-malloc "
+     "10-core GCD / GCD + vDSP)",
+     "bm_gpu_gnn_sddmm_f32 (HETERO GPU + 10-core NEON multi-head SDDMM)",
+     GNN_HETERO_SDDMM_SIZES, "4096x131072x4x16", vs_gnn_prepare},
+    {"gpu.gnn.edge_softmax.f32",
+     "fastest passing of MPSGraph (L1/L0/exL1/exL0 + .ev) and zero-malloc "
+     "10-core GCD / GCD + vForce",
+     "bm_gpu_gnn_edge_softmax_f32 (GPU segmented multi-head edge softmax)",
+     GNN_GPU_EDGE_SOFTMAX_SIZES, "4096x131072x8", vs_gnn_prepare},
 };
 
 #define CASE_COUNT (sizeof cases / sizeof cases[0])
