@@ -317,7 +317,8 @@ if(NOT CMAKE_C_FLAGS MATCHES "-fsanitize" AND NOT BM_SANITIZE)
             $<TARGET_FILE:test_qsim> $<TARGET_FILE:test_fin>
             $<TARGET_FILE:test_robotics> $<TARGET_FILE:test_slam>
             $<TARGET_FILE:test_wavelet> $<TARGET_FILE:test_ode>
-            $<TARGET_FILE:test_rf> $<TARGET_FILE:test_gp>)
+            $<TARGET_FILE:test_rf> $<TARGET_FILE:test_gp>
+            $<TARGET_FILE:test_mesh>)
   set_tests_properties(sme_streaming_only PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 # The listings under tests/sme say the check itself works: it must reject SVE
@@ -1519,3 +1520,26 @@ target_link_libraries(test_gp PRIVATE
   "-framework Foundation")
 add_test(NAME gp_hw COMMAND test_gp hw)
 set_tests_properties(gp_hw PROPERTIES LABELS hw TIMEOUT 300)
+
+# Whole-machine discrete differential geometry and 3D triangle surface mesh
+# processing checks cover CSR/ring topology and parameter validation, pure-
+# double parity across all 6 operations (cotangent Laplacian, curvature,
+# Laplacian SpMV, Taubin and implicit smoothing, Crane Geodesics-in-Heat,
+# Sorkine-Alexa ARAP), exact analytical sphere curvatures and Gauss-Bonnet on
+# genus-0 sphere and genus-1 torus, symmetric zero-row-sum Laplacian, exact
+# spherical great-circle and planar Euclidean geodesic distance, ARAP SO(3)
+# orthogonality/det=+1, rigid-motion invariance E==0, monotonic energy decrease,
+# non-manifold/obtuse/minimal V=3 F=1 handling, and 4-thread CPU TSan stress
+# (non-hw); mesh_hw covers Metal GPU and HETERO parity, distinct non-finite vs
+# range summary codes, minimal and full-slot MTLStorageModePrivate matrices,
+# extreme 0.01/0.99 hetero splits with 66-call periodic recalibration, single-CB
+# 6-op encode chaining with 0xA5 guard canaries at off4=4u, and 4-caller
+# shared-handle GPU/HETERO/_encode TSan concurrency stress.
+bm_add_test(test_mesh SOURCES test_mesh.m)
+target_compile_options(test_mesh PRIVATE
+  $<$<COMPILE_LANGUAGE:OBJC>:-fobjc-arc>)
+target_link_libraries(test_mesh PRIVATE
+  "-framework Metal"
+  "-framework Foundation")
+add_test(NAME mesh_hw COMMAND test_mesh hw)
+set_tests_properties(mesh_hw PROPERTIES LABELS hw TIMEOUT 300)
