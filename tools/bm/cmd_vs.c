@@ -422,6 +422,13 @@ typedef struct vs_case {
 #define SLAM_HETERO_BA_SIZES                                                   \
     "256x16384x262144 512x32768x524288 1024x65536x1048576 2048x131072x2097152"
 #define SLAM_GPU_PGO_SIZES "2048x8192 8192x32768 16384x65536 32768x131072"
+#define WAVELET_HETERO_1D_SIZES "4096x4096 8192x4096 16384x4096 4096x16384"
+#define WAVELET_GPU_2D_SIZES "1024x1024 2048x2048 4096x4096 8192x4096"
+#define WAVELET_HETERO_2D_BATCH_SIZES                                          \
+    "16x1024x1024 32x1024x1024 64x1024x1024 16x2048x2048"
+#define WAVELET_HETERO_3D_SIZES "128x128x128 256x256x128 256x256x256 512x256x256"
+#define WAVELET_GPU_DENOISE_SIZES "1024x1024 2048x2048 4096x4096 8192x4096"
+#define WAVELET_GPU_CSMRI_SIZES "256x256x40 512x512x40 1024x1024x30 16x256x256x30"
 
 // One line per case. A case on another device brings its own prepare.
 static const vs_case cases[] = {
@@ -2091,6 +2098,40 @@ static const vs_case cases[] = {
      "zero-malloc GCD SE(3) PGO",
      "bm_gpu_slam_pgo_lm_f32 (single-CB GPU SE(3) Pose-Graph LM + BJ-PCG)",
      SLAM_GPU_PGO_SIZES, "512x2048", vs_slam_prepare},
+    // Whole-machine baremetal multi-level 1D/2D/3D lifting-scheme DWT/IDWT,
+    // single-CB 2D wavelet denoising, and single-CB FISTA CS-MRI reconstruction
+    // cases against Apple MPSGraph (L1/L0/exL1/exL0 + .ev), Accelerate vDSP,
+    // and 10-core zero-malloc GCD baselines.
+    {"wavelet.hetero.dwt1d_cdf97.f32",
+     "fastest passing of MPSGraph 4-level CDF-9/7 (L1/L0/exL1/exL0 + .ev) "
+     "and 10-core vDSP/GCD",
+     "bm_gpu_wavelet_dwt_1d_f32 (HETERO Metal + 10-core NEON CDF-9/7)",
+     WAVELET_HETERO_1D_SIZES, "256x1024", vs_wavelet_prepare},
+    {"gpu.wavelet.dwt2d_cdf97.f32",
+     "fastest passing of MPSGraph 4-level 2D CDF-9/7 (L1/L0/exL1/exL0 + .ev) "
+     "and 10-core vDSP/GCD",
+     "bm_gpu_wavelet_dwt_2d_f32 (fused 32x64 tile Metal CDF-9/7)",
+     WAVELET_GPU_2D_SIZES, "256x256", vs_wavelet_prepare},
+    {"wavelet.hetero.dwt2d_batch.f32",
+     "fastest passing single-device baseline (MPSGraph L1/L0/exL1/exL0 + .ev "
+     "and 10-core vDSP/GCD)",
+     "bm_gpu_wavelet_dwt_2d_f32 (HETERO Metal + 10-core NEON batched 2D)",
+     WAVELET_HETERO_2D_BATCH_SIZES, "4x256x256", vs_wavelet_prepare},
+    {"wavelet.hetero.dwt3d_cdf53.f32",
+     "fastest passing of MPSGraph 3-level 3D CDF-5/3 (L1/L0/exL1/exL0 + .ev) "
+     "and 10-core vDSP/GCD",
+     "bm_gpu_wavelet_dwt_3d_f32 (HETERO Z/Y-slab Metal + 10-core NEON 3D)",
+     WAVELET_HETERO_3D_SIZES, "32x32x32", vs_wavelet_prepare},
+    {"gpu.wavelet.denoise2d.f32",
+     "fastest passing of MPSGraph MAD+VisuShrink denoise (L1/L0/exL1/exL0 + "
+     ".ev) and 10-core vDSP/GCD",
+     "bm_gpu_wavelet_denoise_2d_f32 (single-CB Metal radix-MAD denoiser)",
+     WAVELET_GPU_DENOISE_SIZES, "256x256", vs_wavelet_prepare},
+    {"gpu.wavelet.cs_mri.f32",
+     "fastest passing of MPSGraph FFT+FISTA (L1/L0/exL1/exL0 + .ev) and "
+     "10-core vDSP_fft/GCD",
+     "bm_gpu_wavelet_cs_mri_f32 (single-CB Metal FISTA CS-MRI)",
+     WAVELET_GPU_CSMRI_SIZES, "64x64x20", vs_wavelet_prepare},
 };
 
 #define CASE_COUNT (sizeof cases / sizeof cases[0])

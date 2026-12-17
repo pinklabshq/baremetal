@@ -602,4 +602,12 @@ bm_status vs_robotics_prepare(const vs_request *request, vs_pair *pair,
 bm_status vs_slam_prepare(const vs_request *request, vs_pair *pair,
                           char *message, size_t message_size);
 
+// Whole-machine baremetal multi-level 1D/2D/3D lifting-scheme DWT/IDWT
+// (CDF 9/7 and CDF 5/3), single-CB 2D wavelet denoising (MAD + VisuShrink),
+// and single-CB FISTA compressive-sensing MRI reconstruction cases raced head
+// to head against Apple MPSGraph (L1/L0/exL1/exL0 + .ev), Accelerate vDSP
+// (vDSP_fft_zipt / vDSP_vsma / vDSP_vsort), and zero-malloc 10-core GCD.
+bm_status vs_wavelet_prepare(const vs_request *request, vs_pair *pair,
+                             char *message, size_t message_size);
+
 #endif
