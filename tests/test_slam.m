@@ -1958,6 +1958,63 @@ static void test_hw_all_pillars_parity(id<MTLDevice> dev, id<MTLCommandQueue> q)
             CHECK(prl < 1e-4, "hw ba %s pose gt recovery (rel_l2=%.3e)", mnames[m], prl);
             CHECK(xrl < 1e-4, "hw ba %s point gt recovery (rel_l2=%.3e)", mnames[m], xrl);
         }
+
+        // Regression test: single-CB GPU BA early convergence via cost_rtol must
+        // commit the converged step once and not re-retract poses on remaining
+        // unrolled LM iterations. Add 0.5 px measurement noise so the minimum
+        // cost is strictly positive (~250) and rel_dec <= cost_rtol deterministically
+        // triggers early exit well before max_lm_iters.
+        {
+            bm_slam_ba_desc ed = sc.desc;
+            ed.flags = 0u; // allow early exit via cost_rtol
+            ed.max_lm_iters = 10u;
+            ed.cost_rtol = 0.05f;
+            float *uv_noisy = (float *)malloc((size_t)no * 2u * sizeof(float));
+            float *cpu_p = (float *)malloc((size_t)ed.n_cams * 48u);
+            float *cpu_x = (float *)malloc((size_t)ed.n_pts * 12u);
+            CHECK(uv_noisy != NULL && cpu_p != NULL && cpu_x != NULL,
+                  "hw ba early-rtol alloc");
+            rng_state nrng = {0x125109ull};
+            for (size_t i = 0; i < (size_t)no * 2u; i++) {
+                uv_noisy[i] = sc.obs_uv[i] + (float)rng_sym(&nrng, 0.5);
+            }
+            id<MTLBuffer> uvn_b = mk_sh(dev, uv_noisy, (size_t)no * 8u);
+            bm_slam_ba_info cinfo, ginfo;
+            CHECK(bm_cpu_slam_ba_lm_f32(&ed, sc.poses_init, sc.pts_init,
+                                        sc.obs_cam, sc.obs_pt, uv_noisy,
+                                        cpu_p, cpu_x, NULL, &cinfo) == BM_OK,
+                  "hw ba early-rtol cpu ok");
+            CHECK(bm_gpu_slam_ba_lm_f32(
+                      c_gpu, &ed, (__bridge void *)pin, (__bridge void *)xin,
+                      (__bridge void *)ocb, (__bridge void *)opb,
+                      (__bridge void *)uvn_b, (__bridge void *)pout,
+                      (__bridge void *)xout, NULL, &ginfo) == BM_OK,
+                  "hw ba early-rtol gpu ok");
+            CHECK(cinfo.converged == 1 && cinfo.lm_iters < ed.max_lm_iters,
+                  "hw ba early-rtol cpu exited early (conv=%d iters=%u/%u)",
+                  cinfo.converged, cinfo.lm_iters, ed.max_lm_iters);
+            CHECK(ginfo.converged == 1 && ginfo.lm_iters < ed.max_lm_iters,
+                  "hw ba early-rtol gpu exited early (conv=%d iters=%u/%u)",
+                  ginfo.converged, ginfo.lm_iters, ed.max_lm_iters);
+            double cf_gpu = 0.0, rmse_gpu = 0.0;
+            ref_reproj_jac_f64(&rd, (const float *)pout.contents,
+                               (const float *)xout.contents, sc.obs_cam,
+                               sc.obs_pt, uv_noisy, res_d, NULL, NULL, NULL,
+                               &cf_gpu, &rmse_gpu);
+            CHECK(fabs(ginfo.cost_final - cf_gpu) <= 1e-3 + 1e-3 * cf_gpu,
+                  "hw ba early-rtol cost matches output (info=%.6e true=%.6e)",
+                  ginfo.cost_final, cf_gpu);
+            CHECK(rel_l2_f32((const float *)pout.contents, cpu_p,
+                             (size_t)ed.n_cams * 12u, NULL) < 1e-3,
+                  "hw ba early-rtol pose parity vs cpu");
+            CHECK(rel_l2_f32((const float *)xout.contents, cpu_x,
+                             (size_t)ed.n_pts * 3u, NULL) < 1e-3,
+                  "hw ba early-rtol point parity vs cpu");
+            free(uv_noisy);
+            free(cpu_p);
+            free(cpu_x);
+        }
+
         bm_gpu_slam_set_split(c_het, 0.0f);
         free(res_d);
         syn_ba_free(&sc);

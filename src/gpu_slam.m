@@ -300,6 +300,7 @@ typedef struct gpu_ba_state {
     uint32_t ind_trial_obs[4];// off 272
     uint32_t ind_commit_c[4]; // off 288
     uint32_t ind_commit_p[4]; // off 304
+    uint32_t ind_retract_c[4];// off 320
 } gpu_ba_state;
 
 typedef struct gpu_pgo_p {
@@ -406,6 +407,7 @@ static NSString *slam_metal_source(void)
         "    uint ind_pcg_pt[4]; uint ind_pcg_cam[4]; uint ind_pcg_vec[4];\n"
         "    uint ind_pcg_1[4]; uint ind_trial_obs[4];\n"
         "    uint ind_commit_c[4]; uint ind_commit_p[4];\n"
+        "    uint ind_retract_c[4];\n"
         "};\n"
         "struct PgoP {\n"
         "    uint n_poses; uint n_edges; uint n_fixed; uint loss;\n"
@@ -1165,6 +1167,7 @@ static NSString *slam_metal_source(void)
         "    st->ind_pcg_vec[0] = 0u; st->ind_pcg_1[0] = 0u;\n"
         "    st->ind_trial_obs[0] = 0u;\n"
         "    st->ind_commit_c[0] = 0u; st->ind_commit_p[0] = 0u;\n"
+        "    st->ind_retract_c[0] = 0u;\n"
         "}\n"
         "static inline void ba_set_pcg_ind(device BaState *st, constant BaP &P, bool en) {\n"
         "    uint cvec = (P.n_cams + SLAM_RED_TG - 1u) / SLAM_RED_TG;\n"
@@ -1183,6 +1186,7 @@ static NSString *slam_metal_source(void)
         "    st->ind_trial_obs[0] = active ? P.n_red_obs : 0u;\n"
         "    st->ind_commit_c[0] = active ? ((P.n_cams + 255u) / 256u) : 0u;\n"
         "    st->ind_commit_p[0] = active ? ((P.n_pts + 255u) / 256u) : 0u;\n"
+        "    st->ind_retract_c[0] = active ? ((P.n_cams + 255u) / 256u) : 0u;\n"
         "    ba_set_pcg_ind(st, P, false);\n"
         "}\n"
         "kernel void slam_ba_init_state(device BaState *st [[buffer(0)]],\n"
@@ -1210,6 +1214,7 @@ static NSString *slam_metal_source(void)
         "    st->ind_trial_obs[1]=1u; st->ind_trial_obs[2]=1u; st->ind_trial_obs[3]=0u;\n"
         "    st->ind_commit_c[1]=1u; st->ind_commit_c[2]=1u; st->ind_commit_c[3]=0u;\n"
         "    st->ind_commit_p[1]=1u; st->ind_commit_p[2]=1u; st->ind_commit_p[3]=0u;\n"
+        "    st->ind_retract_c[1]=1u; st->ind_retract_c[2]=1u; st->ind_retract_c[3]=0u;\n"
         "    ba_set_iter_ind(st, P, true, true);\n"
         "}\n"
         "kernel void slam_ba_copy_check_f32(\n"
@@ -1997,6 +2002,7 @@ static NSString *slam_metal_source(void)
         "    device BaState *st [[buffer(7)]],\n"
         "    constant BaP &P [[buffer(8)]],\n"
         "    uint gid [[thread_position_in_grid]]) {\n"
+        "    if (st->lm_converged != 0u) return;\n"
         "    if (gid == 0u) st->trial_err = 0u;\n"
         "    if (gid >= P.n_cams) return;\n"
         "    const device float *po = poses + (ulong)gid * 12ul;\n"
@@ -3832,9 +3838,9 @@ static bm_status check_ba_psos(slam_gpu_cache *c)
     if (st == BM_OK) st = check_pso_tg(c->scan_top, 256u);
     if (st == BM_OK) st = check_pso_tg(c->scan_add, 256u);
     if (st == BM_OK) st = check_pso_tg(c->ba_init_state, 1u);
-    if (st == BM_OK) st = check_pso_tg(c->ba_copy_check, 1u);
-    if (st == BM_OK) st = check_pso_tg(c->ba_count_csr, 1u);
-    if (st == BM_OK) st = check_pso_tg(c->ba_scatter_csr, 1u);
+    if (st == BM_OK) st = check_pso_tg(c->ba_copy_check, 256u);
+    if (st == BM_OK) st = check_pso_tg(c->ba_count_csr, 256u);
+    if (st == BM_OK) st = check_pso_tg(c->ba_scatter_csr, 256u);
     if (st == BM_OK) st = check_pso_tg(c->ba_check_setup, 1u);
     if (st == BM_OK) st = check_pso_tg(c->ba_lin_cam, SLAM_BA_CAM_TG);
     if (st == BM_OK) st = check_pso_tg(c->ba_lin_pt, SLAM_BA_PT_TG);
@@ -3849,7 +3855,7 @@ static bm_status check_ba_psos(slam_gpu_cache *c)
     if (st == BM_OK) st = check_pso_tg(c->ba_pcg_beta, SLAM_RED_TG);
     if (st == BM_OK) st = check_pso_tg(c->ba_pcg_upd_p, SLAM_RED_TG);
     if (st == BM_OK) st = check_pso_tg(c->ba_backsub_pt, SLAM_BA_PT_TG);
-    if (st == BM_OK) st = check_pso_tg(c->ba_retract_cam, 1u);
+    if (st == BM_OK) st = check_pso_tg(c->ba_retract_cam, 256u);
     if (st == BM_OK) st = check_pso_tg(c->ba_trial_cost, SLAM_RED_TG);
     if (st == BM_OK) st = check_pso_tg(c->ba_lm_decide, SLAM_RED_TG);
     if (st == BM_OK) st = check_pso_tg(c->ba_commit, 256u);
@@ -3864,10 +3870,11 @@ static bm_status check_pgo_psos(slam_gpu_cache *c)
     if (st == BM_OK) st = check_pso_tg(c->scan_blocks, 256u);
     if (st == BM_OK) st = check_pso_tg(c->scan_top, 256u);
     if (st == BM_OK) st = check_pso_tg(c->scan_add, 256u);
+    if (st == BM_OK) st = check_pso_tg(c->ba_copy_check, 256u);
     if (st == BM_OK) st = check_pso_tg(c->pgo_init_state, 1u);
-    if (st == BM_OK) st = check_pso_tg(c->pgo_check_arr, 1u);
-    if (st == BM_OK) st = check_pso_tg(c->pgo_count_csr, 1u);
-    if (st == BM_OK) st = check_pso_tg(c->pgo_scatter_csr, 1u);
+    if (st == BM_OK) st = check_pso_tg(c->pgo_check_arr, 256u);
+    if (st == BM_OK) st = check_pso_tg(c->pgo_count_csr, 256u);
+    if (st == BM_OK) st = check_pso_tg(c->pgo_scatter_csr, 256u);
     if (st == BM_OK) st = check_pso_tg(c->pgo_check_setup, 1u);
     if (st == BM_OK) st = check_pso_tg(c->pgo_edge_lin, SLAM_PGO_TG);
     if (st == BM_OK) st = check_pso_tg(c->pgo_node_assemble, SLAM_PGO_TG);
@@ -4347,7 +4354,7 @@ static void encode_ba_core(
         [enc setBuffer:st_b offset:0u atIndex:7];
         [enc setBytes:&bp length:sizeof bp atIndex:8];
         [enc dispatchThreadgroupsWithIndirectBuffer:st_b
-                               indirectBufferOffset:offsetof(gpu_ba_state, ind_commit_c)
+                               indirectBufferOffset:offsetof(gpu_ba_state, ind_retract_c)
                               threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
 
         [enc setComputePipelineState:c->ba_trial_cost];
@@ -5271,7 +5278,9 @@ bm_status bm_gpu_slam_imu_preint_f32(
                 }
                 const uint64_t gpu_wall = bm_cpu_now_ns() - t0;
                 const uint32_t gef =
-                    *(const uint32_t *)sc->_sh[SLAM_SC_SH_STATE].contents;
+                    gst == BM_OK
+                        ? *(const uint32_t *)sc->_sh[SLAM_SC_SH_STATE].contents
+                        : 0u;
                 if (gst == BM_OK && cst == BM_OK && gef == 0u) {
                     hetero_record(ctx, SLAM_OP_IMU, key, (double)g_b,
                                   (double)(desc->batch - g_b), t_commit_up, cb,
@@ -5493,11 +5502,15 @@ bm_status bm_gpu_slam_reproj_jac_f32(
                 }
                 const uint64_t gpu_wall = bm_cpu_now_ns() - t0;
                 const uint32_t gef =
-                    *(const uint32_t *)sc->_sh[SLAM_SC_SH_STATE].contents;
+                    gst == BM_OK
+                        ? *(const uint32_t *)sc->_sh[SLAM_SC_SH_STATE].contents
+                        : 0u;
                 const float *gsum =
-                    (const float *)((const uint8_t *)
-                                        sc->_sh[SLAM_SC_SH_STATE].contents +
-                                    16u);
+                    gst == BM_OK
+                        ? (const float *)((const uint8_t *)
+                                              sc->_sh[SLAM_SC_SH_STATE].contents +
+                                          16u)
+                        : NULL;
                 if (gst == BM_OK && cst == BM_OK && gef == 0u) {
                     hetero_record(ctx, SLAM_OP_REPROJ, key, (double)g_o,
                                   (double)(desc->n_obs - g_o), t_commit_up, cb,

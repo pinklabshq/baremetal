@@ -2790,15 +2790,20 @@ static void slamvs_release(void *vstate)
 }
 
 // Synthetic realistic multi-view BA/Reproj generator
-static void gen_multiview_scene(uint32_t nc, uint32_t nf, uint32_t np,
-                                uint32_t no, bm_slam_intrinsics intr,
-                                float *poses_out, float *pts_out,
-                                uint32_t *oc_out, uint32_t *op_out,
-                                float *uv_out, uint64_t seed)
+static int gen_multiview_scene(uint32_t nc, uint32_t nf, uint32_t np,
+                               uint32_t no, bm_slam_intrinsics intr,
+                               float *poses_out, float *pts_out,
+                               uint32_t *oc_out, uint32_t *op_out,
+                               float *uv_out, uint64_t seed)
 {
     uint64_t rng = seed;
     float *poses_gt = (float *)malloc((size_t)nc * 12u * sizeof(float));
     float *pts_gt = (float *)malloc((size_t)np * 3u * sizeof(float));
+    if (poses_gt == NULL || pts_gt == NULL) {
+        free(poses_gt);
+        free(pts_gt);
+        return 0;
+    }
     for (uint32_t c = 0; c < nc; c++) {
         double ang = (2.0 * M_PI * (double)c) / (double)nc;
         double elev = 0.2 * sin(3.0 * ang);
@@ -2862,15 +2867,17 @@ static void gen_multiview_scene(uint32_t nc, uint32_t nf, uint32_t np,
         uv_out[2u * (size_t)k + 1u] = (float)((double)intr.fy * yd + (double)intr.cy);
     }
     free(poses_gt); free(pts_gt);
+    return 1;
 }
 
 // Synthetic realistic 3D loop-closed pose graph generator
-static void gen_pgo_graph(uint32_t np, uint32_t ne, uint32_t nf,
-                          float *poses_init, uint32_t *ei, uint32_t *ej,
-                          float *emeas, float *einfo, uint64_t seed)
+static int gen_pgo_graph(uint32_t np, uint32_t ne, uint32_t nf,
+                         float *poses_init, uint32_t *ei, uint32_t *ej,
+                         float *emeas, float *einfo, uint64_t seed)
 {
     uint64_t rng = seed;
     float *poses_gt = (float *)malloc((size_t)np * 12u * sizeof(float));
+    if (poses_gt == NULL) return 0;
     for (uint32_t i = 0; i < np; i++) {
         double a = (2.0 * M_PI * (double)i) / (double)np;
         double xi[6] = {0.2 * sin(2.0 * a), 0.15 * cos(3.0 * a), a,
@@ -2916,6 +2923,7 @@ static void gen_pgo_graph(uint32_t np, uint32_t ne, uint32_t nf,
             for (int c = r; c < 6; c++) pk[idx++] = (r == c) ? diag[r] : 0.0f;
     }
     free(poses_gt);
+    return 1;
 }
 
 static int check_ba_solution(const bm_slam_ba_desc *desc, const float *poses_in,
@@ -3146,9 +3154,13 @@ bm_status vs_slam_prepare(const vs_request *request, vs_pair *pair,
             snprintf(message, message_size, "OOM allocating Reproj buffers");
             slamvs_release(st); return BM_ERR_MEMORY;
         }
-        gen_multiview_scene(nc, 2u, np, (uint32_t)no, intr, st->h_poses,
-                            st->h_pts, st->h_oc, st->h_op, st->h_uv,
-                            0x51A302ull ^ no);
+        if (!gen_multiview_scene(nc, 2u, np, (uint32_t)no, intr, st->h_poses,
+                                 st->h_pts, st->h_oc, st->h_op, st->h_uv,
+                                 0x51A302ull ^ no)) {
+            free(ref_a); free(ref_b); free(ref_c); free(ref_d);
+            snprintf(message, message_size, "OOM generating Reproj scene");
+            slamvs_release(st); return BM_ERR_MEMORY;
+        }
         memcpy(st->b_poses.contents, st->h_poses, (size_t)nc * 48u);
         memcpy(st->b_pts.contents, st->h_pts, (size_t)np * 12u);
         memcpy(st->b_oc.contents, st->h_oc, (size_t)no * 4u);
@@ -3206,9 +3218,12 @@ bm_status vs_slam_prepare(const vs_request *request, vs_pair *pair,
             snprintf(message, message_size, "OOM allocating BA buffers");
             slamvs_release(st); return BM_ERR_MEMORY;
         }
-        gen_multiview_scene((uint32_t)nc, 2u, (uint32_t)np, (uint32_t)no, intr,
-                            st->h_poses, st->h_pts, st->h_oc, st->h_op,
-                            st->h_uv, 0x51A303ull ^ no);
+        if (!gen_multiview_scene((uint32_t)nc, 2u, (uint32_t)np, (uint32_t)no,
+                                 intr, st->h_poses, st->h_pts, st->h_oc,
+                                 st->h_op, st->h_uv, 0x51A303ull ^ no)) {
+            snprintf(message, message_size, "OOM generating BA scene");
+            slamvs_release(st); return BM_ERR_MEMORY;
+        }
         memcpy(st->b_poses.contents, st->h_poses, (size_t)nc * 48u);
         memcpy(st->b_pts.contents, st->h_pts, (size_t)np * 12u);
         memcpy(st->b_oc.contents, st->h_oc, (size_t)no * 4u);
@@ -3269,8 +3284,11 @@ bm_status vs_slam_prepare(const vs_request *request, vs_pair *pair,
             snprintf(message, message_size, "OOM allocating PGO buffers");
             slamvs_release(st); return BM_ERR_MEMORY;
         }
-        gen_pgo_graph((uint32_t)np, (uint32_t)ne, 1u, st->h_poses, st->h_ei,
-                      st->h_ej, st->h_em, st->h_einf, 0x51A304ull ^ ne);
+        if (!gen_pgo_graph((uint32_t)np, (uint32_t)ne, 1u, st->h_poses, st->h_ei,
+                           st->h_ej, st->h_em, st->h_einf, 0x51A304ull ^ ne)) {
+            snprintf(message, message_size, "OOM generating PGO graph");
+            slamvs_release(st); return BM_ERR_MEMORY;
+        }
         memcpy(st->b_poses.contents, st->h_poses, (size_t)np * 48u);
         memcpy(st->b_ei.contents, st->h_ei, (size_t)ne * 4u);
         memcpy(st->b_ej.contents, st->h_ej, (size_t)ne * 4u);
