@@ -4702,6 +4702,8 @@ struct bm_gpu_ode {
     ode_gpu_cache *cache;
     BmOdeScratch *sync_scratch;
     BmOdeScratchPool *encode_pool;
+    double *het_dw64;
+    size_t het_dw64_cap;
     float user_split_frac;
     ode_hetero_state hetero[ODE_OP_COUNT];
     pthread_mutex_t lock;
@@ -4829,14 +4831,17 @@ static uint64_t measure_gpu_launch_ns(id<MTLCommandBuffer> cb, uint64_t wall,
 
 static void hetero_record(bm_gpu_ode *eng, int op, uint64_t key,
                           double gpu_work, double cpu_work, uint64_t gpu_ns,
-                          uint64_t cpu_ns, uint64_t launch_ns)
+                          uint64_t cpu_ns, uint64_t launch_ns,
+                          int used_wait_ts)
 {
     if (eng->user_split_frac > 0.0f) return;
     ode_hetero_state *tr = &eng->hetero[op];
     if (tr->key != key) return;
-    update_rate(&tr->gpu_rate, gpu_work, gpu_ns);
-    update_rate(&tr->cpu_rate, cpu_work, cpu_ns);
-    if (launch_ns > 0ull) update_latency(&tr->gpu_launch_ns, launch_ns);
+    if (used_wait_ts && gpu_ns > 0ull) {
+        update_rate(&tr->gpu_rate, gpu_work, gpu_ns);
+        update_rate(&tr->cpu_rate, cpu_work, cpu_ns);
+        if (launch_ns > 0ull) update_latency(&tr->gpu_launch_ns, launch_ns);
+    }
     tr->calls++;
     tr->recal = (tr->calls > 0u && (tr->calls & 63u) == 0u) ? 1u : 0u;
 }
@@ -4937,6 +4942,9 @@ void bm_gpu_ode_free(bm_gpu_ode *ctx)
     if (ctx == NULL) return;
     @autoreleasepool {
         pthread_mutex_destroy(&ctx->lock);
+        free(ctx->het_dw64);
+        ctx->het_dw64 = NULL;
+        ctx->het_dw64_cap = 0u;
         ctx->sync_scratch = nil;
         ctx->encode_pool = nil;
         ctx->event = nil;
@@ -5040,6 +5048,7 @@ static bm_status encode_rk45_sc(
         0.0f};
     id<MTLBuffer> sink = sc->_priv[ODE_SC_PRIV_SINK];
     id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+    if (enc == nil) return BM_ERR_METAL;
     encode_zero_u32_in(enc, c, sc->_priv[ODE_SC_PRIV_ERR], 1u);
     encode_zero_u32_in(enc, c, sc->_priv[ODE_SC_PRIV_CNT], 4u);
     [enc setComputePipelineState:pso];
@@ -5162,6 +5171,7 @@ static bm_status encode_stiff_sc(
         0.0f};
     id<MTLBuffer> sink = sc->_priv[ODE_SC_PRIV_SINK];
     id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+    if (enc == nil) return BM_ERR_METAL;
     encode_zero_u32_in(enc, c, sc->_priv[ODE_SC_PRIV_ERR], 1u);
     encode_zero_u32_in(enc, c, sc->_priv[ODE_SC_PRIV_CNT], 4u);
     [enc setComputePipelineState:pso];
@@ -5612,6 +5622,7 @@ static bm_status encode_adjoint_sc(
         0u};
     id<MTLBuffer> sink = sc->_priv[ODE_SC_PRIV_SINK];
     id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+    if (enc == nil) return BM_ERR_METAL;
     encode_zero_u32_in(enc, c, sc->_priv[ODE_SC_PRIV_ERR], 1u);
 
     [enc setComputePipelineState:pso];
@@ -5714,6 +5725,7 @@ static bm_status encode_sde_sc(
                         sqrtf(dt)};
     id<MTLBuffer> sink = sc->_priv[ODE_SC_PRIV_SINK];
     id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+    if (enc == nil) return BM_ERR_METAL;
     encode_zero_u32_in(enc, c, sc->_priv[ODE_SC_PRIV_ERR], 1u);
 
     [enc setComputePipelineState:pso];
@@ -6258,12 +6270,16 @@ bm_status bm_gpu_ode_rk45_f32(bm_gpu_ode *ctx, void *y0_ptr, void *sp_ptr,
                     gcs = (uint32_t)f64_to_u64_nearest((double)stat[2]);
                 }
                 bm_status fst = merge_err(gst, cst);
-                if (cal_wait && fst == BM_OK && gpu_ns > 0.0) {
-                    uint64_t lns = measure_gpu_launch_ns(
-                        cb, wall, (uint64_t)gpu_ns, cpu_ns);
+                if (fst == BM_OK) {
+                    const int used_wait_ts = (sig == 0ull);
+                    uint64_t lns =
+                        (used_wait_ts && gpu_ns > 0.0)
+                            ? measure_gpu_launch_ns(cb, wall, (uint64_t)gpu_ns,
+                                                    cpu_ns)
+                            : 0ull;
                     hetero_record(ctx, ODE_OP_RK45, key, (double)g,
                                   (double)(params->batch - g),
-                                  (uint64_t)gpu_ns, cpu_ns, lns);
+                                  (uint64_t)gpu_ns, cpu_ns, lns, used_wait_ts);
                 }
                 if (fst == BM_OK && info != NULL) {
                     memset(info, 0, sizeof *info);
@@ -6482,12 +6498,16 @@ bm_status bm_gpu_ode_stiff_f32(bm_gpu_ode *ctx, void *y0_ptr, void *sp_ptr,
                     gcs = (uint32_t)f64_to_u64_nearest((double)stat[2]);
                 }
                 bm_status fst = merge_err(gst, cst);
-                if (cal_wait && fst == BM_OK && gpu_ns > 0.0) {
-                    uint64_t lns = measure_gpu_launch_ns(
-                        cb, wall, (uint64_t)gpu_ns, cpu_ns);
+                if (fst == BM_OK) {
+                    const int used_wait_ts = (sig == 0ull);
+                    uint64_t lns =
+                        (used_wait_ts && gpu_ns > 0.0)
+                            ? measure_gpu_launch_ns(cb, wall, (uint64_t)gpu_ns,
+                                                    cpu_ns)
+                            : 0ull;
                     hetero_record(ctx, ODE_OP_STIFF, key, (double)g,
                                   (double)(params->batch - g),
-                                  (uint64_t)gpu_ns, cpu_ns, lns);
+                                  (uint64_t)gpu_ns, cpu_ns, lns, used_wait_ts);
                 }
                 if (fst == BM_OK && info != NULL) {
                     memset(info, 0, sizeof *info);
@@ -6641,15 +6661,20 @@ bm_status bm_gpu_ode_adjoint_f32(bm_gpu_ode *ctx, void *z0_ptr, void *tgt_ptr,
             const uint32_t g =
                 compute_aligned_gpu_count(params->batch, align, frac);
             if (g > 0u && g < params->batch) {
-                // Pre-allocate host scratch BEFORE creating/encoding CB!
-                double *cpu_dw64 = (double *)malloc(np * sizeof(double));
-                if (cpu_dw64 == NULL) {
-                    pthread_mutex_unlock(&ctx->lock);
-                    return BM_ERR_MEMORY;
+                // Pre-allocate cached host scratch BEFORE creating/encoding CB!
+                if (ctx->het_dw64_cap < np) {
+                    double *nd = (double *)realloc(ctx->het_dw64,
+                                                   np * sizeof(double));
+                    if (nd == NULL) {
+                        pthread_mutex_unlock(&ctx->lock);
+                        return BM_ERR_MEMORY;
+                    }
+                    ctx->het_dw64 = nd;
+                    ctx->het_dw64_cap = np;
                 }
+                double *cpu_dw64 = ctx->het_dw64;
                 id<MTLCommandBuffer> cb = [ctx->queue commandBuffer];
                 if (cb == nil) {
-                    free(cpu_dw64);
                     pthread_mutex_unlock(&ctx->lock);
                     return BM_ERR_METAL;
                 }
@@ -6658,7 +6683,6 @@ bm_status bm_gpu_ode_adjoint_f32(bm_gpu_ode *ctx, void *z0_ptr, void *tgt_ptr,
                     0u, dz0_buf, 0u, dw_buf, 0u, nil, 0u,
                     sc->_sh[ODE_SC_SH_STAT], 0u, params, 0u, g);
                 if (st != BM_OK) {
-                    free(cpu_dw64);
                     pthread_mutex_unlock(&ctx->lock);
                     return st;
                 }
@@ -6707,29 +6731,40 @@ bm_status bm_gpu_ode_adjoint_f32(bm_gpu_ode *ctx, void *z0_ptr, void *tgt_ptr,
                 bm_status fst = merge_err(gst, cst);
                 if (fst == BM_OK) {
                     float *dw_out = (float *)dw_buf.contents;
+                    int nonfin = 0;
                     for (size_t k = 0u; k < np; k++) {
-                        dw_out[k] = (float)((double)dw_out[k] + cpu_dw64[k]);
+                        float v = (float)((double)dw_out[k] + cpu_dw64[k]);
+                        dw_out[k] = v;
+                        if (!isfinite(v)) nonfin = 1;
                     }
                     double tot_l = gpu_mean_l + cpu_lsum;
+                    float tot_lf = (float)tot_l;
+                    if (!isfinite(tot_l) || !isfinite(tot_lf)) nonfin = 1;
                     if (loss_buf != nil) {
-                        *((float *)loss_buf.contents) = (float)tot_l;
+                        *((float *)loss_buf.contents) = tot_lf;
                     }
-                    if (cal_wait && gpu_ns > 0.0) {
-                        uint64_t lns = measure_gpu_launch_ns(
-                            cb, wall, (uint64_t)gpu_ns, cpu_ns);
+                    if (nonfin) {
+                        fst = BM_ERR_NONFINITE;
+                    } else {
+                        const int used_wait_ts = (sig == 0ull);
+                        uint64_t lns =
+                            (used_wait_ts && gpu_ns > 0.0)
+                                ? measure_gpu_launch_ns(
+                                      cb, wall, (uint64_t)gpu_ns, cpu_ns)
+                                : 0ull;
                         hetero_record(ctx, ODE_OP_ADJOINT, key, (double)g,
                                       (double)(params->batch - g),
-                                      (uint64_t)gpu_ns, cpu_ns, lns);
-                    }
-                    if (info != NULL) {
-                        memset(info, 0, sizeof *info);
-                        info->gpu_batch = g;
-                        info->cpu_batch = params->batch - g;
-                        info->mean_loss = tot_l;
-                        info->gpu_ns = gpu_ns;
+                                      (uint64_t)gpu_ns, cpu_ns, lns,
+                                      used_wait_ts);
+                        if (info != NULL) {
+                            memset(info, 0, sizeof *info);
+                            info->gpu_batch = g;
+                            info->cpu_batch = params->batch - g;
+                            info->mean_loss = tot_l;
+                            info->gpu_ns = gpu_ns;
+                        }
                     }
                 }
-                free(cpu_dw64);
                 pthread_mutex_unlock(&ctx->lock);
                 return fst;
             }
@@ -6931,11 +6966,14 @@ bm_status bm_gpu_ode_sde_f32(bm_gpu_ode *ctx, void *x0_ptr, void *sp_ptr,
                     float *mean_out = (float *)mean_buf.contents;
                     const double inv_n = 1.0 / (double)params->n_paths;
                     double mdx[BM_ODE_SDE_MAX_DIM];
+                    int nonfin = 0;
                     for (uint32_t d = 0u; d < params->dim; d++) {
                         double tot = (double)hdx[2u * d] +
                                      (double)hdx[2u * d + 1u] + cpu_dx[d];
                         mdx[d] = tot * inv_n;
-                        mean_out[d] = (float)((double)x0[d] + mdx[d]);
+                        float mv = (float)((double)x0[d] + mdx[d]);
+                        mean_out[d] = mv;
+                        if (!isfinite(mv)) nonfin = 1;
                     }
                     if (cov_buf != nil) {
                         float *cov_out = (float *)cov_buf.contents;
@@ -6947,22 +6985,31 @@ bm_status bm_gpu_ode_sde_f32(bm_gpu_ode *ctx, void *x0_ptr, void *sp_ptr,
                                              cpu_dxdx[k];
                                 double cv = tot * inv_n - mdx[a] * mdx[b];
                                 if (a == b && cv < 0.0) cv = 0.0;
-                                cov_out[k] = (float)cv;
+                                float cvf = (float)cv;
+                                cov_out[k] = cvf;
+                                if (!isfinite(cvf)) nonfin = 1;
                             }
                         }
                     }
-                    if (cal_wait && gpu_ns > 0.0) {
-                        uint64_t lns = measure_gpu_launch_ns(
-                            cb, wall, (uint64_t)gpu_ns, cpu_ns);
+                    if (nonfin) {
+                        fst = BM_ERR_NONFINITE;
+                    } else {
+                        const int used_wait_ts = (sig == 0ull);
+                        uint64_t lns =
+                            (used_wait_ts && gpu_ns > 0.0)
+                                ? measure_gpu_launch_ns(
+                                      cb, wall, (uint64_t)gpu_ns, cpu_ns)
+                                : 0ull;
                         hetero_record(ctx, ODE_OP_SDE, key, (double)g,
                                       (double)(params->n_paths - g),
-                                      (uint64_t)gpu_ns, cpu_ns, lns);
-                    }
-                    if (info != NULL) {
-                        memset(info, 0, sizeof *info);
-                        info->gpu_batch = g;
-                        info->cpu_batch = params->n_paths - g;
-                        info->gpu_ns = gpu_ns;
+                                      (uint64_t)gpu_ns, cpu_ns, lns,
+                                      used_wait_ts);
+                        if (info != NULL) {
+                            memset(info, 0, sizeof *info);
+                            info->gpu_batch = g;
+                            info->cpu_batch = params->n_paths - g;
+                            info->gpu_ns = gpu_ns;
+                        }
                     }
                 }
                 pthread_mutex_unlock(&ctx->lock);

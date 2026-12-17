@@ -2086,10 +2086,16 @@ static int test_hw_all_kernels_parity(id<MTLDevice> dev, id<MTLCommandQueue> q)
         }
     }
 
-    // 3. Adjoint: adj_gen (D=13, H=19), adj_sgm64 (D=64, H=64), adj_sgm128 (D=128, H=128)
+    // 3. Adjoint: adj_gen (D=13, H=19), adj_sgm64 (D=64, H=64),
+    //    adj_sgm128 square (D=128, H=128) & non-square (D=96, H=72)
     {
-        uint32_t cfgs[3][3] = {{17u, 13u, 19u}, {33u, 64u, 64u}, {19u, 128u, 128u}};
-        for (int ci = 0; ci < 3; ci++) {
+        uint32_t cfgs[4][3] = {
+            {17u, 13u, 19u},
+            {33u, 64u, 64u},
+            {19u, 128u, 128u},
+            {33u, 96u, 72u},
+        };
+        for (int ci = 0; ci < 4; ci++) {
             uint32_t B = cfgs[ci][0], D = cfgs[ci][1], H = cfgs[ci][2];
             size_t nw = bm_ode_mlp_weight_count(D, H);
             float *z0 = (float *)malloc(B * D * sizeof(float));
@@ -2820,6 +2826,23 @@ static int test_hw_hetero_extreme_splits_and_recal(id<MTLDevice> dev,
               "het sde mean s=%.2f", splits[si]);
         CHECK(rel_l2_f32((const float *)bc.contents, cc, D * D) < 1e-4,
               "het sde cov s=%.2f", splits[si]);
+        if (si == 2) {
+            // Exercise 66 back-to-back adaptive calls with info == NULL to verify
+            // fast shared-event spin + 64-call periodic recalibration transition!
+            for (int rep = 0; rep < 66; rep++) {
+                CHECK(bm_gpu_ode_sde_f32(het, (__bridge void *)bx0,
+                                         (__bridge void *)bsp,
+                                         (__bridge void *)bxo,
+                                         (__bridge void *)bm,
+                                         (__bridge void *)bc, &ep, NULL) ==
+                          BM_OK,
+                      "het sde recal rep=%d", rep);
+            }
+            CHECK(rel_l2_f32((const float *)bm.contents, mc, D) < 1e-5,
+                  "het sde post-recal mean");
+            CHECK(rel_l2_f32((const float *)bc.contents, cc, D * D) < 1e-4,
+                  "het sde post-recal cov");
+        }
         free(xc);
     }
 
