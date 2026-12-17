@@ -73,5 +73,6 @@
 #include <baremetal/gnn.h>
 #include <baremetal/vision.h>
 #include <baremetal/comm.h>
+#include <baremetal/spectral.h>
 
 #endif
