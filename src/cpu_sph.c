@@ -3234,9 +3234,272 @@ static void query_worker(void *vctx, uint32_t pid)
     const bm_sph_query_mode mode = c->mode;
 
     float acc_buf[BM_SPH_MAX_QUERY_CHANNELS];
+    float acc_b1[BM_SPH_MAX_QUERY_CHANNELS];
+    float acc_b2[BM_SPH_MAX_QUERY_CHANNELS];
+    float acc_b3[BM_SPH_MAX_QUERY_CHANNELS];
     int lerr = 0;
 
     for (uint32_t i = lo; i < hi; i++) {
+        // Fast 4-particle same-cell NEON path: streams each neighbor's attr_in
+        // once across 4 particles sharing the exact same 27-cell stencil.
+        if (i + 4u <= hi && K >= 4u) {
+            float p0x = pm[4u * (i + 0u) + 0u], p0y = pm[4u * (i + 0u) + 1u],
+                  p0z = pm[4u * (i + 0u) + 2u], m0 = pm[4u * (i + 0u) + 3u];
+            float p1x = pm[4u * (i + 1u) + 0u], p1y = pm[4u * (i + 1u) + 1u],
+                  p1z = pm[4u * (i + 1u) + 2u], m1 = pm[4u * (i + 1u) + 3u];
+            float p2x = pm[4u * (i + 2u) + 0u], p2y = pm[4u * (i + 2u) + 1u],
+                  p2z = pm[4u * (i + 2u) + 2u], m2 = pm[4u * (i + 2u) + 3u];
+            float p3x = pm[4u * (i + 3u) + 0u], p3y = pm[4u * (i + 3u) + 1u],
+                  p3z = pm[4u * (i + 3u) + 2u], m3 = pm[4u * (i + 3u) + 3u];
+            float r0 = rho[i + 0u], r1 = rho[i + 1u], r2v = rho[i + 2u],
+                  r3 = rho[i + 3u];
+            int ok4 = isfinite(p0x) && isfinite(p0y) && isfinite(p0z) &&
+                      isfinite(m0) && isfinite(r0) && (m0 > 0.0f) &&
+                      (r0 > 0.0f) && isfinite(p1x) && isfinite(p1y) &&
+                      isfinite(p1z) && isfinite(m1) && isfinite(r1) &&
+                      (m1 > 0.0f) && (r1 > 0.0f) && isfinite(p2x) &&
+                      isfinite(p2y) && isfinite(p2z) && isfinite(m2) &&
+                      isfinite(r2v) && (m2 > 0.0f) && (r2v > 0.0f) &&
+                      isfinite(p3x) && isfinite(p3y) && isfinite(p3z) &&
+                      isfinite(m3) && isfinite(r3) && (m3 > 0.0f) &&
+                      (r3 > 0.0f);
+            uint32_t cx0 = 0u, cy0 = 0u, cz0 = 0u;
+            if (ok4) {
+                uint32_t cx1, cy1, cz1, cx2, cy2, cz2, cx3, cy3, cz3;
+                particle_cell_coords(p0x, p0y, p0z, c->ox, c->oy, c->oz,
+                                     c->inv_cs, nx, ny, nz, &cx0, &cy0, &cz0);
+                particle_cell_coords(p1x, p1y, p1z, c->ox, c->oy, c->oz,
+                                     c->inv_cs, nx, ny, nz, &cx1, &cy1, &cz1);
+                particle_cell_coords(p2x, p2y, p2z, c->ox, c->oy, c->oz,
+                                     c->inv_cs, nx, ny, nz, &cx2, &cy2, &cz2);
+                particle_cell_coords(p3x, p3y, p3z, c->ox, c->oy, c->oz,
+                                     c->inv_cs, nx, ny, nz, &cx3, &cy3, &cz3);
+                ok4 = (cx1 == cx0 && cy1 == cy0 && cz1 == cz0 && cx2 == cx0 &&
+                       cy2 == cy0 && cz2 == cz0 && cx3 == cx0 && cy3 == cy0 &&
+                       cz3 == cz0);
+            }
+            if (ok4) {
+                const float *ai0 = ain + (size_t)(i + 0u) * K;
+                const float *ai1 = ain + (size_t)(i + 1u) * K;
+                const float *ai2 = ain + (size_t)(i + 2u) * K;
+                const float *ai3 = ain + (size_t)(i + 3u) * K;
+                for (uint32_t ch = 0u; ch < K; ch++) {
+                    if (!isfinite(ai0[ch]) || !isfinite(ai1[ch]) ||
+                        !isfinite(ai2[ch]) || !isfinite(ai3[ch])) {
+                        ok4 = 0;
+                        break;
+                    }
+                }
+                if (ok4) {
+                    memset(acc_buf, 0, (size_t)K * sizeof(float));
+                    memset(acc_b1, 0, (size_t)K * sizeof(float));
+                    memset(acc_b2, 0, (size_t)K * sizeof(float));
+                    memset(acc_b3, 0, (size_t)K * sizeof(float));
+                    float ws0 = 0.0f, ws1 = 0.0f, ws2 = 0.0f, ws3 = 0.0f;
+                    uint32_t nc0 = 0u, nc1 = 0u, nc2 = 0u, nc3 = 0u;
+                    uint32_t x0 = cx0 > 0u ? cx0 - 1u : 0u;
+                    uint32_t x1 = cx0 + 1u < nx ? cx0 + 1u : nx - 1u;
+                    uint32_t y0 = cy0 > 0u ? cy0 - 1u : 0u;
+                    uint32_t y1 = cy0 + 1u < ny ? cy0 + 1u : ny - 1u;
+                    uint32_t z0 = cz0 > 0u ? cz0 - 1u : 0u;
+                    uint32_t z1 = cz0 + 1u < nz ? cz0 + 1u : nz - 1u;
+
+                    for (uint32_t gz = z0; gz <= z1; gz++) {
+                        uint32_t zbase = gz * ny;
+                        for (uint32_t gy = y0; gy <= y1; gy++) {
+                            uint32_t ybase = (zbase + gy) * nx;
+                            for (uint32_t gx = x0; gx <= x1; gx++) {
+                                uint32_t cid = ybase + gx;
+                                uint32_t s = cr[2u * cid + 0u];
+                                uint32_t e = cr[2u * cid + 1u];
+                                if (s > e || e > c->n) {
+                                    if (lerr == 0) lerr = 2;
+                                    continue;
+                                }
+                                for (uint32_t j = s; j < e; j++) {
+                                    float jx = pm[4u * j + 0u];
+                                    float jy = pm[4u * j + 1u];
+                                    float jz = pm[4u * j + 2u];
+                                    float d0x = p0x - jx, d0y = p0y - jy,
+                                          d0z = p0z - jz;
+                                    float d1x = p1x - jx, d1y = p1y - jy,
+                                          d1z = p1z - jz;
+                                    float d2x = p2x - jx, d2y = p2y - jy,
+                                          d2z = p2z - jz;
+                                    float d3x = p3x - jx, d3y = p3y - jy,
+                                          d3z = p3z - jz;
+                                    float q0 = d0x * d0x + d0y * d0y + d0z * d0z;
+                                    float q1 = d1x * d1x + d1y * d1y + d1z * d1z;
+                                    float q2 = d2x * d2x + d2y * d2y + d2z * d2z;
+                                    float q3 = d3x * d3x + d3y * d3y + d3z * d3z;
+                                    int h0 = (q0 < h2), h1 = (q1 < h2),
+                                        h2h = (q2 < h2), h3 = (q3 < h2);
+                                    if (!(h0 | h1 | h2h | h3)) continue;
+                                    nc0 += (uint32_t)h0;
+                                    nc1 += (uint32_t)h1;
+                                    nc2 += (uint32_t)h2h;
+                                    nc3 += (uint32_t)h3;
+                                    float rj = rho[j], mj = pm[4u * j + 3u];
+                                    if (!(rj > 0.0f) || !(mj > 0.0f)) continue;
+                                    float f0 = 0.0f, f1 = 0.0f, f2 = 0.0f,
+                                          f3 = 0.0f;
+                                    float vol = (mode == BM_SPH_QUERY_XSPH)
+                                                    ? (xeps * 2.0f * mj)
+                                                    : (mj / rj);
+                                    if (h0 && (mode != BM_SPH_QUERY_XSPH ||
+                                               j != i + 0u)) {
+                                        float w = eval_w_unscaled(
+                                                      sqrtf(q0) * inv_h,
+                                                      c->kernel) *
+                                                  sig3;
+                                        f0 = (mode == BM_SPH_QUERY_XSPH)
+                                                 ? ((vol / (r0 + rj)) * w)
+                                                 : (vol * w);
+                                    }
+                                    if (h1 && (mode != BM_SPH_QUERY_XSPH ||
+                                               j != i + 1u)) {
+                                        float w = eval_w_unscaled(
+                                                      sqrtf(q1) * inv_h,
+                                                      c->kernel) *
+                                                  sig3;
+                                        f1 = (mode == BM_SPH_QUERY_XSPH)
+                                                 ? ((vol / (r1 + rj)) * w)
+                                                 : (vol * w);
+                                    }
+                                    if (h2h && (mode != BM_SPH_QUERY_XSPH ||
+                                                j != i + 2u)) {
+                                        float w = eval_w_unscaled(
+                                                      sqrtf(q2) * inv_h,
+                                                      c->kernel) *
+                                                  sig3;
+                                        f2 = (mode == BM_SPH_QUERY_XSPH)
+                                                 ? ((vol / (r2v + rj)) * w)
+                                                 : (vol * w);
+                                    }
+                                    if (h3 && (mode != BM_SPH_QUERY_XSPH ||
+                                               j != i + 3u)) {
+                                        float w = eval_w_unscaled(
+                                                      sqrtf(q3) * inv_h,
+                                                      c->kernel) *
+                                                  sig3;
+                                        f3 = (mode == BM_SPH_QUERY_XSPH)
+                                                 ? ((vol / (r3 + rj)) * w)
+                                                 : (vol * w);
+                                    }
+                                    ws0 += f0; ws1 += f1; ws2 += f2; ws3 += f3;
+                                    const float *aj = ain + (size_t)j * K;
+                                    float32x4_t vf0 = vdupq_n_f32(f0);
+                                    float32x4_t vf1 = vdupq_n_f32(f1);
+                                    float32x4_t vf2 = vdupq_n_f32(f2);
+                                    float32x4_t vf3 = vdupq_n_f32(f3);
+                                    uint32_t ch = 0u;
+                                    if (mode == BM_SPH_QUERY_XSPH) {
+                                        for (; ch + 4u <= K; ch += 4u) {
+                                            float32x4_t vj = vld1q_f32(aj + ch);
+                                            vst1q_f32(acc_buf + ch,
+                                                      vfmaq_f32(vld1q_f32(acc_buf + ch), vf0,
+                                                                vsubq_f32(vj, vld1q_f32(ai0 + ch))));
+                                            vst1q_f32(acc_b1 + ch,
+                                                      vfmaq_f32(vld1q_f32(acc_b1 + ch), vf1,
+                                                                vsubq_f32(vj, vld1q_f32(ai1 + ch))));
+                                            vst1q_f32(acc_b2 + ch,
+                                                      vfmaq_f32(vld1q_f32(acc_b2 + ch), vf2,
+                                                                vsubq_f32(vj, vld1q_f32(ai2 + ch))));
+                                            vst1q_f32(acc_b3 + ch,
+                                                      vfmaq_f32(vld1q_f32(acc_b3 + ch), vf3,
+                                                                vsubq_f32(vj, vld1q_f32(ai3 + ch))));
+                                        }
+                                        for (; ch < K; ch++) {
+                                            float xj = aj[ch];
+                                            acc_buf[ch] += f0 * (xj - ai0[ch]);
+                                            acc_b1[ch] += f1 * (xj - ai1[ch]);
+                                            acc_b2[ch] += f2 * (xj - ai2[ch]);
+                                            acc_b3[ch] += f3 * (xj - ai3[ch]);
+                                        }
+                                    } else {
+                                        for (; ch + 8u <= K; ch += 8u) {
+                                            float32x4_t vja = vld1q_f32(aj + ch);
+                                            float32x4_t vjb = vld1q_f32(aj + ch + 4u);
+                                            vst1q_f32(acc_buf + ch,
+                                                      vfmaq_f32(vld1q_f32(acc_buf + ch), vf0, vja));
+                                            vst1q_f32(acc_buf + ch + 4u,
+                                                      vfmaq_f32(vld1q_f32(acc_buf + ch + 4u), vf0, vjb));
+                                            vst1q_f32(acc_b1 + ch,
+                                                      vfmaq_f32(vld1q_f32(acc_b1 + ch), vf1, vja));
+                                            vst1q_f32(acc_b1 + ch + 4u,
+                                                      vfmaq_f32(vld1q_f32(acc_b1 + ch + 4u), vf1, vjb));
+                                            vst1q_f32(acc_b2 + ch,
+                                                      vfmaq_f32(vld1q_f32(acc_b2 + ch), vf2, vja));
+                                            vst1q_f32(acc_b2 + ch + 4u,
+                                                      vfmaq_f32(vld1q_f32(acc_b2 + ch + 4u), vf2, vjb));
+                                            vst1q_f32(acc_b3 + ch,
+                                                      vfmaq_f32(vld1q_f32(acc_b3 + ch), vf3, vja));
+                                            vst1q_f32(acc_b3 + ch + 4u,
+                                                      vfmaq_f32(vld1q_f32(acc_b3 + ch + 4u), vf3, vjb));
+                                        }
+                                        for (; ch + 4u <= K; ch += 4u) {
+                                            float32x4_t vja = vld1q_f32(aj + ch);
+                                            vst1q_f32(acc_buf + ch,
+                                                      vfmaq_f32(vld1q_f32(acc_buf + ch), vf0, vja));
+                                            vst1q_f32(acc_b1 + ch,
+                                                      vfmaq_f32(vld1q_f32(acc_b1 + ch), vf1, vja));
+                                            vst1q_f32(acc_b2 + ch,
+                                                      vfmaq_f32(vld1q_f32(acc_b2 + ch), vf2, vja));
+                                            vst1q_f32(acc_b3 + ch,
+                                                      vfmaq_f32(vld1q_f32(acc_b3 + ch), vf3, vja));
+                                        }
+                                        for (; ch < K; ch++) {
+                                            float xj = aj[ch];
+                                            acc_buf[ch] += f0 * xj;
+                                            acc_b1[ch] += f1 * xj;
+                                            acc_b2[ch] += f2 * xj;
+                                            acc_b3[ch] += f3 * xj;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    float *ao_arr[4] = {c->attr_out + (size_t)(i + 0u) * K,
+                                        c->attr_out + (size_t)(i + 1u) * K,
+                                        c->attr_out + (size_t)(i + 2u) * K,
+                                        c->attr_out + (size_t)(i + 3u) * K};
+                    const float *ai_arr[4] = {ai0, ai1, ai2, ai3};
+                    float *ab_arr[4] = {acc_buf, acc_b1, acc_b2, acc_b3};
+                    float ws_arr[4] = {ws0, ws1, ws2, ws3};
+                    uint32_t nc_arr[4] = {nc0, nc1, nc2, nc3};
+                    for (uint32_t m = 0u; m < 4u; m++) {
+                        float *aom = ao_arr[m];
+                        const float *aim = ai_arr[m];
+                        const float *abm = ab_arr[m];
+                        if (mode == BM_SPH_QUERY_XSPH) {
+                            for (uint32_t ch = 0u; ch < K; ch++) {
+                                float v = aim[ch] + abm[ch];
+                                if (!isfinite(v)) lerr = 1;
+                                aom[ch] = v;
+                            }
+                        } else if (mode == BM_SPH_QUERY_SHEPARD) {
+                            float iw = ws_arr[m] > 0.0f ? (1.0f / ws_arr[m]) : 0.0f;
+                            for (uint32_t ch = 0u; ch < K; ch++) {
+                                float v = abm[ch] * iw;
+                                if (!isfinite(v)) lerr = 1;
+                                aom[ch] = v;
+                            }
+                        } else {
+                            for (uint32_t ch = 0u; ch < K; ch++) {
+                                float v = abm[ch];
+                                if (!isfinite(v)) lerr = 1;
+                                aom[ch] = v;
+                            }
+                        }
+                        if (c->ncnt_out != NULL) c->ncnt_out[i + m] = nc_arr[m];
+                    }
+                    i += 3u;
+                    continue;
+                }
+            }
+        }
         float px = pm[4u * i + 0u];
         float py = pm[4u * i + 1u];
         float pz = pm[4u * i + 2u];

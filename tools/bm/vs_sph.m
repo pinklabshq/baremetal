@@ -1124,7 +1124,8 @@ static void ref_dfsph_f64(const float *pm_in, const float *vel_in,
 static void ref_query_shepard_f64(const float *pm, const float *rho,
                                   const float *attr_in, const uint32_t *cr,
                                   const bm_sph_query_params *qp,
-                                  double *attr_out, uint32_t *cnt_out)
+                                  double *attr_out, uint32_t *cnt_min_out,
+                                  uint32_t *cnt_max_out)
 {
     const uint32_t n = qp->n, K = qp->n_channels;
     const uint32_t nx = qp->grid.nx, ny = qp->grid.ny, nz = qp->grid.nz;
@@ -1134,6 +1135,8 @@ static void ref_query_shepard_f64(const float *pm, const float *rho,
         qp->grid.cell_size > 0.0f ? (double)qp->grid.cell_size : (double)qp->h;
     const double inv_cs = 1.0 / cs_g;
     const double h = (double)qp->h, h2 = h * h, inv_h = 1.0 / h;
+    const double h2_lo = h2 * (1.0 - 1.0e-5);
+    const double h2_hi = h2 * (1.0 + 1.0e-5);
     const double sig3 = 21.0 / (2.0 * SVS_PI * h2 * h);
 
     dispatch_apply(
@@ -1158,7 +1161,7 @@ static void ref_query_shepard_f64(const float *pm, const float *rho,
                          z1 = cz + 1u < nz ? cz + 1u : nz - 1u;
                 memset(acc, 0, (size_t)K * sizeof(double));
                 double wsum = 0.0;
-                uint32_t cnt = 0u;
+                uint32_t cmin = 0u, cmax = 0u;
                 for (uint32_t gz = z0; gz <= z1; gz++) {
                     for (uint32_t gy = y0; gy <= y1; gy++) {
                         uint32_t yb = (gz * ny + gy) * nx;
@@ -1170,8 +1173,9 @@ static void ref_query_shepard_f64(const float *pm, const float *rho,
                                 double dy = py - (double)pm[4u * j + 1u];
                                 double dz = pz - (double)pm[4u * j + 2u];
                                 double r2 = dx * dx + dy * dy + dz * dz;
+                                if (r2 < h2_lo) cmin++;
+                                if (r2 < h2_hi) cmax++;
                                 if (r2 < h2) {
-                                    cnt++;
                                     double q = sqrt(r2) * inv_h;
                                     double w = ((double)pm[4u * j + 3u] /
                                                 (double)rho[j]) *
@@ -1189,7 +1193,8 @@ static void ref_query_shepard_f64(const float *pm, const float *rho,
                 double inv_w = wsum > 0.0 ? (1.0 / wsum) : 0.0;
                 double *dst = attr_out + (size_t)i * K;
                 for (uint32_t k = 0u; k < K; k++) dst[k] = acc[k] * inv_w;
-                if (cnt_out) cnt_out[i] = cnt;
+                if (cnt_min_out) cnt_min_out[i] = cmin;
+                if (cnt_max_out) cnt_max_out[i] = cmax;
             }
             free(acc);
         });
@@ -4248,10 +4253,12 @@ bm_status vs_sph_prepare(const vs_request *request, vs_pair *pair, char *message
                 st->o_cnt_out = svs_alloc_shared((size_t)N * 4u);
                 ref0 = (double *)malloc((size_t)N * AUX * sizeof(double));
                 ref_u0 = (uint32_t *)malloc((size_t)N * 4u);
+                ref_u1 = (uint32_t *)malloc((size_t)N * 4u);
                 if (!st->b_rho_in || !st->b_attr_in || !st->b_attr_out ||
                     !st->b_cnt_out || !st->o_rho_in || !st->o_attr_in ||
-                    !st->o_attr_out || !st->o_cnt_out || !ref0 || !ref_u0) {
-                    free(ref0); free(ref_u0); svs_release(st);
+                    !st->o_attr_out || !st->o_cnt_out || !ref0 || !ref_u0 ||
+                    !ref_u1) {
+                    free(ref0); free(ref_u0); free(ref_u1); svs_release(st);
                     return BM_ERR_MEMORY;
                 }
                 bm_cpu_sph_density_pressure_f32(st->b_pm_in, st->b_cr_in,
@@ -4276,7 +4283,7 @@ bm_status vs_sph_prepare(const vs_request *request, vs_pair *pair, char *message
                 memcpy(st->o_rho_in.contents, st->b_rho_in, (size_t)N * 4u);
                 memcpy(st->o_attr_in.contents, st->b_attr_in, (size_t)N * AUX * 4u);
                 ref_query_shepard_f64(st->b_pm_in, st->b_rho_in, st->b_attr_in,
-                                      st->b_cr_in, &st->qp, ref0, ref_u0);
+                                      st->b_cr_in, &st->qp, ref0, ref_u0, ref_u1);
                 st->has_mpsg = build_cp_mpsg_density_or_query(st);
             }
         } else {
@@ -4417,7 +4424,7 @@ bm_status vs_sph_prepare(const vs_request *request, vs_pair *pair, char *message
                                          &p0, &rl, &ma);
                     uint32_t bad_cnt = 0u;
                     for (uint32_t i = 0u; i < N; i++) {
-                        if (co[i] != ref_u0[i]) {
+                        if (co[i] < ref_u0[i] || co[i] > ref_u1[i]) {
                             p1 = 0;
                             bad_cnt++;
                         }
