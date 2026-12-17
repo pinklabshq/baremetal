@@ -450,6 +450,12 @@ typedef struct vs_case {
     "65536x256x16 131072x256x32 262144x256x32 262144x512x16"
 #define GP_GPU_CG_SIZES "8192x32x8 16384x32x8 32768x32x8 32768x64x4"
 #define GP_HETERO_ACQ_SIZES "524288x1 2097152x1 65536x8 262144x8"
+#define MESH_HETERO_CURV_SIZES "65536 163842 655362 1048576"
+#define MESH_HETERO_SPMV_SIZES "65536 163842 655362 1048576"
+#define MESH_GPU_TAUBIN_SIZES "65536x20 163842x20 655362x20 655362x40"
+#define MESH_GPU_IMPLICIT_SIZES "40962x50 163842x50 163842x100 655362x50"
+#define MESH_GPU_GEODESIC_SIZES "10242 40962 163842 655362"
+#define MESH_GPU_ARAP_SIZES "10242x10 40962x10 163842x10 163842x20"
 
 // One line per case. A case on another device brings its own prepare.
 static const vs_case cases[] = {
@@ -2259,6 +2265,38 @@ static const vs_case cases[] = {
      "10-core Accelerate vForce/GCD",
      "bm_gpu_gp_acq_f32 (HETERO Metal + 10-core NEON LogEI/qEI)",
      GP_HETERO_ACQ_SIZES, "1024x1", vs_gp_prepare},
+    // Whole-machine baremetal discrete differential geometry and 3D triangle
+    // surface mesh processing engine raced against Apple MPSGraph
+    // (L1/L0/exL1/exL0 + .ev), Accelerate (SparseMultiply, SparseSolve,
+    // $NEWLAPACK sgesvd_), and zero-malloc 10-core GCD baselines.
+    {"mesh.hetero.curvature.f32",
+     "fastest passing single-device baseline (MPSGraph L1/L0/exL1/exL0 + .ev "
+     "and zero-malloc 10-core GCD)",
+     "bm_gpu_mesh_curvature_f32 (HETERO GPU + 10-core NEON ring DDG)",
+     MESH_HETERO_CURV_SIZES, "1024", vs_mesh_prepare},
+    {"mesh.hetero.laplacian_spmv.f32",
+     "fastest passing single-device baseline (Accelerate SparseMultiply, "
+     "MPSGraph L1/L0/exL1/exL0 + .ev, and 10-core GCD)",
+     "bm_gpu_mesh_laplacian_spmv_f32 (HETERO GPU + 10-core NEON SpMV)",
+     MESH_HETERO_SPMV_SIZES, "1024", vs_mesh_prepare},
+    {"gpu.mesh.smooth_taubin.f32",
+     "fastest passing of MPSGraph forLoop (L1/L0/exL1/exL0 + .ev) and "
+     "zero-malloc 10-core GCD",
+     "bm_gpu_mesh_smooth_f32 (single-CB GPU Taubin fairing)",
+     MESH_GPU_TAUBIN_SIZES, "1024x4", vs_mesh_prepare},
+    {"gpu.mesh.smooth_implicit.f32",
+     "fastest passing of Accelerate SparseSolve CG and zero-malloc 10-core GCD",
+     "bm_gpu_mesh_smooth_f32 (single-CB GPU indirect Jacobi-PCG MCF)",
+     MESH_GPU_IMPLICIT_SIZES, "1024x20", vs_mesh_prepare},
+    {"gpu.mesh.geodesic_heat.f32",
+     "fastest passing of Accelerate SparseSolve CG and zero-malloc 10-core GCD",
+     "bm_gpu_mesh_geodesic_heat_f32 (single-CB 3-stage Crane Heat Method)",
+     MESH_GPU_GEODESIC_SIZES, "642", vs_mesh_prepare},
+    {"gpu.mesh.arap.f32",
+     "fastest passing of Accelerate SparseSolve + $NEWLAPACK sgesvd_ and "
+     "zero-malloc 10-core GCD",
+     "bm_gpu_mesh_arap_f32 (single-CB GPU polar-SVD + pinned-PCG ARAP)",
+     MESH_GPU_ARAP_SIZES, "642x4", vs_mesh_prepare},
 };
 
 #define CASE_COUNT (sizeof cases / sizeof cases[0])

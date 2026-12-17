@@ -636,4 +636,14 @@ bm_status vs_rf_prepare(const vs_request *request, vs_pair *pair,
 bm_status vs_gp_prepare(const vs_request *request, vs_pair *pair,
                         char *message, size_t message_size);
 
+// Whole-machine baremetal discrete differential geometry and 3D triangle
+// surface mesh processing cases (cotangent Laplacian & mixed Voronoi curvature,
+// 3-channel Laplacian SpMV, single-CB Taubin fairing, single-CB implicit MCF
+// PCG, single-CB 3-stage Crane Geodesics-in-Heat, and single-CB Sorkine-Alexa
+// Local-Global ARAP deformation) raced head to head against Apple MPSGraph
+// (L1/L0/exL1/exL0 + .ev), Accelerate (SparseMultiply, SparseSolve, $NEWLAPACK
+// sgesvd_), and zero-malloc 10-core GCD baselines.
+bm_status vs_mesh_prepare(const vs_request *request, vs_pair *pair,
+                          char *message, size_t message_size);
+
 #endif
