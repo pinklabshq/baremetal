@@ -191,6 +191,7 @@ set(BAREMETAL_SOURCES
   src/gpu_gnn.m
   src/cpu_vision.c
   src/gpu_vision.m
+  src/cpu_comm.c
 )
 
 # One line per tool source file. Each subcommand adds its own cmd_<name>.c.
