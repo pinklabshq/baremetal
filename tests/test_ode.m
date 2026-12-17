@@ -3136,6 +3136,191 @@ static int test_hw_4caller_shared_handle_tsan(id<MTLDevice> dev,
     return 0;
 }
 
+static int test_hw_large_adjoint_and_stiff_reg_paths(id<MTLDevice> dev,
+                                                     id<MTLCommandQueue> q)
+{
+    char msg[256] = {0};
+    bm_gpu_ode *gpu = NULL;
+    CHECK(bm_gpu_ode_create((__bridge void *)dev, (__bridge void *)q,
+                            BM_ODE_GPU, &gpu, msg, sizeof msg) == BM_OK,
+          "create gpu: %s", msg);
+
+    // 1. Large-batch adjoint paths:
+    //    (a) use_f128 full (B=260, D=128, H=128, RK4 + Midpoint)
+    //    (b) use_f128 partial-SG (B=260, D=96, H=72, RK4)
+    //    (c) use_l2_mm non-mult-of-8 (B=260, D=70, H=68, RK4 + Midpoint)
+    //    (d) use_l2_mm direct-w BK=64 (B=256, D=192, H=192, RK4)
+    struct {
+        uint32_t B, D, H, N;
+        bm_ode_adjoint_scheme sch;
+    } acases[6] = {
+        {260u, 128u, 128u, 4u, BM_ODE_ADJOINT_RK4},
+        {260u, 128u, 128u, 4u, BM_ODE_ADJOINT_MIDPOINT},
+        {260u, 96u, 72u, 3u, BM_ODE_ADJOINT_RK4},
+        {260u, 70u, 68u, 2u, BM_ODE_ADJOINT_RK4},
+        {260u, 70u, 68u, 2u, BM_ODE_ADJOINT_MIDPOINT},
+        {256u, 192u, 192u, 2u, BM_ODE_ADJOINT_RK4},
+    };
+    for (int ci = 0; ci < 6; ci++) {
+        uint32_t B = acases[ci].B, D = acases[ci].D, H = acases[ci].H;
+        size_t nw = bm_ode_mlp_weight_count(D, H);
+        float *z0 = (float *)malloc((size_t)B * D * sizeof(float));
+        float *tgt = (float *)malloc((size_t)B * D * sizeof(float));
+        float *w = (float *)malloc(nw * sizeof(float));
+        float *z1c = (float *)malloc((size_t)B * D * sizeof(float));
+        float *dz0c = (float *)malloc((size_t)B * D * sizeof(float));
+        float *dwc = (float *)malloc(nw * sizeof(float));
+        float lc = 0.0f;
+        uint64_t rng = 0x51260000ull + (uint64_t)ci * 17ull;
+        for (size_t i = 0u; i < (size_t)B * D; i++) {
+            z0[i] = rng_sym(&rng, 0.5f);
+            tgt[i] = rng_sym(&rng, 0.5f);
+        }
+        float wsc = 0.25f / sqrtf((float)H);
+        for (size_t i = 0u; i < nw; i++) w[i] = rng_sym(&rng, wsc);
+        bm_ode_adjoint_params ap = {
+            .batch = B, .dim = D, .hidden_dim = H, .n_steps = acases[ci].N,
+            .scheme = acases[ci].sch, .t0 = 0.0f, .t1 = 0.5f,
+        };
+        CHECK(bm_cpu_ode_adjoint_f32(z0, tgt, w, z1c, dz0c, dwc, &lc, &ap,
+                                     NULL) == BM_OK,
+              "cpu large adj ci=%d", ci);
+        id<MTLBuffer> bz0 = make_shared(dev, (size_t)B * D * 4u, z0);
+        id<MTLBuffer> btgt = make_shared(dev, (size_t)B * D * 4u, tgt);
+        id<MTLBuffer> bw = make_shared(dev, nw * 4u, w);
+        id<MTLBuffer> bz1 = make_shared(dev, (size_t)B * D * 4u, NULL);
+        id<MTLBuffer> bdz0 = make_shared(dev, (size_t)B * D * 4u, NULL);
+        id<MTLBuffer> bdw = make_shared(dev, nw * 4u, NULL);
+        id<MTLBuffer> bloss = make_shared(dev, 4u, NULL);
+        CHECK(bm_gpu_ode_adjoint_f32(
+                  gpu, (__bridge void *)bz0, (__bridge void *)btgt,
+                  (__bridge void *)bw, (__bridge void *)bz1,
+                  (__bridge void *)bdz0, (__bridge void *)bdw,
+                  (__bridge void *)bloss, &ap, NULL) == BM_OK,
+              "gpu large adj ci=%d", ci);
+        CHECK(rel_l2_f32((const float *)bz1.contents, z1c, (size_t)B * D) <
+                  1e-4,
+              "gpu large adj z1 ci=%d", ci);
+        CHECK(rel_l2_f32((const float *)bdz0.contents, dz0c, (size_t)B * D) <
+                  2e-4,
+              "gpu large adj dz0 ci=%d", ci);
+        CHECK(rel_l2_f32((const float *)bdw.contents, dwc, nw) < 2e-4,
+              "gpu large adj dw ci=%d", ci);
+        CHECK(fabsf(*(const float *)bloss.contents - lc) < 1e-5f,
+              "gpu large adj loss ci=%d", ci);
+
+        // On case 0 (use_f128 B=260, D=128, H=128), also verify:
+        // (i) all-MTLStorageModePrivate, (ii) off4=4u + 0xA5 canaries, (iii) NaN guard!
+        if (ci == 0) {
+            id<MTLBuffer> pz0 = make_private_copy(dev, q, (size_t)B * D * 4u, z0);
+            id<MTLBuffer> ptg = make_private_copy(dev, q, (size_t)B * D * 4u, tgt);
+            id<MTLBuffer> pw = make_private_copy(dev, q, nw * 4u, w);
+            id<MTLBuffer> pz1 = make_private_copy(dev, q, (size_t)B * D * 4u, NULL);
+            id<MTLBuffer> pdz0 = make_private_copy(dev, q, (size_t)B * D * 4u, NULL);
+            id<MTLBuffer> pdw = make_private_copy(dev, q, nw * 4u, NULL);
+            id<MTLBuffer> pl = make_private_copy(dev, q, 4u, NULL);
+            CHECK(bm_gpu_ode_adjoint_f32(
+                      gpu, (__bridge void *)pz0, (__bridge void *)ptg,
+                      (__bridge void *)pw, (__bridge void *)pz1,
+                      (__bridge void *)pdz0, (__bridge void *)pdw,
+                      (__bridge void *)pl, &ap, NULL) == BM_OK,
+                  "f128 all-private");
+            float *dwg = (float *)malloc(nw * sizeof(float));
+            read_private(dev, q, pdw, nw * 4u, dwg);
+            CHECK(rel_l2_f32(dwg, dwc, nw) < 2e-4, "f128 all-private dw");
+            free(dwg);
+
+            const size_t off4 = 4u, tail = 64u;
+            id<MTLBuffer> cz0 = make_canary_buf(dev, off4, (size_t)B * D * 4u, tail, z0);
+            id<MTLBuffer> ctg = make_canary_buf(dev, off4, (size_t)B * D * 4u, tail, tgt);
+            id<MTLBuffer> cw = make_canary_buf(dev, off4, nw * 4u, tail, w);
+            id<MTLBuffer> cz1 = make_canary_buf(dev, off4, (size_t)B * D * 4u, tail, NULL);
+            id<MTLBuffer> cdz0 = make_canary_buf(dev, off4, (size_t)B * D * 4u, tail, NULL);
+            id<MTLBuffer> cdw = make_canary_buf(dev, off4, nw * 4u, tail, NULL);
+            id<MTLBuffer> cl = make_canary_buf(dev, off4, 4u, tail, NULL);
+            id<MTLBuffer> csum = make_canary_buf(dev, off4, 16u, tail, NULL);
+            id<MTLCommandBuffer> cb = [q commandBuffer];
+            CHECK(bm_gpu_ode_adjoint_f32_encode(
+                      gpu, (__bridge void *)cb, (__bridge void *)cz0, off4,
+                      (__bridge void *)ctg, off4, (__bridge void *)cw, off4,
+                      (__bridge void *)cz1, off4, (__bridge void *)cdz0, off4,
+                      (__bridge void *)cdw, off4, (__bridge void *)cl, off4,
+                      (__bridge void *)csum, off4, &ap) == BM_OK,
+                  "f128 encode off4");
+            [cb commit];
+            [cb waitUntilCompleted];
+            CHECK(cb.status == MTLCommandBufferStatusCompleted, "f128 cb ok");
+            if (check_canaries(cz1, off4, (size_t)B * D * 4u, tail, "f128 z1") != 0) return 1;
+            if (check_canaries(cdz0, off4, (size_t)B * D * 4u, tail, "f128 dz0") != 0) return 1;
+            if (check_canaries(cdw, off4, nw * 4u, tail, "f128 dw") != 0) return 1;
+            if (check_canaries(cl, off4, 4u, tail, "f128 loss") != 0) return 1;
+            if (check_canaries(csum, off4, 16u, tail, "f128 sum") != 0) return 1;
+            CHECK(rel_l2_f32((const float *)((const uint8_t *)cdw.contents + off4),
+                             dwc, nw) < 2e-4,
+                  "f128 off4 dw parity");
+
+            // NaN injection -> BM_ERR_NONFINITE
+            ((float *)bz0.contents)[131u * D + 7u] = NAN;
+            CHECK(bm_gpu_ode_adjoint_f32(
+                      gpu, (__bridge void *)bz0, (__bridge void *)btgt,
+                      (__bridge void *)bw, (__bridge void *)bz1,
+                      (__bridge void *)bdz0, (__bridge void *)bdw,
+                      (__bridge void *)bloss, &ap, NULL) == BM_ERR_NONFINITE,
+                  "f128 nan guard");
+        }
+        free(z0);
+        free(tgt);
+        free(w);
+        free(z1c);
+        free(dz0c);
+        free(dwc);
+    }
+
+    // 2. Zero-TG-SRAM named-register dense pivoted LU ROS4 paths (D=16, D=32)
+    uint32_t rdims[2] = {16u, 32u};
+    for (int di = 0; di < 2; di++) {
+        uint32_t B = 65u, D = rdims[di];
+        float *y0 = (float *)malloc((size_t)B * D * sizeof(float));
+        float *yc = (float *)malloc((size_t)B * D * sizeof(float));
+        float sp[4] = {0.8f, 120.0f, 0.15f, 0.2f};
+        for (uint32_t b = 0u; b < B; b++) {
+            for (uint32_t d = 0u; d < D; d++) {
+                y0[(size_t)b * D + d] = 0.25f * sinf(0.13f * (float)(b * D + d));
+            }
+        }
+        bm_ode_stiff_params pr = {
+            .batch = B, .dim = D, .method = BM_ODE_STIFF_ROS4,
+            .system = BM_ODE_STIFF_CHAIN, .max_steps = 2000u,
+            .t0 = 0.0f, .t1 = 0.35f, .h_init = 1e-3f,
+            .h_min = 1e-7f, .h_max = 0.1f, .rtol = 1e-5f, .atol = 1e-7f,
+            .flags = BM_ODE_FLAG_SHARED_PARAMS,
+        };
+        CHECK(bm_cpu_ode_stiff_f32(y0, sp, yc, NULL, NULL, NULL, &pr, NULL) ==
+                  BM_OK,
+              "cpu stiff reg D=%u", D);
+        id<MTLBuffer> by0 = make_shared(dev, (size_t)B * D * 4u, y0);
+        id<MTLBuffer> bsp = make_shared(dev, 16u, sp);
+        id<MTLBuffer> by1 = make_shared(dev, (size_t)B * D * 4u, NULL);
+        CHECK(bm_gpu_ode_stiff_f32(gpu, (__bridge void *)by0,
+                                   (__bridge void *)bsp, (__bridge void *)by1,
+                                   NULL, NULL, NULL, &pr, NULL) == BM_OK,
+              "gpu stiff reg D=%u", D);
+        CHECK(rel_l2_f32((const float *)by1.contents, yc, (size_t)B * D) < 2e-4,
+              "gpu stiff reg parity D=%u", D);
+        ((float *)by0.contents)[33u * D + 5u] = NAN;
+        CHECK(bm_gpu_ode_stiff_f32(gpu, (__bridge void *)by0,
+                                   (__bridge void *)bsp, (__bridge void *)by1,
+                                   NULL, NULL, NULL, &pr, NULL) ==
+                  BM_ERR_NONFINITE,
+              "gpu stiff reg nan D=%u", D);
+        free(y0);
+        free(yc);
+    }
+
+    bm_gpu_ode_free(gpu);
+    return 0;
+}
+
 static int run_hw_suite(void)
 {
     @autoreleasepool {
@@ -3148,6 +3333,7 @@ static int run_hw_suite(void)
         CHECK(q != nil, "newCommandQueue");
         if (test_hw_create_and_split(dev, q) != 0) return 1;
         if (test_hw_all_kernels_parity(dev, q) != 0) return 1;
+        if (test_hw_large_adjoint_and_stiff_reg_paths(dev, q) != 0) return 1;
         if (test_hw_distinct_summary_errors(dev, q) != 0) return 1;
         if (test_hw_private_buffer_matrix(dev, q) != 0) return 1;
         if (test_hw_hetero_extreme_splits_and_recal(dev, q) != 0) return 1;
