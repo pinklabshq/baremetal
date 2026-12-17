@@ -2120,6 +2120,12 @@ bm_status vs_comm_prepare(const vs_request *request, vs_pair *pair,
                      want_dims, request->name);
             return BM_ERR_ARG;
         }
+        if (request->dims[0] > (uint64_t)UINT32_MAX ||
+            request->dims[1] > (uint64_t)UINT32_MAX ||
+            (want_dims == 3 && request->dims[2] > (uint64_t)UINT32_MAX)) {
+            snprintf(message, message_size, "dimension exceeds 32-bit range");
+            return BM_ERR_RANGE;
+        }
         const uint32_t D0 = (uint32_t)request->dims[0];
         const uint32_t D1 = (uint32_t)request->dims[1];
         const uint32_t D2 = want_dims == 3 ? (uint32_t)request->dims[2] : 1u;
