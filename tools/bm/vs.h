@@ -686,4 +686,15 @@ bm_status vs_comm_prepare(const vs_request *request, vs_pair *pair,
 bm_status vs_spectral_prepare(const vs_request *request, vs_pair *pair,
                               char *message, size_t message_size);
 
+// Whole-machine baremetal Smoothed Particle Hydrodynamics (WCSPH & DFSPH)
+// free-surface fluid cases (3D uniform-grid Morton spatial hash + radix sort +
+// SoA reorder; whole-machine Wendland-C2 density & Tait pressure; whole-machine
+// symmetric pressure + Morris viscosity + Akinci surface-tension forces;
+// single-CB multi-substep WCSPH dam-break; single-CB indirect-dispatch DFSPH
+// incompressible solver; and whole-machine K-channel Shepard neighbor queries)
+// raced head to head against Apple MPSGraph (L1/L0/exL1/exL0 + .ev),
+// Accelerate (vDSP, vForce), and zero-malloc 10-core GCD baselines.
+bm_status vs_sph_prepare(const vs_request *request, vs_pair *pair,
+                         char *message, size_t message_size);
+
 #endif

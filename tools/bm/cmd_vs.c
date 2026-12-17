@@ -495,6 +495,12 @@ typedef struct vs_case {
 #define SPECTRAL_HETERO_KS1D_SIZES                                             \
     "512x512x50 1024x1024x50 2048x1024x50 2048x2048x25"
 #define SPECTRAL_GPU_CHEB_POISSON2D_SIZES "256 512 1024 2048"
+#define SPH_GPU_GRID_SIZES "65536 262144 524288 1048576"
+#define SPH_HETERO_DENSITY_SIZES "65536 262144 524288 1048576"
+#define SPH_HETERO_FORCES_SIZES "65536 262144 524288 1048576"
+#define SPH_GPU_WCSPH_SIZES "32768x4 65536x4 131072x4 262144x2"
+#define SPH_GPU_DFSPH_SIZES "32768x1 65536x1 131072x1 262144x1"
+#define SPH_HETERO_QUERY_SIZES "65536x64 131072x64 262144x64 524288x64"
 
 // One line per case. A case on another device brings its own prepare.
 static const vs_case cases[] = {
@@ -2479,6 +2485,40 @@ static const vs_case cases[] = {
      "Accelerate vDSP+Tau",
      "bm_gpu_spectral_poisson2d_f32 (single-CB Metal Chebyshev-Fourier Tau)",
      SPECTRAL_GPU_CHEB_POISSON2D_SIZES, "64", vs_spectral_prepare},
+    // Whole-machine baremetal Smoothed Particle Hydrodynamics (WCSPH & DFSPH)
+    // free-surface fluid engine raced against Apple MPSGraph
+    // (L1/L0/exL1/exL0 + .ev), Accelerate (vDSP, vForce), and zero-malloc
+    // 10-core GCD baselines.
+    {"gpu.sph.build_grid.f32",
+     "fastest passing of MPSGraph Morton+argSort+gather (L1/L0/exL1/exL0 + "
+     ".ev) and zero-malloc 10-core GCD / 1T radix grid",
+     "bm_gpu_sph_build_grid_f32 (GPU 30-bit Morton + 2-bank radix)",
+     SPH_GPU_GRID_SIZES, "4096", vs_sph_prepare},
+    {"sph.hetero.density.f32",
+     "fastest passing single-device baseline (MPSGraph 27-cell + .ev, "
+     "10-core Accelerate vForce, and 10-core GCD)",
+     "bm_gpu_sph_density_pressure_f32 (HETERO GPU + 10-core NEON Wendland-C2)",
+     SPH_HETERO_DENSITY_SIZES, "4096", vs_sph_prepare},
+    {"sph.hetero.forces.f32",
+     "fastest passing single-device baseline (MPSGraph 27-cell + .ev, "
+     "10-core Accelerate vForce, and 10-core GCD)",
+     "bm_gpu_sph_forces_f32 (HETERO GPU + 10-core NEON pressure+visc+Akinci)",
+     SPH_HETERO_FORCES_SIZES, "4096", vs_sph_prepare},
+    {"gpu.sph.wcsph_step.f32",
+     "fastest passing of 10-core Accelerate vForce + GCD and 10-core/1T GCD "
+     "multi-substep WCSPH",
+     "bm_gpu_sph_wcsph_step_f32 (single-CB GPU multi-substep WCSPH)",
+     SPH_GPU_WCSPH_SIZES, "2048x2", vs_sph_prepare},
+    {"gpu.sph.dfsph_step.f32",
+     "fastest passing of 10-core Accelerate vForce + GCD and 10-core/1T GCD "
+     "Bender-Koschier DFSPH",
+     "bm_gpu_sph_dfsph_step_f32 (single-CB GPU indirect-exit DFSPH)",
+     SPH_GPU_DFSPH_SIZES, "2048x1", vs_sph_prepare},
+    {"sph.hetero.neighbor_query.f32",
+     "fastest passing single-device baseline (MPSGraph 27-cell matmul + .ev, "
+     "10-core Accelerate vDSP_vsma, and 10-core GCD)",
+     "bm_gpu_sph_neighbor_query_f32 (HETERO SG-coalesced GPU + 10-core NEON)",
+     SPH_HETERO_QUERY_SIZES, "2048x16", vs_sph_prepare},
 };
 
 #define CASE_COUNT (sizeof cases / sizeof cases[0])
