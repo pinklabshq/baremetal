@@ -862,7 +862,9 @@ static uint32_t epi_row(const epi_job *j, size_t r)
             var += d * d;
         }
         var /= (double)n;
+        if (!isfinite(mu) || !isfinite(var)) fl |= GNN_F_NONFINITE;
         float inv = (float)(1.0 / sqrt(var + (double)j->eps));
+        if (!isfinite(inv)) fl |= GNN_F_NONFINITE;
         float muf = (float)mu;
         for (size_t f = 0u; f < n; f++) {
             y[f] = (y[f] - muf) * inv * j->gamma[f] + j->beta[f];
@@ -871,13 +873,17 @@ static uint32_t epi_row(const epi_job *j, size_t r)
     size_t f = 0u;
     uint32x4_t ok = vdupq_n_u32(~0u);
     for (; f + 4u <= n; f += 4u) {
-        float32x4_t v = act4(vld1q_f32(y + f), j->act);
-        ok = vandq_u32(ok, out_ok(v));
+        float32x4_t pre = vld1q_f32(y + f);
+        uint32x4_t pok = out_ok(pre);
+        float32x4_t v = vbslq_f32(pok, act4(pre, j->act), pre);
+        ok = vandq_u32(ok, vandq_u32(pok, out_ok(v)));
         vst1q_f32(y + f, v);
     }
     for (; f < n; f++) {
-        y[f] = act_scalar(y[f], j->act);
-        if (!isfinite(y[f])) fl |= GNN_F_NONFINITE;
+        float pre = y[f];
+        float v = isfinite(pre) ? act_scalar(pre, j->act) : pre;
+        if (!isfinite(pre) || !isfinite(v)) fl |= GNN_F_NONFINITE;
+        y[f] = v;
     }
     if (!all_ok(ok)) fl |= GNN_F_NONFINITE;
     return fl;
@@ -1384,6 +1390,7 @@ static void gat_delta_worker(void *ctx, uint32_t t)
                 fl |= classify_val(go[d]) | classify_val(o[d]);
                 s = fmaf(go[d], o[d], s);
             }
+            if (!isfinite(s)) fl |= GNN_F_NONFINITE;
             j->delta[(size_t)i * H + h] = s;
         }
     }
@@ -1411,6 +1418,13 @@ static void gat_bwd_rows_worker(void *ctx, uint32_t t)
         const float *di = j->delta + (size_t)i * H;
         memset(dqa, 0, HD * sizeof(float));
         memset(dar, 0, HD * sizeof(float));
+        {
+            size_t d = 0u;
+            for (; d + 4u <= HD; d += 4u) {
+                ok = vandq_u32(ok, in_ok(vld1q_f32(qi + d)));
+            }
+            for (; d < HD; d++) fl |= classify_val(qi[d]);
+        }
         for (uint32_t h = 0u; e1 > e0 && h < H; h++) {
             fl |= classify_val(li[h]);
         }
@@ -1427,11 +1441,20 @@ static void gat_bwd_rows_worker(void *ctx, uint32_t t)
                     g = fmaf(gi[o + d], vj[o + d], g);
                 }
                 sv[h] = s - li[h];
+                if (!isfinite(sv[h]) || sv[h] > 88.722839f) {
+                    fl |= GNN_F_NONFINITE;
+                }
                 dp[h] = g;
             }
-            for (size_t d = 0u; d + 4u <= HD; d += 4u) {
-                ok = vandq_u32(ok, vandq_u32(in_ok(vld1q_f32(kj + d)),
-                                             in_ok(vld1q_f32(vj + d))));
+            {
+                size_t d = 0u;
+                for (; d + 4u <= HD; d += 4u) {
+                    ok = vandq_u32(ok, vandq_u32(in_ok(vld1q_f32(kj + d)),
+                                                 in_ok(vld1q_f32(vj + d))));
+                }
+                for (; d < HD; d++) {
+                    fl |= classify_val(kj[d]) | classify_val(vj[d]);
+                }
             }
             exp_heads(sv, pv, H);
             for (uint32_t h = 0u; h < H; h++) {
@@ -1466,10 +1489,21 @@ static void gat_bwd_src_worker(void *ctx, uint32_t t)
     float dva[BM_GNN_MAX_HEADS * BM_GNN_MAX_HEAD_DIM];
     float sv[BM_GNN_MAX_HEADS], dp[BM_GNN_MAX_HEADS], pv[BM_GNN_MAX_HEADS];
     uint32_t fl = 0u;
+    uint32x4_t ok = vdupq_n_u32(~0u);
     for (uint32_t s = j->sbounds[t]; s < j->sbounds[t + 1u]; s++) {
         const float *kj = j->k + (size_t)s * HD, *vj = j->v + (size_t)s * HD;
         memset(dka, 0, HD * sizeof(float));
         memset(dva, 0, HD * sizeof(float));
+        {
+            size_t d = 0u;
+            for (; d + 4u <= HD; d += 4u) {
+                ok = vandq_u32(ok, vandq_u32(in_ok(vld1q_f32(kj + d)),
+                                             in_ok(vld1q_f32(vj + d))));
+            }
+            for (; d < HD; d++) {
+                fl |= classify_val(kj[d]) | classify_val(vj[d]);
+            }
+        }
         for (uint32_t te = j->trp[s]; te < j->trp[s + 1u]; te++) {
             const uint32_t i = j->tci[te];
             const float *qi = j->q + (size_t)i * HD;
@@ -1485,6 +1519,9 @@ static void gat_bwd_src_worker(void *ctx, uint32_t t)
                     g = fmaf(gi[o + d], vj[o + d], g);
                 }
                 sv[h] = sc - li[h];
+                if (!isfinite(sv[h]) || sv[h] > 88.722839f) {
+                    fl |= GNN_F_NONFINITE;
+                }
                 dp[h] = g;
             }
             exp_heads(sv, pv, H);
@@ -1506,6 +1543,7 @@ static void gat_bwd_src_worker(void *ctx, uint32_t t)
             dvj[d] = dva[d];
         }
     }
+    if (!all_ok(ok)) fl |= GNN_F_RANGE;
     j->flags[t] = fl;
 }
 

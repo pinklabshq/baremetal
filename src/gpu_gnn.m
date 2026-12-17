@@ -536,13 +536,13 @@ static NSString *gnn_metal_source_part1(void)
         "        const uint r = idx >> 5, cc = idx & 31u;\n"
         "        const uint gr = m0 + r, gn = n0 + cc;\n"
         "        if (gr < P.M && gn < P.N) {\n"
-        "            float v = As[r * 32u + cc];\n"
+        "            float pre = As[r * 32u + cc];\n"
         "            if (P.has_b != 0u) {\n"
         "                const float b = bias[gn];\n"
         "                fl |= chk1(b);\n"
-        "                v += b;\n"
+        "                pre += b;\n"
         "            }\n"
-        "            v = gnn_act(v, P.act);\n"
+        "            const float v = isfinite(pre) ? gnn_act(pre, P.act) : pre;\n"
         "            nb += nbad(v);\n"
         "            C[gr * P.ldc + gn] = v;\n"
         "        }\n"
@@ -574,29 +574,53 @@ static NSString *gnn_metal_source_part1(void)
         "            fl |= chk1(b);\n"
         "            v += b;\n"
         "        }\n"
-        "        if (P.has_res != 0u) v += res[r * P.ld_res + f];\n"
+        "        if (P.has_res != 0u) {\n"
+        "            const float rv = res[r * P.ld_res + f];\n"
+        "            fl |= chk1(rv);\n"
+        "            v += rv;\n"
+        "        }\n"
         "        y[f] = v;\n"
         "        sum += v;\n"
         "    }\n"
         "    if (P.ln != 0u) {\n"
         "        const float mu = simd_sum(sum) / float(P.n);\n"
-        "        float var = 0.0f;\n"
+        "        float mx = 0.0f;\n"
         "        for (uint f = sgl; f < P.n; f += 32u) {\n"
-        "            const float d = y[f] - mu;\n"
-        "            var += d * d;\n"
+        "            mx = max(mx, fabs(y[f] - mu));\n"
         "        }\n"
-        "        var = simd_sum(var) / float(P.n);\n"
-        "        const float inv = 1.0f / sqrt(var + P.eps);\n"
+        "        mx = simd_max(mx);\n"
+        "        float inv;\n"
+        "        if (mx > 1e10f && isfinite(mx)) {\n"
+        "            float svar = 0.0f;\n"
+        "            for (uint f = sgl; f < P.n; f += 32u) {\n"
+        "                const float d = (y[f] - mu) / mx;\n"
+        "                svar += d * d;\n"
+        "            }\n"
+        "            svar = simd_sum(svar) / float(P.n);\n"
+        "            const float inv_mx = 1.0f / mx;\n"
+        "            inv = inv_mx / sqrt(svar + P.eps * inv_mx * inv_mx);\n"
+        "        } else {\n"
+        "            float var = 0.0f;\n"
+        "            for (uint f = sgl; f < P.n; f += 32u) {\n"
+        "                const float d = y[f] - mu;\n"
+        "                var += d * d;\n"
+        "            }\n"
+        "            var = simd_sum(var) / float(P.n);\n"
+        "            inv = 1.0f / sqrt(var + P.eps);\n"
+        "        }\n"
+        "        if (!isfinite(mu) || !isfinite(inv)) nb += 1u;\n"
         "        for (uint f = sgl; f < P.n; f += 32u) {\n"
         "            const float g = gamma[f], bt = beta[f];\n"
         "            fl |= chk1(g) | chk1(bt);\n"
-        "            const float v = gnn_act((y[f] - mu) * inv * g + bt, P.act);\n"
+        "            const float pre = (y[f] - mu) * inv * g + bt;\n"
+        "            const float v = isfinite(pre) ? gnn_act(pre, P.act) : pre;\n"
         "            nb += nbad(v);\n"
         "            y[f] = v;\n"
         "        }\n"
         "    } else {\n"
         "        for (uint f = sgl; f < P.n; f += 32u) {\n"
-        "            const float v = gnn_act(y[f], P.act);\n"
+        "            const float pre = y[f];\n"
+        "            const float v = isfinite(pre) ? gnn_act(pre, P.act) : pre;\n"
         "            nb += nbad(v);\n"
         "            y[f] = v;\n"
         "        }\n"
@@ -2403,6 +2427,10 @@ static double hetero_choose_frac(bm_gpu_gnn *eng, int op, uint64_t key,
             total_work * (1.0 / tr->gpu_rate + 1.0 / tr->cpu_rate);
         double f = (den > 0.0) ? (num / den) : init_frac;
         if (f <= 0.0) {
+            if (tr->recal != 0u) {
+                tr->gpu_frac = GNN_HETERO_MIN_FRAC;
+                return GNN_HETERO_MIN_FRAC;
+            }
             tr->gpu_frac = 0.0;
             return 0.0;
         }
@@ -3948,6 +3976,14 @@ static bm_status gnn_drive(bm_gpu_gnn *ctx, const gnn_run *r,
         }
     }
     if (split == 0u) {
+        if (r->eff == BM_GNN_HETERO && ctx->user_split_frac == 0.0f) {
+            gnn_hetero_state *tr = &ctx->hetero[r->op];
+            if (tr->key == r->key) {
+                tr->calls++;
+                tr->recal =
+                    (tr->calls > 0u && (tr->calls & 63u) == 0u) ? 1u : 0u;
+            }
+        }
         *split_out = 0u;
         pthread_mutex_unlock(&ctx->lock);
         return cpu_fn(0u);

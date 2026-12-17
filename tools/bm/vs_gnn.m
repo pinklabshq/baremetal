@@ -227,14 +227,15 @@ static int gvs_make_ba(uint32_t N, uint32_t E, uint64_t seed, uint32_t *rp,
     return 1;
 }
 
-static void gvs_transpose(uint32_t N, uint32_t E, const uint32_t *rp,
-                          const uint32_t *ci, uint32_t *trp, uint32_t *tci,
-                          uint32_t *teid)
+static int gvs_transpose(uint32_t N, uint32_t E, const uint32_t *rp,
+                         const uint32_t *ci, uint32_t *trp, uint32_t *tci,
+                         uint32_t *teid)
 {
     memset(trp, 0, ((size_t)N + 1u) * sizeof(uint32_t));
     for (uint32_t e = 0u; e < E; e++) trp[ci[e] + 1u]++;
     for (uint32_t j = 0u; j < N; j++) trp[j + 1u] += trp[j];
-    uint32_t *cur = (uint32_t *)malloc((size_t)N * sizeof(uint32_t));
+    uint32_t *cur = (uint32_t *)malloc(((size_t)N + 1u) * sizeof(uint32_t));
+    if (cur == NULL) return 0;
     memcpy(cur, trp, (size_t)N * sizeof(uint32_t));
     for (uint32_t i = 0u; i < N; i++) {
         for (uint32_t e = rp[i]; e < rp[i + 1u]; e++) {
@@ -244,6 +245,7 @@ static void gvs_transpose(uint32_t N, uint32_t E, const uint32_t *rp,
         }
     }
     free(cur);
+    return 1;
 }
 
 // Row bounds giving each of T threads an equal share of edges + rows.
@@ -2267,11 +2269,11 @@ bm_status vs_gnn_prepare(const vs_request *request, vs_pair *pair,
             g->trp = (uint32_t *)malloc(((size_t)N + 1u) * 4u);
             g->tci = (uint32_t *)malloc((size_t)E * 4u);
             g->teid = (uint32_t *)malloc((size_t)E * 4u);
-            if (g->trp == NULL || g->tci == NULL || g->teid == NULL) {
+            if (g->trp == NULL || g->tci == NULL || g->teid == NULL ||
+                !gvs_transpose(N, E, g->rp, g->ci, g->trp, g->tci, g->teid)) {
                 gvs_release(st);
                 return BM_ERR_MEMORY;
             }
-            gvs_transpose(N, E, g->rp, g->ci, g->trp, g->tci, g->teid);
             for (uint32_t j = 0u; j < N; j++) {
                 const uint32_t d = g->trp[j + 1u] - g->trp[j];
                 if (d > g->maxdeg) g->maxdeg = d;

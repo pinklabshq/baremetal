@@ -1090,6 +1090,12 @@ static int test_cpu_nonfinite_and_range(void)
     CHECK(bm_cpu_gnn_sage_f32(g, big, bw, bwn, ws, b, y, &sg) ==
               BM_ERR_NONFINITE,
           "sage overflow to inf");
+    for (size_t i = 0u; i < E; i++) bw[i] = 1e10f;
+    for (size_t i = 0u; i < (size_t)F * F; i++) bwn[i] = -1e15f;
+    memset(ws, 0, (size_t)F * F * sizeof(float));
+    CHECK(bm_cpu_gnn_sage_f32(g, big, bw, bwn, ws, b, y, &sg) ==
+              BM_ERR_NONFINITE,
+          "sage negative overflow into RELU");
 
     bm_gnn_sddmm_params sd = {2u, 8u, 1e15f, 0u, 0u};
     float *o = (float *)calloc((size_t)E * 2u, sizeof(float));
@@ -1130,6 +1136,63 @@ static int test_cpu_nonfinite_and_range(void)
     CHECK(bm_cpu_gnn_gatv2_fwd_f32(g, gq, gk, gk, ga, go, NULL, NULL, &gp) ==
               BM_ERR_NONFINITE,
           "gat NaN attention vector");
+
+    // GATv2 backward validation parity: q range, odd-tail (HD=15) k/v range,
+    // and isolated-source k range must all return BM_ERR_RANGE.
+    {
+        uint32_t rp_iso[5] = {0u, 2u, 3u, 3u, 3u};
+        uint32_t ci_iso[3] = {0u, 1u, 0u};
+        bm_gnn_graph *gi = NULL;
+        CHECK(bm_gnn_graph_create(NULL, 4u, 4u, 3u, rp_iso, ci_iso,
+                                  BM_GNN_GRAPH_TRANSPOSE, &gi, NULL, 0u) ==
+                  BM_OK,
+              "iso graph");
+        bm_gnn_gat_params gpb = {3u, 5u, 0.2f, 0u, 0u};
+        const size_t hd = 15u, nn = 4u * hd;
+        float *bq = rand_f(nn, 0.5f, 41u), *bk = rand_f(nn, 0.5f, 42u);
+        float *bv = rand_f(nn, 0.5f, 43u), *ba = rand_f(hd, 0.5f, 44u);
+        float *bo = (float *)calloc(nn, 4u), *bl = (float *)calloc(12u, 4u);
+        float *bd = rand_f(nn, 0.5f, 45u);
+        float *dq = (float *)calloc(nn, 4u), *dk = (float *)calloc(nn, 4u);
+        float *dv = (float *)calloc(nn, 4u), *da = (float *)calloc(hd, 4u);
+        CHECK(bm_cpu_gnn_gatv2_fwd_f32(gi, bq, bk, bv, ba, bo, bl, NULL,
+                                       &gpb) == BM_OK,
+              "gat odd fwd");
+        CHECK(bm_cpu_gnn_gatv2_bwd_f32(gi, bq, bk, bv, ba, bo, bl, bd, dq, dk,
+                                       dv, da, &gpb) == BM_OK,
+              "gat odd bwd ok");
+        bq[2u * hd + 14u] = 2e15f; // isolated dst row q tail
+        CHECK(bm_cpu_gnn_gatv2_bwd_f32(gi, bq, bk, bv, ba, bo, bl, bd, dq, dk,
+                                       dv, da, &gpb) == BM_ERR_RANGE,
+              "gat bwd q range");
+        bq[2u * hd + 14u] = 0.25f;
+        bk[0u * hd + 14u] = 2e15f; // odd tail index 14 (HD % 4 != 0)
+        CHECK(bm_cpu_gnn_gatv2_bwd_f32(gi, bq, bk, bv, ba, bo, bl, bd, dq, dk,
+                                       dv, da, &gpb) == BM_ERR_RANGE,
+              "gat bwd k odd tail range");
+        bk[0u * hd + 14u] = 0.25f;
+        bv[1u * hd + 14u] = 2e15f; // odd tail index 14
+        CHECK(bm_cpu_gnn_gatv2_bwd_f32(gi, bq, bk, bv, ba, bo, bl, bd, dq, dk,
+                                       dv, da, &gpb) == BM_ERR_RANGE,
+              "gat bwd v odd tail range");
+        bv[1u * hd + 14u] = 0.25f;
+        bk[3u * hd + 14u] = 2e15f; // isolated source node 3
+        CHECK(bm_cpu_gnn_gatv2_bwd_f32(gi, bq, bk, bv, ba, bo, bl, bd, dq, dk,
+                                       dv, da, &gpb) == BM_ERR_RANGE,
+              "gat bwd isolated src k range");
+        free(bq);
+        free(bk);
+        free(bv);
+        free(ba);
+        free(bo);
+        free(bl);
+        free(bd);
+        free(dq);
+        free(dk);
+        free(dv);
+        free(da);
+        bm_gnn_graph_free(gi);
+    }
 
     free(gq);
     free(gk);
@@ -2978,6 +3041,101 @@ static int test_hw_summary_codes(id<MTLDevice> dev, id<MTLCommandQueue> q)
         free(big);
         bm_gnn_graph_free(gl);
         tg_free(&tl);
+    }
+    // Negative overflow into RELU must surface BM_ERR_NONFINITE on both
+    // gnn_gemm (SAGE) and gnn_epilogue (GCN layer), and an isolated-node
+    // residual input exceeding BM_GNN_MAX_ABS must surface BM_ERR_RANGE.
+    {
+        bm_gnn_sage_params sg = {F, F, BM_GNN_AGG_SUM, BM_GNN_ACT_RELU, 0u, 0u};
+        float *big = (float *)malloc((size_t)n * F * 4u);
+        float *bw = (float *)malloc((size_t)t.n_edges * 4u);
+        float *wn = (float *)malloc((size_t)F * F * 4u);
+        float *ws = (float *)calloc((size_t)F * F, 4u);
+        float *bb = (float *)calloc(F, 4u);
+        for (size_t i = 0u; i < (size_t)n * F; i++) big[i] = 1e15f;
+        for (size_t i = 0u; i < t.n_edges; i++) bw[i] = 1e10f;
+        for (size_t i = 0u; i < (size_t)F * F; i++) wn[i] = -1e15f;
+        id<MTLBuffer> xb2 = make_shared(dev, (size_t)n * F * 4u, big);
+        id<MTLBuffer> wb2 = make_shared(dev, (size_t)t.n_edges * 4u, bw);
+        id<MTLBuffer> wnb = make_shared(dev, (size_t)F * F * 4u, wn);
+        id<MTLBuffer> wsb = make_shared(dev, (size_t)F * F * 4u, ws);
+        id<MTLBuffer> bbf = make_shared(dev, (size_t)F * 4u, bb);
+        CHECK(bm_gpu_gnn_sage_f32(ctx, g, BR(xb2), BR(wb2), BR(wnb), BR(wsb),
+                                  BR(bbf), BR(yb), &sg, NULL) ==
+                  BM_ERR_NONFINITE,
+              "gpu sage negative overflow into RELU");
+
+        bm_gnn_layer_params lp;
+        memset(&lp, 0, sizeof lp);
+        lp.n_layers = 1u;
+        lp.ln_eps = 1e-5f;
+        lp.layer[0] = (bm_gnn_layer_desc){BM_GNN_LAYER_GCN, F, F, 0u,
+                                          BM_GNN_AGG_SUM, BM_GNN_ACT_RELU,
+                                          0u, 1u, 0.0f};
+        const size_t wc = bm_gnn_layer_weight_count(&lp);
+        float *lw = (float *)calloc(wc, 4u);
+        float *ly_cpu = (float *)calloc((size_t)n * F, 4u);
+        for (size_t i = 0u; i < (size_t)n * F; i++) big[i] = 1e10f;
+        for (uint32_t fo = 0u; fo < F; fo++) {
+            const float sign = (fo & 1u) ? -1e10f : 1e10f;
+            for (uint32_t fi = 0u; fi < F; fi++) lw[(size_t)fo * F + fi] = sign;
+        }
+        for (uint32_t fo = 0u; fo < F; fo++) lw[(size_t)F * F + F + fo] = 1.0f;
+        id<MTLBuffer> lxb = make_shared(dev, (size_t)n * F * 4u, big);
+        id<MTLBuffer> lwb = make_shared(dev, wc * 4u, lw);
+        CHECK(bm_cpu_gnn_layer_f32(g, big, lw, ly_cpu, &lp) == BM_OK,
+              "cpu large-scale layer norm");
+        CHECK(bm_gpu_gnn_layer_f32(ctx, g, BR(lxb), BR(lwb), BR(yb), &lp,
+                                   NULL) == BM_OK,
+              "gpu large-scale layer norm");
+        const float *ly_gpu = (const float *)yb.contents;
+        double err_num = 0.0, err_den = 0.0;
+        for (size_t i = 0u; i < (size_t)n * F; i++) {
+            const double d = (double)ly_gpu[i] - (double)ly_cpu[i];
+            err_num += d * d;
+            err_den += (double)ly_cpu[i] * (double)ly_cpu[i];
+        }
+        CHECK(err_den > 0.0 && sqrt(err_num / err_den) < 1e-4,
+              "gpu vs cpu large-scale layer norm rel %.3e",
+              sqrt(err_num / (err_den + 1e-30)));
+        free(ly_cpu);
+
+        uint32_t rp_iso[5] = {0u, 2u, 3u, 3u, 3u};
+        uint32_t ci_iso[3] = {0u, 1u, 0u};
+        bm_gnn_graph *gi = NULL;
+        CHECK(bm_gnn_graph_create(BR(dev), 4u, 4u, 3u, rp_iso, ci_iso, 0u, &gi,
+                                  NULL, 0u) == BM_OK,
+              "gpu iso graph");
+        bm_gnn_layer_params lr;
+        memset(&lr, 0, sizeof lr);
+        lr.n_layers = 1u;
+        lr.ln_eps = 1e-5f;
+        lr.layer[0] = (bm_gnn_layer_desc){BM_GNN_LAYER_GCN, F, F, 0u,
+                                          BM_GNN_AGG_SUM, BM_GNN_ACT_NONE,
+                                          1u, 0u, 0.0f};
+        float *ix = (float *)calloc(4u * F, 4u);
+        float *iw = (float *)calloc(bm_gnn_layer_weight_count(&lr), 4u);
+        float *iy = (float *)calloc(4u * F, 4u);
+        ix[3u * F + 2u] = 2e15f; // isolated node residual exceeds BM_GNN_MAX_ABS
+        id<MTLBuffer> ixb = make_shared(dev, 4u * F * 4u, ix);
+        id<MTLBuffer> iwb =
+            make_shared(dev, bm_gnn_layer_weight_count(&lr) * 4u, iw);
+        id<MTLBuffer> iyb = make_shared(dev, 4u * F * 4u, NULL);
+        CHECK(bm_cpu_gnn_layer_f32(gi, ix, iw, iy, &lr) == BM_ERR_RANGE,
+              "cpu iso residual range");
+        CHECK(bm_gpu_gnn_layer_f32(ctx, gi, BR(ixb), BR(iwb), BR(iyb), &lr,
+                                   NULL) == BM_ERR_RANGE,
+              "gpu iso residual range");
+        free(ix);
+        free(iw);
+        free(iy);
+        bm_gnn_graph_free(gi);
+        free(lw);
+        free(big);
+        free(bw);
+        free(wn);
+        free(ws);
+        free(bb);
     }
     bm_gpu_gnn_free(ctx);
 
