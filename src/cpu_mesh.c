@@ -551,8 +551,8 @@ typedef struct vnb_entry {
     uint32_t v;
     uint32_t out_opp;
     uint32_t in_opp;
-    uint16_t out_cnt;
-    uint16_t in_cnt;
+    uint32_t out_cnt;
+    uint32_t in_cnt;
 } vnb_entry;
 
 static int cmp_vnb_v(const void *a, const void *b)
@@ -2383,7 +2383,7 @@ static bm_status cpu_mesh_pcg_core(
         }
         int breakdown = 0;
         for (uint32_t c = 0u; c < channels; c++) {
-            if (!fixed_iters && done[c]) {
+            if (done[c]) {
                 ajob.alpha[c] = 0.0f;
             } else {
                 if (!isfinite(pq[c]) || pq[c] <= 0.0) {
@@ -3255,11 +3255,16 @@ bm_status bm_cpu_mesh_geodesic_heat_f32(const bm_mesh_topo *topo,
         }
         const double h_mean = esum / (double)topo->nnz_off;
         const double td = (double)t_scale * h_mean * h_mean;
-        if (!isfinite(td) || td <= 1.0e-30) {
+        const float tdf = (float)td;
+        if (!isfinite(td) || !isfinite(tdf)) {
+            mesh_scratch_release(slot, sc);
+            return BM_ERR_NONFINITE;
+        }
+        if (tdf <= MESH_AREA_EPS) {
             mesh_scratch_release(slot, sc);
             return BM_ERR_RANGE;
         }
-        heat_t = (float)td;
+        heat_t = tdf;
     }
 
     // Validate finite areas > 0 when weights were supplied externally.

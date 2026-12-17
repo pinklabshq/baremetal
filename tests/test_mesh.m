@@ -1734,7 +1734,7 @@ static void test_hw_parity_and_modes(id<MTLDevice> dev, id<MTLCommandQueue> q)
                   1e-3,
               "arap rots parity mode %d", mi);
 
-        // Early energy_rtol ARAP test on strictly-positive-energy bending mesh
+        // Early energy_rtol ARAP, multi-step implicit PCG stats, & fixed-iters PCG parity
         if (modes[mi] == BM_MESH_GPU) {
             bm_mesh_arap_params ap_early = {20u, 200u, 1.0e-5, 0.05, 0.0f, 0u,
                                             0u};
@@ -1748,6 +1748,67 @@ static void test_hw_parity_and_modes(id<MTLDevice> dev, id<MTLCommandQueue> q)
             CHECK(ie.converged == 1 && ie.iters < 20u && ie.energy > 0.0,
                   "arap early stop fired cleanly: iters=%u E=%g", ie.iters,
                   ie.energy);
+
+            // Multi-step implicit smooth (n_iters=2) total PCG iters parity
+            bm_mesh_smooth_params ip1 = {BM_MESH_SMOOTH_IMPLICIT, 1u, 0.0f,
+                                         0.0f, 0.01f, 200u, 1.0e-6, 0.0f, 0u,
+                                         0u};
+            bm_mesh_smooth_params ip2 = ip1;
+            ip2.n_iters = 2u;
+            bm_mesh_info g1 = {0}, g2 = {0}, c2 = {0};
+            float *c_im2 = (float *)malloc(v_b);
+            CHECK(bm_cpu_mesh_smooth_f32(&m.topo, noisy, c_ew, c_dg, c_ar, fx,
+                                         hpos, c_im2, &ip2, &c2) == BM_OK,
+                  "cpu implicit 2-step");
+            CHECK(bm_gpu_mesh_smooth_f32(
+                      ctx, gt, (__bridge void *)nb, (__bridge void *)ewb,
+                      (__bridge void *)dgb, (__bridge void *)arb,
+                      (__bridge void *)fxb, (__bridge void *)hpb,
+                      (__bridge void *)vob, &ip1, &g1) == BM_OK,
+                  "gpu implicit 1-step");
+            CHECK(bm_gpu_mesh_smooth_f32(
+                      ctx, gt, (__bridge void *)nb, (__bridge void *)ewb,
+                      (__bridge void *)dgb, (__bridge void *)arb,
+                      (__bridge void *)fxb, (__bridge void *)hpb,
+                      (__bridge void *)vob, &ip2, &g2) == BM_OK,
+                  "gpu implicit 2-step");
+            CHECK(g2.converged == 1 && g2.iters > g1.iters &&
+                      (g2.iters + 2u >= c2.iters) &&
+                      (c2.iters + 2u >= g2.iters),
+                  "gpu implicit 2-step summed iters: g1=%u g2=%u cpu=%u",
+                  g1.iters, g2.iters, c2.iters);
+            CHECK(rel_l2_f32_vs_f32((const float *)vob.contents, c_im2,
+                                    3u * nv) < 1e-4,
+                  "gpu implicit 2-step parity");
+            free(c_im2);
+
+            // Fixed-iters PCG flag parity on CPU & GPU: must preserve solution & report converged==1
+            bm_mesh_smooth_params ip_fx = ip1;
+            ip_fx.max_pcg_iters = g1.iters + 10u;
+            ip_fx.flags = BM_MESH_FLAG_PCG_FIXED_ITERS;
+            bm_mesh_info cfx = {0}, gfx = {0};
+            float *c_im_fx = (float *)malloc(v_b);
+            CHECK(bm_cpu_mesh_smooth_f32(&m.topo, noisy, c_ew, c_dg, c_ar, fx,
+                                         hpos, c_im_fx, &ip_fx, &cfx) == BM_OK,
+                  "cpu implicit fixed-iters");
+            CHECK(cfx.iters == ip_fx.max_pcg_iters && cfx.converged == 1,
+                  "cpu fixed-iters parity: iters=%u/%u conv=%d", cfx.iters,
+                  ip_fx.max_pcg_iters, cfx.converged);
+            CHECK(rel_l2_f32_vs_f32(c_im_fx, c_im, 3u * nv) < 1e-5,
+                  "cpu fixed-iters solution preserved");
+            CHECK(bm_gpu_mesh_smooth_f32(
+                      ctx, gt, (__bridge void *)nb, (__bridge void *)ewb,
+                      (__bridge void *)dgb, (__bridge void *)arb,
+                      (__bridge void *)fxb, (__bridge void *)hpb,
+                      (__bridge void *)vob, &ip_fx, &gfx) == BM_OK,
+                  "gpu implicit fixed-iters");
+            CHECK(gfx.iters == ip_fx.max_pcg_iters && gfx.converged == 1,
+                  "gpu fixed-iters parity: iters=%u/%u conv=%d", gfx.iters,
+                  ip_fx.max_pcg_iters, gfx.converged);
+            CHECK(rel_l2_f32_vs_f32((const float *)vob.contents, c_im,
+                                    3u * nv) < 1e-4,
+                  "gpu fixed-iters solution preserved");
+            free(c_im_fx);
         }
 
         bm_gpu_mesh_topo_free(gt);
@@ -1891,6 +1952,20 @@ static void test_hw_status_and_private_matrix(id<MTLDevice> dev,
                   (__bridge void *)p_v, (__bridge void *)p_vo,
                   (__bridge void *)p_rot, &ap1, NULL) == BM_ERR_RANGE,
               "all-priv V=3 zero pins -> BM_ERR_RANGE");
+        // Poison private scratch W1 with NaN via smooth, then verify ARAP zero pins
+        // still returns exact BM_ERR_RANGE (indirect guard prevents reading stale rhs_b).
+        CHECK(bm_gpu_mesh_smooth_f32(
+                  c, gt, (__bridge void *)p_nan, (__bridge void *)p_ew,
+                  (__bridge void *)p_dg, (__bridge void *)p_ar,
+                  (__bridge void *)p_fx, (__bridge void *)p_v,
+                  (__bridge void *)p_vo, &sp_i, NULL) == BM_ERR_NONFINITE,
+              "all-priv V=3 smooth NaN -> BM_ERR_NONFINITE");
+        CHECK(bm_gpu_mesh_arap_f32(
+                  c, gt, (__bridge void *)p_v, NULL, (__bridge void *)p_ew,
+                  (__bridge void *)p_dg, (__bridge void *)p_nofx,
+                  (__bridge void *)p_v, (__bridge void *)p_vo,
+                  (__bridge void *)p_rot, &ap1, NULL) == BM_ERR_RANGE,
+              "all-priv V=3 zero pins post-NaN -> BM_ERR_RANGE");
     }
 
     // 3. Per-slot private rejection matrix under BM_MESH_CPU and BM_MESH_HETERO

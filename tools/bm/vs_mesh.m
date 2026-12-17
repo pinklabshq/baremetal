@@ -2450,6 +2450,7 @@ static bm_status run_base_cand(meshvs_state *st, meshvs_cand c)
                                st->edge_w, st->fixed, st->hpos, 1,
                                st->gcd_ws.svd_work, st->base_out1, NULL,
                                st->gcd_ws.col_b);
+            __block int any_fail = 0;
             dispatch_apply(
                 3u, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0),
                 ^(size_t ch) {
@@ -2464,14 +2465,17 @@ static bm_status run_base_cand(meshvs_state *st, meshvs_cand c)
                     DenseVector_Float dx = {.count = (int)nv,
                                             .data = st->gcd_ws.col_x +
                                                     ch * (size_t)nv};
-                    if (use_sym) {
-                        SparseSolve(SparseConjugateGradient(opts), st->sp_sym,
-                                    db, dx, st->pre_sym);
-                    } else {
-                        SparseSolve(SparseConjugateGradient(opts), st->sp_ord,
-                                    db, dx, st->pre_ord);
+                    SparseIterativeStatus_t ast =
+                        use_sym ? SparseSolve(SparseConjugateGradient(opts),
+                                              st->sp_sym, db, dx, st->pre_sym)
+                                : SparseSolve(SparseConjugateGradient(opts),
+                                              st->sp_ord, db, dx, st->pre_ord);
+                    if (ast != SparseIterativeConverged &&
+                        ast != SparseIterativeMaxIterations) {
+                        __atomic_store_n(&any_fail, 1, __ATOMIC_RELAXED);
                     }
                 });
+            if (any_fail) return BM_ERR_MISMATCH;
             dispatch_apply(
                 MESHVS_CPU_THREADS,
                 dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0),

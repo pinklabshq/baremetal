@@ -455,6 +455,7 @@ static NSString *mesh_metal_source_part1(void)
         "struct ArapState {\n"
         "    uint ind_arap[3];\n"
         "    uint ind_arap_red[3];\n"
+        "    uint ind_arap_ng[3];\n"
         "    uint outer_iters;\n"
         "    uint total_pcg_iters;\n"
         "    uint arap_converged; // 0 = running, 1 = converged, 2 = breakdown/error\n"
@@ -1094,8 +1095,10 @@ static NSString *mesh_metal_source_part1(void)
         "    uint sgl [[thread_index_in_simdgroup]],\n"
         "    uint sgid [[simdgroup_index_in_threadgroup]]) {\n"
         "    float2 loc = float2(0.0f);\n"
-        "    for (uint i = lid; i < P.n_groups; i += MESH_TG) {\n"
-        "        loc = df_add(loc, part_sum[i]);\n"
+        "    if (P.explicit_dt <= 0.0f) {\n"
+        "        for (uint i = lid; i < P.n_groups; i += MESH_TG) {\n"
+        "            loc = df_add(loc, part_sum[i]);\n"
+        "        }\n"
         "    }\n"
         "    threadgroup float2 sg_buf[MESH_SG_COUNT];\n"
         "    float2 tot = df_tg_sum(loc, lid, sgl, sgid, sg_buf);\n"
@@ -1127,7 +1130,10 @@ static NSString *mesh_metal_source_part1(void)
         "                float2 nnz_df = df_from_u32(P.nnz_off);\n"
         "                float hm = (tot.x + tot.y) / (nnz_df.x + nnz_df.y);\n"
         "                dt = P.time_scale * hm * hm;\n"
-        "                if (!isfinite(dt) || dt <= MESH_AREA_EPS) {\n"
+        "                if (!isfinite(dt)) {\n"
+        "                    record_err(err_flag, 1u);\n"
+        "                    dt = 1.0f;\n"
+        "                } else if (dt <= MESH_AREA_EPS) {\n"
         "                    record_err(err_flag, 2u);\n"
         "                    dt = 1.0f;\n"
         "                }\n"
@@ -1311,16 +1317,25 @@ static NSString *mesh_metal_source_part2(void)
         "}\n"
         "\n"
         "static inline void set_arap_ind(device ArapState *ast, uint n_tg_v,\n"
-        "                                bool active) {\n"
+        "                                uint n_groups, bool active) {\n"
         "    if (active) {\n"
         "        ast->ind_arap[0] = n_tg_v; ast->ind_arap[1] = 1u; ast->ind_arap[2] = 1u;\n"
         "        ast->ind_arap_red[0] = 1u; ast->ind_arap_red[1] = 1u;\n"
         "        ast->ind_arap_red[2] = 1u;\n"
+        "        ast->ind_arap_ng[0] = n_groups; ast->ind_arap_ng[1] = 1u;\n"
+        "        ast->ind_arap_ng[2] = 1u;\n"
         "    } else {\n"
         "        ast->ind_arap[0] = 0u; ast->ind_arap[1] = 0u; ast->ind_arap[2] = 0u;\n"
         "        ast->ind_arap_red[0] = 0u; ast->ind_arap_red[1] = 0u;\n"
         "        ast->ind_arap_red[2] = 0u;\n"
+        "        ast->ind_arap_ng[0] = 0u; ast->ind_arap_ng[1] = 0u;\n"
+        "        ast->ind_arap_ng[2] = 0u;\n"
         "    }\n"
+        "}\n"
+        "\n"
+        "static inline bool pcg_is_converged(const device PcgState *pst) {\n"
+        "    return pst->converged == 1u ||\n"
+        "           (pst->converged == 0u && pst->done_mask == 7u);\n"
         "}\n"
         "\n"
         "// ---------------------------------------------------------------------------\n"
@@ -1508,7 +1523,7 @@ static NSString *mesh_metal_source_part2(void)
         "    const device float2 *part_r2 [[buffer(1)]],\n"
         "    const device float2 *part_rz [[buffer(2)]],\n"
         "    device PcgState *st [[buffer(3)]],\n"
-        "    const device atomic_uint *err_flag [[buffer(4)]],\n"
+        "    device atomic_uint *err_flag [[buffer(4)]],\n"
         "    constant PcgP &P [[buffer(5)]],\n"
         "    uint lid [[thread_position_in_threadgroup]],\n"
         "    uint sgl [[thread_index_in_simdgroup]],\n"
@@ -1566,6 +1581,7 @@ static NSString *mesh_metal_source_part2(void)
         "        if (P.channels == 1u) dmask |= 6u;\n"
         "        st->done_mask = dmask;\n"
         "        if (bad) {\n"
+        "            record_err(err_flag, 1u);\n"
         "            st->err_code = 1u;\n"
         "            st->converged = 2u;\n"
         "            set_pcg_ind(st, P.n_tg_v, false);\n"
@@ -1685,7 +1701,7 @@ static NSString *mesh_metal_source_part2(void)
         "        bool breakdown = false;\n"
         "        uint dmask = st->done_mask;\n"
         "        for (uint c = 0u; c < P.channels; c++) {\n"
-        "            if (P.fixed_iters == 0u && ((dmask >> c) & 1u) != 0u) {\n"
+        "            if (((dmask >> c) & 1u) != 0u) {\n"
         "                st->alpha[c] = 0.0f;\n"
         "            } else {\n"
         "                float pq = tp[c].x + tp[c].y;\n"
@@ -2066,10 +2082,10 @@ static NSString *mesh_metal_source_part2(void)
         "    ast->last_rel_res = 0.0f;\n"
         "    if (e != 0u) {\n"
         "        ast->arap_converged = 2u;\n"
-        "        set_arap_ind(ast, P.n_tg_v, false);\n"
+        "        set_arap_ind(ast, P.n_tg_v, P.n_groups, false);\n"
         "    } else {\n"
         "        ast->arap_converged = 0u;\n"
-        "        set_arap_ind(ast, P.n_tg_v, true);\n"
+        "        set_arap_ind(ast, P.n_tg_v, P.n_groups, true);\n"
         "    }\n"
         "}\n"
         "\n"
@@ -2084,7 +2100,11 @@ static NSString *mesh_metal_source_part2(void)
         "    device atomic_uint *err_flag [[buffer(7)]],\n"
         "    constant ArapP &P [[buffer(8)]],\n"
         "    uint gid [[thread_position_in_grid]]) {\n"
-        "    if (P.iter_idx != 0xffffffffu && ast->arap_converged != 0u) return;\n"
+        "    if (P.iter_idx == 0xfffffffeu) {\n"
+        "        if (ast->arap_converged == 2u) return;\n"
+        "    } else if (P.iter_idx != 0xffffffffu && ast->arap_converged != 0u) {\n"
+        "        return;\n"
+        "    }\n"
         "    if (gid >= P.v_count) return;\n"
         "    const uint i = P.v_start + gid;\n"
         "    const float3 pi = load_v3(verts_rest, i);\n"
@@ -2182,7 +2202,11 @@ static NSString *mesh_metal_source_part2(void)
         "    uint sgid [[simdgroup_index_in_threadgroup]],\n"
         "    uint tgid [[threadgroup_position_in_grid]],\n"
         "    uint ntg [[threadgroups_per_grid]]) {\n"
-        "    if (P.iter_idx != 0xffffffffu && ast->arap_converged != 0u) return;\n"
+        "    if (P.iter_idx == 0xfffffffeu) {\n"
+        "        if (ast->arap_converged == 2u) return;\n"
+        "    } else if (P.iter_idx != 0xffffffffu && ast->arap_converged != 0u) {\n"
+        "        return;\n"
+        "    }\n"
         "    float2 loc = float2(0.0f);\n"
         "    const uint stride = ntg * MESH_TG;\n"
         "    for (uint i = gid; i < P.n_verts; i += stride) {\n"
@@ -2232,7 +2256,7 @@ static NSString *mesh_metal_source_part2(void)
         "    if (lid == 0u) {\n"
         "        ast->outer_iters++;\n"
         "        ast->total_pcg_iters += pst->iters;\n"
-        "        if (pst->converged != 1u) ast->all_pcg_conv = 0u;\n"
+        "        if (!pcg_is_converged(pst)) ast->all_pcg_conv = 0u;\n"
         "        float b2 = (pst->b2[0].x + pst->b2[0].y) +\n"
         "                   (pst->b2[1].x + pst->b2[1].y) +\n"
         "                   (pst->b2[2].x + pst->b2[2].y);\n"
@@ -2245,7 +2269,7 @@ static NSString *mesh_metal_source_part2(void)
         "        if (gerr != 0u || pst->err_code != 0u) {\n"
         "            ast->err_code = (gerr != 0u) ? gerr : pst->err_code;\n"
         "            ast->arap_converged = 2u;\n"
-        "            set_arap_ind(ast, P.n_tg_v, false);\n"
+        "            set_arap_ind(ast, P.n_tg_v, P.n_groups, false);\n"
         "            return;\n"
         "        }\n"
         "        ast->curr_energy = tot;\n"
@@ -2255,13 +2279,13 @@ static NSString *mesh_metal_source_part2(void)
         "            if (!isfinite(ce)) {\n"
         "                ast->err_code = 1u;\n"
         "                ast->arap_converged = 2u;\n"
-        "                set_arap_ind(ast, P.n_tg_v, false);\n"
+        "                set_arap_ind(ast, P.n_tg_v, P.n_groups, false);\n"
         "            } else if (ce <= 1.0e-30f ||\n"
         "                       (P.iter_idx > 0u &&\n"
         "                        (pe - ce) <= P.energy_rtol * max(pe, 1.0e-30f))) {\n"
         "                ast->arap_converged = 1u;\n"
         "                ast->all_pcg_conv = 1u;\n"
-        "                set_arap_ind(ast, P.n_tg_v, false);\n"
+        "                set_arap_ind(ast, P.n_tg_v, P.n_groups, false);\n"
         "            } else {\n"
         "                ast->prev_energy = tot;\n"
         "            }\n"
@@ -2281,6 +2305,31 @@ static NSString *mesh_metal_source_part2(void)
         "    }\n"
         "}\n"
         "\n"
+        "// Accumulates multi-step implicit PCG stats into geo_meta[4..6].\n"
+        "kernel void mesh_smooth_accum_stat_f32(\n"
+        "    const device PcgState *pst [[buffer(0)]],\n"
+        "    device float *geo_meta [[buffer(1)]],\n"
+        "    constant uint &step_idx [[buffer(2)]],\n"
+        "    uint gid [[thread_position_in_grid]]) {\n"
+        "    if (gid != 0u) return;\n"
+        "    uint cv = pcg_is_converged(pst) ? 1u : 0u;\n"
+        "    if (step_idx == 0u) {\n"
+        "        geo_meta[4] = as_type<float>(pst->iters);\n"
+        "        geo_meta[5] = as_type<float>(cv);\n"
+        "        geo_meta[6] = as_type<float>(pst->err_code);\n"
+        "    } else {\n"
+        "        uint prev_it = as_type<uint>(geo_meta[4]);\n"
+        "        uint prev_cv = as_type<uint>(geo_meta[5]);\n"
+        "        uint prev_er = as_type<uint>(geo_meta[6]);\n"
+        "        geo_meta[4] = as_type<float>(prev_it + pst->iters);\n"
+        "        geo_meta[5] = as_type<float>((prev_cv != 0u && cv != 0u) ? 1u : 0u);\n"
+        "        uint ne = (prev_er == 1u || pst->err_code == 1u)\n"
+        "                      ? 1u\n"
+        "                      : (prev_er != 0u ? prev_er : pst->err_code);\n"
+        "        geo_meta[6] = as_type<float>(ne);\n"
+        "    }\n"
+        "}\n"
+        "\n"
         "// Records heat PCG iters/converged into geo_meta[4..5] before Poisson PCG reuses PcgState.\n"
         "kernel void mesh_geo_save_heat_stat_f32(\n"
         "    const device PcgState *pst [[buffer(0)]],\n"
@@ -2288,7 +2337,7 @@ static NSString *mesh_metal_source_part2(void)
         "    uint gid [[thread_position_in_grid]]) {\n"
         "    if (gid == 0u) {\n"
         "        geo_meta[4] = as_type<float>(pst->iters);\n"
-        "        geo_meta[5] = as_type<float>(pst->converged);\n"
+        "        geo_meta[5] = as_type<float>(pcg_is_converged(pst) ? 1u : 0u);\n"
         "    }\n"
         "}\n"
         "\n"
@@ -2337,9 +2386,16 @@ static NSString *mesh_metal_source_part2(void)
         "        conv = (gerr == 0u) ? 1u : 0u;\n"
         "        m0 = float(iters);\n"
         "    } else if (P.mode == 3u) { // Implicit PCG\n"
-        "        iters = pst->iters;\n"
-        "        conv = (pst->converged == 1u && gerr == 0u) ? 1u : 0u;\n"
-        "        if (gerr == 0u && pst->err_code != 0u) gerr = pst->err_code;\n"
+        "        if (P.extra0 != 0u) {\n"
+        "            uint acc_er = as_type<uint>(geo_meta[6]);\n"
+        "            if (gerr == 0u && acc_er != 0u) gerr = acc_er;\n"
+        "            iters = as_type<uint>(geo_meta[4]);\n"
+        "            conv = (as_type<uint>(geo_meta[5]) != 0u && gerr == 0u) ? 1u : 0u;\n"
+        "        } else {\n"
+        "            iters = pst->iters;\n"
+        "            if (gerr == 0u && pst->err_code != 0u) gerr = pst->err_code;\n"
+        "            conv = (pcg_is_converged(pst) && gerr == 0u) ? 1u : 0u;\n"
+        "        }\n"
         "        float b2 = (pst->b2[0].x + pst->b2[0].y) +\n"
         "                   (pst->b2[1].x + pst->b2[1].y) +\n"
         "                   (pst->b2[2].x + pst->b2[2].y);\n"
@@ -2353,8 +2409,8 @@ static NSString *mesh_metal_source_part2(void)
         "        uint h_cv = as_type<uint>(geo_meta[5]);\n"
         "        iters = pst->iters;\n"
         "        aux_iters = h_it;\n"
-        "        conv = (h_cv == 1u && pst->converged == 1u && gerr == 0u) ? 1u : 0u;\n"
         "        if (gerr == 0u && pst->err_code != 0u) gerr = pst->err_code;\n"
+        "        conv = (h_cv == 1u && pcg_is_converged(pst) && gerr == 0u) ? 1u : 0u;\n"
         "        float b2 = pst->b2[0].x + pst->b2[0].y;\n"
         "        float r2 = pst->r2[0].x + pst->r2[0].y;\n"
         "        m0 = float(iters);\n"
@@ -2373,8 +2429,8 @@ static NSString *mesh_metal_source_part2(void)
         "        m1 = ast->last_rel_res;\n"
         "    } else if (P.mode == 6u) { // ARAP hetero step: PCG stats + energy from part_a\n"
         "        iters = pst->iters;\n"
-        "        conv = (pst->converged == 1u && gerr == 0u) ? 1u : 0u;\n"
         "        if (gerr == 0u && pst->err_code != 0u) gerr = pst->err_code;\n"
+        "        conv = (pcg_is_converged(pst) && gerr == 0u) ? 1u : 0u;\n"
         "        float b2 = (pst->b2[0].x + pst->b2[0].y) +\n"
         "                   (pst->b2[1].x + pst->b2[1].y) +\n"
         "                   (pst->b2[2].x + pst->b2[2].y);\n"
@@ -2447,6 +2503,7 @@ typedef struct mesh_gpu_cache {
     id<MTLComputePipelineState> arap_energy_part;
     id<MTLComputePipelineState> arap_outer_check;
     id<MTLComputePipelineState> arap_guard_pcg;
+    id<MTLComputePipelineState> smooth_accum;
     id<MTLComputePipelineState> finalize;
     struct mesh_gpu_cache *next;
 } mesh_gpu_cache;
@@ -2489,6 +2546,7 @@ static void clear_mesh_cache(mesh_gpu_cache *c)
     c->arap_energy_part = nil;
     c->arap_outer_check = nil;
     c->arap_guard_pcg = nil;
+    c->smooth_accum = nil;
     c->finalize = nil;
 }
 
@@ -2607,6 +2665,8 @@ static mesh_gpu_cache *get_mesh_gpu_cache(id<MTLDevice> dev, char *msg,
         make_pso(dev, lib, @"mesh_arap_outer_check_f32", msg, msz);
     n->arap_guard_pcg =
         make_pso(dev, lib, @"mesh_arap_guard_pcg_f32", msg, msz);
+    n->smooth_accum =
+        make_pso(dev, lib, @"mesh_smooth_accum_stat_f32", msg, msz);
     n->finalize = make_pso(dev, lib, @"mesh_finalize_f32", msg, msz);
 
     const int ok =
@@ -2623,7 +2683,8 @@ static mesh_gpu_cache *get_mesh_gpu_cache(id<MTLDevice> dev, char *msg,
          n->arap_init != nil && n->arap_init_state != nil &&
          n->arap_local_svd != nil && n->arap_build_rhs != nil &&
          n->arap_energy_part != nil && n->arap_outer_check != nil &&
-         n->arap_guard_pcg != nil && n->finalize != nil);
+         n->arap_guard_pcg != nil && n->smooth_accum != nil &&
+         n->finalize != nil);
     if (!ok) {
         clear_mesh_cache(n);
         free(n);
@@ -3264,7 +3325,10 @@ static bm_status check_smooth_psos(const mesh_gpu_cache *c,
         }
         return BM_OK;
     }
-    if (!check_tg_fit(c->imp_build_rhs, MESH_TG)) return BM_ERR_UNSUPPORTED;
+    if (!check_tg_fit(c->imp_build_rhs, MESH_TG) ||
+        !check_tg_fit(c->smooth_accum, 1u)) {
+        return BM_ERR_UNSUPPORTED;
+    }
     return check_pcg_psos(c);
 }
 
@@ -3561,6 +3625,11 @@ static void enc_pcg_core(
     id<MTLBuffer> ro = c->ro_dummy;
 
     // 1. Build inv_d and masked x0 into q_b (temporary input for init_res).
+    id<MTLBuffer> ast_b = sc->_priv[MESH_SC_PRIV_ARAP_ST];
+    const size_t ind_arap_v_off = 0u;
+    const size_t ind_arap_red_off = 3u * sizeof(uint32_t);
+    const size_t ind_arap_ng_off = 6u * sizeof(uint32_t);
+
     [enc setComputePipelineState:c->pcg_setup_invd];
     [enc setBuffer:dg_b offset:dg_off atIndex:0u];
     [enc setBuffer:(ar_b != nil ? ar_b : ro) offset:(ar_b != nil ? ar_off : 0u) atIndex:1u];
@@ -3571,8 +3640,14 @@ static void enc_pcg_core(
     [enc setBuffer:q_b offset:0u atIndex:6u];
     [enc setBuffer:pst offset:0u atIndex:7u];
     [enc setBytes:&p length:sizeof p atIndex:8u];
-    [enc dispatchThreadgroups:MTLSizeMake(ntg_all > 0u ? ntg_all : 1u, 1u, 1u)
-        threadsPerThreadgroup:MTLSizeMake(MESH_TG, 1u, 1u)];
+    if (guard_by_arap) {
+        [enc dispatchThreadgroupsWithIndirectBuffer:ast_b
+                               indirectBufferOffset:ind_arap_v_off
+                              threadsPerThreadgroup:MTLSizeMake(MESH_TG, 1u, 1u)];
+    } else {
+        [enc dispatchThreadgroups:MTLSizeMake(ntg_all > 0u ? ntg_all : 1u, 1u, 1u)
+            threadsPerThreadgroup:MTLSizeMake(MESH_TG, 1u, 1u)];
+    }
 
     // 2. Initial residual r0 = rhs - A * x0, p0 = inv_d * r0, b2/r2/rz.
     [enc setComputePipelineState:c->pcg_init_res];
@@ -3593,8 +3668,14 @@ static void enc_pcg_core(
     [enc setBuffer:pst offset:0u atIndex:14u];
     [enc setBuffer:sc->_priv[MESH_SC_PRIV_ERR] offset:0u atIndex:15u];
     [enc setBytes:&p length:sizeof p atIndex:16u];
-    [enc dispatchThreadgroups:MTLSizeMake(ng, 1u, 1u)
-        threadsPerThreadgroup:MTLSizeMake(MESH_TG, 1u, 1u)];
+    if (guard_by_arap) {
+        [enc dispatchThreadgroupsWithIndirectBuffer:ast_b
+                               indirectBufferOffset:ind_arap_ng_off
+                              threadsPerThreadgroup:MTLSizeMake(MESH_TG, 1u, 1u)];
+    } else {
+        [enc dispatchThreadgroups:MTLSizeMake(ng, 1u, 1u)
+            threadsPerThreadgroup:MTLSizeMake(MESH_TG, 1u, 1u)];
+    }
 
     // 3. Finalize init state & arm/disarm indirect slots.
     [enc setComputePipelineState:c->pcg_init_finish];
@@ -3604,8 +3685,14 @@ static void enc_pcg_core(
     [enc setBuffer:pst offset:0u atIndex:3u];
     [enc setBuffer:sc->_priv[MESH_SC_PRIV_ERR] offset:0u atIndex:4u];
     [enc setBytes:&p length:sizeof p atIndex:5u];
-    [enc dispatchThreadgroups:MTLSizeMake(1u, 1u, 1u)
-        threadsPerThreadgroup:MTLSizeMake(MESH_TG, 1u, 1u)];
+    if (guard_by_arap) {
+        [enc dispatchThreadgroupsWithIndirectBuffer:ast_b
+                               indirectBufferOffset:ind_arap_red_off
+                              threadsPerThreadgroup:MTLSizeMake(MESH_TG, 1u, 1u)];
+    } else {
+        [enc dispatchThreadgroups:MTLSizeMake(1u, 1u, 1u)
+            threadsPerThreadgroup:MTLSizeMake(MESH_TG, 1u, 1u)];
+    }
 
     if (guard_by_arap) {
         [enc setComputePipelineState:c->arap_guard_pcg];
@@ -3871,8 +3958,21 @@ static void enc_smooth_core(
                          use_ar, use_ar_off, fx_b, fx_off, rhs_b, 0u, vout_b,
                          vout_off, sc, 3u, 1.0f, dt, UINT32_MAX, 0u, max_pcg,
                          rtol, fixed_it, 0);
+            if (n_steps > 1u) {
+                [enc setComputePipelineState:c->smooth_accum];
+                [enc setBuffer:sc->_priv[MESH_SC_PRIV_PCG_ST]
+                        offset:0u
+                       atIndex:0u];
+                [enc setBuffer:sc->_priv[MESH_SC_PRIV_META]
+                        offset:0u
+                       atIndex:1u];
+                [enc setBytes:&s length:sizeof s atIndex:2u];
+                [enc dispatchThreadgroups:MTLSizeMake(1u, 1u, 1u)
+                    threadsPerThreadgroup:MTLSizeMake(1u, 1u, 1u)];
+            }
         }
-        enc_finalize(enc, c, sc, 3u, 1u, 0u, sum_b, sum_off, write_sync);
+        enc_finalize(enc, c, sc, 3u, 1u, n_steps > 1u ? 1u : 0u, sum_b, sum_off,
+                     write_sync);
     }
 }
 
@@ -4131,6 +4231,7 @@ static void enc_arap_core(
 
     const size_t ind_arap_off = 0u;
     const size_t ind_arap_red_off = 3u * sizeof(uint32_t);
+    const size_t ind_arap_ng_off = 6u * sizeof(uint32_t);
 
     for (uint32_t iter = 0u; iter < n_iters; iter++) {
         ap.iter_idx = iter;
@@ -4188,8 +4289,9 @@ static void enc_arap_core(
             [enc setBuffer:sc->_priv[MESH_SC_PRIV_PARTA] offset:0u atIndex:6u];
             [enc setBuffer:ast offset:0u atIndex:7u];
             [enc setBytes:&ap length:sizeof ap atIndex:8u];
-            [enc dispatchThreadgroups:MTLSizeMake(ng_v, 1u, 1u)
-                threadsPerThreadgroup:MTLSizeMake(MESH_TG, 1u, 1u)];
+            [enc dispatchThreadgroupsWithIndirectBuffer:ast
+                                   indirectBufferOffset:ind_arap_ng_off
+                                  threadsPerThreadgroup:MTLSizeMake(MESH_TG, 1u, 1u)];
         }
 
         [enc setComputePipelineState:c->arap_outer_check];
@@ -4205,8 +4307,8 @@ static void enc_arap_core(
 
     uint32_t recomputed_en = 0u;
     if (rot_b != nil) {
-        // Refresh rotations_out to match final verts_out unconditionally.
-        ap.iter_idx = 0xffffffffu;
+        // Refresh rotations_out to match final verts_out unless init/run errored.
+        ap.iter_idx = 0xfffffffeu;
         [enc setComputePipelineState:c->arap_local_svd];
         [enc setBuffer:gt->adj_ptr_b offset:0u atIndex:0u];
         [enc setBuffer:gt->adj_col_b offset:0u atIndex:1u];
