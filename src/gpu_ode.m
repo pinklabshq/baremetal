@@ -5227,7 +5227,7 @@ static bm_status encode_adjoint_sc(
              check_tg_fit(c->adj_f128_fwd, 128u) &&
              check_tg_fit(c->adj_f128_bwd2, 128u));
         const uint32_t max_dim = D > H ? D : H;
-        const uint32_t chunk_cap = (max_dim > 128u) ? 1024u : 2048u;
+        const uint32_t chunk_cap = (max_dim > 128u) ? 2048u : 4096u;
         const uint32_t max_cb = b_count < chunk_cap ? b_count : chunk_cap;
         const uint32_t t_d = (D + 63u) / 64u;
         const uint32_t t_h = (H + 63u) / 64u;
