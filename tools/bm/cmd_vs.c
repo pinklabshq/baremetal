@@ -414,6 +414,14 @@ typedef struct vs_case {
     "1024x12x20 4096x12x20 8192x18x16 16384x18x16"
 #define ROBOTICS_GPU_ILQR_SIZES                                                \
     "256x12x4x40 512x16x6x50 1024x16x6x50 2048x24x8x40"
+#define SLAM_HETERO_IMU_SIZES "4096x50 8192x100 16384x100 32768x100"
+#define SLAM_GPU_REPROJ_SIZES "262144 1048576 2097152 4194304"
+#define SLAM_HETERO_REPROJ_SIZES "524288 1048576 2097152 4194304"
+#define SLAM_GPU_BA_SIZES                                                      \
+    "128x8192x131072 256x16384x262144 512x32768x524288 1024x65536x1048576"
+#define SLAM_HETERO_BA_SIZES                                                   \
+    "256x16384x262144 512x32768x524288 1024x65536x1048576 2048x131072x2097152"
+#define SLAM_GPU_PGO_SIZES "2048x8192 8192x32768 16384x65536 32768x131072"
 
 // One line per case. A case on another device brings its own prepare.
 static const vs_case cases[] = {
@@ -2049,6 +2057,40 @@ static const vs_case cases[] = {
      "(L1/L0/exL1/exL0 + .ev)",
      "bm_gpu_robotics_ilqr_f32 (single-CB TG-resident GPU iLQR)",
      ROBOTICS_GPU_ILQR_SIZES, "16x8x4x10", vs_robotics_prepare},
+    // Whole-machine Visual-Inertial Odometry, Matrix-Free Schur-Complement
+    // Sparse Bundle Adjustment, and SE(3) Pose-Graph SLAM cases against Apple
+    // MPSGraph (L1/L0/exL1/exL0 + .ev), Accelerate ($NEWLAPACK dense Schur &
+    // SparseSolve), and 10-core zero-malloc GCD baselines.
+    {"slam.hetero.imu_preint.f32",
+     "fastest passing of 10-core zero-malloc GCD and MPSGraph "
+     "(L1/L0/exL1/exL0 + .ev)",
+     "bm_gpu_slam_imu_preint_f32 (HETERO Metal + 10-core NEON Forster IMU)",
+     SLAM_HETERO_IMU_SIZES, "512x25", vs_slam_prepare},
+    {"gpu.slam.reproj_jac.f32",
+     "fastest passing of 10-core zero-malloc GCD and MPSGraph "
+     "(L1/L0/exL1/exL0 + .ev)",
+     "bm_gpu_slam_reproj_jac_f32 (Metal Brown-Conrady IRLS + Jacobians)",
+     SLAM_GPU_REPROJ_SIZES, "65536", vs_slam_prepare},
+    {"slam.hetero.reproj_jac.f32",
+     "fastest passing single-device baseline (10-core zero-malloc GCD and "
+     "MPSGraph L1/L0/exL1/exL0 + .ev)",
+     "bm_gpu_slam_reproj_jac_f32 (HETERO Metal + 10-core NEON reprojection)",
+     SLAM_HETERO_REPROJ_SIZES, "65536", vs_slam_prepare},
+    {"gpu.slam.ba_schur_lm.f32",
+     "fastest passing of 10-core Accelerate $NEWLAPACK dense Schur and "
+     "10-core zero-malloc GCD matrix-free PCG",
+     "bm_gpu_slam_ba_lm_f32 (single-CB GPU matrix-free Schur-complement LM)",
+     SLAM_GPU_BA_SIZES, "32x1024x8192", vs_slam_prepare},
+    {"slam.hetero.ba_schur_lm.f32",
+     "fastest passing single-device baseline (10-core Accelerate $NEWLAPACK "
+     "dense Schur and 10-core zero-malloc GCD matrix-free PCG)",
+     "bm_gpu_slam_ba_lm_f32 (HETERO additive-Schur Metal + 10-core NEON LM)",
+     SLAM_HETERO_BA_SIZES, "32x1024x8192", vs_slam_prepare},
+    {"gpu.slam.pgo_se3.f32",
+     "fastest passing of 10-core Accelerate SparseSolve and 10-core "
+     "zero-malloc GCD SE(3) PGO",
+     "bm_gpu_slam_pgo_lm_f32 (single-CB GPU SE(3) Pose-Graph LM + BJ-PCG)",
+     SLAM_GPU_PGO_SIZES, "512x2048", vs_slam_prepare},
 };
 
 #define CASE_COUNT (sizeof cases / sizeof cases[0])

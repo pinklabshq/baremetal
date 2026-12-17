@@ -591,4 +591,15 @@ bm_status vs_fin_prepare(const vs_request *request, vs_pair *pair,
 bm_status vs_robotics_prepare(const vs_request *request, vs_pair *pair,
                               char *message, size_t message_size);
 
+// Whole-machine baremetal Visual-Inertial Odometry, Matrix-Free Schur-
+// Complement Sparse Bundle Adjustment, and SE(3) Pose-Graph SLAM cases
+// (whole-machine Forster IMU preintegration, GPU and whole-machine
+// Brown-Conrady IRLS reprojection & analytic Jacobians, GPU and whole-machine
+// matrix-free Schur-complement LM Bundle Adjustment, and single-CB GPU SE(3)
+// Pose-Graph Optimization) raced head to head against Apple MPSGraph
+// (L1/L0/exL1/exL0 + .ev), Accelerate ($NEWLAPACK dense Schur & SparseSolve),
+// and zero-malloc 10-core GCD baselines.
+bm_status vs_slam_prepare(const vs_request *request, vs_pair *pair,
+                          char *message, size_t message_size);
+
 #endif
