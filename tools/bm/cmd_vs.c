@@ -487,6 +487,14 @@ typedef struct vs_case {
 #define COMM_HETERO_MIMO_SIZES "65536x4x4 32768x8x8 131072x8x8 32768x16x16"
 #define COMM_HETERO_LDPC_SIZES "256x64x15 512x128x15 1024x128x20 1024x256x20"
 #define COMM_HETERO_POLAR_SIZES "1024x256x4 4096x256x4 2048x512x4 4096x1024x8"
+#define SPECTRAL_HETERO_CHEB1D_SIZES                                           \
+    "2048x1024 4096x1024 4096x2048 8192x2048"
+#define SPECTRAL_HETERO_POISSON2D_SIZES "32x256 16x512 64x512 16x1024"
+#define SPECTRAL_GPU_NS2D_SIZES "256x20 512x20 1024x10 2048x4"
+#define SPECTRAL_GPU_NLS2D_SIZES "256x20 512x20 1024x10 2048x4"
+#define SPECTRAL_HETERO_KS1D_SIZES                                             \
+    "512x512x50 1024x1024x50 2048x1024x50 2048x2048x25"
+#define SPECTRAL_GPU_CHEB_POISSON2D_SIZES "256 512 1024 2048"
 
 // One line per case. A case on another device brings its own prepare.
 static const vs_case cases[] = {
@@ -2434,6 +2442,43 @@ static const vs_case cases[] = {
      "MPSGraph SCL + .ev)",
      "bm_gpu_comm_polar_decode_f32 (HETERO 1-SG GPU + 10-core NEON CA-SCL)",
      COMM_HETERO_POLAR_SIZES, "32x64x4", vs_comm_prepare},
+    // Whole-machine baremetal pseudospectral PDE & Chebyshev/Fourier fluid/wave
+    // solver engine: batched 1D Chebyshev-Gauss-Lobatto DCT-I differentiation,
+    // batched 2D periodic & single-CB 2D Chebyshev-Fourier Helmholtz/Poisson,
+    // single-CB 2D incompressible Navier-Stokes IFRK4 + 2/3 Orszag dealiasing,
+    // single-CB 2D Strang split-step NLS/Gross-Pitaevskii, and batched 1D
+    // Kuramoto-Sivashinsky ETDRK4 raced against Apple MPSGraph (L1/L0/exL1/exL0
+    // + .ev) and zero-malloc 10-core Accelerate vDSP/vForce/GCD baselines.
+    {"spectral.hetero.cheb_diff1d.f32",
+     "fastest passing single-device baseline (MPSGraph DCT-I+cumSum + .ev and "
+     "10-core Accelerate vDSP_fft_zrip+GCD)",
+     "bm_gpu_spectral_cheb_diff_f32 (HETERO Metal + 10-core NEON DCT-I)",
+     SPECTRAL_HETERO_CHEB1D_SIZES, "64x64", vs_spectral_prepare},
+    {"spectral.hetero.poisson2d.f32",
+     "fastest passing single-device baseline (MPSGraph 2D FFT+Green + .ev and "
+     "10-core Accelerate vDSP_fft+GCD)",
+     "bm_gpu_spectral_poisson2d_f32 (HETERO Metal + 10-core NEON 2D Poisson)",
+     SPECTRAL_HETERO_POISSON2D_SIZES, "4x64", vs_spectral_prepare},
+    {"gpu.spectral.ns2d.f32",
+     "fastest passing of MPSGraph 2D IFRK4 (exL1/exL0 + .ev) and 10-core "
+     "Accelerate vDSP_fft+GCD",
+     "bm_gpu_spectral_ns2d_f32 (single-CB zero-phys-DRAM Metal IFRK4)",
+     SPECTRAL_GPU_NS2D_SIZES, "64x4", vs_spectral_prepare},
+    {"gpu.spectral.nls2d.f32",
+     "fastest passing of MPSGraph 2D Strang split-step (exL1/exL0 + .ev) and "
+     "10-core Accelerate vDSP_fft+vForce+GCD",
+     "bm_gpu_spectral_nls2d_f32 (single-CB coalesced Metal Strang NLS)",
+     SPECTRAL_GPU_NLS2D_SIZES, "64x4", vs_spectral_prepare},
+    {"spectral.hetero.ks1d.f32",
+     "fastest passing single-device baseline (MPSGraph ETDRK4 + .ev and "
+     "10-core Accelerate vDSP_fft_zrip+GCD)",
+     "bm_gpu_spectral_ks1d_f32 (HETERO persistent Metal + 10-core NEON ETDRK4)",
+     SPECTRAL_HETERO_KS1D_SIZES, "32x64x10", vs_spectral_prepare},
+    {"gpu.spectral.cheb_poisson2d.f32",
+     "fastest passing of 10-core Accelerate vDSP_fft_zrip+GCD Tau and 1T "
+     "Accelerate vDSP+Tau",
+     "bm_gpu_spectral_poisson2d_f32 (single-CB Metal Chebyshev-Fourier Tau)",
+     SPECTRAL_GPU_CHEB_POISSON2D_SIZES, "64", vs_spectral_prepare},
 };
 
 #define CASE_COUNT (sizeof cases / sizeof cases[0])

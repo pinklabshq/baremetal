@@ -287,6 +287,7 @@ set(BM_SOURCES
   tools/bm/vs_gnn.m
   tools/bm/vs_vision.m
   tools/bm/vs_comm.m
+  tools/bm/vs_spectral.m
 )
 
 # Streaming-mode code needs the M4's SME2. -mcpu=apple-m4 enables it only

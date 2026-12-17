@@ -675,4 +675,15 @@ bm_status vs_vision_prepare(const vs_request *request, vs_pair *pair,
 bm_status vs_comm_prepare(const vs_request *request, vs_pair *pair,
                           char *message, size_t message_size);
 
+// Whole-machine baremetal pseudospectral PDE and Chebyshev/Fourier fluid/wave
+// solver cases (whole-machine batched 1D Chebyshev-Gauss-Lobatto DCT-I
+// differentiation, whole-machine batched 2D periodic spectral Helmholtz/Poisson,
+// single-CB 2D incompressible Navier-Stokes IFRK4 + 2/3 dealiasing, single-CB
+// 2D Strang split-step NLS/Gross-Pitaevskii, whole-machine batched 1D
+// Kuramoto-Sivashinsky ETDRK4, and single-CB 2D Chebyshev-Fourier mixed-BC
+// Helmholtz/Poisson) raced head to head against Apple MPSGraph (L1/L0/exL1/exL0
+// + .ev) and zero-malloc 10-core Accelerate vDSP/vForce/GCD baselines.
+bm_status vs_spectral_prepare(const vs_request *request, vs_pair *pair,
+                              char *message, size_t message_size);
+
 #endif
