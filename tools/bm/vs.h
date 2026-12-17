@@ -664,4 +664,15 @@ bm_status vs_gnn_prepare(const vs_request *request, vs_pair *pair,
 bm_status vs_vision_prepare(const vs_request *request, vs_pair *pair,
                             char *message, size_t message_size);
 
+// Whole-machine baremetal wireless baseband and 5G NR channel coding cases
+// (OFDM RX with CP-strip, FFT, pilot LS/Wiener LMMSE channel estimation and
+// 1-tap MMSE equalization; Gray QAM exact Log-MAP LLR demapping; batched
+// complex MIMO Hermitian Cholesky MMSE + unbiased SINR detection on GPU and
+// HETERO; 5G NR QC-LDPC Normalized Min-Sum BP with early syndrome exit; and
+// 5G NR CRC-aided Polar Successive-Cancellation List decoding) raced head to
+// head against Apple MPSGraph (L1/L0/exL1/exL0 + .ev), Accelerate (vDSP,
+// vForce, $NEWLAPACK), and zero-malloc 10-core GCD baselines.
+bm_status vs_comm_prepare(const vs_request *request, vs_pair *pair,
+                          char *message, size_t message_size);
+
 #endif

@@ -481,6 +481,12 @@ typedef struct vs_case {
     "4096x4096 8192x8192 16384x16384 32768x16384"
 #define VISION_HETERO_RANSAC_F_SIZES                                           \
     "4096x4096 8192x8192 16384x16384 32768x16384"
+#define COMM_HETERO_OFDM_SIZES "256x1024 512x2048 1024x4096 2048x4096"
+#define COMM_HETERO_QAM_SIZES "1048576x6 4194304x6 1048576x8 4194304x8"
+#define COMM_GPU_MIMO_SIZES "32768x4x4 16384x8x8 65536x8x8 16384x16x16"
+#define COMM_HETERO_MIMO_SIZES "65536x4x4 32768x8x8 131072x8x8 32768x16x16"
+#define COMM_HETERO_LDPC_SIZES "256x64x15 512x128x15 1024x128x20 1024x256x20"
+#define COMM_HETERO_POLAR_SIZES "1024x256x4 4096x256x4 2048x512x4 4096x1024x8"
 
 // One line per case. A case on another device brings its own prepare.
 static const vs_case cases[] = {
@@ -2394,6 +2400,40 @@ static const vs_case cases[] = {
      "Accelerate $NEWLAPACK+GCD, and 10-core GCD",
      "bm_gpu_vision_ransac_fundamental_f32 (HETERO Metal + 10-core NEON F-RANSAC+LM)",
      VISION_HETERO_RANSAC_F_SIZES, "512x512", vs_vision_prepare},
+    // Whole-machine baremetal wireless baseband, 5G NR OFDM, MIMO MMSE, Gray
+    // QAM Log-MAP, QC-LDPC Min-Sum BP, and CRC-aided Polar SCL engine raced
+    // against Apple MPSGraph (L1/L0/exL1/exL0 + .ev), Accelerate (vDSP, vForce,
+    // $NEWLAPACK), and zero-malloc 10-core GCD baselines.
+    {"comm.hetero.ofdm_rx.f32",
+     "fastest passing single-device baseline (MPSGraph FFT+Wiener+EQ + .ev and "
+     "10-core Accelerate vDSP_fft_zipt)",
+     "bm_gpu_comm_ofdm_rx_f32 (HETERO TG-fused GPU + 10-core NEON)",
+     COMM_HETERO_OFDM_SIZES, "32x256", vs_comm_prepare},
+    {"comm.hetero.qam_demap.f32",
+     "fastest passing single-device baseline (MPSGraph Log-MAP + .ev, 10-core "
+     "Accelerate vForce, and 10-core GCD)",
+     "bm_gpu_comm_qam_demap_f32 (HETERO 1D-PAM GPU + 10-core NEON)",
+     COMM_HETERO_QAM_SIZES, "4096x6", vs_comm_prepare},
+    {"gpu.comm.mimo_mmse.f32",
+     "fastest passing of 10-core Accelerate $NEWLAPACK cpotrf_/cpotrs_ and "
+     "MPSGraph (L1/L0/exL1/exL0 + .ev)",
+     "bm_gpu_comm_mimo_detect_f32 (GPU zero-TG simdgroup Cholesky MMSE)",
+     COMM_GPU_MIMO_SIZES, "256x4x4", vs_comm_prepare},
+    {"comm.hetero.mimo_mmse.f32",
+     "fastest passing single-device baseline (10-core Accelerate $NEWLAPACK "
+     "cpotrf_/cpotrs_ and MPSGraph + .ev)",
+     "bm_gpu_comm_mimo_detect_f32 (HETERO GPU + 10-core NEON MMSE)",
+     COMM_HETERO_MIMO_SIZES, "256x4x4", vs_comm_prepare},
+    {"comm.hetero.ldpc_decode.f32",
+     "fastest passing single-device baseline (10-core zero-malloc GCD and "
+     "MPSGraph NMS + .ev)",
+     "bm_gpu_comm_ldpc_decode_f32 (HETERO TG-compressed GPU + 10-core NEON)",
+     COMM_HETERO_LDPC_SIZES, "32x16x10", vs_comm_prepare},
+    {"comm.hetero.polar_scl.f32",
+     "fastest passing single-device baseline (10-core zero-malloc GCD and "
+     "MPSGraph SCL + .ev)",
+     "bm_gpu_comm_polar_decode_f32 (HETERO 1-SG GPU + 10-core NEON CA-SCL)",
+     COMM_HETERO_POLAR_SIZES, "32x64x4", vs_comm_prepare},
 };
 
 #define CASE_COUNT (sizeof cases / sizeof cases[0])
