@@ -618,4 +618,12 @@ bm_status vs_wavelet_prepare(const vs_request *request, vs_pair *pair,
 bm_status vs_ode_prepare(const vs_request *request, vs_pair *pair,
                          char *message, size_t message_size);
 
+// Whole-machine baremetal phased-array radar/sonar beamforming, matched-filter
+// pulse compression, Range-Doppler cube, 2D CFAR + 3x3 NMS, and MVDR/MUSIC DoA
+// cases raced head to head against Apple MPSGraph (L1/L0/exL1/exL0 + .ev),
+// Accelerate (vDSP_fft_zipt, cblas_cgemm, cblas_ctrsm, $NEWLAPACK cpotrf_ /
+// cheevd_ / cheev_, vForce), and zero-malloc 10-core GCD baselines.
+bm_status vs_rf_prepare(const vs_request *request, vs_pair *pair,
+                        char *message, size_t message_size);
+
 #endif

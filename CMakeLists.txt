@@ -269,6 +269,7 @@ set(BM_SOURCES
   tools/bm/vs_slam.m
   tools/bm/vs_wavelet.m
   tools/bm/vs_ode.m
+  tools/bm/vs_rf.m
 )
 
 # Streaming-mode code needs the M4's SME2. -mcpu=apple-m4 enables it only

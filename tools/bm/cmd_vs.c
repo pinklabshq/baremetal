@@ -435,6 +435,12 @@ typedef struct vs_case {
 #define ODE_GPU_STIFF_CHAIN_SIZES "4096x16 8192x16 16384x16 8192x32"
 #define ODE_GPU_ADJOINT_SIZES "1024x64x32 2048x64x32 4096x64x32 2048x128x32"
 #define ODE_HETERO_SDE_SIZES "65536x100 131072x100 262144x100 524288x100"
+#define RF_HETERO_PC_SIZES "1024x1024 4096x1024 4096x4096 8192x4096"
+#define RF_GPU_RD_SIZES "16x256x1024 32x256x1024 16x512x2048 32x512x2048"
+#define RF_GPU_CFAR_SIZES "16x512x1024 32x512x2048 64x512x2048 32x1024x2048"
+#define RF_HETERO_DAS_SIZES "64x65536 128x65536 128x262144 256x262144"
+#define RF_GPU_MVDR_SIZES "256x16x360 512x32x360 1024x32x720 512x64x720"
+#define RF_GPU_MUSIC_SIZES "256x16x360 512x16x720 512x32x360 1024x32x720"
 
 // One line per case. A case on another device brings its own prepare.
 static const vs_case cases[] = {
@@ -2173,6 +2179,41 @@ static const vs_case cases[] = {
      "Accelerate vForce, and 10-core GCD)",
      "bm_gpu_ode_sde_f32 (HETERO GPU + 10-core NEON Milstein)",
      ODE_HETERO_SDE_SIZES, "4096x20", vs_ode_prepare},
+    // Whole-machine baremetal phased-array radar/sonar beamforming, pulse
+    // compression, Range-Doppler cube, 2D CFAR + 3x3 NMS, and MVDR/MUSIC DoA
+    // engine raced against Apple MPSGraph (L1/L0/exL1/exL0 + .ev), Accelerate
+    // (vDSP_fft_zipt, cblas_cgemm/ctrsm, $NEWLAPACK cpotrf_/cheevd_/cheev_,
+    // vForce), and zero-malloc 10-core GCD baselines.
+    {"rf.hetero.pulse_compress.f32",
+     "fastest passing single-device baseline (MPSGraph FFT + .ev and "
+     "10-core Accelerate vDSP_fft_zipt)",
+     "bm_gpu_rf_pulse_compress_f32 (HETERO GPU + 10-core NEON)",
+     RF_HETERO_PC_SIZES, "64x256", vs_rf_prepare},
+    {"gpu.rf.range_doppler.f32",
+     "fastest passing of MPSGraph 2D FFT cube (L1/L0/exL1/exL0 + .ev) and "
+     "10-core Accelerate vDSP_fft_zipt",
+     "bm_gpu_rf_range_doppler_f32 (GPU L2-chunked Range-Doppler)",
+     RF_GPU_RD_SIZES, "4x64x256", vs_rf_prepare},
+    {"gpu.rf.cfar2d.f32",
+     "fastest passing of MPSGraph 2D conv+NMS (L1/L0/exL1/exL0 + .ev) and "
+     "zero-malloc 10-core GCD integral CA-CFAR",
+     "bm_gpu_rf_cfar2d_f32 (GPU single-CB tiled CFAR + NMS + scan)",
+     RF_GPU_CFAR_SIZES, "2x64x128", vs_rf_prepare},
+    {"rf.hetero.beamform_das.f32",
+     "fastest passing single-device baseline (MPSGraph DAS + .ev, "
+     "10-core Accelerate vForce, and 10-core GCD)",
+     "bm_gpu_rf_beamform_das_f32 (HETERO GPU + 10-core NEON 3D DAS)",
+     RF_HETERO_DAS_SIZES, "16x1024", vs_rf_prepare},
+    {"gpu.rf.mvdr_doa.f32",
+     "fastest passing of MPSGraph 2M-real inverse (L1/L0/exL1/exL0 + .ev) and "
+     "10-core Accelerate $NEWLAPACK cpotrf_+ctrsm+cgemm",
+     "bm_gpu_rf_mvdr_music_f32 (GPU simdgroup-MMA + TG Cholesky MVDR)",
+     RF_GPU_MVDR_SIZES, "16x8x64", vs_rf_prepare},
+    {"gpu.rf.music_doa.f32",
+     "fastest passing of 10-core Accelerate $NEWLAPACK cheevd_/cheev_+cgemm "
+     "and 1T $NEWLAPACK",
+     "bm_gpu_rf_mvdr_music_f32 (GPU TG Householder-QL/Jacobi + MMA MUSIC)",
+     RF_GPU_MUSIC_SIZES, "16x8x64", vs_rf_prepare},
 };
 
 #define CASE_COUNT (sizeof cases / sizeof cases[0])
