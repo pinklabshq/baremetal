@@ -626,4 +626,14 @@ bm_status vs_ode_prepare(const vs_request *request, vs_pair *pair,
 bm_status vs_rf_prepare(const vs_request *request, vs_pair *pair,
                         char *message, size_t message_size);
 
+// Whole-machine baremetal Gaussian Processes, RBF/Matern kernel matrices,
+// Flash-GP matrix-free kernel-vector products, exact Cholesky LML + analytic
+// hyperparameter gradients, Titsias VFE/FITC inducing-point SGPR, single-CB
+// pivoted-Cholesky PCG, and Bayesian Optimization acquisition functions (LogEI
+// and batched qEI) raced head to head against Apple MPSGraph (L1/L0/exL1/exL0
+// + .ev), MPSMatrixDecompositionCholesky, Accelerate ($NEWLAPACK, cblas_sgemm,
+// vForce), and zero-malloc 10-core GCD baselines.
+bm_status vs_gp_prepare(const vs_request *request, vs_pair *pair,
+                        char *message, size_t message_size);
+
 #endif

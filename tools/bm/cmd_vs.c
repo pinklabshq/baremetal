@@ -441,6 +441,15 @@ typedef struct vs_case {
 #define RF_HETERO_DAS_SIZES "64x65536 128x65536 128x262144 256x262144"
 #define RF_GPU_MVDR_SIZES "256x16x360 512x32x360 1024x32x720 512x64x720"
 #define RF_GPU_MUSIC_SIZES "256x16x360 512x16x720 512x32x360 1024x32x720"
+#define GP_HETERO_KERNEL_SIZES                                                 \
+    "2048x2048x32 4096x4096x32 8192x8192x32 8192x8192x64"
+#define GP_HETERO_MVM_SIZES                                                    \
+    "16384x32x16 32768x32x16 65536x32x16 32768x64x32"
+#define GP_GPU_FIT_SIZES "1024x16 2048x32 4096x32 6144x32"
+#define GP_HETERO_SGPR_SIZES                                                   \
+    "65536x256x16 131072x256x32 262144x256x32 262144x512x16"
+#define GP_GPU_CG_SIZES "8192x32x8 16384x32x8 32768x32x8 32768x64x4"
+#define GP_HETERO_ACQ_SIZES "524288x1 2097152x1 65536x8 262144x8"
 
 // One line per case. A case on another device brings its own prepare.
 static const vs_case cases[] = {
@@ -2214,6 +2223,42 @@ static const vs_case cases[] = {
      "and 1T $NEWLAPACK",
      "bm_gpu_rf_mvdr_music_f32 (GPU TG Householder-QL/Jacobi + MMA MUSIC)",
      RF_GPU_MUSIC_SIZES, "16x8x64", vs_rf_prepare},
+    // Whole-machine baremetal Gaussian Processes, RBF/Matern kernel matrices,
+    // Flash-GP matrix-free MVM, exact Cholesky LML + analytic gradients,
+    // inducing-point VFE SGPR, single-CB pivoted-Cholesky PCG, and Bayesian
+    // Optimization acquisitions (LogEI / batched qEI) raced against Apple
+    // MPSGraph (L1/L0/exL1/exL0 + .ev), MPS Cholesky, Accelerate ($NEWLAPACK,
+    // cblas_sgemm, vForce), and 10-core zero-malloc GCD baselines.
+    {"gp.hetero.kernel_matern52.f32",
+     "fastest passing of MPSGraph Matern-5/2 (L1/L0/exL1/exL0 + .ev), "
+     "Accelerate cblas_sgemm+vForce, and 10-core GCD",
+     "bm_gpu_gp_kernel_f32 (HETERO Metal MMA + Dual-SME2 Matern-5/2)",
+     GP_HETERO_KERNEL_SIZES, "256x256x16", vs_gp_prepare},
+    {"gp.hetero.kernel_mvm.f32",
+     "fastest passing of MPSGraph tiled MVM (L1/L0/exL1/exL0 + .ev) and "
+     "10-core Accelerate tiled cblas_sgemm+vForce",
+     "bm_gpu_gp_kernel_mvm_f32 (HETERO Flash-GP Metal MMA + Dual-SME2)",
+     GP_HETERO_MVM_SIZES, "512x16x8", vs_gp_prepare},
+    {"gpu.gp.fit_exact_lml.f32",
+     "fastest passing of Accelerate $NEWLAPACK (spotrf/spotrs/spotri+vForce) "
+     "and MPSGraph+MPS Cholesky (.ev)",
+     "bm_gpu_gp_fit_exact_f32 (single-CB Metal blocked Cholesky + LML + grad)",
+     GP_GPU_FIT_SIZES, "128x8", vs_gp_prepare},
+    {"gp.hetero.sgpr_fit.f32",
+     "fastest passing of MPSGraph tiled VFE (L1/L0/exL1/exL0 + .ev) and "
+     "10-core Accelerate tiled cblas_sgemm+vForce+$NEWLAPACK",
+     "bm_gpu_gp_sgpr_fit_f32 (HETERO Metal + Dual-SME2 Titsias VFE SGPR)",
+     GP_HETERO_SGPR_SIZES, "1024x32x8", vs_gp_prepare},
+    {"gpu.gp.cg_solve.f32",
+     "fastest passing of 10-core Accelerate tiled PCG and MPSGraph PCG "
+     "(L1/L0/exL1/exL0 + .ev)",
+     "bm_gpu_gp_cg_solve_f32 (single-CB Metal indirect-dispatch Flash-PCG)",
+     GP_GPU_CG_SIZES, "256x16x4", vs_gp_prepare},
+    {"gp.hetero.acq_ei.f32",
+     "fastest passing of MPSGraph LogEI/qEI (L1/L0/exL1/exL0 + .ev) and "
+     "10-core Accelerate vForce/GCD",
+     "bm_gpu_gp_acq_f32 (HETERO Metal + 10-core NEON LogEI/qEI)",
+     GP_HETERO_ACQ_SIZES, "1024x1", vs_gp_prepare},
 };
 
 #define CASE_COUNT (sizeof cases / sizeof cases[0])
