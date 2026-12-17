@@ -316,7 +316,8 @@ if(NOT CMAKE_C_FLAGS MATCHES "-fsanitize" AND NOT BM_SANITIZE)
             $<TARGET_FILE:test_mcmc> $<TARGET_FILE:test_em>
             $<TARGET_FILE:test_qsim> $<TARGET_FILE:test_fin>
             $<TARGET_FILE:test_robotics> $<TARGET_FILE:test_slam>
-            $<TARGET_FILE:test_wavelet> $<TARGET_FILE:test_ode>)
+            $<TARGET_FILE:test_wavelet> $<TARGET_FILE:test_ode>
+            $<TARGET_FILE:test_rf>)
   set_tests_properties(sme_streaming_only PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 # The listings under tests/sme say the check itself works: it must reject SVE
@@ -1474,3 +1475,24 @@ target_link_libraries(test_ode PRIVATE
   "-framework Foundation")
 add_test(NAME ode_hw COMMAND test_ode hw)
 set_tests_properties(ode_hw PROPERTIES LABELS hw TIMEOUT 300)
+
+# Whole-machine phased-array radar and sonar engine checks cover descriptor and
+# extreme float-ratio validation, pure-double parity across all 6 operations
+# (LFM pulse compression, Range-Doppler, 2D CA/OS/GO/SO CFAR, 3D DAS, frequency
+# beamforming, MVDR/MUSIC DoA), synthetic target localization and coherent SNR
+# gain, analytical Rayleigh false-alarm rate, 3D scatterer focus and array gain,
+# MVDR distortionless constraint and >40 dB jammer nulling, MUSIC super-
+# resolution separation inside the Rayleigh beamwidth, and 4-thread CPU TSan
+# stress (non-hw); rf_hw covers all Metal GPU kernel tiers, distinct non-finite
+# vs range summary codes, full-slot MTLStorageModePrivate matrix including 1-
+# item shapes, extreme 0.01/0.99 hetero splits with 66-call periodic
+# recalibration, single-CB 6-operation encode chaining with 0xA5 guard canaries
+# at off=4u, and 4-caller shared-handle GPU/HETERO/_encode TSan stress.
+bm_add_test(test_rf SOURCES test_rf.m)
+target_compile_options(test_rf PRIVATE
+  $<$<COMPILE_LANGUAGE:OBJC>:-fobjc-arc>)
+target_link_libraries(test_rf PRIVATE
+  "-framework Metal"
+  "-framework Foundation")
+add_test(NAME rf_hw COMMAND test_rf hw)
+set_tests_properties(rf_hw PROPERTIES LABELS hw TIMEOUT 300)
