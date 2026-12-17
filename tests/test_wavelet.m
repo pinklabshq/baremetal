@@ -1065,6 +1065,21 @@ static void test_cpu_denoise_and_cs_mri(void)
             }
         }
     }
+    // Pure-noise BayesShrink subbands (sigma_override > subband std -> FLT_MAX)
+    // must zero all detail subbands cleanly and exclude FLT_MAX from mean_threshold.
+    {
+        bm_wavelet_denoise_2d_desc dp = {
+            1u, H, W, 3u, BM_WAVELET_CDF97, BM_WAVELET_SYMMETRIC,
+            BM_WAVELET_THRESH_SOFT, BM_WAVELET_SHRINK_BAYESSHRINK,
+            0.0f, 10.0f, 0u};
+        bm_wavelet_denoise_info pi;
+        CHECK_EQ_ST(bm_cpu_wavelet_denoise_2d_f32(&dp, noisy, out, NULL, &pi),
+                    BM_OK, "cpu pure-noise BayesShrink");
+        CHECK(isfinite(pi.mean_threshold) && pi.mean_threshold == 0.0,
+              "cpu pure-noise BayesShrink mean_threshold excludes FLT_MAX");
+        CHECK(pi.zero_frac == 1.0,
+              "cpu pure-noise BayesShrink zeros all detail coeffs");
+    }
     free(clean); free(noisy); free(out); free(ref);
 
     // CS-MRI: Pure-double FISTA parity (with & without TV), KKT optimality,
@@ -1443,6 +1458,31 @@ static void test_hw_gpu_parity(id<MTLDevice> dev, id<MTLCommandQueue> q)
                           "gpu denoise MAD sigma");
                 }
             }
+        }
+        // Pure-noise BayesShrink CPU vs GPU mean_threshold & zero_frac parity
+        {
+            bm_wavelet_denoise_2d_desc dp = {
+                1u, H, W, 3u, BM_WAVELET_CDF97, BM_WAVELET_SYMMETRIC,
+                BM_WAVELET_THRESH_SOFT, BM_WAVELET_SHRINK_BAYESSHRINK,
+                0.0f, 10.0f, 0u};
+            bm_wavelet_denoise_info ci_dn, gi_dn;
+            float *cpu_dn = (float *)malloc(HW * sizeof(float));
+            CHECK_EQ_ST(bm_cpu_wavelet_denoise_2d_f32(&dp, inp, cpu_dn, NULL,
+                                                      &ci_dn),
+                        BM_OK, "cpu pure-noise BayesShrink ref");
+            CHECK_EQ_ST(bm_gpu_wavelet_denoise_2d_f32(
+                            g, &dp, (__bridge void *)bi, (__bridge void *)bo,
+                            NULL, &gi_dn),
+                        BM_OK, "gpu pure-noise BayesShrink");
+            CHECK(fabs(ci_dn.mean_threshold - gi_dn.mean_threshold) < 1e-6 &&
+                      ci_dn.mean_threshold == 0.0,
+                  "cpu/gpu pure-noise BayesShrink mean_threshold parity");
+            CHECK(fabs(ci_dn.zero_frac - gi_dn.zero_frac) < 1e-6 &&
+                      gi_dn.zero_frac == 1.0,
+                  "cpu/gpu pure-noise BayesShrink zero_frac parity");
+            CHECK(rel_l2_f32_f32((const float *)bo.contents, cpu_dn, HW) < 1e-5,
+                  "cpu/gpu pure-noise BayesShrink output parity");
+            free(cpu_dn);
         }
         free(ref);
     }

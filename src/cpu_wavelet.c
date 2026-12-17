@@ -2300,7 +2300,7 @@ bm_cpu_wavelet_denoise_2d_range_f32(const bm_wavelet_denoise_2d_desc *desc,
                 const float thr =
                     subband_compute_threshold(p, desc->width, r0, r1, c0, c1,
                                               sigma, desc);
-                if (!isfinite(thr)) {
+                if (!isfinite(thr) || thr >= FLT_MAX) {
                     // Pure-noise BayesShrink subband -> zero everything cleanly
                     for (uint32_t r = r0; r < r1; r++) {
                         memset(p + (size_t)r * desc->width + c0, 0,

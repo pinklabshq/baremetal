@@ -2261,11 +2261,6 @@ static NSString *wavelet_metal_source(void)
         "    device const float *base = plane + ulong(P.b_idx) * ulong(P.height) * ulong(P.width);\n"
         "    const ulong stride = ulong(P.n_groups) * 256ull;\n"
         "    float2 tot_u2 = float2(0.0f, 0.0f);\n"
-        "    // Per-TG bin sum2 stored via atomic_fetch_add on fixed-point? Better: atomic CAS or direct per-TG partial.\n"
-        "    // Use g_s2_part[tid_g * 256 + b] directly (zero cross-TG atomic on float!).\n"
-        "    threadgroup float ts2[256];\n"
-        "    ts2[lid] = 0.0f;\n"
-        "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
         "    for (ulong idx = ulong(tid_g) * 256ull + ulong(lid); idx < ulong(n_sb); idx += stride) {\n"
         "        uint r = uint(idx / ulong(rw));\n"
         "        uint c = uint(idx - ulong(r) * ulong(rw));\n"
@@ -2291,7 +2286,7 @@ static NSString *wavelet_metal_source(void)
         "        v = df_simd_sum(v);\n"
         "        if (sgl == 0u) g_tot_part[tid_g] = v;\n"
         "    }\n"
-        "    (void)ts2; (void)g_s2_part;\n"
+        "    (void)g_s2_part;\n"
         "}\n"
         "\n"
         "// Exact atomic float add helper in TG SRAM for exact SureShrink bin sum(u^2).\n"
@@ -5917,7 +5912,7 @@ static bm_status sync_1d(bm_gpu_wavelet *ctx, const bm_wavelet_1d_desc *desc,
                                   (double)g_b * (double)desc->n * 4.0,
                                   (double)(desc->batch - g_b) * (double)desc->n *
                                       4.0,
-                                  t_up, cb, t_cpu, t_gpu_wall, cal_wait,
+                                  t_up, cb, t_cpu, t_gpu_wall, sig == 0ull,
                                   gpu_early);
                 }
                 pthread_mutex_unlock(&ctx->lock);
@@ -6087,7 +6082,7 @@ static bm_status sync_2d(bm_gpu_wavelet *ctx, const bm_wavelet_2d_desc *desc,
                                   (double)g_b * (double)plane * 4.0,
                                   (double)(desc->batch - g_b) * (double)plane *
                                       4.0,
-                                  t_up, cb, t_cpu, t_gpu_wall, cal_wait,
+                                  t_up, cb, t_cpu, t_gpu_wall, sig == 0ull,
                                   gpu_early);
                 }
                 pthread_mutex_unlock(&ctx->lock);
@@ -6261,7 +6256,7 @@ static bm_status sync_3d(bm_gpu_wavelet *ctx, const bm_wavelet_3d_desc *desc,
                     hetero_record(ctx, WAV_OP_3D_BATCH, key,
                                   (double)g_b * (double)vol_bytes,
                                   (double)(desc->batch - g_b) * (double)vol_bytes,
-                                  t_up, cb, t_cpu, t_gpu_wall, cal_wait,
+                                  t_up, cb, t_cpu, t_gpu_wall, sig == 0ull,
                                   gpu_early);
                 }
                 pthread_mutex_unlock(&ctx->lock);
@@ -6360,7 +6355,7 @@ static bm_status sync_3d(bm_gpu_wavelet *ctx, const bm_wavelet_3d_desc *desc,
                 hetero_record(ctx, WAV_OP_3D_XY, key_xy,
                               (double)g_z * (double)HW * 4.0,
                               (double)(D - g_z) * (double)HW * 4.0, t_up1, cb1,
-                              t_cpu1, t_gw1, cw1, ge1);
+                              t_cpu1, t_gw1, sig1 == 0ull, ge1);
                 if (err_bits_to_status(ef1) != BM_OK) {
                     pthread_mutex_unlock(&ctx->lock);
                     return err_bits_to_status(ef1);
@@ -6448,7 +6443,7 @@ static bm_status sync_3d(bm_gpu_wavelet *ctx, const bm_wavelet_3d_desc *desc,
                                   (double)g_y * (double)D * (double)W * 4.0,
                                   (double)(H - g_y) * (double)D * (double)W *
                                       4.0,
-                                  t_up2, cb2, t_cpu2, t_gw2, cw2, ge2);
+                                  t_up2, cb2, t_cpu2, t_gw2, sig2 == 0ull, ge2);
                     if (err_bits_to_status(ef2) != BM_OK) {
                         pthread_mutex_unlock(&ctx->lock);
                         return err_bits_to_status(ef2);
@@ -6689,7 +6684,7 @@ bm_status bm_gpu_wavelet_denoise_2d_f32(bm_gpu_wavelet *ctx,
                                   (double)g_b * (double)plane * 4.0,
                                   (double)(desc->batch - g_b) * (double)plane *
                                       4.0,
-                                  t_up, cb, t_cpu, t_gw, cw, ge);
+                                  t_up, cb, t_cpu, t_gw, sig == 0ull, ge);
                 }
                 pthread_mutex_unlock(&ctx->lock);
                 if (gst != BM_OK) return gst;
@@ -6883,7 +6878,7 @@ bm_status bm_gpu_wavelet_cs_mri_f32(bm_gpu_wavelet *ctx,
                         (double)g_b * (double)hw * 8.0 * desc->max_iters,
                         (double)(desc->batch - g_b) * (double)hw * 8.0 *
                             desc->max_iters,
-                        t_up, cb, t_cpu, t_gw, cw, ge);
+                        t_up, cb, t_cpu, t_gw, sig == 0ull, ge);
                 }
                 pthread_mutex_unlock(&ctx->lock);
                 if (gst != BM_OK) return gst;
