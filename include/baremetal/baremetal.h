@@ -68,5 +68,6 @@
 #include <baremetal/wavelet.h>
 #include <baremetal/ode.h>
 #include <baremetal/rf.h>
+#include <baremetal/gp.h>
 
 #endif
