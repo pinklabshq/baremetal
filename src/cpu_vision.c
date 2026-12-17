@@ -1138,11 +1138,11 @@ bm_status bm_cpu_vision_lk_track_f32(
 
     const float *pyr0[BM_VISION_MAX_PYR_LEVELS];
     const float *pyr1[BM_VISION_MAX_PYR_LEVELS];
-    float *tmp = scratch + 2u * extra;
+    float *tmp = scratch ? (scratch + 2u * extra) : NULL;
     build_pyramid_into(img0, desc->width, desc->height, desc->pyr_levels,
                        scratch, tmp, pyr0, threads);
     build_pyramid_into(img1, desc->width, desc->height, desc->pyr_levels,
-                       scratch + extra, tmp, pyr1, threads);
+                       scratch ? (scratch + extra) : NULL, tmp, pyr1, threads);
 
     uint32_t tracked = 0u;
     double err_sum = 0.0;

@@ -905,7 +905,7 @@ static NSString *vision_msl_part1(void)
         "            float ef = (st->err_flags & 1u) != 0u ? 1.0f\n"
         "                       : ((st->err_flags & 2u) != 0u ? 2.0f : 0.0f);\n"
         "            summary_out[0] = float(tg_cnt[0]);\n"
-        "            summary_out[1] = (tg_cnt[0] > 0u) ? (tg_err[0].x / float(tg_cnt[0])) : 0.0f;\n"
+        "            summary_out[1] = (tg_cnt[0] > 0u) ? ((tg_err[0].x + tg_err[0].y) / float(tg_cnt[0])) : 0.0f;\n"
         "            summary_out[2] = 0.0f;\n"
         "            summary_out[3] = ef;\n"
         "        }\n"
@@ -1219,7 +1219,12 @@ static NSString *vision_msl_part2(void)
         "    if (st->err_flags == 0u) {\n"
         "        for (uint i = tid; i < cfg.x; i += VIS_RED_TG) {\n"
         "            float u = u_out[i], v = v_out[i];\n"
-        "            float m = sqrt(u * u + v * v);\n"
+        "            float ax = fabs(u), ay = fabs(v), am = max(ax, ay);\n"
+        "            float m = 0.0f;\n"
+        "            if (am > 0.0f) {\n"
+        "                float rx = ax / am, ry = ay / am;\n"
+        "                m = am * sqrt(rx * rx + ry * ry);\n"
+        "            }\n"
         "            sm = df_add_f(sm, m);\n"
         "            mx = max(mx, m);\n"
         "        }\n"
@@ -1239,7 +1244,7 @@ static NSString *vision_msl_part2(void)
         "        if (cfg.y != 0u) {\n"
         "            float ef = (st->err_flags & 1u) != 0u ? 1.0f\n"
         "                       : ((st->err_flags & 2u) != 0u ? 2.0f : 0.0f);\n"
-        "            summary_out[0] = (cfg.x > 0u) ? (tg_sum[0].x / float(cfg.x)) : 0.0f;\n"
+        "            summary_out[0] = (cfg.x > 0u) ? ((tg_sum[0].x + tg_sum[0].y) / float(cfg.x)) : 0.0f;\n"
         "            summary_out[1] = tg_max[0];\n"
         "            summary_out[2] = 0.0f;\n"
         "            summary_out[3] = ef;\n"
@@ -1608,7 +1613,7 @@ static NSString *vision_msl_part2(void)
         "            float ef = (st->err_flags & 1u) != 0u ? 1.0f\n"
         "                       : ((st->err_flags & 2u) != 0u ? 2.0f : 0.0f);\n"
         "            summary_out[0] = float(tg_cnt[0]);\n"
-        "            summary_out[1] = (tg_cnt[0] > 0u) ? (tg_sum[0].x / float(tg_cnt[0])) : 0.0f;\n"
+        "            summary_out[1] = (tg_cnt[0] > 0u) ? ((tg_sum[0].x + tg_sum[0].y) / float(tg_cnt[0])) : 0.0f;\n"
         "            summary_out[2] = 0.0f;\n"
         "            summary_out[3] = ef;\n"
         "        }\n"
@@ -2634,6 +2639,8 @@ static NSString *vision_msl_part3(void)
         "                Hc[i] += delta[q]; dn2 += delta[q]*delta[q]; q++;\n"
         "            }\n"
         "        }\n"
+        "        float Hi_chk[9];\n"
+        "        if (!vis_invert_3x3(Hc, Hi_chk)) return;\n"
         "        for (int i = 0; i < 9; i++) st->cand_model[i] = Hc[i];\n"
         "        st->dnorm2 = dn2; st->cand_valid = 1u;\n"
         "    } else {\n"
@@ -2844,6 +2851,9 @@ static NSString *vision_msl_part3(void)
         "        for (uint g = 0u; g < cfg.x; g++) {\n"
         "            inl += part_inl[g];\n"
         "            cs = df_add(cs, part_cost[g]);\n"
+        "        }\n"
+        "        if (!isfinite(st->best_cost) || !isfinite(cs.x + cs.y)) {\n"
+        "            st->err_flags |= 1u;\n"
         "        }\n"
         "    }\n"
         "    st->final_inl = inl;\n"
@@ -3350,6 +3360,10 @@ static double hetero_choose_frac(bm_gpu_vision *eng, int op, uint64_t key,
             total_work * (1.0 / tr->gpu_rate + 1.0 / tr->cpu_rate);
         double f = (den > 0.0) ? (num / den) : init_frac;
         if (f <= 0.0) {
+            if (tr->recal != 0u) {
+                tr->gpu_frac = VISION_HETERO_MIN_FRAC;
+                return VISION_HETERO_MIN_FRAC;
+            }
             tr->gpu_frac = 0.0;
             return 0.0;
         }
@@ -3386,6 +3400,15 @@ static void hetero_record(bm_gpu_vision *eng, int op, uint64_t key,
         update_rate(&tr->cpu_rate, cpu_work, cpu_ns);
         if (launch_ns > 0ull) update_latency(&tr->gpu_launch_ns, launch_ns);
     }
+    tr->calls++;
+    tr->recal = (tr->calls > 0u && (tr->calls & 63u) == 0u) ? 1u : 0u;
+}
+
+static void hetero_record_cpu_fallback(bm_gpu_vision *eng, int op, uint64_t key)
+{
+    if (eng->user_split_frac > 0.0f) return;
+    vision_hetero_state *tr = &eng->hetero[op];
+    if (tr->key != key) return;
     tr->calls++;
     tr->recal = (tr->calls > 0u && (tr->calls & 63u) == 0u) ? 1u : 0u;
 }
@@ -4723,6 +4746,7 @@ bm_status bm_gpu_vision_lk_track_f32(
             const double frac = hetero_choose_frac(ctx, VIS_OP_LK, key,
                                                    (double)work, 0.72);
             if (frac <= 0.0) {
+                hetero_record_cpu_fallback(ctx, VIS_OP_LK, key);
                 pthread_mutex_unlock(&ctx->lock);
                 return bm_cpu_vision_lk_track_f32(
                     desc, (const float *)i0b.contents,
@@ -4980,6 +5004,7 @@ bm_status bm_gpu_vision_flow_tvl1_f32(
             const double frac = hetero_choose_frac(ctx, VIS_OP_FLOW, key,
                                                    (double)work, 0.80);
             if (frac <= 0.0) {
+                hetero_record_cpu_fallback(ctx, VIS_OP_FLOW, key);
                 pthread_mutex_unlock(&ctx->lock);
                 return bm_cpu_vision_flow_tvl1_f32(
                     desc, (const float *)i0b.contents,
@@ -5172,6 +5197,7 @@ bm_status bm_gpu_vision_stereo_sgm_f32(
             const double frac = hetero_choose_frac(ctx, VIS_OP_SGM, key,
                                                    (double)work, 0.78);
             if (frac <= 0.0) {
+                hetero_record_cpu_fallback(ctx, VIS_OP_SGM, key);
                 pthread_mutex_unlock(&ctx->lock);
                 return bm_cpu_vision_stereo_sgm_f32(
                     desc, (const float *)ilb.contents,
@@ -5375,6 +5401,7 @@ static bm_status ransac_sync_common(
             const double frac =
                 hetero_choose_frac(ctx, op, key, (double)work, 0.78);
             if (frac <= 0.0) {
+                hetero_record_cpu_fallback(ctx, op, key);
                 pthread_mutex_unlock(&ctx->lock);
                 return is_fundamental
                            ? bm_cpu_vision_ransac_fundamental_f32(

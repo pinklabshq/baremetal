@@ -827,7 +827,7 @@ static void test_cpu_lk_accuracy_and_parity(void)
         CHECK(st_got[k] == 0u, "flat/oob pt %u should fail", k);
     }
 
-    // Pure-double parity (without FB flag)
+    // Pure-double parity (without FB flag) + 1-level no-scratch path
     d_lk.flags = 0u;
     CHECK(bm_cpu_vision_lk_track_f32(&d_lk, i0, i1, pts0, NULL, pts1, st_got,
                                      errs, NULL, NULL) == BM_OK,
@@ -839,6 +839,18 @@ static void test_cpu_lk_accuracy_and_parity(void)
     double ma = 0.0;
     double rl = rel_l2_f32_f64(pts1, pts1_ref, (size_t)2u * n_pts, &ma);
     CHECK(rl < 1e-4, "cpu lk vs double rl=%g ma=%g", rl, ma);
+
+    bm_vision_lk_desc d_lk1 = d_lk;
+    d_lk1.pyr_levels = 1u;
+    CHECK(bm_cpu_vision_lk_track_f32(&d_lk1, i0, i1, pts0, NULL, pts1, st_got,
+                                     errs, NULL, NULL) == BM_OK,
+          "cpu lk 1-level");
+    ref_lk_track_d(&d_lk1, i0, i1, pts0, pts1_ref, st_ref);
+    for (uint32_t k = 0u; k < n_pts; k++) {
+        CHECK(st_got[k] == st_ref[k], "lk 1-level status mismatch %u", k);
+    }
+    rl = rel_l2_f32_f64(pts1, pts1_ref, (size_t)2u * n_pts, &ma);
+    CHECK(rl < 1e-4, "cpu lk 1-level vs double rl=%g ma=%g", rl, ma);
 
     // 2. Exact synthetic affine warp recovery (< 1e-3 px) with BM_VISION_LK_AFFINE
     const double ang = 0.09; // ~5.2 deg

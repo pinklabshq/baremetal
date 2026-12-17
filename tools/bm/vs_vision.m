@@ -3487,6 +3487,7 @@ static bm_status run_ransac_mpsg(vis_vs_state *st, int is_f, BMVsVisCand *cand,
         for (uint32_t loc = 0u; loc < cnt; loc++) {
             uint32_t h = ch * B + loc;
             if (!valid_all[h]) continue;
+            if (!isfinite(cb[loc]) || !isfinite(ib[loc])) continue;
             vs_ransac_win cur = {1, (uint32_t)llroundf(ib[loc]), cb[loc], h, {0}};
             if (vs_win_better(&cur, &win)) {
                 memcpy(cur.m, mb + (size_t)loc * mf, 36u);
@@ -3843,10 +3844,11 @@ bm_status vs_vision_prepare(const vs_request *request, vs_pair *pair,
             st->sc1 = (float *)malloc(img_b);
             st->sc2 = (float *)malloc(img_b);
             vImage_Buffer vb0 = {NULL, H, W, (size_t)W * 4u};
-            size_t vtb = (size_t)vImageConvolve_PlanarF(
+            vImage_Error verr = vImageConvolve_PlanarF(
                 &vb0, &vb0, NULL, 0, 0, NULL, 5, 5, 0.0f,
                 kvImageEdgeExtend | kvImageGetTempBufferSize);
-            st->vimg_tmp = malloc(vtb > 0u ? vtb : 64u);
+            size_t vtb = (verr > 0) ? (size_t)verr : 64u;
+            st->vimg_tmp = malloc(vtb);
             if (!st->o_in0 || !st->o_in1 || !st->o_in2 || !st->o_out0 ||
                 !st->o_out1 || !st->b_in0 || !st->b_in1 || !st->b_in2 ||
                 !st->b_out0 || !st->b_out1 || !st->sc0 || !st->sc1 ||
@@ -3890,7 +3892,7 @@ bm_status vs_vision_prepare(const vs_request *request, vs_pair *pair,
             uint32_t W = (uint32_t)dW, H = (uint32_t)dH;
             uint32_t sc = max_pyr_levels_for(W, H, 4u);
             size_t hw = (size_t)W * H, img_b = hw * 4u;
-            if (mul_sz_ovf(img_b, 26u, &est_mem) || est_mem > VIS_VS_MAX_MEM_BYTES) {
+            if (mul_sz_ovf(img_b, 62u, &est_mem) || est_mem > VIS_VS_MAX_MEM_BYTES) {
                 snprintf(message, message_size, "%s: exceeds 6 GiB RAM budget", request->name);
                 vis_vs_release(st); return BM_ERR_RANGE;
             }
@@ -4025,6 +4027,7 @@ bm_status vs_vision_prepare(const vs_request *request, vs_pair *pair,
             if (!st->o_in0 || !st->o_in1 || !st->o_out0 || !st->o_out1 ||
                 !st->b_in0 || !st->b_in1 || !st->b_out0 || !st->b_out1 ||
                 !st->u8_0 || !ref.u32_0) {
+                ref_free(&ref);
                 vis_vs_release(st); return BM_ERR_MEMORY;
             }
             float *p0 = (float *)st->o_in0.contents, *p1 = (float *)st->o_in1.contents;
