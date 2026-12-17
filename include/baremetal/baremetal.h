@@ -71,5 +71,6 @@
 #include <baremetal/gp.h>
 #include <baremetal/mesh.h>
 #include <baremetal/gnn.h>
+#include <baremetal/vision.h>
 
 #endif
