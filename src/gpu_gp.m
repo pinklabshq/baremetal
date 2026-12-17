@@ -1867,6 +1867,10 @@ static NSString *build_gp_msl_source(void)
         "        if (sgl == 0u) {\n"
         "            float2 c_term = df_mul(df_mul_f(df_from_u32(n), -0.5f), float2(GP_LOG_2PI_HI, GP_LOG_2PI_LO));\n"
         "            float2 lml = df_add(df_add(df_mul_f(vq, -0.5f), df_mul_f(vl, -1.0f)), c_term);\n"
+        "            if (st->err_flags == 0u && (is_nf_f(lml.x) != 0u || is_nf_f(lml.y) != 0u ||\n"
+        "                is_nf_f(vq.x) != 0u || is_nf_f(vl.x) != 0u || is_nf_f(va.x) != 0u)) {\n"
+        "                st->err_flags |= 1u;\n"
+        "            }\n"
         "            st->s0_hi = lml.x; st->s0_lo = lml.y;\n"
         "            st->s1_hi = vq.x;  st->s1_lo = vq.y;\n"
         "            st->s2_hi = vl.x;  st->s2_lo = vl.y;\n"
@@ -1922,7 +1926,7 @@ static NSString *build_gp_msl_source(void)
         "    }\n"
         "}\n"
         "kernel void gp_fit_grad_sfsn(device const float2 *tr_part [[buffer(0)]],\n"
-        "                             device const PrepState *st [[buffer(1)]],\n"
+        "                             device PrepState *st [[buffer(1)]],\n"
         "                             device float *grad_out [[buffer(2)]],\n"
         "                             constant uint &n [[buffer(3)]],\n"
         "                             constant float &sn2 [[buffer(4)]],\n"
@@ -1946,8 +1950,11 @@ static NSString *build_gp_msl_source(void)
         "            float2 quad = float2(st->s1_hi, st->s1_lo);\n"
         "            float2 gsn = df_mul_f(df_add(a2, df_mul_f(v, -1.0f)), sn2);\n"
         "            float2 gsf = df_add(df_add(quad, df_mul_f(df_from_u32(n), -1.0f)), df_mul_f(gsn, -1.0f));\n"
-        "            grad_out[0] = gsf.x + gsf.y;\n"
-        "            grad_out[1] = gsn.x + gsn.y;\n"
+        "            float g0 = gsf.x + gsf.y;\n"
+        "            float g1 = gsn.x + gsn.y;\n"
+        "            grad_out[0] = g0;\n"
+        "            grad_out[1] = g1;\n"
+        "            if (is_nf_f(g0) != 0u || is_nf_f(g1) != 0u) st->err_flags |= 1u;\n"
         "        }\n"
         "    }\n"
         "}\n"
@@ -1956,13 +1963,15 @@ static NSString *build_gp_msl_source(void)
         "                                 device const float *H [[buffer(1)]],\n"
         "                                 device const float2 *g_row [[buffer(2)]],\n"
         "                                 device float *grad_out [[buffer(3)]],\n"
-        "                                 device const PrepState *st [[buffer(4)]],\n"
+        "                                 device atomic_uint *st_u32 [[buffer(4)]],\n"
         "                                 constant uint2 &nd [[buffer(5)]],\n"
         "                                 uint tg [[threadgroup_position_in_grid]],\n"
         "                                 uint lid [[thread_index_in_threadgroup]],\n"
         "                                 uint sgl [[thread_index_in_simdgroup]],\n"
         "                                 uint sgid [[simdgroup_index_in_threadgroup]]) {\n"
-        "    if (st->err_flags != 0u || st->use_direct != 0u || tg >= nd.y) return;\n"
+        "    uint ef = atomic_load_explicit(&st_u32[0], memory_order_relaxed);\n"
+        "    uint ud = atomic_load_explicit(&st_u32[1], memory_order_relaxed);\n"
+        "    if (ef != 0u || ud != 0u || tg >= nd.y) return;\n"
         "    threadgroup float2 sg_buf[8];\n"
         "    if (lid < 8u) sg_buf[lid] = float2(0.0f);\n"
         "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
@@ -1980,7 +1989,11 @@ static NSString *build_gp_msl_source(void)
         "    if (sgid == 0u) {\n"
         "        float2 v = (sgl < 8u) ? sg_buf[sgl] : float2(0.0f);\n"
         "        v = df_simd_sum(v);\n"
-        "        if (sgl == 0u) grad_out[2u + k] = v.x + v.y;\n"
+        "        if (sgl == 0u) {\n"
+        "            float g = v.x + v.y;\n"
+        "            grad_out[2u + k] = g;\n"
+        "            if (is_nf_f(g) != 0u) atomic_fetch_or_explicit(&st_u32[0], 1u, memory_order_relaxed);\n"
+        "        }\n"
         "    }\n"
         "}\n"
         "// Direct cancellation-free grad_ell[d] = sum_{i < j} G[i,j] * ((X[i,d]-X[j,d])*inv_ls[d])^2.\n"
@@ -1988,13 +2001,15 @@ static NSString *build_gp_msl_source(void)
         "                                   device const float *X [[buffer(1)]],\n"
         "                                   device const float *inv_ls [[buffer(2)]],\n"
         "                                   device float *grad_out [[buffer(3)]],\n"
-        "                                   device const PrepState *st [[buffer(4)]],\n"
+        "                                   device atomic_uint *st_u32 [[buffer(4)]],\n"
         "                                   constant uint3 &nd_gate [[buffer(5)]],\n"
         "                                   uint tg [[threadgroup_position_in_grid]],\n"
         "                                   uint lid [[thread_index_in_threadgroup]],\n"
         "                                   uint sgl [[thread_index_in_simdgroup]],\n"
         "                                   uint sgid [[simdgroup_index_in_threadgroup]]) {\n"
-        "    if (st->err_flags != 0u || (nd_gate.z != 0u && st->use_direct == 0u) || tg >= nd_gate.y) return;\n"
+        "    uint ef = atomic_load_explicit(&st_u32[0], memory_order_relaxed);\n"
+        "    uint ud = atomic_load_explicit(&st_u32[1], memory_order_relaxed);\n"
+        "    if (ef != 0u || (nd_gate.z != 0u && ud == 0u) || tg >= nd_gate.y) return;\n"
         "    threadgroup float2 sg_buf[8];\n"
         "    if (lid < 8u) sg_buf[lid] = float2(0.0f);\n"
         "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
@@ -2015,7 +2030,11 @@ static NSString *build_gp_msl_source(void)
         "    if (sgid == 0u) {\n"
         "        float2 v = (sgl < 8u) ? sg_buf[sgl] : float2(0.0f);\n"
         "        v = df_simd_sum(v);\n"
-        "        if (sgl == 0u) grad_out[2u + k] = v.x + v.y;\n"
+        "        if (sgl == 0u) {\n"
+        "            float g = v.x + v.y;\n"
+        "            grad_out[2u + k] = g;\n"
+        "            if (is_nf_f(g) != 0u) atomic_fetch_or_explicit(&st_u32[0], 1u, memory_order_relaxed);\n"
+        "        }\n"
         "    }\n"
         "}\n"
         "\n"
@@ -2274,24 +2293,30 @@ static NSString *build_gp_msl_source(void)
         "                             uint sgl [[thread_index_in_simdgroup]],\n"
         "                             uint sgid [[simdgroup_index_in_threadgroup]]) {\n"
         "    threadgroup float2 s_ld[8], s_b2[8];\n"
-        "    if (lid < 8u) { s_ld[lid] = float2(0.0f); s_b2[lid] = float2(0.0f); }\n"
+        "    threadgroup uint s_nf[8];\n"
+        "    if (lid < 8u) { s_ld[lid] = float2(0.0f); s_b2[lid] = float2(0.0f); s_nf[lid] = 0u; }\n"
         "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
         "    float2 ld = float2(0.0f), b2 = float2(0.0f);\n"
+        "    uint nf = 0u;\n"
         "    if (st->err_flags == 0u) {\n"
         "        for (uint i = lid; i < P.m; i += GP_RED_TG) {\n"
         "            float d = La[ulong(i) * P.m + i];\n"
         "            float bv = beta[i];\n"
+        "            if (is_nf_f(d) != 0u || is_nf_f(bv) != 0u) { nf = 1u; continue; }\n"
         "            ld = df_add_f(ld, gp_log(d));\n"
         "            b2 = df_add_f(b2, bv * bv);\n"
         "        }\n"
         "    }\n"
         "    ld = df_simd_sum(ld); b2 = df_simd_sum(b2);\n"
-        "    if (sgl == 0u) { s_ld[sgid] = ld; s_b2[sgid] = b2; }\n"
+        "    nf = simd_or(nf);\n"
+        "    if (sgl == 0u) { s_ld[sgid] = ld; s_b2[sgid] = b2; s_nf[sgid] = nf; }\n"
         "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
         "    if (sgid == 0u) {\n"
         "        float2 vld = (sgl < 8u) ? s_ld[sgl] : float2(0.0f);\n"
         "        float2 vb2 = (sgl < 8u) ? s_b2[sgl] : float2(0.0f);\n"
+        "        uint vnf = (sgl < 8u) ? s_nf[sgl] : 0u;\n"
         "        vld = df_simd_sum(vld); vb2 = df_simd_sum(vb2);\n"
+        "        vnf = simd_or(vnf);\n"
         "        if (sgl == 0u) {\n"
         "            float2 yd = float2(st->s0_hi, st->s0_lo);\n"
         "            float2 logdet_d = float2(st->s1_hi, st->s1_lo);\n"
@@ -2307,6 +2332,10 @@ static NSString *build_gp_msl_source(void)
         "            float2 c_term = df_mul(df_mul_f(df_from_u32(P.n_total), -0.5f), float2(GP_LOG_2PI_HI, GP_LOG_2PI_LO));\n"
         "            float2 elbo = df_add(df_add(c_term, df_mul_f(logdet_half, -1.0f)),\n"
         "                                 df_add(df_mul_f(quad, -0.5f), df_mul_f(tpen, -1.0f)));\n"
+        "            if (st->err_flags == 0u && (vnf != 0u || is_nf_f(elbo.x) != 0u || is_nf_f(elbo.y) != 0u ||\n"
+        "                is_nf_f(logdet_half.x) != 0u || is_nf_f(tpen.x) != 0u || is_nf_f(vb2.x) != 0u)) {\n"
+        "                st->err_flags |= 1u;\n"
+        "            }\n"
         "            st->s0_hi = elbo.x; st->s0_lo = elbo.y;\n"
         "            st->s1_hi = tpen.x; st->s1_lo = tpen.y;\n"
         "            st->s2_hi = logdet_half.x; st->s2_lo = logdet_half.y;\n"
@@ -3741,6 +3770,12 @@ struct bm_gpu_gp {
     BmGpScratchPool *encode_pool;
     float user_split_frac;
     gp_hetero_state hetero[GP_OP_COUNT];
+    double *het_a_cpu;
+    size_t het_a_cap;
+    double *het_c_cpu;
+    size_t het_c_cap;
+    float *het_lm_inv;
+    size_t het_lm_cap;
     pthread_mutex_t lock;
 };
 
@@ -4026,6 +4061,9 @@ void bm_gpu_gp_free(bm_gpu_gp *ctx)
     if (ctx == NULL) return;
     @autoreleasepool {
         pthread_mutex_destroy(&ctx->lock);
+        free(ctx->het_a_cpu);
+        free(ctx->het_c_cpu);
+        free(ctx->het_lm_inv);
         ctx->sync_scratch = nil;
         ctx->encode_pool = nil;
         ctx->event = nil;
@@ -4740,7 +4778,7 @@ static bm_status encode_fit_exact_impl(
     [enc dispatchThreadgroups:MTLSizeMake(ng, 1u, 1u)
         threadsPerThreadgroup:MTLSizeMake(GP_RED_TG, 1u, 1u)];
 
-    uint32_t n_ng_has[3] = {n, ng, sum_b != nil ? 1u : 0u};
+    uint32_t n_ng_has[3] = {n, ng, (!want_grad && sum_b != nil) ? 1u : 0u};
     [enc setComputePipelineState:c->fit_lml_fin];
     [enc setBuffer:sc->_priv[GP_SC_AUX6] offset:0u atIndex:0];
     [enc setBuffer:st_b offset:0u atIndex:1];
@@ -4833,6 +4871,16 @@ static bm_status encode_fit_exact_impl(
             [enc setBuffer:st_b offset:0u atIndex:4];
             [enc setBytes:ndg length:sizeof ndg atIndex:5];
             [enc dispatchThreadgroups:MTLSizeMake(d, 1u, 1u)
+                threadsPerThreadgroup:MTLSizeMake(GP_RED_TG, 1u, 1u)];
+        }
+        if (sum_b != nil) {
+            uint32_t n_ng_sum[3] = {n, ng, 1u};
+            [enc setComputePipelineState:c->fit_lml_fin];
+            [enc setBuffer:sc->_priv[GP_SC_AUX6] offset:0u atIndex:0];
+            [enc setBuffer:st_b offset:0u atIndex:1];
+            [enc setBuffer:sum_b offset:sum_off atIndex:2];
+            [enc setBytes:n_ng_sum length:sizeof n_ng_sum atIndex:3];
+            [enc dispatchThreadgroups:MTLSizeMake(1u, 1u, 1u)
                 threadsPerThreadgroup:MTLSizeMake(GP_RED_TG, 1u, 1u)];
         }
     }
@@ -7187,9 +7235,18 @@ bm_status bm_gpu_gp_sgpr_fit_f32(bm_gpu_gp *ctx, const bm_gp_sgpr_desc *desc,
         BmGpScratch *sc = ctx->sync_scratch;
 
         if (eff == BM_GP_HETERO) {
+            const uint32_t m = desc->m;
+            const float sf2_f =
+                desc->kernel.signal_std * desc->kernel.signal_std;
+            const int use_vfe_raw =
+                (desc->method == BM_GP_SGPR_VFE &&
+                 desc->jitter >= 1e-6f * sf2_f && m >= 64u)
+                    ? 1
+                    : 0;
             const uint64_t key =
                 mix_key(desc->n, desc->m, desc->d,
-                        ((uint64_t)desc->kernel.type << 8) |
+                        ((uint64_t)use_vfe_raw << 16) |
+                            ((uint64_t)desc->kernel.type << 8) |
                             (uint64_t)desc->method);
             const double frac = hetero_choose_frac(ctx, GP_OP_SGPR_FIT, key,
                                                    (double)work, 0.85);
@@ -7205,31 +7262,48 @@ bm_status bm_gpu_gp_sgpr_fit_f32(bm_gpu_gp *ctx, const bm_gp_sgpr_desc *desc,
             const uint32_t g_n =
                 choose_hetero_gpu_items(desc->n, frac, 64ull, 1u);
             if (g_n > 0u && g_n < desc->n) {
-                const uint32_t m = desc->m;
-                const float sf2_f =
-                    desc->kernel.signal_std * desc->kernel.signal_std;
-                const int use_vfe_raw =
-                    (desc->method == BM_GP_SGPR_VFE &&
-                     desc->jitter >= 1e-6f * sf2_f && m >= 64u)
-                        ? 1
-                        : 0;
-                // Pre-allocate ALL host and shared GPU buffers BEFORE opening CB!
-                float *lm_inv =
-                    use_vfe_raw ? NULL
-                                : (float *)calloc((size_t)m * m, sizeof(float));
-                double *a_cpu =
-                    (double *)malloc((size_t)m * m * sizeof(double));
-                double *c_cpu = (double *)malloc((size_t)m * sizeof(double));
-                if ((!use_vfe_raw && lm_inv == NULL) || a_cpu == NULL ||
-                    c_cpu == NULL ||
-                    (!use_vfe_raw &&
-                     !ensure_sh(sc, ctx->dev, GP_SC_SH_LM_T, mm_b))) {
-                    free(lm_inv);
-                    free(a_cpu);
-                    free(c_cpu);
-                    pthread_mutex_unlock(&ctx->lock);
-                    return BM_ERR_MEMORY;
+                // Pre-allocate/reuse ALL host and shared GPU buffers BEFORE opening CB!
+                const size_t mm = (size_t)m * m;
+                if (ctx->het_a_cap < mm) {
+                    double *p = (double *)realloc(ctx->het_a_cpu,
+                                                  mm * sizeof(double));
+                    if (p == NULL) {
+                        pthread_mutex_unlock(&ctx->lock);
+                        return BM_ERR_MEMORY;
+                    }
+                    ctx->het_a_cpu = p;
+                    ctx->het_a_cap = mm;
                 }
+                if (ctx->het_c_cap < (size_t)m) {
+                    double *p = (double *)realloc(ctx->het_c_cpu,
+                                                  (size_t)m * sizeof(double));
+                    if (p == NULL) {
+                        pthread_mutex_unlock(&ctx->lock);
+                        return BM_ERR_MEMORY;
+                    }
+                    ctx->het_c_cpu = p;
+                    ctx->het_c_cap = (size_t)m;
+                }
+                if (!use_vfe_raw) {
+                    if (ctx->het_lm_cap < mm) {
+                        float *p = (float *)realloc(ctx->het_lm_inv,
+                                                    mm * sizeof(float));
+                        if (p == NULL) {
+                            pthread_mutex_unlock(&ctx->lock);
+                            return BM_ERR_MEMORY;
+                        }
+                        ctx->het_lm_inv = p;
+                        ctx->het_lm_cap = mm;
+                    }
+                    if (!ensure_sh(sc, ctx->dev, GP_SC_SH_LM_T, mm_b)) {
+                        pthread_mutex_unlock(&ctx->lock);
+                        return BM_ERR_MEMORY;
+                    }
+                    memset(ctx->het_lm_inv, 0, mm * sizeof(float));
+                }
+                float *lm_inv = use_vfe_raw ? NULL : ctx->het_lm_inv;
+                double *a_cpu = ctx->het_a_cpu;
+                double *c_cpu = ctx->het_c_cpu;
                 // Step 1: K_mm -> Lm_out (and Lm_inv_t only if !use_vfe_raw)
                 bm_gp_kernel_desc kmm_d = {m, m, desc->d, desc->kernel,
                                            BM_GP_KERNEL_SYMMETRIC};
@@ -7282,9 +7356,6 @@ bm_status bm_gpu_gp_sgpr_fit_f32(bm_gpu_gp *ctx, const bm_gp_sgpr_desc *desc,
                                       lm_inv, m, threads);
                 }
                 if (st != BM_OK) {
-                    free(lm_inv);
-                    free(a_cpu);
-                    free(c_cpu);
                     pthread_mutex_unlock(&ctx->lock);
                     return st;
                 }
@@ -7297,14 +7368,11 @@ bm_status bm_gpu_gp_sgpr_fit_f32(bm_gpu_gp *ctx, const bm_gp_sgpr_desc *desc,
                                 lm_inv[(size_t)r * m + c];
                         }
                     }
-                    free(lm_inv);
                 }
 
                 // Step 2: Concurrent GPU [0, g_n) + CPU [g_n, n) accumulation!
                 id<MTLCommandBuffer> cb = [ctx->queue commandBuffer];
                 if (cb == nil) {
-                    free(a_cpu);
-                    free(c_cpu);
                     pthread_mutex_unlock(&ctx->lock);
                     return BM_ERR_METAL;
                 }
@@ -7313,8 +7381,6 @@ bm_status bm_gpu_gp_sgpr_fit_f32(bm_gpu_gp *ctx, const bm_gp_sgpr_desc *desc,
                     lab, 0u, amb, 0u, nil, 0u, 0u, g_n,
                     use_vfe_raw ? nil : sc->_sh[GP_SC_SH_LM_T], 0);
                 if (st != BM_OK) {
-                    free(a_cpu);
-                    free(c_cpu);
                     pthread_mutex_unlock(&ctx->lock);
                     return st;
                 }
@@ -7375,6 +7441,7 @@ bm_status bm_gpu_gp_sgpr_fit_f32(bm_gpu_gp *ctx, const bm_gp_sgpr_desc *desc,
                             for (uint32_t r = 0u; r < m; r++) {
                                 c_cpu[r] += (double)c_gpu_df[2u * r] +
                                             (double)c_gpu_df[2u * r + 1u];
+                                if (!isfinite(c_cpu[r])) est = BM_ERR_NONFINITE;
                                 for (uint32_t c = r; c < m; c++) {
                                     size_t ij = (size_t)r * m + c;
                                     size_t ji = (size_t)c * m + r;
@@ -7382,25 +7449,32 @@ bm_status bm_gpu_gp_sgpr_fit_f32(bm_gpu_gp *ctx, const bm_gp_sgpr_desc *desc,
                                         (double)a_gpu_df[2u * ij] +
                                         (double)a_gpu_df[2u * ij + 1u];
                                     double cv = 0.5 * (a_cpu[ij] + a_cpu[ji]);
-                                    a_cpu[ij] = gv + cv;
-                                    a_cpu[ji] = gv + cv;
+                                    double tv = gv + cv;
+                                    if (!isfinite(tv)) est = BM_ERR_NONFINITE;
+                                    a_cpu[ij] = tv;
+                                    a_cpu[ji] = tv;
                                 }
                             }
-                            const double sn2_d =
-                                (double)desc->kernel.noise_std *
-                                (double)desc->kernel.noise_std;
-                            est = bm_cpu_gp_vfe_congruence_f64(
-                                (const float *)lmb.contents, a_cpu, c_cpu, m,
-                                sn2_d, (float *)lab.contents,
-                                (float *)amb.contents, &trq_tot, threads);
+                            if (est == BM_OK) {
+                                const double sn2_d =
+                                    (double)desc->kernel.noise_std *
+                                    (double)desc->kernel.noise_std;
+                                est = bm_cpu_gp_vfe_congruence_f64(
+                                    (const float *)lmb.contents, a_cpu, c_cpu,
+                                    m, sn2_d, (float *)lab.contents,
+                                    (float *)amb.contents, &trq_tot, threads);
+                            }
                         } else {
                             trq_tot += (double)pst->s2_hi + (double)pst->s2_lo;
                             float *la = (float *)lab.contents;
                             float *am = (float *)amb.contents;
                             for (uint32_t r = 0u; r < m; r++) {
-                                am[r] = (float)(c_cpu[r] +
-                                                (double)c_gpu_df[2u * r] +
-                                                (double)c_gpu_df[2u * r + 1u]);
+                                float amv =
+                                    (float)(c_cpu[r] +
+                                            (double)c_gpu_df[2u * r] +
+                                            (double)c_gpu_df[2u * r + 1u]);
+                                if (!isfinite(amv)) est = BM_ERR_NONFINITE;
+                                am[r] = amv;
                                 for (uint32_t c = r; c < m; c++) {
                                     size_t ij = (size_t)r * m + c;
                                     size_t ji = (size_t)c * m + r;
@@ -7408,17 +7482,16 @@ bm_status bm_gpu_gp_sgpr_fit_f32(bm_gpu_gp *ctx, const bm_gp_sgpr_desc *desc,
                                         (double)a_gpu_df[2u * ij] +
                                         (double)a_gpu_df[2u * ij + 1u];
                                     double cv = 0.5 * (a_cpu[ij] + a_cpu[ji]);
-                                    double tv =
-                                        gv + cv + ((r == c) ? 1.0 : 0.0);
-                                    la[ij] = (float)tv;
-                                    la[ji] = (float)tv;
+                                    float lv =
+                                        (float)(gv + cv + ((r == c) ? 1.0 : 0.0));
+                                    if (!isfinite(lv)) est = BM_ERR_NONFINITE;
+                                    la[ij] = lv;
+                                    la[ji] = lv;
                                 }
                             }
                         }
                     }
                 }
-                free(a_cpu);
-                free(c_cpu);
 
                 if (gst != BM_OK || est != BM_OK || cst != BM_OK) {
                     pthread_mutex_unlock(&ctx->lock);
@@ -7488,31 +7561,45 @@ bm_status bm_gpu_gp_sgpr_fit_f32(bm_gpu_gp *ctx, const bm_gp_sgpr_desc *desc,
                                        (float *)amb.contents, 1u, threads);
                 }
                 if (fst == BM_OK) {
-                    const double per =
-                        (double)desc->m * (double)(desc->m + desc->d);
-                    hetero_record(ctx, GP_OP_SGPR_FIT, key, (double)g_n * per,
-                                  (double)(desc->n - g_n) * per, t_commit, cb,
-                                  t_c1 - t_c0, t_g1 - t_c0, sig == 0ull,
-                                  gpu_early);
-                    if (info != NULL) {
-                        const double sf2 = (double)desc->kernel.signal_std *
-                                           (double)desc->kernel.signal_std;
-                        const double sn2 = (double)desc->kernel.noise_std *
-                                           (double)desc->kernel.noise_std;
-                        double tpen = 0.0;
-                        if (desc->method == BM_GP_SGPR_VFE) {
-                            double diff = (double)desc->n * sf2 - trq_tot;
-                            if (diff < 0.0) diff = 0.0;
-                            tpen = 0.5 * diff / sn2;
+                    const float *am = (const float *)amb.contents;
+                    for (uint32_t i = 0u; i < m; i++) {
+                        if (!isfinite(am[i])) {
+                            fst = BM_ERR_NONFINITE;
+                            break;
                         }
-                        double ldh = 0.5 * ldet_tot + logdet_la;
-                        double elbo = -0.5 * (double)desc->n * GP_LOG_2PI_D -
-                                      ldh - 0.5 * (yd_tot - beta2) - tpen;
-                        info->elbo = elbo;
-                        info->trace_penalty = tpen;
-                        info->logdet_half = ldh;
-                        info->spd_fail_row = 0u;
-                        info->gpu_ns = gpu_ns;
+                    }
+                }
+                if (fst == BM_OK) {
+                    const double sf2 = (double)desc->kernel.signal_std *
+                                       (double)desc->kernel.signal_std;
+                    const double sn2 = (double)desc->kernel.noise_std *
+                                       (double)desc->kernel.noise_std;
+                    double tpen = 0.0;
+                    if (desc->method == BM_GP_SGPR_VFE) {
+                        double diff = (double)desc->n * sf2 - trq_tot;
+                        if (diff < 0.0) diff = 0.0;
+                        tpen = 0.5 * diff / sn2;
+                    }
+                    double ldh = 0.5 * ldet_tot + logdet_la;
+                    double elbo = -0.5 * (double)desc->n * GP_LOG_2PI_D - ldh -
+                                  0.5 * (yd_tot - beta2) - tpen;
+                    if (!isfinite(elbo) || !isfinite(tpen) || !isfinite(ldh)) {
+                        fst = BM_ERR_NONFINITE;
+                    } else {
+                        const double per =
+                            (double)desc->m * (double)(desc->m + desc->d);
+                        hetero_record(ctx, GP_OP_SGPR_FIT, key,
+                                      (double)g_n * per,
+                                      (double)(desc->n - g_n) * per, t_commit,
+                                      cb, t_c1 - t_c0, t_g1 - t_c0,
+                                      sig == 0ull, gpu_early);
+                        if (info != NULL) {
+                            info->elbo = elbo;
+                            info->trace_penalty = tpen;
+                            info->logdet_half = ldh;
+                            info->spd_fail_row = 0u;
+                            info->gpu_ns = gpu_ns;
+                        }
                     }
                 }
                 pthread_mutex_unlock(&ctx->lock);

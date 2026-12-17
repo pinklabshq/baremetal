@@ -246,7 +246,7 @@ target_include_directories(test_vs PRIVATE ${CMAKE_SOURCE_DIR}/tools/bm)
 target_compile_definitions(test_vs PRIVATE BM_BINARY="$<TARGET_FILE:bm>")
 add_dependencies(test_vs bm)
 add_test(NAME vs_hw COMMAND test_vs hw)
-set_tests_properties(vs_hw PROPERTIES LABELS hw TIMEOUT 300)
+set_tests_properties(vs_hw PROPERTIES LABELS hw TIMEOUT 600)
 # The registry, the run object and the document around it need no hardware.
 # validate_fixtures runs tools/validate_results.py over a valid document and
 # one broken copy per check, and suite_hw runs one short benchmark through

@@ -17,7 +17,7 @@ Eight operations are exposed across three execution layers:
 | --- | --- | --- |
 | 1A. Dense Stationary Kernel | `kernel_f32` | RBF, Matérn-1/2, Matérn-3/2, Matérn-5/2, Rational Quadratic (isotropic or ARD, symmetric or rectangular, optional upper-only) |
 | 1B. Flash-GP Kernel MVM | `kernel_mvm_f32` | Zero-$O(N^2)$ matrix-free $(K + \sigma_n^2 I)V$ for $R \le 64$ RHS columns |
-| 2. Exact GP Fit & Predict | `fit_exact_f32`, `predict_exact_f32` | Blocked lower Cholesky, 48-bit Knuth TwoSum LML, analytic $\partial\text{LML}/\partial\log\{\sigma_f, \sigma_n, \ell_d\}$, posterior mean/variance/covariance |
+| 2. Exact GP Fit & Predict | `fit_exact_f32`, `predict_f32` | Blocked lower Cholesky, 48-bit Knuth TwoSum LML, analytic $\partial\text{LML}/\partial\log\{\sigma_f, \sigma_n, \ell_d\}$, posterior mean/variance/covariance |
 | 3. Sparse Inducing-Point GP | `sgpr_fit_f32`, `sgpr_predict_f32` | Titsias VFE and Snelson-Ghahramani FITC ELBO, $L_m$, $L_A$, $\alpha_m$, and $O(N_{\text{test}} M^2)$ predictive mean/variance |
 | 4. Matrix-Free PCG Solver | `cg_solve_f32` | Single-CB indirect-dispatch multi-RHS PCG with pivoted-Cholesky low-rank Woodbury preconditioner ($k \le 64$) and GPU early exit |
 | 5. Batched BO Acquisition | `acq_f32` | Analytic EI, asymptotically exact LogEI, UCB, PI ($q = 1$), and antithetic Philox-4x32-10 Monte Carlo `qEI` ($q \le 16$) |

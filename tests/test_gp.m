@@ -2397,6 +2397,55 @@ static void test_hw_errors_blocked_and_hetero(id<MTLDevice> dev,
     CHECK(bm_gpu_gp_kernel_f32(g_het, &kd_s2, (__bridge void *)xk1, NULL, NULL,
                                (__bridge void *)kk1, NULL, NULL) == BM_OK,
           "het shape2 recalib");
+    // Exercise 66-call HETERO periodic recalibration window (>64 calls)
+    for (int rc_i = 0; rc_i < 66; rc_i++) {
+        CHECK(bm_gpu_gp_kernel_f32(g_het, &kd_s1, (__bridge void *)xk1, NULL,
+                                   NULL, (__bridge void *)kk1, NULL, NULL) ==
+                  BM_OK,
+              "het periodic recalib call %d", rc_i);
+    }
+
+    // Exercise HETERO SGPR cached scratch reuse across changing M and VFE jitter switch
+    {
+        const uint32_t ns = 256u, ds = 16u, ms_hi = 80u, ms_lo = 48u;
+        id<MTLBuffer> xs_b = mk_sh(dev, (size_t)ns * ds * 4u);
+        id<MTLBuffer> ys_b = mk_sh(dev, (size_t)ns * 4u);
+        id<MTLBuffer> zs_b = mk_sh(dev, (size_t)ms_hi * ds * 4u);
+        id<MTLBuffer> lms_b = mk_sh(dev, (size_t)ms_hi * ms_hi * 4u);
+        id<MTLBuffer> las_b = mk_sh(dev, (size_t)ms_hi * ms_hi * 4u);
+        id<MTLBuffer> ams_b = mk_sh(dev, (size_t)ms_hi * 4u);
+        for (uint32_t i = 0u; i < ns * ds; i++) {
+            ((float *)xs_b.contents)[i] = rng_sym_f(&rng, 1.5);
+        }
+        for (uint32_t i = 0u; i < ns; i++) {
+            ((float *)ys_b.contents)[i] = rng_sym_f(&rng, 1.0);
+        }
+        memcpy(zs_b.contents, xs_b.contents, (size_t)ms_hi * ds * 4u);
+        bm_gp_sgpr_desc sd_raw = {ns, ms_hi, ds, BM_GP_SGPR_VFE, kpb, 1e-4f, 0u};
+        bm_gp_sgpr_desc sd_gen = {ns, ms_hi, ds, BM_GP_SGPR_VFE, kpb, 1e-7f, 0u};
+        bm_gp_sgpr_desc sd_lo = {ns, ms_lo, ds, BM_GP_SGPR_VFE, kpb, 1e-4f, 0u};
+        bm_gp_sgpr_info ir0, ir1, ir2;
+        CHECK(bm_gpu_gp_sgpr_fit_f32(
+                  g_het, &sd_lo, (__bridge void *)xs_b, (__bridge void *)ys_b,
+                  (__bridge void *)zs_b, NULL, (__bridge void *)lms_b,
+                  (__bridge void *)las_b, (__bridge void *)ams_b, NULL,
+                  &ir0) == BM_OK,
+              "het sgpr cached scratch M=48");
+        CHECK(bm_gpu_gp_sgpr_fit_f32(
+                  g_het, &sd_raw, (__bridge void *)xs_b, (__bridge void *)ys_b,
+                  (__bridge void *)zs_b, NULL, (__bridge void *)lms_b,
+                  (__bridge void *)las_b, (__bridge void *)ams_b, NULL,
+                  &ir1) == BM_OK,
+              "het sgpr cached scratch grow M=80 VFE raw");
+        CHECK(bm_gpu_gp_sgpr_fit_f32(
+                  g_het, &sd_gen, (__bridge void *)xs_b, (__bridge void *)ys_b,
+                  (__bridge void *)zs_b, NULL, (__bridge void *)lms_b,
+                  (__bridge void *)las_b, (__bridge void *)ams_b, NULL,
+                  &ir2) == BM_OK,
+              "het sgpr jitter-switch VFE general");
+        CHECK(fabs(ir1.elbo - ir2.elbo) / (fabs(ir1.elbo) + 1.0) < 5e-3,
+              "het sgpr raw vs gen elbo %g vs %g", ir1.elbo, ir2.elbo);
+    }
 
     // 3. Exercise N > 512 fast GEMM gradient path (N=520, D=16) on CPU & GPU!
     const uint32_t nf = 520u, df = 16u;

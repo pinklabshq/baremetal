@@ -2487,7 +2487,7 @@ static void build_acq_mpsg_cands(gp_vs_state *st,
 // Dispatch Helpers (Ours & Candidate Runners)
 // ---------------------------------------------------------------------------
 
-static bm_status run_ours_once(gp_vs_state *st)
+static bm_status run_ours_once(gp_vs_state *st, int want_info)
 {
     switch (st->which) {
     case GP_VS_KERNEL_HETERO:
@@ -2506,8 +2506,8 @@ static bm_status run_ours_once(gp_vs_state *st)
             st->ctx, &st->fit_desc, (__bridge void *)st->o_in0,
             (__bridge void *)st->o_in1, (__bridge void *)st->o_in2,
             (__bridge void *)st->o_out0, (__bridge void *)st->o_out1,
-            (__bridge void *)st->o_out2, NULL, &fi);
-        if (rc == BM_OK) st->o_scalar0 = fi.lml;
+            (__bridge void *)st->o_out2, NULL, want_info ? &fi : NULL);
+        if (rc == BM_OK && want_info) st->o_scalar0 = fi.lml;
         return rc;
     }
     case GP_VS_SGPR_HETERO: {
@@ -2517,8 +2517,8 @@ static bm_status run_ours_once(gp_vs_state *st)
             (__bridge void *)st->o_in1, (__bridge void *)st->o_in2,
             (__bridge void *)st->o_in3, (__bridge void *)st->o_out0,
             (__bridge void *)st->o_out1, (__bridge void *)st->o_out2, NULL,
-            &si);
-        if (rc == BM_OK) st->o_scalar0 = si.elbo;
+            want_info ? &si : NULL);
+        if (rc == BM_OK && want_info) st->o_scalar0 = si.elbo;
         return rc;
     }
     case GP_VS_CG_GPU: {
@@ -2526,8 +2526,8 @@ static bm_status run_ours_once(gp_vs_state *st)
         bm_status rc = bm_gpu_gp_cg_solve_f32(
             st->ctx, &st->cg_desc, (__bridge void *)st->o_in0,
             (__bridge void *)st->o_in1, (__bridge void *)st->o_in2,
-            (__bridge void *)st->o_out0, NULL, &ci);
-        if (rc == BM_OK) st->o_iters = ci.iters_done;
+            (__bridge void *)st->o_out0, NULL, want_info ? &ci : NULL);
+        if (rc == BM_OK && want_info) st->o_iters = ci.iters_done;
         return rc;
     }
     case GP_VS_ACQ_HETERO:
@@ -2595,7 +2595,7 @@ static bm_status gp_vs_sample(void *p, int side, uint32_t calls, uint64_t *ns)
         for (uint32_t c = 0u; c < calls; c++) {
             bm_status rc =
                 (side == VS_OURS)
-                    ? run_ours_once(st)
+                    ? run_ours_once(st, 0)
                     : run_cand_once(st, st->winner, st->winner.useEvent);
             if (rc != BM_OK) return rc;
         }
@@ -2873,6 +2873,16 @@ static bm_status build_ref_fit(const gp_vs_state *st, gp_vs_ref *ref)
         }
     }
     dpotrs_(&uplo, &n_i, &nrhs, L, &n_i, ref->out1, &n_i, &info);
+    if (info != 0) {
+        free(psi);
+        free(kinv);
+        free(xs);
+        free(nx);
+        free(h_mat);
+        free(g_row);
+        ref_free(ref);
+        return BM_ERR_RANGE;
+    }
     double quad = 0.0, an2 = 0.0;
     for (uint32_t i = 0u; i < N; i++) {
         quad += (double)Y[i] * ref->out1[i];
@@ -2882,6 +2892,16 @@ static bm_status build_ref_fit(const gp_vs_state *st, gp_vs_ref *ref)
 
     memcpy(kinv, L, (size_t)N * N * sizeof(double));
     dpotri_(&uplo, &n_i, kinv, &n_i, &info);
+    if (info != 0) {
+        free(psi);
+        free(kinv);
+        free(xs);
+        free(nx);
+        free(h_mat);
+        free(g_row);
+        ref_free(ref);
+        return BM_ERR_RANGE;
+    }
     double tr_kinv = 0.0;
     for (uint32_t r = 0u; r < N; r++) {
         tr_kinv += kinv[(size_t)r * N + r];
@@ -2993,6 +3013,14 @@ static bm_status build_ref_sgpr(const gp_vs_state *st, gp_vs_ref *ref)
     __LAPACK_int m_i = (__LAPACK_int)M, info = 0;
     char uplo = 'U';
     dpotrf_(&uplo, &m_i, ref->out0, &m_i, &info);
+    if (info != 0) {
+        free(lm_inv_t);
+        free(zs);
+        free(nz);
+        free(p_acc);
+        ref_free(ref);
+        return BM_ERR_RANGE;
+    }
     for (uint32_t r = 0u; r < M; r++) {
         if (r + 1u < M) {
             memset(ref->out0 + (size_t)r * M + r + 1u, 0,
@@ -3104,6 +3132,14 @@ static bm_status build_ref_sgpr(const gp_vs_state *st, gp_vs_ref *ref)
         }
     }
     dpotrf_(&uplo, &m_i, ref->out1, &m_i, &info);
+    if (info != 0) {
+        free(lm_inv_t);
+        free(zs);
+        free(nz);
+        free(p_acc);
+        ref_free(ref);
+        return BM_ERR_RANGE;
+    }
     double logdet_la = 0.0;
     for (uint32_t r = 0u; r < M; r++) {
         logdet_la += log(ref->out1[(size_t)r * M + r]);
@@ -3351,10 +3387,14 @@ static void verify_side(gp_vs_state *st, const gp_vs_ref *ref, int side,
                                    st->cg_desc.kernel.signal_std;
                 const double sn2 = (double)st->cg_desc.kernel.noise_std *
                                    st->cg_desc.kernel.noise_std;
-                bm_status rc = eval_mvm_f64(
-                    (const float *)st->o_in0.contents,
-                    (const float *)st->o_in1.contents, sol, N, D, R, sf2, sn2,
-                    ax);
+                const float *X_s = (const float *)((side == VS_OURS)
+                                                       ? st->o_in0.contents
+                                                       : st->b_in0.contents);
+                const float *ls_s = (const float *)((side == VS_OURS)
+                                                        ? st->o_in1.contents
+                                                        : st->b_in1.contents);
+                bm_status rc = eval_mvm_f64(X_s, ls_s, sol, N, D, R, sf2, sn2,
+                                            ax);
                 if (rc == BM_OK) {
                     double r2 = 0.0, b2 = 0.0;
                     for (size_t i = 0u; i < nr; i++) {
@@ -3458,9 +3498,19 @@ bm_status vs_gp_prepare(const vs_request *request, vs_pair *pair, char *message,
             uint32_t N = (uint32_t)request->dims[0];
             uint32_t M = (uint32_t)request->dims[1];
             uint32_t D = (uint32_t)request->dims[2];
-            size_t nm = 0u, kb = 0u;
+            if (N == 0u || M == 0u || D == 0u || D > BM_GP_MAX_DIM ||
+                request->dims[0] > UINT32_MAX || request->dims[1] > UINT32_MAX) {
+                snprintf(message, message_size,
+                         "%s: invalid dimensions (1<=N,M; 1<=D<=%u)",
+                         request->name, BM_GP_MAX_DIM);
+                gp_vs_release(st);
+                return BM_ERR_ARG;
+            }
+            size_t nm = 0u, kb = 0u, k4 = 0u, xyb = 0u;
             if (mul_sz_ovf(N, M, &nm) || mul_sz_ovf(nm, 4u, &kb) ||
-                add_sz_ovf(kb * 4u, (size_t)(N + M) * D * 16u, &est_mem) ||
+                mul_sz_ovf(kb, 4u, &k4) ||
+                mul_sz_ovf((size_t)N + M, (size_t)D * 16u, &xyb) ||
+                add_sz_ovf(k4, xyb, &est_mem) ||
                 est_mem > GP_VS_MAX_MEM_BYTES) {
                 snprintf(message, message_size,
                          "%s: shape exceeds 6 GiB memory budget", request->name);
@@ -3483,7 +3533,9 @@ bm_status vs_gp_prepare(const vs_request *request, vs_pair *pair, char *message,
             st->sc2 = (float *)malloc((size_t)N * 4u);
             st->sc3 = (float *)malloc((size_t)M * 4u);
             st->sc4 = (float *)malloc((size_t)GP_VS_GCD_PARTS * M * 4u);
-            if (!st->sc0 || !st->sc1 || !st->sc2 || !st->sc3 || !st->sc4) {
+            if (!st->o_in0 || !st->o_in1 || !st->o_in2 || !st->o_out0 ||
+                !st->b_in0 || !st->b_in1 || !st->b_in2 || !st->b_out0 ||
+                !st->sc0 || !st->sc1 || !st->sc2 || !st->sc3 || !st->sc4) {
                 gp_vs_release(st);
                 return BM_ERR_MEMORY;
             }
@@ -3517,22 +3569,42 @@ bm_status vs_gp_prepare(const vs_request *request, vs_pair *pair, char *message,
             uint32_t N = (uint32_t)request->dims[0];
             uint32_t D = (uint32_t)request->dims[1];
             uint32_t R = (uint32_t)request->dims[2];
+            if (N == 0u || D == 0u || D > BM_GP_MAX_DIM || R == 0u ||
+                R > BM_GP_MAX_MVM_RHS || request->dims[0] > UINT32_MAX) {
+                snprintf(message, message_size,
+                         "%s: invalid dimensions (1<=N; 1<=D<=%u; 1<=R<=%u)",
+                         request->name, BM_GP_MAX_DIM, BM_GP_MAX_MVM_RHS);
+                gp_vs_release(st);
+                return BM_ERR_ARG;
+            }
+            size_t nd_b = 0u, nr_b = 0u;
+            if (mul_sz_ovf(N, (size_t)D * 4u, &nd_b) ||
+                mul_sz_ovf(N, (size_t)R * 4u, &nr_b) ||
+                add_sz_ovf(nd_b * 4u, nr_b * 6u, &est_mem) ||
+                est_mem > GP_VS_MAX_MEM_BYTES) {
+                snprintf(message, message_size,
+                         "%s: shape exceeds 6 GiB memory budget", request->name);
+                gp_vs_release(st);
+                return BM_ERR_RANGE;
+            }
             bm_gp_kernel_params kp = {BM_GP_KERNEL_MATERN52, 1.2f, 1.0f, 0.25f,
                                       1.0f};
             st->mvm_desc = (bm_gp_mvm_desc){N, D, R, kp, 0u};
-            st->o_in0 = new_shared_buf((size_t)N * D * 4u);
+            st->o_in0 = new_shared_buf(nd_b);
             st->o_in1 = new_shared_buf((size_t)D * 4u);
-            st->o_in2 = new_shared_buf((size_t)N * R * 4u);
-            st->o_out0 = new_shared_buf((size_t)N * R * 4u);
-            st->b_in0 = new_shared_buf((size_t)N * D * 4u);
+            st->o_in2 = new_shared_buf(nr_b);
+            st->o_out0 = new_shared_buf(nr_b);
+            st->b_in0 = new_shared_buf(nd_b);
             st->b_in1 = new_shared_buf((size_t)D * 4u);
-            st->b_in2 = new_shared_buf((size_t)N * R * 4u);
-            st->b_out0 = new_shared_buf((size_t)N * R * 4u);
-            st->sc0 = (float *)malloc((size_t)N * D * 4u);
+            st->b_in2 = new_shared_buf(nr_b);
+            st->b_out0 = new_shared_buf(nr_b);
+            st->sc0 = (float *)malloc(nd_b);
             st->sc1 = (float *)malloc((size_t)N * 4u);
             st->sc2 =
                 (float *)malloc((size_t)GP_VS_GCD_PARTS * 2u * 256u * 512u * 4u);
-            if (!st->sc0 || !st->sc1 || !st->sc2) {
+            if (!st->o_in0 || !st->o_in1 || !st->o_in2 || !st->o_out0 ||
+                !st->b_in0 || !st->b_in1 || !st->b_in2 || !st->b_out0 ||
+                !st->sc0 || !st->sc1 || !st->sc2) {
                 gp_vs_release(st);
                 return BM_ERR_MEMORY;
             }
@@ -3565,9 +3637,17 @@ bm_status vs_gp_prepare(const vs_request *request, vs_pair *pair, char *message,
             }
             uint32_t N = (uint32_t)request->dims[0];
             uint32_t D = (uint32_t)request->dims[1];
-            size_t nn = 0u, kb = 0u;
+            if (N == 0u || D == 0u || D > BM_GP_MAX_DIM ||
+                request->dims[0] > UINT32_MAX) {
+                snprintf(message, message_size,
+                         "%s: invalid dimensions (1<=N; 1<=D<=%u)",
+                         request->name, BM_GP_MAX_DIM);
+                gp_vs_release(st);
+                return BM_ERR_ARG;
+            }
+            size_t nn = 0u, kb = 0u, k10 = 0u;
             if (mul_sz_ovf(N, N, &nn) || mul_sz_ovf(nn, 4u, &kb) ||
-                kb * 6u > GP_VS_MAX_MEM_BYTES) {
+                mul_sz_ovf(kb, 10u, &k10) || k10 > GP_VS_MAX_MEM_BYTES) {
                 snprintf(message, message_size,
                          "%s: shape exceeds 6 GiB memory budget", request->name);
                 gp_vs_release(st);
@@ -3596,7 +3676,10 @@ bm_status vs_gp_prepare(const vs_request *request, vs_pair *pair, char *message,
                 (size_t)N * (D > GP_VS_GCD_PARTS ? D : GP_VS_GCD_PARTS);
             st->sc4 = (float *)malloc(aux_n * 4u);
             st->dsc0 = (double *)malloc((size_t)N * sizeof(double));
-            if (!st->sc0 || !st->sc1 || !st->sc2 || !st->sc3 || !st->sc4 ||
+            if (!st->o_in0 || !st->o_in1 || !st->o_in2 || !st->o_out0 ||
+                !st->o_out1 || !st->o_out2 || !st->b_in0 || !st->b_in1 ||
+                !st->b_in2 || !st->b_out0 || !st->b_out1 || !st->b_out2 ||
+                !st->sc0 || !st->sc1 || !st->sc2 || !st->sc3 || !st->sc4 ||
                 !st->dsc0) {
                 gp_vs_release(st);
                 return BM_ERR_MEMORY;
@@ -3633,37 +3716,58 @@ bm_status vs_gp_prepare(const vs_request *request, vs_pair *pair, char *message,
             uint32_t N = (uint32_t)request->dims[0];
             uint32_t M = (uint32_t)request->dims[1];
             uint32_t D = (uint32_t)request->dims[2];
+            if (N == 0u || M == 0u || D == 0u || D > BM_GP_MAX_DIM ||
+                request->dims[0] > UINT32_MAX || request->dims[1] > UINT32_MAX) {
+                snprintf(message, message_size,
+                         "%s: invalid dimensions (1<=N,M; 1<=D<=%u)",
+                         request->name, BM_GP_MAX_DIM);
+                gp_vs_release(st);
+                return BM_ERR_ARG;
+            }
+            size_t nd_b = 0u, mm_el = 0u, w_stride = 0u, w_bytes = 0u;
+            if (mul_sz_ovf(N, (size_t)D * 4u, &nd_b) ||
+                mul_sz_ovf(M, M, &mm_el) ||
+                add_sz_ovf((size_t)1024u * D + 1024u + 2u * (size_t)1024u * M,
+                           mm_el, &w_stride) ||
+                mul_sz_ovf((size_t)GP_VS_GCD_PARTS * 4u, w_stride, &w_bytes) ||
+                add_sz_ovf(nd_b * 3u, w_bytes, &est_mem) ||
+                est_mem > GP_VS_MAX_MEM_BYTES) {
+                snprintf(message, message_size,
+                         "%s: shape exceeds 6 GiB memory budget", request->name);
+                gp_vs_release(st);
+                return BM_ERR_RANGE;
+            }
             bm_gp_kernel_params kp = {BM_GP_KERNEL_MATERN52, 1.2f, 1.0f, 0.3f,
                                       1.0f};
             st->sgpr_desc =
                 (bm_gp_sgpr_desc){N, M, D, BM_GP_SGPR_VFE, kp, 1e-4f, 0u};
-            st->o_in0 = new_shared_buf((size_t)N * D * 4u);
+            st->o_in0 = new_shared_buf(nd_b);
             st->o_in1 = new_shared_buf((size_t)N * 4u);
             st->o_in2 = new_shared_buf((size_t)M * D * 4u);
             st->o_in3 = new_shared_buf((size_t)D * 4u);
-            st->o_out0 = new_shared_buf((size_t)M * M * 4u);
-            st->o_out1 = new_shared_buf((size_t)M * M * 4u);
+            st->o_out0 = new_shared_buf(mm_el * 4u);
+            st->o_out1 = new_shared_buf(mm_el * 4u);
             st->o_out2 = new_shared_buf((size_t)M * 4u);
-            st->b_in0 = new_shared_buf((size_t)N * D * 4u);
+            st->b_in0 = new_shared_buf(nd_b);
             st->b_in1 = new_shared_buf((size_t)N * 4u);
             st->b_in2 = new_shared_buf((size_t)M * D * 4u);
             st->b_in3 = new_shared_buf((size_t)D * 4u);
-            st->b_out0 = new_shared_buf((size_t)M * M * 4u);
-            st->b_out1 = new_shared_buf((size_t)M * M * 4u);
+            st->b_out0 = new_shared_buf(mm_el * 4u);
+            st->b_out1 = new_shared_buf(mm_el * 4u);
             st->b_out2 = new_shared_buf((size_t)M * 4u);
-            st->sc0 = (float *)malloc((size_t)M * M * 4u);
+            st->sc0 = (float *)malloc(mm_el * 4u);
             st->sc1 = (float *)malloc((size_t)M * D * 4u);
             st->sc2 = (float *)malloc((size_t)M * 4u);
-            const size_t w_stride =
-                (size_t)1024u * D + 1024u + 2u * (size_t)1024u * M +
-                (size_t)M * M;
-            st->sc3 = (float *)malloc((size_t)GP_VS_GCD_PARTS * w_stride * 4u);
-            const size_t d_stride = (size_t)M * M + M + 2u;
+            st->sc3 = (float *)malloc(w_bytes);
+            const size_t d_stride = mm_el + M + 2u;
             st->dsc0 =
                 (double *)malloc((size_t)GP_VS_GCD_PARTS * d_stride * 8u);
-            st->dsc1 = (double *)malloc(((size_t)M * M + M) * 8u);
-            if (!st->sc0 || !st->sc1 || !st->sc2 || !st->sc3 || !st->dsc0 ||
-                !st->dsc1) {
+            st->dsc1 = (double *)malloc((mm_el + M) * 8u);
+            if (!st->o_in0 || !st->o_in1 || !st->o_in2 || !st->o_in3 ||
+                !st->o_out0 || !st->o_out1 || !st->o_out2 || !st->b_in0 ||
+                !st->b_in1 || !st->b_in2 || !st->b_in3 || !st->b_out0 ||
+                !st->b_out1 || !st->b_out2 || !st->sc0 || !st->sc1 ||
+                !st->sc2 || !st->sc3 || !st->dsc0 || !st->dsc1) {
                 gp_vs_release(st);
                 return BM_ERR_MEMORY;
             }
@@ -3707,27 +3811,49 @@ bm_status vs_gp_prepare(const vs_request *request, vs_pair *pair, char *message,
             uint32_t N = (uint32_t)request->dims[0];
             uint32_t D = (uint32_t)request->dims[1];
             uint32_t R = (uint32_t)request->dims[2];
+            if (N == 0u || D == 0u || D > BM_GP_MAX_DIM || R == 0u ||
+                R > BM_GP_MAX_MVM_RHS || request->dims[0] > UINT32_MAX) {
+                snprintf(message, message_size,
+                         "%s: invalid dimensions (1<=N; 1<=D<=%u; 1<=R<=%u)",
+                         request->name, BM_GP_MAX_DIM, BM_GP_MAX_MVM_RHS);
+                gp_vs_release(st);
+                return BM_ERR_ARG;
+            }
             uint32_t prank = (N >= 1024u) ? 32u : 16u;
             if (prank > N) prank = N;
+            size_t nd_b = 0u, nr_b = 0u, pc_b = 0u;
+            if (mul_sz_ovf(N, (size_t)D * 4u, &nd_b) ||
+                mul_sz_ovf(N, (size_t)R * 4u, &nr_b) ||
+                mul_sz_ovf(N, (size_t)(prank + 1u) * 4u, &pc_b) ||
+                add_sz_ovf(nd_b * 4u, nr_b * 10u, &est_mem) ||
+                add_sz_ovf(est_mem, pc_b, &est_mem) ||
+                est_mem > GP_VS_MAX_MEM_BYTES) {
+                snprintf(message, message_size,
+                         "%s: shape exceeds 6 GiB memory budget", request->name);
+                gp_vs_release(st);
+                return BM_ERR_RANGE;
+            }
             bm_gp_kernel_params kp = {BM_GP_KERNEL_MATERN52, 1.2f, 1.0f, 0.5f,
                                       1.0f};
             st->cg_desc = (bm_gp_cg_desc){N, D, R, kp, prank, 40u, 1e-4f, 0u};
-            st->o_in0 = new_shared_buf((size_t)N * D * 4u);
+            st->o_in0 = new_shared_buf(nd_b);
             st->o_in1 = new_shared_buf((size_t)D * 4u);
-            st->o_in2 = new_shared_buf((size_t)N * R * 4u);
-            st->o_out0 = new_shared_buf((size_t)N * R * 4u);
-            st->b_in0 = new_shared_buf((size_t)N * D * 4u);
+            st->o_in2 = new_shared_buf(nr_b);
+            st->o_out0 = new_shared_buf(nr_b);
+            st->b_in0 = new_shared_buf(nd_b);
             st->b_in1 = new_shared_buf((size_t)D * 4u);
-            st->b_in2 = new_shared_buf((size_t)N * R * 4u);
-            st->b_out0 = new_shared_buf((size_t)N * R * 4u);
-            st->sc0 = (float *)malloc((size_t)N * D * 4u);
+            st->b_in2 = new_shared_buf(nr_b);
+            st->b_out0 = new_shared_buf(nr_b);
+            st->sc0 = (float *)malloc(nd_b);
             st->sc1 = (float *)malloc(((size_t)N + 4u * (size_t)N * R) * 4u);
             st->sc2 =
                 (float *)malloc((size_t)GP_VS_GCD_PARTS * 2u * 256u * 512u * 4u);
             size_t pc_el = (size_t)N * (prank + 1u) + (size_t)prank * prank +
                            (size_t)prank * R;
             st->sc3 = (float *)malloc(pc_el * 4u);
-            if (!st->sc0 || !st->sc1 || !st->sc2 || !st->sc3) {
+            if (!st->o_in0 || !st->o_in1 || !st->o_in2 || !st->o_out0 ||
+                !st->b_in0 || !st->b_in1 || !st->b_in2 || !st->b_out0 ||
+                !st->sc0 || !st->sc1 || !st->sc2 || !st->sc3) {
                 gp_vs_release(st);
                 return BM_ERR_MEMORY;
             }
@@ -3760,7 +3886,27 @@ bm_status vs_gp_prepare(const vs_request *request, vs_pair *pair, char *message,
             }
             uint32_t N = (uint32_t)request->dims[0];
             uint32_t Q = (uint32_t)request->dims[1];
+            if (N == 0u || Q == 0u || Q > BM_GP_MAX_Q ||
+                request->dims[0] > UINT32_MAX) {
+                snprintf(message, message_size,
+                         "%s: invalid dimensions (1<=N_cand; 1<=q<=%u)",
+                         request->name, BM_GP_MAX_Q);
+                gp_vs_release(st);
+                return BM_ERR_ARG;
+            }
             const uint32_t n_mc = (Q > 1u) ? 128u : 0u;
+            size_t mu_b = 0u, vc_b = 0u, sc_b = 0u;
+            if (mul_sz_ovf(N, (size_t)Q * 4u, &mu_b) ||
+                mul_sz_ovf(N, (size_t)Q * Q * 4u, &vc_b) ||
+                mul_sz_ovf(N, 4u, &sc_b) ||
+                add_sz_ovf(mu_b * 2u, vc_b * 2u, &est_mem) ||
+                add_sz_ovf(est_mem, sc_b * 4u, &est_mem) ||
+                est_mem > GP_VS_MAX_MEM_BYTES) {
+                snprintf(message, message_size,
+                         "%s: shape exceeds 6 GiB memory budget", request->name);
+                gp_vs_release(st);
+                return BM_ERR_RANGE;
+            }
             st->acq_desc = (bm_gp_acq_desc){
                 N,
                 Q,
@@ -3771,9 +3917,6 @@ bm_status vs_gp_prepare(const vs_request *request, vs_pair *pair, char *message,
                 n_mc,
                 0x128A01ull,
                 0u};
-            size_t mu_b = (size_t)N * Q * 4u;
-            size_t vc_b = (size_t)N * Q * Q * 4u;
-            size_t sc_b = (size_t)N * 4u;
             st->o_in0 = new_shared_buf(mu_b);
             st->o_in1 = new_shared_buf(vc_b);
             st->o_out0 = new_shared_buf(sc_b);
@@ -3782,6 +3925,11 @@ bm_status vs_gp_prepare(const vs_request *request, vs_pair *pair, char *message,
             st->b_in1 = new_shared_buf(vc_b);
             st->b_out0 = new_shared_buf(sc_b);
             st->b_out1 = new_shared_buf(64u);
+            if (!st->o_in0 || !st->o_in1 || !st->o_out0 || !st->o_out1 ||
+                !st->b_in0 || !st->b_in1 || !st->b_out0 || !st->b_out1) {
+                gp_vs_release(st);
+                return BM_ERR_MEMORY;
+            }
             if (Q == 1u) {
                 st->sc0 = (float *)malloc((size_t)GP_VS_GCD_PARTS * 2u * 4096u *
                                           4u);
@@ -3792,6 +3940,10 @@ bm_status vs_gp_prepare(const vs_request *request, vs_pair *pair, char *message,
             } else {
                 // Pre-generate exact antithetic Philox4x32-10 Z[n_mc, Q] for baselines
                 st->b_aux0 = new_shared_buf((size_t)n_mc * Q * 4u);
+                if (!st->b_aux0) {
+                    gp_vs_release(st);
+                    return BM_ERR_MEMORY;
+                }
                 float *Zp = (float *)st->b_aux0.contents;
                 uint32_t half = (n_mc + 1u) / 2u;
                 for (uint32_t s = 0u; s < half; s++) {
@@ -3985,7 +4137,7 @@ bm_status vs_gp_prepare(const vs_request *request, vs_pair *pair, char *message,
 
         // Warm up our engine (calibrates adaptive split on HETERO)
         for (int w = 0; w < (st->is_hetero ? 6 : 2); w++) {
-            rc = run_ours_once(st);
+            rc = run_ours_once(st, 0);
             if (rc != BM_OK) {
                 ref_free(&ref);
                 snprintf(message, message_size, "%s: ours warmup failed (%s)",
@@ -3996,7 +4148,7 @@ bm_status vs_gp_prepare(const vs_request *request, vs_pair *pair, char *message,
         }
 
         // Clean final verification run on BOTH sides + --corrupt injection
-        rc = run_ours_once(st);
+        rc = run_ours_once(st, 1);
         if (rc == BM_OK) {
             rc = run_cand_once(st, st->winner, st->winner.useEvent);
         }
