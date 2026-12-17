@@ -610,4 +610,12 @@ bm_status vs_slam_prepare(const vs_request *request, vs_pair *pair,
 bm_status vs_wavelet_prepare(const vs_request *request, vs_pair *pair,
                              char *message, size_t message_size);
 
+// Whole-machine baremetal stiff and non-stiff batched ODE (DOPRI5/Tsit5,
+// Rosenbrock4, SDIRK34), O(1)-memory continuous-depth Neural-ODE adjoint, and
+// antithetic coupled Milstein SDE cases raced head to head against Apple
+// MPSGraph (L1/L0/exL1/exL0 + .ev, including autodiff), Accelerate
+// ($NEWLAPACK, cblas_sgemm, vForce), and zero-malloc 10-core GCD baselines.
+bm_status vs_ode_prepare(const vs_request *request, vs_pair *pair,
+                         char *message, size_t message_size);
+
 #endif

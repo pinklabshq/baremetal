@@ -429,6 +429,12 @@ typedef struct vs_case {
 #define WAVELET_HETERO_3D_SIZES "128x128x128 256x256x128 256x256x256 512x256x256"
 #define WAVELET_GPU_DENOISE_SIZES "1024x1024 2048x2048 4096x4096 8192x4096"
 #define WAVELET_GPU_CSMRI_SIZES "256x256x40 512x512x40 1024x1024x30 16x256x256x30"
+#define ODE_GPU_KEPLER_SIZES "16384 65536 131072 262144"
+#define ODE_HETERO_LORENZ_SIZES "32768 65536 131072 262144"
+#define ODE_GPU_ROBERTSON_SIZES "4096 16384 65536 131072"
+#define ODE_GPU_STIFF_CHAIN_SIZES "4096x16 8192x16 16384x16 8192x32"
+#define ODE_GPU_ADJOINT_SIZES "1024x64x32 2048x64x32 4096x64x32 2048x128x32"
+#define ODE_HETERO_SDE_SIZES "65536x100 131072x100 262144x100 524288x100"
 
 // One line per case. A case on another device brings its own prepare.
 static const vs_case cases[] = {
@@ -2132,6 +2138,41 @@ static const vs_case cases[] = {
      "10-core vDSP_fft/GCD",
      "bm_gpu_wavelet_cs_mri_f32 (single-CB Metal FISTA CS-MRI)",
      WAVELET_GPU_CSMRI_SIZES, "64x64x20", vs_wavelet_prepare},
+    // Whole-machine baremetal stiff and non-stiff batched ODE (DOPRI5/Tsit5,
+    // L-stable ROS4/SDIRK34), O(1)-memory continuous-depth Neural-ODE adjoint,
+    // and antithetic coupled Milstein SDE engine raced against Apple MPSGraph
+    // (L1/L0/exL1/exL0 + .ev, including autodiff), Accelerate ($NEWLAPACK,
+    // cblas_sgemm, vForce), and zero-malloc 10-core GCD baselines.
+    {"gpu.ode.rk45_kepler.f32",
+     "fastest passing of MPSGraph RK4 (L1/L0/exL1/exL0 + .ev) and zero-malloc "
+     "10-core GCD / 1T DOPRI5",
+     "bm_gpu_ode_rk45_f32 (GPU Kepler4 DOPRI5)", ODE_GPU_KEPLER_SIZES, "1024",
+     vs_ode_prepare},
+    {"ode.hetero.rk45_lorenz.f32",
+     "fastest passing single-device baseline (MPSGraph + .ev and zero-malloc "
+     "10-core GCD / 1T Tsit5)",
+     "bm_gpu_ode_rk45_f32 (HETERO GPU + 10-core NEON Lorenz3)",
+     ODE_HETERO_LORENZ_SIZES, "1024", vs_ode_prepare},
+    {"gpu.ode.stiff_robertson.f32",
+     "fastest passing of MPSGraph log-ROS4 (L1/L0/exL1/exL0 + .ev) and "
+     "zero-malloc 10-core GCD / 1T ROS4",
+     "bm_gpu_ode_stiff_f32 (GPU Robertson ROS4)", ODE_GPU_ROBERTSON_SIZES,
+     "256", vs_ode_prepare},
+    {"gpu.ode.stiff_chain.f32",
+     "fastest passing of 10-core Accelerate $NEWLAPACK sgetrf_/sgetrs_, "
+     "10-core GCD, and 1T $NEWLAPACK ROS4",
+     "bm_gpu_ode_stiff_f32 (GPU zero-TG simdgroup-LU ROS4)",
+     ODE_GPU_STIFF_CHAIN_SIZES, "256x16", vs_ode_prepare},
+    {"gpu.ode.neural_adjoint.f32",
+     "fastest passing of MPSGraph autodiff (L1/L0/exL1/exL0 + .ev) and "
+     "10-core Accelerate cblas_sgemm+vForce",
+     "bm_gpu_ode_adjoint_f32 (GPU simdgroup-MMA O(1) Adjoint)",
+     ODE_GPU_ADJOINT_SIZES, "64x64x8", vs_ode_prepare},
+    {"ode.hetero.sde_milstein.f32",
+     "fastest passing single-device baseline (MPSGraph + .ev, 10-core "
+     "Accelerate vForce, and 10-core GCD)",
+     "bm_gpu_ode_sde_f32 (HETERO GPU + 10-core NEON Milstein)",
+     ODE_HETERO_SDE_SIZES, "4096x20", vs_ode_prepare},
 };
 
 #define CASE_COUNT (sizeof cases / sizeof cases[0])
