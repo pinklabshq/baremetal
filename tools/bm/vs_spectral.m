@@ -2732,7 +2732,19 @@ bm_status vs_spectral_prepare(const vs_request *request, vs_pair *pair,
     st->calls = 1u;
     st->cands = [NSMutableArray new];
 
-    size_t in_bytes = 0u, out_bytes = 0u, pot_bytes = 0u;
+    for (int di = 0; di < request->dim_count; di++) {
+        if (request->dims[di] == 0u ||
+            request->dims[di] > (uint64_t)UINT32_MAX - 1u) {
+            sp_vs_release(st);
+            snprintf(message, message_size,
+                     "%s: dimension %d (%llu) out of valid range",
+                     request->name, di,
+                     (unsigned long long)request->dims[di]);
+            return BM_ERR_ARG;
+        }
+    }
+
+    size_t in_bytes = 0u, out_bytes = 0u, pot_bytes = 0u, extra_bytes = 0u;
     bm_spectral_mode mode = BM_SPECTRAL_GPU;
     double ideal_bytes = 0.0, ideal_flops = 0.0;
 
@@ -2903,11 +2915,34 @@ bm_status vs_spectral_prepare(const vs_request *request, vs_pair *pair,
         return BM_ERR_ARG;
     }
 
-    // Enforce <= 6 GiB total working-set RAM cap before allocating!
-    size_t est_mem = 0u, tmp_m = 0u;
+    // Account for peak working set (GPU buffers + pure-double ref + vDSP/MPSG)
+    // and enforce <= 6 GiB total cap before allocating!
+    size_t est_mem = 0u, tmp_m = 0u, ref_bytes = 0u, pot_tot = 0u;
+    if (st->which == SP_VS_NS2D_GPU) {
+        // 12*sp + 5*hw vDSP + 2*sp*8 MPSG + 13*sp*8 + 6*hw*8 double ref
+        if (mul_sz_ovf(in_bytes, 36u, &extra_bytes)) {
+            sp_vs_release(st);
+            snprintf(message, message_size,
+                     "%s: requested working set exceeds 6 GiB cap",
+                     request->name);
+            return BM_ERR_MEMORY;
+        }
+    } else if (st->which == SP_VS_NLS2D_GPU ||
+               st->which == SP_VS_CHEB_POISSON2D_GPU) {
+        if (mul_sz_ovf(in_bytes, 10u, &extra_bytes)) {
+            sp_vs_release(st);
+            snprintf(message, message_size,
+                     "%s: requested working set exceeds 6 GiB cap",
+                     request->name);
+            return BM_ERR_MEMORY;
+        }
+    }
     if (mul_sz_ovf(in_bytes, 6u, &tmp_m) ||
-        add_sz_ovf(tmp_m, st->out_elems * sizeof(double), &est_mem) ||
-        add_sz_ovf(est_mem, pot_bytes * 2u, &est_mem) ||
+        mul_sz_ovf(st->out_elems, sizeof(double), &ref_bytes) ||
+        mul_sz_ovf(pot_bytes, 3u, &pot_tot) ||
+        add_sz_ovf(tmp_m, ref_bytes, &est_mem) ||
+        add_sz_ovf(est_mem, pot_tot, &est_mem) ||
+        add_sz_ovf(est_mem, extra_bytes, &est_mem) ||
         est_mem > SP_VS_MAX_MEM_BYTES) {
         sp_vs_release(st);
         snprintf(message, message_size,
@@ -3133,6 +3168,9 @@ bm_status vs_spectral_prepare(const vs_request *request, vs_pair *pair,
                     st->vdsp_tbl0[8u * k + 6u] = (float)wd[k].neg_half_k;
                     st->vdsp_tbl0[8u * k + 7u] = (float)wd[k].dealias;
                 }
+            } else {
+                free(st->vdsp_tbl0);
+                st->vdsp_tbl0 = NULL;
             }
             free(wd);
         } else { // SP_VS_CHEB_POISSON2D_GPU
@@ -3248,10 +3286,15 @@ bm_status vs_spectral_prepare(const vs_request *request, vs_pair *pair,
             }
             double sh = isfinite(ns) ? shown_4g(ns) : INFINITY;
             if (used < sizeof pair->trials) {
-                used += (size_t)snprintf(pair->trials + used,
-                                         sizeof pair->trials - used,
-                                         "%s%s=%.4g", ci == 0u ? "" : " ",
-                                         cnd.name.UTF8String, ns);
+                int nw = snprintf(pair->trials + used,
+                                  sizeof pair->trials - used,
+                                  "%s%s=%.4g", ci == 0u ? "" : " ",
+                                  cnd.name.UTF8String, ns);
+                if (nw > 0) {
+                    size_t add = (size_t)nw;
+                    size_t rem = sizeof pair->trials - used;
+                    used += (add < rem) ? add : rem;
+                }
             }
             if (sh < best_shown) {
                 best_shown = sh;

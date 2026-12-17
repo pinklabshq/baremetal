@@ -2495,19 +2495,36 @@ static NSString *spectral_msl_part3(void)
         "    threadgroup float2 sbuf[SP_RED_TG];\n"
         "    threadgroup float mbuf[SP_RED_TG];\n"
         "    float mx = 0.0f;\n"
-        "    float2 w2 = float2(0.0f);\n"
         "    bool bad = false;\n"
         "    for (uint i = tid; i < P.count; i += SP_RED_TG) {\n"
         "        float v = omega_out[i];\n"
         "        if (!isfinite(v)) bad = true;\n"
-        "        else { mx = max(mx, fabs(v)); w2 = df_add_f(w2, v * v); }\n"
+        "        else mx = max(mx, fabs(v));\n"
+        "    }\n"
+        "    float gmx = tg_fmax(mx, tid, mbuf);\n"
+        "    float inv_mx = (gmx > 1e15f) ? (1.0f / gmx) : 1.0f;\n"
+        "    float2 w2 = float2(0.0f);\n"
+        "    for (uint i = tid; i < P.count; i += SP_RED_TG) {\n"
+        "        float v = omega_out[i];\n"
+        "        if (isfinite(v)) {\n"
+        "            float sv = v * inv_mx;\n"
+        "            w2 = df_add_f(w2, sv * sv);\n"
+        "        }\n"
         "    }\n"
         "    const uint ny = P.ny, nx = P.nx, nxh = (nx >> 1u) + 1u;\n"
         "    const uint spec_tot = P.count_b * ny * nxh;\n"
+        "    float wmx = 0.0f;\n"
+        "    for (uint idx = tid; idx < spec_tot; idx += SP_RED_TG) {\n"
+        "        float2 w = w_spec[idx];\n"
+        "        if (!isfinite(w.x) || !isfinite(w.y)) bad = true;\n"
+        "        else wmx = max(wmx, max(fabs(w.x), fabs(w.y)));\n"
+        "    }\n"
+        "    float gwmx = tg_fmax(wmx, tid, mbuf);\n"
+        "    float inv_wmx = (gwmx > 1e15f) ? (1.0f / gwmx) : 1.0f;\n"
         "    float2 ke = float2(0.0f);\n"
         "    for (uint idx = tid; idx < spec_tot; idx += SP_RED_TG) {\n"
         "        float2 w = w_spec[idx];\n"
-        "        if (!isfinite(w.x) || !isfinite(w.y)) { bad = true; continue; }\n"
+        "        if (!isfinite(w.x) || !isfinite(w.y)) continue;\n"
         "        uint rem = idx % (ny * nxh);\n"
         "        uint q = (P.mode != 0u) ? (rem % ny) : (rem / nxh);\n"
         "        uint col = (P.mode != 0u) ? (rem / ny) : (rem - q * nxh);\n"
@@ -2516,26 +2533,28 @@ static NSString *spectral_msl_part3(void)
         "        float ky = (q == (ny >> 1u)) ? 0.0f : (P.dky * float(qi));\n"
         "        float k2 = kx * kx + ky * ky;\n"
         "        if (k2 > 0.0f) {\n"
+        "            float2 sw = w * inv_wmx;\n"
         "            float mult = (col == 0u || col == (nx >> 1u)) ? 1.0f : 2.0f;\n"
-        "            ke = df_add_f(ke, mult * fma(w.x, w.x, w.y * w.y) / k2);\n"
+        "            ke = df_add_f(ke, mult * fma(sw.x, sw.x, sw.y * sw.y) / k2);\n"
         "        }\n"
         "    }\n"
         "    if (bad) mark_nf(st);\n"
-        "    float gmx = tg_fmax(mx, tid, mbuf);\n"
         "    float2 tw2 = tg_df_sum(w2, tid, sbuf);\n"
         "    float2 tke = tg_df_sum(ke, tid, sbuf);\n"
         "    threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);\n"
         "    if (tid == 0u) {\n"
         "        float hw = float(ny) * float(nx);\n"
-        "        float ke_tot = 0.5f * df_to_f(tke) / (hw * hw);\n"
-        "        float ens_tot = 0.5f * df_to_f(tw2) / hw;\n"
-        "        st->s0_hi = ke_tot; st->s0_lo = 0.0f;\n"
-        "        st->s1_hi = ens_tot; st->s1_lo = 0.0f;\n"
+        "        float ke_sc = 0.5f * df_to_f(tke) / (hw * hw);\n"
+        "        float ens_sc = 0.5f * df_to_f(tw2) / hw;\n"
+        "        st->s0_hi = ke_sc; st->s0_lo = (gwmx > 1e15f) ? gwmx : 1.0f;\n"
+        "        st->s1_hi = ens_sc; st->s1_lo = 0.0f;\n"
         "        st->s2_hi = gmx; st->s2_lo = 0.0f;\n"
         "        if (P.write_sum != 0u) {\n"
         "            uint ef = st->err_flags;\n"
         "            float code = ((ef & 1u) != 0u) ? 1.0f : (((ef & 2u) != 0u) ? 2.0f : 0.0f);\n"
         "            float inv_b = 1.0f / float(P.count_b);\n"
+        "            float ke_tot = (gwmx > 1e15f) ? (ke_sc * gwmx * gwmx) : ke_sc;\n"
+        "            float ens_tot = (gmx > 1e15f) ? (ens_sc * gmx * gmx) : ens_sc;\n"
         "            sum_out[0] = ke_tot * inv_b;\n"
         "            sum_out[1] = ens_tot * inv_b;\n"
         "            sum_out[2] = gmx;\n"
@@ -2553,18 +2572,23 @@ static NSString *spectral_msl_part3(void)
         "    threadgroup float2 sbuf[SP_RED_TG];\n"
         "    threadgroup float mbuf[SP_RED_TG];\n"
         "    float mx = 0.0f;\n"
-        "    float2 m2 = float2(0.0f);\n"
         "    bool bad = false;\n"
         "    for (uint i = tid; i < P.count; i += SP_RED_TG) {\n"
         "        float2 v = float2(psi_out[i]);\n"
         "        if (!isfinite(v.x) || !isfinite(v.y)) bad = true;\n"
-        "        else {\n"
-        "            mx = max(mx, safe_hypot2(v.x, v.y));\n"
-        "            m2 = df_add_f(m2, fma(v.x, v.x, v.y * v.y));\n"
-        "        }\n"
+        "        else mx = max(mx, safe_hypot2(v.x, v.y));\n"
         "    }\n"
         "    if (bad) mark_nf(st);\n"
         "    float gmx = tg_fmax(mx, tid, mbuf);\n"
+        "    float inv_mx = (gmx > 1e15f) ? (1.0f / gmx) : 1.0f;\n"
+        "    float2 m2 = float2(0.0f);\n"
+        "    for (uint i = tid; i < P.count; i += SP_RED_TG) {\n"
+        "        float2 v = float2(psi_out[i]);\n"
+        "        if (isfinite(v.x) && isfinite(v.y)) {\n"
+        "            float2 sv = v * inv_mx;\n"
+        "            m2 = df_add_f(m2, fma(sv.x, sv.x, sv.y * sv.y));\n"
+        "        }\n"
+        "    }\n"
         "    float2 tm2 = tg_df_sum(m2, tid, sbuf);\n"
         "    threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);\n"
         "    if (tid == 0u) {\n"
@@ -2574,6 +2598,7 @@ static NSString *spectral_msl_part3(void)
         "            uint ef = st->err_flags;\n"
         "            float code = ((ef & 1u) != 0u) ? 1.0f : (((ef & 2u) != 0u) ? 2.0f : 0.0f);\n"
         "            float mass = df_div_f(tm2, df_from_u32(P.count_b)) * P.scale0;\n"
+        "            if (gmx > 1e15f) mass *= (gmx * gmx);\n"
         "            sum_out[0] = mass; sum_out[1] = gmx; sum_out[2] = 0.0f; sum_out[3] = code;\n"
         "        }\n"
         "    }\n"
@@ -2625,6 +2650,42 @@ typedef struct spectral_gpu_cache {
 static pthread_mutex_t g_sp_cache_lock = PTHREAD_MUTEX_INITIALIZER;
 static spectral_gpu_cache *g_sp_caches[8];
 static size_t g_sp_cache_count = 0u;
+
+static void free_spectral_cache(spectral_gpu_cache *c)
+{
+    if (c == NULL) return;
+    c->lib = nil;
+    c->tw_c2c = nil;
+    c->tw_half = nil;
+    c->ro_dummy = nil;
+    c->zero_u32 = nil;
+    c->check_finite = nil;
+    c->transpose_c2c = nil;
+    c->transpose_f32_pair = nil;
+    c->cheb_1d_x = nil;
+    c->cheb_1d_x_4096 = nil;
+    c->cheb_2d_y = nil;
+    c->r2c_rows = nil;
+    c->c2r_rows = nil;
+    c->pois_col_fused = nil;
+    c->pois_col_contig = nil;
+    c->cf_r2c_cols_y = nil;
+    c->cf_c2r_cols_y = nil;
+    c->cf_cheb_tau_rows = nil;
+    c->cf_dct1_rows_contig = nil;
+    c->cf_tau_solve_contig = nil;
+    c->ns2d_col_inv4 = nil;
+    c->ns2d_row_advect = nil;
+    c->ns2d_col_fwd_ifrk4 = nil;
+    c->col_c2c_general = nil;
+    c->nls2d_row_pass = nil;
+    c->nls2d_col_kin = nil;
+    c->ks1d_persistent = nil;
+    c->sum_real = nil;
+    c->sum_ns2d = nil;
+    c->sum_nls2d = nil;
+    free(c);
+}
 
 static id<MTLComputePipelineState> make_pso(id<MTLDevice> dev,
                                             id<MTLLibrary> lib, NSString *name,
@@ -2696,7 +2757,7 @@ static spectral_gpu_cache *get_or_build_cache(id<MTLDevice> dev, char *msg,
     c->ro_dummy = [dev newBufferWithLength:64u
                                    options:MTLResourceStorageModeShared];
     if (c->tw_c2c == nil || c->tw_half == nil || c->ro_dummy == nil) {
-        free(c);
+        free_spectral_cache(c);
         set_msg(msg, msz, "failed to allocate spectral twiddle buffers");
         pthread_mutex_unlock(&g_sp_cache_lock);
         return NULL;
@@ -2764,7 +2825,7 @@ static spectral_gpu_cache *get_or_build_cache(id<MTLDevice> dev, char *msg,
         !c->ns2d_col_fwd_ifrk4 || !c->col_c2c_general || !c->nls2d_row_pass ||
         !c->nls2d_col_kin || !c->ks1d_persistent || !c->sum_real ||
         !c->sum_ns2d || !c->sum_nls2d) {
-        free(c);
+        free_spectral_cache(c);
         pthread_mutex_unlock(&g_sp_cache_lock);
         return NULL;
     }
@@ -4574,6 +4635,19 @@ static inline double state_scaled_sq(const gpu_spectral_state *vst)
     return (mx > 1e15) ? (sq * mx * mx) : sq;
 }
 
+static inline double state_ns2d_ke(const gpu_spectral_state *vst)
+{
+    double wmx = (double)vst->s0_lo;
+    return (double)vst->s0_hi * wmx * wmx;
+}
+
+static inline double state_ns2d_ens(const gpu_spectral_state *vst)
+{
+    double mx = (double)vst->s2_hi;
+    double ens = (double)vst->s1_hi;
+    return (mx > 1e15) ? (ens * mx * mx) : ens;
+}
+
 bm_status bm_gpu_spectral_cheb_diff_f32(bm_gpu_spectral *ctx,
                                         const bm_spectral_cheb_diff_desc *desc,
                                         void *in_buf, void *out_buf,
@@ -4759,9 +4833,15 @@ bm_status bm_gpu_spectral_cheb_diff_f32(bm_gpu_spectral *ctx,
                 (const gpu_spectral_state *)sc->_sh[SP_SC_SH_STATE].contents;
             est = state_err_to_status(vst->err_flags);
             if (est == BM_OK && info != NULL) {
-                info->out_l2 = sqrt(state_scaled_sq(vst));
-                info->max_abs = (double)vst->s1_hi;
-                info->gpu_ns = gpu_ns;
+                double out_l2 = sqrt(state_scaled_sq(vst));
+                double max_abs = (double)vst->s1_hi;
+                if (!isfinite(out_l2) || !isfinite(max_abs)) {
+                    est = BM_ERR_NONFINITE;
+                } else {
+                    info->out_l2 = out_l2;
+                    info->max_abs = max_abs;
+                    info->gpu_ns = gpu_ns;
+                }
             }
         }
         pthread_mutex_unlock(&ctx->lock);
@@ -4948,11 +5028,19 @@ bm_status bm_gpu_spectral_poisson2d_f32(bm_gpu_spectral *ctx,
                 (const gpu_spectral_state *)sc->_sh[SP_SC_SH_STATE].contents;
             est = state_err_to_status(vst->err_flags);
             if (est == BM_OK && info != NULL) {
-                info->out_l2 = sqrt(state_scaled_sq(vst));
-                info->max_abs = (double)vst->s1_hi;
-                info->rhs_mean =
+                double out_l2 = sqrt(state_scaled_sq(vst));
+                double max_abs = (double)vst->s1_hi;
+                double rhs_mean =
                     ((double)vst->s2_hi + (double)vst->s2_lo) / (double)tot;
-                info->gpu_ns = gpu_ns;
+                if (!isfinite(out_l2) || !isfinite(max_abs) ||
+                    !isfinite(rhs_mean)) {
+                    est = BM_ERR_NONFINITE;
+                } else {
+                    info->out_l2 = out_l2;
+                    info->max_abs = max_abs;
+                    info->rhs_mean = rhs_mean;
+                    info->gpu_ns = gpu_ns;
+                }
             }
         }
         pthread_mutex_unlock(&ctx->lock);
@@ -5093,9 +5181,11 @@ bm_status bm_gpu_spectral_ns2d_f32(bm_gpu_spectral *ctx,
                         (const gpu_spectral_state *)sc->_sh[SP_SC_SH_STATE]
                             .contents;
                     est = state_err_to_status(vst->err_flags);
-                    g_ke = (double)vst->s0_hi;
-                    g_ens = (double)vst->s1_hi;
-                    g_max = (double)vst->s2_hi;
+                    if (info != NULL) {
+                        g_ke = state_ns2d_ke(vst);
+                        g_ens = state_ns2d_ens(vst);
+                        g_max = (double)vst->s2_hi;
+                    }
                 }
                 bm_status fst =
                     (gst != BM_OK) ? gst : ((est != BM_OK) ? est : cst);
@@ -5151,10 +5241,17 @@ bm_status bm_gpu_spectral_ns2d_f32(bm_gpu_spectral *ctx,
                 (const gpu_spectral_state *)sc->_sh[SP_SC_SH_STATE].contents;
             est = state_err_to_status(vst->err_flags);
             if (est == BM_OK && info != NULL) {
-                info->kinetic_energy = (double)vst->s0_hi / (double)desc->batch;
-                info->enstrophy = (double)vst->s1_hi / (double)desc->batch;
-                info->max_abs_omega = (double)vst->s2_hi;
-                info->gpu_ns = gpu_ns;
+                double ke = state_ns2d_ke(vst) / (double)desc->batch;
+                double ens = state_ns2d_ens(vst) / (double)desc->batch;
+                double mx = (double)vst->s2_hi;
+                if (!isfinite(ke) || !isfinite(ens) || !isfinite(mx)) {
+                    est = BM_ERR_NONFINITE;
+                } else {
+                    info->kinetic_energy = ke;
+                    info->enstrophy = ens;
+                    info->max_abs_omega = mx;
+                    info->gpu_ns = gpu_ns;
+                }
             }
         }
         pthread_mutex_unlock(&ctx->lock);
@@ -5295,8 +5392,10 @@ bm_status bm_gpu_spectral_nls2d_f32(bm_gpu_spectral *ctx,
                         (const gpu_spectral_state *)sc->_sh[SP_SC_SH_STATE]
                             .contents;
                     est = state_err_to_status(vst->err_flags);
-                    g_mass = ((double)vst->s0_hi + (double)vst->s0_lo) * darea;
-                    g_max = (double)vst->s1_hi;
+                    if (info != NULL) {
+                        g_mass = state_scaled_sq(vst) * darea;
+                        g_max = (double)vst->s1_hi;
+                    }
                 }
                 bm_status fst =
                     (gst != BM_OK) ? gst : ((est != BM_OK) ? est : cst);
@@ -5349,11 +5448,16 @@ bm_status bm_gpu_spectral_nls2d_f32(bm_gpu_spectral *ctx,
                 (const gpu_spectral_state *)sc->_sh[SP_SC_SH_STATE].contents;
             est = state_err_to_status(vst->err_flags);
             if (est == BM_OK && info != NULL) {
-                info->mass_l2 = (((double)vst->s0_hi + (double)vst->s0_lo) *
-                                 darea) /
-                                (double)desc->batch;
-                info->max_abs = (double)vst->s1_hi;
-                info->gpu_ns = gpu_ns;
+                double mass_l2 =
+                    (state_scaled_sq(vst) * darea) / (double)desc->batch;
+                double max_abs = (double)vst->s1_hi;
+                if (!isfinite(mass_l2) || !isfinite(max_abs)) {
+                    est = BM_ERR_NONFINITE;
+                } else {
+                    info->mass_l2 = mass_l2;
+                    info->max_abs = max_abs;
+                    info->gpu_ns = gpu_ns;
+                }
             }
         }
         pthread_mutex_unlock(&ctx->lock);
@@ -5537,12 +5641,20 @@ bm_status bm_gpu_spectral_ks1d_f32(bm_gpu_spectral *ctx,
                 (const gpu_spectral_state *)sc->_sh[SP_SC_SH_STATE].contents;
             est = state_err_to_status(vst->err_flags);
             if (est == BM_OK && info != NULL) {
-                info->mean_mass = (((double)vst->s2_hi + (double)vst->s2_lo) *
-                                   dx) /
-                                  (double)desc->batch;
-                info->out_l2 = sqrt(state_scaled_sq(vst));
-                info->max_abs = (double)vst->s1_hi;
-                info->gpu_ns = gpu_ns;
+                double mean_mass =
+                    (((double)vst->s2_hi + (double)vst->s2_lo) * dx) /
+                    (double)desc->batch;
+                double out_l2 = sqrt(state_scaled_sq(vst));
+                double max_abs = (double)vst->s1_hi;
+                if (!isfinite(mean_mass) || !isfinite(out_l2) ||
+                    !isfinite(max_abs)) {
+                    est = BM_ERR_NONFINITE;
+                } else {
+                    info->mean_mass = mean_mass;
+                    info->out_l2 = out_l2;
+                    info->max_abs = max_abs;
+                    info->gpu_ns = gpu_ns;
+                }
             }
         }
         pthread_mutex_unlock(&ctx->lock);
