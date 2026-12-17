@@ -406,6 +406,14 @@ typedef struct vs_case {
     "16x128x64x100 32x128x64x100 64x128x64x100 64x256x64x100"
 #define FIN_GPU_LSM_SIZES "65536x50 131072x50 262144x50 524288x50"
 #define FIN_HETERO_VAR_SIZES "262144x64 524288x64 1048576x64 1048576x128"
+#define ROBOTICS_HETERO_RNEA_SIZES "4096x12 16384x18 32768x18 32768x28"
+#define ROBOTICS_GPU_CRBA_SIZES "2048x12 8192x18 16384x18 16384x28"
+#define ROBOTICS_GPU_ABA_SIZES "4096x12 16384x18 32768x18 32768x28"
+#define ROBOTICS_HETERO_ABA_SIZES "8192x18 16384x18 32768x18 32768x28"
+#define ROBOTICS_GPU_CONTACT_SIZES                                             \
+    "1024x12x20 4096x12x20 8192x18x16 16384x18x16"
+#define ROBOTICS_GPU_ILQR_SIZES                                                \
+    "256x12x4x40 512x16x6x50 1024x16x6x50 2048x24x8x40"
 
 // One line per case. A case on another device brings its own prepare.
 static const vs_case cases[] = {
@@ -2006,6 +2014,41 @@ static const vs_case cases[] = {
      "cblas_sgemm+vForce+vDSP_vsort and MPSGraph + .ev)",
      "bm_gpu_fin_portfolio_var_f32 (HETERO MMA + 10-core NEON VaR)",
      FIN_HETERO_VAR_SIZES, "4096x16", vs_fin_prepare},
+    // Whole-machine baremetal articulated rigid-body dynamics (RNEA, CRBA,
+    // O(N) ABA), single-CB multi-step PGS Coulomb contact LCP rollout, and
+    // batched finite-horizon Riccati iLQR trajectory optimization raced against
+    // Apple MPSGraph (L1/L0/exL1/exL0 + .ev), Accelerate ($NEWLAPACK/cblas),
+    // and zero-malloc 10-core GCD baselines.
+    {"robotics.hetero.rnea.f32",
+     "fastest passing of MPSGraph RNEA (L1/L0/exL1/exL0 + .ev) and 10-core "
+     "GCD / 1T",
+     "bm_gpu_robotics_rnea_f32 (HETERO GPU + 10-core NEON)",
+     ROBOTICS_HETERO_RNEA_SIZES, "128x12", vs_robotics_prepare},
+    {"gpu.robotics.crba.f32",
+     "fastest passing of MPSGraph CRBA (L1/L0/exL1/exL0 + .ev) and 10-core "
+     "GCD / 1T",
+     "bm_gpu_robotics_crba_f32 (GPU parallel-column CRBA)",
+     ROBOTICS_GPU_CRBA_SIZES, "64x12", vs_robotics_prepare},
+    {"gpu.robotics.aba.f32",
+     "fastest of 10-core GCD Featherstone ABA, Accelerate $NEWLAPACK "
+     "CRBA+Cholesky, and 1T",
+     "bm_gpu_robotics_aba_f32 (GPU O(N) ABA)", ROBOTICS_GPU_ABA_SIZES,
+     "128x12", vs_robotics_prepare},
+    {"robotics.hetero.aba.f32",
+     "fastest single-device baseline (10-core GCD ABA, Accelerate $NEWLAPACK "
+     "CRBA+Cholesky, and 1T)",
+     "bm_gpu_robotics_aba_f32 (HETERO GPU + 10-core NEON O(N) ABA)",
+     ROBOTICS_HETERO_ABA_SIZES, "128x18", vs_robotics_prepare},
+    {"gpu.robotics.contact_rollout.f32",
+     "fastest of 10-core GCD, Accelerate $NEWLAPACK, and 1T multi-step "
+     "PGS-LCP rollout",
+     "bm_gpu_robotics_step_contact_f32 (single-CB GPU PGS-LCP)",
+     ROBOTICS_GPU_CONTACT_SIZES, "32x12x4", vs_robotics_prepare},
+    {"gpu.robotics.ilqr.f32",
+     "fastest passing of 10-core Accelerate/GCD and MPSGraph iLQR "
+     "(L1/L0/exL1/exL0 + .ev)",
+     "bm_gpu_robotics_ilqr_f32 (single-CB TG-resident GPU iLQR)",
+     ROBOTICS_GPU_ILQR_SIZES, "16x8x4x10", vs_robotics_prepare},
 };
 
 #define CASE_COUNT (sizeof cases / sizeof cases[0])

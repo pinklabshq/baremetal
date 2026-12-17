@@ -583,4 +583,12 @@ bm_status vs_qsim_prepare(const vs_request *request, vs_pair *pair,
 bm_status vs_fin_prepare(const vs_request *request, vs_pair *pair,
                          char *message, size_t message_size);
 
+// Whole-machine baremetal articulated rigid-body dynamics (RNEA, CRBA, O(N)
+// ABA), single-CB multi-step PGS Coulomb contact LCP rollout, and batched
+// finite-horizon Riccati iLQR trajectory optimization cases raced head to head
+// against Apple MPSGraph (L1/L0/exL1/exL0 + .ev), Accelerate ($NEWLAPACK /
+// cblas), and zero-malloc 10-core GCD baselines.
+bm_status vs_robotics_prepare(const vs_request *request, vs_pair *pair,
+                              char *message, size_t message_size);
+
 #endif
