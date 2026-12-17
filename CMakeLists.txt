@@ -179,6 +179,8 @@ set(BAREMETAL_SOURCES
   src/gpu_slam.m
   src/cpu_wavelet.c
   src/gpu_wavelet.m
+  src/cpu_ode.c
+  src/gpu_ode.m
 )
 
 # One line per tool source file. Each subcommand adds its own cmd_<name>.c.

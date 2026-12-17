@@ -316,7 +316,7 @@ if(NOT CMAKE_C_FLAGS MATCHES "-fsanitize" AND NOT BM_SANITIZE)
             $<TARGET_FILE:test_mcmc> $<TARGET_FILE:test_em>
             $<TARGET_FILE:test_qsim> $<TARGET_FILE:test_fin>
             $<TARGET_FILE:test_robotics> $<TARGET_FILE:test_slam>
-            $<TARGET_FILE:test_wavelet>)
+            $<TARGET_FILE:test_wavelet> $<TARGET_FILE:test_ode>)
   set_tests_properties(sme_streaming_only PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 # The listings under tests/sme say the check itself works: it must reject SVE
@@ -1453,3 +1453,24 @@ target_link_libraries(test_wavelet PRIVATE
   "-framework Foundation")
 add_test(NAME wavelet_hw COMMAND test_wavelet hw)
 set_tests_properties(wavelet_hw PROPERTIES LABELS hw TIMEOUT 300)
+
+# Whole-machine stiff and non-stiff batched ODE, continuous adjoint Neural-ODE,
+# and antithetic SDE engine checks cover descriptor and overflow validation,
+# extreme float-ratio guards, in-place parity, pure-double parity across all
+# 4 pillars, exact analytical harmonic/Kepler/diagonal/dense stiff-chain/GBM/OU
+# solutions, central finite-difference Neural-ODE gradients, exact Milstein
+# O(dt) vs Euler-Maruyama O(sqrt(dt)) strong convergence order, NEON +Inf pivot
+# guard, explicit-vs-implicit stability, and 4-thread CPU TSan stress (non-hw);
+# ode_hw covers all Metal GPU kernel tiers, distinct non-finite vs range summary
+# codes, df_from_u32 counts past 2^24, full-slot MTLStorageModePrivate matrix at
+# B=1 and B=33, extreme 0.01/0.99 hetero splits with shape-key recalibration,
+# single-CB 4-pillar chaining with 0xA5 guard canaries at off=4u, and 4-caller
+# shared-handle GPU/HETERO/_encode TSan concurrency stress.
+bm_add_test(test_ode SOURCES test_ode.m)
+target_compile_options(test_ode PRIVATE
+  $<$<COMPILE_LANGUAGE:OBJC>:-fobjc-arc>)
+target_link_libraries(test_ode PRIVATE
+  "-framework Metal"
+  "-framework Foundation")
+add_test(NAME ode_hw COMMAND test_ode hw)
+set_tests_properties(ode_hw PROPERTIES LABELS hw TIMEOUT 300)
