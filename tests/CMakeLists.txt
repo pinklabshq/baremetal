@@ -319,7 +319,8 @@ if(NOT CMAKE_C_FLAGS MATCHES "-fsanitize" AND NOT BM_SANITIZE)
             $<TARGET_FILE:test_wavelet> $<TARGET_FILE:test_ode>
             $<TARGET_FILE:test_rf> $<TARGET_FILE:test_gp>
             $<TARGET_FILE:test_mesh> $<TARGET_FILE:test_gnn>
-            $<TARGET_FILE:test_vision> $<TARGET_FILE:test_comm>)
+            $<TARGET_FILE:test_vision> $<TARGET_FILE:test_comm>
+            $<TARGET_FILE:test_spectral>)
   set_tests_properties(sme_streaming_only PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 # The listings under tests/sme say the check itself works: it must reject SVE
@@ -1609,3 +1610,28 @@ target_link_libraries(test_comm PRIVATE
   "-framework Foundation")
 add_test(NAME comm_hw COMMAND test_comm hw)
 set_tests_properties(comm_hw PROPERTIES LABELS hw TIMEOUT 300)
+
+# Whole-machine baremetal pseudospectral PDE & Chebyshev/Fourier fluid/wave
+# solver checks cover descriptor/range/non-finite/overlap validation, pure-
+# double parity across all 4 pillars (Chebyshev-Gauss-Lobatto DCT-I spectral
+# differentiation, 2D periodic & Chebyshev-Fourier Helmholtz/Poisson, 2D
+# Navier-Stokes vorticity-streamfunction IFRK4 + 2/3 Orszag dealiasing, 2D
+# Strang split-step NLS/Gross-Pitaevskii, and 1D Kuramoto-Sivashinsky ETDRK4),
+# exact polynomial differentiation, exponential convergence on smooth analytic
+# and Runge functions, exact Dirichlet eigenfunctions, exact Taylor-Green
+# vortex decay and divergence-free monotonic dissipation, exact NLS L2 mass
+# conservation and bright soliton propagation, exact KS linear growth-rate
+# spectrum and mass conservation, and 4-thread CPU TSan stress (non-hw);
+# spectral_hw covers all Metal GPU kernel tiers up to M=4096, minimal and
+# full-slot MTLStorageModePrivate matrices, extreme 0.01/0.99 hetero splits
+# with 66-call adaptive recalibration (including CPU-fallback probe), single-CB
+# 5-op encode chaining with 0xA5 guard canaries at off4=4u, non-finite summary
+# codes, and 4-caller shared-handle GPU/HETERO/_encode TSan stress.
+bm_add_test(test_spectral SOURCES test_spectral.m)
+target_compile_options(test_spectral PRIVATE
+  $<$<COMPILE_LANGUAGE:OBJC>:-fobjc-arc>)
+target_link_libraries(test_spectral PRIVATE
+  "-framework Metal"
+  "-framework Foundation")
+add_test(NAME spectral_hw COMMAND test_spectral hw)
+set_tests_properties(spectral_hw PROPERTIES LABELS hw TIMEOUT 300)
