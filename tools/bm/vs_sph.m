@@ -356,12 +356,12 @@ static inline double ref_akinci_coh(double q, double coh_s)
     return coh_s * t;
 }
 
-static void ref_build_grid_f64(const float *pm_in, const float *vel_in,
-                               uint32_t n, const bm_sph_grid_desc *g,
-                               uint32_t *keys_sorted_out,
-                               uint32_t *cell_ranges_out,
-                               uint32_t *orig_sorted_out, double *pm_sorted_out,
-                               double *vel_sorted_out)
+static int ref_build_grid_f64(const float *pm_in, const float *vel_in,
+                              uint32_t n, const bm_sph_grid_desc *g,
+                              uint32_t *keys_sorted_out,
+                              uint32_t *cell_ranges_out,
+                              uint32_t *orig_sorted_out, double *pm_sorted_out,
+                              double *vel_sorted_out)
 {
     const uint32_t nx = g->nx, ny = g->ny, nz = g->nz;
     const uint32_t ncells = nx * ny * nz;
@@ -372,6 +372,10 @@ static void ref_build_grid_f64(const float *pm_in, const float *vel_in,
     uint32_t *v0 = (uint32_t *)malloc((size_t)n * sizeof(uint32_t));
     uint32_t *k1 = (uint32_t *)malloc((size_t)n * sizeof(uint32_t));
     uint32_t *v1 = (uint32_t *)malloc((size_t)n * sizeof(uint32_t));
+    if (!k0 || !v0 || !k1 || !v1) {
+        free(k0); free(v0); free(k1); free(v1);
+        return 0;
+    }
     for (uint32_t i = 0u; i < n; i++) {
         uint32_t cx, cy, cz;
         svs_cell_coords_f64((double)pm_in[4u * i], (double)pm_in[4u * i + 1u],
@@ -430,6 +434,7 @@ static void ref_build_grid_f64(const float *pm_in, const float *vel_in,
         }
     }
     free(k0); free(v0); free(k1); free(v1);
+    return 1;
 }
 
 static void ref_density_f64(const float *pm, const uint32_t *cr,
@@ -502,9 +507,9 @@ static void ref_density_f64(const float *pm, const uint32_t *cr,
         });
 }
 
-static void ref_forces_f64(const float *pm, const float *vel, const float *rho,
-                           const float *pres, const uint32_t *cr,
-                           const bm_sph_forces_params *fp, double *acc_out)
+static int ref_forces_f64(const float *pm, const float *vel, const float *rho,
+                          const float *pres, const uint32_t *cr,
+                          const bm_sph_forces_params *fp, double *acc_out)
 {
     const uint32_t n = fp->n;
     const uint32_t nx = fp->grid.nx, ny = fp->grid.ny, nz = fp->grid.nz;
@@ -526,7 +531,8 @@ static void ref_forces_f64(const float *pm, const float *vel, const float *rho,
     const int do_st = (st_g > 0.0);
 
     double *nrm = do_st ? (double *)calloc((size_t)n * 3u, sizeof(double)) : NULL;
-    if (do_st && nrm) {
+    if (do_st && !nrm) return 0;
+    if (do_st) {
         dispatch_apply(
             SVS_CPU_THREADS,
             dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0),
@@ -678,6 +684,7 @@ static void ref_forces_f64(const float *pm, const float *vel, const float *rho,
             }
         });
     free(nrm);
+    return 1;
 }
 
 static void ref_apply_bounds_f64(double *px, double *py, double *pz, double *vx,
@@ -714,9 +721,9 @@ static void ref_apply_bounds_f64(double *px, double *py, double *pz, double *vx,
     }
 }
 
-static void ref_wcsph_f64(const float *pm_in, const float *vel_in,
-                          const bm_sph_wcsph_params *wp, double *pm_out,
-                          double *vel_out, double *rho_out)
+static int ref_wcsph_f64(const float *pm_in, const float *vel_in,
+                         const bm_sph_wcsph_params *wp, double *pm_out,
+                         double *vel_out, double *rho_out)
 {
     const uint32_t n = wp->n;
     const uint32_t ncells = wp->grid.nx * wp->grid.ny * wp->grid.nz;
@@ -734,6 +741,10 @@ static void ref_wcsph_f64(const float *pm_in, const float *vel_in,
     double *acc_d = (double *)malloc((size_t)n * 4u * sizeof(double));
     double *pd_tmp = (double *)malloc((size_t)n * 4u * sizeof(double));
     double *vd_tmp = (double *)malloc((size_t)n * 4u * sizeof(double));
+    int ok = (cur_p && cur_v && srt_p && srt_v && rho_f && pres_f && cr &&
+              id_cur && id_nxt && rho_d && pres_d && acc_d && pd_tmp &&
+              vd_tmp);
+    if (!ok) goto cleanup;
     memcpy(cur_p, pm_in, (size_t)n * 4u * sizeof(float));
     memcpy(cur_v, vel_in, (size_t)n * 4u * sizeof(float));
     for (uint32_t i = 0u; i < n; i++) id_cur[i] = i;
@@ -750,8 +761,11 @@ static void ref_wcsph_f64(const float *pm_in, const float *vel_in,
     const double dt = (double)wp->dt;
 
     for (uint32_t sub = 0u; sub < wp->n_substeps; sub++) {
-        ref_build_grid_f64(cur_p, cur_v, n, &gd, NULL, cr, id_nxt, pd_tmp,
-                           vd_tmp);
+        if (!ref_build_grid_f64(cur_p, cur_v, n, &gd, NULL, cr, id_nxt, pd_tmp,
+                                vd_tmp)) {
+            ok = 0;
+            goto cleanup;
+        }
         for (uint32_t i = 0u; i < n; i++) {
             uint32_t src = id_nxt[i];
             id_nxt[i] = id_cur[src];
@@ -765,7 +779,10 @@ static void ref_wcsph_f64(const float *pm_in, const float *vel_in,
             rho_f[i] = (float)rho_d[i];
             pres_f[i] = (float)pres_d[i];
         }
-        ref_forces_f64(srt_p, srt_v, rho_f, pres_f, cr, &fp, acc_d);
+        if (!ref_forces_f64(srt_p, srt_v, rho_f, pres_f, cr, &fp, acc_d)) {
+            ok = 0;
+            goto cleanup;
+        }
         for (uint32_t i = 0u; i < n; i++) {
             double px = pd_tmp[4u * i + 0u], py = pd_tmp[4u * i + 1u],
                    pz = pd_tmp[4u * i + 2u];
@@ -799,9 +816,11 @@ static void ref_wcsph_f64(const float *pm_in, const float *vel_in,
         if (rho_out) rho_out[dst] = rho_d[i];
     }
 
+cleanup:
     free(cur_p); free(cur_v); free(srt_p); free(srt_v);
     free(rho_f); free(pres_f); free(cr); free(id_cur); free(id_nxt);
     free(rho_d); free(pres_d); free(acc_d); free(pd_tmp); free(vd_tmp);
+    return ok;
 }
 
 static void ref_dfsph_da_f64(const double *pm, const uint32_t *cr, uint32_t n,
@@ -1016,9 +1035,9 @@ static void ref_dfsph_jacobi_f64(const double *pm, double *vel,
     }
 }
 
-static void ref_dfsph_f64(const float *pm_in, const float *vel_in,
-                          const bm_sph_dfsph_params *dp, double *pm_out,
-                          double *vel_out, double *rho_out)
+static int ref_dfsph_f64(const float *pm_in, const float *vel_in,
+                         const bm_sph_dfsph_params *dp, double *pm_out,
+                         double *vel_out, double *rho_out)
 {
     const uint32_t n = dp->n;
     bm_sph_grid_desc gd = dp->grid;
@@ -1047,6 +1066,9 @@ static void ref_dfsph_f64(const float *pm_in, const float *vel_in,
     double *inv_d = (double *)malloc((size_t)n * sizeof(double));
     double *k_buf = (double *)malloc((size_t)n * sizeof(double));
     double *acc_d = (double *)malloc((size_t)n * 4u * sizeof(double));
+    int ok = (cur_p && cur_v && srt_p && srt_v && rho_f && cr && id_cur &&
+              id_nxt && pd && vd && rho_d && inv_d && k_buf && acc_d);
+    if (!ok) goto cleanup;
     memcpy(cur_p, pm_in, (size_t)n * 4u * sizeof(float));
     memcpy(cur_v, vel_in, (size_t)n * 4u * sizeof(float));
     for (uint32_t i = 0u; i < n; i++) id_cur[i] = i;
@@ -1056,7 +1078,11 @@ static void ref_dfsph_f64(const float *pm_in, const float *vel_in,
                                dp->gx, dp->gy, dp->gz, 0u, 0u};
 
     for (uint32_t sub = 0u; sub < dp->n_substeps; sub++) {
-        ref_build_grid_f64(cur_p, cur_v, n, &gd, NULL, cr, id_nxt, pd, vd);
+        if (!ref_build_grid_f64(cur_p, cur_v, n, &gd, NULL, cr, id_nxt, pd,
+                                vd)) {
+            ok = 0;
+            goto cleanup;
+        }
         for (uint32_t i = 0u; i < n; i++) {
             id_nxt[i] = id_cur[id_nxt[i]];
             for (uint32_t c = 0u; c < 4u; c++) {
@@ -1066,7 +1092,10 @@ static void ref_dfsph_f64(const float *pm_in, const float *vel_in,
         }
         ref_dfsph_da_f64(pd, cr, n, &gd, h, rho0, rho_d, inv_d);
         for (uint32_t i = 0u; i < n; i++) rho_f[i] = (float)rho_d[i];
-        ref_forces_f64(srt_p, srt_v, rho_f, NULL, cr, &fp, acc_d);
+        if (!ref_forces_f64(srt_p, srt_v, rho_f, NULL, cr, &fp, acc_d)) {
+            ok = 0;
+            goto cleanup;
+        }
         for (uint32_t i = 0u; i < n; i++) {
             vd[4u * i + 0u] += dt * acc_d[4u * i + 0u];
             vd[4u * i + 1u] += dt * acc_d[4u * i + 1u];
@@ -1093,7 +1122,11 @@ static void ref_dfsph_f64(const float *pm_in, const float *vel_in,
         }
         memcpy(id_cur, id_nxt, (size_t)n * sizeof(uint32_t));
         // Rebuild grid at updated positions and run divergence-free solver
-        ref_build_grid_f64(cur_p, cur_v, n, &gd, NULL, cr, id_nxt, pd, vd);
+        if (!ref_build_grid_f64(cur_p, cur_v, n, &gd, NULL, cr, id_nxt, pd,
+                                vd)) {
+            ok = 0;
+            goto cleanup;
+        }
         for (uint32_t i = 0u; i < n; i++) id_nxt[i] = id_cur[id_nxt[i]];
         ref_dfsph_da_f64(pd, cr, n, &gd, h, rho0, rho_d, inv_d);
         ref_dfsph_jacobi_f64(pd, vd, rho_d, inv_d, cr, k_buf, n, &gd, h, dt,
@@ -1116,9 +1149,11 @@ static void ref_dfsph_f64(const float *pm_in, const float *vel_in,
         if (rho_out) rho_out[dst] = rho_d[i];
     }
 
+cleanup:
     free(cur_p); free(cur_v); free(srt_p); free(srt_v); free(rho_f);
     free(cr); free(id_cur); free(id_nxt); free(pd); free(vd);
     free(rho_d); free(inv_d); free(k_buf); free(acc_d);
+    return ok;
 }
 
 static void ref_query_shepard_f64(const float *pm, const float *rho,
@@ -1146,7 +1181,7 @@ static void ref_query_shepard_f64(const float *pm, const float *rho,
                 (uint32_t)(((uint64_t)n * tid) / SVS_CPU_THREADS);
             const uint32_t hi =
                 (uint32_t)(((uint64_t)n * (tid + 1u)) / SVS_CPU_THREADS);
-            double *acc = (double *)malloc((size_t)K * sizeof(double));
+            double acc[BM_SPH_MAX_QUERY_CHANNELS];
             for (uint32_t i = lo; i < hi; i++) {
                 double px = (double)pm[4u * i], py = (double)pm[4u * i + 1u],
                        pz = (double)pm[4u * i + 2u];
@@ -1196,7 +1231,6 @@ static void ref_query_shepard_f64(const float *pm, const float *rho,
                 if (cnt_min_out) cnt_min_out[i] = cmin;
                 if (cnt_max_out) cnt_max_out[i] = cmax;
             }
-            free(acc);
         });
 }
 
@@ -4010,7 +4044,7 @@ bm_status vs_sph_prepare(const vs_request *request, vs_pair *pair, char *message
         }
 
         // Strict <= 6 GiB RAM cap before any allocation
-        uint64_t est_bytes = (uint64_t)N * 256ull;
+        uint64_t est_bytes = (uint64_t)N * 512ull;
         if (kind == SVS_HETERO_QUERY) {
             if ((uint64_t)N > SVS_MAX_RAM_BYTES / ((uint64_t)AUX * 32ull)) {
                 snprintf(message, message_size,
@@ -4173,8 +4207,12 @@ bm_status vs_sph_prepare(const vs_request *request, vs_pair *pair, char *message
             }
             memcpy(st->o_pm_in.contents, st->b_pm_in, (size_t)N * 16u);
             memcpy(st->o_vel_in.contents, st->b_vel_in, (size_t)N * 16u);
-            ref_build_grid_f64(st->b_pm_in, st->b_vel_in, N, &st->grid, ref_u0,
-                               ref_u2, ref_u1, NULL, NULL);
+            if (!ref_build_grid_f64(st->b_pm_in, st->b_vel_in, N, &st->grid,
+                                    ref_u0, ref_u2, ref_u1, NULL, NULL)) {
+                free(ref_u0); free(ref_u1); free(ref_u2);
+                svs_release(st);
+                return BM_ERR_MEMORY;
+            }
             st->has_mpsg = build_mpsg_grid(st);
         } else if (kind == SVS_HETERO_DENSITY || kind == SVS_HETERO_FORCES ||
                    kind == SVS_HETERO_QUERY) {
@@ -4188,8 +4226,14 @@ bm_status vs_sph_prepare(const vs_request *request, vs_pair *pair, char *message
                 svs_release(st);
                 return BM_ERR_MEMORY;
             }
-            bm_cpu_sph_build_grid_f32(st->b_pm_in, st->b_vel_in, NULL, pm_s,
-                                      vl_s, oid_s, st->b_cr_in, &st->gp, NULL);
+            ms = bm_cpu_sph_build_grid_f32(st->b_pm_in, st->b_vel_in, NULL, pm_s,
+                                           vl_s, oid_s, st->b_cr_in, &st->gp,
+                                           NULL);
+            if (ms != BM_OK) {
+                free(pm_s); free(vl_s); free(oid_s);
+                svs_release(st);
+                return ms;
+            }
             memcpy(st->b_pm_in, pm_s, (size_t)N * 16u);
             memcpy(st->b_vel_in, vl_s, (size_t)N * 16u);
             free(pm_s); free(vl_s); free(oid_s);
@@ -4232,14 +4276,20 @@ bm_status vs_sph_prepare(const vs_request *request, vs_pair *pair, char *message
                     !st->o_pres_in || !st->o_acc_out || !ref0) {
                     free(ref0); svs_release(st); return BM_ERR_MEMORY;
                 }
-                bm_cpu_sph_density_pressure_f32(st->b_pm_in, st->b_cr_in,
-                                                st->b_rho_in, st->b_pres_in,
-                                                &st->dp, NULL);
+                ms = bm_cpu_sph_density_pressure_f32(st->b_pm_in, st->b_cr_in,
+                                                     st->b_rho_in, st->b_pres_in,
+                                                     &st->dp, NULL);
+                if (ms != BM_OK) {
+                    free(ref0); svs_release(st); return ms;
+                }
                 memcpy(st->o_vel_in.contents, st->b_vel_in, (size_t)N * 16u);
                 memcpy(st->o_rho_in.contents, st->b_rho_in, (size_t)N * 4u);
                 memcpy(st->o_pres_in.contents, st->b_pres_in, (size_t)N * 4u);
-                ref_forces_f64(st->b_pm_in, st->b_vel_in, st->b_rho_in,
-                               st->b_pres_in, st->b_cr_in, &st->fp, ref0);
+                if (!ref_forces_f64(st->b_pm_in, st->b_vel_in, st->b_rho_in,
+                                    st->b_pres_in, st->b_cr_in, &st->fp,
+                                    ref0)) {
+                    free(ref0); svs_release(st); return BM_ERR_MEMORY;
+                }
                 st->has_mpsg = build_cp_mpsg_forces(st);
             } else {
                 // SVS_HETERO_QUERY
@@ -4261,9 +4311,13 @@ bm_status vs_sph_prepare(const vs_request *request, vs_pair *pair, char *message
                     free(ref0); free(ref_u0); free(ref_u1); svs_release(st);
                     return BM_ERR_MEMORY;
                 }
-                bm_cpu_sph_density_pressure_f32(st->b_pm_in, st->b_cr_in,
-                                                st->b_rho_in, NULL, &st->dp,
-                                                NULL);
+                ms = bm_cpu_sph_density_pressure_f32(st->b_pm_in, st->b_cr_in,
+                                                     st->b_rho_in, NULL,
+                                                     &st->dp, NULL);
+                if (ms != BM_OK) {
+                    free(ref0); free(ref_u0); free(ref_u1); svs_release(st);
+                    return ms;
+                }
                 dispatch_apply(
                     SVS_CPU_THREADS,
                     dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0),
@@ -4329,12 +4383,13 @@ bm_status vs_sph_prepare(const vs_request *request, vs_pair *pair, char *message
             }
             memcpy(st->o_pm_in.contents, st->b_pm_in, (size_t)N * 16u);
             memcpy(st->o_vel_in.contents, st->b_vel_in, (size_t)N * 16u);
-            if (kind == SVS_GPU_WCSPH) {
-                ref_wcsph_f64(st->b_pm_in, st->b_vel_in, &st->wp, ref0, ref1,
-                              NULL);
-            } else {
-                ref_dfsph_f64(st->b_pm_in, st->b_vel_in, &st->dfp, ref0, ref1,
-                              NULL);
+            int ref_ok = (kind == SVS_GPU_WCSPH)
+                             ? ref_wcsph_f64(st->b_pm_in, st->b_vel_in, &st->wp,
+                                             ref0, ref1, NULL)
+                             : ref_dfsph_f64(st->b_pm_in, st->b_vel_in, &st->dfp,
+                                             ref0, ref1, NULL);
+            if (!ref_ok) {
+                free(ref0); free(ref1); svs_release(st); return BM_ERR_MEMORY;
             }
         }
 
@@ -4510,11 +4565,16 @@ bm_status vs_sph_prepare(const vs_request *request, vs_pair *pair, char *message
                 }
             }
             const char *cname = svs_cand_name(c);
-            if (tpos + 32u < sizeof pair->trials) {
-                int nwr = snprintf(pair->trials + tpos, sizeof pair->trials - tpos,
+            if (tpos + 1u < sizeof pair->trials) {
+                const size_t rem_sz = sizeof pair->trials - tpos;
+                int nwr = snprintf(pair->trials + tpos, rem_sz,
                                    "%s%s=%.4g", tpos > 0u ? " " : "", cname,
                                    isfinite(med_ns) ? med_ns : INFINITY);
-                if (nwr > 0) tpos += (size_t)nwr;
+                if (nwr > 0) {
+                    tpos = ((size_t)nwr < rem_sz)
+                               ? (tpos + (size_t)nwr)
+                               : (sizeof pair->trials - 1u);
+                }
             }
             double sh = isfinite(med_ns) ? svs_shown_4g(med_ns) : INFINITY;
             if ((c_pass && (!best_pass || sh < best_shown)) || best_idx < 0) {

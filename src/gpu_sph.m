@@ -2026,6 +2026,40 @@ static id<MTLComputePipelineState> make_pso(id<MTLDevice> dev,
     return pso;
 }
 
+static void free_sph_cache(sph_gpu_cache *c)
+{
+    if (c == NULL) return;
+    c->dev = nil;
+    c->lib = nil;
+    c->ro_dummy = nil;
+    c->zero_u32 = nil;
+    c->finalize_summary = nil;
+    c->hash_morton = nil;
+    c->radix_hist_4k = nil;
+    c->radix_scan_chunks = nil;
+    c->radix_scan_global = nil;
+    c->radix_scatter_4k_kv = nil;
+    c->reorder_cells = nil;
+    c->check_cells = nil;
+    c->density = nil;
+    c->normals = nil;
+    c->forces = nil;
+    c->integrate = nil;
+    c->vel_add = nil;
+    c->scatter_out = nil;
+    c->dfsph_init_all = nil;
+    c->dfsph_arm_phase = nil;
+    c->dfsph_accum_substep = nil;
+    c->dfsph_density_alpha = nil;
+    c->dfsph_compute_k = nil;
+    c->dfsph_eval_stop = nil;
+    c->dfsph_eval_final = nil;
+    c->dfsph_apply_k = nil;
+    c->query_sg = nil;
+    c->query_small = nil;
+    free(c);
+}
+
 static sph_gpu_cache *get_sph_gpu_cache(id<MTLDevice> dev, char *msg,
                                         size_t msz)
 {
@@ -2117,7 +2151,7 @@ static sph_gpu_cache *get_sph_gpu_cache(id<MTLDevice> dev, char *msg,
             c->dfsph_compute_k == nil || c->dfsph_eval_stop == nil ||
             c->dfsph_eval_final == nil || c->dfsph_apply_k == nil ||
             c->query_sg == nil || c->query_small == nil) {
-            free(c);
+            free_sph_cache(c);
             return NULL;
         }
 
@@ -2126,7 +2160,7 @@ static sph_gpu_cache *get_sph_gpu_cache(id<MTLDevice> dev, char *msg,
             if (g_sph_caches[i]->dev == dev) {
                 sph_gpu_cache *ex = g_sph_caches[i];
                 pthread_mutex_unlock(&g_sph_cache_lock);
-                free(c);
+                free_sph_cache(c);
                 return ex;
             }
         }
@@ -4816,6 +4850,7 @@ bm_status bm_gpu_sph_forces_f32(bm_gpu_sph *ctx, void *pos_mass_buf,
 
         // BM_SPH_HETERO: 128B-disjoint GPU + CPU (2-stage when surface_tension > 0)
         const int do_st = (params->surface_tension > 0.0f);
+        int cells_checked = 0;
         id<MTLBuffer> sh_nrm = nil;
         uint64_t gns_stage1 = 0ull;
         if (do_st) {
@@ -4902,6 +4937,7 @@ bm_status bm_gpu_sph_forces_f32(bm_gpu_sph *ctx, void *pos_mass_buf,
                     pthread_mutex_unlock(&ctx->lock);
                     return fst1;
                 }
+                cells_checked = 1;
                 if (ngpu < total) {
                     const uint64_t lns1 =
                         (sig1 == 0ull && gns_stage1 > 0ull)
@@ -4942,6 +4978,20 @@ bm_status bm_gpu_sph_forces_f32(bm_gpu_sph *ctx, void *pos_mass_buf,
                 (const float *)rb.contents, (const float *)pb.contents,
                 (const float *)sh_nrm.contents, (const uint32_t *)cr.contents,
                 (float *)ao.contents, params, 0u, total);
+            if (!cells_checked) {
+                const uint32_t *crp = (const uint32_t *)cr.contents;
+                const uint32_t ncells =
+                    params->grid.nx * params->grid.ny * params->grid.nz;
+                bm_status crst = BM_OK;
+                for (uint32_t ci = 0u; ci < ncells; ci++) {
+                    if (crp[2u * ci] > crp[2u * ci + 1u] ||
+                        crp[2u * ci + 1u] > total) {
+                        crst = BM_ERR_RANGE;
+                        break;
+                    }
+                }
+                cst = merge_err(cst, crst);
+            }
             pthread_mutex_unlock(&ctx->lock);
             if (cst == BM_OK && info != NULL) {
                 memset(info, 0, sizeof *info);
@@ -4960,7 +5010,8 @@ bm_status bm_gpu_sph_forces_f32(bm_gpu_sph *ctx, void *pos_mass_buf,
             }
             bm_status est = encode_forces_core(
                 ctx, cb, sc, pm, 0u, vb, 0u, rb, 0u, pb, 0u, sh_nrm, 0u, cr, 0u,
-                ao, 0u, st_buf, 0u, st_buf, 16u, params, 0u, total, do_st ? 0 : 1);
+                ao, 0u, st_buf, 0u, st_buf, 16u, params, 0u, total,
+                cells_checked ? 0 : 1);
             if (est != BM_OK) {
                 pthread_mutex_unlock(&ctx->lock);
                 return est;
@@ -4991,7 +5042,8 @@ bm_status bm_gpu_sph_forces_f32(bm_gpu_sph *ctx, void *pos_mass_buf,
         }
         bm_status est = encode_forces_core(
             ctx, cb, sc, pm, 0u, vb, 0u, rb, 0u, pb, 0u, sh_nrm, 0u, cr, 0u, ao,
-            0u, st_buf, 0u, st_buf, 16u, params, 0u, gpu_n, do_st ? 0 : 1);
+            0u, st_buf, 0u, st_buf, 16u, params, 0u, gpu_n,
+            cells_checked ? 0 : 1);
         if (est != BM_OK) {
             pthread_mutex_unlock(&ctx->lock);
             return est;
@@ -5203,6 +5255,9 @@ bm_status bm_gpu_sph_dfsph_step_f32(bm_gpu_sph *ctx, void *pos_mass_in_buf,
         const double ve = (double)sf[2];
         const uint32_t di = su[0], vi_it = su[1], dc = su[2], vc = su[3];
         pthread_mutex_unlock(&ctx->lock);
+        if (fst == BM_OK && (!isfinite(de) || !isfinite(ve))) {
+            fst = BM_ERR_NONFINITE;
+        }
         if (fst == BM_OK && info != NULL) {
             memset(info, 0, sizeof *info);
             info->gpu_items = params->n;
