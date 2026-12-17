@@ -1736,20 +1736,34 @@ static int test_hw_gpu_parity(void)
                 }
                 free(gmask); free(gthr); free(gdets);
             }
-            // Large-window global fallback (hd = 18 > 16)
+            // Large-window global fallback (hd = 18 > 16) with detection compaction
             bm_rf_cfar2d_params lp = {1u, 64u, 64u, 2u, 2u, 16u, 16u,
                                       BM_RF_CFAR_CA, BM_RF_RANGE_BC_MIRROR, 0u,
-                                      5.0f, 0u, 0u, 0u};
+                                      5.0f, 512u, 0u, 0u};
             CHECK(bm_gpu_rf_cfar2d_f32(ctx, (__bridge void *)bp,
                                        (__bridge void *)bm, (__bridge void *)bt,
-                                       NULL, NULL, &lp, NULL) == BM_OK,
+                                       (__bridge void *)bd, (__bridge void *)bc,
+                                       &lp, NULL) == BM_OK,
                   "gpu cfar large-win ok");
             double *gthr = (double *)malloc(64u * 64u * sizeof(double));
-            ref_cfar2d_f64(pw, NULL, gthr, NULL, NULL, &lp);
+            bm_rf_cfar_det *gdets =
+                (bm_rf_cfar_det *)malloc(512u * sizeof(bm_rf_cfar_det));
+            uint32_t gcnt = 0u;
+            ref_cfar2d_f64(pw, NULL, gthr, gdets, &gcnt, &lp);
             CHECK(rel_l2_f32_f64((const float *)bt.contents, gthr, 64u * 64u) <
                       1e-5,
                   "gpu cfar large-win parity");
-            free(gthr);
+            uint32_t got_lcnt = *((const uint32_t *)bc.contents);
+            CHECK(got_lcnt == gcnt, "gpu cfar large-win cnt %u != %u", got_lcnt,
+                  gcnt);
+            const bm_rf_cfar_det *got_ld = (const bm_rf_cfar_det *)bd.contents;
+            for (uint32_t k = 0u; k < got_lcnt && k < 512u; k++) {
+                CHECK(got_ld[k].map_idx == gdets[k].map_idx &&
+                          got_ld[k].doppler_idx == gdets[k].doppler_idx &&
+                          got_ld[k].range_idx == gdets[k].range_idx,
+                      "gpu cfar large-win det[%u] mismatch", k);
+            }
+            free(gthr); free(gdets);
         }
 
         // 3a & 3b. DAS + Frequency-Domain Beamforming (MMA + gen)

@@ -31,7 +31,7 @@ Public API header: `include/baremetal/rf.h` (strict C11, zero Objective-C or Met
 ### CPU Engine (`src/cpu_rf.c`)
 
 - Normal-mode ARM64 NEON (`float32x4_t`) mixed radix-4/radix-2 Stockham FFTs, 2D double-precision summed-area tables for CA/GO/SO-CFAR, `quickselect` for OS-CFAR, vectorized 3D DAS interpolation, and Hermitian Cholesky / cyclic-Jacobi DoA solvers.
-- Dual-SME2 streaming complex matrix kernels (`bm_sme_sgemm_f32`) for large narrowband `beamform_freq` and `mvdr_music` spatial covariance/spectrum workloads, strictly guarded by `bm_sme_available()` with clean streaming-mode boundaries (`0` SVE instructions outside streaming mode).
+- Dual-SME2 streaming real matrix kernels (`bm_sme_sgemm`) for large narrowband `beamform_freq` workloads, strictly guarded by `bm_sme_present()` with clean streaming-mode boundaries (`0` SVE instructions outside streaming mode), while `mvdr_music` uses NEON complex Hermitian covariance, Cholesky, and Jacobi kernels.
 - Dispatched across up to `BM_RF_MAX_THREADS` (`16`, default all 10 P-cores) via `bm_sme_pool_run`, with balanced `[idx * count / parts, (idx + 1) * count / parts)` partitioning and a bounded `<= 32 MiB` global scratch cache cleaned up by `__attribute__((destructor))`.
 
 ### Metal GPU & Whole-Machine Engine (`src/gpu_rf.m`)

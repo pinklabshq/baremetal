@@ -5577,7 +5577,8 @@ bm_status bm_gpu_rf_range_doppler_f32(bm_gpu_rf *ctx, void *cpi_ptr,
             const uint64_t key =
                 shape_key_rf(params->n_rx, params->n_pulses, params->n_samples,
                              (uint32_t)params->combine * 8u +
-                                 (uint32_t)params->output);
+                                 (uint32_t)params->output +
+                                 (skip_pc ? 32u : 0u));
             const int cal_wait = want_hetero_cal_wait(ctx, RF_OP_RD, key);
             const double frac = hetero_choose_frac(
                 ctx, RF_OP_RD, key, (double)params->n_rx, 0.72);
@@ -5878,7 +5879,8 @@ bm_status bm_gpu_rf_cfar2d_f32(bm_gpu_rf *ctx, void *power_ptr, void *mask_ptr,
                     return BM_ERR_METAL;
                 }
                 st = encode_cfar_sc(ctx, cb, sc, power_buf, 0u, mask_buf, 0u,
-                                    thresh_buf, 0u, dets_buf, 0u, nil, 0u,
+                                    thresh_buf, 0u, dets_buf, 0u,
+                                    sc->_sh[RF_SC_SH_STAT], 16u,
                                     sc->_sh[RF_SC_SH_STAT], 0u, params, 0u, g);
                 if (st != BM_OK) {
                     pthread_mutex_unlock(&ctx->lock);
@@ -5924,7 +5926,8 @@ bm_status bm_gpu_rf_cfar2d_f32(bm_gpu_rf *ctx, void *power_ptr, void *mask_ptr,
                     const float *stat =
                         (const float *)sc->_sh[RF_SC_SH_STAT].contents;
                     gst = summary_err_to_status(stat[3]);
-                    gpu_det_cnt = (uint32_t)f64_to_u64_nearest((double)stat[0]);
+                    gpu_det_cnt =
+                        ((const uint32_t *)sc->_sh[RF_SC_SH_STAT].contents)[4];
                 }
                 bm_status fst = merge_err(gst, cst);
                 if (fst == BM_OK) {
@@ -5972,9 +5975,12 @@ bm_status bm_gpu_rf_cfar2d_f32(bm_gpu_rf *ctx, void *power_ptr, void *mask_ptr,
             pthread_mutex_unlock(&ctx->lock);
             return BM_ERR_METAL;
         }
+        id<MTLBuffer> wr_cnt_buf =
+            det_cnt_buf != nil ? det_cnt_buf : sc->_sh[RF_SC_SH_STAT];
+        const size_t wr_cnt_off = det_cnt_buf != nil ? 0u : 16u;
         st = encode_cfar_sc(ctx, cb, sc, power_buf, 0u, mask_buf, 0u,
-                            thresh_buf, 0u, dets_buf, 0u, det_cnt_buf, 0u,
-                            sc->_sh[RF_SC_SH_STAT], 0u, params, 0u,
+                            thresh_buf, 0u, dets_buf, 0u, wr_cnt_buf,
+                            wr_cnt_off, sc->_sh[RF_SC_SH_STAT], 0u, params, 0u,
                             params->n_maps);
         if (st != BM_OK) {
             pthread_mutex_unlock(&ctx->lock);
@@ -5986,7 +5992,14 @@ bm_status bm_gpu_rf_cfar2d_f32(bm_gpu_rf *ctx, void *power_ptr, void *mask_ptr,
         if (st == BM_OK) {
             const float *stat = (const float *)sc->_sh[RF_SC_SH_STAT].contents;
             st = summary_err_to_status(stat[3]);
-            gpu_det_cnt = (uint32_t)f64_to_u64_nearest((double)stat[0]);
+            if (det_cnt_buf == nil) {
+                gpu_det_cnt =
+                    ((const uint32_t *)sc->_sh[RF_SC_SH_STAT].contents)[4];
+            } else if (!is_private_buf(det_cnt_buf)) {
+                gpu_det_cnt = *((const uint32_t *)det_cnt_buf.contents);
+            } else {
+                gpu_det_cnt = (uint32_t)f64_to_u64_nearest((double)stat[0]);
+            }
         }
         if (st == BM_OK && info != NULL) {
             memset(info, 0, sizeof *info);
@@ -6470,7 +6483,8 @@ bm_status bm_gpu_rf_mvdr_music_f32(bm_gpu_rf *ctx, void *X_ptr, void *st_ptr,
             }
             const uint64_t key = shape_key_rf(
                 params->n_bins, params->n_rx, params->n_grid,
-                (uint32_t)params->method * 4u + (w_buf != nil ? 1u : 0u));
+                ((uint32_t)params->method * 4u + (w_buf != nil ? 1u : 0u)) ^
+                    (params->n_snap << 4u));
             const int cal_wait = want_hetero_cal_wait(ctx, RF_OP_DOA, key);
             const double frac = hetero_choose_frac(
                 ctx, RF_OP_DOA, key, (double)params->n_bins, 0.85);
