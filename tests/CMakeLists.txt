@@ -320,7 +320,8 @@ if(NOT CMAKE_C_FLAGS MATCHES "-fsanitize" AND NOT BM_SANITIZE)
             $<TARGET_FILE:test_rf> $<TARGET_FILE:test_gp>
             $<TARGET_FILE:test_mesh> $<TARGET_FILE:test_gnn>
             $<TARGET_FILE:test_vision> $<TARGET_FILE:test_comm>
-            $<TARGET_FILE:test_spectral> $<TARGET_FILE:test_sph>)
+            $<TARGET_FILE:test_spectral> $<TARGET_FILE:test_sph>
+            $<TARGET_FILE:test_mpm>)
   set_tests_properties(sme_streaming_only PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 # The listings under tests/sme say the check itself works: it must reject SVE
@@ -1657,3 +1658,23 @@ target_link_libraries(test_sph PRIVATE
   "-framework Foundation")
 add_test(NAME sph_hw COMMAND test_sph hw)
 set_tests_properties(sph_hw PROPERTIES LABELS hw TIMEOUT 300)
+
+# test_mpm checks the MLS-MPM engine against pure-double references: the 3x3
+# polar SVD (rotations with det +1, ordering, reconstruction), the four
+# constitutive models with rotation invariance and the snow clamp and
+# Drucker-Prager cone after return mapping, P2G with exact mass, momentum and
+# APIC angular momentum, the grid update with walls and colliders, G2P with
+# exact linear-field reproduction, full steps per model, ballistic free fall,
+# elastic oscillation, argument guards, and 4-thread CPU TSan stress (non-hw);
+# mpm_hw covers every Metal kernel, summary codes, the MTLStorageModePrivate
+# matrix at N=1, extreme 0.01/0.99 hetero splits with 130-call adaptive
+# recalibration, single-CB chaining of all five encoders with 0xA5 guard
+# canaries at 4-byte offsets, and 4-caller shared-engine TSan stress.
+bm_add_test(test_mpm SOURCES test_mpm.m)
+target_compile_options(test_mpm PRIVATE
+  $<$<COMPILE_LANGUAGE:OBJC>:-fobjc-arc>)
+target_link_libraries(test_mpm PRIVATE
+  "-framework Metal"
+  "-framework Foundation")
+add_test(NAME mpm_hw COMMAND test_mpm hw)
+set_tests_properties(mpm_hw PROPERTIES LABELS hw TIMEOUT 600)
