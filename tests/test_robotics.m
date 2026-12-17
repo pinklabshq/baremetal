@@ -1525,7 +1525,7 @@ static void test_gpu_parity_and_error_codes_hw(id<MTLDevice> dev,
     build_humanoid_28(&models[2]);     // branching nl=23, nd=28 (sg32)
     build_serial_chain(&models[3], 40u); // nl=40, nd=40 (t1 fallback)
 
-    const uint32_t batches[4] = {1u, 33u, 19u, 7u};
+    const uint32_t batches[4] = {1u, 33u, 193u, 7u};
     uint64_t seed = 0x124100ull;
 
     for (int mi = 0; mi < 4; mi++) {
@@ -1607,11 +1607,11 @@ static void test_gpu_parity_and_error_codes_hw(id<MTLDevice> dev,
         free(cpos); free(crot); free(cvel); free(cjac); free(cM); free(cqdd);
     }
 
-    // Contact GPU parity: both sg32 (quadruped plane + heightfield) and gen (10 spheres > 8)!
-    for (int mode = 0; mode < 3; mode++) {
+    // Contact GPU parity: sg32 (plane B=1, heightfield B=15), gen (10 spheres > 8), and AoSoA-32 t1 (B=97 >= 64)!
+    for (int mode = 0; mode < 4; mode++) {
         bm_robotics_model m;
         build_quadruped_18(&m);
-        const uint32_t B = (mode == 0) ? 1u : 15u;
+        const uint32_t B = (mode == 0) ? 1u : (mode == 3 ? 97u : 15u);
         const uint32_t nd = m.n_dof;
         bm_robotics_contact_params cp;
         memset(&cp, 0, sizeof cp);
@@ -1682,9 +1682,14 @@ static void test_gpu_parity_and_error_codes_hw(id<MTLDevice> dev,
         free(cqo); free(cqdo); free(clam); free(cact);
     }
 
-    // iLQR GPU parity: nx=1,nu=1 (B=1), small (12x4), and full (28x12)!
-    const uint32_t ilqr_cfg[3][4] = {{1u, 1u, 1u, 8u}, {11u, 12u, 4u, 20u}, {5u, 28u, 12u, 16u}};
-    for (int ci = 0; ci < 3; ci++) {
+    // iLQR GPU parity: nx=1,nu=1 (B=1), sgm16 (12x4), sgm24 (20x6), and full (28x12)!
+    const uint32_t ilqr_cfg[4][4] = {
+        {1u, 1u, 1u, 8u},
+        {11u, 12u, 4u, 20u},
+        {7u, 20u, 6u, 16u},
+        {5u, 28u, 12u, 16u},
+    };
+    for (int ci = 0; ci < 4; ci++) {
         const uint32_t B = ilqr_cfg[ci][0], nx = ilqr_cfg[ci][1],
                        nu = ilqr_cfg[ci][2], T = ilqr_cfg[ci][3];
         id<MTLBuffer> bA = mk_sh(dev, (size_t)B * nx * nx * 4u);

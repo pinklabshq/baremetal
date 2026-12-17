@@ -150,7 +150,11 @@ typedef struct gpu_rob_model {
     uint32_t n_links;
     uint32_t n_dof;
     uint32_t max_depth;
-    uint32_t is_serial;
+    uint32_t rot_id_lo;
+    uint32_t rot_id_hi;
+    uint32_t pad_m0;
+    uint32_t pad_m1;
+    uint32_t pad_m2;
     float grav[4];
     int32_t parent[BM_ROBOTICS_MAX_LINKS];
     uint32_t joint[BM_ROBOTICS_MAX_LINKS];
@@ -257,7 +261,7 @@ static void pack_gpu_model(const bm_robotics_model *m, gpu_rob_model *gm)
     }
     uint32_t dof = 0u;
     uint32_t max_d = 0u;
-    uint32_t serial = 1u;
+    uint32_t rot_lo = 0u, rot_hi = 0u;
     for (uint32_t i = 0u; i < m->n_links; i++) {
         const bm_robotics_link *L = &m->links[i];
         gm->parent[i] = L->parent;
@@ -269,10 +273,8 @@ static void pack_gpu_model(const bm_robotics_model *m, gpu_rob_model *gm)
         dof += nd;
         if (L->parent < 0) {
             gm->depth[i] = 0u;
-            if (i > 0u) serial = 0u;
         } else {
             gm->depth[i] = gm->depth[L->parent] + 1u;
-            if (L->parent != (int32_t)i - 1) serial = 0u;
             gm->next_sibling[i] = gm->first_child[L->parent];
             gm->first_child[L->parent] = (int32_t)i;
         }
@@ -281,6 +283,13 @@ static void pack_gpu_model(const bm_robotics_model *m, gpu_rob_model *gm)
         gm->damp[i] = L->damping;
         memcpy(gm->R_T + i * 9u, L->parent_rot, 9u * sizeof(float));
         memcpy(gm->p_T + i * 3u, L->parent_pos, 3u * sizeof(float));
+        const float *R = L->parent_rot;
+        if (R[0] == 1.0f && R[1] == 0.0f && R[2] == 0.0f && R[3] == 0.0f &&
+            R[4] == 1.0f && R[5] == 0.0f && R[6] == 0.0f && R[7] == 0.0f &&
+            R[8] == 1.0f) {
+            if (i < 32u) rot_lo |= (1u << i);
+            else rot_hi |= (1u << (i - 32u));
+        }
 
         const double mass = (double)L->mass;
         const double cx = (double)L->com[0];
@@ -317,7 +326,8 @@ static void pack_gpu_model(const bm_robotics_model *m, gpu_rob_model *gm)
         s[20] = (float)mass;
     }
     gm->max_depth = max_d;
-    gm->is_serial = serial;
+    gm->rot_id_lo = rot_lo;
+    gm->rot_id_hi = rot_hi;
 }
 
 static void pack_gpu_contact_p(const bm_robotics_contact_params *cp,
@@ -367,6 +377,7 @@ static NSString *robotics_metal_source_part1(void)
 {
     return
         @"#include <metal_stdlib>\n"
+         "#include <metal_simdgroup_matrix>\n"
          "using namespace metal;\n"
          "\n"
          "constant constexpr uint MAX_LINKS = 64u;\n"
@@ -387,7 +398,11 @@ static NSString *robotics_metal_source_part1(void)
          "    uint n_links;\n"
          "    uint n_dof;\n"
          "    uint max_depth;\n"
-         "    uint is_serial;\n"
+         "    uint rot_id_lo;\n"
+         "    uint rot_id_hi;\n"
+         "    uint pad_m0;\n"
+         "    uint pad_m1;\n"
+         "    uint pad_m2;\n"
          "    float grav[4];\n"
          "    int parent[MAX_LINKS];\n"
          "    uint joint[MAX_LINKS];\n"
@@ -556,17 +571,19 @@ static NSString *robotics_metal_source_part1(void)
          "    return float3(sc * (R[7] - R[5]), sc * (R[2] - R[6]), sc * (R[3] - R[1]));\n"
          "}\n"
          "\n"
-         "static inline void link_rel_pose_dev(constant GpuRobModel &M, uint i,\n"
-         "                                     const device float *q,\n"
-         "                                     thread float Rr[9], thread float3 &pr) {\n"
-         "    float RT[9];\n"
-         "    for (uint k = 0u; k < 9u; k++) RT[k] = M.R_T[i * 9u + k];\n"
+         "static inline bool link_rot_is_id(constant GpuRobModel &M, uint i) {\n"
+         "    return (i < 32u) ? (((M.rot_id_lo >> i) & 1u) != 0u)\n"
+         "                     : (((M.rot_id_hi >> (i - 32u)) & 1u) != 0u);\n"
+         "}\n"
+         "\n"
+         "static inline void link_rel_pose_cs(constant GpuRobModel &M, uint i,\n"
+         "                                    float qi, float c, float s,\n"
+         "                                    float3 q_ang, float3 q_pos,\n"
+         "                                    thread float Rr[9], thread float3 &pr) {\n"
          "    float3 pT = float3(M.p_T[i * 3u + 0u], M.p_T[i * 3u + 1u], M.p_T[i * 3u + 2u]);\n"
          "    uint jt = M.joint[i];\n"
-         "    int d = M.dof_off[i];\n"
+         "    bool is_id = link_rot_is_id(M, i);\n"
          "    if (jt <= 2u) {\n"
-         "        float ang = q[d];\n"
-         "        float c = cos(ang), s = sin(ang);\n"
          "        float RJ[9];\n"
          "        if (jt == 0u) {\n"
          "            RJ[0]=1.0f; RJ[1]=0.0f; RJ[2]=0.0f;\n"
@@ -581,22 +598,47 @@ static NSString *robotics_metal_source_part1(void)
          "            RJ[3]=s;    RJ[4]=c;    RJ[5]=0.0f;\n"
          "            RJ[6]=0.0f; RJ[7]=0.0f; RJ[8]=1.0f;\n"
          "        }\n"
-         "        m3_mul(RT, RJ, Rr);\n"
+         "        if (is_id) { for (uint k = 0u; k < 9u; k++) Rr[k] = RJ[k]; }\n"
+         "        else { float RT[9]; for (uint k = 0u; k < 9u; k++) RT[k] = M.R_T[i*9u+k]; m3_mul(RT, RJ, Rr); }\n"
          "        pr = pT;\n"
          "    } else if (jt <= 5u) {\n"
-         "        float qi = q[d];\n"
          "        uint ax = jt - 3u;\n"
-         "        for (uint k = 0u; k < 9u; k++) Rr[k] = RT[k];\n"
-         "        pr = pT + float3(RT[0u * 3u + ax], RT[1u * 3u + ax], RT[2u * 3u + ax]) * qi;\n"
+         "        if (is_id) {\n"
+         "            Rr[0]=1;Rr[1]=0;Rr[2]=0;Rr[3]=0;Rr[4]=1;Rr[5]=0;Rr[6]=0;Rr[7]=0;Rr[8]=1;\n"
+         "            pr = pT;\n"
+         "            if (ax == 0u) pr.x += qi; else if (ax == 1u) pr.y += qi; else pr.z += qi;\n"
+         "        } else {\n"
+         "            for (uint k = 0u; k < 9u; k++) Rr[k] = M.R_T[i * 9u + k];\n"
+         "            pr = pT + float3(Rr[ax], Rr[3u + ax], Rr[6u + ax]) * qi;\n"
+         "        }\n"
          "    } else if (jt == 7u) {\n"
          "        float RJ[9];\n"
-         "        so3_exp_m(float3(q[d], q[d + 1], q[d + 2]), RJ);\n"
-         "        m3_mul(RT, RJ, Rr);\n"
-         "        pr = pT + m3_mul_v(RT, float3(q[d + 3], q[d + 4], q[d + 5]));\n"
+         "        so3_exp_m(q_ang, RJ);\n"
+         "        if (is_id) {\n"
+         "            for (uint k = 0u; k < 9u; k++) Rr[k] = RJ[k];\n"
+         "            pr = pT + q_pos;\n"
+         "        } else {\n"
+         "            float RT[9]; for (uint k = 0u; k < 9u; k++) RT[k] = M.R_T[i*9u+k];\n"
+         "            m3_mul(RT, RJ, Rr);\n"
+         "            pr = pT + m3_mul_v(RT, q_pos);\n"
+         "        }\n"
          "    } else {\n"
-         "        for (uint k = 0u; k < 9u; k++) Rr[k] = RT[k];\n"
+         "        for (uint k = 0u; k < 9u; k++) Rr[k] = M.R_T[i * 9u + k];\n"
          "        pr = pT;\n"
          "    }\n"
+         "}\n"
+         "\n"
+         "static inline void link_rel_pose_dev(constant GpuRobModel &M, uint i,\n"
+         "                                     const device float *q,\n"
+         "                                     thread float Rr[9], thread float3 &pr) {\n"
+         "    uint jt = M.joint[i];\n"
+         "    int d = M.dof_off[i];\n"
+         "    float qi = (jt <= 5u) ? q[d] : 0.0f;\n"
+         "    float c = (jt <= 2u) ? cos(qi) : 1.0f;\n"
+         "    float s = (jt <= 2u) ? sin(qi) : 0.0f;\n"
+         "    float3 qa = (jt == 7u) ? float3(q[d], q[d+1], q[d+2]) : float3(0.0f);\n"
+         "    float3 qp = (jt == 7u) ? float3(q[d+3], q[d+4], q[d+5]) : float3(0.0f);\n"
+         "    link_rel_pose_cs(M, i, qi, c, s, qa, qp, Rr, pr);\n"
          "}\n"
          "\n"
          "static inline void link_rel_pose_tg(constant GpuRobModel &M, uint i,\n"
@@ -674,17 +716,17 @@ static NSString *robotics_metal_source_part1(void)
          "    float D[9] = {ic[15], ic[16], ic[17], ic[16], ic[18], ic[19], ic[17], ic[19], ic[20]};\n"
          "    float T[9], A1[9], B1[9], D1[9];\n"
          "    m3_mul(R, A, T);\n"
-         "    for (uint r = 0u; r < 3u; r++)\n"
-         "        for (uint c = 0u; c < 3u; c++)\n"
-         "            A1[r*3u+c] = T[r*3u]*R[c*3u] + T[r*3u+1u]*R[c*3u+1u] + T[r*3u+2u]*R[c*3u+2u];\n"
+         "    A1[0]=T[0]*R[0]+T[1]*R[1]+T[2]*R[2]; A1[1]=T[0]*R[3]+T[1]*R[4]+T[2]*R[5]; A1[2]=T[0]*R[6]+T[1]*R[7]+T[2]*R[8];\n"
+         "    A1[3]=A1[1]; A1[4]=T[3]*R[3]+T[4]*R[4]+T[5]*R[5]; A1[5]=T[3]*R[6]+T[4]*R[7]+T[5]*R[8];\n"
+         "    A1[6]=A1[2]; A1[7]=A1[5]; A1[8]=T[6]*R[6]+T[7]*R[7]+T[8]*R[8];\n"
          "    m3_mul(R, B, T);\n"
          "    for (uint r = 0u; r < 3u; r++)\n"
          "        for (uint c = 0u; c < 3u; c++)\n"
          "            B1[r*3u+c] = T[r*3u]*R[c*3u] + T[r*3u+1u]*R[c*3u+1u] + T[r*3u+2u]*R[c*3u+2u];\n"
          "    m3_mul(R, D, T);\n"
-         "    for (uint r = 0u; r < 3u; r++)\n"
-         "        for (uint c = 0u; c < 3u; c++)\n"
-         "            D1[r*3u+c] = T[r*3u]*R[c*3u] + T[r*3u+1u]*R[c*3u+1u] + T[r*3u+2u]*R[c*3u+2u];\n"
+         "    D1[0]=T[0]*R[0]+T[1]*R[1]+T[2]*R[2]; D1[1]=T[0]*R[3]+T[1]*R[4]+T[2]*R[5]; D1[2]=T[0]*R[6]+T[1]*R[7]+T[2]*R[8];\n"
+         "    D1[3]=D1[1]; D1[4]=T[3]*R[3]+T[4]*R[4]+T[5]*R[5]; D1[5]=T[3]*R[6]+T[4]*R[7]+T[5]*R[8];\n"
+         "    D1[6]=D1[2]; D1[7]=D1[5]; D1[8]=T[6]*R[6]+T[7]*R[7]+T[8]*R[8];\n"
          "    float Bnew[9];\n"
          "    for (uint c = 0u; c < 3u; c++) {\n"
          "        float d0 = D1[c], d1 = D1[3u + c], d2 = D1[6u + c];\n"
@@ -698,7 +740,7 @@ static NSString *robotics_metal_source_part1(void)
          "        float m0 = b2 * p.y - b1 * p.z;\n"
          "        float m1 = b0 * p.z - b2 * p.x;\n"
          "        float m2 = b1 * p.x - b0 * p.y;\n"
-         "        for (uint c = 0u; c < 3u; c++) {\n"
+         "        for (uint c = r; c < 3u; c++) {\n"
          "            float bn0 = Bnew[c*3u], bn1 = Bnew[c*3u+1u], bn2 = Bnew[c*3u+2u];\n"
          "            float pbt = (r == 0u) ? (p.y * bn2 - p.z * bn1)\n"
          "                      : ((r == 1u) ? (p.z * bn0 - p.x * bn2)\n"
@@ -707,14 +749,14 @@ static NSString *robotics_metal_source_part1(void)
          "            Anew[r*3u+c] = A1[r*3u+c] + mv + pbt;\n"
          "        }\n"
          "    }\n"
-         "    io[0] = Anew[0]; io[1] = 0.5f*(Anew[1]+Anew[3]); io[2] = 0.5f*(Anew[2]+Anew[6]);\n"
+         "    io[0] = Anew[0]; io[1] = Anew[1]; io[2] = Anew[2];\n"
          "    io[3] = Bnew[0]; io[4] = Bnew[1]; io[5] = Bnew[2];\n"
-         "    io[6] = Anew[4]; io[7] = 0.5f*(Anew[5]+Anew[7]);\n"
+         "    io[6] = Anew[4]; io[7] = Anew[5];\n"
          "    io[8] = Bnew[3]; io[9] = Bnew[4]; io[10] = Bnew[5];\n"
          "    io[11] = Anew[8];\n"
          "    io[12] = Bnew[6]; io[13] = Bnew[7]; io[14] = Bnew[8];\n"
-         "    io[15] = D1[0]; io[16] = 0.5f*(D1[1]+D1[3]); io[17] = 0.5f*(D1[2]+D1[6]);\n"
-         "    io[18] = D1[4]; io[19] = 0.5f*(D1[5]+D1[7]); io[20] = D1[8];\n"
+         "    io[15] = D1[0]; io[16] = D1[1]; io[17] = D1[2];\n"
+         "    io[18] = D1[4]; io[19] = D1[5]; io[20] = D1[8];\n"
          "}\n"
          "\n"
          "static inline bool chol6_solve_m(const thread float s[21],\n"
@@ -1283,7 +1325,7 @@ static NSString *robotics_metal_source_part1(void)
          "        s_pr[sg_id][sg_tid][0] = pr.x; s_pr[sg_id][sg_tid][1] = pr.y; s_pr[sg_id][sg_tid][2] = pr.z;\n"
          "        for (uint k = 0u; k < 21u; k++) s_Ic[sg_id][sg_tid][k] = M.I_sym[sg_tid * 21u + k];\n"
          "    }\n"
-         "    simdgroup_barrier(mem_flags::mem_threadgroup);\n"
+         "    simdgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);\n"
          "\n"
          "    for (int dep = int(M.max_depth); dep >= 0; dep--) {\n"
          "        if (sg_tid < nl && int(my_depth) == dep) {\n"
@@ -1345,6 +1387,100 @@ static NSString *robotics_metal_source_part1(void)
          "                    mo[(uint(di) + r) * nd + (uint(di) + c)] = val;\n"
          "                }\n"
          "            }\n"
+         "        }\n"
+         "    }\n"
+         "}\n"
+         "\n"
+         "// 4 robots/TG (128 threads, 13.8 KiB TG SRAM) for nl <= 16 (12/18-DOF robots!)\n"
+         "kernel void rob_crba_sg32_16_f32(\n"
+         "    constant GpuRobModel &M [[buffer(0)]],\n"
+         "    const device float *q_all [[buffer(1)]],\n"
+         "    device float *m_all [[buffer(2)]],\n"
+         "    device atomic_uint *err_flag [[buffer(3)]],\n"
+         "    constant GpuRobDynP &P [[buffer(4)]],\n"
+         "    uint tgid [[threadgroup_position_in_grid]],\n"
+         "    uint sg_id [[simdgroup_index_in_threadgroup]],\n"
+         "    uint sg_tid [[thread_index_in_simdgroup]]) {\n"
+         "    threadgroup float s_Ic[4][16][21];\n"
+         "    threadgroup float s_tmp[4][16][21];\n"
+         "    threadgroup float s_Rr[4][16][9];\n"
+         "    threadgroup float s_pr[4][16][3];\n"
+         "    const uint local_b = tgid * 4u + sg_id;\n"
+         "    const bool valid_b = (local_b < P.b_count);\n"
+         "    const uint b = P.b_start + (valid_b ? local_b : 0u);\n"
+         "    const uint nl = M.n_links;\n"
+         "    const uint nd = M.n_dof;\n"
+         "    const device float *q = q_all + ulong(b) * nd;\n"
+         "    uint my_eb = 0u;\n"
+         "    if (valid_b) {\n"
+         "        for (uint d = sg_tid; d < nd; d += 32u) {\n"
+         "            float x = q[d];\n"
+         "            if (!isfinite(x)) my_eb |= 1u;\n"
+         "            else if (fabs(x) > MAX_STATE_VAL) my_eb |= 2u;\n"
+         "        }\n"
+         "    }\n"
+         "    const uint sg_eb = simd_or(my_eb);\n"
+         "    if (sg_eb != 0u) {\n"
+         "        if (valid_b && sg_tid == 0u) atomic_fetch_or_explicit(err_flag, sg_eb, memory_order_relaxed);\n"
+         "        return;\n"
+         "    }\n"
+         "    if (!valid_b) return;\n"
+         "    device float *mo = m_all + ulong(b) * nd * nd;\n"
+         "    for (uint k = sg_tid; k < nd * nd; k += 32u) mo[k] = 0.0f;\n"
+         "    float Rr[9]; float3 pr = float3(0.0f);\n"
+         "    uint my_depth = 0u; int par = -1;\n"
+         "    if (sg_tid < nl) {\n"
+         "        my_depth = M.depth[sg_tid]; par = M.parent[sg_tid];\n"
+         "        link_rel_pose_dev(M, sg_tid, q, Rr, pr);\n"
+         "        for (uint k = 0u; k < 9u; k++) s_Rr[sg_id][sg_tid][k] = Rr[k];\n"
+         "        s_pr[sg_id][sg_tid][0]=pr.x; s_pr[sg_id][sg_tid][1]=pr.y; s_pr[sg_id][sg_tid][2]=pr.z;\n"
+         "        for (uint k = 0u; k < 21u; k++) s_Ic[sg_id][sg_tid][k] = M.I_sym[sg_tid * 21u + k];\n"
+         "    }\n"
+         "    simdgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);\n"
+         "    for (int dep = int(M.max_depth); dep >= 0; dep--) {\n"
+         "        if (sg_tid < nl && int(my_depth) == dep) {\n"
+         "            float ic_loc[21];\n"
+         "            for (uint k = 0u; k < 21u; k++) ic_loc[k] = s_Ic[sg_id][sg_tid][k];\n"
+         "            int ch = M.first_child[sg_tid];\n"
+         "            while (ch >= 0) {\n"
+         "                for (uint k = 0u; k < 21u; k++) ic_loc[k] += s_tmp[sg_id][ch][k];\n"
+         "                ch = M.next_sibling[ch];\n"
+         "            }\n"
+         "            for (uint k = 0u; k < 21u; k++) s_Ic[sg_id][sg_tid][k] = ic_loc[k];\n"
+         "            if (par >= 0) {\n"
+         "                float io[21]; xform_sym6_out(Rr, pr, ic_loc, io);\n"
+         "                for (uint k = 0u; k < 21u; k++) s_tmp[sg_id][sg_tid][k] = io[k];\n"
+         "            }\n"
+         "        }\n"
+         "        simdgroup_barrier(mem_flags::mem_threadgroup);\n"
+         "    }\n"
+         "    if (sg_tid < nl) {\n"
+         "        uint jt = M.joint[sg_tid]; int di = M.dof_off[sg_tid];\n"
+         "        if (jt <= 5u) {\n"
+         "            float F[6]; for (uint r = 0u; r < 6u; r++) F[r] = s_Ic[sg_id][sg_tid][SYM6_IDX[r][jt]];\n"
+         "            mo[uint(di) * nd + uint(di)] = F[jt] + M.arm[sg_tid];\n"
+         "            float3 fn = float3(F[0], F[1], F[2]), fl = float3(F[3], F[4], F[5]);\n"
+         "            int j = int(sg_tid);\n"
+         "            while (M.parent[j] >= 0) {\n"
+         "                float Rj[9]; for (uint k = 0u; k < 9u; k++) Rj[k] = s_Rr[sg_id][j][k];\n"
+         "                float3 pj = float3(s_pr[sg_id][j][0], s_pr[sg_id][j][1], s_pr[sg_id][j][2]), np, lp;\n"
+         "                xform_force_m(Rj, pj, fn, fl, np, lp); fn = np; fl = lp;\n"
+         "                j = M.parent[j]; uint jtj = M.joint[j]; int dj = M.dof_off[j];\n"
+         "                if (jtj <= 5u) {\n"
+         "                    float val = (jtj==0u)?fn.x:((jtj==1u)?fn.y:((jtj==2u)?fn.z:((jtj==3u)?fl.x:((jtj==4u)?fl.y:fl.z))));\n"
+         "                    mo[uint(di)*nd + uint(dj)] = val; mo[uint(dj)*nd + uint(di)] = val;\n"
+         "                } else if (jtj == 7u) {\n"
+         "                    float fv[6] = {fn.x, fn.y, fn.z, fl.x, fl.y, fl.z};\n"
+         "                    for (uint k = 0u; k < 6u; k++) {\n"
+         "                        mo[uint(di)*nd + uint(dj) + k] = fv[k];\n"
+         "                        mo[(uint(dj) + k)*nd + uint(di)] = fv[k];\n"
+         "                    }\n"
+         "                }\n"
+         "            }\n"
+         "        } else if (jt == 7u) {\n"
+         "            for (uint r = 0u; r < 6u; r++)\n"
+         "                for (uint c = 0u; c < 6u; c++)\n"
+         "                    mo[(uint(di)+r)*nd + (uint(di)+c)] = s_Ic[sg_id][sg_tid][SYM6_IDX[r][c]] + (r==c ? M.arm[sg_tid] : 0.0f);\n"
          "        }\n"
          "    }\n"
          "}\n"
@@ -1889,6 +2025,365 @@ static NSString *robotics_metal_source_part1(void)
          "        }\n"
          "        aw[iu]=apw.x; aw[iu+1u]=apw.y; aw[iu+2u]=apw.z;\n"
          "        au[iu]=apu.x; au[iu+1u]=apu.y; au[iu+2u]=apu.z;\n"
+         "    }\n"
+         "}\n"
+         "\n"
+         "// Compact 1-thread-per-robot kernels for nl <= 32 (100% SIMD utilization!)\n"
+         "kernel void rob_rnea_t1_32_f32(\n"
+         "    constant GpuRobModel &M [[buffer(0)]],\n"
+         "    const device float *q_all [[buffer(1)]],\n"
+         "    const device float *qd_all [[buffer(2)]],\n"
+         "    const device float *qdd_all [[buffer(3)]],\n"
+         "    const device float *fext_all [[buffer(4)]],\n"
+         "    device float *tau_all [[buffer(5)]],\n"
+         "    device atomic_uint *err_flag [[buffer(6)]],\n"
+         "    constant GpuRobDynP &P [[buffer(7)]],\n"
+         "    uint gid [[thread_position_in_grid]]) {\n"
+         "    if (gid >= P.b_count) return;\n"
+         "    const uint b = P.b_start + gid;\n"
+         "    const uint nl = M.n_links;\n"
+         "    const uint nd = M.n_dof;\n"
+         "    const device float *q = q_all + ulong(b) * nd;\n"
+         "    const device float *qd = qd_all + ulong(b) * nd;\n"
+         "    const device float *qdd = qdd_all + ulong(b) * nd;\n"
+         "    uint eb = check_vec_dev(q, nd) | check_vec_dev(qd, nd) | check_vec_dev(qdd, nd);\n"
+         "    if (P.has_fext != 0u) eb |= check_vec_dev(fext_all + ulong(b) * nl * 6u, nl * 6u);\n"
+         "    if (eb != 0u) { atomic_fetch_or_explicit(err_flag, eb, memory_order_relaxed); return; }\n"
+         "    float3 vw[32], vu[32], aw[32], au[32], fn[32], fl[32];\n"
+         "    float cq[32], sq[32];\n"
+         "    const float3 a0u = float3(-M.grav[0], -M.grav[1], -M.grav[2]);\n"
+         "    for (uint i = 0u; i < nl; i++) {\n"
+         "        uint jt = M.joint[i]; int d = M.dof_off[i]; int p = M.parent[i];\n"
+         "        float qi = (jt <= 5u) ? q[d] : 0.0f;\n"
+         "        float ci = (jt <= 2u) ? cos(qi) : 1.0f;\n"
+         "        float si = (jt <= 2u) ? sin(qi) : 0.0f;\n"
+         "        cq[i] = ci; sq[i] = si;\n"
+         "        float3 qa = (jt == 7u) ? float3(q[d], q[d+1], q[d+2]) : float3(0.0f);\n"
+         "        float3 qp = (jt == 7u) ? float3(q[d+3], q[d+4], q[d+5]) : float3(0.0f);\n"
+         "        float Rr[9]; float3 pr;\n"
+         "        link_rel_pose_cs(M, i, qi, ci, si, qa, qp, Rr, pr);\n"
+         "        float3 vjw = float3(0.0f), vju = float3(0.0f), ajw = float3(0.0f), aju = float3(0.0f);\n"
+         "        if (jt == 0u) { vjw.x = qd[d]; ajw.x = qdd[d]; }\n"
+         "        else if (jt == 1u) { vjw.y = qd[d]; ajw.y = qdd[d]; }\n"
+         "        else if (jt == 2u) { vjw.z = qd[d]; ajw.z = qdd[d]; }\n"
+         "        else if (jt == 3u) { vju.x = qd[d]; aju.x = qdd[d]; }\n"
+         "        else if (jt == 4u) { vju.y = qd[d]; aju.y = qdd[d]; }\n"
+         "        else if (jt == 5u) { vju.z = qd[d]; aju.z = qdd[d]; }\n"
+         "        else if (jt == 7u) {\n"
+         "            vjw = float3(qd[d], qd[d+1], qd[d+2]); vju = float3(qd[d+3], qd[d+4], qd[d+5]);\n"
+         "            ajw = float3(qdd[d], qdd[d+1], qdd[d+2]); aju = float3(qdd[d+3], qdd[d+4], qdd[d+5]);\n"
+         "        }\n"
+         "        float3 lvw, lvu, law, lau;\n"
+         "        if (p < 0) {\n"
+         "            lvw = vjw; lvu = vju;\n"
+         "            xform_motion_m(Rr, pr, float3(0.0f), a0u, law, lau);\n"
+         "            law += ajw; lau += aju;\n"
+         "        } else {\n"
+         "            float3 vxw, vxu, axw, axu;\n"
+         "            xform_motion_m(Rr, pr, vw[p], vu[p], vxw, vxu);\n"
+         "            lvw = vxw + vjw; lvu = vxu + vju;\n"
+         "            xform_motion_m(Rr, pr, aw[p], au[p], axw, axu);\n"
+         "            law = axw + cross(lvw, vjw) + ajw;\n"
+         "            lau = axu + cross(lvw, vju) + cross(lvu, vjw) + aju;\n"
+         "        }\n"
+         "        vw[i] = lvw; vu[i] = lvu; aw[i] = law; au[i] = lau;\n"
+         "        float Is[21]; for (uint k = 0u; k < 21u; k++) Is[k] = M.I_sym[i * 21u + k];\n"
+         "        float3 Ian, Ial, Ivn, Ivl;\n"
+         "        sym6_mul_m(Is, law, lau, Ian, Ial);\n"
+         "        sym6_mul_m(Is, lvw, lvu, Ivn, Ivl);\n"
+         "        float3 lfn = Ian + cross(lvw, Ivn) + cross(lvu, Ivl);\n"
+         "        float3 lfl = Ial + cross(lvw, Ivl);\n"
+         "        if (P.has_fext != 0u) {\n"
+         "            const device float *fe = fext_all + ulong(b) * nl * 6u + i * 6u;\n"
+         "            lfn -= float3(fe[0], fe[1], fe[2]); lfl -= float3(fe[3], fe[4], fe[5]);\n"
+         "        }\n"
+         "        fn[i] = lfn; fl[i] = lfl;\n"
+         "    }\n"
+         "    device float *tau_o = tau_all + ulong(b) * nd;\n"
+         "    for (int ii = int(nl) - 1; ii >= 0; ii--) {\n"
+         "        uint i = uint(ii); uint jt = M.joint[i]; int d = M.dof_off[i]; int p = M.parent[i];\n"
+         "        float3 lfn = fn[i], lfl = fl[i];\n"
+         "        if (jt <= 5u) {\n"
+         "            float fj = (jt==0u)?lfn.x:((jt==1u)?lfn.y:((jt==2u)?lfn.z:((jt==3u)?lfl.x:((jt==4u)?lfl.y:lfl.z))));\n"
+         "            float tv = fj + M.arm[i]*qdd[d] + M.damp[i]*qd[d];\n"
+         "            if (!isfinite(tv)) atomic_fetch_or_explicit(err_flag, 1u, memory_order_relaxed);\n"
+         "            tau_o[d] = tv;\n"
+         "        } else if (jt == 7u) {\n"
+         "            float fv[6] = {lfn.x, lfn.y, lfn.z, lfl.x, lfl.y, lfl.z};\n"
+         "            for (uint k = 0u; k < 6u; k++) {\n"
+         "                float tv = fv[k] + M.arm[i]*qdd[d+int(k)] + M.damp[i]*qd[d+int(k)];\n"
+         "                if (!isfinite(tv)) atomic_fetch_or_explicit(err_flag, 1u, memory_order_relaxed);\n"
+         "                tau_o[d+int(k)] = tv;\n"
+         "            }\n"
+         "        }\n"
+         "        if (p >= 0) {\n"
+         "            float qi = (jt <= 5u) ? q[d] : 0.0f;\n"
+         "            float3 qa = (jt == 7u) ? float3(q[d], q[d+1], q[d+2]) : float3(0.0f);\n"
+         "            float3 qp = (jt == 7u) ? float3(q[d+3], q[d+4], q[d+5]) : float3(0.0f);\n"
+         "            float Rr[9]; float3 pr, np, lp;\n"
+         "            link_rel_pose_cs(M, i, qi, cq[i], sq[i], qa, qp, Rr, pr);\n"
+         "            xform_force_m(Rr, pr, lfn, lfl, np, lp);\n"
+         "            fn[p] += np; fl[p] += lp;\n"
+         "        }\n"
+         "    }\n"
+         "}\n"
+         "\n"
+         "kernel void rob_crba_t1_32_f32(\n"
+         "    constant GpuRobModel &M [[buffer(0)]],\n"
+         "    const device float *q_all [[buffer(1)]],\n"
+         "    device float *m_all [[buffer(2)]],\n"
+         "    device atomic_uint *err_flag [[buffer(3)]],\n"
+         "    constant GpuRobDynP &P [[buffer(4)]],\n"
+         "    uint gid [[thread_position_in_grid]]) {\n"
+         "    if (gid >= P.b_count) return;\n"
+         "    const uint b = P.b_start + gid;\n"
+         "    const uint nl = M.n_links;\n"
+         "    const uint nd = M.n_dof;\n"
+         "    const device float *q = q_all + ulong(b) * nd;\n"
+         "    uint eb = check_vec_dev(q, nd);\n"
+         "    if (eb != 0u) { atomic_fetch_or_explicit(err_flag, eb, memory_order_relaxed); return; }\n"
+         "    float Ic[32 * 21u], cq[32], sq[32];\n"
+         "    for (uint i = 0u; i < nl; i++) {\n"
+         "        uint jt = M.joint[i]; int d = M.dof_off[i];\n"
+         "        float qi = (jt <= 2u) ? q[d] : 0.0f;\n"
+         "        cq[i] = (jt <= 2u) ? cos(qi) : 1.0f;\n"
+         "        sq[i] = (jt <= 2u) ? sin(qi) : 0.0f;\n"
+         "        for (uint k = 0u; k < 21u; k++) Ic[i * 21u + k] = M.I_sym[i * 21u + k];\n"
+         "    }\n"
+         "    device float *mo = m_all + ulong(b) * nd * nd;\n"
+         "    for (uint k = 0u; k < nd * nd; k++) mo[k] = 0.0f;\n"
+         "    for (int ii = int(nl) - 1; ii >= 0; ii--) {\n"
+         "        uint i = uint(ii); int p = M.parent[i];\n"
+         "        if (p >= 0) {\n"
+         "            uint jt = M.joint[i]; int d = M.dof_off[i];\n"
+         "            float qi = (jt <= 5u) ? q[d] : 0.0f;\n"
+         "            float3 qa = (jt == 7u) ? float3(q[d], q[d+1], q[d+2]) : float3(0.0f);\n"
+         "            float3 qp = (jt == 7u) ? float3(q[d+3], q[d+4], q[d+5]) : float3(0.0f);\n"
+         "            float Rr[9], ic_loc[21], io[21]; float3 pr;\n"
+         "            link_rel_pose_cs(M, i, qi, cq[i], sq[i], qa, qp, Rr, pr);\n"
+         "            for (uint k = 0u; k < 21u; k++) ic_loc[k] = Ic[i * 21u + k];\n"
+         "            xform_sym6_out(Rr, pr, ic_loc, io);\n"
+         "            for (uint k = 0u; k < 21u; k++) Ic[uint(p) * 21u + k] += io[k];\n"
+         "        }\n"
+         "    }\n"
+         "    for (uint i = 0u; i < nl; i++) {\n"
+         "        uint jt = M.joint[i]; int di = M.dof_off[i];\n"
+         "        if (jt <= 5u) {\n"
+         "            float F[6];\n"
+         "            for (uint r = 0u; r < 6u; r++) F[r] = Ic[i * 21u + SYM6_IDX[r][jt]];\n"
+         "            mo[uint(di) * nd + uint(di)] = F[jt] + M.arm[i];\n"
+         "            float3 lfn = float3(F[0], F[1], F[2]), lfl = float3(F[3], F[4], F[5]);\n"
+         "            int j = int(i);\n"
+         "            while (M.parent[j] >= 0) {\n"
+         "                uint ju = uint(j); uint jtj = M.joint[ju]; int dj = M.dof_off[ju];\n"
+         "                float qj = (jtj <= 5u) ? q[dj] : 0.0f;\n"
+         "                float3 qa = (jtj == 7u) ? float3(q[dj], q[dj+1], q[dj+2]) : float3(0.0f);\n"
+         "                float3 qp = (jtj == 7u) ? float3(q[dj+3], q[dj+4], q[dj+5]) : float3(0.0f);\n"
+         "                float Rj[9]; float3 pj, np, lp;\n"
+         "                link_rel_pose_cs(M, ju, qj, cq[ju], sq[ju], qa, qp, Rj, pj);\n"
+         "                xform_force_m(Rj, pj, lfn, lfl, np, lp);\n"
+         "                lfn = np; lfl = lp;\n"
+         "                j = M.parent[ju]; jtj = M.joint[j]; dj = M.dof_off[j];\n"
+         "                if (jtj <= 5u) {\n"
+         "                    float val = (jtj==0u)?lfn.x:((jtj==1u)?lfn.y:((jtj==2u)?lfn.z:((jtj==3u)?lfl.x:((jtj==4u)?lfl.y:lfl.z))));\n"
+         "                    mo[uint(di)*nd + uint(dj)] = val; mo[uint(dj)*nd + uint(di)] = val;\n"
+         "                } else if (jtj == 7u) {\n"
+         "                    float fv[6] = {lfn.x, lfn.y, lfn.z, lfl.x, lfl.y, lfl.z};\n"
+         "                    for (uint k = 0u; k < 6u; k++) {\n"
+         "                        mo[uint(di)*nd + uint(dj) + k] = fv[k];\n"
+         "                        mo[(uint(dj) + k)*nd + uint(di)] = fv[k];\n"
+         "                    }\n"
+         "                }\n"
+         "            }\n"
+         "        } else if (jt == 7u) {\n"
+         "            for (uint r = 0u; r < 6u; r++)\n"
+         "                for (uint c = 0u; c < 6u; c++)\n"
+         "                    mo[(uint(di)+r)*nd + (uint(di)+c)] = Ic[i*21u + SYM6_IDX[r][c]] + (r==c ? M.arm[i] : 0.0f);\n"
+         "        }\n"
+         "    }\n"
+         "}\n"
+         "\n"
+         "// Zero-stack-spill AoSoA-32 (32-thread coalesced, zero set-aliasing) 1-thread/robot O(N) ABA (nl <= 32)\n"
+         "kernel void rob_aba_t1_32_f32(\n"
+         "    constant GpuRobModel &M [[buffer(0)]],\n"
+         "    const device float *q_all [[buffer(1)]],\n"
+         "    const device float *qd_all [[buffer(2)]],\n"
+         "    const device float *tau_all [[buffer(3)]],\n"
+         "    const device float *fext_all [[buffer(4)]],\n"
+         "    device float *qdd_all [[buffer(5)]],\n"
+         "    device atomic_uint *err_flag [[buffer(6)]],\n"
+         "    constant GpuRobDynP &P [[buffer(7)]],\n"
+         "    device float *ws_all [[buffer(8)]],\n"
+         "    uint gid [[thread_position_in_grid]]) {\n"
+         "    if (gid >= P.b_count) return;\n"
+         "    const uint b = P.b_start + gid;\n"
+         "    const uint nl = M.n_links;\n"
+         "    const uint nd = M.n_dof;\n"
+         "    const device float *q = q_all + ulong(b) * nd;\n"
+         "    const device float *qd = qd_all + ulong(b) * nd;\n"
+         "    const device float *tau = tau_all + ulong(b) * nd;\n"
+         "    uint eb = check_vec_dev(q, nd) | check_vec_dev(qd, nd) | check_vec_dev(tau, nd);\n"
+         "    if (P.has_fext != 0u) eb |= check_vec_dev(fext_all + ulong(b) * nl * 6u, nl * 6u);\n"
+         "    if (eb != 0u) { atomic_fetch_or_explicit(err_flag, eb, memory_order_relaxed); return; }\n"
+         "\n"
+         "    const uint sg_off = gid & 31u;\n"
+         "    const uint sg_g = gid >> 5;\n"
+         "    device float *w_IA  = ws_all + ulong(sg_g) * (49u * nl) * 32u + sg_off;\n"
+         "    device float *w_Uv  = w_IA  + (nl * 21u) * 32u;\n"
+         "    device float *w_v6  = w_Uv  + (nl * 6u) * 32u;\n"
+         "    device float *w_c6  = w_v6  + (nl * 6u) * 32u;\n"
+         "    device float *w_pA  = w_c6  + (nl * 6u) * 32u;\n"
+         "    device float *w_sc4 = w_pA  + (nl * 6u) * 32u;\n"
+         "\n"
+         "    for (uint i = 0u; i < nl; i++) {\n"
+         "        uint jt = M.joint[i]; int d = M.dof_off[i]; int p = M.parent[i];\n"
+         "        float qi = (jt <= 5u) ? q[d] : 0.0f;\n"
+         "        float ci = (jt <= 2u) ? cos(qi) : 1.0f;\n"
+         "        float si = (jt <= 2u) ? sin(qi) : 0.0f;\n"
+         "        w_sc4[(i*4u + 2u) * 32u] = ci;\n"
+         "        w_sc4[(i*4u + 3u) * 32u] = si;\n"
+         "        float3 qa = (jt == 7u) ? float3(q[d], q[d+1], q[d+2]) : float3(0.0f);\n"
+         "        float3 qp = (jt == 7u) ? float3(q[d+3], q[d+4], q[d+5]) : float3(0.0f);\n"
+         "        float Rr[9]; float3 pr;\n"
+         "        link_rel_pose_cs(M, i, qi, ci, si, qa, qp, Rr, pr);\n"
+         "        float3 vjw = float3(0.0f), vju = float3(0.0f);\n"
+         "        if (jt == 0u) vjw.x = qd[d]; else if (jt == 1u) vjw.y = qd[d]; else if (jt == 2u) vjw.z = qd[d];\n"
+         "        else if (jt == 3u) vju.x = qd[d]; else if (jt == 4u) vju.y = qd[d]; else if (jt == 5u) vju.z = qd[d];\n"
+         "        else if (jt == 7u) { vjw = float3(qd[d], qd[d+1], qd[d+2]); vju = float3(qd[d+3], qd[d+4], qd[d+5]); }\n"
+         "        float3 lvw, lvu, lcw, lcu;\n"
+         "        if (p < 0) { lvw = vjw; lvu = vju; lcw = float3(0.0f); lcu = float3(0.0f); }\n"
+         "        else {\n"
+         "            uint pu = uint(p) * 6u;\n"
+         "            float3 vpw = float3(w_v6[(pu)*32u], w_v6[(pu+1u)*32u], w_v6[(pu+2u)*32u]);\n"
+         "            float3 vpu = float3(w_v6[(pu+3u)*32u], w_v6[(pu+4u)*32u], w_v6[(pu+5u)*32u]);\n"
+         "            float3 vxw, vxu;\n"
+         "            xform_motion_m(Rr, pr, vpw, vpu, vxw, vxu);\n"
+         "            lvw = vxw + vjw; lvu = vxu + vju;\n"
+         "            lcw = cross(lvw, vjw); lcu = cross(lvw, vju) + cross(lvu, vjw);\n"
+         "        }\n"
+         "        uint iu = i * 6u;\n"
+         "        w_v6[(iu)*32u]=lvw.x; w_v6[(iu+1u)*32u]=lvw.y; w_v6[(iu+2u)*32u]=lvw.z;\n"
+         "        w_v6[(iu+3u)*32u]=lvu.x; w_v6[(iu+4u)*32u]=lvu.y; w_v6[(iu+5u)*32u]=lvu.z;\n"
+         "        w_c6[(iu)*32u]=lcw.x; w_c6[(iu+1u)*32u]=lcw.y; w_c6[(iu+2u)*32u]=lcw.z;\n"
+         "        w_c6[(iu+3u)*32u]=lcu.x; w_c6[(iu+4u)*32u]=lcu.y; w_c6[(iu+5u)*32u]=lcu.z;\n"
+         "        float Is[21];\n"
+         "        for (uint k = 0u; k < 21u; k++) { Is[k] = M.I_sym[i*21u+k]; w_IA[(i*21u+k)*32u] = Is[k]; }\n"
+         "        float3 Ivn, Ivl;\n"
+         "        sym6_mul_m(Is, lvw, lvu, Ivn, Ivl);\n"
+         "        float3 pn = cross(lvw, Ivn) + cross(lvu, Ivl), pl = cross(lvw, Ivl);\n"
+         "        if (P.has_fext != 0u) {\n"
+         "            const device float *fe = fext_all + ulong(b) * nl * 6u + i * 6u;\n"
+         "            pn -= float3(fe[0], fe[1], fe[2]); pl -= float3(fe[3], fe[4], fe[5]);\n"
+         "        }\n"
+         "        w_pA[(iu)*32u]=pn.x; w_pA[(iu+1u)*32u]=pn.y; w_pA[(iu+2u)*32u]=pn.z;\n"
+         "        w_pA[(iu+3u)*32u]=pl.x; w_pA[(iu+4u)*32u]=pl.y; w_pA[(iu+5u)*32u]=pl.z;\n"
+         "    }\n"
+         "    for (int ii = int(nl) - 1; ii >= 0; ii--) {\n"
+         "        uint i = uint(ii); uint iu = i * 6u; uint jt = M.joint[i]; int d = M.dof_off[i]; int p = M.parent[i];\n"
+         "        float3 pn = float3(w_pA[(iu)*32u], w_pA[(iu+1u)*32u], w_pA[(iu+2u)*32u]);\n"
+         "        float3 pl = float3(w_pA[(iu+3u)*32u], w_pA[(iu+4u)*32u], w_pA[(iu+5u)*32u]);\n"
+         "        if (jt <= 5u) {\n"
+         "            float IA_loc[21], uloc[6];\n"
+         "            for (uint k = 0u; k < 21u; k++) IA_loc[k] = w_IA[(i*21u+k)*32u];\n"
+         "            for (uint r = 0u; r < 6u; r++) { uloc[r] = IA_loc[SYM6_IDX[r][jt]]; w_Uv[(iu+r)*32u] = uloc[r]; }\n"
+         "            float dv = uloc[jt] + M.arm[i];\n"
+         "            if (!isfinite(dv)) { atomic_fetch_or_explicit(err_flag, 1u, memory_order_relaxed); return; }\n"
+         "            if (!(dv > 1.0e-12f)) { atomic_fetch_or_explicit(err_flag, 2u, memory_order_relaxed); return; }\n"
+         "            float inv_d = 1.0f / dv;\n"
+         "            w_sc4[(i*4u+0u)*32u] = inv_d;\n"
+         "            float pj = (jt==0u)?pn.x:((jt==1u)?pn.y:((jt==2u)?pn.z:((jt==3u)?pl.x:((jt==4u)?pl.y:pl.z))));\n"
+         "            float uv = tau[d] - M.damp[i]*qd[d] - pj;\n"
+         "            w_sc4[(i*4u+1u)*32u] = uv;\n"
+         "            if (p >= 0) {\n"
+         "                float Ia[21], io[21], Rr[9]; float3 pr;\n"
+         "                link_rel_pose_cs(M, i, q[d], w_sc4[(i*4u+2u)*32u], w_sc4[(i*4u+3u)*32u],\n"
+         "                                 float3(0.0f), float3(0.0f), Rr, pr);\n"
+         "                uint idx = 0u;\n"
+         "                for (uint r = 0u; r < 6u; r++)\n"
+         "                    for (uint c = r; c < 6u; c++) { Ia[idx] = IA_loc[idx] - uloc[r]*uloc[c]*inv_d; idx++; }\n"
+         "                float3 lcw = float3(w_c6[(iu)*32u], w_c6[(iu+1u)*32u], w_c6[(iu+2u)*32u]);\n"
+         "                float3 lcu = float3(w_c6[(iu+3u)*32u], w_c6[(iu+4u)*32u], w_c6[(iu+5u)*32u]);\n"
+         "                float3 Iacn, Iacl, np, lp;\n"
+         "                sym6_mul_m(Ia, lcw, lcu, Iacn, Iacl);\n"
+         "                float ud = uv * inv_d;\n"
+         "                xform_sym6_out(Rr, pr, Ia, io);\n"
+         "                for (uint k = 0u; k < 21u; k++) w_IA[(uint(p)*21u+k)*32u] += io[k];\n"
+         "                xform_force_m(Rr, pr, pn + Iacn + float3(uloc[0],uloc[1],uloc[2])*ud,\n"
+         "                              pl + Iacl + float3(uloc[3],uloc[4],uloc[5])*ud, np, lp);\n"
+         "                uint pu = uint(p) * 6u;\n"
+         "                w_pA[(pu)*32u]+=np.x; w_pA[(pu+1u)*32u]+=np.y; w_pA[(pu+2u)*32u]+=np.z;\n"
+         "                w_pA[(pu+3u)*32u]+=lp.x; w_pA[(pu+4u)*32u]+=lp.y; w_pA[(pu+5u)*32u]+=lp.z;\n"
+         "            }\n"
+         "        } else if (jt == 6u && p >= 0) {\n"
+         "            float IA_loc[21], io[21], Rr[9]; float3 pr, Iacn, Iacl, np, lp;\n"
+         "            link_rel_pose_cs(M, i, 0.0f, 1.0f, 0.0f, float3(0.0f), float3(0.0f), Rr, pr);\n"
+         "            for (uint k = 0u; k < 21u; k++) IA_loc[k] = w_IA[(i*21u+k)*32u];\n"
+         "            float3 lcw = float3(w_c6[(iu)*32u], w_c6[(iu+1u)*32u], w_c6[(iu+2u)*32u]);\n"
+         "            float3 lcu = float3(w_c6[(iu+3u)*32u], w_c6[(iu+4u)*32u], w_c6[(iu+5u)*32u]);\n"
+         "            sym6_mul_m(IA_loc, lcw, lcu, Iacn, Iacl);\n"
+         "            xform_sym6_out(Rr, pr, IA_loc, io);\n"
+         "            for (uint k = 0u; k < 21u; k++) w_IA[(uint(p)*21u+k)*32u] += io[k];\n"
+         "            xform_force_m(Rr, pr, pn + Iacn, pl + Iacl, np, lp);\n"
+         "            uint pu = uint(p) * 6u;\n"
+         "            w_pA[(pu)*32u]+=np.x; w_pA[(pu+1u)*32u]+=np.y; w_pA[(pu+2u)*32u]+=np.z;\n"
+         "            w_pA[(pu+3u)*32u]+=lp.x; w_pA[(pu+4u)*32u]+=lp.y; w_pA[(pu+5u)*32u]+=lp.z;\n"
+         "        }\n"
+         "    }\n"
+         "    device float *qdd_o = qdd_all + ulong(b) * nd;\n"
+         "    const float3 a0u = float3(-M.grav[0], -M.grav[1], -M.grav[2]);\n"
+         "    for (uint i = 0u; i < nl; i++) {\n"
+         "        uint iu = i * 6u; uint jt = M.joint[i]; int d = M.dof_off[i]; int p = M.parent[i];\n"
+         "        float qi = (jt <= 5u) ? q[d] : 0.0f;\n"
+         "        float3 qa = (jt == 7u) ? float3(q[d], q[d+1], q[d+2]) : float3(0.0f);\n"
+         "        float3 qp = (jt == 7u) ? float3(q[d+3], q[d+4], q[d+5]) : float3(0.0f);\n"
+         "        float Rr[9]; float3 pr, apw, apu;\n"
+         "        link_rel_pose_cs(M, i, qi, w_sc4[(i*4u+2u)*32u], w_sc4[(i*4u+3u)*32u], qa, qp, Rr, pr);\n"
+         "        if (p < 0) xform_motion_m(Rr, pr, float3(0.0f), a0u, apw, apu);\n"
+         "        else {\n"
+         "            uint pu = uint(p) * 6u;\n"
+         "            float3 awp = float3(w_v6[(pu)*32u], w_v6[(pu+1u)*32u], w_v6[(pu+2u)*32u]);\n"
+         "            float3 aup = float3(w_v6[(pu+3u)*32u], w_v6[(pu+4u)*32u], w_v6[(pu+5u)*32u]);\n"
+         "            xform_motion_m(Rr, pr, awp, aup, apw, apu);\n"
+         "            apw += float3(w_c6[(iu)*32u], w_c6[(iu+1u)*32u], w_c6[(iu+2u)*32u]);\n"
+         "            apu += float3(w_c6[(iu+3u)*32u], w_c6[(iu+4u)*32u], w_c6[(iu+5u)*32u]);\n"
+         "        }\n"
+         "        if (jt <= 5u) {\n"
+         "            float dot_u = w_Uv[(iu)*32u]*apw.x + w_Uv[(iu+1u)*32u]*apw.y +\n"
+         "                          w_Uv[(iu+2u)*32u]*apw.z + w_Uv[(iu+3u)*32u]*apu.x +\n"
+         "                          w_Uv[(iu+4u)*32u]*apu.y + w_Uv[(iu+5u)*32u]*apu.z;\n"
+         "            float qdd_i = (w_sc4[(i*4u+1u)*32u] - dot_u) * w_sc4[(i*4u+0u)*32u];\n"
+         "            if (!isfinite(qdd_i)) atomic_fetch_or_explicit(err_flag, 1u, memory_order_relaxed);\n"
+         "            qdd_o[d] = qdd_i;\n"
+         "            if (jt==0u) apw.x+=qdd_i; else if(jt==1u) apw.y+=qdd_i; else if(jt==2u) apw.z+=qdd_i;\n"
+         "            else if(jt==3u) apu.x+=qdd_i; else if(jt==4u) apu.y+=qdd_i; else apu.z+=qdd_i;\n"
+         "        } else if (jt == 7u) {\n"
+         "            float IA_loc[21], IA_reg[21];\n"
+         "            for (uint k = 0u; k < 21u; k++) { IA_loc[k] = w_IA[(i*21u+k)*32u]; IA_reg[k] = IA_loc[k]; }\n"
+         "            IA_reg[0]+=M.arm[i]; IA_reg[6]+=M.arm[i]; IA_reg[11]+=M.arm[i];\n"
+         "            IA_reg[15]+=M.arm[i]; IA_reg[18]+=M.arm[i]; IA_reg[20]+=M.arm[i];\n"
+         "            float3 IAapn, IAapl; sym6_mul_m(IA_loc, apw, apu, IAapn, IAapl);\n"
+         "            float rhs[6] = {\n"
+         "                tau[d+0]-M.damp[i]*qd[d+0]-w_pA[(iu+0u)*32u]-IAapn.x,\n"
+         "                tau[d+1]-M.damp[i]*qd[d+1]-w_pA[(iu+1u)*32u]-IAapn.y,\n"
+         "                tau[d+2]-M.damp[i]*qd[d+2]-w_pA[(iu+2u)*32u]-IAapn.z,\n"
+         "                tau[d+3]-M.damp[i]*qd[d+3]-w_pA[(iu+3u)*32u]-IAapl.x,\n"
+         "                tau[d+4]-M.damp[i]*qd[d+4]-w_pA[(iu+4u)*32u]-IAapl.y,\n"
+         "                tau[d+5]-M.damp[i]*qd[d+5]-w_pA[(iu+5u)*32u]-IAapl.z\n"
+         "            };\n"
+         "            float qdd_f[6];\n"
+         "            if (!chol6_solve_m(IA_reg, rhs, qdd_f)) {\n"
+         "                atomic_fetch_or_explicit(err_flag, 2u, memory_order_relaxed);\n"
+         "                return;\n"
+         "            }\n"
+         "            for (uint k = 0u; k < 6u; k++) {\n"
+         "                if (!isfinite(qdd_f[k])) atomic_fetch_or_explicit(err_flag, 1u, memory_order_relaxed);\n"
+         "                qdd_o[d + int(k)] = qdd_f[k];\n"
+         "            }\n"
+         "            apw += float3(qdd_f[0], qdd_f[1], qdd_f[2]);\n"
+         "            apu += float3(qdd_f[3], qdd_f[4], qdd_f[5]);\n"
+         "        }\n"
+         "        w_v6[(iu)*32u]=apw.x; w_v6[(iu+1u)*32u]=apw.y; w_v6[(iu+2u)*32u]=apw.z;\n"
+         "        w_v6[(iu+3u)*32u]=apu.x; w_v6[(iu+4u)*32u]=apu.y; w_v6[(iu+5u)*32u]=apu.z;\n"
          "    }\n"
          "}\n";
 }
@@ -3551,10 +4046,1031 @@ static NSString *robotics_metal_source_part2(void)
          "}\n";
 }
 
+static NSString *robotics_metal_source_part3(void)
+{
+    return
+        @"// ---------------------------------------------------------------------------\n"
+         "// Fast 1-Thread-Per-Robot FK-First Coalesced-SoA Contact Rollout (nl,nd<=32)\n"
+         "// ---------------------------------------------------------------------------\n"
+         "\n"
+         "kernel void rob_step_contact_t1_f32(\n"
+         "    constant GpuRobModel &M [[buffer(0)]],\n"
+         "    const device float *q_in_all [[buffer(1)]],\n"
+         "    const device float *qd_in_all [[buffer(2)]],\n"
+         "    const device float *tau_all [[buffer(3)]],\n"
+         "    const device float *hf_heights [[buffer(4)]],\n"
+         "    device float *q_out_all [[buffer(5)]],\n"
+         "    device float *qd_out_all [[buffer(6)]],\n"
+         "    device float *lam_out_all [[buffer(7)]],\n"
+         "    device uint *act_out_all [[buffer(8)]],\n"
+         "    device float *ws_all [[buffer(9)]],\n"
+         "    device atomic_uint *err_flag [[buffer(10)]],\n"
+         "    constant GpuRobContactP &P [[buffer(11)]],\n"
+         "    uint gid [[thread_position_in_grid]]) {\n"
+         "    if (gid >= P.b_count) return;\n"
+         "    const uint b = P.b_start + gid;\n"
+         "    const uint S = P.b_count;\n"
+         "    const uint nl = M.n_links;\n"
+         "    const uint nd = M.n_dof;\n"
+         "    const uint ns = P.n_spheres;\n"
+         "    const uint ns3 = ns * 3u;\n"
+         "    const device float *q_in = q_in_all + ulong(b) * nd;\n"
+         "    const device float *qd_in = qd_in_all + ulong(b) * nd;\n"
+         "    const device float *tau_in = tau_all + ulong(b) * nd;\n"
+         "    uint eb = check_vec_dev(q_in, nd) | check_vec_dev(qd_in, nd) | check_vec_dev(tau_in, nd);\n"
+         "    if (eb != 0u) { atomic_fetch_or_explicit(err_flag, eb, memory_order_relaxed); return; }\n"
+         "\n"
+         "    // AoSoA-32 coalesced, zero cache-set aliasing device workspace for Mat/Jc/Y/W\n"
+         "    const uint sg_off = gid & 31u;\n"
+         "    const uint sg_g = gid >> 5;\n"
+         "    const uint per_env = nd * nd + 2u * ns3 * nd + ns3 * ns3;\n"
+         "    device float *ws_M  = ws_all + ulong(sg_g) * per_env * 32u + sg_off;\n"
+         "    device float *ws_Jc = ws_M  + (nd * nd) * 32u;\n"
+         "    device float *ws_Y  = ws_Jc + (ns3 * nd) * 32u;\n"
+         "    device float *ws_W  = ws_Y  + (ns3 * nd) * 32u;\n"
+         "\n"
+         "    float q_cur[32], qd_cur[32], qd_star[32];\n"
+         "    for (uint d = 0u; d < nd; d++) {\n"
+         "        q_cur[d] = q_in[d];\n"
+         "        qd_cur[d] = qd_in[d];\n"
+         "    }\n"
+         "\n"
+         "    float Rw[32 * 9u];\n"
+         "    float3 pw[32], vw[32], vu[32], auxw[32], auxu[32], pAn[32], pAl[32];\n"
+         "    float IA[32 * 21u], cq[32], sq[32];\n"
+         "    const float3 a0u = float3(-M.grav[0], -M.grav[1], -M.grav[2]);\n"
+         "    uint last_n_act = 0u;\n"
+         "\n"
+         "    for (uint step = 0u; step < P.n_steps; step++) {\n"
+         "        // 1. World FK + Velocities (cache cos/sin once per step!)\n"
+         "        for (uint i = 0u; i < nl; i++) {\n"
+         "            uint jt = M.joint[i]; int d = M.dof_off[i]; int p = M.parent[i];\n"
+         "            float qi = (jt <= 5u) ? q_cur[d] : 0.0f;\n"
+         "            float ci = (jt <= 2u) ? cos(qi) : 1.0f;\n"
+         "            float si = (jt <= 2u) ? sin(qi) : 0.0f;\n"
+         "            cq[i] = ci; sq[i] = si;\n"
+         "            float3 qa = (jt == 7u) ? float3(q_cur[d], q_cur[d+1], q_cur[d+2]) : float3(0.0f);\n"
+         "            float3 qp = (jt == 7u) ? float3(q_cur[d+3], q_cur[d+4], q_cur[d+5]) : float3(0.0f);\n"
+         "            float Rr[9], Rwi[9]; float3 pr, pwi;\n"
+         "            link_rel_pose_cs(M, i, qi, ci, si, qa, qp, Rr, pr);\n"
+         "            if (p < 0) {\n"
+         "                for (uint k = 0u; k < 9u; k++) Rwi[k] = Rr[k];\n"
+         "                pwi = pr;\n"
+         "            } else {\n"
+         "                float Rp[9]; for (uint k = 0u; k < 9u; k++) Rp[k] = Rw[uint(p)*9u+k];\n"
+         "                m3_mul(Rp, Rr, Rwi);\n"
+         "                pwi = pw[p] + m3_mul_v(Rp, pr);\n"
+         "            }\n"
+         "            for (uint k = 0u; k < 9u; k++) Rw[i*9u+k] = Rwi[k];\n"
+         "            pw[i] = pwi;\n"
+         "\n"
+         "            float3 vjw = float3(0.0f), vju = float3(0.0f);\n"
+         "            if (jt == 0u) vjw.x = qd_cur[d]; else if (jt == 1u) vjw.y = qd_cur[d]; else if (jt == 2u) vjw.z = qd_cur[d];\n"
+         "            else if (jt == 3u) vju.x = qd_cur[d]; else if (jt == 4u) vju.y = qd_cur[d]; else if (jt == 5u) vju.z = qd_cur[d];\n"
+         "            else if (jt == 7u) { vjw = float3(qd_cur[d],qd_cur[d+1],qd_cur[d+2]); vju = float3(qd_cur[d+3],qd_cur[d+4],qd_cur[d+5]); }\n"
+         "            float3 lvw, lvu, lcw, lcu;\n"
+         "            if (p < 0) { lvw = vjw; lvu = vju; lcw = float3(0.0f); lcu = float3(0.0f); }\n"
+         "            else {\n"
+         "                float3 vxw, vxu;\n"
+         "                xform_motion_m(Rr, pr, vw[p], vu[p], vxw, vxu);\n"
+         "                lvw = vxw + vjw; lvu = vxu + vju;\n"
+         "                lcw = cross(lvw, vjw); lcu = cross(lvw, vju) + cross(lvu, vjw);\n"
+         "            }\n"
+         "            vw[i] = lvw; vu[i] = lvu; auxw[i] = lcw; auxu[i] = lcu;\n"
+         "            for (uint k = 0u; k < 21u; k++) IA[i*21u+k] = M.I_sym[i*21u+k];\n"
+         "        }\n"
+         "\n"
+         "        // 2. Contact Detection + Immediate AoSoA-32 Jacobian Jc\n"
+         "        uint n_act = 0u;\n"
+         "        ulong act_idx_pk = 0ull;\n"
+         "        float act_phi[8], act_mu[8];\n"
+         "        for (uint s = 0u; s < ns; s++) {\n"
+         "            uint li = P.sp_link[s];\n"
+         "            float Rl[9]; for (uint k = 0u; k < 9u; k++) Rl[k] = Rw[li*9u+k];\n"
+         "            float3 pc = pw[li] + m3_mul_v(Rl, float3(P.sp_pos[s*4u], P.sp_pos[s*4u+1u], P.sp_pos[s*4u+2u]));\n"
+         "            float phi = 0.0f; float3 nc, pk;\n"
+         "            uint teb = eval_terrain_m(P, hf_heights, pc, P.sp_rad[s], phi, nc, pk);\n"
+         "            if (teb != 0u) { atomic_fetch_or_explicit(err_flag, teb, memory_order_relaxed); return; }\n"
+         "            if (phi <= P.margin) {\n"
+         "                float3 t1, t2; make_tangent_m(nc, t1, t2);\n"
+         "                uint r0 = n_act * 3u;\n"
+         "                for (uint d = 0u; d < nd; d++) {\n"
+         "                    ws_Jc[((r0+0u)*nd + d) * 32u] = 0.0f;\n"
+         "                    ws_Jc[((r0+1u)*nd + d) * 32u] = 0.0f;\n"
+         "                    ws_Jc[((r0+2u)*nd + d) * 32u] = 0.0f;\n"
+         "                }\n"
+         "                int cur = int(li);\n"
+         "                while (cur >= 0) {\n"
+         "                    uint k = uint(cur); uint jtk = M.joint[k]; int dk = M.dof_off[k];\n"
+         "                    float3 pwk = pw[k];\n"
+         "                    if (jtk <= 2u) {\n"
+         "                        float3 aw_v = float3(Rw[k*9u+jtk], Rw[k*9u+3u+jtk], Rw[k*9u+6u+jtk]);\n"
+         "                        float3 vl = cross(aw_v, pk - pwk);\n"
+         "                        ws_Jc[((r0+0u)*nd + uint(dk)) * 32u] = dot(nc, vl);\n"
+         "                        ws_Jc[((r0+1u)*nd + uint(dk)) * 32u] = dot(t1, vl);\n"
+         "                        ws_Jc[((r0+2u)*nd + uint(dk)) * 32u] = dot(t2, vl);\n"
+         "                    } else if (jtk <= 5u) {\n"
+         "                        uint ax = jtk - 3u;\n"
+         "                        float3 vl = float3(Rw[k*9u+ax], Rw[k*9u+3u+ax], Rw[k*9u+6u+ax]);\n"
+         "                        ws_Jc[((r0+0u)*nd + uint(dk)) * 32u] = dot(nc, vl);\n"
+         "                        ws_Jc[((r0+1u)*nd + uint(dk)) * 32u] = dot(t1, vl);\n"
+         "                        ws_Jc[((r0+2u)*nd + uint(dk)) * 32u] = dot(t2, vl);\n"
+         "                    } else if (jtk == 7u) {\n"
+         "                        float3 rv = pk - pwk;\n"
+         "                        for (uint ax = 0u; ax < 3u; ax++) {\n"
+         "                            float3 col = float3(Rw[k*9u+ax], Rw[k*9u+3u+ax], Rw[k*9u+6u+ax]);\n"
+         "                            float3 vl = cross(col, rv);\n"
+         "                            uint ca = uint(dk) + ax, cl = uint(dk) + 3u + ax;\n"
+         "                            ws_Jc[((r0+0u)*nd + ca) * 32u] = dot(nc, vl);\n"
+         "                            ws_Jc[((r0+1u)*nd + ca) * 32u] = dot(t1, vl);\n"
+         "                            ws_Jc[((r0+2u)*nd + ca) * 32u] = dot(t2, vl);\n"
+         "                            ws_Jc[((r0+0u)*nd + cl) * 32u] = dot(nc, col);\n"
+         "                            ws_Jc[((r0+1u)*nd + cl) * 32u] = dot(t1, col);\n"
+         "                            ws_Jc[((r0+2u)*nd + cl) * 32u] = dot(t2, col);\n"
+         "                        }\n"
+         "                    }\n"
+         "                    cur = M.parent[k];\n"
+         "                }\n"
+         "                act_idx_pk |= (ulong(s & 15u) << (n_act * 4u));\n"
+         "                act_phi[n_act] = phi; act_mu[n_act] = P.sp_mu[s];\n"
+         "                n_act++;\n"
+         "            }\n"
+         "        }\n"
+         "\n"
+         "        float lam_cur[24];\n"
+         "        if (n_act == 0u) {\n"
+         "            // Fast O(N) ABA (no M, no Cholesky, no Delassus!)\n"
+         "            float Uv[32 * 6u], inv_piv[32], u_val[32];\n"
+         "            for (uint i = 0u; i < nl; i++) {\n"
+         "                float Is[21]; for (uint k = 0u; k < 21u; k++) Is[k] = M.I_sym[i*21u+k];\n"
+         "                float3 Ivn, Ivl; sym6_mul_m(Is, vw[i], vu[i], Ivn, Ivl);\n"
+         "                pAn[i] = cross(vw[i], Ivn) + cross(vu[i], Ivl);\n"
+         "                pAl[i] = cross(vw[i], Ivl);\n"
+         "            }\n"
+         "            for (int ii = int(nl) - 1; ii >= 0; ii--) {\n"
+         "                uint i = uint(ii); uint jt = M.joint[i]; int d = M.dof_off[i]; int p = M.parent[i];\n"
+         "                float3 pn = pAn[i], pl = pAl[i];\n"
+         "                if (jt <= 5u) {\n"
+         "                    float uloc[6];\n"
+         "                    for (uint r = 0u; r < 6u; r++) { uloc[r] = IA[i*21u + SYM6_IDX[r][jt]]; Uv[i*6u+r] = uloc[r]; }\n"
+         "                    float dv = uloc[jt] + M.arm[i];\n"
+         "                    if (!isfinite(dv)) { atomic_fetch_or_explicit(err_flag, 1u, memory_order_relaxed); return; }\n"
+         "                    if (!(dv > 1.0e-12f)) { atomic_fetch_or_explicit(err_flag, 2u, memory_order_relaxed); return; }\n"
+         "                    float inv_d = 1.0f / dv;\n"
+         "                    inv_piv[i] = inv_d;\n"
+         "                    float pj = (jt==0u)?pn.x:((jt==1u)?pn.y:((jt==2u)?pn.z:((jt==3u)?pl.x:((jt==4u)?pl.y:pl.z))));\n"
+         "                    float uv = tau_in[d] - M.damp[i]*qd_cur[d] - pj;\n"
+         "                    u_val[i] = uv;\n"
+         "                    if (p >= 0) {\n"
+         "                        float Ia[21], io[21], Rr[9]; float3 pr;\n"
+         "                        link_rel_pose_cs(M, i, q_cur[d], cq[i], sq[i], float3(0.0f), float3(0.0f), Rr, pr);\n"
+         "                        uint idx = 0u;\n"
+         "                        for (uint r = 0u; r < 6u; r++) for (uint c = r; c < 6u; c++) { Ia[idx] = IA[i*21u+idx] - uloc[r]*uloc[c]*inv_d; idx++; }\n"
+         "                        float3 Iacn, Iacl, np, lp;\n"
+         "                        sym6_mul_m(Ia, auxw[i], auxu[i], Iacn, Iacl);\n"
+         "                        float ud = uv * inv_d;\n"
+         "                        xform_sym6_out(Rr, pr, Ia, io);\n"
+         "                        for (uint k = 0u; k < 21u; k++) IA[uint(p)*21u+k] += io[k];\n"
+         "                        xform_force_m(Rr, pr, pn + Iacn + float3(uloc[0],uloc[1],uloc[2])*ud,\n"
+         "                                      pl + Iacl + float3(uloc[3],uloc[4],uloc[5])*ud, np, lp);\n"
+         "                        pAn[p] += np; pAl[p] += lp;\n"
+         "                    }\n"
+         "                } else if (jt == 6u && p >= 0) {\n"
+         "                    float IA_loc[21], io[21], Rr[9]; float3 pr, Iacn, Iacl, np, lp;\n"
+         "                    link_rel_pose_cs(M, i, 0.0f, 1.0f, 0.0f, float3(0.0f), float3(0.0f), Rr, pr);\n"
+         "                    for (uint k = 0u; k < 21u; k++) IA_loc[k] = IA[i*21u+k];\n"
+         "                    sym6_mul_m(IA_loc, auxw[i], auxu[i], Iacn, Iacl);\n"
+         "                    xform_sym6_out(Rr, pr, IA_loc, io);\n"
+         "                    for (uint k = 0u; k < 21u; k++) IA[uint(p)*21u+k] += io[k];\n"
+         "                    xform_force_m(Rr, pr, pn + Iacn, pl + Iacl, np, lp);\n"
+         "                    pAn[p] += np; pAl[p] += lp;\n"
+         "                }\n"
+         "            }\n"
+         "            for (uint i = 0u; i < nl; i++) {\n"
+         "                uint jt = M.joint[i]; int d = M.dof_off[i]; int p = M.parent[i];\n"
+         "                float qi = (jt <= 5u) ? q_cur[d] : 0.0f;\n"
+         "                float3 qa = (jt == 7u) ? float3(q_cur[d],q_cur[d+1],q_cur[d+2]) : float3(0.0f);\n"
+         "                float3 qp = (jt == 7u) ? float3(q_cur[d+3],q_cur[d+4],q_cur[d+5]) : float3(0.0f);\n"
+         "                float Rr[9]; float3 pr, apw, apu;\n"
+         "                link_rel_pose_cs(M, i, qi, cq[i], sq[i], qa, qp, Rr, pr);\n"
+         "                if (p < 0) xform_motion_m(Rr, pr, float3(0.0f), a0u, apw, apu);\n"
+         "                else { xform_motion_m(Rr, pr, vw[p], vu[p], apw, apu); apw += auxw[i]; apu += auxu[i]; }\n"
+         "                if (jt <= 5u) {\n"
+         "                    float du = Uv[i*6u]*apw.x+Uv[i*6u+1u]*apw.y+Uv[i*6u+2u]*apw.z+Uv[i*6u+3u]*apu.x+Uv[i*6u+4u]*apu.y+Uv[i*6u+5u]*apu.z;\n"
+         "                    float qdd_i = (u_val[i] - du) * inv_piv[i];\n"
+         "                    float qdn = qd_cur[d] + P.dt * qdd_i;\n"
+         "                    if (!isfinite(qdn)) { atomic_fetch_or_explicit(err_flag, 1u, memory_order_relaxed); return; }\n"
+         "                    qd_cur[d] = qdn;\n"
+         "                    if (jt==0u) apw.x+=qdd_i; else if(jt==1u) apw.y+=qdd_i; else if(jt==2u) apw.z+=qdd_i;\n"
+         "                    else if(jt==3u) apu.x+=qdd_i; else if(jt==4u) apu.y+=qdd_i; else apu.z+=qdd_i;\n"
+         "                } else if (jt == 7u) {\n"
+         "                    float IA_loc[21], IA_reg[21];\n"
+         "                    for (uint k=0u;k<21u;k++) { IA_loc[k]=IA[i*21u+k]; IA_reg[k]=IA_loc[k]; }\n"
+         "                    IA_reg[0]+=M.arm[i]; IA_reg[6]+=M.arm[i]; IA_reg[11]+=M.arm[i];\n"
+         "                    IA_reg[15]+=M.arm[i]; IA_reg[18]+=M.arm[i]; IA_reg[20]+=M.arm[i];\n"
+         "                    float3 IAapn, IAapl; sym6_mul_m(IA_loc, apw, apu, IAapn, IAapl);\n"
+         "                    float rhs6[6] = {\n"
+         "                        tau_in[d+0]-M.damp[i]*qd_cur[d+0]-pAn[i].x-IAapn.x,\n"
+         "                        tau_in[d+1]-M.damp[i]*qd_cur[d+1]-pAn[i].y-IAapn.y,\n"
+         "                        tau_in[d+2]-M.damp[i]*qd_cur[d+2]-pAn[i].z-IAapn.z,\n"
+         "                        tau_in[d+3]-M.damp[i]*qd_cur[d+3]-pAl[i].x-IAapl.x,\n"
+         "                        tau_in[d+4]-M.damp[i]*qd_cur[d+4]-pAl[i].y-IAapl.y,\n"
+         "                        tau_in[d+5]-M.damp[i]*qd_cur[d+5]-pAl[i].z-IAapl.z\n"
+         "                    };\n"
+         "                    float qdd_f[6];\n"
+         "                    if (!chol6_solve_m(IA_reg, rhs6, qdd_f)) { atomic_fetch_or_explicit(err_flag, 2u, memory_order_relaxed); return; }\n"
+         "                    for (uint k = 0u; k < 6u; k++) {\n"
+         "                        float qdn = qd_cur[d+int(k)] + P.dt * qdd_f[k];\n"
+         "                        if (!isfinite(qdn)) { atomic_fetch_or_explicit(err_flag, 1u, memory_order_relaxed); return; }\n"
+         "                        qd_cur[d+int(k)] = qdn;\n"
+         "                    }\n"
+         "                    apw += float3(qdd_f[0],qdd_f[1],qdd_f[2]); apu += float3(qdd_f[3],qdd_f[4],qdd_f[5]);\n"
+         "                }\n"
+         "                vw[i] = apw; vu[i] = apu;\n"
+         "            }\n"
+         "        } else {\n"
+         "            // Active contacts: SINGLE fused RNEA(0) + CRBA + In-Place AoSoA-32 Cholesky!\n"
+         "            for (uint i = 0u; i < nl; i++) {\n"
+         "                uint jt = M.joint[i]; int d = M.dof_off[i]; int p = M.parent[i];\n"
+         "                float qi = (jt <= 5u) ? q_cur[d] : 0.0f;\n"
+         "                float3 qa = (jt == 7u) ? float3(q_cur[d],q_cur[d+1],q_cur[d+2]) : float3(0.0f);\n"
+         "                float3 qp = (jt == 7u) ? float3(q_cur[d+3],q_cur[d+4],q_cur[d+5]) : float3(0.0f);\n"
+         "                float Rr[9]; float3 pr, law, lau;\n"
+         "                link_rel_pose_cs(M, i, qi, cq[i], sq[i], qa, qp, Rr, pr);\n"
+         "                if (p < 0) xform_motion_m(Rr, pr, float3(0.0f), a0u, law, lau);\n"
+         "                else {\n"
+         "                    xform_motion_m(Rr, pr, auxw[p], auxu[p], law, lau);\n"
+         "                    law += auxw[i]; lau += auxu[i];\n"
+         "                }\n"
+         "                auxw[i] = law; auxu[i] = lau;\n"
+         "                float Is[21]; for (uint k = 0u; k < 21u; k++) Is[k] = M.I_sym[i*21u+k];\n"
+         "                float3 Ian, Ial, Ivn, Ivl;\n"
+         "                sym6_mul_m(Is, law, lau, Ian, Ial);\n"
+         "                sym6_mul_m(Is, vw[i], vu[i], Ivn, Ivl);\n"
+         "                pAn[i] = Ian + cross(vw[i], Ivn) + cross(vu[i], Ivl);\n"
+         "                pAl[i] = Ial + cross(vw[i], Ivl);\n"
+         "            }\n"
+         "            float tmp_v[32];\n"
+         "            for (int ii = int(nl) - 1; ii >= 0; ii--) {\n"
+         "                uint i = uint(ii); uint jt = M.joint[i]; int d = M.dof_off[i]; int p = M.parent[i];\n"
+         "                float3 fn = pAn[i], fl = pAl[i];\n"
+         "                if (jt <= 5u) {\n"
+         "                    float fj = (jt==0u)?fn.x:((jt==1u)?fn.y:((jt==2u)?fn.z:((jt==3u)?fl.x:((jt==4u)?fl.y:fl.z))));\n"
+         "                    tmp_v[d] = tau_in[d] - (fj + M.damp[i]*qd_cur[d]);\n"
+         "                } else if (jt == 7u) {\n"
+         "                    tmp_v[d+0]=tau_in[d+0]-(fn.x+M.damp[i]*qd_cur[d+0]); tmp_v[d+1]=tau_in[d+1]-(fn.y+M.damp[i]*qd_cur[d+1]);\n"
+         "                    tmp_v[d+2]=tau_in[d+2]-(fn.z+M.damp[i]*qd_cur[d+2]); tmp_v[d+3]=tau_in[d+3]-(fl.x+M.damp[i]*qd_cur[d+3]);\n"
+         "                    tmp_v[d+4]=tau_in[d+4]-(fl.y+M.damp[i]*qd_cur[d+4]); tmp_v[d+5]=tau_in[d+5]-(fl.z+M.damp[i]*qd_cur[d+5]);\n"
+         "                }\n"
+         "                if (p >= 0) {\n"
+         "                    float qi = (jt <= 5u) ? q_cur[d] : 0.0f;\n"
+         "                    float3 qa = (jt == 7u) ? float3(q_cur[d],q_cur[d+1],q_cur[d+2]) : float3(0.0f);\n"
+         "                    float3 qp = (jt == 7u) ? float3(q_cur[d+3],q_cur[d+4],q_cur[d+5]) : float3(0.0f);\n"
+         "                    float Rr[9], ic[21], io[21]; float3 pr, np, lp;\n"
+         "                    link_rel_pose_cs(M, i, qi, cq[i], sq[i], qa, qp, Rr, pr);\n"
+         "                    xform_force_m(Rr, pr, fn, fl, np, lp);\n"
+         "                    pAn[p] += np; pAl[p] += lp;\n"
+         "                    for (uint k = 0u; k < 21u; k++) ic[k] = IA[i*21u+k];\n"
+         "                    xform_sym6_out(Rr, pr, ic, io);\n"
+         "                    for (uint k = 0u; k < 21u; k++) IA[uint(p)*21u+k] += io[k];\n"
+         "                }\n"
+         "            }\n"
+         "            const uint nc3 = n_act * 3u;\n"
+         "            for (uint k = 0u; k < nd * nd; k++) ws_M[k * 32u] = 0.0f;\n"
+         "            for (uint i = 0u; i < nl; i++) {\n"
+         "                uint jt = M.joint[i]; int di = M.dof_off[i];\n"
+         "                if (jt <= 5u) {\n"
+         "                    float F[6]; for (uint r = 0u; r < 6u; r++) F[r] = IA[i*21u + SYM6_IDX[r][jt]];\n"
+         "                    ws_M[(uint(di)*nd + uint(di)) * 32u] = F[jt] + M.arm[i];\n"
+         "                    float3 fn = float3(F[0],F[1],F[2]), fl = float3(F[3],F[4],F[5]);\n"
+         "                    int j = int(i);\n"
+         "                    while (M.parent[j] >= 0) {\n"
+         "                        uint ju = uint(j); uint jtj = M.joint[ju]; int dj = M.dof_off[ju];\n"
+         "                        float qj = (jtj <= 5u) ? q_cur[dj] : 0.0f;\n"
+         "                        float3 qa = (jtj == 7u) ? float3(q_cur[dj],q_cur[dj+1],q_cur[dj+2]) : float3(0.0f);\n"
+         "                        float3 qp = (jtj == 7u) ? float3(q_cur[dj+3],q_cur[dj+4],q_cur[dj+5]) : float3(0.0f);\n"
+         "                        float Rj[9]; float3 pj, np, lp;\n"
+         "                        link_rel_pose_cs(M, ju, qj, cq[ju], sq[ju], qa, qp, Rj, pj);\n"
+         "                        xform_force_m(Rj, pj, fn, fl, np, lp); fn = np; fl = lp;\n"
+         "                        j = M.parent[ju]; jtj = M.joint[j]; dj = M.dof_off[j];\n"
+         "                        if (jtj <= 5u) {\n"
+         "                            float val = (jtj==0u)?fn.x:((jtj==1u)?fn.y:((jtj==2u)?fn.z:((jtj==3u)?fl.x:((jtj==4u)?fl.y:fl.z))));\n"
+         "                            ws_M[(uint(di)*nd + uint(dj)) * 32u] = val;\n"
+         "                            ws_M[(uint(dj)*nd + uint(di)) * 32u] = val;\n"
+         "                        } else if (jtj == 7u) {\n"
+         "                            float fv[6] = {fn.x,fn.y,fn.z,fl.x,fl.y,fl.z};\n"
+         "                            for (uint k = 0u; k < 6u; k++) {\n"
+         "                                ws_M[(uint(di)*nd + uint(dj) + k) * 32u] = fv[k];\n"
+         "                                ws_M[((uint(dj) + k)*nd + uint(di)) * 32u] = fv[k];\n"
+         "                            }\n"
+         "                        }\n"
+         "                    }\n"
+         "                } else if (jt == 7u) {\n"
+         "                    for (uint r = 0u; r < 6u; r++)\n"
+         "                        for (uint c = 0u; c < 6u; c++)\n"
+         "                            ws_M[((uint(di)+r)*nd + (uint(di)+c)) * 32u] =\n"
+         "                                IA[i*21u + SYM6_IDX[r][c]] + (r==c ? M.arm[i] : 0.0f);\n"
+         "                }\n"
+         "            }\n"
+         "            // In-place AoSoA-32 Cholesky (store 1/L_ii on diagonal!)\n"
+         "            for (uint i = 0u; i < nd; i++) {\n"
+         "                for (uint j = 0u; j < i; j++) {\n"
+         "                    float s = ws_M[(i*nd + j) * 32u];\n"
+         "                    for (uint k = 0u; k < j; k++)\n"
+         "                        s -= ws_M[(i*nd + k) * 32u] * ws_M[(j*nd + k) * 32u];\n"
+         "                    ws_M[(i*nd + j) * 32u] = s * ws_M[(j*nd + j) * 32u];\n"
+         "                }\n"
+         "                float diag = ws_M[(i*nd + i) * 32u];\n"
+         "                for (uint k = 0u; k < i; k++) {\n"
+         "                    float v = ws_M[(i*nd + k) * 32u]; diag -= v * v;\n"
+         "                }\n"
+         "                if (!(diag > 1.0e-12f) || !isfinite(diag)) {\n"
+         "                    atomic_fetch_or_explicit(err_flag, 2u, memory_order_relaxed); return;\n"
+         "                }\n"
+         "                ws_M[(i*nd + i) * 32u] = 1.0f / sqrt(diag);\n"
+         "            }\n"
+         "            // Unconstrained qdd = L^{-T} L^{-1} (tau - bias) -> qd_star\n"
+         "            for (uint i = 0u; i < nd; i++) {\n"
+         "                float s = tmp_v[i];\n"
+         "                for (uint k = 0u; k < i; k++) s -= ws_M[(i*nd + k) * 32u] * tmp_v[k];\n"
+         "                tmp_v[i] = s * ws_M[(i*nd + i) * 32u];\n"
+         "            }\n"
+         "            for (int ii = int(nd) - 1; ii >= 0; ii--) {\n"
+         "                uint i = uint(ii); float s = tmp_v[i];\n"
+         "                for (uint k = i + 1u; k < nd; k++) s -= ws_M[(k*nd + i) * 32u] * tmp_v[k];\n"
+         "                tmp_v[i] = s * ws_M[(i*nd + i) * 32u];\n"
+         "                float qds = qd_cur[i] + P.dt * tmp_v[i];\n"
+         "                if (!isfinite(qds)) { atomic_fetch_or_explicit(err_flag, 1u, memory_order_relaxed); return; }\n"
+         "                qd_star[i] = qds;\n"
+         "            }\n"
+         "            // Solve L * Y[r]^T = Jc[r]^T + free velocity rhs\n"
+         "            float rhs_c[24];\n"
+         "            for (uint r = 0u; r < nc3; r++) {\n"
+         "                float vf = 0.0f;\n"
+         "                for (uint i = 0u; i < nd; i++) {\n"
+         "                    float jv = ws_Jc[(r*nd + i) * 32u];\n"
+         "                    vf += jv * qd_star[i];\n"
+         "                    float s = jv;\n"
+         "                    for (uint k = 0u; k < i; k++)\n"
+         "                        s -= ws_M[(i*nd + k) * 32u] * ws_Y[(r*nd + k) * 32u];\n"
+         "                    ws_Y[(r*nd + i) * 32u] = s * ws_M[(i*nd + i) * 32u];\n"
+         "                }\n"
+         "                if ((r % 3u) == 0u) {\n"
+         "                    uint a = r / 3u; uint sp_i = uint((act_idx_pk >> (a * 4u)) & 15ull);\n"
+         "                    float vp = 0.0f;\n"
+         "                    for (uint d = 0u; d < nd; d++) vp += ws_Jc[(r*nd + d) * 32u] * qd_cur[d];\n"
+         "                    float bias_c = 0.0f;\n"
+         "                    if (act_phi[a] < 0.0f && P.erp > 0.0f) bias_c += (P.erp / P.dt) * act_phi[a];\n"
+         "                    if (vp < -P.rest_thresh && P.sp_rest[sp_i] > 0.0f) bias_c += P.sp_rest[sp_i] * vp;\n"
+         "                    vf += bias_c;\n"
+         "                }\n"
+         "                rhs_c[r] = vf; lam_cur[r] = 0.0f;\n"
+         "            }\n"
+         "            // Delassus W = Y * Y^T + cfm * I\n"
+         "            for (uint r = 0u; r < nc3; r++) {\n"
+         "                for (uint c = 0u; c <= r; c++) {\n"
+         "                    float s = (r == c) ? P.cfm : 0.0f;\n"
+         "                    for (uint d = 0u; d < nd; d++)\n"
+         "                        s += ws_Y[(r*nd + d) * 32u] * ws_Y[(c*nd + d) * 32u];\n"
+         "                    ws_W[(r*nc3 + c) * 32u] = s;\n"
+         "                    ws_W[(c*nc3 + r) * 32u] = s;\n"
+         "                }\n"
+         "            }\n"
+         "            // PGS Coulomb friction-cone LCP solver (zero barriers!)\n"
+         "            for (uint it = 0u; it < P.pgs_iters; it++) {\n"
+         "                for (uint a = 0u; a < n_act; a++) {\n"
+         "                    uint r0 = a * 3u;\n"
+         "                    float dn = ws_W[(r0*nc3 + r0) * 32u];\n"
+         "                    if (dn > 1.0e-12f) {\n"
+         "                        float res = rhs_c[r0];\n"
+         "                        for (uint j = 0u; j < nc3; j++) res += ws_W[(r0*nc3 + j) * 32u] * lam_cur[j];\n"
+         "                        lam_cur[r0] = max(0.0f, lam_cur[r0] - res / dn);\n"
+         "                    }\n"
+         "                    float lim = act_mu[a] * lam_cur[r0];\n"
+         "                    if (lim <= 0.0f) { lam_cur[r0+1u] = 0.0f; lam_cur[r0+2u] = 0.0f; }\n"
+         "                    else {\n"
+         "                        uint r1 = r0 + 1u, r2 = r0 + 2u;\n"
+         "                        float d1 = ws_W[(r1*nc3 + r1) * 32u];\n"
+         "                        if (d1 > 1.0e-12f) {\n"
+         "                            float res1 = rhs_c[r1];\n"
+         "                            for (uint j = 0u; j < nc3; j++) res1 += ws_W[(r1*nc3 + j) * 32u] * lam_cur[j];\n"
+         "                            lam_cur[r1] -= res1 / d1;\n"
+         "                        }\n"
+         "                        float d2 = ws_W[(r2*nc3 + r2) * 32u];\n"
+         "                        if (d2 > 1.0e-12f) {\n"
+         "                            float res2 = rhs_c[r2];\n"
+         "                            for (uint j = 0u; j < nc3; j++) res2 += ws_W[(r2*nc3 + j) * 32u] * lam_cur[j];\n"
+         "                            lam_cur[r2] -= res2 / d2;\n"
+         "                        }\n"
+         "                        float mag = sqrt(lam_cur[r1]*lam_cur[r1] + lam_cur[r2]*lam_cur[r2]);\n"
+         "                        if (mag > lim) { float sc = lim / mag; lam_cur[r1] *= sc; lam_cur[r2] *= sc; }\n"
+         "                    }\n"
+         "                }\n"
+         "            }\n"
+         "            // Apply generalized impulse dqd = L^{-T} L^{-1} (Jc^T * lam)\n"
+         "            for (uint d = 0u; d < nd; d++) {\n"
+         "                float s = 0.0f;\n"
+         "                for (uint r = 0u; r < nc3; r++) s += ws_Jc[(r*nd + d) * 32u] * lam_cur[r];\n"
+         "                tmp_v[d] = s;\n"
+         "            }\n"
+         "            for (uint i = 0u; i < nd; i++) {\n"
+         "                float s = tmp_v[i];\n"
+         "                for (uint k = 0u; k < i; k++) s -= ws_M[(i*nd + k) * 32u] * tmp_v[k];\n"
+         "                tmp_v[i] = s * ws_M[(i*nd + i) * 32u];\n"
+         "            }\n"
+         "            for (int ii = int(nd) - 1; ii >= 0; ii--) {\n"
+         "                uint i = uint(ii); float s = tmp_v[i];\n"
+         "                for (uint k = i + 1u; k < nd; k++) s -= ws_M[(k*nd + i) * 32u] * tmp_v[k];\n"
+         "                tmp_v[i] = s * ws_M[(i*nd + i) * 32u];\n"
+         "                qd_cur[i] = qd_star[i] + tmp_v[i];\n"
+         "                if (!isfinite(qd_cur[i])) { atomic_fetch_or_explicit(err_flag, 1u, memory_order_relaxed); return; }\n"
+         "            }\n"
+         "        }\n"
+         "\n"
+         "        // 3. Semi-implicit Euler position integration\n"
+         "        for (uint i = 0u; i < nl; i++) {\n"
+         "            uint jt = M.joint[i]; int d = M.dof_off[i];\n"
+         "            if (jt <= 5u) q_cur[d] += P.dt * qd_cur[d];\n"
+         "            else if (jt == 7u) {\n"
+         "                float RJ[9], dR[9], Rn[9];\n"
+         "                so3_exp_m(float3(q_cur[d],q_cur[d+1],q_cur[d+2]), RJ);\n"
+         "                so3_exp_m(float3(P.dt*qd_cur[d],P.dt*qd_cur[d+1],P.dt*qd_cur[d+2]), dR);\n"
+         "                m3_mul(RJ, dR, Rn);\n"
+         "                float3 rn = so3_log_m(Rn);\n"
+         "                float3 vw_n = m3_mul_v(RJ, float3(qd_cur[d+3],qd_cur[d+4],qd_cur[d+5]));\n"
+         "                q_cur[d]=rn.x; q_cur[d+1]=rn.y; q_cur[d+2]=rn.z;\n"
+         "                q_cur[d+3]+=P.dt*vw_n.x; q_cur[d+4]+=P.dt*vw_n.y; q_cur[d+5]+=P.dt*vw_n.z;\n"
+         "            }\n"
+         "        }\n"
+         "        for (uint d = 0u; d < nd; d++) {\n"
+         "            if (!isfinite(q_cur[d])) { atomic_fetch_or_explicit(err_flag, 1u, memory_order_relaxed); return; }\n"
+         "        }\n"
+         "        if (step + 1u == P.n_steps) {\n"
+         "            last_n_act = n_act;\n"
+         "            if (P.has_lam != 0u && ns > 0u) {\n"
+         "                for (uint k = 0u; k < ns3; k++) lam_out_all[ulong(b)*ns3 + k] = 0.0f;\n"
+         "                for (uint a = 0u; a < n_act; a++) {\n"
+         "                    uint s = uint((act_idx_pk >> (a * 4u)) & 15ull);\n"
+         "                    lam_out_all[ulong(b)*ns3 + s*3u+0u] = lam_cur[a*3u+0u];\n"
+         "                    lam_out_all[ulong(b)*ns3 + s*3u+1u] = lam_cur[a*3u+1u];\n"
+         "                    lam_out_all[ulong(b)*ns3 + s*3u+2u] = lam_cur[a*3u+2u];\n"
+         "                }\n"
+         "            }\n"
+         "        }\n"
+         "    }\n"
+         "    for (uint d = 0u; d < nd; d++) {\n"
+         "        q_out_all[ulong(b)*nd + d] = q_cur[d];\n"
+         "        qd_out_all[ulong(b)*nd + d] = qd_cur[d];\n"
+         "    }\n"
+         "    if (P.has_act != 0u) act_out_all[b] = last_n_act;\n"
+         "}\n"
+         "\n"
+         "// ---------------------------------------------------------------------------\n"
+         "// Register-Resident Hardware simdgroup_float8x8 Riccati iLQR (nx<=24, nu<=8)\n"
+         "// ---------------------------------------------------------------------------\n"
+         "\n"
+         "template<uint NX, bool STAGE_VXX>\n"
+         "static inline void ilqr_sgm_core(\n"
+         "    const device float *a_all, const device float *b_all,\n"
+         "    const device float *d_all, const device float *q_diag,\n"
+         "    const device float *r_diag, const device float *qf_diag,\n"
+         "    const device float *x0_all, const device float *xref_all,\n"
+         "    const device float *u_init_all, const device float *u_min,\n"
+         "    const device float *u_max, device float *x_out_all,\n"
+         "    device float *u_out_all, device float *cost_out_all,\n"
+         "    device uint *conv_out_all, device float *k_ws_all,\n"
+         "    device atomic_uint *err_flag, constant GpuRobIlqrP &P,\n"
+         "    uint tgid, uint sg_tid,\n"
+         "    threadgroup float *s_A, threadgroup float *s_Fx,\n"
+         "    threadgroup float *s_Vxx, threadgroup float *s_B,\n"
+         "    threadgroup float *s_Qux, threadgroup float *s_Kt,\n"
+         "    threadgroup float *s_Quu, threadgroup float *s_Lu,\n"
+         "    threadgroup float *s_vec) {\n"
+         "\n"
+         "    if (tgid >= P.b_count) return;\n"
+         "    constexpr uint T8 = NX / 8u;\n"
+         "    const uint b = P.b_start + tgid;\n"
+         "    const uint nx = P.n_x;\n"
+         "    const uint nu = P.n_u;\n"
+         "    const uint T = P.horizon;\n"
+         "    const uint h_nx = nx >> 1;\n"
+         "\n"
+         "    threadgroup float *s_d    = s_vec + 0u * NX;\n"
+         "    threadgroup float *s_Q    = s_vec + 1u * NX;\n"
+         "    threadgroup float *s_Qf   = s_vec + 2u * NX;\n"
+         "    threadgroup float *s_Vx   = s_vec + 3u * NX;\n"
+         "    threadgroup float *s_Qx   = s_vec + 4u * NX;\n"
+         "    threadgroup float *s_xcur = s_vec + 5u * NX;\n"
+         "    threadgroup float *s_xnew = s_vec + 6u * NX;\n"
+         "    threadgroup float *s_R    = s_vec + 7u * NX;\n"
+         "    threadgroup float *s_umin = s_R + 8u;\n"
+         "    threadgroup float *s_umax = s_R + 16u;\n"
+         "    threadgroup float *s_Qu   = s_R + 24u;\n"
+         "    threadgroup float *s_kt   = s_R + 32u;\n"
+         "    threadgroup float *s_ucur = s_R + 40u;\n"
+         "    threadgroup float *s_qkt  = s_R + 48u;\n"
+         "\n"
+         "    const device float *Ab = a_all + ulong(b) * nx * nx;\n"
+         "    const device float *Bb = b_all + ulong(b) * nx * nu;\n"
+         "    const device float *db = d_all + ulong(b) * nx;\n"
+         "    const device float *x0b = x0_all + ulong(b) * nx;\n"
+         "    const device float *xrb = xref_all + ulong(b) * (T + 1u) * nx;\n"
+         "    const device float *uib = u_init_all + ulong(b) * T * nu;\n"
+         "    device float *xob = x_out_all + ulong(b) * (T + 1u) * nx;\n"
+         "    device float *uob = u_out_all + ulong(b) * T * nu;\n"
+         "\n"
+         "    const ulong ws_stride = ulong(2u * T * nu + T * nu * nx + (T + 1u) * nx);\n"
+         "    device float *k_seq = k_ws_all + ulong(tgid) * ws_stride;\n"
+         "    device float *K_seq = k_seq + ulong(T) * nu;\n"
+         "    device float *x_try = K_seq + ulong(T) * nu * nx;\n"
+         "    device float *u_try = x_try + ulong(T + 1u) * nx;\n"
+         "\n"
+         "    for (uint k = sg_tid; k < NX * NX; k += 32u) { s_A[k] = 0.0f; s_Fx[k] = 0.0f; }\n"
+         "    for (uint k = sg_tid; k < NX * 8u; k += 32u) { s_B[k] = 0.0f; s_Qux[k] = 0.0f; s_Kt[k] = 0.0f; }\n"
+         "    for (uint k = sg_tid; k < 64u; k += 32u) s_Quu[k] = 0.0f;\n"
+         "    simdgroup_barrier(mem_flags::mem_threadgroup);\n"
+         "\n"
+         "    uint my_eb = 0u;\n"
+         "    for (uint k = sg_tid; k < nx * nx; k += 32u) {\n"
+         "        float v = Ab[k];\n"
+         "        if (!isfinite(v)) my_eb |= 1u; else if (fabs(v) > MAX_STATE_VAL) my_eb |= 2u;\n"
+         "        uint r = k / nx, c = k % nx;\n"
+         "        s_A[r * NX + c] = v;\n"
+         "    }\n"
+         "    for (uint k = sg_tid; k < nx * nu; k += 32u) {\n"
+         "        float v = Bb[k];\n"
+         "        if (!isfinite(v)) my_eb |= 1u; else if (fabs(v) > MAX_STATE_VAL) my_eb |= 2u;\n"
+         "        uint r = k / nu, m = k % nu;\n"
+         "        s_B[r * 8u + m] = v;\n"
+         "    }\n"
+         "    if (sg_tid < NX) { s_d[sg_tid]=0.0f; s_Q[sg_tid]=0.0f; s_Qf[sg_tid]=0.0f; s_xcur[sg_tid]=0.0f; }\n"
+         "    if (sg_tid < nx) {\n"
+         "        float qv = q_diag[sg_tid], qfv = qf_diag[sg_tid];\n"
+         "        float dv = (P.has_d != 0u) ? db[sg_tid] : 0.0f;\n"
+         "        float x0v = x0b[sg_tid];\n"
+         "        if (!isfinite(qv) || !isfinite(qfv) || !isfinite(dv) || !isfinite(x0v)) my_eb |= 1u;\n"
+         "        else if (qv < 0.0f || qv > 1.0e6f || qfv < 0.0f || qfv > 1.0e6f ||\n"
+         "                 fabs(dv) > MAX_STATE_VAL || fabs(x0v) > MAX_STATE_VAL) my_eb |= 2u;\n"
+         "        s_Q[sg_tid] = qv; s_Qf[sg_tid] = qfv; s_d[sg_tid] = dv;\n"
+         "        s_xcur[sg_tid] = x0v; xob[sg_tid] = x0v;\n"
+         "    }\n"
+         "    if (sg_tid < 8u) { s_R[sg_tid]=0.0f; s_umin[sg_tid]=-1.0e30f; s_umax[sg_tid]=1.0e30f; s_ucur[sg_tid]=0.0f; s_qkt[sg_tid]=0.0f; }\n"
+         "    if (sg_tid < nu) {\n"
+         "        float rv = r_diag[sg_tid];\n"
+         "        if (!isfinite(rv)) my_eb |= 1u;\n"
+         "        else if (rv < 1.0e-9f || rv > 1.0e6f) my_eb |= 2u;\n"
+         "        s_R[sg_tid] = rv;\n"
+         "        if (P.has_box != 0u) {\n"
+         "            float lo = u_min[sg_tid], hi = u_max[sg_tid];\n"
+         "            if (!isfinite(lo) || !isfinite(hi)) my_eb |= 1u;\n"
+         "            else if (lo > hi || fabs(lo) > MAX_STATE_VAL || fabs(hi) > MAX_STATE_VAL) my_eb |= 2u;\n"
+         "            s_umin[sg_tid] = lo; s_umax[sg_tid] = hi;\n"
+         "        }\n"
+         "    }\n"
+         "    float r_for_min = (sg_tid < nu) ? s_R[sg_tid] : 1.0e30f;\n"
+         "    float r_for_max = (sg_tid < nu) ? s_R[sg_tid] : 0.0f;\n"
+         "    float rmin = simd_min(r_for_min), rmax = simd_max(r_for_max);\n"
+         "    if (rmin > 0.0f && (rmax / rmin) > 1.0e8f) my_eb |= 2u;\n"
+         "    for (uint k = sg_tid; k < T * nu; k += 32u) {\n"
+         "        float v = uib[k];\n"
+         "        if (!isfinite(v)) my_eb |= 1u; else if (fabs(v) > MAX_STATE_VAL) my_eb |= 2u;\n"
+         "    }\n"
+         "    if (P.has_xref != 0u) {\n"
+         "        for (uint k = sg_tid; k < (T + 1u) * nx; k += 32u) {\n"
+         "            float v = xrb[k];\n"
+         "            if (!isfinite(v)) my_eb |= 1u; else if (fabs(v) > MAX_STATE_VAL) my_eb |= 2u;\n"
+         "        }\n"
+         "    }\n"
+         "    const uint init_eb = simd_or(my_eb);\n"
+         "    if (init_eb != 0u) {\n"
+         "        if (sg_tid == 0u) atomic_fetch_or_explicit(err_flag, init_eb, memory_order_relaxed);\n"
+         "        return;\n"
+         "    }\n"
+         "    simdgroup_barrier(mem_flags::mem_threadgroup);\n"
+         "\n"
+         "    // Load permanent simdgroup_float8x8 matrices (when STAGE_VXX==false, keep B/Bt/Q/Qf in registers!)\n"
+         "    simdgroup_float8x8 mRdiag;\n"
+         "    if (sg_tid < nu) s_Quu[sg_tid * 8u + sg_tid] = s_R[sg_tid];\n"
+         "    simdgroup_barrier(mem_flags::mem_threadgroup);\n"
+         "    simdgroup_load(mRdiag, s_Quu, 8u);\n"
+         "    simdgroup_float8x8 mB[STAGE_VXX ? 1u : T8], mBt[STAGE_VXX ? 1u : T8];\n"
+         "    simdgroup_float8x8 mQdiag[STAGE_VXX ? 1u : T8], mQfdiag[STAGE_VXX ? 1u : T8];\n"
+         "    if (!STAGE_VXX) {\n"
+         "        for (uint ti = 0u; ti < T8; ti++) {\n"
+         "            simdgroup_load(mB[ti], s_B + (ti * 8u) * 8u, 8u);\n"
+         "            simdgroup_load(mBt[ti], s_B + (ti * 8u) * 8u, 8u, ulong2(0), true);\n"
+         "        }\n"
+         "        if (sg_tid < nx) s_Fx[sg_tid * NX + sg_tid] = s_Q[sg_tid];\n"
+         "        simdgroup_barrier(mem_flags::mem_threadgroup);\n"
+         "        for (uint ti = 0u; ti < T8; ti++) {\n"
+         "            simdgroup_load(mQdiag[ti], s_Fx + (ti * 8u) * NX + (ti * 8u), NX);\n"
+         "        }\n"
+         "        simdgroup_barrier(mem_flags::mem_threadgroup);\n"
+         "        if (sg_tid < nx) s_Fx[sg_tid * NX + sg_tid] = s_Qf[sg_tid];\n"
+         "        simdgroup_barrier(mem_flags::mem_threadgroup);\n"
+         "        for (uint ti = 0u; ti < T8; ti++) {\n"
+         "            simdgroup_load(mQfdiag[ti], s_Fx + (ti * 8u) * NX + (ti * 8u), NX);\n"
+         "        }\n"
+         "        simdgroup_barrier(mem_flags::mem_threadgroup);\n"
+         "        if (sg_tid < nx) s_Fx[sg_tid * NX + sg_tid] = 0.0f;\n"
+         "    }\n"
+         "    simdgroup_barrier(mem_flags::mem_threadgroup);\n"
+         "\n"
+         "    // Initial rollout (double-buffered pointer swap -> 2 barriers/step!)\n"
+         "    float J_cur = 0.0f;\n"
+         "    threadgroup float *px = s_xcur, *pxn = s_xnew;\n"
+         "    for (uint t = 0u; t < T; t++) {\n"
+         "        if (sg_tid < nu) {\n"
+         "            float v = uib[t * nu + sg_tid];\n"
+         "            if (P.has_box != 0u) v = clamp(v, s_umin[sg_tid], s_umax[sg_tid]);\n"
+         "            s_ucur[sg_tid] = v; uob[t * nu + sg_tid] = v;\n"
+         "        }\n"
+         "        simdgroup_barrier(mem_flags::mem_threadgroup);\n"
+         "        float c_x = 0.0f, c_u = 0.0f;\n"
+         "        if (sg_tid < nx) {\n"
+         "            float xr = (P.has_xref != 0u) ? xrb[t * nx + sg_tid] : 0.0f;\n"
+         "            float e = px[sg_tid] - xr;\n"
+         "            c_x = 0.5f * s_Q[sg_tid] * e * e;\n"
+         "            float val = s_d[sg_tid];\n"
+         "            for (uint j = 0u; j < nx; j++) val += s_A[sg_tid * NX + j] * px[j];\n"
+         "            for (uint m = 0u; m < nu; m++) val += s_B[sg_tid * 8u + m] * s_ucur[m];\n"
+         "            if (P.is_nl != 0u) {\n"
+         "                uint p = (nx > 1u) ? ((sg_tid + h_nx) % nx) : 0u;\n"
+         "                val += P.g_nl * sin(px[p]) + P.c_nl * tanh(px[sg_tid]);\n"
+         "            }\n"
+         "            pxn[sg_tid] = val; xob[(t + 1u) * nx + sg_tid] = val;\n"
+         "        }\n"
+         "        if (sg_tid < nu) c_u = 0.5f * s_R[sg_tid] * s_ucur[sg_tid] * s_ucur[sg_tid];\n"
+         "        J_cur += simd_sum(c_x + c_u);\n"
+         "        threadgroup float *tp = px; px = pxn; pxn = tp;\n"
+         "        simdgroup_barrier(mem_flags::mem_threadgroup);\n"
+         "    }\n"
+         "    float c_T = 0.0f;\n"
+         "    if (sg_tid < nx) {\n"
+         "        float xr = (P.has_xref != 0u) ? xrb[T * nx + sg_tid] : 0.0f;\n"
+         "        float e = px[sg_tid] - xr;\n"
+         "        c_T = 0.5f * s_Qf[sg_tid] * e * e;\n"
+         "    }\n"
+         "    J_cur += simd_sum(c_T);\n"
+         "    if (!isfinite(J_cur)) {\n"
+         "        if (sg_tid == 0u) atomic_fetch_or_explicit(err_flag, 1u, memory_order_relaxed);\n"
+         "        return;\n"
+         "    }\n"
+         "    simdgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);\n"
+         "\n"
+         "    float reg = P.reg_init;\n"
+         "    uint converged = 0u;\n"
+         "    const float alphas[6] = {1.0f, 0.5f, 0.25f, 0.125f, 0.0625f, 0.03125f};\n"
+         "    const simdgroup_float8x8 mZero = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);\n"
+         "    const threadgroup float *pFx = (P.is_nl != 0u) ? s_Fx : s_A;\n"
+         "\n"
+         "    for (uint iter = 0u; iter < P.max_iters; iter++) {\n"
+         "        for (uint k = sg_tid; k < 8u * NX; k += 32u) s_Kt[k] = 0.0f;\n"
+         "        bool bwd_ok = false;\n"
+         "        for (uint retry = 0u; retry < 8u; retry++) {\n"
+         "            simdgroup_float8x8 mVxx[T8][T8];\n"
+         "            if (STAGE_VXX) {\n"
+         "                for (uint k = sg_tid; k < NX * NX; k += 32u) s_Vxx[k] = 0.0f;\n"
+         "                simdgroup_barrier(mem_flags::mem_threadgroup);\n"
+         "                if (sg_tid < nx) s_Vxx[sg_tid * NX + sg_tid] = s_Qf[sg_tid];\n"
+         "                simdgroup_barrier(mem_flags::mem_threadgroup);\n"
+         "                for (uint ti = 0u; ti < T8; ti++)\n"
+         "                    for (uint tj = 0u; tj < T8; tj++)\n"
+         "                        simdgroup_load(mVxx[ti][tj], s_Vxx + (ti * 8u) * NX + (tj * 8u), NX);\n"
+         "            } else {\n"
+         "                for (uint ti = 0u; ti < T8; ti++)\n"
+         "                    for (uint tj = 0u; tj < T8; tj++)\n"
+         "                        mVxx[ti][tj] = (ti == tj) ? mQfdiag[ti] : mZero;\n"
+         "            }\n"
+         "            if (sg_tid < NX) s_Vx[sg_tid] = 0.0f;\n"
+         "            if (sg_tid < nx) {\n"
+         "                float xr = (P.has_xref != 0u) ? xrb[T * nx + sg_tid] : 0.0f;\n"
+         "                s_Vx[sg_tid] = s_Qf[sg_tid] * (xob[T * nx + sg_tid] - xr);\n"
+         "            }\n"
+         "            bwd_ok = true;\n"
+         "\n"
+         "            for (int tt = int(T) - 1; tt >= 0; tt--) {\n"
+         "                const uint t = uint(tt);\n"
+         "                // 1. Stage x_t, u_t, and per-row Fx = A + nl_jac\n"
+         "                if (sg_tid < nx) {\n"
+         "                    float xt = xob[t * nx + sg_tid];\n"
+         "                    s_xcur[sg_tid] = xt;\n"
+         "                    if (P.is_nl != 0u) {\n"
+         "                        uint p = (nx > 1u) ? ((sg_tid + h_nx) % nx) : 0u;\n"
+         "                        float th = tanh(xt);\n"
+         "                        float dc = P.c_nl * (1.0f - th * th);\n"
+         "                        float dg = P.g_nl * cos(xob[t * nx + p]);\n"
+         "                        for (uint c = 0u; c < nx; c++) s_Fx[sg_tid * NX + c] = s_A[sg_tid * NX + c];\n"
+         "                        s_Fx[sg_tid * NX + sg_tid] += dc;\n"
+         "                        s_Fx[sg_tid * NX + p] += dg;\n"
+         "                    }\n"
+         "                }\n"
+         "                if (sg_tid < nu) s_ucur[sg_tid] = uob[t * nu + sg_tid];\n"
+         "                simdgroup_barrier(mem_flags::mem_threadgroup); // Barrier 1\n"
+         "\n"
+         "                // 2. Qx, Qu, active-set box clamp mask, and hardware matrix Quu/Qux/Qxx\n"
+         "                if (sg_tid < nx) {\n"
+         "                    uint j = sg_tid;\n"
+         "                    float xr = (P.has_xref != 0u) ? xrb[t * nx + j] : 0.0f;\n"
+         "                    float s = s_Q[j] * (s_xcur[j] - xr);\n"
+         "                    for (uint i = 0u; i < nx; i++) s += pFx[i * NX + j] * s_Vx[i];\n"
+         "                    s_Qx[j] = s;\n"
+         "                }\n"
+         "                uint my_clamp = 0u;\n"
+         "                if (sg_tid < nu) {\n"
+         "                    uint m = sg_tid;\n"
+         "                    float s = s_R[m] * s_ucur[m];\n"
+         "                    for (uint i = 0u; i < nx; i++) s += s_B[i * 8u + m] * s_Vx[i];\n"
+         "                    s_Qu[m] = s;\n"
+         "                    if (P.has_box != 0u) {\n"
+         "                        if ((s_ucur[m] <= s_umin[m] + 1.0e-6f && s > 0.0f) ||\n"
+         "                            (s_ucur[m] >= s_umax[m] - 1.0e-6f && s < 0.0f)) {\n"
+         "                            my_clamp = (1u << m);\n"
+         "                        }\n"
+         "                    }\n"
+         "                }\n"
+         "                const uint cmask = simd_or(my_clamp);\n"
+         "\n"
+         "                simdgroup_float8x8 mQuu = mRdiag;\n"
+         "                for (uint tj = 0u; tj < T8; tj++) {\n"
+         "                    simdgroup_float8x8 tux = mZero;\n"
+         "                    for (uint tk = 0u; tk < T8; tk++) {\n"
+         "                        simdgroup_float8x8 bt_k;\n"
+         "                        if (STAGE_VXX) simdgroup_load(bt_k, s_B + (tk * 8u) * 8u, 8u, ulong2(0), true);\n"
+         "                        else bt_k = mBt[tk];\n"
+         "                        simdgroup_multiply_accumulate(tux, bt_k, mVxx[tk][tj], tux);\n"
+         "                    }\n"
+         "                    simdgroup_float8x8 b_j;\n"
+         "                    if (STAGE_VXX) simdgroup_load(b_j, s_B + (tj * 8u) * 8u, 8u);\n"
+         "                    else b_j = mB[tj];\n"
+         "                    simdgroup_multiply_accumulate(mQuu, tux, b_j, mQuu);\n"
+         "                }\n"
+         "                simdgroup_store(mQuu, s_Quu, 8u);\n"
+         "\n"
+         "                simdgroup_float8x8 mQxx[STAGE_VXX ? 1u : T8][STAGE_VXX ? 1u : T8];\n"
+         "                for (uint tj = 0u; tj < T8; tj++) {\n"
+         "                    simdgroup_float8x8 mTmp[T8];\n"
+         "                    for (uint ti = 0u; ti < T8; ti++) mTmp[ti] = mZero;\n"
+         "                    for (uint tk = 0u; tk < T8; tk++) {\n"
+         "                        simdgroup_float8x8 mFxk;\n"
+         "                        simdgroup_load(mFxk, pFx + (tk * 8u) * NX + (tj * 8u), NX);\n"
+         "                        for (uint ti = 0u; ti < T8; ti++) {\n"
+         "                            simdgroup_multiply_accumulate(mTmp[ti], mVxx[ti][tk], mFxk, mTmp[ti]);\n"
+         "                        }\n"
+         "                    }\n"
+         "                    simdgroup_float8x8 mQuxj = mZero;\n"
+         "                    for (uint tk = 0u; tk < T8; tk++) {\n"
+         "                        simdgroup_float8x8 bt_k;\n"
+         "                        if (STAGE_VXX) simdgroup_load(bt_k, s_B + (tk * 8u) * 8u, 8u, ulong2(0), true);\n"
+         "                        else bt_k = mBt[tk];\n"
+         "                        simdgroup_multiply_accumulate(mQuxj, bt_k, mTmp[tk], mQuxj);\n"
+         "                    }\n"
+         "                    simdgroup_store(mQuxj, s_Qux + tj * 8u, NX);\n"
+         "                    for (uint ti = 0u; ti < T8; ti++) {\n"
+         "                        simdgroup_float8x8 acc = (!STAGE_VXX && ti == tj) ? mQdiag[ti] : mZero;\n"
+         "                        for (uint tk = 0u; tk < T8; tk++) {\n"
+         "                            simdgroup_float8x8 mFxT;\n"
+         "                            simdgroup_load(mFxT, pFx + (tk * 8u) * NX + (ti * 8u), NX, ulong2(0), true);\n"
+         "                            simdgroup_multiply_accumulate(acc, mFxT, mTmp[tk], acc);\n"
+         "                        }\n"
+         "                        if (STAGE_VXX) simdgroup_store(acc, s_Vxx + (ti * 8u) * NX + (tj * 8u), NX);\n"
+         "                        else mQxx[ti][tj] = acc;\n"
+         "                    }\n"
+         "                }\n"
+         "                if (!STAGE_VXX) {\n"
+         "                    for (uint ti = 0u; ti < T8; ti++)\n"
+         "                        for (uint tj = 0u; tj < T8; tj++) mVxx[ti][tj] = mQxx[ti][tj];\n"
+         "                }\n"
+         "                simdgroup_barrier(mem_flags::mem_threadgroup); // Barrier 2\n"
+         "\n"
+         "                // 3. Active-set Cholesky of Quu_eff [nu x nu] + diagonal +Q when STAGE_VXX\n"
+         "                if (STAGE_VXX && sg_tid < nx) s_Vxx[sg_tid * NX + sg_tid] += s_Q[sg_tid];\n"
+         "                uint chol_fail = 0u;\n"
+         "                if (sg_tid == 0u) {\n"
+         "                    for (uint m = 0u; m < nu; m++) {\n"
+         "                        bool cm = ((cmask >> m) & 1u) != 0u;\n"
+         "                        for (uint l = 0u; l < nu; l++) {\n"
+         "                            bool cl = ((cmask >> l) & 1u) != 0u;\n"
+         "                            s_Lu[m * 8u + l] = (cm || cl) ? ((m == l) ? 1.0f : 0.0f)\n"
+         "                                                          : (s_Quu[m * 8u + l] + (m == l ? reg : 0.0f));\n"
+         "                        }\n"
+         "                    }\n"
+         "                    for (uint i = 0u; i < nu; i++) {\n"
+         "                        for (uint j = 0u; j < i; j++) {\n"
+         "                            float s = s_Lu[i * 8u + j];\n"
+         "                            for (uint k = 0u; k < j; k++) s -= s_Lu[i * 8u + k] * s_Lu[j * 8u + k];\n"
+         "                            s_Lu[i * 8u + j] = s * s_Lu[j * 8u + j];\n"
+         "                        }\n"
+         "                        float diag = s_Lu[i * 8u + i];\n"
+         "                        for (uint k = 0u; k < i; k++) diag -= s_Lu[i * 8u + k] * s_Lu[i * 8u + k];\n"
+         "                        if (!(diag > 1.0e-12f) || !isfinite(diag)) { chol_fail = 1u; break; }\n"
+         "                        s_Lu[i * 8u + i] = 1.0f / sqrt(diag);\n"
+         "                        for (uint j = i + 1u; j < nu; j++) s_Lu[i * 8u + j] = 0.0f;\n"
+         "                    }\n"
+         "                    if (chol_fail == 0u) {\n"
+         "                        float yv[8];\n"
+         "                        for (uint i = 0u; i < nu; i++) {\n"
+         "                            float s = ((cmask >> i) & 1u) ? 0.0f : -s_Qu[i];\n"
+         "                            for (uint k = 0u; k < i; k++) s -= s_Lu[i * 8u + k] * yv[k];\n"
+         "                            yv[i] = s * s_Lu[i * 8u + i];\n"
+         "                        }\n"
+         "                        for (int ii = int(nu) - 1; ii >= 0; ii--) {\n"
+         "                            uint i = uint(ii); float s = yv[i];\n"
+         "                            for (uint k = i + 1u; k < nu; k++) s -= s_Lu[k * 8u + i] * s_kt[k];\n"
+         "                            s_kt[i] = s * s_Lu[i * 8u + i];\n"
+         "                            k_seq[t * nu + i] = s_kt[i];\n"
+         "                        }\n"
+         "                    }\n"
+         "                }\n"
+         "                simdgroup_barrier(mem_flags::mem_threadgroup); // Barrier 3\n"
+         "                if (simd_or(chol_fail) != 0u) { bwd_ok = false; break; }\n"
+         "\n"
+         "                // 4. Solve all nx columns of Kt in parallel\n"
+         "                if (sg_tid < nx) {\n"
+         "                    uint j = sg_tid;\n"
+         "                    float yv[8], xv[8];\n"
+         "                    for (uint i = 0u; i < nu; i++) {\n"
+         "                        float s = ((cmask >> i) & 1u) ? 0.0f : -s_Qux[i * NX + j];\n"
+         "                        for (uint k = 0u; k < i; k++) s -= s_Lu[i * 8u + k] * yv[k];\n"
+         "                        yv[i] = s * s_Lu[i * 8u + i];\n"
+         "                    }\n"
+         "                    for (int ii = int(nu) - 1; ii >= 0; ii--) {\n"
+         "                        uint i = uint(ii); float s = yv[i];\n"
+         "                        for (uint k = i + 1u; k < nu; k++) s -= s_Lu[k * 8u + i] * xv[k];\n"
+         "                        xv[i] = s * s_Lu[i * 8u + i];\n"
+         "                        s_Kt[i * NX + j] = xv[i];\n"
+         "                        K_seq[(t * nu + i) * nx + j] = xv[i];\n"
+         "                    }\n"
+         "                }\n"
+         "                if (sg_tid < nu) {\n"
+         "                    float s = s_Qu[sg_tid];\n"
+         "                    for (uint l = 0u; l < nu; l++) s += s_Quu[sg_tid * 8u + l] * s_kt[l];\n"
+         "                    s_qkt[sg_tid] = s;\n"
+         "                }\n"
+         "                simdgroup_barrier(mem_flags::mem_threadgroup); // Barrier 4\n"
+         "\n"
+         "                // 5. Register-resident Joseph update Vxx += Kt^T*(Quu*Kt + Qux) + Qux^T*Kt & Vx!\n"
+         "                if (sg_tid < nx) {\n"
+         "                    uint j = sg_tid;\n"
+         "                    float svx = s_Qx[j];\n"
+         "                    for (uint m = 0u; m < nu; m++)\n"
+         "                        svx += s_Kt[m * NX + j] * s_qkt[m] + s_Qux[m * NX + j] * s_kt[m];\n"
+         "                    s_Vx[j] = svx;\n"
+         "                }\n"
+         "                simdgroup_float8x8 mKt[T8], mQK[T8];\n"
+         "                for (uint tj = 0u; tj < T8; tj++) {\n"
+         "                    simdgroup_float8x8 mQuxj;\n"
+         "                    simdgroup_load(mKt[tj], s_Kt + tj * 8u, NX);\n"
+         "                    simdgroup_load(mQuxj, s_Qux + tj * 8u, NX);\n"
+         "                    simdgroup_multiply_accumulate(mQK[tj], mQuu, mKt[tj], mQuxj);\n"
+         "                }\n"
+         "                for (uint ti = 0u; ti < T8; ti++) {\n"
+         "                    simdgroup_float8x8 mKtT, mQuxT;\n"
+         "                    simdgroup_load(mKtT, s_Kt + ti * 8u, NX, ulong2(0), true);\n"
+         "                    simdgroup_load(mQuxT, s_Qux + ti * 8u, NX, ulong2(0), true);\n"
+         "                    for (uint tj = 0u; tj < T8; tj++) {\n"
+         "                        if (STAGE_VXX) simdgroup_load(mVxx[ti][tj], s_Vxx + (ti * 8u) * NX + (tj * 8u), NX);\n"
+         "                        simdgroup_multiply_accumulate(mVxx[ti][tj], mKtT, mQK[tj], mVxx[ti][tj]);\n"
+         "                        simdgroup_multiply_accumulate(mVxx[ti][tj], mQuxT, mKt[tj], mVxx[ti][tj]);\n"
+         "                    }\n"
+         "                }\n"
+         "            }\n"
+         "            if (bwd_ok) break;\n"
+         "            reg = max(reg * 10.0f, max(P.reg_min, 1.0e-4f));\n"
+         "            if (reg > P.reg_max) break;\n"
+         "        }\n"
+         "        if (!bwd_ok) break;\n"
+         "        simdgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);\n"
+         "\n"
+         "        // Forward backtracking line search (2 barriers/step via 3-buffer px/pxn/s_dx!)\n"
+         "        bool accepted = false;\n"
+         "        float J_prev = J_cur;\n"
+         "        threadgroup float *s_dx = s_Qx;\n"
+         "        for (uint ai = 0u; ai < 6u; ai++) {\n"
+         "            float alpha = alphas[ai];\n"
+         "            px = s_xcur; pxn = s_xnew;\n"
+         "            if (sg_tid < nx) { px[sg_tid] = x0b[sg_tid]; x_try[sg_tid] = x0b[sg_tid]; }\n"
+         "            float J_new = 0.0f;\n"
+         "            uint fin_bad = 0u;\n"
+         "            for (uint t = 0u; t < T; t++) {\n"
+         "                if (sg_tid < nx) s_dx[sg_tid] = px[sg_tid] - xob[t * nx + sg_tid];\n"
+         "                if (t > 0u) {\n"
+         "                    const device float *Kt_dev = K_seq + ulong(t) * nu * nx;\n"
+         "                    for (uint k = sg_tid; k < nu * nx; k += 32u) s_Kt[k] = Kt_dev[k];\n"
+         "                }\n"
+         "                simdgroup_barrier(mem_flags::mem_threadgroup);\n"
+         "                float cu = 0.0f;\n"
+         "                if (sg_tid < nu) {\n"
+         "                    uint m = sg_tid;\n"
+         "                    float v = uob[t * nu + m] + alpha * k_seq[t * nu + m];\n"
+         "                    if (t > 0u) {\n"
+         "                        for (uint j = 0u; j < nx; j++) v += s_Kt[m * nx + j] * s_dx[j];\n"
+         "                    }\n"
+         "                    if (P.has_box != 0u) v = clamp(v, s_umin[m], s_umax[m]);\n"
+         "                    if (!isfinite(v)) fin_bad = 1u;\n"
+         "                    s_ucur[m] = v; u_try[t * nu + m] = v;\n"
+         "                    cu = 0.5f * s_R[m] * v * v;\n"
+         "                }\n"
+         "                simdgroup_barrier(mem_flags::mem_threadgroup);\n"
+         "                float cx = 0.0f;\n"
+         "                if (sg_tid < nx) {\n"
+         "                    float xr = (P.has_xref != 0u) ? xrb[t * nx + sg_tid] : 0.0f;\n"
+         "                    float e = px[sg_tid] - xr;\n"
+         "                    cx = 0.5f * s_Q[sg_tid] * e * e;\n"
+         "                    float xn = s_d[sg_tid];\n"
+         "                    for (uint j = 0u; j < nx; j++) xn += s_A[sg_tid * NX + j] * px[j];\n"
+         "                    for (uint m = 0u; m < nu; m++) xn += s_B[sg_tid * 8u + m] * s_ucur[m];\n"
+         "                    if (P.is_nl != 0u) {\n"
+         "                        uint p = (nx > 1u) ? ((sg_tid + h_nx) % nx) : 0u;\n"
+         "                        xn += P.g_nl * sin(px[p]) + P.c_nl * tanh(px[sg_tid]);\n"
+         "                    }\n"
+         "                    if (!isfinite(xn)) fin_bad = 1u;\n"
+         "                    pxn[sg_tid] = xn; x_try[(t + 1u) * nx + sg_tid] = xn;\n"
+         "                }\n"
+         "                J_new += simd_sum(cx + cu);\n"
+         "                if (simd_or(fin_bad) != 0u) break;\n"
+         "                threadgroup float *tp = px; px = pxn; pxn = tp;\n"
+         "            }\n"
+         "            if (simd_or(fin_bad) != 0u) continue;\n"
+         "            float cT = 0.0f;\n"
+         "            if (sg_tid < nx) {\n"
+         "                float xr = (P.has_xref != 0u) ? xrb[T * nx + sg_tid] : 0.0f;\n"
+         "                float e = px[sg_tid] - xr;\n"
+         "                cT = 0.5f * s_Qf[sg_tid] * e * e;\n"
+         "            }\n"
+         "            J_new += simd_sum(cT);\n"
+         "            if (isfinite(J_new) && J_new <= J_cur) {\n"
+         "                simdgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);\n"
+         "                for (uint k = sg_tid; k < (T + 1u) * nx; k += 32u) xob[k] = x_try[k];\n"
+         "                for (uint k = sg_tid; k < T * nu; k += 32u) uob[k] = u_try[k];\n"
+         "                simdgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);\n"
+         "                J_cur = J_new; accepted = true;\n"
+         "                reg = max(reg * 0.25f, P.reg_min); break;\n"
+         "            }\n"
+         "        }\n"
+         "        if (accepted) {\n"
+         "            if (fabs(J_prev - J_cur) <= P.tol * (1.0f + fabs(J_cur))) { converged = 1u; break; }\n"
+         "        } else {\n"
+         "            reg = max(reg * 10.0f, max(P.reg_min, 1.0e-4f));\n"
+         "            if (reg >= P.reg_max) break;\n"
+         "        }\n"
+         "    }\n"
+         "    if (sg_tid == 0u) {\n"
+         "        if (P.has_cost != 0u) cost_out_all[b] = J_cur;\n"
+         "        conv_out_all[tgid] = converged;\n"
+         "    }\n"
+         "}\n"
+         "\n"
+         "kernel void rob_ilqr_sgm16_f32(\n"
+         "    const device float *a_all [[buffer(0)]], const device float *b_all [[buffer(1)]],\n"
+         "    const device float *d_all [[buffer(2)]], const device float *q_diag [[buffer(3)]],\n"
+         "    const device float *r_diag [[buffer(4)]], const device float *qf_diag [[buffer(5)]],\n"
+         "    const device float *x0_all [[buffer(6)]], const device float *xref_all [[buffer(7)]],\n"
+         "    const device float *u_init_all [[buffer(8)]], const device float *u_min [[buffer(9)]],\n"
+         "    const device float *u_max [[buffer(10)]], device float *x_out_all [[buffer(11)]],\n"
+         "    device float *u_out_all [[buffer(12)]], device float *cost_out_all [[buffer(13)]],\n"
+         "    device uint *conv_out_all [[buffer(14)]], device float *k_ws_all [[buffer(15)]],\n"
+         "    device atomic_uint *err_flag [[buffer(16)]], constant GpuRobIlqrP &P [[buffer(17)]],\n"
+         "    uint tgid [[threadgroup_position_in_grid]],\n"
+         "    uint sg_tid [[thread_index_in_simdgroup]]) {\n"
+         "    // 4.8 KiB TG SRAM (nx <= 16, nu <= 8), 100% register-resident Vxx!\n"
+         "    threadgroup float s_A[16*16], s_Fx[16*16], s_dummy[1];\n"
+         "    threadgroup float s_B[16*8], s_Qux[8*16], s_Kt[8*16];\n"
+         "    threadgroup float s_Quu[8*8], s_Lu[8*8], s_vec[7*16 + 56];\n"
+         "    ilqr_sgm_core<16u, false>(a_all, b_all, d_all, q_diag, r_diag, qf_diag, x0_all, xref_all,\n"
+         "                              u_init_all, u_min, u_max, x_out_all, u_out_all, cost_out_all,\n"
+         "                              conv_out_all, k_ws_all, err_flag, P, tgid, sg_tid,\n"
+         "                              s_A, s_Fx, s_dummy, s_B, s_Qux, s_Kt, s_Quu, s_Lu, s_vec);\n"
+         "}\n"
+         "\n"
+         "kernel void rob_ilqr_sgm24_f32(\n"
+         "    const device float *a_all [[buffer(0)]], const device float *b_all [[buffer(1)]],\n"
+         "    const device float *d_all [[buffer(2)]], const device float *q_diag [[buffer(3)]],\n"
+         "    const device float *r_diag [[buffer(4)]], const device float *qf_diag [[buffer(5)]],\n"
+         "    const device float *x0_all [[buffer(6)]], const device float *xref_all [[buffer(7)]],\n"
+         "    const device float *u_init_all [[buffer(8)]], const device float *u_min [[buffer(9)]],\n"
+         "    const device float *u_max [[buffer(10)]], device float *x_out_all [[buffer(11)]],\n"
+         "    device float *u_out_all [[buffer(12)]], device float *cost_out_all [[buffer(13)]],\n"
+         "    device uint *conv_out_all [[buffer(14)]], device float *k_ws_all [[buffer(15)]],\n"
+         "    device atomic_uint *err_flag [[buffer(16)]], constant GpuRobIlqrP &P [[buffer(17)]],\n"
+         "    uint tgid [[threadgroup_position_in_grid]],\n"
+         "    uint sg_tid [[thread_index_in_simdgroup]]) {\n"
+         "    // 10.6 KiB TG SRAM (16 < nx <= 24, nu <= 8), low-register STAGE_VXX for max occupancy!\n"
+         "    threadgroup float s_A[24*24], s_Fx[24*24], s_Vxx[24*24];\n"
+         "    threadgroup float s_B[24*8], s_Qux[8*24], s_Kt[8*24];\n"
+         "    threadgroup float s_Quu[8*8], s_Lu[8*8], s_vec[7*24 + 56];\n"
+         "    ilqr_sgm_core<24u, true>(a_all, b_all, d_all, q_diag, r_diag, qf_diag, x0_all, xref_all,\n"
+         "                             u_init_all, u_min, u_max, x_out_all, u_out_all, cost_out_all,\n"
+         "                             conv_out_all, k_ws_all, err_flag, P, tgid, sg_tid,\n"
+         "                             s_A, s_Fx, s_Vxx, s_B, s_Qux, s_Kt, s_Quu, s_Lu, s_vec);\n"
+         "}\n";
+}
+
 static NSString *robotics_metal_source(void)
 {
-    return [robotics_metal_source_part1()
-        stringByAppendingString:robotics_metal_source_part2()];
+    return [[robotics_metal_source_part1()
+        stringByAppendingString:robotics_metal_source_part2()]
+        stringByAppendingString:robotics_metal_source_part3()];
 }
 
 // ---------------------------------------------------------------------------
@@ -3569,13 +5085,20 @@ typedef struct robotics_gpu_cache {
     id<MTLComputePipelineState> finalize_summary;
     id<MTLComputePipelineState> fk_jac;
     id<MTLComputePipelineState> rnea_sg32;
+    id<MTLComputePipelineState> rnea_t1_32;
     id<MTLComputePipelineState> rnea_t1;
+    id<MTLComputePipelineState> crba_sg32_16;
     id<MTLComputePipelineState> crba_sg32;
+    id<MTLComputePipelineState> crba_t1_32;
     id<MTLComputePipelineState> crba_t1;
     id<MTLComputePipelineState> aba_sg32;
+    id<MTLComputePipelineState> aba_t1_32;
     id<MTLComputePipelineState> aba_t1;
     id<MTLComputePipelineState> contact_sg32;
+    id<MTLComputePipelineState> contact_t1;
     id<MTLComputePipelineState> contact_gen;
+    id<MTLComputePipelineState> ilqr_sgm16;
+    id<MTLComputePipelineState> ilqr_sgm24;
     id<MTLComputePipelineState> ilqr_small;
     id<MTLComputePipelineState> ilqr_full;
     struct robotics_gpu_cache *next;
@@ -3594,13 +5117,20 @@ static void clear_robotics_cache(robotics_gpu_cache *n)
     n->finalize_summary = nil;
     n->fk_jac = nil;
     n->rnea_sg32 = nil;
+    n->rnea_t1_32 = nil;
     n->rnea_t1 = nil;
+    n->crba_sg32_16 = nil;
     n->crba_sg32 = nil;
+    n->crba_t1_32 = nil;
     n->crba_t1 = nil;
     n->aba_sg32 = nil;
+    n->aba_t1_32 = nil;
     n->aba_t1 = nil;
     n->contact_sg32 = nil;
+    n->contact_t1 = nil;
     n->contact_gen = nil;
+    n->ilqr_sgm16 = nil;
+    n->ilqr_sgm24 = nil;
     n->ilqr_small = nil;
     n->ilqr_full = nil;
 }
@@ -3669,23 +5199,34 @@ static robotics_gpu_cache *get_robotics_gpu_cache(id<MTLDevice> dev, char *msg,
         make_pso(dev, lib, @"rob_finalize_summary_f32", msg, msz);
     n->fk_jac = make_pso(dev, lib, @"rob_fk_jac_f32", msg, msz);
     n->rnea_sg32 = make_pso(dev, lib, @"rob_rnea_sg32_f32", msg, msz);
+    n->rnea_t1_32 = make_pso(dev, lib, @"rob_rnea_t1_32_f32", msg, msz);
     n->rnea_t1 = make_pso(dev, lib, @"rob_rnea_t1_f32", msg, msz);
+    n->crba_sg32_16 = make_pso(dev, lib, @"rob_crba_sg32_16_f32", msg, msz);
     n->crba_sg32 = make_pso(dev, lib, @"rob_crba_sg32_f32", msg, msz);
+    n->crba_t1_32 = make_pso(dev, lib, @"rob_crba_t1_32_f32", msg, msz);
     n->crba_t1 = make_pso(dev, lib, @"rob_crba_t1_f32", msg, msz);
     n->aba_sg32 = make_pso(dev, lib, @"rob_aba_sg32_f32", msg, msz);
+    n->aba_t1_32 = make_pso(dev, lib, @"rob_aba_t1_32_f32", msg, msz);
     n->aba_t1 = make_pso(dev, lib, @"rob_aba_t1_f32", msg, msz);
     n->contact_sg32 = make_pso(dev, lib, @"rob_step_contact_sg32_f32", msg, msz);
+    n->contact_t1 = make_pso(dev, lib, @"rob_step_contact_t1_f32", msg, msz);
     n->contact_gen = make_pso(dev, lib, @"rob_step_contact_gen_f32", msg, msz);
+    n->ilqr_sgm16 = make_pso(dev, lib, @"rob_ilqr_sgm16_f32", msg, msz);
+    n->ilqr_sgm24 = make_pso(dev, lib, @"rob_ilqr_sgm24_f32", msg, msz);
     n->ilqr_small = make_pso(dev, lib, @"rob_ilqr_sg32_small_f32", msg, msz);
     n->ilqr_full = make_pso(dev, lib, @"rob_ilqr_sg32_f32", msg, msz);
 
     const int ok = (n->ro_dummy != nil && n->zero_u32 != nil &&
                     n->finalize_summary != nil && n->fk_jac != nil &&
-                    n->rnea_sg32 != nil && n->rnea_t1 != nil &&
-                    n->crba_sg32 != nil && n->crba_t1 != nil &&
-                    n->aba_sg32 != nil && n->aba_t1 != nil &&
-                    n->contact_sg32 != nil && n->contact_gen != nil &&
-                    n->ilqr_small != nil && n->ilqr_full != nil);
+                    n->rnea_sg32 != nil && n->rnea_t1_32 != nil &&
+                    n->rnea_t1 != nil && n->crba_sg32_16 != nil &&
+                    n->crba_sg32 != nil && n->crba_t1_32 != nil &&
+                    n->crba_t1 != nil && n->aba_sg32 != nil &&
+                    n->aba_t1_32 != nil && n->aba_t1 != nil &&
+                    n->contact_sg32 != nil && n->contact_t1 != nil &&
+                    n->contact_gen != nil && n->ilqr_sgm16 != nil &&
+                    n->ilqr_sgm24 != nil && n->ilqr_small != nil &&
+                    n->ilqr_full != nil);
     if (!ok) {
         clear_robotics_cache(n);
         free(n);
@@ -3957,11 +5498,11 @@ static double hetero_choose_frac(bm_gpu_robotics *eng, int op, uint64_t key,
 static uint64_t measure_gpu_launch_ns(id<MTLCommandBuffer> cb, uint64_t wall,
                                       uint64_t gns, uint64_t cpu_ns)
 {
+    if (wall > cpu_ns + 5000ull && wall > gns) return wall - gns;
     if (cb.GPUStartTime > cb.kernelStartTime && cb.kernelStartTime > 0.0) {
         const double d = (cb.GPUStartTime - cb.kernelStartTime) * 1e9;
         if (d > 0.0 && d < (double)ROB_HETERO_OH_CAP_NS) return (uint64_t)d;
     }
-    if (wall > cpu_ns + 5000ull && wall > gns) return wall - gns;
     return 20000ull;
 }
 
@@ -4099,29 +5640,29 @@ bm_status bm_gpu_robotics_set_split(bm_gpu_robotics *ctx, float gpu_frac)
 // Internal Single-CB GPU Encoding Helpers (Pre-Alloc & TG-Fit Before Encode)
 // ---------------------------------------------------------------------------
 
-static void encode_zero_u32(id<MTLCommandBuffer> cb, robotics_gpu_cache *c,
-                            id<MTLBuffer> buf, uint32_t count)
+static void encode_zero_u32_in(id<MTLComputeCommandEncoder> enc,
+                               robotics_gpu_cache *c, id<MTLBuffer> buf,
+                               uint32_t count)
 {
-    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
     [enc setComputePipelineState:c->zero_u32];
     [enc setBuffer:buf offset:0u atIndex:0u];
     [enc setBytes:&count length:sizeof count atIndex:1u];
     uint32_t tg = count < 64u ? (count > 0u ? count : 1u) : 64u;
     [enc dispatchThreads:MTLSizeMake(count, 1u, 1u)
         threadsPerThreadgroup:MTLSizeMake(tg, 1u, 1u)];
-    [enc endEncoding];
 }
 
-static void encode_finalize_summary(id<MTLCommandBuffer> cb,
-                                    robotics_gpu_cache *c,
-                                    id<MTLBuffer> err_buf,
-                                    id<MTLBuffer> aux_u_buf, size_t aux_u_off,
-                                    id<MTLBuffer> aux_f_buf, size_t aux_f_off,
-                                    id<MTLBuffer> sum_buf, size_t sum_off,
-                                    uint32_t mode, uint32_t b_count)
+static void encode_finalize_summary_in(id<MTLComputeCommandEncoder> enc,
+                                       robotics_gpu_cache *c,
+                                       id<MTLBuffer> err_buf,
+                                       id<MTLBuffer> aux_u_buf,
+                                       size_t aux_u_off,
+                                       id<MTLBuffer> aux_f_buf,
+                                       size_t aux_f_off, id<MTLBuffer> sum_buf,
+                                       size_t sum_off, uint32_t mode,
+                                       uint32_t b_count)
 {
     gpu_rob_sum_p sp = {mode, b_count, 0u, 0u};
-    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
     [enc setComputePipelineState:c->finalize_summary];
     [enc setBuffer:err_buf offset:0u atIndex:0u];
     [enc setBuffer:(aux_u_buf != nil ? aux_u_buf : c->ro_dummy)
@@ -4134,7 +5675,6 @@ static void encode_finalize_summary(id<MTLCommandBuffer> cb,
     [enc setBytes:&sp length:sizeof sp atIndex:4u];
     [enc dispatchThreads:MTLSizeMake(1u, 1u, 1u)
         threadsPerThreadgroup:MTLSizeMake(1u, 1u, 1u)];
-    [enc endEncoding];
 }
 
 static bm_status encode_fk_jac_sc(
@@ -4159,7 +5699,6 @@ static bm_status encode_fk_jac_sc(
     }
     pack_gpu_model(model, (gpu_rob_model *)sc->_sh[ROB_SC_SH_MODEL].contents);
 
-    encode_zero_u32(cb, c, sc->_priv[ROB_SC_PRIV_ERR], 1u);
     gpu_rob_fk_p fp = {b_start,
                        b_count,
                        params->ee_link,
@@ -4167,6 +5706,7 @@ static bm_status encode_fk_jac_sc(
                        {params->ee_offset[0], params->ee_offset[1],
                         params->ee_offset[2], 0.0f}};
     id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+    encode_zero_u32_in(enc, c, sc->_priv[ROB_SC_PRIV_ERR], 1u);
     [enc setComputePipelineState:c->fk_jac];
     [enc setBuffer:sc->_sh[ROB_SC_SH_MODEL] offset:0u atIndex:0u];
     [enc setBuffer:q_buf offset:q_off atIndex:1u];
@@ -4184,12 +5724,11 @@ static bm_status encode_fk_jac_sc(
     uint32_t tgs = (b_count + tg - 1u) / tg;
     [enc dispatchThreadgroups:MTLSizeMake(tgs, 1u, 1u)
         threadsPerThreadgroup:MTLSizeMake(tg, 1u, 1u)];
-    [enc endEncoding];
-
     if (sum_buf != nil) {
-        encode_finalize_summary(cb, c, sc->_priv[ROB_SC_PRIV_ERR], nil, 0u, nil,
-                                0u, sum_buf, sum_off, 0u, b_count);
+        encode_finalize_summary_in(enc, c, sc->_priv[ROB_SC_PRIV_ERR], nil, 0u,
+                                   nil, 0u, sum_buf, sum_off, 0u, b_count);
     }
+    [enc endEncoding];
     return BM_OK;
 }
 
@@ -4208,17 +5747,20 @@ static bm_status encode_rnea_sc(
     }
     gpu_rob_model *gm = (gpu_rob_model *)sc->_sh[ROB_SC_SH_MODEL].contents;
     pack_gpu_model(model, gm);
-    const int use_sg32 = (gm->n_links <= 32u && gm->max_depth <= 10u);
-    id<MTLComputePipelineState> pso = use_sg32 ? c->rnea_sg32 : c->rnea_t1;
+    const int use_t1_32 = (gm->n_links <= 32u && b_count >= 128u);
+    const int use_sg32 =
+        (!use_t1_32 && gm->n_links <= 32u && gm->max_depth <= 10u);
+    id<MTLComputePipelineState> pso =
+        use_t1_32 ? c->rnea_t1_32 : (use_sg32 ? c->rnea_sg32 : c->rnea_t1);
     const uint32_t tg = use_sg32 ? 128u : 64u;
     if (!check_tg_fit(c->zero_u32, 1u) || !check_tg_fit(pso, tg) ||
         (sum_buf != nil && !check_tg_fit(c->finalize_summary, 1u))) {
         return BM_ERR_UNSUPPORTED;
     }
 
-    encode_zero_u32(cb, c, sc->_priv[ROB_SC_PRIV_ERR], 1u);
     gpu_rob_dyn_p dp = {b_start, b_count, fext_buf != nil ? 1u : 0u, 0u};
     id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+    encode_zero_u32_in(enc, c, sc->_priv[ROB_SC_PRIV_ERR], 1u);
     [enc setComputePipelineState:pso];
     [enc setBuffer:sc->_sh[ROB_SC_SH_MODEL] offset:0u atIndex:0u];
     [enc setBuffer:q_buf offset:q_off atIndex:1u];
@@ -4233,12 +5775,11 @@ static bm_status encode_rnea_sc(
     uint32_t tgs = use_sg32 ? ((b_count + 3u) / 4u) : ((b_count + tg - 1u) / tg);
     [enc dispatchThreadgroups:MTLSizeMake(tgs, 1u, 1u)
         threadsPerThreadgroup:MTLSizeMake(tg, 1u, 1u)];
-    [enc endEncoding];
-
     if (sum_buf != nil) {
-        encode_finalize_summary(cb, c, sc->_priv[ROB_SC_PRIV_ERR], nil, 0u, nil,
-                                0u, sum_buf, sum_off, 0u, b_count);
+        encode_finalize_summary_in(enc, c, sc->_priv[ROB_SC_PRIV_ERR], nil, 0u,
+                                   nil, 0u, sum_buf, sum_off, 0u, b_count);
     }
+    [enc endEncoding];
     return BM_OK;
 }
 
@@ -4257,32 +5798,37 @@ static bm_status encode_crba_sc(bm_gpu_robotics *eng, id<MTLCommandBuffer> cb,
     }
     gpu_rob_model *gm = (gpu_rob_model *)sc->_sh[ROB_SC_SH_MODEL].contents;
     pack_gpu_model(model, gm);
-    const int use_sg32 = (gm->n_links <= 32u);
-    id<MTLComputePipelineState> pso = use_sg32 ? c->crba_sg32 : c->crba_t1;
-    const uint32_t tg = 64u;
+    const int use_sg32_16 = (gm->n_links <= 16u);
+    const int use_sg32 = (!use_sg32_16 && gm->n_links <= 32u);
+    id<MTLComputePipelineState> pso =
+        use_sg32_16 ? c->crba_sg32_16
+                    : (use_sg32 ? c->crba_sg32 : c->crba_t1);
+    const uint32_t tg = use_sg32_16 ? 128u : 64u;
     if (!check_tg_fit(c->zero_u32, 1u) || !check_tg_fit(pso, tg) ||
         (sum_buf != nil && !check_tg_fit(c->finalize_summary, 1u))) {
         return BM_ERR_UNSUPPORTED;
     }
 
-    encode_zero_u32(cb, c, sc->_priv[ROB_SC_PRIV_ERR], 1u);
     gpu_rob_dyn_p dp = {b_start, b_count, 0u, 0u};
     id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+    encode_zero_u32_in(enc, c, sc->_priv[ROB_SC_PRIV_ERR], 1u);
     [enc setComputePipelineState:pso];
     [enc setBuffer:sc->_sh[ROB_SC_SH_MODEL] offset:0u atIndex:0u];
     [enc setBuffer:q_buf offset:q_off atIndex:1u];
     [enc setBuffer:m_buf offset:m_off atIndex:2u];
     [enc setBuffer:sc->_priv[ROB_SC_PRIV_ERR] offset:0u atIndex:3u];
     [enc setBytes:&dp length:sizeof dp atIndex:4u];
-    uint32_t tgs = use_sg32 ? ((b_count + 1u) / 2u) : ((b_count + tg - 1u) / tg);
+    uint32_t tgs = use_sg32_16
+                       ? ((b_count + 3u) / 4u)
+                       : (use_sg32 ? ((b_count + 1u) / 2u)
+                                   : ((b_count + tg - 1u) / tg));
     [enc dispatchThreadgroups:MTLSizeMake(tgs, 1u, 1u)
         threadsPerThreadgroup:MTLSizeMake(tg, 1u, 1u)];
-    [enc endEncoding];
-
     if (sum_buf != nil) {
-        encode_finalize_summary(cb, c, sc->_priv[ROB_SC_PRIV_ERR], nil, 0u, nil,
-                                0u, sum_buf, sum_off, 0u, b_count);
+        encode_finalize_summary_in(enc, c, sc->_priv[ROB_SC_PRIV_ERR], nil, 0u,
+                                   nil, 0u, sum_buf, sum_off, 0u, b_count);
     }
+    [enc endEncoding];
     return BM_OK;
 }
 
@@ -4301,37 +5847,80 @@ static bm_status encode_aba_sc(
     }
     gpu_rob_model *gm = (gpu_rob_model *)sc->_sh[ROB_SC_SH_MODEL].contents;
     pack_gpu_model(model, gm);
-    const int use_sg32 = (gm->n_links <= 32u && gm->max_depth <= 10u);
-    id<MTLComputePipelineState> pso = use_sg32 ? c->aba_sg32 : c->aba_t1;
+    const int use_t1_32 = (gm->n_links <= 32u && b_count >= 128u);
+    const int use_sg32 =
+        (!use_t1_32 && gm->n_links <= 32u && gm->max_depth <= 10u);
+    id<MTLComputePipelineState> pso =
+        use_t1_32 ? c->aba_t1_32 : (use_sg32 ? c->aba_sg32 : c->aba_t1);
     const uint32_t tg = 64u;
     if (!check_tg_fit(c->zero_u32, 1u) || !check_tg_fit(pso, tg) ||
         (sum_buf != nil && !check_tg_fit(c->finalize_summary, 1u))) {
         return BM_ERR_UNSUPPORTED;
     }
 
-    encode_zero_u32(cb, c, sc->_priv[ROB_SC_PRIV_ERR], 1u);
-    gpu_rob_dyn_p dp = {b_start, b_count, fext_buf != nil ? 1u : 0u, 0u};
-    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-    [enc setComputePipelineState:pso];
-    [enc setBuffer:sc->_sh[ROB_SC_SH_MODEL] offset:0u atIndex:0u];
-    [enc setBuffer:q_buf offset:q_off atIndex:1u];
-    [enc setBuffer:qd_buf offset:qd_off atIndex:2u];
-    [enc setBuffer:tau_buf offset:tau_off atIndex:3u];
-    [enc setBuffer:(fext_buf != nil ? fext_buf : c->ro_dummy)
-            offset:(fext_buf != nil ? fext_off : 0u)
-           atIndex:4u];
-    [enc setBuffer:qdd_buf offset:qdd_off atIndex:5u];
-    [enc setBuffer:sc->_priv[ROB_SC_PRIV_ERR] offset:0u atIndex:6u];
-    [enc setBytes:&dp length:sizeof dp atIndex:7u];
-    uint32_t tgs = use_sg32 ? ((b_count + 1u) / 2u) : ((b_count + tg - 1u) / tg);
-    [enc dispatchThreadgroups:MTLSizeMake(tgs, 1u, 1u)
-        threadsPerThreadgroup:MTLSizeMake(tg, 1u, 1u)];
-    [enc endEncoding];
-
-    if (sum_buf != nil) {
-        encode_finalize_summary(cb, c, sc->_priv[ROB_SC_PRIV_ERR], nil, 0u, nil,
-                                0u, sum_buf, sum_off, 0u, b_count);
+    uint32_t chunk_b = b_count;
+    if (use_t1_32) {
+        const size_t per_env_bytes =
+            49u * (size_t)gm->n_links * sizeof(float);
+        const size_t cap = 160u * 1024u * 1024u;
+        size_t max_c = per_env_bytes > 0u ? (cap / per_env_bytes) : b_count;
+        if (max_c >= 64u) max_c = (max_c / 64u) * 64u;
+        else if (max_c < 32u) max_c = 32u;
+        if (max_c < (size_t)chunk_b) chunk_b = (uint32_t)max_c;
+        const size_t alloc_envs = (((size_t)chunk_b + 31u) / 32u) * 32u;
+        if (!ensure_priv(sc, eng->dev, ROB_SC_PRIV_WS,
+                         alloc_envs * per_env_bytes)) {
+            return BM_ERR_MEMORY;
+        }
     }
+
+    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+    encode_zero_u32_in(enc, c, sc->_priv[ROB_SC_PRIV_ERR], 1u);
+    if (use_t1_32) {
+        for (uint32_t off = 0u; off < b_count; off += chunk_b) {
+            uint32_t cnt = b_count - off;
+            if (cnt > chunk_b) cnt = chunk_b;
+            gpu_rob_dyn_p dp = {b_start + off, cnt,
+                                fext_buf != nil ? 1u : 0u, 0u};
+            [enc setComputePipelineState:pso];
+            [enc setBuffer:sc->_sh[ROB_SC_SH_MODEL] offset:0u atIndex:0u];
+            [enc setBuffer:q_buf offset:q_off atIndex:1u];
+            [enc setBuffer:qd_buf offset:qd_off atIndex:2u];
+            [enc setBuffer:tau_buf offset:tau_off atIndex:3u];
+            [enc setBuffer:(fext_buf != nil ? fext_buf : c->ro_dummy)
+                    offset:(fext_buf != nil ? fext_off : 0u)
+                   atIndex:4u];
+            [enc setBuffer:qdd_buf offset:qdd_off atIndex:5u];
+            [enc setBuffer:sc->_priv[ROB_SC_PRIV_ERR] offset:0u atIndex:6u];
+            [enc setBytes:&dp length:sizeof dp atIndex:7u];
+            [enc setBuffer:sc->_priv[ROB_SC_PRIV_WS] offset:0u atIndex:8u];
+            uint32_t tgs = (cnt + tg - 1u) / tg;
+            [enc dispatchThreadgroups:MTLSizeMake(tgs, 1u, 1u)
+                threadsPerThreadgroup:MTLSizeMake(tg, 1u, 1u)];
+        }
+    } else {
+        gpu_rob_dyn_p dp = {b_start, b_count, fext_buf != nil ? 1u : 0u, 0u};
+        [enc setComputePipelineState:pso];
+        [enc setBuffer:sc->_sh[ROB_SC_SH_MODEL] offset:0u atIndex:0u];
+        [enc setBuffer:q_buf offset:q_off atIndex:1u];
+        [enc setBuffer:qd_buf offset:qd_off atIndex:2u];
+        [enc setBuffer:tau_buf offset:tau_off atIndex:3u];
+        [enc setBuffer:(fext_buf != nil ? fext_buf : c->ro_dummy)
+                offset:(fext_buf != nil ? fext_off : 0u)
+               atIndex:4u];
+        [enc setBuffer:qdd_buf offset:qdd_off atIndex:5u];
+        [enc setBuffer:sc->_priv[ROB_SC_PRIV_ERR] offset:0u atIndex:6u];
+        [enc setBytes:&dp length:sizeof dp atIndex:7u];
+        uint32_t tgs =
+            use_sg32 ? ((b_count + 1u) / 2u) : ((b_count + tg - 1u) / tg);
+        [enc dispatchThreadgroups:MTLSizeMake(tgs, 1u, 1u)
+            threadsPerThreadgroup:MTLSizeMake(tg, 1u, 1u)];
+    }
+    if (sum_buf != nil) {
+        encode_finalize_summary_in(enc, c, sc->_priv[ROB_SC_PRIV_ERR], nil, 0u,
+                                   nil, 0u, sum_buf, sum_off, 0u, b_count);
+    }
+    [enc endEncoding];
     return BM_OK;
 }
 
@@ -4347,10 +5936,12 @@ static bm_status encode_step_contact_sc(
     uint32_t b_count)
 {
     robotics_gpu_cache *c = eng->cache;
-    const int use_sg32 = (model->n_links <= 32u && model->n_dof <= 32u &&
-                          params->n_spheres <= 8u);
+    const int fits_small = (model->n_links <= 32u && model->n_dof <= 32u &&
+                            params->n_spheres <= 8u);
+    const int use_t1 = (fits_small && b_count >= 64u);
+    const int use_sg32 = (fits_small && !use_t1);
     id<MTLComputePipelineState> pso =
-        use_sg32 ? c->contact_sg32 : c->contact_gen;
+        use_t1 ? c->contact_t1 : (use_sg32 ? c->contact_sg32 : c->contact_gen);
     const uint32_t tg = use_sg32 ? 32u : 64u;
     if (!check_tg_fit(c->zero_u32, 1u) || !check_tg_fit(pso, tg) ||
         (sum_buf != nil && !check_tg_fit(c->finalize_summary, 1u))) {
@@ -4371,26 +5962,33 @@ static bm_status encode_step_contact_sc(
         const size_t nd = (size_t)model->n_dof;
         const size_t ns3 = (size_t)params->n_spheres * 3u;
         const size_t per_env_bytes =
-            (2u * nd * nd + 2u * ns3 * nd + ns3 * ns3) * sizeof(float);
-        const size_t cap = 64u * 1024u * 1024u;
+            ((use_t1 ? 1u : 2u) * nd * nd + 2u * ns3 * nd + ns3 * ns3) *
+            sizeof(float);
+        const size_t cap =
+            use_t1 ? (96u * 1024u * 1024u) : (64u * 1024u * 1024u);
         size_t max_c = per_env_bytes > 0u ? (cap / per_env_bytes) : b_count;
-        if (max_c < 1u) max_c = 1u;
+        if (use_t1 && max_c >= 64u) max_c = (max_c / 64u) * 64u;
+        else if (max_c < 1u) max_c = 1u;
         if (max_c < (size_t)chunk_b) chunk_b = (uint32_t)max_c;
+        const size_t alloc_envs =
+            use_t1 ? ((((size_t)chunk_b + 31u) / 32u) * 32u) : (size_t)chunk_b;
         if (!ensure_priv(sc, eng->dev, ROB_SC_PRIV_WS,
-                         (size_t)chunk_b * per_env_bytes)) {
+                         alloc_envs * per_env_bytes)) {
             return BM_ERR_MEMORY;
         }
     }
 
     pack_gpu_model(model, (gpu_rob_model *)sc->_sh[ROB_SC_SH_MODEL].contents);
-    encode_zero_u32(cb, c, sc->_priv[ROB_SC_PRIV_ERR], 1u);
-
     const int write_act = (act_buf != nil || sum_buf != nil);
     id<MTLBuffer> act_dst =
         (act_buf != nil) ? act_buf : sc->_priv[ROB_SC_PRIV_AUX_U];
     const size_t act_dst_off = (act_buf != nil) ? act_off : 0u;
+
+    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+    encode_zero_u32_in(enc, c, sc->_priv[ROB_SC_PRIV_ERR], 1u);
     if (act_buf == nil && sum_buf != nil) {
-        encode_zero_u32(cb, c, sc->_priv[ROB_SC_PRIV_AUX_U], b_start + b_count);
+        encode_zero_u32_in(enc, c, sc->_priv[ROB_SC_PRIV_AUX_U],
+                           b_start + b_count);
     }
 
     if (use_sg32) {
@@ -4398,7 +5996,6 @@ static bm_status encode_step_contact_sc(
             (gpu_rob_contact_p *)sc->_sh[ROB_SC_SH_PARAM].contents;
         pack_gpu_contact_p(params, b_start, b_count, lam_buf != nil, write_act,
                            gp);
-        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
         [enc setComputePipelineState:c->contact_sg32];
         [enc setBuffer:sc->_sh[ROB_SC_SH_MODEL] offset:0u atIndex:0u];
         [enc setBuffer:q_in_buf offset:q_in_off atIndex:1u];
@@ -4417,7 +6014,6 @@ static bm_status encode_step_contact_sc(
         [enc setBuffer:sc->_sh[ROB_SC_SH_PARAM] offset:0u atIndex:10u];
         [enc dispatchThreadgroups:MTLSizeMake(b_count, 1u, 1u)
             threadsPerThreadgroup:MTLSizeMake(32u, 1u, 1u)];
-        [enc endEncoding];
     } else {
         for (uint32_t off = 0u; off < b_count; off += chunk_b) {
             uint32_t cnt = b_count - off;
@@ -4425,8 +6021,7 @@ static bm_status encode_step_contact_sc(
             gpu_rob_contact_p gp;
             pack_gpu_contact_p(params, b_start + off, cnt, lam_buf != nil,
                                write_act, &gp);
-            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-            [enc setComputePipelineState:c->contact_gen];
+            [enc setComputePipelineState:pso];
             [enc setBuffer:sc->_sh[ROB_SC_SH_MODEL] offset:0u atIndex:0u];
             [enc setBuffer:q_in_buf offset:q_in_off atIndex:1u];
             [enc setBuffer:qd_in_buf offset:qd_in_off atIndex:2u];
@@ -4447,16 +6042,16 @@ static bm_status encode_step_contact_sc(
             uint32_t tgs = (cnt + tg - 1u) / tg;
             [enc dispatchThreadgroups:MTLSizeMake(tgs, 1u, 1u)
                 threadsPerThreadgroup:MTLSizeMake(tg, 1u, 1u)];
-            [enc endEncoding];
         }
     }
 
     if (sum_buf != nil) {
-        encode_finalize_summary(
-            cb, c, sc->_priv[ROB_SC_PRIV_ERR], act_dst,
+        encode_finalize_summary_in(
+            enc, c, sc->_priv[ROB_SC_PRIV_ERR], act_dst,
             act_dst_off + (size_t)b_start * sizeof(uint32_t), nil, 0u, sum_buf,
             sum_off, 1u, b_count);
     }
+    [enc endEncoding];
     return BM_OK;
 }
 
@@ -4475,8 +6070,9 @@ static bm_status encode_ilqr_sc(
     const bm_robotics_ilqr_params *params, uint32_t b_start, uint32_t b_count)
 {
     robotics_gpu_cache *c = eng->cache;
-    const int use_small = (params->n_x <= 24u && params->n_u <= 8u);
-    id<MTLComputePipelineState> pso = use_small ? c->ilqr_small : c->ilqr_full;
+    id<MTLComputePipelineState> pso = c->ilqr_full;
+    if (params->n_u <= 8u && params->n_x <= 16u) pso = c->ilqr_sgm16;
+    else if (params->n_u <= 8u && params->n_x <= 24u) pso = c->ilqr_sgm24;
     if (!check_tg_fit(c->zero_u32, 1u) || !check_tg_fit(pso, 32u) ||
         (sum_buf != nil && !check_tg_fit(c->finalize_summary, 1u))) {
         return BM_ERR_UNSUPPORTED;
@@ -4503,12 +6099,13 @@ static bm_status encode_ilqr_sc(
         return BM_ERR_MEMORY;
     }
 
-    encode_zero_u32(cb, c, sc->_priv[ROB_SC_PRIV_ERR], 1u);
-    encode_zero_u32(cb, c, sc->_priv[ROB_SC_PRIV_AUX_U], b_count);
-
     id<MTLBuffer> cost_dst =
         (cost_buf != nil) ? cost_buf : sc->_priv[ROB_SC_PRIV_AUX_F];
     const size_t cost_dst_off = (cost_buf != nil) ? cost_off : 0u;
+
+    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+    encode_zero_u32_in(enc, c, sc->_priv[ROB_SC_PRIV_ERR], 1u);
+    encode_zero_u32_in(enc, c, sc->_priv[ROB_SC_PRIV_AUX_U], b_count);
 
     for (uint32_t off = 0u; off < b_count; off += chunk_b) {
         uint32_t cnt = b_count - off;
@@ -4534,7 +6131,6 @@ static bm_status encode_ilqr_sc(
             params->tol,
             0.0f,
             0.0f};
-        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
         [enc setComputePipelineState:pso];
         [enc setBuffer:a_buf offset:a_off atIndex:0u];
         [enc setBuffer:b_buf offset:b_off atIndex:1u];
@@ -4566,25 +6162,15 @@ static bm_status encode_ilqr_sc(
         [enc setBytes:&ip length:sizeof ip atIndex:17u];
         [enc dispatchThreadgroups:MTLSizeMake(cnt, 1u, 1u)
             threadsPerThreadgroup:MTLSizeMake(32u, 1u, 1u)];
-        [enc endEncoding];
     }
 
     if (sum_buf != nil) {
-        // When b_start > 0, cost_dst starts at b_start!
-        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-        gpu_rob_sum_p sp = {2u, b_count, 0u, 0u};
-        [enc setComputePipelineState:c->finalize_summary];
-        [enc setBuffer:sc->_priv[ROB_SC_PRIV_ERR] offset:0u atIndex:0u];
-        [enc setBuffer:sc->_priv[ROB_SC_PRIV_AUX_U] offset:0u atIndex:1u];
-        [enc setBuffer:cost_dst
-                offset:cost_dst_off + (size_t)b_start * sizeof(float)
-               atIndex:2u];
-        [enc setBuffer:sum_buf offset:sum_off atIndex:3u];
-        [enc setBytes:&sp length:sizeof sp atIndex:4u];
-        [enc dispatchThreads:MTLSizeMake(1u, 1u, 1u)
-            threadsPerThreadgroup:MTLSizeMake(1u, 1u, 1u)];
-        [enc endEncoding];
+        encode_finalize_summary_in(
+            enc, c, sc->_priv[ROB_SC_PRIV_ERR], sc->_priv[ROB_SC_PRIV_AUX_U],
+            0u, cost_dst, cost_dst_off + (size_t)b_start * sizeof(float),
+            sum_buf, sum_off, 2u, b_count);
     }
+    [enc endEncoding];
     return BM_OK;
 }
 
