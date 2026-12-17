@@ -470,6 +470,17 @@ typedef struct vs_case {
     "131072x4194304x8x32"
 #define GNN_GPU_EDGE_SOFTMAX_SIZES                                             \
     "32768x1048576x8 65536x2097152x8 131072x4194304x8 131072x4194304x16"
+#define VISION_HETERO_LK_SIZES                                                 \
+    "1024x1024x4096 1920x1080x8192 1920x1080x32768 3840x2160x65536"
+#define VISION_GPU_TVL1_SIZES "640x480 1280x720 1920x1080 2560x1440"
+#define VISION_GPU_SGM_SIZES                                                   \
+    "640x480x64 1280x720x64 1280x720x128 1920x1080x128"
+#define VISION_HETERO_SGM_SIZES                                                \
+    "4x640x480x64 8x640x480x64 4x1280x720x64 4x1280x720x128"
+#define VISION_HETERO_RANSAC_H_SIZES                                           \
+    "4096x4096 8192x8192 16384x16384 32768x16384"
+#define VISION_HETERO_RANSAC_F_SIZES                                           \
+    "4096x4096 8192x8192 16384x16384 32768x16384"
 
 // One line per case. A case on another device brings its own prepare.
 static const vs_case cases[] = {
@@ -2347,6 +2358,42 @@ static const vs_case cases[] = {
      "10-core GCD / GCD + vForce",
      "bm_gpu_gnn_edge_softmax_f32 (GPU segmented multi-head edge softmax)",
      GNN_GPU_EDGE_SOFTMAX_SIZES, "4096x131072x8", vs_gnn_prepare},
+    // Whole-machine baremetal computer vision geometry, pyramidal Lucas-Kanade
+    // sparse tracking, single-CB dense TV-L1 optical flow, single-CB & batched
+    // Census + 8-path SGM stereo matching, and batched Homography / Fundamental
+    // Matrix RANSAC + exact LM refinement raced against Apple MPSGraph
+    // (L1/L0/exL1/exL0 + .ev), Accelerate (vImage, vDSP, $NEWLAPACK), and
+    // 10-core zero-malloc GCD baselines.
+    {"vision.hetero.lk_track.f32",
+     "fastest passing of MPSGraph (L1/L0/exL1/exL0 + .ev), 10-core Accelerate "
+     "vImage+GCD, and 10-core GCD pyramidal LK",
+     "bm_gpu_vision_lk_track_f32 (HETERO Metal + 10-core NEON pyramidal LK)",
+     VISION_HETERO_LK_SIZES, "256x256x512", vs_vision_prepare},
+    {"gpu.vision.flow_tvl1.f32",
+     "fastest passing of MPSGraph TV-L1 (L1/L0/exL1/exL0 + .ev), 10-core "
+     "Accelerate vDSP+GCD, and 10-core GCD",
+     "bm_gpu_vision_flow_tvl1_f32 (single-CB GPU fused-4 tile TV-L1)",
+     VISION_GPU_TVL1_SIZES, "128x96", vs_vision_prepare},
+    {"gpu.vision.stereo_sgm.f32",
+     "fastest passing of MPSGraph Census+SGM (L1/L0/exL1/exL0 + .ev) and "
+     "10-core zero-malloc GCD 8-path SGM",
+     "bm_gpu_vision_stereo_sgm_f32 (single-CB GPU simdgroup-register 8-path SGM)",
+     VISION_GPU_SGM_SIZES, "96x64x32", vs_vision_prepare},
+    {"vision.hetero.stereo_sgm.f32",
+     "fastest passing single-device baseline (MPSGraph Census+SGM + .ev and "
+     "10-core zero-malloc GCD batched SGM)",
+     "bm_gpu_vision_stereo_sgm_f32 (HETERO Metal + 10-core NEON batched SGM)",
+     VISION_HETERO_SGM_SIZES, "4x96x64x32", vs_vision_prepare},
+    {"vision.hetero.ransac_homography.f32",
+     "fastest passing of MPSGraph MSAC (L1/L0/exL1/exL0 + .ev), 10-core "
+     "Accelerate $NEWLAPACK+GCD, and 10-core GCD",
+     "bm_gpu_vision_ransac_homography_f32 (HETERO Metal + 10-core NEON H-RANSAC+LM)",
+     VISION_HETERO_RANSAC_H_SIZES, "512x512", vs_vision_prepare},
+    {"vision.hetero.ransac_fundamental.f32",
+     "fastest passing of MPSGraph MSAC (L1/L0/exL1/exL0 + .ev), 10-core "
+     "Accelerate $NEWLAPACK+GCD, and 10-core GCD",
+     "bm_gpu_vision_ransac_fundamental_f32 (HETERO Metal + 10-core NEON F-RANSAC+LM)",
+     VISION_HETERO_RANSAC_F_SIZES, "512x512", vs_vision_prepare},
 };
 
 #define CASE_COUNT (sizeof cases / sizeof cases[0])

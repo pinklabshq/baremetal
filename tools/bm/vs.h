@@ -655,4 +655,13 @@ bm_status vs_mesh_prepare(const vs_request *request, vs_pair *pair,
 bm_status vs_gnn_prepare(const vs_request *request, vs_pair *pair,
                          char *message, size_t message_size);
 
+// Whole-machine baremetal computer vision geometry, pyramidal Lucas-Kanade
+// sparse tracking, single-CB dense TV-L1 optical flow, single-CB and batched
+// Census + 8-path SGM stereo matching, and batched Homography / Fundamental
+// Matrix RANSAC + exact LM refinement cases raced head to head against Apple
+// MPSGraph (L1/L0/exL1/exL0 + .ev), Accelerate (vImage, vDSP, $NEWLAPACK),
+// and zero-malloc 10-core GCD baselines.
+bm_status vs_vision_prepare(const vs_request *request, vs_pair *pair,
+                            char *message, size_t message_size);
+
 #endif
