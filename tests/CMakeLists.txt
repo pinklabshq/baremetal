@@ -315,7 +315,7 @@ if(NOT CMAKE_C_FLAGS MATCHES "-fsanitize" AND NOT BM_SANITIZE)
             $<TARGET_FILE:test_fem> $<TARGET_FILE:test_tomo>
             $<TARGET_FILE:test_mcmc> $<TARGET_FILE:test_em>
             $<TARGET_FILE:test_qsim> $<TARGET_FILE:test_fin>
-            $<TARGET_FILE:test_robotics>)
+            $<TARGET_FILE:test_robotics> $<TARGET_FILE:test_slam>)
   set_tests_properties(sme_streaming_only PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 # The listings under tests/sme say the check itself works: it must reject SVE
@@ -1413,3 +1413,22 @@ target_link_libraries(test_robotics PRIVATE
   "-framework Foundation")
 add_test(NAME robotics_hw COMMAND test_robotics hw)
 set_tests_properties(robotics_hw PROPERTIES LABELS hw TIMEOUT 300)
+
+# Whole-machine visual-inertial odometry, matrix-free Schur-complement sparse
+# bundle adjustment, and SE(3) pose-graph SLAM checks cover descriptor/overlap/
+# range/non-finite validation, SO(3)/SE(3) Lie-group and Taylor proofs, Forster
+# IMU preintegration analytical/FD/PSD proofs, Brown-Conrady IRLS FD Jacobians,
+# dense-vs-matrix-free Schur equivalence, synthetic BA recovery (<1e-3 px RMSE),
+# noiseless and noisy 3D PGO anchor-invariance proofs, and 4-thread CPU TSan
+# stress (non-hw); slam_hw covers Metal GPU and HETERO parity across all 4
+# pillars, breakdown status codes, minimal 1-element and full-slot private
+# buffer matrices, extreme 0.01/0.99 hetero splits, single-CB 4-pillar chaining
+# with 0xA5 canaries at off=4u, and 4-caller shared-handle TSan stress.
+bm_add_test(test_slam SOURCES test_slam.m)
+target_compile_options(test_slam PRIVATE
+  $<$<COMPILE_LANGUAGE:OBJC>:-fobjc-arc>)
+target_link_libraries(test_slam PRIVATE
+  "-framework Metal"
+  "-framework Foundation")
+add_test(NAME slam_hw COMMAND test_slam hw)
+set_tests_properties(slam_hw PROPERTIES LABELS hw TIMEOUT 300)
