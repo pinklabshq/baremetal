@@ -318,7 +318,8 @@ if(NOT CMAKE_C_FLAGS MATCHES "-fsanitize" AND NOT BM_SANITIZE)
             $<TARGET_FILE:test_robotics> $<TARGET_FILE:test_slam>
             $<TARGET_FILE:test_wavelet> $<TARGET_FILE:test_ode>
             $<TARGET_FILE:test_rf> $<TARGET_FILE:test_gp>
-            $<TARGET_FILE:test_mesh> $<TARGET_FILE:test_gnn>)
+            $<TARGET_FILE:test_mesh> $<TARGET_FILE:test_gnn>
+            $<TARGET_FILE:test_vision>)
   set_tests_properties(sme_streaming_only PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 # The listings under tests/sme say the check itself works: it must reject SVE
@@ -1564,3 +1565,26 @@ target_link_libraries(test_gnn PRIVATE
   "-framework Foundation")
 add_test(NAME gnn_hw COMMAND test_gnn hw)
 set_tests_properties(gnn_hw PROPERTIES LABELS hw TIMEOUT 600)
+
+# Whole-machine baremetal computer vision geometry, pyramidal Lucas-Kanade
+# sparse feature tracking, coarse-to-fine dense TV-L1 optical flow, Census +
+# 4/8-path Semi-Global Stereo Matching, and Philox-4x32-10 Homography &
+# Fundamental Matrix RANSAC + exact LM checks cover descriptor/range/non-finite
+# /overlap validation, pure-double parity across all 4 pillars, exact subpixel
+# translation and 6-DOF affine LK recovery, OOB and flat-patch rejection, exact
+# TV-L1 zero-flow fixed point and rigid/rotational/sheared EPE accuracy, exact
+# 8-path SGM integer parity and slanted-plane/stepped-depth accuracy, exact
+# projective Homography and rank-2 Fundamental recovery under 50% outliers, and
+# 4-thread CPU TSan stress (non-hw); vision_hw covers all Metal GPU kernel
+# tiers, minimal and full-slot MTLStorageModePrivate matrices, extreme
+# 0.01/0.99 hetero splits with 66-call adaptive recalibration, single-CB 5-op
+# encode chaining with 0xA5 guard canaries at off=4u, distinct summary error
+# codes, and 4-caller shared-handle GPU/HETERO/_encode TSan stress.
+bm_add_test(test_vision SOURCES test_vision.m)
+target_compile_options(test_vision PRIVATE
+  $<$<COMPILE_LANGUAGE:OBJC>:-fobjc-arc>)
+target_link_libraries(test_vision PRIVATE
+  "-framework Metal"
+  "-framework Foundation")
+add_test(NAME vision_hw COMMAND test_vision hw)
+set_tests_properties(vision_hw PROPERTIES LABELS hw TIMEOUT 300)
