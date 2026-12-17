@@ -2869,6 +2869,7 @@ static int aba_4x_neon(const rob_prep_model *pm, const float *q_b,
         }
     }
     const float32x4_t min_piv = vdupq_n_f32(1.0e-12f);
+    const uint32x4_t exp_m = vdupq_n_u32(0x7F800000u);
     for (int32_t ii = (int32_t)nl - 1; ii >= 0; ii--) {
         const uint32_t i = (uint32_t)ii;
         const uint32_t jt = pm->joint[i];
@@ -2877,7 +2878,11 @@ static int aba_4x_neon(const rob_prep_model *pm, const float *q_b,
         if (jt <= 5u) {
             for (uint32_t r = 0u; r < 6u; r++) U[i][r] = IA[i][g_sym6_idx[r][jt]];
             float32x4_t dv = vaddq_f32(U[i][jt], vdupq_n_f32(pm->arm[i]));
-            if (vminvq_u32(vcgtq_f32(dv, min_piv)) == 0u) return 0;
+            if (vminvq_u32(vcgtq_f32(dv, min_piv)) == 0u ||
+                vmaxvq_u32(vceqq_u32(
+                    vandq_u32(vreinterpretq_u32_f32(dv), exp_m), exp_m)) != 0u) {
+                return 0;
+            }
             dpiv[i] = dv;
             float32x4_t uv = vsubq_f32(
                 vfmsq_n_f32(load4_strided(tau_b, (uint32_t)d, nd),
@@ -2914,7 +2919,6 @@ static int aba_4x_neon(const rob_prep_model *pm, const float *q_b,
                 pA[p][k] = vaddq_f32(pA[p][k], pap[k]);
         }
     }
-    const uint32x4_t exp_m = vdupq_n_u32(0x7F800000u);
     uint32x4_t nf_bad = vdupq_n_u32(0u);
     for (uint32_t i = 0u; i < nl; i++) {
         const int32_t p = pm->parent[i];
