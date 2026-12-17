@@ -501,6 +501,12 @@ typedef struct vs_case {
 #define SPH_GPU_WCSPH_SIZES "32768x4 65536x4 131072x4 262144x2"
 #define SPH_GPU_DFSPH_SIZES "32768x1 65536x1 131072x1 262144x1"
 #define SPH_HETERO_QUERY_SIZES "65536x64 131072x64 262144x64 524288x64"
+#define MPM_HETERO_CONS_SIZES "262144 1048576 2097152 4194304"
+#define MPM_GPU_P2G_SIZES "262144x64 1048576x64 2097152x128 4194304x128"
+#define MPM_HETERO_G2P_SIZES "262144x64 1048576x64 2097152x128 4194304x128"
+#define MPM_HETERO_GRID_SIZES "64 96 128 192"
+#define MPM_GPU_STEP_SIZES                                                     \
+    "262144x64x8 524288x64x8 1048576x128x8 2097152x128x8"
 
 // One line per case. A case on another device brings its own prepare.
 static const vs_case cases[] = {
@@ -2519,6 +2525,40 @@ static const vs_case cases[] = {
      "10-core Accelerate vDSP_vsma, and 10-core GCD)",
      "bm_gpu_sph_neighbor_query_f32 (HETERO SG-coalesced GPU + 10-core NEON)",
      SPH_HETERO_QUERY_SIZES, "2048x16", vs_sph_prepare},
+    // Whole-machine baremetal MLS-MPM against MPSGraph (L1/L0/exL1/exL0 +
+    // .ev), Accelerate ($NEWLAPACK sgesvd_), and zero-malloc 10-core GCD
+    // baselines, on seeded particle blocks at 8 per cell.
+    {"mpm.hetero.constitutive.f32",
+     "fastest passing of MPSGraph (L1/L0/exL1/exL0 + .ev) Jacobi SVD, "
+     "10-core GCD, and 10-core GCD + $NEWLAPACK sgesvd_",
+     "bm_gpu_mpm_constitutive_f32 (HETERO GPU + 10-core NEON snow)",
+     MPM_HETERO_CONS_SIZES, "16384", vs_mpm_prepare},
+    {"gpu.mpm.p2g.f32",
+     "fastest passing of MPSGraph (L1/L0/exL1/exL0 + .ev) scatter-add and "
+     "zero-malloc 10-core GCD two-color slabs",
+     "bm_gpu_mpm_p2g_f32 (GPU brick-binned threadgroup MLS-MPM P2G)",
+     MPM_GPU_P2G_SIZES, "16384x32", vs_mpm_prepare},
+    {"mpm.hetero.g2p.f32",
+     "fastest passing of MPSGraph (L1/L0/exL1/exL0 + .ev) gather and "
+     "zero-malloc 10-core GCD",
+     "bm_gpu_mpm_g2p_f32 (HETERO GPU + 10-core NEON APIC/MLS G2P)",
+     MPM_HETERO_G2P_SIZES, "16384x32", vs_mpm_prepare},
+    {"mpm.hetero.grid_op.f32",
+     "fastest passing of MPSGraph (L1/L0/exL1/exL0 + .ev) and zero-malloc "
+     "10-core GCD",
+     "bm_gpu_mpm_grid_op_f32 (HETERO GPU + 10-core NEON walls + colliders)",
+     MPM_HETERO_GRID_SIZES, "32", vs_mpm_prepare},
+    {"gpu.mpm.step_elastic.f32",
+     "fastest passing of MPSGraph (L1/L0/exL1/exL0 + .ev) four-graph "
+     "substeps and zero-malloc 10-core GCD",
+     "bm_gpu_mpm_step_f32 (GPU fixed-corotated substeps, one command buffer)",
+     MPM_GPU_STEP_SIZES, "16384x32x4", vs_mpm_prepare},
+    {"gpu.mpm.step_plastic.f32",
+     "fastest passing of MPSGraph (L1/L0/exL1/exL0 + .ev) four-graph "
+     "substeps and zero-malloc 10-core GCD",
+     "bm_gpu_mpm_step_f32 (GPU Drucker-Prager sand substeps, one command "
+     "buffer)",
+     MPM_GPU_STEP_SIZES, "16384x32x4", vs_mpm_prepare},
 };
 
 #define CASE_COUNT (sizeof cases / sizeof cases[0])

@@ -697,4 +697,12 @@ bm_status vs_spectral_prepare(const vs_request *request, vs_pair *pair,
 bm_status vs_sph_prepare(const vs_request *request, vs_pair *pair,
                          char *message, size_t message_size);
 
+// Whole-machine baremetal MLS-MPM cases (the snow constitutive update, G2P,
+// and grid update split across GPU and CPU, and GPU P2G and multi-substep
+// elastic and Drucker-Prager sand steps) raced head to head against Apple
+// MPSGraph (L1/L0/exL1/exL0 + .ev), Accelerate ($NEWLAPACK sgesvd_), and
+// zero-malloc 10-core GCD baselines.
+bm_status vs_mpm_prepare(const vs_request *request, vs_pair *pair,
+                         char *message, size_t message_size);
+
 #endif
