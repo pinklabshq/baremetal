@@ -551,6 +551,19 @@ static uint32_t validate_f32_array(const float *arr, size_t n)
     return emask;
 }
 
+__attribute__((visibility("hidden"))) bm_status bm_cpu_chem_validate_inputs(
+    const bm_chem_basis_desc *b, const float *atom_xyzq, int check_atom_pairs,
+    const float *shell_geom, const uint32_t *shell_meta, const float *prim_data,
+    const float *density)
+{
+    uint32_t emask = validate_basis_arrays(b, atom_xyzq, check_atom_pairs,
+                                           shell_geom, shell_meta, prim_data);
+    if (density != NULL) {
+        emask |= validate_f32_array(density, (size_t)b->n_bf * b->n_bf);
+    }
+    return emask_to_status(emask);
+}
+
 // ---------------------------------------------------------------------------
 // 1D Hermite Expansion Coefficients E_t^{i, j} & Axis-Collapsed R Contraction
 // ---------------------------------------------------------------------------
@@ -3086,6 +3099,19 @@ __attribute__((visibility("hidden"))) bm_status bm_cpu_chem_dft_xc_range(
         if (ne_out != NULL) *ne_out = 0.0;
         return BM_OK;
     }
+    uint32_t gmask = 0u;
+    for (uint32_t g = g_start; g < g_end; g++) {
+        const float x = grid_xyzw[4u * g + 0u];
+        const float y = grid_xyzw[4u * g + 1u];
+        const float z = grid_xyzw[4u * g + 2u];
+        const float w = grid_xyzw[4u * g + 3u];
+        if (!isfinite(x) || !isfinite(y) || !isfinite(z) || !isfinite(w)) {
+            gmask |= 1u;
+        } else if (w < 0.0f) {
+            gmask |= 2u;
+        }
+    }
+    if (gmask != 0u) return emask_to_status(gmask);
 
     const int is_pbe = (params->functional == BM_CHEM_XC_PBE);
     const float rtol =
