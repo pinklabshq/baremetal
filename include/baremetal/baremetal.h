@@ -70,5 +70,6 @@
 #include <baremetal/rf.h>
 #include <baremetal/gp.h>
 #include <baremetal/mesh.h>
+#include <baremetal/gnn.h>
 
 #endif
