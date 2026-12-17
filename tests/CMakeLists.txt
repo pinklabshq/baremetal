@@ -320,7 +320,7 @@ if(NOT CMAKE_C_FLAGS MATCHES "-fsanitize" AND NOT BM_SANITIZE)
             $<TARGET_FILE:test_rf> $<TARGET_FILE:test_gp>
             $<TARGET_FILE:test_mesh> $<TARGET_FILE:test_gnn>
             $<TARGET_FILE:test_vision> $<TARGET_FILE:test_comm>
-            $<TARGET_FILE:test_spectral>)
+            $<TARGET_FILE:test_spectral> $<TARGET_FILE:test_sph>)
   set_tests_properties(sme_streaming_only PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 # The listings under tests/sme say the check itself works: it must reject SVE
@@ -1635,3 +1635,25 @@ target_link_libraries(test_spectral PRIVATE
   "-framework Foundation")
 add_test(NAME spectral_hw COMMAND test_spectral hw)
 set_tests_properties(spectral_hw PROPERTIES LABELS hw TIMEOUT 300)
+
+# Whole-machine baremetal Smoothed Particle Hydrodynamics (WCSPH and DFSPH)
+# fluid engine checks cover Morton 3D and parameter/range/overlap validation,
+# kernel partition-of-unity and derivative checks, 100% exact neighbor recall
+# and precision against pure-double O(N^2), exact pairwise Newton 3rd-law
+# momentum conservation and viscous dissipation, hydrostatic pressure profiles,
+# multi-substep WCSPH and monotonic DFSPH incompressibility convergence,
+# Shepard constant-field and XSPH momentum conservation, and 4-thread CPU TSan
+# stress (non-hw); sph_hw covers Metal GPU and HETERO parity across N=1/odd/4097
+# and all kernels/query modes, distinct non-finite vs range summary codes,
+# minimal N=1 and full-slot MTLStorageModePrivate matrices, extreme 0.01/0.99
+# hetero splits with 66-call adaptive recalibration and CPU-fallback recovery,
+# single-CB 6-op encode chaining with 0xA5 guard canaries at off4=4u, and
+# 4-caller shared-handle GPU/HETERO/_encode TSan stress.
+bm_add_test(test_sph SOURCES test_sph.m)
+target_compile_options(test_sph PRIVATE
+  $<$<COMPILE_LANGUAGE:OBJC>:-fobjc-arc>)
+target_link_libraries(test_sph PRIVATE
+  "-framework Metal"
+  "-framework Foundation")
+add_test(NAME sph_hw COMMAND test_sph hw)
+set_tests_properties(sph_hw PROPERTIES LABELS hw TIMEOUT 300)
