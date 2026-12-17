@@ -2603,27 +2603,29 @@ static NSString *wavelet_metal_source(void)
         "                               device float2 *out_c [[buffer(2)]],\n"
         "                               constant PCsMri &P [[buffer(3)]],\n"
         "                               constant uint &mode [[buffer(4)]],\n"
+        "                               threadgroup float2 *sm [[threadgroup(0)]],\n"
         "                               uint2 tg_id [[threadgroup_position_in_grid]],\n"
         "                               uint lid [[thread_index_in_threadgroup]]) {\n"
         "    // mode: 0 = fwd from planar (z_re,z_im) -> out_c; 1 = inv from out_c -> out_c\n"
         "    uint b = tg_id.y;\n"
         "    uint r = tg_id.x;\n"
         "    if (b >= P.batch || r >= P.h) return;\n"
-        "    threadgroup float2 sm[2048];\n"
         "    const ulong off = (ulong(b) * ulong(P.h) + ulong(r)) * ulong(P.w);\n"
         "    const uint w = P.w, l2w = P.log2_w;\n"
+        "    const uint tg_sz = min(256u, max(32u, w >> 2u));\n"
         "    if (mode == 0u) {\n"
-        "        for (uint c = lid; c < w; c += 256u) {\n"
-        "            sm[bitrev_u(c, l2w)] = float2(z_re[off + c], z_im[off + c]);\n"
+        "        const bool rp = (P.flags & 2u) != 0u;\n"
+        "        for (uint c = lid; c < w; c += tg_sz) {\n"
+        "            sm[bitrev_u(c, l2w)] = float2(z_re[off + c], rp ? 0.0f : z_im[off + c]);\n"
         "        }\n"
         "    } else {\n"
-        "        for (uint c = lid; c < w; c += 256u) {\n"
+        "        for (uint c = lid; c < w; c += tg_sz) {\n"
         "            sm[bitrev_u(c, l2w)] = out_c[off + c];\n"
         "        }\n"
         "    }\n"
         "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
-        "    fft1d_tg_inplace(sm, w, l2w, (mode == 0u) ? -1.0f : 1.0f, lid, 256u);\n"
-        "    for (uint c = lid; c < w; c += 256u) {\n"
+        "    fft1d_tg_inplace(sm, w, l2w, (mode == 0u) ? -1.0f : 1.0f, lid, tg_sz);\n"
+        "    for (uint c = lid; c < w; c += tg_sz) {\n"
         "        out_c[off + c] = sm[c];\n"
         "    }\n"
         "}\n"
@@ -2634,24 +2636,25 @@ static NSString *wavelet_metal_source(void)
         "                                 device const float *mask_tr [[buffer(1)]],\n"
         "                                 device const float2 *y_tr [[buffer(2)]],\n"
         "                                 constant PCsMri &P [[buffer(3)]],\n"
+        "                                 threadgroup float2 *sm [[threadgroup(0)]],\n"
         "                                 uint2 tg_id [[threadgroup_position_in_grid]],\n"
         "                                 uint lid [[thread_index_in_threadgroup]]) {\n"
         "    uint b = tg_id.y;\n"
         "    uint c = tg_id.x;\n"
         "    if (b >= P.batch || c >= P.w) return;\n"
-        "    threadgroup float2 sm[2048];\n"
         "    const uint h = P.h, l2h = P.log2_h;\n"
+        "    const uint tg_sz = min(256u, max(32u, h >> 2u));\n"
         "    const ulong col_off = (ulong(b) * ulong(P.w) + ulong(c)) * ulong(h);\n"
         "    const ulong m_off = ulong(c) * ulong(h);\n"
-        "    for (uint r = lid; r < h; r += 256u) {\n"
+        "    for (uint r = lid; r < h; r += tg_sz) {\n"
         "        sm[bitrev_u(r, l2h)] = buf_tr[col_off + r];\n"
         "    }\n"
         "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
-        "    fft1d_tg_inplace(sm, h, l2h, -1.0f, lid, 256u);\n"
+        "    fft1d_tg_inplace(sm, h, l2h, -1.0f, lid, tg_sz);\n"
         "    // Apply mask residual in registers, then store bit-reversed back into sm!\n"
         "    float2 reg_r[8];\n"
         "    uint cnt = 0u;\n"
-        "    for (uint r = lid; r < h; r += 256u) {\n"
+        "    for (uint r = lid; r < h; r += tg_sz) {\n"
         "        float m = mask_tr[m_off + r];\n"
         "        float2 k = sm[r] * P.inv_sqrt_hw;\n"
         "        float2 yv = y_tr[col_off + r];\n"
@@ -2659,12 +2662,12 @@ static NSString *wavelet_metal_source(void)
         "    }\n"
         "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
         "    cnt = 0u;\n"
-        "    for (uint r = lid; r < h; r += 256u) {\n"
+        "    for (uint r = lid; r < h; r += tg_sz) {\n"
         "        sm[bitrev_u(r, l2h)] = reg_r[cnt++];\n"
         "    }\n"
         "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
-        "    fft1d_tg_inplace(sm, h, l2h, 1.0f, lid, 256u);\n"
-        "    for (uint r = lid; r < h; r += 256u) {\n"
+        "    fft1d_tg_inplace(sm, h, l2h, 1.0f, lid, tg_sz);\n"
+        "    for (uint r = lid; r < h; r += tg_sz) {\n"
         "        buf_tr[col_off + r] = sm[r] * P.inv_sqrt_hw;\n"
         "    }\n"
         "}\n"
@@ -2674,17 +2677,18 @@ static NSString *wavelet_metal_source(void)
         "                                  constant PCsMri &P [[buffer(1)]],\n"
         "                                  constant float &dir_sign [[buffer(2)]],\n"
         "                                  constant float &scale [[buffer(3)]],\n"
+        "                                  threadgroup float2 *sm [[threadgroup(0)]],\n"
         "                                  uint2 tg_id [[threadgroup_position_in_grid]],\n"
         "                                  uint lid [[thread_index_in_threadgroup]]) {\n"
         "    uint b = tg_id.y, c = tg_id.x;\n"
         "    if (b >= P.batch || c >= P.w) return;\n"
-        "    threadgroup float2 sm[2048];\n"
         "    const uint h = P.h, l2h = P.log2_h;\n"
+        "    const uint tg_sz = min(256u, max(32u, h >> 2u));\n"
         "    const ulong col_off = (ulong(b) * ulong(P.w) + ulong(c)) * ulong(h);\n"
-        "    for (uint r = lid; r < h; r += 256u) sm[bitrev_u(r, l2h)] = buf_tr[col_off + r];\n"
+        "    for (uint r = lid; r < h; r += tg_sz) sm[bitrev_u(r, l2h)] = buf_tr[col_off + r];\n"
         "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
-        "    fft1d_tg_inplace(sm, h, l2h, dir_sign, lid, 256u);\n"
-        "    for (uint r = lid; r < h; r += 256u) buf_tr[col_off + r] = sm[r] * scale;\n"
+        "    fft1d_tg_inplace(sm, h, l2h, dir_sign, lid, tg_sz);\n"
+        "    for (uint r = lid; r < h; r += tg_sz) buf_tr[col_off + r] = sm[r] * scale;\n"
         "}\n"
         "\n"
         "// FUSED Row Inverse FFT + Gradient Step u = z - step * G -> split planar (u_re, u_im).\n"
@@ -2694,21 +2698,28 @@ static NSString *wavelet_metal_source(void)
         "                                     device float *u_re [[buffer(3)]],\n"
         "                                     device float *u_im [[buffer(4)]],\n"
         "                                     constant PCsMri &P [[buffer(5)]],\n"
+        "                                     threadgroup float2 *sm [[threadgroup(0)]],\n"
         "                                     uint2 tg_id [[threadgroup_position_in_grid]],\n"
         "                                     uint lid [[thread_index_in_threadgroup]]) {\n"
         "    uint b = tg_id.y, r = tg_id.x;\n"
         "    if (b >= P.batch || r >= P.h) return;\n"
-        "    threadgroup float2 sm[2048];\n"
         "    const uint w = P.w, l2w = P.log2_w;\n"
+        "    const uint tg_sz = min(256u, max(32u, w >> 2u));\n"
         "    const ulong off = (ulong(b) * ulong(P.h) + ulong(r)) * ulong(w);\n"
-        "    for (uint c = lid; c < w; c += 256u) sm[bitrev_u(c, l2w)] = in_c[off + c];\n"
+        "    for (uint c = lid; c < w; c += tg_sz) sm[bitrev_u(c, l2w)] = in_c[off + c];\n"
         "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
-        "    fft1d_tg_inplace(sm, w, l2w, 1.0f, lid, 256u);\n"
+        "    fft1d_tg_inplace(sm, w, l2w, 1.0f, lid, tg_sz);\n"
         "    const bool rp = (P.flags & 2u) != 0u;\n"
-        "    for (uint c = lid; c < w; c += 256u) {\n"
-        "        float2 g = sm[c];\n"
-        "        u_re[off + c] = z_re[off + c] - P.step * g.x;\n"
-        "        u_im[off + c] = rp ? 0.0f : (z_im[off + c] - P.step * g.y);\n"
+        "    if (rp) {\n"
+        "        for (uint c = lid; c < w; c += tg_sz) {\n"
+        "            u_re[off + c] = z_re[off + c] - P.step * sm[c].x;\n"
+        "        }\n"
+        "    } else {\n"
+        "        for (uint c = lid; c < w; c += tg_sz) {\n"
+        "            float2 g = sm[c];\n"
+        "            u_re[off + c] = z_re[off + c] - P.step * g.x;\n"
+        "            u_im[off + c] = z_im[off + c] - P.step * g.y;\n"
+        "        }\n"
         "    }\n"
         "}\n"
         "\n"
@@ -4722,6 +4733,14 @@ static uint32_t u32_log2(uint32_t v)
     return r;
 }
 
+static inline uint32_t fft_tg_sz(uint32_t n)
+{
+    uint32_t t = n >> 2u;
+    if (t < 32u) t = 32u;
+    if (t > 256u) t = 256u;
+    return t;
+}
+
 static void encode_csmri_eval_obj(id<MTLComputeCommandEncoder> enc,
                                   wavelet_gpu_cache *c, BmWaveletScratch *sc,
                                   const bm_wavelet_cs_mri_desc *desc,
@@ -4729,6 +4748,8 @@ static void encode_csmri_eval_obj(id<MTLComputeCommandEncoder> enc,
                                   id<MTLBuffer> x_im, uint32_t is_final)
 {
     const uint32_t B = cp->batch, H = cp->h, W = cp->w;
+    const uint32_t tgw = fft_tg_sz(W), tgh = fft_tg_sz(H);
+    const size_t smw = (size_t)W * 8u, smh = (size_t)H * 8u;
     id<MTLBuffer> c0 = sc->_priv[WAV_SC_PRIV_7];
     id<MTLBuffer> c1 = sc->_priv[WAV_SC_PRIV_8];
     id<MTLBuffer> y_tr = sc->_priv[WAV_SC_PRIV_9];
@@ -4741,13 +4762,14 @@ static void encode_csmri_eval_obj(id<MTLComputeCommandEncoder> enc,
     // Forward 2D FFT of x -> c1 (transposed [B, W, H] scaled by 1/sqrt(HW))
     const uint32_t mode0 = 0u;
     [enc setComputePipelineState:c->csmri_fft_rows];
+    [enc setThreadgroupMemoryLength:smw atIndex:0];
     [enc setBuffer:x_re offset:0u atIndex:0];
     [enc setBuffer:x_im offset:0u atIndex:1];
     [enc setBuffer:c0 offset:0u atIndex:2];
     [enc setBytes:cp length:sizeof *cp atIndex:3];
     [enc setBytes:&mode0 length:sizeof mode0 atIndex:4];
     [enc dispatchThreadgroups:MTLSizeMake(H, B, 1u)
-        threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
+        threadsPerThreadgroup:MTLSizeMake(tgw, 1u, 1u)];
 
     [enc setComputePipelineState:c->csmri_tr_f2];
     [enc setBuffer:c0 offset:0u atIndex:0];
@@ -4760,12 +4782,13 @@ static void encode_csmri_eval_obj(id<MTLComputeCommandEncoder> enc,
 
     const float dir_f = -1.0f, sc_f = cp->inv_sqrt_hw;
     [enc setComputePipelineState:c->csmri_fft_cols_tr];
+    [enc setThreadgroupMemoryLength:smh atIndex:0];
     [enc setBuffer:c1 offset:0u atIndex:0];
     [enc setBytes:cp length:sizeof *cp atIndex:1];
     [enc setBytes:&dir_f length:sizeof dir_f atIndex:2];
     [enc setBytes:&sc_f length:sizeof sc_f atIndex:3];
     [enc dispatchThreadgroups:MTLSizeMake(W, B, 1u)
-        threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
+        threadsPerThreadgroup:MTLSizeMake(tgh, 1u, 1u)];
 
     if (desc->lambda_w > 0.0f) {
         id<MTLBuffer> wtmp0 = sc->_priv[WAV_SC_PRIV_0];
@@ -4908,6 +4931,8 @@ static void encode_csmri_core(
         threadsPerThreadgroup:MTLSizeMake(16u, 16u, 1u)];
 
     // Initialize x_0 & z_0.
+    const uint32_t tgw = fft_tg_sz(W), tgh = fft_tg_sz(H);
+    const size_t smw = (size_t)W * 8u, smh = (size_t)H * 8u;
     const uint32_t tot = B * HW;
     const uint32_t tg1d = tot < 256u ? tot : 256u;
     if (xi_b != nil) {
@@ -4934,13 +4959,14 @@ static void encode_csmri_core(
 
         const uint32_t mode1 = 1u;
         [enc setComputePipelineState:c->csmri_fft_rows];
+        [enc setThreadgroupMemoryLength:smw atIndex:0];
         [enc setBuffer:x_re offset:0u atIndex:0];
         [enc setBuffer:x_im offset:0u atIndex:1];
         [enc setBuffer:c0 offset:0u atIndex:2];
         [enc setBytes:&cp length:sizeof cp atIndex:3];
         [enc setBytes:&mode1 length:sizeof mode1 atIndex:4];
         [enc dispatchThreadgroups:MTLSizeMake(H, B, 1u)
-            threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
+            threadsPerThreadgroup:MTLSizeMake(tgw, 1u, 1u)];
 
         [enc setComputePipelineState:c->csmri_tr_f2];
         [enc setBuffer:c0 offset:0u atIndex:0];
@@ -4954,12 +4980,13 @@ static void encode_csmri_core(
 
         const float dir_i = 1.0f, sc_i = cp.inv_sqrt_hw;
         [enc setComputePipelineState:c->csmri_fft_cols_tr];
+        [enc setThreadgroupMemoryLength:smh atIndex:0];
         [enc setBuffer:c1 offset:0u atIndex:0];
         [enc setBytes:&cp length:sizeof cp atIndex:1];
         [enc setBytes:&dir_i length:sizeof dir_i atIndex:2];
         [enc setBytes:&sc_i length:sizeof sc_i atIndex:3];
         [enc dispatchThreadgroups:MTLSizeMake(W, B, 1u)
-            threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
+            threadsPerThreadgroup:MTLSizeMake(tgh, 1u, 1u)];
 
         [enc setComputePipelineState:c->csmri_tr_f2];
         [enc setBuffer:c1 offset:0u atIndex:0];
@@ -5012,13 +5039,14 @@ static void encode_csmri_core(
         // 1. Fused Data-Fidelity Gradient: Row FFT -> Tr -> Col(FFT+Res+IFFT) -> Tr -> Row(IFFT+Grad)
         const uint32_t mode0 = 0u;
         [enc setComputePipelineState:c->csmri_fft_rows];
+        [enc setThreadgroupMemoryLength:smw atIndex:0];
         [enc setBuffer:z_re offset:0u atIndex:0];
         [enc setBuffer:z_im offset:0u atIndex:1];
         [enc setBuffer:c0 offset:0u atIndex:2];
         [enc setBytes:&cp length:sizeof cp atIndex:3];
         [enc setBytes:&mode0 length:sizeof mode0 atIndex:4];
         [enc dispatchThreadgroups:MTLSizeMake(H, B, 1u)
-            threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
+            threadsPerThreadgroup:MTLSizeMake(tgw, 1u, 1u)];
 
         [enc setComputePipelineState:c->csmri_tr_f2];
         [enc setBuffer:c0 offset:0u atIndex:0];
@@ -5031,12 +5059,13 @@ static void encode_csmri_core(
             threadsPerThreadgroup:MTLSizeMake(16u, 16u, 1u)];
 
         [enc setComputePipelineState:c->csmri_col_res_tr];
+        [enc setThreadgroupMemoryLength:smh atIndex:0];
         [enc setBuffer:c1 offset:0u atIndex:0];
         [enc setBuffer:m_tr offset:0u atIndex:1];
         [enc setBuffer:y_tr offset:0u atIndex:2];
         [enc setBytes:&cp length:sizeof cp atIndex:3];
         [enc dispatchThreadgroups:MTLSizeMake(W, B, 1u)
-            threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
+            threadsPerThreadgroup:MTLSizeMake(tgh, 1u, 1u)];
 
         [enc setComputePipelineState:c->csmri_tr_f2];
         [enc setBuffer:c1 offset:0u atIndex:0];
@@ -5049,6 +5078,7 @@ static void encode_csmri_core(
             threadsPerThreadgroup:MTLSizeMake(16u, 16u, 1u)];
 
         [enc setComputePipelineState:c->csmri_ifft_rows_grad];
+        [enc setThreadgroupMemoryLength:smw atIndex:0];
         [enc setBuffer:c0 offset:0u atIndex:0];
         [enc setBuffer:z_re offset:0u atIndex:1];
         [enc setBuffer:z_im offset:0u atIndex:2];
@@ -5056,7 +5086,7 @@ static void encode_csmri_core(
         [enc setBuffer:u_im offset:0u atIndex:4];
         [enc setBytes:&cp length:sizeof cp atIndex:5];
         [enc dispatchThreadgroups:MTLSizeMake(H, B, 1u)
-            threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
+            threadsPerThreadgroup:MTLSizeMake(tgw, 1u, 1u)];
 
         // 2. Wavelet L1 Proximal: u = W^{-1}(S_{thr_w}(W(u))) on u_re (and u_im)
         if (thr_w > 0.0f) {
