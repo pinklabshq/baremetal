@@ -67,5 +67,6 @@
 #include <baremetal/slam.h>
 #include <baremetal/wavelet.h>
 #include <baremetal/ode.h>
+#include <baremetal/rf.h>
 
 #endif
