@@ -69,5 +69,6 @@
 #include <baremetal/ode.h>
 #include <baremetal/rf.h>
 #include <baremetal/gp.h>
+#include <baremetal/mesh.h>
 
 #endif
