@@ -318,7 +318,7 @@ if(NOT CMAKE_C_FLAGS MATCHES "-fsanitize" AND NOT BM_SANITIZE)
             $<TARGET_FILE:test_robotics> $<TARGET_FILE:test_slam>
             $<TARGET_FILE:test_wavelet> $<TARGET_FILE:test_ode>
             $<TARGET_FILE:test_rf> $<TARGET_FILE:test_gp>
-            $<TARGET_FILE:test_mesh>)
+            $<TARGET_FILE:test_mesh> $<TARGET_FILE:test_gnn>)
   set_tests_properties(sme_streaming_only PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 # The listings under tests/sme say the check itself works: it must reject SVE
@@ -1543,3 +1543,24 @@ target_link_libraries(test_mesh PRIVATE
   "-framework Foundation")
 add_test(NAME mesh_hw COMMAND test_mesh hw)
 set_tests_properties(mesh_hw PROPERTIES LABELS hw TIMEOUT 300)
+
+# Whole-machine graph neural network checks cover parameter and CSR validation,
+# overlap and private-buffer guards, non-finite vs range input codes and
+# overflow detection, pure-double parity for SpMM (SUM/MEAN/GCN_SYM/MAX,
+# weighted), scatter-reduce with exact arg indices, GraphSAGE, GATv2 forward
+# and backward, edge softmax, SDDMM, and the multi-layer pipeline on
+# Erdos-Renyi, hub, bipartite, molecular, isolated and N=1 graphs, central
+# finite-difference GATv2 gradients, exact permutation equivariance, thread
+# count determinism, and 4-thread CPU TSan stress (non-hw); gnn_hw covers every
+# Metal kernel tier including hub segmentation, summary codes, the
+# MTLStorageModePrivate matrix at N=1/E=1, extreme 0.01/0.99 hetero splits with
+# 66-call adaptive recalibration, single-CB chaining of all eight encoders
+# with 0xA5 guard canaries, and 4-caller shared-engine TSan stress.
+bm_add_test(test_gnn SOURCES test_gnn.m)
+target_compile_options(test_gnn PRIVATE
+  $<$<COMPILE_LANGUAGE:OBJC>:-fobjc-arc>)
+target_link_libraries(test_gnn PRIVATE
+  "-framework Metal"
+  "-framework Foundation")
+add_test(NAME gnn_hw COMMAND test_gnn hw)
+set_tests_properties(gnn_hw PROPERTIES LABELS hw TIMEOUT 600)
