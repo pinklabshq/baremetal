@@ -319,7 +319,7 @@ if(NOT CMAKE_C_FLAGS MATCHES "-fsanitize" AND NOT BM_SANITIZE)
             $<TARGET_FILE:test_wavelet> $<TARGET_FILE:test_ode>
             $<TARGET_FILE:test_rf> $<TARGET_FILE:test_gp>
             $<TARGET_FILE:test_mesh> $<TARGET_FILE:test_gnn>
-            $<TARGET_FILE:test_vision>)
+            $<TARGET_FILE:test_vision> $<TARGET_FILE:test_comm>)
   set_tests_properties(sme_streaming_only PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 # The listings under tests/sme say the check itself works: it must reject SVE
@@ -1588,3 +1588,24 @@ target_link_libraries(test_vision PRIVATE
   "-framework Foundation")
 add_test(NAME vision_hw COMMAND test_vision hw)
 set_tests_properties(vision_hw PROPERTIES LABELS hw TIMEOUT 300)
+
+# Whole-machine baremetal wireless baseband and channel coding checks cover
+# parameter/bounds/graph validation, pure-double parity across all 5 pillars
+# (5G NR OFDM RX, Gray QAM Log-MAP/Max-Log-MAP, MIMO MMSE/QR-SIC, QC-LDPC
+# Min-Sum BP, Polar SC/SCL with CRC-11/24C), OFDM Parseval and noiseless EVM,
+# brute-force 2^M QAM 2D parity, MIMO normal-equations and noiseless Hx -> x,
+# QC-LDPC zero-syndrome convergence and corruption detection, Polar u*G_N
+# loopback and CRC-aided list rescue, and 4-thread CPU TSan stress (non-hw);
+# comm_hw covers all Metal GPU kernel tiers, distinct non-finite vs range
+# summary codes, minimal 1-item and full-slot MTLStorageModePrivate matrices,
+# extreme 0.01/0.99 hetero splits with 66-call periodic recalibration, single-CB
+# 5-pillar encode chaining with 0xA5 guard canaries at off4=4u, and 4-caller
+# shared-handle GPU/HETERO/_encode TSan concurrency stress.
+bm_add_test(test_comm SOURCES test_comm.m)
+target_compile_options(test_comm PRIVATE
+  $<$<COMPILE_LANGUAGE:OBJC>:-fobjc-arc>)
+target_link_libraries(test_comm PRIVATE
+  "-framework Metal"
+  "-framework Foundation")
+add_test(NAME comm_hw COMMAND test_comm hw)
+set_tests_properties(comm_hw PROPERTIES LABELS hw TIMEOUT 300)
