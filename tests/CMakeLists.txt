@@ -317,7 +317,7 @@ if(NOT CMAKE_C_FLAGS MATCHES "-fsanitize" AND NOT BM_SANITIZE)
             $<TARGET_FILE:test_qsim> $<TARGET_FILE:test_fin>
             $<TARGET_FILE:test_robotics> $<TARGET_FILE:test_slam>
             $<TARGET_FILE:test_wavelet> $<TARGET_FILE:test_ode>
-            $<TARGET_FILE:test_rf>)
+            $<TARGET_FILE:test_rf> $<TARGET_FILE:test_gp>)
   set_tests_properties(sme_streaming_only PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 # The listings under tests/sme say the check itself works: it must reject SVE
@@ -1496,3 +1496,26 @@ target_link_libraries(test_rf PRIVATE
   "-framework Foundation")
 add_test(NAME rf_hw COMMAND test_rf hw)
 set_tests_properties(rf_hw PROPERTIES LABELS hw TIMEOUT 300)
+
+# Whole-machine Gaussian Process Regression, stationary RBF/Matern/RQ kernel
+# matrices, zero-materialization kernel-vector products, exact Cholesky LML
+# and analytic hyperparameter gradients, inducing-point VFE/FITC SGPR, single-
+# CB indirect-dispatch pivoted-Cholesky PCG, and Bayesian optimization
+# acquisition checks cover descriptor/range/non-finite/overlap validation,
+# pure-double parity, bit-exact symmetry and Mercer SPD proofs, exact central
+# finite-difference LML gradients, exact Z==X SGPR equivalence, noiseless
+# interpolation and variance bounds, Krylov breakdown detection, deep-tail
+# LogEI stability at z=-25, q=1 qEI convergence, and 4-thread CPU TSan stress
+# (non-hw); gp_hw covers Metal GPU and HETERO parity across all 8 APIs,
+# distinct non-finite vs range summary codes, minimal 1-item and full-slot
+# MTLStorageModePrivate matrices, extreme 0.01/0.99 hetero splits, single-CB
+# 8-API encode chaining with 0xA5 guard canaries at off=4u, and 4-caller
+# shared-handle TSan stress.
+bm_add_test(test_gp SOURCES test_gp.m)
+target_compile_options(test_gp PRIVATE
+  $<$<COMPILE_LANGUAGE:OBJC>:-fobjc-arc>)
+target_link_libraries(test_gp PRIVATE
+  "-framework Metal"
+  "-framework Foundation")
+add_test(NAME gp_hw COMMAND test_gp hw)
+set_tests_properties(gp_hw PROPERTIES LABELS hw TIMEOUT 300)
