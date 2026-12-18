@@ -507,6 +507,12 @@ typedef struct vs_case {
 #define MPM_HETERO_GRID_SIZES "64 96 128 192"
 #define MPM_GPU_STEP_SIZES                                                     \
     "262144x64x8 524288x64x8 1048576x128x8 2097152x128x8"
+#define ASTRO_HETERO_KEPLER_SIZES "65536 262144 524288 1048576"
+#define ASTRO_HETERO_PROPAGATE_SIZES "4096x256 16384x256 32768x256 65536x128"
+#define ASTRO_GPU_PROPAGATE_SIZES "4096x512 16384x512 32768x512 65536x256"
+#define ASTRO_HETERO_LAMBERT_SIZES "65536 262144 524288 1048576"
+#define ASTRO_GPU_CONJUNCTION_SIZES "256x16384 512x32768 1024x32768 2048x65536"
+#define ASTRO_GPU_BATCH_OD_SIZES "256x64 1024x64 4096x64 8192x64"
 
 // One line per case. A case on another device brings its own prepare.
 static const vs_case cases[] = {
@@ -2559,6 +2565,39 @@ static const vs_case cases[] = {
      "bm_gpu_mpm_step_f32 (GPU Drucker-Prager sand substeps, one command "
      "buffer)",
      MPM_GPU_STEP_SIZES, "16384x32x4", vs_mpm_prepare},
+    // Whole-machine baremetal satellite astrodynamics engine: universal-
+    // variable Kepler, J2/J3/J4 Yoshida propagation with compensated sums,
+    // Izzo Lambert, single-CB conjunction screening, and single-CB batch
+    // Levenberg-Marquardt orbit determination raced against Apple MPSGraph
+    // (L1/L0/exL1/exL0 + .ev) and zero-malloc 10-core GCD baselines.
+    {"astro.hetero.kepler_solve.f32",
+     "fastest passing single-device baseline (MPSGraph universal-variable "
+     "Kepler + .ev and 10-core GCD)",
+     "bm_gpu_astro_kepler_f32 (HETERO Metal + 10-core NEON Laguerre-Conway)",
+     ASTRO_HETERO_KEPLER_SIZES, "4096", vs_astro_prepare},
+    {"astro.hetero.propagate_j4.f32",
+     "fastest passing single-device baseline (MPSGraph unrolled Yoshida + .ev "
+     "and 10-core GCD)",
+     "bm_gpu_astro_propagate_f32 (HETERO Metal + 10-core NEON Yoshida)",
+     ASTRO_HETERO_PROPAGATE_SIZES, "1024x16", vs_astro_prepare},
+    {"gpu.astro.propagate_j4.f32",
+     "fastest passing of MPSGraph unrolled Yoshida (exL1/exL0 + .ev) and "
+     "10-core GCD",
+     "bm_gpu_astro_propagate_f32 (single-CB Metal compensated Yoshida)",
+     ASTRO_GPU_PROPAGATE_SIZES, "1024x16", vs_astro_prepare},
+    {"astro.hetero.lambert.f32",
+     "fastest passing single-device baseline (MPSGraph Izzo Householder + .ev "
+     "and 10-core GCD)",
+     "bm_gpu_astro_lambert_f32 (HETERO Metal + 10-core NEON Izzo)",
+     ASTRO_HETERO_LAMBERT_SIZES, "4096", vs_astro_prepare},
+    {"gpu.astro.conjunction.f32",
+     "10-core zero-malloc GCD screen (apsis + Bezier hull + Hermite TCA)",
+     "bm_gpu_astro_conjunction_f32 (single-CB Metal tiled screen + sort)",
+     ASTRO_GPU_CONJUNCTION_SIZES, "32x2048", vs_astro_prepare},
+    {"gpu.astro.batch_od.f32",
+     "10-core zero-malloc GCD Levenberg-Marquardt",
+     "bm_gpu_astro_batch_od_f32 (single-CB Metal simdgroup LM + covariance)",
+     ASTRO_GPU_BATCH_OD_SIZES, "64x64", vs_astro_prepare},
 };
 
 #define CASE_COUNT (sizeof cases / sizeof cases[0])

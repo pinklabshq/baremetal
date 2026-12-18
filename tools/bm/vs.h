@@ -705,4 +705,13 @@ bm_status vs_sph_prepare(const vs_request *request, vs_pair *pair,
 bm_status vs_mpm_prepare(const vs_request *request, vs_pair *pair,
                          char *message, size_t message_size);
 
+// Whole-machine baremetal satellite astrodynamics cases (HETERO universal-
+// variable Kepler, HETERO and GPU J2/J3/J4 Yoshida propagation, HETERO Izzo
+// Lambert, GPU conjunction screening, and GPU batch Levenberg-Marquardt orbit
+// determination) raced head to head against Apple MPSGraph (L1/L0/exL1/exL0 +
+// .ev) where the computation has a graph form and zero-malloc 10-core GCD
+// baselines in double and, where the algorithm has one, float32.
+bm_status vs_astro_prepare(const vs_request *request, vs_pair *pair,
+                           char *message, size_t message_size);
+
 #endif
