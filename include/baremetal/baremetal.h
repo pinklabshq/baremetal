@@ -80,5 +80,6 @@
 #include <baremetal/chem.h>
 #include <baremetal/geo.h>
 #include <baremetal/plasma.h>
+#include <baremetal/lp.h>
 
 #endif
