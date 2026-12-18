@@ -86,6 +86,31 @@ typedef struct sar_scratch_slot {
 static pthread_mutex_t g_sar_scratch_lock = PTHREAD_MUTEX_INITIALIZER;
 static sar_scratch_slot g_sar_scratch[SAR_CPU_SCRATCH_SLOTS];
 static size_t g_sar_scratch_total = 0u;
+static pthread_mutex_t g_sar_ref_fft_lock = PTHREAD_MUTEX_INITIALIZER;
+static bm_cpu_fft *g_sar_ref_fft[16];
+
+static bm_status sar_ref_fft_run_cached(uint32_t n_fft, float *h_ref)
+{
+    uint32_t slot = 0u;
+    uint32_t t = n_fft;
+    while (t > 1u && slot < 15u) {
+        t >>= 1u;
+        slot++;
+    }
+    pthread_mutex_lock(&g_sar_ref_fft_lock);
+    if (g_sar_ref_fft[slot] == NULL) {
+        bm_fft_desc fd = {1u, n_fft, 1u, 1u, BM_FFT_C2C, BM_FFT_FORWARD,
+                          BM_FFT_SCALE_NONE};
+        bm_status cst = bm_cpu_fft_create(&fd, 1u, &g_sar_ref_fft[slot]);
+        if (cst != BM_OK) {
+            pthread_mutex_unlock(&g_sar_ref_fft_lock);
+            return cst;
+        }
+    }
+    bm_status st = bm_cpu_fft_run(g_sar_ref_fft[slot], h_ref, h_ref);
+    pthread_mutex_unlock(&g_sar_ref_fft_lock);
+    return st;
+}
 
 static void *sar_scratch_borrow(size_t bytes, int *slot_out)
 {
@@ -151,6 +176,15 @@ static __attribute__((destructor)) void cpu_sar_scratch_cleanup(void)
     }
     g_sar_scratch_total = 0u;
     pthread_mutex_unlock(&g_sar_scratch_lock);
+
+    pthread_mutex_lock(&g_sar_ref_fft_lock);
+    for (uint32_t i = 0u; i < 16u; i++) {
+        if (g_sar_ref_fft[i] != NULL) {
+            bm_cpu_fft_free(g_sar_ref_fft[i]);
+            g_sar_ref_fft[i] = NULL;
+        }
+    }
+    pthread_mutex_unlock(&g_sar_ref_fft_lock);
 }
 
 // ---------------------------------------------------------------------------
@@ -538,91 +572,146 @@ static void sar_fft_1d_f32(float *buf, float *tmp, uint32_t n, int inv)
         const uint32_t step = (q >> shift) * tw_base;
         const uint32_t n_j = q >> shift;
         if (m == 1u) {
-            for (uint32_t j = 0u; j < q; j++) {
-                const float x0r = src[2u * j], x0i = src[2u * j + 1u];
-                const float x1r = src[2u * (j + q)],
-                            x1i = src[2u * (j + q) + 1u];
-                const float x2r = src[2u * (j + 2u * q)],
-                            x2i = src[2u * (j + 2u * q) + 1u];
-                const float x3r = src[2u * (j + 3u * q)],
-                            x3i = src[2u * (j + 3u * q) + 1u];
-                const float a0r = x0r + x2r, a0i = x0i + x2i;
-                const float a1r = x0r - x2r, a1i = x0i - x2i;
-                const float a2r = x1r + x3r, a2i = x1i + x3i;
-                const float a3r = x1r - x3r, a3i = x1i - x3i;
-                const uint32_t ob = j << 3u;
-                dst[ob] = a0r + a2r;
-                dst[ob + 1u] = a0i + a2i;
-                dst[ob + 4u] = a0r - a2r;
-                dst[ob + 5u] = a0i - a2i;
+            for (uint32_t j = 0u; j < q; j += 4u) {
+                const float32x4x2_t z0 = vld2q_f32(src + 2u * j);
+                const float32x4x2_t z1 = vld2q_f32(src + 2u * (j + q));
+                const float32x4x2_t z2 = vld2q_f32(src + 2u * (j + 2u * q));
+                const float32x4x2_t z3 = vld2q_f32(src + 2u * (j + 3u * q));
+                const float32x4_t a0r = vaddq_f32(z0.val[0], z2.val[0]);
+                const float32x4_t a0i = vaddq_f32(z0.val[1], z2.val[1]);
+                const float32x4_t a1r = vsubq_f32(z0.val[0], z2.val[0]);
+                const float32x4_t a1i = vsubq_f32(z0.val[1], z2.val[1]);
+                const float32x4_t a2r = vaddq_f32(z1.val[0], z3.val[0]);
+                const float32x4_t a2i = vaddq_f32(z1.val[1], z3.val[1]);
+                const float32x4_t a3r = vsubq_f32(z1.val[0], z3.val[0]);
+                const float32x4_t a3i = vsubq_f32(z1.val[1], z3.val[1]);
+                const float32x4_t y0r = vaddq_f32(a0r, a2r);
+                const float32x4_t y0i = vaddq_f32(a0i, a2i);
+                const float32x4_t y2r = vsubq_f32(a0r, a2r);
+                const float32x4_t y2i = vsubq_f32(a0i, a2i);
+                float32x4_t y1r, y1i, y3r, y3i;
                 if (!inv) {
-                    dst[ob + 2u] = a1r + a3i;
-                    dst[ob + 3u] = a1i - a3r;
-                    dst[ob + 6u] = a1r - a3i;
-                    dst[ob + 7u] = a1i + a3r;
+                    y1r = vaddq_f32(a1r, a3i);
+                    y1i = vsubq_f32(a1i, a3r);
+                    y3r = vsubq_f32(a1r, a3i);
+                    y3i = vaddq_f32(a1i, a3r);
                 } else {
-                    dst[ob + 2u] = a1r - a3i;
-                    dst[ob + 3u] = a1i + a3r;
-                    dst[ob + 6u] = a1r + a3i;
-                    dst[ob + 7u] = a1i - a3r;
+                    y1r = vsubq_f32(a1r, a3i);
+                    y1i = vaddq_f32(a1i, a3r);
+                    y3r = vaddq_f32(a1r, a3i);
+                    y3i = vsubq_f32(a1i, a3r);
                 }
+                // Interleave complex {re,im} and transpose 4x4 of float64x2_t
+                const float64x2_t c0l =
+                    vreinterpretq_f64_f32(vzip1q_f32(y0r, y0i));
+                const float64x2_t c0h =
+                    vreinterpretq_f64_f32(vzip2q_f32(y0r, y0i));
+                const float64x2_t c1l =
+                    vreinterpretq_f64_f32(vzip1q_f32(y1r, y1i));
+                const float64x2_t c1h =
+                    vreinterpretq_f64_f32(vzip2q_f32(y1r, y1i));
+                const float64x2_t c2l =
+                    vreinterpretq_f64_f32(vzip1q_f32(y2r, y2i));
+                const float64x2_t c2h =
+                    vreinterpretq_f64_f32(vzip2q_f32(y2r, y2i));
+                const float64x2_t c3l =
+                    vreinterpretq_f64_f32(vzip1q_f32(y3r, y3i));
+                const float64x2_t c3h =
+                    vreinterpretq_f64_f32(vzip2q_f32(y3r, y3i));
+                float *dp = dst + ((size_t)j << 3u);
+                vst1q_f32(dp + 0u, vreinterpretq_f32_f64(vzip1q_f64(c0l, c1l)));
+                vst1q_f32(dp + 4u, vreinterpretq_f32_f64(vzip1q_f64(c2l, c3l)));
+                vst1q_f32(dp + 8u, vreinterpretq_f32_f64(vzip2q_f64(c0l, c1l)));
+                vst1q_f32(dp + 12u,
+                          vreinterpretq_f32_f64(vzip2q_f64(c2l, c3l)));
+                vst1q_f32(dp + 16u,
+                          vreinterpretq_f32_f64(vzip1q_f64(c0h, c1h)));
+                vst1q_f32(dp + 20u,
+                          vreinterpretq_f32_f64(vzip1q_f64(c2h, c3h)));
+                vst1q_f32(dp + 24u,
+                          vreinterpretq_f32_f64(vzip2q_f64(c0h, c1h)));
+                vst1q_f32(dp + 28u,
+                          vreinterpretq_f32_f64(vzip2q_f64(c2h, c3h)));
             }
         } else {
+            const float32x4_t v_sgn = vdupq_n_f32(sgn);
             for (uint32_t j = 0u; j < n_j; j++) {
                 const uint32_t in_b = j << shift;
                 const uint32_t out_b = j << (shift + 2u);
-                for (uint32_t k = 0u; k < m; k++) {
+                for (uint32_t k = 0u; k < m; k += 4u) {
                     const uint32_t id = in_b + k;
-                    const float x0r = src[2u * id], x0i = src[2u * id + 1u];
-                    float x1r = src[2u * (id + q)],
-                          x1i = src[2u * (id + q) + 1u];
-                    float x2r = src[2u * (id + 2u * q)],
-                          x2i = src[2u * (id + 2u * q) + 1u];
-                    float x3r = src[2u * (id + 3u * q)],
-                          x3i = src[2u * (id + 3u * q) + 1u];
-                    if (k > 0u) {
-                        const uint32_t i1 = (k * step) & tw_mask;
-                        const uint32_t i2 = (i1 << 1u) & tw_mask;
-                        const uint32_t i3 = (3u * i1) & tw_mask;
-                        const float w1r = g_sar_tw_re[i1],
-                                    w1i = sgn * g_sar_tw_im[i1];
-                        const float w2r = g_sar_tw_re[i2],
-                                    w2i = sgn * g_sar_tw_im[i2];
-                        const float w3r = g_sar_tw_re[i3],
-                                    w3i = sgn * g_sar_tw_im[i3];
-                        const float t1r = fmaf(x1r, w1r, -x1i * w1i);
-                        const float t1i = fmaf(x1r, w1i, x1i * w1r);
-                        const float t2r = fmaf(x2r, w2r, -x2i * w2i);
-                        const float t2i = fmaf(x2r, w2i, x2i * w2r);
-                        const float t3r = fmaf(x3r, w3r, -x3i * w3i);
-                        const float t3i = fmaf(x3r, w3i, x3i * w3r);
-                        x1r = t1r;
-                        x1i = t1i;
-                        x2r = t2r;
-                        x2i = t2i;
-                        x3r = t3r;
-                        x3i = t3i;
-                    }
-                    const float a0r = x0r + x2r, a0i = x0i + x2i;
-                    const float a1r = x0r - x2r, a1i = x0i - x2i;
-                    const float a2r = x1r + x3r, a2i = x1i + x3i;
-                    const float a3r = x1r - x3r, a3i = x1i - x3i;
+                    const float32x4x2_t z0 = vld2q_f32(src + 2u * id);
+                    const float32x4x2_t z1 = vld2q_f32(src + 2u * (id + q));
+                    const float32x4x2_t z2 =
+                        vld2q_f32(src + 2u * (id + 2u * q));
+                    const float32x4x2_t z3 =
+                        vld2q_f32(src + 2u * (id + 3u * q));
+
+                    const uint32_t i10 = (k * step) & tw_mask;
+                    const uint32_t i11 = ((k + 1u) * step) & tw_mask;
+                    const uint32_t i12 = ((k + 2u) * step) & tw_mask;
+                    const uint32_t i13 = ((k + 3u) * step) & tw_mask;
+                    const float32x4_t w1r = {g_sar_tw_re[i10], g_sar_tw_re[i11],
+                                             g_sar_tw_re[i12],
+                                             g_sar_tw_re[i13]};
+                    const float32x4_t w1i = vmulq_f32(
+                        v_sgn, (float32x4_t){g_sar_tw_im[i10], g_sar_tw_im[i11],
+                                             g_sar_tw_im[i12],
+                                             g_sar_tw_im[i13]});
+                    // Derive w2 = w1^2 and w3 = w2 * w1 in NEON registers (3x fewer gathers!)
+                    const float32x4_t w2r =
+                        vfmsq_f32(vmulq_f32(w1r, w1r), w1i, w1i);
+                    const float32x4_t w2i =
+                        vmulq_n_f32(vmulq_f32(w1r, w1i), 2.0f);
+                    const float32x4_t w3r =
+                        vfmsq_f32(vmulq_f32(w2r, w1r), w2i, w1i);
+                    const float32x4_t w3i =
+                        vfmaq_f32(vmulq_f32(w2r, w1i), w2i, w1r);
+
+                    const float32x4_t x0r = z0.val[0], x0i = z0.val[1];
+                    const float32x4_t x1r =
+                        vfmsq_f32(vmulq_f32(z1.val[0], w1r), z1.val[1], w1i);
+                    const float32x4_t x1i =
+                        vfmaq_f32(vmulq_f32(z1.val[0], w1i), z1.val[1], w1r);
+                    const float32x4_t x2r =
+                        vfmsq_f32(vmulq_f32(z2.val[0], w2r), z2.val[1], w2i);
+                    const float32x4_t x2i =
+                        vfmaq_f32(vmulq_f32(z2.val[0], w2i), z2.val[1], w2r);
+                    const float32x4_t x3r =
+                        vfmsq_f32(vmulq_f32(z3.val[0], w3r), z3.val[1], w3i);
+                    const float32x4_t x3i =
+                        vfmaq_f32(vmulq_f32(z3.val[0], w3i), z3.val[1], w3r);
+
+                    const float32x4_t a0r = vaddq_f32(x0r, x2r);
+                    const float32x4_t a0i = vaddq_f32(x0i, x2i);
+                    const float32x4_t a1r = vsubq_f32(x0r, x2r);
+                    const float32x4_t a1i = vsubq_f32(x0i, x2i);
+                    const float32x4_t a2r = vaddq_f32(x1r, x3r);
+                    const float32x4_t a2i = vaddq_f32(x1i, x3i);
+                    const float32x4_t a3r = vsubq_f32(x1r, x3r);
+                    const float32x4_t a3i = vsubq_f32(x1i, x3i);
+
                     const uint32_t o0 = out_b + k;
-                    dst[2u * o0] = a0r + a2r;
-                    dst[2u * o0 + 1u] = a0i + a2i;
-                    dst[2u * (o0 + 2u * m)] = a0r - a2r;
-                    dst[2u * (o0 + 2u * m) + 1u] = a0i - a2i;
+                    float32x4x2_t y0 = {{vaddq_f32(a0r, a2r),
+                                         vaddq_f32(a0i, a2i)}};
+                    float32x4x2_t y2 = {{vsubq_f32(a0r, a2r),
+                                         vsubq_f32(a0i, a2i)}};
+                    float32x4x2_t y1, y3;
                     if (!inv) {
-                        dst[2u * (o0 + m)] = a1r + a3i;
-                        dst[2u * (o0 + m) + 1u] = a1i - a3r;
-                        dst[2u * (o0 + 3u * m)] = a1r - a3i;
-                        dst[2u * (o0 + 3u * m) + 1u] = a1i + a3r;
+                        y1.val[0] = vaddq_f32(a1r, a3i);
+                        y1.val[1] = vsubq_f32(a1i, a3r);
+                        y3.val[0] = vsubq_f32(a1r, a3i);
+                        y3.val[1] = vaddq_f32(a1i, a3r);
                     } else {
-                        dst[2u * (o0 + m)] = a1r - a3i;
-                        dst[2u * (o0 + m) + 1u] = a1i + a3r;
-                        dst[2u * (o0 + 3u * m)] = a1r + a3i;
-                        dst[2u * (o0 + 3u * m) + 1u] = a1i - a3r;
+                        y1.val[0] = vsubq_f32(a1r, a3i);
+                        y1.val[1] = vaddq_f32(a1i, a3r);
+                        y3.val[0] = vaddq_f32(a1r, a3i);
+                        y3.val[1] = vsubq_f32(a1i, a3r);
                     }
+                    vst2q_f32(dst + 2u * o0, y0);
+                    vst2q_f32(dst + 2u * (o0 + m), y1);
+                    vst2q_f32(dst + 2u * (o0 + 2u * m), y2);
+                    vst2q_f32(dst + 2u * (o0 + 3u * m), y3);
                 }
             }
         }
@@ -635,22 +724,29 @@ static void sar_fft_1d_f32(float *buf, float *tmp, uint32_t n, int inv)
 
     if (m < n) {
         const uint32_t half_n = n >> 1u;
-        for (uint32_t k = 0u; k < half_n; k++) {
-            const float x0r = src[2u * k], x0i = src[2u * k + 1u];
-            float x1r = src[2u * (k + half_n)],
-                  x1i = src[2u * (k + half_n) + 1u];
-            if (k > 0u) {
-                const uint32_t iw = (k * tw_base) & tw_mask;
-                const float wr = g_sar_tw_re[iw], wi = sgn * g_sar_tw_im[iw];
-                const float tr = fmaf(x1r, wr, -x1i * wi);
-                const float ti = fmaf(x1r, wi, x1i * wr);
-                x1r = tr;
-                x1i = ti;
-            }
-            dst[2u * k] = x0r + x1r;
-            dst[2u * k + 1u] = x0i + x1i;
-            dst[2u * (k + half_n)] = x0r - x1r;
-            dst[2u * (k + half_n) + 1u] = x0i - x1i;
+        const float32x4_t v_sgn = vdupq_n_f32(sgn);
+        for (uint32_t k = 0u; k < half_n; k += 4u) {
+            const float32x4x2_t z0 = vld2q_f32(src + 2u * k);
+            const float32x4x2_t z1 = vld2q_f32(src + 2u * (k + half_n));
+            const uint32_t iw0 = (k * tw_base) & tw_mask;
+            const uint32_t iw1 = ((k + 1u) * tw_base) & tw_mask;
+            const uint32_t iw2 = ((k + 2u) * tw_base) & tw_mask;
+            const uint32_t iw3 = ((k + 3u) * tw_base) & tw_mask;
+            const float32x4_t wr = {g_sar_tw_re[iw0], g_sar_tw_re[iw1],
+                                    g_sar_tw_re[iw2], g_sar_tw_re[iw3]};
+            const float32x4_t wi = vmulq_f32(
+                v_sgn, (float32x4_t){g_sar_tw_im[iw0], g_sar_tw_im[iw1],
+                                     g_sar_tw_im[iw2], g_sar_tw_im[iw3]});
+            const float32x4_t x1r =
+                vfmsq_f32(vmulq_f32(z1.val[0], wr), z1.val[1], wi);
+            const float32x4_t x1i =
+                vfmaq_f32(vmulq_f32(z1.val[0], wi), z1.val[1], wr);
+            float32x4x2_t y0 = {{vaddq_f32(z0.val[0], x1r),
+                                 vaddq_f32(z0.val[1], x1i)}};
+            float32x4x2_t y1 = {{vsubq_f32(z0.val[0], x1r),
+                                 vsubq_f32(z0.val[1], x1i)}};
+            vst2q_f32(dst + 2u * k, y0);
+            vst2q_f32(dst + 2u * (k + half_n), y1);
         }
         float *sw = src;
         src = dst;
@@ -923,6 +1019,7 @@ typedef struct rc_job {
     uint32_t n_fft;
     uint32_t out_len;
     int dechirp;
+    int want_stats;
     uint32_t n_parts;
     float *part_ws; // n_parts * 4 * n_fft floats
     double in_e[BM_SME_MAX_THREADS];
@@ -940,6 +1037,7 @@ static void rc_worker(void *vctx, uint32_t part)
     const uint32_t nr = J->n_range;
     const uint32_t nf = J->n_fft;
     const uint32_t ol = J->out_len;
+    const int want_stats = J->want_stats;
     float *buf = J->part_ws + (size_t)part * 4u * (size_t)nf;
     float *tmp = buf + 2u * (size_t)nf;
     const float *H = J->h_ref;
@@ -956,12 +1054,33 @@ static void rc_worker(void *vctx, uint32_t part)
         double e_in = 0.0;
 
         if (!J->dechirp) {
-            for (uint32_t i = 0u; i < nr; i++) {
-                const float re = xr[2u * i], im = xr[2u * i + 1u];
-                if (!isfinite(re) || !isfinite(im)) bad = 1;
-                e_in += (double)re * (double)re + (double)im * (double)im;
-                buf[2u * i] = re;
-                buf[2u * i + 1u] = im;
+            if (want_stats) {
+                for (uint32_t i = 0u; i < nr; i++) {
+                    const float re = xr[2u * i], im = xr[2u * i + 1u];
+                    if (!isfinite(re) || !isfinite(im)) bad = 1;
+                    e_in += (double)re * (double)re + (double)im * (double)im;
+                    buf[2u * i] = re;
+                    buf[2u * i + 1u] = im;
+                }
+            } else {
+                const uint32_t nr_f = 2u * nr;
+                uint32_t f = 0u;
+                const uint32x4_t exp_m = vdupq_n_u32(0x7F800000u);
+                uint32x4_t bad_v = vdupq_n_u32(0u);
+                for (; f + 4u <= nr_f; f += 4u) {
+                    const float32x4_t v = vld1q_f32(xr + f);
+                    bad_v = vorrq_u32(
+                        bad_v,
+                        vceqq_u32(vandq_u32(vreinterpretq_u32_f32(v), exp_m),
+                                  exp_m));
+                    vst1q_f32(buf + f, v);
+                }
+                if (vmaxvq_u32(bad_v) != 0u) bad = 1;
+                for (; f < nr_f; f++) {
+                    const float v = xr[f];
+                    if (!isfinite(v)) bad = 1;
+                    buf[f] = v;
+                }
             }
             if (nf > nr) {
                 memset(buf + 2u * (size_t)nr, 0,
@@ -972,23 +1091,15 @@ static void rc_worker(void *vctx, uint32_t part)
                 return;
             }
             sar_fft_1d_f32(buf, tmp, nf, 0);
-            uint32_t i = 0u;
-            for (; i + 1u < nf; i += 2u) {
-                // NEON 2-complex multiply
-                const float a0r = buf[2u * i], a0i = buf[2u * i + 1u];
-                const float a1r = buf[2u * i + 2u], a1i = buf[2u * i + 3u];
-                const float b0r = H[2u * i], b0i = H[2u * i + 1u];
-                const float b1r = H[2u * i + 2u], b1i = H[2u * i + 3u];
-                buf[2u * i] = fmaf(a0r, b0r, -a0i * b0i);
-                buf[2u * i + 1u] = fmaf(a0r, b0i, a0i * b0r);
-                buf[2u * i + 2u] = fmaf(a1r, b1r, -a1i * b1i);
-                buf[2u * i + 3u] = fmaf(a1r, b1i, a1i * b1r);
-            }
-            for (; i < nf; i++) {
-                const float ar = buf[2u * i], ai = buf[2u * i + 1u];
-                const float br = H[2u * i], bi = H[2u * i + 1u];
-                buf[2u * i] = fmaf(ar, br, -ai * bi);
-                buf[2u * i + 1u] = fmaf(ar, bi, ai * br);
+            for (uint32_t i = 0u; i < nf; i += 4u) {
+                const float32x4x2_t av = vld2q_f32(buf + 2u * i);
+                const float32x4x2_t bv = vld2q_f32(H + 2u * i);
+                float32x4x2_t rv;
+                rv.val[0] = vfmsq_f32(vmulq_f32(av.val[0], bv.val[0]),
+                                      av.val[1], bv.val[1]);
+                rv.val[1] = vfmaq_f32(vmulq_f32(av.val[0], bv.val[1]),
+                                      av.val[1], bv.val[0]);
+                vst2q_f32(buf + 2u * i, rv);
             }
             sar_fft_1d_f32(buf, tmp, nf, 1);
         } else {
@@ -997,7 +1108,9 @@ static void rc_worker(void *vctx, uint32_t part)
             for (uint32_t i = 0u; i < nr; i++) {
                 const float re = xr[2u * i], im = xr[2u * i + 1u];
                 if (!isfinite(re) || !isfinite(im)) bad = 1;
-                e_in += (double)re * (double)re + (double)im * (double)im;
+                if (want_stats) {
+                    e_in += (double)re * (double)re + (double)im * (double)im;
+                }
                 if (i < m_len) {
                     const float hr = H[2u * i], hi_ = H[2u * i + 1u];
                     buf[2u * i] = fmaf(re, hr, -im * hi_);
@@ -1019,15 +1132,37 @@ static void rc_worker(void *vctx, uint32_t part)
         }
 
         double e_out = 0.0;
-        for (uint32_t i = 0u; i < ol; i++) {
-            const float re = buf[2u * i], im = buf[2u * i + 1u];
-            if (!isfinite(re) || !isfinite(im)) bad = 1;
-            const double mag2 = (double)re * (double)re + (double)im * (double)im;
-            e_out += mag2;
-            const double mg = hypot((double)re, (double)im);
-            if (mg > loc_pk) loc_pk = mg;
-            yr[2u * i] = re;
-            yr[2u * i + 1u] = im;
+        if (want_stats) {
+            for (uint32_t i = 0u; i < ol; i++) {
+                const float re = buf[2u * i], im = buf[2u * i + 1u];
+                if (!isfinite(re) || !isfinite(im)) bad = 1;
+                const double mag2 =
+                    (double)re * (double)re + (double)im * (double)im;
+                e_out += mag2;
+                const double mg = hypot((double)re, (double)im);
+                if (mg > loc_pk) loc_pk = mg;
+                yr[2u * i] = re;
+                yr[2u * i + 1u] = im;
+            }
+        } else {
+            const uint32_t ol_f = 2u * ol;
+            uint32_t f = 0u;
+            const uint32x4_t exp_m = vdupq_n_u32(0x7F800000u);
+            uint32x4_t bad_v = vdupq_n_u32(0u);
+            for (; f + 4u <= ol_f; f += 4u) {
+                const float32x4_t v = vld1q_f32(buf + f);
+                bad_v = vorrq_u32(
+                    bad_v,
+                    vceqq_u32(vandq_u32(vreinterpretq_u32_f32(v), exp_m),
+                              exp_m));
+                vst1q_f32(yr + f, v);
+            }
+            if (vmaxvq_u32(bad_v) != 0u) bad = 1;
+            for (; f < ol_f; f++) {
+                const float v = buf[f];
+                if (!isfinite(v)) bad = 1;
+                yr[f] = v;
+            }
         }
         if (bad) {
             atomic_record_err(&J->err, BM_ERR_NONFINITE);
@@ -1118,15 +1253,8 @@ __attribute__((visibility("hidden"))) bm_status bm_cpu_sar_range_compress_range(
             memset(h_ref + 2u * (size_t)params->ref_len, 0,
                    (size_t)(n_fft - params->ref_len) * 2u * sizeof(float));
         }
-        // Use baremetal/fft.h for reference chirp spectrum
-        bm_fft_desc fd = {1u, n_fft, 1u, 1u, BM_FFT_C2C, BM_FFT_FORWARD,
-                          BM_FFT_SCALE_NONE};
-        bm_cpu_fft *fplan = NULL;
-        bm_status fst = bm_cpu_fft_create(&fd, 1u, &fplan);
-        if (fst == BM_OK) {
-            fst = bm_cpu_fft_run(fplan, h_ref, h_ref);
-            bm_cpu_fft_free(fplan);
-        }
+        // Use cached baremetal/fft.h plan for reference chirp spectrum
+        bm_status fst = sar_ref_fft_run_cached(n_fft, h_ref);
         if (fst != BM_OK) {
             sar_scratch_release(sc_slot, sc);
             return fst;
@@ -1156,6 +1284,8 @@ __attribute__((visibility("hidden"))) bm_status bm_cpu_sar_range_compress_range(
     job.n_fft = n_fft;
     job.out_len = out_len;
     job.dechirp = dechirp;
+    job.want_stats =
+        (in_e_out != NULL || out_e_out != NULL || peak_out != NULL) ? 1 : 0;
     job.n_parts = n_parts;
     job.part_ws = part_ws;
 
@@ -1168,18 +1298,20 @@ __attribute__((visibility("hidden"))) bm_status bm_cpu_sar_range_compress_range(
     sar_scratch_release(sc_slot, sc);
     if (job.err != BM_OK) return (bm_status)job.err;
 
-    double ie = 0.0, oe = 0.0, pk = 0.0;
-    for (uint32_t i = 0u; i < n_parts; i++) {
-        ie += job.in_e[i];
-        oe += job.out_e[i];
-        if (job.peak_mag[i] > pk) pk = job.peak_mag[i];
+    if (job.want_stats) {
+        double ie = 0.0, oe = 0.0, pk = 0.0;
+        for (uint32_t i = 0u; i < n_parts; i++) {
+            ie += job.in_e[i];
+            oe += job.out_e[i];
+            if (job.peak_mag[i] > pk) pk = job.peak_mag[i];
+        }
+        if (!isfinite(ie) || !isfinite(oe) || !isfinite(pk)) {
+            return BM_ERR_NONFINITE;
+        }
+        if (in_e_out) *in_e_out = ie;
+        if (out_e_out) *out_e_out = oe;
+        if (peak_out) *peak_out = pk;
     }
-    if (!isfinite(ie) || !isfinite(oe) || !isfinite(pk)) {
-        return BM_ERR_NONFINITE;
-    }
-    if (in_e_out) *in_e_out = ie;
-    if (out_e_out) *out_e_out = oe;
-    if (peak_out) *peak_out = pk;
     return BM_OK;
 }
 
@@ -1190,8 +1322,9 @@ bm_status bm_cpu_sar_range_compress_f32(
     if (info != NULL) memset(info, 0, sizeof *info);
     double ie = 0.0, oe = 0.0, pk = 0.0;
     bm_status st = bm_cpu_sar_range_compress_range(
-        raw, ref, out, params, 0u, params != NULL ? params->n_az : 0u, &ie, &oe,
-        &pk);
+        raw, ref, out, params, 0u, params != NULL ? params->n_az : 0u,
+        info != NULL ? &ie : NULL, info != NULL ? &oe : NULL,
+        info != NULL ? &pk : NULL);
     if (st != BM_OK) return st;
     if (info != NULL) {
         info->cpu_items = params->n_az;
@@ -1218,6 +1351,7 @@ typedef struct bp_job {
     float alpha_hi;
     float alpha_lo;
     float ref_cyc_mod1;
+    int want_stats;
     uint32_t n_parts;
     double out_e[BM_SME_MAX_THREADS];
     double peak_mag[BM_SME_MAX_THREADS];
@@ -1336,162 +1470,262 @@ static void bp_worker(void *vctx, uint32_t part)
             }
         }
 
-        uint32_t x = 0u;
-        for (; x + 3u < nx; x += 4u) {
-            const float32x4_t v_gx =
-                vfmaq_n_f32(vdupq_n_f32(x0),
-                            vaddq_f32(vdupq_n_f32((float)x), v_offs), dx_g);
-            const float32x4_t v_gy = vdupq_n_f32(gy);
-            const float32x4_t v_gz =
-                dem_row != NULL ? vld1q_f32(dem_row + x) : vdupq_n_f32(z0);
-            float32x4_t acc_r = v_zero, acc_i = v_zero;
-            int need_scalar = 0;
+        // Private L1-resident pulse-outer tiled 4-wide NEON accumulation
+        // (avoids 256x+ shared-memory writeback & snoop contention with GPU!)
+        const uint32_t nx4 = nx & ~3u;
+        const int want_stats = J->want_stats;
+        if (nx4 > 0u) {
+            float ar_buf[1024];
+            float ai_buf[1024];
+            const float32x4_t v_half = vdupq_n_f32(0.5f);
+            const float32x4_t v_m05 = vdupq_n_f32(-0.5f);
+            const float32x4_t v_1 = vdupq_n_f32(1.0f);
+            const float32x4_t v_m25 = vdupq_n_f32(-2.5f);
+            const float32x4_t v_15 = vdupq_n_f32(1.5f);
+            const float32x4_t v_2 = vdupq_n_f32(2.0f);
+            const int32x4_t v_i1 = vdupq_n_s32(1);
+            const int32x4_t v_imax = vdupq_n_s32((int32_t)nr - 3);
+            const float32x4_t v_z0 = vdupq_n_f32(z0);
+            const float32x4_t v_x0 = vdupq_n_f32(x0);
+            const uint32x4_t exp_m = vdupq_n_u32(0x7F800000u);
 
-            for (uint32_t k = 0u; k < na; k++) {
-                const float *pk = J->sensor_pos + 3u * (size_t)k;
-                float32x4_t dx, dxl, dy, dyl, dz, dzl;
-                neon_two_sum(vdupq_n_f32(pk[0]), vnegq_f32(v_gx), &dx, &dxl);
-                neon_two_sum(vdupq_n_f32(pk[1]), vnegq_f32(v_gy), &dy, &dyl);
-                neon_two_sum(vdupq_n_f32(pk[2]), vnegq_f32(v_gz), &dz, &dzl);
+            for (uint32_t x0_t = 0u; x0_t < nx4; x0_t += 1024u) {
+                const uint32_t xb =
+                    (nx4 - x0_t) < 1024u ? (nx4 - x0_t) : 1024u;
+                memset(ar_buf, 0, (size_t)xb * sizeof(float));
+                memset(ai_buf, 0, (size_t)xb * sizeof(float));
+                int tile_need_scalar = 0;
 
-                const float32x4_t x2 = vmulq_f32(dx, dx);
-                const float32x4_t xe = vfmsq_f32(x2, dx, dx); // x2 - dx*dx -> negate!
-                const float32x4_t y2 = vmulq_f32(dy, dy);
-                const float32x4_t ye = vfmsq_f32(y2, dy, dy);
-                const float32x4_t z2 = vmulq_f32(dz, dz);
-                const float32x4_t ze = vfmsq_f32(z2, dz, dz);
-                float32x4_t s1, e1, s2, e2;
-                neon_two_sum(x2, y2, &s1, &e1);
-                neon_two_sum(s1, z2, &s2, &e2);
-                if (neon_any_nonfinite(s2)) {
-                    need_scalar = 1;
-                    break;
-                }
-                const float32x4_t c2 = vmulq_n_f32(
-                    vfmaq_f32(vfmaq_f32(vmulq_f32(dx, dxl), dy, dyl), dz, dzl),
-                    2.0f);
-                const float32x4_t d2_lo = vaddq_f32(
-                    vsubq_f32(vaddq_f32(e1, e2),
-                              vaddq_f32(vaddq_f32(xe, ye), ze)),
-                    c2);
-                const float32x4_t r_hi = vsqrtq_f32(s2);
-                const uint32x4_t pos_m = vcgtq_f32(r_hi, v_zero);
-                const float32x4_t safe_r = vbslq_f32(pos_m, r_hi, vdupq_n_f32(1.0f));
-                const float32x4_t r_rem = vaddq_f32(vfmsq_f32(s2, r_hi, r_hi), d2_lo);
-                const float32x4_t r_lo =
-                    vbslq_f32(pos_m,
-                              vdivq_f32(vmulq_n_f32(r_rem, 0.5f), safe_r),
-                              v_zero);
+                for (uint32_t k = 0u; k < na && !tile_need_scalar; k++) {
+                    const float *pk = J->sensor_pos + 3u * (size_t)k;
+                    float dy_s, dyl_s;
+                    scalar_two_sum(pk[1], -gy, &dy_s, &dyl_s);
+                    const float y2_s = dy_s * dy_s;
+                    const float ye_s = fmaf(dy_s, dy_s, -y2_s);
+                    const float cy_s = dy_s * dyl_s;
+                    const float32x4_t v_px = vdupq_n_f32(pk[0]);
+                    const float32x4_t v_pz = vdupq_n_f32(pk[2]);
+                    const float32x4_t v_y2 = vdupq_n_f32(y2_s);
+                    const float32x4_t v_ye = vdupq_n_f32(ye_s);
+                    const float32x4_t v_cy = vdupq_n_f32(cy_s);
+                    const float *rc_k =
+                        J->rc_data + (size_t)k * (size_t)nr * 2u;
 
-                const float32x4_t u =
-                    vfmaq_f32(vmulq_f32(vsubq_f32(r_hi, v_r0), v_inv_dr), r_lo,
-                              v_inv_dr);
-                const uint32x4_t in_b =
-                    vandq_u32(vcgeq_f32(u, v_zero), vcleq_f32(u, v_max_u));
-                if (vmaxvq_u32(in_b) == 0u) continue;
+                    for (uint32_t lx = 0u; lx < xb; lx += 4u) {
+                        const uint32_t x = x0_t + lx;
+                        const float32x4_t v_gx = vfmaq_n_f32(
+                            v_x0, vaddq_f32(vdupq_n_f32((float)x), v_offs),
+                            dx_g);
+                        const float32x4_t v_gz =
+                            dem_row != NULL ? vld1q_f32(dem_row + x) : v_z0;
 
-                float u_arr[4];
-                vst1q_f32(u_arr, u);
-                const float *rc_k = J->rc_data + (size_t)k * (size_t)nr * 2u;
-                float vr_arr[4], vi_arr[4];
-                if (imode == BM_SAR_INTERP_CUBIC) {
-                    for (int l = 0; l < 4; l++) {
-                        const float ul = u_arr[l];
-                        if (ul >= 0.0f && ul <= nr_lim) {
-                            const float fl = floorf(ul);
-                            const int i0 = (int)fl;
-                            const float t = ul - fl;
-                            const float t2 = t * t, t3 = t2 * t;
-                            const float w0 = -0.5f * t + t2 - 0.5f * t3;
-                            const float w1 = 1.0f - 2.5f * t2 + 1.5f * t3;
-                            const float w2 = 0.5f * t + 2.0f * t2 - 1.5f * t3;
-                            const float w3 = -0.5f * t2 + 0.5f * t3;
-                            if (i0 >= 1 && i0 + 2 < (int)nr) {
-                                const float *p0 = rc_k + 2u * (uint32_t)(i0 - 1);
-                                vr_arr[l] = fmaf(w0, p0[0],
-                                                 fmaf(w1, p0[2],
-                                                      fmaf(w2, p0[4],
-                                                           w3 * p0[6])));
-                                vi_arr[l] = fmaf(w0, p0[1],
-                                                 fmaf(w1, p0[3],
-                                                      fmaf(w2, p0[5],
-                                                           w3 * p0[7])));
+                        float32x4_t dx, dxl, dz, dzl;
+                        neon_two_sum(v_px, vnegq_f32(v_gx), &dx, &dxl);
+                        neon_two_sum(v_pz, vnegq_f32(v_gz), &dz, &dzl);
+
+                        const float32x4_t x2 = vmulq_f32(dx, dx);
+                        const float32x4_t xe = vfmsq_f32(x2, dx, dx);
+                        const float32x4_t z2 = vmulq_f32(dz, dz);
+                        const float32x4_t ze = vfmsq_f32(z2, dz, dz);
+                        float32x4_t s1, e1, s2, e2;
+                        neon_two_sum(x2, v_y2, &s1, &e1);
+                        neon_two_sum(s1, z2, &s2, &e2);
+                        if (neon_any_nonfinite(s2)) {
+                            tile_need_scalar = 1;
+                            break;
+                        }
+                        const float32x4_t c2 = vmulq_n_f32(
+                            vfmaq_f32(vfmaq_f32(v_cy, dx, dxl), dz, dzl), 2.0f);
+                        const float32x4_t d2_lo = vaddq_f32(
+                            vaddq_f32(vaddq_f32(e1, e2), v_ye),
+                            vsubq_f32(c2, vaddq_f32(xe, ze)));
+                        const float32x4_t r_hi = vsqrtq_f32(s2);
+                        const uint32x4_t pos_m = vcgtq_f32(r_hi, v_zero);
+                        const float32x4_t safe_r = vbslq_f32(pos_m, r_hi, v_1);
+                        float32x4_t inv_r = vrecpeq_f32(safe_r);
+                        inv_r = vmulq_f32(inv_r, vrecpsq_f32(safe_r, inv_r));
+                        inv_r = vmulq_f32(inv_r, vrecpsq_f32(safe_r, inv_r));
+                        const float32x4_t r_rem =
+                            vaddq_f32(vfmsq_f32(s2, r_hi, r_hi), d2_lo);
+                        const float32x4_t r_lo = vbslq_f32(
+                            pos_m, vmulq_f32(vmulq_f32(r_rem, v_half), inv_r),
+                            v_zero);
+
+                        const float32x4_t u =
+                            vfmaq_f32(vmulq_f32(vsubq_f32(r_hi, v_r0), v_inv_dr),
+                                      r_lo, v_inv_dr);
+                        const uint32x4_t in_b = vandq_u32(
+                            vcgeq_f32(u, v_zero), vcleq_f32(u, v_max_u));
+                        if (vmaxvq_u32(in_b) == 0u) continue;
+
+                        float32x4_t vr, vi;
+                        if (imode == BM_SAR_INTERP_CUBIC) {
+                            const float32x4_t fl = vrndmq_f32(u);
+                            const int32x4_t vi0 = vcvtq_s32_f32(fl);
+                            const uint32x4_t fast_m = vandq_u32(
+                                in_b, vandq_u32(vcgeq_s32(vi0, v_i1),
+                                                vcleq_s32(vi0, v_imax)));
+                            if (vminvq_u32(fast_m) != 0u) {
+                                const float32x4_t t = vsubq_f32(u, fl);
+                                const float32x4_t t2 = vmulq_f32(t, t);
+                                const float32x4_t t3 = vmulq_f32(t2, t);
+                                const float32x4_t w0 = vfmaq_f32(
+                                    vfmaq_f32(t2, v_m05, t), v_m05, t3);
+                                const float32x4_t w1 = vfmaq_f32(
+                                    vfmaq_f32(v_1, v_m25, t2), v_15, t3);
+                                const float32x4_t w2 = vfmsq_f32(
+                                    vfmaq_f32(vmulq_f32(v_half, t), v_2, t2),
+                                    v_15, t3);
+                                const float32x4_t w3 = vfmaq_f32(
+                                    vmulq_f32(v_m05, t2), v_half, t3);
+                                int32_t i_arr[4];
+                                vst1q_s32(i_arr, vi0);
+                                const float *q0 =
+                                    rc_k + 2u * (uint32_t)(i_arr[0] - 1);
+                                const float *q1 =
+                                    rc_k + 2u * (uint32_t)(i_arr[1] - 1);
+                                const float *q2 =
+                                    rc_k + 2u * (uint32_t)(i_arr[2] - 1);
+                                const float *q3 =
+                                    rc_k + 2u * (uint32_t)(i_arr[3] - 1);
+                                const float32x4_t p0r = {q0[0], q1[0], q2[0],
+                                                         q3[0]};
+                                const float32x4_t p0i = {q0[1], q1[1], q2[1],
+                                                         q3[1]};
+                                const float32x4_t p1r = {q0[2], q1[2], q2[2],
+                                                         q3[2]};
+                                const float32x4_t p1i = {q0[3], q1[3], q2[3],
+                                                         q3[3]};
+                                const float32x4_t p2r = {q0[4], q1[4], q2[4],
+                                                         q3[4]};
+                                const float32x4_t p2i = {q0[5], q1[5], q2[5],
+                                                         q3[5]};
+                                const float32x4_t p3r = {q0[6], q1[6], q2[6],
+                                                         q3[6]};
+                                const float32x4_t p3i = {q0[7], q1[7], q2[7],
+                                                         q3[7]};
+                                vr = vfmaq_f32(
+                                    vfmaq_f32(vfmaq_f32(vmulq_f32(w3, p3r), w2,
+                                                        p2r),
+                                              w1, p1r),
+                                    w0, p0r);
+                                vi = vfmaq_f32(
+                                    vfmaq_f32(vfmaq_f32(vmulq_f32(w3, p3i), w2,
+                                                        p2i),
+                                              w1, p1i),
+                                    w0, p0i);
                             } else {
-                                interp_c32_1d(rc_k, nr, ul, imode, &vr_arr[l],
-                                              &vi_arr[l]);
+                                float u_arr[4], vr_arr[4], vi_arr[4];
+                                vst1q_f32(u_arr, u);
+                                for (int l = 0; l < 4; l++) {
+                                    interp_c32_1d(rc_k, nr, u_arr[l], imode,
+                                                  &vr_arr[l], &vi_arr[l]);
+                                }
+                                vr = vld1q_f32(vr_arr);
+                                vi = vld1q_f32(vi_arr);
                             }
                         } else {
-                            vr_arr[l] = 0.0f;
-                            vi_arr[l] = 0.0f;
+                            float u_arr[4], vr_arr[4], vi_arr[4];
+                            vst1q_f32(u_arr, u);
+                            for (int l = 0; l < 4; l++) {
+                                interp_c32_1d(rc_k, nr, u_arr[l], imode,
+                                              &vr_arr[l], &vi_arr[l]);
+                            }
+                            vr = vld1q_f32(vr_arr);
+                            vi = vld1q_f32(vi_arr);
+                        }
+
+                        float32x4_t acc_r = vld1q_f32(ar_buf + lx);
+                        float32x4_t acc_i = vld1q_f32(ai_buf + lx);
+                        if (has_fc) {
+                            const float32x4_t p_hi = vmulq_f32(r_hi, v_ahi);
+                            const float32x4_t p_lo =
+                                vnegq_f32(vfmsq_f32(p_hi, r_hi, v_ahi));
+                            float32x4_t frac = vsubq_f32(
+                                vaddq_f32(
+                                    vaddq_f32(
+                                        vsubq_f32(p_hi, vrndnq_f32(p_hi)),
+                                        p_lo),
+                                    vfmaq_f32(vmulq_f32(r_lo, v_ahi), r_hi,
+                                              v_alo)),
+                                v_ref_c);
+                            frac = vsubq_f32(frac, vrndnq_f32(frac));
+                            float32x4_t sn, cs;
+                            neon_sincos_cyc4(frac, &sn, &cs);
+                            acc_r = vfmaq_f32(vfmsq_f32(acc_r, vi, sn), vr, cs);
+                            acc_i = vfmaq_f32(vfmaq_f32(acc_i, vi, cs), vr, sn);
+                        } else {
+                            acc_r = vaddq_f32(acc_r, vr);
+                            acc_i = vaddq_f32(acc_i, vi);
+                        }
+                        vst1q_f32(ar_buf + lx, acc_r);
+                        vst1q_f32(ai_buf + lx, acc_i);
+                    }
+                }
+
+                if (tile_need_scalar) {
+                    for (uint32_t lx = 0u; lx < xb; lx++) {
+                        const uint32_t x = x0_t + lx;
+                        const float gx = fmaf((float)x, dx_g, x0);
+                        const float gz = dem_row != NULL ? dem_row[x] : z0;
+                        float ar = 0.0f, ai = 0.0f;
+                        int bad = 0;
+                        bp_pixel_scalar(J, gx, gy, gz, &ar, &ai, &bad);
+                        if (bad) {
+                            atomic_record_err(&J->err, BM_ERR_NONFINITE);
+                            return;
+                        }
+                        out_row[2u * x] = ar;
+                        out_row[2u * x + 1u] = ai;
+                        if (want_stats) {
+                            loc_e += (double)ar * (double)ar +
+                                     (double)ai * (double)ai;
+                            const double mg = hypot((double)ar, (double)ai);
+                            if (mg > loc_pk) loc_pk = mg;
                         }
                     }
-                } else {
-                    for (int l = 0; l < 4; l++) {
-                        interp_c32_1d(rc_k, nr, u_arr[l], imode, &vr_arr[l],
-                                      &vi_arr[l]);
+                } else if (want_stats) {
+                    for (uint32_t lx = 0u; lx < xb; lx++) {
+                        const uint32_t x = x0_t + lx;
+                        const float ar = ar_buf[lx], ai = ai_buf[lx];
+                        if (!isfinite(ar) || !isfinite(ai)) {
+                            atomic_record_err(&J->err, BM_ERR_NONFINITE);
+                            return;
+                        }
+                        out_row[2u * x] = ar;
+                        out_row[2u * x + 1u] = ai;
+                        loc_e += (double)ar * (double)ar +
+                                 (double)ai * (double)ai;
+                        const double mg = hypot((double)ar, (double)ai);
+                        if (mg > loc_pk) loc_pk = mg;
                     }
-                }
-                const float32x4_t vr = vld1q_f32(vr_arr);
-                const float32x4_t vi = vld1q_f32(vi_arr);
-
-                if (has_fc) {
-                    const float32x4_t p_hi = vmulq_f32(r_hi, v_ahi);
-                    // fma(r_hi, ahi, -p_hi) = -(p_hi - r_hi * ahi) = -vfmsq(p_hi, r_hi, v_ahi)
-                    const float32x4_t p_lo =
-                        vnegq_f32(vfmsq_f32(p_hi, r_hi, v_ahi));
-                    float32x4_t frac =
-                        vsubq_f32(vaddq_f32(vaddq_f32(vsubq_f32(p_hi, vrndnq_f32(p_hi)),
-                                                      p_lo),
-                                            vfmaq_f32(vmulq_f32(r_lo, v_ahi),
-                                                      r_hi, v_alo)),
-                                  v_ref_c);
-                    frac = vsubq_f32(frac, vrndnq_f32(frac));
-                    float32x4_t sn, cs;
-                    neon_sincos_cyc4(frac, &sn, &cs);
-                    acc_r = vfmaq_f32(vfmsq_f32(acc_r, vi, sn), vr, cs);
-                    acc_i = vfmaq_f32(vfmaq_f32(acc_i, vi, cs), vr, sn);
                 } else {
-                    acc_r = vaddq_f32(acc_r, vr);
-                    acc_i = vaddq_f32(acc_i, vi);
-                }
-            }
-
-            if (need_scalar) {
-                for (uint32_t l = 0u; l < 4u; l++) {
-                    const float gx = fmaf((float)(x + l), dx_g, x0);
-                    const float gz = dem_row != NULL ? dem_row[x + l] : z0;
-                    float ar = 0.0f, ai = 0.0f;
-                    int bad = 0;
-                    bp_pixel_scalar(J, gx, gy, gz, &ar, &ai, &bad);
-                    if (bad) {
+                    uint32x4_t bad_v = vdupq_n_u32(0u);
+                    for (uint32_t lx = 0u; lx < xb; lx += 4u) {
+                        const float32x4_t ar = vld1q_f32(ar_buf + lx);
+                        const float32x4_t ai = vld1q_f32(ai_buf + lx);
+                        bad_v = vorrq_u32(
+                            bad_v,
+                            vceqq_u32(
+                                vandq_u32(vreinterpretq_u32_f32(ar), exp_m),
+                                exp_m));
+                        bad_v = vorrq_u32(
+                            bad_v,
+                            vceqq_u32(
+                                vandq_u32(vreinterpretq_u32_f32(ai), exp_m),
+                                exp_m));
+                        float32x4x2_t pair = {{ar, ai}};
+                        vst2q_f32(out_row + 2u * (x0_t + lx), pair);
+                    }
+                    if (vmaxvq_u32(bad_v) != 0u) {
                         atomic_record_err(&J->err, BM_ERR_NONFINITE);
                         return;
                     }
-                    out_row[2u * (x + l)] = ar;
-                    out_row[2u * (x + l) + 1u] = ai;
-                    loc_e += (double)ar * (double)ar + (double)ai * (double)ai;
-                    const double mg = hypot((double)ar, (double)ai);
-                    if (mg > loc_pk) loc_pk = mg;
-                }
-            } else {
-                if (neon_any_nonfinite(acc_r) || neon_any_nonfinite(acc_i)) {
-                    atomic_record_err(&J->err, BM_ERR_NONFINITE);
-                    return;
-                }
-                float ar[4], ai[4];
-                vst1q_f32(ar, acc_r);
-                vst1q_f32(ai, acc_i);
-                for (uint32_t l = 0u; l < 4u; l++) {
-                    out_row[2u * (x + l)] = ar[l];
-                    out_row[2u * (x + l) + 1u] = ai[l];
-                    loc_e +=
-                        (double)ar[l] * (double)ar[l] + (double)ai[l] * (double)ai[l];
-                    const double mg = hypot((double)ar[l], (double)ai[l]);
-                    if (mg > loc_pk) loc_pk = mg;
                 }
             }
         }
-        for (; x < nx; x++) {
+        (void)nr_lim;
+        for (uint32_t x = nx4; x < nx; x++) {
             const float gx = fmaf((float)x, dx_g, x0);
             const float gz = dem_row != NULL ? dem_row[x] : z0;
             float ar = 0.0f, ai = 0.0f;
@@ -1503,9 +1737,11 @@ static void bp_worker(void *vctx, uint32_t part)
             }
             out_row[2u * x] = ar;
             out_row[2u * x + 1u] = ai;
-            loc_e += (double)ar * (double)ar + (double)ai * (double)ai;
-            const double mg = hypot((double)ar, (double)ai);
-            if (mg > loc_pk) loc_pk = mg;
+            if (want_stats) {
+                loc_e += (double)ar * (double)ar + (double)ai * (double)ai;
+                const double mg = hypot((double)ar, (double)ai);
+                if (mg > loc_pk) loc_pk = mg;
+            }
         }
     }
 
@@ -1577,6 +1813,7 @@ __attribute__((visibility("hidden"))) bm_status bm_cpu_sar_backproject_row_range
     job.alpha_hi = alpha_hi;
     job.alpha_lo = alpha_lo;
     job.ref_cyc_mod1 = ref_cyc_mod1;
+    job.want_stats = (out_e_out != NULL || peak_out != NULL) ? 1 : 0;
     job.n_parts = resolve_threads(params->threads, y_count, 1u);
 
     if (job.n_parts == 1u) {
@@ -1586,14 +1823,16 @@ __attribute__((visibility("hidden"))) bm_status bm_cpu_sar_backproject_row_range
     }
     if (job.err != BM_OK) return (bm_status)job.err;
 
-    double oe = 0.0, pk = 0.0;
-    for (uint32_t i = 0u; i < job.n_parts; i++) {
-        oe += job.out_e[i];
-        if (job.peak_mag[i] > pk) pk = job.peak_mag[i];
+    if (job.want_stats) {
+        double oe = 0.0, pk = 0.0;
+        for (uint32_t i = 0u; i < job.n_parts; i++) {
+            oe += job.out_e[i];
+            if (job.peak_mag[i] > pk) pk = job.peak_mag[i];
+        }
+        if (!isfinite(oe) || !isfinite(pk)) return BM_ERR_NONFINITE;
+        if (out_e_out) *out_e_out = oe;
+        if (peak_out) *peak_out = pk;
     }
-    if (!isfinite(oe) || !isfinite(pk)) return BM_ERR_NONFINITE;
-    if (out_e_out) *out_e_out = oe;
-    if (peak_out) *peak_out = pk;
     return BM_OK;
 }
 
@@ -1605,7 +1844,8 @@ bm_status bm_cpu_sar_backproject_f32(
     double oe = 0.0, pk = 0.0;
     bm_status st = bm_cpu_sar_backproject_row_range(
         rc_data, sensor_pos, dem, slc_out, params, 0u,
-        params != NULL ? params->ny : 0u, 1, &oe, &pk);
+        params != NULL ? params->ny : 0u, 1, info != NULL ? &oe : NULL,
+        info != NULL ? &pk : NULL);
     if (st != BM_OK) return st;
     if (info != NULL) {
         info->cpu_items = params->ny;
