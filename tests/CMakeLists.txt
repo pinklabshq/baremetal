@@ -321,7 +321,8 @@ if(NOT CMAKE_C_FLAGS MATCHES "-fsanitize" AND NOT BM_SANITIZE)
             $<TARGET_FILE:test_mesh> $<TARGET_FILE:test_gnn>
             $<TARGET_FILE:test_vision> $<TARGET_FILE:test_comm>
             $<TARGET_FILE:test_spectral> $<TARGET_FILE:test_sph>
-            $<TARGET_FILE:test_mpm> $<TARGET_FILE:test_astro>)
+            $<TARGET_FILE:test_mpm> $<TARGET_FILE:test_astro>
+            $<TARGET_FILE:test_chem>)
   set_tests_properties(sme_streaming_only PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 # The listings under tests/sme say the check itself works: it must reject SVE
@@ -1706,3 +1707,25 @@ target_link_libraries(test_astro PRIVATE
   "-framework Foundation")
 add_test(NAME astro_hw COMMAND test_astro hw)
 set_tests_properties(astro_hw PROPERTIES LABELS hw TIMEOUT 300)
+
+# Whole-machine baremetal quantum chemistry checks cover Boys function (< 2 ULP
+# across T in [0, inf)), descriptor/range/non-finite/overlap validation with
+# NONFINITE > RANGE priority, pure-double parity across contracted s/p/d
+# 1-electron S/T/V integrals (symmetry, SPD, diagonal ones), 4-center ERI
+# (8-fold symmetry, closed-form (ss|ss), self-repulsion positivity), direct J/K
+# Fock parity vs dense O(N^4), exact STO-3G RHF-SCF+DIIS energies for H2, HeH+,
+# H2O, and H2O+d (idempotency PSP=2P, Tr(PS)=Ne, commutator ||FPS-SPF||),
+# Becke-grid LDA/PBE DFT XC density normalization and central-FD dE_xc/dP ==
+# V^xc parity, and 4-thread CPU TSan stress (non-hw); chem_hw covers Metal GPU
+# and HETERO parity across all 5 pillars, distinct non-finite vs range summary
+# codes, full MTLStorageModePrivate matrix, single-CB 5-pillar _encode chaining
+# with off4=4u and 0xA5 guard canaries, extreme 0.01/0.99 hetero splits with
+# 66-call adaptive recalibration, and 4-caller shared-handle TSan stress.
+bm_add_test(test_chem SOURCES test_chem.m)
+target_compile_options(test_chem PRIVATE
+  $<$<COMPILE_LANGUAGE:OBJC>:-fobjc-arc>)
+target_link_libraries(test_chem PRIVATE
+  "-framework Metal"
+  "-framework Foundation")
+add_test(NAME chem_hw COMMAND test_chem hw)
+set_tests_properties(chem_hw PROPERTIES LABELS hw TIMEOUT 300)
