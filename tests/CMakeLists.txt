@@ -325,7 +325,8 @@ if(NOT CMAKE_C_FLAGS MATCHES "-fsanitize" AND NOT BM_SANITIZE)
             $<TARGET_FILE:test_chem> $<TARGET_FILE:test_geo>
             $<TARGET_FILE:test_plasma> $<TARGET_FILE:test_lp>
             $<TARGET_FILE:test_transport> $<TARGET_FILE:test_mhd>
-            $<TARGET_FILE:test_sar> $<TARGET_FILE:test_optics>)
+            $<TARGET_FILE:test_sar> $<TARGET_FILE:test_optics>
+            $<TARGET_FILE:test_dg>)
   set_tests_properties(sme_streaming_only PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 # The listings under tests/sme say the check itself works: it must reject SVE
@@ -1870,7 +1871,6 @@ target_link_libraries(test_sar PRIVATE
   "-framework Foundation")
 add_test(NAME sar_hw COMMAND test_sar hw)
 set_tests_properties(sar_hw PROPERTIES LABELS hw TIMEOUT 300)
-
 # Whole-machine computational diffractive optics, phase retrieval, ptychography,
 # aspheric ray-tracing, and Zernike wavefront checks cover pure-double reference
 # parity, analytical Gaussian beam propagation (w(z), R(z), Gouy phase, Parseval
@@ -1893,3 +1893,27 @@ target_link_libraries(test_optics PRIVATE
   "-framework Foundation")
 add_test(NAME optics_hw COMMAND test_optics hw)
 set_tests_properties(optics_hw PROPERTIES LABELS hw TIMEOUT 300)
+
+# test_dg checks the DG-SEM engine against double references: GLL
+# quadrature, differentiation and the Legendre transform; affine metric
+# terms and free-stream preservation on warped meshes; the volume operator
+# against a double evaluation and exact on polynomials; SIPG symmetry,
+# positivity, a dense Cholesky solve and p-convergence on a manufactured
+# solution; acoustic energy conservation and dissipation and plane-wave
+# convergence; Euler conservation for both split forms and surface fluxes,
+# density-wave convergence and a positive Sod tube under artificial
+# viscosity; filter mode scaling, Parseval and the smoothness indicator;
+# error precedence; and 4-caller CPU TSan stress (non-hw). dg_hw covers
+# every Metal kernel at every order against the CPU, statuses and summary
+# codes across CPU, GPU and HETERO, the MTLStorageModePrivate matrix,
+# extreme hetero splits with 66-call adaptive recalibration, single-CB
+# chaining of every encoder with 0xA5 guard canaries at 4-byte offsets, and
+# 4-caller shared-engine TSan stress.
+bm_add_test(test_dg SOURCES test_dg.m)
+target_compile_options(test_dg PRIVATE
+  $<$<COMPILE_LANGUAGE:OBJC>:-fobjc-arc>)
+target_link_libraries(test_dg PRIVATE
+  "-framework Metal"
+  "-framework Foundation")
+add_test(NAME dg_hw COMMAND test_dg hw)
+set_tests_properties(dg_hw PROPERTIES LABELS hw TIMEOUT 600)
