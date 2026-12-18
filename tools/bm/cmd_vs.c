@@ -556,6 +556,13 @@ typedef struct vs_case {
 #define SAR_GPU_OK_SIZES "512x512 1024x1024 2048x1024 2048x2048"
 #define SAR_GPU_PGA_SIZES "512x512x6 1024x1024x6 2048x1024x6 2048x2048x6"
 #define SAR_HETERO_INSAR_SIZES "512x512 1024x1024 2048x1024 2048x2048"
+#define OPTICS_PROP_SIZES "8x256x256 16x256x256 8x512x512 16x512x512"
+#define OPTICS_PR_SIZES "4x256x256x32 8x256x256x32 4x512x512x32 8x512x512x32"
+#define OPTICS_EPIE_SIZES                                                      \
+    "64x128x128x16 128x128x128x16 64x256x256x16 128x256x256x16"
+#define OPTICS_RT_SIZES "262144x8 1048576x8 2097152x12 4194304x12"
+#define OPTICS_ZERN_SIZES                                                      \
+    "8x256x256x36 16x256x256x36 8x512x512x36 16x512x512x36"
 
 // One line per case. A case on another device brings its own prepare.
 static const vs_case cases[] = {
@@ -2885,6 +2892,41 @@ static const vs_case cases[] = {
      "bm_gpu_sar_insar_unwrap_f32 (HETERO Metal + 10-core NEON InSAR + DCT "
      "WLS-PCG)",
      SAR_HETERO_INSAR_SIZES, "64x64", vs_sar_prepare},
+    // Whole-machine baremetal computational diffractive optics, phase
+    // retrieval, ptychography, sequential even-asphere ray-tracing, and Noll
+    // Zernike wavefront + Fraunhofer PSF/MTF engine raced against Apple
+    // MPSGraph (L1/L0/exL1/exL0 + .ev), Accelerate (vDSP_fft2d, cblas_sgemm,
+    // vForce), and zero-malloc 10-core GCD baselines.
+    {"optics.hetero.propagate.f32",
+     "fastest passing single-device baseline (MPSGraph 2D FFT ASM + .ev and "
+     "10-core Accelerate vDSP_fft2d_zip)",
+     "bm_gpu_optics_propagate_f32 (HETERO Metal + 10-core NEON ASM)",
+     OPTICS_PROP_SIZES, "2x64x64", vs_optics_prepare},
+    {"gpu.optics.phase_retrieve.f32",
+     "fastest passing of MPSGraph unrolled GS (exL1/exL0 + .ev) and 10-core "
+     "Accelerate vDSP_fft2d_zip",
+     "bm_gpu_optics_phase_retrieve_f32 (single-CB Metal fused GS)",
+     OPTICS_PR_SIZES, "2x64x64x8", vs_optics_prepare},
+    {"gpu.optics.epie.f32",
+     "fastest passing of MPSGraph unrolled ePIE (exL1/exL0 + .ev) and 10-core "
+     "Accelerate vDSP_fft2d_zip",
+     "bm_gpu_optics_epie_f32 (single-CB Metal parallel ePIE)",
+     OPTICS_EPIE_SIZES, "16x32x32x4", vs_optics_prepare},
+    {"optics.hetero.raytrace.f32",
+     "fastest passing single-device baseline (MPSGraph asphere + .ev and "
+     "10-core GCD)",
+     "bm_gpu_optics_raytrace_f32 (HETERO Metal + 10-core CPU asphere)",
+     OPTICS_RT_SIZES, "4096x4", vs_optics_prepare},
+    {"optics.hetero.zernike_psf.f32",
+     "fastest passing single-device baseline (MPSGraph GEMM+FFT + .ev and "
+     "10-core Accelerate cblas_sgemm+vForce+vDSP)",
+     "bm_gpu_optics_zernike_psf_f32 (HETERO Metal + 10-core NEON Kintner)",
+     OPTICS_ZERN_SIZES, "2x64x64x15", vs_optics_prepare},
+    {"gpu.optics.propagate.f32",
+     "fastest passing of MPSGraph 2D FFT ASM (L1/L0/exL1/exL0 + .ev) and "
+     "10-core Accelerate vDSP_fft2d_zip",
+     "bm_gpu_optics_propagate_f32 (single-CB Metal 3-dispatch ASM)",
+     OPTICS_PROP_SIZES, "2x64x64", vs_optics_prepare},
 };
 
 #define CASE_COUNT (sizeof cases / sizeof cases[0])

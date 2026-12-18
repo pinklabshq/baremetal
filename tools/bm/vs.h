@@ -786,4 +786,15 @@ bm_status vs_mhd_prepare(const vs_request *request, vs_pair *pair,
 bm_status vs_sar_prepare(const vs_request *request, vs_pair *pair,
                          char *message, size_t message_size);
 
+// Whole-machine baremetal computational diffractive optics, phase retrieval,
+// ptychography, sequential aspheric ray-tracing, and Zernike wavefront cases
+// (HETERO and pure-GPU band-limited Angular-Spectrum diffraction, single-CB
+// GPU Gerchberg-Saxton holographic phase retrieval, single-CB GPU ePIE
+// ptychography, HETERO sequential even-asphere optical ray-tracing & OPD, and
+// HETERO Noll Zernike wavefront synthesis + Fraunhofer PSF & MTF) raced head
+// to head against Apple MPSGraph (L1/L0/exL1/exL0 + .ev), Accelerate
+// (vDSP_fft2d, cblas_sgemm, vForce), and zero-malloc 10-core GCD baselines.
+bm_status vs_optics_prepare(const vs_request *request, vs_pair *pair,
+                            char *message, size_t message_size);
+
 #endif
