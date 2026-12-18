@@ -544,6 +544,13 @@ typedef struct vs_case {
 #define TRANSPORT_SN_SIZES                                                     \
     "32x32x32x24 48x48x48x24 64x64x64x24 64x64x64x80"
 #define TRANSPORT_FLD_SIZES "32x32x32x8 48x48x48x8 64x64x64x8 96x96x96x4"
+#define MHD_HETERO_HLLC_SIZES "262144 1048576 4194304 8388608"
+#define MHD_HETERO_HLLD_SIZES "262144 1048576 4194304 8388608"
+#define MHD_HETERO_RECON_SIZES "32x32x32 48x48x48 64x64x64 96x96x96"
+#define MHD_GPU_EULER_SIZES "32x32x32x8 48x48x48x8 64x64x64x8 96x96x96x4"
+#define MHD_GPU_MHD_SIZES "32x32x32x8 48x48x48x8 64x64x64x6 80x80x80x4"
+#define MHD_HETERO_ENSEMBLE_SIZES                                              \
+    "4x32x32x32x4 8x32x32x32x4 4x48x48x48x4 8x48x48x48x4"
 
 // One line per case. A case on another device brings its own prepare.
 static const vs_case cases[] = {
@@ -2802,6 +2809,41 @@ static const vs_case cases[] = {
      "bm_gpu_transport_fld_step_f32 (GPU Levermore-Pomraning Jacobi-PCG, "
      "one command buffer)",
      TRANSPORT_FLD_SIZES, "8x8x8x2", vs_transport_prepare},
+    // Whole-machine baremetal compressible Euler and ideal MHD finite-volume
+    // engine (HLLC and HLLD Riemann batches, WENO5-Z reconstruction, SSPRK3
+    // WENO5-Z Euler and HLLD constrained-transport MHD steps, and a batched
+    // Euler ensemble) raced against Apple MPSGraph (L1/L0/exL1/exL0 + .ev),
+    // Accelerate vDSP/vForce, and zero-malloc 10-core GCD baselines.
+    {"mhd.hetero.riemann_hllc.f32",
+     "fastest passing of MPSGraph HLLC (L1/L0/exL1/exL0 + .ev), 10-core "
+     "Accelerate vDSP/vForce, and 10-core GCD",
+     "bm_gpu_mhd_riemann_f32 (HETERO Metal + 10-core NEON HLLC)",
+     MHD_HETERO_HLLC_SIZES, "16384", vs_mhd_prepare},
+    {"mhd.hetero.riemann_hlld.f32",
+     "fastest passing of MPSGraph HLLD (L1/L0/exL1/exL0 + .ev), 10-core "
+     "Accelerate vDSP/vForce, and 10-core GCD",
+     "bm_gpu_mhd_riemann_f32 (HETERO Metal + 10-core NEON HLLD)",
+     MHD_HETERO_HLLD_SIZES, "16384", vs_mhd_prepare},
+    {"mhd.hetero.weno5_reconstruct.f32",
+     "fastest passing of MPSGraph WENO5-Z (L1/L0/exL1/exL0 + .ev), 10-core "
+     "Accelerate vDSP/vForce, and 10-core GCD",
+     "bm_gpu_mhd_reconstruct_f32 (HETERO Metal + 10-core NEON WENO5-Z)",
+     MHD_HETERO_RECON_SIZES, "16x16x16", vs_mhd_prepare},
+    {"gpu.mhd.euler_step.f32",
+     "fastest passing of MPSGraph SSPRK3 step (L1/L0/exL1/exL0 + .ev), "
+     "10-core Accelerate vDSP/vForce, and 10-core GCD",
+     "bm_gpu_mhd_euler_step_f32 (single-CB Metal WENO5-Z + HLLC SSPRK3)",
+     MHD_GPU_EULER_SIZES, "16x16x16x2", vs_mhd_prepare},
+    {"gpu.mhd.ideal_mhd_step.f32",
+     "fastest passing of MPSGraph SSPRK3 step (L1/L0/exL1/exL0 + .ev), "
+     "10-core Accelerate vDSP/vForce, and 10-core GCD",
+     "bm_gpu_mhd_step_f32 (single-CB Metal WENO5-Z + HLLD + CT SSPRK3)",
+     MHD_GPU_MHD_SIZES, "16x16x16x2", vs_mhd_prepare},
+    {"mhd.hetero.euler_ensemble.f32",
+     "fastest passing of MPSGraph batched step (L1/L0/exL1/exL0 + .ev), "
+     "10-core Accelerate vDSP/vForce, and 10-core GCD",
+     "bm_gpu_mhd_euler_step_f32 (HETERO Metal + 10-core NEON grid split)",
+     MHD_HETERO_ENSEMBLE_SIZES, "2x16x16x16x2", vs_mhd_prepare},
 };
 
 #define CASE_COUNT (sizeof cases / sizeof cases[0])
@@ -2840,7 +2882,7 @@ static void vs_usage(FILE *out)
             "call\nsplit across every performance core at every size: where "
             "the split\nstarts to win is the parallel threshold.\n\n"
             "  --size <s>        run only these sizes (repeatable): n, MxNxK, "
-            "or MxNxDxK"
+            "MxNxDxK,\n                    or BxMxNxDxK"
             "\n  --reps <n>        exactly n samples per side after 5 warmup "
             "samples\n                    (default: at least 30 and 200 ms of "
             "ours)\n"

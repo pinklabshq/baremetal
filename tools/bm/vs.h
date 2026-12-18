@@ -766,4 +766,13 @@ bm_status vs_lp_prepare(const vs_request *request, vs_pair *pair,
 bm_status vs_transport_prepare(const vs_request *request, vs_pair *pair,
                                char *message, size_t message_size);
 
+// Whole-machine baremetal compressible Euler and ideal MHD cases (HETERO
+// HLLC and HLLD Riemann batches, HETERO WENO5-Z reconstruction, single-CB GPU
+// SSPRK3 WENO5-Z Euler and HLLD constrained-transport MHD steps, and a
+// HETERO batched Euler ensemble) raced head to head against Apple MPSGraph
+// (L1/L0/exL1/exL0 + .ev), Accelerate vDSP/vForce, and zero-malloc 10-core
+// GCD baselines.
+bm_status vs_mhd_prepare(const vs_request *request, vs_pair *pair,
+                         char *message, size_t message_size);
+
 #endif
