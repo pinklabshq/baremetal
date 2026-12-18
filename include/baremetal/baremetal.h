@@ -82,5 +82,6 @@
 #include <baremetal/plasma.h>
 #include <baremetal/lp.h>
 #include <baremetal/transport.h>
+#include <baremetal/mhd.h>
 
 #endif
