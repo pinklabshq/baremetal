@@ -76,5 +76,6 @@
 #include <baremetal/spectral.h>
 #include <baremetal/sph.h>
 #include <baremetal/mpm.h>
+#include <baremetal/astro.h>
 
 #endif
