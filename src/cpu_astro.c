@@ -932,7 +932,7 @@ static void prop_group(prop_job *j, uint64_t g0, double *m_e, double *m_h,
             if (!isfinite(lx[c][l]) || !isfinite(ox[c][l])) e = ASTRO_ERR_NF;
         }
         if (K->drag && !isfinite(lb[l])) e = ASTRO_ERR_NF;
-        else if (K->drag && lb[l] < 0.0f) e = ASTRO_ERR_RANGE;
+        else if (e == 0u && K->drag && lb[l] < 0.0f) e = ASTRO_ERR_RANGE;
         if (e == 0u && !(om[l] >= K->min_r)) {
             e = isfinite(om[l]) ? ASTRO_ERR_RANGE : ASTRO_ERR_NF;
         }
@@ -1892,15 +1892,30 @@ static uint32_t od_normal_d(const od_scale *S, const double *x,
     memset(N, 0, 36u * sizeof(double));
     memset(b, 0, 6u * sizeof(double));
     double cs = 0.0;
+    uint32_t err = 0u;
     for (uint32_t k = 0u; k < n_obs; k++) {
         const float *ob = obs + (size_t)k * 6u;
         double t = (double)ob[0] / S->tu;
-        if (!(ob[1] >= 0.0f && ob[1] < (float)S->n_st)) return ASTRO_ERR_RANGE;
+        if (!(ob[1] >= 0.0f && ob[1] < (float)S->n_st)) {
+            err |= ASTRO_ERR_RANGE;
+            continue;
+        }
         uint32_t si = (uint32_t)ob[1];
-        if ((float)si != ob[1]) return ASTRO_ERR_RANGE;
+        if ((float)si != ob[1]) {
+            err |= ASTRO_ERR_RANGE;
+            continue;
+        }
+        const float *se = stations + (size_t)si * 3u;
+        if (!isfinite(se[0]) || !isfinite(se[1]) || !isfinite(se[2])) {
+            return ASTRO_ERR_NF;
+        }
         kep_sol ks;
         uint32_t e = kepler_solve_d(x, t, 1.0, &ks);
-        if (e != 0u) return e;
+        if (e != 0u) {
+            if ((e & ASTRO_ERR_NF) != 0u) return ASTRO_ERR_NF;
+            err |= e;
+            continue;
+        }
         kep_fg c = kep_coeffs_d(&ks);
         kep_grad gr;
         kep_gradients_d(x, 1.0, &ks, &c, &gr);
@@ -1909,7 +1924,6 @@ static uint32_t od_normal_d(const od_scale *S, const double *x,
             r[q] = c.f * x[q] + c.g * x[q + 3];
             v[q] = c.fd * x[q] + c.gd * x[q + 3];
         }
-        const float *se = stations + (size_t)si * 3u;
         double th = S->th0 + S->om * t;
         double ct = cos(th), st = sin(th);
         double ex = (double)se[0] / S->du, ey = (double)se[1] / S->du,
@@ -1917,9 +1931,17 @@ static uint32_t od_normal_d(const od_scale *S, const double *x,
         double rs[3] = {ct * ex - st * ey, st * ex + ct * ey, ez};
         double vs[3] = {-S->om * rs[1], S->om * rs[0], 0.0};
         double rsn = sqrt(rs[0] * rs[0] + rs[1] * rs[1] + rs[2] * rs[2]);
+        if (!isfinite(rsn)) return ASTRO_ERR_NF;
+        if (!(rsn > 0.0)) {
+            err |= ASTRO_ERR_RANGE;
+            continue;
+        }
         double up[3] = {rs[0] / rsn, rs[1] / rsn, rs[2] / rsn};
         double hxy = sqrt(up[0] * up[0] + up[1] * up[1]);
-        if (!(hxy > 0.0)) return ASTRO_ERR_RANGE;
+        if (!(hxy > 0.0)) {
+            err |= ASTRO_ERR_RANGE;
+            continue;
+        }
         double ea[3] = {-up[1] / hxy, up[0] / hxy, 0.0};
         double no[3] = {up[1] * ea[2] - up[2] * ea[1],
                         up[2] * ea[0] - up[0] * ea[2],
@@ -1930,7 +1952,11 @@ static uint32_t od_normal_d(const od_scale *S, const double *x,
             w[q] = v[q] - vs[q];
         }
         double rn = sqrt(rho[0] * rho[0] + rho[1] * rho[1] + rho[2] * rho[2]);
-        if (!(rn > 0.0)) return ASTRO_ERR_RANGE;
+        if (!isfinite(rn)) return ASTRO_ERR_NF;
+        if (!(rn > 0.0)) {
+            err |= ASTRO_ERR_RANGE;
+            continue;
+        }
         double u[3] = {rho[0] / rn, rho[1] / rn, rho[2] / rn};
         double rr = (rho[0] * w[0] + rho[1] * w[1] + rho[2] * w[2]) / rn;
         double pe = rho[0] * ea[0] + rho[1] * ea[1] + rho[2] * ea[2];
@@ -1938,6 +1964,10 @@ static uint32_t od_normal_d(const od_scale *S, const double *x,
         double pu = rho[0] * up[0] + rho[1] * up[1] + rho[2] * up[2];
         double hz2 = pe * pe + pn * pn;
         double hz = sqrt(hz2);
+        if ((S->types & BM_ASTRO_OD_ANGLES) != 0u && !(hz > 0.0)) {
+            err |= ASTRO_ERR_RANGE;
+            continue;
+        }
         double az = atan2(pe, pn), el = atan2(pu, hz);
         double pred[4] = {rn, rr, az, el};
         double meas[4] = {(double)ob[2] / S->du, (double)ob[3] / S->vu,
@@ -1948,9 +1978,9 @@ static uint32_t od_normal_d(const od_scale *S, const double *x,
             hv[0][q] = 0.0;
             hr[1][q] = (w[q] - rr * u[q]) / rn;
             hv[1][q] = u[q];
-            hr[2][q] = (pn * ea[q] - pe * no[q]) / hz2;
+            hr[2][q] = hz2 > 0.0 ? (pn * ea[q] - pe * no[q]) / hz2 : 0.0;
             hv[2][q] = 0.0;
-            hr[3][q] = (up[q] - (pu / rn) * u[q]) / hz;
+            hr[3][q] = hz > 0.0 ? (up[q] - (pu / rn) * u[q]) / hz : 0.0;
             hv[3][q] = 0.0;
         }
         for (int m = 0; m < 4; m++) {
@@ -1985,6 +2015,7 @@ static uint32_t od_normal_d(const od_scale *S, const double *x,
             cs += res * res;
         }
     }
+    if (err != 0u) return err_rank(err);
     for (int p = 0; p < 6; p++) {
         for (int q = p + 1; q < 6; q++) N[p * 6 + q] = N[q * 6 + p];
     }

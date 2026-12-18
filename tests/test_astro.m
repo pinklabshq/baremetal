@@ -871,6 +871,12 @@ static void test_cpu_propagate(void)
     bc[3] = -1.0f;
     st = bm_cpu_astro_propagate_f32(&d, x, bc, out, NULL, NULL);
     CHECK_CONT(st == BM_ERR_RANGE, "negative bc status %d", st);
+    // Non-finite state outranks negative ballistic coefficient on the same item.
+    float saved_x18 = x[18];
+    x[18] = NAN;
+    st = bm_cpu_astro_propagate_f32(&d, x, bc, out, NULL, NULL);
+    CHECK_CONT(st == BM_ERR_NONFINITE, "nan state + neg bc status %d", st);
+    x[18] = saved_x18;
     bc[3] = NAN;
     st = bm_cpu_astro_propagate_f32(&d, x, bc, out, NULL, NULL);
     CHECK_CONT(st == BM_ERR_NONFINITE, "nan bc status %d", st);
@@ -1611,6 +1617,16 @@ static void test_cpu_od(void)
     st = bm_cpu_astro_batch_od_f32(&d, s.guess, s.obs, s.st, x, NULL, NULL,
                                    NULL, NULL);
     CHECK_CONT(st == BM_ERR_NONFINITE, "nan observation st %d", st);
+    // Non-finite station coordinates return BM_ERR_NONFINITE and outrank a
+    // range error on an earlier observation of the same satellite.
+    s.obs[1] = 6.0f;
+    float saved_st = s.st[3];
+    s.st[3] = NAN;
+    st = bm_cpu_astro_batch_od_f32(&d, s.guess, s.obs, s.st, x, NULL, NULL,
+                                   NULL, NULL);
+    CHECK_CONT(st == BM_ERR_NONFINITE, "bad station idx + nan station st %d",
+               st);
+    s.st[3] = saved_st;
     free(x);
     free(cov);
     free(stats);
@@ -1762,9 +1778,11 @@ static void test_hw_gpu_parity(id<MTLDevice> dev, id<MTLCommandQueue> q)
         CHECK_CONT(e < 1e-5, "gpu kepler vs double reference rel_l2 %.3e", e);
         CHECK_CONT(info.max_lagrange_residual < 1e-4 && info.gpu_ns > 0.0,
                    "gpu lagrange %.3e", info.max_lagrange_residual);
+        float *cpu_out = malloc(n * 24u);
         float *stm = malloc(n * 144u);
-        bm_cpu_astro_kepler_f32(&kd, x, dt, (float *)malloc(n * 24u), stm, NULL,
-                                NULL);
+        CHECK(cpu_out && stm, "alloc");
+        bm_cpu_astro_kepler_f32(&kd, x, dt, cpu_out, stm, NULL, NULL);
+        free(cpu_out);
         double worst = 0.0;
         for (uint32_t i = 0u; i < n; i++) {
             worst = fmax(worst, rel_l2_f32_f32((float *)bs.contents + i * 36u,
@@ -2351,6 +2369,23 @@ static void test_hw_nonfinite_vs_range(id<MTLDevice> dev, id<MTLCommandQueue> q)
     CHECK_CONT(bm_gpu_astro_lambert_f32(g, &ld, B(l1), B(l2), B(lt), B(v1),
                                         B(v2), NULL, NULL) == BM_ERR_NONFINITE,
                "nan outranks range");
+
+    // GPU batch OD: non-finite station outranks an invalid station index.
+    {
+        od_set os = make_od_set(0xF138u, 4u, 16u, 3600.0, 2.0, 2e-3);
+        bm_astro_od_desc od = od_desc_of(&os);
+        os.obs[1] = 9.0f;
+        os.st[3] = NAN;
+        id<MTLBuffer> og = shared_copy(dev, os.guess, os.nb * 24u);
+        id<MTLBuffer> oo = shared_copy(dev, os.obs, (size_t)os.nb * 16u * 24u);
+        id<MTLBuffer> ost = shared_copy(dev, os.st, 6u * 12u);
+        id<MTLBuffer> ox = shared_copy(dev, NULL, os.nb * 24u);
+        CHECK_CONT(bm_gpu_astro_batch_od_f32(g, &od, B(og), B(oo), B(ost),
+                                             B(ox), NULL, NULL, NULL,
+                                             NULL) == BM_ERR_NONFINITE,
+                   "gpu od nan station outranks bad idx");
+        free_od_set(&os);
+    }
     free(x);
     free(dt);
     bm_gpu_astro_free(g);
