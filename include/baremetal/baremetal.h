@@ -85,5 +85,6 @@
 #include <baremetal/mhd.h>
 #include <baremetal/sar.h>
 #include <baremetal/optics.h>
+#include <baremetal/dg.h>
 
 #endif
