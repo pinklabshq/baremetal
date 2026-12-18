@@ -563,6 +563,10 @@ typedef struct vs_case {
 #define OPTICS_RT_SIZES "262144x8 1048576x8 2097152x12 4194304x12"
 #define OPTICS_ZERN_SIZES                                                      \
     "8x256x256x36 16x256x256x36 8x512x512x36 16x512x512x36"
+#define DG_ELEM_P_SIZES "4096x4 8192x4 16384x4 8192x6"
+#define DG_SIPG_SIZES "512x3x32 1024x3x32 2048x3x32 1024x4x32"
+#define DG_ACOUSTIC_SIZES "1024x3x16 2048x3x16 4096x3x16 1024x5x16"
+#define DG_EULER_SIZES "512x3x16 1024x3x16 2048x3x16 1024x4x16"
 
 // One line per case. A case on another device brings its own prepare.
 static const vs_case cases[] = {
@@ -2927,6 +2931,44 @@ static const vs_case cases[] = {
      "10-core Accelerate vDSP_fft2d_zip",
      "bm_gpu_optics_propagate_f32 (single-CB Metal 3-dispatch ASM)",
      OPTICS_PROP_SIZES, "2x64x64", vs_optics_prepare},
+    // Whole-machine baremetal high-order nodal DG-SEM engine (HETERO and GPU
+    // sum-factorized volume terms, a HETERO modal filter with a smoothness
+    // sensor, and single-CB GPU SIPG Poisson PCG, LSERK4 acoustic and SSP-RK3
+    // split-form Euler steps) raced against Apple MPSGraph (L1/L0/exL1/exL0 +
+    // .ev), Accelerate cblas_sgemm/vDSP/vForce, and zero-malloc 10-core GCD
+    // baselines.
+    {"dg.hetero.volume_rhs.f32",
+     "fastest passing of MPSGraph volume terms (L1/L0/exL1/exL0 + .ev), "
+     "10-core Accelerate cblas_sgemm/vDSP/vForce, and 10-core GCD",
+     "bm_gpu_dg_volume_rhs_f32 (HETERO Metal + 10-core NEON element split)",
+     DG_ELEM_P_SIZES, "256x3", vs_dg_prepare},
+    {"dg.hetero.modal_filter.f32",
+     "fastest passing of MPSGraph filter + sensor (L1/L0/exL1/exL0 + .ev), "
+     "10-core Accelerate cblas_sgemm/vDSP/vForce, and 10-core GCD",
+     "bm_gpu_dg_modal_filter_f32 (HETERO Metal + 10-core NEON element "
+     "split)",
+     DG_ELEM_P_SIZES, "256x3", vs_dg_prepare},
+    {"gpu.dg.sipg_solve.f32",
+     "fastest passing of MPSGraph for-loop PCG (L1/L0/exL1/exL0 + .ev), "
+     "Accelerate cblas_sgemm+vDSP Kronecker PCG, and 10-core GCD banded PCG",
+     "bm_gpu_dg_sipg_solve_f32_encode (single-CB Metal matrix-free SIPG "
+     "Jacobi-PCG)",
+     DG_SIPG_SIZES, "64x2x8", vs_dg_prepare},
+    {"gpu.dg.acoustic_step.f32",
+     "fastest passing of MPSGraph LSERK4 steps (L1/L0/exL1/exL0 + .ev), "
+     "10-core Accelerate cblas_sgemm/vDSP/vForce, and 10-core GCD",
+     "bm_gpu_dg_acoustic_step_f32_encode (single-CB Metal upwind LSERK4)",
+     DG_ACOUSTIC_SIZES, "64x2x2", vs_dg_prepare},
+    {"gpu.dg.euler_step.f32",
+     "fastest passing of MPSGraph SSP-RK3 steps (L1/L0/exL1/exL0 + .ev), "
+     "10-core Accelerate cblas_sgemm/vDSP/vForce, and 10-core GCD",
+     "bm_gpu_dg_euler_step_f32_encode (single-CB Metal split-form SSP-RK3)",
+     DG_EULER_SIZES, "64x2x2", vs_dg_prepare},
+    {"gpu.dg.volume_rhs.f32",
+     "fastest passing of MPSGraph volume terms (L1/L0/exL1/exL0 + .ev), "
+     "10-core Accelerate cblas_sgemm/vDSP/vForce, and 10-core GCD",
+     "bm_gpu_dg_volume_rhs_f32 (Metal GPU sum-factorized volume terms)",
+     DG_ELEM_P_SIZES, "256x3", vs_dg_prepare},
 };
 
 #define CASE_COUNT (sizeof cases / sizeof cases[0])

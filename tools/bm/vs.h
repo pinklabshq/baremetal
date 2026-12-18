@@ -797,4 +797,13 @@ bm_status vs_sar_prepare(const vs_request *request, vs_pair *pair,
 bm_status vs_optics_prepare(const vs_request *request, vs_pair *pair,
                             char *message, size_t message_size);
 
+// Whole-machine baremetal high-order nodal DG-SEM cases (HETERO and GPU
+// sum-factorized volume terms, a HETERO modal filter with a smoothness sensor,
+// and single-CB GPU SIPG Poisson Jacobi-PCG, LSERK4 acoustic and SSP-RK3
+// split-form Euler steps) raced head to head against Apple MPSGraph
+// (L1/L0/exL1/exL0 + .ev), Accelerate cblas_sgemm/vDSP/vForce, and zero-malloc
+// 10-core GCD baselines.
+bm_status vs_dg_prepare(const vs_request *request, vs_pair *pair,
+                        char *message, size_t message_size);
+
 #endif
