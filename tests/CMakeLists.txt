@@ -323,7 +323,7 @@ if(NOT CMAKE_C_FLAGS MATCHES "-fsanitize" AND NOT BM_SANITIZE)
             $<TARGET_FILE:test_spectral> $<TARGET_FILE:test_sph>
             $<TARGET_FILE:test_mpm> $<TARGET_FILE:test_astro>
             $<TARGET_FILE:test_chem> $<TARGET_FILE:test_geo>
-            $<TARGET_FILE:test_plasma>)
+            $<TARGET_FILE:test_plasma> $<TARGET_FILE:test_lp>)
   set_tests_properties(sme_streaming_only PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 # The listings under tests/sme say the check itself works: it must reject SVE
@@ -1778,3 +1778,23 @@ target_link_libraries(test_plasma PRIVATE
   "-framework Foundation")
 add_test(NAME plasma_hw COMMAND test_plasma hw)
 set_tests_properties(plasma_hw PROPERTIES LABELS hw TIMEOUT 600)
+
+# Whole-machine sparse linear, quadratic, and second-order cone optimization
+# checks cover descriptor/range/non-finite/overlap validation with
+# NONFINITE > RANGE priority, CSR transpose, pure-double parity across Ruiz
+# plus Pock-Chambolle equilibration, restarted adaptive PDLP with Farkas
+# infeasibility certificates, matrix-free ADMM-QP with Jacobi-PCG, product-cone
+# projections (ZERO, NONNEG, BOX, SOC, RSOC, FREE) with Moreau decomposition
+# and non-expansiveness, sparse SOCP strong duality, and 4-thread CPU TSan
+# stress (non-hw); lp_hw covers Metal GPU and HETERO parity across all five
+# pillars, strict MTLStorageModePrivate matrices at 1x1, single-CB 5-op encode
+# chaining with off4=4u and 0xA5 guard canaries, extreme 0.01/0.99 hetero
+# splits with 68-call adaptive recalibration, and 4-caller shared-handle stress.
+bm_add_test(test_lp SOURCES test_lp.m)
+target_compile_options(test_lp PRIVATE
+  $<$<COMPILE_LANGUAGE:OBJC>:-fobjc-arc>)
+target_link_libraries(test_lp PRIVATE
+  "-framework Metal"
+  "-framework Foundation")
+add_test(NAME lp_hw COMMAND test_lp hw)
+set_tests_properties(lp_hw PROPERTIES LABELS hw TIMEOUT 300)
