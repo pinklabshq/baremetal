@@ -78,5 +78,6 @@
 #include <baremetal/mpm.h>
 #include <baremetal/astro.h>
 #include <baremetal/chem.h>
+#include <baremetal/geo.h>
 
 #endif
