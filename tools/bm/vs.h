@@ -714,4 +714,14 @@ bm_status vs_mpm_prepare(const vs_request *request, vs_pair *pair,
 bm_status vs_astro_prepare(const vs_request *request, vs_pair *pair,
                            char *message, size_t message_size);
 
+// Whole-machine baremetal quantum chemistry cases (contracted GTO 1-electron
+// S/T/V integrals, batched 4-center Cartesian Gaussian ERI quartets, direct
+// Schwarz-screened J/K Fock build on GPU and HETERO, single-CB RHF-SCF + Pulay
+// DIIS convergence, and molecular Becke-grid PBE GGA DFT XC assembly) raced
+// head to head against Apple MPSGraph (L1/L0/exL1/exL0 + .ev), Accelerate
+// ($NEWLAPACK ssyevd_, cblas_sgemm, vForce, vDSP), MPSMatrixMultiplication,
+// and zero-malloc 10-core GCD baselines.
+bm_status vs_chem_prepare(const vs_request *request, vs_pair *pair,
+                          char *message, size_t message_size);
+
 #endif

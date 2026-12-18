@@ -513,6 +513,12 @@ typedef struct vs_case {
 #define ASTRO_HETERO_LAMBERT_SIZES "65536 262144 524288 1048576"
 #define ASTRO_GPU_CONJUNCTION_SIZES "256x16384 512x32768 1024x32768 2048x65536"
 #define ASTRO_GPU_BATCH_OD_SIZES "256x64 1024x64 4096x64 8192x64"
+#define CHEM_HETERO_1E_SIZES "64 128 256 512"
+#define CHEM_HETERO_ERI_SIZES "262144 1048576 4194304 8388608"
+#define CHEM_HETERO_FOCK_SIZES "64 128 256 384"
+#define CHEM_GPU_FOCK_SIZES "64 128 256 384"
+#define CHEM_GPU_SCF_SIZES "32x15 64x15 128x15 192x15"
+#define CHEM_HETERO_DFT_SIZES "32768x64 65536x128 131072x128 262144x128"
 
 // One line per case. A case on another device brings its own prepare.
 static const vs_case cases[] = {
@@ -2598,6 +2604,39 @@ static const vs_case cases[] = {
      "10-core zero-malloc GCD Levenberg-Marquardt",
      "bm_gpu_astro_batch_od_f32 (single-CB Metal simdgroup LM + covariance)",
      ASTRO_GPU_BATCH_OD_SIZES, "64x64", vs_astro_prepare},
+    // Whole-machine baremetal quantum chemistry engine (contracted GTO S/T/V
+    // 1-electron integrals, batched 4-center ERI quartets, direct Schwarz J/K
+    // Fock build, single-CB RHF-SCF + Pulay DIIS, and molecular Becke-grid PBE
+    // GGA DFT XC) raced against Apple MPSGraph (L1/L0/exL1/exL0 + .ev),
+    // Accelerate ($NEWLAPACK ssyevd_, cblas_sgemm, vForce, vDSP),
+    // MPSMatrixMultiplication, and zero-malloc 10-core GCD baselines.
+    {"chem.hetero.one_electron.f32",
+     "fastest passing of 10-core Accelerate vForce and zero-malloc 10-core GCD",
+     "bm_gpu_chem_one_electron_f32 (HETERO GPU + 10-core NEON S/T/V)",
+     CHEM_HETERO_1E_SIZES, "32", vs_chem_prepare},
+    {"chem.hetero.eri_quartets.f32",
+     "fastest passing single-device baseline (MPSGraph L1/L0/exL1/exL0 + .ev, "
+     "10-core Accelerate vForce, and 10-core GCD)",
+     "bm_gpu_chem_eri_f32 (HETERO GPU + 10-core NEON McMurchie-Davidson ERI)",
+     CHEM_HETERO_ERI_SIZES, "16384", vs_chem_prepare},
+    {"chem.hetero.fock_build.f32",
+     "fastest passing of 10-core Accelerate vForce and zero-malloc 10-core GCD",
+     "bm_gpu_chem_fock_build_f32 (HETERO GPU + 10-core NEON direct J/K Fock)",
+     CHEM_HETERO_FOCK_SIZES, "32", vs_chem_prepare},
+    {"gpu.chem.fock_build.f32",
+     "fastest passing of 10-core Accelerate vForce and zero-malloc 10-core GCD",
+     "bm_gpu_chem_fock_build_f32 (single-CB zero-atomic GPU direct J/K Fock)",
+     CHEM_GPU_FOCK_SIZES, "32", vs_chem_prepare},
+    {"gpu.chem.rhf_scf.f32",
+     "fastest passing of Accelerate $NEWLAPACK ssyevd_+cblas_sgemm (+ vForce) "
+     "and MPSMatrixMultiplication+$NEWLAPACK + 10-core GCD",
+     "bm_gpu_chem_rhf_scf_f32 (single-CB indirect-dispatch GPU RHF-SCF+DIIS)",
+     CHEM_GPU_SCF_SIZES, "14x15", vs_chem_prepare},
+    {"chem.hetero.dft_xc.f32",
+     "fastest passing single-device baseline (MPSGraph PBE GGA + .ev and "
+     "Accelerate cblas_sgemm+vForce/GCD)",
+     "bm_gpu_chem_dft_xc_f32 (HETERO GPU MMA + Dual-SME2/NEON PBE GGA XC)",
+     CHEM_HETERO_DFT_SIZES, "4096x32", vs_chem_prepare},
 };
 
 #define CASE_COUNT (sizeof cases / sizeof cases[0])
