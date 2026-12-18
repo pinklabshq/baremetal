@@ -551,6 +551,11 @@ typedef struct vs_case {
 #define MHD_GPU_MHD_SIZES "32x32x32x8 48x48x48x8 64x64x64x6 80x80x80x4"
 #define MHD_HETERO_ENSEMBLE_SIZES                                              \
     "4x32x32x32x4 8x32x32x32x4 4x48x48x48x4 8x48x48x48x4"
+#define SAR_HETERO_RC_SIZES "1024x1024 2048x1024 2048x2048 4096x2048"
+#define SAR_BP_SIZES "256x256x256 512x512x256 512x512x512 1024x1024x256"
+#define SAR_GPU_OK_SIZES "512x512 1024x1024 2048x1024 2048x2048"
+#define SAR_GPU_PGA_SIZES "512x512x6 1024x1024x6 2048x1024x6 2048x2048x6"
+#define SAR_HETERO_INSAR_SIZES "512x512 1024x1024 2048x1024 2048x2048"
 
 // One line per case. A case on another device brings its own prepare.
 static const vs_case cases[] = {
@@ -2844,6 +2849,42 @@ static const vs_case cases[] = {
      "10-core Accelerate vDSP/vForce, and 10-core GCD",
      "bm_gpu_mhd_euler_step_f32 (HETERO Metal + 10-core NEON grid split)",
      MHD_HETERO_ENSEMBLE_SIZES, "2x16x16x16x2", vs_mhd_prepare},
+    // Whole-machine baremetal Synthetic Aperture Radar (SAR) imaging,
+    // migration, autofocus, and InSAR engine raced against Apple MPSGraph
+    // (exL1/exL0/L1/L0 + .ev), Accelerate (vDSP FFT, vForce), and zero-malloc
+    // 10-core GCD baselines.
+    {"sar.hetero.range_compress.f32",
+     "fastest passing single-device baseline (MPSGraph exL1/exL0/L1/L0 + .ev, "
+     "vDSP 10-core, and vDSP 1T)",
+     "bm_gpu_sar_range_compress_f32 (HETERO Metal + 10-core NEON LFM matched "
+     "filter)",
+     SAR_HETERO_RC_SIZES, "128x256", vs_sar_prepare},
+    {"sar.hetero.backproject.f32",
+     "fastest passing single-device baseline (MPSGraph exL1/exL0/L1/L0 + .ev, "
+     "vForce + 10-core GCD, and 10-core GCD)",
+     "bm_gpu_sar_backproject_f32 (HETERO Metal + 10-core NEON 3D TDBP)",
+     SAR_BP_SIZES, "64x64x64", vs_sar_prepare},
+    {"gpu.sar.backproject.f32",
+     "fastest passing of MPSGraph (exL1/exL0/L1/L0 + .ev), vForce + 10-core "
+     "GCD, and 10-core GCD",
+     "bm_gpu_sar_backproject_f32 (GPU tiled 48-bit 3D TDBP)",
+     SAR_BP_SIZES, "64x64x64", vs_sar_prepare},
+    {"gpu.sar.omega_k.f32",
+     "fastest passing of MPSGraph (exL1/exL0/L1/L0 + .ev) and vDSP 10-core "
+     "2D FFT + Stolt",
+     "bm_gpu_sar_omega_k_f32 (single-CB Metal 2D FFT + fused RFM/Stolt)",
+     SAR_GPU_OK_SIZES, "64x64", vs_sar_prepare},
+    {"gpu.sar.pga_autofocus.f32",
+     "fastest passing of MPSGraph (exL1/exL0/L1/L0 + .ev) and vDSP 10-core "
+     "Wahl-Eichel PGA",
+     "bm_gpu_sar_pga_autofocus_f32 (single-CB Metal iterative PGA)",
+     SAR_GPU_PGA_SIZES, "64x64x4", vs_sar_prepare},
+    {"sar.hetero.insar_unwrap.f32",
+     "fastest passing single-device baseline (MPSGraph exL1/exL0/L1/L0 + .ev "
+     "and vDSP 10-core Goldstein + DCT WLS-PCG)",
+     "bm_gpu_sar_insar_unwrap_f32 (HETERO Metal + 10-core NEON InSAR + DCT "
+     "WLS-PCG)",
+     SAR_HETERO_INSAR_SIZES, "64x64", vs_sar_prepare},
 };
 
 #define CASE_COUNT (sizeof cases / sizeof cases[0])

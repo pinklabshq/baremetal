@@ -775,4 +775,15 @@ bm_status vs_transport_prepare(const vs_request *request, vs_pair *pair,
 bm_status vs_mhd_prepare(const vs_request *request, vs_pair *pair,
                          char *message, size_t message_size);
 
+// Whole-machine baremetal Synthetic Aperture Radar (SAR) imaging, migration,
+// autofocus, and interferometry cases (whole-machine matched-filter LFM range
+// compression, whole-machine and pure-GPU arbitrary-trajectory 3D time-domain
+// backprojection, single-CB Omega-K Stolt migration, single-CB iterative
+// Wahl-Eichel PGA autofocus, and whole-machine InSAR coherence + Goldstein +
+// 2D DCT WLS-PCG phase unwrapping) raced head to head against Apple MPSGraph
+// (exL1/exL0/L1/L0 + .ev), Accelerate (vDSP FFT, vForce), and zero-malloc
+// 10-core GCD baselines.
+bm_status vs_sar_prepare(const vs_request *request, vs_pair *pair,
+                         char *message, size_t message_size);
+
 #endif
