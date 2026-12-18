@@ -322,7 +322,8 @@ if(NOT CMAKE_C_FLAGS MATCHES "-fsanitize" AND NOT BM_SANITIZE)
             $<TARGET_FILE:test_vision> $<TARGET_FILE:test_comm>
             $<TARGET_FILE:test_spectral> $<TARGET_FILE:test_sph>
             $<TARGET_FILE:test_mpm> $<TARGET_FILE:test_astro>
-            $<TARGET_FILE:test_chem> $<TARGET_FILE:test_geo>)
+            $<TARGET_FILE:test_chem> $<TARGET_FILE:test_geo>
+            $<TARGET_FILE:test_plasma>)
   set_tests_properties(sme_streaming_only PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 # The listings under tests/sme say the check itself works: it must reject SVE
@@ -1753,3 +1754,27 @@ target_link_libraries(test_geo PRIVATE
   "-framework Foundation")
 add_test(NAME geo_hw COMMAND test_geo hw)
 set_tests_properties(geo_hw PROPERTIES LABELS hw TIMEOUT 300)
+
+# test_plasma checks the particle-in-cell engine against pure-double
+# references: CIC/TSC Yee gathers with partition of unity and exact constant
+# and linear field reproduction, Boris and Vay pushes (classical and
+# relativistic, fused and pre-gathered) with |u| held under pure B over 1000
+# steps, the Larmor radius, the cyclotron frequency and the relativistic E x B
+# drift, CIC/TSC charge and Esirkepov current deposits with exact total charge
+# and discrete continuity, electromagnetic steps holding Gauss's law and
+# div B = 0, Langmuir oscillations in 1D and 3D, electrostatic steps with
+# neutrality, cold-plasma oscillation and a bounded two-stream instability,
+# Takizuka-Abe collisions with per-cell momentum and energy conservation and
+# bi-Maxwellian relaxation, argument guards, and 4-thread CPU TSan stress
+# (non-hw); plasma_hw covers every Metal kernel, summary codes, the
+# MTLStorageModePrivate matrix, extreme hetero splits with 66-call adaptive
+# recalibration, single-CB chaining of every encoder with 0xA5 guard canaries
+# at 4-byte offsets, and 4-caller shared-engine TSan stress.
+bm_add_test(test_plasma SOURCES test_plasma.m)
+target_compile_options(test_plasma PRIVATE
+  $<$<COMPILE_LANGUAGE:OBJC>:-fobjc-arc>)
+target_link_libraries(test_plasma PRIVATE
+  "-framework Metal"
+  "-framework Foundation")
+add_test(NAME plasma_hw COMMAND test_plasma hw)
+set_tests_properties(plasma_hw PROPERTIES LABELS hw TIMEOUT 600)
