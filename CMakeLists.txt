@@ -210,6 +210,7 @@ set(BAREMETAL_SOURCES
   src/cpu_lp.c
   src/gpu_lp.m
   src/cpu_transport.c
+  src/gpu_transport.m
 )
 
 # One line per tool source file. Each subcommand adds its own cmd_<name>.c.
