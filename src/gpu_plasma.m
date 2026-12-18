@@ -616,13 +616,14 @@ static NSString *pl_metal_source(void)
         "    if (gid < p.n) {\n"
         "        float3 xp = load3(x, gid), up = load3(u, gid);\n"
         "        if (p.save_old != 0u) store3(xs, gid, xp);\n"
-        "        uint fl = pos_flags(xp, p) | vel_flags(up);\n"
+        "        const uint pf = pos_flags(xp, p);\n"
+        "        uint fl = pf | vel_flags(up);\n"
         "        float3 ev = float3(0.0f), bv = float3(0.0f);\n"
         "        if (p.mode == 0u) {\n"
         "            ev = load3(e, gid);\n"
         "            bv = load3(b, gid);\n"
         "            fl |= fin3(ev) | fin3(bv);\n"
-        "        } else if (fl == 0u) {\n"
+        "        } else if (pf == 0u && (fl & PL_NONFINITE) == 0u) {\n"
         "            fields_at(xp, e, b, p.mode == 1u, p, ev, bv);\n"
         "            fl |= fin3(ev) | fin3(bv);\n"
         "        }\n"
@@ -635,7 +636,9 @@ static NSString *pl_metal_source(void)
         "                nf |= (fin(up[a]) && fin(xa)) ? 0u : 1u;\n"
         "                const float L = plen(p, a);\n"
         "                if (p.periodic != 0u) {\n"
-        "                    const float w = fma(-L, floor(xa * pil(p, a)), xa);\n"
+        "                    const float q = xa * pil(p, a);\n"
+        "                    nf |= fin(q) ? 0u : 1u;\n"
+        "                    const float w = fma(-L, floor(q), xa);\n"
         "                    xa = (w >= L || w < 0.0f) ? 0.0f : w;\n"
         "                } else {\n"
         "                    if (xa < 0.0f) {\n"
@@ -1136,22 +1139,20 @@ static NSString *pl_metal_source(void)
         "                  uint tid [[thread_index_in_threadgroup]])\n"
         "{\n"
         "    threadgroup float sh[32];\n"
-        "    float v = 0.0f, mu = 0.0f;\n"
+        "    float mu = 0.0f, g = 1.0f;\n"
         "    if (gid < p.n) {\n"
         "        const float3 w = load3(u, gid);\n"
-        "        const float u2 = dot3(w, w);\n"
-        "        const float g = sqrt(1.0f + u2 * p.c2);\n"
-        "        v = u2 / (g + 1.0f);\n"
         "        mu = hyp3(w);\n"
+        "        g = gam(w, p);\n"
         "    }\n"
-        "    const float m = tg_max(v, sh, sl, sg, nsg);\n"
-        "    const float s = tg_sum(m > 0.0f ? v / m : 0.0f, sh, sl, sg, nsg);\n"
+        "    const float m = tg_max(mu, sh, sl, sg, nsg);\n"
+        "    const float r = m > 0.0f ? mu / m : 0.0f;\n"
+        "    const float s = tg_sum((r * r) / (g + 1.0f), sh, sl, sg, nsg);\n"
         "    if (tid == 0u) {\n"
         "        part[2u * tg] = m;\n"
         "        part[2u * tg + 1u] = s;\n"
+        "        amax(&acc[2], m);\n"
         "    }\n"
-        "    mu = tg_max(mu, sh, sl, sg, nsg);\n"
-        "    if (tid == 0u) amax(&acc[2], mu);\n"
         "}\n"
         "\n"
         "kernel void pl_fe(device const float *e [[buffer(0)]],\n"
@@ -1339,11 +1340,12 @@ static NSString *pl_metal_source(void)
         "}\n"
         "\n"
         "// Cell heads among particles [0, n): the first particle of each cell. Flags\n"
-        "// invalid positions and cells out of order.\n"
+        "// invalid positions, velocities on invalid positions, and cells out of order.\n"
         "kernel void pl_col_head(device const float *x [[buffer(0)]],\n"
-        "                        device uint *heads [[buffer(1)]],\n"
-        "                        device atomic_uint *acc [[buffer(2)]],\n"
-        "                        constant pl_gp &p [[buffer(3)]],\n"
+        "                        device const float *u [[buffer(1)]],\n"
+        "                        device uint *heads [[buffer(2)]],\n"
+        "                        device atomic_uint *acc [[buffer(3)]],\n"
+        "                        constant pl_gp &p [[buffer(4)]],\n"
         "                        uint gid [[thread_position_in_grid]])\n"
         "{\n"
         "    if (gid >= p.n) return;\n"
@@ -1361,13 +1363,15 @@ static NSString *pl_metal_source(void)
         "                                                     memory_order_relaxed);\n"
         "            heads[k] = gid;\n"
         "        }\n"
+        "    } else {\n"
+        "        f |= vel_flags(load3(u, gid));\n"
         "    }\n"
         "    report(acc, f);\n"
         "}\n"
         "\n"
-        "// One simdgroup per head: the cell's particles copy from u to uo and\n"
-        "// collide there. A cell that runs past n (the GPU share) is left for the\n"
-        "// CPU.\n"
+        "// One simdgroup per head (grid-strided when unsorted inputs produce more\n"
+        "// heads than cells): the cell's particles copy from u to uo and collide\n"
+        "// there. A cell that runs past n (the GPU share) is left for the CPU.\n"
         "kernel void pl_col_cell(device const float *x [[buffer(0)]],\n"
         "                        device const float *u [[buffer(1)]],\n"
         "                        device float *uo [[buffer(2)]],\n"
@@ -1375,46 +1379,48 @@ static NSString *pl_metal_source(void)
         "                        device atomic_uint *acc [[buffer(4)]],\n"
         "                        constant pl_gp &p [[buffer(5)]],\n"
         "                        uint gid [[thread_position_in_grid]],\n"
-        "                        uint sl [[thread_index_in_simdgroup]])\n"
+        "                        uint sl [[thread_index_in_simdgroup]],\n"
+        "                        uint gsz [[threads_per_grid]])\n"
         "{\n"
-        "    const uint cell = gid >> 5;\n"
         "    const uint nh = atomic_load_explicit(&acc[5], memory_order_relaxed);\n"
-        "    if (cell >= nh) return;\n"
-        "    const uint h = heads[cell];\n"
-        "    uint ff = 0u;\n"
-        "    const uint c = cell_of(load3(x, h), p, ff);\n"
-        "    uint e = p.ntot;\n"
-        "    for (uint base = h + 1u; base < p.ntot; base += 32u) {\n"
-        "        const uint q = base + sl;\n"
-        "        uint f2 = 0u;\n"
-        "        const bool out = q >= p.ntot || cell_of(load3(x, q), p, f2) != c;\n"
-        "        const ulong m = ulong(simd_vote::vote_t(simd_ballot(out)));\n"
-        "        if (m != 0ul) {\n"
-        "            e = min(base + uint(ctz(m)), p.ntot);\n"
-        "            break;\n"
+        "    const uint step = max(gsz >> 5, 1u);\n"
+        "    for (uint cell = gid >> 5; cell < nh; cell += step) {\n"
+        "        const uint h = heads[cell];\n"
+        "        uint ff = 0u;\n"
+        "        const uint c = cell_of(load3(x, h), p, ff);\n"
+        "        uint e = p.ntot;\n"
+        "        for (uint base = h + 1u; base < p.ntot; base += 32u) {\n"
+        "            const uint q = base + sl;\n"
+        "            uint f2 = 0u;\n"
+        "            const bool out = q >= p.ntot || cell_of(load3(x, q), p, f2) != c;\n"
+        "            const ulong m = ulong(simd_vote::vote_t(simd_ballot(out)));\n"
+        "            if (m != 0ul) {\n"
+        "                e = min(base + uint(ctz(m)), p.ntot);\n"
+        "                break;\n"
+        "            }\n"
         "        }\n"
+        "        if (e > p.n) continue;\n"
+        "        const uint cnt = e - h;\n"
+        "        uint vf = 0u;\n"
+        "        for (uint q = h + sl; q < e; q += 32u) vf |= vel_flags(load3(u, q));\n"
+        "        vf = simd_or(vf);\n"
+        "        if (vf != 0u) {\n"
+        "            if (sl == 0u) report(acc, vf);\n"
+        "            continue;\n"
+        "        }\n"
+        "        if (p.inplace == 0u) {\n"
+        "            for (uint q = h + sl; q < e; q += 32u) store3(uo, q, load3(u, q));\n"
+        "        }\n"
+        "        if (cnt >= 2u) {\n"
+        "            simdgroup_barrier(mem_flags::mem_device);\n"
+        "            collide_cell(uo + 3u * h, cnt, c, sl, p);\n"
+        "            simdgroup_barrier(mem_flags::mem_device);\n"
+        "        }\n"
+        "        uint f = 0u;\n"
+        "        for (uint q = h + sl; q < e; q += 32u) f |= fin3(load3(uo, q));\n"
+        "        f = simd_or(f);\n"
+        "        if (sl == 0u) report(acc, f);\n"
         "    }\n"
-        "    if (e > p.n) return;\n"
-        "    const uint cnt = e - h;\n"
-        "    uint vf = 0u;\n"
-        "    for (uint q = h + sl; q < e; q += 32u) vf |= vel_flags(load3(u, q));\n"
-        "    vf = simd_or(vf);\n"
-        "    if (vf != 0u) {\n"
-        "        if (sl == 0u) report(acc, vf);\n"
-        "        return;\n"
-        "    }\n"
-        "    if (p.inplace == 0u) {\n"
-        "        for (uint q = h + sl; q < e; q += 32u) store3(uo, q, load3(u, q));\n"
-        "    }\n"
-        "    if (cnt >= 2u) {\n"
-        "        simdgroup_barrier(mem_flags::mem_device);\n"
-        "        collide_cell(uo + 3u * h, cnt, c, sl, p);\n"
-        "        simdgroup_barrier(mem_flags::mem_device);\n"
-        "    }\n"
-        "    uint f = 0u;\n"
-        "    for (uint q = h + sl; q < e; q += 32u) f |= fin3(load3(uo, q));\n"
-        "    f = simd_or(f);\n"
-        "    if (sl == 0u) report(acc, f);\n"
         "}\n"
         "\n"
         "kernel void pl_finalize(device const uint *acc [[buffer(0)]],\n"
@@ -2283,7 +2289,8 @@ static void enc_ke(id<MTLComputeCommandEncoder> enc, pl_gpu_cache *c,
     pl_gp gp;
     memset(&gp, 0, sizeof gp);
     gp.n = n;
-    gp.c2 = cval > 0.0f ? (float)(1.0 / ((double)cval * cval)) : 0.0f;
+    gp.classical = cval > 0.0f ? 0u : 1u;
+    gp.inv_c = cval > 0.0f ? (float)(1.0 / (double)cval) : 0.0f;
     [enc setComputePipelineState:c->pso[P_KE]];
     [enc setBuffer:u.b offset:u.off atIndex:0u];
     [enc setBuffer:sc->_sh[SC_SH_PART] offset:0u atIndex:1u];
@@ -2325,7 +2332,8 @@ static void read_stats(BmPlasmaScratch *sc, uint32_t n, uint32_t cells,
     const size_t pf = ((size_t)cells + PL_RED_TG - 1u) / PL_RED_TG;
     out[0] = out[1] = out[2] = 0.0;
     for (size_t i = 0u; i < pk; i++) {
-        out[0] += (double)p[2u * i] * p[2u * i + 1u];
+        const double mk = p[2u * i];
+        out[0] += mk * mk * p[2u * i + 1u];
     }
     const float *f = p + 2u * pk;
     for (size_t i = 0u; i < pf; i++) {
@@ -2588,6 +2596,7 @@ static bm_status em_core(bm_gpu_plasma *ctx, id<MTLCommandBuffer> cb,
         enc_yee(enc, c, sc, &gp, a->e, a->b, a->j, 0);
     }
     if (stats) {
+        enc_zero(enc, c, sc->_priv[SC_ACC], 2u * sizeof(uint32_t), 1u);
         enc_ke(enc, c, sc, a->u, n, p->c);
         enc_fe(enc, c, sc, a->e, a->b, n, gp.cells);
     }
@@ -2726,6 +2735,7 @@ static bm_status es_core(bm_gpu_plasma *ctx, id<MTLCommandBuffer> cb,
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
         if (enc == nil) return BM_ERR_METAL;
         if (stats) {
+            enc_zero(enc, c, sc->_priv[SC_ACC], 2u * sizeof(uint32_t), 1u);
             enc_ke(enc, c, sc, a->u, n, p->c);
             enc_fe(enc, c, sc, a->e, mr(nil, 0u, 0u), n, gp.cells);
         }
@@ -2784,9 +2794,10 @@ static bm_status collide_core(bm_gpu_plasma *ctx, id<MTLCommandBuffer> cb,
     if (nb > 0u) {
         [enc setComputePipelineState:c->pso[P_CHEAD]];
         [enc setBuffer:a->x.b offset:a->x.off atIndex:0u];
-        [enc setBuffer:sc->_priv[SC_HEADS] offset:0u atIndex:1u];
-        [enc setBuffer:sc->_priv[SC_ACC] offset:0u atIndex:2u];
-        [enc setBytes:&gp length:sizeof gp atIndex:3u];
+        [enc setBuffer:a->u.b offset:a->u.off atIndex:1u];
+        [enc setBuffer:sc->_priv[SC_HEADS] offset:0u atIndex:2u];
+        [enc setBuffer:sc->_priv[SC_ACC] offset:0u atIndex:3u];
+        [enc setBytes:&gp length:sizeof gp atIndex:4u];
         enc_1d(enc, c->pso[P_CHEAD], nb);
         [enc setComputePipelineState:c->pso[P_CCELL]];
         [enc setBuffer:a->x.b offset:a->x.off atIndex:0u];
@@ -2964,11 +2975,13 @@ static bm_status pl_drive(bm_gpu_plasma *ctx, const pl_run *r,
         if (cst == BM_OK && post_fn != nil) cst = post_fn(0u, nil);
         if (adaptive) {
             pthread_mutex_lock(&ctx->lock);
-            pl_hetero_state *tr = &ctx->hetero[r->op];
-            if (cst != BM_OK) {
-                if (tr->key == r->key) hetero_next_call(tr);
-            } else {
-                hetero_record_plan(ctx, r->op, r->key, PLAN_CPU, wall);
+            if (ctx->user_split_frac == 0.0f) {
+                pl_hetero_state *tr = &ctx->hetero[r->op];
+                if (cst != BM_OK) {
+                    if (tr->key == r->key) hetero_next_call(tr);
+                } else {
+                    hetero_record_plan(ctx, r->op, r->key, PLAN_CPU, wall);
+                }
             }
             pthread_mutex_unlock(&ctx->lock);
         }
@@ -3025,10 +3038,10 @@ static bm_status pl_drive(bm_gpu_plasma *ctx, const pl_run *r,
             memcpy(sum_out, stat, PL_SUM_BYTES);
             gst = summary_status(stat[3]);
         }
-        if (gst == BM_OK && cst == BM_OK && post_fn != nil) {
-            cst = post_fn(split, sc);
+        bm_status fst = merge_err(gst, cst);
+        if ((fst == BM_OK || fst == BM_ERR_RANGE) && post_fn != nil) {
+            fst = merge_err(fst, post_fn(split, sc));
         }
-        const bm_status fst = merge_err(gst, cst);
         if (fst == BM_OK) {
             const int used_wait_ts = (sig == 0ull);
             const uint64_t lns =

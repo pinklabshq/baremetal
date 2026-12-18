@@ -2130,6 +2130,97 @@ static int test_cpu_4thread_tsan(void)
     return 0;
 }
 
+static int test_edge_parity(void)
+{
+    // 1. Fused-gather push: NONFINITE in Yee grid outranks RANGE in u.
+    {
+        bm_plasma_grid g = grid_of(4u, 4u, 4u, 1.0f, BM_PLASMA_PERIODIC);
+        const size_t cells = cells_of(&g);
+        float *e = (float *)malloc(cells * 12u);
+        float *b = (float *)calloc(cells * 3u, sizeof(float));
+        CHECK(e != NULL && b != NULL, "alloc");
+        for (size_t i = 0u; i < 3u * cells; i++) e[i] = NAN;
+        float x[3] = {0.5f, 0.5f, 0.5f}, u[3] = {2.0e18f, 0.0f, 0.0f};
+        float xo[3] = {0}, uo[3] = {0};
+        bm_plasma_push_params pp =
+            push_of(g, BM_PLASMA_CIC, BM_PLASMA_BORIS, 1.0f, 1);
+        CHECK(bm_cpu_plasma_boris_push_f32(1u, x, u, e, b, xo, uo, &pp, NULL) ==
+                  BM_ERR_NONFINITE,
+              "cpu fused push nonfinite over range");
+        free(e);
+        free(b);
+    }
+    // 2. Periodic wrap xa * inv_len overflow reports NONFINITE instead of 0.
+    {
+        bm_plasma_grid g = {4u, 4u, 4u, 1.0e-12f, 1.0e-12f, 1.0e-12f,
+                            BM_PLASMA_PERIODIC};
+        float x[3] = {0.5e-12f, 0.5e-12f, 0.5e-12f};
+        float u[3] = {1.0e18f, 0.0f, 0.0f};
+        float e[3] = {0}, b[3] = {0}, xo[3] = {0}, uo[3] = {0};
+        bm_plasma_push_params pp;
+        memset(&pp, 0, sizeof pp);
+        pp.grid = g;
+        pp.shape = BM_PLASMA_CIC;
+        pp.pusher = BM_PLASMA_BORIS;
+        pp.q = 0.0f;
+        pp.m = 1.0f;
+        pp.dt = 1.0e12f;
+        pp.c = 0.0f;
+        CHECK(bm_cpu_plasma_boris_push_f32(1u, x, u, e, b, xo, uo, &pp, NULL) ==
+                  BM_ERR_NONFINITE,
+              "cpu periodic wrap overflow");
+    }
+    // 3. Collision: x out-of-range + u NaN reports NONFINITE.
+    {
+        bm_plasma_grid g = {4u, 4u, 4u, 1.0f, 1.0f, 1.0f, BM_PLASMA_PERIODIC};
+        float x[6] = {-1.0f, 0.5f, 0.5f, 0.5f, 0.5f, 0.5f};
+        float u[6] = {NAN, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f};
+        float uo[6] = {0};
+        bm_plasma_collide_params cp;
+        memset(&cp, 0, sizeof cp);
+        cp.grid = g;
+        cp.q = 1.0f;
+        cp.m = 1.0f;
+        cp.weight = 1.0f;
+        cp.dt = 0.1f;
+        cp.eps0 = 1.0f;
+        cp.coulomb_log = 5.0f;
+        cp.seed = 42u;
+        cp.step = 1u;
+        CHECK(bm_cpu_plasma_coulomb_collide_f32(2u, x, u, uo, &cp, NULL) ==
+                  BM_ERR_NONFINITE,
+              "cpu collide nonfinite u on range x");
+    }
+    // 4. Collision g^3 > FLT_MAX parity against pure-double reference.
+    {
+        bm_plasma_grid g = {4u, 4u, 4u, 1.0f, 1.0f, 1.0f, BM_PLASMA_PERIODIC};
+        float x[6] = {0.5f, 0.5f, 0.5f, 0.6f, 0.5f, 0.5f};
+        float u[6] = {5.0e12f, 0.0f, 0.0f, -5.0e12f, 0.0f, 0.0f};
+        float uo[6] = {0};
+        double ref[6];
+        for (int i = 0; i < 6; i++) ref[i] = u[i];
+        bm_plasma_collide_params cp;
+        memset(&cp, 0, sizeof cp);
+        cp.grid = g;
+        cp.q = 1.0e6f;
+        cp.m = 1.0f;
+        cp.weight = 5.0e6f;
+        cp.dt = 1.0f;
+        cp.eps0 = 1.0f;
+        cp.coulomb_log = 100.0f;
+        cp.seed = 139u;
+        cp.step = 1u;
+        d_collide(&cp, 2u, x, ref);
+        CHECK(bm_cpu_plasma_coulomb_collide_f32(2u, x, u, uo, &cp, NULL) ==
+                  BM_OK,
+              "cpu collide large g");
+        CHECK(rel_l2(uo, ref, 6u) < 1e-5, "cpu collide large g parity %.2e",
+              rel_l2(uo, ref, 6u));
+        CHECK(rel_l2_ff(uo, u, 6u) > 1e-5, "cpu collide large g non-trivial");
+    }
+    return 0;
+}
+
 static int run_hw_suite(void);
 
 int main(int argc, char **argv)
@@ -2153,6 +2244,7 @@ int main(int argc, char **argv)
     RUN(test_es_cold_and_two_stream);
     RUN(test_collide_parity_and_conservation);
     RUN(test_collide_relaxation);
+    RUN(test_edge_parity);
     RUN(test_cpu_4thread_tsan);
     if (g_fails != 0) return 1;
     printf("test_plasma: all non-hw checks passed\n");
@@ -3331,6 +3423,291 @@ static int test_hw_4caller_shared_engine_tsan(id<MTLDevice> dev,
     return 0;
 }
 
+static int test_hw_edge_parity(id<MTLDevice> dev, id<MTLCommandQueue> q)
+{
+    bm_gpu_plasma *gctx = mk_ctx(dev, q, BM_PLASMA_GPU);
+    bm_gpu_plasma *hctx = mk_ctx(dev, q, BM_PLASMA_HETERO);
+    CHECK(gctx != NULL && hctx != NULL, "ctx");
+
+    // 1. Fused-gather push: NONFINITE in Yee grid outranks RANGE in u.
+    {
+        bm_plasma_grid g = grid_of(4u, 4u, 4u, 1.0f, BM_PLASMA_PERIODIC);
+        const size_t cells = cells_of(&g);
+        float *e = (float *)malloc(cells * 12u);
+        CHECK(e != NULL, "alloc");
+        for (size_t i = 0u; i < 3u * cells; i++) e[i] = NAN;
+        float x[3] = {0.5f, 0.5f, 0.5f}, u[3] = {2.0e18f, 0.0f, 0.0f};
+        id<MTLBuffer> bx = shb(dev, x, 12u), bu = shb(dev, u, 12u);
+        id<MTLBuffer> be = shb(dev, e, cells * 12u);
+        id<MTLBuffer> bb = shb(dev, NULL, cells * 12u);
+        memset(bb.contents, 0, cells * 12u);
+        id<MTLBuffer> bxo = shb(dev, NULL, 12u), buo = shb(dev, NULL, 12u);
+        bm_plasma_push_params pp =
+            push_of(g, BM_PLASMA_CIC, BM_PLASMA_BORIS, 1.0f, 1);
+        CHECK(bm_gpu_plasma_boris_push_f32(gctx, 1u, BR(bx), BR(bu), BR(be),
+                                           BR(bb), BR(bxo), BR(buo), &pp,
+                                           NULL) == BM_ERR_NONFINITE,
+              "gpu fused push nonfinite over range");
+        free(e);
+    }
+
+    // 2. Periodic wrap xa * inv_len overflow reports NONFINITE on GPU.
+    {
+        bm_plasma_grid g = {4u, 4u, 4u, 1.0e-12f, 1.0e-12f, 1.0e-12f,
+                            BM_PLASMA_PERIODIC};
+        float x[3] = {0.5e-12f, 0.5e-12f, 0.5e-12f};
+        float u[3] = {1.0e18f, 0.0f, 0.0f}, z[3] = {0};
+        id<MTLBuffer> bx = shb(dev, x, 12u), bu = shb(dev, u, 12u);
+        id<MTLBuffer> be = shb(dev, z, 12u), bb = shb(dev, z, 12u);
+        id<MTLBuffer> bxo = shb(dev, NULL, 12u), buo = shb(dev, NULL, 12u);
+        bm_plasma_push_params pp;
+        memset(&pp, 0, sizeof pp);
+        pp.grid = g;
+        pp.shape = BM_PLASMA_CIC;
+        pp.pusher = BM_PLASMA_BORIS;
+        pp.q = 0.0f;
+        pp.m = 1.0f;
+        pp.dt = 1.0e12f;
+        pp.c = 0.0f;
+        CHECK(bm_gpu_plasma_boris_push_f32(gctx, 1u, BR(bx), BR(bu), BR(be),
+                                           BR(bb), BR(bxo), BR(buo), &pp,
+                                           NULL) == BM_ERR_NONFINITE,
+              "gpu periodic wrap overflow");
+    }
+
+    // 3. Collision: x RANGE + u NaN, unsorted nh > cells, and HETERO seam NaN.
+    {
+        bm_plasma_grid g = {4u, 4u, 4u, 1.0f, 1.0f, 1.0f, BM_PLASMA_PERIODIC};
+        bm_plasma_collide_params cp;
+        memset(&cp, 0, sizeof cp);
+        cp.grid = g;
+        cp.q = 1.0f;
+        cp.m = 1.0f;
+        cp.weight = 1.0f;
+        cp.dt = 0.1f;
+        cp.eps0 = 1.0f;
+        cp.coulomb_log = 5.0f;
+        cp.seed = 42u;
+        cp.step = 1u;
+
+        // 3a. x out-of-range + u NaN.
+        float x0[6] = {-1.0f, 0.5f, 0.5f, 0.5f, 0.5f, 0.5f};
+        float u0[6] = {NAN, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f};
+        id<MTLBuffer> bx0 = shb(dev, x0, sizeof x0);
+        id<MTLBuffer> bu0 = shb(dev, u0, sizeof u0);
+        id<MTLBuffer> bo0 = shb(dev, NULL, sizeof u0);
+        CHECK(bm_gpu_plasma_coulomb_collide_f32(gctx, 2u, BR(bx0), BR(bu0),
+                                                BR(bo0), &cp, NULL) ==
+                  BM_ERR_NONFINITE,
+              "gpu collide nonfinite u on range x");
+
+        // 3b. Unsorted 256 particles (> 64 cells) with u[200] = NaN.
+        const uint32_t nu = 256u;
+        float *xu = (float *)malloc((size_t)nu * 12u);
+        float *uu = (float *)calloc((size_t)nu * 3u, sizeof(float));
+        CHECK(xu != NULL && uu != NULL, "alloc");
+        for (uint32_t i = 0u; i < nu; i++) {
+            xu[3u * i] = (i & 1u) ? 1.5f : 0.5f;
+            xu[3u * i + 1u] = 0.5f;
+            xu[3u * i + 2u] = 0.5f;
+            uu[3u * i] = 0.5f;
+        }
+        uu[3u * 200u] = NAN;
+        id<MTLBuffer> bxu = shb(dev, xu, (size_t)nu * 12u);
+        id<MTLBuffer> buu = shb(dev, uu, (size_t)nu * 12u);
+        id<MTLBuffer> bou = shb(dev, NULL, (size_t)nu * 12u);
+        CHECK(bm_gpu_plasma_coulomb_collide_f32(gctx, nu, BR(bxu), BR(buu),
+                                                BR(bou), &cp, NULL) ==
+                  BM_ERR_NONFINITE,
+              "gpu unsorted collide catches late nonfinite");
+
+        // 3c. HETERO split=0.5: GPU RANGE in cell 0 + seam cell NaN at split.
+        for (uint32_t i = 0u; i < nu; i++) {
+            xu[3u * i] = i < 32u ? 0.5f : 1.5f;
+            xu[3u * i + 1u] = 0.5f;
+            xu[3u * i + 2u] = 0.5f;
+            uu[3u * i] = 0.5f;
+        }
+        uu[0] = 2.0e18f;
+        uu[3u * 128u] = NAN;
+        memcpy(bxu.contents, xu, (size_t)nu * 12u);
+        memcpy(buu.contents, uu, (size_t)nu * 12u);
+        CHECK(bm_gpu_plasma_set_split(hctx, 0.5f) == BM_OK, "set_split");
+        CHECK(bm_gpu_plasma_coulomb_collide_f32(hctx, nu, BR(bxu), BR(buu),
+                                                BR(bou), &cp, NULL) ==
+                  BM_ERR_NONFINITE,
+              "hetero collide seam nonfinite over gpu range");
+        free(xu);
+        free(uu);
+
+        // 3d. CPU vs GPU parity for g^3 > FLT_MAX.
+        float xg[6] = {0.5f, 0.5f, 0.5f, 0.6f, 0.5f, 0.5f};
+        float ug[6] = {5.0e12f, 0.0f, 0.0f, -5.0e12f, 0.0f, 0.0f};
+        float cuo[6] = {0};
+        cp.q = 1.0e6f;
+        cp.weight = 5.0e6f;
+        cp.dt = 1.0f;
+        cp.coulomb_log = 100.0f;
+        cp.seed = 139u;
+        CHECK(bm_cpu_plasma_coulomb_collide_f32(2u, xg, ug, cuo, &cp, NULL) ==
+                  BM_OK,
+              "cpu large g");
+        id<MTLBuffer> bxg = shb(dev, xg, sizeof xg);
+        id<MTLBuffer> bug = shb(dev, ug, sizeof ug);
+        id<MTLBuffer> bog = shb(dev, NULL, sizeof ug);
+        CHECK(bm_gpu_plasma_coulomb_collide_f32(gctx, 2u, BR(bxg), BR(bug),
+                                                BR(bog), &cp, NULL) == BM_OK,
+              "gpu large g");
+        CHECK(rel_l2_ff((const float *)bog.contents, cuo, 6u) < 1e-5,
+              "gpu vs cpu large g parity");
+    }
+
+    // 4. Multi-substep EM decelerating post-step max_u and summary[2] parity.
+    {
+        bm_plasma_grid g = {4u, 4u, 4u, 1.0f, 1.0f, 1.0f, BM_PLASMA_PERIODIC};
+        const size_t cells = cells_of(&g);
+        bm_plasma_em_params ep =
+            em_of(g, BM_PLASMA_CIC, BM_PLASMA_BORIS, 1.0e-4f, 1.0e-4f, 0.2f, 2u);
+        float x0[3] = {1.5f, 1.5f, 1.5f}, u0[3] = {1.0f, 0.0f, 0.0f};
+        float *ec = (float *)calloc(cells * 3u, sizeof(float));
+        float *bc = (float *)calloc(cells * 3u, sizeof(float));
+        float *jc = (float *)calloc(cells * 3u, sizeof(float));
+        CHECK(ec != NULL && bc != NULL && jc != NULL, "alloc");
+        for (size_t i = 0u; i < cells; i++) ec[i] = -2.0f;
+        float xc[3], uc[3];
+        memcpy(xc, x0, sizeof xc);
+        memcpy(uc, u0, sizeof uc);
+        bm_plasma_info ci, gi;
+        CHECK(bm_cpu_plasma_em_pic_step_f32(1u, xc, uc, ec, bc, jc, &ep, &ci) ==
+                  BM_OK,
+              "cpu em decel");
+        for (size_t i = 0u; i < cells; i++) ec[i] = -2.0f;
+        memset(ec + cells, 0, cells * 8u);
+        memset(bc, 0, cells * 12u);
+        id<MTLBuffer> bx = shb(dev, x0, 12u), bu = shb(dev, u0, 12u);
+        id<MTLBuffer> be = shb(dev, ec, cells * 12u);
+        id<MTLBuffer> bb = shb(dev, bc, cells * 12u);
+        id<MTLBuffer> bj = shb(dev, NULL, cells * 12u);
+        CHECK(bm_gpu_plasma_em_pic_step_f32(gctx, 1u, BR(bx), BR(bu), BR(be),
+                                            BR(bb), BR(bj), &ep, &gi) == BM_OK,
+              "gpu em decel");
+        CHECK(ci.max_u < 0.35f && fabsf(gi.max_u - ci.max_u) < 1e-4f,
+              "em post-step max_u cpu=%.5f gpu=%.5f", ci.max_u, gi.max_u);
+
+        // Also check encode summary[2] matches post-step max_u.
+        memcpy(bx.contents, x0, 12u);
+        memcpy(bu.contents, u0, 12u);
+        memcpy(be.contents, ec, cells * 12u);
+        memset(bb.contents, 0, cells * 12u);
+        id<MTLBuffer> sum = shb(dev, NULL, BM_PLASMA_SUMMARY_WORDS * 4u);
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+        CHECK(bm_gpu_plasma_em_pic_step_f32_encode(
+                  gctx, BR(cb), 1u, BR(bx), 0u, BR(bu), 0u, BR(be), 0u, BR(bb),
+                  0u, BR(bj), 0u, BR(sum), 0u, &ep) == BM_OK,
+              "em decel encode");
+        [cb commit];
+        [cb waitUntilCompleted];
+        float smu = 0.0f;
+        memcpy(&smu, (const uint32_t *)sum.contents + 2, sizeof smu);
+        CHECK(fabsf(smu - ci.max_u) < 1e-4f,
+              "em encode summary max_u=%.5f cpu=%.5f", smu, ci.max_u);
+        free(ec);
+        free(bc);
+        free(jc);
+    }
+
+    // 4b. Multi-substep ES decelerating post-step max_u and summary[2] parity.
+    {
+        bm_plasma_grid g = {4u, 4u, 4u, 1.0f, 1.0f, 1.0f, BM_PLASMA_PERIODIC};
+        const size_t cells = cells_of(&g);
+        bm_plasma_es_params sp = es_of(g, BM_PLASMA_CIC, 1.0f, 1.0f, 0.25f, 3u);
+        // Two like-charged particles approaching head-on decelerate each substep.
+        float x0[6] = {1.5f, 1.5f, 1.5f, 2.5f, 1.5f, 1.5f};
+        float u0[6] = {0.8f, 0.0f, 0.0f, -0.8f, 0.0f, 0.0f};
+        float xc[6], uc[6];
+        memcpy(xc, x0, sizeof xc);
+        memcpy(uc, u0, sizeof uc);
+        float *rc = (float *)calloc(cells, sizeof(float));
+        float *pc = (float *)calloc(cells, sizeof(float));
+        float *ec = (float *)calloc(cells * 3u, sizeof(float));
+        CHECK(rc != NULL && pc != NULL && ec != NULL, "alloc");
+        bm_plasma_info ci, gi;
+        CHECK(bm_cpu_plasma_es_pic_step_f32(2u, xc, uc, rc, pc, ec, &sp, &ci) ==
+                  BM_OK,
+              "cpu es decel");
+        id<MTLBuffer> bx = shb(dev, x0, sizeof x0), bu = shb(dev, u0, sizeof u0);
+        id<MTLBuffer> br = shb(dev, NULL, cells * 4u);
+        id<MTLBuffer> bp = shb(dev, NULL, cells * 4u);
+        id<MTLBuffer> be = shb(dev, NULL, cells * 12u);
+        CHECK(bm_gpu_plasma_es_pic_step_f32(gctx, 2u, BR(bx), BR(bu), BR(br),
+                                            BR(bp), BR(be), &sp, &gi) == BM_OK,
+              "gpu es decel");
+        CHECK(ci.max_u < 0.78f && fabsf(gi.max_u - ci.max_u) < 1e-4f,
+              "es post-step max_u cpu=%.5f gpu=%.5f", ci.max_u, gi.max_u);
+        memcpy(bx.contents, x0, sizeof x0);
+        memcpy(bu.contents, u0, sizeof u0);
+        id<MTLBuffer> sum = shb(dev, NULL, BM_PLASMA_SUMMARY_WORDS * 4u);
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+        CHECK(bm_gpu_plasma_es_pic_step_f32_encode(
+                  gctx, BR(cb), 2u, BR(bx), 0u, BR(bu), 0u, BR(br), 0u, BR(bp),
+                  0u, BR(be), 0u, BR(sum), 0u, &sp) == BM_OK,
+              "es decel encode");
+        [cb commit];
+        [cb waitUntilCompleted];
+        float smu = 0.0f;
+        memcpy(&smu, (const uint32_t *)sum.contents + 2, sizeof smu);
+        CHECK(fabsf(smu - ci.max_u) < 1e-4f,
+              "es encode summary max_u=%.5f cpu=%.5f", smu, ci.max_u);
+        free(rc);
+        free(pc);
+        free(ec);
+    }
+
+    // 5. pl_ke overflow safety when post-push |u| > 1.84e19 (|u|^2 > FLT_MAX).
+    {
+        bm_plasma_grid g = {4u, 4u, 4u, 1.0f, 1.0f, 1.0f, BM_PLASMA_PERIODIC};
+        const size_t cells = cells_of(&g);
+        bm_plasma_em_params ep =
+            em_of(g, BM_PLASMA_CIC, BM_PLASMA_BORIS, 1.0e8f, 1.0f, 0.5f, 1u);
+        float x0[3] = {1.5f, 1.5f, 1.5f}, u0[3] = {0.0f, 0.0f, 0.0f};
+        float *ec = (float *)calloc(cells * 3u, sizeof(float));
+        float *bc = (float *)calloc(cells * 3u, sizeof(float));
+        float *jc = (float *)calloc(cells * 3u, sizeof(float));
+        CHECK(ec != NULL && bc != NULL && jc != NULL, "alloc");
+        for (size_t i = 0u; i < cells; i++) ec[i] = 1.0e12f;
+        float xc[3], uc[3];
+        memcpy(xc, x0, sizeof xc);
+        memcpy(uc, u0, sizeof uc);
+        bm_plasma_info ci, gi;
+        CHECK(bm_cpu_plasma_em_pic_step_f32(1u, xc, uc, ec, bc, jc, &ep, &ci) ==
+                  BM_OK,
+              "cpu em large ke");
+        for (size_t i = 0u; i < cells; i++) ec[i] = 1.0e12f;
+        memset(ec + cells, 0, cells * 8u);
+        memset(bc, 0, cells * 12u);
+        id<MTLBuffer> bx = shb(dev, x0, 12u), bu = shb(dev, u0, 12u);
+        id<MTLBuffer> be = shb(dev, ec, cells * 12u);
+        id<MTLBuffer> bb = shb(dev, bc, cells * 12u);
+        id<MTLBuffer> bj = shb(dev, NULL, cells * 12u);
+        CHECK(bm_gpu_plasma_em_pic_step_f32(gctx, 1u, BR(bx), BR(bu), BR(be),
+                                            BR(bb), BR(bj), &ep, &gi) == BM_OK,
+              "gpu em large ke");
+        CHECK(gi.max_u > 2.0e19f && isfinite(gi.kinetic_energy) &&
+                  fabs(gi.kinetic_energy - ci.kinetic_energy) /
+                          ci.kinetic_energy <
+                      1e-4,
+              "gpu large ke %.6e vs cpu %.6e", gi.kinetic_energy,
+              ci.kinetic_energy);
+        free(ec);
+        free(bc);
+        free(jc);
+    }
+
+    bm_gpu_plasma_free(hctx);
+    bm_gpu_plasma_free(gctx);
+    return 0;
+}
+
 static int run_hw_suite(void)
 {
     @autoreleasepool {
@@ -3347,6 +3724,7 @@ static int run_hw_suite(void)
         RUN(test_hw_private_matrix, dev, q);
         RUN(test_hw_hetero_splits_and_recal, dev, q);
         RUN(test_hw_single_cb_chaining_and_canaries, dev, q);
+        RUN(test_hw_edge_parity, dev, q);
         RUN(test_hw_4caller_shared_engine_tsan, dev, q);
     }
     if (g_fails != 0) return 1;

@@ -825,12 +825,13 @@ static void push_part(void *ctx, uint32_t t)
             const size_t o = (size_t)(p + l) * 3u;
             memcpy(xb + 3u * l, j->x + o, 12u);
             memcpy(ub + 3u * l, j->u + o, 12u);
-            lf[l] = pos_flags(g, xb + 3u * l) | vel_flags(ub + 3u * l);
+            const uint32_t pf = pos_flags(g, xb + 3u * l);
+            lf[l] = pf | vel_flags(ub + 3u * l);
             if (j->mode == 0) {
                 memcpy(eb + 3u * l, j->e + o, 12u);
                 memcpy(bb + 3u * l, j->b + o, 12u);
                 lf[l] |= fin3(eb + 3u * l) | fin3(bb + 3u * l);
-            } else if (lf[l] == 0u) {
+            } else if (pf == 0u && (lf[l] & PL_F_NONFINITE) == 0u) {
                 fields_at(g, xb + 3u * l, j->e, j->mode == 1 ? j->b : NULL,
                           j->b_uni, eb + 3u * l, bb + 3u * l);
                 lf[l] |= fin3(eb + 3u * l) | fin3(bb + 3u * l);
@@ -860,8 +861,10 @@ static void push_part(void *ctx, uint32_t t)
                                                     vd(FLT_MAX))));
             const v4 L = vd(g->len[ax]);
             if (g->periodic) {
-                v4 w = vfmsq_f32(x[ax], L,
-                                 vrndmq_f32(vmulq_f32(x[ax], vd(g->inv_len[ax]))));
+                const v4 q = vmulq_f32(x[ax], vd(g->inv_len[ax]));
+                nf = vorrq_u32(nf, vmvnq_u32(vcleq_f32(vabsq_f32(q),
+                                                       vd(FLT_MAX))));
+                v4 w = vfmsq_f32(x[ax], L, vrndmq_f32(q));
                 const uint32x4_t out = vorrq_u32(vcgeq_f32(w, L),
                                                  vcltq_f32(w, vd(0.0f)));
                 x[ax] = vbslq_f32(out, vd(0.0f), w);
@@ -2008,7 +2011,7 @@ static uint32_t ta_pair4(float *const *pa, float *const *pb, v4 vs,
     const v4 g2 = vfmaq_f32(gp2, gz, gz);
     const v4 g = vsqrtq_f32(g2);
     const uint32x4_t live = vcgtq_f32(g, vd(0.0f));
-    v4 var = vdivq_f32(vs, vmulq_f32(g2, g));
+    v4 var = vdivq_f32(vdivq_f32(vdivq_f32(vs, g), g), g);
     var = vbslq_f32(vcleq_f32(var, vd(PL_VAR_CAP)), var, vd(PL_VAR_CAP));
     const v4 sc24 = vd(0x1.0p-24f);
     const v4 u1 = vmulq_f32(
@@ -2050,7 +2053,10 @@ static uint32_t ta_pair4(float *const *pa, float *const *pb, v4 vs,
     vst1q_u32(okv, ok);
     for (uint32_t l = 0u; l < cnt; l++) {
         if (lv[l] == 0u) continue;
-        if (okv[l] == 0u) f = PL_F_NONFINITE;
+        if (okv[l] == 0u) {
+            f = PL_F_NONFINITE;
+            continue;
+        }
         for (int k = 0; k < 3; k++) {
             pa[l][k] = av[k][l];
             pb[l][k] = bv[k][l];
@@ -2277,7 +2283,11 @@ static void col_part(void *ctx, uint32_t t)
         }
         const int head = p == 0u || prev != c;
         prev = c;
-        if (!head || c == PL_NO_CELL) continue;
+        if (c == PL_NO_CELL) {
+            flags |= vel_flags(j->u + (size_t)p * 3u);
+            continue;
+        }
+        if (!head) continue;
         const uint32_t e = col_one(j, p, c, &flags, 1);
         if ((flags & PL_F_NONFINITE) != 0u) break;
         // Particles p + 1 .. e - 1 lie in cell c too.
