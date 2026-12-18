@@ -1624,7 +1624,9 @@ typedef struct fock_bf_pair {
     uint8_t lx;
     uint8_t ly;
     uint8_t lz;
-    uint8_t n_prim;
+    uint8_t pad0;
+    uint16_t n_prim;
+    uint16_t pad1;
     uint32_t prim_off;
     float q_bound;
     float ncart_ab;
@@ -1775,7 +1777,7 @@ static bm_status fock_precomp_build(const bm_chem_basis_desc *b,
         sp[i].lz = (uint8_t)lz;
         sp[i].ncart_ab = nc;
         sp[i].prim_off = p_cursor;
-        sp[i].n_prim = (uint8_t)cnt;
+        sp[i].n_prim = (uint16_t)cnt;
         for (uint32_t k = 0u; k < cnt; k++) {
             pp[p_cursor].gamma = tmp[k].gamma;
             pp[p_cursor].px = tmp[k].px;
@@ -3159,7 +3161,9 @@ static void dft_basis_part(void *vctx, uint32_t part)
                     }
                     continue;
                 }
-                const float dx = x_arr[k], dy = y_arr[k], dz = z_arr[k];
+                const float dx = (L > 0u || need_g) ? x_arr[k] : 0.0f;
+                const float dy = (L > 0u || need_g) ? y_arr[k] : 0.0f;
+                const float dz = (L > 0u || need_g) ? z_arr[k] : 0.0f;
                 if (L == 0u) {
                     ctx->phi[base] = rv;
                     if (need_g) {
@@ -3362,10 +3366,22 @@ static void dft_xc_weight_part(void *vctx, uint32_t part)
     }
 
     for (uint32_t g = b0; g < b1; g++) {
-        const float wg = ctx->grid_xyzw[4u * (ctx->g_base + g) + 3u];
+        const float *g4 = ctx->grid_xyzw + (size_t)4u * (ctx->g_base + g);
+        const float wg = g4[3];
+        float *wrow = ctx->W + (size_t)g * n_bf;
+        if (!isfinite(g4[0]) || !isfinite(g4[1]) || !isfinite(g4[2]) ||
+            !isfinite(wg)) {
+            local_err |= 1u;
+            memset(wrow, 0, (size_t)n_bf * sizeof(float));
+            continue;
+        }
+        if (wg < 0.0f) {
+            local_err |= 2u;
+            memset(wrow, 0, (size_t)n_bf * sizeof(float));
+            continue;
+        }
         const float *ph = ctx->phi + (size_t)g * n_bf;
         const float *ug = ctx->U + (size_t)g * n_bf;
-        float *wrow = ctx->W + (size_t)g * n_bf;
 
         if (!is_pbe) {
             float32x4_t vrho = vdupq_n_f32(0.0f);
@@ -3592,6 +3608,16 @@ __attribute__((visibility("hidden"))) bm_status bm_cpu_chem_dft_xc_range(
 
         uint32_t wem = __atomic_load_n(&wctx.err_mask, __ATOMIC_RELAXED);
         if (wem != 0u) {
+            if ((wem & 1u) == 0u) {
+                for (uint32_t gr = g0 + bc; gr < g_end; gr++) {
+                    const float *g4 = grid_xyzw + (size_t)4u * gr;
+                    if (!isfinite(g4[0]) || !isfinite(g4[1]) ||
+                        !isfinite(g4[2]) || !isfinite(g4[3])) {
+                        wem |= 1u;
+                        break;
+                    }
+                }
+            }
             st = emask_to_status(wem);
             break;
         }

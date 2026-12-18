@@ -218,6 +218,30 @@ static test_mol make_h2_sto3g(void)
     return m;
 }
 
+static test_mol make_max_prim_mol(void)
+{
+    test_mol m;
+    memset(&m, 0, sizeof m);
+    const uint32_t np = BM_CHEM_MAX_PRIM; // 16 -> 16*16 = 256 primitive pairs
+    m.basis = (bm_chem_basis_desc){2u, 2u, 2u, 2u * np};
+    m.n_electrons = 2u;
+    m.atoms = (float *)calloc(2u * 4u, sizeof(float));
+    m.sgeom = (float *)calloc(2u * 4u, sizeof(float));
+    m.smeta = (uint32_t *)calloc(2u * 4u, sizeof(uint32_t));
+    m.prims = (float *)calloc(2u * np * 2u, sizeof(float));
+    m.atoms[0] = 0.0f; m.atoms[1] = 0.0f; m.atoms[2] = 0.0f; m.atoms[3] = 1.0f;
+    m.atoms[4] = 0.0f; m.atoms[5] = 0.0f; m.atoms[6] = 0.9f; m.atoms[7] = 1.0f;
+    float al[BM_CHEM_MAX_PRIM], cc[BM_CHEM_MAX_PRIM];
+    for (uint32_t p = 0u; p < np; p++) {
+        al[p] = 0.15f + 0.18f * (float)p;
+        cc[p] = 1.0f / (float)np;
+    }
+    uint32_t sc = 0u, pc = 0u, bc = 0u;
+    add_shell(&m, &sc, &pc, &bc, 0.0f, 0.0f, 0.0f, 0u, np, al, cc);
+    add_shell(&m, &sc, &pc, &bc, 0.0f, 0.0f, 0.9f, 0u, np, al, cc);
+    return m;
+}
+
 static test_mol make_hehp_sto3g(void)
 {
     test_mol m;
@@ -974,6 +998,37 @@ static void test_cpu_one_electron_and_eri_and_fock(void)
     printf("  [PASS] Direct J/K Fock vs dense O(N^4) (s/p/d n_bf=%u): J=%.2e K=%.2e\n",
            n, err_j, err_k);
 
+    // Regression: BM_CHEM_MAX_PRIM = 16 -> 16*16 = 256 primitive pairs (no uint8 wrap)
+    {
+        test_mol mp = make_max_prim_mol();
+        float P16[4] = {1.0f, 0.25f, 0.25f, 1.0f};
+        float J16[4] = {0}, K16[4] = {0};
+        double J16_ref[4] = {0}, K16_ref[4] = {0};
+        bm_chem_fock_params fp16 = {mp.basis, 0.0f, 0u, 0u};
+        CHECK(bm_cpu_chem_fock_build_f32(mp.sgeom, mp.smeta, mp.prims, P16,
+                                         J16, K16, &fp16, NULL) == BM_OK,
+              "cpu Fock max-prim (16x16=256)");
+        for (uint32_t a = 0u; a < 2u; a++) {
+            for (uint32_t b = 0u; b < 2u; b++) {
+                double ja = 0.0, ka = 0.0;
+                for (uint32_t c = 0u; c < 2u; c++) {
+                    for (uint32_t d = 0u; d < 2u; d++) {
+                        ja += ref_eri_bf_f64(&mp, a, b, c, d) * (double)P16[c * 2u + d];
+                        ka += ref_eri_bf_f64(&mp, a, c, b, d) * (double)P16[c * 2u + d];
+                    }
+                }
+                J16_ref[a * 2u + b] = ja;
+                K16_ref[a * 2u + b] = ka;
+            }
+        }
+        CHECK(J16[0] > 0.1f && K16[0] > 0.1f, "cpu max-prim non-zero J=%g K=%g",
+              J16[0], K16[0]);
+        CHECK(rel_l2_f32_vs_f64(J16, J16_ref, 4u) < 1.0e-5 &&
+                  rel_l2_f32_vs_f64(K16, K16_ref, 4u) < 1.0e-5,
+              "cpu max-prim Fock parity");
+        test_mol_free(&mp);
+    }
+
     free(S); free(T); free(V); free(S_ref); free(T_ref); free(V_ref);
     free(eig_buf); free(w); free(eri_got); free(eri_ref);
     free(P); free(J_got); free(K_got); free(J_ref); free(K_ref);
@@ -1709,6 +1764,88 @@ static void test_hw_error_codes_and_private_matrix(id<MTLDevice> dev,
                                          (__bridge void *)huge_P, (__bridge void *)sh_o1,
                                          (__bridge void *)sh_o2, &fp, &gi) == BM_ERR_NONFINITE,
               "GPU Fock overflow -> NONFINITE");
+
+        // Regression: BM_CHEM_MAX_PRIM = 16 -> 256 primitive pairs on GPU & HETERO
+        {
+            test_mol mp = make_max_prim_mol();
+            float P16[4] = {1.0f, 0.25f, 0.25f, 1.0f};
+            float J16_cpu[4] = {0}, K16_cpu[4] = {0};
+            bm_chem_fock_params fp16 = {mp.basis, 0.0f, 0u, 0u};
+            CHECK(bm_cpu_chem_fock_build_f32(mp.sgeom, mp.smeta, mp.prims, P16,
+                                             J16_cpu, K16_cpu, &fp16, NULL) == BM_OK,
+                  "cpu ref max-prim");
+            id<MTLBuffer> m_sg = mk_sh_copy(dev, mp.sgeom, mp.basis.n_shells * 16u);
+            id<MTLBuffer> m_sm = mk_sh_copy(dev, mp.smeta, mp.basis.n_shells * 16u);
+            id<MTLBuffer> m_pr = mk_sh_copy(dev, mp.prims, mp.basis.n_prims * 8u);
+            id<MTLBuffer> m_P = mk_sh_copy(dev, P16, 16u);
+            id<MTLBuffer> m_J = mk_sh(dev, 16u);
+            id<MTLBuffer> m_K = mk_sh(dev, 16u);
+            CHECK(bm_gpu_chem_fock_build_f32(g_gpu, (__bridge void *)m_sg,
+                                             (__bridge void *)m_sm, (__bridge void *)m_pr,
+                                             (__bridge void *)m_P, (__bridge void *)m_J,
+                                             (__bridge void *)m_K, &fp16, NULL) == BM_OK,
+                  "GPU max-prim Fock");
+            CHECK(((float *)m_J.contents)[0] > 0.1f &&
+                      rel_l2_f32_vs_f32((const float *)m_J.contents, J16_cpu, 4u) < 1.0e-5 &&
+                      rel_l2_f32_vs_f32((const float *)m_K.contents, K16_cpu, 4u) < 1.0e-5,
+                  "GPU max-prim Fock parity");
+            CHECK(bm_gpu_chem_fock_build_f32(g_het, (__bridge void *)m_sg,
+                                             (__bridge void *)m_sm, (__bridge void *)m_pr,
+                                             (__bridge void *)m_P, (__bridge void *)m_J,
+                                             (__bridge void *)m_K, &fp16, NULL) == BM_OK,
+                  "HETERO max-prim Fock");
+            CHECK(((float *)m_J.contents)[0] > 0.1f &&
+                      rel_l2_f32_vs_f32((const float *)m_J.contents, J16_cpu, 4u) < 1.0e-5 &&
+                      rel_l2_f32_vs_f32((const float *)m_K.contents, K16_cpu, 4u) < 1.0e-5,
+                  "HETERO max-prim Fock parity");
+            test_mol_free(&mp);
+        }
+
+        // Regression: HETERO DFT NONFINITE > RANGE across basis+grid & CPU-tail grid errors
+        {
+            const uint32_t ng_e = 128u;
+            id<MTLBuffer> g_buf = mk_sh(dev, ng_e * 16u);
+            float *gp = (float *)g_buf.contents;
+            for (uint32_t i = 0u; i < ng_e; i++) {
+                gp[4u * i + 0u] = 0.05f * (float)(i & 7u);
+                gp[4u * i + 1u] = 0.05f * (float)((i >> 3) & 3u);
+                gp[4u * i + 2u] = 0.1f * (float)(i >> 5);
+                gp[4u * i + 3u] = 0.01f;
+            }
+            bm_chem_dft_xc_params dp_e = {h2.basis, ng_e, BM_CHEM_XC_LDA, 1e-10f, 0u, 0u};
+            CHECK(bm_gpu_chem_set_split(g_het, 0.5f) == BM_OK, "set_split 0.5");
+
+            // Simultaneous basis RANGE (alpha <= 0) + grid NONFINITE -> BM_ERR_NONFINITE
+            id<MTLBuffer> bad_pr_r = mk_sh_copy(dev, h2.prims, 48u);
+            ((float *)bad_pr_r.contents)[0] = -1.0f;
+            gp[4u * (ng_e - 1u) + 0u] = NAN;
+            CHECK(bm_gpu_chem_dft_xc_f32(g_het, (__bridge void *)sh_sg,
+                                         (__bridge void *)sh_sm, (__bridge void *)bad_pr_r,
+                                         (__bridge void *)g_buf, (__bridge void *)sh_P,
+                                         (__bridge void *)sh_o1, (__bridge void *)sh_o2,
+                                         &dp_e, NULL) == BM_ERR_NONFINITE,
+                  "HETERO DFT basis RANGE + grid NONFINITE -> NONFINITE");
+
+            // Valid basis + negative weight strictly in CPU tail [64, 128) -> BM_ERR_RANGE
+            gp[4u * (ng_e - 1u) + 0u] = 100.0f; // far from atoms (rho <= rtol)
+            gp[4u * (ng_e - 1u) + 3u] = -1.0f;
+            CHECK(bm_gpu_chem_dft_xc_f32(g_het, (__bridge void *)sh_sg,
+                                         (__bridge void *)sh_sm, (__bridge void *)sh_pr,
+                                         (__bridge void *)g_buf, (__bridge void *)sh_P,
+                                         (__bridge void *)sh_o1, (__bridge void *)sh_o2,
+                                         &dp_e, NULL) == BM_ERR_RANGE,
+                  "HETERO DFT CPU-tail negative weight -> RANGE");
+
+            // Valid basis + NaN weight strictly in CPU tail (even with rho <= rtol) -> NONFINITE
+            gp[4u * (ng_e - 1u) + 3u] = NAN;
+            CHECK(bm_gpu_chem_dft_xc_f32(g_het, (__bridge void *)sh_sg,
+                                         (__bridge void *)sh_sm, (__bridge void *)sh_pr,
+                                         (__bridge void *)g_buf, (__bridge void *)sh_P,
+                                         (__bridge void *)sh_o1, (__bridge void *)sh_o2,
+                                         &dp_e, NULL) == BM_ERR_NONFINITE,
+                  "HETERO DFT CPU-tail NaN weight -> NONFINITE");
+            CHECK(bm_gpu_chem_set_split(g_het, 0.0f) == BM_OK, "restore adaptive split");
+        }
     }
 
     printf("  [PASS] Private-buffer matrix & GPU NONFINITE > RANGE priority verified\n");

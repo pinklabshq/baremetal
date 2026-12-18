@@ -858,7 +858,9 @@ static NSString *chem_metal_source_part1(void)
         "    uchar lx;\n"
         "    uchar ly;\n"
         "    uchar lz;\n"
-        "    uchar n_prim;\n"
+        "    uchar pad0;\n"
+        "    ushort n_prim;\n"
+        "    ushort pad1;\n"
         "    uint prim_off;\n"
         "    float q_bound;\n"
         "    float ncart_ab;\n"
@@ -1042,7 +1044,10 @@ static NSString *chem_metal_source_part1(void)
         "                             float2(scf_st->e_nuc_hi, scf_st->e_nuc_lo));\n"
         "        float et = etot.x + etot.y;\n"
         "        float cn = scf_st->comm_norm;\n"
-        "        if (code == 0.0f && (!isfinite(et) || !isfinite(cn))) code = 1.0f;\n"
+        "        if (code == 0.0f && (!isfinite(et) || !isfinite(cn))) {\n"
+        "            code = 1.0f;\n"
+        "            e |= 1u;\n"
+        "        }\n"
         "        sum_out[0] = et;\n"
         "        sum_out[1] = scf_st->e_elec_hi + scf_st->e_elec_lo;\n"
         "        sum_out[2] = cn;\n"
@@ -1054,7 +1059,11 @@ static NSString *chem_metal_source_part1(void)
         "    } else if (P.mode == 2u) {\n"
         "        float exc = dft_acc[0] + dft_acc[1];\n"
         "        float ne = dft_acc[2] + dft_acc[3];\n"
-        "        if (code == 0.0f && (!isfinite(exc) || !isfinite(ne))) code = 1.0f;\n"
+        "        if (code == 0.0f && (!isfinite(exc) || !isfinite(ne))) {\n"
+        "            code = 1.0f;\n"
+        "            e |= 1u;\n"
+        "            cnt_out[3] = e;\n"
+        "        }\n"
         "        sum_out[0] = exc;\n"
         "        sum_out[1] = ne;\n"
         "        sum_out[2] = 0.0f;\n"
@@ -1826,7 +1835,9 @@ static NSString *chem_metal_source_part2(void)
         "                bp.lx = uchar(k_clx[la][ca] + k_clx[lb][cb]);\n"
         "                bp.ly = uchar(k_cly[la][ca] + k_cly[lb][cb]);\n"
         "                bp.lz = uchar(k_clz[la][ca] + k_clz[lb][cb]);\n"
-        "                bp.n_prim = uchar(pp_cnt);\n"
+        "                bp.pad0 = 0u;\n"
+        "                bp.n_prim = ushort(pp_cnt);\n"
+        "                bp.pad1 = 0u;\n"
         "                bp.prim_off = p_off;\n"
         "                bp.q_bound = qv;\n"
         "                bp.ncart_ab = k_cnorm[la][ca] * k_cnorm[lb][cb];\n"
@@ -1943,7 +1954,7 @@ static NSString *chem_metal_source_part2(void)
         "            pp_out[dst++] = pp;\n"
         "        }\n"
         "    }\n"
-        "    sym_pairs[gid].n_prim = uchar(dst - bp.prim_off);\n"
+        "    sym_pairs[gid].n_prim = ushort(dst - bp.prim_off);\n"
         "}\n"
         "\n"
         "kernel void chem_fock_update_psym(\n"
@@ -4450,10 +4461,13 @@ bm_status bm_gpu_chem_set_split(bm_gpu_chem *ctx, float gpu_frac)
 
 typedef struct gpu_bf_pair_sz_check {
     uint16_t a, b;
-    uint8_t lx, ly, lz, n_prim;
+    uint8_t lx, ly, lz, pad0;
+    uint16_t n_prim, pad1;
     uint32_t prim_off;
     float q_bound, ncart_ab;
 } gpu_bf_pair_sz_check;
+_Static_assert(sizeof(gpu_bf_pair_sz_check) == 24u,
+               "GpuBfPair host/device layout mismatch");
 
 typedef struct gpu_pair_prim_sz_check {
     float gamma, px, py, pz, cc_k;
@@ -6974,6 +6988,16 @@ bm_status bm_gpu_chem_dft_xc_f32(bm_gpu_chem *ctx, void *shell_geom_buf,
             b, NULL, 0, (const float *)sg.contents,
             (const uint32_t *)sm.contents, (const float *)pd.contents,
             (const float *)db.contents);
+        if (vst == BM_ERR_RANGE) {
+            const float *gp = (const float *)gb.contents;
+            for (uint32_t g = 0u; g < total; g++) {
+                if (!isfinite(gp[4u * g + 0u]) || !isfinite(gp[4u * g + 1u]) ||
+                    !isfinite(gp[4u * g + 2u]) || !isfinite(gp[4u * g + 3u])) {
+                    vst = BM_ERR_NONFINITE;
+                    break;
+                }
+            }
+        }
         if (vst != BM_OK) {
             pthread_mutex_unlock(&ctx->lock);
             return vst;

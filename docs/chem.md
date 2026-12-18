@@ -34,7 +34,7 @@ The engine spans five quantum-chemistry pillars across three execution backends 
 
 Header: [`include/baremetal/chem.h`](../include/baremetal/chem.h) (re-exported by [`include/baremetal/baremetal.h`](../include/baremetal/baremetal.h)).
 
-- **Pure helpers & validators**: `bm_chem_shell_ncart`, `bm_chem_boys_f32`, `bm_chem_boys_vec_f32`, `bm_chem_nuclear_repulsion_f32`, `bm_chem_basis_desc_check`, `bm_chem_eri_params_check`, `bm_chem_fock_params_check`, `bm_chem_scf_params_check`, `bm_chem_dft_params_check`.
+- **Pure helpers & validators**: `bm_chem_shell_ncart`, `bm_chem_boys_f32`, `bm_chem_boys_f64`, `bm_chem_shell_normalize_f32`, `bm_chem_basis_desc_check`, `bm_chem_one_electron_params_check`, `bm_chem_eri_params_check`, `bm_chem_fock_params_check`, `bm_chem_rhf_scf_params_check`, `bm_chem_dft_xc_params_check`.
 - **Direct CPU API**: `bm_cpu_chem_{one_electron,eri,fock_build,rhf_scf,dft_xc}_f32`.
 - **GPU / HETERO lifecycle**: `bm_gpu_chem_create`, `bm_gpu_chem_free`, `bm_gpu_chem_set_split`.
 - **Synchronous GPU / CPU / AUTO / HETERO API**: `bm_gpu_chem_{one_electron,eri,fock_build,rhf_scf,dft_xc}_f32`.
