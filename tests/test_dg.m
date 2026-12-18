@@ -2705,8 +2705,8 @@ static int test_hw_private_matrix(id<MTLDevice> dev, id<MTLCommandQueue> q)
     return 0;
 }
 
-// Extreme fixed splits, then the adaptive split through more than one
-// 64-call recalibration window; the solve and the steps stay on the GPU.
+// Extreme fixed splits, which keep the solve and the steps on the GPU, then
+// the adaptive split through more than one 64-call recalibration window.
 static int test_hw_hetero_splits_and_recal(id<MTLDevice> dev,
                                            id<MTLCommandQueue> q)
 {
@@ -2792,6 +2792,77 @@ static int test_hw_hetero_splits_and_recal(id<MTLDevice> dev,
                   split_at[1][1],
               "recalibration windows %d %d %d %d", split_at[0][0],
               split_at[0][1], split_at[1][0], split_at[1][1]);
+    }
+    hw_case_free(&h);
+    bm_gpu_dg_free(ctx);
+    return 0;
+}
+
+// Adaptive HETERO runs each solve and time step whole on one side: the GPU
+// for the first three calls on a shape, then three calls on the CPU (its
+// time is still unknown), then one side until the next window's probe; every
+// call matches the CPU reference whichever side ran it.
+static int test_hw_hetero_solo_pick(id<MTLDevice> dev, id<MTLCommandQueue> q)
+{
+    bm_gpu_dg *ctx = mk_ctx(dev, q, BM_DG_HETERO);
+    CHECK(ctx != NULL, "ctx");
+    hw_case h;
+    CHECK(hw_case_make(&h, 2u, 6u, 4u, 3u, 1540u) == 0, "case");
+    const size_t nn = h.nn, ne = h.ne;
+    const uint32_t n = (uint32_t)ne;
+    enum { CALLS = 70 };
+    static const char *const names[3] = {"acoustic step", "euler step",
+                                         "sipg"};
+    @autoreleasepool {
+        id<MTLBuffer> g = shb(dev, h.M.g, ne * 10u * nn * 4u);
+        id<MTLBuffer> mb = shb(dev, h.mat, ne * 8u);
+        id<MTLBuffer> kb = shb(dev, h.k, ne * 4u);
+        id<MTLBuffer> fb = shb(dev, h.f, ne * nn * 4u);
+        id<MTLBuffer> qb = shb(dev, NULL, ne * 4u * nn * 4u);
+        id<MTLBuffer> eb = shb(dev, NULL, ne * 5u * nn * 4u);
+        id<MTLBuffer> ub = shb(dev, NULL, ne * nn * 4u);
+        for (int op = 0; op < 3; op++) {
+            int on_cpu[CALLS];
+            for (int it = 0; it < CALLS; it++) {
+                bm_dg_info info;
+                bm_status st;
+                double err;
+                if (op == 0) {
+                    memcpy(qb.contents, h.q, ne * 4u * nn * 4u);
+                    st = bm_gpu_dg_acoustic_step_f32(ctx, BR(qb), BR(mb), BR(g),
+                                                     &h.ap, &info);
+                    err = rel_err_f(h.r_q, (const float *)qb.contents,
+                                    ne * 4u * nn);
+                } else if (op == 1) {
+                    memcpy(eb.contents, h.eu, ne * 5u * nn * 4u);
+                    st = bm_gpu_dg_euler_step_f32(ctx, BR(eb), BR(g), &h.ep,
+                                                  &info);
+                    err = rel_err_f(h.r_eu, (const float *)eb.contents,
+                                    ne * 5u * nn);
+                } else {
+                    memcpy(ub.contents, h.u0, ne * nn * 4u);
+                    st = bm_gpu_dg_sipg_solve_f32(ctx, BR(kb), BR(fb), BR(ub),
+                                                  &h.sp, &info);
+                    err = rel_err_f(h.r_u, (const float *)ub.contents, ne * nn);
+                }
+                CHECK(st == BM_OK && err < (op == 0 ? 5e-6 : 2e-5),
+                      "%s call %d err %.3g", names[op], it, err);
+                const int cpu = info.cpu_elems == n && info.gpu_elems == 0u;
+                const int gpu = info.gpu_elems == n && info.cpu_elems == 0u;
+                CHECK(cpu || gpu, "%s call %d elems %u %u", names[op], it,
+                      info.gpu_elems, info.cpu_elems);
+                on_cpu[it] = cpu;
+            }
+            int steady = 1;
+            for (int it = 7; it < 67; it++) {
+                steady = steady && on_cpu[it] == on_cpu[6];
+            }
+            CHECK(!on_cpu[0] && !on_cpu[1] && !on_cpu[2] && on_cpu[3] &&
+                      on_cpu[4] && on_cpu[5] && steady,
+                  "%s sides %d %d %d %d %d %d, steady %d", names[op],
+                  on_cpu[0], on_cpu[1], on_cpu[2], on_cpu[3], on_cpu[4],
+                  on_cpu[5], steady);
+        }
     }
     hw_case_free(&h);
     bm_gpu_dg_free(ctx);
@@ -3018,6 +3089,7 @@ static int run_hw_suite(void)
         RUN(test_hw_tiny_normal_range, dev, q);
         RUN(test_hw_private_matrix, dev, q);
         RUN(test_hw_hetero_splits_and_recal, dev, q);
+        RUN(test_hw_hetero_solo_pick, dev, q);
         RUN(test_hw_single_cb_chaining_and_canaries, dev, q);
         RUN(test_hw_4caller_shared_engine_tsan, dev, q);
     }

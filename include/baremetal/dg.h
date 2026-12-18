@@ -402,7 +402,8 @@ void bm_gpu_dg_free(bm_gpu_dg *ctx);
 // Fixes the BM_DG_HETERO GPU share of the elements in (0, 1), or restores
 // the adaptive per-shape split when gpu_frac == 0. The adaptive mode refits
 // the split from measured GPU and CPU rates, times the GPU alone and the CPU
-// alone against it, and recalibrates every 64 calls.
+// alone against it, and recalibrates every 64 calls. A fixed share also
+// keeps the solve and the time steps on the GPU.
 bm_status bm_gpu_dg_set_split(bm_gpu_dg *ctx, float gpu_frac);
 
 // Composable encoders onto the caller's command buffer. Buffers may be
@@ -462,8 +463,11 @@ bm_status bm_gpu_dg_modal_filter_f32_encode(
 // private buffer in any active slot with BM_ERR_ARG; BM_DG_GPU and BM_DG_AUTO
 // run private buffers on the GPU. BM_DG_HETERO splits the volume operator,
 // the filter and the acoustic and Euler right-hand sides by element at
-// points that keep GPU and CPU outputs off shared 128-byte lines; the solve
-// and the time steps run on the GPU in one command buffer.
+// points that keep GPU and CPU outputs off shared 128-byte lines. The solve
+// and the time steps run whole on one side, the GPU in one command buffer or
+// the CPU, whichever ran the shape faster: every 64 calls on a shape try the
+// other side for three calls when its last time, aged 5% a window, is
+// unknown or within 25% of the current side's.
 
 bm_status bm_gpu_dg_volume_rhs_f32(bm_gpu_dg *ctx, uint32_t n_elem,
                                    void *u_buf, void *geom_buf, void *r_buf,

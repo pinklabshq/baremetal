@@ -39,6 +39,8 @@ bm_dg_cpu_range(int op, const void *params, const float *a, const float *b,
 #define DG_HETERO_CPU_AGE 0.95
 #define DG_HETERO_MIN_FRAC 0.05
 #define DG_HETERO_MAX_FRAC 0.97
+#define DG_SOLO_PROBE_AT 3u
+#define DG_SOLO_PROBE_CALLS 3u
 #define DG_AUTO_GPU_MIN_WORK (1u << 15)
 #define DG_EW_TG 256u
 #define DG_GRID_CAP (1u << 20)
@@ -1927,6 +1929,7 @@ static int sc_prepare(BmDgScratch *sc, id<MTLDevice> dev, const dg_need *need)
 
 enum { OP_VOL = 0, OP_FILT = 1, OP_AC = 2, OP_EU = 3, OP_COUNT = 4 };
 enum { PLAN_SPLIT = 0, PLAN_GPU = 1, PLAN_CPU = 2, PLAN_COUNT = 3 };
+enum { SV_SIPG = 0, SV_AC = 1, SV_EU = 2, SV_COUNT = 3 };
 
 typedef struct dg_hetero_state {
     double gpu_frac;
@@ -1944,6 +1947,18 @@ typedef struct dg_hetero_state {
     uint32_t ph;
 } dg_hetero_state;
 
+// Side choice for the calls HETERO runs whole on one side.
+typedef struct dg_solo_state {
+    uint64_t key;
+    uint32_t ph;
+    uint32_t plan;  // PLAN_GPU or PLAN_CPU
+    uint32_t last;  // side of the previous call; PLAN_SPLIT before the first
+    uint32_t probe; // side this window's probe runs on; PLAN_SPLIT for none
+    double wall[PLAN_COUNT];
+    double recent[PLAN_COUNT][DG_HETERO_RECENT];
+    uint32_t nrecent[PLAN_COUNT];
+} dg_solo_state;
+
 struct bm_gpu_dg {
     bm_dg_mode mode;
     id<MTLDevice> dev;
@@ -1955,6 +1970,7 @@ struct bm_gpu_dg {
     BmDgScratchPool *encode_pool;
     float user_split_frac;
     dg_hetero_state hetero[OP_COUNT];
+    dg_solo_state solo[SV_COUNT];
     pthread_mutex_t lock;
 };
 
@@ -2123,6 +2139,106 @@ static void hetero_record_plan(bm_gpu_dg *eng, int op, uint64_t key, int plan,
         hetero_pick_plan(tr);
     }
     hetero_next_call(tr);
+}
+
+// The solve and the time steps run whole on one side. Each window of
+// DG_HETERO_WINDOW_CALLS calls on one shape stays on the current side,
+// except that from its call DG_SOLO_PROBE_AT it runs DG_SOLO_PROBE_CALLS
+// calls on the other side when that side's last time is unknown or within
+// DG_HETERO_CPU_PROBE of the current side's, and switches when the probe
+// wins by the plan margin. A call is timed only when the call before it ran
+// on the same side, and a side's time is the fastest of its last few timed
+// calls: a GPU woken from idle takes two calls to reach its steady time.
+// The other side's time ages by DG_HETERO_CPU_AGE a window, so a side that
+// lost is tried again later. A fixed split keeps these calls on the GPU.
+static void solo_sample(dg_solo_state *tr, uint32_t side, uint64_t ns,
+                        int fresh)
+{
+    if (fresh) tr->nrecent[side] = 0u;
+    tr->recent[side][tr->nrecent[side] % DG_HETERO_RECENT] = (double)ns;
+    tr->nrecent[side]++;
+    const uint32_t k = tr->nrecent[side] < DG_HETERO_RECENT
+                           ? tr->nrecent[side]
+                           : DG_HETERO_RECENT;
+    double m = tr->recent[side][0];
+    for (uint32_t i = 1u; i < k; i++) {
+        if (tr->recent[side][i] < m) m = tr->recent[side][i];
+    }
+    tr->wall[side] = m;
+}
+
+static uint32_t solo_other(uint32_t side)
+{
+    return side == PLAN_GPU ? PLAN_CPU : PLAN_GPU;
+}
+
+static int solo_plan_for_call(bm_gpu_dg *eng, int sv, uint64_t key)
+{
+    if (eng->user_split_frac > 0.0f) return PLAN_GPU;
+    dg_solo_state *tr = &eng->solo[sv];
+    if (tr->key != key) {
+        memset(tr, 0, sizeof *tr);
+        tr->key = key;
+        tr->plan = PLAN_GPU;
+        tr->last = PLAN_SPLIT;
+        tr->probe = PLAN_SPLIT;
+    }
+    const uint32_t ph = tr->ph;
+    if (ph == DG_SOLO_PROBE_AT) {
+        const uint32_t o = solo_other(tr->plan);
+        const double w = tr->wall[tr->plan];
+        tr->probe = (w > 0.0 && (tr->wall[o] <= 0.0 ||
+                                 tr->wall[o] <= DG_HETERO_CPU_PROBE * w))
+                        ? o
+                        : PLAN_SPLIT;
+    }
+    if (tr->probe != PLAN_SPLIT && ph >= DG_SOLO_PROBE_AT &&
+        ph < DG_SOLO_PROBE_AT + DG_SOLO_PROBE_CALLS) {
+        return (int)tr->probe;
+    }
+    return (int)tr->plan;
+}
+
+static void solo_record(bm_gpu_dg *eng, int sv, uint64_t key, int plan,
+                        uint64_t wall_ns, int ok)
+{
+    if (eng->user_split_frac > 0.0f) return;
+    dg_solo_state *tr = &eng->solo[sv];
+    if (tr->key != key) return;
+    const uint32_t side = (uint32_t)plan;
+    if (ok && tr->last == side) {
+        const int probing = side != tr->plan;
+        solo_sample(tr, side, wall_ns,
+                    probing && tr->ph == DG_SOLO_PROBE_AT + 1u);
+        if (probing && tr->wall[tr->plan] > 0.0 &&
+            tr->wall[side] < DG_HETERO_PLAN_MARGIN * tr->wall[tr->plan]) {
+            tr->plan = side;
+        }
+    }
+    tr->last = side;
+    if (++tr->ph < DG_HETERO_WINDOW_CALLS) return;
+    tr->ph = 0u;
+    tr->probe = PLAN_SPLIT;
+    tr->wall[solo_other(tr->plan)] *= DG_HETERO_CPU_AGE;
+}
+
+static int solo_begin(bm_gpu_dg *eng, bm_dg_mode eff, int sv, uint64_t key)
+{
+    if (eff != BM_DG_HETERO) return eff == BM_DG_CPU ? PLAN_CPU : PLAN_GPU;
+    pthread_mutex_lock(&eng->lock);
+    const int plan = solo_plan_for_call(eng, sv, key);
+    pthread_mutex_unlock(&eng->lock);
+    return plan;
+}
+
+static void solo_end(bm_gpu_dg *eng, bm_dg_mode eff, int sv, uint64_t key,
+                     int plan, uint64_t t0, bm_status st)
+{
+    if (eff != BM_DG_HETERO) return;
+    const uint64_t wall = bm_cpu_now_ns() - t0;
+    pthread_mutex_lock(&eng->lock);
+    solo_record(eng, sv, key, plan, wall, st == BM_OK);
+    pthread_mutex_unlock(&eng->lock);
 }
 
 static int want_hetero_cal_wait(bm_gpu_dg *eng, int op, uint64_t key)
@@ -2307,7 +2423,10 @@ bm_status bm_gpu_dg_set_split(bm_gpu_dg *ctx, float gpu_frac)
     }
     pthread_mutex_lock(&ctx->lock);
     ctx->user_split_frac = gpu_frac;
-    if (gpu_frac == 0.0f) memset(ctx->hetero, 0, sizeof ctx->hetero);
+    if (gpu_frac == 0.0f) {
+        memset(ctx->hetero, 0, sizeof ctx->hetero);
+        memset(ctx->solo, 0, sizeof ctx->solo);
+    }
     pthread_mutex_unlock(&ctx->lock);
     return BM_OK;
 }
@@ -3810,9 +3929,19 @@ bm_status bm_gpu_dg_acoustic_step_f32(bm_gpu_dg *ctx, void *q_buf,
         const mref refs[3] = {a.q, a.mat, a.g};
         st = pick_mode(ctx, refs, 3, (uint64_t)ne * nodes_of(p->mesh.p), &eff);
         if (st != BM_OK) return st;
-        if (eff == BM_DG_CPU) {
-            return bm_cpu_dg_acoustic_step_f32(fptr_wat(a.q), fptr_at(a.mat),
-                                               fptr_at(a.g), p, info);
+        const uint64_t key =
+            shape_key(p->mesh.nex, p->mesh.ney, p->mesh.nez, p->mesh.p,
+                      (uint32_t)p->flux | (p->n_steps << 4),
+                      (uint32_t)p->bc[0] |
+                          ((uint32_t)p->bc[1] << 4) |
+                          ((uint32_t)p->bc[2] << 8));
+        const int plan = solo_begin(ctx, eff, SV_AC, key);
+        const uint64_t t0 = bm_cpu_now_ns();
+        if (plan == PLAN_CPU) {
+            st = bm_cpu_dg_acoustic_step_f32(fptr_wat(a.q), fptr_at(a.mat),
+                                             fptr_at(a.g), p, info);
+            solo_end(ctx, eff, SV_AC, key, PLAN_CPU, t0, st);
+            return st;
         }
         dg_gpu_cache *c = ctx->cache;
         dg_launch L;
@@ -3856,6 +3985,7 @@ bm_status bm_gpu_dg_acoustic_step_f32(bm_gpu_dg *ctx, void *q_buf,
             info->totals[1] = gt[1];
             if (st == BM_OK) st = info_finite_status(info);
         }
+        solo_end(ctx, eff, SV_AC, key, PLAN_GPU, t0, st);
         return st;
     }
 }
@@ -4003,9 +4133,20 @@ bm_status bm_gpu_dg_euler_step_f32(bm_gpu_dg *ctx, void *u_buf, void *geom_buf,
         const mref refs[2] = {a.u, a.g};
         st = pick_mode(ctx, refs, 2, (uint64_t)ne * nodes_of(p->mesh.p), &eff);
         if (st != BM_OK) return st;
-        if (eff == BM_DG_CPU) {
-            return bm_cpu_dg_euler_step_f32(fptr_wat(a.u), fptr_at(a.g), p,
-                                            info);
+        const uint64_t key =
+            shape_key(p->mesh.nex, p->mesh.ney, p->mesh.nez, p->mesh.p,
+                      (uint32_t)p->flux | ((uint32_t)p->split << 4) |
+                          (p->av_max > 0.0f ? 256u : 0u) | (p->n_steps << 12),
+                      (uint32_t)p->bc[0] |
+                          ((uint32_t)p->bc[1] << 4) |
+                          ((uint32_t)p->bc[2] << 8));
+        const int plan = solo_begin(ctx, eff, SV_EU, key);
+        const uint64_t t0 = bm_cpu_now_ns();
+        if (plan == PLAN_CPU) {
+            st = bm_cpu_dg_euler_step_f32(fptr_wat(a.u), fptr_at(a.g), p,
+                                          info);
+            solo_end(ctx, eff, SV_EU, key, PLAN_CPU, t0, st);
+            return st;
         }
         dg_gpu_cache *c = ctx->cache;
         dg_launch L;
@@ -4049,6 +4190,7 @@ bm_status bm_gpu_dg_euler_step_f32(bm_gpu_dg *ctx, void *u_buf, void *geom_buf,
             for (int k = 0; k < 8; k++) info->totals[k] = gt[k];
             if (st == BM_OK) st = info_finite_status(info);
         }
+        solo_end(ctx, eff, SV_EU, key, PLAN_GPU, t0, st);
         return st;
     }
 }
@@ -4081,9 +4223,19 @@ bm_status bm_gpu_dg_sipg_solve_f32(bm_gpu_dg *ctx, void *kappa_buf,
         const mref refs[3] = {a.kap, a.f, a.u};
         st = pick_mode(ctx, refs, 3, nv, &eff);
         if (st != BM_OK) return st;
-        if (eff == BM_DG_CPU) {
-            return bm_cpu_dg_sipg_solve_f32(fptr_at(a.kap), fptr_at(a.f),
-                                            fptr_wat(a.u), p, info);
+        const uint64_t key =
+            shape_key(p->mesh.nex, p->mesh.ney, p->mesh.nez, p->mesh.p,
+                      p->max_iters,
+                      (uint32_t)p->bc[0] |
+                          ((uint32_t)p->bc[1] << 4) |
+                          ((uint32_t)p->bc[2] << 8));
+        const int plan = solo_begin(ctx, eff, SV_SIPG, key);
+        const uint64_t t0 = bm_cpu_now_ns();
+        if (plan == PLAN_CPU) {
+            st = bm_cpu_dg_sipg_solve_f32(fptr_at(a.kap), fptr_at(a.f),
+                                          fptr_wat(a.u), p, info);
+            solo_end(ctx, eff, SV_SIPG, key, PLAN_CPU, t0, st);
+            return st;
         }
         dg_gpu_cache *c = ctx->cache;
         dg_launch L;
@@ -4129,6 +4281,7 @@ bm_status bm_gpu_dg_sipg_solve_f32(bm_gpu_dg *ctx, void *kappa_buf,
             for (int k = 0; k < 3; k++) info->totals[k] = gt[k];
             if (st == BM_OK) st = info_finite_status(info);
         }
+        solo_end(ctx, eff, SV_SIPG, key, PLAN_GPU, t0, st);
         return st;
     }
 }
