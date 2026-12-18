@@ -83,5 +83,6 @@
 #include <baremetal/lp.h>
 #include <baremetal/transport.h>
 #include <baremetal/mhd.h>
+#include <baremetal/sar.h>
 
 #endif
