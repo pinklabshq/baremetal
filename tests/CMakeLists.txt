@@ -325,7 +325,7 @@ if(NOT CMAKE_C_FLAGS MATCHES "-fsanitize" AND NOT BM_SANITIZE)
             $<TARGET_FILE:test_chem> $<TARGET_FILE:test_geo>
             $<TARGET_FILE:test_plasma> $<TARGET_FILE:test_lp>
             $<TARGET_FILE:test_transport> $<TARGET_FILE:test_mhd>
-            $<TARGET_FILE:test_sar>)
+            $<TARGET_FILE:test_sar> $<TARGET_FILE:test_optics>)
   set_tests_properties(sme_streaming_only PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 # The listings under tests/sme say the check itself works: it must reject SVE
@@ -1870,3 +1870,26 @@ target_link_libraries(test_sar PRIVATE
   "-framework Foundation")
 add_test(NAME sar_hw COMMAND test_sar hw)
 set_tests_properties(sar_hw PROPERTIES LABELS hw TIMEOUT 300)
+
+# Whole-machine computational diffractive optics, phase retrieval, ptychography,
+# aspheric ray-tracing, and Zernike wavefront checks cover pure-double reference
+# parity, analytical Gaussian beam propagation (w(z), R(z), Gouy phase, Parseval
+# conservation, forward/backward invertibility), monotonic Gerchberg-Saxton error
+# reduction and HIO/Wirtinger/Fresnel phase recovery, ePIE object-probe recovery,
+# parabolic mirror zero-aberration focus, Gullstrand thick-lens BFL, vector Snell
+# invariant, all 66 Noll Zernike modes against factorials, Airy disk and Marechal
+# Strehl, NONFINITE > RANGE priority, and 4-thread CPU stress (non-hw); optics_hw
+# verifies Metal GPU, AUTO, CPU, and HETERO parity across all five pillars
+# (including the 1024x1024 transpose tier), NONFINITE > RANGE with poisoned
+# outputs, the strict MTLStorageModePrivate matrix at 1-item shapes, single-CB
+# multi-op encode chaining with off4 = 4u and 0xA5 guard canaries, extreme 0.01 /
+# 0.99 HETERO splits with 66-call adaptive recalibration, and 4-caller shared-
+# handle TSan concurrency stress.
+bm_add_test(test_optics SOURCES test_optics.m)
+target_compile_options(test_optics PRIVATE
+  $<$<COMPILE_LANGUAGE:OBJC>:-fobjc-arc>)
+target_link_libraries(test_optics PRIVATE
+  "-framework Metal"
+  "-framework Foundation")
+add_test(NAME optics_hw COMMAND test_optics hw)
+set_tests_properties(optics_hw PROPERTIES LABELS hw TIMEOUT 300)
