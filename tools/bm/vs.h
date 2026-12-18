@@ -745,4 +745,14 @@ bm_status vs_geo_prepare(const vs_request *request, vs_pair *pair,
 bm_status vs_plasma_prepare(const vs_request *request, vs_pair *pair,
                             char *message, size_t message_size);
 
+// Whole-machine baremetal sparse linear, convex quadratic, and second-order
+// cone optimization cases (whole-machine batched product-cone projection,
+// single-CB Ruiz + Pock-Chambolle CSR equilibration, single-CB restarted
+// adaptive PDLP, single-CB matrix-free ADMM-QP with Jacobi-PCG, single-CB
+// sparse SOCP, and whole-machine batched multi-scenario PDLP) raced head to
+// head against Apple MPSGraph (exL1/exL0/L1/L0 + .ev), Accelerate
+// (SparseMultiply, vDSP, vForce), and zero-malloc 10-core GCD baselines.
+bm_status vs_lp_prepare(const vs_request *request, vs_pair *pair,
+                        char *message, size_t message_size);
+
 #endif

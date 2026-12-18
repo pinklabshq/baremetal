@@ -531,6 +531,13 @@ typedef struct vs_case {
     "4x64x64x64x8 8x64x64x64x8 4x96x96x96x8 8x96x96x96x8"
 #define PLASMA_PARTICLE_SIZES "262144 1048576 4194304 8388608"
 #define PLASMA_STEP_SIZES "262144x4 1048576x4 4194304x4 8388608x2"
+#define LP_HETERO_CONE_SIZES "262144 1048576 4194304 8388608"
+#define LP_GPU_EQUIL_SIZES "16384x16 65536x16 131072x16 262144x16"
+#define LP_GPU_PDLP_SIZES "4096x256 16384x256 65536x256 131072x128"
+#define LP_GPU_QP_SIZES "4096x128 16384x128 65536x128 131072x64"
+#define LP_GPU_SOCP_SIZES "4096x128 16384x128 32768x128 65536x128"
+#define LP_HETERO_BATCH_PDLP_SIZES                                             \
+    "32x1024x128 64x1024x128 128x1024x128 64x2048x128"
 
 // One line per case. A case on another device brings its own prepare.
 static const vs_case cases[] = {
@@ -2720,6 +2727,40 @@ static const vs_case cases[] = {
      "bm_gpu_plasma_coulomb_collide_f32 (HETERO GPU + 10-core NEON "
      "Takizuka-Abe)",
      PLASMA_PARTICLE_SIZES, "16384", vs_plasma_prepare},
+    // Whole-machine baremetal sparse linear, convex quadratic, and second-order
+    // cone optimization engine raced against Apple MPSGraph
+    // (exL1/exL0/L1/L0 + .ev), Accelerate (SparseMultiply, vDSP, vForce), and
+    // zero-malloc 10-core GCD baselines.
+    {"lp.hetero.cone_project.f32",
+     "fastest passing single-device baseline (MPSGraph exL1/exL0/L1/L0 + .ev, "
+     "vForce + 10-core GCD, and 10-core GCD)",
+     "bm_gpu_lp_cone_project_f32 (HETERO Metal + 10-core NEON RSOC)",
+     LP_HETERO_CONE_SIZES, "16384", vs_lp_prepare},
+    {"gpu.lp.equilibrate.f32",
+     "fastest passing of MPSGraph (exL1/exL0/L1/L0 + .ev), vForce + 10-core "
+     "GCD, and 10-core GCD",
+     "bm_gpu_lp_equilibrate_f32 (single-CB Metal Ruiz + Pock-Chambolle)",
+     LP_GPU_EQUIL_SIZES, "2048x16", vs_lp_prepare},
+    {"gpu.lp.pdlp_solve.f32",
+     "fastest passing of Accelerate SparseMultiply + vDSP and 10-core GCD + "
+     "vDSP",
+     "bm_gpu_lp_pdlp_f32 (single-CB Metal restarted adaptive PDLP)",
+     LP_GPU_PDLP_SIZES, "512x64", vs_lp_prepare},
+    {"gpu.lp.qp_admm.f32",
+     "fastest passing of Accelerate SparseMultiply + vDSP and 10-core GCD + "
+     "vDSP",
+     "bm_gpu_lp_qp_admm_f32 (single-CB Metal ADMM + Jacobi-PCG)",
+     LP_GPU_QP_SIZES, "512x32", vs_lp_prepare},
+    {"gpu.lp.socp_solve.f32",
+     "fastest passing of Accelerate SparseMultiply + GCD10 and 10-core GCD + "
+     "vDSP",
+     "bm_gpu_lp_socp_f32 (single-CB Metal restarted adaptive SOCP)",
+     LP_GPU_SOCP_SIZES, "512x64", vs_lp_prepare},
+    {"lp.hetero.batch_pdlp.f32",
+     "fastest passing single-device baseline (Accelerate SparseMultiply + "
+     "10-core GCD and 10-core GCD)",
+     "bm_gpu_lp_pdlp_f32 (HETERO Metal + 10-core NEON batch PDLP)",
+     LP_HETERO_BATCH_PDLP_SIZES, "8x256x64", vs_lp_prepare},
 };
 
 #define CASE_COUNT (sizeof cases / sizeof cases[0])
