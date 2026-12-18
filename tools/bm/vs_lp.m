@@ -441,6 +441,12 @@ static void eval_lp_kkt_f64(uint32_t m, uint32_t n, const uint32_t *rp,
                             double *rg_o)
 {
     double *aty = (double *)calloc(n, sizeof(double));
+    if (aty == NULL) {
+        *rp_o = INFINITY;
+        *rd_o = INFINITY;
+        *rg_o = INFINITY;
+        return;
+    }
     double bi = 0.0, ci_m = 0.0, rpm = 0.0, hc = 0.0;
     for (uint32_t i = 0u; i < m; i++) {
         double ax = 0.0;
@@ -483,6 +489,12 @@ static void eval_qp_kkt_f64(uint32_t m, uint32_t n, const uint32_t *prp,
                             double *rd_o, double *cs_o)
 {
     double *aty = (double *)calloc(n, sizeof(double));
+    if (aty == NULL) {
+        *rp_o = INFINITY;
+        *rd_o = INFINITY;
+        *cs_o = INFINITY;
+        return;
+    }
     double rp = 0.0, yax = 0.0, yz = 0.0, psc = 1.0;
     for (uint32_t i = 0u; i < m; i++) {
         double ax = 0.0;
@@ -523,6 +535,12 @@ static void eval_socp_kkt_f64(uint32_t m, uint32_t n, uint32_t nc,
                               double *rp_o, double *rd_o, double *rg_o)
 {
     double *aty = (double *)calloc(n, sizeof(double));
+    if (aty == NULL) {
+        *rp_o = INFINITY;
+        *rd_o = INFINITY;
+        *rg_o = INFINITY;
+        return;
+    }
     double bi = 0.0, ci_m = 0.0, rpm = 0.0, dobj = 0.0;
     for (uint32_t i = 0u; i < m; i++) {
         double ax = 0.0;
@@ -2161,11 +2179,16 @@ static void fill_banded_csr(uint32_t m, uint32_t n, uint32_t deg, int ill_cond,
     rp[m] = pos;
 }
 
-static void fill_spd_5diag(uint32_t n, uint64_t *rng, uint32_t *rp,
-                           uint32_t *ci, float *val, uint32_t *nnz_out)
+static int fill_spd_5diag(uint32_t n, uint64_t *rng, uint32_t *rp,
+                          uint32_t *ci, float *val, uint32_t *nnz_out)
 {
     float *o1 = (float *)malloc((size_t)n * sizeof(float));
     float *o2 = (float *)malloc((size_t)n * sizeof(float));
+    if (o1 == NULL || o2 == NULL) {
+        free(o1);
+        free(o2);
+        return 0;
+    }
     for (uint32_t i = 0u; i < n; i++) {
         o1[i] = -0.25f * (0.3f + 0.7f * rand_u01(rng));
         o2[i] = -0.10f * (0.3f + 0.7f * rand_u01(rng));
@@ -2202,6 +2225,7 @@ static void fill_spd_5diag(uint32_t n, uint64_t *rng, uint32_t *rp,
     *nnz_out = pos;
     free(o1);
     free(o2);
+    return 1;
 }
 
 // ---------------------------------------------------------------------------
@@ -2634,7 +2658,11 @@ bm_status vs_lp_prepare(const vs_request *request, vs_pair *pair, char *message,
                 lv_release(st);
                 return BM_ERR_MEMORY;
             }
-            fill_spd_5diag(st->n, &rng, prp_tmp, pci_tmp, pv_tmp, &st->p_nnz);
+            if (!fill_spd_5diag(st->n, &rng, prp_tmp, pci_tmp, pv_tmp, &st->p_nnz)) {
+                free(prp_tmp); free(pci_tmp); free(pv_tmp);
+                lv_release(st);
+                return BM_ERR_MEMORY;
+            }
             st->qp_desc = (bm_lp_qp_desc){
                 st->m, st->n, st->p_nnz, st->nnz, 1u, st->n_iters, 8u, 32u,
                 BM_LP_QP_FIXED_ITERS | BM_LP_QP_NO_ADAPT_RHO,

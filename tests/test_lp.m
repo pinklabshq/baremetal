@@ -1580,6 +1580,41 @@ static void test_hw_gpu_parity(id<MTLDevice> dev, id<MTLCommandQueue> q,
                   "gpu cone extreme %.1e l2=%.3e rel=%.2e", sc, ei.l2_out,
                   rel_l2_f32((const float *)exb.contents, eref, 8u));
         }
+
+        // >4096 general large cones (dim == 129 > LP_CONE_SMALL_MAX): must
+        // dynamically size large_ids with zero OOB reads and exact parity!
+        {
+            const uint32_t big_nc = 4200u, big_d = 129u, big_n = big_nc * big_d;
+            uint32_t *bt = (uint32_t *)malloc(big_nc * sizeof(uint32_t));
+            uint32_t *bo = (uint32_t *)malloc((big_nc + 1u) * sizeof(uint32_t));
+            float *bz = (float *)malloc(big_n * sizeof(float));
+            float *bref = (float *)malloc(big_n * sizeof(float));
+            for (uint32_t c = 0u; c < big_nc; c++) {
+                bt[c] = (c & 1u) ? BM_LP_CONE_RSOC : BM_LP_CONE_SOC;
+                bo[c] = c * big_d;
+            }
+            bo[big_nc] = big_n;
+            for (uint32_t i = 0u; i < big_n; i++) bz[i] = 2.5f * rng_sym(&rng);
+            bm_lp_cone_desc bd = {big_n, big_nc, 0u, BM_LP_CONE_ZERO, 0u};
+            ref_cone_project_f64(&bd, bt, bo, bz, NULL, NULL, bref);
+            id<MTLBuffer> mb_t = make_shared_buf(dev, bt, big_nc * 4u);
+            id<MTLBuffer> mb_o = make_shared_buf(dev, bo, (big_nc + 1u) * 4u);
+            id<MTLBuffer> mb_z = make_shared_buf(dev, bz, big_n * 4u);
+            id<MTLBuffer> mb_x = make_shared_buf(dev, NULL, big_n * 4u);
+            bm_lp_cone_info bi = {0};
+            CHECK_OK(bm_gpu_lp_cone_project_f32(
+                         gpu, &bd, (__bridge void *)mb_t, (__bridge void *)mb_o,
+                         (__bridge void *)mb_z, NULL, NULL,
+                         (__bridge void *)mb_x, NULL, &bi),
+                     "gpu cone >4096 general large cones");
+            CHECK(rel_l2_f32((const float *)mb_x.contents, bref, big_n) < 1e-5,
+                  "gpu cone >4096 large parity rel_l2=%.2e",
+                  rel_l2_f32((const float *)mb_x.contents, bref, big_n));
+            free(bt);
+            free(bo);
+            free(bz);
+            free(bref);
+        }
         free(z);
         free(bl);
         free(bu);
@@ -1910,6 +1945,76 @@ static void test_hw_gpu_parity(id<MTLDevice> dev, id<MTLCommandQueue> q,
         free(b);
         free(c);
         csr_free(&A);
+    }
+
+    // 6) CPU & GPU overflow-to-BM_ERR_NONFINITE parity (info == NULL & != NULL)
+    //    across PDLP, QP, and SOCP when initial A*x overflows float32!
+    {
+        uint32_t rp[2] = {0u, 1u}, ci[1] = {0u};
+        float av[1] = {1.0e25f}, x0[1] = {1.0e25f};
+        float c1[1] = {1.0f}, b1[1] = {1.0f};
+        uint32_t ct1[1] = {BM_LP_CONE_NONNEG}, co1[2] = {0u, 1u};
+        id<MTLBuffer> b_rp = make_shared_buf(dev, rp, 8u);
+        id<MTLBuffer> b_ci = make_shared_buf(dev, ci, 4u);
+        id<MTLBuffer> b_av = make_shared_buf(dev, av, 4u);
+        id<MTLBuffer> b_c = make_shared_buf(dev, c1, 4u);
+        id<MTLBuffer> b_b = make_shared_buf(dev, b1, 4u);
+        id<MTLBuffer> b_ct = make_shared_buf(dev, ct1, 4u);
+        id<MTLBuffer> b_co = make_shared_buf(dev, co1, 8u);
+        id<MTLBuffer> b_x = make_shared_buf(dev, x0, 4u);
+
+        bm_lp_pdlp_desc pd = {1u, 1u, 1u, 1u, 10u, 5u, 0u, 1e-4f, 1e-4f, 1e-4f, 0.1f, 1.0f};
+        bm_lp_pdlp_info pi = {0};
+        CHECK(bm_cpu_lp_pdlp_f32(&pd, rp, ci, av, NULL, NULL, NULL, c1, NULL,
+                                 NULL, NULL, NULL, x0, NULL, NULL, NULL) ==
+                  BM_ERR_NONFINITE,
+              "cpu pdlp initial Ax overflow info==NULL");
+        CHECK(bm_cpu_lp_pdlp_f32(&pd, rp, ci, av, NULL, NULL, NULL, c1, NULL,
+                                 NULL, NULL, NULL, x0, NULL, NULL, &pi) ==
+                  BM_ERR_NONFINITE,
+              "cpu pdlp initial Ax overflow info!=NULL");
+        CHECK(bm_gpu_lp_pdlp_f32(gpu, &pd, (__bridge void *)b_rp,
+                                 (__bridge void *)b_ci, (__bridge void *)b_av,
+                                 NULL, NULL, NULL, (__bridge void *)b_c, NULL,
+                                 NULL, NULL, NULL, (__bridge void *)b_x, NULL,
+                                 NULL, NULL) == BM_ERR_NONFINITE,
+              "gpu pdlp initial Ax overflow info==NULL");
+        CHECK(bm_gpu_lp_pdlp_f32(gpu, &pd, (__bridge void *)b_rp,
+                                 (__bridge void *)b_ci, (__bridge void *)b_av,
+                                 NULL, NULL, NULL, (__bridge void *)b_c, NULL,
+                                 NULL, NULL, NULL, (__bridge void *)b_x, NULL,
+                                 NULL, &pi) == BM_ERR_NONFINITE,
+              "gpu pdlp initial Ax overflow info!=NULL");
+
+        bm_lp_qp_desc qd = {1u, 1u, 1u, 1u, 1u, 10u, 5u, 5u, 0u, 0.5f, 1e-6f, 1.6f, 1e-4f, 1e-4f, 0.0f};
+        bm_lp_qp_info qi = {0};
+        float pv1[1] = {1.0f};
+        id<MTLBuffer> b_pv = make_shared_buf(dev, pv1, 4u);
+        CHECK(bm_cpu_lp_qp_admm_f32(&qd, rp, ci, pv1, rp, ci, av, NULL, NULL,
+                                    NULL, c1, NULL, NULL, x0, NULL, NULL, NULL,
+                                    NULL) == BM_ERR_NONFINITE,
+              "cpu qp initial Ax overflow info==NULL");
+        CHECK(bm_gpu_lp_qp_admm_f32(
+                  gpu, &qd, (__bridge void *)b_rp, (__bridge void *)b_ci,
+                  (__bridge void *)b_pv, (__bridge void *)b_rp,
+                  (__bridge void *)b_ci, (__bridge void *)b_av, NULL, NULL,
+                  NULL, (__bridge void *)b_c, NULL, NULL, (__bridge void *)b_x,
+                  NULL, NULL, NULL, &qi) == BM_ERR_NONFINITE,
+              "gpu qp initial Ax overflow info!=NULL");
+
+        bm_lp_socp_desc sd = {1u, 1u, 1u, 1u, 10u, 5u, 0u, 1e-4f, 1e-4f, 1e-4f, 0.1f, 1.0f};
+        bm_lp_socp_info si = {0};
+        CHECK(bm_cpu_lp_socp_f32(&sd, rp, ci, av, NULL, NULL, NULL, c1, b1, ct1,
+                                 co1, x0, NULL, NULL, NULL, NULL) ==
+                  BM_ERR_NONFINITE,
+              "cpu socp initial Ax overflow info==NULL");
+        CHECK(bm_gpu_lp_socp_f32(gpu, &sd, (__bridge void *)b_rp,
+                                 (__bridge void *)b_ci, (__bridge void *)b_av,
+                                 NULL, NULL, NULL, (__bridge void *)b_c,
+                                 (__bridge void *)b_b, (__bridge void *)b_ct,
+                                 (__bridge void *)b_co, (__bridge void *)b_x,
+                                 NULL, NULL, NULL, &si) == BM_ERR_NONFINITE,
+              "gpu socp initial Ax overflow info!=NULL");
     }
     (void)q;
 }
@@ -2345,6 +2450,40 @@ static void test_hw_hetero(id<MTLDevice> dev, bm_gpu_lp *het)
                       (__bridge void *)b_x, NULL, NULL) == BM_ERR_NONFINITE,
                   "hetero GPU NONFINITE > CPU RANGE");
             ((float *)b_z.contents)[0] = z[0];
+        }
+
+        // HETERO general-cone CPU-slice NONFINITE > RANGE when invalid cone
+        // type/dim (RSOC dim 2) in CPU slice also contains NaN in z_in!
+        {
+            const uint32_t gnc = 64u, gn = 256u;
+            uint32_t gt[64], go[65];
+            float gz[256];
+            for (uint32_t c = 0u; c < gnc; c++) {
+                gt[c] = BM_LP_CONE_RSOC;
+                go[c] = c * 4u;
+            }
+            go[gnc] = gn;
+            // Make last two cones in CPU slice have invalid RSOC dim 2 + 6!
+            go[gnc - 1u] = gn - 6u;
+            go[gnc - 2u] = gn - 8u; // cone gnc-2 has dim 2 (RSOC < 3 -> RANGE)
+            for (uint32_t i = 0u; i < gn; i++) gz[i] = 1.0f;
+            bm_lp_cone_desc gd = {gn, gnc, 0u, BM_LP_CONE_ZERO, 0u};
+            id<MTLBuffer> mb_t = make_shared_buf(dev, gt, sizeof gt);
+            id<MTLBuffer> mb_o = make_shared_buf(dev, go, sizeof go);
+            id<MTLBuffer> mb_z = make_shared_buf(dev, gz, sizeof gz);
+            id<MTLBuffer> mb_x = make_shared_buf(dev, NULL, sizeof gz);
+            CHECK_OK(bm_gpu_lp_set_split(het, 0.5f), "general pin 0.5");
+            CHECK(bm_gpu_lp_cone_project_f32(
+                      het, &gd, (__bridge void *)mb_t, (__bridge void *)mb_o,
+                      (__bridge void *)mb_z, NULL, NULL, (__bridge void *)mb_x,
+                      NULL, NULL) == BM_ERR_RANGE,
+                  "hetero general CPU slice RSOC dim 2 RANGE");
+            ((float *)mb_z.contents)[gn - 8u] = NAN;
+            CHECK(bm_gpu_lp_cone_project_f32(
+                      het, &gd, (__bridge void *)mb_t, (__bridge void *)mb_o,
+                      (__bridge void *)mb_z, NULL, NULL, (__bridge void *)mb_x,
+                      NULL, NULL) == BM_ERR_NONFINITE,
+                  "hetero general CPU slice NaN outranks RSOC dim 2 RANGE");
         }
 
         // Reset to adaptive (0.0f) and run 68 back-to-back calls with info == NULL

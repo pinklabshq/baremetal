@@ -179,7 +179,8 @@ typedef struct p_cone {
     uint32_t has_bu;
     uint32_t allow_box;
     uint32_t dual_cone;
-    uint32_t pad0, pad1;
+    uint32_t large_cap;
+    uint32_t pad1;
 } p_cone;
 
 typedef struct p_pow {
@@ -252,11 +253,13 @@ typedef struct p_socp {
     uint32_t max_iters;
     uint32_t check_iv;
     uint32_t flags;
+    uint32_t large_cap;
     float tol_p;
     float tol_d;
     float tol_g;
     float init_step;
     float init_weight;
+    uint32_t pad0, pad1, pad2;
 } p_socp;
 
 typedef struct p_sum {
@@ -686,7 +689,7 @@ static const char k_lp_msl_part1[] =
     "    uint n, n_cones, c_start, c_end;\n"
     "    uint uniform_dim, uniform_type;\n"
     "    uint has_bl, has_bu, allow_box, dual_cone;\n"
-    "    uint pad0, pad1;\n"
+    "    uint large_cap, pad1;\n"
     "};\n"
     "\n"
     "static inline bool valid_cone_td(uint t, uint d, uint allow_box) {\n"
@@ -718,7 +721,7 @@ static const char k_lp_msl_part1[] =
     "            le |= 2u;\n"
     "        } else if (c >= P.c_start && c < P.c_end && (b - a) > LP_CONE_SMALL_MAX) {\n"
     "            uint idx = atomic_fetch_add_explicit(&g->n_large, 1u, memory_order_relaxed);\n"
-    "            if (idx < LP_MAX_LARGE) large_ids[idx] = c;\n"
+    "            if (idx < P.large_cap) large_ids[idx] = c;\n"
     "        }\n"
     "    }\n"
     "    if (le != 0u) atomic_fetch_or_explicit(&g->err, le, memory_order_relaxed);\n"
@@ -735,7 +738,8 @@ static const char k_lp_msl_part1[] =
     "    }\n"
     "    uint nl = (P.uniform_dim > LP_CONE_SMALL_MAX)\n"
     "                  ? (P.c_end - P.c_start)\n"
-    "                  : atomic_load_explicit(&g->n_large, memory_order_relaxed);\n"
+    "                  : min(atomic_load_explicit(&g->n_large, memory_order_relaxed),\n"
+    "                        P.large_cap);\n"
     "    ind_large[0] = IndArgs{min(nl, LP_MAX_LARGE), 1u, 1u};\n"
     "}\n"
     "\n"
@@ -992,7 +996,8 @@ static const char k_lp_msl_part1[] =
     "    if ((atomic_load_explicit(&g->err, memory_order_relaxed) & 1u) != 0u) return;\n"
     "    uint nl = (P.uniform_dim > LP_CONE_SMALL_MAX)\n"
     "                  ? (P.c_end - P.c_start)\n"
-    "                  : atomic_load_explicit(&g->n_large, memory_order_relaxed);\n"
+    "                  : min(atomic_load_explicit(&g->n_large, memory_order_relaxed),\n"
+    "                        P.large_cap);\n"
     "    threadgroup float tg_mx[8];\n"
     "    threadgroup float2 tg_sq[8];\n"
     "    threadgroup uint tg_err;\n"
@@ -2099,15 +2104,13 @@ static const char k_lp_msl_part2[] =
     "            float dy = sqrt(max(dyr.x + dyr.y, 0.0f));\n"
     "            if (dx > 1.0e-10f && dy > 1.0e-10f) {\n"
     "                float lw = 0.8f * log(st.omega) + 0.2f * log(dy / dx);\n"
-    "                st.omega = clamp(exp(lw), 1.0e-4f, 1.0e4f);\n"
+    "                sts[b].omega = clamp(exp(lw), 1.0e-4f, 1.0e4f);\n"
     "            }\n"
-    "            st.avg_w = 0.0f; st.steps_since_rst = 0u;\n"
-    "            st.restarts += 1u; st.do_restart = 0u;\n"
-    "            sts[b] = st;\n"
+    "            sts[b].avg_w = 0.0f; sts[b].steps_since_rst = 0u;\n"
+    "            sts[b].restarts = st.restarts + 1u; sts[b].do_restart = 0u;\n"
     "        }\n"
     "    } else if (sid == 0u && st.converged == 1u && st.use_avg_win != 0u) {\n"
-    "        st.avg_w = 0.0f;\n"
-    "        sts[b] = st;\n"
+    "        sts[b].avg_w = 0.0f;\n"
     "    }\n"
     "    if (b == 0u && sid == 0u) {\n"
     "        bool any_run = false;\n"
@@ -2533,7 +2536,7 @@ static const char k_lp_msl_part3[] =
     "        if (mode == 0u) {\n"
     "            if (sts[k].converged == 0u) active = true;\n"
     "        } else {\n"
-    "            if (sts[k].converged == 0u && sts[k].cg_done == 0u) active = true;\n"
+    "            if (sts[k].converged == 0u && sts[k].cg_done == 0u && sts[k].accepted == 0u) active = true;\n"
     "        }\n"
     "    }\n"
     "    bool any_act = simd_any(active);\n"
@@ -2606,7 +2609,7 @@ static const char k_lp_msl_part3[] =
     "    if (atomic_load_explicit(&g->err, memory_order_relaxed) != 0u) return;\n"
     "    uint b = gid.y;\n"
     "    if (b >= P.n_batch || sts[b].converged != 0u) return;\n"
-    "    if (check_cg != 0u && sts[b].cg_done != 0u) return;\n"
+    "    if (check_cg != 0u && (sts[b].cg_done != 0u || sts[b].accepted != 0u)) return;\n"
     "    ulong bm = (ulong)P.n_batch * P.m;\n"
     "    device const float *vb = vec_m + (ulong)m_slot * bm + (ulong)b * P.m;\n"
     "    device atomic_uint *ob = aty_out + (ulong)b * P.n;\n"
@@ -2716,12 +2719,18 @@ static const char k_lp_msl_part3[] =
     "        if (sid == 0u) {\n"
     "            st.iters = P.iter;\n"
     "            float rzf = rz.x + rz.y;\n"
-    "            float tol = (P.cg_tol > 0.0f) ? P.cg_tol\n"
-    "                                          : clamp(0.15f * st.kkt_prev, 1.0e-6f, 1.0e-2f);\n"
-    "            float thr = tol * (1.0f + st.c_inf);\n"
-    "            st.cg_rz = rzf;\n"
-    "            st.cg_thresh = thr;\n"
-    "            st.cg_done = (ri.x <= thr || rzf <= 1.0e-30f) ? 1u : 0u;\n"
+    "            if (!isfinite(rzf) || !isfinite(ri.x)) {\n"
+    "                atomic_fetch_or_explicit(&g->err, 1u, memory_order_relaxed);\n"
+    "                st.cg_done = 2u; st.accepted = 2u; st.cg_beta = 2.0f;\n"
+    "            } else {\n"
+    "                float tol = (P.cg_tol > 0.0f) ? P.cg_tol\n"
+    "                                              : clamp(0.15f * st.kkt_prev, 1.0e-6f, 1.0e-2f);\n"
+    "                float thr = tol * (1.0f + st.c_inf);\n"
+    "                st.cg_rz = rzf;\n"
+    "                st.cg_thresh = thr;\n"
+    "                uint d0 = (ri.x <= thr || rzf <= 1.0e-30f) ? 1u : 0u;\n"
+    "                st.cg_done = d0; st.accepted = d0; st.cg_beta = 0.0f;\n"
+    "            }\n"
     "            sts[b] = st;\n"
     "            if (P.n_batch == 1u) {\n"
     "                uint ok = (st.cg_done == 0u) ? 1u : 0u;\n"
@@ -2751,7 +2760,7 @@ static const char k_lp_msl_part3[] =
     "                        uint2 gsz [[threads_per_grid]]) {\n"
     "    if (atomic_load_explicit(&g->err, memory_order_relaxed) != 0u) return;\n"
     "    uint b = gid.y;\n"
-    "    if (b >= P.n_batch || sts[b].converged != 0u || sts[b].cg_done != 0u) return;\n"
+    "    if (b >= P.n_batch || sts[b].converged != 0u || sts[b].cg_done != 0u || sts[b].accepted != 0u) return;\n"
     "    ulong bn = (ulong)P.n_batch * P.n, bm = (ulong)P.n_batch * P.m;\n"
     "    device const float *pcg = x_buf + 4ul * bn + (ulong)b * P.n;\n"
     "    device float *ap = y_buf + 3ul * bm + (ulong)b * P.m;\n"
@@ -2784,7 +2793,7 @@ static const char k_lp_msl_part3[] =
     "                            uint sid [[thread_index_in_simdgroup]]) {\n"
     "    if (atomic_load_explicit(&g->err, memory_order_relaxed) != 0u) return;\n"
     "    uint b = gid.y;\n"
-    "    if (b >= P.n_batch || sts[b].converged != 0u || sts[b].cg_done != 0u) return;\n"
+    "    if (b >= P.n_batch || sts[b].converged != 0u || sts[b].cg_done != 0u || sts[b].accepted != 0u) return;\n"
     "    ulong bn = (ulong)P.n_batch * P.n, bm = (ulong)P.n_batch * P.m;\n"
     "    ulong offn = (ulong)b * P.n, offm = (ulong)b * P.m;\n"
     "    device const float *pcg = x_buf + 4ul * bn + offn;\n"
@@ -2843,7 +2852,7 @@ static const char k_lp_msl_part3[] =
     "                        uint sid [[thread_index_in_simdgroup]]) {\n"
     "    if (atomic_load_explicit(&g->err, memory_order_relaxed) != 0u) return;\n"
     "    uint b = gid.y;\n"
-    "    if (b >= P.n_batch || sts[b].converged != 0u || sts[b].cg_done != 0u) return;\n"
+    "    if (b >= P.n_batch || sts[b].converged != 0u || sts[b].cg_done != 0u || sts[b].accepted != 0u) return;\n"
     "    threadgroup float tg_acg;\n"
     "    threadgroup uint tg_stop;\n"
     "    if (sg_id == 0u) {\n"
@@ -2854,12 +2863,13 @@ static const char k_lp_msl_part3[] =
     "            if (tgid.x == 0u) sts[b].cg_iters += 1u;\n"
     "            if (!isfinite(pqf)) {\n"
     "                atomic_fetch_or_explicit(&g->err, 1u, memory_order_relaxed);\n"
-    "                if (tgid.x == 0u) sts[b].cg_done = 2u;\n"
+    "                if (tgid.x == 0u) sts[b].cg_beta = 2.0f;\n"
     "                tg_stop = 1u; tg_acg = 0.0f;\n"
     "            } else if (pqf <= 1.0e-30f) {\n"
-    "                if (tgid.x == 0u) sts[b].cg_done = 2u;\n"
+    "                if (tgid.x == 0u) sts[b].cg_beta = 2.0f;\n"
     "                tg_stop = 1u; tg_acg = 0.0f;\n"
     "            } else {\n"
+    "                if (tgid.x == 0u) sts[b].cg_beta = 0.0f;\n"
     "                tg_stop = 0u; tg_acg = rz_cur / pqf;\n"
     "            }\n"
     "        }\n"
@@ -2919,11 +2929,17 @@ static const char k_lp_msl_part3[] =
     "    if (atomic_load_explicit(&g->err, memory_order_relaxed) != 0u) return;\n"
     "    uint b = gid.y;\n"
     "    if (b >= P.n_batch || sts[b].converged != 0u) return;\n"
-    "    if (sts[b].cg_done != 0u) {\n"
-    "        if (P.n_batch == 1u && tgid.x == 0u && sg_id == 0u && sid == 0u) {\n"
-    "            ind[4] = IndArgs{0u, 1u, 1u}; ind[5] = IndArgs{0u, 1u, 1u};\n"
-    "            ind[6] = IndArgs{0u, 1u, 1u}; ind[7] = IndArgs{0u, 1u, 1u};\n"
-    "            ind[9] = IndArgs{0u, 1u, 1u};\n"
+    "    uint cur_done = (cg_par == 0u) ? sts[b].cg_done : sts[b].accepted;\n"
+    "    if (cur_done != 0u || sts[b].cg_beta != 0.0f) {\n"
+    "        if (tgid.x == 0u && sg_id == 0u && sid == 0u) {\n"
+    "            uint dval = (cur_done != 0u) ? cur_done : 2u;\n"
+    "            if (cg_par == 0u) sts[b].accepted = dval;\n"
+    "            else sts[b].cg_done = dval;\n"
+    "            if (P.n_batch == 1u) {\n"
+    "                ind[4] = IndArgs{0u, 1u, 1u}; ind[5] = IndArgs{0u, 1u, 1u};\n"
+    "                ind[6] = IndArgs{0u, 1u, 1u}; ind[7] = IndArgs{0u, 1u, 1u};\n"
+    "                ind[9] = IndArgs{0u, 1u, 1u};\n"
+    "            }\n"
     "        }\n"
     "        return;\n"
     "    }\n"
@@ -2935,10 +2951,18 @@ static const char k_lp_msl_part3[] =
     "        if (sid == 0u) {\n"
     "            float rzf = rzn.x + rzn.y;\n"
     "            float rz_cur = (cg_par == 0u) ? sts[b].cg_rz : sts[b].cg_alpha;\n"
-    "            if (ri.x <= sts[b].cg_thresh || rzf <= 1.0e-30f) {\n"
+    "            if (!isfinite(rzf) || !isfinite(ri.x)) {\n"
+    "                atomic_fetch_or_explicit(&g->err, 1u, memory_order_relaxed);\n"
     "                tg_done = 1u; tg_beta = 0.0f;\n"
     "                if (tgid.x == 0u) {\n"
-    "                    sts[b].cg_done = 1u;\n"
+    "                    if (cg_par == 0u) sts[b].accepted = 2u;\n"
+    "                    else sts[b].cg_done = 2u;\n"
+    "                }\n"
+    "            } else if (ri.x <= sts[b].cg_thresh || rzf <= 1.0e-30f) {\n"
+    "                tg_done = 1u; tg_beta = 0.0f;\n"
+    "                if (tgid.x == 0u) {\n"
+    "                    if (cg_par == 0u) sts[b].accepted = 1u;\n"
+    "                    else sts[b].cg_done = 1u;\n"
     "                    if (P.n_batch == 1u) {\n"
     "                        ind[4] = IndArgs{0u, 1u, 1u}; ind[5] = IndArgs{0u, 1u, 1u};\n"
     "                        ind[6] = IndArgs{0u, 1u, 1u}; ind[7] = IndArgs{0u, 1u, 1u};\n"
@@ -2948,8 +2972,8 @@ static const char k_lp_msl_part3[] =
     "            } else {\n"
     "                tg_done = 0u; tg_beta = rzf / rz_cur;\n"
     "                if (tgid.x == 0u) {\n"
-    "                    if (cg_par == 0u) sts[b].cg_alpha = rzf;\n"
-    "                    else sts[b].cg_rz = rzf;\n"
+    "                    if (cg_par == 0u) { sts[b].cg_alpha = rzf; sts[b].accepted = 0u; }\n"
+    "                    else { sts[b].cg_rz = rzf; sts[b].cg_done = 0u; }\n"
     "                }\n"
     "            }\n"
     "        }\n"
@@ -2976,7 +3000,14 @@ static const char k_lp_msl_part3[] =
     "    device float *xb = x_buf + offn;\n"
     "    device const float *xt = x_buf + bn + offn;\n"
     "    float al = (P.m == 0u) ? 1.0f : P.alpha, oma = 1.0f - al;\n"
-    "    for (uint j = gid.x; j < P.n; j += gsz.x) xb[j] = fma(al, xt[j], oma * xb[j]);\n"
+    "    for (uint j = gid.x; j < P.n; j += gsz.x) {\n"
+    "        float xn = fma(al, xt[j], oma * xb[j]);\n"
+    "        if (!isfinite(xn)) {\n"
+    "            atomic_fetch_or_explicit(&g->err, 1u, memory_order_relaxed);\n"
+    "            return;\n"
+    "        }\n"
+    "        xb[j] = xn;\n"
+    "    }\n"
     "}\n"
     "\n"
     "kernel void lp_qp_admm_zy(device const uint *a_rp [[buffer(0)]],\n"
@@ -3225,8 +3256,9 @@ static const char k_lp_msl_part3[] =
     "struct SocpP {\n"
     "    uint m, n, nnz, n_cones, has_at, has_s, has_y;\n"
     "    uint red_stride, ntg_n, ntg_m, ntg_c;\n"
-    "    uint iter, max_iters, check_iv, flags;\n"
+    "    uint iter, max_iters, check_iv, flags, large_cap;\n"
     "    float tol_p, tol_d, tol_g, init_step, init_weight;\n"
+    "    uint pad0, pad1, pad2;\n"
     "};\n"
     "\n"
     "kernel void lp_socp_init_n(device const float *c [[buffer(0)]],\n"
@@ -3291,7 +3323,12 @@ static const char k_lp_msl_part3[] =
     "        for (uint p = a_rp[i], pe = a_rp[i + 1u]; p < pe; p++) {\n"
     "            acc = df_add_f(acc, a_v[p] * x_buf[a_ci[p]]);\n"
     "        }\n"
-    "        ax_buf[i] = acc.x + acc.y;\n"
+    "        float axi = acc.x + acc.y;\n"
+    "        if (!isfinite(axi)) {\n"
+    "            atomic_fetch_or_explicit(&g->err, 1u, memory_order_relaxed);\n"
+    "            return;\n"
+    "        }\n"
+    "        ax_buf[i] = axi;\n"
     "        float bi = b_vec[i];\n"
     "        binf = max(binf, fabs(bi));\n"
     "        bl2 = df_add_f(bl2, bi * bi);\n"
@@ -3341,7 +3378,8 @@ static const char k_lp_msl_part3[] =
     "    s.rho = 0.0f; s.cg_rz = 0.0f; s.cg_alpha = 0.0f; s.cg_beta = 0.0f; s.cg_thresh = 0.0f;\n"
     "    sts[0] = s;\n"
     "    uint ok = (err == 0u) ? 1u : 0u;\n"
-    "    uint nl = atomic_load_explicit(&g->n_large, memory_order_relaxed);\n"
+    "    uint nl = min(atomic_load_explicit(&g->n_large, memory_order_relaxed),\n"
+    "                  P.large_cap);\n"
     "    ind[0] = IndArgs{ok ? P.ntg_n : 0u, 1u, 1u};\n"
     "    ind[1] = IndArgs{ok ? P.ntg_m : 0u, 1u, 1u};\n"
     "    ind[2] = IndArgs{ok ? 1u : 0u, 1u, 1u};\n"
@@ -3476,11 +3514,26 @@ static const char k_lp_msl_part3[] =
     "        if (dual_c != 0u) { if (ct == 0u) ct = 5u; else if (ct == 5u) ct = 0u; }\n"
     "        device const float *z = v_in + a;\n"
     "        device float *x = out_base + a;\n"
-    "        if (ct == 0u) { for (uint k = 0u; k < d; k++) x[k] = 0.0f; }\n"
-    "        else if (ct == 5u) { for (uint k = 0u; k < d; k++) x[k] = z[k]; }\n"
-    "        else if (ct == 1u) { for (uint k = 0u; k < d; k++) x[k] = (z[k] > 0.0f) ? z[k] : 0.0f; }\n"
-    "        else if (ct == 3u) {\n"
+    "        if (ct == 0u) {\n"
+    "            for (uint k = 0u; k < d; k++) {\n"
+    "                if (!isfinite(z[k])) { atomic_fetch_or_explicit(&g->err, 1u, memory_order_relaxed); return; }\n"
+    "                x[k] = 0.0f;\n"
+    "            }\n"
+    "        } else if (ct == 5u) {\n"
+    "            for (uint k = 0u; k < d; k++) {\n"
+    "                float zk = z[k];\n"
+    "                if (!isfinite(zk)) { atomic_fetch_or_explicit(&g->err, 1u, memory_order_relaxed); return; }\n"
+    "                x[k] = zk;\n"
+    "            }\n"
+    "        } else if (ct == 1u) {\n"
+    "            for (uint k = 0u; k < d; k++) {\n"
+    "                float zk = z[k];\n"
+    "                if (!isfinite(zk)) { atomic_fetch_or_explicit(&g->err, 1u, memory_order_relaxed); return; }\n"
+    "                x[k] = (zk > 0.0f) ? zk : 0.0f;\n"
+    "            }\n"
+    "        } else if (ct == 3u) {\n"
     "            float t = z[0];\n"
+    "            if (!isfinite(t)) { atomic_fetch_or_explicit(&g->err, 1u, memory_order_relaxed); return; }\n"
     "            if (d == 1u) { x[0] = (t > 0.0f) ? t : 0.0f; }\n"
     "            else {\n"
     "                bool nf = false; float s = safe_norm_small(z + 1u, d - 1u, nf);\n"
@@ -3495,6 +3548,7 @@ static const char k_lp_msl_part3[] =
     "            }\n"
     "        } else if (ct == 4u) {\n"
     "            float u = z[0], v = z[1];\n"
+    "            if (!isfinite(u) || !isfinite(v)) { atomic_fetch_or_explicit(&g->err, 1u, memory_order_relaxed); return; }\n"
     "            bool nf = false; float wn = safe_norm_small(z + 2u, d - 2u, nf);\n"
     "            if (nf) { atomic_fetch_or_explicit(&g->err, 1u, memory_order_relaxed); return; }\n"
     "            float geom = (u >= 0.0f && v >= 0.0f) ? (1.4142135623730950488f * sqrt(u) * sqrt(v)) : -1.0f;\n"
@@ -3541,24 +3595,48 @@ static const char k_lp_msl_part3[] =
     "                                 ? (y_buf + (ulong)(sts[0].slot ^ 1u) * P.m)\n"
     "                                 : y_buf;\n"
     "    uint dual_c = (mode == 0u || mode == 2u) ? 1u : 0u;\n"
-    "    uint nl = atomic_load_explicit(&g->n_large, memory_order_relaxed);\n"
-    "    threadgroup float tg_mx[8]; threadgroup float2 tg_sq[8];\n"
+    "    uint nl = min(atomic_load_explicit(&g->n_large, memory_order_relaxed),\n"
+    "                  P.large_cap);\n"
+    "    threadgroup float tg_mx[8]; threadgroup float2 tg_sq[8]; threadgroup uint tg_err;\n"
     "    for (uint li = tgid; li < nl; li += LP_MAX_LARGE) {\n"
     "        uint c = large_ids[li], a = offs[c], d = offs[c + 1u] - a, ct = types[c];\n"
     "        if (dual_c != 0u) { if (ct == 0u) ct = 5u; else if (ct == 5u) ct = 0u; }\n"
+    "        if (lid == 0u) tg_err = 0u;\n"
+    "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
     "        device const float *z = v_in + a;\n"
     "        device float *x = out_base + a;\n"
-    "        if (ct == 0u) { for (uint k = lid; k < d; k += 256u) x[k] = 0.0f; continue; }\n"
-    "        if (ct == 5u) { for (uint k = lid; k < d; k += 256u) x[k] = z[k]; continue; }\n"
-    "        if (ct == 1u) { for (uint k = lid; k < d; k += 256u) x[k] = z[k] > 0.0f ? z[k] : 0.0f; continue; }\n"
+    "        if (ct == 0u || ct == 5u || ct == 1u) {\n"
+    "            uint le = 0u;\n"
+    "            for (uint k = lid; k < d; k += 256u) {\n"
+    "                float zk = z[k];\n"
+    "                if (!isfinite(zk)) { le = 1u; break; }\n"
+    "                x[k] = (ct == 0u) ? 0.0f : ((ct == 5u) ? zk : (zk > 0.0f ? zk : 0.0f));\n"
+    "            }\n"
+    "            if (le != 0u) atomic_fetch_or_explicit(&g->err, 1u, memory_order_relaxed);\n"
+    "            continue;\n"
+    "        }\n"
     "        uint sk = (ct == 4u) ? 2u : 1u;\n"
     "        float lmx = 0.0f;\n"
-    "        for (uint k = sk + lid; k < d; k += 256u) lmx = max(lmx, fabs(z[k]));\n"
+    "        uint bad = 0u;\n"
+    "        if (lid == 0u) {\n"
+    "            if (!isfinite(z[0])) bad = 1u;\n"
+    "            if (ct == 4u && !isfinite(z[1])) bad = 1u;\n"
+    "        }\n"
+    "        for (uint k = sk + lid; k < d; k += 256u) {\n"
+    "            float zk = z[k];\n"
+    "            if (!isfinite(zk)) { bad = 1u; break; }\n"
+    "            lmx = max(lmx, fabs(zk));\n"
+    "        }\n"
     "        lmx = simd_max(lmx);\n"
+    "        if (simd_any(bad != 0u) && sid == 0u) tg_err = 1u;\n"
     "        if (sid == 0u) tg_mx[sg_id] = lmx;\n"
     "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
     "        if (sg_id == 0u) { float m0 = simd_max((sid < 8u) ? tg_mx[sid] : 0.0f); if (sid == 0u) tg_mx[0] = m0; }\n"
     "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+    "        if (tg_err != 0u) {\n"
+    "            if (lid == 0u) atomic_fetch_or_explicit(&g->err, 1u, memory_order_relaxed);\n"
+    "            return;\n"
+    "        }\n"
     "        float gmx = tg_mx[0], inv_mx = gmx > 0.0f ? (1.0f / gmx) : 0.0f;\n"
     "        float2 lsq = float2(0.0f, 0.0f);\n"
     "        if (gmx > 0.0f) { for (uint k = sk + lid; k < d; k += 256u) { float s = z[k] * inv_mx; lsq = df_add_f(lsq, s * s); } }\n"
@@ -3709,8 +3787,14 @@ static const char k_lp_msl_part3[] =
     "            y_avg[i] = fma(st.last_eta, y_cur[i], y_avg[i]);\n"
     "            axa = fma(st.last_eta, axc, axa); ax_avg[i] = axa;\n"
     "        }\n"
-    "        s_cur_in[i] = b_vec[i] - axc;\n"
-    "        s_avg_in[i] = (inv_w > 0.0f) ? (b_vec[i] - axa * inv_w) : 0.0f;\n"
+    "        float sc0 = b_vec[i] - axc;\n"
+    "        float sa0 = (inv_w > 0.0f) ? (b_vec[i] - axa * inv_w) : 0.0f;\n"
+    "        if (!isfinite(sc0) || !isfinite(sa0)) {\n"
+    "            atomic_fetch_or_explicit(&g->err, 1u, memory_order_relaxed);\n"
+    "            return;\n"
+    "        }\n"
+    "        s_cur_in[i] = sc0;\n"
+    "        s_avg_in[i] = sa0;\n"
     "    }\n"
     "}\n"
     "\n"
@@ -4183,7 +4267,14 @@ static const char k_lp_msl_part3[] =
     "                                 uint gsz [[threads_per_grid]]) {\n"
     "    if (atomic_load_explicit(&g->err, memory_order_relaxed) != 0u) return;\n"
     "    device const float *ax = ax_buf + (ulong)sts[0].slot * P.m;\n"
-    "    for (uint i = gid; i < P.m; i += gsz) s_in[i] = b_vec[i] - ax[i];\n"
+    "    for (uint i = gid; i < P.m; i += gsz) {\n"
+    "        float si = b_vec[i] - ax[i];\n"
+    "        if (!isfinite(si)) {\n"
+    "            atomic_fetch_or_explicit(&g->err, 1u, memory_order_relaxed);\n"
+    "            return;\n"
+    "        }\n"
+    "        s_in[i] = si;\n"
+    "    }\n"
     "}\n"
     "\n"
     "kernel void lp_socp_copy_out(device const float *x_buf [[buffer(0)]],\n"
@@ -5759,10 +5850,12 @@ static bm_status encode_cone(bm_gpu_lp *ctx, id<MTLCommandBuffer> cb,
 {
     lp_gpu_cache *c = ctx->cache;
     const bm_lp_cone_desc *d = (const bm_lp_cone_desc *)call->desc;
+    const uint32_t large_cap =
+        (d->uniform_dim == 0u && d->n_cones > 0u) ? d->n_cones : 1u;
     if (!ensure_shared(&sc->_gstate, ctx->dev, sizeof(gpu_lp_global)) ||
         !ensure_priv(sc, ctx->dev, LP_SC_IND, 8u * 12u) ||
         !ensure_priv(sc, ctx->dev, LP_SC_LARGE,
-                     LP_MAX_LARGE_CONES * sizeof(uint32_t))) {
+                     (size_t)large_cap * sizeof(uint32_t))) {
         return BM_ERR_MEMORY;
     }
 
@@ -5788,7 +5881,7 @@ static bm_status encode_cone(bm_gpu_lp *ctx, id<MTLCommandBuffer> cb,
                 call->buf[4] != nil ? 1u : 0u,
                 1u,
                 0u,
-                0u,
+                large_cap,
                 0u};
 
     if (d->uniform_dim == 8u &&
@@ -6704,6 +6797,7 @@ static bm_status encode_socp(bm_gpu_lp *ctx, id<MTLCommandBuffer> cb,
     const size_t off_xray = off_sao + (size_t)m * sizeof(float);
     const size_t tmp_bytes = off_xray + (size_t)n * sizeof(float);
 
+    const uint32_t large_cap = nc > 0u ? nc : 1u;
     if (!ensure_shared(&sc->_gstate, ctx->dev, sizeof(gpu_lp_global)) ||
         !ensure_shared(&sc->_istates, ctx->dev, sizeof(gpu_lp_iter_state)) ||
         !ensure_priv(sc, ctx->dev, LP_SC_X, 2u * (size_t)n * sizeof(float)) ||
@@ -6716,7 +6810,7 @@ static bm_status encode_socp(bm_gpu_lp *ctx, id<MTLCommandBuffer> cb,
                      8u * (size_t)red_stride * 2u * sizeof(float)) ||
         !ensure_priv(sc, ctx->dev, LP_SC_IND, 8u * 12u) ||
         !ensure_priv(sc, ctx->dev, LP_SC_LARGE,
-                     LP_MAX_LARGE_CONES * sizeof(uint32_t)) ||
+                     (size_t)large_cap * sizeof(uint32_t)) ||
         !ensure_priv(sc, ctx->dev, LP_SC_DUMMY_W, 64u)) {
         return BM_ERR_MEMORY;
     }
@@ -6753,7 +6847,7 @@ static bm_status encode_socp(bm_gpu_lp *ctx, id<MTLCommandBuffer> cb,
         enc_val_f32(enc, c, call->buf[12], call->off[12], m, sc->_gstate);
     }
 
-    p_cone CP = {m, nc, 0u, nc, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
+    p_cone CP = {m, nc, 0u, nc, 0u, 0u, 0u, 0u, 0u, 0u, large_cap, 0u};
     [enc setBuffer:call->buf[8] offset:call->off[8] atIndex:0u];
     [enc setBuffer:call->buf[9] offset:call->off[9] atIndex:1u];
     [enc setBuffer:sc->_priv[LP_SC_LARGE] offset:0u atIndex:2u];
@@ -6786,11 +6880,15 @@ static bm_status encode_socp(bm_gpu_lp *ctx, id<MTLCommandBuffer> cb,
                 max_iters,
                 check_iv,
                 d->flags,
+                large_cap,
                 d->tol_primal > 0.0f ? d->tol_primal : 1.0e-4f,
                 d->tol_dual > 0.0f ? d->tol_dual : 1.0e-4f,
                 d->tol_gap > 0.0f ? d->tol_gap : 1.0e-4f,
                 d->init_step,
-                d->init_weight};
+                d->init_weight,
+                0u,
+                0u,
+                0u};
 
     // Initialize y_buf[0] = Proj_{K*}(y_io) or 0.
     const uint32_t mode0 = 0u, mode1 = 1u, mode2 = 2u;

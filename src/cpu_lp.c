@@ -1483,6 +1483,10 @@ static void cone_range_worker(void *arg, uint32_t tid, uint32_t nth)
             if (next <= off || next > J->desc->n || !valid_cone_type(ct, 1) ||
                 !valid_cone_dim(ct, next - off)) {
                 local_err |= LP_ERR_RANGE;
+                if (next > off && next <= J->desc->n) {
+                    local_err |= check_f32_finite_err(J->z + off, next - off);
+                    if ((local_err & LP_ERR_NF) != 0u) break;
+                }
                 continue;
             }
             d = next - off;
@@ -2105,6 +2109,10 @@ static bm_status solve_one_pdlp_cpu(
     }
 
     spmv_f32(m, a_rp, a_ci, a_v, x_cur, ax_cur, inner_threads);
+    if (check_f32_finite_err(ax_cur, m) != 0u) {
+        free(ws);
+        return BM_ERR_NONFINITE;
+    }
 
     double eta = desc->init_step > 0.0f
                      ? (double)desc->init_step
@@ -2276,7 +2284,8 @@ static bm_status solve_one_pdlp_cpu(
         if (!isfinite(cand.score) || !isfinite(cand.primal_obj) ||
             !isfinite(cand.dual_obj)) {
             solve_st = BM_LP_STATUS_NUMERICAL;
-            if (!fixed_iters) break;
+            api_st = BM_ERR_NONFINITE;
+            break;
         }
 
         if (cand.rel_p <= tol_p && cand.rel_d <= tol_d &&
@@ -2770,6 +2779,10 @@ static bm_status solve_one_qp_cpu(
         } else {
             spmv_f32(m, a_rp, a_ci, a_v, x, z, inner_threads);
             for (uint32_t i = 0u; i < m; i++) {
+                if (!isfinite(z[i])) {
+                    free(ws);
+                    return BM_ERR_NONFINITE;
+                }
                 float li = l != NULL ? l[i] : -INFINITY;
                 float ui = u != NULL ? u[i] : INFINITY;
                 if (z[i] < li) z[i] = li;
@@ -2910,8 +2923,14 @@ static bm_status solve_one_qp_cpu(
             spmv_f32(m, a_rp, a_ci, a_v, xt, az, inner_threads);
             const float oma = 1.0f - alpha;
             for (uint32_t j = 0u; j < n; j++) {
-                x[j] = alpha * xt[j] + oma * x[j];
+                float xn = alpha * xt[j] + oma * x[j];
+                if (!isfinite(xn)) {
+                    api_st = BM_ERR_NONFINITE;
+                    break;
+                }
+                x[j] = xn;
             }
+            if (api_st != BM_OK) break;
             for (uint32_t i = 0u; i < m; i++) {
                 float zhat = alpha * az[i] + oma * z[i];
                 float zn = zhat + inv_rho * y[i];
@@ -2978,7 +2997,8 @@ static bm_status solve_one_qp_cpu(
 
         if (!isfinite(rp_inf) || !isfinite(rd_inf) || !isfinite(obj)) {
             solve_st = BM_LP_STATUS_NUMERICAL;
-            if (!fixed_iters) break;
+            api_st = BM_ERR_NONFINITE;
+            break;
         }
         if (rp_inf <= eps_p && rd_inf <= eps_d) {
             solve_st = BM_LP_STATUS_OPTIMAL;
@@ -3732,6 +3752,13 @@ bm_status bm_cpu_lp_socp_f32(const bm_lp_socp_desc *desc,
         b_l2_sq += (double)b[i] * (double)b[i];
     }
     spmv_f32(m, a_row_ptr, a_col_idx, a_val, x_cur, ax_cur, threads);
+    if (check_f32_finite_err(ax_cur, m) != 0u) {
+        free(ws);
+        free(own_rp);
+        free(own_ci);
+        free(own_v);
+        return BM_ERR_NONFINITE;
+    }
 
     double eta = desc->init_step > 0.0f
                      ? (double)desc->init_step
@@ -3891,7 +3918,8 @@ bm_status bm_cpu_lp_socp_f32(const bm_lp_socp_desc *desc,
         if (!isfinite(cand.score) || !isfinite(cand.primal_obj) ||
             !isfinite(cand.dual_obj)) {
             solve_st = BM_LP_STATUS_NUMERICAL;
-            if (!fixed_iters) break;
+            api_st = BM_ERR_NONFINITE;
+            break;
         }
         if (cand.rel_p <= tol_p && cand.rel_d <= tol_d &&
             cand.rel_gap <= tol_g) {
