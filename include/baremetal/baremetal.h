@@ -79,5 +79,6 @@
 #include <baremetal/astro.h>
 #include <baremetal/chem.h>
 #include <baremetal/geo.h>
+#include <baremetal/plasma.h>
 
 #endif
