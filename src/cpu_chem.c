@@ -172,11 +172,12 @@ static inline void boys_eval_f32_fast(uint32_t m_max, float T,
         for (uint32_t m = 1u; m <= m_max; m++) out[m] = 0.0f;
         return;
     }
-    // 48-bit refined inv_sqrt(T) and inv(T) so F_m(T) stays < 1 ULP through m=8.
+    // 48-bit refined inv_sqrt(T) and inv(T) scaled by 2^40 to prevent
+    // intermediate subnormal rounding loss down to FLT_MIN.
     const float isq_hi = 1.0f / sqrtf(T);
     const float isq_lo =
         0.5f * isq_hi * fmaf(-(T * isq_hi), isq_hi, 1.0f);
-    df_pair cur = df_two_sum(isq_hi, isq_lo);
+    df_pair cur = df_two_sum(isq_hi * 0x1.0p40f, isq_lo * 0x1.0p40f);
 
     const float it_hi = 1.0f / T;
     const float it_lo = fmaf(-T, it_hi, 1.0f) * it_hi;
@@ -185,7 +186,7 @@ static inline void boys_eval_f32_fast(uint32_t m_max, float T,
     for (uint32_t m = 0u; m <= m_max; m++) {
         const df_pair cm = {k_boys_asym_hi[m], k_boys_asym_lo[m]};
         const df_pair v = df_mul(cm, cur);
-        out[m] = v.hi + v.lo;
+        out[m] = (v.hi + v.lo) * 0x1.0p-40f;
         if (m < m_max) cur = df_mul(cur, inv_t);
     }
 }
@@ -841,11 +842,14 @@ static void one_e_pool_part(void *vctx, uint32_t part)
                 const float cc_k = ca * cb * kab;
                 if (cc_k == 0.0f) continue;
 
-                const float px = (alpha * ax + beta * bx) * inv_g;
-                const float py = (alpha * ay + beta * by) * inv_g;
-                const float pz = (alpha * az + beta * bz) * inv_g;
-                const float pax = px - ax, pay = py - ay, paz = pz - az;
-                const float pbx = px - bx, pby = py - by, pbz = pz - bz;
+                const float px = (ax == bx) ? ax : ((alpha * ax + beta * bx) * inv_g);
+                const float py = (ay == by) ? ay : ((alpha * ay + beta * by) * inv_g);
+                const float pz = (az == bz) ? az : ((alpha * az + beta * bz) * inv_g);
+                const float fb = beta * inv_g, fa = alpha * inv_g;
+                const float pax = fb * (bx - ax), pay = fb * (by - ay),
+                            paz = fb * (bz - az);
+                const float pbx = -fa * (bx - ax), pby = -fa * (by - ay),
+                            pbz = -fa * (bz - az);
                 const float p_inv = 0.5f * inv_g;
 
                 const double pi_g = CHEM_PI * (double)inv_g;
@@ -866,7 +870,7 @@ static void one_e_pool_part(void *vctx, uint32_t part)
 
                 double R_tot[125];
                 if (lsum == 0u) {
-                    R_tot[0] = 0.0;
+                    double r000 = 0.0;
                     for (uint32_t at = 0u; at < n_atoms; at++) {
                         const float zc = atoms[4u * at + 3u];
                         if (zc == 0.0f) continue;
@@ -877,8 +881,75 @@ static void one_e_pool_part(void *vctx, uint32_t part)
                             gamma * (pcx * pcx + pcy * pcy + pcz * pcz);
                         float f0;
                         boys_eval_f32_fast(0u, T, btab, &f0);
-                        R_tot[0] -= (double)zc * (double)f0;
+                        r000 -= (double)zc * (double)f0;
                     }
+                    R_tot[0] = r000;
+                } else if (lsum == 1u) {
+                    double r000 = 0.0, r100 = 0.0, r010 = 0.0, r001 = 0.0;
+                    const float m2g = -2.0f * gamma;
+                    for (uint32_t at = 0u; at < n_atoms; at++) {
+                        const float zc = atoms[4u * at + 3u];
+                        if (zc == 0.0f) continue;
+                        const float pcx = px - atoms[4u * at + 0u];
+                        const float pcy = py - atoms[4u * at + 1u];
+                        const float pcz = pz - atoms[4u * at + 2u];
+                        const float T =
+                            gamma * (pcx * pcx + pcy * pcy + pcz * pcz);
+                        float F[2];
+                        boys_eval_f32_fast(1u, T, btab, F);
+                        const double sc = -(double)zc;
+                        const double w1 = sc * (double)(m2g * F[1]);
+                        r000 += sc * (double)F[0];
+                        r100 += w1 * (double)pcx;
+                        r010 += w1 * (double)pcy;
+                        r001 += w1 * (double)pcz;
+                    }
+                    R_tot[h3_idx(0u, 0u, 0u)] = r000;
+                    R_tot[h3_idx(1u, 0u, 0u)] = r100;
+                    R_tot[h3_idx(0u, 1u, 0u)] = r010;
+                    R_tot[h3_idx(0u, 0u, 1u)] = r001;
+                } else if (lsum == 2u) {
+                    double r000 = 0.0, r100 = 0.0, r010 = 0.0, r001 = 0.0;
+                    double r200 = 0.0, r020 = 0.0, r002 = 0.0;
+                    double r110 = 0.0, r101 = 0.0, r011 = 0.0;
+                    const float m2g = -2.0f * gamma;
+                    const float g2_4 = 4.0f * gamma * gamma;
+                    for (uint32_t at = 0u; at < n_atoms; at++) {
+                        const float zc = atoms[4u * at + 3u];
+                        if (zc == 0.0f) continue;
+                        const float pcx = px - atoms[4u * at + 0u];
+                        const float pcy = py - atoms[4u * at + 1u];
+                        const float pcz = pz - atoms[4u * at + 2u];
+                        const float T =
+                            gamma * (pcx * pcx + pcy * pcy + pcz * pcz);
+                        float F[3];
+                        boys_eval_f32_fast(2u, T, btab, F);
+                        const double sc = -(double)zc;
+                        const double w1 = sc * (double)(m2g * F[1]);
+                        const double w2 = sc * (double)(g2_4 * F[2]);
+                        const double dx = (double)pcx, dy = (double)pcy,
+                                     dz = (double)pcz;
+                        r000 += sc * (double)F[0];
+                        r100 += w1 * dx;
+                        r010 += w1 * dy;
+                        r001 += w1 * dz;
+                        r200 += w2 * dx * dx + w1;
+                        r020 += w2 * dy * dy + w1;
+                        r002 += w2 * dz * dz + w1;
+                        r110 += w2 * dx * dy;
+                        r101 += w2 * dx * dz;
+                        r011 += w2 * dy * dz;
+                    }
+                    R_tot[h3_idx(0u, 0u, 0u)] = r000;
+                    R_tot[h3_idx(1u, 0u, 0u)] = r100;
+                    R_tot[h3_idx(0u, 1u, 0u)] = r010;
+                    R_tot[h3_idx(0u, 0u, 1u)] = r001;
+                    R_tot[h3_idx(2u, 0u, 0u)] = r200;
+                    R_tot[h3_idx(0u, 2u, 0u)] = r020;
+                    R_tot[h3_idx(0u, 0u, 2u)] = r002;
+                    R_tot[h3_idx(1u, 1u, 0u)] = r110;
+                    R_tot[h3_idx(1u, 0u, 1u)] = r101;
+                    R_tot[h3_idx(0u, 1u, 1u)] = r011;
                 } else {
                     for (uint32_t t = 0u; t <= lsum; t++) {
                         for (uint32_t u = 0u; u <= lsum - t; u++) {
@@ -1134,21 +1205,24 @@ static inline uint32_t build_bf_pair_prims(
             const float c_b = prims[2u * (pb_off + jp) + 1u];
             const float g = alpha + beta;
             const float inv_g = 1.0f / g;
-            const float kab = expf(-(alpha * beta * inv_g) * r2);
+            const float mr2 = (alpha * beta * inv_g) * r2;
+            if (mr2 > 28.0f) continue;
+            const float kab = expf(-mr2);
             const float cck = c_a * c_b * kab;
             if (fabsf(cck) == 0.0f) continue;
 
             bf_pair_prim *dst = &out[cnt++];
             dst->gamma = g;
-            dst->px = (alpha * ax + beta * bx) * inv_g;
-            dst->py = (alpha * ay + beta * by) * inv_g;
-            dst->pz = (alpha * az + beta * bz) * inv_g;
+            dst->px = (ax == bx) ? ax : ((alpha * ax + beta * bx) * inv_g);
+            dst->py = (ay == by) ? ay : ((alpha * ay + beta * by) * inv_g);
+            dst->pz = (az == bz) ? az : ((alpha * az + beta * bz) * inv_g);
             dst->cc_k = cck;
+            const float fb = beta * inv_g, fa = alpha * inv_g;
             if (*lx_sum == 0u) {
                 dst->Ex[0] = 1.0f;
             } else {
                 float E[3][3][5];
-                build_hermite_e1d(lxa, lxb, dst->px - ax, dst->px - bx,
+                build_hermite_e1d(lxa, lxb, fb * (bx - ax), -fa * (bx - ax),
                                   0.5f * inv_g, E);
                 for (uint32_t t = 0u; t <= *lx_sum; t++) {
                     dst->Ex[t] = E[lxa][lxb][t];
@@ -1158,7 +1232,7 @@ static inline uint32_t build_bf_pair_prims(
                 dst->Ey[0] = 1.0f;
             } else {
                 float E[3][3][5];
-                build_hermite_e1d(lya, lyb, dst->py - ay, dst->py - by,
+                build_hermite_e1d(lya, lyb, fb * (by - ay), -fa * (by - ay),
                                   0.5f * inv_g, E);
                 for (uint32_t t = 0u; t <= *ly_sum; t++) {
                     dst->Ey[t] = E[lya][lyb][t];
@@ -1168,7 +1242,7 @@ static inline uint32_t build_bf_pair_prims(
                 dst->Ez[0] = 1.0f;
             } else {
                 float E[3][3][5];
-                build_hermite_e1d(lza, lzb, dst->pz - az, dst->pz - bz,
+                build_hermite_e1d(lza, lzb, fb * (bz - az), -fa * (bz - az),
                                   0.5f * inv_g, E);
                 for (uint32_t t = 0u; t <= *lz_sum; t++) {
                     dst->Ez[t] = E[lza][lzb][t];
@@ -1443,6 +1517,11 @@ static bm_status compute_bf_lookup_and_schwarz(
     return BM_OK;
 }
 
+static bm_status eri_precomp_range_fast(
+    const float *shell_geom, const uint32_t *shell_meta, const float *prim_data,
+    const uint32_t *quartets, float *eri_out, const bm_chem_eri_params *params,
+    uint32_t q_start, uint32_t q_end);
+
 __attribute__((visibility("hidden"))) bm_status bm_cpu_chem_eri_range(
     const float *shell_geom, const uint32_t *shell_meta, const float *prim_data,
     const uint32_t *quartets, float *eri_out, const bm_chem_eri_params *params,
@@ -1450,6 +1529,12 @@ __attribute__((visibility("hidden"))) bm_status bm_cpu_chem_eri_range(
 {
     if (q_start >= q_end || q_end > params->n_quartets) return BM_OK;
     const bm_chem_basis_desc *b = &params->basis;
+    const uint32_t total = q_end - q_start;
+    if (b->n_bf <= 128u && total >= 512u) {
+        return eri_precomp_range_fast(shell_geom, shell_meta, prim_data,
+                                      quartets, eri_out, params, q_start,
+                                      q_end);
+    }
     uint32_t *bfs = NULL, *bfc = NULL;
     float *qbf = NULL;
     bm_status lst = compute_bf_lookup_and_schwarz(
@@ -1457,7 +1542,6 @@ __attribute__((visibility("hidden"))) bm_status bm_cpu_chem_eri_range(
         params->schwarz_tol > 0.0f, &bfs, &bfc, &qbf);
     if (lst != BM_OK) return lst;
 
-    const uint32_t total = q_end - q_start;
     const uint32_t n_parts = choose_threads(params->threads, total);
     eri_pool_ctx ctx = {shell_geom,
                         shell_meta,
@@ -1772,6 +1856,45 @@ static bm_status fock_precomp_build(const bm_chem_basis_desc *b,
     return BM_OK;
 }
 
+static inline float eval_eri_le4_scalar(
+    float r0, float r1, float r2, float r3, float r4, float pqx, float pqy,
+    float pqz, float wx0, float wx1, float wx2, float wx3, float wx4, float wy0,
+    float wy1, float wy2, float wy3, float wy4, float wz0, float wz1, float wz2,
+    float wz3, float wz4)
+{
+    const float x2 = pqx * pqx;
+    const float ax0 = wx0;
+    const float ax1 = pqx * wx1 + wx2;
+    const float ax2 = x2 * wx2 + 3.0f * pqx * wx3 + 3.0f * wx4;
+    const float ax3 = x2 * pqx * wx3 + 6.0f * x2 * wx4;
+    const float ax4 = x2 * x2 * wx4;
+    const float b0 = ax0 * r0 + ax1 * r1 + ax2 * r2 + ax3 * r3 + ax4 * r4;
+    const float b1 = ax0 * r1 + ax1 * r2 + ax2 * r3 + ax3 * r4;
+    const float b2 = ax0 * r2 + ax1 * r3 + ax2 * r4;
+    const float b3 = ax0 * r3 + ax1 * r4;
+    const float b4 = ax0 * r4;
+
+    const float y2 = pqy * pqy;
+    const float ay0 = wy0;
+    const float ay1 = pqy * wy1 + wy2;
+    const float ay2 = y2 * wy2 + 3.0f * pqy * wy3 + 3.0f * wy4;
+    const float ay3 = y2 * pqy * wy3 + 6.0f * y2 * wy4;
+    const float ay4 = y2 * y2 * wy4;
+    const float c0 = ay0 * b0 + ay1 * b1 + ay2 * b2 + ay3 * b3 + ay4 * b4;
+    const float c1 = ay0 * b1 + ay1 * b2 + ay2 * b3 + ay3 * b4;
+    const float c2 = ay0 * b2 + ay1 * b3 + ay2 * b4;
+    const float c3 = ay0 * b3 + ay1 * b4;
+    const float c4 = ay0 * b4;
+
+    const float z2 = pqz * pqz;
+    const float az0 = wz0;
+    const float az1 = pqz * wz1 + wz2;
+    const float az2 = z2 * wz2 + 3.0f * pqz * wz3 + 3.0f * wz4;
+    const float az3 = z2 * pqz * wz3 + 6.0f * z2 * wz4;
+    const float az4 = z2 * z2 * wz4;
+    return az0 * c0 + az1 * c1 + az2 * c2 + az3 * c3 + az4 * c4;
+}
+
 static inline float eval_eri_precomp_pair(const fock_bf_pair *pa,
                                           const fock_bf_pair *pb,
                                           const fock_pair_prim *prims,
@@ -1803,10 +1926,69 @@ static inline float eval_eri_precomp_pair(const fock_bf_pair *pa,
                 const float T = rho * (pqx * pqx + pqy * pqy + pqz * pqz);
                 float f0;
                 boys_eval_f32_fast(0u, T, btab, &f0);
-                const double pref =
-                    CHEM_TWO_PI_5_2 /
-                    ((double)gp * (double)gq * sqrt((double)gsum));
-                total += pref * (double)cb * (double)ket[j].cc_k * (double)f0;
+                const float pref =
+                    ((float)CHEM_TWO_PI_5_2 / (gp * gq * sqrtf(gsum))) *
+                    (cb * ket[j].cc_k);
+                total += (double)(pref * f0);
+            }
+        }
+        return (float)(total * (double)(pa->ncart_ab * pb->ncart_ab));
+    }
+    if (l_tot <= 4u && pa->lx <= 2u && pb->lx <= 2u && pa->ly <= 2u &&
+        pb->ly <= 2u && pa->lz <= 2u && pb->lz <= 2u) {
+        for (uint32_t i = 0u; i < n_bra; i++) {
+            const float gp = bra[i].gamma;
+            const float px = bra[i].px, py = bra[i].py, pz = bra[i].pz;
+            const float cb = bra[i].cc_k;
+            const float ex0 = bra[i].Ex[0];
+            const float ex1 = pa->lx >= 1u ? bra[i].Ex[1] : 0.0f;
+            const float ex2 = pa->lx >= 2u ? bra[i].Ex[2] : 0.0f;
+            const float ey0 = bra[i].Ey[0];
+            const float ey1 = pa->ly >= 1u ? bra[i].Ey[1] : 0.0f;
+            const float ey2 = pa->ly >= 2u ? bra[i].Ey[2] : 0.0f;
+            const float ez0 = bra[i].Ez[0];
+            const float ez1 = pa->lz >= 1u ? bra[i].Ez[1] : 0.0f;
+            const float ez2 = pa->lz >= 2u ? bra[i].Ez[2] : 0.0f;
+            for (uint32_t j = 0u; j < n_ket; j++) {
+                const float gq = ket[j].gamma;
+                const float gsum = gp + gq;
+                const float rho = (gp * gq) / gsum;
+                const float pqx = px - ket[j].px;
+                const float pqy = py - ket[j].py;
+                const float pqz = pz - ket[j].pz;
+                const float T = rho * (pqx * pqx + pqy * pqy + pqz * pqz);
+                float F[5] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+                boys_eval_f32_fast(l_tot, T, btab, F);
+                const float m2r = -2.0f * rho;
+                const float r0 = F[0];
+                const float r1 = m2r * F[1];
+                const float p2 = m2r * m2r;
+                const float r2 = p2 * F[2];
+                const float r3 = (p2 * m2r) * F[3];
+                const float r4 = (p2 * p2) * F[4];
+
+                const float fx0 = ket[j].Ex[0];
+                const float fx1 = pb->lx >= 1u ? -ket[j].Ex[1] : 0.0f;
+                const float fx2 = pb->lx >= 2u ? ket[j].Ex[2] : 0.0f;
+                const float fy0 = ket[j].Ey[0];
+                const float fy1 = pb->ly >= 1u ? -ket[j].Ey[1] : 0.0f;
+                const float fy2 = pb->ly >= 2u ? ket[j].Ey[2] : 0.0f;
+                const float fz0 = ket[j].Ez[0];
+                const float fz1 = pb->lz >= 1u ? -ket[j].Ez[1] : 0.0f;
+                const float fz2 = pb->lz >= 2u ? ket[j].Ez[2] : 0.0f;
+
+                const float val = eval_eri_le4_scalar(
+                    r0, r1, r2, r3, r4, pqx, pqy, pqz, ex0 * fx0,
+                    ex1 * fx0 + ex0 * fx1, ex2 * fx0 + ex1 * fx1 + ex0 * fx2,
+                    ex2 * fx1 + ex1 * fx2, ex2 * fx2, ey0 * fy0,
+                    ey1 * fy0 + ey0 * fy1, ey2 * fy0 + ey1 * fy1 + ey0 * fy2,
+                    ey2 * fy1 + ey1 * fy2, ey2 * fy2, ez0 * fz0,
+                    ez1 * fz0 + ez0 * fz1, ez2 * fz0 + ez1 * fz1 + ez0 * fz2,
+                    ez2 * fz1 + ez1 * fz2, ez2 * fz2);
+                const float pref =
+                    ((float)CHEM_TWO_PI_5_2 / (gp * gq * sqrtf(gsum))) *
+                    (cb * ket[j].cc_k);
+                total += (double)(pref * val);
             }
         }
         return (float)(total * (double)(pa->ncart_ab * pb->ncart_ab));
@@ -1871,6 +2053,111 @@ static inline float eval_eri_precomp_pair(const fock_bf_pair *pa,
     return (float)(total * (double)(pa->ncart_ab * pb->ncart_ab));
 }
 
+typedef struct eri_precomp_ctx {
+    const fock_bf_pair *sp;
+    const fock_pair_prim *prims;
+    const uint32_t *sym_map;
+    const uint32_t *quartets;
+    const float *btab;
+    float *eri_out;
+    uint32_t n_bf;
+    uint32_t q_start;
+    uint32_t q_end;
+    float schwarz_tol;
+    uint32_t n_parts;
+    uint32_t err_mask;
+} eri_precomp_ctx;
+
+static void eri_precomp_part(void *vctx, uint32_t part)
+{
+    eri_precomp_ctx *ctx = (eri_precomp_ctx *)vctx;
+    const uint32_t total = ctx->q_end - ctx->q_start;
+    const uint32_t lo =
+        ctx->q_start + (uint32_t)(((uint64_t)total * part) / ctx->n_parts);
+    const uint32_t hi =
+        ctx->q_start +
+        (uint32_t)(((uint64_t)total * (part + 1u)) / ctx->n_parts);
+    const uint32_t n = ctx->n_bf;
+    const float tol = ctx->schwarz_tol;
+    const fock_bf_pair *sp = ctx->sp;
+    const fock_pair_prim *prims = ctx->prims;
+    const uint32_t *smap = ctx->sym_map;
+    const float *btab = ctx->btab;
+    uint32_t local_err = 0u;
+    for (uint32_t q = lo; q < hi; q++) {
+        const uint32_t a = ctx->quartets[4u * q + 0u];
+        const uint32_t b_i = ctx->quartets[4u * q + 1u];
+        const uint32_t c = ctx->quartets[4u * q + 2u];
+        const uint32_t d = ctx->quartets[4u * q + 3u];
+        if (a >= n || b_i >= n || c >= n || d >= n) {
+            local_err |= 2u;
+            continue;
+        }
+        const uint32_t ia = smap[(size_t)a * n + b_i];
+        const uint32_t ib = smap[(size_t)c * n + d];
+        if (ia == UINT32_MAX || ib == UINT32_MAX) {
+            ctx->eri_out[q] = 0.0f;
+            continue;
+        }
+        const fock_bf_pair *pab = &sp[ia];
+        const fock_bf_pair *pcd = &sp[ib];
+        if (tol > 0.0f && pab->q_bound * pcd->q_bound < tol) {
+            ctx->eri_out[q] = 0.0f;
+            continue;
+        }
+        const float v = eval_eri_precomp_pair(pab, pcd, prims, btab);
+        if (!isfinite(v)) local_err |= 1u;
+        ctx->eri_out[q] = v;
+    }
+    if (local_err != 0u) {
+        __atomic_fetch_or(&ctx->err_mask, local_err, __ATOMIC_RELAXED);
+    }
+}
+
+static bm_status eri_precomp_range_fast(
+    const float *shell_geom, const uint32_t *shell_meta, const float *prim_data,
+    const uint32_t *quartets, float *eri_out, const bm_chem_eri_params *params,
+    uint32_t q_start, uint32_t q_end)
+{
+    const bm_chem_basis_desc *b = &params->basis;
+    const uint32_t n = b->n_bf;
+    fock_precomp fp;
+    bm_status bst = fock_precomp_build(b, shell_geom, shell_meta, prim_data,
+                                       params->schwarz_tol, params->threads,
+                                       &fp);
+    if (bst != BM_OK) return bst;
+    uint32_t *smap = (uint32_t *)malloc((size_t)n * n * sizeof(uint32_t));
+    if (smap == NULL) {
+        fock_precomp_free(&fp);
+        return BM_ERR_MEMORY;
+    }
+    for (size_t i = 0u; i < (size_t)n * n; i++) smap[i] = UINT32_MAX;
+    for (uint32_t k = 0u; k < fp.n_sym_pairs; k++) {
+        uint32_t a = fp.sym_pairs[k].a, b_i = fp.sym_pairs[k].b;
+        smap[(size_t)a * n + b_i] = k;
+        smap[(size_t)b_i * n + a] = k;
+    }
+    const uint32_t total = q_end - q_start;
+    const uint32_t n_parts = choose_threads(params->threads, total);
+    eri_precomp_ctx ctx = {fp.sym_pairs,
+                           fp.prims,
+                           smap,
+                           quartets,
+                           bm_chem_boys_table_ptr(),
+                           eri_out,
+                           n,
+                           q_start,
+                           q_end,
+                           params->schwarz_tol,
+                           n_parts,
+                           0u};
+    if (n_parts == 1u) eri_precomp_part(&ctx, 0u);
+    else bm_sme_pool_run(eri_precomp_part, &ctx, n_parts);
+    free(smap);
+    fock_precomp_free(&fp);
+    return emask_to_status(__atomic_load_n(&ctx.err_mask, __ATOMIC_RELAXED));
+}
+
 typedef struct fock_pool_ctx {
     const fock_precomp *fp;
     const float *density;
@@ -1911,9 +2198,11 @@ static void fock_pool_part(void *vctx, uint32_t part)
                 const fock_bf_pair *pab = &sp[bra_idx];
                 const float q_ab = pab->q_bound;
                 for (uint32_t ki = 0u; ki < fp->n_sym_pairs; ki++) {
-                    if (tol > 0.0f && q_ab * sp[ki].q_bound < tol) break;
+                    const float q_prod = q_ab * sp[ki].q_bound;
+                    if (tol > 0.0f && q_prod < tol) break;
                     const float pv = psym[ki];
                     if (pv == 0.0f) continue;
+                    if (tol > 0.0f && q_prod * fabsf(pv) < tol) continue;
                     const float eri =
                         eval_eri_precomp_pair(pab, &sp[ki], prims, btab);
                     j_acc += (double)eri * (double)pv;
@@ -1933,10 +2222,12 @@ static void fock_pool_part(void *vctx, uint32_t part)
                     const fock_bf_pair *p_ml = &sp[fp->row_pidx[ia]];
                     const float *p_row = P + (size_t)lam * n_bf;
                     for (uint32_t ib = rb_nu; ib < re_nu; ib++) {
-                        if (tol > 0.0f && q_ml * fp->row_q[ib] < tol) break;
+                        const float q_prod = q_ml * fp->row_q[ib];
+                        if (tol > 0.0f && q_prod < tol) break;
                         const uint32_t sig = fp->row_nbr[ib];
                         const float pv = p_row[sig];
                         if (pv == 0.0f) continue;
+                        if (tol > 0.0f && q_prod * fabsf(pv) < tol) continue;
                         const float eri = eval_eri_precomp_pair(
                             p_ml, &sp[fp->row_pidx[ib]], prims, btab);
                         k_acc += (double)eri * (double)pv;
@@ -2105,18 +2396,35 @@ static bm_status cpu_sgemm_baremetal(size_t m, size_t n, size_t k,
     return BM_OK;
 }
 
-// Solves (m+1)x(m+1) Pulay DIIS system in double with partial pivoting.
-static int solve_diis_f64(uint32_t m, const double *B_in, double *c_out)
+// Solves equilibrated (m+1)x(m+1) Pulay DIIS system in double with partial pivoting.
+static int solve_diis_f64(uint32_t m, const double *B_raw, double *c_out)
 {
     const uint32_t dim = m + 1u;
     double A[(BM_CHEM_MAX_DIIS + 1u) * (BM_CHEM_MAX_DIIS + 1u)];
     double rhs[BM_CHEM_MAX_DIIS + 1u];
-    for (uint32_t i = 0u; i < dim; i++) {
-        for (uint32_t j = 0u; j < dim; j++) {
-            A[i * dim + j] = B_in[i * dim + j];
-        }
-        rhs[i] = (i == m) ? -1.0 : 0.0;
+    double s_vec[BM_CHEM_MAX_DIIS], u_vec[BM_CHEM_MAX_DIIS];
+    double s_min = 1.0e300;
+    for (uint32_t i = 0u; i < m; i++) {
+        const double d = B_raw[i * m + i];
+        if (!(d > 0.0) || !isfinite(d)) return 0;
+        const double si = sqrt(d);
+        s_vec[i] = si;
+        if (si < s_min) s_min = si;
     }
+    if (!(s_min > 0.0) || !isfinite(s_min)) return 0;
+    for (uint32_t i = 0u; i < m; i++) {
+        u_vec[i] = s_min / s_vec[i];
+        for (uint32_t j = 0u; j < m; j++) {
+            A[i * dim + j] =
+                (i == j) ? 1.0 : (B_raw[i * m + j] / (s_vec[i] * s_vec[j]));
+        }
+        A[i * dim + m] = -u_vec[i];
+        A[m * dim + i] = -u_vec[i];
+        rhs[i] = 0.0;
+    }
+    A[m * dim + m] = 0.0;
+    rhs[m] = -1.0;
+
     for (uint32_t k = 0u; k < dim; k++) {
         uint32_t piv = k;
         double mx = fabs(A[k * dim + k]);
@@ -2127,7 +2435,7 @@ static int solve_diis_f64(uint32_t m, const double *B_in, double *c_out)
                 piv = r;
             }
         }
-        if (!isfinite(mx) || mx < 1.0e-15) return 0;
+        if (!isfinite(mx) || mx < 1.0e-13) return 0;
         if (piv != k) {
             for (uint32_t j = k; j < dim; j++) {
                 double t = A[k * dim + j];
@@ -2154,15 +2462,16 @@ static int solve_diis_f64(uint32_t m, const double *B_in, double *c_out)
             s -= A[(uint32_t)i * dim + j] * sol[j];
         }
         const double d = A[(uint32_t)i * dim + (uint32_t)i];
-        if (fabs(d) < 1.0e-15) return 0;
+        if (fabs(d) < 1.0e-13) return 0;
         sol[i] = s / d;
         if (!isfinite(sol[i])) return 0;
     }
     double csum = 0.0;
     for (uint32_t i = 0u; i < m; i++) {
-        if (fabs(sol[i]) > 1.0e3) return 0;
-        c_out[i] = sol[i];
-        csum += sol[i];
+        const double ci = sol[i] * u_vec[i];
+        if (!isfinite(ci) || fabs(ci) > 1.0e3) return 0;
+        c_out[i] = ci;
+        csum += ci;
     }
     if (!isfinite(csum) || fabs(csum - 1.0) > 1.0e-3) return 0;
     return 1;
@@ -2479,8 +2788,7 @@ bm_status bm_cpu_chem_rhf_scf_f32(
 
             if (diis_cnt >= 2u) {
                 const uint32_t m = diis_cnt;
-                const uint32_t dim = m + 1u;
-                double B[(BM_CHEM_MAX_DIIS + 1u) * (BM_CHEM_MAX_DIIS + 1u)];
+                double B_full[BM_CHEM_MAX_DIIS * BM_CHEM_MAX_DIIS];
                 for (uint32_t i = 0u; i < m; i++) {
                     const float *ei = diis_E + (size_t)i * nn;
                     for (uint32_t j = i; j < m; j++) {
@@ -2489,15 +2797,34 @@ bm_status bm_cpu_chem_rhf_scf_f32(
                         for (size_t q = 0u; q < nn; q++) {
                             dot += (double)ei[q] * (double)ej[q];
                         }
-                        B[i * dim + j] = dot;
-                        B[j * dim + i] = dot;
+                        B_full[i * BM_CHEM_MAX_DIIS + j] = dot;
+                        B_full[j * BM_CHEM_MAX_DIIS + i] = dot;
                     }
-                    B[i * dim + m] = -1.0;
-                    B[m * dim + i] = -1.0;
                 }
-                B[m * dim + m] = 0.0;
                 double coeffs[BM_CHEM_MAX_DIIS];
-                if (solve_diis_f64(m, B, coeffs)) {
+                int solved = 0;
+                for (uint32_t msub = m; msub >= 2u && !solved; msub--) {
+                    uint32_t idx[BM_CHEM_MAX_DIIS];
+                    double B_sub[BM_CHEM_MAX_DIIS * BM_CHEM_MAX_DIIS];
+                    double c_sub[BM_CHEM_MAX_DIIS];
+                    for (uint32_t k = 0u; k < msub; k++) {
+                        idx[k] = (slot + diis_cap - k) % diis_cap;
+                    }
+                    for (uint32_t i = 0u; i < msub; i++) {
+                        for (uint32_t j = 0u; j < msub; j++) {
+                            B_sub[i * msub + j] =
+                                B_full[idx[i] * BM_CHEM_MAX_DIIS + idx[j]];
+                        }
+                    }
+                    if (solve_diis_f64(msub, B_sub, c_sub)) {
+                        for (uint32_t i = 0u; i < m; i++) coeffs[i] = 0.0;
+                        for (uint32_t i = 0u; i < msub; i++) {
+                            coeffs[idx[i]] = c_sub[i];
+                        }
+                        solved = 1;
+                    }
+                }
+                if (solved) {
                     for (size_t q = 0u; q < nn; q++) {
                         double acc = 0.0;
                         for (uint32_t i = 0u; i < m; i++) {
@@ -2777,16 +3104,34 @@ static void dft_basis_part(void *vctx, uint32_t part)
 
             float32x4_t R = vdupq_n_f32(0.0f);
             float32x4_t Rp = vdupq_n_f32(0.0f);
+            int any_nz = 0;
             for (uint32_t p = 0u; p < nprim; p++) {
                 const float alpha = ctx->prims[2u * (poff + p) + 0u];
+                const float32x4_t varg = vmulq_f32(vdupq_n_f32(-alpha), vr2);
+                if (vmaxvq_f32(varg) < -30.0f) continue;
+                any_nz = 1;
                 const float coeff = ctx->prims[2u * (poff + p) + 1u];
-                const float32x4_t e =
-                    neon_exp4_f32(vmulq_f32(vdupq_n_f32(-alpha), vr2));
+                const float32x4_t e = neon_exp4_f32(varg);
                 const float32x4_t ce = vmulq_f32(vdupq_n_f32(coeff), e);
                 R = vaddq_f32(R, ce);
                 if (need_g) {
                     Rp = vfmaq_f32(Rp, vdupq_n_f32(-2.0f * alpha), ce);
                 }
+            }
+            if (!any_nz) {
+                const uint32_t nc = bm_chem_shell_ncart(L);
+                for (uint32_t k = 0u; k < 4u; k++) {
+                    const size_t base = (size_t)(g + k) * n_bf + bfoff;
+                    for (uint32_t c = 0u; c < nc; c++) {
+                        ctx->phi[base + c] = 0.0f;
+                        if (need_g) {
+                            ctx->gx[base + c] = 0.0f;
+                            ctx->gy[base + c] = 0.0f;
+                            ctx->gz[base + c] = 0.0f;
+                        }
+                    }
+                }
+                continue;
             }
 
             float r_arr[4], rp_arr[4], x_arr[4], y_arr[4], z_arr[4];
@@ -2894,8 +3239,10 @@ static void dft_basis_part(void *vctx, uint32_t part)
             float rv = 0.0f, rpv = 0.0f;
             for (uint32_t p = 0u; p < nprim; p++) {
                 const float alpha = ctx->prims[2u * (poff + p) + 0u];
+                const float arg = -alpha * r2;
+                if (arg < -30.0f) continue;
                 const float coeff = ctx->prims[2u * (poff + p) + 1u];
-                const float ce = coeff * expf(-alpha * r2);
+                const float ce = coeff * expf(arg);
                 rv += ce;
                 if (need_g) rpv += (-2.0f * alpha) * ce;
             }
@@ -3000,45 +3347,91 @@ static void dft_xc_weight_part(void *vctx, uint32_t part)
     double ne_sum = 0.0;
     uint32_t local_err = 0u;
 
+    // L1-blocked 16x16 transpose of phi[b0..b1, 0..n_bf) -> phi_t[0..n_bf, b0..b1)
+    for (uint32_t gb = b0; gb < b1; gb += 16u) {
+        const uint32_t ge = (gb + 16u < b1) ? (gb + 16u) : b1;
+        for (uint32_t mb = 0u; mb < n_bf; mb += 16u) {
+            const uint32_t me = (mb + 16u < n_bf) ? (mb + 16u) : n_bf;
+            for (uint32_t g = gb; g < ge; g++) {
+                const float *src = ctx->phi + (size_t)g * n_bf;
+                for (uint32_t mu = mb; mu < me; mu++) {
+                    ctx->phi_t[(size_t)mu * ctx->b_cnt + g] = src[mu];
+                }
+            }
+        }
+    }
+
     for (uint32_t g = b0; g < b1; g++) {
         const float wg = ctx->grid_xyzw[4u * (ctx->g_base + g) + 3u];
         const float *ph = ctx->phi + (size_t)g * n_bf;
         const float *ug = ctx->U + (size_t)g * n_bf;
         float *wrow = ctx->W + (size_t)g * n_bf;
 
-        double rho = 0.0;
-        for (uint32_t mu = 0u; mu < n_bf; mu++) {
-            rho += (double)ph[mu] * (double)ug[mu];
-            ctx->phi_t[(size_t)mu * ctx->b_cnt + g] = ph[mu];
-        }
-        if (!isfinite(rho)) {
-            local_err |= 1u;
-            for (uint32_t mu = 0u; mu < n_bf; mu++) wrow[mu] = 0.0f;
-            continue;
-        }
-        if (rho > 0.0) ne_sum += (double)wg * rho;
-        if (rho <= rtol) {
-            for (uint32_t mu = 0u; mu < n_bf; mu++) wrow[mu] = 0.0f;
-            continue;
-        }
-
         if (!is_pbe) {
+            float32x4_t vrho = vdupq_n_f32(0.0f);
+            uint32_t mu = 0u;
+            for (; mu + 4u <= n_bf; mu += 4u) {
+                vrho = vfmaq_f32(vrho, vld1q_f32(ph + mu), vld1q_f32(ug + mu));
+            }
+            double rho = (double)vaddvq_f32(vrho);
+            for (; mu < n_bf; mu++) rho += (double)ph[mu] * (double)ug[mu];
+            if (!isfinite(rho)) {
+                local_err |= 1u;
+                memset(wrow, 0, (size_t)n_bf * sizeof(float));
+                continue;
+            }
+            if (rho > 0.0) ne_sum += (double)wg * rho;
+            if (rho <= rtol) {
+                memset(wrow, 0, (size_t)n_bf * sizeof(float));
+                continue;
+            }
             double fxc = 0.0, vr = 0.0;
             xc_lda_vwn5_f64(rho, &fxc, &vr);
             if (!isfinite(fxc) || !isfinite(vr)) local_err |= 1u;
             exc_sum += (double)wg * fxc;
             const float fac = (float)(0.5 * (double)wg * vr);
-            for (uint32_t mu = 0u; mu < n_bf; mu++) wrow[mu] = fac * ph[mu];
+            const float32x4_t vfac = vdupq_n_f32(fac);
+            mu = 0u;
+            for (; mu + 4u <= n_bf; mu += 4u) {
+                vst1q_f32(wrow + mu, vmulq_f32(vfac, vld1q_f32(ph + mu)));
+            }
+            for (; mu < n_bf; mu++) wrow[mu] = fac * ph[mu];
         } else {
             const float *gx = ctx->gx + (size_t)g * n_bf;
             const float *gy = ctx->gy + (size_t)g * n_bf;
             const float *gz = ctx->gz + (size_t)g * n_bf;
-            double drx = 0.0, dry = 0.0, drz = 0.0;
-            for (uint32_t mu = 0u; mu < n_bf; mu++) {
+            float32x4_t vrho = vdupq_n_f32(0.0f);
+            float32x4_t vdx = vdupq_n_f32(0.0f);
+            float32x4_t vdy = vdupq_n_f32(0.0f);
+            float32x4_t vdz = vdupq_n_f32(0.0f);
+            uint32_t mu = 0u;
+            for (; mu + 4u <= n_bf; mu += 4u) {
+                const float32x4_t vu = vld1q_f32(ug + mu);
+                vrho = vfmaq_f32(vrho, vld1q_f32(ph + mu), vu);
+                vdx = vfmaq_f32(vdx, vld1q_f32(gx + mu), vu);
+                vdy = vfmaq_f32(vdy, vld1q_f32(gy + mu), vu);
+                vdz = vfmaq_f32(vdz, vld1q_f32(gz + mu), vu);
+            }
+            double rho = (double)vaddvq_f32(vrho);
+            double drx = (double)vaddvq_f32(vdx);
+            double dry = (double)vaddvq_f32(vdy);
+            double drz = (double)vaddvq_f32(vdz);
+            for (; mu < n_bf; mu++) {
                 const double u = (double)ug[mu];
+                rho += (double)ph[mu] * u;
                 drx += (double)gx[mu] * u;
                 dry += (double)gy[mu] * u;
                 drz += (double)gz[mu] * u;
+            }
+            if (!isfinite(rho)) {
+                local_err |= 1u;
+                memset(wrow, 0, (size_t)n_bf * sizeof(float));
+                continue;
+            }
+            if (rho > 0.0) ne_sum += (double)wg * rho;
+            if (rho <= rtol) {
+                memset(wrow, 0, (size_t)n_bf * sizeof(float));
+                continue;
             }
             drx *= 2.0;
             dry *= 2.0;
@@ -3046,7 +3439,7 @@ static void dft_xc_weight_part(void *vctx, uint32_t part)
             const double gamma = drx * drx + dry * dry + drz * drz;
             if (!isfinite(gamma)) {
                 local_err |= 1u;
-                for (uint32_t mu = 0u; mu < n_bf; mu++) wrow[mu] = 0.0f;
+                memset(wrow, 0, (size_t)n_bf * sizeof(float));
                 continue;
             }
             double fxc = 0.0, vr = 0.0, vg = 0.0;
@@ -3059,7 +3452,7 @@ static void dft_xc_weight_part(void *vctx, uint32_t part)
             const float fgx = (float)(2.0 * (double)wg * vg * drx);
             const float fgy = (float)(2.0 * (double)wg * vg * dry);
             const float fgz = (float)(2.0 * (double)wg * vg * drz);
-            uint32_t mu = 0u;
+            mu = 0u;
             const float32x4_t vfr = vdupq_n_f32(fr);
             const float32x4_t vfgx = vdupq_n_f32(fgx);
             const float32x4_t vfgy = vdupq_n_f32(fgy);

@@ -358,6 +358,48 @@ static NSString *chem_metal_source_part1(void)
         "    return df_two_sum(p, e);\n"
         "}\n"
         "\n"
+        "static inline float2 df_two_prod(float a, float b) {\n"
+        "    float p = a * b;\n"
+        "    return float2(p, fma(a, b, -p));\n"
+        "}\n"
+        "\n"
+        "static inline float2 df_mul_f(float2 a, float b) {\n"
+        "    float p = a.x * b;\n"
+        "    float e = fma(a.x, b, -p) + a.y * b;\n"
+        "    return df_two_sum(p, e);\n"
+        "}\n"
+        "\n"
+        "static inline float2 df_sub(float2 a, float2 b) {\n"
+        "    return df_add(a, float2(-b.x, -b.y));\n"
+        "}\n"
+        "\n"
+        "static inline float2 df_div(float2 a, float2 b) {\n"
+        "    float q1 = a.x / b.x;\n"
+        "    float2 r = df_sub(a, df_mul_f(b, q1));\n"
+        "    float q2 = r.x / b.x;\n"
+        "    r = df_sub(r, df_mul_f(b, q2));\n"
+        "    float q3 = r.x / b.x;\n"
+        "    return df_add_f(df_two_sum(q1, q2), q3);\n"
+        "}\n"
+        "\n"
+        "static inline float2 df_sqrt(float2 a) {\n"
+        "    if (a.x <= 0.0f) return float2(0.0f, 0.0f);\n"
+        "    float s0 = sqrt(a.x);\n"
+        "    float2 diff = df_sub(a, df_two_prod(s0, s0));\n"
+        "    return df_two_sum(s0, (diff.x + diff.y) / (2.0f * s0));\n"
+        "}\n"
+        "\n"
+        "static inline float2 df_hypot(float2 a, float2 b) {\n"
+        "    float aa = fabs(a.x), bb = fabs(b.x);\n"
+        "    if (aa == 0.0f && bb == 0.0f) return float2(0.0f, 0.0f);\n"
+        "    float2 hi = (aa >= bb) ? a : b;\n"
+        "    float2 lo = (aa >= bb) ? b : a;\n"
+        "    if (hi.x < 0.0f) hi = float2(-hi.x, -hi.y);\n"
+        "    if (lo.x < 0.0f) lo = float2(-lo.x, -lo.y);\n"
+        "    float2 r = df_div(lo, hi);\n"
+        "    return df_mul(hi, df_sqrt(df_add_f(df_mul(r, r), 1.0f)));\n"
+        "}\n"
+        "\n"
         "static inline float2 df_from_u32(uint v) {\n"
         "    return df_two_sum(float(v & 0xffff0000u), float(v & 0x0000ffffu));\n"
         "}\n"
@@ -398,7 +440,7 @@ static NSString *chem_metal_source_part1(void)
         "    }\n"
         "    float isq_hi = 1.0f / sqrt(T);\n"
         "    float isq_lo = 0.5f * isq_hi * fma(-(T * isq_hi), isq_hi, 1.0f);\n"
-        "    float2 cur = df_two_sum(isq_hi, isq_lo);\n"
+        "    float2 cur = df_two_sum(isq_hi * 1099511627776.0f, isq_lo * 1099511627776.0f);\n"
         "\n"
         "    float it_hi = 1.0f / T;\n"
         "    float it_lo = fma(-T, it_hi, 1.0f) * it_hi;\n"
@@ -407,9 +449,170 @@ static NSString *chem_metal_source_part1(void)
         "    for (uint m = 0u; m <= m_max; m++) {\n"
         "        float2 cm = float2(k_asym_hi[m], k_asym_lo[m]);\n"
         "        float2 v = df_mul(cm, cur);\n"
-        "        out[m] = v.x + v.y;\n"
+        "        out[m] = (v.x + v.y) * 9.09494701772928237915e-13f;\n"
         "        if (m < m_max) cur = df_mul(cur, inv_t);\n"
         "    }\n"
+        "}\n"
+        "\n"
+        "// Zero-array register-only Boys F_0..F_2 (m_max <= 2) for s/p 1e kernel.\n"
+        "static inline void chem_boys_eval_le2(uint m_max, float T,\n"
+        "                                      constant float *btab,\n"
+        "                                      thread float &f0, thread float &f1,\n"
+        "                                      thread float &f2) {\n"
+        "    f0 = 0.0f; f1 = 0.0f; f2 = 0.0f;\n"
+        "    if (T < CHEM_BOYS_T_ASYM_F) {\n"
+        "        float x = T * 4.0f;\n"
+        "        uint row = uint(x + 0.5f);\n"
+        "        if (row >= CHEM_BOYS_GRID_N) row = CHEM_BOYS_GRID_N - 1u;\n"
+        "        float h = T - 0.25f * float(row);\n"
+        "        constant float *r = btab + row * CHEM_BOYS_COLS;\n"
+        "        float t0 = r[m_max], t1 = r[m_max + 1u], t2 = r[m_max + 2u];\n"
+        "        float t3 = r[m_max + 3u], t4 = r[m_max + 4u], t5 = r[m_max + 5u];\n"
+        "        float fm = t5 * (1.0f / 120.0f);\n"
+        "        fm = fma(-h, fm, t4 * (1.0f / 24.0f));\n"
+        "        fm = fma(-h, fm, t3 * (1.0f / 6.0f));\n"
+        "        fm = fma(-h, fm, t2 * 0.5f);\n"
+        "        fm = fma(-h, fm, t1);\n"
+        "        fm = fma(-h, fm, t0);\n"
+        "        if (m_max == 0u) { f0 = fm; return; }\n"
+        "        float emt = exp(-T);\n"
+        "        float two_t = 2.0f * T;\n"
+        "        if (m_max == 1u) {\n"
+        "            f1 = fm;\n"
+        "            f0 = fma(two_t, f1, emt);\n"
+        "            return;\n"
+        "        }\n"
+        "        f2 = fm;\n"
+        "        f1 = fma(two_t, f2, emt) * (1.0f / 3.0f);\n"
+        "        f0 = fma(two_t, f1, emt);\n"
+        "        return;\n"
+        "    }\n"
+        "    if (T > 1.0e30f) {\n"
+        "        f0 = k_asym_hi[0] / sqrt(T);\n"
+        "        return;\n"
+        "    }\n"
+        "    float isq_hi = rsqrt(T);\n"
+        "    float isq_lo = 0.5f * isq_hi * fma(-(T * isq_hi), isq_hi, 1.0f);\n"
+        "    float2 cur = df_two_sum(isq_hi * 1099511627776.0f, isq_lo * 1099511627776.0f);\n"
+        "    float it_hi = 1.0f / T;\n"
+        "    float it_lo = fma(-T, it_hi, 1.0f) * it_hi;\n"
+        "    float2 inv_t = df_two_sum(it_hi, it_lo);\n"
+        "    const float usc = 9.09494701772928237915e-13f;\n"
+        "    float2 v0 = df_mul(float2(k_asym_hi[0], k_asym_lo[0]), cur);\n"
+        "    f0 = (v0.x + v0.y) * usc;\n"
+        "    if (m_max >= 1u) {\n"
+        "        cur = df_mul(cur, inv_t);\n"
+        "        float2 v1 = df_mul(float2(k_asym_hi[1], k_asym_lo[1]), cur);\n"
+        "        f1 = (v1.x + v1.y) * usc;\n"
+        "    }\n"
+        "    if (m_max >= 2u) {\n"
+        "        cur = df_mul(cur, inv_t);\n"
+        "        float2 v2 = df_mul(float2(k_asym_hi[2], k_asym_lo[2]), cur);\n"
+        "        f2 = (v2.x + v2.y) * usc;\n"
+        "    }\n"
+        "}\n"
+        "\n"
+        "// Zero-array register-only Boys F_0..F_4 (m_max <= 4) for s/p ERI & Fock.\n"
+        "static inline void chem_boys_eval_le4(uint m_max, float T,\n"
+        "                                      constant float *btab,\n"
+        "                                      thread float &f0, thread float &f1,\n"
+        "                                      thread float &f2, thread float &f3,\n"
+        "                                      thread float &f4) {\n"
+        "    f0 = 0.0f; f1 = 0.0f; f2 = 0.0f; f3 = 0.0f; f4 = 0.0f;\n"
+        "    if (T < CHEM_BOYS_T_ASYM_F) {\n"
+        "        float x = T * 4.0f;\n"
+        "        uint row = uint(x + 0.5f);\n"
+        "        if (row >= CHEM_BOYS_GRID_N) row = CHEM_BOYS_GRID_N - 1u;\n"
+        "        float h = T - 0.25f * float(row);\n"
+        "        constant float *r = btab + row * CHEM_BOYS_COLS;\n"
+        "        float t0 = r[m_max], t1 = r[m_max + 1u], t2 = r[m_max + 2u];\n"
+        "        float t3 = r[m_max + 3u], t4 = r[m_max + 4u], t5 = r[m_max + 5u];\n"
+        "        float fm = t5 * (1.0f / 120.0f);\n"
+        "        fm = fma(-h, fm, t4 * (1.0f / 24.0f));\n"
+        "        fm = fma(-h, fm, t3 * (1.0f / 6.0f));\n"
+        "        fm = fma(-h, fm, t2 * 0.5f);\n"
+        "        fm = fma(-h, fm, t1);\n"
+        "        fm = fma(-h, fm, t0);\n"
+        "        if (m_max == 0u) { f0 = fm; return; }\n"
+        "        float emt = exp(-T);\n"
+        "        float two_t = 2.0f * T;\n"
+        "        if (m_max == 4u) {\n"
+        "            f4 = fm;\n"
+        "            f3 = fma(two_t, f4, emt) * (1.0f / 7.0f);\n"
+        "            f2 = fma(two_t, f3, emt) * (1.0f / 5.0f);\n"
+        "            f1 = fma(two_t, f2, emt) * (1.0f / 3.0f);\n"
+        "            f0 = fma(two_t, f1, emt);\n"
+        "        } else if (m_max == 3u) {\n"
+        "            f3 = fm;\n"
+        "            f2 = fma(two_t, f3, emt) * (1.0f / 5.0f);\n"
+        "            f1 = fma(two_t, f2, emt) * (1.0f / 3.0f);\n"
+        "            f0 = fma(two_t, f1, emt);\n"
+        "        } else if (m_max == 2u) {\n"
+        "            f2 = fm;\n"
+        "            f1 = fma(two_t, f2, emt) * (1.0f / 3.0f);\n"
+        "            f0 = fma(two_t, f1, emt);\n"
+        "        } else {\n"
+        "            f1 = fm;\n"
+        "            f0 = fma(two_t, f1, emt);\n"
+        "        }\n"
+        "        return;\n"
+        "    }\n"
+        "    if (T > 1.0e30f) {\n"
+        "        f0 = k_asym_hi[0] / sqrt(T);\n"
+        "        return;\n"
+        "    }\n"
+        "    float isq_hi = rsqrt(T);\n"
+        "    float isq_lo = 0.5f * isq_hi * fma(-(T * isq_hi), isq_hi, 1.0f);\n"
+        "    float2 cur = df_two_sum(isq_hi * 1099511627776.0f, isq_lo * 1099511627776.0f);\n"
+        "    float it_hi = 1.0f / T;\n"
+        "    float it_lo = fma(-T, it_hi, 1.0f) * it_hi;\n"
+        "    float2 inv_t = df_two_sum(it_hi, it_lo);\n"
+        "    const float usc = 9.09494701772928237915e-13f;\n"
+        "    float2 v = df_mul(float2(k_asym_hi[0], k_asym_lo[0]), cur);\n"
+        "    f0 = (v.x + v.y) * usc;\n"
+        "    if (m_max >= 1u) { cur = df_mul(cur, inv_t); v = df_mul(float2(k_asym_hi[1], k_asym_lo[1]), cur); f1 = (v.x + v.y) * usc; }\n"
+        "    if (m_max >= 2u) { cur = df_mul(cur, inv_t); v = df_mul(float2(k_asym_hi[2], k_asym_lo[2]), cur); f2 = (v.x + v.y) * usc; }\n"
+        "    if (m_max >= 3u) { cur = df_mul(cur, inv_t); v = df_mul(float2(k_asym_hi[3], k_asym_lo[3]), cur); f3 = (v.x + v.y) * usc; }\n"
+        "    if (m_max >= 4u) { cur = df_mul(cur, inv_t); v = df_mul(float2(k_asym_hi[4], k_asym_lo[4]), cur); f4 = (v.x + v.y) * usc; }\n"
+        "}\n"
+        "\n"
+        "// Closed-form zero-array scalar Hermite contraction for l_tot <= 4.\n"
+        "static inline float eval_eri_le4_gpu(\n"
+        "    float r0, float r1, float r2, float r3, float r4, float pqx, float pqy,\n"
+        "    float pqz, float wx0, float wx1, float wx2, float wx3, float wx4,\n"
+        "    float wy0, float wy1, float wy2, float wy3, float wy4, float wz0,\n"
+        "    float wz1, float wz2, float wz3, float wz4) {\n"
+        "    float x2 = pqx * pqx;\n"
+        "    float ax0 = wx0;\n"
+        "    float ax1 = fma(pqx, wx1, wx2);\n"
+        "    float ax2 = fma(x2, wx2, fma(3.0f * pqx, wx3, 3.0f * wx4));\n"
+        "    float ax3 = fma(x2 * pqx, wx3, 6.0f * x2 * wx4);\n"
+        "    float ax4 = (x2 * x2) * wx4;\n"
+        "    float b0 = fma(ax0, r0, fma(ax1, r1, fma(ax2, r2, fma(ax3, r3, ax4 * r4))));\n"
+        "    float b1 = fma(ax0, r1, fma(ax1, r2, fma(ax2, r3, ax3 * r4)));\n"
+        "    float b2 = fma(ax0, r2, fma(ax1, r3, ax2 * r4));\n"
+        "    float b3 = fma(ax0, r3, ax1 * r4);\n"
+        "    float b4 = ax0 * r4;\n"
+        "\n"
+        "    float y2 = pqy * pqy;\n"
+        "    float ay0 = wy0;\n"
+        "    float ay1 = fma(pqy, wy1, wy2);\n"
+        "    float ay2 = fma(y2, wy2, fma(3.0f * pqy, wy3, 3.0f * wy4));\n"
+        "    float ay3 = fma(y2 * pqy, wy3, 6.0f * y2 * wy4);\n"
+        "    float ay4 = (y2 * y2) * wy4;\n"
+        "    float c0 = fma(ay0, b0, fma(ay1, b1, fma(ay2, b2, fma(ay3, b3, ay4 * b4))));\n"
+        "    float c1 = fma(ay0, b1, fma(ay1, b2, fma(ay2, b3, ay3 * b4)));\n"
+        "    float c2 = fma(ay0, b2, fma(ay1, b3, ay2 * b4));\n"
+        "    float c3 = fma(ay0, b3, ay1 * b4);\n"
+        "    float c4 = ay0 * b4;\n"
+        "\n"
+        "    float z2 = pqz * pqz;\n"
+        "    float az0 = wz0;\n"
+        "    float az1 = fma(pqz, wz1, wz2);\n"
+        "    float az2 = fma(z2, wz2, fma(3.0f * pqz, wz3, 3.0f * wz4));\n"
+        "    float az3 = fma(z2 * pqz, wz3, 6.0f * z2 * wz4);\n"
+        "    float az4 = (z2 * z2) * wz4;\n"
+        "    return fma(az0, c0, fma(az1, c1, fma(az2, c2, fma(az3, c3, az4 * c4))));\n"
         "}\n"
         "\n"
         "static inline void build_e1d_gpu(uint la, uint lb, float pa, float pb,\n"
@@ -726,6 +929,7 @@ static NSString *chem_metal_source_part1(void)
         "\n"
         "    if (tid == 0u) {\n"
         "        uint run_bf = 0u;\n"
+        "        uint max_l = 0u;\n"
         "        for (uint s = 0u; s < P.n_shells; s++) {\n"
         "            uint L = shell_meta[4u * s + 0u];\n"
         "            uint poff = shell_meta[4u * s + 1u];\n"
@@ -737,6 +941,7 @@ static NSString *chem_metal_source_part1(void)
         "                bfoff != run_bf || nc > P.n_bf - run_bf) {\n"
         "                le |= 2u;\n"
         "            } else {\n"
+        "                if (L > max_l) max_l = L;\n"
         "                for (uint c = 0u; c < nc; c++) {\n"
         "                    bf_shell[run_bf + c] = s;\n"
         "                    bf_comp[run_bf + c] = c;\n"
@@ -745,6 +950,7 @@ static NSString *chem_metal_source_part1(void)
         "            }\n"
         "        }\n"
         "        if (run_bf != P.n_bf) le |= 2u;\n"
+        "        atomic_store_explicit(err_buf + 1u, max_l, memory_order_relaxed);\n"
         "\n"
         "        if (P.check_atom_pairs != 0u) {\n"
         "            float2 en = float2(0.0f, 0.0f);\n"
@@ -775,6 +981,22 @@ static NSString *chem_metal_source_part1(void)
         "\n"
         "    if (le != 0u) atomic_fetch_or_explicit(err_buf, le, memory_order_relaxed);\n"
         "    (void)tg_err;\n"
+        "}\n"
+        "\n"
+        "kernel void chem_prep_sp_ind(device const uint *err_buf [[buffer(0)]],\n"
+        "                             device uint *ind_buf [[buffer(1)]],\n"
+        "                             constant uint4 &grid_sz [[buffer(2)]],\n"
+        "                             uint gid [[thread_position_in_grid]]) {\n"
+        "    if (gid > 0u) return;\n"
+        "    uint ok = (err_buf[0] == 0u) ? 1u : 0u;\n"
+        "    uint is_sp = (ok != 0u && err_buf[1] <= 1u) ? 1u : 0u;\n"
+        "    uint is_gen = (ok != 0u && err_buf[1] > 1u) ? 1u : 0u;\n"
+        "    ind_buf[0] = is_sp ? grid_sz.x : 0u;\n"
+        "    ind_buf[1] = is_sp ? grid_sz.y : 0u;\n"
+        "    ind_buf[2] = is_sp ? grid_sz.z : 0u;\n"
+        "    ind_buf[3] = is_gen ? grid_sz.x : 0u;\n"
+        "    ind_buf[4] = is_gen ? grid_sz.y : 0u;\n"
+        "    ind_buf[5] = is_gen ? grid_sz.z : 0u;\n"
         "}\n"
         "\n"
         "kernel void chem_check_f32_buf(device const float *buf [[buffer(0)]],\n"
@@ -905,11 +1127,12 @@ static NSString *chem_metal_source_part1(void)
         "            float cc_k = ca * cb * kab;\n"
         "            if (cc_k == 0.0f) continue;\n"
         "\n"
-        "            float px = (alpha * ax + beta * bx) * inv_g;\n"
-        "            float py = (alpha * ay + beta * by) * inv_g;\n"
-        "            float pz = (alpha * az + beta * bz) * inv_g;\n"
-        "            float pax = px - ax, pay = py - ay, paz = pz - az;\n"
-        "            float pbx = px - bx, pby = py - by, pbz = pz - bz;\n"
+        "            float px = (ax == bx) ? ax : ((alpha * ax + beta * bx) * inv_g);\n"
+        "            float py = (ay == by) ? ay : ((alpha * ay + beta * by) * inv_g);\n"
+        "            float pz = (az == bz) ? az : ((alpha * az + beta * bz) * inv_g);\n"
+        "            float fb = beta * inv_g, fa = alpha * inv_g;\n"
+        "            float pax = fb * (bx - ax), pay = fb * (by - ay), paz = fb * (bz - az);\n"
+        "            float pbx = -fa * (bx - ax), pby = -fa * (by - ay), pbz = -fa * (bz - az);\n"
         "            float p_inv = 0.5f * inv_g;\n"
         "\n"
         "            float pi_g = CHEM_PI_F * inv_g;\n"
@@ -1022,6 +1245,273 @@ static NSString *chem_metal_source_part1(void)
         "    if (le != 0u) atomic_fetch_or_explicit(err_buf, le, memory_order_relaxed);\n"
         "}\n"
         "\n"
+        "// Zero-stack-spill register-only 1-electron S/T/V kernel for s/p shells (L <= 1).\n"
+        "kernel void chem_one_electron_sp_f32(\n"
+        "    device const float *atom_xyzq [[buffer(0)]],\n"
+        "    device const float *shell_geom [[buffer(1)]],\n"
+        "    device const uint *shell_meta [[buffer(2)]],\n"
+        "    device const float *prim_data [[buffer(3)]],\n"
+        "    constant float *btab [[buffer(4)]],\n"
+        "    device float *s_out [[buffer(5)]],\n"
+        "    device float *t_out [[buffer(6)]],\n"
+        "    device float *v_out [[buffer(7)]],\n"
+        "    device atomic_uint *err_buf [[buffer(8)]],\n"
+        "    constant Gpu1eP &P [[buffer(9)]],\n"
+        "    uint2 gid [[thread_position_in_grid]]) {\n"
+        "    uint sa = gid.y;\n"
+        "    uint sb = gid.x;\n"
+        "    if (sa >= P.n_shells || sb >= P.n_shells || sb < sa) return;\n"
+        "\n"
+        "    uint la = shell_meta[4u * sa + 0u];\n"
+        "    uint pa_off = shell_meta[4u * sa + 1u];\n"
+        "    uint na_p = shell_meta[4u * sa + 2u];\n"
+        "    uint bfa = shell_meta[4u * sa + 3u];\n"
+        "    uint nca = (la == 0u) ? 1u : 3u;\n"
+        "    if (bfa + nca <= P.row_start || bfa >= P.row_end) return;\n"
+        "\n"
+        "    uint lb = shell_meta[4u * sb + 0u];\n"
+        "    uint pb_off = shell_meta[4u * sb + 1u];\n"
+        "    uint nb_p = shell_meta[4u * sb + 2u];\n"
+        "    uint bfb = shell_meta[4u * sb + 3u];\n"
+        "    uint ncb = (lb == 0u) ? 1u : 3u;\n"
+        "\n"
+        "    float ax = shell_geom[4u * sa + 0u], ay = shell_geom[4u * sa + 1u], az = shell_geom[4u * sa + 2u];\n"
+        "    float bx = shell_geom[4u * sb + 0u], by = shell_geom[4u * sb + 1u], bz = shell_geom[4u * sb + 2u];\n"
+        "    float dx_ab = ax - bx, dy_ab = ay - by, dz_ab = az - bz;\n"
+        "    float r2_ab = dx_ab * dx_ab + dy_ab * dy_ab + dz_ab * dz_ab;\n"
+        "\n"
+        "    if (la == 0u && lb == 0u) {\n"
+        "        float2 s0 = float2(0.0f, 0.0f), t0 = float2(0.0f, 0.0f), v0 = float2(0.0f, 0.0f);\n"
+        "        for (uint ip = 0u; ip < na_p; ip++) {\n"
+        "            float al = prim_data[2u * (pa_off + ip) + 0u];\n"
+        "            float ca = prim_data[2u * (pa_off + ip) + 1u];\n"
+        "            for (uint jp = 0u; jp < nb_p; jp++) {\n"
+        "                float be = prim_data[2u * (pb_off + jp) + 0u];\n"
+        "                float cb = prim_data[2u * (pb_off + jp) + 1u];\n"
+        "                float g = al + be;\n"
+        "                float inv_g = 1.0f / g;\n"
+        "                float mu = al * be * inv_g;\n"
+        "                float cck = ca * cb * exp(-mu * r2_ab);\n"
+        "                if (cck == 0.0f) continue;\n"
+        "                float px = (ax == bx) ? ax : ((al * ax + be * bx) * inv_g);\n"
+        "                float py = (ay == by) ? ay : ((al * ay + be * by) * inv_g);\n"
+        "                float pz = (az == bz) ? az : ((al * az + be * bz) * inv_g);\n"
+        "                float pi_g = CHEM_PI_F * inv_g;\n"
+        "                float pref_st = cck * pi_g * sqrt(pi_g);\n"
+        "                float pref_v = cck * (2.0f * CHEM_PI_F * inv_g);\n"
+        "                s0 = df_add_f(s0, pref_st);\n"
+        "                t0 = df_add_f(t0, pref_st * mu * (3.0f - 2.0f * mu * r2_ab));\n"
+        "                float2 rv = float2(0.0f, 0.0f);\n"
+        "                for (uint at = 0u; at < P.n_atoms; at++) {\n"
+        "                    float zc = atom_xyzq[4u * at + 3u];\n"
+        "                    if (zc == 0.0f) continue;\n"
+        "                    float pcx = px - atom_xyzq[4u * at + 0u];\n"
+        "                    float pcy = py - atom_xyzq[4u * at + 1u];\n"
+        "                    float pcz = pz - atom_xyzq[4u * at + 2u];\n"
+        "                    float T = g * (pcx * pcx + pcy * pcy + pcz * pcz);\n"
+        "                    float f0, f1, f2;\n"
+        "                    chem_boys_eval_le2(0u, T, btab, f0, f1, f2);\n"
+        "                    rv = df_add_f(rv, -zc * f0);\n"
+        "                }\n"
+        "                v0 = df_add(v0, float2(pref_v * rv.x, pref_v * rv.y));\n"
+        "            }\n"
+        "        }\n"
+        "        float sv = s0.x + s0.y, tv = t0.x + t0.y, vv = v0.x + v0.y;\n"
+        "        if (!isfinite(sv) || !isfinite(tv) || !isfinite(vv)) {\n"
+        "            atomic_fetch_or_explicit(err_buf, 1u, memory_order_relaxed);\n"
+        "        }\n"
+        "        uint up = bfa * P.n_bf + bfb;\n"
+        "        s_out[up] = sv; t_out[up] = tv; v_out[up] = vv;\n"
+        "        if (P.mirror_lower != 0u && bfb > bfa) {\n"
+        "            uint lo = bfb * P.n_bf + bfa;\n"
+        "            s_out[lo] = sv; t_out[lo] = tv; v_out[lo] = vv;\n"
+        "        }\n"
+        "        return;\n"
+        "    }\n"
+        "\n"
+        "    float2 s_blk[9], t_blk[9], v_blk[9];\n"
+        "    for (uint k = 0u; k < 9u; k++) {\n"
+        "        s_blk[k] = float2(0.0f, 0.0f);\n"
+        "        t_blk[k] = float2(0.0f, 0.0f);\n"
+        "        v_blk[k] = float2(0.0f, 0.0f);\n"
+        "    }\n"
+        "    uint lsum = la + lb;\n"
+        "    for (uint ip = 0u; ip < na_p; ip++) {\n"
+        "        float al = prim_data[2u * (pa_off + ip) + 0u];\n"
+        "        float ca = prim_data[2u * (pa_off + ip) + 1u];\n"
+        "        for (uint jp = 0u; jp < nb_p; jp++) {\n"
+        "            float be = prim_data[2u * (pb_off + jp) + 0u];\n"
+        "            float cb = prim_data[2u * (pb_off + jp) + 1u];\n"
+        "            float g = al + be;\n"
+        "            float inv_g = 1.0f / g;\n"
+        "            float p_inv = 0.5f * inv_g;\n"
+        "            float cck = ca * cb * exp(-(al * be * inv_g) * r2_ab);\n"
+        "            if (cck == 0.0f) continue;\n"
+        "            float px = (ax == bx) ? ax : ((al * ax + be * bx) * inv_g);\n"
+        "            float py = (ay == by) ? ay : ((al * ay + be * by) * inv_g);\n"
+        "            float pz = (az == bz) ? az : ((al * az + be * bz) * inv_g);\n"
+        "            float fb = be * inv_g, fa = al * inv_g;\n"
+        "            float pax = fb * (bx - ax), pay = fb * (by - ay), paz = fb * (bz - az);\n"
+        "            float pbx = -fa * (bx - ax), pby = -fa * (by - ay), pbz = -fa * (bz - az);\n"
+        "            float pi_g = CHEM_PI_F * inv_g;\n"
+        "            float pref_st = cck * pi_g * sqrt(pi_g);\n"
+        "            float pref_v = cck * (2.0f * CHEM_PI_F * inv_g);\n"
+        "            float m2g = -2.0f * g;\n"
+        "            float g2_4 = 4.0f * g * g;\n"
+        "            float m2b2 = -2.0f * be * be;\n"
+        "\n"
+        "            // 1D overlap & kinetic terms for i, j in {0, 1}\n"
+        "            float tx00 = fma(m2b2, fma(pbx, pbx, p_inv), be);\n"
+        "            float ty00 = fma(m2b2, fma(pby, pby, p_inv), be);\n"
+        "            float tz00 = fma(m2b2, fma(pbz, pbz, p_inv), be);\n"
+        "\n"
+        "            if (lsum == 1u) {\n"
+        "                float2 r000 = float2(0.0f, 0.0f), r100 = float2(0.0f, 0.0f);\n"
+        "                float2 r010 = float2(0.0f, 0.0f), r001 = float2(0.0f, 0.0f);\n"
+        "                for (uint at = 0u; at < P.n_atoms; at++) {\n"
+        "                    float zc = atom_xyzq[4u * at + 3u];\n"
+        "                    if (zc == 0.0f) continue;\n"
+        "                    float pcx = px - atom_xyzq[4u * at + 0u];\n"
+        "                    float pcy = py - atom_xyzq[4u * at + 1u];\n"
+        "                    float pcz = pz - atom_xyzq[4u * at + 2u];\n"
+        "                    float T = g * (pcx * pcx + pcy * pcy + pcz * pcz);\n"
+        "                    float f0, f1, f2;\n"
+        "                    chem_boys_eval_le2(1u, T, btab, f0, f1, f2);\n"
+        "                    float sc = -zc;\n"
+        "                    float w1 = sc * (m2g * f1);\n"
+        "                    r000 = df_add_f(r000, sc * f0);\n"
+        "                    r100 = df_add_f(r100, w1 * pcx);\n"
+        "                    r010 = df_add_f(r010, w1 * pcy);\n"
+        "                    r001 = df_add_f(r001, w1 * pcz);\n"
+        "                }\n"
+        "                float R0 = r000.x + r000.y, Rx = r100.x + r100.y;\n"
+        "                float Ry = r010.x + r010.y, Rz = r001.x + r001.y;\n"
+        "                if (la == 1u) {\n"
+        "                    float tx10 = fma(m2b2, fma(pax, fma(pbx, pbx, p_inv), 2.0f * p_inv * pbx), be * pax);\n"
+        "                    float ty10 = fma(m2b2, fma(pay, fma(pby, pby, p_inv), 2.0f * p_inv * pby), be * pay);\n"
+        "                    float tz10 = fma(m2b2, fma(paz, fma(pbz, pbz, p_inv), 2.0f * p_inv * pbz), be * paz);\n"
+        "                    s_blk[0] = df_add_f(s_blk[0], pref_st * pax);\n"
+        "                    s_blk[1] = df_add_f(s_blk[1], pref_st * pay);\n"
+        "                    s_blk[2] = df_add_f(s_blk[2], pref_st * paz);\n"
+        "                    t_blk[0] = df_add_f(t_blk[0], pref_st * (tx10 + pax * (ty00 + tz00)));\n"
+        "                    t_blk[1] = df_add_f(t_blk[1], pref_st * (ty10 + pay * (tx00 + tz00)));\n"
+        "                    t_blk[2] = df_add_f(t_blk[2], pref_st * (tz10 + paz * (tx00 + ty00)));\n"
+        "                    v_blk[0] = df_add_f(v_blk[0], pref_v * fma(pax, R0, p_inv * Rx));\n"
+        "                    v_blk[1] = df_add_f(v_blk[1], pref_v * fma(pay, R0, p_inv * Ry));\n"
+        "                    v_blk[2] = df_add_f(v_blk[2], pref_v * fma(paz, R0, p_inv * Rz));\n"
+        "                } else {\n"
+        "                    float tx01 = fma(m2b2, pbx * fma(pbx, pbx, 3.0f * p_inv), 3.0f * be * pbx);\n"
+        "                    float ty01 = fma(m2b2, pby * fma(pby, pby, 3.0f * p_inv), 3.0f * be * pby);\n"
+        "                    float tz01 = fma(m2b2, pbz * fma(pbz, pbz, 3.0f * p_inv), 3.0f * be * pbz);\n"
+        "                    s_blk[0] = df_add_f(s_blk[0], pref_st * pbx);\n"
+        "                    s_blk[1] = df_add_f(s_blk[1], pref_st * pby);\n"
+        "                    s_blk[2] = df_add_f(s_blk[2], pref_st * pbz);\n"
+        "                    t_blk[0] = df_add_f(t_blk[0], pref_st * (tx01 + pbx * (ty00 + tz00)));\n"
+        "                    t_blk[1] = df_add_f(t_blk[1], pref_st * (ty01 + pby * (tx00 + tz00)));\n"
+        "                    t_blk[2] = df_add_f(t_blk[2], pref_st * (tz01 + pbz * (tx00 + ty00)));\n"
+        "                    v_blk[0] = df_add_f(v_blk[0], pref_v * fma(pbx, R0, p_inv * Rx));\n"
+        "                    v_blk[1] = df_add_f(v_blk[1], pref_v * fma(pby, R0, p_inv * Ry));\n"
+        "                    v_blk[2] = df_add_f(v_blk[2], pref_v * fma(pbz, R0, p_inv * Rz));\n"
+        "                }\n"
+        "            } else {\n"
+        "                // la == 1 && lb == 1 (p-p shell pair, 10 scalar Hermite R registers)\n"
+        "                float2 r000 = float2(0.0f, 0.0f), r100 = float2(0.0f, 0.0f);\n"
+        "                float2 r010 = float2(0.0f, 0.0f), r001 = float2(0.0f, 0.0f);\n"
+        "                float2 r200 = float2(0.0f, 0.0f), r020 = float2(0.0f, 0.0f);\n"
+        "                float2 r002 = float2(0.0f, 0.0f), r110 = float2(0.0f, 0.0f);\n"
+        "                float2 r101 = float2(0.0f, 0.0f), r011 = float2(0.0f, 0.0f);\n"
+        "                for (uint at = 0u; at < P.n_atoms; at++) {\n"
+        "                    float zc = atom_xyzq[4u * at + 3u];\n"
+        "                    if (zc == 0.0f) continue;\n"
+        "                    float pcx = px - atom_xyzq[4u * at + 0u];\n"
+        "                    float pcy = py - atom_xyzq[4u * at + 1u];\n"
+        "                    float pcz = pz - atom_xyzq[4u * at + 2u];\n"
+        "                    float T = g * (pcx * pcx + pcy * pcy + pcz * pcz);\n"
+        "                    float f0, f1, f2;\n"
+        "                    chem_boys_eval_le2(2u, T, btab, f0, f1, f2);\n"
+        "                    float sc = -zc;\n"
+        "                    float w1 = sc * (m2g * f1);\n"
+        "                    float w2 = sc * (g2_4 * f2);\n"
+        "                    r000 = df_add_f(r000, sc * f0);\n"
+        "                    r100 = df_add_f(r100, w1 * pcx);\n"
+        "                    r010 = df_add_f(r010, w1 * pcy);\n"
+        "                    r001 = df_add_f(r001, w1 * pcz);\n"
+        "                    r200 = df_add_f(r200, fma(w2, pcx * pcx, w1));\n"
+        "                    r020 = df_add_f(r020, fma(w2, pcy * pcy, w1));\n"
+        "                    r002 = df_add_f(r002, fma(w2, pcz * pcz, w1));\n"
+        "                    r110 = df_add_f(r110, w2 * pcx * pcy);\n"
+        "                    r101 = df_add_f(r101, w2 * pcx * pcz);\n"
+        "                    r011 = df_add_f(r011, w2 * pcy * pcz);\n"
+        "                }\n"
+        "                float R0 = r000.x + r000.y, Rx = r100.x + r100.y;\n"
+        "                float Ry = r010.x + r010.y, Rz = r001.x + r001.y;\n"
+        "                float Rxx = r200.x + r200.y, Ryy = r020.x + r020.y, Rzz = r002.x + r002.y;\n"
+        "                float Rxy = r110.x + r110.y, Rxz = r101.x + r101.y, Ryz = r011.x + r011.y;\n"
+        "                float sx11 = fma(pax, pbx, p_inv), sy11 = fma(pay, pby, p_inv), sz11 = fma(paz, pbz, p_inv);\n"
+        "                float tx10 = fma(m2b2, fma(pax, fma(pbx, pbx, p_inv), 2.0f * p_inv * pbx), be * pax);\n"
+        "                float ty10 = fma(m2b2, fma(pay, fma(pby, pby, p_inv), 2.0f * p_inv * pby), be * pay);\n"
+        "                float tz10 = fma(m2b2, fma(paz, fma(pbz, pbz, p_inv), 2.0f * p_inv * pbz), be * paz);\n"
+        "                float tx01 = fma(m2b2, pbx * fma(pbx, pbx, 3.0f * p_inv), 3.0f * be * pbx);\n"
+        "                float ty01 = fma(m2b2, pby * fma(pby, pby, 3.0f * p_inv), 3.0f * be * pby);\n"
+        "                float tz01 = fma(m2b2, pbz * fma(pbz, pbz, 3.0f * p_inv), 3.0f * be * pbz);\n"
+        "                float tx11 = fma(m2b2, fma(pax * pbx, fma(pbx, pbx, 3.0f * p_inv), 3.0f * p_inv * fma(pbx, pbx, p_inv)), 3.0f * be * sx11);\n"
+        "                float ty11 = fma(m2b2, fma(pay * pby, fma(pby, pby, 3.0f * p_inv), 3.0f * p_inv * fma(pby, pby, p_inv)), 3.0f * be * sy11);\n"
+        "                float tz11 = fma(m2b2, fma(paz * pbz, fma(pbz, pbz, 3.0f * p_inv), 3.0f * p_inv * fma(pbz, pbz, p_inv)), 3.0f * be * sz11);\n"
+        "                float pi2 = p_inv * p_inv;\n"
+        "                // 9 components (xx, xy, xz, yx, yy, yz, zx, zy, zz)\n"
+        "                s_blk[0] = df_add_f(s_blk[0], pref_st * sx11);\n"
+        "                s_blk[1] = df_add_f(s_blk[1], pref_st * (pax * pby));\n"
+        "                s_blk[2] = df_add_f(s_blk[2], pref_st * (pax * pbz));\n"
+        "                s_blk[3] = df_add_f(s_blk[3], pref_st * (pay * pbx));\n"
+        "                s_blk[4] = df_add_f(s_blk[4], pref_st * sy11);\n"
+        "                s_blk[5] = df_add_f(s_blk[5], pref_st * (pay * pbz));\n"
+        "                s_blk[6] = df_add_f(s_blk[6], pref_st * (paz * pbx));\n"
+        "                s_blk[7] = df_add_f(s_blk[7], pref_st * (paz * pby));\n"
+        "                s_blk[8] = df_add_f(s_blk[8], pref_st * sz11);\n"
+        "                t_blk[0] = df_add_f(t_blk[0], pref_st * (tx11 + sx11 * (ty00 + tz00)));\n"
+        "                t_blk[1] = df_add_f(t_blk[1], pref_st * (tx10 * pby + pax * ty01 + pax * pby * tz00));\n"
+        "                t_blk[2] = df_add_f(t_blk[2], pref_st * (tx10 * pbz + pax * pbz * ty00 + pax * tz01));\n"
+        "                t_blk[3] = df_add_f(t_blk[3], pref_st * (tx01 * pay + pbx * ty10 + pbx * pay * tz00));\n"
+        "                t_blk[4] = df_add_f(t_blk[4], pref_st * (ty11 + sy11 * (tx00 + tz00)));\n"
+        "                t_blk[5] = df_add_f(t_blk[5], pref_st * (tx00 * pay * pbz + ty10 * pbz + pay * tz01));\n"
+        "                t_blk[6] = df_add_f(t_blk[6], pref_st * (tx01 * paz + pbx * paz * ty00 + pbx * tz10));\n"
+        "                t_blk[7] = df_add_f(t_blk[7], pref_st * (tx00 * pby * paz + ty01 * paz + pby * tz10));\n"
+        "                t_blk[8] = df_add_f(t_blk[8], pref_st * (tz11 + sz11 * (tx00 + ty00)));\n"
+        "                v_blk[0] = df_add_f(v_blk[0], pref_v * fma(sx11, R0, fma((pax + pbx) * p_inv, Rx, pi2 * Rxx)));\n"
+        "                v_blk[1] = df_add_f(v_blk[1], pref_v * fma(pax * pby, R0, fma(p_inv * pby, Rx, fma(pax * p_inv, Ry, pi2 * Rxy))));\n"
+        "                v_blk[2] = df_add_f(v_blk[2], pref_v * fma(pax * pbz, R0, fma(p_inv * pbz, Rx, fma(pax * p_inv, Rz, pi2 * Rxz))));\n"
+        "                v_blk[3] = df_add_f(v_blk[3], pref_v * fma(pay * pbx, R0, fma(p_inv * pbx, Ry, fma(pay * p_inv, Rx, pi2 * Rxy))));\n"
+        "                v_blk[4] = df_add_f(v_blk[4], pref_v * fma(sy11, R0, fma((pay + pby) * p_inv, Ry, pi2 * Ryy)));\n"
+        "                v_blk[5] = df_add_f(v_blk[5], pref_v * fma(pay * pbz, R0, fma(p_inv * pbz, Ry, fma(pay * p_inv, Rz, pi2 * Ryz))));\n"
+        "                v_blk[6] = df_add_f(v_blk[6], pref_v * fma(paz * pbx, R0, fma(p_inv * pbx, Rz, fma(paz * p_inv, Rx, pi2 * Rxz))));\n"
+        "                v_blk[7] = df_add_f(v_blk[7], pref_v * fma(paz * pby, R0, fma(p_inv * pby, Rz, fma(paz * p_inv, Ry, pi2 * Ryz))));\n"
+        "                v_blk[8] = df_add_f(v_blk[8], pref_v * fma(sz11, R0, fma((paz + pbz) * p_inv, Rz, pi2 * Rzz)));\n"
+        "            }\n"
+        "        }\n"
+        "    }\n"
+        "    uint le = 0u;\n"
+        "    for (uint ia = 0u; ia < nca; ia++) {\n"
+        "        uint mu = bfa + ia;\n"
+        "        if (mu < P.row_start || mu >= P.row_end) continue;\n"
+        "        for (uint ib = 0u; ib < ncb; ib++) {\n"
+        "            uint nu = bfb + ib;\n"
+        "            if (nu < mu) continue;\n"
+        "            uint k = ia * ncb + ib;\n"
+        "            float sv = s_blk[k].x + s_blk[k].y;\n"
+        "            float tv = t_blk[k].x + t_blk[k].y;\n"
+        "            float vv = v_blk[k].x + v_blk[k].y;\n"
+        "            if (!isfinite(sv) || !isfinite(tv) || !isfinite(vv)) le |= 1u;\n"
+        "            uint up = mu * P.n_bf + nu;\n"
+        "            s_out[up] = sv; t_out[up] = tv; v_out[up] = vv;\n"
+        "            if (P.mirror_lower != 0u && nu > mu) {\n"
+        "                uint lo = nu * P.n_bf + mu;\n"
+        "                s_out[lo] = sv; t_out[lo] = tv; v_out[lo] = vv;\n"
+        "            }\n"
+        "        }\n"
+        "    }\n"
+        "    if (le != 0u) atomic_fetch_or_explicit(err_buf, le, memory_order_relaxed);\n"
+        "}\n"
+        "\n"
         "// ---------------------------------------------------------------------------\n"
         "// Core 4-Center ERI & Pillar 2 Batched ERI / Schwarz Screening\n"
         "// ---------------------------------------------------------------------------\n"
@@ -1064,29 +1554,32 @@ static NSString *chem_metal_source_part1(void)
         "            float c_b = prims[2u * (pb_off + jp) + 1u];\n"
         "            float gp = al + be;\n"
         "            float inv_gp = 1.0f / gp;\n"
-        "            float cc_ab = c_a * c_b * exp(-(al * be * inv_gp) * r2_ab);\n"
+        "            float mr2_ab = (al * be * inv_gp) * r2_ab;\n"
+        "            if (mr2_ab > 28.0f) continue;\n"
+        "            float cc_ab = c_a * c_b * exp(-mr2_ab);\n"
         "            if (cc_ab == 0.0f) continue;\n"
         "\n"
-        "            float px = (al * ax + be * bx) * inv_gp;\n"
-        "            float py = (al * ay + be * by) * inv_gp;\n"
-        "            float pz = (al * az + be * bz) * inv_gp;\n"
+        "            float px = (ax == bx) ? ax : ((al * ax + be * bx) * inv_gp);\n"
+        "            float py = (ay == by) ? ay : ((al * ay + be * by) * inv_gp);\n"
+        "            float pz = (az == bz) ? az : ((al * az + be * bz) * inv_gp);\n"
+        "            float fb_p = be * inv_gp, fa_p = al * inv_gp;\n"
         "            float Ex_ab[5], Ey_ab[5], Ez_ab[5];\n"
         "            if (lx_ab == 0u) Ex_ab[0] = 1.0f;\n"
         "            else {\n"
         "                float E[3][3][5];\n"
-        "                build_e1d_gpu(lxa, lxb, px - ax, px - bx, 0.5f * inv_gp, E);\n"
+        "                build_e1d_gpu(lxa, lxb, fb_p * (bx - ax), -fa_p * (bx - ax), 0.5f * inv_gp, E);\n"
         "                for (uint t = 0u; t <= lx_ab; t++) Ex_ab[t] = E[lxa][lxb][t];\n"
         "            }\n"
         "            if (ly_ab == 0u) Ey_ab[0] = 1.0f;\n"
         "            else {\n"
         "                float E[3][3][5];\n"
-        "                build_e1d_gpu(lya, lyb, py - ay, py - by, 0.5f * inv_gp, E);\n"
+        "                build_e1d_gpu(lya, lyb, fb_p * (by - ay), -fa_p * (by - ay), 0.5f * inv_gp, E);\n"
         "                for (uint u = 0u; u <= ly_ab; u++) Ey_ab[u] = E[lya][lyb][u];\n"
         "            }\n"
         "            if (lz_ab == 0u) Ez_ab[0] = 1.0f;\n"
         "            else {\n"
         "                float E[3][3][5];\n"
-        "                build_e1d_gpu(lza, lzb, pz - az, pz - bz, 0.5f * inv_gp, E);\n"
+        "                build_e1d_gpu(lza, lzb, fb_p * (bz - az), -fa_p * (bz - az), 0.5f * inv_gp, E);\n"
         "                for (uint v = 0u; v <= lz_ab; v++) Ez_ab[v] = E[lza][lzb][v];\n"
         "            }\n"
         "\n"
@@ -1098,12 +1591,15 @@ static NSString *chem_metal_source_part1(void)
         "                    float c_d = prims[2u * (pd_off + lp) + 1u];\n"
         "                    float gq = ga + de;\n"
         "                    float inv_gq = 1.0f / gq;\n"
-        "                    float cc_cd = c_c * c_d * exp(-(ga * de * inv_gq) * r2_cd);\n"
+        "                    float mr2_cd = (ga * de * inv_gq) * r2_cd;\n"
+        "                    if (mr2_cd > 28.0f) continue;\n"
+        "                    float cc_cd = c_c * c_d * exp(-mr2_cd);\n"
         "                    if (cc_cd == 0.0f) continue;\n"
         "\n"
-        "                    float qx = (ga * cx + de * dx) * inv_gq;\n"
-        "                    float qy = (ga * cy + de * dy) * inv_gq;\n"
-        "                    float qz = (ga * cz + de * dz) * inv_gq;\n"
+        "                    float qx = (cx == dx) ? cx : ((ga * cx + de * dx) * inv_gq);\n"
+        "                    float qy = (cy == dy) ? cy : ((ga * cy + de * dy) * inv_gq);\n"
+        "                    float qz = (cz == dz) ? cz : ((ga * cz + de * dz) * inv_gq);\n"
+        "                    float fd_q = de * inv_gq, fc_q = ga * inv_gq;\n"
         "                    float gsum = gp + gq;\n"
         "                    float rho = (gp * gq) / gsum;\n"
         "                    float pqx = px - qx, pqy = py - qy, pqz = pz - qz;\n"
@@ -1122,19 +1618,19 @@ static NSString *chem_metal_source_part1(void)
         "                    if (lx_cd == 0u) Ex_cd[0] = 1.0f;\n"
         "                    else {\n"
         "                        float E[3][3][5];\n"
-        "                        build_e1d_gpu(lxc, lxd, qx - cx, qx - dx, 0.5f * inv_gq, E);\n"
+        "                        build_e1d_gpu(lxc, lxd, fd_q * (dx - cx), -fc_q * (dx - cx), 0.5f * inv_gq, E);\n"
         "                        for (uint t = 0u; t <= lx_cd; t++) Ex_cd[t] = E[lxc][lxd][t];\n"
         "                    }\n"
         "                    if (ly_cd == 0u) Ey_cd[0] = 1.0f;\n"
         "                    else {\n"
         "                        float E[3][3][5];\n"
-        "                        build_e1d_gpu(lyc, lyd, qy - cy, qy - dy, 0.5f * inv_gq, E);\n"
+        "                        build_e1d_gpu(lyc, lyd, fd_q * (dy - cy), -fc_q * (dy - cy), 0.5f * inv_gq, E);\n"
         "                        for (uint u = 0u; u <= ly_cd; u++) Ey_cd[u] = E[lyc][lyd][u];\n"
         "                    }\n"
         "                    if (lz_cd == 0u) Ez_cd[0] = 1.0f;\n"
         "                    else {\n"
         "                        float E[3][3][5];\n"
-        "                        build_e1d_gpu(lzc, lzd, qz - cz, qz - dz, 0.5f * inv_gq, E);\n"
+        "                        build_e1d_gpu(lzc, lzd, fd_q * (dz - cz), -fc_q * (dz - cz), 0.5f * inv_gq, E);\n"
         "                        for (uint v = 0u; v <= lz_cd; v++) Ez_cd[v] = E[lzc][lzd][v];\n"
         "                    }\n"
         "\n"
@@ -1375,7 +1871,7 @@ static NSString *chem_metal_source_part2(void)
         "    device const float *prims [[buffer(2)]],\n"
         "    device const uint *bf_shell [[buffer(3)]],\n"
         "    device const uint *bf_comp [[buffer(4)]],\n"
-        "    device const GpuBfPair *sym_pairs [[buffer(5)]],\n"
+        "    device GpuBfPair *sym_pairs [[buffer(5)]],\n"
         "    device const uint *counts_in [[buffer(6)]],\n"
         "    device GpuPairPrim *pp_out [[buffer(7)]],\n"
         "    device atomic_uint *err_buf [[buffer(8)]],\n"
@@ -1407,10 +1903,14 @@ static NSString *chem_metal_source_part2(void)
         "            float c_b = prims[2u * (pb_off + jp) + 1u];\n"
         "            float g = al + be;\n"
         "            float inv_g = 1.0f / g;\n"
-        "            float cck = c_a * c_b * exp(-(al * be * inv_g) * r2);\n"
-        "            float px = (al * ax + be * bx) * inv_g;\n"
-        "            float py = (al * ay + be * by) * inv_g;\n"
-        "            float pz = (al * az + be * bz) * inv_g;\n"
+        "            float mr2 = (al * be * inv_g) * r2;\n"
+        "            if (mr2 > 28.0f) continue;\n"
+        "            float cck = c_a * c_b * exp(-mr2);\n"
+        "            if (cck == 0.0f) continue;\n"
+        "            float px = (ax == bx) ? ax : ((al * ax + be * bx) * inv_g);\n"
+        "            float py = (ay == by) ? ay : ((al * ay + be * by) * inv_g);\n"
+        "            float pz = (az == bz) ? az : ((al * az + be * bz) * inv_g);\n"
+        "            float fb = be * inv_g, fa = al * inv_g;\n"
         "            GpuPairPrim pp;\n"
         "            pp.gamma = g;\n"
         "            pp.px = px;\n"
@@ -1425,24 +1925,25 @@ static NSString *chem_metal_source_part2(void)
         "            if (lx == 0u) pp.Ex[0] = 1.0f;\n"
         "            else {\n"
         "                float E[3][3][5];\n"
-        "                build_e1d_gpu(lxa, lxb, px - ax, px - bx, 0.5f * inv_g, E);\n"
+        "                build_e1d_gpu(lxa, lxb, fb * (bx - ax), -fa * (bx - ax), 0.5f * inv_g, E);\n"
         "                for (uint t = 0u; t <= lx; t++) pp.Ex[t] = E[lxa][lxb][t];\n"
         "            }\n"
         "            if (ly == 0u) pp.Ey[0] = 1.0f;\n"
         "            else {\n"
         "                float E[3][3][5];\n"
-        "                build_e1d_gpu(lya, lyb, py - ay, py - by, 0.5f * inv_g, E);\n"
+        "                build_e1d_gpu(lya, lyb, fb * (by - ay), -fa * (by - ay), 0.5f * inv_g, E);\n"
         "                for (uint u = 0u; u <= ly; u++) pp.Ey[u] = E[lya][lyb][u];\n"
         "            }\n"
         "            if (lz == 0u) pp.Ez[0] = 1.0f;\n"
         "            else {\n"
         "                float E[3][3][5];\n"
-        "                build_e1d_gpu(lza, lzb, pz - az, pz - bz, 0.5f * inv_g, E);\n"
+        "                build_e1d_gpu(lza, lzb, fb * (bz - az), -fa * (bz - az), 0.5f * inv_g, E);\n"
         "                for (uint v = 0u; v <= lz; v++) pp.Ez[v] = E[lza][lzb][v];\n"
         "            }\n"
         "            pp_out[dst++] = pp;\n"
         "        }\n"
         "    }\n"
+        "    sym_pairs[gid].n_prim = uchar(dst - bp.prim_off);\n"
         "}\n"
         "\n"
         "kernel void chem_fock_update_psym(\n"
@@ -1549,7 +2050,243 @@ static NSString *chem_metal_source_part2(void)
         "    return (acc.x + acc.y) * (pa.ncart_ab * pb.ncart_ab);\n"
         "}\n"
         "\n"
-        "// 1 simdgroup (32 lanes) per upper-triangle output pair (mu, nu) with\n"
+        "static inline float eval_precomp_pair_sp_gpu(\n"
+        "    GpuBfPair pa, GpuBfPair pb, device const GpuPairPrim *pp_buf,\n"
+        "    constant float *btab) {\n"
+        "    uint na = uint(pa.n_prim), nb = uint(pb.n_prim);\n"
+        "    uint lx_a = uint(pa.lx), ly_a = uint(pa.ly), lz_a = uint(pa.lz);\n"
+        "    uint lx_b = uint(pb.lx), ly_b = uint(pb.ly), lz_b = uint(pb.lz);\n"
+        "    uint l_tot = lx_a + lx_b + ly_a + ly_b + lz_a + lz_b;\n"
+        "    float2 acc = float2(0.0f, 0.0f);\n"
+        "    if (l_tot == 0u) {\n"
+        "        for (uint i = 0u; i < na; i++) {\n"
+        "            GpuPairPrim bi = pp_buf[pa.prim_off + i];\n"
+        "            if (bi.cc_k == 0.0f) continue;\n"
+        "            for (uint j = 0u; j < nb; j++) {\n"
+        "                GpuPairPrim kj = pp_buf[pb.prim_off + j];\n"
+        "                if (kj.cc_k == 0.0f) continue;\n"
+        "                float gsum = bi.gamma + kj.gamma;\n"
+        "                float rho = (bi.gamma * kj.gamma) / gsum;\n"
+        "                float pqx = bi.px - kj.px, pqy = bi.py - kj.py, pqz = bi.pz - kj.pz;\n"
+        "                float T = rho * (pqx * pqx + pqy * pqy + pqz * pqz);\n"
+        "                float f0, f1, f2, f3, f4;\n"
+        "                chem_boys_eval_le4(0u, T, btab, f0, f1, f2, f3, f4);\n"
+        "                float pref = (CHEM_TWO_PI_5_2_F / (bi.gamma * kj.gamma * sqrt(gsum))) *\n"
+        "                             (bi.cc_k * kj.cc_k);\n"
+        "                acc = df_add_f(acc, pref * f0);\n"
+        "            }\n"
+        "        }\n"
+        "        return (acc.x + acc.y) * (pa.ncart_ab * pb.ncart_ab);\n"
+        "    }\n"
+        "    for (uint i = 0u; i < na; i++) {\n"
+        "        GpuPairPrim bi = pp_buf[pa.prim_off + i];\n"
+        "        if (bi.cc_k == 0.0f) continue;\n"
+        "        float ex0 = bi.Ex[0], ex1 = (lx_a >= 1u) ? bi.Ex[1] : 0.0f, ex2 = (lx_a >= 2u) ? bi.Ex[2] : 0.0f;\n"
+        "        float ey0 = bi.Ey[0], ey1 = (ly_a >= 1u) ? bi.Ey[1] : 0.0f, ey2 = (ly_a >= 2u) ? bi.Ey[2] : 0.0f;\n"
+        "        float ez0 = bi.Ez[0], ez1 = (lz_a >= 1u) ? bi.Ez[1] : 0.0f, ez2 = (lz_a >= 2u) ? bi.Ez[2] : 0.0f;\n"
+        "        for (uint j = 0u; j < nb; j++) {\n"
+        "            GpuPairPrim kj = pp_buf[pb.prim_off + j];\n"
+        "            if (kj.cc_k == 0.0f) continue;\n"
+        "            float gsum = bi.gamma + kj.gamma;\n"
+        "            float rho = (bi.gamma * kj.gamma) / gsum;\n"
+        "            float pqx = bi.px - kj.px, pqy = bi.py - kj.py, pqz = bi.pz - kj.pz;\n"
+        "            float T = rho * (pqx * pqx + pqy * pqy + pqz * pqz);\n"
+        "            float f0, f1, f2, f3, f4;\n"
+        "            chem_boys_eval_le4(l_tot, T, btab, f0, f1, f2, f3, f4);\n"
+        "            float m2r = -2.0f * rho;\n"
+        "            float p2 = m2r * m2r;\n"
+        "            float r0 = f0, r1 = m2r * f1, r2 = p2 * f2, r3 = (p2 * m2r) * f3, r4 = (p2 * p2) * f4;\n"
+        "            float fx0 = kj.Ex[0], fx1 = (lx_b >= 1u) ? -kj.Ex[1] : 0.0f, fx2 = (lx_b >= 2u) ? kj.Ex[2] : 0.0f;\n"
+        "            float fy0 = kj.Ey[0], fy1 = (ly_b >= 1u) ? -kj.Ey[1] : 0.0f, fy2 = (ly_b >= 2u) ? kj.Ey[2] : 0.0f;\n"
+        "            float fz0 = kj.Ez[0], fz1 = (lz_b >= 1u) ? -kj.Ez[1] : 0.0f, fz2 = (lz_b >= 2u) ? kj.Ez[2] : 0.0f;\n"
+        "            float val = eval_eri_le4_gpu(\n"
+        "                r0, r1, r2, r3, r4, pqx, pqy, pqz,\n"
+        "                ex0 * fx0, fma(ex1, fx0, ex0 * fx1), fma(ex2, fx0, fma(ex1, fx1, ex0 * fx2)), fma(ex2, fx1, ex1 * fx2), ex2 * fx2,\n"
+        "                ey0 * fy0, fma(ey1, fy0, ey0 * fy1), fma(ey2, fy0, fma(ey1, fy1, ey0 * fy2)), fma(ey2, fy1, ey1 * fy2), ey2 * fy2,\n"
+        "                ez0 * fz0, fma(ez1, fz0, ez0 * fz1), fma(ez2, fz0, fma(ez1, fz1, ez0 * fz2)), fma(ez2, fz1, ez1 * fz2), ez2 * fz2);\n"
+        "            float pref = (CHEM_TWO_PI_5_2_F / (bi.gamma * kj.gamma * sqrt(gsum))) *\n"
+        "                         (bi.cc_k * kj.cc_k);\n"
+        "            acc = df_add_f(acc, pref * val);\n"
+        "        }\n"
+        "    }\n"
+        "    return (acc.x + acc.y) * (pa.ncart_ab * pb.ncart_ab);\n"
+        "}\n"
+        "\n"
+        "kernel void chem_eri_precomp_sp_f32(\n"
+        "    device const GpuBfPair *sym_pairs [[buffer(0)]],\n"
+        "    device const GpuPairPrim *pp_buf [[buffer(1)]],\n"
+        "    device const uint *sym_map [[buffer(2)]],\n"
+        "    device const uint *quartets [[buffer(3)]],\n"
+        "    constant float *btab [[buffer(4)]],\n"
+        "    device float *eri_out [[buffer(5)]],\n"
+        "    device atomic_uint *err_buf [[buffer(6)]],\n"
+        "    constant GpuEriP &P [[buffer(7)]],\n"
+        "    uint gid [[thread_position_in_grid]]) {\n"
+        "    if (gid >= P.q_count) return;\n"
+        "    uint q = P.q_start + gid;\n"
+        "    uint a = quartets[4u * q + 0u], b = quartets[4u * q + 1u];\n"
+        "    uint c = quartets[4u * q + 2u], d = quartets[4u * q + 3u];\n"
+        "    if (a >= P.n_bf || b >= P.n_bf || c >= P.n_bf || d >= P.n_bf) {\n"
+        "        atomic_fetch_or_explicit(err_buf, 2u, memory_order_relaxed);\n"
+        "        return;\n"
+        "    }\n"
+        "    uint ia = sym_map[a * P.n_bf + b];\n"
+        "    uint ib = sym_map[c * P.n_bf + d];\n"
+        "    if (ia == 0xFFFFFFFFu || ib == 0xFFFFFFFFu) {\n"
+        "        eri_out[q] = 0.0f;\n"
+        "        return;\n"
+        "    }\n"
+        "    GpuBfPair pab = sym_pairs[ia];\n"
+        "    GpuBfPair pcd = sym_pairs[ib];\n"
+        "    if (P.use_schwarz != 0u && pab.q_bound * pcd.q_bound < P.schwarz_tol) {\n"
+        "        eri_out[q] = 0.0f;\n"
+        "        return;\n"
+        "    }\n"
+        "    float v = eval_precomp_pair_sp_gpu(pab, pcd, pp_buf, btab);\n"
+        "    if (!isfinite(v)) atomic_fetch_or_explicit(err_buf, 1u, memory_order_relaxed);\n"
+        "    eri_out[q] = v;\n"
+        "}\n"
+        "\n"
+        "kernel void chem_eri_precomp_gen_f32(\n"
+        "    device const GpuBfPair *sym_pairs [[buffer(0)]],\n"
+        "    device const GpuPairPrim *pp_buf [[buffer(1)]],\n"
+        "    device const uint *sym_map [[buffer(2)]],\n"
+        "    device const uint *quartets [[buffer(3)]],\n"
+        "    constant float *btab [[buffer(4)]],\n"
+        "    device float *eri_out [[buffer(5)]],\n"
+        "    device atomic_uint *err_buf [[buffer(6)]],\n"
+        "    constant GpuEriP &P [[buffer(7)]],\n"
+        "    uint gid [[thread_position_in_grid]]) {\n"
+        "    if (gid >= P.q_count) return;\n"
+        "    uint q = P.q_start + gid;\n"
+        "    uint a = quartets[4u * q + 0u], b = quartets[4u * q + 1u];\n"
+        "    uint c = quartets[4u * q + 2u], d = quartets[4u * q + 3u];\n"
+        "    if (a >= P.n_bf || b >= P.n_bf || c >= P.n_bf || d >= P.n_bf) {\n"
+        "        atomic_fetch_or_explicit(err_buf, 2u, memory_order_relaxed);\n"
+        "        return;\n"
+        "    }\n"
+        "    uint ia = sym_map[a * P.n_bf + b];\n"
+        "    uint ib = sym_map[c * P.n_bf + d];\n"
+        "    if (ia == 0xFFFFFFFFu || ib == 0xFFFFFFFFu) {\n"
+        "        eri_out[q] = 0.0f;\n"
+        "        return;\n"
+        "    }\n"
+        "    GpuBfPair pab = sym_pairs[ia];\n"
+        "    GpuBfPair pcd = sym_pairs[ib];\n"
+        "    if (P.use_schwarz != 0u && pab.q_bound * pcd.q_bound < P.schwarz_tol) {\n"
+        "        eri_out[q] = 0.0f;\n"
+        "        return;\n"
+        "    }\n"
+        "    float v = eval_precomp_pair_gpu(pab, pcd, pp_buf, btab);\n"
+        "    if (!isfinite(v)) atomic_fetch_or_explicit(err_buf, 1u, memory_order_relaxed);\n"
+        "    eri_out[q] = v;\n"
+        "}\n"
+        "\n"
+        "// Zero-stack-spill 1-simdgroup-per-pair direct J/K Fock kernel for s/p shells.\n"
+        "kernel void chem_fock_jk_sg_sp_f32(\n"
+        "    device const float *density [[buffer(0)]],\n"
+        "    device const float *p_sym [[buffer(1)]],\n"
+        "    device const GpuBfPair *sym_pairs [[buffer(2)]],\n"
+        "    device const GpuPairPrim *pp_buf [[buffer(3)]],\n"
+        "    device const uint *sym_map [[buffer(4)]],\n"
+        "    device const uint *row_off [[buffer(5)]],\n"
+        "    device const ushort *row_nbr [[buffer(6)]],\n"
+        "    device const uint *row_pidx [[buffer(7)]],\n"
+        "    device const float *row_q [[buffer(8)]],\n"
+        "    device const uint *counts_in [[buffer(9)]],\n"
+        "    constant float *btab [[buffer(10)]],\n"
+        "    device float *j_out [[buffer(11)]],\n"
+        "    device float *k_out [[buffer(12)]],\n"
+        "    device atomic_uint *err_buf [[buffer(13)]],\n"
+        "    constant GpuFockP &P [[buffer(14)]],\n"
+        "    uint tg_id [[threadgroup_position_in_grid]],\n"
+        "    uint sg_id [[simdgroup_index_in_threadgroup]],\n"
+        "    uint sg_lid [[thread_index_in_simdgroup]]) {\n"
+        "    uint err_v = 0u;\n"
+        "    if (sg_lid == 0u) err_v = atomic_load_explicit(err_buf, memory_order_relaxed);\n"
+        "    if (simd_broadcast(err_v, 0u) != 0u) return;\n"
+        "    uint n = P.n_bf;\n"
+        "    uint rows = P.row_end - P.row_start;\n"
+        "    uint total_pairs = rows * n - (rows * (2u * P.row_start + rows - 1u)) / 2u;\n"
+        "    uint pair_idx = tg_id * 8u + sg_id;\n"
+        "    if (pair_idx >= total_pairs) return;\n"
+        "    uint off0 = (P.row_start > 0u)\n"
+        "                    ? (P.row_start * n - (P.row_start * (P.row_start - 1u)) / 2u)\n"
+        "                    : 0u;\n"
+        "    uint gidx = off0 + pair_idx;\n"
+        "    float b_lin = float(2u * n + 1u);\n"
+        "    float disc = max(0.0f, b_lin * b_lin - 8.0f * float(gidx));\n"
+        "    uint mu = uint(0.5f * (b_lin - sqrt(disc)));\n"
+        "    if (mu >= n) mu = n - 1u;\n"
+        "    while (mu > 0u && mu * n - (mu * (mu - 1u)) / 2u > gidx) mu--;\n"
+        "    while (mu + 1u < n && (mu + 1u) * n - ((mu + 1u) * mu) / 2u <= gidx) mu++;\n"
+        "    uint row_base = mu * n - (mu * (mu - 1u)) / 2u;\n"
+        "    uint nu = mu + (gidx - row_base);\n"
+        "    uint n_sym = counts_in[0];\n"
+        "    float tol = P.schwarz_tol;\n"
+        "\n"
+        "    float2 j_acc = float2(0.0f, 0.0f);\n"
+        "    if (P.do_j != 0u) {\n"
+        "        uint bra_idx = sym_map[mu * n + nu];\n"
+        "        if (bra_idx != 0xFFFFFFFFu) {\n"
+        "            GpuBfPair pab = sym_pairs[bra_idx];\n"
+        "            float q_ab = pab.q_bound;\n"
+        "            for (uint ki = sg_lid; ki < n_sym; ki += 32u) {\n"
+        "                float pv = p_sym[ki];\n"
+        "                if (pv == 0.0f) continue;\n"
+        "                GpuBfPair pcd = sym_pairs[ki];\n"
+        "                float qp = q_ab * pcd.q_bound;\n"
+        "                if (tol > 0.0f && (qp < tol || qp * fabs(pv) < tol)) continue;\n"
+        "                float eri = eval_precomp_pair_sp_gpu(pab, pcd, pp_buf, btab);\n"
+        "                j_acc = df_add_f(j_acc, eri * pv);\n"
+        "            }\n"
+        "        }\n"
+        "        j_acc = simd_df_sum(j_acc);\n"
+        "    }\n"
+        "    float2 k_acc = float2(0.0f, 0.0f);\n"
+        "    if (P.do_k != 0u) {\n"
+        "        uint rb_mu = row_off[mu], re_mu = row_off[mu + 1u];\n"
+        "        uint rb_nu = row_off[nu], re_nu = row_off[nu + 1u];\n"
+        "        uint cnt_mu = re_mu - rb_mu;\n"
+        "        uint cnt_nu = re_nu - rb_nu;\n"
+        "        uint prod = cnt_mu * cnt_nu;\n"
+        "        for (uint idx = sg_lid; idx < prod; idx += 32u) {\n"
+        "            uint ia = rb_mu + (idx / cnt_nu);\n"
+        "            uint ib = rb_nu + (idx % cnt_nu);\n"
+        "            uint lam = uint(row_nbr[ia]);\n"
+        "            uint sig = uint(row_nbr[ib]);\n"
+        "            float pv = density[lam * n + sig];\n"
+        "            if (pv == 0.0f) continue;\n"
+        "            float qp = row_q[ia] * row_q[ib];\n"
+        "            if (tol > 0.0f && (qp < tol || qp * fabs(pv) < tol)) continue;\n"
+        "            GpuBfPair pml = sym_pairs[row_pidx[ia]];\n"
+        "            GpuBfPair pns = sym_pairs[row_pidx[ib]];\n"
+        "            float eri = eval_precomp_pair_sp_gpu(pml, pns, pp_buf, btab);\n"
+        "            k_acc = df_add_f(k_acc, eri * pv);\n"
+        "        }\n"
+        "        k_acc = simd_df_sum(k_acc);\n"
+        "    }\n"
+        "    if (sg_lid == 0u) {\n"
+        "        uint le = 0u;\n"
+        "        uint up = mu * n + nu;\n"
+        "        uint lo = nu * n + mu;\n"
+        "        if (P.do_j != 0u) {\n"
+        "            float jv = j_acc.x + j_acc.y;\n"
+        "            if (!isfinite(jv)) le |= 1u;\n"
+        "            j_out[up] = jv;\n"
+        "            if (P.mirror_lower != 0u && nu > mu) j_out[lo] = jv;\n"
+        "        }\n"
+        "        if (P.do_k != 0u) {\n"
+        "            float kv = k_acc.x + k_acc.y;\n"
+        "            if (!isfinite(kv)) le |= 1u;\n"
+        "            k_out[up] = kv;\n"
+        "            if (P.mirror_lower != 0u && nu > mu) k_out[lo] = kv;\n"
+        "        }\n"
+        "        if (le != 0u) atomic_fetch_or_explicit(err_buf, le, memory_order_relaxed);\n"
+        "    }\n"
+        "}\n"
+        "\n"
+        "// 1 simdgroup (32 threads) per upper-triangle output pair (mu, nu) with\n"
         "// mu in [row_start, row_end) and nu >= mu. TG size = 256 (8 simdgroups/TG).\n"
         "kernel void chem_fock_jk_sg_f32(\n"
         "    device const float *density [[buffer(0)]],\n"
@@ -1606,10 +2343,11 @@ static NSString *chem_metal_source_part2(void)
         "            GpuBfPair pab = sym_pairs[bra_idx];\n"
         "            float q_ab = pab.q_bound;\n"
         "            for (uint ki = sg_lid; ki < n_sym; ki += 32u) {\n"
-        "                GpuBfPair pcd = sym_pairs[ki];\n"
-        "                if (tol > 0.0f && q_ab * pcd.q_bound < tol) continue;\n"
         "                float pv = p_sym[ki];\n"
         "                if (pv == 0.0f) continue;\n"
+        "                GpuBfPair pcd = sym_pairs[ki];\n"
+        "                float qp = q_ab * pcd.q_bound;\n"
+        "                if (tol > 0.0f && (qp < tol || qp * fabs(pv) < tol)) continue;\n"
         "                float eri = eval_precomp_pair_gpu(pab, pcd, pp_buf, btab);\n"
         "                j_acc = df_add_f(j_acc, eri * pv);\n"
         "            }\n"
@@ -1627,11 +2365,12 @@ static NSString *chem_metal_source_part2(void)
         "        for (uint idx = sg_lid; idx < prod; idx += 32u) {\n"
         "            uint ia = rb_mu + (idx / cnt_nu);\n"
         "            uint ib = rb_nu + (idx % cnt_nu);\n"
-        "            if (tol > 0.0f && row_q[ia] * row_q[ib] < tol) continue;\n"
         "            uint lam = uint(row_nbr[ia]);\n"
         "            uint sig = uint(row_nbr[ib]);\n"
         "            float pv = density[lam * n + sig];\n"
         "            if (pv == 0.0f) continue;\n"
+        "            float qp = row_q[ia] * row_q[ib];\n"
+        "            if (tol > 0.0f && (qp < tol || qp * fabs(pv) < tol)) continue;\n"
         "            GpuBfPair pml = sym_pairs[row_pidx[ia]];\n"
         "            GpuBfPair pns = sym_pairs[row_pidx[ib]];\n"
         "            float eri = eval_precomp_pair_gpu(pml, pns, pp_buf, btab);\n"
@@ -1748,7 +2487,7 @@ static NSString *chem_metal_source_part2(void)
         "// & RHF-SCF + Pulay DIIS Kernels\n"
         "// ---------------------------------------------------------------------------\n"
         "\n"
-        "// 1-TG (256 threads) symmetric eigensolver for N <= 512.\n"
+        "// 1-TG (256 threads) 48-bit Householder + implicit QL symmetric eigensolver (N <= 512).\n"
         "// Input: symmetric A[N, N] in device memory (overwritten with orthonormal\n"
         "// eigenvectors in columns). Output: ascending eigenvalues w[N].\n"
         "// Scratch: QT[N, N] device buffer storing transposed Q during QL rotations.\n"
@@ -1759,12 +2498,14 @@ static NSString *chem_metal_source_part2(void)
         "    device atomic_uint *err_buf [[buffer(3)]],\n"
         "    constant uint &n_bf [[buffer(4)]],\n"
         "    uint tid [[thread_index_in_threadgroup]]) {\n"
-        "    threadgroup float tg_d[512];\n"
-        "    threadgroup float tg_e[512];\n"
+        "    threadgroup float2 tg_d[512];\n"
+        "    threadgroup float2 tg_e[512];\n"
         "    threadgroup float tg_v[512];\n"
         "    threadgroup float tg_p[512];\n"
         "    threadgroup float tg_red[256];\n"
-        "    threadgroup float tg_sc[8]; // 0:tau, 1:alpha, 2:c, 3:s, 4:flag\n"
+        "    threadgroup float2 tg_red2[256];\n"
+        "    threadgroup float2 tg_sc2[6]; // 0:g/tau, 1:s, 2:c, 3:p\n"
+        "    threadgroup uint tg_scu[4];   // 0:m, 1:early_break\n"
         "    threadgroup uint tg_perm[512];\n"
         "\n"
         "    if (atomic_load_explicit(err_buf, memory_order_relaxed) != 0u) return;\n"
@@ -1779,12 +2520,9 @@ static NSString *chem_metal_source_part2(void)
         "        return;\n"
         "    }\n"
         "\n"
-        "    // 1. Copy symmetric A to QT (we work on A in place for Householder,\n"
-        "    //    and store Q^T in QT). First initialize QT = I after tridiagonalization.\n"
-        "    // Householder tridiagonalization of symmetric A[0..n-1, 0..n-1]:\n"
+        "    // 1. Householder tridiagonalization of symmetric A[0..n-1, 0..n-1]:\n"
         "    for (uint k = 0u; k + 2u < n; k++) {\n"
         "        uint len = n - k - 1u;\n"
-        "        // Scale column k below diagonal to avoid overflow/underflow.\n"
         "        float lmax = 0.0f;\n"
         "        for (uint i = tid; i < len; i += 256u) {\n"
         "            float av = fabs(A[(k + 1u + i) * n + k]);\n"
@@ -1803,69 +2541,73 @@ static NSString *chem_metal_source_part2(void)
         "        }\n"
         "        if (scale == 0.0f) {\n"
         "            if (tid == 0u) {\n"
-        "                tg_e[k] = 0.0f;\n"
-        "                tg_d[k] = 0.0f; // store tau[k] temporarily in tg_d[k]\n"
+        "                tg_e[k] = float2(0.0f, 0.0f);\n"
+        "                tg_d[k] = float2(0.0f, 0.0f); // stash tau[k] temporarily\n"
         "            }\n"
         "            threadgroup_barrier(mem_flags::mem_threadgroup);\n"
         "            continue;\n"
         "        }\n"
         "        float inv_sc = 1.0f / scale;\n"
-        "        float lsum = 0.0f;\n"
+        "        float2 lsum = float2(0.0f, 0.0f);\n"
         "        for (uint i = tid; i < len; i += 256u) {\n"
         "            float x = A[(k + 1u + i) * n + k] * inv_sc;\n"
         "            tg_v[i] = x;\n"
-        "            lsum += x * x;\n"
+        "            lsum = df_add(lsum, df_two_prod(x, x));\n"
         "        }\n"
-        "        tg_red[tid] = lsum;\n"
+        "        tg_red2[tid] = lsum;\n"
         "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
         "        for (uint s = 128u; s > 0u; s >>= 1u) {\n"
-        "            if (tid < s) tg_red[tid] += tg_red[tid + s];\n"
+        "            if (tid < s) tg_red2[tid] = df_add(tg_red2[tid], tg_red2[tid + s]);\n"
         "            threadgroup_barrier(mem_flags::mem_threadgroup);\n"
         "        }\n"
         "        if (tid == 0u) {\n"
-        "            float h = tg_red[0];\n"
+        "            float2 h = tg_red2[0];\n"
         "            float f = tg_v[0];\n"
-        "            float g = (f >= 0.0f) ? -sqrt(h) : sqrt(h);\n"
-        "            tg_e[k] = scale * g;\n"
-        "            float v0 = f - g;\n"
-        "            tg_v[0] = v0;\n"
-        "            float hh = h - f * g; // 0.5 * ||v||^2\n"
-        "            float tau = (hh > 0.0f) ? (1.0f / hh) : 0.0f;\n"
-        "            tg_sc[0] = tau;\n"
-        "            tg_d[k] = tau; // stash tau[k] in tg_d[k]\n"
+        "            float2 sq = df_sqrt(h);\n"
+        "            float2 g = (f >= 0.0f) ? float2(-sq.x, -sq.y) : sq;\n"
+        "            tg_e[k] = df_mul_f(g, scale);\n"
+        "            float2 v0 = df_sub(float2(f, 0.0f), g);\n"
+        "            tg_v[0] = v0.x + v0.y;\n"
+        "            float2 hh = df_sub(h, df_mul_f(g, f));\n"
+        "            float2 tau2 = (hh.x > 0.0f) ? df_div(float2(1.0f, 0.0f), hh)\n"
+        "                                        : float2(0.0f, 0.0f);\n"
+        "            tg_sc2[0] = tau2;\n"
+        "            tg_d[k] = tau2; // stash tau[k]\n"
         "        }\n"
         "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
-        "        float tau = tg_sc[0];\n"
+        "        float2 tau2 = tg_sc2[0];\n"
         "\n"
         "        // Store Householder vector v back into A[k+1..n-1, k].\n"
         "        for (uint i = tid; i < len; i += 256u) {\n"
         "            A[(k + 1u + i) * n + k] = tg_v[i];\n"
         "        }\n"
         "\n"
-        "        // Compute p = tau * A_{k+1:, k+1:} * v (symmetric lower/full A).\n"
+        "        // Compute p = tau * A_{k+1:, k+1:} * v.\n"
         "        for (uint i = tid; i < len; i += 256u) {\n"
         "            uint row = k + 1u + i;\n"
-        "            float acc = 0.0f;\n"
+        "            float2 acc = float2(0.0f, 0.0f);\n"
         "            for (uint j = 0u; j < len; j++) {\n"
         "                uint col = k + 1u + j;\n"
         "                float aij = (row >= col) ? A[row * n + col] : A[col * n + row];\n"
-        "                acc = fma(aij, tg_v[j], acc);\n"
+        "                acc = df_add(acc, df_two_prod(aij, tg_v[j]));\n"
         "            }\n"
-        "            tg_p[i] = tau * acc;\n"
+        "            float2 pv = df_mul(tau2, acc);\n"
+        "            tg_p[i] = pv.x + pv.y;\n"
         "        }\n"
         "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
         "\n"
         "        // alpha = 0.5 * tau * (v^T * p)\n"
-        "        float ldot = 0.0f;\n"
-        "        for (uint i = tid; i < len; i += 256u) ldot += tg_v[i] * tg_p[i];\n"
-        "        tg_red[tid] = ldot;\n"
+        "        float2 ldot = float2(0.0f, 0.0f);\n"
+        "        for (uint i = tid; i < len; i += 256u) ldot = df_add(ldot, df_two_prod(tg_v[i], tg_p[i]));\n"
+        "        tg_red2[tid] = ldot;\n"
         "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
         "        for (uint s = 128u; s > 0u; s >>= 1u) {\n"
-        "            if (tid < s) tg_red[tid] += tg_red[tid + s];\n"
+        "            if (tid < s) tg_red2[tid] = df_add(tg_red2[tid], tg_red2[tid + s]);\n"
         "            threadgroup_barrier(mem_flags::mem_threadgroup);\n"
         "        }\n"
-        "        float alpha = 0.5f * tau * tg_red[0];\n"
-        "        for (uint i = tid; i < len; i += 256u) tg_p[i] -= alpha * tg_v[i];\n"
+        "        float2 al2 = df_mul_f(df_mul(tau2, tg_red2[0]), 0.5f);\n"
+        "        float alpha = al2.x + al2.y;\n"
+        "        for (uint i = tid; i < len; i += 256u) tg_p[i] = fma(-alpha, tg_v[i], tg_p[i]);\n"
         "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
         "\n"
         "        // Symmetric rank-2 update of lower triangle of A_{k+1:, k+1:}.\n"
@@ -1876,7 +2618,10 @@ static NSString *chem_metal_source_part2(void)
         "            if (j <= i) {\n"
         "                uint row = k + 1u + i;\n"
         "                uint col = k + 1u + j;\n"
-        "                A[row * n + col] -= tg_v[i] * tg_p[j] + tg_p[i] * tg_v[j];\n"
+        "                float2 cur = float2(A[row * n + col], 0.0f);\n"
+        "                cur = df_sub(cur, df_two_prod(tg_v[i], tg_p[j]));\n"
+        "                cur = df_sub(cur, df_two_prod(tg_p[i], tg_v[j]));\n"
+        "                A[row * n + col] = cur.x + cur.y;\n"
         "            }\n"
         "        }\n"
         "        threadgroup_barrier(mem_flags::mem_device);\n"
@@ -1884,16 +2629,16 @@ static NSString *chem_metal_source_part2(void)
         "\n"
         "    // Save diagonal & last subdiagonal, and save tau[0..n-3] into tg_p[0..n-3].\n"
         "    for (uint i = tid; i < n; i += 256u) {\n"
-        "        if (i + 2u < n) tg_p[i] = tg_d[i];\n"
+        "        if (i + 2u < n) tg_p[i] = tg_d[i].x + tg_d[i].y;\n"
         "        else tg_p[i] = 0.0f;\n"
         "    }\n"
         "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
         "    for (uint i = tid; i < n; i += 256u) {\n"
-        "        tg_d[i] = A[i * n + i];\n"
+        "        tg_d[i] = float2(A[i * n + i], 0.0f);\n"
         "    }\n"
         "    if (tid == 0u) {\n"
-        "        tg_e[n - 2u] = A[(n - 1u) * n + (n - 2u)];\n"
-        "        tg_e[n - 1u] = 0.0f;\n"
+        "        tg_e[n - 2u] = float2(A[(n - 1u) * n + (n - 2u)], 0.0f);\n"
+        "        tg_e[n - 1u] = float2(0.0f, 0.0f);\n"
         "    }\n"
         "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
         "\n"
@@ -1907,8 +2652,6 @@ static NSString *chem_metal_source_part2(void)
         "    threadgroup_barrier(mem_flags::mem_device);\n"
         "\n"
         "    // Backward Householder accumulation: Q = H_0 * H_1 * ... * H_{n-3}.\n"
-        "    // Since QT stores Q^T, Q <- (I - tau v v^T) Q means each row r of QT\n"
-        "    // (column r of Q) transforms by QT[r, k+1:] -= (tau * dot(QT[r, k+1:], v)) * v^T.\n"
         "    for (int ki = int(n) - 3; ki >= 0; ki--) {\n"
         "        uint k = uint(ki);\n"
         "        float tau = tg_p[k];\n"
@@ -1917,91 +2660,98 @@ static NSString *chem_metal_source_part2(void)
         "        for (uint i = tid; i < len; i += 256u) tg_v[i] = A[(k + 1u + i) * n + k];\n"
         "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
         "        for (uint r = k + 1u + tid; r < n; r += 256u) {\n"
-        "            float dot = 0.0f;\n"
+        "            float2 dot = float2(0.0f, 0.0f);\n"
         "            uint base = r * n + (k + 1u);\n"
-        "            for (uint i = 0u; i < len; i++) dot = fma(QT[base + i], tg_v[i], dot);\n"
-        "            float f = tau * dot;\n"
-        "            for (uint i = 0u; i < len; i++) QT[base + i] = fma(-f, tg_v[i], QT[base + i]);\n"
+        "            for (uint i = 0u; i < len; i++) dot = df_add(dot, df_two_prod(QT[base + i], tg_v[i]));\n"
+        "            float2 f2 = df_mul_f(dot, tau);\n"
+        "            for (uint i = 0u; i < len; i++) {\n"
+        "                float2 qn = df_sub(float2(QT[base + i], 0.0f), df_mul_f(f2, tg_v[i]));\n"
+        "                QT[base + i] = qn.x + qn.y;\n"
+        "            }\n"
         "        }\n"
         "        threadgroup_barrier(mem_flags::mem_device);\n"
         "    }\n"
         "\n"
-        "    // 3. Implicit Wilkinson-shifted QL (tql2) on (tg_d, tg_e) updating rows of QT.\n"
-        "    // Standard EISPACK/Wilkinson QL with parallel row updates in QT.\n"
+        "    // 3. 48-bit Implicit Wilkinson-shifted QL (tql2) updating rows of QT.\n"
         "    for (uint l = 0u; l < n; l++) {\n"
         "        uint iter = 0u;\n"
         "        for (;;) {\n"
         "            if (tid == 0u) {\n"
         "                uint m = l;\n"
+        "                float eps_def = (iter < 30u) ? 1.0e-11f : 1.0e-8f;\n"
         "                while (m + 1u < n) {\n"
-        "                    float dd = fabs(tg_d[m]) + fabs(tg_d[m + 1u]);\n"
-        "                    if (fabs(tg_e[m]) <= 1.1920929e-7f * dd) break;\n"
+        "                    float dd = fabs(tg_d[m].x) + fabs(tg_d[m + 1u].x);\n"
+        "                    if (fabs(tg_e[m].x) <= eps_def * dd) break;\n"
         "                    m++;\n"
         "                }\n"
-        "                tg_sc[4] = float(m);\n"
+        "                tg_scu[0] = m;\n"
         "            }\n"
         "            threadgroup_barrier(mem_flags::mem_threadgroup);\n"
-        "            uint m = uint(tg_sc[4]);\n"
+        "            uint m = tg_scu[0];\n"
         "            if (m == l) break;\n"
         "            if (iter++ >= 60u) break;\n"
         "\n"
         "            if (tid == 0u) {\n"
-        "                float g = (tg_d[l + 1u] - tg_d[l]) / (2.0f * tg_e[l]);\n"
-        "                float r = hypot(g, 1.0f);\n"
-        "                g = tg_d[m] - tg_d[l] + tg_e[l] / (g + ((g >= 0.0f) ? r : -r));\n"
-        "                tg_sc[0] = g;\n"
-        "                tg_sc[1] = 1.0f; // s\n"
-        "                tg_sc[2] = 1.0f; // c\n"
-        "                tg_sc[3] = 0.0f; // p\n"
+        "                float2 g = df_div(df_sub(tg_d[l + 1u], tg_d[l]), df_mul_f(tg_e[l], 2.0f));\n"
+        "                float2 r = df_hypot(g, float2(1.0f, 0.0f));\n"
+        "                float2 sr = (g.x >= 0.0f) ? r : float2(-r.x, -r.y);\n"
+        "                g = df_add(df_sub(tg_d[m], tg_d[l]), df_div(tg_e[l], df_add(g, sr)));\n"
+        "                tg_sc2[0] = g;\n"
+        "                tg_sc2[1] = float2(1.0f, 0.0f); // s\n"
+        "                tg_sc2[2] = float2(1.0f, 0.0f); // c\n"
+        "                tg_sc2[3] = float2(0.0f, 0.0f); // p\n"
+        "                tg_scu[1] = 0u;\n"
         "            }\n"
         "            threadgroup_barrier(mem_flags::mem_threadgroup);\n"
         "\n"
         "            for (int ii = int(m) - 1; ii >= int(l); ii--) {\n"
         "                uint i = uint(ii);\n"
         "                if (tid == 0u) {\n"
-        "                    float s = tg_sc[1], c = tg_sc[2], p = tg_sc[3], g = tg_sc[0];\n"
-        "                    float f = s * tg_e[i];\n"
-        "                    float b = c * tg_e[i];\n"
-        "                    float r = hypot(f, g);\n"
+        "                    float2 s = tg_sc2[1], c = tg_sc2[2], p = tg_sc2[3], g = tg_sc2[0];\n"
+        "                    float2 f = df_mul(s, tg_e[i]);\n"
+        "                    float2 b = df_mul(c, tg_e[i]);\n"
+        "                    float2 r = df_hypot(f, g);\n"
         "                    tg_e[i + 1u] = r;\n"
-        "                    if (r == 0.0f) {\n"
-        "                        tg_d[i + 1u] -= p;\n"
-        "                        tg_e[m] = 0.0f;\n"
-        "                        tg_sc[5] = 1.0f; // early break flag\n"
+        "                    if (r.x == 0.0f && r.y == 0.0f) {\n"
+        "                        tg_d[i + 1u] = df_sub(tg_d[i + 1u], p);\n"
+        "                        tg_e[m] = float2(0.0f, 0.0f);\n"
+        "                        tg_scu[1] = 1u;\n"
         "                    } else {\n"
-        "                        tg_sc[5] = 0.0f;\n"
-        "                        s = f / r;\n"
-        "                        c = g / r;\n"
-        "                        g = tg_d[i + 1u] - p;\n"
-        "                        float r2 = (tg_d[i] - g) * s + 2.0f * c * b;\n"
-        "                        p = s * r2;\n"
-        "                        tg_d[i + 1u] = g + p;\n"
-        "                        g = c * r2 - b;\n"
-        "                        tg_sc[0] = g;\n"
-        "                        tg_sc[1] = s;\n"
-        "                        tg_sc[2] = c;\n"
-        "                        tg_sc[3] = p;\n"
+        "                        tg_scu[1] = 0u;\n"
+        "                        s = df_div(f, r);\n"
+        "                        c = df_div(g, r);\n"
+        "                        g = df_sub(tg_d[i + 1u], p);\n"
+        "                        float2 r2 = df_add(df_mul(df_sub(tg_d[i], g), s),\n"
+        "                                           df_mul_f(df_mul(c, b), 2.0f));\n"
+        "                        p = df_mul(s, r2);\n"
+        "                        tg_d[i + 1u] = df_add(g, p);\n"
+        "                        g = df_sub(df_mul(c, r2), b);\n"
+        "                        tg_sc2[0] = g;\n"
+        "                        tg_sc2[1] = s;\n"
+        "                        tg_sc2[2] = c;\n"
+        "                        tg_sc2[3] = p;\n"
         "                    }\n"
         "                }\n"
         "                threadgroup_barrier(mem_flags::mem_threadgroup);\n"
-        "                if (tg_sc[5] != 0.0f) break;\n"
-        "                float s = tg_sc[1];\n"
-        "                float c = tg_sc[2];\n"
-        "                // Parallel Givens rotation on contiguous rows i and i+1 of QT.\n"
+        "                if (tg_scu[1] != 0u) break;\n"
+        "                float2 s2 = tg_sc2[1];\n"
+        "                float2 c2 = tg_sc2[2];\n"
         "                uint base0 = i * n;\n"
         "                uint base1 = (i + 1u) * n;\n"
         "                for (uint r = tid; r < n; r += 256u) {\n"
         "                    float q0 = QT[base0 + r];\n"
         "                    float q1 = QT[base1 + r];\n"
-        "                    QT[base1 + r] = s * q0 + c * q1;\n"
-        "                    QT[base0 + r] = c * q0 - s * q1;\n"
+        "                    float2 n1 = df_add(df_mul_f(s2, q0), df_mul_f(c2, q1));\n"
+        "                    float2 n0 = df_sub(df_mul_f(c2, q0), df_mul_f(s2, q1));\n"
+        "                    QT[base1 + r] = n1.x + n1.y;\n"
+        "                    QT[base0 + r] = n0.x + n0.y;\n"
         "                }\n"
         "                threadgroup_barrier(mem_flags::mem_device);\n"
         "            }\n"
-        "            if (tid == 0u && tg_sc[5] == 0.0f) {\n"
-        "                tg_d[l] -= tg_sc[3];\n"
-        "                tg_e[l] = tg_sc[0];\n"
-        "                tg_e[m] = 0.0f;\n"
+        "            if (tid == 0u && tg_scu[1] == 0u) {\n"
+        "                tg_d[l] = df_sub(tg_d[l], tg_sc2[3]);\n"
+        "                tg_e[l] = tg_sc2[0];\n"
+        "                tg_e[m] = float2(0.0f, 0.0f);\n"
         "            }\n"
         "            threadgroup_barrier(mem_flags::mem_threadgroup);\n"
         "        }\n"
@@ -2012,21 +2762,22 @@ static NSString *chem_metal_source_part2(void)
         "        for (uint i = 0u; i < n; i++) tg_perm[i] = i;\n"
         "        for (uint i = 0u; i < n; i++) {\n"
         "            uint best = i;\n"
-        "            float bv = tg_d[i];\n"
+        "            float2 bv = tg_d[i];\n"
         "            for (uint j = i + 1u; j < n; j++) {\n"
-        "                if (tg_d[j] < bv) {\n"
+        "                if (tg_d[j].x < bv.x || (tg_d[j].x == bv.x && tg_d[j].y < bv.y)) {\n"
         "                    bv = tg_d[j];\n"
         "                    best = j;\n"
         "                }\n"
         "            }\n"
         "            if (best != i) {\n"
-        "                float td = tg_d[i]; tg_d[i] = tg_d[best]; tg_d[best] = td;\n"
+        "                float2 td = tg_d[i]; tg_d[i] = tg_d[best]; tg_d[best] = td;\n"
         "                uint tp = tg_perm[i]; tg_perm[i] = tg_perm[best]; tg_perm[best] = tp;\n"
         "            }\n"
         "        }\n"
         "        for (uint i = 0u; i < n; i++) {\n"
-        "            w_out[i] = tg_d[i];\n"
-        "            if (!isfinite(tg_d[i])) {\n"
+        "            float wi = tg_d[i].x + tg_d[i].y;\n"
+        "            w_out[i] = wi;\n"
+        "            if (!isfinite(wi)) {\n"
         "                atomic_fetch_or_explicit(err_buf, 1u, memory_order_relaxed);\n"
         "            }\n"
         "        }\n"
@@ -2087,8 +2838,8 @@ static NSString *chem_metal_source_part2(void)
         "    for (uint k = 0u; k < n; k++) {\n"
         "        float ev = s_eig[k];\n"
         "        if (ev > CHEM_OV_MIN_EIG_F) {\n"
-        "            float inv_sq = 1.0f / sqrt(ev);\n"
-        "            acc = df_add_f(acc, U[i * n + k] * U[j * n + k] * inv_sq);\n"
+        "            float2 inv_sq = df_div(float2(1.0f, 0.0f), df_sqrt(float2(ev, 0.0f)));\n"
+        "            acc = df_add(acc, df_mul(df_two_prod(U[i * n + k], U[j * n + k]), inv_sq));\n"
         "        }\n"
         "    }\n"
         "    float xv = acc.x + acc.y;\n"
@@ -2131,10 +2882,12 @@ static NSString *chem_metal_source_part2(void)
         "    st->diis_head = 0u;\n"
         "    st->diis_ok = 0u;\n"
         "    uint ok = (err_buf[0] == 0u) ? 1u : 0u;\n"
+        "    uint is_sp = (ok != 0u && err_buf[1] <= 1u) ? 1u : 0u;\n"
+        "    uint is_gen = (ok != 0u && err_buf[1] > 1u) ? 1u : 0u;\n"
         "    uint fock_tgs = (P.n_up_pairs + 7u) / 8u;\n"
         "    uint sym_g = (P.n_bf + 15u) / 16u;\n"
         "    // ind slots (12 B each):\n"
-        "    //   0 (0):  fock_jk_sg     (fock_tgs, 1, 1)\n"
+        "    //   0 (0):  fock_jk_sg_sp  (fock_tgs if max_L <= 1 else 0)\n"
         "    //   1 (12): update_psym    (mat_tgs, 1, 1)\n"
         "    //   2 (24): sgemm          (gemm_gx, gemm_gy, 1)\n"
         "    //   3 (36): 1-TG step      (1, 1, 1)\n"
@@ -2142,12 +2895,14 @@ static NSString *chem_metal_source_part2(void)
         "    //   5 (60): final 1-TG     (0 -> 1 on conv)\n"
         "    //   6 (72): final sgemm    (0 -> gemm on conv)\n"
         "    //   7 (84): final sym      (0 -> sym_g on conv)\n"
-        "    ind[0] = ok ? fock_tgs : 0u; ind[1] = ok; ind[2] = ok;\n"
+        "    //   8 (96): fock_jk_sg_gen (fock_tgs if max_L >= 2 else 0)\n"
+        "    ind[0] = is_sp ? fock_tgs : 0u; ind[1] = is_sp; ind[2] = is_sp;\n"
         "    ind[3] = ok ? P.mat_tgs : 0u; ind[4] = ok; ind[5] = ok;\n"
         "    ind[6] = ok ? P.gemm_gx : 0u; ind[7] = ok ? P.gemm_gy : 0u; ind[8] = ok;\n"
         "    ind[9] = ok; ind[10] = ok; ind[11] = ok;\n"
         "    ind[12] = ok ? sym_g : 0u; ind[13] = ok ? sym_g : 0u; ind[14] = ok;\n"
         "    for (uint k = 15u; k < 24u; k++) ind[k] = 0u;\n"
+        "    ind[24] = is_gen ? fock_tgs : 0u; ind[25] = is_gen; ind[26] = is_gen;\n"
         "}\n"
         "\n"
         "// Single-TG F = Hcore + J - 0.5*K + 48-bit TwoSum E_elec reduction.\n"
@@ -2250,6 +3005,7 @@ static NSString *chem_metal_source_part2(void)
         "    if (gid > 0u) return;\n"
         "    if (st->converged != 0u || err_buf[0] != 0u) {\n"
         "        for (uint k = 0u; k < 15u; k++) ind[k] = 0u;\n"
+        "        ind[24] = 0u; ind[25] = 0u; ind[26] = 0u;\n"
         "        return;\n"
         "    }\n"
         "    st->iters_done = P.iter_idx + 1u;\n"
@@ -2262,6 +3018,7 @@ static NSString *chem_metal_source_part2(void)
         "        uint sym_g = (P.n_bf + 15u) / 16u;\n"
         "        st->converged = 1u;\n"
         "        for (uint k = 0u; k < 15u; k++) ind[k] = 0u;\n"
+        "        ind[24] = 0u; ind[25] = 0u; ind[26] = 0u;\n"
         "        // Arm isolated final-eigensolve slots ONLY once on convergence.\n"
         "        ind[15] = 1u; ind[16] = 1u; ind[17] = 1u;\n"
         "        ind[18] = P.gemm_gx; ind[19] = P.gemm_gy; ind[20] = 1u;\n"
@@ -2272,7 +3029,7 @@ static NSString *chem_metal_source_part2(void)
         "    }\n"
         "}\n"
         "\n"
-        "// Single-TG DIIS push + B-matrix + solve + combine into F_use.\n"
+        "// Single-TG 48-bit Pulay DIIS push + B-matrix + solve + combine into F_use.\n"
         "kernel void chem_scf_diis_step_f32(\n"
         "    device const float *F [[buffer(0)]],\n"
         "    device const float *E_orth [[buffer(1)]],\n"
@@ -2284,8 +3041,9 @@ static NSString *chem_metal_source_part2(void)
         "    constant GpuScfP &P [[buffer(7)]],\n"
         "    uint tid [[thread_index_in_threadgroup]]) {\n"
         "    threadgroup float2 tg_dot[256];\n"
-        "    threadgroup float tg_B[169]; // max (12+1)^2 = 169\n"
-        "    threadgroup float tg_c[16];\n"
+        "    threadgroup float2 tg_B_raw[144]; // max 12^2 = 144\n"
+        "    threadgroup float2 tg_B[169];     // max (12+1)^2 = 169\n"
+        "    threadgroup float2 tg_c[16];\n"
         "    threadgroup uint tg_ok;\n"
         "\n"
         "    if (err_buf[0] != 0u || st->converged != 0u) return;\n"
@@ -2311,12 +3069,11 @@ static NSString *chem_metal_source_part2(void)
         "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
         "\n"
         "    if (m >= 2u) {\n"
-        "        uint dim = m + 1u;\n"
         "        for (uint i = 0u; i < m; i++) {\n"
         "            for (uint j = i; j < m; j++) {\n"
         "                float2 ld = float2(0.0f, 0.0f);\n"
         "                for (uint q = tid; q < nn; q += 256u) {\n"
-        "                    ld = df_add_f(ld, diis_E[i * nn + q] * diis_E[j * nn + q]);\n"
+        "                    ld = df_add(ld, df_two_prod(diis_E[i * nn + q], diis_E[j * nn + q]));\n"
         "                }\n"
         "                tg_dot[tid] = ld;\n"
         "                threadgroup_barrier(mem_flags::mem_threadgroup);\n"
@@ -2325,71 +3082,112 @@ static NSString *chem_metal_source_part2(void)
         "                    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
         "                }\n"
         "                if (tid == 0u) {\n"
-        "                    float v = tg_dot[0].x + tg_dot[0].y;\n"
-        "                    tg_B[i * dim + j] = v;\n"
-        "                    tg_B[j * dim + i] = v;\n"
+        "                    tg_B_raw[i * 12u + j] = tg_dot[0];\n"
+        "                    tg_B_raw[j * 12u + i] = tg_dot[0];\n"
         "                }\n"
         "                threadgroup_barrier(mem_flags::mem_threadgroup);\n"
         "            }\n"
         "        }\n"
         "        if (tid == 0u) {\n"
-        "            float rhs[13];\n"
-        "            for (uint i = 0u; i < m; i++) {\n"
-        "                tg_B[i * dim + m] = -1.0f;\n"
-        "                tg_B[m * dim + i] = -1.0f;\n"
-        "                rhs[i] = 0.0f;\n"
-        "            }\n"
-        "            tg_B[m * dim + m] = 0.0f;\n"
-        "            rhs[m] = -1.0f;\n"
-        "            bool ok = true;\n"
-        "            for (uint k = 0u; k < dim; k++) {\n"
-        "                uint piv = k;\n"
-        "                float mx = fabs(tg_B[k * dim + k]);\n"
-        "                for (uint r = k + 1u; r < dim; r++) {\n"
-        "                    float av = fabs(tg_B[r * dim + k]);\n"
-        "                    if (av > mx) { mx = av; piv = r; }\n"
+        "            // Try full m-vector subspace; if nearly singular, prune oldest vectors.\n"
+        "            bool solved = false;\n"
+        "            for (uint i = 0u; i < m; i++) tg_c[i] = float2(0.0f, 0.0f);\n"
+        "            for (uint msub = m; msub >= 2u && !solved; msub--) {\n"
+        "                uint dim = msub + 1u;\n"
+        "                uint idx[12];\n"
+        "                for (uint k = 0u; k < msub; k++) {\n"
+        "                    idx[k] = (slot + P.diis_cap - k) % P.diis_cap;\n"
         "                }\n"
-        "                if (!isfinite(mx) || mx < 1.0e-12f) { ok = false; break; }\n"
-        "                if (piv != k) {\n"
-        "                    for (uint j = k; j < dim; j++) {\n"
-        "                        float t = tg_B[k * dim + j];\n"
-        "                        tg_B[k * dim + j] = tg_B[piv * dim + j];\n"
-        "                        tg_B[piv * dim + j] = t;\n"
+        "                float2 s_vec[12];\n"
+        "                float2 u_vec[12];\n"
+        "                float2 s_min = float2(3.4e38f, 0.0f);\n"
+        "                bool ok = true;\n"
+        "                for (uint i = 0u; i < msub; i++) {\n"
+        "                    float2 d = tg_B_raw[idx[i] * 12u + idx[i]];\n"
+        "                    if (!(d.x > 0.0f) || !isfinite(d.x)) { ok = false; break; }\n"
+        "                    float2 si = df_sqrt(d);\n"
+        "                    s_vec[i] = si;\n"
+        "                    if (si.x < s_min.x) s_min = si;\n"
+        "                }\n"
+        "                if (ok && !(s_min.x > 0.0f && isfinite(s_min.x))) ok = false;\n"
+        "                if (!ok) continue;\n"
+        "                for (uint i = 0u; i < msub; i++) {\n"
+        "                    u_vec[i] = df_div(s_min, s_vec[i]);\n"
+        "                    for (uint j = 0u; j < msub; j++) {\n"
+        "                        if (i == j) {\n"
+        "                            tg_B[i * dim + j] = float2(1.0f, 0.0f);\n"
+        "                        } else {\n"
+        "                            tg_B[i * dim + j] = df_div(\n"
+        "                                tg_B_raw[idx[i] * 12u + idx[j]],\n"
+        "                                df_mul(s_vec[i], s_vec[j]));\n"
+        "                        }\n"
         "                    }\n"
-        "                    float tr = rhs[k]; rhs[k] = rhs[piv]; rhs[piv] = tr;\n"
         "                }\n"
-        "                float invp = 1.0f / tg_B[k * dim + k];\n"
-        "                for (uint r = k + 1u; r < dim; r++) {\n"
-        "                    float fac = tg_B[r * dim + k] * invp;\n"
-        "                    for (uint j = k + 1u; j < dim; j++) {\n"
-        "                        tg_B[r * dim + j] -= fac * tg_B[k * dim + j];\n"
+        "                float2 rhs[13];\n"
+        "                for (uint i = 0u; i < msub; i++) {\n"
+        "                    float2 nu = float2(-u_vec[i].x, -u_vec[i].y);\n"
+        "                    tg_B[i * dim + msub] = nu;\n"
+        "                    tg_B[msub * dim + i] = nu;\n"
+        "                    rhs[i] = float2(0.0f, 0.0f);\n"
+        "                }\n"
+        "                tg_B[msub * dim + msub] = float2(0.0f, 0.0f);\n"
+        "                rhs[msub] = float2(-1.0f, 0.0f);\n"
+        "                for (uint k = 0u; ok && k < dim; k++) {\n"
+        "                    uint piv = k;\n"
+        "                    float mx = fabs(tg_B[k * dim + k].x);\n"
+        "                    for (uint r = k + 1u; r < dim; r++) {\n"
+        "                        float av = fabs(tg_B[r * dim + k].x);\n"
+        "                        if (av > mx) { mx = av; piv = r; }\n"
         "                    }\n"
-        "                    rhs[r] -= fac * rhs[k];\n"
-        "                }\n"
-        "            }\n"
-        "            float sol[13];\n"
-        "            if (ok) {\n"
-        "                for (int i = int(dim) - 1; i >= 0; i--) {\n"
-        "                    float s = rhs[i];\n"
-        "                    for (uint j = uint(i) + 1u; j < dim; j++) {\n"
-        "                        s -= tg_B[uint(i) * dim + j] * sol[j];\n"
+        "                    if (!isfinite(mx) || mx < 1.0e-12f) { ok = false; break; }\n"
+        "                    if (piv != k) {\n"
+        "                        for (uint j = k; j < dim; j++) {\n"
+        "                            float2 t = tg_B[k * dim + j];\n"
+        "                            tg_B[k * dim + j] = tg_B[piv * dim + j];\n"
+        "                            tg_B[piv * dim + j] = t;\n"
+        "                        }\n"
+        "                        float2 tr = rhs[k]; rhs[k] = rhs[piv]; rhs[piv] = tr;\n"
         "                    }\n"
-        "                    float d = tg_B[uint(i) * dim + uint(i)];\n"
-        "                    if (fabs(d) < 1.0e-12f) { ok = false; break; }\n"
-        "                    sol[i] = s / d;\n"
-        "                    if (!isfinite(sol[i])) { ok = false; break; }\n"
+        "                    float2 piv_v = tg_B[k * dim + k];\n"
+        "                    for (uint r = k + 1u; r < dim; r++) {\n"
+        "                        float2 fac = df_div(tg_B[r * dim + k], piv_v);\n"
+        "                        for (uint j = k + 1u; j < dim; j++) {\n"
+        "                            tg_B[r * dim + j] = df_sub(tg_B[r * dim + j],\n"
+        "                                                       df_mul(fac, tg_B[k * dim + j]));\n"
+        "                        }\n"
+        "                        rhs[r] = df_sub(rhs[r], df_mul(fac, rhs[k]));\n"
+        "                    }\n"
+        "                }\n"
+        "                float2 sol[13];\n"
+        "                if (ok) {\n"
+        "                    for (int i = int(dim) - 1; i >= 0; i--) {\n"
+        "                        float2 s = rhs[i];\n"
+        "                        for (uint j = uint(i) + 1u; j < dim; j++) {\n"
+        "                            s = df_sub(s, df_mul(tg_B[uint(i) * dim + j], sol[j]));\n"
+        "                        }\n"
+        "                        float2 d = tg_B[uint(i) * dim + uint(i)];\n"
+        "                        if (fabs(d.x) < 1.0e-12f) { ok = false; break; }\n"
+        "                        sol[i] = df_div(s, d);\n"
+        "                        if (!isfinite(sol[i].x)) { ok = false; break; }\n"
+        "                    }\n"
+        "                }\n"
+        "                if (ok) {\n"
+        "                    float2 csum = float2(0.0f, 0.0f);\n"
+        "                    float2 ctmp[12];\n"
+        "                    for (uint i = 0u; i < msub; i++) {\n"
+        "                        float2 ci = df_mul(sol[i], u_vec[i]);\n"
+        "                        if (!isfinite(ci.x) || fabs(ci.x) > 1.0e3f) ok = false;\n"
+        "                        ctmp[i] = ci;\n"
+        "                        csum = df_add(csum, ci);\n"
+        "                    }\n"
+        "                    if (ok && isfinite(csum.x) && fabs((csum.x + csum.y) - 1.0f) <= 1.0e-3f) {\n"
+        "                        for (uint i = 0u; i < m; i++) tg_c[i] = float2(0.0f, 0.0f);\n"
+        "                        for (uint i = 0u; i < msub; i++) tg_c[idx[i]] = ctmp[i];\n"
+        "                        solved = true;\n"
+        "                    }\n"
         "                }\n"
         "            }\n"
-        "            if (ok) {\n"
-        "                float csum = 0.0f;\n"
-        "                for (uint i = 0u; i < m; i++) {\n"
-        "                    if (fabs(sol[i]) > 1.0e3f) ok = false;\n"
-        "                    tg_c[i] = sol[i];\n"
-        "                    csum += sol[i];\n"
-        "                }\n"
-        "                if (!isfinite(csum) || fabs(csum - 1.0f) > 1.0e-2f) ok = false;\n"
-        "            }\n"
-        "            tg_ok = ok ? 1u : 0u;\n"
+        "            tg_ok = solved ? 1u : 0u;\n"
         "            st->diis_ok = tg_ok;\n"
         "        }\n"
         "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
@@ -2399,7 +3197,7 @@ static NSString *chem_metal_source_part2(void)
         "        for (uint q = tid; q < nn; q += 256u) {\n"
         "            float2 acc = float2(0.0f, 0.0f);\n"
         "            for (uint i = 0u; i < m; i++) {\n"
-        "                acc = df_add_f(acc, tg_c[i] * diis_F[i * nn + q]);\n"
+        "                acc = df_add(acc, df_mul_f(tg_c[i], diis_F[i * nn + q]));\n"
         "            }\n"
         "            F_use[q] = acc.x + acc.y;\n"
         "        }\n"
@@ -2577,8 +3375,8 @@ static NSString *chem_metal_source_part2(void)
         "    device const uint *err_buf [[buffer(8)]],\n"
         "    constant GpuDftP &P [[buffer(9)]],\n"
         "    uint2 gid [[thread_position_in_grid]]) {\n"
-        "    uint g = gid.x;\n"
-        "    uint s = gid.y;\n"
+        "    uint s = gid.x;\n"
+        "    uint g = gid.y;\n"
         "    if (g >= P.b_cnt || s >= P.n_shells) return;\n"
         "    if (err_buf[0] != 0u) return;\n"
         "\n"
@@ -2599,10 +3397,10 @@ static NSString *chem_metal_source_part2(void)
         "    float rv = 0.0f, rpv = 0.0f;\n"
         "    for (uint p = 0u; p < nprim; p++) {\n"
         "        float al = prims[2u * (poff + p) + 0u];\n"
-        "        float co = prims[2u * (poff + p) + 1u];\n"
         "        float arg = -al * r2;\n"
-        "        float e = (arg < -87.3f) ? 0.0f : exp(arg);\n"
-        "        float ce = co * e;\n"
+        "        if (arg < -30.0f) continue;\n"
+        "        float co = prims[2u * (poff + p) + 1u];\n"
+        "        float ce = co * exp(arg);\n"
         "        rv += ce;\n"
         "        if (P.is_pbe != 0u) rpv = fma(-2.0f * al, ce, rpv);\n"
         "    }\n"
@@ -2674,7 +3472,7 @@ static NSString *chem_metal_source_part2(void)
         "    }\n"
         "}\n"
         "\n"
-        "// 1 simdgroup (32 lanes) per grid point g in [0, b_cnt). TG = 256 (8 SGs).\n"
+        "// 1 simdgroup (32 threads) per grid point g in [0, b_cnt). TG = 256 (8 SGs).\n"
         "kernel void chem_dft_xc_weight_f32(\n"
         "    device const float *phi [[buffer(0)]],\n"
         "    device const float *gx [[buffer(1)]],\n"
@@ -2874,15 +3672,20 @@ typedef struct chem_gpu_cache {
     id<MTLComputePipelineState> zero_u32;
     id<MTLComputePipelineState> zero_f32;
     id<MTLComputePipelineState> validate_basis;
+    id<MTLComputePipelineState> prep_sp_ind;
     id<MTLComputePipelineState> check_f32_buf;
     id<MTLComputePipelineState> finalize_summary;
     id<MTLComputePipelineState> one_electron;
+    id<MTLComputePipelineState> one_electron_sp;
     id<MTLComputePipelineState> schwarz_bf;
     id<MTLComputePipelineState> eri_batch;
+    id<MTLComputePipelineState> eri_precomp_sp;
+    id<MTLComputePipelineState> eri_precomp_gen;
     id<MTLComputePipelineState> fock_compact_pairs;
     id<MTLComputePipelineState> fock_fill_prims;
     id<MTLComputePipelineState> fock_update_psym;
     id<MTLComputePipelineState> fock_jk_sg;
+    id<MTLComputePipelineState> fock_jk_sg_sp;
     id<MTLComputePipelineState> sgemm;
     id<MTLComputePipelineState> syev_ql;
     id<MTLComputePipelineState> add_hcore;
@@ -2937,15 +3740,20 @@ static void free_chem_cache(chem_gpu_cache *c)
     c->zero_u32 = nil;
     c->zero_f32 = nil;
     c->validate_basis = nil;
+    c->prep_sp_ind = nil;
     c->check_f32_buf = nil;
     c->finalize_summary = nil;
     c->one_electron = nil;
+    c->one_electron_sp = nil;
     c->schwarz_bf = nil;
     c->eri_batch = nil;
+    c->eri_precomp_sp = nil;
+    c->eri_precomp_gen = nil;
     c->fock_compact_pairs = nil;
     c->fock_fill_prims = nil;
     c->fock_update_psym = nil;
     c->fock_jk_sg = nil;
+    c->fock_jk_sg_sp = nil;
     c->sgemm = nil;
     c->syev_ql = nil;
     c->add_hcore = nil;
@@ -3017,13 +3825,20 @@ static chem_gpu_cache *get_chem_gpu_cache(id<MTLDevice> dev, char *msg,
         c->zero_f32 = make_pso(dev, lib, @"chem_zero_f32", msg, msz);
         c->validate_basis =
             make_pso(dev, lib, @"chem_validate_basis", msg, msz);
+        c->prep_sp_ind = make_pso(dev, lib, @"chem_prep_sp_ind", msg, msz);
         c->check_f32_buf = make_pso(dev, lib, @"chem_check_f32_buf", msg, msz);
         c->finalize_summary =
             make_pso(dev, lib, @"chem_finalize_summary", msg, msz);
         c->one_electron =
             make_pso(dev, lib, @"chem_one_electron_f32", msg, msz);
+        c->one_electron_sp =
+            make_pso(dev, lib, @"chem_one_electron_sp_f32", msg, msz);
         c->schwarz_bf = make_pso(dev, lib, @"chem_schwarz_bf_f32", msg, msz);
         c->eri_batch = make_pso(dev, lib, @"chem_eri_batch_f32", msg, msz);
+        c->eri_precomp_sp =
+            make_pso(dev, lib, @"chem_eri_precomp_sp_f32", msg, msz);
+        c->eri_precomp_gen =
+            make_pso(dev, lib, @"chem_eri_precomp_gen_f32", msg, msz);
         c->fock_compact_pairs =
             make_pso(dev, lib, @"chem_fock_compact_pairs", msg, msz);
         c->fock_fill_prims =
@@ -3031,6 +3846,8 @@ static chem_gpu_cache *get_chem_gpu_cache(id<MTLDevice> dev, char *msg,
         c->fock_update_psym =
             make_pso(dev, lib, @"chem_fock_update_psym", msg, msz);
         c->fock_jk_sg = make_pso(dev, lib, @"chem_fock_jk_sg_f32", msg, msz);
+        c->fock_jk_sg_sp =
+            make_pso(dev, lib, @"chem_fock_jk_sg_sp_f32", msg, msz);
         c->sgemm = make_pso(dev, lib, @"chem_sgemm_f32", msg, msz);
         c->syev_ql = make_pso(dev, lib, @"chem_syev_ql_f32", msg, msz);
         c->add_hcore = make_pso(dev, lib, @"chem_add_hcore_f32", msg, msz);
@@ -3060,11 +3877,14 @@ static chem_gpu_cache *get_chem_gpu_cache(id<MTLDevice> dev, char *msg,
 
         if (c->ro_dummy == nil || c->boys_tab == nil || c->zero_u32 == nil ||
             c->zero_f32 == nil || c->validate_basis == nil ||
-            c->check_f32_buf == nil || c->finalize_summary == nil ||
-            c->one_electron == nil || c->schwarz_bf == nil ||
-            c->eri_batch == nil || c->fock_compact_pairs == nil ||
+            c->prep_sp_ind == nil || c->check_f32_buf == nil ||
+            c->finalize_summary == nil || c->one_electron == nil ||
+            c->one_electron_sp == nil || c->schwarz_bf == nil ||
+            c->eri_batch == nil || c->eri_precomp_sp == nil ||
+            c->eri_precomp_gen == nil || c->fock_compact_pairs == nil ||
             c->fock_fill_prims == nil || c->fock_update_psym == nil ||
-            c->fock_jk_sg == nil || c->sgemm == nil || c->syev_ql == nil ||
+            c->fock_jk_sg == nil || c->fock_jk_sg_sp == nil ||
+            c->sgemm == nil || c->syev_ql == nil ||
             c->add_hcore == nil || c->symmetrize == nil ||
             c->lowdin_x == nil || c->form_density == nil ||
             c->scf_init_state == nil || c->scf_fock_energy == nil ||
@@ -3685,12 +4505,12 @@ static bm_status encode_zero_and_validate(
     }
     id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
     if (enc == nil) return BM_ERR_METAL;
-    uint32_t one = 1u;
+    uint32_t four = 4u;
     [enc setComputePipelineState:c->zero_u32];
     [enc setBuffer:sc->_priv[CHEM_SC_PRIV_ERR] offset:0u atIndex:0u];
-    [enc setBytes:&one length:sizeof one atIndex:1u];
-    [enc dispatchThreads:MTLSizeMake(1u, 1u, 1u)
-        threadsPerThreadgroup:MTLSizeMake(1u, 1u, 1u)];
+    [enc setBytes:&four length:sizeof four atIndex:1u];
+    [enc dispatchThreads:MTLSizeMake(4u, 1u, 1u)
+        threadsPerThreadgroup:MTLSizeMake(4u, 1u, 1u)];
 
     gpu_chem_val_p vp = {b->n_atoms,
                          b->n_shells,
@@ -3795,12 +4615,15 @@ static bm_status encode_one_electron_core(
     const bm_chem_basis_desc *b = &params->basis;
     if (!check_tg_fit(c->zero_u32, 32u) ||
         !check_tg_fit(c->validate_basis, 256u) ||
+        !check_tg_fit(c->prep_sp_ind, 1u) ||
         !check_tg_fit(c->one_electron, 256u) ||
+        !check_tg_fit(c->one_electron_sp, 256u) ||
         !check_tg_fit(c->finalize_summary, 1u)) {
         return BM_ERR_UNSUPPORTED;
     }
     if (!ensure_priv(sc, eng->dev, CHEM_SC_PRIV_ERR, 64u) ||
         !ensure_priv(sc, eng->dev, CHEM_SC_PRIV_SINK, 256u) ||
+        !ensure_priv(sc, eng->dev, CHEM_SC_PRIV_IND, 128u) ||
         !ensure_priv(sc, eng->dev, CHEM_SC_PRIV_BF_SH, (size_t)b->n_bf * 4u) ||
         !ensure_priv(sc, eng->dev, CHEM_SC_PRIV_BF_CP, (size_t)b->n_bf * 4u)) {
         return BM_ERR_METAL;
@@ -3813,8 +4636,32 @@ static bm_status encode_one_electron_core(
 
     id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
     if (enc == nil) return BM_ERR_METAL;
+    const uint32_t sh_g = (b->n_shells + 15u) / 16u;
+    const uint32_t gsz[4] = {sh_g, sh_g, 1u, 0u};
+    [enc setComputePipelineState:c->prep_sp_ind];
+    [enc setBuffer:sc->_priv[CHEM_SC_PRIV_ERR] offset:0u atIndex:0u];
+    [enc setBuffer:sc->_priv[CHEM_SC_PRIV_IND] offset:0u atIndex:1u];
+    [enc setBytes:gsz length:sizeof gsz atIndex:2u];
+    [enc dispatchThreads:MTLSizeMake(1u, 1u, 1u)
+        threadsPerThreadgroup:MTLSizeMake(1u, 1u, 1u)];
+
     gpu_chem_1e_p op = {b->n_atoms, b->n_shells, b->n_bf, row_start,
                         row_end,    mirror_lower, 0u,      0u};
+    [enc setComputePipelineState:c->one_electron_sp];
+    [enc setBuffer:atoms offset:atoms_off atIndex:0u];
+    [enc setBuffer:sgeom offset:sgeom_off atIndex:1u];
+    [enc setBuffer:smeta offset:smeta_off atIndex:2u];
+    [enc setBuffer:prims offset:prims_off atIndex:3u];
+    [enc setBuffer:c->boys_tab offset:0u atIndex:4u];
+    [enc setBuffer:s_out offset:s_out_off atIndex:5u];
+    [enc setBuffer:t_out offset:t_out_off atIndex:6u];
+    [enc setBuffer:v_out offset:v_out_off atIndex:7u];
+    [enc setBuffer:sc->_priv[CHEM_SC_PRIV_ERR] offset:0u atIndex:8u];
+    [enc setBytes:&op length:sizeof op atIndex:9u];
+    [enc dispatchThreadgroupsWithIndirectBuffer:sc->_priv[CHEM_SC_PRIV_IND]
+                           indirectBufferOffset:0u
+                          threadsPerThreadgroup:MTLSizeMake(16u, 16u, 1u)];
+
     [enc setComputePipelineState:c->one_electron];
     [enc setBuffer:atoms offset:atoms_off atIndex:0u];
     [enc setBuffer:sgeom offset:sgeom_off atIndex:1u];
@@ -3826,8 +4673,9 @@ static bm_status encode_one_electron_core(
     [enc setBuffer:v_out offset:v_out_off atIndex:7u];
     [enc setBuffer:sc->_priv[CHEM_SC_PRIV_ERR] offset:0u atIndex:8u];
     [enc setBytes:&op length:sizeof op atIndex:9u];
-    [enc dispatchThreads:MTLSizeMake(b->n_shells, b->n_shells, 1u)
-        threadsPerThreadgroup:MTLSizeMake(16u, 16u, 1u)];
+    [enc dispatchThreadgroupsWithIndirectBuffer:sc->_priv[CHEM_SC_PRIV_IND]
+                           indirectBufferOffset:12u
+                          threadsPerThreadgroup:MTLSizeMake(16u, 16u, 1u)];
     [enc endEncoding];
 
     if (sum_buf != nil || cnt_buf != nil) {
@@ -3836,6 +4684,18 @@ static bm_status encode_one_electron_core(
     }
     return BM_OK;
 }
+
+static int prealloc_fock_scratch(BmChemScratch *sc, id<MTLDevice> dev,
+                                 const bm_chem_basis_desc *b,
+                                 id<MTLBuffer> smeta, size_t smeta_off);
+static void encode_fock_precomp_into(chem_gpu_cache *c,
+                                     id<MTLComputeCommandEncoder> enc,
+                                     BmChemScratch *sc,
+                                     const bm_chem_basis_desc *b,
+                                     id<MTLBuffer> sgeom, size_t sgeom_off,
+                                     id<MTLBuffer> smeta, size_t smeta_off,
+                                     id<MTLBuffer> prims, size_t prims_off,
+                                     float schwarz_tol);
 
 // 2. Batched 4-center ERI core encoder
 static bm_status encode_eri_core(
@@ -3850,21 +4710,36 @@ static bm_status encode_eri_core(
     chem_gpu_cache *c = eng->cache;
     const bm_chem_basis_desc *b = &params->basis;
     const int use_sw = params->schwarz_tol > 0.0f;
+    const int use_precomp = (b->n_bf <= 128u && q_count >= 512u);
     if (!check_tg_fit(c->zero_u32, 32u) ||
         !check_tg_fit(c->validate_basis, 256u) ||
+        !check_tg_fit(c->prep_sp_ind, 1u) ||
         !check_tg_fit(c->eri_batch, 256u) ||
-        (use_sw && !check_tg_fit(c->schwarz_bf, 256u)) ||
+        !check_tg_fit(c->eri_precomp_sp, 256u) ||
+        !check_tg_fit(c->eri_precomp_gen, 256u) ||
+        ((use_sw || use_precomp) && !check_tg_fit(c->schwarz_bf, 256u)) ||
+        (use_precomp && (!check_tg_fit(c->fock_compact_pairs, 256u) ||
+                         !check_tg_fit(c->fock_fill_prims, 256u))) ||
         !check_tg_fit(c->finalize_summary, 1u)) {
         return BM_ERR_UNSUPPORTED;
     }
-    const size_t q_bytes =
-        use_sw ? ((size_t)b->n_bf * (size_t)b->n_bf * sizeof(float)) : 64u;
-    if (!ensure_priv(sc, eng->dev, CHEM_SC_PRIV_ERR, 64u) ||
-        !ensure_priv(sc, eng->dev, CHEM_SC_PRIV_SINK, 256u) ||
-        !ensure_priv(sc, eng->dev, CHEM_SC_PRIV_BF_SH, (size_t)b->n_bf * 4u) ||
-        !ensure_priv(sc, eng->dev, CHEM_SC_PRIV_BF_CP, (size_t)b->n_bf * 4u) ||
-        !ensure_priv(sc, eng->dev, CHEM_SC_PRIV_QMAT, q_bytes)) {
-        return BM_ERR_METAL;
+    if (use_precomp) {
+        if (!prealloc_fock_scratch(sc, eng->dev, b, smeta, smeta_off) ||
+            !ensure_priv(sc, eng->dev, CHEM_SC_PRIV_IND, 128u)) {
+            return BM_ERR_METAL;
+        }
+    } else {
+        const size_t q_bytes =
+            use_sw ? ((size_t)b->n_bf * (size_t)b->n_bf * sizeof(float)) : 64u;
+        if (!ensure_priv(sc, eng->dev, CHEM_SC_PRIV_ERR, 64u) ||
+            !ensure_priv(sc, eng->dev, CHEM_SC_PRIV_SINK, 256u) ||
+            !ensure_priv(sc, eng->dev, CHEM_SC_PRIV_BF_SH,
+                         (size_t)b->n_bf * 4u) ||
+            !ensure_priv(sc, eng->dev, CHEM_SC_PRIV_BF_CP,
+                         (size_t)b->n_bf * 4u) ||
+            !ensure_priv(sc, eng->dev, CHEM_SC_PRIV_QMAT, q_bytes)) {
+            return BM_ERR_METAL;
+        }
     }
 
     bm_status vst = encode_zero_and_validate(
@@ -3874,38 +4749,77 @@ static bm_status encode_eri_core(
 
     id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
     if (enc == nil) return BM_ERR_METAL;
-    if (use_sw) {
-        uint32_t nbf = b->n_bf;
-        [enc setComputePipelineState:c->schwarz_bf];
+    gpu_chem_eri_p ep = {b->n_bf, q_start, q_count, use_sw ? 1u : 0u,
+                         params->schwarz_tol, 0u, 0u, 0u};
+    if (use_precomp) {
+        encode_fock_precomp_into(c, enc, sc, b, sgeom, sgeom_off, smeta,
+                                 smeta_off, prims, prims_off,
+                                 params->schwarz_tol);
+        const uint32_t q_tgs = (q_count + 255u) / 256u;
+        const uint32_t gsz[4] = {q_tgs, 1u, 1u, 0u};
+        [enc setComputePipelineState:c->prep_sp_ind];
+        [enc setBuffer:sc->_priv[CHEM_SC_PRIV_ERR] offset:0u atIndex:0u];
+        [enc setBuffer:sc->_priv[CHEM_SC_PRIV_IND] offset:0u atIndex:1u];
+        [enc setBytes:gsz length:sizeof gsz atIndex:2u];
+        [enc dispatchThreads:MTLSizeMake(1u, 1u, 1u)
+            threadsPerThreadgroup:MTLSizeMake(1u, 1u, 1u)];
+
+        [enc setComputePipelineState:c->eri_precomp_sp];
+        [enc setBuffer:sc->_priv[CHEM_SC_PRIV_SYMP] offset:0u atIndex:0u];
+        [enc setBuffer:sc->_priv[CHEM_SC_PRIV_PPRIM] offset:0u atIndex:1u];
+        [enc setBuffer:sc->_priv[CHEM_SC_PRIV_SYMM] offset:0u atIndex:2u];
+        [enc setBuffer:quartets offset:quartets_off atIndex:3u];
+        [enc setBuffer:c->boys_tab offset:0u atIndex:4u];
+        [enc setBuffer:eri_out offset:eri_out_off atIndex:5u];
+        [enc setBuffer:sc->_priv[CHEM_SC_PRIV_ERR] offset:0u atIndex:6u];
+        [enc setBytes:&ep length:sizeof ep atIndex:7u];
+        [enc dispatchThreadgroupsWithIndirectBuffer:sc->_priv[CHEM_SC_PRIV_IND]
+                               indirectBufferOffset:0u
+                              threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
+
+        [enc setComputePipelineState:c->eri_precomp_gen];
+        [enc setBuffer:sc->_priv[CHEM_SC_PRIV_SYMP] offset:0u atIndex:0u];
+        [enc setBuffer:sc->_priv[CHEM_SC_PRIV_PPRIM] offset:0u atIndex:1u];
+        [enc setBuffer:sc->_priv[CHEM_SC_PRIV_SYMM] offset:0u atIndex:2u];
+        [enc setBuffer:quartets offset:quartets_off atIndex:3u];
+        [enc setBuffer:c->boys_tab offset:0u atIndex:4u];
+        [enc setBuffer:eri_out offset:eri_out_off atIndex:5u];
+        [enc setBuffer:sc->_priv[CHEM_SC_PRIV_ERR] offset:0u atIndex:6u];
+        [enc setBytes:&ep length:sizeof ep atIndex:7u];
+        [enc dispatchThreadgroupsWithIndirectBuffer:sc->_priv[CHEM_SC_PRIV_IND]
+                               indirectBufferOffset:12u
+                              threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
+    } else {
+        if (use_sw) {
+            uint32_t nbf = b->n_bf;
+            [enc setComputePipelineState:c->schwarz_bf];
+            [enc setBuffer:sgeom offset:sgeom_off atIndex:0u];
+            [enc setBuffer:smeta offset:smeta_off atIndex:1u];
+            [enc setBuffer:prims offset:prims_off atIndex:2u];
+            [enc setBuffer:sc->_priv[CHEM_SC_PRIV_BF_SH] offset:0u atIndex:3u];
+            [enc setBuffer:sc->_priv[CHEM_SC_PRIV_BF_CP] offset:0u atIndex:4u];
+            [enc setBuffer:c->boys_tab offset:0u atIndex:5u];
+            [enc setBuffer:sc->_priv[CHEM_SC_PRIV_QMAT] offset:0u atIndex:6u];
+            [enc setBuffer:sc->_priv[CHEM_SC_PRIV_ERR] offset:0u atIndex:7u];
+            [enc setBytes:&nbf length:sizeof nbf atIndex:8u];
+            [enc dispatchThreads:MTLSizeMake(nbf, nbf, 1u)
+                threadsPerThreadgroup:MTLSizeMake(16u, 16u, 1u)];
+        }
+        [enc setComputePipelineState:c->eri_batch];
         [enc setBuffer:sgeom offset:sgeom_off atIndex:0u];
         [enc setBuffer:smeta offset:smeta_off atIndex:1u];
         [enc setBuffer:prims offset:prims_off atIndex:2u];
         [enc setBuffer:sc->_priv[CHEM_SC_PRIV_BF_SH] offset:0u atIndex:3u];
         [enc setBuffer:sc->_priv[CHEM_SC_PRIV_BF_CP] offset:0u atIndex:4u];
-        [enc setBuffer:c->boys_tab offset:0u atIndex:5u];
-        [enc setBuffer:sc->_priv[CHEM_SC_PRIV_QMAT] offset:0u atIndex:6u];
-        [enc setBuffer:sc->_priv[CHEM_SC_PRIV_ERR] offset:0u atIndex:7u];
-        [enc setBytes:&nbf length:sizeof nbf atIndex:8u];
-        [enc dispatchThreads:MTLSizeMake(nbf, nbf, 1u)
-            threadsPerThreadgroup:MTLSizeMake(16u, 16u, 1u)];
+        [enc setBuffer:sc->_priv[CHEM_SC_PRIV_QMAT] offset:0u atIndex:5u];
+        [enc setBuffer:quartets offset:quartets_off atIndex:6u];
+        [enc setBuffer:c->boys_tab offset:0u atIndex:7u];
+        [enc setBuffer:eri_out offset:eri_out_off atIndex:8u];
+        [enc setBuffer:sc->_priv[CHEM_SC_PRIV_ERR] offset:0u atIndex:9u];
+        [enc setBytes:&ep length:sizeof ep atIndex:10u];
+        [enc dispatchThreads:MTLSizeMake(q_count, 1u, 1u)
+            threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
     }
-
-    gpu_chem_eri_p ep = {b->n_bf, q_start, q_count, use_sw ? 1u : 0u,
-                         params->schwarz_tol, 0u, 0u, 0u};
-    [enc setComputePipelineState:c->eri_batch];
-    [enc setBuffer:sgeom offset:sgeom_off atIndex:0u];
-    [enc setBuffer:smeta offset:smeta_off atIndex:1u];
-    [enc setBuffer:prims offset:prims_off atIndex:2u];
-    [enc setBuffer:sc->_priv[CHEM_SC_PRIV_BF_SH] offset:0u atIndex:3u];
-    [enc setBuffer:sc->_priv[CHEM_SC_PRIV_BF_CP] offset:0u atIndex:4u];
-    [enc setBuffer:sc->_priv[CHEM_SC_PRIV_QMAT] offset:0u atIndex:5u];
-    [enc setBuffer:quartets offset:quartets_off atIndex:6u];
-    [enc setBuffer:c->boys_tab offset:0u atIndex:7u];
-    [enc setBuffer:eri_out offset:eri_out_off atIndex:8u];
-    [enc setBuffer:sc->_priv[CHEM_SC_PRIV_ERR] offset:0u atIndex:9u];
-    [enc setBytes:&ep length:sizeof ep atIndex:10u];
-    [enc dispatchThreads:MTLSizeMake(q_count, 1u, 1u)
-        threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
     [enc endEncoding];
 
     if (sum_buf != nil || cnt_buf != nil) {
@@ -4022,16 +4936,19 @@ static bm_status encode_fock_core(
     const bm_chem_basis_desc *b = &params->basis;
     if (!check_tg_fit(c->zero_u32, 32u) ||
         !check_tg_fit(c->validate_basis, 256u) ||
+        !check_tg_fit(c->prep_sp_ind, 1u) ||
         !check_tg_fit(c->check_f32_buf, 256u) ||
         !check_tg_fit(c->schwarz_bf, 256u) ||
         !check_tg_fit(c->fock_compact_pairs, 256u) ||
         !check_tg_fit(c->fock_fill_prims, 256u) ||
         !check_tg_fit(c->fock_update_psym, 256u) ||
         !check_tg_fit(c->fock_jk_sg, 256u) ||
+        !check_tg_fit(c->fock_jk_sg_sp, 256u) ||
         !check_tg_fit(c->finalize_summary, 1u)) {
         return BM_ERR_UNSUPPORTED;
     }
-    if (!prealloc_fock_scratch(sc, eng->dev, b, smeta, smeta_off)) {
+    if (!prealloc_fock_scratch(sc, eng->dev, b, smeta, smeta_off) ||
+        !ensure_priv(sc, eng->dev, CHEM_SC_PRIV_IND, 128u)) {
         return BM_ERR_METAL;
     }
 
@@ -4071,6 +4988,14 @@ static bm_status encode_fock_core(
     const uint32_t range_pairs =
         rows * nbf - (rows * (2u * row_start + rows - 1u)) / 2u;
     const uint32_t fock_tgs = (range_pairs + 7u) / 8u;
+    const uint32_t fgsz[4] = {fock_tgs, 1u, 1u, 0u};
+    [enc setComputePipelineState:c->prep_sp_ind];
+    [enc setBuffer:sc->_priv[CHEM_SC_PRIV_ERR] offset:0u atIndex:0u];
+    [enc setBuffer:sc->_priv[CHEM_SC_PRIV_IND] offset:0u atIndex:1u];
+    [enc setBytes:fgsz length:sizeof fgsz atIndex:2u];
+    [enc dispatchThreads:MTLSizeMake(1u, 1u, 1u)
+        threadsPerThreadgroup:MTLSizeMake(1u, 1u, 1u)];
+
     gpu_chem_fock_p fp = {nbf,
                           row_start,
                           row_end,
@@ -4079,6 +5004,30 @@ static bm_status encode_fock_core(
                           k_out != nil ? 1u : 0u,
                           params->schwarz_tol,
                           0u};
+    [enc setComputePipelineState:c->fock_jk_sg_sp];
+    [enc setBuffer:density offset:density_off atIndex:0u];
+    [enc setBuffer:sc->_priv[CHEM_SC_PRIV_PSYM] offset:0u atIndex:1u];
+    [enc setBuffer:sc->_priv[CHEM_SC_PRIV_SYMP] offset:0u atIndex:2u];
+    [enc setBuffer:sc->_priv[CHEM_SC_PRIV_PPRIM] offset:0u atIndex:3u];
+    [enc setBuffer:sc->_priv[CHEM_SC_PRIV_SYMM] offset:0u atIndex:4u];
+    [enc setBuffer:sc->_priv[CHEM_SC_PRIV_ROFF] offset:0u atIndex:5u];
+    [enc setBuffer:sc->_priv[CHEM_SC_PRIV_RNBR] offset:0u atIndex:6u];
+    [enc setBuffer:sc->_priv[CHEM_SC_PRIV_RPIDX] offset:0u atIndex:7u];
+    [enc setBuffer:sc->_priv[CHEM_SC_PRIV_RQ] offset:0u atIndex:8u];
+    [enc setBuffer:sc->_priv[CHEM_SC_PRIV_CNTS] offset:0u atIndex:9u];
+    [enc setBuffer:c->boys_tab offset:0u atIndex:10u];
+    [enc setBuffer:(j_out != nil ? j_out : sc->_priv[CHEM_SC_PRIV_SINK])
+            offset:(j_out != nil ? j_out_off : 0u)
+           atIndex:11u];
+    [enc setBuffer:(k_out != nil ? k_out : sc->_priv[CHEM_SC_PRIV_SINK])
+            offset:(k_out != nil ? k_out_off : 0u)
+           atIndex:12u];
+    [enc setBuffer:sc->_priv[CHEM_SC_PRIV_ERR] offset:0u atIndex:13u];
+    [enc setBytes:&fp length:sizeof fp atIndex:14u];
+    [enc dispatchThreadgroupsWithIndirectBuffer:sc->_priv[CHEM_SC_PRIV_IND]
+                           indirectBufferOffset:0u
+                          threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
+
     [enc setComputePipelineState:c->fock_jk_sg];
     [enc setBuffer:density offset:density_off atIndex:0u];
     [enc setBuffer:sc->_priv[CHEM_SC_PRIV_PSYM] offset:0u atIndex:1u];
@@ -4099,8 +5048,9 @@ static bm_status encode_fock_core(
            atIndex:12u];
     [enc setBuffer:sc->_priv[CHEM_SC_PRIV_ERR] offset:0u atIndex:13u];
     [enc setBytes:&fp length:sizeof fp atIndex:14u];
-    [enc dispatchThreadgroups:MTLSizeMake(fock_tgs, 1u, 1u)
-        threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
+    [enc dispatchThreadgroupsWithIndirectBuffer:sc->_priv[CHEM_SC_PRIV_IND]
+                           indirectBufferOffset:12u
+                          threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
     [enc endEncoding];
 
     if (sum_buf != nil || cnt_buf != nil) {
@@ -4126,12 +5076,15 @@ static bm_status encode_rhf_scf_core(
     const bm_chem_basis_desc *b = &params->basis;
     if (!check_tg_fit(c->zero_u32, 32u) ||
         !check_tg_fit(c->validate_basis, 256u) ||
+        !check_tg_fit(c->prep_sp_ind, 1u) ||
         !check_tg_fit(c->one_electron, 256u) ||
+        !check_tg_fit(c->one_electron_sp, 256u) ||
         !check_tg_fit(c->schwarz_bf, 256u) ||
         !check_tg_fit(c->fock_compact_pairs, 256u) ||
         !check_tg_fit(c->fock_fill_prims, 256u) ||
         !check_tg_fit(c->fock_update_psym, 256u) ||
-        !check_tg_fit(c->fock_jk_sg, 256u) || !check_tg_fit(c->sgemm, 128u) ||
+        !check_tg_fit(c->fock_jk_sg, 256u) ||
+        !check_tg_fit(c->fock_jk_sg_sp, 256u) || !check_tg_fit(c->sgemm, 128u) ||
         !check_tg_fit(c->syev_ql, 256u) || !check_tg_fit(c->add_hcore, 256u) ||
         !check_tg_fit(c->symmetrize, 256u) ||
         !check_tg_fit(c->lowdin_x, 256u) ||
@@ -4200,8 +5153,32 @@ static bm_status encode_rhf_scf_core(
     id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
     if (enc == nil) return BM_ERR_METAL;
 
-    // 1. 1-electron S, T, V + Hcore = T + V.
+    // 1. 1-electron S, T, V (zero-spill _sp when max_L <= 1, else _gen) + Hcore.
+    const uint32_t sh_g1 = (b->n_shells + 15u) / 16u;
+    const uint32_t sh_gsz[4] = {sh_g1, sh_g1, 1u, 0u};
+    [enc setComputePipelineState:c->prep_sp_ind];
+    [enc setBuffer:sc->_priv[CHEM_SC_PRIV_ERR] offset:0u atIndex:0u];
+    [enc setBuffer:sc->_priv[CHEM_SC_PRIV_IND] offset:0u atIndex:1u];
+    [enc setBytes:sh_gsz length:sizeof sh_gsz atIndex:2u];
+    [enc dispatchThreads:MTLSizeMake(1u, 1u, 1u)
+        threadsPerThreadgroup:MTLSizeMake(1u, 1u, 1u)];
+
     gpu_chem_1e_p op1 = {b->n_atoms, b->n_shells, n, 0u, n, 1u, 0u, 0u};
+    [enc setComputePipelineState:c->one_electron_sp];
+    [enc setBuffer:atoms offset:atoms_off atIndex:0u];
+    [enc setBuffer:sgeom offset:sgeom_off atIndex:1u];
+    [enc setBuffer:smeta offset:smeta_off atIndex:2u];
+    [enc setBuffer:prims offset:prims_off atIndex:3u];
+    [enc setBuffer:c->boys_tab offset:0u atIndex:4u];
+    [enc setBuffer:sc->_priv[CHEM_SC_PRIV_S] offset:0u atIndex:5u];
+    [enc setBuffer:sc->_priv[CHEM_SC_PRIV_T] offset:0u atIndex:6u];
+    [enc setBuffer:sc->_priv[CHEM_SC_PRIV_V] offset:0u atIndex:7u];
+    [enc setBuffer:sc->_priv[CHEM_SC_PRIV_ERR] offset:0u atIndex:8u];
+    [enc setBytes:&op1 length:sizeof op1 atIndex:9u];
+    [enc dispatchThreadgroupsWithIndirectBuffer:sc->_priv[CHEM_SC_PRIV_IND]
+                           indirectBufferOffset:0u
+                          threadsPerThreadgroup:MTLSizeMake(16u, 16u, 1u)];
+
     [enc setComputePipelineState:c->one_electron];
     [enc setBuffer:atoms offset:atoms_off atIndex:0u];
     [enc setBuffer:sgeom offset:sgeom_off atIndex:1u];
@@ -4213,8 +5190,9 @@ static bm_status encode_rhf_scf_core(
     [enc setBuffer:sc->_priv[CHEM_SC_PRIV_V] offset:0u atIndex:7u];
     [enc setBuffer:sc->_priv[CHEM_SC_PRIV_ERR] offset:0u atIndex:8u];
     [enc setBytes:&op1 length:sizeof op1 atIndex:9u];
-    [enc dispatchThreads:MTLSizeMake(b->n_shells, b->n_shells, 1u)
-        threadsPerThreadgroup:MTLSizeMake(16u, 16u, 1u)];
+    [enc dispatchThreadgroupsWithIndirectBuffer:sc->_priv[CHEM_SC_PRIV_IND]
+                           indirectBufferOffset:12u
+                          threadsPerThreadgroup:MTLSizeMake(16u, 16u, 1u)];
 
     [enc setComputePipelineState:c->add_hcore];
     [enc setBuffer:sc->_priv[CHEM_SC_PRIV_T] offset:0u atIndex:0u];
@@ -4345,7 +5323,7 @@ static bm_status encode_rhf_scf_core(
                                indirectBufferOffset:12u
                               threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
 
-        [enc setComputePipelineState:c->fock_jk_sg];
+        [enc setComputePipelineState:c->fock_jk_sg_sp];
         [enc setBuffer:sc->_priv[CHEM_SC_PRIV_P] offset:0u atIndex:0u];
         [enc setBuffer:sc->_priv[CHEM_SC_PRIV_PSYM] offset:0u atIndex:1u];
         [enc setBuffer:sc->_priv[CHEM_SC_PRIV_SYMP] offset:0u atIndex:2u];
@@ -4363,6 +5341,26 @@ static bm_status encode_rhf_scf_core(
         [enc setBytes:&fp length:sizeof fp atIndex:14u];
         [enc dispatchThreadgroupsWithIndirectBuffer:ind
                                indirectBufferOffset:0u
+                              threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
+
+        [enc setComputePipelineState:c->fock_jk_sg];
+        [enc setBuffer:sc->_priv[CHEM_SC_PRIV_P] offset:0u atIndex:0u];
+        [enc setBuffer:sc->_priv[CHEM_SC_PRIV_PSYM] offset:0u atIndex:1u];
+        [enc setBuffer:sc->_priv[CHEM_SC_PRIV_SYMP] offset:0u atIndex:2u];
+        [enc setBuffer:sc->_priv[CHEM_SC_PRIV_PPRIM] offset:0u atIndex:3u];
+        [enc setBuffer:sc->_priv[CHEM_SC_PRIV_SYMM] offset:0u atIndex:4u];
+        [enc setBuffer:sc->_priv[CHEM_SC_PRIV_ROFF] offset:0u atIndex:5u];
+        [enc setBuffer:sc->_priv[CHEM_SC_PRIV_RNBR] offset:0u atIndex:6u];
+        [enc setBuffer:sc->_priv[CHEM_SC_PRIV_RPIDX] offset:0u atIndex:7u];
+        [enc setBuffer:sc->_priv[CHEM_SC_PRIV_RQ] offset:0u atIndex:8u];
+        [enc setBuffer:sc->_priv[CHEM_SC_PRIV_CNTS] offset:0u atIndex:9u];
+        [enc setBuffer:c->boys_tab offset:0u atIndex:10u];
+        [enc setBuffer:sc->_priv[CHEM_SC_PRIV_J] offset:0u atIndex:11u];
+        [enc setBuffer:sc->_priv[CHEM_SC_PRIV_K] offset:0u atIndex:12u];
+        [enc setBuffer:sc->_priv[CHEM_SC_PRIV_ERR] offset:0u atIndex:13u];
+        [enc setBytes:&fp length:sizeof fp atIndex:14u];
+        [enc dispatchThreadgroupsWithIndirectBuffer:ind
+                               indirectBufferOffset:96u
                               threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
 
         [enc setComputePipelineState:c->scf_fock_energy];
@@ -4562,7 +5560,8 @@ static bm_status encode_dft_xc_core(
     const uint32_t n = b->n_bf;
     const uint32_t nn = n * n;
     uint32_t chunk_g = 4096u;
-    if (n > 256u) chunk_g = 1024u;
+    if (n > 256u) chunk_g = 2048u;
+    if (n > 512u) chunk_g = 1024u;
     if (n > 1024u) chunk_g = 256u;
     if (chunk_g > g_count) chunk_g = g_count;
 
@@ -4657,8 +5656,8 @@ static bm_status encode_dft_xc_core(
         [enc setBuffer:gz_b offset:0u atIndex:7u];
         [enc setBuffer:sc->_priv[CHEM_SC_PRIV_ERR] offset:0u atIndex:8u];
         [enc setBytes:&dp length:sizeof dp atIndex:9u];
-        [enc dispatchThreads:MTLSizeMake(bc, b->n_shells, 1u)
-            threadsPerThreadgroup:MTLSizeMake(16u, 16u, 1u)];
+        [enc dispatchThreads:MTLSizeMake(b->n_shells, bc, 1u)
+            threadsPerThreadgroup:MTLSizeMake(32u, 8u, 1u)];
 
         // U = Phi * P  ([bc, n] * [n, n])
         encode_sgemm_into(c, enc, sc->_priv[CHEM_SC_PRIV_PHI], 0u, dens_buf,
