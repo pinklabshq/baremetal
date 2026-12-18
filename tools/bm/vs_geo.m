@@ -338,7 +338,6 @@ typedef struct gv_state {
     id<MTLBuffer> mg_cpx0, mg_cpy0, mg_cpz0;
     id<MTLBuffer> mg_cpx1, mg_cpy1, mg_cpz1;
     NSMutableArray<id<MTLBuffer>> *mg_step_bufs;
-    id<MTLBuffer> mg_rtm_fwd_stack;
     id<MTLBuffer> mg_rtm_r0, mg_rtm_r1, mg_rtm_r2;
     id<MTLBuffer> mg_rtm_img_alt, mg_rtm_ill_alt;
     id<MTLBuffer> mg_kir_img_alt;
@@ -2925,15 +2924,13 @@ static void add_mpsg_rtm(gv_state *st)
     const float dt2 = d->dt * d->dt;
     const float src_sc = dt2 / (d->dx * d->dy * d->dz);
 
-    // Forward stack holds all nt wavefields + 1 zero seed bank so backward correlates cleanly.
-    st->mg_rtm_fwd_stack = new_shared_buf((size_t)(nt + 2u) * nc * sizeof(float));
     st->mg_rtm_r0 = new_shared_buf(nc * sizeof(float));
     st->mg_rtm_r1 = new_shared_buf(nc * sizeof(float));
     st->mg_rtm_r2 = new_shared_buf(nc * sizeof(float));
     st->mg_rtm_img_alt = new_shared_buf(nc * sizeof(float));
     st->mg_rtm_ill_alt = new_shared_buf(nc * sizeof(float));
-    if (!st->mg_rtm_fwd_stack || !st->mg_rtm_r0 || !st->mg_rtm_r1 ||
-        !st->mg_rtm_r2 || !st->mg_rtm_img_alt || !st->mg_rtm_ill_alt) {
+    if (!st->mg_rtm_r0 || !st->mg_rtm_r1 || !st->mg_rtm_r2 ||
+        !st->mg_rtm_img_alt || !st->mg_rtm_ill_alt) {
         return;
     }
 
@@ -3149,10 +3146,10 @@ static void add_mpsg_rtm(gv_state *st)
         [f2 addObject:fd];
         [r2 addObject:rd];
     }
-    // After even nt steps, accumulated unnormalized image is in td_im[0] (mg_rtm_img_alt),
-    // illum is in td_il[0] (out_buf[1]). Graph 3 writes normalized image into td_im[1] (out_buf[0]).
+    // Graph 3 writes normalized image into the opposite bank from td_im[nt & 1u]
+    // so input and output buffers never alias for odd or even n_steps.
     NSDictionary *f3 = @{ n_im : td_im[nt & 1u], n_il : td_il[nt & 1u] };
-    NSDictionary *r3 = @{ n_out : td_im[1] };
+    NSDictionary *r3 = @{ n_out : td_im[(nt & 1u) ^ 1u] };
 
     const MPSGraphOptimization opts[2] = {MPSGraphOptimizationLevel1, MPSGraphOptimizationLevel0};
     const char *olbl[2] = {"L1", "L0"};
@@ -3507,6 +3504,9 @@ static bm_status run_mpsg_once(gv_state *st, BMVsGeoCand *cand, int use_event)
             if ((nb & 1u) != 0u) {
                 id<MTLBlitCommandEncoder> bl = [mcb blitCommandEncoder];
                 if (bl != nil) {
+                    [bl copyFromBuffer:st->mg_rtm_img_alt sourceOffset:0u
+                              toBuffer:st->out_buf[VS_BASE][0] destinationOffset:0u
+                                  size:st->out_bytes[0]];
                     [bl copyFromBuffer:st->mg_rtm_ill_alt sourceOffset:0u
                               toBuffer:st->out_buf[VS_BASE][1] destinationOffset:0u
                                   size:st->out_bytes[1]];
@@ -3736,7 +3736,6 @@ static void gv_release(void *state)
     st->mg_cpx0 = nil; st->mg_cpy0 = nil; st->mg_cpz0 = nil;
     st->mg_cpx1 = nil; st->mg_cpy1 = nil; st->mg_cpz1 = nil;
     st->mg_step_bufs = nil;
-    st->mg_rtm_fwd_stack = nil;
     st->mg_rtm_r0 = nil; st->mg_rtm_r1 = nil; st->mg_rtm_r2 = nil;
     st->mg_rtm_img_alt = nil; st->mg_rtm_ill_alt = nil;
     st->mg_kir_img_alt = nil;

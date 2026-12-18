@@ -3359,12 +3359,13 @@ static void kirchhoff_zrange_worker(void *ctx, uint32_t idx)
                             vfmaq_f32(vdupq_n_f32(dmy * dmy), dmx, dmx);
                         uint32x4_t in_ap = vcltq_f32(h2, vdupq_n_f32(ap_max2));
                         if (vmaxvq_u32(in_ap) == 0u) continue;
-                        if (vmaxvq_u32(vcgtq_f32(h2, vdupq_n_f32(ap_tap2))) !=
-                            0u) {
+                        if (vminvq_u32(in_ap) == 0u ||
+                            vmaxvq_u32(vcgtq_f32(h2, vdupq_n_f32(ap_tap2))) !=
+                                0u) {
                             float h2a[4], ta[4];
                             vst1q_f32(h2a, h2);
                             for (int k = 0; k < 4; k++) {
-                                if (h2a[k] >= ap_max2) {
+                                if (!(h2a[k] < ap_max2)) {
                                     ta[k] = 0.0f;
                                 } else if (h2a[k] <= ap_tap2) {
                                     ta[k] = 1.0f;
@@ -3454,7 +3455,7 @@ static void kirchhoff_zrange_worker(void *ctx, uint32_t idx)
                         float dmx = px - 0.5f * (sx + rx);
                         float dmy = py - 0.5f * (sy_p + ry);
                         float h2 = dmx * dmx + dmy * dmy;
-                        if (h2 >= ap_max2) continue;
+                        if (!(h2 < ap_max2)) continue;
                         if (h2 > ap_tap2) {
                             float hm = sqrtf(h2);
                             taper = 0.5f *
@@ -3475,7 +3476,7 @@ static void kirchhoff_zrange_worker(void *ctx, uint32_t idx)
                         t_tot = (rs + rr) * inv_v;
                     }
                     float u = (t_tot - t0) * inv_dt;
-                    if (u < 0.0f || u > u_max) continue;
+                    if (!(u >= 0.0f && u <= u_max)) continue;
                     float w = taper;
                     if (!no_w) {
                         float rsc = rs > r_min ? rs : r_min;
@@ -3521,12 +3522,12 @@ bm_cpu_geo_kirchhoff_zrange_f32(const bm_geo_kirchhoff_desc *desc,
                                    (size_t)desc->n_traces * desc->n_samples);
         err |= validate_f32_finite(src_pos, (size_t)desc->n_traces * 3u);
         err |= validate_f32_finite(rec_pos, (size_t)desc->n_traces * 3u);
-        if (desc->tt_mode == BM_GEO_TT_TABLES) {
-            for (uint32_t m = 0u; m < desc->n_traces; m++) {
-                if (trace_tt_idx[2u * m] >= desc->n_tt_tables ||
-                    trace_tt_idx[2u * m + 1u] >= desc->n_tt_tables) {
-                    err |= GEO_ERR_RANGE;
-                }
+    }
+    if (desc->tt_mode == BM_GEO_TT_TABLES) {
+        for (uint32_t m = 0u; m < desc->n_traces; m++) {
+            if (trace_tt_idx[2u * m] >= desc->n_tt_tables ||
+                trace_tt_idx[2u * m + 1u] >= desc->n_tt_tables) {
+                err |= GEO_ERR_RANGE;
             }
         }
     }

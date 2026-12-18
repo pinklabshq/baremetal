@@ -1497,6 +1497,24 @@ static void test_cpu_kirchhoff_physics(void)
            bx, by, bz, bval / rms);
     CHECK(bx == 16u && by == 14u && bz == 18u && (bval / rms) > 10.0);
     free(dtr); free(dsp); free(drp); free(pimg);
+
+    // 3. Exact aperture_taper == aperture_max boundary inside a 4-wide NEON lane!
+    // Midpoint at (0,0), grid x = {0, 10, 20, 30} -> x=20 hits h2 == ap_max2 == ap_tap2
+    // while x=0,10 are strictly inside. Must match pure-double reference (0.0 at x=20).
+    bm_geo_kirchhoff_desc bd = {4u, 1u, 2u, 1u, 16u, 0u, BM_GEO_TT_STRAIGHT_RAY,
+                                BM_GEO_INTERP_LINEAR, 0u, 0.0f, 0.0f, 10.0f,
+                                10.0f, 10.0f, 10.0f, 0.0f, 1e-3f, 2000.0f,
+                                5.0f, 20.0f, 20.0f};
+    float btr[16];
+    for (int k = 0; k < 16; k++) btr[k] = 1.0f;
+    float bsp[3] = {0.0f, 0.0f, 0.0f}, brp[3] = {0.0f, 0.0f, 0.0f};
+    float bimg[8] = {0};
+    double bref[8] = {0};
+    CHECK(bm_cpu_geo_kirchhoff_f32(&bd, btr, bsp, brp, NULL, NULL, NULL, bimg,
+                                   NULL, NULL) == BM_OK);
+    ref_kirchhoff_d(&bd, btr, bsp, brp, NULL, NULL, NULL, bref);
+    CHECK(bimg[0] > 0.0f && bimg[1] > 0.0f && bimg[2] == 0.0f && bimg[3] == 0.0f);
+    CHECK(rel_l2_f32_vs_f64(bimg, bref, 8u) < 1e-5);
 }
 
 typedef struct cpu_tsan_arg {
@@ -1820,6 +1838,100 @@ static void test_hw_gpu_parity(id<MTLDevice> dev)
         CHECK(rel_l2_f32((const float *)b_im.contents, cim, nc) < 1e-4);
         CHECK(fabs(gi.l2_image - ci.l2_image) <= 1e-4 * (ci.l2_image + 1e-6));
         free(cim);
+    }
+
+    // 6. Audit regression checks:
+    //    (a) Eikonal -0.0f src_t0 canonicalization (must solve to 0.0, not 1e30!).
+    //    (b) Elastic last-step explosive source overflow with info == NULL -> BM_ERR_NONFINITE.
+    //    (c) RTM BM_GEO_RTM_UNNORMALIZED illum_out overflow with info == NULL -> BM_ERR_NONFINITE.
+    //    (d) Kirchhoff GPU vs CPU exact aperture_taper == aperture_max boundary.
+    {
+        bm_geo_eikonal_desc ed = {8u, 8u, 8u, 1u, 0u, 0u, 10.0f, 10.0f, 10.0f, 1e-5f};
+        size_t nc = 512u;
+        id<MTLBuffer> b_sl = make_shared(dev, nc * sizeof(float));
+        id<MTLBuffer> b_sx = make_shared(dev, 3u * sizeof(uint32_t));
+        id<MTLBuffer> b_t0 = make_shared(dev, sizeof(float));
+        id<MTLBuffer> b_to = make_shared(dev, nc * sizeof(float));
+        for (size_t i = 0u; i < nc; i++) ((float *)b_sl.contents)[i] = 1.0f / 2000.0f;
+        uint32_t sx[3] = {4u, 4u, 4u};
+        memcpy(b_sx.contents, sx, sizeof sx);
+        ((float *)b_t0.contents)[0] = -0.0f;
+        bm_geo_eikonal_info gi = {0};
+        CHECK(bm_gpu_geo_eikonal3d_f32(gpu, &ed, (__bridge void *)b_sl,
+                                       (__bridge void *)b_sx,
+                                       (__bridge void *)b_t0,
+                                       (__bridge void *)b_to, NULL, &gi) == BM_OK);
+        CHECK(gi.converged == 1u && gi.max_time < 0.1);
+        CHECK(((const float *)b_to.contents)[(4u * 8u + 4u) * 8u + 4u] == 0.0f);
+    }
+    {
+        bm_geo_elastic_desc ed = {4u, 4u, 4u, 1u, 0u, 0u, 0u, 0u,
+                                  BM_GEO_SRC_EXPLOSIVE, 2u, 2u, 2u, 0u,
+                                  1.0f, 1.0f, 1.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        size_t nc = 64u;
+        id<MTLBuffer> b_med = make_shared(dev, 3u * nc * sizeof(float));
+        id<MTLBuffer> b_vel = make_shared(dev, 3u * nc * sizeof(float));
+        id<MTLBuffer> b_str = make_shared(dev, 6u * nc * sizeof(float));
+        id<MTLBuffer> b_wav = make_shared(dev, sizeof(float));
+        float *med = (float *)b_med.contents;
+        for (size_t i = 0u; i < nc; i++) {
+            med[i] = 1.0f; med[nc + i] = 1.0f; med[2u * nc + i] = 1.0f;
+        }
+        memset(b_vel.contents, 0, b_vel.length);
+        memset(b_str.contents, 0, b_str.length);
+        ((float *)b_str.contents)[(2u * 4u + 2u) * 4u + 2u] = 3.0e38f;
+        ((float *)b_wav.contents)[0] = 3.0e38f;
+        CHECK(bm_gpu_geo_elastic_fdtd_f32(
+                  gpu, &ed, (__bridge void *)b_med, (__bridge void *)b_vel,
+                  (__bridge void *)b_str, (__bridge void *)b_wav, NULL, NULL,
+                  NULL, NULL, NULL) == BM_ERR_NONFINITE);
+    }
+    {
+        bm_geo_rtm_desc rd = {4u, 4u, 4u, 1u, 1u, 2u, 2u, 2u, 0u, 0u, 0u,
+                              BM_GEO_RTM_UNNORMALIZED, 1.0f, 1.0f, 1.0f, 1.0f,
+                              1e-6f, 0.0f, 0.0f, 0.0f, 0.0f};
+        size_t nc = 64u;
+        id<MTLBuffer> b_vp = make_shared(dev, nc * sizeof(float));
+        id<MTLBuffer> b_sw = make_shared(dev, sizeof(float));
+        id<MTLBuffer> b_rx = make_shared(dev, 3u * sizeof(uint32_t));
+        id<MTLBuffer> b_rd = make_shared(dev, sizeof(float));
+        id<MTLBuffer> b_im = make_shared(dev, nc * sizeof(float));
+        id<MTLBuffer> b_il = make_shared(dev, nc * sizeof(float));
+        for (size_t i = 0u; i < nc; i++) ((float *)b_vp.contents)[i] = 1.0f;
+        ((float *)b_sw.contents)[0] = 1.0e25f;
+        uint32_t rx[3] = {2u, 2u, 2u};
+        memcpy(b_rx.contents, rx, sizeof rx);
+        ((float *)b_rd.contents)[0] = 1.0e-20f; // sh*rv finite, sh*sh = Inf!
+        CHECK(bm_gpu_geo_rtm_f32(gpu, &rd, (__bridge void *)b_vp,
+                                 (__bridge void *)b_sw, (__bridge void *)b_rx,
+                                 (__bridge void *)b_rd, (__bridge void *)b_im,
+                                 (__bridge void *)b_il, NULL,
+                                 NULL) == BM_ERR_NONFINITE);
+    }
+    {
+        bm_geo_kirchhoff_desc bd = {4u, 1u, 2u, 1u, 16u, 0u, BM_GEO_TT_STRAIGHT_RAY,
+                                    BM_GEO_INTERP_LINEAR, 0u, 0.0f, 0.0f, 10.0f,
+                                    10.0f, 10.0f, 10.0f, 0.0f, 1e-3f, 2000.0f,
+                                    5.0f, 20.0f, 20.0f};
+        id<MTLBuffer> b_tr = make_shared(dev, 16u * sizeof(float));
+        id<MTLBuffer> b_sp = make_shared(dev, 3u * sizeof(float));
+        id<MTLBuffer> b_rp = make_shared(dev, 3u * sizeof(float));
+        id<MTLBuffer> b_im = make_shared(dev, 8u * sizeof(float));
+        for (int k = 0; k < 16; k++) ((float *)b_tr.contents)[k] = 1.0f;
+        memset(b_sp.contents, 0, b_sp.length);
+        memset(b_rp.contents, 0, b_rp.length);
+        float cimg[8] = {0};
+        CHECK(bm_cpu_geo_kirchhoff_f32(&bd, (const float *)b_tr.contents,
+                                       (const float *)b_sp.contents,
+                                       (const float *)b_rp.contents, NULL, NULL,
+                                       NULL, cimg, NULL, NULL) == BM_OK);
+        CHECK(bm_gpu_geo_kirchhoff_f32(gpu, &bd, (__bridge void *)b_tr,
+                                       (__bridge void *)b_sp,
+                                       (__bridge void *)b_rp, NULL, NULL, NULL,
+                                       (__bridge void *)b_im, NULL,
+                                       NULL) == BM_OK);
+        CHECK(rel_l2_f32((const float *)b_im.contents, cimg, 8u) < 1e-5);
+        CHECK(((const float *)b_im.contents)[2] == 0.0f && cimg[2] == 0.0f);
     }
 
     bm_gpu_geo_free(gpu);
@@ -2187,6 +2299,33 @@ static void test_hw_hetero_splits_and_recal(id<MTLDevice> dev)
     }
     CHECK(rel_l2_f32((const float *)b_im.contents, ref, nc) < 1e-4);
     free(ref);
+
+    // HETERO Kirchhoff TABLES OOB trace_tt_idx + NaN src_pos safety (must NOT OOB read or crash!).
+    {
+        bm_geo_kirchhoff_desc td = kd;
+        td.tt_mode = BM_GEO_TT_TABLES;
+        td.n_tt_tables = 2u;
+        id<MTLBuffer> b_tt = make_shared(dev, 2u * nc * sizeof(float));
+        id<MTLBuffer> b_ti = make_shared(dev, td.n_traces * 2u * sizeof(uint32_t));
+        for (size_t i = 0u; i < 2u * nc; i++) ((float *)b_tt.contents)[i] = 0.05f;
+        memset(b_ti.contents, 0, b_ti.length);
+        ((uint32_t *)b_ti.contents)[0] = 999999u; // OOB table index!
+        CHECK(bm_gpu_geo_set_split(het, 0.5f) == BM_OK);
+        CHECK(bm_gpu_geo_kirchhoff_f32(
+                  het, &td, (__bridge void *)b_tr, (__bridge void *)b_sp,
+                  (__bridge void *)b_rp, NULL, (__bridge void *)b_tt,
+                  (__bridge void *)b_ti, (__bridge void *)b_im, NULL,
+                  NULL) == BM_ERR_RANGE);
+        ((uint32_t *)b_ti.contents)[0] = 0u;
+        float saved_sx = sp[0];
+        sp[0] = NAN; // NaN src_pos under HETERO split!
+        CHECK(bm_gpu_geo_kirchhoff_f32(
+                  het, &td, (__bridge void *)b_tr, (__bridge void *)b_sp,
+                  (__bridge void *)b_rp, NULL, (__bridge void *)b_tt,
+                  (__bridge void *)b_ti, (__bridge void *)b_im, NULL,
+                  NULL) == BM_ERR_NONFINITE);
+        sp[0] = saved_sx;
+    }
 
     // 2. Multi-shot Acoustic FDTD extreme splits (0.01, 0.99) + 66-call adaptive recal!
     bm_geo_acoustic_desc ad = {16u, 16u, 16u, 4u, 4u, 2u, 2u, 2u, 2u, 0u,
