@@ -322,7 +322,7 @@ if(NOT CMAKE_C_FLAGS MATCHES "-fsanitize" AND NOT BM_SANITIZE)
             $<TARGET_FILE:test_vision> $<TARGET_FILE:test_comm>
             $<TARGET_FILE:test_spectral> $<TARGET_FILE:test_sph>
             $<TARGET_FILE:test_mpm> $<TARGET_FILE:test_astro>
-            $<TARGET_FILE:test_chem>)
+            $<TARGET_FILE:test_chem> $<TARGET_FILE:test_geo>)
   set_tests_properties(sme_streaming_only PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 # The listings under tests/sme say the check itself works: it must reject SVE
@@ -1729,3 +1729,27 @@ target_link_libraries(test_chem PRIVATE
   "-framework Foundation")
 add_test(NAME chem_hw COMMAND test_chem hw)
 set_tests_properties(chem_hw PROPERTIES LABELS hw TIMEOUT 300)
+
+# Whole-machine computational seismology checks cover descriptor/range/
+# subnormal-inverse/non-finite/overlap validation, pure-double parity across
+# all five engines (8th-order 3D acoustic FDTD with CFS-CPML, 4th-order 3D
+# Virieux staggered-grid elastic velocity-stress FDTD, boundary-reconstructed
+# Reverse-Time Migration and FWI adjoint imaging, 3D upwind Godunov Eikonal,
+# and 3D Kirchhoff Pre-Stack Depth Migration), analytical 3D homogeneous Green's
+# function 1/(4*pi*r) decay and arrival time, >50 dB CPML absorption, exact P/S
+# elastic wave separation and mu == 0 acoustic limit, exact discrete RTM adjoint
+# dot-product identity and 2-layer reflector-depth recovery, homogeneous and
+# linear-v(z) arccosh Eikonal travel times, 3D point-diffractor Kirchhoff
+# focusing, and 4-thread CPU TSan stress (non-hw); geo_hw covers Metal GPU
+# parity across all five engines, overflow-proof scaled summary reductions,
+# strict MTLStorageModePrivate matrices at 1x1x1, extreme 0.01/0.99 hetero
+# splits with 66-call adaptive recalibration, single-CB 5-op encode chaining
+# with 0xA5 guard canaries at off4=4u, and 4-caller shared-handle TSan stress.
+bm_add_test(test_geo SOURCES test_geo.m)
+target_compile_options(test_geo PRIVATE
+  $<$<COMPILE_LANGUAGE:OBJC>:-fobjc-arc>)
+target_link_libraries(test_geo PRIVATE
+  "-framework Metal"
+  "-framework Foundation")
+add_test(NAME geo_hw COMMAND test_geo hw)
+set_tests_properties(geo_hw PROPERTIES LABELS hw TIMEOUT 300)
