@@ -324,7 +324,8 @@ if(NOT CMAKE_C_FLAGS MATCHES "-fsanitize" AND NOT BM_SANITIZE)
             $<TARGET_FILE:test_mpm> $<TARGET_FILE:test_astro>
             $<TARGET_FILE:test_chem> $<TARGET_FILE:test_geo>
             $<TARGET_FILE:test_plasma> $<TARGET_FILE:test_lp>
-            $<TARGET_FILE:test_transport> $<TARGET_FILE:test_mhd>)
+            $<TARGET_FILE:test_transport> $<TARGET_FILE:test_mhd>
+            $<TARGET_FILE:test_sar>)
   set_tests_properties(sme_streaming_only PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 # The listings under tests/sme say the check itself works: it must reject SVE
@@ -1847,3 +1848,25 @@ target_link_libraries(test_mhd PRIVATE
   "-framework Foundation")
 add_test(NAME mhd_hw COMMAND test_mhd hw)
 set_tests_properties(mhd_hw PROPERTIES LABELS hw TIMEOUT 300)
+
+# Whole-machine Synthetic Aperture Radar (SAR) and InSAR checks cover parameter
+# validation, LFM matched-filter and dechirp double parity with 0-bin peak
+# localization, PSLR (-13.26 dB rect, <= -35 dB Hamming/Taylor), and Parseval
+# energy preservation; 3D arbitrary-trajectory TDBP X-band double parity, <0.05
+# pixel IPR localization, coherent gain Na, and linear superposition; Omega-K
+# unitary RFM energy conservation and near/mid/far TDBP cross-validation; PGA
+# synthetic quad+cubic+sin phase-error recovery (<0.05 rad) with peak restore
+# and entropy drop; InSAR coherence bounds and >6*pi topographic 2D DCT-WLS
+# phase unwrapping (<1e-4 rad RMSE); and 4-thread CPU TSan stress (non-hw);
+# sar_hw covers Metal GPU and HETERO parity across all five engines, overflow-
+# proof 1e20f summaries, strict MTLStorageModePrivate matrices, single-CB 5-op
+# encode chaining with off4=4u and 0xA5 guard canaries, extreme 0.01/0.99
+# hetero splits with 66-call recalibration, and 4-caller shared-handle stress.
+bm_add_test(test_sar SOURCES test_sar.m)
+target_compile_options(test_sar PRIVATE
+  $<$<COMPILE_LANGUAGE:OBJC>:-fobjc-arc>)
+target_link_libraries(test_sar PRIVATE
+  "-framework Metal"
+  "-framework Foundation")
+add_test(NAME sar_hw COMMAND test_sar hw)
+set_tests_properties(sar_hw PROPERTIES LABELS hw TIMEOUT 300)
