@@ -13,9 +13,10 @@
 enum { VS_BASE = 0, VS_OURS = 1 };
 
 // One (case, size) to set up.
+#define VS_MAX_DIMS 5
 typedef struct vs_request {
     const char *name;
-    uint64_t dims[4];
+    uint64_t dims[VS_MAX_DIMS];
     int dim_count;
     // VS_BASE or VS_OURS to replace that side's first output with a NaN
     // before its check, so the check must fail; -1 for neither.
@@ -723,5 +724,16 @@ bm_status vs_astro_prepare(const vs_request *request, vs_pair *pair,
 // and zero-malloc 10-core GCD baselines.
 bm_status vs_chem_prepare(const vs_request *request, vs_pair *pair,
                           char *message, size_t message_size);
+
+// Whole-machine baremetal computational seismology cases (single-CB 8th-order
+// 3D acoustic FDTD with CFS-CPML, single-CB 4th-order 3D Virieux staggered-
+// grid elastic velocity-stress FDTD, single-CB boundary-reconstructed Reverse-
+// Time Migration, single-CB 3D upwind Godunov Eikonal, whole-machine 3D
+// Kirchhoff Pre-Stack Depth Migration, and whole-machine multi-shot 3D
+// acoustic wave propagation) raced head to head against Apple MPSGraph
+// (L1/L0/exL1/exL0 + .ev), Accelerate (vDSP / vForce), and zero-malloc
+// 10-core GCD baselines.
+bm_status vs_geo_prepare(const vs_request *request, vs_pair *pair,
+                         char *message, size_t message_size);
 
 #endif

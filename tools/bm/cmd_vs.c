@@ -519,6 +519,16 @@ typedef struct vs_case {
 #define CHEM_GPU_FOCK_SIZES "64 128 256 384"
 #define CHEM_GPU_SCF_SIZES "32x15 64x15 128x15 192x15"
 #define CHEM_HETERO_DFT_SIZES "32768x64 65536x128 131072x128 262144x128"
+#define GEO_GPU_ACOUSTIC_SIZES                                                 \
+    "64x64x64x16 96x96x96x16 128x128x128x16 160x160x160x12"
+#define GEO_GPU_ELASTIC_SIZES                                                  \
+    "48x48x48x16 64x64x64x16 96x96x96x12 128x128x128x8"
+#define GEO_GPU_RTM_SIZES "48x48x48x16 64x64x64x16 80x80x80x16 96x96x96x12"
+#define GEO_GPU_EIKONAL_SIZES "48x48x48 64x64x64 96x96x96 128x128x128"
+#define GEO_HETERO_KIRCHHOFF_SIZES                                             \
+    "32x32x64x256 48x48x64x512 64x64x64x1024 64x64x96x2048"
+#define GEO_HETERO_ACOUSTIC_SHOTS_SIZES                                        \
+    "4x64x64x64x8 8x64x64x64x8 4x96x96x96x8 8x96x96x96x8"
 
 // One line per case. A case on another device brings its own prepare.
 static const vs_case cases[] = {
@@ -2637,6 +2647,39 @@ static const vs_case cases[] = {
      "Accelerate cblas_sgemm+vForce/GCD)",
      "bm_gpu_chem_dft_xc_f32 (HETERO GPU MMA + Dual-SME2/NEON PBE GGA XC)",
      CHEM_HETERO_DFT_SIZES, "4096x32", vs_chem_prepare},
+    // Whole-machine baremetal computational seismology engine: 8th-order 3D
+    // acoustic FDTD with CPML, 4th-order Virieux staggered elastic FDTD with
+    // CPML, boundary-reconstructed RTM, 3D Block-FIM Eikonal, 3D Kirchhoff
+    // PSDM, and multi-shot acoustic FDTD raced against Apple MPSGraph
+    // (exL1/exL0/L1/L0 + .ev), Accelerate (vDSP/vForce), and zero-malloc
+    // 10-core GCD baselines.
+    {"gpu.geo.acoustic_fdtd.f32",
+     "fastest passing of MPSGraph (exL1/exL0/L1/L0 + .ev), vDSP + 10-core GCD, "
+     "and 10-core GCD",
+     "bm_gpu_geo_acoustic_fdtd_f32 (2.5D Z-stream Metal 8th-order + CPML)",
+     GEO_GPU_ACOUSTIC_SIZES, "32x32x32x4", vs_geo_prepare},
+    {"gpu.geo.elastic_fdtd.f32",
+     "fastest passing of MPSGraph (exL1/exL0/L1/L0 + .ev) and 10-core GCD",
+     "bm_gpu_geo_elastic_fdtd_f32 (2.5D Z-stream Metal Virieux 4th-order + CPML)",
+     GEO_GPU_ELASTIC_SIZES, "24x24x24x4", vs_geo_prepare},
+    {"gpu.geo.rtm.f32",
+     "fastest passing of MPSGraph (exL1/exL0/L1/L0 + .ev) and 10-core GCD",
+     "bm_gpu_geo_rtm_f32 (single-CB boundary-reconstructed Metal RTM)",
+     GEO_GPU_RTM_SIZES, "24x24x24x4", vs_geo_prepare},
+    {"gpu.geo.eikonal3d.f32",
+     "fastest passing of sequential 8-octant sweep and 10-core block-plane GCD",
+     "bm_gpu_geo_eikonal3d_f32 (single-CB Metal 8x8x8 Red-Black Block-FIM)",
+     GEO_GPU_EIKONAL_SIZES, "24x24x24", vs_geo_prepare},
+    {"geo.hetero.kirchhoff.f32",
+     "fastest passing single-device baseline (MPSGraph + .ev, vForce + "
+     "10-core GCD, and 10-core GCD)",
+     "bm_gpu_geo_kirchhoff_f32 (HETERO Metal + 10-core NEON Kirchhoff PSDM)",
+     GEO_HETERO_KIRCHHOFF_SIZES, "16x16x16x32", vs_geo_prepare},
+    {"geo.hetero.acoustic_shots.f32",
+     "fastest passing single-device baseline (MPSGraph + .ev, vDSP + 10-core "
+     "GCD, and 10-core GCD)",
+     "bm_gpu_geo_acoustic_fdtd_f32 (HETERO Metal + 10-core NEON shot batch)",
+     GEO_HETERO_ACOUSTIC_SHOTS_SIZES, "2x24x24x24x4", vs_geo_prepare},
 };
 
 #define CASE_COUNT (sizeof cases / sizeof cases[0])
@@ -2984,14 +3027,15 @@ static bm_result *push_result(vs_session *session)
     return result;
 }
 
-static bm_status parse_vs_size(const char *text, uint64_t dims[4], int *count)
+static bm_status parse_vs_size(const char *text, uint64_t dims[VS_MAX_DIMS],
+                               int *count)
 {
     if (text == NULL || text[0] == '\0' || dims == NULL || count == NULL) {
         return BM_ERR_ARG;
     }
     const char *p = text;
     int n = 0;
-    while (n < 4) {
+    while (n < VS_MAX_DIMS) {
         if (*p < '0' || *p > '9') {
             return BM_ERR_ARG;
         }
@@ -3367,12 +3411,13 @@ int cmd_vs(int argc, char **argv)
         const char *value = argv[++i];
         unsigned long count = 0;
         if (strcmp(arg, "--size") == 0) {
-            uint64_t dims[4];
+            uint64_t dims[VS_MAX_DIMS];
             int dim_count = 0;
             if (parse_vs_size(value, dims, &dim_count) != BM_OK ||
                 strlen(sizes) + strlen(value) + 2 > sizeof sizes) {
                 fprintf(stderr,
-                        "bm: vs: --size wants n, MxNxK, or MxNxDxK, not '%s'\n",
+                        "bm: vs: --size wants 1 to 5 positive dimensions "
+                        "joined by x, not '%s'\n",
                         value);
                 return 2;
             }
