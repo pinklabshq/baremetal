@@ -323,7 +323,8 @@ if(NOT CMAKE_C_FLAGS MATCHES "-fsanitize" AND NOT BM_SANITIZE)
             $<TARGET_FILE:test_spectral> $<TARGET_FILE:test_sph>
             $<TARGET_FILE:test_mpm> $<TARGET_FILE:test_astro>
             $<TARGET_FILE:test_chem> $<TARGET_FILE:test_geo>
-            $<TARGET_FILE:test_plasma> $<TARGET_FILE:test_lp>)
+            $<TARGET_FILE:test_plasma> $<TARGET_FILE:test_lp>
+            $<TARGET_FILE:test_transport>)
   set_tests_properties(sme_streaming_only PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 # The listings under tests/sme say the check itself works: it must reject SVE
@@ -1798,3 +1799,29 @@ target_link_libraries(test_lp PRIVATE
   "-framework Foundation")
 add_test(NAME lp_hw COMMAND test_lp hw)
 set_tests_properties(lp_hw PROPERTIES LABELS hw TIMEOUT 300)
+
+# test_transport checks the transport engine against pure-double references:
+# DDA optical depth, Beer-Lambert attenuation in homogeneous and layered
+# media and unbiased Woodcock and ratio tracking; photon transport on the
+# engines' Philox streams with Henyey-Greenstein moments, the point-source
+# escape probability, the exact point-detector estimate, slab transmission
+# and the beam flux; exact one- and two-group k-infinity, the first
+# generation on the same streams, bare-cube buckling and resampled sites;
+# S_N sweeps, diamond-difference manufactured solutions, discrete balance
+# and octant symmetry; flux-limited diffusion against a dense solve, energy
+# conservation, exact Gaussian variance growth and the |F| <= c E bound;
+# error precedence; and 4-thread CPU TSan stress (non-hw). transport_hw
+# covers every Metal kernel, statuses and summary codes, the
+# MTLStorageModePrivate matrix, extreme hetero splits with 66-call adaptive
+# recalibration, single-CB chaining of every encoder with 0xA5 guard
+# canaries at 4-byte offsets, the synchronous diffusion iteration budget
+# with its full rerun and the max_iters cap, and 4-caller shared-engine TSan
+# stress.
+bm_add_test(test_transport SOURCES test_transport.m)
+target_compile_options(test_transport PRIVATE
+  $<$<COMPILE_LANGUAGE:OBJC>:-fobjc-arc>)
+target_link_libraries(test_transport PRIVATE
+  "-framework Metal"
+  "-framework Foundation")
+add_test(NAME transport_hw COMMAND test_transport hw)
+set_tests_properties(transport_hw PROPERTIES LABELS hw TIMEOUT 600)
