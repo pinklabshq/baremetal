@@ -529,6 +529,8 @@ typedef struct vs_case {
     "32x32x64x256 48x48x64x512 64x64x64x1024 64x64x96x2048"
 #define GEO_HETERO_ACOUSTIC_SHOTS_SIZES                                        \
     "4x64x64x64x8 8x64x64x64x8 4x96x96x96x8 8x96x96x96x8"
+#define PLASMA_PARTICLE_SIZES "262144 1048576 4194304 8388608"
+#define PLASMA_STEP_SIZES "262144x4 1048576x4 4194304x4 8388608x2"
 
 // One line per case. A case on another device brings its own prepare.
 static const vs_case cases[] = {
@@ -2680,6 +2682,44 @@ static const vs_case cases[] = {
      "GCD, and 10-core GCD)",
      "bm_gpu_geo_acoustic_fdtd_f32 (HETERO Metal + 10-core NEON shot batch)",
      GEO_HETERO_ACOUSTIC_SHOTS_SIZES, "2x24x24x24x4", vs_geo_prepare},
+    // Whole-machine baremetal particle-in-cell plasma against MPSGraph
+    // (L1/L0/exL1/exL0 + .ev), Accelerate (vDSP FFT, vForce), and zero-malloc
+    // 10-core GCD baselines, on seeded plasmas at 32 particles per cell.
+    {"plasma.hetero.gather_fields.f32",
+     "fastest passing of MPSGraph (L1/L0/exL1/exL0 + .ev) 27-point gathers "
+     "and zero-malloc 10-core GCD",
+     "bm_gpu_plasma_gather_fields_f32 (HETERO GPU + 10-core NEON TSC Yee "
+     "gather)",
+     PLASMA_PARTICLE_SIZES, "16384", vs_plasma_prepare},
+    {"plasma.hetero.boris_push.f32",
+     "fastest passing of MPSGraph (L1/L0/exL1/exL0 + .ev) gathers + Boris "
+     "and zero-malloc 10-core GCD",
+     "bm_gpu_plasma_boris_push_f32 (HETERO GPU + 10-core NEON fused CIC "
+     "gather + relativistic Boris)",
+     PLASMA_PARTICLE_SIZES, "16384", vs_plasma_prepare},
+    {"gpu.plasma.deposit_esirkepov.f32",
+     "fastest passing of MPSGraph (L1/L0/exL1/exL0 + .ev) scatter-add and "
+     "zero-malloc 10-core GCD private grids",
+     "bm_gpu_plasma_deposit_f32 (GPU brick-sorted threadgroup Esirkepov "
+     "current)",
+     PLASMA_PARTICLE_SIZES, "16384", vs_plasma_prepare},
+    {"gpu.plasma.em_pic_step.f32",
+     "fastest passing of MPSGraph (L1/L0/exL1/exL0 + .ev) substep graphs "
+     "and zero-malloc 10-core GCD",
+     "bm_gpu_plasma_em_pic_step_f32 (GPU relativistic EM-PIC substeps, one "
+     "command buffer)",
+     PLASMA_STEP_SIZES, "16384x2", vs_plasma_prepare},
+    {"gpu.plasma.es_pic_step.f32",
+     "fastest passing of MPSGraph (L1/L0/exL1/exL0 + .ev) FFT substep "
+     "graphs and zero-malloc 10-core GCD + vDSP FFT",
+     "bm_gpu_plasma_es_pic_step_f32 (GPU FFT-Poisson ES-PIC substeps, one "
+     "command buffer)",
+     PLASMA_STEP_SIZES, "16384x2", vs_plasma_prepare},
+    {"plasma.hetero.coulomb_collide.f32",
+     "fastest passing of zero-malloc 10-core GCD and 10-core GCD + vForce",
+     "bm_gpu_plasma_coulomb_collide_f32 (HETERO GPU + 10-core NEON "
+     "Takizuka-Abe)",
+     PLASMA_PARTICLE_SIZES, "16384", vs_plasma_prepare},
 };
 
 #define CASE_COUNT (sizeof cases / sizeof cases[0])

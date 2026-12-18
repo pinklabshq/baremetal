@@ -736,4 +736,13 @@ bm_status vs_chem_prepare(const vs_request *request, vs_pair *pair,
 bm_status vs_geo_prepare(const vs_request *request, vs_pair *pair,
                          char *message, size_t message_size);
 
+// Whole-machine baremetal particle-in-cell plasma cases (the TSC Yee field
+// gather, CIC gather + relativistic Boris push, and Takizuka-Abe collisions
+// split across GPU and CPU, and GPU CIC Esirkepov current deposition and
+// multi-substep electromagnetic and electrostatic FFT-Poisson steps) raced
+// head to head against Apple MPSGraph (L1/L0/exL1/exL0 + .ev), Accelerate
+// (vDSP FFT, vForce), and zero-malloc 10-core GCD baselines.
+bm_status vs_plasma_prepare(const vs_request *request, vs_pair *pair,
+                            char *message, size_t message_size);
+
 #endif
