@@ -321,7 +321,7 @@ if(NOT CMAKE_C_FLAGS MATCHES "-fsanitize" AND NOT BM_SANITIZE)
             $<TARGET_FILE:test_mesh> $<TARGET_FILE:test_gnn>
             $<TARGET_FILE:test_vision> $<TARGET_FILE:test_comm>
             $<TARGET_FILE:test_spectral> $<TARGET_FILE:test_sph>
-            $<TARGET_FILE:test_mpm>)
+            $<TARGET_FILE:test_mpm> $<TARGET_FILE:test_astro>)
   set_tests_properties(sme_streaming_only PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 # The listings under tests/sme say the check itself works: it must reject SVE
@@ -1678,3 +1678,31 @@ target_link_libraries(test_mpm PRIVATE
   "-framework Foundation")
 add_test(NAME mpm_hw COMMAND test_mpm hw)
 set_tests_properties(mpm_hw PROPERTIES LABELS hw TIMEOUT 600)
+
+# Whole-machine satellite astrodynamics checks cover descriptor/range/
+# non-finite/overlap validation, universal-variable Kepler against classical
+# elliptic/hyperbolic anomaly propagation in double (energy, angular momentum,
+# eccentricity vector, time reversal, Lagrange identity, the analytic state
+# transition matrix against central differences with determinant one),
+# J2/J3/J4, c22/s22 and drag propagation against a double integrator of the
+# same scheme (Jacobi energy and h_z conservation, J2 secular node and perigee
+# rates), Izzo Lambert solutions checked by propagation for zero and multiple
+# revolutions on both branches, retrograde transfers, the exact Hohmann burn
+# and infeasible times of flight, conjunction screening against brute force
+# over every pair and interval (recall, precision, ordering, overflow), a
+# crossing-orbit closest approach and collision probability against Chan's
+# series, noiseless batch orbit determination with monotonic cost and
+# covariance against a finite-difference Jacobian, and 4-thread CPU TSan stress
+# (non-hw); astro_hw covers GPU parity for all five operations, minimal and
+# full-slot MTLStorageModePrivate matrices, extreme 0.01/0.99 hetero splits
+# with 66-call adaptive recalibration, single-CB 5-op encode chaining with 0xA5
+# guard canaries at off4=4u, non-finite and range summary codes, and 4-caller
+# shared-handle GPU/HETERO/_encode TSan stress.
+bm_add_test(test_astro SOURCES test_astro.m)
+target_compile_options(test_astro PRIVATE
+  $<$<COMPILE_LANGUAGE:OBJC>:-fobjc-arc>)
+target_link_libraries(test_astro PRIVATE
+  "-framework Metal"
+  "-framework Foundation")
+add_test(NAME astro_hw COMMAND test_astro hw)
+set_tests_properties(astro_hw PROPERTIES LABELS hw TIMEOUT 300)
