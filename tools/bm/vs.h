@@ -755,4 +755,15 @@ bm_status vs_plasma_prepare(const vs_request *request, vs_pair *pair,
 bm_status vs_lp_prepare(const vs_request *request, vs_pair *pair,
                         char *message, size_t message_size);
 
+// Radiation and neutron transport cases (the ray optical depth with
+// Woodcock and ratio tracking and the Monte Carlo photon transport with
+// Henyey-Greenstein scattering and next-event estimation split across GPU and
+// CPU, the GPU 4-group k-eigenvalue power iteration, the GPU and
+// whole-machine S_N source iteration sweeps, and the GPU flux-limited
+// diffusion steps) raced head to head against Apple MPSGraph
+// (L1/L0/exL1/exL0 + .ev), Accelerate (vForce, vDSP, sparse conjugate
+// gradients), and zero-malloc 10-core GCD baselines.
+bm_status vs_transport_prepare(const vs_request *request, vs_pair *pair,
+                               char *message, size_t message_size);
+
 #endif

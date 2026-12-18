@@ -538,6 +538,12 @@ typedef struct vs_case {
 #define LP_GPU_SOCP_SIZES "4096x128 16384x128 32768x128 65536x128"
 #define LP_HETERO_BATCH_PDLP_SIZES                                             \
     "32x1024x128 64x1024x128 128x1024x128 64x2048x128"
+#define TRANSPORT_RAY_SIZES "262144x64 1048576x64 2097152x64 4194304x64"
+#define TRANSPORT_MC_SIZES "131072x64 524288x64 1048576x64 2097152x64"
+#define TRANSPORT_KEFF_SIZES "65536x8 131072x8 262144x8 524288x4"
+#define TRANSPORT_SN_SIZES                                                     \
+    "32x32x32x24 48x48x48x24 64x64x64x24 64x64x64x80"
+#define TRANSPORT_FLD_SIZES "32x32x32x8 48x48x48x8 64x64x64x8 96x96x96x4"
 
 // One line per case. A case on another device brings its own prepare.
 static const vs_case cases[] = {
@@ -2761,6 +2767,41 @@ static const vs_case cases[] = {
      "10-core GCD and 10-core GCD)",
      "bm_gpu_lp_pdlp_f32 (HETERO Metal + 10-core NEON batch PDLP)",
      LP_HETERO_BATCH_PDLP_SIZES, "8x256x64", vs_lp_prepare},
+    // Whole-machine baremetal radiation and neutron transport against
+    // MPSGraph (L1/L0/exL1/exL0 + .ev), Accelerate (vForce, vDSP, sparse
+    // CG), and zero-malloc 10-core GCD baselines on seeded media.
+    {"transport.hetero.ray_tau.f32",
+     "fastest passing of zero-malloc 10-core GCD voxel walks and 10-core "
+     "GCD + vForce",
+     "bm_gpu_transport_ray_tau_f32 (HETERO GPU + 10-core NEON voxel walk + "
+     "Woodcock/ratio tracking)",
+     TRANSPORT_RAY_SIZES, "16384x16", vs_transport_prepare},
+    {"transport.hetero.mc_radiative.f32",
+     "zero-malloc 10-core GCD photon walks with private flux grids",
+     "bm_gpu_transport_mc_radiative_f32 (HETERO GPU + 10-core NEON "
+     "Henyey-Greenstein + NEE)",
+     TRANSPORT_MC_SIZES, "8192x16", vs_transport_prepare},
+    {"gpu.transport.mc_keff.f32",
+     "zero-malloc 10-core GCD histories + systematic resampling",
+     "bm_gpu_transport_mc_keff_f32 (GPU 4-group power iteration, one command "
+     "buffer)",
+     TRANSPORT_KEFF_SIZES, "4096x2", vs_transport_prepare},
+    {"gpu.transport.sn_sweep.f32",
+     "zero-malloc 10-core GCD direction-parallel diamond-difference sweeps",
+     "bm_gpu_transport_sn_sweep_f32 (GPU 8-octant KBA wavefronts, one "
+     "command buffer)",
+     TRANSPORT_SN_SIZES, "8x8x8x24", vs_transport_prepare},
+    {"transport.hetero.sn_sweep.f32",
+     "zero-malloc 10-core GCD direction-parallel diamond-difference sweeps",
+     "bm_gpu_transport_sn_sweep_f32 (HETERO GPU + 10-core NEON direction "
+     "split)",
+     TRANSPORT_SN_SIZES, "8x8x8x24", vs_transport_prepare},
+    {"gpu.transport.fld_step.f32",
+     "fastest passing of MPSGraph (L1/L0/exL1/exL0 + .ev) while-loop PCG, "
+     "Accelerate sparse CG, and zero-malloc 10-core GCD (+ vDSP) PCG",
+     "bm_gpu_transport_fld_step_f32 (GPU Levermore-Pomraning Jacobi-PCG, "
+     "one command buffer)",
+     TRANSPORT_FLD_SIZES, "8x8x8x2", vs_transport_prepare},
 };
 
 #define CASE_COUNT (sizeof cases / sizeof cases[0])
