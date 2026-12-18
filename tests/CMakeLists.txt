@@ -324,7 +324,7 @@ if(NOT CMAKE_C_FLAGS MATCHES "-fsanitize" AND NOT BM_SANITIZE)
             $<TARGET_FILE:test_mpm> $<TARGET_FILE:test_astro>
             $<TARGET_FILE:test_chem> $<TARGET_FILE:test_geo>
             $<TARGET_FILE:test_plasma> $<TARGET_FILE:test_lp>
-            $<TARGET_FILE:test_transport>)
+            $<TARGET_FILE:test_transport> $<TARGET_FILE:test_mhd>)
   set_tests_properties(sme_streaming_only PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 # The listings under tests/sme say the check itself works: it must reject SVE
@@ -1825,3 +1825,25 @@ target_link_libraries(test_transport PRIVATE
   "-framework Foundation")
 add_test(NAME transport_hw COMMAND test_transport hw)
 set_tests_properties(transport_hw PROPERTIES LABELS hw TIMEOUT 600)
+
+# Whole-machine 3D compressible Euler and ideal MHD finite-volume checks cover
+# HLLC / HLLD Riemann fluxes against an independent double reference
+# (consistency, mirror symmetry, Rankine-Hugoniot shocks and contacts, HLLD
+# contact / tangential discontinuities, HLLD -> HLLC at B = 0), WENO5-Z and
+# MUSCL reconstruction (double reference, constants, ramps, overshoot, fifth
+# order), SSPRK3 Euler and constrained-transport MHD steppers (double
+# reference, conservation, Sod along x / y / z against the exact solution,
+# acoustic and Alfven phase speeds, Sedov positivity, Orszag-Tang and
+# magnetized-blast divergence, Brio-Wu), NONFINITE > RANGE priority, in-place
+# stepping and 4-thread CPU stress (non-hw); mhd_hw repeats the physics on the
+# GPU and HETERO paths and covers the private-buffer matrix, single-CB encode
+# chaining with off4 = 4u and 0xA5 canaries, fixed and 66-call adaptive
+# HETERO splits, and 4-caller shared-handle stress.
+bm_add_test(test_mhd SOURCES test_mhd.m)
+target_compile_options(test_mhd PRIVATE
+  $<$<COMPILE_LANGUAGE:OBJC>:-fobjc-arc>)
+target_link_libraries(test_mhd PRIVATE
+  "-framework Metal"
+  "-framework Foundation")
+add_test(NAME mhd_hw COMMAND test_mhd hw)
+set_tests_properties(mhd_hw PROPERTIES LABELS hw TIMEOUT 300)
