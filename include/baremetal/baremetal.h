@@ -84,5 +84,6 @@
 #include <baremetal/transport.h>
 #include <baremetal/mhd.h>
 #include <baremetal/sar.h>
+#include <baremetal/optics.h>
 
 #endif
