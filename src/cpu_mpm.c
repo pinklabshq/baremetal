@@ -794,9 +794,11 @@ static void cons_part(void *ctx, uint32_t t)
         const uint32_t cnt = (b - p) < 4u ? (b - p) : 4u;
         const uint32_t ids[4] = {p, p + 1u, p + 2u, p + 3u};
         v4 tl[9];
-        flags |= group_model(&j->ml, j->f, j->pin, j->fo, j->pout, ids, cnt,
-                             tl);
-        if (flags != 0u) break;
+        const uint32_t gf = group_model(&j->ml, j->f, j->pin, j->fo, j->pout,
+                                        ids, cnt, tl);
+        flags |= gf;
+        if ((flags & MPM_F_NONFINITE) != 0u) break;
+        if (gf != 0u) continue;
         store9(j->tau, ids, cnt, tl);
     }
     if (flags != 0u) atomic_fetch_or(&j->flags, flags);
@@ -1044,14 +1046,18 @@ static void p2g_strip_part(void *ctx, uint32_t t)
         uint32_t idb[4];
         for (uint32_t l = 0u; l < 4u; l++) idb[l] = ids[l < cnt ? l : cnt - 1u];
         float tau4[4][9];
+        uint32_t mf = 0u;
         if (j->mode == 2) {
             v4 tl[9];
-            flags |= group_model(&j->ml, j->fin, j->pin, j->fo, j->pout, idb,
-                                 cnt, tl);
-            float tt[9][4];
-            for (int k = 0; k < 9; k++) vst1q_f32(tt[k], tl[k]);
-            for (uint32_t l = 0u; l < 4u; l++) {
-                for (int k = 0; k < 9; k++) tau4[l][k] = tt[k][l];
+            mf = group_model(&j->ml, j->fin, j->pin, j->fo, j->pout, idb, cnt,
+                             tl);
+            flags |= mf;
+            if (mf == 0u) {
+                float tt[9][4];
+                for (int k = 0; k < 9; k++) vst1q_f32(tt[k], tl[k]);
+                for (uint32_t l = 0u; l < 4u; l++) {
+                    for (int k = 0; k < 9; k++) tau4[l][k] = tt[k][l];
+                }
             }
         }
         for (uint32_t l = 0u; l < cnt; l++) {
@@ -1066,10 +1072,11 @@ static void p2g_strip_part(void *ctx, uint32_t t)
                 tp = tau4[l];
             }
             flags |= f;
-            if (flags != 0u) break;
+            if ((flags & MPM_F_NONFINITE) != 0u) break;
+            if (mf != 0u || f != 0u) continue;
             p2g_scatter_one(j, p, tp);
         }
-        if (flags != 0u) break;
+        if ((flags & MPM_F_NONFINITE) != 0u) break;
     }
     if (flags != 0u) atomic_fetch_or(&j->flags, flags);
 }
@@ -1402,7 +1409,7 @@ static void gop_part(void *ctx, uint32_t t)
     const uint32_t za = j->z0 + planes * t / j->parts;
     const uint32_t zb = j->z0 + planes * (t + 1u) / j->parts;
     const uint32_t nx = j->n[0], ny = j->n[1];
-    float vmax2 = 0.0f;
+    float vmax = 0.0f;
     uint32_t flags = 0u;
     for (uint32_t k = za; k < zb; k++) {
         for (uint32_t jj = 0u; jj < ny; jj++) {
@@ -1422,10 +1429,20 @@ static void gop_part(void *ctx, uint32_t t)
                     go[0] = go[1] = go[2] = go[3] = 0.0f;
                     continue;
                 }
-                const float inv = 1.0f / m;
-                float v[3] = {(px * inv + j->dt * j->g[0]) * j->damp,
-                              (py * inv + j->dt * j->g[1]) * j->damp,
-                              (pz * inv + j->dt * j->g[2]) * j->damp};
+                float vx, vy, vz;
+                if (m >= 1.0e-30f) {
+                    const float inv = 1.0f / m;
+                    vx = px * inv;
+                    vy = py * inv;
+                    vz = pz * inv;
+                } else {
+                    vx = px / m;
+                    vy = py / m;
+                    vz = pz / m;
+                }
+                float v[3] = {(vx + j->dt * j->g[0]) * j->damp,
+                              (vy + j->dt * j->g[1]) * j->damp,
+                              (vz + j->dt * j->g[2]) * j->damp};
                 const uint32_t idx[3] = {i, jj, k};
                 for (int a = 0; a < 3; a++) {
                     float nrm[3] = {0.0f, 0.0f, 0.0f};
@@ -1451,9 +1468,23 @@ static void gop_part(void *ctx, uint32_t t)
                         for (int a = 0; a < 3; a++) v[a] = rel[a] + c->vel[a];
                     }
                 }
-                const float s2 = v[0] * v[0] + v[1] * v[1] + v[2] * v[2];
-                if (!isfinite(s2)) flags |= MPM_F_NONFINITE;
-                if (s2 > vmax2) vmax2 = s2;
+                const float am =
+                    fmaxf(fabsf(v[0]), fmaxf(fabsf(v[1]), fabsf(v[2])));
+                float sp = 0.0f;
+                if (!isfinite(am)) {
+                    flags |= MPM_F_NONFINITE;
+                } else if (am > 1.0e18f) {
+                    const float r0 = v[0] / am, r1 = v[1] / am, r2 = v[2] / am;
+                    sp = am * sqrtf(r0 * r0 + r1 * r1 + r2 * r2);
+                    if (!isfinite(sp)) {
+                        flags |= MPM_F_NONFINITE;
+                    } else if (sp > vmax) {
+                        vmax = sp;
+                    }
+                } else if (am > 0.0f) {
+                    sp = sqrtf(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+                    if (sp > vmax) vmax = sp;
+                }
                 go[0] = v[0];
                 go[1] = v[1];
                 go[2] = v[2];
@@ -1461,7 +1492,7 @@ static void gop_part(void *ctx, uint32_t t)
             }
         }
     }
-    j->part_max[t] = sqrtf(vmax2);
+    j->part_max[t] = vmax;
     if (flags != 0u) atomic_fetch_or(&j->flags, flags);
 }
 
@@ -1642,7 +1673,7 @@ static void g2p_part(void *ctx, uint32_t t)
     const uint32_t a = j->p0 + (uint32_t)(span * t / j->parts);
     const uint32_t b = j->p0 + (uint32_t)(span * (t + 1u) / j->parts);
     uint32_t flags = 0u;
-    for (uint32_t q = a; q < b && flags == 0u; q += 4u) {
+    for (uint32_t q = a; q < b && (flags & MPM_F_NONFINITE) == 0u; q += 4u) {
         const uint32_t cnt = (b - q) < 4u ? (b - q) : 4u;
         uint32_t ids[4];
         for (uint32_t l = 0u; l < 4u; l++) {
@@ -1650,10 +1681,12 @@ static void g2p_part(void *ctx, uint32_t t)
             ids[l] = j->order != NULL ? j->order[s] : s;
         }
         float vv[4][3], cc[4][9], ff[4][9], xx[4][3];
+        uint32_t gf = 0u;
         for (uint32_t l = 0u; l < cnt; l++) {
-            flags |= g2p_one(j, ids[l], vv[l], cc[l], ff[l], xx[l]);
+            gf |= g2p_one(j, ids[l], vv[l], cc[l], ff[l], xx[l]);
         }
-        if (flags != 0u) break;
+        flags |= gf;
+        if (gf != 0u) continue;
         if (j->project) {
             float tt[9][4];
             for (uint32_t l = 0u; l < 4u; l++) {
@@ -1664,9 +1697,10 @@ static void g2p_part(void *ctx, uint32_t t)
             for (int k = 0; k < 9; k++) fl[k] = vld1q_f32(tt[k]);
             const v4 pl = load1(j->pin, ids, cnt, 1.0f);
             const uint32x4_t live = live_mask(cnt);
-            flags |= flags_x4(fl, 9, live);
-            if (j->pin != NULL) flags |= flags_x4(&pl, 1, live);
-            if (flags != 0u) break;
+            gf |= flags_x4(fl, 9, live);
+            if (j->pin != NULL) gf |= flags_x4(&pl, 1, live);
+            flags |= gf;
+            if (gf != 0u) continue;
             model_x4(&j->ml, fl, pl, fol, &plo, tl);
             flags |= finite_x4(fol, 9, live) | finite_x4(&plo, 1, live);
             for (int k = 0; k < 9; k++) vst1q_f32(tt[k], fol[k]);
@@ -1733,7 +1767,12 @@ bm_cpu_mpm_g2p_range(const float *grid, const float *x, const float *f,
     j.p0 = p0;
     j.p1 = p1;
     j.project = (p->flags & BM_MPM_G2P_PROJECT) != 0u;
-    if (j.project) mat_x4_init(&j.ml, &p->mat);
+    if (j.project) {
+        mat_x4_init(&j.ml, &p->mat);
+        if (p->mat.model == BM_MPM_FIXED_COROTATED && pout == NULL) {
+            j.pin = NULL;
+        }
+    }
     return g2p_run(&j, p->threads);
 }
 

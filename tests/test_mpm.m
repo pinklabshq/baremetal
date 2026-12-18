@@ -1782,6 +1782,94 @@ static int test_guards(void)
     CHECK(bm_cpu_mpm_step_f32(n, s.x, s.v, s.c, s.f, s.pl, grid, &sp, NULL) ==
               BM_ERR_ARG,
           "step flags");
+
+    // Deterministic NONFINITE > RANGE priority when a range error precedes a
+    // NaN on a single thread across constitutive, P2G, G2P, and step.
+    {
+        const bm_mpm_constitutive_params cp1 = {mat_of(BM_MPM_SNOW), 1u, 0u};
+        float *fpri = fdup(s.f, (size_t)n * 9u);
+        fpri[0] = 2e6f;
+        fpri[8 * 9] = NAN;
+        CHECK(bm_cpu_mpm_constitutive_f32(n, fpri, s.pl, fo, po, tau, &cp1) ==
+                  BM_ERR_NONFINITE,
+              "constitutive NONFINITE > RANGE");
+        free(fpri);
+
+        const bm_mpm_p2g_params pp1 = {g, 1.0f, 1e-3f, 1e-3f, 1u, 0u};
+        float *vpri = fdup(s.v, (size_t)n * 3u);
+        vpri[0] = 2e6f;
+        vpri[8 * 3] = NAN;
+        CHECK(bm_cpu_mpm_p2g_f32(n, s.x, vpri, s.c, NULL, grid, &pp1) ==
+                  BM_ERR_NONFINITE,
+              "p2g NONFINITE > RANGE");
+        free(vpri);
+
+        bm_mpm_g2p_params tp1;
+        memset(&tp1, 0, sizeof tp1);
+        tp1.grid = g;
+        tp1.dt = 1e-3f;
+        tp1.pad = 1u;
+        tp1.threads = 1u;
+        float *g2o = fnew((size_t)n * 24u);
+        float *fpri2 = fdup(s.f, (size_t)n * 9u);
+        fpri2[0] = 2e6f;
+        fpri2[8 * 9] = NAN;
+        CHECK(bm_cpu_mpm_g2p_f32(n, grid, s.x, fpri2, NULL, g2o,
+                                 g2o + (size_t)n * 3u, g2o + (size_t)n * 6u,
+                                 g2o + (size_t)n * 15u, NULL,
+                                 &tp1) == BM_ERR_NONFINITE,
+              "g2p NONFINITE > RANGE");
+        free(fpri2);
+
+        // G2P FIXED_COROTATED with pout == NULL ignores pin (matches GPU).
+        tp1.flags = BM_MPM_G2P_PROJECT;
+        tp1.mat = mat_of(BM_MPM_FIXED_COROTATED);
+        float *plnan = fdup(s.pl, n);
+        plnan[0] = NAN;
+        CHECK(bm_cpu_mpm_g2p_f32(n, grid, s.x, s.f, plnan, g2o,
+                                 g2o + (size_t)n * 3u, g2o + (size_t)n * 6u,
+                                 g2o + (size_t)n * 15u, NULL, &tp1) == BM_OK,
+              "g2p fixed corotated ignores pin when pout is NULL");
+        free(plnan);
+        free(g2o);
+
+        bm_mpm_step_params sp1 = step_of(BM_MPM_SAND, &g, 1u, 1e-4f);
+        sp1.threads = 1u;
+        float *sx = fdup(s.x, (size_t)n * 3u), *sv = fdup(s.v, (size_t)n * 3u),
+              *sc = fdup(s.c, (size_t)n * 9u), *sf = fdup(s.f, (size_t)n * 9u),
+              *spl = fdup(s.pl, n);
+        sf[0] = 2e6f;
+        sv[8 * 3] = NAN;
+        CHECK(bm_cpu_mpm_step_f32(n, sx, sv, sc, sf, spl, grid, &sp1, NULL) ==
+                  BM_ERR_NONFINITE,
+              "step NONFINITE > RANGE");
+        free(sx);
+        free(sv);
+        free(sc);
+        free(sf);
+        free(spl);
+
+        // High finite velocity (> 1.84e19) and tiny normal mass (~1e-35).
+        float *gh = fnew(nodes * 4u), *gho = fnew(nodes * 4u);
+        bm_mpm_grid_params gph = gop_of(&g, 1e-3f, 0);
+        gph.damping = 0.0f;
+        gph.gravity[0] = gph.gravity[1] = gph.gravity[2] = 0.0f;
+        const size_t mid = (((size_t)6u * g.ny + 6u) * g.nx + 6u) * 4u;
+        gh[mid + 0] = 1.0e22f;
+        gh[mid + 3] = 1.0f;
+        gh[mid + 4] = 1.0e-35f;
+        gh[mid + 7] = 1.0e-35f;
+        bm_mpm_info ginfo;
+        CHECK(bm_cpu_mpm_grid_op_f32(gh, gho, &gph, &ginfo) == BM_OK,
+              "cpu grid op high speed and tiny mass");
+        CHECK(fabsf(ginfo.max_speed - 1.0e22f) <= 1.0e17f,
+              "cpu grid op high speed %g", ginfo.max_speed);
+        CHECK(fabsf(gho[mid + 4] - 1.0f) <= 1e-5f,
+              "cpu grid op tiny mass velocity %g", gho[mid + 4]);
+        free(gh);
+        free(gho);
+    }
+
     free(grid);
     free(buf);
     scene_free(&s);
@@ -2409,6 +2497,30 @@ static int test_hw_summary_codes(id<MTLDevice> dev, id<MTLCommandQueue> q)
         free(x);
         free(f);
         free(gin);
+    }
+    // High finite velocity (> 1.84e19) and tiny normal mass (~1e-35) on GPU.
+    {
+        float *gh = fnew(nodes * 4u);
+        bm_mpm_grid_params gph = gop_of(&g, 1e-3f, 0);
+        gph.damping = 0.0f;
+        gph.gravity[0] = gph.gravity[1] = gph.gravity[2] = 0.0f;
+        const size_t mid = (((size_t)8u * g.ny + 8u) * g.nx + 8u) * 4u;
+        gh[mid + 0] = 1.0e22f;
+        gh[mid + 3] = 1.0f;
+        gh[mid + 4] = 1.0e-35f;
+        gh[mid + 7] = 1.0e-35f;
+        id<MTLBuffer> ghi = shb(dev, gh, nodes * 16u);
+        id<MTLBuffer> gho = shb(dev, NULL, nodes * 16u);
+        bm_mpm_info ginfo;
+        CHECK(bm_gpu_mpm_grid_op_f32(ctx, BR(ghi), BR(gho), &gph, &ginfo) ==
+                  BM_OK,
+              "gpu grid op high speed and tiny mass");
+        CHECK(fabsf(ginfo.max_speed - 1.0e22f) <= 1.0e17f,
+              "gpu grid op high speed %g", ginfo.max_speed);
+        const float *outp = (const float *)gho.contents;
+        CHECK(fabsf(outp[mid + 4] - 1.0f) <= 1e-5f,
+              "gpu grid op tiny mass velocity %g", outp[mid + 4]);
+        free(gh);
     }
     bm_gpu_mpm_free(ctx);
     scene_free(&s);

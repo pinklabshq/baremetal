@@ -999,11 +999,19 @@ static NSString *mpm_metal_source(void)
         "                        v = apply_bc(v - cv, nrm, cl[ci].bc, cl[ci].mu) + cv;\n"
         "                    }\n"
         "                }\n"
-        "                const float sp = sqrt(v.x * v.x + v.y * v.y + v.z * v.z);\n"
-        "                if (!isfinite(sp)) {\n"
+        "                const float am = max(fabs(v.x), max(fabs(v.y), fabs(v.z)));\n"
+        "                if (!isfinite(am)) {\n"
         "                    flags |= MPM_NONFINITE;\n"
-        "                } else {\n"
-        "                    speed = sp;\n"
+        "                } else if (am > 1.0e18f) {\n"
+        "                    const float3 r = v / am;\n"
+        "                    const float sp = am * sqrt(r.x * r.x + r.y * r.y + r.z * r.z);\n"
+        "                    if (!isfinite(sp)) {\n"
+        "                        flags |= MPM_NONFINITE;\n"
+        "                    } else {\n"
+        "                        speed = sp;\n"
+        "                    }\n"
+        "                } else if (am > 0.0f) {\n"
+        "                    speed = sqrt(v.x * v.x + v.y * v.y + v.z * v.z);\n"
         "                }\n"
         "                out = float4(v, m);\n"
         "            }\n"
@@ -1244,7 +1252,11 @@ static mpm_gpu_cache *get_mpm_gpu_cache(id<MTLDevice> dev, char *msg,
     n->lib = lib;
     n->ro_dummy = [dev newBufferWithLength:256u
                                    options:MTLResourceStorageModeShared];
-    if (n->ro_dummy != nil) memset(n->ro_dummy.contents, 0, 256u);
+    if (n->ro_dummy != nil) {
+        memset(n->ro_dummy.contents, 0, 256u);
+    } else {
+        set_msg(msg, msz, "failed to allocate mpm dummy buffer");
+    }
     int ok = n->ro_dummy != nil;
     for (int i = 0; i < P_NUM && ok; i++) {
         n->pso[i] = make_pso(dev, lib, g_mpm_pso_names[i], msg, msz);

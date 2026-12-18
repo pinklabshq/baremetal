@@ -1033,6 +1033,10 @@ static void lapack_cons(mvs_state *st, const bm_mpm_material *mat,
             __LAPACK_int n3 = 3, lw = MVS_LWORK, info = 0;
             sgesvd_("A", "A", &n3, &n3, a, &n3, s, uc, &n3, vt, &n3, work, &lw,
                     &info);
+            if (info != 0) {
+                tau[p * 9u] = NAN;
+                continue;
+            }
             for (int r = 0; r < 3; r++) {
                 for (int c = 0; c < 3; c++) {
                     u[r * 3 + c] = uc[c * 3 + r];
@@ -1668,7 +1672,7 @@ static void build_cons(mvs_bundle *b, uint32_t N, const bm_mpm_material *m)
         mt dg = AD(hn, ML(K(cdp), tr));
         mt tip = GE(tr, K(0));
         mt proj = GT(dg, K(0));
-        mt q = DV(dg, hn);
+        mt q = DV(dg, SEL(proj, hn, K(1)));
         for (int k = 0; k < 3; k++) {
             en[k] = SEL(tip, K(0), SEL(proj, SB(e[k], ML(q, hh[k])), e[k]));
         }
@@ -2127,7 +2131,9 @@ static void mvs_verify(const mvs_state *st, float *const o[MVS_MAX_OUT],
             int w = snprintf(desc + pos, dsz - pos, "%s%s rel=%.1e max=%.1e",
                              k > 0u ? " " : "", mvs_out_names[st->kind][k],
                              rel, mx);
-            if (w > 0) pos += (size_t)w;
+            if (w > 0) {
+                pos += (size_t)w < dsz - pos ? (size_t)w : dsz - pos - 1u;
+            }
         }
     }
     if (pos + 24u < dsz) {
@@ -2575,7 +2581,10 @@ static void trials_add(vs_pair *pair, size_t *pos, const char *name,
     if (*pos + 32u >= sizeof pair->trials) return;
     int w = snprintf(pair->trials + *pos, sizeof pair->trials - *pos,
                      "%s%s=%.4g", *pos > 0u ? " " : "", name, ns);
-    if (w > 0) *pos += (size_t)w;
+    if (w > 0) {
+        const size_t rem = sizeof pair->trials - *pos;
+        *pos += (size_t)w < rem ? (size_t)w : rem - 1u;
+    }
 }
 
 // Bytes the case holds, from the buffers it allocates: own is everything but
