@@ -1231,6 +1231,216 @@ typedef struct cone_range_job {
     double l2_diff[BM_SME_MAX_THREADS];
 } cone_range_job;
 
+static inline void neon_rsoc8_4x(const float *z, float *x, uint32_t *err_out)
+{
+    const uint32x4_t exp_m = vdupq_n_u32(0x7F800000u);
+    const float32x4_t zero = vdupq_n_f32(0.0f);
+    const float32x4_t one = vdupq_n_f32(1.0f);
+    const float32x4_t half = vdupq_n_f32(0.5f);
+    const float32x4_t is2 = vdupq_n_f32(LP_INV_SQRT2);
+    const float32x4_t eps = vdupq_n_f32(1.0e-30f);
+
+    float32x4_t a0 = vld1q_f32(z + 0u), b0 = vld1q_f32(z + 4u);
+    float32x4_t a1 = vld1q_f32(z + 8u), b1 = vld1q_f32(z + 12u);
+    float32x4_t a2 = vld1q_f32(z + 16u), b2 = vld1q_f32(z + 20u);
+    float32x4_t a3 = vld1q_f32(z + 24u), b3 = vld1q_f32(z + 28u);
+
+    uint32x4_t bad = vorrq_u32(
+        vorrq_u32(
+            vceqq_u32(vandq_u32(vreinterpretq_u32_f32(a0), exp_m), exp_m),
+            vceqq_u32(vandq_u32(vreinterpretq_u32_f32(b0), exp_m), exp_m)),
+        vorrq_u32(
+            vceqq_u32(vandq_u32(vreinterpretq_u32_f32(a1), exp_m), exp_m),
+            vceqq_u32(vandq_u32(vreinterpretq_u32_f32(b1), exp_m), exp_m)));
+    bad = vorrq_u32(
+        bad,
+        vorrq_u32(
+            vorrq_u32(
+                vceqq_u32(vandq_u32(vreinterpretq_u32_f32(a2), exp_m), exp_m),
+                vceqq_u32(vandq_u32(vreinterpretq_u32_f32(b2), exp_m), exp_m)),
+            vorrq_u32(
+                vceqq_u32(vandq_u32(vreinterpretq_u32_f32(a3), exp_m), exp_m),
+                vceqq_u32(vandq_u32(vreinterpretq_u32_f32(b3), exp_m),
+                          exp_m))));
+    if (__builtin_expect(vmaxvq_u32(bad) != 0u, 0)) {
+        *err_out |= LP_ERR_NF;
+        return;
+    }
+
+    float32x4_t m0 = vmaxq_f32(vabsq_f32(a0), vabsq_f32(b0));
+    float32x4_t m1 = vmaxq_f32(vabsq_f32(a1), vabsq_f32(b1));
+    float32x4_t m2 = vmaxq_f32(vabsq_f32(a2), vabsq_f32(b2));
+    float32x4_t m3 = vmaxq_f32(vabsq_f32(a3), vabsq_f32(b3));
+    float32x4_t cmx = vpmaxq_f32(vpmaxq_f32(m0, m1), vpmaxq_f32(m2, m3));
+    uint32x4_t extreme = vorrq_u32(
+        vcgeq_f32(cmx, vdupq_n_f32(1.0e15f)),
+        vandq_u32(vcgtq_f32(cmx, zero), vcleq_f32(cmx, vdupq_n_f32(1.0e-15f))));
+    if (__builtin_expect(vmaxvq_u32(extreme) != 0u, 0)) {
+        for (uint32_t k = 0u; k < 4u; k++) {
+            *err_out |= project_one_cone_f32(BM_LP_CONE_RSOC, z + k * 8u, NULL,
+                                             NULL, x + k * 8u, 8u, 0);
+        }
+        return;
+    }
+
+    float32x4_t uv01 = vreinterpretq_f32_u64(
+        vtrn1q_u64(vreinterpretq_u64_f32(a0), vreinterpretq_u64_f32(a1)));
+    float32x4_t uv23 = vreinterpretq_f32_u64(
+        vtrn1q_u64(vreinterpretq_u64_f32(a2), vreinterpretq_u64_f32(a3)));
+    float32x4_t u4 = vuzp1q_f32(uv01, uv23);
+    float32x4_t v4 = vuzp2q_f32(uv01, uv23);
+
+    const uint32x4_t hi2_mask = {0u, 0u, 0xFFFFFFFFu, 0xFFFFFFFFu};
+    float32x4_t w0a =
+        vreinterpretq_f32_u32(vandq_u32(vreinterpretq_u32_f32(a0), hi2_mask));
+    float32x4_t w1a =
+        vreinterpretq_f32_u32(vandq_u32(vreinterpretq_u32_f32(a1), hi2_mask));
+    float32x4_t w2a =
+        vreinterpretq_f32_u32(vandq_u32(vreinterpretq_u32_f32(a2), hi2_mask));
+    float32x4_t w3a =
+        vreinterpretq_f32_u32(vandq_u32(vreinterpretq_u32_f32(a3), hi2_mask));
+    float32x4_t q0 = vfmaq_f32(vmulq_f32(w0a, w0a), b0, b0);
+    float32x4_t q1 = vfmaq_f32(vmulq_f32(w1a, w1a), b1, b1);
+    float32x4_t q2 = vfmaq_f32(vmulq_f32(w2a, w2a), b2, b2);
+    float32x4_t q3 = vfmaq_f32(vmulq_f32(w3a, w3a), b3, b3);
+    float32x4_t w2_4 = vpaddq_f32(vpaddq_f32(q0, q1), vpaddq_f32(q2, q3));
+
+    float32x4_t td4 = vmulq_f32(vaddq_f32(u4, v4), is2);
+    float32x4_t v04 = vmulq_f32(vsubq_f32(u4, v4), is2);
+    float32x4_t s4 = vsqrtq_f32(vfmaq_f32(w2_4, v04, v04));
+    float32x4_t s_safe = vmaxq_f32(s4, eps);
+    float32x4_t al4 = vmulq_f32(half, vaddq_f32(one, vdivq_f32(td4, s_safe)));
+    float32x4_t tp4 = vmulq_f32(half, vaddq_f32(td4, s4));
+    float32x4_t v0p4 = vmulq_f32(al4, v04);
+    float32x4_t uo4 = vmaxq_f32(vmulq_f32(vaddq_f32(tp4, v0p4), is2), zero);
+    float32x4_t vo4 = vmaxq_f32(vmulq_f32(vsubq_f32(tp4, v0p4), is2), zero);
+
+    uint32x4_t in_cone = vcleq_f32(s4, td4);
+    uint32x4_t in_neg = vcleq_f32(s4, vnegq_f32(td4));
+    float32x4_t al_e = vbslq_f32(in_cone, one, vbslq_f32(in_neg, zero, al4));
+    float32x4_t u_e = vbslq_f32(in_cone, u4, vbslq_f32(in_neg, zero, uo4));
+    float32x4_t v_e = vbslq_f32(in_cone, v4, vbslq_f32(in_neg, zero, vo4));
+
+    uint64x2_t uv_e01 = vreinterpretq_u64_f32(vzip1q_f32(u_e, v_e));
+    uint64x2_t uv_e23 = vreinterpretq_u64_f32(vzip2q_f32(u_e, v_e));
+    float32x4_t o0 = vmulq_laneq_f32(a0, al_e, 0);
+    float32x4_t o1 = vmulq_laneq_f32(a1, al_e, 1);
+    float32x4_t o2 = vmulq_laneq_f32(a2, al_e, 2);
+    float32x4_t o3 = vmulq_laneq_f32(a3, al_e, 3);
+    o0 = vreinterpretq_f32_u64(
+        vsetq_lane_u64(vgetq_lane_u64(uv_e01, 0), vreinterpretq_u64_f32(o0), 0));
+    o1 = vreinterpretq_f32_u64(
+        vsetq_lane_u64(vgetq_lane_u64(uv_e01, 1), vreinterpretq_u64_f32(o1), 0));
+    o2 = vreinterpretq_f32_u64(
+        vsetq_lane_u64(vgetq_lane_u64(uv_e23, 0), vreinterpretq_u64_f32(o2), 0));
+    o3 = vreinterpretq_f32_u64(
+        vsetq_lane_u64(vgetq_lane_u64(uv_e23, 1), vreinterpretq_u64_f32(o3), 0));
+
+    vst1q_f32(x + 0u, o0);
+    vst1q_f32(x + 4u, vmulq_laneq_f32(b0, al_e, 0));
+    vst1q_f32(x + 8u, o1);
+    vst1q_f32(x + 12u, vmulq_laneq_f32(b1, al_e, 1));
+    vst1q_f32(x + 16u, o2);
+    vst1q_f32(x + 20u, vmulq_laneq_f32(b2, al_e, 2));
+    vst1q_f32(x + 24u, o3);
+    vst1q_f32(x + 28u, vmulq_laneq_f32(b3, al_e, 3));
+}
+
+static inline void neon_soc8_4x(const float *z, float *x, uint32_t *err_out)
+{
+    const uint32x4_t exp_m = vdupq_n_u32(0x7F800000u);
+    const float32x4_t zero = vdupq_n_f32(0.0f);
+    const float32x4_t one = vdupq_n_f32(1.0f);
+    const float32x4_t half = vdupq_n_f32(0.5f);
+    const float32x4_t eps = vdupq_n_f32(1.0e-30f);
+
+    float32x4_t a0 = vld1q_f32(z + 0u), b0 = vld1q_f32(z + 4u);
+    float32x4_t a1 = vld1q_f32(z + 8u), b1 = vld1q_f32(z + 12u);
+    float32x4_t a2 = vld1q_f32(z + 16u), b2 = vld1q_f32(z + 20u);
+    float32x4_t a3 = vld1q_f32(z + 24u), b3 = vld1q_f32(z + 28u);
+
+    uint32x4_t bad = vorrq_u32(
+        vorrq_u32(
+            vceqq_u32(vandq_u32(vreinterpretq_u32_f32(a0), exp_m), exp_m),
+            vceqq_u32(vandq_u32(vreinterpretq_u32_f32(b0), exp_m), exp_m)),
+        vorrq_u32(
+            vceqq_u32(vandq_u32(vreinterpretq_u32_f32(a1), exp_m), exp_m),
+            vceqq_u32(vandq_u32(vreinterpretq_u32_f32(b1), exp_m), exp_m)));
+    bad = vorrq_u32(
+        bad,
+        vorrq_u32(
+            vorrq_u32(
+                vceqq_u32(vandq_u32(vreinterpretq_u32_f32(a2), exp_m), exp_m),
+                vceqq_u32(vandq_u32(vreinterpretq_u32_f32(b2), exp_m), exp_m)),
+            vorrq_u32(
+                vceqq_u32(vandq_u32(vreinterpretq_u32_f32(a3), exp_m), exp_m),
+                vceqq_u32(vandq_u32(vreinterpretq_u32_f32(b3), exp_m),
+                          exp_m))));
+    if (__builtin_expect(vmaxvq_u32(bad) != 0u, 0)) {
+        *err_out |= LP_ERR_NF;
+        return;
+    }
+
+    float32x4_t m0 = vmaxq_f32(vabsq_f32(a0), vabsq_f32(b0));
+    float32x4_t m1 = vmaxq_f32(vabsq_f32(a1), vabsq_f32(b1));
+    float32x4_t m2 = vmaxq_f32(vabsq_f32(a2), vabsq_f32(b2));
+    float32x4_t m3 = vmaxq_f32(vabsq_f32(a3), vabsq_f32(b3));
+    float32x4_t cmx = vpmaxq_f32(vpmaxq_f32(m0, m1), vpmaxq_f32(m2, m3));
+    uint32x4_t extreme = vorrq_u32(
+        vcgeq_f32(cmx, vdupq_n_f32(1.0e15f)),
+        vandq_u32(vcgtq_f32(cmx, zero), vcleq_f32(cmx, vdupq_n_f32(1.0e-15f))));
+    if (__builtin_expect(vmaxvq_u32(extreme) != 0u, 0)) {
+        for (uint32_t k = 0u; k < 4u; k++) {
+            *err_out |= project_one_cone_f32(BM_LP_CONE_SOC, z + k * 8u, NULL,
+                                             NULL, x + k * 8u, 8u, 0);
+        }
+        return;
+    }
+
+    float32x4_t t4 = {vgetq_lane_f32(a0, 0), vgetq_lane_f32(a1, 0),
+                      vgetq_lane_f32(a2, 0), vgetq_lane_f32(a3, 0)};
+    const uint32x4_t hi3_mask = {0u, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu};
+    float32x4_t w0a =
+        vreinterpretq_f32_u32(vandq_u32(vreinterpretq_u32_f32(a0), hi3_mask));
+    float32x4_t w1a =
+        vreinterpretq_f32_u32(vandq_u32(vreinterpretq_u32_f32(a1), hi3_mask));
+    float32x4_t w2a =
+        vreinterpretq_f32_u32(vandq_u32(vreinterpretq_u32_f32(a2), hi3_mask));
+    float32x4_t w3a =
+        vreinterpretq_f32_u32(vandq_u32(vreinterpretq_u32_f32(a3), hi3_mask));
+    float32x4_t q0 = vfmaq_f32(vmulq_f32(w0a, w0a), b0, b0);
+    float32x4_t q1 = vfmaq_f32(vmulq_f32(w1a, w1a), b1, b1);
+    float32x4_t q2 = vfmaq_f32(vmulq_f32(w2a, w2a), b2, b2);
+    float32x4_t q3 = vfmaq_f32(vmulq_f32(w3a, w3a), b3, b3);
+    float32x4_t s4 =
+        vsqrtq_f32(vpaddq_f32(vpaddq_f32(q0, q1), vpaddq_f32(q2, q3)));
+    float32x4_t s_safe = vmaxq_f32(s4, eps);
+    float32x4_t al4 = vmulq_f32(half, vaddq_f32(one, vdivq_f32(t4, s_safe)));
+    float32x4_t tp4 = vmaxq_f32(vmulq_f32(half, vaddq_f32(t4, s4)), zero);
+
+    uint32x4_t in_cone = vcleq_f32(s4, t4);
+    uint32x4_t in_neg = vcleq_f32(s4, vnegq_f32(t4));
+    float32x4_t al_e = vbslq_f32(in_cone, one, vbslq_f32(in_neg, zero, al4));
+    float32x4_t t_e = vbslq_f32(in_cone, t4, vbslq_f32(in_neg, zero, tp4));
+
+    vst1q_f32(x + 0u,
+              vsetq_lane_f32(vgetq_lane_f32(t_e, 0),
+                             vmulq_laneq_f32(a0, al_e, 0), 0));
+    vst1q_f32(x + 4u, vmulq_laneq_f32(b0, al_e, 0));
+    vst1q_f32(x + 8u,
+              vsetq_lane_f32(vgetq_lane_f32(t_e, 1),
+                             vmulq_laneq_f32(a1, al_e, 1), 0));
+    vst1q_f32(x + 12u, vmulq_laneq_f32(b1, al_e, 1));
+    vst1q_f32(x + 16u,
+              vsetq_lane_f32(vgetq_lane_f32(t_e, 2),
+                             vmulq_laneq_f32(a2, al_e, 2), 0));
+    vst1q_f32(x + 20u, vmulq_laneq_f32(b2, al_e, 2));
+    vst1q_f32(x + 24u,
+              vsetq_lane_f32(vgetq_lane_f32(t_e, 3),
+                             vmulq_laneq_f32(a3, al_e, 3), 0));
+    vst1q_f32(x + 28u, vmulq_laneq_f32(b3, al_e, 3));
+}
+
 static void cone_range_worker(void *arg, uint32_t tid, uint32_t nth)
 {
     cone_range_job *J = (cone_range_job *)arg;
@@ -1245,7 +1455,22 @@ static void cone_range_worker(void *arg, uint32_t tid, uint32_t nth)
     double mx = 0.0, s_out = 0.0, s_diff = 0.0;
     double scale_out = 1.0, scale_diff = 1.0;
 
-    for (uint32_t c = c0; c < c1; c++) {
+    uint32_t c = c0;
+    if (!J->need_stats && udim == 8u &&
+        (utype == (uint32_t)BM_LP_CONE_RSOC ||
+         utype == (uint32_t)BM_LP_CONE_SOC)) {
+        for (; c + 4u <= c1; c += 4u) {
+            const uint32_t off = c * 8u;
+            if (utype == (uint32_t)BM_LP_CONE_RSOC) {
+                neon_rsoc8_4x(J->z + off, J->x + off, &local_err);
+            } else {
+                neon_soc8_4x(J->z + off, J->x + off, &local_err);
+            }
+            if (__builtin_expect((local_err & LP_ERR_NF) != 0u, 0)) break;
+        }
+    }
+
+    for (; c < c1 && (local_err & LP_ERR_NF) == 0u; c++) {
         uint32_t off, d, ct;
         if (udim > 0u) {
             off = c * udim;
@@ -1389,29 +1614,34 @@ bm_status bm_cpu_lp_cone_project_f32(const bm_lp_cone_desc *desc,
     };
     if (check_ptr_overlaps(outs, 1u, ins, 5u)) return BM_ERR_ARG;
 
-    // Pre-validate with strict NONFINITE > RANGE priority across all inputs.
-    uint32_t pre_err = check_f32_finite_err(z_in, desc->n);
-    if (desc->uniform_dim == 0u) {
-        pre_err |= check_cones_err(desc->n, desc->n_cones, cone_types,
-                                   cone_offsets, 1);
-        // Check box_l / box_u finiteness on valid BOX slices even if another
-        // slice has a range error.
-        if ((pre_err & LP_ERR_NF) == 0u && (box_l != NULL || box_u != NULL)) {
-            for (uint32_t c = 0u; c < desc->n_cones; c++) {
-                if (cone_types[c] != (uint32_t)BM_LP_CONE_BOX) continue;
-                uint32_t a = cone_offsets[c], b = cone_offsets[c + 1u];
-                if (b > a && b <= desc->n) {
-                    pre_err |= check_bounds_err(box_l ? box_l + a : NULL,
-                                                box_u ? box_u + a : NULL,
-                                                b - a);
-                    if ((pre_err & LP_ERR_NF) != 0u) break;
+    // Pre-validate with strict NONFINITE > RANGE priority when RANGE errors are
+    // possible (general cones or BOX bounds). Uniform non-box cones validate
+    // z_in finiteness inline inside the parallel NEON streaming pass.
+    if (desc->uniform_dim == 0u || desc->uniform_type == BM_LP_CONE_BOX) {
+        uint32_t pre_err = check_f32_finite_err(z_in, desc->n);
+        if (desc->uniform_dim == 0u) {
+            pre_err |= check_cones_err(desc->n, desc->n_cones, cone_types,
+                                       cone_offsets, 1);
+            // Check box_l / box_u finiteness on valid BOX slices even if
+            // another slice has a range error.
+            if ((pre_err & LP_ERR_NF) == 0u &&
+                (box_l != NULL || box_u != NULL)) {
+                for (uint32_t c = 0u; c < desc->n_cones; c++) {
+                    if (cone_types[c] != (uint32_t)BM_LP_CONE_BOX) continue;
+                    uint32_t a = cone_offsets[c], b = cone_offsets[c + 1u];
+                    if (b > a && b <= desc->n) {
+                        pre_err |= check_bounds_err(box_l ? box_l + a : NULL,
+                                                    box_u ? box_u + a : NULL,
+                                                    b - a);
+                        if ((pre_err & LP_ERR_NF) != 0u) break;
+                    }
                 }
             }
+        } else {
+            pre_err |= check_bounds_err(box_l, box_u, desc->n);
         }
-    } else if (desc->uniform_type == BM_LP_CONE_BOX) {
-        pre_err |= check_bounds_err(box_l, box_u, desc->n);
+        if (pre_err != 0u) return err_to_status(pre_err);
     }
-    if (pre_err != 0u) return err_to_status(pre_err);
 
     double mx = 0.0, l2 = 0.0, l2d = 0.0;
     st = bm_cpu_lp_cone_range_f32(

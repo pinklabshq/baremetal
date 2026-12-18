@@ -903,6 +903,78 @@ static const char k_lp_msl_part1[] =
     "    if (le != 0u) atomic_fetch_or_explicit(&g->err, le, memory_order_relaxed);\n"
     "}\n"
     "\n"
+    "// Fused single-pass float4 streaming projection for uniform dim==8 SOC/RSOC.\n"
+    "kernel void lp_cone_uniform8(device const float4 *z4 [[buffer(0)]],\n"
+    "                             device float4 *x4 [[buffer(1)]],\n"
+    "                             device LpGlobalState *g [[buffer(2)]],\n"
+    "                             constant ConeP &P [[buffer(3)]],\n"
+    "                             uint gid [[thread_position_in_grid]],\n"
+    "                             uint gsz [[threads_per_grid]]) {\n"
+    "    uint total = P.c_end - P.c_start;\n"
+    "    uint le = 0u;\n"
+    "    bool is_rsoc = (P.uniform_type == 4u);\n"
+    "    for (uint idx = gid; idx < total; idx += gsz) {\n"
+    "        ulong base = (ulong)(P.c_start + idx) * 2ul;\n"
+    "        float4 a = z4[base];\n"
+    "        float4 b = z4[base + 1ul];\n"
+    "        if (!all(isfinite(a)) || !all(isfinite(b))) {\n"
+    "            le |= 1u;\n"
+    "            break;\n"
+    "        }\n"
+    "        float4 ma = max(fabs(a), fabs(b));\n"
+    "        float mx = max(max(ma.x, ma.y), max(ma.z, ma.w));\n"
+    "        if (mx == 0.0f) {\n"
+    "            x4[base] = float4(0.0f);\n"
+    "            x4[base + 1ul] = float4(0.0f);\n"
+    "            continue;\n"
+    "        }\n"
+    "        float sc = 1.0f, inv_sc = 1.0f;\n"
+    "        if (mx >= 1.0e15f || mx <= 1.0e-15f) {\n"
+    "            sc = 1.0f / mx;\n"
+    "            inv_sc = mx;\n"
+    "        }\n"
+    "        float4 as = a * sc, bs = b * sc;\n"
+    "        if (is_rsoc) {\n"
+    "            float td = (as.x + as.y) * LP_INV_SQRT2;\n"
+    "            float v0 = (as.x - as.y) * LP_INV_SQRT2;\n"
+    "            float w2 = as.z * as.z + as.w * as.w + dot(bs, bs);\n"
+    "            float s = sqrt(v0 * v0 + w2);\n"
+    "            if (s <= td) {\n"
+    "                x4[base] = a;\n"
+    "                x4[base + 1ul] = b;\n"
+    "            } else if (s <= -td) {\n"
+    "                x4[base] = float4(0.0f);\n"
+    "                x4[base + 1ul] = float4(0.0f);\n"
+    "            } else {\n"
+    "                float al = 0.5f * (1.0f + td / s);\n"
+    "                float tp = 0.5f * (td + s);\n"
+    "                float v0p = al * v0;\n"
+    "                float uo = max((tp + v0p) * LP_INV_SQRT2 * inv_sc, 0.0f);\n"
+    "                float vo = max((tp - v0p) * LP_INV_SQRT2 * inv_sc, 0.0f);\n"
+    "                x4[base] = float4(uo, vo, a.z * al, a.w * al);\n"
+    "                x4[base + 1ul] = b * al;\n"
+    "            }\n"
+    "        } else {\n"
+    "            float t = as.x;\n"
+    "            float w2 = as.y * as.y + as.z * as.z + as.w * as.w + dot(bs, bs);\n"
+    "            float s = sqrt(w2);\n"
+    "            if (s <= t) {\n"
+    "                x4[base] = a;\n"
+    "                x4[base + 1ul] = b;\n"
+    "            } else if (s <= -t) {\n"
+    "                x4[base] = float4(0.0f);\n"
+    "                x4[base + 1ul] = float4(0.0f);\n"
+    "            } else {\n"
+    "                float al = 0.5f * (1.0f + t / s);\n"
+    "                float to = max(0.5f * (t + s) * inv_sc, 0.0f);\n"
+    "                x4[base] = float4(to, a.y * al, a.z * al, a.w * al);\n"
+    "                x4[base + 1ul] = b * al;\n"
+    "            }\n"
+    "        }\n"
+    "    }\n"
+    "    if (le != 0u) atomic_fetch_or_explicit(&g->err, le, memory_order_relaxed);\n"
+    "}\n"
+    "\n"
     "// 256-thread TG reduction kernel for large cones (dim > 128).\n"
     "kernel void lp_cone_project_large(device const uint *types [[buffer(0)]],\n"
     "                                  device const uint *offs [[buffer(1)]],\n"
@@ -2651,7 +2723,19 @@ static const char k_lp_msl_part3[] =
     "            st.cg_thresh = thr;\n"
     "            st.cg_done = (ri.x <= thr || rzf <= 1.0e-30f) ? 1u : 0u;\n"
     "            sts[b] = st;\n"
+    "            if (P.n_batch == 1u) {\n"
+    "                uint ok = (st.cg_done == 0u) ? 1u : 0u;\n"
+    "                ind[4] = IndArgs{ok ? P.ntg_n : 0u, 1u, 1u};\n"
+    "                ind[5] = IndArgs{(ok && P.m > 0u) ? P.ntg_m : 0u, 1u, 1u};\n"
+    "                ind[6] = IndArgs{ok, 1u, 1u};\n"
+    "                ind[7] = IndArgs{(ok && P.m > 0u && P.has_at == 0u) ? P.ntg_m : 0u, 1u, 1u};\n"
+    "                ind[9] = IndArgs{ok, 1u, 1u};\n"
+    "            }\n"
     "        }\n"
+    "    } else if (P.n_batch == 1u && sid == 0u) {\n"
+    "        ind[4] = IndArgs{0u, 1u, 1u}; ind[5] = IndArgs{0u, 1u, 1u};\n"
+    "        ind[6] = IndArgs{0u, 1u, 1u}; ind[7] = IndArgs{0u, 1u, 1u};\n"
+    "        ind[9] = IndArgs{0u, 1u, 1u};\n"
     "    }\n"
     "}\n"
     "\n"
@@ -2745,37 +2829,13 @@ static const char k_lp_msl_part3[] =
     "    }\n"
     "}\n"
     "\n"
-    "kernel void lp_qp_cg_alpha(device const float2 *red [[buffer(0)]],\n"
-    "                           device LpIterState *sts [[buffer(1)]],\n"
-    "                           device LpGlobalState *g [[buffer(2)]],\n"
-    "                           constant QpP &P [[buffer(3)]],\n"
-    "                           uint tgid [[threadgroup_position_in_grid]],\n"
-    "                           uint sid [[thread_index_in_simdgroup]]) {\n"
-    "    if (atomic_load_explicit(&g->err, memory_order_relaxed) != 0u) return;\n"
-    "    uint b = tgid;\n"
-    "    if (b >= P.n_batch || sts[b].converged != 0u || sts[b].cg_done != 0u) return;\n"
-    "    float2 pq = red_sum_ch(red, b, 2u, P.red_stride, P.ntg_n, sid);\n"
-    "    if (sid != 0u) return;\n"
-    "    LpIterState st = sts[b];\n"
-    "    st.cg_iters += 1u;\n"
-    "    float pqf = pq.x + pq.y;\n"
-    "    if (!isfinite(pqf)) {\n"
-    "        atomic_fetch_or_explicit(&g->err, 1u, memory_order_relaxed);\n"
-    "        st.cg_done = 2u; st.cg_alpha = 0.0f;\n"
-    "    } else if (pqf <= 1.0e-30f) {\n"
-    "        st.cg_done = 2u; st.cg_alpha = 0.0f;\n"
-    "    } else {\n"
-    "        st.cg_alpha = st.cg_rz / pqf;\n"
-    "    }\n"
-    "    sts[b] = st;\n"
-    "}\n"
-    "\n"
     "kernel void lp_qp_cg_xr(device const float *diag_buf [[buffer(0)]],\n"
     "                        device float *x_buf [[buffer(1)]],\n"
     "                        device float2 *red [[buffer(2)]],\n"
-    "                        device const LpIterState *sts [[buffer(3)]],\n"
+    "                        device LpIterState *sts [[buffer(3)]],\n"
     "                        device LpGlobalState *g [[buffer(4)]],\n"
     "                        constant QpP &P [[buffer(5)]],\n"
+    "                        constant uint &cg_par [[buffer(6)]],\n"
     "                        uint2 gid [[thread_position_in_grid]],\n"
     "                        uint2 gsz [[threads_per_grid]],\n"
     "                        uint2 tgid [[threadgroup_position_in_grid]],\n"
@@ -2784,6 +2844,28 @@ static const char k_lp_msl_part3[] =
     "    if (atomic_load_explicit(&g->err, memory_order_relaxed) != 0u) return;\n"
     "    uint b = gid.y;\n"
     "    if (b >= P.n_batch || sts[b].converged != 0u || sts[b].cg_done != 0u) return;\n"
+    "    threadgroup float tg_acg;\n"
+    "    threadgroup uint tg_stop;\n"
+    "    if (sg_id == 0u) {\n"
+    "        float2 pq = red_sum_ch(red, b, 2u, P.red_stride, P.ntg_n, sid);\n"
+    "        if (sid == 0u) {\n"
+    "            float pqf = pq.x + pq.y;\n"
+    "            float rz_cur = (cg_par == 0u) ? sts[b].cg_rz : sts[b].cg_alpha;\n"
+    "            if (tgid.x == 0u) sts[b].cg_iters += 1u;\n"
+    "            if (!isfinite(pqf)) {\n"
+    "                atomic_fetch_or_explicit(&g->err, 1u, memory_order_relaxed);\n"
+    "                if (tgid.x == 0u) sts[b].cg_done = 2u;\n"
+    "                tg_stop = 1u; tg_acg = 0.0f;\n"
+    "            } else if (pqf <= 1.0e-30f) {\n"
+    "                if (tgid.x == 0u) sts[b].cg_done = 2u;\n"
+    "                tg_stop = 1u; tg_acg = 0.0f;\n"
+    "            } else {\n"
+    "                tg_stop = 0u; tg_acg = rz_cur / pqf;\n"
+    "            }\n"
+    "        }\n"
+    "    }\n"
+    "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+    "    if (tg_stop != 0u) return;\n"
     "    ulong bn = (ulong)P.n_batch * P.n, offn = (ulong)b * P.n;\n"
     "    device float *xt = x_buf + bn + offn;\n"
     "    device float *r = x_buf + 2ul * bn + offn;\n"
@@ -2791,7 +2873,7 @@ static const char k_lp_msl_part3[] =
     "    device const float *pcg = x_buf + 4ul * bn + offn;\n"
     "    device const float *wcg = x_buf + 5ul * bn + offn;\n"
     "    device const float *dp = diag_buf, *daa = diag_buf + P.n;\n"
-    "    float acg = sts[b].cg_alpha, rho = sts[b].rho;\n"
+    "    float acg = tg_acg, rho = sts[b].rho;\n"
     "    float2 rzn = float2(0.0f, 0.0f);\n"
     "    float rinf = 0.0f;\n"
     "    for (uint j = gid.x; j < P.n; j += gsz.x) {\n"
@@ -2822,46 +2904,62 @@ static const char k_lp_msl_part3[] =
     "    }\n"
     "}\n"
     "\n"
-    "kernel void lp_qp_cg_beta_ctrl(device const float2 *red [[buffer(0)]],\n"
-    "                               device LpIterState *sts [[buffer(1)]],\n"
-    "                               device IndArgs *ind [[buffer(2)]],\n"
-    "                               device LpGlobalState *g [[buffer(3)]],\n"
-    "                               constant QpP &P [[buffer(4)]],\n"
-    "                               uint tgid [[threadgroup_position_in_grid]],\n"
-    "                               uint sid [[thread_index_in_simdgroup]]) {\n"
+    "kernel void lp_qp_cg_beta_p(device float *x_buf [[buffer(0)]],\n"
+    "                            device const float2 *red [[buffer(1)]],\n"
+    "                            device LpIterState *sts [[buffer(2)]],\n"
+    "                            device IndArgs *ind [[buffer(3)]],\n"
+    "                            device LpGlobalState *g [[buffer(4)]],\n"
+    "                            constant QpP &P [[buffer(5)]],\n"
+    "                            constant uint &cg_par [[buffer(6)]],\n"
+    "                            uint2 gid [[thread_position_in_grid]],\n"
+    "                            uint2 gsz [[threads_per_grid]],\n"
+    "                            uint2 tgid [[threadgroup_position_in_grid]],\n"
+    "                            uint sg_id [[simdgroup_index_in_threadgroup]],\n"
+    "                            uint sid [[thread_index_in_simdgroup]]) {\n"
     "    if (atomic_load_explicit(&g->err, memory_order_relaxed) != 0u) return;\n"
-    "    uint b = tgid;\n"
-    "    if (b >= P.n_batch) return;\n"
-    "    LpIterState st = sts[b];\n"
-    "    if (st.converged == 0u && st.cg_done == 0u) {\n"
+    "    uint b = gid.y;\n"
+    "    if (b >= P.n_batch || sts[b].converged != 0u) return;\n"
+    "    if (sts[b].cg_done != 0u) {\n"
+    "        if (P.n_batch == 1u && tgid.x == 0u && sg_id == 0u && sid == 0u) {\n"
+    "            ind[4] = IndArgs{0u, 1u, 1u}; ind[5] = IndArgs{0u, 1u, 1u};\n"
+    "            ind[6] = IndArgs{0u, 1u, 1u}; ind[7] = IndArgs{0u, 1u, 1u};\n"
+    "            ind[9] = IndArgs{0u, 1u, 1u};\n"
+    "        }\n"
+    "        return;\n"
+    "    }\n"
+    "    threadgroup float tg_beta;\n"
+    "    threadgroup uint tg_done;\n"
+    "    if (sg_id == 0u) {\n"
     "        float2 rzn = red_sum_ch(red, b, 0u, P.red_stride, P.ntg_n, sid);\n"
     "        float2 ri = red_max_ch(red, b, 1u, P.red_stride, P.ntg_n, sid);\n"
     "        if (sid == 0u) {\n"
     "            float rzf = rzn.x + rzn.y;\n"
-    "            if (ri.x <= st.cg_thresh || rzf <= 1.0e-30f) {\n"
-    "                st.cg_done = 1u; st.cg_beta = 0.0f;\n"
+    "            float rz_cur = (cg_par == 0u) ? sts[b].cg_rz : sts[b].cg_alpha;\n"
+    "            if (ri.x <= sts[b].cg_thresh || rzf <= 1.0e-30f) {\n"
+    "                tg_done = 1u; tg_beta = 0.0f;\n"
+    "                if (tgid.x == 0u) {\n"
+    "                    sts[b].cg_done = 1u;\n"
+    "                    if (P.n_batch == 1u) {\n"
+    "                        ind[4] = IndArgs{0u, 1u, 1u}; ind[5] = IndArgs{0u, 1u, 1u};\n"
+    "                        ind[6] = IndArgs{0u, 1u, 1u}; ind[7] = IndArgs{0u, 1u, 1u};\n"
+    "                        ind[9] = IndArgs{0u, 1u, 1u};\n"
+    "                    }\n"
+    "                }\n"
     "            } else {\n"
-    "                st.cg_beta = rzf / st.cg_rz;\n"
-    "                st.cg_rz = rzf;\n"
+    "                tg_done = 0u; tg_beta = rzf / rz_cur;\n"
+    "                if (tgid.x == 0u) {\n"
+    "                    if (cg_par == 0u) sts[b].cg_alpha = rzf;\n"
+    "                    else sts[b].cg_rz = rzf;\n"
+    "                }\n"
     "            }\n"
-    "            sts[b] = st;\n"
     "        }\n"
     "    }\n"
-    "}\n"
-    "\n"
-    "kernel void lp_qp_cg_p_upd(device float *x_buf [[buffer(0)]],\n"
-    "                           device const LpIterState *sts [[buffer(1)]],\n"
-    "                           device LpGlobalState *g [[buffer(2)]],\n"
-    "                           constant QpP &P [[buffer(3)]],\n"
-    "                           uint2 gid [[thread_position_in_grid]],\n"
-    "                           uint2 gsz [[threads_per_grid]]) {\n"
-    "    if (atomic_load_explicit(&g->err, memory_order_relaxed) != 0u) return;\n"
-    "    uint b = gid.y;\n"
-    "    if (b >= P.n_batch || sts[b].converged != 0u || sts[b].cg_done != 0u) return;\n"
+    "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+    "    if (tg_done != 0u) return;\n"
     "    ulong bn = (ulong)P.n_batch * P.n, offn = (ulong)b * P.n;\n"
     "    device const float *zcg = x_buf + 3ul * bn + offn;\n"
     "    device float *pcg = x_buf + 4ul * bn + offn;\n"
-    "    float bcg = sts[b].cg_beta;\n"
+    "    float bcg = tg_beta;\n"
     "    for (uint j = gid.x; j < P.n; j += gsz.x) pcg[j] = fma(bcg, pcg[j], zcg[j]);\n"
     "}\n"
     "\n"
@@ -3089,6 +3187,11 @@ static const char k_lp_msl_part3[] =
     "                }\n"
     "            }\n"
     "            sts[b] = st;\n"
+    "            if (P.n_batch == 1u && st.converged != 0u) {\n"
+    "                ind[0] = IndArgs{0u, 1u, 1u}; ind[1] = IndArgs{0u, 1u, 1u};\n"
+    "                ind[2] = IndArgs{0u, 1u, 1u}; ind[3] = IndArgs{0u, 1u, 1u};\n"
+    "                ind[8] = IndArgs{0u, 1u, 1u};\n"
+    "            }\n"
     "        }\n"
     "    }\n"
     "}\n"
@@ -4317,6 +4420,7 @@ typedef struct lp_gpu_cache {
     id<MTLComputePipelineState> cone_val_general;
     id<MTLComputePipelineState> cone_arm_large;
     id<MTLComputePipelineState> cone_project_small;
+    id<MTLComputePipelineState> cone_uniform8;
     id<MTLComputePipelineState> cone_project_large;
     id<MTLComputePipelineState> cone_scan_max;
     id<MTLComputePipelineState> cone_set_scale;
@@ -4356,10 +4460,8 @@ typedef struct lp_gpu_cache {
     id<MTLComputePipelineState> qp_cg_init_ctrl;
     id<MTLComputePipelineState> qp_cg_ap;
     id<MTLComputePipelineState> qp_cg_mv_dot;
-    id<MTLComputePipelineState> qp_cg_alpha;
     id<MTLComputePipelineState> qp_cg_xr;
-    id<MTLComputePipelineState> qp_cg_beta_ctrl;
-    id<MTLComputePipelineState> qp_cg_p_upd;
+    id<MTLComputePipelineState> qp_cg_beta_p;
     id<MTLComputePipelineState> qp_admm_x;
     id<MTLComputePipelineState> qp_admm_zy;
     id<MTLComputePipelineState> qp_kkt_m;
@@ -4415,6 +4517,7 @@ static void free_lp_cache(lp_gpu_cache *c)
     c->cone_val_general = nil;
     c->cone_arm_large = nil;
     c->cone_project_small = nil;
+    c->cone_uniform8 = nil;
     c->cone_project_large = nil;
     c->cone_scan_max = nil;
     c->cone_set_scale = nil;
@@ -4454,10 +4557,8 @@ static void free_lp_cache(lp_gpu_cache *c)
     c->qp_cg_init_ctrl = nil;
     c->qp_cg_ap = nil;
     c->qp_cg_mv_dot = nil;
-    c->qp_cg_alpha = nil;
     c->qp_cg_xr = nil;
-    c->qp_cg_beta_ctrl = nil;
-    c->qp_cg_p_upd = nil;
+    c->qp_cg_beta_p = nil;
     c->qp_admm_x = nil;
     c->qp_admm_zy = nil;
     c->qp_kkt_m = nil;
@@ -4578,6 +4679,7 @@ static lp_gpu_cache *get_or_build_cache(id<MTLDevice> dev, char *msg,
     MAKE_P(cone_val_general, "lp_cone_val_general");
     MAKE_P(cone_arm_large, "lp_cone_arm_large");
     MAKE_P(cone_project_small, "lp_cone_project_small");
+    MAKE_P(cone_uniform8, "lp_cone_uniform8");
     MAKE_P(cone_project_large, "lp_cone_project_large");
     MAKE_P(cone_scan_max, "lp_cone_scan_max");
     MAKE_P(cone_set_scale, "lp_cone_set_scale");
@@ -4617,10 +4719,8 @@ static lp_gpu_cache *get_or_build_cache(id<MTLDevice> dev, char *msg,
     MAKE_P(qp_cg_init_ctrl, "lp_qp_cg_init_ctrl");
     MAKE_P(qp_cg_ap, "lp_qp_cg_ap");
     MAKE_P(qp_cg_mv_dot, "lp_qp_cg_mv_dot");
-    MAKE_P(qp_cg_alpha, "lp_qp_cg_alpha");
     MAKE_P(qp_cg_xr, "lp_qp_cg_xr");
-    MAKE_P(qp_cg_beta_ctrl, "lp_qp_cg_beta_ctrl");
-    MAKE_P(qp_cg_p_upd, "lp_qp_cg_p_upd");
+    MAKE_P(qp_cg_beta_p, "lp_qp_cg_beta_p");
     MAKE_P(qp_admm_x, "lp_qp_admm_x");
     MAKE_P(qp_admm_zy, "lp_qp_admm_zy");
     MAKE_P(qp_kkt_m, "lp_qp_kkt_m");
@@ -5439,6 +5539,7 @@ static bm_status check_op_psos(lp_gpu_cache *c, int op)
         if ((st = check_pso_tg(c->cone_val_general, 256u)) != BM_OK ||
             (st = check_pso_tg(c->cone_arm_large, 1u)) != BM_OK ||
             (st = check_pso_tg(c->cone_project_small, 256u)) != BM_OK ||
+            (st = check_pso_tg(c->cone_uniform8, 256u)) != BM_OK ||
             (st = check_pso_tg(c->cone_project_large, 256u)) != BM_OK ||
             (st = check_pso_tg(c->cone_scan_max, 256u)) != BM_OK ||
             (st = check_pso_tg(c->cone_set_scale, 1u)) != BM_OK ||
@@ -5486,10 +5587,8 @@ static bm_status check_op_psos(lp_gpu_cache *c, int op)
             (st = check_pso_tg(c->qp_cg_init_ctrl, 32u)) != BM_OK ||
             (st = check_pso_tg(c->qp_cg_ap, 256u)) != BM_OK ||
             (st = check_pso_tg(c->qp_cg_mv_dot, 256u)) != BM_OK ||
-            (st = check_pso_tg(c->qp_cg_alpha, 32u)) != BM_OK ||
             (st = check_pso_tg(c->qp_cg_xr, 256u)) != BM_OK ||
-            (st = check_pso_tg(c->qp_cg_beta_ctrl, 32u)) != BM_OK ||
-            (st = check_pso_tg(c->qp_cg_p_upd, 256u)) != BM_OK ||
+            (st = check_pso_tg(c->qp_cg_beta_p, 256u)) != BM_OK ||
             (st = check_pso_tg(c->qp_admm_x, 256u)) != BM_OK ||
             (st = check_pso_tg(c->qp_admm_zy, 256u)) != BM_OK ||
             (st = check_pso_tg(c->qp_kkt_m, 256u)) != BM_OK ||
@@ -5671,9 +5770,13 @@ static bm_status encode_cone(bm_gpu_lp *ctx, id<MTLCommandBuffer> cb,
     if (enc == nil) return BM_ERR_METAL;
 
     enc_init_global(enc, c, sc->_gstate);
-    // Validate z_in finiteness unconditionally across [0, gpu_elems) so
-    // NONFINITE strictly outranks any cone_offsets RANGE error!
-    enc_val_f32(enc, c, call->buf[2], call->off[2], gpu_elems, sc->_gstate);
+    const int fast_uniform_small =
+        (d->uniform_dim > 0u && d->uniform_dim <= 128u);
+    if (!fast_uniform_small) {
+        // Validate z_in finiteness unconditionally across [0, gpu_elems) so
+        // NONFINITE strictly outranks any cone_offsets RANGE error.
+        enc_val_f32(enc, c, call->buf[2], call->off[2], gpu_elems, sc->_gstate);
+    }
 
     p_cone P = {d->n,
                 d->n_cones,
@@ -5688,60 +5791,74 @@ static bm_status encode_cone(bm_gpu_lp *ctx, id<MTLCommandBuffer> cb,
                 0u,
                 0u};
 
-    if (d->uniform_dim == 0u) {
-        [enc setBuffer:call->buf[0] offset:call->off[0] atIndex:0u];
-        [enc setBuffer:call->buf[1] offset:call->off[1] atIndex:1u];
-        [enc setBuffer:sc->_priv[LP_SC_LARGE] offset:0u atIndex:2u];
-        [enc setBuffer:sc->_priv[LP_SC_IND] offset:0u atIndex:3u];
-        [enc setBuffer:sc->_gstate offset:0u atIndex:4u];
-        [enc setBytes:&P length:sizeof P atIndex:5u];
-        disp_1d(enc, c->cone_val_general, d->n_cones, 256u);
+    if (d->uniform_dim == 8u &&
+        (d->uniform_type == BM_LP_CONE_RSOC ||
+         d->uniform_type == BM_LP_CONE_SOC) &&
+        (call->off[2] & 15u) == 0u && (call->off[5] & 15u) == 0u) {
+        [enc setBuffer:call->buf[2] offset:call->off[2] atIndex:0u];
+        [enc setBuffer:call->buf[5] offset:call->off[5] atIndex:1u];
+        [enc setBuffer:sc->_gstate offset:0u atIndex:2u];
+        [enc setBytes:&P length:sizeof P atIndex:3u];
+        disp_1d(enc, c->cone_uniform8, gpu_cones, 256u);
+    } else {
+        if (d->uniform_dim == 0u) {
+            [enc setBuffer:call->buf[0] offset:call->off[0] atIndex:0u];
+            [enc setBuffer:call->buf[1] offset:call->off[1] atIndex:1u];
+            [enc setBuffer:sc->_priv[LP_SC_LARGE] offset:0u atIndex:2u];
+            [enc setBuffer:sc->_priv[LP_SC_IND] offset:0u atIndex:3u];
+            [enc setBuffer:sc->_gstate offset:0u atIndex:4u];
+            [enc setBytes:&P length:sizeof P atIndex:5u];
+            disp_1d(enc, c->cone_val_general, d->n_cones, 256u);
+        }
+
+        [enc setBuffer:(d->uniform_dim == 0u ? call->buf[0] : c->ro_dummy)
+                offset:(d->uniform_dim == 0u ? call->off[0] : 0u)
+               atIndex:0u];
+        [enc setBuffer:(d->uniform_dim == 0u ? call->buf[1] : c->ro_dummy)
+                offset:(d->uniform_dim == 0u ? call->off[1] : 0u)
+               atIndex:1u];
+        [enc setBuffer:call->buf[2] offset:call->off[2] atIndex:2u];
+        [enc setBuffer:(call->buf[3] ? call->buf[3] : c->ro_dummy)
+                offset:(call->buf[3] ? call->off[3] : 0u)
+               atIndex:3u];
+        [enc setBuffer:(call->buf[4] ? call->buf[4] : c->ro_dummy)
+                offset:(call->buf[4] ? call->off[4] : 0u)
+               atIndex:4u];
+        [enc setBuffer:call->buf[5] offset:call->off[5] atIndex:5u];
+        [enc setBuffer:sc->_gstate offset:0u atIndex:6u];
+        [enc setBytes:&P length:sizeof P atIndex:7u];
+        disp_1d(enc, c->cone_project_small, gpu_cones, 256u);
+
+        if (!fast_uniform_small) {
+            // Arm and indirectly dispatch large cones (dim > 128).
+            [enc setBuffer:sc->_priv[LP_SC_IND] offset:0u atIndex:0u];
+            [enc setBuffer:sc->_gstate offset:0u atIndex:1u];
+            [enc setBytes:&P length:sizeof P atIndex:2u];
+            [enc setComputePipelineState:c->cone_arm_large];
+            [enc dispatchThreadgroups:MTLSizeMake(1u, 1u, 1u)
+                threadsPerThreadgroup:MTLSizeMake(1u, 1u, 1u)];
+
+            [enc setBuffer:(d->uniform_dim == 0u ? call->buf[0] : c->ro_dummy)
+                    offset:(d->uniform_dim == 0u ? call->off[0] : 0u)
+                   atIndex:0u];
+            [enc setBuffer:(d->uniform_dim == 0u ? call->buf[1] : c->ro_dummy)
+                    offset:(d->uniform_dim == 0u ? call->off[1] : 0u)
+                   atIndex:1u];
+            [enc setBuffer:sc->_priv[LP_SC_LARGE] offset:0u atIndex:2u];
+            [enc setBuffer:call->buf[2] offset:call->off[2] atIndex:3u];
+            [enc setBuffer:(call->buf[3] ? call->buf[3] : c->ro_dummy)
+                    offset:(call->buf[3] ? call->off[3] : 0u)
+                   atIndex:4u];
+            [enc setBuffer:(call->buf[4] ? call->buf[4] : c->ro_dummy)
+                    offset:(call->buf[4] ? call->off[4] : 0u)
+                   atIndex:5u];
+            [enc setBuffer:call->buf[5] offset:call->off[5] atIndex:6u];
+            [enc setBuffer:sc->_gstate offset:0u atIndex:7u];
+            [enc setBytes:&P length:sizeof P atIndex:8u];
+            disp_ind(enc, c->cone_project_large, sc->_priv[LP_SC_IND], 0u,
+                     256u);
+        }
     }
-
-    [enc setBuffer:(d->uniform_dim == 0u ? call->buf[0] : c->ro_dummy)
-            offset:(d->uniform_dim == 0u ? call->off[0] : 0u)
-           atIndex:0u];
-    [enc setBuffer:(d->uniform_dim == 0u ? call->buf[1] : c->ro_dummy)
-            offset:(d->uniform_dim == 0u ? call->off[1] : 0u)
-           atIndex:1u];
-    [enc setBuffer:call->buf[2] offset:call->off[2] atIndex:2u];
-    [enc setBuffer:(call->buf[3] ? call->buf[3] : c->ro_dummy)
-            offset:(call->buf[3] ? call->off[3] : 0u)
-           atIndex:3u];
-    [enc setBuffer:(call->buf[4] ? call->buf[4] : c->ro_dummy)
-            offset:(call->buf[4] ? call->off[4] : 0u)
-           atIndex:4u];
-    [enc setBuffer:call->buf[5] offset:call->off[5] atIndex:5u];
-    [enc setBuffer:sc->_gstate offset:0u atIndex:6u];
-    [enc setBytes:&P length:sizeof P atIndex:7u];
-    disp_1d(enc, c->cone_project_small, gpu_cones, 256u);
-
-    // Arm and indirectly dispatch large cones (dim > 128).
-    [enc setBuffer:sc->_priv[LP_SC_IND] offset:0u atIndex:0u];
-    [enc setBuffer:sc->_gstate offset:0u atIndex:1u];
-    [enc setBytes:&P length:sizeof P atIndex:2u];
-    [enc setComputePipelineState:c->cone_arm_large];
-    [enc dispatchThreadgroups:MTLSizeMake(1u, 1u, 1u)
-        threadsPerThreadgroup:MTLSizeMake(1u, 1u, 1u)];
-
-    [enc setBuffer:(d->uniform_dim == 0u ? call->buf[0] : c->ro_dummy)
-            offset:(d->uniform_dim == 0u ? call->off[0] : 0u)
-           atIndex:0u];
-    [enc setBuffer:(d->uniform_dim == 0u ? call->buf[1] : c->ro_dummy)
-            offset:(d->uniform_dim == 0u ? call->off[1] : 0u)
-           atIndex:1u];
-    [enc setBuffer:sc->_priv[LP_SC_LARGE] offset:0u atIndex:2u];
-    [enc setBuffer:call->buf[2] offset:call->off[2] atIndex:3u];
-    [enc setBuffer:(call->buf[3] ? call->buf[3] : c->ro_dummy)
-            offset:(call->buf[3] ? call->off[3] : 0u)
-           atIndex:4u];
-    [enc setBuffer:(call->buf[4] ? call->buf[4] : c->ro_dummy)
-            offset:(call->buf[4] ? call->off[4] : 0u)
-           atIndex:5u];
-    [enc setBuffer:call->buf[5] offset:call->off[5] atIndex:6u];
-    [enc setBuffer:sc->_gstate offset:0u atIndex:7u];
-    [enc setBytes:&P length:sizeof P atIndex:8u];
-    disp_ind(enc, c->cone_project_large, sc->_priv[LP_SC_IND], 0u, 256u);
 
     if (need_stats) {
         [enc setBuffer:call->buf[5] offset:call->off[5] atIndex:0u];
@@ -6377,15 +6494,18 @@ static bm_status encode_qp(bm_gpu_lp *ctx, id<MTLCommandBuffer> cb,
         [enc setBytes:&P length:sizeof P atIndex:4u];
         disp_ind(enc, c->qp_cg_init_ctrl, sc->_priv[LP_SC_IND], 2u, 32u);
 
-        [enc setBuffer:sc->_istates offset:0u atIndex:0u];
-        [enc setBuffer:sc->_priv[LP_SC_IND] offset:0u atIndex:1u];
-        [enc setBuffer:sc->_gstate offset:0u atIndex:2u];
-        [enc setBytes:&P length:sizeof P atIndex:3u];
-        [enc setBytes:&chk1 length:sizeof chk1 atIndex:4u];
-        disp_ind(enc, c->qp_sync_ind, sc->_priv[LP_SC_IND], 8u, 32u);
+        if (nb > 1u) {
+            [enc setBuffer:sc->_istates offset:0u atIndex:0u];
+            [enc setBuffer:sc->_priv[LP_SC_IND] offset:0u atIndex:1u];
+            [enc setBuffer:sc->_gstate offset:0u atIndex:2u];
+            [enc setBytes:&P length:sizeof P atIndex:3u];
+            [enc setBytes:&chk1 length:sizeof chk1 atIndex:4u];
+            disp_ind(enc, c->qp_sync_ind, sc->_priv[LP_SC_IND], 8u, 32u);
+        }
 
-        // Indirect-dispatch inner Jacobi-PCG loop.
+        // Indirect-dispatch inner Jacobi-PCG loop (fused alpha & beta+p).
         for (uint32_t k = 0u; k < cg_max; k++) {
+            const uint32_t cg_par = k & 1u;
             if (m > 0u) {
                 [enc setBuffer:arp_b offset:arp_o atIndex:0u];
                 [enc setBuffer:aci_b offset:aci_o atIndex:1u];
@@ -6428,40 +6548,34 @@ static bm_status encode_qp(bm_gpu_lp *ctx, id<MTLCommandBuffer> cb,
             [enc setBytes:&P length:sizeof P atIndex:12u];
             disp_ind(enc, c->qp_cg_mv_dot, sc->_priv[LP_SC_IND], 4u, 256u);
 
-            [enc setBuffer:sc->_priv[LP_SC_RED] offset:0u atIndex:0u];
-            [enc setBuffer:sc->_istates offset:0u atIndex:1u];
-            [enc setBuffer:sc->_gstate offset:0u atIndex:2u];
-            [enc setBytes:&P length:sizeof P atIndex:3u];
-            disp_ind(enc, c->qp_cg_alpha, sc->_priv[LP_SC_IND], 6u, 32u);
-
             [enc setBuffer:sc->_priv[LP_SC_AVG] offset:0u atIndex:0u];
             [enc setBuffer:sc->_priv[LP_SC_X] offset:0u atIndex:1u];
             [enc setBuffer:sc->_priv[LP_SC_RED] offset:0u atIndex:2u];
             [enc setBuffer:sc->_istates offset:0u atIndex:3u];
             [enc setBuffer:sc->_gstate offset:0u atIndex:4u];
             [enc setBytes:&P length:sizeof P atIndex:5u];
+            [enc setBytes:&cg_par length:sizeof cg_par atIndex:6u];
             disp_ind(enc, c->qp_cg_xr, sc->_priv[LP_SC_IND], 4u, 256u);
-
-            [enc setBuffer:sc->_priv[LP_SC_RED] offset:0u atIndex:0u];
-            [enc setBuffer:sc->_istates offset:0u atIndex:1u];
-            [enc setBuffer:sc->_priv[LP_SC_IND] offset:0u atIndex:2u];
-            [enc setBuffer:sc->_gstate offset:0u atIndex:3u];
-            [enc setBytes:&P length:sizeof P atIndex:4u];
-            disp_ind(enc, c->qp_cg_beta_ctrl, sc->_priv[LP_SC_IND], 6u, 32u);
-
-            [enc setBuffer:sc->_istates offset:0u atIndex:0u];
-            [enc setBuffer:sc->_priv[LP_SC_IND] offset:0u atIndex:1u];
-            [enc setBuffer:sc->_gstate offset:0u atIndex:2u];
-            [enc setBytes:&P length:sizeof P atIndex:3u];
-            [enc setBytes:&chk1 length:sizeof chk1 atIndex:4u];
-            disp_ind(enc, c->qp_sync_ind, sc->_priv[LP_SC_IND], 9u, 32u);
 
             if (k + 1u < cg_max) {
                 [enc setBuffer:sc->_priv[LP_SC_X] offset:0u atIndex:0u];
-                [enc setBuffer:sc->_istates offset:0u atIndex:1u];
-                [enc setBuffer:sc->_gstate offset:0u atIndex:2u];
-                [enc setBytes:&P length:sizeof P atIndex:3u];
-                disp_ind(enc, c->qp_cg_p_upd, sc->_priv[LP_SC_IND], 4u, 256u);
+                [enc setBuffer:sc->_priv[LP_SC_RED] offset:0u atIndex:1u];
+                [enc setBuffer:sc->_istates offset:0u atIndex:2u];
+                [enc setBuffer:sc->_priv[LP_SC_IND] offset:0u atIndex:3u];
+                [enc setBuffer:sc->_gstate offset:0u atIndex:4u];
+                [enc setBytes:&P length:sizeof P atIndex:5u];
+                [enc setBytes:&cg_par length:sizeof cg_par atIndex:6u];
+                disp_ind(enc, c->qp_cg_beta_p, sc->_priv[LP_SC_IND], 4u, 256u);
+
+                if (nb > 1u) {
+                    [enc setBuffer:sc->_istates offset:0u atIndex:0u];
+                    [enc setBuffer:sc->_priv[LP_SC_IND] offset:0u atIndex:1u];
+                    [enc setBuffer:sc->_gstate offset:0u atIndex:2u];
+                    [enc setBytes:&P length:sizeof P atIndex:3u];
+                    [enc setBytes:&chk1 length:sizeof chk1 atIndex:4u];
+                    disp_ind(enc, c->qp_sync_ind, sc->_priv[LP_SC_IND], 9u,
+                             32u);
+                }
             }
         }
 
@@ -6540,12 +6654,14 @@ static bm_status encode_qp(bm_gpu_lp *ctx, id<MTLCommandBuffer> cb,
         [enc setBytes:&P length:sizeof P atIndex:4u];
         disp_ind(enc, c->qp_kkt_ctrl, sc->_priv[LP_SC_IND], 2u, 32u);
 
-        [enc setBuffer:sc->_istates offset:0u atIndex:0u];
-        [enc setBuffer:sc->_priv[LP_SC_IND] offset:0u atIndex:1u];
-        [enc setBuffer:sc->_gstate offset:0u atIndex:2u];
-        [enc setBytes:&P length:sizeof P atIndex:3u];
-        [enc setBytes:&chk0 length:sizeof chk0 atIndex:4u];
-        disp_ind(enc, c->qp_sync_ind, sc->_priv[LP_SC_IND], 8u, 32u);
+        if (nb > 1u) {
+            [enc setBuffer:sc->_istates offset:0u atIndex:0u];
+            [enc setBuffer:sc->_priv[LP_SC_IND] offset:0u atIndex:1u];
+            [enc setBuffer:sc->_gstate offset:0u atIndex:2u];
+            [enc setBytes:&P length:sizeof P atIndex:3u];
+            [enc setBytes:&chk0 length:sizeof chk0 atIndex:4u];
+            disp_ind(enc, c->qp_sync_ind, sc->_priv[LP_SC_IND], 8u, 32u);
+        }
     }
 
     [enc setBuffer:sc->_priv[LP_SC_X] offset:0u atIndex:0u];
