@@ -2558,6 +2558,18 @@ static int test_edge_precedence(void)
             edge_free(&s);
         }
     }
+    // FLD face flux overflow on valid inputs reports BM_ERR_NONFINITE.
+    {
+        const bm_transport_grid g = grid_of(2u, 1u, 1u, 1.0e-4f, 1.0f, 1.0f);
+        const bm_transport_fld_params fp =
+            fld_of(g, 1u, 1u, BM_TRANSPORT_LIMITER_NONE, BM_TRANSPORT_REFLECT,
+                   1.0e12f, 1.0e-25f);
+        float e[2] = {0.0f, 1.0e18f}, sa[2] = {0.0f, 0.0f};
+        float st[2] = {1.0e-6f, 1.0e-6f}, fl[6] = {0};
+        CHECK(bm_cpu_transport_fld_step_f32(e, sa, st, NULL, fl, &fp, NULL) ==
+                  BM_ERR_NONFINITE,
+              "cpu fld flux overflow");
+    }
     return 0;
 }
 
@@ -3571,6 +3583,44 @@ static int test_hw_status_parity(id<MTLDevice> dev, id<MTLCommandQueue> q)
                   "generations %u first row", ng);
             keff_free(&k);
         }
+    }
+    // Invalid FLD right after mc_keff on the same context (dirty SC_D) must
+    // zero its indirect dispatch args cleanly, and FLD face flux overflow must
+    // report BM_ERR_NONFINITE on sync and summary 1 on encode.
+    @autoreleasepool {
+        const bm_transport_grid g = grid_of(2u, 1u, 1u, 1.0e-4f, 1.0f, 1.0f);
+        const bm_transport_fld_params fp =
+            fld_of(g, 1u, 1u, BM_TRANSPORT_LIMITER_NONE, BM_TRANSPORT_REFLECT,
+                   1.0e12f, 1.0e-25f);
+        const float e0[2] = {0.0f, 1.0e18f}, sa0[2] = {0.0f, 0.0f};
+        const float bad_sa[2] = {2.0f, 0.0f}, st0[2] = {1.0e-6f, 1.0e-6f};
+        id<MTLBuffer> be = shb(dev, e0, sizeof e0);
+        id<MTLBuffer> bsa = shb(dev, bad_sa, sizeof bad_sa);
+        id<MTLBuffer> bst = shb(dev, st0, sizeof st0);
+        id<MTLBuffer> bfl = shb(dev, NULL, 6u * 4u);
+        CHECK(bm_gpu_transport_fld_step_f32(gctx, BR(be), BR(bsa), BR(bst),
+                                            NULL, NULL, &fp,
+                                            NULL) == BM_ERR_RANGE,
+              "gpu invalid fld after keff");
+        memcpy(be.contents, e0, sizeof e0);
+        memcpy(bsa.contents, sa0, sizeof sa0);
+        CHECK(bm_gpu_transport_fld_step_f32(gctx, BR(be), BR(bsa), BR(bst),
+                                            NULL, BR(bfl), &fp,
+                                            NULL) == BM_ERR_NONFINITE,
+              "gpu fld flux overflow");
+        memcpy(be.contents, e0, sizeof e0);
+        id<MTLBuffer> sum = shb(dev, NULL, BM_TRANSPORT_SUMMARY_WORDS * 4u);
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+        CHECK(bm_gpu_transport_fld_step_f32_encode(
+                  gctx, BR(cb), BR(be), 0u, BR(bsa), 0u, BR(bst), 0u, NULL, 0u,
+                  BR(bfl), 0u, BR(sum), 0u, &fp) == BM_OK,
+              "encode fld flux overflow");
+        [cb commit];
+        [cb waitUntilCompleted];
+        CHECK(cb.status == MTLCommandBufferStatusCompleted &&
+                  ((const uint32_t *)sum.contents)[2] == 1u,
+              "encode fld flux overflow summary %u",
+              ((const uint32_t *)sum.contents)[2]);
     }
     bm_gpu_transport_free(gctx);
     bm_gpu_transport_free(hctx);

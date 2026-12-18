@@ -1893,7 +1893,10 @@ static NSString *tr_metal_source(void)
         "                         device atomic_uint *acc [[buffer(2)]],\n"
         "                         constant tr_gp &p [[buffer(3)]])\n"
         "{\n"
-        "    if (acc_get(acc, A_FLAGS) != 0u) return;\n"
+        "    if (acc_get(acc, A_FLAGS) != 0u) {\n"
+        "        for (uint k = 0u; k < 6u; k++) args[k] = 0u;\n"
+        "        return;\n"
+        "    }\n"
         "    for (uint g = 0u; g < p.G; g++) {\n"
         "        fs->scal[g] = as_type<float>(acc_get(acc, A_GMAX + g));\n"
         "        acc_set(acc, A_GMAX + g, 0u);\n"
@@ -1968,9 +1971,9 @@ static NSString *tr_metal_source(void)
         "        } else if (mode == 4u) {\n"
         "            pv[c] = fma(fs->beta[g], pv[c], z[c]);\n"
         "        } else {\n"
-        "            const float ev = max(s * x[c], 0.0f);\n"
-        "            e[o + c] = ev;\n"
-        "            if (!fin(ev)) report(acc, TR_NONFINITE);\n"
+        "            const float sx = s * x[c];\n"
+        "            if (!fin(sx)) report(acc, TR_NONFINITE);\n"
+        "            e[o + c] = sx > 0.0f ? sx : 0.0f;\n"
         "        }\n"
         "    }\n"
         "    if (mode >= 1u && mode <= 3u) {\n"
@@ -2074,6 +2077,7 @@ static NSString *tr_metal_source(void)
         "    const int3 ijk = cell_ijk(p, c);\n"
         "    const float ch[3] = {p.chx, p.chy, p.chz};\n"
         "    const float h[3] = {p.dx, p.dy, p.dz};\n"
+        "    uint f = 0u;\n"
         "    for (int ax = 0; ax < 3; ax++) {\n"
         "        const int up = fld_nb(p, ax, 1, ijk, c);\n"
         "        float fv = 0.0f;\n"
@@ -2081,9 +2085,11 @@ static NSString *tr_metal_source(void)
         "            const float dh = fld_kappa(p.lim, ch[ax], sg[o + c], sg[o + uint(up)], e[o + c],\n"
         "                                       e[o + uint(up)], h[ax]);\n"
         "            fv = -dh * (e[o + uint(up)] - e[o + c]);\n"
+        "            if (!fin(fv)) f |= TR_NONFINITE;\n"
         "        }\n"
         "        flux[3u * o + uint(ax) * p.cells + c] = fv;\n"
         "    }\n"
+        "    if (f != 0u) report(acc, f);\n"
         "}\n"
         "\n"
         "kernel void tr_sum_cells(device const float *v [[buffer(0)]],\n"
@@ -3684,6 +3690,7 @@ static bm_status fld_core(bm_gpu_transport *ctx, id<MTLCommandBuffer> cb,
     id<MTLBuffer> qb = a->q.b != nil ? a->q.b : sc->_priv[SC_SINK];
     const size_t qo = a->q.b != nil ? a->q.off : 0u;
     enc_zero(enc, c, acc, 0u, TR_ACC_WORDS);
+    enc_zero(enc, c, sc->_priv[SC_D], 0u, 6u);
     const float z = 0.0f, mv = BM_TRANSPORT_MAX_VALUE;
     const float ms = BM_TRANSPORT_MAX_SIGMA, smin = TR_FLD_MIN_SIGMA;
     enc_check1(enc, c, sc, a->e.b, a->e.off, gc, 0.0f, mv);

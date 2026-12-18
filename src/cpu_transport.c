@@ -2432,7 +2432,9 @@ static void fld_part(void *ctx, uint32_t t)
             } else if (j->phase == FLD_DIR) {
                 p[c] = fmaf((float)j->beta[g], p[c], z[c]);
             } else {
-                e[c] = fmaxf(s * x[c], 0.0f);
+                const float sx = s * x[c];
+                if (!fin(sx)) f |= TR_F_NONFINITE;
+                e[c] = sx > 0.0f ? sx : 0.0f;
             }
         }
         j->d[t][g][0] = d0;
@@ -2459,9 +2461,10 @@ static void fld_reduce(const fld_job *j, uint32_t g, double *d0, double *d1)
 }
 
 // F on the +x, +y, +z faces from the final E.
-static void fld_flux_out(const fld_k *k, float *flux)
+static bm_status fld_flux_out(const fld_k *k, float *flux)
 {
     const size_t cells = k->g.cells;
+    int bad = 0;
     for (uint32_t g = 0u; g < k->G; g++) {
         const size_t o = (size_t)g * cells;
         const float *sg = k->st + o, *e = k->e + o;
@@ -2476,11 +2479,13 @@ static void fld_flux_out(const fld_k *k, float *flux)
                                                sg[up], e[c], e[up],
                                                k->g.h[ax]);
                     fv = -dh * (e[up] - e[c]);
+                    if (!fin(fv)) bad = 1;
                 }
                 flux[3u * o + (size_t)ax * cells + c] = fv;
             }
         }
     }
+    return bad ? BM_ERR_NONFINITE : BM_OK;
 }
 
 static double fld_energy(const float *e, size_t n, double v)
@@ -2624,6 +2629,12 @@ bm_status bm_cpu_transport_fld_step_f32(float *e, const float *sigma_a,
             j->active[g] = 1;
         }
         fld_phase(j, FLD_FINISH);
+        uint32_t ff = 0u;
+        for (uint32_t t = 0u; t < j->parts; t++) ff |= j->flags[t];
+        if (ff != 0u) {
+            st = flag_status(ff);
+            break;
+        }
     }
     if (st == BM_OK) {
         uint32_t f = 0u;
@@ -2632,7 +2643,7 @@ bm_status bm_cpu_transport_fld_step_f32(float *e, const float *sigma_a,
         }
         st = flag_status(f);
     }
-    if (st == BM_OK && flux != NULL) fld_flux_out(k, flux);
+    if (st == BM_OK && flux != NULL) st = fld_flux_out(k, flux);
     if (st == BM_OK && info != NULL) {
         info->cpu_items = (uint32_t)cells;
         info->iterations = iters;

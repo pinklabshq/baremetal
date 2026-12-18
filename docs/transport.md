@@ -325,7 +325,7 @@ CPU, against closed forms and double-precision references:
   miss rate, the mean ratio estimate and the collision-depth distribution
   at half length within 3 standard errors of exact `T`, and bit-identical
   outputs on 1 and 10 threads.
-- Photons: a double replay of every history at `g = -0.5, 0, 0.7` (flux
+- Photons: a double replay of every history at `g = 0.5, -0.4` (flux
   within `1e-4` relative L2, every tally within its own bound); the escape
   probability of a point source in a pure absorber against a quadrature of
   `exp(-sigma s(Omega))` over the sphere, with the point-detector estimate
