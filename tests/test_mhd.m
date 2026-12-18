@@ -1120,6 +1120,21 @@ static void test_params(void)
     CHECK(bm_mhd_step_params_check(&sp, 0) == BM_ERR_ARG, "recon enum");
     CHECK(bm_mhd_face_count(4, 5, 6) == 5u * 5u * 6u + 4u * 6u * 6u + 4u * 5u * 7u,
           "face count");
+    CHECK(bm_mhd_face_count(0, 5, 6) == 0u && bm_mhd_face_count(UINT32_MAX, UINT32_MAX, UINT32_MAX) == 0u,
+          "face count zero/overflow");
+    {
+        float bf[12] = {0};
+        double dn = 0.0;
+        bm_mhd_grid gd = {1, 1, 1, 1, 0.1f, 0.1f, 0.1f, BM_MHD_BC_PERIODIC, BM_MHD_BC_PERIODIC, BM_MHD_BC_PERIODIC};
+        CHECK(bm_mhd_div_b_f32(bf, &gd, &dn, NULL) == BM_OK, "div_b ok");
+        gd.bc_x = (bm_mhd_bc)9;
+        CHECK(bm_mhd_div_b_f32(bf, &gd, &dn, NULL) == BM_ERR_ARG, "div_b bad bc");
+        gd.bc_x = BM_MHD_BC_PERIODIC;
+        gd.dx = NAN;
+        CHECK(bm_mhd_div_b_f32(bf, &gd, &dn, NULL) == BM_ERR_NONFINITE, "div_b nan dx");
+        gd.dx = 1.0e-40f;
+        CHECK(bm_mhd_div_b_f32(bf, &gd, &dn, NULL) == BM_ERR_RANGE, "div_b subnormal dx");
+    }
     CHECK(bm_cpu_mhd_euler_step_f32(NULL, NULL, &sp, NULL) == BM_ERR_ARG, "null");
 }
 
@@ -1995,6 +2010,33 @@ static void test_error_priority(int kind)
             }
         }
         CHECK(run_step(kind, u, b, uo, bo, &p, mhd, NULL) == BM_OK, "%s clean", k_run_name[kind]);
+        // Finite valid inputs that overflow during RK stages must report
+        // BM_ERR_RANGE rather than BM_ERR_NONFINITE.
+        {
+            bm_mhd_step_params pov = p;
+            pov.dt = 1.0e35f;
+            pov.n_steps = 1;
+            CHECK(run_step(kind, u, b, uo, bo, &pov, mhd, NULL) == BM_ERR_RANGE,
+                  "%s step stage overflow range mhd=%d", k_run_name[kind], mhd);
+        }
+        // Uniform finite state whose elapsed time overflows float32 must report
+        // BM_ERR_RANGE whether info is NULL or non-NULL.
+        if (!mhd) {
+            bm_mhd_step_params pt = make_step(4, 4, 4, 1, 1.0, 1.0, 1.0);
+            pt.dt = 1.0e38f;
+            pt.n_steps = 4;
+            const size_t uc = grid_cells(&pt.grid);
+            float *uu = malloc(uc * 20), *uo2 = malloc(uc * 20);
+            double w[8] = {1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0};
+            for (size_t i = 0; i < uc; i++) prim_to_cons_f(w, pt.gamma, 0, uu + i * 5);
+            bm_mhd_info tin;
+            CHECK(run_step(kind, uu, NULL, uo2, NULL, &pt, 0, NULL) == BM_ERR_RANGE,
+                  "%s step t_elapsed overflow null info", k_run_name[kind]);
+            CHECK(run_step(kind, uu, NULL, uo2, NULL, &pt, 0, &tin) == BM_ERR_RANGE,
+                  "%s step t_elapsed overflow nonnull info", k_run_name[kind]);
+            free(uu);
+            free(uo2);
+        }
         u[7 * 5] = -0.5f; // negative density in member 0
         CHECK(run_step(kind, u, b, uo, bo, &p, mhd, NULL) == BM_ERR_RANGE, "%s step range mhd=%d",
               k_run_name[kind], mhd);

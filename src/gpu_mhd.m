@@ -186,11 +186,12 @@ typedef struct gpu_mhd_sp {
     float idx, idy, idz, h;
     float cfl, dt_fixed, a0, a1;
     uint32_t first, check_out, want_speed, stage;
+    uint32_t is_init, pad0, pad1, pad2;
 } gpu_mhd_sp;
 
 _Static_assert(sizeof(gpu_mhd_rp) == 16u, "riemann block layout");
 _Static_assert(sizeof(gpu_mhd_cp) == 48u, "reconstruct block layout");
-_Static_assert(sizeof(gpu_mhd_sp) == 144u, "stepper block layout");
+_Static_assert(sizeof(gpu_mhd_sp) == 160u, "stepper block layout");
 
 // ---------------------------------------------------------------------------
 // Metal Shading Language source
@@ -232,6 +233,7 @@ static NSString *mhd_metal_source(void)
         "    float idx, idy, idz, h;\n"
         "    float cfl, dt_fixed, a0, a1;\n"
         "    uint first, check_out, want_speed, stage;\n"
+        "    uint is_init, pad0, pad1, pad2;\n"
         "};\n"
         "\n"
         "struct prim {\n"
@@ -795,14 +797,16 @@ static NSString *mhd_metal_source(void)
         "\n"
         "static inline uint cell_prim(device const float *u, device const float *b,\n"
         "                             constant mhd_sp &p, uint3 c, bool m,\n"
-        "                             thread float *w, thread float &speed, bool want)\n"
+        "                             bool input_check, thread float *w,\n"
+        "                             thread float &speed, bool want)\n"
         "{\n"
         "    const uint ci = (c.z * p.ny + c.y) * p.nx + c.x;\n"
+        "    const uint nf_err = input_check ? MHD_ERR_NF : MHD_ERR_RANGE;\n"
         "    uint e = 0u;\n"
         "    float s[5];\n"
         "    for (uint v = 0u; v < 5u; v++) {\n"
         "        s[v] = u[ci * 5u + v];\n"
-        "        if (!isfinite(s[v])) e = MHD_ERR_NF;\n"
+        "        if (!isfinite(s[v])) e = nf_err;\n"
         "    }\n"
         "    float bc[3] = {0.0f, 0.0f, 0.0f};\n"
         "    if (m) {\n"
@@ -811,7 +815,7 @@ static NSString *mhd_metal_source(void)
         "            up[a] += 1u;\n"
         "            const float lo = b[face_idx(p, a, c)];\n"
         "            const float hi = b[face_idx(p, a, up)];\n"
-        "            if (!isfinite(lo) || !isfinite(hi)) e = MHD_ERR_NF;\n"
+        "            if (!isfinite(lo) || !isfinite(hi)) e = nf_err;\n"
         "            bc[a] = 0.5f * lo + 0.5f * hi;\n"
         "        }\n"
         "    }\n"
@@ -870,7 +874,7 @@ static NSString *mhd_metal_source(void)
         "        float w[8];\n"
         "        float s = 0.0f;\n"
         "        e = cell_prim(u + g * p.ncell * 5u, b + (m ? g * p.nface : 0u), p, c,\n"
-        "                      m, w, s, p.want_speed != 0u);\n"
+        "                      m, p.is_init != 0u, w, s, p.want_speed != 0u);\n"
         "        const uint nw = m ? 8u : 5u;\n"
         "        device float *wo = W + (g * p.ncell + i) * nw;\n"
         "        for (uint v = 0u; v < nw; v++) wo[v] = w[v];\n"
@@ -904,12 +908,13 @@ static NSString *mhd_metal_source(void)
         "            dt = p.cfl / as_type<float>(ctl[2u * p.nb + g]);\n"
         "            ctl[2u * p.nb + g] = 0u;\n"
         "        }\n"
-        "        if (!(isfinite(dt) && dt > 0.0f)) {\n"
+        "        const float t_next = as_type<float>(ctl[4u * p.nb + g]) + dt;\n"
+        "        if (!(isfinite(dt) && dt > 0.0f && isfinite(t_next))) {\n"
         "            e |= MHD_ERR_RANGE;\n"
         "            ctl[g] = e;\n"
         "        } else {\n"
         "            ctl[3u * p.nb + g] = as_type<uint>(dt);\n"
-        "            ctl[4u * p.nb + g] = as_type<uint>(as_type<float>(ctl[4u * p.nb + g]) + dt);\n"
+        "            ctl[4u * p.nb + g] = as_type<uint>(t_next);\n"
         "        }\n"
         "    }\n"
         "    if (e != 0u) ctl[p.nb + g] = 1u;\n"
@@ -1151,7 +1156,7 @@ static NSString *mhd_metal_source(void)
         "        bd[g * p.nface + foff_of(p, a) + flat(up, e)] = out;\n"
         "    }\n"
         "    if (p.check_out != 0u && !isfinite(out)) {\n"
-        "        atomic_fetch_or_explicit(&ctl[g], MHD_ERR_NF, memory_order_relaxed);\n"
+        "        atomic_fetch_or_explicit(&ctl[g], MHD_ERR_RANGE, memory_order_relaxed);\n"
         "    }\n"
         "}\n"
         "\n"
@@ -1192,7 +1197,7 @@ static NSString *mhd_metal_source(void)
         "        float w[8];\n"
         "        float sp = 0.0f;\n"
         "        const uint e = cell_prim(ud + g * p.ncell * 5u, bd + (M ? g * p.nface : 0u),\n"
-        "                                 p, c, M, w, sp, false);\n"
+        "                                 p, c, M, false, w, sp, false);\n"
         "        if (e != 0u) atomic_fetch_or_explicit(&ctl[g], e, memory_order_relaxed);\n"
         "    }\n"
         "}\n"
@@ -1218,7 +1223,7 @@ static NSString *mhd_metal_source(void)
         "    const uint g = active ? tid / p.ncell : 0u;\n"
         "    const uint i = tid - g * p.ncell;\n"
         "    float mx = 0.0f, val = 0.0f;\n"
-        "    if (active) {\n"
+        "    if (active && atomic_load_explicit(&ctl[p.nb + g], memory_order_relaxed) == 0u) {\n"
         "        const uint3 c = unflat(i, uint3(p.nx, p.ny, p.nz));\n"
         "        device const float *bg = b + g * p.nface;\n"
         "        float lo[3], hi[3];\n"
@@ -2293,6 +2298,7 @@ static bm_status encode_step_core(bm_gpu_mhd *ctx, id<MTLCommandBuffer> cb,
             sp.a1 = a1s[s];
             sp.want_speed = (s == 0u && prm->dt == 0.0f) ? 1u : 0u;
             sp.check_out = (s == 2u && step + 1u == prm->n_steps) ? 1u : 0u;
+            sp.is_init = (step == 0u && s == 0u) ? 1u : 0u;
 
             [enc setComputePipelineState:c->prim];
             [enc setBuffer:us offset:us_off atIndex:0u];

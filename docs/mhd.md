@@ -260,7 +260,7 @@ in the test file. Values from the final run:
 | `hw`: GPU and HETERO physics, private-buffer matrix, `_encode` chains at 4-byte offsets with `0xA5` canaries, fixed and 66-call adaptive splits (66 of 66 ensemble calls split), 4 callers on one handle | pass |
 
 Every commit builds without warnings in Release, and the full Release
-`ctest` passes 221 of 221. Debug, ASan+UBSan and TSan builds also build
+`ctest` passes 225 of 225. Debug, ASan+UBSan and TSan builds also build
 without warnings, and `test_mhd` and `mhd_hw` pass under each with no
 sanitizer report. `check_streaming.sh` finds no SVE outside streaming
 mode. The library links only Foundation, Metal, IOKit, CoreFoundation,
@@ -295,9 +295,9 @@ GPU-only call.
 
 `bm vs <case> --cold` on the default sizes. Hot is back-to-back calls;
 cold is 200 samples, each after the caches are flushed. Every size checks
-100% of both sides' outputs against pure-double references (`rel_l2` and
-`max_abs`). The baselines are MPSGraph in four execution variants with and
-without `MTLSharedEvent` waits, Accelerate vDSP/vForce over 10 GCD
+100% of both sides' outputs against pure-double references (`rel_l2`). The
+baselines are MPSGraph in four execution variants with `MTLSharedEvent`
+spin-waits, Accelerate vDSP/vForce over 10 GCD
 threads, and fused zero-malloc 10-core GCD loops (the compiler
 vectorizes the HLLC and HLLD loops 4 wide); the table shows the fastest
 that passed. At every default

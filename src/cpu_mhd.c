@@ -43,9 +43,23 @@ uint32_t bm_mhd_solver_nvars(bm_mhd_solver solver)
 
 uint64_t bm_mhd_face_count(uint32_t nx, uint32_t ny, uint32_t nz)
 {
+    if (nx == 0u || ny == 0u || nz == 0u) return 0u;
     const uint64_t x = nx, y = ny, z = nz;
-    const uint64_t n = (x + 1u) * y * z + x * (y + 1u) * z + x * y * (z + 1u);
-    return n > (uint64_t)UINT32_MAX ? 0u : n;
+    if (y > (uint64_t)UINT32_MAX / (x + 1u)) return 0u;
+    const uint64_t xy1 = (x + 1u) * y;
+    if (z > (uint64_t)UINT32_MAX / xy1) return 0u;
+    const uint64_t f0 = xy1 * z;
+    if (x > (uint64_t)UINT32_MAX / (y + 1u)) return 0u;
+    const uint64_t xy2 = x * (y + 1u);
+    if (z > (uint64_t)UINT32_MAX / xy2) return 0u;
+    const uint64_t f1 = xy2 * z;
+    if (x > (uint64_t)UINT32_MAX / y) return 0u;
+    const uint64_t xy3 = x * y;
+    if (z + 1u > (uint64_t)UINT32_MAX / xy3) return 0u;
+    const uint64_t f2 = xy3 * (z + 1u);
+    if (f0 > (uint64_t)UINT32_MAX - f1) return 0u;
+    if (f0 + f1 > (uint64_t)UINT32_MAX - f2) return 0u;
+    return f0 + f1 + f2;
 }
 
 static inline int dims_ok(uint32_t nx, uint32_t ny, uint32_t nz)
@@ -1114,13 +1128,15 @@ static inline void cell_field(const mhd_dims *d, const float *b,
 // error bits; *speed gets sum_a (|v_a| + c_a) / d_a for valid cells.
 static inline uint32_t cell_prim(const mhd_dims *d, const float *u,
                                  const float *b, const uint32_t *c, float g,
-                                 int mhd, float *w, float *speed)
+                                 int mhd, int input_check, float *w,
+                                 float *speed)
 {
     const size_t ci = cell_index(d, c);
     const float *s = u + ci * 5u;
+    const uint32_t nf_err = input_check ? MHD_ERR_NF : MHD_ERR_RANGE;
     uint32_t e = 0u;
     for (int v = 0; v < 5; v++) {
-        if (!isfinite(s[v])) e = MHD_ERR_NF;
+        if (!isfinite(s[v])) e = nf_err;
     }
     float bc[3] = {0.0f, 0.0f, 0.0f};
     if (mhd) {
@@ -1129,7 +1145,7 @@ static inline uint32_t cell_prim(const mhd_dims *d, const float *u,
             up[a] += 1u;
             if (!isfinite(b[face_index(d, a, c)]) ||
                 !isfinite(b[face_index(d, a, up)])) {
-                e = MHD_ERR_NF;
+                e = nf_err;
             }
         }
         cell_field(d, b, c, bc);
@@ -1404,7 +1420,7 @@ typedef struct step_job {
     const float *u_src, *b_src, *u_base, *b_base;
     float *u_dst, *b_dst;
     float a0, a1, dt;
-    int first, check_out, want_speed;
+    int first, check_out, want_speed, input_check;
     float *W;
     float *F[3];
     float *E[3];
@@ -1439,9 +1455,9 @@ static uint32_t run_prim(step_job *j, uint64_t lo, uint64_t hi, float *smax)
         uint32_t c[3];
         unflatten(i, d->n, c);
         float sp = 0.0f;
-        const uint32_t ce = cell_prim(d, j->u_src, j->b_src, c, j->g, j->mhd,
-                                      j->W + i * nw,
-                                      j->want_speed ? &sp : NULL);
+        const uint32_t ce =
+            cell_prim(d, j->u_src, j->b_src, c, j->g, j->mhd, j->input_check,
+                      j->W + i * nw, j->want_speed ? &sp : NULL);
         e |= ce;
         if (ce == 0u) sm = fmaxf(sm, sp);
     }
@@ -1516,7 +1532,7 @@ static uint32_t run_face(step_job *j, uint64_t lo, uint64_t hi)
             up[a] = d->n[a];
             j->b_dst[d->foff[a] + flux_index(d, a, up)] = out;
         }
-        if (j->check_out && !isfinite(out)) err |= MHD_ERR_NF;
+        if (j->check_out && !isfinite(out)) err |= MHD_ERR_RANGE;
     }
     return err;
 }
@@ -1552,7 +1568,8 @@ static uint32_t run_cell(step_job *j, uint64_t lo, uint64_t hi)
         }
         if (j->check_out) {
             float w[8];
-            err |= cell_prim(d, j->u_dst, j->b_dst, c, j->g, j->mhd, w, NULL);
+            err |= cell_prim(d, j->u_dst, j->b_dst, c, j->g, j->mhd, 0, w,
+                             NULL);
         }
     }
     return err;
@@ -1672,6 +1689,7 @@ static uint32_t step_grid(const mhd_dims *d, const bm_mhd_step_params *prm,
             j.u_dst = ud;
             j.b_dst = bd;
             j.want_speed = (s == 0 && prm->dt == 0.0f);
+            j.input_check = (step == 0u && s == 0);
             run_pass(&j, PASS_PRIM, 0);
             uint32_t e = __atomic_load_n(&j.err, __ATOMIC_RELAXED);
             if (e != 0u) return e;
@@ -1683,7 +1701,9 @@ static uint32_t step_grid(const mhd_dims *d, const bm_mhd_step_params *prm,
                     }
                     dt = cfl / sm;
                 }
-                if (!isfinite(dt) || !(dt > 0.0f)) return MHD_ERR_RANGE;
+                if (!isfinite(dt) || !(dt > 0.0f) || !isfinite(res->t + dt)) {
+                    return MHD_ERR_RANGE;
+                }
             }
             j.dt = dt;
             j.a0 = a0s[s];
@@ -1761,10 +1781,17 @@ bm_status bm_mhd_div_b_f32(const float *b_face, const bm_mhd_grid *grid,
     if (b_face == NULL || grid == NULL || div_norm_out == NULL) {
         return BM_ERR_ARG;
     }
+    if (!bc_ok(grid->bc_x) || !bc_ok(grid->bc_y) || !bc_ok(grid->bc_z)) {
+        return BM_ERR_ARG;
+    }
+    if (!isfinite(grid->dx) || !isfinite(grid->dy) || !isfinite(grid->dz)) {
+        return BM_ERR_NONFINITE;
+    }
     if (!dims_ok(grid->nx, grid->ny, grid->nz) ||
+        bm_mhd_face_count(grid->nx, grid->ny, grid->nz) == 0u ||
         !(grid->dx > 0.0f) || !(grid->dy > 0.0f) || !(grid->dz > 0.0f) ||
-        !isfinite(grid->dx) || !isfinite(grid->dy) || !isfinite(grid->dz) ||
-        !bc_ok(grid->bc_x) || !bc_ok(grid->bc_y) || !bc_ok(grid->bc_z)) {
+        !(1.0f / grid->dx < FLT_MAX) || !(1.0f / grid->dy < FLT_MAX) ||
+        !(1.0f / grid->dz < FLT_MAX)) {
         return BM_ERR_RANGE;
     }
     mhd_dims d;
