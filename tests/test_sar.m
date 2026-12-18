@@ -1398,6 +1398,40 @@ static void test_insar_physics(void)
                                       &info) == BM_OK,
           "insar goldstein+wls");
 
+    // Multilook high-magnitude scaling (|slc1| = 1e20f, |slc2| = 1.0f) +
+    // constant-phase FIXED_ITERS (b_norm == 0 -> iters_used == 0) +
+    // Goldstein overflow propagation (1e19f * 1e19f = 1e38f -> NONFINITE)
+    for (size_t i = 0u; i < n; i++) {
+        s1[2u * i] = 1.0e20f;
+        s1[2u * i + 1u] = 0.0f;
+        s2[2u * i] = 1.0f;
+        s2[2u * i + 1u] = 0.0f;
+    }
+    bm_sar_insar_params p_scale = {ny, nx, 1u, 1u, 0.0f, 32u, 4u, 1.0e-5f,
+                                   1.0e-3f, BM_SAR_FLAG_INSAR_FIXED_ITERS, 0u};
+    CHECK(bm_cpu_sar_insar_unwrap_f32(s1, s2, unw, coh, NULL, NULL, &p_scale,
+                                      &info) == BM_OK,
+          "insar cpu 1e20f multilook + b_norm=0 fixed_iters");
+    CHECK(info.iters_used == 0u && info.converged == 1u &&
+              fabsf(coh[0] - 1.0f) < 1.0e-6f,
+          "insar cpu b_norm=0 iters=%u conv=%u coh=%.6f", info.iters_used,
+          info.converged, coh[0]);
+
+    for (size_t i = 0u; i < n; i++) {
+        s1[2u * i] = 1.0e19f;
+        s1[2u * i + 1u] = 0.0f;
+        s2[2u * i] = 1.0e19f;
+        s2[2u * i + 1u] = 0.0f;
+    }
+    bm_sar_insar_params p_govf = {ny, nx, 0u, 0u, 0.5f, 32u, 0u, 0.0f, 0.0f,
+                                  0u, 0u};
+    CHECK(bm_cpu_sar_insar_unwrap_f32(s1, s2, unw, NULL, NULL, NULL, &p_govf,
+                                      NULL) == BM_ERR_NONFINITE,
+          "insar cpu goldstein overflow info=NULL");
+    CHECK(bm_cpu_sar_insar_unwrap_f32(s1, s2, unw, NULL, NULL, itf, &p_govf,
+                                      &info) == BM_ERR_NONFINITE,
+          "insar cpu goldstein overflow info!=NULL");
+
     free(s1);
     free(s2);
     free(unw);
@@ -1938,6 +1972,63 @@ static void test_gpu_parity_all_pillars(id<MTLDevice> dev, id<MTLCommandQueue> q
                                           (__bridge void *)b_unw, NULL, NULL,
                                           NULL, &p_tiny, NULL) == BM_OK,
               "insar tiny 1e-35f");
+
+        // Multilook |slc1| = 1e20f, |slc2| = 1.0f + b_norm == 0 FIXED_ITERS parity
+        for (size_t i = 0u; i < n; i++) {
+            s1[2u * i] = 1.0e20f;
+            s1[2u * i + 1u] = 0.0f;
+            s2[2u * i] = 1.0f;
+            s2[2u * i + 1u] = 0.0f;
+        }
+        bm_sar_insar_params p_scale = {ny, nx, 1u, 1u, 0.0f, 32u, 4u, 1.0e-5f,
+                                       1.0e-3f, BM_SAR_FLAG_INSAR_FIXED_ITERS,
+                                       0u};
+        bm_sar_info ci_s, gi_s, hi_s;
+        CHECK(bm_cpu_sar_insar_unwrap_f32(s1, s2, cpu_u, cpu_c, NULL, NULL,
+                                          &p_scale, &ci_s) == BM_OK,
+              "insar cpu 1e20f ml");
+        CHECK(bm_gpu_sar_insar_unwrap_f32(g_ctx, (__bridge void *)b_s1,
+                                          (__bridge void *)b_s2,
+                                          (__bridge void *)b_unw,
+                                          (__bridge void *)b_coh, NULL, NULL,
+                                          &p_scale, &gi_s) == BM_OK,
+              "insar gpu 1e20f ml");
+        CHECK(bm_gpu_sar_insar_unwrap_f32(h_ctx, (__bridge void *)b_s1,
+                                          (__bridge void *)b_s2,
+                                          (__bridge void *)b_unw,
+                                          (__bridge void *)b_coh, NULL, NULL,
+                                          &p_scale, &hi_s) == BM_OK,
+              "insar hetero 1e20f ml");
+        double rlc_s =
+            rel_l2_f32_f32((float *)b_coh.contents, cpu_c, n, NULL);
+        CHECK(rlc_s < 1.0e-6 && ci_s.iters_used == 0u &&
+                  gi_s.iters_used == 0u && hi_s.iters_used == 0u &&
+                  gi_s.converged == 1u && hi_s.converged == 1u,
+              "insar 1e20f ml+fixed_iters parity rlc=%.3e it=%u/%u/%u", rlc_s,
+              ci_s.iters_used, gi_s.iters_used, hi_s.iters_used);
+
+        // Goldstein overflow propagation (1e19f * 1e19f = 1e38f -> NONFINITE)
+        for (size_t i = 0u; i < n; i++) {
+            s1[2u * i] = 1.0e19f;
+            s1[2u * i + 1u] = 0.0f;
+            s2[2u * i] = 1.0e19f;
+            s2[2u * i + 1u] = 0.0f;
+        }
+        bm_sar_insar_params p_govf = {ny, nx, 0u, 0u, 0.5f, 32u, 0u, 0.0f, 0.0f,
+                                      0u, 0u};
+        CHECK(bm_gpu_sar_insar_unwrap_f32(g_ctx, (__bridge void *)b_s1,
+                                          (__bridge void *)b_s2,
+                                          (__bridge void *)b_unw, NULL, NULL,
+                                          NULL, &p_govf, NULL) ==
+                  BM_ERR_NONFINITE,
+              "insar gpu goldstein overflow info=NULL");
+        CHECK(bm_gpu_sar_insar_unwrap_f32(g_ctx, (__bridge void *)b_s1,
+                                          (__bridge void *)b_s2,
+                                          (__bridge void *)b_unw, NULL, NULL,
+                                          (__bridge void *)b_itf, &p_govf,
+                                          &gi_s) == BM_ERR_NONFINITE,
+              "insar gpu goldstein overflow info!=NULL");
+
         free(cpu_u);
         free(cpu_c);
     }

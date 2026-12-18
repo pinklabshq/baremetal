@@ -21,7 +21,7 @@ heterogeneous execution (`BM_SAR_CPU`, `BM_SAR_GPU`, `BM_SAR_AUTO`,
   Every operation executes inside a single `MTLCommandBuffer`:
   - Range compression fuses load, forward Stockham FFT (1-barrier ping-pong
     in threadgroup SRAM up to $N_{\text{fft}} = 2048$, 4-pulse simdgroup path
-    for $N_{\text{fft}} \le 256$, global radix-4 fallback for $8192/16384$),
+    for $N_{\text{fft}} \le 512$, global radix-4 fallback for $8192/16384$),
     matched-filter multiply, and inverse FFT into one pass.
   - Time-domain backprojection uses $16 \times 32$ 2-pixel-per-thread tiling
     with 64-pulse sensor-position caching in threadgroup memory and 48-bit
@@ -51,8 +51,8 @@ heterogeneous execution (`BM_SAR_CPU`, `BM_SAR_GPU`, `BM_SAR_AUTO`,
 1. **Matched-Filter Range Compression & Stretch Dechirp
    (`bm_{cpu,gpu}_sar_range_compress_f32`, `_encode`)**
    - Compresses $N_a \times N_r$ baseband complex echoes against an LFM chirp
-     reference with rectangular, Hann, Hamming, or Taylor ($\bar{n}=4$,
-     $-35\text{ dB}$) weighting, or runs stretch dechirp via
+     reference with rectangular, Hann, Hamming, or Taylor ($5$-bar,
+     $-40\text{ dB}$) weighting, or runs stretch dechirp via
      `BM_SAR_FLAG_DECHIRP`.
    - Verified against pure-`double` reference (`rel_l2 < 1e-5`), exact `0`-bin
      point-target range localization, rectangular PSLR $\approx -13.26\text{ dB}$,

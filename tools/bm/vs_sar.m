@@ -1259,7 +1259,7 @@ static bm_status base_pga_vdsp(sarvs_state *st)
         const uint32_t q1 = na >> 2u, q3 = q1 + half_a;
         for (uint32_t a = q1; a < q3; a++) p_fl += prof_sum[a];
         p_fl /= (double)(q3 - q1);
-        const double thr = fmax(0.10 * p_pk, 3.0 * p_fl);
+        const double thr = fmax(0.02 * p_pk, 3.0 * p_fl);
         uint32_t h_cap =
             (it == 0u) ? init_h
                        : (prev_hw > min_h ? (uint32_t)((prev_hw * 4u) / 5u)
@@ -2249,7 +2249,7 @@ static int build_mpsg_pga(sarvs_state *st)
     MPSGraphTensor *p_fl = [g meanOfTensor:p_fl_sl axes:@[@0] name:nil];
     MPSGraphTensor *thr = [g maximumWithPrimaryTensor:
                               [g multiplicationWithPrimaryTensor:p_pk
-                                                 secondaryTensor:[g constantWithScalar:0.10 dataType:MPSDataTypeFloat32]
+                                                 secondaryTensor:[g constantWithScalar:0.02 dataType:MPSDataTypeFloat32]
                                                             name:nil]
                                       secondaryTensor:
                               [g multiplicationWithPrimaryTensor:p_fl
@@ -2450,6 +2450,10 @@ static MPSGraphTensor *mpsg_dct2_axis(MPSGraph *g, MPSGraphTensor *x, uint32_t n
     int32_t *rev = (int32_t *)malloc((size_t)(h - 1u) * sizeof(int32_t));
     float *tw_r = (float *)malloc((size_t)(h + 1u) * sizeof(float));
     float *tw_i = (float *)malloc((size_t)(h + 1u) * sizeof(float));
+    if (!perm || !rev || !tw_r || !tw_i) {
+        free(perm); free(rev); free(tw_r); free(tw_i);
+        return nil;
+    }
     for (uint32_t j = 0u; j < h; j++) {
         perm[j] = (int32_t)(2u * j);
         perm[n - 1u - j] = (int32_t)(2u * j + 1u);
@@ -2493,6 +2497,10 @@ static MPSGraphTensor *mpsg_idct2_axis(MPSGraph *g, MPSGraphTensor *c, uint32_t 
     int32_t *rev = (int32_t *)malloc((size_t)(h - 1u) * sizeof(int32_t));
     float *tw_r = (float *)malloc((size_t)(h + 1u) * sizeof(float));
     float *tw_i = (float *)malloc((size_t)(h + 1u) * sizeof(float));
+    if (!inv_p || !rev || !tw_r || !tw_i) {
+        free(inv_p); free(rev); free(tw_r); free(tw_i);
+        return nil;
+    }
     for (uint32_t j = 0u; j < h; j++) {
         inv_p[2u * j] = (int32_t)j;
         inv_p[2u * j + 1u] = (int32_t)(n - 1u - j);
@@ -2542,9 +2550,12 @@ static MPSGraphTensor *mpsg_dct_poisson_2d(MPSGraph *g, MPSGraphTensor *rhs,
                                            MPSGraphTensor *inv_ev_c)
 {
     MPSGraphTensor *t = mpsg_dct2_axis(g, rhs, nx, 1);
+    if (!t) return nil;
     t = mpsg_dct2_axis(g, t, ny, 0);
+    if (!t) return nil;
     t = [g multiplicationWithPrimaryTensor:t secondaryTensor:inv_ev_c name:nil];
     t = mpsg_idct2_axis(g, t, ny, 0);
+    if (!t) return nil;
     return mpsg_idct2_axis(g, t, nx, 1);
 }
 
@@ -2769,6 +2780,7 @@ static int build_mpsg_insar(sarvs_state *st)
     MPSGraphTensor *rhs_t = mpsg_wlap(g0, wrap_t, w_t, ny, nx, 1);
     MPSGraphTensor *inv_ev0 = svs_const_f32(g0, st->b_ev_2d, sh);
     MPSGraphTensor *z0_t = mpsg_dct_poisson_2d(g0, rhs_t, ny, nx, inv_ev0);
+    if (!z0_t) return 0;
     MPSGraphTensor *rz0_t = [g0 reshapeTensor:
                                 [g0 reductionSumWithTensor:[g0 multiplicationWithPrimaryTensor:rhs_t secondaryTensor:z0_t name:nil]
                                                       axes:@[@0, @1] name:nil]
@@ -2810,6 +2822,7 @@ static int build_mpsg_insar(sarvs_state *st)
                                            secondaryTensor:[g1 multiplicationWithPrimaryTensor:alpha_t secondaryTensor:ap name:nil] name:nil];
     MPSGraphTensor *inv_ev1 = svs_const_f32(g1, st->b_ev_2d, sh);
     MPSGraphTensor *z_n = mpsg_dct_poisson_2d(g1, r_n, ny, nx, inv_ev1);
+    if (!z_n) return 0;
     MPSGraphTensor *rz_n = [g1 reshapeTensor:
                                [g1 reductionSumWithTensor:[g1 multiplicationWithPrimaryTensor:r_n secondaryTensor:z_n name:nil]
                                                      axes:@[@0, @1] name:nil]
@@ -3185,7 +3198,9 @@ bm_status vs_sar_prepare(const vs_request *request, vs_pair *pair,
             }
             const float fs = 100.0e6f, bw = 40.0e6f;
             const float kr = bw / ((float)rl / fs);
-            bm_sar_gen_lfm_chirp_f32(st->b_in1, rl, kr, fs);
+            if (bm_sar_gen_lfm_chirp_f32(st->b_in1, rl, kr, fs) != BM_OK) {
+                free(ref0); sarvs_release(st); return BM_ERR_ARG;
+            }
             for (size_t i = 0u; i < raw_el; i++) {
                 st->b_in0[i] = (float)(0.25 * rng_sym(&seed));
             }
@@ -3625,6 +3640,11 @@ bm_status vs_sar_prepare(const vs_request *request, vs_pair *pair,
             double *prof_t = (double *)malloc((size_t)SARVS_CPU_THREADS * na * sizeof(double));
             double *cr_t = (double *)malloc((size_t)SARVS_CPU_THREADS * na * sizeof(double));
             double *ci_t = (double *)malloc((size_t)SARVS_CPU_THREADS * na * sizeof(double));
+            if (!prof_t || !cr_t || !ci_t) {
+                free(prof_t); free(cr_t); free(ci_t);
+                free(wre); free(wim); free(pk_d); free(ref0);
+                sarvs_release(st); return BM_ERR_MEMORY;
+            }
             double prof_s[4096], ph_s[4096], cmp_r[4096], cmp_i[4096];
             for (uint32_t it = 0u; it < nit; it++) {
                 dispatch_apply(SARVS_CPU_THREADS, gq, ^(size_t tid) {
@@ -3655,7 +3675,7 @@ bm_status vs_sar_prepare(const vs_request *request, vs_pair *pair,
                 const uint32_t q1 = na >> 2u, q3 = q1 + half_a;
                 for (uint32_t a = q1; a < q3; a++) p_fl += prof_s[a];
                 p_fl /= (double)(q3 - q1);
-                const double thr = fmax(0.10 * prof_s[0u], 3.0 * p_fl);
+                const double thr = fmax(0.02 * prof_s[0u], 3.0 * p_fl);
                 uint32_t h_cap = (it == 0u) ? init_h : (prev_hw > min_h ? (uint32_t)((prev_hw * 4u) / 5u) : min_h);
                 if (it > 0u && h_cap == prev_hw && h_cap > min_h) h_cap--;
                 if (h_cap < min_h) h_cap = min_h;
@@ -4158,7 +4178,10 @@ bm_status vs_sar_prepare(const vs_request *request, vs_pair *pair,
                 int nwr = snprintf(pair->trials + tpos, sizeof pair->trials - tpos,
                                    "%s%s=%.4g", tpos > 0u ? " " : "", cname,
                                    isfinite(med_ns) ? med_ns : INFINITY);
-                if (nwr > 0) tpos += (size_t)nwr;
+                if (nwr > 0) {
+                    const size_t avail = sizeof pair->trials - 1u - tpos;
+                    tpos += ((size_t)nwr < avail) ? (size_t)nwr : avail;
+                }
             }
             double sh = isfinite(med_ns) ? shown_4g(med_ns) : INFINITY;
             if ((c_pass && (!best_pass || sh < best_shown)) || best_idx < 0) {

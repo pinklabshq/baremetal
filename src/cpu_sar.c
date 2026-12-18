@@ -3039,6 +3039,7 @@ bm_status bm_cpu_sar_insar_unwrap_f32(const float *slc1, const float *slc2,
         // Normalize by exact closed-form Hann window overlap weight
         float w1d[64u];
         for (uint32_t i = 0u; i < P; i++) w1d[i] = gold_win1d(i, P);
+        int bad_gold = 0;
         for (uint32_t y = 0u; y < ny; y++) {
             float wy = 0.0f;
             if (y < step) {
@@ -3063,11 +3064,16 @@ bm_status bm_cpu_sar_insar_unwrap_f32(const float *slc1, const float *slc2,
                 const size_t idx = (size_t)y * nx + x;
                 const float re = interf_b[2u * idx] * inv_w;
                 const float im = interf_b[2u * idx + 1u] * inv_w;
+                if (!isfinite(re) || !isfinite(im)) bad_gold = 1;
                 interf_b[2u * idx] = re;
                 interf_b[2u * idx + 1u] = im;
                 wrap_buf[idx] =
                     (re == 0.0f && im == 0.0f) ? 0.0f : atan2f(im, re);
             }
+        }
+        if (bad_gold) {
+            sar_scratch_release(sc_slot, sc);
+            return BM_ERR_NONFINITE;
         }
         final_interf = interf_b;
     }
