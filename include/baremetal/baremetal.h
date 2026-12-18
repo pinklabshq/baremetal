@@ -81,5 +81,6 @@
 #include <baremetal/geo.h>
 #include <baremetal/plasma.h>
 #include <baremetal/lp.h>
+#include <baremetal/transport.h>
 
 #endif
