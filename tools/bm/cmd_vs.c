@@ -585,6 +585,16 @@ typedef struct vs_case {
 #define CIRCUIT_AC_SWEEP_SIZES "256x128x16 512x128x24 256x256x24 256x128x32"
 #define CIRCUIT_PDN_SOLVE_SIZES                                                \
     "256x256x120 512x512x120 768x768x120 1024x1024x120"
+#define LATTICE_ISING_SIZES                                                    \
+    "64x64x64x16 64x64x64x32 128x128x64x16 128x128x128x8"
+#define LATTICE_HEIS_SIZES "32x32x32x16 64x64x64x8 64x64x64x16 64x64x64x32"
+#define LATTICE_SU2_SIZES                                                      \
+    "16x16x16x16x4 16x16x16x32x4 24x24x24x24x4 32x32x32x32x2"
+#define LATTICE_SU3_SIZES                                                      \
+    "12x12x12x12x2 16x16x16x16x2 16x16x16x32x2 24x24x24x24x2"
+#define LATTICE_SU2B_SIZES                                                     \
+    "12x12x12x12x16 12x12x12x12x32 16x16x16x16x8 16x16x16x16x16"
+#define LATTICE_WILSON_SIZES "16x16x16x16 16x16x16x32 24x24x24x24 32x32x32x32"
 
 // One line per case. A case on another device brings its own prepare.
 static const vs_case cases[] = {
@@ -3090,6 +3100,47 @@ static const vs_case cases[] = {
      "Newton-Raphson MNA",
      "bm_gpu_circuit_dc_solve_f32 (GPU register/TG-SRAM batched NR MNA)",
      CIRCUIT_DC_SOLVE_SIZES, "64x8", vs_circuit_prepare},
+    // Whole-machine baremetal statistical mechanics and 4D lattice gauge
+    // theory engine (3D Ising and Heisenberg replica batches, SU(2) and SU(3)
+    // heatbath + overrelaxation sweeps, stout-smeared Wilson loop measurement)
+    // raced against Apple MPSGraph (exL1/exL0 + .ev), Accelerate vForce, and
+    // 10-core GCD.
+    // Sizes: nx x ny x nz x replicas, nx x ny x nz x nt x sweeps (or x
+    // replicas for the batch), and nx x ny x nz x nt for the loops.
+    {"lattice.hetero.ising3d.f32",
+     "fastest passing of MPSGraph checkerboard Metropolis (exL1/exL0 + .ev) "
+     "and zero-malloc 10-core GCD",
+     "bm_gpu_lattice_ising_sweep_f32 (HETERO Metal + 10-core NEON, 16 sweeps)",
+     LATTICE_ISING_SIZES, "8x8x8x4", vs_lattice_prepare},
+    {"lattice.hetero.heisenberg3d.f32",
+     "fastest passing of 10-core GCD with libm and 10-core Accelerate vForce",
+     "bm_gpu_lattice_heisenberg_sweep_f32 (HETERO Metal + 10-core NEON, 8 "
+     "sweeps of overrelaxation + heatbath)",
+     LATTICE_HEIS_SIZES, "8x8x8x4", vs_lattice_prepare},
+    {"gpu.lattice.su2_4d.f32",
+     "zero-malloc 10-core GCD Kennedy-Pendleton heatbath + overrelaxation "
+     "with libm",
+     "bm_gpu_lattice_su2_sweep_f32 (Metal checkerboard heatbath + "
+     "overrelaxation)",
+     LATTICE_SU2_SIZES, "4x4x4x4x1", vs_lattice_prepare},
+    {"gpu.lattice.su3_4d.f32",
+     "zero-malloc 10-core GCD Cabibbo-Marinari heatbath + overrelaxation "
+     "with libm",
+     "bm_gpu_lattice_su3_sweep_f32 (Metal checkerboard Cabibbo-Marinari + "
+     "overrelaxation)",
+     LATTICE_SU3_SIZES, "4x4x4x4x1", vs_lattice_prepare},
+    {"lattice.hetero.su2_batch.f32",
+     "zero-malloc 10-core GCD Kennedy-Pendleton heatbath + overrelaxation "
+     "with libm",
+     "bm_gpu_lattice_su2_sweep_f32 (HETERO Metal + 10-core NEON replicas, 2 "
+     "sweeps)",
+     LATTICE_SU2B_SIZES, "4x4x4x4x4", vs_lattice_prepare},
+    {"gpu.lattice.wilson_loops.f32",
+     "zero-malloc 10-core GCD SU(3) 2-step spatial stout smearing, "
+     "plaquette, rectangle, Polyakov and Wilson loops",
+     "bm_gpu_lattice_measure_f32 (Metal SU(3) 2-step spatial stout smearing "
+     "+ loops up to 4x4, TwoSum sums)",
+     LATTICE_WILSON_SIZES, "4x4x4x4", vs_lattice_prepare},
 };
 
 #define CASE_COUNT (sizeof cases / sizeof cases[0])

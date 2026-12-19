@@ -839,4 +839,14 @@ bm_status vs_gfd_prepare(const vs_request *request, vs_pair *pair,
 bm_status vs_circuit_prepare(const vs_request *request, vs_pair *pair,
                              char *message, size_t message_size);
 
+// Whole-machine baremetal statistical mechanics and lattice gauge theory
+// cases (HETERO 3D Ising checkerboard Metropolis and 3D classical Heisenberg
+// overrelaxation + heatbath replica batches, single-device 4D SU(2) Kennedy-
+// Pendleton and SU(3) Cabibbo-Marinari heatbath + overrelaxation sweeps, a
+// HETERO SU(2) replica batch, and GPU SU(3) stout smearing with Wilson loop,
+// plaquette and Polyakov loop measurement) raced against Apple MPSGraph
+// (exL1/exL0 + .ev), Accelerate vForce, and zero-malloc 10-core GCD with libm.
+bm_status vs_lattice_prepare(const vs_request *request, vs_pair *pair,
+                             char *message, size_t message_size);
+
 #endif
