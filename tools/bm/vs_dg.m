@@ -2199,6 +2199,7 @@ static bm_status run_ours_once(dvs_state *st, int with_summary)
     // The solve and the steps update their state in place: each call starts
     // again from the same initial state.
     id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
+    if (bl == nil) return BM_ERR_METAL;
     id<MTLBuffer> init = st->kind == DK_SIPG ? st->o_i1 : st->o_i0;
     [bl copyFromBuffer:init
           sourceOffset:0

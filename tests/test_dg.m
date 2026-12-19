@@ -673,7 +673,25 @@ static int test_basis(void)
                   "affine J");
         }
     }
+    // Multi-threaded geometry on worker pool stacks (p=3 and p=7) must match
+    // single-threaded output bit-for-bit without overflowing worker stacks.
+    float *g_mt = fnew((size_t)M.ne * BM_DG_GEOM_ROWS * M.nn);
+    CHECK(bm_dg_geometry_f32(3u, M.ne, M.xyz, g_mt, 0u) == BM_OK,
+          "mt geom p=3");
+    CHECK(memcmp(g_mt, M.g, (size_t)M.ne * BM_DG_GEOM_ROWS * M.nn * 4u) == 0,
+          "mt geom p=3 bit-exact");
+    free(g_mt);
     mesh_free(&M);
+
+    mesh M7;
+    CHECK(mesh_make(&M7, 7u, 4u, 2u, 4u, 1.2, 0.9, 1.1, 0.02) == 0, "mesh p=7");
+    float *g7 = fnew((size_t)M7.ne * BM_DG_GEOM_ROWS * M7.nn);
+    CHECK(bm_dg_geometry_f32(7u, M7.ne, M7.xyz, g7, 0u) == BM_OK,
+          "mt geom p=7");
+    CHECK(memcmp(g7, M7.g, (size_t)M7.ne * BM_DG_GEOM_ROWS * M7.nn * 4u) == 0,
+          "mt geom p=7 bit-exact");
+    free(g7);
+    mesh_free(&M7);
     return 0;
 }
 
@@ -3073,6 +3091,101 @@ static int test_hw_4caller_shared_engine_tsan(id<MTLDevice> dev,
     return 0;
 }
 
+static int test_hw_extreme_summary_parity(id<MTLDevice> dev,
+                                          id<MTLCommandQueue> q)
+{
+    bm_gpu_dg *gpu = mk_ctx(dev, q, BM_DG_GPU);
+    CHECK(gpu != NULL, "ctx");
+    mesh M;
+    CHECK(mesh_make(&M, 2u, 2u, 2u, 2u, 1.0, 1.0, 1.0, 0.0) == 0, "mesh");
+    const size_t nn = M.nn, ne = M.ne;
+    @autoreleasepool {
+        // 1) Acoustic J = 1e-18, rho = c = 1e6 -> jw / K ~ 1e-40 (below
+        // float32 FLT_MIN) with large p = 1e15 must keep non-zero energy and
+        // rate parity with CPU double accumulation.
+        float *g = fnew(ne * 10u * nn);
+        for (size_t e = 0u; e < ne; e++) {
+            for (size_t n = 0u; n < nn; n++) {
+                g[(e * 10u + 0u) * nn + n] = 1e-12f;
+                g[(e * 10u + 4u) * nn + n] = 1e-12f;
+                g[(e * 10u + 8u) * nn + n] = 1e-12f;
+                g[(e * 10u + 9u) * nn + n] = 1e-18f;
+            }
+        }
+        float *mat = fnew(2u * ne);
+        for (size_t e = 0u; e < ne; e++) {
+            mat[2u * e] = 1e6f;
+            mat[2u * e + 1u] = 1e6f;
+        }
+        float *qa = fnew(ne * 4u * nn), *ra = fnew(ne * 4u * nn);
+        uint64_t s = 1551u;
+        for (size_t e = 0u; e < ne; e++) {
+            for (size_t n = 0u; n < nn; n++) {
+                qa[(e * 4u) * nn + n] = rng_f(&s, -1e15, 1e15);
+                qa[(e * 4u + 1u) * nn + n] = rng_f(&s, -1e3, 1e3);
+            }
+        }
+        bm_dg_acoustic_params ap =
+            acoustic_params(&M, BM_DG_BC_PERIODIC, BM_DG_BC_PERIODIC,
+                            BM_DG_BC_PERIODIC, BM_DG_FLUX_UPWIND, 1e-9f, 1u);
+        ap.threads = 0u;
+        bm_dg_info ci, gi;
+        CHECK(bm_cpu_dg_acoustic_rhs_f32(qa, mat, g, ra, &ap, &ci) == BM_OK,
+              "cpu extreme acoustic rhs");
+        CHECK(ci.totals[0] > 0.0, "cpu extreme acoustic energy > 0");
+        id<MTLBuffer> gb = shb(dev, g, ne * 10u * nn * 4u);
+        id<MTLBuffer> mb = shb(dev, mat, ne * 8u);
+        id<MTLBuffer> qb = shb(dev, qa, ne * 4u * nn * 4u);
+        id<MTLBuffer> rb = shb(dev, NULL, ne * 4u * nn * 4u);
+        CHECK(bm_gpu_dg_acoustic_rhs_f32(gpu, BR(qb), BR(mb), BR(gb), BR(rb),
+                                         &ap, &gi) == BM_OK,
+              "gpu extreme acoustic rhs");
+        CHECK(close_d(gi.totals[0], ci.totals[0], 1e-4, 0.0),
+              "extreme acoustic energy %.6g vs %.6g", gi.totals[0],
+              ci.totals[0]);
+        CHECK(close_d(gi.totals[1], ci.totals[1], 1e-4,
+                      1e-4 * fabs(ci.totals[1]) + 1e-12),
+              "extreme acoustic rate %.6g vs %.6g", gi.totals[1], ci.totals[1]);
+        free(g);
+        free(mat);
+        free(qa);
+        free(ra);
+
+        // 2) SIPG huge residual ratio rr / bb > FLT_MAX with finite
+        // sqrt(rr / bb) <= FLT_MAX must return BM_OK with matching residual
+        // on CPU and GPU.
+        float *k = fnew(ne), *f = fnew(ne * nn), *uc = fnew(ne * nn);
+        for (size_t e = 0u; e < ne; e++) k[e] = 1.0f;
+        for (size_t i = 0u; i < ne * nn; i++) {
+            f[i] = 1e-14f * rng_f(&s, 0.5, 1.5);
+            uc[i] = 1e14f * rng_f(&s, -1.0, 1.0);
+        }
+        bm_dg_sipg_params sp =
+            sipg_params(&M, BM_DG_BC_DIRICHLET, BM_DG_BC_DIRICHLET,
+                        BM_DG_BC_DIRICHLET, 0.0f, 0.0f, 1u);
+        sp.threads = 0u;
+        id<MTLBuffer> kb = shb(dev, k, ne * 4u);
+        id<MTLBuffer> fb = shb(dev, f, ne * nn * 4u);
+        id<MTLBuffer> ub = shb(dev, uc, ne * nn * 4u);
+        CHECK(bm_cpu_dg_sipg_solve_f32(k, f, uc, &sp, &ci) == BM_OK,
+              "cpu huge-ratio sipg");
+        CHECK(bm_gpu_dg_sipg_solve_f32(gpu, BR(kb), BR(fb), BR(ub), &sp,
+                                       &gi) == BM_OK,
+              "gpu huge-ratio sipg");
+        CHECK(isfinite(ci.residual) && isfinite(gi.residual) &&
+                  ci.residual > 1e20f &&
+                  close_d(gi.residual, ci.residual, 1e-3, 0.0),
+              "huge-ratio sipg residual %.6g vs %.6g", gi.residual,
+              ci.residual);
+        free(k);
+        free(f);
+        free(uc);
+    }
+    mesh_free(&M);
+    bm_gpu_dg_free(gpu);
+    return 0;
+}
+
 static int run_hw_suite(void)
 {
     @autoreleasepool {
@@ -3087,6 +3200,7 @@ static int run_hw_suite(void)
         RUN(test_hw_gpu_parity, dev, q);
         RUN(test_hw_status_parity, dev, q);
         RUN(test_hw_tiny_normal_range, dev, q);
+        RUN(test_hw_extreme_summary_parity, dev, q);
         RUN(test_hw_private_matrix, dev, q);
         RUN(test_hw_hetero_splits_and_recal, dev, q);
         RUN(test_hw_hetero_solo_pick, dev, q);

@@ -856,15 +856,53 @@ DG_AI int axis_stride(int a, const int NP)
     return a == 0 ? 1 : (a == 1 ? NP : NP * NP);
 }
 
-#define NP_SWITCH(np, CALL)                                                    \
+#define DG_NOINLINE __attribute__((noinline))
+#define DG_DEF_NP_SPEC(prefix, job_t, elem_fn)                                 \
+    static DG_NOINLINE void prefix##_np2(const job_t *jb, uint32_t a,          \
+                                         uint32_t b, dg_acc *acc)              \
+    {                                                                          \
+        elem_fn(jb, a, b, acc, 2);                                             \
+    }                                                                          \
+    static DG_NOINLINE void prefix##_np3(const job_t *jb, uint32_t a,          \
+                                         uint32_t b, dg_acc *acc)              \
+    {                                                                          \
+        elem_fn(jb, a, b, acc, 3);                                             \
+    }                                                                          \
+    static DG_NOINLINE void prefix##_np4(const job_t *jb, uint32_t a,          \
+                                         uint32_t b, dg_acc *acc)              \
+    {                                                                          \
+        elem_fn(jb, a, b, acc, 4);                                             \
+    }                                                                          \
+    static DG_NOINLINE void prefix##_np5(const job_t *jb, uint32_t a,          \
+                                         uint32_t b, dg_acc *acc)              \
+    {                                                                          \
+        elem_fn(jb, a, b, acc, 5);                                             \
+    }                                                                          \
+    static DG_NOINLINE void prefix##_np6(const job_t *jb, uint32_t a,          \
+                                         uint32_t b, dg_acc *acc)              \
+    {                                                                          \
+        elem_fn(jb, a, b, acc, 6);                                             \
+    }                                                                          \
+    static DG_NOINLINE void prefix##_np7(const job_t *jb, uint32_t a,          \
+                                         uint32_t b, dg_acc *acc)              \
+    {                                                                          \
+        elem_fn(jb, a, b, acc, 7);                                             \
+    }                                                                          \
+    static DG_NOINLINE void prefix##_np8(const job_t *jb, uint32_t a,          \
+                                         uint32_t b, dg_acc *acc)              \
+    {                                                                          \
+        elem_fn(jb, a, b, acc, 8);                                             \
+    }
+
+#define NP_CALL_SPEC(np, prefix, jb, a, b, acc)                                \
     switch (np) {                                                              \
-    case 2: CALL(2); break;                                                    \
-    case 3: CALL(3); break;                                                    \
-    case 4: CALL(4); break;                                                    \
-    case 5: CALL(5); break;                                                    \
-    case 6: CALL(6); break;                                                    \
-    case 7: CALL(7); break;                                                    \
-    default: CALL(8); break;                                                   \
+    case 2: prefix##_np2(jb, a, b, acc); break;                                \
+    case 3: prefix##_np3(jb, a, b, acc); break;                                \
+    case 4: prefix##_np4(jb, a, b, acc); break;                                \
+    case 5: prefix##_np5(jb, a, b, acc); break;                                \
+    case 6: prefix##_np6(jb, a, b, acc); break;                                \
+    case 7: prefix##_np7(jb, a, b, acc); break;                                \
+    default: prefix##_np8(jb, a, b, acc); break;                               \
     }
 
 // ---------------------------------------------------------------------------
@@ -921,7 +959,7 @@ DG_AI void geo_elems(const geo_job *jb, uint32_t e0, uint32_t e1, dg_acc *acc,
         for (int c = 0; c < 3; c++) {
             for (int a = 0; a < 3; a++) dd_axis(B, X[c], dX[c][a], a, NP);
         }
-        double Ja[3][3][512];
+        uint32_t fo = 0u;
         for (int b = 0; b < 3; b++) {
             const int m = (b + 1) % 3, l = (b + 2) % 3;
             double Vv[3][512];
@@ -934,14 +972,8 @@ DG_AI void geo_elems(const geo_job *jb, uint32_t e0, uint32_t e1, dg_acc *acc,
                 const int p1 = (a + 1) % 3, p2 = (a + 2) % 3;
                 dd_axis(B, Vv[p1], Vt, p2, NP);
                 dd_axis(B, Vv[p2], dV, p1, NP);
-                for (int n = 0; n < NN; n++) Ja[a][b][n] = Vt[n] - dV[n];
-            }
-        }
-        uint32_t fo = 0u;
-        for (int a = 0; a < 3; a++) {
-            for (int b = 0; b < 3; b++) {
                 for (int n = 0; n < NN; n++) {
-                    const float v = (float)Ja[a][b][n];
+                    const float v = (float)(Vt[n] - dV[n]);
                     ge[(3 * a + b) * NN + n] = v;
                     fo |= abs_flags(v, BM_DG_MAX_GEOM);
                 }
@@ -962,14 +994,14 @@ DG_AI void geo_elems(const geo_job *jb, uint32_t e0, uint32_t e1, dg_acc *acc,
     }
 }
 
+DG_DEF_NP_SPEC(geo, geo_job, geo_elems)
+
 static void geo_part(void *ctx, uint32_t t)
 {
     const geo_job *jb = (const geo_job *)ctx;
     const uint32_t e0 = (uint32_t)((uint64_t)jb->n_elem * t / jb->parts);
     const uint32_t e1 = (uint32_t)((uint64_t)jb->n_elem * (t + 1u) / jb->parts);
-#define GEO_CALL(NPV) geo_elems(jb, e0, e1, &jb->acc[t], NPV)
-    NP_SWITCH(jb->B->np1, GEO_CALL)
-#undef GEO_CALL
+    NP_CALL_SPEC(jb->B->np1, geo, jb, e0, e1, &jb->acc[t])
 }
 
 bm_status bm_dg_geometry_f32(uint32_t p, uint32_t n_elem, const float *xyz,
@@ -1086,14 +1118,14 @@ DG_AI void vol_elems(const vol_job *jb, uint32_t e0, uint32_t e1, dg_acc *acc,
     if (mx > acc->mx[0]) acc->mx[0] = mx;
 }
 
+DG_DEF_NP_SPEC(vol, vol_job, vol_elems)
+
 static void vol_part(void *ctx, uint32_t t)
 {
     const vol_job *jb = (const vol_job *)ctx;
     uint32_t a, b;
     range_part(&jb->rg, t, &a, &b);
-#define VOL_CALL(NPV) vol_elems(jb, a, b, &jb->rg.acc[t], NPV)
-    NP_SWITCH(jb->B->np1, VOL_CALL)
-#undef VOL_CALL
+    NP_CALL_SPEC(jb->B->np1, vol, jb, a, b, &jb->rg.acc[t])
 }
 
 static void vol_range_run(const float *u, const float *geom, float *r,
@@ -1238,14 +1270,14 @@ DG_AI void filt_elems(const filt_job *jb, uint32_t e0, uint32_t e1,
     if (smax > acc->mx[0]) acc->mx[0] = smax;
 }
 
+DG_DEF_NP_SPEC(filt, filt_job, filt_elems)
+
 static void filt_part(void *ctx, uint32_t t)
 {
     const filt_job *jb = (const filt_job *)ctx;
     uint32_t a, b;
     range_part(&jb->rg, t, &a, &b);
-#define FILT_CALL(NPV) filt_elems(jb, a, b, &jb->rg.acc[t], NPV)
-    NP_SWITCH(jb->B->np1, FILT_CALL)
-#undef FILT_CALL
+    NP_CALL_SPEC(jb->B->np1, filt, jb, a, b, &jb->rg.acc[t])
 }
 
 static void filter_sigma(const bm_dg_filter_params *p, float *sig)
@@ -1580,14 +1612,14 @@ DG_AI void sipg_elems(const sipg_job *jb, uint32_t e0, uint32_t e1,
     acc->t[2] += t2;
 }
 
+DG_DEF_NP_SPEC(sipg, sipg_job, sipg_elems)
+
 static void sipg_part(void *ctx, uint32_t t)
 {
     const sipg_job *jb = (const sipg_job *)ctx;
     uint32_t a, b;
     range_part(&jb->rg, t, &a, &b);
-#define SIPG_CALL(NPV) sipg_elems(jb, a, b, &jb->rg.acc[t], NPV)
-    NP_SWITCH(jb->G.B->np1, SIPG_CALL)
-#undef SIPG_CALL
+    NP_CALL_SPEC(jb->G.B->np1, sipg, jb, a, b, &jb->rg.acc[t])
 }
 
 static void sipg_pass(sipg_job *jb, int phase, dg_acc *tot)
@@ -1650,14 +1682,14 @@ DG_AI void sipg_apply_elems(const sipg_apply_job *jb, uint32_t e0, uint32_t e1,
     acc->fout |= fo;
 }
 
+DG_DEF_NP_SPEC(sipg_apply, sipg_apply_job, sipg_apply_elems)
+
 static void sipg_apply_part(void *ctx, uint32_t t)
 {
     const sipg_apply_job *jb = (const sipg_apply_job *)ctx;
     uint32_t a, b;
     range_part(&jb->rg, t, &a, &b);
-#define SAP_CALL(NPV) sipg_apply_elems(jb, a, b, &jb->rg.acc[t], NPV)
-    NP_SWITCH(jb->G.B->np1, SAP_CALL)
-#undef SAP_CALL
+    NP_CALL_SPEC(jb->G.B->np1, sipg_apply, jb, a, b, &jb->rg.acc[t])
 }
 
 bm_status bm_cpu_dg_sipg_apply_f32(const float *kappa, const float *u,
@@ -2039,14 +2071,14 @@ DG_AI void ac_elems(const ac_job *jb, uint32_t e0, uint32_t e1, dg_acc *acc,
     acc->t[1] += rate;
 }
 
+DG_DEF_NP_SPEC(ac, ac_job, ac_elems)
+
 static void ac_part(void *ctx, uint32_t t)
 {
     const ac_job *jb = (const ac_job *)ctx;
     uint32_t a, b;
     range_part(&jb->rg, t, &a, &b);
-#define AC_CALL(NPV) ac_elems(jb, a, b, &jb->rg.acc[t], NPV)
-    NP_SWITCH(jb->B->np1, AC_CALL)
-#undef AC_CALL
+    NP_CALL_SPEC(jb->B->np1, ac, jb, a, b, &jb->rg.acc[t])
 }
 
 static void ac_job_init(ac_job *jb, const bm_dg_acoustic_params *p,
@@ -2508,14 +2540,14 @@ DG_AI void eu_elems(const eu_job *jb, uint32_t e0, uint32_t e1, dg_acc *acc,
     if (pmin < acc->mn[1]) acc->mn[1] = pmin;
 }
 
+DG_DEF_NP_SPEC(eu, eu_job, eu_elems)
+
 static void eu_part(void *ctx, uint32_t t)
 {
     const eu_job *jb = (const eu_job *)ctx;
     uint32_t a, b;
     range_part(&jb->rg, t, &a, &b);
-#define EU_CALL(NPV) eu_elems(jb, a, b, &jb->rg.acc[t], NPV)
-    NP_SWITCH(jb->B->np1, EU_CALL)
-#undef EU_CALL
+    NP_CALL_SPEC(jb->B->np1, eu, jb, a, b, &jb->rg.acc[t])
 }
 
 static void eu_job_init(eu_job *jb, const bm_dg_euler_params *p,
