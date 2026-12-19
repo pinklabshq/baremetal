@@ -89,5 +89,6 @@
 #include <baremetal/bem.h>
 #include <baremetal/gfd.h>
 #include <baremetal/circuit.h>
+#include <baremetal/lattice.h>
 
 #endif
