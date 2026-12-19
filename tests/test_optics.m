@@ -855,6 +855,78 @@ static void test_validation_and_priority_cpu(void)
     CHECK(bm_cpu_optics_propagate_f32(&pd, u_in, NULL, u_in, NULL, NULL) ==
               BM_ERR_ARG,
           "prop overlap rejected");
+
+    // Float32 inverse-wavelength squared overflow range check parity
+    bm_optics_propagate_desc pd_tiny = pd;
+    pd_tiny.lambda = 1e-25f;
+    CHECK(bm_optics_propagate_desc_check(&pd_tiny) == BM_ERR_RANGE,
+          "prop tiny lambda RANGE");
+    float lams_tiny[2] = {1e-25f, 532e-9f};
+    for (size_t i = 0u; i < sizeof(u_in) / sizeof(float); i++) u_in[i] = 1.0f;
+    CHECK(bm_cpu_optics_propagate_f32(&pd2, u_in, lams_tiny, u_out, NULL,
+                                      NULL) == BM_ERR_RANGE,
+          "prop per-batch tiny lambda RANGE");
+
+    // Zernike within-slice fast-path (batch=1, 128x128, info=NULL):
+    // 1) large 1e20f pupil_amp must stay finite with unit peak (no float32 overflow)
+    // 2) coeffs_in overflowing wavefront to Inf must return BM_ERR_NONFINITE
+    {
+        const uint32_t N = 128u;
+        const size_t hw = (size_t)N * N;
+        float *pa128 = (float *)malloc(hw * sizeof(float));
+        float *psf128 = (float *)malloc(hw * sizeof(float));
+        for (size_t i = 0u; i < hw; i++) pa128[i] = 1e20f;
+        float c0[6] = {0};
+        bm_optics_zernike_desc z1 = {.batch = 1u,
+                                     .ny = N,
+                                     .nx = N,
+                                     .n_modes = 6u,
+                                     .mode = BM_OPTICS_ZERNIKE_SYNTH_PSF,
+                                     .pupil_radius = 0.5f,
+                                     .flags = 0u};
+        CHECK(bm_cpu_optics_zernike_psf_f32(&z1, c0, NULL, pa128, NULL, NULL,
+                                            psf128, NULL, NULL, NULL) == BM_OK,
+              "zern batch=1 128x128 1e20f pupil_amp ok");
+        CHECK(fabsf(psf128[(N / 2u) * N + (N / 2u)] - 1.0f) < 1e-5f,
+              "zern batch=1 128x128 1e20f peak=%g",
+              psf128[(N / 2u) * N + (N / 2u)]);
+
+        for (size_t i = 0u; i < hw; i++) pa128[i] = 1.0f;
+        float c_ovf[6] = {1e38f, 1e38f, 1e38f, 1e38f, 1e38f, 1e38f};
+        CHECK(bm_cpu_optics_zernike_psf_f32(&z1, c_ovf, NULL, pa128, NULL, NULL,
+                                            psf128, NULL, NULL,
+                                            NULL) == BM_ERR_NONFINITE,
+              "zern batch=1 128x128 coeffs overflow NONFINITE");
+        free(pa128);
+        free(psf128);
+    }
+
+    // ePIE denominator overflow (probe=1e20f) must report BM_ERR_NONFINITE
+    {
+        bm_optics_epie_desc ed = {.obj_ny = 16u,
+                                  .obj_nx = 16u,
+                                  .probe_ny = 16u,
+                                  .probe_nx = 16u,
+                                  .n_pos = 1u,
+                                  .n_epochs = 1u,
+                                  .mini_batch = 0u,
+                                  .alpha = 1.0f,
+                                  .beta = 1.0f,
+                                  .reg_obj = 0.1f,
+                                  .reg_probe = 0.1f,
+                                  .eps = 1e-6f};
+        float di[16 * 16], oi[16 * 16 * 2], pi[16 * 16 * 2], oo[16 * 16 * 2],
+            po[16 * 16 * 2];
+        uint32_t pos[2] = {0u, 0u};
+        for (int i = 0; i < 16 * 16; i++) di[i] = 1.0f;
+        for (int i = 0; i < 16 * 16 * 2; i++) {
+            oi[i] = 1.0f;
+            pi[i] = 1e20f;
+        }
+        CHECK(bm_cpu_optics_epie_f32(&ed, di, pos, oi, pi, oo, po, NULL, NULL,
+                                     NULL) == BM_ERR_NONFINITE,
+              "epie CPU 1e20f probe dn overflow NONFINITE");
+    }
 }
 
 static void test_propagate_physics_cpu(void)
@@ -2792,6 +2864,99 @@ static void test_gpu_error_priority_hw(id<MTLDevice> dev, id<MTLCommandQueue> q)
                   "zern enc summary[3]=%g want 1 (NONFINITE)",
                   ((const float *)[b_sum contents])[3]);
         }
+    }
+
+    // 6. Overflow-hardening parity:
+    //    6a) prop_encode summary_buf on 1e20f field with dx=dy=8e-6f stays finite
+    //    6b) ePIE GPU 1e20f probe dn overflow returns BM_ERR_NONFINITE (matching CPU)
+    //    6c) Zernike batch=1 128x128 1e20f pupil_amp GPU==CPU parity
+    {
+        bm_optics_propagate_desc pd = {.batch = 1u,
+                                       .ny = 16u,
+                                       .nx = 16u,
+                                       .method = BM_OPTICS_PROP_ASM,
+                                       .dx = 8e-6f,
+                                       .dy = 8e-6f,
+                                       .lambda = 532e-9f,
+                                       .z = 0.005f};
+        float u_big[16 * 16 * 2];
+        for (int i = 0; i < 16 * 16 * 2; i++) u_big[i] = 1e20f;
+        id<MTLBuffer> b_u = mk_shared(dev, sizeof(u_big), u_big);
+        id<MTLBuffer> b_o = mk_shared(dev, sizeof(u_big), NULL);
+        id<MTLBuffer> b_s = mk_shared(dev, 16u, NULL);
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+        CHECK(bm_gpu_optics_propagate_f32_encode(
+                  cg, (__bridge void *)cb, &pd, (__bridge void *)b_u, 0u, nil,
+                  0u, (__bridge void *)b_o, 0u, (__bridge void *)b_s, 0u,
+                  NULL) == BM_OK,
+              "prop 1e20f enc ok");
+        [cb commit];
+        [cb waitUntilCompleted];
+        const float *sf = (const float *)[b_s contents];
+        CHECK(sf[3] == 0.0f && isfinite(sf[0]) && sf[0] > 0.0f &&
+                  isfinite(sf[1]) && sf[1] > 0.0f,
+              "prop 1e20f sum_out finite (%g, %g, %g, %g)", sf[0], sf[1],
+              sf[2], sf[3]);
+
+        bm_optics_epie_desc ed = {.obj_ny = 16u,
+                                  .obj_nx = 16u,
+                                  .probe_ny = 16u,
+                                  .probe_nx = 16u,
+                                  .n_pos = 1u,
+                                  .n_epochs = 1u,
+                                  .mini_batch = 0u,
+                                  .alpha = 1.0f,
+                                  .beta = 1.0f,
+                                  .reg_obj = 0.1f,
+                                  .reg_probe = 0.1f,
+                                  .eps = 1e-6f};
+        float di[16 * 16], oi[16 * 16 * 2], pi[16 * 16 * 2];
+        uint32_t pos[2] = {0u, 0u};
+        for (int i = 0; i < 16 * 16; i++) di[i] = 1.0f;
+        for (int i = 0; i < 16 * 16 * 2; i++) {
+            oi[i] = 1.0f;
+            pi[i] = 1e20f;
+        }
+        id<MTLBuffer> b_di = mk_shared(dev, sizeof(di), di);
+        id<MTLBuffer> b_pos = mk_shared(dev, sizeof(pos), pos);
+        id<MTLBuffer> b_oi = mk_shared(dev, sizeof(oi), oi);
+        id<MTLBuffer> b_pi = mk_shared(dev, sizeof(pi), pi);
+        id<MTLBuffer> b_oo = mk_shared(dev, sizeof(oi), NULL);
+        id<MTLBuffer> b_po = mk_shared(dev, sizeof(pi), NULL);
+        CHECK(bm_gpu_optics_epie_f32(
+                  cg, &ed, (__bridge void *)b_di, (__bridge void *)b_pos,
+                  (__bridge void *)b_oi, (__bridge void *)b_pi,
+                  (__bridge void *)b_oo, (__bridge void *)b_po, NULL, NULL,
+                  NULL) == BM_ERR_NONFINITE,
+              "epie GPU 1e20f probe dn overflow NONFINITE");
+
+        const uint32_t N = 128u;
+        const size_t hw = (size_t)N * N;
+        float *pa128 = (float *)malloc(hw * sizeof(float));
+        float *psf_c = (float *)malloc(hw * sizeof(float));
+        for (size_t i = 0u; i < hw; i++) pa128[i] = 1e20f;
+        float c0[6] = {0};
+        bm_optics_zernike_desc z1 = {.batch = 1u,
+                                     .ny = N,
+                                     .nx = N,
+                                     .n_modes = 6u,
+                                     .mode = BM_OPTICS_ZERNIKE_SYNTH_PSF,
+                                     .pupil_radius = 0.5f};
+        id<MTLBuffer> b_c0 = mk_shared(dev, sizeof(c0), c0);
+        id<MTLBuffer> b_p128 = mk_shared(dev, hw * sizeof(float), pa128);
+        id<MTLBuffer> b_psf128 = mk_shared(dev, hw * sizeof(float), NULL);
+        CHECK(bm_cpu_optics_zernike_psf_f32(&z1, c0, NULL, pa128, NULL, NULL,
+                                            psf_c, NULL, NULL, NULL) == BM_OK,
+              "zern batch=1 128x128 1e20f CPU ok");
+        CHECK(bm_gpu_optics_zernike_psf_f32(
+                  cg, &z1, (__bridge void *)b_c0, NULL, (__bridge void *)b_p128,
+                  NULL, NULL, (__bridge void *)b_psf128, NULL, NULL,
+                  NULL) == BM_OK,
+              "zern batch=1 128x128 1e20f GPU ok");
+        CHECK(rel_l2_ff((const float *)[b_psf128 contents], psf_c, hw) < 1e-5,
+              "zern batch=1 128x128 1e20f GPU==CPU");
+        free(pa128);
+        free(psf_c);
     }
 
     bm_gpu_optics_free(cg);

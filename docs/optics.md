@@ -231,7 +231,7 @@ bm_gpu_optics_free(eng);
 
 ## Known Limits
 
-- 2D FFT grid dimensions `ny`, `nx` must be powers of two in `[16, 2048]` (`BM_OPTICS_MIN_FFT_DIM..BM_OPTICS_MAX_FFT_DIM`).
+- 2D FFT grid dimensions `ny`, `nx` must be powers of two in `[16, 2048]` (`BM_OPTICS_MIN_FFT..BM_OPTICS_MAX_FFT_2D`).
 - Sequential ray-tracing supports up to `64` surfaces (`BM_OPTICS_MAX_SURFACES`); Zernike decomposition supports up to `66` Noll modes (`BM_OPTICS_MAX_ZERNIKE`, radial order `n <= 10`).
 - Small fields (`<= 8×256×256`) on pure GPU are bounded by Metal command-buffer dispatch latency (`~150–250 us`) relative to L2-cache-resident 10-core CPU FFTs.
 - Under `BM_OPTICS_HETERO`, sustained whole-machine Zernike execution (`10 P-cores + 20 GPU cores` at full load) exhibits mild thermal clock settling (`kept = 0.819` after 30 s) while maintaining `0` errors and `p50 = 1.113 ms`.

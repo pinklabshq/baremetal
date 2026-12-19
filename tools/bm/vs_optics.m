@@ -3099,13 +3099,20 @@ bm_status vs_optics_prepare(const vs_request *request, vs_pair *pair,
             }
             float *di_buf = (float *)st->in0[VS_OURS].contents;
             double inv_s = 1.0 / sqrt((double)phw);
+            _Atomic int syn_oom = 0;
+            _Atomic int *syn_oom_p = &syn_oom;
             uint32_t p_syn = npos < OPT_VS_GCD_PARTS ? npos : OPT_VS_GCD_PARTS;
             dispatch_apply(p_syn,
                            dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0),
                            ^(size_t tid) {
                              double *dr = (double *)malloc(phw * sizeof(double));
                              double *di = (double *)malloc(phw * sizeof(double));
-                             if (!dr || !di) { free(dr); free(di); return; }
+                             if (!dr || !di) {
+                                 atomic_store(syn_oom_p, 1);
+                                 free(dr);
+                                 free(di);
+                                 return;
+                             }
                              DSPDoubleSplitComplex sc = {dr, di};
                              uint32_t k0 = (uint32_t)((uint64_t)npos * tid / p_syn);
                              uint32_t k1 = (uint32_t)((uint64_t)npos * (tid + 1u) / p_syn);
@@ -3133,6 +3140,10 @@ bm_status vs_optics_prepare(const vs_request *request, vs_pair *pair,
                            });
             vDSP_destroy_fftsetupD(setup_d);
             free(ot_r); free(ot_i); free(pt_r); free(pt_i);
+            if (atomic_load(&syn_oom)) {
+                opt_vs_release(st);
+                return BM_ERR_MEMORY;
+            }
             memcpy(st->in0[VS_BASE].contents, di_buf, dbytes);
             memcpy(st->in1[VS_BASE].contents, pos, posbytes);
             memcpy(st->in2[VS_BASE].contents, oi, obytes);
@@ -3247,10 +3258,13 @@ bm_status vs_optics_prepare(const vs_request *request, vs_pair *pair,
                 return BM_ERR_RANGE;
             }
             size_t hw = (size_t)ny * nx, cbytes = 0u, fbytes = 0u, zbytes = 0u;
+            size_t fb6 = 0u, zb2 = 0u;
             if (mul_sz_ovf(B, (size_t)J * 4u, &cbytes) ||
                 mul_sz_ovf(B, hw * 4u, &fbytes) ||
                 mul_sz_ovf(J, hw * 4u, &zbytes) ||
-                add_sz_ovf(fbytes * 6u, zbytes * 2u, &est_mem) ||
+                mul_sz_ovf(fbytes, 6u, &fb6) ||
+                mul_sz_ovf(zbytes, 2u, &zb2) ||
+                add_sz_ovf(fb6, zb2, &est_mem) ||
                 est_mem > OPT_VS_MAX_MEM_BYTES) {
                 opt_vs_release(st);
                 snprintf(message, message_size,

@@ -28,8 +28,9 @@ extern "C" {
 //            * BM_OPTICS_PROP_FRESNEL_SINGLE: Single-FFT impulse-response
 //              Fresnel propagation (requires z != 0; output pitch dx' =
 //              lambda * |z| / (W * dx), dy' = lambda * |z| / (H * dy)).
-//        - Executes inside one MTLCommandBuffer using baremetal radix-2/4/8/16
-//          Stockham 2D FFT kernels with 48-bit phase range reduction.
+//        - Executes inside one MTLCommandBuffer using baremetal radix-2/4 NEON
+//          CPU and radix-4/8/16 Metal GPU Stockham 2D FFT kernels with 48-bit
+//          phase range reduction.
 //
 //   2. Iterative Holographic Phase Retrieval
 //      (bm_{cpu,gpu}_optics_phase_retrieve_f32, + _encode):

@@ -308,9 +308,14 @@ bm_status bm_optics_propagate_desc_check(const bm_optics_propagate_desc *desc)
     const double ly = (double)desc->ny * (double)desc->dy;
     const double darea = (double)desc->dx * (double)desc->dy;
     const double inv_lam = 1.0 / (double)desc->lambda;
+    const float inv_lam_f = 1.0f / desc->lambda;
+    const float dfx_f = 1.0f / ((float)desc->nx * desc->dx);
+    const float dfy_f = 1.0f / ((float)desc->ny * desc->dy);
     if (!isfinite(lx) || lx <= 0.0 || !isfinite(ly) || ly <= 0.0 ||
         !isfinite(darea) || darea <= 0.0 || !isfinite(inv_lam) ||
-        !isfinite(inv_lam * inv_lam)) {
+        !isfinite(inv_lam * inv_lam) || !isfinite(inv_lam_f) ||
+        !isfinite(inv_lam_f * inv_lam_f) || !isfinite(dfx_f) ||
+        !isfinite(dfy_f)) {
         return BM_ERR_RANGE;
     }
     if (desc->method == BM_OPTICS_PROP_FRESNEL_SINGLE) {
@@ -1158,15 +1163,19 @@ static void prop_asm_cols_4x_range(const bm_optics_propagate_desc *desc,
     const double inv_lam2 = 1.0 / lam2;
     const double dfx = 1.0 / ((double)nx * dx);
     const double dfy = 1.0 / ((double)ny * dy);
+    const double dfx_z = dfx * z;
+    const double dfy_z = dfy * z;
     const int use_bl = (desc->flags & BM_OPTICS_PROP_NO_BANDLIMIT) == 0u;
     const double fx_lim2 =
-        use_bl ? (inv_lam2 / (4.0 * dfx * dfx * z * z + 1.0)) : inv_lam2;
+        use_bl ? (inv_lam2 / (4.0 * dfx_z * dfx_z + 1.0)) : inv_lam2;
     const double fy_lim2 =
-        use_bl ? (inv_lam2 / (4.0 * dfy * dfy * z * z + 1.0)) : inv_lam2;
+        use_bl ? (inv_lam2 / (4.0 * dfy_z * dfy_z + 1.0)) : inv_lam2;
     const double fmax2 =
         ((double)nxh * dfx) * ((double)nxh * dfx) +
         ((double)nyh * dfy) * ((double)nyh * dfy);
-    const int use_fast_neon = (fabs(lam_z) * fmax2 < 128.0);
+    const int use_fast_neon =
+        (fabs(lam_z) * fmax2 < 128.0 && inv_lam2 <= 1e30 && fmax2 <= 1e30 &&
+         lam2 >= 1e-30 && fx_lim2 <= 1e30 && fy_lim2 <= 1e30);
 
     float *ar = ws;
     float *ai = ws + 4u * ny;
@@ -1302,9 +1311,11 @@ static void propagate_one_field(const bm_optics_propagate_desc *desc,
     const double darea = dx * dy;
     const double inv_lam = 1.0 / lam;
     const double inv_lam2 = inv_lam * inv_lam;
+    const float inv_lam_f = 1.0f / (float)lam;
     const double lam_z = lam * z;
 
-    if (!isfinite(inv_lam) || !isfinite(inv_lam2)) {
+    if (!isfinite(inv_lam) || !isfinite(inv_lam2) || !isfinite(inv_lam_f) ||
+        !isfinite(inv_lam_f * inv_lam_f)) {
         *err_out = merge_err_code(*err_out, 2);
         return;
     }
@@ -2404,6 +2415,7 @@ typedef struct epie_obj_upd_job {
     uint32_t b_cnt;
     uint32_t threads;
     float max_den[BM_SME_MAX_THREADS];
+    int err[BM_SME_MAX_THREADS];
 } epie_obj_upd_job;
 
 static void epie_obj_gather_worker(void *vctx, uint32_t tid)
@@ -2415,6 +2427,7 @@ static void epie_obj_gather_worker(void *vctx, uint32_t tid)
     const uint32_t y0 = (uint32_t)(((uint64_t)oy * tid) / J->threads);
     const uint32_t y1 = (uint32_t)(((uint64_t)oy * (tid + 1u)) / J->threads);
     float dmax = 0.0f;
+    int bad = 0;
 
     for (uint32_t y = y0; y < y1; y++) {
         float *nr_row = J->num_re + (size_t)y * ox;
@@ -2443,10 +2456,16 @@ static void epie_obj_gather_worker(void *vctx, uint32_t tid)
             }
         }
         for (uint32_t x = 0u; x < ox; x++) {
-            if (dn_row[x] > dmax) dmax = dn_row[x];
+            float dv = dn_row[x];
+            if (!isfinite(dv) || !isfinite(nr_row[x]) || !isfinite(ni_row[x])) {
+                bad = 1;
+            } else if (dv > dmax) {
+                dmax = dv;
+            }
         }
     }
     J->max_den[tid] = dmax;
+    J->err[tid] = bad;
 }
 
 typedef struct epie_prb_upd_job {
@@ -2464,6 +2483,7 @@ typedef struct epie_prb_upd_job {
     uint32_t b_cnt;
     uint32_t threads;
     float max_den[BM_SME_MAX_THREADS];
+    int err[BM_SME_MAX_THREADS];
 } epie_prb_upd_job;
 
 static void epie_prb_gather_worker(void *vctx, uint32_t tid)
@@ -2475,6 +2495,7 @@ static void epie_prb_gather_worker(void *vctx, uint32_t tid)
     const uint32_t y0 = (uint32_t)(((uint64_t)py * tid) / J->threads);
     const uint32_t y1 = (uint32_t)(((uint64_t)py * (tid + 1u)) / J->threads);
     float dmax = 0.0f;
+    int bad = 0;
 
     for (uint32_t ry = y0; ry < y1; ry++) {
         float *nr_row = J->num_re + (size_t)ry * px;
@@ -2500,10 +2521,16 @@ static void epie_prb_gather_worker(void *vctx, uint32_t tid)
             }
         }
         for (uint32_t rx = 0u; rx < px; rx++) {
-            if (dn_row[rx] > dmax) dmax = dn_row[rx];
+            float dv = dn_row[rx];
+            if (!isfinite(dv) || !isfinite(nr_row[rx]) || !isfinite(ni_row[rx])) {
+                bad = 1;
+            } else if (dv > dmax) {
+                dmax = dv;
+            }
         }
     }
     J->max_den[tid] = dmax;
+    J->err[tid] = bad;
 }
 
 bm_status bm_cpu_optics_epie_f32(const bm_optics_epie_desc *desc,
@@ -2697,8 +2724,10 @@ bm_status bm_cpu_optics_epie_f32(const bm_optics_epie_desc *desc,
             }
             float do_max = 0.0f;
             for (uint32_t t = 0u; t < nt_o; t++) {
+                if (oj.err[t] != 0) err = 1;
                 if (oj.max_den[t] > do_max) do_max = oj.max_den[t];
             }
+            if (err != 0) break;
 
             // Gather probe numerator/denominator using pre-update O
             float dp_max = 0.0f;
@@ -2726,8 +2755,10 @@ bm_status bm_cpu_optics_epie_f32(const bm_optics_epie_desc *desc,
                     bm_sme_pool_run(epie_prb_gather_worker, &prj, nt_pr);
                 }
                 for (uint32_t t = 0u; t < nt_pr; t++) {
+                    if (prj.err[t] != 0) err = 1;
                     if (prj.max_den[t] > dp_max) dp_max = prj.max_den[t];
                 }
+                if (err != 0) break;
             }
 
             // Apply stabilized rPIE object update
@@ -3764,6 +3795,8 @@ static void zern_slice_pass1(void *vctx, uint32_t tid)
     const float32x4_t zeros = vdupq_n_f32(0.0f);
     const float32x4_t alt_even = {1.0f, -1.0f, 1.0f, -1.0f};
     const float32x4_t alt_odd = {-1.0f, 1.0f, -1.0f, 1.0f};
+    const uint32x4_t exp_m = vdupq_n_u32(0x7F800000u);
+    int bad = 0;
 
     for (uint32_t y = y0; y < y1; y++) {
         const float yc = ((float)y - hy) * inv_r;
@@ -3788,6 +3821,10 @@ static void zern_slice_pass1(void *vctx, uint32_t tid)
             }
             float32x4_t wv = zernike_synth_4x_neon(
                 J->desc->n_modes, J->n_max, J->sc_modes, xv, yv);
+            uint32x4_t wv_nf = vandq_u32(
+                mask,
+                vceqq_u32(vandq_u32(vreinterpretq_u32_f32(wv), exp_m), exp_m));
+            if (vmaxvq_u32(wv_nf) != 0u) bad = 1;
             float32x4_t a = (arow != NULL) ? vld1q_f32(arow + x) : ones;
             a = vbslq_f32(mask, vmulq_f32(a, sgn), zeros);
             float32x4_t cv, sv;
@@ -3796,6 +3833,8 @@ static void zern_slice_pass1(void *vctx, uint32_t tid)
             vst1q_f32(ri + x, vmulq_f32(a, sv));
         }
     }
+    J->err[tid] = bad;
+    if (bad) return;
     fft2d_rows_4x_range(J->pre, J->pim, y0, y1, nx, 0, 1.0f,
                         J->ws_all + (size_t)tid * J->ws_stride);
 }
@@ -4003,7 +4042,8 @@ bm_cpu_optics_zernike_psf_range_f32(
     // Within-slice 10-core parallel fast path for SYNTH_PSF when b_count < nt_pool
     if (desc->mode == BM_OPTICS_ZERNIKE_SYNTH_PSF && !want_info &&
         wavefront_out == NULL && b_count < nt_pool && nt_pool > 1u &&
-        hw >= 16384u && isfinite((float)inv_ideal) && isfinite((float)inv_dc)) {
+        hw >= 16384u && sum_a > 1e-12 && sum_a < 1e14 && inv_ideal > 1e-30 &&
+        inv_ideal < 1e30 && inv_dc > 1e-30 && inv_dc < 1e30) {
         const size_t ws_stride = 16u * dim_max;
         const size_t tot_floats = 2u * hw + (size_t)nt_pool * ws_stride;
         int slot = -1;
@@ -4038,6 +4078,12 @@ bm_cpu_optics_zernike_psf_range_f32(
             sj.n_max = n_max;
             sj.threads = nt_pool;
             bm_sme_pool_run(zern_slice_pass1, &sj, nt_pool);
+            for (uint32_t t = 0u; t < nt_pool; t++) {
+                if (sj.err[t] != 0) {
+                    optics_scratch_release(slot, sc);
+                    return BM_ERR_NONFINITE;
+                }
+            }
             bm_sme_pool_run(zern_slice_pass2, &sj, nt_pool);
             if (sj.psf_b && !check_finite_f32_slice(sj.psf_b, hw)) {
                 optics_scratch_release(slot, sc);
