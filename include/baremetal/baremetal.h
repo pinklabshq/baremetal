@@ -93,5 +93,6 @@
 #include <baremetal/voronoi.h>
 #include <baremetal/tns.h>
 #include <baremetal/bigint.h>
+#include <baremetal/coding.h>
 
 #endif
