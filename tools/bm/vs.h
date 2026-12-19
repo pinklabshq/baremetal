@@ -816,4 +816,16 @@ bm_status vs_dg_prepare(const vs_request *request, vs_pair *pair,
 bm_status vs_bem_prepare(const vs_request *request, vs_pair *pair,
                          char *message, size_t message_size);
 
+// Whole-machine baremetal atmospheric and ocean geophysical fluid dynamics
+// cases (HETERO forward and inverse normalized associated-Legendre spherical-
+// harmonic transforms, single-CB rotating-sphere pseudospectral shallow-water
+// RK4 integration, HETERO 3D semi-Lagrangian tricubic advection with Bermejo-
+// Staniforth quasi-monotone clipping, single-CB 3D hydrostatic baroclinic
+// primitive-equation C-grid + vertical Thomas tridiagonal stepper, and HETERO
+// Local Ensemble Transform Kalman Filter data assimilation) raced head to head
+// against Apple MPSGraph (L1/L0/exL1/exL0 + .ev), Accelerate (vDSP_fft_zipt,
+// cblas_sgemm, $NEWLAPACK ssyevd_/ssyev_), and zero-malloc 10-core GCD.
+bm_status vs_gfd_prepare(const vs_request *request, vs_pair *pair,
+                         char *message, size_t message_size);
+
 #endif

@@ -572,6 +572,13 @@ typedef struct vs_case {
 #define BEM_FMM_SIZES "16384 32768 65536 131072"
 #define BEM_SOLVE_SIZES "2048x30 4096x30 8192x30 16384x30"
 #define BEM_EVAL_SIZES "16384x8192 32768x16384 65536x16384 65536x32768"
+#define GFD_SHT_SIZES "256x16 512x16 512x32 1024x8"
+#define GFD_SWE_SIZES "128x8 256x8 256x16 512x4"
+#define GFD_SEMILAG_SIZES                                                      \
+    "64x128x128x4 64x256x256x4 128x256x256x2 128x256x256x4"
+#define GFD_BAROCLINIC_SIZES                                                   \
+    "32x128x128x8 32x256x256x8 64x256x256x4 64x256x256x8"
+#define GFD_LETKF_SIZES "8192x32x64 16384x32x64 32768x32x64 16384x64x64"
 
 // One line per case. A case on another device brings its own prepare.
 static const vs_case cases[] = {
@@ -3007,6 +3014,42 @@ static const vs_case cases[] = {
      "the pre-assembled kernel, vForce + 10-core GCD, and 10-core GCD",
      "bm_gpu_bem_eval_field_f32 (HETERO Metal + 10-core NEON targets)",
      BEM_EVAL_SIZES, "4096x2048", vs_bem_prepare},
+    // Whole-machine baremetal atmospheric & ocean geophysical fluid dynamics
+    // engine (forward/inverse Gauss-Legendre SHT, rotating-sphere spectral SWE,
+    // 3D semi-Lagrangian tricubic advection, 3D hydrostatic baroclinic C-grid
+    // primitive equations + vertical Thomas solve, and LETKF data assimilation)
+    // raced against Apple MPSGraph (L1/L0/exL1/exL0 + .ev), Accelerate
+    // (vDSP_fft_zipt, cblas_sgemm, $NEWLAPACK ssyevd_/ssyev_), and 10-core GCD.
+    {"gfd.hetero.sht_fwd.f32",
+     "fastest passing single-device baseline (MPSGraph FFT+GEMM + .ev and "
+     "10-core Accelerate vDSP_fft_zipt+cblas_sgemm)",
+     "bm_gpu_gfd_sht_fwd_f32 (HETERO Metal MMA + 10-core NEON SHT)",
+     GFD_SHT_SIZES, "32x4", vs_gfd_prepare},
+    {"gfd.hetero.sht_inv.f32",
+     "fastest passing single-device baseline (MPSGraph GEMM+FFT + .ev and "
+     "10-core Accelerate cblas_sgemm+vDSP_fft_zipt)",
+     "bm_gpu_gfd_sht_inv_f32 (HETERO Metal MMA + 10-core NEON SHT)",
+     GFD_SHT_SIZES, "32x4", vs_gfd_prepare},
+    {"gpu.gfd.swe_step.f32",
+     "fastest passing of MPSGraph spectral RK4 (exL1/exL0 + .ev) and 10-core "
+     "Accelerate vDSP_fft_zipt+cblas_sgemm",
+     "bm_gpu_gfd_swe_step_f32 (single-CB Metal spectral SWE RK4)",
+     GFD_SWE_SIZES, "32x2", vs_gfd_prepare},
+    {"gfd.hetero.semilag.f32",
+     "fastest passing single-device baseline (MPSGraph tricubic + .ev and "
+     "zero-malloc 10-core GCD)",
+     "bm_gpu_gfd_semilag_f32 (HETERO Metal + 10-core NEON QM tricubic)",
+     GFD_SEMILAG_SIZES, "8x16x16x2", vs_gfd_prepare},
+    {"gpu.gfd.baroclinic_step.f32",
+     "fastest passing of MPSGraph C-grid+GEMM (L1/L0/exL1/exL0 + .ev) and "
+     "zero-malloc 10-core GCD",
+     "bm_gpu_gfd_baroclinic_step_f32 (single-CB Metal C-grid + Thomas)",
+     GFD_BAROCLINIC_SIZES, "8x16x16x2", vs_gfd_prepare},
+    {"gfd.hetero.letkf.f32",
+     "fastest passing of 10-core Accelerate cblas_sgemm + $NEWLAPACK "
+     "(ssyevd_/ssyev_) and 1T Accelerate",
+     "bm_gpu_gfd_letkf_f32 (HETERO TG-SRAM GPU + 10-core NEON)",
+     GFD_LETKF_SIZES, "256x16x16", vs_gfd_prepare},
 };
 
 #define CASE_COUNT (sizeof cases / sizeof cases[0])
