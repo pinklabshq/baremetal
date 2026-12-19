@@ -88,5 +88,6 @@
 #include <baremetal/dg.h>
 #include <baremetal/bem.h>
 #include <baremetal/gfd.h>
+#include <baremetal/circuit.h>
 
 #endif
