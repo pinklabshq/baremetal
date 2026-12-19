@@ -326,7 +326,8 @@ if(NOT CMAKE_C_FLAGS MATCHES "-fsanitize" AND NOT BM_SANITIZE)
             $<TARGET_FILE:test_plasma> $<TARGET_FILE:test_lp>
             $<TARGET_FILE:test_transport> $<TARGET_FILE:test_mhd>
             $<TARGET_FILE:test_sar> $<TARGET_FILE:test_optics>
-            $<TARGET_FILE:test_dg>)
+            $<TARGET_FILE:test_dg>
+            $<TARGET_FILE:test_bem>)
   set_tests_properties(sme_streaming_only PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 # The listings under tests/sme say the check itself works: it must reject SVE
@@ -1917,3 +1918,17 @@ target_link_libraries(test_dg PRIVATE
   "-framework Foundation")
 add_test(NAME dg_hw COMMAND test_dg hw)
 set_tests_properties(dg_hw PROPERTIES LABELS hw TIMEOUT 600)
+
+# test_bem checks the BEM engine against a pure-double reference of the same
+# panel rule, Green and solid-angle identities, capacitance, Mie series, and
+# Coulomb decay; bem_hw adds GPU and HETERO parity, private-buffer rules,
+# single-CB encoders at off4 with 0xA5 guards, status priority, extreme and
+# adaptive splits, and 4 concurrent callers on one handle.
+bm_add_test(test_bem SOURCES test_bem.m)
+target_compile_options(test_bem PRIVATE
+  $<$<COMPILE_LANGUAGE:OBJC>:-fobjc-arc>)
+target_link_libraries(test_bem PRIVATE
+  "-framework Metal"
+  "-framework Foundation")
+add_test(NAME bem_hw COMMAND test_bem hw)
+set_tests_properties(bem_hw PROPERTIES LABELS hw TIMEOUT 300)
