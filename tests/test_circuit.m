@@ -1436,6 +1436,49 @@ static void test_cpu_errors_and_tsan(void)
               BM_ERR_NONFINITE,
           "CPU dev NONFINITE > RANGE");
 
+    // Extreme subnormal-safe MOSFET u_sub = 1e-35f (no 0/0 NaN in w_ch) and
+    // FLT_MAX-scale real LU (2^127 pivot where 1/pivot is subnormal).
+    {
+        uint32_t mty[8];
+        float mv[8 * 4], mm[8 * 8], mo[8 * 8];
+        for (uint32_t i = 0u; i < 8u; i++) {
+            mty[i] = (i < 4u) ? BM_CIRCUIT_DEV_NMOS : BM_CIRCUIT_DEV_PMOS;
+            const float s = (i < 4u) ? 1.0f : -1.0f;
+            mv[i * 4 + 0] = -s * 1.0f; // deep cutoff: qf == qr == 0
+            mv[i * 4 + 1] = s * 0.5f;
+            mv[i * 4 + 2] = 0.0f;
+            mv[i * 4 + 3] = 0.0f;
+            float *p = mm + i * 8u;
+            p[0] = 3e-4f; p[1] = 0.5f; p[2] = 0.05f; p[3] = 0.3f;
+            p[4] = 0.7f; p[5] = 1.0e-35f; p[6] = 1.0e-13f; p[7] = 1e-12f;
+        }
+        bm_circuit_device_params mdp = {8u, 0u, 0u};
+        CHECK(bm_cpu_circuit_device_eval_f32(mty, mv, mm, mo, &mdp, NULL) == BM_OK,
+              "CPU MOSFET tiny u_sub=1e-35");
+        for (uint32_t i = 0u; i < 8u; i++) {
+            CHECK(isfinite(mo[i * 8u + 4]) && isfinite(mo[i * 8u + 5]) &&
+                      fabsf(mo[i * 8u + 6] - 1.0e-13f) < 1e-19f,
+                  "CPU MOSFET tiny u_sub Meyer caps i=%u", i);
+        }
+        const float P = ldexpf(1.0f, 127);
+        const float H = ldexpf(1.0f, 126);
+        const float Q = P + H;
+        float G[16] = {0}, I0[4], vo[4];
+        for (uint32_t r = 0u; r < 4u; r++) {
+            G[r * 4u + r] = P;
+            if (r > 0u) G[r * 4u + 0u] = H;
+            I0[r] = (r == 0u) ? P : Q;
+        }
+        bm_circuit_dc_params dcp = {1u, 4u, 0u, 4u, 10u, 1e-5f, 1e-5f, 2.0f, 1u, 0u};
+        CHECK(bm_cpu_circuit_dc_solve_f32(G, I0, NULL, NULL, NULL, vo, &dcp,
+                                          NULL) == BM_OK,
+              "CPU DC 2^127 pivot LU");
+        for (uint32_t r = 0u; r < 4u; r++) {
+            CHECK(fabsf(vo[r] - 1.0f) < 1e-5f, "CPU DC 2^127 v[%u]=%.6f", r,
+                  vo[r]);
+        }
+    }
+
     // 4-thread concurrent CPU TSan stress.
     pthread_t th[4];
     cpu_tsan_arg args[4];
@@ -2050,6 +2093,137 @@ static void test_hw_private_and_errors(id<MTLDevice> dev, id<MTLCommandQueue> q)
                                              (__bridge void *)ob, &dp, NULL) == BM_ERR_NONFINITE,
               "HET cross-split GPU=NF CPU=RANGE -> NF");
         bm_gpu_circuit_set_split(ehet, 0.0f);
+    }
+
+    // 4. Tiny u_sub MOSFET (no 0/0 NaN), 2^127 pivot LU (no G16 FTZ zeroing),
+    //    and BM_CIRCUIT_FLAG_PNJLIM transient parity across ALL 4 MNA tiers!
+    {
+        // (a) Tiny u_sub = 1e-35f on GPU & HETERO
+        const uint32_t N = 16u;
+        id<MTLBuffer> tb = mk_sh(dev, N * 4u), vb = mk_sh(dev, N * 16u),
+                      mb = mk_sh(dev, N * 32u), og = mk_sh(dev, N * 32u);
+        uint32_t *ty = (uint32_t *)tb.contents;
+        float *vv = (float *)vb.contents, *mm = (float *)mb.contents;
+        for (uint32_t i = 0u; i < N; i++) {
+            ty[i] = (i & 1u) ? BM_CIRCUIT_DEV_PMOS : BM_CIRCUIT_DEV_NMOS;
+            const float s = (i & 1u) ? -1.0f : 1.0f;
+            vv[i * 4 + 0] = -s * 1.0f;
+            vv[i * 4 + 1] = s * 0.5f;
+            vv[i * 4 + 2] = 0.0f;
+            vv[i * 4 + 3] = 0.0f;
+            float *p = mm + i * 8u;
+            p[0] = 3e-4f; p[1] = 0.5f; p[2] = 0.05f; p[3] = 0.3f;
+            p[4] = 0.7f; p[5] = 1.0e-35f; p[6] = 1.0e-13f; p[7] = 1e-12f;
+        }
+        bm_circuit_device_params dp = {N, 0u, 0u};
+        CHECK(bm_gpu_circuit_device_eval_f32(egpu, (__bridge void *)tb,
+                                             (__bridge void *)vb,
+                                             (__bridge void *)mb,
+                                             (__bridge void *)og, &dp, NULL) == BM_OK,
+              "GPU MOSFET tiny u_sub=1e-35");
+        const float *go = (const float *)og.contents;
+        for (uint32_t i = 0u; i < N; i++) {
+            CHECK(isfinite(go[i * 8u + 4]) && isfinite(go[i * 8u + 5]) &&
+                      fabsf(go[i * 8u + 6] - 1.0e-13f) < 1e-19f,
+                  "GPU MOSFET tiny u_sub Meyer caps i=%u", i);
+        }
+
+        // (b) 2^127 pivot LU (1/pivot = 2^-127 subnormal!) across all 4 tiers:
+        //     sg16 (n=4), sg24 (n=20), sg32 (n=28), tg48 (n=40)
+        const uint32_t tiers[4] = {4u, 20u, 28u, 40u};
+        const float P = ldexpf(1.0f, 127);
+        const float H = ldexpf(1.0f, 126);
+        const float Q = P + H;
+        for (int ti = 0; ti < 4; ti++) {
+            const uint32_t n = tiers[ti];
+            id<MTLBuffer> gb = mk_sh(dev, n * n * 4u);
+            id<MTLBuffer> ib = mk_sh(dev, n * 4u);
+            id<MTLBuffer> vg = mk_sh(dev, n * 4u);
+            memset(gb.contents, 0, n * n * 4u);
+            float *gp = (float *)gb.contents, *ip = (float *)ib.contents;
+            for (uint32_t r = 0u; r < n; r++) {
+                gp[r * n + r] = P;
+                if (r > 0u) gp[r * n + 0u] = H;
+                ip[r] = (r == 0u) ? P : Q;
+            }
+            bm_circuit_dc_params dcp = {1u, n, 0u, n, 10u, 1e-5f, 1e-5f, 2.0f, 0u, 0u};
+            CHECK(bm_gpu_circuit_dc_solve_f32(egpu, (__bridge void *)gb,
+                                              (__bridge void *)ib, NULL, NULL,
+                                              NULL, (__bridge void *)vg, &dcp,
+                                              NULL) == BM_OK,
+                  "GPU DC 2^127 pivot n=%u", n);
+            const float *vo = (const float *)vg.contents;
+            for (uint32_t r = 0u; r < n; r++) {
+                CHECK(fabsf(vo[r] - 1.0f) < 1e-5f,
+                      "GPU DC 2^127 n=%u v[%u]=%.6f", n, r, vo[r]);
+            }
+
+            // (c) Transient with BM_CIRCUIT_FLAG_PNJLIM (diodes + NPN BJTs) across all 4 tiers!
+            const uint32_t nc = 8u, nnl = 4u, steps = 8u;
+            id<MTLBuffer> tg = mk_sh(dev, nc * n * n * 4u);
+            id<MTLBuffer> tc = mk_sh(dev, nc * n * n * 4u);
+            id<MTLBuffer> ti_b = mk_sh(dev, nc * n * 4u);
+            id<MTLBuffer> tt = mk_sh(dev, nnl * sizeof(bm_circuit_nl_topo));
+            id<MTLBuffer> tp = mk_sh(dev, nc * nnl * 32u);
+            id<MTLBuffer> tx0 = mk_sh(dev, nc * n * 4u);
+            id<MTLBuffer> txc = mk_sh(dev, nc * n * 4u);
+            id<MTLBuffer> txg = mk_sh(dev, nc * n * 4u);
+            id<MTLBuffer> txh = mk_sh(dev, nc * n * 4u);
+            build_pvt_batch(nc, n, nnl, 0x941100ull + (uint64_t)ti,
+                            (float *)tg.contents, (float *)tc.contents,
+                            (float *)ti_b.contents,
+                            (bm_circuit_nl_topo *)tt.contents,
+                            (float *)tp.contents);
+            // Make device 0 a stiff forward-biased diode and device 1 an NPN BJT.
+            bm_circuit_nl_topo *top = (bm_circuit_nl_topo *)tt.contents;
+            top[0] = (bm_circuit_nl_topo){BM_CIRCUIT_DEV_DIODE, 0, 1, -1, -1};
+            top[1] = (bm_circuit_nl_topo){BM_CIRCUIT_DEV_NPN, 0, 1, 2, -1};
+            for (uint32_t c = 0u; c < nc; c++) {
+                float *md = (float *)tp.contents + (size_t)c * nnl * 8u;
+                md[0] = 1e-13f; md[1] = 0.02585f; md[2] = 1e-9f; md[3] = 0.85f;
+                md[4] = 0.0f;   md[5] = 0.7f;     md[6] = 0.5f;  md[7] = 0.0f;
+                float *mb_ = md + 8u;
+                mb_[0] = 1e-14f; mb_[1] = 100.0f; mb_[2] = 2.0f; mb_[3] = 0.02585f;
+                mb_[4] = 60.0f;  mb_[5] = 0.85f;  mb_[6] = 1e-9f; mb_[7] = 0.0f;
+            }
+            memset(tx0.contents, 0, nc * n * 4u);
+            bm_circuit_transient_params trp = {
+                nc, n, nnl, steps, BM_CIRCUIT_INTEG_TRBDF2, 1e-2f, 0.0f, 0.0f,
+                30u, 1e-5f, 1e-5f, 2.0f, 1u, 0u,
+                BM_CIRCUIT_FLAG_SHARED_TOPO | BM_CIRCUIT_FLAG_PNJLIM};
+            bm_circuit_info ic, ig, ih;
+            CHECK(bm_gpu_circuit_transient_f32(
+                      ecpu, (__bridge void *)tg, (__bridge void *)tc,
+                      (__bridge void *)ti_b, NULL, (__bridge void *)tt,
+                      (__bridge void *)tp, (__bridge void *)tx0,
+                      (__bridge void *)txc, NULL, &trp, &ic) == BM_OK,
+                  "tr PNJLIM CPU n=%u", n);
+            CHECK(bm_gpu_circuit_transient_f32(
+                      egpu, (__bridge void *)tg, (__bridge void *)tc,
+                      (__bridge void *)ti_b, NULL, (__bridge void *)tt,
+                      (__bridge void *)tp, (__bridge void *)tx0,
+                      (__bridge void *)txg, NULL, &trp, &ig) == BM_OK,
+                  "tr PNJLIM GPU n=%u", n);
+            CHECK(bm_gpu_circuit_transient_f32(
+                      ehet, (__bridge void *)tg, (__bridge void *)tc,
+                      (__bridge void *)ti_b, NULL, (__bridge void *)tt,
+                      (__bridge void *)tp, (__bridge void *)tx0,
+                      (__bridge void *)txh, NULL, &trp, &ih) == BM_OK,
+                  "tr PNJLIM HET n=%u", n);
+            CHECK(ig.converged_count == nc && ic.converged_count == nc &&
+                      ih.converged_count == nc,
+                  "tr PNJLIM conv n=%u (%u/%u/%u)", n, ic.converged_count,
+                  ig.converged_count, ih.converged_count);
+            CHECK(rel_l2_ff((const float *)txg.contents,
+                            (const float *)txc.contents, nc * n) < 1e-4 &&
+                      rel_l2_ff((const float *)txh.contents,
+                                (const float *)txc.contents, nc * n) < 1e-4,
+                  "tr PNJLIM parity n=%u gpu=%.3e het=%.3e", n,
+                  rel_l2_ff((const float *)txg.contents,
+                            (const float *)txc.contents, nc * n),
+                  rel_l2_ff((const float *)txh.contents,
+                            (const float *)txc.contents, nc * n));
+        }
     }
 
     bm_gpu_circuit_free(egpu);

@@ -503,14 +503,11 @@ static inline uint32_t eval_one_device(uint32_t type, const float v[4],
         const float gds = sc_g * dir * clm + ispec * id_diff * dclm + gmin;
         const float gmb = -gm * dvth_dvbs;
 
-        const float u2 = 2.0f * u_sub;
-        const float a = u2 * qf;
-        const float b = u2 * qr;
-        const float ab = a + b;
-        const float ab2 = ab * ab;
-        const float w_ch = ab2 / (ab2 + u2 * u2);
-        const float ra = (ab > 1.0e-30f) ? (a / ab) : 0.5f;
-        const float rb_m = (ab > 1.0e-30f) ? (b / ab) : 0.5f;
+        const float qsum = qf + qr;
+        const float w_ch =
+            (qsum > 1.0e18f) ? 1.0f : ((qsum * qsum) / (qsum * qsum + 1.0f));
+        const float ra = (qsum > 1.0e-30f) ? (qf / qsum) : 0.5f;
+        const float rb_m = (qsum > 1.0e-30f) ? (qr / qsum) : 0.5f;
         const float cgs = w_ch * (2.0f / 3.0f) * cox * (1.0f - rb_m * rb_m);
         const float cgd = w_ch * (2.0f / 3.0f) * cox * (1.0f - ra * ra);
         const float cgb = (1.0f - w_ch) * cox;
@@ -735,6 +732,7 @@ static void dev_eval_part(void *vctx, uint32_t idx)
                               vandq_u32(vcltq_f32(cox, lim),
                                         vcltq_f32(gmin, lim))));
             ok = vandq_u32(ok, vcgtq_f32(phi2, vdupq_n_f32(1.0e-15f)));
+            ok = vandq_u32(ok, vcgtq_f32(u_sub, vdupq_n_f32(1.0e-15f)));
             if (vminvq_u32(ok) != 0u) {
                 const float32x4_t sv =
                     vdupq_n_f32(t0 == BM_CIRCUIT_DEV_NMOS ? 1.0f : -1.0f);
@@ -805,21 +803,19 @@ static void dev_eval_part(void *vctx, uint32_t idx)
                     vmulq_f32(ispec, id_diff), dclm);
                 const float32x4_t gmb = vnegq_f32(vmulq_f32(gm, dvth));
 
-                const float32x4_t u2 = vmulq_f32(vdupq_n_f32(2.0f), u_sub);
-                const float32x4_t a = vmulq_f32(u2, qf);
-                const float32x4_t b = vmulq_f32(u2, qr);
-                const float32x4_t ab = vaddq_f32(a, b);
-                const float32x4_t ab2 = vmulq_f32(ab, ab);
+                const float32x4_t one = vdupq_n_f32(1.0f);
+                const float32x4_t qsum = vaddq_f32(qf, qr);
+                const float32x4_t q2 = vmulq_f32(qsum, qsum);
+                const uint32x4_t q_hi = vcgtq_f32(qsum, vdupq_n_f32(1.0e18f));
                 const float32x4_t w_ch =
-                    vdivq_f32(ab2, vfmaq_f32(ab2, u2, u2));
-                const uint32x4_t ab_gt = vcgtq_f32(ab, vdupq_n_f32(1.0e-30f));
-                const float32x4_t ra = vbslq_f32(ab_gt, vdivq_f32(a, ab),
+                    vbslq_f32(q_hi, one, vdivq_f32(q2, vaddq_f32(q2, one)));
+                const uint32x4_t q_gt = vcgtq_f32(qsum, vdupq_n_f32(1.0e-30f));
+                const float32x4_t ra = vbslq_f32(q_gt, vdivq_f32(qf, qsum),
                                                  vdupq_n_f32(0.5f));
-                const float32x4_t rbm = vbslq_f32(ab_gt, vdivq_f32(b, ab),
+                const float32x4_t rbm = vbslq_f32(q_gt, vdivq_f32(qr, qsum),
                                                   vdupq_n_f32(0.5f));
                 const float32x4_t c23 =
                     vmulq_f32(vdupq_n_f32(2.0f / 3.0f), vmulq_f32(w_ch, cox));
-                const float32x4_t one = vdupq_n_f32(1.0f);
                 const float32x4_t cgs =
                     vmulq_f32(c23, vfmsq_f32(one, rbm, rbm));
                 const float32x4_t cgd =
@@ -995,12 +991,10 @@ static uint32_t lu_solve_real(float *A, float *rhs, float *x, uint32_t n)
             rhs[piv] = tb;
         }
         const float diag = A[k * n + k];
-        const float inv_d = 1.0f / diag;
-        if (!isfinite(inv_d)) return 1u;
         const float *rk = A + k * n;
         for (uint32_t i = k + 1u; i < n; i++) {
             float *ri = A + i * n;
-            const float mult = ri[k] * inv_d;
+            const float mult = ri[k] / diag;
             if (!isfinite(mult)) return 1u;
             ri[k] = mult;
             uint32_t j = k + 1u;
@@ -1056,12 +1050,11 @@ static uint32_t lu_factor_real(float *A, uint32_t *perm, uint32_t n)
                 rp[j] = t;
             }
         }
-        const float inv_d = 1.0f / A[k * n + k];
-        if (!isfinite(inv_d)) return 1u;
+        const float diag = A[k * n + k];
         const float *rk = A + k * n;
         for (uint32_t i = k + 1u; i < n; i++) {
             float *ri = A + i * n;
-            const float mult = ri[k] * inv_d;
+            const float mult = ri[k] / diag;
             if (!isfinite(mult)) return 1u;
             ri[k] = mult;
             uint32_t j = k + 1u;
@@ -1959,8 +1952,13 @@ static void transient_part(void *vctx, uint32_t idx)
                     const float *ci = C + i * n;
                     float sq = 0.0f;
                     for (uint32_t j = 0u; j < n; j++) sq += ci[j] * xg[j];
+                    if (!isfinite(sq)) {
+                        c_eb = 1u;
+                        break;
+                    }
                     qg[i] = sq;
                 }
+                if (c_eb != 0u) break;
 
                 // Stage 2: BDF2 to t_{n + 1}
                 const float s1 =

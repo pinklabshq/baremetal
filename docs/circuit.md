@@ -22,11 +22,12 @@ on both at once (`BM_CIRCUIT_CPU`, `BM_CIRCUIT_GPU`, `BM_CIRCUIT_AUTO`,
 
 ### Semiconductor Device Physics
 
-`bm_circuit_device_eval_f32` evaluates heterogeneous batches of five device
-types (`BM_CIRCUIT_DEV_DIODE`, `BM_CIRCUIT_DEV_NMOS`, `BM_CIRCUIT_DEV_PMOS`,
-`BM_CIRCUIT_DEV_NPN`, `BM_CIRCUIT_DEV_PNP`) with 4 terminal voltages and 8
-model parameters per device, returning 8 currents, conductances, and Meyer or
-depletion capacitances per device:
+`bm_cpu_circuit_device_eval_f32` and `bm_gpu_circuit_device_eval_f32` evaluate
+heterogeneous batches of five device types (`BM_CIRCUIT_DEV_DIODE`,
+`BM_CIRCUIT_DEV_NMOS`, `BM_CIRCUIT_DEV_PMOS`, `BM_CIRCUIT_DEV_NPN`,
+`BM_CIRCUIT_DEV_PNP`) with 4 terminal voltages and 8 model parameters per
+device, returning 8 currents, conductances, and Meyer or depletion capacitances
+per device:
 
 - **Shockley PN diode**: exponential forward conduction up to
   $V_{\max} / (n V_T)$ (capped at 60) with $C^1$-continuous linear tangent
@@ -62,7 +63,7 @@ depletion capacitances per device:
   $\mathbf{C}_c \dot{\mathbf{x}}_c + \mathbf{G}_c \mathbf{x}_c +
   \mathbf{f}_{\text{nl},c}(\mathbf{x}_c) = \mathbf{u}_{\text{dc},c} +
   \mathbf{u}_{\text{ac},c}\sin(\omega t + \phi)$ over $N_{\text{steps}} \in
-  [1, 512]$ steps using either Bank's L-stable 2nd-order TR-BDF2
+  [1, 4096]$ steps using either Bank's L-stable 2nd-order TR-BDF2
   ($\gamma = 2 - \sqrt{2}$, trapezoidal stage to $t + \gamma h$ followed by
   BDF2 stage to $t + h$, both sharing the identical Jacobian coefficient
   $\alpha_c = (2 - \gamma) / ((1 - \gamma) h) = (2 + \sqrt{2})/h$) or

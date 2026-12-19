@@ -1486,7 +1486,10 @@ static void base_dc(cvs_state *st, int use_lapack)
                 if (it == max_it) break;
                 const int ok = use_lapack ? solve_lapack_sgesv(J, A_cm, dv, ip, n)
                                           : solve_lu_f(J, dv, n);
-                if (!ok) break;
+                if (!ok) {
+                    v[0] = NAN;
+                    break;
+                }
                 float dvmax = 0.0f;
                 for (uint32_t r = 0u; r < n; r++) dvmax = fmaxf(dvmax, fabsf(dv[r]));
                 float alpha = dvmax > vstep ? (vstep / dvmax) : 1.0f;
@@ -1594,7 +1597,10 @@ static void base_transient(cvs_state *st, int use_lapack)
                         if (it == max_it) break;
                         const int ok = use_lapack ? solve_lapack_sgesv(J, A_cm, dv, ip, n)
                                                   : solve_lu_f(J, dv, n);
-                        if (!ok) break;
+                        if (!ok) {
+                            x[0] = NAN;
+                            break;
+                        }
                         float dvmax = 0.0f;
                         for (uint32_t r = 0u; r < n; r++) dvmax = fmaxf(dvmax, fabsf(dv[r]));
                         const float alpha = dvmax > vstep ? (vstep / dvmax) : 1.0f;
@@ -1735,13 +1741,14 @@ static void base_ac(cvs_state *st, int use_lapack)
                 __LAPACK_int ln = (__LAPACK_int)n, nrhs = 1, info = 0;
                 cgesv_(&ln, &nrhs, (__LAPACK_float_complex *)A, &ln, ip,
                        (__LAPACK_float_complex *)b, &ln, &info);
+                if (info != 0) b[0] = NAN;
             } else {
                 for (uint32_t i = 0u; i < nn; i++) {
                     A[2u * i] = G[i];
                     A[2u * i + 1u] = om * C[i];
                 }
                 memcpy(b, Isrc, sizeof(float) * 2u * n);
-                solve_clu_f(A, b, n);
+                if (!solve_clu_f(A, b, n)) b[0] = NAN;
             }
             memcpy(v_all + idx * 2u * n, b, sizeof(float) * 2u * n);
             const float pr = b[2u * probe], pi = b[2u * probe + 1u];
