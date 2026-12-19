@@ -479,8 +479,9 @@ bm_status bm_gfd_gauss_legendre_f32(uint32_t n_lat, float *mu_out,
 // tables and log2_cm double-float table so GPU & CPU share identical quadrature.
 __attribute__((visibility("hidden"))) bm_status
 bm_gfd_build_sht_gpu_tables(uint32_t n_lat, uint32_t l_max, float *mu_out,
-                            float *w_out, float *inv_sin2_out,
-                            float *log2_sin_df_out, float *log2_cm_df_out)
+                            float *mu_df_out, float *w_out,
+                            float *inv_sin2_out, float *log2_sin_df_out,
+                            float *log2_cm_df_out)
 {
     if (n_lat < 1u || n_lat > BM_GFD_MAX_NLAT || l_max > BM_GFD_MAX_LMAX) {
         return BM_ERR_ARG;
@@ -493,12 +494,17 @@ bm_gfd_build_sht_gpu_tables(uint32_t n_lat, uint32_t l_max, float *mu_out,
     if (e == NULL) compute_gauss_legendre_raw(n_lat, mu_loc, w_loc);
 
     for (uint32_t j = 0u; j < n_lat; j++) {
-        double s2 = 1.0 - mu_p[j] * mu_p[j];
+        double mj = mu_p[j];
+        float mhi = (float)mj;
+        float mlo = (float)(mj - (double)mhi);
+        double s2 = 1.0 - mj * mj;
         if (s2 < 1e-300) s2 = 1e-300;
         double ls = log2(sqrt(s2));
         float hi = (float)ls;
         float lo = (float)(ls - (double)hi);
-        mu_out[j] = (float)mu_p[j];
+        mu_out[j] = mhi;
+        mu_df_out[2u * j + 0u] = mhi;
+        mu_df_out[2u * j + 1u] = mlo;
         w_out[j] = (float)w_p[j];
         inv_sin2_out[j] = (float)(1.0 / s2);
         log2_sin_df_out[2u * j + 0u] = hi;
@@ -699,31 +705,31 @@ static void fft_c2c_4x_neon(uint32_t n, int dir, const gfd_fft_tw *tw,
 // Exponent-Rescaled Normalized Associated-Legendre Recurrence (Zero Underflow)
 // ---------------------------------------------------------------------------
 
-// Computes exact normalized P_m^m(mu_j) in exponent-rescaled form:
+// Computes exact normalized P_m^m(mu_j) in exponent-rescaled double form:
 // value = mant * 2^(64 * exp), with mant in [2^-32, 2^32).
-static inline void legendre_seed_pmm(uint32_t m, double log2_sin_j,
-                                     const double *log2_cm, float *mant_out,
-                                     int32_t *exp_out)
+static inline void legendre_seed_pmm_d(uint32_t m, double log2_sin_j,
+                                       const double *log2_cm, double *mant_out,
+                                       int32_t *exp_out)
 {
     double lg = log2_cm[m] + (double)m * log2_sin_j;
     int32_t e = (int32_t)floor((lg + 32.0) * (1.0 / 64.0));
     double frac = lg - 64.0 * (double)e;
-    *mant_out = (float)exp2(frac);
+    *mant_out = exp2(frac);
     *exp_out = e;
 }
 
-static inline float legendre_unscale(float v, int32_t e)
+static inline float legendre_unscale_d(double v, int32_t e)
 {
-    if (e == 0) return v;
-    if (e == -1) return v * GFD_INV_SCALE_F;
-    if (e == 1) return v * GFD_SCALE_F;
+    if (e == 0) return (float)v;
+    if (e == -1) return (float)(v * GFD_INV_SCALE_D);
+    if (e == 1) return (float)(v * GFD_SCALE_D);
     return 0.0f;
 }
 
-// Precomputes recurrence coefficients a_l^m, b_l^m, and eps_l^m for a given m
-// and l = m..l_max+1.
-static void build_m_recurrence(uint32_t m, uint32_t l_max, float *a_lm,
-                               float *b_lm, float *eps_lm)
+// Precomputes exact double recurrence coefficients a_l^m, b_l^m, and eps_l^m
+// for a given m and l = m..l_max+1.
+static void build_m_recurrence_d(uint32_t m, uint32_t l_max, double *a_lm,
+                                 double *b_lm, double *eps_lm)
 {
     double md = (double)m;
     double m2 = md * md;
@@ -732,21 +738,21 @@ static void build_m_recurrence(uint32_t m, uint32_t l_max, float *a_lm,
         double l2 = ld * ld;
         uint32_t k = l - m;
         if (l == m) {
-            eps_lm[k] = 0.0f;
-            a_lm[k] = 0.0f;
-            b_lm[k] = 0.0f;
+            eps_lm[k] = 0.0;
+            a_lm[k] = 0.0;
+            b_lm[k] = 0.0;
         } else {
             double num = l2 - m2;
             double den = 4.0 * l2 - 1.0;
-            eps_lm[k] = (float)sqrt(num / den);
-            a_lm[k] = (float)sqrt(den / num);
+            eps_lm[k] = sqrt(num / den);
+            a_lm[k] = sqrt(den / num);
             if (l >= m + 2u) {
                 double lm1 = ld - 1.0;
                 double b2 = ((2.0 * ld + 1.0) * (lm1 * lm1 - m2)) /
                             ((2.0 * ld - 3.0) * num);
-                b_lm[k] = (float)sqrt(b2);
+                b_lm[k] = sqrt(b2);
             } else {
-                b_lm[k] = 0.0f;
+                b_lm[k] = 0.0;
             }
         }
     }
@@ -764,7 +770,8 @@ typedef struct sht_fwd_ctx {
     const float *grid_in;
     float *alm_out;
     // Transposed weighted equatorial-parity Fourier scratch:
-    // fe[(m * n_half + j) * 2 * b_cnt + 2*bi + {0,1}]
+    // fe[((m * cols) + col) * n_half + j], contiguous along latitude j for
+    // full 4-wide NEON even when b_cnt == 1!
     float *fe;
     float *fo;
     uint32_t b_start;
@@ -777,7 +784,7 @@ typedef struct sht_fwd_ctx {
 } sht_fwd_ctx;
 
 // Stage 1: Fused North/South equatorial parity split + packed C2C longitude FFT
-// + weighted transpose into [m, j, 2*b_cnt].
+// + weighted transpose into [m, 2*b_cnt, n_half].
 static void sht_fwd_fft_part(void *vctx, uint32_t c, uint32_t chunks)
 {
     sht_fwd_ctx *ctx = (sht_fwd_ctx *)vctx;
@@ -787,6 +794,7 @@ static void sht_fwd_fft_part(void *vctx, uint32_t c, uint32_t chunks)
     const uint32_t l_max = d->l_max;
     const uint32_t n_half = ctx->n_half;
     const uint32_t b_cnt = ctx->b_cnt;
+    const uint32_t cols = b_cnt * 2u;
     const uint32_t total_jobs = b_cnt * n_half;
     const uint32_t j0 = (uint32_t)(((uint64_t)total_jobs * c) / chunks);
     const uint32_t j1 = (uint32_t)(((uint64_t)total_jobs * (c + 1u)) / chunks);
@@ -846,33 +854,32 @@ static void sht_fwd_fft_part(void *vctx, uint32_t c, uint32_t chunks)
 
         if (!bad_nf) {
             fft_c2c_4x_neon(n_lon, +1, ctx->tw, ar, ai, br, bi);
-            const size_t stride_m = (size_t)n_half * (size_t)b_cnt * 2u;
+            const size_t stride_m = (size_t)cols * (size_t)n_half;
             for (uint32_t v = 0u; v < take; v++) {
                 uint32_t bv = b_arr[v];
                 uint32_t lat = lat_arr[v];
-                const size_t jb_off = ((size_t)lat * b_cnt + bv) * 2u;
+                const size_t c_re = (size_t)(2u * bv + 0u) * n_half + lat;
+                const size_t c_im = (size_t)(2u * bv + 1u) * n_half + lat;
                 // m = 0: Z[0] = X[0] + i * Y[0], both purely real.
-                ctx->fe[jb_off + 0u] = ar[v];
-                ctx->fe[jb_off + 1u] = 0.0f;
-                ctx->fo[jb_off + 0u] = ai[v];
-                ctx->fo[jb_off + 1u] = 0.0f;
+                ctx->fe[c_re] = ar[v];
+                ctx->fe[c_im] = 0.0f;
+                ctx->fo[c_re] = ai[v];
+                ctx->fo[c_im] = 0.0f;
                 // m = 1..l_max: unpack Z[m] and Z[n_lon - m]
                 for (uint32_t m = 1u; m <= l_max; m++) {
                     const size_t p = (size_t)m * 4u + v;
                     const size_t q = (size_t)(n_lon - m) * 4u + v;
                     float zmr = ar[p], zmi = ai[p];
                     float zqr = ar[q], zqi = ai[q];
-                    // X[m] = 0.5 * (Z[m] + conj(Z[N-m]))
-                    // Y[m] = 0.5 * (-i) * (Z[m] - conj(Z[N-m]))
                     float xr = 0.5f * (zmr + zqr);
                     float xi = 0.5f * (zmi - zqi);
                     float yr = 0.5f * (zmi + zqi);
                     float yi = 0.5f * (zqr - zmr);
-                    size_t dst = (size_t)m * stride_m + jb_off;
-                    ctx->fe[dst + 0u] = xr;
-                    ctx->fe[dst + 1u] = xi;
-                    ctx->fo[dst + 0u] = yr;
-                    ctx->fo[dst + 1u] = yi;
+                    size_t base = (size_t)m * stride_m;
+                    ctx->fe[base + c_re] = xr;
+                    ctx->fe[base + c_im] = xi;
+                    ctx->fo[base + c_re] = yr;
+                    ctx->fo[base + c_im] = yi;
                 }
             }
         }
@@ -882,8 +889,9 @@ static void sht_fwd_fft_part(void *vctx, uint32_t c, uint32_t chunks)
     if (bad_nf) atomic_store_explicit(&ctx->nonfinite, 1, memory_order_relaxed);
 }
 
-// Stage 2: Forward Legendre transform across orders m with 4-wide NEON across
-// fields and equatorial parity splitting.
+// Stage 2: Forward Legendre transform across orders m with exact 53-bit double
+// recurrence (2-wide float64x2_t NEON) and 4x2 register-blocked 4-wide NEON
+// contractions along latitude j (full NEON even for b_cnt == 1!).
 static void sht_fwd_leg_part(void *vctx, uint32_t c, uint32_t chunks)
 {
     sht_fwd_ctx *ctx = (sht_fwd_ctx *)vctx;
@@ -896,156 +904,278 @@ static void sht_fwd_leg_part(void *vctx, uint32_t c, uint32_t chunks)
     const uint32_t b_cnt = ctx->b_cnt;
     const uint32_t cols = b_cnt * 2u;
     const uint64_t n_spec = bm_gfd_sht_n_spec(l_max);
-    const size_t stride_m = (size_t)n_half * (size_t)cols;
+    const size_t stride_m = (size_t)cols * (size_t)n_half;
 
-    float a_lm[BM_GFD_MAX_LMAX + 2u];
-    float b_lm[BM_GFD_MAX_LMAX + 2u];
-    float eps_lm[BM_GFD_MAX_LMAX + 2u];
-    float p_e[BM_GFD_MAX_NLAT];
-    float p_o[BM_GFD_MAX_NLAT];
-    float s_p0[BM_GFD_MAX_NLAT];
-    float s_p1[BM_GFD_MAX_NLAT];
+    double a_lm[BM_GFD_MAX_LMAX + 2u];
+    double b_lm[BM_GFD_MAX_LMAX + 2u];
+    double eps_lm[BM_GFD_MAX_LMAX + 2u];
+    double s_p0[BM_GFD_MAX_NLAT];
+    double s_p1[BM_GFD_MAX_NLAT];
     int32_t s_exp[BM_GFD_MAX_NLAT];
+    // 4 even + 4 odd degrees x n_half floats (max 4 * 512 * 4 = 8 KiB each -> L1!)
+    float pe_blk[4][BM_GFD_MAX_NLAT];
+    float po_blk[4][BM_GFD_MAX_NLAT];
 
-    // Cyclic striping of m balances triangular work O((L-m+1)*N_half) evenly.
     double loc_en = 0.0;
     double loc_ma = 0.0;
     int bad_nf = 0;
 
-    float *acc_e = (float *)malloc((size_t)cols * sizeof(float));
-    float *acc_o = (float *)malloc((size_t)cols * sizeof(float));
-    if (acc_e == NULL || acc_o == NULL) {
-        free(acc_e);
-        free(acc_o);
-        atomic_store_explicit(&ctx->nonfinite, 2, memory_order_relaxed);
-        return;
-    }
-
     for (uint32_t m = c; m <= l_max; m += chunks) {
-        build_m_recurrence(m, l_max, a_lm, b_lm, eps_lm);
+        build_m_recurrence_d(m, l_max, a_lm, b_lm, eps_lm);
         const float *fe_m = ctx->fe + (size_t)m * stride_m;
         const float *fo_m = ctx->fo + (size_t)m * stride_m;
         const uint64_t m_base = bm_gfd_sht_idx(l_max, m, m);
+        const double *mu_d = ctx->gl->mu;
 
-        // Seed P_m^m(mu_j) and P_{m+1}^m(mu_j) for all j in [0, n_half).
-        const float s_m1 = sqrtf((float)(2u * m + 3u));
+        // Seed P_m^m(mu_j) and P_{m+1}^m(mu_j) in double for all j in [0, n_half).
+        // Because sin(theta_j) increases monotonically with j, once s_exp[j] == 0
+        // all larger j also have s_exp == 0 -> branchless NEON tail [j_un, n_half)!
+        const double s_m1 = sqrt((double)(2u * m + 3u));
+        uint32_t j_un = 0u;
         for (uint32_t j = 0u; j < n_half; j++) {
-            float pm = 0.0f;
+            double pm = 0.0;
             int32_t ex = 0;
-            legendre_seed_pmm(m, ctx->gl->log2_sin[j], ctx->log2_cm, &pm, &ex);
-            s_p0[j] = pm;
-            s_p1[j] = s_m1 * ctx->gl->mu_f[j] * pm;
-            s_exp[j] = ex;
-            if (ex < 0 && (fabsf(s_p0[j]) >= 4.294967296e9f ||
-                           fabsf(s_p1[j]) >= 4.294967296e9f)) {
-                s_p0[j] *= GFD_INV_SCALE_F;
-                s_p1[j] *= GFD_INV_SCALE_F;
-                s_exp[j] = ex + 1;
+            legendre_seed_pmm_d(m, ctx->gl->log2_sin[j], ctx->log2_cm, &pm, &ex);
+            double p1 = s_m1 * mu_d[j] * pm;
+            if (ex < 0 && (fabs(pm) >= 4.294967296e9 || fabs(p1) >= 4.294967296e9)) {
+                pm *= GFD_INV_SCALE_D;
+                p1 *= GFD_INV_SCALE_D;
+                ex += 1;
             }
+            s_p0[j] = pm;
+            s_p1[j] = p1;
+            s_exp[j] = ex;
+            if (ex != 0) j_un = j + 1u;
         }
 
-        // Process pairs of degrees (l_even = m + 2k, l_odd = m + 2k + 1).
-        for (uint32_t l = m; l <= l_max; l += 2u) {
-            const int has_odd = (l + 1u <= l_max);
-            const uint32_t k0 = l - m;
-            if (k0 == 0u) {
-                for (uint32_t j = 0u; j < n_half; j++) {
-                    p_e[j] = legendre_unscale(s_p0[j], s_exp[j]);
-                    p_o[j] = has_odd ? legendre_unscale(s_p1[j], s_exp[j]) : 0.0f;
-                }
-            } else {
-                const float ae = a_lm[k0], be = b_lm[k0];
-                const float ao = has_odd ? a_lm[k0 + 1u] : 0.0f;
-                const float bo = has_odd ? b_lm[k0 + 1u] : 0.0f;
-                for (uint32_t j = 0u; j < n_half; j++) {
-                    float mu = ctx->gl->mu_f[j];
-                    float q0 = s_p0[j], q1 = s_p1[j];
-                    int32_t ex = s_exp[j];
-                    float qe = fmaf(ae * mu, q1, -be * q0);
-                    float qo = has_odd ? fmaf(ao * mu, qe, -bo * q1) : 0.0f;
-                    if (ex < 0 && (fabsf(qe) >= 4.294967296e9f ||
-                                   fabsf(qo) >= 4.294967296e9f)) {
-                        qe *= GFD_INV_SCALE_F;
-                        qo *= GFD_INV_SCALE_F;
-                        ex += 1;
+        // Sweep l in tiles of 8 (4 even + 4 odd degrees).
+        const double m_wt = (m == 0u) ? 1.0 : 2.0;
+        for (uint32_t l0 = m; l0 <= l_max; l0 += 8u) {
+            uint32_t n_pairs = 0u;
+            uint32_t has_o[4] = {0u, 0u, 0u, 0u};
+            for (uint32_t p = 0u; p < 4u; p++) {
+                uint32_t le = l0 + 2u * p;
+                if (le > l_max) break;
+                n_pairs++;
+                has_o[p] = (le + 1u <= l_max) ? 1u : 0u;
+                const uint32_t k0 = le - m;
+                float *pe_p = pe_blk[p];
+                float *po_p = po_blk[p];
+                if (k0 == 0u) {
+                    for (uint32_t j = 0u; j < n_half; j++) {
+                        pe_p[j] = legendre_unscale_d(s_p0[j], s_exp[j]);
+                        po_p[j] = has_o[p] ? legendre_unscale_d(s_p1[j], s_exp[j]) : 0.0f;
                     }
-                    s_p0[j] = qe;
-                    s_p1[j] = qo;
-                    s_exp[j] = ex;
-                    p_e[j] = legendre_unscale(qe, ex);
-                    p_o[j] = has_odd ? legendre_unscale(qo, ex) : 0.0f;
+                } else {
+                    const double ae = a_lm[k0], be = b_lm[k0];
+                    const double ao = has_o[p] ? a_lm[k0 + 1u] : 0.0;
+                    const double bo = has_o[p] ? b_lm[k0 + 1u] : 0.0;
+                    uint32_t new_jun = 0u;
+                    for (uint32_t j = 0u; j < j_un; j++) {
+                        double mu = mu_d[j];
+                        double q0 = s_p0[j], q1 = s_p1[j];
+                        int32_t ex = s_exp[j];
+                        double qe = fma(ae * mu, q1, -be * q0);
+                        double qo = has_o[p] ? fma(ao * mu, qe, -bo * q1) : 0.0;
+                        if (ex < 0 && (fabs(qe) >= 4.294967296e9 ||
+                                       fabs(qo) >= 4.294967296e9)) {
+                            qe *= GFD_INV_SCALE_D;
+                            qo *= GFD_INV_SCALE_D;
+                            ex += 1;
+                        }
+                        s_p0[j] = qe;
+                        s_p1[j] = qo;
+                        s_exp[j] = ex;
+                        if (ex != 0) new_jun = j + 1u;
+                        pe_p[j] = legendre_unscale_d(qe, ex);
+                        po_p[j] = has_o[p] ? legendre_unscale_d(qo, ex) : 0.0f;
+                    }
+                    // Branchless 2-wide float64x2_t NEON fast path for [j_un, n_half)!
+                    const float64x2_t vae = vdupq_n_f64(ae);
+                    const float64x2_t vbe = vdupq_n_f64(be);
+                    const float64x2_t vao = vdupq_n_f64(ao);
+                    const float64x2_t vbo = vdupq_n_f64(bo);
+                    uint32_t j = j_un;
+                    for (; j + 2u <= n_half; j += 2u) {
+                        float64x2_t vmu = vld1q_f64(mu_d + j);
+                        float64x2_t q0 = vld1q_f64(s_p0 + j);
+                        float64x2_t q1 = vld1q_f64(s_p1 + j);
+                        float64x2_t qe = vfmsq_f64(vmulq_f64(vmulq_f64(vae, vmu), q1), vbe, q0);
+                        float64x2_t qo = has_o[p]
+                                             ? vfmsq_f64(vmulq_f64(vmulq_f64(vao, vmu), qe), vbo, q1)
+                                             : vdupq_n_f64(0.0);
+                        vst1q_f64(s_p0 + j, qe);
+                        vst1q_f64(s_p1 + j, qo);
+                        vst1_f32(pe_p + j, vcvt_f32_f64(qe));
+                        vst1_f32(po_p + j, vcvt_f32_f64(qo));
+                    }
+                    for (; j < n_half; j++) {
+                        double mu = mu_d[j];
+                        double qe = fma(ae * mu, s_p1[j], -be * s_p0[j]);
+                        double qo = has_o[p] ? fma(ao * mu, qe, -bo * s_p1[j]) : 0.0;
+                        s_p0[j] = qe;
+                        s_p1[j] = qo;
+                        pe_p[j] = (float)qe;
+                        po_p[j] = (float)qo;
+                    }
+                    j_un = new_jun;
                 }
             }
 
-            memset(acc_e, 0, (size_t)cols * sizeof(float));
-            if (has_odd) memset(acc_o, 0, (size_t)cols * sizeof(float));
-
-            for (uint32_t j = 0u; j < n_half; j++) {
-                const float pej = p_e[j];
-                const float poj = p_o[j];
-                const float *fej = fe_m + (size_t)j * cols;
-                const float *foj = fo_m + (size_t)j * cols;
-                uint32_t col = 0u;
-                if (pej != 0.0f) {
-                    const float32x4_t vpe = vdupq_n_f32(pej);
-                    for (; col + 4u <= cols; col += 4u) {
-                        float32x4_t a = vld1q_f32(acc_e + col);
-                        float32x4_t f = vld1q_f32(fej + col);
-                        vst1q_f32(acc_e + col, vfmaq_f32(a, vpe, f));
-                    }
-                    for (; col < cols; col++) acc_e[col] = fmaf(pej, fej[col], acc_e[col]);
-                }
-                if (has_odd && poj != 0.0f) {
-                    const float32x4_t vpo = vdupq_n_f32(poj);
-                    col = 0u;
-                    for (; col + 4u <= cols; col += 4u) {
-                        float32x4_t a = vld1q_f32(acc_o + col);
-                        float32x4_t f = vld1q_f32(foj + col);
-                        vst1q_f32(acc_o + col, vfmaq_f32(a, vpo, f));
-                    }
-                    for (; col < cols; col++) acc_o[col] = fmaf(poj, foj[col], acc_o[col]);
-                }
-            }
-
-            const double m_wt = (m == 0u) ? 1.0 : 2.0;
+            // Contract 4 even + 4 odd Legendre rows against every field (re, im)
+            // with 4-wide NEON across latitudes j (8 independent FMA chains!).
             for (uint32_t bi = 0u; bi < b_cnt; bi++) {
                 const uint32_t b_abs = ctx->b_start + bi;
-                float er = acc_e[2u * bi + 0u];
-                float ei = (m == 0u) ? 0.0f : acc_e[2u * bi + 1u];
-                if (!isfinite(er) || !isfinite(ei)) bad_nf = 1;
-                size_t dst_e = ((size_t)b_abs * (size_t)n_spec +
-                                (size_t)(m_base + k0)) *
-                               2u;
-                ctx->alm_out[dst_e + 0u] = er;
-                ctx->alm_out[dst_e + 1u] = ei;
-                if (ctx->energy_parts != NULL) {
-                    double dr = (double)er, di = (double)ei;
-                    double mag = hypot(dr, di);
-                    loc_en += m_wt * (dr * dr + di * di);
-                    if (mag > loc_ma) loc_ma = mag;
+                const float *fer = fe_m + (size_t)(2u * bi + 0u) * n_half;
+                const float *fei = fe_m + (size_t)(2u * bi + 1u) * n_half;
+                const float *for_ = fo_m + (size_t)(2u * bi + 0u) * n_half;
+                const float *foi = fo_m + (size_t)(2u * bi + 1u) * n_half;
+
+                float er_out[4] = {0}, ei_out[4] = {0};
+                float or_out[4] = {0}, oi_out[4] = {0};
+
+                if (n_pairs == 4u && has_o[3]) {
+                    float32x4_t er0 = vdupq_n_f32(0.0f), er1 = vdupq_n_f32(0.0f);
+                    float32x4_t er2 = vdupq_n_f32(0.0f), er3 = vdupq_n_f32(0.0f);
+                    float32x4_t ei0 = vdupq_n_f32(0.0f), ei1 = vdupq_n_f32(0.0f);
+                    float32x4_t ei2 = vdupq_n_f32(0.0f), ei3 = vdupq_n_f32(0.0f);
+                    float32x4_t or0 = vdupq_n_f32(0.0f), or1 = vdupq_n_f32(0.0f);
+                    float32x4_t or2 = vdupq_n_f32(0.0f), or3 = vdupq_n_f32(0.0f);
+                    float32x4_t oi0 = vdupq_n_f32(0.0f), oi1 = vdupq_n_f32(0.0f);
+                    float32x4_t oi2 = vdupq_n_f32(0.0f), oi3 = vdupq_n_f32(0.0f);
+                    uint32_t j = 0u;
+                    if (m == 0u) {
+                        for (; j + 4u <= n_half; j += 4u) {
+                            float32x4_t f_e = vld1q_f32(fer + j);
+                            float32x4_t f_o = vld1q_f32(for_ + j);
+                            er0 = vfmaq_f32(er0, vld1q_f32(pe_blk[0] + j), f_e);
+                            er1 = vfmaq_f32(er1, vld1q_f32(pe_blk[1] + j), f_e);
+                            er2 = vfmaq_f32(er2, vld1q_f32(pe_blk[2] + j), f_e);
+                            er3 = vfmaq_f32(er3, vld1q_f32(pe_blk[3] + j), f_e);
+                            or0 = vfmaq_f32(or0, vld1q_f32(po_blk[0] + j), f_o);
+                            or1 = vfmaq_f32(or1, vld1q_f32(po_blk[1] + j), f_o);
+                            or2 = vfmaq_f32(or2, vld1q_f32(po_blk[2] + j), f_o);
+                            or3 = vfmaq_f32(or3, vld1q_f32(po_blk[3] + j), f_o);
+                        }
+                        er_out[0] = vaddvq_f32(er0); er_out[1] = vaddvq_f32(er1);
+                        er_out[2] = vaddvq_f32(er2); er_out[3] = vaddvq_f32(er3);
+                        or_out[0] = vaddvq_f32(or0); or_out[1] = vaddvq_f32(or1);
+                        or_out[2] = vaddvq_f32(or2); or_out[3] = vaddvq_f32(or3);
+                        for (; j < n_half; j++) {
+                            float f_e = fer[j], f_o = for_[j];
+                            for (uint32_t p = 0u; p < 4u; p++) {
+                                er_out[p] = fmaf(pe_blk[p][j], f_e, er_out[p]);
+                                or_out[p] = fmaf(po_blk[p][j], f_o, or_out[p]);
+                            }
+                        }
+                    } else {
+                        for (; j + 4u <= n_half; j += 4u) {
+                            float32x4_t vr_e = vld1q_f32(fer + j);
+                            float32x4_t vi_e = vld1q_f32(fei + j);
+                            float32x4_t vr_o = vld1q_f32(for_ + j);
+                            float32x4_t vi_o = vld1q_f32(foi + j);
+                            float32x4_t pe0 = vld1q_f32(pe_blk[0] + j);
+                            float32x4_t pe1 = vld1q_f32(pe_blk[1] + j);
+                            float32x4_t pe2 = vld1q_f32(pe_blk[2] + j);
+                            float32x4_t pe3 = vld1q_f32(pe_blk[3] + j);
+                            float32x4_t po0 = vld1q_f32(po_blk[0] + j);
+                            float32x4_t po1 = vld1q_f32(po_blk[1] + j);
+                            float32x4_t po2 = vld1q_f32(po_blk[2] + j);
+                            float32x4_t po3 = vld1q_f32(po_blk[3] + j);
+                            er0 = vfmaq_f32(er0, pe0, vr_e); ei0 = vfmaq_f32(ei0, pe0, vi_e);
+                            er1 = vfmaq_f32(er1, pe1, vr_e); ei1 = vfmaq_f32(ei1, pe1, vi_e);
+                            er2 = vfmaq_f32(er2, pe2, vr_e); ei2 = vfmaq_f32(ei2, pe2, vi_e);
+                            er3 = vfmaq_f32(er3, pe3, vr_e); ei3 = vfmaq_f32(ei3, pe3, vi_e);
+                            or0 = vfmaq_f32(or0, po0, vr_o); oi0 = vfmaq_f32(oi0, po0, vi_o);
+                            or1 = vfmaq_f32(or1, po1, vr_o); oi1 = vfmaq_f32(oi1, po1, vi_o);
+                            or2 = vfmaq_f32(or2, po2, vr_o); oi2 = vfmaq_f32(oi2, po2, vi_o);
+                            or3 = vfmaq_f32(or3, po3, vr_o); oi3 = vfmaq_f32(oi3, po3, vi_o);
+                        }
+                        er_out[0] = vaddvq_f32(er0); ei_out[0] = vaddvq_f32(ei0);
+                        er_out[1] = vaddvq_f32(er1); ei_out[1] = vaddvq_f32(ei1);
+                        er_out[2] = vaddvq_f32(er2); ei_out[2] = vaddvq_f32(ei2);
+                        er_out[3] = vaddvq_f32(er3); ei_out[3] = vaddvq_f32(ei3);
+                        or_out[0] = vaddvq_f32(or0); oi_out[0] = vaddvq_f32(oi0);
+                        or_out[1] = vaddvq_f32(or1); oi_out[1] = vaddvq_f32(oi1);
+                        or_out[2] = vaddvq_f32(or2); oi_out[2] = vaddvq_f32(oi2);
+                        or_out[3] = vaddvq_f32(or3); oi_out[3] = vaddvq_f32(oi3);
+                        for (; j < n_half; j++) {
+                            float re = fer[j], ie = fei[j], ro = for_[j], io = foi[j];
+                            for (uint32_t p = 0u; p < 4u; p++) {
+                                er_out[p] = fmaf(pe_blk[p][j], re, er_out[p]);
+                                ei_out[p] = fmaf(pe_blk[p][j], ie, ei_out[p]);
+                                or_out[p] = fmaf(po_blk[p][j], ro, or_out[p]);
+                                oi_out[p] = fmaf(po_blk[p][j], io, oi_out[p]);
+                            }
+                        }
+                    }
+                } else {
+                    for (uint32_t p = 0u; p < n_pairs; p++) {
+                        float32x4_t vr = vdupq_n_f32(0.0f), vi = vdupq_n_f32(0.0f);
+                        float32x4_t wr = vdupq_n_f32(0.0f), wi = vdupq_n_f32(0.0f);
+                        uint32_t j = 0u;
+                        for (; j + 4u <= n_half; j += 4u) {
+                            float32x4_t pe = vld1q_f32(pe_blk[p] + j);
+                            vr = vfmaq_f32(vr, pe, vld1q_f32(fer + j));
+                            if (m > 0u) vi = vfmaq_f32(vi, pe, vld1q_f32(fei + j));
+                            if (has_o[p]) {
+                                float32x4_t po = vld1q_f32(po_blk[p] + j);
+                                wr = vfmaq_f32(wr, po, vld1q_f32(for_ + j));
+                                if (m > 0u) wi = vfmaq_f32(wi, po, vld1q_f32(foi + j));
+                            }
+                        }
+                        float s_er = vaddvq_f32(vr), s_ei = vaddvq_f32(vi);
+                        float s_or = vaddvq_f32(wr), s_oi = vaddvq_f32(wi);
+                        for (; j < n_half; j++) {
+                            s_er = fmaf(pe_blk[p][j], fer[j], s_er);
+                            if (m > 0u) s_ei = fmaf(pe_blk[p][j], fei[j], s_ei);
+                            if (has_o[p]) {
+                                s_or = fmaf(po_blk[p][j], for_[j], s_or);
+                                if (m > 0u) s_oi = fmaf(po_blk[p][j], foi[j], s_oi);
+                            }
+                        }
+                        er_out[p] = s_er; ei_out[p] = s_ei;
+                        or_out[p] = s_or; oi_out[p] = s_oi;
+                    }
                 }
-                if (has_odd) {
-                    float or_ = acc_o[2u * bi + 0u];
-                    float oi_ = (m == 0u) ? 0.0f : acc_o[2u * bi + 1u];
-                    if (!isfinite(or_) || !isfinite(oi_)) bad_nf = 1;
-                    size_t dst_o = ((size_t)b_abs * (size_t)n_spec +
-                                    (size_t)(m_base + k0 + 1u)) *
+
+                for (uint32_t p = 0u; p < n_pairs; p++) {
+                    const uint32_t k0 = (l0 + 2u * p) - m;
+                    float er = er_out[p];
+                    float ei = (m == 0u) ? 0.0f : ei_out[p];
+                    if (!isfinite(er) || !isfinite(ei)) bad_nf = 1;
+                    size_t dst_e = ((size_t)b_abs * (size_t)n_spec +
+                                    (size_t)(m_base + k0)) *
                                    2u;
-                    ctx->alm_out[dst_o + 0u] = or_;
-                    ctx->alm_out[dst_o + 1u] = oi_;
+                    ctx->alm_out[dst_e + 0u] = er;
+                    ctx->alm_out[dst_e + 1u] = ei;
                     if (ctx->energy_parts != NULL) {
-                        double dr = (double)or_, di = (double)oi_;
+                        double dr = (double)er, di = (double)ei;
                         double mag = hypot(dr, di);
                         loc_en += m_wt * (dr * dr + di * di);
                         if (mag > loc_ma) loc_ma = mag;
                     }
+                    if (has_o[p]) {
+                        float or_ = or_out[p];
+                        float oi_ = (m == 0u) ? 0.0f : oi_out[p];
+                        if (!isfinite(or_) || !isfinite(oi_)) bad_nf = 1;
+                        size_t dst_o = ((size_t)b_abs * (size_t)n_spec +
+                                        (size_t)(m_base + k0 + 1u)) *
+                                       2u;
+                        ctx->alm_out[dst_o + 0u] = or_;
+                        ctx->alm_out[dst_o + 1u] = oi_;
+                        if (ctx->energy_parts != NULL) {
+                            double dr = (double)or_, di = (double)oi_;
+                            double mag = hypot(dr, di);
+                            loc_en += m_wt * (dr * dr + di * di);
+                            if (mag > loc_ma) loc_ma = mag;
+                        }
+                    }
                 }
             }
         }
     }
 
-    free(acc_e);
-    free(acc_o);
     if (bad_nf) atomic_store_explicit(&ctx->nonfinite, 1, memory_order_relaxed);
     if (ctx->energy_parts != NULL) {
         ctx->energy_parts[c] = loc_en;
@@ -1189,7 +1319,8 @@ typedef struct sht_inv_ctx {
     double *maxabs_parts;
 } sht_inv_ctx;
 
-// Stage 1: Inverse Legendre transform across orders m into [m, j, 2*b_cnt].
+// Stage 1: Inverse Legendre transform across orders m into [m, 2*b_cnt, n_half]
+// using 53-bit double recurrence (float64x2_t NEON) + 4-wide NEON across j!
 static void sht_inv_leg_part(void *vctx, uint32_t c, uint32_t chunks)
 {
     sht_inv_ctx *ctx = (sht_inv_ctx *)vctx;
@@ -1199,139 +1330,251 @@ static void sht_inv_leg_part(void *vctx, uint32_t c, uint32_t chunks)
     const uint32_t b_cnt = ctx->b_cnt;
     const uint32_t cols = b_cnt * 2u;
     const uint64_t n_spec = bm_gfd_sht_n_spec(l_max);
-    const size_t stride_m = (size_t)n_half * (size_t)cols;
+    const size_t stride_m = (size_t)cols * (size_t)n_half;
 
-    float a_lm[BM_GFD_MAX_LMAX + 2u];
-    float b_lm[BM_GFD_MAX_LMAX + 2u];
-    float eps_lm[BM_GFD_MAX_LMAX + 2u];
-    float p_e[BM_GFD_MAX_NLAT];
-    float p_o[BM_GFD_MAX_NLAT];
-    float s_p0[BM_GFD_MAX_NLAT];
-    float s_p1[BM_GFD_MAX_NLAT];
+    double a_lm[BM_GFD_MAX_LMAX + 2u];
+    double b_lm[BM_GFD_MAX_LMAX + 2u];
+    double eps_lm[BM_GFD_MAX_LMAX + 2u];
+    double s_p0[BM_GFD_MAX_NLAT];
+    double s_p1[BM_GFD_MAX_NLAT];
     int32_t s_exp[BM_GFD_MAX_NLAT];
-
-    float *ae_buf = (float *)malloc((size_t)cols * sizeof(float));
-    float *ao_buf = (float *)malloc((size_t)cols * sizeof(float));
-    if (ae_buf == NULL || ao_buf == NULL) {
-        free(ae_buf);
-        free(ao_buf);
-        atomic_store_explicit(&ctx->nonfinite, 2, memory_order_relaxed);
-        return;
-    }
+    float pe_blk[4][BM_GFD_MAX_NLAT];
+    float po_blk[4][BM_GFD_MAX_NLAT];
 
     int bad_nf = 0;
     for (uint32_t m = c; m <= l_max; m += chunks) {
-        build_m_recurrence(m, l_max, a_lm, b_lm, eps_lm);
+        build_m_recurrence_d(m, l_max, a_lm, b_lm, eps_lm);
         float *fe_m = ctx->fe + (size_t)m * stride_m;
         float *fo_m = ctx->fo + (size_t)m * stride_m;
         memset(fe_m, 0, stride_m * sizeof(float));
         memset(fo_m, 0, stride_m * sizeof(float));
         const uint64_t m_base = bm_gfd_sht_idx(l_max, m, m);
+        const double *mu_d = ctx->gl->mu;
 
-        const float s_m1 = sqrtf((float)(2u * m + 3u));
+        const double s_m1 = sqrt((double)(2u * m + 3u));
+        uint32_t j_un = 0u;
         for (uint32_t j = 0u; j < n_half; j++) {
-            float pm = 0.0f;
+            double pm = 0.0;
             int32_t ex = 0;
-            legendre_seed_pmm(m, ctx->gl->log2_sin[j], ctx->log2_cm, &pm, &ex);
-            s_p0[j] = pm;
-            s_p1[j] = s_m1 * ctx->gl->mu_f[j] * pm;
-            s_exp[j] = ex;
-            if (ex < 0 && (fabsf(s_p0[j]) >= 4.294967296e9f ||
-                           fabsf(s_p1[j]) >= 4.294967296e9f)) {
-                s_p0[j] *= GFD_INV_SCALE_F;
-                s_p1[j] *= GFD_INV_SCALE_F;
-                s_exp[j] = ex + 1;
+            legendre_seed_pmm_d(m, ctx->gl->log2_sin[j], ctx->log2_cm, &pm, &ex);
+            double p1 = s_m1 * mu_d[j] * pm;
+            if (ex < 0 && (fabs(pm) >= 4.294967296e9 || fabs(p1) >= 4.294967296e9)) {
+                pm *= GFD_INV_SCALE_D;
+                p1 *= GFD_INV_SCALE_D;
+                ex += 1;
             }
+            s_p0[j] = pm;
+            s_p1[j] = p1;
+            s_exp[j] = ex;
+            if (ex != 0) j_un = j + 1u;
         }
 
-        for (uint32_t l = m; l <= l_max; l += 2u) {
-            const int has_odd = (l + 1u <= l_max);
-            const uint32_t k0 = l - m;
+        for (uint32_t l0 = m; l0 <= l_max; l0 += 8u) {
+            uint32_t n_pairs = 0u;
+            uint32_t has_o[4] = {0u, 0u, 0u, 0u};
+            for (uint32_t p = 0u; p < 4u; p++) {
+                uint32_t le = l0 + 2u * p;
+                if (le > l_max) break;
+                n_pairs++;
+                has_o[p] = (le + 1u <= l_max) ? 1u : 0u;
+                const uint32_t k0 = le - m;
+                float *pe_p = pe_blk[p];
+                float *po_p = po_blk[p];
+                if (k0 == 0u) {
+                    for (uint32_t j = 0u; j < n_half; j++) {
+                        pe_p[j] = legendre_unscale_d(s_p0[j], s_exp[j]);
+                        po_p[j] = has_o[p] ? legendre_unscale_d(s_p1[j], s_exp[j]) : 0.0f;
+                    }
+                } else {
+                    const double ae = a_lm[k0], be = b_lm[k0];
+                    const double ao = has_o[p] ? a_lm[k0 + 1u] : 0.0;
+                    const double bo = has_o[p] ? b_lm[k0 + 1u] : 0.0;
+                    uint32_t new_jun = 0u;
+                    for (uint32_t j = 0u; j < j_un; j++) {
+                        double mu = mu_d[j];
+                        double q0 = s_p0[j], q1 = s_p1[j];
+                        int32_t ex = s_exp[j];
+                        double qe = fma(ae * mu, q1, -be * q0);
+                        double qo = has_o[p] ? fma(ao * mu, qe, -bo * q1) : 0.0;
+                        if (ex < 0 && (fabs(qe) >= 4.294967296e9 ||
+                                       fabs(qo) >= 4.294967296e9)) {
+                            qe *= GFD_INV_SCALE_D;
+                            qo *= GFD_INV_SCALE_D;
+                            ex += 1;
+                        }
+                        s_p0[j] = qe;
+                        s_p1[j] = qo;
+                        s_exp[j] = ex;
+                        if (ex != 0) new_jun = j + 1u;
+                        pe_p[j] = legendre_unscale_d(qe, ex);
+                        po_p[j] = has_o[p] ? legendre_unscale_d(qo, ex) : 0.0f;
+                    }
+                    const float64x2_t vae = vdupq_n_f64(ae);
+                    const float64x2_t vbe = vdupq_n_f64(be);
+                    const float64x2_t vao = vdupq_n_f64(ao);
+                    const float64x2_t vbo = vdupq_n_f64(bo);
+                    uint32_t j = j_un;
+                    for (; j + 2u <= n_half; j += 2u) {
+                        float64x2_t vmu = vld1q_f64(mu_d + j);
+                        float64x2_t q0 = vld1q_f64(s_p0 + j);
+                        float64x2_t q1 = vld1q_f64(s_p1 + j);
+                        float64x2_t qe = vfmsq_f64(vmulq_f64(vmulq_f64(vae, vmu), q1), vbe, q0);
+                        float64x2_t qo = has_o[p]
+                                             ? vfmsq_f64(vmulq_f64(vmulq_f64(vao, vmu), qe), vbo, q1)
+                                             : vdupq_n_f64(0.0);
+                        vst1q_f64(s_p0 + j, qe);
+                        vst1q_f64(s_p1 + j, qo);
+                        vst1_f32(pe_p + j, vcvt_f32_f64(qe));
+                        vst1_f32(po_p + j, vcvt_f32_f64(qo));
+                    }
+                    for (; j < n_half; j++) {
+                        double mu = mu_d[j];
+                        double qe = fma(ae * mu, s_p1[j], -be * s_p0[j]);
+                        double qo = has_o[p] ? fma(ao * mu, qe, -bo * s_p1[j]) : 0.0;
+                        s_p0[j] = qe;
+                        s_p1[j] = qo;
+                        pe_p[j] = (float)qe;
+                        po_p[j] = (float)qo;
+                    }
+                    j_un = new_jun;
+                }
+            }
 
+            // Accumulate 4 even + 4 odd degrees into fe_m[col][0..n_half-1] and
+            // fo_m[col][0..n_half-1] with 4-wide NEON along j!
             for (uint32_t bi = 0u; bi < b_cnt; bi++) {
-                uint32_t b_abs = ctx->b_start + bi;
-                size_t src_e = ((size_t)b_abs * (size_t)n_spec +
-                                (size_t)(m_base + k0)) *
-                               2u;
-                float er = ctx->alm_in[src_e + 0u];
-                float ei = ctx->alm_in[src_e + 1u];
-                if (!isfinite(er) || !isfinite(ei)) bad_nf = 1;
-                ae_buf[2u * bi + 0u] = er;
-                ae_buf[2u * bi + 1u] = (m == 0u) ? 0.0f : ei;
-                if (has_odd) {
-                    size_t src_o = ((size_t)b_abs * (size_t)n_spec +
-                                    (size_t)(m_base + k0 + 1u)) *
+                const uint32_t b_abs = ctx->b_start + bi;
+                float aer[4] = {0}, aei[4] = {0}, aor[4] = {0}, aoi[4] = {0};
+                for (uint32_t p = 0u; p < n_pairs; p++) {
+                    const uint32_t k0 = (l0 + 2u * p) - m;
+                    size_t src_e = ((size_t)b_abs * (size_t)n_spec +
+                                    (size_t)(m_base + k0)) *
                                    2u;
-                    float or_ = ctx->alm_in[src_o + 0u];
-                    float oi_ = ctx->alm_in[src_o + 1u];
-                    if (!isfinite(or_) || !isfinite(oi_)) bad_nf = 1;
-                    ao_buf[2u * bi + 0u] = or_;
-                    ao_buf[2u * bi + 1u] = (m == 0u) ? 0.0f : oi_;
-                }
-            }
-
-            if (k0 == 0u) {
-                for (uint32_t j = 0u; j < n_half; j++) {
-                    p_e[j] = legendre_unscale(s_p0[j], s_exp[j]);
-                    p_o[j] = has_odd ? legendre_unscale(s_p1[j], s_exp[j]) : 0.0f;
-                }
-            } else {
-                const float ae = a_lm[k0], be = b_lm[k0];
-                const float ao = has_odd ? a_lm[k0 + 1u] : 0.0f;
-                const float bo = has_odd ? b_lm[k0 + 1u] : 0.0f;
-                for (uint32_t j = 0u; j < n_half; j++) {
-                    float mu = ctx->gl->mu_f[j];
-                    float q0 = s_p0[j], q1 = s_p1[j];
-                    int32_t ex = s_exp[j];
-                    float qe = fmaf(ae * mu, q1, -be * q0);
-                    float qo = has_odd ? fmaf(ao * mu, qe, -bo * q1) : 0.0f;
-                    if (ex < 0 && (fabsf(qe) >= 4.294967296e9f ||
-                                   fabsf(qo) >= 4.294967296e9f)) {
-                        qe *= GFD_INV_SCALE_F;
-                        qo *= GFD_INV_SCALE_F;
-                        ex += 1;
+                    float er = ctx->alm_in[src_e + 0u];
+                    float ei = ctx->alm_in[src_e + 1u];
+                    if (!isfinite(er) || !isfinite(ei)) bad_nf = 1;
+                    aer[p] = er;
+                    aei[p] = (m == 0u) ? 0.0f : ei;
+                    if (has_o[p]) {
+                        size_t src_o = ((size_t)b_abs * (size_t)n_spec +
+                                        (size_t)(m_base + k0 + 1u)) *
+                                       2u;
+                        float or_ = ctx->alm_in[src_o + 0u];
+                        float oi_ = ctx->alm_in[src_o + 1u];
+                        if (!isfinite(or_) || !isfinite(oi_)) bad_nf = 1;
+                        aor[p] = or_;
+                        aoi[p] = (m == 0u) ? 0.0f : oi_;
                     }
-                    s_p0[j] = qe;
-                    s_p1[j] = qo;
-                    s_exp[j] = ex;
-                    p_e[j] = legendre_unscale(qe, ex);
-                    p_o[j] = has_odd ? legendre_unscale(qo, ex) : 0.0f;
                 }
-            }
+                if (bad_nf) continue;
 
-            if (bad_nf) continue;
+                float *fer = fe_m + (size_t)(2u * bi + 0u) * n_half;
+                float *fei = fe_m + (size_t)(2u * bi + 1u) * n_half;
+                float *for_ = fo_m + (size_t)(2u * bi + 0u) * n_half;
+                float *foi = fo_m + (size_t)(2u * bi + 1u) * n_half;
 
-            for (uint32_t j = 0u; j < n_half; j++) {
-                const float pej = p_e[j];
-                const float poj = p_o[j];
-                float *fej = fe_m + (size_t)j * cols;
-                float *foj = fo_m + (size_t)j * cols;
-                uint32_t col = 0u;
-                if (pej != 0.0f) {
-                    const float32x4_t vpe = vdupq_n_f32(pej);
-                    for (; col + 4u <= cols; col += 4u) {
-                        float32x4_t f = vld1q_f32(fej + col);
-                        float32x4_t a = vld1q_f32(ae_buf + col);
-                        vst1q_f32(fej + col, vfmaq_f32(f, vpe, a));
+                if (n_pairs == 4u && has_o[3]) {
+                    const float32x4_t er0 = vdupq_n_f32(aer[0]), er1 = vdupq_n_f32(aer[1]);
+                    const float32x4_t er2 = vdupq_n_f32(aer[2]), er3 = vdupq_n_f32(aer[3]);
+                    const float32x4_t or0 = vdupq_n_f32(aor[0]), or1 = vdupq_n_f32(aor[1]);
+                    const float32x4_t or2 = vdupq_n_f32(aor[2]), or3 = vdupq_n_f32(aor[3]);
+                    uint32_t j = 0u;
+                    if (m == 0u) {
+                        for (; j + 4u <= n_half; j += 4u) {
+                            float32x4_t fev = vld1q_f32(fer + j);
+                            float32x4_t fov = vld1q_f32(for_ + j);
+                            fev = vfmaq_f32(fev, vld1q_f32(pe_blk[0] + j), er0);
+                            fev = vfmaq_f32(fev, vld1q_f32(pe_blk[1] + j), er1);
+                            fev = vfmaq_f32(fev, vld1q_f32(pe_blk[2] + j), er2);
+                            fev = vfmaq_f32(fev, vld1q_f32(pe_blk[3] + j), er3);
+                            fov = vfmaq_f32(fov, vld1q_f32(po_blk[0] + j), or0);
+                            fov = vfmaq_f32(fov, vld1q_f32(po_blk[1] + j), or1);
+                            fov = vfmaq_f32(fov, vld1q_f32(po_blk[2] + j), or2);
+                            fov = vfmaq_f32(fov, vld1q_f32(po_blk[3] + j), or3);
+                            vst1q_f32(fer + j, fev);
+                            vst1q_f32(for_ + j, fov);
+                        }
+                        for (; j < n_half; j++) {
+                            float ev = fer[j], ov = for_[j];
+                            for (uint32_t p = 0u; p < 4u; p++) {
+                                ev = fmaf(pe_blk[p][j], aer[p], ev);
+                                ov = fmaf(po_blk[p][j], aor[p], ov);
+                            }
+                            fer[j] = ev;
+                            for_[j] = ov;
+                        }
+                    } else {
+                        const float32x4_t ei0 = vdupq_n_f32(aei[0]), ei1 = vdupq_n_f32(aei[1]);
+                        const float32x4_t ei2 = vdupq_n_f32(aei[2]), ei3 = vdupq_n_f32(aei[3]);
+                        const float32x4_t oi0 = vdupq_n_f32(aoi[0]), oi1 = vdupq_n_f32(aoi[1]);
+                        const float32x4_t oi2 = vdupq_n_f32(aoi[2]), oi3 = vdupq_n_f32(aoi[3]);
+                        for (; j + 4u <= n_half; j += 4u) {
+                            float32x4_t pe0 = vld1q_f32(pe_blk[0] + j);
+                            float32x4_t pe1 = vld1q_f32(pe_blk[1] + j);
+                            float32x4_t pe2 = vld1q_f32(pe_blk[2] + j);
+                            float32x4_t pe3 = vld1q_f32(pe_blk[3] + j);
+                            float32x4_t po0 = vld1q_f32(po_blk[0] + j);
+                            float32x4_t po1 = vld1q_f32(po_blk[1] + j);
+                            float32x4_t po2 = vld1q_f32(po_blk[2] + j);
+                            float32x4_t po3 = vld1q_f32(po_blk[3] + j);
+                            float32x4_t vr_e = vld1q_f32(fer + j);
+                            float32x4_t vi_e = vld1q_f32(fei + j);
+                            float32x4_t vr_o = vld1q_f32(for_ + j);
+                            float32x4_t vi_o = vld1q_f32(foi + j);
+                            vr_e = vfmaq_f32(vr_e, pe0, er0); vi_e = vfmaq_f32(vi_e, pe0, ei0);
+                            vr_e = vfmaq_f32(vr_e, pe1, er1); vi_e = vfmaq_f32(vi_e, pe1, ei1);
+                            vr_e = vfmaq_f32(vr_e, pe2, er2); vi_e = vfmaq_f32(vi_e, pe2, ei2);
+                            vr_e = vfmaq_f32(vr_e, pe3, er3); vi_e = vfmaq_f32(vi_e, pe3, ei3);
+                            vr_o = vfmaq_f32(vr_o, po0, or0); vi_o = vfmaq_f32(vi_o, po0, oi0);
+                            vr_o = vfmaq_f32(vr_o, po1, or1); vi_o = vfmaq_f32(vi_o, po1, oi1);
+                            vr_o = vfmaq_f32(vr_o, po2, or2); vi_o = vfmaq_f32(vi_o, po2, oi2);
+                            vr_o = vfmaq_f32(vr_o, po3, or3); vi_o = vfmaq_f32(vi_o, po3, oi3);
+                            vst1q_f32(fer + j, vr_e); vst1q_f32(fei + j, vi_e);
+                            vst1q_f32(for_ + j, vr_o); vst1q_f32(foi + j, vi_o);
+                        }
+                        for (; j < n_half; j++) {
+                            float re = fer[j], ie = fei[j], ro = for_[j], io = foi[j];
+                            for (uint32_t p = 0u; p < 4u; p++) {
+                                re = fmaf(pe_blk[p][j], aer[p], re);
+                                ie = fmaf(pe_blk[p][j], aei[p], ie);
+                                ro = fmaf(po_blk[p][j], aor[p], ro);
+                                io = fmaf(po_blk[p][j], aoi[p], io);
+                            }
+                            fer[j] = re; fei[j] = ie;
+                            for_[j] = ro; foi[j] = io;
+                        }
                     }
-                    for (; col < cols; col++) fej[col] = fmaf(pej, ae_buf[col], fej[col]);
-                }
-                if (has_odd && poj != 0.0f) {
-                    const float32x4_t vpo = vdupq_n_f32(poj);
-                    col = 0u;
-                    for (; col + 4u <= cols; col += 4u) {
-                        float32x4_t f = vld1q_f32(foj + col);
-                        float32x4_t a = vld1q_f32(ao_buf + col);
-                        vst1q_f32(foj + col, vfmaq_f32(f, vpo, a));
+                } else {
+                    for (uint32_t p = 0u; p < n_pairs; p++) {
+                        const float32x4_t ver = vdupq_n_f32(aer[p]);
+                        const float32x4_t vei = vdupq_n_f32(aei[p]);
+                        const float32x4_t vor = vdupq_n_f32(aor[p]);
+                        const float32x4_t voi = vdupq_n_f32(aoi[p]);
+                        uint32_t j = 0u;
+                        for (; j + 4u <= n_half; j += 4u) {
+                            float32x4_t pe = vld1q_f32(pe_blk[p] + j);
+                            vst1q_f32(fer + j, vfmaq_f32(vld1q_f32(fer + j), pe, ver));
+                            if (m > 0u) vst1q_f32(fei + j, vfmaq_f32(vld1q_f32(fei + j), pe, vei));
+                            if (has_o[p]) {
+                                float32x4_t po = vld1q_f32(po_blk[p] + j);
+                                vst1q_f32(for_ + j, vfmaq_f32(vld1q_f32(for_ + j), po, vor));
+                                if (m > 0u) vst1q_f32(foi + j, vfmaq_f32(vld1q_f32(foi + j), po, voi));
+                            }
+                        }
+                        for (; j < n_half; j++) {
+                            fer[j] = fmaf(pe_blk[p][j], aer[p], fer[j]);
+                            if (m > 0u) fei[j] = fmaf(pe_blk[p][j], aei[p], fei[j]);
+                            if (has_o[p]) {
+                                for_[j] = fmaf(po_blk[p][j], aor[p], for_[j]);
+                                if (m > 0u) foi[j] = fmaf(po_blk[p][j], aoi[p], foi[j]);
+                            }
+                        }
                     }
-                    for (; col < cols; col++) foj[col] = fmaf(poj, ao_buf[col], foj[col]);
                 }
             }
         }
     }
 
-    free(ae_buf);
-    free(ao_buf);
     if (bad_nf) atomic_store_explicit(&ctx->nonfinite, 1, memory_order_relaxed);
 }
 
@@ -1348,6 +1591,7 @@ static void sht_inv_fft_part(void *vctx, uint32_t c, uint32_t chunks)
     const uint32_t l_max = d->l_max;
     const uint32_t n_half = ctx->n_half;
     const uint32_t b_cnt = ctx->b_cnt;
+    const uint32_t cols = b_cnt * 2u;
     const uint32_t total_jobs = b_cnt * n_half;
     const uint32_t j0 = (uint32_t)(((uint64_t)total_jobs * c) / chunks);
     const uint32_t j1 = (uint32_t)(((uint64_t)total_jobs * (c + 1u)) / chunks);
@@ -1363,7 +1607,7 @@ static void sht_inv_fft_part(void *vctx, uint32_t c, uint32_t chunks)
     float *br = ai + (size_t)n_lon * 4u;
     float *bi = br + (size_t)n_lon * 4u;
 
-    const size_t stride_m = (size_t)n_half * (size_t)b_cnt * 2u;
+    const size_t stride_m = (size_t)cols * (size_t)n_half;
     const double dphi = GFD_TWO_PI / (double)n_lon;
     double loc_en = 0.0, loc_ma = 0.0;
     int bad_nf = 0;
@@ -1382,16 +1626,15 @@ static void sht_inv_fft_part(void *vctx, uint32_t c, uint32_t chunks)
             uint32_t lat = id % n_half;
             b_arr[v] = bv;
             lat_arr[v] = lat;
-            const size_t jb_off = ((size_t)lat * b_cnt + bv) * 2u;
+            const size_t c_re = (size_t)(2u * bv + 0u) * n_half + lat;
+            const size_t c_im = (size_t)(2u * bv + 1u) * n_half + lat;
             // m = 0: Z[0] = X[0] + i * Y[0]
-            ar[v] = ctx->fe[jb_off + 0u];
-            ai[v] = ctx->fo[jb_off + 0u];
+            ar[v] = ctx->fe[c_re];
+            ai[v] = ctx->fo[c_re];
             for (uint32_t m = 1u; m <= l_max; m++) {
-                size_t src = (size_t)m * stride_m + jb_off;
-                float xr = ctx->fe[src + 0u], xi = ctx->fe[src + 1u];
-                float yr = ctx->fo[src + 0u], yi = ctx->fo[src + 1u];
-                // Z[m] = X[m] + i*Y[m] = (xr - yi) + i*(xi + yr)
-                // Z[N-m] = conj(X[m]) + i*conj(Y[m]) = (xr + yi) + i*(-xi + yr)
+                size_t base = (size_t)m * stride_m;
+                float xr = ctx->fe[base + c_re], xi = ctx->fe[base + c_im];
+                float yr = ctx->fo[base + c_re], yi = ctx->fo[base + c_im];
                 ar[(size_t)m * 4u + v] = xr - yi;
                 ai[(size_t)m * 4u + v] = xi + yr;
                 ar[(size_t)(n_lon - m) * 4u + v] = xr + yi;
@@ -1619,26 +1862,27 @@ static void swe_inv_leg_part(void *vctx, uint32_t c, uint32_t chunks)
     // [0..1] = zeta, [2..3] = phi_p, [4..5] = U = u*cos(phi), [6..7] = V = v*cos(phi)
     const size_t stride_m = (size_t)n_half * 8u;
 
-    float a_lm[BM_GFD_MAX_LMAX + 2u];
-    float b_lm[BM_GFD_MAX_LMAX + 2u];
-    float eps_lm[BM_GFD_MAX_LMAX + 2u];
-    float p_prev[BM_GFD_MAX_NLAT];
-    float p_curr[BM_GFD_MAX_NLAT];
+    double a_lm[BM_GFD_MAX_LMAX + 2u];
+    double b_lm[BM_GFD_MAX_LMAX + 2u];
+    double eps_lm[BM_GFD_MAX_LMAX + 2u];
+    double p_prev[BM_GFD_MAX_NLAT];
+    double p_curr[BM_GFD_MAX_NLAT];
     int32_t s_exp[BM_GFD_MAX_NLAT];
 
     for (uint32_t m = c; m <= l_max; m += chunks) {
-        build_m_recurrence(m, l_max, a_lm, b_lm, eps_lm);
+        build_m_recurrence_d(m, l_max, a_lm, b_lm, eps_lm);
         float *fe_m = ws->fe + (size_t)m * stride_m;
         float *fo_m = ws->fo + (size_t)m * stride_m;
         memset(fe_m, 0, stride_m * sizeof(float));
         memset(fo_m, 0, stride_m * sizeof(float));
         const uint64_t m_base = bm_gfd_sht_idx(l_max, m, m);
+        const double sm1 = sqrt((double)(2u * m + 3u));
 
         for (uint32_t j = 0u; j < n_half; j++) {
-            float pm = 0.0f;
+            double pm = 0.0;
             int32_t ex = 0;
-            legendre_seed_pmm(m, ws->gl->log2_sin[j], ws->log2_cm, &pm, &ex);
-            p_prev[j] = 0.0f;
+            legendre_seed_pmm_d(m, ws->gl->log2_sin[j], ws->log2_cm, &pm, &ex);
+            p_prev[j] = 0.0;
             p_curr[j] = pm;
             s_exp[j] = ex;
         }
@@ -1658,22 +1902,17 @@ static void swe_inv_leg_part(void *vctx, uint32_t c, uint32_t chunks)
             const float psir = inv_lap * zr, psii = inv_lap * zi;
             const float chir = inv_lap * dr, chii = inv_lap * di;
 
-            // (i*m/R) * chi = (-m/R * chii) + i*(m/R * chir)
             const float mf = (float)m * inv_R;
             const float u_p_r = -mf * chii, u_p_i = mf * chir;
             const float v_p_r = -mf * psii, v_p_i = mf * psir;
-            // H_l^m terms: U gets -(1/R)*psi * H_l^m, V gets +(1/R)*chi * H_l^m
             const float u_h_r = -inv_R * psir, u_h_i = -inv_R * psii;
             const float v_h_r = inv_R * chir, v_h_i = inv_R * chii;
 
-            const float eps_cur = eps_lm[k];
-            const float a_next = a_lm[k + 1u];
-            const float b_next = b_lm[k + 1u];
-            const float lf = (float)l;
-            const float c_prev = (2.0f * lf + 1.0f) * eps_cur;
+            const double a_next = a_lm[k + 1u];
+            const double b_next = b_lm[k + 1u];
+            const double ld = (double)l;
+            const double c_prev = (2.0 * ld + 1.0) * eps_lm[k];
 
-            // P_l^m has parity (k & 1): 0 -> even, 1 -> odd.
-            // H_l^m has OPPOSITE parity ((k + 1) & 1)!
             float *fp_dst = ((k & 1u) == 0u) ? fe_m : fo_m;
             float *fh_dst = ((k & 1u) == 0u) ? fo_m : fe_m;
 
@@ -1682,15 +1921,14 @@ static void swe_inv_leg_part(void *vctx, uint32_t c, uint32_t chunks)
             const float32x4_t vh1 = {u_h_r, u_h_i, v_h_r, v_h_i};
 
             for (uint32_t j = 0u; j < n_half; j++) {
-                const float mu = ws->gl->mu_f[j];
-                float pp = p_prev[j];
-                float pc = p_curr[j];
+                const double mu = ws->gl->mu[j];
+                double pp = p_prev[j];
+                double pc = p_curr[j];
                 int32_t ex = s_exp[j];
 
-                // H_l^m = -l * mu * P_l^m + (2l + 1) * eps_l^m * P_{l-1}^m
-                float hc = fmaf(-lf * mu, pc, c_prev * pp);
-                float p_val = legendre_unscale(pc, ex);
-                float h_val = legendre_unscale(hc, ex);
+                double hc = fma(-ld * mu, pc, c_prev * pp);
+                float p_val = legendre_unscale_d(pc, ex);
+                float h_val = legendre_unscale_d(hc, ex);
 
                 if (p_val != 0.0f) {
                     float *dst = fp_dst + (size_t)j * 8u;
@@ -1705,13 +1943,12 @@ static void swe_inv_leg_part(void *vctx, uint32_t c, uint32_t chunks)
                 }
 
                 if (l < l_max) {
-                    float pn = (k == 0u)
-                                   ? (sqrtf((float)(2u * m + 3u)) * mu * pc)
-                                   : fmaf(a_next * mu, pc, -b_next * pp);
-                    if (ex < 0 && (fabsf(pc) >= 4.294967296e9f ||
-                                   fabsf(pn) >= 4.294967296e9f)) {
-                        pc *= GFD_INV_SCALE_F;
-                        pn *= GFD_INV_SCALE_F;
+                    double pn = (k == 0u) ? (sm1 * mu * pc)
+                                          : fma(a_next * mu, pc, -b_next * pp);
+                    if (ex < 0 && (fabs(pc) >= 4.294967296e9 ||
+                                   fabs(pn) >= 4.294967296e9)) {
+                        pc *= GFD_INV_SCALE_D;
+                        pn *= GFD_INV_SCALE_D;
                         ex += 1;
                     }
                     p_prev[j] = pc;
@@ -1952,25 +2189,26 @@ static void swe_fwd_leg_part(void *vctx, uint32_t c, uint32_t chunks)
     const float phi_bar = d->phi_bar;
     const size_t stride_m = (size_t)n_half * 10u;
 
-    float a_lm[BM_GFD_MAX_LMAX + 2u];
-    float b_lm[BM_GFD_MAX_LMAX + 2u];
-    float eps_lm[BM_GFD_MAX_LMAX + 2u];
-    float p_prev[BM_GFD_MAX_NLAT];
-    float p_curr[BM_GFD_MAX_NLAT];
+    double a_lm[BM_GFD_MAX_LMAX + 2u];
+    double b_lm[BM_GFD_MAX_LMAX + 2u];
+    double eps_lm[BM_GFD_MAX_LMAX + 2u];
+    double p_prev[BM_GFD_MAX_NLAT];
+    double p_curr[BM_GFD_MAX_NLAT];
     int32_t s_exp[BM_GFD_MAX_NLAT];
     int bad_nf = 0;
 
     for (uint32_t m = c; m <= l_max; m += chunks) {
-        build_m_recurrence(m, l_max, a_lm, b_lm, eps_lm);
+        build_m_recurrence_d(m, l_max, a_lm, b_lm, eps_lm);
         const float *fe_m = ws->fe + (size_t)m * stride_m;
         const float *fo_m = ws->fo + (size_t)m * stride_m;
         const uint64_t m_base = bm_gfd_sht_idx(l_max, m, m);
+        const double sm1 = sqrt((double)(2u * m + 3u));
 
         for (uint32_t j = 0u; j < n_half; j++) {
-            float pm = 0.0f;
+            double pm = 0.0;
             int32_t ex = 0;
-            legendre_seed_pmm(m, ws->gl->log2_sin[j], ws->log2_cm, &pm, &ex);
-            p_prev[j] = 0.0f;
+            legendre_seed_pmm_d(m, ws->gl->log2_sin[j], ws->log2_cm, &pm, &ex);
+            p_prev[j] = 0.0;
             p_curr[j] = pm;
             s_exp[j] = ex;
         }
@@ -1978,10 +2216,10 @@ static void swe_fwd_leg_part(void *vctx, uint32_t c, uint32_t chunks)
         const float mf = (float)m;
         for (uint32_t l = m; l <= l_max; l++) {
             const uint32_t k = l - m;
-            const float lf = (float)l;
-            const float c_prev = (2.0f * lf + 1.0f) * eps_lm[k];
-            const float a_next = a_lm[k + 1u];
-            const float b_next = b_lm[k + 1u];
+            const double ld = (double)l;
+            const double c_prev = (2.0 * ld + 1.0) * eps_lm[k];
+            const double a_next = a_lm[k + 1u];
+            const double b_next = b_lm[k + 1u];
 
             // P_l^m parity is (k & 1); H_l^m parity is ((k + 1) & 1).
             const float *fp_src = ((k & 1u) == 0u) ? fe_m : fo_m;
@@ -1994,13 +2232,13 @@ static void swe_fwd_leg_part(void *vctx, uint32_t c, uint32_t chunks)
             float32x4_t h_acc1 = vdupq_n_f32(0.0f); // Bl, Bp
 
             for (uint32_t j = 0u; j < n_half; j++) {
-                const float mu = ws->gl->mu_f[j];
-                float pp = p_prev[j];
-                float pc = p_curr[j];
+                const double mu = ws->gl->mu[j];
+                double pp = p_prev[j];
+                double pc = p_curr[j];
                 int32_t ex = s_exp[j];
-                float hc = fmaf(-lf * mu, pc, c_prev * pp);
-                float p_val = legendre_unscale(pc, ex);
-                float h_val = legendre_unscale(hc, ex);
+                double hc = fma(-ld * mu, pc, c_prev * pp);
+                float p_val = legendre_unscale_d(pc, ex);
+                float h_val = legendre_unscale_d(hc, ex);
 
                 if (p_val != 0.0f) {
                     const float *src = fp_src + (size_t)j * 10u;
@@ -2018,13 +2256,12 @@ static void swe_fwd_leg_part(void *vctx, uint32_t c, uint32_t chunks)
                 }
 
                 if (l < l_max) {
-                    float pn = (k == 0u)
-                                   ? (sqrtf((float)(2u * m + 3u)) * mu * pc)
-                                   : fmaf(a_next * mu, pc, -b_next * pp);
-                    if (ex < 0 && (fabsf(pc) >= 4.294967296e9f ||
-                                   fabsf(pn) >= 4.294967296e9f)) {
-                        pc *= GFD_INV_SCALE_F;
-                        pn *= GFD_INV_SCALE_F;
+                    double pn = (k == 0u) ? (sm1 * mu * pc)
+                                          : fma(a_next * mu, pc, -b_next * pp);
+                    if (ex < 0 && (fabs(pc) >= 4.294967296e9 ||
+                                   fabs(pn) >= 4.294967296e9)) {
+                        pc *= GFD_INV_SCALE_D;
+                        pn *= GFD_INV_SCALE_D;
                         ex += 1;
                     }
                     p_prev[j] = pc;
@@ -3426,80 +3663,252 @@ bm_status bm_cpu_gfd_baroclinic_step_f32(
 // Pillar 5: Massive Parallel Local Ensemble Transform Kalman Filter (LETKF)
 // ---------------------------------------------------------------------------
 
-// Cyclic Jacobi symmetric eigensolver for K x K (K <= 64) in float32.
-// Computes A = U * diag(lam) * U^T, overwriting A's diagonal with lam and U
-// with orthonormal eigenvectors (row-major U[row * K + col]).
-static void jacobi_sym_f32(uint32_t K, float *A, float *U)
+static inline float gfd_hypot_f32(float a, float b)
 {
-    for (uint32_t i = 0u; i < K; i++) {
-        memset(U + (size_t)i * K, 0, (size_t)K * sizeof(float));
-        U[(size_t)i * K + i] = 1.0f;
+    float aa = fabsf(a), bb = fabsf(b);
+    if (aa < bb) {
+        float t = aa;
+        aa = bb;
+        bb = t;
     }
-    for (uint32_t sweep = 0u; sweep < 12u; sweep++) {
-        float max_off = 0.0f;
-        float max_diag = 0.0f;
-        for (uint32_t p = 0u; p < K; p++) {
-            float ad = fabsf(A[(size_t)p * K + p]);
-            if (ad > max_diag) max_diag = ad;
-            for (uint32_t q = p + 1u; q < K; q++) {
-                float ao = fabsf(A[(size_t)p * K + q]);
-                if (ao > max_off) max_off = ao;
-            }
+    if (aa == 0.0f) return 0.0f;
+    float r = bb / aa;
+    return aa * sqrtf(1.0f + r * r);
+}
+
+// Pure baremetal NEON symmetric eigensolver for K x K (K <= 64) in float32:
+// scaled Householder tridiagonalization (tred2) + implicit QL with Wilkinson
+// shift (tql2). Overwrites A's diagonal with eigenvalues lam and Ut with
+// orthonormal eigenvectors stored row-major (row j = eigenvector u_j).
+static void sym_eig_tred2_tql2_f32(uint32_t K, float *A, float *Ut)
+{
+    float d[BM_GFD_MAX_LETKF_K];
+    float e[BM_GFD_MAX_LETKF_K];
+    float p_vec[BM_GFD_MAX_LETKF_K];
+    float beta[BM_GFD_MAX_LETKF_K];
+    float Q[BM_GFD_MAX_LETKF_K * BM_GFD_MAX_LETKF_K];
+
+    // 1. Scale A by max_abs to prevent overflow/underflow across [1e-35, 1e18].
+    float scale = 0.0f;
+    for (uint32_t i = 0u; i < K * K; i++) {
+        float av = fabsf(A[i]);
+        if (av > scale) scale = av;
+    }
+    if (scale == 0.0f) {
+        for (uint32_t i = 0u; i < K; i++) {
+            memset(Ut + (size_t)i * K, 0, (size_t)K * sizeof(float));
+            Ut[(size_t)i * K + i] = 1.0f;
+            A[(size_t)i * K + i] = 0.0f;
         }
-        if (max_off <= 1e-7f * (max_diag + 1e-30f)) break;
+        return;
+    }
+    const float inv_scale = 1.0f / scale;
+    {
+        const float32x4_t vs = vdupq_n_f32(inv_scale);
+        uint32_t n2 = K * K, idx = 0u;
+        for (; idx + 4u <= n2; idx += 4u) {
+            vst1q_f32(A + idx, vmulq_f32(vld1q_f32(A + idx), vs));
+        }
+        for (; idx < n2; idx++) A[idx] *= inv_scale;
+    }
 
-        for (uint32_t p = 0u; p < K - 1u; p++) {
-            for (uint32_t q = p + 1u; q < K; q++) {
-                float apq = A[(size_t)p * K + q];
-                if (fabsf(apq) <= 1e-8f * (max_diag + 1e-30f)) continue;
-                float app = A[(size_t)p * K + p];
-                float aqq = A[(size_t)q * K + q];
-                float tau = (aqq - app) / (2.0f * apq);
-                float t = (tau >= 0.0f)
-                              ? (1.0f / (tau + sqrtf(1.0f + tau * tau)))
-                              : (-1.0f / (-tau + sqrtf(1.0f + tau * tau)));
-                float c = 1.0f / sqrtf(1.0f + t * t);
-                float s = t * c;
+    // 2. Householder tridiagonalization: A -> T = (d, e), vectors in lower A.
+    memset(beta, 0, (size_t)K * sizeof(float));
+    e[0] = 0.0f;
+    for (uint32_t i = K - 1u; i >= 1u; i--) {
+        const uint32_t l = i - 1u;
+        float *Ai = A + (size_t)i * K;
+        if (l == 0u) {
+            e[1] = Ai[0];
+            beta[1] = 0.0f;
+            break;
+        }
+        float h = 0.0f;
+        {
+            float32x4_t vh = vdupq_n_f32(0.0f);
+            uint32_t j = 0u;
+            for (; j + 4u <= i; j += 4u) {
+                float32x4_t x = vld1q_f32(Ai + j);
+                vh = vfmaq_f32(vh, x, x);
+            }
+            h = vaddvq_f32(vh);
+            for (; j < i; j++) h = fmaf(Ai[j], Ai[j], h);
+        }
+        if (h <= 1e-30f) {
+            e[i] = Ai[l];
+            beta[i] = 0.0f;
+            continue;
+        }
+        const float f = Ai[l];
+        const float g = (f >= 0.0f) ? -sqrtf(h) : sqrtf(h);
+        e[i] = g;
+        h -= f * g;
+        Ai[l] = f - g;
+        const float inv_h = 1.0f / h;
+        beta[i] = inv_h;
 
-                A[(size_t)p * K + p] = app - t * apq;
-                A[(size_t)q * K + q] = aqq + t * apq;
-                A[(size_t)p * K + q] = 0.0f;
-                A[(size_t)q * K + p] = 0.0f;
+        // p_vec[0..l] = inv_h * A[0..l, 0..l] * v[0..l]
+        for (uint32_t r = 0u; r < i; r++) {
+            const float *Ar = A + (size_t)r * K;
+            float32x4_t vs = vdupq_n_f32(0.0f);
+            uint32_t j = 0u;
+            for (; j + 4u <= i; j += 4u) {
+                vs = vfmaq_f32(vs, vld1q_f32(Ar + j), vld1q_f32(Ai + j));
+            }
+            float s = vaddvq_f32(vs);
+            for (; j < i; j++) s = fmaf(Ar[j], Ai[j], s);
+            p_vec[r] = s * inv_h;
+        }
 
-                float *Ap = A + (size_t)p * K;
-                float *Aq = A + (size_t)q * K;
-                for (uint32_t r = 0u; r < K; r++) {
-                    if (r == p || r == q) continue;
-                    float arp = Ap[r], arq = Aq[r];
-                    float np = c * arp - s * arq;
-                    float nq = s * arp + c * arq;
-                    Ap[r] = np;
-                    Aq[r] = nq;
-                    A[(size_t)r * K + p] = np;
-                    A[(size_t)r * K + q] = nq;
+        // k_sc = 0.5 * inv_h * dot(v, p_vec); p_vec -= k_sc * v
+        float vp = 0.0f;
+        {
+            float32x4_t vs = vdupq_n_f32(0.0f);
+            uint32_t j = 0u;
+            for (; j + 4u <= i; j += 4u) {
+                vs = vfmaq_f32(vs, vld1q_f32(Ai + j), vld1q_f32(p_vec + j));
+            }
+            vp = vaddvq_f32(vs);
+            for (; j < i; j++) vp = fmaf(Ai[j], p_vec[j], vp);
+        }
+        const float k_sc = 0.5f * inv_h * vp;
+        {
+            const float32x4_t vk = vdupq_n_f32(k_sc);
+            uint32_t j = 0u;
+            for (; j + 4u <= i; j += 4u) {
+                vst1q_f32(p_vec + j,
+                          vfmsq_f32(vld1q_f32(p_vec + j), vk, vld1q_f32(Ai + j)));
+            }
+            for (; j < i; j++) p_vec[j] = fmaf(-k_sc, Ai[j], p_vec[j]);
+        }
+
+        // Symmetric rank-2 update A[r, c] -= v[r]*q[c] + q[r]*v[c]
+        for (uint32_t r = 0u; r < i; r++) {
+            const float vr = Ai[r], qr = p_vec[r];
+            float *Ar = A + (size_t)r * K;
+            const float32x4_t vvr = vdupq_n_f32(vr);
+            const float32x4_t vqr = vdupq_n_f32(qr);
+            uint32_t j = 0u;
+            for (; j + 4u <= i; j += 4u) {
+                float32x4_t a = vld1q_f32(Ar + j);
+                a = vfmsq_f32(a, vvr, vld1q_f32(p_vec + j));
+                a = vfmsq_f32(a, vqr, vld1q_f32(Ai + j));
+                vst1q_f32(Ar + j, a);
+            }
+            for (; j < i; j++) Ar[j] -= vr * p_vec[j] + qr * Ai[j];
+        }
+    }
+    for (uint32_t r = 0u; r < K; r++) d[r] = A[(size_t)r * K + r];
+
+    // 3. Accumulate Q_h = H_{K-1} * ... * H_2 into Q[K][K] (row-major).
+    memset(Q, 0, (size_t)K * K * sizeof(float));
+    for (uint32_t r = 0u; r < K; r++) Q[(size_t)r * K + r] = 1.0f;
+    for (uint32_t i = 2u; i < K; i++) {
+        const float inv_h = beta[i];
+        if (inv_h == 0.0f) continue;
+        const float *vi = A + (size_t)i * K;
+        // w[c] = inv_h * sum_{r=0..i-1} vi[r] * Q[r, c] for c = 0..i-1
+        memset(p_vec, 0, (size_t)i * sizeof(float));
+        for (uint32_t r = 0u; r < i; r++) {
+            const float vr = vi[r] * inv_h;
+            const float *Qr = Q + (size_t)r * K;
+            const float32x4_t vvr = vdupq_n_f32(vr);
+            uint32_t j = 0u;
+            for (; j + 4u <= i; j += 4u) {
+                vst1q_f32(p_vec + j,
+                          vfmaq_f32(vld1q_f32(p_vec + j), vvr, vld1q_f32(Qr + j)));
+            }
+            for (; j < i; j++) p_vec[j] = fmaf(vr, Qr[j], p_vec[j]);
+        }
+        // Q[r, c] -= vi[r] * w[c]
+        for (uint32_t r = 0u; r < i; r++) {
+            const float vr = vi[r];
+            float *Qr = Q + (size_t)r * K;
+            const float32x4_t vvr = vdupq_n_f32(vr);
+            uint32_t j = 0u;
+            for (; j + 4u <= i; j += 4u) {
+                vst1q_f32(Qr + j,
+                          vfmsq_f32(vld1q_f32(Qr + j), vvr, vld1q_f32(p_vec + j)));
+            }
+            for (; j < i; j++) Qr[j] = fmaf(-vr, p_vec[j], Qr[j]);
+        }
+    }
+
+    // Transpose Q -> Ut so each eigenvector is a contiguous row of Ut
+    // (stride-1 4-wide NEON Givens rotations in tql2!).
+    for (uint32_t r = 0u; r < K; r++) {
+        for (uint32_t c = 0u; c < K; c++) {
+            Ut[(size_t)c * K + r] = Q[(size_t)r * K + c];
+        }
+    }
+
+    // 4. Implicit QL with Wilkinson shift on tridiagonal (d, e).
+    for (uint32_t i = 1u; i < K; i++) e[i - 1u] = e[i];
+    e[K - 1u] = 0.0f;
+
+    for (uint32_t l = 0u; l < K; l++) {
+        uint32_t iter = 0u;
+        for (;;) {
+            uint32_t m = l;
+            while (m + 1u < K) {
+                float dd = fabsf(d[m]) + fabsf(d[m + 1u]);
+                if (fabsf(e[m]) <= 1.1920929e-7f * dd) break;
+                m++;
+            }
+            if (m == l) break;
+            if (++iter > 50u) break;
+
+            float g = (d[l + 1u] - d[l]) / (2.0f * e[l]);
+            float r = gfd_hypot_f32(g, 1.0f);
+            g = d[m] - d[l] + e[l] / (g + ((g >= 0.0f) ? r : -r));
+            float s = 1.0f, c = 1.0f, p = 0.0f;
+            int broke = 0;
+            for (int ii = (int)m - 1; ii >= (int)l; ii--) {
+                const uint32_t i = (uint32_t)ii;
+                float f = s * e[i];
+                float b = c * e[i];
+                r = gfd_hypot_f32(f, g);
+                e[i + 1u] = r;
+                if (r == 0.0f) {
+                    d[i + 1u] -= p;
+                    e[m] = 0.0f;
+                    broke = 1;
+                    break;
                 }
-                // Update eigenvectors U (store U^T in rows for contiguous NEON!)
-                // Wait: storing U as rows of U^T (row p = eigenvector p) makes
-                // the rotation completely contiguous with 4-wide NEON!
-                float *Up = U + (size_t)p * K;
-                float *Uq = U + (size_t)q * K;
+                s = f / r;
+                c = g / r;
+                g = d[i + 1u] - p;
+                r = (d[i] - g) * s + 2.0f * c * b;
+                p = s * r;
+                d[i + 1u] = g + p;
+                g = c * r - b;
+
+                // Contiguous 4-wide NEON Givens rotation on rows i and i+1 of Ut
+                float *U0 = Ut + (size_t)i * K;
+                float *U1 = Ut + (size_t)(i + 1u) * K;
                 const float32x4_t vc = vdupq_n_f32(c);
                 const float32x4_t vs = vdupq_n_f32(s);
-                uint32_t r = 0u;
-                for (; r + 4u <= K; r += 4u) {
-                    float32x4_t vp = vld1q_f32(Up + r);
-                    float32x4_t vq = vld1q_f32(Uq + r);
-                    vst1q_f32(Up + r, vfmsq_f32(vmulq_f32(vc, vp), vs, vq));
-                    vst1q_f32(Uq + r, vfmaq_f32(vmulq_f32(vc, vq), vs, vp));
+                uint32_t j = 0u;
+                for (; j + 4u <= K; j += 4u) {
+                    float32x4_t u0 = vld1q_f32(U0 + j);
+                    float32x4_t u1 = vld1q_f32(U1 + j);
+                    vst1q_f32(U1 + j, vfmaq_f32(vmulq_f32(vc, u1), vs, u0));
+                    vst1q_f32(U0 + j, vfmsq_f32(vmulq_f32(vc, u0), vs, u1));
                 }
-                for (; r < K; r++) {
-                    float up = Up[r], uq = Uq[r];
-                    Up[r] = c * up - s * uq;
-                    Uq[r] = s * up + c * uq;
+                for (; j < K; j++) {
+                    float u0 = U0[j], u1 = U1[j];
+                    U1[j] = s * u0 + c * u1;
+                    U0[j] = c * u0 - s * u1;
                 }
             }
+            if (broke) continue;
+            d[l] -= p;
+            e[l] = g;
+            e[m] = 0.0f;
         }
     }
+
+    for (uint32_t i = 0u; i < K; i++) A[(size_t)i * K + i] = d[i] * scale;
 }
 
 typedef struct letkf_ctx {
@@ -3616,23 +4025,49 @@ static void letkf_part(void *vctx, uint32_t c, uint32_t chunks)
                 yp[k] = ybo[k] - ymean;
                 c_inn[k] = fmaf(yp[k], innov, c_inn[k]);
             }
-            // Rank-1 symmetric update A += r_inv * yp * yp^T (upper triangle + mirror)
-            for (uint32_t p = 0u; p < K; p++) {
+            // Upper-triangle 4-row-blocked NEON rank-1 symmetric update
+            uint32_t p = 0u;
+            for (; p + 4u <= K; p += 4u) {
+                const float32x4_t w0 = vdupq_n_f32(r_inv * yp[p + 0u]);
+                const float32x4_t w1 = vdupq_n_f32(r_inv * yp[p + 1u]);
+                const float32x4_t w2 = vdupq_n_f32(r_inv * yp[p + 2u]);
+                const float32x4_t w3 = vdupq_n_f32(r_inv * yp[p + 3u]);
+                float *A0 = A + (size_t)(p + 0u) * K;
+                float *A1 = A + (size_t)(p + 1u) * K;
+                float *A2 = A + (size_t)(p + 2u) * K;
+                float *A3 = A + (size_t)(p + 3u) * K;
+                uint32_t q = p;
+                for (; q + 4u <= K; q += 4u) {
+                    float32x4_t yv = vld1q_f32(yp + q);
+                    vst1q_f32(A0 + q, vfmaq_f32(vld1q_f32(A0 + q), w0, yv));
+                    vst1q_f32(A1 + q, vfmaq_f32(vld1q_f32(A1 + q), w1, yv));
+                    vst1q_f32(A2 + q, vfmaq_f32(vld1q_f32(A2 + q), w2, yv));
+                    vst1q_f32(A3 + q, vfmaq_f32(vld1q_f32(A3 + q), w3, yv));
+                }
+                for (; q < K; q++) {
+                    float yq = yp[q];
+                    A0[q] = fmaf(r_inv * yp[p + 0u], yq, A0[q]);
+                    A1[q] = fmaf(r_inv * yp[p + 1u], yq, A1[q]);
+                    A2[q] = fmaf(r_inv * yp[p + 2u], yq, A2[q]);
+                    A3[q] = fmaf(r_inv * yp[p + 3u], yq, A3[q]);
+                }
+            }
+            for (; p < K; p++) {
                 const float wp = r_inv * yp[p];
                 float *Ap = A + (size_t)p * K;
-                const float32x4_t vwp = vdupq_n_f32(wp);
-                uint32_t q = 0u;
-                for (; q + 4u <= K; q += 4u) {
-                    float32x4_t a = vld1q_f32(Ap + q);
-                    float32x4_t yv = vld1q_f32(yp + q);
-                    vst1q_f32(Ap + q, vfmaq_f32(a, vwp, yv));
-                }
-                for (; q < K; q++) Ap[q] = fmaf(wp, yp[q], Ap[q]);
+                for (uint32_t q = p; q < K; q++) Ap[q] = fmaf(wp, yp[q], Ap[q]);
             }
         }
         if ((loc_ef & 1) != 0) break;
 
-        // Check A and c_inn finiteness before Jacobi
+        // Mirror strict upper triangle of A to lower triangle once.
+        for (uint32_t p = 0u; p < K; p++) {
+            for (uint32_t q = p + 1u; q < K; q++) {
+                A[(size_t)q * K + p] = A[(size_t)p * K + q];
+            }
+        }
+
+        // Check A and c_inn finiteness before eigensolve
         int bad_a = 0;
         for (size_t i = 0u; i < (size_t)K * K; i++) {
             if (!isfinite(A[i])) {
@@ -3648,9 +4083,9 @@ static void letkf_part(void *vctx, uint32_t c, uint32_t chunks)
             break;
         }
 
-        // Exact symmetric cyclic Jacobi eigendecomposition A = U * diag(lam) * U^T
-        // Note: Ut stores eigenvectors in its rows (Ut[j * K + i] = U[i, j]).
-        jacobi_sym_f32(K, A, Ut);
+        // Exact symmetric Householder tred2 + implicit QL tql2 eigensolver:
+        // A = U * diag(lam) * U^T, Ut rows are eigenvectors u_j.
+        sym_eig_tred2_tql2_f32(K, A, Ut);
 
         for (uint32_t j = 0u; j < K; j++) {
             float lam = A[(size_t)j * K + j];
@@ -3670,34 +4105,68 @@ static void letkf_part(void *vctx, uint32_t c, uint32_t chunks)
         float tmp_c[BM_GFD_MAX_LETKF_K];
         for (uint32_t j = 0u; j < K; j++) {
             const float *uj = Ut + (size_t)j * K;
-            float dot = 0.0f;
-            for (uint32_t i = 0u; i < K; i++) dot = fmaf(uj[i], c_inn[i], dot);
+            float32x4_t vd = vdupq_n_f32(0.0f);
+            uint32_t i = 0u;
+            for (; i + 4u <= K; i += 4u) {
+                vd = vfmaq_f32(vd, vld1q_f32(uj + i), vld1q_f32(c_inn + i));
+            }
+            float dot = vaddvq_f32(vd);
+            for (; i < K; i++) dot = fmaf(uj[i], c_inn[i], dot);
             tmp_c[j] = dot * inv_lam[j];
         }
         memset(w_mean, 0, (size_t)K * sizeof(float));
         for (uint32_t j = 0u; j < K; j++) {
             const float *uj = Ut + (size_t)j * K;
             const float tc = tmp_c[j];
-            for (uint32_t i = 0u; i < K; i++) {
-                w_mean[i] = fmaf(tc, uj[i], w_mean[i]);
+            const float32x4_t vtc = vdupq_n_f32(tc);
+            uint32_t i = 0u;
+            for (; i + 4u <= K; i += 4u) {
+                vst1q_f32(w_mean + i,
+                          vfmaq_f32(vld1q_f32(w_mean + i), vtc, vld1q_f32(uj + i)));
             }
+            for (; i < K; i++) w_mean[i] = fmaf(tc, uj[i], w_mean[i]);
         }
 
-        // Wa = U * diag(sqrt((K-1)/lam)) * U^T = sum_j sqrt_lam[j] * u_j * u_j^T
+        // Wa = U * diag(sqrt((K-1)/lam)) * U^T (upper triangle 4-row NEON + mirror)
         memset(Wa, 0, (size_t)K * K * sizeof(float));
         for (uint32_t j = 0u; j < K; j++) {
             const float *uj = Ut + (size_t)j * K;
             const float sl = sqrt_lam[j];
-            for (uint32_t p = 0u; p < K; p++) {
+            uint32_t p = 0u;
+            for (; p + 4u <= K; p += 4u) {
+                const float32x4_t w0 = vdupq_n_f32(sl * uj[p + 0u]);
+                const float32x4_t w1 = vdupq_n_f32(sl * uj[p + 1u]);
+                const float32x4_t w2 = vdupq_n_f32(sl * uj[p + 2u]);
+                const float32x4_t w3 = vdupq_n_f32(sl * uj[p + 3u]);
+                float *W0 = Wa + (size_t)(p + 0u) * K;
+                float *W1 = Wa + (size_t)(p + 1u) * K;
+                float *W2 = Wa + (size_t)(p + 2u) * K;
+                float *W3 = Wa + (size_t)(p + 3u) * K;
+                uint32_t q = p;
+                for (; q + 4u <= K; q += 4u) {
+                    float32x4_t uv = vld1q_f32(uj + q);
+                    vst1q_f32(W0 + q, vfmaq_f32(vld1q_f32(W0 + q), w0, uv));
+                    vst1q_f32(W1 + q, vfmaq_f32(vld1q_f32(W1 + q), w1, uv));
+                    vst1q_f32(W2 + q, vfmaq_f32(vld1q_f32(W2 + q), w2, uv));
+                    vst1q_f32(W3 + q, vfmaq_f32(vld1q_f32(W3 + q), w3, uv));
+                }
+                for (; q < K; q++) {
+                    float uq = uj[q];
+                    W0[q] = fmaf(sl * uj[p + 0u], uq, W0[q]);
+                    W1[q] = fmaf(sl * uj[p + 1u], uq, W1[q]);
+                    W2[q] = fmaf(sl * uj[p + 2u], uq, W2[q]);
+                    W3[q] = fmaf(sl * uj[p + 3u], uq, W3[q]);
+                }
+            }
+            for (; p < K; p++) {
                 const float wp = sl * uj[p];
                 float *Wp = Wa + (size_t)p * K;
-                const float32x4_t vwp = vdupq_n_f32(wp);
-                uint32_t q = 0u;
-                for (; q + 4u <= K; q += 4u) {
-                    vst1q_f32(Wp + q,
-                              vfmaq_f32(vld1q_f32(Wp + q), vwp, vld1q_f32(uj + q)));
-                }
-                for (; q < K; q++) Wp[q] = fmaf(wp, uj[q], Wp[q]);
+                for (uint32_t q = p; q < K; q++) Wp[q] = fmaf(wp, uj[q], Wp[q]);
+            }
+        }
+        for (uint32_t p = 0u; p < K; p++) {
+            for (uint32_t q = p + 1u; q < K; q++) {
+                Wa[(size_t)q * K + p] = Wa[(size_t)p * K + q];
             }
         }
         // Project Wa rows to exact zero-sum (Wa * 1 = 0) so X_a' * 1 = 0
