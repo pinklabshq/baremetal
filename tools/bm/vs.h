@@ -828,4 +828,15 @@ bm_status vs_bem_prepare(const vs_request *request, vs_pair *pair,
 bm_status vs_gfd_prepare(const vs_request *request, vs_pair *pair,
                          char *message, size_t message_size);
 
+// Whole-machine analog SPICE circuit simulation cases (whole-machine batched
+// nonlinear MOSFET/diode/BJT device evaluation, whole-machine & pure-GPU
+// batched nonlinear Newton-Raphson DC MNA solver, single-CB L-stable TR-BDF2
+// transient integrator, whole-machine batched complex small-signal AC sweep,
+// and single-CB indirect-dispatch 2D on-chip PDN IR-drop PCG solver) raced
+// against Apple MPSGraph (exL1/exL0/L1/L0 + .ev), Accelerate ($NEWLAPACK
+// sgesv_/cgesv_, SparseSolve CG, vDSP/vForce), and zero-malloc 10-core GCD
+// baselines.
+bm_status vs_circuit_prepare(const vs_request *request, vs_pair *pair,
+                             char *message, size_t message_size);
+
 #endif

@@ -579,6 +579,12 @@ typedef struct vs_case {
 #define GFD_BAROCLINIC_SIZES                                                   \
     "32x128x128x8 32x256x256x8 64x256x256x4 64x256x256x8"
 #define GFD_LETKF_SIZES "8192x32x64 16384x32x64 32768x32x64 16384x64x64"
+#define CIRCUIT_DEV_EVAL_SIZES "262144 1048576 4194304 8388608"
+#define CIRCUIT_DC_SOLVE_SIZES "4096x16 8192x24 16384x16 8192x32"
+#define CIRCUIT_TRANSIENT_SIZES "2048x16x32 4096x16x32 4096x24x24 2048x32x24"
+#define CIRCUIT_AC_SWEEP_SIZES "256x128x16 512x128x24 256x256x24 256x128x32"
+#define CIRCUIT_PDN_SOLVE_SIZES                                                \
+    "256x256x120 512x512x120 768x768x120 1024x1024x120"
 
 // One line per case. A case on another device brings its own prepare.
 static const vs_case cases[] = {
@@ -3050,6 +3056,40 @@ static const vs_case cases[] = {
      "(ssyevd_/ssyev_) and 1T Accelerate",
      "bm_gpu_gfd_letkf_f32 (HETERO TG-SRAM GPU + 10-core NEON)",
      GFD_LETKF_SIZES, "256x16x16", vs_gfd_prepare},
+    // Whole-machine analog SPICE circuit simulation engine raced against Apple
+    // MPSGraph (exL1/exL0/L1/L0 + .ev), Accelerate ($NEWLAPACK sgesv_/cgesv_,
+    // SparseSolve CG, vDSP/vForce), and zero-malloc 10-core GCD baselines.
+    {"circuit.hetero.device_eval.f32",
+     "fastest passing of MPSGraph (exL1/exL0/L1/L0 + .ev), vForce + 10-core "
+     "GCD, and 10-core GCD",
+     "bm_gpu_circuit_device_eval_f32 (HETERO Metal + 10-core NEON compact "
+     "models)",
+     CIRCUIT_DEV_EVAL_SIZES, "4096", vs_circuit_prepare},
+    {"circuit.hetero.dc_solve.f32",
+     "fastest passing of 10-core Accelerate $NEWLAPACK sgesv_ and 10-core GCD "
+     "Newton-Raphson MNA",
+     "bm_gpu_circuit_dc_solve_f32 (HETERO Metal + 10-core NEON batched NR MNA)",
+     CIRCUIT_DC_SOLVE_SIZES, "64x8", vs_circuit_prepare},
+    {"gpu.circuit.transient.f32",
+     "fastest passing of 10-core Accelerate $NEWLAPACK sgesv_ and 10-core GCD "
+     "TR-BDF2 MNA",
+     "bm_gpu_circuit_transient_f32 (single-CB Metal L-stable TR-BDF2 MNA)",
+     CIRCUIT_TRANSIENT_SIZES, "64x8x8", vs_circuit_prepare},
+    {"circuit.hetero.ac_sweep.f32",
+     "fastest passing of 10-core Accelerate $NEWLAPACK cgesv_ and 10-core GCD "
+     "complex MNA LU",
+     "bm_gpu_circuit_ac_sweep_f32 (HETERO Metal + 10-core NEON AC sweep)",
+     CIRCUIT_AC_SWEEP_SIZES, "16x16x8", vs_circuit_prepare},
+    {"gpu.circuit.pdn_solve.f32",
+     "fastest passing of Accelerate SparseSolve CG, MPSGraph for-loop PCG "
+     "(exL1/exL0/L1/L0 + .ev), 10-core GCD + vDSP, and 10-core GCD Cheb3",
+     "bm_gpu_circuit_pdn_solve_f32 (single-CB indirect-dispatch Metal PDN PCG)",
+     CIRCUIT_PDN_SOLVE_SIZES, "32x32x80", vs_circuit_prepare},
+    {"gpu.circuit.dc_solve.f32",
+     "fastest passing of 10-core Accelerate $NEWLAPACK sgesv_ and 10-core GCD "
+     "Newton-Raphson MNA",
+     "bm_gpu_circuit_dc_solve_f32 (GPU register/TG-SRAM batched NR MNA)",
+     CIRCUIT_DC_SOLVE_SIZES, "64x8", vs_circuit_prepare},
 };
 
 #define CASE_COUNT (sizeof cases / sizeof cases[0])
