@@ -11,7 +11,8 @@
 extern "C" {
 #endif
 
-// Galois-field erasure and error correction on the 10-core NEON CPU:
+// Galois-field erasure and error correction across the 10-core NEON CPU,
+// runtime-compiled Metal GPU, and both at once on unified memory:
 //
 //   1. rs_encode_u8: systematic Cauchy Reed-Solomon over GF(2^8)
 //      (x^8 + x^4 + x^3 + x^2 + 1, 0x11D, generator 0x02). Parity row i is
@@ -48,14 +49,26 @@ extern "C" {
 //      X_b = A_b^-1 Y_b. Reports each block's rank; rank-deficient blocks are
 //      written as zeros.
 //
+//   6. BM_CODING_HETERO splits stripe bytes (1-3) or batch items (4, 5)
+//      between the GPU and the CPU on 128-byte cache-line-disjoint
+//      boundaries: the split offset and the row stride both have to be
+//      multiples of 128 bytes, otherwise the call runs whole on one device.
+//      The fraction is calibrated from GPU timestamps and CPU wall time and
+//      recalibrated every 64 calls. A fraction below 0.1, or a split whose
+//      measured wall time does not beat the CPU alone, runs the call on the
+//      CPU; while the CPU keeps winning, the interval between GPU re-probes
+//      doubles up to 4096 calls.
+//
 // Layouts: shard j of a stripe occupies bytes [j * len, (j + 1) * len) of
 // its buffer. Reconstruction takes the whole (k + m)-shard stripe (data
 // shards 0..k-1, then parity shards 0..m-1); erased slots are ignored and
 // may hold anything. It writes the erased shards to out in the listed order.
 //
-// Status priority, first match wins: BM_ERR_ARG (NULL pointer),
-// BM_ERR_RANGE (params, shape, length, byte counts past 64 bits, or more
-// than m erased shards), BM_ERR_ARG (overlapping input and output),
+// Status priority, first match wins: BM_ERR_ARG (NULL handle or pointer,
+// command buffer of another device), BM_ERR_RANGE (params, shape, length,
+// byte counts past 64 bits, or more than m erased shards), BM_ERR_ARG
+// (MTLStorageModePrivate buffer under BM_CODING_CPU or BM_CODING_HETERO,
+// buffer too small, misaligned offset, overlapping input and output),
 // BM_ERR_RANGE (erased index >= k + m or repeated). Data-dependent outcomes
 // (uncorrectable codewords, singular blocks) are reported per item and are
 // not errors when the per-item output is requested.
@@ -66,12 +79,31 @@ extern "C" {
 #define BM_CODING_DECODE_MAX_N 255u
 #define BM_CODING_RLNC_MAX_K 64u
 
+typedef enum bm_coding_mode {
+    BM_CODING_AUTO = 0,
+    BM_CODING_GPU = 1,
+    BM_CODING_CPU = 2,
+    BM_CODING_HETERO = 3
+} bm_coding_mode;
+
 // NULL selects defaults. threads == 0 uses every performance core; values
 // above BM_CODING_MAX_THREADS return BM_ERR_RANGE. flags must be 0.
 typedef struct bm_coding_params {
     uint32_t threads;
     uint32_t flags;
 } bm_coding_params;
+
+// Filled by synchronous bm_gpu_coding_* calls when info != NULL. Asking for
+// it makes the call wait for GPU timestamps; pass NULL in timed loops.
+// gpu_items and cpu_items count stripe bytes per shard (operations 1-3) or
+// batch items (operations 4 and 5) run on each device.
+typedef struct bm_coding_info {
+    double gpu_ns;
+    uint64_t bytes_in;
+    uint64_t bytes_out;
+    uint64_t gpu_items;
+    uint64_t cpu_items;
+} bm_coding_info;
 
 // ---------------------------------------------------------------------------
 // Pure helpers
@@ -165,6 +197,112 @@ bm_status bm_cpu_coding_rlnc_solve_u8(uint32_t k, uint64_t len, uint64_t batch,
                                       const uint8_t *payload, uint8_t *out,
                                       uint32_t *rank_out,
                                       const bm_coding_params *params);
+
+// ---------------------------------------------------------------------------
+// Metal GPU and whole-machine engine (void * takes bridged id<MTLDevice>,
+// id<MTLCommandQueue>, id<MTLCommandBuffer> and id<MTLBuffer>)
+// ---------------------------------------------------------------------------
+
+typedef struct bm_gpu_coding bm_gpu_coding;
+
+// device and queue may be NULL; when both are given queue.device must be
+// device. Shaders compile at runtime into a per-device cache.
+bm_status bm_gpu_coding_create(void *device, void *queue, bm_coding_mode mode,
+                               bm_gpu_coding **out, char *message,
+                               size_t message_size);
+
+void bm_gpu_coding_free(bm_gpu_coding *ctx);
+
+// 0 < gpu_frac < 1 fixes the HETERO GPU share; gpu_frac == 0 restores
+// adaptive calibration. Anything else returns BM_ERR_ARG.
+bm_status bm_gpu_coding_set_split(bm_gpu_coding *ctx, float gpu_frac);
+
+// Single-command-buffer encoders. They never wait: temporary state comes from
+// a per-slot pool whose slots are released by an MTLSharedEvent the command
+// buffer signals. Private and shared buffers are both accepted; every byte
+// offset must be a multiple of 4. Outputs written:
+//   rs_encode_u8:            m * len bytes at parity_off
+//   rs_reconstruct_u8:       n_erased * len bytes at out_off
+//   fft_rs_encode_u16:       m * len bytes at parity_off
+//   fft_rs_reconstruct_u16:  n_erased * len bytes at out_off
+//   rs_decode_errors_u8:     batch * n bytes at out_off, batch * 4 bytes
+//                            (int32) at corrected_off
+//   rlnc_solve_u8:           batch * k * len bytes at out_off, batch * 4
+//                            bytes (uint32 rank) at rank_off
+
+bm_status bm_gpu_coding_rs_encode_u8_encode(bm_gpu_coding *ctx, void *cb,
+                                            uint32_t k, uint32_t m,
+                                            uint64_t len, void *data_buf,
+                                            size_t data_off, void *parity_buf,
+                                            size_t parity_off);
+
+bm_status bm_gpu_coding_rs_reconstruct_u8_encode(
+    bm_gpu_coding *ctx, void *cb, uint32_t k, uint32_t m, uint64_t len,
+    void *shards_buf, size_t shards_off, const uint32_t *erased,
+    uint32_t n_erased, void *out_buf, size_t out_off);
+
+bm_status bm_gpu_coding_fft_rs_encode_u16_encode(
+    bm_gpu_coding *ctx, void *cb, uint32_t k, uint32_t m, uint64_t len,
+    void *data_buf, size_t data_off, void *parity_buf, size_t parity_off);
+
+bm_status bm_gpu_coding_fft_rs_reconstruct_u16_encode(
+    bm_gpu_coding *ctx, void *cb, uint32_t k, uint32_t m, uint64_t len,
+    void *shards_buf, size_t shards_off, const uint32_t *erased,
+    uint32_t n_erased, void *out_buf, size_t out_off);
+
+// mask_buf may be nil; corrected_buf may not. in_buf == out_buf with
+// in_off == out_off decodes in place.
+bm_status bm_gpu_coding_rs_decode_errors_u8_encode(
+    bm_gpu_coding *ctx, void *cb, uint32_t n, uint32_t k, uint64_t batch,
+    void *in_buf, size_t in_off, void *mask_buf, size_t mask_off,
+    void *out_buf, size_t out_off, void *corrected_buf, size_t corrected_off);
+
+// rank_buf may not be nil.
+bm_status bm_gpu_coding_rlnc_solve_u8_encode(
+    bm_gpu_coding *ctx, void *cb, uint32_t k, uint64_t len, uint64_t batch,
+    void *coef_buf, size_t coef_off, void *payload_buf, size_t payload_off,
+    void *out_buf, size_t out_off, void *rank_buf, size_t rank_off);
+
+// Synchronous calls in the context's mode. Buffers start at offset 0.
+// BM_CODING_CPU and BM_CODING_HETERO reject MTLStorageModePrivate buffers
+// with BM_ERR_ARG; BM_CODING_GPU and BM_CODING_AUTO run them on the GPU.
+// Contexts are safe to share between threads.
+
+bm_status bm_gpu_coding_rs_encode_u8(bm_gpu_coding *ctx, uint32_t k,
+                                     uint32_t m, uint64_t len, void *data_buf,
+                                     void *parity_buf,
+                                     const bm_coding_params *params,
+                                     bm_coding_info *info);
+
+bm_status bm_gpu_coding_rs_reconstruct_u8(
+    bm_gpu_coding *ctx, uint32_t k, uint32_t m, uint64_t len, void *shards_buf,
+    const uint32_t *erased, uint32_t n_erased, void *out_buf,
+    const bm_coding_params *params, bm_coding_info *info);
+
+bm_status bm_gpu_coding_fft_rs_encode_u16(bm_gpu_coding *ctx, uint32_t k,
+                                          uint32_t m, uint64_t len,
+                                          void *data_buf, void *parity_buf,
+                                          const bm_coding_params *params,
+                                          bm_coding_info *info);
+
+bm_status bm_gpu_coding_fft_rs_reconstruct_u16(
+    bm_gpu_coding *ctx, uint32_t k, uint32_t m, uint64_t len, void *shards_buf,
+    const uint32_t *erased, uint32_t n_erased, void *out_buf,
+    const bm_coding_params *params, bm_coding_info *info);
+
+// corrected is a host array of batch entries or NULL, as in the CPU call.
+bm_status bm_gpu_coding_rs_decode_errors_u8(
+    bm_gpu_coding *ctx, uint32_t n, uint32_t k, uint64_t batch, void *in_buf,
+    void *mask_buf, void *out_buf, int32_t *corrected,
+    const bm_coding_params *params, bm_coding_info *info);
+
+// rank_out is a host array of batch entries or NULL, as in the CPU call.
+bm_status bm_gpu_coding_rlnc_solve_u8(bm_gpu_coding *ctx, uint32_t k,
+                                      uint64_t len, uint64_t batch,
+                                      void *coef_buf, void *payload_buf,
+                                      void *out_buf, uint32_t *rank_out,
+                                      const bm_coding_params *params,
+                                      bm_coding_info *info);
 
 #ifdef __cplusplus
 }
