@@ -328,7 +328,8 @@ if(NOT CMAKE_C_FLAGS MATCHES "-fsanitize" AND NOT BM_SANITIZE)
             $<TARGET_FILE:test_sar> $<TARGET_FILE:test_optics>
             $<TARGET_FILE:test_dg> $<TARGET_FILE:test_bem>
             $<TARGET_FILE:test_gfd> $<TARGET_FILE:test_circuit>
-            $<TARGET_FILE:test_lattice> $<TARGET_FILE:test_voronoi>)
+            $<TARGET_FILE:test_lattice> $<TARGET_FILE:test_voronoi>
+            $<TARGET_FILE:test_tns>)
   set_tests_properties(sme_streaming_only PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 # The listings under tests/sme say the check itself works: it must reject SVE
@@ -2025,3 +2026,25 @@ target_link_libraries(test_voronoi PRIVATE
   "-framework Foundation")
 add_test(NAME voronoi_hw COMMAND test_voronoi hw)
 set_tests_properties(voronoi_hw PROPERTIES LABELS hw TIMEOUT 600)
+
+# test_tns checks the tensor network engine (MPS/MPO contraction, canonicalize
+# and TT-SVD, MPO-MPS zip-up, real/imaginary-time TEBD, two-site DMRG H_eff
+# matvec, and variational DMRG sweeps) against exact full-Hilbert-space d^L
+# dense pure-double references, isometry and Oseledets Frobenius bounds, Bell
+# and GHZ entanglement entropy, unitary norm/energy conservation, exact ED
+# ground states (Heisenberg AFM and critical TFIM), Bethe-ansatz bulk energy,
+# NONFINITE > RANGE priority, extreme [1e-35, 1e35] summaries, and 4-thread
+# CPU TSan stress (non-hw); tns_hw verifies Metal GPU, AUTO, CPU, and HETERO
+# parity across all six operations, the strict MTLStorageModePrivate matrix at
+# B=1, pure-GPU info finiteness parity, single-CB 6-op composable _encode
+# chaining at off4=4u with 0xA5 guard canaries, extreme 0.01/0.99 and odd
+# 128B-disjoint HETERO splits with 66-call adaptive recalibration, and
+# 4-caller shared-handle TSan stress.
+bm_add_test(test_tns SOURCES test_tns.m)
+target_compile_options(test_tns PRIVATE
+  $<$<COMPILE_LANGUAGE:OBJC>:-fobjc-arc>)
+target_link_libraries(test_tns PRIVATE
+  "-framework Metal"
+  "-framework Foundation")
+add_test(NAME tns_hw COMMAND test_tns hw)
+set_tests_properties(tns_hw PROPERTIES LABELS hw TIMEOUT 300)
