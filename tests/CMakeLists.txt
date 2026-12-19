@@ -327,7 +327,8 @@ if(NOT CMAKE_C_FLAGS MATCHES "-fsanitize" AND NOT BM_SANITIZE)
             $<TARGET_FILE:test_transport> $<TARGET_FILE:test_mhd>
             $<TARGET_FILE:test_sar> $<TARGET_FILE:test_optics>
             $<TARGET_FILE:test_dg> $<TARGET_FILE:test_bem>
-            $<TARGET_FILE:test_gfd> $<TARGET_FILE:test_circuit>)
+            $<TARGET_FILE:test_gfd> $<TARGET_FILE:test_circuit>
+            $<TARGET_FILE:test_lattice>)
   set_tests_properties(sme_streaming_only PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 # The listings under tests/sme say the check itself works: it must reject SVE
@@ -1974,3 +1975,28 @@ target_link_libraries(test_circuit PRIVATE
   "-framework Foundation")
 add_test(NAME circuit_hw COMMAND test_circuit hw)
 set_tests_properties(circuit_hw PROPERTIES LABELS hw TIMEOUT 300)
+
+# Whole-machine statistical mechanics and lattice gauge theory checks cover
+# Philox-4x32-10 known answers, descriptor validation, exact 4x4 Ising and q=3
+# Potts enumeration (energy, |m|, m^2, heat capacity), Onsager energy below and
+# above T_c with the Yang magnetization, T->0 and T->inf limits, bitwise
+# thread-count invariance and chain continuation, Fisher O(3) and Bessel O(2)
+# energies, microcanonical overrelaxation, SU(2) and SU(3) strong-coupling
+# plaquettes, unitarity, gauge invariance of plaquettes, Wilson loops and
+# stout-smeared plaquettes, double-precision observable references, NONFINITE >
+# RANGE priority, and 4-thread CPU stress (non-hw); lattice_hw verifies Metal
+# GPU, CPU, AUTO, and HETERO parity across all five operations (discrete spins
+# bitwise), fixed 0.01/0.5/0.99 HETERO splits, device-side unitarity,
+# overrelaxation and gauge invariance, overflow-proof 1e38 and normal-range
+# 1e-35 summaries, strict MTLStorageModePrivate matrices at minimal shapes,
+# single-CB 5-op encode chaining with off4=4u and 0xA5 guard canaries, 66-call
+# recalibration, whole-job placement of replica sets with no
+# cache-line-disjoint split, and 4-caller shared-handle TSan stress.
+bm_add_test(test_lattice SOURCES test_lattice.m)
+target_compile_options(test_lattice PRIVATE
+  $<$<COMPILE_LANGUAGE:OBJC>:-fobjc-arc>)
+target_link_libraries(test_lattice PRIVATE
+  "-framework Metal"
+  "-framework Foundation")
+add_test(NAME lattice_hw COMMAND test_lattice hw)
+set_tests_properties(lattice_hw PROPERTIES LABELS hw TIMEOUT 300)
