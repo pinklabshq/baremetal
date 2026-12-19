@@ -327,7 +327,7 @@ if(NOT CMAKE_C_FLAGS MATCHES "-fsanitize" AND NOT BM_SANITIZE)
             $<TARGET_FILE:test_transport> $<TARGET_FILE:test_mhd>
             $<TARGET_FILE:test_sar> $<TARGET_FILE:test_optics>
             $<TARGET_FILE:test_dg> $<TARGET_FILE:test_bem>
-            $<TARGET_FILE:test_gfd>)
+            $<TARGET_FILE:test_gfd> $<TARGET_FILE:test_circuit>)
   set_tests_properties(sme_streaming_only PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 # The listings under tests/sme say the check itself works: it must reject SVE
@@ -1955,3 +1955,22 @@ target_link_libraries(test_gfd PRIVATE
   "-framework Foundation")
 add_test(NAME gfd_hw COMMAND test_gfd hw)
 set_tests_properties(gfd_hw PROPERTIES LABELS hw TIMEOUT 300)
+
+# test_circuit checks the analog SPICE circuit engine against pure-double
+# references and analytical circuit theorems (central-FD device Jacobians, C1
+# continuity, passive reciprocity, KCL/diode-bridge/CMOS/diff-pair DC
+# equilibria, RC/RLC damped waveforms, TR-BDF2 O(h^2) convergence, charge/flux
+# conservation, RLC resonance, 4th-order Butterworth ladder, Tellegen complex
+# power, PDN KCL/maximum principle/global power balance, NONFINITE > RANGE, and
+# 4-thread CPU TSan); circuit_hw verifies Metal GPU and HETERO parity across
+# all MNA tiers, full-range summaries, strict MTLStorageModePrivate rules,
+# single-CB 5-op encode at off4=4u with 0xA5 canaries, extreme hetero splits
+# with 66-call recalibration, and 4-caller shared-handle TSan stress.
+bm_add_test(test_circuit SOURCES test_circuit.m)
+target_compile_options(test_circuit PRIVATE
+  $<$<COMPILE_LANGUAGE:OBJC>:-fobjc-arc>)
+target_link_libraries(test_circuit PRIVATE
+  "-framework Metal"
+  "-framework Foundation")
+add_test(NAME circuit_hw COMMAND test_circuit hw)
+set_tests_properties(circuit_hw PROPERTIES LABELS hw TIMEOUT 300)
