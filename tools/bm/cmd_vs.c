@@ -600,6 +600,12 @@ typedef struct vs_case {
 #define VORONOI_CVT_SIZES "16384x10 32768x10 65536x10 131072x8"
 #define VORONOI_SDOT_SIZES "8192x12 16384x12 32768x12 65536x10"
 #define VORONOI_EDT_SIZES "128x128x128 256x256x128 256x256x256 384x384x256"
+#define TNS_EXPECT_SIZES "64x32x64 64x64x32 128x32x64 128x64x32"
+#define TNS_CANON_SIZES "32x16x128 32x32x64 64x16x128 64x32x64"
+#define TNS_MPO_APPLY_SIZES "32x16x64 32x32x32 64x16x64 64x32x32"
+#define TNS_TEBD_SIZES "32x16x64x8 32x32x32x8 64x16x64x8 64x32x32x4"
+#define TNS_HEFF_SIZES "32x5x256 64x5x128 64x8x128 128x5x64"
+#define TNS_DMRG_SIZES "16x16x32 32x16x16 32x32x8 64x16x8"
 
 // One line per case. A case on another device brings its own prepare.
 static const vs_case cases[] = {
@@ -3177,6 +3183,41 @@ static const vs_case cases[] = {
      "10-core GCD face-list clipper over a uniform grid",
      "bm_gpu_voronoi_cells3d_f32 (Metal GPU vertex-dual clipper)",
      VORONOI_CELLS_SIZES, "2048", vs_voronoi_prepare},
+    // Whole-machine baremetal tensor network engine (MPS/MPO contraction,
+    // canonicalization & TT-SVD, MPO-MPS zip-up, 2nd-order Suzuki-Trotter
+    // complex TEBD, and Metal GPU two-site DMRG H_eff matvec & Lanczos sweep)
+    // raced against Apple MPSGraph (exL1/exL0/L1/L0 + .ev) and 10-core
+    // zero-malloc Accelerate (cblas_sgemm, cblas_cgemm, $NEWLAPACK).
+    {"tns.hetero.expect.f32",
+     "fastest passing of MPSGraph (exL1/exL0/L1/L0 + .ev) and 10-core "
+     "Accelerate cblas_sgemm",
+     "bm_gpu_tns_expect_f32 (HETERO Metal MMA + 10-core NEON)",
+     TNS_EXPECT_SIZES, "8x8x4", vs_tns_prepare},
+    {"tns.hetero.canonicalize.f32",
+     "fastest passing of 10-core Accelerate cblas_sgemm + $NEWLAPACK "
+     "(sgeqrf_/sorgqr_/sgesdd_/sgesvd_)",
+     "bm_gpu_tns_canonicalize_f32 (HETERO Metal + 10-core NEON TT-SVD)",
+     TNS_CANON_SIZES, "8x8x4", vs_tns_prepare},
+    {"tns.hetero.mpo_apply.f32",
+     "fastest passing of 10-core Accelerate cblas_sgemm + $NEWLAPACK "
+     "(sgeqrf_/sorgqr_/sgesdd_/sgesvd_)",
+     "bm_gpu_tns_mpo_apply_f32 (HETERO Metal + 10-core NEON zip-up)",
+     TNS_MPO_APPLY_SIZES, "8x8x4", vs_tns_prepare},
+    {"tns.hetero.tebd.f32",
+     "fastest passing of 10-core Accelerate cblas_cgemm + $NEWLAPACK "
+     "(cgesdd_/cgesvd_)",
+     "bm_gpu_tns_tebd_f32 (HETERO Metal + 10-core NEON 2nd-order TEBD)",
+     TNS_TEBD_SIZES, "8x8x4x2", vs_tns_prepare},
+    {"gpu.tns.heff_matvec.f32",
+     "fastest passing of MPSGraph (exL1/exL0/L1/L0 + .ev) and 10-core "
+     "Accelerate cblas_sgemm",
+     "bm_gpu_tns_heff_matvec_f32 (GPU fused W12 + simdgroup-MMA H_eff)",
+     TNS_HEFF_SIZES, "16x5x8", vs_tns_prepare},
+    {"gpu.tns.dmrg_sweep.f32",
+     "fastest passing of 10-core Accelerate cblas_sgemm + $NEWLAPACK "
+     "(sgeqrf_/sorgqr_/sstevd_/sgesdd_/sgesvd_)",
+     "bm_gpu_tns_dmrg_sweep_f32 (single-CB Metal two-site Lanczos DMRG)",
+     TNS_DMRG_SIZES, "8x8x4", vs_tns_prepare},
 };
 
 #define CASE_COUNT (sizeof cases / sizeof cases[0])

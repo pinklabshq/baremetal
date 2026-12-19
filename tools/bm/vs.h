@@ -857,4 +857,14 @@ bm_status vs_lattice_prepare(const vs_request *request, vs_pair *pair,
 bm_status vs_voronoi_prepare(const vs_request *request, vs_pair *pair,
                              char *message, size_t message_size);
 
+// Whole-machine baremetal tensor network cases (whole-machine batched MPS/MPO
+// expectation, canonicalization & TT-SVD, MPO-MPS zip-up, real-time complex
+// 2nd-order Suzuki-Trotter TEBD, and Metal GPU two-site DMRG H_eff matvec &
+// Lanczos variational sweep) raced head to head against Apple MPSGraph
+// (exL1/exL0/L1/L0 + .ev) and 10-core zero-malloc Accelerate (cblas_sgemm,
+// cblas_cgemm, $NEWLAPACK sgeqrf_/sorgqr_/sgesdd_/sgesvd_/cgesdd_/cgesvd_/
+// sstevd_).
+bm_status vs_tns_prepare(const vs_request *request, vs_pair *pair,
+                         char *message, size_t message_size);
+
 #endif
