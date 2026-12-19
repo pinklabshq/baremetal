@@ -92,5 +92,6 @@
 #include <baremetal/lattice.h>
 #include <baremetal/voronoi.h>
 #include <baremetal/tns.h>
+#include <baremetal/bigint.h>
 
 #endif
