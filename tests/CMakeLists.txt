@@ -328,7 +328,7 @@ if(NOT CMAKE_C_FLAGS MATCHES "-fsanitize" AND NOT BM_SANITIZE)
             $<TARGET_FILE:test_sar> $<TARGET_FILE:test_optics>
             $<TARGET_FILE:test_dg> $<TARGET_FILE:test_bem>
             $<TARGET_FILE:test_gfd> $<TARGET_FILE:test_circuit>
-            $<TARGET_FILE:test_lattice>)
+            $<TARGET_FILE:test_lattice> $<TARGET_FILE:test_voronoi>)
   set_tests_properties(sme_streaming_only PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 # The listings under tests/sme say the check itself works: it must reject SVE
@@ -2000,3 +2000,28 @@ target_link_libraries(test_lattice PRIVATE
   "-framework Foundation")
 add_test(NAME lattice_hw COMMAND test_lattice hw)
 set_tests_properties(lattice_hw PROPERTIES LABELS hw TIMEOUT 300)
+
+# test_voronoi checks the Voronoi engine against a double-precision
+# polyhedron clipper: volumes, centroids, areas, moments and face areas of
+# Voronoi and power cells, bounded and periodic; exact SC, BCC and FCC cells
+# with their counts; partition, Euler, reciprocity and info totals; coincident
+# sites, empty power cells and cells at the plane capacity; shift invariance
+# and the volume Hessian against finite differences; Lloyd steps and energy
+# descent; Newton SDOT against a dense double solve; the distance transform
+# bit for bit against brute force, anisotropic, empty, full and tied; the
+# parameter, argument and NONFINITE-over-RANGE checks; multi-threaded runs at
+# the largest sizes bit-identical to one thread; and 4-caller CPU TSan stress
+# (non-hw). voronoi_hw covers every Metal path against the CPU in GPU,
+# HETERO and AUTO modes, statuses and summary codes on every path, the
+# MTLStorageModePrivate matrix, fixed 0.01/0.99 shares with 66-call adaptive
+# recalibration and solo side probes, single-CB chaining of every encoder
+# with 0xA5 canaries at 4-byte offsets, and 4-caller shared-engine TSan
+# stress.
+bm_add_test(test_voronoi SOURCES test_voronoi.m)
+target_compile_options(test_voronoi PRIVATE
+  $<$<COMPILE_LANGUAGE:OBJC>:-fobjc-arc>)
+target_link_libraries(test_voronoi PRIVATE
+  "-framework Metal"
+  "-framework Foundation")
+add_test(NAME voronoi_hw COMMAND test_voronoi hw)
+set_tests_properties(voronoi_hw PROPERTIES LABELS hw TIMEOUT 600)
