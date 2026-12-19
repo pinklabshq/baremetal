@@ -438,8 +438,17 @@ bm_status bm_tns_mpo_tfim_f32(uint32_t L, float jz, float hx, float *mpo_out)
 // Pure-baremetal symmetric double Jacobi eigensolver for tiny n <= 16 matrices.
 static void sym_eig_f64_small(uint32_t n, double *A, double *V, double *w)
 {
+    double amax = 0.0;
     for (uint32_t i = 0u; i < n; i++) {
-        for (uint32_t j = 0u; j < n; j++) V[i * n + j] = (i == j) ? 1.0 : 0.0;
+        for (uint32_t j = 0u; j < n; j++) {
+            V[i * n + j] = (i == j) ? 1.0 : 0.0;
+            const double av = fabs(A[i * n + j]);
+            if (av > amax) amax = av;
+        }
+    }
+    if (amax == 0.0) {
+        for (uint32_t i = 0u; i < n; i++) w[i] = 0.0;
+        return;
     }
     for (uint32_t sweep = 0u; sweep < 64u; sweep++) {
         double off = 0.0;
@@ -448,11 +457,11 @@ static void sym_eig_f64_small(uint32_t n, double *A, double *V, double *w)
                 off += fabs(A[p * n + q]);
             }
         }
-        if (off <= 1e-15 * (double)n) break;
+        if (off <= 1e-15 * (double)n * amax) break;
         for (uint32_t p = 0u; p < n; p++) {
             for (uint32_t q = p + 1u; q < n; q++) {
                 const double apq = A[p * n + q];
-                if (fabs(apq) <= 1e-16) continue;
+                if (fabs(apq) <= 1e-16 * amax) continue;
                 const double app = A[p * n + p], aqq = A[q * n + q];
                 const double tau = (aqq - app) / (2.0 * apq);
                 const double t =
@@ -1159,8 +1168,8 @@ static int householder_qr_factor_f32(uint32_t m, uint32_t n, float *A, float *R,
     }
     {
         const size_t tot = (size_t)m * n;
-        const float inv_sc = 1.0f / sc;
-        if (isfinite(inv_sc) && inv_sc > 0.0f) {
+        if (sc >= 1.0e-37f && sc <= 1.0e37f) {
+            const float inv_sc = 1.0f / sc;
             const float32x4_t vis = vdupq_n_f32(inv_sc);
             size_t i = 0u;
             for (; i + 4u <= tot; i += 4u) {
@@ -1246,7 +1255,9 @@ static int householder_qr_factor_f32(uint32_t m, uint32_t n, float *A, float *R,
     }
     for (uint32_t i = 0u; i < n; i++) {
         for (uint32_t j = i; j < n; j++) {
-            R[(size_t)i * n + j] = A[(size_t)i * n + j] * sc;
+            const float rv = A[(size_t)i * n + j] * sc;
+            if (!isfinite(rv)) return 0;
+            R[(size_t)i * n + j] = rv;
         }
     }
     return 1;
@@ -1348,8 +1359,8 @@ static int householder_qr_f32(uint32_t m, uint32_t n, float *A, float *R,
     }
     {
         const size_t tot = (size_t)m * n;
-        const float inv_sc = 1.0f / sc;
-        if (isfinite(inv_sc) && inv_sc > 0.0f) {
+        if (sc >= 1.0e-37f && sc <= 1.0e37f) {
+            const float inv_sc = 1.0f / sc;
             const float32x4_t vis = vdupq_n_f32(inv_sc);
             size_t i = 0u;
             for (; i + 4u <= tot; i += 4u) {
@@ -1436,7 +1447,9 @@ static int householder_qr_f32(uint32_t m, uint32_t n, float *A, float *R,
     }
     for (uint32_t i = 0u; i < n; i++) {
         for (uint32_t j = i; j < n; j++) {
-            R[(size_t)i * n + j] = A[(size_t)i * n + j] * sc;
+            const float rv = A[(size_t)i * n + j] * sc;
+            if (!isfinite(rv)) return 0;
+            R[(size_t)i * n + j] = rv;
         }
     }
     // Accumulate thin Q in A (from k = n-1 down to 0) with row-major NEON.
@@ -1650,10 +1663,13 @@ static void golub_kahan_bidiag_ut_f32(uint32_t m, uint32_t n, float *d,
                                    : -hypot_safe_f32(del, t12));
             mu = t22 - (den != 0.0f ? (t12 * t12) / den : 0.0f);
         }
-        const float adp = d[p] / (s2 > 0.0f ? s2 : 1.0f);
-        const float aep = e[p] / (s2 > 0.0f ? s2 : 1.0f);
-        float y = adp * adp - mu;
-        float z = adp * aep;
+        const float shift = (mu > 0.0f && s2 > 0.0f) ? (sqrtf(mu) * s2) : 0.0f;
+        const float sp = fmaxf(fmaxf(fabsf(d[p]), fabsf(e[p])), shift);
+        const float dp_s = (sp > 0.0f) ? (d[p] / sp) : 0.0f;
+        const float ep_s = (sp > 0.0f) ? (e[p] / sp) : 0.0f;
+        const float sh_s = (sp > 0.0f) ? (shift / sp) : 0.0f;
+        float y = (dp_s - sh_s) * (dp_s + sh_s);
+        float z = dp_s * ep_s;
 
         for (uint32_t k = p; k < q; k++) {
             float c, s, r;
@@ -1718,8 +1734,8 @@ static int thin_svd_real_f32(uint32_t m, uint32_t n, const float *M, float *U,
     float *vec = tau_r + n;
 
     {
-        const float inv_sc = 1.0f / sc;
-        if (isfinite(inv_sc) && inv_sc > 0.0f) {
+        if (sc >= 1.0e-37f && sc <= 1.0e37f) {
+            const float inv_sc = 1.0f / sc;
             const float32x4_t vis = vdupq_n_f32(inv_sc);
             size_t i = 0u;
             for (; i + 4u <= mn; i += 4u) {
@@ -1925,6 +1941,7 @@ static int thin_svd_real_f32(uint32_t m, uint32_t n, const float *M, float *U,
             for (uint32_t r = 0u; r < m; r++) uk[r] = -uk[r];
         }
         S[k] *= sc;
+        if (!isfinite(S[k])) return 0;
     }
     for (uint32_t i = 0u; i < n; i++) {
         uint32_t best = i;
@@ -2001,8 +2018,8 @@ static int thin_svd_cpx_f32(uint32_t m, uint32_t n, const float *M, float *U,
     float *vec = ph_r + 2u * n;
 
     {
-        const float inv_sc = 1.0f / sc;
-        if (isfinite(inv_sc) && inv_sc > 0.0f) {
+        if (sc >= 1.0e-37f && sc <= 1.0e37f) {
+            const float inv_sc = 1.0f / sc;
             const float32x4_t vis = vdupq_n_f32(inv_sc);
             size_t i = 0u;
             for (; i + 4u <= mn2; i += 4u) {
@@ -2338,6 +2355,7 @@ static int thin_svd_cpx_f32(uint32_t m, uint32_t n, const float *M, float *U,
             for (uint32_t r = 0u; r < 2u * m; r++) uk[r] = -uk[r];
         }
         S[k] *= sc;
+        if (!isfinite(S[k])) return 0;
     }
     for (uint32_t i = 0u; i < n; i++) {
         uint32_t best = i;
@@ -2401,6 +2419,20 @@ static void tridiag_tql2_f32(uint32_t n, float *d, float *e, float *Z)
     for (uint32_t i = 0u; i < n; i++) Z[(size_t)i * n + i] = 1.0f;
     if (n <= 1u) return;
     e[n - 1u] = 0.0f;
+    float tmax = 0.0f;
+    for (uint32_t i = 0u; i < n; i++) {
+        const float ad = fabsf(d[i]);
+        if (ad > tmax) tmax = ad;
+        if (i + 1u < n) {
+            const float ae = fabsf(e[i]);
+            if (ae > tmax) tmax = ae;
+        }
+    }
+    if (tmax == 0.0f || !isfinite(tmax)) return;
+    for (uint32_t i = 0u; i < n; i++) {
+        d[i] /= tmax;
+        if (i + 1u < n) e[i] /= tmax;
+    }
     for (uint32_t l = 0u; l < n; l++) {
         for (uint32_t iter = 0u; iter < 50u; iter++) {
             uint32_t m = l;
@@ -2448,6 +2480,7 @@ static void tridiag_tql2_f32(uint32_t n, float *d, float *e, float *Z)
             }
         }
     }
+    for (uint32_t i = 0u; i < n; i++) d[i] *= tmax;
 }
 
 static inline float compute_vn_entropy(const float *S, uint32_t n)

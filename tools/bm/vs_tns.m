@@ -1955,7 +1955,10 @@ static int check_side(const tvs_state *st, int side, const float *ref_a,
         const uint32_t chk_b = B < 4u ? B : 4u;
         float ov_ab[4] = {0};
         bm_tns_expect_desc ed = {.batch = chk_b, .L = L, .d = D, .chi = chi, .dw = 0};
-        bm_cpu_tns_expect_f32(&ed, po, ref_a, NULL, NULL, NULL, ov_ab, NULL, NULL, NULL, NULL, NULL, NULL);
+        if (bm_cpu_tns_expect_f32(&ed, po, ref_a, NULL, NULL, NULL, ov_ab, NULL, NULL, NULL, NULL, NULL, NULL) != BM_OK) {
+            snprintf(out, out_sz, "expect overlap check failed (FAIL)");
+            return 0;
+        }
         double max_infid = 0.0;
         for (uint32_t k = 0u; k < chk_b; k++) {
             const double infid = fabs(1.0 - fabs((double)ov_ab[k]));
@@ -1979,9 +1982,12 @@ static int check_side(const tvs_state *st, int side, const float *ref_a,
         const uint32_t chk_b = B < 4u ? B : 4u;
         float na[4] = {0}, nb[4] = {0}, ab[4] = {0};
         bm_tns_expect_desc ed = {.batch = chk_b, .L = L, .d = D, .chi = chi, .dw = 0};
-        bm_cpu_tns_expect_f32(&ed, po, NULL, NULL, NULL, NULL, na, NULL, NULL, NULL, NULL, NULL, NULL);
-        bm_cpu_tns_expect_f32(&ed, ref_a, NULL, NULL, NULL, NULL, nb, NULL, NULL, NULL, NULL, NULL, NULL);
-        bm_cpu_tns_expect_f32(&ed, po, ref_a, NULL, NULL, NULL, ab, NULL, NULL, NULL, NULL, NULL, NULL);
+        if (bm_cpu_tns_expect_f32(&ed, po, NULL, NULL, NULL, NULL, na, NULL, NULL, NULL, NULL, NULL, NULL) != BM_OK ||
+            bm_cpu_tns_expect_f32(&ed, ref_a, NULL, NULL, NULL, NULL, nb, NULL, NULL, NULL, NULL, NULL, NULL) != BM_OK ||
+            bm_cpu_tns_expect_f32(&ed, po, ref_a, NULL, NULL, NULL, ab, NULL, NULL, NULL, NULL, NULL, NULL) != BM_OK) {
+            snprintf(out, out_sz, "expect state check failed (FAIL)");
+            return 0;
+        }
         double max_rel = 0.0;
         for (uint32_t k = 0u; k < chk_b; k++) {
             const double num = fabs((double)na[k] + (double)nb[k] - 2.0 * fabs((double)ab[k]));
@@ -2004,9 +2010,12 @@ static int check_side(const tvs_state *st, int side, const float *ref_a,
         const uint32_t chk_b = B < 4u ? B : 4u;
         float na[8] = {0}, nb[8] = {0}, ab[8] = {0};
         bm_tns_expect_desc ed = {.batch = chk_b, .L = L, .d = D, .chi = chi, .dw = 0, .flags = BM_TNS_FLAG_COMPLEX};
-        bm_cpu_tns_expect_f32(&ed, po, NULL, NULL, NULL, NULL, na, NULL, NULL, NULL, NULL, NULL, NULL);
-        bm_cpu_tns_expect_f32(&ed, ref_a, NULL, NULL, NULL, NULL, nb, NULL, NULL, NULL, NULL, NULL, NULL);
-        bm_cpu_tns_expect_f32(&ed, po, ref_a, NULL, NULL, NULL, ab, NULL, NULL, NULL, NULL, NULL, NULL);
+        if (bm_cpu_tns_expect_f32(&ed, po, NULL, NULL, NULL, NULL, na, NULL, NULL, NULL, NULL, NULL, NULL) != BM_OK ||
+            bm_cpu_tns_expect_f32(&ed, ref_a, NULL, NULL, NULL, NULL, nb, NULL, NULL, NULL, NULL, NULL, NULL) != BM_OK ||
+            bm_cpu_tns_expect_f32(&ed, po, ref_a, NULL, NULL, NULL, ab, NULL, NULL, NULL, NULL, NULL, NULL) != BM_OK) {
+            snprintf(out, out_sz, "complex expect check failed (FAIL)");
+            return 0;
+        }
         double max_infid = 0.0;
         for (uint32_t k = 0u; k < chk_b; k++) {
             const double mag = hypot((double)ab[2u * k], (double)ab[2u * k + 1u]);
@@ -2176,8 +2185,8 @@ static int alloc_lapack_ws(tvs_state *st)
     return 1;
 }
 
-static void fill_bench_mps(uint64_t *seed, float *buf, uint32_t B, uint32_t L,
-                           uint32_t D, uint32_t chi, int cpx)
+static int fill_bench_mps(uint64_t *seed, float *buf, uint32_t B, uint32_t L,
+                          uint32_t D, uint32_t chi, int cpx)
 {
     const size_t el = cpx ? 2u : 1u;
     const size_t c2 = (size_t)chi * chi;
@@ -2185,6 +2194,7 @@ static void fill_bench_mps(uint64_t *seed, float *buf, uint32_t B, uint32_t L,
     const size_t ch = (size_t)L * site;
     const size_t row_cap = (size_t)D * chi * el;
     float *rows = (float *)calloc((size_t)chi * row_cap, sizeof(float));
+    if (rows == NULL) return 0;
     memset(buf, 0, (size_t)B * ch * sizeof(float));
     for (uint32_t b = 0u; b < B; b++) {
         for (uint32_t i = 0u; i < L; i++) {
@@ -2248,6 +2258,7 @@ static void fill_bench_mps(uint64_t *seed, float *buf, uint32_t B, uint32_t L,
         }
     }
     free(rows);
+    return 1;
 }
 
 bm_status vs_tns_prepare(const vs_request *request, vs_pair *pair,
@@ -2382,9 +2393,18 @@ bm_status vs_tns_prepare(const vs_request *request, vs_pair *pair,
                 snprintf(message, message_size, "out of Metal buffer memory");
                 return BM_ERR_MEMORY;
             }
-            fill_bench_mps(&seed, (float *)st->psi_in.contents, B, L, D, chi, 0);
+            if (!fill_bench_mps(&seed, (float *)st->psi_in.contents, B, L, D, chi, 0)) {
+                tvs_release(st);
+                snprintf(message, message_size, "out of memory initializing MPS");
+                return BM_ERR_MEMORY;
+            }
             memcpy(st->b_psi_in.contents, st->psi_in.contents, mps_b);
-            bm_tns_mpo_heisenberg_xxz_f32(L, 1.0f, 1.0f, 0.1f, (float *)st->mpo_buf.contents);
+            ms = bm_tns_mpo_heisenberg_xxz_f32(L, 1.0f, 1.0f, 0.1f, (float *)st->mpo_buf.contents);
+            if (ms != BM_OK) {
+                tvs_release(st);
+                snprintf(message, message_size, "failed to build XXZ MPO");
+                return ms;
+            }
             memcpy(st->b_mpo_buf.contents, st->mpo_buf.contents, mpo_b);
             pair->bytes = (double)mps_b + (double)mpo_b + (double)B * 8.0;
             pair->flops = (double)B * L * (double)dw * D * 4.0 * (double)chi * chi * chi;
@@ -2409,7 +2429,11 @@ bm_status vs_tns_prepare(const vs_request *request, vs_pair *pair,
                 snprintf(message, message_size, "out of Metal buffer memory");
                 return BM_ERR_MEMORY;
             }
-            fill_bench_mps(&seed, (float *)st->psi_in.contents, B, L, D, chi, 0);
+            if (!fill_bench_mps(&seed, (float *)st->psi_in.contents, B, L, D, chi, 0)) {
+                tvs_release(st);
+                snprintf(message, message_size, "out of memory initializing MPS");
+                return BM_ERR_MEMORY;
+            }
             memcpy(st->b_psi_in.contents, st->psi_in.contents, mps_b);
             pair->bytes = 2.0 * (double)mps_b + (double)B * (L + 1u) * 4.0;
             pair->flops = (double)B * L * 20.0 * (double)D * chi * chi * chi;
@@ -2430,9 +2454,18 @@ bm_status vs_tns_prepare(const vs_request *request, vs_pair *pair,
                 snprintf(message, message_size, "out of Metal buffer memory");
                 return BM_ERR_MEMORY;
             }
-            fill_bench_mps(&seed, (float *)st->psi_in.contents, B, L, D, chi, 0);
+            if (!fill_bench_mps(&seed, (float *)st->psi_in.contents, B, L, D, chi, 0)) {
+                tvs_release(st);
+                snprintf(message, message_size, "out of memory initializing MPS");
+                return BM_ERR_MEMORY;
+            }
             memcpy(st->b_psi_in.contents, st->psi_in.contents, mps_b);
-            bm_tns_mpo_heisenberg_xxz_f32(L, 1.0f, 1.0f, 0.1f, (float *)st->mpo_buf.contents);
+            ms = bm_tns_mpo_heisenberg_xxz_f32(L, 1.0f, 1.0f, 0.1f, (float *)st->mpo_buf.contents);
+            if (ms != BM_OK) {
+                tvs_release(st);
+                snprintf(message, message_size, "failed to build XXZ MPO");
+                return ms;
+            }
             memcpy(st->b_mpo_buf.contents, st->mpo_buf.contents, mpo_b);
             pair->bytes = 2.0 * (double)mps_b + (double)mpo_b + (double)B * 4.0;
             pair->flops = (double)B * L * 16.0 * (double)dw * D * chi * chi * chi;
@@ -2460,15 +2493,23 @@ bm_status vs_tns_prepare(const vs_request *request, vs_pair *pair,
                 snprintf(message, message_size, "out of Metal buffer memory");
                 return BM_ERR_MEMORY;
             }
-            fill_bench_mps(&seed, (float *)st->psi_in.contents, B, L, D, chi, 1);
+            if (!fill_bench_mps(&seed, (float *)st->psi_in.contents, B, L, D, chi, 1)) {
+                tvs_release(st);
+                snprintf(message, message_size, "out of memory initializing complex MPS");
+                return BM_ERR_MEMORY;
+            }
             memcpy(st->b_psi_in.contents, st->psi_in.contents, mps_b);
             const float h_heis[16] = {0.25f, 0, 0, 0, 0, -0.25f, 0.5f, 0,
                                       0, 0.5f, -0.25f, 0, 0, 0, 0, 0.25f};
             for (uint32_t i = 0u; i + 1u < L; i++) {
-                bm_tns_tebd_gate_exp_f32(D, h_heis, 0.05f, 0,
-                                         (float *)st->gf_buf.contents + i * 32u);
-                bm_tns_tebd_gate_exp_f32(D, h_heis, 0.025f, 0,
-                                         (float *)st->gh_buf.contents + i * 32u);
+                if (bm_tns_tebd_gate_exp_f32(D, h_heis, 0.05f, 0,
+                                             (float *)st->gf_buf.contents + i * 32u) != BM_OK ||
+                    bm_tns_tebd_gate_exp_f32(D, h_heis, 0.025f, 0,
+                                             (float *)st->gh_buf.contents + i * 32u) != BM_OK) {
+                    tvs_release(st);
+                    snprintf(message, message_size, "failed to build TEBD gates");
+                    return BM_ERR_NONFINITE;
+                }
             }
             memcpy(st->b_gf_buf.contents, st->gf_buf.contents, g_b);
             memcpy(st->b_gh_buf.contents, st->gh_buf.contents, g_b);
@@ -2558,9 +2599,18 @@ bm_status vs_tns_prepare(const vs_request *request, vs_pair *pair,
                 snprintf(message, message_size, "out of Metal buffer memory");
                 return BM_ERR_MEMORY;
             }
-            fill_bench_mps(&seed, (float *)st->psi_in.contents, B, L, D, chi, 0);
+            if (!fill_bench_mps(&seed, (float *)st->psi_in.contents, B, L, D, chi, 0)) {
+                tvs_release(st);
+                snprintf(message, message_size, "out of memory initializing MPS");
+                return BM_ERR_MEMORY;
+            }
             memcpy(st->b_psi_in.contents, st->psi_in.contents, mps_b);
-            bm_tns_mpo_heisenberg_xxz_f32(L, 1.0f, 1.0f, 0.0f, (float *)st->mpo_buf.contents);
+            ms = bm_tns_mpo_heisenberg_xxz_f32(L, 1.0f, 1.0f, 0.0f, (float *)st->mpo_buf.contents);
+            if (ms != BM_OK) {
+                tvs_release(st);
+                snprintf(message, message_size, "failed to build DMRG XXZ MPO");
+                return ms;
+            }
             memcpy(st->b_mpo_buf.contents, st->mpo_buf.contents, mpo_b);
             pair->bytes = 2.0 * (double)mps_b + (double)mpo_b;
             pair->flops = (double)B * 2.0 * (L - 1u) * st->n_sweeps * st->lanc_k *
@@ -2569,52 +2619,86 @@ bm_status vs_tns_prepare(const vs_request *request, vs_pair *pair,
 
         // Compute independent CPU reference outputs for checking BOTH sides!
         float *ref_a = NULL, *ref_b = NULL, *ref_c = NULL;
+        bm_status ref_st = BM_OK;
         if (kind == TK_EXPECT) {
             ref_a = (float *)calloc(B, sizeof(float));
             ref_b = (float *)calloc(B, sizeof(float));
-            bm_tns_expect_desc ed = {.batch = B, .L = L, .d = D, .chi = chi, .dw = dw};
-            bm_cpu_tns_expect_f32(&ed, (const float *)st->psi_in.contents, NULL,
-                                  (const float *)st->mpo_buf.contents, NULL, NULL,
-                                  ref_a, ref_b, NULL, NULL, NULL, NULL, NULL);
+            if (ref_a == NULL || ref_b == NULL) {
+                ref_st = BM_ERR_MEMORY;
+            } else {
+                bm_tns_expect_desc ed = {.batch = B, .L = L, .d = D, .chi = chi, .dw = dw};
+                ref_st = bm_cpu_tns_expect_f32(&ed, (const float *)st->psi_in.contents, NULL,
+                                               (const float *)st->mpo_buf.contents, NULL, NULL,
+                                               ref_a, ref_b, NULL, NULL, NULL, NULL, NULL);
+            }
         } else if (kind == TK_CANON) {
             ref_a = (float *)calloc(mps_b / 4u, sizeof(float));
             ref_b = (float *)calloc(B, sizeof(float));
             ref_c = (float *)calloc((size_t)B * (L - 1u), sizeof(float));
-            bm_tns_canon_desc cd = {.batch = B, .L = L, .d = D, .chi_in = chi, .chi_out = chi, .flags = BM_TNS_FLAG_NORMALIZE};
-            bm_cpu_tns_canonicalize_f32(&cd, (const float *)st->psi_in.contents,
-                                        ref_a, ref_c, NULL, ref_b, NULL, NULL);
+            if (ref_a == NULL || ref_b == NULL || ref_c == NULL) {
+                ref_st = BM_ERR_MEMORY;
+            } else {
+                bm_tns_canon_desc cd = {.batch = B, .L = L, .d = D, .chi_in = chi, .chi_out = chi, .flags = BM_TNS_FLAG_NORMALIZE};
+                ref_st = bm_cpu_tns_canonicalize_f32(&cd, (const float *)st->psi_in.contents,
+                                                     ref_a, ref_c, NULL, ref_b, NULL, NULL);
+            }
         } else if (kind == TK_MPO_APPLY) {
             ref_a = (float *)calloc(mps_b / 4u, sizeof(float));
-            bm_tns_mpo_apply_desc md = {.batch = B, .L = L, .d = D, .chi_in = chi, .chi_out = chi, .dw = dw};
-            bm_cpu_tns_mpo_apply_f32(&md, (const float *)st->psi_in.contents,
-                                     (const float *)st->mpo_buf.contents, ref_a,
-                                     NULL, NULL, NULL);
+            if (ref_a == NULL) {
+                ref_st = BM_ERR_MEMORY;
+            } else {
+                bm_tns_mpo_apply_desc md = {.batch = B, .L = L, .d = D, .chi_in = chi, .chi_out = chi, .dw = dw};
+                ref_st = bm_cpu_tns_mpo_apply_f32(&md, (const float *)st->psi_in.contents,
+                                                  (const float *)st->mpo_buf.contents, ref_a,
+                                                  NULL, NULL, NULL);
+            }
         } else if (kind == TK_TEBD) {
             ref_a = (float *)calloc(mps_b / 4u, sizeof(float));
             ref_b = (float *)calloc((size_t)B * (L - 1u), sizeof(float));
-            bm_tns_tebd_desc td = {.batch = B, .L = L, .d = D, .chi = chi, .n_steps = steps, .flags = BM_TNS_FLAG_COMPLEX};
-            bm_cpu_tns_tebd_f32(&td, (const float *)st->psi_in.contents,
-                                (const float *)st->gf_buf.contents,
-                                (const float *)st->gh_buf.contents, ref_a, NULL,
-                                ref_b, NULL, NULL);
+            if (ref_a == NULL || ref_b == NULL) {
+                ref_st = BM_ERR_MEMORY;
+            } else {
+                bm_tns_tebd_desc td = {.batch = B, .L = L, .d = D, .chi = chi, .n_steps = steps, .flags = BM_TNS_FLAG_COMPLEX};
+                ref_st = bm_cpu_tns_tebd_f32(&td, (const float *)st->psi_in.contents,
+                                             (const float *)st->gf_buf.contents,
+                                             (const float *)st->gh_buf.contents, ref_a, NULL,
+                                             ref_b, NULL, NULL);
+            }
         } else if (kind == TK_HEFF) {
             const size_t th_n = (size_t)B * D * D * c2;
             ref_a = (float *)calloc(th_n, sizeof(float));
-            bm_tns_heff_desc hd = {.batch = B, .d = D, .chi = chi, .dw = dw};
-            bm_cpu_tns_heff_matvec_f32(&hd, (const float *)st->L_env.contents,
-                                       (const float *)st->R_env.contents,
-                                       (const float *)st->W1_buf.contents,
-                                       (const float *)st->W2_buf.contents,
-                                       (const float *)st->th_in.contents, ref_a,
-                                       NULL, NULL);
+            if (ref_a == NULL) {
+                ref_st = BM_ERR_MEMORY;
+            } else {
+                bm_tns_heff_desc hd = {.batch = B, .d = D, .chi = chi, .dw = dw};
+                ref_st = bm_cpu_tns_heff_matvec_f32(&hd, (const float *)st->L_env.contents,
+                                                    (const float *)st->R_env.contents,
+                                                    (const float *)st->W1_buf.contents,
+                                                    (const float *)st->W2_buf.contents,
+                                                    (const float *)st->th_in.contents, ref_a,
+                                                    NULL, NULL);
+            }
         } else if (kind == TK_DMRG) {
             float *tmp_psi = (float *)calloc(mps_b / 4u, sizeof(float));
             ref_a = (float *)calloc(B, sizeof(float));
-            bm_tns_dmrg_desc dd = {.batch = B, .L = L, .d = D, .chi = chi, .dw = dw, .n_sweeps = st->n_sweeps, .lanczos_iters = st->lanc_k, .cutoff = 1e-10f};
-            bm_cpu_tns_dmrg_sweep_f32(&dd, (const float *)st->psi_in.contents,
-                                      (const float *)st->mpo_buf.contents,
-                                      tmp_psi, ref_a, NULL, NULL, NULL, NULL);
+            if (tmp_psi == NULL || ref_a == NULL) {
+                ref_st = BM_ERR_MEMORY;
+            } else {
+                bm_tns_dmrg_desc dd = {.batch = B, .L = L, .d = D, .chi = chi, .dw = dw, .n_sweeps = st->n_sweeps, .lanczos_iters = st->lanc_k, .cutoff = 1e-10f};
+                ref_st = bm_cpu_tns_dmrg_sweep_f32(&dd, (const float *)st->psi_in.contents,
+                                                   (const float *)st->mpo_buf.contents,
+                                                   tmp_psi, ref_a, NULL, NULL, NULL, NULL);
+            }
             free(tmp_psi);
+        }
+        if (ref_st != BM_OK) {
+            free(ref_a);
+            free(ref_b);
+            free(ref_c);
+            tvs_release(st);
+            snprintf(message, message_size, "CPU reference preparation failed (%d)",
+                     (int)ref_st);
+            return ref_st;
         }
 
         // Candidate trial list: race EVERY applicable Apple baseline!

@@ -1479,6 +1479,117 @@ static void test_error_priority_and_extremes(void)
                   info.output_peak);
         }
     }
+
+    // 8d. Scale-invariant tiny-magnitude Jacobi eigensolve in bm_tns_tebd_gate_exp_f32
+    {
+        const float h1[16] = {0.25f, 0, 0, 0, 0, -0.25f, 0.5f, 0,
+                              0, 0.5f, -0.25f, 0, 0, 0, 0, 0.25f};
+        float h_tiny[16];
+        for (int i = 0; i < 16; i++) h_tiny[i] = h1[i] * 1.0e-20f;
+        float g_ref_r[32], g_tiny_r[32], g_ref_i[16], g_tiny_i[16];
+        CHECK_OK(bm_tns_tebd_gate_exp_f32(2u, h1, 0.5f, 0, g_ref_r), "gate ref real");
+        CHECK_OK(bm_tns_tebd_gate_exp_f32(2u, h_tiny, 0.5e20f, 0, g_tiny_r), "gate tiny real");
+        CHECK_OK(bm_tns_tebd_gate_exp_f32(2u, h1, 0.5f, 1, g_ref_i), "gate ref imag");
+        CHECK_OK(bm_tns_tebd_gate_exp_f32(2u, h_tiny, 0.5e20f, 1, g_tiny_i), "gate tiny imag");
+        CHECK(rel_l2_f32(g_tiny_r, g_ref_r, 32u) < 1e-5, "tiny-scale real gate matches ref");
+        CHECK(rel_l2_f32(g_tiny_i, g_ref_i, 16u) < 1e-5, "tiny-scale imag gate matches ref");
+    }
+
+    // 8e. Ill-conditioned SVD (1.0 vs 1e-22 trailing scale) in real canonicalize & complex TEBD
+    {
+        const uint32_t L = 4, D = 2, chi = 4;
+        const size_t c2 = (size_t)chi * chi, site = (size_t)D * c2;
+        const float H4[16] = {0.5f, 0.5f, 0.5f, 0.5f, 0.5f, -0.5f, 0.5f, -0.5f,
+                              0.5f, 0.5f, -0.5f, -0.5f, 0.5f, -0.5f, -0.5f, 0.5f};
+        const float sv[4] = {1.0f, 0.7f, 1.0e-22f, 0.5e-22f};
+        float M4[16] = {0};
+        for (int r = 0; r < 4; r++) {
+            for (int c = 0; c < 4; c++) {
+                double s = 0.0;
+                for (int k = 0; k < 4; k++) s += (double)H4[r * 4 + k] * (double)sv[k] * (double)H4[c * 4 + k];
+                M4[r * 4 + c] = (float)s;
+            }
+        }
+        float *psi_r = (float *)calloc((size_t)L * site, sizeof(float));
+        float *out_r = (float *)calloc((size_t)L * site, sizeof(float));
+        // Site 0: [s=0 -> bond 0, s=1 -> bond 1]
+        psi_r[0 * site + 0 * c2 + 0 * chi + 0] = 1.0f;
+        psi_r[0 * site + 1 * c2 + 0 * chi + 1] = 1.0f;
+        // Site 1: row (a*D + s) for a in 0..1, s in 0..1 -> col b in 0..3 equals M4
+        for (uint32_t a = 0; a < 2; a++) {
+            for (uint32_t s = 0; s < 2; s++) {
+                for (uint32_t b = 0; b < 4; b++) {
+                    psi_r[1 * site + s * c2 + a * chi + b] = M4[(a * 2u + s) * 4u + b];
+                }
+            }
+        }
+        // Site 2 & 3: orthonormal map from 4 bond indices to 4 computational basis states |s2 s3>
+        for (uint32_t s2 = 0; s2 < 2; s2++) {
+            for (uint32_t s3 = 0; s3 < 2; s3++) {
+                const uint32_t idx = s2 * 2u + s3;
+                psi_r[2 * site + s2 * c2 + idx * chi + s3] = 1.0f;
+            }
+        }
+        psi_r[3 * site + 0 * c2 + 0 * chi + 0] = 1.0f;
+        psi_r[3 * site + 1 * c2 + 1 * chi + 0] = 1.0f;
+
+        float ent[3] = {0}, nrm = 0.0f;
+        bm_tns_canon_desc cd = {.batch = 1u, .L = L, .d = D, .chi_in = chi, .chi_out = chi, .flags = BM_TNS_FLAG_NORMALIZE};
+        CHECK_OK(bm_cpu_tns_canonicalize_f32(&cd, psi_r, out_r, ent, NULL, &nrm, NULL, NULL),
+                 "CPU ill-conditioned real canonicalize");
+        const double p0 = 1.0 / (1.0 + 0.49), p1 = 0.49 / (1.0 + 0.49);
+        const double expected_ent = -(p0 * log(p0) + p1 * log(p1));
+        CHECK(isfinite(ent[1]) && fabs((double)ent[1] - expected_ent) < 1e-4,
+              "CPU ill-conditioned ent=%.6f expected=%.6f", ent[1], expected_ent);
+
+        // Complex TEBD with identity gate (dt=0) on the same ill-conditioned state!
+        float *psi_c = (float *)calloc((size_t)L * site * 2u, sizeof(float));
+        float *out_c = (float *)calloc((size_t)L * site * 2u, sizeof(float));
+        for (size_t k = 0; k < (size_t)L * site; k++) psi_c[2u * k] = psi_r[k];
+        float g_id[(L - 1u) * 32u];
+        float h_zero[16] = {0};
+        for (uint32_t i = 0; i + 1u < L; i++) {
+            CHECK_OK(bm_tns_tebd_gate_exp_f32(D, h_zero, 0.0f, 0, g_id + i * 32u), "id gate");
+        }
+        float ent_c[3] = {0};
+        bm_tns_tebd_desc td = {.batch = 1u, .L = L, .d = D, .chi = chi, .n_steps = 1u, .flags = BM_TNS_FLAG_COMPLEX};
+        CHECK_OK(bm_cpu_tns_tebd_f32(&td, psi_c, g_id, g_id, out_c, NULL, ent_c, NULL, NULL),
+                 "CPU ill-conditioned complex TEBD");
+        CHECK(isfinite(ent_c[1]) && fabs((double)ent_c[1] - expected_ent) < 1e-4,
+              "CPU ill-conditioned cpx ent=%.6f expected=%.6f", ent_c[1], expected_ent);
+        free(psi_r);
+        free(out_r);
+        free(psi_c);
+        free(out_c);
+    }
+
+    // 8f. Extreme 1.0e38f normalization + singular-value overflow rejection (info == NULL)
+    {
+        const uint32_t L = 2, D = 2, chi = 2;
+        const size_t c2 = 4u, site = 8u;
+        float psi[16] = {0}, out[16] = {0};
+        psi[0 * site + 0 * c2 + 0 * chi + 0] = 1.0e38f;
+        psi[0 * site + 1 * c2 + 0 * chi + 1] = 0.5e38f;
+        psi[1 * site + 0 * c2 + 0 * chi + 0] = 1.0f;
+        psi[1 * site + 1 * c2 + 1 * chi + 0] = 1.0f;
+        float ent = 0.0f, nrm = 0.0f;
+        bm_tns_canon_desc cd = {.batch = 1u, .L = L, .d = D, .chi_in = chi, .chi_out = chi, .flags = BM_TNS_FLAG_NORMALIZE};
+        CHECK_OK(bm_cpu_tns_canonicalize_f32(&cd, psi, out, &ent, NULL, &nrm, NULL, NULL),
+                 "CPU 1e38 canonicalize");
+        const double exp_ent = -(0.8 * log(0.8) + 0.2 * log(0.2));
+        CHECK(isfinite(ent) && fabs((double)ent - exp_ent) < 1e-4,
+              "CPU 1e38 ent=%.6f expected=%.6f", ent, exp_ent);
+        CHECK(isfinite(nrm) && fabs((double)nrm - sqrt(1.25) * 1.0e38) <= 1e-4 * 1.0e38,
+              "CPU 1e38 norm=%.6e", nrm);
+
+        // Overflowing singular value (~5e38f > FLT_MAX) must return BM_ERR_NONFINITE with info == NULL
+        float psi_ov[16] = {0};
+        psi_ov[0 * site + 0 * c2 + 0 * chi + 0] = 2.5e38f;
+        psi_ov[0 * site + 1 * c2 + 0 * chi + 0] = 2.5e38f;
+        psi_ov[1 * site + 0 * c2 + 0 * chi + 0] = 1.0f;
+        CHECK(bm_cpu_tns_canonicalize_f32(&cd, psi_ov, out, NULL, NULL, NULL, NULL, NULL) == BM_ERR_NONFINITE,
+              "CPU QR/SVD overflow info==NULL -> BM_ERR_NONFINITE");
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2422,6 +2533,128 @@ static void test_gpu_error_priority_and_extremes(id<MTLDevice> dev,
                   "GPU scaled summary %.1e rms=%.3e peak=%.3e", sc,
                   info.output_rms, info.output_peak);
         }
+    }
+
+    // 12.4 Metal GPU ill-conditioned SVD (1.0 vs 1e-22 trailing scale) in real canonicalize & complex TEBD
+    {
+        const uint32_t L = 4, D = 2, chi = 4;
+        const size_t c2 = (size_t)chi * chi, site = (size_t)D * c2;
+        const float H4[16] = {0.5f, 0.5f, 0.5f, 0.5f, 0.5f, -0.5f, 0.5f, -0.5f,
+                              0.5f, 0.5f, -0.5f, -0.5f, 0.5f, -0.5f, -0.5f, 0.5f};
+        const float sv[4] = {1.0f, 0.7f, 1.0e-22f, 0.5e-22f};
+        float M4[16] = {0};
+        for (int r = 0; r < 4; r++) {
+            for (int c = 0; c < 4; c++) {
+                double s = 0.0;
+                for (int k = 0; k < 4; k++) s += (double)H4[r * 4 + k] * (double)sv[k] * (double)H4[c * 4 + k];
+                M4[r * 4 + c] = (float)s;
+            }
+        }
+        float *psi_r = (float *)calloc((size_t)L * site, sizeof(float));
+        psi_r[0 * site + 0 * c2 + 0 * chi + 0] = 1.0f;
+        psi_r[0 * site + 1 * c2 + 0 * chi + 1] = 1.0f;
+        for (uint32_t a = 0; a < 2; a++) {
+            for (uint32_t s = 0; s < 2; s++) {
+                for (uint32_t b = 0; b < 4; b++) {
+                    psi_r[1 * site + s * c2 + a * chi + b] = M4[(a * 2u + s) * 4u + b];
+                }
+            }
+        }
+        for (uint32_t s2 = 0; s2 < 2; s2++) {
+            for (uint32_t s3 = 0; s3 < 2; s3++) {
+                psi_r[2 * site + s2 * c2 + (s2 * 2u + s3) * chi + s3] = 1.0f;
+            }
+        }
+        psi_r[3 * site + 0 * c2 + 0 * chi + 0] = 1.0f;
+        psi_r[3 * site + 1 * c2 + 1 * chi + 0] = 1.0f;
+
+        const double p0 = 1.0 / (1.0 + 0.49), p1 = 0.49 / (1.0 + 0.49);
+        const double expected_ent = -(p0 * log(p0) + p1 * log(p1));
+        id<MTLBuffer> bIn = make_shared_buf(dev, (size_t)L * site * 4u, psi_r);
+        id<MTLBuffer> bOut = make_shared_buf(dev, (size_t)L * site * 4u, NULL);
+        id<MTLBuffer> bEnt = make_shared_buf(dev, 16u, NULL);
+        id<MTLBuffer> bNrm = make_shared_buf(dev, 16u, NULL);
+        bm_tns_canon_desc cd = {.batch = 1u, .L = L, .d = D, .chi_in = chi, .chi_out = chi, .flags = BM_TNS_FLAG_NORMALIZE};
+        CHECK_OK(bm_gpu_tns_canonicalize_f32(eg, &cd, (__bridge void *)bIn, (__bridge void *)bOut,
+                                             (__bridge void *)bEnt, NULL, (__bridge void *)bNrm, NULL, NULL),
+                 "GPU ill-conditioned real canonicalize");
+        const float got_ent = ((const float *)bEnt.contents)[1];
+        CHECK(isfinite(got_ent) && fabs((double)got_ent - expected_ent) < 1e-4,
+              "GPU ill-conditioned real ent=%.6f expected=%.6f", got_ent, expected_ent);
+
+        float *psi_c = (float *)calloc((size_t)L * site * 2u, sizeof(float));
+        for (size_t k = 0; k < (size_t)L * site; k++) psi_c[2u * k] = psi_r[k];
+        float g_id[(L - 1u) * 32u];
+        float h_zero[16] = {0};
+        for (uint32_t i = 0; i + 1u < L; i++) {
+            CHECK_OK(bm_tns_tebd_gate_exp_f32(D, h_zero, 0.0f, 0, g_id + i * 32u), "gpu id gate");
+        }
+        id<MTLBuffer> bCIn = make_shared_buf(dev, (size_t)L * site * 8u, psi_c);
+        id<MTLBuffer> bCOut = make_shared_buf(dev, (size_t)L * site * 8u, NULL);
+        id<MTLBuffer> bG = make_shared_buf(dev, sizeof g_id, g_id);
+        id<MTLBuffer> bCEnt = make_shared_buf(dev, 16u, NULL);
+        bm_tns_tebd_desc td = {.batch = 1u, .L = L, .d = D, .chi = chi, .n_steps = 1u, .flags = BM_TNS_FLAG_COMPLEX};
+        CHECK_OK(bm_gpu_tns_tebd_f32(eg, &td, (__bridge void *)bCIn, (__bridge void *)bG,
+                                     (__bridge void *)bG, (__bridge void *)bCOut,
+                                     NULL, (__bridge void *)bCEnt, NULL, NULL),
+                 "GPU ill-conditioned complex TEBD");
+        const float got_cent = ((const float *)bCEnt.contents)[1];
+        CHECK(isfinite(got_cent) && fabs((double)got_cent - expected_ent) < 1e-4,
+              "GPU ill-conditioned cpx ent=%.6f expected=%.6f", got_cent, expected_ent);
+        free(psi_r);
+        free(psi_c);
+    }
+
+    // 12.5 Metal G16 FTZ-proof 1.0e38f scaling & singular-value overflow (info == NULL)
+    {
+        const uint32_t L = 2, D = 2, chi = 2;
+        const size_t c2 = 4u, site = 8u;
+        float psi[16] = {0};
+        psi[0 * site + 0 * c2 + 0 * chi + 0] = 1.0e38f;
+        psi[0 * site + 1 * c2 + 0 * chi + 1] = 0.5e38f;
+        psi[1 * site + 0 * c2 + 0 * chi + 0] = 1.0f;
+        psi[1 * site + 1 * c2 + 1 * chi + 0] = 1.0f;
+        id<MTLBuffer> bIn = make_shared_buf(dev, sizeof psi, psi);
+        id<MTLBuffer> bOut = make_shared_buf(dev, sizeof psi, NULL);
+        id<MTLBuffer> bEnt = make_shared_buf(dev, 16u, NULL);
+        id<MTLBuffer> bNrm = make_shared_buf(dev, 16u, NULL);
+        bm_tns_canon_desc cd = {.batch = 1u, .L = L, .d = D, .chi_in = chi, .chi_out = chi, .flags = BM_TNS_FLAG_NORMALIZE};
+        CHECK_OK(bm_gpu_tns_canonicalize_f32(eg, &cd, (__bridge void *)bIn, (__bridge void *)bOut,
+                                             (__bridge void *)bEnt, NULL, (__bridge void *)bNrm, NULL, NULL),
+                 "GPU 1e38 canonicalize (G16 FTZ proof)");
+        const double exp_ent = -(0.8 * log(0.8) + 0.2 * log(0.2));
+        const float ent = ((const float *)bEnt.contents)[0];
+        const float nrm = ((const float *)bNrm.contents)[0];
+        CHECK(isfinite(ent) && fabs((double)ent - exp_ent) < 1e-4,
+              "GPU 1e38 ent=%.6f expected=%.6f", ent, exp_ent);
+        CHECK(isfinite(nrm) && fabs((double)nrm - sqrt(1.25) * 1.0e38) <= 1e-4 * 1.0e38,
+              "GPU 1e38 norm=%.6e", nrm);
+
+        // Overflowing singular value (~3.53e38f > FLT_MAX) must return BM_ERR_NONFINITE even with info == NULL
+        float psi_ov[16] = {0};
+        psi_ov[0 * site + 0 * c2 + 0 * chi + 0] = 2.5e38f;
+        psi_ov[0 * site + 1 * c2 + 0 * chi + 0] = 2.5e38f;
+        psi_ov[1 * site + 0 * c2 + 0 * chi + 0] = 1.0f;
+        id<MTLBuffer> bOv = make_shared_buf(dev, sizeof psi_ov, psi_ov);
+        CHECK(bm_gpu_tns_canonicalize_f32(eg, &cd, (__bridge void *)bOv, (__bridge void *)bOut,
+                                          NULL, NULL, NULL, NULL, NULL) == BM_ERR_NONFINITE,
+              "GPU QR/SVD overflow info==NULL -> BM_ERR_NONFINITE");
+
+        // Complex TEBD singular-value overflow with info==NULL, disc_out==NULL, ent_out==NULL
+        float psi_cov[32] = {0};
+        psi_cov[2u * (0 * site + 0 * c2 + 0 * chi + 0)] = 2.5e38f;
+        psi_cov[2u * (0 * site + 1 * c2 + 0 * chi + 0)] = 2.5e38f;
+        psi_cov[2u * (1 * site + 0 * c2 + 0 * chi + 0)] = 1.0f;
+        float g_id[32] = {0}, h_zero[16] = {0};
+        CHECK_OK(bm_tns_tebd_gate_exp_f32(D, h_zero, 0.0f, 0, g_id), "ov id gate");
+        id<MTLBuffer> bCIn = make_shared_buf(dev, sizeof psi_cov, psi_cov);
+        id<MTLBuffer> bCOut = make_shared_buf(dev, sizeof psi_cov, NULL);
+        id<MTLBuffer> bG = make_shared_buf(dev, sizeof g_id, g_id);
+        bm_tns_tebd_desc td = {.batch = 1u, .L = L, .d = D, .chi = chi, .n_steps = 1u, .flags = BM_TNS_FLAG_COMPLEX};
+        CHECK(bm_gpu_tns_tebd_f32(eg, &td, (__bridge void *)bCIn, (__bridge void *)bG,
+                                  (__bridge void *)bG, (__bridge void *)bCOut,
+                                  NULL, NULL, NULL, NULL) == BM_ERR_NONFINITE,
+              "GPU complex TEBD SVD overflow info==NULL -> BM_ERR_NONFINITE");
     }
 
     bm_gpu_tns_free(eg);
