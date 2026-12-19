@@ -227,6 +227,7 @@ set(BAREMETAL_SOURCES
   src/gpu_circuit.m
   src/cpu_lattice.c
   src/gpu_lattice.m
+  src/cpu_voronoi.c
 )
 
 # One line per tool source file. Each subcommand adds its own cmd_<name>.c.
