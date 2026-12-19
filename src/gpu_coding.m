@@ -1334,9 +1334,17 @@ static cod_cache *get_or_build_cache(id<MTLDevice> dev, char *msg,
         make_pso(dev, lib, @"cod_mt_build", msg, msg_sz);
     c->dummy = [dev newBufferWithLength:256u
                                 options:MTLResourceStorageModeShared];
-    if (mtb == nil || c->dummy == nil || !build_mt(c, dev, mtb) ||
-        c->syn.maxTotalThreadsPerThreadgroup < 32u ||
-        c->inv.maxTotalThreadsPerThreadgroup < 32u) {
+    int simd_ok = c->mm_al.maxTotalThreadsPerThreadgroup >= 32u &&
+                  c->mm_un.maxTotalThreadsPerThreadgroup >= 32u &&
+                  c->syn.maxTotalThreadsPerThreadgroup >= 32u &&
+                  c->inv.maxTotalThreadsPerThreadgroup >= 32u;
+    for (int l = 1; l <= 5; l++) {
+        simd_ok = simd_ok && c->fpass[l].maxTotalThreadsPerThreadgroup >= 32u;
+    }
+    for (int l = 0; l <= 5; l++) {
+        simd_ok = simd_ok && c->fmid[l].maxTotalThreadsPerThreadgroup >= 32u;
+    }
+    if (mtb == nil || c->dummy == nil || !build_mt(c, dev, mtb) || !simd_ok) {
         set_msg(msg, msg_sz, "failed to build GF(2^16) multiply tables");
         free_cod_cache(c);
         return NULL;
@@ -2131,58 +2139,46 @@ static void enc_fpass(id<MTLComputeCommandEncoder> enc, cod_cache *c,
         threadsPerThreadgroup:MTLSizeMake(tw, 1, 1)];
 }
 
-static bm_status enc_fft_encode(cod_cache *c, id<MTLDevice> dev,
-                                id<MTLComputeCommandEncoder> enc,
-                                BmCodScratch *sc, uint32_t k, uint32_t m,
-                                uint64_t len, id<MTLBuffer> data,
-                                uint64_t data_off, id<MTLBuffer> parity,
-                                uint64_t parity_off, uint64_t c0, uint64_t c1)
+typedef struct cod_gpu_prep {
+    __unsafe_unretained id<MTLBuffer> tab;
+    __unsafe_unretained id<MTLBuffer> res;
+    size_t res_off;
+    __unsafe_unretained id<MTLBuffer> aux;
+    __unsafe_unretained id<MTLBuffer> w1;
+    __unsafe_unretained id<MTLBuffer> w2;
+    uint64_t smap_off;
+    uint64_t lscale_off;
+    uint64_t sscale_off;
+    uint64_t act_off;
+    uint64_t cw;
+    uint64_t chunk;
+    uint32_t mp;
+    uint32_t n;
+    uint32_t nch;
+    fft_groups G;
+} cod_gpu_prep;
+
+static void enc_fft_encode(cod_cache *c, id<MTLComputeCommandEncoder> enc,
+                           const cod_gpu_prep *pr, uint64_t len,
+                           id<MTLBuffer> data, uint64_t data_off,
+                           id<MTLBuffer> parity, uint64_t parity_off,
+                           uint64_t c0, uint64_t c1)
 {
-    if (c1 <= c0) return BM_OK;
-    const uint32_t mp = next_pow2_u32(m);
-    const uint32_t nch = (k + mp - 1u) / mp;
-    const fft_groups G = fft_split(log2_u32(mp));
+    if (c1 <= c0) return;
+    const uint32_t mp = pr->mp;
+    const uint32_t nch = pr->nch;
+    const fft_groups G = pr->G;
     const uint32_t P = G.count;
-    const uint64_t rows = (uint64_t)nch * mp;
-    const uint64_t smap_off = rows * 8u;
-    const uint64_t act_off = smap_off + (uint64_t)mp * 8u;
-    const uint64_t aux_bytes = act_off + (uint64_t)P * mp + 16u;
-    id<MTLBuffer> aux = ensure_sh(sc, dev, SC_S_AUX, aux_bytes);
-    if (aux == nil) return BM_ERR_METAL;
-    int64_t *lmap = (int64_t *)aux.contents;
-    int64_t *smap = (int64_t *)((uint8_t *)aux.contents + smap_off);
-    uint8_t *act = (uint8_t *)aux.contents + act_off;
-    for (uint64_t r = 0u; r < rows; r++) {
-        lmap[r] = r < k ? (int64_t)(data_off + r * len) : -1;
-    }
-    for (uint32_t r = 0u; r < mp; r++) {
-        smap[r] = r < m ? (int64_t)(parity_off + (uint64_t)r * len) : -1;
-    }
-    for (uint32_t g = 0u; g < P; g++) {
-        const uint32_t ng = mp >> G.bits[g];
-        uint8_t *a = act + (uint64_t)g * mp;
-        for (uint32_t gy = 0u; gy < ng; gy++) {
-            const uint64_t high = (uint64_t)(gy >> G.lo[g]);
-            a[gy] = (high << (G.lo[g] + G.bits[g])) < m ? 1u : 0u;
-        }
-    }
     const int al_data = (len % 4u) == 0u && (data_off % 4u) == 0u;
     const int al_par = (len % 4u) == 0u && (parity_off % 4u) == 0u;
-    uint64_t cw = c1 - c0;
-    id<MTLBuffer> W = nil;
-    if (P > 1u) {
-        uint64_t cap = (COD_SCRATCH_BUDGET / rows) & ~(uint64_t)(COD_LINE - 1u);
-        if (cap < COD_LINE) cap = COD_LINE;
-        if (cw > cap) cw = cap;
-        W = ensure_priv(sc, dev, SC_P_W, rows * round_up_u64(cw, 4u));
-        if (W == nil) return BM_ERR_METAL;
-    }
+    const uint64_t cw = pr->cw;
+    id<MTLBuffer> W = pr->w1;
     fpass_bind bd;
     memset(&bd, 0, sizeof bd);
-    bd.aux = aux;
+    bd.aux = pr->aux;
     bd.lmap_off = 0u;
     bd.lscale_off = 0u;
-    bd.smap_off = smap_off;
+    bd.smap_off = pr->smap_off;
     bd.sscale_off = 0u;
     for (uint64_t cc = c0; cc < c1; cc += cw) {
         const uint64_t cn = c1 - cc < cw ? c1 - cc : cw;
@@ -2238,7 +2234,7 @@ static bm_status enc_fft_encode(cod_cache *c, id<MTLDevice> dev,
         p.dst_zs = 0u;
         for (uint32_t g = P - 1u; g-- > 0u;) {
             p.lo = G.lo[g];
-            bd.act_off = act_off + (uint64_t)g * mp;
+            bd.act_off = pr->act_off + (uint64_t)g * mp;
             if (g == 0u) {
                 bd.dst = parity;
                 p.flags = F_ACT | F_SMAP | F_ALS | (al_par ? F_ALD : 0u);
@@ -2248,7 +2244,6 @@ static bm_status enc_fft_encode(cod_cache *c, id<MTLDevice> dev,
             enc_fpass(enc, c, c->fpass[G.bits[g]], &bd, &p, mp >> G.bits[g], 1u);
         }
     }
-    return BM_OK;
 }
 
 static inline int64_t fft_slot(uint32_t p, uint32_t k, uint32_t m, uint32_t mp)
@@ -2258,80 +2253,28 @@ static inline int64_t fft_slot(uint32_t p, uint32_t k, uint32_t m, uint32_t mp)
     return -1;
 }
 
-static bm_status enc_fft_rec(cod_cache *c, id<MTLDevice> dev,
-                             id<MTLComputeCommandEncoder> enc, BmCodScratch *sc,
-                             uint32_t k, uint32_t m, uint64_t len,
-                             id<MTLBuffer> shards, uint64_t shards_off,
-                             const uint16_t *loc, const uint32_t *pos,
-                             uint32_t ne, id<MTLBuffer> out, uint64_t out_off,
-                             uint64_t c0, uint64_t c1)
+static void enc_fft_rec(cod_cache *c, id<MTLComputeCommandEncoder> enc,
+                        const cod_gpu_prep *pr, uint64_t len,
+                        id<MTLBuffer> shards, uint64_t shards_off, uint32_t ne,
+                        id<MTLBuffer> out, uint64_t out_off, uint64_t c0,
+                        uint64_t c1)
 {
-    if (c1 <= c0 || ne == 0u) return BM_OK;
-    const uint16_t *gexp = bm_coding_gf16_exp_table();
-    const uint32_t mp = next_pow2_u32(m);
-    const uint32_t n = next_pow2_u32(mp + k);
-    const uint32_t trunc = mp + k;
-    const fft_groups G = fft_split(log2_u32(n));
+    if (c1 <= c0 || ne == 0u) return;
+    const uint32_t n = pr->n;
+    const fft_groups G = pr->G;
     const uint32_t P = G.count;
-    const uint64_t smap_off = (uint64_t)n * 8u;
-    const uint64_t lscale_off = (uint64_t)n * 16u;
-    const uint64_t sscale_off = (uint64_t)n * 18u;
-    const uint64_t act_off = (uint64_t)n * 20u;
-    const uint64_t aux_bytes = act_off + (uint64_t)2u * P * n + 16u;
-    id<MTLBuffer> aux = ensure_sh(sc, dev, SC_S_AUX, aux_bytes);
-    if (aux == nil) return BM_ERR_METAL;
-    uint8_t *ab = (uint8_t *)aux.contents;
-    int64_t *lmap = (int64_t *)ab;
-    int64_t *smap = (int64_t *)(ab + smap_off);
-    uint16_t *lscale = (uint16_t *)(ab + lscale_off);
-    uint16_t *sscale = (uint16_t *)(ab + sscale_off);
-    uint8_t *act = ab + act_off;
-    for (uint32_t p = 0u; p < n; p++) {
-        const int64_t slot = fft_slot(p, k, m, mp);
-        lmap[p] = slot >= 0 ? (int64_t)(shards_off + (uint64_t)slot * len) : -1;
-        lscale[p] = gexp[loc[p]];
-        smap[p] = -1;
-        sscale[p] = 0u;
-    }
-    for (uint32_t q = 0u; q < ne; q++) {
-        lmap[pos[q]] = -1;
-        smap[pos[q]] = (int64_t)(out_off + (uint64_t)q * len);
-        sscale[pos[q]] = gexp[(65535u - loc[pos[q]]) % 65535u];
-    }
-    // Masks [0, P): forward passes, rows needed by an erased position.
-    // Masks [P, 2P): inverse passes, rows below the truncation point.
-    for (uint32_t g = 0u; g < P; g++) {
-        const uint32_t ng = n >> G.bits[g];
-        const uint32_t hi = G.lo[g] + G.bits[g];
-        uint8_t *fa = act + (uint64_t)g * n;
-        uint8_t *ia = act + (uint64_t)(P + g) * n;
-        memset(fa, 0, ng);
-        for (uint32_t q = 0u; q < ne; q++) {
-            const uint32_t h = pos[q] >> hi;
-            const uint32_t s = h << G.lo[g];
-            for (uint32_t gy = s; gy < s + (1u << G.lo[g]) && gy < ng; gy++) fa[gy] = 1u;
-        }
-        for (uint32_t gy = 0u; gy < ng; gy++) {
-            ia[gy] = ((uint64_t)(gy >> G.lo[g]) << hi) < trunc ? 1u : 0u;
-        }
-    }
     const int al_sh = (len % 4u) == 0u && (shards_off % 4u) == 0u;
     const int al_out = (len % 4u) == 0u && (out_off % 4u) == 0u;
-    uint64_t cw = c1 - c0;
-    uint64_t cap = (COD_SCRATCH_BUDGET / n) & ~(uint64_t)(COD_LINE - 1u);
-    if (cap < COD_LINE) cap = COD_LINE;
-    if (cw > cap) cw = cap;
-    const uint64_t wbytes = (uint64_t)n * round_up_u64(cw, 4u);
-    id<MTLBuffer> W = ensure_priv(sc, dev, SC_P_W, wbytes);
-    id<MTLBuffer> W2 = ensure_priv(sc, dev, SC_P_W2, wbytes);
-    if (W == nil || W2 == nil) return BM_ERR_METAL;
+    const uint64_t cw = pr->cw;
+    id<MTLBuffer> W = pr->w1;
+    id<MTLBuffer> W2 = pr->w2;
     fpass_bind bd;
     memset(&bd, 0, sizeof bd);
-    bd.aux = aux;
+    bd.aux = pr->aux;
     bd.lmap_off = 0u;
-    bd.lscale_off = lscale_off;
-    bd.smap_off = smap_off;
-    bd.sscale_off = sscale_off;
+    bd.lscale_off = pr->lscale_off;
+    bd.smap_off = pr->smap_off;
+    bd.sscale_off = pr->sscale_off;
     for (uint64_t cc = c0; cc < c1; cc += cw) {
         const uint64_t cn = c1 - cc < cw ? c1 - cc : cw;
         const uint64_t wrs = round_up_u64(cn, 4u);
@@ -2346,7 +2289,7 @@ static bm_status enc_fft_rec(cod_cache *c, id<MTLDevice> dev,
         bd.src = shards;
         bd.dst = W;
         bd.dst2 = W2;
-        bd.act_off = act_off;
+        bd.act_off = pr->act_off;
         p.lo = 0u;
         p.flags = F_INV | F_LMAP | F_LSCALE | (al_sh ? F_ALS : 0u) | F_ALD;
         if (P == 1u) p.flags |= F_DERIV | F_NOMAIN;
@@ -2357,7 +2300,7 @@ static bm_status enc_fft_rec(cod_cache *c, id<MTLDevice> dev,
             p.flags = F_INV | F_ALS | F_ALD;
             if (g + 1u < P) {
                 p.flags |= F_ACT;
-                bd.act_off = act_off + (uint64_t)(P + g) * n;
+                bd.act_off = pr->act_off + (uint64_t)(P + g) * n;
             } else {
                 p.flags |= F_DERIV;
             }
@@ -2377,7 +2320,7 @@ static bm_status enc_fft_rec(cod_cache *c, id<MTLDevice> dev,
         bd.dst = W2;
         for (uint32_t g = P; g-- > 0u;) {
             p.lo = G.lo[g];
-            bd.act_off = act_off + (uint64_t)g * n;
+            bd.act_off = pr->act_off + (uint64_t)g * n;
             p.flags = F_ACT | F_ALS;
             if (g == 0u) {
                 bd.dst = out;
@@ -2388,27 +2331,22 @@ static bm_status enc_fft_rec(cod_cache *c, id<MTLDevice> dev,
             enc_fpass(enc, c, c->fpass[G.bits[g]], &bd, &p, n >> G.bits[g], 1u);
         }
     }
-    return BM_OK;
 }
 
-static bm_status enc_decode(cod_cache *c, id<MTLDevice> dev,
-                            id<MTLComputeCommandEncoder> enc, BmCodScratch *sc,
-                            id<MTLBuffer> syn_tab, uint32_t n, uint32_t k,
-                            uint64_t cnt, id<MTLBuffer> in, uint64_t in_off,
-                            id<MTLBuffer> mask, uint64_t mask_off,
-                            id<MTLBuffer> out, uint64_t out_off,
-                            id<MTLBuffer> corr, uint64_t corr_off)
+static void enc_decode(cod_cache *c, id<MTLComputeCommandEncoder> enc,
+                       const cod_gpu_prep *pr, uint32_t n, uint32_t k,
+                       uint64_t cnt, id<MTLBuffer> in, uint64_t in_off,
+                       id<MTLBuffer> mask, uint64_t mask_off,
+                       id<MTLBuffer> out, uint64_t out_off)
 {
-    if (cnt == 0u) return BM_OK;
+    if (cnt == 0u) return;
     const uint32_t nsym = n - k;
     const uint32_t groups = (nsym + 3u) / 4u;
-    const uint64_t per = (uint64_t)groups * 4u;
-    uint64_t chunk = (COD_SCRATCH_BUDGET / per) & ~(uint64_t)127u;
-    if (chunk < 128u) chunk = 128u;
-    if (chunk > 0x40000000u) chunk = 0x40000000u;
-    id<MTLBuffer> syn =
-        ensure_priv(sc, dev, SC_P_SYN, (cnt < chunk ? cnt : chunk) * per);
-    if (syn == nil) return BM_ERR_METAL;
+    const uint64_t chunk = pr->chunk;
+    id<MTLBuffer> syn = pr->w1;
+    id<MTLBuffer> syn_tab = pr->tab;
+    id<MTLBuffer> corr = pr->res;
+    const uint64_t corr_off = pr->res_off;
     if (out != in || out_off != in_off) {
         enc_copy(enc, c, in, in_off, out, out_off, cnt * n);
     }
@@ -2457,27 +2395,21 @@ static bm_status enc_decode(cod_cache *c, id<MTLDevice> dev,
         [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)((bn + nt - 1u) / nt), 1, 1)
             threadsPerThreadgroup:MTLSizeMake(nt, 1, 1)];
     }
-    return BM_OK;
 }
 
-static bm_status enc_rlnc(cod_cache *c, id<MTLDevice> dev,
-                          id<MTLComputeCommandEncoder> enc, BmCodScratch *sc,
-                          uint32_t k, uint64_t len, uint64_t cnt,
-                          id<MTLBuffer> coef, uint64_t coef_off,
-                          id<MTLBuffer> payload, uint64_t payload_off,
-                          id<MTLBuffer> out, uint64_t out_off,
-                          id<MTLBuffer> rank, uint64_t rank_off)
+static void enc_rlnc(cod_cache *c, id<MTLComputeCommandEncoder> enc,
+                     const cod_gpu_prep *pr, uint32_t k, uint64_t len,
+                     uint64_t cnt, id<MTLBuffer> coef, uint64_t coef_off,
+                     id<MTLBuffer> payload, uint64_t payload_off,
+                     id<MTLBuffer> out, uint64_t out_off)
 {
-    if (cnt == 0u) return BM_OK;
+    if (cnt == 0u) return;
     const uint32_t groups = (k + 3u) / 4u;
     const uint32_t tab_blk = groups * k * 32u;
-    const uint64_t per = (uint64_t)tab_blk * 4u;
-    uint64_t chunk = COD_SCRATCH_BUDGET / per;
-    if (chunk == 0u) chunk = 1u;
-    if (chunk > 0x40000000u) chunk = 0x40000000u;
-    id<MTLBuffer> tab =
-        ensure_priv(sc, dev, SC_P_TAB, (cnt < chunk ? cnt : chunk) * per);
-    if (tab == nil) return BM_ERR_METAL;
+    const uint64_t chunk = pr->chunk;
+    id<MTLBuffer> tab = pr->w1;
+    id<MTLBuffer> rank = pr->res;
+    const uint64_t rank_off = pr->res_off;
     uint64_t rowoff[BM_CODING_RLNC_MAX_K];
     for (uint32_t j = 0u; j < k; j++) rowoff[j] = payload_off + (uint64_t)j * len;
     const uint64_t blk = (uint64_t)k * len;
@@ -2506,7 +2438,6 @@ static bm_status enc_rlnc(cod_cache *c, id<MTLDevice> dev,
                    bn, al);
         }
     }
-    return BM_OK;
 }
 
 // ---------------------------------------------------------------------------
@@ -2657,6 +2588,190 @@ static bm_status cpu_part(const cod_job *jb, uint64_t i0, uint64_t i1,
     }
 }
 
+// Reserves and fills every scratch buffer before opening a compute encoder so
+// any allocation failure leaves the command buffer untouched.
+static bm_status gpu_prep(bm_gpu_coding *ctx, BmCodScratch *sc,
+                          const cod_job *jb, uint64_t gi, int sync,
+                          cod_gpu_prep *pr)
+{
+    memset(pr, 0, sizeof *pr);
+    id<MTLDevice> dev = ctx->dev;
+    pr->res = jb->res;
+    pr->res_off = jb->res_off;
+    if (jb->op == OP_ENC) {
+        pr->tab = get_enc_tab(ctx, jb->a, jb->b);
+        if (pr->tab == nil) return BM_ERR_METAL;
+    } else if (jb->op == OP_DEC) {
+        pr->tab = get_syn_tab(ctx, jb->a, jb->b);
+        if (pr->tab == nil) return BM_ERR_METAL;
+    }
+    if (sync && (jb->op == OP_DEC || jb->op == OP_RLNC)) {
+        pr->res = ensure_sh(sc, dev, SC_S_OUT, gi * 4u);
+        pr->res_off = 0u;
+        if (pr->res == nil) return BM_ERR_METAL;
+    }
+    switch (jb->op) {
+    case OP_ENC:
+    case OP_REC:
+        return BM_OK;
+    case OP_FENC: {
+        const uint32_t k = jb->a, m = jb->b;
+        const uint32_t mp = next_pow2_u32(m);
+        const uint32_t nch = (k + mp - 1u) / mp;
+        const fft_groups G = fft_split(log2_u32(mp));
+        const uint32_t P = G.count;
+        const uint64_t rows = (uint64_t)nch * mp;
+        const uint64_t smap_off = rows * 8u;
+        const uint64_t act_off = smap_off + (uint64_t)mp * 8u;
+        const uint64_t aux_bytes = act_off + (uint64_t)P * mp + 16u;
+        id<MTLBuffer> aux = ensure_sh(sc, dev, SC_S_AUX, aux_bytes);
+        if (aux == nil) return BM_ERR_METAL;
+        int64_t *lmap = (int64_t *)aux.contents;
+        int64_t *smap = (int64_t *)((uint8_t *)aux.contents + smap_off);
+        uint8_t *act = (uint8_t *)aux.contents + act_off;
+        for (uint64_t r = 0u; r < rows; r++) {
+            lmap[r] = r < k ? (int64_t)(jb->in_off + r * jb->len) : -1;
+        }
+        for (uint32_t r = 0u; r < mp; r++) {
+            smap[r] = r < m ? (int64_t)(jb->out_off + (uint64_t)r * jb->len) : -1;
+        }
+        for (uint32_t g = 0u; g < P; g++) {
+            const uint32_t ng = mp >> G.bits[g];
+            uint8_t *a = act + (uint64_t)g * mp;
+            for (uint32_t gy = 0u; gy < ng; gy++) {
+                const uint64_t high = (uint64_t)(gy >> G.lo[g]);
+                a[gy] = (high << (G.lo[g] + G.bits[g])) < m ? 1u : 0u;
+            }
+        }
+        uint64_t cw = gi;
+        const uint64_t max_cw = (uint64_t)1u << 30;
+        if (cw > max_cw) cw = max_cw;
+        id<MTLBuffer> W = nil;
+        if (P > 1u) {
+            uint64_t cap =
+                (COD_SCRATCH_BUDGET / rows) & ~(uint64_t)(COD_LINE - 1u);
+            if (cap < COD_LINE) cap = COD_LINE;
+            if (cw > cap) cw = cap;
+            W = ensure_priv(sc, dev, SC_P_W, rows * round_up_u64(cw, 4u));
+            if (W == nil) return BM_ERR_METAL;
+        }
+        pr->aux = aux;
+        pr->w1 = W;
+        pr->smap_off = smap_off;
+        pr->act_off = act_off;
+        pr->cw = cw;
+        pr->mp = mp;
+        pr->nch = nch;
+        pr->G = G;
+        return BM_OK;
+    }
+    case OP_FREC: {
+        if (jb->n_erased == 0u) return BM_OK;
+        const uint32_t k = jb->a, m = jb->b, ne = jb->n_erased;
+        const uint16_t *gexp = bm_coding_gf16_exp_table();
+        const uint32_t mp = next_pow2_u32(m);
+        const uint32_t n = next_pow2_u32(mp + k);
+        const uint32_t trunc = mp + k;
+        const fft_groups G = fft_split(log2_u32(n));
+        const uint32_t P = G.count;
+        const uint64_t smap_off = (uint64_t)n * 8u;
+        const uint64_t lscale_off = (uint64_t)n * 16u;
+        const uint64_t sscale_off = (uint64_t)n * 18u;
+        const uint64_t act_off = (uint64_t)n * 20u;
+        const uint64_t aux_bytes = act_off + (uint64_t)2u * P * n + 16u;
+        id<MTLBuffer> aux = ensure_sh(sc, dev, SC_S_AUX, aux_bytes);
+        if (aux == nil) return BM_ERR_METAL;
+        uint8_t *ab = (uint8_t *)aux.contents;
+        int64_t *lmap = (int64_t *)ab;
+        int64_t *smap = (int64_t *)(ab + smap_off);
+        uint16_t *lscale = (uint16_t *)(ab + lscale_off);
+        uint16_t *sscale = (uint16_t *)(ab + sscale_off);
+        uint8_t *act = ab + act_off;
+        for (uint32_t p = 0u; p < n; p++) {
+            const int64_t slot = fft_slot(p, k, m, mp);
+            lmap[p] = slot >= 0 ? (int64_t)(jb->in_off + (uint64_t)slot * jb->len)
+                                : -1;
+            lscale[p] = gexp[jb->loc[p]];
+            smap[p] = -1;
+            sscale[p] = 0u;
+        }
+        for (uint32_t q = 0u; q < ne; q++) {
+            lmap[jb->pos[q]] = -1;
+            smap[jb->pos[q]] = (int64_t)(jb->out_off + (uint64_t)q * jb->len);
+            sscale[jb->pos[q]] = gexp[(65535u - jb->loc[jb->pos[q]]) % 65535u];
+        }
+        // Masks [0, P): forward passes, rows needed by an erased position.
+        // Masks [P, 2P): inverse passes, rows below the truncation point.
+        for (uint32_t g = 0u; g < P; g++) {
+            const uint32_t ng = n >> G.bits[g];
+            const uint32_t hi = G.lo[g] + G.bits[g];
+            uint8_t *fa = act + (uint64_t)g * n;
+            uint8_t *ia = act + (uint64_t)(P + g) * n;
+            memset(fa, 0, ng);
+            for (uint32_t q = 0u; q < ne; q++) {
+                const uint32_t h = jb->pos[q] >> hi;
+                const uint32_t s = h << G.lo[g];
+                for (uint32_t gy = s; gy < s + (1u << G.lo[g]) && gy < ng; gy++) {
+                    fa[gy] = 1u;
+                }
+            }
+            for (uint32_t gy = 0u; gy < ng; gy++) {
+                ia[gy] = ((uint64_t)(gy >> G.lo[g]) << hi) < trunc ? 1u : 0u;
+            }
+        }
+        uint64_t cw = gi;
+        const uint64_t max_cw = (uint64_t)1u << 30;
+        if (cw > max_cw) cw = max_cw;
+        uint64_t cap = (COD_SCRATCH_BUDGET / n) & ~(uint64_t)(COD_LINE - 1u);
+        if (cap < COD_LINE) cap = COD_LINE;
+        if (cw > cap) cw = cap;
+        const uint64_t wbytes = (uint64_t)n * round_up_u64(cw, 4u);
+        id<MTLBuffer> W = ensure_priv(sc, dev, SC_P_W, wbytes);
+        id<MTLBuffer> W2 = ensure_priv(sc, dev, SC_P_W2, wbytes);
+        if (W == nil || W2 == nil) return BM_ERR_METAL;
+        pr->aux = aux;
+        pr->w1 = W;
+        pr->w2 = W2;
+        pr->smap_off = smap_off;
+        pr->lscale_off = lscale_off;
+        pr->sscale_off = sscale_off;
+        pr->act_off = act_off;
+        pr->cw = cw;
+        pr->n = n;
+        pr->G = G;
+        return BM_OK;
+    }
+    case OP_DEC: {
+        const uint32_t nsym = jb->a - jb->b;
+        const uint32_t groups = (nsym + 3u) / 4u;
+        const uint64_t per = (uint64_t)groups * 4u;
+        uint64_t chunk = (COD_SCRATCH_BUDGET / per) & ~(uint64_t)127u;
+        if (chunk < 128u) chunk = 128u;
+        if (chunk > 0x40000000u) chunk = 0x40000000u;
+        id<MTLBuffer> syn =
+            ensure_priv(sc, dev, SC_P_SYN, (gi < chunk ? gi : chunk) * per);
+        if (syn == nil) return BM_ERR_METAL;
+        pr->w1 = syn;
+        pr->chunk = chunk;
+        return BM_OK;
+    }
+    default: {
+        const uint32_t groups = (jb->a + 3u) / 4u;
+        const uint32_t tab_blk = groups * jb->a * 32u;
+        const uint64_t per = (uint64_t)tab_blk * 4u;
+        uint64_t chunk = COD_SCRATCH_BUDGET / per;
+        if (chunk == 0u) chunk = 1u;
+        if (chunk > 0x40000000u) chunk = 0x40000000u;
+        id<MTLBuffer> tab =
+            ensure_priv(sc, dev, SC_P_TAB, (gi < chunk ? gi : chunk) * per);
+        if (tab == nil) return BM_ERR_METAL;
+        pr->w1 = tab;
+        pr->chunk = chunk;
+        return BM_OK;
+    }
+    }
+}
+
 // Encodes the GPU share [0, gi) of a job. Per-item results go to the job's
 // result buffer, or to scratch when sync is set.
 static bm_status gpu_part(bm_gpu_coding *ctx, id<MTLCommandBuffer> cb,
@@ -2665,25 +2780,11 @@ static bm_status gpu_part(bm_gpu_coding *ctx, id<MTLCommandBuffer> cb,
 {
     if (gi == 0u) return BM_OK;
     cod_cache *c = ctx->cache;
-    id<MTLDevice> dev = ctx->dev;
-    id<MTLBuffer> tab = nil;
-    id<MTLBuffer> res = jb->res;
-    size_t res_off = jb->res_off;
-    if (jb->op == OP_ENC) {
-        tab = get_enc_tab(ctx, jb->a, jb->b);
-        if (tab == nil) return BM_ERR_METAL;
-    } else if (jb->op == OP_DEC) {
-        tab = get_syn_tab(ctx, jb->a, jb->b);
-        if (tab == nil) return BM_ERR_METAL;
-    }
-    if (sync && (jb->op == OP_DEC || jb->op == OP_RLNC)) {
-        res = ensure_sh(sc, dev, SC_S_OUT, gi * 4u);
-        res_off = 0u;
-        if (res == nil) return BM_ERR_METAL;
-    }
+    cod_gpu_prep pr;
+    const bm_status pst = gpu_prep(ctx, sc, jb, gi, sync, &pr);
+    if (pst != BM_OK) return pst;
     id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
     if (enc == nil) return BM_ERR_METAL;
-    bm_status st = BM_OK;
     switch (jb->op) {
     case OP_ENC:
     case OP_REC: {
@@ -2695,33 +2796,30 @@ static bm_status gpu_part(bm_gpu_coding *ctx, id<MTLCommandBuffer> cb,
         }
         const int al = (jb->len % 4u) == 0u && (jb->in_off % 4u) == 0u &&
                        (jb->out_off % 4u) == 0u;
-        enc_mm(enc, c, jb->in, jb->out, jb->op == OP_ENC ? tab : jb->tab, 0u,
+        enc_mm(enc, c, jb->in, jb->out, jb->op == OP_ENC ? pr.tab : jb->tab, 0u,
                rowoff, jb->a, rows_out, jb->out_off, jb->len, 0u, 0u, 0u, 0u,
                gi, 1u, al);
         break;
     }
     case OP_FENC:
-        st = enc_fft_encode(c, dev, enc, sc, jb->a, jb->b, jb->len, jb->in,
-                            jb->in_off, jb->out, jb->out_off, 0u, gi);
+        enc_fft_encode(c, enc, &pr, jb->len, jb->in, jb->in_off, jb->out,
+                       jb->out_off, 0u, gi);
         break;
     case OP_FREC:
-        st = enc_fft_rec(c, dev, enc, sc, jb->a, jb->b, jb->len, jb->in,
-                         jb->in_off, jb->loc, jb->pos, jb->n_erased, jb->out,
-                         jb->out_off, 0u, gi);
+        enc_fft_rec(c, enc, &pr, jb->len, jb->in, jb->in_off, jb->n_erased,
+                    jb->out, jb->out_off, 0u, gi);
         break;
     case OP_DEC:
-        st = enc_decode(c, dev, enc, sc, tab, jb->a, jb->b, gi, jb->in,
-                        jb->in_off, jb->mask, jb->mask_off, jb->out,
-                        jb->out_off, res, res_off);
+        enc_decode(c, enc, &pr, jb->a, jb->b, gi, jb->in, jb->in_off, jb->mask,
+                   jb->mask_off, jb->out, jb->out_off);
         break;
     default:
-        st = enc_rlnc(c, dev, enc, sc, jb->a, jb->len, gi, jb->coef,
-                      jb->coef_off, jb->in, jb->in_off, jb->out, jb->out_off,
-                      res, res_off);
+        enc_rlnc(c, enc, &pr, jb->a, jb->len, gi, jb->coef, jb->coef_off,
+                 jb->in, jb->in_off, jb->out, jb->out_off);
         break;
     }
     [enc endEncoding];
-    return st;
+    return BM_OK;
 }
 
 // Copies per-item GPU results of a synchronous call to the caller and

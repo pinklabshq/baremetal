@@ -227,17 +227,49 @@ static uint32_t resolve_threads(const bm_coding_params *params,
     return nt;
 }
 
-static _Thread_local uint8_t *t_scratch;
-static _Thread_local size_t t_scratch_cap;
+typedef struct cod_tls {
+    uint8_t *buf;
+    size_t cap;
+} cod_tls;
+
+static pthread_key_t g_tls_key;
+static pthread_once_t g_tls_once = PTHREAD_ONCE_INIT;
+static int g_tls_ready;
+
+static void cod_tls_free(void *ptr)
+{
+    cod_tls *t = (cod_tls *)ptr;
+    if (t == NULL) return;
+    free(t->buf);
+    free(t);
+}
+
+static void cod_tls_init(void)
+{
+    if (pthread_key_create(&g_tls_key, cod_tls_free) == 0) g_tls_ready = 1;
+}
 
 static uint8_t *scratch_get(size_t bytes)
 {
-    if (t_scratch_cap < bytes) {
-        free(t_scratch);
-        t_scratch = (uint8_t *)malloc(bytes);
-        t_scratch_cap = t_scratch != NULL ? bytes : 0u;
+    pthread_once(&g_tls_once, cod_tls_init);
+    if (!g_tls_ready) return NULL;
+    cod_tls *t = (cod_tls *)pthread_getspecific(g_tls_key);
+    if (t == NULL) {
+        t = (cod_tls *)calloc(1u, sizeof *t);
+        if (t == NULL) return NULL;
+        if (pthread_setspecific(g_tls_key, t) != 0) {
+            free(t);
+            return NULL;
+        }
     }
-    return t_scratch;
+    if (t->cap < bytes) {
+        uint8_t *nb = (uint8_t *)malloc(bytes);
+        if (nb == NULL) return NULL;
+        free(t->buf);
+        t->buf = nb;
+        t->cap = bytes;
+    }
+    return t->buf;
 }
 
 // ---------------------------------------------------------------------------
@@ -544,6 +576,22 @@ static atomic_uint g16_tw_built;
 static pthread_mutex_t g16_tw_lock = PTHREAD_MUTEX_INITIALIZER;
 static uint32_t *g16_lw[17];
 static pthread_mutex_t g16_lw_lock = PTHREAD_MUTEX_INITIALIZER;
+
+__attribute__((destructor)) static void coding_cpu_cleanup(void)
+{
+    pthread_mutex_lock(&g16_tw_lock);
+    free(g16_tw);
+    g16_tw = NULL;
+    atomic_store_explicit(&g16_tw_built, 0u, memory_order_relaxed);
+    pthread_mutex_unlock(&g16_tw_lock);
+
+    pthread_mutex_lock(&g16_lw_lock);
+    for (int i = 0; i < 17; i++) {
+        free(g16_lw[i]);
+        g16_lw[i] = NULL;
+    }
+    pthread_mutex_unlock(&g16_lw_lock);
+}
 
 // Split tables of y -> c * y: low bytes of the four nibble tables, then the
 // high bytes.

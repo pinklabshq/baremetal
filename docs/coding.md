@@ -105,8 +105,6 @@ Sizes are k x m x shard bytes.
 | `1024x256x16384` | `gcd.10T.scalar` | 4.486 | 0.683 | **6.566x** | 4.250 | 0.633 | **6.709x** | parity bytes=4194304 mismatched=0 vs scalar FFT reference (Lagrange-sampled) | pass |
 | `2048x512x8192` | `gcd.10T.scalar` | 5.443 | 0.779 | **6.989x** | 5.430 | 0.761 | **7.135x** | parity bytes=4194304 mismatched=0 vs scalar FFT reference (Lagrange-sampled) | pass |
 
-The MPSGraph bit-matrix variants passed their checks but lost to the GCD port at every size (hot, fastest variant): `256x64x65536` gcd.10T.scalar 2.7 ms (nanx slower), `512x128x32768` gcd.10T.scalar 3.2 ms (nanx slower), `1024x256x16384` gcd.10T.scalar 4.5 ms (nanx slower), `2048x512x8192` gcd.10T.scalar 5.4 ms (nanx slower).
-
 ### `coding.hetero.fft_rs_reconstruct.u16`: Additive-FFT RS rebuild (m shards erased)
 
 Sizes are k x m x shard bytes.
@@ -118,8 +116,6 @@ Sizes are k x m x shard bytes.
 | `1024x256x16384` | `gcd.10T.scalar` | 19.155 | 1.905 | **10.055x** | 19.475 | 1.934 | **10.068x** | 256 erased shards bytes=4194304 mismatched=0 vs originals | pass |
 | `2048x512x8192` | `gcd.10T.scalar` | 21.354 | 2.037 | **10.481x** | 22.264 | 2.032 | **10.955x** | 512 erased shards bytes=4194304 mismatched=0 vs originals | pass |
 
-The MPSGraph bit-matrix variants passed their checks but lost to the GCD port at every size (hot, fastest variant): `256x64x65536` gcd.10T.scalar 11.3 ms (nanx slower), `512x128x32768` gcd.10T.scalar 13.3 ms (nanx slower), `1024x256x16384` gcd.10T.scalar 19.0 ms (nanx slower), `2048x512x8192` gcd.10T.scalar 21.7 ms (nanx slower).
-
 ### `coding.hetero.rs_decode_errors.u8`: RS(n, k) errors decode, t byte errors per codeword
 
 Sizes are codewords x n x k.
@@ -130,8 +126,6 @@ Sizes are codewords x n x k.
 | `65536x255x223` | `gcd.10T.scalar` | 50.649 | 6.679 | **7.583x** | 49.950 | 5.654 | **8.834x** | 65536 words t=16 bytes mismatched=0 corrected-count mismatched=0 vs originals | pass |
 | `262144x255x223` | `gcd.10T.scalar` | 197.304 | 18.588 | **10.615x** | 198.702 | 18.545 | **10.715x** | 262144 words t=16 bytes mismatched=0 corrected-count mismatched=0 vs originals | pass |
 | `65536x255x239` | `gcd.10T.scalar` | 28.217 | 3.641 | **7.751x** | 28.649 | 3.676 | **7.794x** | 65536 words t=8 bytes mismatched=0 corrected-count mismatched=0 vs originals | pass |
-
-The MPSGraph bit-matrix variants passed their checks but lost to the GCD port at every size (hot, fastest variant): `16384x255x223` gcd.10T.scalar 12.7 ms (nanx slower), `65536x255x223` gcd.10T.scalar 50.1 ms (nanx slower), `262144x255x223` gcd.10T.scalar 194.9 ms (nanx slower), `65536x255x239` gcd.10T.scalar 27.9 ms (nanx slower).
 
 ### `coding.hetero.rlnc_solve.u8`: RLNC solve
 

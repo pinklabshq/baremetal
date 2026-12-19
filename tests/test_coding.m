@@ -2354,19 +2354,29 @@ static void test_hw_hetero_splits_and_recal(id<MTLDevice> dev,
             int32_t *res = (int32_t *)xmalloc((size_t)(c.res_count + 1u) * 4u);
             const uint64_t step = case_step(&c);
             int bad = 0;
+            // Keep info == NULL across all 66 consecutive calls so the tracker
+            // key stays stable through calibration (0..3), steady state, the
+            // call-32 CPU-alone probe, and the call-64 recalibration window.
             for (int it = 0; it < 66; it++) {
                 memset(out.contents, 0, c.out_bytes);
-                bm_coding_info info;
-                const bm_status st = case_sync(g_het, &c, in, aux, out, res, NULL,
-                                               (it % 5) == 0 ? &info : NULL);
+                const bm_status st =
+                    case_sync(g_het, &c, in, aux, out, res, NULL, NULL);
                 bad += st != BM_OK || !case_match(&c, out.contents, res);
-                if ((it % 5) == 0) {
-                    bad += info.gpu_items + info.cpu_items != case_items(&c);
-                    bad += step != 0u && info.gpu_items % step != 0u;
-                }
             }
             CHECK(bad == 0, "66-call recalibration %s: %d bad", op_name(c.op),
                   bad);
+            int info_bad = 0;
+            for (int it = 0; it < 8; it++) {
+                memset(out.contents, 0, c.out_bytes);
+                bm_coding_info info;
+                const bm_status st =
+                    case_sync(g_het, &c, in, aux, out, res, NULL, &info);
+                info_bad += st != BM_OK || !case_match(&c, out.contents, res);
+                info_bad += info.gpu_items + info.cpu_items != case_items(&c);
+                info_bad += step != 0u && info.gpu_items % step != 0u;
+            }
+            CHECK(info_bad == 0, "8-call hetero info split %s: %d bad",
+                  op_name(c.op), info_bad);
             free(res);
             case_free(&c);
         }
@@ -2463,6 +2473,69 @@ static void test_hw_tsan_4caller(id<MTLDevice> dev, bm_gpu_coding *g_gpu,
     }
 }
 
+static void test_hw_rlnc_zero_payload(id<MTLDevice> dev, id<MTLCommandQueue> q,
+                                      bm_gpu_coding *const ctx[4])
+{
+    uint64_t s = 0x51530001ull;
+    const uint32_t k = 16u;
+    const uint64_t batch = 64u;
+    uint8_t *coef = (uint8_t *)xmalloc((size_t)(batch * k * k));
+    uint32_t ref_rk[64];
+    for (uint64_t b = 0u; b < batch; b++) {
+        uint8_t *A = coef + b * k * k;
+        fill_rand(A, (size_t)k * k, &s);
+        if ((b % 8u) == 3u) {
+            // Make one row a linear combination of two others so rank < k.
+            for (uint32_t j = 0u; j < k; j++) {
+                A[(size_t)(k - 1u) * k + j] = (uint8_t)(A[j] ^ A[k + j]);
+            }
+        }
+        ref_rk[b] = ref_rank8(k, k, A);
+    }
+    uint8_t pad = 0u;
+    uint32_t cpu_rk[64] = {0};
+    CHECK(bm_cpu_coding_rlnc_solve_u8(k, 0u, batch, coef, &pad, &pad, cpu_rk,
+                                      NULL) == BM_OK &&
+              memcmp(cpu_rk, ref_rk, sizeof ref_rk) == 0,
+          "cpu rlnc len=0 rank_out != NULL");
+    CHECK(bm_cpu_coding_rlnc_solve_u8(k, 0u, batch, coef, &pad, &pad, NULL,
+                                      NULL) == BM_ERR_RANGE,
+          "cpu rlnc len=0 singular rank_out == NULL -> BM_ERR_RANGE");
+
+    id<MTLBuffer> cbuf = mk_shared_from(dev, coef, batch * k * k);
+    id<MTLBuffer> dummy = mk_shared(dev, 64u);
+    id<MTLBuffer> rbuf = mk_shared(dev, batch * 4u);
+    for (int md = 0; md < 4; md++) {
+        uint32_t rk[64] = {0};
+        CHECK(bm_gpu_coding_rlnc_solve_u8(ctx[md], k, 0u, batch,
+                                          (__bridge void *)cbuf,
+                                          (__bridge void *)dummy,
+                                          (__bridge void *)dummy, rk, NULL,
+                                          NULL) == BM_OK &&
+                  memcmp(rk, ref_rk, sizeof ref_rk) == 0,
+              "hw rlnc len=0 mode=%s rank_out != NULL", mode_name(md));
+        CHECK(bm_gpu_coding_rlnc_solve_u8(ctx[md], k, 0u, batch,
+                                          (__bridge void *)cbuf,
+                                          (__bridge void *)dummy,
+                                          (__bridge void *)dummy, NULL, NULL,
+                                          NULL) == BM_ERR_RANGE,
+              "hw rlnc len=0 mode=%s singular rank_out == NULL", mode_name(md));
+    }
+    memset(rbuf.contents, 0, batch * 4u);
+    id<MTLCommandBuffer> cb = [q commandBuffer];
+    CHECK(bm_gpu_coding_rlnc_solve_u8_encode(
+              ctx[BM_CODING_GPU], (__bridge void *)cb, k, 0u, batch,
+              (__bridge void *)cbuf, 0u, (__bridge void *)dummy, 0u,
+              (__bridge void *)dummy, 0u, (__bridge void *)rbuf, 0u) == BM_OK,
+          "hw rlnc len=0 encode");
+    [cb commit];
+    [cb waitUntilCompleted];
+    CHECK(cb.status == MTLCommandBufferStatusCompleted &&
+              memcmp(rbuf.contents, ref_rk, sizeof ref_rk) == 0,
+          "hw rlnc len=0 encode rank parity");
+    free(coef);
+}
+
 static void run_hw_tests(void)
 {
     @autoreleasepool {
@@ -2505,6 +2578,7 @@ static void run_hw_tests(void)
             test_hw_pool_back_to_back(dev, q, ctx[BM_CODING_GPU]);
             test_hw_status_priority(dev, ctx);
             test_hw_hetero_splits_and_recal(dev, ctx[BM_CODING_HETERO]);
+            test_hw_rlnc_zero_payload(dev, q, ctx);
             test_hw_tsan_4caller(dev, ctx[BM_CODING_GPU], ctx[BM_CODING_HETERO]);
         }
         for (int md = 0; md < 4; md++) bm_gpu_coding_free(ctx[md]);
