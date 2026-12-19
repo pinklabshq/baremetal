@@ -876,4 +876,13 @@ bm_status vs_tns_prepare(const vs_request *request, vs_pair *pair,
 bm_status vs_bigint_prepare(const vs_request *request, vs_pair *pair,
                             char *message, size_t message_size);
 
+// Whole-machine Galois-field coding cases (HETERO Cauchy Reed-Solomon encode
+// and erasure rebuild over GF(2^8), additive-FFT Reed-Solomon encode and
+// rebuild over GF(2^16), batched RS(n, k) errors-only decoding, and batched
+// GF(2^8) linear solves) raced against Apple MPSGraph GF(2) bit-matrix
+// products (exL1/exL0/L1/L0 + .ev) where the arithmetic is expressible, and
+// zero-malloc 10-core GCD with NEON split-nibble tables or scalar log tables.
+bm_status vs_coding_prepare(const vs_request *request, vs_pair *pair,
+                            char *message, size_t message_size);
+
 #endif

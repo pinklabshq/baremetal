@@ -3262,6 +3262,48 @@ static const vs_case cases[] = {
      "bm_gpu_bigint_is_prime_u32 (HETERO Metal 3-stage compacted MR + 10-core "
      "CPU MR)",
      BIGINT_MILLER_RABIN_SIZES, "1024x4", vs_bigint_prepare},
+    // Whole-machine Galois-field erasure and error coding raced against
+    // MPSGraph GF(2) bit-matrix products and 10-core GCD.
+    // Sizes: k x m x shard bytes for the stripes, codewords x n x k for the
+    // decoder, and blocks x k x payload bytes for the linear solves.
+    {"coding.hetero.rs_encode.u8",
+     "fastest passing of MPSGraph GF(2) bit-matrix product (exL1/exL0/L1/L0 + "
+     ".ev) and zero-malloc 10-core GCD NEON split-nibble tables",
+     "bm_gpu_coding_rs_encode_u8 (HETERO Metal shuffle tables + 10-core NEON "
+     "Cauchy GF(2^8))",
+     "16x4x4194304 16x4x16777216 32x8x4194304 64x16x2097152", "8x4x65536",
+     vs_coding_prepare},
+    {"coding.hetero.rs_reconstruct.u8",
+     "fastest passing of MPSGraph GF(2) bit-matrix product (exL1/exL0/L1/L0 + "
+     ".ev) and zero-malloc 10-core GCD NEON split-nibble tables",
+     "bm_gpu_coding_rs_reconstruct_u8 (HETERO Metal + 10-core NEON, m erased "
+     "shards)",
+     "16x4x4194304 16x4x16777216 32x8x4194304 64x16x2097152", "8x4x65536",
+     vs_coding_prepare},
+    {"coding.hetero.fft_rs_encode.u16",
+     "zero-malloc 10-core GCD scalar log-table additive FFT",
+     "bm_gpu_coding_fft_rs_encode_u16 (HETERO Metal + 10-core NEON Cantor-basis "
+     "additive FFT over GF(2^16))",
+     "256x64x65536 512x128x32768 1024x256x16384 2048x512x8192", "64x16x4096",
+     vs_coding_prepare},
+    {"coding.hetero.fft_rs_reconstruct.u16",
+     "zero-malloc 10-core GCD scalar log-table additive FFT erasure decoding",
+     "bm_gpu_coding_fft_rs_reconstruct_u16 (HETERO Metal + 10-core NEON, m "
+     "erased shards)",
+     "256x64x65536 512x128x32768 1024x256x16384 2048x512x8192", "64x16x4096",
+     vs_coding_prepare},
+    {"coding.hetero.rs_decode_errors.u8",
+     "zero-malloc 10-core GCD scalar Berlekamp-Massey, Chien and Forney",
+     "bm_gpu_coding_rs_decode_errors_u8 (HETERO Metal + 10-core NEON, t "
+     "errors per codeword)",
+     "16384x255x223 65536x255x223 262144x255x223 65536x255x239",
+     "1024x255x223", vs_coding_prepare},
+    {"coding.hetero.rlnc_solve.u8",
+     "zero-malloc 10-core GCD Gauss-Jordan + NEON split-nibble tables",
+     "bm_gpu_coding_rlnc_solve_u8 (HETERO Metal + 10-core NEON batched GF(2^8) "
+     "Gauss-Jordan solves)",
+     "1024x16x4096 1024x32x4096 512x32x8192 256x64x4096", "64x16x1024",
+     vs_coding_prepare},
 };
 
 #define CASE_COUNT (sizeof cases / sizeof cases[0])
