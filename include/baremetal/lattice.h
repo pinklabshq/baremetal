@@ -384,6 +384,112 @@ bm_status bm_cpu_lattice_measure_f32(const bm_lattice_measure_desc *desc,
                                      const bm_lattice_params *params,
                                      bm_lattice_info *info);
 
+// ---------------------------------------------------------------------------
+// Metal GPU & Whole-Machine (Metal GPU + 10-Core NEON CPU) Engine
+// (void * accepts bridged id<MTLDevice>, id<MTLCommandQueue>,
+//  id<MTLCommandBuffer>, and id<MTLBuffer>; beta and field stay host arrays)
+// ---------------------------------------------------------------------------
+
+typedef struct bm_gpu_lattice bm_gpu_lattice;
+
+bm_status bm_gpu_lattice_create(void *device, void *queue,
+                                bm_lattice_mode mode, bm_gpu_lattice **out,
+                                char *message, size_t message_size);
+void bm_gpu_lattice_free(bm_gpu_lattice *ctx);
+
+// Fixes the GPU replica fraction for BM_LATTICE_HETERO to gpu_frac in (0, 1),
+// or restores shape-keyed adaptive calibration when gpu_frac == 0.0f.
+bm_status bm_gpu_lattice_set_split(bm_gpu_lattice *ctx, float gpu_frac);
+
+// Composable zero-wait single-command-buffer encoders. Accept
+// MTLStorageModePrivate and MTLStorageModeShared buffers with any 4-byte-
+// aligned offset. Validate bounds, overlaps, descriptors, beta and field, and
+// pre-allocate scratch BEFORE opening any compute encoder on cb; scratch is
+// recycled through a per-slot MTLSharedEvent pool (zero completion handlers).
+// Data errors found on the GPU are reported only through summary_buf[3].
+//
+// Exact output byte lengths:
+//   - ising_sweep:      spins_out R*N, obs_out R*16, summary 16
+//   - heisenberg_sweep: spins_out R*N*n_comp*4, obs_out R*16, summary 16
+//   - su2_sweep:        links_out R*4*V*16, obs_out R*16, summary 16
+//   - su3_sweep:        links_out R*4*V*72, obs_out R*16, summary 16
+//   - measure:          obs_out R*count*4, summary 16
+
+bm_status bm_gpu_lattice_ising_sweep_f32_encode(
+    bm_gpu_lattice *ctx, void *cb, const bm_lattice_ising_desc *desc,
+    void *spins_in_buf, size_t spins_in_off, void *spins_out_buf,
+    size_t spins_out_off, const float *beta, const float *field,
+    void *obs_out_buf, size_t obs_out_off, void *summary_buf,
+    size_t summary_off, const bm_lattice_params *params);
+
+bm_status bm_gpu_lattice_heisenberg_sweep_f32_encode(
+    bm_gpu_lattice *ctx, void *cb, const bm_lattice_heisenberg_desc *desc,
+    void *spins_in_buf, size_t spins_in_off, void *spins_out_buf,
+    size_t spins_out_off, const float *beta, const float *field,
+    void *obs_out_buf, size_t obs_out_off, void *summary_buf,
+    size_t summary_off, const bm_lattice_params *params);
+
+bm_status bm_gpu_lattice_su2_sweep_f32_encode(
+    bm_gpu_lattice *ctx, void *cb, const bm_lattice_gauge_desc *desc,
+    void *links_in_buf, size_t links_in_off, void *links_out_buf,
+    size_t links_out_off, const float *beta, void *obs_out_buf,
+    size_t obs_out_off, void *summary_buf, size_t summary_off,
+    const bm_lattice_params *params);
+
+bm_status bm_gpu_lattice_su3_sweep_f32_encode(
+    bm_gpu_lattice *ctx, void *cb, const bm_lattice_gauge_desc *desc,
+    void *links_in_buf, size_t links_in_off, void *links_out_buf,
+    size_t links_out_off, const float *beta, void *obs_out_buf,
+    size_t obs_out_off, void *summary_buf, size_t summary_off,
+    const bm_lattice_params *params);
+
+bm_status bm_gpu_lattice_measure_f32_encode(
+    bm_gpu_lattice *ctx, void *cb, const bm_lattice_measure_desc *desc,
+    void *config_buf, size_t config_off, const float *field,
+    void *obs_out_buf, size_t obs_out_off, void *summary_buf,
+    size_t summary_off, const bm_lattice_params *params);
+
+// Synchronous operations honoring ctx's bm_lattice_mode. BM_LATTICE_CPU and
+// BM_LATTICE_HETERO reject MTLStorageModePrivate on every active buffer slot
+// with BM_ERR_ARG; BM_LATTICE_GPU and BM_LATTICE_AUTO run private buffers on
+// the device at every shape. Thread-safe for concurrent callers sharing ctx.
+
+bm_status bm_gpu_lattice_ising_sweep_f32(bm_gpu_lattice *ctx,
+                                         const bm_lattice_ising_desc *desc,
+                                         void *spins_in_buf,
+                                         void *spins_out_buf,
+                                         const float *beta, const float *field,
+                                         void *obs_out_buf,
+                                         const bm_lattice_params *params,
+                                         bm_lattice_info *info);
+
+bm_status bm_gpu_lattice_heisenberg_sweep_f32(
+    bm_gpu_lattice *ctx, const bm_lattice_heisenberg_desc *desc,
+    void *spins_in_buf, void *spins_out_buf, const float *beta,
+    const float *field, void *obs_out_buf, const bm_lattice_params *params,
+    bm_lattice_info *info);
+
+bm_status bm_gpu_lattice_su2_sweep_f32(bm_gpu_lattice *ctx,
+                                       const bm_lattice_gauge_desc *desc,
+                                       void *links_in_buf, void *links_out_buf,
+                                       const float *beta, void *obs_out_buf,
+                                       const bm_lattice_params *params,
+                                       bm_lattice_info *info);
+
+bm_status bm_gpu_lattice_su3_sweep_f32(bm_gpu_lattice *ctx,
+                                       const bm_lattice_gauge_desc *desc,
+                                       void *links_in_buf, void *links_out_buf,
+                                       const float *beta, void *obs_out_buf,
+                                       const bm_lattice_params *params,
+                                       bm_lattice_info *info);
+
+bm_status bm_gpu_lattice_measure_f32(bm_gpu_lattice *ctx,
+                                     const bm_lattice_measure_desc *desc,
+                                     void *config_buf, const float *field,
+                                     void *obs_out_buf,
+                                     const bm_lattice_params *params,
+                                     bm_lattice_info *info);
+
 #ifdef __cplusplus
 }
 #endif
