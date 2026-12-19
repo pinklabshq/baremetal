@@ -51,6 +51,15 @@ extern "C" {
 //
 // Complex float32 arrays store interleaved {re, im} pairs (8 bytes). Real
 // float32 arrays are used for every Laplace density and output.
+//
+// Composable Metal _encode conventions:
+//   - Every buffer byte offset passed to _encode APIs must be 4-byte aligned
+//     (off4 = 4u is supported on every buffer slot).
+//   - Every _encode API accepts an optional summary_buf (16 bytes, 4 floats):
+//       summary_out[0] = RMS magnitude of the primary output
+//       summary_out[1] = peak magnitude of the primary output
+//       summary_out[2] = GMRES iterations used (0 for other operations)
+//       summary_out[3] = 0.0f BM_OK, 1.0f BM_ERR_NONFINITE, 2.0f BM_ERR_RANGE
 
 #define BM_BEM_MAX_THREADS 16u
 #define BM_BEM_MAX_PANELS 4194304u
@@ -255,6 +264,112 @@ bm_status bm_cpu_bem_solve_f32(const float *panels, const float *b, float *x,
 bm_status bm_cpu_bem_eval_field_f32(const float *panels, const float *sigma,
                                     const float *mu, const float *targets,
                                     float *value_out, float *field_out,
+                                    const bm_bem_eval_params *params,
+                                    bm_bem_info *info);
+
+// ---------------------------------------------------------------------------
+// Metal GPU & Whole-Machine (Metal GPU + 10-Core NEON CPU) BEM Engine
+// (void * accepts bridged id<MTLDevice>, id<MTLCommandQueue>,
+//  id<MTLCommandBuffer>, and id<MTLBuffer>)
+// ---------------------------------------------------------------------------
+
+typedef struct bm_gpu_bem bm_gpu_bem;
+
+// Creates a thread-safe Metal GPU / whole-machine BEM engine.
+// Either or both of device and queue may be NULL; passing both requires
+// queue.device == device. Shaders compile at runtime under MTLMathModeSafe
+// into a per-device cached MTLLibrary.
+bm_status bm_gpu_bem_create(void *device, void *queue, bm_bem_mode mode,
+                            bm_gpu_bem **out, char *message,
+                            size_t message_size);
+
+// Releases all Metal resources and scratch pools owned by ctx. NULL is a no-op.
+void bm_gpu_bem_free(bm_gpu_bem *ctx);
+
+// Overrides the GPU workload fraction in (0.0f, 1.0f) for BM_BEM_HETERO splits,
+// or restores shape-key-aware adaptive calibration when gpu_frac == 0.0f.
+bm_status bm_gpu_bem_set_split(bm_gpu_bem *ctx, float gpu_frac);
+
+// Composable zero-wait single-command-buffer Metal encoders. Accept both
+// MTLStorageModePrivate and MTLStorageModeShared buffers with 4-byte-aligned
+// offsets (off4 = 4u supported everywhere). Validate all bounds, overlaps,
+// and pipeline threadgroup limits, and pre-allocate ALL scratch BEFORE opening
+// any compute encoder on cb. Recycle scratch via a per-slot MTLSharedEvent
+// pool with zero completion handlers.
+//
+// Documented exact output byte lengths (verified with 0xA5 guard canaries
+// immediately following off + documented_bytes), with e = 4 (Laplace) or
+// e = 8 (Helmholtz):
+//   - assemble_f32_encode:   s_out (n * n * e B), d_out (n * n * e B)
+//   - matvec_f32_encode:     y (n * e B)
+//   - fmm_f32_encode:        y (n * e B)
+//   - solve_f32_encode:      x (n * e B)
+//   - eval_field_f32_encode: value (m * e B), optional field (m * 12 B)
+//   - every encoder:         optional summary (16 B)
+
+bm_status bm_gpu_bem_assemble_f32_encode(
+    bm_gpu_bem *ctx, void *cb, void *panels_buf, size_t panels_off,
+    void *s_out_buf, size_t s_out_off, void *d_out_buf, size_t d_out_off,
+    void *summary_buf, size_t summary_off,
+    const bm_bem_assemble_params *params);
+
+bm_status bm_gpu_bem_matvec_f32_encode(bm_gpu_bem *ctx, void *cb,
+                                       void *panels_buf, size_t panels_off,
+                                       void *x_buf, size_t x_off, void *y_buf,
+                                       size_t y_off, void *summary_buf,
+                                       size_t summary_off,
+                                       const bm_bem_matvec_params *params);
+
+bm_status bm_gpu_bem_fmm_f32_encode(bm_gpu_bem *ctx, void *cb,
+                                    void *panels_buf, size_t panels_off,
+                                    void *x_buf, size_t x_off, void *y_buf,
+                                    size_t y_off, void *summary_buf,
+                                    size_t summary_off,
+                                    const bm_bem_fmm_params *params);
+
+bm_status bm_gpu_bem_solve_f32_encode(bm_gpu_bem *ctx, void *cb,
+                                      void *panels_buf, size_t panels_off,
+                                      void *b_buf, size_t b_off, void *x_buf,
+                                      size_t x_off, void *summary_buf,
+                                      size_t summary_off,
+                                      const bm_bem_solve_params *params);
+
+bm_status bm_gpu_bem_eval_field_f32_encode(
+    bm_gpu_bem *ctx, void *cb, void *panels_buf, size_t panels_off,
+    void *sigma_buf, size_t sigma_off, void *mu_buf, size_t mu_off,
+    void *targets_buf, size_t targets_off, void *value_buf, size_t value_off,
+    void *field_buf, size_t field_off, void *summary_buf, size_t summary_off,
+    const bm_bem_eval_params *params);
+
+// Synchronous operations honoring ctx's configured bm_bem_mode (AUTO, GPU, CPU,
+// or HETERO). Strictly reject MTLStorageModePrivate on EVERY active buffer slot
+// under BM_BEM_CPU and BM_BEM_HETERO with BM_ERR_ARG; support
+// MTLStorageModePrivate cleanly under BM_BEM_GPU and BM_BEM_AUTO. HETERO splits
+// assembly rows, operator rows, treecode target groups, and evaluation targets
+// between the GPU and the CPU (solve runs on the GPU). Safe for concurrent
+// callers sharing ctx.
+
+bm_status bm_gpu_bem_assemble_f32(bm_gpu_bem *ctx, void *panels_buf,
+                                  void *s_out_buf, void *d_out_buf,
+                                  const bm_bem_assemble_params *params,
+                                  bm_bem_info *info);
+
+bm_status bm_gpu_bem_matvec_f32(bm_gpu_bem *ctx, void *panels_buf, void *x_buf,
+                                void *y_buf, const bm_bem_matvec_params *params,
+                                bm_bem_info *info);
+
+bm_status bm_gpu_bem_fmm_f32(bm_gpu_bem *ctx, void *panels_buf, void *x_buf,
+                             void *y_buf, const bm_bem_fmm_params *params,
+                             bm_bem_info *info);
+
+bm_status bm_gpu_bem_solve_f32(bm_gpu_bem *ctx, void *panels_buf, void *b_buf,
+                               void *x_buf, const bm_bem_solve_params *params,
+                               bm_bem_info *info);
+
+bm_status bm_gpu_bem_eval_field_f32(bm_gpu_bem *ctx, void *panels_buf,
+                                    void *sigma_buf, void *mu_buf,
+                                    void *targets_buf, void *value_buf,
+                                    void *field_buf,
                                     const bm_bem_eval_params *params,
                                     bm_bem_info *info);
 
