@@ -1320,6 +1320,38 @@ static void test_cpu_on_physics(void)
         free(b);
     }
 
+    // High-kappa O(2) heatbath: small-angle Gaussian and T -> 0 alignment
+    // regimes must cool a hot start toward the ground state rather than
+    // stalling from float32 cancellation in Best-Fisher.
+    {
+        bm_lattice_heisenberg_desc d = base_vec();
+        d.replicas = 4u;
+        d.nx = 16u;
+        d.ny = 16u;
+        d.nz = 1u;
+        d.n_comp = 2u;
+        d.n_sweeps = 64u;
+        d.n_overrelax = 0u;
+        d.update = BM_LATTICE_HEATBATH;
+        const size_t R = 4u, N = 256u, n = R * N * 2u;
+        float *a = (float *)malloc(n * 4u), *b = (float *)malloc(n * 4u);
+        float bt[4] = {1.0e5f, 1.0e9f, 1.0e15f, 1.0e30f};
+        float fd[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+        float obs[16];
+        uint64_t rng = 0x5151ull;
+        fill_vec(a, R * N, 2u, &rng);
+        CHECK(bm_cpu_lattice_heisenberg_sweep_f32(&d, a, b, bt, fd, obs, NULL,
+                                                  NULL) == BM_OK,
+              "O(2) high-kappa heatbath");
+        for (int r = 0; r < 4; r++) {
+            CHECK(obs[4 * r] < -2.99f && obs[4 * r + 1] > 0.999f,
+                  "O(2) high-kappa r=%d E=%.6f |m|=%.6f", r, obs[4 * r],
+                  obs[4 * r + 1]);
+        }
+        free(a);
+        free(b);
+    }
+
     // Bitwise invariance across thread counts.
     {
         bm_lattice_heisenberg_desc d = base_vec();
@@ -2083,7 +2115,7 @@ static void test_hw_parity(id<MTLDevice> dev, bm_gpu_lattice *g_gpu,
     bm_gpu_lattice *ctxs[4] = {g_gpu, g_cpu, g_het, g_auto};
     const char *names[4] = {"GPU", "CPU", "HETERO", "AUTO"};
     uint64_t rng = 151ull;
-    lat_case cs[24];
+    lat_case cs[25];
     int n = 0;
     cs[n++] = mk_ising_case(64u, 32u, 32u, 1u, BM_LATTICE_ISING, 2u,
                             BM_LATTICE_METROPOLIS, &rng);
@@ -2100,6 +2132,12 @@ static void test_hw_parity(id<MTLDevice> dev, bm_gpu_lattice *g_gpu,
     cs[n++] = mk_vec_case(32u, 12u, 12u, 12u, 3u, BM_LATTICE_HEATBATH, 2u, &rng);
     cs[n++] = mk_vec_case(32u, 32u, 32u, 1u, 3u, BM_LATTICE_METROPOLIS, 1u, &rng);
     cs[n++] = mk_vec_case(32u, 32u, 32u, 1u, 2u, BM_LATTICE_HEATBATH, 1u, &rng);
+    cs[n++] = mk_vec_case(16u, 16u, 16u, 1u, 2u, BM_LATTICE_HEATBATH, 0u, &rng);
+    for (uint32_t r = 0u; r < 16u; r++) {
+        static const float hbeta[4] = {1.0e5f, 1.0e9f, 1.0e15f, 1.0e30f};
+        cs[n - 1].beta[r] = hbeta[r & 3u];
+        cs[n - 1].field[r] = 1.0f;
+    }
     cs[n++] = mk_vec_case(64u, 512u, 1u, 1u, 2u, BM_LATTICE_METROPOLIS, 0u, &rng);
     cs[n++] = mk_vec_case(16u, 8u, 8u, 8u, 3u, BM_LATTICE_UPDATE_NONE, 3u, &rng);
     cs[n++] = mk_gauge_case(0, 8u, 4u, 4u, BM_LATTICE_HEATBATH, 1u, 2u, &rng);

@@ -22,7 +22,9 @@
 #define LAT_ALWAYS 0xFFFFFFFFu
 #define LAT_UNIT_TOL 1.0e-3f
 #define LAT_KP_ALPHA 2.0f
-#define LAT_VM_KAPPA_MAX 1.0e15f
+#define LAT_VM_GAUSS_MIN 1.0e5f
+#define LAT_VM_ALIGN_MIN 1.0e14f
+#define LAT_INV_TWO_PI 0.15915494f
 
 #define HIDDEN __attribute__((visibility("hidden")))
 
@@ -620,7 +622,7 @@ static int check_su3_link(const float *u)
                 im += ar * bi - ai * br;
             }
             if (i == j) re -= 1.0f;
-            if (fabsf(re) > LAT_UNIT_TOL || fabsf(im) > LAT_UNIT_TOL) {
+            if (!(fabsf(re) <= LAT_UNIT_TOL) || !(fabsf(im) <= LAT_UNIT_TOL)) {
                 return LAT_RG;
             }
         }
@@ -636,7 +638,7 @@ static int check_su3_link(const float *u)
         dr += a[2 * k] * xr - a[2 * k + 1] * xi;
         di += a[2 * k] * xi + a[2 * k + 1] * xr;
     }
-    if (fabsf(dr - 1.0f) > LAT_UNIT_TOL || fabsf(di) > LAT_UNIT_TOL) {
+    if (!(fabsf(dr - 1.0f) <= LAT_UNIT_TOL) || !(fabsf(di) <= LAT_UNIT_TOL)) {
         return LAT_RG;
     }
     return LAT_OK;
@@ -674,7 +676,7 @@ static void check_part(void *vctx, uint32_t idx, uint32_t chunks)
                 n2 += p[c] * p[c];
             }
             if (bad) f |= LAT_NF;
-            else if (fabsf(n2 - 1.0f) > LAT_UNIT_TOL) f |= LAT_RG;
+            else if (!(fabsf(n2 - 1.0f) <= LAT_UNIT_TOL)) f |= LAT_RG;
         }
         break;
     }
@@ -688,7 +690,7 @@ static void check_part(void *vctx, uint32_t idx, uint32_t chunks)
                 continue;
             }
             const float n2 = p[0] * p[0] + p[1] * p[1] + p[2] * p[2] + p[3] * p[3];
-            if (fabsf(n2 - 1.0f) > LAT_UNIT_TOL) f |= LAT_RG;
+            if (!(fabsf(n2 - 1.0f) <= LAT_UNIT_TOL)) f |= LAT_RG;
         }
         break;
     }
@@ -1328,7 +1330,10 @@ static void vec_site(const vec_job *jb, uint32_t r, uint64_t v, float *s,
         vec_normalize(s, 3u);
         return;
     }
-    // O(2): Best-Fisher von Mises sampling of the angle to n.
+    // O(2): Best-Fisher von Mises sampling of the angle to n; above
+    // LAT_VM_GAUSS_MIN where float32 (1 - rho)^2 loses precision, use the
+    // small-angle Gaussian limit (and exact T -> 0 alignment above
+    // LAT_VM_ALIGN_MIN, including +INFINITY).
     if (!(a > 0.0f)) {
         uint32_t wd[4];
         philox10((uint32_t)v, r, jb->c2, 0u, jb->k0, jb->k1, wd);
@@ -1336,12 +1341,34 @@ static void vec_site(const vec_job *jb, uint32_t r, uint64_t v, float *s,
         vec_normalize(s, 2u);
         return;
     }
-    const float ka = a < LAT_VM_KAPPA_MAX ? a : LAT_VM_KAPPA_MAX;
-    const float s4 = sqrtf(1.0f + 4.0f * ka * ka);
+    if (a >= LAT_VM_ALIGN_MIN) {
+        s[0] = n[0];
+        s[1] = n[1];
+        vec_normalize(s, 2u);
+        return;
+    }
+    if (a >= LAT_VM_GAUSS_MIN) {
+        uint32_t wd[4];
+        philox10((uint32_t)v, r, jb->c2, 0u, jb->k0, jb->k1, wd);
+        const float u1 = uni_f(wd[0]), u2 = uni_f(wd[1]);
+        float sc_s, sc_c;
+        lat_sincos_turn(u2, &sc_s, &sc_c);
+        const float theta =
+            sqrtf(fmaxf(0.0f, -2.0f * lat_logf(u1))) * sc_c / sqrtf(a);
+        float sth, cth;
+        lat_sincos_turn(theta * LAT_INV_TWO_PI, &sth, &cth);
+        const float o0 = cth * n[0] - sth * n[1];
+        const float o1 = cth * n[1] + sth * n[0];
+        s[0] = o0;
+        s[1] = o1;
+        vec_normalize(s, 2u);
+        return;
+    }
+    const float s4 = sqrtf(1.0f + 4.0f * a * a);
     const float tau = 1.0f + s4;
-    const float rho = 2.0f * ka * tau / ((s4 + 1.0f) * (tau + sqrtf(2.0f * tau)));
+    const float rho = 2.0f * a * tau / ((s4 + 1.0f) * (tau + sqrtf(2.0f * tau)));
     const float inv_r = 2.0f * rho / (1.0f + rho * rho);
-    const float kr = ka * (1.0f + rho * rho) / (2.0f * rho);
+    const float kr = a * (1.0f + rho * rho) / (2.0f * rho);
     for (uint32_t t = 0u; t < BM_LATTICE_MAX_TRIALS; t++) {
         uint32_t wd[4];
         philox10((uint32_t)v, r, jb->c2, t, jb->k0, jb->k1, wd);
@@ -1349,13 +1376,15 @@ static void vec_site(const vec_job *jb, uint32_t r, uint64_t v, float *s,
         float zs, z;
         lat_sincos_turn(0.5f * u1, &zs, &z);
         const float f = (inv_r + z) / (1.0f + inv_r * z);
-        const float c = kr - ka * f;
+        const float c = kr - a * f;
         if (c * (2.0f - c) - u2 > 0.0f || lat_logf(c / u2) + 1.0f - c >= 0.0f) {
             const float cth = f;
             float sth = sqrtf(fmaxf(0.0f, (1.0f - f) * (1.0f + f)));
             if (u3 < 0.5f) sth = -sth;
-            s[0] = cth * n[0] - sth * n[1];
-            s[1] = cth * n[1] + sth * n[0];
+            const float o0 = cth * n[0] - sth * n[1];
+            const float o1 = cth * n[1] + sth * n[0];
+            s[0] = o0;
+            s[1] = o1;
             vec_normalize(s, 2u);
             return;
         }
