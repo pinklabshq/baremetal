@@ -87,5 +87,6 @@
 #include <baremetal/optics.h>
 #include <baremetal/dg.h>
 #include <baremetal/bem.h>
+#include <baremetal/gfd.h>
 
 #endif
