@@ -606,6 +606,12 @@ typedef struct vs_case {
 #define TNS_TEBD_SIZES "32x16x64x8 32x32x32x8 64x16x64x8 64x32x32x4"
 #define TNS_HEFF_SIZES "32x5x256 64x5x128 64x8x128 128x5x64"
 #define TNS_DMRG_SIZES "16x16x32 32x16x16 32x32x8 64x16x8"
+#define BIGINT_NTT_MUL_SIZES "65536 262144 1048576 2097152"
+#define BIGINT_DIVREM_SIZES "16384 65536 262144 524288"
+#define BIGINT_MODEXP512_SIZES "4096 16384 65536 131072"
+#define BIGINT_MODEXP2048_SIZES "512 2048 4096 8192"
+#define BIGINT_BATCH_GCD_SIZES "16384x8 65536x8 65536x16 131072x8"
+#define BIGINT_MILLER_RABIN_SIZES "16384x4 65536x4 32768x8 16384x16"
 
 // One line per case. A case on another device brings its own prepare.
 static const vs_case cases[] = {
@@ -3218,6 +3224,44 @@ static const vs_case cases[] = {
      "(sgeqrf_/sorgqr_/sstevd_/sgesdd_/sgesvd_)",
      "bm_gpu_tns_dmrg_sweep_f32 (single-CB Metal two-site Lanczos DMRG)",
      TNS_DMRG_SIZES, "8x8x4", vs_tns_prepare},
+    // Whole-machine baremetal arbitrary-precision BigInt algebra engine
+    // (3-prime CRT Four-Step Metal NTT multiplication, single-CB Newton-Raphson
+    // Euclidean division, and HETERO batched Montgomery ModExp, binary-matrix
+    // batch GCD, and compacted Miller-Rabin primality) raced against Apple
+    // Accelerate vDSP_fft_zripD balanced-digit FP64 FFT and zero-malloc 10-core
+    // GCD baselines.
+    {"gpu.bigint.ntt_mul.u32",
+     "fastest passing of Accelerate vDSP_fft_zripD balanced-digit FP64 FFT "
+     "and zero-malloc 10-core GCD 3-prime CRT NTT",
+     "bm_gpu_bigint_mul_u32 (Metal GPU 3-prime CRT Four-Step NTT + Garner "
+     "carry scan)",
+     BIGINT_NTT_MUL_SIZES, "4096", vs_bigint_prepare},
+    {"gpu.bigint.divrem.u32",
+     "fastest passing of zero-malloc 10-core GCD Newton-Raphson with "
+     "Accelerate vDSP_fft_zripD or 3-prime CRT NTT",
+     "bm_gpu_bigint_divrem_u32 (single-CB Metal Newton-Raphson reciprocal "
+     "division)",
+     BIGINT_DIVREM_SIZES, "2048", vs_bigint_prepare},
+    {"bigint.hetero.modexp512.u32",
+     "zero-malloc 10-core GCD 64-bit CIOS Montgomery modular exponentiation",
+     "bm_gpu_bigint_modexp_u32 (HETERO Metal carry-save simdgroup + 10-core "
+     "CPU CIOS, 512b)",
+     BIGINT_MODEXP512_SIZES, "512", vs_bigint_prepare},
+    {"bigint.hetero.modexp2048.u32",
+     "zero-malloc 10-core GCD 64-bit CIOS Montgomery modular exponentiation",
+     "bm_gpu_bigint_modexp_u32 (HETERO Metal carry-save simdgroup + 10-core "
+     "CPU CIOS, 2048b)",
+     BIGINT_MODEXP2048_SIZES, "128", vs_bigint_prepare},
+    {"bigint.hetero.batch_gcd.u32",
+     "zero-malloc 10-core GCD binary-matrix Stein/Lehmer GCD",
+     "bm_gpu_bigint_gcd_u32 (HETERO Metal TG-SRAM Pornin + 10-core CPU "
+     "Pornin)",
+     BIGINT_BATCH_GCD_SIZES, "1024x8", vs_bigint_prepare},
+    {"bigint.hetero.miller_rabin.u32",
+     "zero-malloc 10-core GCD trial-division wheel + 64-bit CIOS Miller-Rabin",
+     "bm_gpu_bigint_is_prime_u32 (HETERO Metal 3-stage compacted MR + 10-core "
+     "CPU MR)",
+     BIGINT_MILLER_RABIN_SIZES, "1024x4", vs_bigint_prepare},
 };
 
 #define CASE_COUNT (sizeof cases / sizeof cases[0])

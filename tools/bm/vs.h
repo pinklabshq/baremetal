@@ -867,4 +867,13 @@ bm_status vs_voronoi_prepare(const vs_request *request, vs_pair *pair,
 bm_status vs_tns_prepare(const vs_request *request, vs_pair *pair,
                          char *message, size_t message_size);
 
+// Whole-machine baremetal arbitrary-precision BigInt cases (Metal GPU 3-prime
+// CRT NTT multiplication, single-CB Newton-Raphson Euclidean division, and
+// HETERO 512/2048-bit batched Montgomery ModExp, 128..1024-bit binary-matrix
+// batch GCD, and 64..1024-bit compacted Miller-Rabin primality) raced against
+// Apple Accelerate vDSP_fft_zripD balanced-digit FP64 FFT and zero-malloc
+// 10-core GCD baselines.
+bm_status vs_bigint_prepare(const vs_request *request, vs_pair *pair,
+                            char *message, size_t message_size);
+
 #endif
