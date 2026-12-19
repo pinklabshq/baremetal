@@ -1274,8 +1274,7 @@ static const char *const kGfdMslPart1 =
     "            uint bi = (uint)(idx / P.n_spec);\n"
     "            uint si = (uint)(idx - (ulong)bi * P.n_spec);\n"
     "            ulong p = ((ulong)(P.b_start + bi) * P.n_spec + si) * 2u;\n"
-    "            float mag = hypot_safe(buf[p], buf[p + 1u]);\n"
-    "            lmax = max(lmax, mag);\n"
+    "            lmax = max(lmax, max(fabs(buf[p]), fabs(buf[p + 1u])));\n"
     "        }\n"
     "    } else {\n"
     "        ulong plane = (ulong)P.n_lat * P.n_lon;\n"
@@ -1292,10 +1291,10 @@ static const char *const kGfdMslPart1 =
     "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
     "    float gmax = 0.0f;\n"
     "    for (uint i = 0u; i < 8u; i++) gmax = max(gmax, red_m[i]);\n"
-    "    float sc = (gmax > 1e15f) ? gmax : 1.0f;\n"
-    "    float inv_sc = (gmax > 1e15f) ? (1.0f / gmax) : 1.0f;\n"
+    "    float sc = (gmax > 0.0f) ? gmax : 1.0f;\n"
     "\n"
     "    float2 acc = float2(0.0f);\n"
+    "    float lpk = 0.0f;\n"
     "    if (is_fwd) {\n"
     "        ulong total = (ulong)P.b_cnt * P.n_spec;\n"
     "        for (ulong idx = tid; idx < total; idx += 256u) {\n"
@@ -1303,8 +1302,10 @@ static const char *const kGfdMslPart1 =
     "            uint si = (uint)(idx - (ulong)bi * P.n_spec);\n"
     "            ulong p = ((ulong)(P.b_start + bi) * P.n_spec + si) * 2u;\n"
     "            float m_wt = (si <= P.l_max) ? 1.0f : 2.0f;\n"
-    "            float xr = buf[p] * inv_sc, xi = buf[p + 1u] * inv_sc;\n"
-    "            acc = df_add(acc, float2(m_wt * fma(xr, xr, xi * xi), 0.0f));\n"
+    "            float xr = buf[p] / sc, xi = buf[p + 1u] / sc;\n"
+    "            float sq = fma(xr, xr, xi * xi);\n"
+    "            lpk = max(lpk, sqrt(sq));\n"
+    "            acc = df_add(acc, float2(m_wt * sq, 0.0f));\n"
     "        }\n"
     "    } else {\n"
     "        ulong plane = (ulong)P.n_lat * P.n_lon;\n"
@@ -1315,23 +1316,33 @@ static const char *const kGfdMslPart1 =
     "            uint rem = (uint)(idx - (ulong)bi * plane);\n"
     "            uint lat = rem / P.n_lon;\n"
     "            ulong p = (ulong)(P.b_start + bi) * plane + rem;\n"
-    "            float v = buf[p] * inv_sc;\n"
+    "            float v = buf[p] / sc;\n"
+    "            lpk = max(lpk, fabs(v));\n"
     "            acc = df_add(acc, float2((gl->w[lat] * dphi) * (v * v), 0.0f));\n"
     "        }\n"
     "    }\n"
     "    float2 sa = float2(simd_sum(acc.x), simd_sum(acc.y));\n"
-    "    if (sid == 0u) red_s[sg] = sa;\n"
+    "    float spk = simd_max(lpk);\n"
+    "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+    "    if (sid == 0u) {\n"
+    "        red_s[sg] = sa;\n"
+    "        red_m[sg] = spk;\n"
+    "    }\n"
     "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
     "    if (tid == 0u) {\n"
     "        float2 tot = float2(0.0f);\n"
-    "        for (uint i = 0u; i < 8u; i++) tot = df_add(tot, red_s[i]);\n"
+    "        float gpk = 0.0f;\n"
+    "        for (uint i = 0u; i < 8u; i++) {\n"
+    "            tot = df_add(tot, red_s[i]);\n"
+    "            gpk = max(gpk, red_m[i]);\n"
+    "        }\n"
     "        st->s0_hi = tot.x; st->s0_lo = tot.y;\n"
-    "        st->s1_hi = gmax; st->s1_lo = 0.0f;\n"
+    "        st->s1_hi = gpk; st->s1_lo = 0.0f;\n"
     "        st->scale0 = sc;\n"
     "        if (P.write_sum != 0u) {\n"
     "            float en = (tot.x + tot.y) * sc * sc / (float)P.b_cnt;\n"
     "            sum_out[0] = en;\n"
-    "            sum_out[1] = gmax;\n"
+    "            sum_out[1] = gpk * sc;\n"
     "            sum_out[2] = 0.0f;\n"
     "            sum_out[3] = isfinite(gmax) ? 0.0f : 1.0f;\n"
     "        }\n"
@@ -1921,38 +1932,41 @@ static const char *const kGfdMslPart2 =
     "    }\n"
     "    ulong n_pts = (ulong)P.n_lat * P.n_lon;\n"
     "    float dphi = GFD_TWO_PI / (float)P.n_lon;\n"
-    "    float lmax_sp = 0.0f, lmax_p = 0.0f, lmax_z = 0.0f;\n"
+    "    float lmax_u = 0.0f, lmax_p = 0.0f, lmax_z = 0.0f;\n"
     "    for (ulong i = tid; i < n_pts; i += 256u) {\n"
     "        uint lat = (uint)(i / P.n_lon);\n"
     "        float inv_c = sqrt(gl->inv_sin2[lat]);\n"
-    "        float sp = hypot_safe(phys4[2u * n_pts + i] * inv_c, phys4[3u * n_pts + i] * inv_c);\n"
-    "        lmax_sp = max(lmax_sp, sp);\n"
+    "        float ui = fabs(phys4[2u * n_pts + i] * inv_c);\n"
+    "        float vi = fabs(phys4[3u * n_pts + i] * inv_c);\n"
+    "        lmax_u = max(lmax_u, max(ui, vi));\n"
     "        lmax_p = max(lmax_p, fabs(phi_out[i]));\n"
     "        lmax_z = max(lmax_z, fabs(zeta_out[i]));\n"
     "    }\n"
-    "    float gsp = simd_max(lmax_sp), gp = simd_max(lmax_p), gz = simd_max(lmax_z);\n"
-    "    if (sid == 0u) red_m[sg] = gsp;\n"
+    "    float gu = simd_max(lmax_u), gp = simd_max(lmax_p), gz = simd_max(lmax_z);\n"
+    "    if (sid == 0u) red_m[sg] = gu;\n"
     "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
-    "    float msp = 0.0f; for (uint i = 0u; i < 8u; i++) msp = max(msp, red_m[i]);\n"
+    "    float mu_inf = 0.0f; for (uint i = 0u; i < 8u; i++) mu_inf = max(mu_inf, red_m[i]);\n"
+    "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
     "    if (sid == 0u) red_m[sg] = max(gp, gz);\n"
     "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
     "    float mpz = 0.0f; for (uint i = 0u; i < 8u; i++) mpz = max(mpz, red_m[i]);\n"
-    "    float sc_p = (mpz > 1e15f) ? mpz : 1.0f;\n"
-    "    float isc_p = 1.0f / sc_p;\n"
-    "    float sc_u = (msp > 1e15f) ? msp : 1.0f;\n"
-    "    float isc_u = 1.0f / sc_u;\n"
+    "    float sc_p = (mpz > 0.0f) ? mpz : 1.0f;\n"
+    "    float sc_u = (mu_inf > 0.0f) ? mu_inf : 1.0f;\n"
     "\n"
     "    float2 s_mass = float2(0.0f), s_ke = float2(0.0f), s_pe = float2(0.0f), s_ens = float2(0.0f);\n"
+    "    float lpk_u = 0.0f;\n"
     "    for (ulong i = tid; i < n_pts; i += 256u) {\n"
     "        uint lat = (uint)(i / P.n_lon);\n"
     "        float wj = gl->w[lat] * dphi;\n"
     "        float inv_c = sqrt(gl->inv_sin2[lat]);\n"
-    "        float u = phys4[2u * n_pts + i] * inv_c * isc_u;\n"
-    "        float v = phys4[3u * n_pts + i] * inv_c * isc_u;\n"
-    "        float ph = phi_out[i] * isc_p;\n"
-    "        float z = zeta_out[i] * isc_p;\n"
+    "        float u = (phys4[2u * n_pts + i] * inv_c) / sc_u;\n"
+    "        float v = (phys4[3u * n_pts + i] * inv_c) / sc_u;\n"
+    "        float uv2 = fma(u, u, v * v);\n"
+    "        lpk_u = max(lpk_u, sqrt(uv2));\n"
+    "        float ph = phi_out[i] / sc_p;\n"
+    "        float z = zeta_out[i] / sc_p;\n"
     "        s_mass = df_add(s_mass, float2(wj * ph, 0.0f));\n"
-    "        s_ke = df_add(s_ke, float2(wj * 0.5f * ph * (u * u + v * v), 0.0f));\n"
+    "        s_ke = df_add(s_ke, float2(wj * 0.5f * ph * uv2, 0.0f));\n"
     "        s_pe = df_add(s_pe, float2(wj * 0.5f * ph * ph, 0.0f));\n"
     "        s_ens = df_add(s_ens, float2(wj * 0.5f * z * z, 0.0f));\n"
     "    }\n"
@@ -1960,31 +1974,36 @@ static const char *const kGfdMslPart2 =
     "    float2 rk = float2(simd_sum(s_ke.x), simd_sum(s_ke.y));\n"
     "    float2 rp = float2(simd_sum(s_pe.x), simd_sum(s_pe.y));\n"
     "    float2 rz = float2(simd_sum(s_ens.x), simd_sum(s_ens.y));\n"
+    "    float spk_u = simd_max(lpk_u);\n"
+    "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
     "    if (sid == 0u) {\n"
     "        red_s[sg] = rm;\n"
     "        red_s[8u + sg] = rk;\n"
     "        red_s[16u + sg] = rp;\n"
     "        red_s[24u + sg] = rz;\n"
+    "        red_m[sg] = spk_u;\n"
     "    }\n"
     "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
     "    if (tid == 0u) {\n"
     "        float2 tm = float2(0.0f), tk = float2(0.0f), tp = float2(0.0f), tz = float2(0.0f);\n"
+    "        float gpk_u = 0.0f;\n"
     "        for (uint i = 0u; i < 8u; i++) {\n"
     "            tm = df_add(tm, red_s[i]);\n"
     "            tk = df_add(tk, red_s[8u + i]);\n"
     "            tp = df_add(tp, red_s[16u + i]);\n"
     "            tz = df_add(tz, red_s[24u + i]);\n"
+    "            gpk_u = max(gpk_u, red_m[i]);\n"
     "        }\n"
     "        st->s0_hi = tm.x; st->s0_lo = tm.y;\n"
     "        st->s1_hi = tk.x; st->s1_lo = tk.y;\n"
     "        st->s2_hi = tp.x; st->s2_lo = tp.y;\n"
     "        st->s3_hi = tz.x; st->s3_lo = tz.y;\n"
-    "        st->scale0 = sc_p; st->scale1 = sc_u; st->scale2 = msp;\n"
+    "        st->scale0 = sc_p; st->scale1 = sc_u; st->scale2 = gpk_u;\n"
     "        if (P.write_sum != 0u) {\n"
     "            sum_out[0] = (tm.x + tm.y) * sc_p;\n"
     "            sum_out[1] = (tk.x + tk.y) * sc_p * sc_u * sc_u + (tp.x + tp.y) * sc_p * sc_p;\n"
-    "            sum_out[2] = msp;\n"
-    "            sum_out[3] = isfinite(msp) && isfinite(mpz) ? 0.0f : 1.0f;\n"
+    "            sum_out[2] = gpk_u * sc_u;\n"
+    "            sum_out[3] = isfinite(mu_inf) && isfinite(mpz) ? 0.0f : 1.0f;\n"
     "        }\n"
     "    }\n"
     "}\n"
@@ -2165,12 +2184,11 @@ static const char *const kGfdMslPart2 =
     "    float gmn = FLT_MAX, gmx = -FLT_MAX;\n"
     "    for (uint i = 0u; i < 8u; i++) { gmn = min(gmn, red_mn[i]); gmx = max(gmx, red_mx[i]); }\n"
     "    float amx = max(fabs(gmn), fabs(gmx));\n"
-    "    float sc = (amx > 1e15f) ? amx : 1.0f;\n"
-    "    float isc = 1.0f / sc;\n"
+    "    float sc = (amx > 0.0f) ? amx : 1.0f;\n"
     "\n"
     "    float2 s_sum = float2(0.0f), s_sq = float2(0.0f);\n"
     "    for (ulong i = tid; i < n; i += 256u) {\n"
-    "        float v = q_out[base + i] * isc;\n"
+    "        float v = q_out[base + i] / sc;\n"
     "        s_sum = df_add(s_sum, float2(v, 0.0f));\n"
     "        s_sq = df_add(s_sq, float2(v * v, 0.0f));\n"
     "    }\n"
@@ -2317,12 +2335,14 @@ static const char *const kGfdMslPart3 =
     "        float td = t[zk + rjm + i], tu = t[zk + rjp + i];\n"
     "        float pc = phi[zk + rj + i], pr = phi[zk + rj + ip], pu = phi[zk + rjp + i];\n"
     "\n"
-    "        float v_at_u = 0.25f * (vd + v[zk + rjm + ip] + vc + vr);\n"
-    "        float u_at_v = 0.25f * (ul + uc + u[zk + rjp + im] + uu);\n"
-    "        float du = f_u * v_at_u - (pr - pc) * P.inv_dx +\n"
-    "                   P.nu_h * ((ur - 2.0f * uc + ul) * inv_dx2 + (uu - 2.0f * uc + ud) * inv_dy2);\n"
-    "        float dv = -f_v * u_at_v - (pu - pc) * P.inv_dy +\n"
-    "                   P.nu_h * ((vr - 2.0f * vc + vl) * inv_dx2 + (vu - 2.0f * vc + vd) * inv_dy2);\n"
+    "        float v_at_u = 0.25f * vd + 0.25f * v[zk + rjm + ip] + 0.25f * vc + 0.25f * vr;\n"
+    "        float u_at_v = 0.25f * ul + 0.25f * uc + 0.25f * u[zk + rjp + im] + 0.25f * uu;\n"
+    "        float du = f_u * v_at_u - (pr - pc) * P.inv_dx;\n"
+    "        float dv = -f_v * u_at_v - (pu - pc) * P.inv_dy;\n"
+    "        if (P.nu_h > 0.0f) {\n"
+    "            du += P.nu_h * (((ur - uc) + (ul - uc)) * inv_dx2 + ((uu - uc) + (ud - uc)) * inv_dy2);\n"
+    "            dv += P.nu_h * (((vr - vc) + (vl - vc)) * inv_dx2 + ((vu - vc) + (vd - vc)) * inv_dy2);\n"
+    "        }\n"
     "        if (!linear) {\n"
     "            du -= uc * (ur - ul) * (0.5f * P.inv_dx) + v_at_u * (uu - ud) * (0.5f * P.inv_dy);\n"
     "            dv -= u_at_v * (vr - vl) * (0.5f * P.inv_dx) + vc * (vu - vd) * (0.5f * P.inv_dy);\n"
@@ -2414,14 +2434,14 @@ static const char *const kGfdMslPart3 =
     "    ulong yx = (ulong)P.ny * P.nx;\n"
     "    ulong n2 = (ulong)P.y_cnt * P.nx;\n"
     "    ulong n3 = (ulong)P.nz * n2;\n"
-    "    float l_msp = 0.0f, l_mt = 0.0f, l_me = 0.0f;\n"
+    "    float l_mu = 0.0f, l_mt = 0.0f, l_me = 0.0f;\n"
     "    for (ulong idx = tid; idx < n3; idx += 256u) {\n"
     "        uint k = (uint)(idx / n2);\n"
     "        uint rem = (uint)(idx - (ulong)k * n2);\n"
     "        uint j = P.y_start + rem / P.nx;\n"
     "        uint i = rem % P.nx;\n"
     "        ulong p = (ulong)k * yx + (ulong)j * P.nx + i;\n"
-    "        l_msp = max(l_msp, hypot_safe(u_out[p], v_out[p]));\n"
+    "        l_mu = max(l_mu, max(fabs(u_out[p]), fabs(v_out[p])));\n"
     "        l_mt = max(l_mt, fabs(t_out[p]));\n"
     "    }\n"
     "    for (ulong idx = tid; idx < n2; idx += 256u) {\n"
@@ -2429,50 +2449,56 @@ static const char *const kGfdMslPart3 =
     "        uint i = (uint)(idx % P.nx);\n"
     "        l_me = max(l_me, fabs(eta_out[(ulong)j * P.nx + i]));\n"
     "    }\n"
-    "    float smp = simd_max(l_msp), smt = simd_max(l_mt), sme = simd_max(l_me);\n"
-    "    if (sid == 0u) { red_m[sg] = smp; red_m[8u + sg] = sme; }\n"
+    "    float smu = simd_max(l_mu), smt = simd_max(l_mt), sme = simd_max(l_me);\n"
+    "    if (sid == 0u) { red_m[sg] = smu; red_m[8u + sg] = sme; }\n"
     "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
-    "    float g_msp = 0.0f, g_me = 0.0f;\n"
-    "    for (uint i = 0u; i < 8u; i++) { g_msp = max(g_msp, red_m[i]); g_me = max(g_me, red_m[8u + i]); }\n"
+    "    float g_mu = 0.0f, g_me = 0.0f;\n"
+    "    for (uint i = 0u; i < 8u; i++) { g_mu = max(g_mu, red_m[i]); g_me = max(g_me, red_m[8u + i]); }\n"
+    "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
     "    if (sid == 0u) red_m[sg] = smt;\n"
     "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
     "    float g_mt = 0.0f; for (uint i = 0u; i < 8u; i++) g_mt = max(g_mt, red_m[i]);\n"
     "\n"
-    "    float sc_u = (g_msp > 1e15f) ? g_msp : 1.0f;\n"
-    "    float isc_u = 1.0f / sc_u;\n"
-    "    float sc_t = (g_mt > 1e15f) ? g_mt : 1.0f;\n"
-    "    float isc_t = 1.0f / sc_t;\n"
+    "    float sc_u = (g_mu > 0.0f) ? g_mu : 1.0f;\n"
+    "    float sc_t = (g_mt > 0.0f) ? g_mt : 1.0f;\n"
     "\n"
     "    float2 s_ke = float2(0.0f), s_ts = float2(0.0f);\n"
+    "    float l_pku = 0.0f;\n"
     "    for (ulong idx = tid; idx < n3; idx += 256u) {\n"
     "        uint k = (uint)(idx / n2);\n"
     "        uint rem = (uint)(idx - (ulong)k * n2);\n"
     "        uint j = P.y_start + rem / P.nx;\n"
     "        uint i = rem % P.nx;\n"
     "        ulong p = (ulong)k * yx + (ulong)j * P.nx + i;\n"
-    "        float uu = u_out[p] * isc_u, vv = v_out[p] * isc_u;\n"
-    "        s_ke = df_add(s_ke, float2(0.5f * fma(uu, uu, vv * vv), 0.0f));\n"
-    "        s_ts = df_add(s_ts, float2(t_out[p] * isc_t, 0.0f));\n"
+    "        float uu = u_out[p] / sc_u, vv = v_out[p] / sc_u;\n"
+    "        float uv2 = fma(uu, uu, vv * vv);\n"
+    "        l_pku = max(l_pku, sqrt(uv2));\n"
+    "        s_ke = df_add(s_ke, float2(0.5f * uv2, 0.0f));\n"
+    "        s_ts = df_add(s_ts, float2(t_out[p] / sc_t, 0.0f));\n"
     "    }\n"
     "    float2 rke = float2(simd_sum(s_ke.x), simd_sum(s_ke.y));\n"
     "    float2 rts = float2(simd_sum(s_ts.x), simd_sum(s_ts.y));\n"
-    "    if (sid == 0u) { red_s[sg] = rke; red_s[8u + sg] = rts; }\n"
+    "    float spku = simd_max(l_pku);\n"
+    "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+    "    if (sid == 0u) { red_s[sg] = rke; red_s[8u + sg] = rts; red_m[sg] = spku; }\n"
     "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
     "    if (tid == 0u) {\n"
     "        float2 tke = float2(0.0f), tts = float2(0.0f);\n"
+    "        float g_pku = 0.0f;\n"
     "        for (uint i = 0u; i < 8u; i++) {\n"
     "            tke = df_add(tke, red_s[i]);\n"
     "            tts = df_add(tts, red_s[8u + i]);\n"
+    "            g_pku = max(g_pku, red_m[i]);\n"
     "        }\n"
     "        st->s0_hi = tke.x; st->s0_lo = tke.y;\n"
     "        st->s1_hi = tts.x; st->s1_lo = tts.y;\n"
-    "        st->s2_hi = g_msp; st->s2_lo = g_me;\n"
+    "        st->s2_hi = g_pku; st->s2_lo = g_me;\n"
     "        st->scale0 = sc_u; st->scale1 = sc_t;\n"
     "        if (P.write_sum != 0u) {\n"
     "            sum_out[0] = (tke.x + tke.y) * (sc_u * P.dx) * (sc_u * P.dy) * P.dz;\n"
     "            sum_out[1] = (tts.x + tts.y) * sc_t;\n"
-    "            sum_out[2] = g_msp;\n"
-    "            sum_out[3] = (isfinite(g_msp) && isfinite(g_mt) && isfinite(g_me)) ? 0.0f : 1.0f;\n"
+    "            sum_out[2] = g_pku * sc_u;\n"
+    "            sum_out[3] = (isfinite(g_mu) && isfinite(g_mt) && isfinite(g_me)) ? 0.0f : 1.0f;\n"
     "        }\n"
     "    }\n"
     "}\n"
@@ -2633,12 +2659,11 @@ static const char *const kGfdMslPart3 =
     "        return;\n"
     "    }\n"
     "    float scale = max(max(S1[676], S1[677]), max(S1[678], S1[679]));\n"
-    "    float inv_scale = (scale > 0.0f) ? (1.0f / scale) : 1.0f;\n"
     "    for (uint idx = tid; idx < K * K; idx += 128u) {\n"
     "        uint r = idx / K, c = idx - r * K;\n"
-    "        // Symmetrize & scale A in-place\n"
+    "        // Symmetrize & scale A in-place without 1/scale subnormal flush or sum overflow\n"
     "        if (r <= c) {\n"
-    "            float v = 0.5f * (S0[r * 32u + c] + S0[c * 32u + r]) * inv_scale;\n"
+    "            float v = (scale > 0.0f) ? (0.5f * ((S0[r * 32u + c] / scale) + (S0[c * 32u + r] / scale))) : 0.0f;\n"
     "            S0[r * 32u + c] = v;\n"
     "            S0[c * 32u + r] = v;\n"
     "        }\n"
@@ -2836,13 +2861,13 @@ static const char *const kGfdMslPart3 =
     "    // Stage 5: Check eigenvalues, compute w_mean, build Wa via MMA!\n"
     "    if (sg == 0u) {\n"
     "        float lam = (sid < K) ? (S0[544u + sid] * scale) : 1.0f;\n"
-    "        uint eb_l = (sid < K && (!isfinite(lam) || lam <= 0.0f)) ? 1u : 0u;\n"
+    "        float sl = (sid < K && isfinite(lam) && lam > 0.0f) ? sqrt((float)(K - 1u) / lam) : 0.0f;\n"
+    "        uint eb_l = (sid < K && (!isfinite(lam) || lam <= 0.0f || !isfinite(sl))) ? 1u : 0u;\n"
     "        uint any_b = simd_or(eb_l);\n"
     "        if (sid == 0u) S0[770u] = (float)any_b;\n"
     "        if (any_b == 0u && sid < K) {\n"
-    "            float il = 1.0f / lam;\n"
-    "            S0[640u + sid] = il;\n"
-    "            S0[672u + sid] = sqrt((float)(K - 1u) * il);\n"
+    "            S0[640u + sid] = lam;\n"
+    "            S0[672u + sid] = sl;\n"
     "        }\n"
     "    }\n"
     "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
@@ -2851,13 +2876,13 @@ static const char *const kGfdMslPart3 =
     "        return;\n"
     "    }\n"
     "\n"
-    "    // tmp_c[k] = inv_lam[k] * dot(Ut[k], c_inn), w_mean[r] = sum_k Ut[k, r] * tmp_c[k]\n"
+    "    // tmp_c[k] = dot(Ut[k], c_inn) / lam[k], w_mean[r] = sum_k Ut[k, r] * tmp_c[k]\n"
     "    { uint kr = tid >> 2, sub = tid & 3u;\n"
     "      if (kr < K) {\n"
     "          float s = 0.0f;\n"
     "          for (uint i = sub; i < K; i += 4u) s = fma(S1[kr * 32u + i], S0[512u + i], s);\n"
     "          s += simd_shuffle_xor(s, 1u); s += simd_shuffle_xor(s, 2u);\n"
-    "          if (sub == 0u) S0[704u + kr] = s * S0[640u + kr];\n"
+    "          if (sub == 0u) S0[704u + kr] = s / S0[640u + kr];\n"
     "      } }\n"
     "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
     "    float wm_reg = 0.0f;\n"
@@ -3114,11 +3139,10 @@ static const char *const kGfdMslPart3 =
     "        if (tid == 0u) flag_err(st, 1u);\n"
     "        return;\n"
     "    }\n"
-    "    float inv_scale = (scale > 0.0f) ? (1.0f / scale) : 1.0f;\n"
     "    for (uint idx = tid; idx < K * K; idx += 256u) {\n"
     "        uint r = idx / K, c = idx - r * K;\n"
     "        if (r <= c) {\n"
-    "            float v = 0.5f * (S0[r * 64u + c] + S0[c * 64u + r]) * inv_scale;\n"
+    "            float v = (scale > 0.0f) ? (0.5f * ((S0[r * 64u + c] / scale) + (S0[c * 64u + r] / scale))) : 0.0f;\n"
     "            S0[r * 64u + c] = v;\n"
     "            S0[c * 64u + r] = v;\n"
     "        }\n"
@@ -3319,18 +3343,18 @@ static const char *const kGfdMslPart3 =
     "    if (sg == 0u) {\n"
     "        float lam0 = S0[2112u + l0] * scale;\n"
     "        float lam1 = (l1 < K) ? (S0[2112u + l1] * scale) : 1.0f;\n"
-    "        uint eb_l = (!isfinite(lam0) || lam0 <= 0.0f ||\n"
-    "                     (l1 < K && (!isfinite(lam1) || lam1 <= 0.0f))) ? 1u : 0u;\n"
+    "        float sl0 = (isfinite(lam0) && lam0 > 0.0f) ? sqrt((float)(K - 1u) / lam0) : 0.0f;\n"
+    "        float sl1 = (l1 < K && isfinite(lam1) && lam1 > 0.0f) ? sqrt((float)(K - 1u) / lam1) : 0.0f;\n"
+    "        uint eb_l = (!isfinite(lam0) || lam0 <= 0.0f || !isfinite(sl0) ||\n"
+    "                     (l1 < K && (!isfinite(lam1) || lam1 <= 0.0f || !isfinite(sl1)))) ? 1u : 0u;\n"
     "        uint any_b = simd_or(eb_l);\n"
     "        if (sid == 0u) S0[2562u] = (float)any_b;\n"
     "        if (any_b == 0u) {\n"
-    "            float il0 = 1.0f / lam0;\n"
-    "            S0[2304u + l0] = il0;\n"
-    "            S0[2368u + l0] = sqrt((float)(K - 1u) * il0);\n"
+    "            S0[2304u + l0] = lam0;\n"
+    "            S0[2368u + l0] = sl0;\n"
     "            if (l1 < K) {\n"
-    "                float il1 = 1.0f / lam1;\n"
-    "                S0[2304u + l1] = il1;\n"
-    "                S0[2368u + l1] = sqrt((float)(K - 1u) * il1);\n"
+    "                S0[2304u + l1] = lam1;\n"
+    "                S0[2368u + l1] = sl1;\n"
     "            }\n"
     "        }\n"
     "    }\n"
@@ -3345,7 +3369,7 @@ static const char *const kGfdMslPart3 =
     "          float s = 0.0f;\n"
     "          for (uint i = sub; i < K; i += 4u) s = fma(S1[kr * 64u + i], S0[2048u + i], s);\n"
     "          s += simd_shuffle_xor(s, 1u); s += simd_shuffle_xor(s, 2u);\n"
-    "          if (sub == 0u) S0[2432u + kr] = s * S0[2304u + kr];\n"
+    "          if (sub == 0u) S0[2432u + kr] = s / S0[2304u + kr];\n"
     "      } }\n"
     "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
     "    float wm_reg = 0.0f;\n"
@@ -3493,10 +3517,8 @@ static const char *const kGfdMslPart3 =
     "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
     "    float gmb = 0.0f, gma = 0.0f;\n"
     "    for (uint i = 0u; i < 8u; i++) { gmb = max(gmb, red_m[i]); gma = max(gma, red_m[8u + i]); }\n"
-    "    float sc_b = (gmb > 1e15f) ? gmb : 1.0f;\n"
-    "    float isc_b = 1.0f / sc_b;\n"
-    "    float sc_a = (gma > 1e15f) ? gma : 1.0f;\n"
-    "    float isc_a = 1.0f / sc_a;\n"
+    "    float sc_b = (gmb > 0.0f) ? gmb : 1.0f;\n"
+    "    float sc_a = (gma > 0.0f) ? gma : 1.0f;\n"
     "    float inv_km1 = 1.0f / (float)(K - 1u);\n"
     "\n"
     "    float2 s_bg = float2(0.0f), s_an = float2(0.0f);\n"
@@ -3504,14 +3526,14 @@ static const char *const kGfdMslPart3 =
     "        ulong off = base_el + r * K;\n"
     "        float mb = 0.0f, ma = 0.0f;\n"
     "        for (uint k = 0u; k < K; k++) {\n"
-    "            mb += xb_in[off + k] * isc_b;\n"
-    "            ma += xa_out[off + k] * isc_a;\n"
+    "            mb += xb_in[off + k] / sc_b;\n"
+    "            ma += xa_out[off + k] / sc_a;\n"
     "        }\n"
     "        mb *= P.inv_K; ma *= P.inv_K;\n"
     "        float vb = 0.0f, va = 0.0f;\n"
     "        for (uint k = 0u; k < K; k++) {\n"
-    "            float db = xb_in[off + k] * isc_b - mb;\n"
-    "            float da = xa_out[off + k] * isc_a - ma;\n"
+    "            float db = xb_in[off + k] / sc_b - mb;\n"
+    "            float da = xa_out[off + k] / sc_a - ma;\n"
     "            vb = fma(db, db, vb);\n"
     "            va = fma(da, da, va);\n"
     "        }\n"
@@ -5187,8 +5209,16 @@ static bm_status encode_baro_cb(
     if (st == BM_OK && want_summary) st = check_pso_tg(c->baro_summary, GFD_RED_TG);
     if (st != BM_OK) return st;
 
-    const float r_u = desc->dt * desc->nu_v / (desc->dz * desc->dz);
-    const float r_t = desc->dt * desc->kappa_v / (desc->dz * desc->dz);
+    const double dz_d = (double)desc->dz;
+    const float r_u =
+        (desc->nu_v > 0.0f)
+            ? (float)(((double)desc->dt * (double)desc->nu_v) / (dz_d * dz_d))
+            : 0.0f;
+    const float r_t =
+        (desc->kappa_v > 0.0f)
+            ? (float)(((double)desc->dt * (double)desc->kappa_v) /
+                      (dz_d * dz_d))
+            : 0.0f;
     if (!isfinite(r_u) || !isfinite(r_t)) return BM_ERR_NONFINITE;
 
     const size_t n2 = (size_t)desc->ny * (size_t)desc->nx;
@@ -5967,7 +5997,7 @@ bm_status bm_gpu_gfd_sht_fwd_f32(bm_gpu_gfd *ctx, const bm_gfd_sht_desc *desc,
                             double sc0 = (double)gs->scale0;
                             double en = ((double)gs->s0_hi + (double)gs->s0_lo) *
                                         (sc0 * sc0) / (double)desc->batch;
-                            double ma = (double)gs->s1_hi;
+                            double ma = (double)gs->s1_hi * sc0;
                             if (!isfinite(en) || !isfinite(ma)) {
                                 st = BM_ERR_NONFINITE;
                             } else {
@@ -6060,7 +6090,7 @@ bm_status bm_gpu_gfd_sht_fwd_f32(bm_gpu_gfd *ctx, const bm_gfd_sht_desc *desc,
                     double sc0 = (double)gs->scale0;
                     double g_en =
                         ((double)gs->s0_hi + (double)gs->s0_lo) * (sc0 * sc0);
-                    double g_ma = (double)gs->s1_hi;
+                    double g_ma = (double)gs->s1_hi * sc0;
                     double en = (g_en + c_en) / (double)desc->batch;
                     double ma = g_ma > c_ma ? g_ma : c_ma;
                     if (!isfinite(en) || !isfinite(ma)) {
@@ -6101,7 +6131,7 @@ bm_status bm_gpu_gfd_sht_fwd_f32(bm_gpu_gfd *ctx, const bm_gfd_sht_desc *desc,
                 double sc0 = (double)gs->scale0;
                 double en = ((double)gs->s0_hi + (double)gs->s0_lo) *
                             (sc0 * sc0) / (double)desc->batch;
-                double ma = (double)gs->s1_hi;
+                double ma = (double)gs->s1_hi * sc0;
                 if (!isfinite(en) || !isfinite(ma)) {
                     st = BM_ERR_NONFINITE;
                 } else {
@@ -6207,7 +6237,7 @@ bm_status bm_gpu_gfd_sht_inv_f32(bm_gpu_gfd *ctx, const bm_gfd_sht_desc *desc,
                             double sc0 = (double)gs->scale0;
                             double en = ((double)gs->s0_hi + (double)gs->s0_lo) *
                                         (sc0 * sc0) / (double)desc->batch;
-                            double ma = (double)gs->s1_hi;
+                            double ma = (double)gs->s1_hi * sc0;
                             if (!isfinite(en) || !isfinite(ma)) {
                                 st = BM_ERR_NONFINITE;
                             } else {
@@ -6300,7 +6330,7 @@ bm_status bm_gpu_gfd_sht_inv_f32(bm_gpu_gfd *ctx, const bm_gfd_sht_desc *desc,
                     double sc0 = (double)gs->scale0;
                     double g_en =
                         ((double)gs->s0_hi + (double)gs->s0_lo) * (sc0 * sc0);
-                    double g_ma = (double)gs->s1_hi;
+                    double g_ma = (double)gs->s1_hi * sc0;
                     double en = (g_en + c_en) / (double)desc->batch;
                     double ma = g_ma > c_ma ? g_ma : c_ma;
                     if (!isfinite(en) || !isfinite(ma)) {
@@ -6341,7 +6371,7 @@ bm_status bm_gpu_gfd_sht_inv_f32(bm_gpu_gfd *ctx, const bm_gfd_sht_desc *desc,
                 double sc0 = (double)gs->scale0;
                 double en = ((double)gs->s0_hi + (double)gs->s0_lo) *
                             (sc0 * sc0) / (double)desc->batch;
-                double ma = (double)gs->s1_hi;
+                double ma = (double)gs->s1_hi * sc0;
                 if (!isfinite(en) || !isfinite(ma)) {
                     st = BM_ERR_NONFINITE;
                 } else {
@@ -6454,7 +6484,7 @@ bm_status bm_gpu_gfd_swe_step_f32(bm_gpu_gfd *ctx, const bm_gfd_swe_desc *desc,
                     ((double)gs->s2_hi + (double)gs->s2_lo) * scp * scp;
                 double enst =
                     ((double)gs->s3_hi + (double)gs->s3_lo) * scp * scp;
-                double msp = (double)gs->scale2;
+                double msp = (double)gs->scale2 * scu;
                 double energy = ke + pe;
                 if (!isfinite(mass) || !isfinite(energy) || !isfinite(enst) ||
                     !isfinite(msp)) {
@@ -6784,7 +6814,8 @@ bm_status bm_gpu_gfd_baroclinic_step_f32(
         const double dvol =
             (double)desc->dx * (double)desc->dy * (double)desc->dz;
 
-        if (eff == BM_GFD_HETERO && desc->ny >= 4u) {
+        if (eff == BM_GFD_HETERO && desc->ny >= 4u &&
+            (((uint64_t)desc->ny * (uint64_t)desc->nx * 4ull) & 127ull) == 0ull) {
             const uint64_t step_y =
                 cacheline_step_u64((uint64_t)desc->nx * 4ull);
             const double total_work = (double)n3 * (double)desc->n_steps;
@@ -6834,8 +6865,17 @@ bm_status bm_gpu_gfd_baroclinic_step_f32(
                 }
             }
 
-            const float r_u = desc->dt * desc->nu_v / (desc->dz * desc->dz);
-            const float r_t = desc->dt * desc->kappa_v / (desc->dz * desc->dz);
+            const double dz_d = (double)desc->dz;
+            const float r_u =
+                (desc->nu_v > 0.0f)
+                    ? (float)(((double)desc->dt * (double)desc->nu_v) /
+                              (dz_d * dz_d))
+                    : 0.0f;
+            const float r_t =
+                (desc->kappa_v > 0.0f)
+                    ? (float)(((double)desc->dt * (double)desc->kappa_v) /
+                              (dz_d * dz_d))
+                    : 0.0f;
             if (!isfinite(r_u) || !isfinite(r_t)) {
                 pthread_mutex_unlock(&ctx->lock);
                 return BM_ERR_NONFINITE;
@@ -6993,7 +7033,7 @@ bm_status bm_gpu_gfd_baroclinic_step_f32(
                         ((double)gs->s0_hi + (double)gs->s0_lo) * (scu * scu);
                     double g_ts =
                         ((double)gs->s1_hi + (double)gs->s1_lo) * sct;
-                    double g_ms = (double)gs->s2_hi;
+                    double g_ms = (double)gs->s2_hi * scu;
                     double g_me = (double)gs->s2_lo;
                     double ke = (g_ke + c_ke) * dvol;
                     double ts = g_ts + c_ts;
@@ -7042,7 +7082,7 @@ bm_status bm_gpu_gfd_baroclinic_step_f32(
                 double ke = ((double)gs->s0_hi + (double)gs->s0_lo) *
                             (scu * scu) * dvol;
                 double ts = ((double)gs->s1_hi + (double)gs->s1_lo) * sct;
-                double ms = (double)gs->s2_hi;
+                double ms = (double)gs->s2_hi * scu;
                 double me = (double)gs->s2_lo;
                 if (!isfinite(ke) || !isfinite(ts) || !isfinite(ms) ||
                     !isfinite(me)) {

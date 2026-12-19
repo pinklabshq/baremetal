@@ -3329,21 +3329,25 @@ static void baro_adv_thomas_part(void *vctx, uint32_t c, uint32_t chunks)
                 const float pr = ctx->phi[zk + rj + ip];
                 const float pu = ctx->phi[zk + rjp + i];
 
-                // C-grid Coriolis averages:
+                // C-grid Coriolis averages (scaled per term to avoid 4x sum overflow):
                 // v_bar at u(i+1/2, j) = 0.25 * (v(i, j-1/2) + v(i+1, j-1/2) + v(i, j+1/2) + v(i+1, j+1/2))
-                const float v_at_u =
-                    0.25f * (vd + ctx->v[zk + rjm + ip] + vc + vr);
+                const float v_at_u = 0.25f * vd +
+                                     0.25f * ctx->v[zk + rjm + ip] +
+                                     0.25f * vc + 0.25f * vr;
                 // u_bar at v(i, j+1/2) = 0.25 * (u(i-1/2, j) + u(i+1/2, j) + u(i-1/2, j+1) + u(i+1/2, j+1))
-                const float u_at_v =
-                    0.25f * (ul + uc + ctx->u[zk + rjp + im] + uu);
+                const float u_at_v = 0.25f * ul + 0.25f * uc +
+                                     0.25f * ctx->u[zk + rjp + im] +
+                                     0.25f * uu;
 
                 // Pressure gradient + Coriolis + horizontal Laplacian diffusion
-                float du = f_u * v_at_u - (pr - pc) * inv_dx +
-                           nu_h * ((ur - 2.0f * uc + ul) * inv_dx2 +
-                                   (uu - 2.0f * uc + ud) * inv_dy2);
-                float dv = -f_v * u_at_v - (pu - pc) * inv_dy +
-                           nu_h * ((vr - 2.0f * vc + vl) * inv_dx2 +
-                                   (vu - 2.0f * vc + vd) * inv_dy2);
+                float du = f_u * v_at_u - (pr - pc) * inv_dx;
+                float dv = -f_v * u_at_v - (pu - pc) * inv_dy;
+                if (nu_h > 0.0f) {
+                    du += nu_h * (((ur - uc) + (ul - uc)) * inv_dx2 +
+                                  ((uu - uc) + (ud - uc)) * inv_dy2);
+                    dv += nu_h * (((vr - vc) + (vl - vc)) * inv_dx2 +
+                                  ((vu - vc) + (vd - vc)) * inv_dy2);
+                }
 
                 if (!linear) {
                     du -= uc * (ur - ul) * (0.5f * inv_dx) +
@@ -3487,8 +3491,16 @@ bm_cpu_gfd_baro_adv_thomas_range_f32(
     if (y_start >= y_end || y_end > desc->ny) return BM_OK;
     float inv_du[BM_GFD_MAX_BARO_NZ], c_up_u[BM_GFD_MAX_BARO_NZ];
     float inv_dt[BM_GFD_MAX_BARO_NZ], c_up_t[BM_GFD_MAX_BARO_NZ];
-    const float r_u = desc->dt * desc->nu_v / (desc->dz * desc->dz);
-    const float r_t = desc->dt * desc->kappa_v / (desc->dz * desc->dz);
+    const double dz_d = (double)desc->dz;
+    const float r_u =
+        (desc->nu_v > 0.0f)
+            ? (float)(((double)desc->dt * (double)desc->nu_v) / (dz_d * dz_d))
+            : 0.0f;
+    const float r_t =
+        (desc->kappa_v > 0.0f)
+            ? (float)(((double)desc->dt * (double)desc->kappa_v) /
+                      (dz_d * dz_d))
+            : 0.0f;
     if (!isfinite(r_u) || !isfinite(r_t)) return BM_ERR_NONFINITE;
     if (r_u > 0.0f) bm_gfd_baro_thomas_coeffs(desc->nz, r_u, inv_du, c_up_u);
     if (r_t > 0.0f) bm_gfd_baro_thomas_coeffs(desc->nz, r_t, inv_dt, c_up_t);
@@ -3702,14 +3714,13 @@ static void sym_eig_tred2_tql2_f32(uint32_t K, float *A, float *Ut)
         }
         return;
     }
-    const float inv_scale = 1.0f / scale;
     {
-        const float32x4_t vs = vdupq_n_f32(inv_scale);
+        const float32x4_t vs = vdupq_n_f32(scale);
         uint32_t n2 = K * K, idx = 0u;
         for (; idx + 4u <= n2; idx += 4u) {
-            vst1q_f32(A + idx, vmulq_f32(vld1q_f32(A + idx), vs));
+            vst1q_f32(A + idx, vdivq_f32(vld1q_f32(A + idx), vs));
         }
-        for (; idx < n2; idx++) A[idx] *= inv_scale;
+        for (; idx < n2; idx++) A[idx] /= scale;
     }
 
     // 2. Householder tridiagonalization: A -> T = (d, e), vectors in lower A.
@@ -4093,8 +4104,13 @@ static void letkf_part(void *vctx, uint32_t c, uint32_t chunks)
                 bad_a = 1;
                 break;
             }
-            inv_lam[j] = 1.0f / lam;
-            sqrt_lam[j] = sqrtf(km1 * inv_lam[j]);
+            float sl = sqrtf(km1 / lam);
+            if (!isfinite(sl)) {
+                bad_a = 1;
+                break;
+            }
+            inv_lam[j] = lam;
+            sqrt_lam[j] = sl;
         }
         if (bad_a) {
             loc_ef |= 1;
@@ -4112,7 +4128,15 @@ static void letkf_part(void *vctx, uint32_t c, uint32_t chunks)
             }
             float dot = vaddvq_f32(vd);
             for (; i < K; i++) dot = fmaf(uj[i], c_inn[i], dot);
-            tmp_c[j] = dot * inv_lam[j];
+            tmp_c[j] = dot / inv_lam[j];
+            if (!isfinite(tmp_c[j])) {
+                bad_a = 1;
+                break;
+            }
+        }
+        if (bad_a) {
+            loc_ef |= 1;
+            break;
         }
         memset(w_mean, 0, (size_t)K * sizeof(float));
         for (uint32_t j = 0u; j < K; j++) {

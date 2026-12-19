@@ -1051,15 +1051,10 @@ static int compute_ref_swe_d(const bm_gfd_swe_desc *d, const double *mu,
         }
     }
 
-    // Final inverse transform (az, ad, ap) -> (zo, do, po)
-    float *azf = (float *)malloc(n_s2 * sizeof(float));
-    float *adf = (float *)malloc(n_s2 * sizeof(float));
-    float *apf = (float *)malloc(n_s2 * sizeof(float));
-    // Inverse directly in double using P!
+    // Final inverse transform (az, ad, ap) -> (zo, do, po) directly in double using P!
     double *zo = (double *)calloc(n_grid, sizeof(double));
     double *doo = (double *)calloc(n_grid, sizeof(double));
     double *po = (double *)calloc(n_grid, sizeof(double));
-    free(azf); free(adf); free(apf);
     if (!zo || !doo || !po) {
         free(zo); free(doo); free(po);
         vDSP_destroy_fftsetupD(setup);
@@ -1462,6 +1457,7 @@ static int compute_ref_letkf_d(const bm_gfd_letkf_desc *d, const float *xb,
                              ? (1.0 / (double)d->loc_radius)
                              : 0.0;
 
+    __block _Atomic int lapack_failed = 0;
     dispatch_apply(
         GFD_VS_GCD_PARTS,
         dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t part) {
@@ -1514,6 +1510,10 @@ static int compute_ref_letkf_d(const bm_gfd_letkf_desc *d, const float *xb,
               int32_t kn = (int32_t)K, info = 0;
               dsyevd_(&jobz, &uplo, &kn, A, &kn, w, work, &lwork, iwork,
                       &liwork, &info);
+              if (info != 0) {
+                  __c11_atomic_store(&lapack_failed, 1, __ATOMIC_RELAXED);
+                  return;
+              }
               // Column j of A is eigenvector u_j (A[j*K + i] = U[i, j])
               double ur[BM_GFD_MAX_LETKF_K];
               for (uint32_t j = 0u; j < K; j++) {
@@ -1558,6 +1558,11 @@ static int compute_ref_letkf_d(const bm_gfd_letkf_desc *d, const float *xb,
               }
           }
         });
+    if (__c11_atomic_load(&lapack_failed, __ATOMIC_RELAXED) != 0) {
+        free(xa);
+        free(xam);
+        return 0;
+    }
     *xa_out = xa;
     *xam_out = xam;
     return 1;
@@ -2512,7 +2517,7 @@ static void run_cpu_baroclinic(gfd_vs_state *st, int multi)
     (void)n3;
 }
 
-static void run_cpu_letkf(gfd_vs_state *st, int multi, int use_syev)
+static bm_status run_cpu_letkf(gfd_vs_state *st, int multi, int use_syev)
 {
     const bm_gfd_letkf_desc *d = &st->letkf_d;
     const uint32_t G = d->n_grid, S = d->n_state, K = d->k_ens, O = d->n_obs;
@@ -2527,6 +2532,7 @@ static void run_cpu_letkf(gfd_vs_state *st, int multi, int use_syev)
     const float inv_k = 1.0f / (float)K;
     const float inv_c = (od != NULL && d->loc_radius > 0.0f) ? (1.0f / d->loc_radius) : 0.0f;
     const uint32_t parts = multi ? GFD_VS_GCD_PARTS : 1u;
+    __block _Atomic int lapack_failed = 0;
 
     void (^work)(size_t) = ^(size_t part) {
       uint32_t g0 = (uint32_t)(((uint64_t)part * G) / parts);
@@ -2580,6 +2586,10 @@ static void run_cpu_letkf(gfd_vs_state *st, int multi, int use_syev)
               ssyevd_(&jobz, &uplo, &kn, A, &kn, eig, lwork_buf, &lwork,
                       iwork_buf, &liwork, &info);
           }
+          if (info != 0) {
+              __c11_atomic_store(&lapack_failed, 1, __ATOMIC_RELAXED);
+              return;
+          }
           // Column j of A (col-major) is eigenvector j -> A[j*K + i] = U[i, j]
           float ur[BM_GFD_MAX_LETKF_K];
           for (uint32_t j = 0u; j < K; j++) {
@@ -2630,6 +2640,9 @@ static void run_cpu_letkf(gfd_vs_state *st, int multi, int use_syev)
     };
     if (multi) dispatch_apply(parts, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), work);
     else work(0u);
+    return (__c11_atomic_load(&lapack_failed, __ATOMIC_RELAXED) != 0)
+               ? BM_ERR_GPU
+               : BM_OK;
 }
 
 // ---------------------------------------------------------------------------
@@ -3897,7 +3910,8 @@ static bm_status run_base_cand(gfd_vs_state *st, BMVsGfdCand *cnd, int use_ev)
     case GFD_VS_SWE_STEP: run_cpu_swe_step(st, multi); break;
     case GFD_VS_SEMILAG: run_cpu_semilag(st, multi); break;
     case GFD_VS_BAROCLINIC: run_cpu_baroclinic(st, multi); break;
-    case GFD_VS_LETKF: run_cpu_letkf(st, multi, cnd.kind == GFD_CAND_CPU10_ALT); break;
+    case GFD_VS_LETKF:
+        return run_cpu_letkf(st, multi, cnd.kind == GFD_CAND_CPU10_ALT);
     }
     return BM_OK;
 }

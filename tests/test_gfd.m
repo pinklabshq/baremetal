@@ -1657,6 +1657,29 @@ static void test_hw_sht_parity(id<MTLDevice> dev, bm_gpu_gfd *g_gpu,
         double ma = 0.0;
         double rl = rel_l2_f32_f32((const float *)b_a.contents, ca, s_el, &ma);
         CHECK(rl < 1e-4, "sht 1e-35 normal-range parity rel=%.3e", rl);
+        // At 1e-35f, polar wt*fn approaches G16 FTZ (1.18e-38f), so allow 1e-2
+        // while confirming scaled summary does NOT underflow energy to 0!
+        CHECK(ci.energy_s2 > 0.0 && gi.energy_s2 > 0.0 &&
+                  fabs(gi.energy_s2 - ci.energy_s2) / ci.energy_s2 < 1e-2,
+              "sht 1e-35 energy summary non-zero gpu=%.4e cpu=%.4e",
+              gi.energy_s2, ci.energy_s2);
+
+        // At 1e-32f (well above FTZ even after polar quadrature weights), GPU
+        // scaled summary matches CPU double summary to < 1e-4!
+        for (size_t i = 0u; i < g_el; i++) g[i] = 1e-32f * (float)rng_u(&rng);
+        CHECK(bm_cpu_gfd_sht_fwd_f32(&d, g, ca, NULL, &ci) == BM_OK,
+              "sht 1e-32 cpu");
+        CHECK(bm_gpu_gfd_sht_fwd_f32(g_gpu, &d, (__bridge void *)b_g,
+                                     (__bridge void *)b_a, NULL, &gi) == BM_OK,
+              "sht 1e-32 gpu");
+        CHECK(ci.energy_s2 > 0.0 && gi.energy_s2 > 0.0 &&
+                  fabs(gi.energy_s2 - ci.energy_s2) / ci.energy_s2 < 1e-4,
+              "sht 1e-32 energy summary parity gpu=%.4e cpu=%.4e", gi.energy_s2,
+              ci.energy_s2);
+        CHECK(ci.max_abs > 0.0 &&
+                  fabs(gi.max_abs - ci.max_abs) / ci.max_abs < 1e-4,
+              "sht 1e-32 max_abs parity gpu=%.4e cpu=%.4e", gi.max_abs,
+              ci.max_abs);
         free(ca);
     }
 }
@@ -1949,6 +1972,123 @@ static void test_hw_semilag_baro_letkf_parity(id<MTLDevice> dev,
         free(cu); free(cv); free(ct); free(ce);
     }
 
+    // 2b. Baroclinic HETERO non-128B-aligned plane stride (nz=4, ny=33, nx=4 -> 528B)
+    //     and zero-viscosity tiny dz=1e-25f (nu_v=kappa_v=0 must not 0/0 -> NaN!)
+    {
+        bm_gfd_baroclinic_desc du = {4u,    33u,   4u,    3u,    10.0f, 1000.0f,
+                                     1000.0f, 50.0f, 9.81f, 1e-4f, 1e-11f, 2e-4f,
+                                     5.0f,  0.05f, 0.02f, 0u};
+        size_t n2 = 33u * 4u, n3 = 4u * n2;
+        id<MTLBuffer> b_ui = mk_shared(dev, n3 * sizeof(float));
+        id<MTLBuffer> b_vi = mk_shared(dev, n3 * sizeof(float));
+        id<MTLBuffer> b_ti = mk_shared(dev, n3 * sizeof(float));
+        id<MTLBuffer> b_ei = mk_shared(dev, n2 * sizeof(float));
+        id<MTLBuffer> b_uo = mk_shared(dev, n3 * sizeof(float));
+        id<MTLBuffer> b_vo = mk_shared(dev, n3 * sizeof(float));
+        id<MTLBuffer> b_to = mk_shared(dev, n3 * sizeof(float));
+        id<MTLBuffer> b_eo = mk_shared(dev, n2 * sizeof(float));
+        for (size_t i = 0u; i < n3; i++) {
+            ((float *)b_ui.contents)[i] = (float)(0.2 * rng_u(&rng));
+            ((float *)b_vi.contents)[i] = (float)(0.2 * rng_u(&rng));
+            ((float *)b_ti.contents)[i] = (float)(12.0 + rng_u(&rng));
+        }
+        for (size_t i = 0u; i < n2; i++) {
+            ((float *)b_ei.contents)[i] = (float)(0.1 * rng_u(&rng));
+        }
+        double *ur = (double *)malloc(n3 * sizeof(double));
+        double *vr = (double *)malloc(n3 * sizeof(double));
+        double *tr = (double *)malloc(n3 * sizeof(double));
+        double *er = (double *)malloc(n2 * sizeof(double));
+        ref_baroclinic_d(&du, (const float *)b_ui.contents,
+                         (const float *)b_vi.contents,
+                         (const float *)b_ti.contents,
+                         (const float *)b_ei.contents, ur, vr, tr, er);
+        bm_gfd_baroclinic_info gi = {0};
+        CHECK(bm_gpu_gfd_baroclinic_step_f32(
+                  g_het, &du, (__bridge void *)b_ui, (__bridge void *)b_vi,
+                  (__bridge void *)b_ti, (__bridge void *)b_ei,
+                  (__bridge void *)b_uo, (__bridge void *)b_vo,
+                  (__bridge void *)b_to, (__bridge void *)b_eo, NULL, &gi) ==
+                  BM_OK,
+              "baro hetero unaligned plane stride");
+        double ma = 0.0;
+        CHECK(rel_l2_f32_f64((const float *)b_uo.contents, ur, n3, &ma) < 2e-5 &&
+                  rel_l2_f32_f64((const float *)b_vo.contents, vr, n3, &ma) < 2e-5 &&
+                  rel_l2_f32_f64((const float *)b_to.contents, tr, n3, &ma) < 2e-5 &&
+                  rel_l2_f32_f64((const float *)b_eo.contents, er, n2, &ma) < 2e-5,
+              "baro hetero unaligned plane parity");
+
+        bm_gfd_baroclinic_desc dz_tiny = {2u,     4u,     4u,   1u,    1e-3f,
+                                          1000.0f, 1000.0f, 1e-25f, 9.81f, 1e-4f,
+                                          0.0f,   2e-4f,  0.0f, 0.0f,  0.0f,
+                                          BM_GFD_FLAG_BARO_LINEAR};
+        id<MTLBuffer> z_ui = mk_shared(dev, 32u * sizeof(float));
+        id<MTLBuffer> z_vi = mk_shared(dev, 32u * sizeof(float));
+        id<MTLBuffer> z_ti = mk_shared(dev, 32u * sizeof(float));
+        id<MTLBuffer> z_ei = mk_shared(dev, 16u * sizeof(float));
+        id<MTLBuffer> z_uo = mk_shared(dev, 32u * sizeof(float));
+        id<MTLBuffer> z_vo = mk_shared(dev, 32u * sizeof(float));
+        id<MTLBuffer> z_to = mk_shared(dev, 32u * sizeof(float));
+        id<MTLBuffer> z_eo = mk_shared(dev, 16u * sizeof(float));
+        memset(z_ui.contents, 0, 32u * sizeof(float));
+        memset(z_vi.contents, 0, 32u * sizeof(float));
+        memset(z_ti.contents, 0, 32u * sizeof(float));
+        memset(z_ei.contents, 0, 16u * sizeof(float));
+        CHECK(bm_gpu_gfd_baroclinic_step_f32(
+                  g_cpu, &dz_tiny, (__bridge void *)z_ui, (__bridge void *)z_vi,
+                  (__bridge void *)z_ti, (__bridge void *)z_ei,
+                  (__bridge void *)z_uo, (__bridge void *)z_vo,
+                  (__bridge void *)z_to, (__bridge void *)z_eo, NULL, NULL) ==
+                  BM_OK,
+              "baro cpu nu_v=0 tiny dz");
+        CHECK(bm_gpu_gfd_baroclinic_step_f32(
+                  g_gpu, &dz_tiny, (__bridge void *)z_ui, (__bridge void *)z_vi,
+                  (__bridge void *)z_ti, (__bridge void *)z_ei,
+                  (__bridge void *)z_uo, (__bridge void *)z_vo,
+                  (__bridge void *)z_to, (__bridge void *)z_eo, NULL, NULL) ==
+                  BM_OK,
+              "baro gpu nu_v=0 tiny dz");
+
+        // Near-FLT_MAX vector speed: finite u=v=2.6e38f has |u,v| ~ 3.68e38 >
+        // FLT_MAX, so GPU summary must use componentwise L_inf scaling and
+        // return finite double max_speed & kinetic_energy matching CPU!
+        bm_gfd_baroclinic_desc d_big = {2u,     4u,     4u,   1u,   1.0f,
+                                        1000.0f, 1000.0f, 50.0f, 9.81f, 0.0f,
+                                        0.0f,   2e-4f,  0.0f, 0.0f, 0.0f,
+                                        BM_GFD_FLAG_BARO_LINEAR};
+        for (size_t i = 0u; i < 32u; i++) {
+            ((float *)z_ui.contents)[i] = 2.6e38f;
+            ((float *)z_vi.contents)[i] = 2.6e38f;
+        }
+        bm_gfd_baroclinic_info ci_big = {0}, gi_big = {0};
+        CHECK(bm_gpu_gfd_baroclinic_step_f32(
+                  g_cpu, &d_big, (__bridge void *)z_ui, (__bridge void *)z_vi,
+                  (__bridge void *)z_ti, (__bridge void *)z_ei,
+                  (__bridge void *)z_uo, (__bridge void *)z_vo,
+                  (__bridge void *)z_to, (__bridge void *)z_eo, NULL,
+                  &ci_big) == BM_OK,
+              "baro near-FLT_MAX cpu");
+        CHECK(bm_gpu_gfd_baroclinic_step_f32(
+                  g_gpu, &d_big, (__bridge void *)z_ui, (__bridge void *)z_vi,
+                  (__bridge void *)z_ti, (__bridge void *)z_ei,
+                  (__bridge void *)z_uo, (__bridge void *)z_vo,
+                  (__bridge void *)z_to, (__bridge void *)z_eo, NULL,
+                  &gi_big) == BM_OK,
+              "baro near-FLT_MAX gpu");
+        CHECK(isfinite(gi_big.max_speed) && isfinite(gi_big.kinetic_energy) &&
+                  gi_big.max_speed > (double)FLT_MAX &&
+                  fabs(gi_big.max_speed - ci_big.max_speed) /
+                          ci_big.max_speed <
+                      1e-4 &&
+                  fabs(gi_big.kinetic_energy - ci_big.kinetic_energy) /
+                          ci_big.kinetic_energy <
+                      1e-4,
+              "baro near-FLT_MAX parity gpu=(%.4e,%.4e) cpu=(%.4e,%.4e)",
+              gi_big.max_speed, gi_big.kinetic_energy, ci_big.max_speed,
+              ci_big.kinetic_energy);
+        free(ur); free(vr); free(tr); free(er);
+    }
+
     // 3. LETKF across K=8, 32 (k32 tier) and K=48, 64 (k64 tier), with/without Gaspari-Cohn + 1e20f!
     const uint32_t ks[4] = {8u, 32u, 48u, 64u};
     for (int ki = 0; ki < 4; ki++) {
@@ -2028,6 +2168,23 @@ static void test_hw_semilag_baro_letkf_parity(id<MTLDevice> dev,
                               (ci.mean_an_var + 1.0) <
                           2e-4,
                   "letkf 1e20 var parity gpu=%.4e cpu=%.4e", gi.mean_an_var,
+                  ci.mean_an_var);
+
+            // Normal-range tiny 1e-35f state variance summary must not underflow to 0
+            for (size_t i = 0u; i < xsz; i++) xb[i] = (xb[i] * 1e-20f) * 1e-35f;
+            CHECK(bm_cpu_gfd_letkf_f32(&d, xb, yb, yo, rv, od, cxa, NULL, NULL,
+                                       &ci) == BM_OK,
+                  "letkf 1e-35 cpu");
+            CHECK(bm_gpu_gfd_letkf_f32(
+                      g_gpu, &d, (__bridge void *)b_xb, (__bridge void *)b_yb,
+                      (__bridge void *)b_yo, (__bridge void *)b_rv,
+                      (__bridge void *)b_od, (__bridge void *)b_xa, NULL, NULL,
+                      &gi) == BM_OK,
+                  "letkf 1e-35 gpu");
+            CHECK(ci.mean_an_var > 0.0 && gi.mean_an_var > 0.0 &&
+                      fabs(gi.mean_an_var - ci.mean_an_var) / ci.mean_an_var <
+                          5e-4,
+                  "letkf 1e-35 var parity gpu=%.4e cpu=%.4e", gi.mean_an_var,
                   ci.mean_an_var);
         }
         free(xar);
