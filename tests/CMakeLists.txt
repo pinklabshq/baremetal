@@ -326,8 +326,8 @@ if(NOT CMAKE_C_FLAGS MATCHES "-fsanitize" AND NOT BM_SANITIZE)
             $<TARGET_FILE:test_plasma> $<TARGET_FILE:test_lp>
             $<TARGET_FILE:test_transport> $<TARGET_FILE:test_mhd>
             $<TARGET_FILE:test_sar> $<TARGET_FILE:test_optics>
-            $<TARGET_FILE:test_dg>
-            $<TARGET_FILE:test_bem>)
+            $<TARGET_FILE:test_dg> $<TARGET_FILE:test_bem>
+            $<TARGET_FILE:test_gfd>)
   set_tests_properties(sme_streaming_only PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 # The listings under tests/sme say the check itself works: it must reject SVE
@@ -1932,3 +1932,26 @@ target_link_libraries(test_bem PRIVATE
   "-framework Foundation")
 add_test(NAME bem_hw COMMAND test_bem hw)
 set_tests_properties(bem_hw PROPERTIES LABELS hw TIMEOUT 300)
+
+# Whole-machine Atmospheric & Ocean Geophysical Fluid Dynamics checks cover
+# Gauss-Legendre quadrature, Gaspari-Cohn localization, exact SHT orthogonality,
+# Parseval energy, Laplacian eigenvalues, and zero-underflow L=1023 transforms,
+# Williamson Case 2 steady geostrophic flow and Rossby-Haurwitz wavenumber-4
+# westward phase propagation with mass/energy conservation, Williamson Case 1
+# CFL=3.5 semi-Lagrangian cosine-bell rotation with quasi-monotone positivity,
+# exact C-grid geostrophic balance and baroclinic tracer conservation, exact
+# Kalman posterior mean and covariance equivalence in LETKF, NONFINITE > RANGE
+# priority, and 4-thread CPU stress (non-hw); gfd_hw verifies Metal GPU, AUTO,
+# CPU, and HETERO parity across all five pillars, overflow-proof 1e20f summaries,
+# normal-range 1e-35f parity, strict MTLStorageModePrivate matrices at minimal
+# shapes, single-CB 6-op encode chaining with off4=4u and 0xA5 guard canaries,
+# extreme 0.01/0.99 HETERO splits with 66-call recalibration, and 4-caller
+# shared-handle TSan stress.
+bm_add_test(test_gfd SOURCES test_gfd.m)
+target_compile_options(test_gfd PRIVATE
+  $<$<COMPILE_LANGUAGE:OBJC>:-fobjc-arc>)
+target_link_libraries(test_gfd PRIVATE
+  "-framework Metal"
+  "-framework Foundation")
+add_test(NAME gfd_hw COMMAND test_gfd hw)
+set_tests_properties(gfd_hw PROPERTIES LABELS hw TIMEOUT 300)
