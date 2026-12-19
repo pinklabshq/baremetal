@@ -82,6 +82,7 @@ static inline int check_range(id<MTLBuffer> buf, size_t off, size_t need)
 {
     if (buf == nil || (off & 3u) != 0u) return 0;
     if (off > buf.length || need > buf.length - off) return 0;
+    if (need > (size_t)UINT32_MAX || off > (size_t)UINT32_MAX - need) return 0;
     return 1;
 }
 

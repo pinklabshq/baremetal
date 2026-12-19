@@ -627,6 +627,61 @@ static void test_cpu_modexp(void)
         uint32_t one[32] = {1u};
         CHECK(memcmp(o, one, sizeof o) == 0, "a^(M521-1) == 1 mod M521");
     }
+
+    // Genuine 512-bit RSA encrypt/decrypt cycle: (msg^e)^d == msg mod N
+    {
+        uint32_t p[8] = {0}, q[8] = {0};
+        bm_bigint_params pbpsw = {0u, BM_BIGINT_FLAG_BPSW};
+        for (int which = 0; which < 2; which++) {
+            uint32_t *dst = which == 0 ? p : q;
+            fill_rand_u32(dst, 8u, &rng);
+            dst[0] |= 1u;
+            dst[7] |= 0xC0000000u;
+            int found = 0;
+            for (uint32_t step = 0u; step < 4096u; step++) {
+                uint8_t ip = 0u;
+                CHECK(bm_cpu_bigint_is_prime_u32(dst, &ip, 1u, 8u, 0u, &pbpsw,
+                                                 NULL) == BM_OK,
+                      "RSA prime search");
+                if (ip != 0u) {
+                    found = 1;
+                    break;
+                }
+                uint64_t c = 2ull;
+                for (uint32_t k = 0u; k < 8u && c; k++) {
+                    c += dst[k];
+                    dst[k] = (uint32_t)c;
+                    c >>= 32;
+                }
+            }
+            CHECK(found, "RSA 256-bit prime found (%d)", which);
+        }
+        uint32_t N[16] = {0}, phi[16] = {0}, pm1[8], qm1[8];
+        memcpy(pm1, p, sizeof pm1);
+        memcpy(qm1, q, sizeof qm1);
+        pm1[0] -= 1u;
+        qm1[0] -= 1u;
+        CHECK(bm_cpu_bigint_mul_u32(p, 8u, q, 8u, N, 1u, NULL, NULL) == BM_OK,
+              "RSA N=p*q");
+        CHECK(bm_cpu_bigint_mul_u32(pm1, 8u, qm1, 8u, phi, 1u, NULL, NULL) ==
+                  BM_OK,
+              "RSA phi=(p-1)*(q-1)");
+        uint32_t e_pub[16] = {65537u}, g[16] = {0}, d_priv[16] = {0};
+        CHECK(bm_cpu_bigint_gcd_u32(e_pub, phi, g, d_priv, 1u, 16u, NULL,
+                                    NULL) == BM_OK,
+              "RSA d=e^-1 mod phi");
+        CHECK(g[0] == 1u, "RSA gcd(65537, phi) == 1");
+        uint32_t msg[16] = {0}, ct[16] = {0}, pt[16] = {0};
+        fill_rand_u32(msg, 16u, &rng);
+        msg[15] &= 0x3FFFFFFFu; // strictly < N
+        CHECK(bm_cpu_bigint_modexp_u32(msg, e_pub, N, ct, 1u, 16u, NULL,
+                                       NULL) == BM_OK,
+              "RSA encrypt");
+        CHECK(bm_cpu_bigint_modexp_u32(ct, d_priv, N, pt, 1u, 16u, NULL,
+                                       NULL) == BM_OK,
+              "RSA decrypt");
+        CHECK(memcmp(pt, msg, sizeof msg) == 0, "RSA (msg^e)^d == msg mod N");
+    }
 }
 
 static void verify_modinv_item(const uint32_t *a, const uint32_t *b,
@@ -1032,9 +1087,11 @@ static void test_hw_parity_all_ops(id<MTLDevice> dev, id<MTLCommandQueue> q)
     }
 
     // 2. DivRem parity: small Knuth + large Newton (512/256, 4096/2048,
-    // multi-chunk 1024/128, padded b==1, zero divisor -> BM_ERR_RANGE)
+    // multi-chunk 1024/128, n_a < n_b 10/100, min-Newton 129/1, padded b==1,
+    // zero divisor -> BM_ERR_RANGE)
     const uint32_t div_shapes[][2] = {
-        {64, 32}, {512, 256}, {1024, 128}, {4096, 2048}};
+        {64, 32},   {10, 100},  {129, 1},
+        {512, 256}, {1024, 128}, {4096, 2048}};
     for (size_t s = 0u; s < sizeof div_shapes / sizeof div_shapes[0]; s++) {
         const uint32_t na = div_shapes[s][0], nb = div_shapes[s][1];
         id<MTLBuffer> ba = make_shared(dev, (size_t)na * 4u, NULL);
@@ -1252,6 +1309,14 @@ static void test_hw_parity_all_ops(id<MTLDevice> dev, id<MTLCommandQueue> q)
         pa[2 * w] = 561u;
         memset(pa + 3 * w, 0, (size_t)w * 4u);
         pa[3 * w] = 104729u;
+        memset(pa + 6 * w, 0, (size_t)w * 4u);
+        pa[6 * w] = 101u;
+        memset(pa + 7 * w, 0, (size_t)w * 4u);
+        pa[7 * w] = 211u;
+        memset(pa + 8 * w, 0, (size_t)w * 4u);
+        pa[8 * w] = 10201u; // 101^2 (composite)
+        memset(pa + 9 * w, 0, (size_t)w * 4u);
+        pa[9 * w] = 10223u; // prime > 101^2 (exercises BPSW eff==1)
         if (w >= 4u) {
             memset(pa + 4 * w, 0, (size_t)w * 4u);
             pa[4 * w + 0] = 0xFFFFFFFFu;

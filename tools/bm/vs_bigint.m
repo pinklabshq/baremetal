@@ -292,6 +292,18 @@ typedef struct bvs_gcd_ntt {
     uint32_t *tw_i[3];
 } bvs_gcd_ntt;
 
+static void bvs_gcd_ntt_free(bvs_gcd_ntt *G)
+{
+    free(G->wa);
+    free(G->wb);
+    for (int p = 0; p < 3; p++) {
+        free(G->z[p]);
+        free(G->tw_f[p]);
+        free(G->tw_i[p]);
+    }
+    memset(G, 0, sizeof *G);
+}
+
 static int bvs_gcd_ntt_init(bvs_gcd_ntt *G, uint32_t max_out_limbs)
 {
     memset(G, 0, sizeof *G);
@@ -299,11 +311,18 @@ static int bvs_gcd_ntt_init(bvs_gcd_ntt *G, uint32_t max_out_limbs)
     G->max_n = N;
     G->wa = (uint32_t *)bvs_alloc64((size_t)N * 4u);
     G->wb = (uint32_t *)bvs_alloc64((size_t)N * 4u);
+    if (!G->wa || !G->wb) {
+        bvs_gcd_ntt_free(G);
+        return 0;
+    }
     for (int p = 0; p < 3; p++) {
         G->z[p] = (uint32_t *)bvs_alloc64((size_t)N * 4u);
         G->tw_f[p] = (uint32_t *)bvs_alloc64((size_t)N * 4u);
         G->tw_i[p] = (uint32_t *)bvs_alloc64((size_t)N * 4u);
-        if (!G->z[p] || !G->tw_f[p] || !G->tw_i[p]) return 0;
+        if (!G->z[p] || !G->tw_f[p] || !G->tw_i[p]) {
+            bvs_gcd_ntt_free(G);
+            return 0;
+        }
         const uint32_t mod = kBvsP[p];
         for (uint32_t len = 2u; len <= N; len <<= 1) {
             const uint32_t h = len >> 1;
@@ -318,19 +337,7 @@ static int bvs_gcd_ntt_init(bvs_gcd_ntt *G, uint32_t max_out_limbs)
             }
         }
     }
-    return G->wa != NULL && G->wb != NULL;
-}
-
-static void bvs_gcd_ntt_free(bvs_gcd_ntt *G)
-{
-    free(G->wa);
-    free(G->wb);
-    for (int p = 0; p < 3; p++) {
-        free(G->z[p]);
-        free(G->tw_f[p]);
-        free(G->tw_i[p]);
-    }
-    memset(G, 0, sizeof *G);
+    return 1;
 }
 
 static void bvs_ntt_dif_gcd(uint32_t *x, uint32_t N, const uint32_t *tw,
@@ -529,6 +536,24 @@ typedef struct bvs_div_ws {
     int has_ntt;
 } bvs_div_ws;
 
+static void bvs_div_ws_free(bvs_div_ws *W)
+{
+    free(W->B);
+    free(W->A);
+    free(W->X);
+    free(W->Xn);
+    free(W->T);
+    free(W->Sv);
+    free(W->D);
+    free(W->W);
+    free(W->P);
+    free(W->rem);
+    free(W->qc);
+    bvs_vdsp_free(&W->vdsp);
+    if (W->has_ntt) bvs_gcd_ntt_free(&W->ntt);
+    memset(W, 0, sizeof *W);
+}
+
 static int bvs_div_ws_init(bvs_div_ws *W, uint32_t na, uint32_t nb, int init_ntt)
 {
     memset(W, 0, sizeof *W);
@@ -549,32 +574,21 @@ static int bvs_div_ws_init(bvs_div_ws *W, uint32_t na, uint32_t nb, int init_ntt
     W->qc = (uint32_t *)bvs_alloc64((size_t)(m + 4u) * 4u);
     if (!W->B || !W->A || !W->X || !W->Xn || !W->T || !W->Sv || !W->D ||
         !W->W || !W->P || !W->rem || !W->qc) {
+        bvs_div_ws_free(W);
         return 0;
     }
-    if (!bvs_vdsp_init(&W->vdsp, 2u * m + 4u)) return 0;
+    if (!bvs_vdsp_init(&W->vdsp, 2u * m + 4u)) {
+        bvs_div_ws_free(W);
+        return 0;
+    }
     if (init_ntt) {
+        if (!bvs_gcd_ntt_init(&W->ntt, 2u * m + 4u)) {
+            bvs_div_ws_free(W);
+            return 0;
+        }
         W->has_ntt = 1;
-        if (!bvs_gcd_ntt_init(&W->ntt, 2u * m + 4u)) return 0;
     }
     return 1;
-}
-
-static void bvs_div_ws_free(bvs_div_ws *W)
-{
-    free(W->B);
-    free(W->A);
-    free(W->X);
-    free(W->Xn);
-    free(W->T);
-    free(W->Sv);
-    free(W->D);
-    free(W->W);
-    free(W->P);
-    free(W->rem);
-    free(W->qc);
-    bvs_vdsp_free(&W->vdsp);
-    if (W->has_ntt) bvs_gcd_ntt_free(&W->ntt);
-    memset(W, 0, sizeof *W);
 }
 
 static void bvs_shl(uint32_t *dst, uint32_t nd, const uint32_t *src,
@@ -1665,12 +1679,15 @@ bm_status vs_bigint_prepare(const vs_request *request, vs_pair *pair,
             bvs_fill_rand((uint32_t *)st->in_b[VS_OURS].contents, d0, &rng);
             memcpy(st->in_a[VS_BASE].contents, st->in_a[VS_OURS].contents, in_b);
             memcpy(st->in_b[VS_BASE].contents, st->in_b[VS_OURS].contents, in_b);
-            if (!bvs_vdsp_init(&st->vdsp, 2u * d0) ||
-                !bvs_gcd_ntt_init(&st->ntt, 2u * d0)) {
+            if (!bvs_vdsp_init(&st->vdsp, 2u * d0)) {
                 vs_bigint_release(st);
                 return BM_ERR_MEMORY;
             }
             st->has_vdsp = 1;
+            if (!bvs_gcd_ntt_init(&st->ntt, 2u * d0)) {
+                vs_bigint_release(st);
+                return BM_ERR_MEMORY;
+            }
             st->has_ntt = 1;
             ref0 = malloc(bytes0);
             if (ref0 == NULL) {

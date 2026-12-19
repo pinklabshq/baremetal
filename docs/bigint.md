@@ -13,7 +13,7 @@ All measurements below were collected on:
 
 | Pillar | Public API | CPU Engine (`src/cpu_bigint.c`) | GPU Engine (`src/gpu_bigint.m`) | `BM_BIGINT_HETERO` |
 |---|---|---|---|---|
-| **1. 3-Prime CRT NTT Multiply & Square** | `bm_{cpu,gpu}_bigint_mul_u32` (+ `_encode`) | 10-core ARM64/NEON Shoup butterflies; schoolbook (`<= 48` limbs), Karatsuba, local radix-2/4 NTT (`<= 4096`), Four-Step transposed NTT (`<= 2^22` limbs), parallel Garner CRT + carry scan | Single-CB 3-prime CRT NTT: schoolbook (`<= 64` out), TG-SRAM Stockham NTT (`N <= 4096`), Four-Step fused row DIF/pointwise/DIT NTT (`N <= 2^23`), 3-pass ballot prefix carry scan | 128B cache-line-disjoint batch split; 3-prime single-product split (GPU primes 0–1 concurrent with CPU prime 2) |
+| **1. 3-Prime CRT NTT Multiply & Square** | `bm_{cpu,gpu}_bigint_mul_u32` (+ `_encode`) | 10-core ARM64/NEON Shoup butterflies; schoolbook (`<= 48` limbs), Karatsuba, local radix-2/4 NTT (`<= 4096`), Four-Step transposed NTT (`<= 2^22` limbs), parallel Garner CRT + carry scan | Single-CB 3-prime CRT NTT: schoolbook (`<= 64` out), TG-SRAM Stockham NTT (`N <= 4096`), Four-Step fused row DIF/pointwise/DIT NTT (`N <= 2^22`), 3-pass ballot prefix carry scan | 128B cache-line-disjoint batch split; 3-prime single-product split (GPU primes 0–1 concurrent with CPU prime 2) |
 | **2. Newton-Raphson Division & Remainder** | `bm_{cpu,gpu}_bigint_divrem_u32` (+ `_encode`) | Knuth Algorithm D (`<= 48` limbs); precision-doubling Newton-Raphson reciprocal lifting backed by 3-prime NTT, chunked quotient evaluation, exact correction | Single-CB Knuth D (`n_a <= 128, n_b <= 64`) or full GPU Newton-Raphson: 128-limb TG-SRAM reciprocal bootstrap (`bg_init_inv2_k`), NTT precision doubling, chunked quotient + 3 unrolled exact corrections | Routes via single-CB GPU for large divisions or CPU below threshold |
 | **3. Division-Free Newton Integer Square Root** | `bm_{cpu,gpu}_bigint_isqrt_u32` (+ `_encode`) | Exact restoring bit-by-bit `isqrt` (`<= 64` limbs); division-free Newton inverse-square-root lifting (`y_{k+1} = y_k + y_k (1 - A y_k^2) / 2`) + exact down/up adjustments | Single-CB bit-by-bit (`<= 64` limbs) or full GPU division-free Newton inverse-sqrt + squaring residual + 3 unrolled down/up adjustments | Routes via single-CB GPU for large roots or CPU below threshold |
 | **4. Batched 512–4096-Bit Montgomery ModExp** | `bm_{cpu,gpu}_bigint_modexp_u32` (+ `_encode`) | 10-core dynamic-chunk 64-bit CIOS + dedicated SOS squaring with 4/5-bit sliding windows (`512`, `1024`, `2048`, `4096` bits) | Single-CB carry-save simdgroup-cooperative CIOS Montgomery kernels (`16/32` lanes per operand, ballot carry propagation, fixed windows) | Strict 128B cache-line-disjoint batch split with warm-clock EMA + 64-call periodic recalibration |
@@ -23,7 +23,7 @@ All measurements below were collected on:
 ## Algorithmic & Exactness Proofs
 
 ### 1. Exact 3-Prime CRT NTT Multiplication
-Operands are split into 16-bit half-limbs ($B = 2^{16}$, two half-limbs per `uint32_t` limb) and convolved modulo three 31-bit NTT-friendly primes ($v_2(p_i - 1) \ge 25$, supporting transform lengths up to $N = 2^{25}$):
+Operands are convolved directly as 32-bit limbs ($B = 2^{32}$, one `uint32_t` limb per NTT slot) modulo three 31-bit NTT-friendly primes ($v_2(p_i - 1) \ge 25$, supporting transform lengths up to $N = 2^{25}$):
 - $p_0 = 2013265921 = 15 \cdot 2^{27} + 1$ (primitive root $g_0 = 31$)
 - $p_1 = 1811939329 = 27 \cdot 2^{26} + 1$ (primitive root $g_1 = 13$)
 - $p_2 = 2113929217 = 63 \cdot 2^{25} + 1$ (primitive root $g_2 = 5$)
@@ -31,9 +31,9 @@ Operands are split into 16-bit half-limbs ($B = 2^{16}$, two half-limbs per `uin
 Their product is:
 $$P = p_0 p_1 p_2 = 7{,}711{,}421{,}636{,}208{,}670{,}873{,}721{,}241{,}601 > 7.71 \times 10^{27} > 2^{92.6}$$
 
-For any transform length $N \le 2^{24}$ (`n_a, n_b <= 2^{22}` 32-bit limbs, up to $2^{23}$ 16-bit half-limbs), every linear convolution coefficient satisfies:
-$$0 \le c_k \le N \cdot (2^{16} - 1)^2 < 2^{24} \cdot 2^{32} = 2^{56} \ll P$$
-so the 3-prime CRT image $(z_0[k], z_1[k], z_2[k])$ determines $c_k \in \mathbb{Z}_{\ge 0}$ uniquely with zero modular wraparound. Garner reconstruction recovers $c_k$ in exact 96-bit arithmetic (`(w0, w1, w2)`):
+For any operand lengths up to `BM_BIGINT_MAX_MUL_LIMBS` ($n_a, n_b \le 2^{21}$ 32-bit limbs, $N = \text{next\_pow2}(n_a + n_b) \le 2^{22}$), every linear convolution coefficient satisfies:
+$$0 \le c_k \le \min(n_a, n_b) \cdot (2^{32} - 1)^2 \le 2^{21} \cdot (2^{32} - 1)^2 \approx 3.87 \times 10^{25} \ll P$$
+giving $> 199\times$ CRT headroom (`c_k < 2^{85} < 2^{92.6}`), so the 3-prime CRT image $(z_0[k], z_1[k], z_2[k])$ determines $c_k \in \mathbb{Z}_{\ge 0}$ uniquely with zero modular wraparound while halving transform length vs 16-bit splitting. Garner reconstruction recovers $c_k$ in exact 96-bit arithmetic (`(w0, w1, w2)`):
 $$v_1 = (z_1 - z_0) \cdot p_0^{-1} \bmod p_1, \quad v_2 = \bigl((z_2 - z_0 - v_1 p_0) \bmod p_2\bigr) \cdot (p_0 p_1)^{-1} \bmod p_2, \quad c_k = z_0 + p_0 v_1 + p_0 p_1 v_2$$
 followed by a 3-pass parallel block prefix carry scan (`1024` limbs/TG with `simd_ballot` generate/propagate chains) that resolves arbitrarily long `0xFFFFFFFF...` carry chains exactly in a single `MTLCommandBuffer`.
 
