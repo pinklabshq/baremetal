@@ -2191,6 +2191,62 @@ static void test_hw_semilag_baro_letkf_parity(id<MTLDevice> dev,
         free(xamr);
         free(cxa);
     }
+
+    // 3b. High-occupancy repeated GPU LETKF barrier-sync regression test (K=32 & K=64)
+    const uint32_t stress_g[2] = {4096u, 1024u};
+    const uint32_t stress_k[2] = {32u, 64u};
+    for (int si = 0; si < 2; si++) {
+        bm_gfd_letkf_desc sd = {stress_g[si], 4u, stress_k[si], 32u, 1.05f,
+                                5.0f, 0u};
+        size_t xsz = (size_t)sd.n_grid * sd.n_state * sd.k_ens;
+        size_t ysz = (size_t)sd.n_grid * sd.n_obs * sd.k_ens;
+        size_t osz = (size_t)sd.n_grid * sd.n_obs;
+        size_t msz = (size_t)sd.n_grid * sd.n_state;
+
+        id<MTLBuffer> b_xb = mk_shared(dev, xsz * sizeof(float));
+        id<MTLBuffer> b_yb = mk_shared(dev, ysz * sizeof(float));
+        id<MTLBuffer> b_yo = mk_shared(dev, osz * sizeof(float));
+        id<MTLBuffer> b_rv = mk_shared(dev, osz * sizeof(float));
+        id<MTLBuffer> b_od = mk_shared(dev, osz * sizeof(float));
+        id<MTLBuffer> b_xa = mk_shared(dev, xsz * sizeof(float));
+        id<MTLBuffer> b_xam = mk_shared(dev, msz * sizeof(float));
+
+        float *xb = (float *)b_xb.contents, *yb = (float *)b_yb.contents;
+        float *yo = (float *)b_yo.contents, *rv = (float *)b_rv.contents;
+        float *od = (float *)b_od.contents;
+        for (size_t i = 0u; i < xsz; i++) xb[i] = (float)rng_u(&rng);
+        for (size_t i = 0u; i < ysz; i++) yb[i] = (float)rng_u(&rng);
+        for (size_t i = 0u; i < osz; i++) {
+            yo[i] = (float)rng_u(&rng);
+            rv[i] = (float)(0.25 + fabs(rng_u(&rng)));
+            od[i] = (float)(fabs(rng_u(&rng)) * 9.0);
+        }
+        float *cxa = (float *)malloc(xsz * sizeof(float));
+        float *cxam = (float *)malloc(msz * sizeof(float));
+        CHECK(bm_cpu_gfd_letkf_f32(&sd, xb, yb, yo, rv, od, cxa, cxam, NULL,
+                                   NULL) == BM_OK,
+              "hw letkf stress cpu K=%u", sd.k_ens);
+        for (int rep = 0; rep < 8; rep++) {
+            memset(b_xa.contents, 0, xsz * sizeof(float));
+            memset(b_xam.contents, 0, msz * sizeof(float));
+            CHECK(bm_gpu_gfd_letkf_f32(
+                      g_gpu, &sd, (__bridge void *)b_xb, (__bridge void *)b_yb,
+                      (__bridge void *)b_yo, (__bridge void *)b_rv,
+                      (__bridge void *)b_od, (__bridge void *)b_xa,
+                      (__bridge void *)b_xam, NULL, NULL) == BM_OK,
+                  "hw letkf stress gpu K=%u rep=%d", sd.k_ens, rep);
+            double ma_x = 0.0, ma_m = 0.0;
+            double rx =
+                rel_l2_f32_f32((const float *)b_xa.contents, cxa, xsz, &ma_x);
+            double rm =
+                rel_l2_f32_f32((const float *)b_xam.contents, cxam, msz, &ma_m);
+            CHECK(rx < 5e-4 && rm < 5e-4 && ma_x < 5e-2,
+                  "hw letkf stress gpu K=%u rep=%d rx=%.3e rm=%.3e ma=%.3e",
+                  sd.k_ens, rep, rx, rm, ma_x);
+        }
+        free(cxa);
+        free(cxam);
+    }
 }
 
 static void test_hw_nonfinite_range_priority(id<MTLDevice> dev,
