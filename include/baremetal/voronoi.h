@@ -283,6 +283,129 @@ bm_status bm_cpu_voronoi_edt3d_f32(const uint8_t *mask, float *dist,
                                    const bm_voronoi_edt_params *params,
                                    bm_voronoi_info *info);
 
+// ---------------------------------------------------------------------------
+// Metal GPU and whole-machine API
+// (void * takes bridged id<MTLDevice>, id<MTLCommandQueue>,
+//  id<MTLCommandBuffer>, and id<MTLBuffer>)
+// ---------------------------------------------------------------------------
+
+typedef struct bm_gpu_voronoi bm_gpu_voronoi;
+
+// A buffer and the byte offset of its data (4-byte aligned). A NULL buf
+// leaves an optional output out.
+typedef struct bm_voronoi_buf {
+    void *buf;
+    size_t off;
+} bm_voronoi_buf;
+
+typedef struct bm_voronoi_gpu_cells_out {
+    bm_voronoi_buf volume;
+    bm_voronoi_buf centroid;
+    bm_voronoi_buf area;
+    bm_voronoi_buf moment;
+    bm_voronoi_buf topo;
+    bm_voronoi_buf nbr;
+    bm_voronoi_buf nbr_area;
+    bm_voronoi_buf nbr_hess;
+} bm_voronoi_gpu_cells_out;
+
+// Creates a thread-safe engine. device and queue may be NULL; both given
+// requires queue.device == device. Shaders compile at runtime under
+// MTLMathModeSafe into a per-device cached library.
+bm_status bm_gpu_voronoi_create(void *device, void *queue,
+                                bm_voronoi_mode mode, bm_gpu_voronoi **out,
+                                char *message, size_t message_size);
+
+void bm_gpu_voronoi_free(bm_gpu_voronoi *ctx);
+
+// Fixes the BM_VORONOI_HETERO GPU share in (0, 1), or restores the adaptive
+// per-shape split when gpu_frac == 0. The adaptive mode refits the split
+// from measured GPU and CPU rates, times the GPU alone and the CPU alone
+// against it, and recalibrates every 64 calls. A fixed share also keeps the
+// CVT and SDOT solves on the GPU.
+bm_status bm_gpu_voronoi_set_split(bm_gpu_voronoi *ctx, float gpu_frac);
+
+// Composable encoders onto the caller's command buffer. Each encodes its
+// whole operation, grid build included, into cb. Buffers may be private or
+// shared. Bounds, overlaps and pipeline limits are checked and all scratch
+// is allocated before any encoder opens; scratch recycles through a
+// per-slot MTLSharedEvent pool with no completion handlers. summary_buf
+// (optional, BM_VORONOI_SUMMARY_WORDS uint32_t words) receives
+//   [0] items, [1] 0, [2] 0 = BM_OK, 1 = BM_ERR_NONFINITE,
+//   2 = BM_ERR_RANGE, [3] iterations, [4] float bits of the residual,
+//   [5] events, [6] conjugate gradient iterations, [7] 0,
+// as bm_voronoi_info describes them. Exact bytes written: the outputs
+// given, at their sizes above, and nothing past them.
+
+bm_status bm_gpu_voronoi_cells3d_f32_encode(
+    bm_gpu_voronoi *ctx, void *cb, uint32_t n, bm_voronoi_buf sites,
+    const bm_voronoi_gpu_cells_out *out, bm_voronoi_buf summary,
+    const bm_voronoi_params *params);
+
+bm_status bm_gpu_voronoi_power3d_f32_encode(
+    bm_gpu_voronoi *ctx, void *cb, uint32_t n, bm_voronoi_buf sites,
+    bm_voronoi_buf weights, const bm_voronoi_gpu_cells_out *out,
+    bm_voronoi_buf summary, const bm_voronoi_params *params);
+
+bm_status bm_gpu_voronoi_cvt3d_f32_encode(
+    bm_gpu_voronoi *ctx, void *cb, uint32_t n, bm_voronoi_buf sites,
+    bm_voronoi_buf sites_out, bm_voronoi_buf volume, bm_voronoi_buf energy,
+    bm_voronoi_buf summary, const bm_voronoi_cvt_params *params);
+
+bm_status bm_gpu_voronoi_sdot3d_f32_encode(
+    bm_gpu_voronoi *ctx, void *cb, uint32_t n, bm_voronoi_buf sites,
+    bm_voronoi_buf mass, bm_voronoi_buf weights, bm_voronoi_buf volume,
+    bm_voronoi_buf summary, const bm_voronoi_sdot_params *params);
+
+bm_status bm_gpu_voronoi_edt3d_f32_encode(
+    bm_gpu_voronoi *ctx, void *cb, bm_voronoi_buf mask, bm_voronoi_buf dist,
+    bm_voronoi_buf index, bm_voronoi_buf summary,
+    const bm_voronoi_edt_params *params);
+
+// Synchronous calls in ctx's mode. BM_VORONOI_CPU and BM_VORONOI_HETERO
+// reject a private buffer in any active slot with BM_ERR_ARG;
+// BM_VORONOI_GPU and BM_VORONOI_AUTO run private buffers on the GPU.
+// BM_VORONOI_HETERO splits the cell calls by site and the distance
+// transform by z slab (rows and y columns) and by y row (z columns), at
+// points that keep GPU and CPU outputs off shared 128-byte lines. The CVT
+// and SDOT solves run whole on one side, the GPU in one command buffer or
+// the CPU, whichever ran the shape faster: every 64 calls on a shape try
+// the other side for three calls when its last time, aged 5% a window, is
+// unknown or within 25% of the current side's.
+
+bm_status bm_gpu_voronoi_cells3d_f32(bm_gpu_voronoi *ctx, uint32_t n,
+                                     bm_voronoi_buf sites,
+                                     const bm_voronoi_gpu_cells_out *out,
+                                     const bm_voronoi_params *params,
+                                     bm_voronoi_info *info);
+
+bm_status bm_gpu_voronoi_power3d_f32(bm_gpu_voronoi *ctx, uint32_t n,
+                                     bm_voronoi_buf sites,
+                                     bm_voronoi_buf weights,
+                                     const bm_voronoi_gpu_cells_out *out,
+                                     const bm_voronoi_params *params,
+                                     bm_voronoi_info *info);
+
+bm_status bm_gpu_voronoi_cvt3d_f32(bm_gpu_voronoi *ctx, uint32_t n,
+                                   bm_voronoi_buf sites,
+                                   bm_voronoi_buf sites_out,
+                                   bm_voronoi_buf volume,
+                                   bm_voronoi_buf energy,
+                                   const bm_voronoi_cvt_params *params,
+                                   bm_voronoi_info *info);
+
+bm_status bm_gpu_voronoi_sdot3d_f32(bm_gpu_voronoi *ctx, uint32_t n,
+                                    bm_voronoi_buf sites, bm_voronoi_buf mass,
+                                    bm_voronoi_buf weights,
+                                    bm_voronoi_buf volume,
+                                    const bm_voronoi_sdot_params *params,
+                                    bm_voronoi_info *info);
+
+bm_status bm_gpu_voronoi_edt3d_f32(bm_gpu_voronoi *ctx, bm_voronoi_buf mask,
+                                   bm_voronoi_buf dist, bm_voronoi_buf index,
+                                   const bm_voronoi_edt_params *params,
+                                   bm_voronoi_info *info);
+
 #ifdef __cplusplus
 }
 #endif
