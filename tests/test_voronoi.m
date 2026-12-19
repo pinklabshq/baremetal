@@ -2027,6 +2027,72 @@ static int test_cpu_4thread_tsan(void)
     return 0;
 }
 
+static int test_tiny_scale_cells_and_sdot(void)
+{
+    const float L[3] = {1.0e-3f, 1.0e-3f, 1.0e-3f};
+    const double vol_box = box_vol(L);
+    const uint32_t n = 128u;
+    uint64_t s = 1777u;
+    float *pts = rand_sites(n, L, &s);
+    // Four sites 1e-13 apart near 1e-12: unscaled det ~ 1e-39 underflows float.
+    pts[0] = 1.0e-12f;
+    pts[1] = 1.0e-12f;
+    pts[2] = 1.0e-12f;
+    pts[3] = 1.1e-12f;
+    pts[4] = 1.0e-12f;
+    pts[5] = 1.0e-12f;
+    pts[6] = 1.0e-12f;
+    pts[7] = 1.1e-12f;
+    pts[8] = 1.0e-12f;
+    pts[9] = 1.0e-12f;
+    pts[10] = 1.0e-12f;
+    pts[11] = 1.1e-12f;
+    cells_buf b;
+    cb_make(&b, n, 64u);
+    bm_voronoi_info in;
+    CHECK(run_cells(n, pts, NULL, &b, L, 0u, 0u, &in) == BM_OK,
+          "tiny-scale tight-cluster cells");
+    if (cells_invariants(&b, &in, vol_box, "tiny-scale tight-cluster")) {
+        cb_free(&b);
+        free(pts);
+        return 1;
+    }
+    CHECK(b.vol[0] > 0.0f && isfinite(b.vol[0]),
+          "tight-cluster site 0 finite volume");
+    cb_free(&b);
+    free(pts);
+
+    // Tiny-box SDOT: Vol = 1e-9, residuals ~ 1e-15 so r . z approaches float
+    // underflow.
+    pts = rand_sites(n, L, &s);
+    float *mass = fnew(n);
+    double ms = 0.0;
+    for (uint32_t i = 0u; i < n; i++) {
+        mass[i] = (float)(0.8 + 0.4 * rng_u01(&s));
+        ms += mass[i];
+    }
+    for (uint32_t i = 0u; i < n; i++) {
+        mass[i] = (float)(mass[i] * vol_box / ms);
+    }
+    float *psi = fnew(n), *vo = fnew(n);
+    bm_voronoi_sdot_params sp = {{L[0], L[1], L[2]}, 0u, 24u, 300u,
+                                 1e-5f,              1e-4f, 0u};
+    CHECK(bm_cpu_voronoi_sdot3d_f32(n, pts, mass, psi, vo, &sp, &in) == BM_OK,
+          "tiny-box cpu sdot");
+    for (uint32_t i = 0u; i < n; i++) {
+        CHECK(isfinite(psi[i]) && isfinite(vo[i]) && vo[i] > 0.0f,
+              "tiny-box cpu sdot finite %u", i);
+    }
+    CHECK(in.events == 1u && in.residual <= 1e-5f,
+          "tiny-box cpu sdot converged: events %u res %g", in.events,
+          in.residual);
+    free(pts);
+    free(mass);
+    free(psi);
+    free(vo);
+    return 0;
+}
+
 static int run_hw_suite(void);
 
 int main(int argc, char **argv)
@@ -2039,6 +2105,7 @@ int main(int argc, char **argv)
     RUN(test_reference_cells);
     RUN(test_partition_and_threads);
     RUN(test_degenerate_cells);
+    RUN(test_tiny_scale_cells_and_sdot);
     RUN(test_power_derivatives);
     RUN(test_cvt);
     RUN(test_sdot);
@@ -3507,6 +3574,90 @@ static int test_hw_4caller_shared_engine_tsan(id<MTLDevice> dev,
     return 0;
 }
 
+static int test_hw_tiny_scale_cells_and_sdot(id<MTLDevice> dev,
+                                             id<MTLCommandQueue> q)
+{
+    bm_gpu_voronoi *gpu = mk_ctx(dev, q, BM_VORONOI_GPU);
+    CHECK(gpu != NULL, "ctx");
+    const float L[3] = {1.0e-3f, 1.0e-3f, 1.0e-3f};
+    const double vol_box = box_vol(L);
+    const uint32_t n = 128u;
+    uint64_t s = 1777u;
+    float *pts = rand_sites(n, L, &s);
+    pts[0] = 1.0e-12f;
+    pts[1] = 1.0e-12f;
+    pts[2] = 1.0e-12f;
+    pts[3] = 1.1e-12f;
+    pts[4] = 1.0e-12f;
+    pts[5] = 1.0e-12f;
+    pts[6] = 1.0e-12f;
+    pts[7] = 1.1e-12f;
+    pts[8] = 1.0e-12f;
+    pts[9] = 1.0e-12f;
+    pts[10] = 1.0e-12f;
+    pts[11] = 1.1e-12f;
+    cells_buf r, g;
+    cb_make(&r, n, 64u);
+    cb_make(&g, n, 64u);
+    bm_voronoi_info gi;
+    CHECK(run_cells(n, pts, NULL, &r, L, 0u, 0u, NULL) == BM_OK, "cpu ref");
+    CHECK(gpu_cells(gpu, dev, q, n, pts, NULL, &g, W_ALL, L, 0u, 0, &gi) ==
+              BM_OK,
+          "gpu tiny-scale tight-cluster cells");
+    if (cells_invariants(&g, &gi, vol_box, "gpu tiny-scale tight-cluster") ||
+        cells_close(&r, &g, W_ALL, vol_box, "gpu tiny-scale tight-cluster")) {
+        cb_free(&r);
+        cb_free(&g);
+        free(pts);
+        bm_gpu_voronoi_free(gpu);
+        return 1;
+    }
+    CHECK(g.vol[0] > 0.0f && isfinite(g.vol[0]),
+          "gpu tight-cluster site 0 finite volume: gpu=%.9g cpu=%.9g",
+          g.vol[0], r.vol[0]);
+    cb_free(&r);
+    cb_free(&g);
+    free(pts);
+
+    pts = rand_sites(n, L, &s);
+    float *mass = fnew(n);
+    double ms = 0.0;
+    for (uint32_t i = 0u; i < n; i++) {
+        mass[i] = (float)(0.8 + 0.4 * rng_u01(&s));
+        ms += mass[i];
+    }
+    for (uint32_t i = 0u; i < n; i++) {
+        mass[i] = (float)(mass[i] * vol_box / ms);
+    }
+    float *w1 = fnew(n), *v1 = fnew(n);
+    bm_voronoi_sdot_params sp = {{L[0], L[1], L[2]}, 0u, 24u, 300u,
+                                 1e-5f,              1e-4f, 0u};
+    bm_status st;
+    @autoreleasepool {
+        id<MTLBuffer> sb = shb(dev, pts, (size_t)n * 12u);
+        id<MTLBuffer> mb = shb(dev, mass, (size_t)n * 4u);
+        id<MTLBuffer> wb = shb(dev, w1, (size_t)n * 4u);
+        id<MTLBuffer> vbf = shb(dev, NULL, (size_t)n * 4u);
+        st = bm_gpu_voronoi_sdot3d_f32(gpu, n, vb(sb, 0u), vb(mb, 0u),
+                                       vb(wb, 0u), vb(vbf, 0u), &sp, &gi);
+        if (st == BM_OK) {
+            rdb(dev, q, wb, w1, (size_t)n * 4u);
+            rdb(dev, q, vbf, v1, (size_t)n * 4u);
+        }
+    }
+    CHECK(st == BM_OK, "gpu tiny-box sdot status %d", st);
+    for (uint32_t i = 0u; i < n; i++) {
+        CHECK(isfinite(w1[i]) && isfinite(v1[i]) && v1[i] > 0.0f,
+              "gpu tiny-box sdot finite %u", i);
+    }
+    free(pts);
+    free(mass);
+    free(w1);
+    free(v1);
+    bm_gpu_voronoi_free(gpu);
+    return 0;
+}
+
 static int run_hw_suite(void)
 {
     @autoreleasepool {
@@ -3518,6 +3669,7 @@ static int run_hw_suite(void)
         id<MTLCommandQueue> q = [dev newCommandQueue];
         RUN(test_hw_create_and_guards, dev, q);
         RUN(test_hw_parity, dev, q);
+        RUN(test_hw_tiny_scale_cells_and_sdot, dev, q);
         RUN(test_hw_status_parity, dev, q);
         RUN(test_hw_private_matrix, dev, q);
         RUN(test_hw_hetero_splits_and_recal, dev, q);

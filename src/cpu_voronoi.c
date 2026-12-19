@@ -453,10 +453,9 @@ static inline void plane_vertex(const float *A, const float *B,
     const double aby = a2 * b0 - a0 * b2;
     const double abz = a0 * b1 - a1 * b0;
     const double det = a0 * bcx + a1 * bcy + a2 * bcz;
-    const double inv = 1.0 / det;
-    *x = (float)((a3 * bcx + b3 * cax + c3 * abx) * inv);
-    *y = (float)((a3 * bcy + b3 * cay + c3 * aby) * inv);
-    *z = (float)((a3 * bcz + b3 * caz + c3 * abz) * inv);
+    *x = (float)((a3 * bcx + b3 * cax + c3 * abx) / det);
+    *y = (float)((a3 * bcy + b3 * cay + c3 * aby) / det);
+    *z = (float)((a3 * bcz + b3 * caz + c3 * abz) / det);
 }
 
 static void cell_r2(vor_cell *c)
@@ -465,6 +464,10 @@ static void cell_r2(vor_cell *c)
     for (uint32_t t = 0u; t < c->nt; t++) {
         const float r = c->vx[t] * c->vx[t] + c->vy[t] * c->vy[t] +
                         c->vz[t] * c->vz[t];
+        if (!fin(r)) {
+            m = INFINITY;
+            break;
+        }
         m = r > m ? r : m;
     }
     c->r2 = m;
@@ -684,6 +687,9 @@ static int cell_clip(vor_cell *c, vor_ws *w, float nx, float ny, float nz,
         c->tr[m][3] = 0u;
         plane_vertex(c->pn[x], c->pn[y], c->pn[k], &c->vx[m], &c->vy[m],
                      &c->vz[m]);
+        if (!fin(c->vx[m]) || !fin(c->vy[m]) || !fin(c->vz[m])) {
+            return CLIP_FAIL;
+        }
         m++;
         x = y;
     } while (x != start);
@@ -1051,6 +1057,7 @@ static uint32_t cell_finish(const vor_cell *c, vor_ws *w, vor_res *res,
         }
         nn++;
     }
+    if (!isfinite(vol6)) return F_NF;
     // A sliver whose float volume is zero or negative is an empty cell.
     if (!((float)(vol6 / 6.0) > 0.0f)) {
         for (uint32_t k = 0u; want_table && k < nn && k < max_nbr; k++) {
@@ -1648,11 +1655,12 @@ bm_status bm_cpu_voronoi_sdot3d_f32(uint32_t n, const float *sites,
             pp[i] = z[i];
         }
         double rz = dotd(r, z, n);
-        for (uint32_t k = 0u; k < p->max_cg && bn > 0.0; k++) {
+        for (uint32_t k = 0u; k < p->max_cg && bn > 0.0 && rz > 0.0; k++) {
             sdot_matvec(&S, pp, q);
             const double pq = dotd(pp, q, n);
             if (!(pq > 0.0)) break;
             const double al = rz / pq;
+            if (!isfinite(al)) break;
             for (uint32_t i = 0u; i < n; i++) {
                 dl[i] += al * pp[i];
                 r[i] -= al * q[i];
@@ -1661,7 +1669,9 @@ bm_status bm_cpu_voronoi_sdot3d_f32(uint32_t n, const float *sites,
             if (sqrt(dotd(r, r, n)) <= (double)p->cg_tol * bn) break;
             for (uint32_t i = 0u; i < n; i++) z[i] = r[i] / dg[i];
             const double rz2 = dotd(r, z, n);
+            if (!(rz2 > 0.0)) break;
             const double be = rz2 / rz;
+            if (!isfinite(be)) break;
             rz = rz2;
             for (uint32_t i = 0u; i < n; i++) pp[i] = z[i] + be * pp[i];
         }

@@ -670,8 +670,8 @@ static bm_status vvs_run_ours(vvs_state *st, int with_summary)
             vvs_vb(st->o_mass), vvs_vb(st->o_psi), vvs_vb(st->o_vol), sum,
             &st->sp);
     }
-    const bm_status ws = vvs_wait(cb);
     if (s != BM_OK) return s;
+    const bm_status ws = vvs_wait(cb);
     if (ws != BM_OK) return ws;
     if (with_summary) {
         const uint32_t code = ((const uint32_t *)st->o_sum.contents)[2];
@@ -784,8 +784,8 @@ static void vvs_ref_free(vvs_ref *r)
 }
 
 // Brute-force distances and indices of sampled voxels.
-static void vvs_edt_samples(const vvs_state *st, uint32_t *vox, float *dist,
-                            uint32_t *idx)
+static int vvs_edt_samples(const vvs_state *st, uint32_t *vox, float *dist,
+                           uint32_t *idx)
 {
     const uint32_t nx = st->ep.dims[0], ny = st->ep.dims[1],
                    nz = st->ep.dims[2];
@@ -794,6 +794,7 @@ static void vvs_edt_samples(const vvs_state *st, uint32_t *vox, float *dist,
     size_t nf = 0u;
     for (size_t v = 0u; v < N; v++) nf += st->mask[v] != 0u;
     uint32_t *feat = (uint32_t *)malloc((nf > 0u ? nf : 1u) * sizeof(uint32_t));
+    if (feat == NULL) return 0;
     nf = 0u;
     for (size_t v = 0u; v < N; v++) {
         if (st->mask[v]) feat[nf++] = (uint32_t)v;
@@ -833,6 +834,7 @@ static void vvs_edt_samples(const vvs_state *st, uint32_t *vox, float *dist,
                        }
                    });
     free(feat);
+    return 1;
 }
 
 static int vvs_reference(vvs_state *st, vvs_ref *r)
@@ -842,8 +844,7 @@ static int vvs_reference(vvs_state *st, vvs_ref *r)
         r->dist = (float *)calloc(VVS_EDT_SAMPLES, sizeof(float));
         r->index = (uint32_t *)calloc(VVS_EDT_SAMPLES * 2u, sizeof(uint32_t));
         if (r->dist == NULL || r->index == NULL) return 0;
-        vvs_edt_samples(st, r->index + VVS_EDT_SAMPLES, r->dist, r->index);
-        return 1;
+        return vvs_edt_samples(st, r->index + VVS_EDT_SAMPLES, r->dist, r->index);
     }
     vvs_grid G;
     memset(&G, 0, sizeof G);
@@ -967,8 +968,9 @@ static void vvs_verify(vvs_state *st, const vvs_ref *r, int side, int corrupt,
             eh = dg != NULL ? vvs_rel_l2(dg, r->diag, n, 1u) : NAN;
             free(dg);
         }
-        *pass = isfinite(ev) && isfinite(ec) && ev <= VVS_TOL_CELLS &&
-                ec <= VVS_TOL_CELLS && ep <= VVS_TOL_CELLS && euler == 0u &&
+        *pass = isfinite(ev) && isfinite(ec) && isfinite(ep) &&
+                ev <= VVS_TOL_CELLS && ec <= VVS_TOL_CELLS &&
+                ep <= VVS_TOL_CELLS && euler == 0u &&
                 (st->kind == VK_CELLS || (isfinite(eh) && eh <= VVS_TOL_CELLS));
         if (st->kind == VK_POWER) {
             snprintf(chk, chk_sz,
@@ -993,7 +995,8 @@ static void vvs_verify(vvs_state *st, const vvs_ref *r, int side, int corrupt,
         for (uint32_t k = 0u; k < st->iters; k++) {
             rise = fmax(rise, (double)en[k + 1u] - en[k]);
         }
-        *pass = isfinite(es) && isfinite(ee) && es <= VVS_TOL_CVT &&
+        *pass = isfinite(es) && isfinite(ee) && isfinite(rise) &&
+                isfinite(en[0]) && en[0] > 0.0f && es <= VVS_TOL_CVT &&
                 ee <= VVS_TOL_CVT && rise <= 1e-6 * en[0];
         snprintf(chk, chk_sz, "rel_l2 sites=%.2e E=%.2e max_rise/E0=%.1e", es,
                  ee, rise / en[0]);
@@ -1015,7 +1018,8 @@ static void vvs_verify(vvs_state *st, const vvs_ref *r, int side, int corrupt,
         }
         const double el = sqrt(e2 / m2);
         const double gauge = sabs > 0.0 ? fabs(sum) / sabs : 0.0;
-        *pass = isfinite(ew) && ew <= VVS_TOL_SDOT_PSI &&
+        *pass = isfinite(ew) && isfinite(mrel) && isfinite(el) &&
+                isfinite(gauge) && ew <= VVS_TOL_SDOT_PSI &&
                 mrel <= VVS_TOL_SDOT_MASS && el <= VVS_TOL_SDOT_L2 &&
                 gauge <= 1e-5;
         snprintf(chk, chk_sz,
