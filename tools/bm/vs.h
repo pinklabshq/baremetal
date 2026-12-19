@@ -806,4 +806,14 @@ bm_status vs_optics_prepare(const vs_request *request, vs_pair *pair,
 bm_status vs_dg_prepare(const vs_request *request, vs_pair *pair,
                         char *message, size_t message_size);
 
+// Whole-machine 3D boundary element cases on torus meshes (N = 2 n_u n_v):
+// whole-machine Helmholtz S/D assembly, Burton-Miller matrix-free operator,
+// single-CB treecode for Laplace and Helmholtz, single-CB GMRES scattering
+// solve, and whole-machine exterior field evaluation, raced against Apple
+// MPSGraph (exL1/exL0/L1/L0 + .ev), Accelerate (cblas_cgemv/sgemv on the
+// pre-assembled operator, $NEWLAPACK cgesv, vForce), and zero-malloc 10-core
+// GCD baselines.
+bm_status vs_bem_prepare(const vs_request *request, vs_pair *pair,
+                         char *message, size_t message_size);
+
 #endif

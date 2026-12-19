@@ -567,6 +567,11 @@ typedef struct vs_case {
 #define DG_SIPG_SIZES "512x3x32 1024x3x32 2048x3x32 1024x4x32"
 #define DG_ACOUSTIC_SIZES "1024x3x16 2048x3x16 4096x3x16 1024x5x16"
 #define DG_EULER_SIZES "512x3x16 1024x3x16 2048x3x16 1024x4x16"
+#define BEM_ASM_SIZES "2048 4096 6144 8192"
+#define BEM_MV_SIZES "8192 16384 32768 65536"
+#define BEM_FMM_SIZES "16384 32768 65536 131072"
+#define BEM_SOLVE_SIZES "2048x30 4096x30 8192x30 16384x30"
+#define BEM_EVAL_SIZES "16384x8192 32768x16384 65536x16384 65536x32768"
 
 // One line per case. A case on another device brings its own prepare.
 static const vs_case cases[] = {
@@ -2969,6 +2974,39 @@ static const vs_case cases[] = {
      "10-core Accelerate cblas_sgemm/vDSP/vForce, and 10-core GCD",
      "bm_gpu_dg_volume_rhs_f32 (Metal GPU sum-factorized volume terms)",
      DG_ELEM_P_SIZES, "256x3", vs_dg_prepare},
+    // Whole-machine boundary element engine on torus meshes raced against
+    // Apple MPSGraph, Accelerate (cblas gemv on the pre-assembled operator,
+    // $NEWLAPACK cgesv, vForce), and zero-malloc 10-core GCD baselines.
+    {"bem.hetero.assemble_helmholtz.f32",
+     "fastest passing of vForce + 10-core GCD and 10-core GCD tiered "
+     "S/D assembly",
+     "bm_gpu_bem_assemble_f32 (HETERO Metal + 10-core NEON S/D rows)",
+     BEM_ASM_SIZES, "512", vs_bem_prepare},
+    {"bem.hetero.matvec_helmholtz.f32",
+     "fastest passing of cblas_cgemv on the pre-assembled operator, vForce "
+     "+ 10-core GCD, and 10-core GCD",
+     "bm_gpu_bem_matvec_f32 (HETERO Metal + 10-core NEON Burton-Miller)",
+     BEM_MV_SIZES, "2048", vs_bem_prepare},
+    {"gpu.bem.fmm_laplace.f32",
+     "fastest passing exact operator: cblas_sgemv on the pre-assembled "
+     "matrix, vForce + 10-core GCD, and 10-core GCD",
+     "bm_gpu_bem_fmm_f32 (single-CB Metal Morton treecode, theta 0.5)",
+     BEM_FMM_SIZES, "4096", vs_bem_prepare},
+    {"gpu.bem.fmm_helmholtz.f32",
+     "fastest passing exact operator: cblas_cgemv on the pre-assembled "
+     "matrix, vForce + 10-core GCD, and 10-core GCD",
+     "bm_gpu_bem_fmm_f32 (single-CB Metal Morton treecode, theta 0.5)",
+     BEM_FMM_SIZES, "4096", vs_bem_prepare},
+    {"gpu.bem.solve_helmholtz.f32",
+     "fastest passing of $NEWLAPACK cgesv and GMRES(30) on cblas_cgemv, "
+     "both on the pre-assembled operator",
+     "bm_gpu_bem_solve_f32 (single-CB Metal GMRES with indirect early exit)",
+     BEM_SOLVE_SIZES, "1024x30", vs_bem_prepare},
+    {"bem.hetero.eval_field.f32",
+     "fastest passing of MPSGraph (exL1/exL0/L1/L0 + .ev), cblas_cgemv on "
+     "the pre-assembled kernel, vForce + 10-core GCD, and 10-core GCD",
+     "bm_gpu_bem_eval_field_f32 (HETERO Metal + 10-core NEON targets)",
+     BEM_EVAL_SIZES, "4096x2048", vs_bem_prepare},
 };
 
 #define CASE_COUNT (sizeof cases / sizeof cases[0])
