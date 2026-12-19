@@ -329,7 +329,7 @@ if(NOT CMAKE_C_FLAGS MATCHES "-fsanitize" AND NOT BM_SANITIZE)
             $<TARGET_FILE:test_dg> $<TARGET_FILE:test_bem>
             $<TARGET_FILE:test_gfd> $<TARGET_FILE:test_circuit>
             $<TARGET_FILE:test_lattice> $<TARGET_FILE:test_voronoi>
-            $<TARGET_FILE:test_tns>)
+            $<TARGET_FILE:test_tns> $<TARGET_FILE:test_bigint>)
   set_tests_properties(sme_streaming_only PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 # The listings under tests/sme say the check itself works: it must reject SVE
@@ -2048,3 +2048,25 @@ target_link_libraries(test_tns PRIVATE
   "-framework Foundation")
 add_test(NAME tns_hw COMMAND test_tns hw)
 set_tests_properties(tns_hw PROPERTIES LABELS hw TIMEOUT 300)
+
+# test_bigint verifies the arbitrary-precision unsigned integer algebra engine:
+# 3-prime CRT NTT multiplication and squaring (both local and four-step paths,
+# carry-chain stress, algebraic identities), Newton-Raphson Euclidean division
+# and remainder, division-free Newton integer square root, 512/1024/2048/4096b
+# batched Montgomery modular exponentiation, 128..1024b binary-matrix GCD and
+# odd/even modular inverse, 64..1024b trial-division/Miller-Rabin/Baillie-PSW
+# primality screening (pi(10^6) = 78498, Carmichael numbers, Mersenne primes),
+# argument/range/overlap validation, and 4-thread CPU TSan stress (non-hw).
+# bigint_hw verifies bit-exact CPU/GPU/HETERO/AUTO parity across all six ops,
+# strict MTLStorageModePrivate matrices at minimal shapes, extreme 0.01/0.5/0.99
+# HETERO splits and 66-call adaptive recalibration, single-CB chaining of all
+# six _encode APIs at off4=4u with 0xA5 guard canaries, and 4-caller
+# shared-handle TSan stress.
+bm_add_test(test_bigint SOURCES test_bigint.m)
+target_compile_options(test_bigint PRIVATE
+  $<$<COMPILE_LANGUAGE:OBJC>:-fobjc-arc>)
+target_link_libraries(test_bigint PRIVATE
+  "-framework Metal"
+  "-framework Foundation")
+add_test(NAME bigint_hw COMMAND test_bigint hw)
+set_tests_properties(bigint_hw PROPERTIES LABELS hw TIMEOUT 600)
