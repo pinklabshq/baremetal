@@ -849,4 +849,12 @@ bm_status vs_circuit_prepare(const vs_request *request, vs_pair *pair,
 bm_status vs_lattice_prepare(const vs_request *request, vs_pair *pair,
                              char *message, size_t message_size);
 
+// Whole-machine baremetal Voronoi cases (HETERO and GPU Voronoi cells, HETERO
+// power cells, single-CB GPU Lloyd steps and semi-discrete transport solves,
+// and a HETERO exact 3D distance transform) raced against zero-malloc 10-core
+// GCD baselines, with Accelerate SparseMultiply and vDSP in the transport
+// solve.
+bm_status vs_voronoi_prepare(const vs_request *request, vs_pair *pair,
+                             char *message, size_t message_size);
+
 #endif

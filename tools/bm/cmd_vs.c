@@ -595,6 +595,11 @@ typedef struct vs_case {
 #define LATTICE_SU2B_SIZES                                                     \
     "12x12x12x12x16 12x12x12x12x32 16x16x16x16x8 16x16x16x16x16"
 #define LATTICE_WILSON_SIZES "16x16x16x16 16x16x16x32 24x24x24x24 32x32x32x32"
+#define VORONOI_CELLS_SIZES "16384 65536 262144 524288"
+#define VORONOI_POWER_SIZES "16384 65536 131072 262144"
+#define VORONOI_CVT_SIZES "16384x10 32768x10 65536x10 131072x8"
+#define VORONOI_SDOT_SIZES "8192x12 16384x12 32768x12 65536x10"
+#define VORONOI_EDT_SIZES "128x128x128 256x256x128 256x256x256 384x384x256"
 
 // One line per case. A case on another device brings its own prepare.
 static const vs_case cases[] = {
@@ -3141,6 +3146,37 @@ static const vs_case cases[] = {
      "bm_gpu_lattice_measure_f32 (Metal SU(3) 2-step spatial stout smearing "
      "+ loops up to 4x4, TwoSum sums)",
      LATTICE_WILSON_SIZES, "4x4x4x4", vs_lattice_prepare},
+    // Whole-machine baremetal Voronoi engine (HETERO and GPU Voronoi cells,
+    // HETERO power cells with the volume Hessian table, single-CB GPU Lloyd
+    // steps and Newton transport solves, and a HETERO exact distance
+    // transform) raced against zero-malloc 10-core GCD clippers and envelopes,
+    // with Accelerate sparse multiply and vDSP in the transport solve. Apple
+    // ships no routine for any of them.
+    {"voronoi.hetero.cells3d.f32",
+     "10-core GCD face-list clipper over a uniform grid",
+     "bm_gpu_voronoi_cells3d_f32 (HETERO Metal + 10-core NEON site split)",
+     VORONOI_CELLS_SIZES, "2048", vs_voronoi_prepare},
+    {"voronoi.hetero.power3d.f32",
+     "10-core GCD face-list power clipper over a uniform grid",
+     "bm_gpu_voronoi_power3d_f32 (HETERO Metal + 10-core NEON site split)",
+     VORONOI_POWER_SIZES, "2048", vs_voronoi_prepare},
+    {"gpu.voronoi.cvt3d.f32",
+     "10-core GCD face-list clipper Lloyd steps",
+     "bm_gpu_voronoi_cvt3d_f32_encode (single-CB Metal Lloyd steps)",
+     VORONOI_CVT_SIZES, "2048x2", vs_voronoi_prepare},
+    {"gpu.voronoi.sdot3d.f32",
+     "fastest passing of 10-core GCD damped Newton with GCD or Accelerate "
+     "SparseMultiply+vDSP Jacobi-PCG",
+     "bm_gpu_voronoi_sdot3d_f32_encode (single-CB Metal damped Newton)",
+     VORONOI_SDOT_SIZES, "2048x10", vs_voronoi_prepare},
+    {"voronoi.hetero.edt3d.f32",
+     "10-core GCD exact separable lower envelopes in 64-bit integers",
+     "bm_gpu_voronoi_edt3d_f32 (HETERO Metal + 10-core NEON slab split)",
+     VORONOI_EDT_SIZES, "32x32x32", vs_voronoi_prepare},
+    {"gpu.voronoi.cells3d.f32",
+     "10-core GCD face-list clipper over a uniform grid",
+     "bm_gpu_voronoi_cells3d_f32 (Metal GPU vertex-dual clipper)",
+     VORONOI_CELLS_SIZES, "2048", vs_voronoi_prepare},
 };
 
 #define CASE_COUNT (sizeof cases / sizeof cases[0])
