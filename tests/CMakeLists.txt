@@ -329,7 +329,8 @@ if(NOT CMAKE_C_FLAGS MATCHES "-fsanitize" AND NOT BM_SANITIZE)
             $<TARGET_FILE:test_dg> $<TARGET_FILE:test_bem>
             $<TARGET_FILE:test_gfd> $<TARGET_FILE:test_circuit>
             $<TARGET_FILE:test_lattice> $<TARGET_FILE:test_voronoi>
-            $<TARGET_FILE:test_tns> $<TARGET_FILE:test_bigint>)
+            $<TARGET_FILE:test_tns> $<TARGET_FILE:test_bigint>
+            $<TARGET_FILE:test_coding>)
   set_tests_properties(sme_streaming_only PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 # The listings under tests/sme say the check itself works: it must reject SVE
@@ -2070,3 +2071,30 @@ target_link_libraries(test_bigint PRIVATE
   "-framework Foundation")
 add_test(NAME bigint_hw COMMAND test_bigint hw)
 set_tests_properties(bigint_hw PROPERTIES LABELS hw TIMEOUT 600)
+
+# Erasure and error-correction checks compare against arithmetic built from
+# first principles: shift-and-add GF(2^8) and GF(2^16) products, Cauchy
+# parity, every k-row subset of [I; C] invertible, exhaustive erasure patterns,
+# encoder linearity, the Cantor-basis recurrence, the additive FFT against
+# direct novel-basis evaluation, FFT-code parity against Lagrange
+# interpolation and codeword membership, recovery of 4096 + 1024 and
+# 61440 + 4096 shard stripes, RS(255,223) and RS(255,239) errors-and-erasures
+# decoding at the 2e + f = n - k boundary with uncorrectable and
+# too-many-erasure detection, RLNC ranks against an independent elimination
+# for every k from 1 to 64 including permuted, duplicate, zero-row and
+# zero-column systems, status priority, and 4-thread CPU stress (non-hw);
+# coding_hw verifies Metal GPU, CPU, AUTO, and HETERO bit-exact
+# parity across all six operations, fixed 0.01/0.5/0.99 HETERO splits on
+# 128-byte granules, strict MTLStorageModePrivate matrices, single-CB 6-op
+# encode chaining with off4=4u and 0xA5 guard canaries, 12 command buffers in
+# flight on the encode pool, 66-call recalibration, whole-job placement of
+# stripes with no cache-line-disjoint split, and 4-caller shared-handle TSan
+# stress.
+bm_add_test(test_coding SOURCES test_coding.m)
+target_compile_options(test_coding PRIVATE
+  $<$<COMPILE_LANGUAGE:OBJC>:-fobjc-arc>)
+target_link_libraries(test_coding PRIVATE
+  "-framework Metal"
+  "-framework Foundation")
+add_test(NAME coding_hw COMMAND test_coding hw)
+set_tests_properties(coding_hw PROPERTIES LABELS hw TIMEOUT 300)
