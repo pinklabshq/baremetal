@@ -3039,7 +3039,7 @@ static bm_status gmres_run(bem_op *op, const float *b, float *x, uint32_t m,
         for (size_t i = 0u; i < vl; i++) r[i] = b[i] - r[i];
         rnorm = vnorm(r, n, cpx);
         if (stop) {
-            conv = 1;
+            if (!brk || rnorm <= tol) conv = 1;
             break;
         }
     }

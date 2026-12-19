@@ -1189,6 +1189,21 @@ static void test_solve(void)
             mesh_free(&s);
         }
     }
+    // Unhappy breakdown (zero operator, nonzero b): must not report converged.
+    {
+        mesh z = mesh_ico(1, 1.0f);
+        float *b = xmalloc(4u * z.n), *x = xmalloc(4u * z.n);
+        for (uint32_t i = 0u; i < z.n; i++) b[i] = 1.0f;
+        const bm_bem_solve_params zp = {z.n, BM_BEM_LAPLACE, 0, {0, 0}, {0, 0},
+                                        {0, 0}, 0, 0, 0u, 10u, 1e-6f, 0u, 0u};
+        bm_bem_info zi;
+        CHECK(bm_cpu_bem_solve_f32(z.p, b, x, &zp, &zi) == BM_OK, "zero-op");
+        CHECK(zi.converged == 0u && fabs(zi.final_rel_res - 1.0) < 1e-6,
+              "zero-op conv %u res %.3e", zi.converged, zi.final_rel_res);
+        free(b);
+        free(x);
+        mesh_free(&z);
+    }
 }
 
 // Soft sphere: combined field 1/2 mu + D mu - i k S mu = -u_inc, then
@@ -2292,6 +2307,76 @@ static void test_gpu_status(id<MTLDevice> dev, id<MTLCommandQueue> q)
     }
     printf("  gpu status priority: NaN > 2e15 RANGE, overflow RANGE, summary "
            "codes 1/2 across sync and encode\n");
+    // Extreme-scale finite vectors (FLT_MIN..FLT_MAX) and unhappy breakdown.
+    {
+        id<MTLBuffer> pb = mk_sh(dev, c.m.p, 36u * n);
+        // 1) Tiny normal RHS b = 1e-36 in Laplace solve (below 1e-35).
+        float *bt = xmalloc(4u * n), *xc = xmalloc(4u * n);
+        for (uint32_t i = 0u; i < n; i++) bt[i] = 1.0e-36f;
+        const bm_bem_solve_params ts = {n, BM_BEM_LAPLACE, 0, {0, 0}, {1, 0},
+                                        {0, 0}, 0, 0, 0u, 100u, 1e-5f, 0u, 0u};
+        bm_bem_info ci, gi;
+        CHECK(bm_cpu_bem_solve_f32(c.m.p, bt, xc, &ts, &ci) == BM_OK &&
+                  ci.converged == 1u,
+              "tiny cpu solve");
+        id<MTLBuffer> btb = mk_sh(dev, bt, 4u * n), xtb = mk_sh(dev, NULL, 4u * n);
+        CHECK(bm_gpu_bem_solve_f32(ctx, BR(pb), BR(btb), BR(xtb), &ts, &gi) ==
+                      BM_OK &&
+                  gi.converged == 1u,
+              "tiny gpu solve conv %u", gi.converged);
+        const double et = rel_ff(xtb.contents, xc, n);
+        CHECK(et < 1e-4 && isfinite(gi.output_norm) && gi.output_norm > 0.0 &&
+                  fabs(gi.output_norm - ci.output_norm) <= 1e-4 * ci.output_norm &&
+                  fabs(gi.output_peak - ci.output_peak) <= 1e-4 * ci.output_peak,
+              "tiny gpu solve err %.3e norm %.3e vs %.3e", et, gi.output_norm,
+              ci.output_norm);
+        // 2) Huge finite complex (3e38, 3e38): |v| = 3e38*sqrt(2) > FLT_MAX.
+        float *bh = xmalloc(8u * n);
+        for (uint32_t i = 0u; i < 2u * n; i++) bh[i] = 3.0e38f;
+        id<MTLBuffer> bhb = mk_sh(dev, bh, 8u * n), xhb = mk_sh(dev, NULL, 8u * n);
+        const bm_bem_matvec_params hm = {n, BM_BEM_HELMHOLTZ, 2.0f, {1, 0},
+                                         {0, 0}, {0, 0}, 0, 0, 0u, 0u};
+        bm_bem_info hmi;
+        CHECK(bm_gpu_bem_matvec_f32(ctx, BR(pb), BR(bhb), BR(xhb), &hm, &hmi) ==
+                  BM_OK,
+              "huge cpx matvec");
+        const double want_m = 3.0e38 * sqrt(2.0);
+        CHECK(isfinite(hmi.output_norm) && isfinite(hmi.output_peak) &&
+                  fabs(hmi.output_norm - want_m) <= 1e-5 * want_m &&
+                  fabs(hmi.output_peak - want_m) <= 1e-5 * want_m,
+              "huge cpx stats norm %.6e peak %.6e", hmi.output_norm,
+              hmi.output_peak);
+        const bm_bem_solve_params hs = {n, BM_BEM_HELMHOLTZ, 2.0f, {2, 0},
+                                        {0, 0}, {0, 0}, 0, 0, 0u, 10u, 1e-5f,
+                                        0u, 0u};
+        bm_bem_info hsi;
+        CHECK(bm_gpu_bem_solve_f32(ctx, BR(pb), BR(bhb), BR(xhb), &hs, &hsi) ==
+                      BM_OK &&
+                  hsi.converged == 1u,
+              "huge cpx solve conv %u", hsi.converged);
+        const float *xh = xhb.contents;
+        double e_h = 0.0;
+        for (uint32_t i = 0u; i < 2u * n; i++) {
+            e_h = fmax(e_h, fabs((double)xh[i] - 1.5e38) / 1.5e38);
+        }
+        CHECK(e_h < 1e-5, "huge cpx solve err %.3e", e_h);
+        // 3) Unhappy breakdown (zero operator, nonzero b) on GPU.
+        const bm_bem_solve_params zs = {n, BM_BEM_LAPLACE, 0, {0, 0}, {0, 0},
+                                        {0, 0}, 0, 0, 0u, 10u, 1e-6f, 0u, 0u};
+        bm_bem_info zgi;
+        id<MTLBuffer> zb = mk_sh(dev, c.x, 4u * n);
+        CHECK(bm_gpu_bem_solve_f32(ctx, BR(pb), BR(zb), BR(xtb), &zs, &zgi) ==
+                  BM_OK,
+              "gpu zero-op");
+        CHECK(zgi.converged == 0u && fabs(zgi.final_rel_res - 1.0) < 1e-6,
+              "gpu zero-op conv %u res %.3e", zgi.converged, zgi.final_rel_res);
+        printf("  gpu extreme-scale & breakdown: 1e-36 solve %.1e, (3e38,3e38) "
+               "solve %.1e, zero-op conv=%u\n",
+               et, e_h, zgi.converged);
+        free(bt);
+        free(xc);
+        free(bh);
+    }
     case_free(&c);
     bm_gpu_bem_free(ctx);
 }
