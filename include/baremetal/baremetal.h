@@ -91,5 +91,6 @@
 #include <baremetal/circuit.h>
 #include <baremetal/lattice.h>
 #include <baremetal/voronoi.h>
+#include <baremetal/tns.h>
 
 #endif
