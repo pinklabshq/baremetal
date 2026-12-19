@@ -540,19 +540,11 @@ static void neon_gemm_nn_f32(uint32_t M, uint32_t N, uint32_t K, float alpha,
                              const float *A, uint32_t lda, const float *B,
                              uint32_t ldb, float beta, float *C, uint32_t ldc)
 {
-    for (uint32_t i = 0u; i < M; i++) {
-        float *ci = C + (size_t)i * ldc;
-        if (beta == 0.0f) {
-            memset(ci, 0, (size_t)N * sizeof(float));
-        } else if (beta != 1.0f) {
-            uint32_t j = 0u;
-            const float32x4_t vb = vdupq_n_f32(beta);
-            for (; j + 4u <= N; j += 4u) {
-                vst1q_f32(ci + j, vmulq_f32(vld1q_f32(ci + j), vb));
-            }
-            for (; j < N; j++) ci[j] *= beta;
-        }
-    }
+    const int a_one = (alpha == 1.0f);
+    const int b_zero = (beta == 0.0f);
+    const int b_one = (beta == 1.0f);
+    const float32x4_t valpha = vdupq_n_f32(alpha);
+    const float32x4_t vbeta = vdupq_n_f32(beta);
     uint32_t i = 0u;
     for (; i + 4u <= M; i += 4u) {
         const float *a0 = A + (size_t)(i + 0u) * lda;
@@ -564,55 +556,104 @@ static void neon_gemm_nn_f32(uint32_t M, uint32_t N, uint32_t K, float alpha,
         float *c2 = C + (size_t)(i + 2u) * ldc;
         float *c3 = C + (size_t)(i + 3u) * ldc;
         uint32_t j = 0u;
-        for (; j + 8u <= N; j += 8u) {
-            float32x4_t s00 = vld1q_f32(c0 + j), s01 = vld1q_f32(c0 + j + 4u);
-            float32x4_t s10 = vld1q_f32(c1 + j), s11 = vld1q_f32(c1 + j + 4u);
-            float32x4_t s20 = vld1q_f32(c2 + j), s21 = vld1q_f32(c2 + j + 4u);
-            float32x4_t s30 = vld1q_f32(c3 + j), s31 = vld1q_f32(c3 + j + 4u);
-            for (uint32_t k = 0u; k < K; k++) {
+        for (; j + 12u <= N; j += 12u) {
+            float32x4_t s00 = vdupq_n_f32(0.0f), s01 = vdupq_n_f32(0.0f), s02 = vdupq_n_f32(0.0f);
+            float32x4_t s10 = vdupq_n_f32(0.0f), s11 = vdupq_n_f32(0.0f), s12 = vdupq_n_f32(0.0f);
+            float32x4_t s20 = vdupq_n_f32(0.0f), s21 = vdupq_n_f32(0.0f), s22 = vdupq_n_f32(0.0f);
+            float32x4_t s30 = vdupq_n_f32(0.0f), s31 = vdupq_n_f32(0.0f), s32 = vdupq_n_f32(0.0f);
+            uint32_t k = 0u;
+            for (; k + 4u <= K; k += 4u) {
+                const float32x4_t av0 = vld1q_f32(a0 + k);
+                const float32x4_t av1 = vld1q_f32(a1 + k);
+                const float32x4_t av2 = vld1q_f32(a2 + k);
+                const float32x4_t av3 = vld1q_f32(a3 + k);
+#define NN4X12_STEP(IDX) do {                                                  \
+    const float *bk = B + (size_t)(k + (IDX)) * ldb + j;                       \
+    const float32x4_t b0 = vld1q_f32(bk);                                      \
+    const float32x4_t b1 = vld1q_f32(bk + 4u);                                 \
+    const float32x4_t b2 = vld1q_f32(bk + 8u);                                 \
+    s00 = vfmaq_laneq_f32(s00, b0, av0, IDX);                                  \
+    s01 = vfmaq_laneq_f32(s01, b1, av0, IDX);                                  \
+    s02 = vfmaq_laneq_f32(s02, b2, av0, IDX);                                  \
+    s10 = vfmaq_laneq_f32(s10, b0, av1, IDX);                                  \
+    s11 = vfmaq_laneq_f32(s11, b1, av1, IDX);                                  \
+    s12 = vfmaq_laneq_f32(s12, b2, av1, IDX);                                  \
+    s20 = vfmaq_laneq_f32(s20, b0, av2, IDX);                                  \
+    s21 = vfmaq_laneq_f32(s21, b1, av2, IDX);                                  \
+    s22 = vfmaq_laneq_f32(s22, b2, av2, IDX);                                  \
+    s30 = vfmaq_laneq_f32(s30, b0, av3, IDX);                                  \
+    s31 = vfmaq_laneq_f32(s31, b1, av3, IDX);                                  \
+    s32 = vfmaq_laneq_f32(s32, b2, av3, IDX);                                  \
+} while (0)
+                NN4X12_STEP(0);
+                NN4X12_STEP(1);
+                NN4X12_STEP(2);
+                NN4X12_STEP(3);
+#undef NN4X12_STEP
+            }
+            for (; k < K; k++) {
                 const float *bk = B + (size_t)k * ldb + j;
                 const float32x4_t b0 = vld1q_f32(bk);
                 const float32x4_t b1 = vld1q_f32(bk + 4u);
-                const float32x4_t v0 = vdupq_n_f32(alpha * a0[k]);
-                const float32x4_t v1 = vdupq_n_f32(alpha * a1[k]);
-                const float32x4_t v2 = vdupq_n_f32(alpha * a2[k]);
-                const float32x4_t v3 = vdupq_n_f32(alpha * a3[k]);
-                s00 = vfmaq_f32(s00, v0, b0);
-                s01 = vfmaq_f32(s01, v0, b1);
-                s10 = vfmaq_f32(s10, v1, b0);
-                s11 = vfmaq_f32(s11, v1, b1);
-                s20 = vfmaq_f32(s20, v2, b0);
-                s21 = vfmaq_f32(s21, v2, b1);
-                s30 = vfmaq_f32(s30, v3, b0);
-                s31 = vfmaq_f32(s31, v3, b1);
+                const float32x4_t b2 = vld1q_f32(bk + 8u);
+                const float32x4_t v0 = vdupq_n_f32(a0[k]);
+                const float32x4_t v1 = vdupq_n_f32(a1[k]);
+                const float32x4_t v2 = vdupq_n_f32(a2[k]);
+                const float32x4_t v3 = vdupq_n_f32(a3[k]);
+                s00 = vfmaq_f32(s00, v0, b0); s01 = vfmaq_f32(s01, v0, b1); s02 = vfmaq_f32(s02, v0, b2);
+                s10 = vfmaq_f32(s10, v1, b0); s11 = vfmaq_f32(s11, v1, b1); s12 = vfmaq_f32(s12, v1, b2);
+                s20 = vfmaq_f32(s20, v2, b0); s21 = vfmaq_f32(s21, v2, b1); s22 = vfmaq_f32(s22, v2, b2);
+                s30 = vfmaq_f32(s30, v3, b0); s31 = vfmaq_f32(s31, v3, b1); s32 = vfmaq_f32(s32, v3, b2);
             }
-            vst1q_f32(c0 + j, s00);
-            vst1q_f32(c0 + j + 4u, s01);
-            vst1q_f32(c1 + j, s10);
-            vst1q_f32(c1 + j + 4u, s11);
-            vst1q_f32(c2 + j, s20);
-            vst1q_f32(c2 + j + 4u, s21);
-            vst1q_f32(c3 + j, s30);
-            vst1q_f32(c3 + j + 4u, s31);
+#define STORE_V(PTR, S) do {                                                   \
+    float32x4_t res = a_one ? (S) : vmulq_f32(valpha, (S));                    \
+    if (b_one) res = vaddq_f32(res, vld1q_f32(PTR));                           \
+    else if (!b_zero) res = vfmaq_f32(res, vbeta, vld1q_f32(PTR));             \
+    vst1q_f32((PTR), res);                                                     \
+} while (0)
+            STORE_V(c0 + j, s00); STORE_V(c0 + j + 4u, s01); STORE_V(c0 + j + 8u, s02);
+            STORE_V(c1 + j, s10); STORE_V(c1 + j + 4u, s11); STORE_V(c1 + j + 8u, s12);
+            STORE_V(c2 + j, s20); STORE_V(c2 + j + 4u, s21); STORE_V(c2 + j + 8u, s22);
+            STORE_V(c3 + j, s30); STORE_V(c3 + j + 4u, s31); STORE_V(c3 + j + 8u, s32);
+        }
+        for (; j + 4u <= N; j += 4u) {
+            float32x4_t s0 = vdupq_n_f32(0.0f), s1 = vdupq_n_f32(0.0f);
+            float32x4_t s2 = vdupq_n_f32(0.0f), s3 = vdupq_n_f32(0.0f);
+            for (uint32_t k = 0u; k < K; k++) {
+                const float32x4_t b0 = vld1q_f32(B + (size_t)k * ldb + j);
+                s0 = vfmaq_f32(s0, vdupq_n_f32(a0[k]), b0);
+                s1 = vfmaq_f32(s1, vdupq_n_f32(a1[k]), b0);
+                s2 = vfmaq_f32(s2, vdupq_n_f32(a2[k]), b0);
+                s3 = vfmaq_f32(s3, vdupq_n_f32(a3[k]), b0);
+            }
+            STORE_V(c0 + j, s0); STORE_V(c1 + j, s1);
+            STORE_V(c2 + j, s2); STORE_V(c3 + j, s3);
         }
         for (; j < N; j++) {
-            float s0 = c0[j], s1 = c1[j], s2 = c2[j], s3 = c3[j];
+            float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
             for (uint32_t k = 0u; k < K; k++) {
                 const float bkj = B[(size_t)k * ldb + j];
-                s0 += alpha * a0[k] * bkj;
-                s1 += alpha * a1[k] * bkj;
-                s2 += alpha * a2[k] * bkj;
-                s3 += alpha * a3[k] * bkj;
+                s0 += a0[k] * bkj; s1 += a1[k] * bkj;
+                s2 += a2[k] * bkj; s3 += a3[k] * bkj;
             }
-            c0[j] = s0;
-            c1[j] = s1;
-            c2[j] = s2;
-            c3[j] = s3;
+            c0[j] = (b_zero ? 0.0f : beta * c0[j]) + alpha * s0;
+            c1[j] = (b_zero ? 0.0f : beta * c1[j]) + alpha * s1;
+            c2[j] = (b_zero ? 0.0f : beta * c2[j]) + alpha * s2;
+            c3[j] = (b_zero ? 0.0f : beta * c3[j]) + alpha * s3;
         }
     }
     for (; i < M; i++) {
         const float *ai = A + (size_t)i * lda;
         float *ci = C + (size_t)i * ldc;
+        if (b_zero) {
+            memset(ci, 0, (size_t)N * sizeof(float));
+        } else if (!b_one) {
+            uint32_t j = 0u;
+            for (; j + 4u <= N; j += 4u) {
+                vst1q_f32(ci + j, vmulq_f32(vld1q_f32(ci + j), vbeta));
+            }
+            for (; j < N; j++) ci[j] *= beta;
+        }
         for (uint32_t k = 0u; k < K; k++) {
             const float a = alpha * ai[k];
             const float *bk = B + (size_t)k * ldb;
@@ -625,53 +666,100 @@ static void neon_gemm_nn_f32(uint32_t M, uint32_t N, uint32_t K, float alpha,
             for (; j < N; j++) ci[j] += a * bk[j];
         }
     }
+#undef STORE_V
 }
 
 // C[M, N] = beta * C + alpha * A^T[M, K] * B[K, N] (A is [K, M])
+// Register-blocked 4x12 microkernel: keeps all C accumulators in registers across K!
 static void neon_gemm_tn_f32(uint32_t M, uint32_t N, uint32_t K, float alpha,
                              const float *A, uint32_t lda, const float *B,
                              uint32_t ldb, float beta, float *C, uint32_t ldc)
 {
-    for (uint32_t i = 0u; i < M; i++) {
-        float *ci = C + (size_t)i * ldc;
-        if (beta == 0.0f) {
-            memset(ci, 0, (size_t)N * sizeof(float));
-        } else if (beta != 1.0f) {
-            for (uint32_t j = 0u; j < N; j++) ci[j] *= beta;
+    const int a_one = (alpha == 1.0f);
+    const int b_zero = (beta == 0.0f);
+    const int b_one = (beta == 1.0f);
+    const float32x4_t valpha = vdupq_n_f32(alpha);
+    const float32x4_t vbeta = vdupq_n_f32(beta);
+#define STORE_V(PTR, S) do {                                                   \
+    float32x4_t res = a_one ? (S) : vmulq_f32(valpha, (S));                    \
+    if (b_one) res = vaddq_f32(res, vld1q_f32(PTR));                           \
+    else if (!b_zero) res = vfmaq_f32(res, vbeta, vld1q_f32(PTR));             \
+    vst1q_f32((PTR), res);                                                     \
+} while (0)
+    uint32_t i = 0u;
+    for (; i + 4u <= M; i += 4u) {
+        float *c0 = C + (size_t)(i + 0u) * ldc;
+        float *c1 = C + (size_t)(i + 1u) * ldc;
+        float *c2 = C + (size_t)(i + 2u) * ldc;
+        float *c3 = C + (size_t)(i + 3u) * ldc;
+        uint32_t j = 0u;
+        for (; j + 12u <= N; j += 12u) {
+            float32x4_t s00 = vdupq_n_f32(0.0f), s01 = vdupq_n_f32(0.0f), s02 = vdupq_n_f32(0.0f);
+            float32x4_t s10 = vdupq_n_f32(0.0f), s11 = vdupq_n_f32(0.0f), s12 = vdupq_n_f32(0.0f);
+            float32x4_t s20 = vdupq_n_f32(0.0f), s21 = vdupq_n_f32(0.0f), s22 = vdupq_n_f32(0.0f);
+            float32x4_t s30 = vdupq_n_f32(0.0f), s31 = vdupq_n_f32(0.0f), s32 = vdupq_n_f32(0.0f);
+            for (uint32_t k = 0u; k < K; k++) {
+                const float32x4_t av = vld1q_f32(A + (size_t)k * lda + i);
+                const float *bk = B + (size_t)k * ldb + j;
+                const float32x4_t b0 = vld1q_f32(bk);
+                const float32x4_t b1 = vld1q_f32(bk + 4u);
+                const float32x4_t b2 = vld1q_f32(bk + 8u);
+                s00 = vfmaq_laneq_f32(s00, b0, av, 0);
+                s01 = vfmaq_laneq_f32(s01, b1, av, 0);
+                s02 = vfmaq_laneq_f32(s02, b2, av, 0);
+                s10 = vfmaq_laneq_f32(s10, b0, av, 1);
+                s11 = vfmaq_laneq_f32(s11, b1, av, 1);
+                s12 = vfmaq_laneq_f32(s12, b2, av, 1);
+                s20 = vfmaq_laneq_f32(s20, b0, av, 2);
+                s21 = vfmaq_laneq_f32(s21, b1, av, 2);
+                s22 = vfmaq_laneq_f32(s22, b2, av, 2);
+                s30 = vfmaq_laneq_f32(s30, b0, av, 3);
+                s31 = vfmaq_laneq_f32(s31, b1, av, 3);
+                s32 = vfmaq_laneq_f32(s32, b2, av, 3);
+            }
+            STORE_V(c0 + j, s00); STORE_V(c0 + j + 4u, s01); STORE_V(c0 + j + 8u, s02);
+            STORE_V(c1 + j, s10); STORE_V(c1 + j + 4u, s11); STORE_V(c1 + j + 8u, s12);
+            STORE_V(c2 + j, s20); STORE_V(c2 + j + 4u, s21); STORE_V(c2 + j + 8u, s22);
+            STORE_V(c3 + j, s30); STORE_V(c3 + j + 4u, s31); STORE_V(c3 + j + 8u, s32);
+        }
+        for (; j + 4u <= N; j += 4u) {
+            float32x4_t s0 = vdupq_n_f32(0.0f), s1 = vdupq_n_f32(0.0f);
+            float32x4_t s2 = vdupq_n_f32(0.0f), s3 = vdupq_n_f32(0.0f);
+            for (uint32_t k = 0u; k < K; k++) {
+                const float32x4_t av = vld1q_f32(A + (size_t)k * lda + i);
+                const float32x4_t b0 = vld1q_f32(B + (size_t)k * ldb + j);
+                s0 = vfmaq_laneq_f32(s0, b0, av, 0);
+                s1 = vfmaq_laneq_f32(s1, b0, av, 1);
+                s2 = vfmaq_laneq_f32(s2, b0, av, 2);
+                s3 = vfmaq_laneq_f32(s3, b0, av, 3);
+            }
+            STORE_V(c0 + j, s0); STORE_V(c1 + j, s1);
+            STORE_V(c2 + j, s2); STORE_V(c3 + j, s3);
+        }
+        for (; j < N; j++) {
+            float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+            for (uint32_t k = 0u; k < K; k++) {
+                const float *ak = A + (size_t)k * lda + i;
+                const float bkj = B[(size_t)k * ldb + j];
+                s0 += ak[0] * bkj; s1 += ak[1] * bkj;
+                s2 += ak[2] * bkj; s3 += ak[3] * bkj;
+            }
+            c0[j] = (b_zero ? 0.0f : beta * c0[j]) + alpha * s0;
+            c1[j] = (b_zero ? 0.0f : beta * c1[j]) + alpha * s1;
+            c2[j] = (b_zero ? 0.0f : beta * c2[j]) + alpha * s2;
+            c3[j] = (b_zero ? 0.0f : beta * c3[j]) + alpha * s3;
         }
     }
-    for (uint32_t k = 0u; k < K; k++) {
-        const float *ak = A + (size_t)k * lda;
-        const float *bk = B + (size_t)k * ldb;
-        uint32_t i = 0u;
-        for (; i + 4u <= M; i += 4u) {
-            const float32x4_t v0 = vdupq_n_f32(alpha * ak[i + 0u]);
-            const float32x4_t v1 = vdupq_n_f32(alpha * ak[i + 1u]);
-            const float32x4_t v2 = vdupq_n_f32(alpha * ak[i + 2u]);
-            const float32x4_t v3 = vdupq_n_f32(alpha * ak[i + 3u]);
-            float *c0 = C + (size_t)(i + 0u) * ldc;
-            float *c1 = C + (size_t)(i + 1u) * ldc;
-            float *c2 = C + (size_t)(i + 2u) * ldc;
-            float *c3 = C + (size_t)(i + 3u) * ldc;
-            uint32_t j = 0u;
-            for (; j + 4u <= N; j += 4u) {
-                const float32x4_t bv = vld1q_f32(bk + j);
-                vst1q_f32(c0 + j, vfmaq_f32(vld1q_f32(c0 + j), v0, bv));
-                vst1q_f32(c1 + j, vfmaq_f32(vld1q_f32(c1 + j), v1, bv));
-                vst1q_f32(c2 + j, vfmaq_f32(vld1q_f32(c2 + j), v2, bv));
-                vst1q_f32(c3 + j, vfmaq_f32(vld1q_f32(c3 + j), v3, bv));
-            }
-            for (; j < N; j++) {
-                const float b = bk[j];
-                c0[j] += alpha * ak[i + 0u] * b;
-                c1[j] += alpha * ak[i + 1u] * b;
-                c2[j] += alpha * ak[i + 2u] * b;
-                c3[j] += alpha * ak[i + 3u] * b;
-            }
+    for (; i < M; i++) {
+        float *ci = C + (size_t)i * ldc;
+        if (b_zero) {
+            memset(ci, 0, (size_t)N * sizeof(float));
+        } else if (!b_one) {
+            for (uint32_t j = 0u; j < N; j++) ci[j] *= beta;
         }
-        for (; i < M; i++) {
-            const float a = alpha * ak[i];
-            float *ci = C + (size_t)i * ldc;
+        for (uint32_t k = 0u; k < K; k++) {
+            const float a = alpha * A[(size_t)k * lda + i];
+            const float *bk = B + (size_t)k * ldb;
             uint32_t j = 0u;
             const float32x4_t va = vdupq_n_f32(a);
             for (; j + 4u <= N; j += 4u) {
@@ -681,14 +769,105 @@ static void neon_gemm_tn_f32(uint32_t M, uint32_t N, uint32_t K, float alpha,
             for (; j < N; j++) ci[j] += a * bk[j];
         }
     }
+#undef STORE_V
 }
 
 // C[M, N] = beta * C + alpha * A[M, K] * B^T[K, N] (B is [N, K])
+// Register-blocked 4x4 microkernel: reuses 4 rows of A against 4 rows of B!
 static void neon_gemm_nt_f32(uint32_t M, uint32_t N, uint32_t K, float alpha,
                              const float *A, uint32_t lda, const float *B,
                              uint32_t ldb, float beta, float *C, uint32_t ldc)
 {
-    for (uint32_t i = 0u; i < M; i++) {
+    const int a_one = (alpha == 1.0f);
+    const int b_zero = (beta == 0.0f);
+    const int b_one = (beta == 1.0f);
+    const float32x4_t valpha = vdupq_n_f32(alpha);
+    const float32x4_t vbeta = vdupq_n_f32(beta);
+    uint32_t i = 0u;
+    for (; i + 4u <= M; i += 4u) {
+        const float *a0 = A + (size_t)(i + 0u) * lda;
+        const float *a1 = A + (size_t)(i + 1u) * lda;
+        const float *a2 = A + (size_t)(i + 2u) * lda;
+        const float *a3 = A + (size_t)(i + 3u) * lda;
+        float *c0 = C + (size_t)(i + 0u) * ldc;
+        float *c1 = C + (size_t)(i + 1u) * ldc;
+        float *c2 = C + (size_t)(i + 2u) * ldc;
+        float *c3 = C + (size_t)(i + 3u) * ldc;
+        uint32_t j = 0u;
+        for (; j + 4u <= N; j += 4u) {
+            const float *b0 = B + (size_t)(j + 0u) * ldb;
+            const float *b1 = B + (size_t)(j + 1u) * ldb;
+            const float *b2 = B + (size_t)(j + 2u) * ldb;
+            const float *b3 = B + (size_t)(j + 3u) * ldb;
+            float32x4_t d00 = vdupq_n_f32(0.0f), d01 = vdupq_n_f32(0.0f), d02 = vdupq_n_f32(0.0f), d03 = vdupq_n_f32(0.0f);
+            float32x4_t d10 = vdupq_n_f32(0.0f), d11 = vdupq_n_f32(0.0f), d12 = vdupq_n_f32(0.0f), d13 = vdupq_n_f32(0.0f);
+            float32x4_t d20 = vdupq_n_f32(0.0f), d21 = vdupq_n_f32(0.0f), d22 = vdupq_n_f32(0.0f), d23 = vdupq_n_f32(0.0f);
+            float32x4_t d30 = vdupq_n_f32(0.0f), d31 = vdupq_n_f32(0.0f), d32 = vdupq_n_f32(0.0f), d33 = vdupq_n_f32(0.0f);
+            uint32_t k = 0u;
+            for (; k + 4u <= K; k += 4u) {
+                const float32x4_t va0 = vld1q_f32(a0 + k), va1 = vld1q_f32(a1 + k);
+                const float32x4_t va2 = vld1q_f32(a2 + k), va3 = vld1q_f32(a3 + k);
+                const float32x4_t vb0 = vld1q_f32(b0 + k), vb1 = vld1q_f32(b1 + k);
+                const float32x4_t vb2 = vld1q_f32(b2 + k), vb3 = vld1q_f32(b3 + k);
+                d00 = vfmaq_f32(d00, va0, vb0); d01 = vfmaq_f32(d01, va0, vb1); d02 = vfmaq_f32(d02, va0, vb2); d03 = vfmaq_f32(d03, va0, vb3);
+                d10 = vfmaq_f32(d10, va1, vb0); d11 = vfmaq_f32(d11, va1, vb1); d12 = vfmaq_f32(d12, va1, vb2); d13 = vfmaq_f32(d13, va1, vb3);
+                d20 = vfmaq_f32(d20, va2, vb0); d21 = vfmaq_f32(d21, va2, vb1); d22 = vfmaq_f32(d22, va2, vb2); d23 = vfmaq_f32(d23, va2, vb3);
+                d30 = vfmaq_f32(d30, va3, vb0); d31 = vfmaq_f32(d31, va3, vb1); d32 = vfmaq_f32(d32, va3, vb2); d33 = vfmaq_f32(d33, va3, vb3);
+            }
+            float32x4_t r0 = vpaddq_f32(vpaddq_f32(d00, d01), vpaddq_f32(d02, d03));
+            float32x4_t r1 = vpaddq_f32(vpaddq_f32(d10, d11), vpaddq_f32(d12, d13));
+            float32x4_t r2 = vpaddq_f32(vpaddq_f32(d20, d21), vpaddq_f32(d22, d23));
+            float32x4_t r3 = vpaddq_f32(vpaddq_f32(d30, d31), vpaddq_f32(d32, d33));
+            if (k < K) {
+                float t0[4] = {0}, t1[4] = {0}, t2[4] = {0}, t3[4] = {0};
+                for (; k < K; k++) {
+                    const float x0 = a0[k], x1 = a1[k], x2 = a2[k], x3 = a3[k];
+                    const float y0 = b0[k], y1 = b1[k], y2 = b2[k], y3 = b3[k];
+                    t0[0] += x0 * y0; t0[1] += x0 * y1; t0[2] += x0 * y2; t0[3] += x0 * y3;
+                    t1[0] += x1 * y0; t1[1] += x1 * y1; t1[2] += x1 * y2; t1[3] += x1 * y3;
+                    t2[0] += x2 * y0; t2[1] += x2 * y1; t2[2] += x2 * y2; t2[3] += x2 * y3;
+                    t3[0] += x3 * y0; t3[1] += x3 * y1; t3[2] += x3 * y2; t3[3] += x3 * y3;
+                }
+                r0 = vaddq_f32(r0, vld1q_f32(t0));
+                r1 = vaddq_f32(r1, vld1q_f32(t1));
+                r2 = vaddq_f32(r2, vld1q_f32(t2));
+                r3 = vaddq_f32(r3, vld1q_f32(t3));
+            }
+#define STORE_NT(PTR, R) do {                                                  \
+    float32x4_t res = a_one ? (R) : vmulq_f32(valpha, (R));                    \
+    if (b_one) res = vaddq_f32(res, vld1q_f32(PTR));                           \
+    else if (!b_zero) res = vfmaq_f32(res, vbeta, vld1q_f32(PTR));             \
+    vst1q_f32((PTR), res);                                                     \
+} while (0)
+            STORE_NT(c0 + j, r0); STORE_NT(c1 + j, r1);
+            STORE_NT(c2 + j, r2); STORE_NT(c3 + j, r3);
+#undef STORE_NT
+        }
+        for (; j < N; j++) {
+            const float *bj = B + (size_t)j * ldb;
+            float32x4_t s0 = vdupq_n_f32(0.0f), s1 = vdupq_n_f32(0.0f);
+            float32x4_t s2 = vdupq_n_f32(0.0f), s3 = vdupq_n_f32(0.0f);
+            uint32_t k = 0u;
+            for (; k + 4u <= K; k += 4u) {
+                const float32x4_t bv = vld1q_f32(bj + k);
+                s0 = vfmaq_f32(s0, vld1q_f32(a0 + k), bv);
+                s1 = vfmaq_f32(s1, vld1q_f32(a1 + k), bv);
+                s2 = vfmaq_f32(s2, vld1q_f32(a2 + k), bv);
+                s3 = vfmaq_f32(s3, vld1q_f32(a3 + k), bv);
+            }
+            float d0 = vaddvq_f32(s0), d1 = vaddvq_f32(s1);
+            float d2 = vaddvq_f32(s2), d3 = vaddvq_f32(s3);
+            for (; k < K; k++) {
+                const float bv = bj[k];
+                d0 += a0[k] * bv; d1 += a1[k] * bv; d2 += a2[k] * bv; d3 += a3[k] * bv;
+            }
+            c0[j] = (b_zero ? 0.0f : beta * c0[j]) + alpha * d0;
+            c1[j] = (b_zero ? 0.0f : beta * c1[j]) + alpha * d1;
+            c2[j] = (b_zero ? 0.0f : beta * c2[j]) + alpha * d2;
+            c3[j] = (b_zero ? 0.0f : beta * c3[j]) + alpha * d3;
+        }
+    }
+    for (; i < M; i++) {
         const float *ai = A + (size_t)i * lda;
         float *ci = C + (size_t)i * ldc;
         uint32_t j = 0u;
@@ -711,15 +890,12 @@ static void neon_gemm_nt_f32(uint32_t M, uint32_t N, uint32_t K, float alpha,
             float d2 = vaddvq_f32(s2), d3 = vaddvq_f32(s3);
             for (; k < K; k++) {
                 const float av = ai[k];
-                d0 += av * b0[k];
-                d1 += av * b1[k];
-                d2 += av * b2[k];
-                d3 += av * b3[k];
+                d0 += av * b0[k]; d1 += av * b1[k]; d2 += av * b2[k]; d3 += av * b3[k];
             }
-            ci[j + 0u] = (beta == 0.0f ? 0.0f : beta * ci[j + 0u]) + alpha * d0;
-            ci[j + 1u] = (beta == 0.0f ? 0.0f : beta * ci[j + 1u]) + alpha * d1;
-            ci[j + 2u] = (beta == 0.0f ? 0.0f : beta * ci[j + 2u]) + alpha * d2;
-            ci[j + 3u] = (beta == 0.0f ? 0.0f : beta * ci[j + 3u]) + alpha * d3;
+            ci[j + 0u] = (b_zero ? 0.0f : beta * ci[j + 0u]) + alpha * d0;
+            ci[j + 1u] = (b_zero ? 0.0f : beta * ci[j + 1u]) + alpha * d1;
+            ci[j + 2u] = (b_zero ? 0.0f : beta * ci[j + 2u]) + alpha * d2;
+            ci[j + 3u] = (b_zero ? 0.0f : beta * ci[j + 3u]) + alpha * d3;
         }
         for (; j < N; j++) {
             const float *bj = B + (size_t)j * ldb;
@@ -730,21 +906,97 @@ static void neon_gemm_nt_f32(uint32_t M, uint32_t N, uint32_t K, float alpha,
             }
             float d = vaddvq_f32(s);
             for (; k < K; k++) d += ai[k] * bj[k];
-            ci[j] = (beta == 0.0f ? 0.0f : beta * ci[j]) + alpha * d;
+            ci[j] = (b_zero ? 0.0f : beta * ci[j]) + alpha * d;
         }
     }
 }
 
 // Complex interleaved {re, im}: C[M, N] = beta * C + A[M, K] * B[K, N]
+// Register-blocked 4x4 complex microkernel (8 NEON accumulators kept across K!).
 static void neon_cgemm_nn_f32(uint32_t M, uint32_t N, uint32_t K,
                               const float *A, uint32_t lda, const float *B,
                               uint32_t ldb, float beta, float *C, uint32_t ldc)
 {
-    for (uint32_t i = 0u; i < M; i++) {
+    const int b_zero = (beta == 0.0f), b_one = (beta == 1.0f);
+    const float32x4_t vbeta = vdupq_n_f32(beta);
+    uint32_t i = 0u;
+    for (; i + 4u <= M; i += 4u) {
+        const float *a0 = A + (size_t)(i + 0u) * lda * 2u;
+        const float *a1 = A + (size_t)(i + 1u) * lda * 2u;
+        const float *a2 = A + (size_t)(i + 2u) * lda * 2u;
+        const float *a3 = A + (size_t)(i + 3u) * lda * 2u;
+        float *c0 = C + (size_t)(i + 0u) * ldc * 2u;
+        float *c1 = C + (size_t)(i + 1u) * ldc * 2u;
+        float *c2 = C + (size_t)(i + 2u) * ldc * 2u;
+        float *c3 = C + (size_t)(i + 3u) * ldc * 2u;
+        uint32_t j = 0u;
+        for (; j + 4u <= N; j += 4u) {
+            float32x4_t r0 = vdupq_n_f32(0.0f), m0 = vdupq_n_f32(0.0f);
+            float32x4_t r1 = vdupq_n_f32(0.0f), m1 = vdupq_n_f32(0.0f);
+            float32x4_t r2 = vdupq_n_f32(0.0f), m2 = vdupq_n_f32(0.0f);
+            float32x4_t r3 = vdupq_n_f32(0.0f), m3 = vdupq_n_f32(0.0f);
+            for (uint32_t k = 0u; k < K; k++) {
+                const float32x4x2_t bv = vld2q_f32(B + ((size_t)k * ldb + j) * 2u);
+                const float32x4_t ar0 = vdupq_n_f32(a0[2u * k]), ai0 = vdupq_n_f32(a0[2u * k + 1u]);
+                const float32x4_t ar1 = vdupq_n_f32(a1[2u * k]), ai1 = vdupq_n_f32(a1[2u * k + 1u]);
+                const float32x4_t ar2 = vdupq_n_f32(a2[2u * k]), ai2 = vdupq_n_f32(a2[2u * k + 1u]);
+                const float32x4_t ar3 = vdupq_n_f32(a3[2u * k]), ai3 = vdupq_n_f32(a3[2u * k + 1u]);
+                r0 = vfmaq_f32(r0, ar0, bv.val[0]); r0 = vfmsq_f32(r0, ai0, bv.val[1]);
+                m0 = vfmaq_f32(m0, ar0, bv.val[1]); m0 = vfmaq_f32(m0, ai0, bv.val[0]);
+                r1 = vfmaq_f32(r1, ar1, bv.val[0]); r1 = vfmsq_f32(r1, ai1, bv.val[1]);
+                m1 = vfmaq_f32(m1, ar1, bv.val[1]); m1 = vfmaq_f32(m1, ai1, bv.val[0]);
+                r2 = vfmaq_f32(r2, ar2, bv.val[0]); r2 = vfmsq_f32(r2, ai2, bv.val[1]);
+                m2 = vfmaq_f32(m2, ar2, bv.val[1]); m2 = vfmaq_f32(m2, ai2, bv.val[0]);
+                r3 = vfmaq_f32(r3, ar3, bv.val[0]); r3 = vfmsq_f32(r3, ai3, bv.val[1]);
+                m3 = vfmaq_f32(m3, ar3, bv.val[1]); m3 = vfmaq_f32(m3, ai3, bv.val[0]);
+            }
+#define STORE_CV(PTR, RV, MV) do {                                             \
+    float32x4x2_t out = {{(RV), (MV)}};                                        \
+    if (!b_zero) {                                                             \
+        float32x4x2_t old = vld2q_f32(PTR);                                    \
+        if (b_one) {                                                           \
+            out.val[0] = vaddq_f32(out.val[0], old.val[0]);                    \
+            out.val[1] = vaddq_f32(out.val[1], old.val[1]);                    \
+        } else {                                                               \
+            out.val[0] = vfmaq_f32(out.val[0], vbeta, old.val[0]);             \
+            out.val[1] = vfmaq_f32(out.val[1], vbeta, old.val[1]);             \
+        }                                                                      \
+    }                                                                          \
+    vst2q_f32((PTR), out);                                                     \
+} while (0)
+            STORE_CV(c0 + 2u * j, r0, m0); STORE_CV(c1 + 2u * j, r1, m1);
+            STORE_CV(c2 + 2u * j, r2, m2); STORE_CV(c3 + 2u * j, r3, m3);
+        }
+        for (; j < N; j++) {
+            float sr0 = 0.0f, sm0 = 0.0f, sr1 = 0.0f, sm1 = 0.0f;
+            float sr2 = 0.0f, sm2 = 0.0f, sr3 = 0.0f, sm3 = 0.0f;
+            for (uint32_t k = 0u; k < K; k++) {
+                const float br = B[((size_t)k * ldb + j) * 2u];
+                const float bm = B[((size_t)k * ldb + j) * 2u + 1u];
+                sr0 += a0[2u * k] * br - a0[2u * k + 1u] * bm;
+                sm0 += a0[2u * k] * bm + a0[2u * k + 1u] * br;
+                sr1 += a1[2u * k] * br - a1[2u * k + 1u] * bm;
+                sm1 += a1[2u * k] * bm + a1[2u * k + 1u] * br;
+                sr2 += a2[2u * k] * br - a2[2u * k + 1u] * bm;
+                sm2 += a2[2u * k] * bm + a2[2u * k + 1u] * br;
+                sr3 += a3[2u * k] * br - a3[2u * k + 1u] * bm;
+                sm3 += a3[2u * k] * bm + a3[2u * k + 1u] * br;
+            }
+            c0[2u * j] = (b_zero ? 0.0f : beta * c0[2u * j]) + sr0;
+            c0[2u * j + 1u] = (b_zero ? 0.0f : beta * c0[2u * j + 1u]) + sm0;
+            c1[2u * j] = (b_zero ? 0.0f : beta * c1[2u * j]) + sr1;
+            c1[2u * j + 1u] = (b_zero ? 0.0f : beta * c1[2u * j + 1u]) + sm1;
+            c2[2u * j] = (b_zero ? 0.0f : beta * c2[2u * j]) + sr2;
+            c2[2u * j + 1u] = (b_zero ? 0.0f : beta * c2[2u * j + 1u]) + sm2;
+            c3[2u * j] = (b_zero ? 0.0f : beta * c3[2u * j]) + sr3;
+            c3[2u * j + 1u] = (b_zero ? 0.0f : beta * c3[2u * j + 1u]) + sm3;
+        }
+    }
+    for (; i < M; i++) {
         float *ci = C + (size_t)i * ldc * 2u;
-        if (beta == 0.0f) {
+        if (b_zero) {
             memset(ci, 0, (size_t)N * 2u * sizeof(float));
-        } else if (beta != 1.0f) {
+        } else if (!b_one) {
             for (uint32_t j = 0u; j < 2u * N; j++) ci[j] *= beta;
         }
         const float *ai = A + (size_t)i * lda * 2u;
@@ -752,8 +1004,7 @@ static void neon_cgemm_nn_f32(uint32_t M, uint32_t N, uint32_t K,
             const float ar = ai[2u * k], am = ai[2u * k + 1u];
             const float *bk = B + (size_t)k * ldb * 2u;
             uint32_t j = 0u;
-            const float32x4_t var = vdupq_n_f32(ar);
-            const float32x4_t vam = vdupq_n_f32(am);
+            const float32x4_t var = vdupq_n_f32(ar), vam = vdupq_n_f32(am);
             for (; j + 4u <= N; j += 4u) {
                 float32x4x2_t b = vld2q_f32(bk + 2u * j);
                 float32x4x2_t c = vld2q_f32(ci + 2u * j);
@@ -770,6 +1021,7 @@ static void neon_cgemm_nn_f32(uint32_t M, uint32_t N, uint32_t K,
             }
         }
     }
+#undef STORE_CV
 }
 
 // Complex interleaved: C[M, N] = beta * C + A^H[M, K] * B[K, N] (A is [K, M])
@@ -777,23 +1029,93 @@ static void neon_cgemm_hn_f32(uint32_t M, uint32_t N, uint32_t K,
                               const float *A, uint32_t lda, const float *B,
                               uint32_t ldb, float beta, float *C, uint32_t ldc)
 {
-    for (uint32_t i = 0u; i < M; i++) {
-        float *ci = C + (size_t)i * ldc * 2u;
-        if (beta == 0.0f) {
-            memset(ci, 0, (size_t)N * 2u * sizeof(float));
-        } else if (beta != 1.0f) {
-            for (uint32_t j = 0u; j < 2u * N; j++) ci[j] *= beta;
+    const int b_zero = (beta == 0.0f), b_one = (beta == 1.0f);
+    const float32x4_t vbeta = vdupq_n_f32(beta);
+    uint32_t i = 0u;
+    for (; i + 4u <= M; i += 4u) {
+        float *c0 = C + (size_t)(i + 0u) * ldc * 2u;
+        float *c1 = C + (size_t)(i + 1u) * ldc * 2u;
+        float *c2 = C + (size_t)(i + 2u) * ldc * 2u;
+        float *c3 = C + (size_t)(i + 3u) * ldc * 2u;
+        uint32_t j = 0u;
+        for (; j + 4u <= N; j += 4u) {
+            float32x4_t r0 = vdupq_n_f32(0.0f), m0 = vdupq_n_f32(0.0f);
+            float32x4_t r1 = vdupq_n_f32(0.0f), m1 = vdupq_n_f32(0.0f);
+            float32x4_t r2 = vdupq_n_f32(0.0f), m2 = vdupq_n_f32(0.0f);
+            float32x4_t r3 = vdupq_n_f32(0.0f), m3 = vdupq_n_f32(0.0f);
+            for (uint32_t k = 0u; k < K; k++) {
+                const float32x4x2_t av = vld2q_f32(A + ((size_t)k * lda + i) * 2u);
+                const float32x4x2_t bv = vld2q_f32(B + ((size_t)k * ldb + j) * 2u);
+                r0 = vfmaq_laneq_f32(r0, bv.val[0], av.val[0], 0);
+                r0 = vfmaq_laneq_f32(r0, bv.val[1], av.val[1], 0);
+                m0 = vfmaq_laneq_f32(m0, bv.val[1], av.val[0], 0);
+                m0 = vfmsq_laneq_f32(m0, bv.val[0], av.val[1], 0);
+                r1 = vfmaq_laneq_f32(r1, bv.val[0], av.val[0], 1);
+                r1 = vfmaq_laneq_f32(r1, bv.val[1], av.val[1], 1);
+                m1 = vfmaq_laneq_f32(m1, bv.val[1], av.val[0], 1);
+                m1 = vfmsq_laneq_f32(m1, bv.val[0], av.val[1], 1);
+                r2 = vfmaq_laneq_f32(r2, bv.val[0], av.val[0], 2);
+                r2 = vfmaq_laneq_f32(r2, bv.val[1], av.val[1], 2);
+                m2 = vfmaq_laneq_f32(m2, bv.val[1], av.val[0], 2);
+                m2 = vfmsq_laneq_f32(m2, bv.val[0], av.val[1], 2);
+                r3 = vfmaq_laneq_f32(r3, bv.val[0], av.val[0], 3);
+                r3 = vfmaq_laneq_f32(r3, bv.val[1], av.val[1], 3);
+                m3 = vfmaq_laneq_f32(m3, bv.val[1], av.val[0], 3);
+                m3 = vfmsq_laneq_f32(m3, bv.val[0], av.val[1], 3);
+            }
+#define STORE_CV(PTR, RV, MV) do {                                             \
+    float32x4x2_t out = {{(RV), (MV)}};                                        \
+    if (!b_zero) {                                                             \
+        float32x4x2_t old = vld2q_f32(PTR);                                    \
+        if (b_one) {                                                           \
+            out.val[0] = vaddq_f32(out.val[0], old.val[0]);                    \
+            out.val[1] = vaddq_f32(out.val[1], old.val[1]);                    \
+        } else {                                                               \
+            out.val[0] = vfmaq_f32(out.val[0], vbeta, old.val[0]);             \
+            out.val[1] = vfmaq_f32(out.val[1], vbeta, old.val[1]);             \
+        }                                                                      \
+    }                                                                          \
+    vst2q_f32((PTR), out);                                                     \
+} while (0)
+            STORE_CV(c0 + 2u * j, r0, m0); STORE_CV(c1 + 2u * j, r1, m1);
+            STORE_CV(c2 + 2u * j, r2, m2); STORE_CV(c3 + 2u * j, r3, m3);
+#undef STORE_CV
+        }
+        for (; j < N; j++) {
+            float sr0 = 0.0f, sm0 = 0.0f, sr1 = 0.0f, sm1 = 0.0f;
+            float sr2 = 0.0f, sm2 = 0.0f, sr3 = 0.0f, sm3 = 0.0f;
+            for (uint32_t k = 0u; k < K; k++) {
+                const float *ak = A + ((size_t)k * lda + i) * 2u;
+                const float br = B[((size_t)k * ldb + j) * 2u];
+                const float bm = B[((size_t)k * ldb + j) * 2u + 1u];
+                sr0 += ak[0] * br + ak[1] * bm; sm0 += ak[0] * bm - ak[1] * br;
+                sr1 += ak[2] * br + ak[3] * bm; sm1 += ak[2] * bm - ak[3] * br;
+                sr2 += ak[4] * br + ak[5] * bm; sm2 += ak[4] * bm - ak[5] * br;
+                sr3 += ak[6] * br + ak[7] * bm; sm3 += ak[6] * bm - ak[7] * br;
+            }
+            c0[2u * j] = (b_zero ? 0.0f : beta * c0[2u * j]) + sr0;
+            c0[2u * j + 1u] = (b_zero ? 0.0f : beta * c0[2u * j + 1u]) + sm0;
+            c1[2u * j] = (b_zero ? 0.0f : beta * c1[2u * j]) + sr1;
+            c1[2u * j + 1u] = (b_zero ? 0.0f : beta * c1[2u * j + 1u]) + sm1;
+            c2[2u * j] = (b_zero ? 0.0f : beta * c2[2u * j]) + sr2;
+            c2[2u * j + 1u] = (b_zero ? 0.0f : beta * c2[2u * j + 1u]) + sm2;
+            c3[2u * j] = (b_zero ? 0.0f : beta * c3[2u * j]) + sr3;
+            c3[2u * j + 1u] = (b_zero ? 0.0f : beta * c3[2u * j + 1u]) + sm3;
         }
     }
-    for (uint32_t k = 0u; k < K; k++) {
-        const float *ak = A + (size_t)k * lda * 2u;
-        const float *bk = B + (size_t)k * ldb * 2u;
-        for (uint32_t i = 0u; i < M; i++) {
-            const float ar = ak[2u * i], am = -ak[2u * i + 1u];
-            float *ci = C + (size_t)i * ldc * 2u;
+    for (; i < M; i++) {
+        float *ci = C + (size_t)i * ldc * 2u;
+        if (b_zero) {
+            memset(ci, 0, (size_t)N * 2u * sizeof(float));
+        } else if (!b_one) {
+            for (uint32_t j = 0u; j < 2u * N; j++) ci[j] *= beta;
+        }
+        for (uint32_t k = 0u; k < K; k++) {
+            const float ar = A[((size_t)k * lda + i) * 2u];
+            const float am = -A[((size_t)k * lda + i) * 2u + 1u];
+            const float *bk = B + (size_t)k * ldb * 2u;
             uint32_t j = 0u;
-            const float32x4_t var = vdupq_n_f32(ar);
-            const float32x4_t vam = vdupq_n_f32(am);
+            const float32x4_t var = vdupq_n_f32(ar), vam = vdupq_n_f32(am);
             for (; j + 4u <= N; j += 4u) {
                 float32x4x2_t b = vld2q_f32(bk + 2u * j);
                 float32x4x2_t c = vld2q_f32(ci + 2u * j);
@@ -819,8 +1141,10 @@ static void neon_cgemm_hn_f32(uint32_t M, uint32_t N, uint32_t K,
 // Real thin Householder QR: A[m, n] (m >= n) -> Q[m, n], R[n, n] (non-neg diag).
 // Modifies A in-place to hold Q; writes R (zeroed lower triangle).
 // Scratch needs: n floats (tau) + m floats (v).
-static int householder_qr_f32(uint32_t m, uint32_t n, float *A, float *R,
-                              float *tau, float *v)
+// Row-major contiguous NEON rank-1 updates (zero column-strided inner loops).
+// Factor A[m, n] (m >= n) -> upper triangular R[n, n] and Householder reflectors in A + tau (skips Q build).
+static int householder_qr_factor_f32(uint32_t m, uint32_t n, float *A, float *R,
+                                     float *tau)
 {
     float sc = 0.0f;
     for (size_t i = 0u; i < (size_t)m * n; i++) {
@@ -830,12 +1154,24 @@ static int householder_qr_f32(uint32_t m, uint32_t n, float *A, float *R,
     }
     memset(R, 0, (size_t)n * n * sizeof(float));
     if (sc == 0.0f) {
-        memset(A, 0, (size_t)m * n * sizeof(float));
-        for (uint32_t j = 0u; j < n; j++) A[(size_t)j * n + j] = 1.0f;
+        memset(tau, 0, (size_t)n * sizeof(float));
         return 1;
     }
-    for (size_t i = 0u; i < (size_t)m * n; i++) A[i] = A[i] / sc;
-
+    {
+        const size_t tot = (size_t)m * n;
+        const float inv_sc = 1.0f / sc;
+        if (isfinite(inv_sc) && inv_sc > 0.0f) {
+            const float32x4_t vis = vdupq_n_f32(inv_sc);
+            size_t i = 0u;
+            for (; i + 4u <= tot; i += 4u) {
+                vst1q_f32(A + i, vmulq_f32(vld1q_f32(A + i), vis));
+            }
+            for (; i < tot; i++) A[i] *= inv_sc;
+        } else {
+            for (size_t i = 0u; i < tot; i++) A[i] = A[i] / sc;
+        }
+    }
+    float w_tile[256];
     for (uint32_t k = 0u; k < n; k++) {
         float nrm2 = 0.0f;
         for (uint32_t i = k; i < m; i++) {
@@ -843,7 +1179,7 @@ static int householder_qr_f32(uint32_t m, uint32_t n, float *A, float *R,
             nrm2 += x * x;
         }
         const float nrm = sqrtf(nrm2);
-        if (nrm == 0.0f) {
+        if (nrm <= 1e-34f) {
             tau[k] = 0.0f;
             continue;
         }
@@ -859,15 +1195,52 @@ static int householder_qr_f32(uint32_t m, uint32_t n, float *A, float *R,
         }
         const float tk = 2.0f / v2;
         tau[k] = tk;
-        for (uint32_t j = k + 1u; j < n; j++) {
-            float dot = A[(size_t)k * n + j];
+        for (uint32_t j0 = k + 1u; j0 < n; j0 += 256u) {
+            const uint32_t jb = (n - j0 < 256u) ? (n - j0) : 256u;
+            float *ak = A + (size_t)k * n + j0;
+            memcpy(w_tile, ak, (size_t)jb * sizeof(float));
             for (uint32_t i = k + 1u; i < m; i++) {
-                dot += A[(size_t)i * n + k] * A[(size_t)i * n + j];
+                const float vi = A[(size_t)i * n + k];
+                if (vi == 0.0f) continue;
+                const float *ai = A + (size_t)i * n + j0;
+                const float32x4_t vv = vdupq_n_f32(vi);
+                uint32_t j = 0u;
+                for (; j + 8u <= jb; j += 8u) {
+                    vst1q_f32(w_tile + j, vfmaq_f32(vld1q_f32(w_tile + j), vv, vld1q_f32(ai + j)));
+                    vst1q_f32(w_tile + j + 4u, vfmaq_f32(vld1q_f32(w_tile + j + 4u), vv, vld1q_f32(ai + j + 4u)));
+                }
+                for (; j + 4u <= jb; j += 4u) {
+                    vst1q_f32(w_tile + j, vfmaq_f32(vld1q_f32(w_tile + j), vv, vld1q_f32(ai + j)));
+                }
+                for (; j < jb; j++) w_tile[j] += vi * ai[j];
             }
-            const float fac = tk * dot;
-            A[(size_t)k * n + j] -= fac;
+            {
+                const float32x4_t vtk = vdupq_n_f32(tk);
+                uint32_t j = 0u;
+                for (; j + 4u <= jb; j += 4u) {
+                    const float32x4_t wt = vmulq_f32(vld1q_f32(w_tile + j), vtk);
+                    vst1q_f32(w_tile + j, wt);
+                    vst1q_f32(ak + j, vsubq_f32(vld1q_f32(ak + j), wt));
+                }
+                for (; j < jb; j++) {
+                    w_tile[j] *= tk;
+                    ak[j] -= w_tile[j];
+                }
+            }
             for (uint32_t i = k + 1u; i < m; i++) {
-                A[(size_t)i * n + j] -= fac * A[(size_t)i * n + k];
+                const float vi = A[(size_t)i * n + k];
+                if (vi == 0.0f) continue;
+                float *ai = A + (size_t)i * n + j0;
+                const float32x4_t vv = vdupq_n_f32(vi);
+                uint32_t j = 0u;
+                for (; j + 8u <= jb; j += 8u) {
+                    vst1q_f32(ai + j, vfmsq_f32(vld1q_f32(ai + j), vv, vld1q_f32(w_tile + j)));
+                    vst1q_f32(ai + j + 4u, vfmsq_f32(vld1q_f32(ai + j + 4u), vv, vld1q_f32(w_tile + j + 4u)));
+                }
+                for (; j + 4u <= jb; j += 4u) {
+                    vst1q_f32(ai + j, vfmsq_f32(vld1q_f32(ai + j), vv, vld1q_f32(w_tile + j)));
+                }
+                for (; j < jb; j++) ai[j] -= vi * w_tile[j];
             }
         }
     }
@@ -876,7 +1249,197 @@ static int householder_qr_f32(uint32_t m, uint32_t n, float *A, float *R,
             R[(size_t)i * n + j] = A[(size_t)i * n + j] * sc;
         }
     }
-    // Accumulate thin Q in A (from k = n-1 down to 0).
+    return 1;
+}
+
+// Compute C[rk, m_q] = [C_init[rk, n_q], 0] * H_{n_q-1} * ... * H_0 in-place (row-major NEON).
+static void householder_apply_qt_right_f32(uint32_t rk, uint32_t m_q,
+                                           uint32_t n_q, const float *Qr,
+                                           const float *tau, float *C, float *v)
+{
+    for (int kk = (int)n_q - 1; kk >= 0; kk--) {
+        const uint32_t k = (uint32_t)kk;
+        const float tk = tau[k];
+        if (tk == 0.0f) continue;
+        const uint32_t len = m_q - (k + 1u);
+        for (uint32_t j = 0u; j < len; j++) {
+            v[j] = Qr[(size_t)(k + 1u + j) * n_q + k];
+        }
+        uint32_t r = 0u;
+        for (; r + 4u <= rk; r += 4u) {
+            float *c0 = C + (size_t)(r + 0u) * m_q + k;
+            float *c1 = C + (size_t)(r + 1u) * m_q + k;
+            float *c2 = C + (size_t)(r + 2u) * m_q + k;
+            float *c3 = C + (size_t)(r + 3u) * m_q + k;
+            float32x4_t a0 = vdupq_n_f32(0.0f), a1 = vdupq_n_f32(0.0f);
+            float32x4_t a2 = vdupq_n_f32(0.0f), a3 = vdupq_n_f32(0.0f);
+            uint32_t j = 0u;
+            for (; j + 4u <= len; j += 4u) {
+                const float32x4_t vv = vld1q_f32(v + j);
+                a0 = vfmaq_f32(a0, vld1q_f32(c0 + 1u + j), vv);
+                a1 = vfmaq_f32(a1, vld1q_f32(c1 + 1u + j), vv);
+                a2 = vfmaq_f32(a2, vld1q_f32(c2 + 1u + j), vv);
+                a3 = vfmaq_f32(a3, vld1q_f32(c3 + 1u + j), vv);
+            }
+            float d0 = c0[0] + vaddvq_f32(a0), d1 = c1[0] + vaddvq_f32(a1);
+            float d2 = c2[0] + vaddvq_f32(a2), d3 = c3[0] + vaddvq_f32(a3);
+            for (; j < len; j++) {
+                const float vj = v[j];
+                d0 += c0[1u + j] * vj;
+                d1 += c1[1u + j] * vj;
+                d2 += c2[1u + j] * vj;
+                d3 += c3[1u + j] * vj;
+            }
+            d0 *= tk; d1 *= tk; d2 *= tk; d3 *= tk;
+            c0[0] -= d0; c1[0] -= d1; c2[0] -= d2; c3[0] -= d3;
+            const float32x4_t f0 = vdupq_n_f32(d0), f1 = vdupq_n_f32(d1);
+            const float32x4_t f2 = vdupq_n_f32(d2), f3 = vdupq_n_f32(d3);
+            j = 0u;
+            for (; j + 4u <= len; j += 4u) {
+                const float32x4_t vv = vld1q_f32(v + j);
+                vst1q_f32(c0 + 1u + j, vfmsq_f32(vld1q_f32(c0 + 1u + j), f0, vv));
+                vst1q_f32(c1 + 1u + j, vfmsq_f32(vld1q_f32(c1 + 1u + j), f1, vv));
+                vst1q_f32(c2 + 1u + j, vfmsq_f32(vld1q_f32(c2 + 1u + j), f2, vv));
+                vst1q_f32(c3 + 1u + j, vfmsq_f32(vld1q_f32(c3 + 1u + j), f3, vv));
+            }
+            for (; j < len; j++) {
+                const float vj = v[j];
+                c0[1u + j] -= d0 * vj;
+                c1[1u + j] -= d1 * vj;
+                c2[1u + j] -= d2 * vj;
+                c3[1u + j] -= d3 * vj;
+            }
+        }
+        for (; r < rk; r++) {
+            float *cr = C + (size_t)r * m_q + k;
+            float32x4_t a0 = vdupq_n_f32(0.0f);
+            uint32_t j = 0u;
+            for (; j + 4u <= len; j += 4u) {
+                a0 = vfmaq_f32(a0, vld1q_f32(cr + 1u + j), vld1q_f32(v + j));
+            }
+            float d0 = cr[0] + vaddvq_f32(a0);
+            for (; j < len; j++) d0 += cr[1u + j] * v[j];
+            d0 *= tk;
+            cr[0] -= d0;
+            const float32x4_t f0 = vdupq_n_f32(d0);
+            j = 0u;
+            for (; j + 4u <= len; j += 4u) {
+                vst1q_f32(cr + 1u + j, vfmsq_f32(vld1q_f32(cr + 1u + j), f0, vld1q_f32(v + j)));
+            }
+            for (; j < len; j++) cr[1u + j] -= d0 * v[j];
+        }
+    }
+}
+
+static int householder_qr_f32(uint32_t m, uint32_t n, float *A, float *R,
+                              float *tau, float *v)
+{
+    float sc = 0.0f;
+    for (size_t i = 0u; i < (size_t)m * n; i++) {
+        if (!isfinite(A[i])) return 0;
+        const float a = fabsf(A[i]);
+        if (a > sc) sc = a;
+    }
+    memset(R, 0, (size_t)n * n * sizeof(float));
+    if (sc == 0.0f) {
+        memset(A, 0, (size_t)m * n * sizeof(float));
+        for (uint32_t j = 0u; j < n; j++) A[(size_t)j * n + j] = 1.0f;
+        return 1;
+    }
+    {
+        const size_t tot = (size_t)m * n;
+        const float inv_sc = 1.0f / sc;
+        if (isfinite(inv_sc) && inv_sc > 0.0f) {
+            const float32x4_t vis = vdupq_n_f32(inv_sc);
+            size_t i = 0u;
+            for (; i + 4u <= tot; i += 4u) {
+                vst1q_f32(A + i, vmulq_f32(vld1q_f32(A + i), vis));
+            }
+            for (; i < tot; i++) A[i] *= inv_sc;
+        } else {
+            for (size_t i = 0u; i < tot; i++) A[i] = A[i] / sc;
+        }
+    }
+
+    float w_tile[256];
+    for (uint32_t k = 0u; k < n; k++) {
+        float nrm2 = 0.0f;
+        for (uint32_t i = k; i < m; i++) {
+            const float x = A[(size_t)i * n + k];
+            nrm2 += x * x;
+        }
+        const float nrm = sqrtf(nrm2);
+        if (nrm <= 1e-34f) {
+            tau[k] = 0.0f;
+            continue;
+        }
+        const float x0 = A[(size_t)k * n + k];
+        const float alpha = (x0 >= 0.0f) ? -nrm : nrm;
+        const float v0 = x0 - alpha;
+        A[(size_t)k * n + k] = alpha;
+        float v2 = 1.0f;
+        for (uint32_t i = k + 1u; i < m; i++) {
+            const float vi = A[(size_t)i * n + k] / v0;
+            A[(size_t)i * n + k] = vi;
+            v2 += vi * vi;
+        }
+        const float tk = 2.0f / v2;
+        tau[k] = tk;
+        for (uint32_t j0 = k + 1u; j0 < n; j0 += 256u) {
+            const uint32_t jb = (n - j0 < 256u) ? (n - j0) : 256u;
+            float *ak = A + (size_t)k * n + j0;
+            memcpy(w_tile, ak, (size_t)jb * sizeof(float));
+            for (uint32_t i = k + 1u; i < m; i++) {
+                const float vi = A[(size_t)i * n + k];
+                if (vi == 0.0f) continue;
+                const float *ai = A + (size_t)i * n + j0;
+                const float32x4_t vv = vdupq_n_f32(vi);
+                uint32_t j = 0u;
+                for (; j + 8u <= jb; j += 8u) {
+                    vst1q_f32(w_tile + j, vfmaq_f32(vld1q_f32(w_tile + j), vv, vld1q_f32(ai + j)));
+                    vst1q_f32(w_tile + j + 4u, vfmaq_f32(vld1q_f32(w_tile + j + 4u), vv, vld1q_f32(ai + j + 4u)));
+                }
+                for (; j + 4u <= jb; j += 4u) {
+                    vst1q_f32(w_tile + j, vfmaq_f32(vld1q_f32(w_tile + j), vv, vld1q_f32(ai + j)));
+                }
+                for (; j < jb; j++) w_tile[j] += vi * ai[j];
+            }
+            {
+                const float32x4_t vtk = vdupq_n_f32(tk);
+                uint32_t j = 0u;
+                for (; j + 4u <= jb; j += 4u) {
+                    const float32x4_t wt = vmulq_f32(vld1q_f32(w_tile + j), vtk);
+                    vst1q_f32(w_tile + j, wt);
+                    vst1q_f32(ak + j, vsubq_f32(vld1q_f32(ak + j), wt));
+                }
+                for (; j < jb; j++) {
+                    w_tile[j] *= tk;
+                    ak[j] -= w_tile[j];
+                }
+            }
+            for (uint32_t i = k + 1u; i < m; i++) {
+                const float vi = A[(size_t)i * n + k];
+                if (vi == 0.0f) continue;
+                float *ai = A + (size_t)i * n + j0;
+                const float32x4_t vv = vdupq_n_f32(vi);
+                uint32_t j = 0u;
+                for (; j + 8u <= jb; j += 8u) {
+                    vst1q_f32(ai + j, vfmsq_f32(vld1q_f32(ai + j), vv, vld1q_f32(w_tile + j)));
+                    vst1q_f32(ai + j + 4u, vfmsq_f32(vld1q_f32(ai + j + 4u), vv, vld1q_f32(w_tile + j + 4u)));
+                }
+                for (; j + 4u <= jb; j += 4u) {
+                    vst1q_f32(ai + j, vfmsq_f32(vld1q_f32(ai + j), vv, vld1q_f32(w_tile + j)));
+                }
+                for (; j < jb; j++) ai[j] -= vi * w_tile[j];
+            }
+        }
+    }
+    for (uint32_t i = 0u; i < n; i++) {
+        for (uint32_t j = i; j < n; j++) {
+            R[(size_t)i * n + j] = A[(size_t)i * n + j] * sc;
+        }
+    }
+    // Accumulate thin Q in A (from k = n-1 down to 0) with row-major NEON.
     for (int kk = (int)n - 1; kk >= 0; kk--) {
         const uint32_t k = (uint32_t)kk;
         const float tk = tau[k];
@@ -886,14 +1449,52 @@ static int householder_qr_f32(uint32_t m, uint32_t n, float *A, float *R,
             A[(size_t)i * n + k] = (i == k) ? 1.0f : 0.0f;
         }
         if (tk != 0.0f) {
-            for (uint32_t j = k; j < n; j++) {
-                float dot = 0.0f;
-                for (uint32_t i = k; i < m; i++) {
-                    dot += v[i] * A[(size_t)i * n + j];
+            for (uint32_t j0 = k; j0 < n; j0 += 256u) {
+                const uint32_t jb = (n - j0 < 256u) ? (n - j0) : 256u;
+                float *ak = A + (size_t)k * n + j0;
+                memcpy(w_tile, ak, (size_t)jb * sizeof(float));
+                for (uint32_t i = k + 1u; i < m; i++) {
+                    const float vi = v[i];
+                    if (vi == 0.0f) continue;
+                    const float *ai = A + (size_t)i * n + j0;
+                    const float32x4_t vv = vdupq_n_f32(vi);
+                    uint32_t j = 0u;
+                    for (; j + 8u <= jb; j += 8u) {
+                        vst1q_f32(w_tile + j, vfmaq_f32(vld1q_f32(w_tile + j), vv, vld1q_f32(ai + j)));
+                        vst1q_f32(w_tile + j + 4u, vfmaq_f32(vld1q_f32(w_tile + j + 4u), vv, vld1q_f32(ai + j + 4u)));
+                    }
+                    for (; j + 4u <= jb; j += 4u) {
+                        vst1q_f32(w_tile + j, vfmaq_f32(vld1q_f32(w_tile + j), vv, vld1q_f32(ai + j)));
+                    }
+                    for (; j < jb; j++) w_tile[j] += vi * ai[j];
                 }
-                const float fac = tk * dot;
-                for (uint32_t i = k; i < m; i++) {
-                    A[(size_t)i * n + j] -= fac * v[i];
+                {
+                    const float32x4_t vtk = vdupq_n_f32(tk);
+                    uint32_t j = 0u;
+                    for (; j + 4u <= jb; j += 4u) {
+                        const float32x4_t wt = vmulq_f32(vld1q_f32(w_tile + j), vtk);
+                        vst1q_f32(w_tile + j, wt);
+                        vst1q_f32(ak + j, vsubq_f32(vld1q_f32(ak + j), wt));
+                    }
+                    for (; j < jb; j++) {
+                        w_tile[j] *= tk;
+                        ak[j] -= w_tile[j];
+                    }
+                }
+                for (uint32_t i = k + 1u; i < m; i++) {
+                    const float vi = v[i];
+                    if (vi == 0.0f) continue;
+                    float *ai = A + (size_t)i * n + j0;
+                    const float32x4_t vv = vdupq_n_f32(vi);
+                    uint32_t j = 0u;
+                    for (; j + 8u <= jb; j += 8u) {
+                        vst1q_f32(ai + j, vfmsq_f32(vld1q_f32(ai + j), vv, vld1q_f32(w_tile + j)));
+                        vst1q_f32(ai + j + 4u, vfmsq_f32(vld1q_f32(ai + j + 4u), vv, vld1q_f32(w_tile + j + 4u)));
+                    }
+                    for (; j + 4u <= jb; j += 4u) {
+                        vst1q_f32(ai + j, vfmsq_f32(vld1q_f32(ai + j), vv, vld1q_f32(w_tile + j)));
+                    }
+                    for (; j < jb; j++) ai[j] -= vi * w_tile[j];
                 }
             }
         }
@@ -928,12 +1529,36 @@ static inline void givens_f32(float a, float b, float *c, float *s, float *r)
     *r = rr;
 }
 
+static inline void neon_rot_rows_f32(float *r0, float *r1, uint32_t len,
+                                     float c, float s)
+{
+    uint32_t j = 0u;
+    const float32x4_t vc = vdupq_n_f32(c), vs = vdupq_n_f32(s);
+    for (; j + 8u <= len; j += 8u) {
+        const float32x4_t a0 = vld1q_f32(r0 + j), b0 = vld1q_f32(r1 + j);
+        const float32x4_t a1 = vld1q_f32(r0 + j + 4u), b1 = vld1q_f32(r1 + j + 4u);
+        vst1q_f32(r0 + j, vfmaq_f32(vmulq_f32(vc, a0), vs, b0));
+        vst1q_f32(r1 + j, vfmsq_f32(vmulq_f32(vc, b0), vs, a0));
+        vst1q_f32(r0 + j + 4u, vfmaq_f32(vmulq_f32(vc, a1), vs, b1));
+        vst1q_f32(r1 + j + 4u, vfmsq_f32(vmulq_f32(vc, b1), vs, a1));
+    }
+    for (; j + 4u <= len; j += 4u) {
+        const float32x4_t a0 = vld1q_f32(r0 + j), b0 = vld1q_f32(r1 + j);
+        vst1q_f32(r0 + j, vfmaq_f32(vmulq_f32(vc, a0), vs, b0));
+        vst1q_f32(r1 + j, vfmsq_f32(vmulq_f32(vc, b0), vs, a0));
+    }
+    for (; j < len; j++) {
+        const float v0 = r0[j], v1 = r1[j];
+        r0[j] = c * v0 + s * v1;
+        r1[j] = -s * v0 + c * v1;
+    }
+}
+
 // Implicit Golub-Kahan QR on real bidiagonal B (d[n], e[n-1]):
-// Updates U[m, n] (real or complex) and Vt[n, n] (real or complex) on right/left
-// so that U_in * B * Vt_in = U_out * diag(d_out) * Vt_out.
-// Here U is stored row-major [m, n] (cols rotated) and Vt row-major [n, n] (rows rotated).
-static void golub_kahan_bidiag_f32(uint32_t m, uint32_t n, float *d, float *e,
-                                   float *U, float *Vt, int cpx)
+// Updates Ut[n, m] (U^T row-major) and Vt[n, n] (row-major) via 100% contiguous
+// 8-wide NEON row rotations!
+static void golub_kahan_bidiag_ut_f32(uint32_t m, uint32_t n, float *d,
+                                      float *e, float *Ut, float *Vt, int cpx)
 {
     if (n <= 1u) return;
     float bmax = 0.0f;
@@ -943,6 +1568,8 @@ static void golub_kahan_bidiag_f32(uint32_t m, uint32_t n, float *d, float *e,
     }
     if (bmax == 0.0f) return;
 
+    const uint32_t nc_u = cpx ? 2u * m : m;
+    const uint32_t nc_v = cpx ? 2u * n : n;
     const uint32_t max_iter = 60u * n;
     uint32_t q = n - 1u;
     for (uint32_t iter = 0u; iter < max_iter && q > 0u; iter++) {
@@ -972,24 +1599,9 @@ static void golub_kahan_bidiag_f32(uint32_t m, uint32_t n, float *d, float *e,
                         f = -s * e[j];
                         e[j] = c * e[j];
                     }
-                    // Apply left rotation (k, j) to columns k, j of U:
-                    // [u_k', u_j'] = [u_k, u_j] * [c, s; -s, c] (wait: G^T on rows of B!)
-                    // Row j += s * row k -> col j' = c*u_j + s*u_k, col k' = c*u_k - s*u_j
-                    if (U != NULL) {
-                        const uint32_t str = cpx ? 2u * n : n;
-                        const uint32_t ck = cpx ? 2u * k : k;
-                        const uint32_t cj = cpx ? 2u * j : j;
-                        for (uint32_t row = 0u; row < m; row++) {
-                            float *ur = U + (size_t)row * str;
-                            const float uk0 = ur[ck], uj0 = ur[cj];
-                            ur[ck] = c * uk0 - s * uj0;
-                            ur[cj] = s * uk0 + c * uj0;
-                            if (cpx) {
-                                const float uk1 = ur[ck + 1u], uj1 = ur[cj + 1u];
-                                ur[ck + 1u] = c * uk1 - s * uj1;
-                                ur[cj + 1u] = s * uk1 + c * uj1;
-                            }
-                        }
+                    if (Ut != NULL) {
+                        neon_rot_rows_f32(Ut + (size_t)j * nc_u,
+                                          Ut + (size_t)k * nc_u, nc_u, c, s);
                     }
                 }
                 split_zero = 1;
@@ -1013,14 +1625,8 @@ static void golub_kahan_bidiag_f32(uint32_t m, uint32_t n, float *d, float *e,
                     e[j - 1u] = c * e[j - 1u];
                 }
                 if (Vt != NULL) {
-                    const uint32_t nc = cpx ? 2u * n : n;
-                    float *rj = Vt + (size_t)j * nc;
-                    float *rq = Vt + (size_t)q * nc;
-                    for (uint32_t col = 0u; col < nc; col++) {
-                        const float vj = rj[col], vq = rq[col];
-                        rj[col] = c * vj + s * vq;
-                        rq[col] = -s * vj + c * vq;
-                    }
+                    neon_rot_rows_f32(Vt + (size_t)j * nc_v,
+                                      Vt + (size_t)q * nc_v, nc_v, c, s);
                 }
             }
             continue;
@@ -1050,7 +1656,6 @@ static void golub_kahan_bidiag_f32(uint32_t m, uint32_t n, float *d, float *e,
         float z = adp * aep;
 
         for (uint32_t k = p; k < q; k++) {
-            // Right Givens to zero z (cols k, k+1 of B; rows k, k+1 of Vt).
             float c, s, r;
             givens_f32(y, z, &c, &s, &r);
             if (k > p) e[k - 1u] = r;
@@ -1060,24 +1665,9 @@ static void golub_kahan_bidiag_f32(uint32_t m, uint32_t n, float *d, float *e,
             const float bulge = s * dk1;
             const float n_dk1 = c * dk1;
             if (Vt != NULL) {
-                const uint32_t nc = cpx ? 2u * n : n;
-                float *rk = Vt + (size_t)k * nc;
-                float *rk1 = Vt + (size_t)(k + 1u) * nc;
-                uint32_t col = 0u;
-                const float32x4_t vc = vdupq_n_f32(c), vs = vdupq_n_f32(s);
-                for (; col + 4u <= nc; col += 4u) {
-                    const float32x4_t v0 = vld1q_f32(rk + col);
-                    const float32x4_t v1 = vld1q_f32(rk1 + col);
-                    vst1q_f32(rk + col, vfmaq_f32(vmulq_f32(vc, v0), vs, v1));
-                    vst1q_f32(rk1 + col, vfmsq_f32(vmulq_f32(vc, v1), vs, v0));
-                }
-                for (; col < nc; col++) {
-                    const float v0 = rk[col], v1 = rk1[col];
-                    rk[col] = c * v0 + s * v1;
-                    rk1[col] = -s * v0 + c * v1;
-                }
+                neon_rot_rows_f32(Vt + (size_t)k * nc_v,
+                                  Vt + (size_t)(k + 1u) * nc_v, nc_v, c, s);
             }
-            // Left Givens to zero bulge (rows k, k+1 of B; cols k, k+1 of U).
             givens_f32(n_dk, bulge, &c, &s, &r);
             d[k] = r;
             y = c * n_ek + s * n_dk1;
@@ -1088,21 +1678,9 @@ static void golub_kahan_bidiag_f32(uint32_t m, uint32_t n, float *d, float *e,
             } else {
                 e[k] = y;
             }
-            if (U != NULL) {
-                const uint32_t str = cpx ? 2u * n : n;
-                const uint32_t ck = cpx ? 2u * k : k;
-                const uint32_t ck1 = cpx ? 2u * (k + 1u) : (k + 1u);
-                for (uint32_t row = 0u; row < m; row++) {
-                    float *ur = U + (size_t)row * str;
-                    const float u0 = ur[ck], u1 = ur[ck1];
-                    ur[ck] = c * u0 + s * u1;
-                    ur[ck1] = -s * u0 + c * u1;
-                    if (cpx) {
-                        const float u0i = ur[ck + 1u], u1i = ur[ck1 + 1u];
-                        ur[ck + 1u] = c * u0i + s * u1i;
-                        ur[ck1 + 1u] = -s * u0i + c * u1i;
-                    }
-                }
+            if (Ut != NULL) {
+                neon_rot_rows_f32(Ut + (size_t)k * nc_u,
+                                  Ut + (size_t)(k + 1u) * nc_u, nc_u, c, s);
             }
         }
     }
@@ -1110,19 +1688,20 @@ static void golub_kahan_bidiag_f32(uint32_t m, uint32_t n, float *d, float *e,
 
 // Pure-baremetal thin real SVD: M[m, n] (m >= n) -> U[m, n], S[n], Vt[n, n].
 // Pre-scales M by L_inf via direct division so [FLT_MIN, FLT_MAX] never
-// overflows or underflows. S sorted descending >= 0, canonical column signs.
+// overflows or underflows. Uses contiguous row-major NEON + transposed Ut.
 // Scratch needs: m*n (A) + 4*n + m floats.
 static int thin_svd_real_f32(uint32_t m, uint32_t n, const float *M, float *U,
                              float *S, float *Vt, float *work)
 {
     float sc = 0.0f;
-    for (size_t i = 0u; i < (size_t)m * n; i++) {
+    const size_t mn = (size_t)m * n;
+    for (size_t i = 0u; i < mn; i++) {
         if (!isfinite(M[i])) return 0;
         const float a = fabsf(M[i]);
         if (a > sc) sc = a;
     }
     if (sc == 0.0f) {
-        memset(U, 0, (size_t)m * n * sizeof(float));
+        memset(U, 0, mn * sizeof(float));
         memset(Vt, 0, (size_t)n * n * sizeof(float));
         memset(S, 0, (size_t)n * sizeof(float));
         for (uint32_t i = 0u; i < n; i++) {
@@ -1133,26 +1712,38 @@ static int thin_svd_real_f32(uint32_t m, uint32_t n, const float *M, float *U,
     }
 
     float *A = work;
-    float *e = A + (size_t)m * n;
+    float *e = A + mn;
     float *tau_l = e + n;
     float *tau_r = tau_l + n;
-    float *vec = tau_r + n; // length max(m, n)
+    float *vec = tau_r + n;
 
-    for (size_t i = 0u; i < (size_t)m * n; i++) A[i] = M[i] / sc;
+    {
+        const float inv_sc = 1.0f / sc;
+        if (isfinite(inv_sc) && inv_sc > 0.0f) {
+            const float32x4_t vis = vdupq_n_f32(inv_sc);
+            size_t i = 0u;
+            for (; i + 4u <= mn; i += 4u) {
+                vst1q_f32(A + i, vmulq_f32(vld1q_f32(M + i), vis));
+            }
+            for (; i < mn; i++) A[i] = M[i] * inv_sc;
+        } else {
+            for (size_t i = 0u; i < mn; i++) A[i] = M[i] / sc;
+        }
+    }
     memset(e, 0, (size_t)n * sizeof(float));
     memset(tau_l, 0, (size_t)n * sizeof(float));
     memset(tau_r, 0, (size_t)n * sizeof(float));
 
-    // Householder bidiagonalization of A[m, n] (m >= n).
+    float w_tile[256];
+    // Householder bidiagonalization of A[m, n] (m >= n) with contiguous NEON.
     for (uint32_t k = 0u; k < n; k++) {
-        // Left reflector on column k, rows k..m-1.
         float nrm2 = 0.0f;
         for (uint32_t i = k; i < m; i++) {
             const float x = A[(size_t)i * n + k];
             nrm2 += x * x;
         }
         const float nrm = sqrtf(nrm2);
-        if (nrm > 0.0f) {
+        if (nrm > 1e-34f) {
             const float x0 = A[(size_t)k * n + k];
             const float alpha = (x0 >= 0.0f) ? -nrm : nrm;
             const float v0 = x0 - alpha;
@@ -1165,79 +1756,136 @@ static int thin_svd_real_f32(uint32_t m, uint32_t n, const float *M, float *U,
             }
             const float tk = 2.0f / v2;
             tau_l[k] = tk;
-            for (uint32_t j = k + 1u; j < n; j++) {
-                float dot = A[(size_t)k * n + j];
+            for (uint32_t j0 = k + 1u; j0 < n; j0 += 256u) {
+                const uint32_t jb = (n - j0 < 256u) ? (n - j0) : 256u;
+                float *ak = A + (size_t)k * n + j0;
+                memcpy(w_tile, ak, (size_t)jb * sizeof(float));
                 for (uint32_t i = k + 1u; i < m; i++) {
-                    dot += A[(size_t)i * n + k] * A[(size_t)i * n + j];
+                    const float vi = A[(size_t)i * n + k];
+                    if (vi == 0.0f) continue;
+                    const float *ai = A + (size_t)i * n + j0;
+                    const float32x4_t vv = vdupq_n_f32(vi);
+                    uint32_t j = 0u;
+                    for (; j + 8u <= jb; j += 8u) {
+                        vst1q_f32(w_tile + j, vfmaq_f32(vld1q_f32(w_tile + j), vv, vld1q_f32(ai + j)));
+                        vst1q_f32(w_tile + j + 4u, vfmaq_f32(vld1q_f32(w_tile + j + 4u), vv, vld1q_f32(ai + j + 4u)));
+                    }
+                    for (; j + 4u <= jb; j += 4u) {
+                        vst1q_f32(w_tile + j, vfmaq_f32(vld1q_f32(w_tile + j), vv, vld1q_f32(ai + j)));
+                    }
+                    for (; j < jb; j++) w_tile[j] += vi * ai[j];
                 }
-                const float fac = tk * dot;
-                A[(size_t)k * n + j] -= fac;
+                {
+                    const float32x4_t vtk = vdupq_n_f32(tk);
+                    uint32_t j = 0u;
+                    for (; j + 4u <= jb; j += 4u) {
+                        const float32x4_t wt = vmulq_f32(vld1q_f32(w_tile + j), vtk);
+                        vst1q_f32(w_tile + j, wt);
+                        vst1q_f32(ak + j, vsubq_f32(vld1q_f32(ak + j), wt));
+                    }
+                    for (; j < jb; j++) {
+                        w_tile[j] *= tk;
+                        ak[j] -= w_tile[j];
+                    }
+                }
                 for (uint32_t i = k + 1u; i < m; i++) {
-                    A[(size_t)i * n + j] -= fac * A[(size_t)i * n + k];
+                    const float vi = A[(size_t)i * n + k];
+                    if (vi == 0.0f) continue;
+                    float *ai = A + (size_t)i * n + j0;
+                    const float32x4_t vv = vdupq_n_f32(vi);
+                    uint32_t j = 0u;
+                    for (; j + 8u <= jb; j += 8u) {
+                        vst1q_f32(ai + j, vfmsq_f32(vld1q_f32(ai + j), vv, vld1q_f32(w_tile + j)));
+                        vst1q_f32(ai + j + 4u, vfmsq_f32(vld1q_f32(ai + j + 4u), vv, vld1q_f32(w_tile + j + 4u)));
+                    }
+                    for (; j + 4u <= jb; j += 4u) {
+                        vst1q_f32(ai + j, vfmsq_f32(vld1q_f32(ai + j), vv, vld1q_f32(w_tile + j)));
+                    }
+                    for (; j < jb; j++) ai[j] -= vi * w_tile[j];
                 }
             }
         } else {
             S[k] = 0.0f;
             tau_l[k] = 0.0f;
         }
-        // Right reflector on row k, cols k+1..n-1.
         if (k + 1u < n) {
+            float *rk = A + (size_t)k * n;
             float rn2 = 0.0f;
-            for (uint32_t j = k + 1u; j < n; j++) {
-                const float x = A[(size_t)k * n + j];
-                rn2 += x * x;
-            }
+            for (uint32_t j = k + 1u; j < n; j++) rn2 += rk[j] * rk[j];
             const float rn = sqrtf(rn2);
-            if (rn > 0.0f && k + 2u < n) {
-                const float x0 = A[(size_t)k * n + (k + 1u)];
+            if (rn > 1e-34f && k + 2u < n) {
+                const float x0 = rk[k + 1u];
                 const float alpha = (x0 >= 0.0f) ? -rn : rn;
                 const float v0 = x0 - alpha;
                 e[k] = alpha;
                 float v2 = 1.0f;
                 for (uint32_t j = k + 2u; j < n; j++) {
-                    const float vj = A[(size_t)k * n + j] / v0;
-                    A[(size_t)k * n + j] = vj;
+                    const float vj = rk[j] / v0;
+                    rk[j] = vj;
                     v2 += vj * vj;
                 }
                 const float tk = 2.0f / v2;
                 tau_r[k] = tk;
+                const uint32_t len = n - (k + 2u);
+                const float *vp = rk + (k + 2u);
                 for (uint32_t i = k + 1u; i < m; i++) {
                     float *ai = A + (size_t)i * n;
-                    float dot = ai[k + 1u];
-                    for (uint32_t j = k + 2u; j < n; j++) {
-                        dot += ai[j] * A[(size_t)k * n + j];
+                    float *ap = ai + (k + 2u);
+                    float32x4_t sd = vdupq_n_f32(0.0f);
+                    uint32_t j = 0u;
+                    for (; j + 4u <= len; j += 4u) {
+                        sd = vfmaq_f32(sd, vld1q_f32(ap + j), vld1q_f32(vp + j));
                     }
+                    float dot = ai[k + 1u] + vaddvq_f32(sd);
+                    for (; j < len; j++) dot += ap[j] * vp[j];
                     const float fac = tk * dot;
                     ai[k + 1u] -= fac;
-                    for (uint32_t j = k + 2u; j < n; j++) {
-                        ai[j] -= fac * A[(size_t)k * n + j];
+                    const float32x4_t vf = vdupq_n_f32(fac);
+                    j = 0u;
+                    for (; j + 4u <= len; j += 4u) {
+                        vst1q_f32(ap + j, vfmsq_f32(vld1q_f32(ap + j), vf, vld1q_f32(vp + j)));
                     }
+                    for (; j < len; j++) ap[j] -= fac * vp[j];
                 }
             } else {
-                e[k] = A[(size_t)k * n + (k + 1u)];
+                e[k] = rk[k + 1u];
                 tau_r[k] = 0.0f;
             }
         }
     }
 
-    // Accumulate U[m, n] = H_L0 ... H_L(n-1) * [I_n; 0].
-    memset(U, 0, (size_t)m * n * sizeof(float));
-    for (uint32_t i = 0u; i < n; i++) U[(size_t)i * n + i] = 1.0f;
+    // Accumulate Ut[n, m] (= U^T) directly inside buffer U with contiguous NEON!
+    float *Ut = U;
+    memset(Ut, 0, mn * sizeof(float));
+    for (uint32_t i = 0u; i < n; i++) Ut[(size_t)i * m + i] = 1.0f;
     for (int kk = (int)n - 1; kk >= 0; kk--) {
         const uint32_t k = (uint32_t)kk;
         const float tk = tau_l[k];
         if (tk == 0.0f) continue;
         vec[k] = 1.0f;
         for (uint32_t i = k + 1u; i < m; i++) vec[i] = A[(size_t)i * n + k];
-        for (uint32_t j = k; j < n; j++) {
-            float dot = 0.0f;
-            for (uint32_t i = k; i < m; i++) dot += vec[i] * U[(size_t)i * n + j];
+        const uint32_t len = m - k;
+        const float *vp = vec + k;
+        for (uint32_t i = k; i < n; i++) {
+            float *ui = Ut + (size_t)i * m + k;
+            float32x4_t sd = vdupq_n_f32(0.0f);
+            uint32_t j = 0u;
+            for (; j + 4u <= len; j += 4u) {
+                sd = vfmaq_f32(sd, vld1q_f32(ui + j), vld1q_f32(vp + j));
+            }
+            float dot = vaddvq_f32(sd);
+            for (; j < len; j++) dot += ui[j] * vp[j];
             const float fac = tk * dot;
-            for (uint32_t i = k; i < m; i++) U[(size_t)i * n + j] -= fac * vec[i];
+            const float32x4_t vf = vdupq_n_f32(fac);
+            j = 0u;
+            for (; j + 4u <= len; j += 4u) {
+                vst1q_f32(ui + j, vfmsq_f32(vld1q_f32(ui + j), vf, vld1q_f32(vp + j)));
+            }
+            for (; j < len; j++) ui[j] -= fac * vp[j];
         }
     }
 
-    // Accumulate Vt[n, n] = H_R(n-3) ... H_R0 (applied from right to rows of I).
+    // Accumulate Vt[n, n] with contiguous NEON!
     memset(Vt, 0, (size_t)n * n * sizeof(float));
     for (uint32_t i = 0u; i < n; i++) Vt[(size_t)i * n + i] = 1.0f;
     for (int kk = (int)n - 3; kk >= 0; kk--) {
@@ -1246,22 +1894,35 @@ static int thin_svd_real_f32(uint32_t m, uint32_t n, const float *M, float *U,
         if (tk == 0.0f) continue;
         vec[k + 1u] = 1.0f;
         for (uint32_t j = k + 2u; j < n; j++) vec[j] = A[(size_t)k * n + j];
+        const uint32_t len = n - (k + 1u);
+        const float *vp = vec + (k + 1u);
         for (uint32_t i = k + 1u; i < n; i++) {
-            float *vi = Vt + (size_t)i * n;
-            float dot = 0.0f;
-            for (uint32_t j = k + 1u; j < n; j++) dot += vi[j] * vec[j];
+            float *vi = Vt + (size_t)i * n + (k + 1u);
+            float32x4_t sd = vdupq_n_f32(0.0f);
+            uint32_t j = 0u;
+            for (; j + 4u <= len; j += 4u) {
+                sd = vfmaq_f32(sd, vld1q_f32(vi + j), vld1q_f32(vp + j));
+            }
+            float dot = vaddvq_f32(sd);
+            for (; j < len; j++) dot += vi[j] * vp[j];
             const float fac = tk * dot;
-            for (uint32_t j = k + 1u; j < n; j++) vi[j] -= fac * vec[j];
+            const float32x4_t vf = vdupq_n_f32(fac);
+            j = 0u;
+            for (; j + 4u <= len; j += 4u) {
+                vst1q_f32(vi + j, vfmsq_f32(vld1q_f32(vi + j), vf, vld1q_f32(vp + j)));
+            }
+            for (; j < len; j++) vi[j] -= fac * vp[j];
         }
     }
 
-    golub_kahan_bidiag_f32(m, n, S, e, U, Vt, 0);
+    golub_kahan_bidiag_ut_f32(m, n, S, e, Ut, Vt, 0);
 
-    // Non-negative singular values, rescale by sc, sort descending, canonical sign.
+    // Non-negative singular values, rescale by sc, sort descending, canonical sign (all row-contiguous!).
     for (uint32_t k = 0u; k < n; k++) {
         if (S[k] < 0.0f) {
             S[k] = -S[k];
-            for (uint32_t i = 0u; i < m; i++) U[(size_t)i * n + k] = -U[(size_t)i * n + k];
+            float *uk = Ut + (size_t)k * m;
+            for (uint32_t r = 0u; r < m; r++) uk[r] = -uk[r];
         }
         S[k] *= sc;
     }
@@ -1274,49 +1935,54 @@ static int thin_svd_real_f32(uint32_t m, uint32_t n, const float *M, float *U,
             const float ts = S[i];
             S[i] = S[best];
             S[best] = ts;
+            float *ui = Ut + (size_t)i * m, *ub = Ut + (size_t)best * m;
             for (uint32_t r = 0u; r < m; r++) {
-                const float tu = U[(size_t)r * n + i];
-                U[(size_t)r * n + i] = U[(size_t)r * n + best];
-                U[(size_t)r * n + best] = tu;
+                const float tu = ui[r]; ui[r] = ub[r]; ub[r] = tu;
             }
+            float *vi = Vt + (size_t)i * n, *vb = Vt + (size_t)best * n;
             for (uint32_t c = 0u; c < n; c++) {
-                const float tv = Vt[(size_t)i * n + c];
-                Vt[(size_t)i * n + c] = Vt[(size_t)best * n + c];
-                Vt[(size_t)best * n + c] = tv;
+                const float tv = vi[c]; vi[c] = vb[c]; vb[c] = tv;
             }
         }
-        // Canonical sign: largest-magnitude element in U[:, i] positive.
+        float *ui = Ut + (size_t)i * m;
         float mx = 0.0f;
         uint32_t mi = 0u;
         for (uint32_t r = 0u; r < m; r++) {
-            const float a = fabsf(U[(size_t)r * n + i]);
-            if (a > mx) {
-                mx = a;
-                mi = r;
-            }
+            const float a = fabsf(ui[r]);
+            if (a > mx) { mx = a; mi = r; }
         }
-        if (mx > 0.0f && U[(size_t)mi * n + i] < 0.0f) {
-            for (uint32_t r = 0u; r < m; r++) U[(size_t)r * n + i] = -U[(size_t)r * n + i];
-            for (uint32_t c = 0u; c < n; c++) Vt[(size_t)i * n + c] = -Vt[(size_t)i * n + c];
+        if (mx > 0.0f && ui[mi] < 0.0f) {
+            for (uint32_t r = 0u; r < m; r++) ui[r] = -ui[r];
+            float *vi = Vt + (size_t)i * n;
+            for (uint32_t c = 0u; c < n; c++) vi[c] = -vi[c];
         }
     }
+    // Transpose Ut[n, m] -> A[m, n] -> U[m, n].
+    for (uint32_t c = 0u; c < n; c++) {
+        const float *uc = Ut + (size_t)c * m;
+        for (uint32_t r = 0u; r < m; r++) A[(size_t)r * n + c] = uc[r];
+    }
+    memcpy(U, A, mn * sizeof(float));
     return 1;
 }
 
 // Pure-baremetal complex square/thin SVD: M[m, n] (m >= n, interleaved {re, im})
 // -> U[m, n], real S[n], Vh[n, n] (interleaved {re, im}) with M = U * diag(S) * Vh.
-// Scratch needs: 2*m*n (A) + 3*n + 2*max(m, n) floats.
+// Uses underflow-safe phase normalization, row-major NEON bidiagonalization, and
+// transposed Ut for contiguous 8-wide NEON Golub-Kahan rotations!
+// Scratch needs: 2*m*n (A) + 7*n + 2*max(m, n) floats.
 static int thin_svd_cpx_f32(uint32_t m, uint32_t n, const float *M, float *U,
                             float *S, float *Vh, float *work)
 {
     float sc = 0.0f;
-    for (size_t i = 0u; i < 2u * (size_t)m * n; i++) {
+    const size_t mn2 = 2u * (size_t)m * n;
+    for (size_t i = 0u; i < mn2; i++) {
         if (!isfinite(M[i])) return 0;
         const float a = fabsf(M[i]);
         if (a > sc) sc = a;
     }
     if (sc == 0.0f) {
-        memset(U, 0, 2u * (size_t)m * n * sizeof(float));
+        memset(U, 0, mn2 * sizeof(float));
         memset(Vh, 0, 2u * (size_t)n * n * sizeof(float));
         memset(S, 0, (size_t)n * sizeof(float));
         for (uint32_t i = 0u; i < n; i++) {
@@ -1327,24 +1993,35 @@ static int thin_svd_cpx_f32(uint32_t m, uint32_t n, const float *M, float *U,
     }
 
     float *A = work;
-    float *e = A + 2u * (size_t)m * n;
+    float *e = A + mn2;
     float *tau_l = e + n;
     float *tau_r = tau_l + n;
-    float *ph_l = tau_r + n;      // 2*n complex phases for diagonal
-    float *ph_r = ph_l + 2u * n;  // 2*n complex phases for superdiagonal
-    float *vec = ph_r + 2u * n;   // 2*max(m, n)
+    float *ph_l = tau_r + n;
+    float *ph_r = ph_l + 2u * n;
+    float *vec = ph_r + 2u * n;
 
-    for (size_t i = 0u; i < 2u * (size_t)m * n; i++) A[i] = M[i] / sc;
+    {
+        const float inv_sc = 1.0f / sc;
+        if (isfinite(inv_sc) && inv_sc > 0.0f) {
+            const float32x4_t vis = vdupq_n_f32(inv_sc);
+            size_t i = 0u;
+            for (; i + 4u <= mn2; i += 4u) {
+                vst1q_f32(A + i, vmulq_f32(vld1q_f32(M + i), vis));
+            }
+            for (; i < mn2; i++) A[i] = M[i] * inv_sc;
+        } else {
+            for (size_t i = 0u; i < mn2; i++) A[i] = M[i] / sc;
+        }
+    }
     memset(e, 0, (size_t)n * sizeof(float));
     memset(tau_l, 0, (size_t)n * sizeof(float));
     memset(tau_r, 0, (size_t)n * sizeof(float));
     for (uint32_t k = 0u; k < n; k++) {
-        ph_l[2u * k] = 1.0f;
-        ph_l[2u * k + 1u] = 0.0f;
-        ph_r[2u * k] = 1.0f;
-        ph_r[2u * k + 1u] = 0.0f;
+        ph_l[2u * k] = 1.0f; ph_l[2u * k + 1u] = 0.0f;
+        ph_r[2u * k] = 1.0f; ph_r[2u * k + 1u] = 0.0f;
     }
 
+    float wr_tile[256], wi_tile[256];
     // Complex Householder bidiagonalization -> REAL non-negative bidiagonal (S, e).
     for (uint32_t k = 0u; k < n; k++) {
         float nrm2 = 0.0f;
@@ -1354,16 +2031,14 @@ static int thin_svd_cpx_f32(uint32_t m, uint32_t n, const float *M, float *U,
             nrm2 += xr * xr + xi * xi;
         }
         const float nrm = sqrtf(nrm2);
-        if (nrm > 0.0f) {
+        if (nrm > 1e-34f) {
             const float x0r = A[2u * ((size_t)k * n + k)];
             const float x0i = A[2u * ((size_t)k * n + k) + 1u];
             const float a0 = hypot_safe_f32(x0r, x0i);
             const float pr = (a0 > 0.0f) ? (x0r / a0) : 1.0f;
             const float pi = (a0 > 0.0f) ? (x0i / a0) : 0.0f;
-            // H x = -p * nrm * e_k -> store phase q = -p so (-p)^H (H x) = +nrm (real!).
-            const float v0r = x0r + pr * nrm;
-            const float v0i = x0i + pi * nrm;
-            const float v0n2 = v0r * v0r + v0i * v0i;
+            // v0 = (a0 + nrm) * p -> x / v0 = (x * conj(p)) / (a0 + nrm) (never underflows!)
+            const float v0_mag = a0 + nrm;
             S[k] = nrm;
             ph_l[2u * k] = -pr;
             ph_l[2u * k + 1u] = -pi;
@@ -1371,118 +2046,166 @@ static int thin_svd_cpx_f32(uint32_t m, uint32_t n, const float *M, float *U,
             for (uint32_t i = k + 1u; i < m; i++) {
                 const float xr = A[2u * ((size_t)i * n + k)];
                 const float xi = A[2u * ((size_t)i * n + k) + 1u];
-                const float vr = (xr * v0r + xi * v0i) / v0n2;
-                const float vi = (xi * v0r - xr * v0i) / v0n2;
+                const float vr = (xr * pr + xi * pi) / v0_mag;
+                const float vi = (xi * pr - xr * pi) / v0_mag;
                 A[2u * ((size_t)i * n + k)] = vr;
                 A[2u * ((size_t)i * n + k) + 1u] = vi;
                 v2 += vr * vr + vi * vi;
             }
             const float tk = 2.0f / v2;
             tau_l[k] = tk;
-            for (uint32_t j = k + 1u; j < n; j++) {
-                float dr = A[2u * ((size_t)k * n + j)];
-                float di = A[2u * ((size_t)k * n + j) + 1u];
+            // Row-major NEON left reflector update: w[j] = sum_i conj(v[i]) * A[i, j]
+            for (uint32_t j0 = k + 1u; j0 < n; j0 += 256u) {
+                const uint32_t jb = (n - j0 < 256u) ? (n - j0) : 256u;
+                float *ak = A + 2u * ((size_t)k * n + j0);
+                for (uint32_t j = 0u; j < jb; j++) {
+                    wr_tile[j] = ak[2u * j];
+                    wi_tile[j] = ak[2u * j + 1u];
+                }
                 for (uint32_t i = k + 1u; i < m; i++) {
                     const float vr = A[2u * ((size_t)i * n + k)];
                     const float vi = A[2u * ((size_t)i * n + k) + 1u];
-                    const float ar = A[2u * ((size_t)i * n + j)];
-                    const float ai = A[2u * ((size_t)i * n + j) + 1u];
-                    // v^H * a
-                    dr += vr * ar + vi * ai;
-                    di += vr * ai - vi * ar;
+                    const float *ai = A + 2u * ((size_t)i * n + j0);
+                    const float32x4_t vvr = vdupq_n_f32(vr), vvi = vdupq_n_f32(vi);
+                    uint32_t j = 0u;
+                    for (; j + 4u <= jb; j += 4u) {
+                        const float32x4x2_t a = vld2q_f32(ai + 2u * j);
+                        float32x4_t wr = vld1q_f32(wr_tile + j);
+                        float32x4_t wi = vld1q_f32(wi_tile + j);
+                        wr = vfmaq_f32(wr, vvr, a.val[0]);
+                        wr = vfmaq_f32(wr, vvi, a.val[1]);
+                        wi = vfmaq_f32(wi, vvr, a.val[1]);
+                        wi = vfmsq_f32(wi, vvi, a.val[0]);
+                        vst1q_f32(wr_tile + j, wr);
+                        vst1q_f32(wi_tile + j, wi);
+                    }
+                    for (; j < jb; j++) {
+                        const float ar = ai[2u * j], aim = ai[2u * j + 1u];
+                        wr_tile[j] += vr * ar + vi * aim;
+                        wi_tile[j] += vr * aim - vi * ar;
+                    }
                 }
-                const float fr = tk * dr, fi = tk * di;
-                A[2u * ((size_t)k * n + j)] -= fr;
-                A[2u * ((size_t)k * n + j) + 1u] -= fi;
+                for (uint32_t j = 0u; j < jb; j++) {
+                    const float fr = tk * wr_tile[j], fi = tk * wi_tile[j];
+                    wr_tile[j] = fr;
+                    wi_tile[j] = fi;
+                    const float rr = ak[2u * j] - fr;
+                    const float ri = ak[2u * j + 1u] - fi;
+                    ak[2u * j] = (-pr) * rr - pi * ri;
+                    ak[2u * j + 1u] = (-pr) * ri + pi * rr;
+                }
                 for (uint32_t i = k + 1u; i < m; i++) {
                     const float vr = A[2u * ((size_t)i * n + k)];
                     const float vi = A[2u * ((size_t)i * n + k) + 1u];
-                    A[2u * ((size_t)i * n + j)] -= (vr * fr - vi * fi);
-                    A[2u * ((size_t)i * n + j) + 1u] -= (vr * fi + vi * fr);
+                    float *ai = A + 2u * ((size_t)i * n + j0);
+                    const float32x4_t vvr = vdupq_n_f32(vr), vvi = vdupq_n_f32(vi);
+                    uint32_t j = 0u;
+                    for (; j + 4u <= jb; j += 4u) {
+                        float32x4x2_t a = vld2q_f32(ai + 2u * j);
+                        const float32x4_t fr = vld1q_f32(wr_tile + j);
+                        const float32x4_t fi = vld1q_f32(wi_tile + j);
+                        a.val[0] = vfmsq_f32(a.val[0], vvr, fr);
+                        a.val[0] = vfmaq_f32(a.val[0], vvi, fi);
+                        a.val[1] = vfmsq_f32(a.val[1], vvr, fi);
+                        a.val[1] = vfmsq_f32(a.val[1], vvi, fr);
+                        vst2q_f32(ai + 2u * j, a);
+                    }
+                    for (; j < jb; j++) {
+                        ai[2u * j] -= (vr * wr_tile[j] - vi * wi_tile[j]);
+                        ai[2u * j + 1u] -= (vr * wi_tile[j] + vi * wr_tile[j]);
+                    }
                 }
-                // Multiply row k, col j by conj(ph_l[k]) = (-pr, +pi) so diagonal is real +nrm.
-                const float rr = A[2u * ((size_t)k * n + j)];
-                const float ri = A[2u * ((size_t)k * n + j) + 1u];
-                A[2u * ((size_t)k * n + j)] = (-pr) * rr - pi * ri;
-                A[2u * ((size_t)k * n + j) + 1u] = (-pr) * ri + pi * rr;
             }
         } else {
             S[k] = 0.0f;
             tau_l[k] = 0.0f;
         }
-        // Right reflector on row k, cols k+1..n-1: apply H_R on right -> conj(row) reflection.
+        // Right reflector on row k, cols k+1..n-1.
         if (k + 1u < n) {
+            float *rk = A + 2u * (size_t)k * n;
             float rn2 = 0.0f;
             for (uint32_t j = k + 1u; j < n; j++) {
-                const float xr = A[2u * ((size_t)k * n + j)];
-                const float xi = A[2u * ((size_t)k * n + j) + 1u];
+                const float xr = rk[2u * j], xi = rk[2u * j + 1u];
                 rn2 += xr * xr + xi * xi;
             }
             const float rn = sqrtf(rn2);
-            if (rn > 0.0f) {
-                const float x0r = A[2u * ((size_t)k * n + (k + 1u))];
-                const float x0i = A[2u * ((size_t)k * n + (k + 1u)) + 1u];
+            if (rn > 1e-34f) {
+                const float x0r = rk[2u * (k + 1u)];
+                const float x0i = rk[2u * (k + 1u) + 1u];
                 const float a0 = hypot_safe_f32(x0r, x0i);
                 const float pr = (a0 > 0.0f) ? (x0r / a0) : 1.0f;
                 const float pi = (a0 > 0.0f) ? (x0i / a0) : 0.0f;
                 e[k] = rn;
-                // Row * H_R = (-p * rn, 0, ...) -> multiply col k+1 on right by conj(-p) = (-pr, +pi)
-                // so Vh row k+1 gets multiplied by (-pr, -pi) = -p!
                 ph_r[2u * k] = -pr;
                 ph_r[2u * k + 1u] = -pi;
                 if (k + 2u < n) {
-                    // Use vector u = conj(row) + conj(p)*rn*e_{k+1} so row * (I - tau u u^H) = -p*rn*e_{k+1}
-                    const float u0r = x0r + pr * rn;
-                    const float u0i = -x0i - pi * rn;
-                    const float u0n2 = u0r * u0r + u0i * u0i;
+                    // u0 = (a0 + rn) * conj(p) -> conj(x) / u0 = (conj(x) * p) / (a0 + rn)
+                    const float u0_mag = a0 + rn;
                     float v2 = 1.0f;
                     for (uint32_t j = k + 2u; j < n; j++) {
-                        const float xr = A[2u * ((size_t)k * n + j)];
-                        const float xi = -A[2u * ((size_t)k * n + j) + 1u];
-                        const float vr = (xr * u0r + xi * u0i) / u0n2;
-                        const float vi = (xi * u0r - xr * u0i) / u0n2;
-                        A[2u * ((size_t)k * n + j)] = vr;
-                        A[2u * ((size_t)k * n + j) + 1u] = vi;
+                        const float xr = rk[2u * j], xi = rk[2u * j + 1u];
+                        const float vr = (xr * pr + xi * pi) / u0_mag;
+                        const float vi = (xr * pi - xi * pr) / u0_mag;
+                        rk[2u * j] = vr;
+                        rk[2u * j + 1u] = vi;
                         v2 += vr * vr + vi * vi;
                     }
                     const float tk = 2.0f / v2;
                     tau_r[k] = tk;
+                    const uint32_t len = n - (k + 2u);
+                    const float *vp = rk + 2u * (k + 2u);
                     for (uint32_t i = k + 1u; i < m; i++) {
                         float *ai = A + 2u * (size_t)i * n;
-                        float dr = ai[2u * (k + 1u)];
-                        float di = ai[2u * (k + 1u) + 1u];
-                        for (uint32_t j = k + 2u; j < n; j++) {
-                            const float vr = A[2u * ((size_t)k * n + j)];
-                            const float vi = A[2u * ((size_t)k * n + j) + 1u];
-                            const float ar = ai[2u * j], aim = ai[2u * j + 1u];
-                            // a * v
+                        float *ap = ai + 2u * (k + 2u);
+                        float32x4_t sdr = vdupq_n_f32(0.0f), sdi = vdupq_n_f32(0.0f);
+                        uint32_t j = 0u;
+                        for (; j + 4u <= len; j += 4u) {
+                            const float32x4x2_t a = vld2q_f32(ap + 2u * j);
+                            const float32x4x2_t vv = vld2q_f32(vp + 2u * j);
+                            sdr = vfmaq_f32(sdr, a.val[0], vv.val[0]);
+                            sdr = vfmsq_f32(sdr, a.val[1], vv.val[1]);
+                            sdi = vfmaq_f32(sdi, a.val[0], vv.val[1]);
+                            sdi = vfmaq_f32(sdi, a.val[1], vv.val[0]);
+                        }
+                        float dr = ai[2u * (k + 1u)] + vaddvq_f32(sdr);
+                        float di = ai[2u * (k + 1u) + 1u] + vaddvq_f32(sdi);
+                        for (; j < len; j++) {
+                            const float ar = ap[2u * j], aim = ap[2u * j + 1u];
+                            const float vr = vp[2u * j], vi = vp[2u * j + 1u];
                             dr += ar * vr - aim * vi;
                             di += ar * vi + aim * vr;
                         }
                         const float fr = tk * dr, fi = tk * di;
                         ai[2u * (k + 1u)] -= fr;
                         ai[2u * (k + 1u) + 1u] -= fi;
-                        for (uint32_t j = k + 2u; j < n; j++) {
-                            const float vr = A[2u * ((size_t)k * n + j)];
-                            const float vi = A[2u * ((size_t)k * n + j) + 1u];
-                            // -f * conj(v)
-                            ai[2u * j] -= (fr * vr + fi * vi);
-                            ai[2u * j + 1u] -= (fi * vr - fr * vi);
+                        const float32x4_t vfr = vdupq_n_f32(fr), vfi = vdupq_n_f32(fi);
+                        j = 0u;
+                        for (; j + 4u <= len; j += 4u) {
+                            float32x4x2_t a = vld2q_f32(ap + 2u * j);
+                            const float32x4x2_t vv = vld2q_f32(vp + 2u * j);
+                            a.val[0] = vfmsq_f32(a.val[0], vfr, vv.val[0]);
+                            a.val[0] = vfmsq_f32(a.val[0], vfi, vv.val[1]);
+                            a.val[1] = vfmsq_f32(a.val[1], vfi, vv.val[0]);
+                            a.val[1] = vfmaq_f32(a.val[1], vfr, vv.val[1]);
+                            vst2q_f32(ap + 2u * j, a);
+                        }
+                        for (; j < len; j++) {
+                            const float vr = vp[2u * j], vi = vp[2u * j + 1u];
+                            ap[2u * j] -= (fr * vr + fi * vi);
+                            ap[2u * j + 1u] -= (fi * vr - fr * vi);
                         }
                     }
                 } else {
                     tau_r[k] = 0.0f;
-                    // For single element k+1 == n-1, no reflector, just phase ph_r = p (+p)!
                     ph_r[2u * k] = pr;
                     ph_r[2u * k + 1u] = pi;
                 }
-                // Apply right phase conj(ph_r[k]) to column k+1 of rows k+1..m-1!
                 const float qr = ph_r[2u * k], qi = -ph_r[2u * k + 1u];
                 for (uint32_t i = k + 1u; i < m; i++) {
-                    const float ar = A[2u * ((size_t)i * n + (k + 1u))];
-                    const float aim = A[2u * ((size_t)i * n + (k + 1u)) + 1u];
-                    A[2u * ((size_t)i * n + (k + 1u))] = ar * qr - aim * qi;
-                    A[2u * ((size_t)i * n + (k + 1u)) + 1u] = ar * qi + aim * qr;
+                    float *p_el = A + 2u * ((size_t)i * n + (k + 1u));
+                    const float ar = p_el[0], aim = p_el[1];
+                    p_el[0] = ar * qr - aim * qi;
+                    p_el[1] = ar * qi + aim * qr;
                 }
             } else {
                 e[k] = 0.0f;
@@ -1491,41 +2214,64 @@ static int thin_svd_cpx_f32(uint32_t m, uint32_t n, const float *M, float *U,
         }
     }
 
-    // Accumulate U[m, n] = H_L0 D_L0 ... H_L(n-1) D_L(n-1) * [I; 0].
-    memset(U, 0, 2u * (size_t)m * n * sizeof(float));
+    // Accumulate Ut[n, m] (= U^T, non-conjugate) inside U with contiguous NEON!
+    float *Ut = U;
+    memset(Ut, 0, mn2 * sizeof(float));
     for (uint32_t k = 0u; k < n; k++) {
-        U[2u * ((size_t)k * n + k)] = ph_l[2u * k];
-        U[2u * ((size_t)k * n + k) + 1u] = ph_l[2u * k + 1u];
+        Ut[2u * ((size_t)k * m + k)] = ph_l[2u * k];
+        Ut[2u * ((size_t)k * m + k) + 1u] = ph_l[2u * k + 1u];
     }
     for (int kk = (int)n - 1; kk >= 0; kk--) {
         const uint32_t k = (uint32_t)kk;
         const float tk = tau_l[k];
         if (tk == 0.0f) continue;
-        vec[2u * k] = 1.0f;
-        vec[2u * k + 1u] = 0.0f;
+        vec[2u * k] = 1.0f; vec[2u * k + 1u] = 0.0f;
         for (uint32_t i = k + 1u; i < m; i++) {
             vec[2u * i] = A[2u * ((size_t)i * n + k)];
             vec[2u * i + 1u] = A[2u * ((size_t)i * n + k) + 1u];
         }
-        for (uint32_t j = k; j < n; j++) {
-            float dr = 0.0f, di = 0.0f;
-            for (uint32_t i = k; i < m; i++) {
-                const float vr = vec[2u * i], vi = vec[2u * i + 1u];
-                const float ur = U[2u * ((size_t)i * n + j)];
-                const float ui = U[2u * ((size_t)i * n + j) + 1u];
-                dr += vr * ur + vi * ui;
-                di += vr * ui - vi * ur;
+        const uint32_t len = m - k;
+        const float *vp = vec + 2u * k;
+        for (uint32_t r = k; r < n; r++) {
+            float *ur = Ut + 2u * ((size_t)r * m + k);
+            float32x4_t sdr = vdupq_n_f32(0.0f), sdi = vdupq_n_f32(0.0f);
+            uint32_t j = 0u;
+            for (; j + 4u <= len; j += 4u) {
+                const float32x4x2_t u = vld2q_f32(ur + 2u * j);
+                const float32x4x2_t vv = vld2q_f32(vp + 2u * j);
+                sdr = vfmaq_f32(sdr, u.val[0], vv.val[0]);
+                sdr = vfmaq_f32(sdr, u.val[1], vv.val[1]);
+                sdi = vfmaq_f32(sdi, u.val[1], vv.val[0]);
+                sdi = vfmsq_f32(sdi, u.val[0], vv.val[1]);
+            }
+            float dr = vaddvq_f32(sdr), di = vaddvq_f32(sdi);
+            for (; j < len; j++) {
+                const float vr = vp[2u * j], vi = vp[2u * j + 1u];
+                const float u0 = ur[2u * j], u1 = ur[2u * j + 1u];
+                dr += u0 * vr + u1 * vi;
+                di += u1 * vr - u0 * vi;
             }
             const float fr = tk * dr, fi = tk * di;
-            for (uint32_t i = k; i < m; i++) {
-                const float vr = vec[2u * i], vi = vec[2u * i + 1u];
-                U[2u * ((size_t)i * n + j)] -= (vr * fr - vi * fi);
-                U[2u * ((size_t)i * n + j) + 1u] -= (vr * fi + vi * fr);
+            const float32x4_t vfr = vdupq_n_f32(fr), vfi = vdupq_n_f32(fi);
+            j = 0u;
+            for (; j + 4u <= len; j += 4u) {
+                float32x4x2_t u = vld2q_f32(ur + 2u * j);
+                const float32x4x2_t vv = vld2q_f32(vp + 2u * j);
+                u.val[0] = vfmsq_f32(u.val[0], vfr, vv.val[0]);
+                u.val[0] = vfmaq_f32(u.val[0], vfi, vv.val[1]);
+                u.val[1] = vfmsq_f32(u.val[1], vfr, vv.val[1]);
+                u.val[1] = vfmsq_f32(u.val[1], vfi, vv.val[0]);
+                vst2q_f32(ur + 2u * j, u);
+            }
+            for (; j < len; j++) {
+                const float vr = vp[2u * j], vi = vp[2u * j + 1u];
+                ur[2u * j] -= (vr * fr - vi * fi);
+                ur[2u * j + 1u] -= (vr * fi + vi * fr);
             }
         }
     }
 
-    // Accumulate Vh[n, n]: M = U * B * Vh, so Vh gets D_R(k) on row k+1 then H_R(k)^H = H_R(k) on right.
+    // Accumulate Vh[n, n] with contiguous NEON!
     memset(Vh, 0, 2u * (size_t)n * n * sizeof(float));
     Vh[0] = 1.0f;
     for (uint32_t k = 0u; k + 1u < n; k++) {
@@ -1536,42 +2282,60 @@ static int thin_svd_cpx_f32(uint32_t m, uint32_t n, const float *M, float *U,
         const uint32_t k = (uint32_t)kk;
         const float tk = tau_r[k];
         if (tk == 0.0f) continue;
-        vec[2u * (k + 1u)] = 1.0f;
-        vec[2u * (k + 1u) + 1u] = 0.0f;
+        vec[2u * (k + 1u)] = 1.0f; vec[2u * (k + 1u) + 1u] = 0.0f;
         for (uint32_t j = k + 2u; j < n; j++) {
             vec[2u * j] = A[2u * ((size_t)k * n + j)];
             vec[2u * j + 1u] = A[2u * ((size_t)k * n + j) + 1u];
         }
+        const uint32_t len = n - (k + 1u);
+        const float *vp = vec + 2u * (k + 1u);
         for (uint32_t i = k + 1u; i < n; i++) {
-            float *vi = Vh + 2u * (size_t)i * n;
-            float dr = 0.0f, di = 0.0f;
-            for (uint32_t j = k + 1u; j < n; j++) {
-                const float vr = vec[2u * j], vim = vec[2u * j + 1u];
+            float *vi = Vh + 2u * ((size_t)i * n + (k + 1u));
+            float32x4_t sdr = vdupq_n_f32(0.0f), sdi = vdupq_n_f32(0.0f);
+            uint32_t j = 0u;
+            for (; j + 4u <= len; j += 4u) {
+                const float32x4x2_t r = vld2q_f32(vi + 2u * j);
+                const float32x4x2_t vv = vld2q_f32(vp + 2u * j);
+                sdr = vfmaq_f32(sdr, r.val[0], vv.val[0]);
+                sdr = vfmsq_f32(sdr, r.val[1], vv.val[1]);
+                sdi = vfmaq_f32(sdi, r.val[0], vv.val[1]);
+                sdi = vfmaq_f32(sdi, r.val[1], vv.val[0]);
+            }
+            float dr = vaddvq_f32(sdr), di = vaddvq_f32(sdi);
+            for (; j < len; j++) {
+                const float vr = vp[2u * j], vim = vp[2u * j + 1u];
                 const float rr = vi[2u * j], rim = vi[2u * j + 1u];
-                // row * v
                 dr += rr * vr - rim * vim;
                 di += rr * vim + rim * vr;
             }
             const float fr = tk * dr, fi = tk * di;
-            for (uint32_t j = k + 1u; j < n; j++) {
-                const float vr = vec[2u * j], vim = vec[2u * j + 1u];
+            const float32x4_t vfr = vdupq_n_f32(fr), vfi = vdupq_n_f32(fi);
+            j = 0u;
+            for (; j + 4u <= len; j += 4u) {
+                float32x4x2_t r = vld2q_f32(vi + 2u * j);
+                const float32x4x2_t vv = vld2q_f32(vp + 2u * j);
+                r.val[0] = vfmsq_f32(r.val[0], vfr, vv.val[0]);
+                r.val[0] = vfmsq_f32(r.val[0], vfi, vv.val[1]);
+                r.val[1] = vfmsq_f32(r.val[1], vfi, vv.val[0]);
+                r.val[1] = vfmaq_f32(r.val[1], vfr, vv.val[1]);
+                vst2q_f32(vi + 2u * j, r);
+            }
+            for (; j < len; j++) {
+                const float vr = vp[2u * j], vim = vp[2u * j + 1u];
                 vi[2u * j] -= (fr * vr + fi * vim);
                 vi[2u * j + 1u] -= (fi * vr - fr * vim);
             }
         }
     }
 
-    // Real Golub-Kahan QR on real (S, e), updating complex U and Vh!
-    golub_kahan_bidiag_f32(m, n, S, e, U, Vh, 1);
+    // Real Golub-Kahan QR on real (S, e), updating complex Ut and Vh with 8-wide NEON!
+    golub_kahan_bidiag_ut_f32(m, n, S, e, Ut, Vh, 1);
 
     for (uint32_t k = 0u; k < n; k++) {
         if (S[k] < 0.0f) {
             S[k] = -S[k];
-            for (uint32_t i = 0u; i < m; i++) {
-                U[2u * ((size_t)i * n + k)] = -U[2u * ((size_t)i * n + k)];
-                U[2u * ((size_t)i * n + k) + 1u] =
-                    -U[2u * ((size_t)i * n + k) + 1u];
-            }
+            float *uk = Ut + (size_t)k * 2u * m;
+            for (uint32_t r = 0u; r < 2u * m; r++) uk[r] = -uk[r];
         }
         S[k] *= sc;
     }
@@ -1584,49 +2348,47 @@ static int thin_svd_cpx_f32(uint32_t m, uint32_t n, const float *M, float *U,
             const float ts = S[i];
             S[i] = S[best];
             S[best] = ts;
-            for (uint32_t r = 0u; r < m; r++) {
-                for (uint32_t c = 0u; c < 2u; c++) {
-                    const float tu = U[2u * ((size_t)r * n + i) + c];
-                    U[2u * ((size_t)r * n + i) + c] =
-                        U[2u * ((size_t)r * n + best) + c];
-                    U[2u * ((size_t)r * n + best) + c] = tu;
-                }
+            float *ui = Ut + (size_t)i * 2u * m, *ub = Ut + (size_t)best * 2u * m;
+            for (uint32_t r = 0u; r < 2u * m; r++) {
+                const float tu = ui[r]; ui[r] = ub[r]; ub[r] = tu;
             }
+            float *vi = Vh + (size_t)i * 2u * n, *vb = Vh + (size_t)best * 2u * n;
             for (uint32_t c = 0u; c < 2u * n; c++) {
-                const float tv = Vh[(size_t)i * 2u * n + c];
-                Vh[(size_t)i * 2u * n + c] = Vh[(size_t)best * 2u * n + c];
-                Vh[(size_t)best * 2u * n + c] = tv;
+                const float tv = vi[c]; vi[c] = vb[c]; vb[c] = tv;
             }
         }
-        // Canonical phase: largest-magnitude element in U[:, i] positive real.
+        float *ui = Ut + (size_t)i * 2u * m;
         float mx = 0.0f;
         uint32_t mi = 0u;
         for (uint32_t r = 0u; r < m; r++) {
-            const float a = hypot_safe_f32(U[2u * ((size_t)r * n + i)],
-                                           U[2u * ((size_t)r * n + i) + 1u]);
-            if (a > mx) {
-                mx = a;
-                mi = r;
-            }
+            const float a = hypot_safe_f32(ui[2u * r], ui[2u * r + 1u]);
+            if (a > mx) { mx = a; mi = r; }
         }
         if (mx > 0.0f) {
-            const float pr = U[2u * ((size_t)mi * n + i)] / mx;
-            const float pi = U[2u * ((size_t)mi * n + i) + 1u] / mx;
-            // U[:, i] *= conj(p), Vh[i, :] *= p
+            const float pr = ui[2u * mi] / mx;
+            const float pi = ui[2u * mi + 1u] / mx;
             for (uint32_t r = 0u; r < m; r++) {
-                const float ur = U[2u * ((size_t)r * n + i)];
-                const float ui = U[2u * ((size_t)r * n + i) + 1u];
-                U[2u * ((size_t)r * n + i)] = ur * pr + ui * pi;
-                U[2u * ((size_t)r * n + i) + 1u] = ui * pr - ur * pi;
+                const float ur = ui[2u * r], uim = ui[2u * r + 1u];
+                ui[2u * r] = ur * pr + uim * pi;
+                ui[2u * r + 1u] = uim * pr - ur * pi;
             }
+            float *vi = Vh + (size_t)i * 2u * n;
             for (uint32_t c = 0u; c < n; c++) {
-                const float vr = Vh[2u * ((size_t)i * n + c)];
-                const float vi = Vh[2u * ((size_t)i * n + c) + 1u];
-                Vh[2u * ((size_t)i * n + c)] = vr * pr - vi * pi;
-                Vh[2u * ((size_t)i * n + c) + 1u] = vr * pi + vi * pr;
+                const float vr = vi[2u * c], vim = vi[2u * c + 1u];
+                vi[2u * c] = vr * pr - vim * pi;
+                vi[2u * c + 1u] = vr * pi + vim * pr;
             }
         }
     }
+    // Transpose Ut[n, m] -> A[m, n] -> U[m, n] (complex pairs).
+    for (uint32_t c = 0u; c < n; c++) {
+        const float *uc = Ut + (size_t)c * 2u * m;
+        for (uint32_t r = 0u; r < m; r++) {
+            A[2u * ((size_t)r * n + c)] = uc[2u * r];
+            A[2u * ((size_t)r * n + c) + 1u] = uc[2u * r + 1u];
+        }
+    }
+    memcpy(U, A, mn2 * sizeof(float));
     return 1;
 }
 
@@ -2069,6 +2831,7 @@ static uint32_t cpu_expect_chain_real(
             const uint32_t wl_max = (i == 0u) ? 1u : dw;
             const uint32_t wr_max = (i + 1u == L) ? 1u : dw;
             memset(U, 0, (size_t)wr_max * P * c2 * sizeof(float));
+            uint64_t u_nz = 0ull;
             for (uint32_t wl = 0u; wl < wl_max; wl++) {
                 const float *Lw = Env0 + (size_t)wl * c2;
                 for (uint32_t s = 0u; s < P; s++) {
@@ -2090,6 +2853,7 @@ static uint32_t cpu_expect_chain_real(
                             const float wv =
                                 Wi[(((size_t)wl * dw + wr) * P + sp) * P + s];
                             if (wv == 0.0f) continue;
+                            u_nz |= 1ull << (wr * P + sp);
                             float *dst = U + ((size_t)wr * P + sp) * c2;
                             const float32x4_t vw = vdupq_n_f32(wv);
                             for (uint32_t r = 0u; r < dl; r++) {
@@ -2111,6 +2875,7 @@ static uint32_t cpu_expect_chain_real(
             for (uint32_t wr = 0u; wr < wr_max; wr++) {
                 float *En = Env1 + (size_t)wr * c2;
                 for (uint32_t sp = 0u; sp < P; sp++) {
+                    if ((u_nz & (1ull << (wr * P + sp))) == 0ull) continue;
                     neon_gemm_tn_f32(dr, dr, dl, 1.0f, Ph + (size_t)sp * c2,
                                      chi, U + ((size_t)wr * P + sp) * c2, chi,
                                      1.0f, En, chi);
@@ -3723,38 +4488,52 @@ static uint32_t cpu_mpo_apply_chain(const bm_tns_mpo_apply_desc *desc,
             break;
         }
 
-        // Truncated SVD of Y[m, n] via QR/LQ + small square SVD.
+        // Truncated SVD of Y[m, n] via implicit LQ (skips Q build & full GEMM!) or QR + square SVD.
         const uint32_t k_svd = (m < n) ? m : n;
+        double bond_disc = 0.0;
+        uint32_t rk = 0u;
         if (m <= n) {
-            // LQ: Y^T[n, m] = Q[n, m] * R[m, m] => Y = R^T * Q^T
+            // LQ: Y^T[n, m] = Q_full * [R; 0] => Y = R^T * Q_thin^T.
             for (uint32_t r = 0u; r < m; r++) {
                 for (uint32_t c = 0u; c < n; c++) {
                     Q[(size_t)c * m + r] = Y[(size_t)r * n + c];
                 }
             }
-            if (!householder_qr_f32(n, m, Q, R, svd_w, svd_w + m)) return 1u;
-            // Transpose R into Vt_tmp (reuse Y[0..m*m-1])
+            float *tau_q = Vt; // Vt[m*n] is unused on this path; m <= m*n
+            if (!householder_qr_factor_f32(n, m, Q, R, tau_q)) return 1u;
             for (uint32_t r = 0u; r < m; r++) {
                 for (uint32_t c = 0u; c < m; c++) {
                     Y[(size_t)r * m + c] = R[(size_t)c * m + r];
                 }
             }
             if (!thin_svd_real_f32(m, m, Y, U, S, R, svd_w)) return 1u;
-            // Vt[m, n] = R[m, m] * Q^T[m, n]
-            neon_gemm_nt_f32(m, n, m, 1.0f, R, m, Q, m, 0.0f, Vt, n);
+            rk = choose_trunc_rank(S, k_svd, co, desc->cutoff, &bond_disc);
+            disc_total += bond_disc;
+            // Ccur[rk, n] = [diag(S)*R[0..rk-1, :], 0] * Q_full^T directly via reflectors!
+            for (uint32_t k = 0u; k < rk; k++) {
+                const float sk = S[k];
+                float *dst = Ccur + (size_t)k * n;
+                const float *src = R + (size_t)k * m;
+                for (uint32_t c = 0u; c < m; c++) dst[c] = sk * src[c];
+                if (n > m) memset(dst + m, 0, (size_t)(n - m) * sizeof(float));
+            }
+            householder_apply_qt_right_f32(rk, n, m, Q, tau_q, Ccur, svd_w);
         } else {
             // QR: Y[m, n] = Q[m, n] * R[n, n]
             memcpy(Q, Y, (size_t)m * n * sizeof(float));
             if (!householder_qr_f32(m, n, Q, R, svd_w, svd_w + n)) return 1u;
             if (!thin_svd_real_f32(n, n, R, Y, S, Vt, svd_w)) return 1u;
-            // U[m, n] = Q[m, n] * Y[n, n]
-            neon_gemm_nn_f32(m, n, n, 1.0f, Q, n, Y, n, 0.0f, U, n);
+            rk = choose_trunc_rank(S, k_svd, co, desc->cutoff, &bond_disc);
+            disc_total += bond_disc;
+            // U[m, rk] = Q[m, n] * Y[n, rk]
+            neon_gemm_nn_f32(m, rk, n, 1.0f, Q, n, Y, n, 0.0f, U, k_svd);
+            for (uint32_t k = 0u; k < rk; k++) {
+                const float sk = S[k];
+                for (uint32_t c = 0u; c < n; c++) {
+                    Ccur[(size_t)k * n + c] = sk * Vt[(size_t)k * n + c];
+                }
+            }
         }
-
-        double bond_disc = 0.0;
-        const uint32_t rk =
-            choose_trunc_rank(S, k_svd, co, desc->cutoff, &bond_disc);
-        disc_total += bond_disc;
 
         float *Ao = psi_out_b + (size_t)i * site_out;
         for (uint32_t sp = 0u; sp < P; sp++) {
@@ -3763,12 +4542,6 @@ static uint32_t cpu_mpo_apply_chain(const bm_tns_mpo_apply_desc *desc,
                     Ao[(size_t)sp * co2 + (size_t)g * co + k] =
                         U[(size_t)(sp * r_prev + g) * k_svd + k];
                 }
-            }
-        }
-        for (uint32_t k = 0u; k < rk; k++) {
-            const float sk = S[k];
-            for (uint32_t c = 0u; c < n; c++) {
-                Ccur[(size_t)k * n + c] = sk * Vt[(size_t)k * n + c];
             }
         }
         r_prev = rk;
