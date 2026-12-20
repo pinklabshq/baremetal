@@ -3207,7 +3207,9 @@ static void ldlt_rows(float *F, uint32_t nf, uint32_t p0, uint32_t p1,
         if ((piv[j] & DSS_PIV_TWO) != 0u) {
             const float *cj1 = cj + nf;
             float *wj1 = wj + nf;
-            const float a = cj[j], b = cj[j + 1u], c = cj1[j + 1u];
+            const float a = isfinite(cj[j]) ? cj[j] : 0.0f;
+            const float b = isfinite(cj[j + 1u]) ? cj[j + 1u] : 0.0f;
+            const float c = isfinite(cj1[j + 1u]) ? cj1[j + 1u] : 0.0f;
             for (uint32_t i = i0; i < i1; i++) {
                 wj[i] = cj[i] * a + cj1[i] * b;
                 wj1[i] = cj[i] * b + cj1[i] * c;
@@ -3258,7 +3260,9 @@ static uint32_t ldlt_panel(float *F, uint32_t nf, uint32_t p0, uint32_t p1,
             for (uint32_t i = r + 1u; i < p1; i++) {
                 sig = fmaxf(sig, fabsf(F[(size_t)r * nf + i]));
             }
-            if (ajj * (sig / lam) >= alpha * lam) {
+            if (!isfinite(sig)) {
+                *flag |= DSS_ST_NONFINITE;
+            } else if (ajj >= alpha * lam * (lam / sig)) {
                 sw = j;
             } else if (fabsf(F[(size_t)r * nf + r]) >= alpha * sig) {
                 sw = r;
@@ -4501,9 +4505,9 @@ typedef struct dss_solve_ws {
 
 // Forward step of supernode s for K columns of y (ld n) and of the update
 // vectors t (ld uvf): t holds what each front adds to its ancestors' rows.
-static void fwd_sn(const bm_dss_symbolic *S, uint32_t kind, uint32_t op,
-                   int udiag, const float *Fb, const int32_t *pg, uint32_t s,
-                   float *y, float *t, uint32_t K, dss_solve_ws *w)
+static int fwd_sn(const bm_dss_symbolic *S, uint32_t kind, uint32_t op,
+                  int udiag, const float *Fb, const int32_t *pg, uint32_t s,
+                  float *y, float *t, uint32_t K, dss_solve_ws *w)
 {
     const uint32_t n = S->n;
     const size_t uvf = S->uvec_floats;
@@ -4548,13 +4552,17 @@ static void fwd_sn(const bm_dss_symbolic *S, uint32_t kind, uint32_t op,
                 for (; i < p1; i++) ys[i] = fmaf(-cj[i], xj, ys[i]);
             }
         }
-        dense_update(&w->dw, ns - p1, K, p1 - p0, F + (size_t)p0 * nf + p1, nf,
-                     y + s0 + p0, n, 0, y + s0 + p1, n, 0);
+        if (!dense_update(&w->dw, ns - p1, K, p1 - p0, F + (size_t)p0 * nf + p1, nf,
+                          y + s0 + p0, n, 0, y + s0 + p1, n, 0)) {
+            return 0;
+        }
     }
     if (ms > 0u) {
         // t -= L21 z, so a parent adds t.
-        dense_update(&w->dw, ms, K, ns, F + ns, nf, y + s0, n, 0,
-                     t + I[SNI_UVEC], (uint32_t)uvf, 0);
+        if (!dense_update(&w->dw, ms, K, ns, F + ns, nf, y + s0, n, 0,
+                          t + I[SNI_UVEC], (uint32_t)uvf, 0)) {
+            return 0;
+        }
     }
     if (kind == BM_DSS_KIND_SYM && op == DSS_OP_SOLVE) {
         for (uint32_t k = 0u; k < K; k++) {
@@ -4580,6 +4588,7 @@ static void fwd_sn(const bm_dss_symbolic *S, uint32_t kind, uint32_t op,
             }
         }
     }
+    return 1;
 }
 
 // sum over a of col[a] * x[a], a below m.
@@ -4639,9 +4648,9 @@ static void sub_dots(const float *col, const float *x, size_t ldx, uint32_t m, f
     for (; k < K; k++) ys[(size_t)k * n] -= dotf(col, x + (size_t)k * ldx, m);
 }
 
-static void bwd_sn(const bm_dss_symbolic *S, uint32_t kind, int udiag,
-                   const float *Fb, const int32_t *pg, uint32_t s, float *y,
-                   uint32_t K, dss_solve_ws *w)
+static int bwd_sn(const bm_dss_symbolic *S, uint32_t kind, int udiag,
+                  const float *Fb, const int32_t *pg, uint32_t s, float *y,
+                  uint32_t K, dss_solve_ws *w)
 {
     const uint32_t n = S->n;
     const uint32_t *I = S->sni + (size_t)s * SNI_FIELDS;
@@ -4657,7 +4666,9 @@ static void bwd_sn(const bm_dss_symbolic *S, uint32_t kind, int udiag,
     const uint32_t np = I[SNI_NPAN];
     if (kind == BM_DSS_KIND_UNSYM) {
         const float *U = F + (size_t)nf * ns;
-        dense_update(&w->dw, ns, K, ms, U, ns, w->xb, ms, 0, y + s0, n, 0);
+        if (!dense_update(&w->dw, ns, K, ms, U, ns, w->xb, ms, 0, y + s0, n, 0)) {
+            return 0;
+        }
         for (uint32_t q = np; q-- > 0u;) {
             const uint32_t p0 = pan[q], p1 = pan[q + 1u];
             for (uint32_t k = 0u; k < K; k++) {
@@ -4670,10 +4681,12 @@ static void bwd_sn(const bm_dss_symbolic *S, uint32_t kind, int udiag,
                     for (uint32_t i = p0; i < j; i++) ys[i] = fmaf(-cj[i], xj, ys[i]);
                 }
             }
-            dense_update(&w->dw, p0, K, p1 - p0, F + (size_t)p0 * nf, nf,
-                         y + s0 + p0, n, 0, y + s0, n, 0);
+            if (!dense_update(&w->dw, p0, K, p1 - p0, F + (size_t)p0 * nf, nf,
+                              y + s0 + p0, n, 0, y + s0, n, 0)) {
+                return 0;
+            }
         }
-        return;
+        return 1;
     }
     const uint32_t nsw = kind == BM_DSS_KIND_SYM ? sn_swaps(pg, s0, ns, w->swa, w->swb, w->two) : 0u;
     if (kind != BM_DSS_KIND_SYM) memset(w->two, 0, ns);
@@ -4702,6 +4715,7 @@ static void bwd_sn(const bm_dss_symbolic *S, uint32_t kind, int udiag,
     for (uint32_t k = 0u; nsw > 0u && k < K; k++) {
         apply_swaps(y + (size_t)k * n + s0, w->swa, w->swb, nsw, 1);
     }
+    return 1;
 }
 
 // ---------------------------------------------------------------------------
@@ -5222,9 +5236,9 @@ static void bwd_sn_il(const bm_dss_symbolic *S, uint32_t kind, int udiag,
 
 // One triangular sweep (or a full solve) over every supernode for K
 // columns of y in elimination order.
-static void sweep(const bm_dss_symbolic *S, uint32_t kind, uint32_t op,
-                  uint32_t flags, const float *Fb, const int32_t *pg, float *y,
-                  float *t, uint32_t K, int il, dss_solve_ws *w)
+static int sweep(const bm_dss_symbolic *S, uint32_t kind, uint32_t op,
+                 uint32_t flags, const float *Fb, const int32_t *pg, float *y,
+                 float *t, uint32_t K, int il, dss_solve_ws *w)
 {
     const int unit_flag = (flags & BM_DSS_FLAG_UNIT_DIAG) != 0u;
     if (op == DSS_OP_SOLVE || op == DSS_OP_L) {
@@ -5232,8 +5246,8 @@ static void sweep(const bm_dss_symbolic *S, uint32_t kind, uint32_t op,
         for (uint32_t s = 0u; s < S->n_sn; s++) {
             if (il) {
                 fwd_sn_il(S, kind, op, udiag, Fb, pg, s, y, t, K, w);
-            } else {
-                fwd_sn(S, kind, op, udiag, Fb, pg, s, y, t, K, w);
+            } else if (!fwd_sn(S, kind, op, udiag, Fb, pg, s, y, t, K, w)) {
+                return 0;
             }
         }
     }
@@ -5244,8 +5258,8 @@ static void sweep(const bm_dss_symbolic *S, uint32_t kind, uint32_t op,
         for (uint32_t s = S->n_sn; s-- > 0u;) {
             if (il) {
                 bwd_sn_il(S, kind, udiag, Fb, pg, s, y, K, w);
-            } else {
-                bwd_sn(S, kind, udiag, Fb, pg, s, y, K, w);
+            } else if (!bwd_sn(S, kind, udiag, Fb, pg, s, y, K, w)) {
+                return 0;
             }
         }
         if (op == DSS_OP_LT && kind == BM_DSS_KIND_SYM) {
@@ -5262,6 +5276,7 @@ static void sweep(const bm_dss_symbolic *S, uint32_t kind, uint32_t op,
             }
         }
     }
+    return 1;
 }
 
 // r = b - T x in double for one column, T the triangle of op in the factor's
@@ -5549,7 +5564,10 @@ static void solve_worker(void *ctx, uint32_t index, uint32_t chunks)
                 }
             }
         }
-        sweep(S, X->kind, X->op, X->flags, Fb, pg, y, t, K, X->il, &w);
+        if (!sweep(S, X->kind, X->op, X->flags, Fb, pg, y, t, K, X->il, &w)) {
+            atomic_store(&X->oom, 1u);
+            goto out;
+        }
         if (X->il) {
             il_scatter(xx, K, y, n, full ? S->perm : NULL);
         } else {
@@ -5591,7 +5609,10 @@ static void solve_worker(void *ctx, uint32_t index, uint32_t chunks)
                     for (uint32_t i = 0u; i < n; i++) {
                         y[i] = (float)(full ? r[S->perm[i]] / rmax : r[i] / rmax);
                     }
-                    sweep(S, X->kind, X->op, X->flags, Fb, pg, y, t, 1u, X->il, &w);
+                    if (!sweep(S, X->kind, X->op, X->flags, Fb, pg, y, t, 1u, X->il, &w)) {
+                        atomic_store(&X->oom, 1u);
+                        goto out;
+                    }
                     for (uint32_t i = 0u; i < n; i++) {
                         const uint32_t dst = full ? S->perm[i] : i;
                         xk[dst] = (float)((double)xk[dst] + (double)y[i] * rmax);

@@ -1746,6 +1746,129 @@ static void test_gpu_tsan_4caller(id<MTLDevice> dev, id<MTLCommandQueue> q)
     bm_gpu_dss_free(e);
 }
 
+static void test_gpu_extremes_and_singular(id<MTLDevice> dev, id<MTLCommandQueue> q)
+{
+    const float scales[2] = {1e-35f, 1e35f};
+    const bm_dss_mode modes[3] = {BM_DSS_GPU, BM_DSS_AUTO, BM_DSS_HETERO};
+    for (int k = 0; k < 2; k++) {
+        rng64 r = {0x155000031ull + (uint64_t)k};
+        mat a = grid2d_spd(10, &r, scales[k]);
+        bm_dss_symbolic *s = analyze(&a, BM_DSS_KIND_SPD, BM_DSS_ORDER_ND);
+        bm_dss_symbolic_info in;
+        bm_dss_symbolic_get_info(s, &in);
+        const uint32_t K = 2u;
+        float *fc = (float *)malloc(in.factor_floats * 4u);
+        float dc[2];
+        bm_dss_info cif, cis;
+        CHECK_OK(cpu_factor(BM_DSS_KIND_SPD, s, 1u, a.v, fc, NULL, dc, NULL, 0u, 0.0f, &cif, 0u),
+                 "gpu extreme cpu factor");
+        float *b = (float *)malloc((size_t)K * a.n * 4u);
+        float *xc = (float *)malloc((size_t)K * a.n * 4u);
+        for (size_t i = 0u; i < (size_t)K * a.n; i++) {
+            b[i] = (float)(rng_unit(&r) - 0.5) * scales[k];
+        }
+        CHECK_OK(cpu_solve(BM_DSS_KIND_SPD, s, 1u, K, 1u, fc, NULL, a.v, b, xc, &cis, 0u),
+                 "gpu extreme cpu solve");
+        id<MTLBuffer> bv = shared_buf(dev, a.nnz * 4u, a.v);
+        id<MTLBuffer> bf = shared_buf(dev, in.factor_floats * 4u, NULL);
+        id<MTLBuffer> bd = shared_buf(dev, 8u, NULL);
+        id<MTLBuffer> bb = shared_buf(dev, (size_t)K * a.n * 4u, b);
+        id<MTLBuffer> bx = shared_buf(dev, (size_t)K * a.n * 4u, NULL);
+        for (int m = 0; m < 3; m++) {
+            bm_gpu_dss *e = make_engine(dev, q, modes[m]);
+            bm_dss_info gif, gis;
+            CHECK_OK(gpu_factor(e, BM_DSS_KIND_SPD, s, 1u, bv, bf, nil, bd, nil, &gif),
+                     "gpu extreme factor");
+            CHECK(isfinite(gif.output_rms) && gif.output_rms > 0.0 && isfinite(gif.output_peak) &&
+                      fabs(gif.output_rms - cif.output_rms) <= 1e-3 * cif.output_rms,
+                  "gpu extreme %g mode %d factor rms %.3g/%.3g peak %.3g", scales[k], (int)modes[m],
+                  gif.output_rms, cif.output_rms, gif.output_peak);
+            CHECK_OK(gpu_solve(e, BM_DSS_KIND_SPD, s, 1u, K, 1u, bf, nil, bv, bb, bx, &gis),
+                     "gpu extreme solve");
+            CHECK(isfinite(gis.output_rms) && gis.output_rms > 0.0 && isfinite(gis.output_peak) &&
+                      isfinite(gis.aux_value) && gis.aux_value < 1e-5 &&
+                      fabs(gis.output_rms - cis.output_rms) <= 1e-3 * cis.output_rms,
+                  "gpu extreme %g mode %d solve rms %.3g/%.3g aux %.3g", scales[k], (int)modes[m],
+                  gis.output_rms, cis.output_rms, gis.aux_value);
+            for (uint32_t col = 0u; col < K; col++) {
+                const double be = backward_error(&a, a.v, (const float *)bx.contents + (size_t)col * a.n,
+                                                 b + (size_t)col * a.n);
+                CHECK(be < 1e-5, "gpu extreme %g mode %d col %u be %.3g", scales[k], (int)modes[m],
+                      col, be);
+            }
+            bm_gpu_dss_free(e);
+        }
+        free(fc);
+        free(b);
+        free(xc);
+        bm_dss_symbolic_free(s);
+        mat_free(&a);
+    }
+    // Singular multi-panel LDL^T (two zero diagonal pivots on a multi-panel
+    // front): must report BM_ERR_RANGE (never BM_ERR_NONFINITE) without
+    // ALLOW_SINGULAR, and clean -INFINITY log|det| + exact n_zero = 2 with
+    // ALLOW_SINGULAR across CPU, GPU, AUTO, and HETERO.
+    builder sb = {0};
+    const uint32_t n = 48u;
+    for (uint32_t i = 0u; i < n; i++) {
+        if (i == 0u || i == 1u) {
+            bld_add(&sb, i, i, 0.0f);
+            if (i == 1u) bld_add(&sb, 1u, 0u, 0.0f);
+        } else {
+            bld_add(&sb, i, i, 4.0f);
+            if (i > 2u) bld_add(&sb, i, i - 1u, -1.0f);
+        }
+    }
+    for (uint32_t i = 2u; i < 6u; i++) {
+        bld_add(&sb, i, 0u, 0.0f);
+        bld_add(&sb, i, 1u, 0.0f);
+    }
+    mat sm = bld_done(&sb, n, 1);
+    bm_dss_symbolic *ss = analyze(&sm, BM_DSS_KIND_SYM, BM_DSS_ORDER_NATURAL);
+    bm_dss_symbolic_info si;
+    bm_dss_symbolic_get_info(ss, &si);
+    float *fc = (float *)malloc(si.factor_floats * 4u);
+    int32_t *pc = (int32_t *)malloc(si.piv_ints * 4u);
+    float dc[2];
+    uint32_t ic[3];
+    CHECK(cpu_factor(BM_DSS_KIND_SYM, ss, 1u, sm.v, fc, pc, dc, ic, 0u, 0.0f, NULL, 0u) ==
+              BM_ERR_RANGE,
+          "cpu singular multi-panel LDL^T returns RANGE");
+    CHECK_OK(cpu_factor(BM_DSS_KIND_SYM, ss, 1u, sm.v, fc, pc, dc, ic, BM_DSS_FLAG_ALLOW_SINGULAR,
+                        0.0f, NULL, 0u),
+             "cpu singular multi-panel ALLOW_SINGULAR");
+    CHECK(ic[2] == 2u && isinf(dc[0]) && dc[0] < 0.0f && dc[1] == 0.0f,
+          "cpu singular multi-panel inertia %u/%u/%u det %g/%g", ic[0], ic[1], ic[2], dc[0], dc[1]);
+    id<MTLBuffer> sv = shared_buf(dev, sm.nnz * 4u, sm.v);
+    id<MTLBuffer> sf = shared_buf(dev, si.factor_floats * 4u, NULL);
+    id<MTLBuffer> sp = shared_buf(dev, si.piv_ints * 4u, NULL);
+    id<MTLBuffer> sd = shared_buf(dev, 8u, NULL);
+    id<MTLBuffer> sin = shared_buf(dev, 12u, NULL);
+    for (int m = 0; m < 3; m++) {
+        bm_gpu_dss *e = make_engine(dev, q, modes[m]);
+        const bm_dss_factor_desc fd_strict = {1u, 0.0f, 0.0f, 0u};
+        const bm_dss_factor_desc fd_allow = {1u, 0.0f, 0.0f, BM_DSS_FLAG_ALLOW_SINGULAR};
+        CHECK(bm_gpu_dss_ldlt_factor_f32(e, ss, &fd_strict, (__bridge void *)sv, (__bridge void *)sf,
+                                         (__bridge void *)sp, (__bridge void *)sd,
+                                         (__bridge void *)sin, NULL, NULL) == BM_ERR_RANGE,
+              "gpu mode %d singular multi-panel LDL^T returns RANGE", (int)modes[m]);
+        CHECK_OK(bm_gpu_dss_ldlt_factor_f32(e, ss, &fd_allow, (__bridge void *)sv, (__bridge void *)sf,
+                                            (__bridge void *)sp, (__bridge void *)sd,
+                                            (__bridge void *)sin, NULL, NULL),
+                 "gpu singular multi-panel ALLOW_SINGULAR");
+        const float *gd = (const float *)sd.contents;
+        const uint32_t *gi = (const uint32_t *)sin.contents;
+        CHECK(gi[2] == 2u && isinf(gd[0]) && gd[0] < 0.0f && gd[1] == 0.0f,
+              "gpu mode %d singular multi-panel inertia %u/%u/%u det %g/%g", (int)modes[m], gi[0],
+              gi[1], gi[2], gd[0], gd[1]);
+        bm_gpu_dss_free(e);
+    }
+    free(fc);
+    free(pc);
+    bm_dss_symbolic_free(ss);
+    mat_free(&sm);
+}
+
 int main(int argc, char **argv)
 {
     const int hw = (argc > 1 && strcmp(argv[1], "hw") == 0);
@@ -1773,6 +1896,7 @@ int main(int argc, char **argv)
             test_gpu_parity(dev, q);
             test_gpu_private_matrix(dev, q);
             test_gpu_error_priority(dev, q);
+            test_gpu_extremes_and_singular(dev, q);
             test_single_cb_encode_canaries(dev, q);
             test_hetero_splits_and_recal(dev, q);
             test_gpu_tsan_4caller(dev, q);

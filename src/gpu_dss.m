@@ -464,7 +464,9 @@ static NSString *dss_msl_part1(void)
     "                    float sig = 0.0f;\n"
     "                    for (uint k = j; k < r; k++) sig = fmax(sig, fabs(F[(ulong)k * nf + r]));\n"
     "                    for (uint i = r + 1u; i < p1; i++) sig = fmax(sig, fabs(F[(ulong)r * nf + i]));\n"
-    "                    if (ajj * (sig / lam) >= alpha * lam) {\n"
+    "                    if (!isfinite(sig)) {\n"
+    "                        flag |= ST_NONFIN;\n"
+    "                    } else if (ajj >= alpha * lam * (lam / sig)) {\n"
     "                        sw = j;\n"
     "                    } else if (fabs(F[(ulong)r * nf + r]) >= alpha * sig) {\n"
     "                        sw = r;\n"
@@ -654,11 +656,15 @@ static NSString *dss_msl_part1(void)
     "{\n"
     "    const float lck = F[(ulong)k * nf + c];\n"
     "    if ((lp[k] & PIV_TWO) != 0u) {\n"
-    "        const float a = F[(ulong)k * nf + k], b = F[(ulong)k * nf + k + 1u];\n"
+    "        const float raw_a = F[(ulong)k * nf + k], raw_b = F[(ulong)k * nf + k + 1u];\n"
+    "        const float a = isfinite(raw_a) ? raw_a : 0.0f;\n"
+    "        const float b = isfinite(raw_b) ? raw_b : 0.0f;\n"
     "        return lck * a + F[(ulong)(k + 1u) * nf + c] * b;\n"
     "    }\n"
     "    if (k > 0u && (lp[k - 1u] & PIV_TWO) != 0u) {\n"
-    "        const float b = F[(ulong)(k - 1u) * nf + k], cc = F[(ulong)k * nf + k];\n"
+    "        const float raw_b = F[(ulong)(k - 1u) * nf + k], raw_c = F[(ulong)k * nf + k];\n"
+    "        const float b = isfinite(raw_b) ? raw_b : 0.0f;\n"
+    "        const float cc = isfinite(raw_c) ? raw_c : 0.0f;\n"
     "        return F[(ulong)(k - 1u) * nf + c] * b + lck * cc;\n"
     "    }\n"
     "    const float d = F[(ulong)k * nf + k];\n"
@@ -770,8 +776,47 @@ static NSString *dss_msl_part1(void)
     "    }\n"
     "}\n"
     "\n"
+    "// Overflow- and underflow-free scaled sum-of-squares helpers: (sc, ssq)\n"
+    "// represents sum(v^2) = sc^2 * ssq with sc = max(|v|) and direct / sc.\n"
+    "static inline void ssq_add(thread float &sc, thread float &ssq, float v)\n"
+    "{\n"
+    "    const float a = fabs(v);\n"
+    "    if (!isfinite(a) || !isfinite(sc)) {\n"
+    "        sc = (isnan(a) || isnan(sc)) ? NAN : INFINITY;\n"
+    "        ssq = 1.0f;\n"
+    "        return;\n"
+    "    }\n"
+    "    if (a == 0.0f) return;\n"
+    "    if (a > sc) {\n"
+    "        const float r = sc / a;\n"
+    "        ssq = fma(ssq, r * r, 1.0f);\n"
+    "        sc = a;\n"
+    "    } else {\n"
+    "        const float r = a / sc;\n"
+    "        ssq = fma(r, r, ssq);\n"
+    "    }\n"
+    "}\n"
+    "\n"
+    "static inline void ssq_merge(thread float &sc, thread float &ssq, float s2, float q2)\n"
+    "{\n"
+    "    if (!isfinite(sc) || !isfinite(s2)) {\n"
+    "        sc = (isnan(sc) || isnan(s2)) ? NAN : INFINITY;\n"
+    "        ssq = 1.0f;\n"
+    "        return;\n"
+    "    }\n"
+    "    if (s2 == 0.0f) return;\n"
+    "    if (s2 > sc) {\n"
+    "        const float r = sc / s2;\n"
+    "        ssq = fma(ssq, r * r, q2);\n"
+    "        sc = s2;\n"
+    "    } else if (sc > 0.0f) {\n"
+    "        const float r = s2 / sc;\n"
+    "        ssq = fma(q2, r * r, ssq);\n"
+    "    }\n"
+    "}\n"
+    "\n"
     "// Per matrix: caller-visible pivots, log|det|, sign, inertia and the\n"
-    "// diagonal's sum of squares and peak. One threadgroup per matrix.\n"
+    "// diagonal's scaled sum of squares and peak. One threadgroup per matrix.\n"
     "kernel void dss_finalize(device const float *fac [[buffer(0)]],\n"
     "                         device const uint *lpiv [[buffer(1)]],\n"
     "                         device const Sni *sni [[buffer(3)]],\n"
@@ -800,8 +845,7 @@ static NSString *dss_msl_part1(void)
     "        for (uint j = 0u; j < S.ns; j++) {\n"
     "            const float d = F[(ulong)j * S.nf + j];\n"
     "            const uint g = S.c0 + j;\n"
-    "            sq = fma(d, d, sq);\n"
-    "            pk = fmax(pk, fabs(d));\n"
+    "            ssq_add(pk, sq, d);\n"
     "            float term;\n"
     "            if (P.kind == 0u) {\n"
     "                term = 2.0f * log(d);\n"
@@ -817,9 +861,8 @@ static NSString *dss_msl_part1(void)
     "                const float c = F[(ulong)(j + 1u) * S.nf + j + 1u];\n"
     "                // det = a c - b^2 in a scaled form that keeps its sign.\n"
     "                const float m = fmax(fmax(fabs(d), fabs(c)), fabs(bb));\n"
-    "                const float det2 = (d / m) * (c / m) - (bb / m) * (bb / m);\n"
-    "                sq = fma(c, c, sq);\n"
-    "                pk = fmax(pk, fabs(c));\n"
+    "                const float det2 = m > 0.0f ? (d / m) * (c / m) - (bb / m) * (bb / m) : 0.0f;\n"
+    "                ssq_add(pk, sq, c);\n"
     "                const int code = -int(S.c0 + lp[g + 1u]) - 1;\n"
     "                if ((P.outs & 1u) != 0u) {\n"
     "                    piv[(ulong)b * P.piv_stride + g] = code;\n"
@@ -834,7 +877,7 @@ static NSString *dss_msl_part1(void)
     "                } else {\n"
     "                    nzero += 2u;\n"
     "                }\n"
-    "                term = log(fabs(det2)) + 2.0f * log(m);\n"
+    "                term = (m > 0.0f && det2 != 0.0f) ? (log(fabs(det2)) + 2.0f * log(m)) : 0.0f;\n"
     "                j++;\n"
     "            } else {\n"
     "                if ((P.outs & 1u) != 0u) piv[(ulong)b * P.piv_stride + g] = int(S.c0 + lp[g]);\n"
@@ -846,7 +889,7 @@ static NSString *dss_msl_part1(void)
     "                } else {\n"
     "                    nzero++;\n"
     "                }\n"
-    "                term = log(fabs(d));\n"
+    "                term = d != 0.0f ? log(fabs(d)) : 0.0f;\n"
     "            }\n"
     "            const float t = ld_hi + term;\n"
     "            const float bp = t - ld_hi;\n"
@@ -874,8 +917,7 @@ static NSString *dss_msl_part1(void)
     "            const float bp = u - hi;\n"
     "            lo += (hi - (u - bp)) + (term - bp) + rs[1][t];\n"
     "            hi = u;\n"
-    "            q += rs[2][t];\n"
-    "            p = fmax(p, rs[3][t]);\n"
+    "            ssq_merge(p, q, rs[3][t], rs[2][t]);\n"
     "            ng ^= ru[0][t];\n"
     "            a += ru[1][t];\n"
     "            bn += ru[2][t];\n"
@@ -925,8 +967,7 @@ static NSString *dss_msl_part1(void)
     "    uint fl = 0u;\n"
     "    for (uint b = tid; b < cfg.x; b += TG) {\n"
     "        device const float *m = mstats + (ulong)b * cfg.w;\n"
-    "        sq += m[0];\n"
-    "        pk = (isnan(m[1]) || isnan(pk)) ? NAN : fmax(pk, m[1]);\n"
+    "        ssq_merge(pk, sq, m[1], m[0]);\n"
     "        if (cfg.z == 1u) wr = (isnan(m[2]) || isnan(wr)) ? NAN : fmax(wr, m[2]);\n"
     "        if (cfg.z == 0u) fl |= mst[b];\n"
     "    }\n"
@@ -939,14 +980,13 @@ static NSString *dss_msl_part1(void)
     "        float a = 0.0f, b = 0.0f, c = 0.0f;\n"
     "        uint d = 0u;\n"
     "        for (uint t = 0u; t < TG; t++) {\n"
-    "            a += q[t];\n"
-    "            b = (isnan(p[t]) || isnan(b)) ? NAN : fmax(b, p[t]);\n"
+    "            ssq_merge(b, a, p[t], q[t]);\n"
     "            c = (isnan(w[t]) || isnan(c)) ? NAN : fmax(c, w[t]);\n"
     "            d |= f[t];\n"
     "        }\n"
-    "        if (cfg.z == 1u && (!isfinite(a) || !isfinite(b))) d |= ST_NONFIN;\n"
+    "        if (cfg.z == 1u && !isfinite(b)) d |= ST_NONFIN;\n"
     "        const float cnt = float(max(cfg.x * cfg.y, 1u));\n"
-    "        sum_out[0] = sqrt(a / cnt);\n"
+    "        sum_out[0] = b * sqrt(a / cnt);\n"
     "        sum_out[1] = b;\n"
     "        sum_out[2] = cfg.z == 1u ? c : mstats[2];\n"
     "        sum_out[3] = (d & ST_NONFIN) != 0u ? 1.0f : ((d & ST_RANGE) != 0u ? 2.0f : 0.0f);\n"
@@ -1062,10 +1102,11 @@ static NSString *dss_msl_part2(void)
     "    x[col + (P.full ? perm[i] : i)] = y[col + i];\n"
     "}\n"
     "\n"
-    "// x += correction (in y, elimination order).\n"
+    "// x += ldexp(correction, -sc) (correction in y, elimination order).\n"
     "kernel void dss_axpy(device const float *y [[buffer(0)]],\n"
     "                     device float *x [[buffer(1)]],\n"
     "                     device const uint *perm [[buffer(2)]],\n"
+    "                     device const float *cstats [[buffer(3)]],\n"
     "                     constant SP &P [[buffer(4)]],\n"
     "                     uint2 gid [[thread_position_in_grid]])\n"
     "{\n"
@@ -1073,7 +1114,8 @@ static NSString *dss_msl_part2(void)
     "    if (i >= P.n) return;\n"
     "    const ulong col = (ulong)gid.y * P.n;\n"
     "    const uint d = P.full ? perm[i] : i;\n"
-    "    x[col + d] = x[col + d] + y[col + i];\n"
+    "    const int sc = P.full ? int(cstats[4u * gid.y + 3u]) : 0;\n"
+    "    x[col + d] = x[col + d] + (sc != 0 ? ldexp(y[col + i], -sc) : y[col + i]);\n"
     "}\n"
     "\n"
     "// Forward step for the fronts of one level: grid (front, column chunk, B).\n"
@@ -1453,8 +1495,9 @@ static NSString *dss_msl_part2(void)
     "    lo += e;\n"
     "}\n"
     "\n"
-    "// r = b - A x in float-float, A in the caller's order; r goes to y in\n"
-    "// elimination order, scaled per column by the largest |r| when asked.\n"
+    "// r = ldexp(b - A x, sc) in float-float, A in the caller's order; r goes\n"
+    "// to y in elimination order, with power-of-2 exponent sc stored in\n"
+    "// cstats[4*bk + 3] to keep residuals out of subnormal FTZ and overflow.\n"
     "kernel void dss_resid(device const float *vals [[buffer(0)]],\n"
     "                      device const float *x [[buffer(1)]],\n"
     "                      device const float *bsrc [[buffer(2)]],\n"
@@ -1464,20 +1507,50 @@ static NSString *dss_msl_part2(void)
     "                      device const uint *fcol [[buffer(6)]],\n"
     "                      device const uint *fval [[buffer(7)]],\n"
     "                      device const uint *iperm [[buffer(8)]],\n"
-    "                      uint2 gid [[thread_position_in_grid]])\n"
+    "                      device float *cstats [[buffer(9)]],\n"
+    "                      uint tg [[threadgroup_position_in_grid]],\n"
+    "                      uint tid [[thread_index_in_threadgroup]])\n"
     "{\n"
-    "    const uint i = gid.x;\n"
-    "    if (i >= P.n) return;\n"
-    "    const uint bk = gid.y;\n"
+    "    const uint bk = tg;\n"
     "    const uint b = bk / P.K;\n"
     "    device const float *v = vals + (ulong)b * P.nnz;\n"
     "    device const float *xc = x + (ulong)bk * P.n;\n"
-    "    float hi = 0.0f, lo = 0.0f;\n"
-    "    for (uint t = fptr[i]; t < fptr[i + 1u]; t++) two_prod_add(hi, lo, v[fval[t]], xc[fcol[t]]);\n"
-    "    float rh = bsrc[(ulong)bk * P.n + i], rl = 0.0f;\n"
-    "    two_sum(rh, rl, -hi);\n"
-    "    rl -= lo;\n"
-    "    y[(ulong)bk * P.n + iperm[i]] = rh + rl;\n"
+    "    device const float *bc = bsrc + (ulong)bk * P.n;\n"
+    "    float bmax = 0.0f, amax = 0.0f;\n"
+    "    for (uint i = tid; i < P.n; i += TG) {\n"
+    "        bmax = fmax(bmax, fabs(bc[i]));\n"
+    "        for (uint t = fptr[i]; t < fptr[i + 1u]; t++) amax = fmax(amax, fabs(v[fval[t]]));\n"
+    "    }\n"
+    "    threadgroup float rm[2][TG];\n"
+    "    threadgroup int shsc;\n"
+    "    rm[0][tid] = bmax;\n"
+    "    rm[1][tid] = amax;\n"
+    "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+    "    if (tid == 0u) {\n"
+    "        float bm = 0.0f, am = 0.0f;\n"
+    "        for (uint q = 0u; q < TG; q++) {\n"
+    "            bm = fmax(bm, rm[0][q]);\n"
+    "            am = fmax(am, rm[1][q]);\n"
+    "        }\n"
+    "        int sc = 0;\n"
+    "        if (bm > 0.0f && bm < 1e-18f && am < 1e18f) sc = 64;\n"
+    "        else if ((bm > 1e18f || am > 1e18f) && bm > 1e-18f && am > 1e-18f) sc = -64;\n"
+    "        shsc = sc;\n"
+    "        cstats[4u * bk + 3u] = float(sc);\n"
+    "    }\n"
+    "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+    "    const int sc = shsc;\n"
+    "    for (uint i = tid; i < P.n; i += TG) {\n"
+    "        float hi = 0.0f, lo = 0.0f;\n"
+    "        for (uint t = fptr[i]; t < fptr[i + 1u]; t++) {\n"
+    "            const float a = sc != 0 ? ldexp(v[fval[t]], sc) : v[fval[t]];\n"
+    "            two_prod_add(hi, lo, a, xc[fcol[t]]);\n"
+    "        }\n"
+    "        float rh = sc != 0 ? ldexp(bc[i], sc) : bc[i], rl = 0.0f;\n"
+    "        two_sum(rh, rl, -hi);\n"
+    "        rl -= lo;\n"
+    "        y[(ulong)bk * P.n + iperm[i]] = rh + rl;\n"
+    "    }\n"
     "}\n"
     "\n"
     "// Triangle times x for the triangular solves' residual r = b - T x, with\n"
@@ -1632,62 +1705,125 @@ static NSString *dss_msl_part2(void)
     "    device const float *xc = x + (ulong)bk * P.n;\n"
     "    device const float *bc = bsrc + (ulong)bk * P.n;\n"
     "    device const float *v = vals + (ulong)b * P.nnz;\n"
-    "    float xs = 0.0f, pk = 0.0f, rs = 0.0f, bs = 0.0f, as = 0.0f;\n"
+    "    int sc = 0;\n"
+    "    threadgroup float red[8][TG];\n"
+    "    threadgroup uint bad[TG];\n"
+    "    threadgroup int shsc;\n"
+    "    if (mode == 1u) {\n"
+    "        float bmax = 0.0f, amax = 0.0f;\n"
+    "        for (uint i = tid; i < P.n; i += TG) {\n"
+    "            bmax = fmax(bmax, fabs(bc[i]));\n"
+    "            for (uint q = fptr[i]; q < fptr[i + 1u]; q++) amax = fmax(amax, fabs(v[fval[q]]));\n"
+    "        }\n"
+    "        red[0][tid] = bmax;\n"
+    "        red[1][tid] = amax;\n"
+    "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+    "        if (tid == 0u) {\n"
+    "            float bm = 0.0f, am = 0.0f;\n"
+    "            for (uint q = 0u; q < TG; q++) {\n"
+    "                bm = fmax(bm, red[0][q]);\n"
+    "                am = fmax(am, red[1][q]);\n"
+    "            }\n"
+    "            int s = 0;\n"
+    "            if (bm > 0.0f && bm < 1e-18f && am < 1e18f) s = 64;\n"
+    "            else if ((bm > 1e18f || am > 1e18f) && bm > 1e-18f && am > 1e-18f) s = -64;\n"
+    "            shsc = s;\n"
+    "        }\n"
+    "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+    "        sc = shsc;\n"
+    "    }\n"
+    "    float sx = 0.0f, qx = 0.0f, sr = 0.0f, qr = 0.0f;\n"
+    "    float sb = 0.0f, qb = 0.0f, sa = 0.0f, qa = 0.0f;\n"
     "    bool nan_seen = false;\n"
     "    for (uint i = tid; i < P.n; i += TG) {\n"
     "        const float xi = xc[i];\n"
-    "        xs = fma(xi, xi, xs);\n"
-    "        pk = fmax(pk, fabs(xi));\n"
+    "        ssq_add(sx, qx, xi);\n"
     "        if (!isfinite(xi)) nan_seen = true;\n"
     "        if (mode == 0u) continue;\n"
-    "        bs = fma(bc[i], bc[i], bs);\n"
+    "        const float bi = (mode == 1u && sc != 0) ? ldexp(bc[i], sc) : bc[i];\n"
+    "        ssq_add(sb, qb, bi);\n"
     "        float ri;\n"
     "        if (mode == 1u) {\n"
     "            float hi = 0.0f, lo = 0.0f;\n"
     "            for (uint q = fptr[i]; q < fptr[i + 1u]; q++) {\n"
-    "                const float a = v[fval[q]];\n"
+    "                const float a = sc != 0 ? ldexp(v[fval[q]], sc) : v[fval[q]];\n"
     "                two_prod_add(hi, lo, a, xc[fcol[q]]);\n"
-    "                as = fma(a, a, as);\n"
+    "                ssq_add(sa, qa, a);\n"
     "            }\n"
-    "            float rh = bc[i], rl = 0.0f;\n"
+    "            float rh = bi, rl = 0.0f;\n"
     "            two_sum(rh, rl, -hi);\n"
     "            rl -= lo;\n"
     "            ri = rh + rl;\n"
     "        } else {\n"
     "            ri = rres[(ulong)bk * P.n + i];\n"
     "        }\n"
-    "        rs = fma(ri, ri, rs);\n"
+    "        ssq_add(sr, qr, ri);\n"
     "    }\n"
-    "    threadgroup float red[5][TG];\n"
-    "    threadgroup uint bad[TG];\n"
-    "    red[0][tid] = xs;\n"
-    "    red[1][tid] = pk;\n"
-    "    red[2][tid] = rs;\n"
-    "    red[3][tid] = bs;\n"
-    "    red[4][tid] = as;\n"
+    "    red[0][tid] = sx;\n"
+    "    red[1][tid] = qx;\n"
+    "    red[2][tid] = sr;\n"
+    "    red[3][tid] = qr;\n"
+    "    red[4][tid] = sb;\n"
+    "    red[5][tid] = qb;\n"
+    "    red[6][tid] = sa;\n"
+    "    red[7][tid] = qa;\n"
     "    bad[tid] = nan_seen ? 1u : 0u;\n"
     "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
     "    if (tid == 0u) {\n"
-    "        float a = 0.0f, p = 0.0f, r2 = 0.0f, b2 = 0.0f, a2 = 0.0f;\n"
+    "        float px = 0.0f, xq = 0.0f, pr = 0.0f, rq = 0.0f;\n"
+    "        float pb = 0.0f, bq = 0.0f, pa = 0.0f, aq = 0.0f;\n"
     "        uint nb = 0u;\n"
     "        for (uint q = 0u; q < TG; q++) {\n"
-    "            a += red[0][q];\n"
-    "            p = fmax(p, red[1][q]);\n"
-    "            r2 += red[2][q];\n"
-    "            b2 += red[3][q];\n"
-    "            a2 += red[4][q];\n"
+    "            ssq_merge(px, xq, red[0][q], red[1][q]);\n"
+    "            if (mode != 0u) {\n"
+    "                ssq_merge(pr, rq, red[2][q], red[3][q]);\n"
+    "                ssq_merge(pb, bq, red[4][q], red[5][q]);\n"
+    "                if (mode == 1u) ssq_merge(pa, aq, red[6][q], red[7][q]);\n"
+    "            }\n"
     "            nb |= bad[q];\n"
     "        }\n"
     "        float rel = 0.0f;\n"
-    "        if (mode == 1u) {\n"
-    "            const float den = sqrt(a2) * sqrt(a) + sqrt(b2);\n"
-    "            rel = den > 0.0f ? sqrt(r2) / den : sqrt(r2);\n"
-    "        } else if (mode == 2u) {\n"
-    "            const float den = sqrt(a) + sqrt(b2);\n"
-    "            rel = den > 0.0f ? sqrt(r2) / den : sqrt(r2);\n"
+    "        if (mode != 0u) {\n"
+    "            if (!isfinite(pr) || !isfinite(pb) || !isfinite(px) ||\n"
+    "                (mode == 1u && !isfinite(pa))) {\n"
+    "                rel = NAN;\n"
+    "            } else if (pr > 0.0f) {\n"
+    "                int er = 0;\n"
+    "                const float mr = frexp(pr, er);\n"
+    "                const float nr = mr * sqrt(rq);\n"
+    "                const bool has1 = mode == 1u ? (pa > 0.0f && px > 0.0f) : (px > 0.0f);\n"
+    "                const bool has2 = pb > 0.0f;\n"
+    "                if (!has1 && !has2) {\n"
+    "                    rel = pr * sqrt(rq);\n"
+    "                } else {\n"
+    "                    int e1 = 0, e2 = 0;\n"
+    "                    float m1 = 0.0f, m2 = 0.0f;\n"
+    "                    if (has1) {\n"
+    "                        int ex = 0;\n"
+    "                        const float mx = frexp(px, ex);\n"
+    "                        if (mode == 1u) {\n"
+    "                            int ea = 0;\n"
+    "                            const float ma = frexp(pa, ea);\n"
+    "                            m1 = ma * mx * sqrt(aq) * sqrt(xq);\n"
+    "                            e1 = ea + ex;\n"
+    "                        } else {\n"
+    "                            m1 = mx * sqrt(xq);\n"
+    "                            e1 = ex;\n"
+    "                        }\n"
+    "                    }\n"
+    "                    if (has2) {\n"
+    "                        const float mb = frexp(pb, e2);\n"
+    "                        m2 = mb * sqrt(bq);\n"
+    "                    }\n"
+    "                    const int emax = has1 ? (has2 ? max(e1, e2) : e1) : e2;\n"
+    "                    const float den = (has1 ? ldexp(m1, e1 - emax) : 0.0f) +\n"
+    "                                      (has2 ? ldexp(m2, e2 - emax) : 0.0f);\n"
+    "                    rel = den > 0.0f ? ldexp(nr / den, er - emax) : pr * sqrt(rq);\n"
+    "                }\n"
+    "            }\n"
     "        }\n"
-    "        cstats[4u * bk] = a;\n"
-    "        cstats[4u * bk + 1u] = nb ? NAN : p;\n"
+    "        cstats[4u * bk] = xq;\n"
+    "        cstats[4u * bk + 1u] = nb ? NAN : px;\n"
     "        cstats[4u * bk + 2u] = rel;\n"
     "        cstats[4u * bk + 3u] = 0.0f;\n"
     "    }\n"
@@ -2785,6 +2921,9 @@ static void enc_cols(dss_senc *E, uint32_t kern, id<MTLBuffer> y, id<MTLBuffer> 
     [E->enc setBuffer:y offset:0 atIndex:0];
     [E->enc setBuffer:x offset:xoff atIndex:1];
     [E->enc setBuffer:E->pl->b_perm offset:0 atIndex:2];
+    if (kern == K_AXPY) {
+        [E->enc setBuffer:E->sc->_b[SC_MSTATS] offset:0 atIndex:3];
+    }
     [E->enc setBytes:&E->P length:sizeof E->P atIndex:4];
     [E->enc dispatchThreadgroups:grid_cols(E) threadsPerThreadgroup:MTLSizeMake(DSS_TG, 1, 1)];
 }
@@ -2976,7 +3115,9 @@ static bm_status encode_solve(bm_gpu_dss *ctx, id<MTLCommandBuffer> cb, BmDssScr
             [enc setBuffer:pl->b_fcol offset:0 atIndex:6];
             [enc setBuffer:pl->b_fval offset:0 atIndex:7];
             [enc setBuffer:pl->b_iperm offset:0 atIndex:8];
-            [enc dispatchThreadgroups:grid_cols(&E) threadsPerThreadgroup:MTLSizeMake(DSS_TG, 1, 1)];
+            [enc setBuffer:sc->_b[SC_MSTATS] offset:0 atIndex:9];
+            [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)batch * K, 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(DSS_TG, 1, 1)];
         } else {
             enc_trmul(&E, y);
         }
@@ -3369,8 +3510,7 @@ static bm_status split_factor_one(bm_gpu_dss *ctx, const bm_dss_symbolic *sym,
     dss_fp P;
     fp_init(&P, pl, desc, 1u);
     id<MTLCommandBuffer> cb1 = [ctx->queue commandBuffer];
-    id<MTLCommandBuffer> cb2 = [ctx->queue commandBuffer];
-    if (cb1 == nil || cb2 == nil) return BM_ERR_METAL;
+    if (cb1 == nil) return BM_ERR_METAL;
     id<MTLBlitCommandEncoder> blit = [cb1 blitCommandEncoder];
     if (blit == nil) return BM_ERR_METAL;
     [blit fillBuffer:sc->_b[SC_MST] range:NSMakeRange(0, 4u) value:0];
@@ -3389,9 +3529,21 @@ static bm_status split_factor_one(bm_gpu_dss *ctx, const bm_dss_symbolic *sym,
         sym, kind, desc, pl->split_mask, (const float *)fb->vals.contents, fac,
         (float *)sc->_b[SC_UPD].contents, clp, threads, &cflag);
     const uint64_t t_cpu = bm_cpu_now_ns() - t0;
+    if (cpu_err != BM_OK) {
+        [cb1 waitUntilCompleted];
+        return cpu_err;
+    }
+    id<MTLCommandBuffer> cb2 = [ctx->queue commandBuffer];
+    if (cb2 == nil) {
+        [cb1 waitUntilCompleted];
+        return BM_ERR_METAL;
+    }
     if (pl->split_steps[1].n > 0u) {
         id<MTLComputeCommandEncoder> enc = [cb2 computeCommandEncoder];
-        if (enc == nil) return BM_ERR_METAL;
+        if (enc == nil) {
+            [cb1 waitUntilCompleted];
+            return BM_ERR_METAL;
+        }
         enc_factor_steps(enc, ctx->cache, pl, &pl->split_steps[1], pl->split_items, sc, &P, fb,
                          1u);
         [enc endEncoding];
@@ -3404,7 +3556,6 @@ static bm_status split_factor_one(bm_gpu_dss *ctx, const bm_dss_symbolic *sym,
         cb2.status != MTLCommandBufferStatusCompleted) {
         return BM_ERR_GPU;
     }
-    if (cpu_err != BM_OK) return cpu_err;
     uint64_t gns = 0ull;
     const id<MTLCommandBuffer> cbs[2] = {cb1, cb2};
     for (int i = 0; i < 2; i++) {
@@ -3880,6 +4031,32 @@ static bm_status hetero_solve_split(bm_gpu_dss *ctx, const bm_dss_symbolic *sym,
     return err;
 }
 
+static bm_status gpu_only_solve(bm_gpu_dss *ctx, BmDssPlan *pl, const dss_scall *s,
+                                const dss_sbufs *sb, bm_dss_info *info)
+{
+    BmDssScratch *sc = ctx->sync_scratch;
+    id<MTLCommandBuffer> cb = [ctx->queue commandBuffer];
+    if (cb == nil) return BM_ERR_METAL;
+    dss_sbufs gsb = *sb;
+    gsb.sum = nil;
+    bm_status st = encode_solve(ctx, cb, sc, pl, s->op, s->flags, s->refine, s->batch, s->nrhs,
+                                &gsb);
+    if (st != BM_OK) return st;
+    double gns = 0.0;
+    st = commit_and_wait_locked(ctx, cb, info != NULL ? &gns : NULL);
+    if (st != BM_OK) return st;
+    const float *sum = (const float *)sc->_b[SC_SUM].contents;
+    if (info != NULL) {
+        memset(info, 0, sizeof *info);
+        info->gpu_items = s->batch * s->nrhs;
+        info->output_rms = sum[0];
+        info->output_peak = sum[1];
+        info->aux_value = sum[2];
+        info->gpu_ns = gns;
+    }
+    return summary_status(sum[3]);
+}
+
 static bm_status hetero_solve_locked(bm_gpu_dss *ctx, const bm_dss_symbolic *sym, BmDssPlan *pl,
                                      const dss_scall *s, const dss_sbufs *sb,
                                      const bm_dss_params *params, bm_dss_info *info)
@@ -3906,13 +4083,16 @@ static bm_status hetero_solve_locked(bm_gpu_dss *ctx, const bm_dss_symbolic *sym
         bm_status st;
         if (cfg == DSS_TUNE_CPU) {
             st = cpu_solve_call(sym, s, sb->fac, sb->piv, sb->vals, sb->b, sb->x, params, info);
+        } else if (cfg == DSS_TUNE_GPU) {
+            st = gpu_only_solve(ctx, pl, s, sb, info);
         } else {
-            uint32_t g = total;
-            if (cfg == DSS_TUNE_SPLIT) {
-                g = choose_gpu_items(total, frac > 0.0 ? frac : DSS_HETERO_MIN_FRAC, step, 1u);
-                if (g == 0u) g = 1u;
+            const uint32_t g =
+                choose_gpu_items(total, frac > 0.0 ? frac : DSS_HETERO_MIN_FRAC, step, 1u);
+            if (g == 0u) {
+                st = cpu_solve_call(sym, s, sb->fac, sb->piv, sb->vals, sb->b, sb->x, params, info);
+            } else {
+                st = hetero_solve_split(ctx, sym, pl, s, sb, params, info, key, flops, g);
             }
-            st = hetero_solve_split(ctx, sym, pl, s, sb, params, info, key, flops, g);
         }
         if (st == BM_OK) tune_record(tr, cfg, bm_cpu_now_ns() - w0);
         return st;

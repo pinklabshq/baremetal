@@ -1060,23 +1060,29 @@ static int check_factor(dvs_state *st, int side, int corrupt, char *msg,
         // Inertia and log|det| of matrix 0 against the closed form.
         id<MTLBuffer> det = alloc_shared((size_t)B * 8u);
         id<MTLBuffer> in = alloc_shared((size_t)B * 12u);
-        bm_dss_factor_desc fd = {.batch = B};
-        bm_status s = bm_gpu_dss_ldlt_factor_f32(
-            st->eng, st->sym, &fd, (__bridge void *)st->o_vals,
-            (__bridge void *)st->o_fac, (__bridge void *)st->o_piv,
-            (__bridge void *)det, (__bridge void *)in, &st->prm, NULL);
-        const uint32_t *iv = (const uint32_t *)in.contents;
-        const float *dv = (const float *)det.contents;
-        const double rel = fabs((double)dv[0] - st->ex_logdet) /
-                           fmax(1.0, fabs(st->ex_logdet));
-        if (s != BM_OK || iv[0] != st->ex_pos || iv[1] != st->ex_neg ||
-            iv[2] != 0u || !(rel <= 1e-4)) {
+        if (det == nil || in == nil) {
             ok = 0;
+            const size_t used = strlen(msg);
+            snprintf(msg + used, msz - used, "; out of memory for inertia check");
+        } else {
+            bm_dss_factor_desc fd = {.batch = B};
+            bm_status s = bm_gpu_dss_ldlt_factor_f32(
+                st->eng, st->sym, &fd, (__bridge void *)st->o_vals,
+                (__bridge void *)st->o_fac, (__bridge void *)st->o_piv,
+                (__bridge void *)det, (__bridge void *)in, &st->prm, NULL);
+            const uint32_t *iv = (const uint32_t *)in.contents;
+            const float *dv = (const float *)det.contents;
+            const double rel = fabs((double)dv[0] - st->ex_logdet) /
+                               fmax(1.0, fabs(st->ex_logdet));
+            if (s != BM_OK || iv[0] != st->ex_pos || iv[1] != st->ex_neg ||
+                iv[2] != 0u || !(rel <= 1e-4)) {
+                ok = 0;
+            }
+            const size_t used = strlen(msg);
+            snprintf(msg + used, msz - used,
+                     "; inertia (%u,%u,%u) want (%u,%u,0), log|det| rel err %.2g",
+                     iv[0], iv[1], iv[2], st->ex_pos, st->ex_neg, rel);
         }
-        const size_t used = strlen(msg);
-        snprintf(msg + used, msz - used,
-                 "; inertia (%u,%u,%u) want (%u,%u,0), log|det| rel err %.2g",
-                 iv[0], iv[1], iv[2], st->ex_pos, st->ex_neg, rel);
     }
     free(x);
     free(xd);
@@ -1761,10 +1767,15 @@ bm_status vs_dss_prepare(const vs_request *request, vs_pair *pair,
 
         bm_status bs = run_base(st, &st->best);
         bm_status os = run_ours(st, 1);
-        pair->check_pass[VS_BASE] =
-            bs == BM_OK && check_side(st, VS_BASE, request->corrupt == VS_BASE,
-                                      pair->check[VS_BASE],
-                                      sizeof pair->check[VS_BASE]);
+        if (bs != BM_OK) {
+            snprintf(pair->check[VS_BASE], sizeof pair->check[VS_BASE],
+                     "Apple baseline returned %d", (int)bs);
+            pair->check_pass[VS_BASE] = 0;
+        } else {
+            pair->check_pass[VS_BASE] = check_side(
+                st, VS_BASE, request->corrupt == VS_BASE, pair->check[VS_BASE],
+                sizeof pair->check[VS_BASE]);
+        }
         if (os != BM_OK) {
             snprintf(pair->check[VS_OURS], sizeof pair->check[VS_OURS],
                      "our call returned %d", (int)os);
