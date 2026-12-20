@@ -213,12 +213,34 @@ INLINE v3 vmad(v3 a, float s, v3 b)
     return v3m(FMA(s, b.x, a.x), FMA(s, b.y, a.y), FMA(s, b.z, a.z));
 }
 
-INLINE float vlen(v3 a) { return SQRT(vdot(a, a)); }
+INLINE float vmaxabs(v3 a)
+{
+    return FMAX(FABS(a.x), FMAX(FABS(a.y), FABS(a.z)));
+}
+
+INLINE float vlen(v3 a)
+{
+    const float d2 = vdot(a, a);
+    if (d2 > FLT_TINY && d2 < 1.0e36f) return SQRT(d2);
+    const float m = vmaxabs(a);
+    if (!(m > 0.0f)) return 0.0f;
+    if (!ISFINITE(m)) return m;
+    const v3 s = v3m(a.x / m, a.y / m, a.z / m);
+    return m * SQRT(vdot(s, s));
+}
 
 INLINE v3 vnorm(v3 a)
 {
-    const float l = vlen(a);
-    return v3m(a.x / l, a.y / l, a.z / l);
+    const float d2 = vdot(a, a);
+    if (d2 > FLT_TINY && d2 < 1.0e36f) {
+        const float l = SQRT(d2);
+        return v3m(a.x / l, a.y / l, a.z / l);
+    }
+    const float m = vmaxabs(a);
+    if (!(m > 0.0f) || !ISFINITE(m)) return v3m(0.0f, 0.0f, 1.0f);
+    const v3 s = v3m(a.x / m, a.y / m, a.z / m);
+    const float l = SQRT(vdot(s, s));
+    return v3m(s.x / l, s.y / l, s.z / l);
 }
 
 INLINE float vmaxc(v3 a) { return FMAX(a.x, FMAX(a.y, a.z)); }
@@ -671,7 +693,8 @@ INLINE int slab(v3 mn, v3 mx, v3 o, v3 inv, float tmin, float tmax,
     const float t1z = (hz - o.z) * inv.z;
     const float tn = FMAX(tmin, FMAX(t0x, FMAX(t0y, t0z)));
     const float tfr = FMIN(t1x, FMIN(t1y, t1z));
-    const float tf = FMIN(tmax, FMA(FABS(tfr), BOX_SLACK, tfr));
+    const float tf =
+        FMIN(tmax, tfr * (tfr < 0.0f ? (1.0f - BOX_SLACK) : (1.0f + BOX_SLACK)));
     *tn_out = tn;
     return tn <= tf;
 }
@@ -869,7 +892,7 @@ INLINE int surf_from_g(TH const pscene *s, DEV bm_pbr_gbuffer *g, TH surf *sf)
     const v3 n = v3ld(g->normal);
     const v3 wo = v3ld(g->wo);
     if (!vfinite(x) || !vfinite(n) || !vfinite(wo)) return 0;
-    if (!(vdot(n, n) > 0.0f) || !(vdot(wo, wo) > 0.0f)) return 0;
+    if (!(vmaxabs(n) > 0.0f) || !(vmaxabs(wo) > 0.0f)) return 0;
     surf_init(s, sf, x, vnorm(n), vnorm(wo), g->tri_id, mat_index(s, g->mat_id));
     return 1;
 }
@@ -999,8 +1022,8 @@ INLINE int prim_ray(CST pbr_fc *fc, DEV bm_pbr_ray *rays, uint32_t x, uint32_t y
         const v3 rd = v3ld(ry->dir);
         const float r0 = ry->tmin;
         const float r1 = ry->tmax;
-        const int ok = vfinite(ro) && vmaxc(v3m(FABS(ro.x), FABS(ro.y), FABS(ro.z))) <= BM_PBR_COORD_MAX &&
-                       vfinite(rd) && vdot(rd, rd) > 0.0f && ISFINITE(r0) && ISFINITE(r1) && r0 <= r1;
+        const int ok = vfinite(ro) && vmaxabs(ro) <= BM_PBR_COORD_MAX &&
+                       vfinite(rd) && vmaxabs(rd) > 0.0f && ISFINITE(r0) && ISFINITE(r1) && r0 <= r1;
         if (ok) {
             *o = ro;
             *d = rd;
@@ -1484,7 +1507,7 @@ INLINE int gb_hit(DEV bm_pbr_gbuffer *g)
 {
     return g->tri_id != BM_PBR_INVALID && ISFINITE(g->hit_t) && g->hit_t >= 0.0f &&
            vfinite(v3ld(g->normal)) && vfinite(v3ld(g->pos)) &&
-           vdot(v3ld(g->normal), v3ld(g->normal)) > 0.0f;
+           vmaxabs(v3ld(g->normal)) > 0.0f;
 }
 
 INLINE svgf_feat svgf_feature(CST pbr_fc *fc, DEV bm_pbr_gbuffer *gb, uint32_t x,
@@ -1529,13 +1552,14 @@ INLINE bm_pbr_svgf_history svgf_temporal(CST pbr_fc *fc, DEV float *color,
     v3 c = v3m(color[pix * 4u], color[pix * 4u + 1u], color[pix * 4u + 2u]);
     if (!vfinite(c)) c = v3m(0.0f, 0.0f, 0.0f);
     const float l = lum(c);
+    const float l2 = FMIN(l * l, PBR_FAR);
     bm_pbr_svgf_history o;
     o.color[0] = c.x;
     o.color[1] = c.y;
     o.color[2] = c.z;
     o.color[3] = 1.0f;
     o.moments[0] = l;
-    o.moments[1] = l * l;
+    o.moments[1] = l2;
     o.moments[2] = 0.0f;
     o.moments[3] = 0.0f;
     DEV bm_pbr_gbuffer *g = &gb[pix];
@@ -1598,7 +1622,7 @@ INLINE bm_pbr_svgf_history svgf_temporal(CST pbr_fc *fc, DEV float *color,
     o.color[1] = FMA(ac, c.y - hc.y, hc.y);
     o.color[2] = FMA(ac, c.z - hc.z, hc.z);
     o.moments[0] = FMA(am, l - h1, h1);
-    o.moments[1] = FMA(am, l * l - h2, h2);
+    o.moments[1] = FMA(am, l2 - h2, h2);
     o.moments[2] = len;
     return o;
 }
@@ -1657,6 +1681,7 @@ INLINE v4 svgf_variance(CST pbr_fc *fc, DEV svgf_feat *ft, DEV bm_pbr_svgf_histo
         const float m2 = s2 / sw;
         var = FMAX(0.0f, m2 - m1 * m1);
     }
+    if (!ISFINITE(var)) var = 0.0f;
     return v4m(t->color[0], t->color[1], t->color[2], var);
 }
 
@@ -1755,7 +1780,7 @@ HIDDEN bm_status bm_pbr_fc_view(const bm_pbr_view *view, pbr_fc *fc);
 HIDDEN const float *bm_pbr_ggx_table(void);
 HIDDEN uint32_t bm_pbr_ggx_table_len(void);
 HIDDEN uint32_t bm_pbr_restir_halo(float radius);
-HIDDEN uint32_t bm_pbr_svgf_halo(void);
+HIDDEN uint32_t bm_pbr_svgf_halo(uint32_t levels);
 HIDDEN size_t bm_pbr_cpu_scratch_bytes(uint32_t op, const pbr_fc *fc);
 HIDDEN bm_status bm_pbr_cpu_run(uint32_t op, const bm_pbr_scene *scene,
                                 const pbr_fc *fc, const pbr_io *io,
@@ -1960,7 +1985,9 @@ static bm_status cam_basis(const bm_pbr_camera *c, v3 *fwd, v3 *right, v3 *upv,
     const v3 f = vsub(v3ld(c->target), v3ld(c->eye));
     if (!(vdot(f, f) > 1e-20f)) return BM_ERR_NONFINITE;
     *fwd = vnorm(f);
-    const v3 r = vcross(*fwd, v3ld(c->up));
+    const v3 u = v3ld(c->up);
+    if (!(vmaxabs(u) > 0.0f)) return BM_ERR_NONFINITE;
+    const v3 r = vcross(*fwd, vnorm(u));
     if (!(vdot(r, r) > 1e-12f)) return BM_ERR_NONFINITE;
     *right = vnorm(r);
     *upv = vcross(*right, *fwd);
@@ -2125,7 +2152,12 @@ HIDDEN uint32_t bm_pbr_restir_halo(float radius)
     return (uint32_t)ceilf(radius) + 1u;
 }
 
-HIDDEN uint32_t bm_pbr_svgf_halo(void) { return 68u; }
+HIDDEN uint32_t bm_pbr_svgf_halo(uint32_t levels)
+{
+    if (levels == 0u) return 1u;
+    if (levels > 5u) levels = 5u;
+    return 2u * ((1u << levels) - 1u) + 1u;
+}
 
 // Scene validation split by priority: *range_st gets BM_ERR_RANGE for counts
 // or material enumerations, *value_st BM_ERR_NONFINITE for values. Returns
@@ -2266,14 +2298,26 @@ bm_status bm_pbr_lights_build(uint32_t n_tri, const float *tri,
         n_mat > BM_PBR_MAX_MATERIALS) {
         return BM_ERR_RANGE;
     }
+    if (out != NULL && cap > 0u) {
+        const size_t ob = (size_t)cap * sizeof *out;
+        if (overlaps(out, ob, tri, (size_t)n_tri * 9u * sizeof(float)) ||
+            overlaps(out, ob, tri_mat,
+                     tri_mat != NULL ? (size_t)n_tri * sizeof *tri_mat : 0u) ||
+            overlaps(out, ob, mats, (size_t)n_mat * sizeof *mats)) {
+            return BM_ERR_ARG;
+        }
+    }
     for (uint32_t i = 0u; i < n_mat; i++) {
         if (bm_pbr_material_check(&mats[i]) == BM_ERR_RANGE) return BM_ERR_RANGE;
     }
     uint32_t cnt = 0u;
     double total = 0.0;
     for (uint32_t pass = 0u; pass < 2u; pass++) {
-        if (pass == 1u && out == NULL) break;
-        if (pass == 1u && cnt > cap) return BM_ERR_RANGE;
+        if (pass == 1u) {
+            if (out == NULL) break;
+            if (cnt > cap) return BM_ERR_RANGE;
+            if (!isfinite((float)total)) return BM_ERR_NONFINITE;
+        }
         uint32_t k = 0u;
         for (uint32_t i = 0u; i < n_tri; i++) {
             const float *t = tri + (size_t)i * 9u;
@@ -2306,10 +2350,11 @@ bm_status bm_pbr_lights_build(uint32_t n_tri, const float *tri,
             l->alias = k - 1u;
         }
     }
+    const float tot_f = (float)total;
+    if (!isfinite(tot_f)) return BM_ERR_NONFINITE;
     *n_light = cnt;
-    *power = (float)total;
+    *power = tot_f;
     if (out == NULL || cnt == 0u) return BM_OK;
-    if (!isfinite(*power)) return BM_ERR_NONFINITE;
     double *s = (double *)malloc((size_t)cnt * sizeof(double));
     uint32_t *small = (uint32_t *)malloc((size_t)cnt * sizeof(uint32_t));
     uint32_t *large = (uint32_t *)malloc((size_t)cnt * sizeof(uint32_t));
@@ -3350,8 +3395,10 @@ static inline uint32x4_t pkt_box(const pkt *p, const float *mn, const float *mx,
         vmaxnmq_f32(p->tmin, vmaxnmq_f32(t0x, vmaxnmq_f32(t0y, t0z)));
     const float32x4_t cull = vfmaq_f32(p->bt, vabsq_f32(p->bt), vdupq_n_f32(CULL_SLACK));
     const float32x4_t tfr = vminnmq_f32(t1x, vminnmq_f32(t1y, t1z));
-    const float32x4_t tf =
-        vminnmq_f32(cull, vfmaq_f32(tfr, vabsq_f32(tfr), vdupq_n_f32(BOX_SLACK)));
+    const float32x4_t sfac =
+        vbslq_f32(vcltq_f32(tfr, zero), vdupq_n_f32(1.0f - BOX_SLACK),
+                  vdupq_n_f32(1.0f + BOX_SLACK));
+    const float32x4_t tf = vminnmq_f32(cull, vmulq_f32(tfr, sfac));
     *tn_out = tn;
     return vandq_u32(vcleq_f32(tn, tf), p->active);
 }

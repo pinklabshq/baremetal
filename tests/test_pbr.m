@@ -1605,6 +1605,219 @@ static void test_cpu_tsan(void)
 }
 
 // ---------------------------------------------------------------------------
+// 8. Axis-aligned slab culling, tiny/extreme normal scaling, HDR SVGF, lights
+// ---------------------------------------------------------------------------
+
+static void test_cpu_hardening(void)
+{
+    // A. Off-axis triangles + axis-aligned rays hitting tfr == -INFINITY
+    // and tnr == +INFINITY in both scalar slab() and NEON 4-ray pkt_box().
+    float raw[4 * 9] = {
+        2.0f, 2.0f, 0.0f, 3.0f, 2.0f, 0.0f, 2.0f, 3.0f, 0.0f,
+        2.0f, 2.0f, -1.0f, 3.0f, 2.0f, -1.0f, 2.0f, 3.0f, -1.0f,
+        -3.0f, -3.0f, 0.0f, -2.0f, -3.0f, 0.0f, -3.0f, -2.0f, 0.0f,
+        // Tiny triangle: |e1 x e2| = 1e-20 (d2 = 1e-40 flushes on FTZ GPU)
+        0.0f, 0.0f, 0.0f, 1.0e-10f, 0.0f, 0.0f, 0.0f, 1.0e-10f, 0.0f,
+    };
+    bm_pbr_bvh_node nodes[4];
+    bm_pbr_tri ptris[4];
+    uint32_t perm[4];
+    uint32_t nn = 0u;
+    CHECK(bm_cpu_pbr_build_bvh_f32(4u, raw, NULL, nodes, ptris, perm, &nn,
+                                   NULL) == BM_OK,
+          "hardening build_bvh");
+    bm_pbr_material mat = mk_lambert(0.8f, 0.8f, 0.8f, 0.0f, 0.0f, 0.0f);
+    bm_pbr_scene sc = {4u, nn, 1u, 0u, nodes, ptris, &mat, NULL, 0.0f,
+                       {1.0f, 1.0f, 1.0f}};
+
+    // 8 caller rays -> exercises NEON 4-wide packet path twice.
+    bm_pbr_ray rays[8];
+    memset(rays, 0, sizeof rays);
+    for (int k = 0; k < 8; k++) {
+        rays[k].tmin = 0.0f;
+        rays[k].tmax = 20.0f;
+    }
+    // Rays 0..3: strict off-axis misses with exact 0 components (tfr == -Inf
+    // when origin > box.hi and d = (0,0,-1); tnr == +Inf when origin < box.lo).
+    rays[0].org[0] = 5.0f;
+    rays[0].org[1] = 5.0f;
+    rays[0].org[2] = 5.0f;
+    rays[0].dir[2] = -1.0f;
+    rays[1].org[0] = -5.0f;
+    rays[1].org[1] = -5.0f;
+    rays[1].org[2] = 5.0f;
+    rays[1].dir[2] = -1.0f;
+    rays[2].org[0] = 5.0f;
+    rays[2].org[1] = 0.5f;
+    rays[2].org[2] = 5.0f;
+    rays[2].dir[0] = -1.0f;
+    rays[3].org[0] = 0.5f;
+    rays[3].org[1] = 5.0f;
+    rays[3].org[2] = 5.0f;
+    rays[3].dir[1] = -1.0f;
+    // Ray 4: axis-aligned hit on triangle 0 at t = 5
+    rays[4].org[0] = 2.25f;
+    rays[4].org[1] = 2.25f;
+    rays[4].org[2] = 5.0f;
+    rays[4].dir[2] = -1.0f;
+    // Ray 5: hit on tiny triangle 3 with unit axis-aligned ray
+    rays[5].org[0] = 0.2e-10f;
+    rays[5].org[1] = 0.2e-10f;
+    rays[5].org[2] = 1.0f;
+    rays[5].dir[2] = -1.0f;
+    // Ray 6: hit on tiny triangle 3 with 1e25 unnormalized caller ray
+    rays[6].org[0] = 0.2e-10f;
+    rays[6].org[1] = 0.2e-10f;
+    rays[6].org[2] = 1.0f;
+    rays[6].dir[2] = -1.0e25f;
+    // Ray 7: off-axis miss with 1e25 unnormalized caller ray
+    rays[7].org[0] = 5.0f;
+    rays[7].org[1] = 5.0f;
+    rays[7].org[2] = 5.0f;
+    rays[7].dir[2] = -1.0e25f;
+
+    bm_pbr_view vw;
+    memset(&vw, 0, sizeof vw);
+    vw.width = 8u;
+    vw.height = 1u;
+    vw.cam = mk_cam(0.0f, 0.0f, 5.0f, 0.0f, 0.0f, 0.0f, 0.8f);
+    bm_pbr_gbuffer gb[8];
+    CHECK(bm_cpu_pbr_trace_primary_f32(&sc, &vw, rays, gb, NULL) == BM_OK,
+          "hardening trace caller rays");
+    for (int k = 0; k < 4; k++) {
+        CHECK(gb[k].tri_id == BM_PBR_INVALID,
+              "hardening off-axis miss k=%d got=%u", k, gb[k].tri_id);
+    }
+    CHECK(gb[7].tri_id == BM_PBR_INVALID,
+          "hardening 1e25 miss got=%u", gb[7].tri_id);
+    CHECK(gb[4].tri_id == 0u && fabsf(gb[4].hit_t - 5.0f) < 1e-5f,
+          "hardening axis hit tri=%u t=%.5f", gb[4].tri_id, gb[4].hit_t);
+    for (int k = 5; k <= 6; k++) {
+        const float exp_t = (k == 5) ? 1.0f : 1.0e-25f;
+        CHECK(gb[k].tri_id == 3u &&
+                  fabsf(gb[k].hit_t - exp_t) <= 1.0e-5f * exp_t &&
+                  isfinite(gb[k].normal[0]) && isfinite(gb[k].normal[1]) &&
+                  fabsf(gb[k].normal[2] - 1.0f) < 1e-5f &&
+                  fabsf(gb[k].wo[2] - 1.0f) < 1e-5f,
+              "hardening tiny tri k=%d id=%u t=%.3e n=(%.3f,%.3f,%.3f) wo=(%.3f,%.3f,%.3f)",
+              k, gb[k].tri_id, gb[k].hit_t, gb[k].normal[0], gb[k].normal[1],
+              gb[k].normal[2], gb[k].wo[0], gb[k].wo[1], gb[k].wo[2]);
+    }
+
+    // B. Extreme cam.up scales (1e-8 and 1e25) match unit cam.up = (0,1,0).
+    bm_pbr_gbuffer gb_ref[8], gb_up[8];
+    CHECK(bm_cpu_pbr_trace_primary_f32(&sc, &vw, NULL, gb_ref, NULL) == BM_OK,
+          "hardening cam ref");
+    const float up_scales[2] = {1.0e-8f, 1.0e25f};
+    for (int ui = 0; ui < 2; ui++) {
+        bm_pbr_view vu = vw;
+        vu.cam.up[1] = up_scales[ui];
+        CHECK(bm_cpu_pbr_trace_primary_f32(&sc, &vu, NULL, gb_up, NULL) ==
+                  BM_OK,
+              "hardening cam up=%.1e", up_scales[ui]);
+        CHECK(memcmp(gb_ref, gb_up, sizeof gb_ref) == 0,
+              "hardening cam up=%.1e exact parity", up_scales[ui]);
+    }
+
+    // C. Extreme gbuffer normal/wo scales (1e-20 and 1e25) in direct_mis.
+    bm_pbr_gbuffer ngb[4];
+    float rad_ref[16], rad_ext[16];
+    memset(ngb, 0, sizeof ngb);
+    for (int k = 0; k < 4; k++) {
+        ngb[k].hit_t = 1.0f;
+        ngb[k].tri_id = 0u;
+        ngb[k].normal[2] = 1.0f;
+        ngb[k].wo[2] = 1.0f;
+    }
+    vw.width = 4u;
+    CHECK(bm_cpu_pbr_direct_mis_f32(&sc, &vw, 8u, BM_PBR_BSDF_ONLY, ngb,
+                                    rad_ref, NULL) == BM_OK,
+          "hardening direct ref");
+    const float n_scales[2] = {1.0e-20f, 1.0e25f};
+    for (int ni = 0; ni < 2; ni++) {
+        for (int k = 0; k < 4; k++) {
+            ngb[k].normal[2] = n_scales[ni];
+            ngb[k].wo[2] = n_scales[ni];
+        }
+        CHECK(bm_cpu_pbr_direct_mis_f32(&sc, &vw, 8u, BM_PBR_BSDF_ONLY, ngb,
+                                        rad_ext, NULL) == BM_OK,
+              "hardening direct n=%.1e", n_scales[ni]);
+        for (int i = 0; i < 16; i++) {
+            CHECK(isfinite(rad_ext[i]) &&
+                      fabsf(rad_ext[i] - rad_ref[i]) < 1e-5f,
+                  "hardening direct n=%.1e i=%d got=%.4f ref=%.4f",
+                  n_scales[ni], i, rad_ext[i], rad_ref[i]);
+        }
+    }
+
+    // D. Finite 1e20 HDR 2-frame SVGF keeps hist_out and out finite.
+    const uint32_t SW = 16u, SH = 16u;
+    const size_t snp = (size_t)SW * SH;
+    bm_pbr_gbuffer *sgb =
+        (bm_pbr_gbuffer *)xcalloc(snp, sizeof(bm_pbr_gbuffer));
+    bm_pbr_svgf_history *sh0 =
+        (bm_pbr_svgf_history *)xcalloc(snp, sizeof(bm_pbr_svgf_history));
+    bm_pbr_svgf_history *sh1 =
+        (bm_pbr_svgf_history *)xcalloc(snp, sizeof(bm_pbr_svgf_history));
+    float *scol = (float *)xcalloc(snp * 4u, sizeof(float));
+    float *sout = (float *)xcalloc(snp * 4u, sizeof(float));
+    for (size_t i = 0u; i < snp; i++) {
+        sgb[i].hit_t = 2.0f;
+        sgb[i].normal[2] = 1.0f;
+        sgb[i].tri_id = 0u;
+        scol[i * 4u + 0u] = 1.0e20f;
+        scol[i * 4u + 1u] = 1.0e20f;
+        scol[i * 4u + 2u] = 1.0e20f;
+        scol[i * 4u + 3u] = 1.0f;
+    }
+    const bm_pbr_svgf_cfg scfg = bm_pbr_svgf_cfg_default();
+    CHECK(bm_cpu_pbr_svgf_denoise_f32(SW, SH, &scfg, scol, sgb, NULL, NULL, sh0,
+                                      sout, NULL) == BM_OK,
+          "hardening svgf hdr f0");
+    CHECK(bm_cpu_pbr_svgf_denoise_f32(SW, SH, &scfg, scol, sgb, sgb, sh0, sh1,
+                                      sout, NULL) == BM_OK,
+          "hardening svgf hdr f1");
+    uint32_t nonfin = 0u;
+    for (size_t i = 0u; i < snp; i++) {
+        for (int k = 0; k < 4; k++) {
+            if (!isfinite(sh1[i].color[k]) || !isfinite(sh1[i].moments[k]) ||
+                !isfinite(sout[i * 4u + (size_t)k])) {
+                nonfin++;
+            }
+        }
+    }
+    CHECK(nonfin == 0u, "hardening svgf hdr finite (bad=%u)", nonfin);
+    free(sgb);
+    free(sh0);
+    free(sh1);
+    free(scol);
+    free(sout);
+
+    // E. bm_pbr_lights_build overlap rejection & query-mode power overflow.
+    bm_pbr_material huge_em = mk_lambert(0.0f, 0.0f, 0.0f, 1e30f, 1e30f, 1e30f);
+    float huge_tri[9] = {0.0f, 0.0f, 0.0f, 1e6f, 0.0f, 0.0f, 0.0f, 1e6f, 0.0f};
+    uint32_t nl = 0u;
+    float pwr = 0.0f;
+    CHECK(bm_pbr_lights_build(1u, huge_tri, NULL, 1u, &huge_em, NULL, 0u, &nl,
+                              &pwr) == BM_ERR_NONFINITE,
+          "hardening lights query overflow");
+    bm_pbr_light lbuf[2];
+    memset(lbuf, 0x5A, sizeof lbuf);
+    CHECK(bm_pbr_lights_build(1u, huge_tri, NULL, 1u, &huge_em, lbuf, 2u, &nl,
+                              &pwr) == BM_ERR_NONFINITE,
+          "hardening lights build overflow");
+    CHECK(((const uint8_t *)lbuf)[0] == 0x5Au,
+          "hardening lights overflow atomic");
+    // Overlap between out and tri/mats must return BM_ERR_ARG
+    bm_pbr_material ok_em = mk_lambert(0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f);
+    bm_pbr_light aliased[2];
+    memcpy(aliased, raw, 9u * sizeof(float));
+    CHECK(bm_pbr_lights_build(1u, (const float *)aliased, NULL, 1u, &ok_em,
+                              aliased, 1u, &nl, &pwr) == BM_ERR_ARG,
+          "hardening lights overlap tri");
+}
+
+// ---------------------------------------------------------------------------
 // Metal GPU and Whole-Machine HETERO Tests (hw)
 // ---------------------------------------------------------------------------
 
@@ -2686,6 +2899,239 @@ static void test_gpu_tsan(id<MTLDevice> dev, id<MTLCommandQueue> q)
     host_scene_free(&hs);
 }
 
+static void test_hw_hardening(id<MTLDevice> dev, id<MTLCommandQueue> q)
+{
+    char msg[256] = "";
+    bm_gpu_pbr *ctx_gpu = NULL, *ctx_het = NULL;
+    CHECK(bm_gpu_pbr_create((__bridge void *)dev, (__bridge void *)q,
+                            BM_PBR_GPU, &ctx_gpu, msg, sizeof msg) == BM_OK,
+          "hw hardening create gpu: %s", msg);
+    CHECK(bm_gpu_pbr_create((__bridge void *)dev, (__bridge void *)q,
+                            BM_PBR_HETERO, &ctx_het, msg, sizeof msg) == BM_OK,
+          "hw hardening create het: %s", msg);
+
+    // A. Off-axis tfr == -INFINITY rays + tiny 1e-10 triangle (G16 FTZ) +
+    // 1e25 unnormalized caller rays on GPU & HETERO vs CPU reference.
+    float raw[4 * 9] = {
+        2.0f, 2.0f, 0.0f, 3.0f, 2.0f, 0.0f, 2.0f, 3.0f, 0.0f,
+        2.0f, 2.0f, -1.0f, 3.0f, 2.0f, -1.0f, 2.0f, 3.0f, -1.0f,
+        -3.0f, -3.0f, 0.0f, -2.0f, -3.0f, 0.0f, -3.0f, -2.0f, 0.0f,
+        0.0f, 0.0f, 0.0f, 1.0e-10f, 0.0f, 0.0f, 0.0f, 1.0e-10f, 0.0f,
+    };
+    host_scene hs;
+    memset(&hs, 0, sizeof hs);
+    hs.n_tri = 4u;
+    hs.n_mat = 1u;
+    hs.mats = (bm_pbr_material *)xcalloc(1u, sizeof(bm_pbr_material));
+    hs.mats[0] = mk_lambert(0.8f, 0.8f, 0.8f, 0.0f, 0.0f, 0.0f);
+    hs.raw_tri = (float *)xcalloc(4u * 9u, sizeof(float));
+    hs.raw_mat = (uint32_t *)xcalloc(4u, sizeof(uint32_t));
+    memcpy(hs.raw_tri, raw, sizeof raw);
+    host_scene_finalize(&hs, 1.0f, 1.0f, 1.0f);
+    gpu_scene_bufs gsb = upload_scene(dev, &hs);
+
+    const uint32_t RW = 8u, RH = 8u;
+    const size_t rnp = (size_t)RW * RH;
+    bm_pbr_ray *rays = (bm_pbr_ray *)xcalloc(rnp, sizeof(bm_pbr_ray));
+    for (size_t i = 0u; i < rnp; i++) {
+        rays[i].tmin = 0.0f;
+        rays[i].tmax = 20.0f;
+        switch (i & 7u) {
+        case 0u:
+            rays[i].org[0] = 5.0f;
+            rays[i].org[1] = 5.0f;
+            rays[i].org[2] = 5.0f;
+            rays[i].dir[2] = -1.0f;
+            break;
+        case 1u:
+            rays[i].org[0] = -5.0f;
+            rays[i].org[1] = -5.0f;
+            rays[i].org[2] = 5.0f;
+            rays[i].dir[2] = -1.0f;
+            break;
+        case 2u:
+            rays[i].org[0] = 5.0f;
+            rays[i].org[1] = 0.5f;
+            rays[i].org[2] = 5.0f;
+            rays[i].dir[0] = -1.0f;
+            break;
+        case 3u:
+            rays[i].org[0] = 0.5f;
+            rays[i].org[1] = 5.0f;
+            rays[i].org[2] = 5.0f;
+            rays[i].dir[1] = -1.0f;
+            break;
+        case 4u:
+            rays[i].org[0] = 2.25f;
+            rays[i].org[1] = 2.25f;
+            rays[i].org[2] = 5.0f;
+            rays[i].dir[2] = -1.0f;
+            break;
+        case 5u:
+            rays[i].org[0] = 0.2e-10f;
+            rays[i].org[1] = 0.2e-10f;
+            rays[i].org[2] = 1.0f;
+            rays[i].dir[2] = -1.0f;
+            break;
+        case 6u:
+            rays[i].org[0] = 0.2e-10f;
+            rays[i].org[1] = 0.2e-10f;
+            rays[i].org[2] = 1.0f;
+            rays[i].dir[2] = -1.0e25f;
+            break;
+        default:
+            rays[i].org[0] = 5.0f;
+            rays[i].org[1] = 5.0f;
+            rays[i].org[2] = 5.0f;
+            rays[i].dir[2] = -1.0e25f;
+            break;
+        }
+    }
+    bm_pbr_view rvw;
+    memset(&rvw, 0, sizeof rvw);
+    rvw.width = RW;
+    rvw.height = RH;
+    rvw.cam = mk_cam(0.0f, 0.0f, 5.0f, 0.0f, 0.0f, 0.0f, 0.8f);
+    bm_pbr_gbuffer *ref_gb =
+        (bm_pbr_gbuffer *)xcalloc(rnp, sizeof(bm_pbr_gbuffer));
+    CHECK(bm_cpu_pbr_trace_primary_f32(&hs.s, &rvw, rays, ref_gb, NULL) ==
+              BM_OK,
+          "hw hardening cpu ref");
+
+    id<MTLBuffer> brays = mk_shared(dev, rnp * sizeof(bm_pbr_ray));
+    id<MTLBuffer> bgb = mk_shared(dev, rnp * sizeof(bm_pbr_gbuffer));
+    memcpy(brays.contents, rays, rnp * sizeof(bm_pbr_ray));
+
+    CHECK(bm_gpu_pbr_set_split(ctx_het, 0.5f) == BM_OK, "hw hardening split");
+    bm_gpu_pbr *ctxs[2] = {ctx_gpu, ctx_het};
+    for (int ci = 0; ci < 2; ci++) {
+        memset(bgb.contents, 0, rnp * sizeof(bm_pbr_gbuffer));
+        CHECK(bm_gpu_pbr_trace_primary_f32(ctxs[ci], &gsb.gs, &rvw,
+                                           (__bridge void *)brays,
+                                           (__bridge void *)bgb, NULL, NULL) ==
+                  BM_OK,
+              "hw hardening primary ci=%d", ci);
+        CHECK(gbuf_close((const bm_pbr_gbuffer *)bgb.contents, ref_gb, rnp,
+                         1e-5f),
+              "hw hardening primary parity ci=%d", ci);
+    }
+
+    // B. Exact SVGF HETERO parity across ALL levels = 1..5 on H=64 (levels 1..3
+    // split; 4..5 fallback) and H=140 (ALL levels 1..5 actively split with
+    // exact halo = 2*(2^levels - 1) + 1 <= 63). Also test 1e20 HDR finiteness.
+    const uint32_t SW = 32u;
+    const uint32_t heights[2] = {64u, 140u};
+    for (int hi = 0; hi < 2; hi++) {
+        const uint32_t SH = heights[hi];
+        const size_t snp = (size_t)SW * SH;
+        bm_pbr_gbuffer *sgb =
+            (bm_pbr_gbuffer *)xcalloc(snp, sizeof(bm_pbr_gbuffer));
+        float *scol = (float *)xcalloc(snp * 4u, sizeof(float));
+        float *sref = (float *)xcalloc(snp * 4u, sizeof(float));
+        bm_pbr_svgf_history *sh_ref =
+            (bm_pbr_svgf_history *)xcalloc(snp, sizeof(bm_pbr_svgf_history));
+        uint64_t rs = 0x56F140ull + (uint64_t)hi;
+        for (uint32_t y = 0u; y < SH; y++) {
+            for (uint32_t x = 0u; x < SW; x++) {
+                const size_t idx = (size_t)y * SW + x;
+                sgb[idx].tri_id = (x < SW / 2u) ? 0u : 1u;
+                sgb[idx].hit_t = (x < SW / 2u) ? 2.5f : 5.0f;
+                sgb[idx].normal[2] = 1.0f;
+                scol[idx * 4u + 0u] = 0.2f + 0.6f * rng_f01(&rs);
+                scol[idx * 4u + 1u] = 0.1f + 0.5f * rng_f01(&rs);
+                scol[idx * 4u + 2u] = 0.3f + 0.4f * rng_f01(&rs);
+                scol[idx * 4u + 3u] = 1.0f;
+            }
+        }
+        id<MTLBuffer> bsgb = mk_shared(dev, snp * sizeof(bm_pbr_gbuffer));
+        id<MTLBuffer> bscol = mk_shared(dev, snp * 16u);
+        id<MTLBuffer> bsh0 = mk_shared(dev, snp * sizeof(bm_pbr_svgf_history));
+        id<MTLBuffer> bsh1 = mk_shared(dev, snp * sizeof(bm_pbr_svgf_history));
+        id<MTLBuffer> bsout = mk_shared(dev, snp * 16u);
+        memcpy(bsgb.contents, sgb, snp * sizeof(bm_pbr_gbuffer));
+        memcpy(bscol.contents, scol, snp * 16u);
+
+        for (uint32_t lv = 1u; lv <= 5u; lv++) {
+            bm_pbr_svgf_cfg scfg = bm_pbr_svgf_cfg_default();
+            scfg.levels = lv;
+            CHECK(bm_cpu_pbr_svgf_denoise_f32(SW, SH, &scfg, scol, sgb, NULL,
+                                              NULL, sh_ref, sref, NULL) ==
+                      BM_OK,
+                  "hw hardening svgf ref H=%u lv=%u", SH, lv);
+            bm_pbr_info info;
+            CHECK(bm_gpu_pbr_svgf_denoise_f32(
+                      ctx_het, SW, SH, &scfg, (__bridge void *)bscol,
+                      (__bridge void *)bsgb, NULL, NULL, (__bridge void *)bsh0,
+                      (__bridge void *)bsout, NULL, &info) == BM_OK,
+                  "hw hardening svgf het H=%u lv=%u", SH, lv);
+            CHECK(max_abs_f32((const float *)bsout.contents, sref, snp * 4u) <
+                      1e-5f,
+                  "hw hardening svgf parity H=%u lv=%u err=%.3e", SH, lv,
+                  max_abs_f32((const float *)bsout.contents, sref, snp * 4u));
+            const int expect_split = (SH == 140u) || (lv <= 3u);
+            if (expect_split) {
+                CHECK(info.gpu_items > 0u && info.cpu_items > 0u &&
+                          info.gpu_items + info.cpu_items == SH,
+                      "hw hardening svgf split H=%u lv=%u gi=%llu ci=%llu", SH,
+                      lv, (unsigned long long)info.gpu_items,
+                      (unsigned long long)info.cpu_items);
+            }
+        }
+
+        // 1e20 HDR 2-frame finiteness on GPU + HETERO (SH == 64)
+        if (SH == 64u) {
+            float *hc = (float *)bscol.contents;
+            for (size_t i = 0u; i < snp; i++) {
+                hc[i * 4u + 0u] = 1.0e20f;
+                hc[i * 4u + 1u] = 1.0e20f;
+                hc[i * 4u + 2u] = 1.0e20f;
+                hc[i * 4u + 3u] = 1.0f;
+            }
+            const bm_pbr_svgf_cfg scfg = bm_pbr_svgf_cfg_default();
+            for (int ci = 0; ci < 2; ci++) {
+                CHECK(bm_gpu_pbr_svgf_denoise_f32(
+                          ctxs[ci], SW, SH, &scfg, (__bridge void *)bscol,
+                          (__bridge void *)bsgb, NULL, NULL,
+                          (__bridge void *)bsh0, (__bridge void *)bsout, NULL,
+                          NULL) == BM_OK,
+                      "hw hardening hdr f0 ci=%d", ci);
+                CHECK(bm_gpu_pbr_svgf_denoise_f32(
+                          ctxs[ci], SW, SH, &scfg, (__bridge void *)bscol,
+                          (__bridge void *)bsgb, (__bridge void *)bsgb,
+                          (__bridge void *)bsh0, (__bridge void *)bsh1,
+                          (__bridge void *)bsout, NULL, NULL) == BM_OK,
+                      "hw hardening hdr f1 ci=%d", ci);
+                const bm_pbr_svgf_history *ho =
+                    (const bm_pbr_svgf_history *)bsh1.contents;
+                const float *oo = (const float *)bsout.contents;
+                uint32_t bad = 0u;
+                for (size_t i = 0u; i < snp; i++) {
+                    for (int k = 0; k < 4; k++) {
+                        if (!isfinite(ho[i].color[k]) ||
+                            !isfinite(ho[i].moments[k]) ||
+                            !isfinite(oo[i * 4u + (size_t)k])) {
+                            bad++;
+                        }
+                    }
+                }
+                CHECK(bad == 0u, "hw hardening hdr finite ci=%d bad=%u", ci,
+                      bad);
+            }
+        }
+
+        free(sgb);
+        free(scol);
+        free(sref);
+        free(sh_ref);
+    }
+
+    free(rays);
+    free(ref_gb);
+    bm_gpu_pbr_free(ctx_gpu);
+    bm_gpu_pbr_free(ctx_het);
+    host_scene_free(&hs);
+}
+
 static int run_hw(void)
 {
     @autoreleasepool {
@@ -2704,6 +3150,7 @@ static int run_hw(void)
         test_gpu_hetero_recal(dev, q);
         test_gpu_encode_chain_canaries(dev, q);
         test_gpu_tsan(dev, q);
+        test_hw_hardening(dev, q);
     }
     return g_failures == 0 ? 0 : 1;
 }
@@ -2722,6 +3169,7 @@ int main(int argc, char **argv)
     test_cpu_pathtrace();
     test_cpu_svgf();
     test_cpu_tsan();
+    test_cpu_hardening();
     if (g_failures == 0) printf("test_pbr: PASS\n");
     return g_failures == 0 ? 0 : 1;
 }

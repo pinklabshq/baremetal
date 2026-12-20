@@ -98,7 +98,7 @@ HIDDEN bm_status bm_pbr_fc_view(const bm_pbr_view *view, pbr_fc *fc);
 HIDDEN const float *bm_pbr_ggx_table(void);
 HIDDEN uint32_t bm_pbr_ggx_table_len(void);
 HIDDEN uint32_t bm_pbr_restir_halo(float radius);
-HIDDEN uint32_t bm_pbr_svgf_halo(void);
+HIDDEN uint32_t bm_pbr_svgf_halo(uint32_t levels);
 HIDDEN bm_status bm_pbr_cpu_run(uint32_t op, const bm_pbr_scene *scene,
                                 const pbr_fc *fc, const pbr_io *io,
                                 uint32_t threads);
@@ -1222,6 +1222,13 @@ static pbr_cache *get_or_build_cache(id<MTLDevice> dev, char *msg, size_t msg_sz
             free_pbr_cache(c);
             return NULL;
         }
+    }
+    if (c->pso[PSO_LB_BOUNDS].threadExecutionWidth != 32u ||
+        c->pso[PSO_LB_SCAN_GLOBAL].threadExecutionWidth != 32u ||
+        c->pso[PSO_LB_SCATTER].threadExecutionWidth != 32u) {
+        set_msg(msg, msg_sz, "pbr BVH radix kernels need 32-wide simdgroups");
+        free_pbr_cache(c);
+        return NULL;
     }
     for (int i = 0; i < PSO_LB_BOUNDS; i++) {
         if (c->pso[i].maxTotalThreadsPerThreadgroup < 64u) {
@@ -2973,7 +2980,7 @@ static bm_status svgf_prep(const pbr_call *cl, uint32_t width, uint32_t height,
     fc->levels = cfg->levels;
     fc->stp = 1u;
     fc->rflags = prev ? (uint32_t)RF_HISTORY : 0u;
-    jb->halo = bm_pbr_svgf_halo();
+    jb->halo = bm_pbr_svgf_halo(cfg->levels);
     jb->io.color = (const float *)hc;
     jb->io.gbuf = (const bm_pbr_gbuffer *)hg;
     jb->io.pgbuf = (const bm_pbr_gbuffer *)hpg;

@@ -369,7 +369,7 @@ static inline int bslab(const float mn[3], const float mx[3], bv3 o, bv3 inv,
                                              (lz - o.z) * inv.z)));
     const float tfr = fminf((hx - o.x) * inv.x,
                             fminf((hy - o.y) * inv.y, (hz - o.z) * inv.z));
-    const float tf = fminf(tmax, fmaf(fabsf(tfr), 4.0e-7f, tfr));
+    const float tf = fminf(tmax, tfr * (tfr < 0.0f ? (1.0f - 4.0e-7f) : (1.0f + 4.0e-7f)));
     *tn_out = tn;
     return tn <= tf;
 }
@@ -957,7 +957,8 @@ static void bprim_part(void *v, size_t c)
                     const float32x4_t tn = vmaxnmq_f32(zero, vmaxnmq_f32(t0x, vmaxnmq_f32(t0y, t0z)));
                     const float32x4_t cull = vfmaq_f32(bt, vabsq_f32(bt), vdupq_n_f32(1.0e-6f));
                     const float32x4_t tfr = vminnmq_f32(t1x, vminnmq_f32(t1y, t1z));
-                    const float32x4_t tf = vminnmq_f32(cull, vfmaq_f32(tfr, vabsq_f32(tfr), vdupq_n_f32(4.0e-7f)));
+                    const float32x4_t sfac = vbslq_f32(vcltq_f32(tfr, zero), vdupq_n_f32(1.0f - 4.0e-7f), vdupq_n_f32(1.0f + 4.0e-7f));
+                    const float32x4_t tf = vminnmq_f32(cull, vmulq_f32(tfr, sfac));
                     const uint32x4_t m = vandq_u32(vcleq_f32(tn, tf), active);
                     if (vmaxvq_u32(m) == 0u) continue;
                     if (cnt > 0u) {
