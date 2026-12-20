@@ -94,5 +94,6 @@
 #include <baremetal/tns.h>
 #include <baremetal/bigint.h>
 #include <baremetal/coding.h>
+#include <baremetal/dss.h>
 
 #endif

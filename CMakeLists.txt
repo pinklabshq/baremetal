@@ -235,6 +235,8 @@ set(BAREMETAL_SOURCES
   src/gpu_bigint.m
   src/cpu_coding.c
   src/gpu_coding.m
+  src/cpu_dss.c
+  src/gpu_dss.m
 )
 
 # One line per tool source file. Each subcommand adds its own cmd_<name>.c.

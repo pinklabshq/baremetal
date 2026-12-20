@@ -330,7 +330,7 @@ if(NOT CMAKE_C_FLAGS MATCHES "-fsanitize" AND NOT BM_SANITIZE)
             $<TARGET_FILE:test_gfd> $<TARGET_FILE:test_circuit>
             $<TARGET_FILE:test_lattice> $<TARGET_FILE:test_voronoi>
             $<TARGET_FILE:test_tns> $<TARGET_FILE:test_bigint>
-            $<TARGET_FILE:test_coding>)
+            $<TARGET_FILE:test_coding> $<TARGET_FILE:test_dss>)
   set_tests_properties(sme_streaming_only PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 # The listings under tests/sme say the check itself works: it must reject SVE
@@ -2098,3 +2098,27 @@ target_link_libraries(test_coding PRIVATE
   "-framework Foundation")
 add_test(NAME coding_hw COMMAND test_coding hw)
 set_tests_properties(coding_hw PROPERTIES LABELS hw TIMEOUT 300)
+
+# test_dss checks the direct sparse solvers: argument and pattern validation,
+# orderings against a dense symbolic elimination (exact L pattern, column
+# counts, supernode tree), Cholesky, Bunch-Kaufman LDL^T and threshold LU
+# against dense LU determinants and the closed-form Helmholtz spectrum and
+# KKT inertia, backward errors with and without compensated refinement,
+# triangular solves composing to the full solve, multi-column solves that
+# match their one-column solves (the forward sweep bit for bit) at any thread
+# count, float-extreme scaling,
+# NONFINITE > RANGE priority, singular LDL^T inertia and 4-thread CPU TSan
+# stress (non-hw); dss_hw verifies Metal GPU, AUTO, CPU and HETERO parity of
+# factors, pivots, determinants, inertia, solves and every triangular solve,
+# the strict MTLStorageModePrivate matrix, status priority on every path and
+# encoder, single-CB factor/solve/trsv chaining at off4=4u inside 0xA5 guard
+# canaries, extreme 0.01/0.99 batch, subtree and right-hand-side splits with
+# 66-call recalibration, and 4-caller shared-handle TSan stress.
+bm_add_test(test_dss SOURCES test_dss.m)
+target_compile_options(test_dss PRIVATE
+  $<$<COMPILE_LANGUAGE:OBJC>:-fobjc-arc>)
+target_link_libraries(test_dss PRIVATE
+  "-framework Metal"
+  "-framework Foundation")
+add_test(NAME dss_hw COMMAND test_dss hw)
+set_tests_properties(dss_hw PROPERTIES LABELS hw TIMEOUT 600)
