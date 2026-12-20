@@ -331,7 +331,8 @@ if(NOT CMAKE_C_FLAGS MATCHES "-fsanitize" AND NOT BM_SANITIZE)
             $<TARGET_FILE:test_lattice> $<TARGET_FILE:test_voronoi>
             $<TARGET_FILE:test_tns> $<TARGET_FILE:test_bigint>
             $<TARGET_FILE:test_coding> $<TARGET_FILE:test_dss>
-            $<TARGET_FILE:test_hom> $<TARGET_FILE:test_pbr>)
+            $<TARGET_FILE:test_hom> $<TARGET_FILE:test_pbr>
+            $<TARGET_FILE:test_comb>)
   set_tests_properties(sme_streaming_only PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 # The listings under tests/sme say the check itself works: it must reject SVE
@@ -2172,3 +2173,28 @@ target_link_libraries(test_pbr PRIVATE
   "-framework Foundation")
 add_test(NAME pbr_hw COMMAND test_pbr hw)
 set_tests_properties(pbr_hw PROPERTIES LABELS hw TIMEOUT 300)
+
+# test_comb checks combinatorial optimization solvers: argument validation,
+# NONFINITE > RANGE status priority, brute-force Ising ground states and
+# exact double-precision energy identities for Simulated Bifurcation, exact
+# 2^N Boltzmann partition functions and zero-drift sweeps for Parallel
+# Tempering, brute-force and regular-polygon optimal tours plus 2-opt local
+# optimality for TSP, primal-dual feasibility and strong duality for LAP,
+# bit-exact clause audits on planted 3-SAT, duplicates, tautologies, and
+# unsatisfiable pigeonhole formulas for ProbSAT/WalkSAT, exact Max-Flow ==
+# Min-Cut and flow conservation against Edmonds-Karp for Push-Relabel,
+# 1e-35f/1e35f extreme scaling, and 4-thread CPU TSan stress (non-hw);
+# comb_hw verifies Metal GPU, AUTO, CPU, and HETERO parity across all six
+# operations and kernel tiers, strict MTLStorageModePrivate matrices,
+# extreme-scale GPU summaries, single-CB 6-op encode chaining at off4=4u
+# between 0xA5 guard canaries, 12 concurrent CBs in flight, 0.01/0.5/0.99
+# splits with cache-line-disjoint whole-job fallback, 66-call steady
+# info == NULL recalibration, and 4-caller shared-handle TSan stress.
+bm_add_test(test_comb SOURCES test_comb.m)
+target_compile_options(test_comb PRIVATE
+  $<$<COMPILE_LANGUAGE:OBJC>:-fobjc-arc>)
+target_link_libraries(test_comb PRIVATE
+  "-framework Metal"
+  "-framework Foundation")
+add_test(NAME comb_hw COMMAND test_comb hw)
+set_tests_properties(comb_hw PROPERTIES LABELS hw TIMEOUT 600)
