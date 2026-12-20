@@ -330,7 +330,8 @@ if(NOT CMAKE_C_FLAGS MATCHES "-fsanitize" AND NOT BM_SANITIZE)
             $<TARGET_FILE:test_gfd> $<TARGET_FILE:test_circuit>
             $<TARGET_FILE:test_lattice> $<TARGET_FILE:test_voronoi>
             $<TARGET_FILE:test_tns> $<TARGET_FILE:test_bigint>
-            $<TARGET_FILE:test_coding> $<TARGET_FILE:test_dss>)
+            $<TARGET_FILE:test_coding> $<TARGET_FILE:test_dss>
+            $<TARGET_FILE:test_hom>)
   set_tests_properties(sme_streaming_only PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 # The listings under tests/sme say the check itself works: it must reject SVE
@@ -2122,3 +2123,27 @@ target_link_libraries(test_dss PRIVATE
   "-framework Foundation")
 add_test(NAME dss_hw COMMAND test_dss hw)
 set_tests_properties(dss_hw PROPERTIES LABELS hw TIMEOUT 600)
+
+# test_hom verifies the RNS-CKKS/BFV/BGV homomorphic encryption engine: exact
+# 64-bit Harvey negacyclic NTT/INTT against independent 128-bit schoolbook
+# convolution (N = 64..65536), exact 128-bit HPS FastBConv (unreduced, exact
+# [0, Q), centered (-Q/2, Q/2] with Garner boundary tie-breaking) against
+# arbitrary-precision CRT, exact CKKS rescaling, genuine RLWE secret-key
+# encrypt/mul_relin/rotate/conjugation/decrypt, canonical embedding against
+# naive pure-double DFT (< 1e-11), encrypted Paterson-Stockmeyer Chebyshev
+# evaluation (degrees 0..31), hoisted Halevi-Shoup BSGS encrypted matvec,
+# argument/range/NONFINITE>RANGE validation, and 4-thread CPU TSan stress
+# (non-hw). hom_hw verifies bit-exact CPU/GPU/HETERO/AUTO parity across all
+# nine operations (1-pass & 2-pass NTT and 72-bit triple-float CKKS GPU FFT),
+# strict MTLStorageModePrivate matrices across all four modes, extreme
+# 0.01/0.5/0.99 HETERO splits and 66-call adaptive recalibration, single-CB
+# chaining of all nine _encode APIs at off4=4u with 0xA5 guard canaries, and
+# 4-caller shared-handle GPU/HETERO TSan stress.
+bm_add_test(test_hom SOURCES test_hom.m)
+target_compile_options(test_hom PRIVATE
+  $<$<COMPILE_LANGUAGE:OBJC>:-fobjc-arc>)
+target_link_libraries(test_hom PRIVATE
+  "-framework Metal"
+  "-framework Foundation")
+add_test(NAME hom_hw COMMAND test_hom hw)
+set_tests_properties(hom_hw PROPERTIES LABELS hw TIMEOUT 600)
