@@ -96,5 +96,6 @@
 #include <baremetal/coding.h>
 #include <baremetal/dss.h>
 #include <baremetal/hom.h>
+#include <baremetal/pbr.h>
 
 #endif
