@@ -908,4 +908,13 @@ bm_status vs_dss_prepare(const vs_request *request, vs_pair *pair,
 bm_status vs_hom_prepare(const vs_request *request, vs_pair *pair,
                          char *message, size_t message_size);
 
+// Whole-machine physically-based Monte Carlo rendering cases (single-CB Metal
+// LBVH2 builder, HETERO primary G-buffer ray-caster, GGX-VNDF + Walker-alias
+// NEE power-heuristic MIS direct lighting, ReSTIR DI spatiotemporal resampling,
+// multi-bounce Monte Carlo path tracer, and 5-level a-trous SVGF denoiser)
+// raced against Apple MPSGraph 5-level a-trous SVGF (exL1/exL0/L1/L0 + .ev)
+// and zero-malloc 10-core GCD NEON baselines.
+bm_status vs_pbr_prepare(const vs_request *request, vs_pair *pair,
+                         char *message, size_t message_size);
+
 #endif

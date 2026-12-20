@@ -3384,6 +3384,43 @@ static const vs_case cases[] = {
      "zero-malloc 10-core GCD hoisted Halevi-Shoup BSGS (vDSP CKKS encode)",
      "bm_gpu_hom_bsgs_matvec_u64 (HETERO Metal + 10-core CPU hoisted BSGS)",
      HOM_BSGS_MATVEC_SIZES, "4096x6x16", vs_hom_prepare},
+    // Whole-machine physically-based Monte Carlo path tracing, BVH2, GGX-VNDF
+    // MIS, ReSTIR DI, and 5-level a-trous SVGF denoising raced against Apple
+    // MPSGraph (SVGF exL1/exL0/L1/L0 + .ev) and zero-malloc 10-core GCD NEON.
+    {"gpu.pbr.build_bvh.f32",
+     "zero-malloc 10-core GCD 16-bin SAH BVH2 builder",
+     "bm_gpu_pbr_build_bvh_f32 (single-CB Metal 30-bit Morton LBVH + Karras "
+     "radix tree + refit)",
+     "65536 262144 524288 1048576", "4096", vs_pbr_prepare},
+    {"pbr.hetero.trace_primary.f32",
+     "zero-malloc 10-core GCD NEON 2x2 ray-packet BVH2 tracer",
+     "bm_gpu_pbr_trace_primary_f32 (HETERO Metal + 10-core NEON primary "
+     "G-buffer)",
+     "1280x720x65536 1920x1080x65536 1920x1080x262144 2560x1440x262144",
+     "128x96x4096", vs_pbr_prepare},
+    {"pbr.hetero.direct_mis.f32",
+     "zero-malloc 10-core GCD GGX-VNDF + Walker-alias NEE MIS",
+     "bm_gpu_pbr_direct_mis_f32 (HETERO Metal + 10-core NEON power-heuristic "
+     "MIS)",
+     "1280x720x64 1920x1080x64 1920x1080x256 2560x1440x256", "128x96x16",
+     vs_pbr_prepare},
+    {"pbr.hetero.restir_di.f32",
+     "zero-malloc 10-core GCD ReSTIR DI (M=32 + temporal + spatial)",
+     "bm_gpu_pbr_restir_di_f32 (HETERO Metal + 10-core NEON ReSTIR DI)",
+     "1280x720x1024 1920x1080x1024 1920x1080x4096 2560x1440x4096",
+     "128x96x256", vs_pbr_prepare},
+    {"pbr.hetero.pathtrace.f32",
+     "zero-malloc 10-core GCD multi-bounce GGX/Lambertian NEE-MIS path tracer",
+     "bm_gpu_pbr_pathtrace_f32 (HETERO Metal + 10-core NEON multi-bounce path "
+     "tracer)",
+     "640x480x4 1280x720x4 1920x1080x4 1920x1080x8", "128x96x2",
+     vs_pbr_prepare},
+    {"pbr.hetero.svgf_denoise.f32",
+     "fastest passing of MPSGraph 5-level a-trous SVGF (exL1/exL0/L1/L0 + .ev) "
+     "and zero-malloc 10-core GCD SVGF",
+     "bm_gpu_pbr_svgf_denoise_f32 (HETERO Metal + 10-core NEON 5-level a-trous "
+     "SVGF)",
+     "1280x720 1920x1080 2560x1440 3840x2160", "128x96", vs_pbr_prepare},
 };
 
 #define CASE_COUNT (sizeof cases / sizeof cases[0])
