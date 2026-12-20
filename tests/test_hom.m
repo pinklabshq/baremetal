@@ -2769,6 +2769,378 @@ static void test_hw_concurrency(id<MTLDevice> dev, id<MTLCommandQueue> q)
     bm_hom_context_free(ctx);
 }
 
+static void test_cpu_hardening(void)
+{
+    const uint32_t N = 64u, L = 6u, K = 2u;
+    bm_hom_context *ctx = make_test_ctx(N, L, K, 2u, 48u);
+    REQUIRE(ctx != NULL, "hardening ctx");
+    const uint32_t M = L + K;
+    const uint32_t dnum = bm_hom_context_dnum(ctx);
+    const size_t sk_w = (size_t)M * N;
+    const size_t ct_w = (size_t)2u * L * N;
+    const size_t evk_w = (size_t)dnum * 2u * M * N;
+
+    uint64_t *sk = (uint64_t *)malloc(sk_w * sizeof(uint64_t));
+    uint64_t *sk_unred = (uint64_t *)malloc(sk_w * sizeof(uint64_t));
+    uint64_t *evk_rel = (uint64_t *)malloc(evk_w * sizeof(uint64_t));
+    uint64_t *evk_rel_u = (uint64_t *)malloc(evk_w * sizeof(uint64_t));
+    uint64_t *evk_rot = (uint64_t *)malloc(evk_w * sizeof(uint64_t));
+    uint64_t *evk_rot_u = (uint64_t *)malloc(evk_w * sizeof(uint64_t));
+    uint64_t *pt = (uint64_t *)calloc((size_t)L * N, sizeof(uint64_t));
+    uint64_t *cta = (uint64_t *)malloc(ct_w * sizeof(uint64_t));
+    uint64_t *cta_u = (uint64_t *)malloc(ct_w * sizeof(uint64_t));
+    uint64_t *ctb = (uint64_t *)malloc(ct_w * sizeof(uint64_t));
+    uint64_t *out1 = (uint64_t *)malloc(ct_w * sizeof(uint64_t));
+    uint64_t *out2 = (uint64_t *)malloc(ct_w * sizeof(uint64_t));
+    uint64_t *dec1 = (uint64_t *)malloc((size_t)L * N * sizeof(uint64_t));
+    uint64_t *dec2 = (uint64_t *)malloc((size_t)L * N * sizeof(uint64_t));
+    REQUIRE(sk && sk_unred && evk_rel && evk_rel_u && evk_rot && evk_rot_u &&
+                pt && cta && cta_u && ctb && out1 && out2 && dec1 && dec2,
+            "hardening alloc");
+
+    REQUIRE(bm_hom_keygen_secret(ctx, 501ull, sk) == BM_OK, "h sk");
+    for (uint32_t m = 0u; m < M; m++) {
+        const uint64_t q = bm_hom_context_prime(ctx, m);
+        for (uint32_t i = 0u; i < N; i++) {
+            sk_unred[(size_t)m * N + i] = sk[(size_t)m * N + i] + 3ull * q;
+        }
+    }
+    const uint32_t g = bm_hom_galois_elt_for_step(N, 3);
+    REQUIRE(bm_hom_keygen_relin(ctx, sk, 502ull, evk_rel) == BM_OK, "h rel");
+    REQUIRE(bm_hom_keygen_relin(ctx, sk_unred, 502ull, evk_rel_u) == BM_OK,
+            "h rel u");
+    CHECK(memcmp(evk_rel, evk_rel_u, evk_w * sizeof(uint64_t)) == 0,
+          "unreduced sk keygen_relin bit-exact");
+    REQUIRE(bm_hom_keygen_rot(ctx, sk, g, 503ull, evk_rot) == BM_OK, "h rot");
+    REQUIRE(bm_hom_keygen_rot(ctx, sk_unred, g, 503ull, evk_rot_u) == BM_OK,
+            "h rot u");
+    CHECK(memcmp(evk_rot, evk_rot_u, evk_w * sizeof(uint64_t)) == 0,
+          "unreduced sk keygen_rot bit-exact");
+
+    REQUIRE(bm_hom_encrypt_rlwe(ctx, sk, pt, L, 504ull, 0, cta) == BM_OK,
+            "h enc");
+    REQUIRE(bm_hom_encrypt_rlwe(ctx, sk_unred, pt, L, 504ull, 0, cta_u) == BM_OK,
+            "h enc u");
+    CHECK(memcmp(cta, cta_u, ct_w * sizeof(uint64_t)) == 0,
+          "unreduced sk encrypt bit-exact");
+    REQUIRE(bm_hom_decrypt_rlwe(ctx, sk, cta, L, dec1) == BM_OK, "h dec");
+    REQUIRE(bm_hom_decrypt_rlwe(ctx, sk_unred, cta, L, dec2) == BM_OK,
+            "h dec u");
+    CHECK(memcmp(dec1, dec2, (size_t)L * N * sizeof(uint64_t)) == 0,
+          "unreduced sk decrypt bit-exact");
+
+    // Unreduced evk (+5*q) must match reduced evk bit-for-bit on CPU
+    for (uint32_t d = 0u; d < 2u * dnum; d++) {
+        for (uint32_t m = 0u; m < M; m++) {
+            const uint64_t q = bm_hom_context_prime(ctx, m);
+            for (uint32_t i = 0u; i < N; i++) {
+                const size_t idx = ((size_t)d * M + m) * N + i;
+                evk_rel_u[idx] = evk_rel[idx] + 5ull * q;
+                evk_rot_u[idx] = evk_rot[idx] + 5ull * q;
+            }
+        }
+    }
+    REQUIRE(bm_hom_encrypt_rlwe(ctx, sk, pt, L, 505ull, 0, ctb) == BM_OK,
+            "h enc b");
+    REQUIRE(bm_cpu_hom_mul_relin_u64(ctx, cta, ctb, evk_rel, out1, 1u, L, NULL,
+                                     NULL) == BM_OK,
+            "h mul ref");
+    REQUIRE(bm_cpu_hom_mul_relin_u64(ctx, cta, ctb, evk_rel_u, out2, 1u, L,
+                                     NULL, NULL) == BM_OK,
+            "h mul unred");
+    CHECK(memcmp(out1, out2, ct_w * sizeof(uint64_t)) == 0,
+          "cpu mul_relin unreduced evk bit-exact");
+    REQUIRE(bm_cpu_hom_rotate_u64(ctx, cta, evk_rot, out1, 1u, L, g, NULL,
+                                  NULL) == BM_OK,
+            "h rot ref");
+    REQUIRE(bm_cpu_hom_rotate_u64(ctx, cta, evk_rot_u, out2, 1u, L, g, NULL,
+                                  NULL) == BM_OK,
+            "h rot unred");
+    CHECK(memcmp(out1, out2, ct_w * sizeof(uint64_t)) == 0,
+          "cpu rotate unreduced evk bit-exact");
+
+    // eval_poly extreme scale / coefficient overflow guards + NONFINITE > RANGE
+    const double c_ok[5] = {0.5, 0.25, -0.1, 0.05, 0.02};
+    const double c_huge[5] = {1e250, 0.0, 0.0, 0.0, 0.0};
+    const double c_nan[5] = {0.5, NAN, 0.0, 0.0, 0.0};
+    CHECK(bm_cpu_hom_eval_poly_u64(ctx, cta, evk_rel, c_ok, 4u, out1, 1u, L,
+                                   1e200, NULL, NULL) == BM_ERR_RANGE,
+          "cpu eval_poly huge in_scale -> RANGE");
+    CHECK(bm_cpu_hom_eval_poly_u64(ctx, cta, evk_rel, c_ok, 4u, out1, 1u, L,
+                                   1e-100, NULL, NULL) == BM_ERR_RANGE,
+          "cpu eval_poly tiny in_scale -> RANGE");
+    CHECK(bm_cpu_hom_eval_poly_u64(ctx, cta, evk_rel, c_huge, 4u, out1, 1u, L,
+                                   1e100, NULL, NULL) == BM_ERR_RANGE,
+          "cpu eval_poly huge coeff*scale -> RANGE");
+    CHECK(bm_cpu_hom_eval_poly_u64(ctx, cta, evk_rel, c_nan, 4u, out1, 1u, L,
+                                   1e200, NULL, NULL) == BM_ERR_NONFINITE,
+          "cpu eval_poly NONFINITE > RANGE");
+
+    // Subnormal CKKS decode scale on zero plaintext must not produce 0 * INF = NaN
+    double *slots = (double *)malloc((size_t)N * sizeof(double));
+    REQUIRE(slots != NULL, "h slots");
+    CHECK(bm_cpu_hom_ckks_decode_f64(ctx, pt, slots, 1u, 1u, 1e-320, NULL,
+                                     NULL) == BM_OK,
+          "cpu ckks_decode subnormal scale zero pt -> OK");
+    int all_zero = 1;
+    for (uint32_t i = 0u; i < N; i++) {
+        if (slots[i] != 0.0) all_zero = 0;
+    }
+    CHECK(all_zero, "cpu ckks_decode subnormal scale zero pt == 0.0");
+
+    // Exact 2^61 boundary vs 2^61 + 1024 (> 2^61)
+    for (uint32_t j = 0u; j < (N >> 1); j++) {
+        slots[2u * j] = 2305843009213693952.0; // exact 2^61
+        slots[2u * j + 1u] = 0.0;
+    }
+    CHECK(bm_cpu_hom_ckks_encode_f64(ctx, slots, dec1, 1u, 2u, 1.0, NULL,
+                                     NULL) == BM_OK,
+          "cpu ckks_encode exact 2^61 -> OK");
+    for (uint32_t j = 0u; j < (N >> 1); j++) {
+        slots[2u * j] = 2305843009213693952.0 + 1024.0;
+    }
+    CHECK(bm_cpu_hom_ckks_encode_f64(ctx, slots, dec1, 1u, 2u, 1.0, NULL,
+                                     NULL) == BM_ERR_RANGE,
+          "cpu ckks_encode 2^61+1024 -> RANGE");
+
+    free(slots);
+    free(sk);
+    free(sk_unred);
+    free(evk_rel);
+    free(evk_rel_u);
+    free(evk_rot);
+    free(evk_rot_u);
+    free(pt);
+    free(cta);
+    free(cta_u);
+    free(ctb);
+    free(out1);
+    free(out2);
+    free(dec1);
+    free(dec2);
+    bm_hom_context_free(ctx);
+}
+
+static void test_hw_hardening(id<MTLDevice> dev, id<MTLCommandQueue> q)
+{
+    const uint32_t N = 64u, L = 6u, K = 2u;
+    bm_hom_context *ctx = make_test_ctx(N, L, K, 2u, 48u);
+    REQUIRE(ctx != NULL, "hw hardening ctx");
+    const uint32_t M = L + K;
+    const uint32_t dnum = bm_hom_context_dnum(ctx);
+    const size_t ct_w = (size_t)2u * L * N;
+    const size_t ct_b = ct_w * sizeof(uint64_t);
+    const size_t evk_w = (size_t)dnum * 2u * M * N;
+    const size_t evk_b = evk_w * sizeof(uint64_t);
+
+    uint64_t *sk = (uint64_t *)malloc((size_t)M * N * sizeof(uint64_t));
+    uint64_t *evk_rel = (uint64_t *)malloc(evk_b);
+    uint64_t *evk_rot = (uint64_t *)malloc(evk_b);
+    uint64_t *pt = (uint64_t *)calloc((size_t)L * N, sizeof(uint64_t));
+    uint64_t *cta = (uint64_t *)malloc(ct_b);
+    uint64_t *ctb = (uint64_t *)malloc(ct_b);
+    uint64_t *ref_mul = (uint64_t *)malloc(ct_b);
+    uint64_t *ref_rot = (uint64_t *)malloc(ct_b);
+    REQUIRE(sk && evk_rel && evk_rot && pt && cta && ctb && ref_mul && ref_rot,
+            "hw h alloc");
+
+    const uint32_t g = bm_hom_galois_elt_for_step(N, 3);
+    REQUIRE(bm_hom_keygen_secret(ctx, 601ull, sk) == BM_OK, "hw h sk");
+    REQUIRE(bm_hom_keygen_relin(ctx, sk, 602ull, evk_rel) == BM_OK, "hw h rel");
+    REQUIRE(bm_hom_keygen_rot(ctx, sk, g, 603ull, evk_rot) == BM_OK, "hw h rot");
+    REQUIRE(bm_hom_encrypt_rlwe(ctx, sk, pt, L, 604ull, 0, cta) == BM_OK,
+            "hw h cta");
+    REQUIRE(bm_hom_encrypt_rlwe(ctx, sk, pt, L, 605ull, 0, ctb) == BM_OK,
+            "hw h ctb");
+    // Unreduced evk (+5*q)
+    for (uint32_t d = 0u; d < 2u * dnum; d++) {
+        for (uint32_t m = 0u; m < M; m++) {
+            const uint64_t qm = bm_hom_context_prime(ctx, m);
+            for (uint32_t i = 0u; i < N; i++) {
+                const size_t idx = ((size_t)d * M + m) * N + i;
+                evk_rel[idx] += 5ull * qm;
+                evk_rot[idx] += 5ull * qm;
+            }
+        }
+    }
+    REQUIRE(bm_cpu_hom_mul_relin_u64(ctx, cta, ctb, evk_rel, ref_mul, 1u, L,
+                                     NULL, NULL) == BM_OK,
+            "hw h cpu mul");
+    REQUIRE(bm_cpu_hom_rotate_u64(ctx, cta, evk_rot, ref_rot, 1u, L, g, NULL,
+                                  NULL) == BM_OK,
+            "hw h cpu rot");
+
+    bm_gpu_hom *eng_g = NULL, *eng_h = NULL;
+    REQUIRE(bm_gpu_hom_create((__bridge void *)dev, (__bridge void *)q,
+                              BM_HOM_GPU, &eng_g, NULL, 0u) == BM_OK,
+            "hw h eng g");
+    REQUIRE(bm_gpu_hom_create((__bridge void *)dev, (__bridge void *)q,
+                              BM_HOM_HETERO, &eng_h, NULL, 0u) == BM_OK,
+            "hw h eng h");
+
+    id<MTLBuffer> ba = make_shared_buf(dev, cta, ct_b);
+    id<MTLBuffer> bb = make_shared_buf(dev, ctb, ct_b);
+    id<MTLBuffer> ber = make_shared_buf(dev, evk_rel, evk_b);
+    id<MTLBuffer> beg = make_shared_buf(dev, evk_rot, evk_b);
+    id<MTLBuffer> bo = [dev newBufferWithLength:ct_b
+                                        options:MTLResourceStorageModeShared];
+
+    CHECK(bm_gpu_hom_mul_relin_u64(eng_g, ctx, mk_buf(ba, 0), mk_buf(bb, 0),
+                                   mk_buf(ber, 0), mk_buf(bo, 0), 1u, L, NULL,
+                                   NULL) == BM_OK,
+          "gpu mul unred evk");
+    CHECK(memcmp(bo.contents, ref_mul, ct_b) == 0,
+          "gpu == cpu mul unred evk");
+    CHECK(bm_gpu_hom_mul_relin_u64(eng_h, ctx, mk_buf(ba, 0), mk_buf(bb, 0),
+                                   mk_buf(ber, 0), mk_buf(bo, 0), 1u, L, NULL,
+                                   NULL) == BM_OK,
+          "hetero mul unred evk");
+    CHECK(memcmp(bo.contents, ref_mul, ct_b) == 0,
+          "hetero == cpu mul unred evk");
+    CHECK(bm_gpu_hom_rotate_u64(eng_g, ctx, mk_buf(ba, 0), mk_buf(beg, 0),
+                                mk_buf(bo, 0), 1u, L, g, NULL, NULL) == BM_OK,
+          "gpu rot unred evk");
+    CHECK(memcmp(bo.contents, ref_rot, ct_b) == 0,
+          "gpu == cpu rot unred evk");
+
+    // BSGS _encode summary overlapping evk_baby / evk_giant -> BM_ERR_ARG
+    const uint32_t diag_cnt = 4u, n1 = 2u;
+    id<MTLBuffer> bdiag = [dev newBufferWithLength:(size_t)diag_cnt * L * N * 8u
+                                           options:MTLResourceStorageModeShared];
+    id<MTLCommandBuffer> cb = [q commandBuffer];
+    CHECK(bm_gpu_hom_bsgs_matvec_u64_encode(
+              eng_g, (__bridge void *)cb, ctx, mk_buf(ba, 0), mk_buf(bdiag, 0),
+              mk_buf(ber, 0), mk_buf(beg, 0), mk_buf(bo, 0), 1u, L, diag_cnt,
+              n1, 0u, mk_buf(ber, 0)) == BM_ERR_ARG,
+          "bsgs_encode summary overlaps evk_baby -> ARG");
+    CHECK(bm_gpu_hom_bsgs_matvec_u64_encode(
+              eng_g, (__bridge void *)cb, ctx, mk_buf(ba, 0), mk_buf(bdiag, 0),
+              mk_buf(ber, 0), mk_buf(beg, 0), mk_buf(bo, 0), 1u, L, diag_cnt,
+              n1, 0u, mk_buf(beg, 0)) == BM_ERR_ARG,
+          "bsgs_encode summary overlaps evk_giant -> ARG");
+
+    // eval_poly extreme scale / coeff guards on GPU sync & _encode
+    const double c_ok[5] = {0.5, 0.25, -0.1, 0.05, 0.02};
+    const double c_huge[5] = {1e250, 0.0, 0.0, 0.0, 0.0};
+    const double c_nan[5] = {0.5, NAN, 0.0, 0.0, 0.0};
+    CHECK(bm_gpu_hom_eval_poly_u64(eng_g, ctx, mk_buf(ba, 0), mk_buf(ber, 0),
+                                   c_ok, 4u, mk_buf(bo, 0), 1u, L, 1e200, NULL,
+                                   NULL) == BM_ERR_RANGE,
+          "gpu eval_poly huge in_scale -> RANGE");
+    CHECK(bm_gpu_hom_eval_poly_u64(eng_g, ctx, mk_buf(ba, 0), mk_buf(ber, 0),
+                                   c_ok, 4u, mk_buf(bo, 0), 1u, L, 1e-100, NULL,
+                                   NULL) == BM_ERR_RANGE,
+          "gpu eval_poly tiny in_scale -> RANGE");
+    CHECK(bm_gpu_hom_eval_poly_u64(eng_g, ctx, mk_buf(ba, 0), mk_buf(ber, 0),
+                                   c_huge, 4u, mk_buf(bo, 0), 1u, L, 1e100,
+                                   NULL, NULL) == BM_ERR_RANGE,
+          "gpu eval_poly huge coeff*scale -> RANGE");
+    CHECK(bm_gpu_hom_eval_poly_u64(eng_g, ctx, mk_buf(ba, 0), mk_buf(ber, 0),
+                                   c_nan, 4u, mk_buf(bo, 0), 1u, L, 1e200, NULL,
+                                   NULL) == BM_ERR_NONFINITE,
+          "gpu eval_poly NONFINITE > RANGE");
+    CHECK(bm_gpu_hom_eval_poly_u64_encode(
+              eng_g, (__bridge void *)cb, ctx, mk_buf(ba, 0), mk_buf(ber, 0),
+              c_ok, 4u, mk_buf(bo, 0), 1u, L, 1e200,
+              (bm_hom_buf){NULL, 0u}) == BM_ERR_RANGE,
+          "gpu eval_poly_encode huge in_scale -> RANGE");
+
+    // CKKS extreme scales (1e40, 1e-35, subnormal 1e-320) & 2^61 boundary on GPU
+    const double test_scales[2] = {1e40, 1e-35};
+    const double slot_mags[2] = {1e-30, 1e45};
+    id<MTLBuffer> bsl = [dev newBufferWithLength:(size_t)N * sizeof(double)
+                                         options:MTLResourceStorageModeShared];
+    id<MTLBuffer> bpt = [dev newBufferWithLength:(size_t)2u * N * sizeof(uint64_t)
+                                         options:MTLResourceStorageModeShared];
+    id<MTLBuffer> bdec = [dev newBufferWithLength:(size_t)N * sizeof(double)
+                                          options:MTLResourceStorageModeShared];
+    uint64_t *cpu_pt = (uint64_t *)malloc((size_t)2u * N * sizeof(uint64_t));
+    double *cpu_dec = (double *)malloc((size_t)N * sizeof(double));
+    REQUIRE(cpu_pt && cpu_dec, "hw h ckks alloc");
+
+    for (int si = 0; si < 2; si++) {
+        double *sp = (double *)bsl.contents;
+        for (uint32_t j = 0u; j < (N >> 1); j++) {
+            sp[2u * j] = slot_mags[si] * (0.25 + 0.03 * (double)(j % 7u));
+            sp[2u * j + 1u] = slot_mags[si] * (-0.15 + 0.02 * (double)(j % 5u));
+        }
+        REQUIRE(bm_cpu_hom_ckks_encode_f64(ctx, sp, cpu_pt, 1u, 2u,
+                                           test_scales[si], NULL, NULL) == BM_OK,
+                "hw h cpu ckks enc si=%d", si);
+        REQUIRE(bm_gpu_hom_ckks_encode_f64(eng_g, ctx, mk_buf(bsl, 0),
+                                           mk_buf(bpt, 0), 1u, 2u,
+                                           test_scales[si], NULL, NULL) == BM_OK,
+                "hw h gpu ckks enc si=%d", si);
+        CHECK(memcmp(bpt.contents, cpu_pt, (size_t)2u * N * sizeof(uint64_t)) ==
+                  0,
+              "gpu == cpu ckks_encode extreme scale si=%d", si);
+        REQUIRE(bm_cpu_hom_ckks_decode_f64(ctx, cpu_pt, cpu_dec, 1u, 2u,
+                                           test_scales[si], NULL, NULL) == BM_OK,
+                "hw h cpu ckks dec si=%d", si);
+        REQUIRE(bm_gpu_hom_ckks_decode_f64(eng_g, ctx, mk_buf(bpt, 0),
+                                           mk_buf(bdec, 0), 1u, 2u,
+                                           test_scales[si], NULL, NULL) == BM_OK,
+                "hw h gpu ckks dec si=%d", si);
+        const double *gd = (const double *)bdec.contents;
+        double max_rel = 0.0;
+        for (uint32_t i = 0u; i < N; i++) {
+            const double rel =
+                fabs(gd[i] - cpu_dec[i]) / (fabs(cpu_dec[i]) + slot_mags[si]);
+            if (rel > max_rel) max_rel = rel;
+        }
+        CHECK(max_rel < 1e-11, "gpu == cpu ckks_decode extreme scale si=%d rel=%.3e",
+              si, max_rel);
+    }
+
+    // Subnormal scale 1e-320 on zero plaintext -> OK with 0.0 slots on GPU
+    memset(bpt.contents, 0, (size_t)2u * N * sizeof(uint64_t));
+    CHECK(bm_gpu_hom_ckks_decode_f64(eng_g, ctx, mk_buf(bpt, 0), mk_buf(bdec, 0),
+                                     1u, 1u, 1e-320, NULL, NULL) == BM_OK,
+          "gpu ckks_decode subnormal scale zero pt -> OK");
+    {
+        const double *gd = (const double *)bdec.contents;
+        int all_z = 1;
+        for (uint32_t i = 0u; i < N; i++) {
+            if (gd[i] != 0.0) all_z = 0;
+        }
+        CHECK(all_z, "gpu ckks_decode subnormal scale zero pt == 0.0");
+    }
+
+    // Exact 2^61 boundary vs 2^61 + 1024 on GPU
+    {
+        double *sp = (double *)bsl.contents;
+        for (uint32_t j = 0u; j < (N >> 1); j++) {
+            sp[2u * j] = 2305843009213693952.0;
+            sp[2u * j + 1u] = 0.0;
+        }
+        CHECK(bm_gpu_hom_ckks_encode_f64(eng_g, ctx, mk_buf(bsl, 0),
+                                         mk_buf(bpt, 0), 1u, 2u, 1.0, NULL,
+                                         NULL) == BM_OK,
+              "gpu ckks_encode exact 2^61 -> OK");
+        for (uint32_t j = 0u; j < (N >> 1); j++) {
+            sp[2u * j] = 2305843009213693952.0 + 1024.0;
+        }
+        CHECK(bm_gpu_hom_ckks_encode_f64(eng_g, ctx, mk_buf(bsl, 0),
+                                         mk_buf(bpt, 0), 1u, 2u, 1.0, NULL,
+                                         NULL) == BM_ERR_RANGE,
+              "gpu ckks_encode 2^61+1024 -> RANGE");
+    }
+
+    free(cpu_pt);
+    free(cpu_dec);
+    bm_gpu_hom_free(eng_g);
+    bm_gpu_hom_free(eng_h);
+    free(sk);
+    free(evk_rel);
+    free(evk_rot);
+    free(pt);
+    free(cta);
+    free(ctb);
+    free(ref_mul);
+    free(ref_rot);
+    bm_hom_context_free(ctx);
+}
+
 int main(int argc, char **argv)
 {
     @autoreleasepool {
@@ -2788,6 +3160,7 @@ int main(int argc, char **argv)
             test_hw_hetero_splits_and_recal(dev, q);
             test_hw_single_cb_chain(dev, q);
             test_hw_concurrency(dev, q);
+            test_hw_hardening(dev, q);
             if (g_fails != 0) {
                 fprintf(stderr, "test_hom hw: %d failures\n", g_fails);
                 return 1;
@@ -2804,6 +3177,7 @@ int main(int argc, char **argv)
         test_cpu_eval_poly();
         test_cpu_bsgs();
         test_cpu_concurrency();
+        test_cpu_hardening();
         if (g_fails != 0) {
             fprintf(stderr, "test_hom: %d failures\n", g_fails);
             return 1;

@@ -1794,11 +1794,15 @@ static bm_status hom_keygen_evk_internal(const bm_hom_context *hom,
             for (uint32_t i = 0u; i < n; i++) {
                 const uint64_t a = hom_sm64(&rng) % q;
                 b1[i] = a;
+                uint64_t sv = sm[i];
+                if (sv >= q) sv = hom_mod_u64_barrett(sv, q, mu, sm1);
                 const uint64_t as =
-                    hom_mul_mod_barrett(a, sm[i], q, mu, sm1, shhi);
+                    hom_mul_mod_barrett(a, sv, q, mu, sm1, shhi);
                 uint64_t v = hom_sub_mod(e_ntt[i], as, q);
                 if (in_digit) {
-                    const uint64_t ps = hom_mul_mod_barrett(p_mod, sfm[i], q,
+                    uint64_t sfv = sfm[i];
+                    if (sfv >= q) sfv = hom_mod_u64_barrett(sfv, q, mu, sm1);
+                    const uint64_t ps = hom_mul_mod_barrett(p_mod, sfv, q,
                                                             mu, sm1, shhi);
                     v = hom_add_mod(v, ps, q);
                 }
@@ -1832,7 +1836,9 @@ bm_status bm_hom_keygen_relin(const bm_hom_context *hom,
         const uint64_t *sm = secret_ntt + (size_t)m * n;
         uint64_t *dm = s2 + (size_t)m * n;
         for (uint32_t i = 0u; i < n; i++) {
-            dm[i] = hom_mul_mod_barrett(sm[i], sm[i], q, mu, sm1, shhi);
+            uint64_t sv = sm[i];
+            if (sv >= q) sv = hom_mod_u64_barrett(sv, q, mu, sm1);
+            dm[i] = hom_mul_mod_barrett(sv, sv, q, mu, sm1, shhi);
         }
     }
     bm_status st = hom_keygen_evk_internal(hom, secret_ntt, s2, seed, evk_relin);
@@ -1910,8 +1916,10 @@ bm_status bm_hom_encrypt_rlwe(const bm_hom_context *hom,
         for (uint32_t i = 0u; i < n; i++) {
             const uint64_t a = hom_sm64(&rng) % q;
             d1[i] = a;
+            uint64_t sv = sj[i];
+            if (sv >= q) sv = hom_mod_u64_barrett(sv, q, mu, sm1);
             const uint64_t as =
-                hom_mul_mod_barrett(a, sj[i], q, mu, sm1, shhi);
+                hom_mul_mod_barrett(a, sv, q, mu, sm1, shhi);
             uint64_t mv = mj[i];
             if (mv >= q) mv = hom_mod_u64_barrett(mv, q, mu, sm1);
             uint64_t v = hom_sub_mod(mv, as, q);
@@ -1949,10 +1957,12 @@ bm_status bm_hom_decrypt_rlwe(const bm_hom_context *hom,
         for (uint32_t i = 0u; i < n; i++) {
             uint64_t v0 = s0[i];
             uint64_t v1 = s1[i];
+            uint64_t sv = sj[i];
             if (v0 >= q) v0 = hom_mod_u64_barrett(v0, q, mu, sm1);
             if (v1 >= q) v1 = hom_mod_u64_barrett(v1, q, mu, sm1);
+            if (sv >= q) sv = hom_mod_u64_barrett(sv, q, mu, sm1);
             const uint64_t prod =
-                hom_mul_mod_barrett(v1, sj[i], q, mu, sm1, shhi);
+                hom_mul_mod_barrett(v1, sv, q, mu, sm1, shhi);
             dst[i] = hom_add_mod(v0, prod, q);
         }
     }
@@ -2111,10 +2121,14 @@ static void hom_ks_acc_worker(void *vctx, uint32_t part)
                         J->evk + ((size_t)(2u * d) * M_full + pi) * n;
                     const uint64_t *e1 =
                         J->evk + ((size_t)(2u * d + 1u) * M_full + pi) * n;
+                    uint64_t e0v = e0[i];
+                    uint64_t e1v = e1[i];
+                    if (e0v >= q) e0v = hom_mod_u64_barrett(e0v, q, mu, sm1);
+                    if (e1v >= q) e1v = hom_mod_u64_barrett(e1v, q, mu, sm1);
                     const uint64_t p0 =
-                        hom_mul_mod_barrett(wv, e0[i], q, mu, sm1, shhi);
+                        hom_mul_mod_barrett(wv, e0v, q, mu, sm1, shhi);
                     const uint64_t p1 =
-                        hom_mul_mod_barrett(wv, e1[i], q, mu, sm1, shhi);
+                        hom_mul_mod_barrett(wv, e1v, q, mu, sm1, shhi);
                     s0 = hom_add_mod(s0, p0, q);
                     s1 = hom_add_mod(s1, p1, q);
                 }
@@ -2134,10 +2148,14 @@ static void hom_ks_acc_worker(void *vctx, uint32_t part)
                         J->evk + ((size_t)(2u * d) * M_full + pi) * n;
                     const uint64_t *e1 =
                         J->evk + ((size_t)(2u * d + 1u) * M_full + pi) * n;
+                    uint64_t e0v = e0[i];
+                    uint64_t e1v = e1[i];
+                    if (e0v >= q) e0v = hom_mod_u64_barrett(e0v, q, mu, sm1);
+                    if (e1v >= q) e1v = hom_mod_u64_barrett(e1v, q, mu, sm1);
                     const uint64_t p0 =
-                        hom_mul_mod_barrett(wv, e0[i], q, mu, sm1, shhi);
+                        hom_mul_mod_barrett(wv, e0v, q, mu, sm1, shhi);
                     const uint64_t p1 =
-                        hom_mul_mod_barrett(wv, e1[i], q, mu, sm1, shhi);
+                        hom_mul_mod_barrett(wv, e1v, q, mu, sm1, shhi);
                     s0 = hom_add_mod(s0, p0, q);
                     s1 = hom_add_mod(s1, p1, q);
                 }
@@ -2880,6 +2898,7 @@ static void hom_ckks_dec_worker(void *vctx, uint32_t part)
     }
 
     const double inv_scale = 1.0 / J->scale;
+    const int use_div = !isfinite(inv_scale) || inv_scale == 0.0;
     uint64_t a_lo[BM_HOM_MAX_Q_LIMBS], a_hi[BM_HOM_MAX_Q_LIMBS];
     for (uint32_t bi = s; bi < e; bi++) {
         const uint32_t b = J->b0 + bi;
@@ -2901,12 +2920,14 @@ static void hom_ckks_dec_worker(void *vctx, uint32_t part)
                 a_lo[j] = poly[(size_t)j * n + k];
                 a_hi[j] = poly[(size_t)j * n + k + S];
             }
+            const double raw_r =
+                hom_rns_centered_to_f64(hom, a_lo, J->level, J->g_inv);
+            const double raw_i =
+                hom_rns_centered_to_f64(hom, a_hi, J->level, J->g_inv);
             const double mr =
-                hom_rns_centered_to_f64(hom, a_lo, J->level, J->g_inv) *
-                inv_scale;
+                use_div ? (raw_r / J->scale) : (raw_r * inv_scale);
             const double mi =
-                hom_rns_centered_to_f64(hom, a_hi, J->level, J->g_inv) *
-                inv_scale;
+                use_div ? (raw_i / J->scale) : (raw_i * inv_scale);
             const double cr = hom->twist_re[k];
             const double ci = hom->twist_im[k];
             re[k] = fma(mr, cr, -mi * ci);
@@ -3072,6 +3093,54 @@ HOM_HIDDEN void bm_hom_build_ps_plan(const bm_hom_context *hom, uint32_t level,
     else if (degree <= 7u) P->n_leaves = 2u;
     else if (degree <= 15u) P->n_leaves = 4u;
     else P->n_leaves = 8u;
+}
+
+HOM_HIDDEN int bm_hom_ps_plan_valid(const bm_hom_context *hom, uint32_t level,
+                                    const hom_ps_plan *P)
+{
+    if (!isfinite(P->s0) || P->s0 <= 0.0 || !isfinite(P->out_scale) ||
+        P->out_scale <= 0.0) {
+        return 0;
+    }
+    const uint32_t D = P->degree;
+    if (D == 0u) {
+        return isfinite(P->leaf_c[0][0] * P->s0) ? 1 : 0;
+    }
+    if (D == 1u) {
+        const double qtop = (double)hom->primes[level - 1u];
+        return (isfinite(P->leaf_c[0][0] * P->s0 * qtop) &&
+                isfinite(P->leaf_c[0][1] * qtop))
+                   ? 1
+                   : 0;
+    }
+    if (!isfinite(P->s2) || P->s2 <= 0.0 || !isfinite(P->s3) || P->s3 <= 0.0 ||
+        !isfinite(P->s0 * P->s0)) {
+        return 0;
+    }
+    if (D >= 4u &&
+        (!isfinite(P->s4) || P->s4 <= 0.0 || !isfinite(P->s2 * P->s2))) {
+        return 0;
+    }
+    if (D >= 8u &&
+        (!isfinite(P->s8) || P->s8 <= 0.0 || !isfinite(P->s4 * P->s4))) {
+        return 0;
+    }
+    if (D >= 16u &&
+        (!isfinite(P->s16) || P->s16 <= 0.0 || !isfinite(P->s8 * P->s8))) {
+        return 0;
+    }
+    const uint32_t l2 = level - 2u;
+    const double s_pre = P->s0 * (double)hom->primes[l2 - 1u];
+    if (!isfinite(s_pre) || s_pre <= 0.0) return 0;
+    for (uint32_t b = 0u; b < P->n_leaves; b++) {
+        if (!isfinite(P->leaf_c[b][0] * s_pre) ||
+            !isfinite(P->leaf_c[b][1] * s_pre / P->s0) ||
+            !isfinite(P->leaf_c[b][2] * s_pre / P->s2) ||
+            !isfinite(P->leaf_c[b][3] * s_pre / P->s3)) {
+            return 0;
+        }
+    }
+    return 1;
 }
 
 // Helper: copy ct from level src_l truncated to level dst_l (dst_l <= src_l)
@@ -3466,6 +3535,11 @@ bm_status bm_cpu_hom_eval_poly_u64(const bm_hom_context *hom,
     }
     const uint32_t out_l = bm_hom_eval_poly_out_level(level, degree);
     if (out_l == 0u || (degree >= 2u && hom->p_count == 0u)) {
+        return BM_ERR_RANGE;
+    }
+    hom_ps_plan plan_chk;
+    bm_hom_build_ps_plan(hom, level, in_scale, cheb_coeffs, degree, &plan_chk);
+    if (!bm_hom_ps_plan_valid(hom, level, &plan_chk)) {
         return BM_ERR_RANGE;
     }
     uint64_t in_b = 0ull, out_b = 0ull, evk_b = 0ull;

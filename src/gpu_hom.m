@@ -86,6 +86,8 @@ HOM_HIDDEN void bm_hom_encode_f64_rns(double val, const uint64_t *primes,
 HOM_HIDDEN void bm_hom_build_ps_plan(const bm_hom_context *hom, uint32_t level,
                                      double in_scale, const double *coeffs,
                                      uint32_t degree, hom_ps_plan *P);
+HOM_HIDDEN int bm_hom_ps_plan_valid(const bm_hom_context *hom, uint32_t level,
+                                    const hom_ps_plan *P);
 HOM_HIDDEN uint32_t bm_hom_resolve_bsgs_n1(uint32_t diag_count,
                                            uint32_t baby_steps);
 
@@ -1381,8 +1383,8 @@ static const char kHomMslPart3[] =
     "    HomF3 t2 = {(float)m2, 0.0f, 0.0f, 0.0f};\n"
     "    return f3_add(f3_add(t0, t1), t2);\n"
     "}\n"
-    "// Decode IEEE-754 binary64 bit pattern to 72-bit HomF3; sets err_flags bit0=NONFINITE, bit1=RANGE\n"
-    "inline HomF3 f64_bits_to_f3(ulong bits, thread uint &err_flags) {\n"
+    "// Decode IEEE-754 binary64 bit pattern * 2^exp_bias to 72-bit HomF3; sets err_flags bit0=NONFINITE, bit1=RANGE\n"
+    "inline HomF3 f64_bits_to_f3(ulong bits, int exp_bias, thread uint &err_flags) {\n"
     "    uint hi = (uint)(bits >> 32);\n"
     "    uint lo = (uint)bits;\n"
     "    uint exp_raw = (hi >> 20) & 0x7FFu;\n"
@@ -1390,14 +1392,27 @@ static const char kHomMslPart3[] =
     "        err_flags |= 1u;\n"
     "        return {0.0f, 0.0f, 0.0f, 0.0f};\n"
     "    }\n"
-    "    if (exp_raw == 0u) return {0.0f, 0.0f, 0.0f, 0.0f};\n"
-    "    int e = (int)exp_raw - 1023;\n"
+    "    ulong frac52 = ((ulong)(hi & 0xFFFFFu) << 32) | (ulong)lo;\n"
+    "    ulong mant;\n"
+    "    int e;\n"
+    "    if (exp_raw == 0u) {\n"
+    "        if (frac52 == 0ul) return {0.0f, 0.0f, 0.0f, 0.0f};\n"
+    "        int shift = (int)clz(frac52) - 11;\n"
+    "        mant = frac52 << (uint)shift;\n"
+    "        e = -1022 - shift + exp_bias;\n"
+    "    } else {\n"
+    "        mant = (1ul << 52) | frac52;\n"
+    "        e = (int)exp_raw - 1023 + exp_bias;\n"
+    "    }\n"
     "    if (e < -108) return {0.0f, 0.0f, 0.0f, 0.0f};\n"
+    "    if (e > 1023) {\n"
+    "        err_flags |= 1u;\n"
+    "        return {0.0f, 0.0f, 0.0f, 0.0f};\n"
+    "    }\n"
     "    if (e > 108) {\n"
     "        err_flags |= 2u;\n"
     "        return {0.0f, 0.0f, 0.0f, 0.0f};\n"
     "    }\n"
-    "    ulong mant = (1ul << 52) | ((ulong)(hi & 0xFFFFFu) << 32) | (ulong)lo;\n"
     "    uint m0 = (uint)(mant >> 32);\n"
     "    uint m1 = (uint)((mant >> 12) & 0xFFFFFu);\n"
     "    uint m2 = (uint)(mant & 0xFFFu);\n"
@@ -1408,8 +1423,8 @@ static const char kHomMslPart3[] =
     "    if ((hi & 0x80000000u) != 0u) r = f3_neg(r);\n"
     "    return r;\n"
     "}\n"
-    "// Encode 72-bit HomF3 to exact IEEE-754 binary64 bit pattern\n"
-    "inline ulong f3_to_f64_bits(HomF3 x, thread uint &err_flags) {\n"
+    "// Encode 72-bit HomF3 * 2^exp_bias to exact IEEE-754 binary64 bit pattern\n"
+    "inline ulong f3_to_f64_bits(HomF3 x, int exp_bias, thread uint &err_flags) {\n"
     "    x = f3_renorm(x.a, x.b, x.c, 0.0f);\n"
     "    if (!isfinite(x.a) || !isfinite(x.b) || !isfinite(x.c)) {\n"
     "        err_flags |= 1u;\n"
@@ -1422,8 +1437,6 @@ static const char kHomMslPart3[] =
     "    float c = (sign != 0u) ? -x.c : x.c;\n"
     "    int e = 0;\n"
     "    (void)frexp(a, e); // a in [0.5, 1.0) * 2^e\n"
-    "    if (e > 1023) { err_flags |= 1u; return 0ul; }\n"
-    "    if (e < -1021) return 0ul;\n"
     "    int sh = 55 - e;\n"
     "    // Scale into [2^54, 2^55) so 2 extra guard bits sit below IEEE f64 LSB\n"
     "    float sa = ldexp(a, sh);\n"
@@ -1459,7 +1472,7 @@ static const char kHomMslPart3[] =
     "        q53++;\n"
     "        if (q53 == (1ul << 53)) { q53 >>= 1; e++; }\n"
     "    }\n"
-    "    int bexp = e + 1022;\n"
+    "    int bexp = e + exp_bias + 1022;\n"
     "    if (bexp >= 2047) { err_flags |= 1u; return 0ul; }\n"
     "    if (bexp <= 0) return 0ul;\n"
     "    return ((ulong)sign << 63) | ((ulong)(uint)bexp << 52) | (q53 & ((1ul << 52) - 1ul));\n"
@@ -1471,7 +1484,10 @@ static const char kHomMslPart3[] =
     "        return 0l;\n"
     "    }\n"
     "    const float max_c = ldexp(1.0f, 61);\n"
-    "    if (fabs(x.a) > max_c) {\n"
+    "    const float ax = fabs(x.a);\n"
+    "    if (ax > max_c || (ax == max_c &&\n"
+    "        ((x.a > 0.0f && (x.b > 0.0f || (x.b == 0.0f && x.c > 0.0f))) ||\n"
+    "         (x.a < 0.0f && (x.b < 0.0f || (x.b == 0.0f && x.c < 0.0f)))))) {\n"
     "        err_flags |= 2u;\n"
     "        return 0l;\n"
     "    }\n"
@@ -1496,6 +1512,7 @@ static const char kHomMslPart3[] =
     "    uint N; uint S; uint lg_s; uint batch; uint level;\n"
     "    uint M1; uint M2; uint k1; uint k2;\n"
     "    uint in_off_w; uint out_off_w; int fft_sign;\n"
+    "    int scale_exp; uint pad0; uint pad1; uint pad2;\n"
     "    HomF3 scale_f3;\n"
     "    HomF3 inv_scale_f3;\n"
     "    HomF3 inv_s_f3;\n"
@@ -1516,8 +1533,8 @@ static const char kHomMslPart3[] =
     "    ulong br = load_u64(slots_b, base + (ulong)(2u * j), P.in_off_w);\n"
     "    ulong bi = load_u64(slots_b, base + (ulong)(2u * j + 1u), P.in_off_w);\n"
     "    uint ef = 0u;\n"
-    "    HomF3 xr = f64_bits_to_f3(br, ef);\n"
-    "    HomF3 xi = f64_bits_to_f3(bi, ef);\n"
+    "    HomF3 xr = f64_bits_to_f3(br, P.scale_exp, ef);\n"
+    "    HomF3 xi = f64_bits_to_f3(bi, P.scale_exp, ef);\n"
     "    if (ef != 0u) atomic_fetch_or_explicit(&ctl[0], ef, memory_order_relaxed);\n"
     "    uint dst_k = bitrev_u32(rot_q[j], P.lg_s);\n"
     "    ulong dst = (ulong)gid.y * P.S + dst_k;\n"
@@ -1837,8 +1854,8 @@ static const char kHomMslPart3[] =
     "    const uint q = rot_q[j];\n"
     "    const ulong src = (ulong)gid.y * P.S + q;\n"
     "    uint ef = 0u;\n"
-    "    ulong br = f3_to_f64_bits(re_b[src], ef);\n"
-    "    ulong bi = f3_to_f64_bits(im_b[src], ef);\n"
+    "    ulong br = f3_to_f64_bits(re_b[src], -P.scale_exp, ef);\n"
+    "    ulong bi = f3_to_f64_bits(im_b[src], -P.scale_exp, ef);\n"
     "    if (ef != 0u) atomic_fetch_or_explicit(&ctl[0], ef, memory_order_relaxed);\n"
     "    const ulong base = (ulong)gid.y * P.N;\n"
     "    store_u64(slots_out, base + (ulong)(2u * j), P.out_off_w, br);\n"
@@ -2052,21 +2069,12 @@ static BmHomCtxBufs *get_ctx_bufs(hom_gpu_cache *c, const bm_hom_context *hom)
 {
     const uint64_t cid = bm_hom_ctx_id(hom);
     pthread_mutex_lock(&g_hom_cache_lock);
-    uint32_t victim = 0u;
-    uint64_t oldest = UINT64_MAX;
     for (uint32_t i = 0u; i < HOM_CTX_CACHE_SLOTS; i++) {
         BmHomCtxBufs *e = c->ctx_lru[i];
         if (e != nil && e.ctxId == cid) {
             e.lruTick = ++c->lru_clock;
             pthread_mutex_unlock(&g_hom_cache_lock);
             return e;
-        }
-        if (e == nil) {
-            victim = i;
-            oldest = 0ull;
-        } else if (e.lruTick < oldest) {
-            oldest = e.lruTick;
-            victim = i;
         }
     }
     pthread_mutex_unlock(&g_hom_cache_lock);
@@ -2115,9 +2123,12 @@ static BmHomCtxBufs *get_ctx_bufs(hom_gpu_cache *c, const bm_hom_context *hom)
                                options:MTLResourceStorageModeShared];
     b.fftIm = [dev newBufferWithLength:f3_b
                                options:MTLResourceStorageModeShared];
+    b.planBuf = [dev newBufferWithLength:(size_t)HOM_PLAN_CACHE_MAX *
+                                         sizeof(HomBConvDevPlan)
+                                 options:MTLResourceStorageModeShared];
     if (!b.meta || !b.twFwd || !b.twFwdSh || !b.twInv || !b.twInvSh ||
         !b.resInv || !b.resInvSh || !b.rotQ || !b.twistRe || !b.twistIm ||
-        !b.fftRe || !b.fftIm) {
+        !b.fftRe || !b.fftIm || !b.planBuf) {
         return nil;
     }
 
@@ -2169,12 +2180,21 @@ static BmHomCtxBufs *get_ctx_bufs(hom_gpu_cache *c, const bm_hom_context *hom)
     }
 
     pthread_mutex_lock(&g_hom_cache_lock);
+    uint32_t victim = 0u;
+    uint64_t oldest = UINT64_MAX;
     for (uint32_t i = 0u; i < HOM_CTX_CACHE_SLOTS; i++) {
-        if (c->ctx_lru[i] != nil && c->ctx_lru[i].ctxId == cid) {
-            c->ctx_lru[i].lruTick = ++c->lru_clock;
-            BmHomCtxBufs *found = c->ctx_lru[i];
+        BmHomCtxBufs *e = c->ctx_lru[i];
+        if (e != nil && e.ctxId == cid) {
+            e.lruTick = ++c->lru_clock;
             pthread_mutex_unlock(&g_hom_cache_lock);
-            return found;
+            return e;
+        }
+        if (e == nil) {
+            victim = i;
+            oldest = 0ull;
+        } else if (e.lruTick < oldest) {
+            oldest = e.lruTick;
+            victim = i;
         }
     }
     b.lruTick = ++c->lru_clock;
@@ -2264,8 +2284,21 @@ static int ensure_buf(id<MTLBuffer> __strong *slot, id<MTLDevice> dev,
     return *slot != nil;
 }
 
+#define HOM_SCRATCH_MAX_TOTAL ((size_t)4ull << 30)
+
 static int sc_prepare(BmHomScratch *sc, id<MTLDevice> dev, const hom_need *need)
 {
+    size_t total_need = 0u;
+    for (int i = 0; i < SC_PRIV_COUNT; i++) {
+        if (need->priv[i] > (size_t)UINT32_MAX) return 0;
+        if (need->priv[i] > HOM_SCRATCH_MAX_TOTAL - total_need) return 0;
+        total_need += need->priv[i];
+    }
+    for (int i = 0; i < SH_COUNT; i++) {
+        if (need->sh[i] > (size_t)UINT32_MAX) return 0;
+        if (need->sh[i] > HOM_SCRATCH_MAX_TOTAL - total_need) return 0;
+        total_need += need->sh[i];
+    }
     for (int i = 0; i < SC_PRIV_COUNT; i++) {
         if (need->priv[i] > 0u &&
             !ensure_buf(&sc->_priv[i], dev, need->priv[i],
@@ -2743,10 +2776,13 @@ typedef struct HomCkksP {
     uint32_t M1, M2, k1, k2;
     uint32_t in_off_w, out_off_w;
     int32_t fft_sign;
+    int32_t scale_exp;
+    uint32_t pad0, pad1, pad2;
     HomF3 scale_f3;
     HomF3 inv_scale_f3;
     HomF3 inv_s_f3;
 } HomCkksP;
+_Static_assert(sizeof(HomCkksP) == 112u, "HomCkksP layout mismatch");
 
 typedef struct HomZeroP {
     uint32_t n, off;
@@ -2963,23 +2999,23 @@ static void enc_ntt_into(id<MTLComputeCommandEncoder> enc, hom_gpu_cache *c,
 }
 
 static void enc_bconv_indexed(id<MTLComputeCommandEncoder> enc,
-                              hom_gpu_cache *c, BmHomScratch *sc,
-                              const bm_hom_context *hom, id<MTLBuffer> in_b,
-                              uint32_t in_off_w, uint32_t in_stride_limbs,
-                              uint32_t src_limb_off, id<MTLBuffer> out_b,
-                              uint32_t out_off_w, uint32_t out_stride_limbs,
-                              uint32_t batch, const uint32_t *src_idx,
-                              uint32_t src_count, const uint32_t *dst_idx,
-                              const uint32_t *dst_slot, uint32_t dst_count,
-                              uint32_t mode, uint32_t *plan_cursor)
+                              hom_gpu_cache *c, BmHomCtxBufs *cbufs,
+                              BmHomScratch *sc, const bm_hom_context *hom,
+                              id<MTLBuffer> in_b, uint32_t in_off_w,
+                              uint32_t in_stride_limbs, uint32_t src_limb_off,
+                              id<MTLBuffer> out_b, uint32_t out_off_w,
+                              uint32_t out_stride_limbs, uint32_t batch,
+                              const uint32_t *src_idx, uint32_t src_count,
+                              const uint32_t *dst_idx, const uint32_t *dst_slot,
+                              uint32_t dst_count, uint32_t mode,
+                              uint32_t *plan_cursor)
 {
     if (batch == 0u || src_count == 0u || dst_count == 0u) return;
 
-    // Look up or lazily populate immutable cached HomBConvDevPlan in BmHomCtxBufs
+    // Look up or populate immutable cached HomBConvDevPlan in pre-allocated cbufs.planBuf
     id<MTLBuffer> plan_buf = nil;
     size_t plan_off = 0u;
-    BmHomCtxBufs *cbufs = get_ctx_bufs(c, hom);
-    if (cbufs != nil) {
+    if (cbufs != nil && cbufs.planBuf != nil) {
         hom_plan_key key;
         memset(&key, 0, sizeof key);
         key.sc = (uint16_t)src_count;
@@ -2998,7 +3034,7 @@ static void enc_bconv_indexed(id<MTLComputeCommandEncoder> enc,
                 break;
             }
         }
-        if (found >= 0 && cbufs.planBuf != nil) {
+        if (found >= 0) {
             plan_buf = cbufs.planBuf;
             plan_off = (size_t)found * sizeof(HomBConvDevPlan);
             pthread_mutex_unlock(&g_hom_cache_lock);
@@ -3016,28 +3052,20 @@ static void enc_bconv_indexed(id<MTLComputeCommandEncoder> enc,
                         break;
                     }
                 }
-                if (found >= 0 && cbufs.planBuf != nil) {
+                if (found >= 0) {
                     plan_buf = cbufs.planBuf;
                     plan_off = (size_t)found * sizeof(HomBConvDevPlan);
                 } else if (cbufs->_plan_count < HOM_PLAN_CACHE_MAX) {
-                    if (cbufs.planBuf == nil) {
-                        cbufs.planBuf = [c->dev
-                            newBufferWithLength:(size_t)HOM_PLAN_CACHE_MAX *
-                                                sizeof(HomBConvDevPlan)
-                                        options:MTLResourceStorageModeShared];
-                    }
-                    if (cbufs.planBuf != nil) {
-                        uint32_t idx = cbufs->_plan_count;
-                        size_t off = (size_t)idx * sizeof(HomBConvDevPlan);
-                        HomBConvDevPlan *dp =
-                            (HomBConvDevPlan *)((uint8_t *)cbufs.planBuf.contents +
-                                                off);
-                        fill_dev_bconv_plan(&hp, dst_slot, dp);
-                        cbufs->_plan_keys[idx] = key;
-                        cbufs->_plan_count = idx + 1u;
-                        plan_buf = cbufs.planBuf;
-                        plan_off = off;
-                    }
+                    uint32_t idx = cbufs->_plan_count;
+                    size_t off = (size_t)idx * sizeof(HomBConvDevPlan);
+                    HomBConvDevPlan *dp =
+                        (HomBConvDevPlan *)((uint8_t *)cbufs.planBuf.contents +
+                                            off);
+                    fill_dev_bconv_plan(&hp, dst_slot, dp);
+                    cbufs->_plan_keys[idx] = key;
+                    cbufs->_plan_count = idx + 1u;
+                    plan_buf = cbufs.planBuf;
+                    plan_off = off;
                 }
                 pthread_mutex_unlock(&g_hom_cache_lock);
             }
@@ -3199,10 +3227,10 @@ static void enc_modup_digits(id<MTLComputeCommandEncoder> enc, hom_gpu_cache *c,
             if (batch == 1u) {
                 // Zero-copy fast path: BConv directly into w_out[di] at dst_slot
                 // and run forward NTT in-place on contiguous Q-before, Q-after, P!
-                enc_bconv_indexed(enc, c, sc, hom, sc->_priv[SC_COEFF], 0u,
-                                  level, j0, w_out, digit_off_w, active_m, 1u,
-                                  src_idx, src_cnt, dst_idx, dst_slot, dst_cnt,
-                                  2u, plan_cursor);
+                enc_bconv_indexed(enc, c, cbufs, sc, hom, sc->_priv[SC_COEFF],
+                                  0u, level, j0, w_out, digit_off_w, active_m,
+                                  1u, src_idx, src_cnt, dst_idx, dst_slot,
+                                  dst_cnt, 2u, plan_cursor);
                 if (j0 > 0u) {
                     enc_ntt_into(enc, c, cbufs, sc, hom, w_out, digit_off_w,
                                  w_out, digit_off_w, j0, 0u, j0, NULL, 0, 0u);
@@ -3219,10 +3247,10 @@ static void enc_modup_digits(id<MTLComputeCommandEncoder> enc, hom_gpu_cache *c,
                 }
             } else {
                 // Batched path: BConv -> SC_TMP_CT2, 1 batched NTT, 1-3 batched copies
-                enc_bconv_indexed(enc, c, sc, hom, sc->_priv[SC_COEFF], 0u,
-                                  level, j0, sc->_priv[SC_TMP_CT2], 0u, dst_cnt,
-                                  batch, src_idx, src_cnt, dst_idx, NULL,
-                                  dst_cnt, 2u, plan_cursor);
+                enc_bconv_indexed(enc, c, cbufs, sc, hom, sc->_priv[SC_COEFF],
+                                  0u, level, j0, sc->_priv[SC_TMP_CT2], 0u,
+                                  dst_cnt, batch, src_idx, src_cnt, dst_idx,
+                                  NULL, dst_cnt, 2u, plan_cursor);
                 enc_ntt_into(enc, c, cbufs, sc, hom, sc->_priv[SC_TMP_CT2], 0u,
                              sc->_priv[SC_TMP_CT2], 0u, batch * dst_cnt, 0u,
                              dst_cnt, dst_idx, 0, 0u);
@@ -3301,7 +3329,7 @@ static void enc_moddown_poly(id<MTLComputeCommandEncoder> enc, hom_gpu_cache *c,
     uint32_t src_idx[32], dst_idx[32];
     for (uint32_t k = 0u; k < K; k++) src_idx[k] = L_full + k;
     for (uint32_t j = 0u; j < level; j++) dst_idx[j] = j;
-    enc_bconv_indexed(enc, c, sc, hom, sc->_priv[SC_PBUF], 0u, K, 0u,
+    enc_bconv_indexed(enc, c, cbufs, sc, hom, sc->_priv[SC_PBUF], 0u, K, 0u,
                       sc->_priv[SC_HAT], 0u, level, batch, src_idx, K, dst_idx,
                       NULL, level, 2u, plan_cursor);
     // 4. Forward NTT SC_HAT across batch * level limbs
@@ -3571,8 +3599,11 @@ static void enc_ckks_encode_into(id<MTLComputeCommandEncoder> enc,
     p.in_off_w = in_off_w;
     p.out_off_w = out_off_w;
     p.fft_sign = -1;
-    p.scale_f3 = f64_to_hom_f3(scale);
-    p.inv_scale_f3 = f64_to_hom_f3(1.0 / scale);
+    int s_exp = 0;
+    const double s_mant = frexp(scale, &s_exp);
+    p.scale_exp = s_exp;
+    p.scale_f3 = f64_to_hom_f3(s_mant);
+    p.inv_scale_f3 = f64_to_hom_f3(1.0 / s_mant);
     p.inv_s_f3 = f64_to_hom_f3(1.0 / (double)S);
 
     enc_zero_u32(enc, c, sc->_priv[SC_CTL], 0u, 4u);
@@ -3665,8 +3696,11 @@ static void enc_ckks_decode_into(id<MTLComputeCommandEncoder> enc,
     p.in_off_w = src_off;
     p.out_off_w = out_off_w;
     p.fft_sign = +1;
-    p.scale_f3 = f64_to_hom_f3(scale);
-    p.inv_scale_f3 = f64_to_hom_f3(1.0 / scale);
+    int s_exp = 0;
+    const double s_mant = frexp(scale, &s_exp);
+    p.scale_exp = s_exp;
+    p.scale_f3 = f64_to_hom_f3(s_mant);
+    p.inv_scale_f3 = f64_to_hom_f3(1.0 / s_mant);
     p.inv_s_f3 = f64_to_hom_f3(1.0 / (double)S);
 
     enc_zero_u32(enc, c, sc->_priv[SC_CTL], 0u, 4u);
@@ -4532,6 +4566,8 @@ bm_status bm_gpu_hom_bconv_u64_encode(bm_gpu_hom *ctx, void *cb,
             return BM_ERR_ARG;
         }
         if (!bconv_psos_ok(ctx->cache)) return BM_ERR_METAL;
+        BmHomCtxBufs *cbufs = get_ctx_bufs(ctx->cache, hom);
+        if (cbufs == nil) return BM_ERR_MEMORY;
         BmHomScratch *sc = [ctx->encode_pool borrowForDevice:ctx->dev];
         if (sc == nil) return BM_ERR_METAL;
         hom_need need;
@@ -4554,10 +4590,10 @@ bm_status bm_gpu_hom_bconv_u64_encode(bm_gpu_hom *ctx, void *cb,
                 ? 2u
                 : (((flags & BM_HOM_FLAG_EXACT) != 0u) ? 1u : 0u);
         uint32_t pcur = 0u;
-        enc_bconv_indexed(enc, ctx->cache, sc, hom, bi, (uint32_t)(in.off >> 2),
-                          src_count, 0u, bo, (uint32_t)(out.off >> 2),
-                          dst_count, batch, src_idx, src_count, dst_idx, NULL,
-                          dst_count, mode, &pcur);
+        enc_bconv_indexed(enc, ctx->cache, cbufs, sc, hom, bi,
+                          (uint32_t)(in.off >> 2), src_count, 0u, bo,
+                          (uint32_t)(out.off >> 2), dst_count, batch, src_idx,
+                          src_count, dst_idx, NULL, dst_count, mode, &pcur);
         if (bs != nil) {
             enc_write_summary(enc, ctx->cache, sc->_priv[SC_CTL], bs,
                               (uint32_t)(summary.off >> 2), sc->_sh[SH_STAT],
@@ -5030,6 +5066,11 @@ bm_status bm_gpu_hom_eval_poly_u64_encode(bm_gpu_hom *ctx, void *cb,
     if (out_l == 0u || (degree >= 2u && bm_hom_context_p_count(hom) == 0u)) {
         return BM_ERR_RANGE;
     }
+    hom_ps_plan plan_chk;
+    bm_hom_build_ps_plan(hom, level, in_scale, cheb_coeffs, degree, &plan_chk);
+    if (!bm_hom_ps_plan_valid(hom, level, &plan_chk)) {
+        return BM_ERR_RANGE;
+    }
     const uint32_t N = bm_hom_context_ring_dim(hom);
     const uint32_t M_full =
         bm_hom_context_q_count(hom) + bm_hom_context_p_count(hom);
@@ -5182,7 +5223,11 @@ bm_status bm_gpu_hom_bsgs_matvec_u64_encode(
              bufs_overlap(bs, summary.off, HOM_SUM_BYTES, bi, ct_in.off,
                           (size_t)in_b) ||
              bufs_overlap(bs, summary.off, HOM_SUM_BYTES, bd, pt_diags.off,
-                          (size_t)diag_b))) {
+                          (size_t)diag_b) ||
+             (n1 > 1u && bufs_overlap(bs, summary.off, HOM_SUM_BYTES, beb,
+                                      evk_baby.off, (size_t)baby_b)) ||
+             (n2 > 1u && bufs_overlap(bs, summary.off, HOM_SUM_BYTES, beg,
+                                      evk_giant.off, (size_t)giant_b)))) {
             return BM_ERR_ARG;
         }
         if (!ks_psos_ok(ctx->cache, N)) return BM_ERR_METAL;
@@ -5195,7 +5240,7 @@ bm_status bm_gpu_hom_bsgs_matvec_u64_encode(
         bsgs_scratch_need(&need, hom, level, diag_count, n1);
         // Scale plan buffer for batch > 1
         bump(&need.sh[SH_PLANS],
-             (size_t)batch * (n2 + 4u) *
+             (size_t)batch * (div_up(n1, 64u) + div_up(n2, 64u) + 4u) *
                  (bm_hom_context_dnum(hom) + 2u) * sizeof(HomBConvDevPlan));
         if (!sc_prepare(sc, ctx->dev, &need)) {
             [ctx->encode_pool recycle:sc];
@@ -5575,6 +5620,8 @@ bm_status bm_gpu_hom_bconv_u64(bm_gpu_hom *ctx, const bm_hom_context *hom,
             return st;
         }
         if (!bconv_psos_ok(ctx->cache)) return BM_ERR_METAL;
+        BmHomCtxBufs *cbufs = get_ctx_bufs(ctx->cache, hom);
+        if (cbufs == nil) return BM_ERR_MEMORY;
         const uint32_t mode =
             ((flags & BM_HOM_FLAG_CENTERED) != 0u)
                 ? 2u
@@ -5623,11 +5670,11 @@ bm_status bm_gpu_hom_bconv_u64(bm_gpu_hom *ctx, const bm_hom_context *hom,
                 const uint32_t g_dst = (batch > 1u) ? dst_count : g_cnt;
                 for (uint32_t i = 0u; i < g_dst; i++) dst_idx[i] = dst_start + i;
                 uint32_t pcur = 0u;
-                enc_bconv_indexed(enc, ctx->cache, ctx->sync_scratch, hom, bi,
-                                  (uint32_t)(in.off >> 2), src_count, 0u, bo,
-                                  (uint32_t)(out.off >> 2), dst_count, g_batch,
-                                  src_idx, src_count, dst_idx, NULL, g_dst,
-                                  mode, &pcur);
+                enc_bconv_indexed(enc, ctx->cache, cbufs, ctx->sync_scratch,
+                                  hom, bi, (uint32_t)(in.off >> 2), src_count,
+                                  0u, bo, (uint32_t)(out.off >> 2), dst_count,
+                                  g_batch, src_idx, src_count, dst_idx, NULL,
+                                  g_dst, mode, &pcur);
                 [enc endEncoding];
                 const int need_ts = want_cal || info != NULL;
                 uint64_t sig = 0ull;
@@ -5721,7 +5768,7 @@ bm_status bm_gpu_hom_bconv_u64(bm_gpu_hom *ctx, const bm_hom_context *hom,
         for (uint32_t i = 0u; i < src_count; i++) src_idx[i] = src_start + i;
         for (uint32_t i = 0u; i < dst_count; i++) dst_idx[i] = dst_start + i;
         uint32_t pcur = 0u;
-        enc_bconv_indexed(enc, ctx->cache, ctx->sync_scratch, hom, bi,
+        enc_bconv_indexed(enc, ctx->cache, cbufs, ctx->sync_scratch, hom, bi,
                           (uint32_t)(in.off >> 2), src_count, 0u, bo,
                           (uint32_t)(out.off >> 2), dst_count, batch, src_idx,
                           src_count, dst_idx, NULL, dst_count, mode, &pcur);
@@ -7397,6 +7444,11 @@ bm_status bm_gpu_hom_eval_poly_u64(bm_gpu_hom *ctx, const bm_hom_context *hom,
     }
     const uint32_t out_l = bm_hom_eval_poly_out_level(level, degree);
     if (out_l == 0u || (degree >= 2u && bm_hom_context_p_count(hom) == 0u)) {
+        return BM_ERR_RANGE;
+    }
+    hom_ps_plan plan_chk;
+    bm_hom_build_ps_plan(hom, level, in_scale, cheb_coeffs, degree, &plan_chk);
+    if (!bm_hom_ps_plan_valid(hom, level, &plan_chk)) {
         return BM_ERR_RANGE;
     }
     const uint32_t N = bm_hom_context_ring_dim(hom);
