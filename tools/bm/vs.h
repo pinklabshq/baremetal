@@ -898,4 +898,14 @@ bm_status vs_coding_prepare(const vs_request *request, vs_pair *pair,
 bm_status vs_dss_prepare(const vs_request *request, vs_pair *pair,
                          char *message, size_t message_size);
 
+// Whole-machine baremetal RNS-CKKS/BFV/BGV homomorphic encryption cases
+// (HETERO batched 64-bit Harvey negacyclic RNS-NTT, GPU single-CB exact
+// 128-bit FastBConv, HETERO fused RLWE mul_relin + rescale, HETERO Galois
+// automorphism + key-switching rotation, GPU single-CB Paterson-Stockmeyer
+// Chebyshev EvalPoly, and HETERO hoisted Halevi-Shoup BSGS encrypted matvec)
+// raced against zero-malloc 10-core GCD baselines (with Accelerate
+// vDSP_fft_zopD CKKS canonical embedding for plaintext diagonal encoding).
+bm_status vs_hom_prepare(const vs_request *request, vs_pair *pair,
+                         char *message, size_t message_size);
+
 #endif

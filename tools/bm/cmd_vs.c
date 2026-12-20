@@ -618,6 +618,12 @@ typedef struct vs_case {
 #define DSS_LU_FACTOR_SIZES "4096x1 16384x1 32768x1 8192x8"
 #define DSS_BATCH_CHOL_SIZES "64x1024 128x1024 256x1024 64x4096"
 #define DSS_TRSV_SIZES "16384x32 32768x32 65536x32 65536x64"
+#define HOM_RNS_NTT_SIZES "4096x16 8192x16 16384x16 32768x16"
+#define HOM_BCONV_SIZES "4096x12x12 8192x16x16 16384x16x16 32768x16x16"
+#define HOM_MUL_RELIN_SIZES "4096x12 8192x12 16384x16 32768x16"
+#define HOM_ROTATE_SIZES "4096x12 8192x12 16384x16 32768x16"
+#define HOM_EVAL_POLY_SIZES "4096x12x15 8192x16x15 16384x16x15 16384x16x31"
+#define HOM_BSGS_MATVEC_SIZES "4096x12x64 8192x12x64 16384x16x64 16384x16x128"
 
 // One line per case. A case on another device brings its own prepare.
 static const vs_case cases[] = {
@@ -3348,6 +3354,36 @@ static const vs_case cases[] = {
      "or split by columns over 10-core GCD",
      "bm_gpu_dss_trsv_f32_encode (single-CB Metal level-set L solve)",
      DSS_TRSV_SIZES, "512x4", vs_dss_prepare},
+    // Whole-machine baremetal RNS-CKKS/BFV/BGV homomorphic encryption engine
+    // (HETERO batched 64-bit Harvey negacyclic RNS-NTT, GPU single-CB exact
+    // 128-bit FastBConv, HETERO fused RLWE mul_relin + rescale, HETERO Galois
+    // automorphism + key-switching rotation, GPU single-CB Paterson-Stockmeyer
+    // Chebyshev EvalPoly, and HETERO hoisted Halevi-Shoup BSGS encrypted
+    // matvec) raced against zero-malloc 10-core GCD baselines.
+    {"hom.hetero.rns_ntt.u64",
+     "zero-malloc 10-core GCD 64-bit Harvey negacyclic RNS-NTT (fwd + inv)",
+     "bm_gpu_hom_ntt_u64 (HETERO Metal 2-pass Harvey + 10-core CPU NTT)",
+     HOM_RNS_NTT_SIZES, "4096x4", vs_hom_prepare},
+    {"gpu.hom.bconv.u64",
+     "zero-malloc 10-core GCD exact 128-bit centered HPS FastBConv",
+     "bm_gpu_hom_bconv_u64 (single-CB Metal exact 128-bit centered FastBConv)",
+     HOM_BCONV_SIZES, "4096x4x4", vs_hom_prepare},
+    {"hom.hetero.mul_relin.u64",
+     "zero-malloc 10-core GCD RLWE tensor + hybrid key-switch relin + rescale",
+     "bm_gpu_hom_mul_relin_u64 (HETERO Metal + 10-core CPU fused mul_relin)",
+     HOM_MUL_RELIN_SIZES, "4096x4", vs_hom_prepare},
+    {"hom.hetero.rotate.u64",
+     "zero-malloc 10-core GCD Galois automorphism + hybrid key-switch rotation",
+     "bm_gpu_hom_rotate_u64 (HETERO Metal + 10-core CPU Galois rotate)",
+     HOM_ROTATE_SIZES, "4096x4", vs_hom_prepare},
+    {"gpu.hom.eval_poly.u64",
+     "zero-malloc 10-core GCD Paterson-Stockmeyer encrypted Chebyshev EvalPoly",
+     "bm_gpu_hom_eval_poly_u64 (single-CB Metal Paterson-Stockmeyer EvalPoly)",
+     HOM_EVAL_POLY_SIZES, "4096x8x7", vs_hom_prepare},
+    {"hom.hetero.bsgs_matvec.u64",
+     "zero-malloc 10-core GCD hoisted Halevi-Shoup BSGS (vDSP CKKS encode)",
+     "bm_gpu_hom_bsgs_matvec_u64 (HETERO Metal + 10-core CPU hoisted BSGS)",
+     HOM_BSGS_MATVEC_SIZES, "4096x6x16", vs_hom_prepare},
 };
 
 #define CASE_COUNT (sizeof cases / sizeof cases[0])
