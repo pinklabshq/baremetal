@@ -885,4 +885,17 @@ bm_status vs_bigint_prepare(const vs_request *request, vs_pair *pair,
 bm_status vs_coding_prepare(const vs_request *request, vs_pair *pair,
                             char *message, size_t message_size);
 
+// Whole-machine baremetal direct sparse solver cases (HETERO supernodal
+// multifrontal Cholesky factor and multi-RHS solve, pivoted LDL^T on a
+// shifted Helmholtz operator, threshold partial-pivoting LU on
+// convection-diffusion, a single-CB GPU batched Cholesky factor and solve,
+// and a single-CB GPU level-set triangular solve) raced against Apple
+// Accelerate SparseSolvers (SparseFactor/SparseRefactor with Cholesky,
+// LDLT/LDLTTPP/LDLTSBK/LDLTUnpivoted, LU/LUTPP/LUSPP/LUUnpivoted and QR,
+// every ordering including ours, and SparseSolve), 10-core GCD splits of
+// them, $NEWLAPACK spotrf_/spotrs_ and MPSGraph (exL1/exL0/L1/L0 + .ev)
+// dense baselines where they fit.
+bm_status vs_dss_prepare(const vs_request *request, vs_pair *pair,
+                         char *message, size_t message_size);
+
 #endif

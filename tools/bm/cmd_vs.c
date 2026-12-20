@@ -612,6 +612,12 @@ typedef struct vs_case {
 #define BIGINT_MODEXP2048_SIZES "512 2048 4096 8192"
 #define BIGINT_BATCH_GCD_SIZES "16384x8 65536x8 65536x16 131072x8"
 #define BIGINT_MILLER_RABIN_SIZES "16384x4 65536x4 32768x8 16384x16"
+#define DSS_CHOL_FACTOR_SIZES "4096x1 16384x1 32768x1 65536x1"
+#define DSS_CHOL_SOLVE_SIZES "16384x16 16384x64 65536x16 65536x64"
+#define DSS_LDLT_FACTOR_SIZES "4096x1 16384x1 32768x1 65536x1"
+#define DSS_LU_FACTOR_SIZES "4096x1 16384x1 32768x1 8192x8"
+#define DSS_BATCH_CHOL_SIZES "64x1024 128x1024 256x1024 64x4096"
+#define DSS_TRSV_SIZES "16384x32 32768x32 65536x32 65536x64"
 
 // One line per case. A case on another device brings its own prepare.
 static const vs_case cases[] = {
@@ -3304,6 +3310,44 @@ static const vs_case cases[] = {
      "Gauss-Jordan solves)",
      "1024x16x4096 1024x32x4096 512x32x8192 256x64x4096", "64x16x1024",
      vs_coding_prepare},
+    // Whole-machine baremetal direct sparse solver engine (supernodal
+    // multifrontal Cholesky, pivoted LDL^T and LU, level-set triangular
+    // solves) raced against Apple Accelerate SparseSolvers with every
+    // factorization type and ordering, 10-core GCD splits of it, and dense
+    // $NEWLAPACK and MPSGraph where they fit.
+    {"dss.hetero.chol_factor.f32",
+     "fastest passing of Accelerate SparseRefactor Cholesky (AMD, METIS, "
+     "MT-METIS, default or our ordering)",
+     "bm_gpu_dss_chol_factor_f32 (HETERO Metal + 10-core NEON/SME2 subtree "
+     "split)",
+     DSS_CHOL_FACTOR_SIZES, "512x1", vs_dss_prepare},
+    {"dss.hetero.chol_solve.f32",
+     "fastest passing of Accelerate SparseSolve on a Cholesky factor, whole "
+     "or split by columns over 10-core GCD",
+     "bm_gpu_dss_chol_solve_f32 (HETERO Metal + 10-core NEON column split)",
+     DSS_CHOL_SOLVE_SIZES, "512x4", vs_dss_prepare},
+    {"dss.hetero.ldlt_factor.f32",
+     "fastest passing of Accelerate SparseRefactor LDLTTPP, LDLT, LDLTSBK "
+     "and LDLTUnpivoted",
+     "bm_gpu_dss_ldlt_factor_f32 (HETERO Metal + 10-core NEON/SME2 "
+     "Bunch-Kaufman)",
+     DSS_LDLT_FACTOR_SIZES, "512x1", vs_dss_prepare},
+    {"dss.hetero.lu_factor.f32",
+     "fastest passing of Accelerate SparseRefactor LU, LUTPP, LUSPP, "
+     "LUUnpivoted and QR, alone or over 10-core GCD",
+     "bm_gpu_dss_lu_factor_f32 (HETERO Metal + 10-core NEON/SME2 partial "
+     "pivoting)",
+     DSS_LU_FACTOR_SIZES, "512x1", vs_dss_prepare},
+    {"gpu.dss.batch_chol.f32",
+     "fastest passing of Accelerate SparseRefactor + SparseSolve alone or "
+     "over 10-core GCD, GCD $NEWLAPACK spotrf_/spotrs_ and MPSGraph inverse",
+     "bm_gpu_dss_chol_{factor,solve}_f32_encode (single-CB Metal batch)",
+     DSS_BATCH_CHOL_SIZES, "8x256", vs_dss_prepare},
+    {"gpu.dss.trsv_levelset.f32",
+     "fastest passing of Accelerate SparseSolve on the L subfactor, whole "
+     "or split by columns over 10-core GCD",
+     "bm_gpu_dss_trsv_f32_encode (single-CB Metal level-set L solve)",
+     DSS_TRSV_SIZES, "512x4", vs_dss_prepare},
 };
 
 #define CASE_COUNT (sizeof cases / sizeof cases[0])
