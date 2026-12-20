@@ -95,5 +95,6 @@
 #include <baremetal/bigint.h>
 #include <baremetal/coding.h>
 #include <baremetal/dss.h>
+#include <baremetal/hom.h>
 
 #endif
