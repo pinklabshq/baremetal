@@ -331,7 +331,7 @@ if(NOT CMAKE_C_FLAGS MATCHES "-fsanitize" AND NOT BM_SANITIZE)
             $<TARGET_FILE:test_lattice> $<TARGET_FILE:test_voronoi>
             $<TARGET_FILE:test_tns> $<TARGET_FILE:test_bigint>
             $<TARGET_FILE:test_coding> $<TARGET_FILE:test_dss>
-            $<TARGET_FILE:test_hom>)
+            $<TARGET_FILE:test_hom> $<TARGET_FILE:test_pbr>)
   set_tests_properties(sme_streaming_only PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 # The listings under tests/sme say the check itself works: it must reject SVE
@@ -2147,3 +2147,28 @@ target_link_libraries(test_hom PRIVATE
   "-framework Foundation")
 add_test(NAME hom_hw COMMAND test_hom hw)
 set_tests_properties(hom_hw PROPERTIES LABELS hw TIMEOUT 600)
+
+# Physically-based Monte Carlo rendering checks cover Philox-4x32-10, GGX
+# directional albedo tables, Walker alias sampling, binned-SAH BVH2 structural
+# validity and brute-force O(N_tri) Moller-Trumbore hit parity, White Furnace
+# energy conservation across roughness and grazing angles, exact analytical
+# rectangle Nusselt irradiance with O(1/sqrt(N)) convergence and Veach MIS
+# variance reduction, unbiased 4096-light ReSTIR DI with >5x MSE drop, closed-
+# form White Furnace and parallel-plane radiosity path-tracing series plus
+# exact mirror and Cornell-box symmetry, 5-level a-trous SVGF constant
+# preservation, zero-bleeding edges and >4x MSE reduction, status priority,
+# and 4-thread CPU TSan stress (non-hw); pbr_hw verifies single-CB Metal LBVH
+# structural and ray-hit parity, CPU/GPU/AUTO/HETERO parity across all six
+# operations, strict MTLStorageModePrivate matrices, extreme 0.01/0.5/0.99
+# 128B-disjoint HETERO splits and 66-call info==NULL recalibration, single-CB
+# 6-op composable _encode chaining at off4=4u with 0xA5 guard canaries plus
+# 10 in-flight command buffers and error atomicity, and 4-caller shared-handle
+# GPU/HETERO TSan stress.
+bm_add_test(test_pbr SOURCES test_pbr.m)
+target_compile_options(test_pbr PRIVATE
+  $<$<COMPILE_LANGUAGE:OBJC>:-fobjc-arc>)
+target_link_libraries(test_pbr PRIVATE
+  "-framework Metal"
+  "-framework Foundation")
+add_test(NAME pbr_hw COMMAND test_pbr hw)
+set_tests_properties(pbr_hw PROPERTIES LABELS hw TIMEOUT 300)
