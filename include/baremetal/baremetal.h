@@ -98,5 +98,6 @@
 #include <baremetal/hom.h>
 #include <baremetal/pbr.h>
 #include <baremetal/comb.h>
+#include <baremetal/dem.h>
 
 #endif
