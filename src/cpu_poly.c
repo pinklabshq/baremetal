@@ -2721,7 +2721,8 @@ static bm_status poly_gcd_one(const bm_poly_context *c, const uint64_t *a_in,
                               uint32_t threads)
 {
     const uint32_t max_l = la > lb ? la : lb;
-    if (max_l <= 256u) {
+    const uint32_t need_ntt = poly_next_pow2_u32(max_l * 2u);
+    if (max_l <= 256u || need_ntt == 0u || need_ntt > c->max_ntt_len) {
         return poly_gcd_euclid(c, a_in, la, b_in, lb, g_out, u_out, v_out);
     }
     const uint64_t p = c->prime;
@@ -3911,12 +3912,6 @@ bm_status bm_cpu_poly_gcd_mod_u64(const bm_poly_context *pctx,
         return BM_ERR_RANGE;
     }
     const uint32_t lg = len_a > len_b ? len_a : len_b;
-    if (lg > 256u) {
-        const uint32_t need_ntt = poly_next_pow2_u32(lg * 2u);
-        if (need_ntt == 0u || need_ntt > pctx->max_ntt_len) {
-            return BM_ERR_RANGE;
-        }
-    }
     uint64_t ba = 0ull, bb = 0ull, bg = 0ull;
     if (poly_mul_u64_ovf((uint64_t)batch * len_a, sizeof(uint64_t), &ba) ||
         poly_mul_u64_ovf((uint64_t)batch * len_b, sizeof(uint64_t), &bb) ||

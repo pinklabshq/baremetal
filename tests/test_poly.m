@@ -2309,6 +2309,314 @@ static void test_hw_tsan(id<MTLDevice> dev, id<MTLCommandQueue> q)
     bm_poly_context_free(pctx);
 }
 
+static void test_cpu_hardening(void)
+{
+    // 1. Small max_ntt_len GCD (len=400 with max_ntt_len=512 falls back cleanly
+    //    to division-free Euclid instead of rejecting) and small divrem (len=40
+    //    with max_ntt_len=64).
+    bm_poly_context *p512 = NULL, *p64 = NULL;
+    REQUIRE(bm_poly_context_create(998244353ull, 512u, &p512, NULL, 0u) ==
+                BM_OK,
+            "hardening p512");
+    REQUIRE(bm_poly_context_create(998244353ull, 64u, &p64, NULL, 0u) == BM_OK,
+            "hardening p64");
+    const uint64_t p = 998244353ull;
+    uint64_t rng = 0x160DEAD1ull;
+    uint64_t a[400], b[400], g[400], u[400], v[400];
+    for (uint32_t i = 0u; i < 400u; i++) {
+        a[i] = rng_next(&rng) % p;
+        b[i] = rng_next(&rng) % p;
+    }
+    a[399] |= 1ull;
+    b[399] |= 1ull;
+    CHECK(bm_cpu_poly_gcd_mod_u64(p512, a, 400u, b, 400u, g, u, v, 1u, NULL,
+                                  NULL) == BM_OK,
+          "cpu gcd len=400 max_ntt=512");
+    // Verify Bezout identity U*A + V*B == G at random point x
+    const uint64_t x = 1234567ull;
+    uint64_t ea = ref_horner(a, 400u, x, p);
+    uint64_t eb = ref_horner(b, 400u, x, p);
+    uint64_t eg = ref_horner(g, 400u, x, p);
+    uint64_t eu = ref_horner(u, 400u, x, p);
+    uint64_t ev = ref_horner(v, 400u, x, p);
+    CHECK(ref_add(ref_mul(eu, ea, p), ref_mul(ev, eb, p), p) == eg,
+          "cpu gcd small max_ntt Bezout");
+
+    uint64_t q40[40], r40[40];
+    CHECK(bm_cpu_poly_divrem_mod_u64(p64, a, 40u, b, 40u, q40, r40, 1u, NULL,
+                                     NULL) == BM_OK,
+          "cpu divrem len=40 max_ntt=64");
+    bm_poly_context_free(p512);
+    bm_poly_context_free(p64);
+
+    // 2. Wide coefficient-ratio roots: 1e-20*x^2 - 1e20 = 0 (roots +-1e20),
+    //    1e20*x^2 - 1e-20 = 0 (roots +-1e-20), and overflow 1e-35*x + 1e35 = 0
+    bm_poly_params rprm = {0u, BM_POLY_FLAG_REAL_COEFFS, 256u, 1e-6f};
+    float c_hi[3] = {-1e20f, 0.0f, 1e-20f};
+    float r_hi[4] = {0};
+    CHECK(bm_cpu_poly_roots_f32(c_hi, 2u, 1u, r_hi, &rprm, NULL) == BM_OK,
+          "cpu roots 1e-20*x^2 - 1e20");
+    CHECK(fabsf(r_hi[0] + 1e20f) < 1e15f && fabsf(r_hi[1]) < 1e14f &&
+              fabsf(r_hi[2] - 1e20f) < 1e15f && fabsf(r_hi[3]) < 1e14f,
+          "cpu roots +-1e20 got (%.3e,%.3e) (%.3e,%.3e)", r_hi[0], r_hi[1],
+          r_hi[2], r_hi[3]);
+
+    float c_lo[3] = {-1e-20f, 0.0f, 1e20f};
+    float r_lo[4] = {0};
+    CHECK(bm_cpu_poly_roots_f32(c_lo, 2u, 1u, r_lo, &rprm, NULL) == BM_OK,
+          "cpu roots 1e20*x^2 - 1e-20");
+    CHECK(fabsf(r_lo[0] + 1e-20f) < 1e-25f && fabsf(r_lo[2] - 1e-20f) < 1e-25f,
+          "cpu roots +-1e-20 got %.3e %.3e", r_lo[0], r_lo[2]);
+
+    float c_ov1[2] = {1e35f, 1e-35f};
+    float r_ov1[2] = {0};
+    CHECK(bm_cpu_poly_roots_f32(c_ov1, 1u, 1u, r_ov1, &rprm, NULL) ==
+              BM_ERR_NONFINITE,
+          "cpu roots 1e-35*x + 1e35 overflow -> NONFINITE");
+
+    float c_ov34[35];
+    memset(c_ov34, 0, sizeof c_ov34);
+    c_ov34[32] = 1e35f;
+    c_ov34[33] = 1e35f;
+    c_ov34[34] = 1e-35f;
+    float r_ov34[68];
+    CHECK(bm_cpu_poly_roots_f32(c_ov34, 34u, 1u, r_ov34, &rprm, NULL) ==
+              BM_ERR_NONFINITE,
+          "cpu roots deg=34 extreme overflow -> NONFINITE");
+}
+
+static void test_hw_hardening(id<MTLDevice> dev, id<MTLCommandQueue> q)
+{
+    bm_gpu_poly *engs[4] = {NULL};
+    bm_poly_mode modes[4] = {BM_POLY_CPU, BM_POLY_GPU, BM_POLY_AUTO,
+                             BM_POLY_HETERO};
+    const char *names[4] = {"CPU", "GPU", "AUTO", "HETERO"};
+    for (int i = 0; i < 4; i++) {
+        REQUIRE(bm_gpu_poly_create((__bridge void *)dev, (__bridge void *)q,
+                                   modes[i], &engs[i], NULL, 0u) == BM_OK,
+                "hw hardening create %s", names[i]);
+    }
+
+    // 1. Wide coefficient-ratio roots across BOTH sg32 (deg <= 32) and TG-SRAM
+    //    (deg > 32) kernels across all 4 modes
+    bm_poly_params rprm = {0u, BM_POLY_FLAG_REAL_COEFFS, 256u, 1e-6f};
+    {
+        // sg32: 1e-20*x^2 - 1e20 -> +-1e20
+        id<MTLBuffer> bc = mk_shared(dev, 3u * sizeof(float));
+        id<MTLBuffer> br = mk_shared(dev, 4u * sizeof(float));
+        float *pc = (float *)bc.contents;
+        pc[0] = -1e20f; pc[1] = 0.0f; pc[2] = 1e-20f;
+        for (int i = 0; i < 4; i++) {
+            memset(br.contents, 0xCC, 4u * sizeof(float));
+            CHECK(bm_gpu_poly_roots_f32(engs[i], mb(bc, 0u), 2u, 1u, mb(br, 0u),
+                                        &rprm, NULL) == BM_OK,
+                  "hw roots +-1e20 sg32 %s", names[i]);
+            const float *r = (const float *)br.contents;
+            CHECK(fabsf(r[0] + 1e20f) < 1e15f && fabsf(r[1]) < 1e14f &&
+                      fabsf(r[2] - 1e20f) < 1e15f && fabsf(r[3]) < 1e14f,
+                  "hw roots +-1e20 sg32 %s got (%.3e,%.3e) (%.3e,%.3e)",
+                  names[i], r[0], r[1], r[2], r[3]);
+        }
+
+        // sg32: 1e20*x^2 - 1e-20 -> +-1e-20
+        pc[0] = -1e-20f; pc[1] = 0.0f; pc[2] = 1e20f;
+        for (int i = 0; i < 4; i++) {
+            memset(br.contents, 0xCC, 4u * sizeof(float));
+            CHECK(bm_gpu_poly_roots_f32(engs[i], mb(bc, 0u), 2u, 1u, mb(br, 0u),
+                                        &rprm, NULL) == BM_OK,
+                  "hw roots +-1e-20 sg32 %s", names[i]);
+            const float *r = (const float *)br.contents;
+            CHECK(fabsf(r[0] + 1e-20f) < 1e-25f &&
+                      fabsf(r[2] - 1e-20f) < 1e-25f,
+                  "hw roots +-1e-20 sg32 %s got %.3e %.3e", names[i], r[0],
+                  r[2]);
+        }
+
+        // sg32: 1e-35*x + 1e35 -> BM_ERR_NONFINITE (true root -1e70 overflows)
+        pc[0] = 1e35f; pc[1] = 1e-35f;
+        for (int i = 0; i < 4; i++) {
+            CHECK(bm_gpu_poly_roots_f32(engs[i], mb(bc, 0u), 1u, 1u, mb(br, 0u),
+                                        &rprm, NULL) == BM_ERR_NONFINITE,
+                  "hw roots 1e-35*x+1e35 sg32 %s", names[i]);
+        }
+
+        // TG-SRAM (deg = 34): 1e-20*x^34 - 1e20*x^32 = 0 (32 zeros + +-1e20)
+        id<MTLBuffer> bc34 = mk_shared(dev, 35u * sizeof(float));
+        id<MTLBuffer> br34 = mk_shared(dev, 68u * sizeof(float));
+        float *pc34 = (float *)bc34.contents;
+        memset(pc34, 0, 35u * sizeof(float));
+        pc34[32] = -1e20f; pc34[34] = 1e-20f;
+        for (int i = 0; i < 4; i++) {
+            memset(br34.contents, 0xCC, 68u * sizeof(float));
+            CHECK(bm_gpu_poly_roots_f32(engs[i], mb(bc34, 0u), 34u, 1u,
+                                        mb(br34, 0u), &rprm, NULL) == BM_OK,
+                  "hw roots deg=34 +-1e20 %s", names[i]);
+            const float *r = (const float *)br34.contents;
+            CHECK(fabsf(r[0] + 1e20f) < 1e15f &&
+                      fabsf(r[66] - 1e20f) < 1e15f && r[2] == 0.0f &&
+                      r[64] == 0.0f,
+                  "hw roots deg=34 +-1e20 %s got [0]=%.3e [33]=%.3e", names[i],
+                  r[0], r[66]);
+        }
+
+        // TG-SRAM (deg = 34): 1e-35*x^34 + 1e35*x^33 + 1e35*x^32 -> NONFINITE
+        memset(pc34, 0, 35u * sizeof(float));
+        pc34[32] = 1e35f; pc34[33] = 1e35f; pc34[34] = 1e-35f;
+        for (int i = 0; i < 4; i++) {
+            CHECK(bm_gpu_poly_roots_f32(engs[i], mb(bc34, 0u), 34u, 1u,
+                                        mb(br34, 0u), &rprm, NULL) ==
+                      BM_ERR_NONFINITE,
+                  "hw roots deg=34 extreme overflow %s", names[i]);
+        }
+    }
+
+    // 2. Small max_ntt_len GCD parity across ALL 4 modes (len=400, max_ntt=512)
+    //    and CPU divrem parity (len=40, max_ntt=64)
+    {
+        bm_poly_context *p512 = NULL, *p64 = NULL;
+        REQUIRE(bm_poly_context_create(998244353ull, 512u, &p512, NULL, 0u) ==
+                    BM_OK,
+                "hw hardening p512");
+        REQUIRE(bm_poly_context_create(998244353ull, 64u, &p64, NULL, 0u) ==
+                    BM_OK,
+                "hw hardening p64");
+        const uint64_t p = 998244353ull;
+        const uint32_t N = 400u, B = 4u;
+        id<MTLBuffer> ba = mk_shared(dev, (size_t)B * N * 8u);
+        id<MTLBuffer> bb = mk_shared(dev, (size_t)B * N * 8u);
+        id<MTLBuffer> bg = mk_shared(dev, (size_t)B * N * 8u);
+        id<MTLBuffer> bu = mk_shared(dev, (size_t)B * N * 8u);
+        id<MTLBuffer> bv = mk_shared(dev, (size_t)B * N * 8u);
+        uint64_t rng = 0x160BEEF2ull;
+        uint64_t *pa = (uint64_t *)ba.contents, *pb = (uint64_t *)bb.contents;
+        for (size_t i = 0u; i < (size_t)B * N; i++) {
+            pa[i] = rng_next(&rng) % p;
+            pb[i] = rng_next(&rng) % p;
+        }
+        uint64_t *rg = (uint64_t *)xmalloc((size_t)B * N * 8u);
+        uint64_t *ru = (uint64_t *)xmalloc((size_t)B * N * 8u);
+        uint64_t *rv = (uint64_t *)xmalloc((size_t)B * N * 8u);
+        CHECK(bm_cpu_poly_gcd_mod_u64(p512, pa, N, pb, N, rg, ru, rv, B, NULL,
+                                      NULL) == BM_OK,
+              "hw hardening gcd cpu ref");
+        for (int i = 0; i < 4; i++) {
+            memset(bg.contents, 0xCC, (size_t)B * N * 8u);
+            memset(bu.contents, 0xCC, (size_t)B * N * 8u);
+            memset(bv.contents, 0xCC, (size_t)B * N * 8u);
+            CHECK(bm_gpu_poly_gcd_mod_u64(engs[i], p512, mb(ba, 0u), N,
+                                          mb(bb, 0u), N, mb(bg, 0u), mb(bu, 0u),
+                                          mb(bv, 0u), B, NULL, NULL) == BM_OK,
+                  "hw hardening gcd len=400 max_ntt=512 %s", names[i]);
+            CHECK(memcmp(bg.contents, rg, (size_t)B * N * 8u) == 0 &&
+                      memcmp(bu.contents, ru, (size_t)B * N * 8u) == 0 &&
+                      memcmp(bv.contents, rv, (size_t)B * N * 8u) == 0,
+                  "hw hardening gcd parity %s", names[i]);
+        }
+        free(rg);
+        free(ru);
+        free(rv);
+
+        // divrem len=40 with max_ntt=64 succeeds in CPU mode & rejects in GPU mode
+        uint64_t rq[40], rr[40];
+        pb[39] |= 1ull;
+        CHECK(bm_cpu_poly_divrem_mod_u64(p64, pa, 40u, pb, 40u, rq, rr, 1u,
+                                         NULL, NULL) == BM_OK,
+              "hw hardening divrem cpu ref");
+        CHECK(bm_gpu_poly_divrem_mod_u64(engs[0], p64, mb(ba, 0u), 40u,
+                                         mb(bb, 0u), 40u, mb(bg, 0u),
+                                         mb(bu, 0u), 1u, NULL, NULL) == BM_OK,
+              "hw hardening divrem BM_POLY_CPU len=40 max_ntt=64");
+        CHECK(memcmp(bg.contents, rq, 40u * 8u) == 0 &&
+                  memcmp(bu.contents, rr, 40u * 8u) == 0,
+              "hw hardening divrem BM_POLY_CPU parity");
+        CHECK(bm_gpu_poly_divrem_mod_u64(engs[1], p64, mb(ba, 0u), 40u,
+                                         mb(bb, 0u), 40u, mb(bg, 0u),
+                                         mb(bu, 0u), 1u, NULL, NULL) ==
+                  BM_ERR_RANGE,
+              "hw hardening divrem BM_POLY_GPU len=40 max_ntt=64 -> RANGE");
+        bm_poly_context_free(p512);
+        bm_poly_context_free(p64);
+    }
+
+    // 3. Composable _encode error summary codes: code == 2 (RANGE) for
+    //    inv(a0=0), divrem(b=0), interp(dup), roots(lead=0); code == 1
+    //    (NONFINITE) for roots(NaN) and roots(1e-35*x + 1e35)
+    {
+        bm_poly_context *pctx = NULL;
+        REQUIRE(bm_poly_context_create(998244353ull, 1024u, &pctx, NULL, 0u) ==
+                    BM_OK,
+                "enc err pctx");
+        id<MTLBuffer> bz = mk_shared(dev, 64u * 8u);
+        memset(bz.contents, 0, 64u * 8u);
+        id<MTLBuffer> bo = mk_shared(dev, 64u * 8u);
+        id<MTLBuffer> bo2 = mk_shared(dev, 64u * 8u);
+        id<MTLBuffer> bx_dup = mk_shared(dev, 64u * 8u);
+        uint64_t *px = (uint64_t *)bx_dup.contents;
+        for (uint32_t i = 0u; i < 64u; i++) px[i] = i + 1ull;
+        px[63] = px[0]; // duplicate node
+        id<MTLBuffer> bc_lead0 = mk_shared(dev, 4u * 4u);
+        ((float *)bc_lead0.contents)[0] = 1.0f;
+        ((float *)bc_lead0.contents)[1] = 2.0f;
+        ((float *)bc_lead0.contents)[2] = 0.0f;
+        id<MTLBuffer> bc_nan = mk_shared(dev, 4u * 4u);
+        ((float *)bc_nan.contents)[0] = NAN;
+        ((float *)bc_nan.contents)[1] = 1.0f;
+        ((float *)bc_nan.contents)[2] = 1.0f;
+        id<MTLBuffer> bc_ovf = mk_shared(dev, 4u * 4u);
+        ((float *)bc_ovf.contents)[0] = 1e35f;
+        ((float *)bc_ovf.contents)[1] = 1e-35f;
+        id<MTLBuffer> bro = mk_shared(dev, 8u * 4u);
+        id<MTLBuffer> sm[6];
+        for (int i = 0; i < 6; i++) {
+            sm[i] = mk_shared(dev, BM_POLY_SUMMARY_WORDS * 4u);
+            memset(sm[i].contents, 0xCC, BM_POLY_SUMMARY_WORDS * 4u);
+        }
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+        void *cbv = (__bridge void *)cb;
+        CHECK(bm_gpu_poly_inv_mod_u64_encode(engs[1], cbv, pctx, mb(bz, 0u),
+                                             16u, 16u, mb(bo, 0u), 1u,
+                                             mb(sm[0], 0u)) == BM_OK,
+              "enc err inv");
+        CHECK(bm_gpu_poly_divrem_mod_u64_encode(engs[1], cbv, pctx, mb(bz, 0u),
+                                                16u, mb(bz, 0u), 8u, mb(bo, 0u),
+                                                mb(bo2, 0u), 1u,
+                                                mb(sm[1], 0u)) == BM_OK,
+              "enc err divrem");
+        CHECK(bm_gpu_poly_interp_mod_u64_encode(engs[1], cbv, pctx,
+                                                mb(bx_dup, 0u), mb(bz, 0u), 64u,
+                                                mb(bo, 0u), 1u,
+                                                mb(sm[2], 0u)) == BM_OK,
+              "enc err interp");
+        CHECK(bm_gpu_poly_roots_f32_encode(engs[1], cbv, mb(bc_lead0, 0u), 2u,
+                                           1u, mb(bro, 0u),
+                                           BM_POLY_FLAG_REAL_COEFFS, 64u, 1e-6f,
+                                           mb(sm[3], 0u)) == BM_OK,
+              "enc err roots lead0");
+        CHECK(bm_gpu_poly_roots_f32_encode(engs[1], cbv, mb(bc_nan, 0u), 2u, 1u,
+                                           mb(bro, 0u),
+                                           BM_POLY_FLAG_REAL_COEFFS, 64u, 1e-6f,
+                                           mb(sm[4], 0u)) == BM_OK,
+              "enc err roots nan");
+        CHECK(bm_gpu_poly_roots_f32_encode(engs[1], cbv, mb(bc_ovf, 0u), 1u, 1u,
+                                           mb(bro, 0u),
+                                           BM_POLY_FLAG_REAL_COEFFS, 64u, 1e-6f,
+                                           mb(sm[5], 0u)) == BM_OK,
+              "enc err roots ovf");
+        [cb commit];
+        [cb waitUntilCompleted];
+        CHECK(cb.status == MTLCommandBufferStatusCompleted, "enc err cb ok");
+        const uint32_t exp_code[6] = {2u, 2u, 2u, 2u, 1u, 1u};
+        for (int i = 0; i < 6; i++) {
+            uint32_t code = ((const uint32_t *)sm[i].contents)[2];
+            CHECK(code == exp_code[i], "enc err summary[%d] got=%u exp=%u", i,
+                  code, exp_code[i]);
+        }
+        bm_poly_context_free(pctx);
+    }
+
+    for (int i = 0; i < 4; i++) bm_gpu_poly_free(engs[i]);
+}
+
 int main(int argc, char **argv)
 {
     int run_hw = (argc > 1 && strcmp(argv[1], "hw") == 0);
@@ -2326,6 +2634,7 @@ int main(int argc, char **argv)
         test_cpu_gcd(998244353ull, 1u << 16);
         test_cpu_gcd(p60, 1u << 16);
         test_cpu_roots();
+        test_cpu_hardening();
         test_cpu_tsan();
         if (g_fails != 0) {
             fprintf(stderr, "test_poly: %d failure(s)\n", g_fails);
@@ -2350,6 +2659,7 @@ int main(int argc, char **argv)
         test_hw_private_matrix(dev, q);
         test_hw_hetero_splits_and_recal(dev, q);
         test_hw_encode_single_cb(dev, q);
+        test_hw_hardening(dev, q);
         test_hw_tsan(dev, q);
     }
     if (g_fails != 0) {
