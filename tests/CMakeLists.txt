@@ -332,7 +332,7 @@ if(NOT CMAKE_C_FLAGS MATCHES "-fsanitize" AND NOT BM_SANITIZE)
             $<TARGET_FILE:test_tns> $<TARGET_FILE:test_bigint>
             $<TARGET_FILE:test_coding> $<TARGET_FILE:test_dss>
             $<TARGET_FILE:test_hom> $<TARGET_FILE:test_pbr>
-            $<TARGET_FILE:test_comb>)
+            $<TARGET_FILE:test_comb> $<TARGET_FILE:test_dem>)
   set_tests_properties(sme_streaming_only PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 # The listings under tests/sme say the check itself works: it must reject SVE
@@ -2198,3 +2198,27 @@ target_link_libraries(test_comb PRIVATE
   "-framework Foundation")
 add_test(NAME comb_hw COMMAND test_comb hw)
 set_tests_properties(comb_hw PROPERTIES LABELS hw TIMEOUT 600)
+
+# test_dem verifies the whole-machine Discrete Element Method (DEM) granular
+# physics engine: validation & NONFINITE > RANGE status priority, exact O(N^2)
+# brute-force 4:1 polydisperse periodic & bounded broad-phase parity (1T==10T),
+# Newton 3rd law & angular momentum conservation (< 1e-6), Landau-Lifshitz
+# analytical Hertz impact (delta_max & tc) and energy conservation, damped
+# restitution & inclined-plane sliding friction threshold, free-fall / elastic
+# bounce / rotating-drum stability, Dzhanibekov asymmetric-top 1000-step clump
+# quaternion/energy/|L| conservation & Newton-Euler equivalence, Love-Weber
+# stress & fabric trace diagnostics, extreme 1e-35f/1e35f scales, and 4-thread
+# CPU TSan & pthread_key_t TLS destructor cleanup (non-hw). dem_hw verifies
+# CPU/GPU/HETERO/AUTO parity across all five operations, extreme 1e-35f/1e35f
+# GPU/HETERO scaled summaries, strict MTLStorageModePrivate matrices across all
+# four modes, single-CB chaining of all five _encode APIs at off4=4u with 0xA5
+# guard canaries, extreme 0.01/0.5/0.99 HETERO splits & true 66-call steady
+# info==NULL recalibration, and 4-caller shared-handle GPU/HETERO TSan stress.
+bm_add_test(test_dem SOURCES test_dem.m)
+target_compile_options(test_dem PRIVATE
+  $<$<COMPILE_LANGUAGE:OBJC>:-fobjc-arc>)
+target_link_libraries(test_dem PRIVATE
+  "-framework Metal"
+  "-framework Foundation")
+add_test(NAME dem_hw COMMAND test_dem hw)
+set_tests_properties(dem_hw PROPERTIES LABELS hw TIMEOUT 600)
