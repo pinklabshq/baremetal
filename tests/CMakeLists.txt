@@ -332,7 +332,8 @@ if(NOT CMAKE_C_FLAGS MATCHES "-fsanitize" AND NOT BM_SANITIZE)
             $<TARGET_FILE:test_tns> $<TARGET_FILE:test_bigint>
             $<TARGET_FILE:test_coding> $<TARGET_FILE:test_dss>
             $<TARGET_FILE:test_hom> $<TARGET_FILE:test_pbr>
-            $<TARGET_FILE:test_comb> $<TARGET_FILE:test_dem>)
+            $<TARGET_FILE:test_comb> $<TARGET_FILE:test_dem>
+            $<TARGET_FILE:test_poly>)
   set_tests_properties(sme_streaming_only PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 # The listings under tests/sme say the check itself works: it must reject SVE
@@ -2222,3 +2223,32 @@ target_link_libraries(test_dem PRIVATE
   "-framework Foundation")
 add_test(NAME dem_hw COMMAND test_dem hw)
 set_tests_properties(dem_hw PROPERTIES LABELS hw TIMEOUT 600)
+
+# Computer algebra and fast polynomial engine checks verify 64-bit Harvey/
+# Montgomery NTT multiplication and squaring against independent 128-bit
+# schoolbook convolution across 30- and 60-bit primes, exact Newton power-
+# series inversion (A * A^-1 == 1 mod x^n), Euclidean division and remainder
+# against schoolbook long division and A == Q*B + R with trailing-zero trimming,
+# subproduct-tree multipoint evaluation against exact Horner, fast O(N log^2 N)
+# Lagrange interpolation with uniqueness and duplicate-node rejection, extended
+# Euclid and Half-GCD with exact divisibility, Bezout identity, coprimality,
+# and modular inverse, reciprocal-Horner Aberth-Ehrlich complex root-finding
+# (roots of unity, Chebyshev, factored real/complex, extreme radius, mult-2/3,
+# 1e-30..1e30 scaling, Vieta identities, NONFINITE > RANGE priority), and
+# 4-thread CPU TSan stress (non-hw); poly_hw verifies CPU/GPU/AUTO/HETERO
+# bit-exact parity across all 7 ops (including 3-pass NTT and all 3 GPU GCD
+# tiers) and Accelerate $NEWLAPACK cgeev_ root cross-checks, the strict
+# MTLStorageModePrivate matrix, extreme 0.01/0.50/0.99 128B-disjoint HETERO
+# splits and true 66-call info==NULL recalibration, single-CB chaining of all
+# 7 _encode APIs at off4=4u with 0xA5 guard canaries plus 12 in-flight command
+# buffers and pre-encoder error atomicity, and 4-caller shared-handle GPU/
+# HETERO TSan stress.
+bm_add_test(test_poly SOURCES test_poly.m)
+target_compile_options(test_poly PRIVATE
+  $<$<COMPILE_LANGUAGE:OBJC>:-fobjc-arc>)
+target_link_libraries(test_poly PRIVATE
+  "-framework Metal"
+  "-framework Accelerate"
+  "-framework Foundation")
+add_test(NAME poly_hw COMMAND test_poly hw)
+set_tests_properties(poly_hw PROPERTIES LABELS hw TIMEOUT 300)
