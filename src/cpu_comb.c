@@ -381,11 +381,12 @@ typedef struct sb_euler_ctx {
     float *X;
     float *Y;
     float *Q;
+    _Atomic uint32_t nonfin;
 } sb_euler_ctx;
 
 static void sb_euler_part(void *vctx, uint32_t idx, uint32_t chunks)
 {
-    const sb_euler_ctx *c = (const sb_euler_ctx *)vctx;
+    sb_euler_ctx *c = (sb_euler_ctx *)vctx;
     const uint32_t n = c->n, r = c->r;
     const uint32_t i0 = (uint32_t)((uint64_t)n * idx / chunks);
     const uint32_t i1 = (uint32_t)((uint64_t)n * (idx + 1u) / chunks);
@@ -399,6 +400,9 @@ static void sb_euler_part(void *vctx, uint32_t idx, uint32_t chunks)
     const float32x4_t v_one = vdupq_n_f32(1.0f);
     const float32x4_t v_mone = vdupq_n_f32(-1.0f);
     const float32x4_t v_zero = vdupq_n_f32(0.0f);
+    const float32x4_t v_fltmax = vdupq_n_f32(FLT_MAX);
+    uint32x4_t v_ok = vdupq_n_u32(0xFFFFFFFFu);
+    uint32_t nf = 0u;
 
     for (uint32_t i = i0; i < i1; i++) {
         const float hi = c->h_s != NULL ? c->h_s[i] : 0.0f;
@@ -420,6 +424,8 @@ static void sb_euler_part(void *vctx, uint32_t idx, uint32_t chunks)
             const float32x4_t sgn = vbslq_f32(pos, v_one, v_mone);
             xn = vbslq_f32(hit, sgn, xn);
             yn = vbslq_f32(hit, v_zero, yn);
+            v_ok = vandq_u32(v_ok, vcleq_f32(vabsq_f32(xn), v_fltmax));
+            v_ok = vandq_u32(v_ok, vcleq_f32(vabsq_f32(yn), v_fltmax));
             vst1q_f32(xi + j, xn);
             vst1q_f32(yi + j, yn);
             if (disc) {
@@ -436,10 +442,14 @@ static void sb_euler_part(void *vctx, uint32_t idx, uint32_t chunks)
                 xn = xn >= 0.0f ? 1.0f : -1.0f;
                 yn = 0.0f;
             }
+            if (!isfinite(xn) || !isfinite(yn)) nf = 1u;
             xi[j] = xn;
             yi[j] = yn;
             if (disc) qi[j] = xn >= 0.0f ? 1.0f : -1.0f;
         }
+    }
+    if (nf != 0u || vminvq_u32(v_ok) != 0xFFFFFFFFu) {
+        atomic_store_explicit(&c->nonfin, 1u, memory_order_relaxed);
     }
 }
 
@@ -517,10 +527,18 @@ static void sb_scan_part(void *vctx, uint32_t idx, uint32_t chunks)
             float64x2_t sq1 = vdupq_n_f64(0.0);
             uint32_t j = 0u;
             for (; j + 4u <= n; j += 4u) {
-                const float32x4_t v = vld1q_f32(jr + j);
+                float32x4_t v = vld1q_f32(jr + j);
                 const float32x4_t va = vabsq_f32(v);
                 vok = vandq_u32(vok, vcleq_f32(va, vflt_max));
                 vmax = vmaxnmq_f32(vmax, va);
+                // Zero out the diagonal lane before squaring to avoid
+                // catastrophic cancellation when |J_ii| >> |J_ij|.
+                if (i >= j && i < j + 4u) {
+                    float tmp4[4];
+                    vst1q_f32(tmp4, v);
+                    tmp4[i - j] = 0.0f;
+                    v = vld1q_f32(tmp4);
+                }
                 const float64x2_t d0 = vcvt_f64_f32(vget_low_f32(v));
                 const float64x2_t d1 = vcvt_high_f64_f32(v);
                 sq0 = vfmaq_f64(sq0, d0, d0);
@@ -535,11 +553,11 @@ static void sb_scan_part(void *vctx, uint32_t idx, uint32_t chunks)
                     const float cur = vmaxvq_f32(vmax);
                     if (a > cur) vmax = vdupq_n_f32(a);
                 }
-                const double dv = (double)v;
-                row_sq += dv * dv;
+                if (j != i) {
+                    const double dv = (double)v;
+                    row_sq += dv * dv;
+                }
             }
-            const double diag = (double)jr[i];
-            row_sq -= diag * diag;
             sum_sq += row_sq;
         }
     } else {
@@ -721,6 +739,7 @@ HIDDEN bm_status bm_comb_cpu_sb_range(const bm_comb_sb_desc *desc,
     const uint32_t steps = desc->steps;
     const float dt = desc->dt > 0.0f ? desc->dt : 1.0f;
     const float a0 = desc->a0 > 0.0f ? desc->a0 : 1.0f;
+    if (!isfinite(dt * a0)) return BM_ERR_NONFINITE;
     const int disc = (desc->variant == BM_COMB_SB_DISCRETE);
     const size_t nr = (size_t)n * (size_t)rc;
     const size_t need = (disc ? 4u : 3u) * align64(nr * sizeof(float));
@@ -776,11 +795,15 @@ HIDDEN bm_status bm_comb_cpu_sb_range(const bm_comb_sb_desc *desc,
         }
         const float a_t = a0 * ((float)t / (float)steps);
         sb_euler_ctx ectx = {n, rc, desc->variant, dt, a0, a0 - a_t,
-                             c0_s, h_s, U, X, Y, Q};
+                             c0_s, h_s, U, X, Y, Q, 0u};
         if (threads > 1u && nr >= 4096u) {
             bm_pool_run(sb_euler_part, &ectx, threads, n < chunks ? n : chunks);
         } else {
             sb_euler_part(&ectx, 0u, 1u);
+        }
+        if (atomic_load_explicit(&ectx.nonfin, memory_order_relaxed) != 0u) {
+            free(fb);
+            return BM_ERR_NONFINITE;
         }
     }
 
@@ -1404,14 +1427,31 @@ HIDDEN void bm_comb_cpu_pt_init_range(uint32_t n, uint64_t seed,
                      energies, nt);
 }
 
-HIDDEN void bm_comb_cpu_pt_epoch_range(
+HIDDEN double bm_comb_cpu_pt_exact_energy(uint32_t n, const float *J_s,
+                                          const float *h_s, const int8_t *s)
+{
+    double e_quad = 0.0, e_lin = 0.0;
+    for (uint32_t i = 0u; i < n; i++) {
+        const float *ji = J_s + (size_t)i * n;
+        double acc = 0.0;
+        for (uint32_t j = 0u; j < n; j++) {
+            acc += (double)ji[j] * (double)s[j];
+        }
+        const double si = (double)s[i];
+        e_quad += si * acc;
+        if (h_s != NULL) e_lin += (double)h_s[i] * si;
+    }
+    return -0.5 * e_quad - e_lin;
+}
+
+HIDDEN bm_status bm_comb_cpu_pt_epoch_range(
     uint32_t n, uint64_t seed, int scale_exp, const float *J_s,
     const float *h_s, const double *beta_of_rep, const uint32_t *temp_of_rep,
     uint32_t r0, uint32_t r1, uint32_t sweep_base, uint32_t n_sweeps,
     int8_t *spins, float *h_loc, double *energies, double *mean_e_acc,
     uint32_t threads)
 {
-    if (r1 <= r0 || n_sweeps == 0u) return;
+    if (r1 <= r0 || n_sweeps == 0u) return BM_OK;
     const uint32_t rc = r1 - r0;
     const uint32_t k0 = (uint32_t)(seed & 0xFFFFFFFFull);
     const uint32_t k1 = (uint32_t)(seed >> 32);
@@ -1427,7 +1467,7 @@ HIDDEN void bm_comb_cpu_pt_epoch_range(
     if (grp_rep == NULL || grp_off == NULL) {
         if (grp_rep != rep_stk) free(grp_rep);
         if (grp_off != off_stk) free(grp_off);
-        return;
+        return BM_ERR_MEMORY;
     }
     for (uint32_t i = 0u; i < rc; i++) grp_rep[i] = r0 + i;
     // Insertion sort by beta_of_rep (rc is typically <= 128; O(rc^2) < 1 us).
@@ -1470,6 +1510,7 @@ HIDDEN void bm_comb_cpu_pt_epoch_range(
     }
     if (grp_rep != rep_stk) free(grp_rep);
     if (grp_off != off_stk) free(grp_off);
+    return BM_OK;
 }
 
 HIDDEN void bm_comb_pt_swap_step(uint32_t R, uint64_t seed, uint32_t swap_idx,
@@ -1653,11 +1694,16 @@ bm_status bm_cpu_comb_pt_f32(const bm_comb_pt_desc *desc, const float *J,
     while (sw < desc->sweeps) {
         const uint32_t step =
             (desc->sweeps - sw < sw_int) ? (desc->sweeps - sw) : sw_int;
-        bm_comb_cpu_pt_epoch_range(n, desc->seed, scale_exp, J_s, h_s,
-                                   beta_of_rep, temp_of_rep, 0u, R, sw, step,
-                                   spins, h_loc, energies,
-                                   mean_energies_out != NULL ? mean_acc : NULL,
-                                   nt);
+        st = bm_comb_cpu_pt_epoch_range(
+            n, desc->seed, scale_exp, J_s, h_s, beta_of_rep, temp_of_rep, 0u, R,
+            sw, step, spins, h_loc, energies,
+            mean_energies_out != NULL ? mean_acc : NULL, nt);
+        if (st != BM_OK) {
+            free(J_own);
+            free(h_own);
+            free(fb);
+            return st;
+        }
         sw += step;
         if (sw < desc->sweeps && sw_int <= desc->sweeps) {
             bm_comb_pt_swap_step(R, desc->seed, swap_idx++, scale_exp, betas,

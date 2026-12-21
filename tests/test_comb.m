@@ -2567,6 +2567,259 @@ static void test_hw_concurrency(id<MTLDevice> dev, id<MTLCommandQueue> q)
     }
 }
 
+// ---------------------------------------------------------------------------
+// Audit hardening regression tests (CPU & HW)
+// ---------------------------------------------------------------------------
+
+static void test_cpu_hardening(void)
+{
+    // 1. SB dt * a0 overflow -> BM_ERR_NONFINITE (never silent NaN -> -1 spin).
+    {
+        float J[16] = {0}, h[4] = {0}, en[4];
+        int8_t sp[16];
+        fill_sym_ising(4u, J, h, 1.0f, 15850ull);
+        bm_comb_sb_desc d = {.n = 4u, .replicas = 4u, .steps = 4u,
+                             .variant = BM_COMB_SB_BALLISTIC, .dt = 1e30f,
+                             .a0 = 1e30f, .seed = 1ull};
+        CHECK(bm_cpu_comb_sb_f32(&d, J, h, sp, en, NULL, NULL, NULL, NULL) ==
+                  BM_ERR_NONFINITE,
+              "CPU SB dt*a0 overflow must return NONFINITE");
+    }
+
+    // 2. SB large diagonal + tiny off-diagonal (N >= 128 NEON scan path) must
+    //    NOT suffer diagonal subtraction cancellation in c0 auto-scaling.
+    {
+        const uint32_t n = 128u, R = 8u;
+        float *J = (float *)malloc((size_t)n * n * sizeof(float));
+        float *h = (float *)malloc(n * sizeof(float));
+        int8_t *sp = (int8_t *)malloc((size_t)R * n);
+        float *en = (float *)malloc(R * sizeof(float));
+        fill_sym_ising(n, J, h, 1e-3f, 15851ull);
+        for (uint32_t i = 0u; i < n; i++) J[(size_t)i * n + i] = 1e7f;
+        bm_comb_sb_desc d = {.n = n, .replicas = R, .steps = 10u,
+                             .variant = BM_COMB_SB_BALLISTIC, .dt = 0.5f,
+                             .a0 = 1.0f, .c0 = 0.0f, .seed = 5ull};
+        CHECK_OK(bm_cpu_comb_sb_f32(&d, J, h, sp, en, NULL, NULL, NULL, NULL),
+                 "CPU SB large-diag auto-c0");
+        audit_ising_outputs(n, R, J, h, sp, en, 1e-4, "CPU SB large-diag");
+        free(J);
+        free(h);
+        free(sp);
+        free(en);
+    }
+
+    // 3. SAT clause with klen = 20 (> 16) literals verifies two-pass ProbSAT.
+    {
+        const uint32_t N = 24u, M = 3u, nnz = 20u + 2u + 2u;
+        uint32_t cp[4] = {0u, 20u, 22u, 24u};
+        int32_t cl[24];
+        for (uint32_t k = 0u; k < 20u; k++) cl[k] = (int32_t)(k + 1u);
+        cl[20] = 21; cl[21] = 22;
+        cl[22] = -23; cl[23] = 24;
+        uint8_t asg[16 * 24];
+        uint32_t un[16];
+        bm_comb_sat_desc d = {.n_vars = N, .n_clauses = M, .nnz = nnz,
+                              .replicas = 16u, .max_flips = 200u,
+                              .mode = BM_COMB_SAT_PROBSAT_POLY, .seed = 77ull};
+        CHECK_OK(bm_cpu_comb_sat_u32(&d, cp, cl, asg, un, NULL, NULL, NULL,
+                                     NULL, NULL),
+                 "CPU SAT klen=20");
+        audit_sat_outputs(N, M, 16u, cp, cl, asg, un, "CPU SAT klen=20");
+    }
+}
+
+static void test_hw_hardening(id<MTLDevice> dev, id<MTLCommandQueue> q)
+{
+    bm_gpu_comb *cg = create_ctx(dev, q, BM_COMB_GPU, "hardening GPU");
+    if (!cg) return;
+
+    // 1. Stale NaN in output buffer MUST NOT upgrade BM_ERR_RANGE -> NONFINITE
+    //    in comb_summary on _encode (tests PT bad init_spins + MF negative cap).
+    {
+        float J[16 * 16];
+        fill_sym_ising(16u, J, NULL, 0.25f, 15860ull);
+        int8_t bad_init[8 * 16];
+        memset(bad_init, 3, sizeof bad_init);
+        id<MTLBuffer> bJ = make_shared(dev, J, sizeof J);
+        id<MTLBuffer> binit = make_shared(dev, bad_init, sizeof bad_init);
+        id<MTLBuffer> bsp = make_shared(dev, NULL, 8u * 16u);
+        id<MTLBuffer> ben = make_shared(dev, NULL, 8u * 4u);
+        id<MTLBuffer> bsm = make_shared(dev, NULL, 16u);
+        float *enf = (float *)ben.contents;
+        for (uint32_t i = 0u; i < 8u; i++) enf[i] = NAN; // stale NaN!
+        bm_comb_pt_desc d = {.n = 16u, .replicas = 8u, .sweeps = 4u,
+                             .swap_interval = 2u, .beta_min = 0.2f,
+                             .beta_max = 1.0f, .seed = 1ull};
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+        CHECK_OK(bm_gpu_comb_pt_f32_encode(
+                     cg, (__bridge void *)cb, &d, (__bridge void *)bJ, 0u, NULL,
+                     0u, (__bridge void *)binit, 0u, (__bridge void *)bsp, 0u,
+                     (__bridge void *)ben, 0u, NULL, 0u, NULL, 0u, NULL, 0u,
+                     (__bridge void *)bsm, 0u),
+                 "enc PT RANGE with stale NaN");
+        [cb commit];
+        [cb waitUntilCompleted];
+        const float code = ((const float *)bsm.contents)[3];
+        CHECK(code == 2.0f,
+              "comb_summary stale NaN clobbered RANGE (2.0): got %.1f",
+              (double)code);
+    }
+
+    // 2. GPU SB dt * a0 overflow -> BM_ERR_NONFINITE.
+    {
+        float J[16 * 16];
+        fill_sym_ising(16u, J, NULL, 0.5f, 15861ull);
+        id<MTLBuffer> bJ = make_shared(dev, J, sizeof J);
+        id<MTLBuffer> bsp = make_shared(dev, NULL, 16u * 16u);
+        id<MTLBuffer> ben = make_shared(dev, NULL, 16u * 4u);
+        bm_comb_sb_desc d = {.n = 16u, .replicas = 16u, .steps = 4u,
+                             .variant = BM_COMB_SB_BALLISTIC, .dt = 1e30f,
+                             .a0 = 1e30f, .seed = 1ull};
+        CHECK(bm_gpu_comb_sb_f32(cg, &d, (__bridge void *)bJ, NULL,
+                                 (__bridge void *)bsp, (__bridge void *)ben,
+                                 NULL, NULL, NULL, NULL) == BM_ERR_NONFINITE,
+              "GPU SB dt*a0 overflow must return NONFINITE");
+    }
+
+    // 3. GPU SAT klen = 24 (> 16) across both TG-SRAM and global fallback.
+    {
+        const uint32_t N = 28u, M = 2u, nnz = 24u + 2u, R = 16u;
+        uint32_t cp[3] = {0u, 24u, 26u};
+        int32_t cl[26];
+        for (uint32_t k = 0u; k < 24u; k++) cl[k] = (int32_t)(k + 1u);
+        cl[24] = -25; cl[25] = 26;
+        id<MTLBuffer> bcp = make_shared(dev, cp, sizeof cp);
+        id<MTLBuffer> bcl = make_shared(dev, cl, sizeof cl);
+        id<MTLBuffer> ba = make_shared(dev, NULL, (size_t)R * N);
+        id<MTLBuffer> bun = make_shared(dev, NULL, (size_t)R * 4u);
+        bm_comb_sat_desc d = {.n_vars = N, .n_clauses = M, .nnz = nnz,
+                              .replicas = R, .max_flips = 200u,
+                              .mode = BM_COMB_SAT_PROBSAT_POLY, .seed = 88ull};
+        CHECK_OK(bm_gpu_comb_sat_u32(cg, &d, (__bridge void *)bcp,
+                                     (__bridge void *)bcl, (__bridge void *)ba,
+                                     (__bridge void *)bun, NULL, NULL, NULL,
+                                     NULL, NULL),
+                 "GPU SAT klen=24");
+        audit_sat_outputs(N, M, R, cp, cl, (const uint8_t *)ba.contents,
+                          (const uint32_t *)bun.contents, "GPU SAT klen=24");
+    }
+
+    // 4. GPU LAP N=256 (lap_tg512) & N=520 (lap_global) repeated stress
+    //    verifying barrier-safe dual update vs augment.
+    {
+        const uint32_t ns[2] = {256u, 520u};
+        rng64 rng = {15862ull};
+        for (int ti = 0; ti < 2; ti++) {
+            const uint32_t n = ns[ti], B = (ti == 0) ? 8u : 2u;
+            float *C = (float *)malloc((size_t)B * n * n * 4u);
+            for (size_t k = 0u; k < (size_t)B * n * n; k++) {
+                C[k] = rng_sym(&rng) * 20.0f;
+            }
+            id<MTLBuffer> bC = make_shared(dev, C, (size_t)B * n * n * 4u);
+            id<MTLBuffer> ba = make_shared(dev, NULL, (size_t)B * n * 4u);
+            id<MTLBuffer> bu = make_shared(dev, NULL, (size_t)B * n * 4u);
+            id<MTLBuffer> bv = make_shared(dev, NULL, (size_t)B * n * 4u);
+            id<MTLBuffer> bt = make_shared(dev, NULL, (size_t)B * 4u);
+            bm_comb_lap_desc d = {.n = n, .batch = B};
+            for (int rep = 0; rep < 3; rep++) {
+                CHECK_OK(bm_gpu_comb_lap_f32(
+                             cg, &d, (__bridge void *)bC, (__bridge void *)ba,
+                             (__bridge void *)bu, (__bridge void *)bv,
+                             (__bridge void *)bt, NULL, NULL),
+                         "GPU LAP barrier stress");
+                audit_lap_outputs(n, B, C, (const uint32_t *)ba.contents,
+                                  (const float *)bu.contents,
+                                  (const float *)bv.contents,
+                                  (const float *)bt.contents, 5e-4,
+                                  "GPU LAP barrier");
+            }
+            free(C);
+        }
+    }
+
+    // 5. GPU TSP global fallback (N=1040 > 1024) with FIRST_IMP + OR_OPT1.
+    {
+        const uint32_t n = 1040u, B = 1u;
+        float *c2 = (float *)malloc((size_t)n * 2u * 4u);
+        rng64 rng = {15863ull};
+        for (uint32_t i = 0u; i < n * 2u; i++) c2[i] = (float)rng_u01(&rng);
+        id<MTLBuffer> bg = make_shared(dev, c2, (size_t)n * 2u * 4u);
+        id<MTLBuffer> bt = make_shared(dev, NULL, (size_t)n * 4u);
+        id<MTLBuffer> bl = make_shared(dev, NULL, 4u);
+        bm_comb_tsp_desc d = {.n = n, .batch = B, .max_iters = 5u,
+                              .input_kind = BM_COMB_TSP_COORDS_2D, .seed = 9ull,
+                              .flags = BM_COMB_TSP_FLAG_FIRST_IMP |
+                                       BM_COMB_TSP_FLAG_OR_OPT1};
+        CHECK_OK(bm_gpu_comb_tsp_2opt_f32(cg, &d, (__bridge void *)bg, NULL,
+                                          (__bridge void *)bt,
+                                          (__bridge void *)bl, NULL, NULL, NULL,
+                                          NULL),
+                 "GPU TSP global FIRST_IMP|OR_OPT1");
+        audit_tsp_outputs(&d, c2, NULL, (const uint32_t *)bt.contents,
+                          (const float *)bl.contents, NULL, "GPU TSP glob fl");
+        free(c2);
+    }
+
+    // 6. GPU MaxFlow _encode with tiny max_waves cap MUST still finalize
+    //    (write finite flow_out, max_flow_out, cut_out, and summary_buf).
+    {
+        csr_graph g = make_grid_graph(12u, 12u, 1.0f, 15864ull);
+        id<MTLBuffer> brp = make_shared(dev, g.rp, (g.V + 1u) * 4u);
+        id<MTLBuffer> bci = make_shared(dev, g.ci, g.E * 4u);
+        id<MTLBuffer> bcp = make_shared(dev, g.cap, g.E * 4u);
+        id<MTLBuffer> bfl = make_shared(dev, NULL, g.E * 4u);
+        id<MTLBuffer> bmf = make_shared(dev, NULL, 4u);
+        id<MTLBuffer> bcm = make_shared(dev, NULL, g.V);
+        id<MTLBuffer> bsm = make_shared(dev, NULL, 16u);
+        *(float *)bmf.contents = -999.0f;
+        memset(bcm.contents, 0xCC, g.V);
+        bm_comb_maxflow_desc d = {.n_verts = g.V, .n_edges = g.E, .batch = 1u,
+                                  .source = 0u, .sink = g.V - 1u,
+                                  .max_waves = 16u};
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+        CHECK_OK(bm_gpu_comb_maxflow_f32_encode(
+                     cg, (__bridge void *)cb, &d, (__bridge void *)brp, 0u,
+                     (__bridge void *)bci, 0u, (__bridge void *)bcp, 0u,
+                     (__bridge void *)bfl, 0u, (__bridge void *)bmf, 0u,
+                     (__bridge void *)bcm, 0u, (__bridge void *)bsm, 0u),
+                 "enc MF small max_waves");
+        [cb commit];
+        [cb waitUntilCompleted];
+        const float got_mf = *(const float *)bmf.contents;
+        const uint8_t *got_cm = (const uint8_t *)bcm.contents;
+        CHECK(isfinite(got_mf) && got_mf >= 0.0f,
+              "enc MF small max_waves did not finalize (mf=%.2f)",
+              (double)got_mf);
+        CHECK(got_cm[0] == 1u && got_cm[g.V - 1u] <= 1u,
+              "enc MF small max_waves did not write cut");
+        CHECK(((const float *)bsm.contents)[3] == 0.0f,
+              "enc MF small max_waves summary status != 0");
+        free_graph(&g);
+    }
+
+    // 7. MaxFlow 4 GiB / tot_v scratch cap returns BM_ERR_MEMORY cleanly
+    //    before opening any compute encoder.
+    {
+        uint32_t V = 100000u, B = 65536u;
+        id<MTLBuffer> brp = make_shared(dev, NULL, ((size_t)V + 1u) * 4u);
+        id<MTLBuffer> bmf = make_shared(dev, NULL, (size_t)B * 4u);
+        bm_comb_maxflow_desc d = {.n_verts = V, .n_edges = 0u, .batch = B,
+                                  .source = 0u, .sink = V - 1u};
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+        CHECK(bm_gpu_comb_maxflow_f32_encode(
+                  cg, (__bridge void *)cb, &d, (__bridge void *)brp, 0u, NULL,
+                  0u, NULL, 0u, NULL, 0u, (__bridge void *)bmf, 0u, NULL, 0u,
+                  NULL, 0u) == BM_ERR_MEMORY,
+              "enc MF >4GiB / tot_v overflow must return BM_ERR_MEMORY");
+        CHECK(bm_gpu_comb_maxflow_f32(cg, &d, (__bridge void *)brp, NULL, NULL,
+                                      NULL, (__bridge void *)bmf, NULL, NULL,
+                                      NULL) == BM_ERR_MEMORY,
+              "sync MF >4GiB / tot_v overflow must return BM_ERR_MEMORY");
+    }
+
+    bm_gpu_comb_free(cg);
+}
+
 int main(int argc, char **argv)
 {
     const int hw = (argc > 1 && strcmp(argv[1], "hw") == 0);
@@ -2579,6 +2832,7 @@ int main(int argc, char **argv)
         test_cpu_sat();
         test_cpu_maxflow();
         test_cpu_concurrency();
+        test_cpu_hardening();
     } else {
         @autoreleasepool {
             id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
@@ -2597,6 +2851,7 @@ int main(int argc, char **argv)
             test_hw_encode_and_priority(dev, q);
             test_hw_hetero_splits_and_recal(dev, q);
             test_hw_concurrency(dev, q);
+            test_hw_hardening(dev, q);
         }
     }
     if (g_failures != 0) {

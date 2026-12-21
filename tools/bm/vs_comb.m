@@ -2093,9 +2093,9 @@ bm_status vs_comb_prepare(const vs_request *request, vs_pair *pair,
         case CVS_SAT: {
             const uint32_t N = st->d0, M = st->d1, R = st->d2;
             const uint64_t nnz64 = (uint64_t)M * 3ull;
-            if (nnz64 > BM_COMB_SAT_MAX_NNZ) {
+            if (N < 3u || nnz64 > BM_COMB_SAT_MAX_NNZ) {
                 return cvs_fail(st, BM_ERR_RANGE, message, message_size, nm,
-                                "SAT nnz exceeds max");
+                                "SAT requires N >= 3 and nnz <= max");
             }
             st->sat_d = (bm_comb_sat_desc){.n_vars = N, .n_clauses = M,
                                            .nnz = (uint32_t)nnz64, .replicas = R,

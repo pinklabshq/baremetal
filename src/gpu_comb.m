@@ -33,7 +33,9 @@ HIDDEN void bm_comb_cpu_pt_init_range(uint32_t n, uint64_t seed,
                                       const int8_t *init_spins, uint32_t r0,
                                       uint32_t r1, int8_t *spins, float *h_loc,
                                       double *energies);
-HIDDEN void bm_comb_cpu_pt_epoch_range(
+HIDDEN double bm_comb_cpu_pt_exact_energy(uint32_t n, const float *J_s,
+                                          const float *h_s, const int8_t *s);
+HIDDEN bm_status bm_comb_cpu_pt_epoch_range(
     uint32_t n, uint64_t seed, int scale_exp, const float *J_s,
     const float *h_s, const double *beta_of_rep, const uint32_t *temp_of_rep,
     uint32_t r0, uint32_t r1, uint32_t sweep_base, uint32_t n_sweeps,
@@ -515,6 +517,16 @@ static NSString *comb_msl_common(void)
     "                         constant SumP &P [[buffer(8)]],\n"
     "                         uint tid [[thread_index_in_threadgroup]])\n"
     "{\n"
+    "    const uint pre_st = status_buf[0];\n"
+    "    if (pre_st != 0u) {\n"
+    "        if (tid == 0u && P.has_summary != 0u) {\n"
+    "            sum_out[0] = 0.0f;\n"
+    "            sum_out[1] = 0.0f;\n"
+    "            sum_out[2] = 0.0f;\n"
+    "            sum_out[3] = (pre_st & ST_NONFIN) != 0u ? 1.0f : 2.0f;\n"
+    "        }\n"
+    "        return;\n"
+    "    }\n"
     "    threadgroup float t_pk[TG], t_sq[TG], t_bf[TG];\n"
     "    threadgroup uint t_bu[TG], t_bi[TG];\n"
     "    float pk = 0.0f, sq = 0.0f;\n"
@@ -671,6 +683,7 @@ static NSString *comb_msl_sb_pt(void)
     "        (void)frexp(gmx, se);\n"
     "    }\n"
     "    float c0_s = 0.5f;\n"
+    "    if (!isfinite(P.dt * P.a0)) gbad |= ST_NONFIN;\n"
     "    if (P.c0_user > 0.0f) {\n"
     "        c0_s = ldexp(P.c0_user, se);\n"
     "        if (!isfinite(c0_s)) gbad |= ST_NONFIN;\n"
@@ -726,15 +739,15 @@ static NSString *comb_msl_sb_pt(void)
     "                          device const float *X_in [[buffer(4)]],\n"
     "                          device float *X_out [[buffer(5)]],\n"
     "                          device float *Y [[buffer(6)]],\n"
-    "                          device const uint *meta_i [[buffer(7)]],\n"
+    "                          device atomic_uint *meta_i [[buffer(7)]],\n"
     "                          device const float *meta_f [[buffer(8)]],\n"
     "                          constant SbP &P [[buffer(9)]],\n"
     "                          uint2 tg [[threadgroup_position_in_grid]],\n"
     "                          uint tid [[thread_index_in_threadgroup]],\n"
     "                          uint sg [[simdgroup_index_in_threadgroup]])\n"
     "{\n"
-    "    if (meta_i[0] != 0u) return;\n"
-    "    const int se = as_type<int>(meta_i[1]);\n"
+    "    if (atomic_load_explicit(&meta_i[0], memory_order_relaxed) != 0u) return;\n"
+    "    const int se = as_type<int>(atomic_load_explicit(&meta_i[1], memory_order_relaxed));\n"
     "    device const float *Jp = (se == 0) ? J : J_s;\n"
     "    device const float *hp = (se == 0) ? h : h_s;\n"
     "    const uint row0 = tg.y * 32u;\n"
@@ -787,6 +800,7 @@ static NSString *comb_msl_sb_pt(void)
     "\n"
     "    const float c0 = meta_f[0];\n"
     "    const float dt = P.dt, dt_a0 = dt * P.a0, nad = -P.a_diff;\n"
+    "    uint bad = 0u;\n"
     "    for (uint e = tid; e < 1024u; e += 128u) {\n"
     "        const uint lr = e >> 5, lc = e & 31u;\n"
     "        const uint gr = row0 + lr, gc = col0 + lc;\n"
@@ -801,9 +815,11 @@ static NSString *comb_msl_sb_pt(void)
     "            xn = (xn >= 0.0f) ? 1.0f : -1.0f;\n"
     "            yn = 0.0f;\n"
     "        }\n"
+    "        if (!isfinite(xn) || !isfinite(yn)) bad = ST_NONFIN;\n"
     "        Y[idx] = yn;\n"
     "        X_out[idx] = xn;\n"
     "    }\n"
+    "    if (bad != 0u) atomic_fetch_or_explicit(&meta_i[0], ST_NONFIN, memory_order_relaxed);\n"
     "}\n"
     "\n"
     "// Fused simdgroup_float8x8 GEMM (64x32x16, 4 simdgroups) for general / dSB N >= 512.\n"
@@ -814,15 +830,15 @@ static NSString *comb_msl_sb_pt(void)
     "                          device const float *X_in [[buffer(4)]],\n"
     "                          device float *X_out [[buffer(5)]],\n"
     "                          device float *Y [[buffer(6)]],\n"
-    "                          device const uint *meta_i [[buffer(7)]],\n"
+    "                          device atomic_uint *meta_i [[buffer(7)]],\n"
     "                          device const float *meta_f [[buffer(8)]],\n"
     "                          constant SbP &P [[buffer(9)]],\n"
     "                          uint2 tg [[threadgroup_position_in_grid]],\n"
     "                          uint tid [[thread_index_in_threadgroup]],\n"
     "                          uint sg [[simdgroup_index_in_threadgroup]])\n"
     "{\n"
-    "    if (meta_i[0] != 0u) return;\n"
-    "    const int se = as_type<int>(meta_i[1]);\n"
+    "    if (atomic_load_explicit(&meta_i[0], memory_order_relaxed) != 0u) return;\n"
+    "    const int se = as_type<int>(atomic_load_explicit(&meta_i[1], memory_order_relaxed));\n"
     "    device const float *Jp = (se == 0) ? J : J_s;\n"
     "    device const float *hp = (se == 0) ? h : h_s;\n"
     "    const uint row0 = tg.y * 64u;\n"
@@ -916,6 +932,7 @@ static NSString *comb_msl_sb_pt(void)
     "\n"
     "    const float c0 = meta_f[0];\n"
     "    const float dt = P.dt, dt_a0 = dt * P.a0, nad = -P.a_diff;\n"
+    "    uint bad = 0u;\n"
     "    for (uint e = tid; e < 2048u; e += 128u) {\n"
     "        const uint lr = e >> 5, lc = e & 31u;\n"
     "        const uint gr = row0 + lr, gc = col0 + lc;\n"
@@ -930,9 +947,11 @@ static NSString *comb_msl_sb_pt(void)
     "            xn = (xn >= 0.0f) ? 1.0f : -1.0f;\n"
     "            yn = 0.0f;\n"
     "        }\n"
+    "        if (!isfinite(xn) || !isfinite(yn)) bad = ST_NONFIN;\n"
     "        Y[idx] = yn;\n"
     "        X_out[idx] = xn;\n"
     "    }\n"
+    "    if (bad != 0u) atomic_fetch_or_explicit(&meta_i[0], ST_NONFIN, memory_order_relaxed);\n"
     "}\n"
     "\n"
     "// Direct-load 64x64 simdgroup_float8x8 bSB kernel: ZERO K-loop barriers,\n"
@@ -944,15 +963,15 @@ static NSString *comb_msl_sb_pt(void)
     "                              device const float *X_in [[buffer(4)]],\n"
     "                              device float *X_out [[buffer(5)]],\n"
     "                              device float *Y [[buffer(6)]],\n"
-    "                              device const uint *meta_i [[buffer(7)]],\n"
+    "                              device atomic_uint *meta_i [[buffer(7)]],\n"
     "                              device const float *meta_f [[buffer(8)]],\n"
     "                              constant SbP &P [[buffer(9)]],\n"
     "                              uint2 tg [[threadgroup_position_in_grid]],\n"
     "                              uint tid [[thread_index_in_threadgroup]],\n"
     "                              uint sg [[simdgroup_index_in_threadgroup]])\n"
     "{\n"
-    "    if (meta_i[0] != 0u) return;\n"
-    "    const int se = as_type<int>(meta_i[1]);\n"
+    "    if (atomic_load_explicit(&meta_i[0], memory_order_relaxed) != 0u) return;\n"
+    "    const int se = as_type<int>(atomic_load_explicit(&meta_i[1], memory_order_relaxed));\n"
     "    device const float *Jp = (se == 0) ? J : J_s;\n"
     "    device const float *hp = (se == 0) ? h : h_s;\n"
     "    const uint row0 = tg.y * 64u;\n"
@@ -1073,6 +1092,7 @@ static NSString *comb_msl_sb_pt(void)
     "\n"
     "    const float c0 = meta_f[0];\n"
     "    const float dt = P.dt, dt_a0 = dt * P.a0, nad = -P.a_diff;\n"
+    "    uint bad = 0u;\n"
     "    // 64 rows x 16 float4 cols = 1024 float4s -> 8 float4s per thread.\n"
     "    for (uint e4 = tid; e4 < 1024u; e4 += 128u) {\n"
     "        const uint lr = e4 >> 4, lc = (e4 & 15u) << 2;\n"
@@ -1090,9 +1110,11 @@ static NSString *comb_msl_sb_pt(void)
     "        const float4 sgn = select(float4(-1.0f), float4(1.0f), xn >= float4(0.0f));\n"
     "        xn = select(xn, sgn, hit);\n"
     "        yn = select(yn, float4(0.0f), hit);\n"
+    "        if (!all(isfinite(xn)) || !all(isfinite(yn))) bad = ST_NONFIN;\n"
     "        (reinterpret_cast<device float4 *>(Y))[idx4] = yn;\n"
     "        (reinterpret_cast<device float4 *>(X_out))[idx4] = xn;\n"
     "    }\n"
+    "    if (bad != 0u) atomic_fetch_or_explicit(&meta_i[0], ST_NONFIN, memory_order_relaxed);\n"
     "}\n"
     "\n"
     "// TG-SRAM 32x64x32 simdgroup_float8x8 SB kernel: 1x J read, coalesced float4,\n"
@@ -1105,15 +1127,15 @@ static NSString *comb_msl_sb_pt(void)
     "                             device const float *X_in [[buffer(4)]],\n"
     "                             device float *X_out [[buffer(5)]],\n"
     "                             device float *Y [[buffer(6)]],\n"
-    "                             device const uint *meta_i [[buffer(7)]],\n"
+    "                             device atomic_uint *meta_i [[buffer(7)]],\n"
     "                             device const float *meta_f [[buffer(8)]],\n"
     "                             constant SbP &P [[buffer(9)]],\n"
     "                             uint2 tg [[threadgroup_position_in_grid]],\n"
     "                             uint tid [[thread_index_in_threadgroup]],\n"
     "                             uint sg [[simdgroup_index_in_threadgroup]])\n"
     "{\n"
-    "    if (meta_i[0] != 0u) return;\n"
-    "    const int se = as_type<int>(meta_i[1]);\n"
+    "    if (atomic_load_explicit(&meta_i[0], memory_order_relaxed) != 0u) return;\n"
+    "    const int se = as_type<int>(atomic_load_explicit(&meta_i[1], memory_order_relaxed));\n"
     "    device const float *Jp = (se == 0) ? J : J_s;\n"
     "    device const float *hp = (se == 0) ? h : h_s;\n"
     "    const uint row0 = tg.y * 32u;\n"
@@ -1259,6 +1281,7 @@ static NSString *comb_msl_sb_pt(void)
     "    }\n"
     "    const float c0 = meta_f[0];\n"
     "    const float dt = P.dt, dt_a0 = P.dt * P.a0, nad = -P.a_diff;\n"
+    "    uint bad = 0u;\n"
     "#pragma unroll\n"
     "    for (uint s = 0u; s < 32u; s += 8u) {\n"
     "        const uint lr = br + s;\n"
@@ -1275,9 +1298,11 @@ static NSString *comb_msl_sb_pt(void)
     "        const float4 sgn = select(float4(-1.0f), float4(1.0f), xn >= float4(0.0f));\n"
     "        xn = select(xn, sgn, hit);\n"
     "        yn = select(yn, float4(0.0f), hit);\n"
+    "        if (!all(isfinite(xn)) || !all(isfinite(yn))) bad = ST_NONFIN;\n"
     "        *reinterpret_cast<device float4 *>(Y + off) = yn;\n"
     "        *reinterpret_cast<device float4 *>(X_out + off) = xn;\n"
     "    }\n"
+    "    if (bad != 0u) atomic_fetch_or_explicit(&meta_i[0], ST_NONFIN, memory_order_relaxed);\n"
     "}\n"
     "\n"
     "// Fast GEMM-backed SB finalize: reduces precomputed S (X_out) and U=J*S (Y).\n"
@@ -1660,16 +1685,19 @@ static NSString *comb_msl_sb_pt(void)
     "    const uint N = P.n;\n"
     "    const int se = as_type<int>(meta_i[1]);\n"
     "    device const float *Jp = (se == 0) ? J : J_s;\n"
-    "    (void)h; (void)h_s;\n"
+    "    device const float *hp = (se == 0) ? h : h_s;\n"
     "    const uint tslot = temp_of_rep[r];\n"
     "    const float beta = betas[tslot];\n"
     "    device char *sp = spins + (ulong)r * N;\n"
     "    device float *fl = h_loc + (ulong)r * N;\n"
     "    threadgroup float s_delta;\n"
     "    threadgroup uint s_acc;\n"
+    "    threadgroup float sh_hi[TG], sh_lo[TG];\n"
     "    float e_hi = energies[r].x, e_lo = energies[r].y;\n"
     "    float m_hi = 0.0f, m_lo = 0.0f;\n"
     "    const uint gr = P.r_base + r;\n"
+    "    const bool vec4 = ((N & 3u) == 0u);\n"
+    "    const uint n4 = N >> 2;\n"
     "    for (uint sw = 0u; sw < P.epoch_sweeps; sw++) {\n"
     "        const uint gsw = P.sweep_base + sw;\n"
     "        for (uint i = 0u; i < N; i++) {\n"
@@ -1714,6 +1742,45 @@ static NSString *comb_msl_sb_pt(void)
     "                if (tid == 0u) fl[i] = fi_save;\n"
     "                threadgroup_barrier(mem_flags::mem_device);\n"
     "            }\n"
+    "        }\n"
+    "        if (((gsw + 1u) & 63u) == 0u) {\n"
+    "            float q_hi = 0.0f, q_lo = 0.0f, l_hi = 0.0f, l_lo = 0.0f;\n"
+    "            for (uint i = tid; i < N; i += TG) {\n"
+    "                device const float *ji = Jp + (ulong)i * N;\n"
+    "                float full_dot = 0.0f;\n"
+    "                if (vec4) {\n"
+    "                    device const float4 *ji4 = reinterpret_cast<device const float4 *>(ji);\n"
+    "                    float4 acc4 = float4(0.0f);\n"
+    "                    for (uint j4 = 0u; j4 < n4; j4++) {\n"
+    "                        const uint j = j4 << 2;\n"
+    "                        const float4 sv = float4(float(sp[j]), float(sp[j + 1u]),\n"
+    "                                                 float(sp[j + 2u]), float(sp[j + 3u]));\n"
+    "                        acc4 = fma(ji4[j4], sv, acc4);\n"
+    "                    }\n"
+    "                    full_dot = (acc4.x + acc4.y) + (acc4.z + acc4.w);\n"
+    "                } else {\n"
+    "                    float a_hi = 0.0f, a_lo = 0.0f;\n"
+    "                    for (uint j = 0u; j < N; j++) two_sum(a_hi, a_lo, ji[j] * float(sp[j]));\n"
+    "                    full_dot = a_hi + a_lo;\n"
+    "                }\n"
+    "                const float si = float(sp[i]);\n"
+    "                const float hi_v = (P.has_h != 0u) ? hp[i] : 0.0f;\n"
+    "                fl[i] = (full_dot - ji[i] * si) + hi_v;\n"
+    "                two_sum(q_hi, q_lo, si * full_dot);\n"
+    "                two_sum(l_hi, l_lo, hi_v * si);\n"
+    "            }\n"
+    "            sh_hi[tid] = -0.5f * q_hi - l_hi;\n"
+    "            sh_lo[tid] = -0.5f * q_lo - l_lo;\n"
+    "            threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);\n"
+    "            if (tid == 0u) {\n"
+    "                float ghi = 0.0f, glo = 0.0f;\n"
+    "                for (uint q = 0u; q < TG; q++) {\n"
+    "                    two_sum(ghi, glo, sh_hi[q]);\n"
+    "                    glo += sh_lo[q];\n"
+    "                }\n"
+    "                e_hi = ghi; e_lo = glo;\n"
+    "            }\n"
+    "            threadgroup_barrier(mem_flags::mem_threadgroup);\n"
     "        }\n"
     "        if (tid == 0u) two_sum(m_hi, m_lo, e_hi + e_lo);\n"
     "    }\n"
@@ -2298,6 +2365,8 @@ static NSString *comb_msl_tsp_lap(void)
     "    }\n"
     "    threadgroup_barrier(mem_flags::mem_device);\n"
     "    uint iters = 0u, converged = 0u;\n"
+    "    const bool do_or1 = (P.flags & 1u) != 0u;\n"
+    "    const bool first_imp = (P.flags & 2u) != 0u;\n"
     "    const uint half_rows = (N - 1u) / 2u;\n"
     "    while (iters < P.max_iters) {\n"
     "        float bg = 0.0f; uint bi = 0xFFFFFFFFu, bj = 0xFFFFFFFFu;\n"
@@ -2315,7 +2384,14 @@ static NSString *comb_msl_tsp_lap(void)
     "                    else if (P.kind == 1u) alt = tsp_d3(cx[i], cy[i], cz[i], cx[j], cy[j], cz[j]) + tsp_d3(cx[i + 1u], cy[i + 1u], cz[i + 1u], cx[j + 1u], cy[j + 1u], cz[j + 1u]);\n"
     "                    else { const uint jn = (j + 1u == N) ? 0u : (j + 1u); alt = ldexp(gb[(ulong)pi[i] * N + pi[j]], -se) + ldexp(gb[(ulong)pi[i + 1u] * N + pi[jn]], -se); }\n"
     "                    const float gain = cur - alt;\n"
-    "                    if (gain > 1e-6f * cur && gain > bg) { bg = gain; bi = i; bj = j; }\n"
+    "                    if (gain > 1e-6f * cur) {\n"
+    "                        if (first_imp) {\n"
+    "                            if (bi == 0xFFFFFFFFu || i < bi || (i == bi && j < bj)) { bg = gain; bi = i; bj = j; }\n"
+    "                            break;\n"
+    "                        } else if (gain > bg || (gain == bg && (i < bi || (i == bi && j < bj)))) {\n"
+    "                            bg = gain; bi = i; bj = j;\n"
+    "                        }\n"
+    "                    }\n"
     "                }\n"
     "            }\n"
     "        }\n"
@@ -2323,37 +2399,114 @@ static NSString *comb_msl_tsp_lap(void)
     "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
     "        if (tid == 0u) {\n"
     "            float gbg = 0.0f; uint gbi = 0xFFFFFFFFu, gbj = 0xFFFFFFFFu;\n"
-    "            for (uint q = 0u; q < TG; q++) if (red_i[q] != 0xFFFFFFFFu && red_g[q] > gbg) { gbg = red_g[q]; gbi = red_i[q]; gbj = red_j[q]; }\n"
+    "            for (uint q = 0u; q < TG; q++) {\n"
+    "                if (red_i[q] == 0xFFFFFFFFu) continue;\n"
+    "                if (first_imp) {\n"
+    "                    if (gbi == 0xFFFFFFFFu || red_i[q] < gbi || (red_i[q] == gbi && red_j[q] < gbj)) { gbg = red_g[q]; gbi = red_i[q]; gbj = red_j[q]; }\n"
+    "                } else if (red_g[q] > gbg || (red_g[q] == gbg && (red_i[q] < gbi || (red_i[q] == gbi && red_j[q] < gbj)))) {\n"
+    "                    gbg = red_g[q]; gbi = red_i[q]; gbj = red_j[q];\n"
+    "                }\n"
+    "            }\n"
     "            sh_m = (gbi != 0xFFFFFFFFu) ? 1u : 0u; sh_mi = gbi; sh_mj = gbj;\n"
     "        }\n"
     "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
     "        const uint mv = sh_m, mi = sh_mi, mj = sh_mj;\n"
     "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
-    "        if (mv == 0u) { converged = 1u; break; }\n"
-    "        const uint seg_len = mj - mi;\n"
-    "        for (uint d = tid; d < (seg_len >> 1); d += TG) {\n"
-    "            const uint l = mi + 1u + d, r = mj - d;\n"
-    "            const uint tp = pi[l]; pi[l] = pi[r]; pi[r] = tp;\n"
-    "            if (P.kind != 2u) {\n"
-    "                const float tx = cx[l]; cx[l] = cx[r]; cx[r] = tx;\n"
-    "                const float ty = cy[l]; cy[l] = cy[r]; cy[r] = ty;\n"
-    "                if (P.kind == 1u) { const float tz = cz[l]; cz[l] = cz[r]; cz[r] = tz; }\n"
+    "        if (mv == 1u) {\n"
+    "            const uint seg_len = mj - mi;\n"
+    "            for (uint d = tid; d < (seg_len >> 1); d += TG) {\n"
+    "                const uint l = mi + 1u + d, r = mj - d;\n"
+    "                const uint tp = pi[l]; pi[l] = pi[r]; pi[r] = tp;\n"
+    "                if (P.kind != 2u) {\n"
+    "                    const float tx = cx[l]; cx[l] = cx[r]; cx[r] = tx;\n"
+    "                    const float ty = cy[l]; cy[l] = cy[r]; cy[r] = ty;\n"
+    "                    if (P.kind == 1u) { const float tz = cz[l]; cz[l] = cz[r]; cz[r] = tz; }\n"
+    "                }\n"
+    "            }\n"
+    "            if (seg_len > 2u) {\n"
+    "                for (uint d = tid; d < ((seg_len - 1u) >> 1); d += TG) {\n"
+    "                    const uint l = mi + 1u + d, r = mj - 1u - d;\n"
+    "                    const float te = elen[l]; elen[l] = elen[r]; elen[r] = te;\n"
+    "                }\n"
+    "            }\n"
+    "            threadgroup_barrier(mem_flags::mem_device);\n"
+    "            if (tid == 0u) {\n"
+    "                if (P.kind == 0u) { cx[N] = cx[0]; cy[N] = cy[0]; elen[mi] = tsp_d2(cx[mi], cy[mi], cx[mi + 1u], cy[mi + 1u]); elen[mj] = tsp_d2(cx[mj], cy[mj], cx[mj + 1u], cy[mj + 1u]); }\n"
+    "                else if (P.kind == 1u) { cx[N] = cx[0]; cy[N] = cy[0]; cz[N] = cz[0]; elen[mi] = tsp_d3(cx[mi], cy[mi], cz[mi], cx[mi + 1u], cy[mi + 1u], cz[mi + 1u]); elen[mj] = tsp_d3(cx[mj], cy[mj], cz[mj], cx[mj + 1u], cy[mj + 1u], cz[mj + 1u]); }\n"
+    "                else { const uint jn = (mj + 1u == N) ? 0u : (mj + 1u); elen[mi] = ldexp(gb[(ulong)pi[mi] * N + pi[mi + 1u]], -se); elen[mj] = ldexp(gb[(ulong)pi[mj] * N + pi[jn]], -se); }\n"
+    "            }\n"
+    "            threadgroup_barrier(mem_flags::mem_device);\n"
+    "            iters++;\n"
+    "            continue;\n"
+    "        }\n"
+    "        if (do_or1 && N >= 4u) {\n"
+    "            float og = 0.0f; uint oi = 0xFFFFFFFFu, op = 0xFFFFFFFFu;\n"
+    "            for (uint i = tid; i < N; i += TG) {\n"
+    "                const uint pr = (i == 0u) ? (N - 1u) : (i - 1u);\n"
+    "                const uint nx = (i + 1u == N) ? 0u : (i + 1u);\n"
+    "                float d_pn;\n"
+    "                if (P.kind == 0u) d_pn = tsp_d2(cx[pr], cy[pr], cx[nx], cy[nx]);\n"
+    "                else if (P.kind == 1u) d_pn = tsp_d3(cx[pr], cy[pr], cz[pr], cx[nx], cy[nx], cz[nx]);\n"
+    "                else d_pn = ldexp(gb[(ulong)pi[pr] * N + pi[nx]], -se);\n"
+    "                const float rsave = elen[pr] + elen[i] - d_pn;\n"
+    "                for (uint p = 0u; p < N; p++) {\n"
+    "                    if (p == i || p == pr) continue;\n"
+    "                    const uint pn = (p + 1u == N) ? 0u : (p + 1u);\n"
+    "                    float d1, d2;\n"
+    "                    if (P.kind == 0u) { d1 = tsp_d2(cx[p], cy[p], cx[i], cy[i]); d2 = tsp_d2(cx[i], cy[i], cx[pn], cy[pn]); }\n"
+    "                    else if (P.kind == 1u) { d1 = tsp_d3(cx[p], cy[p], cz[p], cx[i], cy[i], cz[i]); d2 = tsp_d3(cx[i], cy[i], cz[i], cx[pn], cy[pn], cz[pn]); }\n"
+    "                    else { d1 = ldexp(gb[(ulong)pi[p] * N + pi[i]], -se); d2 = ldexp(gb[(ulong)pi[i] * N + pi[pn]], -se); }\n"
+    "                    const float cur = elen[pr] + elen[i] + elen[p];\n"
+    "                    const float gain = rsave + elen[p] - d1 - d2;\n"
+    "                    if (gain > 1e-6f * cur && gain > og) { og = gain; oi = i; op = p; }\n"
+    "                }\n"
+    "            }\n"
+    "            red_g[tid] = og; red_i[tid] = oi; red_j[tid] = op;\n"
+    "            threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+    "            if (tid == 0u) {\n"
+    "                float gog = 0.0f; uint goi = 0xFFFFFFFFu, gop = 0xFFFFFFFFu;\n"
+    "                for (uint q = 0u; q < TG; q++) if (red_i[q] != 0xFFFFFFFFu && red_g[q] > gog) { gog = red_g[q]; goi = red_i[q]; gop = red_j[q]; }\n"
+    "                sh_m = (goi != 0xFFFFFFFFu) ? 2u : 0u; sh_mi = goi; sh_mj = gop;\n"
+    "            }\n"
+    "            threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+    "            const uint om = sh_m, omi = sh_mi, omp = sh_mj;\n"
+    "            threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+    "            if (om == 2u) {\n"
+    "                if (tid == 0u) {\n"
+    "                    const uint city = pi[omi];\n"
+    "                    const float vx = cx[omi], vy = cy[omi], vz = cz[omi];\n"
+    "                    if (omi < omp) {\n"
+    "                        for (uint k = omi; k < omp; k++) {\n"
+    "                            pi[k] = pi[k + 1u];\n"
+    "                            if (P.kind != 2u) { cx[k] = cx[k + 1u]; cy[k] = cy[k + 1u]; if (P.kind == 1u) cz[k] = cz[k + 1u]; }\n"
+    "                        }\n"
+    "                        pi[omp] = city;\n"
+    "                        if (P.kind != 2u) { cx[omp] = vx; cy[omp] = vy; if (P.kind == 1u) cz[omp] = vz; }\n"
+    "                    } else {\n"
+    "                        const uint dst = omp + 1u;\n"
+    "                        for (uint k = omi; k > dst; k--) {\n"
+    "                            pi[k] = pi[k - 1u];\n"
+    "                            if (P.kind != 2u) { cx[k] = cx[k - 1u]; cy[k] = cy[k - 1u]; if (P.kind == 1u) cz[k] = cz[k - 1u]; }\n"
+    "                        }\n"
+    "                        pi[dst] = city;\n"
+    "                        if (P.kind != 2u) { cx[dst] = vx; cy[dst] = vy; if (P.kind == 1u) cz[dst] = vz; }\n"
+    "                    }\n"
+    "                    if (P.kind != 2u) { cx[N] = cx[0]; cy[N] = cy[0]; if (P.kind == 1u) cz[N] = cz[0]; }\n"
+    "                }\n"
+    "                threadgroup_barrier(mem_flags::mem_device);\n"
+    "                for (uint k = tid; k < N; k += TG) {\n"
+    "                    const uint kn = (k + 1u == N) ? 0u : (k + 1u);\n"
+    "                    if (P.kind == 0u) elen[k] = tsp_d2(cx[k], cy[k], cx[kn], cy[kn]);\n"
+    "                    else if (P.kind == 1u) elen[k] = tsp_d3(cx[k], cy[k], cz[k], cx[kn], cy[kn], cz[kn]);\n"
+    "                    else elen[k] = ldexp(gb[(ulong)pi[k] * N + pi[kn]], -se);\n"
+    "                }\n"
+    "                threadgroup_barrier(mem_flags::mem_device);\n"
+    "                iters++;\n"
+    "                continue;\n"
     "            }\n"
     "        }\n"
-    "        if (seg_len > 2u) {\n"
-    "            for (uint d = tid; d < ((seg_len - 1u) >> 1); d += TG) {\n"
-    "                const uint l = mi + 1u + d, r = mj - 1u - d;\n"
-    "                const float te = elen[l]; elen[l] = elen[r]; elen[r] = te;\n"
-    "            }\n"
-    "        }\n"
-    "        threadgroup_barrier(mem_flags::mem_device);\n"
-    "        if (tid == 0u) {\n"
-    "            if (P.kind == 0u) { cx[N] = cx[0]; cy[N] = cy[0]; elen[mi] = tsp_d2(cx[mi], cy[mi], cx[mi + 1u], cy[mi + 1u]); elen[mj] = tsp_d2(cx[mj], cy[mj], cx[mj + 1u], cy[mj + 1u]); }\n"
-    "            else if (P.kind == 1u) { cx[N] = cx[0]; cy[N] = cy[0]; cz[N] = cz[0]; elen[mi] = tsp_d3(cx[mi], cy[mi], cz[mi], cx[mi + 1u], cy[mi + 1u], cz[mi + 1u]); elen[mj] = tsp_d3(cx[mj], cy[mj], cz[mj], cx[mj + 1u], cy[mj + 1u], cz[mj + 1u]); }\n"
-    "            else { const uint jn = (mj + 1u == N) ? 0u : (mj + 1u); elen[mi] = ldexp(gb[(ulong)pi[mi] * N + pi[mi + 1u]], -se); elen[mj] = ldexp(gb[(ulong)pi[mj] * N + pi[jn]], -se); }\n"
-    "        }\n"
-    "        threadgroup_barrier(mem_flags::mem_device);\n"
-    "        iters++;\n"
+    "        converged = 1u;\n"
+    "        break;\n"
     "    }\n"
     "    float s_hi = 0.0f, s_lo = 0.0f;\n"
     "    for (uint k = tid; k < N; k += TG) two_sum(s_hi, s_lo, elen[k]);\n"
@@ -2766,6 +2919,7 @@ static NSString *comb_msl_tsp_lap(void)
     "        for (uint j = tid; j < N; j += TG) {\n"
     "            if (sc[j] != 0u) v[j] -= (minVal - mv[j]);\n"
     "        }\n"
+    "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
     "        if (tid == 0u) {\n"
     "            int j = sh_sink;\n"
     "            for (;;) {\n"
@@ -2915,6 +3069,7 @@ static NSString *comb_msl_tsp_lap(void)
     "        if (tid == 0u) u[r0] += minVal;\n"
     "        for (uint r = tid; r < N; r += TG) if (sr[r] != 0 && r != r0) u[r] += (minVal - mv[r2c[r]]);\n"
     "        for (uint j = tid; j < N; j += TG) if (sc[j] != 0) v[j] -= (minVal - mv[j]);\n"
+    "        threadgroup_barrier(mem_flags::mem_device);\n"
     "        if (tid == 0u) {\n"
     "            int j = sh_sink;\n"
     "            for (;;) { const int p = pred[j]; c2r[j] = p; const int pj = r2c[p]; r2c[p] = j; if (uint(p) == r0) break; j = pj; }\n"
@@ -3245,20 +3400,49 @@ static NSString *comb_msl_sat_mf(void)
     "                uint lb = 0u;\n"
     "                for (uint t = o0 + sid; t < o1; t += 32u) if (sat_cnt[occ_clause[t]] == ushort(1u)) lb++;\n"
     "                const uint brk = simd_sum(lb);\n"
-    "                const float w = brk < 64u ? w_tab[brk] : (P.mode == 0u ? pow(eps + float(brk), -cb) : pow(cb, -float(brk)));\n"
+    "                float w = brk < 64u ? w_tab[brk] : (P.mode == 0u ? pow(eps + float(brk), -cb) : pow(cb, -float(brk)));\n"
+    "                if (!isfinite(w)) w = 1.0f;\n"
     "                if (q < 16u) ws[q] = w;\n"
     "                sum_w += w;\n"
     "            }\n"
-    "            if (sid == 0u) {\n"
-    "                const float tgt = u32_to_u01(rw.y) * sum_w;\n"
+    "            const float tgt = u32_to_u01(rw.y) * sum_w;\n"
+    "            if (klen <= 16u) {\n"
+    "                if (sid == 0u) {\n"
+    "                    float acc = 0.0f;\n"
+    "                    uint pick = klen - 1u;\n"
+    "                    for (uint q = 0u; q < klen; q++) {\n"
+    "                        acc += ws[q];\n"
+    "                        if (acc >= tgt) { pick = q; break; }\n"
+    "                    }\n"
+    "                    const int lit = clean_lits[p0 + pick];\n"
+    "                    chosen_v = uint(lit > 0 ? (lit - 1) : (-lit - 1));\n"
+    "                }\n"
+    "            } else {\n"
     "                float acc = 0.0f;\n"
     "                uint pick = klen - 1u;\n"
-    "                for (uint q = 0u; q < min(klen, 16u); q++) {\n"
-    "                    acc += ws[q];\n"
+    "                for (uint q = 0u; q < klen; q++) {\n"
+    "                    float w = 0.0f;\n"
+    "                    if (q < 16u) {\n"
+    "                        w = ws[q];\n"
+    "                    } else {\n"
+    "                        const int lit = clean_lits[p0 + q];\n"
+    "                        const uint v = uint(lit > 0 ? (lit - 1) : (-lit - 1));\n"
+    "                        const uint bv = (val_bits[v >> 5] >> (v & 31u)) & 1u;\n"
+    "                        const uint tli = (v << 1) | bv;\n"
+    "                        const uint o0 = occ_ptr[tli], o1 = occ_ptr[tli + 1u];\n"
+    "                        uint lb = 0u;\n"
+    "                        for (uint t = o0 + sid; t < o1; t += 32u) if (sat_cnt[occ_clause[t]] == ushort(1u)) lb++;\n"
+    "                        const uint brk = simd_sum(lb);\n"
+    "                        w = brk < 64u ? w_tab[brk] : (P.mode == 0u ? pow(eps + float(brk), -cb) : pow(cb, -float(brk)));\n"
+    "                        if (!isfinite(w)) w = 1.0f;\n"
+    "                    }\n"
+    "                    acc += w;\n"
     "                    if (acc >= tgt) { pick = q; break; }\n"
     "                }\n"
-    "                const int lit = clean_lits[p0 + pick];\n"
-    "                chosen_v = uint(lit > 0 ? (lit - 1) : (-lit - 1));\n"
+    "                if (sid == 0u) {\n"
+    "                    const int lit = clean_lits[p0 + pick];\n"
+    "                    chosen_v = uint(lit > 0 ? (lit - 1) : (-lit - 1));\n"
+    "                }\n"
     "            }\n"
     "            chosen_v = simd_broadcast(chosen_v, 0u);\n"
     "        }\n"
@@ -3387,22 +3571,46 @@ static NSString *comb_msl_sat_mf(void)
     "                        if (brk < min_brk) { min_brk = brk; min_v = v; }\n"
     "                    }\n"
     "                } else {\n"
-    "                    const float w = brk < 64u ? w_tab[brk] : (P.mode == 0u ? pow(eps + float(brk), -cb) : pow(cb, -float(brk)));\n"
+    "                    float w = brk < 64u ? w_tab[brk] : (P.mode == 0u ? pow(eps + float(brk), -cb) : pow(cb, -float(brk)));\n"
+    "                    if (!isfinite(w)) w = 1.0f;\n"
     "                    if (q < 16u) ws[q] = w;\n"
     "                    sum_w += w;\n"
     "                }\n"
     "            }\n"
-    "            if (sid == 0u) {\n"
-    "                if (P.mode == 2u) {\n"
+    "            if (P.mode == 2u) {\n"
+    "                if (sid == 0u) {\n"
     "                    if (zcnt > 0u) chosen_v = zv;\n"
     "                    else if (u32_to_u01(rw.z) < cb) {\n"
     "                        const int lit = clean_lits[p0 + mulhi(rw.w, klen)];\n"
     "                        chosen_v = uint(lit > 0 ? (lit - 1) : (-lit - 1));\n"
     "                    } else chosen_v = min_v;\n"
+    "                }\n"
+    "            } else {\n"
+    "                const float tgt = u32_to_u01(rw.y) * sum_w;\n"
+    "                float acc = 0.0f; uint pick = klen - 1u;\n"
+    "                if (klen <= 16u) {\n"
+    "                    for (uint q = 0u; q < klen; q++) { acc += ws[q]; if (acc >= tgt) { pick = q; break; } }\n"
     "                } else {\n"
-    "                    const float tgt = u32_to_u01(rw.y) * sum_w;\n"
-    "                    float acc = 0.0f; uint pick = klen - 1u;\n"
-    "                    for (uint q = 0u; q < min(klen, 16u); q++) { acc += ws[q]; if (acc >= tgt) { pick = q; break; } }\n"
+    "                    for (uint q = 0u; q < klen; q++) {\n"
+    "                        float w = 0.0f;\n"
+    "                        if (q < 16u) {\n"
+    "                            w = ws[q];\n"
+    "                        } else {\n"
+    "                            const int lit = clean_lits[p0 + q];\n"
+    "                            const uint v = uint(lit > 0 ? (lit - 1) : (-lit - 1));\n"
+    "                            const uint tli = (v << 1) | uint(val[v]);\n"
+    "                            const uint o0 = occ_ptr[tli], o1 = occ_ptr[tli + 1u];\n"
+    "                            uint lb = 0u;\n"
+    "                            for (uint t = o0 + sid; t < o1; t += 32u) if (sat_cnt[occ_clause[t]] == 1u) lb++;\n"
+    "                            const uint brk = simd_sum(lb);\n"
+    "                            w = brk < 64u ? w_tab[brk] : (P.mode == 0u ? pow(eps + float(brk), -cb) : pow(cb, -float(brk)));\n"
+    "                            if (!isfinite(w)) w = 1.0f;\n"
+    "                        }\n"
+    "                        acc += w;\n"
+    "                        if (acc >= tgt) { pick = q; break; }\n"
+    "                    }\n"
+    "                }\n"
+    "                if (sid == 0u) {\n"
     "                    const int lit = clean_lits[p0 + pick];\n"
     "                    chosen_v = uint(lit > 0 ? (lit - 1) : (-lit - 1));\n"
     "                }\n"
@@ -4558,9 +4766,9 @@ static NSString *comb_msl_sat_mf(void)
     "        }\n"
     "    }\n"
     "\n"
-    "    // Forward Cut-BFS from source (if Phase 2 converged and cut requested).\n"
+    "    // Forward Cut-BFS from source (when Phase 2 converged, or forced by _encode).\n"
     "    bool cut_ok = phase_ok[1];\n"
-    "    if (phase_ok[1] && P.has_cut != 0u) {\n"
+    "    if ((phase_ok[1] || P.pad1 != 0u) && P.has_cut != 0u) {\n"
     "        for (uint u = tid; u < V; u += nt) {\n"
     "            const uint hv = (u == P.source) ? 0u : V;\n"
     "            atomic_store_explicit(&hb[u], hv, memory_order_relaxed);\n"
@@ -4887,6 +5095,28 @@ static comb_gpu_cache *get_or_build_cache(id<MTLDevice> dev, char *msg,
             pthread_mutex_unlock(&g_comb_cache_lock);
             return NULL;
         }
+        if (i != K_SUMMARY && i != K_SB_SCAN_JH_BLK && i != K_SB_SCAN_JH_FIN &&
+            i != K_SB_SCALE_INIT && i != K_SB_FIN_DOT && i != K_SB_FINALIZE &&
+            i != K_PT_SCALE_JH && i != K_PT_INIT && i != K_PT_EPOCH_GLOBAL &&
+            i != K_PT_SWAP && i != K_PT_FINALIZE && i != K_TSP_SCAN &&
+            i != K_TSP_TG && i != K_TSP_GLOBAL && i != K_SAT_PREP &&
+            i != K_SAT_SCAN && i != K_SAT_SCATTER && i != K_MF_ZERO &&
+            i != K_MF_VAL_RP && i != K_MF_SCAN_CAP && i != K_MF_SCAN_CAP_FIN &&
+            i != K_MF_SCAN_BLK && i != K_MF_SCAN_TOP && i != K_MF_SCAN_ADD &&
+            i != K_MF_INIT_ARCS && i != K_MF_INIT_VERTS && i != K_MF_SAT_S &&
+            i != K_MF_APPLY_INIT && i != K_MF_GATE_MARK && i != K_MF_BFS_RESET &&
+            i != K_MF_BFS_SWAP && i != K_MF_BFS_CLAMP &&
+            i != K_MF_PREP_ACT_IND && i != K_MF_RELABEL && i != K_MF_SWAP_ACT &&
+            i != K_MF_WRITE_CUT && i != K_MF_FINALIZE &&
+            pso.threadExecutionWidth != 32u) {
+            if (msg != NULL && msz > 0u) {
+                snprintf(msg, msz, "pipeline %s requires 32-wide simdgroups",
+                         k_comb_names[i]);
+            }
+            free_comb_cache(c);
+            pthread_mutex_unlock(&g_comb_cache_lock);
+            return NULL;
+        }
         c->pso[i] = pso;
     }
     g_comb_caches[g_comb_cache_count++] = c;
@@ -4943,10 +5173,23 @@ enum {
 @implementation BmCombScratch
 @end
 
+#define COMB_MAX_SCRATCH_TOTAL ((uint64_t)4u << 30)
+
+static inline int scratch_add(uint64_t *tot, uint64_t bytes)
+{
+    if (bytes < 64ull) bytes = 64ull;
+    if (bytes > (uint64_t)UINT32_MAX || *tot > COMB_MAX_SCRATCH_TOTAL - bytes) {
+        return 0;
+    }
+    *tot += bytes;
+    return 1;
+}
+
 static id<MTLBuffer> ensure_priv(BmCombScratch *sc, id<MTLDevice> dev, int idx,
                                  uint64_t bytes)
 {
     if (bytes < 64ull) bytes = 64ull;
+    if (bytes > (uint64_t)UINT32_MAX) return nil;
     if (sc->_priv[idx] != nil && sc->_priv[idx].length >= bytes) {
         return sc->_priv[idx];
     }
@@ -4960,6 +5203,7 @@ static id<MTLBuffer> ensure_sh(BmCombScratch *sc, id<MTLDevice> dev, int idx,
                                uint64_t bytes)
 {
     if (bytes < 64ull) bytes = 64ull;
+    if (bytes > (uint64_t)UINT32_MAX) return nil;
     if (sc->_sh[idx] != nil && sc->_sh[idx].length >= bytes) {
         return sc->_sh[idx];
     }
@@ -5405,6 +5649,13 @@ static bm_status sb_prep(id<MTLDevice> dev, BmCombScratch *sc, uint32_t n,
     const uint64_t j_bytes = (uint64_t)n * (uint64_t)n * 4ull;
     const uint64_t h_bytes = has_h ? (uint64_t)n * 4ull : 64ull;
     const uint64_t nr_bytes = (uint64_t)n * (uint64_t)r * 4ull;
+    uint64_t tot = 0ull;
+    if (!scratch_add(&tot, j_bytes) || !scratch_add(&tot, h_bytes) ||
+        !scratch_add(&tot, nr_bytes) || !scratch_add(&tot, nr_bytes) ||
+        !scratch_add(&tot, nr_bytes) || !scratch_add(&tot, 256ull * 16ull) ||
+        !scratch_add(&tot, 192ull)) {
+        return BM_ERR_MEMORY;
+    }
     out->j_s = ensure_priv(sc, dev, SC_P_0, j_bytes);
     out->h_s = ensure_priv(sc, dev, SC_P_1, h_bytes);
     out->x0 = ensure_priv(sc, dev, SC_P_2, nr_bytes);
@@ -5888,7 +6139,7 @@ bm_status bm_gpu_comb_sb_f32(bm_gpu_comb *ctx, const bm_comb_sb_desc *desc,
                 : nil;
         if (st != BM_OK || (info != NULL && sum_sc == nil)) {
             pthread_mutex_unlock(&ctx->lock);
-            return BM_ERR_METAL;
+            return st != BM_OK ? st : BM_ERR_METAL;
         }
         id<MTLCommandBuffer> cb = [ctx->queue commandBuffer];
         id<MTLComputeCommandEncoder> enc =
@@ -5948,6 +6199,16 @@ static bm_status pt_prep(id<MTLDevice> dev, BmCombScratch *sc, uint32_t n,
     const uint64_t h_b = has_h ? (uint64_t)n * 4ull : 64ull;
     const uint64_t sp_b = (uint64_t)r * n;
     const uint64_t fl_b = (uint64_t)r * n * 4ull;
+    uint64_t tot = 0ull;
+    if (!scratch_add(&tot, j_b) || !scratch_add(&tot, h_b) ||
+        !scratch_add(&tot, align_up_u64(sp_b, 64ull)) ||
+        !scratch_add(&tot, fl_b) ||
+        !scratch_add(&tot, (uint64_t)r * 8ull + 64ull) ||
+        !scratch_add(&tot, (uint64_t)r * 4ull + 64ull) ||
+        !scratch_add(&tot, (uint64_t)r * 12ull) ||
+        !scratch_add(&tot, 256ull * 16ull) || !scratch_add(&tot, 192ull)) {
+        return BM_ERR_MEMORY;
+    }
     out->j_s = ensure_priv(sc, dev, SC_P_0, j_b);
     out->h_s = ensure_priv(sc, dev, SC_P_1, h_b);
     if (shared_state) {
@@ -6551,10 +6812,10 @@ bm_status bm_gpu_comb_pt_f32(bm_gpu_comb *ctx, const bm_comb_pt_desc *desc,
                     [cb commit];
 
                     const uint64_t ct0 = bm_cpu_now_ns();
-                    bm_comb_cpu_pt_epoch_range(n, desc->seed, se, J_s, h_s,
-                                               beta_of_rep, t2r, (uint32_t)split, R,
-                                               sw, step_sw, cpu_sp, cpu_fl,
-                                               energies_d, cpu_macc, nt);
+                    bm_status cst = bm_comb_cpu_pt_epoch_range(
+                        n, desc->seed, se, J_s, h_s, beta_of_rep, t2r,
+                        (uint32_t)split, R, sw, step_sw, cpu_sp, cpu_fl,
+                        energies_d, cpu_macc, nt);
                     tot_cpu_ns += bm_cpu_now_ns() - ct0;
 
                     if (need_ts) {
@@ -6570,6 +6831,7 @@ bm_status bm_gpu_comb_pt_f32(bm_gpu_comb *ctx, const bm_comb_pt_desc *desc,
                         if (st != BM_OK) [cb waitUntilCompleted];
                         else if (cb.status == MTLCommandBufferStatusError) st = BM_ERR_GPU;
                     }
+                    st = merge_err(st, cst);
                     if (st != BM_OK) break;
 
                     // Gather GPU replica energies for exact full-ladder replica exchange.
@@ -6597,7 +6859,9 @@ bm_status bm_gpu_comb_pt_f32(bm_gpu_comb *ctx, const bm_comb_pt_desc *desc,
                                                ? (gsp + (size_t)r * n)
                                                : (cpu_sp + (size_t)r * n);
                         memcpy(sp_out + (size_t)t * n, sr, n);
-                        const float ef = (float)ldexp(energies_d[r], se);
+                        const double exact_e =
+                            bm_comb_cpu_pt_exact_energy(n, J_s, h_s, sr);
+                        const float ef = (float)ldexp(exact_e, se);
                         en_out[t] = ef;
                         if (!isfinite(ef)) st = BM_ERR_NONFINITE;
                         if (mn_out != NULL) {
@@ -6660,7 +6924,7 @@ bm_status bm_gpu_comb_pt_f32(bm_gpu_comb *ctx, const bm_comb_pt_desc *desc,
                 : nil;
         if (st != BM_OK || (info != NULL && sum_sc == nil)) {
             pthread_mutex_unlock(&ctx->lock);
-            return BM_ERR_METAL;
+            return st != BM_OK ? st : BM_ERR_METAL;
         }
         id<MTLCommandBuffer> cb = [ctx->queue commandBuffer];
         id<MTLComputeCommandEncoder> enc =
@@ -6721,16 +6985,18 @@ static bm_status tsp_prep(id<MTLDevice> dev, BmCombScratch *sc, uint32_t n,
                           uint32_t b_cnt, int batched_g, tsp_prep_s *out)
 {
     const uint64_t n_geom = batched_g ? (uint64_t)b_cnt : 1ull;
-    out->se_arr = ensure_priv(sc, dev, SC_P_0, n_geom * 4ull);
-    if (n > 1024u) {
-        const uint64_t w_b = (uint64_t)b_cnt * ((uint64_t)n + 4ull) * 16ull;
-        const uint64_t s_b = (uint64_t)b_cnt * div_up_u32(n, 32u) * 4ull;
-        out->work = ensure_priv(sc, dev, SC_P_1, w_b);
-        out->seen_g = ensure_priv(sc, dev, SC_P_2, s_b);
-    } else {
-        out->work = ensure_priv(sc, dev, SC_P_1, 64ull);
-        out->seen_g = ensure_priv(sc, dev, SC_P_2, 64ull);
+    const uint64_t w_b =
+        (n > 1024u) ? (uint64_t)b_cnt * ((uint64_t)n + 4ull) * 16ull : 64ull;
+    const uint64_t s_b =
+        (n > 1024u) ? (uint64_t)b_cnt * div_up_u32(n, 32u) * 4ull : 64ull;
+    uint64_t tot = 0ull;
+    if (!scratch_add(&tot, n_geom * 4ull) || !scratch_add(&tot, w_b) ||
+        !scratch_add(&tot, s_b) || !scratch_add(&tot, 128ull)) {
+        return BM_ERR_MEMORY;
     }
+    out->se_arr = ensure_priv(sc, dev, SC_P_0, n_geom * 4ull);
+    out->work = ensure_priv(sc, dev, SC_P_1, w_b);
+    out->seen_g = ensure_priv(sc, dev, SC_P_2, s_b);
     out->st_buf = ensure_sh(sc, dev, SC_S_META_I, 64ull);
     out->dummy = ensure_sh(sc, dev, SC_S_DUMMY, 64ull);
     if (out->se_arr == nil || out->work == nil || out->seen_g == nil ||
@@ -7131,7 +7397,7 @@ bm_status bm_gpu_comb_tsp_2opt_f32(bm_gpu_comb *ctx,
                 : nil;
         if (st != BM_OK || (info != NULL && sum_sc == nil)) {
             pthread_mutex_unlock(&ctx->lock);
-            return BM_ERR_METAL;
+            return st != BM_OK ? st : BM_ERR_METAL;
         }
         id<MTLCommandBuffer> cb = [ctx->queue commandBuffer];
         id<MTLComputeCommandEncoder> enc =
@@ -7189,13 +7455,15 @@ typedef struct lap_prep_s {
 static bm_status lap_prep(id<MTLDevice> dev, BmCombScratch *sc, uint32_t n,
                           uint32_t b_cnt, lap_prep_s *out)
 {
-    if (n > 512u) {
-        out->work_f = ensure_priv(sc, dev, SC_P_0, (uint64_t)b_cnt * n * 12ull);
-        out->work_i = ensure_priv(sc, dev, SC_P_1, (uint64_t)b_cnt * n * 20ull);
-    } else {
-        out->work_f = ensure_priv(sc, dev, SC_P_0, 64ull);
-        out->work_i = ensure_priv(sc, dev, SC_P_1, 64ull);
+    const uint64_t wf_b = (n > 512u) ? (uint64_t)b_cnt * n * 12ull : 64ull;
+    const uint64_t wi_b = (n > 512u) ? (uint64_t)b_cnt * n * 20ull : 64ull;
+    uint64_t tot = 0ull;
+    if (!scratch_add(&tot, wf_b) || !scratch_add(&tot, wi_b) ||
+        !scratch_add(&tot, 128ull)) {
+        return BM_ERR_MEMORY;
     }
+    out->work_f = ensure_priv(sc, dev, SC_P_0, wf_b);
+    out->work_i = ensure_priv(sc, dev, SC_P_1, wi_b);
     out->st_buf = ensure_sh(sc, dev, SC_S_META_I, 64ull);
     out->dummy = ensure_sh(sc, dev, SC_S_DUMMY, 64ull);
     if (out->work_f == nil || out->work_i == nil || out->st_buf == nil ||
@@ -7541,7 +7809,7 @@ bm_status bm_gpu_comb_lap_f32(bm_gpu_comb *ctx, const bm_comb_lap_desc *desc,
                 : nil;
         if (st != BM_OK || (info != NULL && sum_sc == nil)) {
             pthread_mutex_unlock(&ctx->lock);
-            return BM_ERR_METAL;
+            return st != BM_OK ? st : BM_ERR_METAL;
         }
         id<MTLCommandBuffer> cb = [ctx->queue commandBuffer];
         id<MTLComputeCommandEncoder> enc =
@@ -7611,6 +7879,19 @@ static bm_status sat_prep_gpu(id<MTLDevice> dev, BmCombScratch *sc,
     const uint32_t nv = desc->n_vars, nc = desc->n_clauses, nnz = desc->nnz;
     out->tg_len = sat_tg_bytes(nv, nc);
     out->use_tg = (nv <= 4096u && nc <= 12288u && out->tg_len <= 32768u);
+    const uint64_t w_b =
+        (!out->use_tg) ? (uint64_t)r_cnt * nc * 12ull : 64ull;
+    uint64_t tot = 0ull;
+    if (!scratch_add(&tot, (uint64_t)nnz * 4ull) ||
+        !scratch_add(&tot, (uint64_t)nc * 4ull) ||
+        !scratch_add(&tot, (uint64_t)2u * nv * 4ull) ||
+        !scratch_add(&tot, ((uint64_t)2u * nv + 1ull) * 4ull) ||
+        !scratch_add(&tot, (uint64_t)2u * nv * 4ull) ||
+        !scratch_add(&tot, (uint64_t)nnz * 4ull) ||
+        !scratch_add(&tot, 64ull * 4ull) || !scratch_add(&tot, w_b) ||
+        !scratch_add(&tot, 128ull)) {
+        return BM_ERR_MEMORY;
+    }
     out->clean_lits = ensure_priv(sc, dev, SC_P_0, (uint64_t)nnz * 4ull);
     out->clean_len = ensure_priv(sc, dev, SC_P_1, (uint64_t)nc * 4ull);
     out->occ_cnt = ensure_priv(sc, dev, SC_P_2, (uint64_t)2u * nv * 4ull);
@@ -7618,12 +7899,7 @@ static bm_status sat_prep_gpu(id<MTLDevice> dev, BmCombScratch *sc,
     out->occ_cur = ensure_priv(sc, dev, SC_P_4, (uint64_t)2u * nv * 4ull);
     out->occ_clause = ensure_priv(sc, dev, SC_P_5, (uint64_t)nnz * 4ull);
     out->w_tab = ensure_priv(sc, dev, SC_P_6, 64ull * 4ull);
-    if (!out->use_tg) {
-        out->work_u32 =
-            ensure_priv(sc, dev, SC_P_7, (uint64_t)r_cnt * nc * 12ull);
-    } else {
-        out->work_u32 = ensure_priv(sc, dev, SC_P_7, 64ull);
-    }
+    out->work_u32 = ensure_priv(sc, dev, SC_P_7, w_b);
     out->st_buf = ensure_sh(sc, dev, SC_S_META_I, 64ull);
     out->dummy = ensure_sh(sc, dev, SC_S_DUMMY, 64ull);
     if (out->clean_lits == nil || out->clean_len == nil ||
@@ -8039,7 +8315,7 @@ bm_status bm_gpu_comb_sat_u32(bm_gpu_comb *ctx, const bm_comb_sat_desc *desc,
                 : nil;
         if (st != BM_OK || (info != NULL && sum_sc == nil)) {
             pthread_mutex_unlock(&ctx->lock);
-            return BM_ERR_METAL;
+            return st != BM_OK ? st : BM_ERR_METAL;
         }
         id<MTLCommandBuffer> cb = [ctx->queue commandBuffer];
         id<MTLComputeCommandEncoder> enc =
@@ -8100,7 +8376,34 @@ static bm_status mf_prep_gpu(id<MTLDevice> dev, BmCombScratch *sc, uint32_t V,
 {
     const uint64_t n_arcs = (uint64_t)E * 2ull;
     const uint64_t tot_v = (uint64_t)b_cnt * V;
+    if (tot_v > (uint64_t)UINT32_MAX || (uint64_t)b_cnt * E > (uint64_t)UINT32_MAX) {
+        return BM_ERR_MEMORY;
+    }
+    uint64_t b_arcs = 0ull, rcap_b = 0ull;
+    if (mul_u64_ovf((uint64_t)b_cnt, n_arcs, &b_arcs) ||
+        mul_u64_ovf(b_arcs > 0ull ? b_arcs : 1ull, 8ull, &rcap_b)) {
+        return BM_ERR_MEMORY;
+    }
     out->n_blocks = div_up_u32(V, COMB_TG);
+    uint64_t tot = 0ull;
+    if (!scratch_add(&tot, (uint64_t)V * 4ull) ||
+        !scratch_add(&tot, ((uint64_t)V + 1ull) * 4ull) ||
+        !scratch_add(&tot, (uint64_t)V * 4ull) ||
+        !scratch_add(&tot, (uint64_t)out->n_blocks * 4ull) ||
+        !scratch_add(&tot, (uint64_t)(E > 0u ? E : 1u) * 4ull) ||
+        !scratch_add(&tot, (n_arcs > 0ull ? n_arcs : 1ull) * 4ull) ||
+        !scratch_add(&tot, (n_arcs > 0ull ? n_arcs : 1ull) * 4ull) ||
+        !scratch_add(&tot, n_arcs > 0ull ? n_arcs : 1ull) ||
+        !scratch_add(&tot, rcap_b) || !scratch_add(&tot, tot_v * 8ull) ||
+        !scratch_add(&tot, tot_v * 4ull) || !scratch_add(&tot, tot_v * 4ull) ||
+        !scratch_add(&tot, tot_v * 4ull) || !scratch_add(&tot, tot_v * 4ull) ||
+        !scratch_add(&tot, tot_v * 4ull) || !scratch_add(&tot, tot_v * 4ull) ||
+        !scratch_add(&tot, tot_v * 4ull) || !scratch_add(&tot, tot_v * 4ull) ||
+        !scratch_add(&tot, 64ull) ||
+        !scratch_add(&tot, (uint64_t)b_cnt * 8ull + 64ull) ||
+        !scratch_add(&tot, 192ull)) {
+        return BM_ERR_MEMORY;
+    }
     uint32_t l2e = 0u;
     while ((1u << l2e) < (E + 1u) && l2e < 30u) l2e++;
     uint32_t qs = (61u > l2e) ? (61u - l2e) : 24u;
@@ -8115,7 +8418,7 @@ static bm_status mf_prep_gpu(id<MTLDevice> dev, BmCombScratch *sc, uint32_t V,
     out->res_to = ensure_priv(sc, dev, SC_P_5, (n_arcs > 0ull ? n_arcs : 1ull) * 4ull);
     out->res_rev = ensure_priv(sc, dev, SC_P_6, (n_arcs > 0ull ? n_arcs : 1ull) * 4ull);
     out->res_is_rev = ensure_priv(sc, dev, SC_P_7, n_arcs > 0ull ? n_arcs : 1ull);
-    out->res_cap = ensure_priv(sc, dev, SC_P_8, (b_cnt * n_arcs > 0ull ? b_cnt * n_arcs : 1ull) * 8ull);
+    out->res_cap = ensure_priv(sc, dev, SC_P_8, rcap_b);
     out->excess = ensure_priv(sc, dev, SC_P_9, tot_v * 8ull);
     out->ex_lo = ensure_priv(sc, dev, SC_P_10, tot_v * 4ull);
     out->ex_hi = ensure_priv(sc, dev, SC_P_11, tot_v * 4ull);
@@ -8350,12 +8653,12 @@ static void mf_encode_tg_solve(id<MTLComputeCommandEncoder> enc,
                                comb_gpu_cache *c, const mf_prep_s *pr,
                                const bm_comb_maxflow_desc *desc, uint32_t b_cnt,
                                id<MTLBuffer> cm_buf, size_t cm_off,
-                               uint32_t max_ep)
+                               uint32_t max_ep, uint32_t force_cut)
 {
     comb_mf_p p = {desc->n_verts, desc->n_edges, b_cnt,
                    desc->source,  desc->sink,    pr->q_shift,
                    0u,            0u,            cm_buf != nil ? 1u : 0u,
-                   pr->n_blocks,  max_ep,        0u};
+                   pr->n_blocks,  max_ep,        force_cut};
     uint32_t max_tg =
         (uint32_t)c->pso[K_MF_SOLVE_TG].maxTotalThreadsPerThreadgroup;
     uint32_t tpg = (b_cnt <= 4u) ? 1024u : 256u;
@@ -8880,11 +9183,10 @@ bm_status bm_gpu_comb_maxflow_f32_encode(
             mf_encode_setup(enc, ctx->cache, &pr, desc, B, rp_buf, rp_off,
                             ci_buf, ci_off, cap_buf, cap_off);
             mf_encode_tg_solve(enc, ctx->cache, &pr, desc, B, cm_buf, cm_off,
-                               max_ep);
-            const uint32_t fin_gate = (cm_buf != nil) ? 7u : 6u;
+                               max_ep, 1u);
             mf_encode_cut_and_fin(enc, ctx->cache, &pr, desc, B, fl_buf, fl_off,
                                   mf_buf, mf_off, nil, 0u, sum_buf, sum_off, 0,
-                                  0u, fin_gate);
+                                  0u, 0u);
         } else {
             const uint32_t bfs_steps = V < 256u ? ((V + 1u) & ~1u) : 256u;
             const uint32_t waves_ep = 16u;
@@ -9174,7 +9476,7 @@ bm_status bm_gpu_comb_maxflow_f32(bm_gpu_comb *ctx,
                 : nil;
         if (st != BM_OK || (info != NULL && sum_sc == nil)) {
             pthread_mutex_unlock(&ctx->lock);
-            return BM_ERR_METAL;
+            return st != BM_OK ? st : BM_ERR_METAL;
         }
         const int want_ts = (info != NULL);
         double gns = 0.0;
@@ -9199,7 +9501,7 @@ bm_status bm_gpu_comb_maxflow_f32(bm_gpu_comb *ctx,
                 const uint32_t max_ep =
                     desc->max_waves > 0u ? div_up_u32(desc->max_waves, 16u) : 32u;
                 mf_encode_tg_solve(enc, ctx->cache, &pr, desc, B, cm_buf, 0u,
-                                   max_ep);
+                                   max_ep, 0u);
                 const uint32_t fin_gate = (cm_buf != nil) ? 7u : 6u;
                 mf_encode_cut_and_fin(enc, ctx->cache, &pr, desc, B, fl_buf, 0u,
                                       mf_buf, 0u, nil, 0u, sum_sc, 0u, 0, 0u,
