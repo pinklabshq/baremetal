@@ -636,6 +636,12 @@ typedef struct vs_case {
 #define DEM_STEP_BATCH_SIZES "16384x16x8 32768x16x8 65536x8x8 131072x8x8"
 #define DEM_CLUMP_STEP_SIZES "8192x4x8 16384x4x8 32768x4x8 65536x4x8"
 #define DEM_DIAGNOSTICS_SIZES "65536 262144 524288 1048576"
+#define CAD_CURVE_SIZES "65536x3 262144x3 1048576x3 1048576x5"
+#define CAD_SURF_SIZES "65536x3 262144x3 1048576x3 2097152x3"
+#define CAD_TESS_SIZES "64x32 256x32 512x64 1024x64"
+#define CAD_CLOSEST_SIZES "16384x16 65536x16 262144x16 524288x16"
+#define CAD_RAY_SIZES "65536x32 262144x32 1048576x32 1048576x64"
+#define CAD_CSG_SIZES "64x64x64 128x128x128 192x192x192 256x256x256"
 
 // One line per case. A case on another device brings its own prepare.
 static const vs_case cases[] = {
@@ -3524,6 +3530,38 @@ static const vs_case cases[] = {
      "bm_gpu_poly_roots_f32 (HETERO Metal 48-bit df Aberth-Ehrlich + 10-core "
      "CPU)",
      "32x1024 64x512 128x256 256x128", "32x32", vs_poly_prepare},
+    // Whole-machine baremetal NURBS/B-spline CAD geometry and CSG solid
+    // modeling engine (curve evaluation, surface evaluation, adaptive chordal
+    // tessellation, Newton closest-point projection, direct Ray-NURBS, and
+    // CSG SDF + Marching Cubes) raced against MPSGraph (exL1/exL0/L1/L0 +
+    // .ev), Accelerate vForce, and zero-malloc 10-core GCD baselines.
+    {"cad.hetero.curve_eval.f32",
+     "fastest passing of Accelerate vForce + 10-core GCD and zero-malloc "
+     "10-core GCD Cox-de Boor",
+     "bm_gpu_cad_curve_eval_f32 (HETERO Metal + 10-core NEON rational NURBS)",
+     CAD_CURVE_SIZES, "16384x3", vs_cad_prepare},
+    {"cad.hetero.surf_eval.f32",
+     "fastest passing of MPSGraph (exL1/exL0/L1/L0 + .ev) and zero-malloc "
+     "10-core GCD NURBS surface",
+     "bm_gpu_cad_surf_eval_f32 (HETERO Metal + 10-core NEON rational surface)",
+     CAD_SURF_SIZES, "16384x3", vs_cad_prepare},
+    {"gpu.cad.surf_tessellate.f32",
+     "zero-malloc 10-core GCD adaptive chordal-error NURBS tessellator",
+     "bm_gpu_cad_surf_tessellate_f32 (single-CB Metal adaptive tessellation)",
+     CAD_TESS_SIZES, "16x16", vs_cad_prepare},
+    {"cad.hetero.closest_point.f32",
+     "zero-malloc 10-core GCD AABB-pruned damped Gauss-Newton projector",
+     "bm_gpu_cad_closest_point_f32 (HETERO Metal TG-SRAM + 10-core NEON)",
+     CAD_CLOSEST_SIZES, "4096x8", vs_cad_prepare},
+    {"cad.hetero.ray_nurbs.f32",
+     "zero-malloc 10-core GCD BVH + Kajiya Newton direct Ray-NURBS tracer",
+     "bm_gpu_cad_ray_nurbs_f32 (HETERO Metal BVH + 10-core NEON Kajiya)",
+     CAD_RAY_SIZES, "16384x8", vs_cad_prepare},
+    {"gpu.cad.csg_sdf_mc.f32",
+     "fastest passing of MPSGraph SDF (exL1/exL0/L1/L0 + .ev) + 10-core GCD "
+     "MC and zero-malloc 10-core GCD SDF + MC",
+     "bm_gpu_cad_csg_sdf_mc_f32 (single-CB Metal TG-halo SDF + 2-pass MC)",
+     CAD_CSG_SIZES, "32x32x32", vs_cad_prepare},
 };
 
 #define CASE_COUNT (sizeof cases / sizeof cases[0])

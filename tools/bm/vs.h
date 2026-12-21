@@ -948,4 +948,14 @@ bm_status vs_dem_prepare(const vs_request *request, vs_pair *pair,
 bm_status vs_poly_prepare(const vs_request *request, vs_pair *pair,
                           char *message, size_t message_size);
 
+// Whole-machine baremetal NURBS/B-spline CAD geometry and CSG solid modeling
+// cases (HETERO rational curve evaluation, HETERO tensor-product rational
+// surface evaluation, single-CB GPU adaptive chordal-error surface
+// tessellation, HETERO damped Newton closest-point projection, HETERO direct
+// analytical Ray-NURBS intersection, and single-CB GPU CSG SDF + watertight
+// Marching Cubes) raced against Apple MPSGraph (exL1/exL0/L1/L0 + .ev),
+// Accelerate vForce, and zero-malloc 10-core GCD baselines.
+bm_status vs_cad_prepare(const vs_request *request, vs_pair *pair,
+                         char *message, size_t message_size);
+
 #endif
