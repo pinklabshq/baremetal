@@ -592,7 +592,7 @@ static const char kDemMslPart1[] =
     "inline float norm3_safe(float3 v) {\n"
     "    float m = max(fabs(v.x), max(fabs(v.y), fabs(v.z)));\n"
     "    if (m == 0.0f) return 0.0f;\n"
-    "    if (m >= 1.0e-18f && m <= 1.0e18f) return sqrt(dot(v, v));\n"
+    "    if (m >= 1.0e-15f && m <= 1.0e15f) return sqrt(dot(v, v));\n"
     "    float3 s = v / m;\n"
     "    return m * sqrt(dot(s, s));\n"
     "}\n"
@@ -600,7 +600,7 @@ static const char kDemMslPart1[] =
     "    float m = max(fabs(d.x), max(fabs(d.y), fabs(d.z)));\n"
     "    if (m > cut) return false;\n"
     "    if (m == 0.0f) { dist_out = 0.0f; return true; }\n"
-    "    if (cut >= 1.0e-18f && cut <= 1.0e18f) {\n"
+    "    if (cut >= 1.0e-15f && cut <= 1.0e15f) {\n"
     "        float d2 = dot(d, d);\n"
     "        if (d2 > cut * cut) return false;\n"
     "        dist_out = sqrt(d2);\n"
@@ -1114,7 +1114,8 @@ static const char kDemMslPart2[] =
     "    float3 vrel = (vi - vj) + cross(a, n);\n"
     "    float vn = dot(vrel, n);\n"
     "    float3 vt = vrel - vn * n;\n"
-    "    float sqrt_rdn = sqrt(r_star * dn);\n"
+    "    float sqrt_rdn = (r_star < 1.0e-15f || dn < 1.0e-15f || r_star > 1.0e15f || dn > 1.0e15f)\n"
+    "                     ? (sqrt(r_star) * sqrt(dn)) : sqrt(r_star * dn);\n"
     "    float sn = 2.0f * pm.e_star * sqrt_rdn;\n"
     "    float fn_el = (4.0f / 3.0f) * pm.e_star * sqrt_rdn * dn;\n"
     "    float fn_damp = pm.damp_coeff * sqrt(sn * m_star) * vn;\n"
@@ -1157,9 +1158,9 @@ static const char kDemMslPart2[] =
     "            float wm = norm3_safe(wrel);\n"
     "            if (wm > 0.0f) tau -= (wrel / wm) * tr_lim;\n"
     "        } else {\n"
-    "            float kr = st * r_star * r_star;\n"
-    "            float i_star = 0.4f * m_star * r_star * r_star;\n"
-    "            float eta_r = pm.damp_coeff * sqrt(kr * i_star);\n"
+    "            float r2 = r_star * r_star;\n"
+    "            float kr = st * r2;\n"
+    "            float eta_r = pm.damp_coeff * sqrt(0.4f * st * m_star) * r2;\n"
     "            float3 rt = -(eta_r + kr * dt) * wrel;\n"
     "            float tm = norm3_safe(rt);\n"
     "            if (tm > tr_lim && tm > 0.0f) rt = (rt / tm) * tr_lim;\n"
@@ -1494,23 +1495,37 @@ static const char kDemMslPart2[] =
     "    s_mat[v_idx] = mid;\n"
     "}\n"
     "\n"
-    "// Initialize or copy persistent history buffer\n"
+    "// Initialize or copy persistent history buffer (breaks at first EMPTY slot)\n"
     "kernel void dem_init_hist(device const uint *hist_in [[buffer(0)]],\n"
     "                          device uint *hist_dst [[buffer(1)]],\n"
     "                          device atomic_uint *ctl [[buffer(2)]],\n"
-    "                          constant uint2 &P [[buffer(3)]],\n"
+    "                          constant uint3 &P [[buffer(3)]],\n"
     "                          uint gid [[thread_position_in_grid]]) {\n"
-    "    // P = {total_slots, has_hist_in}\n"
+    "    // P = {total_n, hist_slots, has_hist_in}\n"
     "    if (gid >= P.x) return;\n"
-    "    if (P.y != 0u) {\n"
-    "        DemSlot sl = ld_slot(hist_in, gid);\n"
-    "        if (sl.partner_id != DEM_HIST_EMPTY &&\n"
-    "            (!isfinite(sl.dt_x) || !isfinite(sl.dt_y) || !isfinite(sl.dt_z))) {\n"
-    "            atomic_fetch_or_explicit(&ctl[0], DEM_ST_NONFINITE, memory_order_relaxed);\n"
+    "    ulong base = (ulong)gid * P.y;\n"
+    "    if (P.z != 0u) {\n"
+    "        bool ended = false;\n"
+    "        for (uint s = 0u; s < P.y; s++) {\n"
+    "            if (!ended) {\n"
+    "                DemSlot sl = ld_slot(hist_in, base + s);\n"
+    "                if (sl.partner_id == DEM_HIST_EMPTY) {\n"
+    "                    ended = true;\n"
+    "                    st_slot(hist_dst, base + s, DEM_HIST_EMPTY, float3(0.0f));\n"
+    "                } else {\n"
+    "                    if (!isfinite(sl.dt_x) || !isfinite(sl.dt_y) || !isfinite(sl.dt_z)) {\n"
+    "                        atomic_fetch_or_explicit(&ctl[0], DEM_ST_NONFINITE, memory_order_relaxed);\n"
+    "                    }\n"
+    "                    st_slot(hist_dst, base + s, sl.partner_id, float3(sl.dt_x, sl.dt_y, sl.dt_z));\n"
+    "                }\n"
+    "            } else {\n"
+    "                st_slot(hist_dst, base + s, DEM_HIST_EMPTY, float3(0.0f));\n"
+    "            }\n"
     "        }\n"
-    "        st_slot(hist_dst, gid, sl.partner_id, float3(sl.dt_x, sl.dt_y, sl.dt_z));\n"
     "    } else {\n"
-    "        st_slot(hist_dst, gid, DEM_HIST_EMPTY, float3(0.0f));\n"
+    "        for (uint s = 0u; s < P.y; s++) {\n"
+    "            st_slot(hist_dst, base + s, DEM_HIST_EMPTY, float3(0.0f));\n"
+    "        }\n"
     "    }\n"
     "}\n"
     "\n"
@@ -2043,7 +2058,16 @@ static const char kDemMslPart3[] =
     "    uint lf = 0u;\n"
     "    uint stride = ntg * 256u;\n"
     "    uint grid_err = atomic_load_explicit(&ctl[0], memory_order_relaxed);\n"
-    "    bool grid_norm = (P.g.h > 1.0e-12f && P.g.h < 1.0e12f);\n"
+    "    bool pm_norm = true;\n"
+    "    for (uint ma = 0u; ma < P.n_materials; ma++) {\n"
+    "        for (uint mb = 0u; mb < P.n_materials; mb++) {\n"
+    "            DemPairMat pm0 = pm_tab[ma * DEM_MAX_MATERIALS + mb];\n"
+    "            if (pm0.e_star > 1.0e14f || pm0.g_star > 1.0e14f || pm0.e_star < 1.0e-10f) {\n"
+    "                pm_norm = false;\n"
+    "            }\n"
+    "        }\n"
+    "    }\n"
+    "    bool grid_norm = pm_norm && (P.g.h > 1.0e-12f && P.g.h < 1.0e12f);\n"
     "    for (uint i = P.i_start + tg_id * 256u + tid; i < P.i_end; i += stride) {\n"
     "        float4 pi = ld4(pos_rad, i);\n"
     "        float4 vi = ld4(vel_mass, i);\n"
@@ -2084,17 +2108,19 @@ static const char kDemMslPart3[] =
     "        uint coord_i = 0u;\n"
     "        if (fast_i) {\n"
     "            float ps_f[9];\n"
+    "            float lfab[9] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};\n"
     "            ps_f[0] = mi * dv.x * dv.x; ps_f[1] = mi * dv.x * dv.y; ps_f[2] = mi * dv.x * dv.z;\n"
     "            ps_f[3] = mi * dv.y * dv.x; ps_f[4] = mi * dv.y * dv.y; ps_f[5] = mi * dv.y * dv.z;\n"
     "            ps_f[6] = mi * dv.z * dv.x; ps_f[7] = mi * dv.z * dv.y; ps_f[8] = mi * dv.z * dv.z;\n"
-    "            vol_f += ((4.0f / 3.0f) * DEM_PI) * ri * ri * ri;\n"
-    "            ktr_f += ps_f[0] + ps_f[4] + ps_f[8];\n"
-    "            ke_f += 0.5f * mi * (dot(vi.xyz, vi.xyz) + 0.4f * ri * ri * dot(wi.xyz, wi.xyz));\n"
-    "            for (uint iz = 0u; iz < nzc; iz++) {\n"
+    "            float dvol = ((4.0f / 3.0f) * DEM_PI) * ri * ri * ri;\n"
+    "            float dktr = ps_f[0] + ps_f[4] + ps_f[8];\n"
+    "            float dke = 0.5f * mi * (dot(vi.xyz, vi.xyz) + 0.4f * ri * ri * dot(wi.xyz, wi.xyz));\n"
+    "            bool fast_ok = isfinite(vol_f + dvol) && isfinite(ktr_f + dktr) && isfinite(ke_f + dke);\n"
+    "            for (uint iz = 0u; iz < nzc && fast_ok; iz++) {\n"
     "                uint zb = zn[iz] * P.g.ny;\n"
-    "                for (uint iy = 0u; iy < nyc; iy++) {\n"
+    "                for (uint iy = 0u; iy < nyc && fast_ok; iy++) {\n"
     "                    uint rb = (zb + yn[iy]) * P.g.nx;\n"
-    "                    for (uint ir = 0u; ir < nxr; ir++) {\n"
+    "                    for (uint ir = 0u; ir < nxr && fast_ok; ir++) {\n"
     "                        uint s = cell_offsets[rb + xr0[ir]];\n"
     "                        uint e = cell_offsets[rb + xr1[ir]];\n"
     "                        for (uint k = s; k < e; k++) {\n"
@@ -2118,6 +2144,13 @@ static const char kDemMslPart3[] =
     "                            uint mj_id = (P.has_mat_ids != 0u) ? mat_ids[j] : 0u;\n"
     "                            if (vj.w <= 0.0f || pj.w <= 0.0f || mj_id >= P.n_materials) {\n"
     "                                lf |= DEM_ST_RANGE; continue;\n"
+    "                            }\n"
+    "                            float vjm = max(fabs(vj.x), max(fabs(vj.y), fabs(vj.z)));\n"
+    "                            float wjm = max(fabs(wj.x), max(fabs(wj.y), fabs(wj.z)));\n"
+    "                            if (pj.w <= 1.0e-10f || pj.w >= 1.0e10f ||\n"
+    "                                vj.w <= 1.0e-10f || vj.w >= 1.0e10f ||\n"
+    "                                vjm >= 1.0e8f || wjm >= 1.0e8f) {\n"
+    "                                fast_ok = false; break;\n"
     "                            }\n"
     "                            float3 nc = (dist > 0.0f) ? (d / dist)\n"
     "                                                      : float3(0.0f, 0.0f, (i < j) ? 1.0f : -1.0f);\n"
@@ -2144,22 +2177,34 @@ static const char kDemMslPart3[] =
     "                            ps_f[0] = fma(hl.x, fji.x, ps_f[0]); ps_f[1] = fma(hl.x, fji.y, ps_f[1]); ps_f[2] = fma(hl.x, fji.z, ps_f[2]);\n"
     "                            ps_f[3] = fma(hl.y, fji.x, ps_f[3]); ps_f[4] = fma(hl.y, fji.y, ps_f[4]); ps_f[5] = fma(hl.y, fji.z, ps_f[5]);\n"
     "                            ps_f[6] = fma(hl.z, fji.x, ps_f[6]); ps_f[7] = fma(hl.z, fji.y, ps_f[7]); ps_f[8] = fma(hl.z, fji.z, ps_f[8]);\n"
-    "                            fab_f[0] = fma(hn.x, nc.x, fab_f[0]); fab_f[1] = fma(hn.x, nc.y, fab_f[1]); fab_f[2] = fma(hn.x, nc.z, fab_f[2]);\n"
-    "                            fab_f[3] = fma(hn.y, nc.x, fab_f[3]); fab_f[4] = fma(hn.y, nc.y, fab_f[4]); fab_f[5] = fma(hn.y, nc.z, fab_f[5]);\n"
-    "                            fab_f[6] = fma(hn.z, nc.x, fab_f[6]); fab_f[7] = fma(hn.z, nc.y, fab_f[7]); fab_f[8] = fma(hn.z, nc.z, fab_f[8]);\n"
+    "                            lfab[0] = fma(hn.x, nc.x, lfab[0]); lfab[1] = fma(hn.x, nc.y, lfab[1]); lfab[2] = fma(hn.x, nc.z, lfab[2]);\n"
+    "                            lfab[3] = fma(hn.y, nc.x, lfab[3]); lfab[4] = fma(hn.y, nc.y, lfab[4]); lfab[5] = fma(hn.y, nc.z, lfab[5]);\n"
+    "                            lfab[6] = fma(hn.z, nc.x, lfab[6]); lfab[7] = fma(hn.z, nc.y, lfab[7]); lfab[8] = fma(hn.z, nc.z, lfab[8]);\n"
     "                            coord_i++;\n"
     "                        }\n"
     "                    }\n"
     "                }\n"
     "            }\n"
-    "            c_dbl += ulong(coord_i);\n"
-    "            for (uint q = 0u; q < 9u; q++) {\n"
-    "                if (!isfinite(ps_f[q])) lf |= DEM_ST_NONFINITE;\n"
-    "                vir_f[q] += ps_f[q];\n"
-    "                if (P.has_p_stress != 0u) p_stress[(ulong)i * 9ul + q] = ps_f[q];\n"
+    "            if (fast_ok) {\n"
+    "                for (uint q = 0u; q < 9u; q++) {\n"
+    "                    if (!isfinite(ps_f[q]) || !isfinite(vir_f[q] + ps_f[q]) ||\n"
+    "                        !isfinite(fab_f[q] + lfab[q])) {\n"
+    "                        fast_ok = false; break;\n"
+    "                    }\n"
+    "                }\n"
     "            }\n"
-    "            if (P.has_p_coord != 0u) p_coord[i] = coord_i;\n"
-    "            continue;\n"
+    "            if (fast_ok) {\n"
+    "                vol_f += dvol; ktr_f += dktr; ke_f += dke;\n"
+    "                c_dbl += ulong(coord_i);\n"
+    "                for (uint q = 0u; q < 9u; q++) {\n"
+    "                    vir_f[q] += ps_f[q];\n"
+    "                    fab_f[q] += lfab[q];\n"
+    "                    if (P.has_p_stress != 0u) p_stress[(ulong)i * 9ul + q] = ps_f[q];\n"
+    "                }\n"
+    "                if (P.has_p_coord != 0u) p_coord[i] = coord_i;\n"
+    "                continue;\n"
+    "            }\n"
+    "            coord_i = 0u;\n"
     "        }\n"
     "        DemXAcc ps[9];\n"
     "        ps[0] = xacc_from_prod3(mi, dv.x, dv.x);\n"
@@ -2408,7 +2453,7 @@ static const char kDemMslPart3[] =
     "            diag_out[18] = p_val;\n"
     "            diag_out[19] = (2.0f * float(nc)) / float(P.g.n);\n"
     "            diag_out[20] = xacc_div_f(fin.vol, xv);\n"
-    "            DemXAcc m3 = xacc_from_prod2(3.0f, mb.mass.hi);\n"
+    "            DemXAcc m3 = xacc_from_prod2(3.0f, mb.mass.hi + mb.mass.lo);\n"
     "            if (m3.hi != 0.0f) m3.ex += mb.mass.ex;\n"
     "            diag_out[21] = (mb.mass.hi != 0.0f) ? xacc_div_f(fin.kin_tr, m3) : 0.0f;\n"
     "            diag_out[22] = xacc_to_f(fin.ke);\n"
@@ -2501,7 +2546,8 @@ static const char kDemMslPart3[] =
     "    }\n"
     "    if (tid == 0u) {\n"
     "        uint st = stat_out[0];\n"
-    "        uint cnt = (P.w != 0u) ? (stat_out[1] >> 1) : P.y;\n"
+    "        uint cnt = (P.w == 1u) ? (stat_out[1] >> 1)\n"
+    "                   : ((P.w == 2u) ? stat_out[1] : P.y);\n"
     "        stat_out[1] = cnt;\n"
     "        stat_out[4] = as_type<uint>(sm_s[0].sc);\n"
     "        stat_out[5] = as_type<uint>(sm_s[0].ss);\n"
@@ -3675,8 +3721,9 @@ static bm_status encode_forces_internal(
     }
 
     if (want_summary || sum_b != nil) {
+        uint32_t cnt_mode = (i_start == 0u && i_end == n) ? 1u : 2u;
         enc_ssq_summary(enc, c, sc, fo_b, force_out.off, i_start, i_end, span,
-                        sum_b, summary.off, 1u);
+                        sum_b, summary.off, cnt_mode);
     }
 
     [enc endEncoding];
@@ -3852,8 +3899,8 @@ static bm_status encode_step_internal(
     enc_zero_u32(enc, c, sc->_sh[SH_STAT], 0u, 8u);
 
     if (hs > 0u) {
-        uint32_t total_slots = (uint32_t)(total_n64 * hs);
-        uint32_t ihp[2] = {total_slots, hi_b != nil ? 1u : 0u};
+        uint32_t total_n = (uint32_t)total_n64;
+        uint32_t ihp[3] = {total_n, hs, hi_b != nil ? 1u : 0u};
         [enc setComputePipelineState:c->pso[K_INIT_HIST]];
         [enc setBuffer:(hi_b != nil ? hi_b : sc->_priv[SC_DUMMY])
                 offset:(hi_b != nil ? hist_in.off : 0u)
@@ -3861,8 +3908,7 @@ static bm_status encode_step_internal(
         [enc setBuffer:sc->_priv[SC_HIST_A] offset:0 atIndex:1];
         [enc setBuffer:sc->_sh[SH_STAT] offset:0 atIndex:2];
         [enc setBytes:ihp length:sizeof(ihp) atIndex:3];
-        [enc dispatchThreadgroups:MTLSizeMake(div_up(total_slots, DEM_TG), 1u,
-                                              1u)
+        [enc dispatchThreadgroups:MTLSizeMake(div_up(total_n, DEM_TG), 1u, 1u)
             threadsPerThreadgroup:MTLSizeMake(DEM_TG, 1u, 1u)];
     }
 
@@ -4181,8 +4227,8 @@ static bm_status encode_clump_step_internal(
     enc_zero_u32(enc, c, sc->_sh[SH_STAT], 0u, 8u);
 
     if (hs > 0u) {
-        uint32_t total_slots = (uint32_t)(total_s64 * hs);
-        uint32_t ihp[2] = {total_slots, hi_b != nil ? 1u : 0u};
+        uint32_t total_s = (uint32_t)total_s64;
+        uint32_t ihp[3] = {total_s, hs, hi_b != nil ? 1u : 0u};
         [enc setComputePipelineState:c->pso[K_INIT_HIST]];
         [enc setBuffer:(hi_b != nil ? hi_b : sc->_priv[SC_DUMMY])
                 offset:(hi_b != nil ? hist_in.off : 0u)
@@ -4190,8 +4236,7 @@ static bm_status encode_clump_step_internal(
         [enc setBuffer:sc->_priv[SC_HIST_A] offset:0 atIndex:1];
         [enc setBuffer:sc->_sh[SH_STAT] offset:0 atIndex:2];
         [enc setBytes:ihp length:sizeof(ihp) atIndex:3];
-        [enc dispatchThreadgroups:MTLSizeMake(div_up(total_slots, DEM_TG), 1u,
-                                              1u)
+        [enc dispatchThreadgroups:MTLSizeMake(div_up(total_s, DEM_TG), 1u, 1u)
             threadsPerThreadgroup:MTLSizeMake(DEM_TG, 1u, 1u)];
     }
 
@@ -4979,9 +5024,10 @@ bm_status bm_gpu_dem_broadphase_f32(bm_gpu_dem *ctx, bm_dem_buf pos_rad,
                     tg2 = bm_cpu_now_ns();
                     [cb3 commit];
 
+                    bm_status cst3 = BM_OK;
                     if (g_emit_end < n) {
                         tc2 = bm_cpu_now_ns();
-                        bm_dem_cpu_bp_emit_range(
+                        cst3 = bm_dem_cpu_bp_emit_range(
                             (const float *)shared_ptr(pos_rad),
                             (const uint32_t *)sc->_sh[SH_PCID].contents,
                             (const uint32_t *)shared_ptr(cell_offsets_out),
@@ -4995,6 +5041,10 @@ bm_status bm_gpu_dem_broadphase_f32(bm_gpu_dem *ctx, bm_dem_buf pos_rad,
                     if (st != BM_OK) {
                         [ctx->pool recycle:sc];
                         return st;
+                    }
+                    if (cst3 != BM_OK) {
+                        [ctx->pool recycle:sc];
+                        return cst3;
                     }
                 }
 
@@ -5251,8 +5301,7 @@ bm_status bm_gpu_dem_forces_f32(bm_gpu_dem *ctx, bm_dem_buf pos_rad,
                     info->gpu_items = split;
                     info->cpu_items = n - split;
                     info->contact_count =
-                        (uint32_t)(((uint64_t)stat.exact_count * 2ull +
-                                    cpu_contacts) /
+                        (uint32_t)(((uint64_t)stat.exact_count + cpu_contacts) /
                                    2ull);
                     info->output_rms = sqrt((g_ssq + cpu_ssq) / (double)n);
                     info->output_peak = pk;
@@ -5776,6 +5825,50 @@ bm_status bm_gpu_dem_clump_step_f32(
             uint32_t split_c = choose_aligned_split(nc, frac, step);
             if (split_c > 0u && split_c < nc &&
                 (ctx->split_override > 0.0f || frac < 1.0)) {
+                dem_mtl_range cl_outs[5] = {
+                    {(__bridge id<MTLBuffer>)c_pos_out.buf, c_pos_out.off,
+                     c4_len},
+                    {(__bridge id<MTLBuffer>)c_quat_out.buf, c_quat_out.off,
+                     c4_len},
+                    {(__bridge id<MTLBuffer>)c_vel_out.buf, c_vel_out.off,
+                     c4_len},
+                    {(__bridge id<MTLBuffer>)c_omg_out.buf, c_omg_out.off,
+                     c4_len},
+                    {(__bridge id<MTLBuffer>)hist_out.buf, hist_out.off,
+                     (hist_out.buf != NULL && h_len > 0u) ? h_len : 0u},
+                };
+                dem_mtl_range cl_ins[8] = {
+                    {(__bridge id<MTLBuffer>)c_pos_in.buf, c_pos_in.off, c4_len},
+                    {(__bridge id<MTLBuffer>)c_quat_in.buf, c_quat_in.off,
+                     c4_len},
+                    {(__bridge id<MTLBuffer>)c_vel_in.buf, c_vel_in.off, c4_len},
+                    {(__bridge id<MTLBuffer>)c_omg_in.buf, c_omg_in.off, c4_len},
+                    {(__bridge id<MTLBuffer>)c_inertia.buf, c_inertia.off,
+                     c4_len},
+                    {(__bridge id<MTLBuffer>)local_spheres.buf,
+                     local_spheres.off, s4_len},
+                    {(__bridge id<MTLBuffer>)c_mat_ids.buf, c_mat_ids.off,
+                     c_mat_ids.buf != NULL ? total_c * 4u : 0u},
+                    {(__bridge id<MTLBuffer>)hist_in.buf, hist_in.off,
+                     (hist_in.buf != NULL && h_len > 0u) ? h_len : 0u},
+                };
+                if (check_mtl_overlaps(cl_outs, 5u, cl_ins, 8u)) {
+                    return BM_ERR_ARG;
+                }
+
+                const dem_gpu_cache *c = ctx->cache;
+                if (!pso_fits(c, K_ZERO_U32, DEM_TG) ||
+                    !pso_fits(c, K_COPY_U32, DEM_TG) ||
+                    !pso_fits(c, K_SCAN_BLOCKS, DEM_TG) ||
+                    !pso_fits(c, K_SCAN_ADD, DEM_TG) ||
+                    !pso_fits(c, K_BP_BIN, DEM_TG) ||
+                    !pso_fits(c, K_BP_SCATTER, DEM_TG) ||
+                    !pso_fits(c, K_BP_SORT_CELLS, DEM_TG) ||
+                    !pso_fits(c, K_CLUMP_MAP_POSES, DEM_TG) ||
+                    !pso_fits(c, K_CLUMP_EVAL_INTEGRATE, DEM_TG)) {
+                    return BM_ERR_METAL;
+                }
+
                 DemPairMat pm_tab[BM_DEM_MAX_MATERIALS * BM_DEM_MAX_MATERIALS];
                 st = bm_dem_build_pair_table(params->materials,
                                              params->n_materials, pm_tab);
@@ -5820,11 +5913,39 @@ bm_status bm_gpu_dem_clump_step_f32(
                     memcpy(sc->_sh[SH_WALLS].contents, params->walls,
                            (size_t)params->n_walls * sizeof(bm_dem_wall));
                 }
+                bm_status hist_st = BM_OK;
                 if (hs > 0u) {
                     bm_dem_contact_slot *ha =
                         (bm_dem_contact_slot *)sc->_sh[SH_HIST_A].contents;
                     if (hist_in.buf != NULL) {
-                        memcpy(ha, shared_ptr(hist_in), h_len);
+                        const bm_dem_contact_slot *hsrc =
+                            (const bm_dem_contact_slot *)shared_ptr(hist_in);
+                        for (uint32_t i = 0u; i < ns; i++) {
+                            int ended = 0;
+                            for (uint32_t sl = 0u; sl < hs; sl++) {
+                                size_t idx = (size_t)i * hs + sl;
+                                if (!ended) {
+                                    bm_dem_contact_slot e = hsrc[idx];
+                                    if (e.partner_id == BM_DEM_HIST_EMPTY) {
+                                        ended = 1;
+                                        ha[idx].partner_id = BM_DEM_HIST_EMPTY;
+                                        ha[idx].dt_x = ha[idx].dt_y =
+                                            ha[idx].dt_z = 0.0f;
+                                    } else {
+                                        if (!isfinite(e.dt_x) ||
+                                            !isfinite(e.dt_y) ||
+                                            !isfinite(e.dt_z)) {
+                                            hist_st = BM_ERR_NONFINITE;
+                                        }
+                                        ha[idx] = e;
+                                    }
+                                } else {
+                                    ha[idx].partner_id = BM_DEM_HIST_EMPTY;
+                                    ha[idx].dt_x = ha[idx].dt_y =
+                                        ha[idx].dt_z = 0.0f;
+                                }
+                            }
+                        }
                     } else {
                         for (size_t s = 0u; s < (size_t)ns * hs; s++) {
                             ha[s].partner_id = BM_DEM_HIST_EMPTY;
@@ -5833,7 +5954,6 @@ bm_status bm_gpu_dem_clump_step_f32(
                     }
                 }
 
-                const dem_gpu_cache *c = ctx->cache;
                 DemGridP gp = make_grid_p(&params->grid, params->skin, ns, 1u);
                 DemForcesP fp;
                 memset(&fp, 0, sizeof fp);
@@ -5970,9 +6090,11 @@ bm_status bm_gpu_dem_clump_step_f32(
                     }
                     DemStatHost st_a =
                         *(const DemStatHost *)sc->_sh[SH_STAT].contents;
-                    if (st_a.status_flags != 0u) {
+                    bm_status pre_st =
+                        merge_err(flags_to_status(st_a.status_flags), hist_st);
+                    if (pre_st != BM_OK) {
                         [ctx->pool recycle:sc];
-                        return flags_to_status(st_a.status_flags);
+                        return pre_st;
                     }
 
                     // Concurrent GPU [0, split_c) + CPU [split_c, nc) clump integrate
@@ -6218,6 +6340,30 @@ bm_status bm_gpu_dem_diagnostics_f32(
                          DEM_DIAG_BUF_BYTES)) {
             return BM_ERR_ARG;
         }
+        dem_mtl_range dg_outs[3] = {
+            {(__bridge id<MTLBuffer>)particle_stress_out.buf,
+             particle_stress_out.off,
+             particle_stress_out.buf != NULL ? (size_t)n * 36u : 0u},
+            {(__bridge id<MTLBuffer>)particle_coord_out.buf,
+             particle_coord_out.off,
+             particle_coord_out.buf != NULL ? (size_t)n * 4u : 0u},
+            {(__bridge id<MTLBuffer>)diag_buf.buf, diag_buf.off,
+             diag_buf.buf != NULL ? DEM_DIAG_BUF_BYTES : 0u},
+        };
+        dem_mtl_range dg_ins[7] = {
+            {(__bridge id<MTLBuffer>)pos_rad.buf, pos_rad.off, f4_len},
+            {(__bridge id<MTLBuffer>)vel_mass.buf, vel_mass.off, f4_len},
+            {(__bridge id<MTLBuffer>)omega.buf, omega.off, f4_len},
+            {(__bridge id<MTLBuffer>)mat_ids.buf, mat_ids.off,
+             mat_ids.buf != NULL ? (size_t)n * 4u : 0u},
+            {(__bridge id<MTLBuffer>)cell_offsets.buf, cell_offsets.off,
+             (size_t)(n_cells + 1u) * 4u},
+            {(__bridge id<MTLBuffer>)cell_particles.buf, cell_particles.off,
+             (size_t)n * 4u},
+            {(__bridge id<MTLBuffer>)hist_in.buf, hist_in.off,
+             (hist_in.buf != NULL && h_len > 0u) ? h_len : 0u},
+        };
+        if (check_mtl_overlaps(dg_outs, 3u, dg_ins, 7u)) return BM_ERR_ARG;
 
         double vol =
             params->volume > 0.0f

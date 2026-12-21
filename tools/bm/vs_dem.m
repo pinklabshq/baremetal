@@ -4020,13 +4020,72 @@ bm_status vs_dem_prepare(const vs_request *request, vs_pair *pair,
                 } else if (kind == DVS_HETERO_FORCES) {
                     float *fo = is_ours ? (float *)st->o_frc_out.contents : st->b_frc_out;
                     float *to = is_ours ? (float *)st->o_trq_out.contents : st->b_trq_out;
+                    const bm_dem_contact_slot *ho =
+                        is_ours ? (const bm_dem_contact_slot *)st->o_hist_out.contents
+                                : st->b_hist_out;
                     if (do_corrupt) fo[0] = NAN;
-                    int p0 = 0, p1 = 0;
+                    int p0 = 0, p1 = 0, p2 = 1;
                     double r0 = 0, m0 = 0, r1 = 0, m1 = 0;
                     dvs_check_f32_strict(fo, ref0, (size_t)N * 4u, 1e-4, 5e-4, &p0, &r0, &m0);
                     dvs_check_f32_strict(to, ref1, (size_t)N * 4u, 1e-4, 5e-4, &p1, &r1, &m1);
-                    *pass_out = p0 && p1;
-                    snprintf(chk, chk_sz, "F rel=%.2e T rel=%.2e", r0, r1);
+                    if (ho && ref_hist && hs > 0u) {
+                        uint64_t graze_diff = 0ull;
+                        for (uint32_t i = 0u; i < N && p2; i++) {
+                            const bm_dem_contact_slot *gr = &ho[(size_t)i * hs];
+                            const bm_dem_contact_slot *rr = &ref_hist[(size_t)i * hs];
+                            uint32_t gc = 0u, rc = 0u;
+                            int seen_empty = 0;
+                            for (uint32_t s = 0u; s < hs; s++) {
+                                if (gr[s].partner_id == BM_DEM_HIST_EMPTY) {
+                                    seen_empty = 1;
+                                    continue;
+                                }
+                                if (seen_empty || !isfinite(gr[s].dt_x) ||
+                                    !isfinite(gr[s].dt_y) || !isfinite(gr[s].dt_z)) {
+                                    p2 = 0; break;
+                                }
+                                for (uint32_t q = 0u; q < gc; q++) {
+                                    if (gr[q].partner_id == gr[s].partner_id) {
+                                        p2 = 0; break;
+                                    }
+                                }
+                                if (!p2) break;
+                                gc++;
+                            }
+                            if (!p2) break;
+                            while (rc < hs && rr[rc].partner_id != BM_DEM_HIST_EMPTY) rc++;
+                            const int row_full = (gc == hs || rc == hs);
+                            for (uint32_t s = 0u; s < gc && p2; s++) {
+                                uint32_t t = 0u;
+                                while (t < rc && rr[t].partner_id != gr[s].partner_id) t++;
+                                if (t < rc) {
+                                    double ex = fabs((double)gr[s].dt_x - (double)rr[t].dt_x);
+                                    double ey = fabs((double)gr[s].dt_y - (double)rr[t].dt_y);
+                                    double ez = fabs((double)gr[s].dt_z - (double)rr[t].dt_z);
+                                    if (ex > 5e-4 || ey > 5e-4 || ez > 5e-4) p2 = 0;
+                                } else if (!row_full) {
+                                    double dm = fabs((double)gr[s].dt_x) +
+                                                fabs((double)gr[s].dt_y) +
+                                                fabs((double)gr[s].dt_z);
+                                    if (dm > 1e-5 || ++graze_diff > 16ull) p2 = 0;
+                                }
+                            }
+                            if (!row_full) {
+                                for (uint32_t t = 0u; t < rc && p2; t++) {
+                                    uint32_t s = 0u;
+                                    while (s < gc && gr[s].partner_id != rr[t].partner_id) s++;
+                                    if (s == gc) {
+                                        double dm = fabs((double)rr[t].dt_x) +
+                                                    fabs((double)rr[t].dt_y) +
+                                                    fabs((double)rr[t].dt_z);
+                                        if (dm > 1e-5 || ++graze_diff > 16ull) p2 = 0;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    *pass_out = p0 && p1 && p2;
+                    snprintf(chk, chk_sz, "F rel=%.2e T rel=%.2e H=%d", r0, r1, p2);
                 } else if (kind == DVS_GPU_STEP || kind == DVS_HETERO_STEP_BATCH) {
                     float *po = is_ours ? (float *)st->o_pos_out.contents : st->b_pos_out;
                     float *vo = is_ours ? (float *)st->o_vel_out.contents : st->b_vel_out;
@@ -4055,9 +4114,23 @@ bm_status vs_dem_prepare(const vs_request *request, vs_pair *pair,
                     snprintf(chk, chk_sz, "p=%.2e q=%.2e v=%.2e w=%.2e", r0, r1, r2, r3);
                 } else {
                     float *ps = is_ours ? (float *)st->o_pstr_out.contents : st->b_pstr_out;
+                    uint32_t *pc = is_ours ? (uint32_t *)st->o_pcrd_out.contents : st->b_pcrd_out;
                     bm_dem_diagnostics_out d = is_ours ? st->o_diag_out : st->b_diag_out;
-                    if (do_corrupt) { ps[0] = NAN; d.stress[0] = NAN; }
-                    int p0 = 0, p1 = 1;
+                    if (do_corrupt) { ps[0] = NAN; pc[0] ^= 1u; d.stress[0] = NAN; }
+                    int p0 = 0, p1 = 1, p2 = 1;
+                    uint64_t crd_sum = 0ull, crd_diff_cnt = 0ull;
+                    for (uint32_t i = 0u; i < N; i++) {
+                        crd_sum += (uint64_t)pc[i];
+                        if (pc[i] != ref_pcrd[i]) {
+                            uint32_t df = pc[i] > ref_pcrd[i] ? (pc[i] - ref_pcrd[i])
+                                                              : (ref_pcrd[i] - pc[i]);
+                            if (df > 1u || ++crd_diff_cnt > 8ull) p2 = 0;
+                        }
+                    }
+                    uint64_t cc_diff = d.contact_count > ref_diag.contact_count
+                                           ? (d.contact_count - ref_diag.contact_count)
+                                           : (ref_diag.contact_count - d.contact_count);
+                    if (crd_sum != 2ull * d.contact_count || cc_diff > 4ull) p2 = 0;
                     double r0 = 0, m0 = 0;
                     dvs_check_f32_strict(ps, ref0, (size_t)N * 9u, 5e-4, 2e-3, &p0, &r0, &m0);
                     double se2 = 0.0, sr2 = 0.0, fe2 = 0.0, fr2 = 0.0;
@@ -4070,13 +4143,24 @@ bm_status vs_dem_prepare(const vs_request *request, vs_pair *pair,
                     }
                     double s_rel = sr2 > 0.0 ? sqrt(se2 / sr2) : sqrt(se2);
                     double f_rel = fr2 > 0.0 ? sqrt(fe2 / fr2) : sqrt(fe2);
+                    double (^rel_s)(double, double) = ^(double g, double r) {
+                        double denom = fabs(r) > 1e-12 ? fabs(r) : 1.0;
+                        return fabs(g - r) / denom;
+                    };
                     if (!isfinite(d.pressure) || !isfinite(d.kinetic_energy) ||
                         !isfinite(d.granular_temp) || !isfinite(d.packing_fraction) ||
-                        s_rel > 5e-4 || f_rel > 5e-4) {
+                        !isfinite(d.total_mass) ||
+                        s_rel > 5e-4 || f_rel > 5e-4 ||
+                        rel_s(d.pressure, ref_diag.pressure) > 5e-4 ||
+                        rel_s(d.packing_fraction, ref_diag.packing_fraction) > 5e-4 ||
+                        rel_s(d.kinetic_energy, ref_diag.kinetic_energy) > 5e-4 ||
+                        rel_s(d.granular_temp, ref_diag.granular_temp) > 5e-4 ||
+                        rel_s(d.total_mass, ref_diag.total_mass) > 5e-4) {
                         p1 = 0;
                     }
-                    *pass_out = p0 && p1;
-                    snprintf(chk, chk_sz, "sig=%.2e fab=%.2e pstr=%.2e", s_rel, f_rel, r0);
+                    *pass_out = p0 && p1 && p2;
+                    snprintf(chk, chk_sz, "sig=%.2e fab=%.2e pstr=%.2e crd=%d",
+                             s_rel, f_rel, r0, p2);
                 }
             };
 

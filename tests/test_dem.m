@@ -2248,6 +2248,486 @@ static void test_hw_4caller_tsan(id<MTLDevice> dev, id<MTLCommandQueue> q)
     printf("  [OK] 4-caller shared-handle GPU/HETERO TSan stress\n");
 }
 
+static void test_cpu_hardening(void)
+{
+    // 1. Extreme-scale cone wall at 1e-18f and 1e18f (no ds^2+dr^2 NaN/Inf)
+    const float scales[2] = {1.0e-18f, 1.0e18f};
+    for (int si = 0; si < 2; si++) {
+        float sc = scales[si];
+        bm_dem_grid_desc g = {-2.0f * sc, -2.0f * sc, -2.0f * sc, 2.0f * sc,
+                              2u, 2u, 2u, 0u};
+        bm_dem_wall cone = bm_dem_wall_cone(0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f,
+                                            0.5f * sc, 1.0f * sc, 0.0f,
+                                            1.0f * sc, 0.0f, 0u);
+        float pos[4] = {0.72f * sc, 0.0f, 0.5f * sc, 0.1f * sc};
+        float vel[4] = {0.1f, 0.0f, 0.0f, 1.0f};
+        float omg[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        uint32_t co[9] = {0u}, cp[1] = {0u}, pc = 0u;
+        bm_dem_broadphase_params bp = {1u, g, 0.0f, 0u, 1u, 0u};
+        CHECK(bm_cpu_dem_broadphase_f32(pos, co, cp, NULL, &pc, &bp, NULL) ==
+                  BM_OK,
+              "hardening cone bp");
+        bm_dem_forces_params fp;
+        memset(&fp, 0, sizeof fp);
+        fp.n = 1u;
+        fp.grid = g;
+        fp.materials[0] = bm_dem_material_default(1.0e3f, 0.25f, 0.7f, 0.3f, 0.1f);
+        fp.n_materials = 1u;
+        fp.walls = &cone;
+        fp.n_walls = 1u;
+        fp.dt = 1.0e-5f;
+        fp.threads = 1u;
+        float fo[4] = {0}, to[4] = {0};
+        CHECK(bm_cpu_dem_forces_f32(pos, vel, omg, NULL, co, cp, NULL, fo, to,
+                                    NULL, &fp, NULL) == BM_OK,
+              "hardening cone forces");
+        CHECK(isfinite(fo[0]) && isfinite(fo[1]) && isfinite(fo[2]) &&
+                  fo[0] < 0.0f,
+              "hardening cone inward normal force finite");
+    }
+
+    // 2. Extreme small-radius EPSD rolling resistance (r_star = 1e-11f, no r^4 FTZ)
+    {
+        float r = 2.0e-11f;
+        bm_dem_grid_desc g = {0.0f, 0.0f, 0.0f, 10.0f * r, 2u, 2u, 2u, 0u};
+        float pos[8] = {4.0f * r, 4.0f * r, 4.0f * r, r,
+                        5.8f * r, 4.0f * r, 4.0f * r, r};
+        float vel[8] = {0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f};
+        float omg[8] = {0.0f, 0.0f, 1.0e5f, 0.0f, 0.0f, 0.0f, -1.0e5f, 0.0f};
+        uint32_t co[9] = {0u}, cp[2] = {0u}, pr[8] = {0u}, pc = 0u;
+        bm_dem_broadphase_params bp = {2u, g, 0.0f, 4u, 1u, 0u};
+        CHECK(bm_cpu_dem_broadphase_f32(pos, co, cp, pr, &pc, &bp, NULL) ==
+                  BM_OK,
+              "hardening epsd bp");
+        bm_dem_forces_params fp;
+        memset(&fp, 0, sizeof fp);
+        fp.n = 2u;
+        fp.grid = g;
+        fp.materials[0] = bm_dem_material_default(1.0e12f, 0.25f, 0.5f, 0.5f, 0.2f);
+        fp.materials[0].rolling_model = BM_DEM_ROLL_EPSD;
+        fp.n_materials = 1u;
+        fp.dt = 0.0f;
+        fp.threads = 1u;
+        float fo[8] = {0}, to[8] = {0};
+        CHECK(bm_cpu_dem_forces_f32(pos, vel, omg, NULL, co, cp, NULL, fo, to,
+                                    NULL, &fp, NULL) == BM_OK,
+              "hardening epsd forces");
+        CHECK(isfinite(to[2]) && to[2] < 0.0f && fabsf(to[2] + to[6]) <= 1e-6f * fabsf(to[2]),
+              "hardening epsd non-zero antisymmetric damping torque at r=1e-11");
+    }
+
+    // 3. Trailing NaN after BM_DEM_HIST_EMPTY sentinel ignored on CPU step & clump
+    {
+        bm_dem_grid_desc g = {0.0f, 0.0f, 0.0f, 0.2f, 2u, 2u, 2u, 0u};
+        float pos[4] = {0.1f, 0.1f, 0.1f, 0.02f};
+        float vel[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+        float omg[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        float po[4], vo[4], wo[4];
+        bm_dem_contact_slot hi[4];
+        hi[0] = (bm_dem_contact_slot){BM_DEM_HIST_EMPTY, 0.0f, 0.0f, 0.0f};
+        hi[1] = (bm_dem_contact_slot){0u, NAN, INFINITY, -INFINITY};
+        hi[2] = (bm_dem_contact_slot){BM_DEM_HIST_EMPTY, NAN, NAN, NAN};
+        hi[3] = (bm_dem_contact_slot){1u, NAN, 0.0f, 0.0f};
+        bm_dem_step_params sp;
+        memset(&sp, 0, sizeof sp);
+        sp.n = 1u;
+        sp.batch = 1u;
+        sp.n_substeps = 1u;
+        sp.grid = g;
+        sp.materials[0] = bm_dem_material_default(1e6f, 0.25f, 0.7f, 0.4f, 0.1f);
+        sp.n_materials = 1u;
+        sp.dt = 1e-5f;
+        sp.hist_slots = 4u;
+        sp.threads = 1u;
+        CHECK(bm_cpu_dem_step_f32(pos, vel, omg, NULL, hi, po, vo, wo, NULL,
+                                  &sp, NULL) == BM_OK,
+              "cpu step ignores garbage after HIST_EMPTY");
+    }
+    printf("  [OK] CPU hardening (extreme cone, r=1e-11 EPSD, HIST_EMPTY sentinel)\n");
+}
+
+static void test_hw_hardening(id<MTLDevice> dev, id<MTLCommandQueue> q)
+{
+    bm_gpu_dem *g_ctx = NULL, *h_ctx = NULL, *c_ctx = NULL;
+    CHECK(bm_gpu_dem_create((__bridge void *)dev, (__bridge void *)q,
+                            BM_DEM_GPU, &g_ctx, NULL, 0u) == BM_OK,
+          "hardening gpu ctx");
+    CHECK(bm_gpu_dem_create((__bridge void *)dev, (__bridge void *)q,
+                            BM_DEM_HETERO, &h_ctx, NULL, 0u) == BM_OK,
+          "hardening hetero ctx");
+    CHECK(bm_gpu_dem_create((__bridge void *)dev, (__bridge void *)q,
+                            BM_DEM_CPU, &c_ctx, NULL, 0u) == BM_OK,
+          "hardening cpu ctx");
+
+    // 1. Trailing NaN after HIST_EMPTY sentinel accepted on GPU & HETERO step/clump;
+    //    active NaN before sentinel returns NONFINITE beating RANGE in single-ensemble HETERO clump
+    {
+        const uint32_t nc = 16u, sc = 2u, hs = 4u;
+        bm_dem_grid_desc g = {0.0f, 0.0f, 0.0f, 0.2f, 4u, 4u, 4u,
+                              BM_DEM_PERIODIC_ALL};
+        id<MTLBuffer> pos = mk_sh(dev, nc * 16u);
+        id<MTLBuffer> vel = mk_sh(dev, nc * 16u);
+        id<MTLBuffer> omg = mk_sh(dev, nc * 16u);
+        id<MTLBuffer> po = mk_sh(dev, nc * 16u);
+        id<MTLBuffer> vo = mk_sh(dev, nc * 16u);
+        id<MTLBuffer> wo = mk_sh(dev, nc * 16u);
+        id<MTLBuffer> hi = mk_sh(dev, nc * sc * hs * 16u);
+        fill_granular_bed(nc, &g, 0.015f, 0.025f, 0.1f, 0x159A1ull,
+                          (float *)pos.contents, (float *)vel.contents,
+                          (float *)omg.contents, NULL, 1u);
+        bm_dem_contact_slot *hp = (bm_dem_contact_slot *)hi.contents;
+        for (uint32_t i = 0u; i < nc * sc; i++) {
+            hp[i * hs + 0u] = (bm_dem_contact_slot){BM_DEM_HIST_EMPTY, 0, 0, 0};
+            hp[i * hs + 1u] = (bm_dem_contact_slot){0u, NAN, INFINITY, -INFINITY};
+            hp[i * hs + 2u] = (bm_dem_contact_slot){BM_DEM_HIST_EMPTY, 0, 0, 0};
+            hp[i * hs + 3u] = (bm_dem_contact_slot){1u, NAN, NAN, NAN};
+        }
+        bm_dem_step_params sp;
+        memset(&sp, 0, sizeof sp);
+        sp.n = nc;
+        sp.batch = 1u;
+        sp.n_substeps = 1u;
+        sp.grid = g;
+        sp.materials[0] = bm_dem_material_default(1e6f, 0.25f, 0.7f, 0.4f, 0.1f);
+        sp.n_materials = 1u;
+        sp.dt = 1e-5f;
+        sp.hist_slots = hs;
+        CHECK(bm_gpu_dem_step_f32(
+                  g_ctx, dbuf(pos, 0), dbuf(vel, 0), dbuf(omg, 0),
+                  (bm_dem_buf){NULL, 0}, dbuf(hi, 0), dbuf(po, 0), dbuf(vo, 0),
+                  dbuf(wo, 0), (bm_dem_buf){NULL, 0}, &sp, NULL) == BM_OK,
+              "gpu step ignores garbage after HIST_EMPTY");
+
+        // Clump buffers for single-ensemble HETERO (split = 0.5 -> split_c = 8)
+        id<MTLBuffer> cpos = mk_sh(dev, nc * 16u);
+        id<MTLBuffer> cquat = mk_sh(dev, nc * 16u);
+        id<MTLBuffer> cvel = mk_sh(dev, nc * 16u);
+        id<MTLBuffer> comg = mk_sh(dev, nc * 16u);
+        id<MTLBuffer> ciner = mk_sh(dev, nc * 16u);
+        id<MTLBuffer> ls = mk_sh(dev, nc * sc * 16u);
+        id<MTLBuffer> cpo = mk_sh(dev, nc * 16u);
+        id<MTLBuffer> cqo = mk_sh(dev, nc * 16u);
+        id<MTLBuffer> cvo = mk_sh(dev, nc * 16u);
+        id<MTLBuffer> cwo = mk_sh(dev, nc * 16u);
+        for (uint32_t c = 0u; c < nc; c++) {
+            float *p = (float *)cpos.contents + c * 4u;
+            float *qt = (float *)cquat.contents + c * 4u;
+            float *v = (float *)cvel.contents + c * 4u;
+            float *w = (float *)comg.contents + c * 4u;
+            float *in = (float *)ciner.contents + c * 4u;
+            p[0] = 0.1f + 0.04f * (float)(c % 4u);
+            p[1] = 0.1f + 0.04f * (float)(c / 4u);
+            p[2] = 0.2f;
+            p[3] = 1.0f;
+            qt[0] = 1.0f; qt[1] = qt[2] = qt[3] = 0.0f;
+            v[0] = v[1] = v[2] = v[3] = 0.0f;
+            w[0] = w[1] = w[2] = w[3] = 0.0f;
+            in[0] = in[1] = in[2] = 0.01f; in[3] = 0.0f;
+            for (uint32_t s = 0u; s < sc; s++) {
+                float *lp = (float *)ls.contents + (c * sc + s) * 4u;
+                lp[0] = s == 0u ? -0.01f : 0.01f;
+                lp[1] = lp[2] = 0.0f;
+                lp[3] = 0.012f;
+            }
+        }
+        bm_dem_clump_step_params clp;
+        memset(&clp, 0, sizeof clp);
+        clp.n_clumps = nc;
+        clp.spheres_per_clump = sc;
+        clp.batch = 1u;
+        clp.n_substeps = 1u;
+        clp.grid = g;
+        clp.materials[0] = sp.materials[0];
+        clp.n_materials = 1u;
+        clp.dt = 1e-5f;
+        clp.hist_slots = hs;
+        CHECK(bm_gpu_dem_set_split(h_ctx, 0.5f) == BM_OK, "clump split 0.5");
+        CHECK(bm_gpu_dem_clump_step_f32(
+                  g_ctx, dbuf(cpos, 0), dbuf(cquat, 0), dbuf(cvel, 0),
+                  dbuf(comg, 0), dbuf(ciner, 0), dbuf(ls, 0),
+                  (bm_dem_buf){NULL, 0}, dbuf(hi, 0), dbuf(cpo, 0),
+                  dbuf(cqo, 0), dbuf(cvo, 0), dbuf(cwo, 0),
+                  (bm_dem_buf){NULL, 0}, &clp, NULL) == BM_OK,
+              "gpu clump ignores garbage after HIST_EMPTY");
+        CHECK(bm_gpu_dem_clump_step_f32(
+                  h_ctx, dbuf(cpos, 0), dbuf(cquat, 0), dbuf(cvel, 0),
+                  dbuf(comg, 0), dbuf(ciner, 0), dbuf(ls, 0),
+                  (bm_dem_buf){NULL, 0}, dbuf(hi, 0), dbuf(cpo, 0),
+                  dbuf(cqo, 0), dbuf(cvo, 0), dbuf(cwo, 0),
+                  (bm_dem_buf){NULL, 0}, &clp, NULL) == BM_OK,
+              "hetero single-ens clump ignores garbage after HIST_EMPTY");
+        // Single-ensemble HETERO clump output aliasing rejected with BM_ERR_ARG
+        CHECK(bm_gpu_dem_clump_step_f32(
+                  h_ctx, dbuf(cpos, 0), dbuf(cquat, 0), dbuf(cvel, 0),
+                  dbuf(comg, 0), dbuf(ciner, 0), dbuf(ls, 0),
+                  (bm_dem_buf){NULL, 0}, dbuf(hi, 0), dbuf(cpos, 0),
+                  dbuf(cqo, 0), dbuf(cvo, 0), dbuf(cwo, 0),
+                  (bm_dem_buf){NULL, 0}, &clp, NULL) == BM_ERR_ARG,
+              "hetero single-ens clump rejects input/output overlap");
+        // Active NaN in GPU-side [0, split_c) hist_in beats negative-mass RANGE
+        hp[0] = (bm_dem_contact_slot){1u, NAN, 0.0f, 0.0f};
+        ((float *)cpos.contents)[3] = -1.0f;
+        CHECK(bm_gpu_dem_clump_step_f32(
+                  h_ctx, dbuf(cpos, 0), dbuf(cquat, 0), dbuf(cvel, 0),
+                  dbuf(comg, 0), dbuf(ciner, 0), dbuf(ls, 0),
+                  (bm_dem_buf){NULL, 0}, dbuf(hi, 0), dbuf(cpo, 0),
+                  dbuf(cqo, 0), dbuf(cvo, 0), dbuf(cwo, 0),
+                  (bm_dem_buf){NULL, 0}, &clp, NULL) == BM_ERR_NONFINITE,
+              "hetero single-ens clump active hist NaN beats RANGE");
+    }
+
+    // 2. Odd cross-boundary contact count in HETERO forces (particle 7 <-> particle 8)
+    {
+        const uint32_t n = 16u;
+        bm_dem_grid_desc g = {0.0f, 0.0f, 0.0f, 0.2f, 4u, 4u, 4u, 0u};
+        id<MTLBuffer> pos = mk_sh(dev, n * 16u);
+        id<MTLBuffer> vel = mk_sh(dev, n * 16u);
+        id<MTLBuffer> omg = mk_sh(dev, n * 16u);
+        id<MTLBuffer> co = mk_sh(dev, (64u + 1u) * 4u);
+        id<MTLBuffer> cp = mk_sh(dev, n * 4u);
+        id<MTLBuffer> pr = mk_sh(dev, 64u * 8u);
+        id<MTLBuffer> fo = mk_sh(dev, n * 16u);
+        id<MTLBuffer> to = mk_sh(dev, n * 16u);
+        float *pp = (float *)pos.contents;
+        float *vp = (float *)vel.contents;
+        float *wp = (float *)omg.contents;
+        for (uint32_t i = 0u; i < n; i++) {
+            pp[4u * i + 0u] = 0.05f + 0.04f * (float)(i % 4u);
+            pp[4u * i + 1u] = 0.05f + 0.04f * (float)(i / 4u);
+            pp[4u * i + 2u] = 0.1f;
+            pp[4u * i + 3u] = 0.01f;
+            vp[4u * i + 0u] = vp[4u * i + 1u] = vp[4u * i + 2u] = 0.0f;
+            vp[4u * i + 3u] = 1.0f;
+            wp[4u * i + 0u] = wp[4u * i + 1u] = wp[4u * i + 2u] = wp[4u * i + 3u] = 0.0f;
+        }
+        // Make ONLY particle 7 (GPU half [0, 8)) and particle 8 (CPU half [8, 16)) touch!
+        pp[4u * 7u + 0u] = 0.40f; pp[4u * 7u + 1u] = 0.40f; pp[4u * 7u + 2u] = 0.40f;
+        pp[4u * 8u + 0u] = 0.415f; pp[4u * 8u + 1u] = 0.40f; pp[4u * 8u + 2u] = 0.40f;
+        uint32_t pc = 0u;
+        bm_dem_broadphase_params bp = {n, g, 0.0f, 64u, 1u, 0u};
+        CHECK(bm_cpu_dem_broadphase_f32(pp, (uint32_t *)co.contents,
+                                        (uint32_t *)cp.contents,
+                                        (uint32_t *)pr.contents, &pc, &bp,
+                                        NULL) == BM_OK && pc == 1u,
+              "odd-cross bp exact 1 pair");
+        bm_dem_forces_params fp;
+        memset(&fp, 0, sizeof fp);
+        fp.n = n;
+        fp.grid = g;
+        fp.materials[0] = bm_dem_material_default(1e6f, 0.25f, 0.7f, 0.4f, 0.1f);
+        fp.n_materials = 1u;
+        fp.dt = 1e-5f;
+        bm_dem_info hi_info;
+        CHECK(bm_gpu_dem_set_split(h_ctx, 0.5f) == BM_OK, "forces split 0.5");
+        CHECK(bm_gpu_dem_forces_f32(
+                  h_ctx, dbuf(pos, 0), dbuf(vel, 0), dbuf(omg, 0),
+                  (bm_dem_buf){NULL, 0}, dbuf(co, 0), dbuf(cp, 0),
+                  (bm_dem_buf){NULL, 0}, dbuf(fo, 0), dbuf(to, 0),
+                  (bm_dem_buf){NULL, 0}, &fp, &hi_info) == BM_OK,
+              "hetero odd-cross forces");
+        CHECK(hi_info.gpu_items == 8u && hi_info.cpu_items == 8u &&
+                  hi_info.contact_count == 1u,
+              "hetero odd cross-boundary contact_count exact == 1");
+
+        // 3. diag_buf overlap rejected in CPU, HETERO, and GPU diagnostics
+        //    + huge e_star = 1e25f with p_stress=NULL stays finite via DemXAcc!
+        id<MTLBuffer> dg = mk_sh(dev, 128u);
+        id<MTLBuffer> pcrd = mk_sh(dev, n * 4u);
+        bm_dem_diagnostics_params dp;
+        memset(&dp, 0, sizeof dp);
+        dp.n = n;
+        dp.grid = g;
+        dp.materials[0] = bm_dem_material_default(1.0e25f, 0.25f, 0.7f, 0.4f, 0.1f);
+        dp.n_materials = 1u;
+        dp.dt = 1e-5f;
+        bm_dem_diagnostics_out d_cpu, d_gpu, d_het;
+        CHECK(bm_gpu_dem_diagnostics_f32(
+                  c_ctx, dbuf(pos, 0), dbuf(vel, 0), dbuf(omg, 0),
+                  (bm_dem_buf){NULL, 0}, dbuf(co, 0), dbuf(cp, 0),
+                  (bm_dem_buf){NULL, 0}, (bm_dem_buf){NULL, 0}, dbuf(pcrd, 0),
+                  dbuf(pos, 0), &d_cpu, &dp, NULL) == BM_ERR_ARG,
+              "cpu diag rejects diag_buf overlap");
+        CHECK(bm_gpu_dem_diagnostics_f32(
+                  h_ctx, dbuf(pos, 0), dbuf(vel, 0), dbuf(omg, 0),
+                  (bm_dem_buf){NULL, 0}, dbuf(co, 0), dbuf(cp, 0),
+                  (bm_dem_buf){NULL, 0}, (bm_dem_buf){NULL, 0}, dbuf(pcrd, 0),
+                  dbuf(pcrd, 0), &d_het, &dp, NULL) == BM_ERR_ARG,
+              "hetero diag rejects diag_buf overlap");
+        CHECK(bm_cpu_dem_diagnostics_f32(
+                  pp, vp, wp, NULL, (uint32_t *)co.contents,
+                  (uint32_t *)cp.contents, NULL, NULL, NULL, &d_cpu, &dp,
+                  NULL) == BM_OK,
+              "cpu huge e_star diag");
+        CHECK(bm_gpu_dem_diagnostics_f32(
+                  g_ctx, dbuf(pos, 0), dbuf(vel, 0), dbuf(omg, 0),
+                  (bm_dem_buf){NULL, 0}, dbuf(co, 0), dbuf(cp, 0),
+                  (bm_dem_buf){NULL, 0}, (bm_dem_buf){NULL, 0},
+                  (bm_dem_buf){NULL, 0}, dbuf(dg, 0), &d_gpu, &dp, NULL) ==
+                  BM_OK,
+              "gpu huge e_star diag DemXAcc fallback");
+        CHECK(bm_gpu_dem_diagnostics_f32(
+                  h_ctx, dbuf(pos, 0), dbuf(vel, 0), dbuf(omg, 0),
+                  (bm_dem_buf){NULL, 0}, dbuf(co, 0), dbuf(cp, 0),
+                  (bm_dem_buf){NULL, 0}, (bm_dem_buf){NULL, 0},
+                  (bm_dem_buf){NULL, 0}, dbuf(dg, 0), &d_het, &dp, NULL) ==
+                  BM_OK,
+              "hetero huge e_star diag");
+        CHECK(isfinite(d_gpu.pressure) && isfinite(d_het.pressure) &&
+                  fabs(d_gpu.pressure - d_cpu.pressure) <=
+                      1e-4 * fabs(d_cpu.pressure) &&
+                  fabs(d_het.pressure - d_cpu.pressure) <=
+                      1e-4 * fabs(d_cpu.pressure),
+              "huge e_star GPU & HETERO pressure match CPU double");
+    }
+
+    // 4. GPU extreme cone & EPSD r=1e-11 parity against CPU
+    {
+        float r = 2.0e-11f;
+        bm_dem_grid_desc g = {0.0f, 0.0f, 0.0f, 10.0f * r, 2u, 2u, 2u, 0u};
+        id<MTLBuffer> pos = mk_sh(dev, 2u * 16u);
+        id<MTLBuffer> vel = mk_sh(dev, 2u * 16u);
+        id<MTLBuffer> omg = mk_sh(dev, 2u * 16u);
+        id<MTLBuffer> co = mk_sh(dev, 9u * 4u);
+        id<MTLBuffer> cp = mk_sh(dev, 2u * 4u);
+        id<MTLBuffer> pr = mk_sh(dev, 4u * 8u);
+        id<MTLBuffer> fo = mk_sh(dev, 2u * 16u);
+        id<MTLBuffer> to = mk_sh(dev, 2u * 16u);
+        float p_init[8] = {4.0f * r, 4.0f * r, 4.0f * r, r,
+                           5.8f * r, 4.0f * r, 4.0f * r, r};
+        float v_init[8] = {0, 0, 0, 1, 0, 0, 0, 1};
+        float w_init[8] = {0, 0, 1.0e5f, 0, 0, 0, -1.0e5f, 0};
+        memcpy(pos.contents, p_init, sizeof p_init);
+        memcpy(vel.contents, v_init, sizeof v_init);
+        memcpy(omg.contents, w_init, sizeof w_init);
+        uint32_t pc = 0u;
+        bm_dem_broadphase_params bp = {2u, g, 0.0f, 4u, 1u, 0u};
+        CHECK(bm_cpu_dem_broadphase_f32(p_init, (uint32_t *)co.contents,
+                                        (uint32_t *)cp.contents,
+                                        (uint32_t *)pr.contents, &pc, &bp,
+                                        NULL) == BM_OK,
+              "gpu epsd bp");
+        bm_dem_forces_params fp;
+        memset(&fp, 0, sizeof fp);
+        fp.n = 2u;
+        fp.grid = g;
+        fp.materials[0] = bm_dem_material_default(1.0e12f, 0.25f, 0.5f, 0.5f, 0.2f);
+        fp.materials[0].rolling_model = BM_DEM_ROLL_EPSD;
+        fp.n_materials = 1u;
+        fp.dt = 0.0f;
+        float fc[8] = {0}, tc[8] = {0};
+        CHECK(bm_cpu_dem_forces_f32(p_init, v_init, w_init, NULL,
+                                    (uint32_t *)co.contents,
+                                    (uint32_t *)cp.contents, NULL, fc, tc, NULL,
+                                    &fp, NULL) == BM_OK,
+              "cpu epsd ref");
+        CHECK(bm_gpu_dem_forces_f32(
+                  g_ctx, dbuf(pos, 0), dbuf(vel, 0), dbuf(omg, 0),
+                  (bm_dem_buf){NULL, 0}, dbuf(co, 0), dbuf(cp, 0),
+                  (bm_dem_buf){NULL, 0}, dbuf(fo, 0), dbuf(to, 0),
+                  (bm_dem_buf){NULL, 0}, &fp, NULL) == BM_OK,
+              "gpu epsd forces");
+        float *tg = (float *)to.contents;
+        // 4a. Pure axial spin clamped EPSD (wi || n -> cross(a, n) == 0, exact clamp match)
+        float w_cl[8] = {1.0e5f, 0, 0, 0, -1.0e5f, 0, 0, 0};
+        memcpy(omg.contents, w_cl, sizeof w_cl);
+        CHECK(bm_cpu_dem_forces_f32(p_init, v_init, w_cl, NULL,
+                                    (uint32_t *)co.contents,
+                                    (uint32_t *)cp.contents, NULL, fc, tc, NULL,
+                                    &fp, NULL) == BM_OK,
+              "cpu epsd clamped ref");
+        CHECK(bm_gpu_dem_forces_f32(
+                  g_ctx, dbuf(pos, 0), dbuf(vel, 0), dbuf(omg, 0),
+                  (bm_dem_buf){NULL, 0}, dbuf(co, 0), dbuf(cp, 0),
+                  (bm_dem_buf){NULL, 0}, dbuf(fo, 0), dbuf(to, 0),
+                  (bm_dem_buf){NULL, 0}, &fp, NULL) == BM_OK,
+              "gpu epsd clamped forces");
+        CHECK(isfinite(tg[0]) && tc[0] < 0.0f &&
+                  fabsf(tg[0] - tc[0]) <= 1e-5f * fabsf(tc[0]),
+              "gpu epsd r=1e-11 clamped matches cpu");
+        // 4b. Unclamped EPSD damping (w=1e-3 -> |rt| < tr_lim, proving eta_r != 0!)
+        float w_uncl[8] = {0, 0, 1.0e-3f, 0, 0, 0, -1.0e-3f, 0};
+        memcpy(omg.contents, w_uncl, sizeof w_uncl);
+        float fc2[8] = {0}, tc2[8] = {0};
+        CHECK(bm_cpu_dem_forces_f32(p_init, v_init, w_uncl, NULL,
+                                    (uint32_t *)co.contents,
+                                    (uint32_t *)cp.contents, NULL, fc2, tc2, NULL,
+                                    &fp, NULL) == BM_OK,
+              "cpu epsd unclamped ref");
+        CHECK(bm_gpu_dem_forces_f32(
+                  g_ctx, dbuf(pos, 0), dbuf(vel, 0), dbuf(omg, 0),
+                  (bm_dem_buf){NULL, 0}, dbuf(co, 0), dbuf(cp, 0),
+                  (bm_dem_buf){NULL, 0}, dbuf(fo, 0), dbuf(to, 0),
+                  (bm_dem_buf){NULL, 0}, &fp, NULL) == BM_OK,
+              "gpu epsd unclamped forces");
+        CHECK(isfinite(tg[2]) && tc2[2] < 0.0f &&
+                  fabsf(tg[2] - tc2[2]) <= 1e-5f * fabsf(tc2[2]),
+              "gpu epsd r=1e-11 unclamped matches cpu (no r^4 FTZ)");
+    }
+
+    // 5. GPU vs CPU extreme-scale cone wall parity at 1e-18f and 1e18f
+    {
+        const float scales[2] = {1.0e-18f, 1.0e18f};
+        for (int si = 0; si < 2; si++) {
+            float sc = scales[si];
+            bm_dem_grid_desc g = {-2.0f * sc, -2.0f * sc, -2.0f * sc, 2.0f * sc,
+                                  2u, 2u, 2u, 0u};
+            bm_dem_wall cone = bm_dem_wall_cone(0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f,
+                                                0.5f * sc, 1.0f * sc, 0.0f,
+                                                1.0f * sc, 0.0f, 0u);
+            id<MTLBuffer> pos = mk_sh(dev, 16u);
+            id<MTLBuffer> vel = mk_sh(dev, 16u);
+            id<MTLBuffer> omg = mk_sh(dev, 16u);
+            id<MTLBuffer> co = mk_sh(dev, 9u * 4u);
+            id<MTLBuffer> cp = mk_sh(dev, 4u);
+            id<MTLBuffer> fo = mk_sh(dev, 16u);
+            id<MTLBuffer> to = mk_sh(dev, 16u);
+            float pi[4] = {0.72f * sc, 0.0f, 0.5f * sc, 0.1f * sc};
+            float vi[4] = {0.1f, 0.0f, 0.0f, 1.0f};
+            float wi[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            memcpy(pos.contents, pi, sizeof pi);
+            memcpy(vel.contents, vi, sizeof vi);
+            memcpy(omg.contents, wi, sizeof wi);
+            uint32_t pc = 0u;
+            bm_dem_broadphase_params bp = {1u, g, 0.0f, 0u, 1u, 0u};
+            CHECK(bm_cpu_dem_broadphase_f32(pi, (uint32_t *)co.contents,
+                                            (uint32_t *)cp.contents, NULL, &pc,
+                                            &bp, NULL) == BM_OK,
+                  "hw cone bp");
+            bm_dem_forces_params fp;
+            memset(&fp, 0, sizeof fp);
+            fp.n = 1u;
+            fp.grid = g;
+            fp.materials[0] =
+                bm_dem_material_default(1.0e3f, 0.25f, 0.7f, 0.3f, 0.1f);
+            fp.n_materials = 1u;
+            fp.walls = &cone;
+            fp.n_walls = 1u;
+            fp.dt = 1.0e-5f;
+            float fc[4] = {0}, tc[4] = {0};
+            CHECK(bm_cpu_dem_forces_f32(pi, vi, wi, NULL,
+                                        (uint32_t *)co.contents,
+                                        (uint32_t *)cp.contents, NULL, fc, tc,
+                                        NULL, &fp, NULL) == BM_OK,
+                  "hw cone cpu");
+            CHECK(bm_gpu_dem_forces_f32(
+                      g_ctx, dbuf(pos, 0), dbuf(vel, 0), dbuf(omg, 0),
+                      (bm_dem_buf){NULL, 0}, dbuf(co, 0), dbuf(cp, 0),
+                      (bm_dem_buf){NULL, 0}, dbuf(fo, 0), dbuf(to, 0),
+                      (bm_dem_buf){NULL, 0}, &fp, NULL) == BM_OK,
+                  "hw cone gpu");
+            float *fg = (float *)fo.contents;
+            CHECK(isfinite(fg[0]) && fg[0] < 0.0f &&
+                      fabsf(fg[0] - fc[0]) <= 1e-4f * fabsf(fc[0]),
+                  "hw cone extreme-scale gpu matches cpu");
+        }
+    }
+
+    bm_gpu_dem_free(g_ctx);
+    bm_gpu_dem_free(h_ctx);
+    bm_gpu_dem_free(c_ctx);
+    printf("  [OK] HW hardening (HIST_EMPTY, clump/diag overlap, odd cross-count, huge e_star, EPSD FTZ)\n");
+}
+
 static void run_hw_tests(void)
 {
     @autoreleasepool {
@@ -2261,6 +2741,7 @@ static void run_hw_tests(void)
         test_hw_private_matrix(dev, q);
         test_hw_single_cb_encode_canaries(dev, q);
         test_hw_hetero_splits_and_66call_recal(dev, q);
+        test_hw_hardening(dev, q);
         test_hw_4caller_tsan(dev, q);
         printf("test_dem hw: ALL PASSED\n");
     }
@@ -2281,6 +2762,7 @@ int main(int argc, char **argv)
     test_freefall_bounce_and_drum();
     test_clump_dzhanibekov_and_newton_euler();
     test_diagnostics_and_extreme_cpu();
+    test_cpu_hardening();
     test_cpu_tsan_and_tls();
     printf("test_dem: ALL PASSED\n");
     return 0;

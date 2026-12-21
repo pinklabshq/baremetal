@@ -1012,6 +1012,7 @@ typedef struct bp_pair_ctx {
     uint32_t i_end;
     uint32_t parts;
     int emit;
+    _Atomic uint32_t *oom;
 } bp_pair_ctx;
 
 static void bp_pair_part(void *vctx, uint32_t part)
@@ -1077,7 +1078,13 @@ static void bp_pair_part(void *vctx, uint32_t part)
             int heap_js = 0;
             if (expected > 32u) {
                 dst_js = (uint32_t *)malloc((size_t)expected * sizeof(uint32_t));
-                if (dst_js == NULL) continue;
+                if (dst_js == NULL) {
+                    if (ctx->oom != NULL) {
+                        atomic_store_explicit(ctx->oom, 1u,
+                                              memory_order_relaxed);
+                    }
+                    return;
+                }
                 heap_js = 1;
             }
             uint32_t cnt = 0u;
@@ -1125,7 +1132,7 @@ DEM_HIDDEN bm_status bm_dem_cpu_bp_count_range(
     bp_pair_ctx pctx = {pos_rad,      p_cid,   cell_offsets, cell_particles,
                         NULL,         deg_out, NULL,         params->grid,
                         params->skin, i0,      i1,           parts,
-                        0};
+                        0,            NULL};
     if (parts == 1u) bp_pair_part(&pctx, 0u);
     else bm_sme_pool_run(bp_pair_part, &pctx, parts);
     return BM_OK;
@@ -1139,13 +1146,16 @@ DEM_HIDDEN bm_status bm_dem_cpu_bp_emit_range(
 {
     if (i1 <= i0) return BM_OK;
     uint32_t parts = resolve_threads(threads, i1 - i0, 2048u);
+    _Atomic uint32_t oom = 0u;
     bp_pair_ctx pctx = {pos_rad,   p_cid,   cell_offsets, cell_particles,
                         pair_off,  NULL,    pairs_out,    params->grid,
                         params->skin, i0,   i1,           parts,
-                        1};
+                        1,         &oom};
     if (parts == 1u) bp_pair_part(&pctx, 0u);
     else bm_sme_pool_run(bp_pair_part, &pctx, parts);
-    return BM_OK;
+    return atomic_load_explicit(&oom, memory_order_relaxed) != 0u
+               ? BM_ERR_MEMORY
+               : BM_OK;
 }
 
 bm_status bm_cpu_dem_broadphase_f32(const float *pos_rad,
@@ -1226,9 +1236,13 @@ bm_status bm_cpu_dem_broadphase_f32(const float *pos_rad,
     }
 
     if (total_pairs > 0ull) {
-        bm_dem_cpu_bp_emit_range(pos_rad, p_cid, cell_offsets_out,
-                                 cell_particles_out, pair_off, pairs_out,
-                                 params, 0u, n, params->threads);
+        st = bm_dem_cpu_bp_emit_range(pos_rad, p_cid, cell_offsets_out,
+                                      cell_particles_out, pair_off, pairs_out,
+                                      params, 0u, n, params->threads);
+        if (st != BM_OK) {
+            dem_scratch_free(sc, heap_sc);
+            return st;
+        }
     }
 
     if (pair_count_out != NULL) *pair_count_out = (uint32_t)total_pairs;
@@ -1352,7 +1366,10 @@ static inline void dem_eval_hmt_contact(
     float vty = vry - vn * ny;
     float vtz = vrz - vn * nz;
 
-    float sqrt_rdn = sqrtf(r_star * dn);
+    float sqrt_rdn =
+        (r_star < 1.0e-15f || dn < 1.0e-15f || r_star > 1.0e15f || dn > 1.0e15f)
+            ? (sqrtf(r_star) * sqrtf(dn))
+            : sqrtf(r_star * dn);
     float sn = 2.0f * pm->e_star * sqrt_rdn;
     float fn_el = (4.0f / 3.0f) * pm->e_star * sqrt_rdn * dn;
     float fn_damp = pm->damp_coeff * sqrtf(sn * m_star) * vn;
@@ -1435,9 +1452,9 @@ static inline void dem_eval_hmt_contact(
                 tz -= (wrz / wm) * tr_lim;
             }
         } else {
-            float kr = st * r_star * r_star;
-            float i_star = 0.4f * m_star * r_star * r_star;
-            float eta_r = pm->damp_coeff * sqrtf(kr * i_star);
+            float r2 = r_star * r_star;
+            float kr = st * r2;
+            float eta_r = pm->damp_coeff * sqrtf(0.4f * st * m_star) * r2;
             float coeff = eta_r + kr * dt;
             float rtx = -coeff * wrx;
             float rty = -coeff * wry;
@@ -1563,8 +1580,9 @@ static inline int dem_eval_wall_geom(const bm_dem_wall *w, const float pi[4],
             }
         }
         float ds = zmax - zmin, dr = r1 - r0;
-        float ab_len = hypotf(ds, dr);
-        float t = ((s - zmin) * ds + (rho - r0) * dr) / (ds * ds + dr * dr);
+        float ab_len = dem_norm3_safe(ds, dr, 0.0f);
+        float t =
+            ((s - zmin) * (ds / ab_len) + (rho - r0) * (dr / ab_len)) / ab_len;
         if (t < 0.0f) t = 0.0f;
         else if (t > 1.0f) t = 1.0f;
         float sq = zmin + t * ds, rq = r0 + t * dr;
