@@ -100,5 +100,6 @@
 #include <baremetal/comb.h>
 #include <baremetal/dem.h>
 #include <baremetal/poly.h>
+#include <baremetal/cad.h>
 
 #endif
