@@ -489,19 +489,153 @@ static void sb_energy_part(void *vctx, uint32_t idx, uint32_t chunks)
     }
 }
 
-HIDDEN bm_status bm_comb_sb_scale_inputs(uint32_t n, const float *J,
-                                         const float *h, float c0_user,
-                                         float *J_s, float *h_s,
-                                         int *scale_exp_out,
-                                         float *c0_scaled_out)
+typedef struct sb_scan_ctx {
+    uint32_t n;
+    int do_raw_sq;
+    const float *J;
+    float p_max[BM_POOL_MAX_CHUNKS];
+    double p_sq[BM_POOL_MAX_CHUNKS];
+    uint32_t p_nf[BM_POOL_MAX_CHUNKS];
+} sb_scan_ctx;
+
+static void sb_scan_part(void *vctx, uint32_t idx, uint32_t chunks)
 {
+    sb_scan_ctx *c = (sb_scan_ctx *)vctx;
+    const uint32_t n = c->n;
+    const uint32_t i0 = (uint32_t)((uint64_t)n * idx / chunks);
+    const uint32_t i1 = (uint32_t)((uint64_t)n * (idx + 1u) / chunks);
+    const float32x4_t vflt_max = vdupq_n_f32(FLT_MAX);
+    float32x4_t vmax = vdupq_n_f32(0.0f);
+    uint32x4_t vok = vdupq_n_u32(0xFFFFFFFFu);
+    double sum_sq = 0.0;
+    uint32_t nf = 0u;
+
+    if (c->do_raw_sq) {
+        for (uint32_t i = i0; i < i1; i++) {
+            const float *jr = c->J + (size_t)i * n;
+            float64x2_t sq0 = vdupq_n_f64(0.0);
+            float64x2_t sq1 = vdupq_n_f64(0.0);
+            uint32_t j = 0u;
+            for (; j + 4u <= n; j += 4u) {
+                const float32x4_t v = vld1q_f32(jr + j);
+                const float32x4_t va = vabsq_f32(v);
+                vok = vandq_u32(vok, vcleq_f32(va, vflt_max));
+                vmax = vmaxnmq_f32(vmax, va);
+                const float64x2_t d0 = vcvt_f64_f32(vget_low_f32(v));
+                const float64x2_t d1 = vcvt_high_f64_f32(v);
+                sq0 = vfmaq_f64(sq0, d0, d0);
+                sq1 = vfmaq_f64(sq1, d1, d1);
+            }
+            double row_sq = vaddvq_f64(vaddq_f64(sq0, sq1));
+            for (; j < n; j++) {
+                const float v = jr[j];
+                if (!isfinite(v)) nf = 1u;
+                const float a = fabsf(v);
+                if (a > 0.0f) {
+                    const float cur = vmaxvq_f32(vmax);
+                    if (a > cur) vmax = vdupq_n_f32(a);
+                }
+                const double dv = (double)v;
+                row_sq += dv * dv;
+            }
+            const double diag = (double)jr[i];
+            row_sq -= diag * diag;
+            sum_sq += row_sq;
+        }
+    } else {
+        const uint64_t k0 = (uint64_t)i0 * n;
+        const uint64_t k1 = (uint64_t)i1 * n;
+        const float *p = c->J;
+        uint64_t k = k0;
+        for (; k + 16ull <= k1; k += 16ull) {
+            const float32x4_t a0 = vabsq_f32(vld1q_f32(p + k));
+            const float32x4_t a1 = vabsq_f32(vld1q_f32(p + k + 4));
+            const float32x4_t a2 = vabsq_f32(vld1q_f32(p + k + 8));
+            const float32x4_t a3 = vabsq_f32(vld1q_f32(p + k + 12));
+            vok = vandq_u32(vok, vcleq_f32(a0, vflt_max));
+            vok = vandq_u32(vok, vcleq_f32(a1, vflt_max));
+            vok = vandq_u32(vok, vcleq_f32(a2, vflt_max));
+            vok = vandq_u32(vok, vcleq_f32(a3, vflt_max));
+            vmax = vmaxnmq_f32(vmax, vmaxnmq_f32(vmaxnmq_f32(a0, a1),
+                                                 vmaxnmq_f32(a2, a3)));
+        }
+        for (; k + 4ull <= k1; k += 4ull) {
+            const float32x4_t va = vabsq_f32(vld1q_f32(p + k));
+            vok = vandq_u32(vok, vcleq_f32(va, vflt_max));
+            vmax = vmaxnmq_f32(vmax, va);
+        }
+        float mx = vmaxvq_f32(vmax);
+        for (; k < k1; k++) {
+            const float v = p[k];
+            if (!isfinite(v)) nf = 1u;
+            const float a = fabsf(v);
+            if (a > mx) mx = a;
+        }
+        vmax = vdupq_n_f32(mx);
+    }
+    if (vminvq_u32(vok) != 0xFFFFFFFFu) nf = 1u;
+    c->p_max[idx] = vmaxvq_f32(vmax);
+    c->p_sq[idx] = sum_sq;
+    c->p_nf[idx] = nf;
+}
+
+HIDDEN bm_status bm_comb_sb_prepare_inputs(
+    uint32_t n, const float *J, const float *h, float c0_user, int need_c0,
+    const float **J_use_out, const float **h_use_out, float **J_owned_out,
+    float **h_owned_out, int *scale_exp_out, float *c0_scaled_out)
+{
+    *J_use_out = NULL;
+    *h_use_out = NULL;
+    *J_owned_out = NULL;
+    *h_owned_out = NULL;
+
     const uint64_t nn = (uint64_t)n * (uint64_t)n;
     float max_abs = 0.0f;
-    for (uint64_t k = 0ull; k < nn; k++) {
-        const float v = J[k];
-        if (!isfinite(v)) return BM_ERR_NONFINITE;
-        const float a = fabsf(v);
-        if (a > max_abs) max_abs = a;
+    double raw_sum_sq = 0.0;
+    const int do_raw_sq = need_c0 && (c0_user == 0.0f) && (n > 1u);
+    if (n >= 128u) {
+        sb_scan_ctx sc;
+        sc.n = n;
+        sc.do_raw_sq = do_raw_sq;
+        sc.J = J;
+        const uint32_t nt = resolve_threads(NULL, nn * 4ull);
+        const uint32_t chunks =
+            (nt > 1u && n >= 256u)
+                ? (nt <= BM_POOL_MAX_CHUNKS ? nt : BM_POOL_MAX_CHUNKS)
+                : 1u;
+        if (chunks > 1u) {
+            bm_pool_run(sb_scan_part, &sc, nt, chunks);
+        } else {
+            sb_scan_part(&sc, 0u, 1u);
+        }
+        for (uint32_t k = 0u; k < chunks; k++) {
+            if (sc.p_nf[k] != 0u) return BM_ERR_NONFINITE;
+            if (sc.p_max[k] > max_abs) max_abs = sc.p_max[k];
+            raw_sum_sq += sc.p_sq[k];
+        }
+    } else if (do_raw_sq) {
+        for (uint32_t i = 0u; i < n; i++) {
+            const float *jr = J + (size_t)i * n;
+            double row_sq = 0.0;
+            for (uint32_t j = 0u; j < n; j++) {
+                const float v = jr[j];
+                if (!isfinite(v)) return BM_ERR_NONFINITE;
+                const float a = fabsf(v);
+                if (a > max_abs) max_abs = a;
+                if (i != j) {
+                    const double dv = (double)v;
+                    row_sq += dv * dv;
+                }
+            }
+            raw_sum_sq += row_sq;
+        }
+    } else {
+        for (uint64_t k = 0ull; k < nn; k++) {
+            const float v = J[k];
+            if (!isfinite(v)) return BM_ERR_NONFINITE;
+            const float a = fabsf(v);
+            if (a > max_abs) max_abs = a;
+        }
     }
     if (h != NULL) {
         for (uint32_t i = 0u; i < n; i++) {
@@ -511,40 +645,65 @@ HIDDEN bm_status bm_comb_sb_scale_inputs(uint32_t n, const float *J,
             if (a > max_abs) max_abs = a;
         }
     }
+
     int se = 0;
-    if (max_abs > 0.0f) {
+    const float *J_use = J;
+    const float *h_use = h;
+    float *J_own = NULL;
+    float *h_own = NULL;
+    const int need_scale =
+        (max_abs > 0.0f) && (max_abs < 1e-8f || max_abs > 1e8f);
+    if (need_scale) {
         (void)frexpf(max_abs, &se);
-        for (uint64_t k = 0ull; k < nn; k++) J_s[k] = ldexpf(J[k], -se);
-        if (h != NULL && h_s != NULL) {
-            for (uint32_t i = 0u; i < n; i++) h_s[i] = ldexpf(h[i], -se);
+        J_own = (float *)malloc((size_t)nn * sizeof(float));
+        h_own = h != NULL ? (float *)malloc((size_t)n * sizeof(float)) : NULL;
+        if (J_own == NULL || (h != NULL && h_own == NULL)) {
+            free(J_own);
+            free(h_own);
+            return BM_ERR_MEMORY;
         }
-    } else {
-        memset(J_s, 0, (size_t)nn * sizeof(float));
-        if (h != NULL && h_s != NULL) memset(h_s, 0, (size_t)n * sizeof(float));
+        for (uint64_t k = 0ull; k < nn; k++) J_own[k] = ldexpf(J[k], -se);
+        if (h != NULL) {
+            for (uint32_t i = 0u; i < n; i++) h_own[i] = ldexpf(h[i], -se);
+        }
+        J_use = J_own;
+        h_use = h_own;
     }
 
     float c0_s = 0.5f;
-    if (c0_user > 0.0f) {
-        const double d = ldexp((double)c0_user, se);
-        if (!isfinite((float)d)) return BM_ERR_NONFINITE;
-        c0_s = (float)d;
-    } else if (max_abs > 0.0f) {
-        double sum_sq = 0.0;
-        for (uint32_t i = 0u; i < n; i++) {
-            const float *jr = J_s + (size_t)i * n;
-            for (uint32_t j = 0u; j < n; j++) {
-                if (i == j) continue;
-                const double v = (double)jr[j];
-                sum_sq += v * v;
+    if (need_c0) {
+        if (c0_user > 0.0f) {
+            const double d = ldexp((double)c0_user, se);
+            if (!isfinite((float)d)) {
+                free(J_own);
+                free(h_own);
+                return BM_ERR_NONFINITE;
+            }
+            c0_s = (float)d;
+        } else if (max_abs > 0.0f && n > 1u) {
+            double sum_sq = 0.0;
+            if (!need_scale && isfinite(raw_sum_sq) && raw_sum_sq > 0.0) {
+                sum_sq = raw_sum_sq;
+            } else {
+                for (uint32_t i = 0u; i < n; i++) {
+                    const float *jr = J_use + (size_t)i * n;
+                    for (uint32_t j = 0u; j < n; j++) {
+                        if (i == j) continue;
+                        const double v = (double)jr[j];
+                        sum_sq += v * v;
+                    }
+                }
+            }
+            if (sum_sq > 0.0) {
+                const double mean_sq = sum_sq / ((double)n * (double)(n - 1u));
+                c0_s = (float)(0.5 / sqrt(mean_sq * (double)n));
             }
         }
-        if (sum_sq > 0.0 && n > 1u) {
-            const double mean_sq = sum_sq / ((double)n * (double)(n - 1u));
-            c0_s = (float)(0.5 / sqrt(mean_sq * (double)n));
-        } else {
-            c0_s = 0.5f;
-        }
     }
+    *J_use_out = J_use;
+    *h_use_out = h_use;
+    *J_owned_out = J_own;
+    *h_owned_out = h_own;
     *scale_exp_out = se;
     *c0_scaled_out = c0_s;
     return BM_OK;
@@ -625,6 +784,37 @@ HIDDEN bm_status bm_comb_cpu_sb_range(const bm_comb_sb_desc *desc,
         }
     }
 
+    if (use_sme && n >= 256u) {
+        // Compute S_f [n x rc] and U = J_s * S_f via SME SGEMM, then exact double dot.
+        for (uint32_t i = 0u; i < n; i++) {
+            float *xi = X + (size_t)i * rc;
+            for (uint32_t loc = 0u; loc < rc; loc++) {
+                const int8_t sv = xi[loc] >= 0.0f ? (int8_t)1 : (int8_t)-1;
+                spins_out[(size_t)(r0 + loc) * n + i] = sv;
+                xi[loc] = (float)sv;
+            }
+        }
+        const bm_status st = bm_sme_sgemm(n, rc, n, J_s, X, U, sme_t);
+        if (st != BM_OK) {
+            free(fb);
+            return st;
+        }
+        bm_status nf = BM_OK;
+        for (uint32_t loc = 0u; loc < rc; loc++) {
+            double eq = 0.0, el = 0.0;
+            for (uint32_t i = 0u; i < n; i++) {
+                const double si = (double)X[(size_t)i * rc + loc];
+                eq += si * (double)U[(size_t)i * rc + loc];
+                if (h_s != NULL) el += (double)h_s[i] * si;
+            }
+            const float ef = (float)ldexp(-0.5 * eq - el, scale_exp);
+            energies_out[r0 + loc] = ef;
+            if (!isfinite(ef)) nf = BM_ERR_NONFINITE;
+        }
+        free(fb);
+        return nf;
+    }
+
     sb_energy_ctx en = {n, r0, rc, scale_exp, J_s, h_s, X, spins_out,
                         energies_out, 0u};
     if (threads > 1u && rc >= 2u && (uint64_t)n * n * rc >= 16384ull) {
@@ -666,30 +856,21 @@ bm_status bm_cpu_comb_sb_f32(const bm_comb_sb_desc *desc, const float *J,
     const ptr_range ins[2] = {{J, j_bytes}, {h, h_bytes}};
     if (check_ptr_overlaps(outs, 4u, ins, 2u)) return BM_ERR_ARG;
 
-    float *J_s = (float *)malloc((size_t)j_bytes);
-    float *h_s = h != NULL ? (float *)malloc((size_t)h_bytes) : NULL;
-    if (J_s == NULL || (h != NULL && h_s == NULL)) {
-        free(J_s);
-        free(h_s);
-        return BM_ERR_MEMORY;
-    }
+    const float *J_s = NULL, *h_s = NULL;
+    float *J_own = NULL, *h_own = NULL;
     int scale_exp = 0;
     float c0_s = 0.0f;
-    st = bm_comb_sb_scale_inputs(desc->n, J, h, desc->c0, J_s, h_s, &scale_exp,
-                                 &c0_s);
-    if (st != BM_OK) {
-        free(J_s);
-        free(h_s);
-        return st;
-    }
+    st = bm_comb_sb_prepare_inputs(desc->n, J, h, desc->c0, 1, &J_s, &h_s,
+                                   &J_own, &h_own, &scale_exp, &c0_s);
+    if (st != BM_OK) return st;
 
     const uint64_t work =
         (uint64_t)desc->n * desc->n * desc->replicas * desc->steps * 4ull;
     const uint32_t nt = resolve_threads(params, work);
     st = bm_comb_cpu_sb_range(desc, J_s, h_s, scale_exp, c0_s, 0u,
                               desc->replicas, spins_out, energies_out, nt);
-    free(J_s);
-    free(h_s);
+    free(J_own);
+    free(h_own);
     if (st != BM_OK) return st;
 
     uint32_t best_idx = 0u;
@@ -736,23 +917,146 @@ static void pt_build_ladder(uint32_t R, float beta_min, float beta_max,
 static void pt_recompute_fields(uint32_t n, const float *J_s, const float *h_s,
                                 const int8_t *s, float *f, double *e_out)
 {
-    double e_quad = 0.0;
-    double e_lin = 0.0;
+    double sd_stk[2048];
+    double *sd = n <= 2048u ? sd_stk : (double *)malloc((size_t)n * sizeof(double));
+    if (sd == NULL) {
+        double e_quad = 0.0, e_lin = 0.0;
+        for (uint32_t i = 0u; i < n; i++) {
+            const float *ji = J_s + (size_t)i * n;
+            double acc = 0.0;
+            for (uint32_t j = 0u; j < n; j++) {
+                if (j == i) continue;
+                acc += (double)ji[j] * (double)s[j];
+            }
+            const double hi = h_s != NULL ? (double)h_s[i] : 0.0;
+            f[i] = (float)(acc + hi);
+            const double si = (double)s[i];
+            e_quad += si * (acc + (double)ji[i] * si);
+            e_lin += hi * si;
+        }
+        *e_out = -0.5 * e_quad - e_lin;
+        return;
+    }
+    for (uint32_t j = 0u; j < n; j++) sd[j] = (double)s[j];
+    double e_quad = 0.0, e_lin = 0.0;
     for (uint32_t i = 0u; i < n; i++) {
         const float *ji = J_s + (size_t)i * n;
-        double acc = 0.0;
-        for (uint32_t j = 0u; j < n; j++) {
-            if (j == i) continue;
-            acc += (double)ji[j] * (double)s[j];
+        float64x2_t a0 = vdupq_n_f64(0.0), a1 = vdupq_n_f64(0.0);
+        float64x2_t a2 = vdupq_n_f64(0.0), a3 = vdupq_n_f64(0.0);
+        uint32_t j = 0u;
+        for (; j + 8u <= n; j += 8u) {
+            const float32x4_t jv0 = vld1q_f32(ji + j);
+            const float32x4_t jv1 = vld1q_f32(ji + j + 4);
+            a0 = vfmaq_f64(a0, vcvt_f64_f32(vget_low_f32(jv0)), vld1q_f64(sd + j));
+            a1 = vfmaq_f64(a1, vcvt_high_f64_f32(jv0), vld1q_f64(sd + j + 2));
+            a2 = vfmaq_f64(a2, vcvt_f64_f32(vget_low_f32(jv1)), vld1q_f64(sd + j + 4));
+            a3 = vfmaq_f64(a3, vcvt_high_f64_f32(jv1), vld1q_f64(sd + j + 6));
         }
+        double tot = vaddvq_f64(vaddq_f64(vaddq_f64(a0, a1), vaddq_f64(a2, a3)));
+        for (; j < n; j++) tot += (double)ji[j] * sd[j];
+        const double si = sd[i];
+        const double acc = tot - (double)ji[i] * si;
         const double hi = h_s != NULL ? (double)h_s[i] : 0.0;
-        const double fi = acc + hi;
-        f[i] = (float)fi;
-        const double si = (double)s[i];
-        e_quad += si * (acc + (double)ji[i] * si);
+        f[i] = (float)(acc + hi);
+        e_quad += si * tot;
         e_lin += hi * si;
     }
+    if (sd != sd_stk) free(sd);
     *e_out = -0.5 * e_quad - e_lin;
+}
+
+static void pt_recompute_fields_batch(uint32_t n, const float *J_s,
+                                      const float *h_s, uint32_t m,
+                                      int8_t *const *sp, float *const *fp,
+                                      double *e_out)
+{
+    if (m <= 1u || n > 2048u) {
+        for (uint32_t t = 0u; t < m; t++) {
+            pt_recompute_fields(n, J_s, h_s, sp[t], fp[t], &e_out[t]);
+        }
+        return;
+    }
+    double sd[4][2048];
+    double eq[4] = {0.0, 0.0, 0.0, 0.0};
+    double el[4] = {0.0, 0.0, 0.0, 0.0};
+    for (uint32_t t = 0u; t < m; t++) {
+        const int8_t *st = sp[t];
+        for (uint32_t j = 0u; j < n; j++) sd[t][j] = (double)st[j];
+    }
+    for (uint32_t i = 0u; i < n; i++) {
+        const float *ji = J_s + (size_t)i * n;
+        const double hi = h_s != NULL ? (double)h_s[i] : 0.0;
+        const double jii = (double)ji[i];
+        if (m == 4u) {
+            float64x2_t a0 = vdupq_n_f64(0.0), a1 = vdupq_n_f64(0.0);
+            float64x2_t b0 = vdupq_n_f64(0.0), b1 = vdupq_n_f64(0.0);
+            float64x2_t c0 = vdupq_n_f64(0.0), c1 = vdupq_n_f64(0.0);
+            float64x2_t d0 = vdupq_n_f64(0.0), d1 = vdupq_n_f64(0.0);
+            uint32_t j = 0u;
+            for (; j + 4u <= n; j += 4u) {
+                const float32x4_t jv = vld1q_f32(ji + j);
+                const float64x2_t j0 = vcvt_f64_f32(vget_low_f32(jv));
+                const float64x2_t j1 = vcvt_high_f64_f32(jv);
+                a0 = vfmaq_f64(a0, j0, vld1q_f64(sd[0] + j));
+                a1 = vfmaq_f64(a1, j1, vld1q_f64(sd[0] + j + 2));
+                b0 = vfmaq_f64(b0, j0, vld1q_f64(sd[1] + j));
+                b1 = vfmaq_f64(b1, j1, vld1q_f64(sd[1] + j + 2));
+                c0 = vfmaq_f64(c0, j0, vld1q_f64(sd[2] + j));
+                c1 = vfmaq_f64(c1, j1, vld1q_f64(sd[2] + j + 2));
+                d0 = vfmaq_f64(d0, j0, vld1q_f64(sd[3] + j));
+                d1 = vfmaq_f64(d1, j1, vld1q_f64(sd[3] + j + 2));
+            }
+            double t0 = vaddvq_f64(vaddq_f64(a0, a1));
+            double t1 = vaddvq_f64(vaddq_f64(b0, b1));
+            double t2 = vaddvq_f64(vaddq_f64(c0, c1));
+            double t3 = vaddvq_f64(vaddq_f64(d0, d1));
+            for (; j < n; j++) {
+                const double jj = (double)ji[j];
+                t0 += jj * sd[0][j];
+                t1 += jj * sd[1][j];
+                t2 += jj * sd[2][j];
+                t3 += jj * sd[3][j];
+            }
+            const double ts[4] = {t0, t1, t2, t3};
+            for (uint32_t t = 0u; t < 4u; t++) {
+                const double si = sd[t][i];
+                fp[t][i] = (float)(ts[t] - jii * si + hi);
+                eq[t] += si * ts[t];
+                el[t] += hi * si;
+            }
+        } else {
+            double ts[4] = {0.0, 0.0, 0.0, 0.0};
+            float64x2_t acc0[4], acc1[4];
+            for (uint32_t t = 0u; t < m; t++) {
+                acc0[t] = vdupq_n_f64(0.0);
+                acc1[t] = vdupq_n_f64(0.0);
+            }
+            uint32_t j = 0u;
+            for (; j + 4u <= n; j += 4u) {
+                const float32x4_t jv = vld1q_f32(ji + j);
+                const float64x2_t j0 = vcvt_f64_f32(vget_low_f32(jv));
+                const float64x2_t j1 = vcvt_high_f64_f32(jv);
+                for (uint32_t t = 0u; t < m; t++) {
+                    acc0[t] = vfmaq_f64(acc0[t], j0, vld1q_f64(sd[t] + j));
+                    acc1[t] = vfmaq_f64(acc1[t], j1, vld1q_f64(sd[t] + j + 2));
+                }
+            }
+            for (uint32_t t = 0u; t < m; t++) {
+                ts[t] = vaddvq_f64(vaddq_f64(acc0[t], acc1[t]));
+            }
+            for (; j < n; j++) {
+                const double jj = (double)ji[j];
+                for (uint32_t t = 0u; t < m; t++) ts[t] += jj * sd[t][j];
+            }
+            for (uint32_t t = 0u; t < m; t++) {
+                const double si = sd[t][i];
+                fp[t][i] = (float)(ts[t] - jii * si + hi);
+                eq[t] += si * ts[t];
+                el[t] += hi * si;
+            }
+        }
+    }
+    for (uint32_t t = 0u; t < m; t++) e_out[t] = -0.5 * eq[t] - el[t];
 }
 
 typedef struct pt_epoch_ctx {
@@ -772,80 +1076,318 @@ typedef struct pt_epoch_ctx {
     double *energies;
     double *mean_e_acc;
     const uint32_t *temp_of_rep;
+    const uint32_t *grp_rep;
+    const uint32_t *grp_off;
+    uint32_t n_grps;
+    _Atomic uint32_t next_grp;
 } pt_epoch_ctx;
+
+static inline void pt_update_fields_k(uint32_t n, uint32_t i, const float *jr,
+                                      uint32_t k, float *const *af,
+                                      const float *ad, const float *afi)
+{
+    if (k == 1u) {
+        float *f0 = af[0];
+        const float d0 = ad[0];
+        const float32x4_t vd0 = vdupq_n_f32(d0);
+        uint32_t j = 0u;
+        for (; j + 16u <= n; j += 16u) {
+            vst1q_f32(f0 + j, vfmaq_f32(vld1q_f32(f0 + j), vd0, vld1q_f32(jr + j)));
+            vst1q_f32(f0 + j + 4, vfmaq_f32(vld1q_f32(f0 + j + 4), vd0, vld1q_f32(jr + j + 4)));
+            vst1q_f32(f0 + j + 8, vfmaq_f32(vld1q_f32(f0 + j + 8), vd0, vld1q_f32(jr + j + 8)));
+            vst1q_f32(f0 + j + 12, vfmaq_f32(vld1q_f32(f0 + j + 12), vd0, vld1q_f32(jr + j + 12)));
+        }
+        for (; j + 4u <= n; j += 4u) {
+            vst1q_f32(f0 + j, vfmaq_f32(vld1q_f32(f0 + j), vd0, vld1q_f32(jr + j)));
+        }
+        for (; j < n; j++) f0[j] = fmaf(d0, jr[j], f0[j]);
+        f0[i] = afi[0];
+    } else if (k == 2u) {
+        float *f0 = af[0], *f1 = af[1];
+        const float d0 = ad[0], d1 = ad[1];
+        const float32x4_t vd0 = vdupq_n_f32(d0), vd1 = vdupq_n_f32(d1);
+        uint32_t j = 0u;
+        for (; j + 16u <= n; j += 16u) {
+            const float32x4_t j0 = vld1q_f32(jr + j);
+            const float32x4_t j1 = vld1q_f32(jr + j + 4);
+            const float32x4_t j2 = vld1q_f32(jr + j + 8);
+            const float32x4_t j3 = vld1q_f32(jr + j + 12);
+            vst1q_f32(f0 + j, vfmaq_f32(vld1q_f32(f0 + j), vd0, j0));
+            vst1q_f32(f0 + j + 4, vfmaq_f32(vld1q_f32(f0 + j + 4), vd0, j1));
+            vst1q_f32(f0 + j + 8, vfmaq_f32(vld1q_f32(f0 + j + 8), vd0, j2));
+            vst1q_f32(f0 + j + 12, vfmaq_f32(vld1q_f32(f0 + j + 12), vd0, j3));
+            vst1q_f32(f1 + j, vfmaq_f32(vld1q_f32(f1 + j), vd1, j0));
+            vst1q_f32(f1 + j + 4, vfmaq_f32(vld1q_f32(f1 + j + 4), vd1, j1));
+            vst1q_f32(f1 + j + 8, vfmaq_f32(vld1q_f32(f1 + j + 8), vd1, j2));
+            vst1q_f32(f1 + j + 12, vfmaq_f32(vld1q_f32(f1 + j + 12), vd1, j3));
+        }
+        for (; j + 4u <= n; j += 4u) {
+            const float32x4_t j0 = vld1q_f32(jr + j);
+            vst1q_f32(f0 + j, vfmaq_f32(vld1q_f32(f0 + j), vd0, j0));
+            vst1q_f32(f1 + j, vfmaq_f32(vld1q_f32(f1 + j), vd1, j0));
+        }
+        for (; j < n; j++) {
+            const float jv = jr[j];
+            f0[j] = fmaf(d0, jv, f0[j]);
+            f1[j] = fmaf(d1, jv, f1[j]);
+        }
+        f0[i] = afi[0];
+        f1[i] = afi[1];
+    } else if (k == 3u) {
+        float *f0 = af[0], *f1 = af[1], *f2 = af[2];
+        const float d0 = ad[0], d1 = ad[1], d2 = ad[2];
+        const float32x4_t vd0 = vdupq_n_f32(d0), vd1 = vdupq_n_f32(d1), vd2 = vdupq_n_f32(d2);
+        uint32_t j = 0u;
+        for (; j + 16u <= n; j += 16u) {
+            const float32x4_t j0 = vld1q_f32(jr + j);
+            const float32x4_t j1 = vld1q_f32(jr + j + 4);
+            const float32x4_t j2 = vld1q_f32(jr + j + 8);
+            const float32x4_t j3 = vld1q_f32(jr + j + 12);
+            vst1q_f32(f0 + j, vfmaq_f32(vld1q_f32(f0 + j), vd0, j0));
+            vst1q_f32(f0 + j + 4, vfmaq_f32(vld1q_f32(f0 + j + 4), vd0, j1));
+            vst1q_f32(f0 + j + 8, vfmaq_f32(vld1q_f32(f0 + j + 8), vd0, j2));
+            vst1q_f32(f0 + j + 12, vfmaq_f32(vld1q_f32(f0 + j + 12), vd0, j3));
+            vst1q_f32(f1 + j, vfmaq_f32(vld1q_f32(f1 + j), vd1, j0));
+            vst1q_f32(f1 + j + 4, vfmaq_f32(vld1q_f32(f1 + j + 4), vd1, j1));
+            vst1q_f32(f1 + j + 8, vfmaq_f32(vld1q_f32(f1 + j + 8), vd1, j2));
+            vst1q_f32(f1 + j + 12, vfmaq_f32(vld1q_f32(f1 + j + 12), vd1, j3));
+            vst1q_f32(f2 + j, vfmaq_f32(vld1q_f32(f2 + j), vd2, j0));
+            vst1q_f32(f2 + j + 4, vfmaq_f32(vld1q_f32(f2 + j + 4), vd2, j1));
+            vst1q_f32(f2 + j + 8, vfmaq_f32(vld1q_f32(f2 + j + 8), vd2, j2));
+            vst1q_f32(f2 + j + 12, vfmaq_f32(vld1q_f32(f2 + j + 12), vd2, j3));
+        }
+        for (; j + 4u <= n; j += 4u) {
+            const float32x4_t j0 = vld1q_f32(jr + j);
+            vst1q_f32(f0 + j, vfmaq_f32(vld1q_f32(f0 + j), vd0, j0));
+            vst1q_f32(f1 + j, vfmaq_f32(vld1q_f32(f1 + j), vd1, j0));
+            vst1q_f32(f2 + j, vfmaq_f32(vld1q_f32(f2 + j), vd2, j0));
+        }
+        for (; j < n; j++) {
+            const float jv = jr[j];
+            f0[j] = fmaf(d0, jv, f0[j]);
+            f1[j] = fmaf(d1, jv, f1[j]);
+            f2[j] = fmaf(d2, jv, f2[j]);
+        }
+        f0[i] = afi[0];
+        f1[i] = afi[1];
+        f2[i] = afi[2];
+    } else {
+        float *f0 = af[0], *f1 = af[1], *f2 = af[2], *f3 = af[3];
+        const float d0 = ad[0], d1 = ad[1], d2 = ad[2], d3 = ad[3];
+        const float32x4_t vd0 = vdupq_n_f32(d0), vd1 = vdupq_n_f32(d1);
+        const float32x4_t vd2 = vdupq_n_f32(d2), vd3 = vdupq_n_f32(d3);
+        uint32_t j = 0u;
+        for (; j + 16u <= n; j += 16u) {
+            const float32x4_t j0 = vld1q_f32(jr + j);
+            const float32x4_t j1 = vld1q_f32(jr + j + 4);
+            const float32x4_t j2 = vld1q_f32(jr + j + 8);
+            const float32x4_t j3 = vld1q_f32(jr + j + 12);
+            vst1q_f32(f0 + j, vfmaq_f32(vld1q_f32(f0 + j), vd0, j0));
+            vst1q_f32(f0 + j + 4, vfmaq_f32(vld1q_f32(f0 + j + 4), vd0, j1));
+            vst1q_f32(f0 + j + 8, vfmaq_f32(vld1q_f32(f0 + j + 8), vd0, j2));
+            vst1q_f32(f0 + j + 12, vfmaq_f32(vld1q_f32(f0 + j + 12), vd0, j3));
+            vst1q_f32(f1 + j, vfmaq_f32(vld1q_f32(f1 + j), vd1, j0));
+            vst1q_f32(f1 + j + 4, vfmaq_f32(vld1q_f32(f1 + j + 4), vd1, j1));
+            vst1q_f32(f1 + j + 8, vfmaq_f32(vld1q_f32(f1 + j + 8), vd1, j2));
+            vst1q_f32(f1 + j + 12, vfmaq_f32(vld1q_f32(f1 + j + 12), vd1, j3));
+            vst1q_f32(f2 + j, vfmaq_f32(vld1q_f32(f2 + j), vd2, j0));
+            vst1q_f32(f2 + j + 4, vfmaq_f32(vld1q_f32(f2 + j + 4), vd2, j1));
+            vst1q_f32(f2 + j + 8, vfmaq_f32(vld1q_f32(f2 + j + 8), vd2, j2));
+            vst1q_f32(f2 + j + 12, vfmaq_f32(vld1q_f32(f2 + j + 12), vd2, j3));
+            vst1q_f32(f3 + j, vfmaq_f32(vld1q_f32(f3 + j), vd3, j0));
+            vst1q_f32(f3 + j + 4, vfmaq_f32(vld1q_f32(f3 + j + 4), vd3, j1));
+            vst1q_f32(f3 + j + 8, vfmaq_f32(vld1q_f32(f3 + j + 8), vd3, j2));
+            vst1q_f32(f3 + j + 12, vfmaq_f32(vld1q_f32(f3 + j + 12), vd3, j3));
+        }
+        for (; j + 4u <= n; j += 4u) {
+            const float32x4_t j0 = vld1q_f32(jr + j);
+            vst1q_f32(f0 + j, vfmaq_f32(vld1q_f32(f0 + j), vd0, j0));
+            vst1q_f32(f1 + j, vfmaq_f32(vld1q_f32(f1 + j), vd1, j0));
+            vst1q_f32(f2 + j, vfmaq_f32(vld1q_f32(f2 + j), vd2, j0));
+            vst1q_f32(f3 + j, vfmaq_f32(vld1q_f32(f3 + j), vd3, j0));
+        }
+        for (; j < n; j++) {
+            const float jv = jr[j];
+            f0[j] = fmaf(d0, jv, f0[j]);
+            f1[j] = fmaf(d1, jv, f1[j]);
+            f2[j] = fmaf(d2, jv, f2[j]);
+            f3[j] = fmaf(d3, jv, f3[j]);
+        }
+        f0[i] = afi[0];
+        f1[i] = afi[1];
+        f2[i] = afi[2];
+        f3[i] = afi[3];
+    }
+}
 
 static void pt_epoch_part(void *vctx, uint32_t idx, uint32_t chunks)
 {
-    const pt_epoch_ctx *c = (const pt_epoch_ctx *)vctx;
-    const uint32_t n = c->n, rc = c->r_cnt;
-    const uint32_t j0 = (uint32_t)((uint64_t)rc * idx / chunks);
-    const uint32_t j1 = (uint32_t)((uint64_t)rc * (idx + 1u) / chunks);
-    for (uint32_t loc = j0; loc < j1; loc++) {
-        const uint32_t r = c->r0 + loc;
-        int8_t *s = c->spins + (size_t)r * n;
-        float *f = c->h_loc + (size_t)r * n;
-        double e_cur = c->energies[r];
-        const double beta = c->beta_of_rep[r];
-        const uint32_t tslot = c->temp_of_rep[r];
-        double acc_mean = 0.0;
+    (void)idx;
+    (void)chunks;
+    pt_epoch_ctx *c = (pt_epoch_ctx *)vctx;
+    const uint32_t n = c->n;
+    const int se = c->scale_exp;
+
+    for (;;) {
+        const uint32_t gi =
+            atomic_fetch_add_explicit(&c->next_grp, 1u, memory_order_relaxed);
+        if (gi >= c->n_grps) break;
+        const uint32_t g0 = c->grp_off[gi];
+        const uint32_t m = c->grp_off[gi + 1u] - g0;
+        uint32_t rv[4];
+        int8_t *sp[4];
+        float *fp[4];
+        double ev[4], bv[4], acc_m[4];
+        float bvf[4];
+        uint32_t ts[4];
+        for (uint32_t t = 0u; t < m; t++) {
+            const uint32_t r = c->grp_rep[g0 + t];
+            rv[t] = r;
+            sp[t] = c->spins + (size_t)r * n;
+            fp[t] = c->h_loc + (size_t)r * n;
+            ev[t] = c->energies[r];
+            bv[t] = c->beta_of_rep[r];
+            bvf[t] = (float)bv[t];
+            ts[t] = c->temp_of_rep[r];
+            acc_m[t] = 0.0;
+        }
 
         for (uint32_t sw = 0u; sw < c->n_sweeps; sw++) {
             const uint32_t gsw = c->sweep_base + sw;
-            for (uint32_t i = 0u; i < n; i++) {
-                const int8_t si = s[i];
-                const float dE = 2.0f * (float)si * f[i];
-                int accept = 0;
-                if (dE <= 0.0f) {
-                    accept = 1;
-                } else {
-                    const double x = ldexp(beta * (double)dE, c->scale_exp);
-                    if (x < 88.0) {
-                        uint32_t rw[4];
-                        philox4x32_10(i >> 2, r, gsw, 0x50543031u, c->k0, c->k1,
-                                      rw);
-                        const float u = u32_to_u01(rw[i & 3u]);
-                        if ((double)u < exp(-x)) accept = 1;
+            for (uint32_t i0 = 0u; i0 < n; i0 += 4u) {
+                uint32_t rw[4][4];
+                uint8_t have_rng[4] = {0u, 0u, 0u, 0u};
+                const uint32_t qlim = (i0 + 4u <= n) ? 4u : (n - i0);
+                for (uint32_t q = 0u; q < qlim; q++) {
+                    const uint32_t i = i0 + q;
+                    float *af[4];
+                    float ad[4], afi[4];
+                    uint32_t k = 0u;
+                    for (uint32_t t = 0u; t < m; t++) {
+                        const int8_t si = sp[t][i];
+                        const float fi = fp[t][i];
+                        const float dE = 2.0f * (float)si * fi;
+                        int accept = 0;
+                        if (dE <= 0.0f) {
+                            accept = 1;
+                        } else {
+                            const float xf =
+                                (se == 0)
+                                    ? (bvf[t] * dE)
+                                    : (float)ldexp(bv[t] * (double)dE, se);
+                            if (xf < 88.0f) {
+                                if (!have_rng[t]) {
+                                    philox4x32_10(i0 >> 2, rv[t], gsw,
+                                                  0x50543031u, c->k0, c->k1,
+                                                  rw[t]);
+                                    have_rng[t] = 1u;
+                                }
+                                const float u = u32_to_u01(rw[t][q]);
+                                if (u < expf(-xf)) accept = 1;
+                            }
+                        }
+                        if (accept) {
+                            const int8_t sn = (int8_t)(-si);
+                            sp[t][i] = sn;
+                            ev[t] += (double)dE;
+                            af[k] = fp[t];
+                            ad[k] = 2.0f * (float)sn;
+                            afi[k] = fi;
+                            k++;
+                        }
                     }
-                }
-                if (accept) {
-                    const int8_t sn = (int8_t)(-si);
-                    s[i] = sn;
-                    e_cur += (double)dE;
-                    const float delta = 2.0f * (float)sn;
-                    const float fi_save = f[i];
-                    const float *jr = c->J_s + (size_t)i * n;
-                    const float32x4_t vd = vdupq_n_f32(delta);
-                    uint32_t j = 0u;
-                    for (; j + 16u <= n; j += 16u) {
-                        vst1q_f32(f + j,
-                                  vfmaq_f32(vld1q_f32(f + j), vd,
-                                            vld1q_f32(jr + j)));
-                        vst1q_f32(f + j + 4,
-                                  vfmaq_f32(vld1q_f32(f + j + 4), vd,
-                                            vld1q_f32(jr + j + 4)));
-                        vst1q_f32(f + j + 8,
-                                  vfmaq_f32(vld1q_f32(f + j + 8), vd,
-                                            vld1q_f32(jr + j + 8)));
-                        vst1q_f32(f + j + 12,
-                                  vfmaq_f32(vld1q_f32(f + j + 12), vd,
-                                            vld1q_f32(jr + j + 12)));
+                    if (k > 0u) {
+                        pt_update_fields_k(n, i, c->J_s + (size_t)i * n, k, af,
+                                           ad, afi);
                     }
-                    for (; j + 4u <= n; j += 4u) {
-                        vst1q_f32(f + j,
-                                  vfmaq_f32(vld1q_f32(f + j), vd,
-                                            vld1q_f32(jr + j)));
-                    }
-                    for (; j < n; j++) f[j] = fmaf(delta, jr[j], f[j]);
-                    f[i] = fi_save;
                 }
             }
             if (((gsw + 1u) & 63u) == 0u) {
-                pt_recompute_fields(n, c->J_s, c->h_s, s, f, &e_cur);
+                pt_recompute_fields_batch(n, c->J_s, c->h_s, m, sp, fp, ev);
             }
-            acc_mean += e_cur;
+            for (uint32_t t = 0u; t < m; t++) acc_m[t] += ev[t];
         }
-        c->energies[r] = e_cur;
-        if (c->mean_e_acc != NULL) c->mean_e_acc[tslot] += acc_mean;
+        for (uint32_t t = 0u; t < m; t++) {
+            c->energies[rv[t]] = ev[t];
+            if (c->mean_e_acc != NULL) c->mean_e_acc[ts[t]] += acc_m[t];
+        }
+    }
+}
+
+typedef struct pt_init_ctx {
+    uint32_t n;
+    uint32_t r0;
+    uint32_t rc;
+    uint32_t k0;
+    uint32_t k1;
+    const float *J_s;
+    const float *h_s;
+    const int8_t *init_spins;
+    int8_t *spins;
+    float *h_loc;
+    double *energies;
+} pt_init_ctx;
+
+static void pt_init_part(void *vctx, uint32_t idx, uint32_t chunks)
+{
+    const pt_init_ctx *c = (const pt_init_ctx *)vctx;
+    const uint32_t n = c->n, rc = c->rc;
+    const uint32_t j0 = (uint32_t)((uint64_t)rc * idx / chunks);
+    const uint32_t j1 = (uint32_t)((uint64_t)rc * (idx + 1u) / chunks);
+    for (uint32_t loc = j0; loc < j1; ) {
+        const uint32_t m = (j1 - loc >= 4u) ? 4u : (j1 - loc);
+        int8_t *sp[4];
+        float *fp[4];
+        double ev[4];
+        for (uint32_t t = 0u; t < m; t++) {
+            const uint32_t r = c->r0 + loc + t;
+            int8_t *s = c->spins + (size_t)r * n;
+            sp[t] = s;
+            fp[t] = c->h_loc + (size_t)r * n;
+            if (c->init_spins != NULL) {
+                memcpy(s, c->init_spins + (size_t)r * n, n);
+            } else {
+                for (uint32_t i = 0u; i < n; i += 4u) {
+                    uint32_t rw[4];
+                    philox4x32_10(i >> 2, r, 0u, 0x5054494Eu, c->k0, c->k1, rw);
+                    for (uint32_t q = 0u; q < 4u && i + q < n; q++) {
+                        s[i + q] = (rw[q] & 1u) ? (int8_t)1 : (int8_t)-1;
+                    }
+                }
+            }
+        }
+        pt_recompute_fields_batch(n, c->J_s, c->h_s, m, sp, fp, ev);
+        for (uint32_t t = 0u; t < m; t++) {
+            c->energies[c->r0 + loc + t] = ev[t];
+        }
+        loc += m;
+    }
+}
+
+static void pt_init_range_mt(uint32_t n, uint64_t seed, const float *J_s,
+                             const float *h_s, const int8_t *init_spins,
+                             uint32_t r0, uint32_t r1, int8_t *spins,
+                             float *h_loc, double *energies, uint32_t threads)
+{
+    if (r1 <= r0) return;
+    const uint32_t rc = r1 - r0;
+    pt_init_ctx ctx = {n,
+                       r0,
+                       rc,
+                       (uint32_t)(seed & 0xFFFFFFFFull),
+                       (uint32_t)(seed >> 32),
+                       J_s,
+                       h_s,
+                       init_spins,
+                       spins,
+                       h_loc,
+                       energies};
+    const uint32_t chunks = threads > 1u ? (rc < threads ? rc : threads) : 1u;
+    if (chunks > 1u && (uint64_t)n * n * rc >= 65536ull) {
+        bm_pool_run(pt_init_part, &ctx, threads,
+                    chunks <= BM_POOL_MAX_CHUNKS ? chunks : BM_POOL_MAX_CHUNKS);
+    } else {
+        pt_init_part(&ctx, 0u, 1u);
     }
 }
 
@@ -855,24 +1397,11 @@ HIDDEN void bm_comb_cpu_pt_init_range(uint32_t n, uint64_t seed,
                                       uint32_t r1, int8_t *spins, float *h_loc,
                                       double *energies)
 {
-    const uint32_t k0 = (uint32_t)(seed & 0xFFFFFFFFull);
-    const uint32_t k1 = (uint32_t)(seed >> 32);
-    for (uint32_t r = r0; r < r1; r++) {
-        int8_t *s = spins + (size_t)r * n;
-        if (init_spins != NULL) {
-            memcpy(s, init_spins + (size_t)r * n, n);
-        } else {
-            for (uint32_t i = 0u; i < n; i += 4u) {
-                uint32_t rw[4];
-                philox4x32_10(i >> 2, r, 0u, 0x5054494Eu, k0, k1, rw);
-                for (uint32_t q = 0u; q < 4u && i + q < n; q++) {
-                    s[i + q] = (rw[q] & 1u) ? (int8_t)1 : (int8_t)-1;
-                }
-            }
-        }
-        pt_recompute_fields(n, J_s, h_s, s, h_loc + (size_t)r * n,
-                            &energies[r]);
-    }
+    if (r1 <= r0) return;
+    const uint64_t work = (uint64_t)n * n * (r1 - r0);
+    const uint32_t nt = resolve_threads(NULL, work);
+    pt_init_range_mt(n, seed, J_s, h_s, init_spins, r0, r1, spins, h_loc,
+                     energies, nt);
 }
 
 HIDDEN void bm_comb_cpu_pt_epoch_range(
@@ -886,18 +1415,61 @@ HIDDEN void bm_comb_cpu_pt_epoch_range(
     const uint32_t rc = r1 - r0;
     const uint32_t k0 = (uint32_t)(seed & 0xFFFFFFFFull);
     const uint32_t k1 = (uint32_t)(seed >> 32);
-    pt_epoch_ctx ctx = {n,          r0,        rc,         sweep_base,
-                        n_sweeps,   scale_exp, k0,         k1,
-                        J_s,        h_s,       beta_of_rep, spins,
-                        h_loc,      energies,  mean_e_acc, temp_of_rep};
+
+    // Order replicas hottest-first (lowest beta first) so dynamic work-stealing
+    // dispatches high-acceptance replicas first and eliminates tail stragglers.
+    uint32_t rep_stk[256], off_stk[257];
+    uint32_t *grp_rep =
+        rc <= 256u ? rep_stk : (uint32_t *)malloc((size_t)rc * sizeof(uint32_t));
+    uint32_t *grp_off =
+        rc <= 256u ? off_stk
+                   : (uint32_t *)malloc(((size_t)rc + 1u) * sizeof(uint32_t));
+    if (grp_rep == NULL || grp_off == NULL) {
+        if (grp_rep != rep_stk) free(grp_rep);
+        if (grp_off != off_stk) free(grp_off);
+        return;
+    }
+    for (uint32_t i = 0u; i < rc; i++) grp_rep[i] = r0 + i;
+    // Insertion sort by beta_of_rep (rc is typically <= 128; O(rc^2) < 1 us).
+    if (rc <= 256u) {
+        for (uint32_t i = 1u; i < rc; i++) {
+            const uint32_t key = grp_rep[i];
+            const double kb = beta_of_rep[key];
+            uint32_t j = i;
+            while (j > 0u && beta_of_rep[grp_rep[j - 1u]] > kb) {
+                grp_rep[j] = grp_rep[j - 1u];
+                j--;
+            }
+            grp_rep[j] = key;
+        }
+    }
+    // Partition into lockstep groups: use pairs (size 2) when rc <= 40 to keep
+    // all 10 P-cores balanced, quads (size 4) when rc > 40 for 4x J row reuse.
+    uint32_t n_grps = 0u, pos = 0u;
+    const uint32_t hot_pair_lim =
+        (threads > 1u && rc > 8u && rc <= 40u) ? rc : 0u;
+    while (pos < rc) {
+        grp_off[n_grps++] = pos;
+        const uint32_t gsz = (pos < hot_pair_lim) ? 2u : 4u;
+        pos += (rc - pos < gsz) ? (rc - pos) : gsz;
+    }
+    grp_off[n_grps] = rc;
+
+    pt_epoch_ctx ctx = {n,           r0,        rc,          sweep_base,
+                        n_sweeps,    scale_exp, k0,          k1,
+                        J_s,         h_s,       beta_of_rep, spins,
+                        h_loc,       energies,  mean_e_acc,  temp_of_rep,
+                        grp_rep,     grp_off,   n_grps,      0u};
     const uint32_t chunks =
-        threads > 1u ? (rc < threads * 2u ? rc : threads * 2u) : 1u;
-    if (threads > 1u && rc >= 2u) {
+        threads > 1u ? (n_grps < threads ? n_grps : threads) : 1u;
+    if (chunks > 1u) {
         bm_pool_run(pt_epoch_part, &ctx, threads,
                     chunks <= BM_POOL_MAX_CHUNKS ? chunks : BM_POOL_MAX_CHUNKS);
     } else {
         pt_epoch_part(&ctx, 0u, 1u);
     }
+    if (grp_rep != rep_stk) free(grp_rep);
+    if (grp_off != off_stk) free(grp_off);
 }
 
 HIDDEN void bm_comb_pt_swap_step(uint32_t R, uint64_t seed, uint32_t swap_idx,
@@ -931,6 +1503,60 @@ HIDDEN void bm_comb_pt_swap_step(uint32_t R, uint64_t seed, uint32_t swap_idx,
             beta_of_rep[r0] = betas[t + 1u];
             beta_of_rep[r1] = betas[t];
         }
+    }
+}
+
+typedef struct pt_fin_ctx {
+    uint32_t n;
+    uint32_t R;
+    uint32_t sweeps;
+    int scale_exp;
+    const float *J_s;
+    const float *h_s;
+    const uint32_t *rep_of_temp;
+    int8_t *spins;
+    float *h_loc;
+    const double *mean_acc;
+    int8_t *spins_out;
+    float *energies_out;
+    float *mean_energies_out;
+    _Atomic uint32_t nonfin;
+} pt_fin_ctx;
+
+static void pt_finalize_part(void *vctx, uint32_t idx, uint32_t chunks)
+{
+    pt_fin_ctx *c = (pt_fin_ctx *)vctx;
+    const uint32_t n = c->n, R = c->R;
+    const uint32_t t0 = (uint32_t)((uint64_t)R * idx / chunks);
+    const uint32_t t1 = (uint32_t)((uint64_t)R * (idx + 1u) / chunks);
+    uint32_t nf = 0u;
+    for (uint32_t t = t0; t < t1; ) {
+        const uint32_t m = (t1 - t >= 4u) ? 4u : (t1 - t);
+        int8_t *sp[4];
+        float *fp[4];
+        double ev[4];
+        for (uint32_t q = 0u; q < m; q++) {
+            const uint32_t r = c->rep_of_temp[t + q];
+            sp[q] = c->spins + (size_t)r * n;
+            fp[q] = c->h_loc + (size_t)r * n;
+            memcpy(c->spins_out + (size_t)(t + q) * n, sp[q], n);
+        }
+        pt_recompute_fields_batch(n, c->J_s, c->h_s, m, sp, fp, ev);
+        for (uint32_t q = 0u; q < m; q++) {
+            const float ef = (float)ldexp(ev[q], c->scale_exp);
+            c->energies_out[t + q] = ef;
+            if (!isfinite(ef)) nf = 1u;
+            if (c->mean_energies_out != NULL) {
+                const float mf = (float)ldexp(
+                    c->mean_acc[t + q] / (double)c->sweeps, c->scale_exp);
+                c->mean_energies_out[t + q] = mf;
+                if (!isfinite(mf)) nf = 1u;
+            }
+        }
+        t += m;
+    }
+    if (nf != 0u) {
+        atomic_store_explicit(&c->nonfin, 1u, memory_order_relaxed);
     }
 }
 
@@ -969,55 +1595,50 @@ bm_status bm_cpu_comb_pt_f32(const bm_comb_pt_desc *desc, const float *J,
     if (check_ptr_overlaps(outs, 5u, ins, 3u)) return BM_ERR_ARG;
 
     // Validate J, h finiteness FIRST (NONFINITE strictly outranks RANGE).
-    float *J_s = (float *)malloc((size_t)j_bytes);
-    float *h_s = h != NULL ? (float *)malloc((size_t)h_bytes) : NULL;
-    if (J_s == NULL || (h != NULL && h_s == NULL)) {
-        free(J_s);
-        free(h_s);
-        return BM_ERR_MEMORY;
-    }
+    const float *J_s = NULL, *h_s = NULL;
+    float *J_own = NULL, *h_own = NULL;
     int scale_exp = 0;
     float dummy_c0 = 0.0f;
-    st = bm_comb_sb_scale_inputs(n, J, h, 0.0f, J_s, h_s, &scale_exp,
-                                 &dummy_c0);
-    if (st != BM_OK) {
-        free(J_s);
-        free(h_s);
-        return st;
-    }
+    st = bm_comb_sb_prepare_inputs(n, J, h, 0.0f, 0, &J_s, &h_s, &J_own, &h_own,
+                                   &scale_exp, &dummy_c0);
+    if (st != BM_OK) return st;
     if (init_spins != NULL) {
         for (uint64_t k = 0ull; k < sp_bytes; k++) {
             if (init_spins[k] != (int8_t)-1 && init_spins[k] != (int8_t)1) {
-                free(J_s);
-                free(h_s);
+                free(J_own);
+                free(h_own);
                 return BM_ERR_RANGE;
             }
         }
     }
 
-    int8_t *spins = (int8_t *)malloc((size_t)sp_bytes);
-    float *h_loc = (float *)malloc((size_t)sp_bytes * sizeof(float));
-    double *betas = (double *)malloc((size_t)R * sizeof(double));
-    double *beta_of_rep = (double *)malloc((size_t)R * sizeof(double));
-    double *energies = (double *)malloc((size_t)R * sizeof(double));
-    double *mean_acc = (double *)calloc((size_t)R, sizeof(double));
-    uint32_t *rep_of_temp = (uint32_t *)malloc((size_t)R * sizeof(uint32_t));
-    uint32_t *temp_of_rep = (uint32_t *)malloc((size_t)R * sizeof(uint32_t));
-    if (spins == NULL || h_loc == NULL || betas == NULL ||
-        beta_of_rep == NULL || energies == NULL || mean_acc == NULL ||
-        rep_of_temp == NULL || temp_of_rep == NULL) {
-        free(J_s);
-        free(h_s);
-        free(spins);
-        free(h_loc);
-        free(betas);
-        free(beta_of_rep);
-        free(energies);
-        free(mean_acc);
-        free(rep_of_temp);
-        free(temp_of_rep);
+    const size_t s_sp = align64((size_t)sp_bytes);
+    const size_t s_hl = align64((size_t)sp_bytes * sizeof(float));
+    const size_t s_d = align64((size_t)R * sizeof(double));
+    const size_t s_u = align64((size_t)R * sizeof(uint32_t));
+    const size_t need = s_sp + s_hl + 4u * s_d + 2u * s_u;
+    uint8_t *fb = NULL;
+    uint8_t *mem = comb_tls_get(need, &fb);
+    if (mem == NULL) {
+        free(J_own);
+        free(h_own);
         return BM_ERR_MEMORY;
     }
+    int8_t *spins = (int8_t *)(void *)mem;
+    float *h_loc = (float *)(void *)(mem + s_sp);
+    double *betas = (double *)(void *)(mem + s_sp + s_hl);
+    double *beta_of_rep = (double *)(void *)(mem + s_sp + s_hl + s_d);
+    double *energies = (double *)(void *)(mem + s_sp + s_hl + 2u * s_d);
+    double *mean_acc = (double *)(void *)(mem + s_sp + s_hl + 3u * s_d);
+    uint32_t *rep_of_temp = (uint32_t *)(void *)(mem + s_sp + s_hl + 4u * s_d);
+    uint32_t *temp_of_rep =
+        (uint32_t *)(void *)(mem + s_sp + s_hl + 4u * s_d + s_u);
+    memset(mean_acc, 0, (size_t)R * sizeof(double));
+
+    const uint32_t sw_int =
+        desc->swap_interval == 0u ? 1u : desc->swap_interval;
+    const uint64_t work = (uint64_t)n * n * R * desc->sweeps;
+    const uint32_t nt = resolve_threads(params, work);
 
     pt_build_ladder(R, desc->beta_min, desc->beta_max, betas);
     for (uint32_t r = 0u; r < R; r++) {
@@ -1025,13 +1646,8 @@ bm_status bm_cpu_comb_pt_f32(const bm_comb_pt_desc *desc, const float *J,
         temp_of_rep[r] = r;
         beta_of_rep[r] = betas[r];
     }
-    bm_comb_cpu_pt_init_range(n, desc->seed, J_s, h_s, init_spins, 0u, R, spins,
-                              h_loc, energies);
-
-    const uint32_t sw_int =
-        desc->swap_interval == 0u ? 1u : desc->swap_interval;
-    const uint64_t work = (uint64_t)n * n * R * desc->sweeps;
-    const uint32_t nt = resolve_threads(params, work);
+    pt_init_range_mt(n, desc->seed, J_s, h_s, init_spins, 0u, R, spins, h_loc,
+                     energies, nt);
 
     uint32_t sw = 0u, swap_idx = 0u;
     while (sw < desc->sweeps) {
@@ -1039,7 +1655,9 @@ bm_status bm_cpu_comb_pt_f32(const bm_comb_pt_desc *desc, const float *J,
             (desc->sweeps - sw < sw_int) ? (desc->sweeps - sw) : sw_int;
         bm_comb_cpu_pt_epoch_range(n, desc->seed, scale_exp, J_s, h_s,
                                    beta_of_rep, temp_of_rep, 0u, R, sw, step,
-                                   spins, h_loc, energies, mean_acc, nt);
+                                   spins, h_loc, energies,
+                                   mean_energies_out != NULL ? mean_acc : NULL,
+                                   nt);
         sw += step;
         if (sw < desc->sweeps && sw_int <= desc->sweeps) {
             bm_comb_pt_swap_step(R, desc->seed, swap_idx++, scale_exp, betas,
@@ -1048,42 +1666,35 @@ bm_status bm_cpu_comb_pt_f32(const bm_comb_pt_desc *desc, const float *J,
         }
     }
 
-    // Recompute exact final energy in temperature order 0 .. R-1.
-    bm_status out_st = BM_OK;
+    // Recompute exact final energy in temperature order 0 .. R-1 in parallel.
+    pt_fin_ctx fctx = {n,          R,          desc->sweeps,      scale_exp,
+                       J_s,        h_s,        rep_of_temp,       spins,
+                       h_loc,      mean_acc,   spins_out,         energies_out,
+                       mean_energies_out,      0u};
+    const uint32_t fchunks = nt > 1u ? (R < nt ? R : nt) : 1u;
+    if (fchunks > 1u && (uint64_t)n * n * R >= 65536ull) {
+        bm_pool_run(pt_finalize_part, &fctx, nt,
+                    fchunks <= BM_POOL_MAX_CHUNKS ? fchunks : BM_POOL_MAX_CHUNKS);
+    } else {
+        pt_finalize_part(&fctx, 0u, 1u);
+    }
+    const bm_status out_st =
+        atomic_load_explicit(&fctx.nonfin, memory_order_relaxed) != 0u
+            ? BM_ERR_NONFINITE
+            : BM_OK;
+    free(J_own);
+    free(h_own);
+    free(fb);
+    if (out_st != BM_OK) return out_st;
+
     uint32_t best_idx = 0u;
-    float best_e = INFINITY;
-    for (uint32_t t = 0u; t < R; t++) {
-        const uint32_t r = rep_of_temp[t];
-        const int8_t *sr = spins + (size_t)r * n;
-        memcpy(spins_out + (size_t)t * n, sr, n);
-        double e_exact = 0.0;
-        pt_recompute_fields(n, J_s, h_s, sr, h_loc + (size_t)r * n, &e_exact);
-        const float ef = (float)ldexp(e_exact, scale_exp);
-        energies_out[t] = ef;
-        if (!isfinite(ef)) out_st = BM_ERR_NONFINITE;
-        if (mean_energies_out != NULL) {
-            const float mf =
-                (float)ldexp(mean_acc[t] / (double)desc->sweeps, scale_exp);
-            mean_energies_out[t] = mf;
-            if (!isfinite(mf)) out_st = BM_ERR_NONFINITE;
-        }
-        if (t == 0u || ef < best_e) {
-            best_e = ef;
+    float best_e = energies_out[0];
+    for (uint32_t t = 1u; t < R; t++) {
+        if (energies_out[t] < best_e) {
+            best_e = energies_out[t];
             best_idx = t;
         }
     }
-
-    free(J_s);
-    free(h_s);
-    free(spins);
-    free(h_loc);
-    free(betas);
-    free(beta_of_rep);
-    free(energies);
-    free(mean_acc);
-    free(rep_of_temp);
-    free(temp_of_rep);
-    if (out_st != BM_OK) return out_st;
 
     if (best_energy_out != NULL) *best_energy_out = best_e;
     if (best_spins_out != NULL) {
