@@ -333,7 +333,7 @@ if(NOT CMAKE_C_FLAGS MATCHES "-fsanitize" AND NOT BM_SANITIZE)
             $<TARGET_FILE:test_coding> $<TARGET_FILE:test_dss>
             $<TARGET_FILE:test_hom> $<TARGET_FILE:test_pbr>
             $<TARGET_FILE:test_comb> $<TARGET_FILE:test_dem>
-            $<TARGET_FILE:test_poly>)
+            $<TARGET_FILE:test_poly> $<TARGET_FILE:test_cad>)
   set_tests_properties(sme_streaming_only PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 # The listings under tests/sme say the check itself works: it must reject SVE
@@ -2252,3 +2252,28 @@ target_link_libraries(test_poly PRIVATE
   "-framework Foundation")
 add_test(NAME poly_hw COMMAND test_poly hw)
 set_tests_properties(poly_hw PROPERTIES LABELS hw TIMEOUT 300)
+
+# test_cad checks NURBS/B-spline CAD geometry and CSG solid modeling:
+# Cox-de Boor partition of unity and pure-double curve/surface derivative and
+# curvature parity across degrees 1..7, Boehm knot-insertion invariance, exact
+# rational circle/helix/sphere/torus differential geometry and Gauss-Bonnet
+# integrals, chordal-error adaptive tessellation with watertightness and exact
+# area/volume convergence, KKT-orthogonal and globally optimal Newton closest-
+# point projection, analytical Ray-Sphere and quartic Ray-Torus intersection
+# with -Inf-safe slab culling, CSG SDF and watertight Marching Cubes closed-
+# manifold Euler characteristic and O(h^2) volume convergence, 1e-18f/1e18f
+# dynamic range, NONFINITE > RANGE status priority, and 4-thread CPU TSan
+# stress (non-hw); cad_hw verifies Metal GPU, AUTO, CPU, and HETERO parity
+# across all six operations, strict MTLStorageModePrivate matrices, extreme
+# 0.01/0.5/0.99 HETERO splits and 66-call steady info==NULL recalibration,
+# single-CB 6-op composable _encode chaining at off4=4u between 0xA5 guard
+# canaries plus 10 in-flight CBs and pre-encoder error atomicity, and 4-caller
+# shared-handle GPU/HETERO TSan stress.
+bm_add_test(test_cad SOURCES test_cad.m)
+target_compile_options(test_cad PRIVATE
+  $<$<COMPILE_LANGUAGE:OBJC>:-fobjc-arc>)
+target_link_libraries(test_cad PRIVATE
+  "-framework Metal"
+  "-framework Foundation")
+add_test(NAME cad_hw COMMAND test_cad hw)
+set_tests_properties(cad_hw PROPERTIES LABELS hw TIMEOUT 600)
