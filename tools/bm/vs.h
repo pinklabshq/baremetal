@@ -926,4 +926,15 @@ bm_status vs_pbr_prepare(const vs_request *request, vs_pair *pair,
 bm_status vs_comb_prepare(const vs_request *request, vs_pair *pair,
                           char *message, size_t message_size);
 
+// Whole-machine baremetal Discrete Element Method (DEM) granular physics cases
+// (GPU deterministic 3D spatial-hash broad-phase, HETERO Hertz-Mindlin-Tsuji +
+// Coulomb tangential history + rolling-resistance contact forces & torques,
+// single-CB GPU multi-substep Velocity-Verlet + drum/silo walls, HETERO batched
+// granular ensembles, HETERO multi-sphere rigid clump quaternion dynamics, and
+// HETERO Love-Weber Cauchy stress, fabric tensor, coordination & granular
+// temperature diagnostics) raced against Apple MPSGraph (exL1/exL0/L1/L0 + .ev),
+// 10-core Accelerate vDSP, and zero-malloc 10-core GCD baselines.
+bm_status vs_dem_prepare(const vs_request *request, vs_pair *pair,
+                         char *message, size_t message_size);
+
 #endif

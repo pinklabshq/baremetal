@@ -630,6 +630,12 @@ typedef struct vs_case {
 #define COMB_LAP_SIZES "32x4096 64x2048 128x512 256x128"
 #define COMB_SAT_SIZES "256x1090x256 512x2180x256 1024x4360x256 2048x8720x128"
 #define COMB_MF_SIZES "16384x1 65536x1 262144x1 4096x32"
+#define DEM_BROADPHASE_SIZES "65536 262144 1048576 2097152"
+#define DEM_FORCES_SIZES "65536 262144 524288 1048576"
+#define DEM_STEP_SIZES "65536x8 131072x8 262144x8 524288x8"
+#define DEM_STEP_BATCH_SIZES "16384x16x8 32768x16x8 65536x8x8 131072x8x8"
+#define DEM_CLUMP_STEP_SIZES "8192x4x8 16384x4x8 32768x4x8 65536x4x8"
+#define DEM_DIAGNOSTICS_SIZES "65536 262144 524288 1048576"
 
 // One line per case. A case on another device brings its own prepare.
 static const vs_case cases[] = {
@@ -3457,6 +3463,38 @@ static const vs_case cases[] = {
      "fastest passing of zero-malloc 10-core GCD Dinic and HLPP Push-Relabel",
      "bm_gpu_comb_maxflow_f32 (Metal wavefront Push-Relabel + parallel BFS)",
      COMB_MF_SIZES, "1024x1", vs_comb_prepare},
+    // Whole-machine baremetal Discrete Element Method (DEM) granular physics
+    // engine (3D spatial-hash broad-phase, Hertz-Mindlin-Tsuji + Coulomb
+    // tangential history + rolling-resistance forces, single-CB multi-substep
+    // Velocity-Verlet, batched ensembles, multi-sphere rigid clump symplectic
+    // quaternion dynamics, and Love-Weber Cauchy stress / fabric / granular
+    // temperature diagnostics) raced against Apple MPSGraph (exL1/exL0/L1/L0
+    // + .ev), 10-core Accelerate vDSP, and zero-malloc 10-core GCD baselines.
+    {"gpu.dem.broadphase.f32",
+     "zero-malloc 10-core GCD 3D spatial-hash & sorted pair list",
+     "bm_gpu_dem_broadphase_f32 (single-CB Metal CSR cells + sorted pairs)",
+     DEM_BROADPHASE_SIZES, "65536", vs_dem_prepare},
+    {"dem.hetero.forces.f32",
+     "zero-malloc 10-core GCD Hertz-Mindlin-Tsuji + Coulomb history + CDT",
+     "bm_gpu_dem_forces_f32 (HETERO Metal + 10-core NEON Hertz-Mindlin)",
+     DEM_FORCES_SIZES, "65536", vs_dem_prepare},
+    {"gpu.dem.step.f32",
+     "zero-malloc 10-core GCD multi-substep Velocity-Verlet + walls",
+     "bm_gpu_dem_step_f32 (single-CB Metal K-substep Velocity-Verlet)",
+     DEM_STEP_SIZES, "16384x4", vs_dem_prepare},
+    {"dem.hetero.step_batch.f32",
+     "zero-malloc 10-core GCD batched multi-substep Velocity-Verlet",
+     "bm_gpu_dem_step_f32 (HETERO Metal + 10-core NEON batched ensembles)",
+     DEM_STEP_BATCH_SIZES, "4096x4x4", vs_dem_prepare},
+    {"dem.hetero.clump_step.f32",
+     "zero-malloc 10-core GCD multi-sphere rigid clump DLM quaternion step",
+     "bm_gpu_dem_clump_step_f32 (HETERO Metal + 10-core NEON rigid clumps)",
+     DEM_CLUMP_STEP_SIZES, "2048x4x4", vs_dem_prepare},
+    {"dem.hetero.diagnostics.f32",
+     "fastest passing of MPSGraph (exL1/exL0/L1/L0 + .ev), 10-core Accelerate "
+     "vDSP, and zero-malloc 10-core GCD",
+     "bm_gpu_dem_diagnostics_f32 (HETERO Metal DemXAcc + 10-core NEON)",
+     DEM_DIAGNOSTICS_SIZES, "65536", vs_dem_prepare},
 };
 
 #define CASE_COUNT (sizeof cases / sizeof cases[0])
