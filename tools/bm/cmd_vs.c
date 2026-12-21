@@ -624,6 +624,12 @@ typedef struct vs_case {
 #define HOM_ROTATE_SIZES "4096x12 8192x12 16384x16 32768x16"
 #define HOM_EVAL_POLY_SIZES "4096x12x15 8192x16x15 16384x16x15 16384x16x31"
 #define HOM_BSGS_MATVEC_SIZES "4096x12x64 8192x12x64 16384x16x64 16384x16x128"
+#define COMB_SB_SIZES "256x128x200 512x128x200 1024x128x200 2048x64x200"
+#define COMB_PT_SIZES "256x64x200 512x64x200 1024x64x200 2048x32x200"
+#define COMB_TSP_SIZES "128x256 256x256 512x128 1024x64"
+#define COMB_LAP_SIZES "32x4096 64x2048 128x512 256x128"
+#define COMB_SAT_SIZES "256x1090x256 512x2180x256 1024x4360x256 2048x8720x128"
+#define COMB_MF_SIZES "16384x1 65536x1 262144x1 4096x32"
 
 // One line per case. A case on another device brings its own prepare.
 static const vs_case cases[] = {
@@ -3421,6 +3427,36 @@ static const vs_case cases[] = {
      "bm_gpu_pbr_svgf_denoise_f32 (HETERO Metal + 10-core NEON 5-level a-trous "
      "SVGF)",
      "1280x720 1920x1080 2560x1440 3840x2160", "128x96", vs_pbr_prepare},
+    // Whole-machine baremetal combinatorial optimization engine (Simulated
+    // Bifurcation QUBO, Parallel Tempering MCMC, batched 2-Opt TSP, exact
+    // primal-dual Jonker-Volgenant LAP, ProbSAT 3-SAT, and parallel
+    // Push-Relabel Max-Flow / Min-Cut) raced against MPSGraph (exL1/exL0 +
+    // .ev), Accelerate cblas_sgemm, and zero-malloc 10-core GCD baselines.
+    {"comb.hetero.sb_qubo.f32",
+     "fastest passing of MPSGraph (exL1/exL0 + .ev) and cblas_sgemm + 10-core "
+     "GCD NEON symplectic Euler",
+     "bm_gpu_comb_sb_f32 (HETERO Metal simdgroup_float8x8 + 10-core NEON/SME2)",
+     COMB_SB_SIZES, "128x64x40", vs_comb_prepare},
+    {"comb.hetero.pt_ising.f32",
+     "zero-malloc 10-core GCD NEON Parallel Tempering replica-exchange MCMC",
+     "bm_gpu_comb_pt_f32 (HETERO Metal TG-SRAM + 10-core NEON replica swap)",
+     COMB_PT_SIZES, "128x32x40", vs_comb_prepare},
+    {"comb.hetero.tsp_2opt.f32",
+     "zero-malloc 10-core GCD best-improvement 2-Opt Euclidean TSP",
+     "bm_gpu_comb_tsp_2opt_f32 (HETERO Metal TG-SRAM + 10-core NEON 2-Opt)",
+     COMB_TSP_SIZES, "64x64", vs_comb_prepare},
+    {"comb.hetero.lap_exact.f32",
+     "zero-malloc 10-core GCD exact primal-dual Jonker-Volgenant LAP",
+     "bm_gpu_comb_lap_f32 (HETERO Metal SIMD/TG-SRAM + 10-core CPU JV)",
+     COMB_LAP_SIZES, "32x128", vs_comb_prepare},
+    {"comb.hetero.probsat.u32",
+     "zero-malloc 10-core GCD multi-restart ProbSAT 3-SAT",
+     "bm_gpu_comb_sat_u32 (HETERO Metal SIMD TG-SRAM + 10-core CPU ProbSAT)",
+     COMB_SAT_SIZES, "128x545x64", vs_comb_prepare},
+    {"gpu.comb.maxflow.f32",
+     "fastest passing of zero-malloc 10-core GCD Dinic and HLPP Push-Relabel",
+     "bm_gpu_comb_maxflow_f32 (Metal wavefront Push-Relabel + parallel BFS)",
+     COMB_MF_SIZES, "1024x1", vs_comb_prepare},
 };
 
 #define CASE_COUNT (sizeof cases / sizeof cases[0])

@@ -917,4 +917,13 @@ bm_status vs_hom_prepare(const vs_request *request, vs_pair *pair,
 bm_status vs_pbr_prepare(const vs_request *request, vs_pair *pair,
                          char *message, size_t message_size);
 
+// Whole-machine baremetal combinatorial optimization cases (HETERO Simulated
+// Bifurcation QUBO, Parallel Tempering Ising MCMC, batched 2-Opt TSP, exact
+// primal-dual Jonker-Volgenant LAP, batched multi-restart ProbSAT 3-SAT, and
+// GPU parallel Push-Relabel Max-Flow / Min-Cut) raced against Apple MPSGraph
+// (exL1/exL0 + .ev), Accelerate cblas_sgemm, and zero-malloc 10-core GCD
+// baselines.
+bm_status vs_comb_prepare(const vs_request *request, vs_pair *pair,
+                          char *message, size_t message_size);
+
 #endif
