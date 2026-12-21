@@ -99,5 +99,6 @@
 #include <baremetal/pbr.h>
 #include <baremetal/comb.h>
 #include <baremetal/dem.h>
+#include <baremetal/poly.h>
 
 #endif
