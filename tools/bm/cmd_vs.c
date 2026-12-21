@@ -3495,6 +3495,35 @@ static const vs_case cases[] = {
      "vDSP, and zero-malloc 10-core GCD",
      "bm_gpu_dem_diagnostics_f32 (HETERO Metal DemXAcc + 10-core NEON)",
      DEM_DIAGNOSTICS_SIZES, "65536", vs_dem_prepare},
+    // Whole-machine computer algebra and fast polynomial engine raced against
+    // Accelerate $NEWLAPACK sgeev_/cgeev_ companion eigenvalues and zero-malloc
+    // 10-core GCD baselines.
+    {"poly.hetero.mul_mod.u64",
+     "zero-malloc 10-core GCD 64-bit Harvey/Shoup NTT polynomial multiply",
+     "bm_gpu_poly_mul_mod_u64 (HETERO Metal fused-leaf NTT + 10-core CPU)",
+     "65536x8 262144x4 524288x2 1048576x1", "4096x4", vs_poly_prepare},
+    {"gpu.poly.divrem_mod.u64",
+     "zero-malloc 10-core GCD Sieveking-Kung Newton reciprocal divrem",
+     "bm_gpu_poly_divrem_mod_u64 (single-CB Metal Newton reciprocal divrem)",
+     "16384 65536 262144 524288", "4096", vs_poly_prepare},
+    {"poly.hetero.eval_mod.u64",
+     "zero-malloc 10-core GCD subproduct-tree BLS multipoint evaluation",
+     "bm_gpu_poly_eval_mod_u64 (HETERO Metal + 10-core CPU subproduct tree)",
+     "4096x8 16384x4 65536x2 131072x1", "1024x2", vs_poly_prepare},
+    {"gpu.poly.interp_mod.u64",
+     "zero-malloc 10-core GCD O(N log^2 N) fast Lagrange interpolation",
+     "bm_gpu_poly_interp_mod_u64 (single-CB Metal fast Lagrange interpolation)",
+     "4096 16384 65536 131072", "1024", vs_poly_prepare},
+    {"poly.hetero.gcd_mod.u64",
+     "zero-malloc 10-core GCD batched extended polynomial GCD + Bezout",
+     "bm_gpu_poly_gcd_mod_u64 (HETERO Metal Montgomery Euclid + 10-core CPU)",
+     "256x4096 512x2048 1024x1024 4096x256", "64x64", vs_poly_prepare},
+    {"poly.hetero.roots.f32",
+     "fastest passing of 10-core Accelerate $NEWLAPACK sgeev_/cgeev_ companion "
+     "eigenvalues and zero-malloc 10-core GCD Aberth-Ehrlich",
+     "bm_gpu_poly_roots_f32 (HETERO Metal 48-bit df Aberth-Ehrlich + 10-core "
+     "CPU)",
+     "32x1024 64x512 128x256 256x128", "32x32", vs_poly_prepare},
 };
 
 #define CASE_COUNT (sizeof cases / sizeof cases[0])

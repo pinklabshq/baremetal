@@ -937,4 +937,15 @@ bm_status vs_comb_prepare(const vs_request *request, vs_pair *pair,
 bm_status vs_dem_prepare(const vs_request *request, vs_pair *pair,
                          char *message, size_t message_size);
 
+// Whole-machine baremetal computer algebra and fast polynomial engine cases
+// (HETERO batched 64-bit Harvey/Montgomery NTT multiplication, single-CB GPU
+// Newton reciprocal Euclidean divrem, HETERO subproduct-tree multipoint
+// evaluation, single-CB GPU O(N log^2 N) fast Lagrange interpolation, HETERO
+// batched extended polynomial GCD + Bezout cofactors, and HETERO parallel
+// Aberth-Ehrlich complex root-finding) raced against Apple Accelerate
+// $NEWLAPACK sgeev_/cgeev_ companion eigenvalues and zero-malloc 10-core GCD
+// baselines.
+bm_status vs_poly_prepare(const vs_request *request, vs_pair *pair,
+                          char *message, size_t message_size);
+
 #endif
