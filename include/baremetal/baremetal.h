@@ -102,5 +102,6 @@
 #include <baremetal/poly.h>
 #include <baremetal/cad.h>
 #include <baremetal/mol.h>
+#include <baremetal/nufft.h>
 
 #endif

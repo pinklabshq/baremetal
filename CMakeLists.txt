@@ -251,6 +251,7 @@ set(BAREMETAL_SOURCES
   src/gpu_cad.m
   src/cpu_mol.c
   src/gpu_mol.m
+  src/cpu_nufft.c
 )
 
 # One line per tool source file. Each subcommand adds its own cmd_<name>.c.
