@@ -335,7 +335,8 @@ if(NOT CMAKE_C_FLAGS MATCHES "-fsanitize" AND NOT BM_SANITIZE)
             $<TARGET_FILE:test_comb> $<TARGET_FILE:test_dem>
             $<TARGET_FILE:test_poly> $<TARGET_FILE:test_cad>
             $<TARGET_FILE:test_mol> $<TARGET_FILE:test_nufft>
-            $<TARGET_FILE:test_eda> $<TARGET_FILE:test_tda>)
+            $<TARGET_FILE:test_eda> $<TARGET_FILE:test_tda>
+            $<TARGET_FILE:test_phylo>)
   set_tests_properties(sme_streaming_only PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 # The listings under tests/sme say the check itself works: it must reject SVE
@@ -2385,3 +2386,29 @@ target_link_libraries(test_tda PRIVATE
   "-framework Foundation")
 add_test(NAME tda_hw COMMAND test_tda hw)
 set_tests_properties(tda_hw PROPERTIES LABELS hw TIMEOUT 600)
+
+# test_phylo verifies the whole-machine computational phylogenetics and
+# evolutionary inference engine: parameter and data validation with strict
+# NONFINITE > RANGE priority, JC69 and HKY85 closed-form transition matrices,
+# Chapman-Kolmogorov semigroup and detailed-balance identities, non-reversible
+# Pade [6/6] fallback, BEAGLE-class Felsenstein pruning pure-double parity on
+# deep 512-taxa trees and exact Pulley root-invariance theorem, central finite-
+# difference branch derivatives, full-tree NNI topology parity and monotonic
+# Newton-Raphson ascent, bit-packed planar and 4-bit pairwise DNA distance
+# exactness, Atteson/Saitou-Nei additive NJ and ultrametric UPGMA tree recovery,
+# Kimura fixation probability and neutral heterozygosity decay theorems plus
+# Kingman coalescent expectations and 4-thread CPU TSan stress (non-hw);
+# phylo_hw verifies CPU/GPU/AUTO/HETERO parity across all six operations
+# (including bitwise Wright-Fisher parity and AA simdgroup MMA), strict
+# MTLStorageModePrivate matrices, single-CB chaining of all six _encode APIs
+# at off=4 between 0xA5 guard canaries plus pre-encoder atomicity and 10
+# in-flight CBs, extreme 0.01/0.50/0.99 HETERO splits and 66-call steady
+# info==NULL recalibration, and 4-caller shared-handle GPU/HETERO TSan stress.
+bm_add_test(test_phylo SOURCES test_phylo.m)
+target_compile_options(test_phylo PRIVATE
+  $<$<COMPILE_LANGUAGE:OBJC>:-fobjc-arc>)
+target_link_libraries(test_phylo PRIVATE
+  "-framework Metal"
+  "-framework Foundation")
+add_test(NAME phylo_hw COMMAND test_phylo hw)
+set_tests_properties(phylo_hw PROPERTIES LABELS hw TIMEOUT 600)
