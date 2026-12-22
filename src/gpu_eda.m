@@ -29,9 +29,9 @@ HIDDEN bm_status bm_eda_cpu_hpwl_range(
     const bm_eda_hpwl_desc *desc, const uint32_t *net_ptr,
     const uint32_t *pin_cell, const float *pin_ox, const float *pin_oy,
     const float *net_weight, const float *cell_x, const float *cell_y,
-    uint32_t net_lo, uint32_t net_hi, float *grad_x_out, float *grad_y_out,
-    float *net_hpwl_out, float *net_smooth_out, double *hpwl_out,
-    double *smooth_out, uint32_t threads);
+    uint32_t net_lo, uint32_t net_hi, int validate_range, float *grad_x_out,
+    float *grad_y_out, float *net_hpwl_out, float *net_smooth_out,
+    double *hpwl_out, double *smooth_out, uint32_t threads);
 HIDDEN bm_status bm_eda_validate_legalize(const bm_eda_legalize_desc *desc,
                                           const uint32_t *row_ptr,
                                           const float *row_bounds,
@@ -42,8 +42,8 @@ HIDDEN bm_status bm_eda_cpu_legalize_range(
     const bm_eda_legalize_desc *desc, const uint32_t *row_ptr,
     const float *row_bounds, const float *cell_x_init, const float *cell_w,
     const float *cell_weight, uint32_t row_lo, uint32_t row_hi,
-    float *cell_x_out, double *l1_out, double *quad_out, double *max_out,
-    uint32_t threads);
+    int validate_range, float *cell_x_out, double *l1_out, double *quad_out,
+    double *max_out, uint32_t threads);
 HIDDEN bm_status bm_eda_validate_sta(
     const bm_eda_sta_desc *desc, const uint32_t *level_ptr,
     const uint32_t *level_pins, const uint32_t *in_ptr, const uint32_t *in_src,
@@ -75,7 +75,7 @@ HIDDEN bm_status bm_eda_cpu_sta_range(
 #define EDA_TWO_PI_D 6.28318530717958647692528676655900577
 #define EDA_ROUTE_PHASES 8u
 
-#define EDA_HETERO_CAL_CALLS 2u
+#define EDA_HETERO_CAL_CALLS 8u
 #define EDA_HETERO_RATE_WEIGHT 0.40
 #define EDA_HETERO_SNAP_RATIO 1.35
 #define EDA_HETERO_OH_CAP_NS 200000ull
@@ -85,8 +85,7 @@ HIDDEN bm_status bm_eda_cpu_sta_range(
 #define EDA_HETERO_INIT_FRAC 0.80
 #define EDA_HETERO_RECAL_CALLS 64u
 #define EDA_HETERO_PROBE_SHIFT_MAX 6u
-#define EDA_HETERO_CLEAR_WIN 0.72
-#define EDA_HETERO_WALL_CREEP 1.03
+#define EDA_HETERO_WALL_CREEP 0.99
 
 enum {
     EDA_OP_HPWL = 0,
@@ -331,6 +330,10 @@ typedef struct eda_leg_p {
     float x_max;
     float site_width;
     uint32_t mask; // 1=row_bounds, 2=cell_weight
+    uint32_t cell_lo;
+    uint32_t cell_hi;
+    uint32_t pad0;
+    uint32_t pad1;
 } eda_leg_p;
 
 typedef struct eda_sta_p {
@@ -486,7 +489,7 @@ static NSString *eda_msl_part1(void)
     "struct LegP {\n"
     "    uint n_rows, n_cells, row_lo, row_hi;\n"
     "    float x_min, x_max, site_width;\n"
-    "    uint mask;\n"
+    "    uint mask, cell_lo, cell_hi, p0, p1;\n"
     "};\n"
     "struct StaArc {\n"
     "    float d0, k_slew, k_cap, c_load, r_drv, c_wire, rc_pi, early_ratio;\n"
@@ -578,15 +581,18 @@ static NSString *eda_msl_part1(void)
     "    if (gid < P.n_cells) {\n"
     "        if (!isfinite(cx[gid]) || !isfinite(cy[gid])) fl |= EDA_ST_NONFIN;\n"
     "    }\n"
-    "    if (gid < P.n_pins) {\n"
-    "        if (pin_cell[gid] >= P.n_cells) fl |= EDA_ST_RANGE;\n"
-    "        if ((P.mask & 1u) != 0u && !isfinite(pin_ox[gid])) fl |= EDA_ST_NONFIN;\n"
-    "        if ((P.mask & 2u) != 0u && !isfinite(pin_oy[gid])) fl |= EDA_ST_NONFIN;\n"
+    "    const uint pin_hi = (P.p1 != 0u) ? P.p1 : P.n_pins;\n"
+    "    const uint p = P.p0 + gid;\n"
+    "    if (p < pin_hi) {\n"
+    "        if (pin_cell[p] >= P.n_cells) fl |= EDA_ST_RANGE;\n"
+    "        if ((P.mask & 1u) != 0u && !isfinite(pin_ox[p])) fl |= EDA_ST_NONFIN;\n"
+    "        if ((P.mask & 2u) != 0u && !isfinite(pin_oy[p])) fl |= EDA_ST_NONFIN;\n"
     "    }\n"
-    "    if (gid < P.n_nets) {\n"
-    "        if (net_ptr[gid] > net_ptr[gid + 1u]) fl |= EDA_ST_RANGE;\n"
+    "    const uint e = P.net_lo + gid;\n"
+    "    if (e < P.net_hi) {\n"
+    "        if (net_ptr[e] > net_ptr[e + 1u]) fl |= EDA_ST_RANGE;\n"
     "        if ((P.mask & 4u) != 0u) {\n"
-    "            const float w = net_w[gid];\n"
+    "            const float w = net_w[e];\n"
     "            if (!isfinite(w)) fl |= EDA_ST_NONFIN;\n"
     "            else if (w < 0.0f) fl |= EDA_ST_RANGE;\n"
     "        }\n"
@@ -630,6 +636,141 @@ static NSString *eda_msl_part1(void)
     "        } else if (deg > 64u) {\n"
     "            const uint slot = atomic_fetch_add_explicit(&large_cnt[0], 1u, memory_order_relaxed);\n"
     "            large_nets[slot] = e;\n"
+    "        } else if (deg == 2u) {\n"
+    "            const bool has_ox = (P.mask & 1u) != 0u, has_oy = (P.mask & 2u) != 0u;\n"
+    "            const uint c0 = pin_cell[p0], c1 = pin_cell[p0 + 1u];\n"
+    "            const float x0 = has_ox ? (cx[c0] + pin_ox[p0]) : cx[c0];\n"
+    "            const float x1 = has_ox ? (cx[c1] + pin_ox[p0 + 1u]) : cx[c1];\n"
+    "            const float y0 = has_oy ? (cy[c0] + pin_oy[p0]) : cy[c0];\n"
+    "            const float y1 = has_oy ? (cy[c1] + pin_oy[p0 + 1u]) : cy[c1];\n"
+    "            const float hx = fabs(x1 - x0), hy = fabs(y1 - y0);\n"
+    "            if (!isfinite(hx) || !isfinite(hy)) {\n"
+    "                atomic_fetch_or_explicit(&st_buf[0], EDA_ST_NONFIN, memory_order_relaxed);\n"
+    "            } else {\n"
+    "                const float gam = P.gamma;\n"
+    "                const float ax = -hx / gam, ay = -hy / gam;\n"
+    "                const float ex = (ax > -88.0f) ? exp(ax) : 0.0f;\n"
+    "                const float ey = (ay > -88.0f) ? exp(ay) : 0.0f;\n"
+    "                const float sx = 1.0f + ex, sy = 1.0f + ey;\n"
+    "                const bool is_wa = (P.model == 0u);\n"
+    "                float wx, wy, gxm, gym;\n"
+    "                if (is_wa) {\n"
+    "                    const float rx = (1.0f - ex) / sx, ry = (1.0f - ey) / sy;\n"
+    "                    wx = hx * rx; wy = hy * ry;\n"
+    "                    gxm = (hx == 0.0f) ? 0.0f : (rx + (2.0f * hx * ex) / (gam * sx * sx));\n"
+    "                    gym = (hy == 0.0f) ? 0.0f : (ry + (2.0f * hy * ey) / (gam * sy * sy));\n"
+    "                } else {\n"
+    "                    wx = hx + 2.0f * gam * log(sx); wy = hy + 2.0f * gam * log(sy);\n"
+    "                    gxm = (hx == 0.0f) ? 0.0f : (1.0f - ex) / sx;\n"
+    "                    gym = (hy == 0.0f) ? 0.0f : (1.0f - ey) / sy;\n"
+    "                }\n"
+    "                const float w_hpwl = we * (hx + hy), w_sm = we * (wx + wy);\n"
+    "                if (!isfinite(w_hpwl) || !isfinite(w_sm)) {\n"
+    "                    atomic_fetch_or_explicit(&st_buf[0], EDA_ST_NONFIN, memory_order_relaxed);\n"
+    "                } else {\n"
+    "                    h_acc = float2(w_hpwl, 0.0f); s_acc = float2(w_sm, 0.0f);\n"
+    "                    if ((P.mask & 8u) != 0u) net_hpwl[e] = w_hpwl;\n"
+    "                    if ((P.mask & 16u) != 0u) net_smooth[e] = w_sm;\n"
+    "                    if (c0 != c1) {\n"
+    "                        const float fgx = we * ((x1 >= x0) ? gxm : -gxm);\n"
+    "                        const float fgy = we * ((y1 >= y0) ? gym : -gym);\n"
+    "                        if (!isfinite(fgx) || !isfinite(fgy)) {\n"
+    "                            atomic_fetch_or_explicit(&st_buf[0], EDA_ST_NONFIN, memory_order_relaxed);\n"
+    "                        } else {\n"
+    "                            if (fgx != 0.0f) {\n"
+    "                                atomic_fetch_add_explicit(&gx_out[c1], fgx, memory_order_relaxed);\n"
+    "                                atomic_fetch_add_explicit(&gx_out[c0], -fgx, memory_order_relaxed);\n"
+    "                            }\n"
+    "                            if (fgy != 0.0f) {\n"
+    "                                atomic_fetch_add_explicit(&gy_out[c1], fgy, memory_order_relaxed);\n"
+    "                                atomic_fetch_add_explicit(&gy_out[c0], -fgy, memory_order_relaxed);\n"
+    "                            }\n"
+    "                        }\n"
+    "                    }\n"
+    "                }\n"
+    "            }\n"
+    "        } else if (deg <= 8u) {\n"
+    "            const bool has_ox = (P.mask & 1u) != 0u, has_oy = (P.mask & 2u) != 0u;\n"
+    "            uint cid[8];\n"
+    "            float px[8], py[8];\n"
+    "            float4 ev[8];\n"
+    "            float xmin = FLT_MAX, xmax = -FLT_MAX, ymin = FLT_MAX, ymax = -FLT_MAX;\n"
+    "            for (uint k = 0u; k < deg; k++) {\n"
+    "                const uint p = p0 + k;\n"
+    "                const uint c = pin_cell[p];\n"
+    "                cid[k] = c;\n"
+    "                const float xp = has_ox ? (cx[c] + pin_ox[p]) : cx[c];\n"
+    "                const float yp = has_oy ? (cy[c] + pin_oy[p]) : cy[c];\n"
+    "                px[k] = xp; py[k] = yp;\n"
+    "                xmin = min(xmin, xp); xmax = max(xmax, xp);\n"
+    "                ymin = min(ymin, yp); ymax = max(ymax, yp);\n"
+    "            }\n"
+    "            const float hx = xmax - xmin, hy = ymax - ymin;\n"
+    "            if (!isfinite(hx) || !isfinite(hy)) {\n"
+    "                atomic_fetch_or_explicit(&st_buf[0], EDA_ST_NONFIN, memory_order_relaxed);\n"
+    "            } else {\n"
+    "                const float gam = P.gamma;\n"
+    "                const bool is_wa = (P.model == 0u);\n"
+    "                float2 sxp = float2(0.0f), sxm = float2(0.0f), nxp = float2(0.0f), nxm = float2(0.0f);\n"
+    "                float2 syp = float2(0.0f), sym = float2(0.0f), nyp = float2(0.0f), nym = float2(0.0f);\n"
+    "                for (uint k = 0u; k < deg; k++) {\n"
+    "                    const float xp = px[k], yp = py[k];\n"
+    "                    const float axp = (xp - xmax) / gam, axm = (xmin - xp) / gam;\n"
+    "                    const float ayp = (yp - ymax) / gam, aym = (ymin - yp) / gam;\n"
+    "                    const float epx = (axp > -88.0f) ? exp(axp) : 0.0f;\n"
+    "                    const float emx = (axm > -88.0f) ? exp(axm) : 0.0f;\n"
+    "                    const float epy = (ayp > -88.0f) ? exp(ayp) : 0.0f;\n"
+    "                    const float emy = (aym > -88.0f) ? exp(aym) : 0.0f;\n"
+    "                    ev[k] = float4(epx, emx, epy, emy);\n"
+    "                    sxp = df_add_f(sxp, epx); sxm = df_add_f(sxm, emx);\n"
+    "                    syp = df_add_f(syp, epy); sym = df_add_f(sym, emy);\n"
+    "                    if (is_wa) {\n"
+    "                        if (epx != 0.0f) nxp = df_add_f(nxp, (xp - xmax) * epx);\n"
+    "                        if (emx != 0.0f) nxm = df_add_f(nxm, (xp - xmin) * emx);\n"
+    "                        if (epy != 0.0f) nyp = df_add_f(nyp, (yp - ymax) * epy);\n"
+    "                        if (emy != 0.0f) nym = df_add_f(nym, (yp - ymin) * emy);\n"
+    "                    }\n"
+    "                }\n"
+    "                const float w_hpwl = we * (hx + hy);\n"
+    "                float muxp = 0.0f, muxm = 0.0f, muyp = 0.0f, muym = 0.0f, w_sm = 0.0f;\n"
+    "                if (is_wa) {\n"
+    "                    muxp = df_div(nxp, sxp).x; muxm = df_div(nxm, sxm).x;\n"
+    "                    muyp = df_div(nyp, syp).x; muym = df_div(nym, sym).x;\n"
+    "                    w_sm = we * ((hx + muxp - muxm) + (hy + muyp - muym));\n"
+    "                } else {\n"
+    "                    w_sm = we * ((hx + gam * (log(sxp.x) + log(sxm.x))) +\n"
+    "                                 (hy + gam * (log(syp.x) + log(sym.x))));\n"
+    "                }\n"
+    "                if (!isfinite(w_hpwl) || !isfinite(w_sm)) {\n"
+    "                    atomic_fetch_or_explicit(&st_buf[0], EDA_ST_NONFIN, memory_order_relaxed);\n"
+    "                } else {\n"
+    "                    h_acc = float2(w_hpwl, 0.0f); s_acc = float2(w_sm, 0.0f);\n"
+    "                    if ((P.mask & 8u) != 0u) net_hpwl[e] = w_hpwl;\n"
+    "                    if ((P.mask & 16u) != 0u) net_smooth[e] = w_sm;\n"
+    "                    for (uint k = 0u; k < deg; k++) {\n"
+    "                        const uint c = cid[k];\n"
+    "                        const float xp = px[k], yp = py[k];\n"
+    "                        const float4 ee = ev[k];\n"
+    "                        float gx = 0.0f, gy = 0.0f;\n"
+    "                        if (is_wa) {\n"
+    "                            if (ee.x != 0.0f) gx += (ee.x / sxp.x) * (1.0f + ((xp - xmax) - muxp) / gam);\n"
+    "                            if (ee.y != 0.0f) gx -= (ee.y / sxm.x) * (1.0f - ((xp - xmin) - muxm) / gam);\n"
+    "                            if (ee.z != 0.0f) gy += (ee.z / syp.x) * (1.0f + ((yp - ymax) - muyp) / gam);\n"
+    "                            if (ee.w != 0.0f) gy -= (ee.w / sym.x) * (1.0f - ((yp - ymin) - muym) / gam);\n"
+    "                        } else {\n"
+    "                            gx = ee.x / sxp.x - ee.y / sxm.x;\n"
+    "                            gy = ee.z / syp.x - ee.w / sym.x;\n"
+    "                        }\n"
+    "                        const float fgx = we * gx, fgy = we * gy;\n"
+    "                        if (!isfinite(fgx) || !isfinite(fgy)) {\n"
+    "                            atomic_fetch_or_explicit(&st_buf[0], EDA_ST_NONFIN, memory_order_relaxed);\n"
+    "                        } else {\n"
+    "                            if (fgx != 0.0f) atomic_fetch_add_explicit(&gx_out[c], fgx, memory_order_relaxed);\n"
+    "                            if (fgy != 0.0f) atomic_fetch_add_explicit(&gy_out[c], fgy, memory_order_relaxed);\n"
+    "                        }\n"
+    "                    }\n"
+    "                }\n"
+    "            }\n"
     "        } else {\n"
     "            const bool has_ox = (P.mask & 1u) != 0u;\n"
     "            const bool has_oy = (P.mask & 2u) != 0u;\n"
@@ -1642,10 +1783,11 @@ static NSString *eda_msl_part3(void)
     "                             constant LegP &P [[buffer(6)]],\n"
     "                             uint gid [[thread_position_in_grid]]) {\n"
     "    uint fl = 0u;\n"
-    "    if (gid < P.n_rows) {\n"
-    "        if (row_ptr[gid] > row_ptr[gid + 1u]) fl |= EDA_ST_RANGE;\n"
+    "    const uint r = P.row_lo + gid;\n"
+    "    if (r < P.row_hi) {\n"
+    "        if (row_ptr[r] > row_ptr[r + 1u]) fl |= EDA_ST_RANGE;\n"
     "        if ((P.mask & 1u) != 0u) {\n"
-    "            const float a = row_b[2u * gid], b = row_b[2u * gid + 1u];\n"
+    "            const float a = row_b[2u * r], b = row_b[2u * r + 1u];\n"
     "            if (!isfinite(a) || !isfinite(b)) fl |= EDA_ST_NONFIN;\n"
     "            else if (b <= a) fl |= EDA_ST_RANGE;\n"
     "        }\n"
@@ -1653,12 +1795,14 @@ static NSString *eda_msl_part3(void)
     "    if (gid == 0u) {\n"
     "        if (row_ptr[0] != 0u || row_ptr[P.n_rows] != P.n_cells) fl |= EDA_ST_RANGE;\n"
     "    }\n"
-    "    if (gid < P.n_cells) {\n"
-    "        const float x = x_init[gid], w = cw[gid];\n"
+    "    const uint c_hi = (P.cell_hi != 0u) ? P.cell_hi : P.n_cells;\n"
+    "    const uint ci = P.cell_lo + gid;\n"
+    "    if (ci < c_hi) {\n"
+    "        const float x = x_init[ci], w = cw[ci];\n"
     "        if (!isfinite(x) || !isfinite(w)) fl |= EDA_ST_NONFIN;\n"
     "        else if (w <= 0.0f) fl |= EDA_ST_RANGE;\n"
     "        if ((P.mask & 2u) != 0u) {\n"
-    "            const float wt = cwt[gid];\n"
+    "            const float wt = cwt[ci];\n"
     "            if (!isfinite(wt)) fl |= EDA_ST_NONFIN;\n"
     "            else if (wt <= 0.0f) fl |= EDA_ST_RANGE;\n"
     "        }\n"
@@ -1808,8 +1952,13 @@ static NSString *eda_msl_part3(void)
     "    }\n"
     "    threadgroup_barrier(mem_flags::mem_device);\n"
     "\n"
-    "    // 1-ULP float32 zero-overlap guard (fast pass by thread 0).\n"
-    "    if (tid == 0u) {\n"
+    "    // 1-ULP float32 zero-overlap guard (32-thread parallel pre-check).\n"
+    "    bool need_fix = false;\n"
+    "    for (uint k = max(lo, 1u); k < hi; k++) {\n"
+    "        if (x_out[c0 + k] < x_out[c0 + k - 1u] + cw[c0 + k - 1u]) { need_fix = true; break; }\n"
+    "    }\n"
+    "    if (tid == 0u && x_out[c0 + m - 1u] + cw[c0 + m - 1u] > r_xmax) need_fix = true;\n"
+    "    if (simd_any(need_fix) && tid == 0u) {\n"
     "        for (uint k = 1u; k < m; k++) {\n"
     "            const float pe = x_out[c0 + k - 1u] + cw[c0 + k - 1u];\n"
     "            if (x_out[c0 + k] < pe) x_out[c0 + k] = pe;\n"
@@ -2135,18 +2284,31 @@ static NSString *eda_msl_part3(void)
     "    const uint nc = min(4u, P.c_hi - c0);\n"
     "    const uint v = level_pins[k];\n"
     "    const uint e0 = in_ptr[v], e1 = in_ptr[v + 1u];\n"
+    "    const bool use_f4 = (P.mask & 32u) != 0u;\n"
+    "    device float4 *al4 = (device float4 *)arr_l;\n"
+    "    device float4 *ae4 = (device float4 *)arr_e;\n"
+    "    const ulong gbase4 = ulong(gid.y) * ulong(P.n_pins);\n"
     "    if (e0 == e1) {\n"
     "        const float vl = ((P.mask & 2u) != 0u) ? pi_l[v] : 0.0f;\n"
     "        const float ve = ((P.mask & 4u) != 0u) ? pi_e[v] : 0.0f;\n"
-    "        for (uint c = 0u; c < nc; c++) {\n"
-    "            const ulong off = ulong(c0 + c) * ulong(P.n_pins) + ulong(v);\n"
-    "            arr_l[off] = vl; arr_e[off] = ve;\n"
+    "        if (use_f4) {\n"
+    "            al4[gbase4 + ulong(v)] = float4(vl);\n"
+    "            ae4[gbase4 + ulong(v)] = float4(ve);\n"
+    "        } else {\n"
+    "            for (uint c = 0u; c < nc; c++) {\n"
+    "                const ulong off = ulong(c0 + c) * ulong(P.n_pins) + ulong(v);\n"
+    "                arr_l[off] = vl; arr_e[off] = ve;\n"
+    "            }\n"
     "        }\n"
     "        return;\n"
     "    }\n"
-    "    StaCorner cc[4];\n"
-    "    float amx[4], amn[4];\n"
-    "    for (uint c = 0u; c < nc; c++) { cc[c] = corners[c0 + c]; amx[c] = -FLT_MAX; amn[c] = FLT_MAX; }\n"
+    "    float4 v_dsl, v_dse, v_rcl, v_rce, v_sl;\n"
+    "    for (uint c = 0u; c < 4u; c++) {\n"
+    "        const StaCorner cc = corners[c0 + min(c, nc - 1u)];\n"
+    "        v_dsl[c] = cc.ds_l; v_dse[c] = cc.ds_e;\n"
+    "        v_rcl[c] = cc.rc_l; v_rce[c] = cc.rc_e; v_sl[c] = cc.slew_sc;\n"
+    "    }\n"
+    "    float4 amx = float4(-FLT_MAX), amn = float4(FLT_MAX);\n"
     "    const bool has_sl = (P.mask & 1u) != 0u;\n"
     "    for (uint e = e0; e < e1; e++) {\n"
     "        const uint u = in_src[e];\n"
@@ -2154,19 +2316,30 @@ static NSString *eda_msl_part3(void)
     "        const float su = has_sl ? pin_slew[u] : 0.0f;\n"
     "        const float dw = fma(a.r_drv, a.c_wire, a.rc_pi);\n"
     "        const float dg0 = fma(a.k_cap, a.c_load, a.d0);\n"
-    "        const float ksu = a.k_slew * su;\n"
-    "        for (uint c = 0u; c < nc; c++) {\n"
-    "            const float dg = fma(ksu, cc[c].slew_sc, dg0);\n"
-    "            const float dmax = fma(cc[c].rc_l, dw, cc[c].ds_l * dg);\n"
-    "            const float dmin = a.early_ratio * fma(cc[c].rc_e, dw, cc[c].ds_e * dg);\n"
-    "            const ulong uoff = ulong(c0 + c) * ulong(P.n_pins) + ulong(u);\n"
-    "            amx[c] = max(amx[c], arr_l[uoff] + dmax);\n"
-    "            amn[c] = min(amn[c], arr_e[uoff] + dmin);\n"
+    "        const float4 dg = fma(float4(a.k_slew * su), v_sl, float4(dg0));\n"
+    "        const float4 dmax = fma(v_rcl, float4(dw), v_dsl * dg);\n"
+    "        const float4 dmin = float4(a.early_ratio) * fma(v_rce, float4(dw), v_dse * dg);\n"
+    "        float4 ul, ue;\n"
+    "        if (use_f4) {\n"
+    "            ul = al4[gbase4 + ulong(u)];\n"
+    "            ue = ae4[gbase4 + ulong(u)];\n"
+    "        } else {\n"
+    "            for (uint c = 0u; c < 4u; c++) {\n"
+    "                const ulong uoff = ulong(c0 + min(c, nc - 1u)) * ulong(P.n_pins) + ulong(u);\n"
+    "                ul[c] = arr_l[uoff]; ue[c] = arr_e[uoff];\n"
+    "            }\n"
     "        }\n"
+    "        amx = max(amx, ul + dmax);\n"
+    "        amn = min(amn, ue + dmin);\n"
     "    }\n"
-    "    for (uint c = 0u; c < nc; c++) {\n"
-    "        const ulong off = ulong(c0 + c) * ulong(P.n_pins) + ulong(v);\n"
-    "        arr_l[off] = amx[c]; arr_e[off] = amn[c];\n"
+    "    if (use_f4) {\n"
+    "        al4[gbase4 + ulong(v)] = amx;\n"
+    "        ae4[gbase4 + ulong(v)] = amn;\n"
+    "    } else {\n"
+    "        for (uint c = 0u; c < nc; c++) {\n"
+    "            const ulong off = ulong(c0 + c) * ulong(P.n_pins) + ulong(v);\n"
+    "            arr_l[off] = amx[c]; arr_e[off] = amn[c];\n"
+    "        }\n"
     "    }\n"
     "}\n"
     "\n"
@@ -2197,43 +2370,78 @@ static NSString *eda_msl_part3(void)
     "    const uint nc = min(4u, P.c_hi - c0);\n"
     "    const uint u = level_pins[k];\n"
     "    const uint o0 = out_ptr[u], o1 = out_ptr[u + 1u];\n"
-    "    StaCorner cc[4];\n"
-    "    float rmn[4], rmx[4];\n"
-    "    for (uint c = 0u; c < nc; c++) cc[c] = corners[c0 + c];\n"
+    "    const bool use_f4_a = (P.mask & 32u) != 0u;\n"
+    "    const bool use_f4_r = (P.mask & 64u) != 0u;\n"
+    "    device const float4 *al4 = (device const float4 *)arr_l;\n"
+    "    device const float4 *ae4 = (device const float4 *)arr_e;\n"
+    "    device float4 *rl4 = (device float4 *)req_l;\n"
+    "    device float4 *re4 = (device float4 *)req_e;\n"
+    "    const ulong gbase4 = ulong(gid.y) * ulong(P.n_pins);\n"
+    "    float4 v_dsl, v_dse, v_rcl, v_rce, v_sl, v_rb, v_hb;\n"
+    "    for (uint c = 0u; c < 4u; c++) {\n"
+    "        const StaCorner cc = corners[c0 + min(c, nc - 1u)];\n"
+    "        v_dsl[c] = cc.ds_l; v_dse[c] = cc.ds_e;\n"
+    "        v_rcl[c] = cc.rc_l; v_rce[c] = cc.rc_e; v_sl[c] = cc.slew_sc;\n"
+    "        v_rb[c] = cc.t_clk - cc.s_mgn; v_hb[c] = cc.h_mgn;\n"
+    "    }\n"
+    "    float4 rmn, rmx;\n"
     "    if (o0 == o1) {\n"
     "        const float ro = ((P.mask & 8u) != 0u) ? po_r[u] : 0.0f;\n"
     "        const float ho = ((P.mask & 16u) != 0u) ? po_h[u] : 0.0f;\n"
-    "        for (uint c = 0u; c < nc; c++) {\n"
-    "            rmn[c] = (cc[c].t_clk - cc[c].s_mgn) - ro;\n"
-    "            rmx[c] = cc[c].h_mgn + ho;\n"
-    "        }\n"
+    "        rmn = v_rb - float4(ro);\n"
+    "        rmx = v_hb + float4(ho);\n"
     "    } else {\n"
     "        const float su = ((P.mask & 1u) != 0u) ? pin_slew[u] : 0.0f;\n"
-    "        for (uint c = 0u; c < nc; c++) { rmn[c] = FLT_MAX; rmx[c] = -FLT_MAX; }\n"
+    "        rmn = float4(FLT_MAX); rmx = float4(-FLT_MAX);\n"
     "        for (uint idx = o0; idx < o1; idx++) {\n"
     "            const uint v = out_dst[idx];\n"
     "            const StaArc a = arcs[out_eid[idx]];\n"
     "            const float dw = fma(a.r_drv, a.c_wire, a.rc_pi);\n"
     "            const float dg0 = fma(a.k_cap, a.c_load, a.d0);\n"
-    "            const float ksu = a.k_slew * su;\n"
-    "            for (uint c = 0u; c < nc; c++) {\n"
-    "                const float dg = fma(ksu, cc[c].slew_sc, dg0);\n"
-    "                const float dmax = fma(cc[c].rc_l, dw, cc[c].ds_l * dg);\n"
-    "                const float dmin = a.early_ratio * fma(cc[c].rc_e, dw, cc[c].ds_e * dg);\n"
-    "                const ulong voff = ulong(c0 + c) * ulong(P.n_pins) + ulong(v);\n"
-    "                rmn[c] = min(rmn[c], req_l[voff] - dmax);\n"
-    "                rmx[c] = max(rmx[c], req_e[voff] - dmin);\n"
+    "            const float4 dg = fma(float4(a.k_slew * su), v_sl, float4(dg0));\n"
+    "            const float4 dmax = fma(v_rcl, float4(dw), v_dsl * dg);\n"
+    "            const float4 dmin = float4(a.early_ratio) * fma(v_rce, float4(dw), v_dse * dg);\n"
+    "            float4 vl, ve;\n"
+    "            if (use_f4_r) {\n"
+    "                vl = rl4[gbase4 + ulong(v)];\n"
+    "                ve = re4[gbase4 + ulong(v)];\n"
+    "            } else {\n"
+    "                for (uint c = 0u; c < 4u; c++) {\n"
+    "                    const ulong voff = ulong(c0 + min(c, nc - 1u)) * ulong(P.n_pins) + ulong(v);\n"
+    "                    vl[c] = req_l[voff]; ve[c] = req_e[voff];\n"
+    "                }\n"
     "            }\n"
+    "            rmn = min(rmn, vl - dmax);\n"
+    "            rmx = max(rmx, ve - dmin);\n"
     "        }\n"
     "    }\n"
+    "    if (use_f4_r) {\n"
+    "        rl4[gbase4 + ulong(u)] = rmn;\n"
+    "        re4[gbase4 + ulong(u)] = rmx;\n"
+    "    } else {\n"
+    "        for (uint c = 0u; c < nc; c++) {\n"
+    "            const ulong off = ulong(c0 + c) * ulong(P.n_pins) + ulong(u);\n"
+    "            req_l[off] = rmn[c]; req_e[off] = rmx[c];\n"
+    "        }\n"
+    "    }\n"
+    "    float4 al_v, ae_v;\n"
+    "    if (use_f4_a) {\n"
+    "        al_v = al4[gbase4 + ulong(u)];\n"
+    "        ae_v = ae4[gbase4 + ulong(u)];\n"
+    "    } else {\n"
+    "        for (uint c = 0u; c < 4u; c++) {\n"
+    "            const ulong off = ulong(c0 + min(c, nc - 1u)) * ulong(P.n_pins) + ulong(u);\n"
+    "            al_v[c] = arr_l[off]; ae_v[c] = arr_e[off];\n"
+    "        }\n"
+    "    }\n"
+    "    const float4 ss_v = rmn - al_v;\n"
+    "    const float4 sh_v = ae_v - rmx;\n"
     "    for (uint c = 0u; c < nc; c++) {\n"
-    "        const ulong off = ulong(c0 + c) * ulong(P.n_pins) + ulong(u);\n"
-    "        req_l[off] = rmn[c]; req_e[off] = rmx[c];\n"
-    "        const float ss = rmn[c] - arr_l[off];\n"
-    "        const float sh = arr_e[off] - rmx[c];\n"
+    "        const float ss = ss_v[c], sh = sh_v[c];\n"
     "        if (!isfinite(ss) || !isfinite(sh)) {\n"
     "            atomic_fetch_or_explicit(&st_buf[0], EDA_ST_NONFIN, memory_order_relaxed);\n"
     "        }\n"
+    "        const ulong off = ulong(c0 + c) * ulong(P.n_pins) + ulong(u);\n"
     "        slk_s[off] = ss; slk_h[off] = sh;\n"
     "    }\n"
     "}\n"
@@ -3162,11 +3370,14 @@ static int hetero_want_cal_wait(bm_gpu_eda *ctx, uint32_t op, uint64_t key)
     eda_hetero_tr *tr = &ctx->hetero[op];
     hetero_reset_if_key(tr, key);
     if (tr->calls < EDA_HETERO_CAL_CALLS) return 1;
+    if ((tr->cpu_only || tr->gpu_only) && tr->calls >= tr->next_probe_call) {
+        return 1;
+    }
     if ((tr->calls & (EDA_HETERO_RECAL_CALLS - 1u)) == 0u) return 1;
     return 0;
 }
 
-// Returns: 0 = run split, 1 = probe CPU-alone, 2 = probe GPU-alone
+// Returns: 0 = run split, 1 = run CPU-alone, 2 = run GPU-alone
 static int hetero_select_path(bm_gpu_eda *ctx, uint32_t op, uint64_t key,
                               double *frac_out)
 {
@@ -3176,10 +3387,21 @@ static int hetero_select_path(bm_gpu_eda *ctx, uint32_t op, uint64_t key,
     }
     eda_hetero_tr *tr = &ctx->hetero[op];
     hetero_reset_if_key(tr, key);
+    // 8-call warm calibration (GPU-first so G16 P-state & validation PSOs are
+    // warm before timing): 0=GPU warm, 1..2=GPU, 3=CPU warm, 4..5=CPU, 6..7=split.
+    if (tr->calls <= 2u) {
+        *frac_out = 1.0;
+        return 2;
+    }
+    if (tr->calls <= 5u) {
+        *frac_out = 0.0;
+        return 1;
+    }
     if (tr->cpu_only) {
         if (tr->calls >= tr->next_probe_call) {
-            *frac_out = tr->gpu_frac > EDA_HETERO_MIN_FRAC ? tr->gpu_frac
-                                                           : EDA_HETERO_INIT_FRAC;
+            *frac_out = tr->gpu_frac > EDA_HETERO_MIN_FRAC
+                            ? tr->gpu_frac
+                            : EDA_HETERO_INIT_FRAC;
             return 0;
         }
         *frac_out = 0.0;
@@ -3187,27 +3409,24 @@ static int hetero_select_path(bm_gpu_eda *ctx, uint32_t op, uint64_t key,
     }
     if (tr->gpu_only) {
         if (tr->calls >= tr->next_probe_call) {
-            *frac_out = tr->gpu_frac > EDA_HETERO_MIN_FRAC ? tr->gpu_frac
-                                                           : EDA_HETERO_INIT_FRAC;
+            *frac_out = tr->gpu_frac > EDA_HETERO_MIN_FRAC
+                            ? tr->gpu_frac
+                            : EDA_HETERO_INIT_FRAC;
             return 0;
         }
         *frac_out = 1.0;
         return 2;
     }
-    // Periodic alone-probes on call 32 (mod 64)
+    // Periodic alone-probes at call 32 mod 64, alternating CPU & GPU
     if (tr->calls >= EDA_HETERO_CAL_CALLS) {
         const uint32_t rem = tr->calls & (EDA_HETERO_RECAL_CALLS - 1u);
         if (rem == 32u) {
-            if (tr->gpu_alone_ns <= 0.0 ||
-                tr->split_wall_ns > tr->gpu_alone_ns * 0.96) {
-                *frac_out = 1.0;
-                return 2;
-            }
-            if (tr->cpu_alone_ns <= 0.0 ||
-                tr->split_wall_ns > tr->cpu_alone_ns * EDA_HETERO_CLEAR_WIN) {
+            if (((tr->calls / EDA_HETERO_RECAL_CALLS) & 1u) == 0u) {
                 *frac_out = 0.0;
                 return 1;
             }
+            *frac_out = 1.0;
+            return 2;
         }
     }
     *frac_out = tr->gpu_frac;
@@ -3220,10 +3439,25 @@ static void hetero_record_cpu_only(bm_gpu_eda *ctx, uint32_t op, uint64_t key,
     if (ctx->user_split_frac > 0.0f) return;
     eda_hetero_tr *tr = &ctx->hetero[op];
     hetero_reset_if_key(tr, key);
+    if (tr->calls == 3u) {
+        tr->calls++;
+        return; // CPU warmup call; do not poison cpu_alone_ns
+    }
     const double t = (double)(cpu_ns > 0ull ? cpu_ns : 1ull);
-    tr->cpu_alone_ns =
-        tr->cpu_alone_ns <= 0.0 ? t : (0.5 * tr->cpu_alone_ns + 0.5 * t);
+    if (tr->calls < EDA_HETERO_CAL_CALLS) {
+        tr->cpu_alone_ns =
+            (tr->cpu_alone_ns <= 0.0 || t < tr->cpu_alone_ns) ? t : tr->cpu_alone_ns;
+    } else {
+        tr->cpu_alone_ns =
+            tr->cpu_alone_ns <= 0.0 ? t : (0.5 * tr->cpu_alone_ns + 0.5 * t);
+    }
     tr->cpu_rate = work / tr->cpu_alone_ns;
+    if (tr->calls == 5u && tr->gpu_alone_ns > 0.0) {
+        double nf = tr->cpu_alone_ns / (tr->cpu_alone_ns + tr->gpu_alone_ns);
+        if (nf < EDA_HETERO_MIN_FRAC) nf = EDA_HETERO_MIN_FRAC;
+        if (nf > EDA_HETERO_MAX_FRAC) nf = EDA_HETERO_MAX_FRAC;
+        tr->gpu_frac = nf;
+    }
     tr->calls++;
 }
 
@@ -3233,10 +3467,19 @@ static void hetero_record_gpu_only(bm_gpu_eda *ctx, uint32_t op, uint64_t key,
     if (ctx->user_split_frac > 0.0f) return;
     eda_hetero_tr *tr = &ctx->hetero[op];
     hetero_reset_if_key(tr, key);
+    if (tr->calls == 0u) {
+        tr->calls++;
+        return; // GPU warmup call; do not poison gpu_alone_ns
+    }
     const double t = (double)(wall_ns > 0ull ? wall_ns : 1ull);
-    tr->gpu_alone_ns =
-        tr->gpu_alone_ns <= 0.0 ? t : (0.5 * tr->gpu_alone_ns + 0.5 * t);
-    if (tr->gpu_rate <= 0.0) tr->gpu_rate = work / tr->gpu_alone_ns;
+    if (tr->calls < EDA_HETERO_CAL_CALLS) {
+        tr->gpu_alone_ns =
+            (tr->gpu_alone_ns <= 0.0 || t < tr->gpu_alone_ns) ? t : tr->gpu_alone_ns;
+    } else {
+        tr->gpu_alone_ns =
+            tr->gpu_alone_ns <= 0.0 ? t : (0.5 * tr->gpu_alone_ns + 0.5 * t);
+    }
+    tr->gpu_rate = work / tr->gpu_alone_ns;
     tr->calls++;
 }
 
@@ -3248,6 +3491,11 @@ static void hetero_record_split(bm_gpu_eda *ctx, uint32_t op, uint64_t key,
     if (ctx->user_split_frac > 0.0f) return;
     eda_hetero_tr *tr = &ctx->hetero[op];
     hetero_reset_if_key(tr, key);
+    if (tr->calls == 0u) {
+        // Warmup call 0 primes TLS/Metal caches; do not poison rates.
+        tr->calls++;
+        return;
+    }
     const double f_used = (double)split / (double)items;
     const double w_g = work * f_used;
     const double w_c = work * (1.0 - f_used);
@@ -3289,37 +3537,39 @@ static void hetero_record_split(bm_gpu_eda *ctx, uint32_t op, uint64_t key,
         const double num = work / tr->cpu_rate - tr->gpu_oh_ns;
         const double den = work * (1.0 / tr->gpu_rate + 1.0 / tr->cpu_rate);
         double nf = den > 0.0 ? num / den : EDA_HETERO_INIT_FRAC;
-        if (nf < EDA_HETERO_MIN_FRAC) {
-            tr->cpu_only = 1;
-            tr->gpu_only = 0;
-            if (tr->probe_shift < EDA_HETERO_PROBE_SHIFT_MAX) tr->probe_shift++;
-            tr->next_probe_call =
-                tr->calls + (EDA_HETERO_RECAL_CALLS << tr->probe_shift);
-        } else {
-            if (nf > EDA_HETERO_MAX_FRAC) nf = EDA_HETERO_MAX_FRAC;
-            if (fabs(nf - tr->gpu_frac) > EDA_HETERO_HYSTERESIS) {
-                tr->gpu_frac = nf;
-            }
-            if (tr->cpu_alone_ns > 0.0 &&
-                w_t > tr->cpu_alone_ns * EDA_HETERO_WALL_CREEP &&
-                (tr->gpu_alone_ns <= 0.0 ||
-                 tr->cpu_alone_ns <= tr->gpu_alone_ns)) {
+        if (nf > EDA_HETERO_MAX_FRAC) nf = EDA_HETERO_MAX_FRAC;
+        if (nf >= EDA_HETERO_MIN_FRAC &&
+            fabs(nf - tr->gpu_frac) > EDA_HETERO_HYSTERESIS) {
+            tr->gpu_frac = nf;
+        }
+        // After call 6 warms & refines the split, enforce alone-guards on
+        // call >= 7 (honest full wall time vs warm 2-sample CPU & GPU alone).
+        if (tr->calls >= 7u) {
+            const int want_cpu =
+                (nf < EDA_HETERO_MIN_FRAC) ||
+                (tr->cpu_alone_ns > 0.0 &&
+                 w_t >= tr->cpu_alone_ns * EDA_HETERO_WALL_CREEP &&
+                 (tr->gpu_alone_ns <= 0.0 ||
+                  tr->cpu_alone_ns <= tr->gpu_alone_ns));
+            const int want_gpu =
+                !want_cpu && tr->gpu_alone_ns > 0.0 &&
+                w_t >= tr->gpu_alone_ns * EDA_HETERO_WALL_CREEP;
+            if (want_cpu) {
                 tr->cpu_only = 1;
                 tr->gpu_only = 0;
+                tr->next_probe_call =
+                    tr->calls + (EDA_HETERO_RECAL_CALLS << tr->probe_shift);
                 if (tr->probe_shift < EDA_HETERO_PROBE_SHIFT_MAX) {
                     tr->probe_shift++;
                 }
-                tr->next_probe_call =
-                    tr->calls + (EDA_HETERO_RECAL_CALLS << tr->probe_shift);
-            } else if (tr->gpu_alone_ns > 0.0 &&
-                       w_t > tr->gpu_alone_ns * EDA_HETERO_WALL_CREEP) {
+            } else if (want_gpu) {
                 tr->gpu_only = 1;
                 tr->cpu_only = 0;
+                tr->next_probe_call =
+                    tr->calls + (EDA_HETERO_RECAL_CALLS << tr->probe_shift);
                 if (tr->probe_shift < EDA_HETERO_PROBE_SHIFT_MAX) {
                     tr->probe_shift++;
                 }
-                tr->next_probe_call =
-                    tr->calls + (EDA_HETERO_RECAL_CALLS << tr->probe_shift);
             } else {
                 tr->cpu_only = 0;
                 tr->gpu_only = 0;
@@ -3553,6 +3803,10 @@ static void hpwl_encode_core(
     eda_hpwl_p p = {desc->n_cells, desc->n_nets, desc->n_pins, net_lo,
                     net_hi,        (uint32_t)desc->model, desc->gamma,
                     mask,          n_blks,       0u,           0u,     0u};
+    if (do_val > 1) {
+        p.pad0 = 0u;
+        p.pad1 = (uint32_t)do_val; // pin_hi for partial HETERO validation
+    }
 
     if (clear_st) enc_zero_u32(enc, c, sb->st_buf, 0u, 8u);
     enc_zero_u32(enc, c, sb->large_cnt, 0u, 1u);
@@ -3560,9 +3814,10 @@ static void hpwl_encode_core(
     enc_zero_u32(enc, c, gy_buf, gy_off, desc->n_cells);
 
     if (do_val) {
+        const uint32_t v_pins = (p.pad1 != 0u) ? p.pad1 : desc->n_pins;
         uint32_t vn = desc->n_cells;
-        if (desc->n_pins > vn) vn = desc->n_pins;
-        if (desc->n_nets > vn) vn = desc->n_nets;
+        if (v_pins > vn) vn = v_pins;
+        if (span > vn) vn = span;
         [enc setComputePipelineState:c->pso[K_VAL_HPWL]];
         [enc setBuffer:np_buf offset:np_off atIndex:0];
         [enc setBuffer:pc_buf offset:pc_off atIndex:1];
@@ -3860,12 +4115,6 @@ bm_status bm_gpu_eda_hpwl_grad_f32(
             const float *nw_p = nw_buf ? (const float *)nw_buf.contents : NULL;
             const float *cx_p = (const float *)cx_buf.contents;
             const float *cy_p = (const float *)cy_buf.contents;
-            st = bm_eda_validate_hpwl(desc, np_p, pc_p, ox_p, oy_p, nw_p, cx_p,
-                                      cy_p);
-            if (st != BM_OK) {
-                pthread_mutex_unlock(&ctx->lock);
-                return st;
-            }
             const uint64_t key =
                 mix_key(EDA_OP_HPWL, ((uint64_t)desc->n_cells << 32) | desc->n_nets,
                         desc->n_pins, ((uint64_t)nt << 2) | (uint64_t)desc->model);
@@ -3912,7 +4161,7 @@ bm_status bm_gpu_eda_hpwl_grad_f32(
                     return BM_ERR_METAL;
                 }
                 hpwl_encode_core(enc, ctx->cache, &sb, desc, 0u, desc->n_nets,
-                                 0, 1, 1, np_buf, 0u, pc_buf, 0u, ox_buf, 0u,
+                                 1, 1, 1, np_buf, 0u, pc_buf, 0u, ox_buf, 0u,
                                  oy_buf, 0u, nw_buf, 0u, cx_buf, 0u, cy_buf, 0u,
                                  gx_buf, 0u, gy_buf, 0u, nh_buf, 0u, ns_buf, 0u,
                                  tot_buf, 0u, sum_sc, 0u);
@@ -3942,7 +4191,19 @@ bm_status bm_gpu_eda_hpwl_grad_f32(
                 return st;
             }
 
-            // True concurrent HETERO split: GPU [0, split), CPU [split, n_nets)
+            // O(1) CSR split sanity check; fall back to full validator on anomaly
+            // to preserve exact NONFINITE > RANGE priority.
+            const uint32_t sp_pin = np_p[split];
+            if (np_p[0] != 0u || np_p[desc->n_nets] != desc->n_pins ||
+                sp_pin > desc->n_pins) {
+                st = bm_eda_validate_hpwl(desc, np_p, pc_p, ox_p, oy_p, nw_p,
+                                          cx_p, cy_p);
+                pthread_mutex_unlock(&ctx->lock);
+                return st != BM_OK ? st : BM_ERR_RANGE;
+            }
+
+            // True concurrent HETERO split: GPU validates & computes [0, split),
+            // CPU validates & computes [split, n_nets) concurrently.
             if (ctx->hetero_g_cap < desc->n_cells) {
                 float *nx = (float *)malloc((size_t)desc->n_cells * sizeof(float));
                 float *ny = (float *)malloc((size_t)desc->n_cells * sizeof(float));
@@ -3971,11 +4232,12 @@ bm_status bm_gpu_eda_hpwl_grad_f32(
                 pthread_mutex_unlock(&ctx->lock);
                 return BM_ERR_METAL;
             }
-            hpwl_encode_core(enc, ctx->cache, &sb, desc, 0u, (uint32_t)split, 0,
-                             1, 0, np_buf, 0u, pc_buf, 0u, ox_buf, 0u, oy_buf,
-                             0u, nw_buf, 0u, cx_buf, 0u, cy_buf, 0u, gx_buf, 0u,
-                             gy_buf, 0u, nh_buf, 0u, ns_buf, 0u, nil, 0u, nil,
-                             0u);
+            const int g_val = sp_pin > 1u ? (int)sp_pin : 1;
+            hpwl_encode_core(enc, ctx->cache, &sb, desc, 0u, (uint32_t)split,
+                             g_val, 1, 0, np_buf, 0u, pc_buf, 0u, ox_buf, 0u,
+                             oy_buf, 0u, nw_buf, 0u, cx_buf, 0u, cy_buf, 0u,
+                             gx_buf, 0u, gy_buf, 0u, nh_buf, 0u, ns_buf, 0u,
+                             nil, 0u, nil, 0u);
             [enc endEncoding];
 
             const uint64_t tw0 = bm_cpu_now_ns();
@@ -3988,7 +4250,7 @@ bm_status bm_gpu_eda_hpwl_grad_f32(
             double c_hpwl = 0.0, c_sm = 0.0;
             bm_status cst = bm_eda_cpu_hpwl_range(
                 desc, np_p, pc_p, ox_p, oy_p, nw_p, cx_p, cy_p, (uint32_t)split,
-                desc->n_nets, ctx->hetero_gx, ctx->hetero_gy,
+                desc->n_nets, 1, ctx->hetero_gx, ctx->hetero_gy,
                 nh_buf ? (float *)nh_buf.contents : NULL,
                 ns_buf ? (float *)ns_buf.contents : NULL, &c_hpwl, &c_sm, nt);
             const uint64_t cpu_ns = bm_cpu_now_ns() - ct0;
@@ -5303,13 +5565,15 @@ static void leg_encode_core(
 {
     const uint32_t nr = row_hi - row_lo;
     const uint32_t mask = (rb_buf ? 1u : 0u) | (cwt_buf ? 2u : 0u);
+    const uint32_t val_chi = (do_val > 1) ? (uint32_t)do_val : 0u;
     eda_leg_p p = {desc->n_rows, desc->n_cells, row_lo,          row_hi,
-                   desc->x_min,  desc->x_max,   desc->site_width, mask};
+                   desc->x_min,  desc->x_max,   desc->site_width, mask,
+                   0u,           val_chi,       0u,              0u};
 
     enc_zero_u32(enc, c, sb->st_buf, 0u, 8u);
     if (do_val) {
-        const uint32_t vn =
-            desc->n_cells > desc->n_rows ? desc->n_cells : desc->n_rows;
+        const uint32_t vc = (val_chi != 0u) ? val_chi : desc->n_cells;
+        const uint32_t vn = vc > nr ? vc : nr;
         [enc setComputePipelineState:c->pso[K_VAL_LEG]];
         [enc setBuffer:rp_buf offset:rp_off atIndex:0];
         [enc setBuffer:(rb_buf ? rb_buf : sb->dummy) offset:(rb_buf ? rb_off : 0u) atIndex:1];
@@ -5544,11 +5808,6 @@ bm_status bm_gpu_eda_legalize_rows_f32(
             const float *xi_p = (const float *)xi_buf.contents;
             const float *cw_p = (const float *)cw_buf.contents;
             const float *cwt_p = cwt_buf ? (const float *)cwt_buf.contents : NULL;
-            st = bm_eda_validate_legalize(desc, rp_p, rb_p, xi_p, cw_p, cwt_p);
-            if (st != BM_OK) {
-                pthread_mutex_unlock(&ctx->lock);
-                return st;
-            }
             const uint64_t key = mix_key(
                 EDA_OP_LEG, ((uint64_t)desc->n_rows << 32) | desc->n_cells,
                 desc->site_width > 0.0f ? 1ull : 0ull, (uint64_t)nt);
@@ -5569,6 +5828,20 @@ bm_status bm_gpu_eda_legalize_rows_f32(
                 }
                 pthread_mutex_unlock(&ctx->lock);
                 return st;
+            }
+
+            // Quick O(n_rows) row_ptr CSR monotonicity check before split.
+            if (path != 2) {
+                int rp_bad = (rp_p[0] != 0u || rp_p[desc->n_rows] != desc->n_cells);
+                for (uint32_t r = 0u; !rp_bad && r < desc->n_rows; r++) {
+                    if (rp_p[r] > rp_p[r + 1u]) rp_bad = 1;
+                }
+                if (rp_bad) {
+                    st = bm_eda_validate_legalize(desc, rp_p, rb_p, xi_p, cw_p,
+                                                  cwt_p);
+                    pthread_mutex_unlock(&ctx->lock);
+                    return st != BM_OK ? st : BM_ERR_RANGE;
+                }
             }
 
             const uint32_t split_r =
@@ -5594,7 +5867,7 @@ bm_status bm_gpu_eda_legalize_rows_f32(
                     pthread_mutex_unlock(&ctx->lock);
                     return BM_ERR_METAL;
                 }
-                leg_encode_core(enc, ctx->cache, &sb, desc, 0u, desc->n_rows, 0,
+                leg_encode_core(enc, ctx->cache, &sb, desc, 0u, desc->n_rows, 1,
                                 rp_buf, 0u, rb_buf, 0u, xi_buf, 0u, cw_buf, 0u,
                                 cwt_buf, 0u, xo_buf, 0u, tot_buf, 0u, sum_sc,
                                 0u);
@@ -5623,7 +5896,8 @@ bm_status bm_gpu_eda_legalize_rows_f32(
                 return st;
             }
 
-            // Concurrent 128B-disjoint HETERO split: GPU rows [0, split_r), CPU [split_r, n_rows)
+            // Concurrent 128B-disjoint HETERO split: GPU validates & computes
+            // [0, split_r), CPU validates & computes [split_r, n_rows).
             leg_sc_b sb;
             if (!leg_prep_scratch(ctx->sync_sc, ctx->dev, split_r,
                                   desc->n_cells, desc->site_width, &sb)) {
@@ -5637,9 +5911,10 @@ bm_status bm_gpu_eda_legalize_rows_f32(
                 pthread_mutex_unlock(&ctx->lock);
                 return BM_ERR_METAL;
             }
-            leg_encode_core(enc, ctx->cache, &sb, desc, 0u, split_r, 0, rp_buf,
-                            0u, rb_buf, 0u, xi_buf, 0u, cw_buf, 0u, cwt_buf, 0u,
-                            xo_buf, 0u, nil, 0u, nil, 0u);
+            const int g_val = rp_p[split_r] > 1u ? (int)rp_p[split_r] : 1;
+            leg_encode_core(enc, ctx->cache, &sb, desc, 0u, split_r, g_val,
+                            rp_buf, 0u, rb_buf, 0u, xi_buf, 0u, cw_buf, 0u,
+                            cwt_buf, 0u, xo_buf, 0u, nil, 0u, nil, 0u);
             [enc endEncoding];
 
             const uint64_t tw0 = bm_cpu_now_ns();
@@ -5651,7 +5926,7 @@ bm_status bm_gpu_eda_legalize_rows_f32(
             const uint64_t ct0 = bm_cpu_now_ns();
             double c_l1 = 0.0, c_qd = 0.0, c_md = 0.0;
             bm_status cst = bm_eda_cpu_legalize_range(
-                desc, rp_p, rb_p, xi_p, cw_p, cwt_p, split_r, desc->n_rows,
+                desc, rp_p, rb_p, xi_p, cw_p, cwt_p, split_r, desc->n_rows, 1,
                 (float *)xo_buf.contents, &c_l1, &c_qd, &c_md, nt);
             const uint64_t cpu_ns = bm_cpu_now_ns() - ct0;
 
@@ -5759,7 +6034,8 @@ static int sta_prep_scratch(BmEdaScratch *sc, id<MTLDevice> dev,
                             int need_ae, int need_rl, int need_re,
                             int need_aux_cm, sta_sc_b *out)
 {
-    const uint64_t ncp_b = (uint64_t)desc->n_corners * desc->n_pins * 4ull;
+    const uint64_t nc_pad = ((uint64_t)desc->n_corners + 3ull) & ~3ull;
+    const uint64_t ncp_b = nc_pad * desc->n_pins * 4ull;
     const uint64_t pl_b = (uint64_t)desc->n_pins * 4ull;
     const uint64_t ind_b = (uint64_t)desc->n_levels * 12ull;
     const uint64_t acm_b = (uint64_t)desc->n_corners * 16ull;
@@ -5807,7 +6083,9 @@ static void sta_encode_core(
 {
     uint32_t mask = (slew_buf ? 1u : 0u) | (pil_buf ? 2u : 0u) |
                     (pie_buf ? 4u : 0u) | (por_buf ? 8u : 0u) |
-                    (poh_buf ? 16u : 0u);
+                    (poh_buf ? 16u : 0u) |
+                    ((al_buf == nil && ae_buf == nil) ? 32u : 0u) |
+                    ((rl_buf == nil && re_buf == nil) ? 64u : 0u);
     eda_sta_p p = {desc->n_pins, desc->n_edges, desc->n_levels, desc->n_corners,
                    c_lo,         c_hi,          0u,             0u,
                    mask,         0u,            0u,             0u};
@@ -6250,13 +6528,6 @@ bm_status bm_gpu_eda_sta_propagate_f32(
             const float *por_p = por_buf ? (const float *)por_buf.contents : NULL;
             const float *poh_p = poh_buf ? (const float *)poh_buf.contents : NULL;
 
-            st = bm_eda_validate_sta(desc, lp_p, lpin_p, ip_p, is_p, op_p, od_p,
-                                     oe_p, arcs_p, crn_p, slew_p, pil_p, pie_p,
-                                     por_p, poh_p);
-            if (st != BM_OK) {
-                pthread_mutex_unlock(&ctx->lock);
-                return st;
-            }
             const uint64_t key =
                 mix_key(EDA_OP_STA,
                         ((uint64_t)desc->n_pins << 32) | desc->n_edges,
@@ -6309,7 +6580,7 @@ bm_status bm_gpu_eda_sta_propagate_f32(
                     return BM_ERR_METAL;
                 }
                 sta_encode_core(enc, ctx->cache, &sb, desc, 0u, desc->n_corners,
-                                0, lp_buf, 0u, lpin_buf, 0u, ip_buf, 0u, is_buf,
+                                1, lp_buf, 0u, lpin_buf, 0u, ip_buf, 0u, is_buf,
                                 0u, op_buf, 0u, od_buf, 0u, oe_buf, 0u,
                                 arcs_buf, 0u, crn_buf, 0u, slew_buf, 0u,
                                 pil_buf, 0u, pie_buf, 0u, por_buf, 0u, poh_buf,
@@ -6343,6 +6614,15 @@ bm_status bm_gpu_eda_sta_propagate_f32(
                 return st;
             }
 
+            const uint64_t tw0 = bm_cpu_now_ns();
+            st = bm_eda_validate_sta(desc, lp_p, lpin_p, ip_p, is_p, op_p, od_p,
+                                     oe_p, arcs_p, crn_p, slew_p, pil_p, pie_p,
+                                     por_p, poh_p);
+            if (st != BM_OK) {
+                pthread_mutex_unlock(&ctx->lock);
+                return st;
+            }
+
             // Concurrent 128B-disjoint HETERO split: GPU corners [0, split_c),
             // CPU corners [split_c, n_corners). GPU writes corner metrics into
             // aux_cm and CPU writes into stack cpu_cm to keep corner_metrics_out
@@ -6370,7 +6650,6 @@ bm_status bm_gpu_eda_sta_propagate_f32(
                             sb.aux_cm, 0u, nil, 0u);
             [enc endEncoding];
 
-            const uint64_t tw0 = bm_cpu_now_ns();
             const int need_ts = cal_wait || (info != NULL);
             const uint64_t sig = need_ts ? 0ull : ++ctx->signal;
             if (sig != 0ull) [cb encodeSignalEvent:ctx->event value:sig];

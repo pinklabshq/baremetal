@@ -483,6 +483,74 @@ bm_status bm_eda_sta_toposort_levels(uint32_t n_pins, uint32_t n_edges,
 // Pillar 1: Exact HPWL & Smooth WA/LSE Wirelength Gradient
 // ---------------------------------------------------------------------------
 
+typedef struct eda_val_hpwl_job {
+    const bm_eda_hpwl_desc *desc;
+    const uint32_t *net_ptr;
+    const uint32_t *pin_cell;
+    const float *pin_ox;
+    const float *pin_oy;
+    const float *net_weight;
+    const float *cell_x;
+    const float *cell_y;
+    _Atomic int err;
+} eda_val_hpwl_job;
+
+static void eda_val_hpwl_worker(void *ctx, uint32_t idx, uint32_t chunks)
+{
+    eda_val_hpwl_job *j = (eda_val_hpwl_job *)ctx;
+    const bm_eda_hpwl_desc *d = j->desc;
+    bm_status st = BM_OK;
+    const uint32_t c0 = (uint32_t)(((uint64_t)d->n_cells * idx) / chunks);
+    const uint32_t c1 = (uint32_t)(((uint64_t)d->n_cells * (idx + 1u)) / chunks);
+    for (uint32_t i = c0; i < c1; i++) {
+        if (!isfinite(j->cell_x[i]) || !isfinite(j->cell_y[i])) {
+            atomic_record_err(&j->err, BM_ERR_NONFINITE);
+            return;
+        }
+    }
+    const uint32_t p0 = (uint32_t)(((uint64_t)d->n_pins * idx) / chunks);
+    const uint32_t p1 = (uint32_t)(((uint64_t)d->n_pins * (idx + 1u)) / chunks);
+    if (j->pin_ox != NULL) {
+        for (uint32_t p = p0; p < p1; p++) {
+            if (!isfinite(j->pin_ox[p])) {
+                atomic_record_err(&j->err, BM_ERR_NONFINITE);
+                return;
+            }
+        }
+    }
+    if (j->pin_oy != NULL) {
+        for (uint32_t p = p0; p < p1; p++) {
+            if (!isfinite(j->pin_oy[p])) {
+                atomic_record_err(&j->err, BM_ERR_NONFINITE);
+                return;
+            }
+        }
+    }
+    const uint32_t e0 = (uint32_t)(((uint64_t)d->n_nets * idx) / chunks);
+    const uint32_t e1 = (uint32_t)(((uint64_t)d->n_nets * (idx + 1u)) / chunks);
+    if (j->net_weight != NULL) {
+        for (uint32_t e = e0; e < e1; e++) {
+            const float w = j->net_weight[e];
+            if (!isfinite(w)) {
+                atomic_record_err(&j->err, BM_ERR_NONFINITE);
+                return;
+            }
+            if (w < 0.0f) st = merge_err(st, BM_ERR_RANGE);
+        }
+    }
+    if (idx == 0u &&
+        (j->net_ptr[0] != 0u || j->net_ptr[d->n_nets] != d->n_pins)) {
+        st = merge_err(st, BM_ERR_RANGE);
+    }
+    for (uint32_t e = e0; e < e1; e++) {
+        if (j->net_ptr[e] > j->net_ptr[e + 1u]) st = merge_err(st, BM_ERR_RANGE);
+    }
+    for (uint32_t p = p0; p < p1; p++) {
+        if (j->pin_cell[p] >= d->n_cells) st = merge_err(st, BM_ERR_RANGE);
+    }
+    if (st != BM_OK) atomic_record_err(&j->err, st);
+}
+
 HIDDEN bm_status bm_eda_validate_hpwl(const bm_eda_hpwl_desc *desc,
                                       const uint32_t *net_ptr,
                                       const uint32_t *pin_cell,
@@ -490,39 +558,19 @@ HIDDEN bm_status bm_eda_validate_hpwl(const bm_eda_hpwl_desc *desc,
                                       const float *net_weight,
                                       const float *cell_x, const float *cell_y)
 {
-    bm_status st = BM_OK;
-    for (uint32_t i = 0u; i < desc->n_cells; i++) {
-        if (!isfinite(cell_x[i]) || !isfinite(cell_y[i])) {
-            return BM_ERR_NONFINITE;
-        }
+    eda_val_hpwl_job job = {desc,     net_ptr,    pin_cell, pin_ox, pin_oy,
+                            net_weight, cell_x,   cell_y,   0};
+    atomic_init(&job.err, BM_OK);
+    uint32_t nt = 1u;
+    if (desc->n_pins >= 16384u || desc->n_cells >= 16384u) {
+        nt = resolve_threads(NULL, (uint64_t)desc->n_pins * 16ull);
     }
-    if (pin_ox != NULL) {
-        for (uint32_t p = 0u; p < desc->n_pins; p++) {
-            if (!isfinite(pin_ox[p])) return BM_ERR_NONFINITE;
-        }
+    if (nt <= 1u) {
+        eda_val_hpwl_worker(&job, 0u, 1u);
+    } else {
+        bm_pool_run(eda_val_hpwl_worker, &job, nt, nt);
     }
-    if (pin_oy != NULL) {
-        for (uint32_t p = 0u; p < desc->n_pins; p++) {
-            if (!isfinite(pin_oy[p])) return BM_ERR_NONFINITE;
-        }
-    }
-    if (net_weight != NULL) {
-        for (uint32_t e = 0u; e < desc->n_nets; e++) {
-            const float w = net_weight[e];
-            if (!isfinite(w)) return BM_ERR_NONFINITE;
-            if (w < 0.0f) st = merge_err(st, BM_ERR_RANGE);
-        }
-    }
-    if (net_ptr[0] != 0u || net_ptr[desc->n_nets] != desc->n_pins) {
-        st = merge_err(st, BM_ERR_RANGE);
-    }
-    for (uint32_t e = 0u; e < desc->n_nets; e++) {
-        if (net_ptr[e] > net_ptr[e + 1u]) st = merge_err(st, BM_ERR_RANGE);
-    }
-    for (uint32_t p = 0u; p < desc->n_pins; p++) {
-        if (pin_cell[p] >= desc->n_cells) st = merge_err(st, BM_ERR_RANGE);
-    }
-    return st;
+    return (bm_status)atomic_load_explicit(&job.err, memory_order_relaxed);
 }
 
 typedef struct eda_hpwl_job {
@@ -536,6 +584,9 @@ typedef struct eda_hpwl_job {
     const float *cell_y;
     uint32_t net_lo;
     uint32_t net_hi;
+    uint32_t pin_lo;
+    uint32_t pin_hi;
+    int validate_range;
     float *grad_x;
     float *grad_y;
     float *net_hpwl;
@@ -569,83 +620,128 @@ static void eda_hpwl_eval_net(const eda_hpwl_job *j, uint32_t e, float *gx_dst,
     const float gamma = j->desc->gamma;
     const int is_wa = (j->desc->model == BM_EDA_WL_WA);
 
-    float xmin = FLT_MAX, xmax = -FLT_MAX;
-    float ymin = FLT_MAX, ymax = -FLT_MAX;
-    for (uint32_t p = p0; p < p1; p++) {
-        const uint32_t c = pc[p];
-        const float xp = ox ? cx[c] + ox[p] : cx[c];
-        const float yp = oy ? cy[c] + oy[p] : cy[c];
-        if (xp < xmin) xmin = xp;
-        if (xp > xmax) xmax = xp;
-        if (yp < ymin) ymin = yp;
-        if (yp > ymax) ymax = yp;
-    }
-    const float hx = xmax - xmin;
-    const float hy = ymax - ymin;
-    if (!isfinite(hx) || !isfinite(hy)) {
-        atomic_record_err((_Atomic int *)&j->err, BM_ERR_NONFINITE);
+    // Fast exact 2-pin net path (1 NEON exp call total instead of 8 scalar expf).
+    if (deg == 2u) {
+        const uint32_t c0 = pc[p0], c1 = pc[p0 + 1u];
+        const float x0 = ox ? cx[c0] + ox[p0] : cx[c0];
+        const float x1 = ox ? cx[c1] + ox[p0 + 1u] : cx[c1];
+        const float y0 = oy ? cy[c0] + oy[p0] : cy[c0];
+        const float y1 = oy ? cy[c1] + oy[p0 + 1u] : cy[c1];
+        const float hx = fabsf(x1 - x0);
+        const float hy = fabsf(y1 - y0);
+        if (!isfinite(hx) || !isfinite(hy)) {
+            atomic_record_err((_Atomic int *)&j->err, BM_ERR_NONFINITE);
+            return;
+        }
+        const float args[4] = {-hx / gamma, -hy / gamma, 0.0f, 0.0f};
+        float ev[4];
+        vst1q_f32(ev, neon_exp_neg_f32(vld1q_f32(args)));
+        const double ex = (double)ev[0], ey = (double)ev[1];
+        const double dgam = (double)gamma;
+        const double sx = 1.0 + ex, sy = 1.0 + ey;
+        double wx, wy, gx_mag, gy_mag;
+        if (is_wa) {
+            const double rx = (1.0 - ex) / sx;
+            const double ry = (1.0 - ey) / sy;
+            wx = (double)hx * rx;
+            wy = (double)hy * ry;
+            gx_mag = hx == 0.0f
+                         ? 0.0
+                         : (rx + (2.0 * (double)hx * ex) / (dgam * sx * sx));
+            gy_mag = hy == 0.0f
+                         ? 0.0
+                         : (ry + (2.0 * (double)hy * ey) / (dgam * sy * sy));
+        } else {
+            wx = (double)hx + 2.0 * dgam * log(sx);
+            wy = (double)hy + 2.0 * dgam * log(sy);
+            gx_mag = hx == 0.0f ? 0.0 : (1.0 - ex) / sx;
+            gy_mag = hy == 0.0f ? 0.0 : (1.0 - ey) / sy;
+        }
+        const double w_hpwl = (double)we * ((double)hx + (double)hy);
+        const double w_sm = (double)we * (wx + wy);
+        if (!isfinite(w_hpwl) || !isfinite(w_sm)) {
+            atomic_record_err((_Atomic int *)&j->err, BM_ERR_NONFINITE);
+            return;
+        }
+        *hpwl_acc += w_hpwl;
+        *smooth_acc += w_sm;
+        if (j->net_hpwl != NULL) j->net_hpwl[e] = (float)w_hpwl;
+        if (j->net_smooth != NULL) j->net_smooth[e] = (float)w_sm;
+        if (c0 != c1) {
+            const float fgx =
+                (float)((double)we * (x1 >= x0 ? gx_mag : -gx_mag));
+            const float fgy =
+                (float)((double)we * (y1 >= y0 ? gy_mag : -gy_mag));
+            if (!isfinite(fgx) || !isfinite(fgy)) {
+                atomic_record_err((_Atomic int *)&j->err, BM_ERR_NONFINITE);
+                return;
+            }
+            if (use_atomic) {
+                atomic_add_f32((_Atomic uint32_t *)(gx_dst + c1), fgx);
+                atomic_add_f32((_Atomic uint32_t *)(gx_dst + c0), -fgx);
+                atomic_add_f32((_Atomic uint32_t *)(gy_dst + c1), fgy);
+                atomic_add_f32((_Atomic uint32_t *)(gy_dst + c0), -fgy);
+            } else {
+                gx_dst[c1] += fgx;
+                gx_dst[c0] -= fgx;
+                gy_dst[c1] += fgy;
+                gy_dst[c0] -= fgy;
+            }
+        }
         return;
     }
 
-    double sxp = 0.0, sxm = 0.0, nxp = 0.0, nxm = 0.0;
-    double syp = 0.0, sym = 0.0, nyp = 0.0, nym = 0.0;
-
-    // Fast small-net path (deg <= 64): cache pin coords and expf values once!
+    // Fast small-net path (3 <= deg <= 64): single gather + 1 NEON exp per pin.
     if (deg <= 64u) {
+        uint32_t cid_a[64];
         float px_a[64], py_a[64];
-        float exp_xp[64], exp_xm[64], exp_yp[64], exp_ym[64];
+        float ev_a[64 * 4];
+        float xmin = FLT_MAX, xmax = -FLT_MAX;
+        float ymin = FLT_MAX, ymax = -FLT_MAX;
         for (uint32_t k = 0u; k < deg; k++) {
             const uint32_t p = p0 + k;
             const uint32_t c = pc[p];
-            px_a[k] = ox ? cx[c] + ox[p] : cx[c];
-            py_a[k] = oy ? cy[c] + oy[p] : cy[c];
+            cid_a[k] = c;
+            const float xp = ox ? cx[c] + ox[p] : cx[c];
+            const float yp = oy ? cy[c] + oy[p] : cy[c];
+            px_a[k] = xp;
+            py_a[k] = yp;
+            if (xp < xmin) xmin = xp;
+            if (xp > xmax) xmax = xp;
+            if (yp < ymin) ymin = yp;
+            if (yp > ymax) ymax = yp;
         }
-        const float32x4_t vxmax = vdupq_n_f32(xmax);
-        const float32x4_t vxmin = vdupq_n_f32(xmin);
-        const float32x4_t vymax = vdupq_n_f32(ymax);
-        const float32x4_t vymin = vdupq_n_f32(ymin);
-        const float32x4_t vgam = vdupq_n_f32(gamma);
-        uint32_t k = 0u;
-        for (; k + 4u <= deg; k += 4u) {
-            const float32x4_t vx = vld1q_f32(px_a + k);
-            const float32x4_t vy = vld1q_f32(py_a + k);
-            const float32x4_t dxp = vsubq_f32(vx, vxmax);
-            const float32x4_t dxm = vsubq_f32(vxmin, vx);
-            const float32x4_t dyp = vsubq_f32(vy, vymax);
-            const float32x4_t dym = vsubq_f32(vymin, vy);
-            const float32x4_t ex_p = neon_exp_neg_f32(vdivq_f32(dxp, vgam));
-            const float32x4_t ex_m = neon_exp_neg_f32(vdivq_f32(dxm, vgam));
-            const float32x4_t ey_p = neon_exp_neg_f32(vdivq_f32(dyp, vgam));
-            const float32x4_t ey_m = neon_exp_neg_f32(vdivq_f32(dym, vgam));
-            vst1q_f32(exp_xp + k, ex_p);
-            vst1q_f32(exp_xm + k, ex_m);
-            vst1q_f32(exp_yp + k, ey_p);
-            vst1q_f32(exp_ym + k, ey_m);
+        const float hx = xmax - xmin;
+        const float hy = ymax - ymin;
+        if (!isfinite(hx) || !isfinite(hy)) {
+            atomic_record_err((_Atomic int *)&j->err, BM_ERR_NONFINITE);
+            return;
         }
-        for (; k < deg; k++) {
-            const float axp = (px_a[k] - xmax) / gamma;
-            const float axm = (xmin - px_a[k]) / gamma;
-            const float ayp = (py_a[k] - ymax) / gamma;
-            const float aym = (ymin - py_a[k]) / gamma;
-            exp_xp[k] = axp > -88.0f ? expf(axp) : 0.0f;
-            exp_xm[k] = axm > -88.0f ? expf(axm) : 0.0f;
-            exp_yp[k] = ayp > -88.0f ? expf(ayp) : 0.0f;
-            exp_ym[k] = aym > -88.0f ? expf(aym) : 0.0f;
-        }
+        const int has_inv = (gamma > 1.0e-20f && gamma < 1.0e20f);
+        const float32x4_t vscale =
+            vdupq_n_f32(has_inv ? (1.0f / gamma) : gamma);
+        double sxp = 0.0, sxm = 0.0, nxp = 0.0, nxm = 0.0;
+        double syp = 0.0, sym = 0.0, nyp = 0.0, nym = 0.0;
         for (uint32_t m = 0u; m < deg; m++) {
-            const double ep_x = (double)exp_xp[m];
-            const double em_x = (double)exp_xm[m];
-            const double ep_y = (double)exp_yp[m];
-            const double em_y = (double)exp_ym[m];
+            const float xp = px_a[m], yp = py_a[m];
+            const float args[4] = {xp - xmax, xmin - xp, yp - ymax, ymin - yp};
+            float32x4_t va = vld1q_f32(args);
+            va = has_inv ? vmulq_f32(va, vscale) : vdivq_f32(va, vscale);
+            const float32x4_t ve = neon_exp_neg_f32(va);
+            vst1q_f32(ev_a + 4u * m, ve);
+            const double ep_x = (double)ev_a[4u * m + 0u];
+            const double em_x = (double)ev_a[4u * m + 1u];
+            const double ep_y = (double)ev_a[4u * m + 2u];
+            const double em_y = (double)ev_a[4u * m + 3u];
             sxp += ep_x;
             sxm += em_x;
             syp += ep_y;
             sym += em_y;
             if (is_wa) {
-                if (ep_x != 0.0) nxp += ((double)px_a[m] - (double)xmax) * ep_x;
-                if (em_x != 0.0) nxm += ((double)px_a[m] - (double)xmin) * em_x;
-                if (ep_y != 0.0) nyp += ((double)py_a[m] - (double)ymax) * ep_y;
-                if (em_y != 0.0) nym += ((double)py_a[m] - (double)ymin) * em_y;
+                if (ep_x != 0.0) nxp += ((double)xp - (double)xmax) * ep_x;
+                if (em_x != 0.0) nxm += ((double)xp - (double)xmin) * em_x;
+                if (ep_y != 0.0) nyp += ((double)yp - (double)ymax) * ep_y;
+                if (em_y != 0.0) nym += ((double)yp - (double)ymin) * em_y;
             }
         }
         const double w_hpwl = (double)we * ((double)hx + (double)hy);
@@ -673,33 +769,35 @@ static void eda_hpwl_eval_net(const eda_hpwl_job *j, uint32_t e, float *gx_dst,
         if (j->net_smooth != NULL) j->net_smooth[e] = (float)w_sm;
 
         const double dgam = (double)gamma;
+        const double inv_sxp = 1.0 / sxp, inv_sxm = 1.0 / sxm;
+        const double inv_syp = 1.0 / syp, inv_sym = 1.0 / sym;
         for (uint32_t m = 0u; m < deg; m++) {
-            const uint32_t c = pc[p0 + m];
+            const uint32_t c = cid_a[m];
             double gx = 0.0, gy = 0.0;
-            const double ep_x = (double)exp_xp[m];
-            const double em_x = (double)exp_xm[m];
-            const double ep_y = (double)exp_yp[m];
-            const double em_y = (double)exp_ym[m];
+            const double ep_x = (double)ev_a[4u * m + 0u];
+            const double em_x = (double)ev_a[4u * m + 1u];
+            const double ep_y = (double)ev_a[4u * m + 2u];
+            const double em_y = (double)ev_a[4u * m + 3u];
             if (is_wa) {
                 if (ep_x != 0.0) {
-                    gx += (ep_x / sxp) *
+                    gx += (ep_x * inv_sxp) *
                           (1.0 + (((double)px_a[m] - (double)xmax) - muxp) / dgam);
                 }
                 if (em_x != 0.0) {
-                    gx -= (em_x / sxm) *
+                    gx -= (em_x * inv_sxm) *
                           (1.0 - (((double)px_a[m] - (double)xmin) - muxm) / dgam);
                 }
                 if (ep_y != 0.0) {
-                    gy += (ep_y / syp) *
+                    gy += (ep_y * inv_syp) *
                           (1.0 + (((double)py_a[m] - (double)ymax) - muyp) / dgam);
                 }
                 if (em_y != 0.0) {
-                    gy -= (em_y / sym) *
+                    gy -= (em_y * inv_sym) *
                           (1.0 - (((double)py_a[m] - (double)ymin) - muym) / dgam);
                 }
             } else {
-                gx = ep_x / sxp - em_x / sxm;
-                gy = ep_y / syp - em_y / sym;
+                gx = ep_x * inv_sxp - em_x * inv_sxm;
+                gy = ep_y * inv_syp - em_y * inv_sym;
             }
             const float fgx = (float)((double)we * gx);
             const float fgy = (float)((double)we * gy);
@@ -719,6 +817,25 @@ static void eda_hpwl_eval_net(const eda_hpwl_job *j, uint32_t e, float *gx_dst,
     }
 
     // Large / giant clock net path (deg > 64): streaming 2-pass double reduction
+    float xmin = FLT_MAX, xmax = -FLT_MAX;
+    float ymin = FLT_MAX, ymax = -FLT_MAX;
+    for (uint32_t p = p0; p < p1; p++) {
+        const uint32_t c = pc[p];
+        const float xp = ox ? cx[c] + ox[p] : cx[c];
+        const float yp = oy ? cy[c] + oy[p] : cy[c];
+        if (xp < xmin) xmin = xp;
+        if (xp > xmax) xmax = xp;
+        if (yp < ymin) ymin = yp;
+        if (yp > ymax) ymax = yp;
+    }
+    const float hx = xmax - xmin;
+    const float hy = ymax - ymin;
+    if (!isfinite(hx) || !isfinite(hy)) {
+        atomic_record_err((_Atomic int *)&j->err, BM_ERR_NONFINITE);
+        return;
+    }
+    double sxp = 0.0, sxm = 0.0, nxp = 0.0, nxm = 0.0;
+    double syp = 0.0, sym = 0.0, nyp = 0.0, nym = 0.0;
     for (uint32_t p = p0; p < p1; p++) {
         const uint32_t c = pc[p];
         const float xp = ox ? cx[c] + ox[p] : cx[c];
@@ -817,6 +934,21 @@ static void eda_hpwl_eval_net(const eda_hpwl_job *j, uint32_t e, float *gx_dst,
     }
 }
 
+typedef struct eda_zero_pair_job {
+    float *a;
+    float *b;
+    uint32_t n;
+} eda_zero_pair_job;
+
+static void eda_zero_pair_worker(void *ctx, uint32_t idx, uint32_t chunks)
+{
+    const eda_zero_pair_job *z = (const eda_zero_pair_job *)ctx;
+    const uint32_t lo = (uint32_t)(((uint64_t)z->n * idx) / chunks);
+    const uint32_t hi = (uint32_t)(((uint64_t)z->n * (idx + 1u)) / chunks);
+    memset(z->a + lo, 0, (size_t)(hi - lo) * sizeof(float));
+    memset(z->b + lo, 0, (size_t)(hi - lo) * sizeof(float));
+}
+
 static void eda_hpwl_worker(void *ctx, uint32_t idx, uint32_t chunks)
 {
     eda_hpwl_job *j = (eda_hpwl_job *)ctx;
@@ -824,8 +956,79 @@ static void eda_hpwl_worker(void *ctx, uint32_t idx, uint32_t chunks)
     const uint32_t lo = j->net_lo + (uint32_t)(((uint64_t)span * idx) / chunks);
     const uint32_t hi =
         j->net_lo + (uint32_t)(((uint64_t)span * (idx + 1u)) / chunks);
+    if (j->validate_range) {
+        bm_status lst = BM_OK;
+        int mono_ok = 1;
+        for (uint32_t e = lo; e < hi; e++) {
+            if (j->net_ptr[e] > j->net_ptr[e + 1u] ||
+                j->net_ptr[e + 1u] > j->desc->n_pins) {
+                mono_ok = 0;
+                lst = merge_err(lst, BM_ERR_RANGE);
+            }
+        }
+        const uint32_t pspan = j->pin_hi - j->pin_lo;
+        const uint32_t plo =
+            mono_ok ? j->net_ptr[lo]
+                    : (j->pin_lo + (uint32_t)(((uint64_t)pspan * idx) / chunks));
+        const uint32_t phi =
+            mono_ok
+                ? j->net_ptr[hi]
+                : (j->pin_lo + (uint32_t)(((uint64_t)pspan * (idx + 1u)) / chunks));
+        if (j->pin_ox != NULL) {
+            for (uint32_t p = plo; p < phi; p++) {
+                if (!isfinite(j->pin_ox[p])) {
+                    lst = BM_ERR_NONFINITE;
+                    break;
+                }
+            }
+        }
+        if (lst != BM_ERR_NONFINITE && j->pin_oy != NULL) {
+            for (uint32_t p = plo; p < phi; p++) {
+                if (!isfinite(j->pin_oy[p])) {
+                    lst = BM_ERR_NONFINITE;
+                    break;
+                }
+            }
+        }
+        if (lst != BM_ERR_NONFINITE && j->net_weight != NULL) {
+            for (uint32_t e = lo; e < hi; e++) {
+                const float w = j->net_weight[e];
+                if (!isfinite(w)) {
+                    lst = BM_ERR_NONFINITE;
+                    break;
+                }
+                if (w < 0.0f) lst = merge_err(lst, BM_ERR_RANGE);
+            }
+        }
+        if (lst != BM_ERR_NONFINITE) {
+            for (uint32_t p = plo; p < phi; p++) {
+                if (j->pin_cell[p] >= j->desc->n_cells) {
+                    lst = merge_err(lst, BM_ERR_RANGE);
+                }
+            }
+        }
+        if (lst != BM_OK) {
+            atomic_record_err(&j->err, lst);
+            j->part_hpwl[idx] = 0.0;
+            j->part_smooth[idx] = 0.0;
+            return;
+        }
+        for (uint32_t p = plo; p < phi; p++) {
+            const uint32_t c = j->pin_cell[p];
+            if (!isfinite(j->cell_x[c]) || !isfinite(j->cell_y[c])) {
+                atomic_record_err(&j->err, BM_ERR_NONFINITE);
+                j->part_hpwl[idx] = 0.0;
+                j->part_smooth[idx] = 0.0;
+                return;
+            }
+        }
+    }
     float *gx_dst = j->use_atomic ? j->grad_x : j->chunk_gx[idx];
     float *gy_dst = j->use_atomic ? j->grad_y : j->chunk_gy[idx];
+    if (!j->use_atomic && idx > 0u) {
+        memset(gx_dst, 0, (size_t)j->desc->n_cells * sizeof(float));
+        memset(gy_dst, 0, (size_t)j->desc->n_cells * sizeof(float));
+    }
     double hp = 0.0, sm = 0.0;
     for (uint32_t e = lo; e < hi; e++) {
         eda_hpwl_eval_net(j, e, gx_dst, gy_dst, j->use_atomic, &hp, &sm);
@@ -870,12 +1073,19 @@ HIDDEN bm_status bm_eda_cpu_hpwl_range(
     const bm_eda_hpwl_desc *desc, const uint32_t *net_ptr,
     const uint32_t *pin_cell, const float *pin_ox, const float *pin_oy,
     const float *net_weight, const float *cell_x, const float *cell_y,
-    uint32_t net_lo, uint32_t net_hi, float *grad_x_out, float *grad_y_out,
-    float *net_hpwl_out, float *net_smooth_out, double *hpwl_out,
-    double *smooth_out, uint32_t threads)
+    uint32_t net_lo, uint32_t net_hi, int validate_range, float *grad_x_out,
+    float *grad_y_out, float *net_hpwl_out, float *net_smooth_out,
+    double *hpwl_out, double *smooth_out, uint32_t threads)
 {
-    memset(grad_x_out, 0, (size_t)desc->n_cells * sizeof(float));
-    memset(grad_y_out, 0, (size_t)desc->n_cells * sizeof(float));
+    uint32_t nt = threads < 1u ? 1u : threads;
+    if (nt > BM_EDA_MAX_THREADS) nt = BM_EDA_MAX_THREADS;
+    if (desc->n_cells >= 32768u && nt > 1u) {
+        eda_zero_pair_job zj = {grad_x_out, grad_y_out, desc->n_cells};
+        bm_pool_run(eda_zero_pair_worker, &zj, nt, nt);
+    } else {
+        memset(grad_x_out, 0, (size_t)desc->n_cells * sizeof(float));
+        memset(grad_y_out, 0, (size_t)desc->n_cells * sizeof(float));
+    }
     if (net_lo >= net_hi) {
         *hpwl_out = 0.0;
         *smooth_out = 0.0;
@@ -894,6 +1104,9 @@ HIDDEN bm_status bm_eda_cpu_hpwl_range(
     job.cell_y = cell_y;
     job.net_lo = net_lo;
     job.net_hi = net_hi;
+    job.pin_lo = net_ptr[net_lo];
+    job.pin_hi = net_ptr[net_hi];
+    job.validate_range = validate_range;
     job.grad_x = grad_x_out;
     job.grad_y = grad_y_out;
     job.net_hpwl = net_hpwl_out;
@@ -901,9 +1114,7 @@ HIDDEN bm_status bm_eda_cpu_hpwl_range(
     atomic_init(&job.err, BM_OK);
 
     const uint32_t span = net_hi - net_lo;
-    uint32_t nt = threads < 1u ? 1u : threads;
     if (nt > span) nt = span;
-    if (nt > BM_EDA_MAX_THREADS) nt = BM_EDA_MAX_THREADS;
 
     if (nt == 1u) {
         job.use_atomic = 0;
@@ -918,11 +1129,10 @@ HIDDEN bm_status bm_eda_cpu_hpwl_range(
     const uint64_t priv_bytes =
         (uint64_t)(nt - 1u) * (uint64_t)desc->n_cells * 8ull;
     float *slab = NULL;
-    if (priv_bytes <= (64ull << 20)) {
+    if (priv_bytes <= (16ull << 20) && (uint64_t)span * 2ull >= desc->n_cells) {
         slab = (float *)eda_tls_get((size_t)priv_bytes);
     }
     if (slab != NULL) {
-        memset(slab, 0, (size_t)priv_bytes);
         job.use_atomic = 0;
         job.chunk_gx[0] = grad_x_out;
         job.chunk_gy[0] = grad_y_out;
@@ -931,6 +1141,9 @@ HIDDEN bm_status bm_eda_cpu_hpwl_range(
             job.chunk_gy[t] = job.chunk_gx[t] + desc->n_cells;
         }
         bm_pool_run(eda_hpwl_worker, &job, nt, nt);
+        bm_status st =
+            (bm_status)atomic_load_explicit(&job.err, memory_order_relaxed);
+        if (st != BM_OK) return st;
         eda_merge_job mj = {grad_x_out, grad_y_out, &job.chunk_gx[1],
                             &job.chunk_gy[1], desc->n_cells, nt - 1u};
         bm_pool_run(eda_merge_worker, &mj, nt, nt);
@@ -1006,7 +1219,7 @@ bm_status bm_cpu_eda_hpwl_grad_f32(
         resolve_threads(params, (uint64_t)desc->n_pins * 48ull);
     double hpwl = 0.0, sm = 0.0;
     st = bm_eda_cpu_hpwl_range(desc, net_ptr, pin_cell, pin_ox, pin_oy,
-                               net_weight, cell_x, cell_y, 0u, desc->n_nets,
+                               net_weight, cell_x, cell_y, 0u, desc->n_nets, 0,
                                grad_x_out, grad_y_out, net_hpwl_out,
                                net_smooth_out, &hpwl, &sm, nt);
     if (st != BM_OK) return st;
@@ -1925,8 +2138,8 @@ bm_status bm_cpu_eda_place_step_f32(
     for (uint32_t iter = 0u; iter < desc->n_iters; iter++) {
         double hpwl = 0.0, sm = 0.0;
         st = bm_eda_cpu_hpwl_range(&hd, net_ptr, pin_cell, pin_ox, pin_oy,
-                                   net_weight, ux, uy, 0u, desc->n_nets, gx, gy,
-                                   NULL, NULL, &hpwl, &sm, nt);
+                                   net_weight, ux, uy, 0u, desc->n_nets, 0, gx,
+                                   gy, NULL, NULL, &hpwl, &sm, nt);
         if (st != BM_OK) break;
 
         double energy = 0.0, ovf_a = 0.0, ovf_r = 0.0, max_r = 0.0;
@@ -2007,7 +2220,7 @@ bm_status bm_cpu_eda_place_step_f32(
         double f_hpwl = 0.0, f_sm = 0.0;
         st = bm_eda_cpu_hpwl_range(&hd, net_ptr, pin_cell, pin_ox, pin_oy,
                                    net_weight, cell_x_out, cell_y_out, 0u,
-                                   desc->n_nets, gx, gy, NULL, NULL, &f_hpwl,
+                                   desc->n_nets, 0, gx, gy, NULL, NULL, &f_hpwl,
                                    &f_sm, nt);
         if (st == BM_OK) {
             double f_e = 0.0, f_oa = 0.0, f_or = 0.0, f_mr = 0.0;
@@ -2047,6 +2260,65 @@ bm_status bm_cpu_eda_place_step_f32(
 // Pillar 4: Parallel Optimal Row Legalization (Abacus Quadratic Legalizer)
 // ---------------------------------------------------------------------------
 
+typedef struct eda_val_leg_job {
+    const bm_eda_legalize_desc *desc;
+    const uint32_t *row_ptr;
+    const float *row_bounds;
+    const float *cell_x_init;
+    const float *cell_w;
+    const float *cell_weight;
+    _Atomic int err;
+} eda_val_leg_job;
+
+static void eda_val_leg_worker(void *ctx, uint32_t idx, uint32_t chunks)
+{
+    eda_val_leg_job *j = (eda_val_leg_job *)ctx;
+    const bm_eda_legalize_desc *d = j->desc;
+    bm_status st = BM_OK;
+    const uint32_t r0 = (uint32_t)(((uint64_t)d->n_rows * idx) / chunks);
+    const uint32_t r1 = (uint32_t)(((uint64_t)d->n_rows * (idx + 1u)) / chunks);
+    if (j->row_bounds != NULL) {
+        for (uint32_t r = r0; r < r1; r++) {
+            const float x0 = j->row_bounds[2u * r];
+            const float x1 = j->row_bounds[2u * r + 1u];
+            if (!isfinite(x0) || !isfinite(x1)) {
+                atomic_record_err(&j->err, BM_ERR_NONFINITE);
+                return;
+            }
+            if (x1 <= x0) st = merge_err(st, BM_ERR_RANGE);
+        }
+    }
+    const uint32_t c0 = (uint32_t)(((uint64_t)d->n_cells * idx) / chunks);
+    const uint32_t c1 = (uint32_t)(((uint64_t)d->n_cells * (idx + 1u)) / chunks);
+    for (uint32_t i = c0; i < c1; i++) {
+        const float x = j->cell_x_init[i];
+        const float w = j->cell_w[i];
+        if (!isfinite(x) || !isfinite(w)) {
+            atomic_record_err(&j->err, BM_ERR_NONFINITE);
+            return;
+        }
+        if (w <= 0.0f) st = merge_err(st, BM_ERR_RANGE);
+    }
+    if (j->cell_weight != NULL) {
+        for (uint32_t i = c0; i < c1; i++) {
+            const float wt = j->cell_weight[i];
+            if (!isfinite(wt)) {
+                atomic_record_err(&j->err, BM_ERR_NONFINITE);
+                return;
+            }
+            if (wt <= 0.0f) st = merge_err(st, BM_ERR_RANGE);
+        }
+    }
+    if (idx == 0u &&
+        (j->row_ptr[0] != 0u || j->row_ptr[d->n_rows] != d->n_cells)) {
+        st = merge_err(st, BM_ERR_RANGE);
+    }
+    for (uint32_t r = r0; r < r1; r++) {
+        if (j->row_ptr[r] > j->row_ptr[r + 1u]) st = merge_err(st, BM_ERR_RANGE);
+    }
+    if (st != BM_OK) atomic_record_err(&j->err, st);
+}
+
 HIDDEN bm_status bm_eda_validate_legalize(const bm_eda_legalize_desc *desc,
                                           const uint32_t *row_ptr,
                                           const float *row_bounds,
@@ -2054,35 +2326,19 @@ HIDDEN bm_status bm_eda_validate_legalize(const bm_eda_legalize_desc *desc,
                                           const float *cell_w,
                                           const float *cell_weight)
 {
-    bm_status st = BM_OK;
-    if (row_bounds != NULL) {
-        for (uint32_t r = 0u; r < desc->n_rows; r++) {
-            const float x0 = row_bounds[2u * r];
-            const float x1 = row_bounds[2u * r + 1u];
-            if (!isfinite(x0) || !isfinite(x1)) return BM_ERR_NONFINITE;
-            if (x1 <= x0) st = merge_err(st, BM_ERR_RANGE);
-        }
+    eda_val_leg_job job = {desc,        row_ptr, row_bounds, cell_x_init,
+                           cell_w,      cell_weight, 0};
+    atomic_init(&job.err, BM_OK);
+    uint32_t nt = 1u;
+    if (desc->n_cells >= 16384u) {
+        nt = resolve_threads(NULL, (uint64_t)desc->n_cells * 16ull);
     }
-    for (uint32_t i = 0u; i < desc->n_cells; i++) {
-        const float x = cell_x_init[i];
-        const float w = cell_w[i];
-        if (!isfinite(x) || !isfinite(w)) return BM_ERR_NONFINITE;
-        if (w <= 0.0f) st = merge_err(st, BM_ERR_RANGE);
+    if (nt <= 1u) {
+        eda_val_leg_worker(&job, 0u, 1u);
+    } else {
+        bm_pool_run(eda_val_leg_worker, &job, nt, nt);
     }
-    if (cell_weight != NULL) {
-        for (uint32_t i = 0u; i < desc->n_cells; i++) {
-            const float wt = cell_weight[i];
-            if (!isfinite(wt)) return BM_ERR_NONFINITE;
-            if (wt <= 0.0f) st = merge_err(st, BM_ERR_RANGE);
-        }
-    }
-    if (row_ptr[0] != 0u || row_ptr[desc->n_rows] != desc->n_cells) {
-        st = merge_err(st, BM_ERR_RANGE);
-    }
-    for (uint32_t r = 0u; r < desc->n_rows; r++) {
-        if (row_ptr[r] > row_ptr[r + 1u]) st = merge_err(st, BM_ERR_RANGE);
-    }
-    return st;
+    return (bm_status)atomic_load_explicit(&job.err, memory_order_relaxed);
 }
 
 typedef struct eda_abacus_cl {
@@ -2111,7 +2367,7 @@ static bm_status eda_legalize_one_row(uint32_t c0, uint32_t c1, double r_xmin,
 
     eda_abacus_cl st_buf[256];
     eda_abacus_cl *cl =
-        m <= 256u ? st_buf : (eda_abacus_cl *)malloc((size_t)m * sizeof *cl);
+        m <= 256u ? st_buf : (eda_abacus_cl *)eda_tls_get((size_t)m * sizeof *cl);
     if (cl == NULL) return BM_ERR_MEMORY;
 
     uint32_t sp = 0u;
@@ -2244,7 +2500,6 @@ static bm_status eda_legalize_one_row(uint32_t c0, uint32_t c1, double r_xmin,
     *quad_acc += quad;
     if (md > *max_d_acc) *max_d_acc = md;
 
-    if (cl != st_buf) free(cl);
     return BM_OK;
 }
 
@@ -2258,6 +2513,7 @@ typedef struct eda_leg_job {
     float *x_out;
     uint32_t row_lo;
     uint32_t row_hi;
+    int validate_range;
     double part_l1[BM_POOL_MAX_CHUNKS];
     double part_quad[BM_POOL_MAX_CHUNKS];
     double part_max[BM_POOL_MAX_CHUNKS];
@@ -2273,14 +2529,46 @@ static void eda_leg_worker(void *ctx, uint32_t idx, uint32_t chunks)
         j->row_lo + (uint32_t)(((uint64_t)span * (idx + 1u)) / chunks);
     double l1 = 0.0, quad = 0.0, md = 0.0;
     for (uint32_t r = lo; r < hi; r++) {
+        const uint32_t c0 = j->row_ptr[r], c1 = j->row_ptr[r + 1u];
+        if (j->validate_range) {
+            bm_status vst = BM_OK;
+            if (j->row_bounds != NULL) {
+                const float bx0 = j->row_bounds[2u * r];
+                const float bx1 = j->row_bounds[2u * r + 1u];
+                if (!isfinite(bx0) || !isfinite(bx1)) {
+                    atomic_record_err(&j->err, BM_ERR_NONFINITE);
+                    continue;
+                }
+                if (bx1 <= bx0) vst = merge_err(vst, BM_ERR_RANGE);
+            }
+            for (uint32_t i = c0; i < c1; i++) {
+                const float x = j->x_init[i], w = j->cw[i];
+                if (!isfinite(x) || !isfinite(w)) {
+                    vst = BM_ERR_NONFINITE;
+                    break;
+                }
+                if (w <= 0.0f) vst = merge_err(vst, BM_ERR_RANGE);
+                if (j->cwt != NULL) {
+                    const float wt = j->cwt[i];
+                    if (!isfinite(wt)) {
+                        vst = BM_ERR_NONFINITE;
+                        break;
+                    }
+                    if (wt <= 0.0f) vst = merge_err(vst, BM_ERR_RANGE);
+                }
+            }
+            if (vst != BM_OK) {
+                atomic_record_err(&j->err, vst);
+                continue;
+            }
+        }
         const double r_xmin =
             j->row_bounds ? (double)j->row_bounds[2u * r] : (double)j->desc->x_min;
         const double r_xmax = j->row_bounds ? (double)j->row_bounds[2u * r + 1u]
                                             : (double)j->desc->x_max;
         bm_status st = eda_legalize_one_row(
-            j->row_ptr[r], j->row_ptr[r + 1u], r_xmin, r_xmax,
-            (double)j->desc->site_width, j->x_init, j->cw, j->cwt, j->x_out,
-            &l1, &quad, &md);
+            c0, c1, r_xmin, r_xmax, (double)j->desc->site_width, j->x_init,
+            j->cw, j->cwt, j->x_out, &l1, &quad, &md);
         if (st != BM_OK) atomic_record_err(&j->err, st);
     }
     j->part_l1[idx] = l1;
@@ -2292,8 +2580,8 @@ HIDDEN bm_status bm_eda_cpu_legalize_range(
     const bm_eda_legalize_desc *desc, const uint32_t *row_ptr,
     const float *row_bounds, const float *cell_x_init, const float *cell_w,
     const float *cell_weight, uint32_t row_lo, uint32_t row_hi,
-    float *cell_x_out, double *l1_out, double *quad_out, double *max_out,
-    uint32_t threads)
+    int validate_range, float *cell_x_out, double *l1_out, double *quad_out,
+    double *max_out, uint32_t threads)
 {
     if (row_lo >= row_hi) {
         *l1_out = 0.0;
@@ -2312,6 +2600,7 @@ HIDDEN bm_status bm_eda_cpu_legalize_range(
     job.x_out = cell_x_out;
     job.row_lo = row_lo;
     job.row_hi = row_hi;
+    job.validate_range = validate_range;
     atomic_init(&job.err, BM_OK);
 
     const uint32_t span = row_hi - row_lo;
@@ -2377,7 +2666,7 @@ bm_status bm_cpu_eda_legalize_rows_f32(
         resolve_threads(params, (uint64_t)desc->n_cells * 32ull);
     double l1 = 0.0, quad = 0.0, md = 0.0;
     st = bm_eda_cpu_legalize_range(desc, row_ptr, row_bounds, cell_x_init,
-                                   cell_w, cell_weight, 0u, desc->n_rows,
+                                   cell_w, cell_weight, 0u, desc->n_rows, 0,
                                    cell_x_out, &l1, &quad, &md, nt);
     if (st != BM_OK) return st;
     totals_out[0] = (float)l1;
@@ -2401,23 +2690,42 @@ bm_status bm_cpu_eda_legalize_rows_f32(
 // Pillar 5: Levelized Multi-Corner Static Timing Analysis (STA)
 // ---------------------------------------------------------------------------
 
-HIDDEN bm_status bm_eda_validate_sta(
-    const bm_eda_sta_desc *desc, const uint32_t *level_ptr,
-    const uint32_t *level_pins, const uint32_t *in_ptr, const uint32_t *in_src,
-    const uint32_t *out_ptr, const uint32_t *out_dst, const uint32_t *out_eid,
-    const bm_eda_sta_arc *arcs, const bm_eda_sta_corner *corners,
-    const float *pin_slew, const float *pi_arr_late, const float *pi_arr_early,
-    const float *po_req_offset, const float *po_hold_offset)
+typedef struct eda_val_sta_job {
+    const bm_eda_sta_desc *desc;
+    const uint32_t *level_ptr;
+    const uint32_t *level_pins;
+    const uint32_t *in_ptr;
+    const uint32_t *in_src;
+    const uint32_t *out_ptr;
+    const uint32_t *out_dst;
+    const uint32_t *out_eid;
+    const bm_eda_sta_arc *arcs;
+    const bm_eda_sta_corner *corners;
+    const float *pin_slew;
+    const float *pi_arr_late;
+    const float *pi_arr_early;
+    const float *po_req_offset;
+    const float *po_hold_offset;
+    _Atomic uint32_t *pin_lvl;
+    _Atomic int err;
+} eda_val_sta_job;
+
+static void eda_val_sta_p1_worker(void *ctx, uint32_t idx, uint32_t chunks)
 {
+    eda_val_sta_job *j = (eda_val_sta_job *)ctx;
+    const bm_eda_sta_desc *d = j->desc;
     bm_status st = BM_OK;
-    // Scan ALL floating-point arrays first so BM_ERR_NONFINITE > BM_ERR_RANGE.
-    for (uint32_t e = 0u; e < desc->n_edges; e++) {
-        const bm_eda_sta_arc *a = &arcs[e];
+    const uint32_t e0 = (uint32_t)(((uint64_t)d->n_edges * idx) / chunks);
+    const uint32_t e1 =
+        (uint32_t)(((uint64_t)d->n_edges * (idx + 1u)) / chunks);
+    for (uint32_t e = e0; e < e1; e++) {
+        const bm_eda_sta_arc *a = &j->arcs[e];
         if (!isfinite(a->d0) || !isfinite(a->k_slew) || !isfinite(a->k_cap) ||
             !isfinite(a->c_load) || !isfinite(a->r_drv) ||
             !isfinite(a->c_wire) || !isfinite(a->rc_pi) ||
             !isfinite(a->early_ratio)) {
-            return BM_ERR_NONFINITE;
+            atomic_record_err(&j->err, BM_ERR_NONFINITE);
+            return;
         }
         if (a->d0 < 0.0f || a->k_slew < 0.0f || a->k_cap < 0.0f ||
             a->c_load < 0.0f || a->r_drv < 0.0f || a->c_wire < 0.0f ||
@@ -2426,101 +2734,382 @@ HIDDEN bm_status bm_eda_validate_sta(
             st = merge_err(st, BM_ERR_RANGE);
         }
     }
-    for (uint32_t s = 0u; s < desc->n_corners; s++) {
-        const bm_eda_sta_corner *c = &corners[s];
-        if (!isfinite(c->delay_scale_late) || !isfinite(c->delay_scale_early) ||
-            !isfinite(c->rc_scale_late) || !isfinite(c->rc_scale_early) ||
-            !isfinite(c->slew_scale) || !isfinite(c->clock_period) ||
-            !isfinite(c->setup_margin) || !isfinite(c->hold_margin)) {
-            return BM_ERR_NONFINITE;
+    if (idx == 0u) {
+        for (uint32_t s = 0u; s < d->n_corners; s++) {
+            const bm_eda_sta_corner *c = &j->corners[s];
+            if (!isfinite(c->delay_scale_late) ||
+                !isfinite(c->delay_scale_early) ||
+                !isfinite(c->rc_scale_late) || !isfinite(c->rc_scale_early) ||
+                !isfinite(c->slew_scale) || !isfinite(c->clock_period) ||
+                !isfinite(c->setup_margin) || !isfinite(c->hold_margin)) {
+                atomic_record_err(&j->err, BM_ERR_NONFINITE);
+                return;
+            }
+            if (c->delay_scale_late <= 0.0f || c->delay_scale_early <= 0.0f ||
+                c->delay_scale_early > c->delay_scale_late ||
+                c->rc_scale_late <= 0.0f || c->rc_scale_early <= 0.0f ||
+                c->rc_scale_early > c->rc_scale_late || c->slew_scale <= 0.0f ||
+                c->clock_period <= 0.0f || c->setup_margin < 0.0f ||
+                c->hold_margin < 0.0f) {
+                st = merge_err(st, BM_ERR_RANGE);
+            }
         }
-        if (c->delay_scale_late <= 0.0f || c->delay_scale_early <= 0.0f ||
-            c->delay_scale_early > c->delay_scale_late ||
-            c->rc_scale_late <= 0.0f || c->rc_scale_early <= 0.0f ||
-            c->rc_scale_early > c->rc_scale_late || c->slew_scale <= 0.0f ||
-            c->clock_period <= 0.0f || c->setup_margin < 0.0f ||
-            c->hold_margin < 0.0f) {
+        if (j->level_ptr[0] != 0u || j->level_ptr[d->n_levels] != d->n_pins ||
+            j->in_ptr[0] != 0u || j->in_ptr[d->n_pins] != d->n_edges ||
+            j->out_ptr[0] != 0u || j->out_ptr[d->n_pins] != d->n_edges) {
+            st = merge_err(st, BM_ERR_RANGE);
+        }
+        for (uint32_t l = 0u; l < d->n_levels; l++) {
+            if (j->level_ptr[l] > j->level_ptr[l + 1u]) {
+                st = merge_err(st, BM_ERR_RANGE);
+            }
+        }
+    }
+    const uint32_t v0 = (uint32_t)(((uint64_t)d->n_pins * idx) / chunks);
+    const uint32_t v1 =
+        (uint32_t)(((uint64_t)d->n_pins * (idx + 1u)) / chunks);
+    for (uint32_t v = v0; v < v1; v++) {
+        atomic_store_explicit(&j->pin_lvl[v], 0xFFFFFFFFu,
+                              memory_order_relaxed);
+        if (j->in_ptr[v] > j->in_ptr[v + 1u] ||
+            j->out_ptr[v] > j->out_ptr[v + 1u]) {
             st = merge_err(st, BM_ERR_RANGE);
         }
     }
-    if (pin_slew != NULL) {
-        for (uint32_t v = 0u; v < desc->n_pins; v++) {
-            if (!isfinite(pin_slew[v])) return BM_ERR_NONFINITE;
-            if (pin_slew[v] < 0.0f) st = merge_err(st, BM_ERR_RANGE);
+    if (j->pin_slew != NULL) {
+        for (uint32_t v = v0; v < v1; v++) {
+            if (!isfinite(j->pin_slew[v])) {
+                atomic_record_err(&j->err, BM_ERR_NONFINITE);
+                return;
+            }
+            if (j->pin_slew[v] < 0.0f) st = merge_err(st, BM_ERR_RANGE);
         }
     }
-    if (pi_arr_late != NULL) {
-        for (uint32_t v = 0u; v < desc->n_pins; v++) {
-            if (!isfinite(pi_arr_late[v])) return BM_ERR_NONFINITE;
+    if (j->pi_arr_late != NULL) {
+        for (uint32_t v = v0; v < v1; v++) {
+            if (!isfinite(j->pi_arr_late[v])) {
+                atomic_record_err(&j->err, BM_ERR_NONFINITE);
+                return;
+            }
         }
     }
-    if (pi_arr_early != NULL) {
-        for (uint32_t v = 0u; v < desc->n_pins; v++) {
-            if (!isfinite(pi_arr_early[v])) return BM_ERR_NONFINITE;
+    if (j->pi_arr_early != NULL) {
+        for (uint32_t v = v0; v < v1; v++) {
+            if (!isfinite(j->pi_arr_early[v])) {
+                atomic_record_err(&j->err, BM_ERR_NONFINITE);
+                return;
+            }
         }
     }
-    if (po_req_offset != NULL) {
-        for (uint32_t v = 0u; v < desc->n_pins; v++) {
-            if (!isfinite(po_req_offset[v])) return BM_ERR_NONFINITE;
+    if (j->po_req_offset != NULL) {
+        for (uint32_t v = v0; v < v1; v++) {
+            if (!isfinite(j->po_req_offset[v])) {
+                atomic_record_err(&j->err, BM_ERR_NONFINITE);
+                return;
+            }
         }
     }
-    if (po_hold_offset != NULL) {
-        for (uint32_t v = 0u; v < desc->n_pins; v++) {
-            if (!isfinite(po_hold_offset[v])) return BM_ERR_NONFINITE;
+    if (j->po_hold_offset != NULL) {
+        for (uint32_t v = v0; v < v1; v++) {
+            if (!isfinite(j->po_hold_offset[v])) {
+                atomic_record_err(&j->err, BM_ERR_NONFINITE);
+                return;
+            }
         }
     }
+    if (st != BM_OK) atomic_record_err(&j->err, st);
+}
+
+static void eda_val_sta_p2_worker(void *ctx, uint32_t idx, uint32_t chunks)
+{
+    eda_val_sta_job *j = (eda_val_sta_job *)ctx;
+    const bm_eda_sta_desc *d = j->desc;
+    const uint32_t k0 = (uint32_t)(((uint64_t)d->n_pins * idx) / chunks);
+    const uint32_t k1 =
+        (uint32_t)(((uint64_t)d->n_pins * (idx + 1u)) / chunks);
+    uint32_t cur_l = 0u;
+    if (k0 < k1) {
+        uint32_t lo = 0u, hi = d->n_levels - 1u;
+        while (lo < hi) {
+            const uint32_t mid = (lo + hi) >> 1u;
+            if (j->level_ptr[mid + 1u] <= k0) lo = mid + 1u;
+            else hi = mid;
+        }
+        cur_l = lo;
+    }
+    for (uint32_t k = k0; k < k1; k++) {
+        while (cur_l + 1u < d->n_levels && j->level_ptr[cur_l + 1u] <= k) {
+            cur_l++;
+        }
+        const uint32_t v = j->level_pins[k];
+        if (v >= d->n_pins ||
+            atomic_exchange_explicit(&j->pin_lvl[v], cur_l,
+                                     memory_order_relaxed) != 0xFFFFFFFFu) {
+            atomic_record_err(&j->err, BM_ERR_RANGE);
+            return;
+        }
+    }
+}
+
+static void eda_val_sta_p3_worker(void *ctx, uint32_t idx, uint32_t chunks)
+{
+    eda_val_sta_job *j = (eda_val_sta_job *)ctx;
+    const bm_eda_sta_desc *d = j->desc;
+    const uint32_t v0 = (uint32_t)(((uint64_t)d->n_pins * idx) / chunks);
+    const uint32_t v1 =
+        (uint32_t)(((uint64_t)d->n_pins * (idx + 1u)) / chunks);
+    for (uint32_t v = v0; v < v1; v++) {
+        const uint32_t lv =
+            atomic_load_explicit(&j->pin_lvl[v], memory_order_relaxed);
+        if (lv == 0xFFFFFFFFu) {
+            atomic_record_err(&j->err, BM_ERR_RANGE);
+            return;
+        }
+        for (uint32_t e = j->in_ptr[v]; e < j->in_ptr[v + 1u]; e++) {
+            const uint32_t u = j->in_src[e];
+            if (u >= d->n_pins ||
+                atomic_load_explicit(&j->pin_lvl[u], memory_order_relaxed) >=
+                    lv) {
+                atomic_record_err(&j->err, BM_ERR_RANGE);
+                return;
+            }
+        }
+        for (uint32_t idx_o = j->out_ptr[v]; idx_o < j->out_ptr[v + 1u];
+             idx_o++) {
+            const uint32_t dst = j->out_dst[idx_o];
+            const uint32_t e = j->out_eid[idx_o];
+            if (dst >= d->n_pins || e >= d->n_edges || j->in_src[e] != v ||
+                lv >= atomic_load_explicit(&j->pin_lvl[dst],
+                                           memory_order_relaxed)) {
+                atomic_record_err(&j->err, BM_ERR_RANGE);
+                return;
+            }
+        }
+    }
+}
+
+HIDDEN bm_status bm_eda_validate_sta(
+    const bm_eda_sta_desc *desc, const uint32_t *level_ptr,
+    const uint32_t *level_pins, const uint32_t *in_ptr, const uint32_t *in_src,
+    const uint32_t *out_ptr, const uint32_t *out_dst, const uint32_t *out_eid,
+    const bm_eda_sta_arc *arcs, const bm_eda_sta_corner *corners,
+    const float *pin_slew, const float *pi_arr_late, const float *pi_arr_early,
+    const float *po_req_offset, const float *po_hold_offset)
+{
+    _Atomic uint32_t *pin_lvl = (_Atomic uint32_t *)eda_tls_get(
+        (size_t)desc->n_pins * sizeof(_Atomic uint32_t));
+    if (pin_lvl == NULL) return BM_ERR_MEMORY;
+
+    eda_val_sta_job job = {desc,       level_ptr,     level_pins,
+                           in_ptr,     in_src,        out_ptr,
+                           out_dst,    out_eid,       arcs,
+                           corners,    pin_slew,      pi_arr_late,
+                           pi_arr_early, po_req_offset, po_hold_offset,
+                           pin_lvl,    0};
+    atomic_init(&job.err, BM_OK);
+    uint32_t nt = 1u;
+    if (desc->n_pins >= 16384u || desc->n_edges >= 32768u) {
+        nt = resolve_threads(NULL, ((uint64_t)desc->n_pins + desc->n_edges) *
+                                       16ull);
+    }
+    if (nt <= 1u) {
+        eda_val_sta_p1_worker(&job, 0u, 1u);
+    } else {
+        bm_pool_run(eda_val_sta_p1_worker, &job, nt, nt);
+    }
+    bm_status st =
+        (bm_status)atomic_load_explicit(&job.err, memory_order_relaxed);
     if (st != BM_OK) return st;
 
-    // Validate CSR boundaries and DAG acyclicity via pin_level[u] < pin_level[v].
-    if (level_ptr[0] != 0u || level_ptr[desc->n_levels] != desc->n_pins ||
-        in_ptr[0] != 0u || in_ptr[desc->n_pins] != desc->n_edges ||
-        out_ptr[0] != 0u || out_ptr[desc->n_pins] != desc->n_edges) {
-        return BM_ERR_RANGE;
+    if (nt <= 1u) {
+        eda_val_sta_p2_worker(&job, 0u, 1u);
+    } else {
+        bm_pool_run(eda_val_sta_p2_worker, &job, nt, nt);
     }
-    for (uint32_t l = 0u; l < desc->n_levels; l++) {
-        if (level_ptr[l] > level_ptr[l + 1u]) return BM_ERR_RANGE;
+    st = (bm_status)atomic_load_explicit(&job.err, memory_order_relaxed);
+    if (st != BM_OK) return st;
+
+    if (nt <= 1u) {
+        eda_val_sta_p3_worker(&job, 0u, 1u);
+    } else {
+        bm_pool_run(eda_val_sta_p3_worker, &job, nt, nt);
     }
-    for (uint32_t v = 0u; v < desc->n_pins; v++) {
-        if (in_ptr[v] > in_ptr[v + 1u] || out_ptr[v] > out_ptr[v + 1u]) {
-            return BM_ERR_RANGE;
-        }
-    }
-    uint32_t *pin_lvl =
-        (uint32_t *)malloc((size_t)desc->n_pins * sizeof(uint32_t));
-    if (pin_lvl == NULL) return BM_ERR_MEMORY;
-    memset(pin_lvl, 0xFF, (size_t)desc->n_pins * sizeof(uint32_t));
-    for (uint32_t l = 0u; l < desc->n_levels; l++) {
-        for (uint32_t k = level_ptr[l]; k < level_ptr[l + 1u]; k++) {
-            const uint32_t v = level_pins[k];
-            if (v >= desc->n_pins || pin_lvl[v] != 0xFFFFFFFFu) {
-                free(pin_lvl);
-                return BM_ERR_RANGE;
+    return (bm_status)atomic_load_explicit(&job.err, memory_order_relaxed);
+}
+
+typedef struct eda_sta_lvl_job {
+    const bm_eda_sta_desc *desc;
+    const uint32_t *level_ptr;
+    const uint32_t *level_pins;
+    const uint32_t *in_ptr;
+    const uint32_t *in_src;
+    const uint32_t *out_ptr;
+    const uint32_t *out_dst;
+    const uint32_t *out_eid;
+    const bm_eda_sta_arc *arcs;
+    const float *pin_slew;
+    const float *pi_arr_late;
+    const float *pi_arr_early;
+    const float *po_req_offset;
+    const float *po_hold_offset;
+    float *al4;
+    float *ae4;
+    float *rl4;
+    float *re4;
+    float *al_out[4];
+    float *ae_out[4];
+    float *rl_out[4];
+    float *re_out[4];
+    float *ss_out[4];
+    float *sh_out[4];
+    float32x4_t v_dsl, v_dse, v_rcl, v_rce, v_sl, v_rbase, v_hbase;
+    uint32_t nc;
+    uint32_t k0;
+    uint32_t k1;
+    double part_min_ss[BM_POOL_MAX_CHUNKS][4];
+    double part_tns_s[BM_POOL_MAX_CHUNKS][4];
+    double part_min_sh[BM_POOL_MAX_CHUNKS][4];
+    double part_tns_h[BM_POOL_MAX_CHUNKS][4];
+    _Atomic int err;
+} eda_sta_lvl_job;
+
+static void eda_sta_fwd_lvl_worker(void *ctx, uint32_t idx, uint32_t chunks)
+{
+    eda_sta_lvl_job *j = (eda_sta_lvl_job *)ctx;
+    const uint32_t span = j->k1 - j->k0;
+    const uint32_t lo = j->k0 + (uint32_t)(((uint64_t)span * idx) / chunks);
+    const uint32_t hi =
+        j->k0 + (uint32_t)(((uint64_t)span * (idx + 1u)) / chunks);
+    const uint32_t nc = j->nc;
+    const float32x4_t v_dsl = j->v_dsl, v_dse = j->v_dse;
+    const float32x4_t v_rcl = j->v_rcl, v_rce = j->v_rce, v_sl = j->v_sl;
+    float *al4 = j->al4, *ae4 = j->ae4;
+    const int has_al = j->al_out[0] != NULL;
+    const int has_ae = j->ae_out[0] != NULL;
+
+    for (uint32_t k = lo; k < hi; k++) {
+        const uint32_t v = j->level_pins[k];
+        const uint32_t e0 = j->in_ptr[v], e1 = j->in_ptr[v + 1u];
+        float32x4_t vmax, vmin;
+        if (e0 == e1) {
+            vmax = vdupq_n_f32(j->pi_arr_late ? j->pi_arr_late[v] : 0.0f);
+            vmin = vdupq_n_f32(j->pi_arr_early ? j->pi_arr_early[v] : 0.0f);
+        } else {
+            vmax = vdupq_n_f32(-FLT_MAX);
+            vmin = vdupq_n_f32(FLT_MAX);
+            for (uint32_t e = e0; e < e1; e++) {
+                const uint32_t u = j->in_src[e];
+                const bm_eda_sta_arc *a = &j->arcs[e];
+                const float su = j->pin_slew ? j->pin_slew[u] : 0.0f;
+                const float dw = fmaf(a->r_drv, a->c_wire, a->rc_pi);
+                const float dg0 = fmaf(a->k_cap, a->c_load, a->d0);
+                const float32x4_t v_dg = vfmaq_f32(
+                    vdupq_n_f32(dg0), vdupq_n_f32(a->k_slew * su), v_sl);
+                const float32x4_t v_dw = vdupq_n_f32(dw);
+                const float32x4_t v_dmax =
+                    vfmaq_f32(vmulq_f32(v_dsl, v_dg), v_rcl, v_dw);
+                const float32x4_t v_dmin =
+                    vmulq_f32(vdupq_n_f32(a->early_ratio),
+                              vfmaq_f32(vmulq_f32(v_dse, v_dg), v_rce, v_dw));
+                const float32x4_t vu_l = vld1q_f32(al4 + (size_t)u * 4u);
+                const float32x4_t vu_e = vld1q_f32(ae4 + (size_t)u * 4u);
+                vmax = vmaxq_f32(vmax, vaddq_f32(vu_l, v_dmax));
+                vmin = vminq_f32(vmin, vaddq_f32(vu_e, v_dmin));
             }
-            pin_lvl[v] = l;
         }
-    }
-    for (uint32_t v = 0u; v < desc->n_pins; v++) {
-        for (uint32_t e = in_ptr[v]; e < in_ptr[v + 1u]; e++) {
-            const uint32_t u = in_src[e];
-            if (u >= desc->n_pins || pin_lvl[u] >= pin_lvl[v]) {
-                free(pin_lvl);
-                return BM_ERR_RANGE;
+        vst1q_f32(al4 + (size_t)v * 4u, vmax);
+        vst1q_f32(ae4 + (size_t)v * 4u, vmin);
+        if (has_al || has_ae) {
+            float oa[4], oe[4];
+            vst1q_f32(oa, vmax);
+            vst1q_f32(oe, vmin);
+            for (uint32_t c = 0u; c < nc; c++) {
+                if (has_al) j->al_out[c][v] = oa[c];
+                if (has_ae) j->ae_out[c][v] = oe[c];
             }
         }
     }
-    for (uint32_t u = 0u; u < desc->n_pins; u++) {
-        for (uint32_t j = out_ptr[u]; j < out_ptr[u + 1u]; j++) {
-            const uint32_t v = out_dst[j];
-            const uint32_t e = out_eid[j];
-            if (v >= desc->n_pins || e >= desc->n_edges || in_src[e] != u ||
-                pin_lvl[u] >= pin_lvl[v]) {
-                free(pin_lvl);
-                return BM_ERR_RANGE;
+}
+
+static void eda_sta_bwd_lvl_worker(void *ctx, uint32_t idx, uint32_t chunks)
+{
+    eda_sta_lvl_job *j = (eda_sta_lvl_job *)ctx;
+    const uint32_t span = j->k1 - j->k0;
+    const uint32_t lo = j->k0 + (uint32_t)(((uint64_t)span * idx) / chunks);
+    const uint32_t hi =
+        j->k0 + (uint32_t)(((uint64_t)span * (idx + 1u)) / chunks);
+    const uint32_t nc = j->nc;
+    const float32x4_t v_dsl = j->v_dsl, v_dse = j->v_dse;
+    const float32x4_t v_rcl = j->v_rcl, v_rce = j->v_rce, v_sl = j->v_sl;
+    const float32x4_t v_rbase = j->v_rbase, v_hbase = j->v_hbase;
+    const float *al4 = j->al4, *ae4 = j->ae4;
+    float *rl4 = j->rl4, *re4 = j->re4;
+    const int has_rl = j->rl_out[0] != NULL;
+    const int has_re = j->re_out[0] != NULL;
+    double *mss = j->part_min_ss[idx], *ts = j->part_tns_s[idx];
+    double *msh = j->part_min_sh[idx], *th = j->part_tns_h[idx];
+
+    for (uint32_t k = lo; k < hi; k++) {
+        const uint32_t u = j->level_pins[k];
+        const uint32_t o0 = j->out_ptr[u], o1 = j->out_ptr[u + 1u];
+        float32x4_t vrl, vre;
+        if (o0 == o1) {
+            const float ro = j->po_req_offset ? j->po_req_offset[u] : 0.0f;
+            const float ho = j->po_hold_offset ? j->po_hold_offset[u] : 0.0f;
+            vrl = vsubq_f32(v_rbase, vdupq_n_f32(ro));
+            vre = vaddq_f32(v_hbase, vdupq_n_f32(ho));
+        } else {
+            const float su = j->pin_slew ? j->pin_slew[u] : 0.0f;
+            vrl = vdupq_n_f32(FLT_MAX);
+            vre = vdupq_n_f32(-FLT_MAX);
+            for (uint32_t i = o0; i < o1; i++) {
+                const uint32_t v = j->out_dst[i];
+                const bm_eda_sta_arc *a = &j->arcs[j->out_eid[i]];
+                const float dw = fmaf(a->r_drv, a->c_wire, a->rc_pi);
+                const float dg0 = fmaf(a->k_cap, a->c_load, a->d0);
+                const float32x4_t v_dg = vfmaq_f32(
+                    vdupq_n_f32(dg0), vdupq_n_f32(a->k_slew * su), v_sl);
+                const float32x4_t v_dw = vdupq_n_f32(dw);
+                const float32x4_t v_dmax =
+                    vfmaq_f32(vmulq_f32(v_dsl, v_dg), v_rcl, v_dw);
+                const float32x4_t v_dmin =
+                    vmulq_f32(vdupq_n_f32(a->early_ratio),
+                              vfmaq_f32(vmulq_f32(v_dse, v_dg), v_rce, v_dw));
+                const float32x4_t vv_l = vld1q_f32(rl4 + (size_t)v * 4u);
+                const float32x4_t vv_e = vld1q_f32(re4 + (size_t)v * 4u);
+                vrl = vminq_f32(vrl, vsubq_f32(vv_l, v_dmax));
+                vre = vmaxq_f32(vre, vsubq_f32(vv_e, v_dmin));
             }
         }
+        vst1q_f32(rl4 + (size_t)u * 4u, vrl);
+        vst1q_f32(re4 + (size_t)u * 4u, vre);
+        const float32x4_t vss = vsubq_f32(vrl, vld1q_f32(al4 + (size_t)u * 4u));
+        const float32x4_t vsh = vsubq_f32(vld1q_f32(ae4 + (size_t)u * 4u), vre);
+        float oss[4], osh[4];
+        vst1q_f32(oss, vss);
+        vst1q_f32(osh, vsh);
+        if (has_rl || has_re) {
+            float orl[4], ore[4];
+            vst1q_f32(orl, vrl);
+            vst1q_f32(ore, vre);
+            for (uint32_t c = 0u; c < nc; c++) {
+                if (has_rl) j->rl_out[c][u] = orl[c];
+                if (has_re) j->re_out[c][u] = ore[c];
+            }
+        }
+        for (uint32_t c = 0u; c < nc; c++) {
+            const float s_set = oss[c], s_hld = osh[c];
+            if (!isfinite(s_set) || !isfinite(s_hld)) {
+                atomic_record_err(&j->err, BM_ERR_NONFINITE);
+            }
+            j->ss_out[c][u] = s_set;
+            j->sh_out[c][u] = s_hld;
+            if ((double)s_set < mss[c]) mss[c] = (double)s_set;
+            if (s_set < 0.0f) ts[c] += (double)s_set;
+            if ((double)s_hld < msh[c]) msh[c] = (double)s_hld;
+            if (s_hld < 0.0f) th[c] += (double)s_hld;
+        }
     }
-    free(pin_lvl);
-    return BM_OK;
 }
 
 typedef struct eda_sta_job {
@@ -2551,260 +3140,304 @@ typedef struct eda_sta_job {
     _Atomic int err;
 } eda_sta_job;
 
-static void eda_sta_run_corner_group(eda_sta_job *j, uint32_t s0, uint32_t s1)
+static void eda_sta_init_batch(eda_sta_lvl_job *lj, const eda_sta_job *j,
+                               uint32_t s0, uint32_t nc, float *slab)
 {
     const uint32_t np = j->desc->n_pins;
-    const uint32_t nl = j->desc->n_levels;
+    lj->desc = j->desc;
+    lj->level_ptr = j->level_ptr;
+    lj->level_pins = j->level_pins;
+    lj->in_ptr = j->in_ptr;
+    lj->in_src = j->in_src;
+    lj->out_ptr = j->out_ptr;
+    lj->out_dst = j->out_dst;
+    lj->out_eid = j->out_eid;
+    lj->arcs = j->arcs;
+    lj->pin_slew = j->pin_slew;
+    lj->pi_arr_late = j->pi_arr_late;
+    lj->pi_arr_early = j->pi_arr_early;
+    lj->po_req_offset = j->po_req_offset;
+    lj->po_hold_offset = j->po_hold_offset;
+    lj->al4 = slab;
+    lj->ae4 = slab + (size_t)np * 4u;
+    lj->rl4 = slab + (size_t)np * 8u;
+    lj->re4 = slab + (size_t)np * 12u;
+    lj->nc = nc;
+    atomic_init(&lj->err, BM_OK);
 
-    // 4-corner ARM64 NEON fast path
-    uint32_t s = s0;
-    for (; s + 4u <= s1; s += 4u) {
-        float ds_l_a[4], ds_e_a[4], rc_l_a[4], rc_e_a[4], sl_a[4];
-        float req_base_a[4], hold_base_a[4];
-        for (uint32_t k = 0u; k < 4u; k++) {
-            const bm_eda_sta_corner *c = &j->corners[s + k];
-            ds_l_a[k] = c->delay_scale_late;
-            ds_e_a[k] = c->delay_scale_early;
-            rc_l_a[k] = c->rc_scale_late;
-            rc_e_a[k] = c->rc_scale_early;
-            sl_a[k] = c->slew_scale;
-            req_base_a[k] = c->clock_period - c->setup_margin;
-            hold_base_a[k] = c->hold_margin;
-        }
-        const float32x4_t v_dsl = vld1q_f32(ds_l_a);
-        const float32x4_t v_dse = vld1q_f32(ds_e_a);
-        const float32x4_t v_rcl = vld1q_f32(rc_l_a);
-        const float32x4_t v_rce = vld1q_f32(rc_e_a);
-        const float32x4_t v_sl = vld1q_f32(sl_a);
-        const float32x4_t v_rbase = vld1q_f32(req_base_a);
-        const float32x4_t v_hbase = vld1q_f32(hold_base_a);
+    float ds_l_a[4], ds_e_a[4], rc_l_a[4], rc_e_a[4], sl_a[4];
+    float rb_a[4], hb_a[4];
+    for (uint32_t k = 0u; k < 4u; k++) {
+        const uint32_t cs = s0 + (k < nc ? k : (nc - 1u));
+        const bm_eda_sta_corner *c = &j->corners[cs];
+        ds_l_a[k] = c->delay_scale_late;
+        ds_e_a[k] = c->delay_scale_early;
+        rc_l_a[k] = c->rc_scale_late;
+        rc_e_a[k] = c->rc_scale_early;
+        sl_a[k] = c->slew_scale;
+        rb_a[k] = c->clock_period - c->setup_margin;
+        hb_a[k] = c->hold_margin;
+        const size_t off = (size_t)cs * np;
+        lj->al_out[k] = j->arr_late ? (j->arr_late + off) : NULL;
+        lj->ae_out[k] = j->arr_early ? (j->arr_early + off) : NULL;
+        lj->rl_out[k] = j->req_late ? (j->req_late + off) : NULL;
+        lj->re_out[k] = j->req_early ? (j->req_early + off) : NULL;
+        lj->ss_out[k] = j->slack_setup + off;
+        lj->sh_out[k] = j->slack_hold + off;
+    }
+    lj->v_dsl = vld1q_f32(ds_l_a);
+    lj->v_dse = vld1q_f32(ds_e_a);
+    lj->v_rcl = vld1q_f32(rc_l_a);
+    lj->v_rce = vld1q_f32(rc_e_a);
+    lj->v_sl = vld1q_f32(sl_a);
+    lj->v_rbase = vld1q_f32(rb_a);
+    lj->v_hbase = vld1q_f32(hb_a);
+}
 
-        float *al[4], *ae[4], *rl[4], *re[4], *ss[4], *sh[4];
-        for (uint32_t k = 0u; k < 4u; k++) {
-            const size_t off = (size_t)(s + k) * np;
-            al[k] = j->arr_late + off;
-            ae[k] = j->arr_early + off;
-            rl[k] = j->req_late + off;
-            re[k] = j->req_early + off;
-            ss[k] = j->slack_setup + off;
-            sh[k] = j->slack_hold + off;
-        }
+static void eda_sta_run_single_corner(eda_sta_job *j, uint32_t s, float *slab)
+{
+    const uint32_t np = j->desc->n_pins, nl = j->desc->n_levels;
+    const bm_eda_sta_corner *c = &j->corners[s];
+    const size_t off = (size_t)s * np;
+    float *al = j->arr_late ? (j->arr_late + off) : slab;
+    float *ae = j->arr_early ? (j->arr_early + off) : (slab + np);
+    float *rl = j->req_late ? (j->req_late + off) : (slab + (size_t)np * 2u);
+    float *re = j->req_early ? (j->req_early + off) : (slab + (size_t)np * 3u);
+    float *ss = j->slack_setup + off, *sh = j->slack_hold + off;
+    const float rbase = c->clock_period - c->setup_margin;
+    const float hbase = c->hold_margin;
+    const float dsl = c->delay_scale_late, dse = c->delay_scale_early;
+    const float rcl = c->rc_scale_late, rce = c->rc_scale_early;
+    const float sls = c->slew_scale;
 
-        // Forward arrival propagation across topological levels
-        for (uint32_t l = 0u; l < nl; l++) {
-            const uint32_t k0 = j->level_ptr[l], k1 = j->level_ptr[l + 1u];
-            for (uint32_t k = k0; k < k1; k++) {
-                const uint32_t v = j->level_pins[k];
-                const uint32_t e0 = j->in_ptr[v], e1 = j->in_ptr[v + 1u];
-                float32x4_t vmax, vmin;
-                if (e0 == e1) {
-                    vmax = vdupq_n_f32(j->pi_arr_late ? j->pi_arr_late[v] : 0.0f);
-                    vmin =
-                        vdupq_n_f32(j->pi_arr_early ? j->pi_arr_early[v] : 0.0f);
-                } else {
-                    vmax = vdupq_n_f32(-FLT_MAX);
-                    vmin = vdupq_n_f32(FLT_MAX);
-                    for (uint32_t e = e0; e < e1; e++) {
-                        const uint32_t u = j->in_src[e];
-                        const bm_eda_sta_arc *a = &j->arcs[e];
-                        const float su = j->pin_slew ? j->pin_slew[u] : 0.0f;
-                        const float dw = a->r_drv * a->c_wire + a->rc_pi;
-                        const float dg0 = a->d0 + a->k_cap * a->c_load;
-                        const float32x4_t v_dg =
-                            vfmaq_f32(vdupq_n_f32(dg0),
-                                      vdupq_n_f32(a->k_slew * su), v_sl);
-                        const float32x4_t v_dw = vdupq_n_f32(dw);
-                        const float32x4_t v_dmax =
-                            vfmaq_f32(vmulq_f32(v_dsl, v_dg), v_rcl, v_dw);
-                        const float32x4_t v_dmin = vmulq_f32(
-                            vdupq_n_f32(a->early_ratio),
-                            vfmaq_f32(vmulq_f32(v_dse, v_dg), v_rce, v_dw));
-                        const float ul_a[4] = {al[0][u], al[1][u], al[2][u],
-                                               al[3][u]};
-                        const float ue_a[4] = {ae[0][u], ae[1][u], ae[2][u],
-                                               ae[3][u]};
-                        vmax = vmaxq_f32(vmax, vaddq_f32(vld1q_f32(ul_a), v_dmax));
-                        vmin = vminq_f32(vmin, vaddq_f32(vld1q_f32(ue_a), v_dmin));
-                    }
-                }
-                float oa[4], oe[4];
-                vst1q_f32(oa, vmax);
-                vst1q_f32(oe, vmin);
-                for (uint32_t c = 0u; c < 4u; c++) {
-                    al[c][v] = oa[c];
-                    ae[c][v] = oe[c];
-                }
-            }
-        }
-
-        // Backward required-time & slack propagation in reverse topological order
-        double min_ss[4] = {DBL_MAX, DBL_MAX, DBL_MAX, DBL_MAX};
-        double tns_s[4] = {0.0, 0.0, 0.0, 0.0};
-        double min_sh[4] = {DBL_MAX, DBL_MAX, DBL_MAX, DBL_MAX};
-        double tns_h[4] = {0.0, 0.0, 0.0, 0.0};
-
-        for (uint32_t l = nl; l > 0u; l--) {
-            const uint32_t k0 = j->level_ptr[l - 1u], k1 = j->level_ptr[l];
-            for (uint32_t k = k0; k < k1; k++) {
-                const uint32_t u = j->level_pins[k];
-                const uint32_t o0 = j->out_ptr[u], o1 = j->out_ptr[u + 1u];
-                float32x4_t vrl, vre;
-                if (o0 == o1) {
-                    const float ro =
-                        j->po_req_offset ? j->po_req_offset[u] : 0.0f;
-                    const float ho =
-                        j->po_hold_offset ? j->po_hold_offset[u] : 0.0f;
-                    vrl = vsubq_f32(v_rbase, vdupq_n_f32(ro));
-                    vre = vaddq_f32(v_hbase, vdupq_n_f32(ho));
-                } else {
+    for (uint32_t l = 0u; l < nl; l++) {
+        for (uint32_t k = j->level_ptr[l]; k < j->level_ptr[l + 1u]; k++) {
+            const uint32_t v = j->level_pins[k];
+            const uint32_t e0 = j->in_ptr[v], e1 = j->in_ptr[v + 1u];
+            if (e0 == e1) {
+                al[v] = j->pi_arr_late ? j->pi_arr_late[v] : 0.0f;
+                ae[v] = j->pi_arr_early ? j->pi_arr_early[v] : 0.0f;
+            } else {
+                float amx = -FLT_MAX, amn = FLT_MAX;
+                for (uint32_t e = e0; e < e1; e++) {
+                    const uint32_t u = j->in_src[e];
+                    const bm_eda_sta_arc *a = &j->arcs[e];
                     const float su = j->pin_slew ? j->pin_slew[u] : 0.0f;
-                    vrl = vdupq_n_f32(FLT_MAX);
-                    vre = vdupq_n_f32(-FLT_MAX);
-                    for (uint32_t idx = o0; idx < o1; idx++) {
-                        const uint32_t v = j->out_dst[idx];
-                        const bm_eda_sta_arc *a = &j->arcs[j->out_eid[idx]];
-                        const float dw = a->r_drv * a->c_wire + a->rc_pi;
-                        const float dg0 = a->d0 + a->k_cap * a->c_load;
-                        const float32x4_t v_dg =
-                            vfmaq_f32(vdupq_n_f32(dg0),
-                                      vdupq_n_f32(a->k_slew * su), v_sl);
-                        const float32x4_t v_dw = vdupq_n_f32(dw);
-                        const float32x4_t v_dmax =
-                            vfmaq_f32(vmulq_f32(v_dsl, v_dg), v_rcl, v_dw);
-                        const float32x4_t v_dmin = vmulq_f32(
-                            vdupq_n_f32(a->early_ratio),
-                            vfmaq_f32(vmulq_f32(v_dse, v_dg), v_rce, v_dw));
-                        const float vl_a[4] = {rl[0][v], rl[1][v], rl[2][v],
-                                               rl[3][v]};
-                        const float ve_a[4] = {re[0][v], re[1][v], re[2][v],
-                                               re[3][v]};
-                        vrl = vminq_f32(vrl, vsubq_f32(vld1q_f32(vl_a), v_dmax));
-                        vre = vmaxq_f32(vre, vsubq_f32(vld1q_f32(ve_a), v_dmin));
-                    }
+                    const float dw = fmaf(a->r_drv, a->c_wire, a->rc_pi);
+                    const float dg0 = fmaf(a->k_cap, a->c_load, a->d0);
+                    const float dg = fmaf(a->k_slew * su, sls, dg0);
+                    const float dmax = fmaf(rcl, dw, dsl * dg);
+                    const float dmin =
+                        a->early_ratio * fmaf(rce, dw, dse * dg);
+                    const float cl = al[u] + dmax, ce = ae[u] + dmin;
+                    if (cl > amx) amx = cl;
+                    if (ce < amn) amn = ce;
                 }
-                float orl[4], ore[4];
-                vst1q_f32(orl, vrl);
-                vst1q_f32(ore, vre);
-                for (uint32_t c = 0u; c < 4u; c++) {
-                    rl[c][u] = orl[c];
-                    re[c][u] = ore[c];
-                    const float s_set = orl[c] - al[c][u];
-                    const float s_hld = ae[c][u] - ore[c];
-                    if (!isfinite(s_set) || !isfinite(s_hld)) {
-                        atomic_record_err(&j->err, BM_ERR_NONFINITE);
-                    }
-                    ss[c][u] = s_set;
-                    sh[c][u] = s_hld;
-                    if ((double)s_set < min_ss[c]) min_ss[c] = (double)s_set;
-                    if (s_set < 0.0f) tns_s[c] += (double)s_set;
-                    if ((double)s_hld < min_sh[c]) min_sh[c] = (double)s_hld;
-                    if (s_hld < 0.0f) tns_h[c] += (double)s_hld;
-                }
-            }
-        }
-        for (uint32_t c = 0u; c < 4u; c++) {
-            float *cm = j->corner_metrics + (size_t)(s + c) * 4u;
-            cm[0] = (float)min_ss[c];
-            cm[1] = (float)tns_s[c];
-            cm[2] = (float)min_sh[c];
-            cm[3] = (float)tns_h[c];
-            if (!isfinite(cm[0]) || !isfinite(cm[1]) || !isfinite(cm[2]) ||
-                !isfinite(cm[3])) {
-                atomic_record_err(&j->err, BM_ERR_NONFINITE);
+                al[v] = amx;
+                ae[v] = amn;
             }
         }
     }
-
-    // Scalar tail for remaining corners
-    for (; s < s1; s++) {
-        const bm_eda_sta_corner *c = &j->corners[s];
-        const size_t off = (size_t)s * np;
-        float *al = j->arr_late + off, *ae = j->arr_early + off;
-        float *rl = j->req_late + off, *re = j->req_early + off;
-        float *ss = j->slack_setup + off, *sh = j->slack_hold + off;
-        const float rbase = c->clock_period - c->setup_margin;
-        const float hbase = c->hold_margin;
-
-        for (uint32_t l = 0u; l < nl; l++) {
-            for (uint32_t k = j->level_ptr[l]; k < j->level_ptr[l + 1u]; k++) {
-                const uint32_t v = j->level_pins[k];
-                const uint32_t e0 = j->in_ptr[v], e1 = j->in_ptr[v + 1u];
-                if (e0 == e1) {
-                    al[v] = j->pi_arr_late ? j->pi_arr_late[v] : 0.0f;
-                    ae[v] = j->pi_arr_early ? j->pi_arr_early[v] : 0.0f;
-                } else {
-                    float amx = -FLT_MAX, amn = FLT_MAX;
-                    for (uint32_t e = e0; e < e1; e++) {
-                        const uint32_t u = j->in_src[e];
-                        const bm_eda_sta_arc *a = &j->arcs[e];
-                        const float su = j->pin_slew ? j->pin_slew[u] : 0.0f;
-                        const float dw = fmaf(a->r_drv, a->c_wire, a->rc_pi);
-                        const float dg0 = fmaf(a->k_cap, a->c_load, a->d0);
-                        const float dg = fmaf(a->k_slew * su, c->slew_scale, dg0);
-                        const float dmax = fmaf(c->rc_scale_late, dw,
-                                                c->delay_scale_late * dg);
-                        const float dmin =
-                            a->early_ratio * fmaf(c->rc_scale_early, dw,
-                                                  c->delay_scale_early * dg);
-                        const float cl = al[u] + dmax;
-                        const float ce = ae[u] + dmin;
-                        if (cl > amx) amx = cl;
-                        if (ce < amn) amn = ce;
-                    }
-                    al[v] = amx;
-                    ae[v] = amn;
+    double mss = DBL_MAX, ts = 0.0, msh = DBL_MAX, th = 0.0;
+    for (uint32_t l = nl; l > 0u; l--) {
+        for (uint32_t k = j->level_ptr[l - 1u]; k < j->level_ptr[l]; k++) {
+            const uint32_t u = j->level_pins[k];
+            const uint32_t o0 = j->out_ptr[u], o1 = j->out_ptr[u + 1u];
+            if (o0 == o1) {
+                rl[u] = rbase - (j->po_req_offset ? j->po_req_offset[u] : 0.0f);
+                re[u] =
+                    hbase + (j->po_hold_offset ? j->po_hold_offset[u] : 0.0f);
+            } else {
+                const float su = j->pin_slew ? j->pin_slew[u] : 0.0f;
+                float rmn = FLT_MAX, rmx = -FLT_MAX;
+                for (uint32_t i = o0; i < o1; i++) {
+                    const uint32_t v = j->out_dst[i];
+                    const bm_eda_sta_arc *a = &j->arcs[j->out_eid[i]];
+                    const float dw = fmaf(a->r_drv, a->c_wire, a->rc_pi);
+                    const float dg0 = fmaf(a->k_cap, a->c_load, a->d0);
+                    const float dg = fmaf(a->k_slew * su, sls, dg0);
+                    const float dmax = fmaf(rcl, dw, dsl * dg);
+                    const float dmin =
+                        a->early_ratio * fmaf(rce, dw, dse * dg);
+                    const float cl = rl[v] - dmax, ce = re[v] - dmin;
+                    if (cl < rmn) rmn = cl;
+                    if (ce > rmx) rmx = ce;
                 }
+                rl[u] = rmn;
+                re[u] = rmx;
             }
+            const float s_s = rl[u] - al[u], s_h = ae[u] - re[u];
+            if (!isfinite(s_s) || !isfinite(s_h)) {
+                atomic_record_err(&j->err, BM_ERR_NONFINITE);
+            }
+            ss[u] = s_s;
+            sh[u] = s_h;
+            if ((double)s_s < mss) mss = (double)s_s;
+            if (s_s < 0.0f) ts += (double)s_s;
+            if ((double)s_h < msh) msh = (double)s_h;
+            if (s_h < 0.0f) th += (double)s_h;
         }
-        double min_ss = DBL_MAX, tns_s = 0.0, min_sh = DBL_MAX, tns_h = 0.0;
-        for (uint32_t l = nl; l > 0u; l--) {
-            for (uint32_t k = j->level_ptr[l - 1u]; k < j->level_ptr[l]; k++) {
-                const uint32_t u = j->level_pins[k];
-                const uint32_t o0 = j->out_ptr[u], o1 = j->out_ptr[u + 1u];
-                if (o0 == o1) {
-                    rl[u] = rbase - (j->po_req_offset ? j->po_req_offset[u] : 0.0f);
-                    re[u] =
-                        hbase + (j->po_hold_offset ? j->po_hold_offset[u] : 0.0f);
-                } else {
+    }
+    float *cm = j->corner_metrics + (size_t)s * 4u;
+    cm[0] = (float)mss;
+    cm[1] = (float)ts;
+    cm[2] = (float)msh;
+    cm[3] = (float)th;
+    if (!isfinite(cm[0]) || !isfinite(cm[1]) || !isfinite(cm[2]) ||
+        !isfinite(cm[3])) {
+        atomic_record_err(&j->err, BM_ERR_NONFINITE);
+    }
+}
+
+static void eda_sta_run_pair_corners(eda_sta_job *j, uint32_t s0, float *slab)
+{
+    const uint32_t np = j->desc->n_pins, nl = j->desc->n_levels;
+    float *al2 = slab, *ae2 = slab + (size_t)np * 2u;
+    float *rl2 = slab + (size_t)np * 4u, *re2 = slab + (size_t)np * 6u;
+    const bm_eda_sta_corner *c0 = &j->corners[s0], *c1 = &j->corners[s0 + 1u];
+    const float dsl_a[2] = {c0->delay_scale_late, c1->delay_scale_late};
+    const float dse_a[2] = {c0->delay_scale_early, c1->delay_scale_early};
+    const float rcl_a[2] = {c0->rc_scale_late, c1->rc_scale_late};
+    const float rce_a[2] = {c0->rc_scale_early, c1->rc_scale_early};
+    const float sl_a[2] = {c0->slew_scale, c1->slew_scale};
+    const float rb_a[2] = {c0->clock_period - c0->setup_margin,
+                           c1->clock_period - c1->setup_margin};
+    const float hb_a[2] = {c0->hold_margin, c1->hold_margin};
+    const float32x2_t v_dsl = vld1_f32(dsl_a), v_dse = vld1_f32(dse_a);
+    const float32x2_t v_rcl = vld1_f32(rcl_a), v_rce = vld1_f32(rce_a);
+    const float32x2_t v_sl = vld1_f32(sl_a);
+    const float32x2_t v_rbase = vld1_f32(rb_a), v_hbase = vld1_f32(hb_a);
+    const size_t o0 = (size_t)s0 * np, o1 = (size_t)(s0 + 1u) * np;
+    float *al_o0 = j->arr_late ? (j->arr_late + o0) : NULL;
+    float *al_o1 = j->arr_late ? (j->arr_late + o1) : NULL;
+    float *ae_o0 = j->arr_early ? (j->arr_early + o0) : NULL;
+    float *ae_o1 = j->arr_early ? (j->arr_early + o1) : NULL;
+    float *rl_o0 = j->req_late ? (j->req_late + o0) : NULL;
+    float *rl_o1 = j->req_late ? (j->req_late + o1) : NULL;
+    float *re_o0 = j->req_early ? (j->req_early + o0) : NULL;
+    float *re_o1 = j->req_early ? (j->req_early + o1) : NULL;
+    float *ss0 = j->slack_setup + o0, *ss1 = j->slack_setup + o1;
+    float *sh0 = j->slack_hold + o0, *sh1 = j->slack_hold + o1;
+
+    for (uint32_t l = 0u; l < nl; l++) {
+        for (uint32_t k = j->level_ptr[l]; k < j->level_ptr[l + 1u]; k++) {
+            const uint32_t v = j->level_pins[k];
+            const uint32_t e0 = j->in_ptr[v], e1 = j->in_ptr[v + 1u];
+            float32x2_t vmax, vmin;
+            if (e0 == e1) {
+                vmax = vdup_n_f32(j->pi_arr_late ? j->pi_arr_late[v] : 0.0f);
+                vmin = vdup_n_f32(j->pi_arr_early ? j->pi_arr_early[v] : 0.0f);
+            } else {
+                vmax = vdup_n_f32(-FLT_MAX);
+                vmin = vdup_n_f32(FLT_MAX);
+                for (uint32_t e = e0; e < e1; e++) {
+                    const uint32_t u = j->in_src[e];
+                    const bm_eda_sta_arc *a = &j->arcs[e];
                     const float su = j->pin_slew ? j->pin_slew[u] : 0.0f;
-                    float rmn = FLT_MAX, rmx = -FLT_MAX;
-                    for (uint32_t idx = o0; idx < o1; idx++) {
-                        const uint32_t v = j->out_dst[idx];
-                        const bm_eda_sta_arc *a = &j->arcs[j->out_eid[idx]];
-                        const float dw = fmaf(a->r_drv, a->c_wire, a->rc_pi);
-                        const float dg0 = fmaf(a->k_cap, a->c_load, a->d0);
-                        const float dg = fmaf(a->k_slew * su, c->slew_scale, dg0);
-                        const float dmax = fmaf(c->rc_scale_late, dw,
-                                                c->delay_scale_late * dg);
-                        const float dmin =
-                            a->early_ratio * fmaf(c->rc_scale_early, dw,
-                                                  c->delay_scale_early * dg);
-                        const float cl = rl[v] - dmax;
-                        const float ce = re[v] - dmin;
-                        if (cl < rmn) rmn = cl;
-                        if (ce > rmx) rmx = ce;
-                    }
-                    rl[u] = rmn;
-                    re[u] = rmx;
+                    const float dw = fmaf(a->r_drv, a->c_wire, a->rc_pi);
+                    const float dg0 = fmaf(a->k_cap, a->c_load, a->d0);
+                    const float32x2_t v_dg = vfma_f32(
+                        vdup_n_f32(dg0), vdup_n_f32(a->k_slew * su), v_sl);
+                    const float32x2_t v_dw = vdup_n_f32(dw);
+                    const float32x2_t v_dmax =
+                        vfma_f32(vmul_f32(v_dsl, v_dg), v_rcl, v_dw);
+                    const float32x2_t v_dmin =
+                        vmul_f32(vdup_n_f32(a->early_ratio),
+                                 vfma_f32(vmul_f32(v_dse, v_dg), v_rce, v_dw));
+                    vmax = vmax_f32(
+                        vmax, vadd_f32(vld1_f32(al2 + (size_t)u * 2u), v_dmax));
+                    vmin = vmin_f32(
+                        vmin, vadd_f32(vld1_f32(ae2 + (size_t)u * 2u), v_dmin));
                 }
-                const float s_set = rl[u] - al[u];
-                const float s_hld = ae[u] - re[u];
-                if (!isfinite(s_set) || !isfinite(s_hld)) {
-                    atomic_record_err(&j->err, BM_ERR_NONFINITE);
-                }
-                ss[u] = s_set;
-                sh[u] = s_hld;
-                if ((double)s_set < min_ss) min_ss = (double)s_set;
-                if (s_set < 0.0f) tns_s += (double)s_set;
-                if ((double)s_hld < min_sh) min_sh = (double)s_hld;
-                if (s_hld < 0.0f) tns_h += (double)s_hld;
+            }
+            vst1_f32(al2 + (size_t)v * 2u, vmax);
+            vst1_f32(ae2 + (size_t)v * 2u, vmin);
+            if (al_o0) {
+                al_o0[v] = vget_lane_f32(vmax, 0);
+                al_o1[v] = vget_lane_f32(vmax, 1);
+            }
+            if (ae_o0) {
+                ae_o0[v] = vget_lane_f32(vmin, 0);
+                ae_o1[v] = vget_lane_f32(vmin, 1);
             }
         }
-        float *cm = j->corner_metrics + (size_t)s * 4u;
-        cm[0] = (float)min_ss;
-        cm[1] = (float)tns_s;
-        cm[2] = (float)min_sh;
-        cm[3] = (float)tns_h;
+    }
+    double mss[2] = {DBL_MAX, DBL_MAX}, ts[2] = {0.0, 0.0};
+    double msh[2] = {DBL_MAX, DBL_MAX}, th[2] = {0.0, 0.0};
+    for (uint32_t l = nl; l > 0u; l--) {
+        for (uint32_t k = j->level_ptr[l - 1u]; k < j->level_ptr[l]; k++) {
+            const uint32_t u = j->level_pins[k];
+            const uint32_t p0 = j->out_ptr[u], p1 = j->out_ptr[u + 1u];
+            float32x2_t vrl, vre;
+            if (p0 == p1) {
+                const float ro = j->po_req_offset ? j->po_req_offset[u] : 0.0f;
+                const float ho =
+                    j->po_hold_offset ? j->po_hold_offset[u] : 0.0f;
+                vrl = vsub_f32(v_rbase, vdup_n_f32(ro));
+                vre = vadd_f32(v_hbase, vdup_n_f32(ho));
+            } else {
+                const float su = j->pin_slew ? j->pin_slew[u] : 0.0f;
+                vrl = vdup_n_f32(FLT_MAX);
+                vre = vdup_n_f32(-FLT_MAX);
+                for (uint32_t i = p0; i < p1; i++) {
+                    const uint32_t v = j->out_dst[i];
+                    const bm_eda_sta_arc *a = &j->arcs[j->out_eid[i]];
+                    const float dw = fmaf(a->r_drv, a->c_wire, a->rc_pi);
+                    const float dg0 = fmaf(a->k_cap, a->c_load, a->d0);
+                    const float32x2_t v_dg = vfma_f32(
+                        vdup_n_f32(dg0), vdup_n_f32(a->k_slew * su), v_sl);
+                    const float32x2_t v_dw = vdup_n_f32(dw);
+                    const float32x2_t v_dmax =
+                        vfma_f32(vmul_f32(v_dsl, v_dg), v_rcl, v_dw);
+                    const float32x2_t v_dmin =
+                        vmul_f32(vdup_n_f32(a->early_ratio),
+                                 vfma_f32(vmul_f32(v_dse, v_dg), v_rce, v_dw));
+                    vrl = vmin_f32(
+                        vrl, vsub_f32(vld1_f32(rl2 + (size_t)v * 2u), v_dmax));
+                    vre = vmax_f32(
+                        vre, vsub_f32(vld1_f32(re2 + (size_t)v * 2u), v_dmin));
+                }
+            }
+            vst1_f32(rl2 + (size_t)u * 2u, vrl);
+            vst1_f32(re2 + (size_t)u * 2u, vre);
+            if (rl_o0) {
+                rl_o0[u] = vget_lane_f32(vrl, 0);
+                rl_o1[u] = vget_lane_f32(vrl, 1);
+            }
+            if (re_o0) {
+                re_o0[u] = vget_lane_f32(vre, 0);
+                re_o1[u] = vget_lane_f32(vre, 1);
+            }
+            const float32x2_t vss =
+                vsub_f32(vrl, vld1_f32(al2 + (size_t)u * 2u));
+            const float32x2_t vsh =
+                vsub_f32(vld1_f32(ae2 + (size_t)u * 2u), vre);
+            const float s0s = vget_lane_f32(vss, 0), s1s = vget_lane_f32(vss, 1);
+            const float s0h = vget_lane_f32(vsh, 0), s1h = vget_lane_f32(vsh, 1);
+            if (!isfinite(s0s) || !isfinite(s1s) || !isfinite(s0h) ||
+                !isfinite(s1h)) {
+                atomic_record_err(&j->err, BM_ERR_NONFINITE);
+            }
+            ss0[u] = s0s;
+            ss1[u] = s1s;
+            sh0[u] = s0h;
+            sh1[u] = s1h;
+            if ((double)s0s < mss[0]) mss[0] = (double)s0s;
+            if (s0s < 0.0f) ts[0] += (double)s0s;
+            if ((double)s0h < msh[0]) msh[0] = (double)s0h;
+            if (s0h < 0.0f) th[0] += (double)s0h;
+            if ((double)s1s < mss[1]) mss[1] = (double)s1s;
+            if (s1s < 0.0f) ts[1] += (double)s1s;
+            if ((double)s1h < msh[1]) msh[1] = (double)s1h;
+            if (s1h < 0.0f) th[1] += (double)s1h;
+        }
+    }
+    for (uint32_t c = 0u; c < 2u; c++) {
+        float *cm = j->corner_metrics + (size_t)(s0 + c) * 4u;
+        cm[0] = (float)mss[c];
+        cm[1] = (float)ts[c];
+        cm[2] = (float)msh[c];
+        cm[3] = (float)th[c];
         if (!isfinite(cm[0]) || !isfinite(cm[1]) || !isfinite(cm[2]) ||
             !isfinite(cm[3])) {
             atomic_record_err(&j->err, BM_ERR_NONFINITE);
@@ -2819,7 +3452,58 @@ static void eda_sta_corner_worker(void *ctx, uint32_t idx, uint32_t chunks)
     const uint32_t lo = j->c_lo + (uint32_t)(((uint64_t)span * idx) / chunks);
     const uint32_t hi =
         j->c_lo + (uint32_t)(((uint64_t)span * (idx + 1u)) / chunks);
-    if (lo < hi) eda_sta_run_corner_group(j, lo, hi);
+    if (lo >= hi) return;
+    const uint32_t np = j->desc->n_pins;
+    const uint32_t nl = j->desc->n_levels;
+    const uint32_t rem_span = hi - lo;
+    const size_t need_f =
+        rem_span >= 4u ? 16u : (rem_span >= 2u ? 8u : 4u);
+    float *slab = (float *)eda_tls_get((size_t)np * need_f * sizeof(float));
+    if (slab == NULL) {
+        atomic_record_err(&j->err, BM_ERR_MEMORY);
+        return;
+    }
+    uint32_t s0 = lo;
+    for (; s0 + 4u <= hi; s0 += 4u) {
+        eda_sta_lvl_job lj;
+        eda_sta_init_batch(&lj, j, s0, 4u, slab);
+        for (uint32_t c = 0u; c < 4u; c++) {
+            lj.part_min_ss[0][c] = DBL_MAX;
+            lj.part_tns_s[0][c] = 0.0;
+            lj.part_min_sh[0][c] = DBL_MAX;
+            lj.part_tns_h[0][c] = 0.0;
+        }
+        for (uint32_t l = 0u; l < nl; l++) {
+            lj.k0 = j->level_ptr[l];
+            lj.k1 = j->level_ptr[l + 1u];
+            if (lj.k0 < lj.k1) eda_sta_fwd_lvl_worker(&lj, 0u, 1u);
+        }
+        for (uint32_t l = nl; l > 0u; l--) {
+            lj.k0 = j->level_ptr[l - 1u];
+            lj.k1 = j->level_ptr[l];
+            if (lj.k0 < lj.k1) eda_sta_bwd_lvl_worker(&lj, 0u, 1u);
+        }
+        bm_status bst =
+            (bm_status)atomic_load_explicit(&lj.err, memory_order_relaxed);
+        if (bst != BM_OK) atomic_record_err(&j->err, bst);
+        for (uint32_t c = 0u; c < 4u; c++) {
+            float *cm = j->corner_metrics + (size_t)(s0 + c) * 4u;
+            cm[0] = (float)lj.part_min_ss[0][c];
+            cm[1] = (float)lj.part_tns_s[0][c];
+            cm[2] = (float)lj.part_min_sh[0][c];
+            cm[3] = (float)lj.part_tns_h[0][c];
+            if (!isfinite(cm[0]) || !isfinite(cm[1]) || !isfinite(cm[2]) ||
+                !isfinite(cm[3])) {
+                atomic_record_err(&j->err, BM_ERR_NONFINITE);
+            }
+        }
+    }
+    for (; s0 + 2u <= hi; s0 += 2u) {
+        eda_sta_run_pair_corners(j, s0, slab);
+    }
+    for (; s0 < hi; s0++) {
+        eda_sta_run_single_corner(j, s0, slab);
+    }
 }
 
 HIDDEN bm_status bm_eda_cpu_sta_range(
@@ -2834,20 +3518,6 @@ HIDDEN bm_status bm_eda_cpu_sta_range(
     float *slack_hold_out, float *corner_metrics_out, uint32_t threads)
 {
     if (c_lo >= c_hi) return BM_OK;
-    const size_t tot = (size_t)desc->n_corners * desc->n_pins;
-    float *al_loc = arr_late_out ? NULL : (float *)malloc(tot * sizeof(float));
-    float *ae_loc = arr_early_out ? NULL : (float *)malloc(tot * sizeof(float));
-    float *rl_loc = req_late_out ? NULL : (float *)malloc(tot * sizeof(float));
-    float *re_loc = req_early_out ? NULL : (float *)malloc(tot * sizeof(float));
-    if ((!arr_late_out && !al_loc) || (!arr_early_out && !ae_loc) ||
-        (!req_late_out && !rl_loc) || (!req_early_out && !re_loc)) {
-        free(al_loc);
-        free(ae_loc);
-        free(rl_loc);
-        free(re_loc);
-        return BM_ERR_MEMORY;
-    }
-
     eda_sta_job job;
     memset(&job, 0, sizeof job);
     job.desc = desc;
@@ -2865,10 +3535,10 @@ HIDDEN bm_status bm_eda_cpu_sta_range(
     job.pi_arr_early = pi_arr_early;
     job.po_req_offset = po_req_offset;
     job.po_hold_offset = po_hold_offset;
-    job.arr_late = arr_late_out ? arr_late_out : al_loc;
-    job.arr_early = arr_early_out ? arr_early_out : ae_loc;
-    job.req_late = req_late_out ? req_late_out : rl_loc;
-    job.req_early = req_early_out ? req_early_out : re_loc;
+    job.arr_late = arr_late_out;
+    job.arr_early = arr_early_out;
+    job.req_late = req_late_out;
+    job.req_early = req_early_out;
     job.slack_setup = slack_setup_out;
     job.slack_hold = slack_hold_out;
     job.corner_metrics = corner_metrics_out;
@@ -2878,14 +3548,89 @@ HIDDEN bm_status bm_eda_cpu_sta_range(
 
     const uint32_t span = c_hi - c_lo;
     uint32_t nt = threads < 1u ? 1u : threads;
-    if (nt > span) nt = span;
     if (nt > BM_EDA_MAX_THREADS) nt = BM_EDA_MAX_THREADS;
-    bm_pool_run(eda_sta_corner_worker, &job, nt, nt);
+    const uint32_t avg_w = desc->n_pins / desc->n_levels;
 
-    free(al_loc);
-    free(ae_loc);
-    free(rl_loc);
-    free(re_loc);
+    // Level-parallel interleaved 4-corner NEON when levels are wide enough to
+    // amortize per-level barriers and corners alone cannot saturate cores.
+    if (nt > 1u && avg_w >= 8192u && span <= nt) {
+        float *slab =
+            (float *)eda_tls_get((size_t)desc->n_pins * 16u * sizeof(float));
+        if (slab == NULL) return BM_ERR_MEMORY;
+        const uint32_t nl = desc->n_levels;
+        for (uint32_t s0 = c_lo; s0 < c_hi; s0 += 4u) {
+            const uint32_t nc = (s0 + 4u <= c_hi) ? 4u : (c_hi - s0);
+            eda_sta_lvl_job lj;
+            eda_sta_init_batch(&lj, &job, s0, nc, slab);
+            for (uint32_t t = 0u; t < nt; t++) {
+                for (uint32_t c = 0u; c < 4u; c++) {
+                    lj.part_min_ss[t][c] = DBL_MAX;
+                    lj.part_tns_s[t][c] = 0.0;
+                    lj.part_min_sh[t][c] = DBL_MAX;
+                    lj.part_tns_h[t][c] = 0.0;
+                }
+            }
+            for (uint32_t l = 0u; l < nl; l++) {
+                lj.k0 = level_ptr[l];
+                lj.k1 = level_ptr[l + 1u];
+                const uint32_t w = lj.k1 - lj.k0;
+                if (w == 0u) continue;
+                if (w >= 2048u) {
+                    bm_pool_run(eda_sta_fwd_lvl_worker, &lj, nt, nt);
+                } else {
+                    eda_sta_fwd_lvl_worker(&lj, 0u, 1u);
+                }
+            }
+            for (uint32_t l = nl; l > 0u; l--) {
+                lj.k0 = level_ptr[l - 1u];
+                lj.k1 = level_ptr[l];
+                const uint32_t w = lj.k1 - lj.k0;
+                if (w == 0u) continue;
+                if (w >= 2048u) {
+                    bm_pool_run(eda_sta_bwd_lvl_worker, &lj, nt, nt);
+                } else {
+                    eda_sta_bwd_lvl_worker(&lj, 0u, 1u);
+                }
+            }
+            bm_status bst =
+                (bm_status)atomic_load_explicit(&lj.err, memory_order_relaxed);
+            if (bst != BM_OK) atomic_record_err(&job.err, bst);
+            for (uint32_t c = 0u; c < nc; c++) {
+                double mss = DBL_MAX, ts = 0.0, msh = DBL_MAX, th = 0.0;
+                for (uint32_t t = 0u; t < nt; t++) {
+                    if (lj.part_min_ss[t][c] < mss) mss = lj.part_min_ss[t][c];
+                    ts += lj.part_tns_s[t][c];
+                    if (lj.part_min_sh[t][c] < msh) msh = lj.part_min_sh[t][c];
+                    th += lj.part_tns_h[t][c];
+                }
+                float *cm = corner_metrics_out + (size_t)(s0 + c) * 4u;
+                cm[0] = (float)mss;
+                cm[1] = (float)ts;
+                cm[2] = (float)msh;
+                cm[3] = (float)th;
+                if (!isfinite(cm[0]) || !isfinite(cm[1]) || !isfinite(cm[2]) ||
+                    !isfinite(cm[3])) {
+                    atomic_record_err(&job.err, BM_ERR_NONFINITE);
+                }
+            }
+        }
+        return (bm_status)atomic_load_explicit(&job.err, memory_order_relaxed);
+    }
+
+    // For large DRAM-bound graphs with even corners >= 12 (e.g. 16 corners on
+    // 10 cores), dispatch span/2 threads each running 2-corner NEON to halve
+    // arc DRAM traffic while avoiding per-level barriers.
+    uint32_t use_t = nt;
+    if (desc->n_pins >= 65536u && (span & 1u) == 0u && span >= 12u &&
+        span <= nt * 2u) {
+        use_t = span >> 1u;
+    }
+    if (use_t > span) use_t = span;
+    if (use_t <= 1u) {
+        eda_sta_corner_worker(&job, 0u, 1u);
+    } else {
+        bm_pool_run(eda_sta_corner_worker, &job, use_t, use_t);
+    }
     return (bm_status)atomic_load_explicit(&job.err, memory_order_relaxed);
 }
 
