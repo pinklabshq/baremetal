@@ -1000,4 +1000,15 @@ bm_status vs_eda_prepare(const vs_request *request, vs_pair *pair,
 bm_status vs_tda_prepare(const vs_request *request, vs_pair *pair,
                          char *message, size_t message_size);
 
+// Whole-machine baremetal computational phylogenetics and evolutionary
+// inference cases (HETERO 4-state DNA GTR+Gamma4 and 20-state AA REV20+Gamma4
+// Felsenstein pruning, HETERO parallel NNI topology scoring + branch-length
+// Newton-Raphson, HETERO bit-packed K2P/JC69 all-pairs evolutionary distance
+// matrix, single-CB GPU exact Saitou-Nei Neighbor-Joining, and HETERO batched
+// diploid Wright-Fisher selection-mutation simulation) raced against Apple
+// MPSGraph (exL1/exL0/L1/L0 + .ev), Accelerate (cblas_sgemm, vForce), and
+// zero-malloc 10-core GCD baselines.
+bm_status vs_phylo_prepare(const vs_request *request, vs_pair *pair,
+                           char *message, size_t message_size);
+
 #endif

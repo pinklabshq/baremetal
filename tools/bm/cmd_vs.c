@@ -3715,6 +3715,36 @@ static const vs_case cases[] = {
      "zero-malloc 10-core GCD exact Hopcroft-Karp + Jonker-Volgenant distances",
      "bm_gpu_tda_diagram_dist_f32 (HETERO simdgroup-32 Metal + 10-core NEON)",
      TDA_DIST_SIZES, "16x32", vs_tda_prepare},
+    // Whole-machine baremetal computational phylogenetics and evolutionary
+    // inference cases (4-state DNA GTR+Gamma4 and 20-state AA REV20+Gamma4
+    // Felsenstein pruning, parallel NNI topology scoring + branch-length NR,
+    // bit-packed K2P/JC69 all-pairs evolutionary distance matrix, single-CB
+    // exact Saitou-Nei Neighbor-Joining, and diploid Wright-Fisher simulation)
+    // raced against Apple MPSGraph, Accelerate, and 10-core GCD baselines.
+    {"phylo.hetero.felsenstein_dna.f32",
+     "fastest passing of Apple MPSGraph and 10-core GCD + vForce GTR+G4 pruning",
+     "bm_gpu_phylo_felsenstein_f32 (HETERO Metal register-stack + 10-core NEON)",
+     "64x65536 128x65536 256x131072 512x131072", "16x1024", vs_phylo_prepare},
+    {"phylo.hetero.felsenstein_aa.f32",
+     "fastest passing of Apple MPSGraph, Accelerate cblas_sgemm, and 10-core GCD",
+     "bm_gpu_phylo_felsenstein_f32 (HETERO Metal simdgroup-MMA + 10-core NEON)",
+     "32x16384 64x32768 128x32768 256x65536", "16x512", vs_phylo_prepare},
+    {"phylo.hetero.nni_score.f32",
+     "zero-malloc 10-core GCD analytical branch-derivative & NNI topology sweep",
+     "bm_gpu_phylo_nni_score_f32 (HETERO Metal single-CB NNI/NR + 10-core NEON)",
+     "64x16384 128x16384 256x32768 512x32768", "16x512", vs_phylo_prepare},
+    {"phylo.hetero.dist_matrix.f32",
+     "fastest passing of 10-core GCD + vForce and 10-core GCD SWAR/popcount K2P",
+     "bm_gpu_phylo_dist_matrix_f32 (HETERO Metal 64x64 tiled + 10-core NEON vcnt)",
+     "512x65536 1024x65536 2048x65536 4096x65536", "64x1024", vs_phylo_prepare},
+    {"gpu.phylo.neighbor_join.f32",
+     "zero-malloc 10-core GCD exact Saitou-Nei Neighbor-Joining tree builder",
+     "bm_gpu_phylo_neighbor_join_f32 (single-CB Metal parallel Q-min + SRAM <=120)",
+     "256 512 1024 2048", "64", vs_phylo_prepare},
+    {"phylo.hetero.wf_sim.f32",
+     "fastest passing of 10-core GCD + vForce and 10-core GCD diploid WF simulator",
+     "bm_gpu_phylo_wf_sim_f32 (HETERO Metal Philox4x32-10 + 10-core CPU)",
+     "16384x512 32768x512 65536x512 131072x512", "1024x64", vs_phylo_prepare},
 };
 
 #define CASE_COUNT (sizeof cases / sizeof cases[0])

@@ -383,6 +383,7 @@ set(BM_SOURCES
   tools/bm/vs_nufft.m
   tools/bm/vs_eda.m
   tools/bm/vs_tda.m
+  tools/bm/vs_phylo.m
 )
 
 # Streaming-mode code needs the M4's SME2. -mcpu=apple-m4 enables it only
