@@ -1879,6 +1879,243 @@ static void test_hw_tsan_stress(id<MTLDevice> dev, id<MTLCommandQueue> q)
     }
 }
 
+static void test_cpu_audit_hardening(void)
+{
+    // 1. Cycle / non-postorder & overlap rejection in nj_to_postorder and patristic_dist
+    {
+        bm_phylo_nj_merge cyc[3] = {
+            {4u, 5u, 0u, 0.1f, 0.2f, 0.2f}, // node 5 not yet defined
+            {5u, 1u, 2u, 0.1f, 0.2f, 0.2f},
+            {6u, 4u, 3u, 0.1f, 0.2f, 0.3f},
+        };
+        bm_phylo_postorder_op ops[3];
+        float bl[6];
+        float pat[16];
+        CHECK(bm_phylo_nj_to_postorder(cyc, 4u, ops, bl) == BM_ERR_RANGE);
+        CHECK(bm_phylo_patristic_dist_f32(cyc, 4u, pat) == BM_ERR_RANGE);
+
+        // Self-cycle (parent == left) must also return BM_ERR_RANGE without hanging
+        bm_phylo_nj_merge selfc[3] = {
+            {4u, 4u, 0u, 0.1f, 0.2f, 0.2f},
+            {5u, 1u, 2u, 0.1f, 0.2f, 0.2f},
+            {6u, 5u, 3u, 0.1f, 0.2f, 0.3f},
+        };
+        CHECK(bm_phylo_nj_to_postorder(selfc, 4u, ops, bl) == BM_ERR_RANGE);
+        CHECK(bm_phylo_patristic_dist_f32(selfc, 4u, pat) == BM_ERR_RANGE);
+
+        // Strict NONFINITE > RANGE priority across merge entries
+        cyc[2].left_len = NAN;
+        CHECK(bm_phylo_nj_to_postorder(cyc, 4u, ops, bl) == BM_ERR_NONFINITE);
+        CHECK(bm_phylo_patristic_dist_f32(cyc, 4u, pat) == BM_ERR_NONFINITE);
+
+        // Overlap rejection
+        bm_phylo_nj_merge okm[3] = {
+            {4u, 0u, 1u, 0.1f, 0.2f, 0.2f},
+            {5u, 2u, 3u, 0.3f, 0.4f, 0.4f},
+            {6u, 4u, 5u, 0.5f, 0.6f, 1.0f},
+        };
+        CHECK(bm_phylo_nj_to_postorder(okm, 4u, ops, (float *)ops) == BM_ERR_ARG);
+        CHECK(bm_phylo_patristic_dist_f32(okm, 4u, (float *)okm) == BM_ERR_ARG);
+    }
+
+    // 2. Unbounded n_branches in nni_params_check, WF n_gens wrap & sel_s f32 overflow
+    {
+        bm_phylo_nni_params np = {4u, UINT32_MAX, 8u, 1u, 4u, 0u, 0.0f, 0.0f, 0u, 0u};
+        CHECK(bm_phylo_nni_params_check(&np) == BM_ERR_RANGE);
+        np.n_branches = 10000000u;
+        np.n_states = 20u;
+        np.n_rates = 4u;
+        CHECK(bm_phylo_nni_params_check(&np) == BM_ERR_RANGE);
+
+        bm_phylo_wf_params wp = {4u, UINT32_MAX, 1u, 100u, 0.0f, 0.5f, 0.0f, 0.0f, 0u, 1ull, 0u, 0u};
+        CHECK(bm_phylo_wf_params_check(&wp) == BM_ERR_RANGE);
+        wp.n_gens = UINT32_MAX / 4u;
+        CHECK(bm_phylo_wf_params_check(&wp) == BM_ERR_RANGE);
+        wp.n_gens = 10u;
+        wp.sel_s = 1e38f;
+        wp.dom_h = 0.5f;
+        CHECK(bm_phylo_wf_params_check(&wp) == BM_ERR_RANGE);
+        wp.sel_s = 1e38f;
+        wp.dom_h = 2.0f;
+        CHECK(bm_phylo_wf_params_check(&wp) == BM_ERR_RANGE);
+    }
+
+    // 3. JC69 extreme mu overflow & overlap; Kingman overflow & overlap
+    {
+        float q[16], pi[4];
+        CHECK(bm_phylo_rate_matrix_jc69(2e38f, q, pi) == BM_ERR_RANGE);
+        CHECK(bm_phylo_rate_matrix_jc69(1.0f, q, q) == BM_ERR_ARG);
+        float tm[4], tl[4];
+        CHECK(bm_phylo_kingman_coalescent_f32(4u, (UINT32_MAX / 4u) + 1u, 100.0f, 1ull, tm, tl) == BM_ERR_RANGE);
+        CHECK(bm_phylo_kingman_coalescent_f32(4u, 4u, 100.0f, 1ull, tm, tm) == BM_ERR_ARG);
+        CHECK(bm_phylo_kingman_coalescent_f32(4u, 4u, 1e38f, 1ull, tm, tl) == BM_ERR_RANGE);
+    }
+
+    // 4. Extreme finite NJ row-sum overflow (must return BM_ERR_RANGE, not crash)
+    //    and overflow-safe UPGMA at D = 2e38f (must succeed with finite outputs)
+    {
+        const uint32_t N = 64u;
+        float *D = (float *)malloc((size_t)N * N * sizeof(float));
+        bm_phylo_nj_merge *m = (bm_phylo_nj_merge *)malloc((size_t)(N - 1u) * sizeof(*m));
+        for (uint32_t i = 0u; i < N; i++) {
+            for (uint32_t j = 0u; j < N; j++) {
+                D[(size_t)i * N + j] = (i == j) ? 0.0f : 1e37f;
+            }
+        }
+        bm_phylo_nj_params jp = {N, BM_PHYLO_TREE_NJ, 0u, 0u};
+        CHECK(bm_cpu_phylo_neighbor_join_f32(D, m, &jp, NULL) == BM_ERR_RANGE);
+
+        const uint32_t Nu = 8u;
+        float Du[64];
+        for (uint32_t i = 0u; i < Nu; i++) {
+            for (uint32_t j = 0u; j < Nu; j++) {
+                Du[i * Nu + j] = (i == j) ? 0.0f : 2e38f;
+            }
+        }
+        bm_phylo_nj_params up = {Nu, BM_PHYLO_TREE_UPGMA, 0u, 0u};
+        CHECK(bm_cpu_phylo_neighbor_join_f32(Du, m, &up, NULL) == BM_OK);
+        for (uint32_t k = 0u; k < Nu - 1u; k++) {
+            CHECK(isfinite(m[k].left_len) && isfinite(m[k].right_len) && isfinite(m[k].height));
+        }
+        free(D);
+        free(m);
+    }
+}
+
+static void test_hw_audit_hardening(id<MTLDevice> dev, id<MTLCommandQueue> q)
+{
+    bm_gpu_phylo *g_ctx = NULL, *h_ctx = NULL;
+    CHECK(bm_gpu_phylo_create((__bridge void *)dev, (__bridge void *)q,
+                              BM_PHYLO_GPU, &g_ctx, NULL, 0) == BM_OK);
+    CHECK(bm_gpu_phylo_create((__bridge void *)dev, (__bridge void *)q,
+                              BM_PHYLO_HETERO, &h_ctx, NULL, 0) == BM_OK);
+
+    // 1. Non-reversible Q in GPU & HETERO NNI + 2-iter NR on balanced 8-taxa tree
+    //    (exercises has_root_inner == 1 in phylo_nni_root_trans AND phylo_nni_nr_build!)
+    {
+        const uint32_t N = 8u, E = 2u * (N - 1u), S = 4u, C = 2u, M = 128u;
+        const uint32_t n_inner = N - 3u;
+        uint64_t rng = 0xA0D1701ull;
+        bm_phylo_postorder_op ops[7];
+        float bl[14];
+        build_test_tree(N, 0, &rng, ops, bl);
+        // Explicitly non-reversible generator (rows sum to 0, pi_i Q_ij != pi_j Q_ji)
+        const float Q_nr[16] = {
+            -1.00f,  0.60f,  0.25f,  0.15f,
+             0.10f, -0.90f,  0.50f,  0.30f,
+             0.35f,  0.15f, -0.80f,  0.30f,
+             0.20f,  0.40f,  0.10f, -0.70f,
+        };
+        const float pi[4] = {0.25f, 0.25f, 0.25f, 0.25f};
+        const float rc[2] = {0.5f, 1.5f};
+        const float rw[2] = {0.5f, 0.5f};
+        uint8_t tips[8 * 128];
+        for (uint32_t i = 0u; i < N * M; i++) {
+            tips[i] = (uint8_t)(1u << (sm64(&rng) & 3u));
+        }
+        bm_phylo_nni_params np = {N, E, M, C, S, 2u, 1e-5f, 5.0f, 0u, 0u};
+
+        float cg[14], ch[14], cn[10], copt[14];
+        double cll = 0.0;
+        CHECK(bm_cpu_phylo_nni_score_f32(ops, tips, NULL, Q_nr, pi, bl, rc, rw,
+                                         cg, ch, cn, copt, NULL, &cll, &np, NULL) == BM_OK);
+
+        id<MTLBuffer> ops_b = mk_sh(dev, sizeof ops); memcpy(ops_b.contents, ops, sizeof ops);
+        id<MTLBuffer> tip_b = mk_sh(dev, sizeof tips); memcpy(tip_b.contents, tips, sizeof tips);
+        id<MTLBuffer> q_b = mk_sh(dev, sizeof Q_nr); memcpy(q_b.contents, Q_nr, sizeof Q_nr);
+        id<MTLBuffer> pi_b = mk_sh(dev, sizeof pi); memcpy(pi_b.contents, pi, sizeof pi);
+        id<MTLBuffer> bl_b = mk_sh(dev, sizeof bl); memcpy(bl_b.contents, bl, sizeof bl);
+        id<MTLBuffer> rc_b = mk_sh(dev, sizeof rc); memcpy(rc_b.contents, rc, sizeof rc);
+        id<MTLBuffer> rw_b = mk_sh(dev, sizeof rw); memcpy(rw_b.contents, rw, sizeof rw);
+        id<MTLBuffer> gg_b = mk_sh(dev, sizeof cg);
+        id<MTLBuffer> gh_b = mk_sh(dev, sizeof ch);
+        id<MTLBuffer> gn_b = mk_sh(dev, sizeof cn);
+        id<MTLBuffer> gopt_b = mk_sh(dev, sizeof copt);
+        bm_phylo_buf nil_b = {NULL, 0u};
+
+        bm_gpu_phylo *ctxs[2] = {g_ctx, h_ctx};
+        CHECK(bm_gpu_phylo_set_split(h_ctx, 0.50f) == BM_OK);
+        for (int ci = 0; ci < 2; ci++) {
+            double gll = 0.0;
+            CHECK(bm_gpu_phylo_nni_score_f32(
+                      ctxs[ci], pb(ops_b, 0), pb(tip_b, 0), nil_b, pb(q_b, 0),
+                      pb(pi_b, 0), pb(bl_b, 0), pb(rc_b, 0), pb(rw_b, 0),
+                      pb(gg_b, 0), pb(gh_b, 0), pb(gn_b, 0), pb(gopt_b, 0),
+                      nil_b, &gll, &np, NULL) == BM_OK);
+            CHECK(isfinite(gll) && fabs(gll - cll) <= 1e-3 * (1.0 + fabs(cll)));
+            CHECK(rel_l2_f32((const float *)gg_b.contents, cg, E) < 1e-3);
+            CHECK(rel_l2_f32((const float *)gh_b.contents, ch, E) < 2e-3);
+            CHECK(rel_l2_f32((const float *)gn_b.contents, cn, 2u * n_inner) < 1e-3);
+            CHECK(rel_l2_f32((const float *)gopt_b.contents, copt, E) < 1e-3);
+        }
+    }
+
+    // 2. Extreme NJ overflow -> BM_ERR_RANGE on BOTH GPU SRAM (N=64) & global (N=128) paths,
+    //    plus UPGMA D=2e38f finite success on GPU!
+    {
+        const uint32_t ns[2] = {64u, 128u};
+        for (int k = 0; k < 2; k++) {
+            uint32_t N = ns[k];
+            id<MTLBuffer> d_b = mk_sh(dev, (size_t)N * N * 4u);
+            id<MTLBuffer> m_b = mk_sh(dev, (size_t)(N - 1u) * sizeof(bm_phylo_nj_merge));
+            float *dp = (float *)d_b.contents;
+            for (uint32_t i = 0u; i < N; i++) {
+                for (uint32_t j = 0u; j < N; j++) {
+                    dp[(size_t)i * N + j] = (i == j) ? 0.0f : 1e37f;
+                }
+            }
+            bm_phylo_nj_params jp = {N, BM_PHYLO_TREE_NJ, 0u, 0u};
+            CHECK(bm_gpu_phylo_neighbor_join_f32(g_ctx, pb(d_b, 0), pb(m_b, 0),
+                                                 &jp, NULL) == BM_ERR_RANGE);
+
+            for (uint32_t i = 0u; i < N; i++) {
+                for (uint32_t j = 0u; j < N; j++) {
+                    dp[(size_t)i * N + j] = (i == j) ? 0.0f : 2e38f;
+                }
+            }
+            bm_phylo_nj_params up = {N, BM_PHYLO_TREE_UPGMA, 0u, 0u};
+            CHECK(bm_gpu_phylo_neighbor_join_f32(g_ctx, pb(d_b, 0), pb(m_b, 0),
+                                                 &up, NULL) == BM_OK);
+            const bm_phylo_nj_merge *mp = (const bm_phylo_nj_merge *)m_b.contents;
+            for (uint32_t s = 0u; s < N - 1u; s++) {
+                CHECK(isfinite(mp[s].left_len) && isfinite(mp[s].right_len) &&
+                      isfinite(mp[s].height));
+            }
+        }
+    }
+
+    // 3. HETERO dist_matrix info->output_rms must include mirrored lower-left block!
+    {
+        const uint32_t N = 256u, L = 1024u, nw = (L + 31u) / 32u;
+        uint64_t rng = 0xD157A0D1ull;
+        uint8_t *raw = (uint8_t *)malloc((size_t)N * L);
+        for (size_t i = 0u; i < (size_t)N * L; i++) {
+            raw[i] = (uint8_t)(1u << (sm64(&rng) & 3u));
+        }
+        id<MTLBuffer> pk_b = mk_sh(dev, (size_t)N * 3u * nw * 4u);
+        id<MTLBuffer> d_gpu = mk_sh(dev, (size_t)N * N * 4u);
+        id<MTLBuffer> d_het = mk_sh(dev, (size_t)N * N * 4u);
+        float *d_cpu = (float *)malloc((size_t)N * N * 4u);
+        CHECK(bm_phylo_pack_dna_planar(raw, N, L, (uint32_t *)pk_b.contents) == BM_OK);
+
+        bm_phylo_dist_params dp = {N, L, BM_PHYLO_DIST_K2P, BM_PHYLO_PACK_PLANAR, 10.0f, 0u, 0u};
+        bm_phylo_info c_info, g_info, h_info;
+        CHECK(bm_cpu_phylo_dist_matrix_f32((const uint32_t *)pk_b.contents, d_cpu, &dp, &c_info) == BM_OK);
+        CHECK(bm_gpu_phylo_dist_matrix_f32(g_ctx, pb(pk_b, 0), pb(d_gpu, 0), &dp, &g_info) == BM_OK);
+        CHECK(bm_gpu_phylo_set_split(h_ctx, 0.50f) == BM_OK);
+        CHECK(bm_gpu_phylo_dist_matrix_f32(h_ctx, pb(pk_b, 0), pb(d_het, 0), &dp, &h_info) == BM_OK);
+        CHECK(h_info.gpu_items > 0u && h_info.cpu_items > 0u);
+        CHECK(rel_l2_f32((const float *)d_het.contents, d_cpu, (size_t)N * N) < 1e-5);
+        CHECK(fabs(h_info.output_rms - c_info.output_rms) <= 1e-4 * (1.0 + c_info.output_rms));
+        CHECK(fabs(h_info.output_rms - g_info.output_rms) <= 1e-4 * (1.0 + g_info.output_rms));
+        free(raw);
+        free(d_cpu);
+    }
+
+    bm_gpu_phylo_free(g_ctx);
+    bm_gpu_phylo_free(h_ctx);
+}
+
 int main(int argc, char **argv)
 {
     @autoreleasepool {
@@ -1891,6 +2128,7 @@ int main(int argc, char **argv)
             test_cpu_dist_and_nj_proofs();
             test_cpu_wf_and_coalescent_proofs();
             test_cpu_tsan_stress();
+            test_cpu_audit_hardening();
         } else {
             id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
             if (dev == nil) {
@@ -1904,6 +2142,7 @@ int main(int argc, char **argv)
             test_hw_encode_chaining_and_canaries(dev, q);
             test_hw_hetero_splits_and_recal(dev, q);
             test_hw_tsan_stress(dev, q);
+            test_hw_audit_hardening(dev, q);
         }
         if (g_failures > 0) {
             fprintf(stderr, "test_phylo%s: %d failure(s)\n",

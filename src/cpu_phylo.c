@@ -30,6 +30,7 @@
 #define PHYLO_MAX_RAM_BYTES ((uint64_t)6ull << 30)
 #define PHYLO_ST_NONFINITE 1u
 #define PHYLO_ST_RANGE 2u
+#define PHYLO_ST_MEMORY 4u
 #define PHYLO_MAX_STACK 14u
 #define PHYLO_NR_CANDS 6u
 
@@ -157,6 +158,7 @@ static inline int mul_u64_ovf(uint64_t a, uint64_t b, uint64_t *out)
 
 static inline bm_status flags_to_status(uint32_t f)
 {
+    if ((f & PHYLO_ST_MEMORY) != 0u) return BM_ERR_MEMORY;
     if ((f & PHYLO_ST_NONFINITE) != 0u) return BM_ERR_NONFINITE;
     if ((f & PHYLO_ST_RANGE) != 0u) return BM_ERR_RANGE;
     return BM_OK;
@@ -378,8 +380,13 @@ static inline float wf_lgamma_int(uint32_t k)
 bm_status bm_phylo_rate_matrix_jc69(float mu, float *q_out, float *pi_out)
 {
     if (q_out == NULL) return BM_ERR_ARG;
+    if (pi_out != NULL &&
+        ptr_ranges_overlap((phylo_ptr_range){q_out, 16u * sizeof(float)},
+                           (phylo_ptr_range){pi_out, 4u * sizeof(float)})) {
+        return BM_ERR_ARG;
+    }
     if (!isfinite(mu)) return BM_ERR_NONFINITE;
-    if (mu <= 0.0f) return BM_ERR_RANGE;
+    if (mu <= 0.0f || !isfinite(-3.0f * mu)) return BM_ERR_RANGE;
     for (uint32_t i = 0u; i < 4u; i++) {
         for (uint32_t j = 0u; j < 4u; j++) {
             q_out[i * 4u + j] = (i == j) ? (-3.0f * mu) : mu;
@@ -678,15 +685,42 @@ bm_status bm_phylo_nj_to_postorder(const bm_phylo_nj_merge *merges,
     if (n_taxa < 3u || n_taxa > BM_PHYLO_MAX_TREE_TAXA) return BM_ERR_RANGE;
     const uint32_t n_int = n_taxa - 1u;
     const uint32_t n_nodes = 2u * n_taxa - 1u;
+    phylo_ptr_range outs[2] = {
+        {ops_out, (size_t)n_int * sizeof(bm_phylo_postorder_op)},
+        {branch_lens_out, (size_t)(2u * n_int) * sizeof(float)},
+    };
+    phylo_ptr_range ins[1] = {{merges, (size_t)n_int * sizeof(bm_phylo_nj_merge)}};
+    if (check_cpu_overlaps(outs, 2u, ins, 1u)) return BM_ERR_ARG;
+
     for (uint32_t s = 0u; s < n_int; s++) {
-        const bm_phylo_nj_merge *m = &merges[s];
-        if (!isfinite(m->left_len) || !isfinite(m->right_len)) {
+        if (!isfinite(merges[s].left_len) || !isfinite(merges[s].right_len)) {
             return BM_ERR_NONFINITE;
         }
+    }
+    uint8_t *state = (uint8_t *)calloc((size_t)2u * n_nodes, 1u);
+    if (state == NULL) return BM_ERR_MEMORY;
+    uint8_t *defined = state;
+    uint8_t *used = state + n_nodes;
+    for (uint32_t i = 0u; i < n_taxa; i++) defined[i] = 1u;
+
+    for (uint32_t s = 0u; s < n_int; s++) {
+        const bm_phylo_nj_merge *m = &merges[s];
         if (m->parent < n_taxa || m->parent >= n_nodes ||
-            m->left >= n_nodes || m->right >= n_nodes || m->left == m->right) {
+            m->left >= n_nodes || m->right >= n_nodes || m->left == m->right ||
+            defined[m->parent] != 0u || defined[m->left] == 0u ||
+            defined[m->right] == 0u || used[m->left] != 0u ||
+            used[m->right] != 0u) {
+            free(state);
             return BM_ERR_RANGE;
         }
+        defined[m->parent] = 1u;
+        used[m->left] = 1u;
+        used[m->right] = 1u;
+    }
+    free(state);
+
+    for (uint32_t s = 0u; s < n_int; s++) {
+        const bm_phylo_nj_merge *m = &merges[s];
         ops_out[s].parent = m->parent;
         ops_out[s].left = m->left;
         ops_out[s].right = m->right;
@@ -706,30 +740,41 @@ bm_status bm_phylo_patristic_dist_f32(const bm_phylo_nj_merge *merges,
     if (n_taxa < 3u || n_taxa > BM_PHYLO_MAX_TREE_TAXA) return BM_ERR_RANGE;
     const uint32_t n_int = n_taxa - 1u;
     const uint32_t n_nodes = 2u * n_taxa - 1u;
+    phylo_ptr_range outs[1] = {{patristic_out, (size_t)n_taxa * n_taxa * sizeof(float)}};
+    phylo_ptr_range ins[1] = {{merges, (size_t)n_int * sizeof(bm_phylo_nj_merge)}};
+    if (check_cpu_overlaps(outs, 1u, ins, 1u)) return BM_ERR_ARG;
+
+    for (uint32_t s = 0u; s < n_int; s++) {
+        if (!isfinite(merges[s].left_len) || !isfinite(merges[s].right_len)) {
+            return BM_ERR_NONFINITE;
+        }
+    }
     uint32_t *parent = (uint32_t *)malloc((size_t)n_nodes * sizeof(uint32_t));
     double *plen = (double *)malloc((size_t)n_nodes * sizeof(double));
     uint32_t *depth = (uint32_t *)calloc(n_nodes, sizeof(uint32_t));
     double *rdist = (double *)calloc(n_nodes, sizeof(double));
-    if (parent == NULL || plen == NULL || depth == NULL || rdist == NULL) {
-        free(parent); free(plen); free(depth); free(rdist);
+    uint8_t *defined = (uint8_t *)calloc(n_nodes, 1u);
+    if (parent == NULL || plen == NULL || depth == NULL || rdist == NULL ||
+        defined == NULL) {
+        free(parent); free(plen); free(depth); free(rdist); free(defined);
         return BM_ERR_MEMORY;
     }
     for (uint32_t i = 0u; i < n_nodes; i++) {
         parent[i] = UINT32_MAX;
         plen[i] = 0.0;
+        defined[i] = i < n_taxa ? 1u : 0u;
     }
     for (uint32_t s = 0u; s < n_int; s++) {
         const bm_phylo_nj_merge *m = &merges[s];
-        if (!isfinite(m->left_len) || !isfinite(m->right_len)) {
-            free(parent); free(plen); free(depth); free(rdist);
-            return BM_ERR_NONFINITE;
-        }
         if (m->parent < n_taxa || m->parent >= n_nodes ||
             m->left >= n_nodes || m->right >= n_nodes || m->left == m->right ||
-            parent[m->left] != UINT32_MAX || parent[m->right] != UINT32_MAX) {
-            free(parent); free(plen); free(depth); free(rdist);
+            defined[m->parent] != 0u || defined[m->left] == 0u ||
+            defined[m->right] == 0u || parent[m->left] != UINT32_MAX ||
+            parent[m->right] != UINT32_MAX) {
+            free(parent); free(plen); free(depth); free(rdist); free(defined);
             return BM_ERR_RANGE;
         }
+        defined[m->parent] = 1u;
         parent[m->left] = m->parent;
         parent[m->right] = m->parent;
         plen[m->left] = (double)m->left_len;
@@ -761,7 +806,7 @@ bm_status bm_phylo_patristic_dist_f32(const bm_phylo_nj_merge *merges,
             patristic_out[(size_t)j * n_taxa + i] = (float)d;
         }
     }
-    free(parent); free(plen); free(depth); free(rdist);
+    free(parent); free(plen); free(depth); free(rdist); free(defined);
     return BM_OK;
 }
 
@@ -772,7 +817,15 @@ bm_status bm_phylo_kingman_coalescent_f32(uint32_t n_samples, uint32_t n_reps,
 {
     if (tmrca_out == NULL && tree_len_out == NULL) return BM_ERR_ARG;
     if (!isfinite(n_e)) return BM_ERR_NONFINITE;
-    if (n_samples < 2u || n_reps == 0u || n_e <= 0.0f) return BM_ERR_RANGE;
+    if (n_samples < 2u || n_reps == 0u || n_e <= 0.0f ||
+        (uint64_t)n_reps * 4ull > (uint64_t)UINT32_MAX) {
+        return BM_ERR_RANGE;
+    }
+    if (tmrca_out != NULL && tree_len_out != NULL &&
+        ptr_ranges_overlap((phylo_ptr_range){tmrca_out, (size_t)n_reps * 4u},
+                           (phylo_ptr_range){tree_len_out, (size_t)n_reps * 4u})) {
+        return BM_ERR_ARG;
+    }
     const uint32_t k0 = (uint32_t)(seed & 0xFFFFFFFFull);
     const uint32_t k1 = (uint32_t)(seed >> 32);
     const double two_ne = 2.0 * (double)n_e;
@@ -793,8 +846,14 @@ bm_status bm_phylo_kingman_coalescent_f32(uint32_t n_samples, uint32_t n_reps,
                 k--;
             }
         }
-        if (tmrca_out != NULL) tmrca_out[rep] = (float)tmrca;
-        if (tree_len_out != NULL) tree_len_out[rep] = (float)tlen;
+        float ft = (float)tmrca;
+        float fl = (float)tlen;
+        if ((tmrca_out != NULL && !isfinite(ft)) ||
+            (tree_len_out != NULL && !isfinite(fl))) {
+            return BM_ERR_RANGE;
+        }
+        if (tmrca_out != NULL) tmrca_out[rep] = ft;
+        if (tree_len_out != NULL) tree_len_out[rep] = fl;
     }
     return BM_OK;
 }
@@ -862,11 +921,16 @@ bm_status bm_phylo_nni_params_check(const bm_phylo_nni_params *p)
     float tmin = p->min_branch_len > 0.0f ? p->min_branch_len : 1e-6f;
     float tmax = p->max_branch_len > 0.0f ? p->max_branch_len : 10.0f;
     if (!(tmin < tmax)) return BM_ERR_RANGE;
-    uint64_t tip_bytes = 0ull, site_bytes = 0ull;
-    if (mul_u64_ovf(p->n_taxa, p->n_sites, &tip_bytes) ||
+    uint64_t tip_bytes = 0ull, site_bytes = 0ull, p_bytes = 0ull;
+    if (p->n_branches == UINT32_MAX ||
+        mul_u64_ovf(p->n_taxa, p->n_sites, &tip_bytes) ||
         tip_bytes > (uint64_t)UINT32_MAX ||
         mul_u64_ovf(p->n_sites, 4ull, &site_bytes) ||
-        site_bytes > (uint64_t)UINT32_MAX) {
+        site_bytes > (uint64_t)UINT32_MAX ||
+        mul_u64_ovf((uint64_t)p->n_branches + 1ull,
+                    (uint64_t)p->n_rates * p->n_states * p->n_states * 4ull,
+                    &p_bytes) ||
+        p_bytes > (uint64_t)UINT32_MAX) {
         return BM_ERR_RANGE;
     }
     return BM_OK;
@@ -920,7 +984,8 @@ bm_status bm_phylo_wf_params_check(const bm_phylo_wf_params *p)
         !isfinite(p->mut_v)) {
         return BM_ERR_NONFINITE;
     }
-    if (p->n_loci == 0u || p->n_gens == 0u || p->n_demes == 0u ||
+    if (p->n_loci == 0u || p->n_gens == 0u ||
+        p->n_gens > (UINT32_MAX / 4u - 1u) || p->n_demes == 0u ||
         p->n_demes > BM_PHYLO_MAX_DEMES || p->n_e == 0u ||
         p->n_e > 100000000u || p->n_sfs_bins > BM_PHYLO_MAX_SFS_BINS) {
         return BM_ERR_RANGE;
@@ -929,9 +994,20 @@ bm_status bm_phylo_wf_params_check(const bm_phylo_wf_params *p)
         p->mut_v > 1.0f) {
         return BM_ERR_RANGE;
     }
+    float s2 = 2.0f * p->sel_s;
+    float h2 = 2.0f * p->dom_h;
+    float hs2 = h2 * p->sel_s;
+    float w_aa_f = 1.0f + s2;
+    float w_het_f = 1.0f + hs2;
     double w_aa = 1.0 + 2.0 * (double)p->sel_s;
     double w_het = 1.0 + 2.0 * (double)p->dom_h * (double)p->sel_s;
-    if (!(w_aa > 0.0) || !(w_het > 0.0)) return BM_ERR_RANGE;
+    if (!isfinite(s2) || !isfinite(h2) || !isfinite(hs2) ||
+        !isfinite(2.0f * s2) || !isfinite(2.0f * hs2) ||
+        !isfinite(w_aa_f) || !isfinite(w_het_f) ||
+        !(w_aa_f > 0.0f) || !(w_het_f > 0.0f) ||
+        !(w_aa > 0.0) || !(w_het > 0.0)) {
+        return BM_ERR_RANGE;
+    }
     uint64_t pop_bytes = 0ull;
     if (mul_u64_ovf(p->n_loci, p->n_demes, &pop_bytes) ||
         mul_u64_ovf(pop_bytes, 4ull, &pop_bytes) ||
@@ -1782,7 +1858,8 @@ static void fels_worker_aa(void *vctx, uint32_t tid)
                         const float *Pi = P + i * 20u;
                         float tmp[4];
                         for (uint32_t k = 0u; k < 4u; k++) {
-                            tmp[k] = st[k] < 20u ? Pi[st[k]] : RS[i];
+                            float pv = st[k] < 20u ? Pi[st[k]] : RS[i];
+                            tmp[k] = pv > 0.0f ? pv : 0.0f;
                         }
                         vL[i] = vld1q_f32(tmp);
                     }
@@ -1818,7 +1895,8 @@ static void fels_worker_aa(void *vctx, uint32_t tid)
                         const float *Pi = P + i * 20u;
                         float tmp[4];
                         for (uint32_t k = 0u; k < 4u; k++) {
-                            tmp[k] = st[k] < 20u ? Pi[st[k]] : RS[i];
+                            float pv = st[k] < 20u ? Pi[st[k]] : RS[i];
+                            tmp[k] = pv > 0.0f ? pv : 0.0f;
                         }
                         vR[i] = vld1q_f32(tmp);
                     }
@@ -2449,7 +2527,7 @@ static void nni_pass1_worker(void *vctx, uint32_t tid)
         prop_up_exp == NULL) {
         free(down_clv); free(prop_down); free(up_clv); free(prop_up);
         free(down_exp); free(up_exp); free(prop_up_exp);
-        atomic_fetch_or_explicit(&j->flags, PHYLO_ST_NONFINITE,
+        atomic_fetch_or_explicit(&j->flags, PHYLO_ST_MEMORY,
                                  memory_order_relaxed);
         return;
     }
@@ -2776,7 +2854,7 @@ static void nni_cand_worker(void *vctx, uint32_t tid)
         prop_up == NULL || down_exp == NULL || up_exp == NULL) {
         free(down_clv); free(prop_down); free(up_clv); free(prop_up);
         free(down_exp); free(up_exp);
-        atomic_fetch_or_explicit(&j->flags, PHYLO_ST_NONFINITE,
+        atomic_fetch_or_explicit(&j->flags, PHYLO_ST_MEMORY,
                                  memory_order_relaxed);
         return;
     }
@@ -3630,6 +3708,8 @@ typedef struct mirror_job {
     uint32_t N;
     uint32_t split;
     uint32_t parts;
+    int want_ssq;
+    phylo_ssq_d ssq[BM_SME_MAX_THREADS];
 } mirror_job;
 
 static void mirror_worker(void *vctx, uint32_t tid)
@@ -3641,6 +3721,7 @@ static void mirror_worker(void *vctx, uint32_t tid)
     const uint32_t r0 = sp + (uint32_t)(((uint64_t)rows * tid) / j->parts);
     const uint32_t r1 =
         sp + (uint32_t)(((uint64_t)rows * (tid + 1u)) / j->parts);
+    phylo_ssq_d acc = {0.0, 0.0, 0.0};
     // 32x32 cache-blocked transpose copy D[sp..N-1, 0..sp-1] = D[0..sp-1, sp..N-1]^T
     for (uint32_t i0 = r0; i0 < r1; i0 += 32u) {
         uint32_t i1 = i0 + 32u < r1 ? i0 + 32u : r1;
@@ -3648,23 +3729,48 @@ static void mirror_worker(void *vctx, uint32_t tid)
             uint32_t c1 = c0 + 32u < sp ? c0 + 32u : sp;
             for (uint32_t i = i0; i < i1; i++) {
                 float *dst = j->D + (size_t)i * N + c0;
-                for (uint32_t c = c0; c < c1; c++) {
-                    dst[c - c0] = j->D[(size_t)c * N + i];
+                if (j->want_ssq) {
+                    for (uint32_t c = c0; c < c1; c++) {
+                        float v = j->D[(size_t)c * N + i];
+                        dst[c - c0] = v;
+                        ssq_add_d(&acc, (double)v);
+                    }
+                } else {
+                    for (uint32_t c = c0; c < c1; c++) {
+                        dst[c - c0] = j->D[(size_t)c * N + i];
+                    }
                 }
             }
         }
     }
+    if (j->want_ssq) j->ssq[tid] = acc;
 }
 
 PHYLO_HIDDEN void bm_phylo_cpu_dist_mirror(float *dist_mat, uint32_t n_taxa,
-                                           uint32_t split, uint32_t threads)
+                                           uint32_t split, uint32_t threads,
+                                           double *ssq_sc_out,
+                                           double *ssq_ss_out)
 {
+    if (ssq_sc_out != NULL) *ssq_sc_out = 0.0;
+    if (ssq_ss_out != NULL) *ssq_ss_out = 0.0;
     if (split == 0u || split >= n_taxa) return;
     uint32_t rows = n_taxa - split;
     uint32_t parts = resolve_threads(threads, rows, 32u);
-    mirror_job job = {dist_mat, n_taxa, split, parts};
+    mirror_job job;
+    memset(&job, 0, sizeof job);
+    job.D = dist_mat;
+    job.N = n_taxa;
+    job.split = split;
+    job.parts = parts;
+    job.want_ssq = (ssq_sc_out != NULL && ssq_ss_out != NULL) ? 1 : 0;
     if (parts == 1u) mirror_worker(&job, 0u);
     else bm_sme_pool_run(mirror_worker, &job, parts);
+    if (job.want_ssq) {
+        phylo_ssq_d tot = {0.0, 0.0, 0.0};
+        for (uint32_t t = 0u; t < parts; t++) ssq_merge_d(&tot, &job.ssq[t]);
+        *ssq_sc_out = tot.sc;
+        *ssq_ss_out = tot.ss;
+    }
 }
 
 PHYLO_HIDDEN bm_status bm_phylo_cpu_dist_range(
@@ -3937,7 +4043,11 @@ bm_status bm_cpu_phylo_neighbor_join_f32(const float *dist_mat,
         return BM_ERR_MEMORY;
     }
 
-    // Symmetrize D = 0.5*(D + D^T) with exact 0 diagonal & compute initial row sums
+    const int is_upgma = (params->method == BM_PHYLO_TREE_UPGMA) ? 1 : 0;
+    const int clamp_neg = (params->flags & BM_PHYLO_NJ_FLAG_CLAMP_NEG) != 0u;
+    int nj_range_err = 0;
+
+    // Symmetrize D = 0.5*D + 0.5*D^T with exact 0 diagonal & compute initial row sums
     for (uint32_t i = 0u; i < N; i++) {
         cid[i] = i;
         csize[i] = 1u;
@@ -3945,17 +4055,21 @@ bm_status bm_cpu_phylo_neighbor_join_f32(const float *dist_mat,
         double rsum = 0.0;
         for (uint32_t j = 0u; j < N; j++) {
             float v = (i == j) ? 0.0f
-                               : (0.5f * (dist_mat[(size_t)i * N + j] +
-                                          dist_mat[(size_t)j * N + i]));
+                               : (0.5f * dist_mat[(size_t)i * N + j] +
+                                  0.5f * dist_mat[(size_t)j * N + i]);
             Di[j] = v;
             rsum += (double)v;
         }
         for (uint32_t j = N; j < stride; j++) Di[j] = 0.0f;
         r[i] = (float)rsum;
+        if (!is_upgma && !isfinite(r[i])) nj_range_err = 1;
+    }
+    if (nj_range_err) {
+        phylo_scratch_free(D, d_slot);
+        free(r); free(cid); free(csize); free(cheight); free(tmp_new);
+        return BM_ERR_RANGE;
     }
 
-    const int is_upgma = (params->method == BM_PHYLO_TREE_UPGMA) ? 1 : 0;
-    const int clamp_neg = (params->flags & BM_PHYLO_NJ_FLAG_CLAMP_NEG) != 0u;
     phylo_ssq_d ssq = {0.0, 0.0, 0.0};
     double total_len = 0.0;
     uint32_t n = N;
@@ -3969,7 +4083,12 @@ bm_status bm_cpu_phylo_neighbor_join_f32(const float *dist_mat,
                 double s = 0.0;
                 for (uint32_t j = 0u; j < n; j++) s += (double)Di[j];
                 r[i] = (float)s;
+                if (!isfinite(r[i])) {
+                    nj_range_err = 1;
+                    break;
+                }
             }
+            if (nj_range_err) break;
         }
         nj_cand best;
         if (!is_upgma && n == 3u) {
@@ -3989,8 +4108,8 @@ bm_status bm_cpu_phylo_neighbor_join_f32(const float *dist_mat,
         } else if (!is_upgma && n == 4u) {
             // For n == 4 in NJ, complementary pairs (a,b) and (c,d) have
             // identical Q = -(d_ac + d_ad + d_bc + d_bd) = (d_ab + d_cd) - sum.
-            // Evaluate the 3 exact quartet sums d_ab + d_cd and break ties
-            // canonically by smallest cluster IDs.
+            // Evaluate the 3 exact quartet sums 0.5*d_ab + 0.5*d_cd and break
+            // ties canonically by smallest cluster IDs without overflow.
             const uint32_t qpairs[6][4] = {
                 {0u, 1u, 2u, 3u}, {2u, 3u, 0u, 1u},
                 {0u, 2u, 1u, 3u}, {1u, 3u, 0u, 2u},
@@ -4001,8 +4120,8 @@ bm_status bm_cpu_phylo_neighbor_join_f32(const float *dist_mat,
             for (int qi = 0; qi < 6; qi++) {
                 uint32_t a = qpairs[qi][0], b = qpairs[qi][1];
                 uint32_t c = qpairs[qi][2], d = qpairs[qi][3];
-                float score = D[(size_t)a * stride + b] +
-                              D[(size_t)c * stride + d];
+                float score = 0.5f * D[(size_t)a * stride + b] +
+                              0.5f * D[(size_t)c * stride + d];
                 uint32_t ca = cid[a] < cid[b] ? cid[a] : cid[b];
                 uint32_t cb = cid[a] < cid[b] ? cid[b] : cid[a];
                 nj_cand cur = {score, a, b, ca, cb};
@@ -4028,6 +4147,11 @@ bm_status bm_cpu_phylo_neighbor_join_f32(const float *dist_mat,
                 if (nj_cand_better(&job.best[t], &best)) best = job.best[t];
             }
         }
+        if (best.i >= n || best.j >= n || best.i == best.j ||
+            !isfinite(best.val)) {
+            nj_range_err = 1;
+            break;
+        }
         uint32_t lo = best.i < best.j ? best.i : best.j;
         uint32_t hi = best.i < best.j ? best.j : best.i;
         float dij = D[(size_t)lo * stride + hi];
@@ -4035,7 +4159,7 @@ bm_status bm_cpu_phylo_neighbor_join_f32(const float *dist_mat,
         float len_lo = 0.0f, len_hi = 0.0f, h_new = dij;
         if (!is_upgma) {
             float delta = (r[lo] - r[hi]) / (float)(n - 2u);
-            len_lo = 0.5f * (dij + delta);
+            len_lo = 0.5f * dij + 0.5f * delta;
             len_hi = dij - len_lo;
             if (clamp_neg) {
                 if (len_lo < 0.0f) len_lo = 0.0f;
@@ -4047,6 +4171,10 @@ bm_status bm_cpu_phylo_neighbor_join_f32(const float *dist_mat,
             len_hi = h_new - cheight[hi];
             if (len_lo < 0.0f) len_lo = 0.0f;
             if (len_hi < 0.0f) len_hi = 0.0f;
+        }
+        if (!isfinite(len_lo) || !isfinite(len_hi) || !isfinite(h_new)) {
+            nj_range_err = 1;
+            break;
         }
 
         uint32_t new_id = N + step;
@@ -4074,6 +4202,8 @@ bm_status bm_cpu_phylo_neighbor_join_f32(const float *dist_mat,
         const float *Dhi = D + (size_t)hi * stride;
         uint32_t s_lo = csize[lo], s_hi = csize[hi];
         uint32_t s_tot = s_lo + s_hi;
+        float w_lo = (float)s_lo / (float)s_tot;
+        float w_hi = (float)s_hi / (float)s_tot;
         double r_new = 0.0;
         for (uint32_t k = 0u; k < n; k++) {
             if (k == lo || k == hi) {
@@ -4082,15 +4212,18 @@ bm_status bm_cpu_phylo_neighbor_join_f32(const float *dist_mat,
             }
             float d_uk;
             if (!is_upgma) {
-                d_uk = 0.5f * (Dlo[k] + Dhi[k] - dij);
+                d_uk = 0.5f * Dlo[k] + 0.5f * Dhi[k] - 0.5f * dij;
                 r[k] = r[k] - Dlo[k] - Dhi[k] + d_uk;
+                if (!isfinite(r[k])) nj_range_err = 1;
             } else {
-                d_uk = ((float)s_lo * Dlo[k] + (float)s_hi * Dhi[k]) /
-                       (float)s_tot;
+                d_uk = w_lo * Dlo[k] + w_hi * Dhi[k];
             }
+            if (!isfinite(d_uk)) nj_range_err = 1;
             tmp_new[k] = d_uk;
             r_new += (double)d_uk;
         }
+        if (!is_upgma && !isfinite((float)r_new)) nj_range_err = 1;
+        if (nj_range_err) break;
 
         // Compact active slots: slot lo <- new_id; slot hi <- slot (n - 1)
         const uint32_t last = n - 1u;
@@ -4120,6 +4253,12 @@ bm_status bm_cpu_phylo_neighbor_join_f32(const float *dist_mat,
         }
         n--;
         step++;
+    }
+
+    if (nj_range_err) {
+        phylo_scratch_free(D, d_slot);
+        free(r); free(cid); free(csize); free(cheight); free(tmp_new);
+        return BM_ERR_RANGE;
     }
 
     // Final merge of the last 2 remaining clusters (slots 0 and 1)

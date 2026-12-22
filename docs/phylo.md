@@ -124,7 +124,7 @@ and combines rates at the root via log-sum-exp over `w_c sum_a pi_a L_root(s, c,
   `S` states are rescaled by an exact power of two `2^k` (or direct `/ max_v`
   accumulating `log(max_v)` in float/double), preventing float32 underflow on
   deep 512-taxa and 4096-taxa trees where unscaled float32 flushes to `0.0f`.
-- **GPU DNA (`S = 4`):** `phylo_fels_dna_reg` keeps the entire 12-slot `float4`
+- **GPU DNA (`S = 4`):** `phylo_fels_dna` keeps the entire 12-slot `float4`
   CLV stack and accumulated log-scale in registers per site/rate thread while
   caching transition matrices in threadgroup SRAM.
 - **GPU Amino-Acid (`S = 20`):** `phylo_fels_aa_mma32` processes 32 sites per
@@ -133,8 +133,8 @@ and combines rates at the root via log-sum-exp over `w_c sum_a pi_a L_root(s, c,
   9-slot Sethi-Ullman threadgroup SRAM stack (`31,872 B <= 32 KiB`, exact for
   all binary trees with `N_taxa <= 512`), reading padded `24 x 24` transition
   matrices directly from device memory at 100% simdgroup utilization. Trees
-  needing `> 9` stack slots fall back seamlessly to the general device-backed
-  stack kernel.
+  needing `> 9` stack slots fall back seamlessly to the 16-site/TG 13-slot SRAM
+  kernel (`phylo_fels_aa_mma`).
 - **Verified identities:** Pure-`double` independent reference parity
   `< 1e-5` across deep 512-taxa `GTR+Gamma4` and `REV20+Gamma4` trees, exact
   Felsenstein Pulley root-invariance (`< 1e-5` across arbitrary re-rootings),
