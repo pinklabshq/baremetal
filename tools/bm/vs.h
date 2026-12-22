@@ -1097,4 +1097,13 @@ bm_status vs_stat_prepare(const vs_request *request, vs_pair *pair,
 bm_status vs_mat_prepare(const vs_request *request, vs_pair *pair,
                          char *message, size_t message_size);
 
+// Whole-machine baremetal GNSS satellite navigation cases (HETERO 2D Doppler-
+// delay FFT PCPS acquisition, multi-channel EPL tracking, broadcast ephemeris
+// & Klobuchar/Saastamoinen atmosphere, weighted IRLS ECEF positioning & DOP,
+// exact LAMBDA integer ambiguity resolution, and double-difference RTK/RAIM)
+// raced head to head against Apple MPSGraph (exL1/exL0/L1/L0 + .ev),
+// Accelerate (vDSP FFT / vForce / $NEWLAPACK), and zero-malloc 10-core GCD.
+bm_status vs_gnss_prepare(const vs_request *request, vs_pair *pair,
+                          char *message, size_t message_size);
+
 #endif

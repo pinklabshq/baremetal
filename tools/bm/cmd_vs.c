@@ -4068,6 +4068,41 @@ static const vs_case cases[] = {
      "+ cblas_sgemm + 10-core GCD, and zero-malloc 10-core GCD",
      "bm_gpu_mat_debye_xrd_f32 (HETERO Metal SRAM + 10-core NEON Debye XRD)",
      MAT_XRD_SIZES, "512x128", vs_mat_prepare},
+    // Whole-machine baremetal GNSS satellite navigation & RTK positioning cases
+    // (2D Doppler-delay FFT PCPS acquisition, multi-channel EPL tracking,
+    // broadcast ephemeris + Klobuchar/Saastamoinen, weighted IRLS ECEF PVT,
+    // exact LAMBDA integer ambiguity resolution, and double-difference RTK +
+    // RAIM) raced against Apple MPSGraph, Accelerate, and 10-core GCD.
+    {"gnss.hetero.acquire.f32",
+     "fastest passing of Apple MPSGraph (exL1/exL0/L1/L0 + .ev), Accelerate "
+     "vDSP FFT + 10-core GCD, and zero-malloc 10-core GCD",
+     "bm_gpu_gnss_acquire_f32 (HETERO Metal SRAM FFT + 10-core NEON PCPS)",
+     "16x41x2048 32x41x2048 32x81x4096 32x81x8192", "4x11x1024",
+     vs_gnss_prepare},
+    {"gnss.hetero.track.f32",
+     "fastest passing of Accelerate vForce + 10-core GCD and zero-malloc "
+     "10-core GCD EPL tracking",
+     "bm_gpu_gnss_track_f32 (HETERO Metal TG256 + 10-core NEON EPL)",
+     "32x16x2048 64x16x2048 64x32x4096 128x32x4096", "8x4x512",
+     vs_gnss_prepare},
+    {"gnss.hetero.ephem_atmos.f32",
+     "fastest passing of Apple MPSGraph (exL1/exL0/L1/L0 + .ev), Accelerate "
+     "vForce + 10-core GCD, and zero-malloc 10-core GCD",
+     "bm_gpu_gnss_ephem_atmos_f32 (HETERO Metal df2 + 10-core NEON IS-GPS-200N)",
+     "16384x16 32768x16 65536x16 131072x16", "1024x8", vs_gnss_prepare},
+    {"gnss.hetero.pvt.f32",
+     "zero-malloc 10-core GCD weighted Huber IRLS ECEF PVT + DOP + geodetic",
+     "bm_gpu_gnss_pvt_f32 (HETERO Metal df2 + 10-core NEON IRLS PVT)",
+     "16384x12 32768x12 65536x12 131072x12", "1024x8", vs_gnss_prepare},
+    {"gnss.hetero.lambda.f32",
+     "zero-malloc 10-core GCD exact LAMBDA LLL + Schnorr-Euchner solver",
+     "bm_gpu_gnss_lambda_f32 (HETERO Metal sg32 df2 + 10-core NEON LAMBDA)",
+     "4096x12 8192x12 16384x12 16384x16", "512x8", vs_gnss_prepare},
+    {"gnss.hetero.rtk_raim.f32",
+     "fastest passing of Accelerate $NEWLAPACK + 10-core GCD and zero-malloc "
+     "10-core GCD double-difference RTK + RAIM",
+     "bm_gpu_gnss_rtk_raim_f32 (HETERO Metal sg32 df2 + 10-core NEON RTK/RAIM)",
+     "8192x12 16384x12 32768x12 65536x12", "512x8", vs_gnss_prepare},
 };
 
 #define CASE_COUNT (sizeof cases / sizeof cases[0])
