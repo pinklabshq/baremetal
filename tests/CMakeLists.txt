@@ -336,7 +336,7 @@ if(NOT CMAKE_C_FLAGS MATCHES "-fsanitize" AND NOT BM_SANITIZE)
             $<TARGET_FILE:test_poly> $<TARGET_FILE:test_cad>
             $<TARGET_FILE:test_mol> $<TARGET_FILE:test_nufft>
             $<TARGET_FILE:test_eda> $<TARGET_FILE:test_tda>
-            $<TARGET_FILE:test_phylo>)
+            $<TARGET_FILE:test_phylo> $<TARGET_FILE:test_terrain>)
   set_tests_properties(sme_streaming_only PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 # The listings under tests/sme say the check itself works: it must reject SVE
@@ -2412,3 +2412,27 @@ target_link_libraries(test_phylo PRIVATE
   "-framework Foundation")
 add_test(NAME phylo_hw COMMAND test_phylo hw)
 set_tests_properties(phylo_hw PROPERTIES LABELS hw TIMEOUT 600)
+
+# test_terrain verifies the whole-machine geospatial terrain and DEM hydrology
+# engine: descriptor and data validation with NONFINITE > RANGE priority,
+# exact WGS84 meridian/equator/antipodal/Karney geodesic proofs and symmetry,
+# analytical plane/paraboloid/saddle Horn and Zevenbergen-Thorne morphometry,
+# exact Barnes Priority-Flood sink-filling and zero-sink monotonicity proofs,
+# exact D8 and Tarboton D-Infinity outlet mass conservation (sum == H * W),
+# opaque wall ridge-shadow and Earth-curvature horizon viewshed proofs, exact
+# winding-number concave/hole PIP and Jordan cyclic-rotation invariance, and
+# 4-thread CPU TSan stress (non-hw). terrain_hw verifies CPU/GPU/AUTO/HETERO
+# parity across all six operations, extreme 1e-20/1e20 scale immunity, strict
+# MTLStorageModePrivate matrices with NONFINITE > RANGE priority and mirrored
+# info counts, single-CB chaining of all six _encode APIs at off = 4 between
+# 0xA5 guard canaries plus pre-encoder atomicity and 10 in-flight CBs,
+# extreme HETERO splits and 66-call steady info == NULL recalibration across
+# all four HETERO operations, and 4-caller shared-handle GPU/HETERO TSan stress.
+bm_add_test(test_terrain SOURCES test_terrain.m)
+target_compile_options(test_terrain PRIVATE
+  $<$<COMPILE_LANGUAGE:OBJC>:-fobjc-arc>)
+target_link_libraries(test_terrain PRIVATE
+  "-framework Metal"
+  "-framework Foundation")
+add_test(NAME terrain_hw COMMAND test_terrain hw)
+set_tests_properties(terrain_hw PROPERTIES LABELS hw TIMEOUT 600)
