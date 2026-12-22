@@ -106,5 +106,6 @@
 #include <baremetal/eda.h>
 #include <baremetal/tda.h>
 #include <baremetal/phylo.h>
+#include <baremetal/terrain.h>
 
 #endif
