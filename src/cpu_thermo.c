@@ -2003,7 +2003,7 @@ static TH_NOINLINE void reactor_worker(void *vctx, uint32_t tid)
         double t_cur = 0.0;
         double h = h_base;
         uint32_t steps_done = 0u;
-        const uint32_t max_steps = job->adaptive ? (job->n_sub * 8u) : job->n_sub;
+        const uint32_t max_steps = job->adaptive ? (job->n_sub * 16u) : job->n_sub;
 
         while (steps_done < max_steps) {
             if (!job->adaptive) {
@@ -2044,7 +2044,7 @@ static TH_NOINLINE void reactor_worker(void *vctx, uint32_t tid)
                 if (yn < min_y) min_y = yn;
             }
             if (job->adaptive && steps_done + 1u < max_steps &&
-                (fabs(dT_step) > 150.0 || min_y < -1e-3 ||
+                (fabs(dT_step) > 80.0 || min_y < -1e-6 ||
                  y_st[K] + dT_step < 100.0) &&
                 h > 1e-6 * h_base) {
                 h *= 0.5;
