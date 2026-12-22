@@ -558,6 +558,14 @@ static void test_validation_and_helpers(void)
     CHECK(bm_nufft_params_check(&p, 0u, 0) == BM_ERR_ARG,
           "type3 hint disallowed");
     CHECK(bm_nufft_params_check(&p, 0u, 1) == BM_OK, "type3 hint pow2");
+    p.type3_nf_x = 16u;
+    CHECK(bm_nufft_params_check(&p, 0u, 1) == BM_ERR_RANGE,
+          "type3 hint < 32 rejected");
+    p.type3_nf_x = 0u;
+    p.type3_nf_y = 16u;
+    CHECK(bm_nufft_params_check(&p, 0u, 1) == BM_ERR_RANGE,
+          "type3 y hint < 32 rejected");
+    p.type3_nf_y = 0u;
     p.type3_nf_x = 100u;
     CHECK(bm_nufft_params_check(&p, 0u, 1) == BM_ERR_RANGE,
           "type3 hint non-pow2");
@@ -2906,6 +2914,278 @@ static void test_hw_tsan(id<MTLDevice> dev, id<MTLCommandQueue> q)
     bm_gpu_nufft_free(eng_het);
 }
 
+static void test_cpu_audit_hardening(void)
+{
+    // 1. 2D Type-3 rejects type3_nf_x > BM_NUFFT_MAX_TYPE3_2D (e.g. 8192)
+    float x[8] = {-1.0f, -0.5f, 0.0f, 0.5f, 1.0f, -0.25f, 0.25f, 0.75f};
+    float y[8] = {0.5f, -0.5f, 0.25f, -0.25f, 0.0f, 0.75f, -0.75f, 0.1f};
+    float c[16] = {1, 0, -1, 0.5f, 0.25f, -0.5f, 2, 1,
+                   0.5f, -0.25f, 1, 1, -0.5f, 0.75f, 0.1f, -0.2f};
+    float out[64] = {0};
+    bm_nufft_params p = {0};
+    p.type3_nf_x = 8192u;
+    CHECK(bm_cpu_nufft_type3_2d_c32(x, y, c, 8u, x, y, 8u, 1u,
+                                    BM_NUFFT_SIGN_POS, out, &p, NULL) ==
+              BM_ERR_RANGE,
+          "cpu type3 2d rejects nf_x > 4096");
+
+    // 2. Extreme finite coordinates (1e9, 1e15, 1e25, 3.4e38f) stay finite on CPU
+    float x_ext[4] = {1.0e9f, -1.0e15f, 1.0e25f, 3.4e38f};
+    float f_ext[32] = {0};
+    CHECK(bm_cpu_nufft_type1_1d_c32(x_ext, c, 4u, 16u, 1u, BM_NUFFT_SIGN_POS,
+                                    f_ext, NULL, NULL) == BM_OK,
+          "cpu type1 extreme finite coords");
+    for (size_t i = 0u; i < 32u; i++) {
+        CHECK(isfinite(f_ext[i]), "cpu type1 extreme finite output[%zu]", i);
+    }
+
+    // 3. Per-batch shifted Type-3 succeeds on CPU (union box would exceed cap!)
+    float xb[8] = {-10000.0f, -9999.0f, -9998.0f, -9997.0f,
+                   9997.0f,   9998.0f,  9999.0f,  10000.0f};
+    float sb[8] = {-2000.0f, -1999.0f, -1998.0f, -1997.0f,
+                   1997.0f,  1998.0f,  1999.0f,  2000.0f};
+    bm_nufft_params pp = {0};
+    pp.flags = BM_NUFFT_FLAG_PER_BATCH_COORDS;
+    CHECK(bm_cpu_nufft_type3_1d_c32(xb, c, 4u, sb, 4u, 2u, BM_NUFFT_SIGN_POS,
+                                    out, &pp, NULL) == BM_OK,
+          "cpu type3 per-batch widely shifted boxes");
+
+    // 4. Shifted extreme constant Type-3 domain (2.5e38f) succeeds cleanly
+    float xhi[4] = {2.5e38f, 2.5e38f, 2.5e38f, 2.5e38f};
+    float shi[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+    CHECK(bm_cpu_nufft_type3_1d_c32(xhi, c, 4u, shi, 4u, 1u, BM_NUFFT_SIGN_POS,
+                                    out, NULL, NULL) == BM_OK,
+          "cpu type3 constant 2.5e38f domain");
+}
+
+static void test_hw_audit_hardening(id<MTLDevice> dev, id<MTLCommandQueue> q)
+{
+    bm_gpu_nufft *eng_gpu = NULL, *eng_het = NULL;
+    char msg[256] = "";
+    REQUIRE(bm_gpu_nufft_create((__bridge void *)dev, (__bridge void *)q,
+                                BM_NUFFT_GPU, &eng_gpu, msg,
+                                sizeof msg) == BM_OK,
+            "hardening gpu create: %s", msg);
+    REQUIRE(bm_gpu_nufft_create((__bridge void *)dev, (__bridge void *)q,
+                                BM_NUFFT_HETERO, &eng_het, msg,
+                                sizeof msg) == BM_OK,
+            "hardening het create: %s", msg);
+
+    // 1. Extreme finite coordinates (1e9, -1e9, 1e25, 3.4e38f) match CPU on GPU,
+    //    and 1e15 stays finite with BM_OK across CPU & GPU!
+    {
+        float x_ext[4] = {1.0e9f, -1.0e9f, 1.0e25f, 3.4e38f};
+        float c_ext[8] = {1.0f, 0.25f, -0.5f, 1.5f, 0.75f, -0.25f, -1.0f, 0.5f};
+        float f_cpu[32] = {0}, c_cpu[8] = {0};
+        REQUIRE(bm_cpu_nufft_type1_1d_c32(x_ext, c_ext, 4u, 16u, 1u,
+                                          BM_NUFFT_SIGN_POS, f_cpu, NULL,
+                                          NULL) == BM_OK,
+                "hw extreme cpu t1");
+        REQUIRE(bm_cpu_nufft_type2_1d_c32(x_ext, f_cpu, 4u, 16u, 1u,
+                                          BM_NUFFT_SIGN_NEG, c_cpu, NULL,
+                                          NULL) == BM_OK,
+                "hw extreme cpu t2");
+        id<MTLBuffer> bx = mk_shared_copy(dev, x_ext, sizeof x_ext);
+        id<MTLBuffer> bc = mk_shared_copy(dev, c_ext, sizeof c_ext);
+        id<MTLBuffer> bf = mk_shared(dev, sizeof f_cpu);
+        id<MTLBuffer> bc2 = mk_shared(dev, sizeof c_cpu);
+        CHECK(bm_gpu_nufft_type1_1d_c32(eng_gpu, mb(bx, 0u), mb(bc, 0u), 4u,
+                                        16u, 1u, BM_NUFFT_SIGN_POS, mb(bf, 0u),
+                                        NULL, NULL) == BM_OK,
+              "gpu type1 extreme finite coords");
+        CHECK(rel_l2_c32((const float *)bf.contents, f_cpu, 16u) < 2e-5,
+              "gpu type1 extreme finite parity rel=%.3e",
+              rel_l2_c32((const float *)bf.contents, f_cpu, 16u));
+        CHECK(bm_gpu_nufft_type2_1d_c32(eng_gpu, mb(bx, 0u), mb(bf, 0u), 4u,
+                                        16u, 1u, BM_NUFFT_SIGN_NEG, mb(bc2, 0u),
+                                        NULL, NULL) == BM_OK,
+              "gpu type2 extreme finite coords");
+        CHECK(rel_l2_c32((const float *)bc2.contents, c_cpu, 4u) < 2e-5,
+              "gpu type2 extreme finite parity rel=%.3e",
+              rel_l2_c32((const float *)bc2.contents, c_cpu, 4u));
+
+        // 1e15: beyond IEEE-754 double 1/(2pi) phase precision, verify BM_OK & finite
+        float x_15[4] = {-1.0e15f, 1.0e15f, -3.5e15f, 3.5e15f};
+        id<MTLBuffer> bx15 = mk_shared_copy(dev, x_15, sizeof x_15);
+        CHECK(bm_gpu_nufft_type1_1d_c32(eng_gpu, mb(bx15, 0u), mb(bc, 0u), 4u,
+                                        16u, 1u, BM_NUFFT_SIGN_POS, mb(bf, 0u),
+                                        NULL, NULL) == BM_OK,
+              "gpu type1 1e15 finite");
+        const float *f15 = (const float *)bf.contents;
+        for (size_t i = 0u; i < 32u; i++) {
+            CHECK(isfinite(f15[i]), "gpu type1 1e15 out[%zu] finite", i);
+        }
+    }
+
+    // 2. Type-3 constant 2.5e38f domain (no midpoint overflow!) matches CPU on GPU
+    {
+        float xhi[4] = {2.5e38f, 2.5e38f, 2.5e38f, 2.5e38f};
+        float shi[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+        float c0[8] = {1.0f, 0.5f, -0.25f, 0.75f, 0.5f, -1.0f, 0.25f, 0.25f};
+        float f_cpu[8] = {0};
+        REQUIRE(bm_cpu_nufft_type3_1d_c32(xhi, c0, 4u, shi, 4u, 1u,
+                                          BM_NUFFT_SIGN_POS, f_cpu, NULL,
+                                          NULL) == BM_OK,
+                "hw t3 2.5e38 cpu");
+        id<MTLBuffer> bx = mk_shared_copy(dev, xhi, sizeof xhi);
+        id<MTLBuffer> bs = mk_shared_copy(dev, shi, sizeof shi);
+        id<MTLBuffer> bc = mk_shared_copy(dev, c0, sizeof c0);
+        id<MTLBuffer> bf = mk_shared(dev, sizeof f_cpu);
+        CHECK(bm_gpu_nufft_type3_1d_c32(eng_gpu, mb(bx, 0u), mb(bc, 0u), 4u,
+                                        mb(bs, 0u), 4u, 1u, BM_NUFFT_SIGN_POS,
+                                        mb(bf, 0u), NULL, NULL) == BM_OK,
+              "gpu type3 constant 2.5e38f no midpoint overflow");
+        CHECK(rel_l2_c32((const float *)bf.contents, f_cpu, 4u) < 2e-5,
+              "gpu type3 2.5e38f parity rel=%.3e",
+              rel_l2_c32((const float *)bf.contents, f_cpu, 4u));
+    }
+
+    // 3. Per-batch shifted Type-3 (Shared, Private, HETERO, and _encode) + 2D hint cap!
+    {
+        float xb[8] = {-10000.0f, -9999.0f, -9998.0f, -9997.0f,
+                       9997.0f,   9998.0f,  9999.0f,  10000.0f};
+        float sb[8] = {-2000.0f, -1999.0f, -1998.0f, -1997.0f,
+                       1997.0f,  1998.0f,  1999.0f,  2000.0f};
+        float cb[16] = {1, 0.2f, -0.5f, 0.3f, 0.7f, -0.1f, 0.4f, 0.9f,
+                        -0.8f, 0.1f, 0.6f, -0.4f, 0.2f, 0.5f, -0.3f, 0.7f};
+        float f_cpu[16] = {0}, f_priv[16] = {0};
+        bm_nufft_params pp = {0};
+        pp.flags = BM_NUFFT_FLAG_PER_BATCH_COORDS;
+        REQUIRE(bm_cpu_nufft_type3_1d_c32(xb, cb, 4u, sb, 4u, 2u,
+                                          BM_NUFFT_SIGN_POS, f_cpu, &pp,
+                                          NULL) == BM_OK,
+                "hw pbc t3 cpu");
+        id<MTLBuffer> bx = mk_shared_copy(dev, xb, sizeof xb);
+        id<MTLBuffer> bs = mk_shared_copy(dev, sb, sizeof sb);
+        id<MTLBuffer> bc = mk_shared_copy(dev, cb, sizeof cb);
+        id<MTLBuffer> bf = mk_shared(dev, sizeof f_cpu);
+        CHECK(bm_gpu_nufft_type3_1d_c32(eng_gpu, mb(bx, 0u), mb(bc, 0u), 4u,
+                                        mb(bs, 0u), 4u, 2u, BM_NUFFT_SIGN_POS,
+                                        mb(bf, 0u), &pp, NULL) == BM_OK,
+              "gpu type3 pbc shifted boxes shared");
+        CHECK(rel_l2_c32((const float *)bf.contents, f_cpu, 8u) < 5e-5,
+              "gpu type3 pbc shifted parity rel=%.3e",
+              rel_l2_c32((const float *)bf.contents, f_cpu, 8u));
+        CHECK(bm_gpu_nufft_type3_1d_c32(eng_het, mb(bx, 0u), mb(bc, 0u), 4u,
+                                        mb(bs, 0u), 4u, 2u, BM_NUFFT_SIGN_POS,
+                                        mb(bf, 0u), &pp, NULL) == BM_OK,
+              "hetero type3 pbc shifted boxes");
+        CHECK(rel_l2_c32((const float *)bf.contents, f_cpu, 8u) < 5e-5,
+              "hetero type3 pbc shifted parity rel=%.3e",
+              rel_l2_c32((const float *)bf.contents, f_cpu, 8u));
+
+        // Private-buffer per-batch shifted Type-3
+        id<MTLBuffer> px = mk_private(dev, q, xb, sizeof xb);
+        id<MTLBuffer> ps = mk_private(dev, q, sb, sizeof sb);
+        id<MTLBuffer> pc = mk_private(dev, q, cb, sizeof cb);
+        id<MTLBuffer> pf = mk_private(dev, q, NULL, sizeof f_cpu);
+        CHECK(bm_gpu_nufft_type3_1d_c32(eng_gpu, mb(px, 0u), mb(pc, 0u), 4u,
+                                        mb(ps, 0u), 4u, 2u, BM_NUFFT_SIGN_POS,
+                                        mb(pf, 0u), &pp, NULL) == BM_OK,
+              "gpu type3 pbc shifted boxes private");
+        read_private(dev, q, pf, f_priv, sizeof f_priv);
+        CHECK(rel_l2_c32(f_priv, f_cpu, 8u) < 5e-5,
+              "gpu type3 pbc private parity rel=%.3e",
+              rel_l2_c32(f_priv, f_cpu, 8u));
+
+        // 2D Type-3 rejects type3_nf_x > 4096 in sync and _encode
+        bm_nufft_params bad2d = {0};
+        bad2d.type3_nf_x = 8192u;
+        CHECK(bm_gpu_nufft_type3_2d_c32(eng_gpu, mb(bx, 0u), mb(bx, 0u),
+                                        mb(bc, 0u), 4u, mb(bs, 0u), mb(bs, 0u),
+                                        4u, 1u, BM_NUFFT_SIGN_POS, mb(bf, 0u),
+                                        &bad2d, NULL) == BM_ERR_RANGE,
+              "gpu sync type3 2d rejects nf_x > 4096");
+        id<MTLCommandBuffer> cmd = [q commandBuffer];
+        CHECK(bm_gpu_nufft_type3_2d_c32_encode(
+                  eng_gpu, (__bridge void *)cmd, mb(bx, 0u), mb(bx, 0u),
+                  mb(bc, 0u), 4u, mb(bs, 0u), mb(bs, 0u), 4u, 1u,
+                  BM_NUFFT_SIGN_POS, mb(bf, 0u), &bad2d, mb_null()) ==
+                  BM_ERR_RANGE,
+              "gpu encode type3 2d rejects nf_x > 4096");
+    }
+
+    // 4. Private-buffer NONFINITE > RANGE on Type-3 and CZT
+    {
+        float x_huge[4] = {-1e5f, 1e5f, -5e4f, 5e4f};
+        float s_huge[4] = {-1e5f, 1e5f, -5e4f, 5e4f};
+        float c_nan[8] = {1.0f, 0.0f, NAN, 0.0f, 0.5f, 0.5f, -1.0f, 0.0f};
+        id<MTLBuffer> px = mk_private(dev, q, x_huge, sizeof x_huge);
+        id<MTLBuffer> ps = mk_private(dev, q, s_huge, sizeof s_huge);
+        id<MTLBuffer> sx = mk_shared_copy(dev, x_huge, sizeof x_huge);
+        id<MTLBuffer> ss = mk_shared_copy(dev, s_huge, sizeof s_huge);
+        id<MTLBuffer> pc = mk_private(dev, q, c_nan, sizeof c_nan);
+        id<MTLBuffer> pf = mk_private(dev, q, NULL, sizeof c_nan);
+        CHECK(bm_gpu_nufft_type3_1d_c32(eng_gpu, mb(sx, 0u), mb(pc, 0u), 4u,
+                                        mb(ss, 0u), 4u, 1u, BM_NUFFT_SIGN_POS,
+                                        mb(pf, 0u), NULL, NULL) ==
+                  BM_ERR_NONFINITE,
+              "type3 shared-coords + private NaN c_in -> NONFINITE > RANGE");
+        CHECK(bm_gpu_nufft_type3_1d_c32(eng_gpu, mb(px, 0u), mb(pc, 0u), 4u,
+                                        mb(ps, 0u), 4u, 1u, BM_NUFFT_SIGN_POS,
+                                        mb(pf, 0u), NULL, NULL) ==
+                  BM_ERR_NONFINITE,
+              "type3 private-coords + private NaN c_in -> NONFINITE > RANGE");
+
+        // CZT private NaN x_in + spiral overflow -> NONFINITE > RANGE!
+        float x_czt[128] = {0};
+        x_czt[17] = NAN;
+        id<MTLBuffer> pcz_in = mk_private(dev, q, x_czt, sizeof x_czt);
+        id<MTLBuffer> pcz_out = mk_private(dev, q, NULL, sizeof x_czt);
+        CHECK(bm_gpu_nufft_czt_c32(eng_gpu, mb(pcz_in, 0u), 64u, 64u, 1u, 1.0f,
+                                   0.0f, 1.5f, 0.0f, mb(pcz_out, 0u), NULL,
+                                   NULL) == BM_ERR_NONFINITE,
+              "czt private NaN x_in + spiral overflow -> NONFINITE > RANGE");
+    }
+
+    // 5. 2D Reconstruction with nx=1025 (> 1024 -> nf2x=8192 > 4096 Bailey 2D FFT!)
+    {
+        const uint32_t nx = 1025u, ny = 16u, m = 256u;
+        float *xh = (float *)xcalloc(m, sizeof(float));
+        float *yh = (float *)xcalloc(m, sizeof(float));
+        float *ym = (float *)xcalloc((size_t)m * 2u, sizeof(float));
+        float *x_cpu = (float *)xcalloc((size_t)nx * ny * 2u, sizeof(float));
+        uint64_t rng = 0x5163B8192ull;
+        const double pi = 3.14159265358979323846;
+        for (uint32_t j = 0u; j < m; j++) {
+            xh[j] = (float)(pi * (2.0 * rng_u01(&rng) - 1.0));
+            yh[j] = (float)(pi * (2.0 * rng_u01(&rng) - 1.0));
+            ym[2u * j] = (float)(2.0 * rng_u01(&rng) - 1.0);
+            ym[2u * j + 1u] = (float)(2.0 * rng_u01(&rng) - 1.0);
+        }
+        bm_nufft_recon_params rp = {0};
+        rp.pm_iters = 1u;
+        rp.cg_iters = 2u;
+        rp.lambda = 1.0f;
+        rp.flags = BM_NUFFT_FLAG_RECON_FIXED_ITERS;
+        bm_nufft_info ic = {0}, ig = {0};
+        REQUIRE(bm_cpu_nufft_recon_2d_c32(xh, yh, ym, NULL, m, nx, ny, 1u,
+                                          BM_NUFFT_SIGN_NEG, x_cpu, NULL, &rp,
+                                          &ic) == BM_OK,
+                "cpu recon 2d nx=1025 (nf2x=8192)");
+        id<MTLBuffer> bx = mk_shared_copy(dev, xh, (size_t)m * 4u);
+        id<MTLBuffer> by = mk_shared_copy(dev, yh, (size_t)m * 4u);
+        id<MTLBuffer> bym = mk_shared_copy(dev, ym, (size_t)m * 8u);
+        id<MTLBuffer> bxo = mk_shared(dev, (size_t)nx * ny * 8u);
+        CHECK(bm_gpu_nufft_recon_2d_c32(eng_gpu, mb(bx, 0u), mb(by, 0u),
+                                        mb(bym, 0u), mb_null(), m, nx, ny, 1u,
+                                        BM_NUFFT_SIGN_NEG, mb(bxo, 0u),
+                                        mb_null(), &rp, &ig) == BM_OK,
+              "gpu recon 2d nx=1025 (nf2x=8192 Bailey 2D FFT)");
+        CHECK(rel_l2_c32((const float *)bxo.contents, x_cpu,
+                         (size_t)nx * ny) < 5e-5,
+              "gpu recon 2d nx=1025 parity rel=%.3e",
+              rel_l2_c32((const float *)bxo.contents, x_cpu, (size_t)nx * ny));
+        free(xh);
+        free(yh);
+        free(ym);
+        free(x_cpu);
+    }
+
+    bm_gpu_nufft_free(eng_gpu);
+    bm_gpu_nufft_free(eng_het);
+}
+
 int main(int argc, char **argv)
 {
     int run_hw = (argc > 1 && strcmp(argv[1], "hw") == 0);
@@ -2916,6 +3196,7 @@ int main(int argc, char **argv)
         test_cpu_czt();
         test_cpu_recon_2d();
         test_cpu_tsan();
+        test_cpu_audit_hardening();
         if (g_fails != 0) {
             fprintf(stderr, "test_nufft: %d failure(s)\n", g_fails);
             return 1;
@@ -2940,6 +3221,7 @@ int main(int argc, char **argv)
         test_hw_encode_single_cb(dev, q);
         test_hw_hetero_splits_and_recal(dev, q);
         test_hw_tsan(dev, q);
+        test_hw_audit_hardening(dev, q);
     }
     if (g_fails != 0) {
         fprintf(stderr, "test_nufft hw: %d failure(s)\n", g_fails);

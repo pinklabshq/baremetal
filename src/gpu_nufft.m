@@ -239,6 +239,7 @@ static const char kNufftMslPart1[] =
     "    return float2(p, e);\n"
     "}\n"
     "inline float2 wrap_turns_dd(float x) {\n"
+    "    if (!isfinite(x) || fabs(x) >= 5.66e16f) return float2(0.0f);\n"
     "    float k = rint(x * NUFFT_INV_2PI_HI);\n"
     "    float2 p0 = two_prod(k, NUFFT_TWO_PI_C0);\n"
     "    float2 r = two_sum(x, -p0.x);\n"
@@ -250,6 +251,11 @@ static const char kNufftMslPart1[] =
     "    float2 t = two_prod(r.x, NUFFT_INV_2PI_HI);\n"
     "    t.y += fma(r.x, NUFFT_INV_2PI_LO, r.y * NUFFT_INV_2PI_HI);\n"
     "    t = two_sum(t.x, t.y);\n"
+    "    float tf = floor(t.x);\n"
+    "    if (tf != 0.0f) {\n"
+    "        float2 s = two_sum(t.x, -tf);\n"
+    "        t = two_sum(s.x, t.y + s.y);\n"
+    "    }\n"
     "    if (t.x < 0.0f || (t.x == 0.0f && t.y < 0.0f)) {\n"
     "        float2 s = two_sum(t.x, 1.0f);\n"
     "        t = two_sum(s.x, t.y + s.y);\n"
@@ -257,6 +263,10 @@ static const char kNufftMslPart1[] =
     "    if (t.x >= 1.0f) {\n"
     "        float2 s = two_sum(t.x, -1.0f);\n"
     "        t = two_sum(s.x, t.y + s.y);\n"
+    "    }\n"
+    "    if (!(t.x >= 0.0f && t.x < 1.0f)) {\n"
+    "        float tf2 = t.x - floor(t.x);\n"
+    "        t = float2((tf2 >= 0.0f && tf2 < 1.0f) ? tf2 : 0.0f, 0.0f);\n"
     "    }\n"
     "    return t;\n"
     "}\n"
@@ -267,7 +277,8 @@ static const char kNufftMslPart1[] =
     "    int f = (int)floor(ph);\n"
     "    float uf = (ph - (float)f) + pl;\n"
     "    if (uf < 0.0f) { uf += 1.0f; f -= 1; }\n"
-    "    else if (uf >= 1.0f) { uf -= 1.0f; f += 1; }\n"
+    "    if (uf >= 1.0f) { uf -= 1.0f; f += 1; }\n"
+    "    if (!(uf >= 0.0f && uf < 1.0f)) uf = 0.0f;\n"
     "    fp = f & (int)(nf - 1u);\n"
     "    u = uf;\n"
     "}\n"
@@ -281,6 +292,7 @@ static const char kNufftMslPart1[] =
     "}\n"
     "inline float2 sincos_prod(float a, float b) {\n"
     "    float2 ab = two_prod(a, b);\n"
+    "    if (!isfinite(ab.x) || fabs(ab.x) >= 5.66e16f) return float2(1.0f, 0.0f);\n"
     "    float2 t0 = wrap_turns_dd(ab.x);\n"
     "    float2 t1 = wrap_turns_dd(ab.y);\n"
     "    float2 s = two_sum(t0.x, t1.x);\n"
@@ -1329,10 +1341,10 @@ static const char kNufftMslPart3[] =
     "            if (b.x < slo) slo = b.x;\n"
     "            if (b.y > shi) shi = b.y;\n"
     "        }\n"
-    "        float x0 = 0.5f * (xlo + xhi);\n"
-    "        float X  = 0.5f * (xhi - xlo);\n"
-    "        float s0 = 0.5f * (slo + shi);\n"
-    "        float S  = 0.5f * (shi - slo);\n"
+    "        float x0 = 0.5f * xlo + 0.5f * xhi;\n"
+    "        float X  = 0.5f * xhi - 0.5f * xlo;\n"
+    "        float s0 = 0.5f * slo + 0.5f * shi;\n"
+    "        float S  = 0.5f * shi - 0.5f * slo;\n"
     "        if (!isfinite(x0) || !isfinite(X) || !isfinite(s0) || !isfinite(S)) {\n"
     "            atomic_fetch_or_explicit(stat, 2u, memory_order_relaxed);\n"
     "            meta_out[d] = float4(0.0f, 0.0f, 1.0f, 1.0f);\n"
@@ -1341,7 +1353,7 @@ static const char kNufftMslPart3[] =
     "        float xe = X > 1e-6f ? X : 1e-6f;\n"
     "        float se = S > 1e-6f ? S : 1e-6f;\n"
     "        float need = (8.0f / NUFFT_PI_F) * xe * se + 2.0f * (float)P.w + 4.0f;\n"
-    "        if (!isfinite(need) || need > (float)nf) {\n"
+    "        if (nf < 32u || !isfinite(need) || need > (float)nf) {\n"
     "            atomic_fetch_or_explicit(stat, 2u, memory_order_relaxed);\n"
     "            meta_out[d] = float4(x0, s0, 1.0f, 1.0f);\n"
     "            continue;\n"
@@ -1993,6 +2005,7 @@ static const char kNufftMslPart3[] =
     "    ctl[1] = rho; ctl[2] = rho; ctl[3] = rho;\n"
     "    uint active = (ctl[6] == 0.0f && stat[0] == 0u && rho > 0.0f && isfinite(rho)) ? 1u : 0u;\n"
     "    if (active == 0u) { ctl[6] = 1.0f; ctl[7] = 1.0f; }\n"
+    "    else { ctl[8] = 1.0f; }\n"
     "    set_cg_ind_args(ind, active, P);\n"
     "}\n"
     "struct ToepFftP {\n"
@@ -3312,21 +3325,26 @@ static id<MTLBuffer> enc_fft1d_any_out(id<MTLComputeCommandEncoder> enc,
     return buf_b;
 }
 
-// 2D FFT: input in buf_a [batch, ny, nx].
-// If want_transposed == 1: stops at buf_b [batch, nx, ny] (saves 1 full transpose!).
-// If want_transposed == 0: transposes back to buf_a [batch, ny, nx].
+// 2D FFT: input in buf_a [batch, ny, nx]. Supports Bailey decomposition on
+// axes > 4096 (e.g. 2D recon doubled PSF grids nf2x/nf2y = 8192).
+// If want_transposed == 1: stops at transposed [batch, nx, ny] (saves 1 transpose).
+// If want_transposed == 0: transposes back to [batch, ny, nx].
 static id<MTLBuffer> enc_fft2d_out(id<MTLComputeCommandEncoder> enc,
                                    nufft_gpu_cache *c, id<MTLBuffer> buf_a,
                                    id<MTLBuffer> buf_b, uint32_t nx,
                                    uint32_t ny, uint32_t batch, int inv,
                                    int want_transposed)
 {
-    enc_fft1d_rows(enc, c, buf_a, nx, batch * ny, inv, 0u, 1u, 1u, 1.0f);
-    enc_transpose_2d(enc, c, buf_a, buf_b, ny, nx, batch);
-    enc_fft1d_rows(enc, c, buf_b, ny, batch * nx, inv, 0u, 1u, 1u, 1.0f);
-    if (want_transposed) return buf_b;
-    enc_transpose_2d(enc, c, buf_b, buf_a, nx, ny, batch);
-    return buf_a;
+    id<MTLBuffer> after_x =
+        enc_fft1d_any_out(enc, c, buf_a, buf_b, nx, batch * ny, inv);
+    id<MTLBuffer> free_x = (after_x == buf_a) ? buf_b : buf_a;
+    enc_transpose_2d(enc, c, after_x, free_x, ny, nx, batch);
+    id<MTLBuffer> after_y =
+        enc_fft1d_any_out(enc, c, free_x, after_x, ny, batch * nx, inv);
+    if (want_transposed) return after_y;
+    id<MTLBuffer> free_y = (after_y == free_x) ? after_x : free_x;
+    enc_transpose_2d(enc, c, after_y, free_y, nx, ny, batch);
+    return free_y;
 }
 
 // 3D FFT in-place on buf_a [batch, nz, ny, nx] (zero 3D transpose!).
@@ -5050,6 +5068,10 @@ static bm_status gpu_type3_encode_common(
     if (dim == 1u && params != NULL && params->type3_nf_y != 0u) {
         return BM_ERR_ARG;
     }
+    if (dim == 2u && params != NULL &&
+        params->type3_nf_x > BM_NUFFT_MAX_TYPE3_2D) {
+        return BM_ERR_RANGE;
+    }
     if (m > BM_NUFFT_MAX_POINTS || k > BM_NUFFT_MAX_POINTS ||
         batch > BM_NUFFT_MAX_BATCH) {
         return BM_ERR_RANGE;
@@ -5101,40 +5123,47 @@ static bm_status gpu_type3_encode_common(
               check_summary_disjoint(summary, syb, sy.off, (size_t)bs) != BM_OK))) {
             return BM_ERR_ARG;
         }
-        uint32_t nfx = (params != NULL && params->type3_nf_x != 0u)
-                           ? params->type3_nf_x
-                           : (dim == 1u ? 1024u : 256u);
-        uint32_t nfy =
-            dim >= 2u ? ((params != NULL && params->type3_nf_y != 0u)
-                             ? params->type3_nf_y
-                             : 256u)
-                      : 1u;
-        // If buffers are shared and hints were 0, host can size exact minimal nf!
-        if (!is_private_buf(xb) && !is_private_buf(sxb) &&
-            (dim < 2u || (!is_private_buf(yb) && !is_private_buf(syb))) &&
-            (params == NULL ||
-             (params->type3_nf_x == 0u && params->type3_nf_y == 0u))) {
+        const uint32_t hfx = params != NULL ? params->type3_nf_x : 0u;
+        const uint32_t hfy = params != NULL ? params->type3_nf_y : 0u;
+        uint32_t nfx = hfx != 0u ? hfx : (dim == 1u ? 1024u : 256u);
+        uint32_t nfy = dim >= 2u ? (hfy != 0u ? hfy : 256u) : 1u;
+        const uint32_t n_groups = pbc ? batch : 1u;
+        // If buffers are shared and a hint is 0, size exact per-batch max nf!
+        if (hfx == 0u && !is_private_buf(xb) && !is_private_buf(sxb)) {
             const float *px = (const float *)((const uint8_t *)xb.contents + x.off);
             const float *psx = (const float *)((const uint8_t *)sxb.contents + sx.off);
-            type3_axis_plan ax;
-            if (bm_nufft_type3_plan_axis(px, (pbc ? batch * m : m), psx,
-                                         (pbc ? batch * k : k), w, 0u,
-                                         dim == 1u ? BM_NUFFT_MAX_TYPE3_1D
-                                                   : BM_NUFFT_MAX_TYPE3_2D,
-                                         &ax) == BM_OK) {
-                nfx = ax.nf;
-            }
-            if (dim >= 2u) {
-                const float *py = (const float *)((const uint8_t *)yb.contents + y.off);
-                const float *psy = (const float *)((const uint8_t *)syb.contents + sy.off);
-                type3_axis_plan ay;
-                if (bm_nufft_type3_plan_axis(py, (pbc ? batch * m : m), psy,
-                                             (pbc ? batch * k : k), w, 0u,
-                                             BM_NUFFT_MAX_TYPE3_2D,
-                                             &ay) == BM_OK) {
-                    nfy = ay.nf;
+            uint32_t mx_nf = 32u;
+            int all_ok = 1;
+            const uint32_t xcap =
+                dim == 1u ? BM_NUFFT_MAX_TYPE3_1D : BM_NUFFT_MAX_TYPE3_2D;
+            for (uint32_t g = 0u; g < n_groups; g++) {
+                type3_axis_plan ax;
+                if (bm_nufft_type3_plan_axis(px + (size_t)g * m, m,
+                                             psx + (size_t)g * k, k, w, 0u,
+                                             xcap, &ax) != BM_OK) {
+                    all_ok = 0;
+                    break;
                 }
+                if (ax.nf > mx_nf) mx_nf = ax.nf;
             }
+            if (all_ok) nfx = mx_nf;
+        }
+        if (dim >= 2u && hfy == 0u && !is_private_buf(yb) && !is_private_buf(syb)) {
+            const float *py = (const float *)((const uint8_t *)yb.contents + y.off);
+            const float *psy = (const float *)((const uint8_t *)syb.contents + sy.off);
+            uint32_t my_nf = 32u;
+            int all_ok = 1;
+            for (uint32_t g = 0u; g < n_groups; g++) {
+                type3_axis_plan ay;
+                if (bm_nufft_type3_plan_axis(py + (size_t)g * m, m,
+                                             psy + (size_t)g * k, k, w, 0u,
+                                             BM_NUFFT_MAX_TYPE3_2D, &ay) != BM_OK) {
+                    all_ok = 0;
+                    break;
+                }
+                if (ay.nf > my_nf) my_nf = ay.nf;
+            }
+            if (all_ok) nfy = my_nf;
         }
         id<MTLBuffer> ipx = get_deconv_buf(ctx->cache, ctx->dev, nfx >> 1, nfx, w, 0);
         id<MTLBuffer> ipy =
@@ -5928,20 +5957,59 @@ bm_status bm_gpu_nufft_type2_3d_c32(bm_gpu_nufft *ctx, bm_nufft_buf x,
                                   isign, c_out, params, info);
 }
 
-// Helper for private-buffer sync Type-3 when hints are 0: runs a tiny GPU min/max
-// reduction into NS_SHARED_GRID (only 2 KiB!) to compute exact minimal nfx, nfy.
-static bm_status gpu_type3_probe_private_nf(
-    bm_gpu_nufft *ctx, uint32_t dim, id<MTLBuffer> xb, size_t x_off,
-    id<MTLBuffer> yb, size_t y_off, id<MTLBuffer> sxb, size_t sx_off,
-    id<MTLBuffer> syb, size_t sy_off, uint32_t m_tot, uint32_t k_tot,
-    uint32_t w, uint32_t *nfx_out, uint32_t *nfy_out)
+// Error-path-only GPU finiteness scan for MTLStorageModePrivate buffers so
+// NONFINITE > RANGE holds uniformly across Shared and Private buffers with zero
+// hot-path cost. Caller must hold ctx->lock.
+static bm_status gpu_check_private_finite_f32_locked(bm_gpu_nufft *ctx,
+                                                     id<MTLBuffer> buf,
+                                                     size_t off,
+                                                     uint64_t n_floats)
 {
+    if (buf == nil || n_floats == 0ull) return BM_OK;
     const uint32_t n_tgs = 64u;
     const size_t pstride = (size_t)n_tgs * 8u;
     nufft_need nd;
     memset(&nd, 0, sizeof nd);
     need_max(&nd.sh[NS_STAT], 64ull);
-    need_max(&nd.sh[NS_SHARED_GRID], 4ull * pstride);
+    need_max(&nd.sh[NS_SHARED_GRID], pstride);
+    if (!sc_prepare(ctx->sync_scratch, ctx->dev, &nd)) return BM_ERR_METAL;
+    id<MTLCommandBuffer> cmd = [ctx->queue commandBufferWithUnretainedReferences];
+    id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
+    if (cmd == nil || enc == nil) return BM_ERR_METAL;
+    enc_zero_u32(enc, ctx->cache, ctx->sync_scratch->_sh[NS_STAT], 0u, 1u);
+    [enc setComputePipelineState:ctx->cache->pso[KN_MINMAX_P1]];
+    [enc setBuffer:buf offset:0u atIndex:0u];
+    [enc setBuffer:ctx->sync_scratch->_sh[NS_SHARED_GRID] offset:0u atIndex:1u];
+    [enc setBuffer:ctx->sync_scratch->_sh[NS_STAT] offset:0u atIndex:2u];
+    MinMaxP mp = {(uint32_t)n_floats, (uint32_t)(off >> 2), n_tgs, 0u};
+    [enc setBytes:&mp length:sizeof mp atIndex:3u];
+    [enc dispatchThreadgroups:MTLSizeMake(n_tgs, 1u, 1u)
+        threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
+    [enc endEncoding];
+    bm_status gst = commit_and_wait_locked(ctx, cmd, NULL);
+    if (gst != BM_OK) return gst;
+    const uint32_t fl =
+        ((const uint32_t *)ctx->sync_scratch->_sh[NS_STAT].contents)[0];
+    return decode_stat_word(fl);
+}
+
+// Helper for private-buffer sync Type-3 when hints are 0: runs a single-CB GPU
+// min/max reduction per coordinate group (per-batch when pbc != 0) into
+// NS_SHARED_GRID to compute exact minimal max_g(nfx_g, nfy_g).
+static bm_status gpu_type3_probe_private_nf(
+    bm_gpu_nufft *ctx, uint32_t dim, id<MTLBuffer> xb, size_t x_off,
+    id<MTLBuffer> yb, size_t y_off, id<MTLBuffer> sxb, size_t sx_off,
+    id<MTLBuffer> syb, size_t sy_off, uint32_t m, uint32_t k, uint32_t batch,
+    int pbc, uint32_t w, uint32_t *nfx_out, uint32_t *nfy_out)
+{
+    const uint32_t n_groups = pbc ? batch : 1u;
+    const uint32_t n_tgs = 64u;
+    const size_t pstride = (size_t)n_tgs * 8u;
+    const size_t gstride = (size_t)(2u * dim) * pstride;
+    nufft_need nd;
+    memset(&nd, 0, sizeof nd);
+    need_max(&nd.sh[NS_STAT], 64ull);
+    need_max(&nd.sh[NS_SHARED_GRID], (uint64_t)n_groups * (uint64_t)gstride);
     if (!sc_prepare(ctx->sync_scratch, ctx->dev, &nd)) return BM_ERR_METAL;
 
     id<MTLCommandBuffer> cmd = [ctx->queue commandBufferWithUnretainedReferences];
@@ -5951,34 +6019,43 @@ static bm_status gpu_type3_probe_private_nf(
     [enc setComputePipelineState:ctx->cache->pso[KN_MINMAX_P1]];
     [enc setBuffer:ctx->sync_scratch->_sh[NS_STAT] offset:0u atIndex:2u];
 
-    MinMaxP mpx = {m_tot, (uint32_t)(x_off >> 2), n_tgs, 0u};
-    [enc setBuffer:xb offset:0u atIndex:0u];
-    [enc setBuffer:ctx->sync_scratch->_sh[NS_SHARED_GRID] offset:0u atIndex:1u];
-    [enc setBytes:&mpx length:sizeof mpx atIndex:3u];
-    [enc dispatchThreadgroups:MTLSizeMake(n_tgs, 1u, 1u)
-        threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
+    for (uint32_t g = 0u; g < n_groups; g++) {
+        const size_t gbase = (size_t)g * gstride;
+        const size_t xo = x_off + (pbc ? (size_t)g * m * 4u : 0u);
+        const size_t sxo = sx_off + (pbc ? (size_t)g * k * 4u : 0u);
 
-    MinMaxP mpsx = {k_tot, (uint32_t)(sx_off >> 2), n_tgs, 0u};
-    [enc setBuffer:sxb offset:0u atIndex:0u];
-    [enc setBuffer:ctx->sync_scratch->_sh[NS_SHARED_GRID] offset:pstride atIndex:1u];
-    [enc setBytes:&mpsx length:sizeof mpsx atIndex:3u];
-    [enc dispatchThreadgroups:MTLSizeMake(n_tgs, 1u, 1u)
-        threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
-
-    if (dim >= 2u) {
-        MinMaxP mpy = {m_tot, (uint32_t)(y_off >> 2), n_tgs, 0u};
-        [enc setBuffer:yb offset:0u atIndex:0u];
-        [enc setBuffer:ctx->sync_scratch->_sh[NS_SHARED_GRID] offset:2u * pstride atIndex:1u];
-        [enc setBytes:&mpy length:sizeof mpy atIndex:3u];
+        MinMaxP mpx = {m, (uint32_t)(xo >> 2), n_tgs, 0u};
+        [enc setBuffer:xb offset:0u atIndex:0u];
+        [enc setBuffer:ctx->sync_scratch->_sh[NS_SHARED_GRID] offset:gbase atIndex:1u];
+        [enc setBytes:&mpx length:sizeof mpx atIndex:3u];
         [enc dispatchThreadgroups:MTLSizeMake(n_tgs, 1u, 1u)
             threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
 
-        MinMaxP mpsy = {k_tot, (uint32_t)(sy_off >> 2), n_tgs, 0u};
-        [enc setBuffer:syb offset:0u atIndex:0u];
-        [enc setBuffer:ctx->sync_scratch->_sh[NS_SHARED_GRID] offset:3u * pstride atIndex:1u];
-        [enc setBytes:&mpsy length:sizeof mpsy atIndex:3u];
+        MinMaxP mpsx = {k, (uint32_t)(sxo >> 2), n_tgs, 0u};
+        [enc setBuffer:sxb offset:0u atIndex:0u];
+        [enc setBuffer:ctx->sync_scratch->_sh[NS_SHARED_GRID] offset:gbase + pstride atIndex:1u];
+        [enc setBytes:&mpsx length:sizeof mpsx atIndex:3u];
         [enc dispatchThreadgroups:MTLSizeMake(n_tgs, 1u, 1u)
             threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
+
+        if (dim >= 2u) {
+            const size_t yo = y_off + (pbc ? (size_t)g * m * 4u : 0u);
+            const size_t syo = sy_off + (pbc ? (size_t)g * k * 4u : 0u);
+
+            MinMaxP mpy = {m, (uint32_t)(yo >> 2), n_tgs, 0u};
+            [enc setBuffer:yb offset:0u atIndex:0u];
+            [enc setBuffer:ctx->sync_scratch->_sh[NS_SHARED_GRID] offset:gbase + 2u * pstride atIndex:1u];
+            [enc setBytes:&mpy length:sizeof mpy atIndex:3u];
+            [enc dispatchThreadgroups:MTLSizeMake(n_tgs, 1u, 1u)
+                threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
+
+            MinMaxP mpsy = {k, (uint32_t)(syo >> 2), n_tgs, 0u};
+            [enc setBuffer:syb offset:0u atIndex:0u];
+            [enc setBuffer:ctx->sync_scratch->_sh[NS_SHARED_GRID] offset:gbase + 3u * pstride atIndex:1u];
+            [enc setBytes:&mpsy length:sizeof mpsy atIndex:3u];
+            [enc dispatchThreadgroups:MTLSizeMake(n_tgs, 1u, 1u)
+                threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
+        }
     }
     [enc endEncoding];
     bm_status gst = commit_and_wait_locked(ctx, cmd, NULL);
@@ -5990,29 +6067,38 @@ static bm_status gpu_type3_probe_private_nf(
 
     const float *parts =
         (const float *)ctx->sync_scratch->_sh[NS_SHARED_GRID].contents;
-    for (uint32_t d = 0u; d < dim; d++) {
-        const float *pa = parts + (size_t)(2u * d) * n_tgs * 2u;
-        const float *pb = parts + (size_t)(2u * d + 1u) * n_tgs * 2u;
-        double xlo = INFINITY, xhi = -INFINITY, slo = INFINITY, shi = -INFINITY;
-        for (uint32_t i = 0u; i < n_tgs; i++) {
-            if (pa[2u * i] < xlo) xlo = pa[2u * i];
-            if (pa[2u * i + 1u] > xhi) xhi = pa[2u * i + 1u];
-            if (pb[2u * i] < slo) slo = pb[2u * i];
-            if (pb[2u * i + 1u] > shi) shi = pb[2u * i + 1u];
+    uint32_t max_nfx = 32u, max_nfy = 32u;
+    const uint32_t cap =
+        (dim == 1u) ? BM_NUFFT_MAX_TYPE3_1D : BM_NUFFT_MAX_TYPE3_2D;
+    for (uint32_t g = 0u; g < n_groups; g++) {
+        const float *gp = parts + (size_t)g * (size_t)(2u * dim) * n_tgs * 2u;
+        for (uint32_t d = 0u; d < dim; d++) {
+            const float *pa = gp + (size_t)(2u * d) * n_tgs * 2u;
+            const float *pb = gp + (size_t)(2u * d + 1u) * n_tgs * 2u;
+            double xlo = INFINITY, xhi = -INFINITY, slo = INFINITY, shi = -INFINITY;
+            for (uint32_t i = 0u; i < n_tgs; i++) {
+                if (pa[2u * i] < xlo) xlo = pa[2u * i];
+                if (pa[2u * i + 1u] > xhi) xhi = pa[2u * i + 1u];
+                if (pb[2u * i] < slo) slo = pb[2u * i];
+                if (pb[2u * i + 1u] > shi) shi = pb[2u * i + 1u];
+            }
+            const double X = 0.5 * (xhi - xlo), S = 0.5 * (shi - slo);
+            const double xe = X > 1e-6 ? X : 1e-6, se = S > 1e-6 ? S : 1e-6;
+            const double need_d = (8.0 / M_PI) * xe * se + 2.0 * (double)w + 4.0;
+            if (!isfinite(need_d) || need_d > (double)cap) return BM_ERR_RANGE;
+            uint32_t need = (uint32_t)ceil(need_d);
+            if (need < 32u) need = 32u;
+            uint32_t nf = next_pow2_u32(need);
+            if (nf == 0u || nf > cap) return BM_ERR_RANGE;
+            if (d == 0u) {
+                if (nf > max_nfx) max_nfx = nf;
+            } else {
+                if (nf > max_nfy) max_nfy = nf;
+            }
         }
-        const double X = 0.5 * (xhi - xlo), S = 0.5 * (shi - slo);
-        const double xe = X > 1e-6 ? X : 1e-6, se = S > 1e-6 ? S : 1e-6;
-        const uint32_t cap =
-            (dim == 1u) ? BM_NUFFT_MAX_TYPE3_1D : BM_NUFFT_MAX_TYPE3_2D;
-        const double need_d = (8.0 / M_PI) * xe * se + 2.0 * (double)w + 4.0;
-        if (!isfinite(need_d) || need_d > (double)cap) return BM_ERR_RANGE;
-        uint32_t need = (uint32_t)ceil(need_d);
-        if (need < 32u) need = 32u;
-        uint32_t nf = next_pow2_u32(need);
-        if (nf == 0u || nf > cap) return BM_ERR_RANGE;
-        if (d == 0u) *nfx_out = nf;
-        else *nfy_out = nf;
     }
+    *nfx_out = max_nfx;
+    if (dim >= 2u) *nfy_out = max_nfy;
     return BM_OK;
 }
 
@@ -6033,6 +6119,10 @@ static bm_status gpu_type3_sync_common(
     if (pst != BM_OK) return pst;
     if (dim == 1u && params != NULL && params->type3_nf_y != 0u) {
         return BM_ERR_ARG;
+    }
+    if (dim == 2u && params != NULL &&
+        params->type3_nf_x > BM_NUFFT_MAX_TYPE3_2D) {
+        return BM_ERR_RANGE;
     }
     if (m > BM_NUFFT_MAX_POINTS || k > BM_NUFFT_MAX_POINTS ||
         batch > BM_NUFFT_MAX_BATCH) {
@@ -6115,51 +6205,86 @@ static bm_status gpu_type3_sync_common(
             return st;
         }
 
-        // Determine fine grid sizes nfx, nfy
+        // Determine fine grid sizes nfx, nfy (per-batch when pbc != 0!)
         uint32_t nfx = hfx, nfy = dim >= 2u ? hfy : 1u;
         const int coords_priv = is_private_buf(xb) || is_private_buf(sxb) ||
                                 (dim >= 2u && (is_private_buf(yb) || is_private_buf(syb)));
         if (!coords_priv) {
             const float *px = (const float *)((const uint8_t *)xb.contents + x.off);
             const float *psx = (const float *)((const uint8_t *)sxb.contents + sx.off);
-            const uint32_t m_tot = pbc ? batch * m : m;
-            const uint32_t k_tot = pbc ? batch * k : k;
-            type3_axis_plan ax;
-            bm_status ast = bm_nufft_type3_plan_axis(
-                px, m_tot, psx, k_tot, w, hfx,
-                dim == 1u ? BM_NUFFT_MAX_TYPE3_1D : BM_NUFFT_MAX_TYPE3_2D, &ax);
-            if (ast == BM_ERR_NONFINITE) return BM_ERR_NONFINITE;
-            // Check Y finiteness before returning RANGE on X so NONFINITE > RANGE!
-            bm_status ayst = BM_OK;
-            type3_axis_plan ay = {0};
-            if (dim >= 2u) {
-                const float *py = (const float *)((const uint8_t *)yb.contents + y.off);
-                const float *psy = (const float *)((const uint8_t *)syb.contents + sy.off);
-                ayst = bm_nufft_type3_plan_axis(py, m_tot, psy, k_tot, w, hfy,
-                                                BM_NUFFT_MAX_TYPE3_2D, &ay);
-                if (ayst == BM_ERR_NONFINITE) return BM_ERR_NONFINITE;
+            const float *py =
+                dim >= 2u ? (const float *)((const uint8_t *)yb.contents + y.off) : NULL;
+            const float *psy =
+                dim >= 2u ? (const float *)((const uint8_t *)syb.contents + sy.off) : NULL;
+            const uint32_t n_groups = pbc ? batch : 1u;
+            const uint32_t xcap =
+                dim == 1u ? BM_NUFFT_MAX_TYPE3_1D : BM_NUFFT_MAX_TYPE3_2D;
+            uint32_t max_nfx = 32u, max_nfy = 32u;
+            bm_status range_err = BM_OK;
+            for (uint32_t g = 0u; g < n_groups; g++) {
+                type3_axis_plan ax;
+                bm_status ast = bm_nufft_type3_plan_axis(
+                    px + (size_t)g * m, m, psx + (size_t)g * k, k, w, hfx,
+                    xcap, &ax);
+                if (ast == BM_ERR_NONFINITE) return BM_ERR_NONFINITE;
+                if (ast != BM_OK) range_err = ast;
+                else if (ax.nf > max_nfx) max_nfx = ax.nf;
+                if (dim >= 2u) {
+                    type3_axis_plan ay;
+                    bm_status ayst = bm_nufft_type3_plan_axis(
+                        py + (size_t)g * m, m, psy + (size_t)g * k, k, w, hfy,
+                        BM_NUFFT_MAX_TYPE3_2D, &ay);
+                    if (ayst == BM_ERR_NONFINITE) return BM_ERR_NONFINITE;
+                    if (ayst != BM_OK) range_err = ayst;
+                    else if (ay.nf > max_nfy) max_nfy = ay.nf;
+                }
             }
-            if (ast != BM_OK || ayst != BM_OK) {
-                // Only scan c_in on host when bounds failed so NONFINITE > RANGE
-                // without burning single-thread CPU time on the hot path!
+            if (range_err != BM_OK) {
+                // Only scan c_in on error so NONFINITE > RANGE holds across both
+                // Shared and Private buffers with zero hot-path overhead!
                 if (!is_private_buf(cb_)) {
                     const float *pc = (const float *)((const uint8_t *)cb_.contents + c_in.off);
                     for (size_t i = 0u; i < (size_t)batch * m * 2u; i++) {
                         if (!isfinite(pc[i])) return BM_ERR_NONFINITE;
                     }
+                } else {
+                    pthread_mutex_lock(&ctx->lock);
+                    bm_status fst = gpu_check_private_finite_f32_locked(
+                        ctx, cb_, c_in.off, (uint64_t)batch * m * 2ull);
+                    pthread_mutex_unlock(&ctx->lock);
+                    if (fst == BM_ERR_NONFINITE) return BM_ERR_NONFINITE;
                 }
-                return ast != BM_OK ? ast : ayst;
+                return range_err;
             }
-            nfx = ax.nf;
-            nfy = dim >= 2u ? ay.nf : 1u;
+            nfx = max_nfx;
+            nfy = dim >= 2u ? max_nfy : 1u;
         } else {
             pthread_mutex_lock(&ctx->lock);
             if (nfx == 0u || (dim >= 2u && nfy == 0u)) {
                 uint32_t px_nf = 32u, py_nf = 32u;
                 bm_status pr = gpu_type3_probe_private_nf(
                     ctx, dim, xb, x.off, yb, y.off, sxb, sx.off, syb, sy.off,
-                    pbc ? batch * m : m, pbc ? batch * k : k, w, &px_nf, &py_nf);
+                    m, k, batch, pbc, w, &px_nf, &py_nf);
                 if (pr != BM_OK) {
+                    if (pr == BM_ERR_RANGE) {
+                        if (!is_private_buf(cb_)) {
+                            const float *pc =
+                                (const float *)((const uint8_t *)cb_.contents + c_in.off);
+                            for (size_t i = 0u; i < (size_t)batch * m * 2u; i++) {
+                                if (!isfinite(pc[i])) {
+                                    pthread_mutex_unlock(&ctx->lock);
+                                    return BM_ERR_NONFINITE;
+                                }
+                            }
+                        } else {
+                            bm_status fst = gpu_check_private_finite_f32_locked(
+                                ctx, cb_, c_in.off, (uint64_t)batch * m * 2ull);
+                            if (fst == BM_ERR_NONFINITE) {
+                                pthread_mutex_unlock(&ctx->lock);
+                                return BM_ERR_NONFINITE;
+                            }
+                        }
+                    }
                     pthread_mutex_unlock(&ctx->lock);
                     return pr;
                 }
@@ -6417,12 +6542,20 @@ bm_status bm_gpu_nufft_czt_c32(bm_gpu_nufft *ctx, bm_nufft_buf x_in,
         bm_status cst0 = get_czt_entry(ctx->cache, ctx->dev, n_in, n_out, L,
                                        a_re, a_im, w_re, w_im, &cz);
         if (cst0 != BM_OK) {
-            // Check input finiteness ONLY on error so NONFINITE > RANGE without
-            // paying a single-threaded host scan on every hot-path call!
-            if (cst0 == BM_ERR_RANGE && !is_private_buf(xb)) {
-                const float *px = (const float *)((const uint8_t *)xb.contents + x_in.off);
-                for (size_t i = 0u; i < (size_t)batch * n_in * 2u; i++) {
-                    if (!isfinite(px[i])) return BM_ERR_NONFINITE;
+            // Check input finiteness ONLY on error so NONFINITE > RANGE across
+            // both Shared and Private buffers with zero hot-path overhead!
+            if (cst0 == BM_ERR_RANGE) {
+                if (!is_private_buf(xb)) {
+                    const float *px = (const float *)((const uint8_t *)xb.contents + x_in.off);
+                    for (size_t i = 0u; i < (size_t)batch * n_in * 2u; i++) {
+                        if (!isfinite(px[i])) return BM_ERR_NONFINITE;
+                    }
+                } else {
+                    pthread_mutex_lock(&ctx->lock);
+                    bm_status fst = gpu_check_private_finite_f32_locked(
+                        ctx, xb, x_in.off, (uint64_t)batch * n_in * 2ull);
+                    pthread_mutex_unlock(&ctx->lock);
+                    if (fst == BM_ERR_NONFINITE) return BM_ERR_NONFINITE;
                 }
             }
             return cst0;

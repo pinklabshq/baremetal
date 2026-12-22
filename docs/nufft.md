@@ -39,7 +39,7 @@ All synchronous GPU/AUTO/HETERO entry points share one runtime-compiled Metal ha
 
 1. **Exponential-of-Semicircle Kernel & Deconvolution:**
    $$\psi(z) = \exp\!\left(\beta \left(\sqrt{1 - z^2} - 1\right)\right), \quad |z| \le 1, \quad \beta = 2.30\,w$$
-   Oversampling factor $\sigma = 2$ maps $N_d$ modes onto $n_{f,d} = \operatorname{pow2}(\ge \max(2 N_d, 2 w + 4))$. Exact 24-point Gauss-Legendre quadrature computes $\hat{\psi}(k)^{-1}$ on discrete modes (Type-1/2) and a continuous Chebyshev LUT for Type-3 post-deconvolution.
+   Oversampling factor $\sigma = 2$ maps $N_d$ modes onto $n_{f,d} = \operatorname{pow2}(\ge \max(2 N_d, 2 w + 4))$. Exact 32-point Gauss-Legendre quadrature computes $\hat{\psi}(k)^{-1}$ on discrete modes (Type-1/2) and a continuous Chebyshev LUT for Type-3 post-deconvolution.
 2. **Exact Adjointness:**
    Because Type-1 and Type-2 share identical discrete ES weights, identical fine-grid FFT lengths, and identical $\hat{\psi}(k)^{-1}$ scaling factors,
    $$\langle \mathcal{T}_1(c), f \rangle = \langle c, \mathcal{T}_2(f) \rangle$$

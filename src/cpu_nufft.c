@@ -182,14 +182,14 @@ bm_status bm_nufft_params_check(const bm_nufft_params *params,
     } else {
         if (params->type3_nf_x != 0u) {
             if (!nufft_is_pow2_u32(params->type3_nf_x) ||
-                params->type3_nf_x < 16u ||
+                params->type3_nf_x < 32u ||
                 params->type3_nf_x > BM_NUFFT_MAX_TYPE3_1D) {
                 return BM_ERR_RANGE;
             }
         }
         if (params->type3_nf_y != 0u) {
             if (!nufft_is_pow2_u32(params->type3_nf_y) ||
-                params->type3_nf_y < 16u ||
+                params->type3_nf_y < 32u ||
                 params->type3_nf_y > BM_NUFFT_MAX_TYPE3_2D) {
                 return BM_ERR_RANGE;
             }
@@ -2914,6 +2914,21 @@ typedef struct czt_batch_ctx {
     _Atomic int err;
 } czt_batch_ctx;
 
+static inline void nufft_atomic_record_err(_Atomic int *dst, bm_status st)
+{
+    if (st == BM_OK) return;
+    int cur = atomic_load_explicit(dst, memory_order_relaxed);
+    for (;;) {
+        if (cur == (int)BM_ERR_NONFINITE) return;
+        if (cur != (int)BM_OK && st != BM_ERR_NONFINITE) return;
+        if (atomic_compare_exchange_weak_explicit(
+                dst, &cur, (int)st, memory_order_relaxed,
+                memory_order_relaxed)) {
+            return;
+        }
+    }
+}
+
 static void czt_batch_worker(void *vctx, uint32_t tid)
 {
     czt_batch_ctx *ctx = (czt_batch_ctx *)vctx;
@@ -2937,7 +2952,7 @@ static void czt_batch_worker(void *vctx, uint32_t tid)
         float *ws = (float *)nufft_tls_acquire(
             (2u * g_str + 2u * r_str + 4u * c_str) * sizeof(float));
         if (ws == NULL) {
-            atomic_store(&ctx->err, (int)BM_ERR_MEMORY);
+            nufft_atomic_record_err(&ctx->err, BM_ERR_MEMORY);
             return;
         }
         float *gr = ws;
@@ -3105,7 +3120,7 @@ static void czt_batch_worker(void *vctx, uint32_t tid)
             }
         }
         if (!isfinite(vaddvq_f32(bad) + bad_sc)) {
-            atomic_store(&ctx->err, (int)BM_ERR_NONFINITE);
+            nufft_atomic_record_err(&ctx->err, BM_ERR_NONFINITE);
         }
         return;
     }
@@ -3113,7 +3128,7 @@ static void czt_batch_worker(void *vctx, uint32_t tid)
     const size_t str = (size_t)L + 32u;
     float *ws = (float *)nufft_tls_acquire(4u * str * sizeof(float));
     if (ws == NULL) {
-        atomic_store(&ctx->err, (int)BM_ERR_MEMORY);
+        nufft_atomic_record_err(&ctx->err, BM_ERR_MEMORY);
         return;
     }
     float *ar = ws, *ai = ws + str, *br = ws + 2u * str, *bi = ws + 3u * str;
@@ -3179,7 +3194,7 @@ static void czt_batch_worker(void *vctx, uint32_t tid)
         }
     }
     if (!isfinite(vaddvq_f32(bad) + bad_sc)) {
-        atomic_store(&ctx->err, (int)BM_ERR_NONFINITE);
+        nufft_atomic_record_err(&ctx->err, BM_ERR_NONFINITE);
     }
 }
 
@@ -4137,6 +4152,10 @@ static bm_status cpu_type3_common(uint32_t dim, const float *x, const float *y,
     if (pst != BM_OK) return pst;
     if (dim == 1u && params != NULL && params->type3_nf_y != 0u) {
         return BM_ERR_ARG;
+    }
+    if (dim == 2u && params != NULL &&
+        params->type3_nf_x > BM_NUFFT_MAX_TYPE3_2D) {
+        return BM_ERR_RANGE;
     }
     if (m > BM_NUFFT_MAX_POINTS || k > BM_NUFFT_MAX_POINTS ||
         batch > BM_NUFFT_MAX_BATCH) {
