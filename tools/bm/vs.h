@@ -1022,4 +1022,16 @@ bm_status vs_phylo_prepare(const vs_request *request, vs_pair *pair,
 bm_status vs_terrain_prepare(const vs_request *request, vs_pair *pair,
                              char *message, size_t message_size);
 
+// Whole-machine baremetal bulk electric power systems and transmission grid
+// simulation engine cases (HETERO CSR Y_bus assembly & Kirchhoff power
+// mismatch, HETERO batched Stott-Alsac FDLF / polar NR AC power flow, HETERO
+// Woodbury N-1 LODF/PTDF contingency screening, HETERO batched DC-OPF economic
+// dispatch & LMPs, HETERO single-CB multi-machine RK4 electromechanical swing
+// stability, and HETERO all-bus symmetrical-component 3-phase & SLG short-
+// circuit screening) raced against Apple MPSGraph (exL1/exL0/L1/L0 + .ev),
+// Accelerate ($NEWLAPACK / cblas_sgemm / cblas_cgemm / vForce), and zero-
+// malloc 10-core GCD baselines.
+bm_status vs_power_prepare(const vs_request *request, vs_pair *pair,
+                           char *message, size_t message_size);
+
 #endif

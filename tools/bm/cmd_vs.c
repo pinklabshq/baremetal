@@ -666,6 +666,13 @@ typedef struct vs_case {
 #define TERRAIN_FLOW_SIZES "256x256 512x512 1024x1024 2048x2048"
 #define TERRAIN_VIEW_SIZES "512x512x8 1024x1024x8 2048x2048x4 4096x4096x1"
 #define TERRAIN_PIP_SIZES "262144x256 524288x512 1048576x512 2097152x1024"
+#define POWER_YBUS_SIZES "256x1024 512x2048 1024x4096 2048x4096"
+#define POWER_ACPF_SIZES "256x30 512x57 1024x118 2048x118"
+#define POWER_CONT_SIZES "512x1024 1024x2048 2048x4096 4096x8192"
+#define POWER_DCOPF_SIZES "128x57 256x118 512x118 1024x118"
+#define POWER_SWING_SIZES                                                      \
+    "512x32x256 1024x32x256 1024x64x256 2048x64x256"
+#define POWER_SC_SIZES "512 1024 2048 4096"
 
 // One line per case. A case on another device brings its own prepare.
 static const vs_case cases[] = {
@@ -3782,6 +3789,43 @@ static const vs_case cases[] = {
      "fastest passing of zero-malloc 10-core GCD Morton-BVH and AABB PIP",
      "bm_gpu_terrain_pip_join_f32 (HETERO balanced BVH Metal + 10-core NEON)",
      TERRAIN_PIP_SIZES, "4096x32", vs_terrain_prepare},
+    // Whole-machine baremetal bulk electric power systems & transmission grid
+    // simulation engine (CSR Y_bus assembly & Kirchhoff mismatch, batched
+    // Stott-Alsac FDLF AC power flow, Woodbury N-1 LODF/PTDF contingency
+    // screening, batched DC-OPF & LMPs, single-CB multi-machine RK4 swing
+    // stability, and all-bus 3-phase & SLG symmetrical-component short-circuit
+    // screening) raced against Apple MPSGraph (exL1/exL0/L1/L0 + .ev),
+    // Accelerate ($NEWLAPACK / cblas / vForce), and zero-malloc 10-core GCD.
+    {"power.hetero.ybus_mismatch.f32",
+     "fastest passing of MPSGraph (exL1/exL0/L1/L0 + .ev), Accelerate vForce "
+     "+ 10-core GCD, and zero-malloc 10-core GCD",
+     "bm_gpu_power_ybus_mismatch_f32 (HETERO Metal + 10-core NEON CSR Y_bus)",
+     POWER_YBUS_SIZES, "32x128", vs_power_prepare},
+    {"power.hetero.acpf_batch.f32",
+     "fastest passing of Accelerate $NEWLAPACK/cblas + 10-core GCD and "
+     "zero-malloc 10-core GCD Stott-Alsac FDLF",
+     "bm_gpu_power_acpf_f32 (HETERO Metal simdgroup-MMA + 10-core NEON FDLF)",
+     POWER_ACPF_SIZES, "32x30", vs_power_prepare},
+    {"power.hetero.contingency_n1.f32",
+     "fastest passing of MPSGraph (exL1/exL0/L1/L0 + .ev), Accelerate "
+     "cblas_sgemm, and zero-malloc 10-core GCD Woodbury N-1",
+     "bm_gpu_power_contingency_n1_f32 (HETERO Metal TG-SRAM + 10-core NEON)",
+     POWER_CONT_SIZES, "64x128", vs_power_prepare},
+    {"power.hetero.dcopf_batch.f32",
+     "fastest passing of Accelerate $NEWLAPACK/cblas + 10-core GCD and "
+     "zero-malloc 10-core GCD ADMM DC-OPF",
+     "bm_gpu_power_dcopf_f32 (HETERO Metal simdgroup-MMA + 10-core NEON)",
+     POWER_DCOPF_SIZES, "32x30", vs_power_prepare},
+    {"power.hetero.transient_swing.f32",
+     "fastest passing of MPSGraph RK4 (exL1/exL0/L1/L0 + .ev), Accelerate "
+     "vForce + 10-core GCD, and zero-malloc 10-core GCD",
+     "bm_gpu_power_transient_swing_f32 (HETERO single-CB Metal + 10-core NEON)",
+     POWER_SWING_SIZES, "32x16x32", vs_power_prepare},
+    {"power.hetero.short_circuit.f32",
+     "fastest passing of MPSGraph (exL1/exL0/L1/L0 + .ev), Accelerate "
+     "cblas_cgemm + 10-core GCD, and zero-malloc 10-core GCD",
+     "bm_gpu_power_short_circuit_f32 (HETERO Metal + 10-core NEON Fortescue)",
+     POWER_SC_SIZES, "64", vs_power_prepare},
 };
 
 #define CASE_COUNT (sizeof cases / sizeof cases[0])
