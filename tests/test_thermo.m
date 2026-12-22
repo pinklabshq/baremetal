@@ -978,6 +978,52 @@ static void test_cpu_concurrency(void)
 }
 
 // ---------------------------------------------------------------------------
+// Non-HW Test 9: Audit Hardening (Overflow Output Guards & Optional NaN Parity)
+// ---------------------------------------------------------------------------
+
+static void test_cpu_audit_hardening(void)
+{
+    // 1. Transport overflow guard: huge T / tiny P overflows D_jk & D_{k,m} to Inf
+    const float mw[2] = {0.002f, 0.028f};
+    const float sig[2] = {3.0f, 3.5f};
+    const float eps[2] = {50.0f, 100.0f};
+    float T_big = 1e30f, P_tiny = 1e-30f;
+    float X2[2] = {0.5f, 0.5f}, gx2[2] = {1.0f, -1.0f};
+    float mu_o = 0.0f, lm_o = 0.0f, dkm_o[2], dij_o[4], flx_o[2];
+    bm_thermo_transport_params tp = {.batch = 1u, .n_species = 2u};
+    CHECK(bm_cpu_thermo_transport_f32(mw, sig, eps, NULL, &T_big, &P_tiny, X2,
+                                      gx2, &mu_o, &lm_o, dkm_o, dij_o, flx_o,
+                                      &tp, NULL) == BM_ERR_RANGE);
+
+    // 2. VLE overflow guard: extreme P/T overflows sqrtA / Bi
+    const float tc1[1] = {300.0f}, pc1[1] = {1e5f}, om1[1] = {0.1f};
+    float T_sm = 1e-25f, P_hi = 1e35f, z_one[1] = {1.0f};
+    float b_o = 0.0f, x_o = 0.0f, y_o = 0.0f;
+    bm_thermo_vle_params vp = {.batch = 1u, .n_comp = 1u};
+    CHECK(bm_cpu_thermo_vle_flash_f32(tc1, pc1, om1, NULL, &T_sm, &P_hi, z_one,
+                                      &b_o, &x_o, &y_o, NULL, NULL, NULL, &vp,
+                                      NULL) == BM_ERR_RANGE);
+
+    // 3. Radiosity E_ref overflow (huge T = 1e12 -> T^4 = Inf) AND non-CONV h_conv NaN
+    float vf2[4] = {0.0f, 1.0f, 1.0f, 0.0f}, a2[2] = {1.0f, 1.0f};
+    float e2[2] = {0.8f, 0.8f}, t_huge[2] = {1e12f, 1e12f};
+    float j2[2], q2[2], to2[2], g2[2];
+    bm_thermo_rad_params rp = {.batch = 1u, .n_surf = 2u,
+                               .flags = BM_THERMO_RAD_FLAG_SHARED_VF};
+    CHECK(bm_cpu_thermo_radiosity_f32(vf2, a2, e2, NULL, t_huge, NULL, NULL, j2,
+                                      q2, to2, g2, &rp, NULL) == BM_ERR_RANGE);
+
+    uint32_t bct_t[2] = {BM_THERMO_RAD_SPEC_T, BM_THERMO_RAD_SPEC_T};
+    float t_ok[2] = {800.0f, 400.0f}, hc_nan[2] = {NAN, 10.0f}, ti_ok[2] = {300.0f, 300.0f};
+    CHECK(bm_cpu_thermo_radiosity_f32(vf2, a2, e2, bct_t, t_ok, hc_nan, ti_ok,
+                                      j2, q2, to2, g2, &rp, NULL) == BM_ERR_NONFINITE);
+    // Simultaneous VF RANGE error + non-CONV h_conv NaN -> NONFINITE wins!
+    float vf_bad[4] = {-0.1f, 1.0f, 1.0f, 0.0f};
+    CHECK(bm_cpu_thermo_radiosity_f32(vf_bad, a2, e2, bct_t, t_ok, hc_nan, ti_ok,
+                                      j2, q2, to2, g2, &rp, NULL) == BM_ERR_NONFINITE);
+}
+
+// ---------------------------------------------------------------------------
 // Hardware Helpers (Shared/Private Buffers, Guard Canaries)
 // ---------------------------------------------------------------------------
 
@@ -2107,13 +2153,30 @@ static void *hw_conc_worker(void *varg)
     return NULL;
 }
 
+typedef struct hw_split_race_arg {
+    bm_gpu_thermo *ctx;
+    int iters;
+} hw_split_race_arg;
+
+static void *hw_split_mutator(void *varg)
+{
+    hw_split_race_arg *a = (hw_split_race_arg *)varg;
+    const float vals[4] = {0.0f, 0.25f, 0.75f, 0.50f};
+    for (int i = 0; i < a->iters; i++) {
+        CHECK(bm_gpu_thermo_set_split(a->ctx, vals[i & 3]) == BM_OK);
+    }
+    return NULL;
+}
+
 static void test_hw_concurrency(id<MTLDevice> dev, id<MTLCommandQueue> q)
 {
     bm_gpu_thermo *het = NULL;
     CHECK(bm_gpu_thermo_create((__bridge void *)dev, (__bridge void *)q,
                                BM_THERMO_HETERO, &het, NULL, 0) == BM_OK);
-    pthread_t th[4];
+    pthread_t th[4], mut;
     hw_conc_arg args[4];
+    hw_split_race_arg sarg = {.ctx = het, .iters = 64};
+    CHECK(pthread_create(&mut, NULL, hw_split_mutator, &sarg) == 0);
     for (int i = 0; i < 4; i++) {
         args[i].dev = dev;
         args[i].ctx = het;
@@ -2121,7 +2184,121 @@ static void test_hw_concurrency(id<MTLDevice> dev, id<MTLCommandQueue> q)
         CHECK(pthread_create(&th[i], NULL, hw_conc_worker, &args[i]) == 0);
     }
     for (int i = 0; i < 4; i++) pthread_join(th[i], NULL);
+    pthread_join(mut, NULL);
+    CHECK(bm_gpu_thermo_set_split(het, 0.0f) == BM_OK);
     bm_gpu_thermo_free(het);
+}
+
+// ---------------------------------------------------------------------------
+// HW Test 6: Audit Hardening — Radiosity N=160 (sg256) & N=270 (blocked LU),
+//            GPU Overflow Guards, and Optional h_conv/t_inf NONFINITE Parity
+// ---------------------------------------------------------------------------
+
+static void test_hw_audit_hardening(id<MTLDevice> dev, id<MTLCommandQueue> q)
+{
+    bm_gpu_thermo *c_cpu = NULL, *c_gpu = NULL;
+    CHECK(bm_gpu_thermo_create((__bridge void *)dev, (__bridge void *)q,
+                               BM_THERMO_CPU, &c_cpu, NULL, 0) == BM_OK);
+    CHECK(bm_gpu_thermo_create((__bridge void *)dev, (__bridge void *)q,
+                               BM_THERMO_GPU, &c_gpu, NULL, 0) == BM_OK);
+
+    // 1. Radiosity CPU == GPU parity on N=160 (th_rad_solve_sg256) and
+    //    N=270 (th_rad_solve_blocked, non-multiple-of-16!), both linear & conv BCs
+    const uint32_t Ns[2] = {160u, 270u};
+    uint64_t rng = 0x172A0D17ull;
+    for (int ni = 0; ni < 2; ni++) {
+        const uint32_t N = Ns[ni], B = 4u;
+        id<MTLBuffer> vf_b = alloc_sh(dev, (size_t)N * N * 4u);
+        id<MTLBuffer> ar_b = alloc_sh(dev, (size_t)B * N * 4u);
+        id<MTLBuffer> ep_b = alloc_sh(dev, (size_t)B * N * 4u);
+        id<MTLBuffer> bt_b = alloc_sh(dev, (size_t)B * N * 4u);
+        id<MTLBuffer> bv_b = alloc_sh(dev, (size_t)B * N * 4u);
+        id<MTLBuffer> hc_b = alloc_sh(dev, (size_t)B * N * 4u);
+        id<MTLBuffer> ti_b = alloc_sh(dev, (size_t)B * N * 4u);
+        id<MTLBuffer> jo_b = alloc_sh(dev, (size_t)B * N * 4u);
+        id<MTLBuffer> qo_b = alloc_sh(dev, (size_t)B * N * 4u);
+        id<MTLBuffer> to_b = alloc_sh(dev, (size_t)B * N * 4u);
+        id<MTLBuffer> go_b = alloc_sh(dev, (size_t)B * N * 4u);
+        float *arp = ar_b.contents, *epp = ep_b.contents, *bvp = bv_b.contents;
+        float *hcp = hc_b.contents, *tip = ti_b.contents;
+        uint32_t *btp = bt_b.contents;
+        for (uint32_t i = 0u; i < N; i++) arp[i] = 0.5f + 2.0f * rng_u01(&rng);
+        fill_closed_vf(N, arp, vf_b.contents, &rng);
+        for (uint32_t b = 0u; b < B; b++) {
+            for (uint32_t i = 0u; i < N; i++) {
+                arp[(size_t)b * N + i] = arp[i];
+                epp[(size_t)b * N + i] = 0.35f + 0.60f * rng_u01(&rng);
+                hcp[(size_t)b * N + i] = 12.0f + 25.0f * rng_u01(&rng);
+                tip[(size_t)b * N + i] = 350.0f + 80.0f * rng_u01(&rng);
+                uint32_t bt = (b < 2u) ? (i % 2u) : (i % 3u);
+                btp[(size_t)b * N + i] = bt;
+                if (bt == 0u) bvp[(size_t)b * N + i] = 450.0f + 500.0f * rng_u01(&rng);
+                else if (bt == 1u) bvp[(size_t)b * N + i] = 0.0f;
+                else bvp[(size_t)b * N + i] = 1200.0f * rng_u01(&rng);
+            }
+        }
+        bm_thermo_rad_params rp = {.batch = B, .n_surf = N, .max_iters = 40u,
+                                   .tol = 1e-5f,
+                                   .flags = BM_THERMO_RAD_FLAG_SHARED_VF};
+        float *ref_j = (float *)malloc((size_t)B * N * 4u);
+        float *ref_q = (float *)malloc((size_t)B * N * 4u);
+        float *ref_t = (float *)malloc((size_t)B * N * 4u);
+        CHECK(bm_gpu_thermo_radiosity_f32(
+                  c_cpu, mk_buf(vf_b, 0), mk_buf(ar_b, 0), mk_buf(ep_b, 0),
+                  mk_buf(bt_b, 0), mk_buf(bv_b, 0), mk_buf(hc_b, 0), mk_buf(ti_b, 0),
+                  mk_buf(jo_b, 0), mk_buf(qo_b, 0), mk_buf(to_b, 0), mk_buf(go_b, 0),
+                  &rp, NULL) == BM_OK);
+        memcpy(ref_j, jo_b.contents, (size_t)B * N * 4u);
+        memcpy(ref_q, qo_b.contents, (size_t)B * N * 4u);
+        memcpy(ref_t, to_b.contents, (size_t)B * N * 4u);
+        memset(jo_b.contents, 0, (size_t)B * N * 4u);
+        memset(qo_b.contents, 0, (size_t)B * N * 4u);
+        memset(to_b.contents, 0, (size_t)B * N * 4u);
+        CHECK(bm_gpu_thermo_radiosity_f32(
+                  c_gpu, mk_buf(vf_b, 0), mk_buf(ar_b, 0), mk_buf(ep_b, 0),
+                  mk_buf(bt_b, 0), mk_buf(bv_b, 0), mk_buf(hc_b, 0), mk_buf(ti_b, 0),
+                  mk_buf(jo_b, 0), mk_buf(qo_b, 0), mk_buf(to_b, 0), mk_buf(go_b, 0),
+                  &rp, NULL) == BM_OK);
+        const float *gj = jo_b.contents, *gq = qo_b.contents, *gt = to_b.contents;
+        for (size_t i = 0u; i < (size_t)B * N; i++) {
+            CHECK_NEAR(gj[i], ref_j[i], 1e-3 * (fabs(ref_j[i]) + 1.0));
+            CHECK_NEAR(gq[i], ref_q[i], 1e-3 * (fabs(ref_q[i]) + 1e-2 * fabs(ref_j[i]) + 1.0));
+            CHECK_NEAR(gt[i], ref_t[i], 1e-3 * (fabs(ref_t[i]) + 1.0));
+        }
+        // Non-CONV h_conv NaN + negative VF -> NONFINITE wins on GPU too!
+        ((float *)vf_b.contents)[0] = -0.1f;
+        for (size_t i = 0u; i < (size_t)B * N; i++) btp[i] = BM_THERMO_RAD_SPEC_T;
+        hcp[0] = NAN;
+        CHECK(bm_gpu_thermo_radiosity_f32(
+                  c_gpu, mk_buf(vf_b, 0), mk_buf(ar_b, 0), mk_buf(ep_b, 0),
+                  mk_buf(bt_b, 0), mk_buf(bv_b, 0), mk_buf(hc_b, 0), mk_buf(ti_b, 0),
+                  mk_buf(jo_b, 0), mk_buf(qo_b, 0), mk_buf(to_b, 0), mk_buf(go_b, 0),
+                  &rp, NULL) == BM_ERR_NONFINITE);
+        free(ref_j);
+        free(ref_q);
+        free(ref_t);
+    }
+
+    // 2. GPU overflow guards: transport huge T/tiny P & radiosity huge T_ref
+    {
+        id<MTLBuffer> mw_b = alloc_sh(dev, 8u), sg_b = alloc_sh(dev, 8u), ep_b = alloc_sh(dev, 8u);
+        id<MTLBuffer> tp_b = alloc_sh(dev, 4u), pr_b = alloc_sh(dev, 4u), xm_b = alloc_sh(dev, 8u);
+        id<MTLBuffer> mu_b = alloc_sh(dev, 4u), lm_b = alloc_sh(dev, 4u), dk_b = alloc_sh(dev, 8u);
+        ((float *)mw_b.contents)[0] = 0.002f; ((float *)mw_b.contents)[1] = 0.028f;
+        ((float *)sg_b.contents)[0] = 3.0f;   ((float *)sg_b.contents)[1] = 3.5f;
+        ((float *)ep_b.contents)[0] = 50.0f;  ((float *)ep_b.contents)[1] = 100.0f;
+        ((float *)tp_b.contents)[0] = 1e30f;  ((float *)pr_b.contents)[0] = 1e-30f;
+        ((float *)xm_b.contents)[0] = 0.5f;   ((float *)xm_b.contents)[1] = 0.5f;
+        bm_thermo_transport_params tpar = {.batch = 1u, .n_species = 2u};
+        CHECK(bm_gpu_thermo_transport_f32(
+                  c_gpu, mk_buf(mw_b, 0), mk_buf(sg_b, 0), mk_buf(ep_b, 0),
+                  null_buf(), mk_buf(tp_b, 0), mk_buf(pr_b, 0), mk_buf(xm_b, 0),
+                  null_buf(), mk_buf(mu_b, 0), mk_buf(lm_b, 0), mk_buf(dk_b, 0),
+                  null_buf(), null_buf(), &tpar, NULL) == BM_ERR_RANGE);
+    }
+
+    bm_gpu_thermo_free(c_cpu);
+    bm_gpu_thermo_free(c_gpu);
 }
 
 int main(int argc, char **argv)
@@ -2140,6 +2317,7 @@ int main(int argc, char **argv)
             test_hw_single_cb_off4_and_inflight(dev, q);
             test_hw_hetero_splits_and_recal(dev, q);
             test_hw_concurrency(dev, q);
+            test_hw_audit_hardening(dev, q);
         } else {
             test_param_checks();
             test_cpu_vle();
@@ -2149,6 +2327,7 @@ int main(int argc, char **argv)
             test_cpu_gibbs();
             test_cpu_radiosity();
             test_cpu_concurrency();
+            test_cpu_audit_hardening();
         }
     }
     if (g_failures > 0) {

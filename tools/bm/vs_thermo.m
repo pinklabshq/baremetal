@@ -1182,7 +1182,7 @@ static void thvs_chem_base_run(thvs_state *st, int use_vforce)
     float *wdot = (float *)st->bout_b[0].contents;
     const uint32_t nthr = THVS_CPU_THREADS;
     float *ws_all = (float *)st->base_ws;
-    const size_t thr_stride = 256u;
+    const size_t thr_stride = 512u;
 
     dispatch_apply((size_t)nthr,
                    dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0),
@@ -1190,7 +1190,7 @@ static void thvs_chem_base_run(thvs_state *st, int use_vforce)
                        uint32_t b0 = (uint32_t)((size_t)B * tid / nthr);
                        uint32_t b1 = (uint32_t)((size_t)B * (tid + 1u) / nthr);
                        float *vf_in = ws_all + tid * thr_stride;
-                       float *vf_out = vf_in + 128u;
+                       float *vf_out = vf_in + 256u;
                        double inv_mw[32];
                        for (uint32_t k = 0u; k < K; k++) inv_mw[k] = 1.0 / (double)mw[k];
                        for (uint32_t b = b0; b < b1; b++) {
@@ -2462,13 +2462,14 @@ bm_status vs_thermo_prepare(const vs_request *request, vs_pair *pair,
             const uint32_t K = (uint32_t)request->dims[1];
             const uint32_t R = (uint32_t)request->dims[2];
             if (K < 2u || K > BM_THERMO_MAX_SPECIES || R < 1u || R > BM_THERMO_MAX_RXNS || B > 2000000u) {
-                snprintf(message, message_size, "chem_rates requires 2<=K<=32, 1<=R<=128, B<=2M");
+                snprintf(message, message_size, "chem_rates requires 2<=K<=32, 1<=R<=256, B<=2M");
                 thvs_state_free(st);
                 return BM_ERR_ARG;
             }
             const size_t bk4 = (size_t)B * K * 4u, b4 = (size_t)B * 4u;
-            const size_t rk4 = (size_t)R * K * 4u, ws_b = (size_t)THVS_CPU_THREADS * 256u * 4u;
-            const size_t ram = 2u * (2u * b4 + 2u * bk4 + 3u * rk4 + K * 64u + R * 64u) + ws_b + bk4;
+            const size_t br4 = (size_t)B * R * 4u;
+            const size_t rk4 = (size_t)R * K * 4u, ws_b = (size_t)THVS_CPU_THREADS * 512u * 4u;
+            const size_t ram = 2u * (2u * b4 + 2u * bk4 + 3u * rk4 + K * 64u + R * 64u) + ws_b + bk4 + 8u * br4;
             if (ram > THVS_MAX_RAM_BYTES) {
                 snprintf(message, message_size, "chem_rates exceeds 6 GiB RAM cap");
                 thvs_state_free(st);
@@ -2750,8 +2751,9 @@ bm_status vs_thermo_prepare(const vs_request *request, vs_pair *pair,
                 return BM_ERR_ARG;
             }
             const size_t bn4 = (size_t)B * N * 4u, nn4 = (size_t)N * N * 4u;
+            const size_t ld = ((size_t)N + 15u) & ~(size_t)15u;
             const size_t ws_b = (size_t)THVS_CPU_THREADS * ((size_t)N * N + 4u * (size_t)N) * 4u;
-            const size_t ram = 2u * (nn4 + 7u * bn4) + ws_b + 3u * bn4 + (size_t)B * (size_t)N * (size_t)N * 4u;
+            const size_t ram = 2u * (nn4 + 7u * bn4) + ws_b + 3u * bn4 + (size_t)B * ld * ld * 4u;
             if (ram > THVS_MAX_RAM_BYTES) {
                 snprintf(message, message_size, "radiosity exceeds 6 GiB RAM cap");
                 thvs_state_free(st);

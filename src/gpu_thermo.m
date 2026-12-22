@@ -757,6 +757,7 @@ static NSString *th_metal_source_part1(void)
         "        float ai = oma * (Pr / (Tr * Tr)) * (rt * rt);\n"
         "        sqrtA[i] = sqrt(ai > 0.0f ? ai : 0.0f);\n"
         "        Bi[i] = omb * (Pr / Tr);\n"
+        "        if (!isfinite(sqrtA[i]) || !isfinite(Bi[i])) { set_st(st, ST_RANGE); return; }\n"
         "        float lk = clamp(log(pci / P) + 5.373f * (1.0f + s_om[i]) * (1.0f - tci / T), -30.0f, 30.0f);\n"
         "        K[i] = exp(lk);\n"
         "    }\n"
@@ -770,6 +771,7 @@ static NSString *th_metal_source_part1(void)
         "        float g0 = 0.0f;\n"
         "        for (uint i = 0u; i < C; i++) g0 = fma(z[i], K[i] - 1.0f, g0);\n"
         "        float beta = (fabs(Zv - Zl) > 1e-5f) ? 0.5f : ((g0 > 0.0f) ? 1.0f : 0.0f);\n"
+        "        if (!isfinite(beta) || !isfinite(Zl) || !isfinite(Zv)) set_st(st, ST_RANGE);\n"
         "        beta_out[b] = beta;\n"
         "        for (uint i = 0u; i < C; i++) { x_out[base + i] = z[i]; y_out[base + i] = z[i]; }\n"
         "        if (p.has_zl != 0u) z_l_out[b] = Zl;\n"
@@ -797,6 +799,7 @@ static NSString *th_metal_source_part1(void)
         "    }\n"
         "    if (!unstable) {\n"
         "        float beta = (g0_w <= 0.0f) ? 0.0f : 1.0f;\n"
+        "        if (!isfinite(beta) || !isfinite(Zz)) set_st(st, ST_RANGE);\n"
         "        beta_out[b] = beta;\n"
         "        for (uint i = 0u; i < C; i++) { x_out[base + i] = z[i]; y_out[base + i] = z[i]; }\n"
         "        if (p.has_zl != 0u) z_l_out[b] = Zz;\n"
@@ -888,8 +891,13 @@ static NSString *th_metal_source_part1(void)
         "            }\n"
         "        }\n"
         "    }\n"
+        "    uint out_rf = (!isfinite(beta) || !isfinite(Zl) || !isfinite(Zv) || !isfinite(ferr)) ? ST_RANGE : 0u;\n"
         "    beta_out[b] = beta;\n"
-        "    for (uint i = 0u; i < C; i++) { x_out[base + i] = x[i]; y_out[base + i] = y[i]; }\n"
+        "    for (uint i = 0u; i < C; i++) {\n"
+        "        if (!isfinite(x[i]) || !isfinite(y[i])) out_rf |= ST_RANGE;\n"
+        "        x_out[base + i] = x[i]; y_out[base + i] = y[i];\n"
+        "    }\n"
+        "    if (out_rf != 0u) set_st(st, out_rf);\n"
         "    if (p.has_zl != 0u) z_l_out[b] = Zl;\n"
         "    if (p.has_zv != 0u) z_v_out[b] = Zv;\n"
         "    if (p.has_ferr != 0u) fug_err_out[b] = ferr;\n"
@@ -1154,10 +1162,10 @@ static NSString *th_metal_source_part2(void)
         "        float cp, h, s, g, dcp;\n"
         "        eval_nasa7_tg(s_nasa + k * 15u, T, cp, h, s, g, dcp);\n"
         "        g_rt[k] = g;\n"
-        "        if (p.has_cp != 0u) cp_out[bk + k] = cp;\n"
-        "        if (p.has_h != 0u) h_out[bk + k] = h;\n"
-        "        if (p.has_s != 0u) s_out[bk + k] = s;\n"
-        "        if (p.has_g != 0u) g_out[bk + k] = g;\n"
+        "        if (p.has_cp != 0u) { if (!isfinite(cp)) set_st(st, ST_RANGE); cp_out[bk + k] = cp; }\n"
+        "        if (p.has_h != 0u) { if (!isfinite(h)) set_st(st, ST_RANGE); h_out[bk + k] = h; }\n"
+        "        if (p.has_s != 0u) { if (!isfinite(s)) set_st(st, ST_RANGE); s_out[bk + k] = s; }\n"
+        "        if (p.has_g != 0u) { if (!isfinite(g)) set_st(st, ST_RANGE); g_out[bk + k] = g; }\n"
         "        wdot[k] = 0.0f;\n"
         "    }\n"
         "    float ln_cref = log(p.p_ref / (RU_F * T));\n"
@@ -1825,12 +1833,13 @@ static NSString *th_metal_source_part2(void)
         "    out_rf = simd_or(out_rf);\n"
         "    if (sgl == 0u) {\n"
         "        float P_fin = (p.const_v != 0u) ? (rho0 * RU_F * Tf_fin * swf) : Pf;\n"
-        "        if (!isfinite(Tf_fin) || !isfinite(P_fin)) out_rf |= ST_RANGE;\n"
+        "        float herr = fabs(Ef - E0) / (fabs(E0) + 1e3f);\n"
+        "        if (!isfinite(Tf_fin) || !isfinite(P_fin) || (p.has_herr != 0u && !isfinite(herr))) out_rf |= ST_RANGE;\n"
         "        if (out_rf != 0u) set_st(st, out_rf);\n"
         "        max_it(st, steps_done);\n"
         "        temp_out[b] = Tf_fin;\n"
         "        if (p.has_pout != 0u) pres_out[b] = P_fin;\n"
-        "        if (p.has_herr != 0u) h_err_out[b] = fabs(Ef - E0) / (fabs(E0) + 1e3f);\n"
+        "        if (p.has_herr != 0u) h_err_out[b] = herr;\n"
         "    }\n"
         "}\n"
         "\n"
@@ -2030,11 +2039,13 @@ static NSString *th_metal_source_part3(void)
         "    float d_diag[KMAX], den_km[KMAX], num_km[KMAX];\n"
         "    for (uint k = 0u; k < K; k++) { den_km[k] = 0.0f; num_km[k] = 0.0f; d_diag[k] = 1.0f; }\n"
         "    uint bkk = b * KK;\n"
+        "    uint out_rf = 0u;\n"
         "    for (uint j = 0u; j < K; j++) {\n"
         "        for (uint k = j; k < K; k++) {\n"
         "            uint idx = j * K + k;\n"
         "            float om11 = omega11_g(T * s_pr[0u * KK + idx]);\n"
         "            float djk = (s_pr[1u * KK + idx] * T32_P) / om11;\n"
+        "            if (!isfinite(djk) || !(djk > 0.0f)) out_rf |= ST_RANGE;\n"
         "            if (p.has_dij != 0u) {\n"
         "                dij_out[bkk + idx] = djk;\n"
         "                dij_out[bkk + k * K + j] = djk;\n"
@@ -2052,6 +2063,7 @@ static NSString *th_metal_source_part3(void)
         "    float dkm[KMAX];\n"
         "    for (uint k = 0u; k < K; k++) {\n"
         "        float v = (den_km[k] > 0.0f && num_km[k] > 0.0f) ? (num_km[k] / (Wbar * den_km[k])) : d_diag[k];\n"
+        "        if (!isfinite(v) || !(v > 0.0f)) out_rf |= ST_RANGE;\n"
         "        dkm[k] = v; dkm_out[bk + k] = v;\n"
         "    }\n"
         "    if (p.has_flux != 0u && p.has_gx != 0u) {\n"
@@ -2061,11 +2073,16 @@ static NSString *th_metal_source_part3(void)
         "            jraw[k] = -rho * (s_mw[k] / Wbar) * dkm[k] * gx[k];\n"
         "            jsum += jraw[k];\n"
         "        }\n"
-        "        for (uint k = 0u; k < K; k++) flux_out[bk + k] = fma(-Y[k], jsum, jraw[k]);\n"
+        "        for (uint k = 0u; k < K; k++) {\n"
+        "            float fk = fma(-Y[k], jsum, jraw[k]);\n"
+        "            if (!isfinite(fk)) out_rf |= ST_RANGE;\n"
+        "            flux_out[bk + k] = fk;\n"
+        "        }\n"
         "    }\n"
         "    if (!isfinite(mu_mix) || !isfinite(lam_mix) || !(mu_mix > 0.0f) || !(lam_mix > 0.0f)) {\n"
-        "        set_st(st, ST_RANGE);\n"
+        "        out_rf |= ST_RANGE;\n"
         "    }\n"
+        "    if (out_rf != 0u) set_st(st, out_rf);\n"
         "    mu_out[b] = mu_mix;\n"
         "    lam_out[b] = lam_mix;\n"
         "}\n"
@@ -2477,9 +2494,10 @@ static NSString *th_metal_source_part3(void)
         "        }\n"
         "    }\n"
         "    g_tmp[b - p.b_start] = G_tot;\n"
+        "    if (!isfinite(T) || !isfinite(G_tot)) set_st(st, ST_RANGE);\n"
         "    if (p.has_tout != 0u) temp_out[b] = T;\n"
         "    if (p.has_gout != 0u) gibbs_out[b] = G_tot;\n"
-        "    if (p.has_pi != 0u) { for (uint e = 0u; e < E; e++) pi_out[be_off + e] = pi_last[e]; }\n"
+        "    if (p.has_pi != 0u) { for (uint e = 0u; e < E; e++) { if (!isfinite(pi_last[e])) set_st(st, ST_RANGE); pi_out[be_off + e] = pi_last[e]; } }\n"
         "    if (p.has_it != 0u) iters_out[b] = it_used;\n"
         "}\n"
         "\n"
@@ -2755,9 +2773,10 @@ static NSString *th_metal_source_part3(void)
         "        }\n"
         "    }\n"
         "    g_tmp[b - p.b_start] = G_tot;\n"
+        "    if (!isfinite(T) || !isfinite(G_tot)) set_st(st, ST_RANGE);\n"
         "    if (p.has_tout != 0u) temp_out[b] = T;\n"
         "    if (p.has_gout != 0u) gibbs_out[b] = G_tot;\n"
-        "    if (p.has_pi != 0u) { for (uint e = 0u; e < E; e++) pi_out[be_off + e] = pi_last[e]; }\n"
+        "    if (p.has_pi != 0u) { for (uint e = 0u; e < E; e++) { if (!isfinite(pi_last[e])) set_st(st, ST_RANGE); pi_out[be_off + e] = pi_last[e]; } }\n"
         "    if (p.has_it != 0u) iters_out[b] = it_used;\n"
         "}\n"
         "\n"
@@ -2903,6 +2922,8 @@ static NSString *th_metal_source_part3(void)
         "        float a = area[bn + i], e = eps_g[bn + i], bv = bcv_g[bn + i];\n"
         "        if (!isfinite(a) || !isfinite(e) || !isfinite(bv)) lf |= ST_NONFINITE;\n"
         "        else if (!(a > 0.0f) || !(e > 0.0f) || e > 1.0f) lf |= ST_RANGE;\n"
+        "        if (p.has_hc != 0u && !isfinite(hc_g[bn + i])) lf |= ST_NONFINITE;\n"
+        "        if (p.has_tinf != 0u && !isfinite(ti_g[bn + i])) lf |= ST_NONFINITE;\n"
         "        uint bt = (p.has_bct != 0u) ? bct_g[bn + i] : 0u;\n"
         "        if (bt > 2u) lf |= ST_RANGE;\n"
         "        else if (bt == 0u) {\n"
@@ -2940,6 +2961,7 @@ static NSString *th_metal_source_part3(void)
         "\n"
         "    const float T_ref = tg_tref;\n"
         "    const float E_ref = SIGMA_F * (T_ref * T_ref) * (T_ref * T_ref);\n"
+        "    if (!isfinite(E_ref) || !(E_ref > 0.0f)) { if (tid == 0u) set_st(st, ST_RANGE); return; }\n"
         "    const bool has_conv = (tg_has_conv != 0u);\n"
         "\n"
         "    if (!has_conv) {\n"
@@ -3179,7 +3201,7 @@ static NSString *th_metal_source_part3(void)
         "            if (!(rq > 0.0f)) { set_st(st, ST_RANGE); tp = 0.0f; }\n"
         "            else tp = T_ref * solve_conv_quartic_g(ei, ht, rq, tau_s[i]);\n"
         "        }\n"
-        "        if (!isfinite(jp) || !isfinite(qp) || !isfinite(tp)) set_st(st, ST_RANGE);\n"
+        "        if (!isfinite(jp) || !isfinite(qp) || !isfinite(tp) || (p.has_gout != 0u && !isfinite(gp))) set_st(st, ST_RANGE);\n"
         "        j_out[bn + i] = jp; q_out[bn + i] = qp; t_out[bn + i] = tp;\n"
         "        if (p.has_gout != 0u) g_out[bn + i] = gp;\n"
         "    }\n"
@@ -3226,17 +3248,17 @@ static NSString *th_metal_source_part3(void)
         "                for (uint j = tid; j < N; j += tgs) {\n"
         "                    float tmp = M[k * ld + j]; M[k * ld + j] = M[pr * ld + j]; M[pr * ld + j] = tmp;\n"
         "                }\n"
-        "                threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "                threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);\n"
         "            }\n"
-        "            float inv_akk = 1.0f / M[k * ld + k];\n"
+        "            float akk = M[k * ld + k];\n"
         "            for (uint i = k + 1u + tid; i < N; i += tgs) {\n"
-        "                float fac = M[i * ld + k] * inv_akk;\n"
+        "                float fac = M[i * ld + k] / akk;\n"
         "                M[i * ld + k] = fac;\n"
         "                for (uint j = k + 1u; j < k1; j++) {\n"
         "                    M[i * ld + j] = fma(-fac, M[k * ld + j], M[i * ld + j]);\n"
         "                }\n"
         "            }\n"
-        "            threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "            threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);\n"
         "        }\n"
         "        if (k1 >= N) break;\n"
         "        // Stage L11 into TG SRAM and solve L11 * U12 = A12 column-parallel (0 inner barriers!)\n"
@@ -3245,7 +3267,7 @@ static NSString *th_metal_source_part3(void)
         "            uint rr = q / bp, cc = q % bp;\n"
         "            s_L11[rr * 16u + cc] = (cc < rr) ? M[(k0 + rr) * ld + (k0 + cc)] : 0.0f;\n"
         "        }\n"
-        "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "        threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);\n"
         "        for (uint j = k1 + tid; j < N; j += tgs) {\n"
         "            float col_u[16];\n"
         "            for (uint r = 0u; r < bp; r++) {\n"
@@ -3255,7 +3277,7 @@ static NSString *th_metal_source_part3(void)
         "                M[(k0 + r) * ld + j] = v;\n"
         "            }\n"
         "        }\n"
-        "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "        threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);\n"
         "        // Trailing GEMM A22 -= L21 * U12 via hardware simdgroup_float8x8\n"
         "        uint rem_blks = (ld - k1) >> 4u;\n"
         "        uint n_tiles = rem_blks * rem_blks;\n"
@@ -3297,7 +3319,7 @@ static NSString *th_metal_source_part3(void)
         "            simdgroup_store(a11, M + (r0 + 8u) * ld + (c0 + 8u), ld);\n"
         "            simdgroup_barrier(mem_flags::mem_threadgroup);\n"
         "        }\n"
-        "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "        threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);\n"
         "    }\n"
         "    return true;\n"
         "}\n"
@@ -3326,7 +3348,7 @@ static NSString *th_metal_source_part3(void)
         "            simdgroup_barrier(mem_flags::mem_threadgroup);\n"
         "        }\n"
         "    }\n"
-        "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "    threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);\n"
         "}\n"
         "\n"
         "kernel void th_rad_solve_blocked(\n"
@@ -3371,6 +3393,8 @@ static NSString *th_metal_source_part3(void)
         "        float a = area[bn + i], e = eps_g[bn + i], bv = bcv_g[bn + i];\n"
         "        if (!isfinite(a) || !isfinite(e) || !isfinite(bv)) lf |= ST_NONFINITE;\n"
         "        else if (!(a > 0.0f) || !(e > 0.0f) || e > 1.0f) lf |= ST_RANGE;\n"
+        "        if (p.has_hc != 0u && !isfinite(hc_g[bn + i])) lf |= ST_NONFINITE;\n"
+        "        if (p.has_tinf != 0u && !isfinite(ti_g[bn + i])) lf |= ST_NONFINITE;\n"
         "        uint bt = (p.has_bct != 0u) ? bct_g[bn + i] : 0u;\n"
         "        if (bt > 2u) lf |= ST_RANGE;\n"
         "        else if (bt == 0u) {\n"
@@ -3408,6 +3432,7 @@ static NSString *th_metal_source_part3(void)
         "\n"
         "    const float T_ref = tg_tref;\n"
         "    const float E_ref = SIGMA_F * (T_ref * T_ref) * (T_ref * T_ref);\n"
+        "    if (!isfinite(E_ref) || !(E_ref > 0.0f)) { if (tid == 0u) set_st(st, ST_RANGE); return; }\n"
         "    const bool has_conv = (tg_has_conv != 0u);\n"
         "    const uint ld2 = ld * ld;\n"
         "\n"
@@ -3431,7 +3456,7 @@ static NSString *th_metal_source_part3(void)
         "                rhs_s[i] = bcv_g[bn + i] / E_ref;\n"
         "            }\n"
         "        }\n"
-        "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "        threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);\n"
         "        if (!rad_blocked_lu_sg(N, ld, M, piv_s, red_f, red_u, s_negL, s_L11, tid, tgs, sg_id, sgl)) {\n"
         "            if (tid == 0u) set_st(st, ST_RANGE);\n"
         "            return;\n"
@@ -3499,7 +3524,7 @@ static NSString *th_metal_source_part3(void)
         "                if (i < N && j < N) M[idx] = (i == j ? 1.0f : 0.0f) - rho_s[i] * Fb[i * N + j];\n"
         "                else M[idx] = (i == j) ? 1.0f : 0.0f;\n"
         "            }\n"
-        "            threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "            threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);\n"
         "            if (!rad_blocked_lu_sg(N, ld, M, piv_s, red_f, red_u, s_negL, s_L11, tid, tgs, sg_id, sgl)) {\n"
         "                if (tid == 0u) set_st(st, ST_RANGE);\n"
         "                return;\n"
@@ -3547,7 +3572,7 @@ static NSString *th_metal_source_part3(void)
         "            if (!(rq > 0.0f)) { set_st(st, ST_RANGE); tp = 0.0f; }\n"
         "            else tp = T_ref * solve_conv_quartic_g(ei, ht, rq, tau_s[i]);\n"
         "        }\n"
-        "        if (!isfinite(jp) || !isfinite(qp) || !isfinite(tp)) set_st(st, ST_RANGE);\n"
+        "        if (!isfinite(jp) || !isfinite(qp) || !isfinite(tp) || (p.has_gout != 0u && !isfinite(gp))) set_st(st, ST_RANGE);\n"
         "        j_out[bn + i] = jp; q_out[bn + i] = qp; t_out[bn + i] = tp;\n"
         "        if (p.has_gout != 0u) g_out[bn + i] = gp;\n"
         "    }\n"
@@ -3592,9 +3617,9 @@ static NSString *th_metal_source_part3(void)
         "                    s_P[pr * 16u + sgl] = t;\n"
         "                }\n"
         "                simdgroup_barrier(mem_flags::mem_threadgroup);\n"
-        "                float inv_akk = 1.0f / s_P[k * 16u + c];\n"
+        "                float akk = s_P[k * 16u + c];\n"
         "                for (uint i = k + 1u + sgl; i < N; i += 32u) {\n"
-        "                    float fac = s_P[i * 16u + c] * inv_akk;\n"
+        "                    float fac = s_P[i * 16u + c] / akk;\n"
         "                    s_P[i * 16u + c] = fac;\n"
         "                    for (uint j = c + 1u; j < bp; j++) {\n"
         "                        s_P[i * 16u + j] = fma(-fac, s_P[k * 16u + j], s_P[i * 16u + j]);\n"
@@ -3636,6 +3661,7 @@ static NSString *th_metal_source_part3(void)
         "                M[(k0 + r) * ld + j] = v;\n"
         "            }\n"
         "        }\n"
+        "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
         "        // Negate L21 in place in s_P[k1..ld-1]\n"
         "        for (uint q = tid; q < (ld - k1) * 16u; q += tgs) {\n"
         "            uint r = k1 + (q >> 4u), c = q & 15u;\n"
@@ -3719,6 +3745,8 @@ static NSString *th_metal_source_part3(void)
         "        float a = area[bn + i], e = eps_g[bn + i], bv = bcv_g[bn + i];\n"
         "        if (!isfinite(a) || !isfinite(e) || !isfinite(bv)) lf |= ST_NONFINITE;\n"
         "        else if (!(a > 0.0f) || !(e > 0.0f) || e > 1.0f) lf |= ST_RANGE;\n"
+        "        if (p.has_hc != 0u && !isfinite(hc_g[bn + i])) lf |= ST_NONFINITE;\n"
+        "        if (p.has_tinf != 0u && !isfinite(ti_g[bn + i])) lf |= ST_NONFINITE;\n"
         "        uint bt = (p.has_bct != 0u) ? bct_g[bn + i] : 0u;\n"
         "        if (bt > 2u) lf |= ST_RANGE;\n"
         "        else if (bt == 0u) {\n"
@@ -3754,6 +3782,7 @@ static NSString *th_metal_source_part3(void)
         "    const uint ac = red_u[1];\n"
         "    const float T_ref = red_f[0];\n"
         "    const float E_ref = SIGMA_F * (T_ref * T_ref) * (T_ref * T_ref);\n"
+        "    if (!isfinite(E_ref) || !(E_ref > 0.0f)) { if (tid == 0u) set_st(st, ST_RANGE); return; }\n"
         "    const uint ld2 = ld * ld;\n"
         "    if (ac == 0u) {\n"
         "        for (uint i = tid; i < N; i += tgs) {\n"
@@ -3883,7 +3912,7 @@ static NSString *th_metal_source_part3(void)
         "            if (!(rq > 0.0f)) { set_st(st, ST_RANGE); tp = 0.0f; }\n"
         "            else tp = T_ref * solve_conv_quartic_g(ei, ht, rq, tau_s[i]);\n"
         "        }\n"
-        "        if (!isfinite(jp) || !isfinite(qp) || !isfinite(tp)) set_st(st, ST_RANGE);\n"
+        "        if (!isfinite(jp) || !isfinite(qp) || !isfinite(tp) || (p.has_gout != 0u && !isfinite(gp))) set_st(st, ST_RANGE);\n"
         "        j_out[bn + i] = jp; q_out[bn + i] = qp; t_out[bn + i] = tp;\n"
         "        if (p.has_gout != 0u) g_out[bn + i] = gp;\n"
         "    }\n"
@@ -4314,12 +4343,15 @@ static th_hetero_track *hetero_find_locked(bm_gpu_thermo *ctx, uint32_t op,
 }
 
 static double hetero_choose_frac(bm_gpu_thermo *ctx, uint32_t op, uint64_t key,
-                                 double init_frac, int *is_probe_out)
+                                 double init_frac, int *is_probe_out,
+                                 int *force_int_out)
 {
     *is_probe_out = 0;
+    *force_int_out = 0;
     pthread_mutex_lock(&ctx->cal_lock);
     float ov = ctx->split_override;
     if (ov > 0.0f) {
+        *force_int_out = 1;
         pthread_mutex_unlock(&ctx->cal_lock);
         return (double)ov;
     }
@@ -4327,19 +4359,23 @@ static double hetero_choose_frac(bm_gpu_thermo *ctx, uint32_t op, uint64_t key,
     double f = tr->frac;
     if (tr->calls == 0u) {
         *is_probe_out = 1;
+        *force_int_out = 1;
         f = init_frac;
     } else if (tr->calls == 1u) {
         *is_probe_out = 2;
         f = 1.0;
     } else if (tr->calls == 2u && tr->gpu_alone_ns > 0.0 &&
-               tr->gpu_alone_ns < 1000000.0) {
+               tr->gpu_alone_ns < 1000000.0 &&
+               tr->cpu_rate >= 0.35 * tr->gpu_rate) {
         *is_probe_out = 2;
         f = 0.0;
     } else if (tr->calls < TH_HETERO_CAL_CALLS + 1u) {
         *is_probe_out = 1;
+        *force_int_out = 1;
         if (f <= 0.0 || f >= 1.0) f = init_frac;
     } else if (tr->recal != 0u) {
         *is_probe_out = 1;
+        *force_int_out = 1;
         if (f <= 0.0) f = TH_HETERO_MIN_FRAC;
         else if (f >= 1.0) f = init_frac;
     } else if (tr->calls == TH_HETERO_ALONE_TICK) {
@@ -4428,11 +4464,11 @@ static void hetero_record(bm_gpu_thermo *ctx, uint32_t op, uint64_t key,
         if (nf < TH_HETERO_MIN_FRAC) nf = 0.0;
         else if (nf > TH_HETERO_MAX_FRAC) nf = 1.0;
         if (tr->gpu_alone_ns > 0.0 && nf >= 0.70 &&
-            wall_ns > tr->gpu_alone_ns * 1.02) {
+            wall_ns > tr->gpu_alone_ns * 1.02 &&
+            (tr->cpu_alone_ns <= 0.0 || tr->gpu_alone_ns < tr->cpu_alone_ns)) {
             nf = 1.0;
         }
-        if (tr->cpu_alone_ns > 0.0 && tr->gpu_rate < 0.25 * tr->cpu_rate &&
-            wall_ns > tr->cpu_alone_ns * 1.05 &&
+        if (tr->cpu_alone_ns > 0.0 && wall_ns > tr->cpu_alone_ns * 1.02 &&
             (tr->gpu_alone_ns <= 0.0 || tr->cpu_alone_ns <= tr->gpu_alone_ns)) {
             nf = 0.0;
         }
@@ -5866,10 +5902,10 @@ bm_status bm_gpu_thermo_vle_flash_f32(
         uint32_t split = B;
         int is_probe = 0;
         if (eff == BM_THERMO_HETERO) {
-            double frac = hetero_choose_frac(ctx, THOP_VLE, key, 0.85, &is_probe);
+            int force_int = 0;
+            double frac = hetero_choose_frac(ctx, THOP_VLE, key, 0.85, &is_probe, &force_int);
             uint64_t step = lcm_u64(cacheline_step_u64(4ull),
                                     cacheline_step_u64((uint64_t)C * 4ull));
-            int force_int = (is_probe == 1) || (ctx->split_override > 0.0f);
             split = choose_aligned_split(B, frac, step, force_int);
         }
 
@@ -6047,10 +6083,10 @@ bm_status bm_gpu_thermo_chem_rates_f32(
         uint32_t split = B;
         int is_probe = 0;
         if (eff == BM_THERMO_HETERO) {
-            double frac = hetero_choose_frac(ctx, THOP_CHEM, key, 0.85, &is_probe);
+            int force_int = 0;
+            double frac = hetero_choose_frac(ctx, THOP_CHEM, key, 0.85, &is_probe, &force_int);
             uint64_t step = cacheline_step_u64((uint64_t)K * 4ull);
             if (qdot_out.buf != NULL) step = lcm_u64(step, cacheline_step_u64((uint64_t)R * 4ull));
-            int force_int = (is_probe == 1) || (ctx->split_override > 0.0f);
             split = choose_aligned_split(B, frac, step, force_int);
         }
 
@@ -6228,10 +6264,10 @@ bm_status bm_gpu_thermo_reactor_f32(
         uint32_t split = B;
         int is_probe = 0;
         if (eff == BM_THERMO_HETERO) {
-            double frac = hetero_choose_frac(ctx, THOP_REACTOR, key, 0.85, &is_probe);
+            int force_int = 0;
+            double frac = hetero_choose_frac(ctx, THOP_REACTOR, key, 0.85, &is_probe, &force_int);
             uint64_t step = lcm_u64(cacheline_step_u64(4ull),
                                     cacheline_step_u64((uint64_t)K * 4ull));
-            int force_int = (is_probe == 1) || (ctx->split_override > 0.0f);
             split = choose_aligned_split(B, frac, step, force_int);
         }
 
@@ -6397,11 +6433,11 @@ bm_status bm_gpu_thermo_transport_f32(
         uint32_t split = B;
         int is_probe = 0;
         if (eff == BM_THERMO_HETERO) {
-            double frac = hetero_choose_frac(ctx, THOP_TRANS, key, 0.85, &is_probe);
+            int force_int = 0;
+            double frac = hetero_choose_frac(ctx, THOP_TRANS, key, 0.85, &is_probe, &force_int);
             uint64_t step = lcm_u64(cacheline_step_u64(4ull),
                                     cacheline_step_u64((uint64_t)K * 4ull));
             if (dij_out.buf != NULL) step = lcm_u64(step, cacheline_step_u64((uint64_t)K * K * 4ull));
-            int force_int = (is_probe == 1) || (ctx->split_override > 0.0f);
             split = choose_aligned_split(B, frac, step, force_int);
         }
 
@@ -6557,13 +6593,13 @@ bm_status bm_gpu_thermo_gibbs_eq_f32(
         uint32_t split = B;
         int is_probe = 0;
         if (eff == BM_THERMO_HETERO) {
-            double frac = hetero_choose_frac(ctx, THOP_GIBBS, key, 0.50, &is_probe);
+            int force_int = 0;
+            double frac = hetero_choose_frac(ctx, THOP_GIBBS, key, 0.50, &is_probe, &force_int);
             uint64_t step = cacheline_step_u64((uint64_t)K * 4ull);
             if (temp_out.buf != NULL || gibbs_out.buf != NULL || iters_out.buf != NULL) {
                 step = lcm_u64(step, cacheline_step_u64(4ull));
             }
             if (pi_out.buf != NULL) step = lcm_u64(step, cacheline_step_u64((uint64_t)E * 4ull));
-            int force_int = (is_probe == 1) || (ctx->split_override > 0.0f);
             split = choose_aligned_split(B, frac, step, force_int);
         }
 
@@ -6723,9 +6759,9 @@ bm_status bm_gpu_thermo_radiosity_f32(
         uint32_t split = B;
         int is_probe = 0;
         if (eff == BM_THERMO_HETERO) {
-            double frac = hetero_choose_frac(ctx, THOP_RAD, key, 0.35, &is_probe);
+            int force_int = 0;
+            double frac = hetero_choose_frac(ctx, THOP_RAD, key, 0.35, &is_probe, &force_int);
             uint64_t step = cacheline_step_u64((uint64_t)N * 4ull);
-            int force_int = (is_probe == 1) || (ctx->split_override > 0.0f);
             split = choose_aligned_split(B, frac, step, force_int);
         }
 

@@ -777,6 +777,7 @@ static TH_NOINLINE void vle_worker(void *vctx, uint32_t tid)
         }
 
         const double T = (double)Tf, P = (double)Pf;
+        int eos_ovf = 0;
         for (uint32_t i = 0u; i < C; i++) {
             double tci = (double)job->tc[i];
             double pci = (double)job->pc[i];
@@ -786,6 +787,10 @@ static TH_NOINLINE void vle_worker(void *vctx, uint32_t tid)
             double ai = om_a * Pr / (Tr * Tr) * (rt * rt);
             sqrtA[i] = sqrt(ai > 0.0 ? ai : 0.0);
             Bi[i] = om_b * Pr / Tr;
+            if (!isfinite(sqrtA[i]) || !isfinite(Bi[i]) ||
+                !isfinite((float)sqrtA[i]) || !isfinite((float)Bi[i])) {
+                eos_ovf = 1;
+            }
             double lnK0 = log(pci / P) +
                           5.373 * (1.0 + (double)job->omega[i]) *
                               (1.0 - tci / T);
@@ -793,6 +798,10 @@ static TH_NOINLINE void vle_worker(void *vctx, uint32_t tid)
             if (lnK0 < -30.0) lnK0 = -30.0;
             lnK[i] = lnK0;
             K[i] = exp(lnK0);
+        }
+        if (eos_ovf) {
+            loc_flags |= TH_ST_RANGE;
+            continue;
         }
 
         double Zz = 1.0;
@@ -814,15 +823,19 @@ static TH_NOINLINE void vle_worker(void *vctx, uint32_t tid)
                 for (uint32_t i = 0u; i < C; i++) g0 += z[i] * (K[i] - 1.0);
                 beta = (g0 > 0.0) ? 1.0 : 0.0;
             }
-            job->beta_out[b] = (float)beta;
+            float bf = (float)beta, zlf = (float)Zl, zvf = (float)Zv;
+            if (!isfinite(bf) || !isfinite(zlf) || !isfinite(zvf)) {
+                loc_flags |= TH_ST_RANGE;
+            }
+            job->beta_out[b] = bf;
             float *xo = job->x_out + (size_t)b * C;
             float *yo = job->y_out + (size_t)b * C;
             for (uint32_t i = 0u; i < C; i++) {
                 xo[i] = (float)z[i];
                 yo[i] = (float)z[i];
             }
-            if (job->z_l_out != NULL) job->z_l_out[b] = (float)Zl;
-            if (job->z_v_out != NULL) job->z_v_out[b] = (float)Zv;
+            if (job->z_l_out != NULL) job->z_l_out[b] = zlf;
+            if (job->z_v_out != NULL) job->z_v_out[b] = zvf;
             if (job->fug_err_out != NULL) job->fug_err_out[b] = 0.0f;
             loc_bsum += beta;
             ssq_add_d(&loc_ssq, beta);
@@ -862,15 +875,17 @@ static TH_NOINLINE void vle_worker(void *vctx, uint32_t tid)
 
         if (!unstable) {
             double beta = (g0_w <= 0.0) ? 0.0 : 1.0;
-            job->beta_out[b] = (float)beta;
+            float bf = (float)beta, zzf = (float)Zz;
+            if (!isfinite(bf) || !isfinite(zzf)) loc_flags |= TH_ST_RANGE;
+            job->beta_out[b] = bf;
             float *xo = job->x_out + (size_t)b * C;
             float *yo = job->y_out + (size_t)b * C;
             for (uint32_t i = 0u; i < C; i++) {
                 xo[i] = (float)z[i];
                 yo[i] = (float)z[i];
             }
-            if (job->z_l_out != NULL) job->z_l_out[b] = (float)Zz;
-            if (job->z_v_out != NULL) job->z_v_out[b] = (float)Zz;
+            if (job->z_l_out != NULL) job->z_l_out[b] = zzf;
+            if (job->z_v_out != NULL) job->z_v_out[b] = zzf;
             if (job->fug_err_out != NULL) job->fug_err_out[b] = 0.0f;
             loc_bsum += beta;
             ssq_add_d(&loc_ssq, beta);
@@ -1009,16 +1024,24 @@ static TH_NOINLINE void vle_worker(void *vctx, uint32_t tid)
             }
         }
 
-        job->beta_out[b] = (float)beta;
+        float bf = (float)beta, zlf = (float)Zl, zvf = (float)Zv;
+        float fef = (float)fug_err;
+        if (!isfinite(bf) || !isfinite(zlf) || !isfinite(zvf) ||
+            !isfinite(fef)) {
+            loc_flags |= TH_ST_RANGE;
+        }
+        job->beta_out[b] = bf;
         float *xo = job->x_out + (size_t)b * C;
         float *yo = job->y_out + (size_t)b * C;
         for (uint32_t i = 0u; i < C; i++) {
-            xo[i] = (float)x[i];
-            yo[i] = (float)y[i];
+            float xf = (float)x[i], yf = (float)y[i];
+            if (!isfinite(xf) || !isfinite(yf)) loc_flags |= TH_ST_RANGE;
+            xo[i] = xf;
+            yo[i] = yf;
         }
-        if (job->z_l_out != NULL) job->z_l_out[b] = (float)Zl;
-        if (job->z_v_out != NULL) job->z_v_out[b] = (float)Zv;
-        if (job->fug_err_out != NULL) job->fug_err_out[b] = (float)fug_err;
+        if (job->z_l_out != NULL) job->z_l_out[b] = zlf;
+        if (job->z_v_out != NULL) job->z_v_out[b] = zvf;
+        if (job->fug_err_out != NULL) job->fug_err_out[b] = fef;
         loc_bsum += beta;
         ssq_add_d(&loc_ssq, beta);
     }
@@ -1418,10 +1441,26 @@ static TH_NOINLINE void chem_worker(void *vctx, uint32_t tid)
             eval_nasa7_one(job->nasa7 + (size_t)k * BM_THERMO_NASA7_STRIDE, T,
                            &cp, &h, &s, &g, NULL);
             g_rt[k] = g;
-            if (job->cp_out != NULL) job->cp_out[(size_t)b * K + k] = (float)cp;
-            if (job->h_out != NULL) job->h_out[(size_t)b * K + k] = (float)h;
-            if (job->s_out != NULL) job->s_out[(size_t)b * K + k] = (float)s;
-            if (job->g_out != NULL) job->g_out[(size_t)b * K + k] = (float)g;
+            if (job->cp_out != NULL) {
+                float v = (float)cp;
+                if (!isfinite(v)) loc_flags |= TH_ST_RANGE;
+                job->cp_out[(size_t)b * K + k] = v;
+            }
+            if (job->h_out != NULL) {
+                float v = (float)h;
+                if (!isfinite(v)) loc_flags |= TH_ST_RANGE;
+                job->h_out[(size_t)b * K + k] = v;
+            }
+            if (job->s_out != NULL) {
+                float v = (float)s;
+                if (!isfinite(v)) loc_flags |= TH_ST_RANGE;
+                job->s_out[(size_t)b * K + k] = v;
+            }
+            if (job->g_out != NULL) {
+                float v = (float)g;
+                if (!isfinite(v)) loc_flags |= TH_ST_RANGE;
+                job->g_out[(size_t)b * K + k] = v;
+            }
             wdot[k] = 0.0;
         }
 
@@ -2109,10 +2148,15 @@ static TH_NOINLINE void reactor_worker(void *vctx, uint32_t tid)
             P_fin = rho0 * TH_RU * y_st[K] * sw;
         }
 
-        if (!isfinite(y_st[K]) || !isfinite(P_fin)) loc_flags |= TH_ST_RANGE;
-        job->temp_out[b] = (float)y_st[K];
-        if (job->pres_out != NULL) job->pres_out[b] = (float)P_fin;
-        if (job->h_err_out != NULL) job->h_err_out[b] = (float)h_err;
+        float tf_out = (float)y_st[K], pf_out = (float)P_fin;
+        float he_out = (float)h_err;
+        if (!isfinite(tf_out) || !isfinite(pf_out) ||
+            (job->h_err_out != NULL && !isfinite(he_out))) {
+            loc_flags |= TH_ST_RANGE;
+        }
+        job->temp_out[b] = tf_out;
+        if (job->pres_out != NULL) job->pres_out[b] = pf_out;
+        if (job->h_err_out != NULL) job->h_err_out[b] = he_out;
         float *yo = job->y_out + (size_t)b * K;
         for (uint32_t k = 0u; k < K; k++) {
             yo[k] = (float)y_st[k];
@@ -2435,6 +2479,9 @@ static TH_NOINLINE void transport_worker(void *vctx, uint32_t tid)
                 size_t idx = (size_t)j * K + k;
                 double om11 = omega11_nja(T * tbl->inv_eps_pair[idx]);
                 double djk = tbl->d_pref_pair[idx] * T32_over_P / om11;
+                if (!isfinite((float)djk) || !((float)djk > 0.0f)) {
+                    loc_flags |= TH_ST_RANGE;
+                }
                 D_mat[idx] = djk;
                 D_mat[(size_t)k * K + j] = djk;
             }
@@ -2462,8 +2509,10 @@ static TH_NOINLINE void transport_worker(void *vctx, uint32_t tid)
             }
             double dkm = (den > 0.0 && num > 0.0) ? (num / (Wbar * den))
                                                   : D_mat[(size_t)k * K + k];
+            float dkmf = (float)dkm;
+            if (!isfinite(dkmf) || !(dkmf > 0.0f)) loc_flags |= TH_ST_RANGE;
             D_km[k] = dkm;
-            dkmo[k] = (float)dkm;
+            dkmo[k] = dkmf;
         }
 
         // Optional Stefan-Maxwell zero-sum corrected diffusive mass flux
@@ -2477,7 +2526,9 @@ static TH_NOINLINE void transport_worker(void *vctx, uint32_t tid)
             }
             float *fo = job->flux_out + (size_t)b * K;
             for (uint32_t k = 0u; k < K; k++) {
-                fo[k] = (float)(jraw[k] - Y[k] * jsum);
+                float fk = (float)(jraw[k] - Y[k] * jsum);
+                if (!isfinite(fk)) loc_flags |= TH_ST_RANGE;
+                fo[k] = fk;
             }
         }
 
@@ -2987,11 +3038,17 @@ static TH_NOINLINE void gibbs_worker(void *vctx, uint32_t tid)
             }
             ssq_add_d(&loc_ssq, n_sp[k]);
         }
-        if (job->temp_out != NULL) job->temp_out[b] = (float)T;
-        if (job->gibbs_out != NULL) job->gibbs_out[b] = (float)G_tot;
+        float tf_g = (float)T, gf_g = (float)G_tot;
+        if (!isfinite(tf_g) || !isfinite(gf_g)) loc_flags |= TH_ST_RANGE;
+        if (job->temp_out != NULL) job->temp_out[b] = tf_g;
+        if (job->gibbs_out != NULL) job->gibbs_out[b] = gf_g;
         if (job->pi_out != NULL) {
             float *po = job->pi_out + (size_t)b * E;
-            for (uint32_t e = 0u; e < E; e++) po[e] = (float)pi_last[e];
+            for (uint32_t e = 0u; e < E; e++) {
+                float pef = (float)pi_last[e];
+                if (!isfinite(pef)) loc_flags |= TH_ST_RANGE;
+                po[e] = pef;
+            }
         }
         if (job->iters_out != NULL) job->iters_out[b] = it_used;
         loc_gsum += G_tot;
@@ -3184,11 +3241,11 @@ static int lu_factor_f32_neon(uint32_t N, float *A, uint32_t *piv)
                     rp[j] = t;
                 }
             }
-            float inv_akk = 1.0f / A[(size_t)k * N + k];
+            float akk = A[(size_t)k * N + k];
             float *rk = A + (size_t)k * N;
             for (uint32_t i = k + 1u; i < N; i++) {
                 float *ri = A + (size_t)i * N;
-                float fac = ri[k] * inv_akk;
+                float fac = ri[k] / akk;
                 ri[k] = fac;
                 uint32_t j = k + 1u;
                 float32x4_t vf = vdupq_n_f32(fac);
@@ -3436,6 +3493,8 @@ static TH_NOINLINE void rad_worker(void *vctx, uint32_t tid)
         if (!job->shared_vf) row_f |= scan_f32_nonneg(Fb, n2);
         row_f |= scan_f32_pos(Ab, N) | scan_f32_finite(Eb, N) |
                  scan_f32_finite(Bvb, N);
+        if (Hcb != NULL) row_f |= scan_f32_finite(Hcb, N);
+        if (Tib != NULL) row_f |= scan_f32_finite(Tib, N);
         int has_conv = 0;
         double t_ref_sum = 0.0;
         uint32_t t_ref_cnt = 0u;
@@ -3480,6 +3539,11 @@ static TH_NOINLINE void rad_worker(void *vctx, uint32_t tid)
         if (!(T_ref > 1e-6)) T_ref = 1.0;
         double T2 = T_ref * T_ref;
         double E_ref = TH_SIGMA * (T2 * T2);
+        if (!isfinite(E_ref) || !(E_ref > 0.0) || !isfinite((float)E_ref) ||
+            !((float)E_ref > 0.0f)) {
+            loc_flags |= TH_ST_RANGE;
+            continue;
+        }
         double inv_Eref = 1.0 / E_ref;
         for (uint32_t i = 0u; i < N; i++) eps_loc[i] = Eb[i];
 
@@ -3668,13 +3732,15 @@ static TH_NOINLINE void rad_worker(void *vctx, uint32_t tid)
                 }
             }
             float jf = (float)j_phys, qf = (float)q_phys, tf = (float)T_phys;
-            if (!isfinite(jf) || !isfinite(qf) || !isfinite(tf)) {
+            float gf = (float)g_phys;
+            if (!isfinite(jf) || !isfinite(qf) || !isfinite(tf) ||
+                (go != NULL && !isfinite(gf))) {
                 loc_flags |= TH_ST_RANGE;
             }
             jo[i] = jf;
             qo[i] = qf;
             to[i] = tf;
-            if (go != NULL) go[i] = (float)g_phys;
+            if (go != NULL) go[i] = gf;
             loc_qsum += fabs(q_phys) * (double)Ab[i];
             ssq_add_d(&loc_ssq, q_phys);
         }

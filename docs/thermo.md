@@ -12,7 +12,7 @@ Public header: `include/baremetal/thermo.h` (included from `include/baremetal/ba
 
 - A standalone CPU entry point (`bm_cpu_thermo_*_f32`) parallelized across M4 Pro performance cores (`BM_THERMO_MAX_THREADS = 16`) with `pthread_key_t` destructor-managed per-thread scratch and `noinline` worker isolation.
 - A synchronous GPU / whole-machine entry point (`bm_gpu_thermo_*_f32`) supporting `BM_THERMO_AUTO`, `BM_THERMO_CPU`, `BM_THERMO_GPU`, and `BM_THERMO_HETERO`.
-- A composable single-command-buffer encoder (`bm_gpu_thermo_*_f32_encode`) writing an optional 12-word (`48`-byte) on-device summary buffer (`status`, `item_count`, `total_value`, `output_rms`, `output_peak`) so callers can chain all six thermodynamics operators inside one `MTLCommandBuffer`.
+- A composable single-command-buffer encoder (`bm_gpu_thermo_*_f32_encode`) writing an optional 8-word (`32`-byte) on-device summary buffer (`BM_THERMO_SUMMARY_WORDS = 8`: `total_value`, `output_rms`, `output_peak`, `status`, `item_count`, `status_flags`) so callers can chain all six thermodynamics operators inside one `MTLCommandBuffer`.
 
 ### Six Core Operations
 
@@ -23,7 +23,7 @@ Public header: `include/baremetal/thermo.h` (included from `include/baremetal/ba
    - **Thermodynamic Guarantees:** Exact overall mole conservation $(1-\beta) x_i + \beta y_i = z_i$ (`< 1e-6`), probability simplex $\sum x_i = \sum y_i = 1$, cubic EOS residual $|Z^3 - (1-B)Z^2 + (A - 3B^2 - 2B)Z - (AB - B^2 - B^3)| < 10^{-5}$, two-phase iso-fugacity $|\ln(x_i \phi_i^L) - \ln(y_i \phi_i^V)| < 10^{-4}$ for $0 < \beta < 1$, pure-component saturation check, and cross-device `1T == 10T == GPU == HETERO == AUTO` parity.
 
 2. **Batched NASA-7 Thermochemistry & Reversible Arrhenius/Troe Chemical Production Rates (`chem_rates_f32`)**
-   - Evaluates two-temperature-range NASA-7 species polynomials ($C_{p,k}/R, H_k/RT, S_k/R, G_k/RT$) and net molar species production rates $\dot{\omega}_k$ across $B$ thermochemical states $(T, P, Y_1 \dots Y_K)$ and $R \le 128$ elementary, three-body, and Troe-falloff reversible reactions.
+   - Evaluates two-temperature-range NASA-7 species polynomials ($C_{p,k}/R, H_k/RT, S_k/R, G_k/RT$) and net molar species production rates $\dot{\omega}_k$ across $B$ thermochemical states $(T, P, Y_1 \dots Y_K)$ and $R \le 256$ elementary, three-body, and Troe-falloff reversible reactions.
    - **GPU:** `th_chem_prep_rxns` packs sparse stoichiometric bitmasks and up-to-4-species fast-path descriptors (`ThGpuRxn`, 128 bytes) into private device memory, followed by `th_chem_solve` with threadgroup-cached NASA-7/MW tables and small-argument `expm1` cancellation protection near equilibrium.
    - **Thermodynamic Guarantees:** Exact zero total mass creation $\sum_k W_k \dot{\omega}_k = 0$ (`< 1e-6` relative), exact elemental atom balance $\sum_k E_{ek} \dot{\omega}_k = 0$, exact polynomial identities $d(H/R)/dT = C_p/R$ and $G_k = H_k - T S_k$, microscopic reversibility ($\dot{\omega}_k = 0$ at $Q_r = K_{c,r}(T)$), and `< 1e-5` parity vs pure-`double` reference.
 
