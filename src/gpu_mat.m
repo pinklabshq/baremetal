@@ -3364,7 +3364,7 @@ static int hetero_want_cal_wait(bm_gpu_mat *ctx, uint32_t op, uint64_t key)
     if (ctx->user_split_frac > 0.0f) return 0;
     mat_hetero_tr *tr = &ctx->hetero[op];
     hetero_reset_if_key(tr, op, key);
-    if (tr->calls >= 1u && tr->calls <= 5u) return 1;
+    if (tr->calls >= 1u && tr->calls <= 4u) return 1;
     if ((tr->cpu_only || tr->gpu_only) && tr->calls >= tr->next_probe_call) {
         return 1;
     }
@@ -3385,7 +3385,11 @@ static int hetero_select_path(bm_gpu_mat *ctx, uint32_t op, uint64_t key,
     }
     mat_hetero_tr *tr = &ctx->hetero[op];
     hetero_reset_if_key(tr, op, key);
-    if (tr->calls <= 5u) {
+    if (tr->calls == 3u) {
+        *frac_out = 1.0;
+        return 2;
+    }
+    if (tr->calls <= 4u) {
         *frac_out = tr->gpu_frac;
         return 0;
     }
@@ -3508,7 +3512,7 @@ static void hetero_record_split(bm_gpu_mat *ctx, uint32_t op, uint64_t key,
                  fabs(nf - tr->gpu_frac) > MAT_HETERO_HYSTERESIS)) {
                 tr->gpu_frac = nf;
             }
-            if (tr->calls >= 5u) {
+            if (tr->calls >= 4u) {
                 const int want_cpu =
                     (nf < MAT_HETERO_MIN_FRAC) ||
                     (f_used <= 0.125 && (double)gpu_ns > c_t * 1.20) ||
@@ -3521,7 +3525,7 @@ static void hetero_record_split(bm_gpu_mat *ctx, uint32_t op, uint64_t key,
                     ((nf >= MAT_HETERO_MAX_FRAC) ||
                      ((1.0 - f_used) <= 0.125 && c_t > (double)gpu_ns * 1.20) ||
                      (tr->gpu_alone_ns > 0.0 &&
-                      w_t >= tr->gpu_alone_ns * MAT_HETERO_WALL_CREEP));
+                      w_t >= tr->gpu_alone_ns * 0.98));
                 if (want_cpu) {
                     tr->cpu_only = 1;
                     tr->gpu_only = 0;
