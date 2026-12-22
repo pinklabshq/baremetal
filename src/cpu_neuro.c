@@ -434,7 +434,7 @@ bm_neuro_snn_desc bm_neuro_snn_desc_default(uint32_t n_neurons,
         d.dt = 0.05f;
         d.c_m = 1.0f;
         d.g_l = 0.3f;
-        d.e_l = -54.387008f;
+        d.e_l = -54.40093f;
         d.g_na = 120.0f;
         d.e_na = 50.0f;
         d.g_k = 36.0f;
