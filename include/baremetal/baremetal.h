@@ -103,5 +103,6 @@
 #include <baremetal/cad.h>
 #include <baremetal/mol.h>
 #include <baremetal/nufft.h>
+#include <baremetal/eda.h>
 
 #endif
