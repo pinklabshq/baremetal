@@ -338,7 +338,8 @@ if(NOT CMAKE_C_FLAGS MATCHES "-fsanitize" AND NOT BM_SANITIZE)
             $<TARGET_FILE:test_eda> $<TARGET_FILE:test_tda>
             $<TARGET_FILE:test_phylo> $<TARGET_FILE:test_terrain>
             $<TARGET_FILE:test_power> $<TARGET_FILE:test_ts>
-            $<TARGET_FILE:test_ctrl> $<TARGET_FILE:test_neuro>)
+            $<TARGET_FILE:test_ctrl> $<TARGET_FILE:test_neuro>
+            $<TARGET_FILE:test_thermo>)
   set_tests_properties(sme_streaming_only PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 # The listings under tests/sme say the check itself works: it must reject SVE
@@ -2543,3 +2544,29 @@ target_link_libraries(test_neuro PRIVATE
   "-framework Foundation")
 add_test(NAME neuro_hw COMMAND test_neuro hw)
 set_tests_properties(neuro_hw PROPERTIES LABELS hw TIMEOUT 600)
+
+# test_thermo checks the whole-machine baremetal computational thermodynamics
+# engine: strict parameter/data validation with NONFINITE > RANGE priority,
+# exact PR76/SRK72 VLE flash iso-fugacity + cubic root + mole-balance proofs,
+# exact NASA-7 derivative + microscopic reversibility + elemental mass balance
+# chemical rates, stiff 0D implicit Rosenbrock-2 reactor First-Law enthalpy /
+# internal-energy & elemental conservation, Chapman-Enskog Wilke/Mathur/
+# Wassiljewa transport symmetry + pure-species + zero-sum flux proofs, NASA CEA
+# analytical dissociation + KKT + adiabatic flame Gibbs equilibrium, gray
+# diffuse radiosity two-plate Stefan-Boltzmann + enclosure conservation +
+# nonlinear convection proofs, and 4-thread CPU TSan stress (non-hw);
+# thermo_hw covers CPU/GPU/AUTO/HETERO parity across all six pillars (including
+# C<=16/32, K<=16/32, N<=64 SRAM & N>64 simdgroup-MMA blocked LU), strict
+# MTLStorageModePrivate matrices across all four modes, single-CB chaining of
+# all six _encode APIs at off=4 between 0xA5 guard canaries plus pre-encoder
+# atomicity and 10 in-flight CBs, extreme 0.01/0.50/0.99 HETERO splits with
+# 66-call steady info==NULL recalibration, and 4-caller shared-handle GPU /
+# HETERO TSan concurrency stress.
+bm_add_test(test_thermo SOURCES test_thermo.m)
+target_compile_options(test_thermo PRIVATE
+  $<$<COMPILE_LANGUAGE:OBJC>:-fobjc-arc>)
+target_link_libraries(test_thermo PRIVATE
+  "-framework Metal"
+  "-framework Foundation")
+add_test(NAME thermo_hw COMMAND test_thermo hw)
+set_tests_properties(thermo_hw PROPERTIES LABELS hw TIMEOUT 600)
