@@ -1410,10 +1410,10 @@ static void test_hw_all_modes_parity(id<MTLDevice> dev, id<MTLCommandQueue> q)
         free(states); free(d_ref);
     }
 
-    // 5. Neighbor-Joining & UPGMA across N = 16, 64, 96 (tests both >64 & <=64 SRAM)
+    // 5. Neighbor-Joining & UPGMA across N = 16, 64, 96, 160 (tests both >120 & <=120 SRAM)
     {
-        const uint32_t ns[3] = {16u, 64u, 96u};
-        for (int ni = 0; ni < 3; ni++) {
+        const uint32_t ns[4] = {16u, 64u, 96u, 160u};
+        for (int ni = 0; ni < 4; ni++) {
             const uint32_t N = ns[ni];
             bm_phylo_nj_merge *gt = (bm_phylo_nj_merge *)malloc((N - 1u) * sizeof *gt);
             uint32_t *act = (uint32_t *)malloc(N * sizeof(uint32_t));

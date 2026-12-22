@@ -242,9 +242,10 @@ static inline double ssq_rms_d(const phylo_ssq_d *a, uint64_t count)
 
 // ---------------------------------------------------------------------------
 // Deterministic Counter-Based Philox-4x32-10 & Op-for-Op Shared Math
-// (Matched identically under MTLMathModeSafe in src/gpu_phylo.m)
+// (Matched identically under MTLMathModeSafe + precise:: in src/gpu_phylo.m)
 // ---------------------------------------------------------------------------
 
+#pragma STDC FP_CONTRACT OFF
 static inline void phylo_philox4x32_10(uint32_t c0, uint32_t c1, uint32_t c2,
                                        uint32_t c3, uint32_t k0, uint32_t k1,
                                        uint32_t out[4])
@@ -366,8 +367,9 @@ static inline float wf_lgamma_int(uint32_t k)
     float inv_x = 1.0f / x;
     float inv_x2 = inv_x * inv_x;
     float corr = fmaf(-1.0f / 360.0f, inv_x2, 1.0f / 12.0f) * inv_x;
-    return fmaf(x + 0.5f, wf_logf(x), -x + 0.918938533f + corr);
+    return fmaf(x + 0.5f, wf_logf(x), (-x + 0.918938533f) + corr);
 }
+#pragma STDC FP_CONTRACT ON
 
 // ---------------------------------------------------------------------------
 // Pure Model Constructors, Packing Helpers & Parameter Validators
@@ -4171,6 +4173,7 @@ bm_status bm_cpu_phylo_neighbor_join_f32(const float *dist_mat,
 // (Op-for-Op Bit-Identical Philox-4x32-10 + Exact BINS / Hormann BTRS)
 // ---------------------------------------------------------------------------
 
+#pragma STDC FP_CONTRACT OFF
 static inline uint32_t wf_binomial_sample(uint32_t n, float p, uint32_t locus,
                                           uint32_t gen, uint32_t deme,
                                           uint32_t k0, uint32_t k1)
@@ -4197,7 +4200,7 @@ static inline uint32_t wf_binomial_sample(uint32_t n, float p, uint32_t locus,
             u -= pk;
             k++;
             pk = pk * (g / (float)k - ratio);
-            if (!(pk > 0.0f)) break;
+            if (!(pk >= 1e-30f)) break;
         }
         return flipped ? (n - k) : k;
     }
@@ -4243,8 +4246,8 @@ static inline uint32_t wf_binomial_sample(uint32_t n, float p, uint32_t locus,
             if (kf < 0.0f || kf > nf) continue;
             uint32_t k = (uint32_t)kf;
             float v_scaled = (v * alpha) / (a / (us * us) + b);
-            float rhs = h - wf_lgamma_int(k) - wf_lgamma_int(n - k) +
-                        ((float)k - (float)m) * lpq;
+            float rhs = fmaf((float)k - (float)m, lpq,
+                             (h - wf_lgamma_int(k)) - wf_lgamma_int(n - k));
             if (wf_logf(v_scaled) <= rhs) {
                 return flipped ? (n - k) : k;
             }
@@ -4252,6 +4255,7 @@ static inline uint32_t wf_binomial_sample(uint32_t n, float p, uint32_t locus,
     }
     return flipped ? (n - m) : m;
 }
+#pragma STDC FP_CONTRACT ON
 
 typedef struct wf_job {
     const float *init_freq;
@@ -4270,6 +4274,7 @@ typedef struct wf_job {
     _Atomic uint32_t flags;
 } wf_job;
 
+#pragma STDC FP_CONTRACT OFF
 static void wf_worker(void *vctx, uint32_t tid)
 {
     wf_job *j = (wf_job *)vctx;
@@ -4386,6 +4391,7 @@ static void wf_worker(void *vctx, uint32_t tid)
     j->ssq[tid] = acc;
     if (lf != 0u) atomic_fetch_or_explicit(&j->flags, lf, memory_order_relaxed);
 }
+#pragma STDC FP_CONTRACT ON
 
 PHYLO_HIDDEN bm_status bm_phylo_cpu_wf_range(
     const float *init_freq, const float *mig_mat, float *final_freq_out,
