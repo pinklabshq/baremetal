@@ -958,4 +958,16 @@ bm_status vs_poly_prepare(const vs_request *request, vs_pair *pair,
 bm_status vs_cad_prepare(const vs_request *request, vs_pair *pair,
                          char *message, size_t message_size);
 
+// Whole-machine baremetal biomolecular electrostatics, solvation, docking, and
+// trajectory analysis cases (HETERO Shrake-Rupley SASA, HETERO 2-pass OBC-II
+// GBSA radii + polar energy + exact analytical Born-radius chain-rule forces,
+// single-CB GPU 3D Nonlinear Poisson-Boltzmann Red-Black Full-Multigrid V-cycle
+// solver, single-CB GPU 3D FFT rigid-body protein docking + Top-K extraction,
+// HETERO Horn quaternion Kabsch proper SO(3) superposition & RMSD, and HETERO
+// batched trajectory contact map + Q(b) + RDF) raced against Apple MPSGraph
+// (exL1/exL0/L1/L0 + .ev), Accelerate (vDSP 3D FFT, vForce, $NEWLAPACK sgesvd_,
+// cblas_sgemm), and zero-malloc 10-core GCD baselines.
+bm_status vs_mol_prepare(const vs_request *request, vs_pair *pair,
+                         char *message, size_t message_size);
+
 #endif

@@ -642,6 +642,12 @@ typedef struct vs_case {
 #define CAD_CLOSEST_SIZES "16384x16 65536x16 262144x16 524288x16"
 #define CAD_RAY_SIZES "65536x32 262144x32 1048576x32 1048576x64"
 #define CAD_CSG_SIZES "64x64x64 128x128x128 192x192x192 256x256x256"
+#define MOL_SASA_SIZES "4096x256 16384x256 65536x256 131072x256"
+#define MOL_GBSA_SIZES "2048 4096 8192 16384"
+#define MOL_PB_SIZES "64x64x64 96x96x96 128x128x128 160x160x160"
+#define MOL_FFT_DOCK_SIZES "64x16 64x64 128x8 128x16"
+#define MOL_KABSCH_SIZES "1024x4096 4096x4096 8192x4096 16384x2048"
+#define MOL_CONTACT_SIZES "256x512 512x512 1024x512 512x1024"
 
 // One line per case. A case on another device brings its own prepare.
 static const vs_case cases[] = {
@@ -3562,6 +3568,42 @@ static const vs_case cases[] = {
      "MC and zero-malloc 10-core GCD SDF + MC",
      "bm_gpu_cad_csg_sdf_mc_f32 (single-CB Metal TG-halo SDF + 2-pass MC)",
      CAD_CSG_SIZES, "32x32x32", vs_cad_prepare},
+    // Whole-machine baremetal biomolecular electrostatics, Shrake-Rupley SASA,
+    // OBC-II GBSA with exact Born-radius chain-rule forces, single-CB 3D NPBE
+    // Full-Multigrid V-cycle solver, single-CB 3D FFT rigid-body protein
+    // docking, Horn quaternion Kabsch SO(3) superposition, and batched
+    // trajectory contact map / RDF engine raced against Apple MPSGraph,
+    // Accelerate (vDSP / vForce / $NEWLAPACK / cblas), and zero-malloc 10-core
+    // GCD baselines.
+    {"mol.hetero.sasa.f32",
+     "zero-malloc 10-core GCD spatial-hash Shrake-Rupley SASA",
+     "bm_gpu_mol_sasa_f32 (HETERO simdgroup-32 Metal + 10-core NEON)",
+     MOL_SASA_SIZES, "1024x128", vs_mol_prepare},
+    {"mol.hetero.gbsa.f32",
+     "fastest passing of Apple MPSGraph OBC-II (exL1/exL0/L1/L0 + .ev) and "
+     "zero-malloc 10-core Accelerate vForce + GCD OBC-II GBSA",
+     "bm_gpu_mol_gbsa_f32 (HETERO tiled Metal + 10-core NEON OBC-II)",
+     MOL_GBSA_SIZES, "512", vs_mol_prepare},
+    {"gpu.mol.pb_solve.f32",
+     "fastest passing of Apple MPSGraph 3D NPBE multigrid (exL1/exL0/L1/L0 "
+     "+ .ev) and zero-malloc 10-core GCD Red-Black Full-Multigrid",
+     "bm_gpu_mol_pb_solve_f32 (single-CB Metal 3D NPBE Full-Multigrid)",
+     MOL_PB_SIZES, "32x32x32", vs_mol_prepare},
+    {"gpu.mol.fft_dock.f32",
+     "fastest passing of Apple MPSGraph 3D FFT (exL1/exL0/L1/L0 + .ev) and "
+     "10-core Accelerate vDSP_fft2d_zipt + vDSP_fftm_zipt + vDSP_zvmul",
+     "bm_gpu_mol_fft_dock_f32 (single-CB Metal fused 3D FFT docking)",
+     MOL_FFT_DOCK_SIZES, "32x4", vs_mol_prepare},
+    {"mol.hetero.kabsch_rmsd.f32",
+     "fastest passing of 10-core Accelerate $NEWLAPACK sgesvd_ + cblas_sgemm "
+     "and zero-malloc 10-core GCD Horn quaternion",
+     "bm_gpu_mol_kabsch_rmsd_f32 (HETERO Metal + 10-core NEON Horn SO(3))",
+     MOL_KABSCH_SIZES, "256x256", vs_mol_prepare},
+    {"mol.hetero.contact_map.f32",
+     "fastest passing of Apple MPSGraph (exL1/exL0/L1/L0 + .ev), 10-core "
+     "Accelerate cblas_sgemm + vForce, and zero-malloc 10-core GCD",
+     "bm_gpu_mol_contact_map_f32 (HETERO 32x32 tiled Metal + 10-core NEON)",
+     MOL_CONTACT_SIZES, "32x128", vs_mol_prepare},
 };
 
 #define CASE_COUNT (sizeof cases / sizeof cases[0])
