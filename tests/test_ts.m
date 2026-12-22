@@ -766,6 +766,89 @@ static void *cpu_tsan_worker(void *v)
     return NULL;
 }
 
+static void test_cpu_audit_hardening(void)
+{
+    // 1. Multi-oscillator (3 coupled complex conjugate pairs, rank 6) DMD
+    //    exact mode amplitude recovery proving 2x2 real Schur back-substitution!
+    const uint32_t D = 6u, T = 80u, H = 8u, r = 6u;
+    const double dt = 0.1;
+    const double sig[3] = {-0.02, -0.06, -0.11};
+    const double om[3] = {0.9, 2.1, 3.4};
+    const double true_amp[3] = {5.0, 2.5, 1.0};
+    // Strongly non-orthogonal unit complex eigenvectors phi_k in C^6 so the
+    // Real Schur matrix T has large off-diagonal coupling across 2x2 blocks.
+    double phi_r[3][6] = {
+        {1.0, 0.8, 0.4, 0.2, 0.1, 0.0},
+        {0.7, 1.0, 0.6, 0.5, 0.2, 0.1},
+        {0.5, 0.6, 1.0, 0.7, 0.4, 0.3},
+    };
+    double phi_i[3][6] = {
+        {0.0, 0.5, -0.3, 0.4, -0.2, 0.1},
+        {0.4, -0.2, 0.7, -0.3, 0.5, -0.2},
+        {-0.3, 0.5, 0.2, -0.6, 0.4, 0.5},
+    };
+    for (int k = 0; k < 3; k++) {
+        double n2 = 0.0;
+        for (uint32_t d = 0u; d < D; d++) n2 += phi_r[k][d] * phi_r[k][d] + phi_i[k][d] * phi_i[k][d];
+        double inv = 1.0 / sqrt(n2);
+        for (uint32_t d = 0u; d < D; d++) { phi_r[k][d] *= inv; phi_i[k][d] *= inv; }
+    }
+    float Y[6 * 80];
+    for (uint32_t d = 0u; d < D; d++) {
+        for (uint32_t t = 0u; t < T; t++) {
+            double tt = (double)t * dt;
+            double v = 0.0;
+            for (int k = 0; k < 3; k++) {
+                double e = exp(sig[k] * tt);
+                double lr = e * cos(om[k] * tt), li = e * sin(om[k] * tt);
+                // a_k * lambda_k^t * phi_k + conj = 2 * a_k * Re(lambda_k^t * phi_k)
+                v += 2.0 * true_amp[k] * (lr * phi_r[k][d] - li * phi_i[k][d]);
+            }
+            Y[d * T + t] = (float)v;
+        }
+    }
+    float er[6], ei[6], amp[6], fc[6 * 8];
+    bm_ts_dmd_params dp = {1u, D, T, r, H, BM_TS_DMD_EXACT, 0u, (float)dt, 1e-6f, 0u, 0u};
+    CHECK(bm_cpu_ts_dmd_f32(Y, er, ei, NULL, NULL, amp, fc, NULL, &dp, NULL) == BM_OK);
+    for (int k = 0; k < 3; k++) {
+        for (int sg = -1; sg <= 1; sg += 2) {
+            double tr = exp(sig[k] * dt) * cos(sg * om[k] * dt);
+            double ti = exp(sig[k] * dt) * sin(sg * om[k] * dt);
+            double best = 1e30;
+            uint32_t bj = 0u;
+            for (uint32_t j = 0u; j < r; j++) {
+                double dist = hypot((double)er[j] - tr, (double)ei[j] - ti);
+                if (dist < best) { best = dist; bj = j; }
+            }
+            CHECK(best < 1e-5);
+            CHECK(fabs((double)amp[bj] - true_amp[k]) / true_amp[k] < 1e-4);
+        }
+    }
+
+    // 2. SHARED_TIMES + BM_TS_LS_ALGO_AUTO inside [512, 4096) dead-zone window
+    //    uses fast NEON shared-times direct path and matches DIRECT to < 1e-6.
+    const uint32_t B = 8u, N = 512u, F = 1024u;
+    float *t_s = (float *)malloc((size_t)N * sizeof(float));
+    float *v_s = (float *)malloc((size_t)B * N * sizeof(float));
+    float *f_s = (float *)malloc((size_t)F * sizeof(float));
+    float *p_auto = (float *)malloc((size_t)B * F * sizeof(float));
+    float *p_dir = (float *)malloc((size_t)B * F * sizeof(float));
+    uint64_t rng = 0x5169A0D1ull;
+    for (uint32_t i = 0u; i < N; i++) t_s[i] = (float)((double)i * 0.25 + 0.08 * (u01(&rng) - 0.5));
+    for (uint32_t k = 0u; k < F; k++) f_s[k] = 0.02f * (float)(k + 1u);
+    for (uint32_t b = 0u; b < B; b++) {
+        for (uint32_t i = 0u; i < N; i++) {
+            v_s[(size_t)b * N + i] = (float)(1.5 * sin((1.2 + 0.3 * b) * t_s[i]) + 0.2 * (u01(&rng) - 0.5));
+        }
+    }
+    bm_ts_ls_params lp_a = {B, N, F, BM_TS_LS_GENERALIZED, BM_TS_LS_ALGO_AUTO, 4u, 0u, BM_TS_LS_FLAG_SHARED_TIMES};
+    bm_ts_ls_params lp_d = lp_a; lp_d.algo = BM_TS_LS_ALGO_DIRECT;
+    CHECK(bm_cpu_ts_lomb_scargle_f32(t_s, v_s, NULL, f_s, p_auto, NULL, NULL, NULL, &lp_a, NULL) == BM_OK);
+    CHECK(bm_cpu_ts_lomb_scargle_f32(t_s, v_s, NULL, f_s, p_dir, NULL, NULL, NULL, &lp_d, NULL) == BM_OK);
+    CHECK(rel_l2_f32(p_auto, p_dir, (size_t)B * F) < 1e-6);
+    free(t_s); free(v_s); free(f_s); free(p_auto); free(p_dir);
+}
+
 static void test_cpu_tsan_stress(void)
 {
     pthread_t th[4];
@@ -1388,6 +1471,131 @@ static void *hw_tsan_worker(void *v)
     return NULL;
 }
 
+static void test_hw_audit_hardening(id<MTLDevice> dev, id<MTLCommandQueue> q)
+{
+    bm_gpu_ts *ctxs[4] = {NULL, NULL, NULL, NULL};
+    const bm_ts_mode modes[4] = {BM_TS_CPU, BM_TS_GPU, BM_TS_HETERO, BM_TS_AUTO};
+    for (int m = 0; m < 4; m++) {
+        CHECK(bm_gpu_ts_create((__bridge void *)dev, (__bridge void *)q, modes[m],
+                               &ctxs[m], NULL, 0) == BM_OK);
+    }
+    bm_ts_buf nil_b = {NULL, 0u};
+
+    // 1. GPU/HETERO/AUTO multi-oscillator coupled 2x2 Schur DMD amp_out parity
+    {
+        const uint32_t B = 64u, D = 6u, T = 80u, H = 8u, r = 6u;
+        const double dt = 0.1;
+        const double sig[3] = {-0.02, -0.06, -0.11};
+        const double om[3] = {0.9, 2.1, 3.4};
+        const double true_amp[3] = {5.0, 2.5, 1.0};
+        double phi_r[3][6] = {
+            {1.0, 0.8, 0.4, 0.2, 0.1, 0.0},
+            {0.7, 1.0, 0.6, 0.5, 0.2, 0.1},
+            {0.5, 0.6, 1.0, 0.7, 0.4, 0.3},
+        };
+        double phi_i[3][6] = {
+            {0.0, 0.5, -0.3, 0.4, -0.2, 0.1},
+            {0.4, -0.2, 0.7, -0.3, 0.5, -0.2},
+            {-0.3, 0.5, 0.2, -0.6, 0.4, 0.5},
+        };
+        for (int k = 0; k < 3; k++) {
+            double n2 = 0.0;
+            for (uint32_t d = 0u; d < D; d++) n2 += phi_r[k][d] * phi_r[k][d] + phi_i[k][d] * phi_i[k][d];
+            double inv = 1.0 / sqrt(n2);
+            for (uint32_t d = 0u; d < D; d++) { phi_r[k][d] *= inv; phi_i[k][d] *= inv; }
+        }
+        id<MTLBuffer> y_b = mk_sh(dev, (size_t)B * D * T * 4u);
+        id<MTLBuffer> er_b = mk_sh(dev, (size_t)B * r * 4u);
+        id<MTLBuffer> ei_b = mk_sh(dev, (size_t)B * r * 4u);
+        id<MTLBuffer> am_b = mk_sh(dev, (size_t)B * r * 4u);
+        id<MTLBuffer> fc_b = mk_sh(dev, (size_t)B * D * H * 4u);
+        float *yp = (float *)y_b.contents;
+        for (uint32_t b = 0u; b < B; b++) {
+            double bscale = 1.0 + 0.05 * (double)(b % 7u);
+            for (uint32_t d = 0u; d < D; d++) {
+                for (uint32_t t = 0u; t < T; t++) {
+                    double tt = (double)t * dt;
+                    double v = 0.0;
+                    for (int k = 0; k < 3; k++) {
+                        double e = exp(sig[k] * tt);
+                        double lr = e * cos(om[k] * tt), li = e * sin(om[k] * tt);
+                        v += 2.0 * (bscale * true_amp[k]) * (lr * phi_r[k][d] - li * phi_i[k][d]);
+                    }
+                    yp[((size_t)b * D + d) * T + t] = (float)v;
+                }
+            }
+        }
+        float *ref_am = (float *)malloc((size_t)B * r * 4u);
+        float *ref_er = (float *)malloc((size_t)B * r * 4u);
+        float *ref_ei = (float *)malloc((size_t)B * r * 4u);
+        float *ref_fc = (float *)malloc((size_t)B * D * H * 4u);
+        bm_ts_dmd_params dp = {B, D, T, r, H, BM_TS_DMD_EXACT, 0u, (float)dt, 1e-6f, 0u, 0u};
+        CHECK(bm_cpu_ts_dmd_f32(yp, ref_er, ref_ei, NULL, NULL, ref_am, ref_fc, NULL, &dp, NULL) == BM_OK);
+        for (int m = 0; m < 4; m++) {
+            CHECK(bm_gpu_ts_dmd_f32(ctxs[m], tb(y_b, 0), tb(er_b, 0), tb(ei_b, 0),
+                                    nil_b, nil_b, tb(am_b, 0), tb(fc_b, 0), nil_b,
+                                    &dp, NULL) == BM_OK);
+            CHECK(rel_l2_f32((const float *)am_b.contents, ref_am, (size_t)B * r) < 2e-3);
+            CHECK(rel_l2_f32((const float *)fc_b.contents, ref_fc, (size_t)B * D * H) < 2e-4);
+        }
+        free(ref_am); free(ref_er); free(ref_ei); free(ref_fc);
+    }
+
+    // 2. GPU Baluev FAP strong-peak cancellation-free parity (fap in [1e-22, 1e-9])
+    //    + SHARED_TIMES 2-stage MMA alignas(16) float4 path with off4 = 4u canaries!
+    {
+        const uint32_t B = 64u, N = 64u, F = 512u;
+        const size_t off4 = 4u;
+        id<MTLBuffer> t_b = mk_sh(dev, (size_t)N * 4u + 16u); fill_canary(t_b);
+        id<MTLBuffer> v_b = mk_sh(dev, (size_t)B * N * 4u + 16u); fill_canary(v_b);
+        id<MTLBuffer> f_b = mk_sh(dev, (size_t)F * 4u + 16u); fill_canary(f_b);
+        id<MTLBuffer> p_b = mk_sh(dev, (size_t)B * F * 4u + 16u); fill_canary(p_b);
+        id<MTLBuffer> pf_b = mk_sh(dev, (size_t)B * 4u + 16u); fill_canary(pf_b);
+        id<MTLBuffer> pp_b = mk_sh(dev, (size_t)B * 4u + 16u); fill_canary(pp_b);
+        id<MTLBuffer> fp_b = mk_sh(dev, (size_t)B * 4u + 16u); fill_canary(fp_b);
+        float *tp = (float *)((uint8_t *)t_b.contents + off4);
+        float *vp = (float *)((uint8_t *)v_b.contents + off4);
+        float *fp = (float *)((uint8_t *)f_b.contents + off4);
+        uint64_t rng = 0x5169FA90ull;
+        for (uint32_t i = 0u; i < N; i++) tp[i] = (float)((double)i + 0.35 * (u01(&rng) - 0.5));
+        for (uint32_t k = 0u; k < F; k++) fp[k] = 0.02f * (float)(k + 1u);
+        for (uint32_t b = 0u; b < B; b++) {
+            double om = 0.02 * (double)(100u + (b % 32u) * 4u);
+            for (uint32_t i = 0u; i < N; i++) {
+                // Strong signal with controlled noise -> peak z ~ 0.60..0.75 -> FAP ~ 1e-17..1e-9
+                vp[(size_t)b * N + i] = (float)(sin(om * tp[i]) + 1.80 * (u01(&rng) - 0.5));
+            }
+        }
+        float *ref_p = (float *)malloc((size_t)B * F * 4u);
+        float *ref_fp = (float *)malloc((size_t)B * 4u);
+        bm_ts_ls_params lp = {B, N, F, BM_TS_LS_GENERALIZED, BM_TS_LS_ALGO_DIRECT, 0u, 0u, BM_TS_LS_FLAG_SHARED_TIMES};
+        CHECK(bm_cpu_ts_lomb_scargle_f32(tp, vp, NULL, fp, ref_p, NULL, NULL, ref_fp, &lp, NULL) == BM_OK);
+        uint32_t sub1e8_checked = 0u;
+        for (int m = 0; m < 4; m++) {
+            fill_canary(p_b); fill_canary(pf_b); fill_canary(pp_b); fill_canary(fp_b);
+            CHECK(bm_gpu_ts_lomb_scargle_f32(ctxs[m], tb(t_b, off4), tb(v_b, off4), nil_b,
+                                             tb(f_b, off4), tb(p_b, off4), tb(pf_b, off4),
+                                             tb(pp_b, off4), tb(fp_b, off4), &lp, NULL) == BM_OK);
+            CHECK(check_canary(p_b, off4, (size_t)B * F * 4u));
+            CHECK(check_canary(fp_b, off4, (size_t)B * 4u));
+            const float *gp = (const float *)((const uint8_t *)p_b.contents + off4);
+            const float *gf = (const float *)((const uint8_t *)fp_b.contents + off4);
+            CHECK(rel_l2_f32(gp, ref_p, (size_t)B * F) < 2e-5);
+            for (uint32_t b = 0u; b < B; b++) {
+                if (ref_fp[b] > 1e-30f && ref_fp[b] < 1e-8f) {
+                    CHECK(gf[b] > 0.0f);
+                    CHECK(fabs((double)gf[b] - (double)ref_fp[b]) / (double)ref_fp[b] < 5e-3);
+                    sub1e8_checked++;
+                }
+            }
+        }
+        CHECK(sub1e8_checked >= B);
+        free(ref_p); free(ref_fp);
+    }
+
+    for (int m = 0; m < 4; m++) bm_gpu_ts_free(ctxs[m]);
+}
+
 static void test_hw_tsan_stress(id<MTLDevice> dev, id<MTLCommandQueue> q)
 {
     const bm_ts_mode modes[2] = {BM_TS_GPU, BM_TS_HETERO};
@@ -1417,6 +1625,7 @@ int main(int argc, char **argv)
             test_cpu_dmd_proofs();
             test_cpu_ets_proofs();
             test_cpu_acf_stl_proofs();
+            test_cpu_audit_hardening();
             test_cpu_tsan_stress();
         } else {
             id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
@@ -1430,6 +1639,7 @@ int main(int argc, char **argv)
             test_hw_private_matrix(dev, q);
             test_hw_encode_chaining_and_canaries(dev, q);
             test_hw_hetero_splits_and_recal(dev, q);
+            test_hw_audit_hardening(dev, q);
             test_hw_tsan_stress(dev, q);
         }
         if (g_failures > 0) {

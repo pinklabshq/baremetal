@@ -797,12 +797,14 @@ static double tvs_ls_baluev(double pmax, double fmax, double var_t,
     double nk = (norm == BM_TS_LS_GENERALIZED) ? (double)(n - 3u) : (double)(n - 2u);
     if (nk <= 1.0) return 1.0;
     double w_eff = fmax * sqrt(4.0 * TVS_PI * var_t);
-    double log_1mp = log(1.0 - pmax);
+    double log_1mp = log1p(-pmax);
     double p_single = exp(0.5 * nk * log_1mp);
-    double log_gam = lgamma(0.5 * (nk + 2.0)) - lgamma(0.5 * (nk + 1.0));
-    double tau = exp(log_gam) * w_eff * sqrt(pmax) *
-                 exp(0.5 * (nk - 1.0) * log_1mp);
-    double fap = 1.0 - (1.0 - p_single) * exp(-tau);
+    double log_gam = lgamma(0.5 * nk) - lgamma(0.5 * (nk - 1.0));
+    double log_tau = log(w_eff) + log_gam + 0.5 * log(pmax) +
+                     0.5 * (nk - 1.0) * log_1mp;
+    double tau = (log_tau < -700.0) ? 0.0 : exp(log_tau);
+    double expo = (p_single >= 1.0) ? -1000.0 : (log1p(-p_single) - tau);
+    double fap = (expo < -700.0) ? 1.0 : -expm1(expo);
     if (!isfinite(fap) || fap < 0.0) fap = 0.0;
     if (fap > 1.0) fap = 1.0;
     return fap;
@@ -2306,6 +2308,7 @@ static int tvs_build_mps_mp(tvs_state *st)
 
     st->mps_chunks = (tvs_mps_args *)calloc(nchunks, sizeof(tvs_mps_args));
     if (st->mps_chunks == NULL) return 0;
+    st->mps_nchunks = nchunks;
     NSMutableArray<id<MTLBuffer>> *rb = [NSMutableArray arrayWithCapacity:nchunks];
     NSMutableArray<id<MTLBuffer>> *db = [NSMutableArray arrayWithCapacity:nchunks];
     NSMutableArray<id<MTLBuffer>> *ib = [NSMutableArray arrayWithCapacity:nchunks];

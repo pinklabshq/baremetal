@@ -88,10 +88,11 @@ static inline int is_private_buf(id<MTLBuffer> buf)
     return buf.storageMode == MTLStorageModePrivate || buf.contents == NULL;
 }
 
-// 4-byte offset alignment, buffer bounds, and 32-bit shader-offset wrap guard.
-static inline int check_range(id<MTLBuffer> buf, size_t off, size_t need)
+// Device match, 4-byte offset alignment, buffer bounds, and 32-bit offset guard.
+static inline int check_range(id<MTLDevice> dev, id<MTLBuffer> buf, size_t off,
+                              size_t need)
 {
-    if (buf == nil || (off & 3u) != 0u) return 0;
+    if (buf == nil || buf.device != dev || (off & 3u) != 0u) return 0;
     if (off > buf.length || need > buf.length - off) return 0;
     if (need > (size_t)UINT32_MAX || off > (size_t)UINT32_MAX - need) return 0;
     return 1;
@@ -1549,9 +1550,9 @@ static NSString *ts_metal_source_part2(void)
         "    const float inv_n = 1.0f / float(n);\n"
         "    const uint LD = 36u;\n"
         "\n"
-        "    threadgroup float sh_y[64u * 36u];\n"
-        "    threadgroup float sh_c[32u * 36u];\n"
-        "    threadgroup float sh_s[32u * 36u];\n"
+        "    alignas(16) threadgroup float sh_y[64u * 36u];\n"
+        "    alignas(16) threadgroup float sh_c[32u * 36u];\n"
+        "    alignas(16) threadgroup float sh_s[32u * 36u];\n"
         "    threadgroup float4 sh_fs[32];\n"
         "    if (tid < 32u) {\n"
         "        uint fk = f0 + tid;\n"
@@ -1903,6 +1904,20 @@ static NSString *ts_metal_source_part2(void)
         "    power_out[out_i] = ls_power_f(c1.x, c1.y, yc.x, yc.y, 0.5f * (1.0f + c2.x), 0.5f * c2.y, p.norm);\n"
         "}\n"
         "\n"
+        "static inline float gpu_log1p(float x) {\n"
+        "    if (fabs(x) < 1e-3f) {\n"
+        "        return x * fma(x, fma(x, fma(x, -0.25f, 1.0f / 3.0f), -0.5f), 1.0f);\n"
+        "    }\n"
+        "    return log(1.0f + x);\n"
+        "}\n"
+        "\n"
+        "static inline float gpu_expm1(float x) {\n"
+        "    if (fabs(x) < 1e-3f) {\n"
+        "        return x * fma(x, fma(x, fma(x, 1.0f / 24.0f, 1.0f / 6.0f), 0.5f), 1.0f);\n"
+        "    }\n"
+        "    return exp(x) - 1.0f;\n"
+        "}\n"
+        "\n"
         "kernel void ts_ls_peak_fap(device const float *power_out [[buffer(0)]],\n"
         "                           device const float *freqs [[buffer(1)]],\n"
         "                           device const float4 *fmeta [[buffer(2)]],\n"
@@ -1948,19 +1963,20 @@ static NSString *ts_metal_source_part2(void)
         "                float nu = (p.norm == 0u) ? float(p.len - 3u) : float(p.len - 2u);\n"
         "                if (nu <= 1.0f) fap = 1.0f - z;\n"
         "                else {\n"
-        "                    float omz = 1.0f - z;\n"
-        "                    float ps = exp(0.5f * nu * log(omz));\n"
+        "                    float l1mz = gpu_log1p(-z);\n"
+        "                    float lp = 0.5f * nu * l1mz;\n"
+        "                    float ps = (lp < -87.0f) ? 0.0f : exp(lp);\n"
         "                    float W = fmeta[0].x * sqrt(4.0f * PI_F * max(bmeta[b_rel].x, 0.0f));\n"
         "                    float lgr = gpu_lgamma(0.5f * nu) - gpu_lgamma(0.5f * (nu - 1.0f));\n"
         "                    float tau = 0.0f;\n"
         "                    if (W > 0.0f) {\n"
-        "                        float lt = log(W) + lgr + 0.5f * log(z) + 0.5f * (nu - 1.0f) * log(omz);\n"
-        "                        tau = (lt < -85.0f) ? 0.0f : exp(lt);\n"
+        "                        float lt = log(W) + lgr + 0.5f * log(z) + 0.5f * (nu - 1.0f) * l1mz;\n"
+        "                        tau = (lt < -87.0f) ? 0.0f : exp(lt);\n"
         "                    }\n"
         "                    if (ps >= 1.0f) fap = 1.0f;\n"
         "                    else {\n"
-        "                        float expo = log(1.0f - ps) - tau;\n"
-        "                        fap = (expo < -85.0f) ? 1.0f : clamp(1.0f - exp(expo), 0.0f, 1.0f);\n"
+        "                        float expo = gpu_log1p(-ps) - tau;\n"
+        "                        fap = (expo < -85.0f) ? 1.0f : clamp(-gpu_expm1(expo), 0.0f, 1.0f);\n"
         "                    }\n"
         "                }\n"
         "            }\n"
@@ -2680,14 +2696,39 @@ static NSString *ts_metal_source_part2(void)
         "                    float c = Hm[(k + 1u) * n + k], d = Hm[(k + 1u) * n + (k + 1u)];\n"
         "                    if (fabs(b0) >= fabs(c)) { vr[k] = b0; vr[k + 1u] = lr - a; vi[k + 1u] = li; }\n"
         "                    else { vr[k] = lr - d; vi[k] = li; vr[k + 1u] = c; }\n"
-        "                    for (int i = int(k) - 1; i >= 0; i--) {\n"
-        "                        float rr = 0.0f, ri = 0.0f;\n"
-        "                        for (uint j = uint(i + 1); j <= k + 1u; j++) { rr -= Hm[i * n + j] * vr[j]; ri -= Hm[i * n + j] * vi[j]; }\n"
-        "                        float dr = Hm[i * n + i] - lr, di = -li;\n"
-        "                        float den = fma(dr, dr, di * di);\n"
-        "                        if (den < 1e-20f) den = 1e-20f;\n"
-        "                        vr[i] = (rr * dr + ri * di) / den;\n"
-        "                        vi[i] = (ri * dr - rr * di) / den;\n"
+        "                    for (int i = int(k) - 1; i >= 0; ) {\n"
+        "                        if (i > 0 && fabs(Hm[i * n + (i - 1)]) > 1e-6f * (fabs(Hm[i * n + i]) + fabs(Hm[(i - 1) * n + (i - 1)]) + 1e-20f)) {\n"
+        "                            float r0r = 0.0f, r0i = 0.0f, r1r = 0.0f, r1i = 0.0f;\n"
+        "                            for (uint j = uint(i + 1); j <= k + 1u; j++) {\n"
+        "                                float t0 = Hm[(i - 1) * n + j], t1 = Hm[i * n + j];\n"
+        "                                r0r -= t0 * vr[j]; r0i -= t0 * vi[j];\n"
+        "                                r1r -= t1 * vr[j]; r1i -= t1 * vi[j];\n"
+        "                            }\n"
+        "                            float a00 = Hm[(i - 1) * n + (i - 1)] - lr, a01 = Hm[(i - 1) * n + i];\n"
+        "                            float a10 = Hm[i * n + (i - 1)], a11 = Hm[i * n + i] - lr;\n"
+        "                            float dr = fma(a00, a11, -li * li) - a01 * a10;\n"
+        "                            float di = -li * (a00 + a11);\n"
+        "                            float den = fma(dr, dr, di * di);\n"
+        "                            if (den < 1e-20f) den = 1e-20f;\n"
+        "                            float n0r = fma(a11, r0r, fma(li, r0i, -a01 * r1r));\n"
+        "                            float n0i = fma(a11, r0i, fma(-li, r0r, -a01 * r1i));\n"
+        "                            float n1r = fma(-a10, r0r, fma(a00, r1r, li * r1i));\n"
+        "                            float n1i = fma(-a10, r0i, fma(a00, r1i, -li * r1r));\n"
+        "                            vr[i - 1] = fma(n0r, dr, n0i * di) / den;\n"
+        "                            vi[i - 1] = fma(n0i, dr, -n0r * di) / den;\n"
+        "                            vr[i] = fma(n1r, dr, n1i * di) / den;\n"
+        "                            vi[i] = fma(n1i, dr, -n1r * di) / den;\n"
+        "                            i -= 2;\n"
+        "                        } else {\n"
+        "                            float rr = 0.0f, ri = 0.0f;\n"
+        "                            for (uint j = uint(i + 1); j <= k + 1u; j++) { rr -= Hm[i * n + j] * vr[j]; ri -= Hm[i * n + j] * vi[j]; }\n"
+        "                            float dr = Hm[i * n + i] - lr, di = -li;\n"
+        "                            float den = fma(dr, dr, di * di);\n"
+        "                            if (den < 1e-20f) den = 1e-20f;\n"
+        "                            vr[i] = (rr * dr + ri * di) / den;\n"
+        "                            vi[i] = (ri * dr - rr * di) / den;\n"
+        "                            i -= 1;\n"
+        "                        }\n"
         "                    }\n"
         "                    float nrm = 0.0f;\n"
         "                    for (uint i = 0u; i < n; i++) {\n"
@@ -4855,7 +4896,7 @@ static bm_status encode_mp_internal(
     const bm_ts_mp_params *params, uint32_t b_start, uint32_t b_end,
     int want_summary, BmTsScratch **sc_keep)
 {
-    if (ctx == NULL || cb == nil) return BM_ERR_ARG;
+    if (ctx == NULL || cb == nil || cb.device != ctx->dev) return BM_ERR_ARG;
     bm_status st = bm_ts_mp_params_check(params);
     if (st != BM_OK) return st;
     if (series_b.buf == NULL && params->len_b != 0u &&
@@ -4888,15 +4929,15 @@ static bm_status encode_mp_internal(
     const size_t b_len = self_join ? 0u : (size_t)B * nb * 4u;
     const size_t out_len = (size_t)B * la * 4u;
 
-    if (!check_range(a_b, series_a.off, a_len) ||
-        !check_range(po_b, profile_out.off, out_len) ||
-        !check_range(io_b, index_out.off, out_len)) {
+    if (!check_range(ctx->dev, a_b, series_a.off, a_len) ||
+        !check_range(ctx->dev, po_b, profile_out.off, out_len) ||
+        !check_range(ctx->dev, io_b, index_out.off, out_len)) {
         return BM_ERR_ARG;
     }
-    if (!self_join && !check_range(b_b, series_b.off, b_len)) return BM_ERR_ARG;
-    if (lo_b != nil && !check_range(lo_b, left_out.off, out_len)) return BM_ERR_ARG;
-    if (ro_b != nil && !check_range(ro_b, right_out.off, out_len)) return BM_ERR_ARG;
-    if (sm_b != nil && !check_range(sm_b, summary.off, TS_SUM_BYTES)) return BM_ERR_ARG;
+    if (!self_join && !check_range(ctx->dev, b_b, series_b.off, b_len)) return BM_ERR_ARG;
+    if (lo_b != nil && !check_range(ctx->dev, lo_b, left_out.off, out_len)) return BM_ERR_ARG;
+    if (ro_b != nil && !check_range(ctx->dev, ro_b, right_out.off, out_len)) return BM_ERR_ARG;
+    if (sm_b != nil && !check_range(ctx->dev, sm_b, summary.off, TS_SUM_BYTES)) return BM_ERR_ARG;
 
     ts_mtl_range outs[5] = {
         {po_b, profile_out.off, out_len},
@@ -5106,7 +5147,7 @@ static bm_status encode_pelt_internal(
     const bm_ts_pelt_params *params, uint32_t b_start, uint32_t b_end,
     int want_summary, BmTsScratch **sc_keep)
 {
-    if (ctx == NULL || cb == nil) return BM_ERR_ARG;
+    if (ctx == NULL || cb == nil || cb.device != ctx->dev) return BM_ERR_ARG;
     bm_status st = bm_ts_pelt_params_check(params);
     if (st != BM_OK) return st;
     if (cp_out.buf != NULL && params->max_cps == 0u) return BM_ERR_ARG;
@@ -5121,13 +5162,13 @@ static bm_status encode_pelt_internal(
     const size_t s_len = (size_t)B * N * 4u;
     const size_t cp_len = cp_b != nil ? (size_t)B * mc * 4u : 0u;
     const size_t b4_len = (size_t)B * 4u;
-    if (!check_range(s_b, series.off, s_len) ||
-        !check_range(nc_b, n_cp_out.off, b4_len)) {
+    if (!check_range(ctx->dev, s_b, series.off, s_len) ||
+        !check_range(ctx->dev, nc_b, n_cp_out.off, b4_len)) {
         return BM_ERR_ARG;
     }
-    if (cp_b != nil && !check_range(cp_b, cp_out.off, cp_len)) return BM_ERR_ARG;
-    if (co_b != nil && !check_range(co_b, cost_out.off, b4_len)) return BM_ERR_ARG;
-    if (sm_b != nil && !check_range(sm_b, summary.off, TS_SUM_BYTES)) return BM_ERR_ARG;
+    if (cp_b != nil && !check_range(ctx->dev, cp_b, cp_out.off, cp_len)) return BM_ERR_ARG;
+    if (co_b != nil && !check_range(ctx->dev, co_b, cost_out.off, b4_len)) return BM_ERR_ARG;
+    if (sm_b != nil && !check_range(ctx->dev, sm_b, summary.off, TS_SUM_BYTES)) return BM_ERR_ARG;
 
     ts_mtl_range outs[4] = {
         {cp_b, cp_out.off, cp_len},
@@ -5246,7 +5287,7 @@ static bm_status encode_ls_internal(
     bm_ts_buf summary, const bm_ts_ls_params *params, uint32_t b_start,
     uint32_t b_end, int want_summary, BmTsScratch **sc_keep)
 {
-    if (ctx == NULL || cb == nil) return BM_ERR_ARG;
+    if (ctx == NULL || cb == nil || cb.device != ctx->dev) return BM_ERR_ARG;
     bm_status st = bm_ts_ls_params_check(params);
     if (st != BM_OK) return st;
 
@@ -5267,17 +5308,17 @@ static bm_status encode_ls_internal(
     const size_t f_len = (size_t)F * 4u;
     const size_t p_len = (size_t)B * F * 4u;
     const size_t b_len = (size_t)B * 4u;
-    if (!check_range(t_b, times.off, t_len) ||
-        !check_range(v_b, values.off, v_len) ||
-        !check_range(f_b, freqs.off, f_len) ||
-        !check_range(p_b, power_out.off, p_len)) {
+    if (!check_range(ctx->dev, t_b, times.off, t_len) ||
+        !check_range(ctx->dev, v_b, values.off, v_len) ||
+        !check_range(ctx->dev, f_b, freqs.off, f_len) ||
+        !check_range(ctx->dev, p_b, power_out.off, p_len)) {
         return BM_ERR_ARG;
     }
-    if (w_b != nil && !check_range(w_b, weights.off, v_len)) return BM_ERR_ARG;
-    if (pf_b != nil && !check_range(pf_b, peak_freq_out.off, b_len)) return BM_ERR_ARG;
-    if (pp_b != nil && !check_range(pp_b, peak_power_out.off, b_len)) return BM_ERR_ARG;
-    if (fp_b != nil && !check_range(fp_b, fap_out.off, b_len)) return BM_ERR_ARG;
-    if (sm_b != nil && !check_range(sm_b, summary.off, TS_SUM_BYTES)) return BM_ERR_ARG;
+    if (w_b != nil && !check_range(ctx->dev, w_b, weights.off, v_len)) return BM_ERR_ARG;
+    if (pf_b != nil && !check_range(ctx->dev, pf_b, peak_freq_out.off, b_len)) return BM_ERR_ARG;
+    if (pp_b != nil && !check_range(ctx->dev, pp_b, peak_power_out.off, b_len)) return BM_ERR_ARG;
+    if (fp_b != nil && !check_range(ctx->dev, fp_b, fap_out.off, b_len)) return BM_ERR_ARG;
+    if (sm_b != nil && !check_range(ctx->dev, sm_b, summary.off, TS_SUM_BYTES)) return BM_ERR_ARG;
 
     ts_mtl_range outs[5] = {
         {p_b, power_out.off, p_len},
@@ -5553,7 +5594,7 @@ static bm_status encode_dmd_internal(
     bm_ts_buf recon_out, bm_ts_buf summary, const bm_ts_dmd_params *params,
     uint32_t b_start, uint32_t b_end, int want_summary, BmTsScratch **sc_keep)
 {
-    if (ctx == NULL || cb == nil) return BM_ERR_ARG;
+    if (ctx == NULL || cb == nil || cb.device != ctx->dev) return BM_ERR_ARG;
     bm_status st = bm_ts_dmd_params_check(params);
     if (st != BM_OK) return st;
     if (params->horizon > 0u && forecast_out.buf == NULL) return BM_ERR_ARG;
@@ -5580,17 +5621,17 @@ static bm_status encode_dmd_internal(
     const size_t r_len = (size_t)B * r * 4u;
     const size_t fc_len = (fc_b != nil && H > 0u) ? (size_t)B * D * H * 4u : 0u;
     const size_t rc_len = rc_b != nil ? in_len : 0u;
-    if (!check_range(s_b, snapshots.off, in_len) ||
-        !check_range(er_b, eig_re_out.off, r_len) ||
-        !check_range(ei_b, eig_im_out.off, r_len)) {
+    if (!check_range(ctx->dev, s_b, snapshots.off, in_len) ||
+        !check_range(ctx->dev, er_b, eig_re_out.off, r_len) ||
+        !check_range(ctx->dev, ei_b, eig_im_out.off, r_len)) {
         return BM_ERR_ARG;
     }
-    if (rr_b != nil && !check_range(rr_b, rate_re_out.off, r_len)) return BM_ERR_ARG;
-    if (ri_b != nil && !check_range(ri_b, rate_im_out.off, r_len)) return BM_ERR_ARG;
-    if (am_b != nil && !check_range(am_b, amp_out.off, r_len)) return BM_ERR_ARG;
-    if (fc_b != nil && H > 0u && !check_range(fc_b, forecast_out.off, fc_len)) return BM_ERR_ARG;
-    if (rc_b != nil && !check_range(rc_b, recon_out.off, rc_len)) return BM_ERR_ARG;
-    if (sm_b != nil && !check_range(sm_b, summary.off, TS_SUM_BYTES)) return BM_ERR_ARG;
+    if (rr_b != nil && !check_range(ctx->dev, rr_b, rate_re_out.off, r_len)) return BM_ERR_ARG;
+    if (ri_b != nil && !check_range(ctx->dev, ri_b, rate_im_out.off, r_len)) return BM_ERR_ARG;
+    if (am_b != nil && !check_range(ctx->dev, am_b, amp_out.off, r_len)) return BM_ERR_ARG;
+    if (fc_b != nil && H > 0u && !check_range(ctx->dev, fc_b, forecast_out.off, fc_len)) return BM_ERR_ARG;
+    if (rc_b != nil && !check_range(ctx->dev, rc_b, recon_out.off, rc_len)) return BM_ERR_ARG;
+    if (sm_b != nil && !check_range(ctx->dev, sm_b, summary.off, TS_SUM_BYTES)) return BM_ERR_ARG;
 
     ts_mtl_range outs[8] = {
         {er_b, eig_re_out.off, r_len},
@@ -5783,7 +5824,7 @@ static bm_status encode_ets_internal(
     const bm_ts_ets_params *params, uint32_t b_start, uint32_t b_end,
     int want_summary, BmTsScratch **sc_keep)
 {
-    if (ctx == NULL || cb == nil) return BM_ERR_ARG;
+    if (ctx == NULL || cb == nil || cb.device != ctx->dev) return BM_ERR_ARG;
     bm_status st = bm_ts_ets_params_check(params);
     if (st != BM_OK) return st;
     if (params->horizon > 0u && forecast_out.buf == NULL) return BM_ERR_ARG;
@@ -5808,18 +5849,18 @@ static bm_status encode_ets_internal(
     const size_t hp_len = (size_t)B * 4u * 4u;
     const size_t b_len = (size_t)B * 4u;
     const size_t h_len = H > 0u ? (size_t)B * H * 4u : 0u;
-    if (!check_range(y_b, series.off, y_len) ||
-        !check_range(ss_b, sse_out.off, b_len)) {
+    if (!check_range(ctx->dev, y_b, series.off, y_len) ||
+        !check_range(ctx->dev, ss_b, sse_out.off, b_len)) {
         return BM_ERR_ARG;
     }
-    if (in_b != nil && !check_range(in_b, init_states.off, st_len)) return BM_ERR_ARG;
-    if (hp_b != nil && !check_range(hp_b, params_out.off, hp_len)) return BM_ERR_ARG;
-    if (ai_b != nil && !check_range(ai_b, aicc_out.off, b_len)) return BM_ERR_ARG;
-    if (fc_b != nil && H > 0u && !check_range(fc_b, forecast_out.off, h_len)) return BM_ERR_ARG;
-    if (va_b != nil && H > 0u && !check_range(va_b, var_out.off, h_len)) return BM_ERR_ARG;
-    if (re_b != nil && !check_range(re_b, resid_out.off, y_len)) return BM_ERR_ARG;
-    if (so_b != nil && !check_range(so_b, states_out.off, st_len)) return BM_ERR_ARG;
-    if (sm_b != nil && !check_range(sm_b, summary.off, TS_SUM_BYTES)) return BM_ERR_ARG;
+    if (in_b != nil && !check_range(ctx->dev, in_b, init_states.off, st_len)) return BM_ERR_ARG;
+    if (hp_b != nil && !check_range(ctx->dev, hp_b, params_out.off, hp_len)) return BM_ERR_ARG;
+    if (ai_b != nil && !check_range(ctx->dev, ai_b, aicc_out.off, b_len)) return BM_ERR_ARG;
+    if (fc_b != nil && H > 0u && !check_range(ctx->dev, fc_b, forecast_out.off, h_len)) return BM_ERR_ARG;
+    if (va_b != nil && H > 0u && !check_range(ctx->dev, va_b, var_out.off, h_len)) return BM_ERR_ARG;
+    if (re_b != nil && !check_range(ctx->dev, re_b, resid_out.off, y_len)) return BM_ERR_ARG;
+    if (so_b != nil && !check_range(ctx->dev, so_b, states_out.off, st_len)) return BM_ERR_ARG;
+    if (sm_b != nil && !check_range(ctx->dev, sm_b, summary.off, TS_SUM_BYTES)) return BM_ERR_ARG;
 
     ts_mtl_range outs[8] = {
         {hp_b, params_out.off, hp_b != nil ? hp_len : 0u},
@@ -5949,7 +5990,7 @@ static bm_status encode_acf_stl_internal(
     const bm_ts_acf_stl_params *params, uint32_t b_start, uint32_t b_end,
     int want_summary, BmTsScratch **sc_keep)
 {
-    if (ctx == NULL || cb == nil) return BM_ERR_ARG;
+    if (ctx == NULL || cb == nil || cb.device != ctx->dev) return BM_ERR_ARG;
     bm_status st = bm_ts_acf_stl_params_check(params);
     if (st != BM_OK) return st;
     if (acf_out.buf == NULL && pacf_out.buf == NULL && ccf_out.buf == NULL &&
@@ -5973,15 +6014,15 @@ static bm_status encode_acf_stl_internal(
     const size_t x_len = (size_t)B * N * 4u;
     const size_t a_len = (size_t)B * (L + 1u) * 4u;
     const size_t c_len = (size_t)B * (2u * L + 1u) * 4u;
-    if (!check_range(x_b, series_x.off, x_len)) return BM_ERR_ARG;
-    if (y_b != nil && !check_range(y_b, series_y.off, x_len)) return BM_ERR_ARG;
-    if (ac_b != nil && !check_range(ac_b, acf_out.off, a_len)) return BM_ERR_ARG;
-    if (pa_b != nil && !check_range(pa_b, pacf_out.off, a_len)) return BM_ERR_ARG;
-    if (cc_b != nil && !check_range(cc_b, ccf_out.off, c_len)) return BM_ERR_ARG;
-    if (tr_b != nil && !check_range(tr_b, trend_out.off, x_len)) return BM_ERR_ARG;
-    if (se_b != nil && !check_range(se_b, seasonal_out.off, x_len)) return BM_ERR_ARG;
-    if (re_b != nil && !check_range(re_b, remainder_out.off, x_len)) return BM_ERR_ARG;
-    if (sm_b != nil && !check_range(sm_b, summary.off, TS_SUM_BYTES)) return BM_ERR_ARG;
+    if (!check_range(ctx->dev, x_b, series_x.off, x_len)) return BM_ERR_ARG;
+    if (y_b != nil && !check_range(ctx->dev, y_b, series_y.off, x_len)) return BM_ERR_ARG;
+    if (ac_b != nil && !check_range(ctx->dev, ac_b, acf_out.off, a_len)) return BM_ERR_ARG;
+    if (pa_b != nil && !check_range(ctx->dev, pa_b, pacf_out.off, a_len)) return BM_ERR_ARG;
+    if (cc_b != nil && !check_range(ctx->dev, cc_b, ccf_out.off, c_len)) return BM_ERR_ARG;
+    if (tr_b != nil && !check_range(ctx->dev, tr_b, trend_out.off, x_len)) return BM_ERR_ARG;
+    if (se_b != nil && !check_range(ctx->dev, se_b, seasonal_out.off, x_len)) return BM_ERR_ARG;
+    if (re_b != nil && !check_range(ctx->dev, re_b, remainder_out.off, x_len)) return BM_ERR_ARG;
+    if (sm_b != nil && !check_range(ctx->dev, sm_b, summary.off, TS_SUM_BYTES)) return BM_ERR_ARG;
 
     ts_mtl_range outs[7] = {
         {ac_b, acf_out.off, ac_b != nil ? a_len : 0u},
@@ -6158,22 +6199,22 @@ bm_status bm_gpu_ts_matrix_profile_f32(
         const size_t o_len = (size_t)B * la * 4u;
 
         // check_range on ALL required AND optional active buffers BEFORE CPU branch
-        if (!check_range((__bridge id<MTLBuffer>)series_a.buf, series_a.off, a_len) ||
-            !check_range((__bridge id<MTLBuffer>)profile_out.buf, profile_out.off, o_len) ||
-            !check_range((__bridge id<MTLBuffer>)index_out.buf, index_out.off, o_len)) {
+        if (!check_range(ctx->dev, (__bridge id<MTLBuffer>)series_a.buf, series_a.off, a_len) ||
+            !check_range(ctx->dev, (__bridge id<MTLBuffer>)profile_out.buf, profile_out.off, o_len) ||
+            !check_range(ctx->dev, (__bridge id<MTLBuffer>)index_out.buf, index_out.off, o_len)) {
             return BM_ERR_ARG;
         }
         if (!self_join &&
-            !check_range((__bridge id<MTLBuffer>)series_b.buf, series_b.off, b_len)) {
+            !check_range(ctx->dev, (__bridge id<MTLBuffer>)series_b.buf, series_b.off, b_len)) {
             return BM_ERR_ARG;
         }
         if (left_profile_out.buf != NULL &&
-            !check_range((__bridge id<MTLBuffer>)left_profile_out.buf,
+            !check_range(ctx->dev, (__bridge id<MTLBuffer>)left_profile_out.buf,
                          left_profile_out.off, o_len)) {
             return BM_ERR_ARG;
         }
         if (right_profile_out.buf != NULL &&
-            !check_range((__bridge id<MTLBuffer>)right_profile_out.buf,
+            !check_range(ctx->dev, (__bridge id<MTLBuffer>)right_profile_out.buf,
                          right_profile_out.off, o_len)) {
             return BM_ERR_ARG;
         }
@@ -6294,16 +6335,16 @@ bm_status bm_gpu_ts_pelt_f32(bm_gpu_ts *ctx, bm_ts_buf series, bm_ts_buf cp_out,
         if (st != BM_OK) return st;
 
         const uint32_t B = params->batch, N = params->len, mc = params->max_cps;
-        if (!check_range((__bridge id<MTLBuffer>)series.buf, series.off, (size_t)B * N * 4u) ||
-            !check_range((__bridge id<MTLBuffer>)n_cp_out.buf, n_cp_out.off, (size_t)B * 4u)) {
+        if (!check_range(ctx->dev, (__bridge id<MTLBuffer>)series.buf, series.off, (size_t)B * N * 4u) ||
+            !check_range(ctx->dev, (__bridge id<MTLBuffer>)n_cp_out.buf, n_cp_out.off, (size_t)B * 4u)) {
             return BM_ERR_ARG;
         }
         if (cp_out.buf != NULL &&
-            !check_range((__bridge id<MTLBuffer>)cp_out.buf, cp_out.off, (size_t)B * mc * 4u)) {
+            !check_range(ctx->dev, (__bridge id<MTLBuffer>)cp_out.buf, cp_out.off, (size_t)B * mc * 4u)) {
             return BM_ERR_ARG;
         }
         if (cost_out.buf != NULL &&
-            !check_range((__bridge id<MTLBuffer>)cost_out.buf, cost_out.off, (size_t)B * 4u)) {
+            !check_range(ctx->dev, (__bridge id<MTLBuffer>)cost_out.buf, cost_out.off, (size_t)B * 4u)) {
             return BM_ERR_ARG;
         }
 
@@ -6422,26 +6463,26 @@ bm_status bm_gpu_ts_lomb_scargle_f32(
         const size_t v_len = (size_t)B * N * 4u;
         const size_t p_len = (size_t)B * F * 4u;
         const size_t b_len = (size_t)B * 4u;
-        if (!check_range((__bridge id<MTLBuffer>)times.buf, times.off, t_len) ||
-            !check_range((__bridge id<MTLBuffer>)values.buf, values.off, v_len) ||
-            !check_range((__bridge id<MTLBuffer>)freqs.buf, freqs.off, (size_t)F * 4u) ||
-            !check_range((__bridge id<MTLBuffer>)power_out.buf, power_out.off, p_len)) {
+        if (!check_range(ctx->dev, (__bridge id<MTLBuffer>)times.buf, times.off, t_len) ||
+            !check_range(ctx->dev, (__bridge id<MTLBuffer>)values.buf, values.off, v_len) ||
+            !check_range(ctx->dev, (__bridge id<MTLBuffer>)freqs.buf, freqs.off, (size_t)F * 4u) ||
+            !check_range(ctx->dev, (__bridge id<MTLBuffer>)power_out.buf, power_out.off, p_len)) {
             return BM_ERR_ARG;
         }
         if (weights.buf != NULL &&
-            !check_range((__bridge id<MTLBuffer>)weights.buf, weights.off, v_len)) {
+            !check_range(ctx->dev, (__bridge id<MTLBuffer>)weights.buf, weights.off, v_len)) {
             return BM_ERR_ARG;
         }
         if (peak_freq_out.buf != NULL &&
-            !check_range((__bridge id<MTLBuffer>)peak_freq_out.buf, peak_freq_out.off, b_len)) {
+            !check_range(ctx->dev, (__bridge id<MTLBuffer>)peak_freq_out.buf, peak_freq_out.off, b_len)) {
             return BM_ERR_ARG;
         }
         if (peak_power_out.buf != NULL &&
-            !check_range((__bridge id<MTLBuffer>)peak_power_out.buf, peak_power_out.off, b_len)) {
+            !check_range(ctx->dev, (__bridge id<MTLBuffer>)peak_power_out.buf, peak_power_out.off, b_len)) {
             return BM_ERR_ARG;
         }
         if (fap_out.buf != NULL &&
-            !check_range((__bridge id<MTLBuffer>)fap_out.buf, fap_out.off, b_len)) {
+            !check_range(ctx->dev, (__bridge id<MTLBuffer>)fap_out.buf, fap_out.off, b_len)) {
             return BM_ERR_ARG;
         }
 
@@ -6578,29 +6619,29 @@ bm_status bm_gpu_ts_dmd_f32(bm_gpu_ts *ctx, bm_ts_buf snapshots,
         const size_t in_len = (size_t)B * D * T * 4u;
         const size_t r_len = (size_t)B * r * 4u;
         const size_t fc_len = H > 0u ? (size_t)B * D * H * 4u : 0u;
-        if (!check_range((__bridge id<MTLBuffer>)snapshots.buf, snapshots.off, in_len) ||
-            !check_range((__bridge id<MTLBuffer>)eig_re_out.buf, eig_re_out.off, r_len) ||
-            !check_range((__bridge id<MTLBuffer>)eig_im_out.buf, eig_im_out.off, r_len)) {
+        if (!check_range(ctx->dev, (__bridge id<MTLBuffer>)snapshots.buf, snapshots.off, in_len) ||
+            !check_range(ctx->dev, (__bridge id<MTLBuffer>)eig_re_out.buf, eig_re_out.off, r_len) ||
+            !check_range(ctx->dev, (__bridge id<MTLBuffer>)eig_im_out.buf, eig_im_out.off, r_len)) {
             return BM_ERR_ARG;
         }
         if (rate_re_out.buf != NULL &&
-            !check_range((__bridge id<MTLBuffer>)rate_re_out.buf, rate_re_out.off, r_len)) {
+            !check_range(ctx->dev, (__bridge id<MTLBuffer>)rate_re_out.buf, rate_re_out.off, r_len)) {
             return BM_ERR_ARG;
         }
         if (rate_im_out.buf != NULL &&
-            !check_range((__bridge id<MTLBuffer>)rate_im_out.buf, rate_im_out.off, r_len)) {
+            !check_range(ctx->dev, (__bridge id<MTLBuffer>)rate_im_out.buf, rate_im_out.off, r_len)) {
             return BM_ERR_ARG;
         }
         if (amp_out.buf != NULL &&
-            !check_range((__bridge id<MTLBuffer>)amp_out.buf, amp_out.off, r_len)) {
+            !check_range(ctx->dev, (__bridge id<MTLBuffer>)amp_out.buf, amp_out.off, r_len)) {
             return BM_ERR_ARG;
         }
         if (forecast_out.buf != NULL && H > 0u &&
-            !check_range((__bridge id<MTLBuffer>)forecast_out.buf, forecast_out.off, fc_len)) {
+            !check_range(ctx->dev, (__bridge id<MTLBuffer>)forecast_out.buf, forecast_out.off, fc_len)) {
             return BM_ERR_ARG;
         }
         if (recon_out.buf != NULL &&
-            !check_range((__bridge id<MTLBuffer>)recon_out.buf, recon_out.off, in_len)) {
+            !check_range(ctx->dev, (__bridge id<MTLBuffer>)recon_out.buf, recon_out.off, in_len)) {
             return BM_ERR_ARG;
         }
 
@@ -6734,36 +6775,36 @@ bm_status bm_gpu_ts_ets_f32(bm_gpu_ts *ctx, bm_ts_buf series,
         const size_t b_len = (size_t)B * 4u;
         const size_t h_len = H > 0u ? (size_t)B * H * 4u : 0u;
 
-        if (!check_range((__bridge id<MTLBuffer>)series.buf, series.off, y_len) ||
-            !check_range((__bridge id<MTLBuffer>)sse_out.buf, sse_out.off, b_len)) {
+        if (!check_range(ctx->dev, (__bridge id<MTLBuffer>)series.buf, series.off, y_len) ||
+            !check_range(ctx->dev, (__bridge id<MTLBuffer>)sse_out.buf, sse_out.off, b_len)) {
             return BM_ERR_ARG;
         }
         if (init_states.buf != NULL &&
-            !check_range((__bridge id<MTLBuffer>)init_states.buf, init_states.off, st_len)) {
+            !check_range(ctx->dev, (__bridge id<MTLBuffer>)init_states.buf, init_states.off, st_len)) {
             return BM_ERR_ARG;
         }
         if (params_out.buf != NULL &&
-            !check_range((__bridge id<MTLBuffer>)params_out.buf, params_out.off, (size_t)B * 16u)) {
+            !check_range(ctx->dev, (__bridge id<MTLBuffer>)params_out.buf, params_out.off, (size_t)B * 16u)) {
             return BM_ERR_ARG;
         }
         if (aicc_out.buf != NULL &&
-            !check_range((__bridge id<MTLBuffer>)aicc_out.buf, aicc_out.off, b_len)) {
+            !check_range(ctx->dev, (__bridge id<MTLBuffer>)aicc_out.buf, aicc_out.off, b_len)) {
             return BM_ERR_ARG;
         }
         if (forecast_out.buf != NULL && H > 0u &&
-            !check_range((__bridge id<MTLBuffer>)forecast_out.buf, forecast_out.off, h_len)) {
+            !check_range(ctx->dev, (__bridge id<MTLBuffer>)forecast_out.buf, forecast_out.off, h_len)) {
             return BM_ERR_ARG;
         }
         if (var_out.buf != NULL && H > 0u &&
-            !check_range((__bridge id<MTLBuffer>)var_out.buf, var_out.off, h_len)) {
+            !check_range(ctx->dev, (__bridge id<MTLBuffer>)var_out.buf, var_out.off, h_len)) {
             return BM_ERR_ARG;
         }
         if (resid_out.buf != NULL &&
-            !check_range((__bridge id<MTLBuffer>)resid_out.buf, resid_out.off, y_len)) {
+            !check_range(ctx->dev, (__bridge id<MTLBuffer>)resid_out.buf, resid_out.off, y_len)) {
             return BM_ERR_ARG;
         }
         if (states_out.buf != NULL &&
-            !check_range((__bridge id<MTLBuffer>)states_out.buf, states_out.off, st_len)) {
+            !check_range(ctx->dev, (__bridge id<MTLBuffer>)states_out.buf, states_out.off, st_len)) {
             return BM_ERR_ARG;
         }
 
@@ -6905,35 +6946,35 @@ bm_status bm_gpu_ts_acf_stl_f32(bm_gpu_ts *ctx, bm_ts_buf series_x,
         const size_t x_len = (size_t)B * N * 4u;
         const size_t a_len = (size_t)B * (L + 1u) * 4u;
         const size_t c_len = (size_t)B * (2u * L + 1u) * 4u;
-        if (!check_range((__bridge id<MTLBuffer>)series_x.buf, series_x.off, x_len)) {
+        if (!check_range(ctx->dev, (__bridge id<MTLBuffer>)series_x.buf, series_x.off, x_len)) {
             return BM_ERR_ARG;
         }
         if (series_y.buf != NULL &&
-            !check_range((__bridge id<MTLBuffer>)series_y.buf, series_y.off, x_len)) {
+            !check_range(ctx->dev, (__bridge id<MTLBuffer>)series_y.buf, series_y.off, x_len)) {
             return BM_ERR_ARG;
         }
         if (acf_out.buf != NULL &&
-            !check_range((__bridge id<MTLBuffer>)acf_out.buf, acf_out.off, a_len)) {
+            !check_range(ctx->dev, (__bridge id<MTLBuffer>)acf_out.buf, acf_out.off, a_len)) {
             return BM_ERR_ARG;
         }
         if (pacf_out.buf != NULL &&
-            !check_range((__bridge id<MTLBuffer>)pacf_out.buf, pacf_out.off, a_len)) {
+            !check_range(ctx->dev, (__bridge id<MTLBuffer>)pacf_out.buf, pacf_out.off, a_len)) {
             return BM_ERR_ARG;
         }
         if (ccf_out.buf != NULL &&
-            !check_range((__bridge id<MTLBuffer>)ccf_out.buf, ccf_out.off, c_len)) {
+            !check_range(ctx->dev, (__bridge id<MTLBuffer>)ccf_out.buf, ccf_out.off, c_len)) {
             return BM_ERR_ARG;
         }
         if (trend_out.buf != NULL &&
-            !check_range((__bridge id<MTLBuffer>)trend_out.buf, trend_out.off, x_len)) {
+            !check_range(ctx->dev, (__bridge id<MTLBuffer>)trend_out.buf, trend_out.off, x_len)) {
             return BM_ERR_ARG;
         }
         if (seasonal_out.buf != NULL &&
-            !check_range((__bridge id<MTLBuffer>)seasonal_out.buf, seasonal_out.off, x_len)) {
+            !check_range(ctx->dev, (__bridge id<MTLBuffer>)seasonal_out.buf, seasonal_out.off, x_len)) {
             return BM_ERR_ARG;
         }
         if (remainder_out.buf != NULL &&
-            !check_range((__bridge id<MTLBuffer>)remainder_out.buf, remainder_out.off, x_len)) {
+            !check_range(ctx->dev, (__bridge id<MTLBuffer>)remainder_out.buf, remainder_out.off, x_len)) {
             return BM_ERR_ARG;
         }
 

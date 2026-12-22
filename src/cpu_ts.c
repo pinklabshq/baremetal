@@ -1953,9 +1953,13 @@ TS_HIDDEN bm_status bm_ts_cpu_ls_range(
     int uniform_ok = ls_check_uniform_grid(freqs, nf, &w0, &dw);
     const uint32_t span = b1 - b0;
     const int shared_t = (params->flags & BM_TS_LS_FLAG_SHARED_TIMES) != 0u;
+    const uint32_t os_u = params->oversample == 0u ? 4u : params->oversample;
+    const int fft_fits =
+        uniform_ok && ((uint64_t)os_u * (uint64_t)nf * 4ull <= 262144ull);
     const int use_fft =
-        (params->algo == BM_TS_LS_ALGO_FFT) ||
-        (params->algo == BM_TS_LS_ALGO_AUTO && uniform_ok && nf >= 512u && n >= 256u);
+        fft_fits &&
+        ((params->algo == BM_TS_LS_ALGO_FFT) ||
+         (params->algo == BM_TS_LS_ALGO_AUTO && nf >= 4096u && n >= 1024u));
 
     // Fast shared-times direct NEON path: share cos/sin(w*t) across all series in [b0, b1)
     if (shared_t && weights == NULL && !use_fft && span >= 4u) {
@@ -2632,17 +2636,45 @@ static void dmd_schur_eigvecs_d(const double *T, const double *Z, uint32_t n,
                 vr[k] = lr - d; vi[k] = li;
                 vr[k + 1u] = c; vi[k + 1u] = 0.0;
             }
-            for (int i = (int)k - 1; i >= 0; i--) {
-                double rr = 0.0, ri = 0.0;
-                for (uint32_t j = (uint32_t)(i + 1); j <= k + 1u; j++) {
-                    rr -= T[i * n + j] * vr[j];
-                    ri -= T[i * n + j] * vi[j];
+            for (int i = (int)k - 1; i >= 0; ) {
+                if (i > 0 && fabs(T[i * n + (i - 1)]) > 1e-12 * (fabs(T[i * n + i]) + fabs(T[(i - 1) * n + (i - 1)]) + 1e-30)) {
+                    // 2x2 real Schur block at (i-1, i) for complex eigenvalue (lr, li)
+                    double r0r = 0.0, r0i = 0.0, r1r = 0.0, r1i = 0.0;
+                    for (uint32_t j = (uint32_t)(i + 1); j <= k + 1u; j++) {
+                        double t0 = T[(i - 1) * n + j], t1 = T[i * n + j];
+                        r0r -= t0 * vr[j]; r0i -= t0 * vi[j];
+                        r1r -= t1 * vr[j]; r1i -= t1 * vi[j];
+                    }
+                    double a00 = T[(i - 1) * n + (i - 1)] - lr;
+                    double a01 = T[(i - 1) * n + i];
+                    double a10 = T[i * n + (i - 1)];
+                    double a11 = T[i * n + i] - lr;
+                    double dr = (a00 * a11 - li * li) - a01 * a10;
+                    double di = -li * (a00 + a11);
+                    double den = dr * dr + di * di;
+                    if (den < 1e-28) den = 1e-28;
+                    double n0r = a11 * r0r + li * r0i - a01 * r1r;
+                    double n0i = a11 * r0i - li * r0r - a01 * r1i;
+                    double n1r = -a10 * r0r + a00 * r1r + li * r1i;
+                    double n1i = -a10 * r0i + a00 * r1i - li * r1r;
+                    vr[i - 1] = (n0r * dr + n0i * di) / den;
+                    vi[i - 1] = (n0i * dr - n0r * di) / den;
+                    vr[i] = (n1r * dr + n1i * di) / den;
+                    vi[i] = (n1i * dr - n1r * di) / den;
+                    i -= 2;
+                } else {
+                    double rr = 0.0, ri = 0.0;
+                    for (uint32_t j = (uint32_t)(i + 1); j <= k + 1u; j++) {
+                        rr -= T[i * n + j] * vr[j];
+                        ri -= T[i * n + j] * vi[j];
+                    }
+                    double dr = T[i * n + i] - lr, di = -li;
+                    double den = dr * dr + di * di;
+                    if (den < 1e-28) den = 1e-28;
+                    vr[i] = (rr * dr + ri * di) / den;
+                    vi[i] = (ri * dr - rr * di) / den;
+                    i -= 1;
                 }
-                double dr = T[i * n + i] - lr, di = -li;
-                double den = dr * dr + di * di;
-                if (den < 1e-28) den = 1e-28;
-                vr[i] = (rr * dr + ri * di) / den;
-                vi[i] = (ri * dr - rr * di) / den;
             }
             double nrm = 0.0;
             for (uint32_t i = 0u; i < n; i++) {
