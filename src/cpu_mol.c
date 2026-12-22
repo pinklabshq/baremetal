@@ -422,6 +422,12 @@ bm_status bm_mol_pb_params_check(const bm_mol_pb_params *p)
         p->threads > BM_MOL_MAX_THREADS) {
         return BM_ERR_RANGE;
     }
+    float inv_h = 1.0f / p->h;
+    float inv_h2 = inv_h * inv_h;
+    float h3 = (p->h * p->h) * p->h;
+    if (!isfinite(inv_h2) || inv_h2 <= 0.0f || !isfinite(h3)) {
+        return BM_ERR_RANGE;
+    }
     uint64_t xy = (uint64_t)p->nx * (uint64_t)p->ny;
     uint64_t vox = 0ull;
     if (mul_u64_ovf(xy, p->nz, &vox) || vox * 4ull > (uint64_t)UINT32_MAX ||
@@ -529,14 +535,28 @@ bm_status bm_mol_pb_setup_atoms_f32(
         ion_radius < 0.0f) {
         return BM_ERR_RANGE;
     }
+    uint32_t ast = 0u;
     for (uint32_t a = 0u; a < n_atoms; a++) {
         float ax = pos_rad[a * 4u + 0u], ay = pos_rad[a * 4u + 1u];
         float az = pos_rad[a * 4u + 2u], ar = pos_rad[a * 4u + 3u];
         if (!isfinite(ax) || !isfinite(ay) || !isfinite(az) || !isfinite(ar) ||
             !isfinite(charges[a])) {
-            return BM_ERR_NONFINITE;
+            ast |= MOL_ST_NONFINITE;
+        } else if (ar < 0.0f) {
+            ast |= MOL_ST_RANGE;
         }
-        if (ar < 0.0f) return BM_ERR_RANGE;
+    }
+    {
+        bm_status rv = flags_to_status(ast);
+        if (rv != BM_OK) return rv;
+    }
+    {
+        float inv_h_f = 1.0f / h;
+        float inv_h2_f = inv_h_f * inv_h_f;
+        float h3_f = (h * h) * h;
+        if (!isfinite(inv_h2_f) || inv_h2_f <= 0.0f || !isfinite(h3_f)) {
+            return BM_ERR_RANGE;
+        }
     }
 
     const size_t n_vox = (size_t)nx * (size_t)ny * (size_t)nz;
@@ -647,6 +667,13 @@ bm_status bm_mol_pb_setup_atoms_f32(
     return BM_OK;
 }
 
+static inline uint32_t dock_wrap_index_u32(float f0, uint32_t dim)
+{
+    float r = fmodf(f0, (float)dim);
+    if (r < 0.0f) r += (float)dim;
+    return ((uint32_t)r) & (dim - 1u);
+}
+
 bm_status bm_mol_dock_voxelize_grid_f32(const float *pos_rad,
                                         const float *vals_re_im,
                                         uint32_t n_atoms, uint32_t nx,
@@ -668,6 +695,29 @@ bm_status bm_mol_dock_voxelize_grid_f32(const float *pos_rad,
         nz > BM_MOL_DOCK_MAX_AXIS || h <= 0.0f) {
         return BM_ERR_RANGE;
     }
+    uint32_t vst = 0u;
+    for (uint32_t a = 0u; a < n_atoms; a++) {
+        float px = pos_rad[a * 4u + 0u];
+        float py = pos_rad[a * 4u + 1u];
+        float pz = pos_rad[a * 4u + 2u];
+        float vr = vals_re_im[a * 2u + 0u];
+        float vi = vals_re_im[a * 2u + 1u];
+        if (!isfinite(px) || !isfinite(py) || !isfinite(pz) || !isfinite(vr) ||
+            !isfinite(vi)) {
+            vst |= MOL_ST_NONFINITE;
+        } else {
+            float gx = (px + origin_x) / h;
+            float gy = (py + origin_y) / h;
+            float gz = (pz + origin_z) / h;
+            if (!isfinite(gx) || !isfinite(gy) || !isfinite(gz)) {
+                vst |= MOL_ST_RANGE;
+            }
+        }
+    }
+    {
+        bm_status rv = flags_to_status(vst);
+        if (rv != BM_OK) return rv;
+    }
     const size_t n_vox = (size_t)nx * (size_t)ny * (size_t)nz;
     memset(grid_out, 0, n_vox * 2u * sizeof(float));
     const uint32_t mx = nx - 1u, my = ny - 1u, mz = nz - 1u;
@@ -678,22 +728,14 @@ bm_status bm_mol_dock_voxelize_grid_f32(const float *pos_rad,
         float pz = pos_rad[a * 4u + 2u];
         float vr = vals_re_im[a * 2u + 0u];
         float vi = vals_re_im[a * 2u + 1u];
-        if (!isfinite(px) || !isfinite(py) || !isfinite(pz) || !isfinite(vr) ||
-            !isfinite(vi)) {
-            return BM_ERR_NONFINITE;
-        }
         float gx = (px + origin_x) / h;
         float gy = (py + origin_y) / h;
         float gz = (pz + origin_z) / h;
-        if (!isfinite(gx) || !isfinite(gy) || !isfinite(gz)) {
-            return BM_ERR_RANGE;
-        }
         float fx0 = floorf(gx), fy0 = floorf(gy), fz0 = floorf(gz);
         float fx = gx - fx0, fy = gy - fy0, fz = gz - fz0;
-        int64_t ix = (int64_t)fx0, iy = (int64_t)fy0, iz = (int64_t)fz0;
-        uint32_t x0 = (uint32_t)(ix & (int64_t)mx);
-        uint32_t y0 = (uint32_t)(iy & (int64_t)my);
-        uint32_t z0 = (uint32_t)(iz & (int64_t)mz);
+        uint32_t x0 = dock_wrap_index_u32(fx0, nx);
+        uint32_t y0 = dock_wrap_index_u32(fy0, ny);
+        uint32_t z0 = dock_wrap_index_u32(fz0, nz);
         uint32_t x1 = (x0 + 1u) & mx;
         uint32_t y1 = (y0 + 1u) & my;
         uint32_t z1 = (z0 + 1u) & mz;
@@ -923,6 +965,12 @@ static void sasa_worker(void *vctx, uint32_t part)
         float yi = c->pos_rad[i * 4u + 1u];
         float zi = c->pos_rad[i * 4u + 2u];
         float ri = c->pos_rad[i * 4u + 3u] + c->probe_radius;
+        if (!isfinite(ri)) {
+            st |= MOL_ST_RANGE;
+            c->area_out[i] = 0.0f;
+            if (c->exposed_out != NULL) c->exposed_out[i] = 0u;
+            continue;
+        }
         if (ri <= 0.0f) {
             c->area_out[i] = 0.0f;
             if (c->exposed_out != NULL) c->exposed_out[i] = 0u;
@@ -957,28 +1005,42 @@ static void sasa_worker(void *vctx, uint32_t part)
                         float yj = c->sorted_pr[p * 4u + 1u];
                         float zj = c->sorted_pr[p * 4u + 2u];
                         float rj = c->sorted_pr[p * 4u + 3u];
-                        if (rj <= 0.0f) continue;
-                        float dx = xj - xi;
-                        float dy = yj - yi;
-                        float dz = zj - zi;
-                        float d = norm3_safe_f32(dx, dy, dz);
-                        if (d >= ri + rj) continue;
-                        if (d == 0.0f) {
-                            if (rj > ri) {
+                        if (!isfinite(rj) || rj <= 0.0f) continue;
+                        double dx_d = (double)xj - (double)xi;
+                        double dy_d = (double)yj - (double)yi;
+                        double dz_d = (double)zj - (double)zi;
+                        double adx = fabs(dx_d), ady = fabs(dy_d), adz = fabs(dz_d);
+                        double dm = adx > ady ? adx : ady;
+                        if (adz > dm) dm = adz;
+                        double d_d = 0.0;
+                        if (dm > 0.0) {
+                            double sx = dx_d / dm, sy = dy_d / dm, sz = dz_d / dm;
+                            d_d = dm * sqrt(sx * sx + sy * sy + sz * sz);
+                        }
+                        double ri_d = (double)ri, rj_d = (double)rj;
+                        if (d_d >= ri_d + rj_d) continue;
+                        if (d_d == 0.0) {
+                            if (rj_d > ri_d) {
                                 buried_all = 1;
                                 break;
                             }
                             continue;
                         }
-                        if (rj > d + ri) {
+                        if (rj_d > d_d + ri_d) {
                             buried_all = 1;
                             break;
                         }
-                        if (ri >= d + rj) continue;
-                        float nx = dx / d, ny = dy / d, nz = dz / d;
-                        // Factored spherical-cap threshold t = (d^2+ri^2-rj^2)/(2*ri*d)
-                        float t = (d / (2.0f * ri)) +
-                                  ((ri - rj) / (2.0f * ri)) * ((ri + rj) / d);
+                        if (ri_d >= d_d + rj_d) continue;
+                        float nx = (float)(dx_d / d_d);
+                        float ny = (float)(dy_d / d_d);
+                        float nz = (float)(dz_d / d_d);
+                        // Scale-normalized spherical-cap threshold t = (d^2+ri^2-rj^2)/(2*ri*d)
+                        double sc = d_d > ri_d ? d_d : ri_d;
+                        if (rj_d > sc) sc = rj_d;
+                        double ds = d_d / sc, ris = ri_d / sc, rjs = rj_d / sc;
+                        float t = (float)((ds / (2.0 * ris)) +
+                                          ((ris - rjs) / (2.0 * ris)) *
+                                              ((ris + rjs) / ds));
                         nb_nx[nb_cnt] = nx;
                         nb_ny[nb_cnt] = ny;
                         nb_nz[nb_cnt] = nz;
@@ -1030,7 +1092,10 @@ static void sasa_worker(void *vctx, uint32_t part)
             }
         }
 
-        double area_d = four_pi_inv_m * (double)ri * (double)ri * (double)exp_cnt;
+        double area_d = (exp_cnt == 0u)
+                            ? 0.0
+                            : (four_pi_inv_m * (double)ri * (double)ri *
+                               (double)exp_cnt);
         float area_f = (float)area_d;
         if (!isfinite(area_f)) st |= MOL_ST_RANGE;
         c->area_out[i] = area_f;
@@ -1309,8 +1374,12 @@ static void gbsa_pass1_worker(void *vctx, uint32_t part)
             continue;
         }
         double R = 1.0 / inv_R;
-        double dR = R * R * ((double)ai / (double)rraw) * sech2 * du_dpsi;
-        float Rf = (float)R, dRf = (float)dR;
+        // Store dimensionless K_i = (dR_i / dI_i) / R_i^2 so Pass 2 cancels
+        // R_i^2 algebraically against 1/R_i^2 (immune to 1e-20f..1e20f overflow/FTZ).
+        double dR_k = (au > 360.0)
+                          ? 0.0
+                          : (((double)ai / (double)rraw) * sech2 * du_dpsi);
+        float Rf = (float)R, dRf = (float)dR_k;
         if (!isfinite(Rf) || !isfinite(dRf)) st |= MOL_ST_RANGE;
         c->born_rad[i] = Rf;
         c->dR_dI[i] = dRf;
@@ -1352,8 +1421,7 @@ static void gbsa_pass2_worker(void *vctx, uint32_t part)
         float xi = c->px[i], yi = c->py[i], zi = c->pz[i];
         float qi = c->q[i], Ri = c->R[i];
         double e_sum = -0.5 * (double)tau * ((double)qi * (double)qi / (double)Ri);
-        double b_sum = 0.5 * (double)tau *
-                       (((double)qi * (double)qi) / ((double)Ri * (double)Ri));
+        double b_sum = 0.5 * (double)tau * ((double)qi * (double)qi);
         double fx = 0.0, fy = 0.0, fz = 0.0;
 
         float32x4_t vxi = vdupq_n_f32(xi);
@@ -1382,7 +1450,11 @@ static void gbsa_pass2_worker(void *vctx, uint32_t part)
             if (!has_self && ri_normal && vminvq_u32(ok) != 0u) {
                 float32x4_t RR = vmulq_f32(vRi, Rj);
                 float32x4_t D = vmulq_f32(v_q25, vdivq_f32(d2, RR));
-                float32x4_t expD = neon_expf4(vnegq_f32(D));
+                uint32x4_t d_ok = vcltq_f32(D, vdupq_n_f32(88.0f));
+                float32x4_t D_cl = vminq_f32(D, vdupq_n_f32(88.0f));
+                float32x4_t expD =
+                    vbslq_f32(d_ok, neon_expf4(vnegq_f32(D_cl)),
+                              vdupq_n_f32(0.0f));
                 float32x4_t f2 = vfmaq_f32(d2, RR, expD);
                 float32x4_t f = vsqrtq_f32(f2);
                 float32x4_t qiqj = vmulq_f32(vqi, qj);
@@ -1395,9 +1467,13 @@ static void gbsa_pass2_worker(void *vctx, uint32_t part)
                     vfx = vfmaq_f32(vfx, dir_c, dx);
                     vfy = vfmaq_f32(vfy, dir_c, dy);
                     vfz = vfmaq_f32(vfz, dir_c, dz);
+                    float32x4_t expD_1pD = vbslq_f32(
+                        d_ok, vmulq_f32(expD, vaddq_f32(v_one, D_cl)),
+                        vdupq_n_f32(0.0f));
+                    float32x4_t ri_f = vdivq_f32(vRi, f);
+                    float32x4_t rr_f2 = vdivq_f32(RR, f2);
                     float32x4_t b_term = vmulq_f32(
-                        vmulq_f32(q_f3, Rj),
-                        vmulq_f32(expD, vaddq_f32(v_one, D)));
+                        vmulq_f32(qiqj, ri_f), vmulq_f32(rr_f2, expD_1pD));
                     vb = vaddq_f32(vb, b_term);
                 }
             } else {
@@ -1413,8 +1489,9 @@ static void gbsa_pass2_worker(void *vctx, uint32_t part)
                     if (rj_d > s) s = rj_d;
                     double ds = d / s, ris = ri_d / s, rjs = rj_d / s;
                     double rrs = ris * rjs;
-                    double D = (ds * ds) / (4.0 * rrs);
-                    double expD = exp(-D);
+                    double D = (rrs > 0.0) ? ((ds * ds) / (4.0 * rrs)) : 1000.0;
+                    double expD = (D < 700.0) ? exp(-D) : 0.0;
+                    double expD_1pD = (D < 700.0) ? (expD * (1.0 + D)) : 0.0;
                     double fs = sqrt(ds * ds + rrs * expD);
                     double f = fs * s;
                     e_sum += -0.5 * (double)tau * (qq / f);
@@ -1424,8 +1501,8 @@ static void gbsa_pass2_worker(void *vctx, uint32_t part)
                         fx += dir_c * ((double)xi - (double)c->px[jj]);
                         fy += dir_c * ((double)yi - (double)c->py[jj]);
                         fz += dir_c * ((double)zi - (double)c->pz[jj]);
-                        b_sum += 0.5 * (double)tau * q_f3 * rj_d * expD *
-                                 (1.0 + D);
+                        b_sum += 0.5 * (double)tau * qq * (ris / fs) *
+                                 ((rrs / (fs * fs)) * expD_1pD);
                     }
                 }
             }
@@ -1441,8 +1518,9 @@ static void gbsa_pass2_worker(void *vctx, uint32_t part)
             if (rj_d > s) s = rj_d;
             double ds = d / s, ris = ri_d / s, rjs = rj_d / s;
             double rrs = ris * rjs;
-            double D = (ds * ds) / (4.0 * rrs);
-            double expD = exp(-D);
+            double D = (rrs > 0.0) ? ((ds * ds) / (4.0 * rrs)) : 1000.0;
+            double expD = (D < 700.0) ? exp(-D) : 0.0;
+            double expD_1pD = (D < 700.0) ? (expD * (1.0 + D)) : 0.0;
             double fs = sqrt(ds * ds + rrs * expD);
             double f = fs * s;
             e_sum += -0.5 * (double)tau * (qq / f);
@@ -1452,7 +1530,8 @@ static void gbsa_pass2_worker(void *vctx, uint32_t part)
                 fx += dir_c * ((double)xi - (double)c->px[j]);
                 fy += dir_c * ((double)yi - (double)c->py[j]);
                 fz += dir_c * ((double)zi - (double)c->pz[j]);
-                b_sum += 0.5 * (double)tau * q_f3 * rj_d * expD * (1.0 + D);
+                b_sum += 0.5 * (double)tau * qq * (ris / fs) *
+                         ((rrs / (fs * fs)) * expD_1pD);
             }
         }
 
@@ -1638,13 +1717,18 @@ static bm_status gbsa_pack_soa(const float *pos_rad, const float *charges,
         } else if (r <= offset || sc <= 0.0f) {
             st |= MOL_ST_RANGE;
         } else {
-            px[i] = x;
-            py[i] = y;
-            pz[i] = z;
-            r_raw[i] = r;
             float rh = r - offset;
-            rho[i] = rh;
-            srho[i] = sc * rh;
+            float srh = sc * rh;
+            if (!isfinite(rh) || !isfinite(srh)) {
+                st |= MOL_ST_RANGE;
+            } else {
+                px[i] = x;
+                py[i] = y;
+                pz[i] = z;
+                r_raw[i] = r;
+                rho[i] = rh;
+                srho[i] = srh;
+            }
         }
     }
     return flags_to_status(st);
@@ -2946,9 +3030,9 @@ static void dock_orient_worker(void *vctx, uint32_t part)
             }
             float fx0 = floorf(gx), fy0 = floorf(gy), fz0 = floorf(gz);
             float fx = gx - fx0, fy = gy - fy0, fz = gz - fz0;
-            uint32_t x0 = (uint32_t)((int64_t)fx0 & (int64_t)mx);
-            uint32_t y0 = (uint32_t)((int64_t)fy0 & (int64_t)my);
-            uint32_t z0 = (uint32_t)((int64_t)fz0 & (int64_t)mz);
+            uint32_t x0 = dock_wrap_index_u32(fx0, nx);
+            uint32_t y0 = dock_wrap_index_u32(fy0, ny);
+            uint32_t z0 = dock_wrap_index_u32(fz0, nz);
             uint32_t x1 = (x0 + 1u) & mx;
             uint32_t y1 = (y0 + 1u) & my;
             uint32_t z1 = (z0 + 1u) & mz;
@@ -3576,7 +3660,7 @@ MOL_HIDDEN bm_status bm_mol_cpu_kabsch_range(
 {
     const uint32_t N = params->n_atoms;
     uint32_t vst = 0u;
-    double w_sum = 0.0;
+    double w_max = 0.0;
     double s_y = 0.0;
     for (uint32_t i = 0u; i < N; i++) {
         float rx = ref[i * 4u + 0u];
@@ -3588,32 +3672,63 @@ MOL_HIDDEN bm_status bm_mol_cpu_kabsch_range(
         } else if (wi < 0.0f) {
             vst |= MOL_ST_RANGE;
         } else {
-            w_sum += (double)wi;
+            if ((double)wi > w_max) w_max = (double)wi;
             double am = fmax(fabs((double)rx),
                              fmax(fabs((double)ry), fabs((double)rz)));
             if (am > s_y) s_y = am;
         }
     }
-    if (vst == 0u && !(w_sum > 0.0)) vst |= MOL_ST_RANGE;
+    if (vst == 0u && !(w_max > 0.0)) vst |= MOL_ST_RANGE;
+    // Enforce cross-input NONFINITE > RANGE when ref/weights hit RANGE
+    if (vst == MOL_ST_RANGE) {
+        for (uint32_t b = b0; b < b1 && (vst & MOL_ST_NONFINITE) == 0u; b++) {
+            const float *mob = mobile + (size_t)b * N * 4u;
+            for (uint32_t i = 0u; i < N; i++) {
+                if (!isfinite(mob[i * 4u + 0u]) ||
+                    !isfinite(mob[i * 4u + 1u]) ||
+                    !isfinite(mob[i * 4u + 2u])) {
+                    vst |= MOL_ST_NONFINITE;
+                    break;
+                }
+            }
+        }
+    }
     bm_status st = flags_to_status(vst);
     if (st != BM_OK) return st;
+
+    const size_t rc_bytes = align_up_64((size_t)N * 4u * sizeof(float));
+    const size_t wn_bytes =
+        weights != NULL ? align_up_64((size_t)N * sizeof(float)) : 0u;
+    int slot = -1;
+    uint8_t *buf = (uint8_t *)mol_scratch_alloc(rc_bytes + wn_bytes, &slot);
+    if (buf == NULL) return BM_ERR_MEMORY;
+    float *rc = (float *)buf;
+    float *w_norm = weights != NULL ? (float *)(buf + rc_bytes) : NULL;
+
+    double w_sum = 0.0;
+    if (w_norm != NULL) {
+        for (uint32_t i = 0u; i < N; i++) {
+            float wn = (float)((double)weights[i] / w_max);
+            w_norm[i] = wn;
+            w_sum += (double)wn;
+        }
+    } else {
+        w_sum = (double)N;
+    }
 
     const double sy = s_y > 0.0 ? s_y : 1.0;
     double bty[3] = {0.0, 0.0, 0.0};
     for (uint32_t i = 0u; i < N; i++) {
-        double wi = weights != NULL ? (double)weights[i] : 1.0;
+        double wi = w_norm != NULL ? (double)w_norm[i] : 1.0;
         bty[0] += wi * ((double)ref[i * 4u + 0u] / sy);
         bty[1] += wi * ((double)ref[i * 4u + 1u] / sy);
         bty[2] += wi * ((double)ref[i * 4u + 2u] / sy);
     }
     bty[0] /= w_sum; bty[1] /= w_sum; bty[2] /= w_sum;
 
-    int slot = -1;
-    float *rc = (float *)mol_scratch_alloc((size_t)N * 4u * sizeof(float), &slot);
-    if (rc == NULL) return BM_ERR_MEMORY;
     double eq_scaled = 0.0;
     for (uint32_t i = 0u; i < N; i++) {
-        double wi = weights != NULL ? (double)weights[i] : 1.0;
+        double wi = w_norm != NULL ? (double)w_norm[i] : 1.0;
         double qx = ((double)ref[i * 4u + 0u] / sy) - bty[0];
         double qy = ((double)ref[i * 4u + 1u] / sy) - bty[1];
         double qz = ((double)ref[i * 4u + 2u] / sy) - bty[2];
@@ -3632,7 +3747,7 @@ MOL_HIDDEN bm_status bm_mol_cpu_kabsch_range(
     wctx.mobile = mobile;
     wctx.ref = ref;
     wctx.ref_centered = rc;
-    wctx.weights = weights;
+    wctx.weights = w_norm;
     wctx.rot_out = rot_out;
     wctx.trans_out = trans_out;
     wctx.rmsd_out = rmsd_out;
@@ -3652,7 +3767,7 @@ MOL_HIDDEN bm_status bm_mol_cpu_kabsch_range(
         if (parts == 1u) kabsch_worker(&wctx, 0u);
         else bm_sme_pool_run(kabsch_worker, &wctx, parts);
     }
-    mol_scratch_free(rc, slot);
+    mol_scratch_free(buf, slot);
 
     double sum_r = 0.0, ssq = 0.0, peak = 0.0;
     uint32_t ost = 0u;
@@ -3754,7 +3869,6 @@ static void contact_worker(void *vctx, uint32_t part)
     const int periodic = (bx > 0.0f || by > 0.0f || bz > 0.0f);
     const uint32_t nbins = c->p.n_bins;
     const float rmax = c->p.rdf_r_max;
-    const float dr = nbins > 0u ? (rmax / (float)nbins) : 1.0f;
     uint32_t *hist = c->part_hist[part];
     if (nbins > 0u) memset(hist, 0, (size_t)nbins * sizeof(uint32_t));
 
@@ -3849,7 +3963,7 @@ static void contact_worker(void *vctx, uint32_t part)
                     for (uint32_t k = 0u; k < 4u; k++) {
                         float dk = d_arr[k], ck = c_arr[k];
                         if (nbins > 0u && dk < rmax) {
-                            uint32_t bin = (uint32_t)(dk / dr);
+                            uint32_t bin = (uint32_t)((dk / rmax) * (float)nbins);
                             if (bin >= nbins) bin = nbins - 1u;
                             hist[bin]++;
                         }
@@ -3889,7 +4003,7 @@ static void contact_worker(void *vctx, uint32_t part)
                     cout[(size_t)j * N + i] = cv;
                 }
                 if (nbins > 0u && d < rmax) {
-                    uint32_t bin = (uint32_t)(d / dr);
+                    uint32_t bin = (uint32_t)((d / rmax) * (float)nbins);
                     if (bin >= nbins) bin = nbins - 1u;
                     hist[bin]++;
                 }
@@ -3914,20 +4028,24 @@ MOL_HIDDEN void bm_mol_rdf_normalize(const uint32_t *counts, float *gr_out,
                                      const bm_mol_contact_params *p)
 {
     if (gr_out == NULL || counts == NULL || p->n_bins == 0u) return;
-    const double dr = (double)p->rdf_r_max / (double)p->n_bins;
-    const double vol =
+    // Algebraically cancel rdf_r_max^3 so extreme r_max (1e-35f..1e35f) never
+    // overflows or underflows volume or shell volume.
+    const double nb = (double)p->n_bins;
+    const double nb3 = nb * nb * nb;
+    const double rmax = (double)p->rdf_r_max;
+    const double vol_ratio =
         (p->box_x > 0.0f && p->box_y > 0.0f && p->box_z > 0.0f)
-            ? ((double)p->box_x * (double)p->box_y * (double)p->box_z)
-            : ((4.0 / 3.0) * MOL_PI * (double)p->rdf_r_max *
-               (double)p->rdf_r_max * (double)p->rdf_r_max);
-    const double rho = (double)p->n_atoms / vol;
-    const double pre = 2.0 / ((double)p->batch * (double)p->n_atoms * rho);
+            ? ((((double)p->box_x / rmax) * ((double)p->box_y / rmax) *
+                ((double)p->box_z / rmax)) *
+               (3.0 / (4.0 * MOL_PI)))
+            : 1.0;
+    const double base_pre =
+        (2.0 * vol_ratio * nb3) /
+        ((double)p->batch * (double)p->n_atoms * (double)p->n_atoms);
     for (uint32_t k = 0u; k < p->n_bins; k++) {
-        double r0 = (double)k * dr;
-        double r1 = (double)(k + 1u) * dr;
-        double vshell = (4.0 / 3.0) * MOL_PI * (r1 * r1 * r1 - r0 * r0 * r0);
-        gr_out[k] = vshell > 0.0 ? (float)((double)counts[k] * pre / vshell)
-                                 : 0.0f;
+        double kd = (double)k;
+        double shell_n = 3.0 * kd * kd + 3.0 * kd + 1.0;
+        gr_out[k] = (float)((double)counts[k] * base_pre / shell_n);
     }
 }
 

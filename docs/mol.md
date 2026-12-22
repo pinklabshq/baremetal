@@ -143,9 +143,10 @@ from `phi_init`. Interior faces use the harmonic mean dielectric
 flux-conservative, and the discrete operator scales cleanly by `1 / h^2`.
 
 - **Overflow-Safe Red-Black Newton-Gauss-Seidel:** On each red (`(x+y+z) & 1 == 0`)
-  and black (`1`) half-sweep, the nonlinear step evaluates `sinh(phi)` and
-  `cosh(phi)` with `|phi|` clamped at `20.0` (preventing float32 `exp(phi)`
-  overflow to `+Inf -> NaN`) and bounds the Newton update cleanly.
+  and black (`1`) half-sweep, the nonlinear step evaluates exact `sinh(phi)` /
+  `cosh(phi)` Newton updates for `|phi| <= 40.0` (with an asymptotic log-domain
+  step above `40.0` and residual `sinh` bounded at `|phi| = 80.0`), preventing
+  float32 `exp(phi)` overflow to `+Inf -> NaN` while bounding the step cleanly.
 - **Full-Multigrid V-Cycle in One Command Buffer:** Geometric coarsening builds
   a hierarchy of grids (`nx_l = (nx_{l-1} + 1) / 2` down to `max <= 8`),
   precomputing coarse face-averaged dielectrics and `kappa^2` once per solve.

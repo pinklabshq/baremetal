@@ -1707,6 +1707,389 @@ static void test_hw_shared_handle_tsan(id<MTLDevice> dev, id<MTLCommandQueue> q)
     bm_gpu_mol_free(ctx);
 }
 
+static void audit_make_rot_d(double w, double x, double y, double z, double R[9])
+{
+    double n = sqrt(w * w + x * x + y * y + z * z);
+    if (n == 0.0) { w = 1.0; x = y = z = 0.0; }
+    else { w /= n; x /= n; y /= n; z /= n; }
+    R[0] = 1.0 - 2.0 * (y * y + z * z); R[1] = 2.0 * (x * y - z * w); R[2] = 2.0 * (x * z + y * w);
+    R[3] = 2.0 * (x * y + z * w); R[4] = 1.0 - 2.0 * (x * x + z * z); R[5] = 2.0 * (y * z - x * w);
+    R[6] = 2.0 * (x * z - y * w); R[7] = 2.0 * (y * z + x * w); R[8] = 1.0 - 2.0 * (x * x + y * y);
+}
+
+static void test_cpu_audit_hardening(void)
+{
+    // 1. Periodic docking voxelization with huge finite coords (no float->int UB)
+    {
+        const uint32_t gn = 8u;
+        const size_t n_vox = (size_t)gn * gn * gn;
+        float *rec = (float *)calloc(n_vox * 2u, sizeof(float));
+        float lpos[8] = {1e25f, -1e25f, 1e25f, 1.0f, 1.25f, 2.5f, 3.75f, 1.0f};
+        float lval[4] = {1.0f, 0.5f, 2.0f, -0.5f};
+        CHECK(bm_mol_dock_voxelize_grid_f32(lpos, lval, 2u, gn, gn, gn, 1.0f,
+                                            0.0f, 0.0f, 0.0f, rec) == BM_OK);
+        double re_sum = 0.0;
+        for (size_t i = 0u; i < n_vox; i++) {
+            CHECK(isfinite(rec[i * 2u + 0u]) && isfinite(rec[i * 2u + 1u]));
+            re_sum += (double)rec[i * 2u + 0u];
+        }
+        CHECK(fabs(re_sum - 3.0) < 1e-4);
+
+        // NONFINITE > RANGE in bm_mol_dock_voxelize_grid_f32
+        float bad_p[8] = {1e38f, 0.0f, 0.0f, 1.0f, NAN, 0.0f, 0.0f, 1.0f};
+        CHECK(bm_mol_dock_voxelize_grid_f32(bad_p, lval, 2u, gn, gn, gn, 1e-10f,
+                                            0.0f, 0.0f, 0.0f, rec) ==
+              BM_ERR_NONFINITE);
+
+        // Full CPU FFT dock with huge finite ligand coordinate
+        float rot[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
+        bm_mol_dock_pose poses[4];
+        bm_mol_fft_dock_params dp = {gn, gn, gn, 2u, 1u, 4u, 1.0f,
+                                     0.0f, 0.0f, 0.0f, 2u, 0u};
+        CHECK(bm_cpu_mol_fft_dock_f32(rec, lpos, lval, rot, poses, NULL, &dp,
+                                      NULL) == BM_OK);
+        CHECK(isfinite(poses[0].score) && poses[0].score > 0.0f);
+        free(rec);
+    }
+
+    // 2. GBSA far-pair / tiny-radii (D >> 88 -> zero NaN) & scales*rho overflow
+    {
+        float pr[8] = {0.0f, 0.0f, 0.0f, 1e-20f, 100.0f, 0.0f, 0.0f, 1e-20f};
+        float q[2] = {1.0f, -1.0f};
+        float sc[2] = {0.85f, 0.85f};
+        float br[2] = {0}, f[8] = {0};
+        double e = 0.0;
+        bm_mol_gbsa_params gp = bm_mol_gbsa_params_default(2u);
+        gp.radius_offset = 0.0f;
+        gp.threads = 2u;
+        CHECK(bm_cpu_mol_gbsa_f32(pr, q, sc, br, f, &e, &gp, NULL) == BM_OK);
+        CHECK(isfinite(e));
+        for (int i = 0; i < 2; i++) CHECK(isfinite(br[i]) && br[i] > 0.0f);
+        for (int i = 0; i < 8; i++) CHECK(isfinite(f[i]));
+
+        float pr_ovf[8] = {0.0f, 0.0f, 0.0f, 1e25f, 10.0f, 0.0f, 0.0f, 1.5f};
+        float sc_ovf[2] = {1e25f, 0.85f};
+        CHECK(bm_cpu_mol_gbsa_f32(pr_ovf, q, sc_ovf, br, f, &e, &gp, NULL) ==
+              BM_ERR_RANGE);
+    }
+
+    // 3. SASA buried huge-radius (exposed == 0 -> area == 0.0f, BM_OK)
+    {
+        float pr[8] = {0.0f, 0.0f, 0.0f, 1e20f, 0.0f, 0.0f, 0.0f, 2e20f};
+        float ar[2] = {-1.0f, -1.0f};
+        uint32_t ex[2] = {99u, 99u};
+        bm_mol_sasa_params sp = {2u, 64u, 0.0f, 2u, 0u};
+        // Atom 0 is completely buried (area=0), atom 1 is exposed with ri=2e20 -> area overflows -> RANGE
+        CHECK(bm_cpu_mol_sasa_f32(pr, NULL, ar, ex, NULL, NULL, &sp, NULL) ==
+              BM_ERR_RANGE);
+        CHECK(ex[0] == 0u && ar[0] == 0.0f);
+
+        // Two normal atoms at extreme +/-3e38f span (no bbox span overflow)
+        float pr_span[8] = {-3e38f, 0.0f, 0.0f, 2.0f, 3e38f, 0.0f, 0.0f, 2.0f};
+        CHECK(bm_cpu_mol_sasa_f32(pr_span, NULL, ar, ex, NULL, NULL, &sp,
+                                  NULL) == BM_OK);
+        CHECK(ex[0] == 64u && ex[1] == 64u);
+        CHECK(fabsf(ar[0] - (float)(4.0 * 3.14159265358979323846 * 4.0)) < 1e-3f);
+    }
+
+    // 4. Kabsch extreme weights (1e25f and 1e-30f) + cross-input NONFINITE > RANGE
+    {
+        const uint32_t B = 4u, N = 16u;
+        float ref[16u * 4u], mob[4u * 16u * 4u];
+        float w1[16], w_hi[16], w_lo[16];
+        uint64_t rng = 0x16299ull;
+        for (uint32_t i = 0u; i < N; i++) {
+            ref[i * 4u + 0u] = (float)(u01(&rng) * 10.0 - 5.0);
+            ref[i * 4u + 1u] = (float)(u01(&rng) * 10.0 - 5.0);
+            ref[i * 4u + 2u] = (float)(u01(&rng) * 10.0 - 5.0);
+            ref[i * 4u + 3u] = 0.0f;
+            float base_w = (float)(0.5 + 1.5 * u01(&rng));
+            w1[i] = base_w;
+            w_hi[i] = base_w * 1e25f;
+            w_lo[i] = base_w * 1e-30f;
+        }
+        for (uint32_t b = 0u; b < B; b++) {
+            double R[9];
+            audit_make_rot_d(u01(&rng) - 0.5, u01(&rng) - 0.5, u01(&rng) - 0.5,
+                             u01(&rng) - 0.5, R);
+            for (uint32_t i = 0u; i < N; i++) {
+                double x = ref[i * 4u + 0u], y = ref[i * 4u + 1u],
+                       z = ref[i * 4u + 2u];
+                mob[(b * N + i) * 4u + 0u] =
+                    (float)(R[0] * x + R[1] * y + R[2] * z + 3.0);
+                mob[(b * N + i) * 4u + 1u] =
+                    (float)(R[3] * x + R[4] * y + R[5] * z - 2.0);
+                mob[(b * N + i) * 4u + 2u] =
+                    (float)(R[6] * x + R[7] * y + R[8] * z + 1.5);
+                mob[(b * N + i) * 4u + 3u] = 0.0f;
+            }
+        }
+        float R1[36], T1[16], D1[4], Rh[36], Th[16], Dh[4], Rl[36], Tl[16], Dl[4];
+        bm_mol_kabsch_params kp = {B, N, 2u, 0u};
+        CHECK(bm_cpu_mol_kabsch_rmsd_f32(mob, ref, w1, R1, T1, D1, NULL, &kp,
+                                         NULL) == BM_OK);
+        CHECK(bm_cpu_mol_kabsch_rmsd_f32(mob, ref, w_hi, Rh, Th, Dh, NULL, &kp,
+                                         NULL) == BM_OK);
+        CHECK(bm_cpu_mol_kabsch_rmsd_f32(mob, ref, w_lo, Rl, Tl, Dl, NULL, &kp,
+                                         NULL) == BM_OK);
+        for (uint32_t k = 0u; k < 36u; k++) {
+            CHECK(fabsf(Rh[k] - R1[k]) < 1e-4f);
+            CHECK(fabsf(Rl[k] - R1[k]) < 1e-4f);
+        }
+        for (uint32_t b = 0u; b < B; b++) {
+            CHECK(Dh[b] < 1e-3f && Dl[b] < 1e-3f);
+        }
+        // Cross-input NONFINITE > RANGE: weights[0] < 0 AND mobile has NaN
+        float w_neg[16];
+        memcpy(w_neg, w1, sizeof w_neg);
+        w_neg[0] = -1.0f;
+        mob[5] = NAN;
+        CHECK(bm_cpu_mol_kabsch_rmsd_f32(mob, ref, w_neg, Rh, Th, Dh, NULL, &kp,
+                                         NULL) == BM_ERR_NONFINITE);
+    }
+
+    // 5. Contact/RDF extreme rdf_r_max (1e-37f and 1e20f) with zero FTZ/ovf
+    {
+        float coords_lo[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.5e-37f, 0.0f, 0.0f, 0.0f};
+        uint32_t rc_lo[1000];
+        float gr_lo[1000];
+        bm_mol_contact_params cp_lo = {1u, 2u, 1e-37f, 0.0f, 1e-37f, 1000u,
+                                       0.0f, 0.0f, 0.0f, 2u, 0u};
+        CHECK(bm_cpu_mol_contact_map_f32(coords_lo, NULL, NULL, NULL, NULL,
+                                         rc_lo, gr_lo, &cp_lo, NULL) == BM_OK);
+        uint32_t tot = 0u;
+        for (uint32_t k = 0u; k < 1000u; k++) {
+            tot += rc_lo[k];
+            CHECK(isfinite(gr_lo[k]));
+        }
+        CHECK(tot == 1u && rc_lo[500] == 1u && gr_lo[500] > 0.0f);
+
+        float coords_hi[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.5e20f, 0.0f, 0.0f, 0.0f};
+        uint32_t rc_hi[64];
+        float gr_hi[64];
+        bm_mol_contact_params cp_hi = {1u, 2u, 1e20f, 0.0f, 1e20f, 64u,
+                                       0.0f, 0.0f, 0.0f, 2u, 0u};
+        CHECK(bm_cpu_mol_contact_map_f32(coords_hi, NULL, NULL, NULL, NULL,
+                                         rc_hi, gr_hi, &cp_hi, NULL) == BM_OK);
+        CHECK(rc_hi[32] == 1u && isfinite(gr_hi[32]) && gr_hi[32] > 0.0f);
+    }
+
+    // 6. PB extreme h rejected cleanly + pb_setup NONFINITE > RANGE
+    {
+        bm_mol_pb_params pp = {8u, 8u, 8u, 1e-25f, BM_MOL_PB_LINEAR, 2u, 1u, 1u,
+                               8u, 0.0f, 1u, 0u};
+        CHECK(bm_mol_pb_params_check(&pp) == BM_ERR_RANGE);
+        pp.h = 1e20f;
+        CHECK(bm_mol_pb_params_check(&pp) == BM_ERR_RANGE);
+
+        float ap[8] = {1.0f, 1.0f, 1.0f, -1.0f, NAN, 1.0f, 1.0f, 1.0f};
+        float aq[2] = {1.0f, -1.0f};
+        float tmp[512];
+        CHECK(bm_mol_pb_setup_atoms_f32(ap, aq, 2u, 8u, 8u, 8u, 0.5f, 0.0f,
+                                        0.0f, 0.0f, 2.0f, 78.5f, 0.1f, 1.0f,
+                                        tmp, tmp, tmp, tmp) == BM_ERR_NONFINITE);
+    }
+}
+
+static void test_hw_audit_hardening(id<MTLDevice> dev, id<MTLCommandQueue> q)
+{
+    bm_gpu_mol *ctx_g = NULL, *ctx_h = NULL;
+    CHECK(bm_gpu_mol_create((__bridge void *)dev, (__bridge void *)q,
+                            BM_MOL_GPU, &ctx_g, NULL, 0u) == BM_OK);
+    CHECK(bm_gpu_mol_create((__bridge void *)dev, (__bridge void *)q,
+                            BM_MOL_HETERO, &ctx_h, NULL, 0u) == BM_OK);
+
+    // 1. GPU FFT docking with huge finite coords (1e25f / -1e25f) matches CPU
+    {
+        const uint32_t gn = 8u;
+        const size_t n_vox = (size_t)gn * gn * gn;
+        id<MTLBuffer> b_rec = alloc_shared(dev, n_vox * 8u);
+        id<MTLBuffer> b_lp = alloc_shared(dev, 2u * 16u);
+        id<MTLBuffer> b_lv = alloc_shared(dev, 2u * 8u);
+        id<MTLBuffer> b_rot = alloc_shared(dev, 36u);
+        id<MTLBuffer> b_po = alloc_shared(dev, 4u * sizeof(bm_mol_dock_pose));
+        float lpos[8] = {1e25f, -1e25f, 1e25f, 1.0f, 1.25f, 2.5f, 3.75f, 1.0f};
+        float lval[4] = {1.0f, 0.5f, 2.0f, -0.5f};
+        float rot[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
+        memcpy(b_lp.contents, lpos, sizeof lpos);
+        memcpy(b_lv.contents, lval, sizeof lval);
+        memcpy(b_rot.contents, rot, sizeof rot);
+        CHECK(bm_mol_dock_voxelize_grid_f32(lpos, lval, 2u, gn, gn, gn, 1.0f,
+                                            0.0f, 0.0f, 0.0f,
+                                            (float *)b_rec.contents) == BM_OK);
+        bm_mol_fft_dock_params dp = {gn, gn, gn, 2u, 1u, 4u, 1.0f,
+                                     0.0f, 0.0f, 0.0f, 2u, 0u};
+        bm_mol_dock_pose cpu_p[4];
+        CHECK(bm_cpu_mol_fft_dock_f32((const float *)b_rec.contents, lpos, lval,
+                                      rot, cpu_p, NULL, &dp, NULL) == BM_OK);
+        CHECK(bm_gpu_mol_fft_dock_f32(ctx_g, mbuf(b_rec, 0), mbuf(b_lp, 0),
+                                      mbuf(b_lv, 0), mbuf(b_rot, 0),
+                                      mbuf(b_po, 0), mbuf(nil, 0), &dp,
+                                      NULL) == BM_OK);
+        const bm_mol_dock_pose *gp = (const bm_mol_dock_pose *)b_po.contents;
+        CHECK(gp[0].tx == cpu_p[0].tx && gp[0].ty == cpu_p[0].ty &&
+              gp[0].tz == cpu_p[0].tz);
+        CHECK(fabsf(gp[0].score - cpu_p[0].score) < 1e-3f);
+    }
+
+    // 2. GPU & HETERO GBSA tiny-radii far pairs (D >> 88 -> zero NaN)
+    {
+        const uint32_t N = 64u;
+        id<MTLBuffer> b_pr = alloc_shared(dev, N * 16u);
+        id<MTLBuffer> b_q = alloc_shared(dev, N * 4u);
+        id<MTLBuffer> b_br = alloc_shared(dev, N * 4u);
+        id<MTLBuffer> b_f = alloc_shared(dev, N * 16u);
+        float *pr = (float *)b_pr.contents;
+        float *qv = (float *)b_q.contents;
+        for (uint32_t i = 0u; i < N; i++) {
+            pr[i * 4u + 0u] = (float)i * 50.0f;
+            pr[i * 4u + 1u] = 0.0f;
+            pr[i * 4u + 2u] = 0.0f;
+            pr[i * 4u + 3u] = 1e-20f;
+            qv[i] = (i & 1u) ? 1.0f : -1.0f;
+        }
+        bm_mol_gbsa_params gp = bm_mol_gbsa_params_default(N);
+        gp.radius_offset = 0.0f;
+        double eg = 0.0, eh = 0.0;
+        CHECK(bm_gpu_mol_gbsa_f32(ctx_g, mbuf(b_pr, 0), mbuf(b_q, 0),
+                                  mbuf(nil, 0), mbuf(b_br, 0), mbuf(b_f, 0),
+                                  &eg, &gp, NULL) == BM_OK);
+        CHECK(isfinite(eg));
+        for (uint32_t i = 0u; i < N * 4u; i++) {
+            CHECK(isfinite(((const float *)b_f.contents)[i]));
+        }
+        CHECK(bm_gpu_mol_gbsa_f32(ctx_h, mbuf(b_pr, 0), mbuf(b_q, 0),
+                                  mbuf(nil, 0), mbuf(b_br, 0), mbuf(b_f, 0),
+                                  &eh, &gp, NULL) == BM_OK);
+        CHECK(isfinite(eh) && fabs(eh - eg) / (fabs(eg) + 1.0) < 1e-4);
+    }
+
+    // 3. GPU SASA extreme +/-3e38f span & buried huge-radius parity
+    {
+        id<MTLBuffer> b_pr = alloc_shared(dev, 2u * 16u);
+        id<MTLBuffer> b_ar = alloc_shared(dev, 2u * 4u);
+        id<MTLBuffer> b_ex = alloc_shared(dev, 2u * 4u);
+        float pr_span[8] = {-3e38f, 0.0f, 0.0f, 2.0f, 3e38f, 0.0f, 0.0f, 2.0f};
+        memcpy(b_pr.contents, pr_span, sizeof pr_span);
+        bm_mol_sasa_params sp = {2u, 64u, 0.0f, 2u, 0u};
+        CHECK(bm_gpu_mol_sasa_f32(ctx_g, mbuf(b_pr, 0), mbuf(nil, 0),
+                                  mbuf(b_ar, 0), mbuf(b_ex, 0), NULL, NULL,
+                                  &sp, NULL) == BM_OK);
+        const uint32_t *ex = (const uint32_t *)b_ex.contents;
+        const float *ar = (const float *)b_ar.contents;
+        CHECK(ex[0] == 64u && ex[1] == 64u);
+        CHECK(fabsf(ar[0] - (float)(4.0 * 3.14159265358979323846 * 4.0)) < 1e-3f);
+
+        // Atom 0 completely buried inside Atom 1 (ri=1e20, rj=2e20) -> ex[0]==0, ar[0]==0
+        float pr_bur[8] = {0.0f, 0.0f, 0.0f, 1e20f, 0.0f, 0.0f, 0.0f, 2e20f};
+        memcpy(b_pr.contents, pr_bur, sizeof pr_bur);
+        CHECK(bm_gpu_mol_sasa_f32(ctx_g, mbuf(b_pr, 0), mbuf(nil, 0),
+                                  mbuf(b_ar, 0), mbuf(b_ex, 0), NULL, NULL,
+                                  &sp, NULL) == BM_ERR_RANGE);
+        CHECK(ex[0] == 0u && ar[0] == 0.0f);
+    }
+
+    // 4. GPU & HETERO Kabsch extreme weights + cross-input NONFINITE > RANGE
+    {
+        const uint32_t B = 64u, N = 32u;
+        id<MTLBuffer> b_mob = alloc_shared(dev, B * N * 16u);
+        id<MTLBuffer> b_ref = alloc_shared(dev, N * 16u);
+        id<MTLBuffer> b_w = alloc_shared(dev, N * 4u);
+        id<MTLBuffer> b_rot = alloc_shared(dev, B * 36u);
+        id<MTLBuffer> b_tr = alloc_shared(dev, B * 16u);
+        id<MTLBuffer> b_rm = alloc_shared(dev, B * 4u);
+        uint64_t rng = 0x162BBull;
+        float *ref = (float *)b_ref.contents;
+        float *w = (float *)b_w.contents;
+        for (uint32_t i = 0u; i < N; i++) {
+            ref[i * 4u + 0u] = (float)(u01(&rng) * 10.0 - 5.0);
+            ref[i * 4u + 1u] = (float)(u01(&rng) * 10.0 - 5.0);
+            ref[i * 4u + 2u] = (float)(u01(&rng) * 10.0 - 5.0);
+            ref[i * 4u + 3u] = 0.0f;
+            w[i] = (float)(0.5 + u01(&rng)) * 1e25f;
+        }
+        float *mob = (float *)b_mob.contents;
+        for (uint32_t b = 0u; b < B; b++) {
+            double R[9];
+            audit_make_rot_d(u01(&rng) - 0.5, u01(&rng) - 0.5, u01(&rng) - 0.5,
+                             u01(&rng) - 0.5, R);
+            for (uint32_t i = 0u; i < N; i++) {
+                double x = ref[i * 4u + 0u], y = ref[i * 4u + 1u],
+                       z = ref[i * 4u + 2u];
+                mob[(b * N + i) * 4u + 0u] =
+                    (float)(R[0] * x + R[1] * y + R[2] * z + 2.0);
+                mob[(b * N + i) * 4u + 1u] =
+                    (float)(R[3] * x + R[4] * y + R[5] * z - 1.0);
+                mob[(b * N + i) * 4u + 2u] =
+                    (float)(R[6] * x + R[7] * y + R[8] * z + 0.5);
+                mob[(b * N + i) * 4u + 3u] = 0.0f;
+            }
+        }
+        bm_mol_kabsch_params kp = {B, N, 2u, 0u};
+        CHECK(bm_gpu_mol_kabsch_rmsd_f32(ctx_g, mbuf(b_mob, 0), mbuf(b_ref, 0),
+                                         mbuf(b_w, 0), mbuf(b_rot, 0),
+                                         mbuf(b_tr, 0), mbuf(b_rm, 0),
+                                         mbuf(nil, 0), &kp, NULL) == BM_OK);
+        for (uint32_t b = 0u; b < B; b++) {
+            CHECK(isfinite(((const float *)b_rm.contents)[b]) &&
+                  ((const float *)b_rm.contents)[b] < 1e-3f);
+        }
+        for (uint32_t i = 0u; i < N; i++) w[i] = (float)(0.5 + u01(&rng)) * 1e-30f;
+        CHECK(bm_gpu_mol_kabsch_rmsd_f32(ctx_h, mbuf(b_mob, 0), mbuf(b_ref, 0),
+                                         mbuf(b_w, 0), mbuf(b_rot, 0),
+                                         mbuf(b_tr, 0), mbuf(b_rm, 0),
+                                         mbuf(nil, 0), &kp, NULL) == BM_OK);
+        for (uint32_t b = 0u; b < B; b++) {
+            CHECK(isfinite(((const float *)b_rm.contents)[b]) &&
+                  ((const float *)b_rm.contents)[b] < 1e-3f);
+        }
+        // Cross-input NONFINITE > RANGE on GPU & HETERO
+        w[0] = -1.0f;
+        mob[(B - 1u) * N * 4u] = NAN;
+        CHECK(bm_gpu_mol_kabsch_rmsd_f32(ctx_g, mbuf(b_mob, 0), mbuf(b_ref, 0),
+                                         mbuf(b_w, 0), mbuf(b_rot, 0),
+                                         mbuf(b_tr, 0), mbuf(b_rm, 0),
+                                         mbuf(nil, 0), &kp, NULL) ==
+              BM_ERR_NONFINITE);
+        CHECK(bm_gpu_mol_kabsch_rmsd_f32(ctx_h, mbuf(b_mob, 0), mbuf(b_ref, 0),
+                                         mbuf(b_w, 0), mbuf(b_rot, 0),
+                                         mbuf(b_tr, 0), mbuf(b_rm, 0),
+                                         mbuf(nil, 0), &kp, NULL) ==
+              BM_ERR_NONFINITE);
+    }
+
+    // 5. GPU & HETERO Contact/RDF tiny (1e-37f, 1000 bins) & huge (1e20f) r_max
+    {
+        id<MTLBuffer> b_c = alloc_shared(dev, 2u * 16u);
+        id<MTLBuffer> b_rc = alloc_shared(dev, 1000u * 4u);
+        id<MTLBuffer> b_gr = alloc_shared(dev, 1000u * 4u);
+        float coords_lo[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.5e-37f, 0.0f, 0.0f, 0.0f};
+        memcpy(b_c.contents, coords_lo, sizeof coords_lo);
+        bm_mol_contact_params cp_lo = {1u, 2u, 1e-37f, 0.0f, 1e-37f, 1000u,
+                                       0.0f, 0.0f, 0.0f, 2u, 0u};
+        CHECK(bm_gpu_mol_contact_map_f32(ctx_g, mbuf(b_c, 0), mbuf(nil, 0),
+                                         mbuf(nil, 0), mbuf(nil, 0),
+                                         mbuf(nil, 0), mbuf(b_rc, 0),
+                                         mbuf(b_gr, 0), &cp_lo, NULL) == BM_OK);
+        const uint32_t *rc = (const uint32_t *)b_rc.contents;
+        const float *gr = (const float *)b_gr.contents;
+        CHECK(rc[500] == 1u && isfinite(gr[500]) && gr[500] > 0.0f);
+
+        float coords_hi[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.5e20f, 0.0f, 0.0f, 0.0f};
+        memcpy(b_c.contents, coords_hi, sizeof coords_hi);
+        bm_mol_contact_params cp_hi = {1u, 2u, 1e20f, 0.0f, 1e20f, 64u,
+                                       0.0f, 0.0f, 0.0f, 2u, 0u};
+        CHECK(bm_gpu_mol_contact_map_f32(ctx_g, mbuf(b_c, 0), mbuf(nil, 0),
+                                         mbuf(nil, 0), mbuf(nil, 0),
+                                         mbuf(nil, 0), mbuf(b_rc, 0),
+                                         mbuf(b_gr, 0), &cp_hi, NULL) == BM_OK);
+        CHECK(rc[32] == 1u && isfinite(gr[32]) && gr[32] > 0.0f);
+    }
+
+    bm_gpu_mol_free(ctx_g);
+    bm_gpu_mol_free(ctx_h);
+}
+
 int main(int argc, char **argv)
 {
     @autoreleasepool {
@@ -1723,6 +2106,7 @@ int main(int argc, char **argv)
             test_hw_single_cb_encode_canaries(dev, q);
             test_hw_hetero_splits_and_recal(dev, q);
             test_hw_shared_handle_tsan(dev, q);
+            test_hw_audit_hardening(dev, q);
         } else {
             test_validation_and_priority();
             test_cpu_sasa();
@@ -1732,6 +2116,7 @@ int main(int argc, char **argv)
             test_cpu_kabsch();
             test_cpu_contact_map();
             test_cpu_concurrency_tls();
+            test_cpu_audit_hardening();
         }
         if (g_failures != 0) {
             fprintf(stderr, "test_mol: %d failure(s)\n", g_failures);
