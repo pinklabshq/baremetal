@@ -188,7 +188,7 @@ static inline float hypot_safe_f(float a, float b)
     if (m == 0.0f) return 0.0f;
     if (!isfinite(m)) return m;
     float ra = a / m, rb = b / m;
-    return m * sqrtf(ra * ra + rb * rb);
+    return m * sqrtf(fmaf(ra, ra, rb * rb));
 }
 
 static inline float vec_max_abs(const float *x, size_t n, int *has_nonfinite)
