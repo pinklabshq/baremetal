@@ -768,8 +768,7 @@ static void snn_hh_worker(void *arg, uint32_t idx, uint32_t chunks)
     }
 
     const float dt = d->dt;
-    const float inv_cm = 1.0f / d->c_m;
-    const float dt_cm = dt * inv_cm;
+    const float dt_cm = dt / d->c_m;
     const float gl = d->g_l, el = d->e_l;
     const float gna = d->g_na, ena = d->e_na;
     const float gk = d->g_k, ek = d->e_k;
@@ -884,16 +883,16 @@ static void snn_hh_worker(void *arg, uint32_t idx, uint32_t chunks)
                 hinf, vsubq_f32(vh, hinf), neon_expf4(vnegq_f32(vmulq_f32(sh, v_dt))));
             float32x4_t nnew = vfmaq_f32(
                 ninf, vsubq_f32(vn, ninf), neon_expf4(vnegq_f32(vmulq_f32(sn, v_dt))));
-            mnew = vminq_f32(vmaxq_f32(mnew, v_zero), v_one);
-            hnew = vminq_f32(vmaxq_f32(hnew, v_zero), v_one);
-            nnew = vminq_f32(vmaxq_f32(nnew, v_zero), v_one);
-
             const uint32x4_t ok = vandq_u32(
                 vcltq_f32(vabsq_f32(vnew), v_inf),
                 vandq_u32(vcltq_f32(vabsq_f32(mnew), v_inf),
                           vandq_u32(vcltq_f32(vabsq_f32(hnew), v_inf),
                                     vcltq_f32(vabsq_f32(nnew), v_inf))));
             if (vminvq_u32(ok) == 0u) bad = 1;
+
+            mnew = vminq_f32(vmaxq_f32(mnew, v_zero), v_one);
+            hnew = vminq_f32(vmaxq_f32(hnew, v_zero), v_one);
+            nnew = vminq_f32(vmaxq_f32(nnew, v_zero), v_one);
 
             float vprev_a[4], vnew_a[4];
             vst1q_f32(vprev_a, vv);
@@ -1335,7 +1334,7 @@ static void hines_solve_4_trees(const hines_range_ctx *c, uint32_t b0,
     const uint32_t T = c->desc->n_steps;
     const int is_cn = (c->desc->scheme == BM_NEURO_HINES_CN);
     const float theta = is_cn ? 0.5f : 1.0f;
-    const float inv_th_dt = 1.0f / (theta * c->desc->dt);
+    const float th_dt = theta * c->desc->dt;
     const int32_t *par = c->parent;
 
     float *vv = scratch;
@@ -1353,7 +1352,7 @@ static void hines_solve_4_trees(const hines_range_ctx *c, uint32_t b0,
             const uint32_t b = b0 + (k < cnt ? k : 0u);
             const size_t idx = (size_t)b * C + i;
             const float gaxi = i > 0u ? c->g_ax[idx] : 0.0f;
-            const float cmi = c->c_m[idx] * inv_th_dt;
+            const float cmi = c->c_m[idx] / th_dt;
             const float gli = c->g_l[idx];
             const float eli = c->e_l[idx];
             const float gsi = c->g_syn != NULL ? c->g_syn[idx] : 0.0f;
@@ -1389,20 +1388,29 @@ static void hines_solve_4_trees(const hines_range_ctx *c, uint32_t b0,
         const float32x4_t dp_new = vfmaq_f32(vsubq_f32(dp, gi), gi, rem);
         vst1q_f32(dd + (size_t)p * 4u, dp_new);
     }
+    int has_nf = 0, has_rng = 0;
     for (uint32_t i = 0u; i < C; i++) {
         for (uint32_t k = 0u; k < cnt; k++) {
             const float dval = dd[(size_t)i * 4u + k];
             if (!isfinite(dval)) {
-                atomic_record_err((_Atomic int *)&c->err, BM_ERR_NONFINITE);
-                return;
+                has_nf = 1;
+            } else if (!(dval > 0.0f)) {
+                has_rng = 1;
+            } else if (dval < 1e-18f || dval > 1e18f) {
+                use_fast_inv = 0;
             }
-            if (!(dval > 0.0f)) {
-                atomic_record_err((_Atomic int *)&c->err, BM_ERR_RANGE);
-                return;
-            }
-            if (dval < 1e-18f || dval > 1e18f) use_fast_inv = 0;
         }
-        if (use_fast_inv) {
+    }
+    if (has_nf) {
+        atomic_record_err((_Atomic int *)&c->err, BM_ERR_NONFINITE);
+        return;
+    }
+    if (has_rng) {
+        atomic_record_err((_Atomic int *)&c->err, BM_ERR_RANGE);
+        return;
+    }
+    if (use_fast_inv) {
+        for (uint32_t i = 0u; i < C; i++) {
             const float32x4_t di = vld1q_f32(dd + (size_t)i * 4u);
             vst1q_f32(id + (size_t)i * 4u, vdivq_f32(vdupq_n_f32(1.0f), di));
         }
@@ -2598,10 +2606,15 @@ HIDDEN bm_status bm_neuro_spike_match_nms_cpu(
             if (is_peak) {
                 if (found < cap) {
                     const uint32_t k = best_k[t];
+                    const float amp = do_norm ? (s / tpl_norms[k]) : s;
+                    if (!isfinite(amp)) {
+                        free(best_sc);
+                        free(best_k);
+                        return BM_ERR_NONFINITE;
+                    }
                     spike_time_out[found] = t;
                     spike_tpl_out[found] = k;
-                    spike_amp_out[found] =
-                        do_norm ? (s / tpl_norms[k]) : s;
+                    spike_amp_out[found] = amp;
                 }
                 found++;
             }
@@ -3521,19 +3534,10 @@ HIDDEN bm_status bm_neuro_validate_connectome(
 static inline float wc_sigmoid_f32(float x, float a, float theta)
 {
     const float z = a * (x - theta);
+    if (isnan(z)) return NAN;
     if (z > 40.0f) return 1.0f;
     if (z < -40.0f) return 0.0f;
     return 1.0f / (1.0f + expf(-z));
-}
-
-static inline float32x4_t neon_wc_sigmoid4(float32x4_t x, float32x4_t a,
-                                           float32x4_t theta)
-{
-    const float32x4_t z = vmulq_f32(a, vsubq_f32(x, theta));
-    const float32x4_t zc =
-        vmaxq_f32(vminq_f32(z, vdupq_n_f32(40.0f)), vdupq_n_f32(-40.0f));
-    return vdivq_f32(vdupq_n_f32(1.0f),
-                     vaddq_f32(vdupq_n_f32(1.0f), neon_expf4(vnegq_f32(zc))));
 }
 
 static inline void bw_deriv_f32(float e_drive, float s, float f, float v,
@@ -3892,7 +3896,6 @@ static void conn_range_worker(void *arg, uint32_t idx, uint32_t chunks)
     } else {
         for (uint32_t r = a; r < b; r++) conn_wc_1(c, r, sc);
     }
-    (void)neon_wc_sigmoid4;
 }
 
 HIDDEN bm_status bm_neuro_cpu_connectome_range(

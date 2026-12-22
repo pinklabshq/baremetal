@@ -303,7 +303,7 @@ typedef struct neuro_hines_p {
     uint32_t b_lo;
     uint32_t b_hi;
     uint32_t mask; // 1=has_gsyn, 2=has_iinj, 4=has_traj
-    float inv_th_dt;
+    float th_dt;
 } neuro_hines_p;
 
 typedef struct neuro_stdp_p {
@@ -379,7 +379,7 @@ static NSString *neuro_msl_part1(void)
     "};\n"
     "struct HinesP {\n"
     "    uint n_trees, n_comp, n_steps, scheme, b_lo, b_hi, mask;\n"
-    "    float inv_th_dt;\n"
+    "    float th_dt;\n"
     "};\n"
     "struct StdpP {\n"
     "    uint n_neurons, n_synapses, n_steps, words, e_lo, e_hi, mask, pad0;\n"
@@ -414,7 +414,7 @@ static NSString *neuro_msl_part1(void)
     "}\n"
     "static inline float wc_sig(float x, float a, float th) {\n"
     "    float z = a * (x - th);\n"
-    "    if (!isfinite(z)) return NAN;\n"
+    "    if (isnan(z)) return NAN;\n"
     "    if (z > 40.0f) return 1.0f;\n"
     "    if (z < -40.0f) return 0.0f;\n"
     "    return 1.0f / (1.0f + exp(-z));\n"
@@ -812,7 +812,7 @@ static NSString *neuro_msl_part2(void)
     "    }\n"
     "}\n"
     "// 32 trees per simdgroup (1 thread per tree) with coalesced AoSoA-32 scratch.\n"
-    "// When C <= 128, v and rhs live in TG SRAM; when 128 < C <= 256, v lives in TG SRAM.\n"
+    "// When C <= 32, v and rhs live in TG SRAM; when 32 < C <= 64, v lives in TG SRAM.\n"
     "kernel void k_hines_sg32(device const int *par [[buffer(0)]],\n"
     "                         device const float *gax_in [[buffer(1)]],\n"
     "                         device const float *cm_in [[buffer(2)]],\n"
@@ -857,7 +857,7 @@ static NSString *neuro_msl_part2(void)
     "    for (uint i = 0u; i < C; i++) {\n"
     "        uint s = i * 32u + tid;\n"
     "        float ga = (i > 0u) ? gax_in[base + i] : 0.0f;\n"
-    "        float cmi = cm_in[base + i] * p.inv_th_dt;\n"
+    "        float cmi = cm_in[base + i] / p.th_dt;\n"
     "        float gli = gl_in[base + i];\n"
     "        float eli = el_in[base + i];\n"
     "        float gsi = hgs ? gsyn_in[base + i] : 0.0f;\n"
@@ -882,14 +882,16 @@ static NSString *neuro_msl_part2(void)
     "        float dp = d_arr[sp];\n"
     "        d_arr[sp] = fma(gi, (di - gi) / di, dp - gi);\n"
     "    }\n"
-    "    bool fast_inv = true;\n"
+    "    bool fast_inv = true, has_nf = false, has_rng = false;\n"
     "    for (uint i = 0u; i < C; i++) {\n"
     "        uint s = i * 32u + tid;\n"
     "        float dv = d_arr[s];\n"
-    "        if (!isfinite(dv)) { st_or(st, NEURO_ST_NONFIN); return; }\n"
-    "        if (!(dv > 0.0f)) { st_or(st, NEURO_ST_RANGE); return; }\n"
-    "        if (dv < 1e-18f || dv > 1e18f) fast_inv = false;\n"
+    "        if (!isfinite(dv)) has_nf = true;\n"
+    "        else if (!(dv > 0.0f)) has_rng = true;\n"
+    "        else if (dv < 1e-18f || dv > 1e18f) fast_inv = false;\n"
     "    }\n"
+    "    if (has_nf) { st_or(st, NEURO_ST_NONFIN); return; }\n"
+    "    if (has_rng) { st_or(st, NEURO_ST_RANGE); return; }\n"
     "    if (fast_inv) {\n"
     "        for (uint i = 0u; i < C; i++) {\n"
     "            uint s = i * 32u + tid;\n"
@@ -1372,7 +1374,7 @@ static NSString *neuro_msl_part3(void)
     "        }\n"
     "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
     "        bool no_rare = (!do_norm) || (s_rn[64] == 0.0f && s_rn[65] == 0.0f);\n"
-    "        if (no_rare && ((p.K & 3u) == 0u) && (lt0 + half_r * 32u + 32u <= span) && (k0_n + 64u <= p.K)) {\n"
+    "        if (no_rare && ((p.mask & 4u) != 0u) && ((p.K & 3u) == 0u) && (lt0 + half_r * 32u + 32u <= span) && (k0_n + 64u <= p.K)) {\n"
     "            for (uint idx = tid; idx < 32u * 16u; idx += 256u) {\n"
     "                uint lr = idx >> 4u, lc = (idx & 15u) << 2u;\n"
     "                float4 v = *(threadgroup float4 *)(cblk + lr * 68u + lc);\n"
@@ -1491,8 +1493,10 @@ static NSString *neuro_msl_part3(void)
     "        uint pos = blk_off[tgid] + sg_base + loc;\n"
     "        if (pos < p.max_spikes) {\n"
     "            uint k = best_k[t];\n"
+    "            float amp = ((p.mask & 1u) != 0u) ? (best_sc[t] / norms[k]) : best_sc[t];\n"
+    "            if (!isfinite(amp)) st_or(st, NEURO_ST_NONFIN);\n"
     "            sp_t[pos] = t; sp_k[pos] = k;\n"
-    "            sp_a[pos] = ((p.mask & 1u) != 0u) ? (best_sc[t] / norms[k]) : best_sc[t];\n"
+    "            sp_a[pos] = amp;\n"
     "        }\n"
     "    }\n"
     "}\n"
@@ -1542,7 +1546,7 @@ static NSString *neuro_msl_part3(void)
     "    simdgroup_float8x8 acc[2][4];\n"
     "    for (uint i = 0u; i < 2u; i++) for (uint j = 0u; j < 4u; j++) acc[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);\n"
     "    uint ar = tid >> 2u, ac = (tid & 3u) << 2u;\n"
-    "    bool al_d = ((p.D & 3u) == 0u);\n"
+    "    bool al_d = ((p.D & 3u) == 0u) && ((p.mask & 2u) != 0u);\n"
     "    if (d_lo < d_hi) {\n"
     "        float4 ra = sloc_ld4(L, r0 + ar, p.M, d_lo + ac, d_hi, p.D, 0u, al_d);\n"
     "        float4 rb = sloc_ld4(L, c0 + ar, p.M, d_lo + ac, d_hi, p.D, 0u, al_d);\n"
@@ -1609,7 +1613,7 @@ static NSString *neuro_msl_part3(void)
     "    uint r = gid / M, c = gid - r * M;\n"
     "    float c1 = C[(ulong)r * M + c], c2 = C[(ulong)c * M + r];\n"
     "    if (!isfinite(c1) || !isfinite(c2)) { st_or(st, NEURO_ST_NONFIN); return; }\n"
-    "    float cv = 0.5f * (c1 + c2);\n"
+    "    float cv = 0.5f * c1 + 0.5f * c2;\n"
     "    float gv;\n"
     "    if (p.method == 3u) {\n"
     "        gv = cv + ((r == c) ? p.lambda : 0.0f);\n"
@@ -1637,7 +1641,7 @@ static NSString *neuro_msl_part3(void)
     "    uint mm = M * M;\n"
     "    for (uint idx = tid; idx < mm; idx += NEURO_TG) {\n"
     "        uint r = idx / M, c = idx - r * M;\n"
-    "        Lc[idx] = 0.5f * (C[idx] + C[(ulong)c * M + r]);\n"
+    "        Lc[idx] = 0.5f * C[idx] + 0.5f * C[(ulong)c * M + r];\n"
     "        Rinv[idx] = (r == c) ? 1.0f : 0.0f;\n"
     "    }\n"
     "    threadgroup_barrier(mem_flags::mem_device);\n"
@@ -1663,8 +1667,10 @@ static NSString *neuro_msl_part3(void)
     "                tc -= Lc[(ulong)i * M + k] * Lc[(ulong)j * M + k];\n"
     "                tg -= G[(ulong)i * M + k] * G[(ulong)j * M + k];\n"
     "            }\n"
-    "            Lc[(ulong)i * M + j] = tc / dc;\n"
-    "            G[(ulong)i * M + j] = tg / dg;\n"
+    "            float vc_o = tc / dc, vg_o = tg / dg;\n"
+    "            if (!isfinite(vc_o) || !isfinite(vg_o)) st_or(st, NEURO_ST_NONFIN);\n"
+    "            Lc[(ulong)i * M + j] = vc_o;\n"
+    "            G[(ulong)i * M + j] = vg_o;\n"
     "        }\n"
     "        for (uint i = tid; i < j; i += NEURO_TG) {\n"
     "            Lc[(ulong)i * M + j] = 0.0f; G[(ulong)i * M + j] = 0.0f;\n"
@@ -1697,7 +1703,9 @@ static NSString *neuro_msl_part3(void)
     "    for (uint i = 0u; i < M; i++) {\n"
     "        float s = rhs[(ulong)i * cols + gid];\n"
     "        for (uint k = 0u; k < i; k++) s -= R[(ulong)i * M + k] * tmp[k];\n"
-    "        tmp[i] = s / R[(ulong)i * M + i];\n"
+    "        float vf = s / R[(ulong)i * M + i];\n"
+    "        if (!isfinite(vf)) st_or(st, NEURO_ST_NONFIN);\n"
+    "        tmp[i] = vf;\n"
     "    }\n"
     "    for (uint ii = M; ii > 0u; ii--) {\n"
     "        uint i = ii - 1u;\n"
@@ -1740,7 +1748,7 @@ static NSString *neuro_msl_part3(void)
     "    uint ar = tid >> 2u, ac = (tid & 3u) << 2u;\n"
     "    uint br = tid >> 4u, bc = (tid & 15u) << 2u;\n"
     "    bool al_m = ((p.M & 3u) == 0u);\n"
-    "    bool al_l = (((p.D | p.d_lo) & 3u) == 0u);\n"
+    "    bool al_l = (((p.D | p.d_lo) & 3u) == 0u) && ((p.mask & 2u) != 0u);\n"
     "    for (uint m0 = 0u; m0 < p.M; m0 += 64u) {\n"
     "        simdgroup_float8x8 acc[2][4];\n"
     "        for (uint i = 0u; i < 2u; i++) for (uint j = 0u; j < 4u; j++) acc[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);\n"
@@ -1818,13 +1826,13 @@ static NSString *neuro_msl_part3(void)
     "        } else if (isfinite(ssq) && ssq > 1e-30f && ssq < 1e30f) {\n"
     "            l2 = sqrt(ssq);\n"
     "        } else {\n"
-    "            float inv = 1.0f / mx, s2 = 0.0f;\n"
+    "            float s2 = 0.0f;\n"
     "            uint gd = p.d_lo + d0 + tid;\n"
     "            for (uint m = 0u; m < p.M; m++) {\n"
     "                float vm = 0.0f;\n"
     "                for (uint k = 0u; k < p.M; k++) vm = fma(nmat[(ulong)m * p.M + k], L[(ulong)k * p.D + gd], vm);\n"
     "                if (!isfinite(vm)) { st_or(st, NEURO_ST_NONFIN); return; }\n"
-    "                float u = vm * inv;\n"
+    "                float u = vm / mx;\n"
     "                s2 = fma(u, u, s2);\n"
     "            }\n"
     "            l2 = mx * sqrt(s2);\n"
@@ -1854,7 +1862,7 @@ static NSString *neuro_msl_part3(void)
     "    simdgroup_float8x8 acc[2][4];\n"
     "    for (uint i = 0u; i < 2u; i++) for (uint j = 0u; j < 4u; j++) acc[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);\n"
     "    uint lr = tid >> 4u, lc = (tid & 15u) << 2u;\n"
-    "    bool al_l = (((p.D | p.d_lo) & 3u) == 0u);\n"
+    "    bool al_l = (((p.D | p.d_lo) & 3u) == 0u) && ((p.mask & 2u) != 0u);\n"
     "    bool al_x = ((p.B & 3u) == 0u);\n"
     "    float4 ra = sloc_ld4(L, lr, p.M, d0 + lc, d_span, p.D, p.d_lo, al_l);\n"
     "    float4 rb = sloc_ld4(X, lr, p.M, b0 + lc, p.B, p.B, 0u, al_x);\n"
@@ -1906,7 +1914,7 @@ static NSString *neuro_msl_part3(void)
     "            if (tid == 0u) s_sc[32u] = float(any_bad);\n"
     "        }\n"
     "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
-    "        bool fast4 = (s_sc[32u] == 0.0f) && ((p.B & 3u) == 0u) && (d0 + half_r * 32u + 32u <= d_span) && (b0 + 64u <= p.B);\n"
+    "        bool fast4 = (s_sc[32u] == 0.0f) && ((p.B & 3u) == 0u) && ((p.mask & 4u) != 0u) && (d0 + half_r * 32u + 32u <= d_span) && (b0 + 64u <= p.B);\n"
     "        if (fast4) {\n"
     "            for (uint idx = tid; idx < 32u * 16u; idx += 256u) {\n"
     "                uint rr = idx >> 4u, cc = (idx & 15u) << 2u;\n"
@@ -2736,12 +2744,16 @@ static int hetero_select_path(bm_gpu_neuro *ctx, uint32_t op, uint64_t key,
     if (tr->calls >= NEURO_HETERO_RECAL_CALLS / 2u) {
         const uint32_t rem = tr->calls & (NEURO_HETERO_RECAL_CALLS - 1u);
         if (rem == 32u) {
-            if (((tr->calls / NEURO_HETERO_RECAL_CALLS) & 1u) == 0u) {
+            const int want_gpu_probe =
+                (((tr->calls / NEURO_HETERO_RECAL_CALLS) & 1u) == 0u);
+            if (want_gpu_probe && tr->gpu_frac > 0.30) {
                 *frac_out = 1.0;
                 return 2;
             }
-            *frac_out = 0.0;
-            return 1;
+            if (!want_gpu_probe && tr->gpu_frac < 0.70) {
+                *frac_out = 0.0;
+                return 1;
+            }
         }
     }
     *frac_out = tr->gpu_frac;
@@ -3625,7 +3637,7 @@ static void hines_encode_core(
     if (iinj_b != nil) mask |= 2u;
     if (tr_b != nil) mask |= 4u;
     neuro_hines_p p = {desc->n_trees, C, desc->n_steps, (uint32_t)desc->scheme,
-                       b_lo, b_hi, mask, 1.0f / (theta * desc->dt)};
+                       b_lo, b_hi, mask, theta * desc->dt};
 
     enc_zero_u32(enc, c, sb->st_buf, 0u, 4u);
 
@@ -4726,7 +4738,8 @@ static void sm_encode_core(
     p.t_hi = t_hi;
     p.nms_radius = desc->nms_radius;
     p.max_spikes = desc->max_spikes;
-    p.mask = (do_norm ? 1u : 0u) | (spc_b != nil ? 2u : 0u);
+    p.mask = (do_norm ? 1u : 0u) | (spc_b != nil ? 2u : 0u) |
+             (((sc_o & 15u) == 0u) ? 4u : 0u);
     p.threshold = desc->threshold;
 
     enc_zero_u32(enc, c, sb->st_buf, 0u, 4u);
@@ -5300,6 +5313,7 @@ static void sloc_encode_gram(id<MTLComputeCommandEncoder> enc,
     p.D = D;
     p.B = B;
     p.method = (uint32_t)desc->method;
+    p.mask = ((L_o & 15u) == 0u) ? 2u : 0u;
     p.pad0 = gsp;
     p.lambda = desc->lambda;
 
@@ -5341,7 +5355,8 @@ static void sloc_encode_core(
     p.method = (uint32_t)desc->method;
     p.d_lo = d_lo;
     p.d_hi = d_hi;
-    p.mask = nrm_b != nil ? 1u : 0u;
+    p.mask = (nrm_b != nil ? 1u : 0u) | (((L_o & 15u) == 0u) ? 2u : 0u) |
+             (((J_o & 15u) == 0u) ? 4u : 0u);
     p.lambda = desc->lambda;
 
     enc_zero_u32(enc, c, sb->st_buf, 0u, 4u);

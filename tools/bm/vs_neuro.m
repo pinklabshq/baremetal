@@ -1780,7 +1780,7 @@ bm_status vs_neuro_prepare(const vs_request *request, vs_pair *pair,
                 return BM_ERR_RANGE;
             }
             const uint64_t bc = (uint64_t)B * C;
-            const uint64_t est = bc * 80ull + (uint64_t)C * NVS_PARTS * 24ull;
+            const uint64_t est = bc * 120ull + (uint64_t)C * NVS_PARTS * 24ull;
             if (bc * 4ull > (uint64_t)UINT32_MAX || est > NVS_MAX_MEM_BYTES) {
                 snprintf(message, message_size, "Hines exceeds 6 GiB cap");
                 return BM_ERR_RANGE;
@@ -1993,7 +1993,7 @@ bm_status vs_neuro_prepare(const vs_request *request, vs_pair *pair,
             const uint64_t ct = (uint64_t)C * T;
             const uint64_t kcw = (uint64_t)K * C * W;
             const uint64_t tk = (uint64_t)t_out * K;
-            const uint64_t est = ct * 12ull + kcw * 16ull + tk * 20ull;
+            const uint64_t est = ct * 16ull + kcw * 20ull + tk * 20ull;
             if (ct * 4ull > (uint64_t)UINT32_MAX ||
                 tk * 4ull > (uint64_t)UINT32_MAX || est > NVS_MAX_MEM_BYTES) {
                 snprintf(message, message_size, "spike_match exceeds 6 GiB cap");
@@ -2249,7 +2249,7 @@ bm_status vs_neuro_prepare(const vs_request *request, vs_pair *pair,
             const uint64_t nn = (uint64_t)N * N;
             const uint64_t bn = (uint64_t)B * N;
             const uint64_t bt = (uint64_t)B * T;
-            const uint64_t est = (nn * 16ull) + (bn * 64ull) + (bt * 16ull);
+            const uint64_t est = (nn * 16ull) + (bn * 76ull) + (bt * 16ull);
             if (bn * 4ull > (uint64_t)UINT32_MAX ||
                 bt * 4ull > (uint64_t)UINT32_MAX || est > NVS_MAX_MEM_BYTES) {
                 snprintf(message, message_size, "connectome exceeds 6 GiB cap");

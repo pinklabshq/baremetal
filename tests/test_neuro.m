@@ -1973,6 +1973,204 @@ static void test_hw_tsan(id<MTLDevice> dev, id<MTLCommandQueue> q)
     bm_gpu_neuro_free(c_het);
 }
 
+static void test_cpu_audit_hardening(void)
+{
+    // 1. SNN HH extreme-scale dt = c_m = 2e38f (direct dt / c_m avoids FTZ 1/c_m underflow).
+    {
+        bm_neuro_snn_desc sd = bm_neuro_snn_desc_default(8u, 0u, 1u, BM_NEURO_SNN_HH);
+        sd.dt = 2e38f;
+        sd.c_m = 2e38f;
+        sd.tau_exc = 2e38f;
+        sd.tau_inh = 2e38f;
+        uint32_t rp[9] = {0};
+        uint32_t rfi[8] = {0}, rfo[8] = {0}, sco[8] = {0};
+        float ie[8] = {0}, vi[8], mi[8], hi[8], ni[8], gei[8] = {0}, gii[8] = {0};
+        float vo[8], mo[8], ho[8], no[8], geo[8], gio[8];
+        for (int i = 0; i < 8; i++) {
+            vi[i] = -65.0f;
+            bm_neuro_hh_steady_state(-65.0f, &mi[i], &hi[i], &ni[i]);
+        }
+        CHECK(bm_cpu_neuro_snn_step_f32(&sd, rp, NULL, NULL, NULL, ie, vi, mi, hi, ni,
+                                        NULL, gei, gii, rfi, vo, mo, ho, no, NULL,
+                                        geo, gio, rfo, sco, NULL, NULL, NULL) == BM_OK);
+        for (int i = 0; i < 8; i++) CHECK(isfinite(vo[i]));
+    }
+
+    // 2. Hines extreme-scale c_m = dt = 2e38f (direct c_m / (theta * dt) = 1.0f).
+    {
+        bm_neuro_hines_desc hd = {4u, 8u, 2u, BM_NEURO_HINES_BE, 2e38f, 0u};
+        int32_t par[8] = {-1, 0, 1, 2, 3, 4, 5, 6};
+        float gax[32], cm[32], gl[32], el[32], v0[32], vo[32];
+        for (int i = 0; i < 32; i++) {
+            gax[i] = 0.5f; cm[i] = 2e38f; gl[i] = 0.1f; el[i] = -65.0f; v0[i] = -60.0f;
+        }
+        CHECK(bm_cpu_neuro_hines_f32(&hd, par, gax, cm, gl, el, NULL, NULL, NULL,
+                                     v0, vo, NULL, NULL, NULL) == BM_OK);
+        for (int i = 0; i < 32; i++) CHECK(isfinite(vo[i]) && fabsf(vo[i] + 60.0f) < 5.0f);
+    }
+
+    // 3. Wilson-Cowan extreme sigmoid drive (sig_a * (x - th) -> +Inf saturates to 1.0f).
+    {
+        bm_neuro_connectome_desc cd = bm_neuro_connectome_desc_default(2u, 4u, 2u, BM_NEURO_CONN_WILSON_COWAN);
+        cd.sig_a = 1e20f;
+        float W[16], e0[8], i0[8], ee[8], eo[8], io[8], ord[4];
+        for (int i = 0; i < 16; i++) W[i] = 0.1f;
+        for (int i = 0; i < 8; i++) { e0[i] = 0.2f; i0[i] = 0.1f; ee[i] = 1e20f; }
+        CHECK(bm_cpu_neuro_connectome_f32(&cd, W, e0, i0, ee, NULL, eo, io, ord,
+                                          NULL, NULL, NULL, NULL) == BM_OK);
+        for (int i = 0; i < 8; i++) CHECK(isfinite(eo[i]) && isfinite(io[i]));
+    }
+
+    // 4. Source localization extreme-scale C = 2.5e38f * I (dSPM overflow guard) and LCMV mx > 1e38f.
+    {
+        float L[4 * 8], C[16], Y[16], J[32], nrm[8];
+        memset(C, 0, sizeof C);
+        for (int i = 0; i < 4; i++) C[i * 4 + i] = 2.5e38f;
+        for (int i = 0; i < 32; i++) L[i] = 0.25f * (float)((i % 5) + 1);
+        for (int i = 0; i < 16; i++) Y[i] = 0.5f;
+        bm_neuro_source_loc_desc ld = {4u, 8u, 4u, BM_NEURO_SOURCE_DSPM, 1e-37f, 0u};
+        CHECK(bm_cpu_neuro_source_loc_f32(&ld, L, C, Y, J, nrm, NULL, NULL) == BM_OK);
+        for (int i = 0; i < 32; i++) CHECK(isfinite(J[i]));
+
+        memset(C, 0, sizeof C);
+        for (int i = 0; i < 4; i++) C[i * 4 + i] = 1.0f;
+        for (int i = 0; i < 32; i++) L[i] = 2e38f;
+        bm_neuro_source_loc_desc ld_lc = {4u, 8u, 4u, BM_NEURO_SOURCE_LCMV, 1e-6f, 0u};
+        CHECK(bm_cpu_neuro_source_loc_f32(&ld_lc, L, C, Y, J, nrm, NULL, NULL) == BM_ERR_NONFINITE);
+    }
+}
+
+static void test_hw_audit_hardening(id<MTLDevice> dev, id<MTLCommandQueue> q)
+{
+    bm_gpu_neuro *c_gpu = NULL;
+    char msg[256] = {0};
+    CHECK(bm_gpu_neuro_create((__bridge void *)dev, (__bridge void *)q,
+                              BM_NEURO_GPU, &c_gpu, msg, sizeof msg) == BM_OK);
+    const size_t off4 = 4u;
+
+    // 1. off4 = 4u composable _encode hitting float4 paths: spike_match (K=64, span>=64) & source_loc (M=D=B=64).
+    {
+        const uint32_t C = 16u, T = 160u, K = 64u, W = 16u, t_out = T - W + 1u;
+        float *rec = (float *)malloc((size_t)C * T * 4u);
+        float *tpl = (float *)malloc((size_t)K * C * W * 4u);
+        float *c_sc = (float *)malloc((size_t)t_out * K * 4u);
+        for (size_t i = 0u; i < (size_t)C * T; i++) rec[i] = 0.2f * sinf((float)i * 0.13f);
+        for (size_t i = 0u; i < (size_t)K * C * W; i++) tpl[i] = 0.3f * cosf((float)i * 0.07f);
+        bm_neuro_spike_match_desc sd = {C, T, K, W, 8u, 32u, 1.0f, BM_NEURO_MATCH_NORMALIZE};
+        CHECK(bm_cpu_neuro_spike_match_f32(&sd, rec, tpl, c_sc, NULL, NULL, NULL, NULL, NULL, NULL) == BM_OK);
+
+        const uint32_t M = 64u, D = 64u, B = 64u;
+        float *L = (float *)malloc((size_t)M * D * 4u);
+        float *Cm = (float *)calloc((size_t)M * M, 4u);
+        float *Y = (float *)malloc((size_t)M * B * 4u);
+        float *c_J = (float *)malloc((size_t)D * B * 4u);
+        for (uint32_t i = 0u; i < M; i++) Cm[(size_t)i * M + i] = 1.5f;
+        for (size_t i = 0u; i < (size_t)M * D; i++) L[i] = 0.15f * sinf((float)i * 0.11f);
+        for (size_t i = 0u; i < (size_t)M * B; i++) Y[i] = 0.5f * cosf((float)i * 0.17f);
+        bm_neuro_source_loc_desc ld = {M, D, B, BM_NEURO_SOURCE_SLORETA, 0.05f, 0u};
+        CHECK(bm_cpu_neuro_source_loc_f32(&ld, L, Cm, Y, c_J, NULL, NULL, NULL) == BM_OK);
+
+        id<MTLBuffer> b_rec = hw_buf_canary(dev, rec, (size_t)C * T * 4u, off4);
+        id<MTLBuffer> b_tpl = hw_buf_canary(dev, tpl, (size_t)K * C * W * 4u, off4);
+        id<MTLBuffer> o_sc  = hw_buf_canary(dev, NULL, (size_t)t_out * K * 4u, off4);
+        id<MTLBuffer> b_L   = hw_buf_canary(dev, L, (size_t)M * D * 4u, off4);
+        id<MTLBuffer> b_C   = hw_buf_canary(dev, Cm, (size_t)M * M * 4u, off4);
+        id<MTLBuffer> b_Y   = hw_buf_canary(dev, Y, (size_t)M * B * 4u, off4);
+        id<MTLBuffer> o_J   = hw_buf_canary(dev, NULL, (size_t)D * B * 4u, off4);
+
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+        CHECK(bm_gpu_neuro_spike_match_f32_encode(
+                  c_gpu, (__bridge void *)cb, &sd, (__bridge void *)b_rec, off4,
+                  (__bridge void *)b_tpl, off4, (__bridge void *)o_sc, off4,
+                  NULL, 0u, NULL, 0u, NULL, 0u, NULL, 0u, NULL, 0u) == BM_OK);
+        CHECK(bm_gpu_neuro_source_loc_f32_encode(
+                  c_gpu, (__bridge void *)cb, &ld, (__bridge void *)b_L, off4,
+                  (__bridge void *)b_C, off4, (__bridge void *)b_Y, off4,
+                  (__bridge void *)o_J, off4, NULL, 0u, NULL, 0u) == BM_OK);
+        [cb commit];
+        [cb waitUntilCompleted];
+        CHECK(cb.status == MTLCommandBufferStatusCompleted);
+        hw_check_canaries(o_sc, (size_t)t_out * K * 4u, off4);
+        hw_check_canaries(o_J, (size_t)D * B * 4u, off4);
+        CHECK(rel_l2_f32((const float *)((const uint8_t *)o_sc.contents + off4), c_sc, (size_t)t_out * K) < 1e-4);
+        CHECK(rel_l2_f32((const float *)((const uint8_t *)o_J.contents + off4), c_J, (size_t)D * B) < 1e-4);
+        free(rec); free(tpl); free(c_sc);
+        free(L); free(Cm); free(Y); free(c_J);
+    }
+
+    // 2. Extreme-scale GPU == CPU parity: source_loc dSPM C=2.5e38, LCMV FTZ mx>1e38, WC extreme drive, Hines/SNN dt=c_m=2e38.
+    {
+        float L[4 * 8], C[16], Y[16], c_J[32], c_nrm[8];
+        memset(C, 0, sizeof C);
+        for (int i = 0; i < 4; i++) C[i * 4 + i] = 2.5e38f;
+        for (int i = 0; i < 32; i++) L[i] = 0.25f * (float)((i % 5) + 1);
+        for (int i = 0; i < 16; i++) Y[i] = 0.5f;
+        bm_neuro_source_loc_desc ld = {4u, 8u, 4u, BM_NEURO_SOURCE_DSPM, 1e-37f, 0u};
+        CHECK(bm_cpu_neuro_source_loc_f32(&ld, L, C, Y, c_J, c_nrm, NULL, NULL) == BM_OK);
+        id<MTLBuffer> b_L = hw_buf_shared(dev, L, sizeof L);
+        id<MTLBuffer> b_C = hw_buf_shared(dev, C, sizeof C);
+        id<MTLBuffer> b_Y = hw_buf_shared(dev, Y, sizeof Y);
+        id<MTLBuffer> o_J = hw_buf_shared(dev, NULL, sizeof c_J);
+        id<MTLBuffer> o_n = hw_buf_shared(dev, NULL, sizeof c_nrm);
+        CHECK(bm_gpu_neuro_source_loc_f32(c_gpu, &ld, (__bridge void *)b_L, (__bridge void *)b_C,
+                                          (__bridge void *)b_Y, (__bridge void *)o_J,
+                                          (__bridge void *)o_n, NULL, NULL) == BM_OK);
+        CHECK(rel_l2_f32((const float *)o_J.contents, c_J, 32u) < 1e-3);
+
+        memset(C, 0, sizeof C);
+        for (int i = 0; i < 4; i++) C[i * 4 + i] = 1.0f;
+        for (int i = 0; i < 32; i++) L[i] = 2e38f;
+        memcpy(b_C.contents, C, sizeof C);
+        memcpy(b_L.contents, L, sizeof L);
+        bm_neuro_source_loc_desc ld_lc = {4u, 8u, 4u, BM_NEURO_SOURCE_LCMV, 1e-6f, 0u};
+        CHECK(bm_gpu_neuro_source_loc_f32(c_gpu, &ld_lc, (__bridge void *)b_L, (__bridge void *)b_C,
+                                          (__bridge void *)b_Y, (__bridge void *)o_J,
+                                          (__bridge void *)o_n, NULL, NULL) == BM_ERR_NONFINITE);
+
+        bm_neuro_connectome_desc cd = bm_neuro_connectome_desc_default(2u, 4u, 2u, BM_NEURO_CONN_WILSON_COWAN);
+        cd.sig_a = 1e20f;
+        float W[16], e0[8], i0[8], ee[8], c_eo[8], c_io[8], c_ord[4];
+        for (int i = 0; i < 16; i++) W[i] = 0.1f;
+        for (int i = 0; i < 8; i++) { e0[i] = 0.2f; i0[i] = 0.1f; ee[i] = 1e20f; }
+        CHECK(bm_cpu_neuro_connectome_f32(&cd, W, e0, i0, ee, NULL, c_eo, c_io, c_ord, NULL, NULL, NULL, NULL) == BM_OK);
+        id<MTLBuffer> b_W = hw_buf_shared(dev, W, sizeof W);
+        id<MTLBuffer> b_e0 = hw_buf_shared(dev, e0, sizeof e0);
+        id<MTLBuffer> b_i0 = hw_buf_shared(dev, i0, sizeof i0);
+        id<MTLBuffer> b_ee = hw_buf_shared(dev, ee, sizeof ee);
+        id<MTLBuffer> o_eo = hw_buf_shared(dev, NULL, sizeof c_eo);
+        id<MTLBuffer> o_io = hw_buf_shared(dev, NULL, sizeof c_io);
+        id<MTLBuffer> o_or = hw_buf_shared(dev, NULL, sizeof c_ord);
+        CHECK(bm_gpu_neuro_connectome_f32(c_gpu, &cd, (__bridge void *)b_W, (__bridge void *)b_e0,
+                                          (__bridge void *)b_i0, (__bridge void *)b_ee, NULL,
+                                          (__bridge void *)o_eo, (__bridge void *)o_io,
+                                          (__bridge void *)o_or, NULL, NULL, NULL, NULL) == BM_OK);
+        CHECK(max_abs_f32((const float *)o_eo.contents, c_eo, 8u) < 1e-4);
+
+        bm_neuro_hines_desc hd = {4u, 8u, 2u, BM_NEURO_HINES_BE, 2e38f, 0u};
+        int32_t par[8] = {-1, 0, 1, 2, 3, 4, 5, 6};
+        float gax[32], cm[32], gl[32], el[32], v0[32], c_vo[32];
+        for (int i = 0; i < 32; i++) {
+            gax[i] = 0.5f; cm[i] = 2e38f; gl[i] = 0.1f; el[i] = -65.0f; v0[i] = -60.0f;
+        }
+        CHECK(bm_cpu_neuro_hines_f32(&hd, par, gax, cm, gl, el, NULL, NULL, NULL, v0, c_vo, NULL, NULL, NULL) == BM_OK);
+        id<MTLBuffer> b_p = hw_buf_shared(dev, par, sizeof par);
+        id<MTLBuffer> b_ga = hw_buf_shared(dev, gax, sizeof gax);
+        id<MTLBuffer> b_cm = hw_buf_shared(dev, cm, sizeof cm);
+        id<MTLBuffer> b_gl = hw_buf_shared(dev, gl, sizeof gl);
+        id<MTLBuffer> b_el = hw_buf_shared(dev, el, sizeof el);
+        id<MTLBuffer> b_v0 = hw_buf_shared(dev, v0, sizeof v0);
+        id<MTLBuffer> o_vo = hw_buf_shared(dev, NULL, sizeof c_vo);
+        CHECK(bm_gpu_neuro_hines_f32(c_gpu, &hd, (__bridge void *)b_p, (__bridge void *)b_ga,
+                                     (__bridge void *)b_cm, (__bridge void *)b_gl,
+                                     (__bridge void *)b_el, NULL, NULL, NULL,
+                                     (__bridge void *)b_v0, (__bridge void *)o_vo,
+                                     NULL, NULL, NULL) == BM_OK);
+        CHECK(max_abs_f32((const float *)o_vo.contents, c_vo, 32u) < 1e-4);
+    }
+
+    bm_gpu_neuro_free(c_gpu);
+}
+
 static void run_hw_tests(void)
 {
     id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
@@ -1986,6 +2184,7 @@ static void run_hw_tests(void)
     test_hw_private_matrix(dev, q);
     test_hw_composable_encode(dev, q);
     test_hw_hetero_splits_and_recal(dev, q);
+    test_hw_audit_hardening(dev, q);
     test_hw_tsan(dev, q);
 }
 
@@ -2002,6 +2201,7 @@ int main(int argc, char **argv)
             test_spike_match_cpu();
             test_source_loc_cpu();
             test_connectome_cpu();
+            test_cpu_audit_hardening();
             test_cpu_tsan();
         }
     }

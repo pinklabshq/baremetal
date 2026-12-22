@@ -39,7 +39,7 @@
 - **Physics:** Computes 2D spatio-temporal cross-correlation between continuous recording $X \in \mathbb{R}^{C \times T}$ and $K$ templates $\Phi \in \mathbb{R}^{K \times C \times W}$:
   $$S[t, k] = \frac{1}{\|\Phi_k\|_F} \sum_{c=0}^{C-1} \sum_{\tau=0}^{W-1} X[c, t + \tau] \, \Phi[k, c, \tau], \qquad t \in [0, T - W]$$
   followed by optional refractory greedy non-maximum suppression (`nms_radius`, `threshold`, `max_spikes`) emitting `(time, template_id, amplitude)` detections.
-- **Execution:** GPU transposes $X$ to $(T \times C)$ while validating finiteness inline, packs templates to $(W \times C \times K)$, and computes score tiles with a 256-thread double-buffered `simdgroup_matrix` MMA kernel (`BM = 64, BN = 64, BK = 16`, $\tau$-chunk `32`, `float4` coalesced stores, 16 KB threadgroup footprint). CPU runs an L2-resident batched-lag streaming SME2 kernel (`w_blk = 8, t_blk = 2048`) with `pthread_key_t`-managed per-thread scratch.
+- **Execution:** GPU transposes $X$ to $(T \times C)$ while validating finiteness inline, packs templates to $(W \times C \times K)$, and computes score tiles with a 256-thread double-buffered `simdgroup_matrix` MMA kernel (`BM = 64, BN = 64, BK = 16`, $\tau$-chunk `32`, `float4` coalesced stores when 16-byte aligned, 16 KB threadgroup footprint). CPU runs an L2-resident batched-lag streaming SME2 kernel (`w_blk = clamp(512 / K, 1, W)`, `8` at `K = 64`, `t_blk <= 2048`) with `pthread_key_t`-managed per-thread scratch.
 - **Verification:** `< 1e-5` relative score-map error vs `double` reference, 100% precision and recall on noiseless injected multi-channel waveforms, and cross-mode parity.
 
 ### 5. EEG/MEG Inverse Source Localization (`MNE`, `dSPM`, `sLORETA`, `LCMV`)
