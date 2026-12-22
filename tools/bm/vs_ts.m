@@ -1101,6 +1101,240 @@ static void tvs_sort_eigs_f32(float *er, float *ei, float *rr, float *ri,
     }
 }
 
+static void tvs_dmd_jacobi_svd_d(double *U_col, uint32_t m, uint32_t n,
+                                 double *S_out, double *V_col)
+{
+    // U_col: m x n column-major (col j at U_col + j*m)
+    // V_col: n x n column-major
+    for (uint32_t j = 0u; j < n; j++) {
+        double *vj = V_col + (size_t)j * n;
+        for (uint32_t i = 0u; i < n; i++) vj[i] = (i == j) ? 1.0 : 0.0;
+    }
+    for (uint32_t sw = 0u; sw < 28u; sw++) {
+        int rotated = 0;
+        for (uint32_t p = 0u; p < n; p++) {
+            double *up = U_col + (size_t)p * m;
+            double *vp = V_col + (size_t)p * n;
+            for (uint32_t q = p + 1u; q < n; q++) {
+                double *uq = U_col + (size_t)q * m;
+                double *vq = V_col + (size_t)q * n;
+                double app = 0.0, aqq = 0.0, apq = 0.0;
+                for (uint32_t i = 0u; i < m; i++) {
+                    double a = up[i], b = uq[i];
+                    app += a * a; aqq += b * b; apq += a * b;
+                }
+                if (fabs(apq) <= 1e-13 * sqrt(app * aqq)) continue;
+                rotated = 1;
+                double tau = (aqq - app) / (2.0 * apq);
+                double t = (tau >= 0.0) ? (1.0 / (tau + sqrt(1.0 + tau * tau)))
+                                        : (-1.0 / (-tau + sqrt(1.0 + tau * tau)));
+                double cs = 1.0 / sqrt(1.0 + t * t);
+                double sn = t * cs;
+                for (uint32_t i = 0u; i < m; i++) {
+                    double a = up[i], b = uq[i];
+                    up[i] = cs * a - sn * b;
+                    uq[i] = sn * a + cs * b;
+                }
+                for (uint32_t i = 0u; i < n; i++) {
+                    double a = vp[i], b = vq[i];
+                    vp[i] = cs * a - sn * b;
+                    vq[i] = sn * a + cs * b;
+                }
+            }
+        }
+        if (!rotated) break;
+    }
+    for (uint32_t j = 0u; j < n; j++) {
+        double *uj = U_col + (size_t)j * m;
+        double n2 = 0.0;
+        for (uint32_t i = 0u; i < m; i++) n2 += uj[i] * uj[i];
+        double s = sqrt(n2);
+        S_out[j] = s;
+        if (s > 1e-30) {
+            double inv = 1.0 / s;
+            for (uint32_t i = 0u; i < m; i++) uj[i] *= inv;
+        }
+    }
+    // Sort singular values descending
+    for (uint32_t i = 0u; i < n; i++) {
+        uint32_t best = i;
+        for (uint32_t j = i + 1u; j < n; j++) {
+            if (S_out[j] > S_out[best]) best = j;
+        }
+        if (best != i) {
+            double ts = S_out[i]; S_out[i] = S_out[best]; S_out[best] = ts;
+            double *ui = U_col + (size_t)i * m, *ub = U_col + (size_t)best * m;
+            for (uint32_t k = 0u; k < m; k++) { double t = ui[k]; ui[k] = ub[k]; ub[k] = t; }
+            double *vi = V_col + (size_t)i * n, *vb = V_col + (size_t)best * n;
+            for (uint32_t k = 0u; k < n; k++) { double t = vi[k]; vi[k] = vb[k]; vb[k] = t; }
+        }
+    }
+}
+
+static void tvs_dmd_francis_eigs_d(double *H, uint32_t n, double *wr, double *wi)
+{
+    // Householder reduction to upper Hessenberg (row-major H[i*n + j])
+    for (uint32_t k = 0u; k + 2u < n; k++) {
+        double scale = 0.0;
+        for (uint32_t i = k + 1u; i < n; i++) {
+            double a = fabs(H[(size_t)i * n + k]);
+            if (a > scale) scale = a;
+        }
+        if (!(scale > 1e-30)) continue;
+        double s2 = 0.0;
+        for (uint32_t i = k + 1u; i < n; i++) {
+            double v = H[(size_t)i * n + k] / scale;
+            H[(size_t)i * n + k] = v;
+            s2 += v * v;
+        }
+        double x0 = H[(size_t)(k + 1u) * n + k];
+        double sn = (x0 >= 0.0) ? sqrt(s2) : -sqrt(s2);
+        double v0 = x0 + sn;
+        H[(size_t)(k + 1u) * n + k] = v0;
+        double beta = 2.0 / (s2 - x0 * x0 + v0 * v0);
+        for (uint32_t j = k + 1u; j < n; j++) {
+            double dot = 0.0;
+            for (uint32_t i = k + 1u; i < n; i++) dot += H[(size_t)i * n + k] * H[(size_t)i * n + j];
+            dot *= beta;
+            for (uint32_t i = k + 1u; i < n; i++) H[(size_t)i * n + j] -= dot * H[(size_t)i * n + k];
+        }
+        for (uint32_t i = 0u; i < n; i++) {
+            double dot = 0.0;
+            for (uint32_t j = k + 1u; j < n; j++) dot += H[(size_t)i * n + j] * H[(size_t)j * n + k];
+            dot *= beta;
+            for (uint32_t j = k + 1u; j < n; j++) H[(size_t)i * n + j] -= dot * H[(size_t)j * n + k];
+        }
+        H[(size_t)(k + 1u) * n + k] = -sn * scale;
+        for (uint32_t i = k + 2u; i < n; i++) H[(size_t)i * n + k] = 0.0;
+    }
+
+    // Francis implicit double-shift QR iteration
+    int hi = (int)n - 1;
+    int iter = 0;
+    const double eps = 2.220446049250313e-16;
+    while (hi >= 0) {
+        if (hi == 0) {
+            wr[0] = H[0]; wi[0] = 0.0;
+            break;
+        }
+        int lo = hi;
+        while (lo > 0) {
+            double s = fabs(H[(size_t)(lo - 1) * n + (lo - 1)]) +
+                       fabs(H[(size_t)lo * n + lo]);
+            if (s == 0.0) s = 1.0;
+            if (fabs(H[(size_t)lo * n + (lo - 1)]) <= eps * s) {
+                H[(size_t)lo * n + (lo - 1)] = 0.0;
+                break;
+            }
+            lo--;
+        }
+        if (lo == hi) {
+            wr[hi] = H[(size_t)hi * n + hi];
+            wi[hi] = 0.0;
+            hi--;
+            iter = 0;
+        } else if (lo == hi - 1) {
+            double a = H[(size_t)lo * n + lo], b = H[(size_t)lo * n + hi];
+            double c = H[(size_t)hi * n + lo], d = H[(size_t)hi * n + hi];
+            double tr = 0.5 * (a + d);
+            double diff = 0.5 * (a - d);
+            double disc = diff * diff + b * c;
+            if (disc >= 0.0) {
+                double rt = sqrt(disc);
+                wr[lo] = tr + rt; wi[lo] = 0.0;
+                wr[hi] = tr - rt; wi[hi] = 0.0;
+            } else {
+                double rt = sqrt(-disc);
+                wr[lo] = tr; wi[lo] = rt;
+                wr[hi] = tr; wi[hi] = -rt;
+            }
+            hi -= 2;
+            iter = 0;
+        } else {
+            if (++iter > 160 * (int)n) {
+                for (int i = lo; i <= hi; i++) {
+                    wr[i] = H[(size_t)i * n + i];
+                    wi[i] = 0.0;
+                }
+                break;
+            }
+            double s, t;
+            if (iter % 10 == 0) {
+                double w = fabs(H[(size_t)hi * n + (hi - 1)]) +
+                           fabs(H[(size_t)(hi - 1) * n + (hi - 2)]);
+                s = 1.5 * w;
+                t = 0.4375 * w * w;
+            } else {
+                double h11 = H[(size_t)(hi - 1) * n + (hi - 1)];
+                double h12 = H[(size_t)(hi - 1) * n + hi];
+                double h21 = H[(size_t)hi * n + (hi - 1)];
+                double h22 = H[(size_t)hi * n + hi];
+                s = h11 + h22;
+                t = h11 * h22 - h12 * h21;
+            }
+            double p = 0.0, q = 0.0, r = 0.0;
+            int m0 = hi - 2;
+            for (; m0 >= lo; m0--) {
+                double hmm = H[(size_t)m0 * n + m0];
+                double h11 = H[(size_t)(m0 + 1) * n + (m0 + 1)];
+                double h21 = H[(size_t)(m0 + 1) * n + m0];
+                double h12 = H[(size_t)m0 * n + (m0 + 1)];
+                double h32 = H[(size_t)(m0 + 2) * n + (m0 + 1)];
+                p = hmm * (hmm - s) + t + h12 * h21;
+                q = h21 * (hmm + h11 - s);
+                r = h21 * h32;
+                double sc = fabs(p) + fabs(q) + fabs(r);
+                if (sc > 0.0) { p /= sc; q /= sc; r /= sc; }
+                if (m0 == lo) break;
+                double lhs = fabs(H[(size_t)m0 * n + (m0 - 1)]) * (fabs(q) + fabs(r));
+                double rhs = eps * fabs(p) *
+                             (fabs(H[(size_t)(m0 - 1) * n + (m0 - 1)]) +
+                              fabs(hmm) + fabs(h11));
+                if (lhs <= rhs) break;
+            }
+            for (int k = m0; k <= hi - 1; k++) {
+                int last = (k == hi - 1);
+                if (k != m0) {
+                    p = H[(size_t)k * n + (k - 1)];
+                    q = H[(size_t)(k + 1) * n + (k - 1)];
+                    r = last ? 0.0 : H[(size_t)(k + 2) * n + (k - 1)];
+                }
+                double sc = fabs(p) + fabs(q) + fabs(r);
+                if (sc == 0.0) continue;
+                p /= sc; q /= sc; r /= sc;
+                double nm = sqrt(p * p + q * q + r * r);
+                if (p < 0.0) nm = -nm;
+                if (k != m0) {
+                    H[(size_t)k * n + (k - 1)] = -nm * sc;
+                    H[(size_t)(k + 1) * n + (k - 1)] = 0.0;
+                    if (!last) H[(size_t)(k + 2) * n + (k - 1)] = 0.0;
+                } else if (m0 > lo) {
+                    H[(size_t)k * n + (k - 1)] = -H[(size_t)k * n + (k - 1)];
+                }
+                double v0 = p + nm, v1 = q, v2 = r;
+                double beta = 2.0 / (v0 * v0 + v1 * v1 + v2 * v2);
+                for (int j = k; j < (int)n; j++) {
+                    double dot = v0 * H[(size_t)k * n + j] + v1 * H[(size_t)(k + 1) * n + j];
+                    if (!last) dot += v2 * H[(size_t)(k + 2) * n + j];
+                    dot *= beta;
+                    H[(size_t)k * n + j] -= dot * v0;
+                    H[(size_t)(k + 1) * n + j] -= dot * v1;
+                    if (!last) H[(size_t)(k + 2) * n + j] -= dot * v2;
+                }
+                int rmax = (k + 3 < hi) ? (k + 3) : hi;
+                for (int i = 0; i <= rmax; i++) {
+                    double dot = v0 * H[(size_t)i * n + k] + v1 * H[(size_t)i * n + (k + 1)];
+                    if (!last) dot += v2 * H[(size_t)i * n + (k + 2)];
+                    dot *= beta;
+                    H[(size_t)i * n + k] -= dot * v0;
+                    H[(size_t)i * n + (k + 1)] -= dot * v1;
+                    if (!last) H[(size_t)i * n + (k + 2)] -= dot * v2;
+                }
+            }
+        }
+    }
+}
+
 static bm_status tvs_run_base_dmd(tvs_state *st, tvs_cand c)
 {
     const uint32_t B = st->dmd_p.batch, D = st->dmd_p.dim, T = st->dmd_p.len;
@@ -1117,24 +1351,172 @@ static bm_status tvs_run_base_dmd(tvs_state *st, tvs_cand c)
     float *fc_out = (float *)st->b_out4.contents;
 
     if (c == TC_GCD_10C) {
-        // Pure-C zero-malloc 10-core GCD reference path (no LAPACK)
-        bm_ts_dmd_params cp = st->dmd_p;
-        cp.threads = 1u;
+        // Standalone pure-C zero-malloc 10-core GCD Exact DMD (no Accelerate, no libbaremetal)
+        uint8_t *ws_all = (uint8_t *)st->base_ws;
+        const size_t thr_stride = st->lap_thr_bytes;
         dispatch_apply((size_t)TVS_CPU_THREADS,
                        dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0),
                        ^(size_t tid) {
-                           bm_ts_dmd_params lp = cp;
-                           lp.batch = 1u;
+                           uint8_t *cur = ws_all + tid * thr_stride;
+                           double *X = (double *)cur; cur += (size_t)D * M * sizeof(double);
+                           double *Xp = (double *)cur; cur += (size_t)D * M * sizeof(double);
+                           double *U_col = (double *)cur; cur += (size_t)D * P * sizeof(double);
+                           double *V_col = (double *)cur; cur += (size_t)P * P * sizeof(double);
+                           double *S_val = (double *)cur; cur += (size_t)P * sizeof(double);
+                           double *Fr = (double *)cur; cur += (size_t)D * r_req * sizeof(double);
+                           double *At = (double *)cur; cur += (size_t)r_req * r_req * sizeof(double);
+                           double *Hm = (double *)cur; cur += (size_t)r_req * r_req * sizeof(double);
+                           double *wr = (double *)cur; cur += (size_t)r_req * sizeof(double);
+                           double *wi = (double *)cur; cur += (size_t)r_req * sizeof(double);
+                           double *z0 = (double *)cur; cur += (size_t)r_req * sizeof(double);
+                           double *z1 = (double *)cur; cur += (size_t)r_req * sizeof(double);
+                           double *xl = (double *)cur; cur += (size_t)D * sizeof(double);
+                           double *hv = (double *)cur;
+
                            for (uint32_t b = (uint32_t)tid; b < B; b += TVS_CPU_THREADS) {
-                               bm_cpu_ts_dmd_f32(
-                                   snaps + (size_t)b * D * T,
-                                   er_out + (size_t)b * r_req,
-                                   ei_out + (size_t)b * r_req,
-                                   rr_out + (size_t)b * r_req,
-                                   ri_out + (size_t)b * r_req,
-                                   NULL,
-                                   fc_out + (size_t)b * D * H,
-                                   NULL, &lp, NULL);
+                               const float *Y = snaps + (size_t)b * D * T;
+                               for (uint32_t d = 0u; d < D; d++) {
+                                   const float *yr = Y + (size_t)d * T;
+                                   double *xr = X + (size_t)d * M;
+                                   double *xpr = Xp + (size_t)d * M;
+                                   for (uint32_t t = 0u; t < M; t++) {
+                                       xr[t] = (double)yr[t];
+                                       xpr[t] = (double)yr[t + 1u];
+                                   }
+                                   xl[d] = (double)yr[M];
+                               }
+                               if (D <= M) {
+                                   // Householder LQ: X = L * Q, apply Q^T on right to Xp
+                                   for (uint32_t k = 0u; k < D; k++) {
+                                       double *xk = X + (size_t)k * M;
+                                       double s2 = 0.0;
+                                       for (uint32_t t = k; t < M; t++) {
+                                           hv[t] = xk[t];
+                                           s2 += xk[t] * xk[t];
+                                       }
+                                       if (!(s2 > 1e-30)) continue;
+                                       double nm = sqrt(s2);
+                                       double xkk = hv[k];
+                                       double alpha = (xkk >= 0.0) ? -nm : nm;
+                                       double v0 = xkk - alpha;
+                                       hv[k] = v0;
+                                       double v2 = s2 - xkk * xkk + v0 * v0;
+                                       if (!(v2 > 1e-30)) continue;
+                                       double beta = 2.0 / v2;
+                                       xk[k] = alpha;
+                                       for (uint32_t t = k + 1u; t < M; t++) xk[t] = 0.0;
+                                       for (uint32_t i = k + 1u; i < D; i++) {
+                                           double *xi = X + (size_t)i * M;
+                                           double dot = 0.0;
+                                           for (uint32_t t = k; t < M; t++) dot += xi[t] * hv[t];
+                                           dot *= beta;
+                                           for (uint32_t t = k; t < M; t++) xi[t] -= dot * hv[t];
+                                       }
+                                       for (uint32_t i = 0u; i < D; i++) {
+                                           double *xpi = Xp + (size_t)i * M;
+                                           double dot = 0.0;
+                                           for (uint32_t t = k; t < M; t++) dot += xpi[t] * hv[t];
+                                           dot *= beta;
+                                           for (uint32_t t = k; t < M; t++) xpi[t] -= dot * hv[t];
+                                       }
+                                   }
+                                   for (uint32_t j = 0u; j < D; j++) {
+                                       double *uc = U_col + (size_t)j * D;
+                                       for (uint32_t i = 0u; i < D; i++) {
+                                           uc[i] = (i >= j) ? X[(size_t)i * M + j] : 0.0;
+                                       }
+                                   }
+                               } else {
+                                   for (uint32_t j = 0u; j < M; j++) {
+                                       double *uc = U_col + (size_t)j * D;
+                                       for (uint32_t i = 0u; i < D; i++) uc[i] = X[(size_t)i * M + j];
+                                   }
+                               }
+
+                               tvs_dmd_jacobi_svd_d(U_col, D, P, S_val, V_col);
+
+                               uint32_t r_eff = 0u;
+                               double thr = sv_tol * S_val[0];
+                               for (uint32_t k = 0u; k < r_req && k < P; k++) {
+                                   if (S_val[k] > thr && S_val[k] > 0.0) r_eff++;
+                                   else break;
+                               }
+                               float *ero = er_out + (size_t)b * r_req;
+                               float *eio = ei_out + (size_t)b * r_req;
+                               float *rro = rr_out + (size_t)b * r_req;
+                               float *rio = ri_out + (size_t)b * r_req;
+                               float *fco = fc_out + (size_t)b * D * H;
+                               if (r_eff == 0u) {
+                                   memset(ero, 0, (size_t)r_req * 4u);
+                                   memset(eio, 0, (size_t)r_req * 4u);
+                                   memset(rro, 0, (size_t)r_req * 4u);
+                                   memset(rio, 0, (size_t)r_req * 4u);
+                                   memset(fco, 0, (size_t)D * H * 4u);
+                                   continue;
+                               }
+
+                               // Fr [D, r_eff] = Xp[:, 0:P] * V_col[:, 0:r_eff] * diag(1/S)
+                               for (uint32_t j = 0u; j < r_eff; j++) {
+                                   const double *vj = V_col + (size_t)j * P;
+                                   double inv_s = 1.0 / S_val[j];
+                                   for (uint32_t d = 0u; d < D; d++) {
+                                       const double *xpd = Xp + (size_t)d * M;
+                                       double sum = 0.0;
+                                       for (uint32_t k = 0u; k < P; k++) sum += xpd[k] * vj[k];
+                                       Fr[(size_t)d * r_eff + j] = sum * inv_s;
+                                   }
+                               }
+                               // At [r_eff, r_eff] = U_col[:, 0:r_eff]^T * Fr
+                               for (uint32_t i = 0u; i < r_eff; i++) {
+                                   const double *ui = U_col + (size_t)i * D;
+                                   for (uint32_t j = 0u; j < r_eff; j++) {
+                                       double sum = 0.0;
+                                       for (uint32_t d = 0u; d < D; d++) {
+                                           sum += ui[d] * Fr[(size_t)d * r_eff + j];
+                                       }
+                                       At[(size_t)i * r_eff + j] = sum;
+                                       Hm[(size_t)i * r_eff + j] = sum;
+                                   }
+                               }
+
+                               tvs_dmd_francis_eigs_d(Hm, r_eff, wr, wi);
+                               for (uint32_t k = 0u; k < r_req; k++) {
+                                   if (k < r_eff) {
+                                       ero[k] = (float)wr[k]; eio[k] = (float)wi[k];
+                                       double rad = hypot(wr[k], wi[k]);
+                                       rro[k] = rad > 1e-30 ? (float)(log(rad) / dt) : 0.0f;
+                                       rio[k] = rad > 1e-30 ? (float)(atan2(wi[k], wr[k]) / dt) : 0.0f;
+                                   } else {
+                                       ero[k] = 0.0f; eio[k] = 0.0f;
+                                       rro[k] = 0.0f; rio[k] = 0.0f;
+                                   }
+                               }
+                               tvs_sort_eigs_f32(ero, eio, rro, rio, r_eff);
+
+                               // Exact H-step Koopman forecast
+                               for (uint32_t i = 0u; i < r_eff; i++) {
+                                   const double *ui = U_col + (size_t)i * D;
+                                   double sum = 0.0;
+                                   for (uint32_t d = 0u; d < D; d++) sum += ui[d] * xl[d];
+                                   z0[i] = sum;
+                               }
+                               for (uint32_t h = 0u; h < H; h++) {
+                                   if (h > 0u) {
+                                       for (uint32_t i = 0u; i < r_eff; i++) {
+                                           const double *ar = At + (size_t)i * r_eff;
+                                           double sum = 0.0;
+                                           for (uint32_t j = 0u; j < r_eff; j++) sum += ar[j] * z0[j];
+                                           z1[i] = sum;
+                                       }
+                                       memcpy(z0, z1, (size_t)r_eff * sizeof(double));
+                                   }
+                                   for (uint32_t d = 0u; d < D; d++) {
+                                       const double *frd = Fr + (size_t)d * r_eff;
+                                       double sum = 0.0;
+                                       for (uint32_t j = 0u; j < r_eff; j++) sum += frd[j] * z0[j];
+                                       fco[(size_t)d * H + h] = (float)sum;
+                                   }
+                               }
                            }
                        });
         return BM_OK;
@@ -2476,11 +2858,16 @@ bm_status vs_ts_prepare(const vs_request *request, vs_pair *pair,
                 st->lap_lwork_svd = (q1 > 64.0f) ? (__LAPACK_int)q1 + 16 : 64;
                 st->lap_lwork_eig = (q2 > 64.0f) ? (__LAPACK_int)q2 + 16 : 64;
             }
-            const size_t thr_b =
+            const size_t lap_thr_b =
                 ((2u * (size_t)D * M + (size_t)D * P + (size_t)P * M + (size_t)P +
                   (size_t)D * r + 2u * (size_t)r * r + 4u * (size_t)r + (size_t)D +
                   (size_t)st->lap_lwork_svd + (size_t)st->lap_lwork_eig) * sizeof(float) +
                  (size_t)(8u * P + 16u) * sizeof(__LAPACK_int) + 128u) & ~(size_t)63u;
+            const size_t gcd_thr_b =
+                ((2u * (size_t)D * M + (size_t)D * P + (size_t)P * P + (size_t)P +
+                  (size_t)D * r + 2u * (size_t)r * r + 4u * (size_t)r + (size_t)D +
+                  (size_t)M) * sizeof(double) + 128u) & ~(size_t)63u;
+            const size_t thr_b = lap_thr_b > gcd_thr_b ? lap_thr_b : gcd_thr_b;
             st->lap_thr_bytes = thr_b;
             const size_t y_b = (size_t)B * D * T * sizeof(float);
             const size_t e_b = (size_t)B * r * sizeof(float);
