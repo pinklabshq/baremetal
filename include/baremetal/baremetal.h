@@ -105,5 +105,6 @@
 #include <baremetal/nufft.h>
 #include <baremetal/eda.h>
 #include <baremetal/tda.h>
+#include <baremetal/phylo.h>
 
 #endif
