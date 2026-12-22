@@ -2026,7 +2026,12 @@ static NSString *pwr_msl_part2(void)
     "                    float piv = jac[k * ndof + k];\n"
     "                    for (uint i = k + 1u + tid; i < ndof; i += PWR_TG) {\n"
     "                        float f = jac[i * ndof + k] / piv;\n"
-    "                        if (!isfinite(f)) { atomic_fetch_or_explicit(st, PWR_ST_NONFIN, memory_order_relaxed); continue; }\n"
+    "                        if (!isfinite(f)) {\n"
+    "                            atomic_fetch_or_explicit(st, PWR_ST_NONFIN, memory_order_relaxed);\n"
+    "                            t_rhs[i] = NAN;\n"
+    "                            if (k + 1u < ndof) jac[i * ndof + (k + 1u)] = NAN;\n"
+    "                            continue;\n"
+    "                        }\n"
     "                        jac[i * ndof + k] = 0.0f;\n"
     "                        if (f != 0.0f) {\n"
     "                            for (uint j = k + 1u; j < ndof; j++) jac[i * ndof + j] = fma(-f, jac[k * ndof + j], jac[i * ndof + j]);\n"
@@ -2126,8 +2131,15 @@ static NSString *pwr_msl_part2(void)
     "                    for (uint k = 0u; k < np; k++) {\n"
     "                        if (tid == 0u) {\n"
     "                            uint pr = k; float mx = fabs(jac[k * np + k]);\n"
-    "                            for (uint i = k + 1u; i < np; i++) if (fabs(jac[i * np + k]) > mx) { mx = fabs(jac[i * np + k]); pr = i; }\n"
-    "                            if (!isfinite(mx)) s_ctrl[3] = 2u; else if (mx == 0.0f) s_ctrl[3] = 1u;\n"
+    "                            if (!isfinite(mx)) s_ctrl[3] = 2u;\n"
+    "                            else {\n"
+    "                                for (uint i = k + 1u; i < np; i++) {\n"
+    "                                    float v = jac[i * np + k];\n"
+    "                                    if (!isfinite(v)) { s_ctrl[3] = 2u; break; }\n"
+    "                                    if (fabs(v) > mx) { mx = fabs(v); pr = i; }\n"
+    "                                }\n"
+    "                                if (s_ctrl[3] == 0u && mx == 0.0f) s_ctrl[3] = 1u;\n"
+    "                            }\n"
     "                            s_ctrl[2] = pr;\n"
     "                        }\n"
     "                        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
@@ -2199,8 +2211,15 @@ static NSString *pwr_msl_part2(void)
     "                    for (uint k = 0u; k < nq; k++) {\n"
     "                        if (tid == 0u) {\n"
     "                            uint pr = k; float mx = fabs(jac[k * nq + k]);\n"
-    "                            for (uint i = k + 1u; i < nq; i++) if (fabs(jac[i * nq + k]) > mx) { mx = fabs(jac[i * nq + k]); pr = i; }\n"
-    "                            if (!isfinite(mx)) s_ctrl[3] = 2u; else if (mx == 0.0f) s_ctrl[3] = 1u;\n"
+    "                            if (!isfinite(mx)) s_ctrl[3] = 2u;\n"
+    "                            else {\n"
+    "                                for (uint i = k + 1u; i < nq; i++) {\n"
+    "                                    float v = jac[i * nq + k];\n"
+    "                                    if (!isfinite(v)) { s_ctrl[3] = 2u; break; }\n"
+    "                                    if (fabs(v) > mx) { mx = fabs(v); pr = i; }\n"
+    "                                }\n"
+    "                                if (s_ctrl[3] == 0u && mx == 0.0f) s_ctrl[3] = 1u;\n"
+    "                            }\n"
     "                            s_ctrl[2] = pr;\n"
     "                        }\n"
     "                        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
@@ -2300,26 +2319,23 @@ static NSString *pwr_msl_part2(void)
     "                       device const float *f0 [[buffer(6)]],\n"
     "                       device atomic_uint *st [[buffer(7)]],\n"
     "                       constant ContP &p [[buffer(8)]],\n"
-    "                       uint gid [[thread_position_in_grid]]) {\n"
-    "    if (gid < p.n_branches) {\n"
-    "        if (!isfinite(bb[gid]) || !isfinite(fm[gid])) st_or(st, PWR_ST_NONFIN);\n"
-    "        else if (bb[gid] == 0.0f || fm[gid] <= 0.0f) st_or(st, PWR_ST_RANGE);\n"
-    "        if (bf[gid] >= p.n_buses || bt[gid] >= p.n_buses || bf[gid] == bt[gid]) st_or(st, PWR_ST_RANGE);\n"
+    "                       uint gid [[thread_position_in_grid]],\n"
+    "                       uint grid_sz [[threads_per_grid]]) {\n"
+    "    for (uint i = gid; i < p.n_branches; i += grid_sz) {\n"
+    "        if (!isfinite(bb[i]) || !isfinite(fm[i])) st_or(st, PWR_ST_NONFIN);\n"
+    "        else if (bb[i] == 0.0f || fm[i] <= 0.0f) st_or(st, PWR_ST_RANGE);\n"
+    "        if (bf[i] >= p.n_buses || bt[i] >= p.n_buses || bf[i] == bt[i]) st_or(st, PWR_ST_RANGE);\n"
     "    }\n"
-    "    if (gid < p.n_outages && oidx[gid] >= p.n_branches) st_or(st, PWR_ST_RANGE);\n"
-    "    uint bm = p.n_scenarios * p.n_branches;\n"
-    "    if (gid < bm && !isfinite(f0[gid])) st_or(st, PWR_ST_NONFIN);\n"
-    "    uint nn = p.n_buses * p.n_buses;\n"
-    "    uint nn4 = nn >> 2u;\n"
-    "    device const float4 *xb4 = (device const float4 *)xb;\n"
-    "    for (uint i = gid; i < nn4; i += 65536u) {\n"
-    "        float4 v = xb4[i];\n"
-    "        if (!isfinite(v.x) || !isfinite(v.y) || !isfinite(v.z) || !isfinite(v.w)) {\n"
-    "            st_or(st, PWR_ST_NONFIN);\n"
-    "        }\n"
+    "    for (uint i = gid; i < p.n_outages; i += grid_sz) {\n"
+    "        if (oidx[i] >= p.n_branches) st_or(st, PWR_ST_RANGE);\n"
     "    }\n"
-    "    if (gid < (nn & 3u)) {\n"
-    "        if (!isfinite(xb[(nn4 << 2u) + gid])) st_or(st, PWR_ST_NONFIN);\n"
+    "    ulong bm = (ulong)p.n_scenarios * (ulong)p.n_branches;\n"
+    "    for (ulong i = (ulong)gid; i < bm; i += (ulong)grid_sz) {\n"
+    "        if (!isfinite(f0[i])) st_or(st, PWR_ST_NONFIN);\n"
+    "    }\n"
+    "    ulong nn = (ulong)p.n_buses * (ulong)p.n_buses;\n"
+    "    for (ulong i = (ulong)gid; i < nn; i += (ulong)grid_sz) {\n"
+    "        if (!isfinite(xb[i])) st_or(st, PWR_ST_NONFIN);\n"
     "    }\n"
     "}\n"
     "kernel void k_cont_n1_tg(device const uint *bf [[buffer(0)]],\n"
@@ -2544,28 +2560,29 @@ static NSString *pwr_msl_part3(void)
     "                        device atomic_uint *scales [[buffer(11)]],\n"
     "                        device atomic_uint *st [[buffer(12)]],\n"
     "                        constant DcopfP &p [[buffer(13)]],\n"
-    "                        uint gid [[thread_position_in_grid]]) {\n"
-    "    if (gid < p.n_branches) {\n"
-    "        if (!isfinite(bb[gid]) || !isfinite(fm[gid])) st_or(st, PWR_ST_NONFIN);\n"
+    "                        uint gid [[thread_position_in_grid]],\n"
+    "                        uint grid_sz [[threads_per_grid]]) {\n"
+    "    for (uint i = gid; i < p.n_branches; i += grid_sz) {\n"
+    "        if (!isfinite(bb[i]) || !isfinite(fm[i])) st_or(st, PWR_ST_NONFIN);\n"
     "        else {\n"
-    "            if (bb[gid] == 0.0f || fm[gid] <= 0.0f) st_or(st, PWR_ST_RANGE);\n"
-    "            atomic_max_pos_f32(scales + 2, fabs(fm[gid]));\n"
+    "            if (bb[i] == 0.0f || fm[i] <= 0.0f) st_or(st, PWR_ST_RANGE);\n"
+    "            atomic_max_pos_f32(scales + 2, fabs(fm[i]));\n"
     "        }\n"
-    "        if (bf[gid] >= p.n_buses || bt[gid] >= p.n_buses || bf[gid] == bt[gid]) st_or(st, PWR_ST_RANGE);\n"
+    "        if (bf[i] >= p.n_buses || bt[i] >= p.n_buses || bf[i] == bt[i]) st_or(st, PWR_ST_RANGE);\n"
     "    }\n"
-    "    if (gid < p.n_gens) {\n"
-    "        if (!isfinite(c2[gid]) || !isfinite(c1[gid])) st_or(st, PWR_ST_NONFIN);\n"
+    "    for (uint i = gid; i < p.n_gens; i += grid_sz) {\n"
+    "        if (!isfinite(c2[i]) || !isfinite(c1[i])) st_or(st, PWR_ST_NONFIN);\n"
     "        else {\n"
-    "            if (c2[gid] < 0.0f) st_or(st, PWR_ST_RANGE);\n"
-    "            atomic_max_pos_f32(scales + 1, fabs(c1[gid]));\n"
-    "            atomic_max_pos_f32(scales + 3, fabs(c2[gid]));\n"
+    "            if (c2[i] < 0.0f) st_or(st, PWR_ST_RANGE);\n"
+    "            atomic_max_pos_f32(scales + 1, fabs(c1[i]));\n"
+    "            atomic_max_pos_f32(scales + 3, fabs(c2[i]));\n"
     "        }\n"
-    "        if (gbus[gid] >= p.n_buses) st_or(st, PWR_ST_RANGE);\n"
+    "        if (gbus[i] >= p.n_buses) st_or(st, PWR_ST_RANGE);\n"
     "    }\n"
-    "    uint nn = p.n_buses * p.n_buses;\n"
-    "    for (uint i = gid; i < nn; i += 65536u) if (!isfinite(xb[i])) st_or(st, PWR_ST_NONFIN);\n"
-    "    uint bg = p.n_scenarios * p.n_gens;\n"
-    "    for (uint i = gid; i < bg; i += 65536u) {\n"
+    "    ulong nn = (ulong)p.n_buses * (ulong)p.n_buses;\n"
+    "    for (ulong i = (ulong)gid; i < nn; i += (ulong)grid_sz) if (!isfinite(xb[i])) st_or(st, PWR_ST_NONFIN);\n"
+    "    ulong bg = (ulong)p.n_scenarios * (ulong)p.n_gens;\n"
+    "    for (ulong i = (ulong)gid; i < bg; i += (ulong)grid_sz) {\n"
     "        float lo = pmin[i], hi = pmax[i];\n"
     "        if (!isfinite(lo) || !isfinite(hi)) st_or(st, PWR_ST_NONFIN);\n"
     "        else {\n"
@@ -2573,8 +2590,8 @@ static NSString *pwr_msl_part3(void)
     "            atomic_max_pos_f32(scales + 0, fmax(fabs(lo), fabs(hi)));\n"
     "        }\n"
     "    }\n"
-    "    uint bn = p.n_scenarios * p.n_buses;\n"
-    "    for (uint i = gid; i < bn; i += 65536u) {\n"
+    "    ulong bn = (ulong)p.n_scenarios * (ulong)p.n_buses;\n"
+    "    for (ulong i = (ulong)gid; i < bn; i += (ulong)grid_sz) {\n"
     "        float v = pld[i];\n"
     "        if (!isfinite(v)) st_or(st, PWR_ST_NONFIN);\n"
     "        else atomic_max_pos_f32(scales + 0, fabs(v));\n"
@@ -2963,7 +2980,9 @@ static NSString *pwr_msl_part3(void)
     "                if ((nf_mask & (1u << q)) != 0u) continue;\n"
     "                uint s = s0 + q;\n"
     "                fl_out[s * m + l] = flow[q];\n"
-    "                pr_v[q] = fmax(pr_v[q], (fabs(flow[q]) - fm[l]) / ps);\n"
+    "                float fd = (fabs(flow[q]) - fm[l]) / ps;\n"
+    "                if (!isfinite(flow[q]) || !isfinite(fd)) nf_mask |= (1u << q);\n"
+    "                else pr_v[q] = fmax(pr_v[q], fd);\n"
     "                uint cf = 0u;\n"
     "                if (en[q] > tol_c) cf = 1u;\n"
     "                else if (en[q] < -tol_c) cf = 2u;\n"
@@ -3005,18 +3024,23 @@ static NSString *pwr_msl_part3(void)
     "                continue;\n"
     "            }\n"
     "            float dr = 0.0f;\n"
+    "            bool dr_nf = false;\n"
     "            for (uint k = 0u; k < g; k++) {\n"
     "                float pgk = t_pt[k][q] * ps;\n"
     "                float ypk = t_rhsp[k][q] * cs;\n"
     "                float mhi = ypk > 0.0f ? ypk : 0.0f;\n"
     "                float mlo = ypk < 0.0f ? -ypk : 0.0f;\n"
     "                float stat = fabs(c2[k] * pgk + c1[k] - t_busB[gbus[k]][q] - mlo + mhi) / cs;\n"
-    "                dr = fmax(dr, stat);\n"
-    "                dr = fmax(dr, fmin(mlo / cs, fabs(pgk - pmin[s * g + k]) / ps));\n"
-    "                dr = fmax(dr, fmin(mhi / cs, fabs(pmax[s * g + k] - pgk) / ps));\n"
+    "                float cl = fmin(mlo / cs, fabs(pgk - pmin[s * g + k]) / ps);\n"
+    "                float ch = fmin(mhi / cs, fabs(pmax[s * g + k] - pgk) / ps);\n"
+    "                if (!isfinite(pgk) || !isfinite(ypk) || !isfinite(stat) || !isfinite(cl) || !isfinite(ch)) {\n"
+    "                    dr_nf = true;\n"
+    "                } else {\n"
+    "                    dr = fmax(dr, fmax(stat, fmax(cl, ch)));\n"
+    "                }\n"
     "            }\n"
     "            float pr = pr_v[q], ov = obj_v[q];\n"
-    "            if (!isfinite(ov) || !isfinite(pr) || !isfinite(dr)) {\n"
+    "            if (dr_nf || !isfinite(ov) || !isfinite(pr) || !isfinite(dr)) {\n"
     "                st_or(st, PWR_ST_NONFIN);\n"
     "                obj_out[s] = NAN; pres_out[s] = NAN; dres_out[s] = NAN; conv_out[s] = 0u;\n"
     "            } else {\n"
@@ -3235,37 +3259,51 @@ static NSString *pwr_msl_part3(void)
     "        float2 sum_pg = float2(0.0f, 0.0f), sum_pd = float2(0.0f, 0.0f), obj_df = float2(0.0f, 0.0f);\n"
     "        for (uint i = 0u; i < n; i++) sum_pd = df_add_f(sum_pd, pld[s * n + i]);\n"
     "        float pr = 0.0f;\n"
+    "        bool pr_nf = false;\n"
     "        for (uint k = 0u; k < g; k++) {\n"
     "            float pgk = t_zp[k] * ps;\n"
     "            pg_out[s * g + k] = pgk;\n"
     "            t_busA[gbus[k]] += pgk;\n"
     "            sum_pg = df_add_f(sum_pg, pgk);\n"
     "            obj_df = df_add_f(obj_df, 0.5f * c2[k] * pgk * pgk + c1[k] * pgk);\n"
-    "            pr = fmax(pr, fmax((pmin[s * g + k] - pgk) / ps, (pgk - pmax[s * g + k]) / ps));\n"
+    "            float vl = (pmin[s * g + k] - pgk) / ps;\n"
+    "            float vh = (pgk - pmax[s * g + k]) / ps;\n"
+    "            if (!isfinite(pgk) || !isfinite(vl) || !isfinite(vh)) pr_nf = true;\n"
+    "            else pr = fmax(pr, fmax(vl, vh));\n"
     "        }\n"
     "        float bal = fabs((sum_pg.x - sum_pd.x) + (sum_pg.y - sum_pd.y)) / ps;\n"
-    "        t_tmp[0] = fmax(pr, bal);\n"
+    "        if (pr_nf || !isfinite(bal)) pr = NAN;\n"
+    "        else pr = fmax(pr, bal);\n"
+    "        t_tmp[0] = pr;\n"
     "        t_tmp[1] = obj_df.x + obj_df.y;\n"
     "    }\n"
     "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
-    "    // theta = X_bus * p_net -> stored in t_lcon[0..n-1] (t_lcon no longer needed).\n"
+    "    // theta = X_bus * p_net -> staged in t_busB[0..n-1] (never overlaps t_yc!), then moved to t_busA.\n"
     "    for (uint i = tid; i < n; i += 128u) {\n"
     "        float acc = 0.0f;\n"
     "        device const float *xr = xb + (ulong)i * n;\n"
     "        for (uint j = 0u; j < n; j++) acc = fma(xr[j], t_busA[j], acc);\n"
     "        float tv = (i == p.slack_bus) ? 0.0f : acc;\n"
-    "        t_lcon[i] = tv;\n"
+    "        t_busB[i] = tv;\n"
     "        th_out[s * n + i] = tv;\n"
+    "    }\n"
+    "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+    "    for (uint i = tid; i < n; i += 128u) {\n"
+    "        t_busA[i] = t_busB[i];\n"
+    "        t_busB[i] = 0.0f;\n"
     "    }\n"
     "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
     "    if (tid == 0u) {\n"
     "        float pr = t_tmp[0];\n"
+    "        bool pr_nf = !isfinite(pr);\n"
     "        float tol_c = fmax(p.tol * 2.0f, 1e-4f);\n"
     "        for (uint l = 0u; l < m; l++) {\n"
     "            uint fl = bf[l], tl = bt[l];\n"
-    "            float flow = bb[l] * (t_lcon[fl] - t_lcon[tl]);\n"
+    "            float flow = bb[l] * (t_busA[fl] - t_busA[tl]);\n"
     "            fl_out[s * m + l] = flow;\n"
-    "            pr = fmax(pr, (fabs(flow) - fm[l]) / ps);\n"
+    "            float fd = (fabs(flow) - fm[l]) / ps;\n"
+    "            if (!isfinite(flow) || !isfinite(fd)) pr_nf = true;\n"
+    "            else pr = fmax(pr, fd);\n"
     "            float en = t_yc[l + 1u];\n"
     "            uint cf = 0u;\n"
     "            if (en > tol_c) cf = 1u;\n"
@@ -3274,7 +3312,7 @@ static NSString *pwr_msl_part3(void)
     "            float be = bb[l] * (en * cs);\n"
     "            t_busB[fl] += be; t_busB[tl] -= be;\n"
     "        }\n"
-    "        t_tmp[0] = pr;\n"
+    "        t_tmp[0] = pr_nf ? NAN : pr;\n"
     "    }\n"
     "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
     "    float lam_sys = (-w_eq * t_yc[0]) * cs;\n"
@@ -3283,25 +3321,31 @@ static NSString *pwr_msl_part3(void)
     "        device const float *xr = xb + (ulong)i * n;\n"
     "        for (uint j = 0u; j < n; j++) acc = fma(xr[j], t_busB[j], acc);\n"
     "        float lv = lam_sys - acc;\n"
+    "        float tv = t_busA[i];\n"
     "        t_busA[i] = lv;\n"
     "        lmp_out[s * n + i] = lv;\n"
-    "        if (!isfinite(lv) || !isfinite(t_lcon[i])) st_or(st, PWR_ST_NONFIN);\n"
+    "        if (!isfinite(lv) || !isfinite(tv)) st_or(st, PWR_ST_NONFIN);\n"
     "    }\n"
     "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
     "    if (tid == 0u) {\n"
     "        float dr = 0.0f;\n"
+    "        bool dr_nf = false;\n"
     "        for (uint k = 0u; k < g; k++) {\n"
     "            float pgk = t_zp[k] * ps;\n"
     "            float ypk = t_yp[k] * cs;\n"
     "            float mhi = ypk > 0.0f ? ypk : 0.0f;\n"
     "            float mlo = ypk < 0.0f ? -ypk : 0.0f;\n"
     "            float stat = fabs(c2[k] * pgk + c1[k] - t_busA[gbus[k]] - mlo + mhi) / cs;\n"
-    "            dr = fmax(dr, stat);\n"
-    "            dr = fmax(dr, fmin(mlo / cs, fabs(pgk - pmin[s * g + k]) / ps));\n"
-    "            dr = fmax(dr, fmin(mhi / cs, fabs(pmax[s * g + k] - pgk) / ps));\n"
+    "            float cl = fmin(mlo / cs, fabs(pgk - pmin[s * g + k]) / ps);\n"
+    "            float ch = fmin(mhi / cs, fabs(pmax[s * g + k] - pgk) / ps);\n"
+    "            if (!isfinite(pgk) || !isfinite(ypk) || !isfinite(stat) || !isfinite(cl) || !isfinite(ch)) {\n"
+    "                dr_nf = true;\n"
+    "            } else {\n"
+    "                dr = fmax(dr, fmax(stat, fmax(cl, ch)));\n"
+    "            }\n"
     "        }\n"
     "        float pr = t_tmp[0], ov = t_tmp[1];\n"
-    "        if (!isfinite(ov) || !isfinite(pr) || !isfinite(dr)) {\n"
+    "        if (dr_nf || !isfinite(ov) || !isfinite(pr) || !isfinite(dr)) {\n"
     "            st_or(st, PWR_ST_NONFIN);\n"
     "            obj_out[s] = NAN; pres_out[s] = NAN; dres_out[s] = NAN; conv_out[s] = 0u;\n"
     "        } else {\n"
@@ -3620,16 +3664,22 @@ static NSString *pwr_msl_part3(void)
     "        float2 sum_pg = float2(0.0f, 0.0f), sum_pd = float2(0.0f, 0.0f), obj_df = float2(0.0f, 0.0f);\n"
     "        for (uint i = 0u; i < n; i++) sum_pd = df_add_f(sum_pd, pld[s * n + i]);\n"
     "        float pr = 0.0f;\n"
+    "        bool pr_nf = false;\n"
     "        for (uint k = 0u; k < g; k++) {\n"
     "            float pgk = zp[tgid * g + k] * ps;\n"
     "            pg_out[s * g + k] = pgk;\n"
     "            t_pnet[gbus[k]] += pgk;\n"
     "            sum_pg = df_add_f(sum_pg, pgk);\n"
     "            obj_df = df_add_f(obj_df, 0.5f * c2[k] * pgk * pgk + c1[k] * pgk);\n"
-    "            pr = fmax(pr, fmax((pmin[s * g + k] - pgk) / ps, (pgk - pmax[s * g + k]) / ps));\n"
+    "            float vl = (pmin[s * g + k] - pgk) / ps;\n"
+    "            float vh = (pgk - pmax[s * g + k]) / ps;\n"
+    "            if (!isfinite(pgk) || !isfinite(vl) || !isfinite(vh)) pr_nf = true;\n"
+    "            else pr = fmax(pr, fmax(vl, vh));\n"
     "        }\n"
     "        float bal = fabs((sum_pg.x - sum_pd.x) + (sum_pg.y - sum_pd.y)) / ps;\n"
-    "        s_vals[0] = fmax(pr, bal);\n"
+    "        if (pr_nf || !isfinite(bal)) pr = NAN;\n"
+    "        else pr = fmax(pr, bal);\n"
+    "        s_vals[0] = pr;\n"
     "        s_vals[1] = obj_df.x + obj_df.y;\n"
     "    }\n"
     "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
@@ -3644,12 +3694,15 @@ static NSString *pwr_msl_part3(void)
     "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
     "    if (tid == 0u) {\n"
     "        float pr = s_vals[0];\n"
+    "        bool pr_nf = !isfinite(pr);\n"
     "        float tol_c = fmax(p.tol * 2.0f, 1e-4f);\n"
     "        for (uint l = 0u; l < m; l++) {\n"
     "            uint fl = bf[l], tl = bt[l];\n"
     "            float flow = bb[l] * (t_th[fl] - t_th[tl]);\n"
     "            fl_out[s * m + l] = flow;\n"
-    "            pr = fmax(pr, (fabs(flow) - fm[l]) / ps);\n"
+    "            float fd = (fabs(flow) - fm[l]) / ps;\n"
+    "            if (!isfinite(flow) || !isfinite(fd)) pr_nf = true;\n"
+    "            else pr = fmax(pr, fd);\n"
     "            float en = yc[tgid * nc + l + 1u];\n"
     "            uint cf = 0u;\n"
     "            if (en > tol_c) cf = 1u;\n"
@@ -3658,7 +3711,7 @@ static NSString *pwr_msl_part3(void)
     "            float be = bb[l] * (en * cs);\n"
     "            t_qc[fl] += be; t_qc[tl] -= be;\n"
     "        }\n"
-    "        s_vals[0] = pr;\n"
+    "        s_vals[0] = pr_nf ? NAN : pr;\n"
     "    }\n"
     "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
     "    float lam_sys = (-w_eq * yc[tgid * nc + 0u]) * cs;\n"
@@ -3674,18 +3727,23 @@ static NSString *pwr_msl_part3(void)
     "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
     "    if (tid == 0u) {\n"
     "        float dr = 0.0f;\n"
+    "        bool dr_nf = false;\n"
     "        for (uint k = 0u; k < g; k++) {\n"
     "            float pgk = pg_out[s * g + k];\n"
     "            float ypk = yp[tgid * g + k] * cs;\n"
     "            float mhi = ypk > 0.0f ? ypk : 0.0f;\n"
     "            float mlo = ypk < 0.0f ? -ypk : 0.0f;\n"
     "            float stat = fabs(c2[k] * pgk + c1[k] - t_lmp[gbus[k]] - mlo + mhi) / cs;\n"
-    "            dr = fmax(dr, stat);\n"
-    "            dr = fmax(dr, fmin(mlo / cs, fabs(pgk - pmin[s * g + k]) / ps));\n"
-    "            dr = fmax(dr, fmin(mhi / cs, fabs(pmax[s * g + k] - pgk) / ps));\n"
+    "            float cl = fmin(mlo / cs, fabs(pgk - pmin[s * g + k]) / ps);\n"
+    "            float ch = fmin(mhi / cs, fabs(pmax[s * g + k] - pgk) / ps);\n"
+    "            if (!isfinite(pgk) || !isfinite(ypk) || !isfinite(stat) || !isfinite(cl) || !isfinite(ch)) {\n"
+    "                dr_nf = true;\n"
+    "            } else {\n"
+    "                dr = fmax(dr, fmax(stat, fmax(cl, ch)));\n"
+    "            }\n"
     "        }\n"
     "        float pr = s_vals[0], ov = s_vals[1];\n"
-    "        if (!isfinite(ov) || !isfinite(pr) || !isfinite(dr)) {\n"
+    "        if (dr_nf || !isfinite(ov) || !isfinite(pr) || !isfinite(dr)) {\n"
     "            st_or(st, PWR_ST_NONFIN);\n"
     "            obj_out[s] = NAN; pres_out[s] = NAN; dres_out[s] = NAN; conv_out[s] = 0u;\n"
     "        } else {\n"
@@ -3712,12 +3770,13 @@ static NSString *pwr_msl_part3(void)
     "                        device const uint *pstb [[buffer(13)]],\n"
     "                        device atomic_uint *st [[buffer(14)]],\n"
     "                        constant SwingP &p [[buffer(15)]],\n"
-    "                        uint gid [[thread_position_in_grid]]) {\n"
+    "                        uint gid [[thread_position_in_grid]],\n"
+    "                        uint grid_sz [[threads_per_grid]]) {\n"
     "    uint g = p.n_gens, b = p.n_scenarios;\n"
-    "    if (gid < g) {\n"
-    "        uint fl = (p.mask & 1u) != 0u ? gfl[gid] : 0u;\n"
+    "    for (uint i = gid; i < g; i += grid_sz) {\n"
+    "        uint fl = (p.mask & 1u) != 0u ? gfl[i] : 0u;\n"
     "        if ((fl & ~PWR_GEN_INF) != 0u) st_or(st, PWR_ST_RANGE);\n"
-    "        float mv = m_in[gid], dv = d_in[gid], ev = e_mag[gid];\n"
+    "        float mv = m_in[i], dv = d_in[i], ev = e_mag[i];\n"
     "        if (!isfinite(mv) || !isfinite(dv) || !isfinite(ev)) st_or(st, PWR_ST_NONFIN);\n"
     "        else {\n"
     "            bool is_inf = (fl & PWR_GEN_INF) != 0u;\n"
@@ -3726,20 +3785,20 @@ static NSString *pwr_msl_part3(void)
     "            }\n"
     "        }\n"
     "    }\n"
-    "    if (gid < b) {\n"
-    "        float f = tf[gid], c = tc[gid];\n"
+    "    for (uint i = gid; i < b; i += grid_sz) {\n"
+    "        float f = tf[i], c = tc[i];\n"
     "        if (!isfinite(f) || !isfinite(c)) st_or(st, PWR_ST_NONFIN);\n"
     "        else if (f < 0.0f || c < f) st_or(st, PWR_ST_RANGE);\n"
-    "        if (preb[gid] >= p.n_y_banks || fltb[gid] >= p.n_y_banks || pstb[gid] >= p.n_y_banks) {\n"
+    "        if (preb[i] >= p.n_y_banks || fltb[i] >= p.n_y_banks || pstb[i] >= p.n_y_banks) {\n"
     "            st_or(st, PWR_ST_RANGE);\n"
     "        }\n"
     "    }\n"
-    "    uint ytot = p.n_y_banks * g * g;\n"
-    "    for (uint i = gid; i < ytot; i += 65536u) {\n"
+    "    ulong ytot = (ulong)p.n_y_banks * (ulong)g * (ulong)g;\n"
+    "    for (ulong i = (ulong)gid; i < ytot; i += (ulong)grid_sz) {\n"
     "        if (!isfinite(yg[i]) || !isfinite(yb[i])) st_or(st, PWR_ST_NONFIN);\n"
     "    }\n"
-    "    uint bg = b * g;\n"
-    "    for (uint i = gid; i < bg; i += 65536u) {\n"
+    "    ulong bg = (ulong)b * (ulong)g;\n"
+    "    for (ulong i = (ulong)gid; i < bg; i += (ulong)grid_sz) {\n"
     "        if (!isfinite(pm[i]) || !isfinite(d0[i]) || !isfinite(w0[i])) st_or(st, PWR_ST_NONFIN);\n"
     "    }\n"
     "}\n"
@@ -4364,6 +4423,30 @@ static NSString *pwr_msl_part3(void)
     "    float tf = tf_all[s], tc = tc_all[s];\n"
     "    uint bk_pre = preb[s], bk_flt = fltb[s], bk_pst = pstb[s], last_bk = bk_pre;\n"
     "    float max_sp = 0.0f;\n"
+    "    bool nf_seen = false;\n"
+    "    if (tid == 0u) {\n"
+    "        int inf_i = -1; float mm = 0.0f;\n"
+    "        for (uint i = 0u; i < g; i++) {\n"
+    "            bool fi = ((p.mask & 1u) != 0u) && ((gfl[i] & PWR_GEN_INF) != 0u);\n"
+    "            if (fi) { if (inf_i < 0) inf_i = (int)i; } else if (m_in[i] > mm) mm = m_in[i];\n"
+    "        }\n"
+    "        float dcoi = 0.0f;\n"
+    "        if (inf_i >= 0) dcoi = del_out[base + inf_i];\n"
+    "        else {\n"
+    "            float num = 0.0f, den = 0.0f; if (mm <= 0.0f) mm = 1.0f;\n"
+    "            for (uint i = 0u; i < g; i++) { float w = m_in[i] / mm; num += w * del_out[base + i]; den += w; }\n"
+    "            dcoi = den > 0.0f ? (num / den) : 0.0f;\n"
+    "        }\n"
+    "        for (uint i = 0u; i < g; i++) {\n"
+    "            bool fi = ((p.mask & 1u) != 0u) && ((gfl[i] & PWR_GEN_INF) != 0u);\n"
+    "            if (!fi) {\n"
+    "                float sp = fabs(del_out[base + i] - dcoi);\n"
+    "                if (!isfinite(sp)) nf_seen = true;\n"
+    "                else max_sp = fmax(max_sp, sp);\n"
+    "            }\n"
+    "        }\n"
+    "    }\n"
+    "    threadgroup_barrier(mem_flags::mem_device);\n"
     "    for (uint step = 0u; step < p.n_steps; step++) {\n"
     "        float t0 = float(step) * p.dt, t1 = float(step + 1u) * p.dt;\n"
     "        float ts[4]; uint nt = 0u; ts[nt++] = t0;\n"
@@ -4475,7 +4558,12 @@ static NSString *pwr_msl_part3(void)
     "            }\n"
     "            for (uint i = 0u; i < g; i++) {\n"
     "                bool fi = ((p.mask & 1u) != 0u) && ((gfl[i] & PWR_GEN_INF) != 0u);\n"
-    "                if (!fi) max_sp = fmax(max_sp, fabs(del_out[base + i] - dcoi));\n"
+    "                if (!isfinite(del_out[base + i]) || !isfinite(omg_out[base + i])) nf_seen = true;\n"
+    "                if (!fi) {\n"
+    "                    float sp = fabs(del_out[base + i] - dcoi);\n"
+    "                    if (!isfinite(sp)) nf_seen = true;\n"
+    "                    else max_sp = fmax(max_sp, sp);\n"
+    "                }\n"
     "            }\n"
     "        }\n"
     "        threadgroup_barrier(mem_flags::mem_device);\n"
@@ -4489,7 +4577,7 @@ static NSString *pwr_msl_part3(void)
     "            for (uint j = i + 1u; j < g; j++) eng = df_add_f(eng, -(e_mag[i] * e_mag[j] * yb[i * g + j] * cos(del_out[base + i] - del_out[base + j])));\n"
     "        }\n"
     "        float ef = eng.x + eng.y;\n"
-    "        if (!isfinite(ef) || !isfinite(max_sp)) { st_or(st, PWR_ST_NONFIN); msp_out[s] = NAN; cct_out[s] = NAN; eng_out[s] = NAN; stb_out[s] = 0u; }\n"
+    "        if (nf_seen || !isfinite(ef) || !isfinite(max_sp)) { st_or(st, PWR_ST_NONFIN); msp_out[s] = NAN; cct_out[s] = NAN; eng_out[s] = NAN; stb_out[s] = 0u; }\n"
     "        else { msp_out[s] = max_sp; cct_out[s] = PWR_PI - max_sp; eng_out[s] = ef; stb_out[s] = (max_sp < PWR_PI) ? 1u : 0u; }\n"
     "    }\n"
     "}\n"
@@ -6644,8 +6732,11 @@ static void acpf_encode_core(
         [enc setBuffer:va0_b offset:va0_o atIndex:8];
         [enc setBuffer:ps_b offset:ps_o atIndex:9];
         [enc setBuffer:qs_b offset:qs_o atIndex:10];
-        [enc setBuffer:(qmn_b ? qmn_b : sb->dummy) offset:(qmn_b ? qmn_o : 0u) atIndex:11];
-        [enc setBuffer:(qmx_b ? qmx_b : sb->dummy) offset:(qmx_b ? qmx_o : 0u) atIndex:12];
+        const int qlim_on = (amask & 4u) != 0u;
+        [enc setBuffer:(qlim_on && qmn_b ? qmn_b : sb->dummy)
+                offset:(qlim_on && qmn_b ? qmn_o : 0u) atIndex:11];
+        [enc setBuffer:(qlim_on && qmx_b ? qmx_b : sb->dummy)
+                offset:(qlim_on && qmx_b ? qmx_o : 0u) atIndex:12];
         [enc setBuffer:vmo_b offset:vmo_o atIndex:13];
         [enc setBuffer:vao_b offset:vao_o atIndex:14];
         [enc setBuffer:pco_b offset:pco_o atIndex:15];
@@ -7322,15 +7413,13 @@ static void cont_encode_core(
 
     enc_zero_u32(enc, c, sb->st_buf, 0u, 8u);
     if (do_val) {
-        uint32_t vn = desc->n_branches;
-        if (desc->n_scenarios * desc->n_branches > vn) {
-            vn = desc->n_scenarios * desc->n_branches;
-        }
-        if (vn < 65536u && (uint64_t)desc->n_buses * desc->n_buses > vn) {
-            vn = (uint64_t)desc->n_buses * desc->n_buses > 65536ull
-                     ? 65536u
-                     : desc->n_buses * desc->n_buses;
-        }
+        uint64_t vn = desc->n_branches;
+        if (desc->n_outages > vn) vn = desc->n_outages;
+        const uint64_t bm = (uint64_t)desc->n_scenarios * desc->n_branches;
+        const uint64_t nn = (uint64_t)desc->n_buses * desc->n_buses;
+        if (bm > vn) vn = bm;
+        if (nn > vn) vn = nn;
+        if (vn > 65536ull) vn = 65536ull;
         [enc setComputePipelineState:c->pso[K_VAL_CONT]];
         [enc setBuffer:bf_b offset:bf_o atIndex:0];
         [enc setBuffer:bt_b offset:bt_o atIndex:1];
@@ -7341,7 +7430,7 @@ static void cont_encode_core(
         [enc setBuffer:f0_b offset:f0_o atIndex:6];
         [enc setBuffer:sb->st_buf offset:0u atIndex:7];
         [enc setBytes:&p length:sizeof p atIndex:8];
-        [enc dispatchThreadgroups:MTLSizeMake(div_up_u32(vn, PWR_TG), 1u, 1u)
+        [enc dispatchThreadgroups:MTLSizeMake(div_up_u32((uint32_t)vn, PWR_TG), 1u, 1u)
             threadsPerThreadgroup:MTLSizeMake(PWR_TG, 1u, 1u)];
     }
 
@@ -8002,17 +8091,15 @@ static void dcopf_encode_core(
     if (!use_tg) enc_zero_u32(enc, c, sb->err_buf, 0u, span);
 
     // Validate all inputs & compute global p_scale / c_scale.
-    uint32_t vn = desc->n_branches;
+    uint64_t vn = desc->n_branches;
     if (g > vn) vn = g;
-    if (desc->n_buses * desc->n_buses > vn) {
-        vn = desc->n_buses * desc->n_buses > 65536u ? 65536u
-                                                    : desc->n_buses * desc->n_buses;
-    }
-    if (desc->n_scenarios * desc->n_buses > vn) {
-        vn = desc->n_scenarios * desc->n_buses > 65536u
-                 ? 65536u
-                 : desc->n_scenarios * desc->n_buses;
-    }
+    const uint64_t nn = (uint64_t)desc->n_buses * desc->n_buses;
+    const uint64_t bg = (uint64_t)desc->n_scenarios * g;
+    const uint64_t bn = (uint64_t)desc->n_scenarios * desc->n_buses;
+    if (nn > vn) vn = nn;
+    if (bg > vn) vn = bg;
+    if (bn > vn) vn = bn;
+    if (vn > 65536ull) vn = 65536ull;
     [enc setComputePipelineState:c->pso[K_VAL_DCOPF]];
     [enc setBuffer:bf_b offset:bf_o atIndex:0];
     [enc setBuffer:bt_b offset:bt_o atIndex:1];
@@ -8028,7 +8115,7 @@ static void dcopf_encode_core(
     [enc setBuffer:sb->scales offset:0u atIndex:11];
     [enc setBuffer:sb->st_buf offset:0u atIndex:12];
     [enc setBytes:&p length:sizeof p atIndex:13];
-    [enc dispatchThreadgroups:MTLSizeMake(div_up_u32(vn, PWR_TG), 1u, 1u)
+    [enc dispatchThreadgroups:MTLSizeMake(div_up_u32((uint32_t)vn, PWR_TG), 1u, 1u)
         threadsPerThreadgroup:MTLSizeMake(PWR_TG, 1u, 1u)];
 
     // Build scaled A_con and Q_admm.
@@ -9569,10 +9656,12 @@ static void sc_encode_core(
     id<MTLBuffer> sum_b, size_t sum_o)
 {
     const uint32_t span = k_hi - k_lo;
+    const int do_3ph = desc->fault_type != BM_POWER_FAULT_SLG;
+    const int do_slg = desc->fault_type != BM_POWER_FAULT_3PH;
     uint32_t mask = 0u;
-    if (z2r_b != nil) mask |= 1u;
+    if (do_slg && z2r_b != nil) mask |= 1u;
     if (zfr_b != nil) mask |= 2u;
-    if (vp3r_b != nil) mask |= 4u;
+    if (do_3ph && vp3r_b != nil) mask |= 4u;
     pwr_sc_p p = {desc->n_buses, (uint32_t)desc->fault_type, k_lo, k_hi,
                   desc->v_sag_thresh, mask, 0u, 0u};
 
@@ -9580,12 +9669,16 @@ static void sc_encode_core(
     if (do_val) {
         // O(N) 1D validation only; off-diagonal Z finiteness is fused into k_sc_solve!
         [enc setComputePipelineState:c->pso[K_VAL_SC_1D]];
-        [enc setBuffer:(z0r_b ? z0r_b : sb->dummy) offset:(z0r_b ? z0r_o : 0u) atIndex:0];
-        [enc setBuffer:(z0i_b ? z0i_b : sb->dummy) offset:(z0i_b ? z0i_o : 0u) atIndex:1];
+        [enc setBuffer:(do_slg && z0r_b ? z0r_b : sb->dummy)
+                offset:(do_slg && z0r_b ? z0r_o : 0u) atIndex:0];
+        [enc setBuffer:(do_slg && z0i_b ? z0i_b : sb->dummy)
+                offset:(do_slg && z0i_b ? z0i_o : 0u) atIndex:1];
         [enc setBuffer:z1r_b offset:z1r_o atIndex:2];
         [enc setBuffer:z1i_b offset:z1i_o atIndex:3];
-        [enc setBuffer:(z2r_b ? z2r_b : sb->dummy) offset:(z2r_b ? z2r_o : 0u) atIndex:4];
-        [enc setBuffer:(z2i_b ? z2i_b : sb->dummy) offset:(z2i_b ? z2i_o : 0u) atIndex:5];
+        [enc setBuffer:(do_slg && z2r_b ? z2r_b : sb->dummy)
+                offset:(do_slg && z2r_b ? z2r_o : 0u) atIndex:4];
+        [enc setBuffer:(do_slg && z2i_b ? z2i_b : sb->dummy)
+                offset:(do_slg && z2i_b ? z2i_o : 0u) atIndex:5];
         [enc setBuffer:vpr_b offset:vpr_o atIndex:6];
         [enc setBuffer:vpi_b offset:vpi_o atIndex:7];
         [enc setBuffer:(zfr_b ? zfr_b : sb->dummy) offset:(zfr_b ? zfr_o : 0u) atIndex:8];
@@ -9597,28 +9690,44 @@ static void sc_encode_core(
     }
 
     [enc setComputePipelineState:c->pso[K_SC_SOLVE]];
-    [enc setBuffer:(z0r_b ? z0r_b : sb->dummy) offset:(z0r_b ? z0r_o : 0u) atIndex:0];
-    [enc setBuffer:(z0i_b ? z0i_b : sb->dummy) offset:(z0i_b ? z0i_o : 0u) atIndex:1];
+    [enc setBuffer:(do_slg && z0r_b ? z0r_b : sb->dummy)
+            offset:(do_slg && z0r_b ? z0r_o : 0u) atIndex:0];
+    [enc setBuffer:(do_slg && z0i_b ? z0i_b : sb->dummy)
+            offset:(do_slg && z0i_b ? z0i_o : 0u) atIndex:1];
     [enc setBuffer:z1r_b offset:z1r_o atIndex:2];
     [enc setBuffer:z1i_b offset:z1i_o atIndex:3];
-    [enc setBuffer:(z2r_b ? z2r_b : sb->dummy) offset:(z2r_b ? z2r_o : 0u) atIndex:4];
-    [enc setBuffer:(z2i_b ? z2i_b : sb->dummy) offset:(z2i_b ? z2i_o : 0u) atIndex:5];
+    [enc setBuffer:(do_slg && z2r_b ? z2r_b : sb->dummy)
+            offset:(do_slg && z2r_b ? z2r_o : 0u) atIndex:4];
+    [enc setBuffer:(do_slg && z2i_b ? z2i_b : sb->dummy)
+            offset:(do_slg && z2i_b ? z2i_o : 0u) atIndex:5];
     [enc setBuffer:vpr_b offset:vpr_o atIndex:6];
     [enc setBuffer:vpi_b offset:vpi_o atIndex:7];
     [enc setBuffer:(zfr_b ? zfr_b : sb->dummy) offset:(zfr_b ? zfr_o : 0u) atIndex:8];
     [enc setBuffer:(zfi_b ? zfi_b : sb->dummy) offset:(zfi_b ? zfi_o : 0u) atIndex:9];
-    [enc setBuffer:(i3r_b ? i3r_b : sb->dummy) offset:(i3r_b ? i3r_o : 0u) atIndex:10];
-    [enc setBuffer:(i3i_b ? i3i_b : sb->dummy) offset:(i3i_b ? i3i_o : 0u) atIndex:11];
-    [enc setBuffer:(i3m_b ? i3m_b : sb->dummy) offset:(i3m_b ? i3m_o : 0u) atIndex:12];
-    [enc setBuffer:(isr_b ? isr_b : sb->dummy) offset:(isr_b ? isr_o : 0u) atIndex:13];
-    [enc setBuffer:(isi_b ? isi_b : sb->dummy) offset:(isi_b ? isi_o : 0u) atIndex:14];
-    [enc setBuffer:(ism_b ? ism_b : sb->dummy) offset:(ism_b ? ism_o : 0u) atIndex:15];
-    [enc setBuffer:(vm3_b ? vm3_b : sb->dummy) offset:(vm3_b ? vm3_o : 0u) atIndex:16];
-    [enc setBuffer:(sg3_b ? sg3_b : sb->dummy) offset:(sg3_b ? sg3_o : 0u) atIndex:17];
-    [enc setBuffer:(vms_b ? vms_b : sb->dummy) offset:(vms_b ? vms_o : 0u) atIndex:18];
-    [enc setBuffer:(sgs_b ? sgs_b : sb->dummy) offset:(sgs_b ? sgs_o : 0u) atIndex:19];
-    [enc setBuffer:(vp3r_b ? vp3r_b : sb->dummy) offset:(vp3r_b ? vp3r_o : 0u) atIndex:20];
-    [enc setBuffer:(vp3i_b ? vp3i_b : sb->dummy) offset:(vp3i_b ? vp3i_o : 0u) atIndex:21];
+    [enc setBuffer:(do_3ph && i3r_b ? i3r_b : sb->dummy)
+            offset:(do_3ph && i3r_b ? i3r_o : 0u) atIndex:10];
+    [enc setBuffer:(do_3ph && i3i_b ? i3i_b : sb->dummy)
+            offset:(do_3ph && i3i_b ? i3i_o : 0u) atIndex:11];
+    [enc setBuffer:(do_3ph && i3m_b ? i3m_b : sb->dummy)
+            offset:(do_3ph && i3m_b ? i3m_o : 0u) atIndex:12];
+    [enc setBuffer:(do_slg && isr_b ? isr_b : sb->dummy)
+            offset:(do_slg && isr_b ? isr_o : 0u) atIndex:13];
+    [enc setBuffer:(do_slg && isi_b ? isi_b : sb->dummy)
+            offset:(do_slg && isi_b ? isi_o : 0u) atIndex:14];
+    [enc setBuffer:(do_slg && ism_b ? ism_b : sb->dummy)
+            offset:(do_slg && ism_b ? ism_o : 0u) atIndex:15];
+    [enc setBuffer:(do_3ph && vm3_b ? vm3_b : sb->dummy)
+            offset:(do_3ph && vm3_b ? vm3_o : 0u) atIndex:16];
+    [enc setBuffer:(do_3ph && sg3_b ? sg3_b : sb->dummy)
+            offset:(do_3ph && sg3_b ? sg3_o : 0u) atIndex:17];
+    [enc setBuffer:(do_slg && vms_b ? vms_b : sb->dummy)
+            offset:(do_slg && vms_b ? vms_o : 0u) atIndex:18];
+    [enc setBuffer:(do_slg && sgs_b ? sgs_b : sb->dummy)
+            offset:(do_slg && sgs_b ? sgs_o : 0u) atIndex:19];
+    [enc setBuffer:(do_3ph && vp3r_b ? vp3r_b : sb->dummy)
+            offset:(do_3ph && vp3r_b ? vp3r_o : 0u) atIndex:20];
+    [enc setBuffer:(do_3ph && vp3i_b ? vp3i_b : sb->dummy)
+            offset:(do_3ph && vp3i_b ? vp3i_o : 0u) atIndex:21];
     [enc setBuffer:sb->st_buf offset:0u atIndex:22];
     [enc setBytes:&p length:sizeof p atIndex:23];
     [enc dispatchThreadgroups:MTLSizeMake(span, 1u, 1u)
