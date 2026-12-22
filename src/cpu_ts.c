@@ -1726,6 +1726,208 @@ static void ls_worker(void *v, uint32_t pid)
     J->ssq[pid] = acc;
 }
 
+// Pure ARM64 NEON 4-wide float32 sincos with Cody-Waite range reduction
+// (accurate to < 5e-7 across |x| < 1e4; falls back to libm for huge phases).
+static inline void neon_sincos4_f32(float32x4_t x, float32x4_t *s_out,
+                                    float32x4_t *c_out)
+{
+    const float32x4_t inv_pi2 = vdupq_n_f32(0.63661977236758134308f);
+    const float32x4_t pi2_hi = vdupq_n_f32(1.5707962512969970703125f);
+    const float32x4_t pi2_lo = vdupq_n_f32(7.549789948768648e-8f);
+    float32x4_t kf = vrndnq_f32(vmulq_f32(x, inv_pi2));
+    int32x4_t q = vcvtq_s32_f32(kf);
+    float32x4_t r = vfmsq_f32(vfmsq_f32(x, kf, pi2_hi), kf, pi2_lo);
+    float32x4_t r2 = vmulq_f32(r, r);
+
+    // Minimax sin(r) on [-pi/4, pi/4]: r * (1 + r2*(-1/6 + r2*(1/120 + r2*(-1/5040))))
+    float32x4_t sp = vdupq_n_f32(-1.9515295891e-4f);
+    sp = vfmaq_f32(vdupq_n_f32(8.3321608736e-3f), sp, r2);
+    sp = vfmaq_f32(vdupq_n_f32(-1.6666654611e-1f), sp, r2);
+    float32x4_t sv = vfmaq_f32(r, vmulq_f32(r, r2), sp);
+
+    // Minimax cos(r) on [-pi/4, pi/4]: 1 + r2*(-1/2 + r2*(1/24 + r2*(-1/720 + r2*1/40320)))
+    float32x4_t cp = vdupq_n_f32(2.443315711809948e-5f);
+    cp = vfmaq_f32(vdupq_n_f32(-1.388731625493765e-3f), cp, r2);
+    cp = vfmaq_f32(vdupq_n_f32(4.166664568298827e-2f), cp, r2);
+    cp = vfmaq_f32(vdupq_n_f32(-0.5f), cp, r2);
+    float32x4_t cv = vfmaq_f32(vdupq_n_f32(1.0f), r2, cp);
+
+    // Quadrant reconstruction: q & 1 swaps sin/cos; sign flips from bits 0 and 1
+    uint32x4_t swap = vtstq_u32(vreinterpretq_u32_s32(q), vdupq_n_u32(1u));
+    float32x4_t s1 = vbslq_f32(swap, cv, sv);
+    float32x4_t c1 = vbslq_f32(swap, sv, cv);
+    uint32x4_t s_neg = vshlq_n_u32(vandq_u32(vreinterpretq_u32_s32(q), vdupq_n_u32(2u)), 30);
+    uint32x4_t q1 = vreinterpretq_u32_s32(vaddq_s32(q, vdupq_n_s32(1)));
+    uint32x4_t c_neg = vshlq_n_u32(vandq_u32(q1, vdupq_n_u32(2u)), 30);
+    *s_out = vreinterpretq_f32_u32(veorq_u32(vreinterpretq_u32_f32(s1), s_neg));
+    *c_out = vreinterpretq_f32_u32(veorq_u32(vreinterpretq_u32_f32(c1), c_neg));
+}
+
+typedef struct ls_shared_job {
+    const float *ts_f;     // [n] centered timestamps (f32)
+    const double *ts_d;    // [n] centered timestamps (f64)
+    const float *yn_f;     // [span * n] normalized y / (sig * n)
+    const uint8_t *flat;   // [span]
+    const float *freqs;    // [nf]
+    float *power_out;      // [B * nf]
+    bm_ts_ls_norm norm;
+    uint32_t b0, span, n, nf, n_parts;
+    float max_abs_t;
+    _Atomic uint32_t status_flags;
+} ls_shared_job;
+
+static void ls_shared_worker(void *v, uint32_t pid)
+{
+    ls_shared_job *J = (ls_shared_job *)v;
+    const uint32_t n = J->n, nf = J->nf, span = J->span, b0 = J->b0;
+    const uint32_t f0 = (uint32_t)((uint64_t)nf * pid / J->n_parts);
+    const uint32_t f1 = (uint32_t)((uint64_t)nf * (pid + 1u) / J->n_parts);
+    if (f0 >= f1) return;
+
+    int slot = -1;
+    float *cs_buf = (float *)ts_scratch_alloc((size_t)n * 2u * sizeof(float) + 64u, &slot);
+    if (cs_buf == NULL) {
+        atomic_fetch_or(&J->status_flags, TS_ST_MEMORY);
+        return;
+    }
+    float *cb = cs_buf;
+    float *sb = cs_buf + n;
+    const double inv_n = 1.0 / (double)n;
+    const float *ts_f = J->ts_f;
+    const double *ts_d = J->ts_d;
+    const float *yn_f = J->yn_f;
+    const uint8_t *flat = J->flat;
+
+    for (uint32_t k = f0; k < f1; k++) {
+        const double om = (double)J->freqs[k];
+        const float om_f = J->freqs[k];
+        double C = 0.0, S = 0.0, CC = 0.0, CS = 0.0;
+        if (fabsf(om_f) * J->max_abs_t < 4096.0f) {
+            float32x4_t vom = vdupq_n_f32(om_f);
+            float32x4_t vc_sum = vdupq_n_f32(0.0f), vs_sum = vdupq_n_f32(0.0f);
+            float32x4_t vcc_sum = vdupq_n_f32(0.0f), vcs_sum = vdupq_n_f32(0.0f);
+            uint32_t i = 0u;
+            for (; i + 4u <= n; i += 4u) {
+                float32x4_t ph = vmulq_f32(vom, vld1q_f32(ts_f + i));
+                float32x4_t sv, cv;
+                neon_sincos4_f32(ph, &sv, &cv);
+                vst1q_f32(cb + i, cv);
+                vst1q_f32(sb + i, sv);
+                vc_sum = vaddq_f32(vc_sum, cv);
+                vs_sum = vaddq_f32(vs_sum, sv);
+                vcc_sum = vfmaq_f32(vcc_sum, cv, cv);
+                vcs_sum = vfmaq_f32(vcs_sum, cv, sv);
+            }
+            C = (double)vaddvq_f32(vc_sum);
+            S = (double)vaddvq_f32(vs_sum);
+            CC = (double)vaddvq_f32(vcc_sum);
+            CS = (double)vaddvq_f32(vcs_sum);
+            for (; i < n; i++) {
+                double ph = om * ts_d[i];
+                double cv = cos(ph), sv = sin(ph);
+                cb[i] = (float)cv; sb[i] = (float)sv;
+                C += cv; S += sv; CC += cv * cv; CS += cv * sv;
+            }
+        } else {
+            for (uint32_t i = 0u; i < n; i++) {
+                double ph = om * ts_d[i];
+                double cv = cos(ph), sv = sin(ph);
+                cb[i] = (float)cv;
+                sb[i] = (float)sv;
+                C += cv;
+                S += sv;
+                CC += cv * cv;
+                CS += cv * sv;
+            }
+        }
+        C *= inv_n; S *= inv_n; CC *= inv_n; CS *= inv_n;
+        double SS = 1.0 - CC;
+        double hCC = CC, hSS = SS, hCS = CS;
+        if (J->norm == BM_TS_LS_GENERALIZED) {
+            hCC -= C * C; hSS -= S * S; hCS -= C * S;
+        }
+        double th = 0.5 * atan2(2.0 * hCS, hCC - hSS);
+        double ct = cos(th), st = sin(th);
+        double lam1 = ct * ct * hCC + 2.0 * ct * st * hCS + st * st * hSS;
+        double lam2 = st * st * hCC - 2.0 * ct * st * hCS + ct * ct * hSS;
+        double inv1 = (lam1 > 1e-12) ? (1.0 / lam1) : 0.0;
+        double inv2 = (lam2 > 1e-12) ? (1.0 / lam2) : 0.0;
+
+        // 4-series blocked NEON dot product against shared cb/sb
+        uint32_t br = 0u;
+        for (; br + 4u <= span; br += 4u) {
+            const float *y0 = yn_f + (size_t)(br + 0u) * n;
+            const float *y1 = yn_f + (size_t)(br + 1u) * n;
+            const float *y2 = yn_f + (size_t)(br + 2u) * n;
+            const float *y3 = yn_f + (size_t)(br + 3u) * n;
+            float32x4_t c0 = vdupq_n_f32(0.0f), s0 = vdupq_n_f32(0.0f);
+            float32x4_t c1 = vdupq_n_f32(0.0f), s1 = vdupq_n_f32(0.0f);
+            float32x4_t c2 = vdupq_n_f32(0.0f), s2 = vdupq_n_f32(0.0f);
+            float32x4_t c3 = vdupq_n_f32(0.0f), s3 = vdupq_n_f32(0.0f);
+            uint32_t i = 0u;
+            for (; i + 4u <= n; i += 4u) {
+                float32x4_t vc = vld1q_f32(cb + i);
+                float32x4_t vs = vld1q_f32(sb + i);
+                float32x4_t vy0 = vld1q_f32(y0 + i);
+                float32x4_t vy1 = vld1q_f32(y1 + i);
+                float32x4_t vy2 = vld1q_f32(y2 + i);
+                float32x4_t vy3 = vld1q_f32(y3 + i);
+                c0 = vfmaq_f32(c0, vy0, vc); s0 = vfmaq_f32(s0, vy0, vs);
+                c1 = vfmaq_f32(c1, vy1, vc); s1 = vfmaq_f32(s1, vy1, vs);
+                c2 = vfmaq_f32(c2, vy2, vc); s2 = vfmaq_f32(s2, vy2, vs);
+                c3 = vfmaq_f32(c3, vy3, vc); s3 = vfmaq_f32(s3, vy3, vs);
+            }
+            double yc[4] = {vaddvq_f32(c0), vaddvq_f32(c1), vaddvq_f32(c2), vaddvq_f32(c3)};
+            double ys[4] = {vaddvq_f32(s0), vaddvq_f32(s1), vaddvq_f32(s2), vaddvq_f32(s3)};
+            for (; i < n; i++) {
+                double cv = (double)cb[i], sv = (double)sb[i];
+                yc[0] += (double)y0[i] * cv; ys[0] += (double)y0[i] * sv;
+                yc[1] += (double)y1[i] * cv; ys[1] += (double)y1[i] * sv;
+                yc[2] += (double)y2[i] * cv; ys[2] += (double)y2[i] * sv;
+                yc[3] += (double)y3[i] * cv; ys[3] += (double)y3[i] * sv;
+            }
+            for (uint32_t q = 0u; q < 4u; q++) {
+                float pf = 0.0f;
+                if (!flat[br + q]) {
+                    double u1 = ct * yc[q] + st * ys[q];
+                    double u2 = -st * yc[q] + ct * ys[q];
+                    double p = u1 * u1 * inv1 + u2 * u2 * inv2;
+                    if (!isfinite(p) || p < 0.0) p = 0.0;
+                    if (p > 1.0) p = 1.0;
+                    pf = (float)p;
+                }
+                J->power_out[(size_t)(b0 + br + q) * nf + k] = pf;
+            }
+        }
+        for (; br < span; br++) {
+            float pf = 0.0f;
+            if (!flat[br]) {
+                const float *yb = yn_f + (size_t)br * n;
+                float32x4_t vc0 = vdupq_n_f32(0.0f), vs0 = vdupq_n_f32(0.0f);
+                uint32_t i = 0u;
+                for (; i + 4u <= n; i += 4u) {
+                    float32x4_t vy = vld1q_f32(yb + i);
+                    vc0 = vfmaq_f32(vc0, vy, vld1q_f32(cb + i));
+                    vs0 = vfmaq_f32(vs0, vy, vld1q_f32(sb + i));
+                }
+                double yc = (double)vaddvq_f32(vc0), ys = (double)vaddvq_f32(vs0);
+                for (; i < n; i++) {
+                    yc += (double)yb[i] * (double)cb[i];
+                    ys += (double)yb[i] * (double)sb[i];
+                }
+                double u1 = ct * yc + st * ys;
+                double u2 = -st * yc + ct * ys;
+                double p = u1 * u1 * inv1 + u2 * u2 * inv2;
+                if (!isfinite(p) || p < 0.0) p = 0.0;
+                if (p > 1.0) p = 1.0;
+                pf = (float)p;
+            }
+            J->power_out[(size_t)(b0 + br) * nf + k] = pf;
+        }
+    }
+    ts_scratch_free(cs_buf, slot);
+}
+
 TS_HIDDEN bm_status bm_ts_cpu_ls_range(
     const float *times, const float *values, const float *weights,
     const float *freqs, float *power_out, float *peak_freq_out,
@@ -1734,7 +1936,7 @@ TS_HIDDEN bm_status bm_ts_cpu_ls_range(
     double *ssq_ss_out, double *peak_out)
 {
     if (b0 >= b1) return BM_OK;
-    const uint32_t nf = params->n_freqs;
+    const uint32_t nf = params->n_freqs, n = params->len;
     // Validate freqs first (strict NONFINITE > RANGE)
     uint32_t f_sf = 0u;
     double w_max = 0.0;
@@ -1749,8 +1951,136 @@ TS_HIDDEN bm_status bm_ts_cpu_ls_range(
 
     double w0 = 0.0, dw = 0.0;
     int uniform_ok = ls_check_uniform_grid(freqs, nf, &w0, &dw);
-
     const uint32_t span = b1 - b0;
+    const int shared_t = (params->flags & BM_TS_LS_FLAG_SHARED_TIMES) != 0u;
+    const int use_fft =
+        (params->algo == BM_TS_LS_ALGO_FFT) ||
+        (params->algo == BM_TS_LS_ALGO_AUTO && uniform_ok && nf >= 512u && n >= 256u);
+
+    // Fast shared-times direct NEON path: share cos/sin(w*t) across all series in [b0, b1)
+    if (shared_t && weights == NULL && !use_fft && span >= 4u) {
+        uint32_t sf = scan_f32_finite(times, n);
+        sf |= scan_f32_finite(values + (size_t)b0 * n, (size_t)span * n);
+        if (sf != 0u) return flags_to_status(sf);
+
+        size_t need = (size_t)n * (sizeof(double) + sizeof(float)) +
+                      (size_t)span * n * sizeof(float) + (size_t)span + 128u;
+        int slot = -1;
+        uint8_t *ws = (uint8_t *)ts_scratch_alloc(need, &slot);
+        if (ws == NULL) return BM_ERR_MEMORY;
+        double *ts_d = (double *)ws;
+        float *ts_f = (float *)(ts_d + n);
+        float *yn_f = ts_f + n;
+        uint8_t *flat = (uint8_t *)(yn_f + (size_t)span * n);
+
+        double t_mean = 0.0;
+        for (uint32_t i = 0u; i < n; i++) t_mean += (double)times[i];
+        t_mean /= (double)n;
+        double var_t = 0.0;
+        float max_abs_t = 0.0f;
+        for (uint32_t i = 0u; i < n; i++) {
+            double d = (double)times[i] - t_mean;
+            ts_d[i] = d;
+            float df = (float)d;
+            ts_f[i] = df;
+            if (fabsf(df) > max_abs_t) max_abs_t = fabsf(df);
+            var_t += d * d;
+        }
+        var_t /= (double)n;
+
+        const double inv_n = 1.0 / (double)n;
+        for (uint32_t br = 0u; br < span; br++) {
+            const float *yb = values + (size_t)(b0 + br) * n;
+            float *yd = yn_f + (size_t)br * n;
+            double ym = 0.0;
+            for (uint32_t i = 0u; i < n; i++) ym += (double)yb[i];
+            ym *= inv_n;
+            double ymax = 0.0;
+            for (uint32_t i = 0u; i < n; i++) {
+                double a = fabs((double)yb[i] - ym);
+                if (a > ymax) ymax = a;
+            }
+            double sig = 0.0;
+            if (ymax > 0.0) {
+                double ss = 0.0;
+                for (uint32_t i = 0u; i < n; i++) {
+                    double r = ((double)yb[i] - ym) / ymax;
+                    ss += r * r;
+                }
+                sig = ymax * sqrt(ss * inv_n);
+            }
+            if (!(sig > 0.0) || sig <= 1e-12 * fabs(ym)) {
+                flat[br] = 1u;
+                memset(yd, 0, (size_t)n * sizeof(float));
+            } else {
+                flat[br] = 0u;
+                double sc = inv_n / sig;
+                for (uint32_t i = 0u; i < n; i++) {
+                    yd[i] = (float)(((double)yb[i] - ym) * sc);
+                }
+            }
+        }
+
+        uint32_t n_parts = resolve_threads(params->threads, nf, 16u);
+        ls_shared_job sj;
+        memset(&sj, 0, sizeof sj);
+        sj.ts_f = ts_f;
+        sj.ts_d = ts_d;
+        sj.yn_f = yn_f;
+        sj.flat = flat;
+        sj.freqs = freqs;
+        sj.power_out = power_out;
+        sj.norm = params->norm;
+        sj.b0 = b0;
+        sj.span = span;
+        sj.n = n;
+        sj.nf = nf;
+        sj.n_parts = n_parts;
+        sj.max_abs_t = max_abs_t;
+        atomic_init(&sj.status_flags, 0u);
+        if (n_parts > 1u) bm_sme_pool_run(ls_shared_worker, &sj, n_parts);
+        else ls_shared_worker(&sj, 0u);
+
+        uint32_t wsf = atomic_load(&sj.status_flags);
+        if (wsf != 0u) {
+            ts_scratch_free(ws, slot);
+            return flags_to_status(wsf);
+        }
+
+        const double f_max = w_max / TS_TWO_PI;
+        double sp = 0.0;
+        ts_ssq_d merged = {0.0, 0.0, 0.0};
+        const int want_ssq = (ssq_sc_out != NULL || ssq_ss_out != NULL || peak_out != NULL);
+        for (uint32_t br = 0u; br < span; br++) {
+            uint32_t b = b0 + br;
+            const float *pb = power_out + (size_t)b * nf;
+            double bp = -1.0;
+            uint32_t bk = 0u;
+            if (flat[br]) {
+                bp = 0.0; bk = 0u;
+                if (want_ssq) ssq_add_d(&merged, 0.0);
+            } else {
+                for (uint32_t k = 0u; k < nf; k++) {
+                    double v = (double)pb[k];
+                    if (want_ssq) ssq_add_d(&merged, v);
+                    if (v > bp) { bp = v; bk = k; }
+                }
+            }
+            if (peak_freq_out != NULL) peak_freq_out[b] = freqs[bk];
+            if (peak_power_out != NULL) peak_power_out[b] = (float)bp;
+            if (fap_out != NULL) {
+                fap_out[b] = (float)ls_baluev_fap(bp, n, var_t, f_max, params->norm);
+            }
+            sp += bp;
+        }
+        ts_scratch_free(ws, slot);
+        if (sum_peak_out != NULL) *sum_peak_out = sp;
+        if (ssq_sc_out != NULL) *ssq_sc_out = merged.sc;
+        if (ssq_ss_out != NULL) *ssq_ss_out = merged.ss;
+        if (peak_out != NULL) *peak_out = merged.peak;
+        return BM_OK;
+    }
+
     uint32_t n_parts = resolve_threads(params->threads, span, 1u);
     ls_job job;
     memset(&job, 0, sizeof job);
@@ -1766,7 +2096,7 @@ TS_HIDDEN bm_status bm_ts_cpu_ls_range(
     job.b0 = b0;
     job.b1 = b1;
     job.n_parts = n_parts;
-    job.shared_times = (params->flags & BM_TS_LS_FLAG_SHARED_TIMES) != 0u;
+    job.shared_times = shared_t;
     job.uniform_ok = uniform_ok;
     job.w0 = w0;
     job.dw = dw;
@@ -1848,10 +2178,125 @@ bm_status bm_cpu_ts_lomb_scargle_f32(
 // ---------------------------------------------------------------------------
 
 // One-sided Jacobi SVD of A (m x n, row-major, m >= n) -> A = U * diag(S) * V^T
-// Overwrites A with U (m x n), outputs S[n] descending and V (n x n, row-major).
+// Uses contiguous column-major transpose + float64x2_t NEON inner kernels.
 static void dmd_jacobi_svd_d(double *A, uint32_t m, uint32_t n, double *S,
                              double *V)
 {
+    int slot = -1;
+    const size_t at_n = (size_t)n * m;
+    const size_t vt_n = (size_t)n * n;
+    double *ws = (double *)ts_scratch_alloc((at_n + vt_n) * sizeof(double) + 64u, &slot);
+    if (ws != NULL) {
+        double *At = ws;
+        double *Vt = ws + at_n;
+        for (uint32_t i = 0u; i < m; i++) {
+            for (uint32_t j = 0u; j < n; j++) At[(size_t)j * m + i] = A[(size_t)i * n + j];
+        }
+        memset(Vt, 0, vt_n * sizeof(double));
+        for (uint32_t i = 0u; i < n; i++) Vt[(size_t)i * n + i] = 1.0;
+
+        double max_col2 = 0.0;
+        for (uint32_t j = 0u; j < n; j++) {
+            const double *aj = At + (size_t)j * m;
+            double s2 = 0.0;
+            for (uint32_t i = 0u; i < m; i++) s2 += aj[i] * aj[i];
+            if (s2 > max_col2) max_col2 = s2;
+        }
+        const double null_cut = 1e-22 * max_col2;
+        for (uint32_t sw = 0u; sw < 30u; sw++) {
+            int converged = 1;
+            for (uint32_t p = 0u; p < n; p++) {
+                double *ap = At + (size_t)p * m;
+                double *vp = Vt + (size_t)p * n;
+                for (uint32_t q = p + 1u; q < n; q++) {
+                    double *aq = At + (size_t)q * m;
+                    double *vq = Vt + (size_t)q * n;
+                    float64x2_t vpp = vdupq_n_f64(0.0);
+                    float64x2_t vqq = vdupq_n_f64(0.0);
+                    float64x2_t vpq = vdupq_n_f64(0.0);
+                    uint32_t i = 0u;
+                    for (; i + 2u <= m; i += 2u) {
+                        float64x2_t a0 = vld1q_f64(ap + i);
+                        float64x2_t b0 = vld1q_f64(aq + i);
+                        vpp = vfmaq_f64(vpp, a0, a0);
+                        vqq = vfmaq_f64(vqq, b0, b0);
+                        vpq = vfmaq_f64(vpq, a0, b0);
+                    }
+                    double app = vgetq_lane_f64(vpp, 0) + vgetq_lane_f64(vpp, 1);
+                    double aqq = vgetq_lane_f64(vqq, 0) + vgetq_lane_f64(vqq, 1);
+                    double apq = vgetq_lane_f64(vpq, 0) + vgetq_lane_f64(vpq, 1);
+                    for (; i < m; i++) {
+                        app += ap[i] * ap[i];
+                        aqq += aq[i] * aq[i];
+                        apq += ap[i] * aq[i];
+                    }
+                    double scale = sqrt(app * aqq);
+                    if (scale <= null_cut || fabs(apq) <= 1e-13 * scale) continue;
+                    converged = 0;
+                    double tau = (aqq - app) / (2.0 * apq);
+                    double t = (tau >= 0.0) ? (1.0 / (tau + sqrt(1.0 + tau * tau)))
+                                            : (-1.0 / (-tau + sqrt(1.0 + tau * tau)));
+                    double c = 1.0 / sqrt(1.0 + t * t);
+                    double s = t * c;
+                    float64x2_t vc = vdupq_n_f64(c), vs = vdupq_n_f64(s);
+                    for (i = 0u; i + 2u <= m; i += 2u) {
+                        float64x2_t a0 = vld1q_f64(ap + i);
+                        float64x2_t b0 = vld1q_f64(aq + i);
+                        vst1q_f64(ap + i, vfmsq_f64(vmulq_f64(vc, a0), vs, b0));
+                        vst1q_f64(aq + i, vfmaq_f64(vmulq_f64(vs, a0), vc, b0));
+                    }
+                    for (; i < m; i++) {
+                        double a0 = ap[i], b0 = aq[i];
+                        ap[i] = c * a0 - s * b0;
+                        aq[i] = s * a0 + c * b0;
+                    }
+                    for (i = 0u; i + 2u <= n; i += 2u) {
+                        float64x2_t a0 = vld1q_f64(vp + i);
+                        float64x2_t b0 = vld1q_f64(vq + i);
+                        vst1q_f64(vp + i, vfmsq_f64(vmulq_f64(vc, a0), vs, b0));
+                        vst1q_f64(vq + i, vfmaq_f64(vmulq_f64(vs, a0), vc, b0));
+                    }
+                    for (; i < n; i++) {
+                        double a0 = vp[i], b0 = vq[i];
+                        vp[i] = c * a0 - s * b0;
+                        vq[i] = s * a0 + c * b0;
+                    }
+                }
+            }
+            if (converged) break;
+        }
+        uint32_t perm[BM_TS_MAX_DMD_DIM];
+        for (uint32_t j = 0u; j < n; j++) {
+            double *aj = At + (size_t)j * m;
+            double ss = 0.0;
+            for (uint32_t i = 0u; i < m; i++) ss += aj[i] * aj[i];
+            double nj = sqrt(ss);
+            S[j] = nj;
+            if (nj > 0.0) {
+                for (uint32_t i = 0u; i < m; i++) aj[i] /= nj;
+            }
+            perm[j] = j;
+        }
+        for (uint32_t i = 0u; i < n; i++) {
+            uint32_t best = i;
+            for (uint32_t j = i + 1u; j < n; j++) {
+                if (S[perm[j]] > S[perm[best]]) best = j;
+            }
+            uint32_t tp = perm[i]; perm[i] = perm[best]; perm[best] = tp;
+        }
+        double s_tmp[BM_TS_MAX_DMD_DIM];
+        for (uint32_t j = 0u; j < n; j++) s_tmp[j] = S[perm[j]];
+        for (uint32_t j = 0u; j < n; j++) {
+            S[j] = s_tmp[j];
+            const double *aj = At + (size_t)perm[j] * m;
+            const double *vj = Vt + (size_t)perm[j] * n;
+            for (uint32_t i = 0u; i < m; i++) A[(size_t)i * n + j] = aj[i];
+            for (uint32_t i = 0u; i < n; i++) V[(size_t)i * n + j] = vj[i];
+        }
+        ts_scratch_free(ws, slot);
+        return;
+    }
+
     for (uint32_t i = 0u; i < n; i++) {
         for (uint32_t j = 0u; j < n; j++) V[i * n + j] = (i == j) ? 1.0 : 0.0;
     }
@@ -1898,7 +2343,6 @@ static void dmd_jacobi_svd_d(double *A, uint32_t m, uint32_t n, double *S,
             for (uint32_t i = 0u; i < m; i++) A[i * n + j] /= nj;
         }
     }
-    // Deterministic descending sort of singular values (selection sort)
     for (uint32_t i = 0u; i < n; i++) {
         uint32_t best = i;
         for (uint32_t j = i + 1u; j < n; j++) {
@@ -2403,16 +2847,36 @@ static bm_status dmd_one_series(const float *Y_in, uint32_t D, uint32_t T,
             X[(size_t)k * M + k] = -sig * cmax;
             for (uint32_t j = k + 1u; j < M; j++) X[(size_t)k * M + j] = 0.0;
             for (uint32_t i = k + 1u; i < De; i++) {
-                double dot = 0.0;
-                for (uint32_t j = k; j < M; j++) dot += X[(size_t)i * M + j] * hv[j];
+                double *xi = X + (size_t)i * M;
+                float64x2_t vd = vdupq_n_f64(0.0);
+                uint32_t j = k;
+                for (; j + 2u <= M; j += 2u) {
+                    vd = vfmaq_f64(vd, vld1q_f64(xi + j), vld1q_f64(hv + j));
+                }
+                double dot = vgetq_lane_f64(vd, 0) + vgetq_lane_f64(vd, 1);
+                for (; j < M; j++) dot += xi[j] * hv[j];
                 dot *= beta;
-                for (uint32_t j = k; j < M; j++) X[(size_t)i * M + j] -= dot * hv[j];
+                float64x2_t vdot = vdupq_n_f64(dot);
+                for (j = k; j + 2u <= M; j += 2u) {
+                    vst1q_f64(xi + j, vfmsq_f64(vld1q_f64(xi + j), vdot, vld1q_f64(hv + j)));
+                }
+                for (; j < M; j++) xi[j] -= dot * hv[j];
             }
             for (uint32_t i = 0u; i < De; i++) {
-                double dot = 0.0;
-                for (uint32_t j = k; j < M; j++) dot += Xp[(size_t)i * M + j] * hv[j];
+                double *xpi = Xp + (size_t)i * M;
+                float64x2_t vd = vdupq_n_f64(0.0);
+                uint32_t j = k;
+                for (; j + 2u <= M; j += 2u) {
+                    vd = vfmaq_f64(vd, vld1q_f64(xpi + j), vld1q_f64(hv + j));
+                }
+                double dot = vgetq_lane_f64(vd, 0) + vgetq_lane_f64(vd, 1);
+                for (; j < M; j++) dot += xpi[j] * hv[j];
                 dot *= beta;
-                for (uint32_t j = k; j < M; j++) Xp[(size_t)i * M + j] -= dot * hv[j];
+                float64x2_t vdot = vdupq_n_f64(dot);
+                for (j = k; j + 2u <= M; j += 2u) {
+                    vst1q_f64(xpi + j, vfmsq_f64(vld1q_f64(xpi + j), vdot, vld1q_f64(hv + j)));
+                }
+                for (; j < M; j++) xpi[j] -= dot * hv[j];
             }
         }
         // Extract L [De, De] and Yq = Xp[:, 0..De-1] [De, De]
