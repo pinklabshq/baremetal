@@ -2660,12 +2660,26 @@ static uint64_t choose_gpu_items(uint64_t items, double frac, uint64_t step)
     return g;
 }
 
-static void hetero_reset_if_key(neuro_hetero_tr *tr, uint64_t key)
+static const double k_neuro_init_frac[NEURO_OP_COUNT] = {
+    0.85, // NEURO_OP_SNN
+    0.25, // NEURO_OP_HINES
+    0.62, // NEURO_OP_STDP
+    0.76, // NEURO_OP_SMATCH
+    0.78, // NEURO_OP_SLOC
+    0.95, // NEURO_OP_CONN
+};
+
+static inline double hetero_init_frac(uint32_t op)
+{
+    return op < NEURO_OP_COUNT ? k_neuro_init_frac[op] : NEURO_HETERO_INIT_FRAC;
+}
+
+static void hetero_reset_if_key(neuro_hetero_tr *tr, uint32_t op, uint64_t key)
 {
     if (tr->key != key) {
         memset(tr, 0, sizeof *tr);
         tr->key = key;
-        tr->gpu_frac = NEURO_HETERO_INIT_FRAC;
+        tr->gpu_frac = hetero_init_frac(op);
     }
 }
 
@@ -2673,8 +2687,8 @@ static int hetero_want_cal_wait(bm_gpu_neuro *ctx, uint32_t op, uint64_t key)
 {
     if (ctx->user_split_frac > 0.0f) return 0;
     neuro_hetero_tr *tr = &ctx->hetero[op];
-    hetero_reset_if_key(tr, key);
-    if (tr->calls == 2u || tr->calls == 4u) return 1;
+    hetero_reset_if_key(tr, op, key);
+    if (tr->calls >= 1u && tr->calls <= 5u) return 1;
     if ((tr->cpu_only || tr->gpu_only) && tr->calls >= tr->next_probe_call) {
         return 1;
     }
@@ -2686,7 +2700,6 @@ static int hetero_want_cal_wait(bm_gpu_neuro *ctx, uint32_t op, uint64_t key)
 }
 
 // Returns: 0 = run split, 1 = run CPU-alone, 2 = run GPU-alone
-// Calibrates immediately on overlapped split calls 1-2 (zero 6-call solo stall!).
 static int hetero_select_path(bm_gpu_neuro *ctx, uint32_t op, uint64_t key,
                               double *frac_out)
 {
@@ -2695,8 +2708,8 @@ static int hetero_select_path(bm_gpu_neuro *ctx, uint32_t op, uint64_t key,
         return 0;
     }
     neuro_hetero_tr *tr = &ctx->hetero[op];
-    hetero_reset_if_key(tr, key);
-    if (tr->calls <= 4u) {
+    hetero_reset_if_key(tr, op, key);
+    if (tr->calls <= 5u) {
         *frac_out = tr->gpu_frac;
         return 0;
     }
@@ -2704,7 +2717,7 @@ static int hetero_select_path(bm_gpu_neuro *ctx, uint32_t op, uint64_t key,
         if (tr->calls >= tr->next_probe_call) {
             *frac_out = tr->gpu_frac > NEURO_HETERO_MIN_FRAC
                             ? tr->gpu_frac
-                            : NEURO_HETERO_INIT_FRAC;
+                            : hetero_init_frac(op);
             return 0;
         }
         *frac_out = 0.0;
@@ -2714,7 +2727,7 @@ static int hetero_select_path(bm_gpu_neuro *ctx, uint32_t op, uint64_t key,
         if (tr->calls >= tr->next_probe_call) {
             *frac_out = tr->gpu_frac > NEURO_HETERO_MIN_FRAC
                             ? tr->gpu_frac
-                            : NEURO_HETERO_INIT_FRAC;
+                            : hetero_init_frac(op);
             return 0;
         }
         *frac_out = 1.0;
@@ -2740,7 +2753,7 @@ static void hetero_record_cpu_only(bm_gpu_neuro *ctx, uint32_t op, uint64_t key,
 {
     if (ctx->user_split_frac > 0.0f) return;
     neuro_hetero_tr *tr = &ctx->hetero[op];
-    hetero_reset_if_key(tr, key);
+    hetero_reset_if_key(tr, op, key);
     if (tr->calls == 0u) {
         tr->calls++;
         return;
@@ -2757,7 +2770,7 @@ static void hetero_record_gpu_only(bm_gpu_neuro *ctx, uint32_t op, uint64_t key,
 {
     if (ctx->user_split_frac > 0.0f) return;
     neuro_hetero_tr *tr = &ctx->hetero[op];
-    hetero_reset_if_key(tr, key);
+    hetero_reset_if_key(tr, op, key);
     if (tr->calls == 0u) {
         tr->calls++;
         return;
@@ -2776,7 +2789,7 @@ static void hetero_record_split(bm_gpu_neuro *ctx, uint32_t op, uint64_t key,
 {
     if (ctx->user_split_frac > 0.0f) return;
     neuro_hetero_tr *tr = &ctx->hetero[op];
-    hetero_reset_if_key(tr, key);
+    hetero_reset_if_key(tr, op, key);
     if (tr->calls == 0u) {
         tr->calls++;
         return;
@@ -2821,15 +2834,16 @@ static void hetero_record_split(bm_gpu_neuro *ctx, uint32_t op, uint64_t key,
         if (tr->gpu_rate > 0.0 && tr->cpu_rate > 0.0) {
             const double num = work / tr->cpu_rate - tr->gpu_oh_ns;
             const double den = work * (1.0 / tr->gpu_rate + 1.0 / tr->cpu_rate);
-            double nf = den > 0.0 ? num / den : NEURO_HETERO_INIT_FRAC;
+            double nf = den > 0.0 ? num / den : hetero_init_frac(op);
             if (nf > NEURO_HETERO_MAX_FRAC) nf = NEURO_HETERO_MAX_FRAC;
             if (nf >= NEURO_HETERO_MIN_FRAC &&
-                (tr->calls <= 4u || fabs(nf - tr->gpu_frac) > NEURO_HETERO_HYSTERESIS)) {
+                (tr->calls <= 5u || fabs(nf - tr->gpu_frac) > NEURO_HETERO_HYSTERESIS)) {
                 tr->gpu_frac = nf;
             }
-            if (tr->calls >= 4u) {
+            if (tr->calls >= 5u) {
                 const int want_cpu =
                     (nf < NEURO_HETERO_MIN_FRAC) ||
+                    (split * 8ull <= items && (double)gpu_ns > c_t * 1.20) ||
                     (tr->cpu_alone_ns > 0.0 &&
                      w_t >= tr->cpu_alone_ns * NEURO_HETERO_WALL_CREEP &&
                      (tr->gpu_alone_ns <= 0.0 ||
@@ -2837,6 +2851,8 @@ static void hetero_record_split(bm_gpu_neuro *ctx, uint32_t op, uint64_t key,
                 const int want_gpu =
                     !want_cpu &&
                     ((nf >= NEURO_HETERO_MAX_FRAC) ||
+                     ((items - split) * 8ull <= items &&
+                      c_t > (double)gpu_ns * 1.20) ||
                      (tr->gpu_alone_ns > 0.0 &&
                       w_t >= tr->gpu_alone_ns * NEURO_HETERO_WALL_CREEP));
                 if (want_cpu) {
