@@ -340,7 +340,7 @@ if(NOT CMAKE_C_FLAGS MATCHES "-fsanitize" AND NOT BM_SANITIZE)
             $<TARGET_FILE:test_power> $<TARGET_FILE:test_ts>
             $<TARGET_FILE:test_ctrl> $<TARGET_FILE:test_neuro>
             $<TARGET_FILE:test_thermo> $<TARGET_FILE:test_stat>
-            $<TARGET_FILE:test_mat>)
+            $<TARGET_FILE:test_mat> $<TARGET_FILE:test_gnss>)
   set_tests_properties(sme_streaming_only PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 # The listings under tests/sme say the check itself works: it must reject SVE
@@ -2626,3 +2626,29 @@ target_link_libraries(test_mat PRIVATE
   "-framework Foundation")
 add_test(NAME mat_hw COMMAND test_mat hw)
 set_tests_properties(mat_hw PROPERTIES LABELS hw TIMEOUT 600)
+
+# test_gnss checks the whole-machine baremetal GNSS navigation engine: strict
+# parameter/data validation with NONFINITE > RANGE priority, IS-GPS-200N Table
+# 3-Ia 32-PRN Gold-code octal KATs + exact 3-valued cross-correlation + PCPS
+# FFT direct-correlation parity and sub-chip/Doppler recovery, multi-channel
+# EPL correlator/discriminator parity and closed-loop Costas/DLL lock, broadcast
+# ephemeris Kepler/Sagnac/Klobuchar/Saastamoinen monotonicity & circular-orbit
+# invariance, weighted Gauss-Newton + Huber/Tukey IRLS 500 m outlier rejection
+# + exact DOP identities + WGS84 pole/equator round-trips, exact LAMBDA
+# unimodularity + exhaustive brute-force integer-lattice proof (0 mismatches),
+# multi-epoch double-difference RTK cm-level fixing + 100% single-fault RAIM
+# w-test identification, and 4-thread CPU TSan stress (non-hw); gnss_hw covers
+# CPU/GPU/AUTO/HETERO parity across all six pillars (including 2k/4k/8k/Bluestein
+# acquire tiers, n<=16 & n>16 LAMBDA, and m<=16 & m>16 RTK/RAIM), strict
+# MTLStorageModePrivate matrices across all four modes, single-CB chaining of
+# all six _encode APIs at off4=4u between 0xA5 guard canaries plus pre-encoder
+# atomicity and 10 in-flight CBs, extreme HETERO splits with 66-call steady
+# info==NULL recalibration, and 4-caller shared-handle GPU/HETERO TSan stress.
+bm_add_test(test_gnss SOURCES test_gnss.m)
+target_compile_options(test_gnss PRIVATE
+  $<$<COMPILE_LANGUAGE:OBJC>:-fobjc-arc>)
+target_link_libraries(test_gnss PRIVATE
+  "-framework Metal"
+  "-framework Foundation")
+add_test(NAME gnss_hw COMMAND test_gnss hw)
+set_tests_properties(gnss_hw PROPERTIES LABELS hw TIMEOUT 600)
