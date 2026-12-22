@@ -334,7 +334,7 @@ if(NOT CMAKE_C_FLAGS MATCHES "-fsanitize" AND NOT BM_SANITIZE)
             $<TARGET_FILE:test_hom> $<TARGET_FILE:test_pbr>
             $<TARGET_FILE:test_comb> $<TARGET_FILE:test_dem>
             $<TARGET_FILE:test_poly> $<TARGET_FILE:test_cad>
-            $<TARGET_FILE:test_mol>)
+            $<TARGET_FILE:test_mol> $<TARGET_FILE:test_nufft>)
   set_tests_properties(sme_streaming_only PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 # The listings under tests/sme say the check itself works: it must reject SVE
@@ -2305,3 +2305,29 @@ target_link_libraries(test_mol PRIVATE
   "-framework Foundation")
 add_test(NAME mol_hw COMMAND test_mol hw)
 set_tests_properties(mol_hw PROPERTIES LABELS hw TIMEOUT 600)
+
+# Non-Uniform FFT (Type 1/2/3 in 1D/2D/3D), batched Chirp-Z / Bluestein zoom
+# FFT, and Pipe-Menon + Toeplitz CG-NUFFT 2D inverse reconstruction checks
+# verify parameter validation and NONFINITE > RANGE status priority, pure-double
+# direct O(MN) Type-1/2 parity across kernel widths {4, 6, 8, 10, 12}, exact
+# adjointness <T1(c), F> == <c, T2(F)>, uniform-grid DFT collapse, wrapped and
+# clustered trajectories, 1e-18..1e18 scaling invariance, pure-double direct
+# O(MK) Type-3 1D/2D parity, prime-length & spiral Chirp-Z parity, exact dense
+# O(N^2 M) Gram & Cholesky parity plus golden-angle radial and Archimedean
+# spiral phantom recovery, 1T == 10T cross-thread parity, and 4-thread CPU TSan
+# stress (non-hw); nufft_hw verifies CPU/GPU/AUTO/HETERO parity across all 10
+# operations (including Bailey >4096 FFT and bin-sorted >8 MiB 3D paths), the
+# strict MTLStorageModePrivate matrix across all 4 modes, single-CB chaining of
+# all 10 _encode APIs at off4=4u with 0xA5 guard canaries plus 12 in-flight
+# command buffers, pre-encoder atomicity, and on-device summary[2] status
+# priority, extreme 0.01/0.50/0.99 128B-disjoint HETERO splits (including B==1
+# Type-2 M-splits) and true 66-call steady info==NULL recalibration, and
+# 4-caller shared-handle GPU/HETERO TSan stress.
+bm_add_test(test_nufft SOURCES test_nufft.m)
+target_compile_options(test_nufft PRIVATE
+  $<$<COMPILE_LANGUAGE:OBJC>:-fobjc-arc>)
+target_link_libraries(test_nufft PRIVATE
+  "-framework Metal"
+  "-framework Foundation")
+add_test(NAME nufft_hw COMMAND test_nufft hw)
+set_tests_properties(nufft_hw PROPERTIES LABELS hw TIMEOUT 300)
