@@ -970,4 +970,12 @@ bm_status vs_cad_prepare(const vs_request *request, vs_pair *pair,
 bm_status vs_mol_prepare(const vs_request *request, vs_pair *pair,
                          char *message, size_t message_size);
 
+// Whole-machine baremetal Non-Uniform FFT (Type 1/2/3 in 1D/2D/3D), batched
+// prime-length Chirp-Z / Bluestein zoom FFT, and Pipe-Menon + Toeplitz-embedded
+// CG-NUFFT 2D inverse reconstruction cases raced against Apple MPSGraph
+// (exL1/exL0 + shared-event spin-wait) and zero-malloc 10-core GCD + Accelerate
+// vDSP FFT baselines.
+bm_status vs_nufft_prepare(const vs_request *request, vs_pair *pair,
+                           char *message, size_t message_size);
+
 #endif

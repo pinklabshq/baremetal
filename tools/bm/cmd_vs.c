@@ -3604,6 +3604,38 @@ static const vs_case cases[] = {
      "Accelerate cblas_sgemm + vForce, and zero-malloc 10-core GCD",
      "bm_gpu_mol_contact_map_f32 (HETERO 32x32 tiled Metal + 10-core NEON)",
      MOL_CONTACT_SIZES, "32x128", vs_mol_prepare},
+    // Whole-machine Non-Uniform FFT (Type 1/2/3), prime-length Chirp-Z /
+    // Bluestein zoom FFT, and Pipe-Menon + Toeplitz CG-NUFFT 2D inverse
+    // reconstruction cases raced against Apple MPSGraph and 10-core GCD + vDSP.
+    {"nufft.hetero.type1_2d.c32",
+     "zero-malloc 10-core GCD + Accelerate vDSP_fft2d_zip Type-1 2D NUFFT",
+     "bm_gpu_nufft_type1_2d_c32 (HETERO Metal tiled ES spread + 10-core NEON)",
+     "256x262144x4 512x524288x2 512x1048576x2 1024x1048576x1", "128x32768x2",
+     vs_nufft_prepare},
+    {"nufft.hetero.type2_2d.c32",
+     "zero-malloc 10-core GCD + Accelerate vDSP_fft2d_zip Type-2 2D NUFFT",
+     "bm_gpu_nufft_type2_2d_c32 (HETERO Metal gather ES interp + 10-core NEON)",
+     "256x262144x4 512x524288x2 512x1048576x2 1024x1048576x1", "128x32768x2",
+     vs_nufft_prepare},
+    {"gpu.nufft.type1_3d.c32",
+     "zero-malloc 10-core GCD + Accelerate vDSP 3D FFT Type-1 3D NUFFT",
+     "bm_gpu_nufft_type1_3d_c32 (single-CB Metal tiled 3D ES + X-tiled pencil FFT)",
+     "64x262144 64x1048576 128x524288 128x2097152", "32x32768",
+     vs_nufft_prepare},
+    {"gpu.nufft.type3_2d.c32",
+     "zero-malloc 10-core GCD + Accelerate vDSP_fft2d_zip Type-3 2D NUFFT",
+     "bm_gpu_nufft_type3_2d_c32 (single-CB Metal NU-to-NU Type-3 2D engine)",
+     "16384x16384 65536x65536 131072x131072 262144x262144", "4096x4096",
+     vs_nufft_prepare},
+    {"nufft.hetero.czt.c32",
+     "fastest passing of Apple MPSGraph Bluestein CZT and 10-core GCD + vDSP",
+     "bm_gpu_nufft_czt_c32 (HETERO Metal fused-Bailey CZT + 10-core NEON)",
+     "4099x64 16381x32 65537x16 131071x8", "997x8", vs_nufft_prepare},
+    {"gpu.nufft.recon_2d.c32",
+     "fastest passing of Apple MPSGraph FFT-CG and 10-core GCD + vDSP Toeplitz-CG",
+     "bm_gpu_nufft_recon_2d_c32 (single-CB Metal Pipe-Menon + pruned Toeplitz CG)",
+     "128x65536x16 256x131072x16 256x262144x20 512x524288x16", "64x16384x8",
+     vs_nufft_prepare},
 };
 
 #define CASE_COUNT (sizeof cases / sizeof cases[0])
