@@ -256,6 +256,7 @@ set(BAREMETAL_SOURCES
   src/cpu_eda.c
   src/gpu_eda.m
   src/cpu_tda.c
+  src/gpu_tda.m
 )
 
 # One line per tool source file. Each subcommand adds its own cmd_<name>.c.
