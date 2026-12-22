@@ -75,7 +75,7 @@ HIDDEN bm_status bm_eda_cpu_sta_range(
 #define EDA_TWO_PI_D 6.28318530717958647692528676655900577
 #define EDA_ROUTE_PHASES 8u
 
-#define EDA_HETERO_CAL_CALLS 8u
+#define EDA_HETERO_CAL_CALLS 9u
 #define EDA_HETERO_RATE_WEIGHT 0.40
 #define EDA_HETERO_SNAP_RATIO 1.35
 #define EDA_HETERO_OH_CAP_NS 200000ull
@@ -436,6 +436,12 @@ static NSString *eda_msl_part1(void)
     "static inline bool df_gt(float2 a, float2 b) {\n"
     "    const float2 d = df_sub(a, b);\n"
     "    return (d.x > 0.0f) || (d.x == 0.0f && d.y > 0.0f);\n"
+    "}\n"
+    "static inline bool df_ratio_gt(float2 q0, float2 e0, float2 q1, float2 e1) {\n"
+    "    if (fabs(q0.x) < 1.0e15f && fabs(q1.x) < 1.0e15f && e0.x < 1.0e15f && e1.x < 1.0e15f) {\n"
+    "        return df_gt(df_mul(q0, e1), df_mul(q1, e0));\n"
+    "    }\n"
+    "    return df_gt(df_div(q0, e0), df_div(q1, e1));\n"
     "}\n"
     "static inline float2 df_simd_sum(float2 v) {\n"
     "    for (ushort d = 16u; d > 0u; d >>= 1u) {\n"
@@ -1881,7 +1887,7 @@ static NSString *eda_msl_part3(void)
     "        cur.q = df_mul_f(zi, wt);\n"
     "        while (sp > 0u) {\n"
     "            const LegCl prev = my_cl[sp - 1u];\n"
-    "            if (!df_gt(df_div(prev.q, prev.e), df_div(cur.q, cur.e))) break;\n"
+    "            if (!df_ratio_gt(prev.q, prev.e, cur.q, cur.e)) break;\n"
     "            cur.first = prev.first;\n"
     "            cur.e = df_add(prev.e, cur.e);\n"
     "            cur.q = df_add(prev.q, cur.q);\n"
@@ -1905,7 +1911,7 @@ static NSString *eda_msl_part3(void)
     "                LegCl cur = srcR[j];\n"
     "                while (nL > 0u) {\n"
     "                    const LegCl prev = dstL[nL - 1u];\n"
-    "                    if (!df_gt(df_div(prev.q, prev.e), df_div(cur.q, cur.e))) break;\n"
+    "                    if (!df_ratio_gt(prev.q, prev.e, cur.q, cur.e)) break;\n"
     "                    cur.first = prev.first;\n"
     "                    cur.e = df_add(prev.e, cur.e);\n"
     "                    cur.q = df_add(prev.q, cur.q);\n"
@@ -3387,13 +3393,13 @@ static int hetero_select_path(bm_gpu_eda *ctx, uint32_t op, uint64_t key,
     }
     eda_hetero_tr *tr = &ctx->hetero[op];
     hetero_reset_if_key(tr, key);
-    // 8-call warm calibration (GPU-first so G16 P-state & validation PSOs are
-    // warm before timing): 0=GPU warm, 1..2=GPU, 3=CPU warm, 4..5=CPU, 6..7=split.
-    if (tr->calls <= 2u) {
+    // 9-call warm calibration (2 GPU warmups so G16 P-state reaches peak clock
+    // before timing): 0..1=GPU warm, 2..3=GPU, 4=CPU warm, 5..6=CPU, 7..8=split.
+    if (tr->calls <= 3u) {
         *frac_out = 1.0;
         return 2;
     }
-    if (tr->calls <= 5u) {
+    if (tr->calls <= 6u) {
         *frac_out = 0.0;
         return 1;
     }
@@ -3439,7 +3445,7 @@ static void hetero_record_cpu_only(bm_gpu_eda *ctx, uint32_t op, uint64_t key,
     if (ctx->user_split_frac > 0.0f) return;
     eda_hetero_tr *tr = &ctx->hetero[op];
     hetero_reset_if_key(tr, key);
-    if (tr->calls == 3u) {
+    if (tr->calls == 4u) {
         tr->calls++;
         return; // CPU warmup call; do not poison cpu_alone_ns
     }
@@ -3452,7 +3458,7 @@ static void hetero_record_cpu_only(bm_gpu_eda *ctx, uint32_t op, uint64_t key,
             tr->cpu_alone_ns <= 0.0 ? t : (0.5 * tr->cpu_alone_ns + 0.5 * t);
     }
     tr->cpu_rate = work / tr->cpu_alone_ns;
-    if (tr->calls == 5u && tr->gpu_alone_ns > 0.0) {
+    if (tr->calls == 6u && tr->gpu_alone_ns > 0.0) {
         double nf = tr->cpu_alone_ns / (tr->cpu_alone_ns + tr->gpu_alone_ns);
         if (nf < EDA_HETERO_MIN_FRAC) nf = EDA_HETERO_MIN_FRAC;
         if (nf > EDA_HETERO_MAX_FRAC) nf = EDA_HETERO_MAX_FRAC;
@@ -3467,9 +3473,9 @@ static void hetero_record_gpu_only(bm_gpu_eda *ctx, uint32_t op, uint64_t key,
     if (ctx->user_split_frac > 0.0f) return;
     eda_hetero_tr *tr = &ctx->hetero[op];
     hetero_reset_if_key(tr, key);
-    if (tr->calls == 0u) {
+    if (tr->calls <= 1u) {
         tr->calls++;
-        return; // GPU warmup call; do not poison gpu_alone_ns
+        return; // GPU warmup calls; let G16 P-state ramp before timing
     }
     const double t = (double)(wall_ns > 0ull ? wall_ns : 1ull);
     if (tr->calls < EDA_HETERO_CAL_CALLS) {
@@ -3542,9 +3548,9 @@ static void hetero_record_split(bm_gpu_eda *ctx, uint32_t op, uint64_t key,
             fabs(nf - tr->gpu_frac) > EDA_HETERO_HYSTERESIS) {
             tr->gpu_frac = nf;
         }
-        // After call 6 warms & refines the split, enforce alone-guards on
-        // call >= 7 (honest full wall time vs warm 2-sample CPU & GPU alone).
-        if (tr->calls >= 7u) {
+        // After call 7 warms & refines the split, enforce alone-guards on
+        // call >= 8 (honest full wall time vs warm 2-sample CPU & GPU alone).
+        if (tr->calls >= 8u) {
             const int want_cpu =
                 (nf < EDA_HETERO_MIN_FRAC) ||
                 (tr->cpu_alone_ns > 0.0 &&
