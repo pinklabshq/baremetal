@@ -989,7 +989,6 @@ static NSString *pwr_msl_part2(void)
     "                if (j > k) a[i * n + j] = fma(-f, a[k * n + j], a[i * n + j]);\n"
     "                inv[i * n + j] = fma(-f, inv[k * n + j], inv[i * n + j]);\n"
     "            }\n"
-    "            if (tid == 0u) a[i * n + k] = 0.0f;\n"
     "        }\n"
     "        threadgroup_barrier(mem_flags::mem_device);\n"
     "    }\n"
