@@ -3969,23 +3969,62 @@ bm_status bm_cpu_phylo_neighbor_join_f32(const float *dist_mat,
                 r[i] = (float)s;
             }
         }
-        uint32_t parts = resolve_threads(params->threads, n >> 1, 32u);
-        nj_argmin_job job;
-        memset(&job, 0, sizeof job);
-        job.D = D;
-        job.r = r;
-        job.cid = cid;
-        job.n = n;
-        job.stride = stride;
-        job.fn2 = (float)(n - 2u);
-        job.is_upgma = is_upgma;
-        job.parts = parts;
-        if (parts == 1u) nj_argmin_worker(&job, 0u);
-        else bm_sme_pool_run(nj_argmin_worker, &job, parts);
+        nj_cand best;
+        if (!is_upgma && n == 3u) {
+            // For n == 3 in NJ, all three pairs satisfy Q_ij = -(d01+d02+d12)
+            // identically; choose the canonical pair with smallest cluster IDs.
+            best = (nj_cand){0.0f, 0u, 1u,
+                             cid[0] < cid[1] ? cid[0] : cid[1],
+                             cid[0] < cid[1] ? cid[1] : cid[0]};
+            const uint32_t pairs[2][2] = {{0u, 2u}, {1u, 2u}};
+            for (int pi = 0; pi < 2; pi++) {
+                uint32_t a = pairs[pi][0], b = pairs[pi][1];
+                uint32_t ca = cid[a] < cid[b] ? cid[a] : cid[b];
+                uint32_t cb = cid[a] < cid[b] ? cid[b] : cid[a];
+                nj_cand cur = {0.0f, a, b, ca, cb};
+                if (nj_cand_better(&cur, &best)) best = cur;
+            }
+        } else if (!is_upgma && n == 4u) {
+            // For n == 4 in NJ, complementary pairs (a,b) and (c,d) have
+            // identical Q = -(d_ac + d_ad + d_bc + d_bd) = (d_ab + d_cd) - sum.
+            // Evaluate the 3 exact quartet sums d_ab + d_cd and break ties
+            // canonically by smallest cluster IDs.
+            const uint32_t qpairs[6][4] = {
+                {0u, 1u, 2u, 3u}, {2u, 3u, 0u, 1u},
+                {0u, 2u, 1u, 3u}, {1u, 3u, 0u, 2u},
+                {0u, 3u, 1u, 2u}, {1u, 2u, 0u, 3u},
+            };
+            best = (nj_cand){INFINITY, UINT32_MAX, UINT32_MAX, UINT32_MAX,
+                             UINT32_MAX};
+            for (int qi = 0; qi < 6; qi++) {
+                uint32_t a = qpairs[qi][0], b = qpairs[qi][1];
+                uint32_t c = qpairs[qi][2], d = qpairs[qi][3];
+                float score = D[(size_t)a * stride + b] +
+                              D[(size_t)c * stride + d];
+                uint32_t ca = cid[a] < cid[b] ? cid[a] : cid[b];
+                uint32_t cb = cid[a] < cid[b] ? cid[b] : cid[a];
+                nj_cand cur = {score, a, b, ca, cb};
+                if (nj_cand_better(&cur, &best)) best = cur;
+            }
+        } else {
+            uint32_t parts = resolve_threads(params->threads, n >> 1, 32u);
+            nj_argmin_job job;
+            memset(&job, 0, sizeof job);
+            job.D = D;
+            job.r = r;
+            job.cid = cid;
+            job.n = n;
+            job.stride = stride;
+            job.fn2 = (float)(n - 2u);
+            job.is_upgma = is_upgma;
+            job.parts = parts;
+            if (parts == 1u) nj_argmin_worker(&job, 0u);
+            else bm_sme_pool_run(nj_argmin_worker, &job, parts);
 
-        nj_cand best = job.best[0];
-        for (uint32_t t = 1u; t < parts; t++) {
-            if (nj_cand_better(&job.best[t], &best)) best = job.best[t];
+            best = job.best[0];
+            for (uint32_t t = 1u; t < parts; t++) {
+                if (nj_cand_better(&job.best[t], &best)) best = job.best[t];
+            }
         }
         uint32_t lo = best.i < best.j ? best.i : best.j;
         uint32_t hi = best.i < best.j ? best.j : best.i;

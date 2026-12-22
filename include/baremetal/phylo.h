@@ -66,6 +66,21 @@ typedef enum bm_phylo_dist_model {
     BM_PHYLO_DIST_K2P = 2
 } bm_phylo_dist_model;
 
+// Execution placement for bm_gpu_phylo.
+typedef enum bm_phylo_mode {
+    BM_PHYLO_AUTO = 0,
+    BM_PHYLO_GPU = 1,
+    BM_PHYLO_CPU = 2,
+    BM_PHYLO_HETERO = 3
+} bm_phylo_mode;
+
+// Metal buffer handle + 4-byte-aligned byte offset. buf == NULL leaves an
+// optional buffer omitted.
+typedef struct bm_phylo_buf {
+    void *buf;
+    size_t off;
+} bm_phylo_buf;
+
 // Bit-packed DNA sequence storage format for pairwise distance computation.
 //   - BM_PHYLO_PACK_PLANAR: [n_taxa, 3, ceil(n_sites / 32)] uint32_t words
 //     with plane 0 = purine/pyrimidine (hi: A/G=0, C/T=1),
@@ -313,6 +328,126 @@ bm_status bm_cpu_phylo_neighbor_join_f32(const float *dist_mat,
 bm_status bm_cpu_phylo_wf_sim_f32(const float *init_freq, const float *mig_mat,
                                   float *final_freq_out, float *het_traj_out,
                                   uint32_t *sfs_out, float *traj_out,
+                                  double *fix_prob_out,
+                                  const bm_phylo_wf_params *params,
+                                  bm_phylo_info *info);
+
+// ---------------------------------------------------------------------------
+// Metal GPU & Whole-Machine (Metal GPU + 10-Core NEON CPU) Phylo Engine
+// (void * accepts bridged id<MTLDevice>, id<MTLCommandQueue>,
+//  id<MTLCommandBuffer>, and id<MTLBuffer>)
+// ---------------------------------------------------------------------------
+
+typedef struct bm_gpu_phylo bm_gpu_phylo;
+
+bm_status bm_gpu_phylo_create(void *device, void *queue, bm_phylo_mode mode,
+                              bm_gpu_phylo **out, char *message,
+                              size_t message_size);
+void bm_gpu_phylo_free(bm_gpu_phylo *ctx);
+
+// Overrides GPU fraction in (0.0f, 1.0f) for BM_PHYLO_HETERO splits, or
+// restores adaptive shape-keyed calibration when gpu_frac == 0.0f. Non-finite
+// values return BM_ERR_NONFINITE; values outside [0.0f, 1.0f) return
+// BM_ERR_RANGE.
+bm_status bm_gpu_phylo_set_split(bm_gpu_phylo *ctx, float gpu_frac);
+
+// Composable zero-wait single-command-buffer Metal encoders. Accept both
+// MTLStorageModePrivate and MTLStorageModeShared buffers with 4-byte-aligned
+// byte offsets (off = 4 supported on every buffer slot, guarded against 32-bit
+// offset wraparound). Pre-allocate ALL scratch (enforcing UINT32_MAX per-buffer
+// and 4 GiB total caps) and validate ALL bounds, full M x M and M x N overlaps,
+// and exact PSO threadgroup / simdgroup limits BEFORE opening any compute
+// encoder on cb. Recycle scratch via a per-slot MTLSharedEvent pool with zero
+// completion handlers.
+//
+// Optional summary buffer (BM_PHYLO_SUMMARY_WORDS 32-bit words = 32 bytes):
+//   words[0..2] (float):    operation metrics (total / aux / peak or RMS)
+//   words[3]    (float):    status code: 0.0f = BM_OK,
+//                           1.0f = BM_ERR_NONFINITE, 2.0f = BM_ERR_RANGE
+//   words[4]    (uint32_t): exact count (branches, sites, merges, loci)
+//   words[5]    (uint32_t): raw status bitmask (1 = NONFINITE, 2 = RANGE)
+//   words[6..7] (uint32_t): auxiliary / reserved (0)
+
+bm_status bm_gpu_phylo_trans_probs_f32_encode(
+    bm_gpu_phylo *ctx, void *cb, bm_phylo_buf q_mat, bm_phylo_buf pi,
+    bm_phylo_buf branch_lens, bm_phylo_buf rate_cats, bm_phylo_buf p_out,
+    bm_phylo_buf dp_out, bm_phylo_buf d2p_out, bm_phylo_buf summary,
+    const bm_phylo_trans_params *params);
+
+bm_status bm_gpu_phylo_felsenstein_f32_encode(
+    bm_gpu_phylo *ctx, void *cb, bm_phylo_buf ops, bm_phylo_buf tip_states,
+    bm_phylo_buf site_weights, bm_phylo_buf trans_probs, bm_phylo_buf pi,
+    bm_phylo_buf rate_weights, bm_phylo_buf site_logl_out, bm_phylo_buf summary,
+    const bm_phylo_felsenstein_params *params);
+
+bm_status bm_gpu_phylo_nni_score_f32_encode(
+    bm_gpu_phylo *ctx, void *cb, bm_phylo_buf ops, bm_phylo_buf tip_states,
+    bm_phylo_buf site_weights, bm_phylo_buf q_mat, bm_phylo_buf pi,
+    bm_phylo_buf branch_lens, bm_phylo_buf rate_cats, bm_phylo_buf rate_weights,
+    bm_phylo_buf grad_out, bm_phylo_buf hess_out, bm_phylo_buf nni_delta_out,
+    bm_phylo_buf opt_branch_lens_out, bm_phylo_buf nni_edges_out,
+    bm_phylo_buf summary, const bm_phylo_nni_params *params);
+
+bm_status bm_gpu_phylo_dist_matrix_f32_encode(
+    bm_gpu_phylo *ctx, void *cb, bm_phylo_buf packed_seq, bm_phylo_buf dist_out,
+    bm_phylo_buf summary, const bm_phylo_dist_params *params);
+
+bm_status bm_gpu_phylo_neighbor_join_f32_encode(
+    bm_gpu_phylo *ctx, void *cb, bm_phylo_buf dist_mat, bm_phylo_buf merges_out,
+    bm_phylo_buf summary, const bm_phylo_nj_params *params);
+
+bm_status bm_gpu_phylo_wf_sim_f32_encode(
+    bm_gpu_phylo *ctx, void *cb, bm_phylo_buf init_freq, bm_phylo_buf mig_mat,
+    bm_phylo_buf final_freq_out, bm_phylo_buf het_traj_out,
+    bm_phylo_buf sfs_out, bm_phylo_buf traj_out, bm_phylo_buf summary,
+    const bm_phylo_wf_params *params);
+
+// Synchronous operations honoring ctx's configured bm_phylo_mode (AUTO, GPU,
+// CPU, or HETERO). Strictly reject MTLStorageModePrivate on EVERY active
+// buffer slot under BM_PHYLO_CPU and BM_PHYLO_HETERO with BM_ERR_ARG; accept
+// MTLStorageModePrivate cleanly under BM_PHYLO_GPU and BM_PHYLO_AUTO (routing
+// directly to GPU even for 1-item inputs). Safe for concurrent callers sharing
+// ctx.
+
+bm_status bm_gpu_phylo_trans_probs_f32(
+    bm_gpu_phylo *ctx, bm_phylo_buf q_mat, bm_phylo_buf pi,
+    bm_phylo_buf branch_lens, bm_phylo_buf rate_cats, bm_phylo_buf p_out,
+    bm_phylo_buf dp_out, bm_phylo_buf d2p_out,
+    const bm_phylo_trans_params *params, bm_phylo_info *info);
+
+bm_status bm_gpu_phylo_felsenstein_f32(
+    bm_gpu_phylo *ctx, bm_phylo_buf ops, bm_phylo_buf tip_states,
+    bm_phylo_buf site_weights, bm_phylo_buf trans_probs, bm_phylo_buf pi,
+    bm_phylo_buf rate_weights, bm_phylo_buf site_logl_out,
+    double *total_logl_out, const bm_phylo_felsenstein_params *params,
+    bm_phylo_info *info);
+
+bm_status bm_gpu_phylo_nni_score_f32(
+    bm_gpu_phylo *ctx, bm_phylo_buf ops, bm_phylo_buf tip_states,
+    bm_phylo_buf site_weights, bm_phylo_buf q_mat, bm_phylo_buf pi,
+    bm_phylo_buf branch_lens, bm_phylo_buf rate_cats, bm_phylo_buf rate_weights,
+    bm_phylo_buf grad_out, bm_phylo_buf hess_out, bm_phylo_buf nni_delta_out,
+    bm_phylo_buf opt_branch_lens_out, bm_phylo_buf nni_edges_out,
+    double *base_logl_out, const bm_phylo_nni_params *params,
+    bm_phylo_info *info);
+
+bm_status bm_gpu_phylo_dist_matrix_f32(bm_gpu_phylo *ctx,
+                                       bm_phylo_buf packed_seq,
+                                       bm_phylo_buf dist_out,
+                                       const bm_phylo_dist_params *params,
+                                       bm_phylo_info *info);
+
+bm_status bm_gpu_phylo_neighbor_join_f32(bm_gpu_phylo *ctx,
+                                         bm_phylo_buf dist_mat,
+                                         bm_phylo_buf merges_out,
+                                         const bm_phylo_nj_params *params,
+                                         bm_phylo_info *info);
+
+bm_status bm_gpu_phylo_wf_sim_f32(bm_gpu_phylo *ctx, bm_phylo_buf init_freq,
+                                  bm_phylo_buf mig_mat,
+                                  bm_phylo_buf final_freq_out,
+                                  bm_phylo_buf het_traj_out,
+                                  bm_phylo_buf sfs_out, bm_phylo_buf traj_out,
                                   double *fix_prob_out,
                                   const bm_phylo_wf_params *params,
                                   bm_phylo_info *info);
