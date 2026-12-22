@@ -333,7 +333,8 @@ if(NOT CMAKE_C_FLAGS MATCHES "-fsanitize" AND NOT BM_SANITIZE)
             $<TARGET_FILE:test_coding> $<TARGET_FILE:test_dss>
             $<TARGET_FILE:test_hom> $<TARGET_FILE:test_pbr>
             $<TARGET_FILE:test_comb> $<TARGET_FILE:test_dem>
-            $<TARGET_FILE:test_poly> $<TARGET_FILE:test_cad>)
+            $<TARGET_FILE:test_poly> $<TARGET_FILE:test_cad>
+            $<TARGET_FILE:test_mol>)
   set_tests_properties(sme_streaming_only PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 # The listings under tests/sme say the check itself works: it must reject SVE
@@ -2277,3 +2278,30 @@ target_link_libraries(test_cad PRIVATE
   "-framework Foundation")
 add_test(NAME cad_hw COMMAND test_cad hw)
 set_tests_properties(cad_hw PROPERTIES LABELS hw TIMEOUT 600)
+
+# test_mol verifies the whole-machine biomolecular electrostatics, solvation,
+# docking, and trajectory engine: validation & NONFINITE > RANGE status
+# priority, Shrake-Rupley SASA isolated sphere & two-sphere lens analytical
+# convergence plus 0-mismatch pure-double parity, OBC-II GBSA Born-ion exact
+# limit & central finite-difference verification of exact Born-radius chain-
+# rule forces plus Newton 3rd law and torque balance, 3D LPBE/NPBE Multigrid
+# Kirkwood/Debye-Huckel potential & monotonic residual convergence plus
+# overflow-safe sinh(phi) guard, 3D FFT rigid-body docking exact O(N^6)
+# spatial correlation & exact translated-copy peak recovery, Horn quaternion
+# Kabsch SO(3) exact recovery + mirror reflection rejection + 1e-18f/1e18f
+# extreme scales, batched contact map symmetry & exact RDF pair conservation,
+# and 4-thread CPU TSan & pthread_key_t TLS cleanup (non-hw). mol_hw verifies
+# CPU/GPU/AUTO/HETERO parity across all six operations, strict
+# MTLStorageModePrivate matrices across all four modes, single-CB chaining of
+# all six _encode APIs at off4=4u between 0xA5 guard canaries plus pre-encoder
+# atomicity and 10 in-flight CBs, extreme 0.01/0.50/0.99 HETERO splits & true
+# 66-call steady info==NULL recalibration, and 4-caller shared-handle TSan
+# stress.
+bm_add_test(test_mol SOURCES test_mol.m)
+target_compile_options(test_mol PRIVATE
+  $<$<COMPILE_LANGUAGE:OBJC>:-fobjc-arc>)
+target_link_libraries(test_mol PRIVATE
+  "-framework Metal"
+  "-framework Foundation")
+add_test(NAME mol_hw COMMAND test_mol hw)
+set_tests_properties(mol_hw PROPERTIES LABELS hw TIMEOUT 600)
