@@ -113,5 +113,6 @@
 #include <baremetal/neuro.h>
 #include <baremetal/thermo.h>
 #include <baremetal/stat.h>
+#include <baremetal/mat.h>
 
 #endif
