@@ -335,7 +335,7 @@ if(NOT CMAKE_C_FLAGS MATCHES "-fsanitize" AND NOT BM_SANITIZE)
             $<TARGET_FILE:test_comb> $<TARGET_FILE:test_dem>
             $<TARGET_FILE:test_poly> $<TARGET_FILE:test_cad>
             $<TARGET_FILE:test_mol> $<TARGET_FILE:test_nufft>
-            $<TARGET_FILE:test_eda>)
+            $<TARGET_FILE:test_eda> $<TARGET_FILE:test_tda>)
   set_tests_properties(sme_streaming_only PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 # The listings under tests/sme say the check itself works: it must reject SVE
@@ -2361,3 +2361,27 @@ target_link_libraries(test_eda PRIVATE
   "-framework Foundation")
 add_test(NAME eda_hw COMMAND test_eda hw)
 set_tests_properties(eda_hw PROPERTIES LABELS hw TIMEOUT 600)
+
+# test_tda verifies the whole-machine Topological Data Analysis and persistent
+# homology engine: descriptor and data validation with NONFINITE > RANGE
+# priority, pure-double Kruskal MST H0 parity + K-cluster & stability bounds,
+# Vietoris-Rips clique complex d_1 o d_2 = 0 (mod 2) and Macaulay order,
+# Ripser apparent-pair + clearing F2 homology proofs on S^1, S^2, T^2, disjoint
+# unions, and solid 3-ball with exact Euler-Poincare identities, 2D/3D
+# Robins-Wood-Sheppard cubical discrete Morse homology and sublevel Euler +
+# stability checks, Persistence Images/Landscapes/Betti curves, exact Bottleneck
+# and p-Wasserstein metric axioms + Hungarian parity, and 4-thread CPU TSan
+# stress (non-hw). tda_hw verifies CPU/GPU/AUTO/HETERO parity across all six
+# operations, strict MTLStorageModePrivate matrices with exact mirrored info
+# counts, single-CB chaining of all six _encode APIs at off = 4 between 0xA5
+# guard canaries plus pre-encoder atomicity and 10 in-flight CBs, extreme HETERO
+# splits and 66-call steady info == NULL recalibration, and 4-caller
+# shared-handle TSan stress.
+bm_add_test(test_tda SOURCES test_tda.m)
+target_compile_options(test_tda PRIVATE
+  $<$<COMPILE_LANGUAGE:OBJC>:-fobjc-arc>)
+target_link_libraries(test_tda PRIVATE
+  "-framework Metal"
+  "-framework Foundation")
+add_test(NAME tda_hw COMMAND test_tda hw)
+set_tests_properties(tda_hw PROPERTIES LABELS hw TIMEOUT 600)
