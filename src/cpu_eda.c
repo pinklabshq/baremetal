@@ -187,9 +187,9 @@ static void pair_stats_f32(const float *a, const float *b, size_t n,
     *peak_out = pk;
 }
 
-static inline void atomic_add_f32(_Atomic uint32_t *dst, float val)
+static inline float atomic_add_f32(_Atomic uint32_t *dst, float val)
 {
-    if (val == 0.0f) return;
+    if (val == 0.0f) return 0.0f;
     uint32_t old_bits = atomic_load_explicit(dst, memory_order_relaxed);
     for (;;) {
         float cur;
@@ -200,7 +200,7 @@ static inline void atomic_add_f32(_Atomic uint32_t *dst, float val)
         if (atomic_compare_exchange_weak_explicit(
                 dst, &old_bits, new_bits, memory_order_relaxed,
                 memory_order_relaxed)) {
-            break;
+            return nxt;
         }
     }
 }
@@ -384,6 +384,14 @@ bm_status bm_eda_sta_build_rev_csr(uint32_t n_pins, uint32_t n_edges,
         n_edges > BM_EDA_MAX_STA_EDGES) {
         return BM_ERR_RANGE;
     }
+    const eda_ptr_range outs[3] = {
+        {out_ptr, ((size_t)n_pins + 1u) * sizeof(uint32_t)},
+        {out_dst, (size_t)n_edges * sizeof(uint32_t)},
+        {out_eid, (size_t)n_edges * sizeof(uint32_t)}};
+    const eda_ptr_range ins[2] = {
+        {in_ptr, ((size_t)n_pins + 1u) * sizeof(uint32_t)},
+        {in_src, (size_t)n_edges * sizeof(uint32_t)}};
+    if (check_ptr_overlaps(outs, 3u, ins, 2u)) return BM_ERR_ARG;
     if (in_ptr[0] != 0u || in_ptr[n_pins] != n_edges) return BM_ERR_RANGE;
     for (uint32_t v = 0u; v < n_pins; v++) {
         if (in_ptr[v] > in_ptr[v + 1u]) return BM_ERR_RANGE;
@@ -427,6 +435,14 @@ bm_status bm_eda_sta_toposort_levels(uint32_t n_pins, uint32_t n_edges,
         n_edges > BM_EDA_MAX_STA_EDGES) {
         return BM_ERR_RANGE;
     }
+    const eda_ptr_range outs[3] = {
+        {n_levels_out, sizeof(uint32_t)},
+        {level_ptr_out, ((size_t)n_pins + 1u) * sizeof(uint32_t)},
+        {level_pins_out, (size_t)n_pins * sizeof(uint32_t)}};
+    const eda_ptr_range ins[2] = {
+        {in_ptr, ((size_t)n_pins + 1u) * sizeof(uint32_t)},
+        {in_src, (size_t)n_edges * sizeof(uint32_t)}};
+    if (check_ptr_overlaps(outs, 3u, ins, 2u)) return BM_ERR_ARG;
     uint32_t *out_ptr =
         (uint32_t *)malloc(((size_t)n_pins + 1u) * sizeof(uint32_t));
     uint32_t *out_dst =
@@ -677,15 +693,27 @@ static void eda_hpwl_eval_net(const eda_hpwl_job *j, uint32_t e, float *gx_dst,
                 return;
             }
             if (use_atomic) {
-                atomic_add_f32((_Atomic uint32_t *)(gx_dst + c1), fgx);
-                atomic_add_f32((_Atomic uint32_t *)(gx_dst + c0), -fgx);
-                atomic_add_f32((_Atomic uint32_t *)(gy_dst + c1), fgy);
-                atomic_add_f32((_Atomic uint32_t *)(gy_dst + c0), -fgy);
+                const float gx1 =
+                    atomic_add_f32((_Atomic uint32_t *)(gx_dst + c1), fgx);
+                const float gx0 =
+                    atomic_add_f32((_Atomic uint32_t *)(gx_dst + c0), -fgx);
+                const float gy1 =
+                    atomic_add_f32((_Atomic uint32_t *)(gy_dst + c1), fgy);
+                const float gy0 =
+                    atomic_add_f32((_Atomic uint32_t *)(gy_dst + c0), -fgy);
+                if (!isfinite(gx1) || !isfinite(gx0) || !isfinite(gy1) ||
+                    !isfinite(gy0)) {
+                    atomic_record_err((_Atomic int *)&j->err, BM_ERR_NONFINITE);
+                }
             } else {
                 gx_dst[c1] += fgx;
                 gx_dst[c0] -= fgx;
                 gy_dst[c1] += fgy;
                 gy_dst[c0] -= fgy;
+                if (!isfinite(gx_dst[c1]) || !isfinite(gx_dst[c0]) ||
+                    !isfinite(gy_dst[c1]) || !isfinite(gy_dst[c0])) {
+                    atomic_record_err((_Atomic int *)&j->err, BM_ERR_NONFINITE);
+                }
             }
         }
         return;
@@ -806,11 +834,19 @@ static void eda_hpwl_eval_net(const eda_hpwl_job *j, uint32_t e, float *gx_dst,
                 continue;
             }
             if (use_atomic) {
-                atomic_add_f32((_Atomic uint32_t *)(gx_dst + c), fgx);
-                atomic_add_f32((_Atomic uint32_t *)(gy_dst + c), fgy);
+                const float nx =
+                    atomic_add_f32((_Atomic uint32_t *)(gx_dst + c), fgx);
+                const float ny =
+                    atomic_add_f32((_Atomic uint32_t *)(gy_dst + c), fgy);
+                if (!isfinite(nx) || !isfinite(ny)) {
+                    atomic_record_err((_Atomic int *)&j->err, BM_ERR_NONFINITE);
+                }
             } else {
                 gx_dst[c] += fgx;
                 gy_dst[c] += fgy;
+                if (!isfinite(gx_dst[c]) || !isfinite(gy_dst[c])) {
+                    atomic_record_err((_Atomic int *)&j->err, BM_ERR_NONFINITE);
+                }
             }
         }
         return;
@@ -925,11 +961,19 @@ static void eda_hpwl_eval_net(const eda_hpwl_job *j, uint32_t e, float *gx_dst,
             continue;
         }
         if (use_atomic) {
-            atomic_add_f32((_Atomic uint32_t *)(gx_dst + c), fgx);
-            atomic_add_f32((_Atomic uint32_t *)(gy_dst + c), fgy);
+            const float nx =
+                atomic_add_f32((_Atomic uint32_t *)(gx_dst + c), fgx);
+            const float ny =
+                atomic_add_f32((_Atomic uint32_t *)(gy_dst + c), fgy);
+            if (!isfinite(nx) || !isfinite(ny)) {
+                atomic_record_err((_Atomic int *)&j->err, BM_ERR_NONFINITE);
+            }
         } else {
             gx_dst[c] += fgx;
             gy_dst[c] += fgy;
+            if (!isfinite(gx_dst[c]) || !isfinite(gy_dst[c])) {
+                atomic_record_err((_Atomic int *)&j->err, BM_ERR_NONFINITE);
+            }
         }
     }
 }
@@ -966,14 +1010,21 @@ static void eda_hpwl_worker(void *ctx, uint32_t idx, uint32_t chunks)
                 lst = merge_err(lst, BM_ERR_RANGE);
             }
         }
-        const uint32_t pspan = j->pin_hi - j->pin_lo;
+        const uint32_t p_lo_safe =
+            j->pin_lo <= j->desc->n_pins ? j->pin_lo : 0u;
+        const uint32_t p_hi_safe =
+            (j->pin_hi >= p_lo_safe && j->pin_hi <= j->desc->n_pins)
+                ? j->pin_hi
+                : j->desc->n_pins;
+        const uint32_t pspan = p_hi_safe - p_lo_safe;
         const uint32_t plo =
             mono_ok ? j->net_ptr[lo]
-                    : (j->pin_lo + (uint32_t)(((uint64_t)pspan * idx) / chunks));
+                    : (p_lo_safe +
+                       (uint32_t)(((uint64_t)pspan * idx) / chunks));
         const uint32_t phi =
-            mono_ok
-                ? j->net_ptr[hi]
-                : (j->pin_lo + (uint32_t)(((uint64_t)pspan * (idx + 1u)) / chunks));
+            mono_ok ? j->net_ptr[hi]
+                    : (p_lo_safe +
+                       (uint32_t)(((uint64_t)pspan * (idx + 1u)) / chunks));
         if (j->pin_ox != NULL) {
             for (uint32_t p = plo; p < phi; p++) {
                 if (!isfinite(j->pin_ox[p])) {
@@ -1002,8 +1053,12 @@ static void eda_hpwl_worker(void *ctx, uint32_t idx, uint32_t chunks)
         }
         if (lst != BM_ERR_NONFINITE) {
             for (uint32_t p = plo; p < phi; p++) {
-                if (j->pin_cell[p] >= j->desc->n_cells) {
+                const uint32_t c = j->pin_cell[p];
+                if (c >= j->desc->n_cells) {
                     lst = merge_err(lst, BM_ERR_RANGE);
+                } else if (!isfinite(j->cell_x[c]) || !isfinite(j->cell_y[c])) {
+                    lst = BM_ERR_NONFINITE;
+                    break;
                 }
             }
         }
@@ -1012,15 +1067,6 @@ static void eda_hpwl_worker(void *ctx, uint32_t idx, uint32_t chunks)
             j->part_hpwl[idx] = 0.0;
             j->part_smooth[idx] = 0.0;
             return;
-        }
-        for (uint32_t p = plo; p < phi; p++) {
-            const uint32_t c = j->pin_cell[p];
-            if (!isfinite(j->cell_x[c]) || !isfinite(j->cell_y[c])) {
-                atomic_record_err(&j->err, BM_ERR_NONFINITE);
-                j->part_hpwl[idx] = 0.0;
-                j->part_smooth[idx] = 0.0;
-                return;
-            }
         }
     }
     float *gx_dst = j->use_atomic ? j->grad_x : j->chunk_gx[idx];
@@ -1044,28 +1090,46 @@ typedef struct eda_merge_job {
     float *const *src_gy;
     uint32_t n_cells;
     uint32_t n_src;
+    _Atomic int err;
 } eda_merge_job;
 
 static void eda_merge_worker(void *ctx, uint32_t idx, uint32_t chunks)
 {
-    const eda_merge_job *m = (const eda_merge_job *)ctx;
+    eda_merge_job *m = (eda_merge_job *)ctx;
     const uint32_t lo = (uint32_t)(((uint64_t)m->n_cells * idx) / chunks);
     const uint32_t hi =
         (uint32_t)(((uint64_t)m->n_cells * (idx + 1u)) / chunks);
+    const float32x4_t vmax = vdupq_n_f32(FLT_MAX);
+    uint32x4_t fin_ok = vdupq_n_u32(0xFFFFFFFFu);
+    int bad = 0;
     for (uint32_t k = 0u; k < m->n_src; k++) {
         const float *sx = m->src_gx[k];
         const float *sy = m->src_gy[k];
+        const int is_last = (k + 1u == m->n_src);
         uint32_t i = lo;
         for (; i + 4u <= hi; i += 4u) {
-            vst1q_f32(m->gx_out + i,
-                      vaddq_f32(vld1q_f32(m->gx_out + i), vld1q_f32(sx + i)));
-            vst1q_f32(m->gy_out + i,
-                      vaddq_f32(vld1q_f32(m->gy_out + i), vld1q_f32(sy + i)));
+            const float32x4_t vx =
+                vaddq_f32(vld1q_f32(m->gx_out + i), vld1q_f32(sx + i));
+            const float32x4_t vy =
+                vaddq_f32(vld1q_f32(m->gy_out + i), vld1q_f32(sy + i));
+            vst1q_f32(m->gx_out + i, vx);
+            vst1q_f32(m->gy_out + i, vy);
+            if (is_last) {
+                fin_ok = vandq_u32(fin_ok, vcleq_f32(vabsq_f32(vx), vmax));
+                fin_ok = vandq_u32(fin_ok, vcleq_f32(vabsq_f32(vy), vmax));
+            }
         }
         for (; i < hi; i++) {
             m->gx_out[i] += sx[i];
             m->gy_out[i] += sy[i];
+            if (is_last &&
+                (!isfinite(m->gx_out[i]) || !isfinite(m->gy_out[i]))) {
+                bad = 1;
+            }
         }
+    }
+    if (bad || vminvq_u32(fin_ok) == 0u) {
+        atomic_record_err(&m->err, BM_ERR_NONFINITE);
     }
 }
 
@@ -1145,8 +1209,11 @@ HIDDEN bm_status bm_eda_cpu_hpwl_range(
             (bm_status)atomic_load_explicit(&job.err, memory_order_relaxed);
         if (st != BM_OK) return st;
         eda_merge_job mj = {grad_x_out, grad_y_out, &job.chunk_gx[1],
-                            &job.chunk_gy[1], desc->n_cells, nt - 1u};
+                            &job.chunk_gy[1], desc->n_cells, nt - 1u, 0};
+        atomic_init(&mj.err, BM_OK);
         bm_pool_run(eda_merge_worker, &mj, nt, nt);
+        st = (bm_status)atomic_load_explicit(&mj.err, memory_order_relaxed);
+        if (st != BM_OK) return st;
     } else {
         job.use_atomic = 1;
         uint32_t chunks = nt * 2u;
@@ -1455,9 +1522,9 @@ static void eda_dst1_1d(const eda_fft_plan *pl, const float *g, float *out,
 // summing to (x_hi - x_lo), plus staggered face overlaps qx[0..count-1] where
 // qx[k] corresponds to face u0 + k (valid for u0 + k < M - 1).
 static inline uint32_t eda_hat_weights_1d(float x_lo, float x_hi, float b,
-                                          uint32_t m, uint32_t *u0_out,
-                                          float *wx, float *qx,
-                                          uint32_t max_bins)
+                                          float scale, uint32_t m,
+                                          uint32_t *u0_out, float *wx,
+                                          float *qx, uint32_t max_bins)
 {
     float tL = x_lo / b;
     float tR = x_hi / b;
@@ -1484,7 +1551,7 @@ static inline uint32_t eda_hat_weights_1d(float x_lo, float x_hi, float b,
     }
     if (tL < 0.5f) {
         const float b_hi = tR < 0.5f ? tR : 0.5f;
-        if (b_hi > tL) wx[0] += (b_hi - tL) * b;
+        if (b_hi > tL) wx[0] += (b_hi - tL) * scale;
     }
     for (int j = j0; j <= j1; j++) {
         const float f0 = (float)j + 0.5f;
@@ -1496,17 +1563,17 @@ static inline uint32_t eda_hat_weights_1d(float x_lo, float x_hi, float b,
             const float mid = 0.5f * (a + bb);
             const uint32_t idx = (uint32_t)j - u_min;
             if (idx < cnt) {
-                wx[idx] += d * (1.0f - mid) * b;
-                if (qx != NULL) qx[idx] += d * b;
+                wx[idx] += d * (1.0f - mid) * scale;
+                if (qx != NULL) qx[idx] += d * scale;
             }
-            if (idx + 1u < cnt) wx[idx + 1u] += d * mid * b;
+            if (idx + 1u < cnt) wx[idx + 1u] += d * mid * scale;
         }
     }
     const float r_wall = (float)m - 0.5f;
     if (tR > r_wall) {
         const float a_lo = tL > r_wall ? tL : r_wall;
         if (tR > a_lo && (m - 1u - u_min) < cnt) {
-            wx[m - 1u - u_min] += (tR - a_lo) * b;
+            wx[m - 1u - u_min] += (tR - a_lo) * scale;
         }
     }
     return cnt;
@@ -1516,42 +1583,27 @@ static void eda_deposit_cell_rho(float x_lo, float x_hi, float y_lo, float y_hi,
                                  float bx, float by, uint32_t mx, uint32_t my,
                                  float *rho, int use_atomic)
 {
-    const float inv_area = 1.0f / (bx * by);
-    float wx_st[64], wy_st[64];
-    const float tLx = fmaxf(0.0f, x_lo / bx), tRx = fminf((float)mx, x_hi / bx);
-    const float tLy = fmaxf(0.0f, y_lo / by), tRy = fminf((float)my, y_hi / by);
-    if (tRx <= tLx || tRy <= tLy) return;
-    const uint32_t need_x = (uint32_t)(tRx - tLx) + 4u;
-    const uint32_t need_y = (uint32_t)(tRy - tLy) + 4u;
-    float *wx = need_x <= 64u ? wx_st : (float *)malloc(need_x * sizeof(float));
-    float *wy = need_y <= 64u ? wy_st : (float *)malloc(need_y * sizeof(float));
-    if (wx == NULL || wy == NULL) {
-        if (wx != wx_st) free(wx);
-        if (wy != wy_st) free(wy);
-        return;
-    }
+    float wx[BM_EDA_MAX_GRID + 4u], wy[BM_EDA_MAX_GRID + 4u];
     uint32_t u0 = 0u, v0 = 0u;
-    const uint32_t cx =
-        eda_hat_weights_1d(x_lo, x_hi, bx, mx, &u0, wx, NULL, need_x);
-    const uint32_t cy =
-        eda_hat_weights_1d(y_lo, y_hi, by, my, &v0, wy, NULL, need_y);
+    const uint32_t cx = eda_hat_weights_1d(x_lo, x_hi, bx, 1.0f, mx, &u0, wx,
+                                           NULL, BM_EDA_MAX_GRID + 4u);
+    const uint32_t cy = eda_hat_weights_1d(y_lo, y_hi, by, 1.0f, my, &v0, wy,
+                                           NULL, BM_EDA_MAX_GRID + 4u);
     for (uint32_t kv = 0u; kv < cy; kv++) {
-        const float wys = wy[kv] * inv_area;
+        const float wys = wy[kv];
         if (wys == 0.0f) continue;
         float *row = rho + (size_t)(v0 + kv) * mx + u0;
         if (use_atomic) {
             for (uint32_t ku = 0u; ku < cx; ku++) {
                 const float add = wys * wx[ku];
                 if (add != 0.0f) {
-                    atomic_add_f32((_Atomic uint32_t *)(row + ku), add);
+                    (void)atomic_add_f32((_Atomic uint32_t *)(row + ku), add);
                 }
             }
         } else {
             for (uint32_t ku = 0u; ku < cx; ku++) row[ku] += wys * wx[ku];
         }
     }
-    if (wx != wx_st) free(wx);
-    if (wy != wy_st) free(wy);
 }
 
 static void eda_gather_cell_force(float x_lo, float x_hi, float y_lo,
@@ -1559,34 +1611,13 @@ static void eda_gather_cell_force(float x_lo, float x_hi, float y_lo,
                                   uint32_t my, const float *ex, const float *ey,
                                   float *fx_out, float *fy_out)
 {
-    float wx_st[64], qx_st[64], wy_st[64], qy_st[64];
-    const float tLx = fmaxf(0.0f, x_lo / bx), tRx = fminf((float)mx, x_hi / bx);
-    const float tLy = fmaxf(0.0f, y_lo / by), tRy = fminf((float)my, y_hi / by);
-    if (tRx <= tLx || tRy <= tLy) {
-        *fx_out = 0.0f;
-        *fy_out = 0.0f;
-        return;
-    }
-    const uint32_t need_x = (uint32_t)(tRx - tLx) + 4u;
-    const uint32_t need_y = (uint32_t)(tRy - tLy) + 4u;
-    float *wx = need_x <= 64u ? wx_st : (float *)malloc(need_x * sizeof(float));
-    float *qx = need_x <= 64u ? qx_st : (float *)malloc(need_x * sizeof(float));
-    float *wy = need_y <= 64u ? wy_st : (float *)malloc(need_y * sizeof(float));
-    float *qy = need_y <= 64u ? qy_st : (float *)malloc(need_y * sizeof(float));
-    if (wx == NULL || qx == NULL || wy == NULL || qy == NULL) {
-        if (wx != wx_st) free(wx);
-        if (qx != qx_st) free(qx);
-        if (wy != wy_st) free(wy);
-        if (qy != qy_st) free(qy);
-        *fx_out = 0.0f;
-        *fy_out = 0.0f;
-        return;
-    }
+    float wx[BM_EDA_MAX_GRID + 4u], qx[BM_EDA_MAX_GRID + 4u];
+    float wy[BM_EDA_MAX_GRID + 4u], qy[BM_EDA_MAX_GRID + 4u];
     uint32_t u0 = 0u, v0 = 0u;
-    const uint32_t cx =
-        eda_hat_weights_1d(x_lo, x_hi, bx, mx, &u0, wx, qx, need_x);
-    const uint32_t cy =
-        eda_hat_weights_1d(y_lo, y_hi, by, my, &v0, wy, qy, need_y);
+    const uint32_t cx = eda_hat_weights_1d(x_lo, x_hi, bx, bx, mx, &u0, wx, qx,
+                                           BM_EDA_MAX_GRID + 4u);
+    const uint32_t cy = eda_hat_weights_1d(y_lo, y_hi, by, by, my, &v0, wy, qy,
+                                           BM_EDA_MAX_GRID + 4u);
     double fx = 0.0, fy = 0.0;
     for (uint32_t kv = 0u; kv < cy; kv++) {
         const uint32_t v = v0 + kv;
@@ -1611,10 +1642,6 @@ static void eda_gather_cell_force(float x_lo, float x_hi, float y_lo,
     }
     *fx_out = (float)fx;
     *fy_out = (float)fy;
-    if (wx != wx_st) free(wx);
-    if (qx != qx_st) free(qx);
-    if (wy != wy_st) free(wy);
-    if (qy != qy_st) free(qy);
 }
 
 typedef struct eda_dens_dep_job {
@@ -1751,19 +1778,23 @@ typedef struct eda_force_job {
     float *fx, *fy;
     uint32_t n_cells, mx, my;
     float bx, by;
+    _Atomic int err;
 } eda_force_job;
 
 static void eda_force_worker(void *ctx, uint32_t idx, uint32_t chunks)
 {
-    const eda_force_job *j = (const eda_force_job *)ctx;
+    eda_force_job *j = (eda_force_job *)ctx;
     const uint32_t lo = (uint32_t)(((uint64_t)j->n_cells * idx) / chunks);
     const uint32_t hi =
         (uint32_t)(((uint64_t)j->n_cells * (idx + 1u)) / chunks);
+    int bad = 0;
     for (uint32_t i = lo; i < hi; i++) {
         eda_gather_cell_force(j->cx[i], j->cx[i] + j->cw[i], j->cy[i],
                               j->cy[i] + j->ch[i], j->bx, j->by, j->mx, j->my,
                               j->ex, j->ey, &j->fx[i], &j->fy[i]);
+        if (!isfinite(j->fx[i]) || !isfinite(j->fy[i])) bad = 1;
     }
+    if (bad) atomic_record_err(&j->err, BM_ERR_NONFINITE);
 }
 
 static bm_status eda_cpu_density_core(
@@ -1784,10 +1815,12 @@ static bm_status eda_cpu_density_core(
         memset(rho_buf, 0, (size_t)n_bins * sizeof(float));
     }
 
-    double movable_area = 0.0;
+    double movable_bins = 0.0;
     if (desc->n_cells > 0u) {
         for (uint32_t i = 0u; i < desc->n_cells; i++) {
-            movable_area += (double)cell_w[i] * (double)cell_h[i];
+            movable_bins +=
+                ((double)cell_w[i] / (double)bx) *
+                ((double)cell_h[i] / (double)by);
         }
         uint32_t nt = threads < 1u ? 1u : threads;
         if (nt > desc->n_cells) nt = desc->n_cells;
@@ -1836,12 +1869,19 @@ static bm_status eda_cpu_density_core(
     // Overflow & max density metrics
     const double bin_area = (double)bx * (double)by;
     const double td = (double)desc->target_density;
-    double ovf_area = 0.0, max_r = 0.0;
+    double ovf_bins = 0.0, max_r = 0.0;
     for (uint32_t k = 0u; k < n_bins; k++) {
         const double r = (double)rho_buf[k];
         if (!isfinite(r)) return BM_ERR_NONFINITE;
         if (r > max_r) max_r = r;
-        if (r > td) ovf_area += (r - td) * bin_area;
+        if (r > td) ovf_bins += (r - td);
+    }
+    const double ovf_area = ovf_bins * bin_area;
+    const double ovf_ratio =
+        movable_bins > 0.0 ? (ovf_bins / movable_bins) : 0.0;
+    if (!isfinite((float)ovf_area) || !isfinite((float)ovf_ratio) ||
+        !isfinite((float)max_r)) {
+        return BM_ERR_NONFINITE;
     }
 
     // 2D DCT-II -> Neumann Poisson solve -> 2D IDCT-II (phi) & Spectral DST/DCT (Ex, Ey)
@@ -1870,20 +1910,24 @@ static bm_status eda_cpu_density_core(
         e_sum += (double)rho_buf[k] * p;
     }
     const double energy = 0.5 * bin_area * e_sum;
-    if (!isfinite(energy)) return BM_ERR_NONFINITE;
+    if (!isfinite((float)energy)) return BM_ERR_NONFINITE;
 
     if (desc->n_cells > 0u && fx_out != NULL && fy_out != NULL) {
         eda_force_job fj = {cell_x, cell_y, cell_w, cell_h, ex_buf,
                             ey_buf, fx_out, fy_out, desc->n_cells,
-                            mx,     my,     bx,     by};
+                            mx,     my,     bx,     by,     0};
+        atomic_init(&fj.err, BM_OK);
         uint32_t nt_f = threads < 1u ? 1u : threads;
         if (nt_f > desc->n_cells) nt_f = desc->n_cells;
         bm_pool_run(eda_force_worker, &fj, nt_f, nt_f);
+        bm_status fst =
+            (bm_status)atomic_load_explicit(&fj.err, memory_order_relaxed);
+        if (fst != BM_OK) return fst;
     }
 
     *energy_out = energy;
     *ovf_area_out = ovf_area;
-    *ovf_ratio_out = movable_area > 0.0 ? (ovf_area / movable_area) : 0.0;
+    *ovf_ratio_out = ovf_ratio;
     *max_rho_out = max_r;
     return BM_OK;
 }
@@ -2150,10 +2194,21 @@ bm_status bm_cpu_eda_place_step_f32(
         last_energy = energy;
 
         const float fl = (float)lam;
-        for (uint32_t i = 0u; i < nc; i++) {
-            gx[i] = gx[i] - fl * fx[i];
-            gy[i] = gy[i] - fl * fy[i];
+        if (!isfinite(fl)) {
+            st = BM_ERR_NONFINITE;
+            break;
         }
+        for (uint32_t i = 0u; i < nc; i++) {
+            const float nx = gx[i] - fl * fx[i];
+            const float ny = gy[i] - fl * fy[i];
+            if (!isfinite(nx) || !isfinite(ny)) {
+                st = BM_ERR_NONFINITE;
+                break;
+            }
+            gx[i] = nx;
+            gy[i] = ny;
+        }
+        if (st != BM_OK) break;
 
         if (iter > 0u) {
             double s2 = 0.0, y2 = 0.0;
@@ -2189,13 +2244,20 @@ bm_status bm_cpu_eda_place_step_f32(
             const float y_lim = desc->die_h - cell_h[i];
             const float vx_old = cell_x_out[i];
             const float vy_old = cell_y_out[i];
-            const float vx_new = eda_clampf(ux[i] - f_alpha * gx[i], 0.0f, x_lim);
-            const float vy_new = eda_clampf(uy[i] - f_alpha * gy[i], 0.0f, y_lim);
+            const float rx = ux[i] - f_alpha * gx[i];
+            const float ry = uy[i] - f_alpha * gy[i];
+            if (!isfinite(rx) || !isfinite(ry)) {
+                st = BM_ERR_NONFINITE;
+                break;
+            }
+            const float vx_new = eda_clampf(rx, 0.0f, x_lim);
+            const float vy_new = eda_clampf(ry, 0.0f, y_lim);
             cell_x_out[i] = vx_new;
             cell_y_out[i] = vy_new;
             ux[i] = eda_clampf(vx_new + f_beta * (vx_new - vx_old), 0.0f, x_lim);
             uy[i] = eda_clampf(vy_new + f_beta * (vy_new - vy_old), 0.0f, y_lim);
         }
+        if (st != BM_OK) break;
 
         ak = ak_next;
         double mu = (double)desc->lambda_mult;
@@ -2208,7 +2270,7 @@ bm_status bm_cpu_eda_place_step_f32(
             }
         }
         lam *= mu;
-        if (!isfinite(lam)) {
+        if (!isfinite((float)lam)) {
             st = BM_ERR_NONFINITE;
             break;
         }
@@ -2384,6 +2446,9 @@ static bm_status eda_legalize_one_row(uint32_t c0, uint32_t c1, double r_xmin,
             cl[sp].q = wt * zi;
             cl[sp].w = (double)cw[i];
             cl[sp].x = zi;
+            if (!isfinite(cl[sp].q) || !isfinite(cl[sp].x)) {
+                return BM_ERR_NONFINITE;
+            }
             sp++;
             while (sp >= 2u && cl[sp - 2u].x > cl[sp - 1u].x) {
                 cl[sp - 2u].last = cl[sp - 1u].last;
@@ -2391,6 +2456,7 @@ static bm_status eda_legalize_one_row(uint32_t c0, uint32_t c1, double r_xmin,
                 cl[sp - 2u].q += cl[sp - 1u].q;
                 cl[sp - 2u].w += cl[sp - 1u].w;
                 cl[sp - 2u].x = cl[sp - 2u].q / cl[sp - 2u].e;
+                if (!isfinite(cl[sp - 2u].x)) return BM_ERR_NONFINITE;
                 sp--;
             }
             pref += (double)cw[i];
@@ -2429,6 +2495,7 @@ static bm_status eda_legalize_one_row(uint32_t c0, uint32_t c1, double r_xmin,
             cl[sp].q = wt * (double)x_init[i];
             cl[sp].w = wi;
             cl[sp].x = xc;
+            if (!isfinite(cl[sp].q) || !isfinite(xc)) return BM_ERR_NONFINITE;
             sp++;
             while (sp >= 2u && cl[sp - 2u].x + cl[sp - 2u].w > cl[sp - 1u].x) {
                 const double w_prev = cl[sp - 2u].w;
@@ -2437,6 +2504,7 @@ static bm_status eda_legalize_one_row(uint32_t c0, uint32_t c1, double r_xmin,
                 cl[sp - 2u].q += cl[sp - 1u].q - cl[sp - 1u].e * w_prev;
                 cl[sp - 2u].w += cl[sp - 1u].w;
                 const double opt = cl[sp - 2u].q / cl[sp - 2u].e;
+                if (!isfinite(opt)) return BM_ERR_NONFINITE;
                 const double hi_c =
                     r_xmin +
                     floor((r_xmax - r_xmin - cl[sp - 2u].w) / sw) * sw;

@@ -2282,6 +2282,11 @@ bm_status vs_eda_prepare(const vs_request *request, vs_pair *pair,
             ref0 = (float *)malloc((size_t)nc * 4u);
             ref1 = (float *)malloc((size_t)nc * 4u);
             ref2 = (float *)malloc(8u);
+            if (!ref0 || !ref1 || !ref2) {
+                free(ref0); free(ref1); free(ref2);
+                snprintf(message, message_size, "out of memory");
+                eda_vs_release(st); return BM_ERR_MEMORY;
+            }
             base_hpwl_run_gcd(st, st->b_cx, st->b_cy, ref0, ref1, ref2, 0);
 
             bytes = (double)n_pins * 12.0 + (double)nc * 16.0 + (double)nn * 8.0;
@@ -2428,6 +2433,11 @@ bm_status vs_eda_prepare(const vs_request *request, vs_pair *pair,
             ref0 = (float *)malloc((size_t)nc * 4u);
             ref1 = (float *)malloc((size_t)nc * 4u);
             ref2 = (float *)malloc(16u);
+            if (!ref0 || !ref1 || !ref2) {
+                free(ref0); free(ref1); free(ref2);
+                snprintf(message, message_size, "out of memory");
+                eda_vs_release(st); return BM_ERR_MEMORY;
+            }
             base_density_run_vdsp(st, st->b_cx, st->b_cy, st->b_cw, st->b_ch,
                                   st->b_rho, st->b_phi, st->b_ex, st->b_ey,
                                   ref0, ref1, ref2);
@@ -2567,6 +2577,11 @@ bm_status vs_eda_prepare(const vs_request *request, vs_pair *pair,
             ref0 = (float *)malloc((size_t)nc * 4u);
             ref1 = (float *)malloc((size_t)nc * 4u);
             ref2 = (float *)malloc(16u);
+            if (!ref0 || !ref1 || !ref2) {
+                free(ref0); free(ref1); free(ref2);
+                snprintf(message, message_size, "out of memory");
+                eda_vs_release(st); return BM_ERR_MEMORY;
+            }
             base_place_run_gcd(st, 0);
             memcpy(ref0, st->b_xo, (size_t)nc * 4u);
             memcpy(ref1, st->b_yo, (size_t)nc * 4u);
@@ -2642,6 +2657,11 @@ bm_status vs_eda_prepare(const vs_request *request, vs_pair *pair,
 
             ref0 = (float *)malloc((size_t)nc * 4u);
             ref2 = (float *)malloc(16u);
+            if (!ref0 || !ref2) {
+                free(ref0); free(ref2);
+                snprintf(message, message_size, "out of memory");
+                eda_vs_release(st); return BM_ERR_MEMORY;
+            }
             base_legalize_run_gcd(st);
             memcpy(ref0, st->b_xo, (size_t)nc * 4u);
             memcpy(ref2, st->b_tot, 12u);
@@ -2701,6 +2721,11 @@ bm_status vs_eda_prepare(const vs_request *request, vs_pair *pair,
             }
             uint32_t *perm0 = (uint32_t *)malloc((size_t)per_l * 4u);
             uint32_t *perm1 = (uint32_t *)malloc((size_t)per_l * 4u);
+            if (!perm0 || !perm1) {
+                free(perm0); free(perm1);
+                snprintf(message, message_size, "out of memory");
+                eda_vs_release(st); return BM_ERR_MEMORY;
+            }
             st->b_ip[0] = 0u;
             for (uint32_t v = 0u; v < per_l; v++) st->b_ip[v + 1u] = 0u;
             for (uint32_t l = 1u; l < nl; l++) {
@@ -2855,6 +2880,11 @@ bm_status vs_eda_prepare(const vs_request *request, vs_pair *pair,
             ref0 = (float *)malloc((size_t)ncp * 4u);
             ref1 = (float *)malloc((size_t)ncp * 4u);
             ref2 = (float *)malloc((size_t)nc * 16u);
+            if (!ref0 || !ref1 || !ref2) {
+                free(ref0); free(ref1); free(ref2);
+                snprintf(message, message_size, "out of memory");
+                eda_vs_release(st); return BM_ERR_MEMORY;
+            }
             base_sta_run_gcd(st);
             memcpy(ref0, st->b_ss, (size_t)ncp * 4u);
             memcpy(ref1, st->b_sh, (size_t)ncp * 4u);
@@ -2938,6 +2968,11 @@ bm_status vs_eda_prepare(const vs_request *request, vs_pair *pair,
 
             uref0 = (uint32_t *)malloc((size_t)nh * 4u);
             uref1 = (uint32_t *)malloc((size_t)nv * 4u);
+            if (!uref0 || !uref1) {
+                free(uref0); free(uref1);
+                snprintf(message, message_size, "out of memory");
+                eda_vs_release(st); return BM_ERR_MEMORY;
+            }
             base_route_run_gcd(st);
             memcpy(uref0, st->b_hu, (size_t)nh * 4u);
             memcpy(uref1, st->b_vu, (size_t)nv * 4u);

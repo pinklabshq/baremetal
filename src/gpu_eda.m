@@ -438,10 +438,21 @@ static NSString *eda_msl_part1(void)
     "    return (d.x > 0.0f) || (d.x == 0.0f && d.y > 0.0f);\n"
     "}\n"
     "static inline bool df_ratio_gt(float2 q0, float2 e0, float2 q1, float2 e1) {\n"
-    "    if (fabs(q0.x) < 1.0e15f && fabs(q1.x) < 1.0e15f && e0.x < 1.0e15f && e1.x < 1.0e15f) {\n"
+    "    if (q0.x == 0.0f && q0.y == 0.0f) return (q1.x < 0.0f) || (q1.x == 0.0f && q1.y < 0.0f);\n"
+    "    if (q1.x == 0.0f && q1.y == 0.0f) return (q0.x > 0.0f) || (q0.x == 0.0f && q0.y > 0.0f);\n"
+    "    const float aq0 = fabs(q0.x), aq1 = fabs(q1.x);\n"
+    "    if (aq0 > 1.0e-15f && aq0 < 1.0e15f && aq1 > 1.0e-15f && aq1 < 1.0e15f &&\n"
+    "        e0.x > 1.0e-15f && e0.x < 1.0e15f && e1.x > 1.0e-15f && e1.x < 1.0e15f) {\n"
     "        return df_gt(df_mul(q0, e1), df_mul(q1, e0));\n"
     "    }\n"
     "    return df_gt(df_div(q0, e0), df_div(q1, e1));\n"
+    "}\n"
+    "static inline void eda_atomic_add_checked(device atomic<float> *dst, float v,\n"
+    "                                          device atomic_uint *st_buf) {\n"
+    "    const float prev = atomic_fetch_add_explicit(dst, v, memory_order_relaxed);\n"
+    "    if (!isfinite(prev + v)) {\n"
+    "        atomic_fetch_or_explicit(&st_buf[0], EDA_ST_NONFIN, memory_order_relaxed);\n"
+    "    }\n"
     "}\n"
     "static inline float2 df_simd_sum(float2 v) {\n"
     "    for (ushort d = 16u; d > 0u; d >>= 1u) {\n"
@@ -684,12 +695,12 @@ static NSString *eda_msl_part1(void)
     "                            atomic_fetch_or_explicit(&st_buf[0], EDA_ST_NONFIN, memory_order_relaxed);\n"
     "                        } else {\n"
     "                            if (fgx != 0.0f) {\n"
-    "                                atomic_fetch_add_explicit(&gx_out[c1], fgx, memory_order_relaxed);\n"
-    "                                atomic_fetch_add_explicit(&gx_out[c0], -fgx, memory_order_relaxed);\n"
+    "                                eda_atomic_add_checked(&gx_out[c1], fgx, st_buf);\n"
+    "                                eda_atomic_add_checked(&gx_out[c0], -fgx, st_buf);\n"
     "                            }\n"
     "                            if (fgy != 0.0f) {\n"
-    "                                atomic_fetch_add_explicit(&gy_out[c1], fgy, memory_order_relaxed);\n"
-    "                                atomic_fetch_add_explicit(&gy_out[c0], -fgy, memory_order_relaxed);\n"
+    "                                eda_atomic_add_checked(&gy_out[c1], fgy, st_buf);\n"
+    "                                eda_atomic_add_checked(&gy_out[c0], -fgy, st_buf);\n"
     "                            }\n"
     "                        }\n"
     "                    }\n"
@@ -771,8 +782,8 @@ static NSString *eda_msl_part1(void)
     "                        if (!isfinite(fgx) || !isfinite(fgy)) {\n"
     "                            atomic_fetch_or_explicit(&st_buf[0], EDA_ST_NONFIN, memory_order_relaxed);\n"
     "                        } else {\n"
-    "                            if (fgx != 0.0f) atomic_fetch_add_explicit(&gx_out[c], fgx, memory_order_relaxed);\n"
-    "                            if (fgy != 0.0f) atomic_fetch_add_explicit(&gy_out[c], fgy, memory_order_relaxed);\n"
+    "                            if (fgx != 0.0f) eda_atomic_add_checked(&gx_out[c], fgx, st_buf);\n"
+    "                            if (fgy != 0.0f) eda_atomic_add_checked(&gy_out[c], fgy, st_buf);\n"
     "                        }\n"
     "                    }\n"
     "                }\n"
@@ -856,8 +867,8 @@ static NSString *eda_msl_part1(void)
     "                        if (!isfinite(fgx) || !isfinite(fgy)) {\n"
     "                            atomic_fetch_or_explicit(&st_buf[0], EDA_ST_NONFIN, memory_order_relaxed);\n"
     "                        } else {\n"
-    "                            if (fgx != 0.0f) atomic_fetch_add_explicit(&gx_out[c], fgx, memory_order_relaxed);\n"
-    "                            if (fgy != 0.0f) atomic_fetch_add_explicit(&gy_out[c], fgy, memory_order_relaxed);\n"
+    "                            if (fgx != 0.0f) eda_atomic_add_checked(&gx_out[c], fgx, st_buf);\n"
+    "                            if (fgy != 0.0f) eda_atomic_add_checked(&gy_out[c], fgy, st_buf);\n"
     "                        }\n"
     "                    }\n"
     "                }\n"
@@ -1028,8 +1039,8 @@ static NSString *eda_msl_part1(void)
     "        if (!isfinite(fgx) || !isfinite(fgy)) {\n"
     "            atomic_fetch_or_explicit(&st_buf[0], EDA_ST_NONFIN, memory_order_relaxed);\n"
     "        } else {\n"
-    "            if (fgx != 0.0f) atomic_fetch_add_explicit(&gx_out[c], fgx, memory_order_relaxed);\n"
-    "            if (fgy != 0.0f) atomic_fetch_add_explicit(&gy_out[c], fgy, memory_order_relaxed);\n"
+    "            if (fgx != 0.0f) eda_atomic_add_checked(&gx_out[c], fgx, st_buf);\n"
+    "            if (fgy != 0.0f) eda_atomic_add_checked(&gy_out[c], fgy, st_buf);\n"
     "        }\n"
     "    }\n"
     "}\n"
@@ -1274,7 +1285,7 @@ static NSString *eda_msl_part2(void)
     "    const uint i = tgid * EDA_TG + tid;\n"
     "    if (st_buf[0] == 0u && i < P.n_cells) {\n"
     "        const float x = cx[i], y = cy[i], w = cw[i], h = ch[i];\n"
-    "        a_loc = float2(w * h, 0.0f);\n"
+    "        a_loc = float2((w / P.bx) * (h / P.by), 0.0f);\n"
     "        const float tLx = clamp(x / P.bx, 0.0f, float(P.mx));\n"
     "        const float tRx = clamp((x + w) / P.bx, 0.0f, float(P.mx));\n"
     "        const float tLy = clamp(y / P.by, 0.0f, float(P.my));\n"
@@ -1288,17 +1299,15 @@ static NSString *eda_msl_part2(void)
     "            const int jy1 = min(int(P.my) - 2, int(floor(tRy - 0.5f)));\n"
     "            const uint uy0 = (tLy < 0.5f) ? 0u : uint(jy0);\n"
     "            const uint uy1 = min(P.my - 1u, (tRy > float(P.my) - 0.5f) ? (P.my - 1u) : uint(jy1 + 1));\n"
-    "            const float bin_area = P.bx * P.by;\n"
     "            for (uint v = uy0; v <= uy1; v++) {\n"
     "                float wy = 0.0f, qy = 0.0f;\n"
-    "                hat_bin_wq(tLy, tRy, P.by, P.my, v, wy, qy);\n"
+    "                hat_bin_wq(tLy, tRy, 1.0f, P.my, v, wy, qy);\n"
     "                if (wy == 0.0f) continue;\n"
-    "                const float wys = wy / bin_area;\n"
     "                const uint row_off = v * P.mx;\n"
     "                for (uint u = ux0; u <= ux1; u++) {\n"
     "                    float wx = 0.0f, qx = 0.0f;\n"
-    "                    hat_bin_wq(tLx, tRx, P.bx, P.mx, u, wx, qx);\n"
-    "                    const float add = wys * wx;\n"
+    "                    hat_bin_wq(tLx, tRx, 1.0f, P.mx, u, wx, qx);\n"
+    "                    const float add = wy * wx;\n"
     "                    if (add != 0.0f) {\n"
     "                        atomic_fetch_add_explicit(&rho[row_off + u], add, memory_order_relaxed);\n"
     "                    }\n"
@@ -1350,15 +1359,15 @@ static NSString *eda_msl_part2(void)
     "    for (uint v = tid; v < ny; v += tg_sz) tg_mem[v] = tmp_a[v * P.mx + kx];\n"
     "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
     "    tg_dct2(tg_mem, ny, P.log2_my, tid, tg_sz, tw, bitrev, P.tw_off_y);\n"
-    "    const float sx = tw[P.tw_off_x + kx].w;\n"
-    "    const float lam_x = (4.0f * sx * sx) / (P.bx * P.bx);\n"
-    "    const float by2 = P.by * P.by;\n"
+    "    const float ax = (kx == 0u) ? 0.0f : ((2.0f * tw[P.tw_off_x + kx].w) / P.bx);\n"
     "    for (uint ky = tid; ky < ny; ky += tg_sz) {\n"
     "        float val = 0.0f;\n"
     "        if (!(kx == 0u && ky == 0u)) {\n"
-    "            const float sy = tw[P.tw_off_y + ky].w;\n"
-    "            const float lam = lam_x + (4.0f * sy * sy) / by2;\n"
-    "            val = tg_mem[ky] / lam;\n"
+    "            const float ay = (ky == 0u) ? 0.0f : ((2.0f * tw[P.tw_off_y + ky].w) / P.by);\n"
+    "            const float am = max(ax, ay);\n"
+    "            const float rx = ax / am, ry = ay / am;\n"
+    "            const float denom = rx * rx + ry * ry;\n"
+    "            val = ((tg_mem[ky] / am) / am) / denom;\n"
     "        }\n"
     "        tmp_b[ky * P.mx + kx] = val;\n"
     "    }\n"
@@ -1516,10 +1525,9 @@ static NSString *eda_msl_part2(void)
     "            fe = df_add(fe, sg_e[j]); fo = df_add(fo, sg_o[j]);\n"
     "            fa = df_add(fa, sg_a[j]); fm = max(fm, sg_m[j]);\n"
     "        }\n"
-    "        const float bin_area = P.bx * P.by;\n"
-    "        const float2 e_df = df_mul_f(fe, 0.5f * bin_area);\n"
-    "        const float2 oa_df = df_mul_f(fo, bin_area);\n"
-    "        const float orat = (fa.x > 0.0f) ? df_div(oa_df, fa).x : 0.0f;\n"
+    "        const float2 e_df = df_mul_f(df_mul_f(fe, 0.5f * P.bx), P.by);\n"
+    "        const float2 oa_df = df_mul_f(df_mul_f(fo, P.bx), P.by);\n"
+    "        const float orat = (fa.x > 0.0f) ? df_div(fo, fa).x : 0.0f;\n"
     "        if (!isfinite(e_df.x) || !isfinite(oa_df.x) || !isfinite(orat) || !isfinite(fm)) {\n"
     "            atomic_fetch_or_explicit(&st_buf[0], EDA_ST_NONFIN, memory_order_relaxed);\n"
     "        } else {\n"
@@ -1541,10 +1549,10 @@ static NSString *eda_msl_part2(void)
     "                                  device const float *ey [[buffer(5)]],\n"
     "                                  device float *fx_out [[buffer(6)]],\n"
     "                                  device float *fy_out [[buffer(7)]],\n"
-    "                                  device const uint *st_buf [[buffer(8)]],\n"
+    "                                  device atomic_uint *st_buf [[buffer(8)]],\n"
     "                                  constant DensP &P [[buffer(9)]],\n"
     "                                  uint i [[thread_position_in_grid]]) {\n"
-    "    if (st_buf[0] != 0u || i >= P.n_cells) return;\n"
+    "    if (atomic_load_explicit(&st_buf[0], memory_order_relaxed) != 0u || i >= P.n_cells) return;\n"
     "    const float x = cx[i], y = cy[i], w = cw[i], h = ch[i];\n"
     "    const float tLx = clamp(x / P.bx, 0.0f, float(P.mx));\n"
     "    const float tRx = clamp((x + w) / P.bx, 0.0f, float(P.mx));\n"
@@ -1574,7 +1582,11 @@ static NSString *eda_msl_part2(void)
     "        if (wy != 0.0f) fx = df_add(fx, df_mul_f(rx, wy));\n"
     "        if (qy != 0.0f) fy = df_add(fy, df_mul_f(ry, qy));\n"
     "    }\n"
-    "    fx_out[i] = fx.x; fy_out[i] = fy.x;\n"
+    "    if (!isfinite(fx.x) || !isfinite(fy.x)) {\n"
+    "        atomic_fetch_or_explicit(&st_buf[0], EDA_ST_NONFIN, memory_order_relaxed);\n"
+    "    } else {\n"
+    "        fx_out[i] = fx.x; fy_out[i] = fy.x;\n"
+    "    }\n"
     "}\n"
     "\n"
     "// ---------------- Pillar 3: Single-CB Nesterov ePlace Glue ----------------\n"
@@ -1619,7 +1631,7 @@ static NSString *eda_msl_part2(void)
     "                                 device const float *pgy [[buffer(9)]],\n"
     "                                 device const float *pstate [[buffer(10)]],\n"
     "                                 device float4 *norm_blks [[buffer(11)]],\n"
-    "                                 device const uint *st_buf [[buffer(12)]],\n"
+    "                                 device atomic_uint *st_buf [[buffer(12)]],\n"
     "                                 constant PlaceP &P [[buffer(13)]],\n"
     "                                 uint tgid [[threadgroup_position_in_grid]],\n"
     "                                 uint tid [[thread_index_in_threadgroup]],\n"
@@ -1627,16 +1639,20 @@ static NSString *eda_msl_part2(void)
     "                                 uint sgl [[thread_index_in_simdgroup]]) {\n"
     "    float s_sc = 0.0f, s_sq = 0.0f, y_sc = 0.0f, y_sq = 0.0f;\n"
     "    const uint i = tgid * EDA_TG + tid;\n"
-    "    if (st_buf[0] == 0u && i < P.n_cells) {\n"
+    "    if (atomic_load_explicit(&st_buf[0], memory_order_relaxed) == 0u && i < P.n_cells) {\n"
     "        const float lam = pstate[1];\n"
     "        const float nx = gx[i] - lam * fx[i];\n"
     "        const float ny = gy[i] - lam * fy[i];\n"
-    "        gx[i] = nx; gy[i] = ny;\n"
-    "        if (P.iter > 0u) {\n"
-    "            ssq_add(s_sc, s_sq, ux[i] - pux[i]);\n"
-    "            ssq_add(s_sc, s_sq, uy[i] - puy[i]);\n"
-    "            ssq_add(y_sc, y_sq, nx - pgx[i]);\n"
-    "            ssq_add(y_sc, y_sq, ny - pgy[i]);\n"
+    "        if (!isfinite(nx) || !isfinite(ny)) {\n"
+    "            atomic_fetch_or_explicit(&st_buf[0], EDA_ST_NONFIN, memory_order_relaxed);\n"
+    "        } else {\n"
+    "            gx[i] = nx; gy[i] = ny;\n"
+    "            if (P.iter > 0u) {\n"
+    "                ssq_add(s_sc, s_sq, ux[i] - pux[i]);\n"
+    "                ssq_add(s_sc, s_sq, uy[i] - puy[i]);\n"
+    "                ssq_add(y_sc, y_sq, nx - pgx[i]);\n"
+    "                ssq_add(y_sc, y_sq, ny - pgy[i]);\n"
+    "            }\n"
     "        }\n"
     "    }\n"
     "    if (P.iter > 0u) {\n"
@@ -1736,18 +1752,23 @@ static NSString *eda_msl_part2(void)
     "                                 device const float *cw [[buffer(10)]],\n"
     "                                 device const float *ch [[buffer(11)]],\n"
     "                                 device const float *pstate [[buffer(12)]],\n"
-    "                                 device const uint *st_buf [[buffer(13)]],\n"
+    "                                 device atomic_uint *st_buf [[buffer(13)]],\n"
     "                                 constant PlaceP &P [[buffer(14)]],\n"
     "                                 uint i [[thread_position_in_grid]]) {\n"
-    "    if (st_buf[0] != 0u || i >= P.n_cells) return;\n"
+    "    if (atomic_load_explicit(&st_buf[0], memory_order_relaxed) != 0u || i >= P.n_cells) return;\n"
     "    const float alpha = pstate[2], beta = pstate[3];\n"
     "    const float uxi = ux[i], uyi = uy[i];\n"
     "    const float gxi = gx[i], gyi = gy[i];\n"
     "    pux[i] = uxi; puy[i] = uyi; pgx[i] = gxi; pgy[i] = gyi;\n"
     "    const float xlim = P.die_w - cw[i], ylim = P.die_h - ch[i];\n"
     "    const float vxo = vx[i], vyo = vy[i];\n"
-    "    const float vxn = clamp(uxi - alpha * gxi, 0.0f, xlim);\n"
-    "    const float vyn = clamp(uyi - alpha * gyi, 0.0f, ylim);\n"
+    "    const float rx = uxi - alpha * gxi, ry = uyi - alpha * gyi;\n"
+    "    if (!isfinite(rx) || !isfinite(ry)) {\n"
+    "        atomic_fetch_or_explicit(&st_buf[0], EDA_ST_NONFIN, memory_order_relaxed);\n"
+    "        return;\n"
+    "    }\n"
+    "    const float vxn = clamp(rx, 0.0f, xlim);\n"
+    "    const float vyn = clamp(ry, 0.0f, ylim);\n"
     "    vx[i] = vxn; vy[i] = vyn;\n"
     "    ux[i] = clamp(vxn + beta * (vxn - vxo), 0.0f, xlim);\n"
     "    uy[i] = clamp(vyn + beta * (vyn - vyo), 0.0f, ylim);\n"
@@ -1885,12 +1906,18 @@ static NSString *eda_msl_part3(void)
     "        cur.first = k; cur.last = k;\n"
     "        cur.e = float2(wt, 0.0f);\n"
     "        cur.q = df_mul_f(zi, wt);\n"
+    "        if (!isfinite(cur.q.x) || !isfinite(cur.e.x)) {\n"
+    "            atomic_fetch_or_explicit(&st_buf[0], EDA_ST_NONFIN, memory_order_relaxed);\n"
+    "        }\n"
     "        while (sp > 0u) {\n"
     "            const LegCl prev = my_cl[sp - 1u];\n"
     "            if (!df_ratio_gt(prev.q, prev.e, cur.q, cur.e)) break;\n"
     "            cur.first = prev.first;\n"
     "            cur.e = df_add(prev.e, cur.e);\n"
     "            cur.q = df_add(prev.q, cur.q);\n"
+    "            if (!isfinite(cur.q.x) || !isfinite(cur.e.x)) {\n"
+    "                atomic_fetch_or_explicit(&st_buf[0], EDA_ST_NONFIN, memory_order_relaxed);\n"
+    "            }\n"
     "            sp--;\n"
     "        }\n"
     "        my_cl[sp++] = cur;\n"
@@ -1915,6 +1942,9 @@ static NSString *eda_msl_part3(void)
     "                    cur.first = prev.first;\n"
     "                    cur.e = df_add(prev.e, cur.e);\n"
     "                    cur.q = df_add(prev.q, cur.q);\n"
+    "                    if (!isfinite(cur.q.x) || !isfinite(cur.e.x)) {\n"
+    "                        atomic_fetch_or_explicit(&st_buf[0], EDA_ST_NONFIN, memory_order_relaxed);\n"
+    "                    }\n"
     "                    nL--;\n"
     "                }\n"
     "                dstL[nL++] = cur;\n"
@@ -1937,6 +1967,7 @@ static NSString *eda_msl_part3(void)
     "        }\n"
     "        uint ci = b_lo;\n"
     "        float2 yc = df_div(cl_buf[c0 + ci].q, cl_buf[c0 + ci].e);\n"
+    "        if (!isfinite(yc.x)) atomic_fetch_or_explicit(&st_buf[0], EDA_ST_NONFIN, memory_order_relaxed);\n"
     "        if (df_gt(y_lo, yc)) yc = y_lo;\n"
     "        if (df_gt(yc, y_hi)) yc = y_hi;\n"
     "        float2 pf = tg_off[tid];\n"
@@ -1944,6 +1975,7 @@ static NSString *eda_msl_part3(void)
     "            while (k > cl_buf[c0 + ci].last) {\n"
     "                ci++;\n"
     "                yc = df_div(cl_buf[c0 + ci].q, cl_buf[c0 + ci].e);\n"
+    "                if (!isfinite(yc.x)) atomic_fetch_or_explicit(&st_buf[0], EDA_ST_NONFIN, memory_order_relaxed);\n"
     "                if (df_gt(y_lo, yc)) yc = y_lo;\n"
     "                if (df_gt(yc, y_hi)) yc = y_hi;\n"
     "            }\n"
@@ -2045,6 +2077,10 @@ static NSString *eda_msl_part3(void)
     "        cur.q = df_mul_f(df_sub(float2(x_init[idx], 0.0f), float2(r_xmin, 0.0f)), wt);\n"
     "        cur.w = float2(wi, 0.0f);\n"
     "        cur.xs = xc; cur.pad = 0.0f;\n"
+    "        if (!isfinite(cur.q.x) || !isfinite(xc)) {\n"
+    "            atomic_fetch_or_explicit(&st_buf[0], EDA_ST_NONFIN, memory_order_relaxed);\n"
+    "            row_tot[gid] = float4(0.0f); return;\n"
+    "        }\n"
     "        while (sp > 0u && df_gt(df_add(float2(cl[sp - 1u].xs, 0.0f), cl[sp - 1u].w), float2(cur.xs, 0.0f))) {\n"
     "            const LegSiteCl prev = cl[sp - 1u];\n"
     "            cur.first = prev.first;\n"
@@ -2052,6 +2088,10 @@ static NSString *eda_msl_part3(void)
     "            const float2 nq = df_sub(df_add(prev.q, cur.q), df_mul(cur.e, prev.w));\n"
     "            const float2 nw = df_add(prev.w, cur.w);\n"
     "            const float opt_rel = df_div(nq, ne).x;\n"
+    "            if (!isfinite(opt_rel)) {\n"
+    "                atomic_fetch_or_explicit(&st_buf[0], EDA_ST_NONFIN, memory_order_relaxed);\n"
+    "                row_tot[gid] = float4(0.0f); return;\n"
+    "            }\n"
     "            const float hi_c = r_xmin + floor(df_sub(cap, nw).x / sw) * sw;\n"
     "            const float xs = clamp(r_xmin + floor(opt_rel / sw + 0.5f) * sw, r_xmin, hi_c);\n"
     "            cur.e = ne; cur.q = nq; cur.w = nw; cur.xs = xs;\n"
@@ -3998,17 +4038,23 @@ typedef struct eda_hmerge_job {
     float *gx_dst, *gy_dst;
     const float *gx_src, *gy_src;
     uint32_t n;
+    _Atomic int err;
 } eda_hmerge_job;
 
 static void eda_hmerge_worker(void *ctx, uint32_t idx, uint32_t chunks)
 {
-    const eda_hmerge_job *j = (const eda_hmerge_job *)ctx;
+    eda_hmerge_job *j = (eda_hmerge_job *)ctx;
     const uint32_t lo = (uint32_t)(((uint64_t)j->n * idx) / chunks);
     const uint32_t hi = (uint32_t)(((uint64_t)j->n * (idx + 1u)) / chunks);
+    int bad = 0;
     for (uint32_t i = lo; i < hi; i++) {
-        j->gx_dst[i] += j->gx_src[i];
-        j->gy_dst[i] += j->gy_src[i];
+        const float gx = j->gx_dst[i] + j->gx_src[i];
+        const float gy = j->gy_dst[i] + j->gy_src[i];
+        j->gx_dst[i] = gx;
+        j->gy_dst[i] = gy;
+        if (!isfinite(gx) || !isfinite(gy)) bad = 1;
     }
+    if (bad) atomic_store_explicit(&j->err, BM_ERR_NONFINITE, memory_order_relaxed);
 }
 
 bm_status bm_gpu_eda_hpwl_grad_f32(
@@ -4280,8 +4326,11 @@ bm_status bm_gpu_eda_hpwl_grad_f32(
             if (st == BM_OK) {
                 eda_hmerge_job mj = {(float *)gx_buf.contents,
                                      (float *)gy_buf.contents, ctx->hetero_gx,
-                                     ctx->hetero_gy, desc->n_cells};
+                                     ctx->hetero_gy, desc->n_cells, 0};
+                atomic_init(&mj.err, BM_OK);
                 bm_pool_run(eda_hmerge_worker, &mj, nt, nt);
+                st = (bm_status)atomic_load_explicit(&mj.err,
+                                                     memory_order_relaxed);
                 const double g_hpwl = (double)bits_to_f32(stp[4]) +
                                       (double)bits_to_f32(stp[5]);
                 const double g_sm = (double)bits_to_f32(stp[6]) +
@@ -4290,9 +4339,10 @@ bm_status bm_gpu_eda_hpwl_grad_f32(
                 float *tp = (float *)tot_buf.contents;
                 tp[0] = (float)th;
                 tp[1] = (float)ts;
-                if (!isfinite(tp[0]) || !isfinite(tp[1])) {
+                if (st == BM_OK && (!isfinite(tp[0]) || !isfinite(tp[1]))) {
                     st = BM_ERR_NONFINITE;
-                } else {
+                }
+                if (st == BM_OK) {
                     const uint64_t wall_ns = bm_cpu_now_ns() - tw0;
                     hetero_record_split(ctx, EDA_OP_HPWL, key, (double)work,
                                         split, desc->n_nets, (uint64_t)gns,

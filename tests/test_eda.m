@@ -3422,6 +3422,312 @@ static void test_hw_tsan_stress(id<MTLDevice> dev, id<MTLCommandQueue> q)
     bm_gpu_eda_free(het);
 }
 
+static void test_cpu_audit_hardening(void)
+{
+    // 1. STA helper pointer overlap checks
+    {
+        uint32_t in_ptr[4] = {0u, 0u, 1u, 2u};
+        uint32_t in_src[2] = {0u, 1u};
+        uint32_t out_ptr[4], out_dst[2], out_eid[2];
+        CHECK(bm_eda_sta_build_rev_csr(3u, 2u, in_ptr, in_src, in_ptr, out_dst,
+                                       out_eid) == BM_ERR_ARG,
+              "sta_build_rev_csr overlap out_ptr==in_ptr");
+        CHECK(bm_eda_sta_build_rev_csr(3u, 2u, in_ptr, in_src, out_ptr, in_src,
+                                       out_eid) == BM_ERR_ARG,
+              "sta_build_rev_csr overlap out_dst==in_src");
+        uint32_t nl = 0u, lp[4], lpin[3];
+        CHECK(bm_eda_sta_toposort_levels(3u, 2u, in_ptr, in_src, &nl, in_ptr,
+                                         lpin) == BM_ERR_ARG,
+              "sta_toposort_levels overlap level_ptr==in_ptr");
+        CHECK(bm_eda_sta_toposort_levels(3u, 2u, in_ptr, in_src, &nl, lp,
+                                         in_src) == BM_ERR_ARG,
+              "sta_toposort_levels overlap level_pins==in_src");
+    }
+
+    // 2. HPWL accumulated gradient overflow (finite w_hpwl, +Inf sum on grad_x)
+    {
+        uint32_t np[5] = {0u, 2u, 4u, 6u, 8u};
+        uint32_t pc[8] = {0u, 1u, 0u, 1u, 0u, 1u, 0u, 1u};
+        float nw[4] = {1.5e38f, 1.5e38f, 1.5e38f, 1.5e38f};
+        float cx[2] = {0.0f, 1.0e-4f}, cy[2] = {0.0f, 0.0f};
+        float gx[2], gy[2], tot[2];
+        bm_eda_hpwl_desc hd = {2u, 4u, 8u, BM_EDA_WL_WA, 1.0e-6f, 0u};
+        bm_eda_params p1 = {1u, 0u}, p4 = {4u, 0u};
+        CHECK(bm_cpu_eda_hpwl_grad_f32(&hd, np, pc, NULL, NULL, nw, cx, cy, gx,
+                                       gy, NULL, NULL, tot, &p1, NULL) ==
+                  BM_ERR_NONFINITE,
+              "cpu hpwl accum grad overflow 1T");
+        CHECK(bm_cpu_eda_hpwl_grad_f32(&hd, np, pc, NULL, NULL, nw, cx, cy, gx,
+                                       gy, NULL, NULL, tot, &p4, NULL) ==
+                  BM_ERR_NONFINITE,
+              "cpu hpwl accum grad overflow 4T");
+    }
+
+    // 3. Density extreme tiny die (die_w = die_h = 1e-19f: bx*by & bx^2 FTZ)
+    {
+        const float die = 1.0e-19f;
+        float cx[4] = {0.1f * die, 0.3f * die, 0.5f * die, 0.7f * die};
+        float cy[4] = {0.1f * die, 0.2f * die, 0.6f * die, 0.7f * die};
+        float cw[4] = {0.2f * die, 0.2f * die, 0.2f * die, 0.2f * die};
+        float ch[4] = {0.2f * die, 0.2f * die, 0.2f * die, 0.2f * die};
+        float rho[64], phi[64], ex[64], ey[64], fx[4], fy[4], tot[4];
+        bm_eda_density_desc dd = {4u, 8u, 8u, die, die, 0.1f, 0u};
+        CHECK_OK(bm_cpu_eda_density_efield_f32(&dd, cx, cy, cw, ch, NULL, rho,
+                                               phi, ex, ey, fx, fy, tot, NULL,
+                                               NULL),
+                 "cpu tiny-die density");
+        double rho_sum = 0.0;
+        for (int k = 0; k < 64; k++) {
+            CHECK(isfinite(rho[k]) && isfinite(phi[k]) && isfinite(ex[k]) &&
+                      isfinite(ey[k]),
+                  "cpu tiny-die bin %d finite", k);
+            rho_sum += (double)rho[k];
+        }
+        // Expected sum(rho) = 4 * (0.2*die)^2 / (die/8)^2 = 4 * 0.04 * 64 = 10.24
+        CHECK(fabs(rho_sum - 10.24) < 1e-3, "cpu tiny-die rho conservation (%g)",
+              rho_sum);
+        CHECK(isfinite(tot[0]) && isfinite(tot[1]) && isfinite(tot[2]) &&
+                  tot[2] > 0.0f && isfinite(tot[3]),
+              "cpu tiny-die totals finite (%g,%g,%g,%g)", (double)tot[0],
+              (double)tot[1], (double)tot[2], (double)tot[3]);
+    }
+
+    // 4. Nesterov place_step combined-gradient overflow returns BM_ERR_NONFINITE
+    {
+        uint32_t np[3] = {0u, 2u, 4u};
+        uint32_t pc[4] = {0u, 1u, 1u, 2u};
+        float cx[4] = {1.0f, 1.2f, 1.4f, 1.6f};
+        float cy[4] = {1.0f, 1.1f, 1.2f, 1.3f};
+        float cw[4] = {4.0f, 4.0f, 4.0f, 4.0f};
+        float ch[4] = {4.0f, 4.0f, 4.0f, 4.0f};
+        float xo[4], yo[4], met[4];
+        bm_eda_place_desc pd = {4u, 2u, 4u, 8u, 8u, 2u, BM_EDA_WL_WA,
+                                16.0f, 16.0f, 1.0f, 0.5f, 3.0e38f, 1.0f,
+                                0.1f, 0.01f, 1.0f, 0u};
+        CHECK(bm_cpu_eda_place_step_f32(&pd, np, pc, NULL, NULL, NULL, cx, cy,
+                                        cw, ch, NULL, xo, yo, met, NULL,
+                                        NULL) == BM_ERR_NONFINITE,
+              "cpu place_step combined-grad overflow");
+    }
+
+    // 5. Abacus tiny-weight/coord PAVA merging + huge-weight overflow
+    {
+        uint32_t rp[2] = {0u, 8u};
+        const float sc = 1.0e-20f;
+        float xi[8] = {5.0f * sc, 2.0f * sc, 2.0f * sc, 1.0f * sc,
+                       6.0f * sc, 4.0f * sc, 4.0f * sc, 3.0f * sc};
+        float cw[8] = {1.0f * sc, 1.0f * sc, 1.0f * sc, 1.0f * sc,
+                       1.0f * sc, 1.0f * sc, 1.0f * sc, 1.0f * sc};
+        float wt[8] = {1.0e-20f, 2.0e-20f, 1.5e-20f, 3.0e-20f,
+                       1.0e-20f, 2.5e-20f, 1.0e-20f, 2.0e-20f};
+        float xo[8], tot[3];
+        bm_eda_legalize_desc ld = {1u, 8u, 0.0f, 12.0f * sc, 0.0f, 0u};
+        CHECK_OK(bm_cpu_eda_legalize_rows_f32(&ld, rp, NULL, xi, cw, wt, xo,
+                                              tot, NULL, NULL),
+                 "cpu abacus tiny-weight PAVA");
+        for (int k = 1; k < 8; k++) {
+            CHECK(xo[k] >= xo[k - 1] + cw[k - 1],
+                  "cpu tiny-weight zero overlap k=%d", k);
+        }
+    }
+}
+
+static void test_hw_audit_hardening(id<MTLDevice> dev, id<MTLCommandQueue> q)
+{
+    bm_gpu_eda *gpu = NULL, *het = NULL;
+    CHECK_OK(bm_gpu_eda_create((__bridge void *)dev, (__bridge void *)q,
+                               BM_EDA_GPU, &gpu, NULL, 0u),
+             "hw audit gpu");
+    CHECK_OK(bm_gpu_eda_create((__bridge void *)dev, (__bridge void *)q,
+                               BM_EDA_HETERO, &het, NULL, 0u),
+             "hw audit het");
+    CHECK_OK(bm_gpu_eda_set_split(het, 0.5f), "hw audit split");
+
+    // 1. HETERO HPWL NONFINITE > RANGE on CPU slice (negative net_weight + NaN cell)
+    {
+        const uint32_t nn = 64u, nc = 128u, npins = 128u;
+        uint32_t np[65], pc[128];
+        float nw[64], cx[128], cy[128];
+        for (uint32_t e = 0u; e <= nn; e++) np[e] = 2u * e;
+        for (uint32_t e = 0u; e < nn; e++) {
+            pc[2u * e] = 2u * e;
+            pc[2u * e + 1u] = 2u * e + 1u;
+            nw[e] = 1.0f;
+        }
+        for (uint32_t c = 0u; c < nc; c++) {
+            cx[c] = (float)c;
+            cy[c] = (float)c * 0.5f;
+        }
+        nw[40] = -1.0f; // RANGE in CPU slice
+        cx[90] = NAN;   // NONFINITE in CPU slice (net 45)
+        bm_eda_hpwl_desc hd = {nc, nn, npins, BM_EDA_WL_WA, 1.0f, 0u};
+        id<MTLBuffer> bnp = hw_sh_copy(dev, np, sizeof np);
+        id<MTLBuffer> bpc = hw_sh_copy(dev, pc, sizeof pc);
+        id<MTLBuffer> bnw = hw_sh_copy(dev, nw, sizeof nw);
+        id<MTLBuffer> bcx = hw_sh_copy(dev, cx, sizeof cx);
+        id<MTLBuffer> bcy = hw_sh_copy(dev, cy, sizeof cy);
+        id<MTLBuffer> bgx = hw_sh(dev, sizeof cx), bgy = hw_sh(dev, sizeof cy);
+        id<MTLBuffer> btot = hw_sh(dev, 8u);
+        CHECK(bm_gpu_eda_hpwl_grad_f32(
+                  het, &hd, (__bridge void *)bnp, (__bridge void *)bpc, NULL,
+                  NULL, (__bridge void *)bnw, (__bridge void *)bcx,
+                  (__bridge void *)bcy, (__bridge void *)bgx,
+                  (__bridge void *)bgy, NULL, NULL, (__bridge void *)btot,
+                  NULL, NULL) == BM_ERR_NONFINITE,
+              "hetero hpwl cpu-slice NONFINITE > RANGE");
+    }
+
+    // 2. GPU, HETERO, and _encode HPWL accumulated gradient overflow
+    {
+        const uint32_t nn = 64u, nc = 4u, npins = 128u;
+        uint32_t np[65], pc[128];
+        float nw[64], cx[4] = {0.0f, 1.0e-4f, 0.0f, 1.0e-4f};
+        float cy[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        for (uint32_t e = 0u; e <= nn; e++) np[e] = 2u * e;
+        for (uint32_t e = 0u; e < nn; e++) {
+            pc[2u * e] = 0u;
+            pc[2u * e + 1u] = 1u;
+            nw[e] = (e == 0u || e == 1u || e == 40u || e == 41u) ? 1.5e38f : 1.0f;
+        }
+        bm_eda_hpwl_desc hd = {nc, nn, npins, BM_EDA_WL_WA, 1.0e-6f, 0u};
+        id<MTLBuffer> bnp = hw_sh_copy(dev, np, sizeof np);
+        id<MTLBuffer> bpc = hw_sh_copy(dev, pc, sizeof pc);
+        id<MTLBuffer> bnw = hw_sh_copy(dev, nw, sizeof nw);
+        id<MTLBuffer> bcx = hw_sh_copy(dev, cx, sizeof cx);
+        id<MTLBuffer> bcy = hw_sh_copy(dev, cy, sizeof cy);
+        id<MTLBuffer> bgx = hw_sh(dev, sizeof cx), bgy = hw_sh(dev, sizeof cy);
+        id<MTLBuffer> btot = hw_sh(dev, 8u), bsum = hw_sh(dev, 16u);
+        CHECK(bm_gpu_eda_hpwl_grad_f32(
+                  gpu, &hd, (__bridge void *)bnp, (__bridge void *)bpc, NULL,
+                  NULL, (__bridge void *)bnw, (__bridge void *)bcx,
+                  (__bridge void *)bcy, (__bridge void *)bgx,
+                  (__bridge void *)bgy, NULL, NULL, (__bridge void *)btot,
+                  NULL, NULL) == BM_ERR_NONFINITE,
+              "gpu hpwl accum grad overflow");
+        // Split 0.5: GPU sums 2*1.5e38 = 3e38 (finite), CPU sums 3e38 (finite),
+        // HETERO merge sums 6e38 -> +Inf -> must return BM_ERR_NONFINITE!
+        CHECK(bm_gpu_eda_hpwl_grad_f32(
+                  het, &hd, (__bridge void *)bnp, (__bridge void *)bpc, NULL,
+                  NULL, (__bridge void *)bnw, (__bridge void *)bcx,
+                  (__bridge void *)bcy, (__bridge void *)bgx,
+                  (__bridge void *)bgy, NULL, NULL, (__bridge void *)btot,
+                  NULL, NULL) == BM_ERR_NONFINITE,
+              "hetero hpwl cross-half merged grad overflow");
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+        CHECK_OK(bm_gpu_eda_hpwl_grad_f32_encode(
+                     gpu, (__bridge void *)cb, &hd, (__bridge void *)bnp, 0u,
+                     (__bridge void *)bpc, 0u, NULL, 0u, NULL, 0u,
+                     (__bridge void *)bnw, 0u, (__bridge void *)bcx, 0u,
+                     (__bridge void *)bcy, 0u, (__bridge void *)bgx, 0u,
+                     (__bridge void *)bgy, 0u, NULL, 0u, NULL, 0u,
+                     (__bridge void *)btot, 0u, (__bridge void *)bsum, 0u),
+                 "encode hpwl accum grad overflow");
+        [cb commit];
+        [cb waitUntilCompleted];
+        CHECK(((const float *)bsum.contents)[3] == 1.0f,
+              "encode hpwl accum grad overflow summary status (%g)",
+              (double)((const float *)bsum.contents)[3]);
+    }
+
+    // 3. GPU Density extreme tiny die (Apple G16 FTZ regression: die = 1e-19f)
+    {
+        const float die = 1.0e-19f;
+        float cx[4] = {0.1f * die, 0.3f * die, 0.5f * die, 0.7f * die};
+        float cy[4] = {0.1f * die, 0.2f * die, 0.6f * die, 0.7f * die};
+        float cw[4] = {0.2f * die, 0.2f * die, 0.2f * die, 0.2f * die};
+        float ch[4] = {0.2f * die, 0.2f * die, 0.2f * die, 0.2f * die};
+        float r_rho[64], r_phi[64], r_ex[64], r_ey[64], r_fx[4], r_fy[4], r_tot[4];
+        bm_eda_density_desc dd = {4u, 8u, 8u, die, die, 0.1f, 0u};
+        CHECK_OK(bm_cpu_eda_density_efield_f32(&dd, cx, cy, cw, ch, NULL, r_rho,
+                                               r_phi, r_ex, r_ey, r_fx, r_fy,
+                                               r_tot, NULL, NULL),
+                 "hw tiny-die cpu ref");
+        id<MTLBuffer> bcx = hw_sh_copy(dev, cx, sizeof cx);
+        id<MTLBuffer> bcy = hw_sh_copy(dev, cy, sizeof cy);
+        id<MTLBuffer> bcw = hw_sh_copy(dev, cw, sizeof cw);
+        id<MTLBuffer> bch = hw_sh_copy(dev, ch, sizeof ch);
+        id<MTLBuffer> brho = hw_sh(dev, sizeof r_rho);
+        id<MTLBuffer> bphi = hw_sh(dev, sizeof r_phi);
+        id<MTLBuffer> bex = hw_sh(dev, sizeof r_ex), bey = hw_sh(dev, sizeof r_ey);
+        id<MTLBuffer> bfx = hw_sh(dev, sizeof r_fx), bfy = hw_sh(dev, sizeof r_fy);
+        id<MTLBuffer> btot = hw_sh(dev, sizeof r_tot);
+        CHECK_OK(bm_gpu_eda_density_efield_f32(
+                     gpu, &dd, (__bridge void *)bcx, (__bridge void *)bcy,
+                     (__bridge void *)bcw, (__bridge void *)bch, NULL,
+                     (__bridge void *)brho, (__bridge void *)bphi,
+                     (__bridge void *)bex, (__bridge void *)bey,
+                     (__bridge void *)bfx, (__bridge void *)bfy,
+                     (__bridge void *)btot, NULL, NULL),
+                 "gpu tiny-die density FTZ");
+        CHECK(rel_l2_f32((const float *)brho.contents, r_rho, 64u) < 1e-5,
+              "gpu tiny-die rho parity");
+        const float *gt = (const float *)btot.contents;
+        CHECK(isfinite(gt[0]) && isfinite(gt[1]) && isfinite(gt[2]) &&
+                  fabsf(gt[2] - r_tot[2]) < 1e-4f,
+              "gpu tiny-die ovf_ratio parity (%g vs %g)", (double)gt[2],
+              (double)r_tot[2]);
+    }
+
+    // 4. GPU Nesterov place_step combined-gradient overflow parity (no clamp(NaN)->0)
+    {
+        uint32_t np[3] = {0u, 2u, 4u}, pc[4] = {0u, 1u, 1u, 2u};
+        float cx[4] = {1.0f, 1.2f, 1.4f, 1.6f};
+        float cy[4] = {1.0f, 1.1f, 1.2f, 1.3f};
+        float cw[4] = {4.0f, 4.0f, 4.0f, 4.0f};
+        float ch[4] = {4.0f, 4.0f, 4.0f, 4.0f};
+        bm_eda_place_desc pd = {4u, 2u, 4u, 8u, 8u, 2u, BM_EDA_WL_WA,
+                                16.0f, 16.0f, 1.0f, 0.5f, 3.0e38f, 1.0f,
+                                0.1f, 0.01f, 1.0f, 0u};
+        id<MTLBuffer> bnp = hw_sh_copy(dev, np, sizeof np);
+        id<MTLBuffer> bpc = hw_sh_copy(dev, pc, sizeof pc);
+        id<MTLBuffer> bcx = hw_sh_copy(dev, cx, sizeof cx);
+        id<MTLBuffer> bcy = hw_sh_copy(dev, cy, sizeof cy);
+        id<MTLBuffer> bcw = hw_sh_copy(dev, cw, sizeof cw);
+        id<MTLBuffer> bch = hw_sh_copy(dev, ch, sizeof ch);
+        id<MTLBuffer> bxo = hw_sh(dev, sizeof cx), byo = hw_sh(dev, sizeof cy);
+        id<MTLBuffer> bmet = hw_sh(dev, 16u);
+        CHECK(bm_gpu_eda_place_step_f32(
+                  gpu, &pd, (__bridge void *)bnp, (__bridge void *)bpc, NULL,
+                  NULL, NULL, (__bridge void *)bcx, (__bridge void *)bcy,
+                  (__bridge void *)bcw, (__bridge void *)bch, NULL,
+                  (__bridge void *)bxo, (__bridge void *)byo,
+                  (__bridge void *)bmet, NULL, NULL) == BM_ERR_NONFINITE,
+              "gpu place_step combined-grad overflow");
+    }
+
+    // 5. GPU Abacus df_ratio_gt Apple G16 FTZ regression (small weights 1e-20f)
+    {
+        uint32_t rp[2] = {0u, 8u};
+        const float sc = 1.0e-20f;
+        float xi[8] = {5.0f * sc, 2.0f * sc, 2.0f * sc, 1.0f * sc,
+                       6.0f * sc, 4.0f * sc, 4.0f * sc, 3.0f * sc};
+        float cw[8] = {1.0f * sc, 1.0f * sc, 1.0f * sc, 1.0f * sc,
+                       1.0f * sc, 1.0f * sc, 1.0f * sc, 1.0f * sc};
+        float wt[8] = {1.0e-20f, 2.0e-20f, 1.5e-20f, 3.0e-20f,
+                       1.0e-20f, 2.5e-20f, 1.0e-20f, 2.0e-20f};
+        float r_xo[8], r_tot[3];
+        bm_eda_legalize_desc ld = {1u, 8u, 0.0f, 12.0f * sc, 0.0f, 0u};
+        CHECK_OK(bm_cpu_eda_legalize_rows_f32(&ld, rp, NULL, xi, cw, wt, r_xo,
+                                              r_tot, NULL, NULL),
+                 "hw abacus tiny-weight cpu ref");
+        id<MTLBuffer> brp = hw_sh_copy(dev, rp, sizeof rp);
+        id<MTLBuffer> bxi = hw_sh_copy(dev, xi, sizeof xi);
+        id<MTLBuffer> bcw = hw_sh_copy(dev, cw, sizeof cw);
+        id<MTLBuffer> bwt = hw_sh_copy(dev, wt, sizeof wt);
+        id<MTLBuffer> bxo = hw_sh(dev, sizeof xi), btot = hw_sh(dev, 16u);
+        CHECK_OK(bm_gpu_eda_legalize_rows_f32(
+                     gpu, &ld, (__bridge void *)brp, NULL, (__bridge void *)bxi,
+                     (__bridge void *)bcw, (__bridge void *)bwt,
+                     (__bridge void *)bxo, (__bridge void *)btot, NULL, NULL),
+                 "gpu abacus tiny-weight PAVA FTZ");
+        CHECK(rel_l2_f32((const float *)bxo.contents, r_xo, 8u) < 1e-5,
+              "gpu abacus tiny-weight PAVA exact parity");
+    }
+
+    bm_gpu_eda_free(gpu);
+    bm_gpu_eda_free(het);
+}
+
 static void run_hw_tests(void)
 {
     @autoreleasepool {
@@ -3448,6 +3754,7 @@ static void run_hw_tests(void)
         test_hw_hetero_splits_and_recal_66(dev, q);
         test_hw_single_cb_encode_and_inflight(dev, q);
         test_hw_tsan_stress(dev, q);
+        test_hw_audit_hardening(dev, q);
     }
 }
 
@@ -3464,6 +3771,7 @@ int main(int argc, char **argv)
         test_cpu_pillar5_sta_propagate();
         test_cpu_pillar6_global_route();
         test_cpu_tsan_stress();
+        test_cpu_audit_hardening();
     }
     const int f = atomic_load(&g_failures);
     const int p = atomic_load(&g_pass);
