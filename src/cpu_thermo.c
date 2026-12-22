@@ -2031,6 +2031,17 @@ static TH_NOINLINE void reactor_worker(void *vctx, uint32_t tid)
 
             for (uint32_t i = 0u; i < M; i++) y_tmp[i] = y_st[i] + h * k1[i];
             if (y_tmp[K] < 50.0) y_tmp[K] = 50.0;
+            if (y_tmp[K] > 6000.0) y_tmp[K] = 6000.0;
+            double yt_sum = 0.0;
+            for (uint32_t k = 0u; k < K; k++) {
+                if (y_tmp[k] < 0.0) y_tmp[k] = 0.0;
+                yt_sum += y_tmp[k];
+            }
+            if (!(yt_sum > 1e-12)) {
+                for (uint32_t k = 0u; k < K; k++) y_tmp[k] = y_st[k];
+            } else {
+                for (uint32_t k = 0u; k < K; k++) y_tmp[k] /= yt_sum;
+            }
             reactor_eval_rhs_jac(K, R, job->nasa7, job->mw, job->rxns,
                                  job->p_ref, const_v, P_or_rho0, y_tmp, f1,
                                  NULL);
@@ -2063,6 +2074,7 @@ static TH_NOINLINE void reactor_worker(void *vctx, uint32_t tid)
             }
             y_st[K] += dT_step;
             if (y_st[K] < 50.0) y_st[K] = 50.0;
+            if (y_st[K] > 6000.0) y_st[K] = 6000.0;
 
             // Exact First-Law enthalpy / internal-energy Newton polish on T
             for (int it = 0; it < 3; it++) {
@@ -2678,10 +2690,26 @@ static TH_NOINLINE void gibbs_worker(void *vctx, uint32_t tid)
 
     double b_val[BM_THERMO_MAX_ELEMS];
     uint8_t sp_act[BM_THERMO_MAX_SPECIES];
+    uint8_t sp_ne[BM_THERMO_MAX_SPECIES];
+    uint8_t sp_ei[BM_THERMO_MAX_SPECIES][BM_THERMO_MAX_ELEMS];
+    double sp_ev[BM_THERMO_MAX_SPECIES][BM_THERMO_MAX_ELEMS];
+    for (uint32_t k = 0u; k < K; k++) {
+        uint8_t ne = 0u;
+        for (uint32_t e = 0u; e < E; e++) {
+            float aek = job->elem_mat[(size_t)e * K + k];
+            if (aek > 0.0f) {
+                sp_ei[k][ne] = (uint8_t)e;
+                sp_ev[k][ne] = (double)aek;
+                ne++;
+            }
+        }
+        sp_ne[k] = ne;
+    }
     double ln_n[BM_THERMO_MAX_SPECIES], n_sp[BM_THERMO_MAX_SPECIES];
     double g0_rt[BM_THERMO_MAX_SPECIES], h0_rt[BM_THERMO_MAX_SPECIES];
     double cp0_r[BM_THERMO_MAX_SPECIES], mu_hat[BM_THERMO_MAX_SPECIES];
     double dln_n[BM_THERMO_MAX_SPECIES];
+    double re_v[BM_THERMO_MAX_ELEMS], rmu_v[BM_THERMO_MAX_ELEMS], rh_v[BM_THERMO_MAX_ELEMS];
     double mat[(BM_THERMO_MAX_ELEMS + 2u) * (BM_THERMO_MAX_ELEMS + 2u)];
     double rhs[BM_THERMO_MAX_ELEMS + 2u], sol[BM_THERMO_MAX_ELEMS + 2u];
     uint32_t piv[BM_THERMO_MAX_ELEMS + 2u];
@@ -2722,8 +2750,9 @@ static TH_NOINLINE void gibbs_worker(void *vctx, uint32_t tid)
         uint32_t n_act = 0u;
         for (uint32_t k = 0u; k < K; k++) {
             int ok = 1;
-            for (uint32_t e = 0u; e < E; e++) {
-                if (b_val[e] == 0.0 && job->elem_mat[(size_t)e * K + k] > 0.0f) {
+            const uint8_t ne = sp_ne[k];
+            for (uint8_t ii = 0u; ii < ne; ii++) {
+                if (b_val[sp_ei[k][ii]] == 0.0) {
                     ok = 0;
                     break;
                 }
@@ -2772,6 +2801,13 @@ static TH_NOINLINE void gibbs_worker(void *vctx, uint32_t tid)
                 }
             }
 
+            // Sparse outer-k assembly of symmetric (E+1)x(E+1) or (E+2)x(E+2) Newton matrix
+            memset(mat, 0, (size_t)M * M * sizeof(double));
+            for (uint32_t e = 0u; e < E; e++) {
+                re_v[e] = 0.0;
+                rmu_v[e] = 0.0;
+                rh_v[e] = 0.0;
+            }
             double sum_n = 0.0, sum_n_mu = 0.0, sum_n_h = 0.0;
             double sum_n_h_mu = 0.0, sum_n_cph2 = 0.0;
             for (uint32_t k = 0u; k < K; k++) {
@@ -2784,52 +2820,45 @@ static TH_NOINLINE void gibbs_worker(void *vctx, uint32_t tid)
                 double nk = n_sp[k];
                 sum_n += nk;
                 sum_n_mu += nk * mk;
+                double hk = 0.0;
                 if (hp_mode) {
-                    double hk = h0_rt[k];
+                    hk = h0_rt[k];
                     sum_n_h += nk * hk;
                     sum_n_h_mu += nk * hk * mk;
                     sum_n_cph2 += nk * (cp0_r[k] + hk * hk);
                 }
+                const uint8_t ne = sp_ne[k];
+                for (uint8_t i = 0u; i < ne; i++) {
+                    uint32_t ei = sp_ei[k][i];
+                    double ai = sp_ev[k][i];
+                    double an = ai * nk;
+                    re_v[ei] += an;
+                    rmu_v[ei] += an * mk;
+                    if (hp_mode) rh_v[ei] += an * hk;
+                    mat[(size_t)ei * M + ei] += an * ai;
+                    for (uint8_t j = i + 1u; j < ne; j++) {
+                        uint32_t ej = sp_ei[k][j];
+                        mat[(size_t)ei * M + ej] += an * sp_ev[k][j];
+                    }
+                }
             }
-
-            // Assemble symmetric (E+1)x(E+1) or (E+2)x(E+2) NASA CEA Newton matrix
-            memset(mat, 0, (size_t)M * M * sizeof(double));
             double diag_tr = 0.0;
             for (uint32_t e = 0u; e < E; e++) {
-                const float *ae = job->elem_mat + (size_t)e * K;
                 if (b_val[e] == 0.0) {
                     mat[(size_t)e * M + e] = 1.0;
                     rhs[e] = 0.0;
                     continue;
                 }
-                double re = 0.0, r_mu = 0.0, r_h = 0.0;
-                for (uint32_t k = 0u; k < K; k++) {
-                    if (!sp_act[k]) continue;
-                    double aek = (double)ae[k];
-                    if (aek == 0.0) continue;
-                    double an = aek * n_sp[k];
-                    re += an;
-                    r_mu += an * mu_hat[k];
-                    if (hp_mode) r_h += an * h0_rt[k];
-                }
-                for (uint32_t f = e; f < E; f++) {
-                    if (b_val[f] == 0.0) continue;
-                    const float *af = job->elem_mat + (size_t)f * K;
-                    double sef = 0.0;
-                    for (uint32_t k = 0u; k < K; k++) {
-                        if (!sp_act[k]) continue;
-                        sef += (double)ae[k] * (double)af[k] * n_sp[k];
-                    }
-                    mat[(size_t)e * M + f] = sef;
-                    mat[(size_t)f * M + e] = sef;
+                for (uint32_t f = e + 1u; f < E; f++) {
+                    mat[(size_t)f * M + e] = mat[(size_t)e * M + f];
                 }
                 diag_tr += mat[(size_t)e * M + e];
-                mat[(size_t)e * M + E] = re;
-                mat[(size_t)E * M + e] = re;
-                rhs[e] = b_val[e] - re + r_mu;
+                mat[(size_t)e * M + E] = re_v[e];
+                mat[(size_t)E * M + e] = re_v[e];
+                rhs[e] = b_val[e] - re_v[e] + rmu_v[e];
                 if (hp_mode) {
-                    mat[(size_t)e * M + (E + 1u)] = r_h;
-                    mat[(size_t)(E + 1u) * M + e] = r_h;
+                    mat[(size_t)e * M + (E + 1u)] = rh_v[e];
+                    mat[(size_t)(E + 1u) * M + e] = rh_v[e];
                 }
             }
             mat[(size_t)E * M + E] = sum_n - n_tot;
@@ -2844,7 +2873,6 @@ static TH_NOINLINE void gibbs_worker(void *vctx, uint32_t tid)
             // Tiny Tikhonov safeguard only if matrix is nearly rank-deficient
             double eps_reg = 1e-18 * (diag_tr / (double)E + 1.0);
             if (!lu_factor_small(M, mat, piv)) {
-                // Re-assemble with tiny diagonal regularization
                 for (uint32_t i = 0u; i < M; i++) mat[(size_t)i * M + i] += eps_reg;
                 if (!lu_factor_small(M, mat, piv)) {
                     loc_flags |= TH_ST_RANGE;
@@ -2868,8 +2896,9 @@ static TH_NOINLINE void gibbs_worker(void *vctx, uint32_t tid)
                     continue;
                 }
                 double pi_dot = 0.0;
-                for (uint32_t e = 0u; e < E; e++) {
-                    pi_dot += (double)job->elem_mat[(size_t)e * K + k] * sol[e];
+                const uint8_t ne = sp_ne[k];
+                for (uint8_t i = 0u; i < ne; i++) {
+                    pi_dot += sp_ev[k][i] * sol[sp_ei[k][i]];
                 }
                 double dk = pi_dot + dln_ntot +
                             (hp_mode ? h0_rt[k] * dln_T : 0.0) - mu_hat[k];
@@ -2891,16 +2920,11 @@ static TH_NOINLINE void gibbs_worker(void *vctx, uint32_t tid)
                 }
             }
 
-            // Check convergence before step
+            // Check convergence before step (reuse already-accumulated re_v)
             double max_eb = 0.0;
             for (uint32_t e = 0u; e < E; e++) {
                 if (b_val[e] == 0.0) continue;
-                double re = 0.0;
-                const float *ae = job->elem_mat + (size_t)e * K;
-                for (uint32_t k = 0u; k < K; k++) {
-                    if (sp_act[k]) re += (double)ae[k] * n_sp[k];
-                }
-                double err = fabs(re - b_val[e]) / (b_max + 1e-12);
+                double err = fabs(re_v[e] - b_val[e]) / (b_max + 1e-12);
                 if (err > max_eb) max_eb = err;
             }
             double mole_err = fabs(sum_n - n_tot) / (n_tot + 1e-30);
@@ -3125,7 +3149,7 @@ bm_status bm_cpu_thermo_gibbs_eq_f32(
 static int lu_factor_f32_neon(uint32_t N, float *A, uint32_t *piv)
 {
     for (uint32_t i = 0u; i < N; i++) piv[i] = i;
-    const uint32_t BP = 16u;
+    const uint32_t BP = 32u;
     for (uint32_t k0 = 0u; k0 < N; k0 += BP) {
         uint32_t kb = (k0 + BP <= N) ? BP : (N - k0);
         uint32_t k1 = k0 + kb;
@@ -3160,15 +3184,18 @@ static int lu_factor_f32_neon(uint32_t N, float *A, uint32_t *piv)
                     rp[j] = t;
                 }
             }
-            float akk = A[(size_t)k * N + k];
+            float inv_akk = 1.0f / A[(size_t)k * N + k];
             float *rk = A + (size_t)k * N;
             for (uint32_t i = k + 1u; i < N; i++) {
                 float *ri = A + (size_t)i * N;
-                float fac = ri[k] / akk;
+                float fac = ri[k] * inv_akk;
                 ri[k] = fac;
-                for (uint32_t j = k + 1u; j < k1; j++) {
-                    ri[j] -= fac * rk[j];
+                uint32_t j = k + 1u;
+                float32x4_t vf = vdupq_n_f32(fac);
+                for (; j + 4u <= k1; j += 4u) {
+                    vst1q_f32(ri + j, vfmsq_f32(vld1q_f32(ri + j), vf, vld1q_f32(rk + j)));
                 }
+                for (; j < k1; j++) ri[j] -= fac * rk[j];
             }
         }
         if (k1 >= N) break;
@@ -3180,22 +3207,19 @@ static int lu_factor_f32_neon(uint32_t N, float *A, uint32_t *piv)
                 const float *rk = A + (size_t)kk * N;
                 float32x4_t vf = vdupq_n_f32(fac);
                 uint32_t j = k1;
-                for (; j + 8u <= N; j += 8u) {
-                    float32x4_t c0 = vld1q_f32(ri + j);
-                    float32x4_t c1 = vld1q_f32(ri + j + 4u);
-                    c0 = vfmsq_f32(c0, vf, vld1q_f32(rk + j));
-                    c1 = vfmsq_f32(c1, vf, vld1q_f32(rk + j + 4u));
-                    vst1q_f32(ri + j, c0);
-                    vst1q_f32(ri + j + 4u, c1);
+                for (; j + 16u <= N; j += 16u) {
+                    vst1q_f32(ri + j,       vfmsq_f32(vld1q_f32(ri + j),       vf, vld1q_f32(rk + j)));
+                    vst1q_f32(ri + j + 4u,  vfmsq_f32(vld1q_f32(ri + j + 4u),  vf, vld1q_f32(rk + j + 4u)));
+                    vst1q_f32(ri + j + 8u,  vfmsq_f32(vld1q_f32(ri + j + 8u),  vf, vld1q_f32(rk + j + 8u)));
+                    vst1q_f32(ri + j + 12u, vfmsq_f32(vld1q_f32(ri + j + 12u), vf, vld1q_f32(rk + j + 12u)));
                 }
                 for (; j + 4u <= N; j += 4u) {
-                    float32x4_t c0 = vld1q_f32(ri + j);
-                    vst1q_f32(ri + j, vfmsq_f32(c0, vf, vld1q_f32(rk + j)));
+                    vst1q_f32(ri + j, vfmsq_f32(vld1q_f32(ri + j), vf, vld1q_f32(rk + j)));
                 }
                 for (; j < N; j++) ri[j] -= fac * rk[j];
             }
         }
-        // Trailing GEMM A22 -= L21 * U12 (4x8 NEON microkernel)
+        // Trailing GEMM A22 -= L21 * U12 (4x16 element-indexed NEON microkernel)
         uint32_t i = k1;
         for (; i + 4u <= N; i += 4u) {
             float *r0 = A + (size_t)(i + 0u) * N;
@@ -3203,6 +3227,64 @@ static int lu_factor_f32_neon(uint32_t N, float *A, uint32_t *piv)
             float *r2 = A + (size_t)(i + 2u) * N;
             float *r3 = A + (size_t)(i + 3u) * N;
             uint32_t j = k1;
+            for (; j + 16u <= N; j += 16u) {
+                float32x4_t c00 = vld1q_f32(r0 + j),       c01 = vld1q_f32(r0 + j + 4u);
+                float32x4_t c02 = vld1q_f32(r0 + j + 8u),  c03 = vld1q_f32(r0 + j + 12u);
+                float32x4_t c10 = vld1q_f32(r1 + j),       c11 = vld1q_f32(r1 + j + 4u);
+                float32x4_t c12 = vld1q_f32(r1 + j + 8u),  c13 = vld1q_f32(r1 + j + 12u);
+                float32x4_t c20 = vld1q_f32(r2 + j),       c21 = vld1q_f32(r2 + j + 4u);
+                float32x4_t c22 = vld1q_f32(r2 + j + 8u),  c23 = vld1q_f32(r2 + j + 12u);
+                float32x4_t c30 = vld1q_f32(r3 + j),       c31 = vld1q_f32(r3 + j + 4u);
+                float32x4_t c32 = vld1q_f32(r3 + j + 8u),  c33 = vld1q_f32(r3 + j + 12u);
+                uint32_t kk = k0;
+                for (; kk + 4u <= k1; kk += 4u) {
+                    float32x4_t l0 = vld1q_f32(r0 + kk);
+                    float32x4_t l1 = vld1q_f32(r1 + kk);
+                    float32x4_t l2 = vld1q_f32(r2 + kk);
+                    float32x4_t l3 = vld1q_f32(r3 + kk);
+#define TH_LU_STEP4(IDX, OFF) do { \
+    const float *uk_ = A + (size_t)(kk + (OFF)) * N + j; \
+    float32x4_t u0_ = vld1q_f32(uk_),       u1_ = vld1q_f32(uk_ + 4u); \
+    float32x4_t u2_ = vld1q_f32(uk_ + 8u),  u3_ = vld1q_f32(uk_ + 12u); \
+    c00 = vfmsq_laneq_f32(c00, u0_, l0, IDX); c01 = vfmsq_laneq_f32(c01, u1_, l0, IDX); \
+    c02 = vfmsq_laneq_f32(c02, u2_, l0, IDX); c03 = vfmsq_laneq_f32(c03, u3_, l0, IDX); \
+    c10 = vfmsq_laneq_f32(c10, u0_, l1, IDX); c11 = vfmsq_laneq_f32(c11, u1_, l1, IDX); \
+    c12 = vfmsq_laneq_f32(c12, u2_, l1, IDX); c13 = vfmsq_laneq_f32(c13, u3_, l1, IDX); \
+    c20 = vfmsq_laneq_f32(c20, u0_, l2, IDX); c21 = vfmsq_laneq_f32(c21, u1_, l2, IDX); \
+    c22 = vfmsq_laneq_f32(c22, u2_, l2, IDX); c23 = vfmsq_laneq_f32(c23, u3_, l2, IDX); \
+    c30 = vfmsq_laneq_f32(c30, u0_, l3, IDX); c31 = vfmsq_laneq_f32(c31, u1_, l3, IDX); \
+    c32 = vfmsq_laneq_f32(c32, u2_, l3, IDX); c33 = vfmsq_laneq_f32(c33, u3_, l3, IDX); \
+} while (0)
+                    TH_LU_STEP4(0, 0u);
+                    TH_LU_STEP4(1, 1u);
+                    TH_LU_STEP4(2, 2u);
+                    TH_LU_STEP4(3, 3u);
+#undef TH_LU_STEP4
+                }
+                for (; kk < k1; kk++) {
+                    const float *uk = A + (size_t)kk * N + j;
+                    float32x4_t u0 = vld1q_f32(uk),       u1 = vld1q_f32(uk + 4u);
+                    float32x4_t u2 = vld1q_f32(uk + 8u),  u3 = vld1q_f32(uk + 12u);
+                    float32x4_t l0 = vdupq_n_f32(r0[kk]), l1 = vdupq_n_f32(r1[kk]);
+                    float32x4_t l2 = vdupq_n_f32(r2[kk]), l3 = vdupq_n_f32(r3[kk]);
+                    c00 = vfmsq_f32(c00, l0, u0); c01 = vfmsq_f32(c01, l0, u1);
+                    c02 = vfmsq_f32(c02, l0, u2); c03 = vfmsq_f32(c03, l0, u3);
+                    c10 = vfmsq_f32(c10, l1, u0); c11 = vfmsq_f32(c11, l1, u1);
+                    c12 = vfmsq_f32(c12, l1, u2); c13 = vfmsq_f32(c13, l1, u3);
+                    c20 = vfmsq_f32(c20, l2, u0); c21 = vfmsq_f32(c21, l2, u1);
+                    c22 = vfmsq_f32(c22, l2, u2); c23 = vfmsq_f32(c23, l2, u3);
+                    c30 = vfmsq_f32(c30, l3, u0); c31 = vfmsq_f32(c31, l3, u1);
+                    c32 = vfmsq_f32(c32, l3, u2); c33 = vfmsq_f32(c33, l3, u3);
+                }
+                vst1q_f32(r0 + j, c00); vst1q_f32(r0 + j + 4u, c01);
+                vst1q_f32(r0 + j + 8u, c02); vst1q_f32(r0 + j + 12u, c03);
+                vst1q_f32(r1 + j, c10); vst1q_f32(r1 + j + 4u, c11);
+                vst1q_f32(r1 + j + 8u, c12); vst1q_f32(r1 + j + 12u, c13);
+                vst1q_f32(r2 + j, c20); vst1q_f32(r2 + j + 4u, c21);
+                vst1q_f32(r2 + j + 8u, c22); vst1q_f32(r2 + j + 12u, c23);
+                vst1q_f32(r3 + j, c30); vst1q_f32(r3 + j + 4u, c31);
+                vst1q_f32(r3 + j + 8u, c32); vst1q_f32(r3 + j + 12u, c33);
+            }
             for (; j + 8u <= N; j += 8u) {
                 float32x4_t c00 = vld1q_f32(r0 + j), c01 = vld1q_f32(r0 + j + 4u);
                 float32x4_t c10 = vld1q_f32(r1 + j), c11 = vld1q_f32(r1 + j + 4u);
@@ -3211,10 +3293,8 @@ static int lu_factor_f32_neon(uint32_t N, float *A, uint32_t *piv)
                 for (uint32_t kk = k0; kk < k1; kk++) {
                     const float *uk = A + (size_t)kk * N + j;
                     float32x4_t u0 = vld1q_f32(uk), u1 = vld1q_f32(uk + 4u);
-                    float32x4_t l0 = vdupq_n_f32(r0[kk]);
-                    float32x4_t l1 = vdupq_n_f32(r1[kk]);
-                    float32x4_t l2 = vdupq_n_f32(r2[kk]);
-                    float32x4_t l3 = vdupq_n_f32(r3[kk]);
+                    float32x4_t l0 = vdupq_n_f32(r0[kk]), l1 = vdupq_n_f32(r1[kk]);
+                    float32x4_t l2 = vdupq_n_f32(r2[kk]), l3 = vdupq_n_f32(r3[kk]);
                     c00 = vfmsq_f32(c00, l0, u0); c01 = vfmsq_f32(c01, l0, u1);
                     c10 = vfmsq_f32(c10, l1, u0); c11 = vfmsq_f32(c11, l1, u1);
                     c20 = vfmsq_f32(c20, l2, u0); c21 = vfmsq_f32(c21, l2, u1);
