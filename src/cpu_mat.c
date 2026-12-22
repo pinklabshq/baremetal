@@ -830,6 +830,7 @@ typedef struct fft_grid_ctx {
     uint32_t nz, ny, nx, nxh;
     float scale;
     int inv;
+    _Atomic int err;
 } fft_grid_ctx;
 
 static void fft_rows_r2c_worker(void *arg, uint32_t idx, uint32_t chunks)
@@ -840,7 +841,10 @@ static void fft_rows_r2c_worker(void *arg, uint32_t idx, uint32_t chunks)
     const uint32_t r1 = (uint32_t)(((uint64_t)rows * (idx + 1u)) / chunks);
     const uint32_t M = c->nx >> 1u;
     mat_c2 *ta = (mat_c2 *)malloc((size_t)M * 2u * sizeof(mat_c2));
-    if (ta == NULL) return;
+    if (ta == NULL) {
+        atomic_record_err(&c->err, BM_ERR_MEMORY);
+        return;
+    }
     mat_c2 *tb = ta + M;
     for (uint32_t r = r0; r < r1; r++) {
         cpu_fft_r2c_1d(c->r_in + (size_t)r * c->nx,
@@ -857,7 +861,10 @@ static void fft_rows_c2r_worker(void *arg, uint32_t idx, uint32_t chunks)
     const uint32_t r1 = (uint32_t)(((uint64_t)rows * (idx + 1u)) / chunks);
     const uint32_t M = c->nx >> 1u;
     mat_c2 *ta = (mat_c2 *)malloc((size_t)M * 2u * sizeof(mat_c2));
-    if (ta == NULL) return;
+    if (ta == NULL) {
+        atomic_record_err(&c->err, BM_ERR_MEMORY);
+        return;
+    }
     mat_c2 *tb = ta + M;
     for (uint32_t r = r0; r < r1; r++) {
         cpu_fft_c2r_1d(c->c_buf + (size_t)r * c->nxh,
@@ -874,7 +881,10 @@ static void fft_cols_y_worker(void *arg, uint32_t idx, uint32_t chunks)
     const uint32_t i1 = (uint32_t)(((uint64_t)total * (idx + 1u)) / chunks);
     const uint32_t ny = c->ny, nxh = c->nxh;
     mat_c2 *ta = (mat_c2 *)malloc((size_t)ny * 2u * sizeof(mat_c2));
-    if (ta == NULL) return;
+    if (ta == NULL) {
+        atomic_record_err(&c->err, BM_ERR_MEMORY);
+        return;
+    }
     mat_c2 *tb = ta + ny;
     for (uint32_t it = i0; it < i1; it++) {
         const uint32_t z = it / nxh, col = it % nxh;
@@ -894,7 +904,10 @@ static void fft_depth_z_worker(void *arg, uint32_t idx, uint32_t chunks)
     const uint32_t i1 = (uint32_t)(((uint64_t)plane * (idx + 1u)) / chunks);
     const uint32_t nz = c->nz;
     mat_c2 *ta = (mat_c2 *)malloc((size_t)nz * 2u * sizeof(mat_c2));
-    if (ta == NULL) return;
+    if (ta == NULL) {
+        atomic_record_err(&c->err, BM_ERR_MEMORY);
+        return;
+    }
     mat_c2 *tb = ta + nz;
     for (uint32_t it = i0; it < i1; it++) {
         mat_c2 *base = c->c_buf + it;
@@ -912,16 +925,21 @@ static bm_status cpu_fft_r2c_grid(const float *in, mat_c2 *out, uint32_t nz,
         (nz > 1u && !ensure_cpu_twiddles(nz))) {
         return BM_ERR_MEMORY;
     }
-    fft_grid_ctx ctx = {in, NULL, out, nz, ny, nx, (nx >> 1u) + 1u, 1.0f, 0};
+    fft_grid_ctx ctx = {in, NULL, out, nz, ny, nx, (nx >> 1u) + 1u, 1.0f, 0, 0};
     bm_pool_run(fft_rows_r2c_worker, &ctx, threads,
                 pick_chunks(threads, (uint64_t)nz * ny));
+    bm_status st = (bm_status)atomic_load_explicit(&ctx.err, memory_order_relaxed);
+    if (st != BM_OK) return st;
     bm_pool_run(fft_cols_y_worker, &ctx, threads,
                 pick_chunks(threads, (uint64_t)nz * ctx.nxh));
+    st = (bm_status)atomic_load_explicit(&ctx.err, memory_order_relaxed);
+    if (st != BM_OK) return st;
     if (nz > 1u) {
         bm_pool_run(fft_depth_z_worker, &ctx, threads,
                     pick_chunks(threads, (uint64_t)ny * ctx.nxh));
+        st = (bm_status)atomic_load_explicit(&ctx.err, memory_order_relaxed);
     }
-    return BM_OK;
+    return st;
 }
 
 static bm_status cpu_fft_c2r_grid(mat_c2 *in_scratch, float *out, uint32_t nz,
@@ -934,16 +952,21 @@ static bm_status cpu_fft_c2r_grid(mat_c2 *in_scratch, float *out, uint32_t nz,
     const float inv_n =
         1.0f / ((float)nz * (float)ny * (float)nx);
     fft_grid_ctx ctx = {NULL, out, in_scratch, nz, ny, nx, (nx >> 1u) + 1u,
-                        inv_n, 1};
+                        inv_n, 1, 0};
+    bm_status st = BM_OK;
     if (nz > 1u) {
         bm_pool_run(fft_depth_z_worker, &ctx, threads,
                     pick_chunks(threads, (uint64_t)ny * ctx.nxh));
+        st = (bm_status)atomic_load_explicit(&ctx.err, memory_order_relaxed);
+        if (st != BM_OK) return st;
     }
     bm_pool_run(fft_cols_y_worker, &ctx, threads,
                 pick_chunks(threads, (uint64_t)nz * ctx.nxh));
+    st = (bm_status)atomic_load_explicit(&ctx.err, memory_order_relaxed);
+    if (st != BM_OK) return st;
     bm_pool_run(fft_rows_c2r_worker, &ctx, threads,
                 pick_chunks(threads, (uint64_t)nz * ny));
-    return BM_OK;
+    return (bm_status)atomic_load_explicit(&ctx.err, memory_order_relaxed);
 }
 
 // ---------------------------------------------------------------------------
@@ -1611,7 +1634,11 @@ static bm_status homog_apply_neg_gamma(const float *in_field, float *out_field,
     gc.nz = nz; gc.ny = ny; gc.nx = nx; gc.nxh = nxh;
     gc.dkx = dkx; gc.dky = dky; gc.dkz = dkz;
     gc.mu0 = mu0;
-    gc.alpha0 = (lam0 + mu0) / (mu0 * (lam0 + 2.0f * mu0));
+    gc.alpha0 = (float)(((double)lam0 + (double)mu0) /
+                        ((double)mu0 * ((double)lam0 + 2.0 * (double)mu0)));
+    if (!isfinite(1.0f / mu0) || !isfinite(gc.alpha0)) {
+        return BM_ERR_NONFINITE;
+    }
     memcpy(gc.macro_e, macro_e, sizeof gc.macro_e);
     gc.is_3d = is_3d;
     gc.set_dc_macro = set_dc_macro;
@@ -1793,6 +1820,7 @@ bm_status bm_cpu_mat_fft_homog_f32(const bm_mat_homog_desc *desc,
                 (k < (int)nc) ? (float)(msum[k] / (double)vox) : 0.0f;
         }
         if (!check_finite_f32(eps_out, (size_t)nc * vox) ||
+            !check_finite_f32(s_buf, (size_t)nc * vox) ||
             !check_finite_f32(macro_sig_out, 6u)) {
             st = BM_ERR_NONFINITE;
         }
@@ -2213,6 +2241,10 @@ static void cp_solve_4_grains(const cp_range_ctx *c, uint32_t b0, uint32_t cnt)
             tau = vfmaq_f32(tau, st4_2, vdupq_n_f32(pa[4]));
             tau = vfmaq_f32(tau, st5_2, vdupq_n_f32(pa[5]));
 
+            uint32x4_t u_tau = vreinterpretq_u32_f32(tau);
+            if (vmaxvq_u32(vceqq_u32(vandq_u32(u_tau, exp_m), exp_m)) != 0u) {
+                bad = 1;
+            }
             float32x4_t ratio = vdivq_f32(vabsq_f32(tau), g[a]);
             uint32x4_t u_r = vreinterpretq_u32_f32(ratio);
             if (vmaxvq_u32(vceqq_u32(vandq_u32(u_r, exp_m), exp_m)) != 0u) {
@@ -2240,6 +2272,10 @@ static void cp_solve_4_grains(const cp_range_ctx *c, uint32_t b0, uint32_t cnt)
 
             // Voce modulus h_a = h0 * |1 - g_a / g_sat|^a * sgn(1 - g_a / g_sat)
             float32x4_t diff = vsubq_f32(v_one, vdivq_f32(g[a], v_gsat));
+            uint32x4_t u_d = vreinterpretq_u32_f32(diff);
+            if (vmaxvq_u32(vceqq_u32(vandq_u32(u_d, exp_m), exp_m)) != 0u) {
+                bad = 1;
+            }
             float32x4_t adiff = vabsq_f32(diff);
             float32x4_t ha;
             if (d->voce_a == 0.0f) {
@@ -2560,15 +2596,12 @@ HIDDEN void bm_mat_eam_grid_dims(float lx, float ly, float lz, float rc,
                                  uint32_t *nx_o, uint32_t *ny_o,
                                  uint32_t *nz_o)
 {
-    uint32_t nx = (uint32_t)floorf(lx / rc);
-    uint32_t ny = (uint32_t)floorf(ly / rc);
-    uint32_t nz = (uint32_t)floorf(lz / rc);
-    if (nx < 1u) nx = 1u;
-    if (ny < 1u) ny = 1u;
-    if (nz < 1u) nz = 1u;
-    if (nx > 64u) nx = 64u;
-    if (ny > 64u) ny = 64u;
-    if (nz > 64u) nz = 64u;
+    float rx = lx / rc;
+    float ry = ly / rc;
+    float rz = lz / rc;
+    uint32_t nx = !(rx < 64.0f) ? 64u : (rx < 1.0f ? 1u : (uint32_t)rx);
+    uint32_t ny = !(ry < 64.0f) ? 64u : (ry < 1.0f ? 1u : (uint32_t)ry);
+    uint32_t nz = !(rz < 64.0f) ? 64u : (rz < 1.0f ? 1u : (uint32_t)rz);
     while ((uint64_t)nx * ny * nz > 65536ull) {
         if (nx >= ny && nx >= nz && nx > 1u) nx >>= 1u;
         else if (ny >= nz && ny > 1u) ny >>= 1u;
@@ -2614,6 +2647,11 @@ static inline void eval_spline_val_deriv(const eam_vec4 *c, uint32_t K,
                                          float inv_h, float x, int clamp_lin,
                                          float *val_o, float *der_o)
 {
+    if (!isfinite(x)) {
+        *val_o = NAN;
+        *der_o = NAN;
+        return;
+    }
     const float u_max = (float)(K - 1u);
     if (x <= 0.0f) {
         *val_o = c[0].x;
@@ -2621,7 +2659,7 @@ static inline void eval_spline_val_deriv(const eam_vec4 *c, uint32_t K,
         return;
     }
     float u = x * inv_h;
-    if (u >= u_max) {
+    if (!(u < u_max)) {
         if (clamp_lin) {
             float m_end = c[K - 1u].y * inv_h;
             *val_o = fmaf(m_end, x - u_max / inv_h, c[K - 1u].x);
@@ -2643,10 +2681,11 @@ static inline void eval_spline_val_deriv(const eam_vec4 *c, uint32_t K,
 static inline float eval_spline_val(const eam_vec4 *c, uint32_t K, float inv_h,
                                     float x)
 {
+    if (!isfinite(x)) return NAN;
     const float u_max = (float)(K - 1u);
     if (x <= 0.0f) return c[0].x;
     float u = x * inv_h;
-    if (u >= u_max) return 0.0f;
+    if (!(u < u_max)) return 0.0f;
     uint32_t k = (uint32_t)u;
     if (k + 1u >= K) k = K - 2u;
     float t = u - (float)k;
@@ -2656,9 +2695,9 @@ static inline float eval_spline_val(const eam_vec4 *c, uint32_t K, float inv_h,
 
 static inline float wrap_box(float x, float L)
 {
-    float w = x - L * floorf(x / L);
-    if (w >= L) w -= L;
-    if (w < 0.0f) w = 0.0f;
+    float w = fmodf(x, L);
+    if (w < 0.0f) w += L;
+    if (!(w >= 0.0f) || w >= L) w = 0.0f;
     return w;
 }
 
@@ -2718,12 +2757,15 @@ HIDDEN bm_status bm_mat_eam_build_cells_cpu(const float *pos, uint32_t n,
         float x = wrap_box(pos[(size_t)i * 3u + 0u], lx);
         float y = wrap_box(pos[(size_t)i * 3u + 1u], ly);
         float z = wrap_box(pos[(size_t)i * 3u + 2u], lz);
-        uint32_t cx = (uint32_t)(x * inv_hx);
-        uint32_t cy = (uint32_t)(y * inv_hy);
-        uint32_t cz = (uint32_t)(z * inv_hz);
-        if (cx >= nx) cx = nx - 1u;
-        if (cy >= ny) cy = ny - 1u;
-        if (cz >= nz) cz = nz - 1u;
+        float fx = x * inv_hx;
+        float fy = y * inv_hy;
+        float fz = z * inv_hz;
+        uint32_t cx = !(fx < (float)nx) ? (nx - 1u)
+                                        : (fx <= 0.0f ? 0u : (uint32_t)fx);
+        uint32_t cy = !(fy < (float)ny) ? (ny - 1u)
+                                        : (fy <= 0.0f ? 0u : (uint32_t)fy);
+        uint32_t cz = !(fz < (float)nz) ? (nz - 1u)
+                                        : (fz <= 0.0f ? 0u : (uint32_t)fz);
         uint32_t cid = cz * nxy + cy * nx + cx;
         atom_cell[i] = cid;
         counts[cid]++;
@@ -3324,12 +3366,25 @@ HIDDEN bm_status bm_mat_validate_xrd(const bm_mat_xrd_desc *desc,
 
 static inline float sinc_f32(float x)
 {
+    if (isnan(x)) return NAN;
+    if (isinf(x)) return 0.0f;
     float ax = fabsf(x);
     if (ax < 1e-3f) {
         float x2 = x * x;
         return 1.0f - x2 * ((1.0f / 6.0f) - x2 * (1.0f / 120.0f));
     }
     return sinf(x) / x;
+}
+
+static inline float xrd_norm3_safe(float dx, float dy, float dz)
+{
+    float r2 = fmaf(dx, dx, fmaf(dy, dy, dz * dz));
+    if (isfinite(r2) && r2 > 0.0f) return sqrtf(r2);
+    float ax = fabsf(dx), ay = fabsf(dy), az = fabsf(dz);
+    float mx = fmaxf(ax, fmaxf(ay, az));
+    if (mx == 0.0f || !isfinite(mx)) return mx;
+    float sx = dx / mx, sy = dy / mx, sz = dz / mx;
+    return mx * sqrtf(fmaf(sx, sx, fmaf(sy, sy, sz * sz)));
 }
 
 typedef struct xrd_dir_ctx {
@@ -3375,6 +3430,19 @@ static void xrd_direct_worker(void *arg, uint32_t idx, uint32_t chunks)
         const float32x4_t v_one = vdupq_n_f32(1.0f);
         const float32x4_t v_c1 = vdupq_n_f32(1.0f / 6.0f);
         const float32x4_t v_c2 = vdupq_n_f32(1.0f / 120.0f);
+        const float32x4_t v_hi = vdupq_n_f32(1e5f);
+        const uint32x4_t exp_m = vdupq_n_u32(0x7f800000u);
+
+        if (q == 0.0f) {
+            double sum_f = 0.0;
+            for (uint32_t s = 0u; s < S; s++) {
+                sum_f += (double)sp_cnt[s] * (double)fq[s];
+            }
+            float val = (float)(sum_f * sum_f);
+            if (!isfinite(val)) bad = 1;
+            c->out[iq] = val;
+            continue;
+        }
 
         for (uint32_t i = 0u; i < N; i++) {
             const float xi = c->pos[(size_t)i * 3u + 0u];
@@ -3395,8 +3463,23 @@ static void xrd_direct_worker(void *arg, uint32_t idx, uint32_t chunks)
                     float32x4_t dz = vsubq_f32(vzi, pj.val[2]);
                     float32x4_t r2 = vfmaq_f32(
                         vfmaq_f32(vmulq_f32(dx, dx), dy, dy), dz, dz);
+                    uint32x4_t r2_nf = vceqq_u32(
+                        vandq_u32(vreinterpretq_u32_f32(r2), exp_m), exp_m);
                     float32x4_t r = vsqrtq_f32(r2);
                     float32x4_t qr = vmulq_f32(vq, r);
+                    uint32x4_t qr_big = vcgtq_f32(qr, v_hi);
+                    uint32x4_t qr_nf = vceqq_u32(
+                        vandq_u32(vreinterpretq_u32_f32(qr), exp_m), exp_m);
+                    if (vmaxvq_u32(vorrq_u32(vorrq_u32(r2_nf, qr_big), qr_nf)) !=
+                        0u) {
+                        for (uint32_t k = 0u; k < 4u; k++) {
+                            float dxk = xi - c->pos[(size_t)(j + k) * 3u + 0u];
+                            float dyk = yi - c->pos[(size_t)(j + k) * 3u + 1u];
+                            float dzk = zi - c->pos[(size_t)(j + k) * 3u + 2u];
+                            acc_i += sinc_f32(q * xrd_norm3_safe(dxk, dyk, dzk));
+                        }
+                        continue;
+                    }
                     uint32x4_t small = vcltq_f32(qr, v_eps);
                     float32x4_t qr2 = vmulq_f32(qr, qr);
                     float32x4_t t_sinc = vfmsq_f32(
@@ -3406,13 +3489,12 @@ static void xrd_direct_worker(void *arg, uint32_t idx, uint32_t chunks)
                         vdivq_f32(neon_sinf4(safe_qr), safe_qr);
                     vacc = vaddq_f32(vacc, vbslq_f32(small, t_sinc, g_sinc));
                 }
-                acc_i = vaddvq_f32(vacc);
+                acc_i += vaddvq_f32(vacc);
                 for (; j < N; j++) {
                     float dx = xi - c->pos[(size_t)j * 3u + 0u];
                     float dy = yi - c->pos[(size_t)j * 3u + 1u];
                     float dz = zi - c->pos[(size_t)j * 3u + 2u];
-                    float r = sqrtf(fmaf(dx, dx, fmaf(dy, dy, dz * dz)));
-                    acc_i += sinc_f32(q * r);
+                    acc_i += sinc_f32(q * xrd_norm3_safe(dx, dy, dz));
                 }
                 pair_sum += (double)fi * (double)fq[0] * (double)acc_i;
             } else {
@@ -3420,7 +3502,7 @@ static void xrd_direct_worker(void *arg, uint32_t idx, uint32_t chunks)
                     float dx = xi - c->pos[(size_t)j * 3u + 0u];
                     float dy = yi - c->pos[(size_t)j * 3u + 1u];
                     float dz = zi - c->pos[(size_t)j * 3u + 2u];
-                    float r = sqrtf(fmaf(dx, dx, fmaf(dy, dy, dz * dz)));
+                    float r = xrd_norm3_safe(dx, dy, dz);
                     float fj = fq[c->species[j]];
                     pair_sum += (double)fi * (double)fj * (double)sinc_f32(q * r);
                 }
@@ -3483,8 +3565,57 @@ static void xrd_hist_worker(void *arg, uint32_t idx, uint32_t chunks)
     if (i1 > c->row_hi) i1 = c->row_hi;
 
     const float rmax2 = c->r_max * c->r_max;
+    const int fast_r2 = (rmax2 > 1e-30f && isfinite(rmax2));
+    const float f_nb = (float)nb;
     const float32x4_t v_rmax2 = vdupq_n_f32(rmax2);
     const float32x4_t v_invdr = vdupq_n_f32(c->inv_dr);
+
+    if (!fast_r2) {
+        const float inv_rmax = 1.0f / c->r_max;
+        for (uint32_t i = i0; i < i1; i++) {
+            const float xi = c->pos[(size_t)i * 3u + 0u];
+            const float yi = c->pos[(size_t)i * 3u + 1u];
+            const float zi = c->pos[(size_t)i * 3u + 2u];
+            const uint32_t si = c->species ? c->species[i] : 0u;
+            const uint32_t si_cl = si < S ? si : 0u;
+            for (uint32_t j = i + 1u; j < N; j++) {
+                float dx = xi - c->pos[(size_t)j * 3u + 0u];
+                float dy = yi - c->pos[(size_t)j * 3u + 1u];
+                float dz = zi - c->pos[(size_t)j * 3u + 2u];
+                float r = xrd_norm3_safe(dx, dy, dz);
+                if (r <= c->r_max) {
+                    float u = isfinite(inv_rmax) ? ((r * inv_rmax) * f_nb)
+                                                 : ((r / c->r_max) * f_nb);
+                    uint32_t m;
+                    float frac;
+                    if (!(u < f_nb)) {
+                        m = nb - 1u;
+                        frac = 1.0f;
+                    } else if (u <= 0.0f) {
+                        m = 0u;
+                        frac = 0.0f;
+                    } else {
+                        m = (uint32_t)u;
+                        frac = u - (float)m;
+                    }
+                    uint32_t w1 =
+                        (uint32_t)(frac * (float)MAT_XRD_WSCALE + 0.5f);
+                    if (w1 > MAT_XRD_WSCALE) w1 = MAT_XRD_WSCALE;
+                    uint64_t *hp = h;
+                    if (S > 1u) {
+                        uint32_t sj = c->species[j];
+                        if (sj >= S) sj = 0u;
+                        uint32_t pid =
+                            (S == 2u) ? (si_cl + sj) : xrd_pair_idx(si_cl, sj, S);
+                        hp = h + (size_t)pid * stride;
+                    }
+                    hp[m] += (uint64_t)(MAT_XRD_WSCALE - w1);
+                    hp[m + 1u] += (uint64_t)w1;
+                }
+            }
+        }
+        return;
+    }
 
     for (uint32_t i = i0; i < i1; i++) {
         const float xi = c->pos[(size_t)i * 3u + 0u];
@@ -3512,12 +3643,16 @@ static void xrd_hist_worker(void *arg, uint32_t idx, uint32_t chunks)
                     vst1q_u32(oka, ok);
                     for (int k = 0; k < 4; k++) {
                         if (!oka[k]) continue;
-                        uint32_t m = (uint32_t)ua[k];
+                        uint32_t m;
                         float frac;
-                        if (m >= nb) {
+                        if (!(ua[k] < f_nb)) {
                             m = nb - 1u;
                             frac = 1.0f;
+                        } else if (ua[k] <= 0.0f) {
+                            m = 0u;
+                            frac = 0.0f;
                         } else {
+                            m = (uint32_t)ua[k];
                             frac = ua[k] - (float)m;
                         }
                         uint32_t w1 = (uint32_t)(frac * (float)MAT_XRD_WSCALE +
@@ -3535,8 +3670,18 @@ static void xrd_hist_worker(void *arg, uint32_t idx, uint32_t chunks)
                 float r2 = fmaf(dx, dx, fmaf(dy, dy, dz * dz));
                 if (r2 <= rmax2) {
                     float u = sqrtf(r2) * c->inv_dr;
-                    uint32_t m = (uint32_t)u;
-                    float frac = (m >= nb) ? (m = nb - 1u, 1.0f) : (u - (float)m);
+                    uint32_t m;
+                    float frac;
+                    if (!(u < f_nb)) {
+                        m = nb - 1u;
+                        frac = 1.0f;
+                    } else if (u <= 0.0f) {
+                        m = 0u;
+                        frac = 0.0f;
+                    } else {
+                        m = (uint32_t)u;
+                        frac = u - (float)m;
+                    }
                     uint32_t w1 =
                         (uint32_t)(frac * (float)MAT_XRD_WSCALE + 0.5f);
                     if (w1 > MAT_XRD_WSCALE) w1 = MAT_XRD_WSCALE;
@@ -3562,12 +3707,16 @@ static void xrd_hist_worker(void *arg, uint32_t idx, uint32_t chunks)
                     vst1q_u32(oka, ok);
                     for (int k = 0; k < 4; k++) {
                         if (!oka[k]) continue;
-                        uint32_t m = (uint32_t)ua[k];
+                        uint32_t m;
                         float frac;
-                        if (m >= nb) {
+                        if (!(ua[k] < f_nb)) {
                             m = nb - 1u;
                             frac = 1.0f;
+                        } else if (ua[k] <= 0.0f) {
+                            m = 0u;
+                            frac = 0.0f;
                         } else {
+                            m = (uint32_t)ua[k];
                             frac = ua[k] - (float)m;
                         }
                         uint32_t w1 = (uint32_t)(frac * (float)MAT_XRD_WSCALE +
@@ -3590,8 +3739,18 @@ static void xrd_hist_worker(void *arg, uint32_t idx, uint32_t chunks)
                 float r2 = fmaf(dx, dx, fmaf(dy, dy, dz * dz));
                 if (r2 <= rmax2) {
                     float u = sqrtf(r2) * c->inv_dr;
-                    uint32_t m = (uint32_t)u;
-                    float frac = (m >= nb) ? (m = nb - 1u, 1.0f) : (u - (float)m);
+                    uint32_t m;
+                    float frac;
+                    if (!(u < f_nb)) {
+                        m = nb - 1u;
+                        frac = 1.0f;
+                    } else if (u <= 0.0f) {
+                        m = 0u;
+                        frac = 0.0f;
+                    } else {
+                        m = (uint32_t)u;
+                        frac = u - (float)m;
+                    }
                     uint32_t w1 =
                         (uint32_t)(frac * (float)MAT_XRD_WSCALE + 0.5f);
                     if (w1 > MAT_XRD_WSCALE) w1 = MAT_XRD_WSCALE;
@@ -3684,30 +3843,45 @@ static void xrd_ft_worker(void *arg, uint32_t idx, uint32_t chunks)
         }
         double pair_sum = 0.0;
         const float qdr = q * dr;
+        const int use_neon_ft =
+            (q > 0.0f && isfinite(qdr) && qdr * (float)nb <= 1e5f);
         const float32x4_t v_qdr = vdupq_n_f32(qdr);
         for (uint32_t a = 0u; a < S; a++) {
             for (uint32_t b = a; b < S; b++) {
                 const uint32_t pid = xrd_pair_idx(a, b, S);
                 const float *hp = c->hist_f + (size_t)pid * stride;
-                float32x4_t vacc = vdupq_n_f32(0.0f);
-                uint32_t m = 0u;
-                for (; m + 4u <= stride; m += 4u) {
-                    float32x4_t vh = vld1q_f32(hp + m);
-                    float32x4_t vm = vaddq_f32(vdupq_n_f32((float)m), v_0123);
-                    float32x4_t qr = vmulq_f32(v_qdr, vm);
-                    uint32x4_t small = vcltq_f32(qr, v_eps);
-                    float32x4_t qr2 = vmulq_f32(qr, qr);
-                    float32x4_t t_sinc = vfmsq_f32(
-                        v_one, qr2, vfmsq_f32(v_c1, qr2, v_c2));
-                    float32x4_t safe_qr = vbslq_f32(small, v_one, qr);
-                    float32x4_t g_sinc =
-                        vdivq_f32(neon_sinf4(safe_qr), safe_qr);
-                    vacc =
-                        vfmaq_f32(vacc, vh, vbslq_f32(small, t_sinc, g_sinc));
-                }
-                double sub = (double)vaddvq_f32(vacc);
-                for (; m < stride; m++) {
-                    sub += (double)hp[m] * (double)sinc_f32(qdr * (float)m);
+                double sub = 0.0;
+                if (q == 0.0f) {
+                    for (uint32_t m = 0u; m < stride; m++) {
+                        sub += (double)hp[m];
+                    }
+                } else if (use_neon_ft) {
+                    float32x4_t vacc = vdupq_n_f32(0.0f);
+                    uint32_t m = 0u;
+                    for (; m + 4u <= stride; m += 4u) {
+                        float32x4_t vh = vld1q_f32(hp + m);
+                        float32x4_t vm =
+                            vaddq_f32(vdupq_n_f32((float)m), v_0123);
+                        float32x4_t qr = vmulq_f32(v_qdr, vm);
+                        uint32x4_t small = vcltq_f32(qr, v_eps);
+                        float32x4_t qr2 = vmulq_f32(qr, qr);
+                        float32x4_t t_sinc = vfmsq_f32(
+                            v_one, qr2, vfmsq_f32(v_c1, qr2, v_c2));
+                        float32x4_t safe_qr = vbslq_f32(small, v_one, qr);
+                        float32x4_t g_sinc =
+                            vdivq_f32(neon_sinf4(safe_qr), safe_qr);
+                        vacc = vfmaq_f32(vacc, vh,
+                                         vbslq_f32(small, t_sinc, g_sinc));
+                    }
+                    sub = (double)vaddvq_f32(vacc);
+                    for (; m < stride; m++) {
+                        sub += (double)hp[m] * (double)sinc_f32(qdr * (float)m);
+                    }
+                } else {
+                    for (uint32_t m = 0u; m < stride; m++) {
+                        float qr = (m == 0u) ? 0.0f : (q * ((float)m * dr));
+                        sub += (double)hp[m] * (double)sinc_f32(qr);
+                    }
                 }
                 pair_sum += (double)fq[a] * (double)fq[b] * sub;
             }

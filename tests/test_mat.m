@@ -2355,6 +2355,329 @@ static void test_hw_gpu_tsan(id<MTLDevice> dev, id<MTLCommandQueue> q,
     for (int i = 0; i < 4; i++) pthread_join(th[i], NULL);
 }
 
+static void test_cpu_audit_hardening(void)
+{
+    // 1. FFT Homogenization extreme-scale moduli (alpha0 must not underflow to 0)
+    {
+        bm_mat_homog_desc hd =
+            bm_mat_homog_desc_default(1u, 16u, 16u, 4u, BM_MAT_HOMOG_CG);
+        hd.macro_strain[0] = 1e-20f;
+        hd.macro_strain[1] = 0.0f;
+        hd.macro_strain[2] = 0.0f;
+        float lam[256], mu[256], eps[768], sig[768], ms[6];
+        for (int i = 0; i < 256; i++) {
+            lam[i] = (i & 15) < 8 ? 2.0e20f : 1.0e20f;
+            mu[i] = (i & 15) < 8 ? 1.0e20f : 5.0e19f;
+        }
+        CHECK(bm_cpu_mat_fft_homog_f32(&hd, lam, mu, eps, sig, ms, NULL, NULL) ==
+                  BM_OK,
+              "audit cpu homog extreme scale");
+        // Harmonic mean of (lam + 2*mu): 4e20 and 2e20 -> 2 / (1/4e20 + 1/2e20) = 8/3e20
+        const double want_s0 = (8.0 / 3.0) * 1.0;
+        CHECK(isfinite(ms[0]) && fabs((double)ms[0] - want_s0) / want_s0 < 2e-2,
+              "audit cpu homog alpha0 extreme got=%.6f want=%.6f", ms[0],
+              want_s0);
+    }
+
+    // 2. Crystal plasticity g_a / g_sat overflow must report NONFINITE
+    {
+        bm_mat_cp_desc cd = bm_mat_cp_desc_default(4u, 2u, BM_MAT_CP_FCC);
+        cd.g_sat = 1e-10f;
+        cd.voce_a = 1.5f;
+        float ri[36], gi[48], vg[36], ro[36], go[48], so[24];
+        memset(vg, 0, sizeof vg);
+        for (int b = 0; b < 4; b++) {
+            make_rot_zyx(0.1 * b, 0.2, 0.3, ri + b * 9);
+            for (int a = 0; a < 12; a++) gi[b * 12 + a] = 1e35f;
+            vg[b * 9 + 0] = 0.05f;
+            vg[b * 9 + 4] = -0.025f;
+            vg[b * 9 + 8] = -0.025f;
+        }
+        CHECK(bm_cpu_mat_crystal_plast_f32(&cd, ri, gi, NULL, vg, ro, go, so,
+                                           NULL, NULL, NULL) ==
+                  BM_ERR_NONFINITE,
+              "audit cpu cp g/g_sat overflow");
+    }
+
+    // 3. EAM extreme coordinates (+/-3e38) & huge box/rcut ratio (no UBSan overflow)
+    {
+        bm_mat_eam_desc ed =
+            bm_mat_eam_desc_default(8u, 32u, 32u, 10.0f, 3.0f, 10.0f);
+        float phi[32], rho[32], emb[32], pos[24], fo[24], eo[8];
+        build_cu_eam_tables(32u, 32u, ed.r_cut, ed.rho_max, phi, rho, emb);
+        for (int i = 0; i < 8; i++) {
+            pos[i * 3 + 0] = (i & 1) ? 3.0e38f : -3.0e38f;
+            pos[i * 3 + 1] = 1.25f * (float)i;
+            pos[i * 3 + 2] = 0.5f * (float)i;
+        }
+        CHECK(bm_cpu_mat_eam_f32(&ed, pos, phi, rho, emb, fo, eo, NULL, NULL,
+                                 NULL) == BM_OK,
+              "audit cpu eam extreme wrap");
+        bm_mat_eam_desc ed_big =
+            bm_mat_eam_desc_default(8u, 32u, 32u, 1.0e25f, 1.0f, 10.0f);
+        for (int i = 0; i < 24; i++) pos[i] = 0.5f * (float)i;
+        CHECK(bm_cpu_mat_eam_f32(&ed_big, pos, phi, rho, emb, fo, eo, NULL,
+                                 NULL, NULL) == BM_OK,
+              "audit cpu eam huge box ratio");
+    }
+
+    // 4. Debye XRD extreme q*r (> 1e6), q==0 with r~1e20, and r_max=1e25
+    {
+        const uint32_t N = 16u, Q = 8u;
+        float pos[16 * 3], ff[8], qv[8], out_dir[8], out_hist[8];
+        for (uint32_t i = 0u; i < N; i++) {
+            pos[i * 3 + 0] = (float)i * 1.0e20f;
+            pos[i * 3 + 1] = 0.0f;
+            pos[i * 3 + 2] = 0.0f;
+        }
+        for (uint32_t k = 0u; k < Q; k++) {
+            ff[k] = 2.0f;
+            qv[k] = (k == 0u) ? 0.0f : (1.0e3f * (float)k);
+        }
+        bm_mat_xrd_desc dd =
+            bm_mat_xrd_desc_default(N, 1u, Q, BM_MAT_XRD_DIRECT);
+        CHECK(bm_cpu_mat_debye_xrd_f32(&dd, pos, NULL, ff, qv, out_dir, NULL,
+                                       NULL) == BM_OK,
+              "audit cpu xrd direct extreme");
+        const double i0_want = (double)N * 2.0 * (double)N * 2.0;
+        CHECK(fabs((double)out_dir[0] - i0_want) / i0_want < 1e-5,
+              "audit cpu xrd direct q=0 extreme got=%.4f want=%.4f", out_dir[0],
+              i0_want);
+        for (uint32_t k = 1u; k < Q; k++) {
+            CHECK(isfinite(out_dir[k]), "audit cpu xrd direct k=%u finite", k);
+        }
+
+        // Large q*r > 1e6 with finite moderate coordinates vs scalar sinf(qr)/(qr)
+        for (uint32_t i = 0u; i < N; i++) {
+            pos[i * 3 + 0] = 2.5f * (float)i;
+            pos[i * 3 + 1] = 0.7f * (float)(i & 3u);
+            pos[i * 3 + 2] = 0.3f * (float)(i >> 2u);
+        }
+        for (uint32_t k = 0u; k < Q; k++) qv[k] = (k == 0u) ? 0.0f : (2.0e5f * (float)k);
+        CHECK(bm_cpu_mat_debye_xrd_f32(&dd, pos, NULL, ff, qv, out_dir, NULL,
+                                       NULL) == BM_OK,
+              "audit cpu xrd high qr direct");
+        for (uint32_t k = 0u; k < Q; k++) {
+            double ref = (double)N * 4.0;
+            for (uint32_t i = 0u; i < N; i++) {
+                for (uint32_t j = i + 1u; j < N; j++) {
+                    double dx = (double)pos[i * 3] - pos[j * 3];
+                    double dy = (double)pos[i * 3 + 1] - pos[j * 3 + 1];
+                    double dz = (double)pos[i * 3 + 2] - pos[j * 3 + 2];
+                    float qr = qv[k] * sqrtf((float)(dx * dx + dy * dy + dz * dz));
+                    double sc = (qv[k] == 0.0f) ? 1.0 : (double)(sinf(qr) / qr);
+                    ref += 8.0 * sc;
+                }
+            }
+            CHECK(fabs((double)out_dir[k] - ref) / (fabs(ref) + 1.0) < 1e-4,
+                  "audit cpu xrd high qr k=%u got=%.5f want=%.5f", k,
+                  out_dir[k], ref);
+        }
+
+        // Histogram mode with r_max = 1e25 (rmax2 overflows float)
+        bm_mat_xrd_desc dh =
+            bm_mat_xrd_desc_default(N, 1u, Q, BM_MAT_XRD_HIST);
+        dh.n_bins = 256u;
+        dh.r_max = 1.0e25f;
+        for (uint32_t i = 0u; i < N; i++) {
+            pos[i * 3 + 0] = (float)i * 1.0e22f;
+            pos[i * 3 + 1] = 0.0f;
+            pos[i * 3 + 2] = 0.0f;
+        }
+        for (uint32_t k = 0u; k < Q; k++) qv[k] = (k == 0u) ? 0.0f : (1.0e-22f * (float)k);
+        CHECK(bm_cpu_mat_debye_xrd_f32(&dh, pos, NULL, ff, qv, out_hist, NULL,
+                                       NULL) == BM_OK,
+              "audit cpu xrd hist rmax overflow");
+        CHECK(fabs((double)out_hist[0] - i0_want) / i0_want < 1e-4,
+              "audit cpu xrd hist q=0 extreme got=%.4f want=%.4f", out_hist[0],
+              i0_want);
+    }
+}
+
+static void test_hw_audit_hardening(id<MTLDevice> dev, id<MTLCommandQueue> q,
+                                    bm_gpu_mat *gpu_ctx)
+{
+    (void)q;
+    // 1. GPU Homogenization extreme-scale alpha0 + RANGE preservation under CG blowup
+    {
+        bm_mat_homog_desc hd =
+            bm_mat_homog_desc_default(1u, 16u, 16u, 12u, BM_MAT_HOMOG_CG);
+        hd.macro_strain[0] = 1e-20f;
+        float lam[256], mu[256], eref[768], mref[6];
+        for (int i = 0; i < 256; i++) {
+            lam[i] = (i & 15) < 8 ? 2.0e20f : 1.0e20f;
+            mu[i] = (i & 15) < 8 ? 1.0e20f : 5.0e19f;
+        }
+        CHECK(bm_cpu_mat_fft_homog_f32(&hd, lam, mu, eref, NULL, mref, NULL,
+                                       NULL) == BM_OK,
+              "audit hw homog ref");
+        id<MTLBuffer> bl = make_shared_buf(dev, lam, sizeof lam);
+        id<MTLBuffer> bm = make_shared_buf(dev, mu, sizeof mu);
+        id<MTLBuffer> be = make_shared_buf(dev, NULL, sizeof eref);
+        id<MTLBuffer> bms = make_shared_buf(dev, NULL, sizeof mref);
+        CHECK(bm_gpu_mat_fft_homog_f32(gpu_ctx, &hd, (__bridge void *)bl,
+                                       (__bridge void *)bm, (__bridge void *)be,
+                                       NULL, (__bridge void *)bms, NULL,
+                                       NULL) == BM_OK,
+              "audit hw homog extreme");
+        CHECK(rel_l2((const float *)bms.contents, mref, 6u) < 1e-3,
+              "audit hw homog extreme parity");
+
+        // Negative modulus with high CG iters must stay BM_ERR_RANGE (not NONFINITE)
+        mu[0] = -1000.0f;
+        for (int i = 1; i < 256; i++) { lam[i] = 20.0f; mu[i] = 10.0f; }
+        lam[0] = 20.0f;
+        hd.macro_strain[0] = 0.01f;
+        id<MTLBuffer> bl2 = make_shared_buf(dev, lam, sizeof lam);
+        id<MTLBuffer> bm2 = make_shared_buf(dev, mu, sizeof mu);
+        CHECK(bm_gpu_mat_fft_homog_f32(gpu_ctx, &hd, (__bridge void *)bl2,
+                                       (__bridge void *)bm2,
+                                       (__bridge void *)be, NULL,
+                                       (__bridge void *)bms, NULL, NULL) ==
+                  BM_ERR_RANGE,
+              "audit hw homog RANGE preserved under CG");
+    }
+
+    // 2. GPU Crystal Plasticity g/g_sat overflow -> BM_ERR_NONFINITE
+    {
+        bm_mat_cp_desc cd = bm_mat_cp_desc_default(4u, 2u, BM_MAT_CP_FCC);
+        cd.g_sat = 1e-10f;
+        cd.voce_a = 1.5f;
+        float ri[36], gi[48], vg[36];
+        memset(vg, 0, sizeof vg);
+        for (int b = 0; b < 4; b++) {
+            make_rot_zyx(0.1 * b, 0.2, 0.3, ri + b * 9);
+            for (int a = 0; a < 12; a++) gi[b * 12 + a] = 1e35f;
+            vg[b * 9 + 0] = 0.05f;
+            vg[b * 9 + 4] = -0.025f;
+            vg[b * 9 + 8] = -0.025f;
+        }
+        id<MTLBuffer> bri = make_shared_buf(dev, ri, sizeof ri);
+        id<MTLBuffer> bgi = make_shared_buf(dev, gi, sizeof gi);
+        id<MTLBuffer> bvg = make_shared_buf(dev, vg, sizeof vg);
+        id<MTLBuffer> bro = make_shared_buf(dev, NULL, sizeof ri);
+        id<MTLBuffer> bgo = make_shared_buf(dev, NULL, sizeof gi);
+        id<MTLBuffer> bso = make_shared_buf(dev, NULL, 24u * sizeof(float));
+        CHECK(bm_gpu_mat_crystal_plast_f32(
+                  gpu_ctx, &cd, (__bridge void *)bri, (__bridge void *)bgi,
+                  NULL, (__bridge void *)bvg, (__bridge void *)bro,
+                  (__bridge void *)bgo, (__bridge void *)bso, NULL, NULL,
+                  NULL) == BM_ERR_NONFINITE,
+              "audit hw cp g/g_sat overflow");
+    }
+
+    // 3. GPU EAM extreme wrap (+/-3e38 with L=1e-2 overflow + large multi-box parity)
+    {
+        bm_mat_eam_desc ed =
+            bm_mat_eam_desc_default(8u, 32u, 32u, 10.0f, 3.0f, 10.0f);
+        float phi[32], rho[32], emb[32], pos[24], fref[24], eref[8];
+        build_cu_eam_tables(32u, 32u, ed.r_cut, ed.rho_max, phi, rho, emb);
+        for (int i = 0; i < 8; i++) {
+            pos[i * 3 + 0] = (i & 1) ? (50003.7f + 0.4f * (float)i)
+                                     : (-50002.3f - 0.3f * (float)i);
+            pos[i * 3 + 1] = 1.25f * (float)i;
+            pos[i * 3 + 2] = 0.5f * (float)i;
+        }
+        CHECK(bm_cpu_mat_eam_f32(&ed, pos, phi, rho, emb, fref, eref, NULL,
+                                 NULL, NULL) == BM_OK,
+              "audit hw eam ref");
+        id<MTLBuffer> bp = make_shared_buf(dev, pos, sizeof pos);
+        id<MTLBuffer> bph = make_shared_buf(dev, phi, sizeof phi);
+        id<MTLBuffer> brh = make_shared_buf(dev, rho, sizeof rho);
+        id<MTLBuffer> bem = make_shared_buf(dev, emb, sizeof emb);
+        id<MTLBuffer> bfo = make_shared_buf(dev, NULL, sizeof pos);
+        id<MTLBuffer> beo = make_shared_buf(dev, NULL, sizeof eref);
+        CHECK(bm_gpu_mat_eam_f32(gpu_ctx, &ed, (__bridge void *)bp,
+                                 (__bridge void *)bph, (__bridge void *)brh,
+                                 (__bridge void *)bem, (__bridge void *)bfo,
+                                 (__bridge void *)beo, NULL, NULL, NULL) ==
+                  BM_OK,
+              "audit hw eam multi-box wrap");
+        CHECK(rel_l2((const float *)bfo.contents, fref, 24u) < 1e-5,
+              "audit hw eam multi-box wrap parity");
+
+        // Overflowing x / L = +/-Inf (x = +/-3e38, L = 1e-2) must succeed with finite outputs
+        bm_mat_eam_desc ed_inf =
+            bm_mat_eam_desc_default(8u, 32u, 32u, 1.0e-2f, 3.0e-3f, 10.0f);
+        for (int i = 0; i < 8; i++) {
+            pos[i * 3 + 0] = (i & 1) ? 3.0e38f : -3.0e38f;
+            pos[i * 3 + 1] = 1.0e-3f * (float)i;
+            pos[i * 3 + 2] = 5.0e-4f * (float)i;
+        }
+        CHECK(bm_cpu_mat_eam_f32(&ed_inf, pos, phi, rho, emb, fref, eref, NULL,
+                                 NULL, NULL) == BM_OK,
+              "audit cpu eam x/L inf wrap");
+        id<MTLBuffer> bp_inf = make_shared_buf(dev, pos, sizeof pos);
+        CHECK(bm_gpu_mat_eam_f32(gpu_ctx, &ed_inf, (__bridge void *)bp_inf,
+                                 (__bridge void *)bph, (__bridge void *)brh,
+                                 (__bridge void *)bem, (__bridge void *)bfo,
+                                 (__bridge void *)beo, NULL, NULL, NULL) ==
+                  BM_OK,
+              "audit hw eam x/L inf wrap");
+    }
+
+    // 4. GPU Debye XRD extreme q=0 with r~1e20, r_max=1e25, and RANGE preservation
+    {
+        const uint32_t N = 16u, Q = 8u;
+        float pos[16 * 3], ff[8], qv[8], ref_dir[8], ref_hist[8];
+        for (uint32_t i = 0u; i < N; i++) {
+            pos[i * 3 + 0] = (float)i * 1.0e20f;
+            pos[i * 3 + 1] = 0.0f;
+            pos[i * 3 + 2] = 0.0f;
+        }
+        for (uint32_t k = 0u; k < Q; k++) {
+            ff[k] = 2.0f;
+            qv[k] = (k == 0u) ? 0.0f : (1.0e3f * (float)k);
+        }
+        bm_mat_xrd_desc dd =
+            bm_mat_xrd_desc_default(N, 1u, Q, BM_MAT_XRD_DIRECT);
+        CHECK(bm_cpu_mat_debye_xrd_f32(&dd, pos, NULL, ff, qv, ref_dir, NULL,
+                                       NULL) == BM_OK,
+              "audit hw xrd dir ref");
+        id<MTLBuffer> bp = make_shared_buf(dev, pos, sizeof pos);
+        id<MTLBuffer> bff = make_shared_buf(dev, ff, sizeof ff);
+        id<MTLBuffer> bq = make_shared_buf(dev, qv, sizeof qv);
+        id<MTLBuffer> bo = make_shared_buf(dev, NULL, sizeof qv);
+        CHECK(bm_gpu_mat_debye_xrd_f32(gpu_ctx, &dd, (__bridge void *)bp, NULL,
+                                       (__bridge void *)bff,
+                                       (__bridge void *)bq, (__bridge void *)bo,
+                                       NULL, NULL) == BM_OK,
+              "audit hw xrd dir extreme");
+        CHECK(rel_l2((const float *)bo.contents, ref_dir, Q) < 1e-4,
+              "audit hw xrd dir extreme parity");
+
+        bm_mat_xrd_desc dh =
+            bm_mat_xrd_desc_default(N, 1u, Q, BM_MAT_XRD_HIST);
+        dh.n_bins = 256u;
+        dh.r_max = 1.0e25f;
+        for (uint32_t i = 0u; i < N; i++) pos[i * 3 + 0] = (float)i * 1.0e22f;
+        for (uint32_t k = 0u; k < Q; k++) qv[k] = (k == 0u) ? 0.0f : (1.0e-22f * (float)k);
+        CHECK(bm_cpu_mat_debye_xrd_f32(&dh, pos, NULL, ff, qv, ref_hist, NULL,
+                                       NULL) == BM_OK,
+              "audit hw xrd hist ref");
+        id<MTLBuffer> bp2 = make_shared_buf(dev, pos, sizeof pos);
+        id<MTLBuffer> bq2 = make_shared_buf(dev, qv, sizeof qv);
+        CHECK(bm_gpu_mat_debye_xrd_f32(gpu_ctx, &dh, (__bridge void *)bp2, NULL,
+                                       (__bridge void *)bff,
+                                       (__bridge void *)bq2,
+                                       (__bridge void *)bo, NULL, NULL) ==
+                  BM_OK,
+              "audit hw xrd hist extreme");
+        CHECK(rel_l2((const float *)bo.contents, ref_hist, Q) < 1e-4,
+              "audit hw xrd hist extreme parity");
+
+        // Negative extreme q must stay BM_ERR_RANGE (not NONFINITE)
+        qv[1] = -1.0e38f;
+        id<MTLBuffer> bq_rng = make_shared_buf(dev, qv, sizeof qv);
+        CHECK(bm_gpu_mat_debye_xrd_f32(gpu_ctx, &dd, (__bridge void *)bp, NULL,
+                                       (__bridge void *)bff,
+                                       (__bridge void *)bq_rng,
+                                       (__bridge void *)bo, NULL, NULL) ==
+                  BM_ERR_RANGE,
+              "audit hw xrd RANGE preserved");
+    }
+}
+
 static int run_hw_suite(void)
 {
     @autoreleasepool {
@@ -2383,6 +2706,7 @@ static int run_hw_suite(void)
             test_hw_single_cb_encode_canaries_and_inflight(dev, q, ctxs[BM_MAT_GPU]);
             test_hw_hetero_splits_and_66_recal(dev, ctxs[BM_MAT_HETERO]);
             test_hw_gpu_tsan(dev, q, ctxs[BM_MAT_GPU], ctxs[BM_MAT_HETERO]);
+            test_hw_audit_hardening(dev, q, ctxs[BM_MAT_GPU]);
         }
         for (int m = 0; m < 4; m++) bm_gpu_mat_free(ctxs[m]);
     }
@@ -2403,6 +2727,7 @@ int main(int argc, char **argv)
     test_cpu_crystal_plast();
     test_cpu_eam();
     test_cpu_debye_xrd();
+    test_cpu_audit_hardening();
     test_cpu_tsan();
     if (g_fails == 0) {
         printf("test_mat cpu: PASS\n");
