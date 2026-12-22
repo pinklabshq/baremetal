@@ -338,7 +338,7 @@ if(NOT CMAKE_C_FLAGS MATCHES "-fsanitize" AND NOT BM_SANITIZE)
             $<TARGET_FILE:test_eda> $<TARGET_FILE:test_tda>
             $<TARGET_FILE:test_phylo> $<TARGET_FILE:test_terrain>
             $<TARGET_FILE:test_power> $<TARGET_FILE:test_ts>
-            $<TARGET_FILE:test_ctrl>)
+            $<TARGET_FILE:test_ctrl> $<TARGET_FILE:test_neuro>)
   set_tests_properties(sme_streaming_only PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 # The listings under tests/sme say the check itself works: it must reject SVE
@@ -2516,3 +2516,30 @@ target_link_libraries(test_ctrl PRIVATE
   "-framework Foundation")
 add_test(NAME ctrl_hw COMMAND test_ctrl hw)
 set_tests_properties(ctrl_hw PROPERTIES LABELS hw TIMEOUT 600)
+
+# test_neuro verifies the whole-machine computational neuroscience engine:
+# descriptor and data validation with strict NONFINITE > RANGE priority,
+# Hodgkin-Huxley L'Hopital rate limits, resting equilibrium invariance,
+# pure-double Rush-Larsen parity, CSR synaptic conductance conservation,
+# AdEx spiking and adaptation, exact branched-tree Hines dense-system residual
+# and Rall uniform cable steady-state attenuation + Kirchhoff conservation,
+# exact closed-form exponential STDP window and Tsodyks-Markram steady-state
+# depression, pure-double 2D spike template cross-correlation and 100% synthetic
+# spike recovery, exact sLORETA zero dipole-localization bias across every
+# dipole and LCMV unity-gain constraint, Kuramoto symmetric mean-phase
+# conservation and supercritical synchronization, Wilson-Cowan Balloon-
+# Windkessel BOLD dynamics, 1T == 10T parity, and 4-thread CPU TSan stress
+# (non-hw); neuro_hw covers CPU/GPU/AUTO/HETERO parity across all six pillars,
+# strict MTLStorageModePrivate matrices across all four modes, single-CB
+# chaining of all six _encode APIs at off4=4u between 0xA5 guard canaries plus
+# pre-encoder atomicity and 10 concurrent in-flight CBs, extreme HETERO splits
+# and 66-call steady info == NULL recalibration, and 4-caller shared-handle
+# GPU/HETERO TSan stress.
+bm_add_test(test_neuro SOURCES test_neuro.m)
+target_compile_options(test_neuro PRIVATE
+  $<$<COMPILE_LANGUAGE:OBJC>:-fobjc-arc>)
+target_link_libraries(test_neuro PRIVATE
+  "-framework Metal"
+  "-framework Foundation")
+add_test(NAME neuro_hw COMMAND test_neuro hw)
+set_tests_properties(neuro_hw PROPERTIES LABELS hw TIMEOUT 600)
