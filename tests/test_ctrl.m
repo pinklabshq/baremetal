@@ -1708,6 +1708,9 @@ static void *gpu_tsan_worker(void *varg)
         bm_ctrl_lyap_params lp = bm_ctrl_lyap_params_default(B, n, n, BM_CTRL_LYAP_DISCRETE);
         bm_ctrl_mppi_params pp = bm_ctrl_mppi_params_default(B, 64u, T, n, m);
         for (int it = 0; it < 3; it++) {
+            if (a->tid == 0u) {
+                CHECK(bm_gpu_ctrl_set_split(a->ctx, (it & 1) ? 0.5f : 0.0f) == BM_OK);
+            }
             CHECK(bm_gpu_ctrl_riccati_f32(a->ctx, cbuf(A,0), cbuf(Bm,0), cbuf(Q,0), cbuf(R,0), cbuf(Po,0), cbuf(nil,0), cbuf(nil,0), cbuf(nil,0), &rp, NULL) == BM_OK);
             CHECK(bm_gpu_ctrl_lyapunov_f32(a->ctx, cbuf(A,0), cbuf(nil,0), cbuf(Q,0), cbuf(Xo,0), &lp, NULL) == BM_OK);
             CHECK(bm_gpu_ctrl_mppi_f32(a->ctx, cbuf(A,0), cbuf(Bm,0), cbuf(nil,0), cbuf(Q,0), cbuf(R,0), cbuf(nil,0), cbuf(x0,0), cbuf(nil,0), cbuf(nil,0), cbuf(nil,0), cbuf(nil,0), cbuf(nil,0), cbuf(Um,0), cbuf(nil,0), cbuf(nil,0), &pp, NULL) == BM_OK);
@@ -1732,6 +1735,167 @@ static void test_hw_tsan_stress(id<MTLDevice> dev, id<MTLCommandQueue> q)
     bm_gpu_ctrl_free(ctx_h);
 }
 
+static void test_cpu_audit_hardening(void)
+{
+    // 1. bytes_fit_u32 bounds when m > n or n_obstacles > 0
+    {
+        bm_ctrl_riccati_params rp = bm_ctrl_riccati_params_default(
+            5000000u, 1u, 16u, BM_CTRL_TIME_DISCRETE);
+        CHECK(bm_ctrl_riccati_params_check(&rp) == BM_ERR_RANGE);
+        bm_ctrl_mpc_params mp = bm_ctrl_mpc_params_default(5000000u, 1u, 1u, 16u);
+        CHECK(bm_ctrl_mpc_params_check(&mp) == BM_ERR_RANGE);
+        bm_ctrl_zonotope_params zp =
+            bm_ctrl_zonotope_params_default(10000000u, 1u, 1u, 16u, 1u, 1u);
+        zp.gu = 64u;
+        CHECK(bm_ctrl_zonotope_params_check(&zp) == BM_ERR_RANGE);
+        bm_ctrl_mppi_params pp =
+            bm_ctrl_mppi_params_default(5000000u, 1u, 1u, 1u, 16u);
+        CHECK(bm_ctrl_mppi_params_check(&pp) == BM_ERR_RANGE);
+    }
+
+    // 2. validate_sym_mat near +/-2.5e38f without float32 sum/diff overflow
+    {
+        float A[4] = {0.25f, 0.0f, 0.0f, 0.25f};
+        float B[2] = {0.5f, 0.0f};
+        // Off-diagonal 2e38f + 2e38f = 4e38f > FLT_MAX would overflow naive 0.5*(a+b)
+        float Q[4] = {2.5e38f, 2.0e38f, 2.0e38f, 2.5e38f};
+        float R[1] = {2.5e38f};
+        float x0[2] = {1.0e-20f, 1.0e-20f};
+        float X[4], U[1];
+        bm_ctrl_mpc_params mp = bm_ctrl_mpc_params_default(1u, 1u, 2u, 1u);
+        CHECK(bm_cpu_ctrl_mpc_solve_f32(A, B, NULL, Q, R, NULL, NULL, NULL, NULL,
+                                        x0, NULL, NULL, NULL, NULL, X, U, NULL,
+                                        NULL, &mp, NULL) == BM_OK);
+        CHECK(isfinite(U[0]) && isfinite(X[2]) && isfinite(X[3]));
+        float Q_asym[4] = {2.5e38f, 2.0e38f, -2.0e38f, 2.5e38f};
+        CHECK(bm_cpu_ctrl_mpc_solve_f32(A, B, NULL, Q_asym, R, NULL, NULL, NULL,
+                                        NULL, x0, NULL, NULL, NULL, NULL, X, U,
+                                        NULL, NULL, &mp, NULL) == BM_ERR_RANGE);
+    }
+
+    // 3. Discrete Bartels-Stewart fallback with large non-Schur A (sA >> 1)
+    {
+        float A[4] = {50.0f, 2.0f, 0.0f, 60.0f};
+        float Q[4] = {1.0f, 0.2f, 0.2f, 2.0f};
+        float X[4];
+        bm_ctrl_lyap_params lp = bm_ctrl_lyap_params_default(1u, 2u, 2u, BM_CTRL_LYAP_DISCRETE);
+        bm_ctrl_info info;
+        CHECK(bm_cpu_ctrl_lyapunov_f32(A, NULL, Q, X, &lp, &info) == BM_OK);
+        CHECK(info.iterations >= 1u);
+        double res = 0.0;
+        for (uint32_t i = 0u; i < 2u; i++) {
+            for (uint32_t j = 0u; j < 2u; j++) {
+                double axat = 0.0;
+                for (uint32_t p = 0u; p < 2u; p++)
+                    for (uint32_t q = 0u; q < 2u; q++)
+                        axat += (double)A[i*2u+p] * (double)X[p*2u+q] * (double)A[j*2u+q];
+                double r = axat - (double)X[i*2u+j] + (double)Q[i*2u+j];
+                res += r * r;
+            }
+        }
+        CHECK(sqrt(res) < 1.0e-4);
+    }
+
+    // 4. Riccati info.counts[1] parity when rho_out != NULL && stable_out == NULL
+    {
+        float A[4] = {0.5f, 0.1f, 0.0f, 0.6f}, B[2] = {0.5f, 0.5f};
+        float Q[4] = {1.0f, 0.0f, 0.0f, 1.0f}, R[1] = {1.0f};
+        float P[4], rho[1];
+        bm_ctrl_riccati_params rp =
+            bm_ctrl_riccati_params_default(1u, 2u, 1u, BM_CTRL_TIME_DISCRETE);
+        bm_ctrl_info info;
+        CHECK(bm_cpu_ctrl_riccati_f32(A, B, Q, R, P, NULL, rho, NULL, &rp, &info) == BM_OK);
+        CHECK(info.counts[1] == 1u && rho[0] < 1.0f);
+    }
+}
+
+static void test_hw_audit_hardening(id<MTLDevice> dev, id<MTLCommandQueue> q)
+{
+    bm_gpu_ctrl *ctx_g = NULL;
+    char msg[256] = "";
+    CHECK(bm_gpu_ctrl_create((__bridge void *)dev, (__bridge void *)q, BM_CTRL_GPU, &ctx_g, msg, sizeof msg) == BM_OK);
+    if (!ctx_g) return;
+
+    // 1. ctrl_mpc_general (n=20, m=4, TG=64) non-finite forward rollout MUST NOT hang GPU!
+    {
+        const uint32_t B = 1u, T = 12u, n = 20u, m = 4u;
+        id<MTLBuffer> A = alloc_shared(dev, B*n*n*4u), Bm = alloc_shared(dev, B*n*m*4u);
+        id<MTLBuffer> Q = alloc_shared(dev, B*n*n*4u), R = alloc_shared(dev, B*m*m*4u);
+        id<MTLBuffer> x0 = alloc_shared(dev, B*n*4u);
+        id<MTLBuffer> umin = alloc_shared(dev, B*m*4u), umax = alloc_shared(dev, B*m*4u);
+        id<MTLBuffer> Xo = alloc_shared(dev, B*(T+1u)*n*4u), Uo = alloc_shared(dev, B*T*m*4u);
+        memset(A.contents, 0, B*n*n*4u); memset(Bm.contents, 0, B*n*m*4u);
+        memset(Q.contents, 0, B*n*n*4u); memset(R.contents, 0, B*m*m*4u);
+        memset(x0.contents, 0, B*n*4u);
+        // Mode 0 has zero Q weight (so backward Riccati P stays bounded) and
+        // unactuated explosive dynamics x_0(k+1) = 1e6 * x_0(k) -> overflows float32
+        // during forward rollout ONLY on lane 0 in TG=64!
+        ((float *)A.contents)[0] = 1.0e6f;
+        for (uint32_t i = 1u; i < n; i++) {
+            ((float *)A.contents)[i*n+i] = 0.5f;
+            ((float *)Q.contents)[i*n+i] = 1.0f;
+        }
+        for (uint32_t j = 0u; j < m; j++) {
+            ((float *)R.contents)[j*m+j] = 1.0f;
+            ((float *)Bm.contents)[(j + 1u) * m + j] = 1.0f; // mode 0 unactuated
+            ((float *)umin.contents)[j] = -1.0f;
+            ((float *)umax.contents)[j] =  1.0f;
+        }
+        ((float *)x0.contents)[0] = 1.0f;
+        bm_ctrl_mpc_params mp = bm_ctrl_mpc_params_default(B, T, n, m);
+        mp.max_iters = 4u;
+        bm_status st = bm_gpu_ctrl_mpc_solve_f32(
+            ctx_g, cbuf(A,0), cbuf(Bm,0), cbuf(nil,0), cbuf(Q,0), cbuf(R,0),
+            cbuf(nil,0), cbuf(nil,0), cbuf(nil,0), cbuf(nil,0), cbuf(x0,0),
+            cbuf(nil,0), cbuf(nil,0), cbuf(umin,0), cbuf(umax,0),
+            cbuf(Xo,0), cbuf(Uo,0), cbuf(nil,0), cbuf(nil,0), &mp, NULL);
+        CHECK(st == BM_ERR_NONFINITE);
+    }
+
+    // 2. GPU tg_validate_sym near +/-2.5e38f (symmetric succeeds, asymmetric -> BM_ERR_RANGE)
+    {
+        id<MTLBuffer> A = alloc_shared(dev, 16u), Bm = alloc_shared(dev, 8u);
+        id<MTLBuffer> Q = alloc_shared(dev, 16u), R = alloc_shared(dev, 4u);
+        id<MTLBuffer> x0 = alloc_shared(dev, 8u), Xo = alloc_shared(dev, 16u), Uo = alloc_shared(dev, 4u);
+        float Av[4] = {0.25f, 0.0f, 0.0f, 0.25f}, Bv[2] = {0.5f, 0.0f};
+        float Qsym[4] = {2.5e38f, 2.0e38f, 2.0e38f, 2.5e38f};
+        float Qasym[4] = {2.5e38f, 2.0e38f, -2.0e38f, 2.5e38f}, Rv[1] = {2.5e38f};
+        float x0v[2] = {1.0e-20f, 1.0e-20f};
+        memcpy(A.contents, Av, 16u); memcpy(Bm.contents, Bv, 8u);
+        memcpy(Q.contents, Qsym, 16u); memcpy(R.contents, Rv, 4u);
+        memcpy(x0.contents, x0v, 8u);
+        bm_ctrl_mpc_params mp = bm_ctrl_mpc_params_default(1u, 1u, 2u, 1u);
+        CHECK(bm_gpu_ctrl_mpc_solve_f32(
+                  ctx_g, cbuf(A,0), cbuf(Bm,0), cbuf(nil,0), cbuf(Q,0), cbuf(R,0),
+                  cbuf(nil,0), cbuf(nil,0), cbuf(nil,0), cbuf(nil,0), cbuf(x0,0),
+                  cbuf(nil,0), cbuf(nil,0), cbuf(nil,0), cbuf(nil,0),
+                  cbuf(Xo,0), cbuf(Uo,0), cbuf(nil,0), cbuf(nil,0), &mp, NULL) == BM_OK);
+        CHECK(isfinite(((float *)Uo.contents)[0]));
+        memcpy(Q.contents, Qasym, 16u);
+        CHECK(bm_gpu_ctrl_mpc_solve_f32(
+                  ctx_g, cbuf(A,0), cbuf(Bm,0), cbuf(nil,0), cbuf(Q,0), cbuf(R,0),
+                  cbuf(nil,0), cbuf(nil,0), cbuf(nil,0), cbuf(nil,0), cbuf(x0,0),
+                  cbuf(nil,0), cbuf(nil,0), cbuf(nil,0), cbuf(nil,0),
+                  cbuf(Xo,0), cbuf(Uo,0), cbuf(nil,0), cbuf(nil,0), &mp, NULL) == BM_ERR_RANGE);
+    }
+
+    // 3. GPU discrete Bartels-Stewart fallback with large non-Schur A + info.iterations >= 1
+    {
+        id<MTLBuffer> A = alloc_shared(dev, 16u), Q = alloc_shared(dev, 16u), Xo = alloc_shared(dev, 16u);
+        float Av[4] = {50.0f, 2.0f, 0.0f, 60.0f}, Qv[4] = {1.0f, 0.2f, 0.2f, 2.0f};
+        float Xref[4];
+        memcpy(A.contents, Av, 16u); memcpy(Q.contents, Qv, 16u);
+        bm_ctrl_lyap_params lp = bm_ctrl_lyap_params_default(1u, 2u, 2u, BM_CTRL_LYAP_DISCRETE);
+        CHECK(bm_cpu_ctrl_lyapunov_f32(Av, NULL, Qv, Xref, &lp, NULL) == BM_OK);
+        bm_ctrl_info info;
+        CHECK(bm_gpu_ctrl_lyapunov_f32(ctx_g, cbuf(A,0), cbuf(nil,0), cbuf(Q,0), cbuf(Xo,0), &lp, &info) == BM_OK);
+        CHECK(info.iterations >= 1u);
+        CHECK(max_abs_diff((float *)Xo.contents, Xref, 4u) < 1.0e-4f);
+    }
+
+    bm_gpu_ctrl_free(ctx_g);
+}
+
 int main(int argc, char **argv)
 {
     @autoreleasepool {
@@ -1745,6 +1909,7 @@ int main(int argc, char **argv)
             test_hw_parity_and_private(dev, q);
             test_hw_single_cb_encode_canaries(dev, q);
             test_hw_hetero_splits_and_recal(dev, q);
+            test_hw_audit_hardening(dev, q);
             test_hw_tsan_stress(dev, q);
         } else {
             test_cpu_validation();
@@ -1754,6 +1919,7 @@ int main(int argc, char **argv)
             test_cpu_balred_enns_glover();
             test_cpu_zonotope_soundness();
             test_cpu_mppi_proofs();
+            test_cpu_audit_hardening();
             test_cpu_tsan_stress();
         }
     }

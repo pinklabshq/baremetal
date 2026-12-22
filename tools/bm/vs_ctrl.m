@@ -2735,7 +2735,11 @@ bm_status vs_ctrl_prepare(const vs_request *request, vs_pair *pair,
             uint64_t b_co = (uint64_t)B * (T + 1u) * n * 4ull;
             uint64_t b_Go = (uint64_t)B * (T + 1u) * n * g * 4ull;
             uint64_t b_mg = (uint64_t)B * (T + 1u) * nh * 4ull;
-            if (2ull * (b_co + b_Go + b_mg) > CVS_MAX_RAM_BYTES) {
+            uint64_t b_in = (uint64_t)B * ((uint64_t)n*n + n*m + n + n*g + m*gu + n*gw + nh*n + nh + 1ull) * 4ull;
+            uint64_t ws_pt = (uint64_t)n * (gu + gw) + (uint64_t)n * (g + gu + gw) + (uint64_t)nh * g;
+            uint64_t ram = 2ull * (b_co + b_Go + b_mg + b_in) + b_co + b_mg + (uint64_t)B * 4ull +
+                           (uint64_t)CVS_CPU_THREADS * ws_pt * 4ull;
+            if (ram > CVS_MAX_RAM_BYTES) {
                 cvs_release(s);
                 snprintf(message, message_size, "zonotope exceeds 6 GiB RAM cap");
                 return BM_ERR_RANGE;

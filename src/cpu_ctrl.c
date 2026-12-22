@@ -401,7 +401,12 @@ bm_status bm_ctrl_riccati_params_check(const bm_ctrl_riccati_params *p)
         return BM_ERR_RANGE;
     }
     uint64_t nn = (uint64_t)p->batch * (uint64_t)p->n * (uint64_t)p->n;
-    if (!bytes_fit_u32(nn, 4ull)) return BM_ERR_RANGE;
+    uint64_t nm = (uint64_t)p->batch * (uint64_t)p->n * (uint64_t)p->m;
+    uint64_t mm = (uint64_t)p->batch * (uint64_t)p->m * (uint64_t)p->m;
+    if (!bytes_fit_u32(nn, 4ull) || !bytes_fit_u32(nm, 4ull) ||
+        !bytes_fit_u32(mm, 4ull)) {
+        return BM_ERR_RANGE;
+    }
     return BM_OK;
 }
 
@@ -455,8 +460,11 @@ bm_status bm_ctrl_mpc_params_check(const bm_ctrl_mpc_params *p)
     uint64_t u_el =
         (uint64_t)p->batch * (uint64_t)p->horizon * (uint64_t)p->m;
     uint64_t a_el = (uint64_t)p->batch * (uint64_t)p->n * (uint64_t)p->n;
+    uint64_t nm_el = (uint64_t)p->batch * (uint64_t)p->n * (uint64_t)p->m;
+    uint64_t mm_el = (uint64_t)p->batch * (uint64_t)p->m * (uint64_t)p->m;
     if (!bytes_fit_u32(x_el, 4ull) || !bytes_fit_u32(u_el, 4ull) ||
-        !bytes_fit_u32(a_el, 4ull)) {
+        !bytes_fit_u32(a_el, 4ull) || !bytes_fit_u32(nm_el, 4ull) ||
+        !bytes_fit_u32(mm_el, 4ull)) {
         return BM_ERR_RANGE;
     }
     return BM_OK;
@@ -504,7 +512,17 @@ bm_status bm_ctrl_zonotope_params_check(const bm_ctrl_zonotope_params *p)
                     (uint64_t)p->n * (uint64_t)p->max_gens;
     uint64_t m_el = (uint64_t)p->batch * ((uint64_t)p->horizon + 1ull) *
                     (uint64_t)(p->n_halfspaces > 0u ? p->n_halfspaces : 1u);
-    if (!bytes_fit_u32(g_el, 4ull) || !bytes_fit_u32(m_el, 4ull)) {
+    uint64_t a_el = (uint64_t)p->batch * (uint64_t)p->n * (uint64_t)p->n;
+    uint64_t b_el = (uint64_t)p->batch * (uint64_t)p->n * (uint64_t)p->m;
+    uint64_t g0_el = (uint64_t)p->batch * (uint64_t)p->n * (uint64_t)p->g0;
+    uint64_t gu_el = (uint64_t)p->batch * (uint64_t)p->m * (uint64_t)p->gu;
+    uint64_t gw_el = (uint64_t)p->batch * (uint64_t)p->n * (uint64_t)p->gw;
+    uint64_t h_el =
+        (uint64_t)p->batch * (uint64_t)p->n_halfspaces * (uint64_t)p->n;
+    if (!bytes_fit_u32(g_el, 4ull) || !bytes_fit_u32(m_el, 4ull) ||
+        !bytes_fit_u32(a_el, 4ull) || !bytes_fit_u32(b_el, 4ull) ||
+        !bytes_fit_u32(g0_el, 4ull) || !bytes_fit_u32(gu_el, 4ull) ||
+        !bytes_fit_u32(gw_el, 4ull) || !bytes_fit_u32(h_el, 4ull)) {
         return BM_ERR_RANGE;
     }
     return BM_OK;
@@ -532,9 +550,15 @@ bm_status bm_ctrl_mppi_params_check(const bm_ctrl_mppi_params *p)
     uint64_t u_el =
         (uint64_t)p->batch * (uint64_t)p->horizon * (uint64_t)p->m;
     uint64_t a_el = (uint64_t)p->batch * (uint64_t)p->n * (uint64_t)p->n;
+    uint64_t nm_el = (uint64_t)p->batch * (uint64_t)p->n * (uint64_t)p->m;
+    uint64_t mm_el = (uint64_t)p->batch * (uint64_t)p->m * (uint64_t)p->m;
+    uint64_t obs_el =
+        (uint64_t)p->batch * (uint64_t)p->n_obstacles * 4ull;
     uint64_t bk = (uint64_t)p->batch * (uint64_t)p->n_samples;
     if (!bytes_fit_u32(x_el, 4ull) || !bytes_fit_u32(u_el, 4ull) ||
-        !bytes_fit_u32(a_el, 4ull) || !bytes_fit_u32(bk, 4ull)) {
+        !bytes_fit_u32(a_el, 4ull) || !bytes_fit_u32(nm_el, 4ull) ||
+        !bytes_fit_u32(mm_el, 4ull) || !bytes_fit_u32(obs_el, 4ull) ||
+        !bytes_fit_u32(bk, 4ull)) {
         return BM_ERR_RANGE;
     }
     return BM_OK;
@@ -715,7 +739,8 @@ static void mat_symmetrize(float *A, uint32_t n)
 {
     for (uint32_t i = 0u; i < n; i++) {
         for (uint32_t j = i + 1u; j < n; j++) {
-            float v = 0.5f * (A[(size_t)i * n + j] + A[(size_t)j * n + i]);
+            float v = 0.5f * A[(size_t)i * n + j] +
+                      0.5f * A[(size_t)j * n + i];
             A[(size_t)i * n + j] = v;
             A[(size_t)j * n + i] = v;
         }
@@ -861,14 +886,14 @@ static uint32_t validate_sym_mat(const float *M, uint32_t n, int require_spd,
         S[(size_t)i * n + i] = M[(size_t)i * n + i];
         for (uint32_t j = i + 1u; j < n; j++) {
             float a = M[(size_t)i * n + j], b = M[(size_t)j * n + i];
-            float d = fabsf(a - b);
+            float d = fabsf(0.5f * a - 0.5f * b);
             if (d > asym) asym = d;
-            float avg = 0.5f * (a + b);
+            float avg = 0.5f * a + 0.5f * b;
             S[(size_t)i * n + j] = avg;
             S[(size_t)j * n + i] = avg;
         }
     }
-    if (asym > 1.0e-3f * mx) return CTRL_ST_RANGE;
+    if (asym > 0.5e-3f * mx) return CTRL_ST_RANGE;
     float Lbuf[BM_CTRL_MAX_N * BM_CTRL_MAX_N];
     float *L = L_out != NULL ? L_out : Lbuf;
     if (require_spd) {
@@ -1452,6 +1477,7 @@ static int solve_tiny_cp_f32(float M[4][4], float rhs[4], float x[4],
         for (uint32_t r = p; r < k; r++) {
             for (uint32_t c = p; c < k; c++) {
                 float av = fabsf(M[r][c]);
+                if (!isfinite(av)) return 0;
                 if (av > best) {
                     best = av;
                     br = r;
@@ -1612,7 +1638,11 @@ static int bartels_stewart_dlyap_f32(const float *A_in, const float *Q_in,
     float sQ = vec_max_abs(Q_in, (size_t)n * n, &nf);
     float sA = vec_max_abs(A_in, (size_t)n * n, &nf);
     if (nf) return -1;
-    (void)sA;
+    float ref_scale = 1.0f;
+    if (sA > 1.0f) {
+        float s2 = sA * sA;
+        ref_scale = isfinite(s2) ? s2 : FLT_MAX;
+    }
     float R[BM_CTRL_MAX_N * BM_CTRL_MAX_N], U[BM_CTRL_MAX_N * BM_CTRL_MAX_N];
     if (!real_schur_f32(A_in, R, U, n)) return 0;
 
@@ -1670,7 +1700,7 @@ static int bartels_stewart_dlyap_f32(const float *A_in, const float *Q_in,
                 }
             }
             float sol[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-            if (!solve_tiny_cp_f32(M4, rhs, sol, dk * dl, 1.0f)) return 0;
+            if (!solve_tiny_cp_f32(M4, rhs, sol, dk * dl, ref_scale)) return 0;
             for (uint32_t a = 0u; a < dk; a++) {
                 for (uint32_t b = 0u; b < dl; b++) {
                     Y[(size_t)(k + a) * n + (l + b)] = sol[b * dk + a];
@@ -2261,22 +2291,23 @@ static void riccati_worker(void *vctx, uint32_t tid)
     ctrl_ssq pssq = {0.0, 0.0};
 
     for (uint32_t b = s; b < e; b++) {
-        uint32_t it_b = 0u;
+        uint32_t it_b = 0u, st_local = 1u;
         float *p_dst = j->P + (size_t)b * nn;
         float *k_dst = j->K != NULL ? (j->K + (size_t)b * nm) : NULL;
         float *r_dst = j->rho != NULL ? (j->rho + b) : NULL;
         uint32_t *st_dst = j->stable != NULL ? (j->stable + b) : NULL;
+        uint32_t *st_arg = st_dst != NULL ? st_dst : (r_dst != NULL ? &st_local : NULL);
         uint32_t f = solve_riccati_one(
             j->A + (size_t)b * nn, j->B + (size_t)b * nm,
             j->Q + (size_t)b * nn, j->R + (size_t)b * mm, p_dst, k_dst, r_dst,
-            st_dst, j->p, &it_b);
+            st_arg, j->p, &it_b);
         if (f != 0u) {
             fl |= f;
             continue;
         }
         if (it_b > mx_it) mx_it = it_b;
-        if (st_dst != NULL) {
-            if (*st_dst != 0u) st_cnt++;
+        if (st_arg != NULL) {
+            if (*st_arg != 0u) st_cnt++;
         } else {
             st_cnt++;
         }
@@ -2745,7 +2776,7 @@ static uint32_t solve_mpc_one(
 
     float rho = params->rho;
     if (rho == 0.0f) {
-        float sc = sQ > 0.0f ? sqrtf(sQ * sR) : sR;
+        float sc = sQ > 0.0f ? (sqrtf(sQ) * sqrtf(sR)) : sR;
         if (sc < 1.0e-2f) sc = 1.0e-2f;
         if (sc > 1.0e3f) sc = 1.0e3f;
         rho = sc;
@@ -2935,6 +2966,7 @@ static uint32_t solve_mpc_one(
                 }
                 float s = -dk[j] - vaddvq_f32(acc);
                 for (; i < n; i++) s = fmaf(-kj[i], xk[i], s);
+                if (!isfinite(s)) return CTRL_ST_NONFINITE;
                 uk[j] = s;
             }
             for (uint32_t i = 0u; i < n; i++) {

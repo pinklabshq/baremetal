@@ -29,7 +29,7 @@ Public header: `include/baremetal/ctrl.h` (included from `include/baremetal/bare
    - **Mathematical Guarantee:** Relative equation residual $< 10^{-5}$ (`~8.0e-8` typical), exact SPD Gramians for stable controllable/observable pairs, and full cross-device parity.
 
 3. **Stage-Wise Riccati-Factorized Receding-Horizon Linear MPC (`mpc_solve_f32`)**
-   - Solves batched constrained finite-horizon Linear-Quadratic MPC over horizon $T \le 256$ with affine dynamics $x_{k+1} = A x_k + B u_k + c_k$, stage/terminal quadratic + linear costs $(Q, R, Q_f, q_k, r_k, q_f)$, and optional state/input box constraints $x_{\min} \le x_k \le x_{\max}$, $u_{\min} \le u_k \le u_{\max}$.
+   - Solves batched constrained finite-horizon Linear-Quadratic MPC over horizon $T \le 512$ with affine dynamics $x_{k+1} = A x_k + B u_k + c_k$, stage/terminal quadratic + linear costs $(Q, R, Q_f, q_k, r_k, q_f)$, and optional state/input box constraints $x_{\min} \le x_k \le x_{\max}$, $u_{\min} \le u_k \le u_{\max}$.
    - Factors the stage-wise KKT system **once per solve** via $O(T(n^3 + m^3))$ backward Riccati recursion (`K_k`, Cholesky `L_k`, `P c_k`), then reuses the factorized gains across over-relaxed ADMM iterations (`alpha = 1.6`, 1 exact pass when unconstrained).
    - **CPU:** Contiguous 4-wide NEON backward/forward GEMV passes across horizon stages.
    - **GPU:** `ctrl_mpc_12` (`NMAX=12, MMAX=4, TG=32`, `3.5 KiB` static SRAM for 8-9 TGs/core), `ctrl_mpc_sram` (`NMAX=16, MMAX=8, TG=32`, `7.0 KiB` SRAM), and `ctrl_mpc_general` (`NMAX=32, MMAX=16, TG=64`), with L2-cached private per-batch trajectory scratch and zero-barrier `simd_shuffle` register-resident ADMM loops on `TG=32`.

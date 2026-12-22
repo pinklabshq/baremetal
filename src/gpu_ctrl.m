@@ -96,10 +96,11 @@ static inline int is_private_buf(id<MTLBuffer> buf)
     return buf.storageMode == MTLStorageModePrivate || buf.contents == NULL;
 }
 
-// 4-byte alignment, bounds, and 32-bit shader-offset wraparound guard.
-static inline int check_range(id<MTLBuffer> buf, size_t off, size_t need)
+// 4-byte alignment, device match, bounds, and 32-bit shader-offset wraparound guard.
+static inline int check_range(id<MTLDevice> dev, id<MTLBuffer> buf, size_t off,
+                              size_t need)
 {
-    if (buf == nil || (off & 3u) != 0u) return 0;
+    if (buf == nil || buf.device != dev || (off & 3u) != 0u) return 0;
     if (off > buf.length || need > buf.length - off) return 0;
     if (need > (size_t)UINT32_MAX || off > (size_t)UINT32_MAX - need) return 0;
     return 1;
@@ -703,7 +704,7 @@ static NSString *ctrl_metal_source_part1(void)
         "    for (uint idx = tid; idx < n * n; idx += TG) {\n"
         "        uint i = idx / n, j = idx - i * n;\n"
         "        if (i < j) {\n"
-        "            float v = 0.5f * (M[i * LD + j] + M[j * LD + i]);\n"
+        "            float v = 0.5f * M[i * LD + j] + 0.5f * M[j * LD + i];\n"
         "            M[i * LD + j] = v;\n"
         "            M[j * LD + i] = v;\n"
         "        }\n"
@@ -857,15 +858,15 @@ static NSString *ctrl_metal_source_part1(void)
         "        if (!isfinite(a) || !isfinite(b)) nf = 1u;\n"
         "        else {\n"
         "            lmx = fmax(lmx, fabs(a));\n"
-        "            lasym = fmax(lasym, fabs(a - b));\n"
-        "            S[r * LD + c] = 0.5f * (a + b);\n"
+        "            lasym = fmax(lasym, fabs(0.5f * a - 0.5f * b));\n"
+        "            S[r * LD + c] = 0.5f * a + 0.5f * b;\n"
         "        }\n"
         "    }\n"
         "    float mx = tg_max_nan<TG>(lmx, nf, tid, sred);\n"
         "    if (isnan(mx)) return CTRL_ST_NONFINITE;\n"
         "    float asym = tg_max_nan<TG>(lasym, 0u, tid, sred);\n"
         "    if (mx == 0.0f) return req_spd ? CTRL_ST_RANGE : 0u;\n"
-        "    if (asym > 1.0e-3f * mx) return CTRL_ST_RANGE;\n"
+        "    if (asym > 0.5e-3f * mx) return CTRL_ST_RANGE;\n"
         "    if (req_spd) {\n"
         "        return tg_chol<LD, TG>(S, L_out, n, tid, sred, sok) ? 0u : CTRL_ST_RANGE;\n"
         "    }\n"
@@ -1466,14 +1467,19 @@ static NSString *ctrl_metal_source_part1(void)
         "\n"
         "static inline int dev_solve_tiny4(thread float M[4][4],\n"
         "                                  thread float rhs[4],\n"
-        "                                  thread float x[4], uint k) {\n"
+        "                                  thread float x[4], uint k,\n"
+        "                                  float ref_scale) {\n"
         "    uint cp[4] = {0u, 1u, 2u, 3u};\n"
+        "    float piv_tol = 1.0e-7f * (ref_scale > 0.0f ? ref_scale : 1.0f);\n"
         "    for (uint p = 0u; p < k; p++) {\n"
         "        uint br = p, bc = p; float best = 0.0f;\n"
         "        for (uint r = p; r < k; r++)\n"
-        "            for (uint c = p; c < k; c++)\n"
-        "                if (fabs(M[r][c]) > best) { best = fabs(M[r][c]); br = r; bc = c; }\n"
-        "        if (!(best > 1.0e-7f) || !isfinite(best)) return 0;\n"
+        "            for (uint c = p; c < k; c++) {\n"
+        "                float av = fabs(M[r][c]);\n"
+        "                if (!isfinite(av)) return 0;\n"
+        "                if (av > best) { best = av; br = r; bc = c; }\n"
+        "            }\n"
+        "        if (!(best > piv_tol) || !isfinite(best)) return 0;\n"
         "        if (br != p) {\n"
         "            for (uint c = 0u; c < k; c++) { float t = M[p][c]; M[p][c] = M[br][c]; M[br][c] = t; }\n"
         "            float tr = rhs[p]; rhs[p] = rhs[br]; rhs[br] = tr;\n"
@@ -1536,7 +1542,7 @@ static NSString *ctrl_metal_source_part1(void)
         "                }\n"
         "            }\n"
         "            float sol[4] = {0.0f, 0.0f, 0.0f, 0.0f};\n"
-        "            if (!dev_solve_tiny4(M4, rhs, sol, dk * dl)) return 0;\n"
+        "            if (!dev_solve_tiny4(M4, rhs, sol, dk * dl, 1.0f)) return 0;\n"
         "            for (uint a = 0u; a < dk; a++)\n"
         "                for (uint b = 0u; b < dl; b++)\n"
         "                    Y[(k + a) * LD + (l + b)] = sol[b * dk + a];\n"
@@ -1550,7 +1556,8 @@ static NSString *ctrl_metal_source_part1(void)
         "// Quasi-triangular discrete Lyapunov R*Y*R^T - Y = Y_in (in-place, t0)\n"
         "template<uint LD>\n"
         "static inline int dev_dlyap_quasi(threadgroup const float *R,\n"
-        "                                  threadgroup float *Y, uint n) {\n"
+        "                                  threadgroup float *Y, uint n,\n"
+        "                                  float ref_scale) {\n"
         "    int le = int(n) - 1;\n"
         "    while (le >= 0) {\n"
         "        uint dl = (le > 0 && R[le * LD + (le - 1)] != 0.0f) ? 2u : 1u;\n"
@@ -1585,7 +1592,7 @@ static NSString *ctrl_metal_source_part1(void)
         "                }\n"
         "            }\n"
         "            float sol[4] = {0.0f, 0.0f, 0.0f, 0.0f};\n"
-        "            if (!dev_solve_tiny4(M4, rhs, sol, dk * dl)) return 0;\n"
+        "            if (!dev_solve_tiny4(M4, rhs, sol, dk * dl, ref_scale)) return 0;\n"
         "            for (uint a = 0u; a < dk; a++)\n"
         "                for (uint b = 0u; b < dl; b++)\n"
         "                    Y[(k + a) * LD + (l + b)] = sol[b * dk + a];\n"
@@ -1714,8 +1721,28 @@ static NSString *ctrl_metal_source_part2(void)
         "        }\n"
         "        const float mults[5] = {1.0f, 1.73f, 0.57f, 3.17f, 0.31f};\n"
         "        int ok_c = 0;\n"
+        "        int dirty = 0;\n"
         "        for (int tries = 0; tries < 5; tries++) {\n"
         "            if (p.cayley_gamma > 0.0f && tries > 0) break;\n"
+        "            if (dirty != 0) {\n"
+        "                for (uint i = tid; i < LD * LD; i += TG) {\n"
+        "                    uint r = i / LD, c = i - r * LD;\n"
+        "                    s6[i] = (r < n && c < n) ? ((0.5f * Qd[r * n + c] + 0.5f * Qd[c * n + r]) / p_scale) : 0.0f;\n"
+        "                    s2[i] = (r < m && c < m) ? (0.5f * Rd[r * m + c] + 0.5f * Rd[c * m + r]) : 0.0f;\n"
+        "                    s3[i] = (r < m && c < n) ? Bd[c * m + r] : 0.0f;\n"
+        "                }\n"
+        "                threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "                if (!tg_chol<LD, TG>(s2, s1, m, tid, sred, &sok)) break;\n"
+        "                tg_trsm_l<LD, TG>(s1, s3, s4, m, n, tid);\n"
+        "                tg_mma_tn<LD>(s4, s4, s5, tid);\n"
+        "                tg_sym<LD, TG>(s5, n, tid);\n"
+        "                for (uint i = tid; i < LD * LD; i += TG) {\n"
+        "                    uint r = i / LD, c = i - r * LD;\n"
+        "                    s5[i] = (r < n && c < n) ? (s5[i] * p_scale) : 0.0f;\n"
+        "                }\n"
+        "                threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "                dirty = 0;\n"
+        "            }\n"
         "            float gam = g_base * mults[tries];\n"
         "            for (uint i = tid; i < LD * LD; i += TG) {\n"
         "                uint r = i / LD, c = i - r * LD;\n"
@@ -1739,6 +1766,7 @@ static NSString *ctrl_metal_source_part2(void)
         "            }\n"
         "            threadgroup_barrier(mem_flags::mem_threadgroup);\n"
         "            if (!tg_lu_solve<LD, TG>(s2, piv2, s3, s4, n, n, tid, &sok)) continue;\n"
+        "            dirty = 1;\n"
         "            for (uint i = tid; i < LD * LD; i += TG) {\n"
         "                uint r = i / LD, c = i - r * LD;\n"
         "                s6[i] = (r < n && c < n) ? (2.0f * gam * s4[i]) : 0.0f;\n"
@@ -1886,7 +1914,7 @@ static NSString *ctrl_metal_source_part2(void)
         "            tg_mma_tn<LD>(s0, s1, s2, tid);\n"
         "            for (uint idx = tid; idx < mm; idx += TG) {\n"
         "                uint r = idx / m, c = idx - r * m;\n"
-        "                s2[r * LD + c] += 0.5f * (Rd[r * m + c] + Rd[c * m + r]);\n"
+        "                s2[r * LD + c] += 0.5f * Rd[r * m + c] + 0.5f * Rd[c * m + r];\n"
         "            }\n"
         "            threadgroup_barrier(mem_flags::mem_threadgroup);\n"
         "            tg_sym<LD, TG>(s2, m, tid);\n"
@@ -1907,7 +1935,7 @@ static NSString *ctrl_metal_source_part2(void)
         "            // CARE: K = R^{-1} * PB^T\n"
         "            for (uint i = tid; i < LD * LD; i += TG) {\n"
         "                uint r = i / LD, c = i - r * LD;\n"
-        "                s2[i] = (r < m && c < m) ? (0.5f * (Rd[r * m + c] + Rd[c * m + r])) : 0.0f;\n"
+        "                s2[i] = (r < m && c < m) ? (0.5f * Rd[r * m + c] + 0.5f * Rd[c * m + r]) : 0.0f;\n"
         "            }\n"
         "            threadgroup_barrier(mem_flags::mem_threadgroup);\n"
         "            if (!tg_chol<LD, TG>(s2, s3, m, tid, sred, &sok)) {\n"
@@ -2292,7 +2320,9 @@ static NSString *ctrl_metal_source_part2(void)
         "        }\n"
         "        if (isnan(tg_max_nan<TG>(0.0f, xbad, tid, sred))) {\n"
         "            if (tid == 0u) atomic_fetch_or_explicit(&st->status_flags, CTRL_ST_NONFINITE, memory_order_relaxed);\n"
+        "            return;\n"
         "        }\n"
+        "        if (tid == 0u) atomic_fetch_max_explicit(&st->max_iters, it_used > 0u ? it_used : 1u, memory_order_relaxed);\n"
         "        return;\n"
         "    }\n"
         "    // Discrete Bartels-Stewart fallback\n"
@@ -2310,7 +2340,12 @@ static NSString *ctrl_metal_source_part2(void)
         "    }\n"
         "    tg_mma_tn<LD>(s1, s4, s5, tid);\n"
         "    tg_mma_nn<LD>(s5, s1, s6, tid);\n"
-        "    if (tid == 0u) sok = dev_dlyap_quasi<LD>(s0, s6, n);\n"
+        "    float ref_s = 1.0f;\n"
+        "    if (sAB > 1.0f) {\n"
+        "        float s2 = sAB * sAB;\n"
+        "        ref_s = isfinite(s2) ? s2 : FLT_MAX;\n"
+        "    }\n"
+        "    if (tid == 0u) sok = dev_dlyap_quasi<LD>(s0, s6, n, ref_s);\n"
         "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
         "    if (sok == 0) {\n"
         "        if (tid == 0u) atomic_fetch_or_explicit(&st->status_flags, CTRL_ST_RANGE, memory_order_relaxed);\n"
@@ -2327,7 +2362,9 @@ static NSString *ctrl_metal_source_part2(void)
         "    }\n"
         "    if (isnan(tg_max_nan<TG>(0.0f, xbad, tid, sred))) {\n"
         "        if (tid == 0u) atomic_fetch_or_explicit(&st->status_flags, CTRL_ST_NONFINITE, memory_order_relaxed);\n"
+        "        return;\n"
         "    }\n"
+        "    if (tid == 0u) atomic_fetch_max_explicit(&st->max_iters, it_used > 0u ? it_used : 1u, memory_order_relaxed);\n"
         "}\n"
         "\n"
         "// Ultra-lean 4-matrix Discrete Smith Doubling kernel (high occupancy!)\n"
@@ -2953,7 +2990,7 @@ static NSString *ctrl_metal_source_part3(void)
         "    const bool constrained = has_x_bnd || has_u_bnd;\n"
         "    float rho = p.rho;\n"
         "    if (rho == 0.0f) {\n"
-        "        float sc = sQv > 0.0f ? sqrt(sQv * sRv) : sRv;\n"
+        "        float sc = sQv > 0.0f ? (sqrt(sQv) * sqrt(sRv)) : sRv;\n"
         "        rho = clamp(sc, 1.0e-2f, 1.0e3f);\n"
         "    }\n"
         "    const float rho_x = has_x_bnd ? rho : 0.0f;\n"
@@ -3134,7 +3171,10 @@ static NSString *ctrl_metal_source_part3(void)
         "                    float xi = simd_shuffle(x_i, i);\n"
         "                    if (tid < m) u_j = fma(-ws[off_K + k * nm + tid * n + i], xi, u_j);\n"
         "                }\n"
-        "                if (tid < m) ws[off_u + k * m + tid] = u_j;\n"
+        "                if (tid < m) {\n"
+        "                    if (!isfinite(u_j)) fbad = 1u;\n"
+        "                    ws[off_u + k * m + tid] = u_j;\n"
+        "                }\n"
         "                float xn_i = (tid < n && p.has_c != 0u) ? cd[k * n + tid] : 0.0f;\n"
         "                for (uint l = 0u; l < n; l++) {\n"
         "                    float xl = simd_shuffle(x_i, l);\n"
@@ -3250,6 +3290,7 @@ static NSString *ctrl_metal_source_part3(void)
         "            for (uint j = tid; j < m; j += TG) {\n"
         "                float s = -ws[off_d + k * m + j];\n"
         "                for (uint i = 0u; i < n; i++) s = fma(-ws[off_K + k * nm + j * n + i], ws[off_x + k * n + i], s);\n"
+        "                if (!isfinite(s)) fbad = 1u;\n"
         "                ws[off_u + k * m + j] = s;\n"
         "            }\n"
         "            threadgroup_barrier(mem_flags::mem_threadgroup);\n"
@@ -3262,8 +3303,8 @@ static NSString *ctrl_metal_source_part3(void)
         "            }\n"
         "            threadgroup_barrier(mem_flags::mem_threadgroup);\n"
         "        }\n"
-        "        if (fbad != 0u) {\n"
-        "            atomic_fetch_or_explicit(&st->status_flags, CTRL_ST_NONFINITE, memory_order_relaxed);\n"
+        "        if (isnan(tg_max_nan<TG>(0.0f, fbad, tid, sred))) {\n"
+        "            if (tid == 0u) atomic_fetch_or_explicit(&st->status_flags, CTRL_ST_NONFINITE, memory_order_relaxed);\n"
         "            return;\n"
         "        }\n"
         "        if (!constrained) break;\n"
@@ -3345,7 +3386,7 @@ static NSString *ctrl_metal_source_part3(void)
         "            for (uint i = 0u; i < n; i++) {\n"
         "                float s = 0.0f, xi = ws[off_x + T * n + i];\n"
         "                for (uint l = 0u; l < n; l++) {\n"
-        "                    float qfil = p.has_Qf != 0u ? (0.5f * (Qfd[i * n + l] + Qfd[l * n + i])) : sQ[i * NMAX + l];\n"
+        "                    float qfil = p.has_Qf != 0u ? (0.5f * Qfd[i * n + l] + 0.5f * Qfd[l * n + i]) : sQ[i * NMAX + l];\n"
         "                    s = fma(qfil, ws[off_x + T * n + l], s);\n"
         "                }\n"
         "                lc = fma(0.5f * xi, s, lc);\n"
@@ -4999,12 +5040,15 @@ static ctrl_hetero_track *hetero_find_locked(bm_gpu_ctrl *ctx, uint32_t op,
 }
 
 static double hetero_choose_frac(bm_gpu_ctrl *ctx, uint32_t op, uint64_t key,
-                                 double init_frac, int *is_probe_out)
+                                 double init_frac, int *is_probe_out,
+                                 int *has_override_out)
 {
     *is_probe_out = 0;
+    *has_override_out = 0;
     pthread_mutex_lock(&ctx->cal_lock);
     float ov = ctx->split_override;
     if (ov > 0.0f) {
+        *has_override_out = 1;
         pthread_mutex_unlock(&ctx->cal_lock);
         return (double)ov;
     }
@@ -5281,7 +5325,7 @@ static bm_status encode_riccati_internal(
     const bm_ctrl_riccati_params *params, uint32_t b0, uint32_t b1,
     int want_summary, BmCtrlScratch **sc_keep)
 {
-    if (ctx == NULL || cb == nil) return BM_ERR_ARG;
+    if (ctx == NULL || cb == nil || cb.device != ctx->dev) return BM_ERR_ARG;
     bm_status st = bm_ctrl_riccati_params_check(params);
     if (st != BM_OK) return st;
 
@@ -5297,15 +5341,15 @@ static bm_status encode_riccati_internal(
 
     const size_t B = params->batch, n = params->n, m = params->m;
     const size_t nn_b = B * n * n * 4u, nm_b = B * n * m * 4u, mm_b = B * m * m * 4u;
-    if (!check_range(a_b, A.off, nn_b) || !check_range(b_b, B_mat.off, nm_b) ||
-        !check_range(q_b, Q.off, nn_b) || !check_range(r_b, R.off, mm_b) ||
-        !check_range(p_b, P_out.off, nn_b)) {
+    if (!check_range(ctx->dev, a_b, A.off, nn_b) || !check_range(ctx->dev, b_b, B_mat.off, nm_b) ||
+        !check_range(ctx->dev, q_b, Q.off, nn_b) || !check_range(ctx->dev, r_b, R.off, mm_b) ||
+        !check_range(ctx->dev, p_b, P_out.off, nn_b)) {
         return BM_ERR_ARG;
     }
-    if (k_b != nil && !check_range(k_b, K_out.off, nm_b)) return BM_ERR_ARG;
-    if (rh_b != nil && !check_range(rh_b, rho_out.off, B * 4u)) return BM_ERR_ARG;
-    if (st_b != nil && !check_range(st_b, stable_out.off, B * 4u)) return BM_ERR_ARG;
-    if (sm_b != nil && !check_range(sm_b, summary.off, CTRL_SUM_BYTES)) return BM_ERR_ARG;
+    if (k_b != nil && !check_range(ctx->dev, k_b, K_out.off, nm_b)) return BM_ERR_ARG;
+    if (rh_b != nil && !check_range(ctx->dev, rh_b, rho_out.off, B * 4u)) return BM_ERR_ARG;
+    if (st_b != nil && !check_range(ctx->dev, st_b, stable_out.off, B * 4u)) return BM_ERR_ARG;
+    if (sm_b != nil && !check_range(ctx->dev, sm_b, summary.off, CTRL_SUM_BYTES)) return BM_ERR_ARG;
 
     ctrl_mtl_range outs[5] = {
         {p_b, P_out.off, nn_b},
@@ -5423,7 +5467,7 @@ static bm_status encode_lyap_internal(
     const bm_ctrl_lyap_params *params, uint32_t b0, uint32_t b1,
     int want_summary, BmCtrlScratch **sc_keep)
 {
-    if (ctx == NULL || cb == nil) return BM_ERR_ARG;
+    if (ctx == NULL || cb == nil || cb.device != ctx->dev) return BM_ERR_ARG;
     bm_status st = bm_ctrl_lyap_params_check(params);
     if (st != BM_OK) return st;
 
@@ -5438,12 +5482,12 @@ static bm_status encode_lyap_internal(
 
     const size_t B = params->batch, n = params->n, m = params->m;
     const size_t nn_b = B * n * n * 4u, mm_b = B * m * m * 4u, nm_b = B * n * m * 4u;
-    if (!check_range(a_b, A.off, nn_b) || !check_range(c_b, C_mat.off, nm_b) ||
-        !check_range(x_b, X_out.off, nm_b)) {
+    if (!check_range(ctx->dev, a_b, A.off, nn_b) || !check_range(ctx->dev, c_b, C_mat.off, nm_b) ||
+        !check_range(ctx->dev, x_b, X_out.off, nm_b)) {
         return BM_ERR_ARG;
     }
-    if (b_b != nil && !check_range(b_b, B_mat.off, mm_b)) return BM_ERR_ARG;
-    if (sm_b != nil && !check_range(sm_b, summary.off, CTRL_SUM_BYTES)) return BM_ERR_ARG;
+    if (b_b != nil && !check_range(ctx->dev, b_b, B_mat.off, mm_b)) return BM_ERR_ARG;
+    if (sm_b != nil && !check_range(ctx->dev, sm_b, summary.off, CTRL_SUM_BYTES)) return BM_ERR_ARG;
 
     ctrl_mtl_range outs[2] = {
         {x_b, X_out.off, nm_b},
@@ -5574,7 +5618,7 @@ static bm_status encode_mpc_internal(
     const bm_ctrl_mpc_params *params, uint32_t b0, uint32_t b1,
     int want_summary, BmCtrlScratch **sc_keep)
 {
-    if (ctx == NULL || cb == nil) return BM_ERR_ARG;
+    if (ctx == NULL || cb == nil || cb.device != ctx->dev) return BM_ERR_ARG;
     bm_status st = bm_ctrl_mpc_params_check(params);
     if (st != BM_OK) return st;
 
@@ -5603,24 +5647,24 @@ static bm_status encode_mpc_internal(
     const size_t tn_b = B * T * n * 4u, tm_b = B * T * m * 4u;
     const size_t bn_b = B * n * 4u, bm_b = B * m * 4u, xo_len = B * (T + 1u) * n * 4u;
 
-    if (!check_range(a_b, A.off, nn_b) || !check_range(b_b, B_mat.off, nm_b) ||
-        !check_range(q_b, Q.off, nn_b) || !check_range(r_b, R.off, mm_b) ||
-        !check_range(x0_b, x0.off, bn_b) || !check_range(xo_b, X_out.off, xo_len) ||
-        !check_range(uo_b, U_out.off, tm_b)) {
+    if (!check_range(ctx->dev, a_b, A.off, nn_b) || !check_range(ctx->dev, b_b, B_mat.off, nm_b) ||
+        !check_range(ctx->dev, q_b, Q.off, nn_b) || !check_range(ctx->dev, r_b, R.off, mm_b) ||
+        !check_range(ctx->dev, x0_b, x0.off, bn_b) || !check_range(ctx->dev, xo_b, X_out.off, xo_len) ||
+        !check_range(ctx->dev, uo_b, U_out.off, tm_b)) {
         return BM_ERR_ARG;
     }
-    if (cd_b != nil && !check_range(cd_b, c_drift.off, tn_b)) return BM_ERR_ARG;
-    if (qf_b != nil && !check_range(qf_b, Qf.off, nn_b)) return BM_ERR_ARG;
-    if (ql_b != nil && !check_range(ql_b, q_lin.off, tn_b)) return BM_ERR_ARG;
-    if (rl_b != nil && !check_range(rl_b, r_lin.off, tm_b)) return BM_ERR_ARG;
-    if (qfl_b != nil && !check_range(qfl_b, qf_lin.off, bn_b)) return BM_ERR_ARG;
-    if (xmn_b != nil && !check_range(xmn_b, x_min.off, bn_b)) return BM_ERR_ARG;
-    if (xmx_b != nil && !check_range(xmx_b, x_max.off, bn_b)) return BM_ERR_ARG;
-    if (umn_b != nil && !check_range(umn_b, u_min.off, bm_b)) return BM_ERR_ARG;
-    if (umx_b != nil && !check_range(umx_b, u_max.off, bm_b)) return BM_ERR_ARG;
-    if (co_b != nil && !check_range(co_b, cost_out.off, B * 4u)) return BM_ERR_ARG;
-    if (io_b != nil && !check_range(io_b, iters_out.off, B * 4u)) return BM_ERR_ARG;
-    if (sm_b != nil && !check_range(sm_b, summary.off, CTRL_SUM_BYTES)) return BM_ERR_ARG;
+    if (cd_b != nil && !check_range(ctx->dev, cd_b, c_drift.off, tn_b)) return BM_ERR_ARG;
+    if (qf_b != nil && !check_range(ctx->dev, qf_b, Qf.off, nn_b)) return BM_ERR_ARG;
+    if (ql_b != nil && !check_range(ctx->dev, ql_b, q_lin.off, tn_b)) return BM_ERR_ARG;
+    if (rl_b != nil && !check_range(ctx->dev, rl_b, r_lin.off, tm_b)) return BM_ERR_ARG;
+    if (qfl_b != nil && !check_range(ctx->dev, qfl_b, qf_lin.off, bn_b)) return BM_ERR_ARG;
+    if (xmn_b != nil && !check_range(ctx->dev, xmn_b, x_min.off, bn_b)) return BM_ERR_ARG;
+    if (xmx_b != nil && !check_range(ctx->dev, xmx_b, x_max.off, bn_b)) return BM_ERR_ARG;
+    if (umn_b != nil && !check_range(ctx->dev, umn_b, u_min.off, bm_b)) return BM_ERR_ARG;
+    if (umx_b != nil && !check_range(ctx->dev, umx_b, u_max.off, bm_b)) return BM_ERR_ARG;
+    if (co_b != nil && !check_range(ctx->dev, co_b, cost_out.off, B * 4u)) return BM_ERR_ARG;
+    if (io_b != nil && !check_range(ctx->dev, io_b, iters_out.off, B * 4u)) return BM_ERR_ARG;
+    if (sm_b != nil && !check_range(ctx->dev, sm_b, summary.off, CTRL_SUM_BYTES)) return BM_ERR_ARG;
 
     ctrl_mtl_range outs[5] = {
         {xo_b, X_out.off, xo_len},
@@ -5768,7 +5812,7 @@ static bm_status encode_balred_internal(
     const bm_ctrl_balred_params *params, uint32_t b0, uint32_t b1,
     int want_summary, BmCtrlScratch **sc_keep)
 {
-    if (ctx == NULL || cb == nil) return BM_ERR_ARG;
+    if (ctx == NULL || cb == nil || cb.device != ctx->dev) return BM_ERR_ARG;
     bm_status st = bm_ctrl_balred_params_check(params);
     if (st != BM_OK) return st;
 
@@ -5782,16 +5826,16 @@ static bm_status encode_balred_internal(
     id<MTLBuffer> sm_b = (__bridge id<MTLBuffer>)summary.buf;
 
     const size_t B = params->batch, n = params->n, p = params->p, q = params->q, r = params->r;
-    if (!check_range(a_b, A.off, B * n * n * 4u) ||
-        !check_range(b_b, B_mat.off, B * n * p * 4u) ||
-        !check_range(c_b, C_mat.off, B * q * n * 4u) ||
-        !check_range(ar_b, Ar_out.off, B * r * r * 4u) ||
-        !check_range(br_b, Br_out.off, B * r * p * 4u) ||
-        !check_range(cr_b, Cr_out.off, B * q * r * 4u)) {
+    if (!check_range(ctx->dev, a_b, A.off, B * n * n * 4u) ||
+        !check_range(ctx->dev, b_b, B_mat.off, B * n * p * 4u) ||
+        !check_range(ctx->dev, c_b, C_mat.off, B * q * n * 4u) ||
+        !check_range(ctx->dev, ar_b, Ar_out.off, B * r * r * 4u) ||
+        !check_range(ctx->dev, br_b, Br_out.off, B * r * p * 4u) ||
+        !check_range(ctx->dev, cr_b, Cr_out.off, B * q * r * 4u)) {
         return BM_ERR_ARG;
     }
-    if (hs_b != nil && !check_range(hs_b, hsv_out.off, B * n * 4u)) return BM_ERR_ARG;
-    if (sm_b != nil && !check_range(sm_b, summary.off, CTRL_SUM_BYTES)) return BM_ERR_ARG;
+    if (hs_b != nil && !check_range(ctx->dev, hs_b, hsv_out.off, B * n * 4u)) return BM_ERR_ARG;
+    if (sm_b != nil && !check_range(ctx->dev, sm_b, summary.off, CTRL_SUM_BYTES)) return BM_ERR_ARG;
 
     ctrl_mtl_range outs[5] = {
         {ar_b, Ar_out.off, B * r * r * 4u},
@@ -5906,7 +5950,7 @@ static bm_status encode_zono_internal(
     const bm_ctrl_zonotope_params *params, uint32_t b0, uint32_t b1,
     int want_summary, BmCtrlScratch **sc_keep)
 {
-    if (ctx == NULL || cb == nil) return BM_ERR_ARG;
+    if (ctx == NULL || cb == nil || cb.device != ctx->dev) return BM_ERR_ARG;
     bm_status st = bm_ctrl_zonotope_params_check(params);
     if (st != BM_OK) return st;
 
@@ -5941,23 +5985,23 @@ static bm_status encode_zono_internal(
     const size_t B = params->batch, T = params->horizon, n = params->n, m = params->m;
     const size_t g0 = params->g0, gu = params->gu, gw = params->gw;
     const size_t mg = params->max_gens, nh = params->n_halfspaces;
-    if (!check_range(a_b, A.off, B * n * n * 4u) ||
-        !check_range(c0_b, c0.off, B * n * 4u) ||
-        !check_range(g0_b, G0.off, B * n * g0 * 4u) ||
-        !check_range(co_b, c_out.off, B * (T + 1u) * n * 4u) ||
-        !check_range(go_b, G_out.off, B * (T + 1u) * n * mg * 4u)) {
+    if (!check_range(ctx->dev, a_b, A.off, B * n * n * 4u) ||
+        !check_range(ctx->dev, c0_b, c0.off, B * n * 4u) ||
+        !check_range(ctx->dev, g0_b, G0.off, B * n * g0 * 4u) ||
+        !check_range(ctx->dev, co_b, c_out.off, B * (T + 1u) * n * 4u) ||
+        !check_range(ctx->dev, go_b, G_out.off, B * (T + 1u) * n * mg * 4u)) {
         return BM_ERR_ARG;
     }
-    if (b_b != nil && !check_range(b_b, B_mat.off, B * n * m * 4u)) return BM_ERR_ARG;
-    if (cu_b != nil && !check_range(cu_b, cu.off, B * m * 4u)) return BM_ERR_ARG;
-    if (gu_b != nil && !check_range(gu_b, Gu.off, B * m * gu * 4u)) return BM_ERR_ARG;
-    if (cw_b != nil && !check_range(cw_b, cw.off, B * n * 4u)) return BM_ERR_ARG;
-    if (gw_b != nil && !check_range(gw_b, Gw.off, B * n * gw * 4u)) return BM_ERR_ARG;
-    if (hm_b != nil && !check_range(hm_b, H_mat.off, B * nh * n * 4u)) return BM_ERR_ARG;
-    if (hv_b != nil && !check_range(hv_b, h_vec.off, B * nh * 4u)) return BM_ERR_ARG;
-    if (mg_b != nil && !check_range(mg_b, margin_out.off, B * (T + 1u) * nh * 4u)) return BM_ERR_ARG;
-    if (sf_b != nil && !check_range(sf_b, safe_out.off, B * 4u)) return BM_ERR_ARG;
-    if (sm_b != nil && !check_range(sm_b, summary.off, CTRL_SUM_BYTES)) return BM_ERR_ARG;
+    if (b_b != nil && !check_range(ctx->dev, b_b, B_mat.off, B * n * m * 4u)) return BM_ERR_ARG;
+    if (cu_b != nil && !check_range(ctx->dev, cu_b, cu.off, B * m * 4u)) return BM_ERR_ARG;
+    if (gu_b != nil && !check_range(ctx->dev, gu_b, Gu.off, B * m * gu * 4u)) return BM_ERR_ARG;
+    if (cw_b != nil && !check_range(ctx->dev, cw_b, cw.off, B * n * 4u)) return BM_ERR_ARG;
+    if (gw_b != nil && !check_range(ctx->dev, gw_b, Gw.off, B * n * gw * 4u)) return BM_ERR_ARG;
+    if (hm_b != nil && !check_range(ctx->dev, hm_b, H_mat.off, B * nh * n * 4u)) return BM_ERR_ARG;
+    if (hv_b != nil && !check_range(ctx->dev, hv_b, h_vec.off, B * nh * 4u)) return BM_ERR_ARG;
+    if (mg_b != nil && !check_range(ctx->dev, mg_b, margin_out.off, B * (T + 1u) * nh * 4u)) return BM_ERR_ARG;
+    if (sf_b != nil && !check_range(ctx->dev, sf_b, safe_out.off, B * 4u)) return BM_ERR_ARG;
+    if (sm_b != nil && !check_range(ctx->dev, sm_b, summary.off, CTRL_SUM_BYTES)) return BM_ERR_ARG;
 
     ctrl_mtl_range outs[5] = {
         {co_b, c_out.off, B * (T + 1u) * n * 4u},
@@ -6097,7 +6141,7 @@ static bm_status encode_mppi_internal(
     const bm_ctrl_mppi_params *params, uint32_t b0, uint32_t b1,
     int want_summary, BmCtrlScratch **sc_keep)
 {
-    if (ctx == NULL || cb == nil) return BM_ERR_ARG;
+    if (ctx == NULL || cb == nil || cb.device != ctx->dev) return BM_ERR_ARG;
     bm_status st = bm_ctrl_mppi_params_check(params);
     if (st != BM_OK) return st;
 
@@ -6127,22 +6171,22 @@ static bm_status encode_mppi_internal(
     const size_t tn_b = B * T * n * 4u, tm_b = B * T * m * 4u;
     const size_t xsz_b = B * (T + 1u) * n * 4u;
 
-    if (!check_range(a_b, A.off, nn_b) || !check_range(b_b, B_mat.off, nm_b) ||
-        !check_range(q_b, Q.off, nn_b) || !check_range(r_b, R.off, mm_b) ||
-        !check_range(x0_b, x0.off, B * n * 4u) ||
-        !check_range(uo_b, U_out.off, tm_b)) {
+    if (!check_range(ctx->dev, a_b, A.off, nn_b) || !check_range(ctx->dev, b_b, B_mat.off, nm_b) ||
+        !check_range(ctx->dev, q_b, Q.off, nn_b) || !check_range(ctx->dev, r_b, R.off, mm_b) ||
+        !check_range(ctx->dev, x0_b, x0.off, B * n * 4u) ||
+        !check_range(ctx->dev, uo_b, U_out.off, tm_b)) {
         return BM_ERR_ARG;
     }
-    if (cd_b != nil && !check_range(cd_b, c_drift.off, tn_b)) return BM_ERR_ARG;
-    if (qf_b != nil && !check_range(qf_b, Qf.off, nn_b)) return BM_ERR_ARG;
-    if (xr_b != nil && !check_range(xr_b, x_ref.off, xsz_b)) return BM_ERR_ARG;
-    if (un_b != nil && !check_range(un_b, u_nom.off, tm_b)) return BM_ERR_ARG;
-    if (umn_b != nil && !check_range(umn_b, u_min.off, B * m * 4u)) return BM_ERR_ARG;
-    if (umx_b != nil && !check_range(umx_b, u_max.off, B * m * 4u)) return BM_ERR_ARG;
-    if (ob_b != nil && !check_range(ob_b, obstacles.off, B * nobs * 16u)) return BM_ERR_ARG;
-    if (xo_b != nil && !check_range(xo_b, X_out.off, xsz_b)) return BM_ERR_ARG;
-    if (co_b != nil && !check_range(co_b, cost_out.off, B * 4u)) return BM_ERR_ARG;
-    if (sm_b != nil && !check_range(sm_b, summary.off, CTRL_SUM_BYTES)) return BM_ERR_ARG;
+    if (cd_b != nil && !check_range(ctx->dev, cd_b, c_drift.off, tn_b)) return BM_ERR_ARG;
+    if (qf_b != nil && !check_range(ctx->dev, qf_b, Qf.off, nn_b)) return BM_ERR_ARG;
+    if (xr_b != nil && !check_range(ctx->dev, xr_b, x_ref.off, xsz_b)) return BM_ERR_ARG;
+    if (un_b != nil && !check_range(ctx->dev, un_b, u_nom.off, tm_b)) return BM_ERR_ARG;
+    if (umn_b != nil && !check_range(ctx->dev, umn_b, u_min.off, B * m * 4u)) return BM_ERR_ARG;
+    if (umx_b != nil && !check_range(ctx->dev, umx_b, u_max.off, B * m * 4u)) return BM_ERR_ARG;
+    if (ob_b != nil && !check_range(ctx->dev, ob_b, obstacles.off, B * nobs * 16u)) return BM_ERR_ARG;
+    if (xo_b != nil && !check_range(ctx->dev, xo_b, X_out.off, xsz_b)) return BM_ERR_ARG;
+    if (co_b != nil && !check_range(ctx->dev, co_b, cost_out.off, B * 4u)) return BM_ERR_ARG;
+    if (sm_b != nil && !check_range(ctx->dev, sm_b, summary.off, CTRL_SUM_BYTES)) return BM_ERR_ARG;
 
     ctrl_mtl_range outs[4] = {
         {uo_b, U_out.off, tm_b},
@@ -6372,16 +6416,16 @@ bm_status bm_gpu_ctrl_riccati_f32(bm_gpu_ctrl *ctx, bm_ctrl_buf A,
         }
         const size_t B = params->batch, n = params->n, m = params->m;
         const size_t nn_b = B * n * n * 4u, nm_b = B * n * m * 4u, mm_b = B * m * m * 4u;
-        if (!check_range((__bridge id<MTLBuffer>)A.buf, A.off, nn_b) ||
-            !check_range((__bridge id<MTLBuffer>)B_mat.buf, B_mat.off, nm_b) ||
-            !check_range((__bridge id<MTLBuffer>)Q.buf, Q.off, nn_b) ||
-            !check_range((__bridge id<MTLBuffer>)R.buf, R.off, mm_b) ||
-            !check_range((__bridge id<MTLBuffer>)P_out.buf, P_out.off, nn_b)) {
+        if (!check_range(ctx->dev, (__bridge id<MTLBuffer>)A.buf, A.off, nn_b) ||
+            !check_range(ctx->dev, (__bridge id<MTLBuffer>)B_mat.buf, B_mat.off, nm_b) ||
+            !check_range(ctx->dev, (__bridge id<MTLBuffer>)Q.buf, Q.off, nn_b) ||
+            !check_range(ctx->dev, (__bridge id<MTLBuffer>)R.buf, R.off, mm_b) ||
+            !check_range(ctx->dev, (__bridge id<MTLBuffer>)P_out.buf, P_out.off, nn_b)) {
             return BM_ERR_ARG;
         }
-        if (K_out.buf != NULL && !check_range((__bridge id<MTLBuffer>)K_out.buf, K_out.off, nm_b)) return BM_ERR_ARG;
-        if (rho_out.buf != NULL && !check_range((__bridge id<MTLBuffer>)rho_out.buf, rho_out.off, B * 4u)) return BM_ERR_ARG;
-        if (stable_out.buf != NULL && !check_range((__bridge id<MTLBuffer>)stable_out.buf, stable_out.off, B * 4u)) return BM_ERR_ARG;
+        if (K_out.buf != NULL && !check_range(ctx->dev, (__bridge id<MTLBuffer>)K_out.buf, K_out.off, nm_b)) return BM_ERR_ARG;
+        if (rho_out.buf != NULL && !check_range(ctx->dev, (__bridge id<MTLBuffer>)rho_out.buf, rho_out.off, B * 4u)) return BM_ERR_ARG;
+        if (stable_out.buf != NULL && !check_range(ctx->dev, (__bridge id<MTLBuffer>)stable_out.buf, stable_out.off, B * 4u)) return BM_ERR_ARG;
 
         ctrl_mtl_range outs[4] = {
             {(__bridge id<MTLBuffer>)P_out.buf, P_out.off, nn_b},
@@ -6418,10 +6462,10 @@ bm_status bm_gpu_ctrl_riccati_f32(bm_gpu_ctrl *ctx, bm_ctrl_buf A,
             ((K_out.buf != NULL ? 1ull : 0ull) | (rho_out.buf != NULL ? 2ull : 0ull) |
              (stable_out.buf != NULL ? 4ull : 0ull)));
 
-        int is_probe = 0;
+        int is_probe = 0, has_override = 0;
         if (eff == BM_CTRL_HETERO) {
-            double frac = hetero_choose_frac(ctx, HOP_RICCATI, key, 0.72, &is_probe);
-            if (frac <= 0.0 && ctx->split_override <= 0.0f) {
+            double frac = hetero_choose_frac(ctx, HOP_RICCATI, key, 0.72, &is_probe, &has_override);
+            if (frac <= 0.0 && has_override == 0) {
                 uint64_t t0 = bm_cpu_now_ns();
                 st = bm_cpu_ctrl_riccati_f32(
                     (const float *)shared_ptr(A), (const float *)shared_ptr(B_mat),
@@ -6441,7 +6485,7 @@ bm_status bm_gpu_ctrl_riccati_f32(bm_gpu_ctrl *ctx, bm_ctrl_buf A,
                 {K_out, K_out.buf != NULL ? (uint64_t)n * m * 4ull : 0ull},
             };
             uint32_t split = choose_aligned_split_multi(params->batch, frac, prim, 2u);
-            if (split == 0u && frac < 0.5 && ctx->split_override <= 0.0f) {
+            if (split == 0u && frac < 0.5 && has_override == 0) {
                 uint64_t t0 = bm_cpu_now_ns();
                 st = bm_cpu_ctrl_riccati_f32(
                     (const float *)shared_ptr(A), (const float *)shared_ptr(B_mat),
@@ -6595,12 +6639,12 @@ bm_status bm_gpu_ctrl_lyapunov_f32(bm_gpu_ctrl *ctx, bm_ctrl_buf A,
 
         const size_t B = params->batch, n = params->n, m = params->m;
         const size_t nn_b = B * n * n * 4u, mm_b = B * m * m * 4u, nm_b = B * n * m * 4u;
-        if (!check_range((__bridge id<MTLBuffer>)A.buf, A.off, nn_b) ||
-            !check_range((__bridge id<MTLBuffer>)C_mat.buf, C_mat.off, nm_b) ||
-            !check_range((__bridge id<MTLBuffer>)X_out.buf, X_out.off, nm_b)) {
+        if (!check_range(ctx->dev, (__bridge id<MTLBuffer>)A.buf, A.off, nn_b) ||
+            !check_range(ctx->dev, (__bridge id<MTLBuffer>)C_mat.buf, C_mat.off, nm_b) ||
+            !check_range(ctx->dev, (__bridge id<MTLBuffer>)X_out.buf, X_out.off, nm_b)) {
             return BM_ERR_ARG;
         }
-        if (B_mat.buf != NULL && !check_range((__bridge id<MTLBuffer>)B_mat.buf, B_mat.off, mm_b)) {
+        if (B_mat.buf != NULL && !check_range(ctx->dev, (__bridge id<MTLBuffer>)B_mat.buf, B_mat.off, mm_b)) {
             return BM_ERR_ARG;
         }
         ctrl_mtl_range outs[1] = {{(__bridge id<MTLBuffer>)X_out.buf, X_out.off, nm_b}};
@@ -6627,10 +6671,10 @@ bm_status bm_gpu_ctrl_lyapunov_f32(bm_gpu_ctrl *ctx, bm_ctrl_buf A,
 
         uint64_t key = ctrl_shape_key(HOP_LYAP, B, ((uint64_t)n << 8) | m,
                                       (uint64_t)params->kind, 0ull);
-        int is_probe = 0;
+        int is_probe = 0, has_override = 0;
         if (eff == BM_CTRL_HETERO) {
-            double frac = hetero_choose_frac(ctx, HOP_LYAP, key, 0.72, &is_probe);
-            if (frac <= 0.0 && ctx->split_override <= 0.0f) {
+            double frac = hetero_choose_frac(ctx, HOP_LYAP, key, 0.72, &is_probe, &has_override);
+            if (frac <= 0.0 && has_override == 0) {
                 uint64_t t0 = bm_cpu_now_ns();
                 st = bm_cpu_ctrl_lyapunov_f32(
                     (const float *)shared_ptr(A), (const float *)shared_ptr(B_mat),
@@ -6645,7 +6689,7 @@ bm_status bm_gpu_ctrl_lyapunov_f32(bm_gpu_ctrl *ctx, bm_ctrl_buf A,
             }
             ctrl_out_stride prim[1] = {{X_out, (uint64_t)n * m * 4ull}};
             uint32_t split = choose_aligned_split_multi(params->batch, frac, prim, 1u);
-            if (split == 0u && frac < 0.5 && ctx->split_override <= 0.0f) {
+            if (split == 0u && frac < 0.5 && has_override == 0) {
                 uint64_t t0 = bm_cpu_now_ns();
                 st = bm_cpu_ctrl_lyapunov_f32(
                     (const float *)shared_ptr(A), (const float *)shared_ptr(B_mat),
@@ -6771,26 +6815,26 @@ bm_status bm_gpu_ctrl_mpc_solve_f32(
         const size_t tn_b = B * T * n * 4u, tm_b = B * T * m * 4u;
         const size_t bn_b = B * n * 4u, bm_b = B * m * 4u, xo_len = B * (T + 1u) * n * 4u;
 
-        if (!check_range((__bridge id<MTLBuffer>)A.buf, A.off, nn_b) ||
-            !check_range((__bridge id<MTLBuffer>)B_mat.buf, B_mat.off, nm_b) ||
-            !check_range((__bridge id<MTLBuffer>)Q.buf, Q.off, nn_b) ||
-            !check_range((__bridge id<MTLBuffer>)R.buf, R.off, mm_b) ||
-            !check_range((__bridge id<MTLBuffer>)x0.buf, x0.off, bn_b) ||
-            !check_range((__bridge id<MTLBuffer>)X_out.buf, X_out.off, xo_len) ||
-            !check_range((__bridge id<MTLBuffer>)U_out.buf, U_out.off, tm_b)) {
+        if (!check_range(ctx->dev, (__bridge id<MTLBuffer>)A.buf, A.off, nn_b) ||
+            !check_range(ctx->dev, (__bridge id<MTLBuffer>)B_mat.buf, B_mat.off, nm_b) ||
+            !check_range(ctx->dev, (__bridge id<MTLBuffer>)Q.buf, Q.off, nn_b) ||
+            !check_range(ctx->dev, (__bridge id<MTLBuffer>)R.buf, R.off, mm_b) ||
+            !check_range(ctx->dev, (__bridge id<MTLBuffer>)x0.buf, x0.off, bn_b) ||
+            !check_range(ctx->dev, (__bridge id<MTLBuffer>)X_out.buf, X_out.off, xo_len) ||
+            !check_range(ctx->dev, (__bridge id<MTLBuffer>)U_out.buf, U_out.off, tm_b)) {
             return BM_ERR_ARG;
         }
-        if (c_drift.buf != NULL && !check_range((__bridge id<MTLBuffer>)c_drift.buf, c_drift.off, tn_b)) return BM_ERR_ARG;
-        if (Qf.buf != NULL && !check_range((__bridge id<MTLBuffer>)Qf.buf, Qf.off, nn_b)) return BM_ERR_ARG;
-        if (q_lin.buf != NULL && !check_range((__bridge id<MTLBuffer>)q_lin.buf, q_lin.off, tn_b)) return BM_ERR_ARG;
-        if (r_lin.buf != NULL && !check_range((__bridge id<MTLBuffer>)r_lin.buf, r_lin.off, tm_b)) return BM_ERR_ARG;
-        if (qf_lin.buf != NULL && !check_range((__bridge id<MTLBuffer>)qf_lin.buf, qf_lin.off, bn_b)) return BM_ERR_ARG;
-        if (x_min.buf != NULL && !check_range((__bridge id<MTLBuffer>)x_min.buf, x_min.off, bn_b)) return BM_ERR_ARG;
-        if (x_max.buf != NULL && !check_range((__bridge id<MTLBuffer>)x_max.buf, x_max.off, bn_b)) return BM_ERR_ARG;
-        if (u_min.buf != NULL && !check_range((__bridge id<MTLBuffer>)u_min.buf, u_min.off, bm_b)) return BM_ERR_ARG;
-        if (u_max.buf != NULL && !check_range((__bridge id<MTLBuffer>)u_max.buf, u_max.off, bm_b)) return BM_ERR_ARG;
-        if (cost_out.buf != NULL && !check_range((__bridge id<MTLBuffer>)cost_out.buf, cost_out.off, B * 4u)) return BM_ERR_ARG;
-        if (iters_out.buf != NULL && !check_range((__bridge id<MTLBuffer>)iters_out.buf, iters_out.off, B * 4u)) return BM_ERR_ARG;
+        if (c_drift.buf != NULL && !check_range(ctx->dev, (__bridge id<MTLBuffer>)c_drift.buf, c_drift.off, tn_b)) return BM_ERR_ARG;
+        if (Qf.buf != NULL && !check_range(ctx->dev, (__bridge id<MTLBuffer>)Qf.buf, Qf.off, nn_b)) return BM_ERR_ARG;
+        if (q_lin.buf != NULL && !check_range(ctx->dev, (__bridge id<MTLBuffer>)q_lin.buf, q_lin.off, tn_b)) return BM_ERR_ARG;
+        if (r_lin.buf != NULL && !check_range(ctx->dev, (__bridge id<MTLBuffer>)r_lin.buf, r_lin.off, tm_b)) return BM_ERR_ARG;
+        if (qf_lin.buf != NULL && !check_range(ctx->dev, (__bridge id<MTLBuffer>)qf_lin.buf, qf_lin.off, bn_b)) return BM_ERR_ARG;
+        if (x_min.buf != NULL && !check_range(ctx->dev, (__bridge id<MTLBuffer>)x_min.buf, x_min.off, bn_b)) return BM_ERR_ARG;
+        if (x_max.buf != NULL && !check_range(ctx->dev, (__bridge id<MTLBuffer>)x_max.buf, x_max.off, bn_b)) return BM_ERR_ARG;
+        if (u_min.buf != NULL && !check_range(ctx->dev, (__bridge id<MTLBuffer>)u_min.buf, u_min.off, bm_b)) return BM_ERR_ARG;
+        if (u_max.buf != NULL && !check_range(ctx->dev, (__bridge id<MTLBuffer>)u_max.buf, u_max.off, bm_b)) return BM_ERR_ARG;
+        if (cost_out.buf != NULL && !check_range(ctx->dev, (__bridge id<MTLBuffer>)cost_out.buf, cost_out.off, B * 4u)) return BM_ERR_ARG;
+        if (iters_out.buf != NULL && !check_range(ctx->dev, (__bridge id<MTLBuffer>)iters_out.buf, iters_out.off, B * 4u)) return BM_ERR_ARG;
 
         ctrl_mtl_range outs[4] = {
             {(__bridge id<MTLBuffer>)X_out.buf, X_out.off, xo_len},
@@ -6842,10 +6886,10 @@ bm_status bm_gpu_ctrl_mpc_solve_f32(
                 (u_min.buf != NULL || u_max.buf != NULL ? 2ull : 0ull),
             (uint64_t)params->max_iters);
 
-        int is_probe = 0;
+        int is_probe = 0, has_override = 0;
         if (eff == BM_CTRL_HETERO) {
-            double frac = hetero_choose_frac(ctx, HOP_MPC, key, 0.72, &is_probe);
-            if (frac <= 0.0 && ctx->split_override <= 0.0f) {
+            double frac = hetero_choose_frac(ctx, HOP_MPC, key, 0.72, &is_probe, &has_override);
+            if (frac <= 0.0 && has_override == 0) {
                 uint64_t t0 = bm_cpu_now_ns();
                 st = bm_cpu_ctrl_mpc_solve_f32(
                     (const float *)shared_ptr(A), (const float *)shared_ptr(B_mat),
@@ -6870,7 +6914,7 @@ bm_status bm_gpu_ctrl_mpc_solve_f32(
                 {U_out, (uint64_t)T * m * 4ull},
             };
             uint32_t split = choose_aligned_split_multi(params->batch, frac, prim, 2u);
-            if (split == 0u && frac < 0.5 && ctx->split_override <= 0.0f) {
+            if (split == 0u && frac < 0.5 && has_override == 0) {
                 uint64_t t0 = bm_cpu_now_ns();
                 st = bm_cpu_ctrl_mpc_solve_f32(
                     (const float *)shared_ptr(A), (const float *)shared_ptr(B_mat),
@@ -7030,15 +7074,15 @@ bm_status bm_gpu_ctrl_balred_f32(bm_gpu_ctrl *ctx, bm_ctrl_buf A,
             return BM_ERR_ARG;
         }
         const size_t B = params->batch, n = params->n, p = params->p, q = params->q, r = params->r;
-        if (!check_range((__bridge id<MTLBuffer>)A.buf, A.off, B * n * n * 4u) ||
-            !check_range((__bridge id<MTLBuffer>)B_mat.buf, B_mat.off, B * n * p * 4u) ||
-            !check_range((__bridge id<MTLBuffer>)C_mat.buf, C_mat.off, B * q * n * 4u) ||
-            !check_range((__bridge id<MTLBuffer>)Ar_out.buf, Ar_out.off, B * r * r * 4u) ||
-            !check_range((__bridge id<MTLBuffer>)Br_out.buf, Br_out.off, B * r * p * 4u) ||
-            !check_range((__bridge id<MTLBuffer>)Cr_out.buf, Cr_out.off, B * q * r * 4u)) {
+        if (!check_range(ctx->dev, (__bridge id<MTLBuffer>)A.buf, A.off, B * n * n * 4u) ||
+            !check_range(ctx->dev, (__bridge id<MTLBuffer>)B_mat.buf, B_mat.off, B * n * p * 4u) ||
+            !check_range(ctx->dev, (__bridge id<MTLBuffer>)C_mat.buf, C_mat.off, B * q * n * 4u) ||
+            !check_range(ctx->dev, (__bridge id<MTLBuffer>)Ar_out.buf, Ar_out.off, B * r * r * 4u) ||
+            !check_range(ctx->dev, (__bridge id<MTLBuffer>)Br_out.buf, Br_out.off, B * r * p * 4u) ||
+            !check_range(ctx->dev, (__bridge id<MTLBuffer>)Cr_out.buf, Cr_out.off, B * q * r * 4u)) {
             return BM_ERR_ARG;
         }
-        if (hsv_out.buf != NULL && !check_range((__bridge id<MTLBuffer>)hsv_out.buf, hsv_out.off, B * n * 4u)) {
+        if (hsv_out.buf != NULL && !check_range(ctx->dev, (__bridge id<MTLBuffer>)hsv_out.buf, hsv_out.off, B * n * 4u)) {
             return BM_ERR_ARG;
         }
         ctrl_mtl_range outs[4] = {
@@ -7073,10 +7117,10 @@ bm_status bm_gpu_ctrl_balred_f32(bm_gpu_ctrl *ctx, bm_ctrl_buf A,
             ((uint64_t)r << 8) | (uint64_t)params->kind,
             hsv_out.buf != NULL ? 1ull : 0ull);
 
-        int is_probe = 0;
+        int is_probe = 0, has_override = 0;
         if (eff == BM_CTRL_HETERO) {
-            double frac = hetero_choose_frac(ctx, HOP_BALRED, key, 0.72, &is_probe);
-            if (frac <= 0.0 && ctx->split_override <= 0.0f) {
+            double frac = hetero_choose_frac(ctx, HOP_BALRED, key, 0.72, &is_probe, &has_override);
+            if (frac <= 0.0 && has_override == 0) {
                 uint64_t t0 = bm_cpu_now_ns();
                 st = bm_cpu_ctrl_balred_f32(
                     (const float *)shared_ptr(A), (const float *)shared_ptr(B_mat),
@@ -7097,7 +7141,7 @@ bm_status bm_gpu_ctrl_balred_f32(bm_gpu_ctrl *ctx, bm_ctrl_buf A,
                 {hsv_out, hsv_out.buf != NULL ? (uint64_t)n * 4ull : 0ull},
             };
             uint32_t split = choose_aligned_split_multi(params->batch, frac, prim, 4u);
-            if (split == 0u && frac < 0.5 && ctx->split_override <= 0.0f) {
+            if (split == 0u && frac < 0.5 && has_override == 0) {
                 uint64_t t0 = bm_cpu_now_ns();
                 st = bm_cpu_ctrl_balred_f32(
                     (const float *)shared_ptr(A), (const float *)shared_ptr(B_mat),
@@ -7237,22 +7281,22 @@ bm_status bm_gpu_ctrl_zonotope_reach_f32(
         const size_t B = params->batch, T = params->horizon, n = params->n, m = params->m;
         const size_t g0 = params->g0, gu = params->gu, gw = params->gw;
         const size_t mg = params->max_gens, nh = params->n_halfspaces;
-        if (!check_range((__bridge id<MTLBuffer>)A.buf, A.off, B * n * n * 4u) ||
-            !check_range((__bridge id<MTLBuffer>)c0.buf, c0.off, B * n * 4u) ||
-            !check_range((__bridge id<MTLBuffer>)G0.buf, G0.off, B * n * g0 * 4u) ||
-            !check_range((__bridge id<MTLBuffer>)c_out.buf, c_out.off, B * (T + 1u) * n * 4u) ||
-            !check_range((__bridge id<MTLBuffer>)G_out.buf, G_out.off, B * (T + 1u) * n * mg * 4u)) {
+        if (!check_range(ctx->dev, (__bridge id<MTLBuffer>)A.buf, A.off, B * n * n * 4u) ||
+            !check_range(ctx->dev, (__bridge id<MTLBuffer>)c0.buf, c0.off, B * n * 4u) ||
+            !check_range(ctx->dev, (__bridge id<MTLBuffer>)G0.buf, G0.off, B * n * g0 * 4u) ||
+            !check_range(ctx->dev, (__bridge id<MTLBuffer>)c_out.buf, c_out.off, B * (T + 1u) * n * 4u) ||
+            !check_range(ctx->dev, (__bridge id<MTLBuffer>)G_out.buf, G_out.off, B * (T + 1u) * n * mg * 4u)) {
             return BM_ERR_ARG;
         }
-        if (B_mat.buf != NULL && !check_range((__bridge id<MTLBuffer>)B_mat.buf, B_mat.off, B * n * m * 4u)) return BM_ERR_ARG;
-        if (cu.buf != NULL && !check_range((__bridge id<MTLBuffer>)cu.buf, cu.off, B * m * 4u)) return BM_ERR_ARG;
-        if (Gu.buf != NULL && !check_range((__bridge id<MTLBuffer>)Gu.buf, Gu.off, B * m * gu * 4u)) return BM_ERR_ARG;
-        if (cw.buf != NULL && !check_range((__bridge id<MTLBuffer>)cw.buf, cw.off, B * n * 4u)) return BM_ERR_ARG;
-        if (Gw.buf != NULL && !check_range((__bridge id<MTLBuffer>)Gw.buf, Gw.off, B * n * gw * 4u)) return BM_ERR_ARG;
-        if (H_mat.buf != NULL && !check_range((__bridge id<MTLBuffer>)H_mat.buf, H_mat.off, B * nh * n * 4u)) return BM_ERR_ARG;
-        if (h_vec.buf != NULL && !check_range((__bridge id<MTLBuffer>)h_vec.buf, h_vec.off, B * nh * 4u)) return BM_ERR_ARG;
-        if (margin_out.buf != NULL && !check_range((__bridge id<MTLBuffer>)margin_out.buf, margin_out.off, B * (T + 1u) * nh * 4u)) return BM_ERR_ARG;
-        if (safe_out.buf != NULL && !check_range((__bridge id<MTLBuffer>)safe_out.buf, safe_out.off, B * 4u)) return BM_ERR_ARG;
+        if (B_mat.buf != NULL && !check_range(ctx->dev, (__bridge id<MTLBuffer>)B_mat.buf, B_mat.off, B * n * m * 4u)) return BM_ERR_ARG;
+        if (cu.buf != NULL && !check_range(ctx->dev, (__bridge id<MTLBuffer>)cu.buf, cu.off, B * m * 4u)) return BM_ERR_ARG;
+        if (Gu.buf != NULL && !check_range(ctx->dev, (__bridge id<MTLBuffer>)Gu.buf, Gu.off, B * m * gu * 4u)) return BM_ERR_ARG;
+        if (cw.buf != NULL && !check_range(ctx->dev, (__bridge id<MTLBuffer>)cw.buf, cw.off, B * n * 4u)) return BM_ERR_ARG;
+        if (Gw.buf != NULL && !check_range(ctx->dev, (__bridge id<MTLBuffer>)Gw.buf, Gw.off, B * n * gw * 4u)) return BM_ERR_ARG;
+        if (H_mat.buf != NULL && !check_range(ctx->dev, (__bridge id<MTLBuffer>)H_mat.buf, H_mat.off, B * nh * n * 4u)) return BM_ERR_ARG;
+        if (h_vec.buf != NULL && !check_range(ctx->dev, (__bridge id<MTLBuffer>)h_vec.buf, h_vec.off, B * nh * 4u)) return BM_ERR_ARG;
+        if (margin_out.buf != NULL && !check_range(ctx->dev, (__bridge id<MTLBuffer>)margin_out.buf, margin_out.off, B * (T + 1u) * nh * 4u)) return BM_ERR_ARG;
+        if (safe_out.buf != NULL && !check_range(ctx->dev, (__bridge id<MTLBuffer>)safe_out.buf, safe_out.off, B * 4u)) return BM_ERR_ARG;
 
         ctrl_mtl_range outs[4] = {
             {(__bridge id<MTLBuffer>)c_out.buf, c_out.off, B * (T + 1u) * n * 4u},
@@ -7296,10 +7340,10 @@ bm_status bm_gpu_ctrl_zonotope_reach_f32(
             HOP_ZONO, B, ((uint64_t)T << 16) | ((uint64_t)n << 8) | m,
             ((uint64_t)mg << 16) | ((uint64_t)gu << 8) | gw, (uint64_t)nh);
 
-        int is_probe = 0;
+        int is_probe = 0, has_override = 0;
         if (eff == BM_CTRL_HETERO) {
-            double frac = hetero_choose_frac(ctx, HOP_ZONO, key, 0.72, &is_probe);
-            if (frac <= 0.0 && ctx->split_override <= 0.0f) {
+            double frac = hetero_choose_frac(ctx, HOP_ZONO, key, 0.72, &is_probe, &has_override);
+            if (frac <= 0.0 && has_override == 0) {
                 uint64_t t0 = bm_cpu_now_ns();
                 st = bm_cpu_ctrl_zonotope_reach_f32(
                     (const float *)shared_ptr(A), (const float *)shared_ptr(B_mat),
@@ -7323,7 +7367,7 @@ bm_status bm_gpu_ctrl_zonotope_reach_f32(
                 {margin_out, margin_out.buf != NULL ? (uint64_t)(T + 1u) * nh * 4ull : 0ull},
             };
             uint32_t split = choose_aligned_split_multi(params->batch, frac, prim, 3u);
-            if (split == 0u && frac < 0.5 && ctx->split_override <= 0.0f) {
+            if (split == 0u && frac < 0.5 && has_override == 0) {
                 uint64_t t0 = bm_cpu_now_ns();
                 st = bm_cpu_ctrl_zonotope_reach_f32(
                     (const float *)shared_ptr(A), (const float *)shared_ptr(B_mat),
@@ -7482,23 +7526,23 @@ bm_status bm_gpu_ctrl_mppi_f32(
         const size_t tn_b = B * T * n * 4u, tm_b = B * T * m * 4u;
         const size_t xsz_b = B * (T + 1u) * n * 4u;
 
-        if (!check_range((__bridge id<MTLBuffer>)A.buf, A.off, nn_b) ||
-            !check_range((__bridge id<MTLBuffer>)B_mat.buf, B_mat.off, nm_b) ||
-            !check_range((__bridge id<MTLBuffer>)Q.buf, Q.off, nn_b) ||
-            !check_range((__bridge id<MTLBuffer>)R.buf, R.off, mm_b) ||
-            !check_range((__bridge id<MTLBuffer>)x0.buf, x0.off, B * n * 4u) ||
-            !check_range((__bridge id<MTLBuffer>)U_out.buf, U_out.off, tm_b)) {
+        if (!check_range(ctx->dev, (__bridge id<MTLBuffer>)A.buf, A.off, nn_b) ||
+            !check_range(ctx->dev, (__bridge id<MTLBuffer>)B_mat.buf, B_mat.off, nm_b) ||
+            !check_range(ctx->dev, (__bridge id<MTLBuffer>)Q.buf, Q.off, nn_b) ||
+            !check_range(ctx->dev, (__bridge id<MTLBuffer>)R.buf, R.off, mm_b) ||
+            !check_range(ctx->dev, (__bridge id<MTLBuffer>)x0.buf, x0.off, B * n * 4u) ||
+            !check_range(ctx->dev, (__bridge id<MTLBuffer>)U_out.buf, U_out.off, tm_b)) {
             return BM_ERR_ARG;
         }
-        if (c_drift.buf != NULL && !check_range((__bridge id<MTLBuffer>)c_drift.buf, c_drift.off, tn_b)) return BM_ERR_ARG;
-        if (Qf.buf != NULL && !check_range((__bridge id<MTLBuffer>)Qf.buf, Qf.off, nn_b)) return BM_ERR_ARG;
-        if (x_ref.buf != NULL && !check_range((__bridge id<MTLBuffer>)x_ref.buf, x_ref.off, xsz_b)) return BM_ERR_ARG;
-        if (u_nom.buf != NULL && !check_range((__bridge id<MTLBuffer>)u_nom.buf, u_nom.off, tm_b)) return BM_ERR_ARG;
-        if (u_min.buf != NULL && !check_range((__bridge id<MTLBuffer>)u_min.buf, u_min.off, B * m * 4u)) return BM_ERR_ARG;
-        if (u_max.buf != NULL && !check_range((__bridge id<MTLBuffer>)u_max.buf, u_max.off, B * m * 4u)) return BM_ERR_ARG;
-        if (obstacles.buf != NULL && !check_range((__bridge id<MTLBuffer>)obstacles.buf, obstacles.off, B * nobs * 16u)) return BM_ERR_ARG;
-        if (X_out.buf != NULL && !check_range((__bridge id<MTLBuffer>)X_out.buf, X_out.off, xsz_b)) return BM_ERR_ARG;
-        if (cost_out.buf != NULL && !check_range((__bridge id<MTLBuffer>)cost_out.buf, cost_out.off, B * 4u)) return BM_ERR_ARG;
+        if (c_drift.buf != NULL && !check_range(ctx->dev, (__bridge id<MTLBuffer>)c_drift.buf, c_drift.off, tn_b)) return BM_ERR_ARG;
+        if (Qf.buf != NULL && !check_range(ctx->dev, (__bridge id<MTLBuffer>)Qf.buf, Qf.off, nn_b)) return BM_ERR_ARG;
+        if (x_ref.buf != NULL && !check_range(ctx->dev, (__bridge id<MTLBuffer>)x_ref.buf, x_ref.off, xsz_b)) return BM_ERR_ARG;
+        if (u_nom.buf != NULL && !check_range(ctx->dev, (__bridge id<MTLBuffer>)u_nom.buf, u_nom.off, tm_b)) return BM_ERR_ARG;
+        if (u_min.buf != NULL && !check_range(ctx->dev, (__bridge id<MTLBuffer>)u_min.buf, u_min.off, B * m * 4u)) return BM_ERR_ARG;
+        if (u_max.buf != NULL && !check_range(ctx->dev, (__bridge id<MTLBuffer>)u_max.buf, u_max.off, B * m * 4u)) return BM_ERR_ARG;
+        if (obstacles.buf != NULL && !check_range(ctx->dev, (__bridge id<MTLBuffer>)obstacles.buf, obstacles.off, B * nobs * 16u)) return BM_ERR_ARG;
+        if (X_out.buf != NULL && !check_range(ctx->dev, (__bridge id<MTLBuffer>)X_out.buf, X_out.off, xsz_b)) return BM_ERR_ARG;
+        if (cost_out.buf != NULL && !check_range(ctx->dev, (__bridge id<MTLBuffer>)cost_out.buf, cost_out.off, B * 4u)) return BM_ERR_ARG;
 
         ctrl_mtl_range outs[3] = {
             {(__bridge id<MTLBuffer>)U_out.buf, U_out.off, tm_b},
@@ -7545,10 +7589,10 @@ bm_status bm_gpu_ctrl_mppi_f32(
             ((uint64_t)T << 16) | ((uint64_t)n << 8) | m,
             ((uint64_t)nobs << 8) | (params->n_iters == 0u ? 1ull : params->n_iters));
 
-        int is_probe = 0;
+        int is_probe = 0, has_override = 0;
         if (eff == BM_CTRL_HETERO) {
-            double frac = hetero_choose_frac(ctx, HOP_MPPI, key, 0.78, &is_probe);
-            if (frac <= 0.0 && ctx->split_override <= 0.0f) {
+            double frac = hetero_choose_frac(ctx, HOP_MPPI, key, 0.78, &is_probe, &has_override);
+            if (frac <= 0.0 && has_override == 0) {
                 uint64_t t0 = bm_cpu_now_ns();
                 st = bm_cpu_ctrl_mppi_f32(
                     (const float *)shared_ptr(A), (const float *)shared_ptr(B_mat),
@@ -7571,7 +7615,7 @@ bm_status bm_gpu_ctrl_mppi_f32(
                 {X_out, X_out.buf != NULL ? (uint64_t)(T + 1u) * n * 4ull : 0ull},
             };
             uint32_t split = choose_aligned_split_multi(params->batch, frac, prim, 2u);
-            if (split == 0u && frac < 0.5 && ctx->split_override <= 0.0f) {
+            if (split == 0u && frac < 0.5 && has_override == 0) {
                 uint64_t t0 = bm_cpu_now_ns();
                 st = bm_cpu_ctrl_mppi_f32(
                     (const float *)shared_ptr(A), (const float *)shared_ptr(B_mat),
