@@ -5888,6 +5888,7 @@ bm_status bm_gpu_power_ybus_mismatch_f32(
                 return st;
             }
             if (path == 0 && g_items > 0ull && g_items < desc->n_scenarios) {
+                const uint64_t tw0 = bm_cpu_now_ns();
                 const uint32_t split = (uint32_t)g_items;
                 // O(N + M + nnz) topology pre-validation; per-scenario vm/va/ps/qs
                 // validation is fused into GPU & CPU workers in a single pass!
@@ -5933,7 +5934,6 @@ bm_status bm_gpu_power_ybus_mismatch_f32(
                     pthread_mutex_unlock(&ctx->lock);
                     return BM_ERR_METAL;
                 }
-                const uint64_t tw0 = bm_cpu_now_ns();
                 ybus_encode_core(enc, ctx->cache, &sb, desc, 0u, split, 0, br_b,
                                  0u, gs_b, 0u, bs_b, 0u, bt_b, 0u, rp_b, 0u,
                                  ci_b, 0u, vm_b, 0u, va_b, 0u, ps_b, 0u, qs_b,
@@ -6025,6 +6025,7 @@ bm_status bm_gpu_power_ybus_mismatch_f32(
                 return BM_OK;
             }
             // Fall through to GPU-alone (and record gpu_alone if path == 2).
+            const uint64_t tw0 = bm_cpu_now_ns();
             ybus_sc_b sb;
             if (!ybus_prep_scratch(ctx->sync_sc, ctx->dev, desc,
                                    desc->n_scenarios, ygo_b == nil,
@@ -6039,7 +6040,6 @@ bm_status bm_gpu_power_ybus_mismatch_f32(
                 pthread_mutex_unlock(&ctx->lock);
                 return BM_ERR_METAL;
             }
-            const uint64_t tw0 = bm_cpu_now_ns();
             ybus_encode_core(enc, ctx->cache, &sb, desc, 0u, desc->n_scenarios,
                              1, br_b, 0u, gs_b, 0u, bs_b, 0u, bt_b, 0u, rp_b,
                              0u, ci_b, 0u, vm_b, 0u, va_b, 0u, ps_b, 0u, qs_b,
@@ -7640,6 +7640,7 @@ bm_status bm_gpu_power_contingency_n1_f32(
                 return st;
             }
             if (path == 0 && g_items > 0ull && g_items < desc->n_outages) {
+                const uint64_t tw0 = bm_cpu_now_ns();
                 const uint32_t split = (uint32_t)g_items;
                 st = bm_power_validate_cont(
                     desc, (const uint32_t *)bf_b.contents,
@@ -7664,7 +7665,6 @@ bm_status bm_gpu_power_contingency_n1_f32(
                     pthread_mutex_unlock(&ctx->lock);
                     return BM_ERR_METAL;
                 }
-                const uint64_t tw0 = bm_cpu_now_ns();
                 cont_encode_core(enc, ctx->cache, &sb, desc, 0u, split, 0, bf_b,
                                  0u, bt_b, 0u, bb_b, 0u, fm_b, 0u, xb_b, 0u,
                                  oi_b, 0u, f0_b, 0u, ml_b, 0u, wb_b, 0u, ov_b,
@@ -7730,6 +7730,7 @@ bm_status bm_gpu_power_contingency_n1_f32(
                                gpu_ns, 0, ml_b, ov_b, is_b);
                 return BM_OK;
             }
+            const uint64_t tw0 = bm_cpu_now_ns();
             cont_sc_b sb;
             if (!cont_prep_scratch(ctx->sync_sc, ctx->dev, &sb)) {
                 pthread_mutex_unlock(&ctx->lock);
@@ -7742,7 +7743,6 @@ bm_status bm_gpu_power_contingency_n1_f32(
                 pthread_mutex_unlock(&ctx->lock);
                 return BM_ERR_METAL;
             }
-            const uint64_t tw0 = bm_cpu_now_ns();
             cont_encode_core(enc, ctx->cache, &sb, desc, 0u, desc->n_outages, 1,
                              bf_b, 0u, bt_b, 0u, bb_b, 0u, fm_b, 0u, xb_b, 0u,
                              oi_b, 0u, f0_b, 0u, ml_b, 0u, wb_b, 0u, ov_b, 0u,
@@ -7854,7 +7854,7 @@ static void dcopf_encode_host_tg(
                      s_lo, s_hi, desc->slack_bus, desc->max_iters, desc->tol,
                      desc->rho, desc->alpha, 0u, 0u, 0u, 0u, 0u};
     *(uint32_t *)sb->st_buf.contents = 0u;
-    const int use4 = (nc <= 256u && span >= 4u);
+    const int use4 = (nc <= 256u && span >= 200u);
     const NSUInteger tg_bytes =
         use4 ? (((NSUInteger)2u * g + nc + 128u + (NSUInteger)2u * desc->n_buses) * 16u)
              : (((((NSUInteger)7u * g + (NSUInteger)5u * nc +
@@ -8075,7 +8075,7 @@ static void dcopf_encode_core(
     [enc dispatchThreadgroups:MTLSizeMake(div_up_u32(g * nc, PWR_TG), 1u, 1u)
         threadsPerThreadgroup:MTLSizeMake(PWR_TG, 1u, 1u)];
 
-    if (use_tg && nc <= 256u && span >= 4u) {
+    if (use_tg && nc <= 256u && span >= 200u) {
         // 4-scenario-per-TG register-blocked persistent TG-SRAM Init + ADMM + Post!
         const NSUInteger tg_f4 =
             (NSUInteger)2u * g + (NSUInteger)nc + 128u +
@@ -9367,6 +9367,7 @@ bm_status bm_gpu_power_transient_swing_f32(
             }
             if (path == 0 && g_items > 0ull && g_items < desc->n_scenarios) {
                 const uint32_t split = (uint32_t)g_items;
+                const uint64_t tw0 = bm_cpu_now_ns();
                 st = bm_power_validate_swing(
                     desc, (const float *)mi_b.contents,
                     (const float *)di_b.contents, (const float *)em_b.contents,
@@ -9395,7 +9396,6 @@ bm_status bm_gpu_power_transient_swing_f32(
                     pthread_mutex_unlock(&ctx->lock);
                     return BM_ERR_METAL;
                 }
-                const uint64_t tw0 = bm_cpu_now_ns();
                 swing_encode_core(enc, ctx->cache, &sb, desc, 0u, split, 0,
                                   mi_b, 0u, di_b, 0u, em_b, 0u, gf_b, 0u, yg_b,
                                   0u, yb_b, 0u, pm_b, 0u, d0_b, 0u, w0_b, 0u,
@@ -9465,6 +9465,7 @@ bm_status bm_gpu_power_transient_swing_f32(
                                 gpu_ns, 0, do_b, wo_b, ms_b, sb_b);
                 return BM_OK;
             }
+            const uint64_t tw0 = bm_cpu_now_ns();
             swing_sc_b sb;
             if (!swing_prep_scratch(ctx->sync_sc, ctx->dev, desc,
                                     desc->n_scenarios, &sb)) {
@@ -9478,7 +9479,6 @@ bm_status bm_gpu_power_transient_swing_f32(
                 pthread_mutex_unlock(&ctx->lock);
                 return BM_ERR_METAL;
             }
-            const uint64_t tw0 = bm_cpu_now_ns();
             swing_encode_core(enc, ctx->cache, &sb, desc, 0u, desc->n_scenarios,
                               1, mi_b, 0u, di_b, 0u, em_b, 0u, gf_b, 0u, yg_b,
                               0u, yb_b, 0u, pm_b, 0u, d0_b, 0u, w0_b, 0u, tf_b,
@@ -9992,6 +9992,7 @@ bm_status bm_gpu_power_short_circuit_f32(
                 return st;
             }
             if (path == 0 && g_items > 0ull && g_items < desc->n_buses) {
+                const uint64_t tw0 = bm_cpu_now_ns();
                 const uint32_t split = (uint32_t)g_items;
                 // O(N) 1D validation only; off-diagonal Z finiteness is fused into
                 // GPU k_sc_solve and CPU NEON sc_range_worker in a single pass!
@@ -10036,7 +10037,6 @@ bm_status bm_gpu_power_short_circuit_f32(
                     pthread_mutex_unlock(&ctx->lock);
                     return BM_ERR_METAL;
                 }
-                const uint64_t tw0 = bm_cpu_now_ns();
                 sc_encode_core(enc, ctx->cache, &sb, desc, 0u, split, 0, z0r_b,
                                0u, z0i_b, 0u, z1r_b, 0u, z1i_b, 0u, z2r_b, 0u,
                                z2i_b, 0u, vpr_b, 0u, vpi_b, 0u, zfr_b, 0u,
@@ -10113,6 +10113,7 @@ bm_status bm_gpu_power_short_circuit_f32(
                              0, i3m_b, ism_b);
                 return BM_OK;
             }
+            const uint64_t tw0 = bm_cpu_now_ns();
             sc_sc_b sb;
             if (!sc_prep_scratch(ctx->sync_sc, ctx->dev, &sb)) {
                 pthread_mutex_unlock(&ctx->lock);
@@ -10125,7 +10126,6 @@ bm_status bm_gpu_power_short_circuit_f32(
                 pthread_mutex_unlock(&ctx->lock);
                 return BM_ERR_METAL;
             }
-            const uint64_t tw0 = bm_cpu_now_ns();
             sc_encode_core(enc, ctx->cache, &sb, desc, 0u, desc->n_buses, 1,
                            z0r_b, 0u, z0i_b, 0u, z1r_b, 0u, z1i_b, 0u, z2r_b,
                            0u, z2i_b, 0u, vpr_b, 0u, vpi_b, 0u, zfr_b, 0u,
