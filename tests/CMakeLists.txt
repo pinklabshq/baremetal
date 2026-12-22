@@ -339,7 +339,7 @@ if(NOT CMAKE_C_FLAGS MATCHES "-fsanitize" AND NOT BM_SANITIZE)
             $<TARGET_FILE:test_phylo> $<TARGET_FILE:test_terrain>
             $<TARGET_FILE:test_power> $<TARGET_FILE:test_ts>
             $<TARGET_FILE:test_ctrl> $<TARGET_FILE:test_neuro>
-            $<TARGET_FILE:test_thermo>)
+            $<TARGET_FILE:test_thermo> $<TARGET_FILE:test_stat>)
   set_tests_properties(sme_streaming_only PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 # The listings under tests/sme say the check itself works: it must reject SVE
@@ -2570,3 +2570,31 @@ target_link_libraries(test_thermo PRIVATE
   "-framework Foundation")
 add_test(NAME thermo_hw COMMAND test_thermo hw)
 set_tests_properties(thermo_hw PROPERTIES LABELS hw TIMEOUT 600)
+
+# test_stat verifies the whole-machine baremetal high-dimensional statistics
+# engine: parameter and data validation with NONFINITE > RANGE > ARG priority,
+# exact pure-double IRLS GLM score vanishing and Fisher covariance SE proofs
+# across Gaussian/Logistic/Poisson/Gamma + extreme scale immunity, full-feature
+# subgradient KKT optimality and orthogonal soft-thresholding proofs for
+# strong-rule Elastic-Net paths, O(N^2) pure-double Breslow/Efron Cox partial
+# likelihood + strictly increasing time-scale invariance + Harrell's C-index,
+# 5-model Ordinary/Universal Kriging against exact saddle-point systems with
+# zero-nugget interpolation and linear-drift reproduction, dense N x N Cholesky
+# REML/ML and Henderson MME BLUP proofs for batched spectral LMM, bit-identical
+# 1T==10T Philox4x32-10 Wild Bootstrap with White HC0 sandwich convergence and
+# Westfall-Young max-T p-values, and 4-thread CPU TSan stress (non-hw). stat_hw
+# verifies 1T/10T/GPU/HETERO/AUTO parity (including literal bitwise memcmp == 0
+# Wild Bootstrap across all 3 multiplier distributions), strict
+# MTLStorageModePrivate matrices with NONFINITE > RANGE priority, single-CB
+# chaining of all six _encode APIs at off = 4 between 0xA5 guard canaries plus
+# pre-encoder atomicity and 10 concurrent in-flight CBs, extreme 0.01/0.50/0.99
+# HETERO splits + unaligned fallback + 66-call steady info == NULL recalibration,
+# and 4-caller shared-handle GPU/HETERO TSan stress.
+bm_add_test(test_stat SOURCES test_stat.m)
+target_compile_options(test_stat PRIVATE
+  $<$<COMPILE_LANGUAGE:OBJC>:-fobjc-arc>)
+target_link_libraries(test_stat PRIVATE
+  "-framework Metal"
+  "-framework Foundation")
+add_test(NAME stat_hw COMMAND test_stat hw)
+set_tests_properties(stat_hw PROPERTIES LABELS hw TIMEOUT 600)
