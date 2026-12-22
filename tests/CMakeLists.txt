@@ -334,7 +334,8 @@ if(NOT CMAKE_C_FLAGS MATCHES "-fsanitize" AND NOT BM_SANITIZE)
             $<TARGET_FILE:test_hom> $<TARGET_FILE:test_pbr>
             $<TARGET_FILE:test_comb> $<TARGET_FILE:test_dem>
             $<TARGET_FILE:test_poly> $<TARGET_FILE:test_cad>
-            $<TARGET_FILE:test_mol> $<TARGET_FILE:test_nufft>)
+            $<TARGET_FILE:test_mol> $<TARGET_FILE:test_nufft>
+            $<TARGET_FILE:test_eda>)
   set_tests_properties(sme_streaming_only PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 # The listings under tests/sme say the check itself works: it must reject SVE
@@ -2331,3 +2332,32 @@ target_link_libraries(test_nufft PRIVATE
   "-framework Foundation")
 add_test(NAME nufft_hw COMMAND test_nufft hw)
 set_tests_properties(nufft_hw PROPERTIES LABELS hw TIMEOUT 300)
+
+# test_eda checks VLSI physical design & EDA engine: exact HPWL and max-shifted
+# WA/LSE wirelength gradients (giant clock nets, central finite differences,
+# gamma->0 limit, 1e-30..1e30 dynamic range), exact C^1 area-conserving density
+# and 2D DCT-II Neumann Poisson / spectral electric field (eigenmodes, 5-point
+# discrete Laplacian residual, zero-mean gauge, uniform-density zero force, and
+# variational central finite-difference cell force), multi-step Nesterov ePlace
+# global placement (die containment and density overflow reduction), exact
+# quadratic-displacement Abacus row legalization (KKT optimality, zero overlap,
+# 100%-packed rows, site-grid snapping, capacity-overflow BM_ERR_RANGE),
+# multi-corner levelized DAG STA (pure-double parity, global single-clock timing
+# duality, cycle and invalid-level rejection), congestion-aware L/Z/C-detour
+# global routing (exact Manhattan lower bound, path connectivity, usage
+# conservation, multi-phase RRR overflow reduction, bit-exact 1T==10T),
+# NONFINITE > RANGE status priority, and 4-thread CPU TSan stress (non-hw);
+# eda_hw verifies Metal GPU, AUTO, CPU, and HETERO parity across all six
+# operations, strict MTLStorageModePrivate matrices (including private STA
+# level_ptr), extreme 0.01/0.50/0.99 HETERO splits and 66-call steady info==NULL
+# recalibration, single-CB 6-op composable _encode chaining at off4=4u between
+# 0xA5 guard canaries plus 12 in-flight CBs and pre-encoder error atomicity,
+# and 4-caller shared-handle GPU/HETERO TSan stress.
+bm_add_test(test_eda SOURCES test_eda.m)
+target_compile_options(test_eda PRIVATE
+  $<$<COMPILE_LANGUAGE:OBJC>:-fobjc-arc>)
+target_link_libraries(test_eda PRIVATE
+  "-framework Metal"
+  "-framework Foundation")
+add_test(NAME eda_hw COMMAND test_eda hw)
+set_tests_properties(eda_hw PROPERTIES LABELS hw TIMEOUT 600)
