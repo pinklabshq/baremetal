@@ -114,5 +114,6 @@
 #include <baremetal/thermo.h>
 #include <baremetal/stat.h>
 #include <baremetal/mat.h>
+#include <baremetal/gnss.h>
 
 #endif
