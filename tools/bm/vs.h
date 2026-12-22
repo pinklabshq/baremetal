@@ -1056,4 +1056,14 @@ bm_status vs_ts_prepare(const vs_request *request, vs_pair *pair,
 bm_status vs_ctrl_prepare(const vs_request *request, vs_pair *pair,
                           char *message, size_t message_size);
 
+// Whole-machine baremetal computational neuroscience engine cases (single-CB
+// GPU Hodgkin-Huxley + sparse CSR SNN, HETERO branched-tree Hines dendritic
+// cables, HETERO pair-based STDP + Tsodyks-Markram plasticity, HETERO
+// multi-channel probe spike template matching, HETERO sLORETA EEG/MEG inverse
+// source localization, and HETERO whole-brain Kuramoto connectome RK4) raced
+// against Apple MPSGraph (exL1/exL0/L1/L0 + .ev), Accelerate ($NEWLAPACK /
+// cblas_sgemm / vForce / vDSP), and zero-malloc 10-core GCD baselines.
+bm_status vs_neuro_prepare(const vs_request *request, vs_pair *pair,
+                           char *message, size_t message_size);
+
 #endif

@@ -679,6 +679,17 @@ typedef struct vs_case {
 #define CTRL_BALRED_SIZES "128x16x8 256x16x8 512x16x8 256x24x12"
 #define CTRL_ZONO_SIZES "256x32x8x32 512x32x8x32 1024x32x12x48 2048x32x12x48"
 #define CTRL_MPPI_SIZES "16x1024x32x8 32x1024x32x8 64x1024x32x8 32x2048x32x12"
+#define NEURO_SNN_SIZES                                                        \
+    "16384x64x32 32768x64x32 65536x64x32 65536x128x16"
+#define NEURO_HINES_SIZES                                                      \
+    "1024x128x64 2048x128x64 4096x128x64 2048x256x64"
+#define NEURO_STDP_SIZES                                                       \
+    "16384x1048576x16 32768x2097152x16 65536x4194304x16 65536x8388608x8"
+#define NEURO_SMATCH_SIZES                                                     \
+    "64x32768x64x32 64x65536x64x32 128x32768x64x32 128x65536x64x32"
+#define NEURO_SLOC_SIZES                                                       \
+    "64x4096x1024 128x8192x1024 256x8192x1024 256x16384x1024"
+#define NEURO_CONN_SIZES "64x128x64 128x128x64 256x128x64 128x256x64"
 
 // One line per case. A case on another device brings its own prepare.
 static const vs_case cases[] = {
@@ -3899,6 +3910,41 @@ static const vs_case cases[] = {
      "fastest passing of 10-core GCD + vForce and zero-malloc 10-core GCD MPPI",
      "bm_gpu_ctrl_mppi_f32 (HETERO bit-exact Philox4x32-10 Metal + 10-core NEON)",
      CTRL_MPPI_SIZES, "4x128x16x4", vs_ctrl_prepare},
+    // Whole-machine baremetal computational neuroscience engine (Hodgkin-
+    // Huxley CSR SNN, branched-tree Hines dendritic cable solver, pair-based
+    // STDP + Tsodyks-Markram plasticity, multi-channel probe spike template
+    // matching, sLORETA EEG/MEG inverse source localization, and whole-brain
+    // coupled Kuramoto connectome RK4) raced against Apple MPSGraph
+    // (exL1/exL0/L1/L0 + .ev), Accelerate ($NEWLAPACK / cblas_sgemm / vForce
+    // / vDSP), and zero-malloc 10-core GCD baselines.
+    {"gpu.neuro.snn_step.f32",
+     "fastest passing of 10-core GCD + vForce (vvexpf) and zero-malloc "
+     "10-core GCD Hodgkin-Huxley CSR SNN",
+     "bm_gpu_neuro_snn_step_f32 (single-CB Metal Rush-Larsen + indirect CSR)",
+     NEURO_SNN_SIZES, "4096x32x8", vs_neuro_prepare},
+    {"neuro.hetero.hines.f32",
+     "zero-malloc 10-core GCD branched-tree Crank-Nicolson Hines solver",
+     "bm_gpu_neuro_hines_f32 (HETERO Metal simdgroup-32 + 10-core NEON)",
+     NEURO_HINES_SIZES, "128x64x16", vs_neuro_prepare},
+    {"neuro.hetero.stdp.f32",
+     "zero-malloc 10-core GCD CSR pair-based STDP + Tsodyks-Markram updater",
+     "bm_gpu_neuro_stdp_f32 (HETERO Metal + 10-core NEON trace-skipped STDP)",
+     NEURO_STDP_SIZES, "4096x65536x4", vs_neuro_prepare},
+    {"neuro.hetero.spike_match.f32",
+     "fastest passing of MPSGraph conv1d (exL1/exL0/L1/L0 + .ev), Accelerate "
+     "cblas_sgemm + 10-core GCD, and zero-malloc 10-core GCD",
+     "bm_gpu_neuro_spike_match_f32 (HETERO Metal MMA + CPU SME2/NEON + NMS)",
+     NEURO_SMATCH_SIZES, "16x4096x16x16", vs_neuro_prepare},
+    {"neuro.hetero.source_loc.f32",
+     "fastest passing of MPSGraph (exL1/exL0/L1/L0 + .ev), Accelerate "
+     "cblas_sgemm + $NEWLAPACK spotrf_/spotrs_ + 10-core GCD, and 10-core GCD",
+     "bm_gpu_neuro_source_loc_f32 (HETERO Metal MMA + CPU SME2/NEON sLORETA)",
+     NEURO_SLOC_SIZES, "32x512x128", vs_neuro_prepare},
+    {"neuro.hetero.connectome.f32",
+     "fastest passing of MPSGraph RK4 (exL1/exL0/L1/L0 + .ev), Accelerate "
+     "cblas_sgemm + vForce + 10-core GCD, and zero-malloc 10-core GCD",
+     "bm_gpu_neuro_connectome_f32 (HETERO Metal TG4 + 10-core NEON Kuramoto)",
+     NEURO_CONN_SIZES, "16x64x16", vs_neuro_prepare},
 };
 
 #define CASE_COUNT (sizeof cases / sizeof cases[0])
