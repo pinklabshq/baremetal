@@ -447,11 +447,15 @@ static NSString *terrain_metal_source_part1(void)
         "        atomic_fetch_or_explicit(&stat->status_flags, fl, memory_order_relaxed);\n"
         "        return;\n"
         "    }\n"
-        "    float U;\n"
-        "    if (pt.x == 90.0f) U = TER_HALF_PI;\n"
-        "    else if (pt.x == -90.0f) U = -TER_HALF_PI;\n"
-        "    else U = atan(P.omf * tan(pt.x * TER_DEG2RAD));\n"
-        "    GeodPt gp = {pt.x, pt.y, U, sin(U), cos(U), 0.0f};\n"
+        "    float U, sU, cU;\n"
+        "    if (pt.x == 90.0f) { U = TER_HALF_PI; sU = 1.0f; cU = 0.0f; }\n"
+        "    else if (pt.x == -90.0f) { U = -TER_HALF_PI; sU = -1.0f; cU = 0.0f; }\n"
+        "    else {\n"
+        "        float r = pt.x * TER_DEG2RAD;\n"
+        "        U = atan2(P.omf * sin(r), cos(r));\n"
+        "        sU = sin(U); cU = cos(U);\n"
+        "    }\n"
+        "    GeodPt gp = {pt.x, pt.y, U, sU, cU, 0.0f};\n"
         "    if (gid < nr) ta[gid] = gp;\n"
         "    else tb[gid - nr] = gp;\n"
         "}\n"
@@ -531,10 +535,14 @@ static NSString *terrain_metal_source_part1(void)
         "        }\n"
         "    } else {\n"
         "        bool conv = false;\n"
-        "        // Exact cancellation-free dU from degree difference\n"
-        "        float dU = (fabs(p2 - p1) < 1e-2f)\n"
-        "            ? ((p2 - p1) * TER_DEG2RAD * P.omf / (cos(p1 * TER_DEG2RAD) * cos(p1 * TER_DEG2RAD) * (1.0f + P.omf * P.omf * tan(p1 * TER_DEG2RAD) * tan(p1 * TER_DEG2RAD))))\n"
-        "            : (U2 - U1);\n"
+        "        // Exact pole-safe cancellation-free dU from degree difference\n"
+        "        float dU;\n"
+        "        if (fabs(p2 - p1) < 1e-2f) {\n"
+        "            float r1 = p1 * TER_DEG2RAD, s1 = sin(r1), c1 = cos(r1);\n"
+        "            dU = (p2 - p1) * TER_DEG2RAD * P.omf / (c1 * c1 + P.omf * P.omf * s1 * s1);\n"
+        "        } else {\n"
+        "            dU = U2 - U1;\n"
+        "        }\n"
         "        float sin_dU = sin(dU);\n"
         "        if (dl_deg < 168.0f || P.f == 0.0f) {\n"
         "            float lam = L, sinS = 0.0f, cosS = 1.0f, sig = 0.0f;\n"
@@ -736,10 +744,8 @@ static NSString *terrain_metal_source_part1(void)
         "    uint lfl = 0u;\n"
         "    uint om = P.out_mask;\n"
         "    if ((om & 0x23u) != 0u) {\n"
-        "        float dx_raw = 0.125f * ((z2 - z0) + (z8 - z6)) + 0.25f * (z5 - z3);\n"
-        "        float dy_raw = 0.125f * ((z6 - z0) + (z8 - z2)) + 0.25f * (z7 - z1);\n"
-        "        float p = (dx_raw / P.cx) * P.zf;\n"
-        "        float q = (dy_raw / P.cy) * P.zf;\n"
+        "        float p = (((0.125f * z2 - 0.125f * z0) / P.cx) + ((0.125f * z8 - 0.125f * z6) / P.cx) + ((0.25f * z5 - 0.25f * z3) / P.cx)) * P.zf;\n"
+        "        float q = (((0.125f * z6 - 0.125f * z0) / P.cy) + ((0.125f * z8 - 0.125f * z2) / P.cy) + ((0.25f * z7 - 0.25f * z1) / P.cy)) * P.zf;\n"
         "        if (!isfinite(p) || !isfinite(q)) { lfl |= TER_ST_RANGE; p = 0.0f; q = 0.0f; }\n"
         "        float g = hypot_safe(p, q);\n"
         "        float sl = atan(g);\n"
@@ -776,14 +782,14 @@ static NSString *terrain_metal_source_part1(void)
         "        }\n"
         "    }\n"
         "    if ((om & 0x1Cu) != 0u) {\n"
-        "        float dn = 0.5f * (z3 - z4) + 0.5f * (z5 - z4);\n"
-        "        float en = 0.5f * (z1 - z4) + 0.5f * (z7 - z4);\n"
-        "        float fn = 0.25f * ((z8 - z6) - (z2 - z0));\n"
-        "        float D = ((dn / P.cx) / P.cx) * P.zf;\n"
-        "        float E = ((en / P.cy) / P.cy) * P.zf;\n"
-        "        float F = ((fn / P.cx) / P.cy) * P.zf;\n"
-        "        float G = (0.5f * (z5 - z3) / P.cx) * P.zf;\n"
-        "        float Hc = (0.5f * (z7 - z1) / P.cy) * P.zf;\n"
+        "        float dn = ((0.5f * z3 - 0.5f * z4) / P.cx) + ((0.5f * z5 - 0.5f * z4) / P.cx);\n"
+        "        float en = ((0.5f * z1 - 0.5f * z4) / P.cy) + ((0.5f * z7 - 0.5f * z4) / P.cy);\n"
+        "        float fn = ((0.25f * z8 - 0.25f * z6) / P.cx) - ((0.25f * z2 - 0.25f * z0) / P.cx);\n"
+        "        float D = (dn / P.cx) * P.zf;\n"
+        "        float E = (en / P.cy) * P.zf;\n"
+        "        float F = (fn / P.cy) * P.zf;\n"
+        "        float G = ((0.5f * z5 - 0.5f * z3) / P.cx) * P.zf;\n"
+        "        float Hc = ((0.5f * z7 - 0.5f * z1) / P.cy) * P.zf;\n"
         "        float mc = -(D + E), pc = 0.0f, plc = 0.0f;\n"
         "        float gm = max(fabs(G), fabs(Hc));\n"
         "        if (gm > 0.0f && isfinite(gm)) {\n"
@@ -1262,8 +1268,12 @@ static NSString *terrain_metal_source_part2(void)
         "        for (ulong i = lid; i < N; i += 256u) {\n"
         "            float w = W[i];\n"
         "            if (!isfinite(w)) { lfl |= TER_ST_RANGE; continue; }\n"
-        "            float d = w - dem[i];\n"
-        "            if (d > 0.0f) { lfc++; lmd = max(lmd, d); }\n"
+        "            if (w > dem[i]) {\n"
+        "                lfc++;\n"
+        "                float d = w - dem[i];\n"
+        "                if (!isfinite(d)) d = FLT_MAX;\n"
+        "                lmd = max(lmd, d);\n"
+        "            }\n"
         "            ls += w; lpk = max(lpk, fabs(w)); lq = ssq_add(lq, w);\n"
         "        }\n"
         "    }\n"
@@ -1350,21 +1360,36 @@ static NSString *terrain_metal_source_part2(void)
         "    float rdist[8] = {rx, rdiag, ry, rdiag, rx, rdiag, ry, rdiag};\n"
         "    if (P.kind == 0u) {\n"
         "        float best_s = 0.0f; uint best_d = 0u;\n"
+        "        bool ovf_dz = false;\n"
         "        for (uint k = 0u; k < 8u; k++) {\n"
         "            float zn = dem[ulong(int(gid.y) + k_fd8_dy[k]) * ulong(P.W) + uint(int(gid.x) + k_fd8_dx[k])];\n"
-        "            float dz = zc - zn;\n"
+        "            if (zc > zn && !isfinite(zc - zn)) { ovf_dz = true; break; }\n"
+        "        }\n"
+        "        for (uint k = 0u; k < 8u; k++) {\n"
+        "            float zn = dem[ulong(int(gid.y) + k_fd8_dy[k]) * ulong(P.W) + uint(int(gid.x) + k_fd8_dx[k])];\n"
+        "            float dz = ovf_dz ? (0.5f * zc - 0.5f * zn) : (zc - zn);\n"
         "            if (dz > 0.0f) {\n"
         "                float s = dz / rdist[k];\n"
         "                if (s > best_s) { best_s = s; best_d = k + 1u; }\n"
         "            }\n"
         "        }\n"
         "        dir_pack[idx] = best_d;\n"
-        "        if (P.has_twi != 0u) tan_b[idx] = best_s / P.dmax;\n"
+        "        if (P.has_twi != 0u) {\n"
+        "            float tb = ovf_dz ? (best_s / (0.5f * P.dmax)) : (best_s / P.dmax);\n"
+        "            tan_b[idx] = isfinite(tb) ? tb : FLT_MAX;\n"
+        "        }\n"
         "        if (P.has_d8 != 0u) dir_d8_out[idx] = best_d;\n"
         "    } else {\n"
         "        float ang_xy = atan2(ry, rx), ang_yx = atan2(rx, ry);\n"
         "        float best_s = 0.0f, best_w1 = 0.0f, best_ang = -1.0f;\n"
         "        uint best_d1 = 0u, best_d2 = 0u;\n"
+        "        bool ovf_dinf = false;\n"
+        "        for (uint k = 0u; k < 8u; k++) {\n"
+        "            float zn = dem[ulong(int(gid.y) + k_fd8_dy[k]) * ulong(P.W) + uint(int(gid.x) + k_fd8_dx[k])];\n"
+        "            uint k2 = (k + 1u) & 7u;\n"
+        "            float zn2 = dem[ulong(int(gid.y) + k_fd8_dy[k2]) * ulong(P.W) + uint(int(gid.x) + k_fd8_dx[k2])];\n"
+        "            if (!isfinite(zc - zn) || !isfinite(zn - zn2)) { ovf_dinf = true; break; }\n"
+        "        }\n"
         "        for (uint f = 0u; f < 8u; f++) {\n"
         "            uint kc = k_fdinf_card[f], kd = k_fdinf_diag[f];\n"
         "            float e1 = dem[ulong(int(gid.y) + k_fd8_dy[kc]) * ulong(P.W) + uint(int(gid.x) + k_fd8_dx[kc])];\n"
@@ -1372,11 +1397,14 @@ static NSString *terrain_metal_source_part2(void)
         "            float d1 = k_fdinf_cx[f] != 0u ? rx : ry;\n"
         "            float d2 = k_fdinf_cx[f] != 0u ? ry : rx;\n"
         "            float amax = k_fdinf_cx[f] != 0u ? ang_xy : ang_yx;\n"
-        "            float s1 = (zc - e1) / d1, s2 = (e1 - e2) / d2;\n"
+        "            float dz1 = ovf_dinf ? (0.5f * zc - 0.5f * e1) : (zc - e1);\n"
+        "            float dz2 = ovf_dinf ? (0.5f * e1 - 0.5f * e2) : (e1 - e2);\n"
+        "            float dze = ovf_dinf ? (0.5f * zc - 0.5f * e2) : (zc - e2);\n"
+        "            float s1 = dz1 / d1, s2 = dz2 / d2;\n"
         "            float fs = 0.0f, fr = 0.0f, fw1 = 0.0f; uint fd1 = 0u, fd2 = 0u;\n"
         "            if (s1 > 0.0f && s2 > 0.0f) {\n"
         "                float r = atan2(s2, s1);\n"
-        "                if (r >= amax) { fs = (zc - e2) / rdiag; fr = amax; fd1 = kd + 1u; fw1 = 1.0f; }\n"
+        "                if (r >= amax) { fs = dze / rdiag; fr = amax; fd1 = kd + 1u; fw1 = 1.0f; }\n"
         "                else {\n"
         "                    fs = hypot_safe(s1, s2); fr = r;\n"
         "                    float wd = r / amax;\n"
@@ -1385,8 +1413,8 @@ static NSString *terrain_metal_source_part2(void)
         "                    else { fd1 = kc + 1u; fd2 = kd + 1u; fw1 = 1.0f - wd; }\n"
         "                }\n"
         "            } else {\n"
-        "                float sc = zc > e1 ? ((zc - e1) / d1) : 0.0f;\n"
-        "                float sd = zc > e2 ? ((zc - e2) / rdiag) : 0.0f;\n"
+        "                float sc = zc > e1 ? (dz1 / d1) : 0.0f;\n"
+        "                float sd = zc > e2 ? (dze / rdiag) : 0.0f;\n"
         "                if (sc >= sd && sc > 0.0f) { fs = sc; fr = 0.0f; fd1 = kc + 1u; fw1 = 1.0f; }\n"
         "                else if (sd > 0.0f) { fs = sd; fr = amax; fd1 = kd + 1u; fw1 = 1.0f; }\n"
         "            }\n"
@@ -1400,7 +1428,10 @@ static NSString *terrain_metal_source_part2(void)
         "        }\n"
         "        dir_pack[idx] = best_d1 | (best_d2 << 8);\n"
         "        w1_arr[idx] = best_w1;\n"
-        "        if (P.has_twi != 0u) tan_b[idx] = best_s / P.dmax;\n"
+        "        if (P.has_twi != 0u) {\n"
+        "            float tb = ovf_dinf ? (best_s / (0.5f * P.dmax)) : (best_s / P.dmax);\n"
+        "            tan_b[idx] = isfinite(tb) ? tb : FLT_MAX;\n"
+        "        }\n"
         "        if (P.has_dinf != 0u) dir_dinf_out[idx] = best_ang;\n"
         "    }\n"
         "}\n"
@@ -1607,8 +1638,7 @@ static NSString *terrain_metal_source_part2(void)
         "    if (P.has_twi != 0u) {\n"
         "        float tb = tan_b[gid];\n"
         "        if (!isfinite(tb) || tb < P.min_slope) tb = P.min_slope;\n"
-        "        float cl = sqrt(P.cx) * sqrt(P.cy);\n"
-        "        twi_out[gid] = log(a) + log(cl) - log(tb);\n"
+        "        twi_out[gid] = log(a) + 0.5f * log(P.cx) + 0.5f * log(P.cy) - log(tb);\n"
         "    }\n"
         "}\n"
         "\n"
@@ -4363,9 +4393,10 @@ bm_status bm_gpu_terrain_fill_sinks_f32(
         bm_terrain_buf no_sum = {NULL, 0u};
         uint32_t ntx = div_up(params->width, 32u);
         uint32_t nty = div_up(params->height, 32u);
-        uint32_t pb0 = params->max_sweeps > 0u
-                           ? params->max_sweeps
-                           : (ntx + nty <= 16u ? 6u : (ntx + nty <= 32u ? 8u : 12u));
+        uint32_t chunk_cap = ntx + nty <= 16u ? 6u : (ntx + nty <= 32u ? 8u : 12u);
+        uint32_t total_lim = params->max_sweeps > 0u ? params->max_sweeps
+                                                     : (chunk_cap + 64u * 12u);
+        uint32_t pb0 = total_lim < chunk_cap ? total_lim : chunk_cap;
         st = encode_fill_internal(ctx, cb, dem, filled_out, no_sum, params, 0,
                                   info != NULL, pb0, nil, &sc);
         if (st != BM_OK) return st;
@@ -4378,18 +4409,21 @@ bm_status bm_gpu_terrain_fill_sinks_f32(
         }
         TerStatHost stat = *(const TerStatHost *)sc->_sh[SH_STAT].contents;
 
-        // Continuation loop only if adversarial spiral exceeded 1-CB pass cap
-        uint32_t max_cbs = params->max_sweeps == 0u ? 64u : 0u;
+        // Continuation loop for adversarial spirals or large explicit max_sweeps
+        uint32_t done_passes = pb0;
         for (uint32_t cbi = 0u;
-             cbi < max_cbs && stat.status_flags == 0u && stat.active_rem > 0u;
+             cbi < 64u && done_passes < total_lim && stat.status_flags == 0u &&
+             stat.active_rem > 0u;
              cbi++) {
+            uint32_t rem = total_lim - done_passes;
+            uint32_t pbc = rem < 12u ? rem : 12u;
             id<MTLCommandBuffer> cb2 = [ctx->queue commandBuffer];
             if (cb2 == nil) {
                 [ctx->pool recycle:sc];
                 return BM_ERR_METAL;
             }
             st = encode_fill_internal(ctx, cb2, dem, filled_out, no_sum, params,
-                                      1, info != NULL, 12u, sc, NULL);
+                                      1, info != NULL, pbc, sc, NULL);
             if (st != BM_OK) {
                 [ctx->pool recycle:sc];
                 return st;
@@ -4402,6 +4436,7 @@ bm_status bm_gpu_terrain_fill_sinks_f32(
                 [ctx->pool recycle:sc];
                 return st;
             }
+            done_passes += pbc;
             stat = *(const TerStatHost *)sc->_sh[SH_STAT].contents;
         }
         [ctx->pool recycle:sc];
@@ -4741,16 +4776,15 @@ bm_status bm_gpu_terrain_viewshed_f32(
         [ctx->pool recycle:sc];
         st = flags_to_status(stat.status_flags);
         if (st != BM_OK) return st;
+        uint32_t view_tot =
+            (params->view_mode == BM_TERRAIN_VIEW_PER_OBSERVER && K >= 2u) ? K : H;
         if (eff == BM_TERRAIN_HETERO) {
-            uint32_t tot = (params->view_mode == BM_TERRAIN_VIEW_PER_OBSERVER && K >= 2u)
-                               ? K
-                               : H;
-            hetero_record(ctx, HOP_VIEW, key, tot, 0u, (double)(tw1 - tw0), 0.0,
-                          (double)(tw1 - tw0), 0.85);
+            hetero_record(ctx, HOP_VIEW, key, view_tot, 0u, (double)(tw1 - tw0),
+                          0.0, (double)(tw1 - tw0), 0.85);
         }
         if (info != NULL) {
             memset(info, 0, sizeof *info);
-            info->gpu_items = H;
+            info->gpu_items = view_tot;
             info->counts[0] = (uint32_t)out_n;
             info->counts[1] = stat.counts[1];
             info->total_value = (double)stat.total;

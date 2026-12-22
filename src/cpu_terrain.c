@@ -1328,10 +1328,12 @@ static void morph_worker(void *vctx, uint32_t tid)
             float pval = 0.0f;
 
             if (need_horn) {
-                float dx_raw = 0.125f * ((z2 - z0) + (z8 - z6)) + 0.25f * (z5 - z3);
-                float dy_raw = 0.125f * ((z6 - z0) + (z8 - z2)) + 0.25f * (z7 - z1);
-                float p = (dx_raw / cx) * zf;
-                float q = (dy_raw / cy) * zf;
+                float p = (((0.125f * z2 - 0.125f * z0) / cx) +
+                           ((0.125f * z8 - 0.125f * z6) / cx) +
+                           ((0.25f * z5 - 0.25f * z3) / cx)) * zf;
+                float q = (((0.125f * z6 - 0.125f * z0) / cy) +
+                           ((0.125f * z8 - 0.125f * z2) / cy) +
+                           ((0.25f * z7 - 0.25f * z1) / cy)) * zf;
                 if (!isfinite(p) || !isfinite(q)) {
                     lfl |= TER_ST_RANGE;
                     p = 0.0f; q = 0.0f;
@@ -1379,14 +1381,17 @@ static void morph_worker(void *vctx, uint32_t tid)
             }
 
             if (need_zt) {
-                float d_num = 0.5f * (z3 - z4) + 0.5f * (z5 - z4);
-                float e_num = 0.5f * (z1 - z4) + 0.5f * (z7 - z4);
-                float f_num = 0.25f * ((z8 - z6) - (z2 - z0));
-                float D = ((d_num / cx) / cx) * zf;
-                float E = ((e_num / cy) / cy) * zf;
-                float F = ((f_num / cx) / cy) * zf;
-                float G = (0.5f * (z5 - z3) / cx) * zf;
-                float Hc = (0.5f * (z7 - z1) / cy) * zf;
+                float d_num = ((0.5f * z3 - 0.5f * z4) / cx) +
+                              ((0.5f * z5 - 0.5f * z4) / cx);
+                float e_num = ((0.5f * z1 - 0.5f * z4) / cy) +
+                              ((0.5f * z7 - 0.5f * z4) / cy);
+                float f_num = ((0.25f * z8 - 0.25f * z6) / cx) -
+                              ((0.25f * z2 - 0.25f * z0) / cx);
+                float D = (d_num / cx) * zf;
+                float E = (e_num / cy) * zf;
+                float F = (f_num / cy) * zf;
+                float G = ((0.5f * z5 - 0.5f * z3) / cx) * zf;
+                float Hc = ((0.5f * z7 - 0.5f * z1) / cy) * zf;
                 float mc = -(D + E);
                 float pc = 0.0f, plc = 0.0f;
                 float gm = fmaxf(fabsf(G), fabsf(Hc));
@@ -1961,10 +1966,10 @@ bm_status bm_cpu_terrain_fill_sinks_f32(
     for (size_t i = 0u; i < N; i++) {
         float w = filled_out[i];
         if (!isfinite(w)) return BM_ERR_RANGE;
-        float diff = w - dem[i];
-        if (diff > 0.0f) {
+        if (w > dem[i]) {
+            double diff = (double)w - (double)dem[i];
             filled_cnt++;
-            if ((double)diff > max_depth) max_depth = (double)diff;
+            if (diff > max_depth) max_depth = diff;
         }
         sum_w += (double)w;
         double aw = fabs((double)w);
@@ -2045,10 +2050,19 @@ static void flow_dir_worker(void *vctx, uint32_t tid)
             if (job->kind == BM_TERRAIN_FLOW_D8) {
                 float best_s = 0.0f;
                 uint32_t best_d = 0u;
+                int ovf_dz = 0;
                 for (uint32_t k = 0u; k < 8u; k++) {
                     float zn = job->dem[(size_t)((int)y + k_d8_dy[k]) * Wd +
                                         (size_t)((int)x + k_d8_dx[k])];
-                    float dz = zc - zn;
+                    if (zc > zn && !isfinite(zc - zn)) {
+                        ovf_dz = 1;
+                        break;
+                    }
+                }
+                for (uint32_t k = 0u; k < 8u; k++) {
+                    float zn = job->dem[(size_t)((int)y + k_d8_dy[k]) * Wd +
+                                        (size_t)((int)x + k_d8_dx[k])];
+                    float dz = ovf_dz ? (0.5f * zc - 0.5f * zn) : (zc - zn);
                     if (dz > 0.0f) {
                         float s = dz / rdist[k];
                         if (s > best_s) {
@@ -2058,12 +2072,27 @@ static void flow_dir_worker(void *vctx, uint32_t tid)
                     }
                 }
                 job->dir_pack[idx] = (uint16_t)best_d;
-                if (job->tan_b) job->tan_b[idx] = best_s / job->dmax;
+                if (job->tan_b) {
+                    float tb = ovf_dz ? (best_s / (0.5f * job->dmax))
+                                      : (best_s / job->dmax);
+                    job->tan_b[idx] = isfinite(tb) ? tb : FLT_MAX;
+                }
                 if (job->dir_d8_out) job->dir_d8_out[idx] = best_d;
             } else {
                 float best_s = 0.0f;
                 uint32_t best_d1 = 0u, best_d2 = 0u;
                 float best_w1 = 0.0f, best_ang = -1.0f;
+                int ovf_dinf = 0;
+                for (uint32_t k = 0u; k < 8u; k++) {
+                    float zn = job->dem[(size_t)((int)y + k_d8_dy[k]) * Wd +
+                                        (size_t)((int)x + k_d8_dx[k])];
+                    if (!isfinite(zc - zn) ||
+                        !isfinite(zn - job->dem[(size_t)((int)y + k_d8_dy[(k + 1u) & 7u]) * Wd +
+                                                (size_t)((int)x + k_d8_dx[(k + 1u) & 7u])])) {
+                        ovf_dinf = 1;
+                        break;
+                    }
+                }
                 for (uint32_t f = 0u; f < 8u; f++) {
                     uint32_t kc = k_dinf_card[f], kd = k_dinf_diag[f];
                     float e1 = job->dem[(size_t)((int)y + k_d8_dy[kc]) * Wd +
@@ -2073,14 +2102,17 @@ static void flow_dir_worker(void *vctx, uint32_t tid)
                     float d1 = k_dinf_card_x[f] ? rx : ry;
                     float d2 = k_dinf_card_x[f] ? ry : rx;
                     float amax = k_dinf_card_x[f] ? ang_xy : ang_yx;
-                    float s1 = (zc - e1) / d1;
-                    float s2 = (e1 - e2) / d2;
+                    float dz1 = ovf_dinf ? (0.5f * zc - 0.5f * e1) : (zc - e1);
+                    float dz2 = ovf_dinf ? (0.5f * e1 - 0.5f * e2) : (e1 - e2);
+                    float dze = ovf_dinf ? (0.5f * zc - 0.5f * e2) : (zc - e2);
+                    float s1 = dz1 / d1;
+                    float s2 = dz2 / d2;
                     float fs = 0.0f, fr = 0.0f, fw1 = 0.0f;
                     uint32_t fd1 = 0u, fd2 = 0u;
                     if (s1 > 0.0f && s2 > 0.0f) {
                         float r = atan2f(s2, s1);
                         if (r >= amax) {
-                            fs = (zc - e2) / rdiag;
+                            fs = dze / rdiag;
                             fr = amax;
                             fd1 = kd + 1u;
                             fw1 = 1.0f;
@@ -2099,8 +2131,8 @@ static void flow_dir_worker(void *vctx, uint32_t tid)
                             }
                         }
                     } else {
-                        float sc = (zc > e1) ? ((zc - e1) / d1) : 0.0f;
-                        float sd = (zc > e2) ? ((zc - e2) / rdiag) : 0.0f;
+                        float sc = (zc > e1) ? (dz1 / d1) : 0.0f;
+                        float sd = (zc > e2) ? (dze / rdiag) : 0.0f;
                         if (sc >= sd && sc > 0.0f) {
                             fs = sc; fr = 0.0f; fd1 = kc + 1u; fw1 = 1.0f;
                         } else if (sd > 0.0f) {
@@ -2120,7 +2152,11 @@ static void flow_dir_worker(void *vctx, uint32_t tid)
                 }
                 job->dir_pack[idx] = (uint16_t)(best_d1 | (best_d2 << 8));
                 job->w1_arr[idx] = best_w1;
-                if (job->tan_b) job->tan_b[idx] = best_s / job->dmax;
+                if (job->tan_b) {
+                    float tb = ovf_dinf ? (best_s / (0.5f * job->dmax))
+                                        : (best_s / job->dmax);
+                    job->tan_b[idx] = isfinite(tb) ? tb : FLT_MAX;
+                }
                 if (job->dir_dinf_out) job->dir_dinf_out[idx] = best_ang;
             }
         }
@@ -2396,7 +2432,8 @@ bm_status bm_cpu_terrain_flow_accum_f32(
         }
     }
 
-    const double cell_len = sqrt((double)params->cell_x * (double)params->cell_y);
+    const double log_cell_len =
+        0.5 * log((double)params->cell_x) + 0.5 * log((double)params->cell_y);
     uint32_t outlet_cnt = 0u;
     double outlet_mass = 0.0, sum_a = 0.0, pk = 0.0;
     ter_ssq q = {0.0, 0.0};
@@ -2412,7 +2449,7 @@ bm_status bm_cpu_terrain_flow_accum_f32(
             if (!isfinite(tb) || tb < (double)params->min_slope) {
                 tb = (double)params->min_slope;
             }
-            double twi = log((double)a) + log(cell_len) - log(tb);
+            double twi = log((double)a) + log_cell_len - log(tb);
             twi_out[i] = (float)twi;
         }
         sum_a += (double)a;

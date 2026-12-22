@@ -896,6 +896,52 @@ static void *cpu_tsan_worker(void *arg)
     return NULL;
 }
 
+static void test_cpu_audit_hardening(void)
+{
+    // 1. Extreme +/-2e38f DEM morphometry, fill_sinks max_depth, and flow_accum steepest descent
+    const uint32_t H = 8u, W = 8u, N = H * W;
+    float dem[64], sl[64], mc[64], wf[64], ac[64], tw[64];
+    uint32_t d8[64];
+    for (uint32_t y = 0u; y < H; y++) {
+        for (uint32_t x = 0u; x < W; x++) {
+            float v = (x < 4u) ? 2.0e38f : -2.0e38f;
+            if (y == 3u && x == 2u) v = -2.0e38f; // deep sink surrounded by +2e38f
+            dem[y * W + x] = v;
+        }
+    }
+    bm_terrain_morph_params mp = bm_terrain_morph_params_default(H, W, 1.0e38f, 1.0e38f);
+    CHECK(bm_cpu_terrain_morphometry_f32(dem, sl, NULL, NULL, NULL, mc, NULL, NULL, &mp, NULL) == BM_OK);
+    for (uint32_t i = 0u; i < N; i++) {
+        CHECK(isfinite(sl[i]) && isfinite(mc[i]));
+    }
+    bm_terrain_fill_params fp = bm_terrain_fill_params_default(H, W);
+    bm_terrain_info fi;
+    CHECK(bm_cpu_terrain_fill_sinks_f32(dem, wf, &fp, &fi) == BM_OK);
+    CHECK(isfinite(fi.aux_value) && fi.counts[1] >= 1u);
+
+    // Monotone wide-range DEM with +2e38f -> -2e38f cliff: no +Inf tie collapse
+    for (uint32_t y = 0u; y < H; y++) {
+        for (uint32_t x = 0u; x < W; x++) {
+            dem[y * W + x] = (x == 0u) ? 2.0e38f : (-2.0e38f - (float)x * 1.0e36f);
+        }
+    }
+    bm_terrain_flow_params flp = bm_terrain_flow_params_default(H, W, 10.0f, 10.0f);
+    flp.kind = BM_TERRAIN_FLOW_D8;
+    CHECK(bm_cpu_terrain_flow_accum_f32(dem, ac, d8, NULL, tw, &flp, NULL) == BM_OK);
+    for (uint32_t i = 0u; i < N; i++) CHECK(isfinite(ac[i]) && isfinite(tw[i]));
+    flp.kind = BM_TERRAIN_FLOW_DINF;
+    CHECK(bm_cpu_terrain_flow_accum_f32(dem, ac, NULL, NULL, tw, &flp, NULL) == BM_OK);
+    for (uint32_t i = 0u; i < N; i++) CHECK(isfinite(ac[i]) && isfinite(tw[i]));
+
+    // 2. Tiny-cell TWI (1e-36f) stays finite without FTZ log(0)
+    for (uint32_t y = 0u; y < H; y++) {
+        for (uint32_t x = 0u; x < W; x++) dem[y * W + x] = (float)(H - y + W - x);
+    }
+    bm_terrain_flow_params tiny_flp = bm_terrain_flow_params_default(H, W, 1.0e-36f, 1.0e-36f);
+    CHECK(bm_cpu_terrain_flow_accum_f32(dem, ac, d8, NULL, tw, &tiny_flp, NULL) == BM_OK);
+    for (uint32_t i = 0u; i < N; i++) CHECK(isfinite(tw[i]));
+}
+
 static void test_cpu_tsan_stress(void)
 {
     pthread_t th[4];
@@ -1512,6 +1558,81 @@ static void *gpu_tsan_worker(void *varg)
     return NULL;
 }
 
+static void test_hw_audit_hardening(id<MTLDevice> dev, id<MTLCommandQueue> q)
+{
+    bm_gpu_terrain *ctx_gpu = NULL, *ctx_het = NULL;
+    char msg[256] = "";
+    CHECK(bm_gpu_terrain_create((__bridge void *)dev, (__bridge void *)q, BM_TERRAIN_GPU, &ctx_gpu, msg, sizeof msg) == BM_OK);
+    CHECK(bm_gpu_terrain_create((__bridge void *)dev, (__bridge void *)q, BM_TERRAIN_HETERO, &ctx_het, msg, sizeof msg) == BM_OK);
+    if (ctx_gpu == NULL || ctx_het == NULL) {
+        bm_gpu_terrain_free(ctx_gpu);
+        bm_gpu_terrain_free(ctx_het);
+        return;
+    }
+
+    // 1. Near-pole WGS84 geodesics (|lat| -> 90 deg, |p2-p1| < 1e-2): zero tan() NaN/Inf
+    id<MTLBuffer> pa = alloc_shared(dev, 4u * 8u), pb = alloc_shared(dev, 4u * 8u);
+    id<MTLBuffer> gd_c = alloc_shared(dev, 16u * 4u), gd_g = alloc_shared(dev, 16u * 4u);
+    float p_near[8] = {-89.9999f, 0.0f, 89.9999f, 10.0f, -90.0f, 0.0f, 90.0f, 45.0f};
+    float q_near[8] = {-89.9998f, 30.0f, 89.9995f, 170.0f, -89.9999f, 90.0f, 89.9999f, -120.0f};
+    memcpy(pa.contents, p_near, sizeof p_near);
+    memcpy(pb.contents, q_near, sizeof q_near);
+    bm_terrain_geodesic_params gp = bm_terrain_geodesic_params_default(4u, 4u);
+    CHECK(bm_cpu_terrain_geodesic_f32(p_near, q_near, (float *)gd_c.contents, NULL, NULL, &gp, NULL) == BM_OK);
+    CHECK(bm_gpu_terrain_geodesic_f32(ctx_gpu, tbuf(pa, 0), tbuf(pb, 0), tbuf(gd_g, 0), tbuf(nil, 0), tbuf(nil, 0), &gp, NULL) == BM_OK);
+    for (int i = 0; i < 16; i++) {
+        float cg = ((float *)gd_c.contents)[i], gg = ((float *)gd_g.contents)[i];
+        CHECK(isfinite(cg) && isfinite(gg));
+        CHECK(fabsf(gg - cg) <= fmaxf(1.0f, 1e-4f * cg));
+    }
+
+    // 2. +/-2e38f morphometry, fill_sinks (with large max_sweeps = 500 chunked early exit), and tiny-cell TWI
+    const uint32_t H = 16u, W = 16u, N = H * W;
+    id<MTLBuffer> dem = alloc_shared(dev, N * 4u), sl = alloc_shared(dev, N * 4u);
+    id<MTLBuffer> mc = alloc_shared(dev, N * 4u), wf = alloc_shared(dev, N * 4u);
+    id<MTLBuffer> ac = alloc_shared(dev, N * 4u), d8 = alloc_shared(dev, N * 4u), tw = alloc_shared(dev, N * 4u);
+    float *dp = (float *)dem.contents;
+    for (uint32_t y = 0u; y < H; y++) {
+        for (uint32_t x = 0u; x < W; x++) {
+            float v = (x < 8u) ? 2.0e38f : -2.0e38f;
+            if (y == 4u && x == 4u) v = -2.0e38f;
+            dp[y * W + x] = v;
+        }
+    }
+    bm_terrain_morph_params mp = bm_terrain_morph_params_default(H, W, 1.0e38f, 1.0e38f);
+    CHECK(bm_gpu_terrain_morphometry_f32(ctx_gpu, tbuf(dem, 0), tbuf(sl, 0), tbuf(nil, 0), tbuf(nil, 0), tbuf(nil, 0), tbuf(mc, 0), tbuf(nil, 0), tbuf(nil, 0), &mp, NULL) == BM_OK);
+    for (uint32_t i = 0u; i < N; i++) {
+        CHECK(isfinite(((float *)sl.contents)[i]) && isfinite(((float *)mc.contents)[i]));
+    }
+    bm_terrain_fill_params fp = bm_terrain_fill_params_default(H, W);
+    fp.max_sweeps = 500u;
+    bm_terrain_info fi;
+    CHECK(bm_gpu_terrain_fill_sinks_f32(ctx_gpu, tbuf(dem, 0), tbuf(wf, 0), &fp, &fi) == BM_OK);
+    CHECK(isfinite(fi.aux_value) && fi.counts[1] >= 1u);
+
+    // Wide-range D8 + tiny-cell TWI on GPU
+    for (uint32_t y = 0u; y < H; y++) {
+        for (uint32_t x = 0u; x < W; x++) dp[y * W + x] = (float)(H - y + W - x);
+    }
+    bm_terrain_flow_params flp = bm_terrain_flow_params_default(H, W, 1.0e-36f, 1.0e-36f);
+    CHECK(bm_gpu_terrain_flow_accum_f32(ctx_gpu, tbuf(dem, 0), tbuf(ac, 0), tbuf(d8, 0), tbuf(nil, 0), tbuf(tw, 0), &flp, NULL) == BM_OK);
+    for (uint32_t i = 0u; i < N; i++) CHECK(isfinite(((float *)tw.contents)[i]));
+
+    // 3. PER_OBSERVER viewshed gpu_items consistency on GPU-only fallback
+    const uint32_t K = 3u;
+    id<MTLBuffer> obs = alloc_shared(dev, K * 16u), vi = alloc_shared(dev, (size_t)K * N * 4u);
+    float *op = (float *)obs.contents;
+    for (uint32_t k = 0u; k < K; k++) { op[4u*k] = 4.0f + k; op[4u*k+1] = 4.0f + k; op[4u*k+2] = 10.0f; op[4u*k+3] = 0.0f; }
+    bm_terrain_viewshed_params vp = bm_terrain_viewshed_params_default(H, W, K, 10.0f, 10.0f);
+    vp.view_mode = BM_TERRAIN_VIEW_PER_OBSERVER;
+    bm_terrain_info vi_info;
+    CHECK(bm_gpu_terrain_viewshed_f32(ctx_gpu, tbuf(dem, 0), tbuf(obs, 0), tbuf(vi, 0), tbuf(nil, 0), &vp, &vi_info) == BM_OK);
+    CHECK(vi_info.gpu_items == K);
+
+    bm_gpu_terrain_free(ctx_het);
+    bm_gpu_terrain_free(ctx_gpu);
+}
+
 static void test_hw_tsan_stress(id<MTLDevice> dev, id<MTLCommandQueue> q)
 {
     bm_gpu_terrain *ctx = NULL;
@@ -1540,6 +1661,7 @@ int main(int argc, char **argv)
                 test_hw_parity_and_private_matrix(dev, q);
                 test_hw_single_cb_encode_canaries(dev, q);
                 test_hw_hetero_splits_and_recal(dev, q);
+                test_hw_audit_hardening(dev, q);
                 test_hw_tsan_stress(dev, q);
             }
         } else {
@@ -1549,6 +1671,7 @@ int main(int argc, char **argv)
             test_cpu_fill_and_flow_proofs();
             test_cpu_viewshed_proofs();
             test_cpu_pip_proofs();
+            test_cpu_audit_hardening();
             test_cpu_tsan_stress();
         }
     }
