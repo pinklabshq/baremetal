@@ -260,6 +260,7 @@ set(BAREMETAL_SOURCES
   src/cpu_phylo.c
   src/gpu_phylo.m
   src/cpu_terrain.c
+  src/gpu_terrain.m
 )
 
 # One line per tool source file. Each subcommand adds its own cmd_<name>.c.
