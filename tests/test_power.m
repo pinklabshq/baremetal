@@ -5,6 +5,7 @@
 #include <float.h>
 #include <math.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -12,14 +13,14 @@
 
 #include <baremetal/power.h>
 
-static int g_failures = 0;
+static _Atomic int g_failures = 0;
 
 #define CHECK(cond)                                                            \
     do {                                                                       \
         if (!(cond)) {                                                         \
             fprintf(stderr, "%s:%d: check failed: %s\n", __FILE__, __LINE__,   \
                     #cond);                                                    \
-            g_failures++;                                                      \
+            atomic_fetch_add(&g_failures, 1);                                  \
         }                                                                      \
     } while (0)
 
@@ -1325,24 +1326,1941 @@ static void test_cpu_tsan(void)
     }
 }
 
+// ---------------------------------------------------------------------------
+// Hardware Tests (power_hw): Metal GPU, AUTO, HETERO, Private, _encode, TSan
+// ---------------------------------------------------------------------------
+
+static id<MTLBuffer> hw_buf_shared(id<MTLDevice> dev, const void *src,
+                                   size_t bytes)
+{
+    size_t alloc = bytes > 0u ? bytes : 4u;
+    id<MTLBuffer> b = [dev newBufferWithLength:alloc
+                                       options:MTLResourceStorageModeShared];
+    CHECK(b != nil);
+    if (b && src && bytes > 0u) memcpy([b contents], src, bytes);
+    else if (b) memset([b contents], 0, alloc);
+    return b;
+}
+
+static id<MTLBuffer> hw_buf_canary(id<MTLDevice> dev, const void *src,
+                                   size_t bytes, size_t off)
+{
+    size_t total = off + bytes + 64u;
+    id<MTLBuffer> b = [dev newBufferWithLength:total
+                                       options:MTLResourceStorageModeShared];
+    CHECK(b != nil);
+    if (b) {
+        uint8_t *p = (uint8_t *)[b contents];
+        memset(p, 0xA5, total);
+        if (src && bytes > 0u) memcpy(p + off, src, bytes);
+        else if (bytes > 0u) memset(p + off, 0, bytes);
+    }
+    return b;
+}
+
+static void hw_check_canaries(id<MTLBuffer> b, size_t bytes, size_t off)
+{
+    const uint8_t *p = (const uint8_t *)[b contents];
+    for (size_t i = 0u; i < off; i++) {
+        if (p[i] != 0xA5) {
+            CHECK(p[i] == 0xA5);
+            return;
+        }
+    }
+    for (size_t i = off + bytes; i < off + bytes + 64u; i++) {
+        if (p[i] != 0xA5) {
+            CHECK(p[i] == 0xA5);
+            return;
+        }
+    }
+}
+
+static id<MTLBuffer> hw_buf_private(id<MTLDevice> dev, id<MTLCommandQueue> q,
+                                    const void *src, size_t bytes)
+{
+    size_t alloc = bytes > 0u ? bytes : 4u;
+    id<MTLBuffer> priv =
+        [dev newBufferWithLength:alloc options:MTLResourceStorageModePrivate];
+    CHECK(priv != nil);
+    if (!priv) return nil;
+    id<MTLBuffer> stg = hw_buf_shared(dev, src, alloc);
+    id<MTLCommandBuffer> cb = [q commandBuffer];
+    id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+    [blit copyFromBuffer:stg
+             sourceOffset:0u
+                 toBuffer:priv
+        destinationOffset:0u
+                     size:alloc];
+    [blit endEncoding];
+    [cb commit];
+    [cb waitUntilCompleted];
+    CHECK([cb status] == MTLCommandBufferStatusCompleted);
+    return priv;
+}
+
+static void hw_read_private(id<MTLDevice> dev, id<MTLCommandQueue> q,
+                            id<MTLBuffer> priv, void *dst, size_t bytes)
+{
+    id<MTLBuffer> stg =
+        [dev newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+    id<MTLCommandBuffer> cb = [q commandBuffer];
+    id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+    [blit copyFromBuffer:priv
+             sourceOffset:0u
+                 toBuffer:stg
+        destinationOffset:0u
+                     size:bytes];
+    [blit endEncoding];
+    [cb commit];
+    [cb waitUntilCompleted];
+    CHECK([cb status] == MTLCommandBufferStatusCompleted);
+    memcpy(dst, [stg contents], bytes);
+}
+
+// Helper to create deterministic valid AC power flow inputs for grid g.
+static void hw_fill_acpf_inputs(const test_grid *g, uint32_t B, uint64_t seed,
+                                float *vm0, float *va0, float *ps, float *qs)
+{
+    const uint32_t N = g->n;
+    uint64_t st = seed;
+    for (uint32_t s = 0u; s < B; s++) {
+        const float scale = 0.85f + 0.30f * (float)s / (float)(B > 1u ? B - 1u : 1u);
+        for (uint32_t i = 0u; i < N; i++) {
+            vm0[s * N + i] = (g->btype[i] == BM_POWER_BUS_PQ) ? 1.0f : 1.02f;
+            va0[s * N + i] = 0.0f;
+            if (g->btype[i] == BM_POWER_BUS_SLACK) {
+                ps[s * N + i] = 0.0f;
+                qs[s * N + i] = 0.0f;
+            } else if (g->btype[i] == BM_POWER_BUS_PV) {
+                ps[s * N + i] = (float)((0.15 + 0.15 * rng_u01(&st)) * scale);
+                qs[s * N + i] = 0.0f;
+            } else {
+                ps[s * N + i] = (float)(-(0.04 + 0.06 * rng_u01(&st)) * scale);
+                qs[s * N + i] = (float)(-(0.01 + 0.02 * rng_u01(&st)) * scale);
+            }
+        }
+    }
+}
+
+static void test_hw_all_modes_parity(id<MTLDevice> dev, id<MTLCommandQueue> q)
+{
+    bm_gpu_power *ctxs[4] = {NULL, NULL, NULL, NULL};
+    const bm_power_mode modes[4] = {BM_POWER_CPU, BM_POWER_GPU, BM_POWER_AUTO,
+                                    BM_POWER_HETERO};
+    char msg[256] = {0};
+    for (int m = 0; m < 4; m++) {
+        bm_status st = bm_gpu_power_create((__bridge void *)dev, (__bridge void *)q,
+                                           modes[m], &ctxs[m], msg, sizeof msg);
+        if (st != BM_OK) {
+            fprintf(stderr, "bm_gpu_power_create(mode=%d) failed (%d): %s\n",
+                    m, (int)st, msg);
+        }
+        CHECK(st == BM_OK);
+        CHECK(ctxs[m] != NULL);
+    }
+    if (!ctxs[0] || !ctxs[1] || !ctxs[2] || !ctxs[3]) {
+        for (int m = 0; m < 4; m++) bm_gpu_power_free(ctxs[m]);
+        return;
+    }
+
+    // ---- Pillar 1: Y_bus + Kirchhoff mismatch (N = 64, B = 64) ----
+    {
+        test_grid g;
+        test_grid_build(&g, 64u, 16701ull, 0, 1);
+        const uint32_t N = g.n, M = g.m, NNZ = g.nnz, B = 64u;
+        float *vm = (float *)malloc((size_t)B * N * sizeof(float));
+        float *va = (float *)malloc((size_t)B * N * sizeof(float));
+        float *ps = (float *)malloc((size_t)B * N * sizeof(float));
+        float *qs = (float *)malloc((size_t)B * N * sizeof(float));
+        uint64_t rng = 16702ull;
+        for (size_t i = 0u; i < (size_t)B * N; i++) {
+            vm[i] = (float)(0.95 + 0.10 * rng_u01(&rng));
+            va[i] = (float)(-0.15 + 0.30 * rng_u01(&rng));
+            ps[i] = (float)(-0.3 + 0.6 * rng_u01(&rng));
+            qs[i] = (float)(-0.15 + 0.3 * rng_u01(&rng));
+        }
+        float *r_yg = (float *)malloc(NNZ * sizeof(float));
+        float *r_yb = (float *)malloc(NNZ * sizeof(float));
+        float *r_pc = (float *)malloc((size_t)B * N * sizeof(float));
+        float *r_qc = (float *)malloc((size_t)B * N * sizeof(float));
+        float *r_dp = (float *)malloc((size_t)B * N * sizeof(float));
+        float *r_dq = (float *)malloc((size_t)B * N * sizeof(float));
+        float *r_mm = (float *)malloc(B * sizeof(float));
+        bm_power_ybus_desc yd = {N, M, NNZ, B, 0u};
+        CHECK(bm_cpu_power_ybus_mismatch_f32(&yd, g.br, g.gs, g.bs, g.btype,
+                                             g.row_ptr, g.col_idx, vm, va, ps,
+                                             qs, r_yg, r_yb, r_pc, r_qc, r_dp,
+                                             r_dq, r_mm, NULL, NULL) == BM_OK);
+
+        id<MTLBuffer> b_br = hw_buf_shared(dev, g.br, M * sizeof(bm_power_branch));
+        id<MTLBuffer> b_gs = hw_buf_shared(dev, g.gs, N * sizeof(float));
+        id<MTLBuffer> b_bs = hw_buf_shared(dev, g.bs, N * sizeof(float));
+        id<MTLBuffer> b_bt = hw_buf_shared(dev, g.btype, N * sizeof(uint32_t));
+        id<MTLBuffer> b_rp = hw_buf_shared(dev, g.row_ptr, (N + 1u) * sizeof(uint32_t));
+        id<MTLBuffer> b_ci = hw_buf_shared(dev, g.col_idx, NNZ * sizeof(uint32_t));
+        id<MTLBuffer> b_vm = hw_buf_shared(dev, vm, (size_t)B * N * sizeof(float));
+        id<MTLBuffer> b_va = hw_buf_shared(dev, va, (size_t)B * N * sizeof(float));
+        id<MTLBuffer> b_ps = hw_buf_shared(dev, ps, (size_t)B * N * sizeof(float));
+        id<MTLBuffer> b_qs = hw_buf_shared(dev, qs, (size_t)B * N * sizeof(float));
+        id<MTLBuffer> o_yg = hw_buf_shared(dev, NULL, NNZ * sizeof(float));
+        id<MTLBuffer> o_yb = hw_buf_shared(dev, NULL, NNZ * sizeof(float));
+        id<MTLBuffer> o_pc = hw_buf_shared(dev, NULL, (size_t)B * N * sizeof(float));
+        id<MTLBuffer> o_qc = hw_buf_shared(dev, NULL, (size_t)B * N * sizeof(float));
+        id<MTLBuffer> o_dp = hw_buf_shared(dev, NULL, (size_t)B * N * sizeof(float));
+        id<MTLBuffer> o_dq = hw_buf_shared(dev, NULL, (size_t)B * N * sizeof(float));
+        id<MTLBuffer> o_mm = hw_buf_shared(dev, NULL, B * sizeof(float));
+
+        for (int mi = 0; mi < 4; mi++) {
+            bm_power_info info = {0};
+            CHECK(bm_gpu_power_ybus_mismatch_f32(
+                      ctxs[mi], &yd, (__bridge void *)b_br, (__bridge void *)b_gs,
+                      (__bridge void *)b_bs, (__bridge void *)b_bt,
+                      (__bridge void *)b_rp, (__bridge void *)b_ci,
+                      (__bridge void *)b_vm, (__bridge void *)b_va,
+                      (__bridge void *)b_ps, (__bridge void *)b_qs,
+                      (__bridge void *)o_yg, (__bridge void *)o_yb,
+                      (__bridge void *)o_pc, (__bridge void *)o_qc,
+                      (__bridge void *)o_dp, (__bridge void *)o_dq,
+                      (__bridge void *)o_mm, NULL, &info) == BM_OK);
+            CHECK(rel_l2_f32((const float *)[o_yg contents], r_yg, NNZ) < 1e-5);
+            CHECK(rel_l2_f32((const float *)[o_yb contents], r_yb, NNZ) < 1e-5);
+            CHECK(rel_l2_f32((const float *)[o_pc contents], r_pc, (size_t)B * N) < 1e-5);
+            CHECK(rel_l2_f32((const float *)[o_qc contents], r_qc, (size_t)B * N) < 1e-5);
+            CHECK(rel_l2_f32((const float *)[o_dp contents], r_dp, (size_t)B * N) < 1e-5);
+            CHECK(rel_l2_f32((const float *)[o_dq contents], r_dq, (size_t)B * N) < 1e-5);
+            CHECK(rel_l2_f32((const float *)[o_mm contents], r_mm, B) < 1e-5);
+        }
+
+        // GPU NONFINITE > RANGE status priority check on device!
+        uint32_t bad_ci = N + 5u;
+        ((uint32_t *)[b_ci contents])[0] = bad_ci;
+        CHECK(bm_gpu_power_ybus_mismatch_f32(
+                  ctxs[1], &yd, (__bridge void *)b_br, (__bridge void *)b_gs,
+                  (__bridge void *)b_bs, (__bridge void *)b_bt,
+                  (__bridge void *)b_rp, (__bridge void *)b_ci,
+                  (__bridge void *)b_vm, (__bridge void *)b_va,
+                  (__bridge void *)b_ps, (__bridge void *)b_qs,
+                  NULL, NULL, (__bridge void *)o_pc, (__bridge void *)o_qc,
+                  (__bridge void *)o_dp, (__bridge void *)o_dq,
+                  (__bridge void *)o_mm, NULL, NULL) == BM_ERR_RANGE);
+        ((float *)[b_vm contents])[3] = NAN;
+        CHECK(bm_gpu_power_ybus_mismatch_f32(
+                  ctxs[1], &yd, (__bridge void *)b_br, (__bridge void *)b_gs,
+                  (__bridge void *)b_bs, (__bridge void *)b_bt,
+                  (__bridge void *)b_rp, (__bridge void *)b_ci,
+                  (__bridge void *)b_vm, (__bridge void *)b_va,
+                  (__bridge void *)b_ps, (__bridge void *)b_qs,
+                  NULL, NULL, (__bridge void *)o_pc, (__bridge void *)o_qc,
+                  (__bridge void *)o_dp, (__bridge void *)o_dq,
+                  (__bridge void *)o_mm, NULL, NULL) == BM_ERR_NONFINITE);
+
+        free(vm); free(va); free(ps); free(qs);
+        free(r_yg); free(r_yb); free(r_pc); free(r_qc);
+        free(r_dp); free(r_dq); free(r_mm);
+        test_grid_free(&g);
+    }
+
+    // ---- Pillar 2: Batched AC Power Flow (FDLF_XB, FDLF_BX, NR + Q-limits) ----
+    {
+        test_grid g;
+        test_grid_build(&g, 30u, 16703ull, 0, 1);
+        const uint32_t N = g.n, M = g.m, NNZ = g.nnz, B = 64u;
+        float *vm0 = (float *)malloc((size_t)B * N * sizeof(float));
+        float *va0 = (float *)malloc((size_t)B * N * sizeof(float));
+        float *ps = (float *)malloc((size_t)B * N * sizeof(float));
+        float *qs = (float *)malloc((size_t)B * N * sizeof(float));
+        hw_fill_acpf_inputs(&g, B, 16704ull, vm0, va0, ps, qs);
+        float *qmin = (float *)malloc(N * sizeof(float));
+        float *qmax = (float *)malloc(N * sizeof(float));
+        for (uint32_t i = 0u; i < N; i++) {
+            qmin[i] = -0.05f;
+            qmax[i] = 0.05f; // deliberately tight to trigger PV -> PQ switching
+        }
+
+        id<MTLBuffer> b_br = hw_buf_shared(dev, g.br, M * sizeof(bm_power_branch));
+        id<MTLBuffer> b_gs = hw_buf_shared(dev, g.gs, N * sizeof(float));
+        id<MTLBuffer> b_bs = hw_buf_shared(dev, g.bs, N * sizeof(float));
+        id<MTLBuffer> b_bt = hw_buf_shared(dev, g.btype, N * sizeof(uint32_t));
+        id<MTLBuffer> b_rp = hw_buf_shared(dev, g.row_ptr, (N + 1u) * sizeof(uint32_t));
+        id<MTLBuffer> b_ci = hw_buf_shared(dev, g.col_idx, NNZ * sizeof(uint32_t));
+        id<MTLBuffer> b_vm0 = hw_buf_shared(dev, vm0, (size_t)B * N * sizeof(float));
+        id<MTLBuffer> b_va0 = hw_buf_shared(dev, va0, (size_t)B * N * sizeof(float));
+        id<MTLBuffer> b_ps = hw_buf_shared(dev, ps, (size_t)B * N * sizeof(float));
+        id<MTLBuffer> b_qs = hw_buf_shared(dev, qs, (size_t)B * N * sizeof(float));
+        id<MTLBuffer> b_qmn = hw_buf_shared(dev, qmin, N * sizeof(float));
+        id<MTLBuffer> b_qmx = hw_buf_shared(dev, qmax, N * sizeof(float));
+
+        id<MTLBuffer> o_vm = hw_buf_shared(dev, NULL, (size_t)B * N * sizeof(float));
+        id<MTLBuffer> o_va = hw_buf_shared(dev, NULL, (size_t)B * N * sizeof(float));
+        id<MTLBuffer> o_pc = hw_buf_shared(dev, NULL, (size_t)B * N * sizeof(float));
+        id<MTLBuffer> o_qc = hw_buf_shared(dev, NULL, (size_t)B * N * sizeof(float));
+        id<MTLBuffer> o_mm = hw_buf_shared(dev, NULL, B * sizeof(float));
+        id<MTLBuffer> o_it = hw_buf_shared(dev, NULL, B * sizeof(uint32_t));
+        id<MTLBuffer> o_cv = hw_buf_shared(dev, NULL, B * sizeof(uint32_t));
+        id<MTLBuffer> o_bt = hw_buf_shared(dev, NULL, (size_t)B * N * sizeof(uint32_t));
+
+        float *r_vm = (float *)malloc((size_t)B * N * sizeof(float));
+        float *r_va = (float *)malloc((size_t)B * N * sizeof(float));
+        float *r_pc = (float *)malloc((size_t)B * N * sizeof(float));
+        float *r_qc = (float *)malloc((size_t)B * N * sizeof(float));
+        float *r_mm = (float *)malloc(B * sizeof(float));
+        uint32_t *r_it = (uint32_t *)malloc(B * sizeof(uint32_t));
+        uint32_t *r_cv = (uint32_t *)malloc(B * sizeof(uint32_t));
+        uint32_t *r_bt = (uint32_t *)malloc((size_t)B * N * sizeof(uint32_t));
+
+        const uint32_t meths[3] = {BM_POWER_ACPF_FDLF_XB, BM_POWER_ACPF_FDLF_BX,
+                                   BM_POWER_ACPF_NR};
+        for (int km = 0; km < 3; km++) {
+            const int use_q = (km == 0 || km == 2);
+            bm_power_acpf_desc ad = {N, M, NNZ, B, meths[km],
+                                     km == 2 ? 25u : 40u, 1e-4f, 0.2f, 2.0f,
+                                     use_q ? BM_POWER_ACPF_ENFORCE_QLIM : 0u};
+            CHECK(bm_cpu_power_acpf_f32(&ad, g.br, g.gs, g.bs, g.btype,
+                                        g.row_ptr, g.col_idx, vm0, va0, ps, qs,
+                                        use_q ? qmin : NULL, use_q ? qmax : NULL,
+                                        r_vm, r_va, r_pc, r_qc, r_mm, r_it,
+                                        r_cv, use_q ? r_bt : NULL, NULL,
+                                        NULL) == BM_OK);
+            for (uint32_t s = 0u; s < B; s++) CHECK(r_cv[s] == 1u);
+
+            for (int mi = 0; mi < 4; mi++) {
+                bm_power_info info = {0};
+                CHECK(bm_gpu_power_acpf_f32(
+                          ctxs[mi], &ad, (__bridge void *)b_br,
+                          (__bridge void *)b_gs, (__bridge void *)b_bs,
+                          (__bridge void *)b_bt, (__bridge void *)b_rp,
+                          (__bridge void *)b_ci, (__bridge void *)b_vm0,
+                          (__bridge void *)b_va0, (__bridge void *)b_ps,
+                          (__bridge void *)b_qs,
+                          use_q ? (__bridge void *)b_qmn : NULL,
+                          use_q ? (__bridge void *)b_qmx : NULL,
+                          (__bridge void *)o_vm, (__bridge void *)o_va,
+                          (__bridge void *)o_pc, (__bridge void *)o_qc,
+                          (__bridge void *)o_mm, (__bridge void *)o_it,
+                          (__bridge void *)o_cv,
+                          use_q ? (__bridge void *)o_bt : NULL, NULL,
+                          &info) == BM_OK);
+                CHECK(max_abs_f32((const float *)[o_vm contents], r_vm,
+                                  (size_t)B * N) < 3e-4);
+                CHECK(max_abs_f32((const float *)[o_va contents], r_va,
+                                  (size_t)B * N) < 3e-4);
+                const uint32_t *cv = (const uint32_t *)[o_cv contents];
+                for (uint32_t s = 0u; s < B; s++) CHECK(cv[s] == 1u);
+                if (use_q) {
+                    const uint32_t *bt = (const uint32_t *)[o_bt contents];
+                    uint32_t mismatches = 0u;
+                    for (size_t i = 0u; i < (size_t)B * N; i++) {
+                        if (bt[i] != r_bt[i]) mismatches++;
+                    }
+                    CHECK(mismatches == 0u);
+                }
+            }
+        }
+        free(vm0); free(va0); free(ps); free(qs); free(qmin); free(qmax);
+        free(r_vm); free(r_va); free(r_pc); free(r_qc);
+        free(r_mm); free(r_it); free(r_cv); free(r_bt);
+        test_grid_free(&g);
+    }
+
+    // ---- Pillar 3: Woodbury N-1 Contingency Screening (B = 1 & B = 64 + bridge) ----
+    {
+        test_grid g;
+        test_grid_build(&g, 64u, 16705ull, 1, 0);
+        const uint32_t N = g.n + 1u; // add 1 radial bridge bus
+        const uint32_t M = g.m + 1u;
+        const uint32_t K = 64u;
+        const uint32_t B = 64u;
+        uint32_t *bf = (uint32_t *)malloc(M * sizeof(uint32_t));
+        uint32_t *bt = (uint32_t *)malloc(M * sizeof(uint32_t));
+        float *bb = (float *)malloc(M * sizeof(float));
+        float *fm = (float *)malloc(M * sizeof(float));
+        for (uint32_t l = 0u; l < g.m; l++) {
+            bf[l] = g.br[l].from_bus;
+            bt[l] = g.br[l].to_bus;
+            bb[l] = 1.0f / g.br[l].x;
+            fm[l] = 1.0f;
+        }
+        // Bridge branch at index g.m connecting bus (g.n - 1) to radial bus g.n.
+        bf[g.m] = g.n - 1u;
+        bt[g.m] = g.n;
+        bb[g.m] = 10.0f;
+        fm[g.m] = 1.0f;
+
+        float *xb = (float *)malloc((size_t)N * N * sizeof(float));
+        CHECK(bm_power_build_dc_xbus_f32(N, M, bf, bt, bb, 0u, xb) == BM_OK);
+        uint32_t *oi = (uint32_t *)malloc(K * sizeof(uint32_t));
+        for (uint32_t c = 0u; c < K - 1u; c++) oi[c] = c;
+        oi[K - 1u] = g.m; // bridge outage!
+
+        float *f0 = (float *)malloc((size_t)B * M * sizeof(float));
+        uint64_t rng = 16706ull;
+        for (size_t i = 0u; i < (size_t)B * M; i++) {
+            f0[i] = (float)(-0.85 + 1.70 * rng_u01(&rng));
+        }
+        float *r_ml = (float *)malloc((size_t)B * K * sizeof(float));
+        uint32_t *r_wb = (uint32_t *)malloc((size_t)B * K * sizeof(uint32_t));
+        uint32_t *r_ov = (uint32_t *)malloc((size_t)B * K * sizeof(uint32_t));
+        float *r_sv = (float *)malloc((size_t)B * K * sizeof(float));
+        uint32_t *r_is = (uint32_t *)malloc(K * sizeof(uint32_t));
+        float *r_ld = (float *)malloc((size_t)K * M * sizeof(float));
+        float *r_pf = (float *)malloc((size_t)B * K * M * sizeof(float));
+
+        bm_power_cont_desc cd = {N, M, K, B, 0u, 1e-5f, 0u};
+        CHECK(bm_cpu_power_contingency_n1_f32(&cd, bf, bt, bb, fm, xb, oi, f0,
+                                              r_ml, r_wb, r_ov, r_sv, r_is,
+                                              r_ld, r_pf, NULL, NULL) == BM_OK);
+        CHECK(r_is[K - 1u] == 1u);
+
+        id<MTLBuffer> b_bf = hw_buf_shared(dev, bf, M * sizeof(uint32_t));
+        id<MTLBuffer> b_bt = hw_buf_shared(dev, bt, M * sizeof(uint32_t));
+        id<MTLBuffer> b_bb = hw_buf_shared(dev, bb, M * sizeof(float));
+        id<MTLBuffer> b_fm = hw_buf_shared(dev, fm, M * sizeof(float));
+        id<MTLBuffer> b_xb = hw_buf_shared(dev, xb, (size_t)N * N * sizeof(float));
+        id<MTLBuffer> b_oi = hw_buf_shared(dev, oi, K * sizeof(uint32_t));
+        id<MTLBuffer> b_f0 = hw_buf_shared(dev, f0, (size_t)B * M * sizeof(float));
+        id<MTLBuffer> o_ml = hw_buf_shared(dev, NULL, (size_t)B * K * sizeof(float));
+        id<MTLBuffer> o_wb = hw_buf_shared(dev, NULL, (size_t)B * K * sizeof(uint32_t));
+        id<MTLBuffer> o_ov = hw_buf_shared(dev, NULL, (size_t)B * K * sizeof(uint32_t));
+        id<MTLBuffer> o_sv = hw_buf_shared(dev, NULL, (size_t)B * K * sizeof(float));
+        id<MTLBuffer> o_is = hw_buf_shared(dev, NULL, K * sizeof(uint32_t));
+        id<MTLBuffer> o_ld = hw_buf_shared(dev, NULL, (size_t)K * M * sizeof(float));
+        id<MTLBuffer> o_pf = hw_buf_shared(dev, NULL, (size_t)B * K * M * sizeof(float));
+
+        for (int mi = 0; mi < 4; mi++) {
+            bm_power_info info = {0};
+            CHECK(bm_gpu_power_contingency_n1_f32(
+                      ctxs[mi], &cd, (__bridge void *)b_bf, (__bridge void *)b_bt,
+                      (__bridge void *)b_bb, (__bridge void *)b_fm,
+                      (__bridge void *)b_xb, (__bridge void *)b_oi,
+                      (__bridge void *)b_f0, (__bridge void *)o_ml,
+                      (__bridge void *)o_wb, (__bridge void *)o_ov,
+                      (__bridge void *)o_sv, (__bridge void *)o_is,
+                      (__bridge void *)o_ld, (__bridge void *)o_pf, NULL,
+                      &info) == BM_OK);
+            CHECK(rel_l2_f32((const float *)[o_ml contents], r_ml, (size_t)B * K) < 1e-5);
+            CHECK(rel_l2_f32((const float *)[o_sv contents], r_sv, (size_t)B * K) < 1e-5);
+            CHECK(rel_l2_f32((const float *)[o_ld contents], r_ld, (size_t)K * M) < 1e-5);
+            CHECK(rel_l2_f32((const float *)[o_pf contents], r_pf, (size_t)B * K * M) < 1e-5);
+            CHECK(memcmp([o_is contents], r_is, K * sizeof(uint32_t)) == 0);
+            CHECK(memcmp([o_ov contents], r_ov, (size_t)B * K * sizeof(uint32_t)) == 0);
+        }
+        free(bf); free(bt); free(bb); free(fm); free(xb); free(oi); free(f0);
+        free(r_ml); free(r_wb); free(r_ov); free(r_sv); free(r_is); free(r_ld); free(r_pf);
+        test_grid_free(&g);
+    }
+
+    // ---- Pillar 4: Batched DC-OPF (N = 30 MMA tiled + N = 140 general path) ----
+    {
+        const uint32_t n_cases[2] = {30u, 140u};
+        const uint32_t b_cases[2] = {64u, 8u};
+        for (int ci = 0; ci < 2; ci++) {
+            test_grid g;
+            test_grid_build(&g, n_cases[ci], 16707ull + (uint64_t)ci, 1, 0);
+            const uint32_t N = g.n, M = g.m, G = (ci == 0 ? 8u : 16u), B = b_cases[ci];
+            uint32_t *bf = (uint32_t *)malloc(M * sizeof(uint32_t));
+            uint32_t *bt = (uint32_t *)malloc(M * sizeof(uint32_t));
+            float *bb = (float *)malloc(M * sizeof(float));
+            float *fm = (float *)malloc(M * sizeof(float));
+            for (uint32_t l = 0u; l < M; l++) {
+                bf[l] = g.br[l].from_bus;
+                bt[l] = g.br[l].to_bus;
+                bb[l] = 1.0f / g.br[l].x;
+                fm[l] = 60.0f;
+            }
+            float *xb = (float *)malloc((size_t)N * N * sizeof(float));
+            CHECK(bm_power_build_dc_xbus_f32(N, M, bf, bt, bb, 0u, xb) == BM_OK);
+            uint32_t *gb = (uint32_t *)malloc(G * sizeof(uint32_t));
+            float *c2 = (float *)malloc(G * sizeof(float));
+            float *c1 = (float *)malloc(G * sizeof(float));
+            for (uint32_t k = 0u; k < G; k++) {
+                gb[k] = (k * (N / G)) % N;
+                c2[k] = 0.04f + 0.01f * (float)(k % 4u);
+                c1[k] = 10.0f + 2.5f * (float)k;
+            }
+            float *pmn = (float *)malloc((size_t)B * G * sizeof(float));
+            float *pmx = (float *)malloc((size_t)B * G * sizeof(float));
+            float *pld = (float *)malloc((size_t)B * N * sizeof(float));
+            uint64_t rng = 16708ull + (uint64_t)ci;
+            for (uint32_t s = 0u; s < B; s++) {
+                for (uint32_t k = 0u; k < G; k++) {
+                    pmn[s * G + k] = 2.0f;
+                    pmx[s * G + k] = 200.0f;
+                }
+                for (uint32_t i = 0u; i < N; i++) {
+                    pld[s * N + i] = (float)(4.0 + 3.0 * rng_u01(&rng));
+                }
+            }
+
+            float *r_pg = (float *)malloc((size_t)B * G * sizeof(float));
+            float *r_th = (float *)malloc((size_t)B * N * sizeof(float));
+            float *r_fl = (float *)malloc((size_t)B * M * sizeof(float));
+            float *r_lm = (float *)malloc((size_t)B * N * sizeof(float));
+            uint32_t *r_cg = (uint32_t *)malloc((size_t)B * M * sizeof(uint32_t));
+            float *r_ob = (float *)malloc(B * sizeof(float));
+            float *r_pr = (float *)malloc(B * sizeof(float));
+            float *r_dr = (float *)malloc(B * sizeof(float));
+            uint32_t *r_cv = (uint32_t *)malloc(B * sizeof(uint32_t));
+            bm_power_dcopf_desc dd = {N, M, G, B, 0u, 800u, 1e-4f, 0.0f, 1.6f, 0u};
+            CHECK(bm_cpu_power_dcopf_f32(&dd, bf, bt, bb, fm, xb, gb, c2, c1,
+                                         pmn, pmx, pld, r_pg, r_th, r_fl, r_lm,
+                                         r_cg, r_ob, r_pr, r_dr, r_cv, NULL,
+                                         NULL) == BM_OK);
+            for (uint32_t s = 0u; s < B; s++) CHECK(r_cv[s] == 1u);
+
+            id<MTLBuffer> b_bf = hw_buf_shared(dev, bf, M * sizeof(uint32_t));
+            id<MTLBuffer> b_bt = hw_buf_shared(dev, bt, M * sizeof(uint32_t));
+            id<MTLBuffer> b_bb = hw_buf_shared(dev, bb, M * sizeof(float));
+            id<MTLBuffer> b_fm = hw_buf_shared(dev, fm, M * sizeof(float));
+            id<MTLBuffer> b_xb = hw_buf_shared(dev, xb, (size_t)N * N * sizeof(float));
+            id<MTLBuffer> b_gb = hw_buf_shared(dev, gb, G * sizeof(uint32_t));
+            id<MTLBuffer> b_c2 = hw_buf_shared(dev, c2, G * sizeof(float));
+            id<MTLBuffer> b_c1 = hw_buf_shared(dev, c1, G * sizeof(float));
+            id<MTLBuffer> b_mn = hw_buf_shared(dev, pmn, (size_t)B * G * sizeof(float));
+            id<MTLBuffer> b_mx = hw_buf_shared(dev, pmx, (size_t)B * G * sizeof(float));
+            id<MTLBuffer> b_pl = hw_buf_shared(dev, pld, (size_t)B * N * sizeof(float));
+            id<MTLBuffer> o_pg = hw_buf_shared(dev, NULL, (size_t)B * G * sizeof(float));
+            id<MTLBuffer> o_th = hw_buf_shared(dev, NULL, (size_t)B * N * sizeof(float));
+            id<MTLBuffer> o_fl = hw_buf_shared(dev, NULL, (size_t)B * M * sizeof(float));
+            id<MTLBuffer> o_lm = hw_buf_shared(dev, NULL, (size_t)B * N * sizeof(float));
+            id<MTLBuffer> o_cg = hw_buf_shared(dev, NULL, (size_t)B * M * sizeof(uint32_t));
+            id<MTLBuffer> o_ob = hw_buf_shared(dev, NULL, B * sizeof(float));
+            id<MTLBuffer> o_pr = hw_buf_shared(dev, NULL, B * sizeof(float));
+            id<MTLBuffer> o_dr = hw_buf_shared(dev, NULL, B * sizeof(float));
+            id<MTLBuffer> o_cv = hw_buf_shared(dev, NULL, B * sizeof(uint32_t));
+
+            for (int mi = 0; mi < 4; mi++) {
+                bm_power_info info = {0};
+                CHECK(bm_gpu_power_dcopf_f32(
+                          ctxs[mi], &dd, (__bridge void *)b_bf,
+                          (__bridge void *)b_bt, (__bridge void *)b_bb,
+                          (__bridge void *)b_fm, (__bridge void *)b_xb,
+                          (__bridge void *)b_gb, (__bridge void *)b_c2,
+                          (__bridge void *)b_c1, (__bridge void *)b_mn,
+                          (__bridge void *)b_mx, (__bridge void *)b_pl,
+                          (__bridge void *)o_pg, (__bridge void *)o_th,
+                          (__bridge void *)o_fl, (__bridge void *)o_lm,
+                          (__bridge void *)o_cg, (__bridge void *)o_ob,
+                          (__bridge void *)o_pr, (__bridge void *)o_dr,
+                          (__bridge void *)o_cv, NULL, &info) == BM_OK);
+                CHECK(rel_l2_f32((const float *)[o_pg contents], r_pg, (size_t)B * G) < 5e-3);
+                CHECK(rel_l2_f32((const float *)[o_fl contents], r_fl, (size_t)B * M) < 5e-3);
+                CHECK(rel_l2_f32((const float *)[o_lm contents], r_lm, (size_t)B * N) < 5e-3);
+                CHECK(rel_l2_f32((const float *)[o_ob contents], r_ob, B) < 5e-3);
+                const uint32_t *cv = (const uint32_t *)[o_cv contents];
+                for (uint32_t s = 0u; s < B; s++) CHECK(cv[s] == 1u);
+            }
+            free(bf); free(bt); free(bb); free(fm); free(xb);
+            free(gb); free(c2); free(c1); free(pmn); free(pmx); free(pld);
+            free(r_pg); free(r_th); free(r_fl); free(r_lm); free(r_cg);
+            free(r_ob); free(r_pr); free(r_dr); free(r_cv);
+            test_grid_free(&g);
+        }
+    }
+
+    // ---- Pillar 5: Multi-Machine Swing Stability (G=16, G=48, G=264; RK4 & Verlet) ----
+    {
+        const uint32_t g_cases[3] = {16u, 48u, 264u};
+        const uint32_t b_cases[3] = {64u, 64u, 4u};
+        const uint32_t t_cases[3] = {64u, 64u, 8u};
+        for (int ci = 0; ci < 3; ci++) {
+            const uint32_t G = g_cases[ci], B = b_cases[ci], T = t_cases[ci], K = 2u;
+            float *m_in = (float *)malloc(G * sizeof(float));
+            float *d_in = (float *)malloc(G * sizeof(float));
+            float *e_mg = (float *)malloc(G * sizeof(float));
+            uint32_t *gf = (uint32_t *)calloc(G, sizeof(uint32_t));
+            float *yg = (float *)calloc((size_t)K * G * G, sizeof(float));
+            float *yb = (float *)calloc((size_t)K * G * G, sizeof(float));
+            uint64_t rng = 16709ull + (uint64_t)ci;
+            for (uint32_t i = 0u; i < G; i++) {
+                m_in[i] = (float)(0.04 + 0.04 * rng_u01(&rng));
+                d_in[i] = (float)(0.005 + 0.01 * rng_u01(&rng));
+                e_mg[i] = (float)(1.0 + 0.08 * rng_u01(&rng));
+            }
+            gf[G - 1u] = BM_POWER_GEN_INFINITE;
+            const float invG = 1.0f / (float)G;
+            for (uint32_t bk = 0u; bk < K; bk++) {
+                const float fac = (bk == 0u) ? 1.0f : 0.25f;
+                for (uint32_t i = 0u; i < G; i++) {
+                    yg[(size_t)bk * G * G + i * G + i] = 0.2f * fac;
+                    for (uint32_t j = i + 1u; j < G; j++) {
+                        const float b = (float)((0.5 + 1.5 * rng_u01(&rng)) * invG * fac);
+                        yb[(size_t)bk * G * G + i * G + j] = b;
+                        yb[(size_t)bk * G * G + j * G + i] = b;
+                    }
+                }
+            }
+            float *pm = (float *)malloc((size_t)B * G * sizeof(float));
+            float *d0 = (float *)malloc((size_t)B * G * sizeof(float));
+            float *w0 = (float *)malloc((size_t)B * G * sizeof(float));
+            float *tf = (float *)malloc(B * sizeof(float));
+            float *tc = (float *)malloc(B * sizeof(float));
+            uint32_t *pre = (uint32_t *)calloc(B, sizeof(uint32_t));
+            uint32_t *flt = (uint32_t *)malloc(B * sizeof(uint32_t));
+            uint32_t *pst = (uint32_t *)calloc(B, sizeof(uint32_t));
+            for (uint32_t s = 0u; s < B; s++) {
+                tf[s] = 0.02f;
+                tc[s] = 0.05f + 0.002f * (float)(s % 16u);
+                flt[s] = 1u;
+                for (uint32_t i = 0u; i < G; i++) {
+                    pm[s * G + i] = (float)(-0.3 + 0.6 * rng_u01(&rng));
+                    d0[s * G + i] = (float)(-0.2 + 0.4 * rng_u01(&rng));
+                    w0[s * G + i] = 0.0f;
+                }
+                pm[s * G + (G - 1u)] = 0.0f;
+                d0[s * G + (G - 1u)] = 0.0f;
+            }
+            const int want_traj = (ci == 0);
+            float *r_do = (float *)malloc((size_t)B * G * sizeof(float));
+            float *r_wo = (float *)malloc((size_t)B * G * sizeof(float));
+            float *r_tr = want_traj ? (float *)malloc((size_t)B * T * G * sizeof(float)) : NULL;
+            float *r_sp = (float *)malloc(B * sizeof(float));
+            float *r_cc = (float *)malloc(B * sizeof(float));
+            float *r_en = (float *)malloc(B * sizeof(float));
+            uint32_t *r_st = (uint32_t *)malloc(B * sizeof(uint32_t));
+
+            const uint32_t integ = (ci == 1) ? BM_POWER_INTEG_VERLET : BM_POWER_INTEG_RK4;
+            bm_power_swing_desc sd = {G, B, T, K, integ, 0.004f, 0u};
+            CHECK(bm_cpu_power_transient_swing_f32(&sd, m_in, d_in, e_mg, gf, yg,
+                                                   yb, pm, d0, w0, tf, tc, pre,
+                                                   flt, pst, r_do, r_wo, r_tr,
+                                                   r_sp, r_cc, r_en, r_st, NULL,
+                                                   NULL) == BM_OK);
+
+            id<MTLBuffer> b_m = hw_buf_shared(dev, m_in, G * sizeof(float));
+            id<MTLBuffer> b_d = hw_buf_shared(dev, d_in, G * sizeof(float));
+            id<MTLBuffer> b_e = hw_buf_shared(dev, e_mg, G * sizeof(float));
+            id<MTLBuffer> b_gf = hw_buf_shared(dev, gf, G * sizeof(uint32_t));
+            id<MTLBuffer> b_yg = hw_buf_shared(dev, yg, (size_t)K * G * G * sizeof(float));
+            id<MTLBuffer> b_yb = hw_buf_shared(dev, yb, (size_t)K * G * G * sizeof(float));
+            id<MTLBuffer> b_pm = hw_buf_shared(dev, pm, (size_t)B * G * sizeof(float));
+            id<MTLBuffer> b_d0 = hw_buf_shared(dev, d0, (size_t)B * G * sizeof(float));
+            id<MTLBuffer> b_w0 = hw_buf_shared(dev, w0, (size_t)B * G * sizeof(float));
+            id<MTLBuffer> b_tf = hw_buf_shared(dev, tf, B * sizeof(float));
+            id<MTLBuffer> b_tc = hw_buf_shared(dev, tc, B * sizeof(float));
+            id<MTLBuffer> b_pr = hw_buf_shared(dev, pre, B * sizeof(uint32_t));
+            id<MTLBuffer> b_fl = hw_buf_shared(dev, flt, B * sizeof(uint32_t));
+            id<MTLBuffer> b_ps = hw_buf_shared(dev, pst, B * sizeof(uint32_t));
+            id<MTLBuffer> o_do = hw_buf_shared(dev, NULL, (size_t)B * G * sizeof(float));
+            id<MTLBuffer> o_wo = hw_buf_shared(dev, NULL, (size_t)B * G * sizeof(float));
+            id<MTLBuffer> o_tr = want_traj ? hw_buf_shared(dev, NULL, (size_t)B * T * G * sizeof(float)) : nil;
+            id<MTLBuffer> o_sp = hw_buf_shared(dev, NULL, B * sizeof(float));
+            id<MTLBuffer> o_cc = hw_buf_shared(dev, NULL, B * sizeof(float));
+            id<MTLBuffer> o_en = hw_buf_shared(dev, NULL, B * sizeof(float));
+            id<MTLBuffer> o_st = hw_buf_shared(dev, NULL, B * sizeof(uint32_t));
+
+            for (int mi = 0; mi < 4; mi++) {
+                bm_power_info info = {0};
+                CHECK(bm_gpu_power_transient_swing_f32(
+                          ctxs[mi], &sd, (__bridge void *)b_m, (__bridge void *)b_d,
+                          (__bridge void *)b_e, (__bridge void *)b_gf,
+                          (__bridge void *)b_yg, (__bridge void *)b_yb,
+                          (__bridge void *)b_pm, (__bridge void *)b_d0,
+                          (__bridge void *)b_w0, (__bridge void *)b_tf,
+                          (__bridge void *)b_tc, (__bridge void *)b_pr,
+                          (__bridge void *)b_fl, (__bridge void *)b_ps,
+                          (__bridge void *)o_do, (__bridge void *)o_wo,
+                          want_traj ? (__bridge void *)o_tr : NULL,
+                          (__bridge void *)o_sp, (__bridge void *)o_cc,
+                          (__bridge void *)o_en, (__bridge void *)o_st, NULL,
+                          &info) == BM_OK);
+                CHECK(rel_l2_f32((const float *)[o_do contents], r_do, (size_t)B * G) < 1e-4);
+                CHECK(rel_l2_f32((const float *)[o_wo contents], r_wo, (size_t)B * G) < 1e-4);
+                if (want_traj) {
+                    CHECK(rel_l2_f32((const float *)[o_tr contents], r_tr,
+                                     (size_t)B * T * G) < 1e-4);
+                }
+                CHECK(rel_l2_f32((const float *)[o_sp contents], r_sp, B) < 1e-4);
+                CHECK(rel_l2_f32((const float *)[o_en contents], r_en, B) < 1e-4);
+                CHECK(memcmp([o_st contents], r_st, B * sizeof(uint32_t)) == 0);
+            }
+            free(m_in); free(d_in); free(e_mg); free(gf); free(yg); free(yb);
+            free(pm); free(d0); free(w0); free(tf); free(tc);
+            free(pre); free(flt); free(pst);
+            free(r_do); free(r_wo); free(r_tr); free(r_sp); free(r_cc); free(r_en); free(r_st);
+        }
+    }
+
+    // ---- Pillar 6: Short-Circuit Symmetrical-Component Screening (N = 96) ----
+    {
+        const uint32_t N = 96u;
+        const size_t NN = (size_t)N * N;
+        float *z0r = (float *)calloc(NN, sizeof(float));
+        float *z0i = (float *)calloc(NN, sizeof(float));
+        float *z1r = (float *)calloc(NN, sizeof(float));
+        float *z1i = (float *)calloc(NN, sizeof(float));
+        float *z2r = (float *)calloc(NN, sizeof(float));
+        float *z2i = (float *)calloc(NN, sizeof(float));
+        float *vpr = (float *)malloc(N * sizeof(float));
+        float *vpi = (float *)malloc(N * sizeof(float));
+        uint64_t rng = 16712ull;
+        for (uint32_t i = 0u; i < N; i++) {
+            vpr[i] = (float)(0.98 + 0.04 * rng_u01(&rng));
+            vpi[i] = (float)(-0.05 + 0.10 * rng_u01(&rng));
+            for (uint32_t j = i; j < N; j++) {
+                const float d = (i == j) ? 1.0f : 0.15f / (1.0f + (float)(j - i));
+                const float r1 = (float)(0.02 + 0.02 * rng_u01(&rng)) * d;
+                const float x1 = (float)(0.12 + 0.08 * rng_u01(&rng)) * d;
+                z1r[i * N + j] = z1r[j * N + i] = r1;
+                z1i[i * N + j] = z1i[j * N + i] = x1;
+                z0r[i * N + j] = z0r[j * N + i] = 1.8f * r1;
+                z0i[i * N + j] = z0i[j * N + i] = 2.1f * x1;
+                z2r[i * N + j] = z2r[j * N + i] = 1.05f * r1;
+                z2i[i * N + j] = z2i[j * N + i] = 0.98f * x1;
+            }
+        }
+        float *r_i3r = (float *)malloc(N * sizeof(float));
+        float *r_i3i = (float *)malloc(N * sizeof(float));
+        float *r_i3m = (float *)malloc(N * sizeof(float));
+        float *r_isr = (float *)malloc(N * sizeof(float));
+        float *r_isi = (float *)malloc(N * sizeof(float));
+        float *r_ism = (float *)malloc(N * sizeof(float));
+        float *r_vm3 = (float *)malloc(N * sizeof(float));
+        uint32_t *r_s3 = (uint32_t *)malloc(N * sizeof(uint32_t));
+        float *r_vms = (float *)malloc(N * sizeof(float));
+        uint32_t *r_ss = (uint32_t *)malloc(N * sizeof(uint32_t));
+        float *r_p3r = (float *)malloc(NN * sizeof(float));
+        float *r_p3i = (float *)malloc(NN * sizeof(float));
+
+        bm_power_sc_desc scd = {N, BM_POWER_FAULT_BOTH, 0.85f, 0u};
+        CHECK(bm_cpu_power_short_circuit_f32(
+                  &scd, z0r, z0i, z1r, z1i, z2r, z2i, vpr, vpi, NULL, NULL,
+                  r_i3r, r_i3i, r_i3m, r_isr, r_isi, r_ism, r_vm3, r_s3, r_vms,
+                  r_ss, r_p3r, r_p3i, NULL, NULL) == BM_OK);
+
+        id<MTLBuffer> b_z0r = hw_buf_shared(dev, z0r, NN * sizeof(float));
+        id<MTLBuffer> b_z0i = hw_buf_shared(dev, z0i, NN * sizeof(float));
+        id<MTLBuffer> b_z1r = hw_buf_shared(dev, z1r, NN * sizeof(float));
+        id<MTLBuffer> b_z1i = hw_buf_shared(dev, z1i, NN * sizeof(float));
+        id<MTLBuffer> b_z2r = hw_buf_shared(dev, z2r, NN * sizeof(float));
+        id<MTLBuffer> b_z2i = hw_buf_shared(dev, z2i, NN * sizeof(float));
+        id<MTLBuffer> b_vpr = hw_buf_shared(dev, vpr, N * sizeof(float));
+        id<MTLBuffer> b_vpi = hw_buf_shared(dev, vpi, N * sizeof(float));
+        id<MTLBuffer> o_i3r = hw_buf_shared(dev, NULL, N * sizeof(float));
+        id<MTLBuffer> o_i3i = hw_buf_shared(dev, NULL, N * sizeof(float));
+        id<MTLBuffer> o_i3m = hw_buf_shared(dev, NULL, N * sizeof(float));
+        id<MTLBuffer> o_isr = hw_buf_shared(dev, NULL, N * sizeof(float));
+        id<MTLBuffer> o_isi = hw_buf_shared(dev, NULL, N * sizeof(float));
+        id<MTLBuffer> o_ism = hw_buf_shared(dev, NULL, N * sizeof(float));
+        id<MTLBuffer> o_vm3 = hw_buf_shared(dev, NULL, N * sizeof(float));
+        id<MTLBuffer> o_s3 = hw_buf_shared(dev, NULL, N * sizeof(uint32_t));
+        id<MTLBuffer> o_vms = hw_buf_shared(dev, NULL, N * sizeof(float));
+        id<MTLBuffer> o_ss = hw_buf_shared(dev, NULL, N * sizeof(uint32_t));
+        id<MTLBuffer> o_p3r = hw_buf_shared(dev, NULL, NN * sizeof(float));
+        id<MTLBuffer> o_p3i = hw_buf_shared(dev, NULL, NN * sizeof(float));
+
+        for (int mi = 0; mi < 4; mi++) {
+            bm_power_info info = {0};
+            CHECK(bm_gpu_power_short_circuit_f32(
+                      ctxs[mi], &scd, (__bridge void *)b_z0r,
+                      (__bridge void *)b_z0i, (__bridge void *)b_z1r,
+                      (__bridge void *)b_z1i, (__bridge void *)b_z2r,
+                      (__bridge void *)b_z2i, (__bridge void *)b_vpr,
+                      (__bridge void *)b_vpi, NULL, NULL,
+                      (__bridge void *)o_i3r, (__bridge void *)o_i3i,
+                      (__bridge void *)o_i3m, (__bridge void *)o_isr,
+                      (__bridge void *)o_isi, (__bridge void *)o_ism,
+                      (__bridge void *)o_vm3, (__bridge void *)o_s3,
+                      (__bridge void *)o_vms, (__bridge void *)o_ss,
+                      (__bridge void *)o_p3r, (__bridge void *)o_p3i, NULL,
+                      &info) == BM_OK);
+            CHECK(rel_l2_f32((const float *)[o_i3m contents], r_i3m, N) < 1e-5);
+            CHECK(rel_l2_f32((const float *)[o_ism contents], r_ism, N) < 1e-5);
+            CHECK(rel_l2_f32((const float *)[o_vm3 contents], r_vm3, N) < 1e-5);
+            CHECK(rel_l2_f32((const float *)[o_vms contents], r_vms, N) < 1e-5);
+            CHECK(rel_l2_f32((const float *)[o_p3r contents], r_p3r, NN) < 1e-5);
+            CHECK(rel_l2_f32((const float *)[o_p3i contents], r_p3i, NN) < 1e-5);
+            CHECK(memcmp([o_s3 contents], r_s3, N * sizeof(uint32_t)) == 0);
+            CHECK(memcmp([o_ss contents], r_ss, N * sizeof(uint32_t)) == 0);
+            // Bolted 3-phase fault: diagonal V_{k,k} == 0!
+            const float *p3r = (const float *)[o_p3r contents];
+            const float *p3i = (const float *)[o_p3i contents];
+            for (uint32_t k = 0u; k < N; k++) {
+                CHECK(p3r[k * N + k] == 0.0f && p3i[k * N + k] == 0.0f);
+            }
+        }
+        free(z0r); free(z0i); free(z1r); free(z1i); free(z2r); free(z2i);
+        free(vpr); free(vpi); free(r_i3r); free(r_i3i); free(r_i3m);
+        free(r_isr); free(r_isi); free(r_ism); free(r_vm3); free(r_s3);
+        free(r_vms); free(r_ss); free(r_p3r); free(r_p3i);
+    }
+
+    for (int m = 0; m < 4; m++) bm_gpu_power_free(ctxs[m]);
+}
+
+// Strict MTLStorageModePrivate matrix: CPU & HETERO -> BM_ERR_ARG; GPU & AUTO -> BM_OK!
+static void test_hw_private_matrix(id<MTLDevice> dev, id<MTLCommandQueue> q)
+{
+    bm_gpu_power *c_cpu = NULL, *c_gpu = NULL, *c_auto = NULL, *c_het = NULL;
+    char msg[256] = {0};
+    CHECK(bm_gpu_power_create((__bridge void *)dev, (__bridge void *)q, BM_POWER_CPU, &c_cpu, msg, sizeof msg) == BM_OK);
+    CHECK(bm_gpu_power_create((__bridge void *)dev, (__bridge void *)q, BM_POWER_GPU, &c_gpu, msg, sizeof msg) == BM_OK);
+    CHECK(bm_gpu_power_create((__bridge void *)dev, (__bridge void *)q, BM_POWER_AUTO, &c_auto, msg, sizeof msg) == BM_OK);
+    CHECK(bm_gpu_power_create((__bridge void *)dev, (__bridge void *)q, BM_POWER_HETERO, &c_het, msg, sizeof msg) == BM_OK);
+
+    test_grid g;
+    test_grid_build(&g, 14u, 16720ull, 0, 1);
+    const uint32_t N = g.n, M = g.m, NNZ = g.nnz, B = 8u;
+    float *vm0 = (float *)malloc((size_t)B * N * sizeof(float));
+    float *va0 = (float *)malloc((size_t)B * N * sizeof(float));
+    float *ps = (float *)malloc((size_t)B * N * sizeof(float));
+    float *qs = (float *)malloc((size_t)B * N * sizeof(float));
+    hw_fill_acpf_inputs(&g, B, 16721ull, vm0, va0, ps, qs);
+
+    // 1. Y_bus Private matrix + Private NONFINITE > RANGE
+    {
+        float *r_pc = (float *)malloc((size_t)B * N * sizeof(float));
+        float *r_qc = (float *)malloc((size_t)B * N * sizeof(float));
+        float *r_dp = (float *)malloc((size_t)B * N * sizeof(float));
+        float *r_dq = (float *)malloc((size_t)B * N * sizeof(float));
+        float *r_mm = (float *)malloc(B * sizeof(float));
+        bm_power_ybus_desc yd = {N, M, NNZ, B, 0u};
+        CHECK(bm_cpu_power_ybus_mismatch_f32(&yd, g.br, g.gs, g.bs, g.btype,
+                                             g.row_ptr, g.col_idx, vm0, va0, ps,
+                                             qs, NULL, NULL, r_pc, r_qc, r_dp,
+                                             r_dq, r_mm, NULL, NULL) == BM_OK);
+        id<MTLBuffer> p_br = hw_buf_private(dev, q, g.br, M * sizeof(bm_power_branch));
+        id<MTLBuffer> p_gs = hw_buf_private(dev, q, g.gs, N * sizeof(float));
+        id<MTLBuffer> p_bs = hw_buf_private(dev, q, g.bs, N * sizeof(float));
+        id<MTLBuffer> p_bt = hw_buf_private(dev, q, g.btype, N * sizeof(uint32_t));
+        id<MTLBuffer> p_rp = hw_buf_private(dev, q, g.row_ptr, (N + 1u) * sizeof(uint32_t));
+        id<MTLBuffer> p_ci = hw_buf_private(dev, q, g.col_idx, NNZ * sizeof(uint32_t));
+        id<MTLBuffer> p_vm = hw_buf_private(dev, q, vm0, (size_t)B * N * sizeof(float));
+        id<MTLBuffer> p_va = hw_buf_private(dev, q, va0, (size_t)B * N * sizeof(float));
+        id<MTLBuffer> p_ps = hw_buf_private(dev, q, ps, (size_t)B * N * sizeof(float));
+        id<MTLBuffer> p_qs = hw_buf_private(dev, q, qs, (size_t)B * N * sizeof(float));
+        id<MTLBuffer> o_pc = hw_buf_private(dev, q, NULL, (size_t)B * N * sizeof(float));
+        id<MTLBuffer> o_qc = hw_buf_private(dev, q, NULL, (size_t)B * N * sizeof(float));
+        id<MTLBuffer> o_dp = hw_buf_private(dev, q, NULL, (size_t)B * N * sizeof(float));
+        id<MTLBuffer> o_dq = hw_buf_private(dev, q, NULL, (size_t)B * N * sizeof(float));
+        id<MTLBuffer> o_mm = hw_buf_private(dev, q, NULL, B * sizeof(float));
+
+        CHECK(bm_gpu_power_ybus_mismatch_f32(
+                  c_cpu, &yd, (__bridge void *)p_br, (__bridge void *)p_gs,
+                  (__bridge void *)p_bs, (__bridge void *)p_bt, (__bridge void *)p_rp,
+                  (__bridge void *)p_ci, (__bridge void *)p_vm, (__bridge void *)p_va,
+                  (__bridge void *)p_ps, (__bridge void *)p_qs, NULL, NULL,
+                  (__bridge void *)o_pc, (__bridge void *)o_qc, (__bridge void *)o_dp,
+                  (__bridge void *)o_dq, (__bridge void *)o_mm, NULL, NULL) == BM_ERR_ARG);
+        CHECK(bm_gpu_power_ybus_mismatch_f32(
+                  c_het, &yd, (__bridge void *)p_br, (__bridge void *)p_gs,
+                  (__bridge void *)p_bs, (__bridge void *)p_bt, (__bridge void *)p_rp,
+                  (__bridge void *)p_ci, (__bridge void *)p_vm, (__bridge void *)p_va,
+                  (__bridge void *)p_ps, (__bridge void *)p_qs, NULL, NULL,
+                  (__bridge void *)o_pc, (__bridge void *)o_qc, (__bridge void *)o_dp,
+                  (__bridge void *)o_dq, (__bridge void *)o_mm, NULL, NULL) == BM_ERR_ARG);
+        for (int k = 0; k < 2; k++) {
+            bm_gpu_power *c = (k == 0) ? c_gpu : c_auto;
+            CHECK(bm_gpu_power_ybus_mismatch_f32(
+                      c, &yd, (__bridge void *)p_br, (__bridge void *)p_gs,
+                      (__bridge void *)p_bs, (__bridge void *)p_bt, (__bridge void *)p_rp,
+                      (__bridge void *)p_ci, (__bridge void *)p_vm, (__bridge void *)p_va,
+                      (__bridge void *)p_ps, (__bridge void *)p_qs, NULL, NULL,
+                      (__bridge void *)o_pc, (__bridge void *)o_qc, (__bridge void *)o_dp,
+                      (__bridge void *)o_dq, (__bridge void *)o_mm, NULL, NULL) == BM_OK);
+            float *got = (float *)malloc((size_t)B * N * sizeof(float));
+            hw_read_private(dev, q, o_pc, got, (size_t)B * N * sizeof(float));
+            CHECK(rel_l2_f32(got, r_pc, (size_t)B * N) < 1e-5);
+            free(got);
+        }
+        // Private NONFINITE > RANGE
+        uint32_t *bad_col = (uint32_t *)malloc(NNZ * sizeof(uint32_t));
+        memcpy(bad_col, g.col_idx, NNZ * sizeof(uint32_t));
+        bad_col[0] = N + 9u;
+        id<MTLBuffer> p_ci_bad = hw_buf_private(dev, q, bad_col, NNZ * sizeof(uint32_t));
+        CHECK(bm_gpu_power_ybus_mismatch_f32(
+                  c_gpu, &yd, (__bridge void *)p_br, (__bridge void *)p_gs,
+                  (__bridge void *)p_bs, (__bridge void *)p_bt, (__bridge void *)p_rp,
+                  (__bridge void *)p_ci_bad, (__bridge void *)p_vm, (__bridge void *)p_va,
+                  (__bridge void *)p_ps, (__bridge void *)p_qs, NULL, NULL,
+                  (__bridge void *)o_pc, (__bridge void *)o_qc, (__bridge void *)o_dp,
+                  (__bridge void *)o_dq, (__bridge void *)o_mm, NULL, NULL) == BM_ERR_RANGE);
+        float *bad_vm = (float *)malloc((size_t)B * N * sizeof(float));
+        memcpy(bad_vm, vm0, (size_t)B * N * sizeof(float));
+        bad_vm[2] = INFINITY;
+        id<MTLBuffer> p_vm_bad = hw_buf_private(dev, q, bad_vm, (size_t)B * N * sizeof(float));
+        CHECK(bm_gpu_power_ybus_mismatch_f32(
+                  c_gpu, &yd, (__bridge void *)p_br, (__bridge void *)p_gs,
+                  (__bridge void *)p_bs, (__bridge void *)p_bt, (__bridge void *)p_rp,
+                  (__bridge void *)p_ci_bad, (__bridge void *)p_vm_bad, (__bridge void *)p_va,
+                  (__bridge void *)p_ps, (__bridge void *)p_qs, NULL, NULL,
+                  (__bridge void *)o_pc, (__bridge void *)o_qc, (__bridge void *)o_dp,
+                  (__bridge void *)o_dq, (__bridge void *)o_mm, NULL, NULL) == BM_ERR_NONFINITE);
+        free(bad_col); free(bad_vm);
+        free(r_pc); free(r_qc); free(r_dp); free(r_dq); free(r_mm);
+    }
+
+    // 2. ACPF Private matrix
+    {
+        float *r_vm = (float *)malloc((size_t)B * N * sizeof(float));
+        float *r_va = (float *)malloc((size_t)B * N * sizeof(float));
+        float *r_pc = (float *)malloc((size_t)B * N * sizeof(float));
+        float *r_qc = (float *)malloc((size_t)B * N * sizeof(float));
+        float *r_mm = (float *)malloc(B * sizeof(float));
+        uint32_t *r_it = (uint32_t *)malloc(B * sizeof(uint32_t));
+        uint32_t *r_cv = (uint32_t *)malloc(B * sizeof(uint32_t));
+        bm_power_acpf_desc ad = {N, M, NNZ, B, BM_POWER_ACPF_FDLF_XB, 30u, 1e-4f, 0.2f, 2.0f, 0u};
+        CHECK(bm_cpu_power_acpf_f32(&ad, g.br, g.gs, g.bs, g.btype, g.row_ptr, g.col_idx,
+                                    vm0, va0, ps, qs, NULL, NULL, r_vm, r_va, r_pc, r_qc,
+                                    r_mm, r_it, r_cv, NULL, NULL, NULL) == BM_OK);
+        id<MTLBuffer> p_br = hw_buf_private(dev, q, g.br, M * sizeof(bm_power_branch));
+        id<MTLBuffer> p_gs = hw_buf_private(dev, q, g.gs, N * sizeof(float));
+        id<MTLBuffer> p_bs = hw_buf_private(dev, q, g.bs, N * sizeof(float));
+        id<MTLBuffer> p_bt = hw_buf_private(dev, q, g.btype, N * sizeof(uint32_t));
+        id<MTLBuffer> p_rp = hw_buf_private(dev, q, g.row_ptr, (N + 1u) * sizeof(uint32_t));
+        id<MTLBuffer> p_ci = hw_buf_private(dev, q, g.col_idx, NNZ * sizeof(uint32_t));
+        id<MTLBuffer> p_vm0 = hw_buf_private(dev, q, vm0, (size_t)B * N * sizeof(float));
+        id<MTLBuffer> p_va0 = hw_buf_private(dev, q, va0, (size_t)B * N * sizeof(float));
+        id<MTLBuffer> p_ps = hw_buf_private(dev, q, ps, (size_t)B * N * sizeof(float));
+        id<MTLBuffer> p_qs = hw_buf_private(dev, q, qs, (size_t)B * N * sizeof(float));
+        id<MTLBuffer> o_vm = hw_buf_private(dev, q, NULL, (size_t)B * N * sizeof(float));
+        id<MTLBuffer> o_va = hw_buf_private(dev, q, NULL, (size_t)B * N * sizeof(float));
+        id<MTLBuffer> o_pc = hw_buf_private(dev, q, NULL, (size_t)B * N * sizeof(float));
+        id<MTLBuffer> o_qc = hw_buf_private(dev, q, NULL, (size_t)B * N * sizeof(float));
+        id<MTLBuffer> o_mm = hw_buf_private(dev, q, NULL, B * sizeof(float));
+        id<MTLBuffer> o_it = hw_buf_private(dev, q, NULL, B * sizeof(uint32_t));
+        id<MTLBuffer> o_cv = hw_buf_private(dev, q, NULL, B * sizeof(uint32_t));
+
+        CHECK(bm_gpu_power_acpf_f32(c_cpu, &ad, (__bridge void *)p_br, (__bridge void *)p_gs,
+                                    (__bridge void *)p_bs, (__bridge void *)p_bt, (__bridge void *)p_rp,
+                                    (__bridge void *)p_ci, (__bridge void *)p_vm0, (__bridge void *)p_va0,
+                                    (__bridge void *)p_ps, (__bridge void *)p_qs, NULL, NULL,
+                                    (__bridge void *)o_vm, (__bridge void *)o_va, (__bridge void *)o_pc,
+                                    (__bridge void *)o_qc, (__bridge void *)o_mm, (__bridge void *)o_it,
+                                    (__bridge void *)o_cv, NULL, NULL, NULL) == BM_ERR_ARG);
+        CHECK(bm_gpu_power_acpf_f32(c_het, &ad, (__bridge void *)p_br, (__bridge void *)p_gs,
+                                    (__bridge void *)p_bs, (__bridge void *)p_bt, (__bridge void *)p_rp,
+                                    (__bridge void *)p_ci, (__bridge void *)p_vm0, (__bridge void *)p_va0,
+                                    (__bridge void *)p_ps, (__bridge void *)p_qs, NULL, NULL,
+                                    (__bridge void *)o_vm, (__bridge void *)o_va, (__bridge void *)o_pc,
+                                    (__bridge void *)o_qc, (__bridge void *)o_mm, (__bridge void *)o_it,
+                                    (__bridge void *)o_cv, NULL, NULL, NULL) == BM_ERR_ARG);
+        for (int k = 0; k < 2; k++) {
+            bm_gpu_power *c = (k == 0) ? c_gpu : c_auto;
+            CHECK(bm_gpu_power_acpf_f32(c, &ad, (__bridge void *)p_br, (__bridge void *)p_gs,
+                                        (__bridge void *)p_bs, (__bridge void *)p_bt, (__bridge void *)p_rp,
+                                        (__bridge void *)p_ci, (__bridge void *)p_vm0, (__bridge void *)p_va0,
+                                        (__bridge void *)p_ps, (__bridge void *)p_qs, NULL, NULL,
+                                        (__bridge void *)o_vm, (__bridge void *)o_va, (__bridge void *)o_pc,
+                                        (__bridge void *)o_qc, (__bridge void *)o_mm, (__bridge void *)o_it,
+                                        (__bridge void *)o_cv, NULL, NULL, NULL) == BM_OK);
+            float *got = (float *)malloc((size_t)B * N * sizeof(float));
+            hw_read_private(dev, q, o_vm, got, (size_t)B * N * sizeof(float));
+            CHECK(max_abs_f32(got, r_vm, (size_t)B * N) < 3e-4);
+            free(got);
+        }
+        free(r_vm); free(r_va); free(r_pc); free(r_qc); free(r_mm); free(r_it); free(r_cv);
+    }
+
+    // 3. Contingency N-1 Private matrix
+    uint32_t *bf = (uint32_t *)malloc(M * sizeof(uint32_t));
+    uint32_t *bt = (uint32_t *)malloc(M * sizeof(uint32_t));
+    float *bb = (float *)malloc(M * sizeof(float));
+    float *fm = (float *)malloc(M * sizeof(float));
+    uint32_t *oi = (uint32_t *)malloc(M * sizeof(uint32_t));
+    float *f0 = (float *)malloc(M * sizeof(float));
+    for (uint32_t l = 0u; l < M; l++) {
+        bf[l] = g.br[l].from_bus; bt[l] = g.br[l].to_bus;
+        bb[l] = 1.0f / g.br[l].x; fm[l] = 1.5f; oi[l] = l; f0[l] = 0.25f;
+    }
+    float *xb = (float *)malloc((size_t)N * N * sizeof(float));
+    CHECK(bm_power_build_dc_xbus_f32(N, M, bf, bt, bb, 0u, xb) == BM_OK);
+    {
+        float *r_ml = (float *)malloc(M * sizeof(float));
+        uint32_t *r_wb = (uint32_t *)malloc(M * sizeof(uint32_t));
+        uint32_t *r_ov = (uint32_t *)malloc(M * sizeof(uint32_t));
+        float *r_sv = (float *)malloc(M * sizeof(float));
+        uint32_t *r_is = (uint32_t *)malloc(M * sizeof(uint32_t));
+        bm_power_cont_desc cd = {N, M, M, 1u, 0u, 1e-5f, 0u};
+        CHECK(bm_cpu_power_contingency_n1_f32(&cd, bf, bt, bb, fm, xb, oi, f0,
+                                              r_ml, r_wb, r_ov, r_sv, r_is,
+                                              NULL, NULL, NULL, NULL) == BM_OK);
+        id<MTLBuffer> p_bf = hw_buf_private(dev, q, bf, M * sizeof(uint32_t));
+        id<MTLBuffer> p_bt = hw_buf_private(dev, q, bt, M * sizeof(uint32_t));
+        id<MTLBuffer> p_bb = hw_buf_private(dev, q, bb, M * sizeof(float));
+        id<MTLBuffer> p_fm = hw_buf_private(dev, q, fm, M * sizeof(float));
+        id<MTLBuffer> p_xb = hw_buf_private(dev, q, xb, (size_t)N * N * sizeof(float));
+        id<MTLBuffer> p_oi = hw_buf_private(dev, q, oi, M * sizeof(uint32_t));
+        id<MTLBuffer> p_f0 = hw_buf_private(dev, q, f0, M * sizeof(float));
+        id<MTLBuffer> o_ml = hw_buf_private(dev, q, NULL, M * sizeof(float));
+        id<MTLBuffer> o_wb = hw_buf_private(dev, q, NULL, M * sizeof(uint32_t));
+        id<MTLBuffer> o_ov = hw_buf_private(dev, q, NULL, M * sizeof(uint32_t));
+        id<MTLBuffer> o_sv = hw_buf_private(dev, q, NULL, M * sizeof(float));
+        id<MTLBuffer> o_is = hw_buf_private(dev, q, NULL, M * sizeof(uint32_t));
+
+        CHECK(bm_gpu_power_contingency_n1_f32(c_cpu, &cd, (__bridge void *)p_bf, (__bridge void *)p_bt,
+                                              (__bridge void *)p_bb, (__bridge void *)p_fm, (__bridge void *)p_xb,
+                                              (__bridge void *)p_oi, (__bridge void *)p_f0, (__bridge void *)o_ml,
+                                              (__bridge void *)o_wb, (__bridge void *)o_ov, (__bridge void *)o_sv,
+                                              (__bridge void *)o_is, NULL, NULL, NULL, NULL) == BM_ERR_ARG);
+        CHECK(bm_gpu_power_contingency_n1_f32(c_het, &cd, (__bridge void *)p_bf, (__bridge void *)p_bt,
+                                              (__bridge void *)p_bb, (__bridge void *)p_fm, (__bridge void *)p_xb,
+                                              (__bridge void *)p_oi, (__bridge void *)p_f0, (__bridge void *)o_ml,
+                                              (__bridge void *)o_wb, (__bridge void *)o_ov, (__bridge void *)o_sv,
+                                              (__bridge void *)o_is, NULL, NULL, NULL, NULL) == BM_ERR_ARG);
+        for (int k = 0; k < 2; k++) {
+            bm_gpu_power *c = (k == 0) ? c_gpu : c_auto;
+            CHECK(bm_gpu_power_contingency_n1_f32(c, &cd, (__bridge void *)p_bf, (__bridge void *)p_bt,
+                                                  (__bridge void *)p_bb, (__bridge void *)p_fm, (__bridge void *)p_xb,
+                                                  (__bridge void *)p_oi, (__bridge void *)p_f0, (__bridge void *)o_ml,
+                                                  (__bridge void *)o_wb, (__bridge void *)o_ov, (__bridge void *)o_sv,
+                                                  (__bridge void *)o_is, NULL, NULL, NULL, NULL) == BM_OK);
+            float *got = (float *)malloc(M * sizeof(float));
+            hw_read_private(dev, q, o_ml, got, M * sizeof(float));
+            CHECK(rel_l2_f32(got, r_ml, M) < 1e-5);
+            free(got);
+        }
+        free(r_ml); free(r_wb); free(r_ov); free(r_sv); free(r_is);
+    }
+
+    // 4. DC-OPF Private matrix
+    {
+        const uint32_t G = 4u;
+        uint32_t gb[4] = {0u, 3u, 6u, 10u};
+        float c2[4] = {0.05f, 0.04f, 0.06f, 0.05f}, c1[4] = {10.0f, 12.0f, 15.0f, 18.0f};
+        float pmn[4] = {0, 0, 0, 0}, pmx[4] = {120, 120, 120, 120}, pld[14];
+        for (uint32_t i = 0u; i < N; i++) pld[i] = 5.0f;
+        float fm_d[64];
+        for (uint32_t l = 0u; l < M; l++) fm_d[l] = 45.0f;
+        float r_pg[4], r_th[14], r_fl[64], r_lm[14], r_ob[1], r_pr[1], r_dr[1];
+        uint32_t r_cg[64], r_cv[1];
+        bm_power_dcopf_desc dd = {N, M, G, 1u, 0u, 500u, 1e-4f, 0.0f, 1.6f, 0u};
+        CHECK(bm_cpu_power_dcopf_f32(&dd, bf, bt, bb, fm_d, xb, gb, c2, c1, pmn, pmx, pld,
+                                     r_pg, r_th, r_fl, r_lm, r_cg, r_ob, r_pr, r_dr, r_cv, NULL, NULL) == BM_OK);
+
+        id<MTLBuffer> p_bf = hw_buf_private(dev, q, bf, M * sizeof(uint32_t));
+        id<MTLBuffer> p_bt = hw_buf_private(dev, q, bt, M * sizeof(uint32_t));
+        id<MTLBuffer> p_bb = hw_buf_private(dev, q, bb, M * sizeof(float));
+        id<MTLBuffer> p_fm = hw_buf_private(dev, q, fm_d, M * sizeof(float));
+        id<MTLBuffer> p_xb = hw_buf_private(dev, q, xb, (size_t)N * N * sizeof(float));
+        id<MTLBuffer> p_gb = hw_buf_private(dev, q, gb, G * sizeof(uint32_t));
+        id<MTLBuffer> p_c2 = hw_buf_private(dev, q, c2, G * sizeof(float));
+        id<MTLBuffer> p_c1 = hw_buf_private(dev, q, c1, G * sizeof(float));
+        id<MTLBuffer> p_mn = hw_buf_private(dev, q, pmn, G * sizeof(float));
+        id<MTLBuffer> p_mx = hw_buf_private(dev, q, pmx, G * sizeof(float));
+        id<MTLBuffer> p_pl = hw_buf_private(dev, q, pld, N * sizeof(float));
+        id<MTLBuffer> o_pg = hw_buf_private(dev, q, NULL, G * sizeof(float));
+        id<MTLBuffer> o_th = hw_buf_private(dev, q, NULL, N * sizeof(float));
+        id<MTLBuffer> o_fl = hw_buf_private(dev, q, NULL, M * sizeof(float));
+        id<MTLBuffer> o_lm = hw_buf_private(dev, q, NULL, N * sizeof(float));
+        id<MTLBuffer> o_cg = hw_buf_private(dev, q, NULL, M * sizeof(uint32_t));
+        id<MTLBuffer> o_ob = hw_buf_private(dev, q, NULL, sizeof(float));
+        id<MTLBuffer> o_pr = hw_buf_private(dev, q, NULL, sizeof(float));
+        id<MTLBuffer> o_dr = hw_buf_private(dev, q, NULL, sizeof(float));
+        id<MTLBuffer> o_cv = hw_buf_private(dev, q, NULL, sizeof(uint32_t));
+
+        CHECK(bm_gpu_power_dcopf_f32(c_cpu, &dd, (__bridge void *)p_bf, (__bridge void *)p_bt,
+                                     (__bridge void *)p_bb, (__bridge void *)p_fm, (__bridge void *)p_xb,
+                                     (__bridge void *)p_gb, (__bridge void *)p_c2, (__bridge void *)p_c1,
+                                     (__bridge void *)p_mn, (__bridge void *)p_mx, (__bridge void *)p_pl,
+                                     (__bridge void *)o_pg, (__bridge void *)o_th, (__bridge void *)o_fl,
+                                     (__bridge void *)o_lm, (__bridge void *)o_cg, (__bridge void *)o_ob,
+                                     (__bridge void *)o_pr, (__bridge void *)o_dr, (__bridge void *)o_cv,
+                                     NULL, NULL) == BM_ERR_ARG);
+        CHECK(bm_gpu_power_dcopf_f32(c_het, &dd, (__bridge void *)p_bf, (__bridge void *)p_bt,
+                                     (__bridge void *)p_bb, (__bridge void *)p_fm, (__bridge void *)p_xb,
+                                     (__bridge void *)p_gb, (__bridge void *)p_c2, (__bridge void *)p_c1,
+                                     (__bridge void *)p_mn, (__bridge void *)p_mx, (__bridge void *)p_pl,
+                                     (__bridge void *)o_pg, (__bridge void *)o_th, (__bridge void *)o_fl,
+                                     (__bridge void *)o_lm, (__bridge void *)o_cg, (__bridge void *)o_ob,
+                                     (__bridge void *)o_pr, (__bridge void *)o_dr, (__bridge void *)o_cv,
+                                     NULL, NULL) == BM_ERR_ARG);
+        for (int k = 0; k < 2; k++) {
+            bm_gpu_power *c = (k == 0) ? c_gpu : c_auto;
+            CHECK(bm_gpu_power_dcopf_f32(c, &dd, (__bridge void *)p_bf, (__bridge void *)p_bt,
+                                         (__bridge void *)p_bb, (__bridge void *)p_fm, (__bridge void *)p_xb,
+                                         (__bridge void *)p_gb, (__bridge void *)p_c2, (__bridge void *)p_c1,
+                                         (__bridge void *)p_mn, (__bridge void *)p_mx, (__bridge void *)p_pl,
+                                         (__bridge void *)o_pg, (__bridge void *)o_th, (__bridge void *)o_fl,
+                                         (__bridge void *)o_lm, (__bridge void *)o_cg, (__bridge void *)o_ob,
+                                         (__bridge void *)o_pr, (__bridge void *)o_dr, (__bridge void *)o_cv,
+                                         NULL, NULL) == BM_OK);
+            float got[4];
+            hw_read_private(dev, q, o_pg, got, sizeof got);
+            CHECK(rel_l2_f32(got, r_pg, 4u) < 5e-3);
+        }
+    }
+
+    // 5. Swing Private matrix
+    {
+        float mi[4] = {0.05f, 0.06f, 0.05f, 0.07f}, di[4] = {0.01f, 0.01f, 0.01f, 0.01f};
+        float em[4] = {1, 1, 1, 1}, yg[16] = {0}, yb[16] = {0,1,0,1, 1,0,1,0, 0,1,0,1, 1,0,1,0};
+        float pm[4] = {0.1f, -0.1f, 0.1f, -0.1f}, d0[4] = {0}, w0[4] = {0};
+        float tf[1] = {0.1f}, tc[1] = {0.15f}, r_do[4], r_wo[4], r_sp[1], r_cc[1], r_en[1];
+        uint32_t bk[1] = {0u}, r_st[1];
+        bm_power_swing_desc sd = {4u, 1u, 32u, 1u, BM_POWER_INTEG_RK4, 0.005f, 0u};
+        CHECK(bm_cpu_power_transient_swing_f32(&sd, mi, di, em, NULL, yg, yb, pm, d0, w0,
+                                               tf, tc, bk, bk, bk, r_do, r_wo, NULL, r_sp,
+                                               r_cc, r_en, r_st, NULL, NULL) == BM_OK);
+        id<MTLBuffer> p_mi = hw_buf_private(dev, q, mi, sizeof mi);
+        id<MTLBuffer> p_di = hw_buf_private(dev, q, di, sizeof di);
+        id<MTLBuffer> p_em = hw_buf_private(dev, q, em, sizeof em);
+        id<MTLBuffer> p_yg = hw_buf_private(dev, q, yg, sizeof yg);
+        id<MTLBuffer> p_yb = hw_buf_private(dev, q, yb, sizeof yb);
+        id<MTLBuffer> p_pm = hw_buf_private(dev, q, pm, sizeof pm);
+        id<MTLBuffer> p_d0 = hw_buf_private(dev, q, d0, sizeof d0);
+        id<MTLBuffer> p_w0 = hw_buf_private(dev, q, w0, sizeof w0);
+        id<MTLBuffer> p_tf = hw_buf_private(dev, q, tf, sizeof tf);
+        id<MTLBuffer> p_tc = hw_buf_private(dev, q, tc, sizeof tc);
+        id<MTLBuffer> p_bk = hw_buf_private(dev, q, bk, sizeof bk);
+        id<MTLBuffer> o_do = hw_buf_private(dev, q, NULL, sizeof r_do);
+        id<MTLBuffer> o_wo = hw_buf_private(dev, q, NULL, sizeof r_wo);
+        id<MTLBuffer> o_sp = hw_buf_private(dev, q, NULL, sizeof r_sp);
+        id<MTLBuffer> o_cc = hw_buf_private(dev, q, NULL, sizeof r_cc);
+        id<MTLBuffer> o_en = hw_buf_private(dev, q, NULL, sizeof r_en);
+        id<MTLBuffer> o_st = hw_buf_private(dev, q, NULL, sizeof r_st);
+
+        CHECK(bm_gpu_power_transient_swing_f32(c_cpu, &sd, (__bridge void *)p_mi, (__bridge void *)p_di,
+                                               (__bridge void *)p_em, NULL, (__bridge void *)p_yg, (__bridge void *)p_yb,
+                                               (__bridge void *)p_pm, (__bridge void *)p_d0, (__bridge void *)p_w0,
+                                               (__bridge void *)p_tf, (__bridge void *)p_tc, (__bridge void *)p_bk,
+                                               (__bridge void *)p_bk, (__bridge void *)p_bk, (__bridge void *)o_do,
+                                               (__bridge void *)o_wo, NULL, (__bridge void *)o_sp, (__bridge void *)o_cc,
+                                               (__bridge void *)o_en, (__bridge void *)o_st, NULL, NULL) == BM_ERR_ARG);
+        CHECK(bm_gpu_power_transient_swing_f32(c_het, &sd, (__bridge void *)p_mi, (__bridge void *)p_di,
+                                               (__bridge void *)p_em, NULL, (__bridge void *)p_yg, (__bridge void *)p_yb,
+                                               (__bridge void *)p_pm, (__bridge void *)p_d0, (__bridge void *)p_w0,
+                                               (__bridge void *)p_tf, (__bridge void *)p_tc, (__bridge void *)p_bk,
+                                               (__bridge void *)p_bk, (__bridge void *)p_bk, (__bridge void *)o_do,
+                                               (__bridge void *)o_wo, NULL, (__bridge void *)o_sp, (__bridge void *)o_cc,
+                                               (__bridge void *)o_en, (__bridge void *)o_st, NULL, NULL) == BM_ERR_ARG);
+        for (int k = 0; k < 2; k++) {
+            bm_gpu_power *c = (k == 0) ? c_gpu : c_auto;
+            CHECK(bm_gpu_power_transient_swing_f32(c, &sd, (__bridge void *)p_mi, (__bridge void *)p_di,
+                                                   (__bridge void *)p_em, NULL, (__bridge void *)p_yg, (__bridge void *)p_yb,
+                                                   (__bridge void *)p_pm, (__bridge void *)p_d0, (__bridge void *)p_w0,
+                                                   (__bridge void *)p_tf, (__bridge void *)p_tc, (__bridge void *)p_bk,
+                                                   (__bridge void *)p_bk, (__bridge void *)p_bk, (__bridge void *)o_do,
+                                                   (__bridge void *)o_wo, NULL, (__bridge void *)o_sp, (__bridge void *)o_cc,
+                                                   (__bridge void *)o_en, (__bridge void *)o_st, NULL, NULL) == BM_OK);
+            float got[4];
+            hw_read_private(dev, q, o_do, got, sizeof got);
+            CHECK(rel_l2_f32(got, r_do, 4u) < 1e-4);
+        }
+    }
+
+    // 6. Short-circuit Private matrix
+    {
+        float z1r[16] = {0}, z1i[16] = {0}, vpr[4] = {1, 1, 1, 1}, vpi[4] = {0};
+        for (int i = 0; i < 4; i++) { z1r[i * 4 + i] = 0.04f; z1i[i * 4 + i] = 0.20f; }
+        float r_i3r[4], r_i3i[4], r_i3m[4], r_vm3[4];
+        uint32_t r_s3[4];
+        bm_power_sc_desc scd = {4u, BM_POWER_FAULT_3PH, 0.85f, 0u};
+        CHECK(bm_cpu_power_short_circuit_f32(&scd, NULL, NULL, z1r, z1i, NULL, NULL, vpr, vpi,
+                                             NULL, NULL, r_i3r, r_i3i, r_i3m, NULL, NULL, NULL,
+                                             r_vm3, r_s3, NULL, NULL, NULL, NULL, NULL, NULL) == BM_OK);
+        id<MTLBuffer> p_z1r = hw_buf_private(dev, q, z1r, sizeof z1r);
+        id<MTLBuffer> p_z1i = hw_buf_private(dev, q, z1i, sizeof z1i);
+        id<MTLBuffer> p_vpr = hw_buf_private(dev, q, vpr, sizeof vpr);
+        id<MTLBuffer> p_vpi = hw_buf_private(dev, q, vpi, sizeof vpi);
+        id<MTLBuffer> o_i3r = hw_buf_private(dev, q, NULL, sizeof r_i3r);
+        id<MTLBuffer> o_i3i = hw_buf_private(dev, q, NULL, sizeof r_i3i);
+        id<MTLBuffer> o_i3m = hw_buf_private(dev, q, NULL, sizeof r_i3m);
+        id<MTLBuffer> o_vm3 = hw_buf_private(dev, q, NULL, sizeof r_vm3);
+        id<MTLBuffer> o_s3 = hw_buf_private(dev, q, NULL, sizeof r_s3);
+
+        CHECK(bm_gpu_power_short_circuit_f32(c_cpu, &scd, NULL, NULL, (__bridge void *)p_z1r, (__bridge void *)p_z1i,
+                                             NULL, NULL, (__bridge void *)p_vpr, (__bridge void *)p_vpi, NULL, NULL,
+                                             (__bridge void *)o_i3r, (__bridge void *)o_i3i, (__bridge void *)o_i3m,
+                                             NULL, NULL, NULL, (__bridge void *)o_vm3, (__bridge void *)o_s3,
+                                             NULL, NULL, NULL, NULL, NULL, NULL) == BM_ERR_ARG);
+        CHECK(bm_gpu_power_short_circuit_f32(c_het, &scd, NULL, NULL, (__bridge void *)p_z1r, (__bridge void *)p_z1i,
+                                             NULL, NULL, (__bridge void *)p_vpr, (__bridge void *)p_vpi, NULL, NULL,
+                                             (__bridge void *)o_i3r, (__bridge void *)o_i3i, (__bridge void *)o_i3m,
+                                             NULL, NULL, NULL, (__bridge void *)o_vm3, (__bridge void *)o_s3,
+                                             NULL, NULL, NULL, NULL, NULL, NULL) == BM_ERR_ARG);
+        for (int k = 0; k < 2; k++) {
+            bm_gpu_power *c = (k == 0) ? c_gpu : c_auto;
+            CHECK(bm_gpu_power_short_circuit_f32(c, &scd, NULL, NULL, (__bridge void *)p_z1r, (__bridge void *)p_z1i,
+                                                 NULL, NULL, (__bridge void *)p_vpr, (__bridge void *)p_vpi, NULL, NULL,
+                                                 (__bridge void *)o_i3r, (__bridge void *)o_i3i, (__bridge void *)o_i3m,
+                                                 NULL, NULL, NULL, (__bridge void *)o_vm3, (__bridge void *)o_s3,
+                                                 NULL, NULL, NULL, NULL, NULL, NULL) == BM_OK);
+            float got[4];
+            hw_read_private(dev, q, o_i3m, got, sizeof got);
+            CHECK(rel_l2_f32(got, r_i3m, 4u) < 1e-5);
+        }
+    }
+
+    free(vm0); free(va0); free(ps); free(qs);
+    free(bf); free(bt); free(bb); free(fm); free(oi); free(f0); free(xb);
+    test_grid_free(&g);
+    bm_gpu_power_free(c_cpu); bm_gpu_power_free(c_gpu);
+    bm_gpu_power_free(c_auto); bm_gpu_power_free(c_het);
+}
+
+// Single-CB 6-pillar composable _encode chaining at off4=4u between 0xA5 canaries,
+// 12 in-flight CBs, on-device summary status priority, and pre-encoder atomicity.
+static void test_hw_composable_encode(id<MTLDevice> dev, id<MTLCommandQueue> q)
+{
+    bm_gpu_power *ctx = NULL;
+    char msg[256] = {0};
+    CHECK(bm_gpu_power_create((__bridge void *)dev, (__bridge void *)q,
+                              BM_POWER_GPU, &ctx, msg, sizeof msg) == BM_OK);
+
+    const size_t off4 = 4u;
+    test_grid g;
+    test_grid_build(&g, 14u, 16730ull, 0, 1);
+    const uint32_t N = g.n, M = g.m, NNZ = g.nnz, B = 4u;
+    float *vm0 = (float *)malloc((size_t)B * N * sizeof(float));
+    float *va0 = (float *)malloc((size_t)B * N * sizeof(float));
+    float *ps = (float *)malloc((size_t)B * N * sizeof(float));
+    float *qs = (float *)malloc((size_t)B * N * sizeof(float));
+    hw_fill_acpf_inputs(&g, B, 16731ull, vm0, va0, ps, qs);
+
+    // References for all 6 ops
+    float *r1_pc = (float *)malloc((size_t)B * N * sizeof(float));
+    float *r1_qc = (float *)malloc((size_t)B * N * sizeof(float));
+    float *r1_dp = (float *)malloc((size_t)B * N * sizeof(float));
+    float *r1_dq = (float *)malloc((size_t)B * N * sizeof(float));
+    float *r1_mm = (float *)malloc(B * sizeof(float));
+    bm_power_ybus_desc yd = {N, M, NNZ, B, 0u};
+    CHECK(bm_cpu_power_ybus_mismatch_f32(&yd, g.br, g.gs, g.bs, g.btype, g.row_ptr, g.col_idx,
+                                         vm0, va0, ps, qs, NULL, NULL, r1_pc, r1_qc, r1_dp,
+                                         r1_dq, r1_mm, NULL, NULL) == BM_OK);
+
+    float *r2_vm = (float *)malloc((size_t)B * N * sizeof(float));
+    float *r2_va = (float *)malloc((size_t)B * N * sizeof(float));
+    float *r2_pc = (float *)malloc((size_t)B * N * sizeof(float));
+    float *r2_qc = (float *)malloc((size_t)B * N * sizeof(float));
+    float *r2_mm = (float *)malloc(B * sizeof(float));
+    uint32_t *r2_it = (uint32_t *)malloc(B * sizeof(uint32_t));
+    uint32_t *r2_cv = (uint32_t *)malloc(B * sizeof(uint32_t));
+    bm_power_acpf_desc ad = {N, M, NNZ, B, BM_POWER_ACPF_FDLF_XB, 30u, 1e-4f, 0.2f, 2.0f, 0u};
+    CHECK(bm_cpu_power_acpf_f32(&ad, g.br, g.gs, g.bs, g.btype, g.row_ptr, g.col_idx,
+                                vm0, va0, ps, qs, NULL, NULL, r2_vm, r2_va, r2_pc, r2_qc,
+                                r2_mm, r2_it, r2_cv, NULL, NULL, NULL) == BM_OK);
+
+    uint32_t *bf = (uint32_t *)malloc(M * sizeof(uint32_t));
+    uint32_t *bt = (uint32_t *)malloc(M * sizeof(uint32_t));
+    float *bb = (float *)malloc(M * sizeof(float));
+    float *fm = (float *)malloc(M * sizeof(float));
+    uint32_t *oi = (uint32_t *)malloc(M * sizeof(uint32_t));
+    float *f0 = (float *)malloc(M * sizeof(float));
+    for (uint32_t l = 0u; l < M; l++) {
+        bf[l] = g.br[l].from_bus; bt[l] = g.br[l].to_bus;
+        bb[l] = 1.0f / g.br[l].x; fm[l] = 40.0f; oi[l] = l; f0[l] = 5.0f;
+    }
+    float *xb = (float *)malloc((size_t)N * N * sizeof(float));
+    CHECK(bm_power_build_dc_xbus_f32(N, M, bf, bt, bb, 0u, xb) == BM_OK);
+    float *r3_ml = (float *)malloc(M * sizeof(float));
+    uint32_t *r3_wb = (uint32_t *)malloc(M * sizeof(uint32_t));
+    uint32_t *r3_ov = (uint32_t *)malloc(M * sizeof(uint32_t));
+    float *r3_sv = (float *)malloc(M * sizeof(float));
+    uint32_t *r3_is = (uint32_t *)malloc(M * sizeof(uint32_t));
+    bm_power_cont_desc cd = {N, M, M, 1u, 0u, 1e-5f, 0u};
+    CHECK(bm_cpu_power_contingency_n1_f32(&cd, bf, bt, bb, fm, xb, oi, f0, r3_ml, r3_wb,
+                                          r3_ov, r3_sv, r3_is, NULL, NULL, NULL, NULL) == BM_OK);
+
+    const uint32_t G = 4u;
+    uint32_t gb[4] = {0u, 3u, 6u, 10u};
+    float c2[4] = {0.05f, 0.04f, 0.06f, 0.05f}, c1[4] = {10, 12, 15, 18};
+    float pmn[4] = {0, 0, 0, 0}, pmx[4] = {120, 120, 120, 120}, pld[14];
+    for (uint32_t i = 0u; i < N; i++) pld[i] = 5.0f;
+    float r4_pg[4], r4_th[14], r4_fl[64], r4_lm[14], r4_ob[1], r4_pr[1], r4_dr[1];
+    uint32_t r4_cg[64], r4_cv[1];
+    bm_power_dcopf_desc dd = {N, M, G, 1u, 0u, 500u, 1e-4f, 0.0f, 1.6f, 0u};
+    CHECK(bm_cpu_power_dcopf_f32(&dd, bf, bt, bb, fm, xb, gb, c2, c1, pmn, pmx, pld,
+                                 r4_pg, r4_th, r4_fl, r4_lm, r4_cg, r4_ob, r4_pr, r4_dr,
+                                 r4_cv, NULL, NULL) == BM_OK);
+
+    float mi[4] = {0.05f, 0.06f, 0.05f, 0.07f}, di[4] = {0.01f, 0.01f, 0.01f, 0.01f};
+    float em[4] = {1, 1, 1, 1}, yg[16] = {0}, yb[16] = {0,1,0,1, 1,0,1,0, 0,1,0,1, 1,0,1,0};
+    float pm5[4] = {0.1f, -0.1f, 0.1f, -0.1f}, d05[4] = {0}, w05[4] = {0};
+    float tf5[1] = {0.1f}, tc5[1] = {0.15f}, r5_do[4], r5_wo[4], r5_sp[1], r5_cc[1], r5_en[1];
+    uint32_t bk5[1] = {0u}, r5_st[1];
+    bm_power_swing_desc sd = {4u, 1u, 32u, 1u, BM_POWER_INTEG_RK4, 0.005f, 0u};
+    CHECK(bm_cpu_power_transient_swing_f32(&sd, mi, di, em, NULL, yg, yb, pm5, d05, w05,
+                                           tf5, tc5, bk5, bk5, bk5, r5_do, r5_wo, NULL,
+                                           r5_sp, r5_cc, r5_en, r5_st, NULL, NULL) == BM_OK);
+
+    float z1r[16] = {0}, z1i[16] = {0}, vpr[4] = {1, 1, 1, 1}, vpi[4] = {0};
+    for (int i = 0; i < 4; i++) { z1r[i * 4 + i] = 0.04f; z1i[i * 4 + i] = 0.20f; }
+    float r6_i3r[4], r6_i3i[4], r6_i3m[4], r6_vm3[4];
+    uint32_t r6_s3[4];
+    bm_power_sc_desc scd = {4u, BM_POWER_FAULT_3PH, 0.85f, 0u};
+    CHECK(bm_cpu_power_short_circuit_f32(&scd, NULL, NULL, z1r, z1i, NULL, NULL, vpr, vpi,
+                                         NULL, NULL, r6_i3r, r6_i3i, r6_i3m, NULL, NULL, NULL,
+                                         r6_vm3, r6_s3, NULL, NULL, NULL, NULL, NULL, NULL) == BM_OK);
+
+    // Canary-guarded buffers at off4 = 4u for ALL 6 ops!
+    id<MTLBuffer> b_br = hw_buf_canary(dev, g.br, M * sizeof(bm_power_branch), off4);
+    id<MTLBuffer> b_gs = hw_buf_canary(dev, g.gs, N * sizeof(float), off4);
+    id<MTLBuffer> b_bs = hw_buf_canary(dev, g.bs, N * sizeof(float), off4);
+    id<MTLBuffer> b_bt = hw_buf_canary(dev, g.btype, N * sizeof(uint32_t), off4);
+    id<MTLBuffer> b_rp = hw_buf_canary(dev, g.row_ptr, (N + 1u) * sizeof(uint32_t), off4);
+    id<MTLBuffer> b_ci = hw_buf_canary(dev, g.col_idx, NNZ * sizeof(uint32_t), off4);
+    id<MTLBuffer> b_vm0 = hw_buf_canary(dev, vm0, (size_t)B * N * sizeof(float), off4);
+    id<MTLBuffer> b_va0 = hw_buf_canary(dev, va0, (size_t)B * N * sizeof(float), off4);
+    id<MTLBuffer> b_ps = hw_buf_canary(dev, ps, (size_t)B * N * sizeof(float), off4);
+    id<MTLBuffer> b_qs = hw_buf_canary(dev, qs, (size_t)B * N * sizeof(float), off4);
+
+    id<MTLBuffer> o1_pc = hw_buf_canary(dev, NULL, (size_t)B * N * sizeof(float), off4);
+    id<MTLBuffer> o1_qc = hw_buf_canary(dev, NULL, (size_t)B * N * sizeof(float), off4);
+    id<MTLBuffer> o1_dp = hw_buf_canary(dev, NULL, (size_t)B * N * sizeof(float), off4);
+    id<MTLBuffer> o1_dq = hw_buf_canary(dev, NULL, (size_t)B * N * sizeof(float), off4);
+    id<MTLBuffer> o1_mm = hw_buf_canary(dev, NULL, B * sizeof(float), off4);
+    id<MTLBuffer> s1 = hw_buf_canary(dev, NULL, 16u, off4);
+
+    id<MTLBuffer> o2_vm = hw_buf_canary(dev, NULL, (size_t)B * N * sizeof(float), off4);
+    id<MTLBuffer> o2_va = hw_buf_canary(dev, NULL, (size_t)B * N * sizeof(float), off4);
+    id<MTLBuffer> o2_pc = hw_buf_canary(dev, NULL, (size_t)B * N * sizeof(float), off4);
+    id<MTLBuffer> o2_qc = hw_buf_canary(dev, NULL, (size_t)B * N * sizeof(float), off4);
+    id<MTLBuffer> o2_mm = hw_buf_canary(dev, NULL, B * sizeof(float), off4);
+    id<MTLBuffer> o2_it = hw_buf_canary(dev, NULL, B * sizeof(uint32_t), off4);
+    id<MTLBuffer> o2_cv = hw_buf_canary(dev, NULL, B * sizeof(uint32_t), off4);
+    id<MTLBuffer> s2 = hw_buf_canary(dev, NULL, 16u, off4);
+
+    id<MTLBuffer> b_bf = hw_buf_canary(dev, bf, M * sizeof(uint32_t), off4);
+    id<MTLBuffer> b_bt3 = hw_buf_canary(dev, bt, M * sizeof(uint32_t), off4);
+    id<MTLBuffer> b_bb = hw_buf_canary(dev, bb, M * sizeof(float), off4);
+    id<MTLBuffer> b_fm = hw_buf_canary(dev, fm, M * sizeof(float), off4);
+    id<MTLBuffer> b_xb = hw_buf_canary(dev, xb, (size_t)N * N * sizeof(float), off4);
+    id<MTLBuffer> b_oi = hw_buf_canary(dev, oi, M * sizeof(uint32_t), off4);
+    id<MTLBuffer> b_f0 = hw_buf_canary(dev, f0, M * sizeof(float), off4);
+    id<MTLBuffer> o3_ml = hw_buf_canary(dev, NULL, M * sizeof(float), off4);
+    id<MTLBuffer> o3_wb = hw_buf_canary(dev, NULL, M * sizeof(uint32_t), off4);
+    id<MTLBuffer> o3_ov = hw_buf_canary(dev, NULL, M * sizeof(uint32_t), off4);
+    id<MTLBuffer> o3_sv = hw_buf_canary(dev, NULL, M * sizeof(float), off4);
+    id<MTLBuffer> o3_is = hw_buf_canary(dev, NULL, M * sizeof(uint32_t), off4);
+    id<MTLBuffer> s3 = hw_buf_canary(dev, NULL, 16u, off4);
+
+    id<MTLBuffer> b_gb = hw_buf_canary(dev, gb, G * sizeof(uint32_t), off4);
+    id<MTLBuffer> b_c2 = hw_buf_canary(dev, c2, G * sizeof(float), off4);
+    id<MTLBuffer> b_c1 = hw_buf_canary(dev, c1, G * sizeof(float), off4);
+    id<MTLBuffer> b_mn = hw_buf_canary(dev, pmn, G * sizeof(float), off4);
+    id<MTLBuffer> b_mx = hw_buf_canary(dev, pmx, G * sizeof(float), off4);
+    id<MTLBuffer> b_pl = hw_buf_canary(dev, pld, N * sizeof(float), off4);
+    id<MTLBuffer> o4_pg = hw_buf_canary(dev, NULL, G * sizeof(float), off4);
+    id<MTLBuffer> o4_th = hw_buf_canary(dev, NULL, N * sizeof(float), off4);
+    id<MTLBuffer> o4_fl = hw_buf_canary(dev, NULL, M * sizeof(float), off4);
+    id<MTLBuffer> o4_lm = hw_buf_canary(dev, NULL, N * sizeof(float), off4);
+    id<MTLBuffer> o4_cg = hw_buf_canary(dev, NULL, M * sizeof(uint32_t), off4);
+    id<MTLBuffer> o4_ob = hw_buf_canary(dev, NULL, sizeof(float), off4);
+    id<MTLBuffer> o4_pr = hw_buf_canary(dev, NULL, sizeof(float), off4);
+    id<MTLBuffer> o4_dr = hw_buf_canary(dev, NULL, sizeof(float), off4);
+    id<MTLBuffer> o4_cv = hw_buf_canary(dev, NULL, sizeof(uint32_t), off4);
+    id<MTLBuffer> s4 = hw_buf_canary(dev, NULL, 16u, off4);
+
+    id<MTLBuffer> b_mi = hw_buf_canary(dev, mi, sizeof mi, off4);
+    id<MTLBuffer> b_di = hw_buf_canary(dev, di, sizeof di, off4);
+    id<MTLBuffer> b_em = hw_buf_canary(dev, em, sizeof em, off4);
+    id<MTLBuffer> b_yg = hw_buf_canary(dev, yg, sizeof yg, off4);
+    id<MTLBuffer> b_yb = hw_buf_canary(dev, yb, sizeof yb, off4);
+    id<MTLBuffer> b_pm5 = hw_buf_canary(dev, pm5, sizeof pm5, off4);
+    id<MTLBuffer> b_d05 = hw_buf_canary(dev, d05, sizeof d05, off4);
+    id<MTLBuffer> b_w05 = hw_buf_canary(dev, w05, sizeof w05, off4);
+    id<MTLBuffer> b_tf5 = hw_buf_canary(dev, tf5, sizeof tf5, off4);
+    id<MTLBuffer> b_tc5 = hw_buf_canary(dev, tc5, sizeof tc5, off4);
+    id<MTLBuffer> b_bk5 = hw_buf_canary(dev, bk5, sizeof bk5, off4);
+    id<MTLBuffer> o5_do = hw_buf_canary(dev, NULL, sizeof r5_do, off4);
+    id<MTLBuffer> o5_wo = hw_buf_canary(dev, NULL, sizeof r5_wo, off4);
+    id<MTLBuffer> o5_sp = hw_buf_canary(dev, NULL, sizeof r5_sp, off4);
+    id<MTLBuffer> o5_cc = hw_buf_canary(dev, NULL, sizeof r5_cc, off4);
+    id<MTLBuffer> o5_en = hw_buf_canary(dev, NULL, sizeof r5_en, off4);
+    id<MTLBuffer> o5_st = hw_buf_canary(dev, NULL, sizeof r5_st, off4);
+    id<MTLBuffer> s5 = hw_buf_canary(dev, NULL, 16u, off4);
+
+    id<MTLBuffer> b_z1r = hw_buf_canary(dev, z1r, sizeof z1r, off4);
+    id<MTLBuffer> b_z1i = hw_buf_canary(dev, z1i, sizeof z1i, off4);
+    id<MTLBuffer> b_vpr = hw_buf_canary(dev, vpr, sizeof vpr, off4);
+    id<MTLBuffer> b_vpi = hw_buf_canary(dev, vpi, sizeof vpi, off4);
+    id<MTLBuffer> o6_i3r = hw_buf_canary(dev, NULL, sizeof r6_i3r, off4);
+    id<MTLBuffer> o6_i3i = hw_buf_canary(dev, NULL, sizeof r6_i3i, off4);
+    id<MTLBuffer> o6_i3m = hw_buf_canary(dev, NULL, sizeof r6_i3m, off4);
+    id<MTLBuffer> o6_vm3 = hw_buf_canary(dev, NULL, sizeof r6_vm3, off4);
+    id<MTLBuffer> o6_s3 = hw_buf_canary(dev, NULL, sizeof r6_s3, off4);
+    id<MTLBuffer> s6 = hw_buf_canary(dev, NULL, 16u, off4);
+
+    // Chain ALL 6 _encode calls into ONE command buffer + test pre-encoder error atomicity!
+    id<MTLCommandBuffer> cb = [q commandBuffer];
+    CHECK(bm_gpu_power_ybus_mismatch_f32_encode(
+              ctx, (__bridge void *)cb, &yd, (__bridge void *)b_br, off4,
+              (__bridge void *)b_gs, off4, (__bridge void *)b_bs, off4,
+              (__bridge void *)b_bt, off4, (__bridge void *)b_rp, off4,
+              (__bridge void *)b_ci, off4, (__bridge void *)b_vm0, off4,
+              (__bridge void *)b_va0, off4, (__bridge void *)b_ps, off4,
+              (__bridge void *)b_qs, off4, NULL, 0u, NULL, 0u,
+              (__bridge void *)o1_pc, off4, (__bridge void *)o1_qc, off4,
+              (__bridge void *)o1_dp, off4, (__bridge void *)o1_dq, off4,
+              (__bridge void *)o1_mm, off4, (__bridge void *)s1, off4) == BM_OK);
+
+    // Inject failing pre-encoder call (unaligned offset 2 + aliased buffers) mid-CB:
+    // must return BM_ERR_ARG and leave cb completely intact!
+    CHECK(bm_gpu_power_ybus_mismatch_f32_encode(
+              ctx, (__bridge void *)cb, &yd, (__bridge void *)b_br, 2u,
+              (__bridge void *)b_gs, off4, (__bridge void *)b_bs, off4,
+              (__bridge void *)b_bt, off4, (__bridge void *)b_rp, off4,
+              (__bridge void *)b_ci, off4, (__bridge void *)b_vm0, off4,
+              (__bridge void *)b_va0, off4, (__bridge void *)b_ps, off4,
+              (__bridge void *)b_qs, off4, NULL, 0u, NULL, 0u,
+              (__bridge void *)o1_pc, off4, (__bridge void *)o1_qc, off4,
+              (__bridge void *)o1_dp, off4, (__bridge void *)o1_dq, off4,
+              (__bridge void *)o1_mm, off4, (__bridge void *)s1, off4) == BM_ERR_ARG);
+    CHECK(bm_gpu_power_ybus_mismatch_f32_encode(
+              ctx, (__bridge void *)cb, &yd, (__bridge void *)b_br, off4,
+              (__bridge void *)b_gs, off4, (__bridge void *)b_bs, off4,
+              (__bridge void *)b_bt, off4, (__bridge void *)b_rp, off4,
+              (__bridge void *)b_ci, off4, (__bridge void *)b_vm0, off4,
+              (__bridge void *)b_va0, off4, (__bridge void *)b_ps, off4,
+              (__bridge void *)b_qs, off4, NULL, 0u, NULL, 0u,
+              (__bridge void *)b_vm0, off4, (__bridge void *)o1_qc, off4,
+              (__bridge void *)o1_dp, off4, (__bridge void *)o1_dq, off4,
+              (__bridge void *)o1_mm, off4, (__bridge void *)s1, off4) == BM_ERR_ARG);
+
+    CHECK(bm_gpu_power_acpf_f32_encode(
+              ctx, (__bridge void *)cb, &ad, (__bridge void *)b_br, off4,
+              (__bridge void *)b_gs, off4, (__bridge void *)b_bs, off4,
+              (__bridge void *)b_bt, off4, (__bridge void *)b_rp, off4,
+              (__bridge void *)b_ci, off4, (__bridge void *)b_vm0, off4,
+              (__bridge void *)b_va0, off4, (__bridge void *)b_ps, off4,
+              (__bridge void *)b_qs, off4, NULL, 0u, NULL, 0u,
+              (__bridge void *)o2_vm, off4, (__bridge void *)o2_va, off4,
+              (__bridge void *)o2_pc, off4, (__bridge void *)o2_qc, off4,
+              (__bridge void *)o2_mm, off4, (__bridge void *)o2_it, off4,
+              (__bridge void *)o2_cv, off4, NULL, 0u, (__bridge void *)s2, off4) == BM_OK);
+    CHECK(bm_gpu_power_contingency_n1_f32_encode(
+              ctx, (__bridge void *)cb, &cd, (__bridge void *)b_bf, off4,
+              (__bridge void *)b_bt3, off4, (__bridge void *)b_bb, off4,
+              (__bridge void *)b_fm, off4, (__bridge void *)b_xb, off4,
+              (__bridge void *)b_oi, off4, (__bridge void *)b_f0, off4,
+              (__bridge void *)o3_ml, off4, (__bridge void *)o3_wb, off4,
+              (__bridge void *)o3_ov, off4, (__bridge void *)o3_sv, off4,
+              (__bridge void *)o3_is, off4, NULL, 0u, NULL, 0u,
+              (__bridge void *)s3, off4) == BM_OK);
+    CHECK(bm_gpu_power_dcopf_f32_encode(
+              ctx, (__bridge void *)cb, &dd, (__bridge void *)b_bf, off4,
+              (__bridge void *)b_bt3, off4, (__bridge void *)b_bb, off4,
+              (__bridge void *)b_fm, off4, (__bridge void *)b_xb, off4,
+              (__bridge void *)b_gb, off4, (__bridge void *)b_c2, off4,
+              (__bridge void *)b_c1, off4, (__bridge void *)b_mn, off4,
+              (__bridge void *)b_mx, off4, (__bridge void *)b_pl, off4,
+              (__bridge void *)o4_pg, off4, (__bridge void *)o4_th, off4,
+              (__bridge void *)o4_fl, off4, (__bridge void *)o4_lm, off4,
+              (__bridge void *)o4_cg, off4, (__bridge void *)o4_ob, off4,
+              (__bridge void *)o4_pr, off4, (__bridge void *)o4_dr, off4,
+              (__bridge void *)o4_cv, off4, (__bridge void *)s4, off4) == BM_OK);
+    CHECK(bm_gpu_power_transient_swing_f32_encode(
+              ctx, (__bridge void *)cb, &sd, (__bridge void *)b_mi, off4,
+              (__bridge void *)b_di, off4, (__bridge void *)b_em, off4,
+              NULL, 0u, (__bridge void *)b_yg, off4, (__bridge void *)b_yb, off4,
+              (__bridge void *)b_pm5, off4, (__bridge void *)b_d05, off4,
+              (__bridge void *)b_w05, off4, (__bridge void *)b_tf5, off4,
+              (__bridge void *)b_tc5, off4, (__bridge void *)b_bk5, off4,
+              (__bridge void *)b_bk5, off4, (__bridge void *)b_bk5, off4,
+              (__bridge void *)o5_do, off4, (__bridge void *)o5_wo, off4,
+              NULL, 0u, (__bridge void *)o5_sp, off4, (__bridge void *)o5_cc, off4,
+              (__bridge void *)o5_en, off4, (__bridge void *)o5_st, off4,
+              (__bridge void *)s5, off4) == BM_OK);
+    CHECK(bm_gpu_power_short_circuit_f32_encode(
+              ctx, (__bridge void *)cb, &scd, NULL, 0u, NULL, 0u,
+              (__bridge void *)b_z1r, off4, (__bridge void *)b_z1i, off4,
+              NULL, 0u, NULL, 0u, (__bridge void *)b_vpr, off4,
+              (__bridge void *)b_vpi, off4, NULL, 0u, NULL, 0u,
+              (__bridge void *)o6_i3r, off4, (__bridge void *)o6_i3i, off4,
+              (__bridge void *)o6_i3m, off4, NULL, 0u, NULL, 0u, NULL, 0u,
+              (__bridge void *)o6_vm3, off4, (__bridge void *)o6_s3, off4,
+              NULL, 0u, NULL, 0u, NULL, 0u, NULL, 0u,
+              (__bridge void *)s6, off4) == BM_OK);
+
+    [cb commit];
+    [cb waitUntilCompleted];
+    CHECK([cb status] == MTLCommandBufferStatusCompleted);
+
+    // Verify outputs + guard canaries + summary_buf[3] == 0.0f across all 6 ops!
+    CHECK(rel_l2_f32((const float *)((const uint8_t *)[o1_pc contents] + off4), r1_pc, (size_t)B * N) < 1e-5);
+    CHECK(max_abs_f32((const float *)((const uint8_t *)[o2_vm contents] + off4), r2_vm, (size_t)B * N) < 3e-4);
+    CHECK(rel_l2_f32((const float *)((const uint8_t *)[o3_ml contents] + off4), r3_ml, M) < 1e-5);
+    CHECK(rel_l2_f32((const float *)((const uint8_t *)[o4_pg contents] + off4), r4_pg, G) < 5e-3);
+    CHECK(rel_l2_f32((const float *)((const uint8_t *)[o5_do contents] + off4), r5_do, 4u) < 1e-4);
+    CHECK(rel_l2_f32((const float *)((const uint8_t *)[o6_i3m contents] + off4), r6_i3m, 4u) < 1e-5);
+
+    hw_check_canaries(o1_pc, (size_t)B * N * sizeof(float), off4);
+    hw_check_canaries(o1_mm, B * sizeof(float), off4);
+    hw_check_canaries(s1, 16u, off4);
+    hw_check_canaries(o2_vm, (size_t)B * N * sizeof(float), off4);
+    hw_check_canaries(o2_cv, B * sizeof(uint32_t), off4);
+    hw_check_canaries(s2, 16u, off4);
+    hw_check_canaries(o3_ml, M * sizeof(float), off4);
+    hw_check_canaries(o3_is, M * sizeof(uint32_t), off4);
+    hw_check_canaries(s3, 16u, off4);
+    hw_check_canaries(o4_pg, G * sizeof(float), off4);
+    hw_check_canaries(o4_lm, N * sizeof(float), off4);
+    hw_check_canaries(s4, 16u, off4);
+    hw_check_canaries(o5_do, sizeof r5_do, off4);
+    hw_check_canaries(o5_st, sizeof r5_st, off4);
+    hw_check_canaries(s5, 16u, off4);
+    hw_check_canaries(o6_i3m, sizeof r6_i3m, off4);
+    hw_check_canaries(o6_s3, sizeof r6_s3, off4);
+    hw_check_canaries(s6, 16u, off4);
+
+    id<MTLBuffer> sums[6] = {s1, s2, s3, s4, s5, s6};
+    for (int i = 0; i < 6; i++) {
+        const float *sf = (const float *)((const uint8_t *)[sums[i] contents] + off4);
+        CHECK(isfinite(sf[0]) && isfinite(sf[1]) && isfinite(sf[2]));
+        CHECK(sf[3] == 0.0f);
+    }
+
+    // 12 in-flight command buffers (stresses 8-slot MTLSharedEvent scratch pool)!
+    NSMutableArray<id<MTLCommandBuffer>> *cbs = [NSMutableArray arrayWithCapacity:12u];
+    NSMutableArray<id<MTLBuffer>> *outs = [NSMutableArray arrayWithCapacity:12u];
+    for (int i = 0; i < 12; i++) {
+        id<MTLCommandBuffer> c = [q commandBuffer];
+        id<MTLBuffer> op = hw_buf_shared(dev, NULL, (size_t)B * N * sizeof(float));
+        id<MTLBuffer> oq = hw_buf_shared(dev, NULL, (size_t)B * N * sizeof(float));
+        id<MTLBuffer> od = hw_buf_shared(dev, NULL, (size_t)B * N * sizeof(float));
+        id<MTLBuffer> oqd = hw_buf_shared(dev, NULL, (size_t)B * N * sizeof(float));
+        id<MTLBuffer> om = hw_buf_shared(dev, NULL, B * sizeof(float));
+        CHECK(bm_gpu_power_ybus_mismatch_f32_encode(
+                  ctx, (__bridge void *)c, &yd, (__bridge void *)b_br, off4,
+                  (__bridge void *)b_gs, off4, (__bridge void *)b_bs, off4,
+                  (__bridge void *)b_bt, off4, (__bridge void *)b_rp, off4,
+                  (__bridge void *)b_ci, off4, (__bridge void *)b_vm0, off4,
+                  (__bridge void *)b_va0, off4, (__bridge void *)b_ps, off4,
+                  (__bridge void *)b_qs, off4, NULL, 0u, NULL, 0u,
+                  (__bridge void *)op, 0u, (__bridge void *)oq, 0u,
+                  (__bridge void *)od, 0u, (__bridge void *)oqd, 0u,
+                  (__bridge void *)om, 0u, NULL, 0u) == BM_OK);
+        [cbs addObject:c];
+        [outs addObject:op];
+    }
+    for (int i = 0; i < 12; i++) [cbs[(NSUInteger)i] commit];
+    for (int i = 0; i < 12; i++) {
+        [cbs[(NSUInteger)i] waitUntilCompleted];
+        CHECK([cbs[(NSUInteger)i] status] == MTLCommandBufferStatusCompleted);
+        CHECK(rel_l2_f32((const float *)[outs[(NSUInteger)i] contents], r1_pc,
+                         (size_t)B * N) < 1e-5);
+    }
+
+    // On-device summary_buf[3] status priority: 1.0f (NONFINITE) > 2.0f (RANGE)
+    {
+        uint32_t *bad_ci = (uint32_t *)malloc(NNZ * sizeof(uint32_t));
+        memcpy(bad_ci, g.col_idx, NNZ * sizeof(uint32_t));
+        bad_ci[0] = N + 3u;
+        id<MTLBuffer> b_bad_ci = hw_buf_shared(dev, bad_ci, NNZ * sizeof(uint32_t));
+        id<MTLBuffer> b_sum = hw_buf_shared(dev, NULL, 16u);
+        id<MTLCommandBuffer> c_rng = [q commandBuffer];
+        CHECK(bm_gpu_power_ybus_mismatch_f32_encode(
+                  ctx, (__bridge void *)c_rng, &yd, (__bridge void *)b_br, off4,
+                  (__bridge void *)b_gs, off4, (__bridge void *)b_bs, off4,
+                  (__bridge void *)b_bt, off4, (__bridge void *)b_rp, off4,
+                  (__bridge void *)b_bad_ci, 0u, (__bridge void *)b_vm0, off4,
+                  (__bridge void *)b_va0, off4, (__bridge void *)b_ps, off4,
+                  (__bridge void *)b_qs, off4, NULL, 0u, NULL, 0u,
+                  (__bridge void *)o1_pc, off4, (__bridge void *)o1_qc, off4,
+                  (__bridge void *)o1_dp, off4, (__bridge void *)o1_dq, off4,
+                  (__bridge void *)o1_mm, off4, (__bridge void *)b_sum, 0u) == BM_OK);
+        [c_rng commit];
+        [c_rng waitUntilCompleted];
+        CHECK(((const float *)[b_sum contents])[3] == 2.0f);
+
+        float *bad_vm = (float *)malloc((size_t)B * N * sizeof(float));
+        memcpy(bad_vm, vm0, (size_t)B * N * sizeof(float));
+        bad_vm[1] = NAN;
+        id<MTLBuffer> b_bad_vm = hw_buf_shared(dev, bad_vm, (size_t)B * N * sizeof(float));
+        id<MTLCommandBuffer> c_nf = [q commandBuffer];
+        CHECK(bm_gpu_power_ybus_mismatch_f32_encode(
+                  ctx, (__bridge void *)c_nf, &yd, (__bridge void *)b_br, off4,
+                  (__bridge void *)b_gs, off4, (__bridge void *)b_bs, off4,
+                  (__bridge void *)b_bt, off4, (__bridge void *)b_rp, off4,
+                  (__bridge void *)b_bad_ci, 0u, (__bridge void *)b_bad_vm, 0u,
+                  (__bridge void *)b_va0, off4, (__bridge void *)b_ps, off4,
+                  (__bridge void *)b_qs, off4, NULL, 0u, NULL, 0u,
+                  (__bridge void *)o1_pc, off4, (__bridge void *)o1_qc, off4,
+                  (__bridge void *)o1_dp, off4, (__bridge void *)o1_dq, off4,
+                  (__bridge void *)o1_mm, off4, (__bridge void *)b_sum, 0u) == BM_OK);
+        [c_nf commit];
+        [c_nf waitUntilCompleted];
+        CHECK(((const float *)[b_sum contents])[3] == 1.0f);
+        free(bad_ci); free(bad_vm);
+    }
+
+    free(vm0); free(va0); free(ps); free(qs);
+    free(r1_pc); free(r1_qc); free(r1_dp); free(r1_dq); free(r1_mm);
+    free(r2_vm); free(r2_va); free(r2_pc); free(r2_qc); free(r2_mm); free(r2_it); free(r2_cv);
+    free(bf); free(bt); free(bb); free(fm); free(oi); free(f0); free(xb);
+    free(r3_ml); free(r3_wb); free(r3_ov); free(r3_sv); free(r3_is);
+    test_grid_free(&g);
+    bm_gpu_power_free(ctx);
+}
+
+// Extreme 0.01/0.50/0.99 HETERO splits, unaligned fallback, and true 66-call
+// steady info == NULL recalibration!
+static void test_hw_hetero_splits_and_recal(id<MTLDevice> dev, id<MTLCommandQueue> q)
+{
+    bm_gpu_power *ctx = NULL;
+    char msg[256] = {0};
+    CHECK(bm_gpu_power_create((__bridge void *)dev, (__bridge void *)q,
+                              BM_POWER_HETERO, &ctx, msg, sizeof msg) == BM_OK);
+
+    // Invalid set_split bounds
+    CHECK(bm_gpu_power_set_split(NULL, 0.5f) == BM_ERR_ARG);
+    CHECK(bm_gpu_power_set_split(ctx, -0.1f) == BM_ERR_ARG);
+    CHECK(bm_gpu_power_set_split(ctx, 1.0f) == BM_ERR_ARG);
+    CHECK(bm_gpu_power_set_split(ctx, 1.5f) == BM_ERR_ARG);
+    CHECK(bm_gpu_power_set_split(ctx, NAN) == BM_ERR_ARG);
+    CHECK(bm_gpu_power_set_split(ctx, INFINITY) == BM_ERR_ARG);
+    CHECK(bm_gpu_power_set_split(ctx, 0.0f) == BM_OK);
+
+    test_grid g;
+    test_grid_build(&g, 64u, 16740ull, 0, 1);
+    const uint32_t N = g.n, M = g.m, NNZ = g.nnz, B = 64u;
+    float *vm = (float *)malloc((size_t)B * N * sizeof(float));
+    float *va = (float *)malloc((size_t)B * N * sizeof(float));
+    float *ps = (float *)malloc((size_t)B * N * sizeof(float));
+    float *qs = (float *)malloc((size_t)B * N * sizeof(float));
+    hw_fill_acpf_inputs(&g, B, 16741ull, vm, va, ps, qs);
+
+    float *r_pc = (float *)malloc((size_t)B * N * sizeof(float));
+    float *r_qc = (float *)malloc((size_t)B * N * sizeof(float));
+    float *r_dp = (float *)malloc((size_t)B * N * sizeof(float));
+    float *r_dq = (float *)malloc((size_t)B * N * sizeof(float));
+    float *r_mm = (float *)malloc(B * sizeof(float));
+    bm_power_ybus_desc yd = {N, M, NNZ, B, 0u};
+    CHECK(bm_cpu_power_ybus_mismatch_f32(&yd, g.br, g.gs, g.bs, g.btype, g.row_ptr, g.col_idx,
+                                         vm, va, ps, qs, NULL, NULL, r_pc, r_qc, r_dp, r_dq,
+                                         r_mm, NULL, NULL) == BM_OK);
+
+    id<MTLBuffer> b_br = hw_buf_shared(dev, g.br, M * sizeof(bm_power_branch));
+    id<MTLBuffer> b_gs = hw_buf_shared(dev, g.gs, N * sizeof(float));
+    id<MTLBuffer> b_bs = hw_buf_shared(dev, g.bs, N * sizeof(float));
+    id<MTLBuffer> b_bt = hw_buf_shared(dev, g.btype, N * sizeof(uint32_t));
+    id<MTLBuffer> b_rp = hw_buf_shared(dev, g.row_ptr, (N + 1u) * sizeof(uint32_t));
+    id<MTLBuffer> b_ci = hw_buf_shared(dev, g.col_idx, NNZ * sizeof(uint32_t));
+    id<MTLBuffer> b_vm = hw_buf_shared(dev, vm, (size_t)B * N * sizeof(float));
+    id<MTLBuffer> b_va = hw_buf_shared(dev, va, (size_t)B * N * sizeof(float));
+    id<MTLBuffer> b_ps = hw_buf_shared(dev, ps, (size_t)B * N * sizeof(float));
+    id<MTLBuffer> b_qs = hw_buf_shared(dev, qs, (size_t)B * N * sizeof(float));
+    id<MTLBuffer> o_pc = hw_buf_shared(dev, NULL, (size_t)B * N * sizeof(float));
+    id<MTLBuffer> o_qc = hw_buf_shared(dev, NULL, (size_t)B * N * sizeof(float));
+    id<MTLBuffer> o_dp = hw_buf_shared(dev, NULL, (size_t)B * N * sizeof(float));
+    id<MTLBuffer> o_dq = hw_buf_shared(dev, NULL, (size_t)B * N * sizeof(float));
+    id<MTLBuffer> o_mm = hw_buf_shared(dev, NULL, B * sizeof(float));
+
+    const float splits[3] = {0.01f, 0.50f, 0.99f};
+    for (int si = 0; si < 3; si++) {
+        CHECK(bm_gpu_power_set_split(ctx, splits[si]) == BM_OK);
+        bm_power_info info = {0};
+        CHECK(bm_gpu_power_ybus_mismatch_f32(
+                  ctx, &yd, (__bridge void *)b_br, (__bridge void *)b_gs,
+                  (__bridge void *)b_bs, (__bridge void *)b_bt,
+                  (__bridge void *)b_rp, (__bridge void *)b_ci,
+                  (__bridge void *)b_vm, (__bridge void *)b_va,
+                  (__bridge void *)b_ps, (__bridge void *)b_qs, NULL, NULL,
+                  (__bridge void *)o_pc, (__bridge void *)o_qc,
+                  (__bridge void *)o_dp, (__bridge void *)o_dq,
+                  (__bridge void *)o_mm, NULL, &info) == BM_OK);
+        CHECK(rel_l2_f32((const float *)[o_pc contents], r_pc, (size_t)B * N) < 1e-5);
+        CHECK(rel_l2_f32((const float *)[o_mm contents], r_mm, B) < 1e-5);
+        CHECK(info.gpu_items > 0ull && info.cpu_items > 0ull &&
+              info.gpu_items + info.cpu_items == B);
+    }
+
+    // Small unaligned batch fallback (B = 16 < 32 cannot 128B-split -> clean fallback)
+    {
+        bm_power_ybus_desc yd_sm = {N, M, NNZ, 16u, 0u};
+        CHECK(bm_gpu_power_set_split(ctx, 0.50f) == BM_OK);
+        bm_power_info info = {0};
+        CHECK(bm_gpu_power_ybus_mismatch_f32(
+                  ctx, &yd_sm, (__bridge void *)b_br, (__bridge void *)b_gs,
+                  (__bridge void *)b_bs, (__bridge void *)b_bt,
+                  (__bridge void *)b_rp, (__bridge void *)b_ci,
+                  (__bridge void *)b_vm, (__bridge void *)b_va,
+                  (__bridge void *)b_ps, (__bridge void *)b_qs, NULL, NULL,
+                  (__bridge void *)o_pc, (__bridge void *)o_qc,
+                  (__bridge void *)o_dp, (__bridge void *)o_dq,
+                  (__bridge void *)o_mm, NULL, &info) == BM_OK);
+        CHECK(rel_l2_f32((const float *)[o_pc contents], r_pc, (size_t)16u * N) < 1e-5);
+    }
+
+    // True 66-call steady info == NULL recalibration (never toggling info != NULL inside!)
+    CHECK(bm_gpu_power_set_split(ctx, 0.0f) == BM_OK);
+    for (int k = 0; k < 66; k++) {
+        CHECK(bm_gpu_power_ybus_mismatch_f32(
+                  ctx, &yd, (__bridge void *)b_br, (__bridge void *)b_gs,
+                  (__bridge void *)b_bs, (__bridge void *)b_bt,
+                  (__bridge void *)b_rp, (__bridge void *)b_ci,
+                  (__bridge void *)b_vm, (__bridge void *)b_va,
+                  (__bridge void *)b_ps, (__bridge void *)b_qs, NULL, NULL,
+                  (__bridge void *)o_pc, (__bridge void *)o_qc,
+                  (__bridge void *)o_dp, (__bridge void *)o_dq,
+                  (__bridge void *)o_mm, NULL, NULL) == BM_OK);
+    }
+    bm_power_info post_info = {0};
+    CHECK(bm_gpu_power_ybus_mismatch_f32(
+              ctx, &yd, (__bridge void *)b_br, (__bridge void *)b_gs,
+              (__bridge void *)b_bs, (__bridge void *)b_bt,
+              (__bridge void *)b_rp, (__bridge void *)b_ci,
+              (__bridge void *)b_vm, (__bridge void *)b_va,
+              (__bridge void *)b_ps, (__bridge void *)b_qs, NULL, NULL,
+              (__bridge void *)o_pc, (__bridge void *)o_qc,
+              (__bridge void *)o_dp, (__bridge void *)o_dq,
+              (__bridge void *)o_mm, NULL, &post_info) == BM_OK);
+    CHECK(rel_l2_f32((const float *)[o_pc contents], r_pc, (size_t)B * N) < 1e-5);
+    CHECK(post_info.gpu_items + post_info.cpu_items == B);
+
+    free(vm); free(va); free(ps); free(qs);
+    free(r_pc); free(r_qc); free(r_dp); free(r_dq); free(r_mm);
+    test_grid_free(&g);
+    bm_gpu_power_free(ctx);
+}
+
+// 4-caller shared-handle GPU & HETERO TSan stress across all 6 pillars!
+typedef struct hw_tsan_arg {
+    id<MTLDevice> dev;
+    bm_gpu_power *ctx_gpu;
+    bm_gpu_power *ctx_het;
+    uint32_t tid;
+} hw_tsan_arg;
+
+static void *hw_tsan_worker(void *raw)
+{
+    hw_tsan_arg *a = (hw_tsan_arg *)raw;
+    @autoreleasepool {
+        id<MTLDevice> dev = a->dev;
+        test_grid g;
+        test_grid_build(&g, 14u, 16750ull + a->tid, 0, 1);
+        const uint32_t N = g.n, M = g.m, NNZ = g.nnz, B = 32u;
+        float *vm = (float *)malloc((size_t)B * N * sizeof(float));
+        float *va = (float *)malloc((size_t)B * N * sizeof(float));
+        float *ps = (float *)malloc((size_t)B * N * sizeof(float));
+        float *qs = (float *)malloc((size_t)B * N * sizeof(float));
+        hw_fill_acpf_inputs(&g, B, 16760ull + a->tid, vm, va, ps, qs);
+
+        id<MTLBuffer> b_br = hw_buf_shared(dev, g.br, M * sizeof(bm_power_branch));
+        id<MTLBuffer> b_gs = hw_buf_shared(dev, g.gs, N * sizeof(float));
+        id<MTLBuffer> b_bs = hw_buf_shared(dev, g.bs, N * sizeof(float));
+        id<MTLBuffer> b_bt = hw_buf_shared(dev, g.btype, N * sizeof(uint32_t));
+        id<MTLBuffer> b_rp = hw_buf_shared(dev, g.row_ptr, (N + 1u) * sizeof(uint32_t));
+        id<MTLBuffer> b_ci = hw_buf_shared(dev, g.col_idx, NNZ * sizeof(uint32_t));
+        id<MTLBuffer> b_vm = hw_buf_shared(dev, vm, (size_t)B * N * sizeof(float));
+        id<MTLBuffer> b_va = hw_buf_shared(dev, va, (size_t)B * N * sizeof(float));
+        id<MTLBuffer> b_ps = hw_buf_shared(dev, ps, (size_t)B * N * sizeof(float));
+        id<MTLBuffer> b_qs = hw_buf_shared(dev, qs, (size_t)B * N * sizeof(float));
+        id<MTLBuffer> o_pc = hw_buf_shared(dev, NULL, (size_t)B * N * sizeof(float));
+        id<MTLBuffer> o_qc = hw_buf_shared(dev, NULL, (size_t)B * N * sizeof(float));
+        id<MTLBuffer> o_dp = hw_buf_shared(dev, NULL, (size_t)B * N * sizeof(float));
+        id<MTLBuffer> o_dq = hw_buf_shared(dev, NULL, (size_t)B * N * sizeof(float));
+        id<MTLBuffer> o_mm = hw_buf_shared(dev, NULL, B * sizeof(float));
+        id<MTLBuffer> o_vm = hw_buf_shared(dev, NULL, (size_t)B * N * sizeof(float));
+        id<MTLBuffer> o_va = hw_buf_shared(dev, NULL, (size_t)B * N * sizeof(float));
+        id<MTLBuffer> o_it = hw_buf_shared(dev, NULL, B * sizeof(uint32_t));
+        id<MTLBuffer> o_cv = hw_buf_shared(dev, NULL, B * sizeof(uint32_t));
+
+        bm_power_ybus_desc yd = {N, M, NNZ, B, 0u};
+        bm_power_acpf_desc ad = {N, M, NNZ, B, BM_POWER_ACPF_FDLF_XB, 25u, 1e-4f, 0.2f, 2.0f, 0u};
+
+        bm_gpu_power *pair[2] = {a->ctx_gpu, a->ctx_het};
+        for (int ci = 0; ci < 2; ci++) {
+            CHECK(bm_gpu_power_ybus_mismatch_f32(
+                      pair[ci], &yd, (__bridge void *)b_br, (__bridge void *)b_gs,
+                      (__bridge void *)b_bs, (__bridge void *)b_bt,
+                      (__bridge void *)b_rp, (__bridge void *)b_ci,
+                      (__bridge void *)b_vm, (__bridge void *)b_va,
+                      (__bridge void *)b_ps, (__bridge void *)b_qs, NULL, NULL,
+                      (__bridge void *)o_pc, (__bridge void *)o_qc,
+                      (__bridge void *)o_dp, (__bridge void *)o_dq,
+                      (__bridge void *)o_mm, NULL, NULL) == BM_OK);
+            CHECK(bm_gpu_power_acpf_f32(
+                      pair[ci], &ad, (__bridge void *)b_br, (__bridge void *)b_gs,
+                      (__bridge void *)b_bs, (__bridge void *)b_bt,
+                      (__bridge void *)b_rp, (__bridge void *)b_ci,
+                      (__bridge void *)b_vm, (__bridge void *)b_va,
+                      (__bridge void *)b_ps, (__bridge void *)b_qs, NULL, NULL,
+                      (__bridge void *)o_vm, (__bridge void *)o_va,
+                      (__bridge void *)o_pc, (__bridge void *)o_qc,
+                      (__bridge void *)o_mm, (__bridge void *)o_it,
+                      (__bridge void *)o_cv, NULL, NULL, NULL) == BM_OK);
+        }
+
+        // Contingency, DC-OPF, Swing, Short-Circuit
+        uint32_t *bf = (uint32_t *)malloc(M * sizeof(uint32_t));
+        uint32_t *bt = (uint32_t *)malloc(M * sizeof(uint32_t));
+        float *bb = (float *)malloc(M * sizeof(float));
+        float *fm = (float *)malloc(M * sizeof(float));
+        uint32_t *oi = (uint32_t *)malloc(M * sizeof(uint32_t));
+        float *f0 = (float *)malloc(M * sizeof(float));
+        for (uint32_t l = 0u; l < M; l++) {
+            bf[l] = g.br[l].from_bus; bt[l] = g.br[l].to_bus;
+            bb[l] = 1.0f / g.br[l].x; fm[l] = 45.0f; oi[l] = l; f0[l] = 3.0f;
+        }
+        float *xb = (float *)malloc((size_t)N * N * sizeof(float));
+        CHECK(bm_power_build_dc_xbus_f32(N, M, bf, bt, bb, 0u, xb) == BM_OK);
+        id<MTLBuffer> b_bf = hw_buf_shared(dev, bf, M * sizeof(uint32_t));
+        id<MTLBuffer> b_bt3 = hw_buf_shared(dev, bt, M * sizeof(uint32_t));
+        id<MTLBuffer> b_bb = hw_buf_shared(dev, bb, M * sizeof(float));
+        id<MTLBuffer> b_fm = hw_buf_shared(dev, fm, M * sizeof(float));
+        id<MTLBuffer> b_xb = hw_buf_shared(dev, xb, (size_t)N * N * sizeof(float));
+        id<MTLBuffer> b_oi = hw_buf_shared(dev, oi, M * sizeof(uint32_t));
+        id<MTLBuffer> b_f0 = hw_buf_shared(dev, f0, M * sizeof(float));
+        id<MTLBuffer> o3_ml = hw_buf_shared(dev, NULL, M * sizeof(float));
+        id<MTLBuffer> o3_wb = hw_buf_shared(dev, NULL, M * sizeof(uint32_t));
+        id<MTLBuffer> o3_ov = hw_buf_shared(dev, NULL, M * sizeof(uint32_t));
+        id<MTLBuffer> o3_sv = hw_buf_shared(dev, NULL, M * sizeof(float));
+        id<MTLBuffer> o3_is = hw_buf_shared(dev, NULL, M * sizeof(uint32_t));
+        bm_power_cont_desc cd = {N, M, M, 1u, 0u, 1e-5f, 0u};
+
+        const uint32_t G = 4u;
+        uint32_t gb[4] = {0u, 3u, 6u, 10u};
+        float c2[4] = {0.05f, 0.04f, 0.06f, 0.05f}, c1[4] = {10, 12, 15, 18};
+        float pmn[4] = {0, 0, 0, 0}, pmx[4] = {120, 120, 120, 120}, pld[14];
+        for (uint32_t i = 0u; i < N; i++) pld[i] = 5.0f;
+        id<MTLBuffer> b_gb = hw_buf_shared(dev, gb, sizeof gb);
+        id<MTLBuffer> b_c2 = hw_buf_shared(dev, c2, sizeof c2);
+        id<MTLBuffer> b_c1 = hw_buf_shared(dev, c1, sizeof c1);
+        id<MTLBuffer> b_mn = hw_buf_shared(dev, pmn, sizeof pmn);
+        id<MTLBuffer> b_mx = hw_buf_shared(dev, pmx, sizeof pmx);
+        id<MTLBuffer> b_pl = hw_buf_shared(dev, pld, sizeof pld);
+        id<MTLBuffer> o4_pg = hw_buf_shared(dev, NULL, sizeof c2);
+        id<MTLBuffer> o4_th = hw_buf_shared(dev, NULL, sizeof pld);
+        id<MTLBuffer> o4_fl = hw_buf_shared(dev, NULL, M * sizeof(float));
+        id<MTLBuffer> o4_lm = hw_buf_shared(dev, NULL, sizeof pld);
+        id<MTLBuffer> o4_cg = hw_buf_shared(dev, NULL, M * sizeof(uint32_t));
+        id<MTLBuffer> o4_ob = hw_buf_shared(dev, NULL, sizeof(float));
+        id<MTLBuffer> o4_pr = hw_buf_shared(dev, NULL, sizeof(float));
+        id<MTLBuffer> o4_dr = hw_buf_shared(dev, NULL, sizeof(float));
+        id<MTLBuffer> o4_cv = hw_buf_shared(dev, NULL, sizeof(uint32_t));
+        bm_power_dcopf_desc dd = {N, M, G, 1u, 0u, 300u, 1e-3f, 0.0f, 1.6f, 0u};
+
+        float mi[4] = {0.05f, 0.06f, 0.05f, 0.07f}, di[4] = {0.01f, 0.01f, 0.01f, 0.01f};
+        float em[4] = {1, 1, 1, 1}, yg[16] = {0}, yb[16] = {0,1,0,1, 1,0,1,0, 0,1,0,1, 1,0,1,0};
+        float pm5[4] = {0.1f, -0.1f, 0.1f, -0.1f}, d05[4] = {0}, w05[4] = {0};
+        float tf5[1] = {0.1f}, tc5[1] = {0.15f};
+        uint32_t bk5[1] = {0u};
+        id<MTLBuffer> b_mi = hw_buf_shared(dev, mi, sizeof mi);
+        id<MTLBuffer> b_di = hw_buf_shared(dev, di, sizeof di);
+        id<MTLBuffer> b_em = hw_buf_shared(dev, em, sizeof em);
+        id<MTLBuffer> b_yg = hw_buf_shared(dev, yg, sizeof yg);
+        id<MTLBuffer> b_yb = hw_buf_shared(dev, yb, sizeof yb);
+        id<MTLBuffer> b_pm5 = hw_buf_shared(dev, pm5, sizeof pm5);
+        id<MTLBuffer> b_d05 = hw_buf_shared(dev, d05, sizeof d05);
+        id<MTLBuffer> b_w05 = hw_buf_shared(dev, w05, sizeof w05);
+        id<MTLBuffer> b_tf5 = hw_buf_shared(dev, tf5, sizeof tf5);
+        id<MTLBuffer> b_tc5 = hw_buf_shared(dev, tc5, sizeof tc5);
+        id<MTLBuffer> b_bk5 = hw_buf_shared(dev, bk5, sizeof bk5);
+        id<MTLBuffer> o5_do = hw_buf_shared(dev, NULL, sizeof d05);
+        id<MTLBuffer> o5_wo = hw_buf_shared(dev, NULL, sizeof w05);
+        id<MTLBuffer> o5_sp = hw_buf_shared(dev, NULL, sizeof(float));
+        id<MTLBuffer> o5_cc = hw_buf_shared(dev, NULL, sizeof(float));
+        id<MTLBuffer> o5_en = hw_buf_shared(dev, NULL, sizeof(float));
+        id<MTLBuffer> o5_st = hw_buf_shared(dev, NULL, sizeof(uint32_t));
+        bm_power_swing_desc sd = {4u, 1u, 16u, 1u, BM_POWER_INTEG_RK4, 0.005f, 0u};
+
+        const uint32_t NS = 64u;
+        float *z1r = (float *)calloc((size_t)NS * NS, sizeof(float));
+        float *z1i = (float *)calloc((size_t)NS * NS, sizeof(float));
+        float *vpr = (float *)malloc(NS * sizeof(float));
+        float *vpi = (float *)calloc(NS, sizeof(float));
+        for (uint32_t i = 0u; i < NS; i++) {
+            z1r[i * NS + i] = 0.04f; z1i[i * NS + i] = 0.2f; vpr[i] = 1.0f;
+        }
+        id<MTLBuffer> b_z1r = hw_buf_shared(dev, z1r, (size_t)NS * NS * sizeof(float));
+        id<MTLBuffer> b_z1i = hw_buf_shared(dev, z1i, (size_t)NS * NS * sizeof(float));
+        id<MTLBuffer> b_vpr = hw_buf_shared(dev, vpr, NS * sizeof(float));
+        id<MTLBuffer> b_vpi = hw_buf_shared(dev, vpi, NS * sizeof(float));
+        id<MTLBuffer> o6_i3r = hw_buf_shared(dev, NULL, NS * sizeof(float));
+        id<MTLBuffer> o6_i3i = hw_buf_shared(dev, NULL, NS * sizeof(float));
+        id<MTLBuffer> o6_i3m = hw_buf_shared(dev, NULL, NS * sizeof(float));
+        id<MTLBuffer> o6_vm3 = hw_buf_shared(dev, NULL, NS * sizeof(float));
+        id<MTLBuffer> o6_s3 = hw_buf_shared(dev, NULL, NS * sizeof(uint32_t));
+        bm_power_sc_desc scd = {NS, BM_POWER_FAULT_3PH, 0.85f, 0u};
+
+        for (int ci = 0; ci < 2; ci++) {
+            CHECK(bm_gpu_power_contingency_n1_f32(
+                      pair[ci], &cd, (__bridge void *)b_bf, (__bridge void *)b_bt3,
+                      (__bridge void *)b_bb, (__bridge void *)b_fm, (__bridge void *)b_xb,
+                      (__bridge void *)b_oi, (__bridge void *)b_f0, (__bridge void *)o3_ml,
+                      (__bridge void *)o3_wb, (__bridge void *)o3_ov, (__bridge void *)o3_sv,
+                      (__bridge void *)o3_is, NULL, NULL, NULL, NULL) == BM_OK);
+            CHECK(bm_gpu_power_dcopf_f32(
+                      pair[ci], &dd, (__bridge void *)b_bf, (__bridge void *)b_bt3,
+                      (__bridge void *)b_bb, (__bridge void *)b_fm, (__bridge void *)b_xb,
+                      (__bridge void *)b_gb, (__bridge void *)b_c2, (__bridge void *)b_c1,
+                      (__bridge void *)b_mn, (__bridge void *)b_mx, (__bridge void *)b_pl,
+                      (__bridge void *)o4_pg, (__bridge void *)o4_th, (__bridge void *)o4_fl,
+                      (__bridge void *)o4_lm, (__bridge void *)o4_cg, (__bridge void *)o4_ob,
+                      (__bridge void *)o4_pr, (__bridge void *)o4_dr, (__bridge void *)o4_cv,
+                      NULL, NULL) == BM_OK);
+            CHECK(bm_gpu_power_transient_swing_f32(
+                      pair[ci], &sd, (__bridge void *)b_mi, (__bridge void *)b_di,
+                      (__bridge void *)b_em, NULL, (__bridge void *)b_yg, (__bridge void *)b_yb,
+                      (__bridge void *)b_pm5, (__bridge void *)b_d05, (__bridge void *)b_w05,
+                      (__bridge void *)b_tf5, (__bridge void *)b_tc5, (__bridge void *)b_bk5,
+                      (__bridge void *)b_bk5, (__bridge void *)b_bk5, (__bridge void *)o5_do,
+                      (__bridge void *)o5_wo, NULL, (__bridge void *)o5_sp, (__bridge void *)o5_cc,
+                      (__bridge void *)o5_en, (__bridge void *)o5_st, NULL, NULL) == BM_OK);
+            CHECK(bm_gpu_power_short_circuit_f32(
+                      pair[ci], &scd, NULL, NULL, (__bridge void *)b_z1r, (__bridge void *)b_z1i,
+                      NULL, NULL, (__bridge void *)b_vpr, (__bridge void *)b_vpi, NULL, NULL,
+                      (__bridge void *)o6_i3r, (__bridge void *)o6_i3i, (__bridge void *)o6_i3m,
+                      NULL, NULL, NULL, (__bridge void *)o6_vm3, (__bridge void *)o6_s3,
+                      NULL, NULL, NULL, NULL, NULL, NULL) == BM_OK);
+        }
+
+        free(vm); free(va); free(ps); free(qs);
+        free(bf); free(bt); free(bb); free(fm); free(oi); free(f0); free(xb);
+        free(z1r); free(z1i); free(vpr); free(vpi);
+        test_grid_free(&g);
+    }
+    return NULL;
+}
+
+static void test_hw_tsan(id<MTLDevice> dev, id<MTLCommandQueue> q)
+{
+    bm_gpu_power *c_gpu = NULL, *c_het = NULL;
+    char msg[256] = {0};
+    CHECK(bm_gpu_power_create((__bridge void *)dev, (__bridge void *)q,
+                              BM_POWER_GPU, &c_gpu, msg, sizeof msg) == BM_OK);
+    CHECK(bm_gpu_power_create((__bridge void *)dev, (__bridge void *)q,
+                              BM_POWER_HETERO, &c_het, msg, sizeof msg) == BM_OK);
+    pthread_t th[4];
+    hw_tsan_arg args[4];
+    for (int i = 0; i < 4; i++) {
+        args[i] = (hw_tsan_arg){dev, c_gpu, c_het, (uint32_t)i};
+        CHECK(pthread_create(&th[i], NULL, hw_tsan_worker, &args[i]) == 0);
+    }
+    for (int i = 0; i < 4; i++) CHECK(pthread_join(th[i], NULL) == 0);
+    bm_gpu_power_free(c_gpu);
+    bm_gpu_power_free(c_het);
+}
+
+static void run_hw_tests(void)
+{
+    id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
+    CHECK(dev != nil);
+    if (!dev) return;
+    id<MTLCommandQueue> q = [dev newCommandQueue];
+    CHECK(q != nil);
+    if (!q) return;
+
+    test_hw_all_modes_parity(dev, q);
+    test_hw_private_matrix(dev, q);
+    test_hw_composable_encode(dev, q);
+    test_hw_hetero_splits_and_recal(dev, q);
+    test_hw_tsan(dev, q);
+}
+
 int main(int argc, char **argv)
 {
-    (void)argc;
-    (void)argv;
     @autoreleasepool {
-        test_validation_and_priority();
-        test_ybus_mismatch_cpu();
-        test_acpf_cpu();
-        test_contingency_n1_cpu();
-        test_dcopf_cpu();
-        test_transient_swing_cpu();
-        test_short_circuit_cpu();
-        test_cpu_tsan();
+        if (argc > 1 && strcmp(argv[1], "hw") == 0) {
+            run_hw_tests();
+        } else {
+            test_validation_and_priority();
+            test_ybus_mismatch_cpu();
+            test_acpf_cpu();
+            test_contingency_n1_cpu();
+            test_dcopf_cpu();
+            test_transient_swing_cpu();
+            test_short_circuit_cpu();
+            test_cpu_tsan();
+        }
     }
-    if (g_failures != 0) {
-        fprintf(stderr, "test_power: %d failure(s)\n", g_failures);
+    int fails = atomic_load(&g_failures);
+    if (fails != 0) {
+        fprintf(stderr, "test_power: %d failure(s)\n", fails);
         return EXIT_FAILURE;
     }
-    printf("test_power: all checks passed\n");
+    printf("test_power%s: all checks passed\n",
+           (argc > 1 && strcmp(argv[1], "hw") == 0) ? " hw" : "");
     return EXIT_SUCCESS;
 }

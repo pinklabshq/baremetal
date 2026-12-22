@@ -2448,10 +2448,18 @@ set_tests_properties(terrain_hw PROPERTIES LABELS hw TIMEOUT 600)
 # + congested 3-bus analytical LMP proof, SMIB equal-area criterion and
 # undamped multi-machine Hamiltonian energy conservation, bolted 3-phase and
 # SLG Fortescue short-circuit parity, extreme 1e-12..1e12 scaling, 1T == 10T
-# parity, and 4-thread CPU TSan stress (non-hw).
+# parity, and 4-thread CPU TSan stress (non-hw); power_hw covers CPU, GPU,
+# AUTO, and HETERO parity across all six pillars (including MMA and general
+# paths), strict MTLStorageModePrivate matrices across all four modes,
+# single-CB six-pillar composable _encode chaining at off4=4u between 0xA5
+# guard canaries plus 12 in-flight CBs and pre-encoder atomicity, extreme
+# 0.01/0.50/0.99 128B-disjoint HETERO splits with 66-call steady info==NULL
+# recalibration, and 4-caller shared-handle GPU/HETERO TSan stress.
 bm_add_test(test_power SOURCES test_power.m)
 target_compile_options(test_power PRIVATE
   $<$<COMPILE_LANGUAGE:OBJC>:-fobjc-arc>)
 target_link_libraries(test_power PRIVATE
   "-framework Metal"
   "-framework Foundation")
+add_test(NAME power_hw COMMAND test_power hw)
+set_tests_properties(power_hw PROPERTIES LABELS hw TIMEOUT 600)
