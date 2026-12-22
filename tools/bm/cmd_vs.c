@@ -654,6 +654,12 @@ typedef struct vs_case {
 #define EDA_LEGALIZE_SIZES "128x1024 256x1024 512x1024 512x2048"
 #define EDA_STA_SIZES "65536x16 131072x16 262144x16 524288x8"
 #define EDA_ROUTE_SIZES "65536x128 131072x256 262144x256 524288x512"
+#define TDA_H0_SIZES "64x256 128x256 256x256 256x512"
+#define TDA_RIPS_SIZES "512x16 1024x16 2048x16 4096x16"
+#define TDA_PH_SIZES "65536 131072 262144 524288"
+#define TDA_CUBICAL_SIZES "64x64x64 128x128x128 192x192x192 256x256x256"
+#define TDA_VECTORIZE_SIZES "256x512 512x512 1024x512 2048x512"
+#define TDA_DIST_SIZES "32x64 64x64 128x64 256x64"
 
 // One line per case. A case on another device brings its own prepare.
 static const vs_case cases[] = {
@@ -3677,6 +3683,38 @@ static const vs_case cases[] = {
      "zero-malloc 10-core GCD 8-phase prefix-sum L/Z/C-detour global router",
      "bm_gpu_eda_global_route_u32 (single-CB Metal 8-phase RRR global router)",
      EDA_ROUTE_SIZES, "8192x64", vs_eda_prepare},
+    // Whole-machine baremetal Topological Data Analysis and persistent homology
+    // cases (batched H0 persistence, single-CB Vietoris-Rips clique builder,
+    // Ripser-style apparent-pair + clearing F2 boundary reduction, single-CB
+    // 3D Robins-Wood-Sheppard cubical discrete Morse persistence, Persistence
+    // Images + Landscapes vectorization, and exact Bottleneck + 2-Wasserstein
+    // diagram distance matrices) raced against Apple MPSGraph, Accelerate
+    // vForce + cblas_sgemm, and zero-malloc 10-core GCD baselines.
+    {"tda.hetero.h0_persistence.f32",
+     "zero-malloc 10-core GCD exact Prim/Kruskal H0 persistence",
+     "bm_gpu_tda_h0_persistence_f32 (HETERO simdgroup-32 Metal + 10-core NEON)",
+     TDA_H0_SIZES, "16x64", vs_tda_prepare},
+    {"gpu.tda.rips_build.f32",
+     "zero-malloc 10-core GCD Vietoris-Rips 1- & 2-simplex builder",
+     "bm_gpu_tda_rips_build_f32 (single-CB Metal CSR + 8-bit radix sort)",
+     TDA_RIPS_SIZES, "128x8", vs_tda_prepare},
+    {"gpu.tda.ph_reduce.u32",
+     "zero-malloc 10-core GCD apparent-pair + clearing F2 boundary reducer",
+     "bm_gpu_tda_ph_reduce_u32 (single-CB Metal Ripser wavefront reducer)",
+     TDA_PH_SIZES, "4096", vs_tda_prepare},
+    {"gpu.tda.cubical_ph.f32",
+     "zero-malloc 10-core GCD 3D Robins-Wood-Sheppard cubical Morse persistence",
+     "bm_gpu_tda_cubical_ph_f32 (single-CB Metal halo-tiled RWS Morse)",
+     TDA_CUBICAL_SIZES, "32x32x32", vs_tda_prepare},
+    {"tda.hetero.vectorize.f32",
+     "fastest passing of Apple MPSGraph (exL1/exL0/L1/L0 + .ev), 10-core "
+     "Accelerate vForce + cblas_sgemm, and zero-malloc 10-core GCD",
+     "bm_gpu_tda_vectorize_f32 (HETERO Metal simdgroup-MMA + 10-core NEON)",
+     TDA_VECTORIZE_SIZES, "32x64", vs_tda_prepare},
+    {"tda.hetero.diagram_dist.f32",
+     "zero-malloc 10-core GCD exact Hopcroft-Karp + Jonker-Volgenant distances",
+     "bm_gpu_tda_diagram_dist_f32 (HETERO simdgroup-32 Metal + 10-core NEON)",
+     TDA_DIST_SIZES, "16x32", vs_tda_prepare},
 };
 
 #define CASE_COUNT (sizeof cases / sizeof cases[0])

@@ -988,4 +988,16 @@ bm_status vs_nufft_prepare(const vs_request *request, vs_pair *pair,
 bm_status vs_eda_prepare(const vs_request *request, vs_pair *pair,
                          char *message, size_t message_size);
 
+// Whole-machine baremetal Topological Data Analysis and persistent homology
+// cases (HETERO batched H0 Vietoris-Rips persistence, single-CB GPU
+// Vietoris-Rips clique filtration & boundary assembly, single-CB GPU Ripser-
+// style apparent-pair + clearing F2 persistent homology reduction, single-CB
+// GPU 3D Robins-Wood-Sheppard cubical discrete Morse persistence, HETERO
+// batched Persistence Images + Persistence Landscapes, and HETERO batched
+// exact Bottleneck & 2-Wasserstein diagram distance matrices) raced against
+// Apple MPSGraph (exL1/exL0/L1/L0 + .ev), Accelerate (vForce + cblas_sgemm),
+// and zero-malloc 10-core GCD baselines.
+bm_status vs_tda_prepare(const vs_request *request, vs_pair *pair,
+                         char *message, size_t message_size);
+
 #endif
