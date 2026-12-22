@@ -2634,7 +2634,7 @@ set_tests_properties(mat_hw PROPERTIES LABELS hw TIMEOUT 600)
 # EPL correlator/discriminator parity and closed-loop Costas/DLL lock, broadcast
 # ephemeris Kepler/Sagnac/Klobuchar/Saastamoinen monotonicity & circular-orbit
 # invariance, weighted Gauss-Newton + Huber/Tukey IRLS 500 m outlier rejection
-# + exact DOP identities + WGS84 pole/equator round-trips, exact LAMBDA
+# + exact DOP identities + WGS84 pole/equator conversions, exact LAMBDA
 # unimodularity + exhaustive brute-force integer-lattice proof (0 mismatches),
 # multi-epoch double-difference RTK cm-level fixing + 100% single-fault RAIM
 # w-test identification, and 4-thread CPU TSan stress (non-hw); gnss_hw covers

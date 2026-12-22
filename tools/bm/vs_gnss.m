@@ -2921,7 +2921,7 @@ bm_status vs_gnss_prepare(const vs_request *request, vs_pair *pair,
             for (uint32_t b = 0u; b < B; b++) {
                 gnvs_fill_illcond_spd(qa + (size_t)b * n * n, n, 2000.0, &rng);
                 for (uint32_t i = 0u; i < n; i++) {
-                    double iv = round(25.0 * gnvs_signed(&rng));
+                    double iv = rint(25.0 * gnvs_signed(&rng));
                     af[(size_t)b * n + i] = (float)(iv + 0.14 * gnvs_signed(&rng));
                 }
             }

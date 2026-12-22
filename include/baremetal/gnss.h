@@ -195,8 +195,8 @@ typedef struct bm_gnss_lambda_params {
 
 // 6. Batched multi-epoch double-difference RTK baseline & RAIM parameters.
 // Reference satellite is index 0; m = n_sat - 1 double-difference channels.
-// los_ecef: [B * E * S * 3] (or [B * S * 3] with STATIC_LOS), unit receiver-to-
-//   satellite LOS vectors.
+// los_ecef: [B * E * S * 3] (or [B * S * 3] with STATIC_LOS), normalized
+//   receiver-to-satellite LOS vectors.
 // dd_code: [B * E * m] double-difference pseudorange residuals (m).
 // dd_phase: [B * E * m] double-difference carrier-phase residuals (m).
 // sat_var (optional): [B * S] single-difference per-satellite variance > 0
