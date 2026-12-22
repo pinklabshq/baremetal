@@ -1075,4 +1075,15 @@ bm_status vs_neuro_prepare(const vs_request *request, vs_pair *pair,
 bm_status vs_thermo_prepare(const vs_request *request, vs_pair *pair,
                             char *message, size_t message_size);
 
+// Whole-machine baremetal high-dimensional statistics cases (HETERO IRLS
+// Logistic/Poisson GLM, HETERO strong-rule Coordinate-Descent Elastic-Net
+// path, HETERO Cox Proportional-Hazards Efron/Breslow survival, HETERO
+// Ordinary/Universal Spatial Kriging BLUP & variance, HETERO batched spectral
+// LMM exact REML/ML & BLUP, and HETERO bit-identical Philox4x32-10 Wild
+// Bootstrap & Westfall-Young max-T) raced against Apple MPSGraph
+// (exL1/exL0/L1/L0 + .ev), Accelerate (cblas_sgemm, $NEWLAPACK, vForce), and
+// zero-malloc 10-core GCD baselines.
+bm_status vs_stat_prepare(const vs_request *request, vs_pair *pair,
+                          char *message, size_t message_size);
+
 #endif

@@ -690,6 +690,12 @@ typedef struct vs_case {
 #define NEURO_SLOC_SIZES                                                       \
     "64x4096x1024 128x8192x1024 256x8192x1024 256x16384x1024"
 #define NEURO_CONN_SIZES "64x128x64 128x128x64 256x128x64 128x256x64"
+#define STAT_GLM_SIZES "65536x64 131072x64 262144x64 131072x128"
+#define STAT_ENET_SIZES "16384x256x32 32768x256x32 16384x512x32 32768x512x32"
+#define STAT_COX_SIZES "32768x32 65536x32 131072x32 65536x64"
+#define STAT_KRIG_SIZES "1024x16384 2048x16384 2048x32768 4096x16384"
+#define STAT_LMM_SIZES "1024x2048x8 2048x2048x8 4096x2048x8 2048x4096x8"
+#define STAT_BOOT_SIZES "4096x4096x32 8192x4096x32 16384x4096x32 8192x8192x32"
 
 // One line per case. A case on another device brings its own prepare.
 static const vs_case cases[] = {
@@ -3985,6 +3991,39 @@ static const vs_case cases[] = {
      "GCD gray enclosure radiosity",
      "bm_gpu_thermo_radiosity_f32 (HETERO simdgroup_float8x8 LU + NEON)",
      "64x128 128x128 256x128 128x256", "16x32", vs_thermo_prepare},
+    // Whole-machine baremetal high-dimensional statistics cases: IRLS GLM,
+    // strong-rule Elastic-Net path, Cox PH survival, Ordinary Spatial Kriging,
+    // batched spectral LMM REML/BLUP, and bit-identical Wild Bootstrap.
+    {"stat.hetero.glm_fit.f32",
+     "fastest passing of Apple MPSGraph (exL1/exL0/L1/L0 + .ev), Accelerate "
+     "cblas_sgemm + $NEWLAPACK + vForce + 10-core GCD, and zero-malloc 10-core GCD",
+     "bm_gpu_stat_glm_fit_f32 (HETERO simdgroup-MMA Metal + 10-core NEON/SME2)",
+     STAT_GLM_SIZES, "4096x16", vs_stat_prepare},
+    {"stat.hetero.enet_path.f32",
+     "fastest passing of Accelerate cblas_sgemm + 10-core GCD and zero-malloc "
+     "10-core GCD strong-rule Coordinate-Descent Elastic-Net",
+     "bm_gpu_stat_enet_path_f32 (HETERO Split-K MMA Metal + 10-core NEON/SME2)",
+     STAT_ENET_SIZES, "2048x64x16", vs_stat_prepare},
+    {"stat.hetero.cox_fit.f32",
+     "fastest passing of Accelerate vForce + cblas + $NEWLAPACK + 10-core GCD "
+     "and zero-malloc 10-core GCD Efron Cox PH",
+     "bm_gpu_stat_cox_fit_f32 (HETERO simdgroup-MMA Metal + 10-core NEON Cox)",
+     STAT_COX_SIZES, "4096x16", vs_stat_prepare},
+    {"stat.hetero.kriging.f32",
+     "fastest passing of Apple MPSGraph (exL1/exL0/L1/L0 + .ev), Accelerate "
+     "$NEWLAPACK + cblas_sgemm + vForce + 10-core GCD, and zero-malloc 10-core GCD",
+     "bm_gpu_stat_kriging_f32 (HETERO blocked MMA Metal + Dual-SME2 TRSM)",
+     STAT_KRIG_SIZES, "256x2048", vs_stat_prepare},
+    {"stat.hetero.lmm_reml.f32",
+     "fastest passing of Apple MPSGraph (exL1/exL0/L1/L0 + .ev), Accelerate "
+     "cblas_sgemm + vForce + 10-core GCD, and zero-malloc 10-core GCD",
+     "bm_gpu_stat_lmm_reml_f32 (HETERO SRAM-cached Metal + 10-core NEON REML)",
+     STAT_LMM_SIZES, "128x512x4", vs_stat_prepare},
+    {"stat.hetero.bootstrap.f32",
+     "fastest passing of Apple MPSGraph (exL1/exL0/L1/L0 + .ev), Accelerate "
+     "cblas_sgemm + 10-core GCD, and zero-malloc 10-core GCD Wild Bootstrap",
+     "bm_gpu_stat_bootstrap_f32 (HETERO bit-exact Philox4x32-10 Metal + 10-core NEON)",
+     STAT_BOOT_SIZES, "512x512x16", vs_stat_prepare},
 };
 
 #define CASE_COUNT (sizeof cases / sizeof cases[0])
