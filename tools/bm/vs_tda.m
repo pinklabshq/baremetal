@@ -1902,6 +1902,7 @@ static void tvs_check_f32_arr(const float *got, const float *ref, size_t n,
 
 typedef struct tvs_ph_vtx { float h; uint32_t id; } tvs_ph_vtx;
 typedef struct tvs_ph_edg { float h; uint32_t u, v; } tvs_ph_edg;
+typedef struct tvs_ph_erec { float h; uint32_t u, v, orig; } tvs_ph_erec;
 typedef struct tvs_ph_tri { float h; uint32_t e0, e1, e2; } tvs_ph_tri;
 
 static int tvs_cmp_phv(const void *a, const void *b)
@@ -1911,9 +1912,10 @@ static int tvs_cmp_phv(const void *a, const void *b)
     return (x->id > y->id) - (x->id < y->id);
 }
 
-static int tvs_cmp_phe(const void *a, const void *b)
+static int tvs_cmp_ph_erec(const void *a, const void *b)
 {
-    const tvs_ph_edg *x = (const tvs_ph_edg *)a, *y = (const tvs_ph_edg *)b;
+    const tvs_ph_erec *x = (const tvs_ph_erec *)a;
+    const tvs_ph_erec *y = (const tvs_ph_erec *)b;
     if (x->h != y->h) return (x->h > y->h) - (x->h < y->h);
     if (x->v != y->v) return (x->v > y->v) - (x->v < y->v);
     return (x->u > y->u) - (x->u < y->u);
@@ -1987,28 +1989,21 @@ static int tvs_build_ph_torus(uint32_t target_simplices, uint32_t *V_out,
             }
         }
     }
-    // Sort edge indices via (es[i]) and build reverse lookup map old_e -> sorted_e
-    uint32_t *e_ord = (uint32_t *)malloc((size_t)E * sizeof(uint32_t));
-    if (!e_ord) {
+    // Sort copies of edges carrying original ID and build old_e -> sorted_e map
+    tvs_ph_erec *er = (tvs_ph_erec *)malloc((size_t)E * sizeof *er);
+    if (!er) {
         free(vs); free(v_rank); free(es); free(e_map); free(ts); free(eb); free(tb);
         return 0;
     }
-    // Sort copies of edges carrying original ID in temporary struct
-    typedef struct { float h; uint32_t u, v, orig; } e_rec;
-    e_rec *er = (e_rec *)malloc((size_t)E * sizeof *er);
-    if (!er) {
-        free(e_ord); free(vs); free(v_rank); free(es); free(e_map); free(ts); free(eb); free(tb);
-        return 0;
+    for (uint32_t e = 0u; e < E; e++) {
+        er[e] = (tvs_ph_erec){es[e].h, es[e].u, es[e].v, e};
     }
-    for (uint32_t e = 0u; e < E; e++) er[e] = (e_rec){es[e].h, es[e].u, es[e].v, e};
-    // Sort by (h, v, u) using tvs_cmp_phe layout prefix!
-    qsort(er, E, sizeof *er, tvs_cmp_phe);
+    qsort(er, E, sizeof *er, tvs_cmp_ph_erec);
     for (uint32_t e = 0u; e < E; e++) {
         eb[e * 2u + 0u] = er[e].u;
         eb[e * 2u + 1u] = er[e].v;
         e_map[er[e].orig] = e;
     }
-    free(e_ord);
 
     uint32_t fi = 0u;
     for (uint32_t y = 0u; y < H; y++) {

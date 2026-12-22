@@ -46,11 +46,13 @@ extern "C" {
 //     (BM_TDA_SUMMARY_WORDS 32-bit words = 48 bytes):
 //       words[0..2]  (float):    operation metrics (total, aux, peak)
 //       words[3]     (float):    status code: 0.0f = BM_OK,
-//                                1.0f = BM_ERR_NONFINITE, 2.0f = BM_ERR_RANGE
+//                                1.0f = BM_ERR_NONFINITE, 2.0f = BM_ERR_RANGE,
+//                                3.0f = BM_ERR_MEMORY (scratch arena overflow)
 //       words[4..7]  (uint32_t): primary exact counts (e.g. {V, E, F, 0},
 //                                {beta0, beta1, beta2, beta3}, {c0..c3})
 //       words[8..10] (uint32_t): finite persistence pair counts {h0, h1, h2}
-//       words[11]    (uint32_t): raw status bitmask (1 = NONFINITE, 2 = RANGE)
+//       words[11]    (uint32_t): raw status bitmask (1 = NONFINITE, 2 = RANGE,
+//                                4 = ARENA_OVF)
 
 #define BM_TDA_MAX_THREADS 16u
 #define BM_TDA_MAX_DIM 64u

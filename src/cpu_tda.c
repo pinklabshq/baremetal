@@ -639,7 +639,14 @@ static bm_status h0_solve_points_one(const float *pts, uint32_t n, uint32_t dim,
         }
     }
     *beta0_out = beta0;
-    if (total_pers_out != NULL) *total_pers_out = (float)tot;
+    if (total_pers_out != NULL) {
+        float tot_f = (float)tot;
+        if (!isfinite(tot_f)) {
+            tda_scratch_free(buf, sl_buf);
+            return BM_ERR_RANGE;
+        }
+        *total_pers_out = tot_f;
+    }
     *sum_pers += tot;
     *ssq += l_ssq;
     if (l_pk > *peak) *peak = l_pk;
@@ -718,7 +725,14 @@ static bm_status h0_solve_edges_one(const uint32_t *euv, const float *ew,
         }
     }
     *beta0_out = n - k;
-    if (total_pers_out != NULL) *total_pers_out = (float)tot;
+    if (total_pers_out != NULL) {
+        float tot_f = (float)tot;
+        if (!isfinite(tot_f)) {
+            tda_scratch_free(buf, sl_buf);
+            return BM_ERR_RANGE;
+        }
+        *total_pers_out = tot_f;
+    }
     *sum_pers += tot;
     *ssq += l_ssq;
     if (l_pk > *peak) *peak = l_pk;
@@ -2349,14 +2363,14 @@ static inline int m3_node_gt(m3_heap_node a, m3_heap_node b)
     return a.fid > b.fid;
 }
 
-static void m3_heap_push(m3_heap_node **arr, size_t *sz, size_t *cap,
-                         m3_heap_node nd)
+static int m3_heap_push(m3_heap_node **arr, size_t *sz, size_t *cap,
+                        m3_heap_node nd)
 {
     if (*sz >= *cap) {
         size_t nc = (*cap) * 2u;
         m3_heap_node *na =
             (m3_heap_node *)realloc(*arr, nc * sizeof(m3_heap_node));
-        if (na == NULL) return;
+        if (na == NULL) return 0;
         *arr = na;
         *cap = nc;
     }
@@ -2370,6 +2384,7 @@ static void m3_heap_push(m3_heap_node **arr, size_t *sz, size_t *cap,
         (*arr)[p] = t;
         i = p;
     }
+    return 1;
 }
 
 static m3_heap_node m3_heap_pop(m3_heap_node *arr, size_t *sz)
@@ -2599,8 +2614,9 @@ bm_status bm_cpu_tda_cubical_ph_f32(
                 par[younger] = older;
                 float b = crit0[younger].val;
                 float d = crit1[e].val;
-                float pers = d - b;
-                if ((mp == 0.0f && pers > 0.0f) || (mp > 0.0f && pers >= mp)) {
+                double pers = (double)d - (double)b;
+                if ((mp == 0.0f && pers > 0.0) ||
+                    (mp > 0.0f && pers >= (double)mp)) {
                     bars[n_h0].b = b;
                     bars[n_h0].d = d;
                     n_h0++;
@@ -2696,8 +2712,9 @@ bm_status bm_cpu_tda_cubical_ph_f32(
                 par[younger] = older;
                 float b = crit1[e].val;
                 float d = crit2[younger].val;
-                float pers = d - b;
-                if ((mp == 0.0f && pers > 0.0f) || (mp > 0.0f && pers >= mp)) {
+                double pers = (double)d - (double)b;
+                if ((mp == 0.0f && pers > 0.0) ||
+                    (mp > 0.0f && pers >= (double)mp)) {
                     bars[n_h1].b = b;
                     bars[n_h1].d = d;
                     n_h1++;
@@ -2798,8 +2815,9 @@ bm_status bm_cpu_tda_cubical_ph_f32(
                 par[younger] = older;
                 float b = crit2[f].val;
                 float d = crit3[younger].val;
-                float pers = d - b;
-                if ((mp == 0.0f && pers > 0.0f) || (mp > 0.0f && pers >= mp)) {
+                double pers = (double)d - (double)b;
+                if ((mp == 0.0f && pers > 0.0) ||
+                    (mp > 0.0f && pers >= (double)mp)) {
                     bars[n_h2].b = b;
                     bars[n_h2].d = d;
                     n_h2++;
@@ -2854,8 +2872,11 @@ bm_status bm_cpu_tda_cubical_ph_f32(
                     uint32_t fid0 = local_face2_id(crit2[f].x, crit2[f].y,
                                                    crit2[f].z, crit2[f].m, nx,
                                                    ny);
-                    m3_heap_push(&heap, &hsz, &hcap,
-                                 make_face_node(field, fid0, nx, ny));
+                    if (!m3_heap_push(&heap, &hsz, &hcap,
+                                      make_face_node(field, fid0, nx, ny))) {
+                        status = BM_ERR_MEMORY;
+                        break;
+                    }
                     uint32_t col_n = 0u;
 
                     while (hsz > 0u) {
@@ -2908,9 +2929,13 @@ bm_status bm_cpu_tda_cubical_ph_f32(
                             } else {
                                 uint32_t nf = pair_1to2[eid];
                                 if (nf != TDA_NONE && nf != top.fid) {
-                                    m3_heap_push(&heap, &hsz, &hcap,
-                                                 make_face_node(field, nf, nx,
-                                                                ny));
+                                    if (!m3_heap_push(
+                                            &heap, &hsz, &hcap,
+                                            make_face_node(field, nf, nx,
+                                                           ny))) {
+                                        status = BM_ERR_MEMORY;
+                                        break;
+                                    }
                                 }
                             }
                         }
@@ -2942,9 +2967,9 @@ bm_status bm_cpu_tda_cubical_ph_f32(
                             }
                             float b = crit1[low].val;
                             float d = crit2[f].val;
-                            float pers = d - b;
-                            if ((mp == 0.0f && pers > 0.0f) ||
-                                (mp > 0.0f && pers >= mp)) {
+                            double pers = (double)d - (double)b;
+                            if ((mp == 0.0f && pers > 0.0) ||
+                                (mp > 0.0f && pers >= (double)mp)) {
                                 bars[n_h1].b = b;
                                 bars[n_h1].d = d;
                                 n_h1++;
@@ -3075,18 +3100,30 @@ static void vec_worker(void *vctx, uint32_t tid)
     if (c->pi_out != NULL) {
         const float b_span = p->pi_b_max - p->pi_b_min;
         const float p_span = p->pi_p_max - p->pi_p_min;
+        const int b_fin = isfinite(b_span);
+        const int p_fin = isfinite(p_span);
         for (uint32_t x = 0u; x < W; x++) {
-            ux[x] = p->pi_b_min + (((float)x + 0.5f) / (float)W) * b_span;
+            float t = ((float)x + 0.5f) / (float)W;
+            ux[x] = b_fin ? (p->pi_b_min + t * b_span)
+                          : ((1.0f - t) * p->pi_b_min + t * p->pi_b_max);
         }
         for (uint32_t y = 0u; y < H; y++) {
-            vy[y] = p->pi_p_min + (((float)y + 0.5f) / (float)H) * p_span;
+            float t = ((float)y + 0.5f) / (float)H;
+            vy[y] = p_fin ? (p->pi_p_min + t * p_span)
+                          : ((1.0f - t) * p->pi_p_min + t * p->pi_p_max);
         }
     }
     if (c->pl_out != NULL || c->betti_out != NULL) {
         const float g_span = p->grid_max - p->grid_min;
+        const int g_fin = isfinite(g_span);
         for (uint32_t j = 0u; j < G; j++) {
-            tgrid[j] = G > 1u ? (p->grid_min + ((float)j / (float)(G - 1u)) * g_span)
-                              : p->grid_min;
+            if (G <= 1u) {
+                tgrid[j] = p->grid_min;
+            } else {
+                float t = (float)j / (float)(G - 1u);
+                tgrid[j] = g_fin ? (p->grid_min + t * g_span)
+                                 : ((1.0f - t) * p->grid_min + t * p->grid_max);
+            }
         }
     }
 
@@ -3783,6 +3820,7 @@ typedef struct dist_worker_ctx {
     float *pair_out; // flat upper-triangular distances [P]
     const bm_tda_dist_params *p;
     uint32_t p0, p1, n_threads;
+    _Atomic uint32_t err_flags;
     double th_sum[BM_SME_MAX_THREADS];
     double th_ssq[BM_SME_MAX_THREADS];
     double th_peak[BM_SME_MAX_THREADS];
@@ -3810,6 +3848,11 @@ static void dist_worker(void *vctx, uint32_t tid)
         } else {
             d = exact_wasserstein_pair(X, ma, Y, mb,
                                        met == BM_TDA_DIST_WASSERSTEIN_2 ? 2 : 1);
+        }
+        if (!isfinite(d)) {
+            atomic_fetch_or_explicit(&c->err_flags, TDA_ST_RANGE,
+                                     memory_order_relaxed);
+            continue;
         }
         c->pair_out[p] = d;
         double dd = (double)d;
@@ -3869,6 +3912,9 @@ TDA_HIDDEN bm_status bm_tda_cpu_dist_pairs_range(
     w.n_threads = nt;
     if (nt == 1u) dist_worker(&w, 0u);
     else bm_sme_pool_run(dist_worker, &w, nt);
+
+    uint32_t ef = atomic_load_explicit(&w.err_flags, memory_order_relaxed);
+    if (ef != 0u) return flags_to_status(ef);
 
     double s = 0.0, ssq = 0.0, pk = 0.0;
     for (uint32_t t = 0u; t < nt; t++) {

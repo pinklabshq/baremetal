@@ -1018,6 +1018,84 @@ static void *cpu_tsan_worker(void *varg)
     return NULL;
 }
 
+static void test_cpu_audit_hardening(void)
+{
+    // 1. H0 total_pers_out float32 overflow returns BM_ERR_RANGE when non-NULL,
+    //    while finite deaths succeed when total_pers_out == NULL (POINTS & EDGES).
+    {
+        float pts[6 * 2] = {
+             0.90e38f,  0.00f,
+             0.45e38f,  0.78e38f,
+            -0.45e38f,  0.78e38f,
+            -0.90e38f,  0.00f,
+            -0.45e38f, -0.78e38f,
+             0.45e38f, -0.78e38f
+        };
+        float d[5], tot[1];
+        uint32_t b0[1];
+        bm_tda_h0_params hp = {1u, 6u, 2u, 0u, BM_TDA_H0_POINTS, 0u, 0.0f, 0u, 0u};
+        CHECK(bm_cpu_tda_h0_persistence_f32(pts, NULL, NULL, d, b0, NULL, NULL, &hp, NULL) == BM_OK);
+        CHECK(bm_cpu_tda_h0_persistence_f32(pts, NULL, NULL, d, b0, tot, NULL, &hp, NULL) == BM_ERR_RANGE);
+
+        uint32_t euv[8] = {0, 1, 1, 2, 2, 3, 3, 4};
+        float ew[4] = {1.0e38f, 1.0e38f, 1.0e38f, 1.0e38f};
+        bm_tda_h0_params he = {1u, 5u, 0u, 4u, BM_TDA_H0_EDGES, 0u, 0.0f, 0u, 0u};
+        CHECK(bm_cpu_tda_h0_persistence_f32(NULL, euv, ew, d, b0, NULL, NULL, &he, NULL) == BM_OK);
+        CHECK(bm_cpu_tda_h0_persistence_f32(NULL, euv, ew, d, b0, tot, NULL, &he, NULL) == BM_ERR_RANGE);
+    }
+
+    // 2. Cubical extreme [-3e38f, +3e38f] finite field emits valid finite bar
+    //    without float32 (d - b) overflow corrupting persistence thresholding.
+    {
+        float fld[9] = {
+            -3.0e38f, 3.0e38f, -2.5e38f,
+             3.0e38f, 3.0e38f,  3.0e38f,
+             3.0e38f, 3.0e38f,  3.0e38f
+        };
+        uint32_t cc[4], pc[3];
+        float h0[16];
+        bm_tda_cubical_params cp = {3u, 3u, 1u, 8u, 0u, 0u, 1.0e38f, 0u, 0u};
+        bm_tda_info inf;
+        CHECK(bm_cpu_tda_cubical_ph_f32(fld, cc, pc, h0, NULL, NULL, &cp, &inf) == BM_OK);
+        CHECK(pc[0] == 1u && h0[0] == -2.5e38f && h0[1] == 3.0e38f);
+        CHECK(isfinite(inf.total_value) && isfinite(inf.output_rms));
+    }
+
+    // 3. Vectorize wide [-3e38f, +3e38f] birth/persistence/landscape grid box
+    //    stays 100% finite (no b_max - b_min = +Inf -> NaN grid coordinates).
+    {
+        float dg[2] = {-1.0e38f, 1.0e38f};
+        float pi[16], pl[8];
+        uint32_t bt[4];
+        bm_tda_vec_params vp = bm_tda_vec_params_default(1u, 1u);
+        vp.pi_h = 4u; vp.pi_w = 4u;
+        vp.pi_b_min = -3.0e38f; vp.pi_b_max = 3.0e38f;
+        vp.pi_p_min = -3.0e38f; vp.pi_p_max = 3.0e38f;
+        vp.pi_sigma = 1.0e38f;
+        vp.pi_weight = BM_TDA_WEIGHT_RAMP; vp.pi_weight_scale = 1.0e38f;
+        vp.pl_layers = 2u; vp.grid_n = 4u;
+        vp.grid_min = -3.0e38f; vp.grid_max = 3.0e38f;
+        CHECK(bm_cpu_tda_vectorize_f32(dg, NULL, pi, pl, bt, &vp, NULL) == BM_OK);
+        for (int i = 0; i < 16; i++) CHECK(isfinite(pi[i]) && pi[i] >= 0.0f);
+        for (int i = 0; i < 8; i++) CHECK(isfinite(pl[i]) && pl[i] >= 0.0f);
+    }
+
+    // 4. Diagram distance W1 sum overflow returns BM_ERR_RANGE (never silent +Inf).
+    {
+        float dg[2 * 4 * 2] = {
+            0.0f, 3.0e38f,  0.0f, 3.0e38f,  0.0f, 3.0e38f,  0.0f, 3.0e38f,
+            0.0f, 0.0f,     0.0f, 0.0f,     0.0f, 0.0f,     0.0f, 0.0f
+        };
+        uint32_t bc[2] = {4u, 0u};
+        float dm[4];
+        bm_tda_dist_params dp = {2u, 4u, BM_TDA_DIST_WASSERSTEIN_1, 0u, 0u};
+        CHECK(bm_cpu_tda_diagram_dist_f32(dg, bc, dm, &dp, NULL) == BM_ERR_RANGE);
+        dp.metric = BM_TDA_DIST_BOTTLENECK;
+        CHECK(bm_cpu_tda_diagram_dist_f32(dg, bc, dm, &dp, NULL) == BM_OK);
+        CHECK(isfinite(dm[1]) && fabsf(dm[1] - 1.5e38f) / 1.5e38f < 1e-6f);
+    }
+}
+
 static void test_cpu_concurrency_tls(void)
 {
     pthread_t th[4];
@@ -1595,6 +1673,129 @@ static void *hw_tsan_worker(void *varg)
     return NULL;
 }
 
+static void test_hw_audit_hardening(id<MTLDevice> dev, id<MTLCommandQueue> q)
+{
+    bm_gpu_tda *c_gpu = NULL, *c_cpu = NULL, *c_het = NULL, *c_auto = NULL;
+    CHECK(bm_gpu_tda_create((__bridge void *)dev, (__bridge void *)q, BM_TDA_GPU, &c_gpu, NULL, 0u) == BM_OK);
+    CHECK(bm_gpu_tda_create((__bridge void *)dev, (__bridge void *)q, BM_TDA_CPU, &c_cpu, NULL, 0u) == BM_OK);
+    CHECK(bm_gpu_tda_create((__bridge void *)dev, (__bridge void *)q, BM_TDA_HETERO, &c_het, NULL, 0u) == BM_OK);
+    CHECK(bm_gpu_tda_create((__bridge void *)dev, (__bridge void *)q, BM_TDA_AUTO, &c_auto, NULL, 0u) == BM_OK);
+    if (!c_gpu || !c_cpu || !c_het || !c_auto) return;
+
+    // 1. Optional-output check_range under BM_TDA_CPU & BM_TDA_AUTO (too-small & off=2)
+    {
+        id<MTLBuffer> tiny = [dev newBufferWithLength:64u options:MTLResourceStorageModeShared];
+        id<MTLBuffer> b_pts = alloc_sh(dev, 6u * 2u * 4u);
+        id<MTLBuffer> b_cnt = alloc_sh(dev, 16u);
+        id<MTLBuffer> b_eb = alloc_sh(dev, 32u * 8u);
+        id<MTLBuffer> b_ed = alloc_sh(dev, 32u * 4u);
+        id<MTLBuffer> b_tb = alloc_sh(dev, 32u * 12u);
+        bm_tda_rips_params rp = {6u, 2u, 1.5f, 32u, 32u, 0u, 0u};
+        CHECK(bm_gpu_tda_rips_build_f32(c_cpu, mbuf(b_pts,0), mbuf(b_cnt,0), mbuf(b_eb,0), mbuf(b_ed,0), mbuf(tiny,0), mbuf(b_tb,0), mbuf(nil,0), mbuf(nil,0), mbuf(nil,0), &rp, NULL) == BM_ERR_ARG);
+        CHECK(bm_gpu_tda_rips_build_f32(c_auto, mbuf(b_pts,0), mbuf(b_cnt,0), mbuf(b_eb,0), mbuf(b_ed,0), mbuf(b_eb,2u), mbuf(b_tb,0), mbuf(nil,0), mbuf(nil,0), mbuf(nil,0), &rp, NULL) == BM_ERR_ARG);
+
+        bm_tda_ph_params php = {4u, 3u, 1u, 0u, 32u, 32u, 0u, 0u, 0u};
+        CHECK(bm_gpu_tda_ph_reduce_u32(c_cpu, mbuf(b_eb,0), mbuf(b_tb,0), mbuf(nil,0), mbuf(b_cnt,0), mbuf(b_ed,0), mbuf(tiny,0), mbuf(nil,0), mbuf(nil,0), &php, NULL) == BM_ERR_ARG);
+        CHECK(bm_gpu_tda_ph_reduce_u32(c_auto, mbuf(b_eb,0), mbuf(b_tb,0), mbuf(nil,0), mbuf(b_cnt,0), mbuf(b_ed,0), mbuf(b_eb,2u), mbuf(nil,0), mbuf(nil,0), &php, NULL) == BM_ERR_ARG);
+
+        bm_tda_cubical_params cp = {4u, 4u, 1u, 32u, 0u, 0u, 0.0f, 0u, 0u};
+        id<MTLBuffer> b_f = alloc_sh(dev, 64u);
+        CHECK(bm_gpu_tda_cubical_ph_f32(c_cpu, mbuf(b_f,0), mbuf(b_cnt,0), mbuf(b_ed,0), mbuf(tiny,0), mbuf(nil,0), mbuf(nil,0), &cp, NULL) == BM_ERR_ARG);
+        CHECK(bm_gpu_tda_cubical_ph_f32(c_auto, mbuf(b_f,0), mbuf(b_cnt,0), mbuf(b_ed,0), mbuf(b_eb,2u), mbuf(nil,0), mbuf(nil,0), &cp, NULL) == BM_ERR_ARG);
+    }
+
+    // 2. GPU H0 total_pers_out overflow (POINTS sg32 & EDGES Boruvka) -> BM_ERR_RANGE
+    {
+        float pts[6 * 2] = {
+             0.90e38f,  0.00f,
+             0.45e38f,  0.78e38f,
+            -0.45e38f,  0.78e38f,
+            -0.90e38f,  0.00f,
+            -0.45e38f, -0.78e38f,
+             0.45e38f, -0.78e38f
+        };
+        id<MTLBuffer> b_p = alloc_sh(dev, sizeof pts);
+        memcpy(b_p.contents, pts, sizeof pts);
+        id<MTLBuffer> b_d = alloc_sh(dev, 5u * 4u);
+        id<MTLBuffer> b_b0 = alloc_sh(dev, 4u);
+        id<MTLBuffer> b_tp = alloc_sh(dev, 4u);
+        bm_tda_h0_params hp = {1u, 6u, 2u, 0u, BM_TDA_H0_POINTS, 0u, 0.0f, 0u, 0u};
+        CHECK(bm_gpu_tda_h0_persistence_f32(c_gpu, mbuf(b_p,0), mbuf(nil,0), mbuf(nil,0), mbuf(b_d,0), mbuf(b_b0,0), mbuf(nil,0), mbuf(nil,0), &hp, NULL) == BM_OK);
+        CHECK(bm_gpu_tda_h0_persistence_f32(c_gpu, mbuf(b_p,0), mbuf(nil,0), mbuf(nil,0), mbuf(b_d,0), mbuf(b_b0,0), mbuf(b_tp,0), mbuf(nil,0), &hp, NULL) == BM_ERR_RANGE);
+
+        uint32_t euv[8] = {0, 1, 1, 2, 2, 3, 3, 4};
+        float ew[4] = {1.0e38f, 1.0e38f, 1.0e38f, 1.0e38f};
+        id<MTLBuffer> b_uv = alloc_sh(dev, sizeof euv), b_ew = alloc_sh(dev, sizeof ew);
+        memcpy(b_uv.contents, euv, sizeof euv);
+        memcpy(b_ew.contents, ew, sizeof ew);
+        bm_tda_h0_params he = {1u, 5u, 0u, 4u, BM_TDA_H0_EDGES, 0u, 0.0f, 0u, 0u};
+        CHECK(bm_gpu_tda_h0_persistence_f32(c_gpu, mbuf(nil,0), mbuf(b_uv,0), mbuf(b_ew,0), mbuf(b_d,0), mbuf(b_b0,0), mbuf(nil,0), mbuf(nil,0), &he, NULL) == BM_OK);
+        CHECK(bm_gpu_tda_h0_persistence_f32(c_gpu, mbuf(nil,0), mbuf(b_uv,0), mbuf(b_ew,0), mbuf(b_d,0), mbuf(b_b0,0), mbuf(b_tp,0), mbuf(nil,0), &he, NULL) == BM_ERR_RANGE);
+    }
+
+    // 3. GPU Cubical extreme [-3e38f, +3e38f] field -> exact bar, zero NaN
+    {
+        float fld[9] = {-3.0e38f, 3.0e38f, -2.5e38f, 3.0e38f, 3.0e38f, 3.0e38f, 3.0e38f, 3.0e38f, 3.0e38f};
+        id<MTLBuffer> b_f = alloc_sh(dev, sizeof fld), b_cc = alloc_sh(dev, 16u), b_pc = alloc_sh(dev, 12u), b_h0 = alloc_sh(dev, 64u);
+        memcpy(b_f.contents, fld, sizeof fld);
+        bm_tda_cubical_params cp = {3u, 3u, 1u, 8u, 0u, 0u, 1.0e38f, 0u, 0u};
+        bm_tda_info ig;
+        CHECK(bm_gpu_tda_cubical_ph_f32(c_gpu, mbuf(b_f,0), mbuf(b_cc,0), mbuf(b_pc,0), mbuf(b_h0,0), mbuf(nil,0), mbuf(nil,0), &cp, &ig) == BM_OK);
+        const uint32_t *pc = (const uint32_t *)b_pc.contents;
+        const float *h0 = (const float *)b_h0.contents;
+        CHECK(pc[0] == 1u && h0[0] == -2.5e38f && h0[1] == 3.0e38f);
+        CHECK(!isnan(ig.output_rms) && !isnan(ig.total_value));
+    }
+
+    // 4. GPU Vectorize wide [-3e38f, +3e38f] grid box -> 100% finite
+    {
+        float dg[2] = {-1.0e38f, 1.0e38f};
+        id<MTLBuffer> b_dg = alloc_sh(dev, sizeof dg), b_pi = alloc_sh(dev, 64u), b_pl = alloc_sh(dev, 32u), b_bt = alloc_sh(dev, 16u);
+        memcpy(b_dg.contents, dg, sizeof dg);
+        bm_tda_vec_params vp = bm_tda_vec_params_default(1u, 1u);
+        vp.pi_h = 4u; vp.pi_w = 4u;
+        vp.pi_b_min = -3.0e38f; vp.pi_b_max = 3.0e38f;
+        vp.pi_p_min = -3.0e38f; vp.pi_p_max = 3.0e38f;
+        vp.pi_sigma = 1.0e38f;
+        vp.pi_weight = BM_TDA_WEIGHT_RAMP; vp.pi_weight_scale = 1.0e38f;
+        vp.pl_layers = 2u; vp.grid_n = 4u;
+        vp.grid_min = -3.0e38f; vp.grid_max = 3.0e38f;
+        CHECK(bm_gpu_tda_vectorize_f32(c_gpu, mbuf(b_dg,0), mbuf(nil,0), mbuf(b_pi,0), mbuf(b_pl,0), mbuf(b_bt,0), &vp, NULL) == BM_OK);
+        const float *pi = (const float *)b_pi.contents;
+        const float *pl = (const float *)b_pl.contents;
+        for (int i = 0; i < 16; i++) CHECK(isfinite(pi[i]) && pi[i] >= 0.0f);
+        for (int i = 0; i < 8; i++) CHECK(isfinite(pl[i]) && pl[i] >= 0.0f);
+    }
+
+    // 5. GPU / HETERO / _encode W1 overflow (M<=64 sg32 AND M=65 tg256) -> BM_ERR_RANGE
+    {
+        const uint32_t ms[2] = {4u, 65u};
+        for (int ti = 0; ti < 2; ti++) {
+            uint32_t M = ms[ti];
+            id<MTLBuffer> b_dg = alloc_sh(dev, 2u * M * 8u);
+            id<MTLBuffer> b_bc = alloc_sh(dev, 8u);
+            id<MTLBuffer> b_dm = alloc_sh(dev, 16u);
+            id<MTLBuffer> b_sm = alloc_sh(dev, BM_TDA_SUMMARY_WORDS * 4u);
+            memset(b_dg.contents, 0, 2u * M * 8u);
+            float *dg = (float *)b_dg.contents;
+            for (uint32_t i = 0u; i < 4u; i++) { dg[i * 2u] = 0.0f; dg[i * 2u + 1u] = 3.0e38f; }
+            uint32_t *bc = (uint32_t *)b_bc.contents;
+            bc[0] = 4u; bc[1] = 0u;
+            bm_tda_dist_params dp = {2u, M, BM_TDA_DIST_WASSERSTEIN_1, 0u, 0u};
+            CHECK(bm_gpu_tda_diagram_dist_f32(c_gpu, mbuf(b_dg,0), mbuf(b_bc,0), mbuf(b_dm,0), &dp, NULL) == BM_ERR_RANGE);
+            CHECK(bm_gpu_tda_diagram_dist_f32(c_het, mbuf(b_dg,0), mbuf(b_bc,0), mbuf(b_dm,0), &dp, NULL) == BM_ERR_RANGE);
+            id<MTLCommandBuffer> cb = [q commandBuffer];
+            CHECK(bm_gpu_tda_diagram_dist_f32_encode(c_gpu, (__bridge void *)cb, mbuf(b_dg,0), mbuf(b_bc,0), mbuf(b_dm,0), mbuf(b_sm,0), &dp) == BM_OK);
+            [cb commit]; [cb waitUntilCompleted];
+            const float *sf = (const float *)b_sm.contents;
+            CHECK(sf[3] == 2.0f);
+        }
+    }
+
+    bm_gpu_tda_free(c_gpu); bm_gpu_tda_free(c_cpu);
+    bm_gpu_tda_free(c_het); bm_gpu_tda_free(c_auto);
+}
+
 static void test_hw_shared_handle_tsan(id<MTLDevice> dev, id<MTLCommandQueue> q)
 {
     bm_gpu_tda *ctx = NULL;
@@ -1624,6 +1825,7 @@ int main(int argc, char **argv)
             test_hw_private_matrix_and_info_counts(dev, q);
             test_hw_single_cb_encode_canaries(dev, q);
             test_hw_hetero_splits_and_recal(dev, q);
+            test_hw_audit_hardening(dev, q);
             test_hw_shared_handle_tsan(dev, q);
         } else {
             test_validation_and_priority();
@@ -1632,6 +1834,7 @@ int main(int argc, char **argv)
             test_cpu_cubical();
             test_cpu_vectorize();
             test_cpu_diagram_dist();
+            test_cpu_audit_hardening();
             test_cpu_concurrency_tls();
         }
         if (g_failures != 0) {

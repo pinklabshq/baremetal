@@ -280,6 +280,8 @@ static NSString *tda_metal_source_part1(void)
         "static inline TdaSsq ssq_add(TdaSsq a, float x) {\n"
         "    float ax = fabs(x);\n"
         "    if (ax == 0.0f) return a;\n"
+        "    if (!isfinite(ax)) return {ax, 1.0f};\n"
+        "    if (!isfinite(a.sc)) return a;\n"
         "    if (a.sc == 0.0f) return {ax, 1.0f};\n"
         "    if (ax <= a.sc) { float r = ax / a.sc; return {a.sc, fma(r, r, a.ss)}; }\n"
         "    float r = a.sc / ax;\n"
@@ -288,6 +290,8 @@ static NSString *tda_metal_source_part1(void)
         "static inline TdaSsq ssq_merge(TdaSsq a, TdaSsq b) {\n"
         "    if (b.sc == 0.0f) return a;\n"
         "    if (a.sc == 0.0f) return b;\n"
+        "    if (!isfinite(a.sc)) return a;\n"
+        "    if (!isfinite(b.sc)) return b;\n"
         "    if (a.sc >= b.sc) { float r = b.sc / a.sc; return {a.sc, fma(b.ss, r * r, a.ss)}; }\n"
         "    float r = a.sc / b.sc;\n"
         "    return {b.sc, fma(a.ss, r * r, b.ss)};\n"
@@ -302,7 +306,8 @@ static NSString *tda_metal_source_part1(void)
         "                                 uint c0, uint c1, uint c2, uint c3,\n"
         "                                 uint p0, uint p1, uint p2) {\n"
         "    float scode = ((fl & TDA_ST_NONFINITE) != 0u) ? 1.0f :\n"
-        "                  (((fl & TDA_ST_RANGE) != 0u) ? 2.0f : 0.0f);\n"
+        "                  (((fl & TDA_ST_RANGE) != 0u) ? 2.0f :\n"
+        "                  (((fl & TDA_ST_ARENA_OVF) != 0u) ? 3.0f : 0.0f));\n"
         "    sum_out[0] = as_type<uint>(total);\n"
         "    sum_out[1] = as_type<uint>(aux);\n"
         "    sum_out[2] = as_type<uint>(peak);\n"
@@ -735,7 +740,10 @@ static NSString *tda_metal_source_part1(void)
         "    if (lid == 0u) {\n"
         "        float at = 0.0f; for (uint s = 0u; s < n_sg; s++) at += rw[s];\n"
         "        beta0_out[b] = beta0;\n"
-        "        if (P.has_tot != 0u) tot_out[b] = at;\n"
+        "        if (P.has_tot != 0u) {\n"
+        "            if (!isfinite(at)) atomic_fetch_or_explicit(&stat->status_flags, TDA_ST_RANGE, memory_order_relaxed);\n"
+        "            tot_out[b] = at;\n"
+        "        }\n"
         "    }\n"
         "}\n"
         "\n"
@@ -907,7 +915,10 @@ static NSString *tda_metal_source_part1(void)
         "    }\n"
         "    if (lid == 0u) {\n"
         "        beta0_out[b] = beta0;\n"
-        "        if (P.has_tot != 0u) tot_out[b] = r_w[0];\n"
+        "        if (P.has_tot != 0u) {\n"
+        "            if (!isfinite(r_w[0])) atomic_fetch_or_explicit(&stat->status_flags, TDA_ST_RANGE, memory_order_relaxed);\n"
+        "            tot_out[b] = r_w[0];\n"
+        "        }\n"
         "    }\n"
         "}\n"
         "\n"
@@ -1066,13 +1077,22 @@ static NSString *tda_metal_source_part1(void)
         "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
         "        if (cont == 0u) break;\n"
         "        // Pointer jumping to flatten components to canonical root\n"
-        "        for (uint j = 0u; j < 18u; j++) {\n"
+        "        for (uint j = 0u; j < 26u; j++) {\n"
+        "            uint lchg = 0u;\n"
         "            for (uint i = lid; i < n; i += 256u) {\n"
         "                uint p = atomic_load_explicit(&par[i], memory_order_relaxed);\n"
         "                uint gp = atomic_load_explicit(&par[p], memory_order_relaxed);\n"
-        "                if (gp != p) atomic_store_explicit(&par[i], gp, memory_order_relaxed);\n"
+        "                if (gp != p) { atomic_store_explicit(&par[i], gp, memory_order_relaxed); lchg = 1u; }\n"
         "            }\n"
-        "            threadgroup_barrier(mem_flags::mem_device);\n"
+        "            sh_fl[lid] = lchg;\n"
+        "            for (uint s = 128u; s > 0u; s >>= 1u) {\n"
+        "                threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "                if (lid < s) sh_fl[lid] |= sh_fl[lid + s];\n"
+        "            }\n"
+        "            threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);\n"
+        "            uint any_chg = sh_fl[0];\n"
+        "            threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "            if (any_chg == 0u) break;\n"
         "        }\n"
         "    }\n"
         "    uint k_emit = atomic_load_explicit(&sh_k, memory_order_relaxed);\n"
@@ -1115,7 +1135,10 @@ static NSString *tda_metal_source_part1(void)
         "    }\n"
         "    if (lid == 0u) {\n"
         "        beta0_out[b] = n - k_emit;\n"
-        "        if (P.has_tot != 0u) tot_out[b] = r_w[0];\n"
+        "        if (P.has_tot != 0u) {\n"
+        "            if (!isfinite(r_w[0])) atomic_fetch_or_explicit(&stat->status_flags, TDA_ST_RANGE, memory_order_relaxed);\n"
+        "            tot_out[b] = r_w[0];\n"
+        "        }\n"
         "    }\n"
         "}\n"
         "\n"
@@ -1757,7 +1780,7 @@ static NSString *tda_metal_source_part2(void)
         "        } else {\n"
         "            if (in_reg && changed) {\n"
         "                uint noff = atomic_fetch_add_explicit(&ctrl[1], len, memory_order_relaxed);\n"
-        "                if (noff + len > D.arena_cap) {\n"
+        "                if (noff >= D.arena_cap || len > D.arena_cap - noff) {\n"
         "                    atomic_fetch_or_explicit(&stat->status_flags, TDA_ST_ARENA_OVF, memory_order_relaxed);\n"
         "                    return;\n"
         "                }\n"
@@ -1766,7 +1789,7 @@ static NSString *tda_metal_source_part2(void)
         "            }\n"
         "            in_reg = false;\n"
         "            uint noff = atomic_fetch_add_explicit(&ctrl[1], len + plen, memory_order_relaxed);\n"
-        "            if (noff + len + plen > D.arena_cap) {\n"
+        "            if (noff >= D.arena_cap || len + plen > D.arena_cap - noff) {\n"
         "                atomic_fetch_or_explicit(&stat->status_flags, TDA_ST_ARENA_OVF, memory_order_relaxed);\n"
         "                return;\n"
         "            }\n"
@@ -1786,7 +1809,7 @@ static NSString *tda_metal_source_part2(void)
         "    if (in_reg && changed) {\n"
         "        if (len > 0u) {\n"
         "            uint noff = atomic_fetch_add_explicit(&ctrl[1], len, memory_order_relaxed);\n"
-        "            if (noff + len > D.arena_cap) {\n"
+        "            if (noff >= D.arena_cap || len > D.arena_cap - noff) {\n"
         "                atomic_fetch_or_explicit(&stat->status_flags, TDA_ST_ARENA_OVF, memory_order_relaxed);\n"
         "                return;\n"
         "            }\n"
@@ -1900,7 +1923,7 @@ static NSString *tda_metal_source_part2(void)
         "                break;\n"
         "            }\n"
         "            uint plen = col_len[p], poff = col_off[p];\n"
-        "            if (head + len + plen > D.arena_cap) {\n"
+        "            if (head >= D.arena_cap || len + plen > D.arena_cap - head) {\n"
         "                atomic_fetch_or_explicit(&stat->status_flags, TDA_ST_ARENA_OVF, memory_order_relaxed);\n"
         "                return;\n"
         "            }\n"
@@ -2536,13 +2559,14 @@ static NSString *tda_metal_source_part2(void)
         "    uint x = r.xyz_m & 511u, y = (r.xyz_m >> 9) & 511u, z = (r.xyz_m >> 18) & 511u, m = r.xyz_m >> 27;\n"
         "    uint v0 = r.vid;\n"
         "    uint v1 = uint(int(z) + int(k_dz[m])) * plane + uint(int(y) + int(k_dy[m])) * nx + uint(int(x) + int(k_dx[m]));\n"
-        "    for (uint s = 0u; s < 1048576u; s++) {\n"
+        "    uint max_steps = P.nx * P.ny * P.nz;\n"
+        "    for (uint s = 0u; s < max_steps; s++) {\n"
         "        uchar d = steep_dir[v0]; if (d >= 6u) break;\n"
         "        if (d == 0u) v0 -= 1u; else if (d == 1u) v0 += 1u;\n"
         "        else if (d == 2u) v0 -= nx; else if (d == 3u) v0 += nx;\n"
         "        else if (d == 4u) v0 -= plane; else v0 += plane;\n"
         "    }\n"
-        "    for (uint s = 0u; s < 1048576u; s++) {\n"
+        "    for (uint s = 0u; s < max_steps; s++) {\n"
         "        uchar d = steep_dir[v1]; if (d >= 6u) break;\n"
         "        if (d == 0u) v1 -= 1u; else if (d == 1u) v1 += 1u;\n"
         "        else if (d == 2u) v1 -= nx; else if (d == 3u) v1 += nx;\n"
@@ -2555,7 +2579,8 @@ static NSString *tda_metal_source_part2(void)
         "static inline uint dev_trace_dual(device const uchar *dd, uint cx, uint cy, uint cz,\n"
         "                                  uint dnx, uint dny, uint dnz) {\n"
         "    uint dp = dnx * dny;\n"
-        "    for (uint s = 0u; s < 1048576u; s++) {\n"
+        "    uint max_steps = dp * dnz;\n"
+        "    for (uint s = 0u; s < max_steps; s++) {\n"
         "        uint cid = cz * dp + cy * dnx + cx;\n"
         "        uchar d = dd[cid]; if (d >= 6u) return cid;\n"
         "        if (d == 0u) { if (cx == 0u) return TDA_NONE; cx--; }\n"
@@ -2693,8 +2718,8 @@ static NSString *tda_metal_source_part2(void)
         "            par[yng_r] = old_r;\n"
         "            float b = is_dual ? edges[e].val : nodes[yng_r].val;\n"
         "            float d = is_dual ? nodes[yng_r].val : edges[e].val;\n"
-        "            float pers = d - b;\n"
-        "            if ((P.min_pers == 0.0f && pers > 0.0f) || (P.min_pers > 0.0f && pers >= P.min_pers)) {\n"
+        "            float hp = 0.5f * d - 0.5f * b;\n"
+        "            if ((P.min_pers == 0.0f && d > b) || (P.min_pers > 0.0f && hp >= 0.5f * P.min_pers)) {\n"
         "                bars_tmp[nb++] = float2(b, d);\n"
         "            }\n"
         "        }\n"
@@ -2986,8 +3011,8 @@ static NSString *tda_metal_source_part3(void)
         "                if (pp == TDA_NONE) {\n"
         "                    piv[low] = f; coff[f] = cur_off; clen[f] = col_n;\n"
         "                    float bv = crit1[ord1[low]].val, dv = crit2[ord2[f]].val;\n"
-        "                    float prs = dv - bv;\n"
-        "                    if ((P.min_pers == 0.0f && prs > 0.0f) || (P.min_pers > 0.0f && prs >= P.min_pers)) {\n"
+        "                    float hp = 0.5f * dv - 0.5f * bv;\n"
+        "                    if ((P.min_pers == 0.0f && dv > bv) || (P.min_pers > 0.0f && hp >= 0.5f * P.min_pers)) {\n"
         "                        bars_tmp[nb++] = float2(bv, dv);\n"
         "                    }\n"
         "                    break;\n"
@@ -3132,12 +3157,15 @@ static NSString *tda_metal_source_part3(void)
         "\n"
         "    float bspan = P.pi_b_max - P.pi_b_min;\n"
         "    float pspan = P.pi_p_max - P.pi_p_min;\n"
+        "    bool bfin = isfinite(bspan), pfin = isfinite(pspan);\n"
         "    if (lid < 32u) {\n"
         "        uint gx = x0 + lid;\n"
-        "        sm_ux[lid] = gx < W ? (P.pi_b_min + ((float(gx) + 0.5f) / float(W)) * bspan) : 0.0f;\n"
+        "        float t = (float(gx) + 0.5f) / float(W);\n"
+        "        sm_ux[lid] = gx < W ? (bfin ? (P.pi_b_min + t * bspan) : ((1.0f - t) * P.pi_b_min + t * P.pi_b_max)) : 0.0f;\n"
         "    } else if (lid < 64u) {\n"
         "        uint gy = y0 + (lid - 32u);\n"
-        "        sm_vy[lid - 32u] = gy < H ? (P.pi_p_min + ((float(gy) + 0.5f) / float(H)) * pspan) : 0.0f;\n"
+        "        float t = (float(gy) + 0.5f) / float(H);\n"
+        "        sm_vy[lid - 32u] = gy < H ? (pfin ? (P.pi_p_min + t * pspan) : ((1.0f - t) * P.pi_p_min + t * P.pi_p_max)) : 0.0f;\n"
         "    }\n"
         "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
         "\n"
@@ -3235,11 +3263,19 @@ static NSString *tda_metal_source_part3(void)
         "    uint G = P.grid_n, K = P.pl_layers;\n"
         "    device const float2 *dg = diagrams + ulong(b) * ulong(P.max_bars);\n"
         "    float gspan = P.grid_max - P.grid_min;\n"
+        "    bool gfin = isfinite(gspan);\n"
         "    threadgroup float2 sm_b[256];\n"
         "\n"
         "    for (uint j0 = 0u; j0 < G; j0 += 256u) {\n"
         "        uint j = j0 + lid;\n"
-        "        float tj = (j < G) ? (G > 1u ? (P.grid_min + (float(j) / float(G - 1u)) * gspan) : P.grid_min) : 0.0f;\n"
+        "        float tj = 0.0f;\n"
+        "        if (j < G) {\n"
+        "            if (G <= 1u) tj = P.grid_min;\n"
+        "            else {\n"
+        "                float t = float(j) / float(G - 1u);\n"
+        "                tj = gfin ? (P.grid_min + t * gspan) : ((1.0f - t) * P.grid_min + t * P.grid_max);\n"
+        "            }\n"
+        "        }\n"
         "        float top[16];\n"
         "        if (P.has_pl != 0u) { for (uint k = 0u; k < K; k++) top[k] = 0.0f; }\n"
         "        uint bc = 0u;\n"
@@ -3487,7 +3523,7 @@ static NSString *tda_metal_source_part3(void)
         "    float ans = d_lo;\n"
         "    if (d_lo < d_hi) {\n"
         "        uint lo = f32_to_ord(d_lo), hi = f32_to_ord(d_hi);\n"
-        "        for (uint iter = 0u; iter < 32u; iter++) {\n"
+        "        for (uint iter = 0u; iter < 33u; iter++) {\n"
         "            uint mid = (iter == 0u) ? lo : (lo + ((hi - lo) >> 1));\n"
         "            float dm = as_type<float>(mid);\n"
         "            // Test 1: X_must -> Y\n"
@@ -3546,7 +3582,7 @@ static NSString *tda_metal_source_part3(void)
         "                                                          sQu[sg_id], sSu[sg_id], sSv[sg_id], sg_lid);\n"
         "                }\n"
         "            }\n"
-        "            if (iter == 0u) { if (feas) { ans = d_lo; break; } lo = lo + 1u; }\n"
+        "            if (iter == 0u) { if (feas) { ans = d_lo; break; } lo = lo + 1u; if (lo >= hi) { ans = as_type<float>(lo); break; } }\n"
         "            else { if (feas) hi = mid; else lo = mid + 1u; if (lo >= hi) { ans = as_type<float>(lo); break; } }\n"
         "        }\n"
         "    }\n"
@@ -3698,7 +3734,7 @@ static NSString *tda_metal_source_part3(void)
         "    float d_lo = rlo[0], d_hi = rhi[0], ans = d_lo;\n"
         "    if (d_lo < d_hi) {\n"
         "        uint lo = f32_to_ord(d_lo), hi = f32_to_ord(d_hi);\n"
-        "        for (uint iter = 0u; iter < 32u; iter++) {\n"
+        "        for (uint iter = 0u; iter < 33u; iter++) {\n"
         "            uint mid = (iter == 0u) ? lo : (lo + ((hi - lo) >> 1));\n"
         "            float dm = as_type<float>(mid);\n"
         "            if (lid == 0u) {\n"
@@ -3759,7 +3795,7 @@ static NSString *tda_metal_source_part3(void)
         "                    feas = (bad == 0u) && hk256_covers_tg(sAdj, sMust, nym, ma, sMu, sMv, sDu, sQu, sSu, sh_ok, lid);\n"
         "                }\n"
         "            }\n"
-        "            if (iter == 0u) { if (feas) { ans = d_lo; break; } lo = lo + 1u; }\n"
+        "            if (iter == 0u) { if (feas) { ans = d_lo; break; } lo = lo + 1u; if (lo >= hi) { ans = as_type<float>(lo); break; } }\n"
         "            else { if (feas) hi = mid; else lo = mid + 1u; if (lo >= hi) { ans = as_type<float>(lo); break; } }\n"
         "        }\n"
         "    }\n"
@@ -3778,7 +3814,7 @@ static NSString *tda_metal_source_part3(void)
         "    device const float2 *diagrams [[buffer(0)]],\n"
         "    device const uint *bar_counts [[buffer(1)]],\n"
         "    device float *out_buf [[buffer(2)]],\n"
-        "    device const TdaStat *stat [[buffer(3)]],\n"
+        "    device TdaStat *stat [[buffer(3)]],\n"
         "    constant TdaDistP &P [[buffer(4)]],\n"
         "    uint sg_id [[simdgroup_index_in_threadgroup]],\n"
         "    uint sg_lid [[thread_index_in_simdgroup]],\n"
@@ -3915,6 +3951,10 @@ static NSString *tda_metal_source_part3(void)
         "        }\n"
         "    }\n"
         "    if (sg_lid == 0u) {\n"
+        "        if (!isfinite(ans)) {\n"
+        "            atomic_fetch_or_explicit(&stat->status_flags, TDA_ST_RANGE, memory_order_relaxed);\n"
+        "            return;\n"
+        "        }\n"
         "        if (P.write_matrix != 0u) {\n"
         "            out_buf[ulong(ab.x) * ulong(P.batch) + ab.y] = ans;\n"
         "            out_buf[ulong(ab.y) * ulong(P.batch) + ab.x] = ans;\n"
@@ -3929,7 +3969,7 @@ static NSString *tda_metal_source_part3(void)
         "    device const float2 *diagrams [[buffer(0)]],\n"
         "    device const uint *bar_counts [[buffer(1)]],\n"
         "    device float *out_buf [[buffer(2)]],\n"
-        "    device const TdaStat *stat [[buffer(3)]],\n"
+        "    device TdaStat *stat [[buffer(3)]],\n"
         "    constant TdaDistP &P [[buffer(4)]],\n"
         "    uint lid [[thread_position_in_threadgroup]],\n"
         "    uint bid [[threadgroup_position_in_grid]]) {\n"
@@ -4055,6 +4095,10 @@ static NSString *tda_metal_source_part3(void)
         "        }\n"
         "    }\n"
         "    if (lid == 0u) {\n"
+        "        if (!isfinite(ans)) {\n"
+        "            atomic_fetch_or_explicit(&stat->status_flags, TDA_ST_RANGE, memory_order_relaxed);\n"
+        "            return;\n"
+        "        }\n"
         "        if (P.write_matrix != 0u) {\n"
         "            out_buf[ulong(ab.x) * ulong(P.batch) + ab.y] = ans;\n"
         "            out_buf[ulong(ab.y) * ulong(P.batch) + ab.x] = ans;\n"
@@ -6831,9 +6875,39 @@ bm_status bm_gpu_tda_rips_build_f32(
                              (size_t)params->max_edges * 4u)) {
                 return BM_ERR_ARG;
             }
-            if (params->max_tris > 0u &&
-                !check_range((__bridge id<MTLBuffer>)tri_bdy_out.buf, tri_bdy_out.off,
-                             (size_t)params->max_tris * 12u)) {
+            if (edge_macaulay_out.buf != NULL &&
+                !check_range((__bridge id<MTLBuffer>)edge_macaulay_out.buf,
+                             edge_macaulay_out.off,
+                             (size_t)params->max_edges * 8u)) {
+                return BM_ERR_ARG;
+            }
+            if (params->max_tris > 0u) {
+                if (!check_range((__bridge id<MTLBuffer>)tri_bdy_out.buf,
+                                 tri_bdy_out.off,
+                                 (size_t)params->max_tris * 12u)) {
+                    return BM_ERR_ARG;
+                }
+                if (tri_diam_out.buf != NULL &&
+                    !check_range((__bridge id<MTLBuffer>)tri_diam_out.buf,
+                                 tri_diam_out.off,
+                                 (size_t)params->max_tris * 4u)) {
+                    return BM_ERR_ARG;
+                }
+                if (tri_verts_out.buf != NULL &&
+                    !check_range((__bridge id<MTLBuffer>)tri_verts_out.buf,
+                                 tri_verts_out.off,
+                                 (size_t)params->max_tris * 12u)) {
+                    return BM_ERR_ARG;
+                }
+                if (tri_macaulay_out.buf != NULL &&
+                    !check_range((__bridge id<MTLBuffer>)tri_macaulay_out.buf,
+                                 tri_macaulay_out.off,
+                                 (size_t)params->max_tris * 8u)) {
+                    return BM_ERR_ARG;
+                }
+            } else if (tri_bdy_out.buf != NULL || tri_diam_out.buf != NULL ||
+                       tri_verts_out.buf != NULL ||
+                       tri_macaulay_out.buf != NULL) {
                 return BM_ERR_ARG;
             }
             return bm_cpu_tda_rips_build_f32(
@@ -6928,6 +7002,27 @@ bm_status bm_gpu_tda_ph_reduce_u32(
             if (params->n_tets > 0u &&
                 !check_range((__bridge id<MTLBuffer>)tet_bdy.buf, tet_bdy.off,
                              (size_t)params->n_tets * 16u)) return BM_ERR_ARG;
+            if (h0_pairs_out.buf != NULL &&
+                (params->max_h0_pairs == 0u ||
+                 !check_range((__bridge id<MTLBuffer>)h0_pairs_out.buf,
+                              h0_pairs_out.off,
+                              (size_t)params->max_h0_pairs * 8u))) {
+                return BM_ERR_ARG;
+            }
+            if (h1_pairs_out.buf != NULL &&
+                (params->max_h1_pairs == 0u ||
+                 !check_range((__bridge id<MTLBuffer>)h1_pairs_out.buf,
+                              h1_pairs_out.off,
+                              (size_t)params->max_h1_pairs * 8u))) {
+                return BM_ERR_ARG;
+            }
+            if (h2_pairs_out.buf != NULL &&
+                (params->max_h2_pairs == 0u ||
+                 !check_range((__bridge id<MTLBuffer>)h2_pairs_out.buf,
+                              h2_pairs_out.off,
+                              (size_t)params->max_h2_pairs * 8u))) {
+                return BM_ERR_ARG;
+            }
             return bm_cpu_tda_ph_reduce_u32(
                 (const uint32_t *)shared_ptr(edge_bdy),
                 (const uint32_t *)shared_ptr(tri_bdy),
@@ -7017,6 +7112,27 @@ bm_status bm_gpu_tda_cubical_ph_f32(
             if (!check_range((__bridge id<MTLBuffer>)field.buf, field.off, nvox * 4u) ||
                 !check_range((__bridge id<MTLBuffer>)crit_counts_out.buf, crit_counts_out.off, 16u) ||
                 !check_range((__bridge id<MTLBuffer>)pair_counts_out.buf, pair_counts_out.off, 12u)) {
+                return BM_ERR_ARG;
+            }
+            if (h0_pairs_out.buf != NULL &&
+                (params->max_h0_pairs == 0u ||
+                 !check_range((__bridge id<MTLBuffer>)h0_pairs_out.buf,
+                              h0_pairs_out.off,
+                              (size_t)params->max_h0_pairs * 8u))) {
+                return BM_ERR_ARG;
+            }
+            if (h1_pairs_out.buf != NULL &&
+                (params->max_h1_pairs == 0u ||
+                 !check_range((__bridge id<MTLBuffer>)h1_pairs_out.buf,
+                              h1_pairs_out.off,
+                              (size_t)params->max_h1_pairs * 8u))) {
+                return BM_ERR_ARG;
+            }
+            if (h2_pairs_out.buf != NULL &&
+                (params->nz == 1u || params->max_h2_pairs == 0u ||
+                 !check_range((__bridge id<MTLBuffer>)h2_pairs_out.buf,
+                              h2_pairs_out.off,
+                              (size_t)params->max_h2_pairs * 8u))) {
                 return BM_ERR_ARG;
             }
             return bm_cpu_tda_cubical_ph_f32(
