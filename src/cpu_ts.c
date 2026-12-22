@@ -1587,10 +1587,10 @@ static bm_status ls_one_series(const float *t_in, const float *y_in,
     if (uniform_ok && (algo == BM_TS_LS_ALGO_FFT ||
                        (algo == BM_TS_LS_ALGO_AUTO && nf >= 4096u && n >= 1024u))) {
         uint32_t os = oversample == 0u ? 4u : oversample;
-        uint64_t need = (uint64_t)os * (uint64_t)nf * 2ull;
+        uint64_t need = (uint64_t)os * (uint64_t)nf * 4ull;
         if (need <= 262144ull) {
             M_fft = next_pow2_u32((uint32_t)(need < 64ull ? 64ull : need));
-            if (M_fft >= 2u * nf && M_fft <= 262144u) use_fft = 1;
+            if (M_fft >= 4u * nf && M_fft <= 262144u) use_fft = 1;
         }
     }
 
