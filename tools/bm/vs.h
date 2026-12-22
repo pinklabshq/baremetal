@@ -1011,4 +1011,15 @@ bm_status vs_tda_prepare(const vs_request *request, vs_pair *pair,
 bm_status vs_phylo_prepare(const vs_request *request, vs_pair *pair,
                            char *message, size_t message_size);
 
+// Whole-machine baremetal geospatial terrain and DEM hydrology cases (HETERO
+// exact WGS84 geodesic inverse distance matrix, HETERO Horn + Zevenbergen-
+// Thorne morphometry and hillshade, single-CB GPU Planchon-Darboux depression
+// filling, single-CB GPU D8 flow direction and topological upstream
+// accumulation, HETERO Hi-Z Earth-curvature 3D viewshed, and HETERO balanced
+// 2D BVH exact winding-number Point-in-Polygon spatial join) raced against
+// Apple MPSGraph (exL1/exL0/L1/L0 + .ev), Accelerate (vDSP/vForce), exact
+// Barnes Priority-Flood, and zero-malloc 10-core GCD baselines.
+bm_status vs_terrain_prepare(const vs_request *request, vs_pair *pair,
+                             char *message, size_t message_size);
+
 #endif

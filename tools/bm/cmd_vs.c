@@ -660,6 +660,12 @@ typedef struct vs_case {
 #define TDA_CUBICAL_SIZES "64x64x64 128x128x128 192x192x192 256x256x256"
 #define TDA_VECTORIZE_SIZES "256x512 512x512 1024x512 2048x512"
 #define TDA_DIST_SIZES "32x64 64x64 128x64 256x64"
+#define TERRAIN_GEOD_SIZES "512x512 1024x1024 2048x2048 4096x4096"
+#define TERRAIN_MORPH_SIZES "1024x1024 2048x2048 4096x4096 8192x8192"
+#define TERRAIN_FILL_SIZES "256x256 512x512 1024x1024 2048x2048"
+#define TERRAIN_FLOW_SIZES "256x256 512x512 1024x1024 2048x2048"
+#define TERRAIN_VIEW_SIZES "512x512x8 1024x1024x8 2048x2048x4 4096x4096x1"
+#define TERRAIN_PIP_SIZES "262144x256 524288x512 1048576x512 2097152x1024"
 
 // One line per case. A case on another device brings its own prepare.
 static const vs_case cases[] = {
@@ -3745,6 +3751,37 @@ static const vs_case cases[] = {
      "fastest passing of 10-core GCD + vForce and 10-core GCD diploid WF simulator",
      "bm_gpu_phylo_wf_sim_f32 (HETERO Metal Philox4x32-10 + 10-core CPU)",
      "16384x512 32768x512 65536x512 131072x512", "1024x64", vs_phylo_prepare},
+    // Whole-machine baremetal geospatial terrain and DEM hydrology cases:
+    // WGS84 geodesic matrix, Horn/Zevenbergen-Thorne morphometry, single-CB
+    // Planchon-Darboux depression filling, single-CB D8 flow accumulation,
+    // Hi-Z Earth-curvature 3D viewshed, and Morton-BVH winding-number PIP join.
+    {"terrain.hetero.geodesic.f32",
+     "fastest passing of Apple MPSGraph (exL1/exL0/L1/L0 + .ev), 10-core "
+     "Accelerate vForce, and zero-malloc 10-core GCD",
+     "bm_gpu_terrain_geodesic_f32 (HETERO Metal tiled + 10-core NEON)",
+     TERRAIN_GEOD_SIZES, "64x64", vs_terrain_prepare},
+    {"terrain.hetero.morphometry.f32",
+     "fastest passing of Apple MPSGraph (exL1/exL0/L1/L0 + .ev), 10-core "
+     "Accelerate vDSP/vForce, and zero-malloc 10-core GCD",
+     "bm_gpu_terrain_morphometry_f32 (HETERO single-pass Metal + 10-core NEON)",
+     TERRAIN_MORPH_SIZES, "64x64", vs_terrain_prepare},
+    {"gpu.terrain.fill_sinks.f32",
+     "fastest passing of exact Barnes Priority-Flood and zero-malloc 10-core "
+     "GCD Planchon-Darboux",
+     "bm_gpu_terrain_fill_sinks_f32 (single-CB Metal sweeps + 4-color sg32)",
+     TERRAIN_FILL_SIZES, "64x64", vs_terrain_prepare},
+    {"gpu.terrain.flow_accum.f32",
+     "fastest passing of zero-malloc 10-core GCD Kahn and sequential Kahn",
+     "bm_gpu_terrain_flow_accum_f32 (single-CB Metal active-tile Kahn)",
+     TERRAIN_FLOW_SIZES, "64x64", vs_terrain_prepare},
+    {"terrain.hetero.viewshed.f32",
+     "fastest passing of zero-malloc 10-core GCD Hi-Z and 10-core GCD DDA",
+     "bm_gpu_terrain_viewshed_f32 (HETERO Hi-Z Metal + 10-core NEON)",
+     TERRAIN_VIEW_SIZES, "64x64x2", vs_terrain_prepare},
+    {"terrain.hetero.pip_join.f32",
+     "fastest passing of zero-malloc 10-core GCD Morton-BVH and AABB PIP",
+     "bm_gpu_terrain_pip_join_f32 (HETERO balanced BVH Metal + 10-core NEON)",
+     TERRAIN_PIP_SIZES, "4096x32", vs_terrain_prepare},
 };
 
 #define CASE_COUNT (sizeof cases / sizeof cases[0])
