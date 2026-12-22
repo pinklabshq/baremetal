@@ -2668,6 +2668,50 @@ static GN_NOINLINE void lambda_worker(void *vctx, uint32_t idx)
     j->peak_part[idx] = loc_pk;
 }
 
+static GN_NOINLINE void lambda_val_worker(void *vctx, uint32_t idx)
+{
+    lambda_job *j = (lambda_job *)vctx;
+    const uint32_t cnt = j->b1 - j->b0;
+    const uint32_t start = j->b0 + (uint32_t)(((uint64_t)cnt * idx) / j->parts);
+    const uint32_t end =
+        j->b0 + (uint32_t)(((uint64_t)cnt * (idx + 1u)) / j->parts);
+    if (start >= end) return;
+    const uint32_t n = j->n, nn = n * n;
+    uint32_t bad = 0u;
+    for (uint32_t b = start; b < end; b++) {
+        const float *af = j->a_float + (size_t)b * n;
+        const float *qf = j->q_a + (size_t)b * nn;
+        for (uint32_t i = 0u; i < n; i++) {
+            if (!isfinite(af[i])) bad |= GN_ST_NONFINITE;
+        }
+        double qmax = 1.0;
+        int q_fin = 1;
+        for (uint32_t k = 0u; k < nn; k++) {
+            float v = qf[k];
+            if (!isfinite(v)) {
+                bad |= GN_ST_NONFINITE;
+                q_fin = 0;
+            } else {
+                double av = fabs((double)v);
+                if (av > qmax) qmax = av;
+            }
+        }
+        if (q_fin) {
+            for (uint32_t i = 0u; i < n; i++) {
+                if (qf[i * n + i] <= 0.0f) bad |= GN_ST_RANGE;
+                for (uint32_t c = i + 1u; c < n; c++) {
+                    double d = fabs(0.5 * (double)qf[i * n + c] -
+                                    0.5 * (double)qf[c * n + i]);
+                    if (d > 0.5e-3 * qmax) bad |= GN_ST_RANGE;
+                }
+            }
+        }
+    }
+    if (bad != 0u) {
+        atomic_fetch_or_explicit(&j->err_flags, bad, memory_order_relaxed);
+    }
+}
+
 GN_HIDDEN bm_status bm_gnss_cpu_lambda_range(
     const float *a_float, const float *q_a, int32_t *a_best_out,
     int32_t *a_second_out, float *dist_out, float *ratio_out,
@@ -2684,37 +2728,6 @@ GN_HIDDEN bm_status bm_gnss_cpu_lambda_range(
         return BM_OK;
     }
     const uint32_t n = params->n_amb;
-    uint32_t bad = 0u;
-    for (uint32_t b = b0; b < b1; b++) {
-        const float *af = a_float + (size_t)b * n;
-        const float *qf = q_a + (size_t)b * n * n;
-        for (uint32_t i = 0u; i < n; i++) {
-            if (!isfinite(af[i])) bad |= GN_ST_NONFINITE;
-        }
-        double qmax = 1.0;
-        int q_fin = 1;
-        for (uint32_t k = 0u; k < n * n; k++) {
-            if (!isfinite(qf[k])) {
-                bad |= GN_ST_NONFINITE;
-                q_fin = 0;
-            } else {
-                double av = fabs((double)qf[k]);
-                if (av > qmax) qmax = av;
-            }
-        }
-        if (q_fin) {
-            for (uint32_t i = 0u; i < n; i++) {
-                if (qf[i * n + i] <= 0.0f) bad |= GN_ST_RANGE;
-                for (uint32_t c = i + 1u; c < n; c++) {
-                    double d = fabs(0.5 * (double)qf[i * n + c] -
-                                    0.5 * (double)qf[c * n + i]);
-                    if (d > 0.5e-3 * qmax) bad |= GN_ST_RANGE;
-                }
-            }
-        }
-    }
-    if (bad != 0u) return flags_to_status(bad);
-
     uint32_t parts = resolve_threads(params->threads, b1 - b0, 8u);
     lambda_job job;
     memset(&job, 0, sizeof job);
@@ -2732,6 +2745,14 @@ GN_HIDDEN bm_status bm_gnss_cpu_lambda_range(
     job.max_nodes = params->max_nodes == 0u ? 200000u : params->max_nodes;
     job.parts = parts;
     atomic_init(&job.err_flags, 0u);
+
+    if (parts <= 1u) {
+        lambda_val_worker(&job, 0u);
+    } else {
+        bm_sme_pool_run(lambda_val_worker, &job, parts);
+    }
+    uint32_t vf = atomic_load(&job.err_flags);
+    if (vf != 0u) return flags_to_status(vf);
 
     if (parts <= 1u) {
         lambda_worker(&job, 0u);
@@ -3286,6 +3307,62 @@ static GN_NOINLINE void rtk_worker(void *vctx, uint32_t idx)
     j->peak_part[idx] = loc_pk;
 }
 
+static GN_NOINLINE void rtk_val_worker(void *vctx, uint32_t idx)
+{
+    rtk_job *j = (rtk_job *)vctx;
+    const uint32_t cnt = j->b1 - j->b0;
+    const uint32_t start = j->b0 + (uint32_t)(((uint64_t)cnt * idx) / j->parts);
+    const uint32_t end =
+        j->b0 + (uint32_t)(((uint64_t)cnt * (idx + 1u)) / j->parts);
+    if (start >= end) return;
+    const uint32_t S = j->S, m = S - 1u, E = j->E;
+    const uint32_t le_cnt = j->static_los ? 1u : E;
+    uint32_t bad = 0u;
+    for (uint32_t b = start; b < end; b++) {
+        for (uint32_t ep = 0u; ep < le_cnt; ep++) {
+            const float *los =
+                j->static_los ? (j->los_ecef + (size_t)b * S * 3u)
+                              : (j->los_ecef + ((size_t)b * E + ep) * S * 3u);
+            for (uint32_t s = 0u; s < S; s++) {
+                float x = los[s * 3u + 0u], y = los[s * 3u + 1u],
+                      z = los[s * 3u + 2u];
+                if (!isfinite(x) || !isfinite(y) || !isfinite(z)) {
+                    bad |= GN_ST_NONFINITE;
+                } else if (x == 0.0f && y == 0.0f && z == 0.0f) {
+                    bad |= GN_ST_RANGE;
+                }
+            }
+        }
+        for (uint32_t ep = 0u; ep < E; ep++) {
+            const float *yp = j->dd_code + ((size_t)b * E + ep) * m;
+            const float *yph = j->dd_phase + ((size_t)b * E + ep) * m;
+            for (uint32_t k = 0u; k < m; k++) {
+                if (!isfinite(yp[k]) || !isfinite(yph[k])) {
+                    bad |= GN_ST_NONFINITE;
+                }
+            }
+        }
+        if (j->sat_var != NULL) {
+            const float *sv = j->sat_var + (size_t)b * S;
+            for (uint32_t s = 0u; s < S; s++) {
+                if (!isfinite(sv[s])) bad |= GN_ST_NONFINITE;
+                else if (sv[s] <= 0.0f) bad |= GN_ST_RANGE;
+            }
+        }
+        if (j->base_ecef != NULL) {
+            const float *be = j->base_ecef + (size_t)b * 3u;
+            if (!isfinite(be[0]) || !isfinite(be[1]) || !isfinite(be[2])) {
+                bad |= GN_ST_NONFINITE;
+            } else if (be[0] == 0.0f && be[1] == 0.0f && be[2] == 0.0f) {
+                bad |= GN_ST_RANGE;
+            }
+        }
+    }
+    if (bad != 0u) {
+        atomic_fetch_or_explicit(&j->err_flags, bad, memory_order_relaxed);
+    }
+}
+
 GN_HIDDEN bm_status bm_gnss_cpu_rtk_range(
     const float *los_ecef, const float *dd_code, const float *dd_phase,
     const float *sat_var, const float *base_ecef, const int32_t *a_fixed_in,
@@ -3307,50 +3384,6 @@ GN_HIDDEN bm_status bm_gnss_cpu_rtk_range(
     const uint32_t S = params->n_sat, m = S - 1u, E = params->n_epochs;
     const uint32_t static_los =
         (params->flags & BM_GNSS_RTK_FLAG_STATIC_LOS) != 0u ? 1u : 0u;
-
-    uint32_t bad = 0u;
-    for (uint32_t b = b0; b < b1; b++) {
-        uint32_t le_cnt = static_los ? 1u : E;
-        for (uint32_t ep = 0u; ep < le_cnt; ep++) {
-            const float *los =
-                static_los ? (los_ecef + (size_t)b * S * 3u)
-                           : (los_ecef + ((size_t)b * E + ep) * S * 3u);
-            for (uint32_t s = 0u; s < S; s++) {
-                float x = los[s * 3u + 0u], y = los[s * 3u + 1u],
-                      z = los[s * 3u + 2u];
-                if (!isfinite(x) || !isfinite(y) || !isfinite(z)) {
-                    bad |= GN_ST_NONFINITE;
-                } else if (x == 0.0f && y == 0.0f && z == 0.0f) {
-                    bad |= GN_ST_RANGE;
-                }
-            }
-        }
-        for (uint32_t ep = 0u; ep < E; ep++) {
-            const float *yp = dd_code + ((size_t)b * E + ep) * m;
-            const float *yph = dd_phase + ((size_t)b * E + ep) * m;
-            for (uint32_t k = 0u; k < m; k++) {
-                if (!isfinite(yp[k]) || !isfinite(yph[k])) {
-                    bad |= GN_ST_NONFINITE;
-                }
-            }
-        }
-        if (sat_var != NULL) {
-            const float *sv = sat_var + (size_t)b * S;
-            for (uint32_t s = 0u; s < S; s++) {
-                if (!isfinite(sv[s])) bad |= GN_ST_NONFINITE;
-                else if (sv[s] <= 0.0f) bad |= GN_ST_RANGE;
-            }
-        }
-        if (base_ecef != NULL) {
-            const float *be = base_ecef + (size_t)b * 3u;
-            if (!isfinite(be[0]) || !isfinite(be[1]) || !isfinite(be[2])) {
-                bad |= GN_ST_NONFINITE;
-            } else if (be[0] == 0.0f && be[1] == 0.0f && be[2] == 0.0f) {
-                bad |= GN_ST_RANGE;
-            }
-        }
-    }
-    if (bad != 0u) return flags_to_status(bad);
 
     const double lam = (params->wavelength_m == 0.0f)
                            ? GN_L1_LAMBDA
@@ -3394,6 +3427,14 @@ GN_HIDDEN bm_status bm_gnss_cpu_rtk_range(
     job.pbias = pbias;
     job.parts = parts;
     atomic_init(&job.err_flags, 0u);
+
+    if (parts <= 1u) {
+        rtk_val_worker(&job, 0u);
+    } else {
+        bm_sme_pool_run(rtk_val_worker, &job, parts);
+    }
+    uint32_t vf = atomic_load(&job.err_flags);
+    if (vf != 0u) return flags_to_status(vf);
 
     if (parts <= 1u) {
         rtk_worker(&job, 0u);
