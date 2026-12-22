@@ -3616,10 +3616,9 @@ void bm_gpu_mat_free(bm_gpu_mat *ctx)
 
 bm_status bm_gpu_mat_set_split(bm_gpu_mat *ctx, float gpu_frac)
 {
-    if (ctx == NULL || !isfinite(gpu_frac) || gpu_frac < 0.0f ||
-        gpu_frac >= 1.0f) {
-        return BM_ERR_ARG;
-    }
+    if (ctx == NULL) return BM_ERR_ARG;
+    if (!isfinite(gpu_frac)) return BM_ERR_NONFINITE;
+    if (gpu_frac < 0.0f || gpu_frac >= 1.0f) return BM_ERR_RANGE;
     pthread_mutex_lock(&ctx->lock);
     ctx->user_split_frac = gpu_frac;
     if (gpu_frac == 0.0f) memset(ctx->hetero, 0, sizeof ctx->hetero);

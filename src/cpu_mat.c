@@ -172,15 +172,15 @@ static inline float32x4_t neon_expf4(float32x4_t x)
 // Fast accurate normal-mode ARM64 NEON logf4 for strictly positive x > 0.
 static inline float32x4_t neon_logf4(float32x4_t x)
 {
-    const float32x4_t sqrthf = vdupq_n_f32(0.707106781186547524f);
+    const float32x4_t sqrt2 = vdupq_n_f32(1.4142135623730950488f);
     const int32x4_t xi = vreinterpretq_s32_f32(x);
     int32x4_t e = vsubq_s32(vshrq_n_s32(xi, 23), vdupq_n_s32(127));
     float32x4_t m = vreinterpretq_f32_s32(
         vorrq_s32(vandq_s32(xi, vdupq_n_s32(0x007FFFFF)),
                   vdupq_n_s32(0x3F800000)));
-    uint32x4_t lt = vcltq_f32(m, sqrthf);
-    e = vsubq_s32(e, vreinterpretq_s32_u32(vshrq_n_u32(lt, 31)));
-    m = vbslq_f32(lt, vaddq_f32(m, m), m);
+    uint32x4_t gt = vcgtq_f32(m, sqrt2);
+    e = vsubq_s32(e, vreinterpretq_s32_u32(gt));
+    m = vbslq_f32(gt, vmulq_f32(m, vdupq_n_f32(0.5f)), m);
     float32x4_t f = vsubq_f32(m, vdupq_n_f32(1.0f));
     float32x4_t f2 = vmulq_f32(f, f);
     float32x4_t p = vdupq_n_f32(7.0376836292e-2f);

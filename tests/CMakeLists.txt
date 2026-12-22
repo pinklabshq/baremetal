@@ -339,7 +339,8 @@ if(NOT CMAKE_C_FLAGS MATCHES "-fsanitize" AND NOT BM_SANITIZE)
             $<TARGET_FILE:test_phylo> $<TARGET_FILE:test_terrain>
             $<TARGET_FILE:test_power> $<TARGET_FILE:test_ts>
             $<TARGET_FILE:test_ctrl> $<TARGET_FILE:test_neuro>
-            $<TARGET_FILE:test_thermo> $<TARGET_FILE:test_stat>)
+            $<TARGET_FILE:test_thermo> $<TARGET_FILE:test_stat>
+            $<TARGET_FILE:test_mat>)
   set_tests_properties(sme_streaming_only PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 # The listings under tests/sme say the check itself works: it must reject SVE
@@ -2598,3 +2599,30 @@ target_link_libraries(test_stat PRIVATE
   "-framework Foundation")
 add_test(NAME stat_hw COMMAND test_stat hw)
 set_tests_properties(stat_hw PROPERTIES LABELS hw TIMEOUT 600)
+
+# test_mat verifies the whole-machine computational materials science engine:
+# descriptor and data validation with strict NONFINITE > RANGE priority,
+# Cahn-Hilliard mass conservation + Lyapunov free-energy descent + 2D/3D
+# spinodal growth parity, Allen-Cahn curvature-driven circular grain shrinkage
+# and interface energy minimization, FFT Lippmann-Schwinger homogenization
+# Voigt/Reuss/laminate analytical stress bounds + CG/basic residual decay,
+# FCC/BCC crystal plasticity Schmid law + pure-double parity + tr(Dp) == 0 +
+# SO(3) orthogonality, EAM many-body O(N^2) double parity + Newton 3rd law +
+# central finite-difference forces + virial dilation theorem, Debye XRD
+# multi-species double parity + exact I(0) limit + FCC Cu Bragg peaks, 1T ==
+# 10T parity, and 4-thread CPU TSan stress (non-hw); mat_hw covers CPU, GPU,
+# AUTO, and HETERO parity across all six pillars (including 2D transposed FFT,
+# 3D, temporal-blocked Allen-Cahn, SRAM and global XRD histograms), strict
+# MTLStorageModePrivate matrices with NONFINITE > RANGE priority, single-CB
+# chaining of all six _encode APIs at off4=4u between 0xA5 guard canaries plus
+# pre-encoder atomicity and 10 concurrent in-flight CBs, extreme 0.01/0.50/0.99
+# HETERO splits + unaligned fallbacks + 66-call steady info == NULL
+# recalibration, and 4-caller shared-handle GPU/HETERO TSan stress.
+bm_add_test(test_mat SOURCES test_mat.m)
+target_compile_options(test_mat PRIVATE
+  $<$<COMPILE_LANGUAGE:OBJC>:-fobjc-arc>)
+target_link_libraries(test_mat PRIVATE
+  "-framework Metal"
+  "-framework Foundation")
+add_test(NAME mat_hw COMMAND test_mat hw)
+set_tests_properties(mat_hw PROPERTIES LABELS hw TIMEOUT 600)
