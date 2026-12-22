@@ -7,6 +7,7 @@
 #include <limits.h>
 #include <math.h>
 #include <pthread.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -322,13 +323,15 @@ typedef struct StatGlmP {
     uint32_t has_met, has_sum, cur_iter, ls_step;
     float l2_penalty, tol, alpha_ls;
     uint32_t ksplits;
+    uint32_t x_align16, pad0, pad1, pad2;
 } StatGlmP;
 
 typedef struct StatEnetP {
     uint32_t n, i0, i1, p;
     uint32_t L, max_iters, standardize, ksplits;
     uint32_t has_icpt, has_iters, has_sum, n_vblocks;
-    float alpha, tol, pad1, pad2;
+    float alpha, tol;
+    uint32_t x_align16, pad2;
 } StatEnetP;
 
 typedef struct StatCoxP {
@@ -405,13 +408,15 @@ static NSString *stat_metal_source_part1(void)
         "    uint has_met, has_sum, cur_iter, ls_step;\n"
         "    float l2_penalty, tol, alpha_ls;\n"
         "    uint ksplits;\n"
+        "    uint x_align16, pad0, pad1, pad2;\n"
         "};\n"
         "\n"
         "struct StatEnetP {\n"
         "    uint n, i0, i1, p;\n"
         "    uint L, max_iters, standardize, ksplits;\n"
         "    uint has_icpt, has_iters, has_sum, n_vblocks;\n"
-        "    float alpha, tol, pad1, pad2;\n"
+        "    float alpha, tol;\n"
+        "    uint x_align16, pad2;\n"
         "};\n"
         "\n"
         "struct StatCoxP {\n"
@@ -735,10 +740,10 @@ static NSString *stat_metal_source_part1(void)
         "    const uint r0 = p.i0 + uint((ulong(span) * ks) / p.ksplits);\n"
         "    const uint r1 = p.i0 + uint((ulong(span) * (ks + 1u)) / p.ksplits);\n"
         "\n"
-        "    threadgroup float sA[32 * 36], sB[32 * 36]; // stride 36: 16B aligned, 0 bank conflicts!\n"
+        "    alignas(16) threadgroup float sA[32 * 36], sB[32 * 36]; // stride 36: 16B aligned, 0 bank conflicts!\n"
         "    uint qm = (sg_id >> 1) * 16u, qn = (sg_id & 1u) * 16u;\n"
         "    uint r0_l = tid >> 3, c4 = (tid & 7u) * 4u;\n"
-        "    const bool p_aligned = ((P & 3u) == 0u && u0 + 32u <= P);\n"
+        "    const bool p_aligned = (p.x_align16 != 0u && (P & 3u) == 0u && u0 + 32u <= P);\n"
         "    simdgroup_float8x8 C[2][2];\n"
         "    for (uint i = 0u; i < 2u; i++)\n"
         "        for (uint j = 0u; j < 2u; j++) C[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);\n"
@@ -867,7 +872,7 @@ static NSString *stat_metal_source_part1(void)
         "        for (uint b = 0u; b < nb; b++) { ll += ld_part[b * 2u]; dev += ld_part[b * 2u + 1u]; }\n"
         "        s_ll = ll; s_dev = dev; s_bad = 0u;\n"
         "    }\n"
-        "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "    threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);\n"
         "    if (tid == 0u) {\n"
         "        if (!isfinite(s_ll) || !isfinite(s_dev)) s_bad = STAT_ST_NONFINITE;\n"
         "        if (p.cur_iter == 0u && p.ls_step == 0u) {\n"
@@ -882,16 +887,16 @@ static NSString *stat_metal_source_part1(void)
         "            else if (!(d > 0.0f)) s_bad |= STAT_ST_RANGE;\n"
         "            else H_full[k * P + k] = sqrt(d);\n"
         "        }\n"
-        "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "        threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);\n"
         "        if (s_bad != 0u) break;\n"
         "        float lkk = H_full[k * P + k];\n"
         "        for (uint i = k + 1u + tid; i < P; i += 64u) H_full[i * P + k] /= lkk;\n"
-        "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "        threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);\n"
         "        for (uint i = k + 1u + tid; i < P; i += 64u) {\n"
         "            float lik = H_full[i * P + k];\n"
         "            for (uint j = k + 1u; j <= i; j++) H_full[i * P + j] = fma(-lik, H_full[j * P + k], H_full[i * P + j]);\n"
         "        }\n"
-        "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "        threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);\n"
         "    }\n"
         "    if (s_bad != 0u) {\n"
         "        if (tid == 0u) atomic_fetch_or_explicit(&st->status_flags, s_bad, memory_order_relaxed);\n"
@@ -1006,10 +1011,10 @@ static NSString *stat_metal_source_part1(void)
         "    const uint r0 = p.i0 + uint((ulong(span) * ks) / p.ksplits);\n"
         "    const uint r1 = p.i0 + uint((ulong(span) * (ks + 1u)) / p.ksplits);\n"
         "\n"
-        "    threadgroup float sA[32 * 36], sB[32 * 36]; // stride 36: 16B aligned, 0 bank conflicts!\n"
+        "    alignas(16) threadgroup float sA[32 * 36], sB[32 * 36]; // stride 36: 16B aligned, 0 bank conflicts!\n"
         "    uint qm = (sg_id >> 1) * 16u, qn = (sg_id & 1u) * 16u;\n"
         "    uint r0_l = tid >> 3, c4 = (tid & 7u) * 4u;\n"
-        "    const bool p_aligned = ((P & 3u) == 0u && u0 + 32u <= P);\n"
+        "    const bool p_aligned = (p.x_align16 != 0u && (P & 3u) == 0u && u0 + 32u <= P);\n"
         "    simdgroup_float8x8 C[2][2];\n"
         "    for (uint i = 0u; i < 2u; i++)\n"
         "        for (uint j = 0u; j < 2u; j++) C[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);\n"
@@ -1159,7 +1164,7 @@ static NSString *stat_metal_source_part1(void)
         "    float val = s / float(p.n);\n"
         "    if (p.standardize != 0u) {\n"
         "        float su = x_std[u], sv = x_std[v];\n"
-        "        val = (su > 0.0f && sv > 0.0f) ? ((val - x_mean[u] * x_mean[v]) / (su * sv)) : 0.0f;\n"
+        "        val = (su > 0.0f && sv > 0.0f) ? (((val - x_mean[u] * x_mean[v]) / su) / sv) : 0.0f;\n"
         "    }\n"
         "    G_full[size_t(u) * P + v] = val;\n"
         "    G_full[size_t(v) * P + u] = val;\n"
@@ -1280,7 +1285,7 @@ static NSString *stat_metal_source_part1(void)
         "            if (!isfinite(bj)) s_bad = 1u;\n"
         "            dst[j] = bj;\n"
         "        }\n"
-        "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "        threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);\n"
         "        if (tid == 0u && p.has_icpt != 0u) {\n"
         "            float ic = p.standardize != 0u ? ym : 0.0f;\n"
         "            if (p.standardize != 0u) {\n"
@@ -1849,7 +1854,7 @@ static NSString *stat_metal_source_part2(void)
         "    const uint r0 = p.i0 + uint((ulong(span) * ks) / nb);\n"
         "    const uint r1 = p.i0 + uint((ulong(span) * (ks + 1u)) / nb);\n"
         "\n"
-        "    threadgroup float sA[32 * 36], sB[32 * 36]; // stride 36: 16B aligned, 0 bank conflicts!\n"
+        "    alignas(16) threadgroup float sA[32 * 36], sB[32 * 36]; // stride 36: 16B aligned, 0 bank conflicts!\n"
         "    uint qm = (sg_id >> 1) * 16u, qn = (sg_id & 1u) * 16u;\n"
         "    uint r0_l = tid >> 3, c4 = (tid & 7u) * 4u;\n"
         "    const bool p_aligned = ((P & 3u) == 0u && u0 + 32u <= P);\n"
@@ -1971,6 +1976,7 @@ static NSString *stat_metal_source_part2(void)
         "            } else {\n"
         "                float na = 0.5f * p.alpha_ls;\n"
         "                for (uint j = 0u; j < P; j++) beta_tr[j] = fma(na, step_buf[j], beta[j]);\n"
+        "                if (p.alpha_ls <= 0.13f) st->done_flag = 1u;\n"
         "            }\n"
         "        }\n"
         "        return;\n"
@@ -1992,6 +1998,7 @@ static NSString *stat_metal_source_part2(void)
         "        for (uint b = 0u; b < nb; b++) s += g_part[size_t(b) * P + j];\n"
         "        s_g[j] = s - p.l2_penalty * beta[j];\n"
         "    }\n"
+        "    threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);\n"
         "    if (tid == 0u) {\n"
         "        float ll = 0.0f; s_bad = 0u;\n"
         "        for (uint b = 0u; b < nb; b++) { float v = ll_part[b]; if (!isfinite(v)) s_bad = STAT_ST_NONFINITE; ll += v; }\n"
@@ -2009,16 +2016,16 @@ static NSString *stat_metal_source_part2(void)
         "            else if (!(d > 0.0f)) s_bad |= STAT_ST_RANGE;\n"
         "            else H_full[k * P + k] = sqrt(d);\n"
         "        }\n"
-        "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "        threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);\n"
         "        if (s_bad != 0u) break;\n"
         "        float lkk = H_full[k * P + k];\n"
         "        for (uint i = k + 1u + tid; i < P; i += 64u) H_full[i * P + k] /= lkk;\n"
-        "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "        threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);\n"
         "        for (uint i = k + 1u + tid; i < P; i += 64u) {\n"
         "            float lik = H_full[i * P + k];\n"
         "            for (uint j = k + 1u; j <= i; j++) H_full[i * P + j] = fma(-lik, H_full[j * P + k], H_full[i * P + j]);\n"
         "        }\n"
-        "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "        threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);\n"
         "    }\n"
         "    if (s_bad != 0u) {\n"
         "        if (tid == 0u) atomic_fetch_or_explicit(&st->status_flags, s_bad, memory_order_relaxed);\n"
@@ -2494,7 +2501,11 @@ static NSString *stat_metal_source_part2(void)
         "            float s = Gf[a * tp + b];\n"
         "            for (uint k = 0u; k < b; k++) s = fma(-Gf[a * tp + k], Gf[b * tp + k], s);\n"
         "            if (a == b) {\n"
-        "                if (!(s > 0.0f) || !isfinite(s)) {\n"
+        "                if (!isfinite(s)) {\n"
+        "                    atomic_fetch_or_explicit(&st->status_flags, STAT_ST_NONFINITE, memory_order_relaxed);\n"
+        "                    return;\n"
+        "                }\n"
+        "                if (!(s > 0.0f)) {\n"
         "                    atomic_fetch_or_explicit(&st->status_flags, STAT_ST_RANGE, memory_order_relaxed);\n"
         "                    return;\n"
         "                }\n"
@@ -2553,7 +2564,9 @@ static NSString *stat_metal_source_part2(void)
         "    float d2 = p.dim > 2u ? (s_oc[lid.y * 3u + 2u] - s_qc[lid.x * 3u + 2u]) : 0.0f;\n"
         "    float m = fmax(fmax(fabs(d0), fabs(d1)), fabs(d2));\n"
         "    float dist = 0.0f;\n"
-        "    if (m > 0.0f) {\n"
+        "    if (!isfinite(m)) {\n"
+        "        dist = m;\n"
+        "    } else if (m > 0.0f) {\n"
         "        float r0 = d0 / m, r1 = d1 / m, r2 = d2 / m;\n"
         "        dist = m * sqrt(r0 * r0 + r1 * r1 + r2 * r2);\n"
         "    }\n"
@@ -2775,7 +2788,7 @@ static NSString *stat_metal_source_part3(void)
         "        l0 += log(vi);\n"
         "    }\n"
         "    sL0[tid] = l0;\n"
-        "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "    threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);\n"
         "    uint sb0 = atomic_load_explicit(&sbad, memory_order_relaxed);\n"
         "    if (sb0 != 0u) {\n"
         "        if (tid == 0u) atomic_fetch_or_explicit(&st->status_flags, sb0, memory_order_relaxed);\n"
@@ -3057,16 +3070,18 @@ static NSString *stat_metal_source_part3(void)
         "            float s2 = rss / dof;\n"
         "            float pen = (crit == 0u) ? (tot_l0 + lx - logdet_XtX) : tot_l0;\n"
         "            float ll = -0.5f * (dof * (STAT_LOG_2PI + 1.0f + log(s2)) + pen);\n"
-        "            if (!isfinite(ll)) { sbad = STAT_ST_NONFINITE; ll = -FLT_MAX; }\n"
+        "            if (!isfinite(ll) || !isfinite(s2)) { sbad = STAT_ST_NONFINITE; ll = -FLT_MAX; }\n"
         "            sRed[0] = ll; sRed[1] = s2;\n"
         "            if (want_beta && sbad == 0u) {\n"
         "                for (uint ii = P; ii > 0u; ii--) {\n"
         "                    uint i = ii - 1u;\n"
         "                    float s = z[i];\n"
         "                    for (uint k = i + 1u; k < P; k++) s = fma(-sA[k * P + i], sBeta[k], s);\n"
-        "                    sBeta[i] = s / sA[i * P + i];\n"
+        "                    float bi = s / sA[i * P + i];\n"
+        "                    if (!isfinite(bi)) sbad = STAT_ST_NONFINITE;\n"
+        "                    sBeta[i] = bi;\n"
         "                }\n"
-        "                if (sSe != nullptr) {\n"
+        "                if (sSe != nullptr && sbad == 0u) {\n"
         "                    for (uint col = 0u; col < P; col++) {\n"
         "                        float vcol[PMAX];\n"
         "                        float d0 = 1.0f / sA[col * P + col];\n"
@@ -3077,7 +3092,9 @@ static NSString *stat_metal_source_part3(void)
         "                            float v = s / sA[i * P + i];\n"
         "                            vcol[i] = v; acc = fma(v, v, acc);\n"
         "                        }\n"
-        "                        sSe[col] = sqrt(fmax(s2 * acc, 0.0f));\n"
+        "                        float sv = sqrt(fmax(s2 * acc, 0.0f));\n"
+        "                        if (!isfinite(sv)) sbad = STAT_ST_NONFINITE;\n"
+        "                        sSe[col] = sv;\n"
         "                    }\n"
         "                }\n"
         "            }\n"
@@ -3587,7 +3604,7 @@ static NSString *stat_metal_source_part3(void)
         "    const uint N = p.n, P = p.p;\n"
         "    const bool valid_b = (b < p.b1);\n"
         "\n"
-        "    threadgroup float sA[32][16]; // 2 KiB SRAM, 64B-aligned rows -> 128-bit float4 broadcasts!\n"
+        "    alignas(16) threadgroup float sA[32][16]; // 2 KiB SRAM, 64B-aligned rows -> 128-bit float4 broadcasts!\n"
         "    float4 a0 = float4(0.0f), a1 = float4(0.0f), a2 = float4(0.0f), a3 = float4(0.0f);\n"
         "\n"
         "    uint4 cached_r = uint4(0u);\n"
@@ -3772,6 +3789,7 @@ static NSString *stat_metal_source_part3(void)
         "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
         "    if (tid == 0u) {\n"
         "        float c = (s2[0] + s2[1]) / float(B - 1u);\n"
+        "        if (!isfinite(c)) atomic_fetch_or_explicit(&st->status_flags, STAT_ST_NONFINITE, memory_order_relaxed);\n"
         "        cov_out[size_t(u) * P + v] = c;\n"
         "        cov_out[size_t(v) * P + u] = c;\n"
         "    }\n"
@@ -3801,7 +3819,7 @@ static NSString *stat_metal_source_part3(void)
         "        if (v < bh) lless++;\n"
         "    }\n"
         "    if (lless > 0u) atomic_fetch_add_explicit(&s_less, lless, memory_order_relaxed);\n"
-        "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "    threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);\n"
         "    // 4-pass 8-bit LSD radix sort on column j inside TG (tid 0 scatter guarantees stability)\n"
         "    for (uint shift = 0u; shift < 32u; shift += 8u) {\n"
         "        s_cnt[tid] = 0u;\n"
@@ -4734,6 +4752,7 @@ static bm_status glm_encode_core(
     gp.has_sum = summary.buf != NULL ? 1u : 0u;
     gp.l2_penalty = params->l2_penalty;
     gp.tol = params->tol == 0.0f ? 1e-6f : params->tol;
+    gp.x_align16 = ((X.off & 15u) == 0u) ? 1u : 0u;
 
     // 2. Iter 0: fused input validation (NONFINITE > RANGE) + eta/sw/score at beta = 0
     gp.cur_iter = 0u;
@@ -4756,7 +4775,7 @@ static bm_status glm_encode_core(
     // 3. IRLS iterations inside single CB (reuses sw_buf & g_part from accepted trial!)
     const uint32_t enc_iters = (params->family == BM_STAT_GLM_GAUSSIAN)
                                    ? 1u
-                                   : (max_it < 25u ? max_it : 25u);
+                                   : max_it;
     for (uint32_t it = 0u; it < enc_iters; it++) {
         gp.cur_iter = it;
         gp.ls_step = 0u;
@@ -5097,6 +5116,7 @@ bm_status bm_gpu_stat_glm_fit_f32(bm_gpu_stat *ctx, bm_stat_buf X,
             gp.ls_step = (it == 0u) ? 0u : (speculative ? 1u : 3u);
             gp.cur_iter = (it == 0u) ? 0u : 1u;
             gp.l2_penalty = params->l2_penalty;
+            gp.x_align16 = ((X.off & 15u) == 0u) ? 1u : 0u;
 
             id<MTLCommandBuffer> cb = [ctx->queue commandBuffer];
             if (cb == nil) { ret = BM_ERR_METAL; break; }
@@ -5323,6 +5343,7 @@ bm_status bm_gpu_stat_glm_fit_f32(bm_gpu_stat *ctx, bm_stat_buf X,
         double rms_sc = 0.0, rms_ss = 0.0, pk = 0.0;
         for (uint32_t j = 0u; j < p; j++) {
             float bj = (float)beta[j];
+            if (!isfinite(bj)) { free(H_tot); return BM_ERR_NONFINITE; }
             bout[j] = bj;
             if (fabs((double)bj) > pk) pk = fabs((double)bj);
             double ax = fabs((double)bj);
@@ -5333,8 +5354,14 @@ bm_status bm_gpu_stat_glm_fit_f32(bm_gpu_stat *ctx, bm_stat_buf X,
             }
             if (se != NULL || zv != NULL) {
                 double s = sqrt(inv_d[j] > 0.0 ? inv_d[j] : 0.0);
-                if (se != NULL) se[j] = (float)s;
-                if (zv != NULL) zv[j] = s > 0.0 ? (float)(beta[j] / s) : 0.0f;
+                float sf = (float)s;
+                float zf = s > 0.0 ? (float)(beta[j] / s) : 0.0f;
+                if ((se != NULL && !isfinite(sf)) || (zv != NULL && !isfinite(zf))) {
+                    free(H_tot);
+                    return BM_ERR_NONFINITE;
+                }
+                if (se != NULL) se[j] = sf;
+                if (zv != NULL) zv[j] = zf;
             }
         }
         if (met != NULL) {
@@ -5504,6 +5531,7 @@ static bm_status enet_encode_core(
     ep.has_sum = summary.buf != NULL ? 1u : 0u;
     ep.alpha = params->alpha;
     ep.tol = params->tol == 0.0f ? 1e-5f : params->tol;
+    ep.x_align16 = ((X.off & 15u) == 0u) ? 1u : 0u;
 
     [enc setComputePipelineState:ctx->cache->pso[K_ENET_VALIDATE]];
     bind_buf_or_dummy(enc, lambdas, dummy, 0);
@@ -5749,6 +5777,7 @@ bm_status bm_gpu_stat_enet_path_f32(bm_gpu_stat *ctx, bm_stat_buf X,
     ep.standardize = params->standardize;
     ep.ksplits = ks;
     ep.n_vblocks = nvb_eff;
+    ep.x_align16 = ((X.off & 15u) == 0u) ? 1u : 0u;
 
     id<MTLCommandBuffer> cb = [ctx->queue commandBuffer];
     if (cb == nil) { [ctx->pool recycle:sc]; return BM_ERR_METAL; }
@@ -5861,7 +5890,7 @@ bm_status bm_gpu_stat_enet_path_f32(bm_gpu_stat *ctx, bm_stat_buf X,
                     s = vaddq_f32(s, vld1q_f32(G_part + (size_t)k * pp_stride + (size_t)u * p + v));
                 }
                 float32x4_t centered = vfmsq_f32(vmulq_f32(s, vinvn), vmu, vld1q_f32(x_mean + v));
-                float32x4_t norm = vmulq_f32(centered, vmulq_f32(visu, vld1q_f32(inv_std + v)));
+                float32x4_t norm = vmulq_f32(vmulq_f32(centered, visu), vld1q_f32(inv_std + v));
                 vst1q_f32(Gu + v, norm);
             }
             for (; v <= u; v++) {
@@ -5869,7 +5898,7 @@ bm_status bm_gpu_stat_enet_path_f32(bm_gpu_stat *ctx, bm_stat_buf X,
                 for (uint32_t k = 0u; k < ks; k++) {
                     s += G_part[(size_t)k * pp_stride + (size_t)u * p + v];
                 }
-                Gu[v] = (s * inv_nf - mu * x_mean[v]) * (isu * inv_std[v]);
+                Gu[v] = ((s * inv_nf - mu * x_mean[v]) * isu) * inv_std[v];
             }
         }
     } else {
@@ -6185,7 +6214,7 @@ static bm_status cox_encode_core(
         threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
 
     // 4. Newton-Raphson iterations inside single CB
-    const uint32_t enc_iters = max_it < 25u ? max_it : 25u;
+    const uint32_t enc_iters = max_it;
     for (uint32_t it = 0u; it < enc_iters; it++) {
         cp.cur_iter = it;
         cp.ls_step = 0u;
@@ -6382,12 +6411,12 @@ static bm_status cox_encode_core(
     [enc dispatchThreadgroups:MTLSizeMake(nb_eff, 1, 1)
         threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
-    // Clear done_flag (word 6, byte offset 24) before final s0/s1/weff/H pass for SE & H0.
+    // Clear done_flag before final s0/s1/weff/H pass for SE & H0.
     uint32_t saved_ls = 2u;
     cp.ls_step = 2u;
     uint32_t one_u = 1u;
     [enc setComputePipelineState:ctx->cache->pso[K_ZERO_U32]];
-    [enc setBuffer:st_buf offset:24u atIndex:0];
+    [enc setBuffer:st_buf offset:offsetof(StatStatHost, done_flag) atIndex:0];
     [enc setBytes:&one_u length:sizeof one_u atIndex:1];
     [enc dispatchThreads:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
 

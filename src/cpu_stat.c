@@ -2155,9 +2155,10 @@ bm_status bm_cpu_stat_enet_path_f32(const float *X, const float *y,
                 double mv = (double)x_mean[v];
                 float val = 0.0f;
                 if (su > 0.0 && sv > 0.0) {
-                    val = (float)(((double)G[(size_t)u * p + v] * inv_n -
-                                   mu * mv) /
-                                  (su * sv));
+                    val = (float)((((double)G[(size_t)u * p + v] * inv_n -
+                                    mu * mv) /
+                                   su) /
+                                  sv);
                 }
                 G[(size_t)u * p + v] = val;
                 G[(size_t)v * p + u] = val;
@@ -4531,9 +4532,21 @@ static void lmm_batch_part(void *arg, uint32_t tid)
             break;
         }
         float *bdst = c->beta_out + (size_t)b * p;
+        int out_bad = !isfinite((float)final_ll) || !isfinite((float)final_s2);
         for (uint32_t j = 0u; j < p; j++) {
-            bdst[j] = (float)beta_b[j];
-            if (c->se_out != NULL) c->se_out[(size_t)b * p + j] = (float)se_b[j];
+            float bj = (float)beta_b[j];
+            if (!isfinite(bj)) out_bad = 1;
+            bdst[j] = bj;
+            if (c->se_out != NULL) {
+                float sj = (float)se_b[j];
+                if (!isfinite(sj)) out_bad = 1;
+                c->se_out[(size_t)b * p + j] = sj;
+            }
+        }
+        if (out_bad) {
+            atomic_fetch_or_explicit(&c->flags, STAT_ST_NONFINITE,
+                                     memory_order_relaxed);
+            break;
         }
         c->h2_out[b] = (float)best_h2;
         c->ll_out[b] = (float)final_ll;
@@ -5318,6 +5331,10 @@ STAT_HIDDEN bm_status bm_stat_cpu_bootstrap_post(
                     s += cov_parts[(size_t)t * p * p + (size_t)u * p + v];
                 }
                 float val = (float)(s * inv_bm1);
+                if (!isfinite(val)) {
+                    stat_scratch_free(ws, wslot);
+                    return BM_ERR_NONFINITE;
+                }
                 cov_out[(size_t)u * p + v] = val;
                 cov_out[(size_t)v * p + u] = val;
             }

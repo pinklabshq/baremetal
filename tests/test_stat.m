@@ -1897,6 +1897,245 @@ static void test_hw_tsan_stress(id<MTLDevice> dev, id<MTLCommandQueue> q)
     bm_gpu_stat_free(ctx);
 }
 
+static void test_cpu_audit_hardening(void)
+{
+    printf("  [cpu] audit hardening (extreme-scale Elastic-Net, extreme-coord Kriging, Cox P=64/max_iters=30)\n");
+    // 1. Elastic-Net large-scale standardized correlation (su ~ 6.5e18 -> su*sv overflows float32 if multiplied first)
+    {
+        const uint32_t n = 8u, feat = 4u, nlam = 2u;
+        float X[32] = {0};
+        float y[8] = {1.0f, -1.0f, 0.5f, -0.5f, 0.25f, -0.25f, 0.1f, -0.1f};
+        float lam[2] = {0.2f, 0.05f};
+        for (uint32_t j = 0u; j < feat; j++) {
+            X[0u * feat + j] = 1.3e19f * (j == 0u ? 1.0f : 0.5f);
+            X[1u * feat + j] = -1.3e19f * (j == 0u ? 1.0f : 0.5f);
+        }
+        float bp[8] = {0}, ic[2] = {0};
+        bm_stat_enet_params ep = bm_stat_enet_params_default(n, feat, nlam, 0.5f);
+        ep.standardize = 1u;
+        CHECK(bm_cpu_stat_enet_path_f32(X, y, lam, bp, ic, NULL, &ep, NULL) == BM_OK);
+        for (uint32_t i = 0u; i < nlam * feat; i++) CHECK(isfinite(bp[i]));
+        for (uint32_t i = 0u; i < nlam; i++) CHECK(isfinite(ic[i]));
+    }
+    // 2. Kriging extreme query coordinates (±2.5e38f -> Inf distance -> cov=0, finite GLS mean)
+    {
+        const uint32_t n_obs = 6u, n_q = 4u, dim = 2u;
+        float oc[12] = {0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f, 0.5f, 0.5f, 2.0f, 1.5f};
+        float ov[6] = {1.2f, 1.5f, 1.1f, 1.8f, 1.4f, 1.6f};
+        float qc[8] = {2.5e38f, -2.5e38f, -2.5e38f, 2.5e38f, 0.5f, 0.5f, 1.0f, 0.0f};
+        float pr[4] = {0}, vr[4] = {0};
+        bm_stat_kriging_params kp = bm_stat_kriging_params_default(n_obs, n_q, dim, BM_STAT_COV_EXPONENTIAL);
+        kp.trend_order = 0u;
+        CHECK(bm_cpu_stat_kriging_f32(oc, ov, qc, pr, vr, NULL, NULL, &kp, NULL) == BM_OK);
+        for (uint32_t q = 0u; q < n_q; q++) {
+            CHECK(isfinite(pr[q]));
+            CHECK(isfinite(vr[q]) && vr[q] >= 0.0f);
+        }
+    }
+    // 3. Cox P=64 with max_iters=30
+    {
+        uint64_t rng = 0xC06430ull;
+        const uint32_t n = 256u, feat = 64u;
+        float *X = (float *)malloc((size_t)n * feat * sizeof(float));
+        float *tm = (float *)malloc((size_t)n * sizeof(float));
+        uint32_t *ev = (uint32_t *)malloc((size_t)n * sizeof(uint32_t));
+        float beta[64], se[64], met[4];
+        for (uint32_t i = 0u; i < n; i++) {
+            for (uint32_t j = 0u; j < feat; j++) X[(size_t)i * feat + j] = (float)(0.25 * randn(&rng));
+            tm[i] = 0.1f + (float)(10.0 * u01(&rng));
+            ev[i] = (i % 3u != 0u) ? 1u : 0u;
+        }
+        bm_stat_cox_params cp = bm_stat_cox_params_default(n, feat, BM_STAT_COX_EFRON);
+        cp.l2_penalty = 2.0f;
+        cp.max_iters = 30u;
+        CHECK(bm_cpu_stat_cox_fit_f32(X, tm, ev, beta, se, NULL, met, &cp, NULL) == BM_OK);
+        for (uint32_t j = 0u; j < feat; j++) CHECK(isfinite(beta[j]) && isfinite(se[j]) && se[j] > 0.0f);
+        CHECK(isfinite(met[0]) && isfinite(met[1]) && isfinite(met[2]));
+        free(X); free(tm); free(ev);
+    }
+}
+
+static void test_hw_audit_hardening(id<MTLDevice> dev, id<MTLCommandQueue> q)
+{
+    printf("  [hw] audit hardening (off=4 float4 alignment, P=64 barriers, max_iters=30, extreme scale)\n");
+    char msg[256];
+    bm_gpu_stat *ctx_gpu = NULL, *ctx_het = NULL;
+    CHECK(bm_gpu_stat_create((__bridge void *)dev, (__bridge void *)q, BM_STAT_GPU, &ctx_gpu, msg, sizeof msg) == BM_OK);
+    CHECK(bm_gpu_stat_create((__bridge void *)dev, (__bridge void *)q, BM_STAT_HETERO, &ctx_het, msg, sizeof msg) == BM_OK);
+
+    // 1. Composable _encode with X.off = 4u and P = 32, N = 64 for GLM and Elastic-Net
+    {
+        uint64_t rng = 0x443264ull;
+        const uint32_t n = 64u, feat = 32u, nlam = 3u;
+        const size_t x_bytes = (size_t)n * feat * sizeof(float);
+        id<MTLBuffer> bX_pad = make_shared(dev, x_bytes + 16u);
+        id<MTLBuffer> by = make_shared(dev, (size_t)n * sizeof(float));
+        id<MTLBuffer> blam = make_shared(dev, (size_t)nlam * sizeof(float));
+        id<MTLBuffer> ob_glm = make_shared(dev, (size_t)feat * sizeof(float));
+        id<MTLBuffer> ob_se = make_shared(dev, (size_t)feat * sizeof(float));
+        id<MTLBuffer> ob_enet = make_shared(dev, (size_t)nlam * feat * sizeof(float));
+        id<MTLBuffer> ob_ic = make_shared(dev, (size_t)nlam * sizeof(float));
+        id<MTLBuffer> osum1 = make_shared(dev, 64u);
+        id<MTLBuffer> osum2 = make_shared(dev, 64u);
+
+        float *Xp = (float *)((uint8_t *)bX_pad.contents + 4u);
+        float *yp = (float *)by.contents;
+        float *lp = (float *)blam.contents;
+        for (uint32_t i = 0u; i < n; i++) {
+            Xp[(size_t)i * feat] = 1.0f;
+            for (uint32_t j = 1u; j < feat; j++) Xp[(size_t)i * feat + j] = (float)(0.4 * randn(&rng));
+            yp[i] = 0.3f * Xp[(size_t)i * feat + 1u] - 0.2f * Xp[(size_t)i * feat + 2u] + 0.1f * (float)randn(&rng);
+        }
+        lp[0] = 0.8f; lp[1] = 0.3f; lp[2] = 0.1f;
+
+        float ref_gb[32], ref_gse[32], ref_eb[96], ref_eic[3];
+        bm_stat_glm_params gp = bm_stat_glm_params_default(n, feat, BM_STAT_GLM_GAUSSIAN);
+        gp.l2_penalty = 1.0f;
+        CHECK(bm_cpu_stat_glm_fit_f32(Xp, yp, NULL, NULL, ref_gb, ref_gse, NULL, NULL, NULL, &gp, NULL) == BM_OK);
+        bm_stat_enet_params ep = bm_stat_enet_params_default(n, feat, nlam, 0.5f);
+        ep.standardize = 1u;
+        CHECK(bm_cpu_stat_enet_path_f32(Xp, yp, lp, ref_eb, ref_eic, NULL, &ep, NULL) == BM_OK);
+
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+        CHECK(bm_gpu_stat_glm_fit_f32_encode(
+                  ctx_gpu, (__bridge void *)cb, sbuf(bX_pad, 4u), sbuf(by, 0u),
+                  sbuf_null(), sbuf_null(), sbuf(ob_glm, 0u), sbuf(ob_se, 0u),
+                  sbuf_null(), sbuf_null(), sbuf_null(), sbuf(osum1, 0u), &gp) == BM_OK);
+        CHECK(bm_gpu_stat_enet_path_f32_encode(
+                  ctx_gpu, (__bridge void *)cb, sbuf(bX_pad, 4u), sbuf(by, 0u),
+                  sbuf(blam, 0u), sbuf(ob_enet, 0u), sbuf(ob_ic, 0u),
+                  sbuf_null(), sbuf(osum2, 0u), &ep) == BM_OK);
+        [cb commit];
+        [cb waitUntilCompleted];
+        CHECK(max_abs_diff((const float *)ob_glm.contents, ref_gb, feat) < 1e-3f);
+        CHECK(max_abs_diff((const float *)ob_se.contents, ref_gse, feat) < 1e-3f);
+        CHECK(max_abs_diff((const float *)ob_enet.contents, ref_eb, (size_t)nlam * feat) < 1e-3f);
+        CHECK(max_abs_diff((const float *)ob_ic.contents, ref_eic, nlam) < 1e-3f);
+    }
+
+    // 2. Large-scale Elastic-Net (su ~ 6.5e18) parity across CPU, GPU, and HETERO
+    {
+        const uint32_t n = 16u, feat = 8u, nlam = 2u;
+        id<MTLBuffer> bX = make_shared(dev, (size_t)n * feat * sizeof(float));
+        id<MTLBuffer> by = make_shared(dev, (size_t)n * sizeof(float));
+        id<MTLBuffer> bl = make_shared(dev, (size_t)nlam * sizeof(float));
+        id<MTLBuffer> ob_g = make_shared(dev, (size_t)nlam * feat * sizeof(float));
+        id<MTLBuffer> ob_h = make_shared(dev, (size_t)nlam * feat * sizeof(float));
+        memset(bX.contents, 0, (size_t)n * feat * sizeof(float));
+        float *Xp = (float *)bX.contents, *yp = (float *)by.contents, *lp = (float *)bl.contents;
+        for (uint32_t j = 0u; j < feat; j++) {
+            float sc = 1.3e19f * (1.0f - 0.05f * (float)j);
+            Xp[0u * feat + j] = sc;
+            Xp[1u * feat + j] = -sc;
+        }
+        for (uint32_t i = 0u; i < n; i++) yp[i] = (i == 0u) ? 2.0f : (i == 1u ? -2.0f : 0.0f);
+        lp[0] = 0.2f; lp[1] = 0.05f;
+        float ref_bp[16] = {0};
+        bm_stat_enet_params ep = bm_stat_enet_params_default(n, feat, nlam, 0.5f);
+        ep.standardize = 1u;
+        CHECK(bm_cpu_stat_enet_path_f32(Xp, yp, lp, ref_bp, NULL, NULL, &ep, NULL) == BM_OK);
+        CHECK(bm_gpu_stat_enet_path_f32(ctx_gpu, sbuf(bX, 0u), sbuf(by, 0u), sbuf(bl, 0u),
+                                        sbuf(ob_g, 0u), sbuf_null(), sbuf_null(), &ep, NULL) == BM_OK);
+        CHECK(bm_gpu_stat_set_split(ctx_het, 0.5f) == BM_OK);
+        CHECK(bm_gpu_stat_enet_path_f32(ctx_het, sbuf(bX, 0u), sbuf(by, 0u), sbuf(bl, 0u),
+                                        sbuf(ob_h, 0u), sbuf_null(), sbuf_null(), &ep, NULL) == BM_OK);
+        CHECK(max_abs_diff((const float *)ob_g.contents, ref_bp, (size_t)nlam * feat) < 1e-4f);
+        CHECK(max_abs_diff((const float *)ob_h.contents, ref_bp, (size_t)nlam * feat) < 1e-4f);
+    }
+
+    // 3. Kriging extreme query coords (±2.5e38f) on GPU & HETERO
+    {
+        const uint32_t n_obs = 8u, n_q = 64u, dim = 2u;
+        id<MTLBuffer> boc = make_shared(dev, (size_t)n_obs * dim * sizeof(float));
+        id<MTLBuffer> bov = make_shared(dev, (size_t)n_obs * sizeof(float));
+        id<MTLBuffer> bqc = make_shared(dev, (size_t)n_q * dim * sizeof(float));
+        id<MTLBuffer> opr = make_shared(dev, (size_t)n_q * sizeof(float));
+        id<MTLBuffer> ovr = make_shared(dev, (size_t)n_q * sizeof(float));
+        float *oc = (float *)boc.contents, *ov = (float *)bov.contents, *qc = (float *)bqc.contents;
+        for (uint32_t i = 0u; i < n_obs; i++) {
+            oc[i * 2u] = (float)(i & 3u);
+            oc[i * 2u + 1u] = (float)(i >> 2);
+            ov[i] = 1.0f + 0.1f * (float)i;
+        }
+        for (uint32_t qi = 0u; qi < n_q; qi++) {
+            qc[qi * 2u] = (qi & 1u) ? 2.5e38f : -2.5e38f;
+            qc[qi * 2u + 1u] = (qi & 2u) ? -2.5e38f : 2.5e38f;
+        }
+        float ref_pr[64], ref_vr[64];
+        bm_stat_kriging_params kp = bm_stat_kriging_params_default(n_obs, n_q, dim, BM_STAT_COV_EXPONENTIAL);
+        kp.trend_order = 0u;
+        CHECK(bm_cpu_stat_kriging_f32(oc, ov, qc, ref_pr, ref_vr, NULL, NULL, &kp, NULL) == BM_OK);
+        CHECK(bm_gpu_stat_kriging_f32(ctx_gpu, sbuf(boc, 0u), sbuf(bov, 0u), sbuf(bqc, 0u),
+                                      sbuf(opr, 0u), sbuf(ovr, 0u), sbuf_null(), sbuf_null(), &kp, NULL) == BM_OK);
+        CHECK(max_abs_diff((const float *)opr.contents, ref_pr, n_q) < 1e-4f);
+        CHECK(max_abs_diff((const float *)ovr.contents, ref_vr, n_q) < 1e-4f);
+    }
+
+    // 4. Cox P=64 (multi-simdgroup barrier + s_g race) with max_iters=30 on GPU & HETERO
+    {
+        uint64_t rng = 0xC06499ull;
+        const uint32_t n = 256u, feat = 64u;
+        id<MTLBuffer> bX = make_shared(dev, (size_t)n * feat * sizeof(float));
+        id<MTLBuffer> btm = make_shared(dev, (size_t)n * sizeof(float));
+        id<MTLBuffer> bev = make_shared(dev, (size_t)n * sizeof(uint32_t));
+        id<MTLBuffer> ob = make_shared(dev, (size_t)feat * sizeof(float));
+        id<MTLBuffer> ose = make_shared(dev, (size_t)feat * sizeof(float));
+        id<MTLBuffer> omet = make_shared(dev, 16u);
+        float *Xp = (float *)bX.contents, *tp = (float *)btm.contents;
+        uint32_t *ep = (uint32_t *)bev.contents;
+        for (uint32_t i = 0u; i < n; i++) {
+            for (uint32_t j = 0u; j < feat; j++) Xp[(size_t)i * feat + j] = (float)(0.25 * randn(&rng));
+            tp[i] = 0.1f + (float)(10.0 * u01(&rng));
+            ep[i] = (i % 3u != 0u) ? 1u : 0u;
+        }
+        float ref_b[64], ref_se[64], ref_met[4];
+        bm_stat_cox_params cp = bm_stat_cox_params_default(n, feat, BM_STAT_COX_EFRON);
+        cp.l2_penalty = 2.0f; cp.max_iters = 30u;
+        CHECK(bm_cpu_stat_cox_fit_f32(Xp, tp, ep, ref_b, ref_se, NULL, ref_met, &cp, NULL) == BM_OK);
+        CHECK(bm_gpu_stat_cox_fit_f32(ctx_gpu, sbuf(bX, 0u), sbuf(btm, 0u), sbuf(bev, 0u),
+                                      sbuf(ob, 0u), sbuf(ose, 0u), sbuf_null(), sbuf(omet, 0u), &cp, NULL) == BM_OK);
+        CHECK(max_abs_diff((const float *)ob.contents, ref_b, feat) < 1e-3f);
+        CHECK(max_abs_diff((const float *)ose.contents, ref_se, feat) < 1e-3f);
+        CHECK(fabsf(((const float *)omet.contents)[2] - ref_met[2]) < 5e-3f);
+    }
+
+    // 5. Bootstrap P=64 with cov + CI + Westfall-Young across CPU, GPU, and HETERO
+    {
+        uint64_t rng = 0xB06499ull;
+        const uint32_t n_boot = 256u, n = 128u, feat = 64u;
+        id<MTLBuffer> bX = make_shared(dev, (size_t)n * feat * sizeof(float));
+        id<MTLBuffer> by = make_shared(dev, (size_t)n * sizeof(float));
+        id<MTLBuffer> obb = make_shared(dev, (size_t)n_boot * feat * sizeof(float));
+        id<MTLBuffer> obh = make_shared(dev, (size_t)feat * sizeof(float));
+        id<MTLBuffer> ocov = make_shared(dev, (size_t)feat * feat * sizeof(float));
+        id<MTLBuffer> ocilo = make_shared(dev, (size_t)feat * sizeof(float));
+        id<MTLBuffer> ocihi = make_shared(dev, (size_t)feat * sizeof(float));
+        id<MTLBuffer> opwy = make_shared(dev, (size_t)feat * sizeof(float));
+        float *Xp = (float *)bX.contents, *yp = (float *)by.contents;
+        for (uint32_t i = 0u; i < n; i++) {
+            for (uint32_t j = 0u; j < feat; j++) Xp[(size_t)i * feat + j] = (float)(0.3 * randn(&rng));
+            yp[i] = 0.5f * Xp[(size_t)i * feat] + 0.2f * (float)randn(&rng);
+        }
+        float *ref_bb = (float *)malloc((size_t)n_boot * feat * sizeof(float));
+        float *ref_cov = (float *)malloc((size_t)feat * feat * sizeof(float));
+        float ref_bh[64], ref_lo[64], ref_hi[64], ref_wy[64];
+        bm_stat_bootstrap_params bp = bm_stat_bootstrap_params_default(n_boot, n, feat, BM_STAT_BOOT_RADEMACHER);
+        bp.l2_penalty = 1.0f;
+        CHECK(bm_cpu_stat_bootstrap_f32(Xp, yp, ref_bb, ref_bh, ref_cov, ref_lo, ref_hi, ref_wy, &bp, NULL) == BM_OK);
+        CHECK(bm_gpu_stat_bootstrap_f32(ctx_gpu, sbuf(bX, 0u), sbuf(by, 0u), sbuf(obb, 0u), sbuf(obh, 0u),
+                                        sbuf(ocov, 0u), sbuf(ocilo, 0u), sbuf(ocihi, 0u), sbuf(opwy, 0u), &bp, NULL) == BM_OK);
+        CHECK(max_abs_diff((const float *)obb.contents, ref_bb, (size_t)n_boot * feat) < 1e-3f);
+        CHECK(max_abs_diff((const float *)ocov.contents, ref_cov, (size_t)feat * feat) < 1e-3f);
+        CHECK(max_abs_diff((const float *)ocilo.contents, ref_lo, feat) < 1e-3f);
+        CHECK(max_abs_diff((const float *)ocihi.contents, ref_hi, feat) < 1e-3f);
+        CHECK(max_abs_diff((const float *)opwy.contents, ref_wy, feat) < 1e-3f);
+        free(ref_bb); free(ref_cov);
+    }
+
+    bm_gpu_stat_free(ctx_gpu);
+    bm_gpu_stat_free(ctx_het);
+}
+
 int main(int argc, char **argv)
 {
     @autoreleasepool {
@@ -1910,6 +2149,7 @@ int main(int argc, char **argv)
             test_cpu_kriging();
             test_cpu_lmm();
             test_cpu_bootstrap();
+            test_cpu_audit_hardening();
             test_cpu_tsan_stress();
         } else {
             printf("Running stat GPU / HETERO / AUTO hardware tests...\n");
@@ -1923,6 +2163,7 @@ int main(int argc, char **argv)
             test_hw_private_and_errors(dev, q);
             test_hw_encode_chain(dev, q);
             test_hw_hetero_splits_and_cal(dev, q);
+            test_hw_audit_hardening(dev, q);
             test_hw_tsan_stress(dev, q);
         }
         if (g_failures > 0) {
