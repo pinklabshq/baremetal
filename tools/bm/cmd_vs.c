@@ -696,6 +696,13 @@ typedef struct vs_case {
 #define STAT_KRIG_SIZES "1024x16384 2048x16384 2048x32768 4096x16384"
 #define STAT_LMM_SIZES "1024x2048x8 2048x2048x8 4096x2048x8 2048x4096x8"
 #define STAT_BOOT_SIZES "4096x4096x32 8192x4096x32 16384x4096x32 8192x8192x32"
+#define MAT_CH_SIZES "256x256x32 512x512x32 1024x1024x16 2048x2048x8"
+#define MAT_AC_SIZES                                                           \
+    "256x256x8x32 512x512x8x32 1024x1024x8x16 1024x1024x16x8"
+#define MAT_HOMOG_SIZES "256x256x16 512x512x16 1024x1024x12 2048x2048x8"
+#define MAT_CP_SIZES "16384x32 32768x32 65536x32 131072x32"
+#define MAT_EAM_SIZES "16384 32768 65536 131072"
+#define MAT_XRD_SIZES "4096x512 8192x512 16384x512 32768x512"
 
 // One line per case. A case on another device brings its own prepare.
 static const vs_case cases[] = {
@@ -4024,6 +4031,43 @@ static const vs_case cases[] = {
      "cblas_sgemm + 10-core GCD, and zero-malloc 10-core GCD Wild Bootstrap",
      "bm_gpu_stat_bootstrap_f32 (HETERO bit-exact Philox4x32-10 Metal + 10-core NEON)",
      STAT_BOOT_SIZES, "512x512x16", vs_stat_prepare},
+    // Whole-machine baremetal computational materials science and
+    // microstructure physics engine (single-CB GPU semi-implicit spectral
+    // Cahn-Hilliard, single-CB GPU temporal-blocked multi-order-parameter
+    // Allen-Cahn, single-CB GPU FFT Lippmann-Schwinger elastic homogenization,
+    // HETERO batched FCC Taylor-Voce crystal plasticity, HETERO periodic 3D
+    // many-body EAM forces + virial, and HETERO Debye scattering powder XRD)
+    // raced against Apple MPSGraph (exL1/exL0/L1/L0 + .ev), Accelerate (vDSP /
+    // vForce / cblas_sgemm), and zero-malloc 10-core GCD baselines.
+    {"gpu.mat.cahn_hilliard.f32",
+     "fastest passing of MPSGraph 2D FFT (exL1/exL0/L1/L0 + .ev), Accelerate "
+     "vDSP 2D FFT + 10-core GCD, and zero-malloc 10-core GCD",
+     "bm_gpu_mat_cahn_hilliard_f32 (single-CB fused Metal Eyre FFT)",
+     MAT_CH_SIZES, "128x128x8", vs_mat_prepare},
+    {"gpu.mat.allen_cahn.f32",
+     "fastest passing of MPSGraph (exL1/exL0/L1/L0 + .ev) and zero-malloc "
+     "10-core GCD multi-order-parameter Allen-Cahn",
+     "bm_gpu_mat_allen_cahn_f32 (single-CB temporal-blocked Metal SRAM)",
+     MAT_AC_SIZES, "64x64x4x8", vs_mat_prepare},
+    {"gpu.mat.fft_homog.f32",
+     "fastest passing of MPSGraph 2D FFT (exL1/exL0/L1/L0 + .ev), Accelerate "
+     "vDSP 2D FFT + 10-core GCD, and zero-malloc 10-core GCD",
+     "bm_gpu_mat_fft_homog_f32 (single-CB Metal CG-FFT Lippmann-Schwinger)",
+     MAT_HOMOG_SIZES, "64x64x8", vs_mat_prepare},
+    {"mat.hetero.crystal_plast.f32",
+     "fastest passing of Accelerate vForce + 10-core GCD and zero-malloc "
+     "10-core GCD FCC Taylor-Voce crystal plasticity",
+     "bm_gpu_mat_crystal_plast_f32 (HETERO Metal + 10-core NEON SO(3))",
+     MAT_CP_SIZES, "2048x8", vs_mat_prepare},
+    {"mat.hetero.eam.f32",
+     "zero-malloc 10-core GCD periodic 3D cell-list many-body EAM",
+     "bm_gpu_mat_eam_f32 (HETERO Metal + 10-core NEON 2-pass cell-list)",
+     MAT_EAM_SIZES, "2048", vs_mat_prepare},
+    {"mat.hetero.debye_xrd.f32",
+     "fastest passing of MPSGraph (exL1/exL0/L1/L0 + .ev), Accelerate vForce "
+     "+ cblas_sgemm + 10-core GCD, and zero-malloc 10-core GCD",
+     "bm_gpu_mat_debye_xrd_f32 (HETERO Metal SRAM + 10-core NEON Debye XRD)",
+     MAT_XRD_SIZES, "512x128", vs_mat_prepare},
 };
 
 #define CASE_COUNT (sizeof cases / sizeof cases[0])

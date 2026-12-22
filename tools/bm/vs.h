@@ -1086,4 +1086,15 @@ bm_status vs_thermo_prepare(const vs_request *request, vs_pair *pair,
 bm_status vs_stat_prepare(const vs_request *request, vs_pair *pair,
                           char *message, size_t message_size);
 
+// Whole-machine baremetal computational materials science and microstructure
+// physics engine cases (single-CB GPU semi-implicit spectral Cahn-Hilliard,
+// single-CB GPU temporal-blocked multi-order-parameter Allen-Cahn, single-CB
+// GPU FFT Lippmann-Schwinger elastic homogenization, HETERO batched FCC
+// Taylor-Voce crystal plasticity, HETERO periodic 3D many-body EAM forces and
+// virial, and HETERO Debye scattering powder XRD) raced against Apple
+// MPSGraph (exL1/exL0/L1/L0 + .ev), Accelerate (vDSP / vForce / cblas_sgemm),
+// and zero-malloc 10-core GCD baselines.
+bm_status vs_mat_prepare(const vs_request *request, vs_pair *pair,
+                         char *message, size_t message_size);
+
 #endif
