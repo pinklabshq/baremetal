@@ -978,4 +978,14 @@ bm_status vs_mol_prepare(const vs_request *request, vs_pair *pair,
 bm_status vs_nufft_prepare(const vs_request *request, vs_pair *pair,
                            char *message, size_t message_size);
 
+// Whole-machine baremetal VLSI physical design and EDA engine cases (HETERO
+// HPWL + WA/LSE netlist gradient, single-CB GPU 2D DCT Neumann Poisson density
+// & eField, single-CB GPU multi-step Nesterov ePlace global placement, HETERO
+// quadratic-displacement Abacus row legalization, HETERO multi-corner
+// levelized DAG STA, and single-CB GPU congestion-aware L/Z/C-detour global
+// routing) raced against Apple MPSGraph (exL1/exL0/L1/L0 + .ev), Accelerate
+// (vDSP FFT, vForce), and zero-malloc 10-core GCD baselines.
+bm_status vs_eda_prepare(const vs_request *request, vs_pair *pair,
+                         char *message, size_t message_size);
+
 #endif

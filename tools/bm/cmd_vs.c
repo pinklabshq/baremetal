@@ -648,6 +648,12 @@ typedef struct vs_case {
 #define MOL_FFT_DOCK_SIZES "64x16 64x64 128x8 128x16"
 #define MOL_KABSCH_SIZES "1024x4096 4096x4096 8192x4096 16384x2048"
 #define MOL_CONTACT_SIZES "256x512 512x512 1024x512 512x1024"
+#define EDA_HPWL_SIZES "131072x131072 262144x262144 524288x524288 1048576x1048576"
+#define EDA_DENSITY_SIZES "262144x256 524288x512 1048576x512 1048576x1024"
+#define EDA_PLACE_SIZES "131072x256x10 262144x512x10 524288x512x10 1048576x512x5"
+#define EDA_LEGALIZE_SIZES "128x1024 256x1024 512x1024 512x2048"
+#define EDA_STA_SIZES "65536x16 131072x16 262144x16 524288x8"
+#define EDA_ROUTE_SIZES "65536x128 131072x256 262144x256 524288x512"
 
 // One line per case. A case on another device brings its own prepare.
 static const vs_case cases[] = {
@@ -3636,6 +3642,41 @@ static const vs_case cases[] = {
      "bm_gpu_nufft_recon_2d_c32 (single-CB Metal Pipe-Menon + pruned Toeplitz CG)",
      "128x65536x16 256x131072x16 256x262144x20 512x524288x16", "64x16384x8",
      vs_nufft_prepare},
+    // Whole-machine baremetal VLSI physical design and EDA engine (HPWL +
+    // WA/LSE netlist gradient, 2D DCT Neumann Poisson density & eField,
+    // multi-step Nesterov ePlace global placement, quadratic-displacement
+    // Abacus row legalization, multi-corner levelized DAG STA, and
+    // congestion-aware L/Z/C-detour global routing) raced against Apple
+    // MPSGraph (exL1/exL0/L1/L0 + .ev), Accelerate (vDSP FFT, vForce), and
+    // zero-malloc 10-core GCD baselines.
+    {"eda.hetero.hpwl_grad.f32",
+     "fastest passing of MPSGraph WA (exL1/exL0/L1/L0 + .ev), Accelerate "
+     "vForce + 10-core GCD, and zero-malloc 10-core GCD",
+     "bm_gpu_eda_hpwl_grad_f32 (HETERO Metal + 10-core NEON CSR WA)",
+     EDA_HPWL_SIZES, "32768x32768", vs_eda_prepare},
+    {"gpu.eda.density_efield.f32",
+     "fastest passing of MPSGraph 2D FFT/DCT (exL1/exL0/L1/L0 + .ev) + "
+     "10-core GCD and Accelerate vDSP FFT + 10-core GCD",
+     "bm_gpu_eda_density_efield_f32 (single-CB Metal 2D DCT Poisson + eField)",
+     EDA_DENSITY_SIZES, "32768x128", vs_eda_prepare},
+    {"gpu.eda.place_step.f32",
+     "fastest passing of Accelerate vDSP + vForce + 10-core GCD and "
+     "Accelerate vDSP + 10-core GCD Nesterov ePlace",
+     "bm_gpu_eda_place_step_f32 (single-CB Metal K-step Nesterov ePlace)",
+     EDA_PLACE_SIZES, "16384x128x4", vs_eda_prepare},
+    {"eda.hetero.legalize.f32",
+     "zero-malloc 10-core GCD exact quadratic-displacement Abacus legalizer",
+     "bm_gpu_eda_legalize_rows_f32 (HETERO Metal tree-PAVA + 10-core CPU)",
+     EDA_LEGALIZE_SIZES, "32x256", vs_eda_prepare},
+    {"eda.hetero.sta_propagate.f32",
+     "fastest passing of MPSGraph levelized STA (exL1/exL0/L1/L0 + .ev) and "
+     "zero-malloc 10-core GCD multi-corner STA",
+     "bm_gpu_eda_sta_propagate_f32 (HETERO Metal 4-corner + 10-core NEON)",
+     EDA_STA_SIZES, "8192x8", vs_eda_prepare},
+    {"gpu.eda.global_route.u32",
+     "zero-malloc 10-core GCD 8-phase prefix-sum L/Z/C-detour global router",
+     "bm_gpu_eda_global_route_u32 (single-CB Metal 8-phase RRR global router)",
+     EDA_ROUTE_SIZES, "8192x64", vs_eda_prepare},
 };
 
 #define CASE_COUNT (sizeof cases / sizeof cases[0])
