@@ -63,17 +63,17 @@ static const char *evs_cand_name(evs_cand c)
 {
     switch (c) {
     case EC_GCD10: return "gcd10";
-    case EC_VFORCE_GCD10: return "vForce+gcd10";
-    case EC_VDSP_GCD10: return "vDSP+gcd10";
-    case EC_VDSP_VFORCE_GCD10: return "vDSP+vForce+gcd10";
-    case EC_MPSG_EX_L1: return "MPSGraph.exL1";
-    case EC_MPSG_EX_L1_EV: return "MPSGraph.exL1.ev";
-    case EC_MPSG_EX_L0: return "MPSGraph.exL0";
-    case EC_MPSG_EX_L0_EV: return "MPSGraph.exL0.ev";
-    case EC_MPSG_L1: return "MPSGraph.L1";
-    case EC_MPSG_L1_EV: return "MPSGraph.L1.ev";
-    case EC_MPSG_L0: return "MPSGraph.L0";
-    case EC_MPSG_L0_EV: return "MPSGraph.L0.ev";
+    case EC_VFORCE_GCD10: return "vf+gcd10";
+    case EC_VDSP_GCD10: return "vdsp+gcd10";
+    case EC_VDSP_VFORCE_GCD10: return "vd+vf+gcd10";
+    case EC_MPSG_EX_L1: return "mg.ex1";
+    case EC_MPSG_EX_L1_EV: return "mg.ex1.ev";
+    case EC_MPSG_EX_L0: return "mg.ex0";
+    case EC_MPSG_EX_L0_EV: return "mg.ex0.ev";
+    case EC_MPSG_L1: return "mg.l1";
+    case EC_MPSG_L1_EV: return "mg.l1.ev";
+    case EC_MPSG_L0: return "mg.l0";
+    case EC_MPSG_L0_EV: return "mg.l0.ev";
     }
     return "unknown";
 }
@@ -143,17 +143,20 @@ static double evs_median_d(double *a, int n)
     return (n & 1) ? a[n / 2] : 0.5 * (a[n / 2 - 1] + a[n / 2]);
 }
 
+static double evs_shown_4g(double ns)
+{
+    char buf[64];
+    snprintf(buf, sizeof buf, "%.4g", ns);
+    return strtod(buf, NULL);
+}
+
 static void add_trial_str(char *dst, size_t sz, const char *name, double ns,
                           int ok)
 {
     const size_t cur = strlen(dst);
-    if (cur + 24u >= sz) return;
-    if (ok) {
-        snprintf(dst + cur, sz - cur, "%s%s=%.1fus", cur > 0u ? " " : "", name,
-                 ns * 1e-3);
-    } else {
-        snprintf(dst + cur, sz - cur, "%s%s=FAIL", cur > 0u ? " " : "", name);
-    }
+    if (cur + 1u >= sz) return;
+    snprintf(dst + cur, sz - cur, "%s%s=%.4g", cur > 0u ? " " : "", name,
+             (ok && isfinite(ns)) ? ns : INFINITY);
 }
 
 static uint64_t evs_rng(uint64_t *s)
@@ -3029,8 +3032,9 @@ bm_status vs_eda_prepare(const vs_request *request, vs_pair *pair,
         }
         const double med = evs_median_d(ts, EVS_TRIAL_SAMPLES);
         add_trial_str(pair->trials, sizeof pair->trials, evs_cand_name(c), med, 1);
-        if (med < best_ns) {
-            best_ns = med;
+        const double shown = evs_shown_4g(med);
+        if (shown < best_ns) {
+            best_ns = shown;
             best_cand = c;
             any_ok = 1;
         }
