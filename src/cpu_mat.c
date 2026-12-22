@@ -1948,15 +1948,17 @@ static void build_slip_table(bm_mat_cp_lattice lat, cp_slip_table *out)
 typedef struct cp_val_ctx {
     const bm_mat_cp_desc *desc;
     const float *r_in, *g_in, *stress_in, *vel_grad;
+    uint32_t b_lo, b_hi;
     _Atomic int err;
 } cp_val_ctx;
 
 static void cp_val_worker(void *arg, uint32_t idx, uint32_t chunks)
 {
     cp_val_ctx *c = (cp_val_ctx *)arg;
-    const uint32_t B = c->desc->n_grains;
-    const uint32_t b0 = (uint32_t)(((uint64_t)B * idx) / chunks);
-    const uint32_t b1 = (uint32_t)(((uint64_t)B * (idx + 1u)) / chunks);
+    const uint32_t span = c->b_hi - c->b_lo;
+    const uint32_t b0 = c->b_lo + (uint32_t)(((uint64_t)span * idx) / chunks);
+    const uint32_t b1 =
+        c->b_lo + (uint32_t)(((uint64_t)span * (idx + 1u)) / chunks);
     const int per_step = (c->desc->flags & BM_MAT_CP_VEL_GRAD_PER_STEP) != 0u;
     const size_t vg_stride = per_step ? (size_t)c->desc->n_steps * 9u : 9u;
     int has_nf = 0, has_rng = 0;
@@ -2010,15 +2012,26 @@ static void cp_val_worker(void *arg, uint32_t idx, uint32_t chunks)
     else if (has_rng) atomic_record_err(&c->err, BM_ERR_RANGE);
 }
 
+HIDDEN bm_status bm_mat_validate_cp_range(const bm_mat_cp_desc *desc,
+                                          const float *r_in, const float *g_in,
+                                          const float *stress_in,
+                                          const float *vel_grad, uint32_t b_lo,
+                                          uint32_t b_hi, uint32_t threads)
+{
+    if (b_lo >= b_hi) return BM_OK;
+    cp_val_ctx vc = {desc, r_in, g_in, stress_in, vel_grad, b_lo, b_hi, 0};
+    bm_pool_run(cp_val_worker, &vc, threads,
+                pick_chunks(threads, b_hi - b_lo));
+    return (bm_status)atomic_load_explicit(&vc.err, memory_order_relaxed);
+}
+
 HIDDEN bm_status bm_mat_validate_cp(const bm_mat_cp_desc *desc,
                                     const float *r_in, const float *g_in,
                                     const float *stress_in,
                                     const float *vel_grad, uint32_t threads)
 {
-    cp_val_ctx vc = {desc, r_in, g_in, stress_in, vel_grad, 0};
-    bm_pool_run(cp_val_worker, &vc, threads,
-                pick_chunks(threads, desc->n_grains));
-    return (bm_status)atomic_load_explicit(&vc.err, memory_order_relaxed);
+    return bm_mat_validate_cp_range(desc, r_in, g_in, stress_in, vel_grad, 0u,
+                                    desc->n_grains, threads);
 }
 
 typedef struct cp_range_ctx {
@@ -3532,6 +3545,44 @@ static void xrd_hist_worker(void *arg, uint32_t idx, uint32_t chunks)
                 }
             }
         } else {
+            const uint32_t si_cl = si < S ? si : 0u;
+            for (; j + 4u <= N; j += 4u) {
+                float32x4x3_t pj = vld3q_f32(c->pos + (size_t)j * 3u);
+                float32x4_t dx = vsubq_f32(vxi, pj.val[0]);
+                float32x4_t dy = vsubq_f32(vyi, pj.val[1]);
+                float32x4_t dz = vsubq_f32(vzi, pj.val[2]);
+                float32x4_t r2 =
+                    vfmaq_f32(vfmaq_f32(vmulq_f32(dx, dx), dy, dy), dz, dz);
+                uint32x4_t ok = vcleq_f32(r2, v_rmax2);
+                if (vmaxvq_u32(ok) != 0u) {
+                    float32x4_t u = vmulq_f32(vsqrtq_f32(r2), v_invdr);
+                    float ua[4];
+                    uint32_t oka[4];
+                    vst1q_f32(ua, u);
+                    vst1q_u32(oka, ok);
+                    for (int k = 0; k < 4; k++) {
+                        if (!oka[k]) continue;
+                        uint32_t m = (uint32_t)ua[k];
+                        float frac;
+                        if (m >= nb) {
+                            m = nb - 1u;
+                            frac = 1.0f;
+                        } else {
+                            frac = ua[k] - (float)m;
+                        }
+                        uint32_t w1 = (uint32_t)(frac * (float)MAT_XRD_WSCALE +
+                                                 0.5f);
+                        if (w1 > MAT_XRD_WSCALE) w1 = MAT_XRD_WSCALE;
+                        uint32_t sj = c->species[j + (uint32_t)k];
+                        if (sj >= S) sj = 0u;
+                        uint32_t pid =
+                            (S == 2u) ? (si_cl + sj) : xrd_pair_idx(si_cl, sj, S);
+                        uint64_t *hp = h + (size_t)pid * stride;
+                        hp[m] += (uint64_t)(MAT_XRD_WSCALE - w1);
+                        hp[m + 1u] += (uint64_t)w1;
+                    }
+                }
+            }
             for (; j < N; j++) {
                 float dx = xi - c->pos[(size_t)j * 3u + 0u];
                 float dy = yi - c->pos[(size_t)j * 3u + 1u];
@@ -3544,7 +3595,10 @@ static void xrd_hist_worker(void *arg, uint32_t idx, uint32_t chunks)
                     uint32_t w1 =
                         (uint32_t)(frac * (float)MAT_XRD_WSCALE + 0.5f);
                     if (w1 > MAT_XRD_WSCALE) w1 = MAT_XRD_WSCALE;
-                    uint32_t pid = xrd_pair_idx(si, c->species[j], S);
+                    uint32_t sj = c->species[j];
+                    if (sj >= S) sj = 0u;
+                    uint32_t pid =
+                        (S == 2u) ? (si_cl + sj) : xrd_pair_idx(si_cl, sj, S);
                     uint64_t *hp = h + (size_t)pid * stride;
                     hp[m] += (uint64_t)(MAT_XRD_WSCALE - w1);
                     hp[m + 1u] += (uint64_t)w1;

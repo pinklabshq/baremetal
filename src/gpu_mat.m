@@ -27,6 +27,11 @@ HIDDEN bm_status bm_mat_cpu_ch_range(const bm_mat_ch_desc *desc,
 HIDDEN bm_status bm_mat_validate_homog(const bm_mat_homog_desc *desc,
                                        const float *lam, const float *mu,
                                        float *lam0_out, float *mu0_out);
+HIDDEN bm_status bm_mat_validate_cp_range(const bm_mat_cp_desc *desc,
+                                          const float *r_in, const float *g_in,
+                                          const float *stress_in,
+                                          const float *vel_grad, uint32_t b_lo,
+                                          uint32_t b_hi, uint32_t threads);
 HIDDEN bm_status bm_mat_validate_cp(const bm_mat_cp_desc *desc,
                                     const float *r_in, const float *g_in,
                                     const float *stress_in,
@@ -100,11 +105,11 @@ HIDDEN bm_status bm_mat_cpu_xrd_hist_to_iq(
 
 #define MAT_HETERO_RATE_WEIGHT 0.40
 #define MAT_HETERO_SNAP_RATIO 1.35
-#define MAT_HETERO_OH_CAP_NS 200000ull
+#define MAT_HETERO_OH_CAP_NS 40000ull
 #define MAT_HETERO_MIN_FRAC 0.08
 #define MAT_HETERO_MAX_FRAC 0.992
 #define MAT_HETERO_HYSTERESIS 0.015
-#define MAT_HETERO_INIT_FRAC 0.78
+#define MAT_HETERO_INIT_FRAC 0.85
 #define MAT_HETERO_RECAL_CALLS 64u
 #define MAT_HETERO_PROBE_SHIFT_MAX 6u
 #define MAT_HETERO_WALL_CREEP 1.03
@@ -2100,6 +2105,7 @@ static NSString *mat_msl_part4(void)
         "    device atomic_uint *st [[buffer(8)]],\n"
         "    constant CpP &P [[buffer(9)]],\n"
         "    uint gid [[thread_position_in_grid]]) {\n"
+        "    if ((atomic_load_explicit(st, memory_order_relaxed) & (MAT_ST_NONFIN | MAT_ST_RANGE)) != 0u) return;\n"
         "    uint b = P.b_lo + gid;\n"
         "    if (b >= P.b_hi) return;\n"
         "    const float inv_s6 = 0.40824829046386301636f;\n"
@@ -2774,8 +2780,8 @@ static NSString *mat_msl_part5(void)
         "    uint strips[2] = {s0, s1};\n"
         "    uint n_do = (s0 == s1) ? 1u : 2u;\n"
         "    for (uint sp_i = 0u; sp_i < n_do; sp_i++) {\n"
-        "        uint r_base = P.row_lo + strips[sp_i] * 64u;\n"
-        "        uint i_loc = tid & 63u, sub_t = tid >> 6u; // 4 threads per row i\n"
+        "        uint r_base = P.row_lo + strips[sp_i] * 32u;\n"
+        "        uint i_loc = tid & 31u, sub_t = tid >> 5u; // 8 threads per row i\n"
         "        uint i = r_base + i_loc;\n"
         "        bool valid_i = (i < P.row_hi && i + 1u < N);\n"
         "        float xi = 0.0f, yi = 0.0f, zi = 0.0f;\n"
@@ -2796,7 +2802,7 @@ static NSString *mat_msl_part5(void)
         "            if (valid_i) {\n"
         "                uint cnt = min(64u, N - t0);\n"
         "                uint k_start = (i + 1u > t0) ? (i + 1u - t0) : 0u;\n"
-        "                for (uint k = k_start + sub_t; k < cnt; k += 4u) {\n"
+        "                for (uint k = k_start + sub_t; k < cnt; k += 8u) {\n"
         "                    float4 pj = sh_j[k];\n"
         "                    float dx = xi - pj.x, dy = yi - pj.y, dz = zi - pj.z;\n"
         "                    float r2 = fma(dx, dx, fma(dy, dy, dz * dz));\n"
@@ -2807,7 +2813,9 @@ static NSString *mat_msl_part5(void)
         "                        if (m >= nb) { m = nb - 1u; frac = 1.0f; } else frac = u - float(m);\n"
         "                        uint w1 = min(uint(frac * float(MAT_XRD_WSCALE) + 0.5f), MAT_XRD_WSCALE);\n"
         "                        uint w0 = MAT_XRD_WSCALE - w1;\n"
-        "                        uint base_b = (S == 1u) ? 0u : (xrd_pair_id(si, as_type<uint>(pj.w), S) * stride);\n"
+        "                        uint sj = as_type<uint>(pj.w);\n"
+        "                        uint pid = (S == 1u) ? 0u : ((S == 2u) ? (si + sj) : xrd_pair_id(si, sj, S));\n"
+        "                        uint base_b = pid * stride;\n"
         "                        if (w0 != 0u) atomic_fetch_add_explicit(&sm_h[base_b + m], w0, memory_order_relaxed);\n"
         "                        if (w1 != 0u) atomic_fetch_add_explicit(&sm_h[base_b + m + 1u], w1, memory_order_relaxed);\n"
         "                    }\n"
@@ -2839,8 +2847,8 @@ static NSString *mat_msl_part5(void)
         "    uint s0 = tgid, s1 = (P.n_strips - 1u) - tgid;\n"
         "    uint strips[2] = {s0, s1}, n_do = (s0 == s1) ? 1u : 2u;\n"
         "    for (uint sp_i = 0u; sp_i < n_do; sp_i++) {\n"
-        "        uint r_base = P.row_lo + strips[sp_i] * 64u;\n"
-        "        uint i_loc = tid & 63u, sub_t = tid >> 6u;\n"
+        "        uint r_base = P.row_lo + strips[sp_i] * 32u;\n"
+        "        uint i_loc = tid & 31u, sub_t = tid >> 5u;\n"
         "        uint i = r_base + i_loc;\n"
         "        bool valid_i = (i < P.row_hi && i + 1u < N);\n"
         "        float xi = 0.0f, yi = 0.0f, zi = 0.0f; uint si = 0u;\n"
@@ -2860,7 +2868,7 @@ static NSString *mat_msl_part5(void)
         "            if (valid_i) {\n"
         "                uint cnt = min(64u, N - t0);\n"
         "                uint k_start = (i + 1u > t0) ? (i + 1u - t0) : 0u;\n"
-        "                for (uint k = k_start + sub_t; k < cnt; k += 4u) {\n"
+        "                for (uint k = k_start + sub_t; k < cnt; k += 8u) {\n"
         "                    float4 pj = sh_j[k];\n"
         "                    float dx = xi - pj.x, dy = yi - pj.y, dz = zi - pj.z;\n"
         "                    float r2 = fma(dx, dx, fma(dy, dy, dz * dz));\n"
@@ -3165,7 +3173,8 @@ enum {
     MSC_S_6 = 8,
     MSC_S_7 = 9,
     MSC_S_8 = 10,
-    MSC_S_COUNT = 11,
+    MSC_S_9 = 11,
+    MSC_S_COUNT = 12,
     MSC_P_0 = 0,
     MSC_P_1 = 1,
     MSC_P_2 = 2,
@@ -3331,9 +3340,9 @@ static const double k_mat_init_frac[MAT_OP_COUNT] = {
     0.75, // MAT_OP_CH
     0.85, // MAT_OP_AC
     0.85, // MAT_OP_HOMOG
-    0.78, // MAT_OP_CP
-    0.80, // MAT_OP_EAM
-    0.82, // MAT_OP_XRD
+    0.92, // MAT_OP_CP
+    0.88, // MAT_OP_EAM
+    0.92, // MAT_OP_XRD
 };
 
 static inline double hetero_init_frac(uint32_t op)
@@ -5449,12 +5458,6 @@ bm_status bm_gpu_mat_crystal_plast_f32(
         const uint32_t nt = resolve_threads(params, (uint64_t)work * 128ull);
 
         if (eff == BM_MAT_HETERO) {
-            st = bm_mat_validate_cp(desc, (const float *)ri_b.contents,
-                                    (const float *)gi_b.contents,
-                                    si_b ? (const float *)si_b.contents : NULL,
-                                    (const float *)vg_b.contents, nt);
-            if (st != BM_OK) return st;
-
             pthread_mutex_lock(&ctx->lock);
             double frac = 0.0;
             const int path = hetero_select_path(ctx, MAT_OP_CP, hkey, &frac);
@@ -5463,14 +5466,21 @@ bm_status bm_gpu_mat_crystal_plast_f32(
             if (path == 1) {
                 pthread_mutex_unlock(&ctx->lock);
                 uint64_t t0 = bm_cpu_now_ns();
-                st = bm_mat_cpu_cp_range(
+                st = bm_mat_validate_cp(
                     desc, (const float *)ri_b.contents,
                     (const float *)gi_b.contents,
                     si_b ? (const float *)si_b.contents : NULL,
-                    (const float *)vg_b.contents, 0u, desc->n_grains,
-                    (float *)ro_b.contents, (float *)go_b.contents,
-                    (float *)so_b.contents,
-                    dp_b ? (float *)dp_b.contents : NULL, nt);
+                    (const float *)vg_b.contents, nt);
+                if (st == BM_OK) {
+                    st = bm_mat_cpu_cp_range(
+                        desc, (const float *)ri_b.contents,
+                        (const float *)gi_b.contents,
+                        si_b ? (const float *)si_b.contents : NULL,
+                        (const float *)vg_b.contents, 0u, desc->n_grains,
+                        (float *)ro_b.contents, (float *)go_b.contents,
+                        (float *)so_b.contents,
+                        dp_b ? (float *)dp_b.contents : NULL, nt);
+                }
                 uint64_t cns = bm_cpu_now_ns() - t0;
                 pthread_mutex_lock(&ctx->lock);
                 if (st == BM_OK) {
@@ -5501,7 +5511,7 @@ bm_status bm_gpu_mat_crystal_plast_f32(
                 return BM_ERR_METAL;
             }
             const uint32_t g_hi = (split == 0u) ? desc->n_grains : split;
-            cp_encode_core(enc, ctx->cache, &sb, desc, 0, 0u, g_hi, ri_b, 0u,
+            cp_encode_core(enc, ctx->cache, &sb, desc, 1, 0u, g_hi, ri_b, 0u,
                            gi_b, 0u, si_b, 0u, vg_b, 0u, ro_b, 0u, go_b, 0u,
                            so_b, 0u, dp_b, 0u, nil, 0u);
             [enc endEncoding];
@@ -5516,14 +5526,21 @@ bm_status bm_gpu_mat_crystal_plast_f32(
             bm_status cst = BM_OK;
             if (g_hi < desc->n_grains) {
                 uint64_t tc0 = bm_cpu_now_ns();
-                cst = bm_mat_cpu_cp_range(
+                cst = bm_mat_validate_cp_range(
                     desc, (const float *)ri_b.contents,
                     (const float *)gi_b.contents,
                     si_b ? (const float *)si_b.contents : NULL,
-                    (const float *)vg_b.contents, g_hi, desc->n_grains,
-                    (float *)ro_b.contents, (float *)go_b.contents,
-                    (float *)so_b.contents,
-                    dp_b ? (float *)dp_b.contents : NULL, nt);
+                    (const float *)vg_b.contents, g_hi, desc->n_grains, nt);
+                if (cst == BM_OK) {
+                    cst = bm_mat_cpu_cp_range(
+                        desc, (const float *)ri_b.contents,
+                        (const float *)gi_b.contents,
+                        si_b ? (const float *)si_b.contents : NULL,
+                        (const float *)vg_b.contents, g_hi, desc->n_grains,
+                        (float *)ro_b.contents, (float *)go_b.contents,
+                        (float *)so_b.contents,
+                        dp_b ? (float *)dp_b.contents : NULL, nt);
+                }
                 cns = bm_cpu_now_ns() - tc0;
             }
             double gns = 0.0;
@@ -5654,7 +5671,7 @@ static int eam_prep_scratch(BmMatScratch *sc, id<MTLDevice> dev,
             return 0;
         }
     } else {
-        if (!scratch_add(&tot, n16_b)) return 0;
+        if (!scratch_add(&tot, n16_b) || !scratch_add(&tot, n4_b)) return 0;
     }
     out->st_buf = ensure_sh(sc, dev, MSC_S_STATUS, 64ull);
     out->dummy = ensure_sh(sc, dev, MSC_S_DUMMY, 64ull);
@@ -5668,7 +5685,7 @@ static int eam_prep_scratch(BmMatScratch *sc, id<MTLDevice> dev,
         out->spos = ensure_sh(sc, dev, MSC_S_6, n16_b);
         out->sFi = ensure_sh(sc, dev, MSC_S_7, n4_b);
         out->sfe = ensure_sh(sc, dev, MSC_S_8, n16_b);
-        out->sorig = out->dummy;
+        out->sorig = ensure_sh(sc, dev, MSC_S_9, n4_b);
         out->scell = out->dummy;
         out->counts = out->dummy;
         out->offsets = out->dummy;
@@ -6037,12 +6054,6 @@ bm_status bm_gpu_mat_eam_f32(bm_gpu_mat *ctx, const bm_mat_eam_desc *desc,
         const uint32_t nt = resolve_threads(params, N * 256ull);
 
         if (eff == BM_MAT_HETERO) {
-            st = bm_mat_validate_eam(desc, (const float *)pos_b.contents,
-                                     (const float *)phi_b.contents,
-                                     (const float *)rho_b.contents,
-                                     (const float *)emb_b.contents);
-            if (st != BM_OK) return st;
-
             pthread_mutex_lock(&ctx->lock);
             double frac = 0.0;
             const int path = hetero_select_path(ctx, MAT_OP_EAM, hkey, &frac);
@@ -6113,6 +6124,15 @@ bm_status bm_gpu_mat_eam_f32(bm_gpu_mat *ctx, const bm_mat_eam_desc *desc,
             }
 
             // Concurrent 2-pass split on 128B-disjoint sorted atom indices.
+            const uint64_t tw0 = bm_cpu_now_ns();
+            st = bm_mat_validate_eam(desc, (const float *)pos_b.contents,
+                                     (const float *)phi_b.contents,
+                                     (const float *)rho_b.contents,
+                                     (const float *)emb_b.contents);
+            if (st != BM_OK) {
+                pthread_mutex_unlock(&ctx->lock);
+                return st;
+            }
             eam_sc_b sb;
             uint32_t nx = 1u, ny = 1u, nz = 1u;
             if (!eam_prep_scratch(ctx->sync_sc, ctx->dev, desc, 1, &nx, &ny,
@@ -6120,11 +6140,7 @@ bm_status bm_gpu_mat_eam_f32(bm_gpu_mat *ctx, const bm_mat_eam_desc *desc,
                 pthread_mutex_unlock(&ctx->lock);
                 return BM_ERR_MEMORY;
             }
-            uint32_t *sorig = (uint32_t *)malloc((size_t)N * sizeof(uint32_t));
-            if (sorig == NULL) {
-                pthread_mutex_unlock(&ctx->lock);
-                return BM_ERR_MEMORY;
-            }
+            uint32_t *sorig = (uint32_t *)sb.sorig.contents;
             bm_mat_eam_build_spline((const float *)phi_b.contents, desc->n_r, 1,
                                     (float *)sb.phi_c.contents);
             bm_mat_eam_build_spline((const float *)rho_b.contents, desc->n_r, 1,
@@ -6136,12 +6152,10 @@ bm_status bm_gpu_mat_eam_f32(bm_gpu_mat *ctx, const bm_mat_eam_desc *desc,
                 desc->box_y, desc->box_z, nx, ny, nz, (float *)sb.spos.contents,
                 sorig, (uint32_t *)sb.cstart.contents);
             if (st != BM_OK) {
-                free(sorig);
                 pthread_mutex_unlock(&ctx->lock);
                 return st;
             }
 
-            const uint64_t tw0 = bm_cpu_now_ns();
             const int want_v = (vo_b != nil || info != NULL);
             mat_eam_p p;
             eam_fill_params(desc, nx, ny, nz, 0u, split, 1, want_v, 0, &p);
@@ -6151,7 +6165,6 @@ bm_status bm_gpu_mat_eam_f32(bm_gpu_mat *ctx, const bm_mat_eam_desc *desc,
             id<MTLComputeCommandEncoder> e1 =
                 cb1 ? [cb1 computeCommandEncoder] : nil;
             if (e1 == nil) {
-                free(sorig);
                 pthread_mutex_unlock(&ctx->lock);
                 return BM_ERR_METAL;
             }
@@ -6202,7 +6215,6 @@ bm_status bm_gpu_mat_eam_f32(bm_gpu_mat *ctx, const bm_mat_eam_desc *desc,
             if (gst1 == BM_OK) gst1 = flags_status(fl1);
             st = merge_err(gst1, cst1);
             if (st != BM_OK) {
-                free(sorig);
                 pthread_mutex_unlock(&ctx->lock);
                 return st;
             }
@@ -6212,7 +6224,6 @@ bm_status bm_gpu_mat_eam_f32(bm_gpu_mat *ctx, const bm_mat_eam_desc *desc,
             id<MTLComputeCommandEncoder> e2 =
                 cb2 ? [cb2 computeCommandEncoder] : nil;
             if (e2 == nil) {
-                free(sorig);
                 pthread_mutex_unlock(&ctx->lock);
                 return BM_ERR_METAL;
             }
@@ -6297,7 +6308,6 @@ bm_status bm_gpu_mat_eam_f32(bm_gpu_mat *ctx, const bm_mat_eam_desc *desc,
                 }
             }
             const uint64_t wns = bm_cpu_now_ns() - tw0;
-            free(sorig);
             if (st == BM_OK) {
                 hetero_record_split(ctx, MAT_OP_EAM, hkey, work,
                                     (double)split / (double)N,
@@ -6420,7 +6430,7 @@ static void xrd_fill_params(const bm_mat_xrd_desc *d, uint32_t q_lo,
     p->q_hi = q_hi;
     p->row_lo = row_lo;
     p->row_hi = row_hi;
-    p->n_strips = row_hi > row_lo ? div_up_u32(row_hi - row_lo, 64u) : 0u;
+    p->n_strips = row_hi > row_lo ? div_up_u32(row_hi - row_lo, 32u) : 0u;
     p->has_sp = has_sp ? 1u : 0u;
     p->r_max = d->r_max;
     p->inv_dr = d->r_max > 0.0f ? ((float)nb / d->r_max) : 0.0f;
@@ -6699,12 +6709,6 @@ bm_status bm_gpu_mat_debye_xrd_f32(bm_gpu_mat *ctx, const bm_mat_xrd_desc *desc,
             resolve_threads(params, (uint64_t)desc->n_atoms * desc->n_atoms);
 
         if (eff == BM_MAT_HETERO) {
-            st = bm_mat_validate_xrd(
-                desc, (const float *)pos_b.contents,
-                sp_b ? (const uint32_t *)sp_b.contents : NULL,
-                (const float *)ff_b.contents, (const float *)qv_b.contents);
-            if (st != BM_OK) return st;
-
             pthread_mutex_lock(&ctx->lock);
             double frac = 0.0;
             const int path = hetero_select_path(ctx, MAT_OP_XRD, hkey, &frac);
@@ -6739,7 +6743,7 @@ bm_status bm_gpu_mat_debye_xrd_f32(bm_gpu_mat *ctx, const bm_mat_xrd_desc *desc,
                     pthread_mutex_unlock(&ctx->lock);
                     return BM_ERR_METAL;
                 }
-                xrd_encode_core(enc, ctx->cache, &sb, desc, 0, 0u, desc->n_q,
+                xrd_encode_core(enc, ctx->cache, &sb, desc, 1, 0u, desc->n_q,
                                 0u, desc->n_atoms, 1, pos_b, 0u, sp_b, 0u, ff_b,
                                 0u, qv_b, 0u, out_b, 0u, nil, 0u);
                 [enc endEncoding];
@@ -6761,6 +6765,14 @@ bm_status bm_gpu_mat_debye_xrd_f32(bm_gpu_mat *ctx, const bm_mat_xrd_desc *desc,
             }
 
             if (desc->method == BM_MAT_XRD_DIRECT) {
+                st = bm_mat_validate_xrd(
+                    desc, (const float *)pos_b.contents,
+                    sp_b ? (const uint32_t *)sp_b.contents : NULL,
+                    (const float *)ff_b.contents, (const float *)qv_b.contents);
+                if (st != BM_OK) {
+                    pthread_mutex_unlock(&ctx->lock);
+                    return st;
+                }
                 const uint32_t q_split =
                     (uint32_t)choose_gpu_items(desc->n_q, frac, 32ull);
                 const uint32_t gq = q_split == 0u ? desc->n_q : q_split;
@@ -6843,11 +6855,11 @@ bm_status bm_gpu_mat_debye_xrd_f32(bm_gpu_mat *ctx, const bm_mat_xrd_desc *desc,
             if (cf < 0.01) cf = 0.01;
             if (cf > 0.99) cf = 0.99;
             uint32_t r_split =
-                (uint32_t)floor((double)N * (1.0 - sqrt(1.0 - cf)) / 64.0 +
+                (uint32_t)floor((double)N * (1.0 - sqrt(1.0 - cf)) / 32.0 +
                                 0.5) *
-                64u;
-            if (r_split < 64u) r_split = 64u;
-            if (r_split + 64u > N) r_split = ((N - 1u) / 64u) * 64u;
+                32u;
+            if (r_split < 32u) r_split = 32u;
+            if (r_split + 32u > N) r_split = ((N - 1u) / 32u) * 32u;
             if (r_split == 0u || r_split >= N) r_split = N / 2u;
 
             const uint32_t nb = desc->n_bins == 0u ? 4096u : desc->n_bins;
@@ -6873,7 +6885,7 @@ bm_status bm_gpu_mat_debye_xrd_f32(bm_gpu_mat *ctx, const bm_mat_xrd_desc *desc,
                 pthread_mutex_unlock(&ctx->lock);
                 return BM_ERR_METAL;
             }
-            xrd_encode_core(enc, ctx->cache, &sb, desc, 0, 0u, desc->n_q, 0u,
+            xrd_encode_core(enc, ctx->cache, &sb, desc, 1, 0u, desc->n_q, 0u,
                             r_split, 0, pos_b, 0u, sp_b, 0u, ff_b, 0u, qv_b, 0u,
                             out_b, 0u, nil, 0u);
             [enc endEncoding];
