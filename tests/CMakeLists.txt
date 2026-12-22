@@ -336,7 +336,8 @@ if(NOT CMAKE_C_FLAGS MATCHES "-fsanitize" AND NOT BM_SANITIZE)
             $<TARGET_FILE:test_poly> $<TARGET_FILE:test_cad>
             $<TARGET_FILE:test_mol> $<TARGET_FILE:test_nufft>
             $<TARGET_FILE:test_eda> $<TARGET_FILE:test_tda>
-            $<TARGET_FILE:test_phylo> $<TARGET_FILE:test_terrain>)
+            $<TARGET_FILE:test_phylo> $<TARGET_FILE:test_terrain>
+            $<TARGET_FILE:test_power>)
   set_tests_properties(sme_streaming_only PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 # The listings under tests/sme say the check itself works: it must reject SVE
@@ -2436,3 +2437,21 @@ target_link_libraries(test_terrain PRIVATE
   "-framework Foundation")
 add_test(NAME terrain_hw COMMAND test_terrain hw)
 set_tests_properties(terrain_hw PROPERTIES LABELS hw TIMEOUT 600)
+
+# test_power checks the bulk electric power systems and transmission grid
+# simulation engine: descriptor/buffer validation with NONFINITE > RANGE
+# priority, lossless 2-bus power-angle and off-nominal phase-shifting
+# transformer Kirchhoff proofs, IEEE 5/14/30/57/118/300-bus NR and Stott-Alsac
+# FDLF (XB/BX) AC power flow with quadratic NR convergence and PV-to-PQ Q-limit
+# switching, exact refactorized N-1 contingency parity and bridge-line
+# islanding detection, DC-OPF KKT optimality + equal-marginal-cost merit order
+# + congested 3-bus analytical LMP proof, SMIB equal-area criterion and
+# undamped multi-machine Hamiltonian energy conservation, bolted 3-phase and
+# SLG Fortescue short-circuit parity, extreme 1e-12..1e12 scaling, 1T == 10T
+# parity, and 4-thread CPU TSan stress (non-hw).
+bm_add_test(test_power SOURCES test_power.m)
+target_compile_options(test_power PRIVATE
+  $<$<COMPILE_LANGUAGE:OBJC>:-fobjc-arc>)
+target_link_libraries(test_power PRIVATE
+  "-framework Metal"
+  "-framework Foundation")
