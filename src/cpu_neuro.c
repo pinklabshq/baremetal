@@ -1257,6 +1257,39 @@ bm_status bm_cpu_neuro_snn_step_f32(
 // Pillar 2: Batched Branched-Tree Hines Dendritic Cable Solver (4-Wide NEON)
 // ---------------------------------------------------------------------------
 
+typedef struct hines_val_ctx {
+    const float *g_ax, *c_m, *g_l, *e_l, *v_init, *g_syn, *e_syn, *i_inj;
+    size_t bc;
+    _Atomic int err;
+} hines_val_ctx;
+
+static void hines_val_worker(void *arg, uint32_t idx, uint32_t chunks)
+{
+    hines_val_ctx *c = (hines_val_ctx *)arg;
+    const size_t a = ((uint64_t)c->bc * idx) / chunks;
+    const size_t b = ((uint64_t)c->bc * (idx + 1u)) / chunks;
+    int nf = 0, rng = 0;
+    const int hgs = (c->g_syn != NULL), hinj = (c->i_inj != NULL);
+    for (size_t k = a; k < b; k++) {
+        const float ga = c->g_ax[k], cm = c->c_m[k], gl = c->g_l[k];
+        const float el = c->e_l[k], vv = c->v_init[k];
+        if (!isfinite(ga) || !isfinite(cm) || !isfinite(gl) || !isfinite(el) ||
+            !isfinite(vv)) {
+            nf = 1;
+        } else if (ga < 0.0f || !(cm > 0.0f) || gl < 0.0f) {
+            rng = 1;
+        }
+        if (hgs) {
+            const float gs = c->g_syn[k], es = c->e_syn[k];
+            if (!isfinite(gs) || !isfinite(es)) nf = 1;
+            else if (gs < 0.0f) rng = 1;
+        }
+        if (hinj && !isfinite(c->i_inj[k])) nf = 1;
+    }
+    if (nf) atomic_record_err(&c->err, BM_ERR_NONFINITE);
+    else if (rng) atomic_record_err(&c->err, BM_ERR_RANGE);
+}
+
 HIDDEN bm_status bm_neuro_validate_hines(
     const bm_neuro_hines_desc *desc, const int32_t *parent, const float *g_ax,
     const float *c_m, const float *g_l, const float *e_l, const float *g_syn,
@@ -1266,23 +1299,23 @@ HIDDEN bm_status bm_neuro_validate_hines(
     const uint32_t B = desc->n_trees;
     const uint32_t C = desc->n_compartments;
     const size_t bc = (size_t)B * C;
-    bm_status err = BM_OK;
 
-    const float *arrs[8] = {g_ax, c_m, g_l, e_l, v_init, g_syn, e_syn, i_inj};
-    err = merge_err(err, scan_arrays_nonfin_parallel(arrs, 8u, bc, threads));
+    hines_val_ctx ctx = {g_ax, c_m, g_l, e_l, v_init, g_syn, e_syn, i_inj, bc, 0};
+    if (threads <= 1u || bc < 4096u) {
+        hines_val_worker(&ctx, 0u, 1u);
+    } else {
+        uint32_t chunks = threads * 2u;
+        if (chunks > BM_POOL_MAX_CHUNKS) chunks = BM_POOL_MAX_CHUNKS;
+        bm_pool_run(hines_val_worker, &ctx, threads, chunks);
+    }
+    bm_status err = (bm_status)atomic_load_explicit(&ctx.err, memory_order_relaxed);
     if (err == BM_ERR_NONFINITE) return BM_ERR_NONFINITE;
 
     if (parent[0] != -1) return BM_ERR_RANGE;
     for (uint32_t i = 1u; i < C; i++) {
         if (parent[i] < 0 || (uint32_t)parent[i] >= i) return BM_ERR_RANGE;
     }
-    for (size_t k = 0u; k < bc; k++) {
-        if (g_ax[k] < 0.0f || !(c_m[k] > 0.0f) || g_l[k] < 0.0f) {
-            return BM_ERR_RANGE;
-        }
-        if (g_syn != NULL && g_syn[k] < 0.0f) return BM_ERR_RANGE;
-    }
-    return BM_OK;
+    return err;
 }
 
 typedef struct hines_range_ctx {
@@ -1395,13 +1428,18 @@ static void hines_solve_4_trees(const hines_range_ctx *c, uint32_t b0,
                                              vld1q_f32(rr + si));
             vst1q_f32(rr + sp, rp);
         }
-        // Root-to-leaf back-substitution.
+        // Root-to-leaf back-substitution fused with V update (BE: V = sol; CN: V = 2*sol - V).
         {
             const float32x4_t r0 = vld1q_f32(rr);
             const float32x4_t sol0 =
                 use_fast_inv ? vmulq_f32(r0, vld1q_f32(id))
                              : vdivq_f32(r0, vld1q_f32(dd));
             vst1q_f32(rr, sol0);
+            if (is_cn) {
+                vst1q_f32(vv, vsubq_f32(vmulq_f32(v_two, sol0), vld1q_f32(vv)));
+            } else {
+                vst1q_f32(vv, sol0);
+            }
         }
         for (uint32_t i = 1u; i < C; i++) {
             const size_t si = (size_t)i * 4u;
@@ -1413,18 +1451,12 @@ static void hines_solve_4_trees(const hines_range_ctx *c, uint32_t b0,
                 use_fast_inv ? vmulq_f32(num, vld1q_f32(id + si))
                              : vdivq_f32(num, vld1q_f32(dd + si));
             vst1q_f32(rr + si, sol);
-        }
-        // Update V (BE: V = sol; CN: V = 2 * sol - V).
-        if (is_cn) {
-            for (uint32_t i = 0u; i < C; i++) {
-                const size_t s = (size_t)i * 4u;
-                const float32x4_t vnew =
-                    vfmsq_f32(vmulq_f32(v_two, vld1q_f32(rr + s)),
-                              vdupq_n_f32(1.0f), vld1q_f32(vv + s));
-                vst1q_f32(vv + s, vnew);
+            if (is_cn) {
+                vst1q_f32(vv + si,
+                          vsubq_f32(vmulq_f32(v_two, sol), vld1q_f32(vv + si)));
+            } else {
+                vst1q_f32(vv + si, sol);
             }
-        } else {
-            memcpy(vv, rr, (size_t)C * 4u * sizeof(float));
         }
         if (c->v_traj_out != NULL) {
             for (uint32_t k = 0u; k < cnt; k++) {
@@ -1561,6 +1593,35 @@ bm_status bm_cpu_neuro_hines_f32(
 // Pillar 3: Pair-Based STDP & Tsodyks-Markram Synaptic Plasticity (CPU NEON)
 // ---------------------------------------------------------------------------
 
+typedef struct stdp_val_ctx {
+    const uint32_t *col_idx;
+    const float *w_in, *tm_u_in, *tm_x_in;
+    uint32_t N, E;
+    int do_tm;
+    _Atomic int err;
+} stdp_val_ctx;
+
+static void stdp_val_worker(void *arg, uint32_t idx, uint32_t chunks)
+{
+    stdp_val_ctx *c = (stdp_val_ctx *)arg;
+    const uint32_t a = (uint32_t)(((uint64_t)c->E * idx) / chunks);
+    const uint32_t b = (uint32_t)(((uint64_t)c->E * (idx + 1u)) / chunks);
+    const uint32_t N = c->N;
+    const int do_tm = c->do_tm;
+    int nf = 0, rng = 0;
+    for (uint32_t e = a; e < b; e++) {
+        if (!isfinite(c->w_in[e])) nf = 1;
+        if (c->col_idx[e] >= N) rng = 1;
+        if (do_tm) {
+            const float u = c->tm_u_in[e], x = c->tm_x_in[e];
+            if (!isfinite(u) || !isfinite(x)) nf = 1;
+            else if (u < 0.0f || u > 1.0f || x < 0.0f || x > 1.0f) rng = 1;
+        }
+    }
+    if (nf) atomic_record_err(&c->err, BM_ERR_NONFINITE);
+    else if (rng) atomic_record_err(&c->err, BM_ERR_RANGE);
+}
+
 HIDDEN bm_status bm_neuro_validate_stdp(
     const bm_neuro_stdp_desc *desc, const uint32_t *row_ptr,
     const uint32_t *col_idx, const float *weight_in, const float *tm_u_in,
@@ -1574,9 +1635,16 @@ HIDDEN bm_status bm_neuro_validate_stdp(
 
     const float *na[2] = {x_pre_in, y_post_in};
     err = merge_err(err, scan_arrays_nonfin_parallel(na, 2u, N, threads));
-    const float *ea[3] = {weight_in, do_tm ? tm_u_in : NULL,
-                          do_tm ? tm_x_in : NULL};
-    err = merge_err(err, scan_arrays_nonfin_parallel(ea, 3u, E, threads));
+
+    stdp_val_ctx ctx = {col_idx, weight_in, tm_u_in, tm_x_in, N, E, do_tm, 0};
+    if (threads <= 1u || E < 8192u) {
+        stdp_val_worker(&ctx, 0u, 1u);
+    } else {
+        uint32_t chunks = threads * 2u;
+        if (chunks > BM_POOL_MAX_CHUNKS) chunks = BM_POOL_MAX_CHUNKS;
+        bm_pool_run(stdp_val_worker, &ctx, threads, chunks);
+    }
+    err = merge_err(err, (bm_status)atomic_load_explicit(&ctx.err, memory_order_relaxed));
     if (err == BM_ERR_NONFINITE) return BM_ERR_NONFINITE;
 
     if (row_ptr[0] != 0u || row_ptr[N] != E) return BM_ERR_RANGE;
@@ -1584,16 +1652,7 @@ HIDDEN bm_status bm_neuro_validate_stdp(
         if (row_ptr[i] > row_ptr[i + 1u]) return BM_ERR_RANGE;
         if (x_pre_in[i] < 0.0f || y_post_in[i] < 0.0f) return BM_ERR_RANGE;
     }
-    for (uint32_t e = 0u; e < E; e++) {
-        if (col_idx[e] >= N) return BM_ERR_RANGE;
-        if (do_tm) {
-            if (tm_u_in[e] < 0.0f || tm_u_in[e] > 1.0f || tm_x_in[e] < 0.0f ||
-                tm_x_in[e] > 1.0f) {
-                return BM_ERR_RANGE;
-            }
-        }
-    }
-    return BM_OK;
+    return err;
 }
 
 typedef struct stdp_trace_ctx {
@@ -1976,23 +2035,17 @@ bm_status bm_cpu_neuro_stdp_f32(
 // Pillar 4: Multi-Channel Neural Probe Spike Template Matching (CPU SME2/NEON)
 // ---------------------------------------------------------------------------
 
-HIDDEN bm_status bm_neuro_validate_spike_match(
-    const bm_neuro_spike_match_desc *desc, const float *recording,
-    const float *templates, float *tpl_norms_out, uint32_t threads)
+HIDDEN bm_status bm_neuro_validate_templates_cpu(
+    const bm_neuro_spike_match_desc *desc, const float *templates,
+    float *tpl_norms_out, uint32_t threads)
 {
     const uint32_t C = desc->n_channels;
-    const uint32_t T = desc->n_samples;
     const uint32_t K = desc->n_templates;
     const uint32_t W = desc->width;
-    const size_t ct = (size_t)C * T;
     const size_t cw = (size_t)C * W;
     const size_t kcw = (size_t)K * cw;
-    bm_status err = BM_OK;
-
-    const float *ra[1] = {recording};
     const float *ta[1] = {templates};
-    err = merge_err(err, scan_arrays_nonfin_parallel(ra, 1u, ct, threads));
-    err = merge_err(err, scan_arrays_nonfin_parallel(ta, 1u, kcw, threads));
+    bm_status err = scan_arrays_nonfin_parallel(ta, 1u, kcw, threads);
     if (err == BM_ERR_NONFINITE) return BM_ERR_NONFINITE;
 
     const int do_norm = (desc->flags & BM_NEURO_MATCH_NORMALIZE) != 0u;
@@ -2005,7 +2058,263 @@ HIDDEN bm_status bm_neuro_validate_spike_match(
     return err;
 }
 
-// Computes score_out[t * K + k] for t in [t_lo, t_hi).
+HIDDEN bm_status bm_neuro_validate_spike_match(
+    const bm_neuro_spike_match_desc *desc, const float *recording,
+    const float *templates, float *tpl_norms_out, uint32_t threads)
+{
+    const uint32_t C = desc->n_channels;
+    const uint32_t T = desc->n_samples;
+    const size_t ct = (size_t)C * T;
+    bm_status err =
+        bm_neuro_validate_templates_cpu(desc, templates, tpl_norms_out, threads);
+    if (err == BM_ERR_NONFINITE) return BM_ERR_NONFINITE;
+    const float *ra[1] = {recording};
+    return merge_err(err, scan_arrays_nonfin_parallel(ra, 1u, ct, threads));
+}
+
+typedef struct trans_tile_ctx {
+    const float *src;
+    float *dst;
+    uint32_t rows, cols, src_ld, col_off;
+    float chunk_max[BM_POOL_MAX_CHUNKS];
+} trans_tile_ctx;
+
+// Cache-blocked 8x8 transpose: src[rows][src_ld] (cols starting at col_off) -> dst[cols][rows].
+static void trans_tile_worker(void *arg, uint32_t idx, uint32_t chunks)
+{
+    trans_tile_ctx *c = (trans_tile_ctx *)arg;
+    const uint32_t rows = c->rows, cols = c->cols;
+    const uint32_t sld = c->src_ld, coff = c->col_off;
+    const uint32_t j0 = (uint32_t)(((uint64_t)cols * idx) / chunks);
+    const uint32_t j1 = (uint32_t)(((uint64_t)cols * (idx + 1u)) / chunks);
+    float mx = 0.0f;
+    for (uint32_t jb = j0; jb < j1; jb += 8u) {
+        const uint32_t je = (jb + 8u < j1) ? (jb + 8u) : j1;
+        for (uint32_t ib = 0u; ib < rows; ib += 8u) {
+            const uint32_t ie = (ib + 8u < rows) ? (ib + 8u) : rows;
+            for (uint32_t i = ib; i < ie; i++) {
+                const float *sr = c->src + (size_t)i * sld + coff;
+                for (uint32_t j = jb; j < je; j++) {
+                    const float v = sr[j];
+                    const float av = fabsf(v);
+                    if (av > mx) mx = av;
+                    c->dst[(size_t)j * rows + i] = v;
+                }
+            }
+        }
+    }
+    c->chunk_max[idx] = mx;
+}
+
+static float transpose_sub_f32_parallel(const float *src, float *dst,
+                                        uint32_t rows, uint32_t cols,
+                                        uint32_t src_ld, uint32_t col_off,
+                                        uint32_t threads)
+{
+    trans_tile_ctx ctx;
+    memset(&ctx, 0, sizeof ctx);
+    ctx.src = src;
+    ctx.dst = dst;
+    ctx.rows = rows;
+    ctx.cols = cols;
+    ctx.src_ld = src_ld;
+    ctx.col_off = col_off;
+    uint32_t active = 1u;
+    if (threads <= 1u || (uint64_t)rows * cols < 16384ull) {
+        trans_tile_worker(&ctx, 0u, 1u);
+    } else {
+        active = threads * 2u;
+        if (active > BM_POOL_MAX_CHUNKS) active = BM_POOL_MAX_CHUNKS;
+        bm_pool_run(trans_tile_worker, &ctx, threads, active);
+    }
+    float mx = 0.0f;
+    for (uint32_t ch = 0u; ch < active; ch++) {
+        if (ctx.chunk_max[ch] > mx) mx = ctx.chunk_max[ch];
+    }
+    return mx;
+}
+
+typedef struct sm_rec_scan_ctx {
+    const float *rec;
+    uint32_t C, T, t0, len;
+    _Atomic int has_nf;
+} sm_rec_scan_ctx;
+
+static void sm_rec_scan_worker(void *arg, uint32_t idx, uint32_t chunks)
+{
+    sm_rec_scan_ctx *c = (sm_rec_scan_ctx *)arg;
+    const uint32_t c0 = (uint32_t)(((uint64_t)c->C * idx) / chunks);
+    const uint32_t c1 = (uint32_t)(((uint64_t)c->C * (idx + 1u)) / chunks);
+    const float32x4_t inf_v = vdupq_n_f32(INFINITY);
+    for (uint32_t ch = c0; ch < c1; ch++) {
+        if (atomic_load_explicit(&c->has_nf, memory_order_relaxed) != 0) return;
+        const float *row = c->rec + (size_t)ch * c->T + c->t0;
+        uint32_t i = 0u;
+        uint32x4_t ok = vdupq_n_u32(0xFFFFFFFFu);
+        for (; i + 4u <= c->len; i += 4u) {
+            ok = vandq_u32(ok, vcltq_f32(vabsq_f32(vld1q_f32(row + i)), inf_v));
+        }
+        if (vminvq_u32(ok) == 0u) {
+            atomic_store_explicit(&c->has_nf, 1, memory_order_relaxed);
+            return;
+        }
+        for (; i < c->len; i++) {
+            if (!isfinite(row[i])) {
+                atomic_store_explicit(&c->has_nf, 1, memory_order_relaxed);
+                return;
+            }
+        }
+    }
+}
+
+typedef struct sm_x_copy_ctx {
+    const float *rec;
+    float *x_sub;
+    uint32_t C, T, t0, win_len;
+} sm_x_copy_ctx;
+
+static void sm_x_copy_worker(void *arg, uint32_t idx, uint32_t chunks)
+{
+    sm_x_copy_ctx *c = (sm_x_copy_ctx *)arg;
+    const uint32_t c0 = (uint32_t)(((uint64_t)c->C * idx) / chunks);
+    const uint32_t c1 = (uint32_t)(((uint64_t)c->C * (idx + 1u)) / chunks);
+    const size_t bytes = (size_t)c->win_len * sizeof(float);
+    for (uint32_t ch = c0; ch < c1; ch++) {
+        memcpy(c->x_sub + (size_t)ch * c->win_len,
+               c->rec + (size_t)ch * c->T + c->t0, bytes);
+    }
+}
+
+typedef struct sm_shift_acc_ctx {
+    const float *p_sub;
+    float *acc_kt;
+    uint32_t K, w_len, tau0, tb, win_len;
+    int first_batch;
+} sm_shift_acc_ctx;
+
+static void sm_shift_acc_worker(void *arg, uint32_t idx, uint32_t chunks)
+{
+    sm_shift_acc_ctx *c = (sm_shift_acc_ctx *)arg;
+    const uint32_t K = c->K, wl = c->w_len, tau0 = c->tau0;
+    const uint32_t tb = c->tb, win_len = c->win_len;
+    const uint32_t k0 = (uint32_t)(((uint64_t)K * idx) / chunks);
+    const uint32_t k1 = (uint32_t)(((uint64_t)K * (idx + 1u)) / chunks);
+    const size_t diag_stride = (size_t)win_len + 1u;
+
+    for (uint32_t k = k0; k < k1; k++) {
+        float *dst = c->acc_kt + (size_t)k * tb;
+        const float *pbase =
+            c->p_sub + (size_t)k * wl * win_len + (size_t)tau0;
+        uint32_t j = 0u;
+        for (; j + 8u <= tb; j += 8u) {
+            float32x4_t s0 = c->first_batch ? vdupq_n_f32(0.0f) : vld1q_f32(dst + j);
+            float32x4_t s1 = c->first_batch ? vdupq_n_f32(0.0f) : vld1q_f32(dst + j + 4u);
+            const float *p = pbase + j;
+            for (uint32_t dt = 0u; dt < wl; dt++) {
+                s0 = vaddq_f32(s0, vld1q_f32(p));
+                s1 = vaddq_f32(s1, vld1q_f32(p + 4u));
+                p += diag_stride;
+            }
+            vst1q_f32(dst + j, s0);
+            vst1q_f32(dst + j + 4u, s1);
+        }
+        for (; j + 4u <= tb; j += 4u) {
+            float32x4_t s0 = c->first_batch ? vdupq_n_f32(0.0f) : vld1q_f32(dst + j);
+            const float *p = pbase + j;
+            for (uint32_t dt = 0u; dt < wl; dt++) {
+                s0 = vaddq_f32(s0, vld1q_f32(p));
+                p += diag_stride;
+            }
+            vst1q_f32(dst + j, s0);
+        }
+        for (; j < tb; j++) {
+            float s = c->first_batch ? 0.0f : dst[j];
+            const float *p = pbase + j;
+            for (uint32_t dt = 0u; dt < wl; dt++) {
+                s += *p;
+                p += diag_stride;
+            }
+            dst[j] = s;
+        }
+    }
+}
+
+typedef struct sm_store_ctx {
+    const float *acc_kt;
+    const float *norms;
+    float *score_out;
+    uint32_t K, tb, t_base;
+    int post_div;
+    _Atomic int err;
+} sm_store_ctx;
+
+static void sm_store_worker(void *arg, uint32_t idx, uint32_t chunks)
+{
+    sm_store_ctx *c = (sm_store_ctx *)arg;
+    const uint32_t K = c->K, tb = c->tb;
+    const uint32_t j0 = (uint32_t)(((uint64_t)tb * idx) / chunks);
+    const uint32_t j1 = (uint32_t)(((uint64_t)tb * (idx + 1u)) / chunks);
+    const float32x4_t inf_v = vdupq_n_f32(INFINITY);
+    int bad = 0;
+
+    uint32_t j = j0;
+    if (!c->post_div) {
+        for (; j + 4u <= j1; j += 4u) {
+            float *o0 = c->score_out + (size_t)(c->t_base + j + 0u) * K;
+            float *o1 = c->score_out + (size_t)(c->t_base + j + 1u) * K;
+            float *o2 = c->score_out + (size_t)(c->t_base + j + 2u) * K;
+            float *o3 = c->score_out + (size_t)(c->t_base + j + 3u) * K;
+            uint32_t k = 0u;
+            uint32x4_t ok = vdupq_n_u32(0xFFFFFFFFu);
+            for (; k + 4u <= K; k += 4u) {
+                const float32x4_t a0 = vld1q_f32(c->acc_kt + (size_t)(k + 0u) * tb + j);
+                const float32x4_t a1 = vld1q_f32(c->acc_kt + (size_t)(k + 1u) * tb + j);
+                const float32x4_t a2 = vld1q_f32(c->acc_kt + (size_t)(k + 2u) * tb + j);
+                const float32x4_t a3 = vld1q_f32(c->acc_kt + (size_t)(k + 3u) * tb + j);
+                const float32x4x2_t t01 = vtrnq_f32(a0, a1);
+                const float32x4x2_t t23 = vtrnq_f32(a2, a3);
+                const float32x4_t r0 =
+                    vcombine_f32(vget_low_f32(t01.val[0]), vget_low_f32(t23.val[0]));
+                const float32x4_t r1 =
+                    vcombine_f32(vget_low_f32(t01.val[1]), vget_low_f32(t23.val[1]));
+                const float32x4_t r2 =
+                    vcombine_f32(vget_high_f32(t01.val[0]), vget_high_f32(t23.val[0]));
+                const float32x4_t r3 =
+                    vcombine_f32(vget_high_f32(t01.val[1]), vget_high_f32(t23.val[1]));
+                ok = vandq_u32(ok, vcltq_f32(vabsq_f32(r0), inf_v));
+                ok = vandq_u32(ok, vcltq_f32(vabsq_f32(r1), inf_v));
+                ok = vandq_u32(ok, vcltq_f32(vabsq_f32(r2), inf_v));
+                ok = vandq_u32(ok, vcltq_f32(vabsq_f32(r3), inf_v));
+                vst1q_f32(o0 + k, r0);
+                vst1q_f32(o1 + k, r1);
+                vst1q_f32(o2 + k, r2);
+                vst1q_f32(o3 + k, r3);
+            }
+            if (vminvq_u32(ok) == 0u) bad = 1;
+            for (; k < K; k++) {
+                const float *sr = c->acc_kt + (size_t)k * tb + j;
+                for (uint32_t r = 0u; r < 4u; r++) {
+                    if (!isfinite(sr[r])) bad = 1;
+                    c->score_out[(size_t)(c->t_base + j + r) * K + k] = sr[r];
+                }
+            }
+        }
+    }
+    for (; j < j1; j++) {
+        float *out_row = c->score_out + (size_t)(c->t_base + j) * K;
+        for (uint32_t k = 0u; k < K; k++) {
+            float v = c->acc_kt[(size_t)k * tb + j];
+            if (c->post_div) v /= c->norms[k];
+            if (!isfinite(v)) bad = 1;
+            out_row[k] = v;
+        }
+    }
+    if (bad) atomic_record_err(&c->err, BM_ERR_NONFINITE);
+}
+
+// Computes score_out[t * K + k] for t in [t_lo, t_hi) via L2-resident batched-lag SME2 SGEMM:
+// Copies X_sub[C x (tb + W - 1)] ONCE per time block, computes w_blk lags in a single
+// bm_sme_sgemm(K * w_blk, win_len, C), and shift-accumulates in L2 with NEON.
 HIDDEN bm_status bm_neuro_cpu_spike_match_range(
     const bm_neuro_spike_match_desc *desc, const float *recording,
     const float *templates, const float *tpl_norms, uint32_t t_lo,
@@ -2016,72 +2325,150 @@ HIDDEN bm_status bm_neuro_cpu_spike_match_range(
     const uint32_t T = desc->n_samples;
     const uint32_t K = desc->n_templates;
     const uint32_t W = desc->width;
-    const uint32_t CW = C * W;
     const int do_norm = (desc->flags & BM_NEURO_MATCH_NORMALIZE) != 0u;
     const uint32_t span = t_hi - t_lo;
 
-    // Pre-transpose templates [K x CW] -> Phi_T [CW x K] (scaled by 1/norm when
-    // norm is in safe range; extreme norms divide post-GEMM to prevent FTZ).
-    float *phi_t = (float *)malloc((size_t)CW * K * sizeof(float));
+    // Validate this slice's recording window [t_lo, t_hi + W - 1) before writing score_out.
+    {
+        sm_rec_scan_ctx sc = {recording, C, T, t_lo, span + W - 1u, 0};
+        if (threads <= 1u || (uint64_t)C * (span + W - 1u) < 32768ull) {
+            sm_rec_scan_worker(&sc, 0u, 1u);
+        } else {
+            uint32_t ch = threads < C ? threads : C;
+            if (ch > BM_POOL_MAX_CHUNKS) ch = BM_POOL_MAX_CHUNKS;
+            bm_pool_run(sm_rec_scan_worker, &sc, threads, ch);
+        }
+        if (atomic_load_explicit(&sc.has_nf, memory_order_relaxed) != 0) {
+            return BM_ERR_NONFINITE;
+        }
+    }
+
+    // Choose lag batch size w_blk so K * w_blk <= 512 (keeps packed A <= 256 KB, L2-resident).
+    uint32_t w_blk = 512u / K;
+    if (w_blk < 1u) w_blk = 1u;
+    if (w_blk > W) w_blk = W;
+
+    // Choose L2-resident time block tb so x_sub + acc_kt + p_sub <= ~6 MB.
+    uint32_t t_blk = 2048u;
+    const uint64_t row_floats =
+        (uint64_t)C + (uint64_t)K + (uint64_t)K * w_blk;
+    if (row_floats * (t_blk + W) * 4ull > (8ull << 20)) {
+        uint64_t tb_est = (8ull << 20) / (row_floats * 4ull);
+        t_blk = tb_est > W + 256ull ? (uint32_t)(tb_est - W) : 256u;
+    }
+    if (t_blk > span) t_blk = span;
+
+    const uint32_t max_win = t_blk + W - 1u;
+    const size_t phi_n = ((size_t)K * w_blk * C + 15u) & ~(size_t)15u;
+    const size_t x_n = ((size_t)C * max_win + 15u) & ~(size_t)15u;
+    const size_t acc_n = ((size_t)K * t_blk + 15u) & ~(size_t)15u;
+    const size_t p_n = ((size_t)K * w_blk * max_win + 15u) & ~(size_t)15u;
+    const size_t all_phi_floats = (size_t)W * K * C;
+    const size_t phi_all_n = (all_phi_floats * sizeof(float) <= (4u << 20))
+                                 ? ((all_phi_floats + 15u) & ~(size_t)15u)
+                                 : 0u;
+    const size_t tot_bytes =
+        (phi_all_n + phi_n + x_n + acc_n + p_n) * sizeof(float);
+
+    float *tls = (float *)neuro_tls_get(tot_bytes);
+    if (tls == NULL) return BM_ERR_MEMORY;
+    float *phi_all = phi_all_n > 0u ? tls : NULL;
+    float *phi_b = tls + phi_all_n;
+    float *x_sub = phi_b + phi_n;
+    float *acc_kt = x_sub + x_n;
+    float *p_sub = acc_kt + acc_n;
+
     int post_div = 0;
-    if (phi_t == NULL) return BM_ERR_MEMORY;
     for (uint32_t k = 0u; k < K; k++) {
         if (do_norm && (tpl_norms[k] < 1e-18f || tpl_norms[k] > 1e18f)) {
             post_div = 1;
         }
     }
-    for (uint32_t k = 0u; k < K; k++) {
-        const float *tk = templates + (size_t)k * CW;
-        const float inv = (do_norm && !post_div) ? (1.0f / tpl_norms[k]) : 1.0f;
-        for (uint32_t cw = 0u; cw < CW; cw++) {
-            phi_t[(size_t)cw * K + k] = tk[cw] * inv;
-        }
-    }
 
-    // Stream time chunks [T_blk x CW] @ [CW x K] -> score_out[t * K].
-    uint32_t t_blk = 256u;
-    if (CW <= 1024u) t_blk = 512u;
-    if (t_blk > span) t_blk = span;
-    float *x_col = (float *)malloc((size_t)t_blk * CW * sizeof(float));
-    if (x_col == NULL) {
-        free(phi_t);
-        return BM_ERR_MEMORY;
+    if (phi_all != NULL) {
+        size_t pos = 0u;
+        for (uint32_t tau0 = 0u; tau0 < W; tau0 += w_blk) {
+            const uint32_t wl = (W - tau0 < w_blk) ? (W - tau0) : w_blk;
+            for (uint32_t k = 0u; k < K; k++) {
+                const float inv =
+                    (do_norm && !post_div) ? (1.0f / tpl_norms[k]) : 1.0f;
+                const float *tk = templates + (size_t)k * C * W;
+                for (uint32_t dt = 0u; dt < wl; dt++) {
+                    float *dst = phi_all + pos;
+                    for (uint32_t c = 0u; c < C; c++) {
+                        dst[c] = tk[(size_t)c * W + (tau0 + dt)] * inv;
+                    }
+                    pos += C;
+                }
+            }
+        }
     }
 
     bm_status st = BM_OK;
-    for (uint32_t t0 = t_lo; t0 < t_hi && st == BM_OK; t0 += t_blk) {
-        const uint32_t tb = (t_hi - t0 < t_blk) ? (t_hi - t0) : t_blk;
-        // Pack x_col[tb x CW] where row j has recording[c, t0 + j + tau].
-        for (uint32_t j = 0u; j < tb; j++) {
-            float *dst = x_col + (size_t)j * CW;
-            for (uint32_t c = 0u; c < C; c++) {
-                memcpy(dst + (size_t)c * W,
-                       recording + (size_t)c * T + (t0 + j),
-                       (size_t)W * sizeof(float));
-            }
+    for (uint32_t off = 0u; off < span && st == BM_OK; off += t_blk) {
+        const uint32_t tb = (span - off < t_blk) ? (span - off) : t_blk;
+        const uint32_t win_len = tb + W - 1u;
+        const size_t ktb = (size_t)K * tb;
+
+        sm_x_copy_ctx cp = {recording, x_sub, C, T, t_lo + off, win_len};
+        if (threads <= 1u || (uint64_t)C * win_len < 32768ull) {
+            sm_x_copy_worker(&cp, 0u, 1u);
+        } else {
+            uint32_t ch = threads < C ? threads : C;
+            if (ch > BM_POOL_MAX_CHUNKS) ch = BM_POOL_MAX_CHUNKS;
+            bm_pool_run(sm_x_copy_worker, &cp, threads, ch);
         }
-        float *s_dst = score_out + (size_t)t0 * K;
-        st = neuro_sgemm(tb, K, CW, x_col, phi_t, s_dst, threads);
-        if (st == BM_OK && do_norm && post_div) {
-            for (uint32_t j = 0u; j < tb; j++) {
-                float *row = s_dst + (size_t)j * K;
+
+        size_t phi_off = 0u;
+        for (uint32_t tau0 = 0u; tau0 < W && st == BM_OK; tau0 += w_blk) {
+            const uint32_t wl = (W - tau0 < w_blk) ? (W - tau0) : w_blk;
+            const float *a_use;
+            if (phi_all != NULL) {
+                a_use = phi_all + phi_off;
+                phi_off += (size_t)K * wl * C;
+            } else {
                 for (uint32_t k = 0u; k < K; k++) {
-                    row[k] = row[k] / tpl_norms[k];
+                    const float inv =
+                        (do_norm && !post_div) ? (1.0f / tpl_norms[k]) : 1.0f;
+                    const float *tk = templates + (size_t)k * C * W;
+                    for (uint32_t dt = 0u; dt < wl; dt++) {
+                        float *dst =
+                            phi_b + ((size_t)k * wl + dt) * C;
+                        for (uint32_t c = 0u; c < C; c++) {
+                            dst[c] = tk[(size_t)c * W + (tau0 + dt)] * inv;
+                        }
+                    }
+                }
+                a_use = phi_b;
+            }
+            st = neuro_sgemm((size_t)K * wl, win_len, C, a_use, x_sub, p_sub,
+                             threads);
+            if (st == BM_OK) {
+                sm_shift_acc_ctx ac = {p_sub, acc_kt, K, wl, tau0, tb, win_len,
+                                       tau0 == 0u};
+                if (threads <= 1u || ktb * wl < 32768u) {
+                    sm_shift_acc_worker(&ac, 0u, 1u);
+                } else {
+                    uint32_t ch = threads < K ? threads : K;
+                    if (ch > BM_POOL_MAX_CHUNKS) ch = BM_POOL_MAX_CHUNKS;
+                    bm_pool_run(sm_shift_acc_worker, &ac, threads, ch);
                 }
             }
         }
         if (st == BM_OK) {
-            for (size_t i = 0u; i < (size_t)tb * K; i++) {
-                if (!isfinite(s_dst[i])) {
-                    st = BM_ERR_NONFINITE;
-                    break;
-                }
+            sm_store_ctx sc = {acc_kt, tpl_norms, score_out, K, tb, t_lo + off,
+                               (do_norm && post_div), 0};
+            if (threads <= 1u || ktb < 32768u) {
+                sm_store_worker(&sc, 0u, 1u);
+            } else {
+                uint32_t ch = threads * 2u;
+                if (ch > BM_POOL_MAX_CHUNKS) ch = BM_POOL_MAX_CHUNKS;
+                bm_pool_run(sm_store_worker, &sc, threads, ch);
             }
+            st = (bm_status)atomic_load_explicit(&sc.err, memory_order_relaxed);
         }
     }
 
-    free(x_col);
-    free(phi_t);
     return st;
 }
 
@@ -2104,7 +2491,35 @@ static void nms_argmax_worker(void *arg, uint32_t idx, uint32_t chunks)
         const float *row = c->score + (size_t)t * K;
         float mx = row[0];
         uint32_t mk = 0u;
-        for (uint32_t k = 1u; k < K; k++) {
+        uint32_t k = 0u;
+        if (K >= 8u) {
+            float32x4_t vmax = vld1q_f32(row);
+            uint32x4_t vidx = {0u, 1u, 2u, 3u};
+            uint32x4_t cur = {4u, 5u, 6u, 7u};
+            const uint32x4_t step4 = vdupq_n_u32(4u);
+            for (k = 4u; k + 4u <= K; k += 4u) {
+                const float32x4_t v = vld1q_f32(row + k);
+                const uint32x4_t gt = vcgtq_f32(v, vmax);
+                vmax = vbslq_f32(gt, v, vmax);
+                vidx = vbslq_u32(gt, cur, vidx);
+                cur = vaddq_u32(cur, step4);
+            }
+            float mv[4];
+            uint32_t iv[4];
+            vst1q_f32(mv, vmax);
+            vst1q_u32(iv, vidx);
+            mx = mv[0];
+            mk = iv[0];
+            for (uint32_t q = 1u; q < 4u; q++) {
+                if (mv[q] > mx || (mv[q] == mx && iv[q] < mk)) {
+                    mx = mv[q];
+                    mk = iv[q];
+                }
+            }
+        } else {
+            k = 1u;
+        }
+        for (; k < K; k++) {
             if (row[k] > mx) {
                 mx = row[k];
                 mk = k;
@@ -2277,66 +2692,339 @@ bm_status bm_cpu_neuro_spike_match_f32(
 // Pillar 5: EEG/MEG Inverse Source Localization (MNE/dSPM/sLORETA/LCMV)
 // ---------------------------------------------------------------------------
 
-// Double-precision Cholesky factorization of symmetric M x M lower triangle.
-// Returns BM_OK, BM_ERR_NONFINITE, or BM_ERR_RANGE (if not SPD).
-static bm_status chol_factor_f64(double *a, uint32_t m)
+typedef struct chol_syrk_ctx {
+    double *a;
+    uint32_t m, jb, nb;
+} chol_syrk_ctx;
+
+static void chol_syrk_worker(void *arg, uint32_t idx, uint32_t chunks)
 {
-    for (uint32_t j = 0u; j < m; j++) {
-        double s = a[(size_t)j * m + j];
-        for (uint32_t k = 0u; k < j; k++) {
-            const double v = a[(size_t)j * m + k];
-            s -= v * v;
-        }
-        if (!isfinite(s)) return BM_ERR_NONFINITE;
-        if (!(s > 0.0)) return BM_ERR_RANGE;
-        const double d = sqrt(s);
-        a[(size_t)j * m + j] = d;
-        for (uint32_t i = j + 1u; i < m; i++) {
-            double t = a[(size_t)i * m + j];
-            for (uint32_t k = 0u; k < j; k++) {
-                t -= a[(size_t)i * m + k] * a[(size_t)j * m + k];
+    chol_syrk_ctx *c = (chol_syrk_ctx *)arg;
+    const uint32_t m = c->m, jb = c->jb, nb = c->nb;
+    const uint32_t start = jb + nb;
+    const uint32_t rem = m - start;
+    // Triangle-balanced row split so every core does equal FLOPs.
+    const uint64_t tot_work = (uint64_t)rem * (rem + 1ull) / 2ull;
+    const uint64_t w0 = (tot_work * idx) / chunks;
+    const uint64_t w1 = (tot_work * (idx + 1u)) / chunks;
+    // Map cumulative triangle work back to row index i_rel in [0, rem].
+    uint32_t r0 = (uint32_t)((sqrt(1.0 + 8.0 * (double)w0) - 1.0) * 0.5);
+    uint32_t r1 = (idx + 1u == chunks)
+                      ? rem
+                      : (uint32_t)((sqrt(1.0 + 8.0 * (double)w1) - 1.0) * 0.5);
+    while ((uint64_t)r0 * (r0 + 1ull) / 2ull < w0 && r0 < rem) r0++;
+    if (idx + 1u < chunks) {
+        while ((uint64_t)r1 * (r1 + 1ull) / 2ull < w1 && r1 < rem) r1++;
+    }
+    if (r0 >= r1) return;
+
+    double *a = c->a;
+    for (uint32_t i = start + r0; i < start + r1; i++) {
+        double *ai = a + (size_t)i * m;
+        const double *li = ai + jb;
+        uint32_t k = start;
+        for (; k + 4u <= i + 1u; k += 4u) {
+            const double *l0 = a + (size_t)(k + 0u) * m + jb;
+            const double *l1 = a + (size_t)(k + 1u) * m + jb;
+            const double *l2 = a + (size_t)(k + 2u) * m + jb;
+            const double *l3 = a + (size_t)(k + 3u) * m + jb;
+            float64x2_t s0 = vdupq_n_f64(0.0), s1 = vdupq_n_f64(0.0);
+            float64x2_t s2 = vdupq_n_f64(0.0), s3 = vdupq_n_f64(0.0);
+            uint32_t p = 0u;
+            for (; p + 2u <= nb; p += 2u) {
+                const float64x2_t vi = vld1q_f64(li + p);
+                s0 = vfmaq_f64(s0, vi, vld1q_f64(l0 + p));
+                s1 = vfmaq_f64(s1, vi, vld1q_f64(l1 + p));
+                s2 = vfmaq_f64(s2, vi, vld1q_f64(l2 + p));
+                s3 = vfmaq_f64(s3, vi, vld1q_f64(l3 + p));
             }
-            const double lij = t / d;
-            if (!isfinite(lij)) return BM_ERR_NONFINITE;
-            a[(size_t)i * m + j] = lij;
+            double d0 = vaddvq_f64(s0), d1 = vaddvq_f64(s1);
+            double d2 = vaddvq_f64(s2), d3 = vaddvq_f64(s3);
+            if (p < nb) {
+                const double vip = li[p];
+                d0 += vip * l0[p];
+                d1 += vip * l1[p];
+                d2 += vip * l2[p];
+                d3 += vip * l3[p];
+            }
+            ai[k + 0u] -= d0;
+            ai[k + 1u] -= d1;
+            ai[k + 2u] -= d2;
+            ai[k + 3u] -= d3;
         }
-        for (uint32_t i = 0u; i < j; i++) a[(size_t)i * m + j] = 0.0;
+        for (; k <= i; k++) {
+            const double *lk = a + (size_t)k * m + jb;
+            float64x2_t s0 = vdupq_n_f64(0.0);
+            uint32_t p = 0u;
+            for (; p + 2u <= nb; p += 2u) {
+                s0 = vfmaq_f64(s0, vld1q_f64(li + p), vld1q_f64(lk + p));
+            }
+            double dd = vaddvq_f64(s0);
+            if (p < nb) dd += li[p] * lk[p];
+            ai[k] -= dd;
+        }
+    }
+}
+
+// Parallel right-looking blocked NEON double-precision Cholesky (NB = 32).
+// Returns BM_OK, BM_ERR_NONFINITE, or BM_ERR_RANGE (if not SPD).
+static bm_status chol_factor_f64_par(double *a, uint32_t m, uint32_t threads)
+{
+    const uint32_t NB = 32u;
+    for (uint32_t jb = 0u; jb < m; jb += NB) {
+        const uint32_t nb = (m - jb < NB) ? (m - jb) : NB;
+        // 1. Factor diagonal NB x NB panel.
+        for (uint32_t jj = 0u; jj < nb; jj++) {
+            const uint32_t j = jb + jj;
+            double *aj = a + (size_t)j * m;
+            double s = aj[j];
+            for (uint32_t k = jb; k < j; k++) s -= aj[k] * aj[k];
+            if (!isfinite(s)) return BM_ERR_NONFINITE;
+            if (!(s > 0.0)) return BM_ERR_RANGE;
+            const double d = sqrt(s);
+            const double inv_d = 1.0 / d;
+            const int fast_inv = (d > 1e-18 && d < 1e18);
+            aj[j] = d;
+            for (uint32_t i = j + 1u; i < jb + nb; i++) {
+                double *ai = a + (size_t)i * m;
+                double t = ai[j];
+                for (uint32_t k = jb; k < j; k++) t -= ai[k] * aj[k];
+                const double lij = fast_inv ? (t * inv_d) : (t / d);
+                if (!isfinite(lij)) return BM_ERR_NONFINITE;
+                ai[j] = lij;
+            }
+        }
+        const uint32_t start = jb + nb;
+        if (start >= m) break;
+        // 2. Solve panel below diagonal: L[start..m, jb..start).
+        for (uint32_t i = start; i < m; i++) {
+            double *ai = a + (size_t)i * m;
+            for (uint32_t jj = 0u; jj < nb; jj++) {
+                const uint32_t j = jb + jj;
+                const double *aj = a + (size_t)j * m;
+                double t = ai[j];
+                for (uint32_t k = jb; k < j; k++) t -= ai[k] * aj[k];
+                const double d = aj[j];
+                const double lij = t / d;
+                if (!isfinite(lij)) return BM_ERR_NONFINITE;
+                ai[j] = lij;
+            }
+        }
+        // 3. Trailing symmetric rank-k update (parallel NEON).
+        chol_syrk_ctx sc = {a, m, jb, nb};
+        const uint32_t rem = m - start;
+        if (threads <= 1u || rem < 48u) {
+            chol_syrk_worker(&sc, 0u, 1u);
+        } else {
+            uint32_t ch = threads < rem / 8u ? threads : (rem / 8u);
+            if (ch < 2u) ch = 2u;
+            if (ch > BM_POOL_MAX_CHUNKS) ch = BM_POOL_MAX_CHUNKS;
+            bm_pool_run(chol_syrk_worker, &sc, threads, ch);
+        }
+    }
+    for (uint32_t i = 0u; i < m; i++) {
+        memset(a + (size_t)i * m + i + 1u, 0, (size_t)(m - 1u - i) * sizeof(double));
     }
     return BM_OK;
 }
 
-// Solves R * X = B (lower triangular R [M x M]) for B [M x cols] in-place.
-static void trsm_lower_f64(const double *r, double *x, uint32_t m,
-                           uint32_t cols)
+typedef struct trsm_l1_ctx {
+    const double *r;
+    const double *rt; // transposed upper-triangular R^T [M x M] (NULL for mode 1)
+    const float *y_f32; // mode 0: G X = Y [M x B]
+    const double *c_f64; // mode 2: dSPM G U = L_c [M x M]
+    float *out_f32;
+    double *ws; // [chunks * M * 16]
+    uint32_t m, cols;
+    int mode; // 0 = G*X=Y, 1 = R*Rinv=I, 2 = dSPM (G^{-1} L_c)^T
+    _Atomic int err;
+} trsm_l1_ctx;
+
+// L1-resident 16-column NEON double-precision triangular solver (zero 8 KB L1 conflict!).
+static void trsm_l1_worker(void *arg, uint32_t idx, uint32_t chunks)
 {
-    for (uint32_t i = 0u; i < m; i++) {
-        double *xi = x + (size_t)i * cols;
-        const double *ri = r + (size_t)i * m;
-        for (uint32_t k = 0u; k < i; k++) {
-            const double rik = ri[k];
-            const double *xk = x + (size_t)k * cols;
-            for (uint32_t j = 0u; j < cols; j++) xi[j] -= rik * xk[j];
+    trsm_l1_ctx *c = (trsm_l1_ctx *)arg;
+    const uint32_t m = c->m, cols = c->cols;
+    const uint32_t n_blks = (cols + 15u) >> 4u;
+    const uint32_t b0 = (uint32_t)(((uint64_t)n_blks * idx) / chunks);
+    const uint32_t b1 = (uint32_t)(((uint64_t)n_blks * (idx + 1u)) / chunks);
+    if (b0 >= b1) return;
+
+    double *blk = c->ws + (size_t)idx * m * 16u;
+    const double *r = c->r;
+    const double *rt = c->rt;
+    int bad = 0;
+
+    for (uint32_t b = b0; b < b1; b++) {
+        const uint32_t j0 = b * 16u;
+        const uint32_t jb = (cols - j0 < 16u) ? (cols - j0) : 16u;
+        const uint32_t i_start = (c->mode == 1) ? j0 : 0u;
+
+        // Pack 16-col RHS block into contiguous L1 tile blk[m][16].
+        if (c->mode == 0) {
+            for (uint32_t i = 0u; i < m; i++) {
+                double *bi = blk + (size_t)i * 16u;
+                const float *yi = c->y_f32 + (size_t)i * cols + j0;
+                for (uint32_t k = 0u; k < jb; k++) bi[k] = (double)yi[k];
+                for (uint32_t k = jb; k < 16u; k++) bi[k] = 0.0;
+            }
+        } else if (c->mode == 1) {
+            for (uint32_t i = 0u; i < i_start; i++) {
+                float *oi = c->out_f32 + (size_t)i * cols + j0;
+                for (uint32_t k = 0u; k < jb; k++) oi[k] = 0.0f;
+            }
+            for (uint32_t i = i_start; i < m; i++) {
+                double *bi = blk + (size_t)i * 16u;
+                memset(bi, 0, 16u * sizeof(double));
+                if (i < j0 + jb) bi[i - j0] = 1.0;
+            }
+        } else {
+            for (uint32_t i = 0u; i < m; i++) {
+                double *bi = blk + (size_t)i * 16u;
+                const double *ci = c->c_f64 + (size_t)i * cols + j0;
+                for (uint32_t k = 0u; k < jb; k++) bi[k] = ci[k];
+                for (uint32_t k = jb; k < 16u; k++) bi[k] = 0.0;
+            }
         }
-        const double inv = 1.0 / ri[i];
-        for (uint32_t j = 0u; j < cols; j++) xi[j] *= inv;
+
+        // Forward substitution: R * Z = RHS.
+        for (uint32_t i = i_start; i < m; i++) {
+            const double *ri = r + (size_t)i * m;
+            double *bi = blk + (size_t)i * 16u;
+            float64x2_t v0 = vld1q_f64(bi + 0u), v1 = vld1q_f64(bi + 2u);
+            float64x2_t v2 = vld1q_f64(bi + 4u), v3 = vld1q_f64(bi + 6u);
+            float64x2_t v4 = vld1q_f64(bi + 8u), v5 = vld1q_f64(bi + 10u);
+            float64x2_t v6 = vld1q_f64(bi + 12u), v7 = vld1q_f64(bi + 14u);
+            for (uint32_t k = i_start; k < i; k++) {
+                const float64x2_t rk = vdupq_n_f64(ri[k]);
+                const double *bk = blk + (size_t)k * 16u;
+                v0 = vfmsq_f64(v0, rk, vld1q_f64(bk + 0u));
+                v1 = vfmsq_f64(v1, rk, vld1q_f64(bk + 2u));
+                v2 = vfmsq_f64(v2, rk, vld1q_f64(bk + 4u));
+                v3 = vfmsq_f64(v3, rk, vld1q_f64(bk + 6u));
+                v4 = vfmsq_f64(v4, rk, vld1q_f64(bk + 8u));
+                v5 = vfmsq_f64(v5, rk, vld1q_f64(bk + 10u));
+                v6 = vfmsq_f64(v6, rk, vld1q_f64(bk + 12u));
+                v7 = vfmsq_f64(v7, rk, vld1q_f64(bk + 14u));
+            }
+            const float64x2_t inv = vdupq_n_f64(1.0 / ri[i]);
+            vst1q_f64(bi + 0u, vmulq_f64(v0, inv));
+            vst1q_f64(bi + 2u, vmulq_f64(v1, inv));
+            vst1q_f64(bi + 4u, vmulq_f64(v2, inv));
+            vst1q_f64(bi + 6u, vmulq_f64(v3, inv));
+            vst1q_f64(bi + 8u, vmulq_f64(v4, inv));
+            vst1q_f64(bi + 10u, vmulq_f64(v5, inv));
+            vst1q_f64(bi + 12u, vmulq_f64(v6, inv));
+            vst1q_f64(bi + 14u, vmulq_f64(v7, inv));
+            if (c->mode == 1) {
+                float *oi = c->out_f32 + (size_t)i * cols + j0;
+                for (uint32_t k = 0u; k < jb; k++) {
+                    const float fv = (float)bi[k];
+                    if (!isfinite(fv)) bad = 1;
+                    oi[k] = fv;
+                }
+            }
+        }
+        if (c->mode == 1) continue;
+
+        // Backward substitution: R^T * X = Z (contiguous loads from rt!).
+        for (uint32_t ii = m; ii > 0u; ii--) {
+            const uint32_t i = ii - 1u;
+            const double *rti = rt + (size_t)i * m;
+            double *bi = blk + (size_t)i * 16u;
+            float64x2_t v0 = vld1q_f64(bi + 0u), v1 = vld1q_f64(bi + 2u);
+            float64x2_t v2 = vld1q_f64(bi + 4u), v3 = vld1q_f64(bi + 6u);
+            float64x2_t v4 = vld1q_f64(bi + 8u), v5 = vld1q_f64(bi + 10u);
+            float64x2_t v6 = vld1q_f64(bi + 12u), v7 = vld1q_f64(bi + 14u);
+            for (uint32_t k = i + 1u; k < m; k++) {
+                const float64x2_t rk = vdupq_n_f64(rti[k]);
+                const double *bk = blk + (size_t)k * 16u;
+                v0 = vfmsq_f64(v0, rk, vld1q_f64(bk + 0u));
+                v1 = vfmsq_f64(v1, rk, vld1q_f64(bk + 2u));
+                v2 = vfmsq_f64(v2, rk, vld1q_f64(bk + 4u));
+                v3 = vfmsq_f64(v3, rk, vld1q_f64(bk + 6u));
+                v4 = vfmsq_f64(v4, rk, vld1q_f64(bk + 8u));
+                v5 = vfmsq_f64(v5, rk, vld1q_f64(bk + 10u));
+                v6 = vfmsq_f64(v6, rk, vld1q_f64(bk + 12u));
+                v7 = vfmsq_f64(v7, rk, vld1q_f64(bk + 14u));
+            }
+            const float64x2_t inv = vdupq_n_f64(1.0 / rti[i]);
+            vst1q_f64(bi + 0u, vmulq_f64(v0, inv));
+            vst1q_f64(bi + 2u, vmulq_f64(v1, inv));
+            vst1q_f64(bi + 4u, vmulq_f64(v2, inv));
+            vst1q_f64(bi + 6u, vmulq_f64(v3, inv));
+            vst1q_f64(bi + 8u, vmulq_f64(v4, inv));
+            vst1q_f64(bi + 10u, vmulq_f64(v5, inv));
+            vst1q_f64(bi + 12u, vmulq_f64(v6, inv));
+            vst1q_f64(bi + 14u, vmulq_f64(v7, inv));
+            if (c->mode == 0) {
+                float *oi = c->out_f32 + (size_t)i * cols + j0;
+                for (uint32_t k = 0u; k < jb; k++) {
+                    const float fv = (float)bi[k];
+                    if (!isfinite(fv)) bad = 1;
+                    oi[k] = fv;
+                }
+            } else {
+                for (uint32_t k = 0u; k < jb; k++) {
+                    const float fv = (float)bi[k];
+                    if (!isfinite(fv)) bad = 1;
+                    c->out_f32[(size_t)(j0 + k) * m + i] = fv;
+                }
+            }
+        }
     }
+    if (bad) atomic_record_err(&c->err, BM_ERR_NONFINITE);
 }
 
-// Solves R^T * X = B (lower triangular R [M x M]) for B [M x cols] in-place.
-static void trsm_lower_t_f64(const double *r, double *x, uint32_t m,
-                             uint32_t cols)
+static bm_status run_trsm_l1(const double *r, const double *rt,
+                             const float *y_f32, const double *c_f64,
+                             float *out_f32, double *ws, uint32_t m,
+                             uint32_t cols, int mode, uint32_t threads)
 {
-    for (uint32_t ii = m; ii > 0u; ii--) {
-        const uint32_t i = ii - 1u;
-        double *xi = x + (size_t)i * cols;
-        for (uint32_t k = i + 1u; k < m; k++) {
-            const double rki = r[(size_t)k * m + i];
-            const double *xk = x + (size_t)k * cols;
-            for (uint32_t j = 0u; j < cols; j++) xi[j] -= rki * xk[j];
-        }
-        const double inv = 1.0 / r[(size_t)i * m + i];
-        for (uint32_t j = 0u; j < cols; j++) xi[j] *= inv;
+    const uint32_t n_blks = (cols + 15u) >> 4u;
+    uint32_t ch = 1u;
+    if (threads > 1u && n_blks > 1u && (uint64_t)m * m * cols >= 65536ull) {
+        ch = threads < n_blks ? threads : n_blks;
+        if (ch > BM_POOL_MAX_CHUNKS) ch = BM_POOL_MAX_CHUNKS;
     }
+    trsm_l1_ctx ctx = {r, rt, y_f32, c_f64, out_f32, ws, m, cols, mode, 0};
+    if (ch <= 1u) {
+        trsm_l1_worker(&ctx, 0u, 1u);
+    } else {
+        bm_pool_run(trsm_l1_worker, &ctx, threads, ch);
+    }
+    return (bm_status)atomic_load_explicit(&ctx.err, memory_order_relaxed);
+}
+
+static bm_status sloc_factor_and_solve_cpu(
+    const bm_neuro_source_loc_desc *desc, double *g_chol,
+    const double *c_chol_in, const float *sensor_data, float *norm_mat_out,
+    float *x_mat_out, double *rt, double *ws, uint32_t threads)
+{
+    const uint32_t M = desc->n_sensors;
+    const uint32_t B = desc->n_timepoints;
+    bm_status st = chol_factor_f64_par(g_chol, M, threads);
+    if (st != BM_OK) return st;
+
+    for (uint32_t i = 0u; i < M; i++) {
+        for (uint32_t k = i; k < M; k++) {
+            rt[(size_t)i * M + k] = g_chol[(size_t)k * M + i];
+        }
+    }
+    st = run_trsm_l1(g_chol, rt, sensor_data, NULL, x_mat_out, ws, M, B, 0,
+                     threads);
+    if (st != BM_OK) return st;
+
+    if (norm_mat_out != NULL) {
+        if (desc->method == BM_NEURO_SOURCE_DSPM) {
+            st = run_trsm_l1(g_chol, rt, NULL, c_chol_in, norm_mat_out, ws, M,
+                             M, 2, threads);
+        } else {
+            st = run_trsm_l1(g_chol, NULL, NULL, NULL, norm_mat_out, ws, M, M,
+                             1, threads);
+        }
+    }
+    return st;
 }
 
 HIDDEN bm_status bm_neuro_validate_source_loc(
@@ -2356,6 +3044,59 @@ HIDDEN bm_status bm_neuro_validate_source_loc(
     return err;
 }
 
+// Validates C and Y are finite and computes lower Cholesky factor c_chol_out = chol(sym(C)).
+// Runs concurrently on CPU while GPU computes Gram G = L L^T + lambda C!
+HIDDEN bm_status bm_neuro_source_loc_chol_c_cpu(
+    const bm_neuro_source_loc_desc *desc, const float *cov,
+    const float *sensor_data, double *c_chol_out, uint32_t threads)
+{
+    const uint32_t M = desc->n_sensors;
+    const uint32_t B = desc->n_timepoints;
+    const float *ca[1] = {cov};
+    const float *ya[1] = {sensor_data};
+    bm_status err = scan_arrays_nonfin_parallel(ca, 1u, (size_t)M * M, threads);
+    err = merge_err(err, scan_arrays_nonfin_parallel(ya, 1u, (size_t)M * B, threads));
+    if (err != BM_OK) return err;
+    for (uint32_t i = 0u; i < M; i++) {
+        for (uint32_t j = 0u; j <= i; j++) {
+            const double cij = 0.5 * ((double)cov[(size_t)i * M + j] +
+                                      (double)cov[(size_t)j * M + i]);
+            c_chol_out[(size_t)i * M + j] = cij;
+            c_chol_out[(size_t)j * M + i] = cij;
+        }
+    }
+    return chol_factor_f64_par(c_chol_out, M, threads);
+}
+
+// Factors pre-assembled G [M x M] (using pre-factored c_chol_in) and computes norm_mat_out & x_mat_out.
+HIDDEN bm_status bm_neuro_source_loc_prep_from_gram_cpu(
+    const bm_neuro_source_loc_desc *desc, const float *gram_in,
+    const double *c_chol_in, const float *sensor_data, float *norm_mat_out,
+    float *x_mat_out, uint32_t threads)
+{
+    const uint32_t M = desc->n_sensors;
+    const size_t mm = (size_t)M * M;
+    const uint32_t max_ch =
+        threads > BM_POOL_MAX_CHUNKS ? BM_POOL_MAX_CHUNKS : (threads > 0u ? threads : 1u);
+    const size_t ws_d = (size_t)max_ch * M * 16u;
+    double *buf = (double *)neuro_tls_get((2u * mm + ws_d) * sizeof(double));
+    if (buf == NULL) return BM_ERR_MEMORY;
+    double *g_chol = buf;
+    double *rt = g_chol + mm;
+    double *ws = rt + mm;
+
+    for (uint32_t i = 0u; i < M; i++) {
+        for (uint32_t j = 0u; j <= i; j++) {
+            const double gij = 0.5 * ((double)gram_in[(size_t)i * M + j] +
+                                      (double)gram_in[(size_t)j * M + i]);
+            g_chol[(size_t)i * M + j] = gij;
+            g_chol[(size_t)j * M + i] = gij;
+        }
+    }
+    return sloc_factor_and_solve_cpu(desc, g_chol, c_chol_in, sensor_data,
+                                     norm_mat_out, x_mat_out, rt, ws, threads);
+}
+
 // Host prep for source localization:
 // Computes R (lower Cholesky of G = L L^T + lambda C, or C + lambda I for LCMV),
 // R^{-1} (lower inverse for fast GPU/CPU matmul V = R^{-1} L),
@@ -2368,20 +3109,25 @@ HIDDEN bm_status bm_neuro_source_loc_prep_cpu(
 {
     const uint32_t M = desc->n_sensors;
     const uint32_t D = desc->n_dipoles;
-    const uint32_t B = desc->n_timepoints;
     const size_t mm = (size_t)M * M;
+    const uint32_t max_ch =
+        threads > BM_POOL_MAX_CHUNKS ? BM_POOL_MAX_CHUNKS : (threads > 0u ? threads : 1u);
+    const size_t ws_d = (size_t)max_ch * M * 16u;
+    const size_t gemm_need_f =
+        (desc->method != BM_NEURO_SOURCE_LCMV && (uint64_t)M * M * D >= 65536ull)
+            ? ((size_t)D * M + mm)
+            : 0u;
+    const size_t gemm_need_d = (gemm_need_f + 1u) >> 1u;
 
-    double *c_chol = (double *)malloc(mm * sizeof(double));
-    double *g_chol = (double *)malloc(mm * sizeof(double));
-    double *r_inv = (double *)calloc(mm, sizeof(double));
-    double *xd = (double *)malloc((size_t)M * B * sizeof(double));
-    if (c_chol == NULL || g_chol == NULL || r_inv == NULL || xd == NULL) {
-        free(c_chol);
-        free(g_chol);
-        free(r_inv);
-        free(xd);
-        return BM_ERR_MEMORY;
-    }
+    double *buf =
+        (double *)neuro_tls_get((3u * mm + ws_d + gemm_need_d) * sizeof(double));
+    if (buf == NULL) return BM_ERR_MEMORY;
+    double *c_chol = buf;
+    double *g_chol = c_chol + mm;
+    double *rt = g_chol + mm;
+    double *ws = rt + mm;
+    float *lt = (float *)(ws + ws_d);
+    float *llt = lt + (size_t)D * M;
 
     // 1. Validate covariance C is SPD (symmetrized).
     for (uint32_t i = 0u; i < M; i++) {
@@ -2392,14 +3138,8 @@ HIDDEN bm_status bm_neuro_source_loc_prep_cpu(
             c_chol[(size_t)j * M + i] = cij;
         }
     }
-    bm_status st = chol_factor_f64(c_chol, M);
-    if (st != BM_OK) {
-        free(c_chol);
-        free(g_chol);
-        free(r_inv);
-        free(xd);
-        return st;
-    }
+    bm_status st = chol_factor_f64_par(c_chol, M, threads);
+    if (st != BM_OK) return st;
 
     // 2. Form G = L L^T + lambda C (MNE/dSPM/sLORETA) or G = C + lambda I (LCMV).
     const double lam = (double)desc->lambda;
@@ -2413,39 +3153,12 @@ HIDDEN bm_status bm_neuro_source_loc_prep_cpu(
                 g_chol[(size_t)j * M + i] = v;
             }
         }
-    } else {
-        // Compute L L^T using fast float32 SGEMM when safe, or double for small/extreme.
-        float lmax = 0.0f;
-        for (size_t i = 0u; i < (size_t)M * D; i++) {
-            const float a = fabsf(lead_field[i]);
-            if (a > lmax) lmax = a;
-        }
-        if (lmax > 1e-14f && lmax < 1e14f && (uint64_t)M * M * D >= 65536ull) {
-            float *lt = (float *)malloc((size_t)D * M * sizeof(float));
-            float *llt = (float *)malloc(mm * sizeof(float));
-            if (lt == NULL || llt == NULL) {
-                free(lt);
-                free(llt);
-                free(c_chol);
-                free(g_chol);
-                free(r_inv);
-                free(xd);
-                return BM_ERR_MEMORY;
-            }
-            for (uint32_t m = 0u; m < M; m++) {
-                const float *lm = lead_field + (size_t)m * D;
-                for (uint32_t d = 0u; d < D; d++) lt[(size_t)d * M + m] = lm[d];
-            }
+    } else if (gemm_need_f > 0u) {
+        const float lmax =
+            transpose_sub_f32_parallel(lead_field, lt, M, D, D, 0u, threads);
+        if (lmax > 1e-14f && lmax < 1e14f) {
             st = neuro_sgemm(M, M, D, lead_field, lt, llt, threads);
-            free(lt);
-            if (st != BM_OK) {
-                free(llt);
-                free(c_chol);
-                free(g_chol);
-                free(r_inv);
-                free(xd);
-                return st;
-            }
+            if (st != BM_OK) return st;
             for (uint32_t i = 0u; i < M; i++) {
                 for (uint32_t j = 0u; j <= i; j++) {
                     const double cij = 0.5 * ((double)cov[(size_t)i * M + j] +
@@ -2458,7 +3171,6 @@ HIDDEN bm_status bm_neuro_source_loc_prep_cpu(
                     g_chol[(size_t)j * M + i] = gij;
                 }
             }
-            free(llt);
         } else {
             for (uint32_t i = 0u; i < M; i++) {
                 const float *li = lead_field + (size_t)i * D;
@@ -2476,88 +3188,26 @@ HIDDEN bm_status bm_neuro_source_loc_prep_cpu(
                 }
             }
         }
-    }
-
-    st = chol_factor_f64(g_chol, M);
-    if (st != BM_OK) {
-        free(c_chol);
-        free(g_chol);
-        free(r_inv);
-        free(xd);
-        return st;
-    }
-
-    // 3. Solve G * X = Y -> x_mat_out [M x B].
-    for (size_t i = 0u; i < (size_t)M * B; i++) xd[i] = (double)sensor_data[i];
-    trsm_lower_f64(g_chol, xd, M, B);
-    trsm_lower_t_f64(g_chol, xd, M, B);
-    for (size_t i = 0u; i < (size_t)M * B; i++) {
-        const float v = (float)xd[i];
-        if (!isfinite(v)) {
-            free(c_chol);
-            free(g_chol);
-            free(r_inv);
-            free(xd);
-            return BM_ERR_NONFINITE;
-        }
-        x_mat_out[i] = v;
-    }
-
-    // 4. Build M x M normalization transform matrix norm_mat_out:
-    //    - sLORETA / LCMV: norm_mat = R^{-1} (so ||norm_mat * l_d||_2^2 = l_d^T G^{-1} l_d).
-    //    - dSPM: norm_mat = L_c^T * G^{-1} (so ||norm_mat * l_d||_2^2 = l_d^T G^{-1} C G^{-1} l_d).
-    //    - MNE: norm_mat unused (identity).
-    if (norm_mat_out != NULL) {
-        for (uint32_t i = 0u; i < M; i++) r_inv[(size_t)i * M + i] = 1.0;
-        trsm_lower_f64(g_chol, r_inv, M, M);
-        if (desc->method == BM_NEURO_SOURCE_DSPM) {
-            // Solve G * U = L_c  =>  U = G^{-1} L_c  =>  norm_mat = U^T = L_c^T G^{-1}.
-            double *u = (double *)malloc(mm * sizeof(double));
-            if (u == NULL) {
-                free(c_chol);
-                free(g_chol);
-                free(r_inv);
-                free(xd);
-                return BM_ERR_MEMORY;
-            }
-            memcpy(u, c_chol, mm * sizeof(double));
-            trsm_lower_f64(g_chol, u, M, M);
-            trsm_lower_t_f64(g_chol, u, M, M);
-            for (uint32_t i = 0u; i < M; i++) {
-                for (uint32_t j = 0u; j < M; j++) {
-                    const float v = (float)u[(size_t)j * M + i];
-                    if (!isfinite(v)) {
-                        free(u);
-                        free(c_chol);
-                        free(g_chol);
-                        free(r_inv);
-                        free(xd);
-                        return BM_ERR_NONFINITE;
-                    }
-                    norm_mat_out[(size_t)i * M + j] = v;
+    } else {
+        for (uint32_t i = 0u; i < M; i++) {
+            const float *li = lead_field + (size_t)i * D;
+            for (uint32_t j = 0u; j <= i; j++) {
+                const float *lj = lead_field + (size_t)j * D;
+                double acc = 0.0;
+                for (uint32_t d = 0u; d < D; d++) {
+                    acc += (double)li[d] * (double)lj[d];
                 }
-            }
-            free(u);
-        } else {
-            for (size_t i = 0u; i < mm; i++) {
-                const float v = (float)r_inv[i];
-                if (!isfinite(v)) {
-                    free(c_chol);
-                    free(g_chol);
-                    free(r_inv);
-                    free(xd);
-                    return BM_ERR_NONFINITE;
-                }
-                norm_mat_out[i] = v;
+                const double cij = 0.5 * ((double)cov[(size_t)i * M + j] +
+                                          (double)cov[(size_t)j * M + i]);
+                const double gij = acc + lam * cij;
+                g_chol[(size_t)i * M + j] = gij;
+                g_chol[(size_t)j * M + i] = gij;
             }
         }
     }
 
-    free(c_chol);
-    free(g_chol);
-    free(r_inv);
-    free(xd);
-    return BM_OK;
+    return sloc_factor_and_solve_cpu(desc, g_chol, c_chol, sensor_data,
+                                     norm_mat_out, x_mat_out, rt, ws, threads);
 }
 
 typedef struct sloc_scale_ctx {
@@ -2577,7 +3227,94 @@ static void sloc_scale_worker(void *arg, uint32_t idx, uint32_t chunks)
     const uint32_t M = c->M, B = c->B;
     int bad = 0;
 
-    for (uint32_t d = a; d < b; d++) {
+    // Process 4 dipoles at a time for coalesced NEON column-norm reads from norm_v[M x d_span].
+    uint32_t d = a;
+    if (c->method != BM_NEURO_SOURCE_MNE) {
+        const float32x4_t vinf = vdupq_n_f32(INFINITY);
+        for (; d + 4u <= b; d += 4u) {
+            float32x4_t vmax = vdupq_n_f32(0.0f);
+            uint32x4_t vok = vdupq_n_u32(0xFFFFFFFFu);
+            for (uint32_t m = 0u; m < M; m++) {
+                const float32x4_t v =
+                    vabsq_f32(vld1q_f32(c->norm_v + (size_t)m * c->d_span + d));
+                vok = vandq_u32(vok, vcltq_f32(v, vinf));
+                vmax = vmaxq_f32(vmax, v);
+            }
+            if (vminvq_u32(vok) == 0u) {
+                bad = 1;
+                continue;
+            }
+            float mxa[4];
+            vst1q_f32(mxa, vmax);
+            const float mx_hi =
+                fmaxf(fmaxf(mxa[0], mxa[1]), fmaxf(mxa[2], mxa[3]));
+            const float mx_lo =
+                fminf(fminf(mxa[0], mxa[1]), fminf(mxa[2], mxa[3]));
+            double denoms[4] = {0.0, 0.0, 0.0, 0.0};
+            if (mx_lo > 1e-14f && mx_hi < 1e14f) {
+                float32x4_t ssq = vdupq_n_f32(0.0f);
+                for (uint32_t m = 0u; m < M; m++) {
+                    const float32x4_t v =
+                        vld1q_f32(c->norm_v + (size_t)m * c->d_span + d);
+                    ssq = vfmaq_f32(ssq, v, v);
+                }
+                float ssqa[4];
+                vst1q_f32(ssqa, ssq);
+                for (uint32_t k = 0u; k < 4u; k++) {
+                    const double l2 = sqrt((double)ssqa[k]);
+                    denoms[k] = (c->method == BM_NEURO_SOURCE_LCMV) ? (l2 * l2) : l2;
+                }
+            } else {
+                for (uint32_t k = 0u; k < 4u; k++) {
+                    double ssq = 0.0;
+                    if (mxa[k] > 0.0f) {
+                        for (uint32_t m = 0u; m < M; m++) {
+                            const double q =
+                                (double)c->norm_v[(size_t)m * c->d_span + d + k] /
+                                (double)mxa[k];
+                            ssq += q * q;
+                        }
+                    }
+                    const double l2 =
+                        (mxa[k] > 0.0f) ? ((double)mxa[k] * sqrt(ssq)) : 0.0;
+                    denoms[k] = (c->method == BM_NEURO_SOURCE_LCMV) ? (l2 * l2) : l2;
+                }
+            }
+            for (uint32_t k = 0u; k < 4u; k++) {
+                float *row = c->j_slice + (size_t)(d + k) * B;
+                const double denom = denoms[k];
+                if (!isfinite(denom)) {
+                    bad = 1;
+                    continue;
+                }
+                if (c->norm_out != NULL) c->norm_out[d + k] = (float)denom;
+                if (denom == 0.0) {
+                    memset(row, 0, (size_t)B * sizeof(float));
+                } else if (denom > 1e-18 && denom < 1e18) {
+                    const float inv = (float)(1.0 / denom);
+                    const float32x4_t vinv = vdupq_n_f32(inv);
+                    uint32x4_t rok = vdupq_n_u32(0xFFFFFFFFu);
+                    uint32_t t = 0u;
+                    for (; t + 4u <= B; t += 4u) {
+                        const float32x4_t v = vmulq_f32(vld1q_f32(row + t), vinv);
+                        rok = vandq_u32(rok, vcltq_f32(vabsq_f32(v), vinf));
+                        vst1q_f32(row + t, v);
+                    }
+                    if (vminvq_u32(rok) == 0u) bad = 1;
+                    for (; t < B; t++) {
+                        row[t] *= inv;
+                        if (!isfinite(row[t])) bad = 1;
+                    }
+                } else {
+                    for (uint32_t t = 0u; t < B; t++) {
+                        row[t] = (float)((double)row[t] / denom);
+                        if (!isfinite(row[t])) bad = 1;
+                    }
+                }
+            }
+        }
+    }
+    for (; d < b; d++) {
         float *row = c->j_slice + (size_t)d * B;
         if (c->method == BM_NEURO_SOURCE_MNE) {
             if (c->norm_out != NULL) c->norm_out[d] = 1.0f;
@@ -2645,48 +3382,39 @@ HIDDEN bm_status bm_neuro_cpu_source_loc_range(
     const uint32_t B = desc->n_timepoints;
     const uint32_t d_span = d_hi - d_lo;
 
-    // Extract L_sub [M x d_span] and L_sub^T [d_span x M] in one cache-friendly pass.
-    float *lt_sub = (float *)malloc((size_t)d_span * M * sizeof(float));
-    float *l_sub = (desc->method != BM_NEURO_SOURCE_MNE)
-                       ? (float *)malloc((size_t)M * d_span * sizeof(float))
-                       : NULL;
-    float *v_sub = (desc->method != BM_NEURO_SOURCE_MNE)
-                       ? (float *)malloc((size_t)M * d_span * sizeof(float))
-                       : NULL;
-    if (lt_sub == NULL ||
-        (desc->method != BM_NEURO_SOURCE_MNE &&
-         (l_sub == NULL || v_sub == NULL))) {
-        free(lt_sub);
-        free(l_sub);
-        free(v_sub);
-        return BM_ERR_MEMORY;
-    }
+    // Reuse per-thread TLS scratch for lt_sub, l_sub, and v_sub (zero mmap/page-fault churn).
+    const int need_v = (desc->method != BM_NEURO_SOURCE_MNE);
+    const int full_l = (d_lo == 0u && d_span == D);
+    const size_t md_n = ((size_t)d_span * M + 15u) & ~(size_t)15u;
+    const size_t tot_f = md_n + (need_v ? md_n : 0u) + (need_v && !full_l ? md_n : 0u);
+    float *tls = (float *)neuro_tls_get(tot_f * sizeof(float));
+    if (tls == NULL) return BM_ERR_MEMORY;
+    float *lt_sub = tls;
+    float *v_sub = need_v ? (lt_sub + md_n) : NULL;
+    float *l_sub = (need_v && !full_l) ? (v_sub + md_n) : NULL;
 
-    for (uint32_t m = 0u; m < M; m++) {
-        const float *src = lead_field + (size_t)m * D + d_lo;
-        if (l_sub != NULL) {
-            memcpy(l_sub + (size_t)m * d_span, src,
+    // Parallel 8x8 tiled transpose L[:, d_lo..d_hi) -> lt_sub[d_span][M].
+    (void)transpose_sub_f32_parallel(lead_field, lt_sub, M, d_span, D, d_lo,
+                                     threads);
+    const float *l_use = lead_field;
+    if (l_sub != NULL) {
+        for (uint32_t m = 0u; m < M; m++) {
+            memcpy(l_sub + (size_t)m * d_span,
+                   lead_field + (size_t)m * D + d_lo,
                    (size_t)d_span * sizeof(float));
         }
-        for (uint32_t d = 0u; d < d_span; d++) {
-            lt_sub[(size_t)d * M + m] = src[d];
-        }
+        l_use = l_sub;
     }
 
     // 1. J_unnorm = L_sub^T [d_span x M] @ X [M x B] -> source_out[d_lo * B].
     float *j_dst = source_out + (size_t)d_lo * B;
     bm_status st = neuro_sgemm(d_span, B, M, lt_sub, x_mat, j_dst, threads);
-    free(lt_sub);
 
     // 2. V_sub = norm_mat [M x M] @ L_sub [M x d_span] (when not MNE).
-    if (st == BM_OK && desc->method != BM_NEURO_SOURCE_MNE) {
-        st = neuro_sgemm(M, d_span, M, norm_mat, l_sub, v_sub, threads);
+    if (st == BM_OK && need_v) {
+        st = neuro_sgemm(M, d_span, M, norm_mat, l_use, v_sub, threads);
     }
-    free(l_sub);
-    if (st != BM_OK) {
-        free(v_sub);
-        return st;
-    }
+    if (st != BM_OK) return st;
 
     // 3. Normalize each dipole row by s_d (or s_d^2 for LCMV).
     sloc_scale_ctx ctx = {j_dst,
@@ -2704,7 +3432,6 @@ HIDDEN bm_status bm_neuro_cpu_source_loc_range(
         if (chunks > BM_POOL_MAX_CHUNKS) chunks = BM_POOL_MAX_CHUNKS;
         bm_pool_run(sloc_scale_worker, &ctx, threads, chunks);
     }
-    free(v_sub);
     return (bm_status)atomic_load_explicit(&ctx.err, memory_order_relaxed);
 }
 
