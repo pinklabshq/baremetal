@@ -110,5 +110,6 @@
 #include <baremetal/power.h>
 #include <baremetal/ts.h>
 #include <baremetal/ctrl.h>
+#include <baremetal/neuro.h>
 
 #endif
