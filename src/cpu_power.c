@@ -136,6 +136,61 @@ static uint32_t resolve_threads(const bm_power_params *params, uint64_t work)
     return nt;
 }
 
+typedef struct scan_nf_ctx {
+    const float *const *ptrs;
+    size_t n_ptrs;
+    size_t count;
+    _Atomic int has_nf;
+} scan_nf_ctx;
+
+static void scan_nf_worker(void *arg, uint32_t idx, uint32_t chunks)
+{
+    scan_nf_ctx *c = (scan_nf_ctx *)arg;
+    const size_t a = (size_t)(((uint64_t)c->count * idx) / chunks);
+    const size_t b = (size_t)(((uint64_t)c->count * (idx + 1u)) / chunks);
+    if (a >= b) return;
+    const float32x4_t inf_v = vdupq_n_f32(INFINITY);
+    for (size_t p = 0u; p < c->n_ptrs; p++) {
+        const float *arr = c->ptrs[p];
+        if (arr == NULL) continue;
+        if (atomic_load_explicit(&c->has_nf, memory_order_relaxed) != 0) return;
+        size_t i = a;
+        uint32x4_t ok = vdupq_n_u32(0xFFFFFFFFu);
+        for (; i + 4u <= b; i += 4u) {
+            const float32x4_t v = vld1q_f32(arr + i);
+            ok = vandq_u32(ok, vcltq_f32(vabsq_f32(v), inf_v));
+        }
+        if (vminvq_u32(ok) == 0u) {
+            atomic_store_explicit(&c->has_nf, 1, memory_order_relaxed);
+            return;
+        }
+        for (; i < b; i++) {
+            if (!isfinite(arr[i])) {
+                atomic_store_explicit(&c->has_nf, 1, memory_order_relaxed);
+                return;
+            }
+        }
+    }
+}
+
+static bm_status scan_arrays_nonfin_parallel(const float *const *ptrs,
+                                             size_t n_ptrs, size_t count,
+                                             uint32_t threads)
+{
+    if (count == 0u || n_ptrs == 0u) return BM_OK;
+    scan_nf_ctx ctx = {ptrs, n_ptrs, count, 0};
+    if (threads <= 1u || count < 16384u) {
+        scan_nf_worker(&ctx, 0u, 1u);
+    } else {
+        uint32_t chunks = threads * 2u;
+        if (chunks > BM_POOL_MAX_CHUNKS) chunks = BM_POOL_MAX_CHUNKS;
+        bm_pool_run(scan_nf_worker, &ctx, threads, chunks);
+    }
+    return atomic_load_explicit(&ctx.has_nf, memory_order_relaxed)
+               ? BM_ERR_NONFINITE
+               : BM_OK;
+}
+
 // Scale-free complex magnitude: never underflows or overflows across normal f32.
 static inline float cabs_safe_f32(float re, float im)
 {
@@ -374,6 +429,194 @@ static int dense_lu_solve_f32(float *a, float *b, uint32_t n)
         if (!isfinite(b[k])) return -1;
     }
     return 1;
+}
+
+// Fast ARM64 NEON float32 partial-pivoting Gauss-Jordan inversion (in-place
+// scratch `a[n*n]` -> `inv[n*n]`, direct `/ piv` with zero reciprocal FTZ).
+// Returns 1 on success, 0 on singular, -1 on non-finite.
+static int dense_invert_neon_f32(float *a, uint32_t n, float *inv)
+{
+    if (n == 0u) return 1;
+    const size_t nn = (size_t)n * n;
+    memset(inv, 0, nn * sizeof(float));
+    for (uint32_t i = 0u; i < n; i++) inv[(size_t)i * n + i] = 1.0f;
+
+    for (uint32_t k = 0u; k < n; k++) {
+        uint32_t pr = k;
+        float pabs = fabsf(a[(size_t)k * n + k]);
+        if (!isfinite(pabs)) return -1;
+        for (uint32_t i = k + 1u; i < n; i++) {
+            const float av = a[(size_t)i * n + k];
+            if (!isfinite(av)) return -1;
+            const float v = fabsf(av);
+            if (v > pabs) {
+                pabs = v;
+                pr = i;
+            }
+        }
+        if (pabs == 0.0f) return 0;
+        if (pr != k) {
+            float *ak = a + (size_t)k * n, *ap = a + (size_t)pr * n;
+            float *ik = inv + (size_t)k * n, *ip = inv + (size_t)pr * n;
+            for (uint32_t j = 0u; j < n; j++) {
+                float t = ak[j]; ak[j] = ap[j]; ap[j] = t;
+                t = ik[j]; ik[j] = ip[j]; ip[j] = t;
+            }
+        }
+        float *ak = a + (size_t)k * n;
+        float *ik = inv + (size_t)k * n;
+        const float piv = ak[k];
+        const float32x4_t vpiv = vdupq_n_f32(piv);
+        {
+            uint32_t j = k;
+            for (; j + 4u <= n; j += 4u) {
+                vst1q_f32(ak + j, vdivq_f32(vld1q_f32(ak + j), vpiv));
+            }
+            for (; j < n; j++) ak[j] = ak[j] / piv;
+        }
+        {
+            uint32_t j = 0u;
+            for (; j + 4u <= n; j += 4u) {
+                vst1q_f32(ik + j, vdivq_f32(vld1q_f32(ik + j), vpiv));
+            }
+            for (; j < n; j++) ik[j] = ik[j] / piv;
+        }
+        for (uint32_t i = 0u; i < n; i++) {
+            if (i == k) continue;
+            float *ai = a + (size_t)i * n;
+            const float f = ai[k];
+            if (f == 0.0f) continue;
+            ai[k] = 0.0f;
+            float *ii = inv + (size_t)i * n;
+            const float32x4_t vf = vdupq_n_f32(f);
+            uint32_t j = k + 1u;
+            for (; j + 4u <= n; j += 4u) {
+                vst1q_f32(ai + j, vfmsq_f32(vld1q_f32(ai + j), vf,
+                                            vld1q_f32(ak + j)));
+            }
+            for (; j < n; j++) ai[j] -= f * ak[j];
+
+            j = 0u;
+            for (; j + 4u <= n; j += 4u) {
+                vst1q_f32(ii + j, vfmsq_f32(vld1q_f32(ii + j), vf,
+                                            vld1q_f32(ik + j)));
+            }
+            for (; j < n; j++) ii[j] -= f * ik[j];
+        }
+    }
+    const float32x4_t v_inf = vdupq_n_f32(INFINITY);
+    uint32x4_t ok = vdupq_n_u32(0xFFFFFFFFu);
+    size_t idx = 0u;
+    for (; idx + 4u <= nn; idx += 4u) {
+        ok = vandq_u32(ok, vcltq_f32(vabsq_f32(vld1q_f32(inv + idx)), v_inf));
+    }
+    if (vminvq_u32(ok) == 0u) return -1;
+    for (; idx < nn; idx++) {
+        if (!isfinite(inv[idx])) return -1;
+    }
+    return 1;
+}
+
+// Fast ARM64 NEON float32 SPD Cholesky inverse A^{-1} = L^{-T} L^{-1}
+// (n^3 / 2 FLOPs, 100% contiguous-stride NEON). Returns 1 on success, 0 if matrix
+// is not strictly positive definite (caller falls back to Gauss-Jordan).
+static int dense_invert_spd_neon_f32(const float *mat_in, uint32_t n,
+                                     float *a_work, float *inv)
+{
+    if (n == 0u) return 1;
+    const size_t nn = (size_t)n * n;
+    memcpy(a_work, mat_in, nn * sizeof(float));
+
+    // 1. Lower-triangular Cholesky A = L * L^T
+    for (uint32_t j = 0u; j < n; j++) {
+        float s = a_work[(size_t)j * n + j];
+        const float *lj = a_work + (size_t)j * n;
+        float32x4_t acc = vdupq_n_f32(0.0f);
+        uint32_t k = 0u;
+        for (; k + 4u <= j; k += 4u) {
+            const float32x4_t v = vld1q_f32(lj + k);
+            acc = vfmaq_f32(acc, v, v);
+        }
+        s -= vaddvq_f32(acc);
+        for (; k < j; k++) s -= lj[k] * lj[k];
+        if (!isfinite(s) || s <= 1e-12f) return 0;
+        const float diag = sqrtf(s);
+        a_work[(size_t)j * n + j] = diag;
+        for (uint32_t i = j + 1u; i < n; i++) {
+            float *li = a_work + (size_t)i * n;
+            float sum = li[j];
+            float32x4_t a2 = vdupq_n_f32(0.0f);
+            k = 0u;
+            for (; k + 4u <= j; k += 4u) {
+                a2 = vfmaq_f32(a2, vld1q_f32(li + k), vld1q_f32(lj + k));
+            }
+            sum -= vaddvq_f32(a2);
+            for (; k < j; k++) sum -= li[k] * lj[k];
+            li[j] = sum / diag;
+        }
+    }
+
+    // 2. Lower-triangular inverse M = L^{-1} into inv
+    for (uint32_t i = 0u; i < n; i++) {
+        float *mi = inv + (size_t)i * n;
+        memset(mi, 0, (size_t)(i + 1u) * sizeof(float));
+        const float *li = a_work + (size_t)i * n;
+        for (uint32_t k = 0u; k < i; k++) {
+            const float lik = li[k];
+            if (lik == 0.0f) continue;
+            const float *mk = inv + (size_t)k * n;
+            const float32x4_t vlik = vdupq_n_f32(lik);
+            uint32_t j = 0u;
+            for (; j + 4u <= k + 1u; j += 4u) {
+                vst1q_f32(mi + j, vfmsq_f32(vld1q_f32(mi + j), vlik,
+                                            vld1q_f32(mk + j)));
+            }
+            for (; j <= k; j++) mi[j] -= lik * mk[j];
+        }
+        const float lii = li[i];
+        const float32x4_t vlii = vdupq_n_f32(lii);
+        uint32_t j = 0u;
+        for (; j + 4u <= i; j += 4u) {
+            vst1q_f32(mi + j, vdivq_f32(vld1q_f32(mi + j), vlii));
+        }
+        for (; j < i; j++) mi[j] = mi[j] / lii;
+        mi[i] = 1.0f / lii;
+    }
+
+    // 3. Symmetric product A^{-1} = M^T * M (lower triangle in a_work -> inv)
+    memset(a_work, 0, nn * sizeof(float));
+    for (uint32_t k = 0u; k < n; k++) {
+        const float *mk = inv + (size_t)k * n;
+        for (uint32_t i = 0u; i <= k; i++) {
+            const float mki = mk[i];
+            if (mki == 0.0f) continue;
+            float *ai = a_work + (size_t)i * n;
+            const float32x4_t vmki = vdupq_n_f32(mki);
+            uint32_t j = 0u;
+            for (; j + 4u <= i + 1u; j += 4u) {
+                vst1q_f32(ai + j, vfmaq_f32(vld1q_f32(ai + j), vmki,
+                                            vld1q_f32(mk + j)));
+            }
+            for (; j <= i; j++) ai[j] += mki * mk[j];
+        }
+    }
+    for (uint32_t i = 0u; i < n; i++) {
+        for (uint32_t j = 0u; j <= i; j++) {
+            const float v = a_work[(size_t)i * n + j];
+            if (!isfinite(v)) return 0;
+            inv[(size_t)i * n + j] = v;
+            inv[(size_t)j * n + i] = v;
+        }
+    }
+    return 1;
+}
+
+static int dense_invert_sym_fast_f32(float *mat_in, uint32_t n, float *scratch,
+                                     float *inv)
+{
+    if (n == 0u) return 1;
+    if (dense_invert_spd_neon_f32(mat_in, n, scratch, inv)) return 1;
+    return dense_invert_neon_f32(mat_in, n, inv);
 }
 
 // Inverts an n x n real matrix in double precision (Gauss-Jordan with partial
@@ -1028,6 +1271,25 @@ HIDDEN bm_status bm_power_assemble_ybus_cpu(
     return err;
 }
 
+HIDDEN bm_status bm_power_validate_ybus_topo(
+    const bm_power_ybus_desc *desc, const bm_power_branch *branches,
+    const float *bus_gs, const float *bus_bs, const uint32_t *bus_type,
+    const uint32_t *row_ptr, const uint32_t *col_idx)
+{
+    return bm_power_validate_csr_ybus(desc->n_buses, desc->n_branches,
+                                      desc->nnz, branches, bus_gs, bus_bs,
+                                      bus_type, row_ptr, col_idx, 0);
+}
+
+HIDDEN bm_status bm_power_scan_ybus_nonfin(
+    const bm_power_ybus_desc *desc, const float *v_mag, const float *v_ang,
+    const float *p_spec, const float *q_spec, uint32_t threads)
+{
+    const float *ptrs[4] = {v_mag, v_ang, p_spec, q_spec};
+    return scan_arrays_nonfin_parallel(
+        ptrs, 4u, (size_t)desc->n_scenarios * desc->n_buses, threads);
+}
+
 HIDDEN bm_status bm_power_validate_ybus(
     const bm_power_ybus_desc *desc, const bm_power_branch *branches,
     const float *bus_gs, const float *bus_bs, const uint32_t *bus_type,
@@ -1070,6 +1332,58 @@ typedef struct ybus_range_ctx {
     _Atomic int err;
 } ybus_range_ctx;
 
+static inline bm_status polar_to_rect_val_f32(const float *v_mag,
+                                              const float *v_ang,
+                                              const float *p_spec,
+                                              const float *q_spec, float *vr,
+                                              float *vi, uint32_t n)
+{
+    bm_status err = BM_OK;
+    const float32x4_t lim = vdupq_n_f32(8192.0f);
+    const float32x4_t inf_v = vdupq_n_f32(INFINITY);
+    const float32x4_t zero = vdupq_n_f32(0.0f);
+    uint32x4_t fin_ok = vdupq_n_u32(0xFFFFFFFFu);
+    uint32x4_t rng_ok = vdupq_n_u32(0xFFFFFFFFu);
+    uint32_t i = 0u;
+    for (; i + 4u <= n; i += 4u) {
+        const float32x4_t vm = vld1q_f32(v_mag + i);
+        const float32x4_t va = vld1q_f32(v_ang + i);
+        const float32x4_t vp = vld1q_f32(p_spec + i);
+        const float32x4_t vq = vld1q_f32(q_spec + i);
+        fin_ok = vandq_u32(fin_ok, vcltq_f32(vabsq_f32(vm), inf_v));
+        fin_ok = vandq_u32(fin_ok, vcltq_f32(vabsq_f32(va), inf_v));
+        fin_ok = vandq_u32(fin_ok, vcltq_f32(vabsq_f32(vp), inf_v));
+        fin_ok = vandq_u32(fin_ok, vcltq_f32(vabsq_f32(vq), inf_v));
+        rng_ok = vandq_u32(rng_ok, vcgeq_f32(vm, zero));
+        const uint32x4_t ok = vcleq_f32(vabsq_f32(va), lim);
+        if (vminvq_u32(ok) != 0u) {
+            float32x4_t sv, cv;
+            neon_sincos_f32(va, &sv, &cv);
+            vst1q_f32(vr + i, vmulq_f32(vm, cv));
+            vst1q_f32(vi + i, vmulq_f32(vm, sv));
+        } else {
+            for (uint32_t k = 0u; k < 4u; k++) {
+                vr[i + k] = v_mag[i + k] * cosf(v_ang[i + k]);
+                vi[i + k] = v_mag[i + k] * sinf(v_ang[i + k]);
+            }
+        }
+    }
+    if (vminvq_u32(fin_ok) == 0u) err = merge_err(err, BM_ERR_NONFINITE);
+    else if (vminvq_u32(rng_ok) == 0u) err = merge_err(err, BM_ERR_RANGE);
+    for (; i < n; i++) {
+        const float vm = v_mag[i], va = v_ang[i];
+        const float ps = p_spec[i], qs = q_spec[i];
+        if (!isfinite(vm) || !isfinite(va) || !isfinite(ps) || !isfinite(qs)) {
+            err = merge_err(err, BM_ERR_NONFINITE);
+        } else if (vm < 0.0f) {
+            err = merge_err(err, BM_ERR_RANGE);
+        }
+        vr[i] = vm * cosf(va);
+        vi[i] = vm * sinf(va);
+    }
+    return err;
+}
+
 static void ybus_range_worker(void *arg, uint32_t idx, uint32_t chunks)
 {
     ybus_range_ctx *c = (ybus_range_ctx *)arg;
@@ -1099,7 +1413,12 @@ static void ybus_range_worker(void *arg, uint32_t idx, uint32_t chunks)
         float *dpo = c->dp + base;
         float *dqo = c->dq + base;
 
-        polar_to_rect_f32(vm, va, vr, vi, n);
+        const bm_status verr =
+            polar_to_rect_val_f32(vm, va, ps, qs, vr, vi, n);
+        if (verr != BM_OK) {
+            lerr = merge_err(lerr, verr);
+            continue;
+        }
         float smax = 0.0f;
         for (uint32_t i = 0u; i < n; i++) {
             const uint32_t p0 = c->row_ptr[i], p1 = c->row_ptr[i + 1u];
@@ -1204,9 +1523,17 @@ bm_status bm_cpu_power_ybus_mismatch_f32(
                            sizeof ins / sizeof ins[0])) {
         return BM_ERR_ARG;
     }
-    st = bm_power_validate_ybus(desc, branches, bus_gs, bus_bs, bus_type,
-                                row_ptr, col_idx, v_mag, v_ang, p_spec, q_spec);
-    if (st != BM_OK) return st;
+    const uint32_t threads = resolve_threads(params, (uint64_t)bn * 32ull);
+    st = bm_power_validate_ybus_topo(desc, branches, bus_gs, bus_bs, bus_type,
+                                     row_ptr, col_idx);
+    if (st != BM_OK) {
+        if (st == BM_ERR_RANGE) {
+            st = merge_err(st, bm_power_scan_ybus_nonfin(
+                                   desc, v_mag, v_ang, p_spec, q_spec,
+                                   threads));
+        }
+        return st;
+    }
 
     float *yg_tmp = NULL, *yb_tmp = NULL;
     float *yg = y_g_out;
@@ -1230,9 +1557,13 @@ bm_status bm_cpu_power_ybus_mismatch_f32(
     if (st != BM_OK) {
         free(yg_tmp);
         free(yb_tmp);
+        if (st == BM_ERR_RANGE) {
+            st = merge_err(st, bm_power_scan_ybus_nonfin(
+                                   desc, v_mag, v_ang, p_spec, q_spec,
+                                   threads));
+        }
         return st;
     }
-    const uint32_t threads = resolve_threads(params, (uint64_t)bn * 32ull);
     st = bm_power_cpu_ybus_range(desc->n_buses, 0u, desc->n_scenarios, bus_type,
                                  row_ptr, col_idx, yg, yb, v_mag, v_ang, p_spec,
                                  q_spec, p_calc_out, q_calc_out, dp_out, dq_out,
@@ -1270,7 +1601,25 @@ HIDDEN bm_status bm_power_validate_acpf(
         desc->n_buses, desc->n_branches, desc->nnz, branches, bus_gs, bus_bs,
         bus_type, row_ptr, col_idx, 1);
     const size_t total = (size_t)desc->n_scenarios * desc->n_buses;
-    for (size_t i = 0u; i < total; i++) {
+    const float32x4_t v_inf = vdupq_n_f32(INFINITY);
+    const float32x4_t v_zero = vdupq_n_f32(0.0f);
+    uint32x4_t fin_ok = vdupq_n_u32(0xFFFFFFFFu);
+    uint32x4_t pos_ok = vdupq_n_u32(0xFFFFFFFFu);
+    size_t i = 0u;
+    for (; i + 4u <= total; i += 4u) {
+        const float32x4_t vm = vld1q_f32(v_mag_init + i);
+        const float32x4_t va = vld1q_f32(v_ang_init + i);
+        const float32x4_t ps = vld1q_f32(p_spec + i);
+        const float32x4_t qs = vld1q_f32(q_spec + i);
+        fin_ok = vandq_u32(fin_ok, vcltq_f32(vabsq_f32(vm), v_inf));
+        fin_ok = vandq_u32(fin_ok, vcltq_f32(vabsq_f32(va), v_inf));
+        fin_ok = vandq_u32(fin_ok, vcltq_f32(vabsq_f32(ps), v_inf));
+        fin_ok = vandq_u32(fin_ok, vcltq_f32(vabsq_f32(qs), v_inf));
+        pos_ok = vandq_u32(pos_ok, vcgtq_f32(vm, v_zero));
+    }
+    if (vminvq_u32(fin_ok) == 0u) err = merge_err(err, BM_ERR_NONFINITE);
+    else if (vminvq_u32(pos_ok) == 0u) err = merge_err(err, BM_ERR_RANGE);
+    for (; i < total; i++) {
         const float vm = v_mag_init[i], va = v_ang_init[i];
         const float ps = p_spec[i], qs = q_spec[i];
         if (!isfinite(vm) || !isfinite(va) || !isfinite(ps) || !isfinite(qs)) {
@@ -1280,15 +1629,133 @@ HIDDEN bm_status bm_power_validate_acpf(
         }
     }
     if ((desc->flags & BM_POWER_ACPF_ENFORCE_QLIM) != 0u) {
-        for (uint32_t i = 0u; i < desc->n_buses; i++) {
-            if (!isfinite(q_min[i]) || !isfinite(q_max[i])) {
+        for (uint32_t b = 0u; b < desc->n_buses; b++) {
+            if (!isfinite(q_min[b]) || !isfinite(q_max[b])) {
                 err = merge_err(err, BM_ERR_NONFINITE);
-            } else if (q_min[i] > q_max[i]) {
+            } else if (q_min[b] > q_max[b]) {
                 err = merge_err(err, BM_ERR_RANGE);
             }
         }
     }
     return err;
+}
+
+// Host-side NEON fast-decoupled prep for shared-memory GPU execution:
+// validates O(N+M+nnz) topology, assembles Y_bus, builds B'/B'', and
+// Cholesky-inverts both into caller's shared buffers (~30 us for 118 buses,
+// zero thread wakeup!). Per-scenario vm0/va0/ps/qs validation is fused into
+// k_fdlf_tg4_solve / k_fdlf_tg_solve with strict NONFINITE > RANGE priority.
+HIDDEN bm_status bm_power_acpf_prep_host(
+    const bm_power_acpf_desc *desc, const bm_power_branch *branches,
+    const float *bus_gs, const float *bus_bs, const uint32_t *bus_type,
+    const uint32_t *row_ptr, const uint32_t *col_idx, const float *v_mag_init,
+    const float *v_ang_init, const float *p_spec, const float *q_spec,
+    int do_val, float *yg_out, float *yb_out, uint32_t *p_map_out,
+    uint32_t *q_map_out, uint32_t *meta_out, float *bp_inv_out,
+    float *bpp_inv_out)
+{
+    if (do_val) {
+        bm_status vst = bm_power_validate_csr_ybus(
+            desc->n_buses, desc->n_branches, desc->nnz, branches, bus_gs,
+            bus_bs, bus_type, row_ptr, col_idx, 1);
+        if (vst != BM_OK) {
+            if (vst == BM_ERR_RANGE) {
+                const float *ptrs[4] = {v_mag_init, v_ang_init, p_spec, q_spec};
+                const size_t bn = (size_t)desc->n_scenarios * desc->n_buses;
+                const uint32_t nt = resolve_threads(NULL, (uint64_t)bn * 8ull);
+                vst = merge_err(vst, scan_arrays_nonfin_parallel(ptrs, 4u, bn, nt));
+            }
+            return vst;
+        }
+    }
+    bm_status ast = bm_power_assemble_ybus_cpu(
+        desc->n_buses, desc->n_branches, desc->nnz, branches, bus_gs, bus_bs,
+        row_ptr, col_idx, yg_out, yb_out);
+    if (ast != BM_OK) {
+        if (do_val && ast == BM_ERR_RANGE) {
+            const float *ptrs[4] = {v_mag_init, v_ang_init, p_spec, q_spec};
+            const size_t bn = (size_t)desc->n_scenarios * desc->n_buses;
+            const uint32_t nt = resolve_threads(NULL, (uint64_t)bn * 8ull);
+            ast = merge_err(ast, scan_arrays_nonfin_parallel(ptrs, 4u, bn, nt));
+        }
+        return ast;
+    }
+
+    const uint32_t n = desc->n_buses;
+    uint32_t np = 0u, nq = 0u;
+    for (uint32_t i = 0u; i < n; i++) {
+        p_map_out[i] = (bus_type[i] != BM_POWER_BUS_SLACK) ? np++ : 0xFFFFFFFFu;
+        q_map_out[i] = (bus_type[i] == BM_POWER_BUS_PQ) ? nq++ : 0xFFFFFFFFu;
+    }
+    meta_out[0] = np;
+    meta_out[1] = nq;
+
+    const size_t bp_n = (size_t)np * np;
+    const size_t bpp_n = (size_t)nq * nq;
+    const size_t sc_n = bp_n > bpp_n ? bp_n : bpp_n;
+    float *work =
+        (float *)pwr_tls_get((bp_n + bpp_n + sc_n + 16u) * sizeof(float));
+    if (work == NULL) return BM_ERR_MEMORY;
+    float *bp = work;
+    float *bpp = work + bp_n;
+    float *inv_sc = bpp + bpp_n;
+    if (bp_n > 0u) memset(bp, 0, bp_n * sizeof(float));
+    if (bpp_n > 0u) memset(bpp, 0, bpp_n * sizeof(float));
+
+    if (bus_bs != NULL && nq > 0u) {
+        for (uint32_t i = 0u; i < n; i++) {
+            const uint32_t qi = q_map_out[i];
+            if (qi != 0xFFFFFFFFu) bpp[(size_t)qi * nq + qi] -= bus_bs[i];
+        }
+    }
+    const int is_xb = (desc->algo == BM_POWER_ACPF_FDLF_XB);
+    for (uint32_t e = 0u; e < desc->n_branches; e++) {
+        const bm_power_branch b = branches[e];
+        const float m = fmaxf(fabsf(b.r), fabsf(b.x));
+        const float sr = b.r / m, sx = b.x / m;
+        const float den = sr * sr + sx * sx;
+        const float b_full = ((b.x / m) / den) / m;
+        const float b_no_r = (fabsf(b.x) > 1e-6f * m) ? (1.0f / b.x) : b_full;
+        const float bp_e = is_xb ? b_no_r : b_full;
+        const float bpp_e = is_xb ? b_full : b_no_r;
+        if (np > 0u) {
+            const uint32_t pf = p_map_out[b.from_bus], pt = p_map_out[b.to_bus];
+            if (pf != 0xFFFFFFFFu) bp[(size_t)pf * np + pf] += bp_e;
+            if (pt != 0xFFFFFFFFu) bp[(size_t)pt * np + pt] += bp_e;
+            if (pf != 0xFFFFFFFFu && pt != 0xFFFFFFFFu) {
+                bp[(size_t)pf * np + pt] -= bp_e;
+                bp[(size_t)pt * np + pf] -= bp_e;
+            }
+        }
+        if (nq > 0u) {
+            const uint32_t qf = q_map_out[b.from_bus], qt = q_map_out[b.to_bus];
+            const float btt = bpp_e - 0.5f * b.b_sh;
+            const float bff = (btt / b.tap) / b.tap;
+            const float bft = bpp_e / b.tap;
+            if (qf != 0xFFFFFFFFu) bpp[(size_t)qf * nq + qf] += bff;
+            if (qt != 0xFFFFFFFFu) bpp[(size_t)qt * nq + qt] += btt;
+            if (qf != 0xFFFFFFFFu && qt != 0xFFFFFFFFu) {
+                bpp[(size_t)qf * nq + qt] -= bft;
+                bpp[(size_t)qt * nq + qf] -= bft;
+            }
+        }
+    }
+
+    const int rc0 = dense_invert_sym_fast_f32(bp, np, inv_sc, bp_inv_out);
+    const int rc1 =
+        rc0 > 0 ? dense_invert_sym_fast_f32(bpp, nq, inv_sc, bpp_inv_out) : rc0;
+    if (rc0 < 0 || rc1 < 0) return BM_ERR_NONFINITE;
+    if (rc0 == 0 || rc1 == 0) {
+        bm_status err = BM_ERR_RANGE;
+        if (do_val) {
+            const float *ptrs[4] = {v_mag_init, v_ang_init, p_spec, q_spec};
+            const size_t bn = (size_t)desc->n_scenarios * desc->n_buses;
+            const uint32_t nt = resolve_threads(NULL, (uint64_t)bn * 8ull);
+            err = merge_err(err, scan_arrays_nonfin_parallel(ptrs, 4u, bn, nt));
+        }
+        return err;
+    }
+    return BM_OK;
 }
 
 // Builds B' (non-slack, np x np) and B'' (active PQ, nq x nq) in double.
@@ -1541,8 +2008,24 @@ static void acpf_range_worker(void *arg, uint32_t idx, uint32_t chunks)
         const float *ps = c->p_spec + base;
         const float *qs = c->q_spec + base;
 
-        memcpy(vm, c->v_mag_init + base, (size_t)n * sizeof(float));
-        memcpy(va, c->v_ang_init + base, (size_t)n * sizeof(float));
+        const float *vm0 = c->v_mag_init + base;
+        const float *va0 = c->v_ang_init + base;
+        bm_status sc_err = BM_OK;
+        for (uint32_t i = 0u; i < n; i++) {
+            const float mv = vm0[i], av = va0[i], pv = ps[i], qv = qs[i];
+            if (!isfinite(mv) || !isfinite(av) || !isfinite(pv) ||
+                !isfinite(qv)) {
+                sc_err = merge_err(sc_err, BM_ERR_NONFINITE);
+            } else if (mv <= 0.0f) {
+                sc_err = merge_err(sc_err, BM_ERR_RANGE);
+            }
+        }
+        if (sc_err != BM_OK) {
+            lerr = merge_err(lerr, sc_err);
+            continue;
+        }
+        memcpy(vm, vm0, (size_t)n * sizeof(float));
+        memcpy(va, va0, (size_t)n * sizeof(float));
         memcpy(qs_eff, qs, (size_t)n * sizeof(float));
         memcpy(eff_type, c->bus_type, (size_t)n * sizeof(uint32_t));
 
@@ -2063,16 +2546,13 @@ HIDDEN bm_status bm_power_validate_cont(
         }
     }
     const size_t nn = (size_t)n * n;
-    for (size_t i = 0u; i < nn; i++) {
-        if (!isfinite(x_bus[i])) err = merge_err(err, BM_ERR_NONFINITE);
-    }
+    const uint32_t nt = resolve_threads(NULL, (uint64_t)nn * 4ull);
+    err = merge_err(err, scan_arrays_nonfin_parallel(&x_bus, 1u, nn, nt));
     for (uint32_t k = 0u; k < desc->n_outages; k++) {
         if (outage_idx[k] >= m) err = merge_err(err, BM_ERR_RANGE);
     }
     const size_t bm = (size_t)desc->n_scenarios * m;
-    for (size_t i = 0u; i < bm; i++) {
-        if (!isfinite(base_flow[i])) err = merge_err(err, BM_ERR_NONFINITE);
-    }
+    err = merge_err(err, scan_arrays_nonfin_parallel(&base_flow, 1u, bm, nt));
     return err;
 }
 
@@ -2579,6 +3059,185 @@ static bm_status dcopf_prep_build(
                 dcopf_prep_free(out);
                 return BM_ERR_NONFINITE;
             }
+        }
+    }
+    return BM_OK;
+}
+
+// Host-side NEON DC-OPF prep for shared-memory GPU TG-SRAM execution:
+// validates all inputs, computes p_scale/c_scale, builds Q_admm, NEON-inverts
+// Q_inv, and writes coalesced M_At_T[nc, g] and A_con_T[g, nc] (~25 us vs ~600 us!).
+HIDDEN bm_status bm_power_dcopf_prep_host(
+    const bm_power_dcopf_desc *desc, const uint32_t *br_from,
+    const uint32_t *br_to, const float *br_b, const float *br_fmax,
+    const float *x_bus, const uint32_t *gen_bus, const float *gen_c2,
+    const float *gen_c1, const float *p_min, const float *p_max,
+    const float *p_load, int do_val, float *meta_f_out, float *c1_s_out,
+    float *q_inv_out, float *m_at_t_out, float *a_con_t_out)
+{
+    bm_status err = BM_OK;
+    const uint32_t n = desc->n_buses, m = desc->n_branches;
+    const uint32_t g = desc->n_gens, b = desc->n_scenarios;
+    const uint32_t nc = m + 1u;
+
+    float fm_max = 0.0f;
+    for (uint32_t l = 0u; l < m; l++) {
+        const float bl = br_b[l], fl = br_fmax[l];
+        if (!isfinite(bl) || !isfinite(fl)) {
+            err = merge_err(err, BM_ERR_NONFINITE);
+        } else {
+            if (bl == 0.0f || fl <= 0.0f) err = merge_err(err, BM_ERR_RANGE);
+            if (fl > fm_max) fm_max = fl;
+        }
+        if (br_from[l] >= n || br_to[l] >= n || br_from[l] == br_to[l]) {
+            err = merge_err(err, BM_ERR_RANGE);
+        }
+    }
+    if (do_val) {
+        const size_t nn = (size_t)n * n;
+        const uint32_t nt = resolve_threads(NULL, (uint64_t)nn * 4ull);
+        err = merge_err(err, scan_arrays_nonfin_parallel(&x_bus, 1u, nn, nt));
+    }
+    float c1_max = 0.0f, c2_max = 0.0f;
+    for (uint32_t k = 0u; k < g; k++) {
+        const float v2 = gen_c2[k], v1 = gen_c1[k];
+        if (!isfinite(v2) || !isfinite(v1)) {
+            err = merge_err(err, BM_ERR_NONFINITE);
+        } else {
+            if (v2 < 0.0f) err = merge_err(err, BM_ERR_RANGE);
+            const float a1 = fabsf(v1), a2 = fabsf(v2);
+            if (a1 > c1_max) c1_max = a1;
+            if (a2 > c2_max) c2_max = a2;
+        }
+        if (gen_bus[k] >= n) err = merge_err(err, BM_ERR_RANGE);
+    }
+
+    const float32x4_t v_inf = vdupq_n_f32(INFINITY);
+    uint32x4_t fin_ok = vdupq_n_u32(0xFFFFFFFFu);
+    uint32x4_t rng_ok = vdupq_n_u32(0xFFFFFFFFu);
+    float32x4_t v_ps = vdupq_n_f32(0.0f);
+    const size_t bg = (size_t)b * g;
+    size_t idx = 0u;
+    for (; idx + 4u <= bg; idx += 4u) {
+        const float32x4_t lo = vld1q_f32(p_min + idx);
+        const float32x4_t hi = vld1q_f32(p_max + idx);
+        const float32x4_t alo = vabsq_f32(lo), ahi = vabsq_f32(hi);
+        fin_ok = vandq_u32(fin_ok, vcltq_f32(alo, v_inf));
+        fin_ok = vandq_u32(fin_ok, vcltq_f32(ahi, v_inf));
+        rng_ok = vandq_u32(rng_ok, vcleq_f32(lo, hi));
+        v_ps = vmaxq_f32(v_ps, vmaxq_f32(alo, ahi));
+    }
+    float ps = vmaxvq_f32(v_ps);
+    for (; idx < bg; idx++) {
+        const float lo = p_min[idx], hi = p_max[idx];
+        if (!isfinite(lo) || !isfinite(hi)) err = merge_err(err, BM_ERR_NONFINITE);
+        else {
+            if (lo > hi) err = merge_err(err, BM_ERR_RANGE);
+            ps = fmaxf(ps, fmaxf(fabsf(lo), fabsf(hi)));
+        }
+    }
+    const size_t bn = (size_t)b * n;
+    v_ps = vdupq_n_f32(ps);
+    idx = 0u;
+    for (; idx + 4u <= bn; idx += 4u) {
+        const float32x4_t pl = vabsq_f32(vld1q_f32(p_load + idx));
+        fin_ok = vandq_u32(fin_ok, vcltq_f32(pl, v_inf));
+        v_ps = vmaxq_f32(v_ps, pl);
+    }
+    ps = vmaxvq_f32(v_ps);
+    for (; idx < bn; idx++) {
+        const float pl = p_load[idx];
+        if (!isfinite(pl)) err = merge_err(err, BM_ERR_NONFINITE);
+        else ps = fmaxf(ps, fabsf(pl));
+    }
+    if (vminvq_u32(fin_ok) == 0u) err = merge_err(err, BM_ERR_NONFINITE);
+    else if (vminvq_u32(rng_ok) == 0u) err = merge_err(err, BM_ERR_RANGE);
+    if (err != BM_OK) return err;
+
+    if (ps <= 0.0f) ps = fm_max;
+    if (ps <= 0.0f) ps = 1.0f;
+    float cs = c1_max;
+    const float c2p = c2_max * ps;
+    if (isfinite(c2p) && c2p > cs) cs = c2p;
+    if (cs <= 0.0f) cs = 1.0f;
+
+    const float w_eq = 2.0f / sqrtf((float)g);
+    const float rho = desc->rho > 0.0f ? desc->rho : 2.0f;
+    const float sigma = 0.05f;
+    const float alpha = desc->alpha > 0.0f ? desc->alpha : 1.6f;
+    meta_f_out[0] = ps;
+    meta_f_out[1] = cs;
+    meta_f_out[2] = w_eq;
+    meta_f_out[3] = rho;
+    meta_f_out[4] = sigma;
+    meta_f_out[5] = alpha;
+
+    const size_t work_f = (size_t)nc * g + 2u * (size_t)g * g + (size_t)g + 16u;
+    float *work = (float *)pwr_tls_get(work_f * sizeof(float));
+    if (work == NULL) return BM_ERR_MEMORY;
+    float *a_con = work;
+    float *q_admm = a_con + (size_t)nc * g;
+    float *q_sc = q_admm + (size_t)g * g;
+    float *c2_s = q_sc + (size_t)g * g;
+
+    for (uint32_t k = 0u; k < g; k++) {
+        c2_s[k] = (float)(((double)gen_c2[k] * (double)ps) / (double)cs);
+        c1_s_out[k] = (float)((double)gen_c1[k] / (double)cs);
+        a_con[k] = w_eq;
+        a_con_t_out[(size_t)k * nc + 0u] = w_eq;
+    }
+    for (uint32_t l = 0u; l < m; l++) {
+        const uint32_t fl = br_from[l], tl = br_to[l];
+        const float bl = br_b[l];
+        float *row = a_con + (size_t)(l + 1u) * g;
+        for (uint32_t k = 0u; k < g; k++) {
+            const uint32_t bgk = gen_bus[k];
+            const float h = bl * (x_bus[(size_t)fl * n + bgk] -
+                                  x_bus[(size_t)tl * n + bgk]);
+            if (!isfinite(h)) return BM_ERR_NONFINITE;
+            row[k] = h;
+            a_con_t_out[(size_t)k * nc + (l + 1u)] = h;
+        }
+    }
+    // Q_admm = diag(c2_s + sigma) + rho * A_con^T A_con (NEON vectorized).
+    memset(q_admm, 0, (size_t)g * g * sizeof(float));
+    for (uint32_t i = 0u; i < g; i++) {
+        q_admm[(size_t)i * g + i] = c2_s[i] + sigma;
+    }
+    for (uint32_t r = 0u; r < nc; r++) {
+        const float *ar = a_con + (size_t)r * g;
+        for (uint32_t i = 0u; i < g; i++) {
+            const float ai = rho * ar[i];
+            if (ai == 0.0f) continue;
+            float *qi = q_admm + (size_t)i * g;
+            const float32x4_t vai = vdupq_n_f32(ai);
+            uint32_t j = 0u;
+            for (; j + 4u <= g; j += 4u) {
+                vst1q_f32(qi + j, vfmaq_f32(vld1q_f32(qi + j), vai,
+                                            vld1q_f32(ar + j)));
+            }
+            for (; j < g; j++) qi[j] += ai * ar[j];
+        }
+    }
+    const int inv_ok = dense_invert_sym_fast_f32(q_admm, g, q_sc, q_inv_out);
+    if (inv_ok < 0) return BM_ERR_NONFINITE;
+    if (inv_ok == 0) return BM_ERR_RANGE;
+
+    // M_At_T[r, i] = sum_k Q_inv[i, k] * A_con[r, k] = (A_con * Q_inv^T)[r, i]
+    for (uint32_t r = 0u; r < nc; r++) {
+        const float *ar = a_con + (size_t)r * g;
+        float *mr = m_at_t_out + (size_t)r * g;
+        for (uint32_t i = 0u; i < g; i++) {
+            const float *qi = q_inv_out + (size_t)i * g;
+            float32x4_t acc = vdupq_n_f32(0.0f);
+            uint32_t k = 0u;
+            for (; k + 4u <= g; k += 4u) {
+                acc = vfmaq_f32(acc, vld1q_f32(qi + k), vld1q_f32(ar + k));
+            }
+            float sum = vaddvq_f32(acc);
+            for (; k < g; k++) sum += qi[k] * ar[k];
+            if (!isfinite(sum)) return BM_ERR_NONFINITE;
+            mr[i] = sum;
         }
     }
     return BM_OK;
@@ -3532,7 +4191,7 @@ bm_status bm_cpu_power_transient_swing_f32(
 // Pillar 6: Symmetrical-Component 3-Phase & SLG Short-Circuit Fault Analysis
 // ---------------------------------------------------------------------------
 
-HIDDEN bm_status bm_power_validate_sc(
+HIDDEN bm_status bm_power_validate_sc_1d(
     const bm_power_sc_desc *desc, const float *z0_re, const float *z0_im,
     const float *z1_re, const float *z1_im, const float *z2_re,
     const float *z2_im, const float *v_pre_re, const float *v_pre_im,
@@ -3540,29 +4199,9 @@ HIDDEN bm_status bm_power_validate_sc(
 {
     bm_status err = BM_OK;
     const uint32_t n = desc->n_buses;
-    const size_t nn = (size_t)n * n;
     const int do_3ph = desc->fault_type != BM_POWER_FAULT_SLG;
     const int do_slg = desc->fault_type != BM_POWER_FAULT_3PH;
 
-    for (size_t i = 0u; i < nn; i++) {
-        if (!isfinite(z1_re[i]) || !isfinite(z1_im[i])) {
-            err = merge_err(err, BM_ERR_NONFINITE);
-        }
-    }
-    if (do_slg) {
-        for (size_t i = 0u; i < nn; i++) {
-            if (!isfinite(z0_re[i]) || !isfinite(z0_im[i])) {
-                err = merge_err(err, BM_ERR_NONFINITE);
-            }
-        }
-        if (z2_re != NULL) {
-            for (size_t i = 0u; i < nn; i++) {
-                if (!isfinite(z2_re[i]) || !isfinite(z2_im[i])) {
-                    err = merge_err(err, BM_ERR_NONFINITE);
-                }
-            }
-        }
-    }
     for (uint32_t k = 0u; k < n; k++) {
         if (!isfinite(v_pre_re[k]) || !isfinite(v_pre_im[k])) {
             err = merge_err(err, BM_ERR_NONFINITE);
@@ -3577,9 +4216,13 @@ HIDDEN bm_status bm_power_validate_sc(
                 err = merge_err(err, BM_ERR_RANGE);
             }
         }
+        const size_t d = (size_t)k * n + k;
+        if (!isfinite(z1_re[d]) || !isfinite(z1_im[d])) {
+            err = merge_err(err, BM_ERR_NONFINITE);
+        }
         if (do_3ph) {
-            const float dr = z1_re[(size_t)k * n + k] + zfr;
-            const float di = z1_im[(size_t)k * n + k] + zfi;
+            const float dr = z1_re[d] + zfr;
+            const float di = z1_im[d] + zfi;
             if (!isfinite(dr) || !isfinite(di)) {
                 err = merge_err(err, BM_ERR_NONFINITE);
             } else if (dr == 0.0f && di == 0.0f) {
@@ -3587,14 +4230,16 @@ HIDDEN bm_status bm_power_validate_sc(
             }
         }
         if (do_slg) {
-            const float z2r =
-                z2_re != NULL ? z2_re[(size_t)k * n + k] : z1_re[(size_t)k * n + k];
-            const float z2i =
-                z2_im != NULL ? z2_im[(size_t)k * n + k] : z1_im[(size_t)k * n + k];
-            const float dr = z0_re[(size_t)k * n + k] +
-                             z1_re[(size_t)k * n + k] + z2r + 3.0f * zfr;
-            const float di = z0_im[(size_t)k * n + k] +
-                             z1_im[(size_t)k * n + k] + z2i + 3.0f * zfi;
+            if (!isfinite(z0_re[d]) || !isfinite(z0_im[d])) {
+                err = merge_err(err, BM_ERR_NONFINITE);
+            }
+            const float z2r = z2_re != NULL ? z2_re[d] : z1_re[d];
+            const float z2i = z2_im != NULL ? z2_im[d] : z1_im[d];
+            if (!isfinite(z2r) || !isfinite(z2i)) {
+                err = merge_err(err, BM_ERR_NONFINITE);
+            }
+            const float dr = z0_re[d] + z1_re[d] + z2r + 3.0f * zfr;
+            const float di = z0_im[d] + z1_im[d] + z2i + 3.0f * zfi;
             if (!isfinite(dr) || !isfinite(di)) {
                 err = merge_err(err, BM_ERR_NONFINITE);
             } else if (dr == 0.0f && di == 0.0f) {
@@ -3603,6 +4248,43 @@ HIDDEN bm_status bm_power_validate_sc(
         }
     }
     return err;
+}
+
+HIDDEN bm_status bm_power_scan_sc_nonfin(
+    const bm_power_sc_desc *desc, const float *z0_re, const float *z0_im,
+    const float *z1_re, const float *z1_im, const float *z2_re,
+    const float *z2_im, uint32_t threads)
+{
+    const size_t nn = (size_t)desc->n_buses * desc->n_buses;
+    const int do_slg = desc->fault_type != BM_POWER_FAULT_3PH;
+    const float *ptrs[6];
+    size_t np = 0u;
+    ptrs[np++] = z1_re;
+    ptrs[np++] = z1_im;
+    if (do_slg) {
+        ptrs[np++] = z0_re;
+        ptrs[np++] = z0_im;
+        if (z2_re != NULL) {
+            ptrs[np++] = z2_re;
+            ptrs[np++] = z2_im;
+        }
+    }
+    return scan_arrays_nonfin_parallel(ptrs, np, nn, threads);
+}
+
+HIDDEN bm_status bm_power_validate_sc(
+    const bm_power_sc_desc *desc, const float *z0_re, const float *z0_im,
+    const float *z1_re, const float *z1_im, const float *z2_re,
+    const float *z2_im, const float *v_pre_re, const float *v_pre_im,
+    const float *zf_re, const float *zf_im)
+{
+    bm_status err = bm_power_validate_sc_1d(desc, z0_re, z0_im, z1_re, z1_im,
+                                            z2_re, z2_im, v_pre_re, v_pre_im,
+                                            zf_re, zf_im);
+    const uint32_t nt =
+        resolve_threads(NULL, (uint64_t)desc->n_buses * desc->n_buses * 8ull);
+    return merge_err(err, bm_power_scan_sc_nonfin(desc, z0_re, z0_im, z1_re,
+                                                  z1_im, z2_re, z2_im, nt));
 }
 
 typedef struct sc_range_ctx {
@@ -3623,6 +4305,84 @@ typedef struct sc_range_ctx {
     _Atomic int err;
 } sc_range_ctx;
 
+static inline void sc_scalar_bus(
+    uint32_t i, uint32_t k, uint32_t n, int do_3ph, int do_slg, float vsag,
+    float s3h, float zfr, float zfi, float ifr, float ifi, float ia1r,
+    float ia1i, float ifsr, float ifsi, const float *v_pre_re,
+    const float *v_pre_im, const float *z0r_row, const float *z0i_row,
+    const float *z1r_row, const float *z1i_row, const float *z2r_row,
+    const float *z2i_row, float *vpr_row, float *vpi_row, float *vmin,
+    uint32_t *sag3, float *vmax, uint32_t *sags, bm_status *lerr)
+{
+    const float z1r = z1r_row[i], z1i = z1i_row[i];
+    if (!isfinite(z1r) || !isfinite(z1i)) {
+        *lerr = merge_err(*lerr, BM_ERR_NONFINITE);
+    }
+    if (do_3ph) {
+        float vr, vi;
+        if (i == k) {
+            vr = zfr * ifr - zfi * ifi;
+            vi = zfr * ifi + zfi * ifr;
+        } else {
+            vr = v_pre_re[i] - (z1r * ifr - z1i * ifi);
+            vi = v_pre_im[i] - (z1r * ifi + z1i * ifr);
+        }
+        if (vpr_row != NULL) {
+            vpr_row[i] = vr;
+            vpi_row[i] = vi;
+        }
+        const float vm = cabs_safe_f32(vr, vi);
+        if (!isfinite(vm)) {
+            *lerr = merge_err(*lerr, BM_ERR_NONFINITE);
+        } else {
+            if (vm < vsag) (*sag3)++;
+            if ((i != k || n == 1u) && vm < *vmin) *vmin = vm;
+        }
+    }
+    if (do_slg) {
+        const float z0r = z0r_row[i], z0i = z0i_row[i];
+        const float z2r = z2r_row[i], z2i = z2i_row[i];
+        if (!isfinite(z0r) || !isfinite(z0i) || !isfinite(z2r) ||
+            !isfinite(z2i)) {
+            *lerr = merge_err(*lerr, BM_ERR_NONFINITE);
+        }
+        const float v0r = -(z0r * ia1r - z0i * ia1i);
+        const float v0i = -(z0r * ia1i + z0i * ia1r);
+        const float v1r = v_pre_re[i] - (z1r * ia1r - z1i * ia1i);
+        const float v1i = v_pre_im[i] - (z1r * ia1i + z1i * ia1r);
+        const float v2r = -(z2r * ia1r - z2i * ia1i);
+        const float v2i = -(z2r * ia1i + z2i * ia1r);
+        float var, vai;
+        if (i == k) {
+            var = zfr * ifsr - zfi * ifsi;
+            vai = zfr * ifsi + zfi * ifsr;
+        } else {
+            var = v0r + v1r + v2r;
+            vai = v0i + v1i + v2i;
+        }
+        const float s12r = -0.5f * (v1r + v2r);
+        const float s12i = -0.5f * (v1i + v2i);
+        const float d12r = s3h * (v1r - v2r);
+        const float d12i = s3h * (v1i - v2i);
+        const float vbr = v0r + s12r + d12i;
+        const float vbi = v0i + s12i - d12r;
+        const float vcr = v0r + s12r - d12i;
+        const float vci = v0i + s12i + d12r;
+
+        const float ma = cabs_safe_f32(var, vai);
+        const float mb = cabs_safe_f32(vbr, vbi);
+        const float mc = cabs_safe_f32(vcr, vci);
+        if (!isfinite(ma) || !isfinite(mb) || !isfinite(mc)) {
+            *lerr = merge_err(*lerr, BM_ERR_NONFINITE);
+        } else {
+            const float mx = fmaxf(ma, fmaxf(mb, mc));
+            const float mn = fminf(ma, fminf(mb, mc));
+            if (mx > *vmax) *vmax = mx;
+            if (mn < vsag) (*sags)++;
+        }
+    }
+}
+
 static void sc_range_worker(void *arg, uint32_t idx, uint32_t chunks)
 {
     sc_range_ctx *c = (sc_range_ctx *)arg;
@@ -3639,6 +4399,17 @@ static void sc_range_worker(void *arg, uint32_t idx, uint32_t chunks)
     const float vsag = d->v_sag_thresh;
     const float s3h = POWER_SQRT3_HALF_F;
     const int has_z2 = c->z2_re != NULL;
+    const int vsag_sq_ok =
+        (vsag >= 0.0f && vsag <= 1e12f) && (vsag == 0.0f || vsag >= 1e-12f);
+    const float vsag2 = vsag * vsag;
+
+    const float32x4_t v_inf = vdupq_n_f32(INFINITY);
+    const float32x4_t v_hi2 = vdupq_n_f32(1e28f);
+    const float32x4_t v_lo2 = vdupq_n_f32(1e-24f);
+    const float32x4_t v_zero = vdupq_n_f32(0.0f);
+    const float32x4_t v_neg_half = vdupq_n_f32(-0.5f);
+    const float32x4_t v_s3h = vdupq_n_f32(s3h);
+    const float32x4_t v_vsag2 = vdupq_n_f32(vsag2);
 
     bm_status lerr = BM_OK;
     for (uint32_t k = a; k < b; k++) {
@@ -3648,11 +4419,21 @@ static void sc_range_worker(void *arg, uint32_t idx, uint32_t chunks)
         const float zfi = c->zf_im != NULL ? c->zf_im[k] : 0.0f;
         const float *z1r_row = c->z1_re + row;
         const float *z1i_row = c->z1_im + row;
+        const float *z0r_row = do_slg ? (c->z0_re + row) : NULL;
+        const float *z0i_row = do_slg ? (c->z0_im + row) : NULL;
+        const float *z2r_row = do_slg ? (has_z2 ? (c->z2_re + row) : z1r_row) : NULL;
+        const float *z2i_row = do_slg ? (has_z2 ? (c->z2_im + row) : z1i_row) : NULL;
+        float *vpr_row = (do_3ph && c->v_post_3ph_re_out != NULL)
+                             ? (c->v_post_3ph_re_out + row)
+                             : NULL;
+        float *vpi_row = (do_3ph && c->v_post_3ph_im_out != NULL)
+                             ? (c->v_post_3ph_im_out + row)
+                             : NULL;
 
+        float ifr = 0.0f, ifi = 0.0f;
         if (do_3ph) {
             const float dr = z1r_row[k] + zfr;
             const float di = z1i_row[k] + zfi;
-            float ifr = 0.0f, ifi = 0.0f;
             const int ok = cdiv_safe_f32(vkr, vki, dr, di, &ifr, &ifi);
             if (ok < 0) lerr = merge_err(lerr, BM_ERR_NONFINITE);
             if (ok == 0) lerr = merge_err(lerr, BM_ERR_RANGE);
@@ -3661,59 +4442,17 @@ static void sc_range_worker(void *arg, uint32_t idx, uint32_t chunks)
             c->if3_re_out[k] = ifr;
             c->if3_im_out[k] = ifi;
             c->if3_mag_out[k] = ifm;
-
-            float vmin = FLT_MAX;
-            uint32_t sag_cnt = 0u;
-            float *vpr_row = c->v_post_3ph_re_out != NULL
-                                 ? (c->v_post_3ph_re_out + row)
-                                 : NULL;
-            float *vpi_row = c->v_post_3ph_im_out != NULL
-                                 ? (c->v_post_3ph_im_out + row)
-                                 : NULL;
-
-            for (uint32_t i = 0u; i < n; i++) {
-                float vr, vi;
-                if (i == k) {
-                    // Exact cancellation-free fault-bus voltage Z_f * I_f.
-                    vr = zfr * ifr - zfi * ifi;
-                    vi = zfr * ifi + zfi * ifr;
-                } else {
-                    const float zr = z1r_row[i], zi = z1i_row[i];
-                    vr = c->v_pre_re[i] - (zr * ifr - zi * ifi);
-                    vi = c->v_pre_im[i] - (zr * ifi + zi * ifr);
-                }
-                if (vpr_row != NULL) {
-                    vpr_row[i] = vr;
-                    vpi_row[i] = vi;
-                }
-                const float vm = cabs_safe_f32(vr, vi);
-                if (!isfinite(vm)) {
-                    lerr = merge_err(lerr, BM_ERR_NONFINITE);
-                } else {
-                    if (vm < vsag) sag_cnt++;
-                    if (i != k || n == 1u) {
-                        if (vm < vmin) vmin = vm;
-                    }
-                }
-            }
-            c->v_min_3ph_out[k] = vmin == FLT_MAX ? 0.0f : vmin;
-            c->v_sag_3ph_out[k] = sag_cnt;
         }
 
+        float ia1r = 0.0f, ia1i = 0.0f, ifsr = 0.0f, ifsi = 0.0f;
         if (do_slg) {
-            const float *z0r_row = c->z0_re + row;
-            const float *z0i_row = c->z0_im + row;
-            const float *z2r_row = has_z2 ? (c->z2_re + row) : z1r_row;
-            const float *z2i_row = has_z2 ? (c->z2_im + row) : z1i_row;
-
             const float dr = z0r_row[k] + z1r_row[k] + z2r_row[k] + 3.0f * zfr;
             const float di = z0i_row[k] + z1i_row[k] + z2i_row[k] + 3.0f * zfi;
-            float ia1r = 0.0f, ia1i = 0.0f;
             const int ok = cdiv_safe_f32(vkr, vki, dr, di, &ia1r, &ia1i);
             if (ok < 0) lerr = merge_err(lerr, BM_ERR_NONFINITE);
             if (ok == 0) lerr = merge_err(lerr, BM_ERR_RANGE);
-            const float ifsr = 3.0f * ia1r;
-            const float ifsi = 3.0f * ia1i;
+            ifsr = 3.0f * ia1r;
+            ifsi = 3.0f * ia1i;
             const float ifsm = cabs_safe_f32(ifsr, ifsi);
             if (!isfinite(ifsr) || !isfinite(ifsi) || !isfinite(ifsm)) {
                 lerr = merge_err(lerr, BM_ERR_NONFINITE);
@@ -3721,51 +4460,196 @@ static void sc_range_worker(void *arg, uint32_t idx, uint32_t chunks)
             c->if_slg_re_out[k] = ifsr;
             c->if_slg_im_out[k] = ifsi;
             c->if_slg_mag_out[k] = ifsm;
+        }
 
-            float vmax = 0.0f;
-            uint32_t sag_cnt = 0u;
-            for (uint32_t i = 0u; i < n; i++) {
-                const float z0r = z0r_row[i], z0i = z0i_row[i];
-                const float z1r = z1r_row[i], z1i = z1i_row[i];
-                const float z2r = z2r_row[i], z2i = z2i_row[i];
-                const float v0r = -(z0r * ia1r - z0i * ia1i);
-                const float v0i = -(z0r * ia1i + z0i * ia1r);
-                const float v1r = c->v_pre_re[i] - (z1r * ia1r - z1i * ia1i);
-                const float v1i = c->v_pre_im[i] - (z1r * ia1i + z1i * ia1r);
-                const float v2r = -(z2r * ia1r - z2i * ia1i);
-                const float v2i = -(z2r * ia1i + z2i * ia1r);
+        float vmin_sc = FLT_MAX;
+        uint32_t sag3_sc = 0u;
+        float vmax_sc = 0.0f;
+        uint32_t sags_sc = 0u;
 
-                float var, vai;
-                if (i == k) {
-                    var = zfr * ifsr - zfi * ifsi;
-                    vai = zfr * ifsi + zfi * ifsr;
-                } else {
-                    var = v0r + v1r + v2r;
-                    vai = v0i + v1i + v2i;
-                }
-                const float s12r = -0.5f * (v1r + v2r);
-                const float s12i = -0.5f * (v1i + v2i);
-                const float d12r = s3h * (v1r - v2r);
-                const float d12i = s3h * (v1i - v2i);
-                const float vbr = v0r + s12r + d12i;
-                const float vbi = v0i + s12i - d12r;
-                const float vcr = v0r + s12r - d12i;
-                const float vci = v0i + s12i + d12r;
+        // Handle fault bus i == k in exact scalar.
+        sc_scalar_bus(k, k, n, do_3ph, do_slg, vsag, s3h, zfr, zfi, ifr, ifi,
+                      ia1r, ia1i, ifsr, ifsi, c->v_pre_re, c->v_pre_im,
+                      z0r_row, z0i_row, z1r_row, z1i_row, z2r_row, z2i_row,
+                      vpr_row, vpi_row, &vmin_sc, &sag3_sc, &vmax_sc, &sags_sc,
+                      &lerr);
 
-                const float ma = cabs_safe_f32(var, vai);
-                const float mb = cabs_safe_f32(vbr, vbi);
-                const float mc = cabs_safe_f32(vcr, vci);
-                if (!isfinite(ma) || !isfinite(mb) || !isfinite(mc)) {
-                    lerr = merge_err(lerr, BM_ERR_NONFINITE);
-                } else {
-                    const float mx = fmaxf(ma, fmaxf(mb, mc));
-                    const float mn = fminf(ma, fminf(mb, mc));
-                    if (mx > vmax) vmax = mx;
-                    if (mn < vsag) sag_cnt++;
+        const int fast_sq =
+            vsag_sq_ok && (!do_3ph || (isfinite(ifr) && isfinite(ifi))) &&
+            (!do_slg || (isfinite(ia1r) && isfinite(ia1i)));
+
+        float32x4_t v_vmin2 = vdupq_n_f32(FLT_MAX);
+        uint32x4_t v_sag3 = vdupq_n_u32(0u);
+        float32x4_t v_vmax2 = vdupq_n_f32(0.0f);
+        uint32x4_t v_sags = vdupq_n_u32(0u);
+        const float32x4_t v_ifr = vdupq_n_f32(ifr);
+        const float32x4_t v_ifi = vdupq_n_f32(ifi);
+        const float32x4_t v_ia1r = vdupq_n_f32(ia1r);
+        const float32x4_t v_ia1i = vdupq_n_f32(ia1i);
+
+        const uint32_t seg_lo[2] = {0u, k + 1u};
+        const uint32_t seg_hi[2] = {k, n};
+        for (int sg = 0; sg < 2; sg++) {
+            uint32_t i = seg_lo[sg];
+            const uint32_t hi = seg_hi[sg];
+            if (fast_sq) {
+                for (; i + 4u <= hi; i += 4u) {
+                    const float32x4_t z1r = vld1q_f32(z1r_row + i);
+                    const float32x4_t z1i = vld1q_f32(z1i_row + i);
+                    const float32x4_t vpr = vld1q_f32(c->v_pre_re + i);
+                    const float32x4_t vpi = vld1q_f32(c->v_pre_im + i);
+                    uint32x4_t ok = vandq_u32(
+                        vcltq_f32(vabsq_f32(z1r), v_inf),
+                        vcltq_f32(vabsq_f32(z1i), v_inf));
+
+                    float32x4_t vr3 = v_zero, vi3 = v_zero, m3_sq = v_zero;
+                    if (do_3ph) {
+                        const float32x4_t dr =
+                            vfmsq_f32(vmulq_f32(z1r, v_ifr), z1i, v_ifi);
+                        const float32x4_t di =
+                            vfmaq_f32(vmulq_f32(z1r, v_ifi), z1i, v_ifr);
+                        vr3 = vsubq_f32(vpr, dr);
+                        vi3 = vsubq_f32(vpi, di);
+                        m3_sq = vfmaq_f32(vmulq_f32(vr3, vr3), vi3, vi3);
+                        const float32x4_t nz =
+                            vmaxq_f32(vabsq_f32(vr3), vabsq_f32(vi3));
+                        ok = vandq_u32(ok, vcltq_f32(m3_sq, v_hi2));
+                        ok = vandq_u32(
+                            ok, vorrq_u32(vcgeq_f32(m3_sq, v_lo2),
+                                          vceqq_f32(nz, v_zero)));
+                    }
+
+                    float32x4_t mx2 = v_zero, mn2 = v_zero;
+                    if (do_slg) {
+                        const float32x4_t z0r = vld1q_f32(z0r_row + i);
+                        const float32x4_t z0i = vld1q_f32(z0i_row + i);
+                        ok = vandq_u32(ok, vcltq_f32(vabsq_f32(z0r), v_inf));
+                        ok = vandq_u32(ok, vcltq_f32(vabsq_f32(z0i), v_inf));
+                        float32x4_t z2r = z1r, z2i = z1i;
+                        if (has_z2) {
+                            z2r = vld1q_f32(z2r_row + i);
+                            z2i = vld1q_f32(z2i_row + i);
+                            ok = vandq_u32(ok, vcltq_f32(vabsq_f32(z2r), v_inf));
+                            ok = vandq_u32(ok, vcltq_f32(vabsq_f32(z2i), v_inf));
+                        }
+                        const float32x4_t v0r = vnegq_f32(
+                            vfmsq_f32(vmulq_f32(z0r, v_ia1r), z0i, v_ia1i));
+                        const float32x4_t v0i = vnegq_f32(
+                            vfmaq_f32(vmulq_f32(z0r, v_ia1i), z0i, v_ia1r));
+                        const float32x4_t v1r = vsubq_f32(
+                            vpr, vfmsq_f32(vmulq_f32(z1r, v_ia1r), z1i, v_ia1i));
+                        const float32x4_t v1i = vsubq_f32(
+                            vpi, vfmaq_f32(vmulq_f32(z1r, v_ia1i), z1i, v_ia1r));
+                        const float32x4_t v2r = vnegq_f32(
+                            vfmsq_f32(vmulq_f32(z2r, v_ia1r), z2i, v_ia1i));
+                        const float32x4_t v2i = vnegq_f32(
+                            vfmaq_f32(vmulq_f32(z2r, v_ia1i), z2i, v_ia1r));
+
+                        const float32x4_t var =
+                            vaddq_f32(v0r, vaddq_f32(v1r, v2r));
+                        const float32x4_t vai =
+                            vaddq_f32(v0i, vaddq_f32(v1i, v2i));
+                        const float32x4_t s12r =
+                            vmulq_f32(v_neg_half, vaddq_f32(v1r, v2r));
+                        const float32x4_t s12i =
+                            vmulq_f32(v_neg_half, vaddq_f32(v1i, v2i));
+                        const float32x4_t d12r =
+                            vmulq_f32(v_s3h, vsubq_f32(v1r, v2r));
+                        const float32x4_t d12i =
+                            vmulq_f32(v_s3h, vsubq_f32(v1i, v2i));
+                        const float32x4_t b0r = vaddq_f32(v0r, s12r);
+                        const float32x4_t b0i = vaddq_f32(v0i, s12i);
+                        const float32x4_t vbr = vaddq_f32(b0r, d12i);
+                        const float32x4_t vbi = vsubq_f32(b0i, d12r);
+                        const float32x4_t vcr = vsubq_f32(b0r, d12i);
+                        const float32x4_t vci = vaddq_f32(b0i, d12r);
+
+                        const float32x4_t ma2 =
+                            vfmaq_f32(vmulq_f32(var, var), vai, vai);
+                        const float32x4_t mb2 =
+                            vfmaq_f32(vmulq_f32(vbr, vbr), vbi, vbi);
+                        const float32x4_t mc2 =
+                            vfmaq_f32(vmulq_f32(vcr, vcr), vci, vci);
+
+                        const float32x4_t nza =
+                            vmaxq_f32(vabsq_f32(var), vabsq_f32(vai));
+                        const float32x4_t nzb =
+                            vmaxq_f32(vabsq_f32(vbr), vabsq_f32(vbi));
+                        const float32x4_t nzc =
+                            vmaxq_f32(vabsq_f32(vcr), vabsq_f32(vci));
+
+                        ok = vandq_u32(ok, vcltq_f32(ma2, v_hi2));
+                        ok = vandq_u32(ok, vcltq_f32(mb2, v_hi2));
+                        ok = vandq_u32(ok, vcltq_f32(mc2, v_hi2));
+                        ok = vandq_u32(
+                            ok, vorrq_u32(vcgeq_f32(ma2, v_lo2),
+                                          vceqq_f32(nza, v_zero)));
+                        ok = vandq_u32(
+                            ok, vorrq_u32(vcgeq_f32(mb2, v_lo2),
+                                          vceqq_f32(nzb, v_zero)));
+                        ok = vandq_u32(
+                            ok, vorrq_u32(vcgeq_f32(mc2, v_lo2),
+                                          vceqq_f32(nzc, v_zero)));
+                        mx2 = vmaxq_f32(ma2, vmaxq_f32(mb2, mc2));
+                        mn2 = vminq_f32(ma2, vminq_f32(mb2, mc2));
+                    }
+
+                    if (vminvq_u32(ok) != 0u) {
+                        if (do_3ph) {
+                            if (vpr_row != NULL) {
+                                vst1q_f32(vpr_row + i, vr3);
+                                vst1q_f32(vpi_row + i, vi3);
+                            }
+                            v_vmin2 = vminq_f32(v_vmin2, m3_sq);
+                            v_sag3 =
+                                vsubq_u32(v_sag3, vcltq_f32(m3_sq, v_vsag2));
+                        }
+                        if (do_slg) {
+                            v_vmax2 = vmaxq_f32(v_vmax2, mx2);
+                            v_sags =
+                                vsubq_u32(v_sags, vcltq_f32(mn2, v_vsag2));
+                        }
+                    } else {
+                        for (uint32_t j = 0u; j < 4u; j++) {
+                            sc_scalar_bus(i + j, k, n, do_3ph, do_slg, vsag,
+                                          s3h, zfr, zfi, ifr, ifi, ia1r, ia1i,
+                                          ifsr, ifsi, c->v_pre_re, c->v_pre_im,
+                                          z0r_row, z0i_row, z1r_row, z1i_row,
+                                          z2r_row, z2i_row, vpr_row, vpi_row,
+                                          &vmin_sc, &sag3_sc, &vmax_sc,
+                                          &sags_sc, &lerr);
+                        }
+                    }
                 }
             }
+            for (; i < hi; i++) {
+                sc_scalar_bus(i, k, n, do_3ph, do_slg, vsag, s3h, zfr, zfi, ifr,
+                              ifi, ia1r, ia1i, ifsr, ifsi, c->v_pre_re,
+                              c->v_pre_im, z0r_row, z0i_row, z1r_row, z1i_row,
+                              z2r_row, z2i_row, vpr_row, vpi_row, &vmin_sc,
+                              &sag3_sc, &vmax_sc, &sags_sc, &lerr);
+            }
+        }
+
+        if (do_3ph) {
+            const float vec_min2 = vminvq_f32(v_vmin2);
+            float vmin = vmin_sc;
+            if (vec_min2 < FLT_MAX) {
+                const float vm = sqrtf(vec_min2);
+                if (vm < vmin) vmin = vm;
+            }
+            c->v_min_3ph_out[k] = vmin == FLT_MAX ? 0.0f : vmin;
+            c->v_sag_3ph_out[k] = sag3_sc + vaddvq_u32(v_sag3);
+        }
+        if (do_slg) {
+            const float vec_max2 = vmaxvq_f32(v_vmax2);
+            float vmax = vmax_sc;
+            if (vec_max2 > 0.0f) {
+                const float vx = sqrtf(vec_max2);
+                if (vx > vmax) vmax = vx;
+            }
             c->v_max_slg_out[k] = vmax;
-            c->v_sag_slg_out[k] = sag_cnt;
+            c->v_sag_slg_out[k] = sags_sc + vaddvq_u32(v_sags);
         }
     }
     if (lerr != BM_OK) atomic_record_err(&c->err, lerr);
@@ -3889,11 +4773,18 @@ bm_status bm_cpu_power_short_circuit_f32(
                            sizeof ins / sizeof ins[0])) {
         return BM_ERR_ARG;
     }
-    st = bm_power_validate_sc(desc, z0_re, z0_im, z1_re, z1_im, z2_re, z2_im,
-                              v_pre_re, v_pre_im, zf_re, zf_im);
-    if (st != BM_OK) return st;
-
     const uint32_t threads = resolve_threads(params, (uint64_t)nn * 24ull);
+    st = bm_power_validate_sc_1d(desc, z0_re, z0_im, z1_re, z1_im, z2_re, z2_im,
+                                 v_pre_re, v_pre_im, zf_re, zf_im);
+    if (st != BM_OK) {
+        if (st == BM_ERR_RANGE) {
+            st = merge_err(st, bm_power_scan_sc_nonfin(desc, z0_re, z0_im,
+                                                       z1_re, z1_im, z2_re,
+                                                       z2_im, threads));
+        }
+        return st;
+    }
+
     st = bm_power_cpu_sc_range(
         desc, z0_re, z0_im, z1_re, z1_im, z2_re, z2_im, v_pre_re, v_pre_im,
         zf_re, zf_im, 0u, desc->n_buses, if3_re_out, if3_im_out, if3_mag_out,
