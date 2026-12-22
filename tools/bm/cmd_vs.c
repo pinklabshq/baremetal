@@ -673,6 +673,12 @@ typedef struct vs_case {
 #define POWER_SWING_SIZES                                                      \
     "512x32x256 1024x32x256 1024x64x256 2048x64x256"
 #define POWER_SC_SIZES "512 1024 2048 4096"
+#define CTRL_RICCATI_SIZES "256x16x8 512x16x8 1024x16x8 512x24x8"
+#define CTRL_LYAP_SIZES "512x16 1024x16 2048x16 1024x24"
+#define CTRL_MPC_SIZES "64x32x8x4 128x32x8x4 256x32x12x4 512x32x12x4"
+#define CTRL_BALRED_SIZES "128x16x8 256x16x8 512x16x8 256x24x12"
+#define CTRL_ZONO_SIZES "256x32x8x32 512x32x8x32 1024x32x12x48 2048x32x12x48"
+#define CTRL_MPPI_SIZES "16x1024x32x8 32x1024x32x8 64x1024x32x8 32x2048x32x12"
 
 // One line per case. A case on another device brings its own prepare.
 static const vs_case cases[] = {
@@ -3862,6 +3868,37 @@ static const vs_case cases[] = {
      "10-core GCD ACF + PACF + robust STL",
      "bm_gpu_ts_acf_stl_f32 (HETERO Metal + 10-core NEON ACF/PACF/STL)",
      "128x2048 256x2048 512x2048 1024x2048", "32x256", vs_ts_prepare},
+    // Whole-machine baremetal control theory, Riccati, Lyapunov, MPC, MOR,
+    // zonotope reachability, and bit-identical MPPI cases.
+    {"ctrl.hetero.riccati.f32",
+     "fastest passing of Apple MPSGraph (exL1/exL0/L1/L0 + .ev), Accelerate "
+     "cblas_sgemm + $NEWLAPACK + 10-core GCD, and zero-malloc 10-core GCD",
+     "bm_gpu_ctrl_riccati_f32 (HETERO simdgroup MMA SDA Metal + 10-core NEON)",
+     CTRL_RICCATI_SIZES, "32x8x4", vs_ctrl_prepare},
+    {"ctrl.hetero.lyapunov.f32",
+     "fastest passing of Apple MPSGraph (exL1/exL0/L1/L0 + .ev), Accelerate "
+     "cblas_sgemm + 10-core GCD, and zero-malloc 10-core GCD",
+     "bm_gpu_ctrl_lyapunov_f32 (HETERO simdgroup MMA doubling Metal + 10-core NEON)",
+     CTRL_LYAP_SIZES, "64x8", vs_ctrl_prepare},
+    {"ctrl.hetero.mpc_solve.f32",
+     "fastest passing of Accelerate cblas_sgemm + 10-core GCD and zero-malloc "
+     "10-core GCD stage-wise Riccati-ADMM MPC",
+     "bm_gpu_ctrl_mpc_solve_f32 (HETERO SRAM Riccati-ADMM Metal + 10-core NEON)",
+     CTRL_MPC_SIZES, "16x16x6x2", vs_ctrl_prepare},
+    {"ctrl.hetero.balred.f32",
+     "fastest passing of Accelerate $NEWLAPACK sgesdd_ + cblas_sgemm + 10-core "
+     "GCD and zero-malloc 10-core GCD",
+     "bm_gpu_ctrl_balred_f32 (HETERO single-CB Jacobi-SVD Metal + 10-core NEON)",
+     CTRL_BALRED_SIZES, "32x8x4", vs_ctrl_prepare},
+    {"ctrl.hetero.zonotope_reach.f32",
+     "fastest passing of Apple MPSGraph (exL1/exL0/L1/L0 + .ev), Accelerate "
+     "cblas_sgemm + 10-core GCD, and zero-malloc 10-core GCD",
+     "bm_gpu_ctrl_zonotope_reach_f32 (HETERO SRAM Girard Metal + 10-core NEON)",
+     CTRL_ZONO_SIZES, "32x16x6x16", vs_ctrl_prepare},
+    {"ctrl.hetero.mppi.f32",
+     "fastest passing of 10-core GCD + vForce and zero-malloc 10-core GCD MPPI",
+     "bm_gpu_ctrl_mppi_f32 (HETERO bit-exact Philox4x32-10 Metal + 10-core NEON)",
+     CTRL_MPPI_SIZES, "4x128x16x4", vs_ctrl_prepare},
 };
 
 #define CASE_COUNT (sizeof cases / sizeof cases[0])

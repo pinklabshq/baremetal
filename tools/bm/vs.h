@@ -1045,4 +1045,15 @@ bm_status vs_power_prepare(const vs_request *request, vs_pair *pair,
 bm_status vs_ts_prepare(const vs_request *request, vs_pair *pair,
                         char *message, size_t message_size);
 
+// Whole-machine baremetal control theory cases (HETERO batched DARE Riccati
+// Structure-Preserving Doubling, HETERO batched Lyapunov doubling, HETERO
+// constrained stage-wise Riccati-ADMM MPC, HETERO batched Balanced Truncation
+// MOR + Hankel singular values, HETERO multi-step Zonotope reachability with
+// Girard order reduction & safety verification, and HETERO bit-identical
+// batched MPPI stochastic optimal control) raced against Apple MPSGraph
+// (exL1/exL0/L1/L0 + .ev), Accelerate (cblas_sgemm, $NEWLAPACK sgesdd_,
+// vForce), and zero-malloc 10-core GCD baselines.
+bm_status vs_ctrl_prepare(const vs_request *request, vs_pair *pair,
+                          char *message, size_t message_size);
+
 #endif
