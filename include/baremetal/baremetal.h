@@ -112,5 +112,6 @@
 #include <baremetal/ctrl.h>
 #include <baremetal/neuro.h>
 #include <baremetal/thermo.h>
+#include <baremetal/stat.h>
 
 #endif
