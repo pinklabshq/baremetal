@@ -337,7 +337,7 @@ if(NOT CMAKE_C_FLAGS MATCHES "-fsanitize" AND NOT BM_SANITIZE)
             $<TARGET_FILE:test_mol> $<TARGET_FILE:test_nufft>
             $<TARGET_FILE:test_eda> $<TARGET_FILE:test_tda>
             $<TARGET_FILE:test_phylo> $<TARGET_FILE:test_terrain>
-            $<TARGET_FILE:test_power>)
+            $<TARGET_FILE:test_power> $<TARGET_FILE:test_ts>)
   set_tests_properties(sme_streaming_only PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 # The listings under tests/sme say the check itself works: it must reject SVE
@@ -2463,3 +2463,30 @@ target_link_libraries(test_power PRIVATE
   "-framework Foundation")
 add_test(NAME power_hw COMMAND test_power hw)
 set_tests_properties(power_hw PROPERTIES LABELS hw TIMEOUT 600)
+
+# test_ts verifies the whole-machine time-series analytics and forecasting
+# engine: strict parameter and data validation with NONFINITE > RANGE priority,
+# exact pure-double O(N^2 m) Matrix Profile brute-force parity (self-join,
+# AB-join, affine motif invariance, smallest-index tie-breaking, discord peak,
+# flat-segment zero-NaN, and extreme-scale immunity), exact delayed-prune PELT
+# bit-identical parity against unpruned Optimal Partitioning across L2,
+# Gaussian, and Poisson models, Lomb-Scargle weighted least-squares identity
+# (direct & Press-Rybicki FFT, super-Nyquist recovery, shift/scale invariance,
+# Baluev FAP), exact DMD and Hankel SSA damped-oscillator eigenvalue and
+# multi-step Koopman forecast recovery, Hyndman ETS state-space parity and
+# forecast-variance monotonicity, ACF/PACF Yule-Walker + AR(p) + CCF lag
+# recovery + STL polynomial reproduction and robust outlier rejection, and
+# 4-thread CPU TSan stress (non-hw); ts_hw verifies CPU/GPU/AUTO/HETERO parity
+# across all six operations, strict MTLStorageModePrivate matrices and
+# NONFINITE > RANGE on private buffers, single-CB chaining of all six _encode
+# APIs at off = 4 between 0xA5 guard canaries plus pre-encoder atomicity and
+# 10 in-flight CBs, extreme 0.01/0.50/0.99 HETERO splits and 66-call steady
+# info == NULL recalibration, and 4-caller shared-handle GPU/HETERO TSan stress.
+bm_add_test(test_ts SOURCES test_ts.m)
+target_compile_options(test_ts PRIVATE
+  $<$<COMPILE_LANGUAGE:OBJC>:-fobjc-arc>)
+target_link_libraries(test_ts PRIVATE
+  "-framework Metal"
+  "-framework Foundation")
+add_test(NAME ts_hw COMMAND test_ts hw)
+set_tests_properties(ts_hw PROPERTIES LABELS hw TIMEOUT 600)
