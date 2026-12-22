@@ -108,5 +108,6 @@
 #include <baremetal/phylo.h>
 #include <baremetal/terrain.h>
 #include <baremetal/power.h>
+#include <baremetal/ts.h>
 
 #endif
