@@ -2738,15 +2738,14 @@ static void eda_sta_run_corner_group(eda_sta_job *j, uint32_t s0, uint32_t s1)
                         const uint32_t u = j->in_src[e];
                         const bm_eda_sta_arc *a = &j->arcs[e];
                         const float su = j->pin_slew ? j->pin_slew[u] : 0.0f;
-                        const float dw = a->r_drv * a->c_wire + a->rc_pi;
-                        const float dg =
-                            a->d0 + a->k_cap * a->c_load +
-                            a->k_slew * (c->slew_scale * su);
-                        const float dmax =
-                            c->delay_scale_late * dg + c->rc_scale_late * dw;
+                        const float dw = fmaf(a->r_drv, a->c_wire, a->rc_pi);
+                        const float dg0 = fmaf(a->k_cap, a->c_load, a->d0);
+                        const float dg = fmaf(a->k_slew * su, c->slew_scale, dg0);
+                        const float dmax = fmaf(c->rc_scale_late, dw,
+                                                c->delay_scale_late * dg);
                         const float dmin =
-                            a->early_ratio * (c->delay_scale_early * dg +
-                                              c->rc_scale_early * dw);
+                            a->early_ratio * fmaf(c->rc_scale_early, dw,
+                                                  c->delay_scale_early * dg);
                         const float cl = al[u] + dmax;
                         const float ce = ae[u] + dmin;
                         if (cl > amx) amx = cl;
@@ -2772,15 +2771,14 @@ static void eda_sta_run_corner_group(eda_sta_job *j, uint32_t s0, uint32_t s1)
                     for (uint32_t idx = o0; idx < o1; idx++) {
                         const uint32_t v = j->out_dst[idx];
                         const bm_eda_sta_arc *a = &j->arcs[j->out_eid[idx]];
-                        const float dw = a->r_drv * a->c_wire + a->rc_pi;
-                        const float dg =
-                            a->d0 + a->k_cap * a->c_load +
-                            a->k_slew * (c->slew_scale * su);
-                        const float dmax =
-                            c->delay_scale_late * dg + c->rc_scale_late * dw;
+                        const float dw = fmaf(a->r_drv, a->c_wire, a->rc_pi);
+                        const float dg0 = fmaf(a->k_cap, a->c_load, a->d0);
+                        const float dg = fmaf(a->k_slew * su, c->slew_scale, dg0);
+                        const float dmax = fmaf(c->rc_scale_late, dw,
+                                                c->delay_scale_late * dg);
                         const float dmin =
-                            a->early_ratio * (c->delay_scale_early * dg +
-                                              c->rc_scale_early * dw);
+                            a->early_ratio * fmaf(c->rc_scale_early, dw,
+                                                  c->delay_scale_early * dg);
                         const float cl = rl[v] - dmax;
                         const float ce = re[v] - dmin;
                         if (cl < rmn) rmn = cl;
