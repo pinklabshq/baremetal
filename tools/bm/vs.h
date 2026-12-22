@@ -1066,4 +1066,13 @@ bm_status vs_ctrl_prepare(const vs_request *request, vs_pair *pair,
 bm_status vs_neuro_prepare(const vs_request *request, vs_pair *pair,
                            char *message, size_t message_size);
 
+// Whole-machine baremetal computational thermodynamics, cubic EOS VLE flash,
+// NASA-7 chemical kinetics, stiff 0D autoignition reactor, Chapman-Enskog gas
+// transport, NASA CEA Gibbs chemical equilibrium, and gray diffuse enclosure
+// radiosity cases raced head to head against Apple MPSGraph (exL1/exL0/L1/L0
+// + .ev), Accelerate ($NEWLAPACK / cblas / vForce), and zero-malloc 10-core
+// GCD baselines.
+bm_status vs_thermo_prepare(const vs_request *request, vs_pair *pair,
+                            char *message, size_t message_size);
+
 #endif

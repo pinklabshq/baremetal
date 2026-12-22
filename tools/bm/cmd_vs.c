@@ -3945,6 +3945,46 @@ static const vs_case cases[] = {
      "cblas_sgemm + vForce + 10-core GCD, and zero-malloc 10-core GCD",
      "bm_gpu_neuro_connectome_f32 (HETERO Metal TG4 + 10-core NEON Kuramoto)",
      NEURO_CONN_SIZES, "16x64x16", vs_neuro_prepare},
+    // Whole-machine baremetal computational thermodynamics cases (Peng-Robinson
+    // isothermal VLE flash, NASA-7 & Arrhenius/Troe chemical rates, stiff 0D
+    // implicit Rosenbrock-2 autoignition reactor, Chapman-Enskog Wilke/Mathur
+    // multi-component gas transport, NASA CEA element-potential Gibbs chemical
+    // equilibrium, and gray diffuse enclosure radiosity) raced against Apple
+    // MPSGraph, Accelerate, and zero-malloc 10-core GCD baselines.
+    {"thermo.hetero.vle_flash.f32",
+     "fastest passing of 10-core GCD + Accelerate vForce and zero-malloc "
+     "10-core GCD Peng-Robinson VLE flash",
+     "bm_gpu_thermo_vle_flash_f32 (HETERO Metal + 10-core NEON PR76 flash)",
+     "8192x8 16384x12 32768x12 32768x16", "512x6", vs_thermo_prepare},
+    {"thermo.hetero.chem_rates.f32",
+     "fastest passing of Apple MPSGraph (exL1/exL0/L1/L0 + .ev), 10-core GCD + "
+     "Accelerate vForce, and zero-malloc 10-core GCD NASA-7 kinetics",
+     "bm_gpu_thermo_chem_rates_f32 (HETERO Metal + 10-core NEON kinetics)",
+     "8192x16x32 16384x16x32 32768x16x32 16384x24x64", "512x8x16",
+     vs_thermo_prepare},
+    {"thermo.hetero.reactor.f32",
+     "fastest passing of Accelerate $NEWLAPACK + 10-core GCD and zero-malloc "
+     "10-core GCD stiff implicit Rosenbrock-2 reactor",
+     "bm_gpu_thermo_reactor_f32 (HETERO simdgroup-32 Metal + 10-core NEON)",
+     "1024x12x16 2048x12x16 4096x12x16 2048x16x16", "128x8x8",
+     vs_thermo_prepare},
+    {"thermo.hetero.transport.f32",
+     "fastest passing of Apple MPSGraph (exL1/exL0/L1/L0 + .ev), 10-core GCD + "
+     "Accelerate vForce, and zero-malloc 10-core GCD Chapman-Enskog transport",
+     "bm_gpu_thermo_transport_f32 (HETERO Metal + 10-core NEON transport)",
+     "8192x16 16384x16 32768x16 16384x24", "512x8", vs_thermo_prepare},
+    {"thermo.hetero.gibbs_eq.f32",
+     "fastest passing of Accelerate $NEWLAPACK + 10-core GCD and zero-malloc "
+     "10-core GCD NASA CEA Gibbs chemical equilibrium",
+     "bm_gpu_thermo_gibbs_eq_f32 (HETERO df2 Metal + 10-core NEON CEA solver)",
+     "4096x16x5 8192x16x5 16384x16x5 8192x24x6", "256x10x4",
+     vs_thermo_prepare},
+    {"thermo.hetero.radiosity.f32",
+     "fastest passing of Apple MPSGraph (exL1/exL0/L1/L0 + .ev), Accelerate "
+     "$NEWLAPACK sgesv_ + cblas_sgemm + 10-core GCD, and zero-malloc 10-core "
+     "GCD gray enclosure radiosity",
+     "bm_gpu_thermo_radiosity_f32 (HETERO simdgroup_float8x8 LU + NEON)",
+     "64x128 128x128 256x128 128x256", "16x32", vs_thermo_prepare},
 };
 
 #define CASE_COUNT (sizeof cases / sizeof cases[0])
