@@ -613,13 +613,11 @@ static bm_status cpu_fft1d_init(cpu_fft1d_plan *p, uint32_t n, int inv)
             if (st > 0u) {
                 const uint32_t off = p->tw_off[st];
                 const double base = sign * NUFFT_TWO_PI / (double)(m * rad);
-                for (uint32_t r = 0u; r < m; r++) {
-                    for (uint32_t q = 1u; q < rad; q++) {
+                for (uint32_t q = 1u; q < rad; q++) {
+                    for (uint32_t r = 0u; r < m; r++) {
                         const double ang = base * (double)(r * q);
-                        p->tw_re[off + r * (rad - 1u) + (q - 1u)] =
-                            (float)cos(ang);
-                        p->tw_im[off + r * (rad - 1u) + (q - 1u)] =
-                            (float)sin(ang);
+                        p->tw_re[off + (q - 1u) * m + r] = (float)cos(ang);
+                        p->tw_im[off + (q - 1u) * m + r] = (float)sin(ang);
                     }
                 }
             }
@@ -751,10 +749,25 @@ static inline void radix8_neon(float32x4_t r[8], float32x4_t i[8], int inv)
     r[7] = vsubq_f32(ar3, t3r); i[7] = vsubq_f32(ai3, t3i);
 }
 
+static inline void transpose4x4_f32(float32x4_t a0, float32x4_t a1,
+                                    float32x4_t a2, float32x4_t a3,
+                                    float32x4_t *b0, float32x4_t *b1,
+                                    float32x4_t *b2, float32x4_t *b3)
+{
+    const float32x4_t t0 = vtrn1q_f32(a0, a1);
+    const float32x4_t t1 = vtrn2q_f32(a0, a1);
+    const float32x4_t t2 = vtrn1q_f32(a2, a3);
+    const float32x4_t t3 = vtrn2q_f32(a2, a3);
+    *b0 = vcombine_f32(vget_low_f32(t0), vget_low_f32(t2));
+    *b1 = vcombine_f32(vget_low_f32(t1), vget_low_f32(t3));
+    *b2 = vcombine_f32(vget_high_f32(t0), vget_high_f32(t2));
+    *b3 = vcombine_f32(vget_high_f32(t1), vget_high_f32(t3));
+}
+
 // Executes a single 1D Stockham FFT on split-complex (ar, ai) using scratch
-// (br, bi), each of length n. Result lands in (ar, ai).
-static void cpu_fft1d_split_exec(const cpu_fft1d_plan *p, float *ar, float *ai,
-                                 float *br, float *bi)
+// (br, bi). Returns 1 if final output is in (br, bi), 0 if in (ar, ai).
+static int cpu_fft1d_split_exec_raw(const cpu_fft1d_plan *p, float *ar,
+                                    float *ai, float *br, float *bi)
 {
     const uint32_t n = p->n;
     const int inv = p->inv;
@@ -777,18 +790,10 @@ static void cpu_fft1d_split_exec(const cpu_fft1d_plan *p, float *ar, float *ai,
                         }
                         if (st > 0u) {
                             for (uint32_t q = 1u; q < 8u; q++) {
-                                const float tw_r[4] = {
-                                    twr[(r + 0u) * 7u + (q - 1u)],
-                                    twr[(r + 1u) * 7u + (q - 1u)],
-                                    twr[(r + 2u) * 7u + (q - 1u)],
-                                    twr[(r + 3u) * 7u + (q - 1u)]};
-                                const float tw_i[4] = {
-                                    twi[(r + 0u) * 7u + (q - 1u)],
-                                    twi[(r + 1u) * 7u + (q - 1u)],
-                                    twi[(r + 2u) * 7u + (q - 1u)],
-                                    twi[(r + 3u) * 7u + (q - 1u)]};
-                                const float32x4_t wr = vld1q_f32(tw_r);
-                                const float32x4_t wi = vld1q_f32(tw_i);
+                                const float32x4_t wr =
+                                    vld1q_f32(twr + (q - 1u) * m + r);
+                                const float32x4_t wi =
+                                    vld1q_f32(twi + (q - 1u) * m + r);
                                 const float32x4_t tr =
                                     vfmsq_f32(vmulq_f32(xr[q], wr), xi[q], wi);
                                 const float32x4_t ti =
@@ -805,6 +810,35 @@ static void cpu_fft1d_split_exec(const cpu_fft1d_plan *p, float *ar, float *ai,
                         }
                     }
                 }
+            } else if (m == 1u && s >= 4u) {
+                // Stage 0 (st==0, m==1): 4-wide NEON across adjacent j + 4x4 transpose
+                for (uint32_t j = 0u; j < s; j += 4u) {
+                    float32x4_t xr[8], xi[8];
+                    for (uint32_t q = 0u; q < 8u; q++) {
+                        xr[q] = vld1q_f32(sr + q * s + j);
+                        xi[q] = vld1q_f32(si + q * s + j);
+                    }
+                    radix8_neon(xr, xi, inv);
+                    float32x4_t lr0, lr1, lr2, lr3, hr0, hr1, hr2, hr3;
+                    float32x4_t li0, li1, li2, li3, hi0, hi1, hi2, hi3;
+                    transpose4x4_f32(xr[0], xr[1], xr[2], xr[3], &lr0, &lr1,
+                                     &lr2, &lr3);
+                    transpose4x4_f32(xr[4], xr[5], xr[6], xr[7], &hr0, &hr1,
+                                     &hr2, &hr3);
+                    transpose4x4_f32(xi[0], xi[1], xi[2], xi[3], &li0, &li1,
+                                     &li2, &li3);
+                    transpose4x4_f32(xi[4], xi[5], xi[6], xi[7], &hi0, &hi1,
+                                     &hi2, &hi3);
+                    const uint32_t ob = j * 8u;
+                    vst1q_f32(dr + ob + 0u, lr0);  vst1q_f32(dr + ob + 4u, hr0);
+                    vst1q_f32(dr + ob + 8u, lr1);  vst1q_f32(dr + ob + 12u, hr1);
+                    vst1q_f32(dr + ob + 16u, lr2); vst1q_f32(dr + ob + 20u, hr2);
+                    vst1q_f32(dr + ob + 24u, lr3); vst1q_f32(dr + ob + 28u, hr3);
+                    vst1q_f32(di + ob + 0u, li0);  vst1q_f32(di + ob + 4u, hi0);
+                    vst1q_f32(di + ob + 8u, li1);  vst1q_f32(di + ob + 12u, hi1);
+                    vst1q_f32(di + ob + 16u, li2); vst1q_f32(di + ob + 20u, hi2);
+                    vst1q_f32(di + ob + 24u, li3); vst1q_f32(di + ob + 28u, hi3);
+                }
             } else {
                 for (uint32_t j = 0u; j < s; j++) {
                     for (uint32_t r = 0u; r < m; r++) {
@@ -815,11 +849,11 @@ static void cpu_fft1d_split_exec(const cpu_fft1d_plan *p, float *ar, float *ai,
                             xi[q] = si[idx];
                         }
                         if (st > 0u) {
-                            const float *wr = twr + r * 7u;
-                            const float *wi = twi + r * 7u;
                             for (uint32_t q = 1u; q < 8u; q++) {
-                                cpx_mul_f32(xr[q], xi[q], wr[q - 1u],
-                                            wi[q - 1u], &xr[q], &xi[q]);
+                                cpx_mul_f32(xr[q], xi[q],
+                                            twr[(q - 1u) * m + r],
+                                            twi[(q - 1u) * m + r], &xr[q],
+                                            &xi[q]);
                             }
                         }
                         radix8_f32(xr, xi, inv);
@@ -843,18 +877,10 @@ static void cpu_fft1d_split_exec(const cpu_fft1d_plan *p, float *ar, float *ai,
                         }
                         if (st > 0u) {
                             for (uint32_t q = 1u; q < 4u; q++) {
-                                const float tw_r[4] = {
-                                    twr[(r + 0u) * 3u + (q - 1u)],
-                                    twr[(r + 1u) * 3u + (q - 1u)],
-                                    twr[(r + 2u) * 3u + (q - 1u)],
-                                    twr[(r + 3u) * 3u + (q - 1u)]};
-                                const float tw_i[4] = {
-                                    twi[(r + 0u) * 3u + (q - 1u)],
-                                    twi[(r + 1u) * 3u + (q - 1u)],
-                                    twi[(r + 2u) * 3u + (q - 1u)],
-                                    twi[(r + 3u) * 3u + (q - 1u)]};
-                                const float32x4_t wr = vld1q_f32(tw_r);
-                                const float32x4_t wi = vld1q_f32(tw_i);
+                                const float32x4_t wr =
+                                    vld1q_f32(twr + (q - 1u) * m + r);
+                                const float32x4_t wi =
+                                    vld1q_f32(twi + (q - 1u) * m + r);
                                 const float32x4_t tr =
                                     vfmsq_f32(vmulq_f32(xr[q], wr), xi[q], wi);
                                 const float32x4_t ti =
@@ -872,6 +898,27 @@ static void cpu_fft1d_split_exec(const cpu_fft1d_plan *p, float *ar, float *ai,
                         }
                     }
                 }
+            } else if (m == 1u && s >= 4u) {
+                for (uint32_t j = 0u; j < s; j += 4u) {
+                    float32x4_t x0r = vld1q_f32(sr + 0u * s + j),
+                                x0i = vld1q_f32(si + 0u * s + j);
+                    float32x4_t x1r = vld1q_f32(sr + 1u * s + j),
+                                x1i = vld1q_f32(si + 1u * s + j);
+                    float32x4_t x2r = vld1q_f32(sr + 2u * s + j),
+                                x2i = vld1q_f32(si + 2u * s + j);
+                    float32x4_t x3r = vld1q_f32(sr + 3u * s + j),
+                                x3i = vld1q_f32(si + 3u * s + j);
+                    radix4_neon(&x0r, &x0i, &x1r, &x1i, &x2r, &x2i, &x3r, &x3i,
+                                inv);
+                    float32x4_t br0, br1, br2, br3, bi0, bi1, bi2, bi3;
+                    transpose4x4_f32(x0r, x1r, x2r, x3r, &br0, &br1, &br2, &br3);
+                    transpose4x4_f32(x0i, x1i, x2i, x3i, &bi0, &bi1, &bi2, &bi3);
+                    const uint32_t ob = j * 4u;
+                    vst1q_f32(dr + ob + 0u, br0);  vst1q_f32(dr + ob + 4u, br1);
+                    vst1q_f32(dr + ob + 8u, br2);  vst1q_f32(dr + ob + 12u, br3);
+                    vst1q_f32(di + ob + 0u, bi0);  vst1q_f32(di + ob + 4u, bi1);
+                    vst1q_f32(di + ob + 8u, bi2);  vst1q_f32(di + ob + 12u, bi3);
+                }
             } else {
                 for (uint32_t j = 0u; j < s; j++) {
                     for (uint32_t r = 0u; r < m; r++) {
@@ -884,11 +931,12 @@ static void cpu_fft1d_split_exec(const cpu_fft1d_plan *p, float *ar, float *ai,
                         float x3r = sr[(j + 3u * s) * m + r],
                               x3i = si[(j + 3u * s) * m + r];
                         if (st > 0u) {
-                            const float *wr = twr + r * 3u;
-                            const float *wi = twi + r * 3u;
-                            cpx_mul_f32(x1r, x1i, wr[0], wi[0], &x1r, &x1i);
-                            cpx_mul_f32(x2r, x2i, wr[1], wi[1], &x2r, &x2i);
-                            cpx_mul_f32(x3r, x3i, wr[2], wi[2], &x3r, &x3i);
+                            cpx_mul_f32(x1r, x1i, twr[0u * m + r],
+                                        twi[0u * m + r], &x1r, &x1i);
+                            cpx_mul_f32(x2r, x2i, twr[1u * m + r],
+                                        twi[1u * m + r], &x2r, &x2i);
+                            cpx_mul_f32(x3r, x3i, twr[2u * m + r],
+                                        twi[2u * m + r], &x3r, &x3i);
                         }
                         radix4_f32(&x0r, &x0i, &x1r, &x1i, &x2r, &x2i, &x3r,
                                    &x3i, inv);
@@ -901,19 +949,167 @@ static void cpu_fft1d_split_exec(const cpu_fft1d_plan *p, float *ar, float *ai,
                 }
             }
         } else {
-            // radix-2
+            // radix-2 (4-wide NEON when m >= 4)
+            if (m >= 4u) {
+                for (uint32_t j = 0u; j < s; j++) {
+                    for (uint32_t r = 0u; r < m; r += 4u) {
+                        const uint32_t i0 = (j + 0u * s) * m + r;
+                        const uint32_t i1 = (j + 1u * s) * m + r;
+                        float32x4_t x0r = vld1q_f32(sr + i0);
+                        float32x4_t x0i = vld1q_f32(si + i0);
+                        float32x4_t x1r = vld1q_f32(sr + i1);
+                        float32x4_t x1i = vld1q_f32(si + i1);
+                        if (st > 0u) {
+                            const float32x4_t wr = vld1q_f32(twr + r);
+                            const float32x4_t wi = vld1q_f32(twi + r);
+                            const float32x4_t tr =
+                                vfmsq_f32(vmulq_f32(x1r, wr), x1i, wi);
+                            const float32x4_t ti =
+                                vfmaq_f32(vmulq_f32(x1r, wi), x1i, wr);
+                            x1r = tr;
+                            x1i = ti;
+                        }
+                        const uint32_t ob = j * (2u * m) + r;
+                        vst1q_f32(dr + ob, vaddq_f32(x0r, x1r));
+                        vst1q_f32(di + ob, vaddq_f32(x0i, x1i));
+                        vst1q_f32(dr + ob + m, vsubq_f32(x0r, x1r));
+                        vst1q_f32(di + ob + m, vsubq_f32(x0i, x1i));
+                    }
+                }
+            } else {
+                for (uint32_t j = 0u; j < s; j++) {
+                    for (uint32_t r = 0u; r < m; r++) {
+                        const uint32_t i0 = (j + 0u * s) * m + r;
+                        const uint32_t i1 = (j + 1u * s) * m + r;
+                        float x0r = sr[i0], x0i = si[i0];
+                        float x1r = sr[i1], x1i = si[i1];
+                        if (st > 0u) {
+                            cpx_mul_f32(x1r, x1i, twr[r], twi[r], &x1r, &x1i);
+                        }
+                        const uint32_t ob = j * (2u * m) + r;
+                        dr[ob] = x0r + x1r; di[ob] = x0i + x1i;
+                        dr[ob + m] = x0r - x1r; di[ob + m] = x0i - x1i;
+                    }
+                }
+            }
+        }
+        float *tr = sr; sr = dr; dr = tr;
+        float *ti = si; si = di; di = ti;
+        m *= rad;
+    }
+    return (sr != ar) ? 1 : 0;
+}
+
+static void cpu_fft1d_split_exec(const cpu_fft1d_plan *p, float *ar, float *ai,
+                                 float *br, float *bi)
+{
+    if (cpu_fft1d_split_exec_raw(p, ar, ai, br, bi)) {
+        memcpy(ar, br, (size_t)p->n * sizeof(float));
+        memcpy(ai, bi, (size_t)p->n * sizeof(float));
+    }
+}
+
+// 4-column simultaneous NEON 1D Stockham FFT on split-complex [n][4] arrays
+// (each point i holds 4 adjacent columns contiguously). 100% NEON on every stage!
+static void cpu_fft1d_col4_neon(const cpu_fft1d_plan *p, float *ar, float *ai,
+                                float *br, float *bi)
+{
+    const uint32_t n = p->n;
+    const int inv = p->inv;
+    float *sr = ar, *si = ai, *dr = br, *di = bi;
+    uint32_t m = 1u;
+    for (uint32_t st = 0u; st < p->nstages; st++) {
+        const uint32_t rad = p->rad[st];
+        const uint32_t s = n / (m * rad);
+        const float *twr = p->tw_re + p->tw_off[st];
+        const float *twi = p->tw_im + p->tw_off[st];
+        if (rad == 8u) {
             for (uint32_t j = 0u; j < s; j++) {
                 for (uint32_t r = 0u; r < m; r++) {
-                    const uint32_t i0 = (j + 0u * s) * m + r;
-                    const uint32_t i1 = (j + 1u * s) * m + r;
-                    float x0r = sr[i0], x0i = si[i0];
-                    float x1r = sr[i1], x1i = si[i1];
-                    if (st > 0u) {
-                        cpx_mul_f32(x1r, x1i, twr[r], twi[r], &x1r, &x1i);
+                    float32x4_t xr[8], xi[8];
+                    for (uint32_t q = 0u; q < 8u; q++) {
+                        const uint32_t idx = ((j + q * s) * m + r) * 4u;
+                        xr[q] = vld1q_f32(sr + idx);
+                        xi[q] = vld1q_f32(si + idx);
                     }
-                    const uint32_t ob = j * (2u * m) + r;
-                    dr[ob] = x0r + x1r; di[ob] = x0i + x1i;
-                    dr[ob + m] = x0r - x1r; di[ob + m] = x0i - x1i;
+                    if (st > 0u) {
+                        for (uint32_t q = 1u; q < 8u; q++) {
+                            const float32x4_t wr =
+                                vdupq_n_f32(twr[(q - 1u) * m + r]);
+                            const float32x4_t wi =
+                                vdupq_n_f32(twi[(q - 1u) * m + r]);
+                            const float32x4_t tr =
+                                vfmsq_f32(vmulq_f32(xr[q], wr), xi[q], wi);
+                            const float32x4_t ti =
+                                vfmaq_f32(vmulq_f32(xr[q], wi), xi[q], wr);
+                            xr[q] = tr;
+                            xi[q] = ti;
+                        }
+                    }
+                    radix8_neon(xr, xi, inv);
+                    const uint32_t ob = (j * (8u * m) + r) * 4u;
+                    for (uint32_t q = 0u; q < 8u; q++) {
+                        vst1q_f32(dr + ob + q * m * 4u, xr[q]);
+                        vst1q_f32(di + ob + q * m * 4u, xi[q]);
+                    }
+                }
+            }
+        } else if (rad == 4u) {
+            for (uint32_t j = 0u; j < s; j++) {
+                for (uint32_t r = 0u; r < m; r++) {
+                    float32x4_t xr[4], xi[4];
+                    for (uint32_t q = 0u; q < 4u; q++) {
+                        const uint32_t idx = ((j + q * s) * m + r) * 4u;
+                        xr[q] = vld1q_f32(sr + idx);
+                        xi[q] = vld1q_f32(si + idx);
+                    }
+                    if (st > 0u) {
+                        for (uint32_t q = 1u; q < 4u; q++) {
+                            const float32x4_t wr =
+                                vdupq_n_f32(twr[(q - 1u) * m + r]);
+                            const float32x4_t wi =
+                                vdupq_n_f32(twi[(q - 1u) * m + r]);
+                            const float32x4_t tr =
+                                vfmsq_f32(vmulq_f32(xr[q], wr), xi[q], wi);
+                            const float32x4_t ti =
+                                vfmaq_f32(vmulq_f32(xr[q], wi), xi[q], wr);
+                            xr[q] = tr;
+                            xi[q] = ti;
+                        }
+                    }
+                    radix4_neon(&xr[0], &xi[0], &xr[1], &xi[1], &xr[2], &xi[2],
+                                &xr[3], &xi[3], inv);
+                    const uint32_t ob = (j * (4u * m) + r) * 4u;
+                    for (uint32_t q = 0u; q < 4u; q++) {
+                        vst1q_f32(dr + ob + q * m * 4u, xr[q]);
+                        vst1q_f32(di + ob + q * m * 4u, xi[q]);
+                    }
+                }
+            }
+        } else {
+            for (uint32_t j = 0u; j < s; j++) {
+                for (uint32_t r = 0u; r < m; r++) {
+                    const uint32_t i0 = ((j + 0u * s) * m + r) * 4u;
+                    const uint32_t i1 = ((j + 1u * s) * m + r) * 4u;
+                    float32x4_t x0r = vld1q_f32(sr + i0),
+                                x0i = vld1q_f32(si + i0);
+                    float32x4_t x1r = vld1q_f32(sr + i1),
+                                x1i = vld1q_f32(si + i1);
+                    if (st > 0u) {
+                        const float32x4_t wr = vdupq_n_f32(twr[r]);
+                        const float32x4_t wi = vdupq_n_f32(twi[r]);
+                        const float32x4_t tr =
+                            vfmsq_f32(vmulq_f32(x1r, wr), x1i, wi);
+                        const float32x4_t ti =
+                            vfmaq_f32(vmulq_f32(x1r, wi), x1i, wr);
+                        x1r = tr;
+                        x1i = ti;
+                    }
+                    const uint32_t ob = (j * (2u * m) + r) * 4u;
+                    vst1q_f32(dr + ob, vaddq_f32(x0r, x1r));
+                    vst1q_f32(di + ob, vaddq_f32(x0i, x1i));
+                    vst1q_f32(dr + ob + m * 4u, vsubq_f32(x0r, x1r));
+                    vst1q_f32(di + ob + m * 4u, vsubq_f32(x0i, x1i));
                 }
             }
         }
@@ -922,8 +1118,8 @@ static void cpu_fft1d_split_exec(const cpu_fft1d_plan *p, float *ar, float *ai,
         m *= rad;
     }
     if (sr != ar) {
-        memcpy(ar, sr, (size_t)n * sizeof(float));
-        memcpy(ai, si, (size_t)n * sizeof(float));
+        memcpy(ar, sr, (size_t)n * 4u * sizeof(float));
+        memcpy(ai, si, (size_t)n * 4u * sizeof(float));
     }
 }
 
@@ -2383,8 +2579,13 @@ NUFFT_HIDDEN bm_status bm_nufft_czt_build_chirps(
     const double mag_w = hypot(wr, wi);
     if (mag_a == 0.0 || mag_w == 0.0) return BM_ERR_RANGE;
 
-    const double log_a = log(mag_a);
-    const double log_w = log(mag_w);
+    // Snap values within 0.5*FLT_EPSILON of magnitude 1 to exact magnitude 1 so
+    // float32 quantization of (cos(theta), sin(theta)) never blows up |W|^(N^2/2)
+    // on large prime-length DFTs and zoom contours (e.g. N >= 16381).
+    const int mag1_a = (fabs(mag_a - 1.0) <= 6e-8);
+    const int mag1_w = (fabs(mag_w - 1.0) <= 6e-8);
+    const double log_a = mag1_a ? 0.0 : log(mag_a);
+    const double log_w = mag1_w ? 0.0 : log(mag_w);
     const double max_n = (double)(n_in > 1u ? (n_in - 1u) : 0u);
     const double max_k = (double)(n_out > 1u ? (n_out - 1u) : 0u);
     const double max_m = max_n > max_k ? max_n : max_k;
@@ -2410,9 +2611,6 @@ NUFFT_HIDDEN bm_status bm_nufft_czt_build_chirps(
     double tau_26 = tau_hi * scale26;
     tau_26 -= floor(tau_26);
 
-    const int unit_a = (fabs(log_a) < 1e-14);
-    const int unit_w = (fabs(log_w) < 1e-14);
-
     if (pre_chirp != NULL) {
         for (uint32_t n = 0u; n < n_in; n++) {
             double qt = czt_quad_turns((uint64_t)n, tau_hi, tau_lo, tau_26);
@@ -2422,7 +2620,7 @@ NUFFT_HIDDEN bm_status bm_nufft_czt_build_chirps(
             tr -= floor(tr);
             const double ang = tr * NUFFT_TWO_PI;
             const double mag =
-                (unit_a && unit_w)
+                (mag1_a && mag1_w)
                     ? 1.0
                     : exp(-(double)n * log_a +
                           0.5 * (double)n * (double)n * log_w);
@@ -2436,7 +2634,7 @@ NUFFT_HIDDEN bm_status bm_nufft_czt_build_chirps(
                 czt_quad_turns((uint64_t)k, tau_hi, tau_lo, tau_26);
             const double ang = qt * NUFFT_TWO_PI;
             const double mag =
-                unit_w ? 1.0 : exp(0.5 * (double)k * (double)k * log_w);
+                mag1_w ? 1.0 : exp(0.5 * (double)k * (double)k * log_w);
             post_chirp[2u * k] = (float)(mag * cos(ang));
             post_chirp[2u * k + 1u] = (float)(mag * sin(ang));
         }
@@ -2448,7 +2646,7 @@ NUFFT_HIDDEN bm_status bm_nufft_czt_build_chirps(
                 czt_quad_turns((uint64_t)k, tau_hi, tau_lo, tau_26);
             const double ang = -qt * NUFFT_TWO_PI;
             const double mag =
-                unit_w ? 1.0 : exp(-0.5 * (double)k * (double)k * log_w);
+                mag1_w ? 1.0 : exp(-0.5 * (double)k * (double)k * log_w);
             h_buf[2u * k] = (float)(mag * cos(ang));
             h_buf[2u * k + 1u] = (float)(mag * sin(ang));
         }
@@ -2457,7 +2655,7 @@ NUFFT_HIDDEN bm_status bm_nufft_czt_build_chirps(
                 czt_quad_turns((uint64_t)n, tau_hi, tau_lo, tau_26);
             const double ang = -qt * NUFFT_TWO_PI;
             const double mag =
-                unit_w ? 1.0 : exp(-0.5 * (double)n * (double)n * log_w);
+                mag1_w ? 1.0 : exp(-0.5 * (double)n * (double)n * log_w);
             const uint32_t idx = L - n;
             h_buf[2u * idx] = (float)(mag * cos(ang));
             h_buf[2u * idx + 1u] = (float)(mag * sin(ang));
@@ -2466,17 +2664,250 @@ NUFFT_HIDDEN bm_status bm_nufft_czt_build_chirps(
     return BM_OK;
 }
 
-typedef struct czt_batch_ctx {
-    const float *x_in;
-    float *y_out;
-    const float *pre;
-    const float *post;
-    const float *H;
-    const cpu_fft1d_plan *pfwd;
-    const cpu_fft1d_plan *pinv;
+typedef struct cpu_czt_entry {
     uint32_t n_in;
     uint32_t n_out;
     uint32_t L;
+    uint32_t a_re_bits;
+    uint32_t a_im_bits;
+    uint32_t w_re_bits;
+    uint32_t w_im_bits;
+    uint64_t stamp;
+    _Atomic uint32_t refs;
+    float *pre;
+    float *post;
+    float *H_scaled;
+    int has_plans;
+    cpu_fft1d_plan pfwd;
+    cpu_fft1d_plan pinv;
+    int has_bailey;
+    uint32_t n1;
+    uint32_t n2;
+    cpu_fft1d_plan p1_fwd;
+    cpu_fft1d_plan p1_inv;
+    cpu_fft1d_plan p2_fwd;
+    cpu_fft1d_plan p2_inv;
+    float *pre_re;
+    float *pre_im;
+    float *post_re;
+    float *post_im;
+    float *H_re;
+    float *H_im;
+    float *bw_step_re;
+    float *bw_step_im;
+    float *bw_blk_re;
+    float *bw_blk_im;
+} cpu_czt_entry;
+
+#define CPU_CZT_CACHE_MAX 16u
+static pthread_mutex_t g_cpu_czt_mu = PTHREAD_MUTEX_INITIALIZER;
+static cpu_czt_entry *g_cpu_czt_cache[CPU_CZT_CACHE_MAX];
+static uint64_t g_cpu_czt_stamp = 0ull;
+
+static void cpu_czt_entry_release(cpu_czt_entry *e)
+{
+    if (e == NULL) return;
+    if (atomic_fetch_sub_explicit(&e->refs, 1u, memory_order_acq_rel) == 1u) {
+        if (e->has_plans) {
+            cpu_fft1d_free(&e->pfwd);
+            cpu_fft1d_free(&e->pinv);
+        }
+        if (e->has_bailey) {
+            cpu_fft1d_free(&e->p1_fwd);
+            cpu_fft1d_free(&e->p1_inv);
+            cpu_fft1d_free(&e->p2_fwd);
+            cpu_fft1d_free(&e->p2_inv);
+        }
+        free(e->pre);
+        free(e->post);
+        free(e->H_scaled);
+        free(e->pre_re);
+        free(e->pre_im);
+        free(e->post_re);
+        free(e->post_im);
+        free(e->H_re);
+        free(e->H_im);
+        free(e->bw_step_re);
+        free(e->bw_step_im);
+        free(e->bw_blk_re);
+        free(e->bw_blk_im);
+        free(e);
+    }
+}
+
+__attribute__((destructor)) static void cpu_czt_cache_cleanup(void)
+{
+    pthread_mutex_lock(&g_cpu_czt_mu);
+    for (uint32_t i = 0u; i < CPU_CZT_CACHE_MAX; i++) {
+        cpu_czt_entry_release(g_cpu_czt_cache[i]);
+        g_cpu_czt_cache[i] = NULL;
+    }
+    pthread_mutex_unlock(&g_cpu_czt_mu);
+}
+
+static inline uint32_t f32_bits(float v)
+{
+    uint32_t u = 0u;
+    memcpy(&u, &v, sizeof u);
+    return u;
+}
+
+static bm_status cpu_czt_cache_get(uint32_t n_in, uint32_t n_out, uint32_t L,
+                                   float a_re, float a_im, float w_re,
+                                   float w_im, uint32_t threads,
+                                   cpu_czt_entry **out)
+{
+    const uint32_t arb = f32_bits(a_re), aib = f32_bits(a_im);
+    const uint32_t wrb = f32_bits(w_re), wib = f32_bits(w_im);
+    pthread_mutex_lock(&g_cpu_czt_mu);
+    for (uint32_t i = 0u; i < CPU_CZT_CACHE_MAX; i++) {
+        cpu_czt_entry *e = g_cpu_czt_cache[i];
+        if (e != NULL && e->n_in == n_in && e->n_out == n_out && e->L == L &&
+            e->a_re_bits == arb && e->a_im_bits == aib &&
+            e->w_re_bits == wrb && e->w_im_bits == wib) {
+            e->stamp = ++g_cpu_czt_stamp;
+            atomic_fetch_add_explicit(&e->refs, 1u, memory_order_relaxed);
+            pthread_mutex_unlock(&g_cpu_czt_mu);
+            *out = e;
+            return BM_OK;
+        }
+    }
+    pthread_mutex_unlock(&g_cpu_czt_mu);
+
+    cpu_czt_entry *e = (cpu_czt_entry *)calloc(1u, sizeof(cpu_czt_entry));
+    if (e == NULL) return BM_ERR_MEMORY;
+    e->n_in = n_in;
+    e->n_out = n_out;
+    e->L = L;
+    e->a_re_bits = arb;
+    e->a_im_bits = aib;
+    e->w_re_bits = wrb;
+    e->w_im_bits = wib;
+    atomic_init(&e->refs, 1u);
+    e->pre = (float *)nufft_aligned_alloc((size_t)n_in * 2u * sizeof(float));
+    e->post = (float *)nufft_aligned_alloc((size_t)n_out * 2u * sizeof(float));
+    e->H_scaled = (float *)nufft_aligned_alloc((size_t)L * 2u * sizeof(float));
+    if (e->pre == NULL || e->post == NULL || e->H_scaled == NULL) {
+        cpu_czt_entry_release(e);
+        return BM_ERR_MEMORY;
+    }
+    bm_status st = bm_nufft_czt_build_chirps(n_in, n_out, L, a_re, a_im, w_re,
+                                             w_im, e->pre, e->post,
+                                             e->H_scaled);
+    if (st == BM_OK) st = cpu_fft1d_any(e->H_scaled, L, 0, threads);
+    if (st == BM_OK) {
+        const float inv_L = 1.0f / (float)L;
+        for (size_t i = 0u; i < (size_t)L * 2u; i++) e->H_scaled[i] *= inv_L;
+        if (L >= 4096u && L <= 262144u) {
+            const uint32_t n1 = (L <= 65536u) ? 64u : 128u;
+            const uint32_t n2 = L / n1;
+            const uint32_t nblk = n1 >> 4;
+            e->n1 = n1;
+            e->n2 = n2;
+            e->pre_re = (float *)nufft_aligned_alloc((size_t)n_in * sizeof(float));
+            e->pre_im = (float *)nufft_aligned_alloc((size_t)n_in * sizeof(float));
+            e->post_re = (float *)nufft_aligned_alloc((size_t)n_out * sizeof(float));
+            e->post_im = (float *)nufft_aligned_alloc((size_t)n_out * sizeof(float));
+            e->H_re = (float *)nufft_aligned_alloc((size_t)L * sizeof(float));
+            e->H_im = (float *)nufft_aligned_alloc((size_t)L * sizeof(float));
+            e->bw_step_re = (float *)nufft_aligned_alloc((size_t)n2 * sizeof(float));
+            e->bw_step_im = (float *)nufft_aligned_alloc((size_t)n2 * sizeof(float));
+            e->bw_blk_re =
+                (float *)nufft_aligned_alloc((size_t)nblk * n2 * sizeof(float));
+            e->bw_blk_im =
+                (float *)nufft_aligned_alloc((size_t)nblk * n2 * sizeof(float));
+            if (e->pre_re == NULL || e->pre_im == NULL || e->post_re == NULL ||
+                e->post_im == NULL || e->H_re == NULL || e->H_im == NULL ||
+                e->bw_step_re == NULL || e->bw_step_im == NULL ||
+                e->bw_blk_re == NULL || e->bw_blk_im == NULL) {
+                st = BM_ERR_MEMORY;
+            } else {
+                st = cpu_fft1d_init(&e->p1_fwd, n1, 0);
+                if (st == BM_OK) st = cpu_fft1d_init(&e->p1_inv, n1, 1);
+                if (st == BM_OK) st = cpu_fft1d_init(&e->p2_fwd, n2, 0);
+                if (st == BM_OK) st = cpu_fft1d_init(&e->p2_inv, n2, 1);
+                if (st == BM_OK) {
+                    e->has_bailey = 1;
+                    for (uint32_t i = 0u; i < n_in; i++) {
+                        e->pre_re[i] = e->pre[2u * i];
+                        e->pre_im[i] = e->pre[2u * i + 1u];
+                    }
+                    for (uint32_t i = 0u; i < n_out; i++) {
+                        e->post_re[i] = e->post[2u * i];
+                        e->post_im[i] = e->post[2u * i + 1u];
+                    }
+                    for (uint32_t r = 0u; r < n1; r++) {
+                        for (uint32_t k2 = 0u; k2 < n2; k2++) {
+                            const uint32_t src = k2 * n1 + r;
+                            e->H_re[(size_t)r * n2 + k2] = e->H_scaled[2u * src];
+                            e->H_im[(size_t)r * n2 + k2] =
+                                e->H_scaled[2u * src + 1u];
+                        }
+                    }
+                    const double base = -NUFFT_TWO_PI / (double)L;
+                    for (uint32_t c = 0u; c < n2; c++) {
+                        const double a = base * (double)c;
+                        e->bw_step_re[c] = (float)cos(a);
+                        e->bw_step_im[c] = (float)sin(a);
+                    }
+                    for (uint32_t g = 0u; g < nblk; g++) {
+                        const double ag = base * (double)(g << 4);
+                        for (uint32_t c = 0u; c < n2; c++) {
+                            const double a = ag * (double)c;
+                            e->bw_blk_re[(size_t)g * n2 + c] = (float)cos(a);
+                            e->bw_blk_im[(size_t)g * n2 + c] = (float)sin(a);
+                        }
+                    }
+                } else {
+                    cpu_fft1d_free(&e->p1_fwd);
+                    cpu_fft1d_free(&e->p1_inv);
+                    cpu_fft1d_free(&e->p2_fwd);
+                    cpu_fft1d_free(&e->p2_inv);
+                }
+            }
+        } else if (L < 4096u) {
+            st = cpu_fft1d_init(&e->pfwd, L, 0);
+            if (st == BM_OK) st = cpu_fft1d_init(&e->pinv, L, 1);
+            if (st == BM_OK) {
+                e->has_plans = 1;
+            } else {
+                cpu_fft1d_free(&e->pfwd);
+                cpu_fft1d_free(&e->pinv);
+            }
+        }
+    }
+    if (st != BM_OK) {
+        cpu_czt_entry_release(e);
+        return st;
+    }
+
+    pthread_mutex_lock(&g_cpu_czt_mu);
+    uint32_t slot = 0u;
+    uint64_t best_st = UINT64_MAX;
+    for (uint32_t i = 0u; i < CPU_CZT_CACHE_MAX; i++) {
+        if (g_cpu_czt_cache[i] == NULL) {
+            slot = i;
+            break;
+        }
+        if (g_cpu_czt_cache[i]->stamp < best_st) {
+            best_st = g_cpu_czt_cache[i]->stamp;
+            slot = i;
+        }
+    }
+    cpu_czt_entry *evicted = g_cpu_czt_cache[slot];
+    e->stamp = ++g_cpu_czt_stamp;
+    atomic_fetch_add_explicit(&e->refs, 1u, memory_order_relaxed); // caller ref
+    g_cpu_czt_cache[slot] = e;
+    pthread_mutex_unlock(&g_cpu_czt_mu);
+    cpu_czt_entry_release(evicted);
+    *out = e;
+    return BM_OK;
+}
+
+typedef struct czt_batch_ctx {
+    const float *x_in;
+    float *y_out;
+    const cpu_czt_entry *ce;
     uint32_t b0;
     uint32_t b1;
     uint32_t threads;
@@ -2492,42 +2923,263 @@ static void czt_batch_worker(void *vctx, uint32_t tid)
     const uint32_t s1 =
         ctx->b0 + (uint32_t)(((uint64_t)nb * (tid + 1u)) / ctx->threads);
     if (s0 >= s1) return;
-    const uint32_t L = ctx->L, n_in = ctx->n_in, n_out = ctx->n_out;
-    float *ws = (float *)nufft_tls_acquire((size_t)L * 6u * sizeof(float));
+    const cpu_czt_entry *ce = ctx->ce;
+    const uint32_t L = ce->L, n_in = ce->n_in, n_out = ce->n_out;
+    const float32x4_t vzero = vdupq_n_f32(0.0f);
+    float32x4_t bad = vzero;
+    float bad_sc = 0.0f;
+
+    if (ce->has_bailey) {
+        const uint32_t n1 = ce->n1, n2 = ce->n2;
+        const size_t g_str = (size_t)L + 32u;
+        const size_t r_str = (size_t)n2 + 32u;
+        const size_t c_str = (size_t)n1 * 4u;
+        float *ws = (float *)nufft_tls_acquire(
+            (2u * g_str + 2u * r_str + 4u * c_str) * sizeof(float));
+        if (ws == NULL) {
+            atomic_store(&ctx->err, (int)BM_ERR_MEMORY);
+            return;
+        }
+        float *gr = ws;
+        float *gi = gr + g_str;
+        float *r_br = gi + g_str;
+        float *r_bi = r_br + r_str;
+        float *c_ar = r_bi + r_str;
+        float *c_ai = c_ar + c_str;
+        float *c_br = c_ai + c_str;
+        float *c_bi = c_br + c_str;
+        const float *pre_r = ce->pre_re, *pre_i = ce->pre_im;
+        const float *post_r = ce->post_re, *post_i = ce->post_im;
+        const float *Hr = ce->H_re, *Hi = ce->H_im;
+        const float *sr_tw = ce->bw_step_re, *si_tw = ce->bw_step_im;
+        const float *br_tw = ce->bw_blk_re, *bi_tw = ce->bw_blk_im;
+
+        for (uint32_t b = s0; b < s1; b++) {
+            const float *xb = ctx->x_in + (size_t)b * n_in * 2u;
+            float *yb = ctx->y_out + (size_t)b * n_out * 2u;
+
+            // Pass 1: 4-col NEON Pre-Chirp + Fwd FFT(n1) + Bailey Twiddle -> (gr, gi)
+            for (uint32_t c = 0u; c < n2; c += 4u) {
+                for (uint32_t r = 0u; r < n1; r++) {
+                    const uint32_t idx = r * n2 + c;
+                    if (idx + 4u <= n_in) {
+                        const float32x4x2_t xv = vld2q_f32(xb + 2u * idx);
+                        bad = vfmaq_f32(bad, xv.val[0], vzero);
+                        bad = vfmaq_f32(bad, xv.val[1], vzero);
+                        const float32x4_t pr = vld1q_f32(pre_r + idx);
+                        const float32x4_t pi = vld1q_f32(pre_i + idx);
+                        vst1q_f32(c_ar + 4u * r,
+                                  vfmsq_f32(vmulq_f32(xv.val[0], pr),
+                                            xv.val[1], pi));
+                        vst1q_f32(c_ai + 4u * r,
+                                  vfmaq_f32(vmulq_f32(xv.val[0], pi),
+                                            xv.val[1], pr));
+                    } else if (idx >= n_in) {
+                        vst1q_f32(c_ar + 4u * r, vzero);
+                        vst1q_f32(c_ai + 4u * r, vzero);
+                    } else {
+                        for (uint32_t q = 0u; q < 4u; q++) {
+                            const uint32_t ii = idx + q;
+                            if (ii < n_in) {
+                                const float xr = xb[2u * ii],
+                                            xi = xb[2u * ii + 1u];
+                                bad_sc += xr * 0.0f + xi * 0.0f;
+                                cpx_mul_f32(xr, xi, pre_r[ii], pre_i[ii],
+                                            &c_ar[4u * r + q],
+                                            &c_ai[4u * r + q]);
+                            } else {
+                                c_ar[4u * r + q] = 0.0f;
+                                c_ai[4u * r + q] = 0.0f;
+                            }
+                        }
+                    }
+                }
+                cpu_fft1d_col4_neon(&ce->p1_fwd, c_ar, c_ai, c_br, c_bi);
+                const float32x4_t wsr = vld1q_f32(sr_tw + c);
+                const float32x4_t wsi = vld1q_f32(si_tw + c);
+                float32x4_t wr = vdupq_n_f32(1.0f), wi = vzero;
+                for (uint32_t k1 = 0u; k1 < n1; k1++) {
+                    if ((k1 & 15u) == 0u) {
+                        const size_t bo = (size_t)(k1 >> 4) * n2 + c;
+                        wr = vld1q_f32(br_tw + bo);
+                        wi = vld1q_f32(bi_tw + bo);
+                    }
+                    const float32x4_t vr = vld1q_f32(c_ar + 4u * k1);
+                    const float32x4_t vi = vld1q_f32(c_ai + 4u * k1);
+                    const size_t dst = (size_t)k1 * n2 + c;
+                    vst1q_f32(gr + dst, vfmsq_f32(vmulq_f32(vr, wr), vi, wi));
+                    vst1q_f32(gi + dst, vfmaq_f32(vmulq_f32(vr, wi), vi, wr));
+                    const float32x4_t nwr =
+                        vfmsq_f32(vmulq_f32(wr, wsr), wi, wsi);
+                    const float32x4_t nwi =
+                        vfmaq_f32(vmulq_f32(wr, wsi), wi, wsr);
+                    wr = nwr;
+                    wi = nwi;
+                }
+            }
+
+            // Pass 2: L1-hot Row Fwd FFT(n2) + Mul H_bailey/L + Inv FFT(n2) (ZERO memcpy!)
+            for (uint32_t r = 0u; r < n1; r++) {
+                float *row_r = gr + (size_t)r * n2;
+                float *row_i = gi + (size_t)r * n2;
+                const float *hrr = Hr + (size_t)r * n2;
+                const float *hii = Hi + (size_t)r * n2;
+                const int in_b =
+                    cpu_fft1d_split_exec_raw(&ce->p2_fwd, row_r, row_i, r_br, r_bi);
+                float *mr = in_b ? r_br : row_r;
+                float *mi = in_b ? r_bi : row_i;
+                float *sr_ = in_b ? row_r : r_br;
+                float *si_ = in_b ? row_i : r_bi;
+                for (uint32_t i = 0u; i < n2; i += 4u) {
+                    const float32x4_t xr = vld1q_f32(mr + i);
+                    const float32x4_t xi = vld1q_f32(mi + i);
+                    const float32x4_t hr = vld1q_f32(hrr + i);
+                    const float32x4_t hi = vld1q_f32(hii + i);
+                    vst1q_f32(mr + i, vfmsq_f32(vmulq_f32(xr, hr), xi, hi));
+                    vst1q_f32(mi + i, vfmaq_f32(vmulq_f32(xr, hi), xi, hr));
+                }
+                const int inv_sw =
+                    cpu_fft1d_split_exec_raw(&ce->p2_inv, mr, mi, sr_, si_);
+                // Since p2_fwd and p2_inv have identical stage count, result always
+                // returns to (row_r, row_i) when inv_sw == in_b (0 memcpys!).
+                if ((in_b ^ inv_sw) != 0) {
+                    memcpy(row_r, r_br, (size_t)n2 * sizeof(float));
+                    memcpy(row_i, r_bi, (size_t)n2 * sizeof(float));
+                }
+            }
+
+            // Pass 3: 4-col NEON Inv Bailey Twiddle + Inv FFT(n1) + Post-Chirp
+            for (uint32_t c = 0u; c < n2; c += 4u) {
+                const float32x4_t wsr = vld1q_f32(sr_tw + c);
+                const float32x4_t wsi = vnegq_f32(vld1q_f32(si_tw + c));
+                float32x4_t wr = vdupq_n_f32(1.0f), wi = vzero;
+                for (uint32_t k1 = 0u; k1 < n1; k1++) {
+                    if ((k1 & 15u) == 0u) {
+                        const size_t bo = (size_t)(k1 >> 4) * n2 + c;
+                        wr = vld1q_f32(br_tw + bo);
+                        wi = vnegq_f32(vld1q_f32(bi_tw + bo));
+                    }
+                    const size_t src = (size_t)k1 * n2 + c;
+                    const float32x4_t vr = vld1q_f32(gr + src);
+                    const float32x4_t vi = vld1q_f32(gi + src);
+                    vst1q_f32(c_ar + 4u * k1,
+                              vfmsq_f32(vmulq_f32(vr, wr), vi, wi));
+                    vst1q_f32(c_ai + 4u * k1,
+                              vfmaq_f32(vmulq_f32(vr, wi), vi, wr));
+                    const float32x4_t nwr =
+                        vfmsq_f32(vmulq_f32(wr, wsr), wi, wsi);
+                    const float32x4_t nwi =
+                        vfmaq_f32(vmulq_f32(wr, wsi), wi, wsr);
+                    wr = nwr;
+                    wi = nwi;
+                }
+                cpu_fft1d_col4_neon(&ce->p1_inv, c_ar, c_ai, c_br, c_bi);
+                for (uint32_t r = 0u; r < n1; r++) {
+                    const uint32_t idx = r * n2 + c;
+                    if (idx >= n_out) break;
+                    if (idx + 4u <= n_out) {
+                        const float32x4_t vr = vld1q_f32(c_ar + 4u * r);
+                        const float32x4_t vi = vld1q_f32(c_ai + 4u * r);
+                        const float32x4_t pr = vld1q_f32(post_r + idx);
+                        const float32x4_t pi = vld1q_f32(post_i + idx);
+                        float32x4x2_t ov;
+                        ov.val[0] = vfmsq_f32(vmulq_f32(vr, pr), vi, pi);
+                        ov.val[1] = vfmaq_f32(vmulq_f32(vr, pi), vi, pr);
+                        bad = vfmaq_f32(bad, ov.val[0], vzero);
+                        bad = vfmaq_f32(bad, ov.val[1], vzero);
+                        vst2q_f32(yb + 2u * idx, ov);
+                    } else {
+                        for (uint32_t q = 0u; q < 4u; q++) {
+                            const uint32_t ii = idx + q;
+                            if (ii < n_out) {
+                                float or_, oi;
+                                cpx_mul_f32(c_ar[4u * r + q], c_ai[4u * r + q],
+                                            post_r[ii], post_i[ii], &or_, &oi);
+                                bad_sc += or_ * 0.0f + oi * 0.0f;
+                                yb[2u * ii] = or_;
+                                yb[2u * ii + 1u] = oi;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if (!isfinite(vaddvq_f32(bad) + bad_sc)) {
+            atomic_store(&ctx->err, (int)BM_ERR_NONFINITE);
+        }
+        return;
+    }
+
+    const size_t str = (size_t)L + 32u;
+    float *ws = (float *)nufft_tls_acquire(4u * str * sizeof(float));
     if (ws == NULL) {
         atomic_store(&ctx->err, (int)BM_ERR_MEMORY);
         return;
     }
-    float *ar = ws, *ai = ws + L, *br = ws + 2u * L, *bi = ws + 3u * L;
-    const float inv_L = 1.0f / (float)L;
+    float *ar = ws, *ai = ws + str, *br = ws + 2u * str, *bi = ws + 3u * str;
+    const float *pre = ce->pre, *post = ce->post, *H = ce->H_scaled;
     for (uint32_t b = s0; b < s1; b++) {
         const float *xb = ctx->x_in + (size_t)b * n_in * 2u;
         float *yb = ctx->y_out + (size_t)b * n_out * 2u;
-        for (uint32_t n = 0u; n < n_in; n++) {
-            float or_, oi;
-            cpx_mul_f32(xb[2u * n], xb[2u * n + 1u], ctx->pre[2u * n],
-                        ctx->pre[2u * n + 1u], &or_, &oi);
-            ar[n] = or_;
-            ai[n] = oi;
+        uint32_t n = 0u;
+        for (; n + 4u <= n_in; n += 4u) {
+            float32x4x2_t xv = vld2q_f32(xb + 2u * n);
+            bad = vfmaq_f32(bad, xv.val[0], vzero);
+            bad = vfmaq_f32(bad, xv.val[1], vzero);
+            float32x4x2_t pv = vld2q_f32(pre + 2u * n);
+            float32x4_t rr = vfmsq_f32(vmulq_f32(xv.val[0], pv.val[0]),
+                                       xv.val[1], pv.val[1]);
+            float32x4_t ri = vfmaq_f32(vmulq_f32(xv.val[0], pv.val[1]),
+                                       xv.val[1], pv.val[0]);
+            vst1q_f32(ar + n, rr);
+            vst1q_f32(ai + n, ri);
+        }
+        for (; n < n_in; n++) {
+            float xr = xb[2u * n], xi = xb[2u * n + 1u];
+            bad_sc += xr * 0.0f + xi * 0.0f;
+            cpx_mul_f32(xr, xi, pre[2u * n], pre[2u * n + 1u], &ar[n], &ai[n]);
         }
         memset(ar + n_in, 0, (size_t)(L - n_in) * sizeof(float));
         memset(ai + n_in, 0, (size_t)(L - n_in) * sizeof(float));
-        cpu_fft1d_split_exec(ctx->pfwd, ar, ai, br, bi);
-        for (uint32_t i = 0u; i < L; i++) {
-            float or_, oi;
-            cpx_mul_f32(ar[i], ai[i], ctx->H[2u * i], ctx->H[2u * i + 1u], &or_,
-                        &oi);
-            ar[i] = or_ * inv_L;
-            ai[i] = oi * inv_L;
+        cpu_fft1d_split_exec(&ce->pfwd, ar, ai, br, bi);
+        uint32_t i = 0u;
+        for (; i + 4u <= L; i += 4u) {
+            float32x4_t xr = vld1q_f32(ar + i), xi = vld1q_f32(ai + i);
+            float32x4x2_t hv = vld2q_f32(H + 2u * i);
+            float32x4_t rr = vfmsq_f32(vmulq_f32(xr, hv.val[0]), xi, hv.val[1]);
+            float32x4_t ri = vfmaq_f32(vmulq_f32(xr, hv.val[1]), xi, hv.val[0]);
+            vst1q_f32(ar + i, rr);
+            vst1q_f32(ai + i, ri);
         }
-        cpu_fft1d_split_exec(ctx->pinv, ar, ai, br, bi);
-        for (uint32_t k = 0u; k < n_out; k++) {
+        for (; i < L; i++) {
             float or_, oi;
-            cpx_mul_f32(ar[k], ai[k], ctx->post[2u * k],
-                        ctx->post[2u * k + 1u], &or_, &oi);
+            cpx_mul_f32(ar[i], ai[i], H[2u * i], H[2u * i + 1u], &or_, &oi);
+            ar[i] = or_;
+            ai[i] = oi;
+        }
+        cpu_fft1d_split_exec(&ce->pinv, ar, ai, br, bi);
+        uint32_t k = 0u;
+        for (; k + 4u <= n_out; k += 4u) {
+            float32x4_t vr = vld1q_f32(ar + k), vi = vld1q_f32(ai + k);
+            float32x4x2_t pv = vld2q_f32(post + 2u * k);
+            float32x4x2_t ov;
+            ov.val[0] = vfmsq_f32(vmulq_f32(vr, pv.val[0]), vi, pv.val[1]);
+            ov.val[1] = vfmaq_f32(vmulq_f32(vr, pv.val[1]), vi, pv.val[0]);
+            bad = vfmaq_f32(bad, ov.val[0], vzero);
+            bad = vfmaq_f32(bad, ov.val[1], vzero);
+            vst2q_f32(yb + 2u * k, ov);
+        }
+        for (; k < n_out; k++) {
+            float or_, oi;
+            cpx_mul_f32(ar[k], ai[k], post[2u * k], post[2u * k + 1u], &or_,
+                        &oi);
+            bad_sc += or_ * 0.0f + oi * 0.0f;
             yb[2u * k] = or_;
             yb[2u * k + 1u] = oi;
         }
+    }
+    if (!isfinite(vaddvq_f32(bad) + bad_sc)) {
+        atomic_store(&ctx->err, (int)BM_ERR_NONFINITE);
     }
 }
 
@@ -2540,83 +3192,71 @@ NUFFT_HIDDEN bm_status bm_nufft_cpu_czt_range(
     const uint32_t nb = b1 - b0;
     const uint32_t L = bm_nufft_czt_fft_len(n_in, n_out);
     if (L == 0u) return BM_ERR_RANGE;
-    bm_status st = check_finite_and_peak_c32(x_in + (size_t)b0 * n_in * 2u,
-                                             (size_t)nb * n_in, NULL);
-    if (st != BM_OK) return st;
 
-    float *pre = (float *)nufft_aligned_alloc((size_t)n_in * 2u * sizeof(float));
-    float *post =
-        (float *)nufft_aligned_alloc((size_t)n_out * 2u * sizeof(float));
-    float *H = (float *)nufft_aligned_alloc((size_t)L * 2u * sizeof(float));
-    if (pre == NULL || post == NULL || H == NULL) {
-        free(pre); free(post); free(H);
+    cpu_czt_entry *ce = NULL;
+    bm_status st =
+        cpu_czt_cache_get(n_in, n_out, L, a_re, a_im, w_re, w_im, threads, &ce);
+    if (st != BM_OK) {
+        if (st == BM_ERR_RANGE &&
+            check_finite_and_peak_c32(x_in + (size_t)b0 * n_in * 2u,
+                                      (size_t)nb * n_in, NULL) != BM_OK) {
+            return BM_ERR_NONFINITE;
+        }
+        return st;
+    }
+
+    if ((ce->has_bailey || ce->has_plans) && (nb >= 2u || threads <= 1u)) {
+        const uint32_t th =
+            (nb >= 2u && threads > 1u) ? (nb < threads ? nb : threads) : 1u;
+        czt_batch_ctx cctx = {x_in, y_out, ce, b0, b1, th, 0};
+        if (th <= 1u) {
+            czt_batch_worker(&cctx, 0u);
+        } else {
+            bm_sme_pool_run(czt_batch_worker, &cctx, th);
+        }
+        st = (bm_status)atomic_load(&cctx.err);
+        cpu_czt_entry_release(ce);
+        return st;
+    }
+    st = check_finite_and_peak_c32(x_in + (size_t)b0 * n_in * 2u,
+                                   (size_t)nb * n_in, NULL);
+    if (st != BM_OK) {
+        cpu_czt_entry_release(ce);
+        return st;
+    }
+    float *buf = (float *)nufft_aligned_alloc((size_t)L * 2u * sizeof(float));
+    if (buf == NULL) {
+        cpu_czt_entry_release(ce);
         return BM_ERR_MEMORY;
     }
-    st = bm_nufft_czt_build_chirps(n_in, n_out, L, a_re, a_im, w_re, w_im, pre,
-                                   post, H);
-    if (st != BM_OK) {
-        free(pre); free(post); free(H);
-        return st;
-    }
-    st = cpu_fft1d_any(H, L, 0, threads);
-    if (st != BM_OK) {
-        free(pre); free(post); free(H);
-        return st;
-    }
-
-    if (nb >= 2u && threads > 1u && L <= 262144u) {
-        cpu_fft1d_plan pfwd, pinv;
-        st = cpu_fft1d_init(&pfwd, L, 0);
-        if (st == BM_OK) st = cpu_fft1d_init(&pinv, L, 1);
-        if (st != BM_OK) {
-            cpu_fft1d_free(&pfwd);
-            free(pre); free(post); free(H);
-            return st;
+    const float *pre = ce->pre, *post = ce->post, *H = ce->H_scaled;
+    for (uint32_t b = b0; b < b1 && st == BM_OK; b++) {
+        const float *xb = x_in + (size_t)b * n_in * 2u;
+        float *yb = y_out + (size_t)b * n_out * 2u;
+        for (uint32_t n = 0u; n < n_in; n++) {
+            cpx_mul_f32(xb[2u * n], xb[2u * n + 1u], pre[2u * n],
+                        pre[2u * n + 1u], &buf[2u * n], &buf[2u * n + 1u]);
         }
-        const uint32_t th = nb < threads ? nb : threads;
-        czt_batch_ctx cctx = {x_in, y_out, pre, post, H, &pfwd, &pinv,
-                              n_in, n_out, L, b0, b1, th, 0};
-        bm_sme_pool_run(czt_batch_worker, &cctx, th);
-        st = (bm_status)atomic_load(&cctx.err);
-        cpu_fft1d_free(&pfwd);
-        cpu_fft1d_free(&pinv);
-    } else {
-        float *buf = (float *)nufft_aligned_alloc((size_t)L * 2u * sizeof(float));
-        if (buf == NULL) {
-            free(pre); free(post); free(H);
-            return BM_ERR_MEMORY;
+        memset(buf + (size_t)n_in * 2u, 0,
+               (size_t)(L - n_in) * 2u * sizeof(float));
+        st = cpu_fft1d_any(buf, L, 0, threads);
+        if (st != BM_OK) break;
+        for (uint32_t i = 0u; i < L; i++) {
+            float or_, oi;
+            cpx_mul_f32(buf[2u * i], buf[2u * i + 1u], H[2u * i],
+                        H[2u * i + 1u], &or_, &oi);
+            buf[2u * i] = or_;
+            buf[2u * i + 1u] = oi;
         }
-        const float inv_L = 1.0f / (float)L;
-        for (uint32_t b = b0; b < b1 && st == BM_OK; b++) {
-            const float *xb = x_in + (size_t)b * n_in * 2u;
-            float *yb = y_out + (size_t)b * n_out * 2u;
-            for (uint32_t n = 0u; n < n_in; n++) {
-                cpx_mul_f32(xb[2u * n], xb[2u * n + 1u], pre[2u * n],
-                            pre[2u * n + 1u], &buf[2u * n], &buf[2u * n + 1u]);
-            }
-            memset(buf + (size_t)n_in * 2u, 0,
-                   (size_t)(L - n_in) * 2u * sizeof(float));
-            st = cpu_fft1d_any(buf, L, 0, threads);
-            if (st != BM_OK) break;
-            for (uint32_t i = 0u; i < L; i++) {
-                float or_, oi;
-                cpx_mul_f32(buf[2u * i], buf[2u * i + 1u], H[2u * i],
-                            H[2u * i + 1u], &or_, &oi);
-                buf[2u * i] = or_ * inv_L;
-                buf[2u * i + 1u] = oi * inv_L;
-            }
-            st = cpu_fft1d_any(buf, L, 1, threads);
-            if (st != BM_OK) break;
-            for (uint32_t k = 0u; k < n_out; k++) {
-                cpx_mul_f32(buf[2u * k], buf[2u * k + 1u], post[2u * k],
-                            post[2u * k + 1u], &yb[2u * k], &yb[2u * k + 1u]);
-            }
+        st = cpu_fft1d_any(buf, L, 1, threads);
+        if (st != BM_OK) break;
+        for (uint32_t k = 0u; k < n_out; k++) {
+            cpx_mul_f32(buf[2u * k], buf[2u * k + 1u], post[2u * k],
+                        post[2u * k + 1u], &yb[2u * k], &yb[2u * k + 1u]);
         }
-        free(buf);
     }
-    free(pre);
-    free(post);
-    free(H);
+    free(buf);
+    cpu_czt_entry_release(ce);
     if (st != BM_OK) return st;
     return check_finite_and_peak_c32(y_out + (size_t)b0 * n_out * 2u,
                                      (size_t)nb * n_out, NULL);

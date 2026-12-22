@@ -403,6 +403,56 @@ static const char kNufftMslPart1[] =
     "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
     "        m = step;\n"
     "    }\n"
+    "}\n"
+    "// In-place DIF Forward radix-4 (+ trailing radix-2) TG-SRAM FFT:\n"
+    "// Natural-order input -> bit-reversed output! Paired with tg_fft_dit(inv=1)\n"
+    "// and bit-reversed spectral filter H_br, eliminates ALL bit-reversal passes!\n"
+    "inline void tg_fft_dif_fwd(threadgroup float2 *sm, uint N, uint lg_n,\n"
+    "                           uint tid, uint tg_sz, device const float2 *tw) {\n"
+    "    const uint mask = N - 1u;\n"
+    "    uint step = N;\n"
+    "    while (step >= 4u) {\n"
+    "        uint m = step >> 2;\n"
+    "        uint stride = N / step;\n"
+    "        uint n_bf = N >> 2;\n"
+    "        for (uint b = tid; b < n_bf; b += tg_sz) {\n"
+    "            uint blk = (b / m) * step;\n"
+    "            uint j = b & (m - 1u);\n"
+    "            uint i0 = blk + j, i1 = i0 + m, i2 = i1 + m, i3 = i2 + m;\n"
+    "            float2 x0 = sm[swz16(i0)], x1 = sm[swz16(i1)];\n"
+    "            float2 x2 = sm[swz16(i2)], x3 = sm[swz16(i3)];\n"
+    "            float2 t0 = x0 + x2, t1 = x0 - x2;\n"
+    "            float2 t2 = x1 + x3, t3 = x1 - x3;\n"
+    "            float2 y0 = t0 + t2;\n"
+    "            float2 y2 = t0 - t2;\n"
+    "            float2 y1 = float2(t1.x + t3.y, t1.y - t3.x);\n"
+    "            float2 y3 = float2(t1.x - t3.y, t1.y + t3.x);\n"
+    "            if (j > 0u) {\n"
+    "                uint st = j * stride;\n"
+    "                y1 = cmul(y1, tw[(1u * st) & mask]);\n"
+    "                y2 = cmul(y2, tw[(2u * st) & mask]);\n"
+    "                y3 = cmul(y3, tw[(3u * st) & mask]);\n"
+    "            }\n"
+    "            sm[swz16(i0)] = y0;\n"
+    "            sm[swz16(i1)] = y2;\n"
+    "            sm[swz16(i2)] = y1;\n"
+    "            sm[swz16(i3)] = y3;\n"
+    "        }\n"
+    "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+    "        step >>= 2;\n"
+    "    }\n"
+    "    if (step == 2u) {\n"
+    "        uint n_bf = N >> 1;\n"
+    "        for (uint b = tid; b < n_bf; b += tg_sz) {\n"
+    "            uint idx = b << 1;\n"
+    "            float2 u = sm[swz16(idx)];\n"
+    "            float2 v = sm[swz16(idx + 1u)];\n"
+    "            sm[swz16(idx)]      = u + v;\n"
+    "            sm[swz16(idx + 1u)] = u - v;\n"
+    "        }\n"
+    "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+    "    }\n"
+    "    (void)lg_n;\n"
     "}\n";
 
 // ---------------------------------------------------------------------------
@@ -431,10 +481,11 @@ static const char kNufftMslPart2[] =
     "    if (P.do_twid == 2u) {\n"
     "        // Pre-twiddle for inverse Bailey pass (gid = b*n2 + c, i = r)\n"
     "        uint c = gid % P.n2;\n"
+    "        uint lmask = P.n1 * P.n2 - 1u;\n"
     "        for (uint i = tid; i < N; i += P.tg_sz) {\n"
     "            float2 v = row[i];\n"
-    "            float2 w = sincos_angle(P.angle_step * (float)(i * c));\n"
-    "            sm[swz16(bitrev_lg(i, lg_n))] = cmul(v, w);\n"
+    "            float cs; float sn = sincos(P.angle_step * (float)((i * c) & lmask), cs);\n"
+    "            sm[swz16(bitrev_lg(i, lg_n))] = cmul(v, float2(cs, sn));\n"
     "        }\n"
     "    } else {\n"
     "        for (uint i = tid; i < N; i += P.tg_sz) {\n"
@@ -446,9 +497,10 @@ static const char kNufftMslPart2[] =
     "    if (P.do_twid == 1u) {\n"
     "        // Post-twiddle for forward Bailey pass (gid = b*n2 + c, i = r')\n"
     "        uint c = gid % P.n2;\n"
+    "        uint lmask = P.n1 * P.n2 - 1u;\n"
     "        for (uint i = tid; i < N; i += P.tg_sz) {\n"
-    "            float2 w = sincos_angle(P.angle_step * (float)(i * c));\n"
-    "            row[i] = cmul(sm[swz16(i)], w) * P.scale;\n"
+    "            float cs; float sn = sincos(P.angle_step * (float)((i * c) & lmask), cs);\n"
+    "            row[i] = cmul(sm[swz16(i)], float2(cs, sn)) * P.scale;\n"
     "        }\n"
     "    } else if (P.scale != 1.0f) {\n"
     "        for (uint i = tid; i < N; i += P.tg_sz) {\n"
@@ -513,15 +565,16 @@ static const char kNufftMslPart2[] =
     "                                       : ((ulong)outer * P.nx);\n"
     "    device const float2 *tw = tw_all + P.tw_off;\n"
     "    const uint tot = N * xt;\n"
+    "    const uint s_str = N + 1u;\n"
     "    for (uint k = tid; k < tot; k += P.tg_sz) {\n"
     "        uint lx = k & (xt - 1u);\n"
     "        uint pos = k / xt;\n"
     "        uint gx = x0 + lx;\n"
     "        float2 v = (gx < P.nx) ? data[base + o_off + (ulong)pos * stride + gx] : float2(0.0f);\n"
-    "        sm[(uint)lx * N + swz16(bitrev_lg(pos, lg_n))] = v;\n"
+    "        sm[lx * s_str + bitrev_lg(pos, lg_n)] = v;\n"
     "    }\n"
     "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
-    "    // Run xt independent length-N FFTs across threads\n"
+    "    // Run xt independent length-N FFTs across threads (odd s_str = zero bank conflicts!)\n"
     "    const uint mask = N - 1u;\n"
     "    uint m = 1u;\n"
     "    if ((lg_n & 1u) != 0u) {\n"
@@ -529,11 +582,11 @@ static const char kNufftMslPart2[] =
     "        for (uint q = tid; q < n_bf; q += P.tg_sz) {\n"
     "            uint lx = q & (xt - 1u);\n"
     "            uint idx = (q / xt) << 1;\n"
-    "            uint sb = lx * N;\n"
-    "            float2 u = sm[sb + swz16(idx)];\n"
-    "            float2 v = sm[sb + swz16(idx + 1u)];\n"
-    "            sm[sb + swz16(idx)]      = u + v;\n"
-    "            sm[sb + swz16(idx + 1u)] = u - v;\n"
+    "            uint sb = lx * s_str;\n"
+    "            float2 u = sm[sb + idx];\n"
+    "            float2 v = sm[sb + idx + 1u];\n"
+    "            sm[sb + idx]      = u + v;\n"
+    "            sm[sb + idx + 1u] = u - v;\n"
     "        }\n"
     "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
     "        m = 2u;\n"
@@ -547,12 +600,12 @@ static const char kNufftMslPart2[] =
     "            uint bf = q / xt;\n"
     "            uint blk = (bf / m) * step;\n"
     "            uint j = bf & (m - 1u);\n"
-    "            uint sb = lx * N;\n"
+    "            uint sb = lx * s_str;\n"
     "            uint i0 = blk + j, i1 = i0 + m, i2 = i1 + m, i3 = i2 + m;\n"
-    "            float2 v0 = sm[sb + swz16(i0)];\n"
-    "            float2 v2 = sm[sb + swz16(i1)];\n"
-    "            float2 v1 = sm[sb + swz16(i2)];\n"
-    "            float2 v3 = sm[sb + swz16(i3)];\n"
+    "            float2 v0 = sm[sb + i0];\n"
+    "            float2 v2 = sm[sb + i1];\n"
+    "            float2 v1 = sm[sb + i2];\n"
+    "            float2 v3 = sm[sb + i3];\n"
     "            if (j > 0u) {\n"
     "                uint st = j * s_tw;\n"
     "                v1 = cmul(v1, tw[(1u * st) & mask]);\n"
@@ -561,14 +614,14 @@ static const char kNufftMslPart2[] =
     "            }\n"
     "            float2 a0 = v0 + v2, a1 = v0 - v2;\n"
     "            float2 a2 = v1 + v3, a3 = v1 - v3;\n"
-    "            sm[sb + swz16(i0)] = a0 + a2;\n"
-    "            sm[sb + swz16(i2)] = a0 - a2;\n"
+    "            sm[sb + i0] = a0 + a2;\n"
+    "            sm[sb + i2] = a0 - a2;\n"
     "            if (P.inv == 0u) {\n"
-    "                sm[sb + swz16(i1)] = float2(a1.x + a3.y, a1.y - a3.x);\n"
-    "                sm[sb + swz16(i3)] = float2(a1.x - a3.y, a1.y + a3.x);\n"
+    "                sm[sb + i1] = float2(a1.x + a3.y, a1.y - a3.x);\n"
+    "                sm[sb + i3] = float2(a1.x - a3.y, a1.y + a3.x);\n"
     "            } else {\n"
-    "                sm[sb + swz16(i1)] = float2(a1.x - a3.y, a1.y + a3.x);\n"
-    "                sm[sb + swz16(i3)] = float2(a1.x + a3.y, a1.y - a3.x);\n"
+    "                sm[sb + i1] = float2(a1.x - a3.y, a1.y + a3.x);\n"
+    "                sm[sb + i3] = float2(a1.x + a3.y, a1.y - a3.x);\n"
     "            }\n"
     "        }\n"
     "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
@@ -579,7 +632,7 @@ static const char kNufftMslPart2[] =
     "        uint pos = k / xt;\n"
     "        uint gx = x0 + lx;\n"
     "        if (gx < P.nx) {\n"
-    "            data[base + o_off + (ulong)pos * stride + gx] = sm[lx * N + swz16(pos)];\n"
+    "            data[base + o_off + (ulong)pos * stride + gx] = sm[lx * s_str + pos];\n"
     "        }\n"
     "    }\n"
     "}\n"
@@ -605,7 +658,7 @@ static const char kNufftMslPart2[] =
     "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
     "    }\n"
     "    if (idx < P.n) out_b[idx] = sm[tid] - val;\n"
-    "    if (tid == 255u) blk_sums[gid] = sm[255];\n"
+    "    if (tid == 255u && P.n_blks > 1u) blk_sums[gid] = sm[255];\n"
     "}\n"
     "kernel void nufft_scan_add_k(\n"
     "    device uint *out_b [[buffer(0)]],\n"
@@ -1461,24 +1514,13 @@ static const char kNufftMslPart3[] =
     "                v = cmul(xi, pre_c[i]);\n"
     "            }\n"
     "        }\n"
-    "        sm[swz16(bitrev_lg(i, lg_L))] = v;\n"
+    "        sm[swz16(i)] = v;\n"
     "    }\n"
     "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
-    "    tg_fft_dit(sm, L, lg_L, 0u, tid, P.tg_sz, tw_all + P.tw_fwd);\n"
-    "    // Multiply by H_fft / L AND bit-reverse in-place via registers (actually 2nd pass)\n"
-    "    // Note: store into y_out? No, bit-reverse in TG-SRAM via simple swap if needed.\n"
-    "    // Even cleaner: multiply sm[swz16(i)] *= H_fft[i]*inv_L, then bitrev swap!\n"
+    "    // ZERO-BITREV DIF -> mul H_br/L -> DIT inverse!\n"
+    "    tg_fft_dif_fwd(sm, L, lg_L, tid, P.tg_sz, tw_all + P.tw_fwd);\n"
     "    for (uint i = tid; i < L; i += P.tg_sz) {\n"
-    "        sm[swz16(i)] = cmul(sm[swz16(i)], H_fft[i]) * P.inv_L;\n"
-    "    }\n"
-    "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
-    "    for (uint i = tid; i < L; i += P.tg_sz) {\n"
-    "        uint j = bitrev_lg(i, lg_L);\n"
-    "        if (i < j) {\n"
-    "            float2 a = sm[swz16(i)];\n"
-    "            sm[swz16(i)] = sm[swz16(j)];\n"
-    "            sm[swz16(j)] = a;\n"
-    "        }\n"
+    "        sm[swz16(i)] = cmul(sm[swz16(i)], H_fft[i]);\n"
     "    }\n"
     "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
     "    tg_fft_dit(sm, L, lg_L, 1u, tid, P.tg_sz, tw_all + P.tw_inv);\n"
@@ -1491,50 +1533,111 @@ static const char kNufftMslPart3[] =
     "        store_c32(y_out, y_base, k, r);\n"
     "    }\n"
     "}\n"
-    "struct CztPreP {\n"
-    "    uint n_in; uint n1; uint n2; uint batch;\n"
-    "    uint x_off; uint pad0; uint pad1; uint pad2;\n"
+    "struct CztColP {\n"
+    "    uint n_lim; uint n1; uint n2; uint lg_n1;\n"
+    "    uint batch; uint xt; uint tg_sz; uint tw_off;\n"
+    "    uint io_off; float angle_step; uint L_mask; uint inv;\n"
     "};\n"
-    "// Fused Pre-Chirp + Zero-Pad + Transpose (n1 x n2 -> n2 x n1) for Bailey CZT\n"
-    "kernel void nufft_czt_pre_tr_k(\n"
+    "// Fused Coalesced Column-Tile Pre-Chirp + Fwd FFT(n1) + Bailey Twiddle (ZERO transpose!)\n"
+    "kernel void nufft_czt_col_fwd_k(\n"
     "    device const float *x_in [[buffer(0)]],\n"
     "    device const float2 *pre_c [[buffer(1)]],\n"
     "    device float2 *dst [[buffer(2)]],\n"
-    "    device atomic_uint *stat [[buffer(3)]],\n"
-    "    constant CztPreP &P [[buffer(4)]],\n"
-    "    uint3 tgp [[threadgroup_position_in_grid]],\n"
-    "    uint3 tid [[thread_position_in_threadgroup]]) {\n"
-    "    threadgroup float2 tile[16][17];\n"
-    "    const uint b = tgp.z;\n"
+    "    device const float2 *tw_all [[buffer(3)]],\n"
+    "    device atomic_uint *stat [[buffer(4)]],\n"
+    "    constant CztColP &P [[buffer(5)]],\n"
+    "    threadgroup float2 *sm [[threadgroup(0)]],\n"
+    "    uint2 tgp [[threadgroup_position_in_grid]],\n"
+    "    uint2 tid2 [[thread_position_in_threadgroup]]) {\n"
+    "    const uint b = tgp.y;\n"
     "    if (b >= P.batch) return;\n"
-    "    uint c = tgp.x * 16u + tid.x;\n"
-    "    uint r = tgp.y * 16u + tid.y;\n"
-    "    if (c < P.n2 && r < P.n1) {\n"
-    "        uint idx = r * P.n2 + c;\n"
+    "    const uint tid = tid2.x;\n"
+    "    const uint n1 = P.n1, n2 = P.n2, xt = P.xt, lg = P.lg_n1;\n"
+    "    const uint c0 = tgp.x * xt;\n"
+    "    const uint tot = n1 * xt;\n"
+    "    const uint s_str = n1 + 1u;\n"
+    "    const uint x_base = P.io_off + b * P.n_lim * 2u;\n"
+    "    for (uint q = tid; q < tot; q += P.tg_sz) {\n"
+    "        uint lx = q & (xt - 1u);\n"
+    "        uint r = q / xt;\n"
+    "        uint c = c0 + lx;\n"
+    "        uint idx = r * n2 + c;\n"
     "        float2 v = float2(0.0f);\n"
-    "        if (idx < P.n_in) {\n"
-    "            float2 xi = load_c32(x_in, P.x_off + b * P.n_in * 2u, idx);\n"
+    "        if (idx < P.n_lim) {\n"
+    "            float2 xi = load_c32(x_in, x_base, idx);\n"
     "            if (!isfinite(xi.x) || !isfinite(xi.y)) {\n"
     "                atomic_fetch_or_explicit(stat, 1u, memory_order_relaxed);\n"
     "            } else {\n"
     "                v = cmul(xi, pre_c[idx]);\n"
     "            }\n"
     "        }\n"
-    "        tile[tid.y][tid.x] = v;\n"
+    "        sm[lx * s_str + bitrev_lg(r, lg)] = v;\n"
     "    }\n"
     "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
-    "    uint ox = tgp.y * 16u + tid.x;\n"
-    "    uint oy = tgp.x * 16u + tid.y;\n"
-    "    if (ox < P.n1 && oy < P.n2) {\n"
-    "        ulong base = (ulong)b * (ulong)P.n1 * P.n2;\n"
-    "        dst[base + (ulong)oy * P.n1 + ox] = tile[tid.x][tid.y];\n"
+    "    device const float2 *tw = tw_all + P.tw_off;\n"
+    "    const uint mask = n1 - 1u;\n"
+    "    uint m = 1u;\n"
+    "    if ((lg & 1u) != 0u) {\n"
+    "        uint n_bf = (n1 >> 1) * xt;\n"
+    "        for (uint q = tid; q < n_bf; q += P.tg_sz) {\n"
+    "            uint lx = q & (xt - 1u);\n"
+    "            uint idx = (q / xt) << 1;\n"
+    "            uint sb = lx * s_str;\n"
+    "            float2 u = sm[sb + idx];\n"
+    "            float2 v = sm[sb + idx + 1u];\n"
+    "            sm[sb + idx]      = u + v;\n"
+    "            sm[sb + idx + 1u] = u - v;\n"
+    "        }\n"
+    "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+    "        m = 2u;\n"
+    "    }\n"
+    "    while (m < n1) {\n"
+    "        uint step = m << 2;\n"
+    "        uint s_tw = n1 / step;\n"
+    "        uint n_bf = (n1 >> 2) * xt;\n"
+    "        for (uint q = tid; q < n_bf; q += P.tg_sz) {\n"
+    "            uint lx = q & (xt - 1u);\n"
+    "            uint bf = q / xt;\n"
+    "            uint blk = (bf / m) * step;\n"
+    "            uint j = bf & (m - 1u);\n"
+    "            uint sb = lx * s_str;\n"
+    "            uint i0 = blk + j, i1 = i0 + m, i2 = i1 + m, i3 = i2 + m;\n"
+    "            float2 v0 = sm[sb + i0];\n"
+    "            float2 v2 = sm[sb + i1];\n"
+    "            float2 v1 = sm[sb + i2];\n"
+    "            float2 v3 = sm[sb + i3];\n"
+    "            if (j > 0u) {\n"
+    "                uint st = j * s_tw;\n"
+    "                v1 = cmul(v1, tw[(1u * st) & mask]);\n"
+    "                v2 = cmul(v2, tw[(2u * st) & mask]);\n"
+    "                v3 = cmul(v3, tw[(3u * st) & mask]);\n"
+    "            }\n"
+    "            float2 a0 = v0 + v2, a1 = v0 - v2;\n"
+    "            float2 a2 = v1 + v3, a3 = v1 - v3;\n"
+    "            sm[sb + i0] = a0 + a2;\n"
+    "            sm[sb + i2] = a0 - a2;\n"
+    "            sm[sb + i1] = float2(a1.x + a3.y, a1.y - a3.x);\n"
+    "            sm[sb + i3] = float2(a1.x - a3.y, a1.y + a3.x);\n"
+    "        }\n"
+    "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+    "        m = step;\n"
+    "    }\n"
+    "    const ulong base = (ulong)b * (ulong)n1 * n2;\n"
+    "    for (uint q = tid; q < tot; q += P.tg_sz) {\n"
+    "        uint lx = q & (xt - 1u);\n"
+    "        uint k1 = q / xt;\n"
+    "        uint c = c0 + lx;\n"
+    "        float2 v = sm[lx * s_str + k1];\n"
+    "        uint tw_k = (k1 * c) & P.L_mask;\n"
+    "        float cs; float sn = sincos(P.angle_step * (float)tw_k, cs);\n"
+    "        dst[base + (ulong)k1 * n2 + c] = cmul(v, float2(cs, sn));\n"
     "    }\n"
     "}\n"
     "struct CztMidP {\n"
     "    uint n1; uint n2; uint lg_n2; uint batch;\n"
     "    uint tg_sz; uint tw_fwd; uint tw_inv; float inv_L;\n"
     "};\n"
-    "// Fused Middle Kernel: Fwd FFT(n2) + Mul by H_bailey/L + Inv FFT(n2) in TG-SRAM!\n"
+    "// Fused ZERO-BITREV Middle Kernel: DIF Fwd FFT(n2) + Mul H_br/L + DIT Inv FFT(n2)!\n"
     "kernel void nufft_czt_mid_k(\n"
     "    device float2 *buf [[buffer(0)]],\n"
     "    device const float2 *H_bailey [[buffer(1)]],\n"
@@ -1550,21 +1653,12 @@ static const char kNufftMslPart3[] =
     "    device float2 *row = buf + (ulong)gid * N;\n"
     "    device const float2 *hrow = H_bailey + (ulong)r * N;\n"
     "    for (uint i = tid; i < N; i += P.tg_sz) {\n"
-    "        sm[swz16(bitrev_lg(i, lg_n))] = row[i];\n"
+    "        sm[swz16(i)] = row[i];\n"
     "    }\n"
     "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
-    "    tg_fft_dit(sm, N, lg_n, 0u, tid, P.tg_sz, tw_all + P.tw_fwd);\n"
+    "    tg_fft_dif_fwd(sm, N, lg_n, tid, P.tg_sz, tw_all + P.tw_fwd);\n"
     "    for (uint i = tid; i < N; i += P.tg_sz) {\n"
-    "        sm[swz16(i)] = cmul(sm[swz16(i)], hrow[i]) * P.inv_L;\n"
-    "    }\n"
-    "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
-    "    for (uint i = tid; i < N; i += P.tg_sz) {\n"
-    "        uint j = bitrev_lg(i, lg_n);\n"
-    "        if (i < j) {\n"
-    "            float2 a = sm[swz16(i)];\n"
-    "            sm[swz16(i)] = sm[swz16(j)];\n"
-    "            sm[swz16(j)] = a;\n"
-    "        }\n"
+    "        sm[swz16(i)] = cmul(sm[swz16(i)], hrow[i]);\n"
     "    }\n"
     "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
     "    tg_fft_dit(sm, N, lg_n, 1u, tid, P.tg_sz, tw_all + P.tw_inv);\n"
@@ -1572,28 +1666,97 @@ static const char kNufftMslPart3[] =
     "        row[i] = sm[swz16(i)];\n"
     "    }\n"
     "}\n"
-    "struct CztPostP {\n"
-    "    uint n_out; uint n1; uint n2; uint batch;\n"
-    "    uint y_off; uint pad0; uint pad1; uint pad2;\n"
-    "};\n"
-    "// Fused Transpose-Crop + Post-Chirp Store (src is [batch, n2, n1], dst is [batch, n_out])\n"
-    "kernel void nufft_czt_post_k(\n"
+    "// Fused Coalesced Column-Tile Inv Bailey Twiddle + Inv FFT(n1) + Post-Chirp Store!\n"
+    "kernel void nufft_czt_col_inv_k(\n"
     "    device const float2 *src [[buffer(0)]],\n"
     "    device const float2 *post_c [[buffer(1)]],\n"
     "    device float *y_out [[buffer(2)]],\n"
-    "    device atomic_uint *stat [[buffer(3)]],\n"
-    "    constant CztPostP &P [[buffer(4)]],\n"
-    "    uint2 tid [[thread_position_in_grid]]) {\n"
-    "    if (tid.x >= P.n_out || tid.y >= P.batch) return;\n"
-    "    const uint k = tid.x, b = tid.y;\n"
-    "    uint r = k / P.n2;\n"
-    "    uint c = k - r * P.n2;\n"
-    "    ulong base = (ulong)b * (ulong)P.n1 * P.n2;\n"
-    "    float2 v = cmul(src[base + (ulong)c * P.n1 + r], post_c[k]);\n"
-    "    if (!isfinite(v.x) || !isfinite(v.y)) {\n"
-    "        atomic_fetch_or_explicit(stat, 1u, memory_order_relaxed);\n"
+    "    device const float2 *tw_all [[buffer(3)]],\n"
+    "    device atomic_uint *stat [[buffer(4)]],\n"
+    "    constant CztColP &P [[buffer(5)]],\n"
+    "    threadgroup float2 *sm [[threadgroup(0)]],\n"
+    "    uint2 tgp [[threadgroup_position_in_grid]],\n"
+    "    uint2 tid2 [[thread_position_in_threadgroup]]) {\n"
+    "    const uint b = tgp.y;\n"
+    "    if (b >= P.batch) return;\n"
+    "    const uint tid = tid2.x;\n"
+    "    const uint n1 = P.n1, n2 = P.n2, xt = P.xt, lg = P.lg_n1;\n"
+    "    const uint c0 = tgp.x * xt;\n"
+    "    const uint tot = n1 * xt;\n"
+    "    const uint s_str = n1 + 1u;\n"
+    "    const ulong base = (ulong)b * (ulong)n1 * n2;\n"
+    "    for (uint q = tid; q < tot; q += P.tg_sz) {\n"
+    "        uint lx = q & (xt - 1u);\n"
+    "        uint k1 = q / xt;\n"
+    "        uint c = c0 + lx;\n"
+    "        float2 v = src[base + (ulong)k1 * n2 + c];\n"
+    "        uint tw_k = (k1 * c) & P.L_mask;\n"
+    "        float cs; float sn = sincos(P.angle_step * (float)tw_k, cs);\n"
+    "        sm[lx * s_str + bitrev_lg(k1, lg)] = cmul(v, float2(cs, sn));\n"
     "    }\n"
-    "    store_c32(y_out, P.y_off + b * P.n_out * 2u, k, v);\n"
+    "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+    "    device const float2 *tw = tw_all + P.tw_off;\n"
+    "    const uint mask = n1 - 1u;\n"
+    "    uint m = 1u;\n"
+    "    if ((lg & 1u) != 0u) {\n"
+    "        uint n_bf = (n1 >> 1) * xt;\n"
+    "        for (uint q = tid; q < n_bf; q += P.tg_sz) {\n"
+    "            uint lx = q & (xt - 1u);\n"
+    "            uint idx = (q / xt) << 1;\n"
+    "            uint sb = lx * s_str;\n"
+    "            float2 u = sm[sb + idx];\n"
+    "            float2 v = sm[sb + idx + 1u];\n"
+    "            sm[sb + idx]      = u + v;\n"
+    "            sm[sb + idx + 1u] = u - v;\n"
+    "        }\n"
+    "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+    "        m = 2u;\n"
+    "    }\n"
+    "    while (m < n1) {\n"
+    "        uint step = m << 2;\n"
+    "        uint s_tw = n1 / step;\n"
+    "        uint n_bf = (n1 >> 2) * xt;\n"
+    "        for (uint q = tid; q < n_bf; q += P.tg_sz) {\n"
+    "            uint lx = q & (xt - 1u);\n"
+    "            uint bf = q / xt;\n"
+    "            uint blk = (bf / m) * step;\n"
+    "            uint j = bf & (m - 1u);\n"
+    "            uint sb = lx * s_str;\n"
+    "            uint i0 = blk + j, i1 = i0 + m, i2 = i1 + m, i3 = i2 + m;\n"
+    "            float2 v0 = sm[sb + i0];\n"
+    "            float2 v2 = sm[sb + i1];\n"
+    "            float2 v1 = sm[sb + i2];\n"
+    "            float2 v3 = sm[sb + i3];\n"
+    "            if (j > 0u) {\n"
+    "                uint st = j * s_tw;\n"
+    "                v1 = cmul(v1, tw[(1u * st) & mask]);\n"
+    "                v2 = cmul(v2, tw[(2u * st) & mask]);\n"
+    "                v3 = cmul(v3, tw[(3u * st) & mask]);\n"
+    "            }\n"
+    "            float2 a0 = v0 + v2, a1 = v0 - v2;\n"
+    "            float2 a2 = v1 + v3, a3 = v1 - v3;\n"
+    "            sm[sb + i0] = a0 + a2;\n"
+    "            sm[sb + i2] = a0 - a2;\n"
+    "            sm[sb + i1] = float2(a1.x - a3.y, a1.y + a3.x);\n"
+    "            sm[sb + i3] = float2(a1.x + a3.y, a1.y - a3.x);\n"
+    "        }\n"
+    "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+    "        m = step;\n"
+    "    }\n"
+    "    const uint y_base = P.io_off + b * P.n_lim * 2u;\n"
+    "    for (uint q = tid; q < tot; q += P.tg_sz) {\n"
+    "        uint lx = q & (xt - 1u);\n"
+    "        uint r = q / xt;\n"
+    "        uint c = c0 + lx;\n"
+    "        uint idx = r * n2 + c;\n"
+    "        if (idx < P.n_lim) {\n"
+    "            float2 v = cmul(sm[lx * s_str + r], post_c[idx]);\n"
+    "            if (!isfinite(v.x) || !isfinite(v.y)) {\n"
+    "                atomic_fetch_or_explicit(stat, 1u, memory_order_relaxed);\n"
+    "            }\n"
+    "            store_c32(y_out, y_base, idx, v);\n"
+    "        }\n"
+    "    }\n"
     "}\n"
     "\n"
     "// --- Pipe-Menon & Pruned + Fused Toeplitz CG-NUFFT 2D Recon Kernels ---\n"
@@ -1874,21 +2037,12 @@ static const char kNufftMslPart3[] =
     "    device const float *hcol = hat_T_T + (ulong)gid * py;\n"
     "    for (uint i = tid; i < py; i += P.tg_sz) {\n"
     "        float2 v = (i < P.ny) ? col[i] : float2(0.0f);\n"
-    "        sm[swz16(bitrev_lg(i, lg))] = v;\n"
+    "        sm[swz16(i)] = v;\n"
     "    }\n"
     "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
-    "    tg_fft_dit(sm, py, lg, 0u, tid, P.tg_sz, tw_all + P.tw_fwd);\n"
+    "    tg_fft_dif_fwd(sm, py, lg, tid, P.tg_sz, tw_all + P.tw_fwd);\n"
     "    for (uint i = tid; i < py; i += P.tg_sz) {\n"
-    "        sm[swz16(i)] *= hcol[i];\n"
-    "    }\n"
-    "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
-    "    for (uint i = tid; i < py; i += P.tg_sz) {\n"
-    "        uint j = bitrev_lg(i, lg);\n"
-    "        if (i < j) {\n"
-    "            float2 a = sm[swz16(i)];\n"
-    "            sm[swz16(i)] = sm[swz16(j)];\n"
-    "            sm[swz16(j)] = a;\n"
-    "        }\n"
+    "        sm[swz16(i)] *= hcol[bitrev_lg(i, lg)];\n"
     "    }\n"
     "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
     "    tg_fft_dit(sm, py, lg, 1u, tid, P.tg_sz, tw_all + P.tw_inv);\n"
@@ -2245,9 +2399,9 @@ static const char *const kNufftKernelNames[KN_COUNT] = {
     "nufft_t3_pre_deconv_k",
     "nufft_t3_interp_post_k",
     "nufft_czt_small_k",
-    "nufft_czt_pre_tr_k",
+    "nufft_czt_col_fwd_k",
     "nufft_czt_mid_k",
-    "nufft_czt_post_k",
+    "nufft_czt_col_inv_k",
     "nufft_pm_gather_upd_k",
     "nufft_w_prep_k",
     "nufft_w_mul_c_k",
@@ -2610,31 +2764,57 @@ static bm_status build_czt_filter_fft_host(float *h_buf, uint32_t L,
             }
         }
     }
-    if (L > 4096u) {
-        // Reorder H[k] (where k = k2 * n1 + r') into H_bailey[r' * n2 + k2]
-        float *tmp = (float *)malloc((size_t)L * 2u * sizeof(float));
-        if (tmp == NULL) return BM_ERR_MEMORY;
-        for (uint32_t k2 = 0u; k2 < n2; k2++) {
+    const float inv_L = 1.0f / (float)L;
+    float *tmp = (float *)malloc((size_t)L * 2u * sizeof(float));
+    if (tmp == NULL) return BM_ERR_MEMORY;
+    if (L <= 4096u) {
+        // Store pre-scaled & bit-reversed H[bitrev(k)] / L for ZERO-BITREV DIF->DIT!
+        for (uint32_t i = 0u; i < L; i++) {
+            uint32_t x = i, k = 0u;
+            for (uint32_t b = 0u; b < lg; b++) {
+                k = (k << 1) | (x & 1u);
+                x >>= 1;
+            }
+            tmp[2u * i] = h_buf[2u * k] * inv_L;
+            tmp[2u * i + 1u] = h_buf[2u * k + 1u] * inv_L;
+        }
+    } else {
+        // Store pre-scaled & bit-reversed along n2: H_bailey[r * n2 + br(k2)] / L!
+        const uint32_t lg2 = log2_u32(n2);
+        for (uint32_t i2 = 0u; i2 < n2; i2++) {
+            uint32_t x = i2, k2 = 0u;
+            for (uint32_t b = 0u; b < lg2; b++) {
+                k2 = (k2 << 1) | (x & 1u);
+                x >>= 1;
+            }
             for (uint32_t r = 0u; r < n1; r++) {
                 const uint32_t k = k2 * n1 + r;
-                const uint32_t dst = r * n2 + k2;
-                tmp[2u * dst] = h_buf[2u * k];
-                tmp[2u * dst + 1u] = h_buf[2u * k + 1u];
+                const uint32_t dst = r * n2 + i2;
+                tmp[2u * dst] = h_buf[2u * k] * inv_L;
+                tmp[2u * dst + 1u] = h_buf[2u * k + 1u] * inv_L;
             }
         }
-        memcpy(h_buf, tmp, (size_t)L * 2u * sizeof(float));
-        free(tmp);
     }
+    memcpy(h_buf, tmp, (size_t)L * 2u * sizeof(float));
+    free(tmp);
     return BM_OK;
 }
 
 static inline void czt_bailey_factor(uint32_t L, uint32_t *n1_out,
                                      uint32_t *n2_out)
 {
-    const uint32_t lg = log2_u32(L);
-    const uint32_t lg1 = lg >> 1;
-    *n1_out = 1u << lg1;
-    *n2_out = L >> lg1;
+    // Keep n1 <= 128 whenever L <= 524288 so xt = 16 achieves full 128-byte
+    // cache-line coalescing on every column-tile read and write with n2 <= 4096.
+    if (L <= 65536u) {
+        *n1_out = 64u;
+        *n2_out = L >> 6;
+    } else if (L <= 524288u) {
+        *n1_out = 128u;
+        *n2_out = L >> 7;
+    } else {
+        *n2_out = 4096u;
+        *n1_out = L >> 12;
+    }
 }
 
 // Pre-encoder CZT chirp & filter-FFT plan cache lookup (validates spiral limits!)
@@ -2961,12 +3141,15 @@ typedef struct CztSmallP {
     float inv_L;
     uint32_t pad;
 } CztSmallP;
-typedef struct CztPreP { uint32_t n_in, n1, n2, batch, x_off, pad0, pad1, pad2; } CztPreP;
+typedef struct CztColP {
+    uint32_t n_lim, n1, n2, lg_n1, batch, xt, tg_sz, tw_off, io_off;
+    float angle_step;
+    uint32_t L_mask, inv;
+} CztColP;
 typedef struct CztMidP {
     uint32_t n1, n2, lg_n2, batch, tg_sz, tw_fwd, tw_inv;
     float inv_L;
 } CztMidP;
-typedef struct CztPostP { uint32_t n_out, n1, n2, batch, y_off, pad0, pad1, pad2; } CztPostP;
 typedef struct PmGatherP {
     uint32_t m, nfx, nfy, w, deg, w_pad, es_off, x_off, y_off, pad0, pad1, pad2;
 } PmGatherP;
@@ -3162,7 +3345,8 @@ static void enc_fft3d_inplace(id<MTLComputeCommandEncoder> enc,
     [enc setBuffer:buf_a offset:0u atIndex:0u];
     [enc setBuffer:c->tw_all offset:0u atIndex:1u];
     [enc setBytes:&py length:sizeof py atIndex:2u];
-    [enc setThreadgroupMemoryLength:(size_t)ny * xty_eff * 8u atIndex:0u];
+    const size_t sm_y = (((size_t)(ny + 1u) * xty_eff * 8u) + 15u) & ~(size_t)15u;
+    [enc setThreadgroupMemoryLength:sm_y atIndex:0u];
     [enc dispatchThreadgroups:MTLSizeMake(div_up(nx, xty_eff), nz, batch)
         threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
     // Z pencils (axis = 1)
@@ -3174,7 +3358,8 @@ static void enc_fft3d_inplace(id<MTLComputeCommandEncoder> enc,
     [enc setBuffer:buf_a offset:0u atIndex:0u];
     [enc setBuffer:c->tw_all offset:0u atIndex:1u];
     [enc setBytes:&pz length:sizeof pz atIndex:2u];
-    [enc setThreadgroupMemoryLength:(size_t)nz * xtz_eff * 8u atIndex:0u];
+    const size_t sm_z = (((size_t)(nz + 1u) * xtz_eff * 8u) + 15u) & ~(size_t)15u;
+    [enc setThreadgroupMemoryLength:sm_z atIndex:0u];
     [enc dispatchThreadgroups:MTLSizeMake(div_up(nx, xtz_eff), ny, batch)
         threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
 }
@@ -3760,29 +3945,38 @@ static void enc_czt_core(id<MTLComputeCommandEncoder> enc, nufft_gpu_cache *c,
     }
     uint32_t n1 = 1u, n2 = L;
     czt_bailey_factor(L, &n1, &n2);
-    // 1. Pre-chirp + Zero-pad + Transpose (n1 x n2 -> n2 x n1) into NP_GRID_A
-    CztPreP pp = {n_in, n1, n2, batch, (uint32_t)(x_off >> 2), 0u, 0u, 0u};
+    uint32_t xt = 2048u / n1;
+    if (xt > 16u) xt = 16u;
+    if (xt > n2) xt = n2;
+    if (xt < 1u) xt = 1u;
+    uint32_t tg1 = (n1 * xt) >> 2;
+    if (tg1 > 256u) tg1 = 256u;
+    if (tg1 < 64u) tg1 = 64u;
+    const size_t sm1 = ((((size_t)xt * (size_t)(n1 + 1u) * 8u) + 15u) & ~(size_t)15u);
+    const float ang_fwd = (float)(-2.0 * M_PI / (double)L);
+    const float ang_inv = (float)(2.0 * M_PI / (double)L);
+
+    // 1. Fused Coalesced Column-Tile Pre-Chirp + Fwd FFT(n1) + Bailey Twiddle -> NP_GRID_A
+    CztColP fp = {n_in, n1, n2, log2_u32(n1), batch, xt, tg1,
+                  tw_offset_for(n1, 0), (uint32_t)(x_off >> 2), ang_fwd,
+                  L - 1u, 0u};
     [enc setComputePipelineState:c->pso[KN_CZT_PRE_TR]];
     [enc setBuffer:xb offset:0u atIndex:0u];
     [enc setBuffer:cz.preBuf offset:0u atIndex:1u];
     [enc setBuffer:sc->_priv[NP_GRID_A] offset:0u atIndex:2u];
-    [enc setBuffer:sc->_sh[NS_STAT] offset:0u atIndex:3u];
-    [enc setBytes:&pp length:sizeof pp atIndex:4u];
-    [enc dispatchThreadgroups:MTLSizeMake(div_up(n2, 16u), div_up(n1, 16u), batch)
-        threadsPerThreadgroup:MTLSizeMake(16u, 16u, 1u)];
+    [enc setBuffer:c->tw_all offset:0u atIndex:3u];
+    [enc setBuffer:sc->_sh[NS_STAT] offset:0u atIndex:4u];
+    [enc setBytes:&fp length:sizeof fp atIndex:5u];
+    [enc setThreadgroupMemoryLength:sm1 atIndex:0u];
+    [enc dispatchThreadgroups:MTLSizeMake(n2 / xt, batch, 1u)
+        threadsPerThreadgroup:MTLSizeMake(tg1, 1u, 1u)];
 
-    // 2. Fwd FFT(n1) + forward Bailey twiddle on NP_GRID_A [batch, n2, n1]
-    enc_fft1d_rows(enc, c, sc->_priv[NP_GRID_A], n1, batch * n2, 0, 1u, n1, n2,
-                   1.0f);
-    // 3. Transpose -> NP_GRID_B [batch, n1, n2]
-    enc_transpose_2d(enc, c, sc->_priv[NP_GRID_A], sc->_priv[NP_GRID_B], n2, n1,
-                     batch);
-    // 4. FUSED MIDDLE: Fwd FFT(n2) + Mul H_bailey/L + Inv FFT(n2) in-place!
+    // 2. FUSED MIDDLE: Fwd FFT(n2) + Mul H_bailey/L + Inv FFT(n2) in-place on NP_GRID_A!
     const uint32_t tg2 = fft_tg_for(n2);
     CztMidP mp = {n1, n2, log2_u32(n2), batch, tg2, tw_offset_for(n2, 0),
                   tw_offset_for(n2, 1), 1.0f / (float)L};
     [enc setComputePipelineState:c->pso[KN_CZT_MID]];
-    [enc setBuffer:sc->_priv[NP_GRID_B] offset:0u atIndex:0u];
+    [enc setBuffer:sc->_priv[NP_GRID_A] offset:0u atIndex:0u];
     [enc setBuffer:cz.hBuf offset:0u atIndex:1u];
     [enc setBuffer:c->tw_all offset:0u atIndex:2u];
     [enc setBytes:&mp length:sizeof mp atIndex:3u];
@@ -3790,22 +3984,20 @@ static void enc_czt_core(id<MTLComputeCommandEncoder> enc, nufft_gpu_cache *c,
     [enc dispatchThreadgroups:MTLSizeMake(batch * n1, 1u, 1u)
         threadsPerThreadgroup:MTLSizeMake(tg2, 1u, 1u)];
 
-    // 5. Transpose -> NP_GRID_A [batch, n2, n1]
-    enc_transpose_2d(enc, c, sc->_priv[NP_GRID_B], sc->_priv[NP_GRID_A], n1, n2,
-                     batch);
-    // 6. Inverse Bailey pre-twiddle + Inv FFT(n1) on NP_GRID_A [batch, n2, n1]
-    enc_fft1d_rows(enc, c, sc->_priv[NP_GRID_A], n1, batch * n2, 1, 2u, n1, n2,
-                   1.0f);
-    // 7. Fused Transpose-Crop + Post-Chirp Store -> y_out
-    CztPostP qp = {n_out, n1, n2, batch, (uint32_t)(y_off >> 2), 0u, 0u, 0u};
+    // 3. Fused Coalesced Column-Tile Inv Bailey Twiddle + Inv FFT(n1) + Post-Chirp Store!
+    CztColP ip = {n_out, n1, n2, log2_u32(n1), batch, xt, tg1,
+                  tw_offset_for(n1, 1), (uint32_t)(y_off >> 2), ang_inv,
+                  L - 1u, 1u};
     [enc setComputePipelineState:c->pso[KN_CZT_POST]];
     [enc setBuffer:sc->_priv[NP_GRID_A] offset:0u atIndex:0u];
     [enc setBuffer:cz.postBuf offset:0u atIndex:1u];
     [enc setBuffer:yb offset:0u atIndex:2u];
-    [enc setBuffer:sc->_sh[NS_STAT] offset:0u atIndex:3u];
-    [enc setBytes:&qp length:sizeof qp atIndex:4u];
-    [enc dispatchThreadgroups:MTLSizeMake(div_up(n_out, 256u), batch, 1u)
-        threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
+    [enc setBuffer:c->tw_all offset:0u atIndex:3u];
+    [enc setBuffer:sc->_sh[NS_STAT] offset:0u atIndex:4u];
+    [enc setBytes:&ip length:sizeof ip atIndex:5u];
+    [enc setThreadgroupMemoryLength:sm1 atIndex:0u];
+    [enc dispatchThreadgroups:MTLSizeMake(n2 / xt, batch, 1u)
+        threadsPerThreadgroup:MTLSizeMake(tg1, 1u, 1u)];
 }
 
 // --- Core Single-CB Pipe-Menon + Pruned/Fused Toeplitz CG-NUFFT 2D Recon ---
@@ -4173,7 +4365,6 @@ static void add_czt_need(nufft_need *nd, uint32_t L, uint32_t batch,
     if (L > 4096u) {
         const uint64_t bytes = (uint64_t)batch * L * 8ull;
         need_max(&nd->priv[NP_GRID_A], bytes);
-        need_max(&nd->priv[NP_GRID_B], bytes);
     }
     if (want_sum) need_max(&nd->priv[NP_PEAK_PARTS], 256ull * 4ull);
 }
@@ -4334,6 +4525,7 @@ static int want_hetero_cal_wait(bm_gpu_nufft *eng, int op, uint64_t key)
     if (eng->user_split_frac > 0.0f) return 0;
     const nufft_hetero_state *tr = &eng->hetero[op];
     return (tr->key != key || tr->calls < NUFFT_HETERO_CAL_CALLS ||
+            tr->calls == 8u || tr->calls == 16u || tr->calls == 32u ||
             tr->recal != 0u)
                ? 1
                : 0;
@@ -4386,7 +4578,11 @@ static void hetero_record(bm_gpu_nufft *eng, int op, uint64_t key,
     if (used_wait_ts && gpu_ns > 0ull) {
         nufft_update_rate(&tr->cpu_rate, cpu_work, cpu_ns);
         nufft_update_rate(&tr->gpu_rate, gpu_work, gpu_ns);
-        if (launch_ns > 0ull) nufft_update_launch(&tr->gpu_launch_ns, launch_ns);
+        if (launch_ns > 0ull) {
+            nufft_update_launch(&tr->gpu_launch_ns, launch_ns);
+        } else if (tr->gpu_launch_ns <= 0.0) {
+            tr->gpu_launch_ns = 50000.0;
+        }
     }
     tr->calls++;
     tr->recal = ((tr->calls & (NUFFT_HETERO_WINDOW - 1u)) == 0u) ? 1u : 0u;
@@ -4401,9 +4597,9 @@ static void hetero_tick_fallback(bm_gpu_nufft *eng, int op, uint64_t key)
     tr->recal = ((tr->calls & (NUFFT_HETERO_WINDOW - 1u)) == 0u) ? 1u : 0u;
 }
 
-static int hetero_prefer_gpu_only(bm_gpu_nufft *eng, int op, uint64_t key,
-                                  double total_work, uint32_t total_items,
-                                  uint32_t split)
+static int hetero_pick_fallback(bm_gpu_nufft *eng, int op, uint64_t key,
+                                double total_work, uint32_t total_items,
+                                uint32_t split)
 {
     if (eng->user_split_frac > 0.0f || split == 0u || split >= total_items) {
         return 0;
@@ -4414,12 +4610,26 @@ static int hetero_prefer_gpu_only(bm_gpu_nufft *eng, int op, uint64_t key,
         return 0;
     }
     const double t_gpu_only = total_work / tr->gpu_rate + tr->gpu_launch_ns;
+    const double t_cpu_only = total_work / tr->cpu_rate;
     const double fg = (double)split / (double)total_items;
     const double fc = (double)(total_items - split) / (double)total_items;
     const double t_sp_gpu = (fg * total_work) / tr->gpu_rate + tr->gpu_launch_ns;
     const double t_sp_cpu = (fc * total_work) / tr->cpu_rate;
     const double t_split = t_sp_gpu > t_sp_cpu ? t_sp_gpu : t_sp_cpu;
-    return (t_gpu_only < t_split * 0.99) ? 1 : 0;
+    const double t_best = t_gpu_only < t_cpu_only ? t_gpu_only : t_cpu_only;
+    if (t_best < t_split * 0.99) {
+        return (t_cpu_only < t_gpu_only) ? 2 : 1;
+    }
+    return 0;
+}
+
+static int hetero_prefer_gpu_only(bm_gpu_nufft *eng, int op, uint64_t key,
+                                  double total_work, uint32_t total_items,
+                                  uint32_t split)
+{
+    return hetero_pick_fallback(eng, op, key, total_work, total_items, split) == 1
+               ? 1
+               : 0;
 }
 
 // Strict 128-byte cache-line-disjoint split count in [1, total - 1] across up
@@ -5420,7 +5630,10 @@ static bm_status gpu_type12_sync_common(
                     const double g2_ns = (ge > gs && gs > 0.0) ? (ge - gs) * 1e9 : 0.0;
                     gpu_ns += g2_ns;
                     const uint64_t wall = t_end - t_sub;
-                    const uint64_t oh = (wall > (uint64_t)g2_ns) ? (wall - (uint64_t)g2_ns) : 0ull;
+                    const uint64_t oh =
+                        (t_end > t_c1 + 5000ull && wall > (uint64_t)g2_ns)
+                            ? (wall - (uint64_t)g2_ns)
+                            : 0ull;
                     hetero_record(ctx, NOP_T2_MSPLIT, mkey, (double)g_m * w,
                                   (double)(m - g_m) * w, (uint64_t)g2_ns,
                                   t_c1 - t_c0, oh, 1);
@@ -5491,7 +5704,16 @@ static bm_status gpu_type12_sync_common(
 
         if (eff == BM_NUFFT_HETERO && batch >= 2u) {
             const double frac = hetero_choose_frac(ctx, op, key, total_work, 0.70);
-            if (frac <= 0.0) {
+            const size_t offs[1] = {out_b.off};
+            const uint64_t rows[1] = {(uint64_t)(out_bytes / batch)};
+            const uint32_t split =
+                (frac > 0.0) ? align_hetero_split_multi(batch, frac, 1, offs, rows)
+                             : 0u;
+            const int fb = (frac <= 0.0)
+                               ? 2
+                               : hetero_pick_fallback(ctx, op, key, total_work,
+                                                      batch, split);
+            if (fb == 2) {
                 hetero_tick_fallback(ctx, op, key);
                 pthread_mutex_unlock(&ctx->lock);
                 const float *px = (const float *)((const uint8_t *)xb.contents + x.off);
@@ -5516,12 +5738,8 @@ static bm_status gpu_type12_sync_common(
                 }
                 return st;
             }
-            const size_t offs[1] = {out_b.off};
-            const uint64_t rows[1] = {(uint64_t)(out_bytes / batch)};
-            const uint32_t split =
-                align_hetero_split_multi(batch, frac, 1, offs, rows);
             if (split > 0u) {
-                if (hetero_prefer_gpu_only(ctx, op, key, total_work, batch, split)) {
+                if (fb == 1) {
                     hetero_tick_fallback(ctx, op, key);
                 } else {
                     g_items = split;
@@ -5593,7 +5811,10 @@ static bm_status gpu_type12_sync_common(
                 const CFTimeInterval ge = cmd.GPUEndTime;
                 gpu_ns = (ge > gs && gs > 0.0) ? (ge - gs) * 1e9 : 0.0;
                 const uint64_t wall = t_end - t_sub;
-                const uint64_t oh = (wall > (uint64_t)gpu_ns) ? (wall - (uint64_t)gpu_ns) : 0ull;
+                const uint64_t oh =
+                    (t_end > t_c1 + 5000ull && wall > (uint64_t)gpu_ns)
+                        ? (wall - (uint64_t)gpu_ns)
+                        : 0ull;
                 hetero_record(ctx, op, key,
                               total_work * ((double)g_items / (double)batch),
                               total_work * ((double)c_items / (double)batch),
@@ -5918,15 +6139,17 @@ static bm_status gpu_type3_sync_common(
                                                 BM_NUFFT_MAX_TYPE3_2D, &ay);
                 if (ayst == BM_ERR_NONFINITE) return BM_ERR_NONFINITE;
             }
-            // Also check c_in finiteness before returning RANGE on bounds!
-            if (!is_private_buf(cb_)) {
-                const float *pc = (const float *)((const uint8_t *)cb_.contents + c_in.off);
-                for (size_t i = 0u; i < (size_t)batch * m * 2u; i++) {
-                    if (!isfinite(pc[i])) return BM_ERR_NONFINITE;
+            if (ast != BM_OK || ayst != BM_OK) {
+                // Only scan c_in on host when bounds failed so NONFINITE > RANGE
+                // without burning single-thread CPU time on the hot path!
+                if (!is_private_buf(cb_)) {
+                    const float *pc = (const float *)((const uint8_t *)cb_.contents + c_in.off);
+                    for (size_t i = 0u; i < (size_t)batch * m * 2u; i++) {
+                        if (!isfinite(pc[i])) return BM_ERR_NONFINITE;
+                    }
                 }
+                return ast != BM_OK ? ast : ayst;
             }
-            if (ast != BM_OK) return ast;
-            if (ayst != BM_OK) return ayst;
             nfx = ax.nf;
             nfy = dim >= 2u ? ay.nf : 1u;
         } else {
@@ -5962,7 +6185,16 @@ static bm_status gpu_type3_sync_common(
 
         if (eff == BM_NUFFT_HETERO && batch >= 2u) {
             const double frac = hetero_choose_frac(ctx, op, key, total_work, 0.72);
-            if (frac <= 0.0) {
+            const size_t offs[1] = {f_out.off};
+            const uint64_t rows[1] = {(uint64_t)k * 8ull};
+            const uint32_t split =
+                (frac > 0.0) ? align_hetero_split_multi(batch, frac, 1, offs, rows)
+                             : 0u;
+            const int hfb = (frac <= 0.0)
+                                ? 2
+                                : hetero_pick_fallback(ctx, op, key, total_work,
+                                                       batch, split);
+            if (hfb == 2) {
                 hetero_tick_fallback(ctx, op, key);
                 pthread_mutex_unlock(&ctx->lock);
                 const float *px = (const float *)((const uint8_t *)xb.contents + x.off);
@@ -5988,12 +6220,8 @@ static bm_status gpu_type3_sync_common(
                 }
                 return st;
             }
-            const size_t offs[1] = {f_out.off};
-            const uint64_t rows[1] = {(uint64_t)k * 8ull};
-            const uint32_t split =
-                align_hetero_split_multi(batch, frac, 1, offs, rows);
             if (split > 0u) {
-                if (hetero_prefer_gpu_only(ctx, op, key, total_work, batch, split)) {
+                if (hfb == 1) {
                     hetero_tick_fallback(ctx, op, key);
                 } else {
                     g_items = split;
@@ -6055,7 +6283,10 @@ static bm_status gpu_type3_sync_common(
                 const CFTimeInterval ge = cmd.GPUEndTime;
                 gpu_ns = (ge > gs && gs > 0.0) ? (ge - gs) * 1e9 : 0.0;
                 const uint64_t wall = t_end - t_sub;
-                const uint64_t oh = (wall > (uint64_t)gpu_ns) ? (wall - (uint64_t)gpu_ns) : 0ull;
+                const uint64_t oh =
+                    (t_end > t_c1 + 5000ull && wall > (uint64_t)gpu_ns)
+                        ? (wall - (uint64_t)gpu_ns)
+                        : 0ull;
                 hetero_record(ctx, op, key,
                               total_work * ((double)g_items / (double)batch),
                               total_work * ((double)c_items / (double)batch),
@@ -6182,17 +6413,20 @@ bm_status bm_gpu_nufft_czt_c32(bm_gpu_nufft *ctx, bm_nufft_buf x_in,
             return st;
         }
 
-        // Check shared input finiteness before returning RANGE on spiral overflow
-        if (!is_private_buf(xb)) {
-            const float *px = (const float *)((const uint8_t *)xb.contents + x_in.off);
-            for (size_t i = 0u; i < (size_t)batch * n_in * 2u; i++) {
-                if (!isfinite(px[i])) return BM_ERR_NONFINITE;
-            }
-        }
         BmNufftCztEntry *cz = nil;
         bm_status cst0 = get_czt_entry(ctx->cache, ctx->dev, n_in, n_out, L,
                                        a_re, a_im, w_re, w_im, &cz);
-        if (cst0 != BM_OK) return cst0;
+        if (cst0 != BM_OK) {
+            // Check input finiteness ONLY on error so NONFINITE > RANGE without
+            // paying a single-threaded host scan on every hot-path call!
+            if (cst0 == BM_ERR_RANGE && !is_private_buf(xb)) {
+                const float *px = (const float *)((const uint8_t *)xb.contents + x_in.off);
+                for (size_t i = 0u; i < (size_t)batch * n_in * 2u; i++) {
+                    if (!isfinite(px[i])) return BM_ERR_NONFINITE;
+                }
+            }
+            return cst0;
+        }
 
         pthread_mutex_lock(&ctx->lock);
         uint32_t g_items = batch;
@@ -6202,7 +6436,19 @@ bm_status bm_gpu_nufft_czt_c32(bm_gpu_nufft *ctx, bm_nufft_buf x_in,
 
         if (eff == BM_NUFFT_HETERO && batch >= 2u) {
             const double frac = hetero_choose_frac(ctx, NOP_CZT, key, total_work, 0.72);
-            if (frac <= 0.0) {
+            const size_t offs[1] = {y_out.off};
+            const uint64_t rows[1] = {(uint64_t)n_out * 8ull};
+            const uint32_t split =
+                (frac > 0.0) ? align_hetero_split_multi(batch, frac, 1, offs, rows)
+                             : 0u;
+            const int tiny_unsplit_cpu =
+                (split == 0u && (uint64_t)batch * L <= 32768ull &&
+                 ctx->user_split_frac == 0.0f);
+            const int fb = (frac <= 0.0 || tiny_unsplit_cpu)
+                               ? 2
+                               : hetero_pick_fallback(ctx, NOP_CZT, key,
+                                                      total_work, batch, split);
+            if (fb == 2) {
                 hetero_tick_fallback(ctx, NOP_CZT, key);
                 pthread_mutex_unlock(&ctx->lock);
                 const float *px = (const float *)((const uint8_t *)xb.contents + x_in.off);
@@ -6221,13 +6467,8 @@ bm_status bm_gpu_nufft_czt_c32(bm_gpu_nufft *ctx, bm_nufft_buf x_in,
                 }
                 return st;
             }
-            const size_t offs[1] = {y_out.off};
-            const uint64_t rows[1] = {(uint64_t)n_out * 8ull};
-            const uint32_t split =
-                align_hetero_split_multi(batch, frac, 1, offs, rows);
             if (split > 0u) {
-                if (hetero_prefer_gpu_only(ctx, NOP_CZT, key, total_work, batch,
-                                           split)) {
+                if (fb == 1) {
                     hetero_tick_fallback(ctx, NOP_CZT, key);
                 } else {
                     g_items = split;
@@ -6280,7 +6521,10 @@ bm_status bm_gpu_nufft_czt_c32(bm_gpu_nufft *ctx, bm_nufft_buf x_in,
                 const CFTimeInterval ge = cmd.GPUEndTime;
                 gpu_ns = (ge > gs && gs > 0.0) ? (ge - gs) * 1e9 : 0.0;
                 const uint64_t wall = t_end - t_sub;
-                const uint64_t oh = (wall > (uint64_t)gpu_ns) ? (wall - (uint64_t)gpu_ns) : 0ull;
+                const uint64_t oh =
+                    (t_end > t_c1 + 5000ull && wall > (uint64_t)gpu_ns)
+                        ? (wall - (uint64_t)gpu_ns)
+                        : 0ull;
                 hetero_record(ctx, NOP_CZT, key, (double)g_items * L,
                               (double)c_items * L, (uint64_t)gpu_ns,
                               t_c1 - t_c0, oh, 1);
@@ -6458,7 +6702,22 @@ bm_status bm_gpu_nufft_recon_2d_c32(bm_gpu_nufft *ctx, bm_nufft_buf x,
 
         if (eff == BM_NUFFT_HETERO && batch >= 2u) {
             const double frac = hetero_choose_frac(ctx, NOP_RECON, key, total_work, 0.72);
-            if (frac <= 0.0) {
+            size_t offs[2] = {x_out.off, 0u};
+            uint64_t rows[2] = {(uint64_t)nx * ny * 8ull, 0ull};
+            int n_outs = 1;
+            if (wob != nil && pbc) {
+                offs[1] = w_out.off;
+                rows[1] = (uint64_t)m * 4ull;
+                n_outs = 2;
+            }
+            const uint32_t split =
+                (frac > 0.0) ? align_hetero_split_multi(batch, frac, n_outs, offs, rows)
+                             : 0u;
+            const int fb = (frac <= 0.0)
+                               ? 2
+                               : hetero_pick_fallback(ctx, NOP_RECON, key,
+                                                      total_work, batch, split);
+            if (fb == 2) {
                 hetero_tick_fallback(ctx, NOP_RECON, key);
                 pthread_mutex_unlock(&ctx->lock);
                 const float *p_x = (const float *)((const uint8_t *)xb.contents + x.off);
@@ -6489,19 +6748,8 @@ bm_status bm_gpu_nufft_recon_2d_c32(bm_gpu_nufft *ctx, bm_nufft_buf x,
                 }
                 return st;
             }
-            size_t offs[2] = {x_out.off, 0u};
-            uint64_t rows[2] = {(uint64_t)nx * ny * 8ull, 0ull};
-            int n_outs = 1;
-            if (wob != nil && pbc) {
-                offs[1] = w_out.off;
-                rows[1] = (uint64_t)m * 4ull;
-                n_outs = 2;
-            }
-            const uint32_t split =
-                align_hetero_split_multi(batch, frac, n_outs, offs, rows);
             if (split > 0u) {
-                if (hetero_prefer_gpu_only(ctx, NOP_RECON, key, total_work,
-                                           batch, split)) {
+                if (fb == 1) {
                     hetero_tick_fallback(ctx, NOP_RECON, key);
                 } else {
                     g_items = split;
@@ -6568,7 +6816,10 @@ bm_status bm_gpu_nufft_recon_2d_c32(bm_gpu_nufft *ctx, bm_nufft_buf x,
                 const CFTimeInterval ge = cmd.GPUEndTime;
                 gpu_ns = (ge > gs && gs > 0.0) ? (ge - gs) * 1e9 : 0.0;
                 const uint64_t wall = t_end - t_sub;
-                const uint64_t oh = (wall > (uint64_t)gpu_ns) ? (wall - (uint64_t)gpu_ns) : 0ull;
+                const uint64_t oh =
+                    (t_end > t_c1 + 5000ull && wall > (uint64_t)gpu_ns)
+                        ? (wall - (uint64_t)gpu_ns)
+                        : 0ull;
                 hetero_record(ctx, NOP_RECON, key,
                               total_work * ((double)g_items / (double)batch),
                               total_work * ((double)c_items / (double)batch),

@@ -322,9 +322,11 @@ static void ref_czt_point(const float *x_in, uint32_t n_in, double a_re,
                           double *or_, double *oi_)
 {
     // Compute z_k^-1 = A^-1 * W^k in log-polar double to stay exact and safe.
-    double la = 0.5 * log(a_re * a_re + a_im * a_im);
+    double mag_a = hypot(a_re, a_im);
+    double mag_w = hypot(w_re, w_im);
+    double la = fabs(mag_a - 1.0) <= 6e-8 ? 0.0 : log(mag_a);
     double ta = atan2(a_im, a_re);
-    double lw = 0.5 * log(w_re * w_re + w_im * w_im);
+    double lw = fabs(mag_w - 1.0) <= 6e-8 ? 0.0 : log(mag_w);
     double tw = atan2(w_im, w_re);
     double lr = -la + (double)k * lw;
     double tr = -ta + (double)k * tw;
@@ -1923,6 +1925,41 @@ static void test_hw_parity(id<MTLDevice> dev, id<MTLCommandQueue> q)
         free(cpu_f);
         free(cpu_c);
     }
+    // 3B. 3D Type-1 N=128 (nf=256, n_bins=262144 > 65536 -> 3-level Blelloch scan)
+    {
+        const uint32_t n = 128u, m = 4096u;
+        const size_t ng = (size_t)n * n * n;
+        id<MTLBuffer> bx = mk_shared(dev, (size_t)m * 4u);
+        id<MTLBuffer> by = mk_shared(dev, (size_t)m * 4u);
+        id<MTLBuffer> bz = mk_shared(dev, (size_t)m * 4u);
+        id<MTLBuffer> bc = mk_shared(dev, (size_t)m * 8u);
+        id<MTLBuffer> bo_f = mk_shared(dev, ng * 8u);
+        for (uint32_t j = 0u; j < m; j++) {
+            ((float *)bx.contents)[j] = rng_f(&rng, -pi, pi);
+            ((float *)by.contents)[j] = rng_f(&rng, -pi, pi);
+            ((float *)bz.contents)[j] = rng_f(&rng, -pi, pi);
+            ((float *)bc.contents)[2u * j] = rng_f(&rng, -1.0, 1.0);
+            ((float *)bc.contents)[2u * j + 1u] = rng_f(&rng, -1.0, 1.0);
+        }
+        float *cpu_f = (float *)xmalloc(ng * 8u);
+        bm_nufft_params prm = {0u, 8u, 0u, 0u, 0u, 0u};
+        CHECK(bm_cpu_nufft_type1_3d_c32((const float *)bx.contents,
+                                        (const float *)by.contents,
+                                        (const float *)bz.contents,
+                                        (const float *)bc.contents, m, n, n, n,
+                                        1u, BM_NUFFT_SIGN_POS, cpu_f, &prm,
+                                        NULL) == BM_OK,
+              "hw 3d128 cpu");
+        memset(bo_f.contents, 0, ng * 8u);
+        CHECK(bm_gpu_nufft_type1_3d_c32(engs[1], mb(bx, 0u), mb(by, 0u),
+                                        mb(bz, 0u), mb(bc, 0u), m, n, n, n, 1u,
+                                        BM_NUFFT_SIGN_POS, mb(bo_f, 0u), &prm,
+                                        NULL) == BM_OK,
+              "hw 3d128 gpu");
+        double e128 = rel_l2_c32((const float *)bo_f.contents, cpu_f, ng);
+        CHECK(e128 < 1e-5, "hw 3d128 gpu parity err=%.3e", e128);
+        free(cpu_f);
+    }
 
     // 4. Type-3 1D & 2D (non-centered asymmetric domains, both nf <= 4096 & nf = 8192)
     {
@@ -1985,8 +2022,9 @@ static void test_hw_parity(id<MTLDevice> dev, id<MTLCommandQueue> q)
     }
 
     // 5. CZT: 1-pass TG-SRAM (L=2048) AND Bailey fused middle-pass (L=16384)
-    const uint32_t czt_shapes[][3] = {{997u, 701u, 8u}, {4099u, 4099u, 4u}};
-    for (size_t si = 0u; si < 2u; si++) {
+    const uint32_t czt_shapes[][3] = {
+        {997u, 701u, 8u}, {4099u, 4099u, 4u}, {65537u, 65537u, 1u}};
+    for (size_t si = 0u; si < 3u; si++) {
         uint32_t ni = czt_shapes[si][0], no = czt_shapes[si][1],
                  b = czt_shapes[si][2];
         id<MTLBuffer> bx = mk_shared(dev, (size_t)b * ni * 8u);
