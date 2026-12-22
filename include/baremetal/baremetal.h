@@ -104,5 +104,6 @@
 #include <baremetal/mol.h>
 #include <baremetal/nufft.h>
 #include <baremetal/eda.h>
+#include <baremetal/tda.h>
 
 #endif
