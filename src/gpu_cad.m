@@ -589,7 +589,7 @@ static NSString *cad_msl_part1(void)
     "        D2 = float4(6.0f * u0, -6.0f * (u0 + u1), 6.0f * (u1 - u2), 6.0f * u2);\n"
     "    }\n"
     "    if (max_der >= 3u) {\n"
-    "        const float i20 = 1.0f / (d10 * d20), i21 = 1.0f / (d10 * d21);\n"
+    "        const float i20 = (1.0f / d10) / d20, i21 = (1.0f / d10) / d21;\n"
     "        const float c0 = i20 / d30, c1 = (i20 + i21) / d31, c2 = i21 / d32;\n"
     "        D3 = float4(-6.0f * c0, 6.0f * (c0 + c1), -6.0f * (c1 + c2), 6.0f * c2);\n"
     "    }\n"
@@ -718,6 +718,49 @@ static NSString *cad_msl_part1(void)
     "            }\n"
     "        }\n"
     "    }\n"
+    "    if (H00.w < 1.0e-30f) {\n"
+    "        float du_b[4][8], dv_b[4][8];\n"
+    "        basis_ders_dev(su, u, pu, max_der, ku, du_b);\n"
+    "        basis_ders_dev(sv, v, pv, max_der, kv, dv_b);\n"
+    "        float w_act = 0.0f;\n"
+    "        for (uint i = 0u; i <= pu; i++) {\n"
+    "            if (!(du_b[0][i] > 0.0f)) continue;\n"
+    "            const uint rbase = (su - pu + i) * nvc + (sv - pv);\n"
+    "            for (uint j = 0u; j <= pv; j++) {\n"
+    "                if (dv_b[0][j] > 0.0f) w_act = max(w_act, cp[rbase + j].w);\n"
+    "            }\n"
+    "        }\n"
+    "        if (w_act > 0.0f) {\n"
+    "            int wae = 0;\n"
+    "            (void)frexp(w_act, wae);\n"
+    "            const float ps_a = do_scale ? ldexp(1.0f, -pe) : 1.0f;\n"
+    "            const float ws_a = ldexp(1.0f, -wae);\n"
+    "            H00 = 0.0f; H10 = 0.0f; H01 = 0.0f; H20 = 0.0f; H11 = 0.0f; H02 = 0.0f;\n"
+    "            for (uint i = 0u; i <= pu; i++) {\n"
+    "                const uint rbase = (su - pu + i) * nvc + (sv - pv);\n"
+    "                float4 t0 = 0.0f, t1 = 0.0f, t2 = 0.0f;\n"
+    "                for (uint j = 0u; j <= pv; j++) {\n"
+    "                    const float4 q = cp[rbase + j];\n"
+    "                    const float3 p3 = do_scale ? (q.xyz * ps_a) : q.xyz;\n"
+    "                    const float wj = q.w * ws_a;\n"
+    "                    const float4 hw = float4(p3 * wj, wj);\n"
+    "                    if (dv_b[0][j] != 0.0f) t0 = fma(hw, dv_b[0][j], t0);\n"
+    "                    if (max_der >= 1u && dv_b[1][j] != 0.0f) t1 = fma(hw, dv_b[1][j], t1);\n"
+    "                    if (max_der >= 2u && dv_b[2][j] != 0.0f) t2 = fma(hw, dv_b[2][j], t2);\n"
+    "                }\n"
+    "                if (du_b[0][i] != 0.0f) H00 = fma(t0, du_b[0][i], H00);\n"
+    "                if (max_der >= 1u) {\n"
+    "                    if (du_b[1][i] != 0.0f) H10 = fma(t0, du_b[1][i], H10);\n"
+    "                    if (du_b[0][i] != 0.0f) H01 = fma(t1, du_b[0][i], H01);\n"
+    "                }\n"
+    "                if (max_der >= 2u) {\n"
+    "                    if (du_b[2][i] != 0.0f) H20 = fma(t0, du_b[2][i], H20);\n"
+    "                    if (du_b[1][i] != 0.0f) H11 = fma(t1, du_b[1][i], H11);\n"
+    "                    if (du_b[0][i] != 0.0f) H02 = fma(t2, du_b[0][i], H02);\n"
+    "                }\n"
+    "            }\n"
+    "        }\n"
+    "    }\n"
     "    const float w00 = H00.w;\n"
     "    const float3 sn = H00.xyz / w00;\n"
     "    out.pos = do_scale ? (sn * pu_sc) : sn;\n"
@@ -730,8 +773,18 @@ static NSString *cad_msl_part1(void)
     "    if (!v3_isfinite(out.du) || !v3_isfinite(out.dv)) fl |= CAD_ST_NONFIN;\n"
     "    float nlen = 0.0f;\n"
     "    float3 nhat = float3(0.0f);\n"
+    "    int de = 0;\n"
+    "    bool do_dscale = false;\n"
+    "    float3 sus = sun, svs = svn;\n"
     "    if (want_n || want_ff || want_c) {\n"
-    "        nhat = v3_normalize_safe(v3_cross(sun, svn), nlen);\n"
+    "        const float d1m = max(v3_maxabs(sun), v3_maxabs(svn));\n"
+    "        if (d1m > 0.0f && (d1m < 1.0e-6f || d1m > 1.0e6f)) {\n"
+    "            (void)frexp(d1m, de);\n"
+    "            do_dscale = true;\n"
+    "            sus = float3(ldexp(sun.x, -de), ldexp(sun.y, -de), ldexp(sun.z, -de));\n"
+    "            svs = float3(ldexp(svn.x, -de), ldexp(svn.y, -de), ldexp(svn.z, -de));\n"
+    "        }\n"
+    "        nhat = v3_normalize_safe(v3_cross(sus, svs), nlen);\n"
     "        out.normal = nhat;\n"
     "        if (!v3_isfinite(nhat)) fl |= CAD_ST_NONFIN;\n"
     "    }\n"
@@ -744,15 +797,19 @@ static NSString *cad_msl_part1(void)
     "    out.dvv = do_scale ? (svvn * pu_sc) : svvn;\n"
     "    if (!v3_isfinite(out.duu) || !v3_isfinite(out.duv) || !v3_isfinite(out.dvv)) fl |= CAD_ST_NONFIN;\n"
     "    if (!want_ff && !want_c) return;\n"
-    "    const float En = v3_dot(sun, sun), Fn = v3_dot(sun, svn), Gn = v3_dot(svn, svn);\n"
-    "    const float Ln = v3_dot(suun, nhat), Mn = v3_dot(suvn, nhat), Nn = v3_dot(svvn, nhat);\n"
+    "    const float3 suus = do_dscale ? float3(ldexp(suun.x, -2 * de), ldexp(suun.y, -2 * de), ldexp(suun.z, -2 * de)) : suun;\n"
+    "    const float3 suvs = do_dscale ? float3(ldexp(suvn.x, -2 * de), ldexp(suvn.y, -2 * de), ldexp(suvn.z, -2 * de)) : suvn;\n"
+    "    const float3 svvs = do_dscale ? float3(ldexp(svvn.x, -2 * de), ldexp(svvn.y, -2 * de), ldexp(svvn.z, -2 * de)) : svvn;\n"
+    "    const float En = v3_dot(sus, sus), Fn = v3_dot(sus, svs), Gn = v3_dot(svs, svs);\n"
+    "    const float Ln = v3_dot(suus, nhat), Mn = v3_dot(suvs, nhat), Nn = v3_dot(svvs, nhat);\n"
     "    if (want_ff) {\n"
-    "        out.ff.E = do_scale ? ldexp(En, 2 * pe) : En;\n"
-    "        out.ff.F = do_scale ? ldexp(Fn, 2 * pe) : Fn;\n"
-    "        out.ff.G = do_scale ? ldexp(Gn, 2 * pe) : Gn;\n"
-    "        out.ff.L = do_scale ? ldexp(Ln, pe) : Ln;\n"
-    "        out.ff.M = do_scale ? ldexp(Mn, pe) : Mn;\n"
-    "        out.ff.N = do_scale ? ldexp(Nn, pe) : Nn;\n"
+    "        const int eff_e1 = 2 * (pe + de), eff_e2 = pe + 2 * de;\n"
+    "        out.ff.E = (do_scale || do_dscale) ? ldexp(En, eff_e1) : En;\n"
+    "        out.ff.F = (do_scale || do_dscale) ? ldexp(Fn, eff_e1) : Fn;\n"
+    "        out.ff.G = (do_scale || do_dscale) ? ldexp(Gn, eff_e1) : Gn;\n"
+    "        out.ff.L = (do_scale || do_dscale) ? ldexp(Ln, eff_e2) : Ln;\n"
+    "        out.ff.M = (do_scale || do_dscale) ? ldexp(Mn, eff_e2) : Mn;\n"
+    "        out.ff.N = (do_scale || do_dscale) ? ldexp(Nn, eff_e2) : Nn;\n"
     "        out.ff.pad0 = 0.0f; out.ff.pad1 = 0.0f;\n"
     "        if (!isfinite(out.ff.E) || !isfinite(out.ff.F) || !isfinite(out.ff.G) ||\n"
     "            !isfinite(out.ff.L) || !isfinite(out.ff.M) || !isfinite(out.ff.N)) fl |= CAD_ST_NONFIN;\n"
@@ -1077,6 +1134,31 @@ static NSString *cad_msl_part1(void)
     "            if (P.k_max >= 3u) H3 = fma(hw, ders[3][j], H3);\n"
     "        }\n"
     "    }\n"
+    "    if (H0.w < 1.0e-30f) {\n"
+    "        float ders[4][8];\n"
+    "        basis_ders_dev(span, u, p, P.k_max, kc, ders);\n"
+    "        float w_act = 0.0f;\n"
+    "        for (uint j = 0u; j <= p; j++) {\n"
+    "            if (ders[0][j] > 0.0f) w_act = max(w_act, cc[span - p + j].w);\n"
+    "        }\n"
+    "        if (w_act > 0.0f) {\n"
+    "            int wae = 0;\n"
+    "            (void)frexp(w_act, wae);\n"
+    "            const float ps_a = do_scale ? ldexp(1.0f, -pe) : 1.0f;\n"
+    "            const float ws_a = ldexp(1.0f, -wae);\n"
+    "            H0 = 0.0f; H1 = 0.0f; H2 = 0.0f; H3 = 0.0f;\n"
+    "            for (uint j = 0u; j <= p; j++) {\n"
+    "                const float4 q = cc[span - p + j];\n"
+    "                const float3 p3 = do_scale ? (q.xyz * ps_a) : q.xyz;\n"
+    "                const float wj = q.w * ws_a;\n"
+    "                const float4 hw = float4(p3 * wj, wj);\n"
+    "                if (ders[0][j] != 0.0f) H0 = fma(hw, ders[0][j], H0);\n"
+    "                if (P.k_max >= 1u && ders[1][j] != 0.0f) H1 = fma(hw, ders[1][j], H1);\n"
+    "                if (P.k_max >= 2u && ders[2][j] != 0.0f) H2 = fma(hw, ders[2][j], H2);\n"
+    "                if (P.k_max >= 3u && ders[3][j] != 0.0f) H3 = fma(hw, ders[3][j], H3);\n"
+    "            }\n"
+    "        }\n"
+    "    }\n"
     "    const float w0 = H0.w;\n"
     "    const float3 cn = H0.xyz / w0;\n"
     "    const float3 pos = do_scale ? (cn * pu_sc) : cn;\n"
@@ -1102,20 +1184,27 @@ static NSString *cad_msl_part1(void)
     "                if (!v3_isfinite(d2)) fl |= CAD_ST_NONFIN;\n"
     "                d2_out[gid] = float4(d2, 0.0f);\n"
     "            }\n"
-    "            const float3 bn = v3_cross(c1n, c2n);\n"
+    "            int de = 0;\n"
+    "            const bool do_dscale = (l1 > 0.0f && (l1 < 1.0e-6f || l1 > 1.0e6f));\n"
+    "            if (do_dscale) (void)frexp(l1, de);\n"
+    "            const float3 c1s = do_dscale ? float3(ldexp(c1n.x, -de), ldexp(c1n.y, -de), ldexp(c1n.z, -de)) : c1n;\n"
+    "            const float3 c2s = do_dscale ? float3(ldexp(c2n.x, -2 * de), ldexp(c2n.y, -2 * de), ldexp(c2n.z, -2 * de)) : c2n;\n"
+    "            const float l1s = do_dscale ? ldexp(l1, -de) : l1;\n"
+    "            const float3 bn = v3_cross(c1s, c2s);\n"
     "            const float lb = norm3_safe(bn);\n"
     "            if ((P.out_mask & 16u) != 0u) {\n"
-    "                float kn = (l1 > 0.0f && lb > 0.0f) ? ((lb / l1) / (l1 * l1)) : 0.0f;\n"
+    "                float kn = (l1s > 0.0f && lb > 0.0f) ? (((lb / l1s) / l1s) / l1s) : 0.0f;\n"
     "                const float kap = do_scale ? ldexp(kn, -pe) : kn;\n"
     "                if (!isfinite(kap)) fl |= CAD_ST_NONFIN;\n"
     "                kap_out[gid] = kap;\n"
     "            }\n"
     "            if (P.k_max >= 3u && (P.out_mask & 32u) != 0u) {\n"
     "                const float3 c3n = fma(-H3.w, cn, fma(-3.0f * H2.w, c1n, fma(-3.0f * H1.w, c2n, H3.xyz))) / w0;\n"
-    "                const float l2 = norm3_safe(c2n);\n"
+    "                const float3 c3s = do_dscale ? float3(ldexp(c3n.x, -3 * de), ldexp(c3n.y, -3 * de), ldexp(c3n.z, -3 * de)) : c3n;\n"
+    "                const float l2s = norm3_safe(c2s);\n"
     "                float taun = 0.0f;\n"
-    "                if (lb > 1.0e-12f * l1 * (l2 + 1.0e-30f)) {\n"
-    "                    taun = (v3_dot(bn, c3n) / lb) / lb;\n"
+    "                if (lb > 1.0e-12f * l1s * (l2s + 1.0e-30f)) {\n"
+    "                    taun = (v3_dot(bn, c3s) / lb) / lb;\n"
     "                }\n"
     "                const float tau = do_scale ? ldexp(taun, -pe) : taun;\n"
     "                if (!isfinite(tau)) fl |= CAD_ST_NONFIN;\n"
@@ -1320,8 +1409,11 @@ static NSString *cad_msl_part2(void)
     "        blk_v[b] = uint(tv); blk_t[b] = uint(tt);\n"
     "        tv += dv; tt += dt;\n"
     "    }\n"
-    "    counts_out[0] = (tv <= 0xFFFFFFFFul) ? uint(tv) : 0xFFFFFFFFu;\n"
-    "    counts_out[1] = (tt <= 0xFFFFFFFFul) ? uint(tt) : 0xFFFFFFFFu;\n"
+    "    const uint c0 = (tv <= 0xFFFFFFFFul) ? uint(tv) : 0xFFFFFFFFu;\n"
+    "    const uint c1 = (tt <= 0xFFFFFFFFul) ? uint(tt) : 0xFFFFFFFFu;\n"
+    "    counts_out[0] = c0; counts_out[1] = c1;\n"
+    "    atomic_store_explicit(&st_buf[2], c0, memory_order_relaxed);\n"
+    "    atomic_store_explicit(&st_buf[3], c1, memory_order_relaxed);\n"
     "    if (tv > ulong(P.max_verts) || tt > ulong(P.max_tris)) {\n"
     "        atomic_fetch_or_explicit(&st_buf[0], CAD_ST_RANGE, memory_order_relaxed);\n"
     "        ind_args[0] = 0u; ind_args[1] = 1u; ind_args[2] = 1u;\n"
@@ -1991,7 +2083,9 @@ static NSString *cad_msl_part2(void)
     "            }\n"
     "            mid = i;\n"
     "        }\n"
-    "        if (mid == lo || mid == hi) mid = lo + (cnt >> 1);\n"
+    "        if (mid == lo || mid == hi || mid - lo < (cnt >> 2) || hi - mid < (cnt >> 2)) {\n"
+    "            mid = lo + (cnt >> 1);\n"
+    "        }\n"
     "        float3 l0 = float3(FLT_MAX), l1 = float3(-FLT_MAX);\n"
     "        for (uint i = lo; i < mid; i++) {\n"
     "            l0 = min(l0, float3(boxes[order[i]].bmin)); l1 = max(l1, float3(boxes[order[i]].bmax));\n"
@@ -2002,17 +2096,19 @@ static NSString *cad_msl_part2(void)
     "        }\n"
     "        nodes[ni].lmin = l0; nodes[ni].lmax = l1;\n"
     "        nodes[ni].rmin = r0; nodes[ni].rmax = r1;\n"
-    "        if (mid - lo == 1u) { nodes[ni].left = order[lo]; nodes[ni].lcount = 1u; }\n"
-    "        else {\n"
-    "            const uint lc = n_nodes++;\n"
-    "            nodes[ni].left = lc; nodes[ni].lcount = 0u;\n"
-    "            st_lo[sp] = lo; st_hi[sp] = mid; st_nd[sp] = lc; sp++;\n"
-    "        }\n"
-    "        if (hi - mid == 1u) { nodes[ni].right = order[mid]; nodes[ni].rcount = 1u; }\n"
-    "        else {\n"
-    "            const uint rc = n_nodes++;\n"
-    "            nodes[ni].right = rc; nodes[ni].rcount = 0u;\n"
-    "            st_lo[sp] = mid; st_hi[sp] = hi; st_nd[sp] = rc; sp++;\n"
+    "        const uint lsz = mid - lo, rsz = hi - mid;\n"
+    "        uint lc = 0u, rc = 0u;\n"
+    "        if (lsz == 1u) { nodes[ni].left = order[lo]; nodes[ni].lcount = 1u; }\n"
+    "        else { lc = n_nodes++; nodes[ni].left = lc; nodes[ni].lcount = 0u; }\n"
+    "        if (rsz == 1u) { nodes[ni].right = order[mid]; nodes[ni].rcount = 1u; }\n"
+    "        else { rc = n_nodes++; nodes[ni].right = rc; nodes[ni].rcount = 0u; }\n"
+    "        // Push larger subtree first so smaller subtree is processed next (depth <= 16).\n"
+    "        if (lsz >= rsz) {\n"
+    "            if (lsz > 1u && sp < 64u) { st_lo[sp] = lo; st_hi[sp] = mid; st_nd[sp] = lc; sp++; }\n"
+    "            if (rsz > 1u && sp < 64u) { st_lo[sp] = mid; st_hi[sp] = hi; st_nd[sp] = rc; sp++; }\n"
+    "        } else {\n"
+    "            if (rsz > 1u && sp < 64u) { st_lo[sp] = mid; st_hi[sp] = hi; st_nd[sp] = rc; sp++; }\n"
+    "            if (lsz > 1u && sp < 64u) { st_lo[sp] = lo; st_hi[sp] = mid; st_nd[sp] = lc; sp++; }\n"
     "        }\n"
     "    }\n"
     "}\n"
@@ -2394,7 +2490,9 @@ static NSString *cad_msl_part3(void)
     "                const float qx = norm2_safe(q.x, q.y), qy = q.z;\n"
     "                const float ca_x = qx - min(qx, qy < 0.0f ? r : 0.0f), ca_y = fabs(qy) - hh;\n"
     "                const float k2x = -r, k2y = 2.0f * hh;\n"
-    "                const float tb = clamp(fma(hh - qy, k2y, (-qx) * k2x) / fma(k2y, k2y, k2x * k2x), 0.0f, 1.0f);\n"
+    "                const float klen = norm2_safe(k2x, k2y);\n"
+    "                const float ux = k2x / klen, uy = k2y / klen;\n"
+    "                const float tb = clamp(fma(hh - qy, uy, (-qx) * ux) / klen, 0.0f, 1.0f);\n"
     "                const float cb_x = fma(k2x, tb, qx), cb_y = fma(k2y, tb, qy - hh);\n"
     "                const float sgn = (cb_x < 0.0f && ca_y < 0.0f) ? -1.0f : 1.0f;\n"
     "                val = sgn * min(norm2_safe(ca_x, ca_y), norm2_safe(cb_x, cb_y));\n"
@@ -2463,7 +2561,9 @@ static NSString *cad_msl_part3(void)
     "            const float ca_x = qx - min(qx, qy < 0.0f ? r : 0.0f);\n"
     "            const float ca_y = fabs(qy) - hh;\n"
     "            const float k2x = -r, k2y = 2.0f * hh;\n"
-    "            const float tb = clamp(fma(hh - qy, k2y, (-qx) * k2x) / fma(k2y, k2y, k2x * k2x), 0.0f, 1.0f);\n"
+    "            const float klen = norm2_safe(k2x, k2y);\n"
+    "            const float ux = k2x / klen, uy = k2y / klen;\n"
+    "            const float tb = clamp(fma(hh - qy, uy, (-qx) * ux) / klen, 0.0f, 1.0f);\n"
     "            const float cb_x = fma(k2x, tb, qx), cb_y = fma(k2y, tb, qy - hh);\n"
     "            const float sgn = (cb_x < 0.0f && ca_y < 0.0f) ? -1.0f : 1.0f;\n"
     "            vstack[sp++] = sgn * min(norm2_safe(ca_x, ca_y), norm2_safe(cb_x, cb_y));\n"
@@ -2548,7 +2648,7 @@ static NSString *cad_msl_part3(void)
     "    }\n"
     "    if (sp != 1 || xp != 0) fl |= CAD_ST_RANGE;\n"
     "    const float min_h = min(P.hx, min(P.hy, P.hz));\n"
-    "    const uint deep = (max_sp > 4 || max_xp > 1 || max_p > 1.0e12f || max_p < 1.0e-6f || min_h < 1.0e-6f) ? 1u : 0u;\n"
+    "    const uint deep = (max_sp > 4 || max_xp > 1 || max_p > 1.0e5f || max_p < 1.0e-4f || min_h < 1.0e-5f) ? 1u : 0u;\n"
     "    atomic_store_explicit(&st_buf[1], deep, memory_order_relaxed);\n"
     "    if (fl != 0u) atomic_fetch_or_explicit(&st_buf[0], fl, memory_order_relaxed);\n"
     "    const uint n_tg = (fl == 0u) ? ((P.nx * P.ny * P.nz + CAD_TG - 1u) / CAD_TG) : 0u;\n"
@@ -2753,8 +2853,11 @@ static NSString *cad_msl_part3(void)
     "        sb_v[b] = uint(tv); sb_t[b] = uint(tt); sb_a[b] = uint(ta);\n"
     "        tv += dv; tt += dt; ta += da;\n"
     "    }\n"
-    "    counts_out[0] = (tv <= 0xFFFFFFFFul) ? uint(tv) : 0xFFFFFFFFu;\n"
-    "    counts_out[1] = (tt <= 0xFFFFFFFFul) ? uint(tt) : 0xFFFFFFFFu;\n"
+    "    const uint c0 = (tv <= 0xFFFFFFFFul) ? uint(tv) : 0xFFFFFFFFu;\n"
+    "    const uint c1 = (tt <= 0xFFFFFFFFul) ? uint(tt) : 0xFFFFFFFFu;\n"
+    "    counts_out[0] = c0; counts_out[1] = c1;\n"
+    "    atomic_store_explicit(&st_buf[2], c0, memory_order_relaxed);\n"
+    "    atomic_store_explicit(&st_buf[3], c1, memory_order_relaxed);\n"
     "    if (tv > ulong(P.max_verts) || tt > ulong(P.max_tris)) {\n"
     "        atomic_fetch_or_explicit(&st_buf[0], CAD_ST_RANGE, memory_order_relaxed);\n"
     "        ind_args[0] = 0u; ind_args[1] = 1u; ind_args[2] = 1u;\n"
@@ -2820,11 +2923,11 @@ static NSString *cad_msl_part3(void)
     "                        device float4 *verts_out [[buffer(8)]],\n"
     "                        device float4 *nrms_out [[buffer(9)]],\n"
     "                        device uint *indices_out [[buffer(10)]],\n"
-    "                        device const uint *st_buf [[buffer(11)]],\n"
+    "                        device atomic_uint *st_buf [[buffer(11)]],\n"
     "                        constant CsgP &P [[buffer(12)]],\n"
     "                        uint tgid [[threadgroup_position_in_grid]],\n"
     "                        uint tid [[thread_index_in_threadgroup]]) {\n"
-    "    if (st_buf[0] != 0u) return;\n"
+    "    if (atomic_load_explicit(&st_buf[0], memory_order_relaxed) != 0u) return;\n"
     "    const uint blk = act_blks[tgid];\n"
     "    const uint bz = blk / (P.nbx * P.nby);\n"
     "    const uint rem = blk - bz * (P.nbx * P.nby);\n"
@@ -2894,6 +2997,9 @@ static NSString *cad_msl_part3(void)
     "            }\n"
     "            float nl = 0.0f;\n"
     "            const float3 vn = v3_normalize_safe(float3(g_x, g_y, g_z), nl);\n"
+    "            if (!v3_isfinite(vp) || !v3_isfinite(vn)) {\n"
+    "                atomic_fetch_or_explicit(&st_buf[0], CAD_ST_NONFIN, memory_order_relaxed);\n"
+    "            }\n"
     "            verts_out[vid] = float4(vp, 0.0f);\n"
     "            nrms_out[vid] = float4(vn, 0.0f);\n"
     "            vid++;\n"
@@ -4535,7 +4641,7 @@ static void tess_encode_core(
     size_t pdivs_off, id<MTLBuffer> cnt_buf, size_t cnt_off,
     id<MTLBuffer> sum_buf, size_t sum_off)
 {
-    enc_zero_u32(enc, c, pr->st_buf, 1u);
+    enc_zero_u32(enc, c, pr->st_buf, 4u);
     enc_zero_u32(enc, c, pr->ind, 6u);
     enc_val_patches(enc, c, pr->st_buf, desc->n_patches, desc->nu_ctrl,
                     desc->nv_ctrl, desc->deg_u, desc->deg_v, desc->flags,
@@ -4847,17 +4953,13 @@ bm_status bm_gpu_cad_surf_tessellate_f32(
         }
         if (st == BM_OK && info != NULL) {
             const float *sm = (const float *)sum_sc.contents;
+            const uint32_t *stp = (const uint32_t *)pr.st_buf.contents;
             info->gpu_items = desc->n_patches;
             info->gpu_ns = gns;
             info->output_rms = (double)sm[0];
             info->output_peak = (double)sm[1];
-            if (!is_private_buf(cnt_buf)) {
-                const uint32_t *cp = (const uint32_t *)cnt_buf.contents;
-                info->total_verts = cp[0];
-                info->total_tris = cp[1];
-            } else {
-                info->total_tris = (uint32_t)sm[2];
-            }
+            info->total_verts = stp[2];
+            info->total_tris = stp[3];
         }
         pthread_mutex_unlock(&ctx->lock);
         return st;
@@ -5791,7 +5893,7 @@ static void csg_encode_core(
     id<MTLBuffer> idx_buf, size_t idx_off, id<MTLBuffer> cnt_buf,
     size_t cnt_off, id<MTLBuffer> sum_buf, size_t sum_off)
 {
-    enc_zero_u32(enc, c, pr->st_buf, 2u);
+    enc_zero_u32(enc, c, pr->st_buf, 4u);
     enc_zero_u32(enc, c, pr->ind, 16u);
     cad_csg_p p = {desc->nx,        desc->ny,        desc->nz,
                    desc->n_ops,     desc->origin[0], desc->origin[1],
@@ -6095,17 +6197,13 @@ bm_status bm_gpu_cad_csg_sdf_mc_f32(bm_gpu_cad *ctx,
         }
         if (st == BM_OK && info != NULL) {
             const float *sm = (const float *)sum_sc.contents;
+            const uint32_t *stp = (const uint32_t *)pr.st_buf.contents;
             info->gpu_items = n_vox;
             info->gpu_ns = gns;
             info->output_rms = (double)sm[0];
             info->output_peak = (double)sm[1];
-            if (!is_private_buf(cnt_buf)) {
-                const uint32_t *cp = (const uint32_t *)cnt_buf.contents;
-                info->total_verts = cp[0];
-                info->total_tris = cp[1];
-            } else {
-                info->total_tris = (uint32_t)sm[2];
-            }
+            info->total_verts = stp[2];
+            info->total_tris = stp[3];
         }
         pthread_mutex_unlock(&ctx->lock);
         return st;

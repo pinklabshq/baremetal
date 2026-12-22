@@ -19,6 +19,7 @@
 
 #define CAD_ST_RANGE 1u
 #define CAD_ST_NONFIN 2u
+#define CAD_ST_MEM 4u
 #define CAD_TESS_PROBE 9u
 #define CAD_SLAB_EPS 1.0e-5f
 
@@ -471,6 +472,7 @@ static inline float clampf_cad(float x, float lo, float hi)
 
 static inline bm_status flags_to_status(uint32_t f)
 {
+    if ((f & CAD_ST_MEM) != 0u) return BM_ERR_MEMORY;
     if ((f & CAD_ST_NONFIN) != 0u) return BM_ERR_NONFINITE;
     if ((f & CAD_ST_RANGE) != 0u) return BM_ERR_RANGE;
     return BM_OK;
@@ -617,11 +619,11 @@ bm_status bm_cad_surf_desc_check(const bm_cad_surf_desc *desc)
 bm_status bm_cad_tess_desc_check(const bm_cad_tess_desc *desc)
 {
     if (desc == NULL) return BM_ERR_ARG;
+    if (!isfinite(desc->chord_tol)) return BM_ERR_NONFINITE;
     bm_status st = check_patch_dims(desc->n_patches, desc->nu_ctrl,
                                     desc->nv_ctrl, desc->deg_u, desc->deg_v,
                                     desc->flags);
     if (st != BM_OK) return st;
-    if (!isfinite(desc->chord_tol)) return BM_ERR_NONFINITE;
     if (desc->chord_tol <= 0.0f) return BM_ERR_RANGE;
     const uint32_t min_d = desc->min_div == 0u ? 2u : desc->min_div;
     const uint32_t max_d = desc->max_div == 0u ? 256u : desc->max_div;
@@ -636,6 +638,7 @@ bm_status bm_cad_tess_desc_check(const bm_cad_tess_desc *desc)
 bm_status bm_cad_closest_desc_check(const bm_cad_closest_desc *desc)
 {
     if (desc == NULL) return BM_ERR_ARG;
+    if (!isfinite(desc->tol)) return BM_ERR_NONFINITE;
     bm_status st = check_patch_dims(desc->n_patches, desc->nu_ctrl,
                                     desc->nv_ctrl, desc->deg_u, desc->deg_v,
                                     desc->flags);
@@ -648,7 +651,6 @@ bm_status bm_cad_closest_desc_check(const bm_cad_closest_desc *desc)
         return BM_ERR_RANGE;
     }
     if (desc->max_iters > BM_CAD_MAX_NEWTON_ITERS) return BM_ERR_RANGE;
-    if (!isfinite(desc->tol)) return BM_ERR_NONFINITE;
     if (desc->tol < 0.0f) return BM_ERR_RANGE;
     return BM_OK;
 }
@@ -656,6 +658,7 @@ bm_status bm_cad_closest_desc_check(const bm_cad_closest_desc *desc)
 bm_status bm_cad_ray_desc_check(const bm_cad_ray_desc *desc)
 {
     if (desc == NULL) return BM_ERR_ARG;
+    if (!isfinite(desc->tol)) return BM_ERR_NONFINITE;
     bm_status st = check_patch_dims(desc->n_patches, desc->nu_ctrl,
                                     desc->nv_ctrl, desc->deg_u, desc->deg_v,
                                     desc->flags);
@@ -665,7 +668,6 @@ bm_status bm_cad_ray_desc_check(const bm_cad_ray_desc *desc)
     }
     if (desc->sub_grid > BM_CAD_MAX_RAY_SUBGRID) return BM_ERR_RANGE;
     if (desc->max_iters > BM_CAD_MAX_NEWTON_ITERS) return BM_ERR_RANGE;
-    if (!isfinite(desc->tol)) return BM_ERR_NONFINITE;
     if (desc->tol < 0.0f) return BM_ERR_RANGE;
     return BM_OK;
 }
@@ -673,6 +675,12 @@ bm_status bm_cad_ray_desc_check(const bm_cad_ray_desc *desc)
 bm_status bm_cad_csg_desc_check(const bm_cad_csg_desc *desc)
 {
     if (desc == NULL) return BM_ERR_ARG;
+    if (!isfinite(desc->origin[0]) || !isfinite(desc->origin[1]) ||
+        !isfinite(desc->origin[2]) || !isfinite(desc->spacing[0]) ||
+        !isfinite(desc->spacing[1]) || !isfinite(desc->spacing[2]) ||
+        !isfinite(desc->iso_level)) {
+        return BM_ERR_NONFINITE;
+    }
     if (desc->nx < 2u || desc->nx > BM_CAD_MAX_GRID_DIM || desc->ny < 2u ||
         desc->ny > BM_CAD_MAX_GRID_DIM || desc->nz < 2u ||
         desc->nz > BM_CAD_MAX_GRID_DIM) {
@@ -682,12 +690,6 @@ bm_status bm_cad_csg_desc_check(const bm_cad_csg_desc *desc)
     if (vox > BM_CAD_MAX_GRID_VOXELS) return BM_ERR_RANGE;
     if (desc->n_ops == 0u || desc->n_ops > BM_CAD_MAX_CSG_OPS) {
         return BM_ERR_RANGE;
-    }
-    if (!isfinite(desc->origin[0]) || !isfinite(desc->origin[1]) ||
-        !isfinite(desc->origin[2]) || !isfinite(desc->spacing[0]) ||
-        !isfinite(desc->spacing[1]) || !isfinite(desc->spacing[2]) ||
-        !isfinite(desc->iso_level)) {
-        return BM_ERR_NONFINITE;
     }
     if (desc->spacing[0] <= 0.0f || desc->spacing[1] <= 0.0f ||
         desc->spacing[2] <= 0.0f) {
@@ -883,7 +885,7 @@ static inline void basis_funs_ders(uint32_t span, float u, uint32_t p,
             ders[2][3] = 6.0f * u2;
         }
         if (max_der >= 3u) {
-            const float i20 = 1.0f / (d10 * d20), i21 = 1.0f / (d10 * d21);
+            const float i20 = (1.0f / d10) / d20, i21 = (1.0f / d10) / d21;
             const float c0 = i20 / d30, c1 = (i20 + i21) / d31, c2 = i21 / d32;
             ders[3][0] = -6.0f * c0;
             ders[3][1] = 6.0f * (c0 + c1);
@@ -907,7 +909,7 @@ static inline void basis_funs_ders(uint32_t span, float u, uint32_t p,
             ders[1][2] = 2.0f * t1;
         }
         if (max_der >= 2u) {
-            const float c0 = 2.0f / (d10 * d20), c1 = 2.0f / (d10 * d21);
+            const float c0 = (2.0f / d10) / d20, c1 = (2.0f / d10) / d21;
             ders[2][0] = c0;
             ders[2][1] = -(c0 + c1);
             ders[2][2] = c1;
@@ -1252,6 +1254,39 @@ static inline void eval_curve_one(uint32_t n_ctrl, uint32_t p,
 
     float h0[4], h1[4], h2[4], h3[4];
     vst1q_f32(h0, H0);
+    if (h0[3] < 1.0e-30f) {
+        // Wide weight ratio across span (e.g. w_0=1e-20, w_1=1e20 at u=0):
+        // rescale weights by the maximum basis-active weight so H0.w is O(1)
+        // with full 24-bit mantissa (avoiding CPU subnormals and GPU FTZ 0).
+        float w_act = 0.0f;
+        for (uint32_t j = 0u; j <= p; j++) {
+            if (ders[0][j] > 0.0f) {
+                const float wj = ctrl_c[(size_t)(span - p + j) * 4u + 3u];
+                if (wj > w_act) w_act = wj;
+            }
+        }
+        if (w_act > 0.0f) {
+            int wae = 0;
+            (void)frexpf(w_act, &wae);
+            const float wsa = ldexpf(1.0f, -wae);
+            H0 = vdupq_n_f32(0.0f);
+            H1 = vdupq_n_f32(0.0f);
+            H2 = vdupq_n_f32(0.0f);
+            H3 = vdupq_n_f32(0.0f);
+            for (uint32_t j = 0u; j <= p; j++) {
+                float32x4_t cp = vld1q_f32(ctrl_c + (size_t)(span - p + j) * 4u);
+                if (do_scale) cp = vmulq_f32(cp, psv);
+                const float wj = vgetq_lane_f32(cp, 3) * wsa;
+                float32x4_t hw = vmulq_n_f32(cp, wj);
+                hw = vsetq_lane_f32(wj, hw, 3);
+                if (ders[0][j] != 0.0f) H0 = vfmaq_n_f32(H0, hw, ders[0][j]);
+                if (k_max >= 1u && ders[1][j] != 0.0f) H1 = vfmaq_n_f32(H1, hw, ders[1][j]);
+                if (k_max >= 2u && ders[2][j] != 0.0f) H2 = vfmaq_n_f32(H2, hw, ders[2][j]);
+                if (k_max >= 3u && ders[3][j] != 0.0f) H3 = vfmaq_n_f32(H3, hw, ders[3][j]);
+            }
+            vst1q_f32(h0, H0);
+        }
+    }
     const float w0 = h0[3];
     const cv3 cn = v3_make(h0[0] / w0, h0[1] / w0, h0[2] / w0);
     const float pu = do_scale ? ldexpf(1.0f, pe) : 1.0f;
@@ -1288,12 +1323,27 @@ static inline void eval_curve_one(uint32_t n_ctrl, uint32_t p,
         if (!v3_isfinite(*d2)) *st_flags |= CAD_ST_NONFIN;
     }
 
-    const cv3 bn = v3_cross(c1n, c2n);
+    // Reparameterization-invariant scaling for kappa and tau when knot domain
+    // leaves normal range (keeps ||c1_s|| in [0.5, 1) so c1 x c2 and l1^3 never
+    // overflow or flush to zero under FTZ).
+    int de = 0;
+    int do_dscale = (l1 > 0.0f && (l1 < 1.0e-6f || l1 > 1.0e6f));
+    if (do_dscale) (void)frexpf(l1, &de);
+    const cv3 c1s = do_dscale
+                        ? v3_make(ldexpf(c1n.x, -de), ldexpf(c1n.y, -de),
+                                  ldexpf(c1n.z, -de))
+                        : c1n;
+    const cv3 c2s = do_dscale
+                        ? v3_make(ldexpf(c2n.x, -2 * de), ldexpf(c2n.y, -2 * de),
+                                  ldexpf(c2n.z, -2 * de))
+                        : c2n;
+    const float l1s = do_dscale ? ldexpf(l1, -de) : l1;
+    const cv3 bn = v3_cross(c1s, c2s);
     const float lb = norm3_safe(bn);
     if (kap_out != NULL) {
         float kn = 0.0f;
-        if (l1 > 0.0f && lb > 0.0f) {
-            kn = (lb / l1) / (l1 * l1);
+        if (l1s > 0.0f && lb > 0.0f) {
+            kn = ((lb / l1s) / l1s) / l1s;
         }
         const float kap = do_scale ? ldexpf(kn, -pe) : kn;
         *kap_out = kap;
@@ -1313,10 +1363,14 @@ static inline void eval_curve_one(uint32_t n_ctrl, uint32_t p,
                 fmaf(-w3, cn.z,
                      fmaf(-3.0f * w2, c1n.z, fmaf(-3.0f * w1, c2n.z, h3[2]))) /
                     w0);
+    const cv3 c3s = do_dscale
+                        ? v3_make(ldexpf(c3n.x, -3 * de), ldexpf(c3n.y, -3 * de),
+                                  ldexpf(c3n.z, -3 * de))
+                        : c3n;
     float taun = 0.0f;
-    const float l2 = norm3_safe(c2n);
-    if (lb > 1.0e-12f * l1 * (l2 + 1.0e-30f)) {
-        const float num = v3_dot(bn, c3n);
+    const float l2s = norm3_safe(c2s);
+    if (lb > 1.0e-12f * l1s * (l2s + 1.0e-30f)) {
+        const float num = v3_dot(bn, c3s);
         taun = (num / lb) / lb;
     }
     const float tau = do_scale ? ldexpf(taun, -pe) : taun;
@@ -1606,6 +1660,55 @@ static inline void eval_surf_one(uint32_t nu_ctrl, uint32_t nv_ctrl,
 
     float a00[4], a10[4], a01[4], a20[4], a11[4], a02[4];
     vst1q_f32(a00, H00);
+    if (a00[3] < 1.0e-30f) {
+        float w_act = 0.0f;
+        for (uint32_t i = 0u; i <= pu; i++) {
+            if (!(du_b[0][i] > 0.0f)) continue;
+            const float *row =
+                ctrl_p + ((size_t)(su - pu + i) * nv_ctrl + (sv - pv)) * 4u;
+            for (uint32_t j = 0u; j <= pv; j++) {
+                if (dv_b[0][j] > 0.0f) {
+                    const float wj = row[(size_t)j * 4u + 3u];
+                    if (wj > w_act) w_act = wj;
+                }
+            }
+        }
+        if (w_act > 0.0f) {
+            int wae = 0;
+            (void)frexpf(w_act, &wae);
+            const float wsa = ldexpf(1.0f, -wae);
+            H00 = vdupq_n_f32(0.0f); H10 = vdupq_n_f32(0.0f); H01 = vdupq_n_f32(0.0f);
+            H20 = vdupq_n_f32(0.0f); H11 = vdupq_n_f32(0.0f); H02 = vdupq_n_f32(0.0f);
+            for (uint32_t i = 0u; i <= pu; i++) {
+                const float *row =
+                    ctrl_p + ((size_t)(su - pu + i) * nv_ctrl + (sv - pv)) * 4u;
+                float32x4_t t0 = vdupq_n_f32(0.0f);
+                float32x4_t t1 = vdupq_n_f32(0.0f);
+                float32x4_t t2 = vdupq_n_f32(0.0f);
+                for (uint32_t j = 0u; j <= pv; j++) {
+                    float32x4_t cp = vld1q_f32(row + (size_t)j * 4u);
+                    if (do_scale) cp = vmulq_f32(cp, psv);
+                    const float wj = vgetq_lane_f32(cp, 3) * wsa;
+                    float32x4_t hw = vmulq_n_f32(cp, wj);
+                    hw = vsetq_lane_f32(wj, hw, 3);
+                    if (dv_b[0][j] != 0.0f) t0 = vfmaq_n_f32(t0, hw, dv_b[0][j]);
+                    if (max_der >= 1u && dv_b[1][j] != 0.0f) t1 = vfmaq_n_f32(t1, hw, dv_b[1][j]);
+                    if (max_der >= 2u && dv_b[2][j] != 0.0f) t2 = vfmaq_n_f32(t2, hw, dv_b[2][j]);
+                }
+                if (du_b[0][i] != 0.0f) H00 = vfmaq_n_f32(H00, t0, du_b[0][i]);
+                if (max_der >= 1u) {
+                    if (du_b[1][i] != 0.0f) H10 = vfmaq_n_f32(H10, t0, du_b[1][i]);
+                    if (du_b[0][i] != 0.0f) H01 = vfmaq_n_f32(H01, t1, du_b[0][i]);
+                }
+                if (max_der >= 2u) {
+                    if (du_b[2][i] != 0.0f) H20 = vfmaq_n_f32(H20, t0, du_b[2][i]);
+                    if (du_b[1][i] != 0.0f) H11 = vfmaq_n_f32(H11, t1, du_b[1][i]);
+                    if (du_b[0][i] != 0.0f) H02 = vfmaq_n_f32(H02, t2, du_b[0][i]);
+                }
+            }
+            vst1q_f32(a00, H00);
+        }
+    }
     const float w00 = a00[3];
     const cv3 sn = v3_make(a00[0] / w00, a00[1] / w00, a00[2] / w00);
     const float pu_sc = do_scale ? ldexpf(1.0f, pe) : 1.0f;
@@ -1631,8 +1734,20 @@ static inline void eval_surf_one(uint32_t nu_ctrl, uint32_t nv_ctrl,
 
     float nlen = 0.0f;
     cv3 nhat = v3_make(0.0f, 0.0f, 0.0f);
+    int de = 0;
+    int do_dscale = 0;
+    cv3 sus = sun, svs = svn;
     if (want_normal || want_ff || want_curv) {
-        nhat = v3_normalize_safe(v3_cross(sun, svn), &nlen);
+        const float d1m = fmaxf(v3_maxabs(sun), v3_maxabs(svn));
+        if (d1m > 0.0f && (d1m < 1.0e-6f || d1m > 1.0e6f)) {
+            (void)frexpf(d1m, &de);
+            do_dscale = 1;
+            sus = v3_make(ldexpf(sun.x, -de), ldexpf(sun.y, -de),
+                          ldexpf(sun.z, -de));
+            svs = v3_make(ldexpf(svn.x, -de), ldexpf(svn.y, -de),
+                          ldexpf(svn.z, -de));
+        }
+        nhat = v3_normalize_safe(v3_cross(sus, svs), &nlen);
         out->normal = nhat;
         if (!v3_isfinite(nhat)) *st_flags |= CAD_ST_NONFIN;
     }
@@ -1665,19 +1780,36 @@ static inline void eval_surf_one(uint32_t nu_ctrl, uint32_t nv_ctrl,
     }
 
     if (!want_ff && !want_curv) return;
-    const float En = v3_dot(sun, sun);
-    const float Fn = v3_dot(sun, svn);
-    const float Gn = v3_dot(svn, svn);
-    const float Ln = v3_dot(suun, nhat);
-    const float Mn = v3_dot(suvn, nhat);
-    const float Nn = v3_dot(svvn, nhat);
+    const cv3 suus = do_dscale
+                         ? v3_make(ldexpf(suun.x, -2 * de),
+                                   ldexpf(suun.y, -2 * de),
+                                   ldexpf(suun.z, -2 * de))
+                         : suun;
+    const cv3 suvs = do_dscale
+                         ? v3_make(ldexpf(suvn.x, -2 * de),
+                                   ldexpf(suvn.y, -2 * de),
+                                   ldexpf(suvn.z, -2 * de))
+                         : suvn;
+    const cv3 svvs = do_dscale
+                         ? v3_make(ldexpf(svvn.x, -2 * de),
+                                   ldexpf(svvn.y, -2 * de),
+                                   ldexpf(svvn.z, -2 * de))
+                         : svvn;
+    const float En = v3_dot(sus, sus);
+    const float Fn = v3_dot(sus, svs);
+    const float Gn = v3_dot(svs, svs);
+    const float Ln = v3_dot(suus, nhat);
+    const float Mn = v3_dot(suvs, nhat);
+    const float Nn = v3_dot(svvs, nhat);
     if (want_ff) {
-        out->ff.E = do_scale ? ldexpf(En, 2 * pe) : En;
-        out->ff.F = do_scale ? ldexpf(Fn, 2 * pe) : Fn;
-        out->ff.G = do_scale ? ldexpf(Gn, 2 * pe) : Gn;
-        out->ff.L = do_scale ? ldexpf(Ln, pe) : Ln;
-        out->ff.M = do_scale ? ldexpf(Mn, pe) : Mn;
-        out->ff.N = do_scale ? ldexpf(Nn, pe) : Nn;
+        const int eff_e1 = 2 * (pe + de);
+        const int eff_e2 = pe + 2 * de;
+        out->ff.E = (do_scale || do_dscale) ? ldexpf(En, eff_e1) : En;
+        out->ff.F = (do_scale || do_dscale) ? ldexpf(Fn, eff_e1) : Fn;
+        out->ff.G = (do_scale || do_dscale) ? ldexpf(Gn, eff_e1) : Gn;
+        out->ff.L = (do_scale || do_dscale) ? ldexpf(Ln, eff_e2) : Ln;
+        out->ff.M = (do_scale || do_dscale) ? ldexpf(Mn, eff_e2) : Mn;
+        out->ff.N = (do_scale || do_dscale) ? ldexpf(Nn, eff_e2) : Nn;
         out->ff.pad0 = 0.0f;
         out->ff.pad1 = 0.0f;
         if (!isfinite(out->ff.E) || !isfinite(out->ff.F) ||
@@ -2075,7 +2207,7 @@ static void tess_emit_worker(void *vctx, uint32_t idx, uint32_t chunks)
             (size_t)nvc * 2u * 4u * sizeof(float);
         uint8_t *tls = (uint8_t *)cad_tls_get(v_need);
         if (tls == NULL) {
-            fl |= CAD_ST_NONFIN;
+            fl |= CAD_ST_MEM;
             continue;
         }
         uint32_t *sv_arr = (uint32_t *)tls;
@@ -2981,7 +3113,10 @@ static void build_patch_bvh_rec(uint32_t *order, const cad_aabb_s *boxes,
         }
         mid = i;
     }
-    if (mid == lo || mid == hi) mid = lo + (cnt >> 1);
+    if (mid == lo || mid == hi || mid - lo < (cnt >> 2) ||
+        hi - mid < (cnt >> 2)) {
+        mid = lo + (cnt >> 1);
+    }
 
     float lbmin[3] = {FLT_MAX, FLT_MAX, FLT_MAX};
     float lbmax[3] = {-FLT_MAX, -FLT_MAX, -FLT_MAX};
@@ -3645,9 +3780,10 @@ static inline float eval_csg_sdf(uint32_t n_ops, const bm_cad_csg_op *ops,
             const float ca_y = fabsf(qy) - hh;
             const float k2x = -r;
             const float k2y = 2.0f * hh;
-            const float denom = fmaf(k2y, k2y, k2x * k2x);
+            const float klen = norm2_safe(k2x, k2y);
+            const float ux = k2x / klen, uy = k2y / klen;
             const float tb = clampf_cad(
-                fmaf(hh - qy, k2y, (-qx) * k2x) / denom, 0.0f, 1.0f);
+                fmaf(hh - qy, uy, (-qx) * ux) / klen, 0.0f, 1.0f);
             const float cb_x = fmaf(k2x, tb, qx);
             const float cb_y = fmaf(k2y, tb, qy - hh);
             const float sgn = (cb_x < 0.0f && ca_y < 0.0f) ? -1.0f : 1.0f;
@@ -3929,6 +4065,7 @@ static void mc_emit_worker(void *vctx, uint32_t idx, uint32_t chunks)
     const float iso = j->desc->iso_level;
     const int lin_only = (j->desc->flags & BM_CAD_CSG_FLAG_LINEAR_ONLY) != 0u;
     const size_t plane = (size_t)nx * ny;
+    uint32_t fl = 0u;
 
     for (uint32_t blk = b0; blk < b1; blk++) {
         if (j->blk_v[blk] == 0u && j->blk_t[blk] == 0u) continue;
@@ -3973,6 +4110,7 @@ static void mc_emit_worker(void *vctx, uint32_t idx, uint32_t chunks)
                                                  s0, s1, iso, h_min, lin_only);
                     const cv3 vn =
                         mc_sdf_normal(j->desc->n_ops, j->ops, vp, h_min);
+                    if (!v3_isfinite(vp) || !v3_isfinite(vn)) fl |= CAD_ST_NONFIN;
                     float *vo = j->verts_out + (size_t)vid * 4u;
                     float *no = j->normals_out + (size_t)vid * 4u;
                     vo[0] = vp.x; vo[1] = vp.y; vo[2] = vp.z; vo[3] = 0.0f;
@@ -3996,6 +4134,7 @@ static void mc_emit_worker(void *vctx, uint32_t idx, uint32_t chunks)
             }
         }
     }
+    if (fl != 0u) atomic_fetch_or_explicit(&j->flags, fl, memory_order_relaxed);
 }
 
 bm_status bm_cpu_cad_csg_sdf_mc_f32(const bm_cad_csg_desc *desc,
@@ -4094,10 +4233,12 @@ bm_status bm_cpu_cad_csg_sdf_mc_f32(const bm_cad_csg_desc *desc,
         if (nt <= 1u || b_chunks <= 1u) mc_emit_worker(&job, 0u, 1u);
         else bm_pool_run(mc_emit_worker, &job, nt, b_chunks);
     }
+    st = flags_to_status(atomic_load_explicit(&job.flags, memory_order_relaxed));
 
     free(sdf_owned);
     free(cell_meta);
     free(blk_buf);
+    if (st != BM_OK) return st;
 
     if (info != NULL) {
         info->cpu_items = n_vox;

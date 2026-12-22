@@ -1436,6 +1436,152 @@ static void test_cpu_tsan_stress(void)
     for (int i = 0; i < 4; i++) (void)pthread_join(th[i], NULL);
 }
 
+static void test_cpu_audit_hardening(void)
+{
+    // 1. Descriptor NONFINITE > RANGE priority across tess, closest, ray, csg
+    {
+        bm_cad_tess_desc td = {0u, 5u, 5u, 4u, 4u, NAN, 2u, 64u, 100u, 100u, 0u};
+        CHECK(bm_cad_tess_desc_check(&td) == BM_ERR_NONFINITE, "tess desc NONFINITE > RANGE");
+        bm_cad_closest_desc cpd = {0u, 5u, 5u, 4u, 4u, 0u, 4u, 16u, NAN, 0u};
+        CHECK(bm_cad_closest_desc_check(&cpd) == BM_ERR_NONFINITE, "cp desc NONFINITE > RANGE");
+        bm_cad_ray_desc rd = {0u, 5u, 5u, 4u, 4u, 0u, 4u, 16u, NAN, 0u};
+        CHECK(bm_cad_ray_desc_check(&rd) == BM_ERR_NONFINITE, "ray desc NONFINITE > RANGE");
+        bm_cad_csg_desc csg = {1u, 1u, 1u, 0u, {0.0f, 0.0f, 0.0f}, {-1.0f, 1.0f, 1.0f}, NAN, 0u, 0u, 0u};
+        CHECK(bm_cad_csg_desc_check(&csg) == BM_ERR_NONFINITE, "csg desc NONFINITE > RANGE");
+    }
+
+    // 2. Extreme knot domains [0, 1e10] and [0, 1e-10] on rational circle & sphere
+    const float kscales[2] = {1.0e10f, 1.0e-10f};
+    for (int ki = 0; ki < 2; ki++) {
+        const float ks = kscales[ki];
+        const float z3[3] = {0.0f, 0.0f, 0.0f};
+        float ctrl[9 * 4], kn[12];
+        CHECK_OK(bm_cad_make_circle_f32(z3, 2.0f, ctrl, kn), "kscale circ");
+        for (int i = 0; i < 12; i++) kn[i] *= ks;
+        float u[4] = {0.1f * ks, 0.35f * ks, 0.65f * ks, 0.9f * ks};
+        float pos[16], kap[4];
+        bm_cad_curve_desc cd = {1u, 9u, 2u, 4u, 0u};
+        CHECK_OK(bm_cpu_cad_curve_eval_f32(&cd, ctrl, kn, u, NULL, pos, NULL,
+                                           NULL, NULL, kap, NULL, NULL, NULL),
+                 "kscale circ eval");
+        for (int i = 0; i < 4; i++) {
+            CHECK(isfinite(kap[i]) && fabs((double)kap[i] - 0.5) < 1e-4,
+                  "kscale=%g circ kap=%g", (double)ks, (double)kap[i]);
+        }
+
+        float sctrl[6 * 25 * 4], skn[10];
+        CHECK_OK(bm_cad_make_sphere_cube6_f32(z3, 2.0f, sctrl, skn), "kscale sph");
+        for (int i = 0; i < 10; i++) skn[i] *= ks;
+        float uv[12] = {0.3f * ks, 0.4f * ks, 0.6f * ks, 0.5f * ks, 0.5f * ks, 0.5f * ks,
+                        0.2f * ks, 0.7f * ks, 0.7f * ks, 0.3f * ks, 0.4f * ks, 0.6f * ks};
+        float spos[24], snrm[24], scurv[24];
+        bm_cad_surf_desc sd = {6u, 5u, 5u, 4u, 4u, 6u, BM_CAD_FLAG_SHARED_KNOTS};
+        CHECK_OK(bm_cpu_cad_surf_eval_f32(&sd, sctrl, skn, skn, uv, NULL, spos,
+                                          snrm, NULL, NULL, NULL, NULL, NULL,
+                                          NULL, scurv, NULL, NULL),
+                 "kscale sph eval");
+        for (int i = 0; i < 6; i++) {
+            CHECK(isfinite(scurv[i * 4]) && isfinite(scurv[i * 4 + 1]) &&
+                      fabs((double)scurv[i * 4] - 0.25) < 1e-4 &&
+                      fabs((double)scurv[i * 4 + 1] + 0.5) < 1e-4,
+                  "kscale=%g sph K=%g H=%g", (double)ks, (double)scurv[i * 4],
+                  (double)scurv[i * 4 + 1]);
+        }
+    }
+
+    // 3. Wide weight ratio across single span (w0 = 1e-20f, w1..w3 = 1e20f) at u=0
+    {
+        float ctrl[4 * 4] = {
+            1.0f, 2.0f, 3.0f, 1.0e-20f,
+            2.0f, 0.0f, 0.0f, 1.0e20f,
+            3.0f, 1.0f, 0.0f, 1.0e20f,
+            4.0f, 0.0f, 1.0f, 1.0e20f};
+        float kn[8] = {0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f, 1.0f};
+        float u[2] = {0.0f, 1.0f};
+        float pos[8];
+        bm_cad_curve_desc cd = {1u, 4u, 3u, 2u, 0u};
+        CHECK_OK(bm_cpu_cad_curve_eval_f32(&cd, ctrl, kn, u, NULL, pos, NULL,
+                                           NULL, NULL, NULL, NULL, NULL, NULL),
+                 "wide weight curve eval");
+        CHECK(fabsf(pos[0] - 1.0f) < 1e-5f && fabsf(pos[1] - 2.0f) < 1e-5f &&
+                  fabsf(pos[2] - 3.0f) < 1e-5f,
+              "wide weight curve u=0 pos=(%g,%g,%g)", pos[0], pos[1], pos[2]);
+
+        float sctrl[16 * 4];
+        for (int i = 0; i < 4; i++) {
+            for (int j = 0; j < 4; j++) {
+                float *q = sctrl + (i * 4 + j) * 4;
+                q[0] = (float)i + 1.0f; q[1] = (float)j + 2.0f; q[2] = 3.0f;
+                q[3] = (i == 0 && j == 0) ? 1.0e-20f : 1.0e20f;
+            }
+        }
+        float uv[4] = {0.0f, 0.0f, 1.0f, 1.0f};
+        bm_cad_surf_desc sd = {1u, 4u, 4u, 3u, 3u, 2u, 0u};
+        CHECK_OK(bm_cpu_cad_surf_eval_f32(&sd, sctrl, kn, kn, uv, NULL, pos,
+                                          NULL, NULL, NULL, NULL, NULL, NULL,
+                                          NULL, NULL, NULL, NULL),
+                 "wide weight surf eval");
+        CHECK(fabsf(pos[0] - 1.0f) < 1e-5f && fabsf(pos[1] - 2.0f) < 1e-5f &&
+                  fabsf(pos[2] - 3.0f) < 1e-5f,
+              "wide weight surf uv=(0,0) pos=(%g,%g,%g)", pos[0], pos[1], pos[2]);
+    }
+
+    // 4. Extreme-scale CSG cone (r = 1e-18f and 1e18f) — no k2x^2 + k2y^2 overflow/underflow
+    const float cscales[2] = {1.0e-18f, 1.0e18f};
+    for (int ci = 0; ci < 2; ci++) {
+        const float sc = cscales[ci];
+        bm_cad_csg_op op;
+        memset(&op, 0, sizeof op);
+        op.opcode = BM_CAD_CSG_CONE;
+        op.params[0] = 0.6f * sc;
+        op.params[1] = 1.2f * sc;
+        const float h = 2.0f * sc / 7.0f;
+        float sdf[8 * 8 * 8];
+        float verts[4096 * 4], nrms[4096 * 4];
+        uint32_t idx[8192 * 3], cnts[2];
+        bm_cad_csg_desc d = {8u, 8u, 8u, 1u, {-sc, -sc, -sc}, {h, h, h},
+                             0.0f, 4096u, 8192u, 0u};
+        CHECK_OK(bm_cpu_cad_csg_sdf_mc_f32(&d, &op, sdf, verts, nrms, idx,
+                                           cnts, NULL, NULL),
+                 "ext cone sc=%g", (double)sc);
+        CHECK(cnts[0] > 0u && cnts[1] > 0u, "ext cone mesh non-empty");
+        for (int k = 0; k < 512; k++) CHECK(isfinite(sdf[k]), "ext cone sdf finite");
+    }
+
+    // 5. Adversarial exponentially clustered 256-patch Ray-NURBS BVH (guarantees depth < 64)
+    {
+        const uint32_t np = 256u;
+        float *ctrl = (float *)malloc((size_t)np * 16u * 4u * sizeof(float));
+        float kn[8] = {0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f, 1.0f};
+        for (uint32_t p = 0u; p < np; p++) {
+            const float ox = (p < 80u) ? ldexpf(1.0f, (int)p - 60) : (float)p * 0.001f;
+            for (uint32_t i = 0u; i < 4u; i++) {
+                for (uint32_t j = 0u; j < 4u; j++) {
+                    float *q = ctrl + ((size_t)p * 16u + i * 4u + j) * 4u;
+                    q[0] = ox + (float)i * 0.0001f;
+                    q[1] = (float)j * 0.5f;
+                    q[2] = (float)p * 0.1f;
+                    q[3] = 1.0f;
+                }
+            }
+        }
+        bm_cad_ray rays[2];
+        // Hit patch 0 (deepest clustered patch at ox = 2^-60) and patch 255!
+        rays[0] = (bm_cad_ray){{ldexpf(1.0f, -60) + 0.00015f, 0.75f, -1.0f},
+                               1e-4f, {0.0f, 0.0f, 1.0f}, 100.0f};
+        rays[1] = (bm_cad_ray){{255.0f * 0.001f + 0.00015f, 0.75f, 30.0f},
+                               1e-4f, {0.0f, 0.0f, -1.0f}, 100.0f};
+        bm_cad_ray_hit hits[2];
+        bm_cad_ray_desc rd = {np, 4u, 4u, 3u, 3u, 2u, 2u, 16u, 1e-5f,
+                              BM_CAD_FLAG_SHARED_KNOTS};
+        CHECK_OK(bm_cpu_cad_ray_nurbs_f32(&rd, ctrl, kn, kn, rays, hits, NULL, NULL),
+                 "adversarial bvh cpu");
+        CHECK(hits[0].patch == 0u && hits[1].patch == 255u,
+              "adversarial bvh hits (%u, %u)", hits[0].patch, hits[1].patch);
+        free(ctrl);
+    }
+}
+
 
 // ---------------------------------------------------------------------------
 // Hardware GPU / AUTO / HETERO Test Suite (`test_cad hw`)
@@ -2218,6 +2364,21 @@ static void test_hw_private_matrix(id<MTLDevice> dev, id<MTLCommandQueue> q)
             hw_readback_priv(dev, q, pg_c, cnt_rb, sizeof cnt_rb);
             CHECK(cnt_rb[0] > 50u && cnt_rb[1] > 100u, "priv readback csg counts (%u,%u)",
                   cnt_rb[0], cnt_rb[1]);
+            CHECK(inf.total_verts == cnt_rb[0] && inf.total_tris == cnt_rb[1],
+                  "priv csg info exact counts info=(%u,%u) rb=(%u,%u)",
+                  inf.total_verts, inf.total_tris, cnt_rb[0], cnt_rb[1]);
+            uint32_t tcnt_rb[2];
+            hw_readback_priv(dev, q, pt_c, tcnt_rb, sizeof tcnt_rb);
+            bm_cad_info tinf;
+            CHECK_OK(bm_gpu_cad_surf_tessellate_f32(
+                         ctxs[m], &td, (__bridge void *)ps_ctrl, (__bridge void *)ps_kn,
+                         (__bridge void *)ps_kn, (__bridge void *)pt_v, (__bridge void *)pt_n,
+                         NULL, (__bridge void *)pt_i, NULL, (__bridge void *)pt_c, NULL, &tinf),
+                     "priv tess info recheck m=%d", m);
+            CHECK(tinf.total_verts == tcnt_rb[0] && tinf.total_tris == tcnt_rb[1] &&
+                      tinf.total_verts > 0u,
+                  "priv tess info exact counts info=(%u,%u) rb=(%u,%u)",
+                  tinf.total_verts, tinf.total_tris, tcnt_rb[0], tcnt_rb[1]);
         }
     }
 
@@ -2527,6 +2688,197 @@ static void test_hw_tsan_stress(id<MTLDevice> dev, id<MTLCommandQueue> q)
     }
 }
 
+static void test_hw_audit_hardening(id<MTLDevice> dev, id<MTLCommandQueue> q)
+{
+    char msg[256];
+    bm_gpu_cad *g_gpu = NULL, *g_het = NULL;
+    CHECK_OK(bm_gpu_cad_create((__bridge void *)dev, (__bridge void *)q, BM_CAD_GPU, &g_gpu, msg, sizeof msg), "hard gpu");
+    CHECK_OK(bm_gpu_cad_create((__bridge void *)dev, (__bridge void *)q, BM_CAD_HETERO, &g_het, msg, sizeof msg), "hard het");
+
+    // 1. Extreme knot domains [0, 1e10] and [0, 1e-10] on GPU curve + surface
+    const float kscales[2] = {1.0e10f, 1.0e-10f};
+    for (int ki = 0; ki < 2; ki++) {
+        const float ks = kscales[ki];
+        const float z3[3] = {0.0f, 0.0f, 0.0f};
+        float ctrl[9 * 4], kn[12];
+        CHECK_OK(bm_cad_make_circle_f32(z3, 2.0f, ctrl, kn), "hw kscale circ");
+        for (int i = 0; i < 12; i++) kn[i] *= ks;
+        float u[4] = {0.1f * ks, 0.35f * ks, 0.65f * ks, 0.9f * ks};
+        id<MTLBuffer> bc = hw_new_sh_copy(dev, ctrl, sizeof ctrl);
+        id<MTLBuffer> bk = hw_new_sh_copy(dev, kn, sizeof kn);
+        id<MTLBuffer> bu = hw_new_sh_copy(dev, u, sizeof u);
+        id<MTLBuffer> bp = hw_new_sh(dev, 4u * 16u);
+        id<MTLBuffer> bkap = hw_new_sh(dev, 4u * 4u);
+        bm_cad_curve_desc cd = {1u, 9u, 2u, 4u, 0u};
+        CHECK_OK(bm_gpu_cad_curve_eval_f32(
+                     g_gpu, &cd, (__bridge void *)bc, (__bridge void *)bk,
+                     (__bridge void *)bu, NULL, (__bridge void *)bp, NULL, NULL,
+                     NULL, (__bridge void *)bkap, NULL, NULL, NULL),
+                 "hw kscale circ eval");
+        const float *gk = (const float *)bkap.contents;
+        for (int i = 0; i < 4; i++) {
+            CHECK(isfinite(gk[i]) && fabs((double)gk[i] - 0.5) < 1e-4,
+                  "hw kscale=%g circ kap=%g", (double)ks, (double)gk[i]);
+        }
+
+        float sctrl[6 * 25 * 4], skn[10];
+        CHECK_OK(bm_cad_make_sphere_cube6_f32(z3, 2.0f, sctrl, skn), "hw kscale sph");
+        for (int i = 0; i < 10; i++) skn[i] *= ks;
+        float uv[12] = {0.3f * ks, 0.4f * ks, 0.6f * ks, 0.5f * ks, 0.5f * ks, 0.5f * ks,
+                        0.2f * ks, 0.7f * ks, 0.7f * ks, 0.3f * ks, 0.4f * ks, 0.6f * ks};
+        id<MTLBuffer> bsc = hw_new_sh_copy(dev, sctrl, sizeof sctrl);
+        id<MTLBuffer> bsk = hw_new_sh_copy(dev, skn, sizeof skn);
+        id<MTLBuffer> bsuv = hw_new_sh_copy(dev, uv, sizeof uv);
+        id<MTLBuffer> bsp = hw_new_sh(dev, 6u * 16u);
+        id<MTLBuffer> bsn = hw_new_sh(dev, 6u * 16u);
+        id<MTLBuffer> bscv = hw_new_sh(dev, 6u * 16u);
+        bm_cad_surf_desc sd = {6u, 5u, 5u, 4u, 4u, 6u, BM_CAD_FLAG_SHARED_KNOTS};
+        CHECK_OK(bm_gpu_cad_surf_eval_f32(
+                     g_gpu, &sd, (__bridge void *)bsc, (__bridge void *)bsk,
+                     (__bridge void *)bsk, (__bridge void *)bsuv, NULL,
+                     (__bridge void *)bsp, (__bridge void *)bsn, NULL, NULL,
+                     NULL, NULL, NULL, NULL, (__bridge void *)bscv, NULL, NULL),
+                 "hw kscale sph eval");
+        const float *gcv = (const float *)bscv.contents;
+        for (int i = 0; i < 6; i++) {
+            CHECK(isfinite(gcv[i * 4]) && isfinite(gcv[i * 4 + 1]) &&
+                      fabs((double)gcv[i * 4] - 0.25) < 1e-4 &&
+                      fabs((double)gcv[i * 4 + 1] + 0.5) < 1e-4,
+                  "hw kscale=%g sph K=%g H=%g", (double)ks, (double)gcv[i * 4],
+                  (double)gcv[i * 4 + 1]);
+        }
+    }
+
+    // 2. Wide weight ratio (1e-20f .. 1e20f) on GPU curve & surface
+    {
+        float ctrl[4 * 4] = {
+            1.0f, 2.0f, 3.0f, 1.0e-20f,
+            2.0f, 0.0f, 0.0f, 1.0e20f,
+            3.0f, 1.0f, 0.0f, 1.0e20f,
+            4.0f, 0.0f, 1.0f, 1.0e20f};
+        float kn[8] = {0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f, 1.0f};
+        float u[2] = {0.0f, 1.0f};
+        id<MTLBuffer> bc = hw_new_sh_copy(dev, ctrl, sizeof ctrl);
+        id<MTLBuffer> bk = hw_new_sh_copy(dev, kn, sizeof kn);
+        id<MTLBuffer> bu = hw_new_sh_copy(dev, u, sizeof u);
+        id<MTLBuffer> bp = hw_new_sh(dev, 2u * 16u);
+        bm_cad_curve_desc cd = {1u, 4u, 3u, 2u, 0u};
+        CHECK_OK(bm_gpu_cad_curve_eval_f32(
+                     g_gpu, &cd, (__bridge void *)bc, (__bridge void *)bk,
+                     (__bridge void *)bu, NULL, (__bridge void *)bp, NULL, NULL,
+                     NULL, NULL, NULL, NULL, NULL),
+                 "hw wide weight curve");
+        const float *gp = (const float *)bp.contents;
+        CHECK(fabsf(gp[0] - 1.0f) < 1e-5f && fabsf(gp[1] - 2.0f) < 1e-5f &&
+                  fabsf(gp[2] - 3.0f) < 1e-5f,
+              "hw wide weight curve pos");
+
+        float sctrl[16 * 4];
+        for (int i = 0; i < 4; i++) {
+            for (int j = 0; j < 4; j++) {
+                float *p = sctrl + (i * 4 + j) * 4;
+                p[0] = (float)i + 1.0f; p[1] = (float)j + 2.0f; p[2] = 3.0f;
+                p[3] = (i == 0 && j == 0) ? 1.0e-20f : 1.0e20f;
+            }
+        }
+        float uv[4] = {0.0f, 0.0f, 1.0f, 1.0f};
+        id<MTLBuffer> bsc = hw_new_sh_copy(dev, sctrl, sizeof sctrl);
+        id<MTLBuffer> bsuv = hw_new_sh_copy(dev, uv, sizeof uv);
+        bm_cad_surf_desc sd = {1u, 4u, 4u, 3u, 3u, 2u, 0u};
+        CHECK_OK(bm_gpu_cad_surf_eval_f32(
+                     g_gpu, &sd, (__bridge void *)bsc, (__bridge void *)bk,
+                     (__bridge void *)bk, (__bridge void *)bsuv, NULL,
+                     (__bridge void *)bp, NULL, NULL, NULL, NULL, NULL, NULL,
+                     NULL, NULL, NULL, NULL),
+                 "hw wide weight surf");
+        CHECK(fabsf(gp[0] - 1.0f) < 1e-5f && fabsf(gp[1] - 2.0f) < 1e-5f &&
+                  fabsf(gp[2] - 3.0f) < 1e-5f,
+              "hw wide weight surf pos");
+    }
+
+    // 3. Extreme-scale CSG cone (1e-18f and 1e18f) on Metal GPU
+    const float cscales[2] = {1.0e-18f, 1.0e18f};
+    for (int ci = 0; ci < 2; ci++) {
+        const float sc = cscales[ci];
+        bm_cad_csg_op op;
+        memset(&op, 0, sizeof op);
+        op.opcode = BM_CAD_CSG_CONE;
+        op.params[0] = 0.6f * sc;
+        op.params[1] = 1.2f * sc;
+        const float h = 2.0f * sc / 7.0f;
+        id<MTLBuffer> bop = hw_new_sh_copy(dev, &op, sizeof op);
+        id<MTLBuffer> bsdf = hw_new_sh(dev, 8u * 8u * 8u * 4u);
+        id<MTLBuffer> bv = hw_new_sh(dev, 4096u * 16u);
+        id<MTLBuffer> bn = hw_new_sh(dev, 4096u * 16u);
+        id<MTLBuffer> bi = hw_new_sh(dev, 8192u * 12u);
+        id<MTLBuffer> bc = hw_new_sh(dev, 8u);
+        bm_cad_csg_desc d = {8u, 8u, 8u, 1u, {-sc, -sc, -sc}, {h, h, h},
+                             0.0f, 4096u, 8192u, 0u};
+        bm_cad_info inf;
+        CHECK_OK(bm_gpu_cad_csg_sdf_mc_f32(
+                     g_gpu, &d, (__bridge void *)bop, (__bridge void *)bsdf,
+                     (__bridge void *)bv, (__bridge void *)bn, (__bridge void *)bi,
+                     (__bridge void *)bc, NULL, &inf),
+                 "hw ext cone sc=%g", (double)sc);
+        CHECK(inf.total_verts > 0u && inf.total_tris > 0u, "hw ext cone non-empty");
+        const float *gs = (const float *)bsdf.contents;
+        for (int k = 0; k < 512; k++) CHECK(isfinite(gs[k]), "hw ext cone sdf finite");
+    }
+
+    // 4. Adversarial exponentially clustered 256-patch Ray-NURBS BVH on GPU & HETERO
+    {
+        const uint32_t np = 256u;
+        float *ctrl = (float *)malloc((size_t)np * 16u * 4u * sizeof(float));
+        float kn[8] = {0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f, 1.0f};
+        for (uint32_t p = 0u; p < np; p++) {
+            const float ox = (p < 80u) ? ldexpf(1.0f, (int)p - 60) : (float)p * 0.001f;
+            for (uint32_t i = 0u; i < 4u; i++) {
+                for (uint32_t j = 0u; j < 4u; j++) {
+                    float *p4 = ctrl + ((size_t)p * 16u + i * 4u + j) * 4u;
+                    p4[0] = ox + (float)i * 0.0001f;
+                    p4[1] = (float)j * 0.5f;
+                    p4[2] = (float)p * 0.1f;
+                    p4[3] = 1.0f;
+                }
+            }
+        }
+        bm_cad_ray rays[16];
+        for (int r = 0; r < 16; r++) {
+            if ((r & 1) == 0) {
+                rays[r] = (bm_cad_ray){{ldexpf(1.0f, -60) + 0.00015f, 0.75f, -1.0f},
+                                       1e-4f, {0.0f, 0.0f, 1.0f}, 100.0f};
+            } else {
+                rays[r] = (bm_cad_ray){{255.0f * 0.001f + 0.00015f, 0.75f, 30.0f},
+                                       1e-4f, {0.0f, 0.0f, -1.0f}, 100.0f};
+            }
+        }
+        id<MTLBuffer> bctrl = hw_new_sh_copy(dev, ctrl, (size_t)np * 16u * 16u);
+        id<MTLBuffer> bkn = hw_new_sh_copy(dev, kn, sizeof kn);
+        id<MTLBuffer> brays = hw_new_sh_copy(dev, rays, sizeof rays);
+        id<MTLBuffer> bhits = hw_new_sh(dev, 16u * sizeof(bm_cad_ray_hit));
+        bm_cad_ray_desc rd = {np, 4u, 4u, 3u, 3u, 16u, 2u, 16u, 1e-5f,
+                              BM_CAD_FLAG_SHARED_KNOTS};
+        CHECK_OK(bm_gpu_cad_set_split(g_het, 0.5f), "adv bvh split");
+        bm_gpu_cad *cs[2] = {g_gpu, g_het};
+        for (int ci = 0; ci < 2; ci++) {
+            CHECK_OK(bm_gpu_cad_ray_nurbs_f32(
+                         cs[ci], &rd, (__bridge void *)bctrl, (__bridge void *)bkn,
+                         (__bridge void *)bkn, (__bridge void *)brays,
+                         (__bridge void *)bhits, NULL, NULL),
+                     "hw adv bvh ci=%d", ci);
+            const bm_cad_ray_hit *gh = (const bm_cad_ray_hit *)bhits.contents;
+            for (int r = 0; r < 16; r++) {
+                CHECK(gh[r].patch == ((r & 1) == 0 ? 0u : 255u),
+                      "hw adv bvh ci=%d r=%d patch=%u", ci, r, gh[r].patch);
+            }
+        }
+        free(ctrl);
+    }
+
+    bm_gpu_cad_free(g_gpu);
+    bm_gpu_cad_free(g_het);
+}
+
 static void run_hw_tests(void)
 {
     @autoreleasepool {
@@ -2549,6 +2901,7 @@ static void run_hw_tests(void)
         test_hw_single_cb_encode_and_inflight(dev, q);
         test_hw_hetero_recal_66(dev, q);
         test_hw_tsan_stress(dev, q);
+        test_hw_audit_hardening(dev, q);
     }
 }
 
@@ -2565,6 +2918,7 @@ int main(int argc, char **argv)
         test_cpu_pillar5_ray_nurbs();
         test_cpu_pillar6_csg_mc();
         test_cpu_tsan_stress();
+        test_cpu_audit_hardening();
     }
     const int f = atomic_load(&g_failures);
     const int p = atomic_load(&g_pass);
