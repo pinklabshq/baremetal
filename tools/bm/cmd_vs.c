@@ -3826,6 +3826,42 @@ static const vs_case cases[] = {
      "cblas_cgemm + 10-core GCD, and zero-malloc 10-core GCD",
      "bm_gpu_power_short_circuit_f32 (HETERO Metal + 10-core NEON Fortescue)",
      POWER_SC_SIZES, "64", vs_power_prepare},
+    // Whole-machine baremetal time-series analytics and forecasting cases
+    // (STOMP Matrix Profile, exact delayed-prune PELT changepoints, generalized
+    // Lomb-Scargle periodogram, exact rank-r DMD + Koopman forecast, batched
+    // Holt-Winters (A,Ad,A) ETS grid search + forecasting, and ACF + PACF +
+    // robust Loess STL) raced against Apple MPSGraph, Accelerate, and 10-core
+    // GCD baselines.
+    {"gpu.ts.matrix_profile.f32",
+     "fastest passing of Apple MPSGraph, Accelerate vDSP FFT + 10-core GCD, "
+     "and zero-malloc 10-core GCD STOMP",
+     "bm_gpu_ts_matrix_profile_f32 (20-core Metal SCAMP + exact df2 Stage-2)",
+     "8192x64 16384x64 32768x128 65536x128", "2048x32", vs_ts_prepare},
+    {"ts.hetero.pelt.f32",
+     "fastest passing of Accelerate vForce + 10-core GCD and zero-malloc "
+     "10-core GCD exact delayed-prune PELT",
+     "bm_gpu_ts_pelt_f32 (HETERO simdgroup-32 Metal + 10-core NEON exact PELT)",
+     "64x4096 128x4096 256x4096 512x4096", "16x512", vs_ts_prepare},
+    {"ts.hetero.lomb_scargle.f32",
+     "fastest passing of Apple MPSGraph (exL1/exL0/L1/L0 + .ev), Accelerate "
+     "vForce + cblas_sgemm + 10-core GCD, and zero-malloc 10-core GCD",
+     "bm_gpu_ts_lomb_scargle_f32 (HETERO Metal + 10-core NEON Lomb-Scargle)",
+     "32x1024x1024 64x1024x2048 128x1024x2048 256x1024x2048", "8x256x256",
+     vs_ts_prepare},
+    {"ts.hetero.dmd.f32",
+     "fastest passing of Accelerate $NEWLAPACK sgesdd_/sgeev_ + 10-core GCD "
+     "and zero-malloc 10-core GCD exact DMD",
+     "bm_gpu_ts_dmd_f32 (HETERO single-CB Metal + 10-core NEON exact DMD)",
+     "32x32x256 64x32x512 128x64x256 256x64x256", "8x16x64", vs_ts_prepare},
+    {"ts.hetero.ets.f32",
+     "zero-malloc 10-core GCD Holt-Winters (A,Ad,A) grid search + forecast",
+     "bm_gpu_ts_ets_f32 (HETERO SRAM-tiled Metal + 10-core NEON ETS)",
+     "256x512 512x512 1024x512 2048x512", "64x128", vs_ts_prepare},
+    {"ts.hetero.acf_stl.f32",
+     "fastest passing of Accelerate vDSP FFT ACF + 10-core GCD and zero-malloc "
+     "10-core GCD ACF + PACF + robust STL",
+     "bm_gpu_ts_acf_stl_f32 (HETERO Metal + 10-core NEON ACF/PACF/STL)",
+     "128x2048 256x2048 512x2048 1024x2048", "32x256", vs_ts_prepare},
 };
 
 #define CASE_COUNT (sizeof cases / sizeof cases[0])

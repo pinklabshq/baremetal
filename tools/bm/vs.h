@@ -1034,4 +1034,15 @@ bm_status vs_terrain_prepare(const vs_request *request, vs_pair *pair,
 bm_status vs_power_prepare(const vs_request *request, vs_pair *pair,
                            char *message, size_t message_size);
 
+// Whole-machine baremetal time-series analytics and forecasting cases (GPU
+// exact Z-normalized STOMP Matrix Profile, HETERO batched exact PELT
+// changepoints, HETERO batched generalized Lomb-Scargle periodogram, HETERO
+// batched exact rank-r DMD + Koopman forecast, HETERO batched Holt-Winters
+// (A,Ad,A) state-space ETS grid search + forecasting, and HETERO batched ACF +
+// Durbin-Levinson PACF + robust Loess STL) raced against Apple MPSGraph
+// (exL1/exL0/L1/L0 + .ev), Accelerate (vDSP FFT, vForce, cblas_sgemm,
+// $NEWLAPACK sgesdd_/sgeev_), and zero-malloc 10-core GCD baselines.
+bm_status vs_ts_prepare(const vs_request *request, vs_pair *pair,
+                        char *message, size_t message_size);
+
 #endif
