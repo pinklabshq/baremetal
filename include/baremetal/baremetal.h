@@ -111,5 +111,6 @@
 #include <baremetal/ts.h>
 #include <baremetal/ctrl.h>
 #include <baremetal/neuro.h>
+#include <baremetal/thermo.h>
 
 #endif
