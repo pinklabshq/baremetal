@@ -1682,16 +1682,16 @@ static inline void vgm_eval(float psi, float th_r, float th_s, float alpha,
     } else {
         float u = expf(u_log);
         float opu = 1.0f + u;
-        se = expf(-m_vg * log1pf(u));
-        float anm1 = expf((n_vg - 1.0f) * lna);
+        float log_opu = log1pf(u);
+        se = expf(-m_vg * log_opu);
+        float anm1 = u / a;
         cap = ((th_s - th_r) * alpha * (n_vg - 1.0f) * se * anm1) / opu;
-        float frac = u / opu;
         float br;
         if (u > 1.0e4f) {
             float v = 1.0f / opu;
             br = -expm1f(m_vg * log1pf(-v));
         } else {
-            br = 1.0f - powf(frac, m_vg);
+            br = 1.0f - expf(m_vg * (u_log - log_opu));
         }
         k_rel = sqrtf(se) * br * br;
     }
