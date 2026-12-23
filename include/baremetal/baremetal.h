@@ -124,5 +124,6 @@
 #include <baremetal/gr.h>
 #include <baremetal/battery.h>
 #include <baremetal/econ.h>
+#include <baremetal/biomed.h>
 
 #endif
