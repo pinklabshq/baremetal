@@ -354,15 +354,55 @@ static inline float32x4_t neon_phi1_neg_f4(float32x4_t x)
 }
 
 // Overflow/FTZ-safe 4-cell harmonic mean: 4 / (1/e0 + 1/e1 + 1/e2 + 1/e3).
+// Min-scaling guarantees denom in [1, 4] across the entire [FLT_MIN, FLT_MAX]
+// range, and 4 * (mn / denom) prevents 4 * FLT_MAX overflow.
 static inline float harmonic4_safe_f32(float e0, float e1, float e2, float e3)
 {
-    float m0 = e0 > e1 ? e0 : e1;
-    float m1 = e2 > e3 ? e2 : e3;
-    float mx = m0 > m1 ? m0 : m1;
-    if (mx <= 0.0f || !isfinite(mx)) return 0.0f;
-    float denom = (mx / e0) + (mx / e1) + (mx / e2) + (mx / e3);
+    if (!isfinite(e0) || !isfinite(e1) || !isfinite(e2) || !isfinite(e3)) {
+        return 0.0f;
+    }
+    float m0 = e0 < e1 ? e0 : e1;
+    float m1 = e2 < e3 ? e2 : e3;
+    float mn = m0 < m1 ? m0 : m1;
+    if (mn <= 0.0f) return 0.0f;
+    float denom = (mn / e0) + (mn / e1) + (mn / e2) + (mn / e3);
     if (!isfinite(denom) || denom <= 0.0f) return 0.0f;
-    return (4.0f * mx) / denom;
+    return 4.0f * (mn / denom);
+}
+
+static inline float rs_log_ratio_f32(float a, float b)
+{
+    return logf(a) - logf(b);
+}
+
+static inline int burgers_prony_safe_f32(float Gm, float etam, float Gk,
+                                         float etak, float *lam1_out,
+                                         float *lam2_out, float *g1_out,
+                                         float *g2_out)
+{
+    float rm = Gm / etam, rk = Gk / etak, rmk = Gm / etak;
+    if (!isfinite(rm) || !isfinite(rk) || !isfinite(rmk)) return 0;
+    float sc = fmaxf(fmaxf(rm, rk), rmk);
+    if (!(sc > 0.0f) || !isfinite(sc)) return 0;
+    float rm_s = rm / sc, rk_s = rk / sc, rmk_s = rmk / sc;
+    float p1_s = rm_s + rk_s + rmk_s;
+    float p2_s = rm_s * rk_s;
+    float disc_s = hypotf(rk_s + rmk_s - rm_s, 2.0f * sqrtf(rm_s * rmk_s));
+    float lam1_s = 0.5f * (p1_s + disc_s);
+    float lam2_s = lam1_s > 0.0f ? (p2_s / lam1_s) : 0.0f;
+    float w1 = disc_s > 0.0f ? ((lam1_s - rk_s) / disc_s) : 1.0f;
+    float lam1 = sc * lam1_s;
+    float lam2 = sc * lam2_s;
+    float g1 = Gm * w1;
+    float g2 = Gm - g1;
+    if (!isfinite(lam1) || !isfinite(lam2) || !isfinite(g1) || !isfinite(g2)) {
+        return 0;
+    }
+    *lam1_out = lam1;
+    *lam2_out = lam2;
+    *g1_out = g1;
+    *g2_out = g2;
+    return 1;
 }
 
 // ---------------------------------------------------------------------------
@@ -643,8 +683,8 @@ bm_status bm_geodyn_stokes_params_check(const bm_geodyn_stokes_params *p)
     if (p == NULL) return BM_ERR_ARG;
     const uint32_t nz = p->nz == 0u ? 1u : p->nz;
     const uint32_t nit = p->n_iters == 0u ? 24u : p->n_iters;
-    const uint32_t pre = p->pre_smooth == 0u ? 2u : p->pre_smooth;
-    const uint32_t post = p->post_smooth == 0u ? 2u : p->post_smooth;
+    const uint32_t pre = p->pre_smooth == 0u ? 4u : p->pre_smooth;
+    const uint32_t post = p->post_smooth == 0u ? 4u : p->post_smooth;
     if (p->nx < BM_GEODYN_STOKES_MIN_DIM || p->nx > BM_GEODYN_STOKES_MAX_DIM ||
         p->ny < BM_GEODYN_STOKES_MIN_DIM || p->ny > BM_GEODYN_STOKES_MAX_DIM ||
         nz > BM_GEODYN_STOKES_MAX_NZ ||
@@ -674,11 +714,23 @@ bm_status bm_geodyn_stokes_params_check(const bm_geodyn_stokes_params *p)
     const float hy = ly / (float)p->ny;
     const float hz = lz / (float)nz;
     const float ihx = 1.0f / hx, ihy = 1.0f / hy, ihz = 1.0f / hz;
+    const float hx2 = hx * hx, hy2 = hy * hy, hz2 = hz * hz;
     if (!isfinite(hx) || !isfinite(hy) || !isfinite(hz) || hx <= 0.0f ||
-        hy <= 0.0f || hz <= 0.0f || !isfinite(ihx) || !isfinite(ihy) ||
-        !isfinite(ihz) || !isfinite(ihx * ihx) || !isfinite(ihy * ihy) ||
-        !isfinite(ihz * ihz) || !isfinite(ihx * ihy)) {
+        hy <= 0.0f || hz <= 0.0f || !isfinite(hx2) || hx2 <= 0.0f ||
+        !isfinite(hy2) || hy2 <= 0.0f || !isfinite(hz2) || hz2 <= 0.0f ||
+        !isfinite(ihx) || !isfinite(ihy) || !isfinite(ihz) ||
+        !isfinite(ihx * ihx) || !isfinite(ihy * ihy) || !isfinite(ihz * ihz) ||
+        !isfinite(ihx * ihy) ||
+        (nz > 1u && (!isfinite(ihx * ihz) || !isfinite(ihy * ihz)))) {
         return BM_ERR_RANGE;
+    }
+    if ((p->flags & BM_GEODYN_STOKES_FLAG_THERMAL_STEP) != 0u) {
+        const float kdt = p->kappa_t * p->dt;
+        if (!isfinite(kdt) || !isfinite(kdt * ihx * ihx) ||
+            !isfinite(kdt * ihy * ihy) ||
+            (nz > 1u && !isfinite(kdt * ihz * ihz))) {
+            return BM_ERR_RANGE;
+        }
     }
     return BM_OK;
 }
@@ -709,7 +761,10 @@ bm_status bm_geodyn_okada_params_check(const bm_geodyn_okada_params *p)
     }
     const float l2m = lam + 2.0f * mu;
     const float lm = lam + mu;
-    if (!isfinite(l2m) || l2m <= 0.0f || !isfinite(lm) || lm <= 0.0f) {
+    const float soft = p->softening == 0.0f ? 1.0e-6f : p->softening;
+    if (!isfinite(l2m) || l2m <= 0.0f || !isfinite(lm) || lm <= 0.0f ||
+        !isfinite(1.0f / mu) || !isfinite(1.0f / l2m) ||
+        !isfinite(soft * soft)) {
         return BM_ERR_RANGE;
     }
     return BM_OK;
@@ -750,10 +805,13 @@ bm_status bm_geodyn_flexure_params_check(const bm_geodyn_flexure_params *p)
     const float drho = p->delta_rho == 0.0f ? 2300.0f : p->delta_rho;
     const float g = p->gravity == 0.0f ? 9.81f : p->gravity;
     const float kr = drho * g;
+    const float dx2 = p->dx * p->dx, dy2 = p->dy * p->dy, dxy = p->dx * p->dy;
     const float idx2 = (1.0f / p->dx) / p->dx;
     const float idy2 = (1.0f / p->dy) / p->dy;
     const float c0 = -2.0f * (idx2 + idy2);
-    if (!isfinite(kr) || kr <= 0.0f || !isfinite(idx2) || idx2 <= 0.0f ||
+    if (!isfinite(kr) || kr <= 0.0f || !isfinite(1.0f / kr) ||
+        !isfinite(dx2) || dx2 <= 0.0f || !isfinite(dy2) || dy2 <= 0.0f ||
+        !isfinite(dxy) || dxy <= 0.0f || !isfinite(idx2) || idx2 <= 0.0f ||
         !isfinite(idy2) || idy2 <= 0.0f || !isfinite(c0 * c0)) {
         return BM_ERR_RANGE;
     }
@@ -800,15 +858,25 @@ bm_geodyn_subduction_params_check(const bm_geodyn_subduction_params *p)
     const float k = p->k_cond == 0.0f ? 3.0f : p->k_cond;
     const float rcp = rho * cp;
     const float kappa = k / rcp;
-    const float rx = (kappa * p->dt) / (p->dx * p->dx);
-    const float rz = (kappa * p->dt) / (p->dz * p->dz);
+    const float dx2 = p->dx * p->dx, dz2 = p->dz * p->dz;
+    const float sw = p->shear_width == 0.0f ? (2.0f * p->dz) : p->shear_width;
+    const float sw2 = sw * sw;
+    const float rx = (kappa * p->dt) / dx2;
+    const float rz = (kappa * p->dt) / dz2;
     const float dt_dx = p->dt / p->dx;
     const float dt_dz = p->dt / p->dz;
     const float dt_rcp = p->dt / rcp;
     if (!isfinite(rcp) || rcp <= 0.0f || !isfinite(kappa) || kappa <= 0.0f ||
-        !isfinite(rx) || !isfinite(rz) || !isfinite(dt_dx) ||
-        !isfinite(dt_dz) || !isfinite(dt_rcp)) {
+        !isfinite(dx2) || dx2 <= 0.0f || !isfinite(dz2) || dz2 <= 0.0f ||
+        !isfinite(1.0f / p->dx) || !isfinite(1.0f / p->dz) ||
+        !isfinite(sw2) || sw2 <= 0.0f || !isfinite(rx) || !isfinite(rz) ||
+        !isfinite(dt_dx) || !isfinite(dt_dz) || !isfinite(dt_rcp)) {
         return BM_ERR_RANGE;
+    }
+    if (p->shear_tau > 0.0f && p->v_slab > 0.0f) {
+        const float sh_amp =
+            (p->shear_tau * p->v_slab) / (sqrtf(GEO_TWO_PI_F) * sw);
+        if (!isfinite(sh_amp)) return BM_ERR_RANGE;
     }
     return BM_OK;
 }
@@ -867,11 +935,15 @@ bm_status bm_geodyn_gia_params_check(const bm_geodyn_gia_params *p)
     }
     const float rm = p->rho_mantle == 0.0f ? 3300.0f : p->rho_mantle;
     const float g = p->gravity == 0.0f ? 9.81f : p->gravity;
+    const float grav_G = p->grav_G == 0.0f ? 6.67430e-11f : p->grav_G;
     const float rmg = rm * g;
     const float dkx = GEO_TWO_PI_F / p->lx;
     const float dky = GEO_TWO_PI_F / p->ly;
-    if (!isfinite(rmg) || rmg <= 0.0f || !isfinite(dkx) || dkx <= 0.0f ||
-        !isfinite(dky) || dky <= 0.0f) {
+    const float geoid_c = (GEO_TWO_PI_F * grav_G) / g;
+    if (!isfinite(rmg) || rmg <= 0.0f || !isfinite(1.0f / rmg) ||
+        !isfinite(dkx) || dkx <= 0.0f || !isfinite(dkx * dkx) ||
+        dkx * dkx <= 0.0f || !isfinite(dky) || dky <= 0.0f ||
+        !isfinite(dky * dky) || dky * dky <= 0.0f || !isfinite(geoid_c)) {
         return BM_ERR_RANGE;
     }
     return BM_OK;
@@ -903,7 +975,7 @@ typedef struct stokes_level {
     float *inv_s; // local Schur inverse [nz][ny][nx]
 } stokes_level;
 
-static void stokes2d_precompute_level(stokes_level *lv, int noslip)
+static bm_status stokes2d_precompute_level(stokes_level *lv, int noslip)
 {
     const uint32_t nx = lv->nx, ny = lv->ny;
     const float hx = lv->hx, hy = lv->hy;
@@ -937,6 +1009,7 @@ static void stokes2d_precompute_level(stokes_level *lv, int noslip)
             else if (noslip) d += 2.0f * evB * ihy2;
             if (j + 1u < ny) d += evT * ihy2;
             else if (noslip) d += 2.0f * evT * ihy2;
+            if (!isfinite(d) || d <= 0.0f) return BM_ERR_NONFINITE;
             lv->du[(size_t)j * (nx + 1u) + i] = d;
         }
     }
@@ -951,12 +1024,13 @@ static void stokes2d_precompute_level(stokes_level *lv, int noslip)
             else if (noslip) d += 2.0f * evL * ihx2;
             if (i + 1u < nx) d += evR * ihx2;
             else if (noslip) d += 2.0f * evR * ihx2;
+            if (!isfinite(d) || d <= 0.0f) return BM_ERR_NONFINITE;
             lv->dv[(size_t)j * nx + i] = d;
         }
     }
-    // Scale-safe local Schur complement inverse:
+    // Scale-safe local Schur complement inverse via min-scaling:
     // S_ij = sum_{active faces} 1 / (d_face * h_dir^2)
-    // inv_s[cell] = 1 / S_ij (units of viscosity, immune to 1/h^4 underflow)
+    // inv_s[cell] = 1 / S_ij (viscosity dimensions, immune to 1/h^4 underflow)
     const float hx2 = hx * hx, hy2 = hy * hy;
     for (uint32_t j = 0u; j < ny; j++) {
         for (uint32_t i = 0u; i < nx; i++) {
@@ -966,18 +1040,25 @@ static void stokes2d_precompute_level(stokes_level *lv, int noslip)
             float cB = j > 0u ? lv->dv[(size_t)j * nx + i] * hy2 : 0.0f;
             float cT =
                 j + 1u < ny ? lv->dv[(size_t)(j + 1u) * nx + i] * hy2 : 0.0f;
-            float mx = cL;
-            if (cR > mx) mx = cR;
-            if (cB > mx) mx = cB;
-            if (cT > mx) mx = cT;
+            if (!isfinite(cL) || !isfinite(cR) || !isfinite(cB) || !isfinite(cT)) {
+                return BM_ERR_NONFINITE;
+            }
+            float mn = FLT_MAX;
+            if (cL > 0.0f && cL < mn) mn = cL;
+            if (cR > 0.0f && cR < mn) mn = cR;
+            if (cB > 0.0f && cB < mn) mn = cB;
+            if (cT > 0.0f && cT < mn) mn = cT;
             float acc = 0.0f;
-            if (cL > 0.0f) acc += mx / cL;
-            if (cR > 0.0f) acc += mx / cR;
-            if (cB > 0.0f) acc += mx / cB;
-            if (cT > 0.0f) acc += mx / cT;
-            lv->inv_s[(size_t)j * nx + i] = (acc > 0.0f) ? (mx / acc) : 0.0f;
+            if (cL > 0.0f) acc += mn / cL;
+            if (cR > 0.0f) acc += mn / cR;
+            if (cB > 0.0f) acc += mn / cB;
+            if (cT > 0.0f) acc += mn / cT;
+            float iv = (acc > 0.0f && mn < FLT_MAX) ? (mn / acc) : 0.0f;
+            if (!isfinite(iv)) return BM_ERR_NONFINITE;
+            lv->inv_s[(size_t)j * nx + i] = iv;
         }
     }
+    return BM_OK;
 }
 
 typedef struct stokes2d_mom_ctx {
@@ -1288,12 +1369,13 @@ static void stokes2d_vcycle(stokes_level *levels, uint32_t n_lv, uint32_t l,
 }
 
 // 3D Staggered MAC Variable-Viscosity Stokes Smoother (nz >= 2)
-static void stokes3d_solve(const float *eta, const float *fx_c,
-                           const float *fy_c, const float *fz_c, float *ux,
-                           float *uy, float *uz, float *p, uint32_t nx,
-                           uint32_t ny, uint32_t nz, float hx, float hy,
-                           float hz, uint32_t n_iters, uint32_t sweeps_per_iter,
-                           float wu, float wp, int noslip)
+static bm_status stokes3d_solve(const float *eta, const float *fx_c,
+                                const float *fy_c, const float *fz_c, float *ux,
+                                float *uy, float *uz, float *p, uint32_t nx,
+                                uint32_t ny, uint32_t nz, float hx, float hy,
+                                float hz, uint32_t n_iters,
+                                uint32_t sweeps_per_iter, float wu, float wp,
+                                int noslip)
 {
     const size_t n_cells = (size_t)nx * ny * nz;
     const size_t n_ux = (size_t)(nx + 1u) * ny * nz;
@@ -1309,7 +1391,7 @@ static void stokes3d_solve(const float *eta, const float *fx_c,
     if (!ux_t || !uy_t || !uz_t || !du || !dv || !dw || !inv_s) {
         free(ux_t); free(uy_t); free(uz_t);
         free(du); free(dv); free(dw); free(inv_s);
-        return;
+        return BM_ERR_MEMORY;
     }
     const float ihx = 1.0f / hx, ihy = 1.0f / hy, ihz = 1.0f / hz;
     const float ihx2 = ihx * ihx, ihy2 = ihy * ihy, ihz2 = ihz * ihz;
@@ -1317,8 +1399,9 @@ static void stokes3d_solve(const float *eta, const float *fx_c,
     const float hx2 = hx * hx, hy2 = hy * hy, hz2 = hz * hz;
 
     // Precompute diagonals
-    for (uint32_t k = 0u; k < nz; k++) {
-        for (uint32_t j = 0u; j < ny; j++) {
+    bm_status pre_st = BM_OK;
+    for (uint32_t k = 0u; k < nz && pre_st == BM_OK; k++) {
+        for (uint32_t j = 0u; j < ny && pre_st == BM_OK; j++) {
             for (uint32_t i = 1u; i < nx; i++) {
                 float eL = eta[((size_t)k * ny + j) * nx + (i - 1u)];
                 float eR = eta[((size_t)k * ny + j) * nx + i];
@@ -1328,12 +1411,13 @@ static void stokes3d_solve(const float *eta, const float *fx_c,
                 if (j + 1u < ny) d += eavg * ihy2; else if (noslip) d += 2.0f * eavg * ihy2;
                 if (k > 0u) d += eavg * ihz2; else if (noslip) d += 2.0f * eavg * ihz2;
                 if (k + 1u < nz) d += eavg * ihz2; else if (noslip) d += 2.0f * eavg * ihz2;
+                if (!isfinite(d) || d <= 0.0f) { pre_st = BM_ERR_NONFINITE; break; }
                 du[((size_t)k * ny + j) * (nx + 1u) + i] = d;
             }
         }
     }
-    for (uint32_t k = 0u; k < nz; k++) {
-        for (uint32_t j = 1u; j < ny; j++) {
+    for (uint32_t k = 0u; k < nz && pre_st == BM_OK; k++) {
+        for (uint32_t j = 1u; j < ny && pre_st == BM_OK; j++) {
             for (uint32_t i = 0u; i < nx; i++) {
                 float eB = eta[((size_t)k * ny + (j - 1u)) * nx + i];
                 float eT = eta[((size_t)k * ny + j) * nx + i];
@@ -1343,12 +1427,13 @@ static void stokes3d_solve(const float *eta, const float *fx_c,
                 if (i + 1u < nx) d += eavg * ihx2; else if (noslip) d += 2.0f * eavg * ihx2;
                 if (k > 0u) d += eavg * ihz2; else if (noslip) d += 2.0f * eavg * ihz2;
                 if (k + 1u < nz) d += eavg * ihz2; else if (noslip) d += 2.0f * eavg * ihz2;
+                if (!isfinite(d) || d <= 0.0f) { pre_st = BM_ERR_NONFINITE; break; }
                 dv[((size_t)k * (ny + 1u) + j) * nx + i] = d;
             }
         }
     }
-    for (uint32_t k = 1u; k < nz; k++) {
-        for (uint32_t j = 0u; j < ny; j++) {
+    for (uint32_t k = 1u; k < nz && pre_st == BM_OK; k++) {
+        for (uint32_t j = 0u; j < ny && pre_st == BM_OK; j++) {
             for (uint32_t i = 0u; i < nx; i++) {
                 float eF = eta[((size_t)(k - 1u) * ny + j) * nx + i];
                 float eK = eta[((size_t)k * ny + j) * nx + i];
@@ -1358,12 +1443,13 @@ static void stokes3d_solve(const float *eta, const float *fx_c,
                 if (i + 1u < nx) d += eavg * ihx2; else if (noslip) d += 2.0f * eavg * ihx2;
                 if (j > 0u) d += eavg * ihy2; else if (noslip) d += 2.0f * eavg * ihy2;
                 if (j + 1u < ny) d += eavg * ihy2; else if (noslip) d += 2.0f * eavg * ihy2;
+                if (!isfinite(d) || d <= 0.0f) { pre_st = BM_ERR_NONFINITE; break; }
                 dw[((size_t)k * ny + j) * nx + i] = d;
             }
         }
     }
-    for (uint32_t k = 0u; k < nz; k++) {
-        for (uint32_t j = 0u; j < ny; j++) {
+    for (uint32_t k = 0u; k < nz && pre_st == BM_OK; k++) {
+        for (uint32_t j = 0u; j < ny && pre_st == BM_OK; j++) {
             for (uint32_t i = 0u; i < nx; i++) {
                 float cs[6] = {
                     i > 0u ? du[((size_t)k * ny + j) * (nx + 1u) + i] * hx2 : 0.0f,
@@ -1373,13 +1459,24 @@ static void stokes3d_solve(const float *eta, const float *fx_c,
                     k > 0u ? dw[((size_t)k * ny + j) * nx + i] * hz2 : 0.0f,
                     k + 1u < nz ? dw[((size_t)(k + 1u) * ny + j) * nx + i] * hz2 : 0.0f,
                 };
-                float mx = 0.0f;
-                for (int q = 0; q < 6; q++) if (cs[q] > mx) mx = cs[q];
+                float mn = FLT_MAX;
+                for (int q = 0; q < 6; q++) {
+                    if (!isfinite(cs[q])) { pre_st = BM_ERR_NONFINITE; break; }
+                    if (cs[q] > 0.0f && cs[q] < mn) mn = cs[q];
+                }
+                if (pre_st != BM_OK) break;
                 float acc = 0.0f;
-                for (int q = 0; q < 6; q++) if (cs[q] > 0.0f) acc += mx / cs[q];
-                inv_s[((size_t)k * ny + j) * nx + i] = acc > 0.0f ? mx / acc : 0.0f;
+                for (int q = 0; q < 6; q++) if (cs[q] > 0.0f) acc += mn / cs[q];
+                float iv = (acc > 0.0f && mn < FLT_MAX) ? (mn / acc) : 0.0f;
+                if (!isfinite(iv)) { pre_st = BM_ERR_NONFINITE; break; }
+                inv_s[((size_t)k * ny + j) * nx + i] = iv;
             }
         }
+    }
+    if (pre_st != BM_OK) {
+        free(ux_t); free(uy_t); free(uz_t);
+        free(du); free(dv); free(dw); free(inv_s);
+        return pre_st;
     }
 
     const uint32_t total_sw = n_iters * sweeps_per_iter;
@@ -1514,6 +1611,7 @@ static void stokes3d_solve(const float *eta, const float *fx_c,
     }
     free(ux_t); free(uy_t); free(uz_t);
     free(du); free(dv); free(dw); free(inv_s);
+    return BM_OK;
 }
 
 bm_status bm_cpu_geodyn_stokes_f32(const float *eta_in, const float *fx_in,
@@ -1694,7 +1792,20 @@ bm_status bm_cpu_geodyn_stokes_f32(const float *eta_in, const float *fx_in,
                     }
                 }
             }
-            stokes2d_precompute_level(lv, noslip);
+            bm_status pre_st = stokes2d_precompute_level(lv, noslip);
+            if (pre_st != BM_OK) {
+                for (uint32_t q = 0u; q <= n_lv; q++) {
+                    free(levels[q].ev); free(levels[q].ux_t); free(levels[q].uy_t);
+                    free(levels[q].fx); free(levels[q].fy); free(levels[q].fp);
+                    free(levels[q].du); free(levels[q].dv); free(levels[q].inv_s);
+                    if (q > 0u) {
+                        free(levels[q].eta); free(levels[q].ux);
+                        free(levels[q].uy); free(levels[q].p);
+                    }
+                }
+                geo_scratch_free(fy_eff, fy_slot);
+                return pre_st;
+            }
             n_lv++;
             if (lnx < 8u || lny < 8u || (lnx & 1u) != 0u || (lny & 1u) != 0u) {
                 break;
@@ -1788,9 +1899,14 @@ bm_status bm_cpu_geodyn_stokes_f32(const float *eta_in, const float *fx_in,
         }
     } else {
         // 3D variable-viscosity Stokes
-        stokes3d_solve(eta_in, fx_in, fy_eff, fz_in, ux_out, uy_out, uz_out,
-                       p_out, nx, ny, nz, hx, hy, hz, nit, pre + post, wu, wp,
-                       noslip);
+        bm_status s3_st = stokes3d_solve(eta_in, fx_in, fy_eff, fz_in, ux_out,
+                                         uy_out, uz_out, p_out, nx, ny, nz, hx,
+                                         hy, hz, nit, pre + post, wu, wp,
+                                         noslip);
+        if (s3_st != BM_OK) {
+            geo_scratch_free(fy_eff, fy_slot);
+            return s3_st;
+        }
         double psum = 0.0;
         for (size_t i = 0u; i < n; i++) psum += (double)p_out[i];
         float pmean = (float)(psum / (double)n);
@@ -1883,7 +1999,10 @@ bm_status bm_cpu_geodyn_stokes_f32(const float *eta_in, const float *fx_in,
         !check_all_finite_neon(uy_out, n_uy) ||
         (uz_out != NULL && !check_all_finite_neon(uz_out, n_uz)) ||
         !check_all_finite_neon(p_out, n) ||
-        (temp_out != NULL && !check_all_finite_neon(temp_out, n))) {
+        (temp_out != NULL && !check_all_finite_neon(temp_out, n)) ||
+        (stokes_summary_out != NULL &&
+         !check_all_finite_neon(stokes_summary_out,
+                                BM_GEODYN_STOKES_SUM_STRIDE))) {
         return BM_ERR_NONFINITE;
     }
 
@@ -2925,7 +3044,7 @@ bm_status bm_cpu_geodyn_flexure_f32(const float *load_in, const float *d_in,
                 float sx = sinf((GEO_PI_F * (float)kx) / (float)nx);
                 float lx = 4.0f * idx2 * sx * sx;
                 float lam = lx + ly;
-                float denom = d0 * (lam * lam) + kr;
+                float denom = (d0 > 0.0f ? d0 * (lam * lam) : 0.0f) + kr;
                 if (!isfinite(denom) || denom <= 0.0f) {
                     geo_scratch_free(re, sr);
                     geo_scratch_free(im, si);
@@ -3075,7 +3194,7 @@ bm_status bm_cpu_geodyn_flexure_f32(const float *load_in, const float *d_in,
                 }
                 float sig = 0.0f;
                 if (dval > 0.0f) {
-                    float te = cbrtf(te_fac * dval);
+                    float te = cbrtf(te_fac) * cbrtf(dval);
                     float mscale = fmaxf(fmaxf(fabsf(mxx), fabsf(myy)), fabsf(mxy));
                     if (te > 0.0f && mscale > 0.0f) {
                         float ax = mxx / mscale, ay = myy / mscale, axy = mxy / mscale;
@@ -3116,6 +3235,10 @@ bm_status bm_cpu_geodyn_flexure_f32(const float *load_in, const float *d_in,
             flex_summary_out[5] = (float)stress_max;
             flex_summary_out[6] = (float)rel_res;
             flex_summary_out[7] = (float)iters_used;
+            if (!check_all_finite_neon(flex_summary_out,
+                                       BM_GEODYN_FLEX_SUM_STRIDE)) {
+                return BM_ERR_NONFINITE;
+            }
         }
         if (info != NULL) {
             memset(info, 0, sizeof *info);
@@ -3407,6 +3530,13 @@ bm_status bm_cpu_geodyn_subduction_f32(const float *temp_in,
                 float e = -(d_slab * d_slab) * inv_2sw2;
                 if (e > -80.0f) h += sh_amp * expf(e);
             }
+            if (!isfinite(h)) {
+                if (!vx_out) geo_scratch_free(vx, svx);
+                if (!vz_out) geo_scratch_free(vz, svz);
+                geo_scratch_free(ht, sht);
+                geo_scratch_free(ttmp, stmp);
+                return BM_ERR_NONFINITE;
+            }
             ht[idx] = h;
             energy_src += (double)h * (double)dt * (double)params->n_steps * cell_area;
         }
@@ -3444,6 +3574,7 @@ bm_status bm_cpu_geodyn_subduction_f32(const float *temp_in,
     if (heat_flux_out != NULL || sub_summary_out != NULL) {
         for (uint32_t i = 0u; i < nx; i++) {
             float q = kcond * (temp_out[nx + i] - temp_out[i]) / dz;
+            if (!isfinite(q)) return BM_ERR_NONFINITE;
             if (heat_flux_out != NULL) heat_flux_out[i] = q;
             q_sum += (double)q;
             if (fabs((double)q) > q_max) q_max = fabs((double)q);
@@ -3459,9 +3590,10 @@ bm_status bm_cpu_geodyn_subduction_f32(const float *temp_in,
             uint32_t i0 = (uint32_t)fi;
             uint32_t i1 = i0 + 1u < nx ? i0 + 1u : nx - 1u;
             float frac = fi - (float)i0;
-            slab_geotherm_out[j] =
-                (1.0f - frac) * temp_out[(size_t)j * nx + i0] +
-                frac * temp_out[(size_t)j * nx + i1];
+            float gv = (1.0f - frac) * temp_out[(size_t)j * nx + i0] +
+                       frac * temp_out[(size_t)j * nx + i1];
+            if (!isfinite(gv)) return BM_ERR_NONFINITE;
+            slab_geotherm_out[j] = gv;
         }
     }
 
@@ -3487,6 +3619,10 @@ bm_status bm_cpu_geodyn_subduction_f32(const float *temp_in,
             sub_summary_out[5] = (float)e_init;
             sub_summary_out[6] = (float)e_fin;
             sub_summary_out[7] = (float)energy_src;
+            if (!check_all_finite_neon(sub_summary_out,
+                                       BM_GEODYN_SUB_SUM_STRIDE)) {
+                return BM_ERR_NONFINITE;
+            }
         }
         if (info != NULL) {
             memset(info, 0, sizeof *info);
@@ -3530,9 +3666,9 @@ static inline float rs_theta_step(float theta0, float V, float Dc, float h,
         return th;
     } else {
         // Ruina slip law: d(theta)/dt = -(V*theta/Dc)*ln(V*theta/Dc)
-        // Let y = ln(V*theta/Dc): y(h) = y0 * e^{-x}
-        float ratio = (V * theta0) / Dc;
-        float y0 = logf(fmaxf(ratio, 1.0e-30f));
+        // Let y = ln(V*theta/Dc): y(h) = y0 * e^{-x} (overflow-free log sum)
+        float y0 = fmaxf(logf(V) + logf(fmaxf(theta0, FLT_MIN)) - logf(Dc),
+                         -69.07755279f);
         float ex = x > 80.0f ? 0.0f : expf(-x);
         float y1 = y0 * ex;
         float y1c = y1 < -60.0f ? -60.0f : (y1 > 60.0f ? 60.0f : y1);
@@ -3555,6 +3691,7 @@ static inline float rs_solve_stage(float z_init, float theta_prev, float tau_rhs
 {
     float z = z_init;
     const float damp = eta_rad + k_spr * h;
+    const float log_v0_dc = rs_log_ratio_f32(V0, Dc);
     float th = theta_prev;
     float mu = mu0;
     for (uint32_t it = 0u; it < max_newton; it++) {
@@ -3563,7 +3700,7 @@ static inline float rs_solve_stage(float z_init, float theta_prev, float tau_rhs
         float V = V0 * expf(zc);
         float dln_th_dz = 0.0f;
         th = rs_theta_step(theta_prev, V, Dc, h, slip_law, &dln_th_dz);
-        float lth = logf(fmaxf((V0 * th) / Dc, 1.0e-30f));
+        float lth = fmaxf(log_v0_dc + logf(fmaxf(th, FLT_MIN)), -69.07755279f);
         mu = mu0 + a * zc + b * lth;
         float F = sigma_n * mu + damp * V - tau_rhs;
         float dF = sigma_n * (a + b * dln_th_dz) + damp * V;
@@ -3580,7 +3717,8 @@ static inline float rs_solve_stage(float z_init, float theta_prev, float tau_rhs
     float zc = z < -50.0f ? -50.0f : (z > 35.0f ? 35.0f : z);
     float V = V0 * expf(zc);
     th = rs_theta_step(theta_prev, V, Dc, h, slip_law, NULL);
-    mu = mu0 + a * zc + b * logf(fmaxf((V0 * th) / Dc, 1.0e-30f));
+    mu = mu0 + a * zc +
+         b * fmaxf(log_v0_dc + logf(fmaxf(th, FLT_MIN)), -69.07755279f);
     *theta_out = th;
     *mu_out = mu;
     return zc;
@@ -3659,20 +3797,20 @@ static void visco_range_worker(void *vctx, uint32_t pid)
                     e1_4[k] = 1.0f; e2_4[k] = 0.0f;
                     c1_4[k] = Gm * dt * ed; c2_4[k] = 0.0f;
                 } else if (!(Gk > 0.0f && etak > 0.0f)) {
-                    float xm = (Gm * dt) / etam;
+                    float xm = (Gm / etam) * dt;
                     sig1_4[k] = sig0; sig2_4[k] = 0.0f;
                     e1_4[k] = xm > 80.0f ? 0.0f : expf(-xm);
                     e2_4[k] = 0.0f;
                     c1_4[k] = dt * Gm * phi1_neg_f32(xm) * ed;
                     c2_4[k] = 0.0f;
+                    if (!isfinite(xm) || !isfinite(c1_4[k])) { can_neon = 0; break; }
                 } else {
-                    float rm = Gm / etam, rk = Gk / etak, rmk = Gm / etak;
-                    float p1 = rm + rk + rmk, p2 = rm * rk;
-                    float disc = hypotf(rk + rmk - rm, 2.0f * sqrtf(rm * rmk));
-                    float lam1 = 0.5f * (p1 + disc);
-                    float lam2 = lam1 > 0.0f ? (p2 / lam1) : 0.0f;
-                    float g1 = disc > 0.0f ? Gm * ((lam1 - rk) / disc) : Gm;
-                    float g2 = Gm - g1;
+                    float lam1 = 0.0f, lam2 = 0.0f, g1 = 0.0f, g2 = 0.0f;
+                    if (!burgers_prony_safe_f32(Gm, etam, Gk, etak, &lam1, &lam2,
+                                                &g1, &g2)) {
+                        can_neon = 0;
+                        break;
+                    }
                     float w1 = g1 / Gm;
                     sig1_4[k] = sig0 * w1;
                     sig2_4[k] = sig0 - sig1_4[k];
@@ -3681,6 +3819,16 @@ static void visco_range_worker(void *vctx, uint32_t pid)
                     e2_4[k] = x2 > 80.0f ? 0.0f : expf(-x2);
                     c1_4[k] = dt * g1 * phi1_neg_f32(x1) * ed;
                     c2_4[k] = dt * g2 * phi1_neg_f32(x2) * ed;
+                    if (!isfinite(x1) || !isfinite(x2) || !isfinite(c1_4[k]) ||
+                        !isfinite(c2_4[k])) {
+                        can_neon = 0;
+                        break;
+                    }
+                }
+                if (vi4[k] / v04[k] > 1.0e30f || vi4[k] / v04[k] < 1.0e-30f ||
+                    v04[k] / dc4[k] > 1.0e30f || v04[k] / dc4[k] < 1.0e-30f) {
+                    can_neon = 0;
+                    break;
                 }
             }
             if (can_neon) {
@@ -3783,16 +3931,20 @@ static void visco_range_worker(void *vctx, uint32_t pid)
                     f_mu[2] = mo2[nt - 1u]; f_mu[3] = mo3[nt - 1u];
                     for (int k = 0; k < 4; k++) {
                         uint32_t bi = b + (uint32_t)k;
-                        double eps_f = (double)ed4[k] * (double)dt * (double)nt;
-                        double slip_f = (double)vi4[k] * (double)dt * (double)nt;
+                        float eps_f = (float)((double)ed4[k] * (double)dt * (double)nt);
+                        float slip_f = (float)((double)vi4[k] * (double)dt * (double)nt);
+                        if (!isfinite(eps_f) || !isfinite(slip_f)) {
+                            fl |= GEO_ST_NONFINITE;
+                            continue;
+                        }
                         if (c->state_out != NULL) {
                             float *st_r = c->state_out + (size_t)bi * BM_GEODYN_VISCO_STATE_STRIDE;
                             st_r[0] = f_sig[k];
-                            st_r[1] = (float)eps_f;
+                            st_r[1] = eps_f;
                             st_r[2] = f_mu[k];
                             st_r[3] = vi4[k];
                             st_r[4] = f_th[k];
-                            st_r[5] = (float)slip_f;
+                            st_r[5] = slip_f;
                             st_r[6] = f_tpk[k];
                             st_r[7] = vi4[k];
                         }
@@ -3839,45 +3991,50 @@ static void visco_range_worker(void *vctx, uint32_t pid)
         float e1_dec = 1.0f, e2_dec = 1.0f, c1_ed = Gm * dt, c2_ed = 0.0f;
         float ek_dec = 1.0f, ek_om = 0.0f;
 
+        int ok_b = 1;
         if (creep) {
             if (is_burgers) {
-                float xk = (Gk * dt) / etak;
+                float xk = (Gk / etak) * dt;
                 ek_dec = xk > 80.0f ? 0.0f : expf(-xk);
                 ek_om = one_minus_exp_neg_f32(xk);
             }
         } else if (!is_el) {
             if (!is_burgers) {
-                float xm = (Gm * dt) / etam;
+                float xm = (Gm / etam) * dt;
                 e1_dec = xm > 80.0f ? 0.0f : expf(-xm);
                 c1_ed = dt * Gm * phi1_neg_f32(xm);
+                if (!isfinite(c1_ed)) { ok_b = 0; fl |= GEO_ST_NONFINITE; }
             } else {
-                // Exact 2-mode Burgers Prony decomposition (overflow-safe)
-                float rm = Gm / etam, rk = Gk / etak, rmk = Gm / etak;
-                float p1 = rm + rk + rmk;
-                float p2 = rm * rk;
-                float disc = hypotf(rk + rmk - rm, 2.0f * sqrtf(rm * rmk));
-                float lam1 = 0.5f * (p1 + disc);
-                float lam2 = lam1 > 0.0f ? (p2 / lam1) : 0.0f;
-                float g1 = disc > 0.0f ? Gm * ((lam1 - rk) / disc) : Gm;
-                float g2 = Gm - g1;
-                float w1 = g1 / Gm;
-                sig1 = sig0 * w1;
-                sig2 = sig0 - sig1;
-                float x1 = lam1 * dt, x2 = lam2 * dt;
-                e1_dec = x1 > 80.0f ? 0.0f : expf(-x1);
-                e2_dec = x2 > 80.0f ? 0.0f : expf(-x2);
-                c1_ed = dt * g1 * phi1_neg_f32(x1);
-                c2_ed = dt * g2 * phi1_neg_f32(x2);
+                // Exact 2-mode Burgers Prony decomposition (min/max overflow-safe)
+                float lam1 = 0.0f, lam2 = 0.0f, g1 = 0.0f, g2 = 0.0f;
+                if (!burgers_prony_safe_f32(Gm, etam, Gk, etak, &lam1, &lam2,
+                                            &g1, &g2)) {
+                    ok_b = 0;
+                    fl |= GEO_ST_NONFINITE;
+                } else {
+                    float w1 = g1 / Gm;
+                    sig1 = sig0 * w1;
+                    sig2 = sig0 - sig1;
+                    float x1 = lam1 * dt, x2 = lam2 * dt;
+                    e1_dec = x1 > 80.0f ? 0.0f : expf(-x1);
+                    e2_dec = x2 > 80.0f ? 0.0f : expf(-x2);
+                    c1_ed = dt * g1 * phi1_neg_f32(x1);
+                    c2_ed = dt * g2 * phi1_neg_f32(x2);
+                    if (!isfinite(c1_ed) || !isfinite(c2_ed)) {
+                        ok_b = 0;
+                        fl |= GEO_ST_NONFINITE;
+                    }
+                }
             }
         }
 
         float V = V_init, th = th_init, slip = 0.0f;
-        float z_cur = logf(V_init / V0);
+        float z_cur = rs_log_ratio_f32(V_init, V0);
         float base_mu_sc = mu0 + a * z_cur;
-        float x_sc = (V_init * dt) / Dc;
+        float x_sc = (V_init / Dc) * dt;
         float et_sc = x_sc > 80.0f ? 0.0f : expf(-x_sc);
         float th_add_sc = dt * phi1_neg_f32(x_sc);
-        float v0_dc_sc = V0 / Dc;
+        float log_v0_dc_sc = rs_log_ratio_f32(V0, Dc);
         float mu_cur = base_mu_sc;
         float tau_pk = fabsf(sig0), vel_pk = V_init;
         float *so = c->stress_out + (size_t)b * nt;
@@ -3886,8 +4043,7 @@ static void visco_range_worker(void *vctx, uint32_t pid)
         const float *sr = c->strain_rate ? (c->strain_rate + (size_t)b * nt) : NULL;
 
         float sig_cur = sig0;
-        int ok_b = 1;
-        for (uint32_t t = 0u; t < nt; t++) {
+        for (uint32_t t = 0u; t < nt && ok_b; t++) {
             float ed = sr != NULL ? sr[t] : ed_bg;
             float sig_prev = sig_cur;
             if (creep) {
@@ -3912,7 +4068,9 @@ static void visco_range_worker(void *vctx, uint32_t pid)
                 else th = rs_theta_step(th, V_init, Dc, dt, 1, NULL);
                 V = V_init;
                 slip += V * dt;
-                mu_cur = base_mu_sc + bp * logf(fmaxf(v0_dc_sc * th, 1.0e-30f));
+                mu_cur = base_mu_sc +
+                         bp * fmaxf(log_v0_dc_sc + logf(fmaxf(th, FLT_MIN)),
+                                    -69.07755279f);
             } else {
                 // Coupled spring-slider + radiation damping via 2-stage L-stable SDIRK2
                 float h1 = gamma * dt, h2 = (1.0f - gamma) * dt;
@@ -3940,7 +4098,7 @@ static void visco_range_worker(void *vctx, uint32_t pid)
                 slip = slip1 + h2 * V;
             }
             if (!isfinite(sig_cur) || !isfinite(mu_cur) || !isfinite(V) ||
-                !isfinite(th) || !isfinite(slip)) {
+                !isfinite(th) || !isfinite(slip) || !isfinite(eps_tot)) {
                 ok_b = 0;
                 fl |= GEO_ST_NONFINITE;
                 break;
@@ -4194,7 +4352,14 @@ bm_status bm_cpu_geodyn_gia_f32(const float *ice_load_in,
             }
             float k2 = kx * kx + ky * ky;
             float kmag = sqrtf(k2);
-            float deff = rmg + rig_d * (k2 * k2);
+            float deff = rmg + (rig_d > 0.0f ? rig_d * (k2 * k2) : 0.0f);
+            if (!isfinite(deff) || deff <= 0.0f) {
+                geo_scratch_free(spec_tbl, sk);
+                geo_scratch_free(re, s0); geo_scratch_free(im, s1);
+                geo_scratch_free(m1r, s2); geo_scratch_free(m1i, s3);
+                geo_scratch_free(m2r, s4); geo_scratch_free(m2i, s5);
+                return BM_ERR_NONFINITE;
+            }
             float g_deff = grav / deff;
             float tau1 = unif_tau ? params->tau_const : ((2.0f * eta1 * kmag) / deff);
             float x1 = tau1 > 0.0f ? (params->dt / tau1) : 100.0f;
@@ -4357,6 +4522,10 @@ bm_status bm_cpu_geodyn_gia_f32(const float *ice_load_in,
             gia_summary_out[5] = (float)wtr_m;
             gia_summary_out[6] = (float)m_err;
             gia_summary_out[7] = (float)(ocean_area_sum / (double)n);
+            if (!check_all_finite_neon(gia_summary_out,
+                                       BM_GEODYN_GIA_SUM_STRIDE)) {
+                return BM_ERR_NONFINITE;
+            }
         }
         if (info != NULL) {
             memset(info, 0, sizeof *info);

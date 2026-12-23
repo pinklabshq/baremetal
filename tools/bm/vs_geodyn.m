@@ -3033,7 +3033,12 @@ bm_status vs_geodyn_prepare(const vs_request *request, vs_pair *pair,
         }
         s->best_cand = cands[best_idx];
         st = gvs_run_base_once(s, s->best_cand);
-        if (st != BM_OK) { gvs_release(s); return st; }
+        if (st != BM_OK) {
+            snprintf(message, message_size, "best base failed: %s",
+                     bm_status_str(st));
+            gvs_release(s);
+            return st;
+        }
         if (request->corrupt == VS_BASE) gvs_corrupt_side(s, VS_BASE);
         pair->check_pass[VS_BASE] = gvs_verify_side(
             s, VS_BASE, pair->check[VS_BASE], sizeof pair->check[VS_BASE]);

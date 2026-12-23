@@ -1219,6 +1219,95 @@ static void *cpu_tsan_worker(void *varg)
     return NULL;
 }
 
+static void test_cpu_audit_hardening(void)
+{
+    printf("[test_geodyn] CPU audit hardening (derived +Inf, min-scale harm4, Airy/GIA 0*Inf, Burgers/RS log)...\n");
+
+    // 1. Derived-product +Inf rejection across validators (1/+Inf == 0 blindspots)
+    {
+        bm_geodyn_stokes_params sp = bm_geodyn_stokes_params_default(8u, 8u, 1u, 4u);
+        sp.lx = 1.0e25f;
+        CHECK(bm_geodyn_stokes_params_check(&sp) == BM_ERR_RANGE);
+
+        bm_geodyn_flexure_params fp = bm_geodyn_flexure_params_default(8u, 8u, 8u, 1.0e25f, 1000.0f);
+        CHECK(bm_geodyn_flexure_params_check(&fp) == BM_ERR_RANGE);
+
+        bm_geodyn_subduction_params sb = bm_geodyn_subduction_params_default(8u, 8u, 2u, 1.0e25f, 5000.0f, 1.0e11f);
+        CHECK(bm_geodyn_subduction_params_check(&sb) == BM_ERR_RANGE);
+
+        bm_geodyn_subduction_params sb2 = bm_geodyn_subduction_params_default(8u, 8u, 2u, 5000.0f, 5000.0f, 1.0e11f);
+        sb2.shear_tau = 1.0e35f; sb2.v_slab = 1.0e10f;
+        CHECK(bm_geodyn_subduction_params_check(&sb2) == BM_ERR_RANGE);
+
+        bm_geodyn_gia_params gp = bm_geodyn_gia_params_default(8u, 8u, 2u, 1.0e-22f, 1.0e6f, 1.0e10f);
+        CHECK(bm_geodyn_gia_params_check(&gp) == BM_ERR_RANGE);
+    }
+
+    // 2. Stokes extreme viscosity contrast (1e-18 vs 1e18 -> min-scale harm4/inv_s)
+    //    and diagonal overflow detection (eta = 1e35f with small hx -> BM_ERR_NONFINITE)
+    {
+        uint32_t N = 8u, n = N * N;
+        float eta[64], fx[64], fy[64], ux[72], uy[72], pr[64], ssum[8];
+        for (uint32_t j = 0u; j < N; j++) {
+            for (uint32_t i = 0u; i < N; i++) {
+                eta[j * N + i] = (i < 4u) ? 1.0e-18f : 1.0e18f;
+                fx[j * N + i] = 0.0f;
+                fy[j * N + i] = -1.0e-15f;
+            }
+        }
+        bm_geodyn_stokes_params sp = bm_geodyn_stokes_params_default(N, N, 1u, 4u);
+        CHECK(bm_cpu_geodyn_stokes_f32(eta, fx, fy, NULL, NULL, ux, uy, NULL, pr, NULL, ssum, &sp, NULL) == BM_OK);
+        for (uint32_t i = 0u; i < 8u; i++) CHECK(isfinite(ssum[i]));
+
+        for (uint32_t i = 0u; i < n; i++) eta[i] = 1.0e35f;
+        sp.lx = 1.0e-4f; sp.ly = 1.0e-4f;
+        CHECK(bm_cpu_geodyn_stokes_f32(eta, fx, fy, NULL, NULL, ux, uy, NULL, pr, NULL, ssum, &sp, NULL) == BM_ERR_NONFINITE);
+    }
+
+    // 3. Flexure pure Airy (d_const = 0) with lam^2 == +Inf (c0^2 finite, 0 * +Inf must NOT become NaN)
+    {
+        float q[64], w[64], mom[192], str[64], fsum[8];
+        for (int i = 0; i < 64; i++) q[i] = 1.0e5f;
+        bm_geodyn_flexure_params fp = bm_geodyn_flexure_params_default(8u, 8u, 8u, 5.0e-10f, 5.0e-10f);
+        fp.d_const = 0.0f;
+        fp.flags = BM_GEODYN_FLEX_FLAG_SPECTRAL;
+        CHECK(bm_cpu_geodyn_flexure_f32(q, NULL, w, mom, str, fsum, &fp, NULL) == BM_OK);
+        for (int i = 0; i < 64; i++) CHECK(isfinite(w[i]));
+        for (int i = 0; i < 8; i++) CHECK(isfinite(fsum[i]));
+    }
+
+    // 4. Viscoelastic overflow-free Burgers Prony (rm*rmk > FLT_MAX) & extreme V_init/V0 R&S log ratio
+    {
+        float cfg[64] = {0}, so[32], mo[32], st[32];
+        for (int b = 0; b < 4; b++) {
+            float *r = cfg + b * 16;
+            r[0] = 1.0e24f; r[1] = 1.0e2f;   // rm = 1e22
+            r[2] = 1.0e24f; r[3] = 1.0e2f;   // rk = 1e22, rmk = 1e22 => rm*rmk = 1e44 > FLT_MAX!
+            r[4] = 1.0e6f;  r[5] = 0.0f;
+            r[6] = 5.0e7f;  r[7] = 0.6f;
+            r[8] = 0.01f;   r[9] = 0.015f;
+            r[10] = 1.0e-20f; // Dc
+            r[11] = 1.0e-25f; // V0
+            r[12] = 1.0e18f;  // V_init => V_init / V0 = 1e43 > FLT_MAX!
+            r[13] = 1.0e-5f;
+        }
+        bm_geodyn_viscoelastic_params vp = bm_geodyn_viscoelastic_params_default(4u, 8u, 1.0e-22f);
+        CHECK(bm_cpu_geodyn_viscoelastic_f32(cfg, NULL, so, mo, NULL, st, &vp, NULL) == BM_OK);
+        for (int i = 0; i < 32; i++) { CHECK(isfinite(so[i])); CHECK(isfinite(mo[i])); CHECK(isfinite(st[i])); }
+    }
+
+    // 5. GIA rigidity_d = 0 with small lx (k^4 == +Inf => 0 * +Inf must NOT become NaN)
+    {
+        float ice[64], up[64], ge[64], rs[64], gsum[8];
+        for (int i = 0; i < 64; i++) ice[i] = 100.0f * sinf((float)i * 0.2f);
+        bm_geodyn_gia_params gp = bm_geodyn_gia_params_default(8u, 8u, 2u, 1.0e-9f, 1.0e-9f, 1.0e5f);
+        gp.rigidity_d = 0.0f;
+        CHECK(bm_cpu_geodyn_gia_f32(ice, NULL, NULL, up, ge, rs, NULL, NULL, gsum, &gp, NULL) == BM_OK);
+        for (int i = 0; i < 64; i++) CHECK(isfinite(up[i]) && isfinite(ge[i]) && isfinite(rs[i]));
+        for (int i = 0; i < 8; i++) CHECK(isfinite(gsum[i]));
+    }
+}
+
 static void test_extreme_scales_and_cpu_tsan(void)
 {
     printf("[test_geodyn] extreme scales & 4-thread CPU TSan stress...\n");
@@ -1938,6 +2027,80 @@ static void test_hw_tsan_concurrency(id<MTLDevice> dev, id<MTLCommandQueue> q)
     bm_gpu_geodyn_free(ctx);
 }
 
+static void test_hw_audit_hardening(id<MTLDevice> dev, id<MTLCommandQueue> q)
+{
+    printf("[geodyn_hw] GPU audit hardening (min-scale harm4, Airy/GIA 0*Inf, Burgers/RS log, diag overflow)...\n");
+    bm_gpu_geodyn *c_gpu = NULL;
+    CHECK(bm_gpu_geodyn_create((__bridge void *)dev, (__bridge void *)q, BM_GEODYN_GPU, &c_gpu, NULL, 0u) == BM_OK);
+    bm_geodyn_buf zbuf = {NULL, 0u};
+
+    // 1. Stokes GPU extreme contrast (1e-18 vs 1e18) & diagonal overflow detection
+    {
+        uint32_t N = 8u, n = N * N;
+        id<MTLBuffer> be = mk_shared(dev, n * 4u), bx = mk_shared(dev, n * 4u), by = mk_shared(dev, n * 4u);
+        id<MTLBuffer> bu = mk_shared(dev, 72 * 4u), bv = mk_shared(dev, 72 * 4u), bp = mk_shared(dev, n * 4u), bs = mk_shared(dev, 32u);
+        for (uint32_t j = 0u; j < N; j++) {
+            for (uint32_t i = 0u; i < N; i++) {
+                ((float *)be.contents)[j * N + i] = (i < 4u) ? 1.0e-18f : 1.0e18f;
+                ((float *)bx.contents)[j * N + i] = 0.0f;
+                ((float *)by.contents)[j * N + i] = -1.0e-15f;
+            }
+        }
+        bm_geodyn_stokes_params sp = bm_geodyn_stokes_params_default(N, N, 1u, 4u);
+        CHECK(bm_gpu_geodyn_stokes_f32(c_gpu, gbuf(be,0), gbuf(bx,0), gbuf(by,0), zbuf, zbuf,
+                                       gbuf(bu,0), gbuf(bv,0), zbuf, gbuf(bp,0), zbuf, gbuf(bs,0), &sp, NULL) == BM_OK);
+        for (uint32_t i = 0u; i < 8u; i++) CHECK(isfinite(((float *)bs.contents)[i]));
+
+        for (uint32_t i = 0u; i < n; i++) ((float *)be.contents)[i] = 1.0e35f;
+        sp.lx = 1.0e-4f; sp.ly = 1.0e-4f;
+        CHECK(bm_gpu_geodyn_stokes_f32(c_gpu, gbuf(be,0), gbuf(bx,0), gbuf(by,0), zbuf, zbuf,
+                                       gbuf(bu,0), gbuf(bv,0), zbuf, gbuf(bp,0), zbuf, gbuf(bs,0), &sp, NULL) == BM_ERR_NONFINITE);
+    }
+
+    // 2. Flexure GPU Airy d_const = 0 with lam^2 == +Inf (0 * +Inf guard)
+    {
+        id<MTLBuffer> bq = mk_shared(dev, 64 * 4u), bw = mk_shared(dev, 64 * 4u), bfs = mk_shared(dev, 32u);
+        for (int i = 0; i < 64; i++) ((float *)bq.contents)[i] = 1.0e5f;
+        bm_geodyn_flexure_params fp = bm_geodyn_flexure_params_default(8u, 8u, 8u, 5.0e-10f, 5.0e-10f);
+        fp.d_const = 0.0f; fp.flags = BM_GEODYN_FLEX_FLAG_SPECTRAL;
+        CHECK(bm_gpu_geodyn_flexure_f32(c_gpu, gbuf(bq,0), zbuf, gbuf(bw,0), zbuf, zbuf, gbuf(bfs,0), &fp, NULL) == BM_OK);
+        for (int i = 0; i < 64; i++) CHECK(isfinite(((float *)bw.contents)[i]));
+        for (int i = 0; i < 8; i++) CHECK(isfinite(((float *)bfs.contents)[i]));
+    }
+
+    // 3. Viscoelastic GPU overflow-free Burgers Prony & extreme V_init/V0 R&S log ratio
+    {
+        id<MTLBuffer> bc = mk_shared(dev, 64 * 4u), bso = mk_shared(dev, 32 * 4u), bmo = mk_shared(dev, 32 * 4u), bst = mk_shared(dev, 32 * 4u);
+        memset(bc.contents, 0, 64 * 4u);
+        for (int b = 0; b < 4; b++) {
+            float *r = (float *)bc.contents + b * 16;
+            r[0] = 1.0e24f; r[1] = 1.0e2f; r[2] = 1.0e24f; r[3] = 1.0e2f;
+            r[4] = 1.0e6f; r[6] = 5.0e7f; r[7] = 0.6f; r[8] = 0.01f; r[9] = 0.015f;
+            r[10] = 1.0e-20f; r[11] = 1.0e-25f; r[12] = 1.0e18f; r[13] = 1.0e-5f;
+        }
+        bm_geodyn_viscoelastic_params vp = bm_geodyn_viscoelastic_params_default(4u, 8u, 1.0e-22f);
+        CHECK(bm_gpu_geodyn_viscoelastic_f32(c_gpu, gbuf(bc,0), zbuf, gbuf(bso,0), gbuf(bmo,0), zbuf, gbuf(bst,0), &vp, NULL) == BM_OK);
+        for (int i = 0; i < 32; i++) {
+            CHECK(isfinite(((float *)bso.contents)[i]));
+            CHECK(isfinite(((float *)bmo.contents)[i]));
+            CHECK(isfinite(((float *)bst.contents)[i]));
+        }
+    }
+
+    // 4. GIA GPU rigidity_d = 0 with small lx (0 * +Inf guard)
+    {
+        id<MTLBuffer> bi = mk_shared(dev, 64 * 4u), bu = mk_shared(dev, 64 * 4u), bg = mk_shared(dev, 64 * 4u), br = mk_shared(dev, 64 * 4u), bgs = mk_shared(dev, 32u);
+        for (int i = 0; i < 64; i++) ((float *)bi.contents)[i] = 100.0f * sinf((float)i * 0.2f);
+        bm_geodyn_gia_params gp = bm_geodyn_gia_params_default(8u, 8u, 2u, 1.0e-9f, 1.0e-9f, 1.0e5f);
+        gp.rigidity_d = 0.0f;
+        CHECK(bm_gpu_geodyn_gia_f32(c_gpu, gbuf(bi,0), zbuf, zbuf, gbuf(bu,0), gbuf(bg,0), gbuf(br,0), zbuf, zbuf, gbuf(bgs,0), &gp, NULL) == BM_OK);
+        for (int i = 0; i < 64; i++) CHECK(isfinite(((float *)bu.contents)[i]) && isfinite(((float *)bg.contents)[i]) && isfinite(((float *)br.contents)[i]));
+        for (int i = 0; i < 8; i++) CHECK(isfinite(((float *)bgs.contents)[i]));
+    }
+
+    bm_gpu_geodyn_free(c_gpu);
+}
+
 static void run_hw_tests(void)
 {
     @autoreleasepool {
@@ -1953,6 +2116,7 @@ static void run_hw_tests(void)
         test_hw_private_matrix(dev, q);
         test_hw_single_cb_chaining_and_guards(dev, q);
         test_hw_hetero_splits_and_recal(dev, q);
+        test_hw_audit_hardening(dev, q);
         test_hw_tsan_concurrency(dev, q);
     }
 }
@@ -1969,6 +2133,7 @@ int main(int argc, char **argv)
         test_subduction_physics();
         test_viscoelastic_physics();
         test_gia_physics();
+        test_cpu_audit_hardening();
         test_extreme_scales_and_cpu_tsan();
     }
     if (g_failures != 0) {
