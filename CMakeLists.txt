@@ -446,6 +446,7 @@ set(BM_SOURCES
   tools/bm/vs_econ.m
   tools/bm/vs_biomed.m
   tools/bm/vs_geodyn.m
+  tools/bm/vs_mech.m
 )
 
 # Streaming-mode code needs the M4's SME2. -mcpu=apple-m4 enables it only

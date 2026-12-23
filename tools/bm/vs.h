@@ -1230,4 +1230,15 @@ bm_status vs_biomed_prepare(const vs_request *request, vs_pair *pair,
 bm_status vs_geodyn_prepare(const vs_request *request, vs_pair *pair,
                             char *message, size_t message_size);
 
+// Whole-machine baremetal computational structural mechanics engine cases
+// (HETERO batched 3D Timoshenko space-frames, single-CB GPU Mindlin-Reissner
+// MITC4 plate bending PCG, HETERO batched nonlinear seismic HHT-alpha +
+// Bouc-Wen hysteresis, HETERO batched structural linear/geometric buckling
+// eigenanalysis, single-CB GPU 2D SIMP minimum-compliance topology
+// optimization, and HETERO batched Nigam-Jennings seismic response spectra +
+// Der Kiureghian CQC/SRSS) raced head to head against Apple MPSGraph
+// (ex1/ex0/l1/l0 + .ev), Accelerate ($NEWLAPACK sposv_/ssygv_, vForce, vDSP),
+// and zero-malloc 10-core GCD.
+bm_status vs_mech_prepare(const vs_request *request, vs_pair *pair,
+                          char *message, size_t message_size);
 #endif

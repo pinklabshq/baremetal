@@ -4550,6 +4550,44 @@ static const vs_case cases[] = {
      "Accelerate vDSP_fft2d + 10-core GCD, and zero-malloc 10-core GCD GIA",
      "bm_gpu_geodyn_gia_f32 (single-CB Metal packed 2D FFT + SLE)",
      GEODYN_GIA_SIZES, "64x64x8", vs_geodyn_prepare},
+    // Whole-machine baremetal computational structural mechanics engine
+    // (3D Timoshenko space-frames, Mindlin-Reissner MITC4 plates, nonlinear
+    // seismic HHT-alpha + Bouc-Wen hysteresis, geometric buckling
+    // eigenanalysis, SIMP topology optimization, and Nigam-Jennings response
+    // spectra + Der Kiureghian CQC/SRSS) raced head to head against Apple
+    // MPSGraph (ex1/ex0/l1/l0 + .ev), Accelerate ($NEWLAPACK sposv_/ssygv_,
+    // vForce, vDSP), and zero-malloc 10-core GCD.
+    {"mech.hetero.frame3d.f32",
+     "fastest passing of Accelerate $NEWLAPACK sposv_ + 10-core GCD and "
+     "zero-malloc 10-core GCD 3D Timoshenko space-frame",
+     "bm_gpu_mech_frame3d_f32 (HETERO Metal banded SRAM + 10c NEON)",
+     "256x16 512x16 512x24 1024x24", "64x8", vs_mech_prepare},
+    {"gpu.mech.plate.f32",
+     "fastest passing of Apple MPSGraph (ex1/ex0/l1/l0 + .ev), Accelerate "
+     "vDSP + 10-core GCD, and zero-malloc 10-core GCD",
+     "bm_gpu_mech_plate_f32 (single-CB Metal 16x16 halo MITC4 PCG)",
+     "128x128x64 256x256x64 512x512x64 512x512x128", "32x32x16",
+     vs_mech_prepare},
+    {"mech.hetero.seismic.f32",
+     "fastest passing of Accelerate vForce + 10-core GCD and zero-malloc "
+     "10-core GCD HHT-alpha + Bouc-Wen seismic",
+     "bm_gpu_mech_seismic_f32 (HETERO Metal register Thomas + 10c NEON)",
+     "2048x512 4096x512 4096x1024 8192x1024", "256x128", vs_mech_prepare},
+    {"mech.hetero.buckling.f32",
+     "fastest passing of Accelerate $NEWLAPACK ssygv_ + 10-core GCD and "
+     "zero-malloc 10-core GCD generalized buckling",
+     "bm_gpu_mech_buckling_f32 (HETERO Metal sg32 df2 QR + 10c NEON)",
+     "512x24 1024x24 1024x32 2048x32", "128x16", vs_mech_prepare},
+    {"gpu.mech.topopt.f32",
+     "fastest passing of Apple MPSGraph (ex1/ex0/l1/l0 + .ev), Accelerate "
+     "vDSP + 10-core GCD, and zero-malloc 10-core GCD",
+     "bm_gpu_mech_topopt_f32 (single-CB Metal Q4 PCG + 16-way OC SIMP)",
+     "128x64x16 256x128x16 384x192x16 512x256x16", "64x32x4", vs_mech_prepare},
+    {"mech.hetero.resp_spec.f32",
+     "fastest passing of Apple MPSGraph (ex1/ex0/l1/l0 + .ev), Accelerate "
+     "vForce + 10-core GCD, and zero-malloc 10-core GCD",
+     "bm_gpu_mech_resp_spec_f32 (HETERO Metal SRAM NJ + 10c NEON4)",
+     "512x128 1024x128 1024x256 2048x256", "128x64", vs_mech_prepare},
 };
 
 #define CASE_COUNT (sizeof cases / sizeof cases[0])
