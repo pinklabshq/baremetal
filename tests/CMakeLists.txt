@@ -343,7 +343,8 @@ if(NOT CMAKE_C_FLAGS MATCHES "-fsanitize" AND NOT BM_SANITIZE)
             $<TARGET_FILE:test_mat> $<TARGET_FILE:test_gnss>
             $<TARGET_FILE:test_pgm> $<TARGET_FILE:test_porous>
             $<TARGET_FILE:test_semi> $<TARGET_FILE:test_acoustics>
-            $<TARGET_FILE:test_nuclear> $<TARGET_FILE:test_aero>)
+            $<TARGET_FILE:test_nuclear> $<TARGET_FILE:test_aero>
+            $<TARGET_FILE:test_gr>)
   set_tests_properties(sme_streaming_only PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 # The listings under tests/sme say the check itself works: it must reject SVE
@@ -2817,3 +2818,30 @@ target_link_libraries(test_aero PRIVATE
   "-framework Foundation")
 add_test(NAME aero_hw COMMAND test_aero hw)
 set_tests_properties(aero_hw PROPERTIES LABELS hw TIMEOUT 600)
+
+# test_gr verifies the whole-machine baremetal numerical relativity engine:
+# strict NONFINITE > RANGE > ARG validation, exact Kerr ISCO + Schwarzschild
+# photon-sphere critical impact parameter + Einstein deflection + conserved
+# invariants (H, L_z, Q) + Novikov-Thorne disk imaging, exact flat Minkowski +
+# det/tr invariance + linearized c=1 TT GW propagation + O(dx^4) Apples-with-
+# Apples gauge-wave constraint convergence for 3+1 BSSNOK, exact Peters-Mathews
+# 0PN quadrupole chirp + chirp-mass scaling + energy balance + 3.5PN spinning
+# TaylorT4 waveforms, Parseval normalization + exact optimal SNR/sample +
+# Allen chi^2 signal vs glitch discrimination for matched filtering, exact
+# Schwarzschild interior + Buchdahl bound + polytropic n=1 radius & tidal Love
+# k_2 for TOV, exact W=50 C2P invertibility + baryon mass conservation +
+# relativistic Sod shock tube for Valencia GRHD, and 4-thread CPU TSan stress
+# (non-hw). gr_hw covers CPU/GPU/HETERO/AUTO parity across all six engines and
+# all three matched-filter FFT tiers, 4-mode MTLStorageModePrivate with
+# NONFINITE > RANGE priority, single-CB chaining of all six _encode APIs at
+# off=4 between 0xA5 guard canaries plus pre-encoder atomicity and 10 in-flight
+# CBs, extreme 0.01/0.50/0.99 HETERO splits + 66-call info==NULL recalibration,
+# and 4-caller shared-handle GPU/HETERO TSan stress.
+bm_add_test(test_gr SOURCES test_gr.m)
+target_compile_options(test_gr PRIVATE
+  $<$<COMPILE_LANGUAGE:OBJC>:-fobjc-arc>)
+target_link_libraries(test_gr PRIVATE
+  "-framework Metal"
+  "-framework Foundation")
+add_test(NAME gr_hw COMMAND test_gr hw)
+set_tests_properties(gr_hw PROPERTIES LABELS hw TIMEOUT 600)
