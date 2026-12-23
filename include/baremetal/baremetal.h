@@ -129,5 +129,6 @@
 #include <baremetal/mech.h>
 #include <baremetal/mag.h>
 #include <baremetal/hydro.h>
+#include <baremetal/photonics.h>
 
 #endif
