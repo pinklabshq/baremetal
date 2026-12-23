@@ -2316,18 +2316,37 @@ static void pbpk_range_worker(void *ctx, uint32_t tid)
 
             for (int c = 0; c < 9; c++) {
                 y1[c] = y[c] + k1v[c];
-                if (y1[c] < 0.0) y1[c] = 0.0;
             }
             pbpk_rhs_d(&pt, y1, f1);
             for (int c = 0; c < 9; c++) r2[c] = dt * f1[c] - 2.0 * k1v[c];
             pbpk_solve_ros_d(&pt, gh, cl_liv_eff, r2, k2v);
 
+            double y_try[9];
+            int need_be = 0;
             for (int c = 0; c < 9; c++) {
-                y[c] += 1.5 * k1v[c] + 0.5 * k2v[c];
-                if (y[c] < 0.0 && y[c] > -1e-12 * (a_dosed + 1.0)) {
-                    y[c] = 0.0;
-                } else if (y[c] < 0.0) {
-                    y[c] = 0.0;
+                y_try[c] = y[c] + 1.5 * k1v[c] + 0.5 * k2v[c];
+                if (y_try[c] < -1e-12 * (a_dosed + 1.0)) need_be = 1;
+            }
+            if (!need_be) {
+                for (int c = 0; c < 9; c++) {
+                    y[c] = y_try[c] > 0.0 ? y_try[c] : 0.0;
+                }
+            } else {
+                // Mass-conserving M-matrix implicit Euler (2 half-steps):
+                // guarantees y >= 0 and exact mass conservation for any dt.
+                double hs = 0.5 * dt;
+                for (int sub = 0; sub < 2; sub++) {
+                    double cl_cur = y[3] / pt.vk_liv;
+                    double cl_p = cl_cur > 0.0 ? cl_cur : 0.0;
+                    double cl_sec = pt.cl_lin + pt.vmax / (pt.km + cl_p);
+                    double fs[9], rs[9], dys[9];
+                    pbpk_rhs_d(&pt, y, fs);
+                    for (int c = 0; c < 9; c++) rs[c] = hs * fs[c];
+                    pbpk_solve_ros_d(&pt, hs, cl_sec, rs, dys);
+                    for (int c = 0; c < 9; c++) {
+                        y[c] += dys[c];
+                        if (y[c] < 0.0) y[c] = 0.0;
+                    }
                 }
             }
             a_dosed += pt.iv_rate * dt;
@@ -2727,13 +2746,17 @@ static void muscle_range_worker(void *ctx, uint32_t tid)
         if (s_a > 0.0) {
             double at[BM_BIOMED_MAX_DOFS][BM_BIOMED_MAX_MUSCLES];
             double tau_h[BM_BIOMED_MAX_DOFS];
-            double tau_nrm = 0.0;
+            double tau_nrm = 0.0, tau_raw2 = 0.0;
             for (uint32_t d = 0u; d < D; d++) {
                 tau_h[d] = tau_net[d] / s_a;
                 tau_nrm += tau_h[d] * tau_h[d];
+                tau_raw2 += (double)tau[d] * (double)tau[d];
                 for (uint32_t m = 0u; m < M; m++) at[d][m] = amat[d][m] / s_a;
             }
             tau_nrm = sqrt(tau_nrm);
+            double g_stop = (0.1 * tol * (1.0 + sqrt(tau_raw2))) / s_a;
+            double g_min = 1e-12 * (1.0 + tau_nrm);
+            if (g_stop < g_min) g_stop = g_min;
             double eps_reg = ((double)p->reserve_reg * s_w) / (s_a * s_a);
             double lam[BM_BIOMED_MAX_DOFS];
             memset(lam, 0, sizeof lam);
@@ -2755,21 +2778,13 @@ static void muscle_range_worker(void *ctx, uint32_t tid)
                 double gnrm = 0.0;
                 for (uint32_t d = 0u; d < D; d++) gnrm += g[d] * g[d];
                 gnrm = sqrt(gnrm);
-                if (gnrm <= tol * (1.0 + tau_nrm)) break;
+                if (gnrm <= g_stop) break;
 
                 double h[BM_BIOMED_MAX_DOFS][BM_BIOMED_MAX_DOFS];
                 memset(h, 0, sizeof h);
                 uint32_t n_free = 0u;
                 for (uint32_t m = 0u; m < M; m++) {
                     int is_free = (it == 0u) || (z[m] > 0.0 && z[m] < wt[m]);
-                    if (!is_free) {
-                        double dir = 0.0;
-                        for (uint32_t d = 0u; d < D; d++) dir -= at[d][m] * g[d];
-                        if ((z[m] <= 0.0 && dir > 0.0) ||
-                            (z[m] >= wt[m] && dir < 0.0)) {
-                            is_free = 1;
-                        }
-                    }
                     if (is_free) {
                         n_free++;
                         double iw = 1.0 / wt[m];
@@ -2781,23 +2796,40 @@ static void muscle_range_worker(void *ctx, uint32_t tid)
                         }
                     }
                 }
-                if (n_free == 0u) break;
-                double tr_h = 0.0;
-                for (uint32_t d = 0u; d < D; d++) {
-                    h[d][d] += eps_reg;
-                    tr_h += h[d][d];
+                if (n_free == 0u) {
+                    for (uint32_t m = 0u; m < M; m++) {
+                        double dir = 0.0;
+                        for (uint32_t d = 0u; d < D; d++) dir -= at[d][m] * g[d];
+                        if ((z[m] <= 0.0 && dir > 0.0) ||
+                            (z[m] >= wt[m] && dir < 0.0)) {
+                            n_free++;
+                            double iw = 1.0 / wt[m];
+                            for (uint32_t r = 0u; r < D; r++) {
+                                double ar = at[r][m] * iw;
+                                for (uint32_t c = 0u; c <= r; c++) {
+                                    h[r][c] += ar * at[c][m];
+                                }
+                            }
+                        }
+                    }
                 }
                 double neg_g[BM_BIOMED_MAX_DOFS], step[BM_BIOMED_MAX_DOFS];
                 for (uint32_t d = 0u; d < D; d++) neg_g[d] = -g[d];
-
-                double reg = 1e-11 * (tr_h / (double)D + 1e-6);
                 int solved = 0;
-                for (int tries = 0; tries < 10; tries++) {
-                    if (chol_solve_spd_d(D, h, reg, neg_g, step)) {
-                        solved = 1;
-                        break;
+                if (n_free > 0u) {
+                    double tr_h = 0.0;
+                    for (uint32_t d = 0u; d < D; d++) {
+                        h[d][d] += eps_reg;
+                        tr_h += h[d][d];
                     }
-                    reg = reg > 1e-12 ? reg * 100.0 : 1e-8;
+                    double reg = 1e-11 * (tr_h / (double)D + 1e-6);
+                    for (int tries = 0; tries < 10; tries++) {
+                        if (chol_solve_spd_d(D, h, reg, neg_g, step)) {
+                            solved = 1;
+                            break;
+                        }
+                        reg = reg > 1e-12 ? reg * 100.0 : 1e-8;
+                    }
                 }
                 if (!solved) {
                     for (uint32_t d = 0u; d < D; d++) step[d] = -g[d];
@@ -2813,7 +2845,7 @@ static void muscle_range_worker(void *ctx, uint32_t tid)
                 double phi0 = muscle_dual_phi_d(M, D, at, wt, tau_h, lam, eps_reg);
                 double alpha = 1.0;
                 double lam_try[BM_BIOMED_MAX_DOFS];
-                for (int ls = 0; ls < 12; ls++) {
+                for (int ls = 0; ls < 20; ls++) {
                     for (uint32_t d = 0u; d < D; d++) {
                         lam_try[d] = lam[d] + alpha * step[d];
                     }
