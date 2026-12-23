@@ -120,5 +120,6 @@
 #include <baremetal/semi.h>
 #include <baremetal/acoustics.h>
 #include <baremetal/nuclear.h>
+#include <baremetal/aero.h>
 
 #endif

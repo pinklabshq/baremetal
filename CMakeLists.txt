@@ -287,6 +287,7 @@ set(BAREMETAL_SOURCES
   src/gpu_acoustics.m
   src/cpu_nuclear.c
   src/gpu_nuclear.m
+  src/cpu_aero.c
 )
 
 # One line per tool source file. Each subcommand adds its own cmd_<name>.c.
