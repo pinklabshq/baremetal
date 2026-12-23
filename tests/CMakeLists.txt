@@ -347,7 +347,7 @@ if(NOT CMAKE_C_FLAGS MATCHES "-fsanitize" AND NOT BM_SANITIZE)
             $<TARGET_FILE:test_gr> $<TARGET_FILE:test_battery>
             $<TARGET_FILE:test_econ> $<TARGET_FILE:test_biomed>
             $<TARGET_FILE:test_geodyn> $<TARGET_FILE:test_mech>
-            $<TARGET_FILE:test_mag> $<TARGET_FILE:test_hydro>)
+            $<TARGET_FILE:test_mag> $<TARGET_FILE:test_hydro> $<TARGET_FILE:test_photonics>)
   set_tests_properties(sme_streaming_only PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 # The listings under tests/sme say the check itself works: it must reject SVE
@@ -3028,3 +3028,31 @@ target_link_libraries(test_hydro PRIVATE
   "-framework Foundation")
 add_test(NAME hydro_hw COMMAND test_hydro hw)
 set_tests_properties(hydro_hw PROPERTIES LABELS hw TIMEOUT 600)
+# test_photonics verifies the whole-machine integrated photonics engine across
+# all six pillars: strict NONFINITE > RANGE > ARG and overlap validation; exact
+# Fresnel/Brewster/TIR/Fabry-Perot/Quarter-Wave DBR/Redheffer overflow-free TMM
+# with analytical group delay; TE/TM slab transcendental characteristic roots,
+# cutoff, Rayleigh quotients, and orthonormality for FDFD eigenmodes; exact
+# Gaussian beam diffraction waist, 1D Gouy phase, power conservation, and
+# tilted-beam Pade(1,1) vs paraxial accuracy for BPM; bright soliton sech
+# preservation, dispersion broadening, SPM phase, Parseval energy, and RK4/Raman
+# GNLSE; empty-lattice dispersion, 1D quarter-wave bandgap, Bloch periodicity,
+# dielectric scaling, and complex Hermitian orthonormality for PWE; microring
+# Lorentzian/critical-coupling-null/FSR/Finesse, Clements MZI exact unitarity,
+# and Kerr optical bistability steady-state hysteresis for TCMT circuits; plus
+# 1T == 10T parity and 4-thread CPU TSan stress (non-hw). photonics_hw covers
+# 1T/10T/CPU/GPU/HETERO/AUTO parity across all kernel tiers, check_range before
+# CPU dispatch, 4-mode MTLStorageModePrivate matrices with NONFINITE > RANGE
+# (info == NULL), single-CB chaining of all six _encode APIs at off4=4u between
+# 0xA5 guard canaries plus pre-encoder atomicity and 10 concurrent in-flight
+# CBs, extreme 0.01/0.50/0.99 HETERO splits + B=1 fallback + 66-call steady
+# info == NULL recalibration, and 4-caller shared-handle GPU/HETERO/_encode/
+# set_split TSan stress.
+bm_add_test(test_photonics SOURCES test_photonics.m)
+target_compile_options(test_photonics PRIVATE
+  $<$<COMPILE_LANGUAGE:OBJC>:-fobjc-arc>)
+target_link_libraries(test_photonics PRIVATE
+  "-framework Metal"
+  "-framework Foundation")
+add_test(NAME photonics_hw COMMAND test_photonics hw)
+set_tests_properties(photonics_hw PROPERTIES LABELS hw TIMEOUT 600)
