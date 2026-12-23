@@ -341,7 +341,7 @@ if(NOT CMAKE_C_FLAGS MATCHES "-fsanitize" AND NOT BM_SANITIZE)
             $<TARGET_FILE:test_ctrl> $<TARGET_FILE:test_neuro>
             $<TARGET_FILE:test_thermo> $<TARGET_FILE:test_stat>
             $<TARGET_FILE:test_mat> $<TARGET_FILE:test_gnss>
-            $<TARGET_FILE:test_pgm>)
+            $<TARGET_FILE:test_pgm> $<TARGET_FILE:test_porous>)
   set_tests_properties(sme_streaming_only PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 # The listings under tests/sme say the check itself works: it must reject SVE
@@ -2679,3 +2679,31 @@ target_link_libraries(test_pgm PRIVATE
   "-framework Foundation")
 add_test(NAME pgm_hw COMMAND test_pgm hw)
 set_tests_properties(pgm_hw PROPERTIES LABELS hw TIMEOUT 600)
+
+# test_porous verifies the whole-machine subsurface reservoir simulation engine:
+# descriptor and data validation with strict NONFINITE > RANGE > ARG priority,
+# 3D TPFA Darcy linear patch + layered harmonic K_eff + SI K=1e-15 + Peaceman
+# radial drawdown proofs, Buckley-Leverett Welge shock + saturation bounds +
+# water volume conservation proofs, Biot Skempton B undrained jump + exact 1D
+# Terzaghi consolidation Fourier series proofs, Warren-Root exponential
+# exchange + mass conservation + zero-transfer + two-slope drawdown proofs,
+# Ogata-Banks analytical solute breakthrough + zero TVD overshoot + Langmuir
+# closed-box mass conservation proofs, exact Linear-Gaussian Posterior Theorem
+# mean/covariance + Peaceman anisotropic r0 + monotonic misfit reduction proofs,
+# 1T == 10T parity, and 4-thread CPU TSan stress (non-hw); porous_hw covers
+# CPU/GPU/HETERO/AUTO parity across all six pillars (including 2D/3D, dual-
+# permeability, nx>1024 fallback, heterogeneous velocity, simdgroup MMA, and
+# Nd>64 Cholesky), strict 4-mode MTLStorageModePrivate matrices with
+# NONFINITE > RANGE priority, single-CB chaining of all six _encode APIs at
+# off4=4u between 0xA5 guard canaries plus pre-encoder atomicity and 10
+# concurrent in-flight CBs, extreme 0.01/0.50/0.99 HETERO splits + unaligned
+# fallbacks + 66-call steady info==NULL recalibration, and 4-caller shared-
+# handle GPU/HETERO TSan stress.
+bm_add_test(test_porous SOURCES test_porous.m)
+target_compile_options(test_porous PRIVATE
+  $<$<COMPILE_LANGUAGE:OBJC>:-fobjc-arc>)
+target_link_libraries(test_porous PRIVATE
+  "-framework Metal"
+  "-framework Foundation")
+add_test(NAME porous_hw COMMAND test_porous hw)
+set_tests_properties(porous_hw PROPERTIES LABELS hw TIMEOUT 600)
