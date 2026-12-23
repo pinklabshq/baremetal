@@ -345,7 +345,7 @@ if(NOT CMAKE_C_FLAGS MATCHES "-fsanitize" AND NOT BM_SANITIZE)
             $<TARGET_FILE:test_semi> $<TARGET_FILE:test_acoustics>
             $<TARGET_FILE:test_nuclear> $<TARGET_FILE:test_aero>
             $<TARGET_FILE:test_gr> $<TARGET_FILE:test_battery>
-            $<TARGET_FILE:test_econ>)
+            $<TARGET_FILE:test_econ> $<TARGET_FILE:test_biomed>)
   set_tests_properties(sme_streaming_only PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 # The listings under tests/sme say the check itself works: it must reject SVE
@@ -2902,3 +2902,31 @@ target_link_libraries(test_econ PRIVATE
   "-framework Foundation")
 add_test(NAME econ_hw COMMAND test_econ hw)
 set_tests_properties(econ_hw PROPERTIES LABELS hw TIMEOUT 600)
+
+# test_biomed verifies the whole-machine baremetal computational biomechanics,
+# cardiac electrophysiology, hemodynamics, HGO soft tissue, PBPK/PD,
+# musculoskeletal, and Pennes bio-heat engine: strict NONFINITE > RANGE > ARG
+# validation, exact cardiac resting equilibrium + anisotropic conduction ratio
+# + monotone activation / APD90, exact quiescent hemodynamics + Moens-Korteweg
+# pulse-wave velocity + steady Windkessel pressure + blood volume balance,
+# exact HGO stress-free reference + SO(3) objectivity + tension-only switch +
+# central finite-difference PK1 & 6x6 tangent verification, exact Bateman oral
+# & IV bolus + Rowland steady-state + mass conservation + non-negativity for
+# PBPK/PD, exact Hill isometric / concentric / eccentric asymptotes + KKT &
+# analytic minimum-norm QP for musculoskeletal dynamics, exact homogeneous
+# steady-state + 3D perfusion-damped Green's function + Arrhenius & CEM43 for
+# bio-heat, and 4-thread CPU TSan stress (non-hw). biomed_hw covers 1T/10T/GPU/
+# HETERO/AUTO parity across all six pillars and optional NULL info parity,
+# 4-mode MTLStorageModePrivate with NONFINITE > RANGE priority and single-thread
+# NaN zero-deadlock, single-CB chaining of all six _encode APIs at off=4
+# between 0xA5 guard canaries plus pre-encoder atomicity and 10 in-flight CBs,
+# extreme 0.01/0.50/0.99 HETERO splits + unaligned fallback + 66-call
+# recalibration, and 4-caller shared-handle GPU/HETERO/_encode TSan stress.
+bm_add_test(test_biomed SOURCES test_biomed.m)
+target_compile_options(test_biomed PRIVATE
+  $<$<COMPILE_LANGUAGE:OBJC>:-fobjc-arc>)
+target_link_libraries(test_biomed PRIVATE
+  "-framework Metal"
+  "-framework Foundation")
+add_test(NAME biomed_hw COMMAND test_biomed hw)
+set_tests_properties(biomed_hw PROPERTIES LABELS hw TIMEOUT 600)
