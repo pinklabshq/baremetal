@@ -347,7 +347,7 @@ if(NOT CMAKE_C_FLAGS MATCHES "-fsanitize" AND NOT BM_SANITIZE)
             $<TARGET_FILE:test_gr> $<TARGET_FILE:test_battery>
             $<TARGET_FILE:test_econ> $<TARGET_FILE:test_biomed>
             $<TARGET_FILE:test_geodyn> $<TARGET_FILE:test_mech>
-            $<TARGET_FILE:test_mag>)
+            $<TARGET_FILE:test_mag> $<TARGET_FILE:test_hydro>)
   set_tests_properties(sme_streaming_only PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 # The listings under tests/sme say the check itself works: it must reject SVE
@@ -3019,3 +3019,12 @@ target_link_libraries(test_mag PRIVATE
   "-framework Foundation")
 add_test(NAME mag_hw COMMAND test_mag hw)
 set_tests_properties(mag_hw PROPERTIES LABELS hw TIMEOUT 600)
+
+bm_add_test(test_hydro SOURCES test_hydro.m)
+target_compile_options(test_hydro PRIVATE
+  $<$<COMPILE_LANGUAGE:OBJC>:-fobjc-arc>)
+target_link_libraries(test_hydro PRIVATE
+  "-framework Metal"
+  "-framework Foundation")
+add_test(NAME hydro_hw COMMAND test_hydro hw)
+set_tests_properties(hydro_hw PROPERTIES LABELS hw TIMEOUT 600)
