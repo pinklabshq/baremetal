@@ -3471,6 +3471,9 @@ typedef struct hyd_hetero_entry {
     double gpu_frac;
     double gpu_rate;
     double cpu_rate;
+    double split_ns;
+    double gpu_solo_ns;
+    double cpu_solo_ns;
     int alone_mode; // 0 = split, 1 = gpu_alone, 2 = cpu_alone
 } hyd_hetero_entry;
 
@@ -3548,8 +3551,11 @@ static double hetero_choose_frac(bm_gpu_hydro *ctx, uint64_t key,
         }
     } else if (call == 3u) {
         // Rate-gated CPU solo probe (cpu_rate >= 0.35*gpu_rate && gpu_frac < 0.70)
-        if (e->gpu_rate > 0.0 && e->cpu_rate >= 0.35 * e->gpu_rate &&
-            e->gpu_frac < 0.70) {
+        if (e->alone_mode == 2) {
+            frac = 0.0;
+            probe = 0;
+        } else if (e->gpu_rate > 0.0 && e->cpu_rate >= 0.35 * e->gpu_rate &&
+                   e->gpu_frac < 0.70) {
             frac = 0.0;
             probe = 2;
         } else {
@@ -3617,18 +3623,54 @@ static void hetero_record(bm_gpu_hydro *ctx, uint64_t key, int probe_kind,
                           (1.0 - HYD_HETERO_RATE_ALPHA) * e->cpu_rate;
         }
     }
+    if (g_items > 0u && c_items > 0u) {
+        double w = (double)(g_ns > c_ns ? g_ns : c_ns);
+        if (e->split_ns <= 0.0 || e->calls <= 2u ||
+            w > e->split_ns * HYD_HETERO_SNAP_RATIO ||
+            e->split_ns > w * HYD_HETERO_SNAP_RATIO) {
+            e->split_ns = w;
+        } else {
+            e->split_ns = HYD_HETERO_RATE_ALPHA * w +
+                          (1.0 - HYD_HETERO_RATE_ALPHA) * e->split_ns;
+        }
+    } else if (g_items > 0u && c_items == 0u && g_ns > 0ull) {
+        double w = (double)g_ns;
+        e->gpu_solo_ns = (e->gpu_solo_ns <= 0.0 || probe_kind == 1)
+                             ? w
+                             : (HYD_HETERO_RATE_ALPHA * w +
+                                (1.0 - HYD_HETERO_RATE_ALPHA) * e->gpu_solo_ns);
+    } else if (c_items > 0u && g_items == 0u && c_ns > 0ull) {
+        double w = (double)c_ns;
+        e->cpu_solo_ns = (e->cpu_solo_ns <= 0.0 || probe_kind == 2)
+                             ? w
+                             : (HYD_HETERO_RATE_ALPHA * w +
+                                (1.0 - HYD_HETERO_RATE_ALPHA) * e->cpu_solo_ns);
+    }
     if (e->gpu_rate > 0.0 && e->cpu_rate > 0.0) {
         double opt = e->gpu_rate / (e->gpu_rate + e->cpu_rate);
         if (opt < HYD_HETERO_MIN_FRAC) opt = HYD_HETERO_MIN_FRAC;
         if (opt > HYD_HETERO_MAX_FRAC) opt = HYD_HETERO_MAX_FRAC;
         if (fabs(opt - e->gpu_frac) > HYD_HETERO_HYSTERESIS) e->gpu_frac = opt;
-        uint32_t tot = g_items + c_items;
-        double t_gpu = (double)tot / e->gpu_rate;
-        double t_cpu = (double)tot / e->cpu_rate;
-        double t_spl = (double)tot / (e->gpu_rate + e->cpu_rate);
-        if (t_gpu <= t_spl * 1.015 && e->gpu_frac > 0.94) e->alone_mode = 1;
-        else if (t_cpu <= t_spl * 1.015 && e->gpu_frac < 0.12) e->alone_mode = 2;
-        else e->alone_mode = 0;
+        int dec = 0;
+        int cpu_wins = (e->cpu_solo_ns > 0.0 && e->split_ns > 0.0 &&
+                        e->cpu_solo_ns <= e->split_ns * 0.98);
+        int gpu_wins = (e->gpu_solo_ns > 0.0 && e->split_ns > 0.0 &&
+                        e->gpu_solo_ns <= e->split_ns * 0.98);
+        if (cpu_wins && gpu_wins) {
+            dec = (e->cpu_solo_ns <= e->gpu_solo_ns) ? 2 : 1;
+        } else if (cpu_wins) {
+            dec = 2;
+        } else if (gpu_wins) {
+            dec = 1;
+        } else {
+            uint32_t tot = g_items + c_items;
+            double t_gpu = (double)tot / e->gpu_rate;
+            double t_cpu = (double)tot / e->cpu_rate;
+            double t_spl = (double)tot / (e->gpu_rate + e->cpu_rate);
+            if (t_gpu <= t_spl * 1.015 && e->gpu_frac > 0.94) dec = 1;
+            else if (t_cpu <= t_spl * 1.015 && e->gpu_frac < 0.12) dec = 2;
+        }
+        e->alone_mode = dec;
     }
     pthread_mutex_unlock(&ctx->cal_lock);
 }
