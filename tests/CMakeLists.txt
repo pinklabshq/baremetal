@@ -344,7 +344,8 @@ if(NOT CMAKE_C_FLAGS MATCHES "-fsanitize" AND NOT BM_SANITIZE)
             $<TARGET_FILE:test_pgm> $<TARGET_FILE:test_porous>
             $<TARGET_FILE:test_semi> $<TARGET_FILE:test_acoustics>
             $<TARGET_FILE:test_nuclear> $<TARGET_FILE:test_aero>
-            $<TARGET_FILE:test_gr> $<TARGET_FILE:test_battery>)
+            $<TARGET_FILE:test_gr> $<TARGET_FILE:test_battery>
+            $<TARGET_FILE:test_econ>)
   set_tests_properties(sme_streaming_only PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 # The listings under tests/sme say the check itself works: it must reject SVE
@@ -2874,3 +2875,30 @@ target_link_libraries(test_battery PRIVATE
   "-framework Foundation")
 add_test(NAME battery_hw COMMAND test_battery hw)
 set_tests_properties(battery_hw PROPERTIES LABELS hw TIMEOUT 600)
+
+# test_econ verifies the whole-machine computational macroeconomics engine:
+# strict NONFINITE > RANGE > ARG validation, Brock-Mirman closed-form VFI +
+# contraction-mapping monotonicity + exact Bellman residual, Carroll EGM exact
+# permanent-income flat consumption + unconstrained Euler residual + borrowing
+# constraint, Aiyagari probability conservation + complete-markets limit +
+# precautionary savings theorem + Young lottery fixed point, DSGE Klein QZ
+# New Keynesian Taylor-Principle boundary + complex 2x2 Schur block reordering
+# + rational-expectations & discrete Lyapunov residuals, Achdou-Moll MFG exact
+# discrete adjoint conservation + M-matrix monotonicity/concavity, Walrasian
+# Walras's Law + degree-0 homogeneity + analytical Cobb-Douglas Perron-
+# Frobenius closed form, 1T == 10T parity, and 4-thread CPU TSan stress
+# (non-hw); econ_hw covers 1T/10T/GPU/HETERO/AUTO parity across both SRAM and
+# general paths for all six pillars, strict check_range before CPU dispatch,
+# 4-mode MTLStorageModePrivate matrices with NONFINITE > RANGE priority and
+# single-thread NaN checks, single-CB chaining of all six _encode APIs at
+# off4=4u between 0xA5 guard canaries plus pre-encoder atomicity and 8
+# concurrent in-flight CBs, extreme 0.01/0.50/0.99 HETERO splits + 66-call
+# steady info==NULL recalibration, and 4-caller shared-handle GPU/HETERO TSan.
+bm_add_test(test_econ SOURCES test_econ.m)
+target_compile_options(test_econ PRIVATE
+  $<$<COMPILE_LANGUAGE:OBJC>:-fobjc-arc>)
+target_link_libraries(test_econ PRIVATE
+  "-framework Metal"
+  "-framework Foundation")
+add_test(NAME econ_hw COMMAND test_econ hw)
+set_tests_properties(econ_hw PROPERTIES LABELS hw TIMEOUT 600)
