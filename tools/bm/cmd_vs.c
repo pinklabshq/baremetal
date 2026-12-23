@@ -709,6 +709,14 @@ typedef struct vs_case {
 #define PGM_GLASSO_SIZES "256x32 512x32 256x64 512x64"
 #define PGM_CAVI_SIZES "4096x64x32 8192x64x32 8192x64x64 16384x64x32"
 #define PGM_CL_SIZES "64x4096x64 128x4096x64 64x4096x128 32x8192x128"
+#define POROUS_DARCY3D_SIZES "64x64x64 96x96x64 128x128x64 128x128x128"
+#define POROUS_IMPES_SIZES "128x128x32 256x256x32 512x512x16 512x512x32"
+#define POROUS_BIOT_SIZES "128x128x16 256x256x16 512x512x8 512x512x16"
+#define POROUS_DUAL_PORO_SIZES "256x256x64 512x256x64 512x512x64 1024x512x64"
+#define POROUS_TRANSPORT_SIZES                                                 \
+    "64x64x64x16 96x96x96x16 128x128x64x16 128x128x128x16"
+#define POROUS_ESMDA_SIZES                                                     \
+    "8x4096x256x64 16x4096x256x64 16x8192x256x64 32x8192x256x64"
 
 // One line per case. A case on another device brings its own prepare.
 static const vs_case cases[] = {
@@ -4141,6 +4149,42 @@ static const vs_case cases[] = {
      "10-core GCD pairwise MI + Chow-Liu MST",
      "bm_gpu_pgm_chow_liu_f32 (HETERO ballot-popcount Metal + 10-core NEON)",
      PGM_CL_SIZES, "8x512x16", vs_pgm_prepare},
+    // Whole-machine baremetal subsurface reservoir simulation and
+    // poromechanics engine (single-CB GPU 3D heterogeneous TPFA Darcy MG-PCG,
+    // single-CB GPU two-phase oil-water IMPES + Buckley-Leverett, single-CB
+    // GPU coupled 2D Biot poroelastic consolidation, HETERO batched Warren-
+    // Root dual-porosity, single-CB GPU 3D TVD reactive transport, and HETERO
+    // batched Peaceman + ES-MDA history matching) raced against Apple MPSGraph
+    // (exL1/exL0/L1/L0 + .ev), Accelerate (vDSP / vForce / $NEWLAPACK / BLAS),
+    // and zero-malloc 10-core GCD baselines.
+    {"gpu.porous.darcy3d.f32",
+     "fastest passing of MPSGraph (exL1/exL0/L1/L0 + .ev), Accelerate vDSP + "
+     "10-core GCD, and zero-malloc 10-core GCD 3D TPFA Darcy MG-PCG",
+     "bm_gpu_porous_darcy3d_f32 (single-CB Metal Galerkin MG-PCG + fluxes)",
+     POROUS_DARCY3D_SIZES, "32x32x32", vs_porous_prepare},
+    {"gpu.porous.impes.f32",
+     "fastest passing of MPSGraph (exL1/exL0/L1/L0 + .ev), Accelerate vForce "
+     "+ 10-core GCD, and zero-malloc 10-core GCD two-phase IMPES",
+     "bm_gpu_porous_impes_f32 (single-CB Metal Corey MG-PCG + Buckley-Leverett)",
+     POROUS_IMPES_SIZES, "64x64x8", vs_porous_prepare},
+    {"gpu.porous.biot.f32",
+     "zero-malloc 10-core GCD coupled 2D Biot staggered-MAC fixed-stress split",
+     "bm_gpu_porous_biot_f32 (single-CB Metal Chebyshev-MG Biot consolidation)",
+     POROUS_BIOT_SIZES, "64x64x4", vs_porous_prepare},
+    {"porous.hetero.dual_poro.f32",
+     "zero-malloc 10-core GCD batched Warren-Root dual-porosity Thomas solver",
+     "bm_gpu_porous_dual_poro_f32 (HETERO Metal SRAM PCR + 10-core NEON4)",
+     POROUS_DUAL_PORO_SIZES, "32x64x16", vs_porous_prepare},
+    {"gpu.porous.transport.f32",
+     "fastest passing of MPSGraph (exL1/exL0/L1/L0 + .ev), Accelerate vForce "
+     "+ 10-core GCD, and zero-malloc 10-core GCD 3D TVD Langmuir ADR",
+     "bm_gpu_porous_transport_f32 (single-CB Metal 2.5D Z-stream TVD ADR)",
+     POROUS_TRANSPORT_SIZES, "32x32x32x4", vs_porous_prepare},
+    {"porous.hetero.esmda.f32",
+     "fastest passing of MPSGraph (exL1/exL0/L1/L0 + .ev), Accelerate "
+     "$NEWLAPACK/BLAS + 10-core GCD, and zero-malloc 10-core GCD ES-MDA",
+     "bm_gpu_porous_esmda_f32 (HETERO Metal MMA+SRAM-Chol + 10-core SME2)",
+     POROUS_ESMDA_SIZES, "4x512x64x16", vs_porous_prepare},
 };
 
 #define CASE_COUNT (sizeof cases / sizeof cases[0])

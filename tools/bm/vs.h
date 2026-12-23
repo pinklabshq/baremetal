@@ -1116,4 +1116,16 @@ bm_status vs_gnss_prepare(const vs_request *request, vs_pair *pair,
 bm_status vs_pgm_prepare(const vs_request *request, vs_pair *pair,
                          char *message, size_t message_size);
 
+// Whole-machine baremetal subsurface reservoir simulation and poromechanics
+// engine cases (single-CB GPU 3D heterogeneous TPFA Darcy elliptic pressure +
+// face flux solve, single-CB GPU two-phase oil-water IMPES + Buckley-Leverett
+// simulator, single-CB GPU coupled 2D Biot poroelastic consolidation, HETERO
+// batched Warren-Root dual-porosity transient solver, single-CB GPU 3D TVD
+// reactive advection-dispersion-sorption plume transport, and HETERO batched
+// Peaceman wellbore + ES-MDA history matching) raced against Apple MPSGraph
+// (exL1/exL0/L1/L0 + .ev), Accelerate (vDSP / vForce / cblas_sgemm /
+// $NEWLAPACK), and zero-malloc 10-core GCD baselines.
+bm_status vs_porous_prepare(const vs_request *request, vs_pair *pair,
+                            char *message, size_t message_size);
+
 #endif
