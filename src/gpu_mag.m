@@ -560,7 +560,11 @@ static NSString *mag_msl_part1(void)
         "    x2 = a2 + t2; x6 = a2 - t2;\n"
         "    x3 = a3 + t3; x7 = a3 - t3;\n"
         "}\n"
-        "// General in-place Stockham TG-SRAM C2C FFT for any power-of-2 N in [2, 1024]\n"
+        "static inline void fft_sync(uint t_stride) {\n"
+        "    if (t_stride <= 32u) simdgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "    else threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "}\n"
+        "// General in-place TG-SRAM C2C FFT for any power-of-2 N in [2, 1024]\n"
         "static inline void fft_c2c_sm(threadgroup float2 *sm, uint base,\n"
         "                              uint N, uint t, uint t_stride,\n"
         "                              device const float2 *tw, bool inv) {\n"
@@ -570,24 +574,10 @@ static NSString *mag_msl_part1(void)
         "            radix2(v0, v1);\n"
         "            sm[base + swz16(0u)] = v0; sm[base + swz16(1u)] = v1;\n"
         "        }\n"
-        "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "        fft_sync(t_stride);\n"
         "        return;\n"
         "    }\n"
         "    uint mask = N - 1u;\n"
-        "    uint M_cur = 1u;\n"
-        "    while (M_cur < N) {\n"
-        "        uint rem = N / M_cur;\n"
-        "        if (rem >= 8u && (rem == 8u || rem == 32u || rem == 128u || rem == 512u)) {\n"
-        "            uint S = rem >> 3u;\n"
-        "            uint nbf = N >> 3u;\n"
-        "            // Use radix-4 + radix-2 when nbf > t_stride to avoid clobbering in-place!\n"
-        "            // Simple Stockham needs a second buffer if multiple loops run, so use\n"
-        "            // bit-reversed Cooley-Tukey in-place! Zero clobbering for ANY t_stride!\n"
-        "            break;\n"
-        "        }\n"
-        "        break;\n"
-        "    }\n"
-        "    // In-place bit-reversal + Cooley-Tukey DIF/DIT (100% safe for any t_stride & N <= 1024)\n"
         "    uint logn = 31u - clz(N);\n"
         "    for (uint i = t; i < N; i += t_stride) {\n"
         "        uint r = reverse_bits(i) >> (32u - logn);\n"
@@ -596,9 +586,8 @@ static NSString *mag_msl_part1(void)
         "            sm[base + swz16(i)] = b; sm[base + swz16(r)] = a;\n"
         "        }\n"
         "    }\n"
-        "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "    fft_sync(t_stride);\n"
         "    uint stage = 0u;\n"
-        "    // First stage: radix-4 if logn >= 2, else radix-2\n"
         "    if ((logn & 1u) != 0u) {\n"
         "        uint nbf = N >> 1u;\n"
         "        for (uint k = t; k < nbf; k += t_stride) {\n"
@@ -607,7 +596,7 @@ static NSString *mag_msl_part1(void)
         "            radix2(v0, v1);\n"
         "            sm[base + swz16(i0)] = v0; sm[base + swz16(i0 + 1u)] = v1;\n"
         "        }\n"
-        "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "        fft_sync(t_stride);\n"
         "        stage = 1u;\n"
         "    }\n"
         "    for (; stage < logn; stage += 2u) {\n"
@@ -634,7 +623,77 @@ static NSString *mag_msl_part1(void)
         "            sm[base + swz16(i0 + 2u * m)] = v1;\n"
         "            sm[base + swz16(i0 + 3u * m)] = v3;\n"
         "        }\n"
-        "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "        fft_sync(t_stride);\n"
+        "    }\n"
+        "}\n"
+        "// 3-component fused TG-SRAM C2C FFT (3x fewer barriers, 3x ALU/barrier!)\n"
+        "static inline void fft_c2c_sm_3x(threadgroup float2 *sm, uint base,\n"
+        "                                 uint N, uint t, uint t_stride,\n"
+        "                                 device const float2 *tw, bool inv) {\n"
+        "    uint b0 = base, b1 = base + N, b2 = base + 2u * N;\n"
+        "    if (N == 2u) {\n"
+        "        if (t == 0u) {\n"
+        "            for (uint c = 0u; c < 3u; c++) {\n"
+        "                uint bc = base + c * N;\n"
+        "                float2 v0 = sm[bc + swz16(0u)], v1 = sm[bc + swz16(1u)];\n"
+        "                radix2(v0, v1);\n"
+        "                sm[bc + swz16(0u)] = v0; sm[bc + swz16(1u)] = v1;\n"
+        "            }\n"
+        "        }\n"
+        "        fft_sync(t_stride);\n"
+        "        return;\n"
+        "    }\n"
+        "    uint mask = N - 1u;\n"
+        "    uint logn = 31u - clz(N);\n"
+        "    for (uint i = t; i < N; i += t_stride) {\n"
+        "        uint r = reverse_bits(i) >> (32u - logn);\n"
+        "        if (i < r) {\n"
+        "            uint si = swz16(i), sr = swz16(r);\n"
+        "            float2 a0 = sm[b0 + si], a1 = sm[b1 + si], a2 = sm[b2 + si];\n"
+        "            sm[b0 + si] = sm[b0 + sr]; sm[b0 + sr] = a0;\n"
+        "            sm[b1 + si] = sm[b1 + sr]; sm[b1 + sr] = a1;\n"
+        "            sm[b2 + si] = sm[b2 + sr]; sm[b2 + sr] = a2;\n"
+        "        }\n"
+        "    }\n"
+        "    fft_sync(t_stride);\n"
+        "    uint stage = 0u;\n"
+        "    if ((logn & 1u) != 0u) {\n"
+        "        uint nbf = N >> 1u;\n"
+        "        for (uint k = t; k < nbf; k += t_stride) {\n"
+        "            uint s0 = swz16(2u * k), s1 = swz16(2u * k + 1u);\n"
+        "            float2 x0 = sm[b0 + s0], x1 = sm[b0 + s1]; radix2(x0, x1); sm[b0 + s0] = x0; sm[b0 + s1] = x1;\n"
+        "            float2 y0 = sm[b1 + s0], y1 = sm[b1 + s1]; radix2(y0, y1); sm[b1 + s0] = y0; sm[b1 + s1] = y1;\n"
+        "            float2 z0 = sm[b2 + s0], z1 = sm[b2 + s1]; radix2(z0, z1); sm[b2 + s0] = z0; sm[b2 + s1] = z1;\n"
+        "        }\n"
+        "        fft_sync(t_stride);\n"
+        "        stage = 1u;\n"
+        "    }\n"
+        "    for (; stage < logn; stage += 2u) {\n"
+        "        uint m = 1u << stage;\n"
+        "        uint step = N >> (stage + 2u);\n"
+        "        uint nbf = N >> 2u;\n"
+        "        for (uint k = t; k < nbf; k += t_stride) {\n"
+        "            uint blk = k >> stage;\n"
+        "            uint j = k & (m - 1u);\n"
+        "            uint i0 = (blk << (stage + 2u)) + j;\n"
+        "            uint s0 = swz16(i0), s1 = swz16(i0 + m);\n"
+        "            uint s2 = swz16(i0 + 2u * m), s3 = swz16(i0 + 3u * m);\n"
+        "            float2 w1, w2, w3;\n"
+        "            if (j > 0u) {\n"
+        "                uint a = j * step;\n"
+        "                w1 = tw[(2u * a) & mask]; w2 = tw[(1u * a) & mask]; w3 = tw[(3u * a) & mask];\n"
+        "            }\n"
+        "            for (uint c = 0u; c < 3u; c++) {\n"
+        "                uint bc = base + c * N;\n"
+        "                float2 v0 = sm[bc + s0], v1 = sm[bc + s1], v2 = sm[bc + s2], v3 = sm[bc + s3];\n"
+        "                if (j > 0u) {\n"
+        "                    v1 = cmul_tw(v1, w1, inv); v2 = cmul_tw(v2, w2, inv); v3 = cmul_tw(v3, w3, inv);\n"
+        "                }\n"
+        "                radix4(v0, v2, v1, v3, inv);\n"
+        "                sm[bc + s0] = v0; sm[bc + s1] = v2; sm[bc + s2] = v1; sm[bc + s3] = v3;\n"
+        "            }\n"
+        "        }\n"
+        "        fft_sync(t_stride);\n"
         "    }\n"
         "}\n"
         "\n"
@@ -1066,26 +1125,35 @@ static NSString *mag_msl_part2(void)
         "    device float2 *xo = c_out + ulong(comp) * spec_n + (ulong(z) * p.py + y) * ulong(p.pxh);\n"
         "    device const float2 *tw_c2c = tw_c2c_all + p.tw_c2c_off;\n"
         "    device const float2 *tw_half = tw_half_all + p.tw_half_off;\n"
+        "    bool nf = false;\n"
         "    if (act) {\n"
         "        for (uint j = t; j < M; j += t_row) {\n"
         "            uint x0 = 2u * j, x1 = x0 + 1u;\n"
         "            float a = (x0 < p.nx) ? m_in[in_ro + x0] : 0.0f;\n"
         "            float b = (x1 < p.nx) ? m_in[in_ro + x1] : 0.0f;\n"
+        "            if (!isfinite(a) || !isfinite(b)) nf = true;\n"
         "            sm[base + swz16(j)] = float2(a, b);\n"
         "        }\n"
         "    } else {\n"
         "        for (uint j = t; j < M; j += t_row) sm[base + swz16(j)] = float2(0.0f);\n"
         "    }\n"
-        "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "    if (nf) mag_set_flag(st, MAG_ST_NONFINITE);\n"
+        "    fft_sync(t_row);\n"
         "    fft_c2c_sm(sm, base, M, t, t_row, tw_c2c, false);\n"
         "    if (act) {\n"
+        "        const bool is2d = (p.pz == 1u);\n"
+        "        ulong ny_u = ulong(p.ny), s2d = ulong(p.pxh) * ny_u;\n"
+        "        device float2 *xo2 = c_out + ulong(comp) * s2d + ulong(y);\n"
         "        if (t == 0u) {\n"
         "            float2 dc = sm[base + swz16(0u)];\n"
-        "            xo[0u] = float2(dc.x + dc.y, 0.0f);\n"
-        "            xo[M]  = float2(dc.x - dc.y, 0.0f);\n"
+        "            float2 v0 = float2(dc.x + dc.y, 0.0f), vm = float2(dc.x - dc.y, 0.0f);\n"
+        "            if (is2d) { xo2[0ul] = v0; xo2[ulong(M) * ny_u] = vm; }\n"
+        "            else { xo[0u] = v0; xo[M] = vm; }\n"
         "            if (mh > 0u) {\n"
         "                float2 zm = sm[base + swz16(mh)];\n"
-        "                xo[mh] = float2(zm.x, -zm.y);\n"
+        "                float2 vh = float2(zm.x, -zm.y);\n"
+        "                if (is2d) xo2[ulong(mh) * ny_u] = vh;\n"
+        "                else xo[mh] = vh;\n"
         "            }\n"
         "        }\n"
         "        for (uint k = 1u + t; k < mh; k += t_row) {\n"
@@ -1094,8 +1162,9 @@ static NSString *mag_msl_part2(void)
         "            float2 e = float2(0.5f * a.x + 0.5f * b.x, 0.5f * a.y - 0.5f * b.y);\n"
         "            float2 o = float2(0.5f * a.y + 0.5f * b.y, 0.5f * b.x - 0.5f * a.x);\n"
         "            float2 w = cmul(tw_half[k], o);\n"
-        "            xo[k] = e + w;\n"
-        "            xo[mk] = float2(e.x - w.x, -(e.y - w.y));\n"
+        "            float2 vk = e + w, vmk = float2(e.x - w.x, -(e.y - w.y));\n"
+        "            if (is2d) { xo2[ulong(k) * ny_u] = vk; xo2[ulong(mk) * ny_u] = vmk; }\n"
+        "            else { xo[k] = vk; xo[mk] = vmk; }\n"
         "        }\n"
         "    }\n"
         "}\n"
@@ -1132,17 +1201,22 @@ static NSString *mag_msl_part2(void)
         "    device const float2 *tw_c2c = tw_c2c_all + p.tw_c2c_off;\n"
         "    device const float2 *tw_half = tw_half_all + p.tw_half_off;\n"
         "    if (act) {\n"
+        "        const bool is2d = (p.pz == 1u);\n"
+        "        ulong ny_u = ulong(p.ny), s2d = ulong(p.pxh) * ny_u;\n"
+        "        device const float2 *xi2 = c_in + ulong(comp) * s2d + ulong(y);\n"
         "        if (t == 0u) {\n"
-        "            float x0 = xi[0u].x, xm = xi[M].x;\n"
+        "            float x0 = is2d ? xi2[0ul].x : xi[0u].x;\n"
+        "            float xm = is2d ? xi2[ulong(M) * ny_u].x : xi[M].x;\n"
         "            sm[base + swz16(0u)] = float2(x0 + xm, x0 - xm);\n"
         "            if (mh > 0u) {\n"
-        "                float2 xh = xi[mh];\n"
+        "                float2 xh = is2d ? xi2[ulong(mh) * ny_u] : xi[mh];\n"
         "                sm[base + swz16(mh)] = float2(2.0f * xh.x, -2.0f * xh.y);\n"
         "            }\n"
         "        }\n"
         "        for (uint k = 1u + t; k < mh; k += t_row) {\n"
         "            uint mk = M - k;\n"
-        "            float2 a = xi[k], b = xi[mk];\n"
+        "            float2 a = is2d ? xi2[ulong(k) * ny_u] : xi[k];\n"
+        "            float2 b = is2d ? xi2[ulong(mk) * ny_u] : xi[mk];\n"
         "            float2 e2 = float2(a.x + b.x, a.y - b.y);\n"
         "            float2 d = float2(a.x - b.x, a.y + b.y);\n"
         "            float2 w = tw_half[k];\n"
@@ -1153,7 +1227,7 @@ static NSString *mag_msl_part2(void)
         "    } else {\n"
         "        for (uint j = t; j < M; j += t_row) sm[base + swz16(j)] = float2(0.0f);\n"
         "    }\n"
-        "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "    fft_sync(t_row);\n"
         "    fft_c2c_sm(sm, base, M, t, t_row, tw_c2c, true);\n"
         "    if (act) {\n"
         "        // R2C pack produces 2*M*z = px*z, so scale_neg_ms = -Ms/(px*py*pz) is exact\n"
@@ -1174,10 +1248,10 @@ static NSString *mag_msl_part2(void)
         "    }\n"
         "}\n"
         "\n"
-        "// 2D Fused Y-FFT + 4-component real Newell tensor multiply + Y-IFFT (zero-padded in TG SRAM!)\n"
+        "// 2D Fused Y-FFT + 4-component coalesced float4 Newell multiply + Y-IFFT\n"
         "kernel void k_demag_col_2d(\n"
         "    device float2 *cbuf [[buffer(0)]],\n"
-        "    device const float *khat [[buffer(1)]],\n"
+        "    device const float4 *khat4 [[buffer(1)]],\n"
         "    device const float2 *tw_c2c_all [[buffer(2)]],\n"
         "    device MagStat *st [[buffer(3)]],\n"
         "    constant MagDemagP &p [[buffer(4)]],\n"
@@ -1192,38 +1266,31 @@ static NSString *mag_msl_part2(void)
         "\n"
         "    uint col = tgid, ny = p.ny, py = p.py, pxh = p.pxh;\n"
         "    if (col >= pxh) return;\n"
-        "    ulong spec_n = ulong(py) * ulong(pxh);\n"
+        "    ulong s2d = ulong(pxh) * ulong(ny);\n"
         "    device const float2 *tw = tw_c2c_all + p.tw_c2c_off;\n"
+        "    device const float4 *kc = khat4 + ulong(col) * ulong(py);\n"
         "    for (uint c = 0u; c < 3u; c++) {\n"
-        "        device float2 *sl = cbuf + ulong(c) * spec_n;\n"
+        "        device float2 *sl = cbuf + ulong(c) * s2d + ulong(col) * ulong(ny);\n"
         "        for (uint y = tid; y < py; y += T) {\n"
-        "            sm[c * py + swz16(y)] = (y < ny) ? sl[ulong(y) * pxh + col] : float2(0.0f);\n"
+        "            sm[c * py + swz16(y)] = (y < ny) ? sl[y] : float2(0.0f);\n"
         "        }\n"
         "    }\n"
-        "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
-        "    fft_c2c_sm(sm, 0u, py, tid, T, tw, false);\n"
-        "    fft_c2c_sm(sm, py, py, tid, T, tw, false);\n"
-        "    fft_c2c_sm(sm, 2u * py, py, tid, T, tw, false);\n"
+        "    fft_sync(T);\n"
+        "    fft_c2c_sm_3x(sm, 0u, py, tid, T, tw, false);\n"
         "    for (uint ky = tid; ky < py; ky += T) {\n"
         "        uint idx = swz16(ky);\n"
-        "        ulong ki = ulong(ky) * pxh + col;\n"
-        "        float nxx = khat[ki];\n"
-        "        float nyy = khat[spec_n + ki];\n"
-        "        float nzz = khat[2ul * spec_n + ki];\n"
-        "        float nxy = khat[3ul * spec_n + ki];\n"
+        "        float4 nk = kc[ky];\n"
         "        float2 mx = sm[idx], my = sm[py + idx], mz = sm[2u * py + idx];\n"
-        "        sm[idx]          = nxx * mx + nxy * my;\n"
-        "        sm[py + idx]     = nxy * mx + nyy * my;\n"
-        "        sm[2u * py + idx]= nzz * mz;\n"
+        "        sm[idx]          = nk.x * mx + nk.w * my;\n"
+        "        sm[py + idx]     = nk.w * mx + nk.y * my;\n"
+        "        sm[2u * py + idx]= nk.z * mz;\n"
         "    }\n"
-        "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
-        "    fft_c2c_sm(sm, 0u, py, tid, T, tw, true);\n"
-        "    fft_c2c_sm(sm, py, py, tid, T, tw, true);\n"
-        "    fft_c2c_sm(sm, 2u * py, py, tid, T, tw, true);\n"
+        "    fft_sync(T);\n"
+        "    fft_c2c_sm_3x(sm, 0u, py, tid, T, tw, true);\n"
         "    for (uint c = 0u; c < 3u; c++) {\n"
-        "        device float2 *sl = cbuf + ulong(c) * spec_n;\n"
+        "        device float2 *sl = cbuf + ulong(c) * s2d + ulong(col) * ulong(ny);\n"
         "        for (uint y = tid; y < ny; y += T) {\n"
-        "            sl[ulong(y) * pxh + col] = sm[c * py + swz16(y)];\n"
+        "            sl[y] = sm[c * py + swz16(y)];\n"
         "        }\n"
         "    }\n"
         "}\n"
@@ -1295,10 +1362,8 @@ static NSString *mag_msl_part2(void)
         "                (act && z < nz) ? cbuf[ulong(c) * spec_c + ulong(z) * plane_c + pen] : float2(0.0f);\n"
         "        }\n"
         "    }\n"
-        "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
-        "    fft_c2c_sm(sm, base + 0u * pz, pz, t, t_pen, tw, false);\n"
-        "    fft_c2c_sm(sm, base + 1u * pz, pz, t, t_pen, tw, false);\n"
-        "    fft_c2c_sm(sm, base + 2u * pz, pz, t, t_pen, tw, false);\n"
+        "    fft_sync(t_pen);\n"
+        "    fft_c2c_sm_3x(sm, base, pz, t, t_pen, tw, false);\n"
         "    if (act) {\n"
         "        for (uint kz = t; kz < pz; kz += t_pen) {\n"
         "            uint idx = swz16(kz);\n"
@@ -1317,10 +1382,8 @@ static NSString *mag_msl_part2(void)
         "            sm[base + 2u * pz + idx]= nxz * mx + nyz * my + nzz * mz;\n"
         "        }\n"
         "    }\n"
-        "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
-        "    fft_c2c_sm(sm, base + 0u * pz, pz, t, t_pen, tw, true);\n"
-        "    fft_c2c_sm(sm, base + 1u * pz, pz, t, t_pen, tw, true);\n"
-        "    fft_c2c_sm(sm, base + 2u * pz, pz, t, t_pen, tw, true);\n"
+        "    fft_sync(t_pen);\n"
+        "    fft_c2c_sm_3x(sm, base, pz, t, t_pen, tw, true);\n"
         "    if (act) {\n"
         "        for (uint c = 0u; c < 3u; c++) {\n"
         "            for (uint z = t; z < nz; z += t_pen) {\n"
@@ -2874,10 +2937,32 @@ static bm_status mag_get_demag_kernel(bm_gpu_mag *ctx,
                                              options:MTLResourceStorageModeShared];
     if (nb == nil) return BM_ERR_MEMORY;
     double trace = 1.0;
-    bm_status st = bm_mag_build_demag_kernel_f32(
-        p->nx, p->ny, p->nz, p->dx, p->dy, p->dz, (float *)nb.contents, &px,
-        &py, &pz, &trace);
-    if (st != BM_OK) return st;
+    if (p->nz == 1u && !(p->nx == 1u && p->ny == 1u && p->nz == 1u)) {
+        size_t spec_n = (size_t)py * pxh;
+        float *tmp_k = (float *)malloc(4u * spec_n * sizeof(float));
+        if (tmp_k == NULL) return BM_ERR_MEMORY;
+        bm_status st = bm_mag_build_demag_kernel_f32(
+            p->nx, p->ny, p->nz, p->dx, p->dy, p->dz, tmp_k, &px, &py, &pz,
+            &trace);
+        if (st != BM_OK) { free(tmp_k); return st; }
+        float *dst4 = (float *)nb.contents;
+        for (uint32_t kx = 0u; kx < pxh; kx++) {
+            for (uint32_t ky = 0u; ky < py; ky++) {
+                size_t si = (size_t)ky * pxh + kx;
+                size_t di = ((size_t)kx * py + ky) * 4u;
+                dst4[di + 0u] = tmp_k[si];
+                dst4[di + 1u] = tmp_k[spec_n + si];
+                dst4[di + 2u] = tmp_k[2u * spec_n + si];
+                dst4[di + 3u] = tmp_k[3u * spec_n + si];
+            }
+        }
+        free(tmp_k);
+    } else {
+        bm_status st = bm_mag_build_demag_kernel_f32(
+            p->nx, p->ny, p->nz, p->dx, p->dy, p->dz, (float *)nb.contents, &px,
+            &py, &pz, &trace);
+        if (st != BM_OK) return st;
+    }
 
     pthread_mutex_lock(&ctx->cal_lock);
     uint32_t slot = ctx->demag_rr++ % MAG_DEMAG_CACHE_SLOTS;
@@ -3259,7 +3344,8 @@ static bm_status encode_llg_core(
     bm_gpu_mag *ctx, id<MTLCommandBuffer> mcb, BmMagScratch *sc,
     bm_mag_buf m_in, bm_mag_buf h_ext_in, bm_mag_buf p_spin_in,
     bm_mag_buf m_out, bm_mag_buf heff_out, bm_mag_buf energy_out,
-    bm_mag_buf summary, const bm_mag_llg_params *params, int want_stats)
+    bm_mag_buf summary, const bm_mag_llg_params *params, int want_stats,
+    int host_init_stat)
 {
     const uint32_t nx = params->nx, ny = params->ny, nz = params->nz;
     const size_t vox = (size_t)nx * ny * nz;
@@ -3322,7 +3408,8 @@ static bm_status encode_llg_core(
     id<MTLBuffer> mb_out = (__bridge id<MTLBuffer>)m_out.buf;
     id<MTLBuffer> p_norm_b = (has_stt && has_p) ? sc->_pv[PV_E] : dummy;
 
-    encode_init_stat(enc, ctx->cache, stat_b);
+    if (host_init_stat) memset(stat_b.contents, 0, sizeof(MagStatHost));
+    else encode_init_stat(enc, ctx->cache, stat_b);
 
     [enc setComputePipelineState:ctx->cache->pso[KP_LLG_INIT]];
     [enc setBuffer:mb_in offset:m_in.off atIndex:0u];
@@ -3438,7 +3525,7 @@ static bm_status encode_demag_core(
     bm_gpu_mag *ctx, id<MTLCommandBuffer> mcb, BmMagScratch *sc,
     bm_mag_buf m_in, bm_mag_buf hd_out, bm_mag_buf energy_out,
     bm_mag_buf summary, const bm_mag_demag_params *params, int want_stats,
-    double *self_trace_out)
+    int host_init_stat, double *self_trace_out)
 {
     const uint32_t nx = params->nx, ny = params->ny, nz = params->nz;
     const size_t vox = (size_t)nx * ny * nz;
@@ -3480,20 +3567,22 @@ static bm_status encode_demag_core(
     id<MTLBuffer> mb_in = (__bridge id<MTLBuffer>)m_in.buf;
     id<MTLBuffer> hb_out = (__bridge id<MTLBuffer>)hd_out.buf;
 
-    encode_init_stat(enc, ctx->cache, stat_b);
+    if (host_init_stat) {
+        memset(stat_b.contents, 0, sizeof(MagStatHost));
+    } else {
+        encode_init_stat(enc, ctx->cache, stat_b);
+    }
 
-    [enc setComputePipelineState:ctx->cache->pso[KP_DEMAG_VAL]];
-    [enc setBuffer:mb_in offset:m_in.off atIndex:0u];
-    [enc setBuffer:khat_buf offset:0u atIndex:1u];
-    [enc setBuffer:hb_out offset:hd_out.off atIndex:2u];
-    [enc setBuffer:stat_b offset:0u atIndex:3u];
-    [enc setBytes:&dp length:sizeof dp atIndex:4u];
-    uint32_t vtgs = div_up((uint32_t)(3u * vox), 256u);
-    if (vtgs > 512u) vtgs = 512u;
-    [enc dispatchThreadgroups:MTLSizeMake(vtgs, 1u, 1u)
-        threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
-
-    if (!is_single) {
+    if (is_single) {
+        [enc setComputePipelineState:ctx->cache->pso[KP_DEMAG_VAL]];
+        [enc setBuffer:mb_in offset:m_in.off atIndex:0u];
+        [enc setBuffer:khat_buf offset:0u atIndex:1u];
+        [enc setBuffer:hb_out offset:hd_out.off atIndex:2u];
+        [enc setBuffer:stat_b offset:0u atIndex:3u];
+        [enc setBytes:&dp length:sizeof dp atIndex:4u];
+        [enc dispatchThreadgroups:MTLSizeMake(1u, 1u, 1u)
+            threadsPerThreadgroup:MTLSizeMake(32u, 1u, 1u)];
+    } else {
         uint32_t r_tg, t_row;
         fft_row_cfg(dp.m, &r_tg, &t_row);
         dp.rows_per_tg = r_tg;
@@ -3518,7 +3607,7 @@ static bm_status encode_demag_core(
         if (pz == 1u) {
             // Pass 2 (2D): Fused Y-FFT + 4-comp Newell multiply + Y-IFFT
             dp.tw_c2c_off = tw_c2c_off_for(py);
-            uint32_t t_col = py <= 128u ? 64u : (py <= 512u ? 128u : 256u);
+            uint32_t t_col = py <= 128u ? 32u : (py <= 512u ? 64u : 128u);
             size_t sm_col = 3u * (size_t)py * 2u * sizeof(float);
             [enc setComputePipelineState:ctx->cache->pso[KP_DEMAG_COL_2D]];
             [enc setBuffer:sc->_pv[PV_A] offset:0u atIndex:0u];
@@ -3624,7 +3713,7 @@ static bm_status encode_skyrmion_core(
     bm_gpu_mag *ctx, id<MTLCommandBuffer> mcb, BmMagScratch *sc,
     bm_mag_buf m_in, bm_mag_buf m_out, bm_mag_buf q_density_out,
     bm_mag_buf energy_out, bm_mag_buf metrics_out, bm_mag_buf summary,
-    const bm_mag_skyrmion_params *params, int want_stats)
+    const bm_mag_skyrmion_params *params, int want_stats, int host_init_stat)
 {
     const uint32_t nx = params->nx, ny = params->ny;
     const size_t n = (size_t)nx * ny;
@@ -3690,7 +3779,8 @@ static bm_status encode_skyrmion_core(
     id<MTLBuffer> mb_in = (__bridge id<MTLBuffer>)m_in.buf;
     id<MTLBuffer> mb_out = (__bridge id<MTLBuffer>)m_out.buf;
 
-    encode_init_stat(enc, ctx->cache, stat_b);
+    if (host_init_stat) memset(stat_b.contents, 0, sizeof(MagStatHost));
+    else encode_init_stat(enc, ctx->cache, stat_b);
 
     [enc setComputePipelineState:ctx->cache->pso[KP_SKY_INIT]];
     [enc setBuffer:mb_in offset:m_in.off atIndex:0u];
@@ -3801,7 +3891,7 @@ static bm_status encode_hyst_range(
     bm_mag_buf grains_in, bm_mag_buf loop_out, bm_mag_buf metrics_out,
     bm_mag_buf theta_out, bm_mag_buf summary,
     const bm_mag_hysteresis_params *params, uint32_t g0, uint32_t g1,
-    int want_stats)
+    int want_stats, int host_init_stat)
 {
     id<MTLComputeCommandEncoder> enc = [mcb computeCommandEncoder];
     if (enc == nil) return BM_ERR_METAL;
@@ -3813,7 +3903,8 @@ static bm_status encode_hyst_range(
     id<MTLBuffer> mb = (__bridge id<MTLBuffer>)metrics_out.buf;
     id<MTLBuffer> tb = theta_out.buf ? (__bridge id<MTLBuffer>)theta_out.buf : dummy;
 
-    encode_init_stat(enc, ctx->cache, stat_b);
+    if (host_init_stat) memset(stat_b.contents, 0, sizeof(MagStatHost));
+    else encode_init_stat(enc, ctx->cache, stat_b);
 
     MagHystP hp;
     memset(&hp, 0, sizeof hp);
@@ -3863,7 +3954,7 @@ static bm_status encode_gneb_range(
     bm_mag_buf systems_in, bm_mag_buf path_in, bm_mag_buf path_out,
     bm_mag_buf energies_out, bm_mag_buf barriers_out, bm_mag_buf tangents_out,
     bm_mag_buf summary, const bm_mag_gneb_params *params, uint32_t s0,
-    uint32_t s1, int want_stats)
+    uint32_t s1, int want_stats, int host_init_stat)
 {
     id<MTLComputeCommandEncoder> enc = [mcb computeCommandEncoder];
     if (enc == nil) return BM_ERR_METAL;
@@ -3877,7 +3968,8 @@ static bm_status encode_gneb_range(
     id<MTLBuffer> bb = (__bridge id<MTLBuffer>)barriers_out.buf;
     id<MTLBuffer> tb = tangents_out.buf ? (__bridge id<MTLBuffer>)tangents_out.buf : dummy;
 
-    encode_init_stat(enc, ctx->cache, stat_b);
+    if (host_init_stat) memset(stat_b.contents, 0, sizeof(MagStatHost));
+    else encode_init_stat(enc, ctx->cache, stat_b);
 
     MagGnebP gp;
     memset(&gp, 0, sizeof gp);
@@ -3942,7 +4034,7 @@ static bm_status encode_thermal_range(
     bm_gpu_mag *ctx, id<MTLCommandBuffer> mcb, BmMagScratch *sc,
     bm_mag_buf m_in, bm_mag_buf spins_in, bm_mag_buf m_out, bm_mag_buf avg_out,
     bm_mag_buf summary, const bm_mag_thermal_params *params, uint32_t s0,
-    uint32_t s1, int want_stats)
+    uint32_t s1, int want_stats, int host_init_stat)
 {
     id<MTLComputeCommandEncoder> enc = [mcb computeCommandEncoder];
     if (enc == nil) return BM_ERR_METAL;
@@ -3954,7 +4046,8 @@ static bm_status encode_thermal_range(
     id<MTLBuffer> mob = (__bridge id<MTLBuffer>)m_out.buf;
     id<MTLBuffer> aob = avg_out.buf ? (__bridge id<MTLBuffer>)avg_out.buf : dummy;
 
-    encode_init_stat(enc, ctx->cache, stat_b);
+    if (host_init_stat) memset(stat_b.contents, 0, sizeof(MagStatHost));
+    else encode_init_stat(enc, ctx->cache, stat_b);
 
     MagThermalP tp;
     memset(&tp, 0, sizeof tp);
@@ -4271,7 +4364,7 @@ bm_status bm_gpu_mag_llg_f32_encode(
         if (sc == nil) return BM_ERR_MEMORY;
         st = encode_llg_core(ctx, mcb, sc, m_in, h_ext_in, p_spin_in, m_out,
                              heff_out, energy_out, summary, params,
-                             summary.buf != NULL ? 1 : 0);
+                             summary.buf != NULL ? 1 : 0, 0);
         if (st == BM_OK) {
             uint64_t sig = sc.doneSig + 1ull;
             sc.doneSig = sig;
@@ -4297,7 +4390,7 @@ bm_status bm_gpu_mag_demag_f32_encode(
         BmMagScratch *sc = [ctx->pool borrowForDevice:ctx->dev];
         if (sc == nil) return BM_ERR_MEMORY;
         st = encode_demag_core(ctx, mcb, sc, m_in, hd_out, energy_out, summary,
-                               params, summary.buf != NULL ? 1 : 0, NULL);
+                               params, summary.buf != NULL ? 1 : 0, 0, NULL);
         if (st == BM_OK) {
             uint64_t sig = sc.doneSig + 1ull;
             sc.doneSig = sig;
@@ -4325,7 +4418,7 @@ bm_status bm_gpu_mag_skyrmion_f32_encode(
         if (sc == nil) return BM_ERR_MEMORY;
         st = encode_skyrmion_core(ctx, mcb, sc, m_in, m_out, q_density_out,
                                   energy_out, metrics_out, summary, params,
-                                  summary.buf != NULL ? 1 : 0);
+                                  summary.buf != NULL ? 1 : 0, 0);
         if (st == BM_OK) {
             uint64_t sig = sc.doneSig + 1ull;
             sc.doneSig = sig;
@@ -4352,7 +4445,7 @@ bm_status bm_gpu_mag_hysteresis_f32_encode(
         if (sc == nil) return BM_ERR_MEMORY;
         st = encode_hyst_range(ctx, mcb, sc, grains_in, loop_out, metrics_out,
                                theta_out, summary, params, 0u, params->n_grains,
-                               summary.buf != NULL ? 1 : 0);
+                               summary.buf != NULL ? 1 : 0, 0);
         if (st == BM_OK) {
             uint64_t sig = sc.doneSig + 1ull;
             sc.doneSig = sig;
@@ -4382,7 +4475,7 @@ bm_status bm_gpu_mag_gneb_f32_encode(
         st = encode_gneb_range(ctx, mcb, sc, systems_in, path_in, path_out,
                                energies_out, barriers_out, tangents_out,
                                summary, params, 0u, params->n_systems,
-                               summary.buf != NULL ? 1 : 0);
+                               summary.buf != NULL ? 1 : 0, 0);
         if (st == BM_OK) {
             uint64_t sig = sc.doneSig + 1ull;
             sc.doneSig = sig;
@@ -4409,7 +4502,7 @@ bm_status bm_gpu_mag_thermal_f32_encode(
         if (sc == nil) return BM_ERR_MEMORY;
         st = encode_thermal_range(ctx, mcb, sc, m_in, spins_in, m_out, avg_out,
                                   summary, params, 0u, params->n_spins,
-                                  summary.buf != NULL ? 1 : 0);
+                                  summary.buf != NULL ? 1 : 0, 0);
         if (st == BM_OK) {
             uint64_t sig = sc.doneSig + 1ull;
             sc.doneSig = sig;
@@ -4461,14 +4554,15 @@ bm_status bm_gpu_mag_llg_f32(
     @autoreleasepool {
         BmMagScratch *sc = [ctx->pool borrowForDevice:ctx->dev];
         if (sc == nil) return BM_ERR_MEMORY;
-        id<MTLCommandBuffer> cb = [ctx->queue commandBuffer];
+        id<MTLCommandBuffer> cb = [ctx->queue commandBufferWithUnretainedReferences];
         if (cb == nil) {
             [ctx->pool recycle:sc];
             return BM_ERR_METAL;
         }
         int want_stats = (info != NULL) ? 1 : 0;
         st = encode_llg_core(ctx, cb, sc, m_in, h_ext_in, p_spin_in, m_out,
-                             heff_out, energy_out, nil_buf, params, want_stats);
+                             heff_out, energy_out, nil_buf, params, want_stats,
+                             1);
         if (st != BM_OK) {
             [ctx->pool recycle:sc];
             return st;
@@ -4524,7 +4618,7 @@ bm_status bm_gpu_mag_demag_f32(
     @autoreleasepool {
         BmMagScratch *sc = [ctx->pool borrowForDevice:ctx->dev];
         if (sc == nil) return BM_ERR_MEMORY;
-        id<MTLCommandBuffer> cb = [ctx->queue commandBuffer];
+        id<MTLCommandBuffer> cb = [ctx->queue commandBufferWithUnretainedReferences];
         if (cb == nil) {
             [ctx->pool recycle:sc];
             return BM_ERR_METAL;
@@ -4532,7 +4626,7 @@ bm_status bm_gpu_mag_demag_f32(
         int want_stats = (info != NULL) ? 1 : 0;
         double self_trace = 1.0;
         st = encode_demag_core(ctx, cb, sc, m_in, hd_out, energy_out, nil_buf,
-                               params, want_stats, &self_trace);
+                               params, want_stats, 1, &self_trace);
         if (st != BM_OK) {
             [ctx->pool recycle:sc];
             return st;
@@ -4591,7 +4685,7 @@ bm_status bm_gpu_mag_skyrmion_f32(
     @autoreleasepool {
         BmMagScratch *sc = [ctx->pool borrowForDevice:ctx->dev];
         if (sc == nil) return BM_ERR_MEMORY;
-        id<MTLCommandBuffer> cb = [ctx->queue commandBuffer];
+        id<MTLCommandBuffer> cb = [ctx->queue commandBufferWithUnretainedReferences];
         if (cb == nil) {
             [ctx->pool recycle:sc];
             return BM_ERR_METAL;
@@ -4599,7 +4693,7 @@ bm_status bm_gpu_mag_skyrmion_f32(
         int want_stats = (info != NULL) ? 1 : 0;
         st = encode_skyrmion_core(ctx, cb, sc, m_in, m_out, q_density_out,
                                   energy_out, metrics_out, nil_buf, params,
-                                  want_stats);
+                                  want_stats, 1);
         if (st != BM_OK) {
             [ctx->pool recycle:sc];
             return st;
@@ -4703,7 +4797,7 @@ bm_status bm_gpu_mag_hysteresis_f32(
     @autoreleasepool {
         BmMagScratch *sc = [ctx->pool borrowForDevice:ctx->dev];
         if (sc == nil) return BM_ERR_MEMORY;
-        id<MTLCommandBuffer> cb = [ctx->queue commandBuffer];
+        id<MTLCommandBuffer> cb = [ctx->queue commandBufferWithUnretainedReferences];
         if (cb == nil) {
             [ctx->pool recycle:sc];
             return BM_ERR_METAL;
@@ -4713,7 +4807,7 @@ bm_status bm_gpu_mag_hysteresis_f32(
                          (eff == BM_MAG_HETERO && !has_ov && is_probe != 0);
         st = encode_hyst_range(ctx, cb, sc, grains_in, loop_out, metrics_out,
                                theta_out, nil_buf, params, 0u, split,
-                               want_stats);
+                               want_stats, 1);
         if (st != BM_OK) {
             [ctx->pool recycle:sc];
             return st;
@@ -4850,7 +4944,7 @@ bm_status bm_gpu_mag_gneb_f32(
     @autoreleasepool {
         BmMagScratch *sc = [ctx->pool borrowForDevice:ctx->dev];
         if (sc == nil) return BM_ERR_MEMORY;
-        id<MTLCommandBuffer> cb = [ctx->queue commandBuffer];
+        id<MTLCommandBuffer> cb = [ctx->queue commandBufferWithUnretainedReferences];
         if (cb == nil) {
             [ctx->pool recycle:sc];
             return BM_ERR_METAL;
@@ -4860,7 +4954,7 @@ bm_status bm_gpu_mag_gneb_f32(
                          (eff == BM_MAG_HETERO && !has_ov && is_probe != 0);
         st = encode_gneb_range(ctx, cb, sc, systems_in, path_in, path_out,
                                energies_out, barriers_out, tangents_out,
-                               nil_buf, params, 0u, split, want_stats);
+                               nil_buf, params, 0u, split, want_stats, 1);
         if (st != BM_OK) {
             [ctx->pool recycle:sc];
             return st;
@@ -4990,7 +5084,7 @@ bm_status bm_gpu_mag_thermal_f32(
     @autoreleasepool {
         BmMagScratch *sc = [ctx->pool borrowForDevice:ctx->dev];
         if (sc == nil) return BM_ERR_MEMORY;
-        id<MTLCommandBuffer> cb = [ctx->queue commandBuffer];
+        id<MTLCommandBuffer> cb = [ctx->queue commandBufferWithUnretainedReferences];
         if (cb == nil) {
             [ctx->pool recycle:sc];
             return BM_ERR_METAL;
@@ -4999,7 +5093,7 @@ bm_status bm_gpu_mag_thermal_f32(
         int want_gtime = (info != NULL) ||
                          (eff == BM_MAG_HETERO && !has_ov && is_probe != 0);
         st = encode_thermal_range(ctx, cb, sc, m_in, spins_in, m_out, avg_out,
-                                  nil_buf, params, 0u, split, want_stats);
+                                  nil_buf, params, 0u, split, want_stats, 1);
         if (st != BM_OK) {
             [ctx->pool recycle:sc];
             return st;
