@@ -17,7 +17,7 @@
    - Unconditionally stable Hilber-Hughes-Taylor HHT-$\alpha$ ($\alpha \in [-1/3, 0]$, $\gamma = (1 - 2\alpha)/2$, $\beta = (1 - \alpha)^2/4$) time integration of multi-story shear buildings under arbitrary ground accelerograms $\ddot{u}_g(t)$ with Rayleigh damping ($\alpha_0 M + \alpha_1 K_0$) and smooth rate-independent Bouc-Wen hysteresis:
      $$\dot{z} = A \dot{d} - \beta_{\text{bw}} |\dot{d}| |z|^{n-1} z - \gamma_{\text{bw}} \dot{d} |z|^n, \quad f_r = \alpha_r k_0 d + (1 - \alpha_r) k_0 z.$$
    - Per-step Newton-Raphson iterations with exact consistent tangent Jacobian and tridiagonal Thomas elimination; outputs peak roof displacement, peak inter-story drift, peak base shear, ductility demand, final state, and 5-term energy balance $(E_{\text{in}}, E_k, E_e, E_d, E_h)$.
-   - **GPU**: Tiled ground-motion transpose (`k_seis_transpose_ag`) feeding coalesced register-resident tridiagonal Newton solver (`k_seis_fast` for $N_s \le 12$, device-scratch `k_seis_gen` up to $N_s = 64$).
+   - **GPU**: Tiled ground-motion transpose (`k_seis_transpose_ag`) feeding coalesced register-resident tridiagonal Newton solver (`k_seis_fast` for $N_s \le 12$, device-scratch `k_seis_gen` up to $N_s = 32$).
 
 4. **Batched Structural Linear & Geometric Buckling Eigenanalysis (`bm_{cpu,gpu}_mech_buckling_f32`, `_encode`)**
    - Solves generalized symmetric-definite eigenproblems $K_e \boldsymbol{\phi} = \lambda K_g \boldsymbol{\phi}$ (geometric buckling, sorted by smallest positive critical load factor $\lambda_{\text{cr}}$) and $K \boldsymbol{\phi} = \omega^2 M \boldsymbol{\phi}$ (free-vibration modal analysis) via Cholesky reduction, Householder tridiagonalization (`tred2`), implicit Wilkinson-shift QR (`tql2`), and canonicalized eigenvector back-solve with optional Rayleigh residuals.
@@ -35,7 +35,7 @@
 ## Unified-Memory `BM_MECH_HETERO`, Composable `_encode`, and Hardening
 
 - **Whole-Machine `BM_MECH_HETERO`**: Partitions independent batch elements (`frame3d`, `seismic`, `buckling`, `resp_spec`) across 20 Metal GPU cores and 10 CPU P-cores on strict 128-byte cache-line-disjoint output boundaries (`hetero_align_cut`), with shape-keyed warm-clock EMA throughput calibration, periodic 64-call recalibration even when `info == NULL`, mutex-protected `bm_gpu_mech_set_split`, and automatic GPU-only fallback for `MTLStorageModePrivate` under `BM_MECH_AUTO`.
-- **Single-CB Composable `_encode` APIs**: All 6 pillars expose `bm_gpu_mech_*_f32_encode(...)` accepting a caller-owned `MTLCommandBuffer` and an optional 16-byte device summary buffer, using a per-slot `MTLSharedEvent`-gated scratch pool (`encodeSignalEvent:` without `addCompletedHandler`), enabling arbitrary multi-pillar GPU pipelines at non-zero byte offsets with zero host stalls.
+- **Single-CB Composable `_encode` APIs**: All 6 pillars expose `bm_gpu_mech_*_f32_encode(...)` accepting a caller-owned `MTLCommandBuffer` and an optional 32-byte device summary buffer, using a per-slot `MTLSharedEvent`-gated scratch pool (`encodeSignalEvent:` without `addCompletedHandler`), enabling arbitrary multi-pillar GPU pipelines at non-zero byte offsets with zero host stalls.
 - **Numerical & Contract Hardening**:
   - Runtime-compiled MSL with `MTLMathModeSafe`.
   - Strict validation precedence `BM_ERR_ARG` (device/bounds/overlap/private-mode checks before any CPU dispatch) $\to$ `BM_ERR_NONFINITE` $\to$ `BM_ERR_RANGE` across CPU, GPU, and `MTLStorageModePrivate` inputs.

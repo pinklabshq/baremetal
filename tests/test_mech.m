@@ -866,6 +866,71 @@ static void *cpu_tsan_worker(void *arg)
     return NULL;
 }
 
+static void test_cpu_audit_hardening(void)
+{
+    printf("  [cpu] Audit hardening: TopOpt extreme E0/Emin, Seismic FIXED_NEWTON, RespSpec high-w & huge-R...\n");
+    // 1. TopOpt extreme Young's modulus bounds -> BM_ERR_RANGE (no silent diag=0 or Inf)
+    bm_mech_topopt_params tp = {
+        .nx = 4u, .ny = 4u, .nz = 1u, .young_e0 = 1e38f, .young_emin = 1.0f,
+        .poisson_nu = 0.3f, .penal = 3.0f, .volfrac = 0.5f, .n_iters = 1u
+    };
+    CHECK(bm_mech_topopt_params_check(&tp) == BM_ERR_RANGE);
+    tp.young_e0 = 1.0f;
+    tp.young_emin = 1e-38f;
+    CHECK(bm_mech_topopt_params_check(&tp) == BM_ERR_RANGE);
+
+    // 2. Seismic FIXED_NEWTON final iterate consistency (u, v, z, R, Cv synchronized)
+    float pr_fn[8] = {1.0e5f, 2.0e7f, 0.10f, 1.0f, 80.0f, 25.0f, 2.0f, 0.04f};
+    float ag_fn[128];
+    for (uint32_t k = 0u; k < 128u; k++) {
+        ag_fn[k] = 5.0f * sinf(0.12f * (float)k) * expf(-0.004f * (float)k);
+    }
+    float su_fn[4], en_fn[5], su_ad[4], en_ad[5];
+    bm_mech_seismic_params sf = {
+        .batch = 1u, .n_stories = 1u, .n_steps = 128u, .dt = 0.01f,
+        .rayleigh_m = 0.3f, .rayleigh_k = 0.002f, .hht_alpha = 0.0f,
+        .max_newton = 6u, .newton_tol = 1e-6f, .threads = 1u,
+        .flags = BM_MECH_SEISMIC_FLAG_FIXED_NEWTON
+    };
+    CHECK(bm_cpu_mech_seismic_f32(pr_fn, ag_fn, NULL, su_fn, NULL, NULL, NULL,
+                                  en_fn, &sf, NULL) == BM_OK);
+    sf.flags = 0u;
+    CHECK(bm_cpu_mech_seismic_f32(pr_fn, ag_fn, NULL, su_ad, NULL, NULL, NULL,
+                                  en_ad, &sf, NULL) == BM_OK);
+    CHECK(rel_l2(su_fn, su_ad, 4u) < 1e-4);
+    double ein_fn = (double)en_fn[0];
+    double esum_fn = (double)en_fn[1] + (double)en_fn[2] + (double)en_fn[3] +
+                     (double)en_fn[4];
+    CHECK(fabs(ein_fn - esum_fn) / fmax(fabs(ein_fn), 1.0) < 1e-4);
+
+    // 3. RespSpec high-frequency (w ~ 6.28e13, w^3 > FLT_MAX) & huge-amplitude CQC/SRSS
+    float ag_hi[16];
+    for (uint32_t k = 0u; k < 16u; k++) ag_hi[k] = sinf(0.4f * (float)k);
+    float per_hi[2] = {1e-13f, 2e-13f};
+    float sa_hi[2], mc_hi[2];
+    bm_mech_resp_spec_params rhi = {
+        .batch = 1u, .n_steps = 16u, .n_periods = 2u, .n_modes = 2u,
+        .dt = 1e-12f, .default_damping = 0.05f, .threads = 1u, .flags = 0u
+    };
+    CHECK(bm_cpu_mech_resp_spec_f32(ag_hi, per_hi, NULL, NULL, NULL, sa_hi,
+                                    NULL, NULL, NULL, mc_hi, &rhi, NULL) ==
+          BM_OK);
+    CHECK(isfinite(sa_hi[0]) && isfinite(sa_hi[1]) && isfinite(mc_hi[0]) &&
+          isfinite(mc_hi[1]));
+    float ag_big[16];
+    for (uint32_t k = 0u; k < 16u; k++) ag_big[k] = 1e24f * sinf(0.4f * (float)k);
+    float per_big[2] = {0.2f, 0.25f};
+    bm_mech_resp_spec_params rbig = {
+        .batch = 1u, .n_steps = 16u, .n_periods = 2u, .n_modes = 2u,
+        .dt = 0.01f, .default_damping = 0.05f, .threads = 1u, .flags = 0u
+    };
+    CHECK(bm_cpu_mech_resp_spec_f32(ag_big, per_big, NULL, NULL, NULL, sa_hi,
+                                    NULL, NULL, NULL, mc_hi, &rbig, NULL) ==
+          BM_OK);
+    CHECK(isfinite(mc_hi[0]) && mc_hi[0] > 1e23f && isfinite(mc_hi[1]) &&
+          mc_hi[1] > 1e23f);
+}
+
 static void test_cpu_concurrency(void)
 {
     printf("  [cpu] 4-thread CPU TSan concurrency stress...\n");
@@ -2264,6 +2329,157 @@ static void test_hw_concurrency(id<MTLDevice> dev, id<MTLCommandQueue> q)
     bm_gpu_mech_free(ctx_gpu);
 }
 
+static void test_hw_audit_hardening(id<MTLDevice> dev, id<MTLCommandQueue> q)
+{
+    printf("  [hw] Audit hardening: tg64 shift/scale, sg32 extreme scale, FIXED_NEWTON, resp_spec w^3/R^2, private topopt aux_value...\n");
+    char msg[256] = {0};
+    bm_gpu_mech *ctx = NULL;
+    CHECK(bm_gpu_mech_create((__bridge void *)dev, (__bridge void *)q,
+                             BM_MECH_GPU, &ctx, msg, sizeof(msg)) == BM_OK);
+
+    // 1. Buckling sg32 (N=16) and tg64 (N=40) extreme scale (Ke ~ 1e25, Kg ~ 1e24) + tg64 race stress
+    const uint32_t b_dims[2] = {16u, 40u};
+    for (int k = 0; k < 2; k++) {
+        uint32_t B = 8u, N = b_dims[k], Nm = 8u;
+        float *ke = (float *)calloc((size_t)B * N * N, sizeof(float));
+        float *kg = (float *)calloc((size_t)B * N * N, sizeof(float));
+        float *la_ref = (float *)malloc((size_t)B * Nm * sizeof(float));
+        float *rs_ref = (float *)malloc((size_t)B * Nm * sizeof(float));
+        for (uint32_t b = 0u; b < B; b++) {
+            float *Ke = ke + (size_t)b * N * N;
+            float *Kg = kg + (size_t)b * N * N;
+            for (uint32_t i = 0u; i < N; i++) {
+                Ke[i * N + i] = (8.0f + 0.3f * (float)i + 0.1f * (float)b) * 1e25f;
+                Kg[i * N + i] = (2.0f + 0.05f * (float)i) * 1e24f;
+                if (i + 1u < N) {
+                    Ke[i * N + (i + 1u)] = Ke[(i + 1u) * N + i] = -1.5e25f;
+                    Kg[i * N + (i + 1u)] = Kg[(i + 1u) * N + i] = 0.2e24f;
+                }
+            }
+        }
+        bm_mech_buckling_params bp = {B, N, Nm, BM_MECH_BUCKLING_GEOMETRIC, 1u, 0u};
+        CHECK(bm_cpu_mech_buckling_f32(ke, kg, la_ref, NULL, rs_ref, &bp, NULL) == BM_OK);
+        id<MTLBuffer> b_ke = new_shared_buf(dev, (size_t)B * N * N * 4u, ke);
+        id<MTLBuffer> b_kg = new_shared_buf(dev, (size_t)B * N * N * 4u, kg);
+        id<MTLBuffer> b_la = new_shared_buf(dev, (size_t)B * Nm * 4u, NULL);
+        id<MTLBuffer> b_mo = new_shared_buf(dev, (size_t)B * Nm * N * 4u, NULL);
+        id<MTLBuffer> b_rs = new_shared_buf(dev, (size_t)B * Nm * 4u, NULL);
+        CHECK(bm_gpu_mech_buckling_f32(ctx, mbuf(b_ke, 0), mbuf(b_kg, 0),
+                                       mbuf(b_la, 0), mbuf(b_mo, 0),
+                                       mbuf(b_rs, 0), &bp, NULL) == BM_OK);
+        CHECK(rel_l2((const float *)b_la.contents, la_ref, (size_t)B * Nm) < 5e-4);
+        const float *rs_gpu = (const float *)b_rs.contents;
+        for (size_t i = 0u; i < (size_t)B * Nm; i++) {
+            CHECK(isfinite(rs_gpu[i]) && rs_gpu[i] < 1e-3f);
+        }
+        free(ke); free(kg); free(la_ref); free(rs_ref);
+    }
+
+    // 2. Seismic k_seis_fast FIXED_NEWTON CPU/GPU parity & energy balance
+    {
+        float pr_fn[4 * 8];
+        for (uint32_t s_i = 0u; s_i < 4u; s_i++) {
+            float *qst = pr_fn + s_i * 8u;
+            qst[0] = 1.0e5f; qst[1] = 2.0e7f; qst[2] = 0.10f; qst[3] = 1.0f;
+            qst[4] = 80.0f; qst[5] = 25.0f; qst[6] = 2.0f; qst[7] = 0.04f;
+        }
+        float ag_fn[128];
+        for (uint32_t k = 0u; k < 128u; k++) {
+            ag_fn[k] = 5.5f * sinf(0.11f * (float)k) * expf(-0.004f * (float)k);
+        }
+        float su_ref[4], en_ref[5];
+        bm_mech_seismic_params sf = {
+            .batch = 1u, .n_stories = 4u, .n_steps = 128u, .dt = 0.01f,
+            .rayleigh_m = 0.35f, .rayleigh_k = 0.002f, .hht_alpha = 0.0f,
+            .max_newton = 6u, .newton_tol = 1e-6f, .threads = 1u,
+            .flags = BM_MECH_SEISMIC_FLAG_SHARED_AG | BM_MECH_SEISMIC_FLAG_FIXED_NEWTON
+        };
+        CHECK(bm_cpu_mech_seismic_f32(pr_fn, ag_fn, NULL, su_ref, NULL, NULL,
+                                      NULL, en_ref, &sf, NULL) == BM_OK);
+        id<MTLBuffer> b_pr = new_shared_buf(dev, sizeof(pr_fn), pr_fn);
+        id<MTLBuffer> b_ag = new_shared_buf(dev, sizeof(ag_fn), ag_fn);
+        id<MTLBuffer> b_su = new_shared_buf(dev, sizeof(su_ref), NULL);
+        id<MTLBuffer> b_en = new_shared_buf(dev, sizeof(en_ref), NULL);
+        CHECK(bm_gpu_mech_seismic_f32(ctx, mbuf(b_pr, 0), mbuf(b_ag, 0),
+                                      mbuf_null(), mbuf(b_su, 0), mbuf_null(),
+                                      mbuf_null(), mbuf_null(), mbuf(b_en, 0),
+                                      &sf, NULL) == BM_OK);
+        CHECK(rel_l2((const float *)b_su.contents, su_ref, 4u) < 5e-4);
+        CHECK(rel_l2((const float *)b_en.contents, en_ref, 5u) < 1e-3);
+        const float *eg = (const float *)b_en.contents;
+        double e_in_g = (double)eg[0];
+        double e_sum_g = (double)eg[1] + (double)eg[2] + (double)eg[3] + (double)eg[4];
+        CHECK(fabs(e_in_g - e_sum_g) / fmax(fabs(e_in_g), 1.0) < 1e-3);
+    }
+
+    // 3. RespSpec GPU high-w (w^3 > FLT_MAX) & huge-R (R^2 > FLT_MAX) CPU/GPU parity
+    {
+        float ag_hi[16];
+        for (uint32_t k = 0u; k < 16u; k++) ag_hi[k] = sinf(0.4f * (float)k);
+        float per_hi[2] = {1e-13f, 2e-13f};
+        float sa_ref[2], mc_ref[2];
+        bm_mech_resp_spec_params rhi = {
+            .batch = 1u, .n_steps = 16u, .n_periods = 2u, .n_modes = 2u,
+            .dt = 1e-12f, .default_damping = 0.05f, .threads = 1u, .flags = 0u
+        };
+        CHECK(bm_cpu_mech_resp_spec_f32(ag_hi, per_hi, NULL, NULL, NULL, sa_ref,
+                                        NULL, NULL, NULL, mc_ref, &rhi, NULL) == BM_OK);
+        id<MTLBuffer> b_ag = new_shared_buf(dev, sizeof(ag_hi), ag_hi);
+        id<MTLBuffer> b_pr = new_shared_buf(dev, sizeof(per_hi), per_hi);
+        id<MTLBuffer> b_sa = new_shared_buf(dev, sizeof(sa_ref), NULL);
+        id<MTLBuffer> b_mc = new_shared_buf(dev, sizeof(mc_ref), NULL);
+        CHECK(bm_gpu_mech_resp_spec_f32(ctx, mbuf(b_ag, 0), mbuf(b_pr, 0),
+                                        mbuf_null(), mbuf_null(), mbuf_null(),
+                                        mbuf(b_sa, 0), mbuf_null(), mbuf_null(),
+                                        mbuf_null(), mbuf(b_mc, 0), &rhi, NULL) == BM_OK);
+        CHECK(rel_l2((const float *)b_sa.contents, sa_ref, 2u) < 5e-4);
+        CHECK(rel_l2((const float *)b_mc.contents, mc_ref, 2u) < 5e-4);
+
+        float ag_big[16];
+        for (uint32_t k = 0u; k < 16u; k++) ag_big[k] = 1e24f * sinf(0.4f * (float)k);
+        float per_big[2] = {0.2f, 0.25f};
+        bm_mech_resp_spec_params rbig = {
+            .batch = 1u, .n_steps = 16u, .n_periods = 2u, .n_modes = 2u,
+            .dt = 0.01f, .default_damping = 0.05f, .threads = 1u, .flags = 0u
+        };
+        CHECK(bm_cpu_mech_resp_spec_f32(ag_big, per_big, NULL, NULL, NULL, sa_ref,
+                                        NULL, NULL, NULL, mc_ref, &rbig, NULL) == BM_OK);
+        memcpy(b_ag.contents, ag_big, sizeof(ag_big));
+        memcpy(b_pr.contents, per_big, sizeof(per_big));
+        CHECK(bm_gpu_mech_resp_spec_f32(ctx, mbuf(b_ag, 0), mbuf(b_pr, 0),
+                                        mbuf_null(), mbuf_null(), mbuf_null(),
+                                        mbuf(b_sa, 0), mbuf_null(), mbuf_null(),
+                                        mbuf_null(), mbuf(b_mc, 0), &rbig, NULL) == BM_OK);
+        CHECK(rel_l2((const float *)b_mc.contents, mc_ref, 2u) < 5e-4);
+    }
+
+    // 4. Private TopOpt NO_UPDATE info->aux_value matches actual mean(rho_init), not params->volfrac
+    {
+        uint32_t bcm[2 * 5 * 4] = {0};
+        float ld[2 * 5 * 4] = {0};
+        for (uint32_t iy = 0u; iy <= 3u; iy++) bcm[iy * 5u] = 1u;
+        bcm[20u + 4u] = 1u;
+        ld[20u + 3u * 5u] = -1.0f;
+        float ri[12];
+        for (int i = 0; i < 12; i++) ri[i] = 0.72f;
+        bm_mech_topopt_params tp = {
+            4u, 3u, 1u, 1.0f, 1e-6f, 0.3f, 3.0f, 0.40f, 1e-3f, 0.0f, 0.2f,
+            1u, 20u, 1e-5f, 0u, BM_MECH_TOPOPT_FLAG_NO_UPDATE
+        };
+        id<MTLBuffer> p_bc = make_private_copy(dev, q, bcm, sizeof(bcm));
+        id<MTLBuffer> p_ld = make_private_copy(dev, q, ld, sizeof(ld));
+        id<MTLBuffer> p_ri = make_private_copy(dev, q, ri, sizeof(ri));
+        id<MTLBuffer> p_ro = make_private_copy(dev, q, NULL, sizeof(ri));
+        bm_mech_info hi;
+        CHECK(bm_gpu_mech_topopt_f32(ctx, mbuf(p_bc, 0), mbuf(p_ld, 0),
+                                     mbuf(p_ri, 0), mbuf(p_ro, 0), mbuf_null(),
+                                     mbuf_null(), mbuf_null(), &tp, &hi) == BM_OK);
+        CHECK(fabs(hi.aux_value - 0.72) < 1e-5);
+    }
+
+    bm_gpu_mech_free(ctx);
+}
+
 static void run_hw_suite(void)
 {
     @autoreleasepool {
@@ -2279,6 +2495,7 @@ static void run_hw_suite(void)
         test_hw_single_cb_encode(dev, q);
         test_hw_hetero_splits_and_recal(dev, q);
         test_hw_concurrency(dev, q);
+        test_hw_audit_hardening(dev, q);
     }
 }
 
@@ -2302,6 +2519,7 @@ int main(int argc, char **argv)
     test_buckling_cpu();
     test_topopt_cpu();
     test_resp_spec_cpu();
+    test_cpu_audit_hardening();
     test_cpu_concurrency();
     if (g_fail != 0) {
         fprintf(stderr, "FAIL: test_mech (%d failures)\n", g_fail);

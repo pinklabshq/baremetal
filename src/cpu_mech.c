@@ -356,6 +356,16 @@ bm_status bm_mech_topopt_params_check(const bm_mech_topopt_params *p)
         mv <= 0.0f || mv > 1.0f || p->cg_tol < 0.0f) {
         return BM_ERR_RANGE;
     }
+    double nu_d = (double)p->poisson_nu;
+    double max_inc = p->nz == 1u ? 4.0 : 8.0;
+    double k_diag_hi = p->nz == 1u
+                           ? (1.0 / (1.0 - nu_d * nu_d))
+                           : (1.0 / ((1.0 + nu_d) * (1.0 - 2.0 * nu_d)));
+    double k_diag_lo = 0.25 / (1.0 + nu_d);
+    if (!valid_pos_f32((float)(max_inc * (double)p->young_e0 * k_diag_hi)) ||
+        !valid_pos_f32((float)((double)p->young_emin * k_diag_lo))) {
+        return BM_ERR_RANGE;
+    }
     return BM_OK;
 }
 
@@ -755,13 +765,13 @@ static uint32_t frame3d_build_elem(const float *xyz, uint32_t n_nodes,
         double den = ky * G * A * L * L;
         if (!(den > 0.0) || !isfinite(den)) return MECH_ST_RANGE;
         phi_y = (12.0 * E * Iz) / den;
-        if (!isfinite(phi_y)) return MECH_ST_RANGE;
+        if (!isfinite(phi_y) || !isfinite((float)phi_y)) return MECH_ST_RANGE;
     }
     if (kz > 0.0) {
         double den = kz * G * A * L * L;
         if (!(den > 0.0) || !isfinite(den)) return MECH_ST_RANGE;
         phi_z = (12.0 * E * Iy) / den;
-        if (!isfinite(phi_z)) return MECH_ST_RANGE;
+        if (!isfinite(phi_z) || !isfinite((float)phi_z)) return MECH_ST_RANGE;
     }
     double ka = (E * A) / L;
     double kt = (G * J) / L;
@@ -2118,7 +2128,8 @@ static uint32_t seismic_solve_one(
                 if (fabs(du[s]) > du_inf) du_inf = fabs(du[s]);
                 if (fabs(u_cur[s]) > u_inf) u_inf = fabs(u_cur[s]);
             }
-            if (!fixed_nw && du_inf <= nw_tol * u_inf && nw > 0u) {
+            if ((!fixed_nw && du_inf <= nw_tol * u_inf && nw > 0u) ||
+                nw + 1u == max_nw) {
                 // Re-evaluate final consistent z_cur, f_cur, Cv_cur, R_cur
                 for (uint32_t s = 0u; s < Ns; s++) {
                     v_cur[s] = v_pred[s] + c1 * (u_cur[s] - u_pred[s]);
@@ -2852,6 +2863,7 @@ typedef struct topopt_ctx {
     float *diag;
     uint32_t parts;
     int want_dot;
+    _Atomic uint32_t diag_bad;
     double dot[BM_SME_MAX_THREADS];
 } topopt_ctx;
 
@@ -2886,10 +2898,26 @@ static void topopt_diag_worker(void *vctx, uint32_t tid)
                     d0 += ee * kd0[q];
                     d1 += ee * kd1[q];
                 }
-                c->diag[nidx] =
-                    (c->bcm[nidx] == 0u && d0 > 0.0f) ? (1.0f / d0) : 0.0f;
-                c->diag[nn + nidx] =
-                    (c->bcm[nn + nidx] == 0u && d1 > 0.0f) ? (1.0f / d1) : 0.0f;
+                if (c->bcm[nidx] == 0u) {
+                    if (!valid_pos_f32(d0)) {
+                        st_or_atomic(&c->diag_bad, MECH_ST_RANGE);
+                        c->diag[nidx] = 0.0f;
+                    } else {
+                        c->diag[nidx] = 1.0f / d0;
+                    }
+                } else {
+                    c->diag[nidx] = 0.0f;
+                }
+                if (c->bcm[nn + nidx] == 0u) {
+                    if (!valid_pos_f32(d1)) {
+                        st_or_atomic(&c->diag_bad, MECH_ST_RANGE);
+                        c->diag[nn + nidx] = 0.0f;
+                    } else {
+                        c->diag[nn + nidx] = 1.0f / d1;
+                    }
+                } else {
+                    c->diag[nn + nidx] = 0.0f;
+                }
             }
         }
     } else {
@@ -2926,10 +2954,16 @@ static void topopt_diag_worker(void *vctx, uint32_t tid)
                     }
                     for (int ch = 0; ch < 3; ch++) {
                         size_t didx = (size_t)ch * nn + nidx;
-                        c->diag[didx] =
-                            (c->bcm[didx] == 0u && d[ch] > 0.0f)
-                                ? (1.0f / d[ch])
-                                : 0.0f;
+                        if (c->bcm[didx] == 0u) {
+                            if (!valid_pos_f32(d[ch])) {
+                                st_or_atomic(&c->diag_bad, MECH_ST_RANGE);
+                                c->diag[didx] = 0.0f;
+                            } else {
+                                c->diag[didx] = 1.0f / d[ch];
+                            }
+                        } else {
+                            c->diag[didx] = 0.0f;
+                        }
                     }
                 }
             }
@@ -3188,8 +3222,13 @@ bm_status bm_cpu_mech_topopt_f32(
             e_mat[e] = (float)(emin + rp * de);
         }
 
+        atomic_store_explicit(&tc.diag_bad, 0u, memory_order_relaxed);
         if (parts == 1u) topopt_diag_worker(&tc, 0u);
         else bm_sme_pool_run(topopt_diag_worker, &tc, parts);
+        if (atomic_load_explicit(&tc.diag_bad, memory_order_relaxed) != 0u) {
+            err = BM_ERR_RANGE;
+            break;
+        }
 
         // Residual r = f - K u (warm-started u across SIMP outer steps)
         if (f_norm2 > 0.0) {
