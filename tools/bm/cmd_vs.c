@@ -4428,6 +4428,42 @@ static const vs_case cases[] = {
      "10-core GCD 2-RC Joseph-form EKF",
      "bm_gpu_battery_bms_ekf_f32 (HETERO 32x33 SRAM Metal + 10-core NEON4)",
      BATTERY_BMS_EKF_SIZES, "512x64", vs_battery_prepare},
+    // Whole-machine baremetal computational macroeconomics, dynamic
+    // programming, heterogeneous-agent general equilibrium, DSGE Klein QZ, and
+    // continuous-time Mean-Field Games cases raced head to head against Apple
+    // MPSGraph (ex1/ex0/l1/l0 + .ev), Accelerate ($NEWLAPACK sgges_/sgesv_,
+    // vForce, vDSP), and zero-malloc 10-core GCD.
+    {"econ.hetero.vfi.f32",
+     "fastest passing of Apple MPSGraph (ex1/ex0/l1/l0 + .ev), Accelerate "
+     "vForce + 10-core GCD, and zero-malloc 10-core GCD",
+     "bm_gpu_econ_vfi_f32 (HETERO Metal Topkis SRAM + 10c NEON)",
+     "64x256x7 128x256x7 128x512x7 256x512x7", "16x64x5", vs_econ_prepare},
+    {"econ.hetero.egm.f32",
+     "fastest passing of Apple MPSGraph (ex1/ex0/l1/l0 + .ev), Accelerate "
+     "vForce + 10-core GCD, and zero-malloc 10-core GCD",
+     "bm_gpu_econ_egm_f32 (HETERO Metal register EGM + 10c NEON)",
+     "512x256x7 1024x256x7 1024x512x7 2048x512x7", "64x64x5", vs_econ_prepare},
+    {"econ.hetero.aiyagari.f32",
+     "fastest passing of Accelerate vForce + 10-core GCD and zero-malloc "
+     "10-core GCD Aiyagari GE + Young lottery histogram",
+     "bm_gpu_econ_aiyagari_f32 (HETERO Metal SRAM GE + 10c NEON)",
+     "128x256x7 256x256x7 256x512x7 512x512x7", "16x64x5", vs_econ_prepare},
+    {"econ.hetero.dsge_qz.f32",
+     "fastest passing of Accelerate $NEWLAPACK sgges_ + 10-core GCD and "
+     "zero-malloc 10-core GCD DSGE Klein QZ",
+     "bm_gpu_econ_dsge_qz_f32 (HETERO Metal df2 QZ + 10c NEON)",
+     "1024x12 2048x12 1024x20 2048x20", "128x8", vs_econ_prepare},
+    {"gpu.econ.mfg_hjb.f32",
+     "fastest passing of Apple MPSGraph (ex1/ex0/l1/l0 + .ev), Accelerate "
+     "vDSP + 10-core GCD, and zero-malloc 10-core GCD",
+     "bm_gpu_econ_mfg_hjb_f32 (single-CB Metal 8-sub Block-SPIKE HJB + KFE)",
+     "256x256x4 512x256x4 512x512x4 1024x512x4", "32x64x2", vs_econ_prepare},
+    {"econ.hetero.walras.f32",
+     "fastest passing of Accelerate $NEWLAPACK sgesv_ + 10-core GCD and "
+     "zero-malloc 10-core GCD Arrow-Debreu Walrasian Newton",
+     "bm_gpu_econ_walras_f32 (HETERO Metal simdgroup LU + 10c NEON)",
+     "1024x16x32 2048x16x32 1024x32x64 2048x32x64", "128x8x16",
+     vs_econ_prepare},
 };
 
 #define CASE_COUNT (sizeof cases / sizeof cases[0])

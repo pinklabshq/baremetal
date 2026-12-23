@@ -1196,4 +1196,16 @@ bm_status vs_gr_prepare(const vs_request *request, vs_pair *pair,
 // .ev), Accelerate (vDSP / vForce), and zero-malloc 10-core GCD baselines.
 bm_status vs_battery_prepare(const vs_request *request, vs_pair *pair,
                              char *message, size_t message_size);
+
+// Whole-machine baremetal computational macroeconomics, dynamic programming,
+// heterogeneous-agent general equilibrium, rational-expectations DSGE, and
+// mean-field games cases (HETERO batched stochastic VFI + Howard, HETERO
+// batched Carroll EGM, HETERO batched Aiyagari GE + Young lottery histogram,
+// HETERO batched DSGE Klein QZ + IRF + discrete Lyapunov, single-CB GPU
+// continuous-time Achdou-Moll MFG HJB + adjoint KFE, and HETERO batched
+// Arrow-Debreu CES/CD Walrasian equilibrium) raced head to head against Apple
+// MPSGraph (ex1/ex0/l1/l0 + .ev), Accelerate ($NEWLAPACK sgges_/sgesv_,
+// vForce, vDSP), and zero-malloc 10-core GCD.
+bm_status vs_econ_prepare(const vs_request *request, vs_pair *pair,
+                          char *message, size_t message_size);
 #endif
