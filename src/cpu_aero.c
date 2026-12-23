@@ -23,6 +23,12 @@
 // Apple compute framework calls.
 
 #define AERO_HIDDEN __attribute__((visibility("hidden")))
+extern AERO_HIDDEN bm_status bm_cpu_lapack_gemm_f32_sub(
+    size_t m, size_t n, size_t k, const float *a, size_t lda, int ta,
+    const float *b, size_t ldb, int tb, float *c, size_t ldc);
+extern AERO_HIDDEN void bm_cpu_lapack_laswp_f32(
+    float *a, size_t lda, size_t c0, size_t c1, size_t k1, size_t k2,
+    const int32_t *ipiv, int rev);
 #define AERO_MAX_RAM_BYTES ((uint64_t)6ull << 30)
 #define AERO_ST_NONFINITE 1u
 #define AERO_ST_RANGE 2u
@@ -578,56 +584,131 @@ bm_status bm_aero_flutter_params_check(const bm_aero_flutter_params *p)
 
 // In-place row-major real pivoted LU factorization + single/multi-RHS solve.
 // Returns 0 on success, -1 on singular pivot, -2 on non-finite value.
+// Pure normal-mode ARM64 NEON blocked LU factorization (NB=16 with 4x8
+// register-blocked outer-product trailing update). Zero SVE, zero extra RAM.
 static int dense_lu_factor_f32(float *A, uint32_t *piv, uint32_t n)
 {
     for (uint32_t i = 0u; i < n; i++) piv[i] = i;
-    for (uint32_t k = 0u; k < n; k++) {
-        uint32_t best = k;
-        float mx = fabsf(A[(size_t)k * n + k]);
-        if (!isfinite(mx)) return -2;
-        for (uint32_t i = k + 1u; i < n; i++) {
-            float v = fabsf(A[(size_t)i * n + k]);
-            if (!isfinite(v)) return -2;
-            if (v > mx) {
-                mx = v;
-                best = i;
+    const uint32_t NB = 16u;
+    for (uint32_t k0 = 0u; k0 < n; k0 += NB) {
+        uint32_t kb = (n - k0) < NB ? (n - k0) : NB;
+        uint32_t k1 = k0 + kb;
+        // 1. Factor panel columns [k0, k1) across rows [k0, n)
+        for (uint32_t k = k0; k < k1; k++) {
+            uint32_t best = k;
+            float mx = fabsf(A[(size_t)k * n + k]);
+            if (!isfinite(mx)) return -2;
+            for (uint32_t i = k + 1u; i < n; i++) {
+                float v = fabsf(A[(size_t)i * n + k]);
+                if (!isfinite(v)) return -2;
+                if (v > mx) {
+                    mx = v;
+                    best = i;
+                }
+            }
+            if (mx <= 1.0e-30f) return -1;
+            if (best != k) {
+                uint32_t tp = piv[k];
+                piv[k] = piv[best];
+                piv[best] = tp;
+                float *rk = A + (size_t)k * n;
+                float *rb = A + (size_t)best * n;
+                uint32_t j = 0u;
+                for (; j + 4u <= n; j += 4u) {
+                    float32x4_t vk = vld1q_f32(rk + j);
+                    float32x4_t vb = vld1q_f32(rb + j);
+                    vst1q_f32(rk + j, vb);
+                    vst1q_f32(rb + j, vk);
+                }
+                for (; j < n; j++) {
+                    float t = rk[j];
+                    rk[j] = rb[j];
+                    rb[j] = t;
+                }
+            }
+            float akk = A[(size_t)k * n + k];
+            const float *rk = A + (size_t)k * n;
+            for (uint32_t i = k + 1u; i < n; i++) {
+                float *ri = A + (size_t)i * n;
+                float lik = ri[k] / akk;
+                if (!isfinite(lik)) return -2;
+                ri[k] = lik;
+                for (uint32_t j = k + 1u; j < k1; j++) ri[j] -= lik * rk[j];
             }
         }
-        if (mx <= 1.0e-30f) return -1;
-        if (best != k) {
-            uint32_t tp = piv[k];
-            piv[k] = piv[best];
-            piv[best] = tp;
-            float *rk = A + (size_t)k * n;
-            float *rb = A + (size_t)best * n;
-            uint32_t j = 0u;
-            for (; j + 4u <= n; j += 4u) {
-                float32x4_t vk = vld1q_f32(rk + j);
-                float32x4_t vb = vld1q_f32(rb + j);
-                vst1q_f32(rk + j, vb);
-                vst1q_f32(rb + j, vk);
+        if (k1 >= n) break;
+        // 2. Solve U12 in-place: L11 * U12 = A12 (rows [k0, k1), cols [k1, n))
+        for (uint32_t i = k0 + 1u; i < k1; i++) {
+            float *ri = A + (size_t)i * n;
+            for (uint32_t p = k0; p < i; p++) {
+                const float *rp = A + (size_t)p * n;
+                float32x4_t vlp = vdupq_n_f32(ri[p]);
+                uint32_t j = k1;
+                for (; j + 8u <= n; j += 8u) {
+                    vst1q_f32(ri + j, vfmsq_f32(vld1q_f32(ri + j), vlp, vld1q_f32(rp + j)));
+                    vst1q_f32(ri + j + 4u, vfmsq_f32(vld1q_f32(ri + j + 4u), vlp, vld1q_f32(rp + j + 4u)));
+                }
+                for (; j + 4u <= n; j += 4u) {
+                    vst1q_f32(ri + j, vfmsq_f32(vld1q_f32(ri + j), vlp, vld1q_f32(rp + j)));
+                }
+                for (; j < n; j++) ri[j] -= ri[p] * rp[j];
+            }
+        }
+        // 3. Trailing update A22 -= L21 * U12 with 4x8 NEON register blocking
+        uint32_t i = k1;
+        for (; i + 4u <= n; i += 4u) {
+            float *r0 = A + (size_t)(i + 0u) * n;
+            float *r1 = A + (size_t)(i + 1u) * n;
+            float *r2 = A + (size_t)(i + 2u) * n;
+            float *r3 = A + (size_t)(i + 3u) * n;
+            uint32_t j = k1;
+            for (; j + 8u <= n; j += 8u) {
+                float32x4_t c00 = vld1q_f32(r0 + j), c01 = vld1q_f32(r0 + j + 4u);
+                float32x4_t c10 = vld1q_f32(r1 + j), c11 = vld1q_f32(r1 + j + 4u);
+                float32x4_t c20 = vld1q_f32(r2 + j), c21 = vld1q_f32(r2 + j + 4u);
+                float32x4_t c30 = vld1q_f32(r3 + j), c31 = vld1q_f32(r3 + j + 4u);
+                for (uint32_t p = k0; p < k1; p++) {
+                    const float *up = A + (size_t)p * n + j;
+                    float32x4_t u0 = vld1q_f32(up), u1 = vld1q_f32(up + 4u);
+                    float32x4_t l0 = vdupq_n_f32(r0[p]);
+                    float32x4_t l1 = vdupq_n_f32(r1[p]);
+                    float32x4_t l2 = vdupq_n_f32(r2[p]);
+                    float32x4_t l3 = vdupq_n_f32(r3[p]);
+                    c00 = vfmsq_f32(c00, l0, u0); c01 = vfmsq_f32(c01, l0, u1);
+                    c10 = vfmsq_f32(c10, l1, u0); c11 = vfmsq_f32(c11, l1, u1);
+                    c20 = vfmsq_f32(c20, l2, u0); c21 = vfmsq_f32(c21, l2, u1);
+                    c30 = vfmsq_f32(c30, l3, u0); c31 = vfmsq_f32(c31, l3, u1);
+                }
+                vst1q_f32(r0 + j, c00); vst1q_f32(r0 + j + 4u, c01);
+                vst1q_f32(r1 + j, c10); vst1q_f32(r1 + j + 4u, c11);
+                vst1q_f32(r2 + j, c20); vst1q_f32(r2 + j + 4u, c21);
+                vst1q_f32(r3 + j, c30); vst1q_f32(r3 + j + 4u, c31);
             }
             for (; j < n; j++) {
-                float t = rk[j];
-                rk[j] = rb[j];
-                rb[j] = t;
+                float s0 = r0[j], s1 = r1[j], s2 = r2[j], s3 = r3[j];
+                for (uint32_t p = k0; p < k1; p++) {
+                    float up = A[(size_t)p * n + j];
+                    s0 -= r0[p] * up; s1 -= r1[p] * up;
+                    s2 -= r2[p] * up; s3 -= r3[p] * up;
+                }
+                r0[j] = s0; r1[j] = s1; r2[j] = s2; r3[j] = s3;
             }
         }
-        float akk = A[(size_t)k * n + k];
-        const float *rk = A + (size_t)k * n;
-        for (uint32_t i = k + 1u; i < n; i++) {
+        for (; i < n; i++) {
             float *ri = A + (size_t)i * n;
-            float lik = ri[k] / akk;
-            if (!isfinite(lik)) return -2;
-            ri[k] = lik;
-            float32x4_t vlik = vdupq_n_f32(lik);
-            uint32_t j = k + 1u;
+            uint32_t j = k1;
             for (; j + 4u <= n; j += 4u) {
-                float32x4_t vri = vld1q_f32(ri + j);
-                float32x4_t vrk = vld1q_f32(rk + j);
-                vst1q_f32(ri + j, vfmsq_f32(vri, vlik, vrk));
+                float32x4_t c0 = vld1q_f32(ri + j);
+                for (uint32_t p = k0; p < k1; p++) {
+                    c0 = vfmsq_f32(c0, vdupq_n_f32(ri[p]), vld1q_f32(A + (size_t)p * n + j));
+                }
+                vst1q_f32(ri + j, c0);
             }
-            for (; j < n; j++) ri[j] -= lik * rk[j];
+            for (; j < n; j++) {
+                float s = ri[j];
+                for (uint32_t p = k0; p < k1; p++) s -= ri[p] * A[(size_t)p * n + j];
+                ri[j] = s;
+            }
         }
     }
     return 0;
@@ -937,10 +1018,149 @@ static int real_eigvals_qr(const float *A_in, uint32_t n, float *wr_out,
 
 typedef struct vlm_asm_ctx {
     const float *v1_xyz, *v2_xyz, *cp_xyz, *nrm_xyz;
-    float *A, *T;
+    const float *x1s, *y1s, *z1s, *x2s, *y2s, *z2s;
+    float *A, *LU, *aic_out, *T;
     uint32_t N, r0, r1, parts;
     float eps2;
 } vlm_asm_ctx;
+
+static inline float32x4_t aero_fast_sqrt_f32(float32x4_t x)
+{
+    uint32x4_t pos = vcgtq_f32(x, vdupq_n_f32(0.0f));
+    float32x4_t e = vrsqrteq_f32(x);
+    e = vmulq_f32(e, vrsqrtsq_f32(vmulq_f32(x, e), e));
+    e = vmulq_f32(e, vrsqrtsq_f32(vmulq_f32(x, e), e));
+    return vbslq_f32(pos, vmulq_f32(x, e), vdupq_n_f32(0.0f));
+}
+
+static inline float32x4_t aero_fast_rcp_f32(float32x4_t x)
+{
+    float32x4_t e = vrecpeq_f32(x);
+    e = vmulq_f32(e, vrecpsq_f32(x, e));
+    e = vmulq_f32(e, vrecpsq_f32(x, e));
+    return e;
+}
+
+static inline void vlm_asm_row_neon(const vlm_asm_ctx *c, uint32_t i)
+{
+    const uint32_t N = c->N;
+    const float eps2 = c->eps2;
+    const float inv4pi = AERO_INV_4PI_F;
+    const float inv2pi = AERO_INV_2PI_F;
+    const float xc = c->cp_xyz[i * 3u + 0u];
+    const float yc = c->cp_xyz[i * 3u + 1u];
+    const float zc = c->cp_xyz[i * 3u + 2u];
+    float nx = c->nrm_xyz[i * 3u + 0u];
+    float ny = c->nrm_xyz[i * 3u + 1u];
+    float nz = c->nrm_xyz[i * 3u + 2u];
+    float nn = norm3_safe_f32(nx, ny, nz);
+    nx /= nn; ny /= nn; nz /= nn;
+
+    const float y1i = c->y1s[i], z1i = c->z1s[i];
+    const float y2i = c->y2s[i], z2i = c->z2s[i];
+    const float ymi = 0.5f * (y1i + y2i), zmi = 0.5f * (z1i + z2i);
+    const float dyi = y2i - y1i, dzi = z2i - z1i;
+
+    float *Ai = c->A + (size_t)i * N;
+    float *LUi = c->LU != NULL ? c->LU + (size_t)i * N : NULL;
+    float *AICi = c->aic_out != NULL ? c->aic_out + (size_t)i * N : NULL;
+    float *Ti = c->T != NULL ? c->T + (size_t)i * N : NULL;
+
+    const float32x4_t vxc = vdupq_n_f32(xc), vyc = vdupq_n_f32(yc), vzc = vdupq_n_f32(zc);
+    const float32x4_t vnx = vdupq_n_f32(nx), vny = vdupq_n_f32(ny), vnz = vdupq_n_f32(nz);
+    const float32x4_t vymi = vdupq_n_f32(ymi), vzmi = vdupq_n_f32(zmi);
+    const float32x4_t vdyi = vdupq_n_f32(dyi), vdzi = vdupq_n_f32(dzi);
+    const float32x4_t veps2 = vdupq_n_f32(eps2);
+    const float32x4_t v4pi = vdupq_n_f32(inv4pi);
+    const float32x4_t v2pi = vdupq_n_f32(-inv2pi);
+    const float32x4_t vzero = vdupq_n_f32(0.0f);
+
+    uint32_t j = 0u;
+    for (; j + 4u <= N; j += 4u) {
+        float32x4_t p1x = vld1q_f32(c->x1s + j), p1y = vld1q_f32(c->y1s + j), p1z = vld1q_f32(c->z1s + j);
+        float32x4_t p2x = vld1q_f32(c->x2s + j), p2y = vld1q_f32(c->y2s + j), p2z = vld1q_f32(c->z2s + j);
+        float32x4_t r1x = vsubq_f32(vxc, p1x), r1y = vsubq_f32(vyc, p1y), r1z = vsubq_f32(vzc, p1z);
+        float32x4_t r2x = vsubq_f32(vxc, p2x), r2y = vsubq_f32(vyc, p2y), r2z = vsubq_f32(vzc, p2z);
+        float32x4_t nr1 = aero_fast_sqrt_f32(vfmaq_f32(vfmaq_f32(vmulq_f32(r1x, r1x), r1y, r1y), r1z, r1z));
+        float32x4_t nr2 = aero_fast_sqrt_f32(vfmaq_f32(vfmaq_f32(vmulq_f32(r2x, r2x), r2y, r2y), r2z, r2z));
+        float32x4_t cx = vfmsq_f32(vmulq_f32(r1y, r2z), r1z, r2y);
+        float32x4_t cy = vfmsq_f32(vmulq_f32(r1z, r2x), r1x, r2z);
+        float32x4_t cz = vfmsq_f32(vmulq_f32(r1x, r2y), r1y, r2x);
+        float32x4_t r12 = vmulq_f32(nr1, nr2), rsum = vaddq_f32(nr1, nr2);
+        float32x4_t dot12 = vfmaq_f32(vfmaq_f32(vmulq_f32(r1x, r2x), r1y, r2y), r1z, r2z);
+        float32x4_t db = vfmaq_f32(vmulq_f32(r12, vaddq_f32(r12, dot12)), veps2, vmulq_f32(rsum, rsum));
+        float32x4_t sb = vbslq_f32(vcgtq_f32(db, vzero),
+                                   vmulq_f32(vmulq_f32(v4pi, rsum), aero_fast_rcp_f32(db)), vzero);
+        float32x4_t vx = vmulq_f32(sb, cx), vy = vmulq_f32(sb, cy), vz = vmulq_f32(sb, cz);
+
+        // Single-division trailing leg algebra: 1/(nr*a/(nr+rx) + eps2) = (nr+rx)/(nr*a + eps2*(nr+rx))
+        float32x4_t a2 = vfmaq_f32(vmulq_f32(r2y, r2y), r2z, r2z);
+        float32x4_t p2s = vaddq_f32(nr2, r2x);
+        uint32x4_t m2 = vcgtq_f32(r2x, vzero);
+        float32x4_t den2 = vbslq_f32(m2, vfmaq_f32(vmulq_f32(nr2, a2), veps2, p2s),
+                                         vfmaq_f32(veps2, nr2, vsubq_f32(nr2, r2x)));
+        float32x4_t s2 = vmulq_f32(vbslq_f32(m2, vmulq_f32(v4pi, p2s), v4pi),
+                                   aero_fast_rcp_f32(den2));
+        float32x4_t a1 = vfmaq_f32(vmulq_f32(r1y, r1y), r1z, r1z);
+        float32x4_t p1s = vaddq_f32(nr1, r1x);
+        uint32x4_t m1 = vcgtq_f32(r1x, vzero);
+        float32x4_t den1 = vbslq_f32(m1, vfmaq_f32(vmulq_f32(nr1, a1), veps2, p1s),
+                                         vfmaq_f32(veps2, nr1, vsubq_f32(nr1, r1x)));
+        float32x4_t s1 = vmulq_f32(vbslq_f32(m1, vmulq_f32(v4pi, p1s), v4pi),
+                                   aero_fast_rcp_f32(den1));
+
+        vy = vfmaq_f32(vfmsq_f32(vy, s2, r2z), s1, r1z);
+        vz = vfmsq_f32(vfmaq_f32(vz, s2, r2y), s1, r1y);
+        float32x4_t vaij = vfmaq_f32(vfmaq_f32(vmulq_f32(vx, vnx), vy, vny), vz, vnz);
+        vst1q_f32(Ai + j, vaij);
+        if (LUi != NULL) vst1q_f32(LUi + j, vaij);
+        if (AICi != NULL) vst1q_f32(AICi + j, vaij);
+
+        if (Ti != NULL) {
+            float32x4_t dy2 = vsubq_f32(vymi, p2y), dz2 = vsubq_f32(vzmi, p2z);
+            float32x4_t dy1 = vsubq_f32(vymi, p1y), dz1 = vsubq_f32(vzmi, p1z);
+            float32x4_t d2t = vfmaq_f32(vfmaq_f32(veps2, dy2, dy2), dz2, dz2);
+            float32x4_t d1t = vfmaq_f32(vfmaq_f32(veps2, dy1, dy1), dz1, dz1);
+            float32x4_t t2 = vmulq_f32(vfmaq_f32(vmulq_f32(dy2, vdyi), dz2, vdzi),
+                                       aero_fast_rcp_f32(d2t));
+            float32x4_t t1 = vmulq_f32(vfmaq_f32(vmulq_f32(dy1, vdyi), dz1, vdzi),
+                                       aero_fast_rcp_f32(d1t));
+            vst1q_f32(Ti + j, vmulq_f32(vsubq_f32(t2, t1), v2pi));
+        }
+    }
+    for (; j < N; j++) {
+        const float x1 = c->x1s[j], y1 = c->y1s[j], z1 = c->z1s[j];
+        const float x2 = c->x2s[j], y2 = c->y2s[j], z2 = c->z2s[j];
+        const float r1x = xc - x1, r1y = yc - y1, r1z = zc - z1;
+        const float r2x = xc - x2, r2y = yc - y2, r2z = zc - z2;
+        const float nr1 = sqrtf(r1x * r1x + r1y * r1y + r1z * r1z);
+        const float nr2 = sqrtf(r2x * r2x + r2y * r2y + r2z * r2z);
+        const float cx = r1y * r2z - r1z * r2y, cy = r1z * r2x - r1x * r2z, cz = r1x * r2y - r1y * r2x;
+        const float r12 = nr1 * nr2, rsum = nr1 + nr2, dot12 = r1x * r2x + r1y * r2y + r1z * r2z;
+        const float db = r12 * (r12 + dot12) + eps2 * (rsum * rsum);
+        float vx = 0.0f, vy = 0.0f, vz = 0.0f;
+        if (db > 0.0f) { float sb = (inv4pi * rsum) / db; vx = sb * cx; vy = sb * cy; vz = sb * cz; }
+        const float a2 = r2y * r2y + r2z * r2z;
+        const float s2 = r2x > 0.0f ? (inv4pi * (nr2 + r2x)) / (nr2 * a2 + eps2 * (nr2 + r2x))
+                                    : inv4pi / (nr2 * (nr2 - r2x) + eps2);
+        vy += s2 * (-r2z); vz += s2 * r2y;
+        const float a1 = r1y * r1y + r1z * r1z;
+        const float s1 = r1x > 0.0f ? (inv4pi * (nr1 + r1x)) / (nr1 * a1 + eps2 * (nr1 + r1x))
+                                    : inv4pi / (nr1 * (nr1 - r1x) + eps2);
+        vy -= s1 * (-r1z); vz -= s1 * r1y;
+        float aij = vx * nx + vy * ny + vz * nz;
+        Ai[j] = aij;
+        if (LUi != NULL) LUi[j] = aij;
+        if (AICi != NULL) AICi[j] = aij;
+        if (Ti != NULL) {
+            const float dy2 = ymi - y2, dz2 = zmi - z2;
+            const float dy1 = ymi - y1, dz1 = zmi - z1;
+            const float t2 = (dy2 * dyi + dz2 * dzi) / (dy2 * dy2 + dz2 * dz2 + eps2);
+            const float t1 = (dy1 * dyi + dz1 * dzi) / (dy1 * dy1 + dz1 * dz1 + eps2);
+            Ti[j] = -(t2 - t1) * inv2pi;
+        }
+    }
+}
 
 static void vlm_asm_worker(void *vctx, uint32_t part)
 {
@@ -949,114 +1169,41 @@ static void vlm_asm_worker(void *vctx, uint32_t part)
     const uint32_t i0 = c->r0 + (uint32_t)(((uint64_t)total * part) / c->parts);
     const uint32_t i1 =
         c->r0 + (uint32_t)(((uint64_t)total * (part + 1u)) / c->parts);
-    const uint32_t N = c->N;
-    const float eps2 = c->eps2;
-    const float inv4pi = AERO_INV_4PI_F;
-    const float inv2pi = AERO_INV_2PI_F;
-
     for (uint32_t i = i0; i < i1; i++) {
-        const float xc = c->cp_xyz[i * 3u + 0u];
-        const float yc = c->cp_xyz[i * 3u + 1u];
-        const float zc = c->cp_xyz[i * 3u + 2u];
-        float nx = c->nrm_xyz[i * 3u + 0u];
-        float ny = c->nrm_xyz[i * 3u + 1u];
-        float nz = c->nrm_xyz[i * 3u + 2u];
-        float nn = norm3_safe_f32(nx, ny, nz);
-        nx /= nn;
-        ny /= nn;
-        nz /= nn;
-
-        const float y1i = c->v1_xyz[i * 3u + 1u];
-        const float z1i = c->v1_xyz[i * 3u + 2u];
-        const float y2i = c->v2_xyz[i * 3u + 1u];
-        const float z2i = c->v2_xyz[i * 3u + 2u];
-        const float ymi = 0.5f * (y1i + y2i);
-        const float zmi = 0.5f * (z1i + z2i);
-        const float dyi = y2i - y1i;
-        const float dzi = z2i - z1i;
-
-        float *Ai = c->A + (size_t)i * N;
-        float *Ti = c->T != NULL ? c->T + (size_t)i * N : NULL;
-
-        for (uint32_t j = 0u; j < N; j++) {
-            const float x1 = c->v1_xyz[j * 3u + 0u];
-            const float y1 = c->v1_xyz[j * 3u + 1u];
-            const float z1 = c->v1_xyz[j * 3u + 2u];
-            const float x2 = c->v2_xyz[j * 3u + 0u];
-            const float y2 = c->v2_xyz[j * 3u + 1u];
-            const float z2 = c->v2_xyz[j * 3u + 2u];
-
-            const float r1x = xc - x1, r1y = yc - y1, r1z = zc - z1;
-            const float r2x = xc - x2, r2y = yc - y2, r2z = zc - z2;
-            const float nr1 = sqrtf(r1x * r1x + r1y * r1y + r1z * r1z);
-            const float nr2 = sqrtf(r2x * r2x + r2y * r2y + r2z * r2z);
-
-            // Bound segment A -> B
-            const float cx = r1y * r2z - r1z * r2y;
-            const float cy = r1z * r2x - r1x * r2z;
-            const float cz = r1x * r2y - r1y * r2x;
-            const float r12 = nr1 * nr2;
-            const float rsum = nr1 + nr2;
-            const float dot12 = r1x * r2x + r1y * r2y + r1z * r2z;
-            const float db = r12 * (r12 + dot12) + eps2 * (rsum * rsum);
-            float vx = 0.0f, vy = 0.0f, vz = 0.0f;
-            if (db > 0.0f) {
-                float sb = (inv4pi * rsum) / db;
-                vx = sb * cx;
-                vy = sb * cy;
-                vz = sb * cz;
-            }
-            // Starboard trailing leg B -> +inf x
-            const float a2 = r2y * r2y + r2z * r2z;
-            const float d2 = r2x > 0.0f ? (nr2 * a2) / (nr2 + r2x)
-                                        : nr2 * (nr2 - r2x);
-            const float s2 = inv4pi / (d2 + eps2);
-            vy += s2 * (-r2z);
-            vz += s2 * r2y;
-
-            // Port trailing leg +inf x -> A
-            const float a1 = r1y * r1y + r1z * r1z;
-            const float d1 = r1x > 0.0f ? (nr1 * a1) / (nr1 + r1x)
-                                        : nr1 * (nr1 - r1x);
-            const float s1 = inv4pi / (d1 + eps2);
-            vy -= s1 * (-r1z);
-            vz -= s1 * r1y;
-
-            Ai[j] = vx * nx + vy * ny + vz * nz;
-
-            if (Ti != NULL) {
-                const float dy2 = ymi - y2, dz2 = zmi - z2;
-                const float dy1 = ymi - y1, dz1 = zmi - z1;
-                const float t2 = (dy2 * dyi + dz2 * dzi) /
-                                 (dy2 * dy2 + dz2 * dz2 + eps2);
-                const float t1 = (dy1 * dyi + dz1 * dzi) /
-                                 (dy1 * dy1 + dz1 * dz1 + eps2);
-                Ti[j] = -(t2 - t1) * inv2pi;
-            }
-        }
+        vlm_asm_row_neon(c, i);
     }
 }
 
 AERO_HIDDEN void bm_aero_cpu_vlm_asm_range(
     const float *v1_xyz, const float *v2_xyz, const float *cp_xyz,
-    const float *nrm_xyz, float *A, float *T, uint32_t N, uint32_t r0,
-    uint32_t r1, float eps2, uint32_t threads)
+    const float *nrm_xyz, float *A, float *LU, float *aic_out, float *T,
+    uint32_t N, uint32_t r0, uint32_t r1, float eps2, uint32_t threads)
 {
     if (r0 >= r1) return;
+    int sl_s = -1;
+    float *soa = (float *)aero_scratch_alloc((size_t)N * 6u * sizeof(float), &sl_s);
+    if (soa == NULL) return;
+    float *x1s = soa, *y1s = x1s + N, *z1s = y1s + N;
+    float *x2s = z1s + N, *y2s = x2s + N, *z2s = y2s + N;
+    for (uint32_t j = 0u; j < N; j++) {
+        x1s[j] = v1_xyz[j * 3u + 0u]; y1s[j] = v1_xyz[j * 3u + 1u]; z1s[j] = v1_xyz[j * 3u + 2u];
+        x2s[j] = v2_xyz[j * 3u + 0u]; y2s[j] = v2_xyz[j * 3u + 1u]; z2s[j] = v2_xyz[j * 3u + 2u];
+    }
     uint32_t parts = resolve_threads(threads, r1 - r0, 4u);
-    vlm_asm_ctx ctx = {v1_xyz, v2_xyz, cp_xyz, nrm_xyz, A,
-                       T,      N,      r0,     r1,      parts,
-                       eps2};
+    vlm_asm_ctx ctx = {v1_xyz, v2_xyz, cp_xyz, nrm_xyz, x1s, y1s, z1s,
+                       x2s,    y2s,    z2s,    A,       LU,  aic_out, T,
+                       N,      r0,     r1,     parts,   eps2};
     if (parts <= 1u) {
         vlm_asm_worker(&ctx, 0u);
     } else {
         bm_sme_pool_run(vlm_asm_worker, &ctx, parts);
     }
+    aero_scratch_free(soa, sl_s);
 }
 
 typedef struct vlm_post_ctx {
     const float *v1_xyz, *v2_xyz, *cp_xyz, *nrm_xyz, *area, *cond;
-    const float *A_orig, *T, *rhs, *gam_mat;
+    const float *A_orig, *T, *rhs, *gam_mat, *tgam_mat, *agam_mat;
     float *gamma_out, *dcp_out, *coeffs_out;
     const bm_aero_vlm_params *p;
     uint32_t c0, c1, parts;
@@ -1083,6 +1230,98 @@ static void vlm_post_worker(void *vctx, uint32_t part)
     const float ar = (b_ref * b_ref) / s_ref;
     double tot = 0.0, aux = 0.0, sc = 0.0, ss = 0.0, pk = 0.0;
     uint32_t fl = 0u;
+
+    if (ctx->tgam_mat != NULL && ctx->agam_mat != NULL && s1 > s0) {
+        // Cache-friendly tiled outer-i loop: reads gam_mat, tgam_mat, agam_mat,
+        // rhs contiguously across up to 16 conditions per panel i, eliminating
+        // power-of-2 column-stride cache misses and redundant geometry loads.
+        for (uint32_t c_blk = s0; c_blk < s1; c_blk += 16u) {
+            const uint32_t mc = (s1 - c_blk) < 16u ? (s1 - c_blk) : 16u;
+            float ca_a[16], sa_a[16], vx0_a[16], vy0_a[16], vz0_a[16];
+            float ox_a[16], oy_a[16], oz_a[16], vinf_a[16];
+            double inv_v2_a[16];
+            double fx_a[16] = {0}, fy_a[16] = {0}, fz_a[16] = {0};
+            double mx_a[16] = {0}, my_a[16] = {0}, mz_a[16] = {0};
+            double di_a[16] = {0}, bm_a[16] = {0}, rm_a[16] = {0};
+            for (uint32_t u = 0u; u < mc; u++) {
+                const uint32_t c = c_blk + u;
+                const float al = ctx->cond[c * 6u + 0u], be = ctx->cond[c * 6u + 1u];
+                const float ph = ctx->cond[c * 6u + 2u], qh = ctx->cond[c * 6u + 3u],
+                            rh = ctx->cond[c * 6u + 4u], vi = ctx->cond[c * 6u + 5u];
+                const float ca = cosf(al), sa = sinf(al), cb = cosf(be), sb = sinf(be);
+                ca_a[u] = ca; sa_a[u] = sa; vinf_a[u] = vi;
+                vx0_a[u] = vi * ca * cb; vy0_a[u] = -vi * sb; vz0_a[u] = vi * sa * cb;
+                ox_a[u] = (2.0f * vi * ph) / b_ref;
+                oy_a[u] = (2.0f * vi * qh) / c_ref;
+                oz_a[u] = (2.0f * vi * rh) / b_ref;
+                inv_v2_a[u] = 1.0 / ((double)vi * (double)vi);
+            }
+            for (uint32_t i = 0u; i < N; i++) {
+                const float x1 = ctx->v1_xyz[i * 3u + 0u], y1 = ctx->v1_xyz[i * 3u + 1u], z1 = ctx->v1_xyz[i * 3u + 2u];
+                const float x2 = ctx->v2_xyz[i * 3u + 0u], y2 = ctx->v2_xyz[i * 3u + 1u], z2 = ctx->v2_xyz[i * 3u + 2u];
+                const float lx = x2 - x1, ly = y2 - y1, lz = z2 - z1;
+                const float bx = 0.5f * (x1 + x2) - xr, by = 0.5f * (y1 + y2) - yr, bz = 0.5f * (z1 + z2) - zr;
+                float nx = 0.0f, ny = 0.0f, nz = 0.0f, inv_na = 0.0f;
+                if (ctx->dcp_out != NULL) {
+                    nx = ctx->nrm_xyz[i * 3u + 0u]; ny = ctx->nrm_xyz[i * 3u + 1u]; nz = ctx->nrm_xyz[i * 3u + 2u];
+                    float nn = norm3_safe_f32(nx, ny, nz);
+                    inv_na = 2.0f / (nn * ctx->area[i]);
+                }
+                const float *gr = ctx->gam_mat + (size_t)i * C + c_blk;
+                const float *tr = ctx->tgam_mat + (size_t)i * C + c_blk;
+                const float *ar_p = ctx->agam_mat + (size_t)i * C + c_blk;
+                const float *rr = ctx->rhs + (size_t)i * C + c_blk;
+                for (uint32_t u = 0u; u < mc; u++) {
+                    const uint32_t c = c_blk + u;
+                    const float gi = gr[u];
+                    if (!isfinite(gi)) fl |= AERO_ST_NONFINITE;
+                    ctx->gamma_out[(size_t)c * N + i] = gi;
+                    ssq_add_d(&sc, &ss, (double)gi);
+                    double agv = fabs((double)gi);
+                    if (agv > pk) pk = agv;
+                    const float vlx = vx0_a[u] - (oy_a[u] * bz - oz_a[u] * by);
+                    const float vly = vy0_a[u] - (oz_a[u] * bx - ox_a[u] * bz);
+                    const float vlz = vz0_a[u] - (ox_a[u] * by - oy_a[u] * bx);
+                    const double fi_x = (double)gi * (double)(vly * lz - vlz * ly);
+                    const double fi_y = (double)gi * (double)(vlz * lx - vlx * lz);
+                    const double fi_z = (double)gi * (double)(vlx * ly - vly * lx);
+                    fx_a[u] += fi_x; fy_a[u] += fi_y; fz_a[u] += fi_z;
+                    mx_a[u] += (double)by * fi_z - (double)bz * fi_y;
+                    my_a[u] += (double)bz * fi_x - (double)bx * fi_z;
+                    mz_a[u] += (double)bx * fi_y - (double)by * fi_x;
+                    if (ctx->dcp_out != NULL) {
+                        double fn = fi_x * nx + fi_y * ny + fi_z * nz;
+                        ctx->dcp_out[(size_t)c * N + i] = (float)(fn * inv_na * inv_v2_a[u]);
+                    }
+                    di_a[u] += 0.5 * (double)gi * (double)tr[u];
+                    double bi = (double)rr[u], ab = fabs(bi), re = fabs((double)ar_p[u] - bi);
+                    if (ab > bm_a[u]) bm_a[u] = ab;
+                    if (re > rm_a[u]) rm_a[u] = re;
+                }
+            }
+            for (uint32_t u = 0u; u < mc; u++) {
+                const uint32_t c = c_blk + u;
+                const double q_s = 0.5 * (double)vinf_a[u] * (double)vinf_a[u] * (double)s_ref;
+                const double cl = (-fx_a[u] * (double)sa_a[u] + fz_a[u] * (double)ca_a[u]) / q_s;
+                const double cdi = di_a[u] / q_s;
+                const double e_osw = (fabs(cdi) > 1.0e-12 && fabs(cl) > 1.0e-8)
+                                         ? ((cl * cl) / (AERO_PI * (double)ar * cdi))
+                                         : 0.0;
+                float *co = ctx->coeffs_out + (size_t)c * 8u;
+                co[0] = (float)cl; co[1] = (float)cdi; co[2] = (float)(fy_a[u] / q_s);
+                co[3] = (float)(-mx_a[u] / (q_s * (double)b_ref));
+                co[4] = (float)(my_a[u] / (q_s * (double)c_ref));
+                co[5] = (float)(-mz_a[u] / (q_s * (double)b_ref));
+                co[6] = (float)e_osw;
+                co[7] = (float)(bm_a[u] > 0.0 ? rm_a[u] / bm_a[u] : rm_a[u]);
+                if (!isfinite(co[0]) || !isfinite(co[1]) || !isfinite(co[4])) fl |= AERO_ST_NONFINITE;
+                tot += cl; aux += cdi;
+            }
+        }
+        ctx->tot[part] = tot; ctx->aux[part] = aux;
+        ctx->sc[part] = sc; ctx->ss[part] = ss; ctx->pk[part] = pk; ctx->flags[part] = fl;
+        return;
+    }
 
     for (uint32_t c = s0; c < s1; c++) {
         const float al = ctx->cond[c * 6u + 0u];
@@ -1154,21 +1393,27 @@ static void vlm_post_worker(void *vctx, uint32_t part)
             }
 
             // Trefftz-plane dot product (T_i . gamma) & linear residual (A_i . gamma - b_i)
-            const float *Ti = ctx->T + (size_t)i * N;
-            const float *Ai = ctx->A_orig + (size_t)i * N;
-            float32x4_t vt = vdupq_n_f32(0.0f);
-            float32x4_t va = vdupq_n_f32(0.0f);
-            uint32_t j = 0u;
-            for (; j + 4u <= N; j += 4u) {
-                float32x4_t vg = vld1q_f32(gout + j);
-                vt = vfmaq_f32(vt, vld1q_f32(Ti + j), vg);
-                va = vfmaq_f32(va, vld1q_f32(Ai + j), vg);
-            }
-            double wt = (double)vaddvq_f32(vt);
-            double ag = (double)vaddvq_f32(va);
-            for (; j < N; j++) {
-                wt += (double)Ti[j] * (double)gout[j];
-                ag += (double)Ai[j] * (double)gout[j];
+            double wt = 0.0, ag = 0.0;
+            if (ctx->tgam_mat != NULL && ctx->agam_mat != NULL) {
+                wt = (double)ctx->tgam_mat[(size_t)i * C + c];
+                ag = (double)ctx->agam_mat[(size_t)i * C + c];
+            } else {
+                const float *Ti = ctx->T + (size_t)i * N;
+                const float *Ai = ctx->A_orig + (size_t)i * N;
+                float32x4_t vt = vdupq_n_f32(0.0f);
+                float32x4_t va = vdupq_n_f32(0.0f);
+                uint32_t j = 0u;
+                for (; j + 4u <= N; j += 4u) {
+                    float32x4_t vg = vld1q_f32(gout + j);
+                    vt = vfmaq_f32(vt, vld1q_f32(Ti + j), vg);
+                    va = vfmaq_f32(va, vld1q_f32(Ai + j), vg);
+                }
+                wt = (double)vaddvq_f32(vt);
+                ag = (double)vaddvq_f32(va);
+                for (; j < N; j++) {
+                    wt += (double)Ti[j] * (double)gout[j];
+                    ag += (double)Ai[j] * (double)gout[j];
+                }
             }
             di_sum += 0.5 * (double)gi * wt;
             double bi = (double)ctx->rhs[(size_t)i * C + c];
@@ -1252,6 +1497,315 @@ AERO_HIDDEN bm_status bm_aero_cpu_vlm_validate(
     return flags_to_status(fl);
 }
 
+// Dispatch VLM LU factorization to baremetal SME2 bm_cpu_sgetrf using
+// M4 Pro cluster-spanning thread counts (4 for N <= 512, 6 for N <= 1024,
+// auto 0 for N > 1024) to saturate both SME2 units without 10-thread spin convoy.
+AERO_HIDDEN bm_status bm_aero_cpu_vlm_lu_factor(uint32_t N, float *LU,
+                                                int32_t *ipiv, uint32_t threads)
+{
+    uint32_t lu_th = threads != 0u ? threads : (N <= 512u ? 4u : (N <= 1024u ? 6u : 0u));
+    int32_t info = 0;
+    bm_status st = bm_cpu_sgetrf(N, N, LU, N, ipiv, &info, lu_th);
+    return st != BM_OK ? st : (info != 0 ? BM_ERR_RANGE : BM_OK);
+}
+
+typedef struct vlm_rhs_ctx {
+    const float *cp_xyz, *nrm_xyz, *cv;
+    float *rhs, *xmat;
+    uint32_t N, nc, parts;
+    float xr, yr, zr;
+} vlm_rhs_ctx;
+
+static void vlm_rhs_worker(void *vctx, uint32_t part)
+{
+    vlm_rhs_ctx *c = (vlm_rhs_ctx *)vctx;
+    const uint32_t N = c->N, nc = c->nc;
+    const uint32_t i0 = (uint32_t)(((uint64_t)N * part) / c->parts);
+    const uint32_t i1 = (uint32_t)(((uint64_t)N * (part + 1u)) / c->parts);
+    for (uint32_t i = i0; i < i1; i++) {
+        float nx = c->nrm_xyz[i * 3u + 0u];
+        float ny = c->nrm_xyz[i * 3u + 1u];
+        float nz = c->nrm_xyz[i * 3u + 2u];
+        float nn = norm3_safe_f32(nx, ny, nz);
+        nx /= nn; ny /= nn; nz /= nn;
+        const float rx = c->cp_xyz[i * 3u + 0u] - c->xr;
+        const float ry = c->cp_xyz[i * 3u + 1u] - c->yr;
+        const float rz = c->cp_xyz[i * 3u + 2u] - c->zr;
+        float *ri = c->rhs + (size_t)i * nc;
+        float *xi = c->xmat + (size_t)i * nc;
+        for (uint32_t cc = 0u; cc < nc; cc++) {
+            const float *c6 = c->cv + cc * 6u;
+            float vlx = c6[0] - (c6[4] * rz - c6[5] * ry);
+            float vly = c6[1] - (c6[5] * rx - c6[3] * rz);
+            float vlz = c6[2] - (c6[3] * ry - c6[4] * rx);
+            float bval = -(vlx * nx + vly * ny + vlz * nz);
+            ri[cc] = bval;
+            xi[cc] = bval;
+        }
+    }
+}
+
+// Stack-packed 8 KB L1D-resident 8-wide 2-row NEON4 TRSM leaves (m <= 256).
+// Eliminates L1D cache-set conflicts on power-of-2 ldb (64, 128) while keeping
+// SME2 recursive calls coarse (2 at N=512, 6 at N=1024, 14 at N=2048).
+static void vlm_trsm_lower_leaf(uint32_t m, uint32_t nc, const float *L,
+                                uint32_t lda, float *X, uint32_t ldb)
+{
+    float B[256 * 8];
+    for (uint32_t c0 = 0u; c0 < nc; c0 += 8u) {
+        const uint32_t w = (nc - c0) < 8u ? (nc - c0) : 8u;
+        if (w == 8u) {
+            for (uint32_t r = 0u; r < m; r++) {
+                const float *src = X + (size_t)r * ldb + c0;
+                vst1q_f32(B + r * 8u, vld1q_f32(src));
+                vst1q_f32(B + r * 8u + 4u, vld1q_f32(src + 4u));
+            }
+            uint32_t i = 0u;
+            for (; i + 1u < m; i += 2u) {
+                const float *L0 = L + (size_t)i * lda;
+                const float *L1 = L + (size_t)(i + 1u) * lda;
+                float *B0 = B + i * 8u, *B1 = B + (i + 1u) * 8u;
+                float32x4_t s00 = vld1q_f32(B0), s01 = vld1q_f32(B0 + 4u);
+                float32x4_t s10 = vld1q_f32(B1), s11 = vld1q_f32(B1 + 4u);
+                uint32_t k = 0u;
+                for (; k + 4u <= i; k += 4u) {
+                    float32x4_t l0 = vld1q_f32(L0 + k), l1 = vld1q_f32(L1 + k);
+                    const float *bk = B + k * 8u;
+                    float32x4_t a0 = vld1q_f32(bk + 0u), a1 = vld1q_f32(bk + 4u);
+                    s00 = vfmsq_laneq_f32(s00, a0, l0, 0); s01 = vfmsq_laneq_f32(s01, a1, l0, 0);
+                    s10 = vfmsq_laneq_f32(s10, a0, l1, 0); s11 = vfmsq_laneq_f32(s11, a1, l1, 0);
+                    a0 = vld1q_f32(bk + 8u); a1 = vld1q_f32(bk + 12u);
+                    s00 = vfmsq_laneq_f32(s00, a0, l0, 1); s01 = vfmsq_laneq_f32(s01, a1, l0, 1);
+                    s10 = vfmsq_laneq_f32(s10, a0, l1, 1); s11 = vfmsq_laneq_f32(s11, a1, l1, 1);
+                    a0 = vld1q_f32(bk + 16u); a1 = vld1q_f32(bk + 20u);
+                    s00 = vfmsq_laneq_f32(s00, a0, l0, 2); s01 = vfmsq_laneq_f32(s01, a1, l0, 2);
+                    s10 = vfmsq_laneq_f32(s10, a0, l1, 2); s11 = vfmsq_laneq_f32(s11, a1, l1, 2);
+                    a0 = vld1q_f32(bk + 24u); a1 = vld1q_f32(bk + 28u);
+                    s00 = vfmsq_laneq_f32(s00, a0, l0, 3); s01 = vfmsq_laneq_f32(s01, a1, l0, 3);
+                    s10 = vfmsq_laneq_f32(s10, a0, l1, 3); s11 = vfmsq_laneq_f32(s11, a1, l1, 3);
+                }
+                for (; k < i; k++) {
+                    const float *bk = B + k * 8u;
+                    float32x4_t a0 = vld1q_f32(bk), a1 = vld1q_f32(bk + 4u);
+                    s00 = vfmsq_n_f32(s00, a0, L0[k]); s01 = vfmsq_n_f32(s01, a1, L0[k]);
+                    s10 = vfmsq_n_f32(s10, a0, L1[k]); s11 = vfmsq_n_f32(s11, a1, L1[k]);
+                }
+                vst1q_f32(B0, s00); vst1q_f32(B0 + 4u, s01);
+                s10 = vfmsq_n_f32(s10, s00, L1[i]); s11 = vfmsq_n_f32(s11, s01, L1[i]);
+                vst1q_f32(B1, s10); vst1q_f32(B1 + 4u, s11);
+            }
+            if (i < m) {
+                const float *L0 = L + (size_t)i * lda;
+                float *B0 = B + i * 8u;
+                float32x4_t s00 = vld1q_f32(B0), s01 = vld1q_f32(B0 + 4u);
+                for (uint32_t k = 0u; k < i; k++) {
+                    const float *bk = B + k * 8u;
+                    s00 = vfmsq_n_f32(s00, vld1q_f32(bk), L0[k]);
+                    s01 = vfmsq_n_f32(s01, vld1q_f32(bk + 4u), L0[k]);
+                }
+                vst1q_f32(B0, s00); vst1q_f32(B0 + 4u, s01);
+            }
+            for (uint32_t r = 0u; r < m; r++) {
+                float *dst = X + (size_t)r * ldb + c0;
+                vst1q_f32(dst, vld1q_f32(B + r * 8u));
+                vst1q_f32(dst + 4u, vld1q_f32(B + r * 8u + 4u));
+            }
+        } else {
+            for (uint32_t i = 1u; i < m; i++) {
+                const float *Li = L + (size_t)i * lda;
+                float *Xi = X + (size_t)i * ldb + c0;
+                for (uint32_t k = 0u; k < i; k++) {
+                    const float *Xk = X + (size_t)k * ldb + c0;
+                    float lik = Li[k];
+                    for (uint32_t j = 0u; j < w; j++) Xi[j] -= lik * Xk[j];
+                }
+            }
+        }
+    }
+}
+
+static void vlm_trsm_upper_leaf(uint32_t m, uint32_t nc, const float *U,
+                                uint32_t lda, float *X, uint32_t ldb)
+{
+    float B[256 * 8];
+    for (uint32_t c0 = 0u; c0 < nc; c0 += 8u) {
+        const uint32_t w = (nc - c0) < 8u ? (nc - c0) : 8u;
+        if (w == 8u) {
+            for (uint32_t r = 0u; r < m; r++) {
+                const float *src = X + (size_t)r * ldb + c0;
+                vst1q_f32(B + r * 8u, vld1q_f32(src));
+                vst1q_f32(B + r * 8u + 4u, vld1q_f32(src + 4u));
+            }
+            uint32_t ii = m;
+            for (; ii >= 2u; ii -= 2u) {
+                const uint32_t r0 = ii - 1u, r1 = ii - 2u;
+                const float *U0 = U + (size_t)r0 * lda;
+                const float *U1 = U + (size_t)r1 * lda;
+                float *B0 = B + r0 * 8u, *B1 = B + r1 * 8u;
+                float32x4_t s00 = vld1q_f32(B0), s01 = vld1q_f32(B0 + 4u);
+                float32x4_t s10 = vld1q_f32(B1), s11 = vld1q_f32(B1 + 4u);
+                uint32_t k = r0 + 1u;
+                for (; k + 4u <= m; k += 4u) {
+                    float32x4_t u0 = vld1q_f32(U0 + k), u1 = vld1q_f32(U1 + k);
+                    const float *bk = B + k * 8u;
+                    float32x4_t a0 = vld1q_f32(bk + 0u), a1 = vld1q_f32(bk + 4u);
+                    s00 = vfmsq_laneq_f32(s00, a0, u0, 0); s01 = vfmsq_laneq_f32(s01, a1, u0, 0);
+                    s10 = vfmsq_laneq_f32(s10, a0, u1, 0); s11 = vfmsq_laneq_f32(s11, a1, u1, 0);
+                    a0 = vld1q_f32(bk + 8u); a1 = vld1q_f32(bk + 12u);
+                    s00 = vfmsq_laneq_f32(s00, a0, u0, 1); s01 = vfmsq_laneq_f32(s01, a1, u0, 1);
+                    s10 = vfmsq_laneq_f32(s10, a0, u1, 1); s11 = vfmsq_laneq_f32(s11, a1, u1, 1);
+                    a0 = vld1q_f32(bk + 16u); a1 = vld1q_f32(bk + 20u);
+                    s00 = vfmsq_laneq_f32(s00, a0, u0, 2); s01 = vfmsq_laneq_f32(s01, a1, u0, 2);
+                    s10 = vfmsq_laneq_f32(s10, a0, u1, 2); s11 = vfmsq_laneq_f32(s11, a1, u1, 2);
+                    a0 = vld1q_f32(bk + 24u); a1 = vld1q_f32(bk + 28u);
+                    s00 = vfmsq_laneq_f32(s00, a0, u0, 3); s01 = vfmsq_laneq_f32(s01, a1, u0, 3);
+                    s10 = vfmsq_laneq_f32(s10, a0, u1, 3); s11 = vfmsq_laneq_f32(s11, a1, u1, 3);
+                }
+                for (; k < m; k++) {
+                    const float *bk = B + k * 8u;
+                    float32x4_t a0 = vld1q_f32(bk), a1 = vld1q_f32(bk + 4u);
+                    s00 = vfmsq_n_f32(s00, a0, U0[k]); s01 = vfmsq_n_f32(s01, a1, U0[k]);
+                    s10 = vfmsq_n_f32(s10, a0, U1[k]); s11 = vfmsq_n_f32(s11, a1, U1[k]);
+                }
+                float32x4_t d0 = vdupq_n_f32(U0[r0]);
+                s00 = vdivq_f32(s00, d0); s01 = vdivq_f32(s01, d0);
+                vst1q_f32(B0, s00); vst1q_f32(B0 + 4u, s01);
+                s10 = vfmsq_n_f32(s10, s00, U1[r0]); s11 = vfmsq_n_f32(s11, s01, U1[r0]);
+                float32x4_t d1 = vdupq_n_f32(U1[r1]);
+                s10 = vdivq_f32(s10, d1); s11 = vdivq_f32(s11, d1);
+                vst1q_f32(B1, s10); vst1q_f32(B1 + 4u, s11);
+            }
+            if (ii == 1u) {
+                float32x4_t s00 = vld1q_f32(B), s01 = vld1q_f32(B + 4u);
+                for (uint32_t k = 1u; k < m; k++) {
+                    const float *bk = B + k * 8u;
+                    s00 = vfmsq_n_f32(s00, vld1q_f32(bk), U[k]);
+                    s01 = vfmsq_n_f32(s01, vld1q_f32(bk + 4u), U[k]);
+                }
+                float32x4_t d0 = vdupq_n_f32(U[0]);
+                s00 = vdivq_f32(s00, d0); s01 = vdivq_f32(s01, d0);
+                vst1q_f32(B, s00); vst1q_f32(B + 4u, s01);
+            }
+            for (uint32_t r = 0u; r < m; r++) {
+                float *dst = X + (size_t)r * ldb + c0;
+                vst1q_f32(dst, vld1q_f32(B + r * 8u));
+                vst1q_f32(dst + 4u, vld1q_f32(B + r * 8u + 4u));
+            }
+        } else {
+            for (uint32_t ii = m; ii > 0u; ii--) {
+                uint32_t i = ii - 1u;
+                const float *Ui = U + (size_t)i * lda;
+                float *Xi = X + (size_t)i * ldb + c0;
+                for (uint32_t k = i + 1u; k < m; k++) {
+                    const float *Xk = X + (size_t)k * ldb + c0;
+                    float uik = Ui[k];
+                    for (uint32_t j = 0u; j < w; j++) Xi[j] -= uik * Xk[j];
+                }
+                float uii = Ui[i];
+                for (uint32_t j = 0u; j < w; j++) Xi[j] /= uii;
+            }
+        }
+    }
+}
+
+typedef struct vlm_leaf_ctx {
+    const float *A;
+    float *X;
+    uint32_t m, nc, lda, ldb, n_strips, parts;
+    int is_upper;
+} vlm_leaf_ctx;
+
+static void vlm_leaf_worker(void *vctx, uint32_t part)
+{
+    const vlm_leaf_ctx *ctx = (const vlm_leaf_ctx *)vctx;
+    const uint32_t s0 = (uint32_t)(((uint64_t)ctx->n_strips * part) / ctx->parts);
+    const uint32_t s1 =
+        (uint32_t)(((uint64_t)ctx->n_strips * (part + 1u)) / ctx->parts);
+    const uint32_t c0 = s0 * 8u;
+    const uint32_t c1 = s1 * 8u < ctx->nc ? s1 * 8u : ctx->nc;
+    if (c0 >= c1) return;
+    if (ctx->is_upper) {
+        vlm_trsm_upper_leaf(ctx->m, c1 - c0, ctx->A, ctx->lda, ctx->X + c0,
+                            ctx->ldb);
+    } else {
+        vlm_trsm_lower_leaf(ctx->m, c1 - c0, ctx->A, ctx->lda, ctx->X + c0,
+                            ctx->ldb);
+    }
+}
+
+static void vlm_trsm_leaf_run(uint32_t m, uint32_t nc, const float *A,
+                              uint32_t lda, float *X, uint32_t ldb,
+                              int is_upper, uint32_t threads)
+{
+    const uint32_t n_strips = (nc + 7u) / 8u;
+    const uint32_t parts =
+        (m >= 96u && n_strips >= 4u) ? resolve_threads(threads, n_strips, 2u) : 1u;
+    if (parts <= 1u) {
+        if (is_upper) vlm_trsm_upper_leaf(m, nc, A, lda, X, ldb);
+        else vlm_trsm_lower_leaf(m, nc, A, lda, X, ldb);
+    } else {
+        vlm_leaf_ctx lctx = {A, X, m, nc, lda, ldb, n_strips, parts, is_upper};
+        bm_sme_pool_run(vlm_leaf_worker, &lctx, parts);
+    }
+}
+
+static bm_status vlm_trsm_lower_rec(uint32_t m, uint32_t nc, const float *L,
+                                    uint32_t lda, float *X, uint32_t ldb,
+                                    uint32_t threads)
+{
+    if (m <= 256u) {
+        vlm_trsm_leaf_run(m, nc, L, lda, X, ldb, 0, threads);
+        return BM_OK;
+    }
+    uint32_t m1 = (m / 2u) & ~31u;
+    if (m1 == 0u) m1 = m / 2u;
+    uint32_t m2 = m - m1;
+    bm_status st = vlm_trsm_lower_rec(m1, nc, L, lda, X, ldb, threads);
+    if (st != BM_OK) return st;
+    st = bm_cpu_lapack_gemm_f32_sub(m2, nc, m1, L + (size_t)m1 * lda, lda, 0,
+                                    X, ldb, 0, X + (size_t)m1 * ldb, ldb);
+    if (st != BM_OK) return st;
+    return vlm_trsm_lower_rec(m2, nc, L + (size_t)m1 * lda + m1, lda,
+                              X + (size_t)m1 * ldb, ldb, threads);
+}
+
+static bm_status vlm_trsm_upper_rec(uint32_t m, uint32_t nc, const float *U,
+                                    uint32_t lda, float *X, uint32_t ldb,
+                                    uint32_t threads)
+{
+    if (m <= 256u) {
+        vlm_trsm_leaf_run(m, nc, U, lda, X, ldb, 1, threads);
+        return BM_OK;
+    }
+    uint32_t m1 = (m / 2u) & ~31u;
+    if (m1 == 0u) m1 = m / 2u;
+    uint32_t m2 = m - m1;
+    bm_status st = vlm_trsm_upper_rec(m2, nc, U + (size_t)m1 * lda + m1, lda,
+                                      X + (size_t)m1 * ldb, ldb, threads);
+    if (st != BM_OK) return st;
+    st = bm_cpu_lapack_gemm_f32_sub(m1, nc, m2, U + m1, lda, 0,
+                                    X + (size_t)m1 * ldb, ldb, 0, X, ldb);
+    if (st != BM_OK) return st;
+    return vlm_trsm_upper_rec(m1, nc, U, lda, X, ldb, threads);
+}
+
+static bm_status vlm_lu_solve_sme_rec(uint32_t N, uint32_t nc, const float *LU,
+                                      const int32_t *ipiv, float *xmat,
+                                      uint32_t threads)
+{
+    if (threads == 1u || !bm_sme_present() || N < 128u || nc < 16u) {
+        return bm_cpu_sgetrs(BM_LAPACK_NO_TRANS, N, nc, LU, N, ipiv, xmat, nc,
+                             threads == 1u ? 1u : 0u);
+    }
+    for (uint32_t i = 0u; i < N; i++) {
+        if (ipiv[i] < 0 || (uint32_t)ipiv[i] >= N) return BM_ERR_ARG;
+    }
+    bm_cpu_lapack_laswp_f32(xmat, nc, 0u, nc, 0u, N, ipiv, 0);
+    bm_status st = vlm_trsm_lower_rec(N, nc, LU, N, xmat, nc, threads);
+    if (st == BM_OK) st = vlm_trsm_upper_rec(N, nc, LU, N, xmat, nc, threads);
+    return st;
+}
+
 AERO_HIDDEN bm_status bm_aero_cpu_vlm_cond_range(
     const float *v1_xyz, const float *v2_xyz, const float *cp_xyz,
     const float *nrm_xyz, const float *area, const float *cond, const float *A,
@@ -1264,47 +1818,51 @@ AERO_HIDDEN bm_status bm_aero_cpu_vlm_cond_range(
     const uint32_t N = params->n_panels;
     const uint32_t nc = c1 - c0;
     const size_t nc_bytes = (size_t)N * nc * sizeof(float);
-    int sl_b = -1, sl_x = -1;
+    int sl_b = -1, sl_x = -1, sl_tg = -1, sl_ag = -1, sl_cv = -1;
     float *rhs = (float *)aero_scratch_alloc(nc_bytes, &sl_b);
     float *xmat = (float *)aero_scratch_alloc(nc_bytes, &sl_x);
-    if (!rhs || !xmat) {
+    float *cv = (float *)aero_scratch_alloc((size_t)nc * 6u * sizeof(float), &sl_cv);
+    if (!rhs || !xmat || !cv) {
         aero_scratch_free(rhs, sl_b);
         aero_scratch_free(xmat, sl_x);
+        aero_scratch_free(cv, sl_cv);
         return BM_ERR_MEMORY;
     }
-    for (uint32_t i = 0u; i < N; i++) {
-        float nx = nrm_xyz[i * 3u + 0u];
-        float ny = nrm_xyz[i * 3u + 1u];
-        float nz = nrm_xyz[i * 3u + 2u];
-        float nn = norm3_safe_f32(nx, ny, nz);
-        nx /= nn;
-        ny /= nn;
-        nz /= nn;
-        const float rx = cp_xyz[i * 3u + 0u] - params->x_ref;
-        const float ry = cp_xyz[i * 3u + 1u] - params->y_ref;
-        const float rz = cp_xyz[i * 3u + 2u] - params->z_ref;
-        for (uint32_t cc = 0u; cc < nc; cc++) {
-            const uint32_t c = c0 + cc;
-            const float al = cond[c * 6u + 0u], be = cond[c * 6u + 1u];
-            const float ph = cond[c * 6u + 2u], qh = cond[c * 6u + 3u],
-                        rh = cond[c * 6u + 4u];
-            const float vinf = cond[c * 6u + 5u];
-            const float vx0 = vinf * cosf(al) * cosf(be);
-            const float vy0 = -vinf * sinf(be);
-            const float vz0 = vinf * sinf(al) * cosf(be);
-            const float ox = (2.0f * vinf * ph) / params->b_ref;
-            const float oy = (2.0f * vinf * qh) / params->c_ref;
-            const float oz = (2.0f * vinf * rh) / params->b_ref;
-            const float vlx = vx0 - (oy * rz - oz * ry);
-            const float vly = vy0 - (oz * rx - ox * rz);
-            const float vlz = vz0 - (ox * ry - oy * rx);
-            float bval = -(vlx * nx + vly * ny + vlz * nz);
-            rhs[(size_t)i * nc + cc] = bval;
-            xmat[(size_t)i * nc + cc] = bval;
+    for (uint32_t cc = 0u; cc < nc; cc++) {
+        const uint32_t c = c0 + cc;
+        const float al = cond[c * 6u + 0u], be = cond[c * 6u + 1u];
+        const float ph = cond[c * 6u + 2u], qh = cond[c * 6u + 3u],
+                    rh = cond[c * 6u + 4u], vinf = cond[c * 6u + 5u];
+        const float cb = cosf(be);
+        cv[cc * 6u + 0u] = vinf * cosf(al) * cb;
+        cv[cc * 6u + 1u] = -vinf * sinf(be);
+        cv[cc * 6u + 2u] = vinf * sinf(al) * cb;
+        cv[cc * 6u + 3u] = (2.0f * vinf * ph) / params->b_ref;
+        cv[cc * 6u + 4u] = (2.0f * vinf * qh) / params->c_ref;
+        cv[cc * 6u + 5u] = (2.0f * vinf * rh) / params->b_ref;
+    }
+    uint32_t rparts =
+        ((uint64_t)N * nc >= 16384ull) ? resolve_threads(params->threads, N, 64u) : 1u;
+    vlm_rhs_ctx rctx = {cp_xyz, nrm_xyz, cv, rhs, xmat, N, nc, rparts,
+                        params->x_ref, params->y_ref, params->z_ref};
+    if (rparts <= 1u) vlm_rhs_worker(&rctx, 0u);
+    else bm_sme_pool_run(vlm_rhs_worker, &rctx, rparts);
+
+    bm_status st = vlm_lu_solve_sme_rec(N, nc, LU, ipiv, xmat, params->threads);
+    float *tgam = NULL, *agam = NULL;
+    if (st == BM_OK && bm_sme_present() && N >= 64u && nc >= 4u) {
+        tgam = (float *)aero_scratch_alloc(nc_bytes, &sl_tg);
+        agam = (float *)aero_scratch_alloc(nc_bytes, &sl_ag);
+        const uint32_t g_th =
+            params->threads != 0u ? params->threads : (N <= 512u ? 1u : 2u);
+        if (tgam != NULL && agam != NULL) {
+            if (bm_sme_sgemm(N, nc, N, T, xmat, tgam, g_th) != BM_OK ||
+                bm_sme_sgemm(N, nc, N, A, xmat, agam, g_th) != BM_OK) {
+                aero_scratch_free(tgam, sl_tg); tgam = NULL; sl_tg = -1;
+                aero_scratch_free(agam, sl_ag); agam = NULL; sl_ag = -1;
+            }
         }
     }
-    bm_status st = bm_cpu_sgetrs(BM_LAPACK_NO_TRANS, N, nc, LU, N, ipiv, xmat,
-                                 nc, params->threads);
     if (st == BM_OK) {
         bm_aero_vlm_params subp = *params;
         subp.n_conds = nc;
@@ -1321,6 +1879,8 @@ AERO_HIDDEN bm_status bm_aero_cpu_vlm_cond_range(
         pc.T = T;
         pc.rhs = rhs;
         pc.gam_mat = xmat;
+        pc.tgam_mat = tgam;
+        pc.agam_mat = agam;
         pc.gamma_out = gamma_out + (size_t)c0 * N;
         pc.dcp_out = dcp_out ? dcp_out + (size_t)c0 * N : NULL;
         pc.coeffs_out = coeffs_out + (size_t)c0 * 8u;
@@ -1349,6 +1909,9 @@ AERO_HIDDEN bm_status bm_aero_cpu_vlm_cond_range(
         if (ss_out) *ss_out = ss;
         if (pk_out) *pk_out = pk;
     }
+    aero_scratch_free(tgam, sl_tg);
+    aero_scratch_free(agam, sl_ag);
+    aero_scratch_free(cv, sl_cv);
     aero_scratch_free(rhs, sl_b);
     aero_scratch_free(xmat, sl_x);
     return st;
@@ -1388,105 +1951,30 @@ bm_status bm_cpu_aero_vlm_f32(const float *v1_xyz, const float *v2_xyz,
     if (st != BM_OK) return st;
 
     const size_t nn_bytes = (size_t)N * N * sizeof(float);
-    const size_t nc_bytes = (size_t)N * C * sizeof(float);
-    int sl_a = -1, sl_lu = -1, sl_t = -1, sl_b = -1, sl_x = -1, sl_ip = -1;
+    int sl_a = -1, sl_lu = -1, sl_t = -1, sl_ip = -1;
     float *A = (float *)aero_scratch_alloc(nn_bytes, &sl_a);
     float *LU = (float *)aero_scratch_alloc(nn_bytes, &sl_lu);
     float *T = (float *)aero_scratch_alloc(nn_bytes, &sl_t);
-    float *rhs = (float *)aero_scratch_alloc(nc_bytes, &sl_b);
-    float *xmat = (float *)aero_scratch_alloc(nc_bytes, &sl_x);
     int32_t *ipiv = (int32_t *)aero_scratch_alloc((size_t)N * sizeof(int32_t), &sl_ip);
-    if (!A || !LU || !T || !rhs || !xmat || !ipiv) {
+    if (!A || !LU || !T || !ipiv) {
         aero_scratch_free(A, sl_a);
         aero_scratch_free(LU, sl_lu);
         aero_scratch_free(T, sl_t);
-        aero_scratch_free(rhs, sl_b);
-        aero_scratch_free(xmat, sl_x);
         aero_scratch_free(ipiv, sl_ip);
         return BM_ERR_MEMORY;
     }
 
     const float rc = params->core_rad == 0.0f ? 1.0e-5f : params->core_rad;
-    bm_aero_cpu_vlm_asm_range(v1_xyz, v2_xyz, cp_xyz, nrm_xyz, A, T, N, 0u, N,
-                              rc * rc, params->threads);
-    if (aic_out != NULL) memcpy(aic_out, A, nn_bytes);
-    memcpy(LU, A, nn_bytes);
+    bm_aero_cpu_vlm_asm_range(v1_xyz, v2_xyz, cp_xyz, nrm_xyz, A, LU, aic_out,
+                              T, N, 0u, N, rc * rc, params->threads);
 
-    // Build RHS [N x C]
-    for (uint32_t i = 0u; i < N; i++) {
-        float nx = nrm_xyz[i * 3u + 0u];
-        float ny = nrm_xyz[i * 3u + 1u];
-        float nz = nrm_xyz[i * 3u + 2u];
-        float nn = norm3_safe_f32(nx, ny, nz);
-        nx /= nn;
-        ny /= nn;
-        nz /= nn;
-        const float rx = cp_xyz[i * 3u + 0u] - params->x_ref;
-        const float ry = cp_xyz[i * 3u + 1u] - params->y_ref;
-        const float rz = cp_xyz[i * 3u + 2u] - params->z_ref;
-        for (uint32_t c = 0u; c < C; c++) {
-            const float al = cond[c * 6u + 0u], be = cond[c * 6u + 1u];
-            const float ph = cond[c * 6u + 2u], qh = cond[c * 6u + 3u],
-                        rh = cond[c * 6u + 4u];
-            const float vinf = cond[c * 6u + 5u];
-            const float vx0 = vinf * cosf(al) * cosf(be);
-            const float vy0 = -vinf * sinf(be);
-            const float vz0 = vinf * sinf(al) * cosf(be);
-            const float ox = (2.0f * vinf * ph) / params->b_ref;
-            const float oy = (2.0f * vinf * qh) / params->c_ref;
-            const float oz = (2.0f * vinf * rh) / params->b_ref;
-            const float vlx = vx0 - (oy * rz - oz * ry);
-            const float vly = vy0 - (oz * rx - ox * rz);
-            const float vlz = vz0 - (ox * ry - oy * rx);
-            float bval = -(vlx * nx + vly * ny + vlz * nz);
-            rhs[(size_t)i * C + c] = bval;
-            xmat[(size_t)i * C + c] = bval;
-        }
-    }
-
-    int32_t lu_info = 0;
-    st = bm_cpu_sgetrf(N, N, LU, N, ipiv, &lu_info, params->threads);
-    if (st == BM_OK && lu_info != 0) st = BM_ERR_RANGE;
+    st = bm_aero_cpu_vlm_lu_factor(N, LU, ipiv, params->threads);
     if (st == BM_OK) {
-        st = bm_cpu_sgetrs(BM_LAPACK_NO_TRANS, N, C, LU, N, ipiv, xmat, C,
-                           params->threads);
-    }
-    if (st == BM_OK) {
-        uint32_t parts = resolve_threads(params->threads, C, 1u);
-        vlm_post_ctx pc;
-        memset(&pc, 0, sizeof pc);
-        pc.v1_xyz = v1_xyz;
-        pc.v2_xyz = v2_xyz;
-        pc.cp_xyz = cp_xyz;
-        pc.nrm_xyz = nrm_xyz;
-        pc.area = area;
-        pc.cond = cond;
-        pc.A_orig = A;
-        pc.T = T;
-        pc.rhs = rhs;
-        pc.gam_mat = xmat;
-        pc.gamma_out = gamma_out;
-        pc.dcp_out = dcp_out;
-        pc.coeffs_out = coeffs_out;
-        pc.p = params;
-        pc.c0 = 0u;
-        pc.c1 = C;
-        pc.parts = parts;
-        if (parts <= 1u) {
-            vlm_post_worker(&pc, 0u);
-        } else {
-            bm_sme_pool_run(vlm_post_worker, &pc, parts);
-        }
-        uint32_t fl = 0u;
         double tot = 0.0, aux = 0.0, sc = 0.0, ss = 0.0, pk = 0.0;
-        for (uint32_t k = 0u; k < parts; k++) {
-            fl |= pc.flags[k];
-            tot += pc.tot[k];
-            aux += pc.aux[k];
-            ssq_merge_d(&sc, &ss, pc.sc[k], pc.ss[k]);
-            if (pc.pk[k] > pk) pk = pc.pk[k];
-        }
-        st = flags_to_status(fl);
+        st = bm_aero_cpu_vlm_cond_range(
+            v1_xyz, v2_xyz, cp_xyz, nrm_xyz, area, cond, A, T, LU, ipiv,
+            gamma_out, dcp_out, coeffs_out, params, 0u, C, &tot, &aux, &sc, &ss,
+            &pk);
         if (st == BM_OK && info != NULL) {
             memset(info, 0, sizeof *info);
             info->cpu_items = C;
@@ -1502,8 +1990,6 @@ bm_status bm_cpu_aero_vlm_f32(const float *v1_xyz, const float *v2_xyz,
     aero_scratch_free(A, sl_a);
     aero_scratch_free(LU, sl_lu);
     aero_scratch_free(T, sl_t);
-    aero_scratch_free(rhs, sl_b);
-    aero_scratch_free(xmat, sl_x);
     aero_scratch_free(ipiv, sl_ip);
     return st;
 }
@@ -2492,11 +2978,22 @@ static void ll_worker(void *vctx, uint32_t part)
 
         for (uint32_t it = 0u; it < max_iters; it++) {
             max_res = 0.0f;
+            static const float k0123[4] = {1.0f, 2.0f, 3.0f, 4.0f};
+            const float32x4_t vstep4 = vdupq_n_f32(4.0f);
             for (uint32_t k = 0u; k < M; k++) {
                 const float *Sk = ctx->S_mat + (size_t)k * M;
                 const float st_k = ctx->sin_th[k];
-                float sum_g = 0.0f, sum_ai = 0.0f;
-                for (uint32_t n = 0u; n < M; n++) {
+                float32x4_t vsg = vdupq_n_f32(0.0f), vsa = vdupq_n_f32(0.0f);
+                float32x4_t vn = vld1q_f32(k0123);
+                uint32_t n = 0u;
+                for (; n + 4u <= M; n += 4u) {
+                    float32x4_t vsk = vmulq_f32(vld1q_f32(Sk + n), vld1q_f32(An + n));
+                    vsg = vaddq_f32(vsg, vsk);
+                    vsa = vfmaq_f32(vsa, vn, vsk);
+                    vn = vaddq_f32(vn, vstep4);
+                }
+                float sum_g = vaddvq_f32(vsg), sum_ai = vaddvq_f32(vsa);
+                for (; n < M; n++) {
                     float s_kn = Sk[n] * An[n];
                     sum_g += s_kn;
                     sum_ai += (float)(n + 1u) * s_kn;
@@ -2527,7 +3024,14 @@ static void ll_worker(void *vctx, uint32_t part)
                 float *Jk = J + (size_t)k * M;
                 const float mu_k = (4.0f * span * ctx->sin_th[k]) / ch[k];
                 const float dk = dcl_v[k];
-                for (uint32_t n = 0u; n < M; n++) {
+                float32x4_t vmu = vdupq_n_f32(mu_k), vdk = vdupq_n_f32(dk);
+                float32x4_t vn = vld1q_f32(k0123);
+                uint32_t n = 0u;
+                for (; n + 4u <= M; n += 4u) {
+                    vst1q_f32(Jk + n, vmulq_f32(vfmaq_f32(vmu, vdk, vn), vld1q_f32(Sk + n)));
+                    vn = vaddq_f32(vn, vstep4);
+                }
+                for (; n < M; n++) {
                     Jk[n] = (mu_k + dk * (float)(n + 1u)) * Sk[n];
                 }
                 F[k] = -F[k];
@@ -2554,8 +3058,17 @@ static void ll_worker(void *vctx, uint32_t part)
                 for (uint32_t k = 0u; k < M; k++) {
                     const float *Sk = ctx->S_mat + (size_t)k * M;
                     const float st_k = ctx->sin_th[k];
-                    float sum_g = 0.0f, sum_ai = 0.0f;
-                    for (uint32_t n = 0u; n < M; n++) {
+                    float32x4_t vsg = vdupq_n_f32(0.0f), vsa = vdupq_n_f32(0.0f);
+                    float32x4_t vn = vld1q_f32(k0123);
+                    uint32_t n = 0u;
+                    for (; n + 4u <= M; n += 4u) {
+                        float32x4_t vsk = vmulq_f32(vld1q_f32(Sk + n), vld1q_f32(An_try + n));
+                        vsg = vaddq_f32(vsg, vsk);
+                        vsa = vfmaq_f32(vsa, vn, vsk);
+                        vn = vaddq_f32(vn, vstep4);
+                    }
+                    float sum_g = vaddvq_f32(vsg), sum_ai = vaddvq_f32(vsa);
+                    for (; n < M; n++) {
                         float s_kn = Sk[n] * An_try[n];
                         sum_g += s_kn;
                         sum_ai += (float)(n + 1u) * s_kn;
