@@ -53,7 +53,7 @@ BM_MAG_HIDDEN bm_status bm_mag_cpu_thermal_range(
 #define MAG_PI 3.14159265358979323846264338327950288
 #define MAG_TWO_PI 6.28318530717958647692528676655900577
 
-#define MAG_HETERO_CAL_CALLS 5u
+#define MAG_HETERO_CAL_CALLS 7u
 #define MAG_HETERO_WINDOW 64u
 #define MAG_HETERO_ALONE_TICK 32u
 #define MAG_HETERO_MIN_FRAC 0.15
@@ -256,7 +256,7 @@ static inline void fft_row_cfg(uint32_t m, uint32_t *rows_per_tg,
         *t_per_row = 32u;
     } else if (m == 256u) {
         *rows_per_tg = 2u;
-        *t_per_row = 32u;
+        *t_per_row = 64u;
     } else if (m == 512u) {
         *rows_per_tg = 2u;
         *t_per_row = 64u;
@@ -1142,7 +1142,7 @@ static NSString *mag_msl_part2(void)
         "    fft_c2c_sm(sm, base, M, t, t_row, tw_c2c, false);\n"
         "    if (act) {\n"
         "        const bool is2d = (p.pz == 1u);\n"
-        "        ulong ny_u = ulong(p.ny), s2d = ulong(p.pxh) * ny_u;\n"
+        "        ulong ny_u = ulong(p.ny | 1u), s2d = ulong(p.pxh) * ny_u;\n"
         "        device float2 *xo2 = c_out + ulong(comp) * s2d + ulong(y);\n"
         "        if (t == 0u) {\n"
         "            float2 dc = sm[base + swz16(0u)];\n"
@@ -1202,7 +1202,7 @@ static NSString *mag_msl_part2(void)
         "    device const float2 *tw_half = tw_half_all + p.tw_half_off;\n"
         "    if (act) {\n"
         "        const bool is2d = (p.pz == 1u);\n"
-        "        ulong ny_u = ulong(p.ny), s2d = ulong(p.pxh) * ny_u;\n"
+        "        ulong ny_u = ulong(p.ny | 1u), s2d = ulong(p.pxh) * ny_u;\n"
         "        device const float2 *xi2 = c_in + ulong(comp) * s2d + ulong(y);\n"
         "        if (t == 0u) {\n"
         "            float x0 = is2d ? xi2[0ul].x : xi[0u].x;\n"
@@ -1264,13 +1264,13 @@ static NSString *mag_msl_part2(void)
         "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
         "    if (tg_skip[0] != 0u) return;\n"
         "\n"
-        "    uint col = tgid, ny = p.ny, py = p.py, pxh = p.pxh;\n"
+        "    uint col = tgid, ny = p.ny, ny_s = p.ny | 1u, py = p.py, pxh = p.pxh;\n"
         "    if (col >= pxh) return;\n"
-        "    ulong s2d = ulong(pxh) * ulong(ny);\n"
+        "    ulong s2d = ulong(pxh) * ulong(ny_s);\n"
         "    device const float2 *tw = tw_c2c_all + p.tw_c2c_off;\n"
         "    device const float4 *kc = khat4 + ulong(col) * ulong(py);\n"
         "    for (uint c = 0u; c < 3u; c++) {\n"
-        "        device float2 *sl = cbuf + ulong(c) * s2d + ulong(col) * ulong(ny);\n"
+        "        device float2 *sl = cbuf + ulong(c) * s2d + ulong(col) * ulong(ny_s);\n"
         "        for (uint y = tid; y < py; y += T) {\n"
         "            sm[c * py + swz16(y)] = (y < ny) ? sl[y] : float2(0.0f);\n"
         "        }\n"
@@ -1288,7 +1288,7 @@ static NSString *mag_msl_part2(void)
         "    fft_sync(T);\n"
         "    fft_c2c_sm_3x(sm, 0u, py, tid, T, tw, true);\n"
         "    for (uint c = 0u; c < 3u; c++) {\n"
-        "        device float2 *sl = cbuf + ulong(c) * s2d + ulong(col) * ulong(ny);\n"
+        "        device float2 *sl = cbuf + ulong(c) * s2d + ulong(col) * ulong(ny_s);\n"
         "        for (uint y = tid; y < ny; y += T) {\n"
         "            sl[y] = sm[c * py + swz16(y)];\n"
         "        }\n"
@@ -3040,11 +3040,8 @@ static double hetero_choose_frac(bm_gpu_mag *ctx, uint32_t op, uint64_t key,
     uint32_t c = tr->calls++;
     double f = tr->frac;
     int cpu_strong = (tr->gpu_rate > 0.0 && tr->cpu_rate >= 0.35 * tr->gpu_rate);
-    if (c == 0u) {
+    if (c == 0u || c == 1u) {
         *is_probe_out = 0;
-        f = init_frac;
-    } else if (c == 1u) {
-        *is_probe_out = 1;
         f = init_frac;
     } else if (c == 2u) {
         if (tr->split_wall_ns <= 0.0 && tr->gpu_alone_ns > 0.0 &&
@@ -3071,9 +3068,28 @@ static double hetero_choose_frac(bm_gpu_mag *ctx, uint32_t op, uint64_t key,
             *is_probe_out = 1;
             f = tr->frac;
         }
+    } else if (c == 4u) {
+        *is_probe_out = 1;
+        f = tr->frac;
+    } else if (c == 5u) {
+        if (tr->frac > 0.0 && tr->frac < 1.0 &&
+            (tr->frac >= 0.35 || !cpu_strong)) {
+            *is_probe_out = 2;
+            f = 1.0;
+        } else {
+            *is_probe_out = 1;
+            f = tr->frac;
+        }
     } else if (c == MAG_HETERO_CAL_CALLS - 1u) {
         *is_probe_out = 1;
         f = tr->frac;
+    } else if (c == 10u && tr->frac < 1.0) {
+        *is_probe_out = 1;
+        f = (tr->frac <= 0.0) ? init_frac : tr->frac;
+    } else if (c == 11u && tr->frac > 0.0 && tr->frac < 1.0 &&
+               (tr->frac >= 0.35 || !cpu_strong)) {
+        *is_probe_out = 2;
+        f = 1.0;
     } else if ((c & (MAG_HETERO_WINDOW - 1u)) == 0u) {
         *is_probe_out = 1;
         if (tr->split_wall_ns <= 0.0) {
@@ -3122,10 +3138,14 @@ static void hetero_record(bm_gpu_mag *ctx, uint32_t op, uint64_t key,
         }
         if (wall_ns > 0.0) {
             double r = (double)g_items / wall_ns;
-            tr->gpu_rate = tr->gpu_rate <= 0.0
-                               ? r
-                               : (1.0 - MAG_HETERO_RATE_ALPHA) * tr->gpu_rate +
-                                     MAG_HETERO_RATE_ALPHA * r;
+            if (tr->gpu_rate <= 0.0 ||
+                r > tr->gpu_rate * MAG_HETERO_SNAP_RATIO ||
+                tr->gpu_rate > r * MAG_HETERO_SNAP_RATIO) {
+                tr->gpu_rate = r;
+            } else {
+                tr->gpu_rate = (1.0 - MAG_HETERO_RATE_ALPHA) * tr->gpu_rate +
+                               MAG_HETERO_RATE_ALPHA * r;
+            }
         }
         if (tr->split_wall_ns > 0.0 &&
             tr->gpu_alone_ns <
@@ -3607,7 +3627,7 @@ static bm_status encode_demag_core(
         if (pz == 1u) {
             // Pass 2 (2D): Fused Y-FFT + 4-comp Newell multiply + Y-IFFT
             dp.tw_c2c_off = tw_c2c_off_for(py);
-            uint32_t t_col = py <= 128u ? 32u : (py <= 512u ? 64u : 128u);
+            uint32_t t_col = py <= 128u ? 32u : (py <= 256u ? 64u : 128u);
             size_t sm_col = 3u * (size_t)py * 2u * sizeof(float);
             [enc setComputePipelineState:ctx->cache->pso[KP_DEMAG_COL_2D]];
             [enc setBuffer:sc->_pv[PV_A] offset:0u atIndex:0u];
@@ -3926,10 +3946,11 @@ static bm_status encode_hyst_range(
     [enc setBuffer:stat_b offset:0u atIndex:4u];
     [enc setBytes:&hp length:sizeof hp atIndex:5u];
     uint32_t n_it = g1 - g0;
-    uint32_t tgs = div_up(n_it, 256u);
-    if (tgs > 512u) tgs = 512u;
+    uint32_t tpg = (n_it <= 2048u) ? 32u : 64u;
+    uint32_t tgs = div_up(n_it, tpg);
+    if (tgs > 1024u) tgs = 1024u;
     [enc dispatchThreadgroups:MTLSizeMake(tgs, 1u, 1u)
-        threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
+        threadsPerThreadgroup:MTLSizeMake(tpg, 1u, 1u)];
 
     if (want_stats) {
         size_t item_f = 2u * (size_t)params->n_field_steps;
@@ -4073,10 +4094,11 @@ static bm_status encode_thermal_range(
     [enc setBuffer:stat_b offset:0u atIndex:4u];
     [enc setBytes:&tp length:sizeof tp atIndex:5u];
     uint32_t n_it = s1 - s0;
-    uint32_t tgs = div_up(n_it, 256u);
-    if (tgs > 512u) tgs = 512u;
+    uint32_t tpg = (n_it <= 2048u) ? 32u : 64u;
+    uint32_t tgs = div_up(n_it, tpg);
+    if (tgs > 1024u) tgs = 1024u;
     [enc dispatchThreadgroups:MTLSizeMake(tgs, 1u, 1u)
-        threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
+        threadsPerThreadgroup:MTLSizeMake(tpg, 1u, 1u)];
 
     if (want_stats) {
         encode_reduce_stats(enc, ctx->cache, mob,
@@ -4755,7 +4777,7 @@ bm_status bm_gpu_mag_hysteresis_f32(
             shared_f32_rw(metrics_out), shared_f32_rw(theta_out), params, info);
     }
 
-    const double init_frac = 0.75;
+    const double init_frac = 0.90;
     uint64_t key = 0ull;
     int is_probe = 0, has_ov = 0;
     double frac = 1.0;
@@ -4897,7 +4919,7 @@ bm_status bm_gpu_mag_gneb_f32(
             info);
     }
 
-    const double init_frac = 0.75;
+    const double init_frac = 0.90;
     uint64_t key = 0ull;
     int is_probe = 0, has_ov = 0;
     double frac = 1.0;
@@ -5041,7 +5063,7 @@ bm_status bm_gpu_mag_thermal_f32(
             shared_f32_rw(avg_out), params, info);
     }
 
-    const double init_frac = 0.75;
+    const double init_frac = 0.90;
     uint64_t key = 0ull;
     int is_probe = 0, has_ov = 0;
     double frac = 1.0;

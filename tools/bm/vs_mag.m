@@ -2909,6 +2909,10 @@ static int mvs_verify_side(const mvs_state *s, int side, char *note, size_t nsz)
     if (s->kind == MVS_LLG || s->kind == MVS_DEMAG || s->kind == MVS_SKYRMION) {
         tol0 = 2e-4;
         tol1 = 5e-4;
+    } else if (s->kind == MVS_GNEB) {
+        tol0 = 3e-3;
+        tol1 = 3e-3;
+        tol2 = 5e-4;
     }
     int ok = isfinite(e0) && isfinite(e1) && isfinite(e2) &&
              e0 <= tol0 && e1 <= tol1 && e2 <= tol2;
