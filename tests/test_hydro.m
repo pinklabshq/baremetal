@@ -2450,6 +2450,129 @@ static void test_hw_concurrency_tsan(bm_gpu_hydro *ctx_het, id<MTLDevice> dev, i
     CHECK(bm_gpu_hydro_set_split(ctx_het, 0.0f) == BM_OK);
 }
 
+static void test_cpu_audit_hardening(void)
+{
+    // 1. Subnormal < FLT_MIN rejected consistently with Metal G16 FTZ
+    {
+        bm_hydro_swe2d_params sw = bm_hydro_swe2d_params_default(8u, 8u, 2u, 1.0f, 1.0f, 0.05f);
+        bm_hydro_swe2d_params bad = sw;
+        bad.dx = 4.0e-39f; // subnormal (< FLT_MIN)
+        CHECK(bm_hydro_swe2d_params_check(&bad) == BM_ERR_RANGE);
+        bad = sw;
+        bad.dt = 1.0e20f;
+        bad.rain_const = 1.0e25f; // dt * rain_const == +Inf
+        CHECK(bm_hydro_swe2d_params_check(&bad) == BM_ERR_RANGE);
+    }
+
+    // 2. Sediment derived bounds ((dt/dx)/om_por, mpm_scale) & extreme velocity overflow
+    {
+        bm_hydro_sediment_params sp = bm_hydro_sediment_params_default(8u, 8u, 2u, 1.0f, 1.0f, 0.05f);
+        bm_hydro_sediment_params bad = sp;
+        bad.dx = 1.0e-20f;
+        bad.dt = 1.0e15f;
+        bad.porosity = 0.99999f; // (dt/dx)/om_por == +Inf
+        CHECK(bm_hydro_sediment_params_check(&bad) == BM_ERR_RANGE);
+        bad = sp;
+        bad.d50 = 1.0e10f;
+        bad.mpm_coeff = 1.0e30f; // mpm_scale == +Inf
+        CHECK(bm_hydro_sediment_params_check(&bad) == BM_ERR_RANGE);
+
+        float hi[64], ui[64], vi[64], ci[64], zi[64], co[64], zo[64];
+        for (int i = 0; i < 64; i++) {
+            hi[i] = 2.0f; ui[i] = 1.0e25f; vi[i] = 0.0f; ci[i] = 0.5f; zi[i] = 0.2f;
+        }
+        CHECK(bm_cpu_hydro_sediment_f32(hi, ui, vi, ci, zi, co, zo, NULL, NULL, NULL, &sp, NULL) == BM_ERR_NONFINITE);
+    }
+
+    // 3. Aquifer face transmissivity / diagonal overflow -> BM_ERR_NONFINITE
+    {
+        bm_hydro_aquifer_params aq = bm_hydro_aquifer_params_default(8u, 8u, 8u, 0.01f, 0.01f, 100.0f);
+        float hi[64], tk[64], bc[64], ho[64];
+        for (int i = 0; i < 64; i++) {
+            hi[i] = 10.0f; tk[i] = 1.0e36f;
+            bc[i] = ((i % 8) == 0 || (i % 8) == 7) ? 1.0f : 0.0f;
+        }
+        CHECK(bm_cpu_hydro_aquifer_f32(hi, tk, NULL, NULL, bc, NULL, NULL, ho, NULL, NULL, NULL, &aq, NULL) == BM_ERR_NONFINITE);
+        // Subnormal tk rejected as BM_ERR_RANGE
+        tk[10] = 4.0e-39f;
+        for (int i = 0; i < 64; i++) if (i != 10) tk[i] = 1.0e-3f;
+        CHECK(bm_cpu_hydro_aquifer_f32(hi, tk, NULL, NULL, bc, NULL, NULL, ho, NULL, NULL, NULL, &aq, NULL) == BM_ERR_RANGE);
+    }
+
+    // 4. Runoff derived s_max / ddf_dt overflow -> BM_ERR_NONFINITE (both NEON-4 and scalar)
+    {
+        bm_hydro_runoff_params rp = bm_hydro_runoff_params_default(4u, 8u, 1.0f);
+        float pr[32], tm[32], cfg[64], qo[32];
+        memset(cfg, 0, sizeof cfg);
+        for (int i = 0; i < 32; i++) { pr[i] = 1.0f; tm[i] = 10.0f; }
+        for (int b = 0; b < 4; b++) {
+            cfg[b * 16 + 0] = 1.0e-18f; // cn
+            cfg[b * 16 + 1] = 0.2f;
+            cfg[b * 16 + 14] = 1.0e25f; // cn_scale * (100 / cn) == +Inf
+        }
+        CHECK(bm_cpu_hydro_runoff_f32(pr, tm, cfg, qo, NULL, NULL, NULL, &rp, NULL) == BM_ERR_NONFINITE);
+    }
+}
+
+static void test_hw_audit_hardening(bm_gpu_hydro *ctx_gpu, id<MTLDevice> dev)
+{
+    // 1. Aquifer tk = 1e36f overflow & subnormal tk parity on GPU
+    {
+        bm_hydro_aquifer_params aq = bm_hydro_aquifer_params_default(8u, 8u, 8u, 0.01f, 0.01f, 100.0f);
+        float hi[64], tk[64], bc[64];
+        for (int i = 0; i < 64; i++) {
+            hi[i] = 10.0f; tk[i] = 1.0e36f;
+            bc[i] = ((i % 8) == 0 || (i % 8) == 7) ? 1.0f : 0.0f;
+        }
+        id<MTLBuffer> bhi = make_shared_f32(dev, hi, 64u);
+        id<MTLBuffer> btk = make_shared_f32(dev, tk, 64u);
+        id<MTLBuffer> bbc = make_shared_f32(dev, bc, 64u);
+        id<MTLBuffer> bho = make_shared_f32(dev, NULL, 64u);
+        CHECK(bm_gpu_hydro_aquifer_f32(ctx_gpu, hb0(bhi), hb0(btk), hbn(), hbn(), hb0(bbc), hbn(), hbn(),
+                                       hb0(bho), hbn(), hbn(), hbn(), &aq, NULL) == BM_ERR_NONFINITE);
+        for (int i = 0; i < 64; i++) ((float *)btk.contents)[i] = (i == 10) ? 4.0e-39f : 1.0e-3f;
+        CHECK(bm_gpu_hydro_aquifer_f32(ctx_gpu, hb0(bhi), hb0(btk), hbn(), hbn(), hb0(bbc), hbn(), hbn(),
+                                       hb0(bho), hbn(), hbn(), hbn(), &aq, NULL) == BM_ERR_RANGE);
+    }
+
+    // 2. Sediment extreme velocity overflow on GPU -> BM_ERR_NONFINITE
+    {
+        bm_hydro_sediment_params sp = bm_hydro_sediment_params_default(8u, 8u, 2u, 1.0f, 1.0f, 0.05f);
+        float hi[64], ui[64], vi[64], ci[64], zi[64];
+        for (int i = 0; i < 64; i++) {
+            hi[i] = 2.0f; ui[i] = 1.0e25f; vi[i] = 0.0f; ci[i] = 0.5f; zi[i] = 0.2f;
+        }
+        id<MTLBuffer> bh = make_shared_f32(dev, hi, 64u);
+        id<MTLBuffer> bu = make_shared_f32(dev, ui, 64u);
+        id<MTLBuffer> bv = make_shared_f32(dev, vi, 64u);
+        id<MTLBuffer> bc = make_shared_f32(dev, ci, 64u);
+        id<MTLBuffer> bz = make_shared_f32(dev, zi, 64u);
+        id<MTLBuffer> bco = make_shared_f32(dev, NULL, 64u);
+        id<MTLBuffer> bzo = make_shared_f32(dev, NULL, 64u);
+        CHECK(bm_gpu_hydro_sediment_f32(ctx_gpu, hb0(bh), hb0(bu), hb0(bv), hb0(bc), hb0(bz),
+                                        hb0(bco), hb0(bzo), hbn(), hbn(), hbn(), &sp, NULL) == BM_ERR_NONFINITE);
+    }
+
+    // 3. Runoff derived s_max overflow on GPU -> BM_ERR_NONFINITE
+    {
+        bm_hydro_runoff_params rp = bm_hydro_runoff_params_default(4u, 8u, 1.0f);
+        float pr[32], tm[32], cfg[64];
+        memset(cfg, 0, sizeof cfg);
+        for (int i = 0; i < 32; i++) { pr[i] = 1.0f; tm[i] = 10.0f; }
+        for (int b = 0; b < 4; b++) {
+            cfg[b * 16 + 0] = 1.0e-18f;
+            cfg[b * 16 + 1] = 0.2f;
+            cfg[b * 16 + 14] = 1.0e25f;
+        }
+        id<MTLBuffer> bpr = make_shared_f32(dev, pr, 32u);
+        id<MTLBuffer> btm = make_shared_f32(dev, tm, 32u);
+        id<MTLBuffer> bcfg = make_shared_f32(dev, cfg, 64u);
+        id<MTLBuffer> bqo = make_shared_f32(dev, NULL, 32u);
+        CHECK(bm_gpu_hydro_runoff_f32(ctx_gpu, hb0(bpr), hb0(btm), hb0(bcfg), hb0(bqo),
+                                      hbn(), hbn(), hbn(), &rp, NULL) == BM_ERR_NONFINITE);
+    }
+}
+
 static void run_hw_suite(void)
 {
     @autoreleasepool {
@@ -2476,6 +2599,7 @@ static void run_hw_suite(void)
         test_hw_single_cb_encode_and_inflight(ctxs[1], dev, q);
         test_hw_hetero_splits_and_recal(ctxs[2], dev);
         test_hw_concurrency_tsan(ctxs[2], dev, q);
+        test_hw_audit_hardening(ctxs[1], dev);
         for (int i = 0; i < 4; i++) bm_gpu_hydro_free(ctxs[i]);
         bm_gpu_hydro_free(NULL);
     }
@@ -2494,6 +2618,7 @@ int main(int argc, char **argv)
         test_cpu_sediment();
         test_cpu_double_parity_and_1t_10t();
         test_cpu_concurrency();
+        test_cpu_audit_hardening();
     } else {
         run_hw_suite();
     }

@@ -179,7 +179,7 @@ static int check_ptr_overlaps(const hyd_ptr_range *outs, size_t n_outs,
 
 static inline int f32_pos_derived_ok(float x)
 {
-    return isfinite(x) && (x > 0.0f) && isfinite(1.0f / x);
+    return isfinite(x) && (x >= FLT_MIN) && isfinite(1.0f / x);
 }
 
 static inline bm_status flags_to_status(uint32_t f)
@@ -433,7 +433,7 @@ bm_status bm_hydro_swe2d_params_check(const bm_hydro_swe2d_params *p)
         !f32_pos_derived_ok(p->dt) || !f32_pos_derived_ok(g) ||
         !f32_pos_derived_ok(h_dry) || !f32_pos_derived_ok(p->dx * p->dy) ||
         !isfinite(p->dt / p->dx) || !isfinite(p->dt / p->dy) ||
-        !isfinite(p->dt * g)) {
+        !isfinite(p->dt * g) || !isfinite(p->dt * p->rain_const)) {
         return BM_ERR_RANGE;
     }
     if (p->manning_const > 0.0f &&
@@ -533,6 +533,8 @@ bm_status bm_hydro_aquifer_params_check(const bm_hydro_aquifer_params *p)
     if (!f32_pos_derived_ok(p->dx) || !f32_pos_derived_ok(p->dy) ||
         !f32_pos_derived_ok(p->dx * p->dx) ||
         !f32_pos_derived_ok(p->dy * p->dy) ||
+        !isfinite((1.0f / p->dx) / p->dx) ||
+        !isfinite((1.0f / p->dy) / p->dy) ||
         !f32_pos_derived_ok(p->dx * p->dy) || !f32_pos_derived_ok(h_min)) {
         return BM_ERR_RANGE;
     }
@@ -601,7 +603,9 @@ bm_status bm_hydro_sediment_params_check(const bm_hydro_sediment_params *p)
         !f32_pos_derived_ok(om_por) || !f32_pos_derived_ok(h_dry) ||
         !f32_pos_derived_ok(p->dx * p->dy) ||
         !isfinite(p->dt / p->dx) || !isfinite(p->dt / p->dy) ||
-        !isfinite(p->dt / om_por) || !isfinite(s_sub * d50) ||
+        !isfinite(p->dt / om_por) ||
+        !isfinite((p->dt / p->dx) / om_por) ||
+        !isfinite((p->dt / p->dy) / om_por) || !isfinite(s_sub * d50) ||
         !f32_pos_derived_ok(s_sub * d50)) {
         return BM_ERR_RANGE;
     }
@@ -610,8 +614,10 @@ bm_status bm_hydro_sediment_params_check(const bm_hydro_sediment_params *p)
         return BM_ERR_RANGE;
     }
     float d50_3 = (d50 * d50) * d50;
-    if (p->mpm_coeff > 0.0f && (!isfinite(s_sub * g) || !isfinite(d50_3) ||
-                                !isfinite((s_sub * g) * d50_3))) {
+    if (p->mpm_coeff > 0.0f &&
+        (!isfinite(s_sub * g) || !isfinite(d50_3) ||
+         !isfinite((s_sub * g) * d50_3) ||
+         !isfinite(p->mpm_coeff * sqrtf((s_sub * g) * d50_3)))) {
         return BM_ERR_RANGE;
     }
     return BM_OK;
@@ -2111,6 +2117,7 @@ typedef struct aq_worker_ctx {
     float *h, *r_vec, *z_vec, *p_mut, *ap_mut;
     float *tx_mut, *ty_mut, *diag_mut, *inv_diag_mut, *rhs_mut;
     float alpha, beta;
+    _Atomic uint32_t nonfin;
     double dot0[BM_HYDRO_MAX_THREADS];
     double dot1[BM_HYDRO_MAX_THREADS];
 } aq_worker_ctx;
@@ -2123,6 +2130,7 @@ static void aq_build_mat_worker(void *vctx, uint32_t pid)
     const uint32_t nx = c->nx, ny = c->ny;
     const uint32_t j0 = (uint32_t)(((uint64_t)ny * pid) / c->parts);
     const uint32_t j1 = (uint32_t)(((uint64_t)ny * (pid + 1u)) / c->parts);
+    uint32_t lbad = 0u;
     for (uint32_t j = j0; j < j1; j++) {
         const size_t row = (size_t)j * nx;
         for (uint32_t i = 0u; i < nx; i++) {
@@ -2142,7 +2150,9 @@ static void aq_build_mat_worker(void *vctx, uint32_t pid)
                     br = fmaxf(c->h[idx + 1u] - zr, c->h_min_sat);
                 }
                 float bavg = c->unconfined ? 0.5f * (bc_s + br) : 1.0f;
-                c->tx_mut[idx] = kh * bavg * c->idx2;
+                float tv = kh * bavg * c->idx2;
+                if (!isfinite(tv)) { lbad = 1u; tv = 0.0f; }
+                c->tx_mut[idx] = tv;
             } else {
                 c->tx_mut[idx] = 0.0f;
             }
@@ -2156,11 +2166,16 @@ static void aq_build_mat_worker(void *vctx, uint32_t pid)
                     bt = fmaxf(c->h[tidx] - zt, c->h_min_sat);
                 }
                 float bavg = c->unconfined ? 0.5f * (bc_s + bt) : 1.0f;
-                c->ty_mut[idx] = kh * bavg * c->idy2;
+                float tv = kh * bavg * c->idy2;
+                if (!isfinite(tv)) { lbad = 1u; tv = 0.0f; }
+                c->ty_mut[idx] = tv;
             } else {
                 c->ty_mut[idx] = 0.0f;
             }
         }
+    }
+    if (lbad != 0u) {
+        atomic_fetch_or_explicit(&c->nonfin, 1u, memory_order_relaxed);
     }
 }
 
@@ -2170,6 +2185,7 @@ static void aq_build_diag_rhs_worker(void *vctx, uint32_t pid)
     const uint32_t nx = c->nx, ny = c->ny;
     const uint32_t j0 = (uint32_t)(((uint64_t)ny * pid) / c->parts);
     const uint32_t j1 = (uint32_t)(((uint64_t)ny * (pid + 1u)) / c->parts);
+    uint32_t lbad = 0u;
     for (uint32_t j = j0; j < j1; j++) {
         const size_t row = (size_t)j * nx;
         for (uint32_t i = 0u; i < nx; i++) {
@@ -2187,8 +2203,14 @@ static void aq_build_diag_rhs_worker(void *vctx, uint32_t pid)
             float cr = c->rc != NULL ? c->rc[idx] : 0.0f;
             float d = tW + tE + tS + tN + c->s_dt + cr;
             if (d <= 0.0f) d = 1.0e-20f;
+            float inv_d = 1.0f / d;
+            if (!isfinite(d) || !(inv_d >= FLT_MIN) || !isfinite(inv_d)) {
+                lbad = 1u;
+                d = 1.0f;
+                inv_d = 1.0f;
+            }
             c->diag_mut[idx] = d;
-            c->inv_diag_mut[idx] = 1.0f / d;
+            c->inv_diag_mut[idx] = inv_d;
             float b = (c->src_w != NULL ? c->src_w[idx] : 0.0f) +
                       c->s_dt * c->h_prev[idx] +
                       (cr > 0.0f ? cr * c->rs[idx] : 0.0f);
@@ -2205,8 +2227,12 @@ static void aq_build_diag_rhs_worker(void *vctx, uint32_t pid)
             if (j + 1u < ny && c->bc != NULL && c->bc[idx + nx] > 0.5f) {
                 b += tN * c->h_init[idx + nx];
             }
+            if (!isfinite(b)) { lbad = 1u; b = 0.0f; }
             c->rhs_mut[idx] = b;
         }
+    }
+    if (lbad != 0u) {
+        atomic_fetch_or_explicit(&c->nonfin, 1u, memory_order_relaxed);
     }
 }
 
@@ -2534,6 +2560,10 @@ bm_status bm_cpu_hydro_aquifer_f32(
             }
             if (parts > 1u) bm_sme_pool_run(aq_build_diag_rhs_worker, &ctx, parts);
             else aq_build_diag_rhs_worker(&ctx, 0u);
+            if (atomic_load_explicit(&ctx.nonfin, memory_order_relaxed) != 0u) {
+                nonfin = 1;
+                break;
+            }
 
             if (use_sor) {
                 for (uint32_t it = 0u; it < max_it; it++) {
@@ -2609,6 +2639,9 @@ bm_status bm_cpu_hydro_aquifer_f32(
             else aq_build_mat_worker(&ctx, 0u);
             if (parts > 1u) bm_sme_pool_run(aq_build_diag_rhs_worker, &ctx, parts);
             else aq_build_diag_rhs_worker(&ctx, 0u);
+            if (atomic_load_explicit(&ctx.nonfin, memory_order_relaxed) != 0u) {
+                nonfin = 1;
+            }
         }
         for (size_t i = 0u; i < n; i++) {
             if (!isfinite(h_out[i])) {
@@ -2805,6 +2838,11 @@ static void runoff_range_worker(void *vctx, uint32_t pid)
                 tsnow4[j] = cfg[2];
                 tmelt4[j] = cfg[3];
                 ddf4[j] = ddf * dt;
+                if (!isfinite(s_max4[j]) || !isfinite(ia4[j]) ||
+                    !isfinite(ddf4[j])) {
+                    can_vec = 0;
+                    break;
+                }
                 swe4[j] = swi;
                 kres4[j] = kr;
                 if (kr > 0.0f) {
@@ -3075,6 +3113,7 @@ static void runoff_range_worker(void *vctx, uint32_t pid)
 
         const float s_max = cn >= 100.0f ? 0.0f : cn_scale * (100.0f / cn - 1.0f);
         const float ia = ia_rat * s_max;
+        const float ddf_dt = ddf * dt;
         const float area_scale =
             area_km2 > 0.0f ? (area_km2 * (1000.0f / 3600.0f)) : 1.0f;
         const int lin_res = (k_res > 0.0f && res_exp == 1.0f);
@@ -3114,6 +3153,11 @@ static void runoff_range_worker(void *vctx, uint32_t pid)
                 km0 = dt / (2.0f * (1.0f - xe0));
             }
             mc_s = km0 * q_init;
+        }
+        if (!isfinite(s_max) || !isfinite(ia) || !isfinite(ddf_dt) ||
+            !isfinite(mc_s)) {
+            lflags |= HYD_ST_NONFINITE;
+            continue;
         }
 
         float *qo = c->q_out + base;
@@ -3746,6 +3790,12 @@ bm_status bm_cpu_hydro_sediment_f32(const float *h_in, const float *u_in,
                 qx = qm * (uv / sp);
                 qy = qm * (vv / sp);
             }
+        }
+        if (!isfinite(dl) || !isfinite(dt_d) || !isfinite(dxx[i]) ||
+            !isfinite(dyy[i]) || !isfinite(dxy[i]) || !isfinite(qm) ||
+            !isfinite(qx) || !isfinite(qy)) {
+            hyd_scratch_free(sc, sc_slot);
+            return BM_ERR_NONFINITE;
         }
         qbx0[i] = qx;
         qby0[i] = qy;
