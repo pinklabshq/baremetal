@@ -681,13 +681,25 @@ static void gvs_kerr_trace_scalar(float alpha, float beta,
     if (st_out != NULL) *st_out = st;
 }
 
+static double gvs_kerr_isco(double mass, double spin, uint32_t retrograde)
+{
+    double chi = spin / mass;
+    if (chi > 1.0) chi = 1.0;
+    double omc2 = 1.0 - chi * chi;
+    double z1 = 1.0 + cbrt(omc2) * (cbrt(1.0 + chi) + cbrt(1.0 - chi));
+    double z2 = sqrt(3.0 * chi * chi + z1 * z1);
+    double arg = (3.0 - z1) * (3.0 + z1 + 2.0 * z2);
+    double root = arg > 0.0 ? sqrt(arg) : 0.0;
+    return mass * (3.0 + z2 + (retrograde != 0u ? root : -root));
+}
+
 static void gvs_kerr_double_one(double alpha, double beta,
                                 const bm_gr_kerr_ray_params *p, double out8[8])
 {
     double m = (double)p->mass, a = (double)p->spin, a2 = a * a, m2 = m * m;
     double sin_th = sin((double)p->theta_obs), cos_th = cos((double)p->theta_obs);
     double rp = m + sqrt(fmax(0.0, m2 - a2));
-    double isco = bm_gr_kerr_isco(m, a, p->retrograde);
+    double isco = gvs_kerr_isco(m, a, p->retrograde);
     double rdin = p->r_disk_in > 0.0f ? (double)p->r_disk_in : isco;
     double rdout = (double)p->r_disk_out;
     double u0 = 1.0 / (double)p->r_obs, u_esc = 1.0 / (double)p->r_escape;
@@ -808,7 +820,7 @@ static void gvs_base_kerr_gcd(gvs_state *s)
     float sin_th = (float)sin((double)p->theta_obs);
     float cos_th = (float)cos((double)p->theta_obs);
     float r_cap = (float)(m + sqrt(fmax(0.0, m * m - a * a)) + 0.005 * m);
-    float r_isco = (float)bm_gr_kerr_isco(m, a, p->retrograde);
+    float r_isco = (float)gvs_kerr_isco(m, a, p->retrograde);
     float r_din = p->r_disk_in > 0.0f ? p->r_disk_in : r_isco;
     float r_dout = p->r_disk_out;
     uint32_t nr = p->n_rays;
@@ -834,7 +846,7 @@ static void gvs_base_kerr_vforce(gvs_state *s)
     float sin_th = (float)sin((double)p->theta_obs);
     float cos_th = (float)cos((double)p->theta_obs);
     float r_cap = (float)(md + sqrt(fmax(0.0, md * md - ad * ad)) + 0.005 * md);
-    float r_isco = (float)bm_gr_kerr_isco(md, ad, p->retrograde);
+    float r_isco = (float)gvs_kerr_isco(md, ad, p->retrograde);
     float r_din = p->r_disk_in > 0.0f ? p->r_disk_in : r_isco;
     float r_dout = p->r_disk_out;
     float u0 = 1.0f / p->r_obs, u_esc = 1.0f / p->r_escape, u_cap = 1.0f / r_cap;
@@ -1008,7 +1020,7 @@ static int gvs_build_mps_kerr(gvs_state *s)
     const float sin_th = (float)sin((double)p->theta_obs);
     const float cos_th = (float)cos((double)p->theta_obs);
     const float rp = (float)((double)m + sqrt(fmax(0.0, (double)m2 - (double)a2)));
-    const float r_isco = (float)bm_gr_kerr_isco(m, a, p->retrograde);
+    const float r_isco = (float)gvs_kerr_isco(m, a, p->retrograde);
     const float r_din = p->r_disk_in > 0.0f ? p->r_disk_in : r_isco;
     const float r_dout = p->r_disk_out;
     const float u0_v = 1.0f / p->r_obs, u_esc_v = 1.0f / p->r_escape;

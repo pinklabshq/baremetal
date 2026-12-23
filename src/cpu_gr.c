@@ -414,6 +414,10 @@ bm_status bm_gr_kerr_ray_params_check(const bm_gr_kerr_ray_params *p)
         (double)p->theta_obs < 0.01 || (double)p->theta_obs > GR_PI - 0.01) {
         return BM_ERR_RANGE;
     }
+    if (!isfinite(1.0f / p->r_obs) || !isfinite(1.0f / p->r_escape) ||
+        !isfinite(p->mass * p->mass) || !isfinite(p->spin * p->spin)) {
+        return BM_ERR_RANGE;
+    }
     if (p->r_disk_in < 0.0f || p->r_disk_out < 0.0f) return BM_ERR_RANGE;
     if (p->r_disk_out > 0.0f) {
         double isco = bm_gr_kerr_isco(m, a, p->retrograde);
@@ -448,6 +452,20 @@ bm_status bm_gr_bssn_params_check(const bm_gr_bssn_params *p)
     if (!(p->dx > 0.0f) || !(p->dy > 0.0f) || !(p->dz > 0.0f) ||
         !(p->dt > 0.0f) || p->eta < 0.0f || p->ko_sigma < 0.0f ||
         p->ko_sigma > 1.0f) {
+        return BM_ERR_RANGE;
+    }
+    if (!isfinite(1.0f / (12.0f * p->dx)) ||
+        !isfinite(1.0f / (12.0f * p->dy)) ||
+        !isfinite(1.0f / (12.0f * p->dz)) ||
+        !isfinite(1.0f / (12.0f * p->dx * p->dx)) ||
+        !isfinite(1.0f / (12.0f * p->dy * p->dy)) ||
+        !isfinite(1.0f / (12.0f * p->dz * p->dz)) ||
+        !isfinite(1.0f / (144.0f * p->dx * p->dy)) ||
+        !isfinite(1.0f / (144.0f * p->dx * p->dz)) ||
+        !isfinite(1.0f / (144.0f * p->dy * p->dz)) ||
+        !isfinite(1.0f / (16.0f * p->dx)) ||
+        !isfinite(1.0f / (16.0f * p->dy)) ||
+        !isfinite(1.0f / (16.0f * p->dz))) {
         return BM_ERR_RANGE;
     }
     uint64_t n = (uint64_t)p->nx * (uint64_t)p->ny * (uint64_t)p->nz;
@@ -525,13 +543,28 @@ bm_status bm_gr_tov_params_check(const bm_gr_tov_params *p)
     if (p->eos_mode == BM_GR_EOS_INCOMPRESSIBLE) {
         if (p->n_eos_segs != 1u || !(p->eos_k[0] > 0.0f)) return BM_ERR_RANGE;
     } else {
+        double a_off_chk = 0.0;
         for (uint32_t i = 0u; i < p->n_eos_segs; i++) {
             if (!(p->eos_k[i] > 0.0f) || !(p->eos_gamma[i] > 1.05f) ||
                 p->eos_gamma[i] > 6.0f || p->eos_rho_div[i] < 0.0f) {
                 return BM_ERR_RANGE;
             }
-            if (i > 0u && !(p->eos_rho_div[i] > p->eos_rho_div[i - 1u])) {
-                return BM_ERR_RANGE;
+            if (i > 0u) {
+                if (!(p->eos_rho_div[i] > p->eos_rho_div[i - 1u])) {
+                    return BM_ERR_RANGE;
+                }
+                double rt = (double)p->eos_rho_div[i];
+                double kp = (double)p->eos_k[i - 1u];
+                double gp = (double)p->eos_gamma[i - 1u];
+                double kc = (double)p->eos_k[i];
+                double gc = (double)p->eos_gamma[i];
+                double pt = kp * pow(rt, gp);
+                a_off_chk += (kp / (gp - 1.0)) * pow(rt, gp - 1.0) -
+                             (kc / (gc - 1.0)) * pow(rt, gc - 1.0);
+                if (!isfinite((float)pt) || !((float)pt > 0.0f) ||
+                    !isfinite((float)a_off_chk)) {
+                    return BM_ERR_RANGE;
+                }
             }
         }
     }
@@ -566,6 +599,10 @@ bm_status bm_gr_hydro_params_check(const bm_gr_hydro_params *p)
     if (!(p->dx > 0.0f) || !(p->dy > 0.0f) || !(p->dt > 0.0f) ||
         !(p->gamma_eos > 1.0f) || p->gamma_eos > 3.0f ||
         !(p->rho_floor > 0.0f) || !(p->p_floor > 0.0f)) {
+        return BM_ERR_RANGE;
+    }
+    if (!isfinite(1.0f / p->dx) || !isfinite(1.0f / p->dy) ||
+        !isfinite(p->dx * (p->ny > 1u ? p->dy : 1.0f))) {
         return BM_ERR_RANGE;
     }
     uint64_t n = (uint64_t)p->nx * (uint64_t)p->ny;
@@ -653,7 +690,8 @@ static inline uint32_t kerr_trace_one(float alpha, float beta,
     float p_u0 = fmaf(Au, u0 * u0, 1.0f);
     float del_u0 = 1.0f + u0 * fmaf(a2, u0, -2.0f * m);
     float U0 = fmaf(p_u0, p_u0, -K * u0 * u0 * del_u0);
-    if (!isfinite(U0) || U0 < 0.0f) return GR_ST_RANGE;
+    if (!isfinite(U0)) return GR_ST_NONFINITE;
+    if (U0 < 0.0f) return GR_ST_RANGE;
 
     float u = u0;
     float vu = sqrtf(U0); // inward ray: dr/dlambda < 0 <=> du/dlambda > 0
@@ -806,6 +844,11 @@ static inline uint32_t kerr_trace_one(float alpha, float beta,
                       ? ((vmu * vmu + mu2_end * lz * lz) / om_mu2 - a2 * mu2_end)
                       : q;
     float r_end = u > 1e-12f ? (1.0f / u) : p->r_escape;
+    if (!isfinite(r_end) || !isfinite(mu) || !isfinite(phi) ||
+        !isfinite(redshift) || !isfinite(intensity) || !isfinite(ham_err) ||
+        !isfinite(q_end) || !isfinite(lz)) {
+        return GR_ST_NONFINITE;
+    }
 
     out8[0] = r_end;
     out8[1] = mu;
@@ -1732,6 +1775,11 @@ static void bssn_cons_worker(void *ctx, uint32_t idx)
                     fl |= ef;
                     continue;
                 }
+                if (!isfinite(H) || !isfinite(M[0]) || !isfinite(M[1]) ||
+                    !isfinite(M[2])) {
+                    fl |= GR_ST_NONFINITE;
+                    continue;
+                }
                 if (j->constraints_out != NULL) {
                     j->constraints_out[0u * N + pos] = H;
                     j->constraints_out[1u * N + pos] = M[0];
@@ -2109,6 +2157,11 @@ static void pn_worker(void *ctx, uint32_t idx)
 
         pn_coeffs c;
         pn_build_coeffs(m1, m2, chi1, chi2, dist_l, incl, j->p->pn_order, &c);
+        if (!isfinite(c.pref_x) || !isfinite(c.inv_m) ||
+            !isfinite(c.amp_scale)) {
+            fl |= GR_ST_NONFINITE;
+            continue;
+        }
 
         float *hp_row = j->h_plus_out + (size_t)b * T;
         float *hc_row = j->h_cross_out + (size_t)b * T;
@@ -2121,6 +2174,12 @@ static void pn_worker(void *ctx, uint32_t idx)
             float hp = 0.0f, hc = 0.0f;
             if (!ended) {
                 pn_eval_strain(x, phi, &c, &hp, &hc);
+                if (!isfinite(hp) || !isfinite(hc)) {
+                    fl |= GR_ST_NONFINITE;
+                    ended = 1;
+                    hp = 0.0f;
+                    hc = 0.0f;
+                }
             }
             hp_row[t] = hp;
             hc_row[t] = hc;
@@ -2139,11 +2198,21 @@ static void pn_worker(void *ctx, uint32_t idx)
                 for (uint32_t sub = 0u; sub < nsub; sub++) {
                     float kx1 = pn_dxdt(x, &c);
                     float kp1 = c.inv_m * x * sqrtf(x);
-                    if (!isfinite(kx1) || !(kx1 > 0.0f)) {
+                    if (!isfinite(kx1) || !isfinite(kp1)) {
+                        fl |= GR_ST_NONFINITE;
+                        ended = 1;
+                        break;
+                    }
+                    if (!(kx1 > 0.0f)) {
                         ended = 1;
                         break;
                     }
                     float x2 = fmaf(h_half, kx1, x);
+                    if (!isfinite(x2)) {
+                        fl |= GR_ST_NONFINITE;
+                        ended = 1;
+                        break;
+                    }
                     if (x2 >= x_isco || !(x2 > 0.0f)) {
                         x = x_isco;
                         ended = 1;
@@ -2153,6 +2222,11 @@ static void pn_worker(void *ctx, uint32_t idx)
                     float kx2 = pn_dxdt(x2, &c);
                     float kp2 = c.inv_m * x2 * sqrtf(x2);
                     float x3 = fmaf(h_half, kx2, x);
+                    if (!isfinite(x3)) {
+                        fl |= GR_ST_NONFINITE;
+                        ended = 1;
+                        break;
+                    }
                     if (x3 >= x_isco || !(x3 > 0.0f)) {
                         x = x_isco;
                         ended = 1;
@@ -2162,6 +2236,11 @@ static void pn_worker(void *ctx, uint32_t idx)
                     float kx3 = pn_dxdt(x3, &c);
                     float kp3 = c.inv_m * x3 * sqrtf(x3);
                     float x4 = fmaf(h_sub, kx3, x);
+                    if (!isfinite(x4)) {
+                        fl |= GR_ST_NONFINITE;
+                        ended = 1;
+                        break;
+                    }
                     if (x4 >= x_isco || !(x4 > 0.0f)) {
                         x = x_isco;
                         ended = 1;
@@ -2611,8 +2690,15 @@ static void mf_worker(void *ctx, uint32_t idx)
             chisq_r = (float)(chi2 / (double)(2u * p_bins - 2u));
         }
 
+        float sigma_f = (float)sigma;
+        if (!isfinite(sigma_f) || !isfinite(peak_snr) ||
+            !isfinite(peak_phase) || !isfinite(chisq_r)) {
+            fl |= GR_ST_NONFINITE;
+            continue;
+        }
+
         float *to = j->triggers_out + 4u * (size_t)k;
-        to[0] = (float)sigma;
+        to[0] = sigma_f;
         to[1] = peak_snr;
         to[2] = peak_phase;
         to[3] = chisq_r;
@@ -2794,6 +2880,7 @@ typedef struct tov_eos_tab {
     double inv_gm1[BM_GR_MAX_TOV_EOS_SEGS];
     double p_div[BM_GR_MAX_TOV_EOS_SEGS];
     double a_off[BM_GR_MAX_TOV_EOS_SEGS];
+    double rho_div[BM_GR_MAX_TOV_EOS_SEGS];
 } tov_eos_tab;
 
 GR_HIDDEN void bm_gr_tov_eos_prep(const bm_gr_tov_params *p, double *p_div_out,
@@ -2825,6 +2912,7 @@ static inline void tov_eos_build(const bm_gr_tov_params *p, tov_eos_tab *t)
     for (uint32_t i = 0u; i < t->n_segs; i++) {
         t->k[i] = (double)p->eos_k[i];
         t->gam[i] = (double)p->eos_gamma[i];
+        t->rho_div[i] = (double)p->eos_rho_div[i];
         t->inv_gam[i] = (t->mode == BM_GR_EOS_POLYTROPE) ? (1.0 / t->gam[i]) : 0.0;
         t->inv_gm1[i] =
             (t->mode == BM_GR_EOS_POLYTROPE) ? (1.0 / (t->gam[i] - 1.0)) : 0.0;
@@ -2861,8 +2949,7 @@ static inline double tov_central_p(const tov_eos_tab *t, double rho_in)
     if (t->mode == BM_GR_EOS_INCOMPRESSIBLE) return rho_in;
     uint32_t seg = 0u;
     for (uint32_t i = 1u; i < t->n_segs; i++) {
-        double p_cand = t->k[i] * pow(rho_in, t->gam[i]);
-        if (p_cand >= t->p_div[i]) seg = i;
+        if (rho_in >= t->rho_div[i]) seg = i;
     }
     return t->k[seg] * pow(rho_in, t->gam[seg]);
 }
@@ -2987,10 +3074,12 @@ static inline uint32_t tov_integrate_one(float star_in, const tov_eos_tab *eos,
 
     const double dr = (double)p->dr;
     double Pc = tov_central_p(eos, (double)star_in);
-    if (!isfinite(Pc) || !(Pc > 0.0)) return GR_ST_RANGE;
+    if (!isfinite(Pc) || !isfinite((float)Pc)) return GR_ST_NONFINITE;
+    if (!(Pc > 0.0)) return GR_ST_RANGE;
     double eps_c = 0.0, deps_c = 0.0;
     tov_eos_eval(eos, Pc, &eps_c, &deps_c);
-    if (!isfinite(eps_c) || !(eps_c > 0.0)) return GR_ST_RANGE;
+    if (!isfinite(eps_c) || !isfinite((float)eps_c)) return GR_ST_NONFINITE;
+    if (!(eps_c > 0.0)) return GR_ST_RANGE;
 
     double r0 = 0.02 * dr;
     double r02 = r0 * r0;
@@ -3082,8 +3171,10 @@ static inline uint32_t tov_integrate_one(float star_in, const tov_eos_tab *eos,
 
     double R = r, M = m;
     double C = (R > 0.0) ? (M / R) : 0.0;
-    if (!isfinite(M) || !isfinite(R) || !isfinite(C) || !(R > 0.0) ||
-        !(M > 0.0) || C >= 0.5) {
+    if (!isfinite(M) || !isfinite(R) || !isfinite(C)) {
+        return GR_ST_NONFINITE;
+    }
+    if (!(R > 0.0) || !(M > 0.0) || C >= 0.5) {
         return GR_ST_RANGE;
     }
     double yR = y;
@@ -3352,11 +3443,17 @@ static inline uint32_t grhd_c2p_cell(
     double rho = Dt / W;
     if (!(rho > rho_floor)) rho = rho_floor;
 
-    *rho_o = (float)rho;
-    *vx_o = (float)vx;
-    *vy_o = (float)vy;
-    *p_o = (float)p;
-    *W_o = (float)W;
+    float rf = (float)rho, vxf = (float)vx, vyf = (float)vy;
+    float pf = (float)p, Wf = (float)W;
+    if (!isfinite(rf) || !isfinite(vxf) || !isfinite(vyf) || !isfinite(pf) ||
+        !isfinite(Wf)) {
+        return GR_ST_NONFINITE;
+    }
+    *rho_o = rf;
+    *vx_o = vxf;
+    *vy_o = vyf;
+    *p_o = pf;
+    *W_o = Wf;
     return 0u;
 }
 

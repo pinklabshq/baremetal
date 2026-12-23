@@ -1720,6 +1720,168 @@ static void test_hw_tsan_stress(id<MTLDevice> dev, id<MTLCommandQueue> q)
     bm_gpu_gr_free(ctx);
 }
 
+static void test_cpu_audit_hardening(void)
+{
+    // 1. Derived-parameter underflow/overflow checks (BSSN, Kerr, Hydro, TOV)
+    bm_gr_bssn_params b_tiny =
+        bm_gr_bssn_params_default(8u, 8u, 8u, 1u, 1e-20f, 1e-22f);
+    CHECK(bm_gr_bssn_params_check(&b_tiny) == BM_ERR_RANGE);
+
+    bm_gr_kerr_ray_params k_huge =
+        bm_gr_kerr_ray_params_default(4u, 8u, 1e20f, 0.5e20f, 30e20f, 1.2f);
+    CHECK(bm_gr_kerr_ray_params_check(&k_huge) == BM_ERR_RANGE);
+
+    bm_gr_hydro_params h_tiny =
+        bm_gr_hydro_params_default(8u, 1u, 1u, 1e-40f, 1e-42f, 5.0f / 3.0f);
+    CHECK(bm_gr_hydro_params_check(&h_tiny) == BM_ERR_RANGE);
+
+    bm_gr_tov_params tv_ovf =
+        bm_gr_tov_params_default(4u, 32u, 0.05f, 1e35f, 2.0f);
+    tv_ovf.n_eos_segs = 2u;
+    tv_ovf.eos_rho_div[1] = 1e5f;
+    tv_ovf.eos_gamma[1] = 3.0f;
+    tv_ovf.eos_k[1] = 1e30f;
+    CHECK(bm_gr_tov_params_check(&tv_ovf) == BM_ERR_RANGE);
+
+    // 2. Kerr U0 nonfinite priority parity (alpha = 1e25f -> NONFINITE, not RANGE)
+    bm_gr_kerr_ray_params kp =
+        bm_gr_kerr_ray_params_default(2u, 16u, 1.0f, 0.5f, 30.0f, 1.2f);
+    float kr_in[4] = {1e25f, 0.0f, 5.0f, 2.0f};
+    float kr_out[16];
+    CHECK(bm_cpu_gr_kerr_ray_f32(kr_in, kr_out, NULL, &kp, NULL) ==
+          BM_ERR_NONFINITE);
+
+    // 3. PN waveform extreme mass/distance overflow -> NONFINITE (never silent Inf)
+    bm_gr_pn_waveform_params pp =
+        bm_gr_pn_waveform_params_default(2u, 16u, 1.0f);
+    float pn_in[16] = {
+        1e15f, 1e15f, 0.0f, 0.0f, 1e-30f, 0.5f, 0.05f, 0.0f,
+        10.0f, 10.0f, 0.0f, 0.0f, 100.0f, 0.5f, 0.05f, 0.0f,
+    };
+    float pn_hp[32], pn_hc[32];
+    CHECK(bm_cpu_gr_pn_waveform_f32(pn_in, pn_hp, pn_hc, NULL, NULL, &pp,
+                                    NULL) == BM_ERR_NONFINITE);
+
+    // 4. TOV huge central density overflow -> NONFINITE, exact piecewise boundary
+    bm_gr_tov_params tp =
+        bm_gr_tov_params_default(2u, 64u, 0.05f, 100.0f, 2.0f);
+    float st_ovf[2] = {1e25f, 1e-3f};
+    float tv_out[16];
+    CHECK(bm_cpu_gr_tov_f32(st_ovf, tv_out, &tp, NULL) == BM_ERR_NONFINITE);
+
+    // 5. Matched-filter large sig_sq (> 8.5e37f where 1/sig_sq FTZs on GPU)
+    bm_gr_matched_filter_params mp =
+        bm_gr_matched_filter_params_default(1u, 128u, 4u, 60u, 8u, 1.0f);
+    float mf_s[130], mf_h[130], mf_psd[65], mf_tr[4];
+    uint32_t mf_idx[1];
+    memset(mf_s, 0, sizeof mf_s);
+    memset(mf_h, 0, sizeof mf_h);
+    for (int i = 0; i < 65; i++) mf_psd[i] = 1e-20f;
+    for (uint32_t m = 4u; m <= 60u; m++) {
+        mf_h[2u * m] = 1e8f;
+        mf_s[2u * m] = 1e-10f;
+    }
+    CHECK(bm_cpu_gr_matched_filter_f32(mf_s, mf_h, mf_psd, mf_tr, mf_idx, NULL,
+                                       &mp, NULL) == BM_OK);
+    CHECK(isfinite(mf_tr[0]) && isfinite(mf_tr[1]) && isfinite(mf_tr[3]) &&
+          mf_tr[3] < 1e-3f);
+}
+
+static void test_hw_audit_hardening(id<MTLDevice> dev, id<MTLCommandQueue> q)
+{
+    bm_gpu_gr *ctx_gpu = NULL;
+    char msg[256] = "";
+    CHECK(bm_gpu_gr_create((__bridge void *)dev, (__bridge void *)q, BM_GR_GPU,
+                           &ctx_gpu, msg, sizeof msg) == BM_OK);
+    if (!ctx_gpu) return;
+
+    // 1. Kerr U0 nonfinite priority on GPU matches CPU
+    bm_gr_kerr_ray_params kp =
+        bm_gr_kerr_ray_params_default(4u, 16u, 1.0f, 0.5f, 30.0f, 1.2f);
+    id<MTLBuffer> k_in = make_shared(dev, 4u * 2u * 4u);
+    id<MTLBuffer> k_out = make_shared(dev, 4u * 8u * 4u);
+    float *kf = (float *)k_in.contents;
+    for (int i = 0; i < 4; i++) { kf[2 * i] = 5.0f; kf[2 * i + 1] = 2.0f; }
+    kf[0] = 1e25f;
+    CHECK(bm_gpu_gr_kerr_ray_f32(ctx_gpu, mbuf(k_in, 0u), mbuf(k_out, 0u),
+                                 mnull(), &kp, NULL) == BM_ERR_NONFINITE);
+
+    // 2. PN waveform large mass (m1=m2=1e25f, safe nu=f1*f2) succeeds AND dl=1e-38f -> NONFINITE
+    bm_gr_pn_waveform_params pp =
+        bm_gr_pn_waveform_params_default(4u, 16u, 1.0f);
+    id<MTLBuffer> pn_in = make_shared(dev, 4u * 8u * 4u);
+    id<MTLBuffer> pn_hp = make_shared(dev, 4u * 16u * 4u);
+    id<MTLBuffer> pn_hc = make_shared(dev, 4u * 16u * 4u);
+    float *pf = (float *)pn_in.contents;
+    for (int i = 0; i < 4; i++) {
+        pf[8 * i + 0] = 1e25f; pf[8 * i + 1] = 1e25f;
+        pf[8 * i + 2] = 0.0f;  pf[8 * i + 3] = 0.0f;
+        pf[8 * i + 4] = 1e26f; pf[8 * i + 5] = 0.5f;
+        pf[8 * i + 6] = 0.05f; pf[8 * i + 7] = 0.0f;
+    }
+    CHECK(bm_gpu_gr_pn_waveform_f32(ctx_gpu, mbuf(pn_in, 0u), mbuf(pn_hp, 0u),
+                                    mbuf(pn_hc, 0u), mnull(), mnull(), &pp,
+                                    NULL) == BM_OK);
+    float cpu_hp[64], cpu_hc[64];
+    CHECK(bm_cpu_gr_pn_waveform_f32(pf, cpu_hp, cpu_hc, NULL, NULL, &pp,
+                                    NULL) == BM_OK);
+    CHECK(rel_l2_diff((const float *)pn_hp.contents, cpu_hp, 64u) < 1e-4);
+
+    pf[4] = 1e-30f;
+    CHECK(bm_gpu_gr_pn_waveform_f32(ctx_gpu, mbuf(pn_in, 0u), mbuf(pn_hp, 0u),
+                                    mbuf(pn_hc, 0u), mnull(), mnull(), &pp,
+                                    NULL) == BM_ERR_NONFINITE);
+
+    // 3. Matched-filter FTZ guard (sig_sq ~ 2.28e38f > 1/FLT_MIN) on both small & 8K GPU kernels
+    const uint32_t ftz_lens[2] = {128u, 8192u};
+    for (int li = 0; li < 2; li++) {
+        uint32_t nfft = ftz_lens[li];
+        uint32_t stride_c = (nfft >> 1u) + 1u;
+        bm_gr_matched_filter_params mp =
+            bm_gr_matched_filter_params_default(1u, nfft, 4u, 60u, 8u, 1.0f);
+        id<MTLBuffer> bs = make_shared(dev, 2u * stride_c * 4u);
+        id<MTLBuffer> bh = make_shared(dev, 2u * stride_c * 4u);
+        id<MTLBuffer> bp = make_shared(dev, stride_c * 4u);
+        id<MTLBuffer> btr = make_shared(dev, 4u * 4u);
+        id<MTLBuffer> bpi = make_shared(dev, 4u);
+        memset(bs.contents, 0, 2u * stride_c * 4u);
+        memset(bh.contents, 0, 2u * stride_c * 4u);
+        float *sptr = (float *)bs.contents;
+        float *hptr = (float *)bh.contents;
+        float *pptr = (float *)bp.contents;
+        for (uint32_t m = 0u; m < stride_c; m++) pptr[m] = 1e-20f;
+        for (uint32_t m = 4u; m <= 60u; m++) {
+            hptr[2u * m] = 1e8f;
+            // Deliberate mismatch on upper half so true chi^2_r >> 0 (catches FTZ zeroing!)
+            sptr[2u * m] = (m <= 32u) ? 1e-10f : -1e-10f;
+        }
+        float cpu_tr[4];
+        uint32_t cpu_pi[1];
+        CHECK(bm_cpu_gr_matched_filter_f32(sptr, hptr, pptr, cpu_tr, cpu_pi,
+                                           NULL, &mp, NULL) == BM_OK);
+        CHECK(bm_gpu_gr_matched_filter_f32(ctx_gpu, mbuf(bs, 0u), mbuf(bh, 0u),
+                                           mbuf(bp, 0u), mbuf(btr, 0u),
+                                           mbuf(bpi, 0u), mnull(), &mp,
+                                           NULL) == BM_OK);
+        const float *gtr = (const float *)btr.contents;
+        CHECK(isfinite(gtr[3]) && cpu_tr[3] > 1.0f);
+        CHECK(fabs((double)gtr[3] - (double)cpu_tr[3]) / (double)cpu_tr[3] <
+              1e-2);
+    }
+
+    // 4. TOV huge central density -> NONFINITE on GPU (parity with CPU)
+    bm_gr_tov_params tp =
+        bm_gr_tov_params_default(4u, 64u, 0.05f, 100.0f, 2.0f);
+    id<MTLBuffer> tin = make_shared(dev, 4u * 4u);
+    id<MTLBuffer> tout = make_shared(dev, 4u * 8u * 4u);
+    float *tptr = (float *)tin.contents;
+    tptr[0] = 1e25f; tptr[1] = 1e-3f; tptr[2] = 1e-3f; tptr[3] = 1e-3f;
+    CHECK(bm_gpu_gr_tov_f32(ctx_gpu, mbuf(tin, 0u), mbuf(tout, 0u), &tp,
+                            NULL) == BM_ERR_NONFINITE);
+
+    bm_gpu_gr_free(ctx_gpu);
+}
+
 int main(int argc, char **argv)
 {
     int run_hw = (argc > 1 && strcmp(argv[1], "hw") == 0);
@@ -1732,6 +1894,7 @@ int main(int argc, char **argv)
         test_tov_proofs();
         test_hydro_proofs();
         test_cpu_tsan_stress();
+        test_cpu_audit_hardening();
     } else {
         @autoreleasepool {
             id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
@@ -1744,6 +1907,7 @@ int main(int argc, char **argv)
                 test_hw_single_cb_canaries(dev, q);
                 test_hw_hetero_splits_and_recal(dev, q);
                 test_hw_tsan_stress(dev, q);
+                test_hw_audit_hardening(dev, q);
             }
         }
     }
