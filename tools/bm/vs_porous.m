@@ -503,9 +503,9 @@ static int pvs_biot_alloc(pvs_biot_hier *eh, const bm_porous_biot_desc *d)
     eh->lam = d->lame_lambda;
     eh->mu = d->lame_mu;
     eh->h_mod = eh->lam + 2.0f * eh->mu;
-    const float ixx = 1.0f / (d->dx * d->dx), iyy = 1.0f / (d->dy * d->dy);
-    eh->eig_hi = 4.0f * (eh->h_mod + eh->mu) * (ixx + iyy) * 1.15f;
-    eh->eig_lo = 0.08f * eh->eig_hi;
+    eh->eig_hi = 2.05f * (2.0f * eh->lam + 2.0f * eh->mu) / eh->h_mod;
+    if (eh->eig_hi < 2.05f) eh->eig_hi = 2.05f;
+    eh->eig_lo = 0.20f * eh->eig_hi;
 
     uint32_t cx = d->nx, cy = d->ny, l = 0u;
     float dx = d->dx, dy = d->dy;
@@ -517,13 +517,19 @@ static int pvs_biot_alloc(pvs_biot_hier *eh, const bm_porous_biot_desc *d)
         eh->lv[l].n = (size_t)cx * cy;
         tot += eh->lv[l].n;
         l++;
-        if (l >= PVS_MG_MAX_LV || (cx <= 4u && cy <= 4u)) break;
-        const uint32_t nx2 = cx > 1u ? (cx + 1u) >> 1u : 1u;
-        const uint32_t ny2 = cy > 1u ? (cy + 1u) >> 1u : 1u;
-        if (nx2 == cx && ny2 == cy) break;
-        if (nx2 != cx) dx *= (float)cx / (float)nx2;
-        if (ny2 != cy) dy *= (float)cy / (float)ny2;
-        cx = nx2; cy = ny2;
+        const int can_x = (cx >= 4u);
+        const int can_y = (cy >= 4u);
+        if (l >= PVS_MG_MAX_LV || eh->lv[l - 1u].n <= 256u || (!can_x && !can_y)) break;
+        if (can_x) {
+            const uint32_t nx2 = (cx + 1u) >> 1u;
+            dx *= (float)cx / (float)nx2;
+            cx = nx2;
+        }
+        if (can_y) {
+            const uint32_t ny2 = (cy + 1u) >> 1u;
+            dy *= (float)cy / (float)ny2;
+            cy = ny2;
+        }
     }
     eh->n_levels = l;
     const size_t n0 = eh->lv[0].n;
@@ -1310,25 +1316,68 @@ static void pvs_biot_apply_a2d(const pvs_biot_hier *eh, const pvs_biot_lv *lv,
 }
 
 static void pvs_biot_cheb(const pvs_biot_hier *eh, const pvs_biot_lv *lv,
-                          const float *r, float *z, int deg)
+                          const float *r, float *z, int deg, int zero_init)
 {
-    const size_t nd = 2u * lv->n;
-    const float sc = (lv->dx * lv->dx) / (eh->lv[0].dx * eh->lv[0].dx);
-    const float lmax = eh->eig_hi * lv->vol_scale / sc;
-    const float lmin = eh->eig_lo * lv->vol_scale / sc;
-    const float c = 0.5f * (lmax - lmin), d = 0.5f * (lmax + lmin);
-    float *tmp = lv->tmp, *res = lv->res;
-    float alpha = 1.0f / d, beta = 0.0f;
-    for (int k = 0; k < deg; k++) {
-        pvs_biot_apply_a2d(eh, lv, z, res, r);
-        if (k == 0) {
-            for (size_t i = 0u; i < nd; i++) { tmp[i] = alpha * res[i]; z[i] += tmp[i]; }
-            beta = 0.5f * (c * alpha) * (c * alpha);
-            alpha = 1.0f / (d - 0.5f * c * c / d);
+    const uint32_t nx = lv->nx, ny = lv->ny;
+    const size_t n = lv->n;
+    const float hm = eh->h_mod, mu = eh->mu, vs = lv->vol_scale;
+    const float ixx = 1.0f / (lv->dx * lv->dx), iyy = 1.0f / (lv->dy * lv->dy);
+    const float c_mid = 0.5f * (eh->eig_hi + eh->eig_lo);
+    const float c_rad = 0.5f * (eh->eig_hi - eh->eig_lo);
+    const uint32_t parts = (n >= 4096u && ny >= PVS_PARTS) ? PVS_PARTS : 1u;
+    float *res = lv->res;
+    for (int s = 0; s < deg; s++) {
+        const float th = (float)M_PI * ((float)s + 0.5f) / (float)deg;
+        const float w = 1.0f / (c_mid + c_rad * cosf(th));
+        if (zero_init && s == 0) {
+            dispatch_apply(parts, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0),
+                           ^(size_t tid) {
+                               const uint32_t j0 = (uint32_t)(((uint64_t)ny * tid) / parts);
+                               const uint32_t j1 = (uint32_t)(((uint64_t)ny * (tid + 1u)) / parts);
+                               for (uint32_t j = j0; j < j1; j++) {
+                                   const size_t row = (size_t)j * nx;
+                                   for (uint32_t i = 0u; i < nx; i++) {
+                                       const size_t id = row + i;
+                                       if (i + 1u < nx) {
+                                           const float dg = 2.0f * hm * ixx +
+                                               mu * iyy * ((j > 0u ? 1.0f : 0.0f) + (j + 1u < ny ? 1.0f : 0.0f));
+                                           z[id] = (w * r[id]) / (dg * vs);
+                                       } else {
+                                           z[id] = 0.0f;
+                                       }
+                                       float dgy = hm * iyy * (1.0f + (j + 1u < ny ? 1.0f : 0.0f));
+                                       if (j + 1u < ny) {
+                                           dgy += mu * ixx * ((i > 0u ? 1.0f : 0.0f) + (i + 1u < nx ? 1.0f : 0.0f));
+                                       }
+                                       z[n + id] = (w * r[n + id]) / (dgy * vs);
+                                   }
+                               }
+                           });
         } else {
-            for (size_t i = 0u; i < nd; i++) { tmp[i] = alpha * res[i] + beta * tmp[i]; z[i] += tmp[i]; }
-            beta = (0.5f * c * alpha) * (0.5f * c * alpha);
-            alpha = 1.0f / (d - 0.25f * c * c * alpha);
+            pvs_biot_apply_a2d(eh, lv, z, res, r);
+            dispatch_apply(parts, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0),
+                           ^(size_t tid) {
+                               const uint32_t j0 = (uint32_t)(((uint64_t)ny * tid) / parts);
+                               const uint32_t j1 = (uint32_t)(((uint64_t)ny * (tid + 1u)) / parts);
+                               for (uint32_t j = j0; j < j1; j++) {
+                                   const size_t row = (size_t)j * nx;
+                                   for (uint32_t i = 0u; i < nx; i++) {
+                                       const size_t id = row + i;
+                                       if (i + 1u < nx) {
+                                           const float dg = 2.0f * hm * ixx +
+                                               mu * iyy * ((j > 0u ? 1.0f : 0.0f) + (j + 1u < ny ? 1.0f : 0.0f));
+                                           z[id] += (w * res[id]) / (dg * vs);
+                                       } else {
+                                           z[id] = 0.0f;
+                                       }
+                                       float dgy = hm * iyy * (1.0f + (j + 1u < ny ? 1.0f : 0.0f));
+                                       if (j + 1u < ny) {
+                                           dgy += mu * ixx * ((i > 0u ? 1.0f : 0.0f) + (i + 1u < nx ? 1.0f : 0.0f));
+                                       }
+                                       z[n + id] += (w * res[n + id]) / (dgy * vs);
+                                   }
+                               }
+                           });
         }
     }
 }
@@ -1337,12 +1386,12 @@ static void pvs_biot_vcycle(pvs_biot_hier *eh, uint32_t l, const float *r,
                             float *z)
 {
     pvs_biot_lv *lv = &eh->lv[l];
-    memset(z, 0, 2u * lv->n * sizeof(float));
     if (l + 1u == eh->n_levels) {
-        pvs_biot_cheb(eh, lv, r, z, 8);
+        pvs_biot_cheb(eh, lv, r, z, 8, 1);
+        pvs_biot_cheb(eh, lv, r, z, 8, 0);
         return;
     }
-    pvs_biot_cheb(eh, lv, r, z, 2);
+    pvs_biot_cheb(eh, lv, r, z, 3, 1);
     pvs_biot_apply_a2d(eh, lv, z, lv->res, r);
     pvs_biot_lv *c = &eh->lv[l + 1u];
     const uint32_t fnx = lv->nx, fny = lv->ny, cnx = c->nx, cny = c->ny;
@@ -1363,7 +1412,7 @@ static void pvs_biot_vcycle(pvs_biot_hier *eh, uint32_t l, const float *r,
                     if (ci > 0u) crx[cid - 1u] += 0.5f * frx[fid];
                 }
             }
-            if (!cyh || (fj & 1u) != 0u) cry[cid] += fry[fid];
+            if (!cyh || (fj & 1u) != 0u || fj + 1u == fny) cry[cid] += fry[fid];
             else {
                 cry[cid] += 0.5f * fry[fid];
                 if (cj > 0u) cry[cid - cnx] += 0.5f * fry[fid];
@@ -1383,11 +1432,11 @@ static void pvs_biot_vcycle(pvs_biot_hier *eh, uint32_t l, const float *r,
                 fzx[fid] += (!cxh || (fi & 1u) != 0u) ? czx[cid]
                     : (0.5f * czx[cid] + (ci > 0u ? 0.5f * czx[cid - 1u] : 0.0f));
             }
-            fzy[fid] += (!cyh || (fj & 1u) != 0u) ? czy[cid]
+            fzy[fid] += (!cyh || (fj & 1u) != 0u || fj + 1u == fny) ? czy[cid]
                 : (0.5f * czy[cid] + (cj > 0u ? 0.5f * czy[cid - cnx] : 0.0f));
         }
     }
-    pvs_biot_cheb(eh, lv, r, z, 2);
+    pvs_biot_cheb(eh, lv, r, z, 3, 0);
 }
 
 static void base_biot_cpu(BmPorousVsState *st)

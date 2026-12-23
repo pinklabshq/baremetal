@@ -2129,14 +2129,28 @@ static bm_status biot_el_alloc(biot_el_hier *eh, const bm_porous_biot_desc *d)
         }
         tot += need;
         l++;
-        // Coarsen only even axes >= 4 so linear prolongation is exact.
-        const int can_x = (cx >= 4u && (cx & 1u) == 0u);
-        const int can_y = (cy >= 4u && (cy & 1u) == 0u);
-        const int can_z = (dim == 3u && cz >= 4u && (cz & 1u) == 0u);
-        if (l >= POROUS_MG_MAX_LEVELS || (!can_x && !can_y && !can_z)) break;
-        if (can_x) { cx >>= 1u; cdx *= 2.0f; }
-        if (can_y) { cy >>= 1u; cdy *= 2.0f; }
-        if (can_z) { cz >>= 1u; cdz *= 2.0f; }
+        const int can_x = (cx >= 4u);
+        const int can_y = (cy >= 4u);
+        const int can_z = (dim == 3u && cz >= 4u);
+        if (l >= POROUS_MG_MAX_LEVELS || n <= 256u ||
+            (!can_x && !can_y && !can_z)) {
+            break;
+        }
+        if (can_x) {
+            const uint32_t nx2 = (cx + 1u) >> 1u;
+            cdx *= (float)cx / (float)nx2;
+            cx = nx2;
+        }
+        if (can_y) {
+            const uint32_t ny2 = (cy + 1u) >> 1u;
+            cdy *= (float)cy / (float)ny2;
+            cy = ny2;
+        }
+        if (can_z) {
+            const uint32_t nz2 = (cz + 1u) >> 1u;
+            cdz *= (float)cz / (float)nz2;
+            cz = nz2;
+        }
     }
     eh->n_levels = l;
     size_t bytes = 0u;
@@ -2491,7 +2505,8 @@ static void biot_prolong_add(const biot_el_lv *c, const biot_el_lv *f,
                         }
                     } else if (comp == 1u) {
                         if (dim == 3u && fj + 1u == fny) continue;
-                        if (!cy_h || (fj & 1u) != 0u) {
+                        if (!cy_h || (fj & 1u) != 0u ||
+                            (dim == 2u && fj + 1u == fny)) {
                             val = cs[(size_t)ck0 * csxy + (size_t)cj0 * cnx + ci0];
                         } else {
                             val = 0.5f * cs[(size_t)ck0 * csxy +
@@ -2502,7 +2517,7 @@ static void biot_prolong_add(const biot_el_lv *c, const biot_el_lv *f,
                             }
                         }
                     } else {
-                        if (!cz_h || (fk & 1u) != 0u) {
+                        if (!cz_h || (fk & 1u) != 0u || fk + 1u == fnz) {
                             val = cs[(size_t)ck0 * csxy + (size_t)cj0 * cnx + ci0];
                         } else {
                             val = 0.5f * cs[(size_t)ck0 * csxy +
@@ -2555,7 +2570,8 @@ static void biot_restrict(const biot_el_lv *f, const biot_el_lv *c,
                         }
                     } else if (comp == 1u) {
                         if (dim == 3u && fj + 1u == fny) continue;
-                        if (!cy_h || (fj & 1u) != 0u) {
+                        if (!cy_h || (fj & 1u) != 0u ||
+                            (dim == 2u && fj + 1u == fny)) {
                             cd[(size_t)ck0 * csxy + (size_t)cj0 * cnx + ci0] +=
                                 rv;
                         } else {
@@ -2567,7 +2583,7 @@ static void biot_restrict(const biot_el_lv *f, const biot_el_lv *c,
                             }
                         }
                     } else {
-                        if (!cz_h || (fk & 1u) != 0u) {
+                        if (!cz_h || (fk & 1u) != 0u || fk + 1u == fnz) {
                             cd[(size_t)ck0 * csxy + (size_t)cj0 * cnx + ci0] +=
                                 rv;
                         } else {

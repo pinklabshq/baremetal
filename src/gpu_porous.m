@@ -1828,9 +1828,9 @@ static NSString *porous_msl_part3(void)
         "    uint ck = gid / csxy, rem = gid - ck * csxy;\n"
         "    uint cj = rem / p.cnx, ci = rem - cj * p.cnx;\n"
         "    bool cxh = (p.fnx != p.cnx), cyh = (p.fny != p.cny), czh = (p.fnz != p.cnz);\n"
-        "    uint fk0 = czh ? (ck * 2u) : ck, fk1 = czh ? (fk0 + 1u) : ck;\n"
-        "    uint fj0 = cyh ? (cj * 2u) : cj, fj1 = cyh ? (fj0 + 1u) : cj;\n"
-        "    uint fi0 = cxh ? (ci * 2u) : ci, fi1 = cxh ? (fi0 + 1u) : ci;\n"
+        "    uint fk0 = czh ? (ck * 2u) : ck, fk1 = czh ? ((fk0 + 1u < p.fnz) ? (fk0 + 1u) : fk0) : ck;\n"
+        "    uint fj0 = cyh ? (cj * 2u) : cj, fj1 = cyh ? ((fj0 + 1u < p.fny) ? (fj0 + 1u) : fj0) : cj;\n"
+        "    uint fi0 = cxh ? (ci * 2u) : ci, fi1 = cxh ? ((fi0 + 1u < p.fnx) ? (fi0 + 1u) : fi0) : ci;\n"
         "    // comp 0 (x)\n"
         "    float sx = 0.0f;\n"
         "    for (uint fk = fk0; fk <= fk1; fk++) {\n"
@@ -1839,23 +1839,32 @@ static NSString *porous_msl_part3(void)
         "            if (!cxh) { if (ci + 1u < p.fnx) sx += fr[base + ci]; }\n"
         "            else {\n"
         "                if (fi0 + 1u < p.fnx) sx += 0.5f * fr[base + fi0];\n"
-        "                if (fi1 + 1u < p.fnx) sx += fr[base + fi1];\n"
-        "                if (fi1 + 2u < p.fnx) sx += 0.5f * fr[base + fi1 + 1u];\n"
+        "                if (fi0 + 2u < p.fnx) sx += fr[base + fi0 + 1u];\n"
+        "                if (fi0 + 3u < p.fnx) sx += 0.5f * fr[base + fi0 + 2u];\n"
         "            }\n"
         "        }\n"
         "    }\n"
         "    cr[p.off_b + gid] = sx;\n"
         "    // comp 1 (y)\n"
         "    float sy = 0.0f;\n"
-        "    uint y_lim = (p.dim == 3u) ? (p.fny - 1u) : p.fny;\n"
         "    for (uint fk = fk0; fk <= fk1; fk++) {\n"
         "        for (uint fi = fi0; fi <= fi1; fi++) {\n"
         "            uint base = fn + fk * fsxy + fi;\n"
-        "            if (!cyh) { if (cj < y_lim) sy += fr[base + cj * p.fnx]; }\n"
-        "            else {\n"
-        "                if (fj0 < y_lim) sy += 0.5f * fr[base + fj0 * p.fnx];\n"
-        "                if (fj1 < y_lim) sy += fr[base + fj1 * p.fnx];\n"
-        "                if (fj1 + 1u < y_lim) sy += 0.5f * fr[base + (fj1 + 1u) * p.fnx];\n"
+        "            if (p.dim == 3u) {\n"
+        "                if (!cyh) { if (cj + 1u < p.fny) sy += fr[base + cj * p.fnx]; }\n"
+        "                else {\n"
+        "                    if (fj0 + 1u < p.fny) sy += 0.5f * fr[base + fj0 * p.fnx];\n"
+        "                    if (fj0 + 2u < p.fny) sy += fr[base + (fj0 + 1u) * p.fnx];\n"
+        "                    if (fj0 + 3u < p.fny) sy += 0.5f * fr[base + (fj0 + 2u) * p.fnx];\n"
+        "                }\n"
+        "            } else {\n"
+        "                if (!cyh) { sy += fr[base + cj * p.fnx]; }\n"
+        "                else {\n"
+        "                    if (fj0 + 1u == p.fny) sy += fr[base + fj0 * p.fnx];\n"
+        "                    else if (fj0 < p.fny) sy += 0.5f * fr[base + fj0 * p.fnx];\n"
+        "                    if (fj0 + 1u < p.fny) sy += fr[base + (fj0 + 1u) * p.fnx];\n"
+        "                    if (fj0 + 3u < p.fny) sy += 0.5f * fr[base + (fj0 + 2u) * p.fnx];\n"
+        "                }\n"
         "            }\n"
         "        }\n"
         "    }\n"
@@ -1867,9 +1876,10 @@ static NSString *porous_msl_part3(void)
         "                uint base = 2u * fn + fj * p.fnx + fi;\n"
         "                if (!czh) { sz += fr[base + ck * fsxy]; }\n"
         "                else {\n"
-        "                    sz += 0.5f * fr[base + fk0 * fsxy];\n"
-        "                    sz += fr[base + fk1 * fsxy];\n"
-        "                    if (fk1 + 1u < p.fnz) sz += 0.5f * fr[base + (fk1 + 1u) * fsxy];\n"
+        "                    if (fk0 + 1u == p.fnz) sz += fr[base + fk0 * fsxy];\n"
+        "                    else if (fk0 < p.fnz) sz += 0.5f * fr[base + fk0 * fsxy];\n"
+        "                    if (fk0 + 1u < p.fnz) sz += fr[base + (fk0 + 1u) * fsxy];\n"
+        "                    if (fk0 + 3u < p.fnz) sz += 0.5f * fr[base + (fk0 + 2u) * fsxy];\n"
         "                }\n"
         "            }\n"
         "        }\n"
@@ -1896,12 +1906,12 @@ static NSString *porous_msl_part3(void)
         "        fz[p.off_b + gid] += v;\n"
         "    }\n"
         "    if (p.dim == 2u || fj + 1u < p.fny) {\n"
-        "        float v = (!cyh || (fj & 1u) != 0u) ? cz[p.off_a + cn + cid]\n"
+        "        float v = (!cyh || (fj & 1u) != 0u || (p.dim == 2u && fj + 1u == p.fny)) ? cz[p.off_a + cn + cid]\n"
         "                  : (0.5f * cz[p.off_a + cn + cid] + (cj0 > 0u ? 0.5f * cz[p.off_a + cn + cid - p.cnx] : 0.0f));\n"
         "        fz[p.off_b + fn + gid] += v;\n"
         "    }\n"
         "    if (p.dim == 3u) {\n"
-        "        float v = (!czh || (fk & 1u) != 0u) ? cz[p.off_a + 2u * cn + cid]\n"
+        "        float v = (!czh || (fk & 1u) != 0u || fk + 1u == p.fnz) ? cz[p.off_a + 2u * cn + cid]\n"
         "                  : (0.5f * cz[p.off_a + 2u * cn + cid] + (ck0 > 0u ? 0.5f * cz[p.off_a + 2u * cn + cid - csxy] : 0.0f));\n"
         "        fz[p.off_b + 2u * fn + gid] += v;\n"
         "    }\n"
@@ -5528,16 +5538,28 @@ static void biot_el_plan_build(biot_el_gpu_plan *ep,
         ep->lv[l].vol_scale = (cdx / d->dx) * (cdy / d->dy) * (cdz / d->dz);
         off += n * dim;
         l++;
-        const int can_x = (cx >= 4u && (cx & 1u) == 0u);
-        const int can_y = (cy >= 4u && (cy & 1u) == 0u);
-        const int can_z = (dim == 3u && cz >= 4u && (cz & 1u) == 0u);
+        const int can_x = (cx >= 4u);
+        const int can_y = (cy >= 4u);
+        const int can_z = (dim == 3u && cz >= 4u);
         if (l >= POROUS_MG_MAX_LEVELS || n <= 256u ||
             (!can_x && !can_y && !can_z)) {
             break;
         }
-        if (can_x) { cx >>= 1u; cdx *= 2.0f; }
-        if (can_y) { cy >>= 1u; cdy *= 2.0f; }
-        if (can_z) { cz >>= 1u; cdz *= 2.0f; }
+        if (can_x) {
+            const uint32_t nx2 = (cx + 1u) >> 1u;
+            cdx *= (float)cx / (float)nx2;
+            cx = nx2;
+        }
+        if (can_y) {
+            const uint32_t ny2 = (cy + 1u) >> 1u;
+            cdy *= (float)cy / (float)ny2;
+            cy = ny2;
+        }
+        if (can_z) {
+            const uint32_t nz2 = (cz + 1u) >> 1u;
+            cdz *= (float)cz / (float)nz2;
+            cz = nz2;
+        }
     }
     ep->n_levels = l;
     ep->tot_dofs = off;
