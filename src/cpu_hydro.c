@@ -3106,6 +3106,15 @@ static void runoff_range_worker(void *vctx, uint32_t pid)
         float stg[BM_HYDRO_RUNOFF_MAX_NASH];
         for (uint32_t k = 0u; k < n_nash; k++) stg[k] = s_init;
         float i_prev = q_init, q_prev = q_init;
+        float mc_s = 0.0f;
+        if (mc_k > 0.0f && c->var_mc && q_init > 0.0f) {
+            float km0 = mc_k, xe0 = mc_x;
+            if (2.0f * km0 * xe0 > dt) xe0 = dt / (2.0f * km0);
+            if (2.0f * km0 * (1.0f - xe0) < dt) {
+                km0 = dt / (2.0f * (1.0f - xe0));
+            }
+            mc_s = km0 * q_init;
+        }
 
         float *qo = c->q_out + base;
         float *ro = c->runoff_out != NULL ? c->runoff_out + base : NULL;
@@ -3183,11 +3192,9 @@ static void runoff_range_worker(void *vctx, uint32_t pid)
             float inflow_q = q_res * area_scale;
             float q_cur = inflow_q;
             if (mc_k > 0.0f) {
-                float c0 = mc_c0, c1 = mc_c1, c2 = mc_c2;
                 if (c->var_mc) {
                     float q_ref = fmaxf(fmaxf(inflow_q, q_prev), 1.0e-6f);
-                    float ratio = q_ref / q_ref0;
-                    float fac = powf(ratio, -0.4f);
+                    float fac = expf(-0.4f * logf(q_ref / q_ref0));
                     if (!isfinite(fac)) fac = 1.0f;
                     fac = fminf(fmaxf(fac, 0.1f), 10.0f);
                     float km = mc_k * fac;
@@ -3196,16 +3203,17 @@ static void runoff_range_worker(void *vctx, uint32_t pid)
                     if (2.0f * km * (1.0f - xe) < dt) {
                         km = dt / (2.0f * (1.0f - xe));
                     }
-                    float den = 2.0f * km * (1.0f - xe) + dt;
-                    c0 = fmaxf(0.0f, (dt - 2.0f * km * xe) / den);
-                    c1 = fmaxf(0.0f, (dt + 2.0f * km * xe) / den);
-                    c2 = fmaxf(0.0f, (2.0f * km * (1.0f - xe) - dt) / den);
-                    float cs = c0 + c1 + c2;
-                    c0 /= cs;
-                    c1 /= cs;
-                    c2 /= cs;
+                    float den = km * (1.0f - xe) + 0.5f * dt;
+                    float num = (0.5f * dt - km * xe) * inflow_q +
+                                0.5f * dt * i_prev +
+                                (mc_s - 0.5f * dt * q_prev);
+                    q_cur = fmaxf(0.0f, num / den);
+                    mc_s = fmaxf(0.0f, mc_s + 0.5f * dt *
+                                                  (inflow_q + i_prev - q_cur -
+                                                   q_prev));
+                } else {
+                    q_cur = mc_c0 * inflow_q + mc_c1 * i_prev + mc_c2 * q_prev;
                 }
-                q_cur = c0 * inflow_q + c1 * i_prev + c2 * q_prev;
                 i_prev = inflow_q;
                 q_prev = q_cur;
             }
