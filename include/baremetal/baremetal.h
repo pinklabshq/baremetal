@@ -130,5 +130,6 @@
 #include <baremetal/mag.h>
 #include <baremetal/hydro.h>
 #include <baremetal/photonics.h>
+#include <baremetal/condmat.h>
 
 #endif
