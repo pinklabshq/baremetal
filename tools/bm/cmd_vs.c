@@ -724,6 +724,12 @@ typedef struct vs_case {
 #define ACOUSTICS_HOA_SIZES "64x4096x32 128x4096x32 128x4096x64 256x4096x64"
 #define ACOUSTICS_PE_SIZES "1024x512x8 2048x512x8 2048x1024x8 4096x1024x8"
 #define ACOUSTICS_RAY_SIZES "16384x256 32768x256 65536x256 131072x256"
+#define AERO_VLM_SIZES "512x64 1024x64 1024x128 2048x64"
+#define AERO_PANEL2D_SIZES "256x128 512x128 256x256 512x256"
+#define AERO_BL_SIZES "4096x256 8192x256 8192x512 16384x512"
+#define AERO_LL_SIZES "2048x64 4096x64 2048x128 4096x128"
+#define AERO_BEMT_SIZES "16384x64 32768x64 32768x128 65536x128"
+#define AERO_FLUTTER_SIZES "4096x8 8192x8 4096x16 8192x16"
 
 // One line per case. A case on another device brings its own prepare.
 static const vs_case cases[] = {
@@ -4302,6 +4308,42 @@ static const vs_case cases[] = {
      "bm_gpu_nuclear_adjoint_f32 (single-CB Metal adjoint MG + perturbation)",
      "32x32x32x32 48x48x32x32 64x64x32x32 64x64x64x32", "16x16x16x8",
      vs_nuclear_prepare},
+    // Whole-machine baremetal computational aerodynamics and aeroelasticity
+    // engine (HETERO 3D VLM, 2D linear-vortex airfoil panel, Thwaites + Michel
+    // + Head integral BL, nonlinear Prandtl lifting-line, rotor/turbine Ning
+    // BEMT, and unsteady Theodorsen p-k aeroelastic flutter) raced against
+    // Apple MPSGraph + MPSMatrixLU (exL1/exL0/L1/L0 + .ev), Accelerate
+    // ($NEWLAPACK / cblas / vForce), and zero-malloc 10-core GCD baselines.
+    {"aero.hetero.vlm.f32",
+     "fastest passing of MPSGraph+MPSMatrixLU (exL1/exL0/L1/L0 + .ev), "
+     "Accelerate $NEWLAPACK sgetrf/sgetrs+cblas + 10-core GCD, and 10-core GCD",
+     "bm_gpu_aero_vlm_f32 (HETERO Metal Biot-Savart + SME2 LU + split solve)",
+     AERO_VLM_SIZES, "128x16", vs_aero_prepare},
+    {"aero.hetero.panel2d.f32",
+     "fastest passing of MPSGraph+MPSMatrixLU (exL1/exL0/L1/L0 + .ev), "
+     "Accelerate $NEWLAPACK sgetrf/sgetrs + 10-core GCD, and 10-core GCD",
+     "bm_gpu_aero_panel2d_f32 (HETERO Metal + 10-core NEON Lewis vortex-panel)",
+     AERO_PANEL2D_SIZES, "32x64", vs_aero_prepare},
+    {"aero.hetero.bl.f32",
+     "fastest passing of Accelerate vForce + 10-core GCD and zero-malloc "
+     "10-core GCD Thwaites + Michel + Head RK4",
+     "bm_gpu_aero_bl_f32 (HETERO 32x32 SRAM Metal + 10-core NEON integral BL)",
+     AERO_BL_SIZES, "512x64", vs_aero_prepare},
+    {"aero.hetero.lifting_line.f32",
+     "fastest passing of Accelerate $NEWLAPACK sgetrf/sgetrs+cblas + 10-core "
+     "GCD and zero-malloc 10-core GCD Newton lifting-line",
+     "bm_gpu_aero_lifting_line_f32 (HETERO Metal SRAM/L2 + 10-core NEON LL)",
+     AERO_LL_SIZES, "256x32", vs_aero_prepare},
+    {"aero.hetero.bemt.f32",
+     "fastest passing of Accelerate vForce + 10-core GCD and zero-malloc "
+     "10-core GCD Ning + Brent BEMT",
+     "bm_gpu_aero_bemt_f32 (HETERO Metal + 10-core NEON Ning BEMT)",
+     AERO_BEMT_SIZES, "2048x32", vs_aero_prepare},
+    {"aero.hetero.flutter_pk.f32",
+     "fastest passing of Accelerate $NEWLAPACK sgeev/cgesv + 10-core GCD and "
+     "zero-malloc 10-core GCD Theodorsen p-k flutter",
+     "bm_gpu_aero_flutter_pk_f32 (HETERO Metal QR+Newton + 10-core NEON p-k)",
+     AERO_FLUTTER_SIZES, "512x4", vs_aero_prepare},
 };
 
 #define CASE_COUNT (sizeof cases / sizeof cases[0])

@@ -1163,4 +1163,15 @@ bm_status vs_acoustics_prepare(const vs_request *request, vs_pair *pair,
 bm_status vs_nuclear_prepare(const vs_request *request, vs_pair *pair,
                              char *message, size_t message_size);
 
+// Whole-machine baremetal computational aerodynamics and aeroelasticity engine
+// cases (HETERO 3D horseshoe Vortex-Lattice AIC assembly + batched multi-
+// condition solve, HETERO batched 2D linear-strength airfoil vortex-panel
+// compressible sweep, HETERO batched Thwaites + Michel + Head integral
+// boundary-layer march, HETERO batched nonlinear Prandtl lifting-line Newton
+// solver, HETERO batched rotor/turbine Ning BEMT sweep, and HETERO batched
+// Theodorsen p-k aeroelastic flutter eigensolver) raced against Apple
+// MPSGraph + MPSMatrixLU (exL1/exL0/L1/L0 + .ev), Accelerate ($NEWLAPACK /
+// cblas / vForce), and zero-malloc 10-core GCD baselines.
+bm_status vs_aero_prepare(const vs_request *request, vs_pair *pair,
+                          char *message, size_t message_size);
 #endif
