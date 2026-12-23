@@ -1239,7 +1239,7 @@ bm_status bm_cpu_nuclear_diff3d_f32(
                 csf[c] = (float)s;
                 s_old += s;
             }
-            if (!(s_old > 0.0)) break;
+            if (!(s_old > 0.0) || !isfinite(s_old)) break;
             float inv_k = (float)(1.0 / keff);
             for (uint32_t g = 0u; g < G; g++) {
                 float cg = chi_in[g] * inv_k;
@@ -1584,19 +1584,19 @@ static void dep_part(void *vctx, uint32_t idx)
         const float *n0 = c->n0_in + (size_t)b * M;
         float *nout = c->n_out + (size_t)b * M;
         double flx = 0.0;
+        int zone_bad = 0;
         if (flux_mode) {
             float fv = c->flux_in[b];
             if (!isfinite(fv)) {
                 local_fl |= NUC_ST_NONFINITE;
-                continue;
-            }
-            if (fv < 0.0f) {
+                zone_bad = 1;
+            } else if (fv < 0.0f) {
                 local_fl |= NUC_ST_RANGE;
-                continue;
+                zone_bad = 1;
+            } else {
+                flx = (double)fv;
             }
-            flx = (double)fv;
         }
-        int zone_bad = 0;
         for (uint32_t i = 0u; i < M; i++) {
             float nv = n0[i];
             if (!isfinite(nv)) {
@@ -1852,6 +1852,7 @@ static inline int kin_newton_solve(double bn, const double bC[6], double bT,
     for (int i = 0; i < 6; i++) C[i] = C_io[i];
 
     for (int it = 0; it < 8; it++) {
+        if (!isfinite(n) || !isfinite(dT)) return 0;
         double T = T0 + dT;
         if (!(T > 0.0) || !isfinite(T)) T = 1e-30;
         double sqT = sqrt(T);
@@ -1982,6 +1983,9 @@ static void kin_part(void *vctx, uint32_t idx)
             }
         }
         if (bad) continue;
+        if (atomic_load_explicit(&c->st_flags, memory_order_relaxed) != 0u) {
+            continue;
+        }
 
         double n = (double)y0[0];
         double C[6];
@@ -2424,6 +2428,10 @@ static void nem_rbsor_part(void *vctx, uint32_t idx)
                 } else {
                     float cb = od * cmfd_base_bdry_f32(dc, c->hz, c->bc[5], c->alb[5]);
                     diag += (cb + dhz[fzp]) * inv_hz;
+                }
+                if (!(diag > 0.0f) || !isfinite(diag)) {
+                    c->phi_g[id] = NAN;
+                    continue;
                 }
                 float unew = (c->rhs[id] + nb) / diag;
                 c->phi_g[id] = omm1 * c->phi_g[id] + om * unew;
@@ -2968,6 +2976,7 @@ bm_status bm_cpu_nuclear_nem3d_f32(
     double inv_hz = 1.0 / (double)params->hz;
 
     // Initial CMFD warm-up (with Dhat = 0)
+    int nem_bad = 0;
     for (uint32_t it = 0u; it < init_outer; it++) {
         double s_old = 0.0;
         for (size_t c = 0u; c < nn; c++) {
@@ -2976,7 +2985,10 @@ bm_status bm_cpu_nuclear_nem3d_f32(
             sf_cur[c] = (float)s;
             s_old += s;
         }
-        if (!(s_old > 0.0)) break;
+        if (!(s_old > 0.0) || !isfinite(s_old)) {
+            nem_bad = 1;
+            break;
+        }
         float inv_k = (float)(1.0 / keff);
         for (uint32_t g = 0u; g < 2u; g++) {
             float cg = (g == 0u ? chi1 : chi2) * inv_k;
@@ -3016,10 +3028,25 @@ bm_status bm_cpu_nuclear_nem3d_f32(
                      (double)nu_sigma_f_in[nn + c] * p1;
             p2 += p0 * p0 + p1 * p1;
         }
-        if (!(s_new > 0.0) || !(p2 > 0.0)) break;
+        if (!(s_new > 0.0) || !(p2 > 0.0) || !isfinite(s_new) || !isfinite(p2)) {
+            nem_bad = 1;
+            break;
+        }
         keff *= s_new / s_old;
+        if (!(keff > 0.0) || !isfinite(keff)) {
+            nem_bad = 1;
+            break;
+        }
         float inv_rms = (float)(1.0 / sqrt(p2 / (double)gnn));
         for (size_t i = 0u; i < gnn; i++) phi_out[i] *= inv_rms;
+    }
+
+    if (nem_bad) {
+        free(dx_hat); free(dy_hat); free(dz_hat); free(jx); free(jy); free(jz);
+        free(lx); free(ly); free(lz); free(lperp); free(ps_m); free(ps_p);
+        free(ps_m2); free(ps_p2); free(a3_b); free(a4_b); free(sf_cur);
+        free(rhs_g);
+        return BM_ERR_RANGE;
     }
 
     nem_compute_cmfd_currents(d_in, adf_in, phi_out, dx_hat, dy_hat, dz_hat, jx,
@@ -3100,7 +3127,10 @@ bm_status bm_cpu_nuclear_nem3d_f32(
                 sf_cur[c] = (float)s;
                 s_old += s;
             }
-            if (!(s_old > 0.0)) break;
+            if (!(s_old > 0.0) || !isfinite(s_old)) {
+                nem_bad = 1;
+                break;
+            }
             float inv_k = (float)(1.0 / keff);
             for (uint32_t g = 0u; g < 2u; g++) {
                 float cg = (g == 0u ? chi1 : chi2) * inv_k;
@@ -3143,11 +3173,19 @@ bm_status bm_cpu_nuclear_nem3d_f32(
                          (double)nu_sigma_f_in[nn + c] * p1;
                 p2 += p0 * p0 + p1 * p1;
             }
-            if (!(s_new > 0.0) || !(p2 > 0.0)) break;
+            if (!(s_new > 0.0) || !(p2 > 0.0) || !isfinite(s_new) || !isfinite(p2)) {
+                nem_bad = 1;
+                break;
+            }
             keff *= s_new / s_old;
+            if (!(keff > 0.0) || !isfinite(keff)) {
+                nem_bad = 1;
+                break;
+            }
             float inv_rms = (float)(1.0 / sqrt(p2 / (double)gnn));
             for (size_t i = 0u; i < gnn; i++) phi_out[i] *= inv_rms;
         }
+        if (nem_bad) break;
 
         nem_compute_cmfd_currents(d_in, adf_in, phi_out, dx_hat, dy_hat, dz_hat,
                                   jx, jy, jz, nx, ny, nz, params->hx,
@@ -3222,7 +3260,8 @@ bm_status bm_cpu_nuclear_nem3d_f32(
                     ? (p_max / (p_sum / (double)active_nodes))
                     : 1.0;
 
-    if (!isfinite(keff) || !(keff > 0.0) || !isfinite(fq)) {
+    if (nem_bad || !isfinite(keff) || !(keff > 0.0) || !isfinite(fq) ||
+        !isfinite(bal_err)) {
         free(dx_hat); free(dy_hat); free(dz_hat); free(jx); free(jy); free(jz);
         free(lx); free(ly); free(lz); free(lperp); free(ps_m); free(ps_p);
         free(ps_m2); free(ps_p2); free(a3_b); free(a4_b); free(sf_cur);
@@ -3681,9 +3720,11 @@ static inline double bc_dleak_dD(double d_val, double h, uint32_t bc,
                        : (0.5 * (1.0 - albedo) / (1.0 + albedo));
     if (gamma <= 0.0) return 0.0;
     // c_bc = 2*D*gamma / (h * (2*D + h*gamma))
-    // d(c_bc)/dD = 2*gamma^2 / (2*D + h*gamma)^2
-    double den = 2.0 * d_val + h * gamma;
-    return (2.0 * gamma * gamma) / (den * den);
+    // d(c_bc)/dD = 2*gamma^2 / (2*D + h*gamma)^2 = 0.5 * (gamma / (D + 0.5*h*gamma))^2
+    double b = 0.5 * h * gamma;
+    double m = d_val > b ? d_val : b;
+    double u = (gamma / m) / ((d_val / m) + (b / m));
+    return 0.5 * u * u;
 }
 
 typedef struct nuc_pert_ctx {
@@ -4053,7 +4094,7 @@ bm_status bm_cpu_nuclear_adjoint_f32(
                 csf[c] = (float)s;
                 s_old += s;
             }
-            if (!(s_old > 0.0)) break;
+            if (!(s_old > 0.0) || !isfinite(s_old)) break;
             float inv_k = (float)(1.0 / keff);
             // Reverse group order (G-1 -> 0) for transposed scattering sweep!
             for (uint32_t gg = G; gg > 0u; gg--) {

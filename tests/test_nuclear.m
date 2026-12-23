@@ -1045,6 +1045,98 @@ static void *cpu_tsan_worker(void *arg)
     return NULL;
 }
 
+static void fill_hetero_diff_xs(uint32_t nx, uint32_t ny, uint32_t nz,
+                                uint32_t G, float *d, float *sr, float *nsf,
+                                float *ss, float *chi);
+
+static void test_cpu_audit_hardening(void)
+{
+    // 1. FLUX_LIB NONFINITE > RANGE when flux_in < 0 AND n0/a_xs has NaN
+    {
+        bm_nuclear_deplete_params dp = make_deplete_p(2u, 2u, 10.0f);
+        dp.mode = BM_NUCLEAR_DEPLETE_FLUX_LIB;
+        float n0_buf[4] = {NAN, 1.0f, 1.0f, 1.0f};
+        float adec[4] = {-1.0f, 0.0f, 1.0f, 0.0f};
+        float axs[4] = {-0.1f, 0.0f, 0.1f, 0.0f};
+        float flx[2] = {-5.0f, -2.0f};
+        float nout[4];
+        bm_status rc1 = bm_cpu_nuclear_deplete_f32(n0_buf, adec, axs, flx, nout,
+                                                   NULL, &dp, NULL);
+        CHECK(rc1 == BM_ERR_NONFINITE, "flux_lib NAN>RNG n0 got=%d", rc1);
+        n0_buf[0] = 1.0f;
+        axs[3] = INFINITY;
+        bm_status rc2 = bm_cpu_nuclear_deplete_f32(n0_buf, adec, axs, flx, nout,
+                                                   NULL, &dp, NULL);
+        CHECK(rc2 == BM_ERR_NONFINITE, "flux_lib NAN>RNG axs got=%d", rc2);
+    }
+
+    // 2. Kinetics NONFINITE > RANGE when beta < 0 AND y0 has NaN
+    {
+        bm_nuclear_kinetics_params kp = make_kinetics_p(2u, 8u, 0.01f);
+        float bad_beta[6] = {-0.001f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        float lam[6] = {0.01f, 0.03f, 0.1f, 0.3f, 1.0f, 3.0f};
+        float y0_buf[16];
+        memset(y0_buf, 0, sizeof y0_buf);
+        y0_buf[0] = 1.0f;
+        y0_buf[7] = 600.0f;
+        y0_buf[8] = NAN;
+        y0_buf[15] = 600.0f;
+        float rbuf[8] = {0};
+        float yout[16];
+        bm_status rc = bm_cpu_nuclear_kinetics_f32(y0_buf, bad_beta, lam, rbuf,
+                                                   NULL, yout, NULL, NULL, NULL,
+                                                   &kp, NULL);
+        CHECK(rc == BM_ERR_NONFINITE, "kin NAN>RNG beta<0 got=%d", rc);
+    }
+
+    // 3. Extreme-stiffness CRAM-16 Bateman depletion (|A * dt| = 1e22 > 1.8e19)
+    {
+        bm_nuclear_deplete_params dp = make_deplete_p(1u, 3u, 1e5f);
+        float amat[9] = {
+            -1e17f, 0.0f,  0.0f,
+             1e17f, -1e-6f, 0.0f,
+             0.0f,   1e-6f, 0.0f,
+        };
+        float n0_buf[3] = {1.0f, 0.0f, 0.0f};
+        float nout[3], tot[1];
+        bm_status rc = bm_cpu_nuclear_deplete_f32(n0_buf, amat, NULL, NULL,
+                                                  nout, tot, &dp, NULL);
+        double ex2 = exp(-0.1);
+        double ex3 = 1.0 - ex2;
+        CHECK(rc == BM_OK, "stiff 1e22 cpu rc=%d", rc);
+        CHECK(fabs((double)nout[0]) < 1e-6 &&
+                  fabs((double)nout[1] - ex2) < 1e-5 &&
+                  fabs((double)nout[2] - ex3) < 1e-5 &&
+                  fabs((double)tot[0] - 1.0) < 1e-5,
+              "stiff 1e22 cpu vals=%.3e %.6f %.6f tot=%.6f", nout[0], nout[1],
+              nout[2], tot[0]);
+    }
+
+    // 4. Extreme-scale phi_init = 1e25f in diff3d
+    {
+        uint32_t nx = 6u, ny = 6u, nz = 6u, G = 2u;
+        size_t nc = 216u, gnc = 432u;
+        bm_nuclear_diff3d_params dp = make_diff3d_p(nx, ny, nz, G);
+        float *d = (float *)malloc(gnc * 4u), *sr = (float *)malloc(gnc * 4u);
+        float *nsf = (float *)malloc(gnc * 4u), *ss = (float *)malloc(4u * nc * 4u);
+        float *phi_hi = (float *)malloc(gnc * 4u);
+        float *phi_a = (float *)malloc(gnc * 4u), *phi_b = (float *)malloc(gnc * 4u);
+        float chi[2], ka = 0.0f, kb = 0.0f;
+        fill_hetero_diff_xs(nx, ny, nz, G, d, sr, nsf, ss, chi);
+        for (size_t i = 0u; i < gnc; i++) phi_hi[i] = 1e25f;
+        CHECK(bm_cpu_nuclear_diff3d_f32(d, sr, nsf, ss, chi, NULL, phi_a, NULL,
+                                        &ka, NULL, &dp, NULL) == BM_OK,
+              "diff ref");
+        CHECK(bm_cpu_nuclear_diff3d_f32(d, sr, nsf, ss, chi, phi_hi, phi_b,
+                                        NULL, &kb, NULL, &dp, NULL) == BM_OK,
+              "diff phi_init=1e25");
+        CHECK(fabs((double)ka - (double)kb) < 1e-5, "diff 1e25 k=%.6f vs %.6f",
+              kb, ka);
+        free(d); free(sr); free(nsf); free(ss); free(phi_hi); free(phi_a);
+        free(phi_b);
+    }
+}
+
 static void test_cpu_tsan_stress(void)
 {
     pthread_t th[4];
@@ -2720,6 +2812,177 @@ static void *gpu_tsan_worker(void *varg)
     return NULL;
 }
 
+static void test_hw_audit_hardening(id<MTLDevice> dev, id<MTLCommandQueue> q,
+                                    bm_gpu_nuclear *ctxs[4])
+{
+    (void)q;
+    bm_gpu_nuclear *c_gpu = ctxs[BM_NUCLEAR_GPU];
+    bm_gpu_nuclear *c_het = ctxs[BM_NUCLEAR_HETERO];
+
+    // 1. Stiff CRAM-16 |A*dt| = 1e22 on GPU & HETERO for M=16 (sg32) & M=40 (tg64)
+    {
+        uint32_t ms[2] = {16u, 40u};
+        for (int mi = 0; mi < 2; mi++) {
+            uint32_t B = 64u, M = ms[mi];
+            bm_nuclear_deplete_params dp = make_deplete_p(B, M, 1e5f);
+            float *n0 = (float *)calloc((size_t)B * M, 4u);
+            float *am = (float *)calloc((size_t)B * M * M, 4u);
+            for (uint32_t b = 0u; b < B; b++) {
+                n0[(size_t)b * M + 0u] = 1.0f + 0.01f * (float)(b & 7u);
+                float *A = am + (size_t)b * M * M;
+                A[0u * M + 0u] = -1e17f;
+                A[1u * M + 0u] = 1e17f;
+                A[1u * M + 1u] = -1e-6f;
+                A[2u * M + 1u] = 1e-6f;
+                for (uint32_t i = 3u; i + 1u < M; i++) {
+                    A[i * M + i] = -2e-6f;
+                    A[(i + 1u) * M + i] = 2e-6f;
+                }
+            }
+            float *ncpu = (float *)malloc((size_t)B * M * 4u);
+            CHECK(bm_cpu_nuclear_deplete_f32(n0, am, NULL, NULL, ncpu, NULL,
+                                             &dp, NULL) == BM_OK,
+                  "hw stiff cpu M=%u", M);
+            id<MTLBuffer> bn0 = make_shared_from(dev, n0, (size_t)B * M * 4u);
+            id<MTLBuffer> bam =
+                make_shared_from(dev, am, (size_t)B * M * M * 4u);
+            id<MTLBuffer> bo = make_shared_buf(dev, (size_t)B * M * 4u);
+            bm_status r_gpu = bm_gpu_nuclear_deplete_f32(
+                c_gpu, mk_nb(bn0, 0), mk_nb(bam, 0), mk_null_nb(), mk_null_nb(),
+                mk_nb(bo, 0), mk_null_nb(), &dp, NULL);
+            CHECK(r_gpu == BM_OK, "hw stiff gpu M=%u rc=%d", M, r_gpu);
+            CHECK(rel_l2((const float *)[bo contents], ncpu, (size_t)B * M) <
+                      1e-5,
+                  "hw stiff gpu M=%u parity=%.2e", M,
+                  rel_l2((const float *)[bo contents], ncpu, (size_t)B * M));
+            bm_status r_het = bm_gpu_nuclear_deplete_f32(
+                c_het, mk_nb(bn0, 0), mk_nb(bam, 0), mk_null_nb(), mk_null_nb(),
+                mk_nb(bo, 0), mk_null_nb(), &dp, NULL);
+            CHECK(r_het == BM_OK &&
+                      rel_l2((const float *)[bo contents], ncpu,
+                             (size_t)B * M) < 1e-5,
+                  "hw stiff hetero M=%u", M);
+            free(n0); free(am); free(ncpu);
+        }
+    }
+
+    // 2. Extreme-scale phi_init = 1e25f in GPU diff3d
+    {
+        uint32_t nx = 6u, ny = 6u, nz = 6u, G = 2u;
+        size_t nc = 216u, gnc = 432u;
+        bm_nuclear_diff3d_params dp = make_diff3d_p(nx, ny, nz, G);
+        float *d = (float *)malloc(gnc * 4u), *sr = (float *)malloc(gnc * 4u);
+        float *nsf = (float *)malloc(gnc * 4u), *ss = (float *)malloc(4u * nc * 4u);
+        float *phi_hi = (float *)malloc(gnc * 4u), *phi_c = (float *)malloc(gnc * 4u);
+        float chi[2], kc = 0.0f;
+        fill_hetero_diff_xs(nx, ny, nz, G, d, sr, nsf, ss, chi);
+        for (size_t i = 0u; i < gnc; i++) phi_hi[i] = 1e25f;
+        CHECK(bm_cpu_nuclear_diff3d_f32(d, sr, nsf, ss, chi, phi_hi, phi_c,
+                                        NULL, &kc, NULL, &dp, NULL) == BM_OK,
+              "hw 1e25 cpu");
+        id<MTLBuffer> bd = make_shared_from(dev, d, gnc * 4u);
+        id<MTLBuffer> bsr = make_shared_from(dev, sr, gnc * 4u);
+        id<MTLBuffer> bnsf = make_shared_from(dev, nsf, gnc * 4u);
+        id<MTLBuffer> bss = make_shared_from(dev, ss, 4u * nc * 4u);
+        id<MTLBuffer> bchi = make_shared_from(dev, chi, 8u);
+        id<MTLBuffer> bpi = make_shared_from(dev, phi_hi, gnc * 4u);
+        id<MTLBuffer> bpo = make_shared_buf(dev, gnc * 4u);
+        id<MTLBuffer> bk = make_shared_buf(dev, 4u);
+        bm_status rg = bm_gpu_nuclear_diff3d_f32(
+            c_gpu, mk_nb(bd, 0), mk_nb(bsr, 0), mk_nb(bnsf, 0), mk_nb(bss, 0),
+            mk_nb(bchi, 0), mk_nb(bpi, 0), mk_nb(bpo, 0), mk_null_nb(),
+            mk_nb(bk, 0), mk_null_nb(), &dp, NULL);
+        float kg = *(const float *)[bk contents];
+        CHECK(rg == BM_OK && fabs((double)kg - (double)kc) < 1e-5,
+              "hw 1e25 gpu rc=%d kg=%.6f kc=%.6f", rg, kg, kc);
+        free(d); free(sr); free(nsf); free(ss); free(phi_hi); free(phi_c);
+    }
+
+    // 3. Adjoint HETERO P=64 split (0.01/0.50/0.99) + NONFINITE > RANGE
+    {
+        uint32_t nx = 6u, ny = 6u, nz = 6u, G = 2u, npert = 64u;
+        size_t nc = 216u, gnc = 432u;
+        float *d = (float *)malloc(gnc * 4u), *sr = (float *)malloc(gnc * 4u);
+        float *nsf = (float *)malloc(gnc * 4u), *ss = (float *)malloc(4u * nc * 4u);
+        float chi[2];
+        fill_hetero_diff_xs(nx, ny, nz, G, d, sr, nsf, ss, chi);
+        bm_nuclear_diff3d_params dp = make_diff3d_p(nx, ny, nz, G);
+        float *pfwd = (float *)malloc(gnc * 4u);
+        float kfwd = 0.0f;
+        CHECK(bm_cpu_nuclear_diff3d_f32(d, sr, nsf, ss, chi, NULL, pfwd, NULL,
+                                        &kfwd, NULL, &dp, NULL) == BM_OK,
+              "adj64 fwd");
+        float *dsr = (float *)calloc((size_t)npert * gnc, 4u);
+        float *ddiff = (float *)calloc((size_t)npert * gnc, 4u);
+        for (uint32_t idx = 0u; idx < npert; idx++) {
+            for (size_t id = 0u; id < nc; id++) {
+                dsr[(size_t)idx * gnc + nc + id] =
+                    1e-4f * (float)((idx % 7u) + 1u);
+                ddiff[(size_t)idx * gnc + id] =
+                    5e-4f * (float)((idx % 5u) + 1u);
+            }
+        }
+        bm_nuclear_adjoint_params ap = make_adj_p(nx, ny, nz, G, npert);
+        ap.keff_fwd = kfwd;
+        float *padj_c = (float *)malloc(gnc * 4u);
+        float *drho_c = (float *)malloc((size_t)npert * 4u);
+        float kin_c[4];
+        CHECK(bm_cpu_nuclear_adjoint_f32(d, sr, nsf, ss, chi, NULL, NULL, pfwd,
+                                         dsr, NULL, ddiff, NULL, padj_c, drho_c,
+                                         kin_c, &ap, NULL) == BM_OK,
+              "adj64 cpu");
+
+        id<MTLBuffer> bd = make_shared_from(dev, d, gnc * 4u);
+        id<MTLBuffer> bsr = make_shared_from(dev, sr, gnc * 4u);
+        id<MTLBuffer> bnsf = make_shared_from(dev, nsf, gnc * 4u);
+        id<MTLBuffer> bss = make_shared_from(dev, ss, 4u * nc * 4u);
+        id<MTLBuffer> bchi = make_shared_from(dev, chi, 8u);
+        id<MTLBuffer> bpf = make_shared_from(dev, pfwd, gnc * 4u);
+        id<MTLBuffer> bdsr =
+            make_shared_from(dev, dsr, (size_t)npert * gnc * 4u);
+        id<MTLBuffer> bdd =
+            make_shared_from(dev, ddiff, (size_t)npert * gnc * 4u);
+        id<MTLBuffer> bpa = make_shared_buf(dev, gnc * 4u);
+        id<MTLBuffer> bdr = make_shared_buf(dev, (size_t)npert * 4u);
+        id<MTLBuffer> bkn = make_shared_buf(dev, 16u);
+
+        float splits[3] = {0.01f, 0.50f, 0.99f};
+        for (int si = 0; si < 3; si++) {
+            CHECK(bm_gpu_nuclear_set_split(c_het, splits[si]) == BM_OK,
+                  "adj64 set_split");
+            bm_nuclear_info ih;
+            bm_status rh = bm_gpu_nuclear_adjoint_f32(
+                c_het, mk_nb(bd, 0), mk_nb(bsr, 0), mk_nb(bnsf, 0),
+                mk_nb(bss, 0), mk_nb(bchi, 0), mk_null_nb(), mk_null_nb(),
+                mk_nb(bpf, 0), mk_nb(bdsr, 0), mk_null_nb(), mk_nb(bdd, 0),
+                mk_null_nb(), mk_nb(bpa, 0), mk_nb(bdr, 0), mk_nb(bkn, 0), &ap,
+                &ih);
+            CHECK(rh == BM_OK && ih.gpu_items > 0u && ih.cpu_items > 0u &&
+                      ih.gpu_items + ih.cpu_items == npert,
+                  "adj64 split %.2f rc=%d g=%u c=%u", splits[si], rh,
+                  ih.gpu_items, ih.cpu_items);
+            CHECK(rel_l2((const float *)[bdr contents], drho_c, npert) < 5e-4,
+                  "adj64 split %.2f drho rel=%.2e", splits[si],
+                  rel_l2((const float *)[bdr contents], drho_c, npert));
+        }
+        CHECK(bm_gpu_nuclear_set_split(c_het, 0.0f) == BM_OK,
+              "adj64 reset split");
+
+        // NONFINITE > RANGE on HETERO P=64 when d_in < 0 AND d_sr has NaN
+        ((float *)[bd contents])[0] = -1.0f;
+        ((float *)[bdsr contents])[40u * gnc + 5u] = NAN;
+        bm_status r_nf = bm_gpu_nuclear_adjoint_f32(
+            c_het, mk_nb(bd, 0), mk_nb(bsr, 0), mk_nb(bnsf, 0), mk_nb(bss, 0),
+            mk_nb(bchi, 0), mk_null_nb(), mk_null_nb(), mk_nb(bpf, 0),
+            mk_nb(bdsr, 0), mk_null_nb(), mk_nb(bdd, 0), mk_null_nb(),
+            mk_nb(bpa, 0), mk_nb(bdr, 0), mk_nb(bkn, 0), &ap, NULL);
+        CHECK(r_nf == BM_ERR_NONFINITE, "adj64 hetero NAN>RNG got=%d", r_nf);
+
+        free(d); free(sr); free(nsf); free(ss); free(pfwd); free(dsr);
+        free(ddiff); free(padj_c); free(drho_c);
+    }
+}
+
 static void test_gpu_tsan_stress(id<MTLDevice> dev, bm_gpu_nuclear *c_het)
 {
     pthread_t th[4];
@@ -2750,6 +3013,7 @@ int main(int argc, char **argv)
             test_cpu_nem3d_physics();
             test_cpu_subchannel_physics();
             test_cpu_adjoint_physics();
+            test_cpu_audit_hardening();
             test_cpu_tsan_stress();
             if (g_fails == 0) {
                 printf("test_nuclear (cpu): ALL PASSED\n");
@@ -2783,6 +3047,7 @@ int main(int argc, char **argv)
             test_gpu_private_and_errors(dev, q, ctxs);
             test_gpu_encode_chain_and_inflight(dev, q, ctxs[BM_NUCLEAR_GPU]);
             test_gpu_hetero_splits_and_recal(dev, ctxs[BM_NUCLEAR_HETERO]);
+            test_hw_audit_hardening(dev, q, ctxs);
             test_gpu_tsan_stress(dev, ctxs[BM_NUCLEAR_HETERO]);
         }
         for (int m = 0; m < 4; m++) bm_gpu_nuclear_free(ctxs[m]);
