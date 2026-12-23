@@ -346,7 +346,7 @@ if(NOT CMAKE_C_FLAGS MATCHES "-fsanitize" AND NOT BM_SANITIZE)
             $<TARGET_FILE:test_nuclear> $<TARGET_FILE:test_aero>
             $<TARGET_FILE:test_gr> $<TARGET_FILE:test_battery>
             $<TARGET_FILE:test_econ> $<TARGET_FILE:test_biomed>
-            $<TARGET_FILE:test_geodyn>)
+            $<TARGET_FILE:test_geodyn> $<TARGET_FILE:test_mech>)
   set_tests_properties(sme_streaming_only PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 # The listings under tests/sme say the check itself works: it must reject SVE
@@ -2965,3 +2965,30 @@ target_link_libraries(test_geodyn PRIVATE
   "-framework Foundation")
 add_test(NAME geodyn_hw COMMAND test_geodyn hw)
 set_tests_properties(geodyn_hw PROPERTIES LABELS hw TIMEOUT 600)
+
+# test_mech verifies the whole-machine computational structural mechanics
+# engine across all six pillars: strict NONFINITE > RANGE > ARG and overlap
+# validation; exact 3D Timoshenko cantilever/shear-correction/portal-frame and
+# equilibrium/energy checks; Mindlin-Reissner MITC4 Navier thick/thin
+# convergence, shear-locking freedom, and clamped/free BCs; HHT-alpha/Newmark
+# + Bouc-Wen energy conservation, harmonic amplification, ultimate yield limit,
+# and exact energy balance; Euler column buckling across all four BCs plus
+# Kg-orthonormality, Rayleigh quotients, and free-vibration modal modes; SIMP
+# exact central-FD sensitivity gradients, volume conservation, and monotonic
+# compliance reduction in 2D Q4 and 3D H8; Nigam-Jennings rigid PGA and
+# long-period PGD limits plus Der Kiureghian CQC PSD/SRSS/coherent limits;
+# 1T == 10T parity and 4-thread CPU TSan stress (non-hw); mech_hw covers
+# 1T/10T/CPU/GPU/HETERO/AUTO parity across all kernel tiers, check_range before
+# CPU dispatch, 4-mode MTLStorageModePrivate matrices with NONFINITE > RANGE
+# (info == NULL), single-CB chaining of all six _encode APIs at off4=4u between
+# 0xA5 guard canaries plus pre-encoder atomicity and 10 concurrent in-flight
+# CBs, extreme 0.01/0.50/0.99 HETERO splits + 66-call steady info == NULL
+# recalibration, and 4-caller shared-handle GPU/HETERO/_encode/set_split TSan.
+bm_add_test(test_mech SOURCES test_mech.m)
+target_compile_options(test_mech PRIVATE
+  $<$<COMPILE_LANGUAGE:OBJC>:-fobjc-arc>)
+target_link_libraries(test_mech PRIVATE
+  "-framework Metal"
+  "-framework Foundation")
+add_test(NAME mech_hw COMMAND test_mech hw)
+set_tests_properties(mech_hw PROPERTIES LABELS hw TIMEOUT 600)
