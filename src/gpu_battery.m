@@ -707,7 +707,6 @@ static NSString *battery_metal_source_part1(void)
         "    const uint n_valid = (b_base < p.b1) ? min(32u, p.b1 - b_base) : 0u; \\\n"
         "    const float src_n_fac = (1.0f - p.tp) / (BAT_F * float(nen)); \\\n"
         "    const float src_p_fac = -(1.0f - p.tp) / (BAT_F * float(nep)); \\\n"
-        "    const float om_e = 1.0f - p.theta; \\\n"
         "    float v_last = 0.0f, eta_n_last = 0.0f, eta_p_last = 0.0f; \\\n"
         "    float sc = 0.0f, ss = 0.0f, pk = 0.0f; \\\n"
         "    for (uint t0 = 0u; t0 < nt; t0 += 32u) { \\\n"
@@ -730,46 +729,40 @@ static NSString *battery_metal_source_part1(void)
         "            for (uint s = 0u; s < chunk; s++) { \\\n"
         "                float i_app = shared_i ? i_app_in[t0 + s] : tg_io[lane][s]; \\\n"
         "                float j_n = i_app / jdn, j_p = -i_app / jdp; \\\n"
-        "                float omn = om_e * lam_n, omp = om_e * lam_p; \\\n"
         "                for (uint k = 0u; k < nr; k++) { \\\n"
-        "                    float vk = float(3u * k * k + 3u * k + 1u); \\\n"
-        "                    float ck = csn[k]; float r = vk * ck; \\\n"
-        "                    if (omn > 0.0f) { \\\n"
-        "                        if (k + 1u < nr) r += omn * float(3u * (k + 1u) * (k + 1u)) * (csn[k + 1u] - ck); \\\n"
-        "                        if (k > 0u) r -= omn * float(3u * k * k) * (ck - csn[k - 1u]); \\\n"
-        "                    } \\\n"
+        "                    float ck = csn[k]; float r = 0.0f; \\\n"
+        "                    if (k + 1u < nr) r += lam_n * float(3u * (k + 1u) * (k + 1u)) * (csn[k + 1u] - ck); \\\n"
+        "                    if (k > 0u) r -= lam_n * float(3u * k * k) * (ck - csn[k - 1u]); \\\n"
         "                    if (k + 1u == nr) r -= sc_n * j_n; \\\n"
         "                    rhs_r[k] = r; \\\n"
         "                } \\\n"
-        "                csn[0] = rhs_r[0] * thn_id[0]; \\\n"
-        "                for (uint k = 1u; k < nr; k++) csn[k] = (rhs_r[k] + p.theta * lam_n * float(3u * k * k) * csn[k - 1u]) * thn_id[k]; \\\n"
-        "                for (uint k = nr - 1u; k > 0u; k--) csn[k - 1u] -= thn_cp[k - 1u] * csn[k]; \\\n"
+        "                rhs_r[0] *= thn_id[0]; \\\n"
+        "                for (uint k = 1u; k < nr; k++) rhs_r[k] = (rhs_r[k] + p.theta * lam_n * float(3u * k * k) * rhs_r[k - 1u]) * thn_id[k]; \\\n"
+        "                csn[nr - 1u] += rhs_r[nr - 1u]; \\\n"
+        "                for (uint k = nr - 1u; k > 0u; k--) { rhs_r[k - 1u] -= thn_cp[k - 1u] * rhs_r[k]; csn[k - 1u] += rhs_r[k - 1u]; } \\\n"
         "                for (uint k = 0u; k < nr; k++) { \\\n"
-        "                    float vk = float(3u * k * k + 3u * k + 1u); \\\n"
-        "                    float ck = csp[k]; float r = vk * ck; \\\n"
-        "                    if (omp > 0.0f) { \\\n"
-        "                        if (k + 1u < nr) r += omp * float(3u * (k + 1u) * (k + 1u)) * (csp[k + 1u] - ck); \\\n"
-        "                        if (k > 0u) r -= omp * float(3u * k * k) * (ck - csp[k - 1u]); \\\n"
-        "                    } \\\n"
+        "                    float ck = csp[k]; float r = 0.0f; \\\n"
+        "                    if (k + 1u < nr) r += lam_p * float(3u * (k + 1u) * (k + 1u)) * (csp[k + 1u] - ck); \\\n"
+        "                    if (k > 0u) r -= lam_p * float(3u * k * k) * (ck - csp[k - 1u]); \\\n"
         "                    if (k + 1u == nr) r -= sc_p * j_p; \\\n"
         "                    rhs_r[k] = r; \\\n"
         "                } \\\n"
-        "                csp[0] = rhs_r[0] * thp_id[0]; \\\n"
-        "                for (uint k = 1u; k < nr; k++) csp[k] = (rhs_r[k] + p.theta * lam_p * float(3u * k * k) * csp[k - 1u]) * thp_id[k]; \\\n"
-        "                for (uint k = nr - 1u; k > 0u; k--) csp[k - 1u] -= thp_cp[k - 1u] * csp[k]; \\\n"
+        "                rhs_r[0] *= thp_id[0]; \\\n"
+        "                for (uint k = 1u; k < nr; k++) rhs_r[k] = (rhs_r[k] + p.theta * lam_p * float(3u * k * k) * rhs_r[k - 1u]) * thp_id[k]; \\\n"
+        "                csp[nr - 1u] += rhs_r[nr - 1u]; \\\n"
+        "                for (uint k = nr - 1u; k > 0u; k--) { rhs_r[k - 1u] -= thp_cp[k - 1u] * rhs_r[k]; csp[k - 1u] += rhs_r[k - 1u]; } \\\n"
         "                for (uint i = 0u; i < ne; i++) { \\\n"
-        "                    float r = cecap[i] * ce[i]; \\\n"
-        "                    if (om_e > 0.0f) { \\\n"
-        "                        if (i + 1u < ne) r += om_e * cefl[i] * (ce[i + 1u] - ce[i]); \\\n"
-        "                        if (i > 0u) r -= om_e * cefl[i - 1u] * (ce[i] - ce[i - 1u]); \\\n"
-        "                    } \\\n"
+        "                    float r = 0.0f; \\\n"
+        "                    if (i + 1u < ne) r += cefl[i] * (ce[i + 1u] - ce[i]); \\\n"
+        "                    if (i > 0u) r -= cefl[i - 1u] * (ce[i] - ce[i - 1u]); \\\n"
         "                    if (i < nen) r += i_app * src_n_fac; \\\n"
         "                    else if (i >= nen + nes) r += i_app * src_p_fac; \\\n"
         "                    cer[i] = r; \\\n"
         "                } \\\n"
-        "                ce[0] = cer[0] * ceid[0]; \\\n"
-        "                for (uint i = 1u; i < ne; i++) ce[i] = (cer[i] - cesub[i] * ce[i - 1u]) * ceid[i]; \\\n"
-        "                for (uint i = ne - 1u; i > 0u; i--) ce[i - 1u] -= cecp[i - 1u] * ce[i]; \\\n"
+        "                cer[0] *= ceid[0]; \\\n"
+        "                for (uint i = 1u; i < ne; i++) cer[i] = (cer[i] - cesub[i] * cer[i - 1u]) * ceid[i]; \\\n"
+        "                ce[ne - 1u] += cer[ne - 1u]; \\\n"
+        "                for (uint i = ne - 1u; i > 0u; i--) { cer[i - 1u] -= cecp[i - 1u] * cer[i]; ce[i - 1u] += cer[i - 1u]; } \\\n"
         "                float cen = 0.0f, cep = 0.0f; \\\n"
         "                for (uint i = 0u; i < nen; i++) cen += ce[i]; \\\n"
         "                for (uint i = nen + nes; i < ne; i++) cep += ce[i]; \\\n"
@@ -820,10 +813,12 @@ static NSString *battery_metal_source_part1(void)
         "        float inv_nr3 = 1.0f / float(nr * nr * nr); \\\n"
         "        float x_avg = (wn * inv_nr3) / p.cs_nm; \\\n"
         "        float y_avg = (wp * inv_nr3) / p.cs_pm; \\\n"
-        "        device float *sr = summary_out + b * 8u; \\\n"
-        "        sr[0] = v_last; sr[1] = csn[nr - 1u] / p.cs_nm; sr[2] = csp[nr - 1u] / p.cs_pm; \\\n"
-        "        sr[3] = x_avg; sr[4] = y_avg; sr[5] = eta_n_last; sr[6] = eta_p_last; \\\n"
-        "        sr[7] = cet / float(ne); \\\n"
+        "        if ((p.mask & 32u) != 0u) { \\\n"
+        "            device float *sr = summary_out + b * 8u; \\\n"
+        "            sr[0] = v_last; sr[1] = csn[nr - 1u] / p.cs_nm; sr[2] = csp[nr - 1u] / p.cs_pm; \\\n"
+        "            sr[3] = x_avg; sr[4] = y_avg; sr[5] = eta_n_last; sr[6] = eta_p_last; \\\n"
+        "            sr[7] = cet / float(ne); \\\n"
+        "        } \\\n"
         "        if ((p.mask & 16u) != 0u) { \\\n"
         "            uint loc = b - p.b0; \\\n"
         "            met_out[loc * 5u + 0u] = v_last; \\\n"
@@ -1257,10 +1252,12 @@ static NSString *battery_metal_source_part1(void)
         "        float il = i_ptr[nt - 1u]; \\\n"
         "        float iden = fabs(il) > 1.0f ? fabs(il) : 1.0f; \\\n"
         "        float ce_err = (sfin - s_scalars[0]) / s_scalars[0]; \\\n"
-        "        device float *sr = summary_out + b * 8u; \\\n"
-        "        sr[0] = v_last; sr[1] = (qn - il) / iden; sr[2] = (qp + il) / iden; \\\n"
-        "        sr[3] = ce_err; sr[4] = xns / float(nn); sr[5] = yps / float(np); \\\n"
-        "        sr[6] = max_res_last; sr[7] = float(total_it) / float(nt); \\\n"
+        "        if ((p.mask & 256u) != 0u) { \\\n"
+        "            device float *sr = summary_out + b * 8u; \\\n"
+        "            sr[0] = v_last; sr[1] = (qn - il) / iden; sr[2] = (qp + il) / iden; \\\n"
+        "            sr[3] = ce_err; sr[4] = xns / float(nn); sr[5] = yps / float(np); \\\n"
+        "            sr[6] = max_res_last; sr[7] = float(total_it) / float(nt); \\\n"
+        "        } \\\n"
         "        if ((p.mask & 128u) != 0u) { \\\n"
         "            uint loc = b - p.b0; \\\n"
         "            met_out[loc * 5u + 0u] = v_last; \\\n"
@@ -1438,7 +1435,7 @@ static NSString *battery_metal_source_part1(void)
         "                float g1 = (m + 1u == k) ? (0.5f * dzdu / wk) : (((zr[m + 1u] - zrk) * w1) / (w1 * w1 - wk * wk));\n"
         "                integ += 0.5f * (g0 + g1) * du;\n"
         "            }\n"
-        "            float zikk = -(2.0f * wk / BAT_PI) * integ;\n"
+        "            float zikk = (2.0f * wk / BAT_PI) * integ;\n"
         "            float d = zikk - zi[k];\n"
         "            lnum += d * d; lden += zr[k] * zr[k] + zi[k] * zi[k];\n"
         "        }\n"
@@ -1446,9 +1443,11 @@ static NSString *battery_metal_source_part1(void)
         "        kk_res = lden > 1.0e-24f ? sqrt(lnum / lden) : 0.0f;\n"
         "    }\n"
         "    if (tid == 0u) {\n"
-        "        device float *fr = feat_out + b * 8u;\n"
-        "        fr[0] = l_zhf; fr[1] = l_zlf; fr[2] = l_imin; fr[3] = l_fpk;\n"
-        "        fr[4] = l_mmax; fr[5] = l_pmin; fr[6] = l_zlf - l_zhf; fr[7] = kk_res;\n"
+        "        if ((p.mask & 8u) != 0u) {\n"
+        "            device float *fr = feat_out + b * 8u;\n"
+        "            fr[0] = l_zhf; fr[1] = l_zlf; fr[2] = l_imin; fr[3] = l_fpk;\n"
+        "            fr[4] = l_mmax; fr[5] = l_pmin; fr[6] = l_zlf - l_zhf; fr[7] = kk_res;\n"
+        "        }\n"
         "        if ((p.mask & 4u) != 0u) {\n"
         "            uint loc = b - p.b0;\n"
         "            met_out[loc * 5u + 0u] = l_zlf;\n"
@@ -2812,7 +2811,10 @@ static bm_status validate_spme_bufs(
 
     if (!check_range(ctx->dev, (__bridge id<MTLBuffer>)cell_cfg.buf, cell_cfg.off, sz_cfg) ||
         !check_range(ctx->dev, (__bridge id<MTLBuffer>)i_app_in.buf, i_app_in.off, sz_i) ||
-        !check_range(ctx->dev, (__bridge id<MTLBuffer>)v_out.buf, v_out.off, sz_v) ||
+        !check_range(ctx->dev, (__bridge id<MTLBuffer>)v_out.buf, v_out.off, sz_v)) {
+        return BM_ERR_ARG;
+    }
+    if (summary_out.buf != NULL &&
         !check_range(ctx->dev, (__bridge id<MTLBuffer>)summary_out.buf, summary_out.off, sz_s)) {
         return BM_ERR_ARG;
     }
@@ -2842,7 +2844,7 @@ static bm_status validate_spme_bufs(
         {(__bridge id<MTLBuffer>)cs_n_out.buf, cs_n_out.off, cs_n_out.buf ? sz_r : 0u},
         {(__bridge id<MTLBuffer>)cs_p_out.buf, cs_p_out.off, cs_p_out.buf ? sz_r : 0u},
         {(__bridge id<MTLBuffer>)ce_out.buf, ce_out.off, ce_out.buf ? sz_e : 0u},
-        {(__bridge id<MTLBuffer>)summary_out.buf, summary_out.off, sz_s},
+        {(__bridge id<MTLBuffer>)summary_out.buf, summary_out.off, summary_out.buf ? sz_s : 0u},
         {(__bridge id<MTLBuffer>)summary.buf, summary.off, summary.buf ? BAT_SUM_BYTES : 0u},
     };
     if (check_mtl_overlaps(outs, 6u, ins, 2u)) return BM_ERR_ARG;
@@ -2924,7 +2926,8 @@ static bm_status spme_encode_core(
     sp.nep = ne - sp.nen - sp.nes;
     sp.mask = (sh_i ? 1u : 0u) | (cs_n_out.buf ? 2u : 0u) |
               (cs_p_out.buf ? 4u : 0u) | (ce_out.buf ? 8u : 0u) |
-              ((need_metrics || summary.buf != NULL) ? 16u : 0u);
+              ((need_metrics || summary.buf != NULL) ? 16u : 0u) |
+              (summary_out.buf ? 32u : 0u);
     sp.dt = params->dt;
     sp.theta = (params->flags & BM_BATTERY_SPME_FLAG_BACKWARD_EULER) ? 1.0f : 0.5f;
     sp.cs_nm = params->cs_n_max == 0.0f ? 30555.0f : params->cs_n_max;
@@ -3069,7 +3072,7 @@ bm_status bm_gpu_battery_spme_f32(bm_gpu_battery *ctx, bm_battery_buf cell_cfg,
                 {cs_n_out, cs_n_out.buf ? (uint64_t)Nr * 4ull : 0ull},
                 {cs_p_out, cs_p_out.buf ? (uint64_t)Nr * 4ull : 0ull},
                 {ce_out, ce_out.buf ? (uint64_t)Ne * 4ull : 0ull},
-                {summary_out, BM_BATTERY_SPME_SUM_STRIDE * 4ull},
+                {summary_out, summary_out.buf ? BM_BATTERY_SPME_SUM_STRIDE * 4ull : 0ull},
             };
             uint32_t s = choose_aligned_split_multi(B, frac, outs, 5u);
             split = (s > 0u && s < B) ? s : B;
@@ -3169,10 +3172,10 @@ static bm_status validate_dfn_bufs(
 
     if (!check_range(ctx->dev, (__bridge id<MTLBuffer>)cell_cfg.buf, cell_cfg.off, sz_cfg) ||
         !check_range(ctx->dev, (__bridge id<MTLBuffer>)i_app_in.buf, i_app_in.off, sz_i) ||
-        !check_range(ctx->dev, (__bridge id<MTLBuffer>)v_out.buf, v_out.off, sz_v) ||
-        !check_range(ctx->dev, (__bridge id<MTLBuffer>)summary_out.buf, summary_out.off, sz_s)) {
+        !check_range(ctx->dev, (__bridge id<MTLBuffer>)v_out.buf, v_out.off, sz_v)) {
         return BM_ERR_ARG;
     }
+    if (summary_out.buf && !check_range(ctx->dev, (__bridge id<MTLBuffer>)summary_out.buf, summary_out.off, sz_s)) return BM_ERR_ARG;
     if (ce_out.buf && !check_range(ctx->dev, (__bridge id<MTLBuffer>)ce_out.buf, ce_out.off, sz_x)) return BM_ERR_ARG;
     if (phi_e_out.buf && !check_range(ctx->dev, (__bridge id<MTLBuffer>)phi_e_out.buf, phi_e_out.off, sz_x)) return BM_ERR_ARG;
     if (phi_s_out.buf && !check_range(ctx->dev, (__bridge id<MTLBuffer>)phi_s_out.buf, phi_s_out.off, sz_x)) return BM_ERR_ARG;
@@ -3191,7 +3194,7 @@ static bm_status validate_dfn_bufs(
         {(__bridge id<MTLBuffer>)phi_s_out.buf, phi_s_out.off, phi_s_out.buf ? sz_x : 0u},
         {(__bridge id<MTLBuffer>)j_out.buf, j_out.off, j_out.buf ? sz_x : 0u},
         {(__bridge id<MTLBuffer>)cs_surf_out.buf, cs_surf_out.off, cs_surf_out.buf ? sz_x : 0u},
-        {(__bridge id<MTLBuffer>)summary_out.buf, summary_out.off, sz_s},
+        {(__bridge id<MTLBuffer>)summary_out.buf, summary_out.off, summary_out.buf ? sz_s : 0u},
         {(__bridge id<MTLBuffer>)summary.buf, summary.off, summary.buf ? BAT_SUM_BYTES : 0u},
     };
     if (check_mtl_overlaps(outs, 8u, ins, 2u)) return BM_ERR_ARG;
@@ -3280,7 +3283,8 @@ static bm_status dfn_encode_core(
               (ce_out.buf ? 4u : 0u) | (phi_e_out.buf ? 8u : 0u) |
               (phi_s_out.buf ? 16u : 0u) | (j_out.buf ? 32u : 0u) |
               (cs_surf_out.buf ? 64u : 0u) |
-              ((need_metrics || summary.buf != NULL) ? 128u : 0u);
+              ((need_metrics || summary.buf != NULL) ? 128u : 0u) |
+              (summary_out.buf ? 256u : 0u);
     dp.dt = params->dt;
     dp.tol = params->tol == 0.0f ? 1.0e-5f : params->tol;
     dp.cs_nm = params->cs_n_max == 0.0f ? 30555.0f : params->cs_n_max;
@@ -3438,7 +3442,7 @@ bm_status bm_gpu_battery_dfn_f32(bm_gpu_battery *ctx, bm_battery_buf cell_cfg,
                 {phi_s_out, phi_s_out.buf ? (uint64_t)Nx * 4ull : 0ull},
                 {j_out, j_out.buf ? (uint64_t)Nx * 4ull : 0ull},
                 {cs_surf_out, cs_surf_out.buf ? (uint64_t)Nx * 4ull : 0ull},
-                {summary_out, BM_BATTERY_DFN_SUM_STRIDE * 4ull},
+                {summary_out, summary_out.buf ? BM_BATTERY_DFN_SUM_STRIDE * 4ull : 0ull},
             };
             uint32_t s = choose_aligned_split_multi(B, frac, outs, 7u);
             split = (s > 0u && s < B) ? s : B;
@@ -3535,7 +3539,10 @@ static bm_status validate_eis_bufs(
     if (!check_range(ctx->dev, (__bridge id<MTLBuffer>)cell_eis_in.buf, cell_eis_in.off, sz_cfg) ||
         !check_range(ctx->dev, (__bridge id<MTLBuffer>)freq_hz_in.buf, freq_hz_in.off, sz_f) ||
         !check_range(ctx->dev, (__bridge id<MTLBuffer>)z_re_out.buf, z_re_out.off, sz_z) ||
-        !check_range(ctx->dev, (__bridge id<MTLBuffer>)z_im_out.buf, z_im_out.off, sz_z) ||
+        !check_range(ctx->dev, (__bridge id<MTLBuffer>)z_im_out.buf, z_im_out.off, sz_z)) {
+        return BM_ERR_ARG;
+    }
+    if (features_out.buf != NULL &&
         !check_range(ctx->dev, (__bridge id<MTLBuffer>)features_out.buf, features_out.off, sz_ft)) {
         return BM_ERR_ARG;
     }
@@ -3551,7 +3558,7 @@ static bm_status validate_eis_bufs(
     bat_mtl_range outs[4] = {
         {(__bridge id<MTLBuffer>)z_re_out.buf, z_re_out.off, sz_z},
         {(__bridge id<MTLBuffer>)z_im_out.buf, z_im_out.off, sz_z},
-        {(__bridge id<MTLBuffer>)features_out.buf, features_out.off, sz_ft},
+        {(__bridge id<MTLBuffer>)features_out.buf, features_out.off, features_out.buf ? sz_ft : 0u},
         {(__bridge id<MTLBuffer>)summary.buf, summary.off, summary.buf ? BAT_SUM_BYTES : 0u},
     };
     if (check_mtl_overlaps(outs, 4u, ins, 2u)) return BM_ERR_ARG;
@@ -3616,7 +3623,8 @@ static bm_status eis_encode_core(
     ep.model = (uint32_t)params->model;
     ep.mask = ((params->flags & BM_BATTERY_EIS_FLAG_BLOCKING_WARBURG) ? 1u : 0u) |
               ((params->flags & BM_BATTERY_EIS_FLAG_KRAMERS_KRONIG) ? 2u : 0u) |
-              ((need_metrics || summary.buf != NULL) ? 4u : 0u);
+              ((need_metrics || summary.buf != NULL) ? 4u : 0u) |
+              (features_out.buf ? 8u : 0u);
 
     [enc setComputePipelineState:ctx->cache->pso[K_EIS_RUN]];
     bind_buf_or_dummy(enc, cell_eis_in, dummy, 0);
@@ -3737,7 +3745,7 @@ bm_status bm_gpu_battery_eis_f32(bm_gpu_battery *ctx,
             bat_out_stride outs[3] = {
                 {z_re_out, (uint64_t)Nf * 4ull},
                 {z_im_out, (uint64_t)Nf * 4ull},
-                {features_out, BM_BATTERY_EIS_FEAT_STRIDE * 4ull},
+                {features_out, features_out.buf ? BM_BATTERY_EIS_FEAT_STRIDE * 4ull : 0ull},
             };
             uint32_t s = choose_aligned_split_multi(B, frac, outs, 3u);
             split = (s > 0u && s < B) ? s : B;

@@ -909,33 +909,34 @@ static inline void spme_step_sphere(uint32_t nr, float theta, float lam,
                                     float surf_coeff, float j_s,
                                     const spme_thom *th, float *c, float *rhs)
 {
-    const float om = (1.0f - theta) * lam;
+    // Exact delta-form update: (V + theta*lam*L)*dc = -lam*L*c - surf_coeff*j_s.
+    // Preserves constant states bit-for-bit at j_s == 0 and eliminates float32
+    // rounding drift in total lithium mass conservation.
     for (uint32_t k = 0u; k < nr; k++) {
-        float vk = (float)(3u * k * k + 3u * k + 1u);
         float ck = c[k];
-        float r = vk * ck;
-        if (om > 0.0f) {
-            if (k + 1u < nr) {
-                float a_hi = (float)(3u * (k + 1u) * (k + 1u));
-                r += om * a_hi * (c[k + 1u] - ck);
-            }
-            if (k > 0u) {
-                float a_lo = (float)(3u * k * k);
-                r -= om * a_lo * (ck - c[k - 1u]);
-            }
+        float r = 0.0f;
+        if (k + 1u < nr) {
+            float a_hi = (float)(3u * (k + 1u) * (k + 1u));
+            r += lam * a_hi * (c[k + 1u] - ck);
+        }
+        if (k > 0u) {
+            float a_lo = (float)(3u * k * k);
+            r -= lam * a_lo * (ck - c[k - 1u]);
         }
         if (k + 1u == nr) r -= surf_coeff * j_s;
         rhs[k] = r;
     }
-    // Forward sweep
-    c[0] = rhs[0] * th->inv_d[0];
+    // Forward sweep on dc stored in rhs
+    rhs[0] *= th->inv_d[0];
     for (uint32_t k = 1u; k < nr; k++) {
         float sub = -theta * lam * (float)(3u * k * k);
-        c[k] = (rhs[k] - sub * c[k - 1u]) * th->inv_d[k];
+        rhs[k] = (rhs[k] - sub * rhs[k - 1u]) * th->inv_d[k];
     }
-    // Backward substitution
+    // Backward substitution + accumulate c += dc
+    c[nr - 1u] += rhs[nr - 1u];
     for (uint32_t k = nr - 1u; k > 0u; k--) {
-        c[k - 1u] -= th->cp[k - 1u] * c[k];
+        rhs[k - 1u] -= th->cp[k - 1u] * rhs[k];
+        c[k - 1u] += rhs[k - 1u];
     }
 }
 
@@ -1193,11 +1194,8 @@ static void spme_worker(void *ctx, uint32_t tid)
                 float32x4_t v_rt2 = vld1q_f32(rt2_a), v_cpref = vld1q_f32(cpref_a);
                 float32x4_t v_rohm = vld1q_f32(rohm_a);
                 float32x4_t v_j0np = vld1q_f32(j0np_a), v_j0pp = vld1q_f32(j0pp_a);
-                float32x4_t v_om_n = vmulq_f32(vdupq_n_f32(1.0f - theta), v_lamn);
-                float32x4_t v_om_p = vmulq_f32(vdupq_n_f32(1.0f - theta), v_lamp);
                 float32x4_t v_th_n = vmulq_f32(vdupq_n_f32(-theta), v_lamn);
                 float32x4_t v_th_p = vmulq_f32(vdupq_n_f32(-theta), v_lamp);
-                float32x4_t v_om_e = vdupq_n_f32(1.0f - theta);
                 float32x4_t v_src_n = vdupq_n_f32((1.0f - tp) / (BAT_F_CONST_F * (float)nen));
                 float32x4_t v_src_p = vdupq_n_f32(-(1.0f - tp) / (BAT_F_CONST_F * (float)nep));
                 float32x4_t v_csnm = vdupq_n_f32(cs_nm), v_cspm = vdupq_n_f32(cs_pm);
@@ -1223,81 +1221,80 @@ static void spme_worker(void *ctx, uint32_t tid)
                     float32x4_t v_jn = vdivq_f32(v_i, v_jdn);
                     float32x4_t v_jp = vdivq_f32(vnegq_f32(v_i), v_jdp);
 
-                    // Anode radial Thomas
+                    // Anode radial Thomas (exact delta-form)
                     for (uint32_t k = 0u; k < nr; k++) {
                         float32x4_t ck = v_csn[k];
-                        float32x4_t r = vmulq_f32(vdupq_n_f32((float)(3u * k * k + 3u * k + 1u)), ck);
-                        if (theta < 1.0f) {
-                            if (k + 1u < nr) {
-                                float32x4_t ah = vdupq_n_f32((float)(3u * (k + 1u) * (k + 1u)));
-                                r = vfmaq_f32(r, vmulq_f32(v_om_n, ah), vsubq_f32(v_csn[k + 1u], ck));
-                            }
-                            if (k > 0u) {
-                                float32x4_t al = vdupq_n_f32((float)(3u * k * k));
-                                r = vfmsq_f32(r, vmulq_f32(v_om_n, al), vsubq_f32(ck, v_csn[k - 1u]));
-                            }
+                        float32x4_t r = vdupq_n_f32(0.0f);
+                        if (k + 1u < nr) {
+                            float32x4_t ah = vdupq_n_f32((float)(3u * (k + 1u) * (k + 1u)));
+                            r = vfmaq_f32(r, vmulq_f32(v_lamn, ah), vsubq_f32(v_csn[k + 1u], ck));
+                        }
+                        if (k > 0u) {
+                            float32x4_t al = vdupq_n_f32((float)(3u * k * k));
+                            r = vfmsq_f32(r, vmulq_f32(v_lamn, al), vsubq_f32(ck, v_csn[k - 1u]));
                         }
                         if (k + 1u == nr) r = vfmsq_f32(r, v_scn, v_jn);
                         v_rhs[k] = r;
                     }
-                    v_csn[0] = vmulq_f32(v_rhs[0], v_thn_id[0]);
+                    v_rhs[0] = vmulq_f32(v_rhs[0], v_thn_id[0]);
                     for (uint32_t k = 1u; k < nr; k++) {
                         float32x4_t sub = vmulq_f32(v_th_n, vdupq_n_f32((float)(3u * k * k)));
-                        v_csn[k] = vmulq_f32(vfmsq_f32(v_rhs[k], sub, v_csn[k - 1u]), v_thn_id[k]);
+                        v_rhs[k] = vmulq_f32(vfmsq_f32(v_rhs[k], sub, v_rhs[k - 1u]), v_thn_id[k]);
                     }
+                    v_csn[nr - 1u] = vaddq_f32(v_csn[nr - 1u], v_rhs[nr - 1u]);
                     for (uint32_t k = nr - 1u; k > 0u; k--) {
-                        v_csn[k - 1u] = vfmsq_f32(v_csn[k - 1u], v_thn_cp[k - 1u], v_csn[k]);
+                        v_rhs[k - 1u] = vfmsq_f32(v_rhs[k - 1u], v_thn_cp[k - 1u], v_rhs[k]);
+                        v_csn[k - 1u] = vaddq_f32(v_csn[k - 1u], v_rhs[k - 1u]);
                     }
 
-                    // Cathode radial Thomas
+                    // Cathode radial Thomas (exact delta-form)
                     for (uint32_t k = 0u; k < nr; k++) {
                         float32x4_t ck = v_csp[k];
-                        float32x4_t r = vmulq_f32(vdupq_n_f32((float)(3u * k * k + 3u * k + 1u)), ck);
-                        if (theta < 1.0f) {
-                            if (k + 1u < nr) {
-                                float32x4_t ah = vdupq_n_f32((float)(3u * (k + 1u) * (k + 1u)));
-                                r = vfmaq_f32(r, vmulq_f32(v_om_p, ah), vsubq_f32(v_csp[k + 1u], ck));
-                            }
-                            if (k > 0u) {
-                                float32x4_t al = vdupq_n_f32((float)(3u * k * k));
-                                r = vfmsq_f32(r, vmulq_f32(v_om_p, al), vsubq_f32(ck, v_csp[k - 1u]));
-                            }
+                        float32x4_t r = vdupq_n_f32(0.0f);
+                        if (k + 1u < nr) {
+                            float32x4_t ah = vdupq_n_f32((float)(3u * (k + 1u) * (k + 1u)));
+                            r = vfmaq_f32(r, vmulq_f32(v_lamp, ah), vsubq_f32(v_csp[k + 1u], ck));
+                        }
+                        if (k > 0u) {
+                            float32x4_t al = vdupq_n_f32((float)(3u * k * k));
+                            r = vfmsq_f32(r, vmulq_f32(v_lamp, al), vsubq_f32(ck, v_csp[k - 1u]));
                         }
                         if (k + 1u == nr) r = vfmsq_f32(r, v_scp, v_jp);
                         v_rhs[k] = r;
                     }
-                    v_csp[0] = vmulq_f32(v_rhs[0], v_thp_id[0]);
+                    v_rhs[0] = vmulq_f32(v_rhs[0], v_thp_id[0]);
                     for (uint32_t k = 1u; k < nr; k++) {
                         float32x4_t sub = vmulq_f32(v_th_p, vdupq_n_f32((float)(3u * k * k)));
-                        v_csp[k] = vmulq_f32(vfmsq_f32(v_rhs[k], sub, v_csp[k - 1u]), v_thp_id[k]);
+                        v_rhs[k] = vmulq_f32(vfmsq_f32(v_rhs[k], sub, v_rhs[k - 1u]), v_thp_id[k]);
                     }
+                    v_csp[nr - 1u] = vaddq_f32(v_csp[nr - 1u], v_rhs[nr - 1u]);
                     for (uint32_t k = nr - 1u; k > 0u; k--) {
-                        v_csp[k - 1u] = vfmsq_f32(v_csp[k - 1u], v_thp_cp[k - 1u], v_csp[k]);
+                        v_rhs[k - 1u] = vfmsq_f32(v_rhs[k - 1u], v_thp_cp[k - 1u], v_rhs[k]);
+                        v_csp[k - 1u] = vaddq_f32(v_csp[k - 1u], v_rhs[k - 1u]);
                     }
 
-                    // 1D Electrolyte Thomas
+                    // 1D Electrolyte Thomas (exact delta-form salt conservation)
+                    (void)v_cecap;
                     for (uint32_t i = 0u; i < ne; i++) {
-                        float32x4_t r = vmulq_f32(v_cecap[i], v_ce[i]);
-                        if (theta < 1.0f) {
-                            if (i + 1u < ne) {
-                                r = vfmaq_f32(r, vmulq_f32(v_om_e, v_cefl[i]),
-                                              vsubq_f32(v_ce[i + 1u], v_ce[i]));
-                            }
-                            if (i > 0u) {
-                                r = vfmsq_f32(r, vmulq_f32(v_om_e, v_cefl[i - 1u]),
-                                              vsubq_f32(v_ce[i], v_ce[i - 1u]));
-                            }
+                        float32x4_t r = vdupq_n_f32(0.0f);
+                        if (i + 1u < ne) {
+                            r = vfmaq_f32(r, v_cefl[i], vsubq_f32(v_ce[i + 1u], v_ce[i]));
+                        }
+                        if (i > 0u) {
+                            r = vfmsq_f32(r, v_cefl[i - 1u], vsubq_f32(v_ce[i], v_ce[i - 1u]));
                         }
                         if (i < nen) r = vfmaq_f32(r, v_i, v_src_n);
                         else if (i >= nen + nes) r = vfmaq_f32(r, v_i, v_src_p);
                         v_cer[i] = r;
                     }
-                    v_ce[0] = vmulq_f32(v_cer[0], v_ceid[0]);
+                    v_cer[0] = vmulq_f32(v_cer[0], v_ceid[0]);
                     for (uint32_t i = 1u; i < ne; i++) {
-                        v_ce[i] = vmulq_f32(vfmsq_f32(v_cer[i], v_cesub[i], v_ce[i - 1u]), v_ceid[i]);
+                        v_cer[i] = vmulq_f32(vfmsq_f32(v_cer[i], v_cesub[i], v_cer[i - 1u]), v_ceid[i]);
                     }
+                    v_ce[ne - 1u] = vaddq_f32(v_ce[ne - 1u], v_cer[ne - 1u]);
                     for (uint32_t i = ne - 1u; i > 0u; i--) {
-                        v_ce[i - 1u] = vfmsq_f32(v_ce[i - 1u], v_cecp[i - 1u], v_ce[i]);
+                        v_cer[i - 1u] = vfmsq_f32(v_cer[i - 1u], v_cecp[i - 1u], v_cer[i]);
+                        v_ce[i - 1u] = vaddq_f32(v_ce[i - 1u], v_cer[i - 1u]);
                     }
 
                     float32x4_t cen = vdupq_n_f32(0.0f), cep = vdupq_n_f32(0.0f);
@@ -1372,16 +1369,18 @@ static void spme_worker(void *ctx, uint32_t tid)
                         vst1q_f32(csp_s, v_csp[nr - 1u]);
                         float x_avg = (float)(wn * (double)inv_nr3 / (double)cs_nm);
                         float y_avg = (float)(wp * (double)inv_nr3 / (double)cs_pm);
-                        float *sr = w->summary_out +
-                                    (size_t)(b + ln) * BM_BATTERY_SPME_SUM_STRIDE;
-                        sr[0] = vla[ln];
-                        sr[1] = csn_s[ln] / cs_nm;
-                        sr[2] = csp_s[ln] / cs_pm;
-                        sr[3] = x_avg;
-                        sr[4] = y_avg;
-                        sr[5] = ena[ln];
-                        sr[6] = epa[ln];
-                        sr[7] = ce_tot / (float)ne;
+                        if (w->summary_out != NULL) {
+                            float *sr = w->summary_out +
+                                        (size_t)(b + ln) * BM_BATTERY_SPME_SUM_STRIDE;
+                            sr[0] = vla[ln];
+                            sr[1] = csn_s[ln] / cs_nm;
+                            sr[2] = csp_s[ln] / cs_pm;
+                            sr[3] = x_avg;
+                            sr[4] = y_avg;
+                            sr[5] = ena[ln];
+                            sr[6] = epa[ln];
+                            sr[7] = ce_tot / (float)ne;
+                        }
                         tot += (double)vla[ln];
                         aux += (double)x_avg;
                     }
@@ -1487,7 +1486,6 @@ static void spme_worker(void *ctx, uint32_t tid)
         const float src_p_fac = -(1.0f - tp) / (BAT_F_CONST_F * (float)nep);
         const float j0n_pref = k_n * cs_nm;
         const float j0p_pref = k_p * cs_pm;
-        const float om_e = 1.0f - theta;
 
         for (uint32_t t = 0u; t < nt; t++) {
             const float i_app = i_ptr[t];
@@ -1497,23 +1495,23 @@ static void spme_worker(void *ctx, uint32_t tid)
             spme_step_sphere(nr, theta, lam_n, sc_n, j_n, &th_n, csn, rhs_r);
             spme_step_sphere(nr, theta, lam_p, sc_p, j_p, &th_p, csp, rhs_r);
 
-            // 1D Electrolyte FVM step (exact salt conservation)
+            // 1D Electrolyte FVM step (exact delta-form salt conservation)
             for (uint32_t i = 0u; i < ne; i++) {
-                float r = ce_cap[i] * ce[i];
-                if (om_e > 0.0f) {
-                    if (i + 1u < ne) r += om_e * ce_fl[i] * (ce[i + 1u] - ce[i]);
-                    if (i > 0u) r -= om_e * ce_fl[i - 1u] * (ce[i] - ce[i - 1u]);
-                }
+                float r = 0.0f;
+                if (i + 1u < ne) r += ce_fl[i] * (ce[i + 1u] - ce[i]);
+                if (i > 0u) r -= ce_fl[i - 1u] * (ce[i] - ce[i - 1u]);
                 if (i < nen) r += i_app * src_n_fac;
                 else if (i >= nen + nes) r += i_app * src_p_fac;
                 ce_rhs[i] = r;
             }
-            ce[0] = ce_rhs[0] * ce_invd[0];
+            ce_rhs[0] *= ce_invd[0];
             for (uint32_t i = 1u; i < ne; i++) {
-                ce[i] = (ce_rhs[i] - ce_sub[i] * ce[i - 1u]) * ce_invd[i];
+                ce_rhs[i] = (ce_rhs[i] - ce_sub[i] * ce_rhs[i - 1u]) * ce_invd[i];
             }
+            ce[ne - 1u] += ce_rhs[ne - 1u];
             for (uint32_t i = ne - 1u; i > 0u; i--) {
-                ce[i - 1u] -= ce_cp[i - 1u] * ce[i];
+                ce_rhs[i - 1u] -= ce_cp[i - 1u] * ce_rhs[i];
+                ce[i - 1u] += ce_rhs[i - 1u];
             }
 
             float ce_n_avg = 0.0f, ce_p_avg = 0.0f;
@@ -1575,15 +1573,17 @@ static void spme_worker(void *ctx, uint32_t tid)
         if (w->ce_out != NULL) {
             memcpy(w->ce_out + (size_t)b * ne, ce, (size_t)ne * sizeof(float));
         }
-        float *sr = w->summary_out + (size_t)b * BM_BATTERY_SPME_SUM_STRIDE;
-        sr[0] = v_last;
-        sr[1] = csn[nr - 1u] / cs_nm;
-        sr[2] = csp[nr - 1u] / cs_pm;
-        sr[3] = x_avg;
-        sr[4] = y_avg;
-        sr[5] = eta_n_last;
-        sr[6] = eta_p_last;
-        sr[7] = ce_avg;
+        if (w->summary_out != NULL) {
+            float *sr = w->summary_out + (size_t)b * BM_BATTERY_SPME_SUM_STRIDE;
+            sr[0] = v_last;
+            sr[1] = csn[nr - 1u] / cs_nm;
+            sr[2] = csp[nr - 1u] / cs_pm;
+            sr[3] = x_avg;
+            sr[4] = y_avg;
+            sr[5] = eta_n_last;
+            sr[6] = eta_p_last;
+            sr[7] = ce_avg;
+        }
         tot += (double)v_last;
         aux += (double)x_avg;
     }
@@ -1661,8 +1661,7 @@ bm_status bm_cpu_battery_spme_f32(const float *cell_cfg, const float *i_app_in,
 {
     bm_status st = bm_battery_spme_params_check(params);
     if (st != BM_OK) return st;
-    if (cell_cfg == NULL || i_app_in == NULL || v_out == NULL ||
-        summary_out == NULL) {
+    if (cell_cfg == NULL || i_app_in == NULL || v_out == NULL) {
         return BM_ERR_ARG;
     }
     const uint64_t B = params->batch, Nt = params->n_steps;
@@ -1682,7 +1681,7 @@ bm_status bm_cpu_battery_spme_f32(const float *cell_cfg, const float *i_app_in,
         {cs_n_out, cs_n_out ? sz_r : 0u},
         {cs_p_out, cs_p_out ? sz_r : 0u},
         {ce_out, ce_out ? sz_e : 0u},
-        {summary_out, sz_s},
+        {summary_out, summary_out ? sz_s : 0u},
     };
     if (check_cpu_overlaps(outs, 5u, ins, 2u)) return BM_ERR_ARG;
 
@@ -2291,15 +2290,17 @@ static void dfn_worker(void *ctx, uint32_t tid)
         if (w->phi_s_out) memcpy(w->phi_s_out + (size_t)b * nx, phi_s, (size_t)nx * 4u);
         if (w->j_out) memcpy(w->j_out + (size_t)b * nx, j_arr, (size_t)nx * 4u);
         if (w->cs_surf_out) memcpy(w->cs_surf_out + (size_t)b * nx, cs_surf, (size_t)nx * 4u);
-        float *sr = w->summary_out + (size_t)b * BM_BATTERY_DFN_SUM_STRIDE;
-        sr[0] = v_last;
-        sr[1] = qn_err;
-        sr[2] = qp_err;
-        sr[3] = ce_err;
-        sr[4] = (float)(xn_sum / (double)nn);
-        sr[5] = (float)(yp_sum / (double)np);
-        sr[6] = max_res_last;
-        sr[7] = (float)total_iters / (float)nt;
+        if (w->summary_out != NULL) {
+            float *sr = w->summary_out + (size_t)b * BM_BATTERY_DFN_SUM_STRIDE;
+            sr[0] = v_last;
+            sr[1] = qn_err;
+            sr[2] = qp_err;
+            sr[3] = ce_err;
+            sr[4] = (float)(xn_sum / (double)nn);
+            sr[5] = (float)(yp_sum / (double)np);
+            sr[6] = max_res_last;
+            sr[7] = (float)total_iters / (float)nt;
+        }
         tot += (double)v_last;
         aux += fabs((double)ce_err);
     }
@@ -2388,8 +2389,7 @@ bm_status bm_cpu_battery_dfn_f32(const float *cell_cfg, const float *i_app_in,
 {
     bm_status st = bm_battery_dfn_params_check(params);
     if (st != BM_OK) return st;
-    if (cell_cfg == NULL || i_app_in == NULL || v_out == NULL ||
-        summary_out == NULL) {
+    if (cell_cfg == NULL || i_app_in == NULL || v_out == NULL) {
         return BM_ERR_ARG;
     }
     const uint64_t B = params->batch, Nt = params->n_steps;
@@ -2411,7 +2411,7 @@ bm_status bm_cpu_battery_dfn_f32(const float *cell_cfg, const float *i_app_in,
         {phi_s_out, phi_s_out ? sz_x : 0u},
         {j_out, j_out ? sz_x : 0u},
         {cs_surf_out, cs_surf_out ? sz_x : 0u},
-        {summary_out, sz_s},
+        {summary_out, summary_out ? sz_s : 0u},
     };
     if (check_cpu_overlaps(outs, 7u, ins, 2u)) return BM_ERR_ARG;
 
@@ -2743,7 +2743,7 @@ static void eis_worker(void *ctx, uint32_t tid)
                     }
                     integral += 0.5 * (g0 + g1) * du;
                 }
-                double zi_kk = -(2.0 * wk / BAT_PI) * integral;
+                double zi_kk = (2.0 * wk / BAT_PI) * integral;
                 double diff = zi_kk - (double)zi[k];
                 num += diff * diff;
                 den += (double)zr[k] * (double)zr[k] + (double)zi[k] * (double)zi[k];
@@ -2751,15 +2751,17 @@ static void eis_worker(void *ctx, uint32_t tid)
             kk_res = den > 1e-24 ? (float)sqrt(num / den) : 0.0f;
         }
 
-        float *fr = w->features + (size_t)b * BM_BATTERY_EIS_FEAT_STRIDE;
-        fr[0] = z_re_hf;
-        fr[1] = z_re_lf;
-        fr[2] = z_im_min;
-        fr[3] = f_peak;
-        fr[4] = z_mag_max;
-        fr[5] = ph_min;
-        fr[6] = z_re_lf - z_re_hf;
-        fr[7] = kk_res;
+        if (w->features != NULL) {
+            float *fr = w->features + (size_t)b * BM_BATTERY_EIS_FEAT_STRIDE;
+            fr[0] = z_re_hf;
+            fr[1] = z_re_lf;
+            fr[2] = z_im_min;
+            fr[3] = f_peak;
+            fr[4] = z_mag_max;
+            fr[5] = ph_min;
+            fr[6] = z_re_lf - z_re_hf;
+            fr[7] = kk_res;
+        }
         tot += (double)z_re_lf;
         aux += (double)(-z_im_min);
     }
@@ -2832,7 +2834,7 @@ bm_status bm_cpu_battery_eis_f32(const float *cell_eis_in,
     bm_status st = bm_battery_eis_params_check(params);
     if (st != BM_OK) return st;
     if (cell_eis_in == NULL || freq_hz_in == NULL || z_re_out == NULL ||
-        z_im_out == NULL || features_out == NULL) {
+        z_im_out == NULL) {
         return BM_ERR_ARG;
     }
     const uint64_t B = params->batch, Nf = params->n_freqs;
@@ -2843,7 +2845,9 @@ bm_status bm_cpu_battery_eis_f32(const float *cell_eis_in,
 
     bat_ptr_range ins[2] = {{cell_eis_in, sz_cfg}, {freq_hz_in, sz_f}};
     bat_ptr_range outs[3] = {
-        {z_re_out, sz_z}, {z_im_out, sz_z}, {features_out, sz_ft}};
+        {z_re_out, sz_z},
+        {z_im_out, sz_z},
+        {features_out, features_out ? sz_ft : 0u}};
     if (check_cpu_overlaps(outs, 3u, ins, 2u)) return BM_ERR_ARG;
 
     double tot = 0.0, aux = 0.0, sc = 0.0, ss = 0.0, pk = 0.0;
