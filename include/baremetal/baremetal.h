@@ -128,5 +128,6 @@
 #include <baremetal/geodyn.h>
 #include <baremetal/mech.h>
 #include <baremetal/mag.h>
+#include <baremetal/hydro.h>
 
 #endif
