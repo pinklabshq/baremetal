@@ -4264,6 +4264,44 @@ static const vs_case cases[] = {
      "10-core GCD stratified RK4 ray tracing",
      "bm_gpu_acoustics_ray_trace_f32 (HETERO TG-spline RK4 ray fan + TL)",
      ACOUSTICS_RAY_SIZES, "2048x64", vs_acoustics_prepare},
+    // Whole-machine baremetal nuclear reactor core physics and neutronics
+    // cases (3D multi-group diffusion k_eff, batched CRAM-16 Bateman nuclide
+    // depletion, batched stiff 6-group delayed-precursor + Doppler kinetics,
+    // 3D two-group Nodal Expansion Method, batched thermal-hydraulic
+    // subchannel + 5-ring fuel pin + DNBR, and 3D multi-group adjoint
+    // importance + batched perturbation reactivity worth) raced head to head
+    // against Apple MPSGraph, Accelerate, and zero-malloc 10-core GCD.
+    {"gpu.nuclear.diff3d.f32",
+     "fastest passing of Apple MPSGraph (exL1/exL0/L1/L0 + .ev), Accelerate "
+     "vDSP + 10-core GCD, and zero-malloc 10-core GCD",
+     "bm_gpu_nuclear_diff3d_f32 (single-CB Metal Galerkin MG + RB-SOR k_eff)",
+     "32x32x32 48x48x32 64x64x32 64x64x64", "16x16x16", vs_nuclear_prepare},
+    {"nuclear.hetero.deplete.f32",
+     "fastest passing of Apple MPSGraph (exL1/exL0/L1/L0 + .ev), Accelerate "
+     "$NEWLAPACK cgesv_ + 10-core GCD, and zero-malloc 10-core GCD",
+     "bm_gpu_nuclear_deplete_f32 (HETERO Metal sg32 df2 CRAM-16 + 10c NEON)",
+     "4096x16 8192x16 4096x32 8192x32", "512x16", vs_nuclear_prepare},
+    {"nuclear.hetero.kinetics.f32",
+     "fastest passing of Accelerate vForce + 10-core GCD and zero-malloc "
+     "10-core GCD stiff 6-group TR-BDF2/BDF2-Newton kinetics",
+     "bm_gpu_nuclear_kinetics_f32 (HETERO Metal arrowhead-Schur + 10c NEON)",
+     "4096x256 8192x256 8192x512 16384x512", "512x64", vs_nuclear_prepare},
+    {"gpu.nuclear.nem3d.f32",
+     "fastest passing of Apple MPSGraph (exL1/exL0/L1/L0 + .ev), Accelerate "
+     "vDSP + 10-core GCD, and zero-malloc 10-core GCD",
+     "bm_gpu_nuclear_nem3d_f32 (single-CB Metal 4th-order NEM + odCMFD)",
+     "32x32x32 48x48x32 64x64x32 64x64x64", "16x16x16", vs_nuclear_prepare},
+    {"nuclear.hetero.subchannel.f32",
+     "fastest passing of Accelerate vForce + 10-core GCD and zero-malloc "
+     "10-core GCD thermal-hydraulic subchannel + 5-ring fuel conduction",
+     "bm_gpu_nuclear_subchannel_f32 (HETERO Metal 32x8 SRAM + 10c NEON)",
+     "8192x64 16384x64 16384x128 32768x128", "1024x32", vs_nuclear_prepare},
+    {"gpu.nuclear.adjoint.f32",
+     "fastest passing of Apple MPSGraph (exL1/exL0/L1/L0 + .ev), Accelerate "
+     "vDSP + 10-core GCD, and zero-malloc 10-core GCD",
+     "bm_gpu_nuclear_adjoint_f32 (single-CB Metal adjoint MG + perturbation)",
+     "32x32x32x32 48x48x32x32 64x64x32x32 64x64x64x32", "16x16x16x8",
+     vs_nuclear_prepare},
 };
 
 #define CASE_COUNT (sizeof cases / sizeof cases[0])

@@ -1151,4 +1151,16 @@ bm_status vs_semi_prepare(const vs_request *request, vs_pair *pair,
 bm_status vs_acoustics_prepare(const vs_request *request, vs_pair *pair,
                                char *message, size_t message_size);
 
+// Whole-machine baremetal nuclear reactor core physics and neutronics cases
+// (single-CB 3D multi-group diffusion k_eff eigenvalue solve, HETERO batched
+// CRAM-16 Bateman nuclide depletion, HETERO batched stiff 6-group delayed-
+// precursor + Doppler kinetics, single-CB 3D two-group Nodal Expansion Method
+// core solve, HETERO batched axial thermal-hydraulic subchannel + 5-ring fuel
+// conduction + DNBR, and single-CB 3D multi-group adjoint importance + batched
+// perturbation reactivity worth) raced head to head against Apple MPSGraph
+// (ex1/ex0/l1/l0 + .ev), Accelerate ($NEWLAPACK / vDSP / vForce), and
+// zero-malloc 10-core GCD.
+bm_status vs_nuclear_prepare(const vs_request *request, vs_pair *pair,
+                             char *message, size_t message_size);
+
 #endif
