@@ -2891,12 +2891,20 @@ bm_status vs_econ_prepare(const vs_request *request, vs_pair *pair,
 
             ref0 = (float *)malloc((size_t)bzk * 4u);
             float *rtmp = (float *)malloc((size_t)bzk * 4u);
-            if (!ref0 || !rtmp) { free(ref0); free(rtmp); return BM_ERR_MEMORY; }
+            if (!ref0 || !rtmp) {
+                free(ref0); free(rtmp);
+                snprintf(message, message_size, "out of memory");
+                return BM_ERR_MEMORY;
+            }
             ms = bm_cpu_econ_vfi_f32(st->b_in0, st->b_in1, st->b_in2, st->b_in3,
                                      NULL, ref0, rtmp, NULL, NULL, NULL,
                                      &st->p_vfi, NULL);
             free(rtmp);
-            if (ms != BM_OK) { free(ref0); return ms; }
+            if (ms != BM_OK) {
+                free(ref0);
+                snprintf(message, message_size, "vfi cpu ref failed (%d)", (int)ms);
+                return ms;
+            }
 
             bytes = (double)(bzk * 2ull + (uint64_t)B * 4ull) * 4.0;
             flops = (double)st->p_vfi.max_iters * (double)bzk *
@@ -2999,11 +3007,19 @@ bm_status vs_econ_prepare(const vs_request *request, vs_pair *pair,
 
             ref0 = (float *)malloc((size_t)bza * 4u);
             float *rtmp = (float *)malloc((size_t)bza * 4u);
-            if (!ref0 || !rtmp) { free(ref0); free(rtmp); return BM_ERR_MEMORY; }
+            if (!ref0 || !rtmp) {
+                free(ref0); free(rtmp);
+                snprintf(message, message_size, "out of memory");
+                return BM_ERR_MEMORY;
+            }
             ms = bm_cpu_econ_egm_f32(st->b_in0, st->b_in1, st->b_in2, st->b_in3,
                                      NULL, ref0, rtmp, NULL, &st->p_egm, NULL);
             free(rtmp);
-            if (ms != BM_OK) { free(ref0); return ms; }
+            if (ms != BM_OK) {
+                free(ref0);
+                snprintf(message, message_size, "egm cpu ref failed (%d)", (int)ms);
+                return ms;
+            }
 
             bytes = (double)(bza * 2ull + (uint64_t)B * 4ull) * 4.0;
             flops = (double)st->p_egm.max_iters * (double)bza * (2.0 * (double)nz + 20.0);
@@ -3078,11 +3094,19 @@ bm_status vs_econ_prepare(const vs_request *request, vs_pair *pair,
 
             ref0 = (float *)malloc((size_t)bza * 4u);
             ref1 = (float *)malloc((size_t)B * 16u);
-            if (!ref0 || !ref1) { free(ref0); free(ref1); return BM_ERR_MEMORY; }
+            if (!ref0 || !ref1) {
+                free(ref0); free(ref1);
+                snprintf(message, message_size, "out of memory");
+                return BM_ERR_MEMORY;
+            }
             ms = bm_cpu_econ_aiyagari_f32(st->b_in0, st->b_in1, st->b_in2,
                                           st->b_in3, NULL, ref0, NULL, NULL,
                                           ref1, NULL, &st->p_aiy, NULL);
-            if (ms != BM_OK) { free(ref0); free(ref1); return ms; }
+            if (ms != BM_OK) {
+                free(ref0); free(ref1);
+                snprintf(message, message_size, "aiyagari cpu ref failed (%d)", (int)ms);
+                return ms;
+            }
 
             bytes = (double)(bza + (uint64_t)B * 9ull) * 4.0;
             flops = (double)bza * 6000.0;
@@ -3150,6 +3174,7 @@ bm_status vs_econ_prepare(const vs_request *request, vs_pair *pair,
             uint32_t *rbk = (uint32_t *)malloc((size_t)B * 4u);
             if (!ref0 || !ref1 || !ref2 || !ref3 || !rbk) {
                 free(ref0); free(ref1); free(ref2); free(ref3); free(rbk);
+                snprintf(message, message_size, "out of memory");
                 return BM_ERR_MEMORY;
             }
             ms = bm_cpu_econ_dsge_qz_f32(st->b_in0, st->b_in1, st->b_in2, ref0,
@@ -3158,6 +3183,7 @@ bm_status vs_econ_prepare(const vs_request *request, vs_pair *pair,
             free(rbk);
             if (ms != BM_OK) {
                 free(ref0); free(ref1); free(ref2); free(ref3);
+                snprintf(message, message_size, "dsge cpu ref failed (%d)", (int)ms);
                 return ms;
             }
 
@@ -3267,12 +3293,20 @@ bm_status vs_econ_prepare(const vs_request *request, vs_pair *pair,
             ref0 = (float *)malloc((size_t)bza * 4u);
             ref1 = (float *)malloc((size_t)bza * 4u);
             float *ctmp = (float *)malloc((size_t)bza * 4u);
-            if (!ref0 || !ref1 || !ctmp) { free(ref0); free(ref1); free(ctmp); return BM_ERR_MEMORY; }
+            if (!ref0 || !ref1 || !ctmp) {
+                free(ref0); free(ref1); free(ctmp);
+                snprintf(message, message_size, "out of memory");
+                return BM_ERR_MEMORY;
+            }
             ms = bm_cpu_econ_mfg_hjb_f32(st->b_in0, st->b_in1, st->b_in2,
                                          st->b_in3, NULL, ref0, ctmp, ref1,
                                          NULL, NULL, &st->p_mfg, NULL);
             free(ctmp);
-            if (ms != BM_OK) { free(ref0); free(ref1); return ms; }
+            if (ms != BM_OK) {
+                free(ref0); free(ref1);
+                snprintf(message, message_size, "mfg cpu ref failed (%d)", (int)ms);
+                return ms;
+            }
 
             bytes = (double)(bza * 3ull + (uint64_t)B * 4ull) * 4.0;
             flops = (double)(st->p_mfg.max_hjb_iters + st->p_mfg.max_kfe_iters) *
@@ -3346,10 +3380,18 @@ bm_status vs_econ_prepare(const vs_request *request, vs_pair *pair,
 
             ref0 = (float *)malloc((size_t)bn * 4u);
             ref1 = (float *)malloc((size_t)bn * 4u);
-            if (!ref0 || !ref1) { free(ref0); free(ref1); return BM_ERR_MEMORY; }
+            if (!ref0 || !ref1) {
+                free(ref0); free(ref1);
+                snprintf(message, message_size, "out of memory");
+                return BM_ERR_MEMORY;
+            }
             ms = bm_cpu_econ_walras_f32(st->b_in0, st->b_in1, st->b_in2, NULL,
                                         ref0, ref1, NULL, &st->p_wal, NULL);
-            if (ms != BM_OK) { free(ref0); free(ref1); return ms; }
+            if (ms != BM_OK) {
+                free(ref0); free(ref1);
+                snprintf(message, message_size, "walras cpu ref failed (%d)", (int)ms);
+                return ms;
+            }
 
             bytes = (double)(2ull * bhn + (uint64_t)B * H + 2ull * bn) * 4.0;
             flops = (double)B * 8.0 * (4.0 * (double)H * N * N + 0.67 * (double)N * N * N);
@@ -3443,7 +3485,7 @@ bm_status vs_econ_prepare(const vs_request *request, vs_pair *pair,
 
         // Warm up adaptive HETERO calibration before timing blocks start
         if (ours_mode == BM_ECON_HETERO && pair->check_pass[VS_OURS]) {
-            for (int w = 0; w < 6; w++) {
+            for (int w = 0; w < 4; w++) {
                 if (run_ours_once(st) != BM_OK) break;
             }
         }

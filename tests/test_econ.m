@@ -2686,6 +2686,292 @@ static void test_hw_tsan_stress(id<MTLDevice> dev, id<MTLCommandQueue> q,
     bm_gpu_econ_set_split(ctx_het, 0.0f);
 }
 
+static void test_cpu_audit_hardening(void)
+{
+    // 1. EGM derived overflows: R*a_max overflow and subnormal gamma (1/gamma -> +inf)
+    {
+        float ag_big[16], zg[3], pi[9], co[48], ap[48];
+        build_curved_grid(16u, 0.0, 1.0e38, 1.0, ag_big);
+        build_rouwenhorst(3u, 0.85, 0.15, zg, pi);
+        float ep_big[4] = {0.95f, 2.0f, 1.0f, 1.0f};
+        bm_econ_egm_params ep_p = make_egm_p(1u, 16u, 3u);
+        ep_p.max_iters = 4u;
+        CHECK(bm_cpu_econ_egm_f32(ag_big, zg, pi, ep_big, NULL, co, ap, NULL,
+                                  &ep_p, NULL) == BM_ERR_RANGE,
+              "cpu egm R*a_max overflow -> RANGE");
+
+        float ag_ok[16];
+        build_curved_grid(16u, 0.0, 20.0, 1.5, ag_ok);
+        float ep_sub[4] = {0.95f, 1.0e-40f, 0.03f, 1.0f};
+        CHECK(bm_cpu_econ_egm_f32(ag_ok, zg, pi, ep_sub, NULL, co, ap, NULL,
+                                  &ep_p, NULL) == BM_ERR_RANGE,
+              "cpu egm subnormal gamma overflow -> RANGE");
+    }
+
+    // 2. DSGE QZ derived FP32 output overflow (determinate pencil, huge C / tiny A,B)
+    for (int pass = 0; pass < 2; pass++) {
+        uint32_t N = pass == 0 ? 8u : 22u;
+        uint32_t n1 = N / 2u, ns = 2u;
+        uint32_t seed = pass == 0 ? 183901u : 183902u;
+        size_t n2 = (size_t)N * N, nns = (size_t)N * ns;
+        float *A = (float *)malloc(n2 * sizeof(float));
+        float *B = (float *)malloc(n2 * sizeof(float));
+        float *C = (float *)malloc(nns * sizeof(float));
+        float *Pout = (float *)malloc(n2 * sizeof(float));
+        float *Qout = (float *)malloc(nns * sizeof(float));
+        uint32_t bk[1] = {99u};
+        build_dsge_pencil(N, n1, ns, n1, 1, &seed, A, B, C);
+        for (size_t i = 0u; i < n2; i++) {
+            A[i] *= 1.0e-10f;
+            B[i] *= 1.0e-10f;
+        }
+        for (size_t i = 0u; i < nns; i++) C[i] = 1.0e38f;
+        bm_econ_dsge_qz_params dp = make_dsge_p(1u, N, n1, ns, 0u);
+        CHECK(bm_cpu_econ_dsge_qz_f32(A, B, C, Pout, Qout, bk, NULL, NULL, NULL,
+                                      &dp, NULL) == BM_ERR_RANGE,
+              "cpu dsge derived q_out FP32 overflow N=%u -> RANGE", N);
+        free(A); free(B); free(C); free(Pout); free(Qout);
+    }
+
+    // 3. MFG HJB derived FP32 overflow (subnormal rho -> u(inc)/rho overflows FP32)
+    {
+        float ag[32], zg[2] = {0.8f, 1.2f}, lam[4] = {-0.3f, 0.3f, 0.3f, -0.3f};
+        float ep[4] = {1.0e-40f, 2.0f, 0.03f, 1.0f};
+        float vo[64], co[64], go[64];
+        build_curved_grid(32u, 0.0, 20.0, 1.4, ag);
+        bm_econ_mfg_hjb_params mp = make_mfg_p(1u, 32u, 2u);
+        mp.max_hjb_iters = 4u;
+        mp.max_kfe_iters = 4u;
+        CHECK(bm_cpu_econ_mfg_hjb_f32(ag, zg, lam, ep, NULL, vo, co, go, NULL,
+                                      NULL, &mp, NULL) == BM_ERR_RANGE,
+              "cpu mfg subnormal rho FP32 overflow -> RANGE");
+    }
+
+    // 4. Walras derived overflow (aggregate endowment FP32 overflow -> RANGE)
+    //    and extreme-sigma perfect-substitutes stability (sigma = 1e38f -> finite OK)
+    {
+        float alpha_ov[16], endow_ov[16], sigma_ov[4];
+        for (uint32_t i = 0u; i < 16u; i++) {
+            alpha_ov[i] = 0.25f;
+            endow_ov[i] = 1.0e38f;
+        }
+        for (uint32_t h = 0u; h < 4u; h++) sigma_ov[h] = 1.5f;
+        float pout[4], zout[4];
+        bm_econ_walras_params wp_ov = make_wal_p(1u, 4u, 4u);
+        wp_ov.max_iters = 4u;
+        CHECK(bm_cpu_econ_walras_f32(alpha_ov, endow_ov, sigma_ov, NULL, pout,
+                                     zout, NULL, &wp_ov, NULL) == BM_ERR_RANGE,
+              "cpu walras aggregate endowment FP32 overflow -> RANGE");
+
+        float alpha[8] = {0.6f, 0.2f, 0.1f, 0.1f, 0.1f, 0.6f, 0.2f, 0.1f};
+        float endow[8] = {2.0f, 1.0f, 1.0f, 1.0f, 1.0f, 2.0f, 1.0f, 1.0f};
+        float sigma[2] = {1.0e38f, 1.0e38f};
+        float pinit[4] = {100.0f, 0.01f, 5.0f, 1.0f};
+        bm_econ_walras_params wp = make_wal_p(1u, 4u, 2u);
+        wp.max_iters = 4u;
+        CHECK(bm_cpu_econ_walras_f32(alpha, endow, sigma, pinit, pout, zout,
+                                     NULL, &wp, NULL) == BM_OK,
+              "cpu walras extreme sigma stays finite");
+        for (uint32_t j = 0u; j < 4u; j++) {
+            CHECK(isfinite(pout[j]) && pout[j] > 0.0f && isfinite(zout[j]),
+                  "cpu walras extreme sigma finite j=%u", j);
+        }
+    }
+}
+
+static void test_hw_audit_hardening(id<MTLDevice> dev, id<MTLCommandQueue> q,
+                                    bm_gpu_econ *ctx_gpu, bm_gpu_econ *ctx_het)
+{
+    // 1. EGM derived overflow on GPU shared & private (info==NULL and info!=NULL)
+    {
+        float ag_big[16], zg[3], pi[9];
+        build_curved_grid(16u, 0.0, 1.0e38, 1.0, ag_big);
+        build_rouwenhorst(3u, 0.85, 0.15, zg, pi);
+        float ep_big[4] = {0.95f, 2.0f, 1.0f, 1.0f};
+        bm_econ_egm_params ep_p = make_egm_p(1u, 16u, 3u);
+        ep_p.max_iters = 4u;
+
+        id<MTLBuffer> sa = make_sh(dev, ag_big, 16u * 4u);
+        id<MTLBuffer> sz = make_sh(dev, zg, 3u * 4u);
+        id<MTLBuffer> sp = make_sh(dev, pi, 9u * 4u);
+        id<MTLBuffer> se = make_sh(dev, ep_big, 16u);
+        id<MTLBuffer> sc = make_sh(dev, NULL, 48u * 4u);
+        id<MTLBuffer> sap = make_sh(dev, NULL, 48u * 4u);
+        bm_econ_info inf;
+        CHECK(bm_gpu_econ_egm_f32(ctx_gpu, ebuf(sa, 0), ebuf(sz, 0),
+                                  ebuf(sp, 0), ebuf(se, 0), enull(),
+                                  ebuf(sc, 0), ebuf(sap, 0), enull(), &ep_p,
+                                  NULL) == BM_ERR_RANGE,
+              "gpu egm shared R*a_max overflow info=NULL -> RANGE");
+        CHECK(bm_gpu_econ_egm_f32(ctx_gpu, ebuf(sa, 0), ebuf(sz, 0),
+                                  ebuf(sp, 0), ebuf(se, 0), enull(),
+                                  ebuf(sc, 0), ebuf(sap, 0), enull(), &ep_p,
+                                  &inf) == BM_ERR_RANGE,
+              "gpu egm shared R*a_max overflow info!=NULL -> RANGE");
+
+        id<MTLBuffer> pa = make_priv(dev, q, ag_big, 16u * 4u);
+        id<MTLBuffer> pc = make_priv(dev, q, NULL, 48u * 4u);
+        id<MTLBuffer> pap = make_priv(dev, q, NULL, 48u * 4u);
+        CHECK(bm_gpu_econ_egm_f32(ctx_gpu, ebuf(pa, 0), ebuf(sz, 0),
+                                  ebuf(sp, 0), ebuf(se, 0), enull(),
+                                  ebuf(pc, 0), ebuf(pap, 0), enull(), &ep_p,
+                                  &inf) == BM_ERR_RANGE,
+              "gpu egm priv R*a_max overflow info!=NULL -> RANGE");
+    }
+
+    // 2. EGM info->aux_value CPU == GPU == HETERO parity when euler_err_out == NULL
+    {
+        uint32_t B = 16u, na = 64u, nz = 3u;
+        size_t tot = (size_t)B * nz * na;
+        float ag[64], zg[3], pi[9], ep[64];
+        build_curved_grid(na, 0.0, 35.0, 1.8, ag);
+        build_rouwenhorst(nz, 0.88, 0.20, zg, pi);
+        for (uint32_t b = 0u; b < B; b++) {
+            ep[b * 4u + 0u] = 0.94f + 0.002f * (float)(b & 3u);
+            ep[b * 4u + 1u] = 2.0f;
+            ep[b * 4u + 2u] = 0.025f;
+            ep[b * 4u + 3u] = 1.0f;
+        }
+        bm_econ_egm_params ep_p = make_egm_p(B, na, nz);
+        ep_p.max_iters = 200u;
+        float *cc = (float *)malloc(tot * sizeof(float));
+        float *apc = (float *)malloc(tot * sizeof(float));
+        bm_econ_info icpu, igpu, ihet;
+        CHECK(bm_cpu_econ_egm_f32(ag, zg, pi, ep, NULL, cc, apc, NULL, &ep_p,
+                                  &icpu) == BM_OK,
+              "egm aux_value cpu");
+        id<MTLBuffer> sa = make_sh(dev, ag, na * 4u);
+        id<MTLBuffer> sz = make_sh(dev, zg, nz * 4u);
+        id<MTLBuffer> sp = make_sh(dev, pi, nz * nz * 4u);
+        id<MTLBuffer> se = make_sh(dev, ep, B * 16u);
+        id<MTLBuffer> sc = make_sh(dev, NULL, tot * 4u);
+        id<MTLBuffer> sap = make_sh(dev, NULL, tot * 4u);
+        CHECK(bm_gpu_econ_egm_f32(ctx_gpu, ebuf(sa, 0), ebuf(sz, 0),
+                                  ebuf(sp, 0), ebuf(se, 0), enull(),
+                                  ebuf(sc, 0), ebuf(sap, 0), enull(), &ep_p,
+                                  &igpu) == BM_OK,
+              "egm aux_value gpu");
+        CHECK(bm_gpu_econ_egm_f32(ctx_het, ebuf(sa, 0), ebuf(sz, 0),
+                                  ebuf(sp, 0), ebuf(se, 0), enull(),
+                                  ebuf(sc, 0), ebuf(sap, 0), enull(), &ep_p,
+                                  &ihet) == BM_OK,
+              "egm aux_value hetero");
+        CHECK(icpu.aux_value > 0.0 && igpu.aux_value > 0.0 &&
+                  ihet.aux_value > 0.0,
+              "egm aux_value populated (cpu=%.2e gpu=%.2e het=%.2e)",
+              icpu.aux_value, igpu.aux_value, ihet.aux_value);
+        CHECK(fabs(igpu.aux_value - icpu.aux_value) <=
+                  1e-3 + 0.1 * icpu.aux_value,
+              "egm aux_value gpu vs cpu (%.2e vs %.2e)", igpu.aux_value,
+              icpu.aux_value);
+        CHECK(fabs(ihet.aux_value - icpu.aux_value) <=
+                  1e-3 + 0.1 * icpu.aux_value,
+              "egm aux_value hetero vs cpu (%.2e vs %.2e)", ihet.aux_value,
+              icpu.aux_value);
+        free(cc); free(apc);
+    }
+
+    // 3. DSGE QZ derived FP32 overflow on GPU (N=8 sg20 and N=22 sg32)
+    for (int pass = 0; pass < 2; pass++) {
+        uint32_t N = pass == 0 ? 8u : 22u;
+        uint32_t n1 = N / 2u, ns = 2u;
+        uint32_t seed = pass == 0 ? 183911u : 183912u;
+        size_t n2 = (size_t)N * N, nns = (size_t)N * ns;
+        float *A = (float *)malloc(n2 * sizeof(float));
+        float *B = (float *)malloc(n2 * sizeof(float));
+        float *C = (float *)malloc(nns * sizeof(float));
+        build_dsge_pencil(N, n1, ns, n1, 1, &seed, A, B, C);
+        for (size_t i = 0u; i < n2; i++) {
+            A[i] *= 1.0e-10f;
+            B[i] *= 1.0e-10f;
+        }
+        for (size_t i = 0u; i < nns; i++) C[i] = 1.0e38f;
+        bm_econ_dsge_qz_params dp = make_dsge_p(1u, N, n1, ns, 0u);
+        id<MTLBuffer> sa = make_sh(dev, A, n2 * 4u);
+        id<MTLBuffer> sb = make_sh(dev, B, n2 * 4u);
+        id<MTLBuffer> sc = make_sh(dev, C, nns * 4u);
+        id<MTLBuffer> sp = make_sh(dev, NULL, n2 * 4u);
+        id<MTLBuffer> sq = make_sh(dev, NULL, nns * 4u);
+        id<MTLBuffer> sbk = make_sh(dev, NULL, 16u);
+        bm_econ_info inf;
+        CHECK(bm_gpu_econ_dsge_qz_f32(ctx_gpu, ebuf(sa, 0), ebuf(sb, 0),
+                                      ebuf(sc, 0), ebuf(sp, 0), ebuf(sq, 0),
+                                      ebuf(sbk, 0), enull(), enull(), enull(),
+                                      &dp, NULL) == BM_ERR_RANGE,
+              "gpu dsge derived q_out overflow N=%u info=NULL -> RANGE", N);
+        CHECK(bm_gpu_econ_dsge_qz_f32(ctx_gpu, ebuf(sa, 0), ebuf(sb, 0),
+                                      ebuf(sc, 0), ebuf(sp, 0), ebuf(sq, 0),
+                                      ebuf(sbk, 0), enull(), enull(), enull(),
+                                      &dp, &inf) == BM_ERR_RANGE,
+              "gpu dsge derived q_out overflow N=%u info!=NULL -> RANGE", N);
+        free(A); free(B); free(C);
+    }
+
+    // 4. MFG HJB & Walras derived FP32 overflow on GPU (info==NULL)
+    {
+        float ag[32], zg[2] = {0.8f, 1.2f}, lam[4] = {-0.3f, 0.3f, 0.3f, -0.3f};
+        float ep[4] = {1.0e-40f, 2.0f, 0.03f, 1.0f};
+        build_curved_grid(32u, 0.0, 20.0, 1.4, ag);
+        bm_econ_mfg_hjb_params mp = make_mfg_p(1u, 32u, 2u);
+        mp.max_hjb_iters = 4u;
+        mp.max_kfe_iters = 4u;
+        id<MTLBuffer> sa = make_sh(dev, ag, 32u * 4u);
+        id<MTLBuffer> sz = make_sh(dev, zg, 2u * 4u);
+        id<MTLBuffer> sl = make_sh(dev, lam, 4u * 4u);
+        id<MTLBuffer> se = make_sh(dev, ep, 16u);
+        id<MTLBuffer> sv = make_sh(dev, NULL, 64u * 4u);
+        id<MTLBuffer> sc = make_sh(dev, NULL, 64u * 4u);
+        id<MTLBuffer> sg = make_sh(dev, NULL, 64u * 4u);
+        CHECK(bm_gpu_econ_mfg_hjb_f32(ctx_gpu, ebuf(sa, 0), ebuf(sz, 0),
+                                      ebuf(sl, 0), ebuf(se, 0), enull(),
+                                      ebuf(sv, 0), ebuf(sc, 0), ebuf(sg, 0),
+                                      enull(), enull(), &mp, NULL) ==
+                  BM_ERR_RANGE,
+              "gpu mfg subnormal rho overflow info=NULL -> RANGE");
+
+        float alpha_ov[16], endow_ov[16], sigma_ov[4];
+        for (uint32_t i = 0u; i < 16u; i++) {
+            alpha_ov[i] = 0.25f;
+            endow_ov[i] = 1.0e38f;
+        }
+        for (uint32_t h = 0u; h < 4u; h++) sigma_ov[h] = 1.5f;
+        bm_econ_walras_params wp_ov = make_wal_p(1u, 4u, 4u);
+        wp_ov.max_iters = 4u;
+        id<MTLBuffer> wao = make_sh(dev, alpha_ov, 16u * 4u);
+        id<MTLBuffer> weo = make_sh(dev, endow_ov, 16u * 4u);
+        id<MTLBuffer> wso = make_sh(dev, sigma_ov, 4u * 4u);
+        id<MTLBuffer> wpo = make_sh(dev, NULL, 4u * 4u);
+        id<MTLBuffer> wzo = make_sh(dev, NULL, 4u * 4u);
+        CHECK(bm_gpu_econ_walras_f32(ctx_gpu, ebuf(wao, 0), ebuf(weo, 0),
+                                     ebuf(wso, 0), enull(), ebuf(wpo, 0),
+                                     ebuf(wzo, 0), enull(), &wp_ov, NULL) ==
+                  BM_ERR_RANGE,
+              "gpu walras aggregate endowment overflow info=NULL -> RANGE");
+
+        float alpha[8] = {0.6f, 0.2f, 0.1f, 0.1f, 0.1f, 0.6f, 0.2f, 0.1f};
+        float endow[8] = {2.0f, 1.0f, 1.0f, 1.0f, 1.0f, 2.0f, 1.0f, 1.0f};
+        float sigma[2] = {1.0e38f, 1.0e38f};
+        float pinit[4] = {100.0f, 0.01f, 5.0f, 1.0f};
+        bm_econ_walras_params wp = make_wal_p(1u, 4u, 2u);
+        wp.max_iters = 4u;
+        id<MTLBuffer> wa = make_sh(dev, alpha, 8u * 4u);
+        id<MTLBuffer> we = make_sh(dev, endow, 8u * 4u);
+        id<MTLBuffer> ws = make_sh(dev, sigma, 2u * 4u);
+        id<MTLBuffer> wi = make_sh(dev, pinit, 4u * 4u);
+        CHECK(bm_gpu_econ_walras_f32(ctx_gpu, ebuf(wa, 0), ebuf(we, 0),
+                                     ebuf(ws, 0), ebuf(wi, 0), ebuf(wpo, 0),
+                                     ebuf(wzo, 0), enull(), &wp, NULL) ==
+                  BM_OK,
+              "gpu walras extreme sigma stays finite");
+        const float *gp_w = (const float *)wpo.contents;
+        const float *gz_w = (const float *)wzo.contents;
+        for (uint32_t j = 0u; j < 4u; j++) {
+            CHECK(isfinite(gp_w[j]) && gp_w[j] > 0.0f && isfinite(gz_w[j]),
+                  "gpu walras extreme sigma finite j=%u", j);
+        }
+    }
+}
+
 static void run_hw_tests(void)
 {
     @autoreleasepool {
@@ -2739,6 +3025,7 @@ static void run_hw_tests(void)
         test_hw_single_cb_encode_and_inflight(dev, q, ctx_gpu);
         test_hw_hetero_splits_and_recal(dev, ctx_het);
         test_hw_tsan_stress(dev, q, ctx_gpu, ctx_het);
+        test_hw_audit_hardening(dev, q, ctx_gpu, ctx_het);
 
         bm_gpu_econ_free(ctx_cpu);
         bm_gpu_econ_free(ctx_gpu);
@@ -2759,6 +3046,7 @@ int main(int argc, char **argv)
         test_cpu_mfg_hjb_proofs();
         test_cpu_walras_proofs();
         test_cpu_tsan_stress();
+        test_cpu_audit_hardening();
     } else {
         run_hw_tests();
     }

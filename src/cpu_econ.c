@@ -621,7 +621,12 @@ static void vfi_worker(void *ctx, uint32_t tid)
                         st_or_atomic(&job->status, ECON_ST_RANGE);
                         goto next_b;
                     }
-                    float d = fabsf(vn[i] - vo[i]);
+                    double dd = fabs((double)vn[i] - (double)vo[i]);
+                    float d = (float)dd;
+                    if (!isfinite(d)) {
+                        st_or_atomic(&job->status, ECON_ST_RANGE);
+                        goto next_b;
+                    }
                     if (d > max_diff) max_diff = d;
                 }
             }
@@ -653,7 +658,12 @@ static void vfi_worker(void *ctx, uint32_t tid)
                         const float *ur = u_pol + (size_t)iz * nk;
                         float *vn = v_nxt + (size_t)iz * nk;
                         for (uint32_t i = 0u; i < nk; i++) {
-                            vn[i] = ur[i] + beta_ev[pr[i]];
+                            float hv = ur[i] + beta_ev[pr[i]];
+                            if (!isfinite(hv)) {
+                                st_or_atomic(&job->status, ECON_ST_RANGE);
+                                goto next_b;
+                            }
+                            vn[i] = hv;
                         }
                     }
                     memcpy(v_cur, v_nxt, nzk * sizeof(float));
@@ -857,11 +867,19 @@ static uint32_t egm_solve_single(
     float bR = beta * R;
     size_t nza = (size_t)nz * na;
 
-    // Validate borrowing-limit feasibility for every shock state.
+    if (!isfinite(R) || !(R > 0.0f) || !isfinite(bR) || !(bR > 0.0f) ||
+        !isfinite(inv_gamma) || !(inv_gamma > 0.0f)) {
+        return ECON_ST_RANGE;
+    }
+
+    // Validate borrowing-limit & upper-grid budget feasibility for every shock state.
     for (uint32_t iz = 0u; iz < nz; iz++) {
         float y = w * z_grid[iz];
         float m0 = r * a_min + y;
-        if (!isfinite(m0) || !(m0 > 0.0f)) return ECON_ST_RANGE;
+        float m_hi = R * a_max + y - a_min;
+        if (!isfinite(y) || !isfinite(m0) || !(m0 > 0.0f) || !isfinite(m_hi)) {
+            return ECON_ST_RANGE;
+        }
     }
 
     if (!warm_start) {
@@ -959,6 +977,7 @@ static uint32_t egm_solve_single(
                 if (c_lo < 1e-12f) c_lo = 1e-12f;
                 if (ci > c_hi) ci = c_hi;
                 if (ci < c_lo) ci = c_lo;
+                if (!isfinite(ci) || !(ci > 0.0f)) return ECON_ST_RANGE;
                 cn[i] = ci;
                 float rel = fabsf(ci - co[i]) / (1.0f + fabsf(co[i]));
                 if (rel > max_rel) max_rel = rel;
@@ -976,6 +995,7 @@ static uint32_t egm_solve_single(
         float *apr = a_prime_out + (size_t)iz * na;
         for (uint32_t i = 0u; i < na; i++) {
             float ap = R * a_grid[i] + y - cr[i];
+            if (!isfinite(ap)) return ECON_ST_RANGE;
             if (ap < a_min) ap = a_min;
             if (ap > a_max) ap = a_max;
             apr[i] = ap;
@@ -984,7 +1004,7 @@ static uint32_t egm_solve_single(
 
     // 6. Optional exact unconstrained Euler residual
     if (euler_err_out != NULL) {
-        float margin = 1e-4f * (a_max - a_min);
+        double margin_d = 1e-4 * ((double)a_max - (double)a_min);
         float max_eul = 0.0f;
         for (uint32_t iz = 0u; iz < nz; iz++) {
             const float *pi_r = pi + (size_t)iz * nz;
@@ -993,7 +1013,10 @@ static uint32_t egm_solve_single(
             uint32_t j = 0u;
             for (uint32_t i = 0u; i < na; i++) {
                 float ap = apr[i];
-                if (ap <= a_min + margin || ap >= a_max - margin) continue;
+                if ((double)ap <= (double)a_min + margin_d ||
+                    (double)ap >= (double)a_max - margin_d) {
+                    continue;
+                }
                 while (j + 2u < na && a_grid[j + 1u] < ap) j++;
                 while (j > 0u && a_grid[j] > ap) j--;
                 float t = (ap - a_grid[j]) / (a_grid[j + 1u] - a_grid[j]);
@@ -1008,9 +1031,10 @@ static uint32_t egm_solve_single(
                 }
                 double c_eul = pow((double)bR * emu, -(double)inv_gamma);
                 float err = (float)fabs(1.0 - c_eul / (double)cr[i]);
-                if (err > max_eul) max_eul = err;
+                if (isfinite(err) && err > max_eul) max_eul = err;
             }
         }
+        if (!isfinite(max_eul)) return ECON_ST_RANGE;
         *euler_err_out = max_eul;
     }
     return 0u;
@@ -1602,7 +1626,9 @@ static void aiyagari_worker(void *ctx, uint32_t tid)
                 double kd = agg_L * kl;
                 double wage = (1.0 - (double)alpha) * (double)tfp *
                               pow(kl, (double)alpha);
-                if (!isfinite(kd) || !isfinite(wage) || !(wage > 0.0)) {
+                if (!isfinite(kd) || !isfinite(wage) || !(wage > 0.0) ||
+                    !isfinite((float)r_eval) || !isfinite((float)wage) ||
+                    !((float)wage > 0.0f)) {
                     st_or_atomic(&job->status, ECON_ST_RANGE);
                     goto next_b;
                 }
@@ -1681,6 +1707,11 @@ static void aiyagari_worker(void *ctx, uint32_t tid)
             }
         }
         if (it_used > max_it) max_it = it_used;
+        if (!isfinite(k_sup) || !isfinite(gini) || !isfinite(r_star) ||
+            !isfinite(w_star) || !isfinite(ge_rel) || !isfinite(dist_l1)) {
+            st_or_atomic(&job->status, ECON_ST_RANGE);
+            goto next_b;
+        }
 
         memcpy(job->g_out + (size_t)b * nza, g_cur, nza * sizeof(float));
         if (eq_mode && job->c_out != NULL) {
@@ -2715,8 +2746,16 @@ static uint32_t dsge_qz_solve_single(
     }
 
     *bk_out = (uint32_t)BM_ECON_DSGE_DETERMINATE;
-    for (size_t i = 0u; i < n2; i++) p_out[i] = (float)P_d[i];
-    for (size_t i = 0u; i < nns; i++) q_out[i] = (float)Q_d[i];
+    for (size_t i = 0u; i < n2; i++) {
+        float pv = (float)P_d[i];
+        if (!isfinite(pv)) return ECON_ST_RANGE;
+        p_out[i] = pv;
+    }
+    for (size_t i = 0u; i < nns; i++) {
+        float qv = (float)Q_d[i];
+        if (!isfinite(qv)) return ECON_ST_RANGE;
+        q_out[i] = qv;
+    }
 
     // Optional IRF: R_0 = Q, R_h = P * R_{h-1}
     if (irf_out != NULL && irf_h > 0u) {
@@ -2725,7 +2764,11 @@ static uint32_t dsge_qz_solve_single(
         memcpy(cur, Q_d, nns * sizeof(double));
         for (uint32_t h = 0u; h < irf_h; h++) {
             float *dst = irf_out + (size_t)h * nns;
-            for (size_t i = 0u; i < nns; i++) dst[i] = (float)cur[i];
+            for (size_t i = 0u; i < nns; i++) {
+                float rv = (float)cur[i];
+                if (!isfinite(rv)) return ECON_ST_RANGE;
+                dst[i] = rv;
+            }
             if (h + 1u < irf_h) {
                 for (uint32_t i = 0u; i < N; i++) {
                     for (uint32_t j = 0u; j < ns; j++) {
@@ -2827,7 +2870,11 @@ static uint32_t dsge_qz_solve_single(
                     s += HX[i * n1 + k] * H[j * n1 + k];
                 }
                 Sig[i * N + j] = s;
-                if (cov_out != NULL) cov_out[i * N + j] = (float)s;
+                if (cov_out != NULL) {
+                    float cv = (float)s;
+                    if (!isfinite(cv)) return ECON_ST_RANGE;
+                    cov_out[i * N + j] = cv;
+                }
             }
         }
 
@@ -2884,8 +2931,11 @@ static uint32_t dsge_qz_solve_single(
                 if (d > re_res) re_res = d;
             }
         }
-        resid_out[0] = (float)re_res;
-        resid_out[1] = (float)lyap_res;
+        float re_f = (float)re_res;
+        float ly_f = (float)lyap_res;
+        if (!isfinite(re_f) || !isfinite(ly_f)) return ECON_ST_RANGE;
+        resid_out[0] = re_f;
+        resid_out[1] = ly_f;
     }
     return 0u;
 }
@@ -3441,6 +3491,16 @@ static void mfg_worker(void *ctx, uint32_t tid)
         }
 
         double inv_dt = 1.0 / dt_hjb;
+        if (!isfinite(inv_dt) || !(inv_dt > 0.0) || !isfinite(1.0f / (float)gamma)) {
+            st_or_atomic(&job->status, ECON_ST_RANGE);
+            goto next_b;
+        }
+        for (size_t idx = 0u; idx < nza; idx++) {
+            if (!isfinite(v_az[idx]) || !isfinite((float)v_az[idx])) {
+                st_or_atomic(&job->status, ECON_ST_RANGE);
+                goto next_b;
+            }
+        }
         double hjb_res = 0.0;
         uint32_t it_used = 0u;
         for (uint32_t it = 0u; it < p->max_hjb_iters; it++) {
@@ -3573,7 +3633,7 @@ static void mfg_worker(void *ctx, uint32_t tid)
             }
         }
 
-        // Write outputs in public [b][z][i] layout
+        // Write outputs in public [b][z][i] layout (reject any FP32 overflow)
         float *vo = job->v_out + (size_t)b * nza;
         float *co = job->c_out + (size_t)b * nza;
         float *go = job->g_out + (size_t)b * nza;
@@ -3582,10 +3642,19 @@ static void mfg_worker(void *ctx, uint32_t tid)
             for (uint32_t i = 0u; i < na; i++) {
                 size_t src_i = (size_t)i * nz + iz;
                 size_t dst_i = (size_t)iz * na + i;
-                vo[dst_i] = (float)v_az[src_i];
-                co[dst_i] = (float)c_az[src_i];
-                go[dst_i] = (float)g_az[src_i];
-                if (so != NULL) so[dst_i] = (float)s_az[src_i];
+                float vf = (float)v_az[src_i];
+                float cf = (float)c_az[src_i];
+                float gf = (float)g_az[src_i];
+                float sf = (float)s_az[src_i];
+                if (!isfinite(vf) || !isfinite(cf) || !isfinite(gf) ||
+                    (so != NULL && !isfinite(sf))) {
+                    st_or_atomic(&job->status, ECON_ST_RANGE);
+                    goto next_b;
+                }
+                vo[dst_i] = vf;
+                co[dst_i] = cf;
+                go[dst_i] = gf;
+                if (so != NULL) so[dst_i] = sf;
                 if (job->want_stats) {
                     double vv = v_az[src_i];
                     tot += vv;
@@ -3594,6 +3663,11 @@ static void mfg_worker(void *ctx, uint32_t tid)
                     ssq_add_d(&sc, &ss, vv);
                 }
             }
+        }
+        if (!isfinite((float)hjb_res) || !isfinite((float)kfe_l1) ||
+            !isfinite((float)k_agg)) {
+            st_or_atomic(&job->status, ECON_ST_RANGE);
+            goto next_b;
         }
         if (job->resid_out != NULL) {
             job->resid_out[(size_t)b * 3u] = (float)hjb_res;
@@ -3869,12 +3943,14 @@ static void walras_eval(
                 }
             }
             double wsum = 0.0;
-            for (uint32_t j = 0u; j < N; j++) {
-                double w = isfinite(lgt[j]) ? exp(lgt[j] - lmax) : 0.0;
-                sh[j] = w;
-                wsum += w;
+            if (isfinite(lmax)) {
+                for (uint32_t j = 0u; j < N; j++) {
+                    double w = isfinite(lgt[j]) ? exp(lgt[j] - lmax) : 0.0;
+                    sh[j] = w;
+                    wsum += w;
+                }
             }
-            double inv_w = 1.0 / wsum;
+            double inv_w = (wsum > 0.0 && isfinite(wsum)) ? (1.0 / wsum) : NAN;
             for (uint32_t j = 0u; j < N; j++) sh[j] *= inv_w;
         }
 
@@ -3896,7 +3972,9 @@ static void walras_eval(
     }
 
     if (Z_out != NULL) {
-        for (uint32_t j = 0u; j < N; j++) Z_out[j] = G_out[j] / p_out[j];
+        for (uint32_t j = 0u; j < N; j++) {
+            Z_out[j] = (p_out[j] > 0.0) ? (G_out[j] / p_out[j]) : NAN;
+        }
     }
 }
 
@@ -3967,7 +4045,8 @@ static void walras_worker(void *ctx, uint32_t tid)
             if (!(ra > 0.0) || !(re > 0.0)) local_st |= ECON_ST_RANGE;
         }
         for (uint32_t j = 0u; j < N; j++) {
-            if (!(col_e[j] > 0.0) || !isfinite(col_e[j])) {
+            if (!(col_e[j] > 0.0) || !isfinite(col_e[j]) ||
+                !isfinite((float)col_e[j])) {
                 local_st |= ECON_ST_RANGE;
             }
         }
@@ -4131,9 +4210,16 @@ static void walras_worker(void *ctx, uint32_t tid)
         double wlaw = 0.0;
         float *po = job->p_out + (size_t)b * N;
         float *zo = job->z_out + (size_t)b * N;
+        int bad_out = 0;
         for (uint32_t j = 0u; j < N; j++) {
-            po[j] = (float)pv[j];
-            zo[j] = (float)Z[j];
+            float pf = (float)pv[j];
+            float zf = (float)Z[j];
+            if (!isfinite(pf) || !(pf > 0.0f) || !isfinite(zf)) {
+                bad_out = 1;
+                break;
+            }
+            po[j] = pf;
+            zo[j] = zf;
             double az = fabs(Z[j]);
             if (az > z_inf) z_inf = az;
             wlaw += pv[j] * Z[j];
@@ -4143,6 +4229,10 @@ static void walras_worker(void *ctx, uint32_t tid)
                 if (av > pk) pk = av;
                 ssq_add_d(&sc, &ss, pv[j]);
             }
+        }
+        if (bad_out || !isfinite((float)z_inf) || !isfinite((float)fabs(wlaw))) {
+            st_or_atomic(&job->status, ECON_ST_RANGE);
+            continue;
         }
         if (job->stats_out != NULL) {
             job->stats_out[(size_t)b * 3u] = (float)z_inf;
