@@ -267,17 +267,6 @@ static inline float hyd_vanleer(float a, float b)
     return num / denom;
 }
 
-// NEON finite check returning 1 if all 4 lanes are finite (checks BEFORE any
-// vminq/vmaxq which silently suppress NaNs via ARM64 fminnm/fmaxnm).
-static inline int neon_all_finite(float32x4_t v)
-{
-    uint32x4_t u = vreinterpretq_u32_f32(v);
-    uint32x4_t exp_m = vdupq_n_u32(0x7F800000u);
-    uint32x4_t is_nf = vceqq_u32(vandq_u32(u, exp_m), exp_m);
-    uint32x4_t eq = vceqq_f32(v, v);
-    return (vmaxvq_u32(is_nf) == 0u) && (vminvq_u32(eq) != 0u);
-}
-
 static inline void neon_transpose4x4(float32x4_t *r0, float32x4_t *r1,
                                      float32x4_t *r2, float32x4_t *r3)
 {
@@ -2867,22 +2856,29 @@ static void runoff_range_worker(void *vctx, uint32_t pid)
             // Validate inputs before writing outputs (NONFINITE > RANGE)
             uint32_t gerr = 0u;
             const float32x4_t vzero = vdupq_n_f32(0.0f);
+            uint32x4_t vfin_in = vdupq_n_u32(0xFFFFFFFFu);
+            float32x4_t vpmin = vzero;
             for (uint32_t t = 0u; t + 4u <= Nt; t += 4u) {
                 float32x4_t vp0 = vld1q_f32(p0 + t), vp1 = vld1q_f32(p1 + t);
                 float32x4_t vp2 = vld1q_f32(p2 + t), vp3 = vld1q_f32(p3 + t);
                 float32x4_t vt0 = vld1q_f32(t0 + t), vt1 = vld1q_f32(t1 + t);
                 float32x4_t vt2 = vld1q_f32(t2 + t), vt3 = vld1q_f32(t3 + t);
-                if (!neon_all_finite(vp0) || !neon_all_finite(vp1) ||
-                    !neon_all_finite(vp2) || !neon_all_finite(vp3) ||
-                    !neon_all_finite(vt0) || !neon_all_finite(vt1) ||
-                    !neon_all_finite(vt2) || !neon_all_finite(vt3)) {
-                    gerr |= HYD_ST_NONFINITE;
-                } else {
-                    float32x4_t mn = vminq_f32(vminq_f32(vp0, vp1),
-                                               vminq_f32(vp2, vp3));
-                    if (vminvq_f32(mn) < 0.0f) gerr |= HYD_ST_RANGE;
-                }
+                uint32x4_t fp = vandq_u32(
+                    vandq_u32(vceqq_f32(vsubq_f32(vp0, vp0), vzero),
+                              vceqq_f32(vsubq_f32(vp1, vp1), vzero)),
+                    vandq_u32(vceqq_f32(vsubq_f32(vp2, vp2), vzero),
+                              vceqq_f32(vsubq_f32(vp3, vp3), vzero)));
+                uint32x4_t ft = vandq_u32(
+                    vandq_u32(vceqq_f32(vsubq_f32(vt0, vt0), vzero),
+                              vceqq_f32(vsubq_f32(vt1, vt1), vzero)),
+                    vandq_u32(vceqq_f32(vsubq_f32(vt2, vt2), vzero),
+                              vceqq_f32(vsubq_f32(vt3, vt3), vzero)));
+                vfin_in = vandq_u32(vfin_in, vandq_u32(fp, ft));
+                vpmin = vminq_f32(vpmin, vminq_f32(vminq_f32(vp0, vp1),
+                                                   vminq_f32(vp2, vp3)));
             }
+            if (vminvq_u32(vfin_in) == 0u) gerr |= HYD_ST_NONFINITE;
+            else if (vminvq_f32(vpmin) < 0.0f) gerr |= HYD_ST_RANGE;
             for (uint32_t t = (Nt & ~3u); t < Nt; t++) {
                 const float *ps[4] = {p0, p1, p2, p3};
                 const float *ts[4] = {t0, t1, t2, t3};
@@ -2903,13 +2899,15 @@ static void runoff_range_worker(void *vctx, uint32_t pid)
             float32x4_t vtsnow = vld1q_f32(tsnow4), vtmelt = vld1q_f32(tmelt4);
             float32x4_t vddf = vld1q_f32(ddf4), vswe = vld1q_f32(swe4);
             float32x4_t vkres = vld1q_f32(kres4), vexp = vld1q_f32(exp4);
-            float32x4_t vomexp = vld1q_f32(omexp4), vstg = vld1q_f32(stg4);
+            float32x4_t vkom = vmulq_f32(vkres, vld1q_f32(omexp4));
+            float32x4_t vstg = vld1q_f32(stg4);
             float32x4_t vscale = vld1q_f32(scale4), vinv_dt = vdupq_n_f32(1.0f / dt);
             float32x4_t vc0 = vld1q_f32(c0_4), vc1 = vld1q_f32(c1_4);
             float32x4_t vc2 = vld1q_f32(c2_4);
             float32x4_t vip = vld1q_f32(ip4), vqp = vld1q_f32(qp4);
             float32x4_t vpcum = vzero, vqcprev = vzero;
             uint32x4_t vsmax_zero = vcleq_f32(vsmax, vzero);
+            uint32x4_t vfin_out = vdupq_n_u32(0xFFFFFFFFu);
             int use_inst = c->inst_res && !has_mc;
 
             for (uint32_t t = 0u; t + 4u <= Nt; t += 4u) {
@@ -2942,8 +2940,7 @@ static void runoff_range_worker(void *vctx, uint32_t pid)
                     float32x4_t qres = vmulq_f32(dq, vinv_dt);
                     if (has_kres) {
                         float32x4_t snew = vfmaq_f32(
-                            vmulq_f32(vstg, vexp),
-                            vmulq_f32(qres, vkres), vomexp);
+                            vmulq_f32(vstg, vexp), qres, vkom);
                         float32x4_t qavg = vmaxq_f32(
                             vfmaq_f32(qres, vsubq_f32(vstg, snew), vinv_dt),
                             vzero);
@@ -2959,9 +2956,10 @@ static void runoff_range_worker(void *vctx, uint32_t pid)
                         vip = infl;
                         vqp = qcur;
                     }
-                    if (!neon_all_finite(qcur) || !neon_all_finite(vswe)) {
-                        gerr |= HYD_ST_NONFINITE;
-                    }
+                    vfin_out = vandq_u32(
+                        vfin_out,
+                        vandq_u32(vceqq_f32(vsubq_f32(qcur, qcur), vzero),
+                                  vceqq_f32(vsubq_f32(vswe, vswe), vzero)));
                     vq_s[k] = qcur;
                 }
                 neon_transpose4x4(&vq_s[0], &vq_s[1], &vq_s[2], &vq_s[3]);
@@ -2992,7 +2990,7 @@ static void runoff_range_worker(void *vctx, uint32_t pid)
                 float32x4_t qres = vmulq_f32(dq, vinv_dt);
                 if (has_kres) {
                     float32x4_t snew = vfmaq_f32(
-                        vmulq_f32(vstg, vexp), vmulq_f32(qres, vkres), vomexp);
+                        vmulq_f32(vstg, vexp), qres, vkom);
                     float32x4_t qavg = vmaxq_f32(
                         vfmaq_f32(qres, vsubq_f32(vstg, snew), vinv_dt), vzero);
                     vstg = snew;
@@ -3006,9 +3004,10 @@ static void runoff_range_worker(void *vctx, uint32_t pid)
                     vip = infl;
                     vqp = qcur;
                 }
-                if (!neon_all_finite(qcur) || !neon_all_finite(vswe)) {
-                    gerr |= HYD_ST_NONFINITE;
-                }
+                vfin_out = vandq_u32(
+                    vfin_out,
+                    vandq_u32(vceqq_f32(vsubq_f32(qcur, qcur), vzero),
+                              vceqq_f32(vsubq_f32(vswe, vswe), vzero)));
                 float qo_a[4];
                 vst1q_f32(qo_a, qcur);
                 q0[t] = qo_a[0];
@@ -3016,6 +3015,7 @@ static void runoff_range_worker(void *vctx, uint32_t pid)
                 q2[t] = qo_a[2];
                 q3[t] = qo_a[3];
             }
+            if (vminvq_u32(vfin_out) == 0u) gerr |= HYD_ST_NONFINITE;
             if (gerr != 0u) lflags |= gerr;
         }
     }
