@@ -9,7 +9,7 @@
 ## Data Shapes & Engines
 
 1. **Single-CB 2D/3D Anisotropic Cardiac Electrophysiology Monodomain PDE (`bm_{cpu,gpu}_biomed_cardiac_f32`, + `_encode`)**:
-   - State layout: `[nz, ny, nx]` (`nx` fastest, `nx, ny in [4, 512]`, `nz in [1, 128]`), optional spatially varying fiber field `fibers_in[3, nz, ny, nx]` normalized internally, optional stimulus current `stim_in[nz, ny, nx]`, outputs `v_out`, `w_out`, and optional `act_time_out`, `apd90_out`.
+   - State layout: `[nz, ny, nx]` (`nx` fastest, `nx, ny in [4, 512]`, `nz in [1, 256]`), optional spatially varying fiber field `fibers_in[3, nz, ny, nx]` normalized internally, optional stimulus current `stim_in[nz, ny, nx]`, outputs `v_out`, `w_out`, and optional `act_time_out`, `apd90_out`.
    - Advances the anisotropic myocardial monodomain equation `dV/dt = div(D grad V) + I_ion(V, w) + I_stim` where `D = D_par (f outer f) + D_perp (I - f outer f)` using conservative face-centered flux divergence (exact zero-flux Neumann boundaries) and 2-stage Rush-Larsen / RK2 integration for both Aliev-Panfilov (`BM_BIOMED_IONIC_ALIEV_PANFILOV`) and Mitchell-Schaeffer (`BM_BIOMED_IONIC_MITCHELL_SCHAEFFER`) ionic models inside a single Metal command buffer (`18x18` TG-SRAM halo tiles in 2D and 2.5D Z-streaming 3-slice rolling `18x18` tiles in 3D).
 
 2. **Single-CB 1D Nonlinear Arterial Pulse-Wave Hemodynamics & 3-Element Windkessel (`bm_{cpu,gpu}_biomed_hemodyn_f32`, + `_encode`)**:

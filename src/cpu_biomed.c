@@ -454,7 +454,9 @@ bm_status bm_biomed_cardiac_params_check(const bm_biomed_cardiac_params *p)
         return BM_ERR_RANGE;
     }
     if (!isfinite(1.0f / p->dx) || !isfinite(1.0f / p->dy) ||
-        !isfinite(1.0f / p->dz) || !isfinite(1.0f / (p->dx * p->dx)) ||
+        !isfinite(1.0f / p->dz) || !isfinite(p->dx * p->dx) ||
+        !isfinite(p->dy * p->dy) || !isfinite(p->dz * p->dz) ||
+        !isfinite(1.0f / (p->dx * p->dx)) ||
         !isfinite(1.0f / (p->dy * p->dy)) ||
         !isfinite(1.0f / (p->dz * p->dz)) || !isfinite(p->d_par - p->d_perp)) {
         return BM_ERR_RANGE;
@@ -627,7 +629,8 @@ bm_status bm_biomed_bioheat_params_check(const bm_biomed_bioheat_params *p)
         !((double)p->t_arterial + (double)p->temp_kelvin_offset > 1.0)) {
         return BM_ERR_RANGE;
     }
-    if (!isfinite(1.0f / (p->dx * p->dx)) ||
+    if (!isfinite(p->dx * p->dx) || !isfinite(p->dy * p->dy) ||
+        !isfinite(p->dz * p->dz) || !isfinite(1.0f / (p->dx * p->dx)) ||
         !isfinite(1.0f / (p->dy * p->dy)) ||
         !isfinite(1.0f / (p->dz * p->dz)) || !isfinite(p->dt / p->rho_c) ||
         !isfinite(p->rho_b_cb / p->rho_c) ||
@@ -1290,6 +1293,7 @@ static void hemo_range_worker(void *ctx, uint32_t tid)
         double q_amp = (double)vp[7];
         if (!(a0 > 0.0) || !(beta > 0.0) || r1 < 0.0 || !(r2 > 0.0) ||
             !(cw > 0.0) || !isfinite((float)(beta / (2.0 * rho))) ||
+            !isfinite((float)(r2 * cw)) || !((float)(r2 * cw) > 0.0f) ||
             !isfinite((float)(1.0 / (r2 * cw)))) {
             lfl |= BM_BIO_ST_RANGE;
             continue;
@@ -1452,13 +1456,20 @@ static void hemo_range_worker(void *ctx, uint32_t tid)
                 if (ap > lpk) lpk = ap;
             }
         }
-        if (j->pw_out != NULL) j->pw_out[v] = (float)pw;
+        if (j->pw_out != NULL) {
+            j->pw_out[v] = (float)pw;
+            if (!isfinite(j->pw_out[v])) lfl |= BM_BIO_ST_NONFINITE;
+        }
         if (j->metrics_out != NULL) {
             float *mo = j->metrics_out + (size_t)v * 4u;
             mo[0] = (float)v_init;
             mo[1] = (float)v_final;
             mo[2] = (float)net_vol;
             mo[3] = (float)(sum_p_out / (double)ns);
+            if (!isfinite(mo[0]) || !isfinite(mo[1]) || !isfinite(mo[2]) ||
+                !isfinite(mo[3])) {
+                lfl |= BM_BIO_ST_NONFINITE;
+            }
         }
     }
 
@@ -1759,14 +1770,19 @@ static void hgo_range_worker(void *ctx, uint32_t tid)
 
         double arg4 = k2p * e4 * e4;
         double arg6 = k2p * e6 * e6;
-        double exp4 = e4 > 0.0 ? exp(arg4) : 1.0;
-        double exp6 = e6 > 0.0 ? exp(arg6) : 1.0;
-        double em1_4 = e4 > 0.0 ? expm1(arg4) : 0.0;
-        double em1_6 = e6 > 0.0 ? expm1(arg6) : 0.0;
+        int act4 = (k1p > 0.0 && e4 > 0.0);
+        int act6 = (k1p > 0.0 && e6 > 0.0);
+        double exp4 = act4 ? exp(arg4) : 1.0;
+        double exp6 = act6 ? exp(arg6) : 1.0;
+        double em1_4 = act4 ? expm1(arg4) : 0.0;
+        double em1_6 = act6 ? expm1(arg6) : 0.0;
 
-        double psi = 0.5 * mu * (i1_bar - 3.0) +
-                     0.5 * kb * (det - 1.0) * (det - 1.0) +
-                     (k1p / (2.0 * k2p)) * (em1_4 + em1_6);
+        double psi_iso = mu > 0.0 ? (0.5 * mu * (i1_bar - 3.0)) : 0.0;
+        double psi_vol =
+            kb > 0.0 ? (0.5 * kb * (det - 1.0) * (det - 1.0)) : 0.0;
+        double psi_fib =
+            k1p > 0.0 ? ((k1p / (2.0 * k2p)) * (em1_4 + em1_6)) : 0.0;
+        double psi = psi_iso + psi_vol + psi_fib;
 
         // Structural tensors H4, H6 in Voigt (xx, yy, zz, xy, xz, yz)
         double h4[6] = {
@@ -1784,9 +1800,9 @@ static void hgo_range_worker(void *ctx, uint32_t tid)
         double id_v[6] = {1.0, 1.0, 1.0, 0.0, 0.0, 0.0};
 
         double mu_j = mu * jm23;
-        double vol_c = kb * det * (det - 1.0);
-        double fib4_s = e4 > 0.0 ? (2.0 * k1p * e4 * exp4) : 0.0;
-        double fib6_s = e6 > 0.0 ? (2.0 * k1p * e6 * exp6) : 0.0;
+        double vol_c = kb > 0.0 ? (kb * det * (det - 1.0)) : 0.0;
+        double fib4_s = act4 ? (2.0 * k1p * e4 * exp4) : 0.0;
+        double fib6_s = act6 ? (2.0 * k1p * e6 * exp6) : 0.0;
 
         double pk2[6];
         for (int a = 0; a < 6; a++) {
@@ -1852,14 +1868,14 @@ static void hgo_range_worker(void *ctx, uint32_t tid)
         if (j->tangent_out != NULL) {
             float *to = j->tangent_out + (size_t)idx * 36u;
             double c_ci_ci =
-                kb * det * (2.0 * det - 1.0) + (2.0 / 9.0) * mu_j * i1;
+                (kb > 0.0 ? (kb * det * (2.0 * det - 1.0)) : 0.0) +
+                (2.0 / 9.0) * mu_j * i1;
             double c_sym =
-                (2.0 / 3.0) * mu_j * i1 - 2.0 * kb * det * (det - 1.0);
+                (2.0 / 3.0) * mu_j * i1 -
+                (kb > 0.0 ? (2.0 * kb * det * (det - 1.0)) : 0.0);
             double c_id_ci = -(2.0 / 3.0) * mu_j;
-            double c_f4 =
-                e4 > 0.0 ? (4.0 * k1p * (1.0 + 2.0 * arg4) * exp4) : 0.0;
-            double c_f6 =
-                e6 > 0.0 ? (4.0 * k1p * (1.0 + 2.0 * arg6) * exp6) : 0.0;
+            double c_f4 = act4 ? (4.0 * k1p * (1.0 + 2.0 * arg4) * exp4) : 0.0;
+            double c_f6 = act6 ? (4.0 * k1p * (1.0 + 2.0 * arg6) * exp6) : 0.0;
             for (int a = 0; a < 6; a++) {
                 int ia = g_voigt_i[a], ja = g_voigt_j[a];
                 for (int b = a; b < 6; b++) {
@@ -2044,7 +2060,7 @@ static inline void pbpk_rhs_d(const pbpk_patient_d *pt, const double y[9],
     double c_rob = y[7] / pt->vk_rob;
 
     double c_liv_p = c_liv > 0.0 ? c_liv : 0.0;
-    double r_mm = (pt->vmax * c_liv_p) / (pt->km + c_liv_p);
+    double r_mm = pt->vmax * (c_liv_p / (pt->km + c_liv_p));
     double r_hep = pt->cl_lin * c_liv + r_mm;
     double r_ren = pt->cl_ren * c_kid;
     double r_abs = pt->ka * a_gut;
@@ -2249,6 +2265,11 @@ static void pbpk_range_worker(void *ctx, uint32_t tid)
         pt.e_max = (double)dp[3];
 
         if (rng_bad || !isfinite((float)pt.q_co) ||
+            !isfinite((float)pt.vk_liv) || !((float)pt.vk_liv > 0.0f) ||
+            !isfinite((float)pt.vk_kid) || !((float)pt.vk_kid > 0.0f) ||
+            !isfinite((float)pt.vk_lun) || !((float)pt.vk_lun > 0.0f) ||
+            !isfinite((float)pt.vk_adi) || !((float)pt.vk_adi > 0.0f) ||
+            !isfinite((float)pt.vk_rob) || !((float)pt.vk_rob > 0.0f) ||
             !isfinite((float)(1.0 / pt.vk_liv)) ||
             !isfinite((float)(1.0 / pt.vk_kid)) ||
             !isfinite((float)(1.0 / pt.vk_lun)) ||
@@ -2306,7 +2327,7 @@ static void pbpk_range_worker(void *ctx, uint32_t tid)
             double c_liv0 = y[3] / pt.vk_liv;
             double c_liv_p = c_liv0 > 0.0 ? c_liv0 : 0.0;
             double km_c = pt.km + c_liv_p;
-            double d_mm = (pt.vmax * pt.km) / (km_c * km_c);
+            double d_mm = (pt.vmax / km_c) * (pt.km / km_c);
             double cl_liv_eff = pt.cl_lin + d_mm;
 
             double f0[9], r1[9], k1v[9], y1[9], f1[9], r2[9], k2v[9];
@@ -2757,7 +2778,13 @@ static void muscle_range_worker(void *ctx, uint32_t tid)
             double g_stop = (0.1 * tol * (1.0 + sqrt(tau_raw2))) / s_a;
             double g_min = 1e-12 * (1.0 + tau_nrm);
             if (g_stop < g_min) g_stop = g_min;
-            double eps_reg = ((double)p->reserve_reg * s_w) / (s_a * s_a);
+            double eps_reg = (p->reserve_reg > 0.0f)
+                                 ? (((double)p->reserve_reg / s_a) * (s_w / s_a))
+                                 : 0.0;
+            if (!isfinite(eps_reg)) {
+                lfl |= BM_BIO_ST_NONFINITE;
+                continue;
+            }
             double lam[BM_BIOMED_MAX_DOFS];
             memset(lam, 0, sizeof lam);
 
@@ -2909,7 +2936,10 @@ static void muscle_range_worker(void *ctx, uint32_t tid)
             tau2 += (double)tau[d] * (double)tau[d];
         }
         double res = sqrt(res2);
-        if (j->residual_out != NULL) j->residual_out[f] = (float)res;
+        if (j->residual_out != NULL) {
+            j->residual_out[f] = (float)res;
+            if (!isfinite(j->residual_out[f])) lfl |= BM_BIO_ST_NONFINITE;
+        }
         if (res <= tol * (1.0 + sqrt(tau2))) lconv++;
     }
 
@@ -2939,6 +2969,7 @@ BM_BIO_HIDDEN bm_status bm_biomed_validate_muscle_shared(
             mp[3] < 0.0f || (double)mp[3] > BM_BIO_PI / 3.0 + 1e-5 ||
             !(mp[4] > 0.0f) || !(mp[5] > 1.0f) || !(mp[6] > 0.0f) ||
             !(mp[7] > 0.0f) || !isfinite(1.0f / mp[1]) ||
+            !isfinite(mp[2] * mp[1]) || !(mp[2] * mp[1] > 0.0f) ||
             !isfinite(1.0f / (mp[2] * mp[1])) || !isfinite(1.0f / mp[4]) ||
             !isfinite(1.0f / mp[7]) || !isfinite(expm1f(mp[6]))) {
             return BM_ERR_RANGE;

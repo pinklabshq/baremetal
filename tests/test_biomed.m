@@ -2092,6 +2092,200 @@ static void test_hw_tsan_stress(id<MTLDevice> dev, id<MTLCommandQueue> q)
     bm_gpu_biomed_free(ch);
 }
 
+static void test_cpu_audit_hardening(void)
+{
+    // 1. Derived-product +Inf guards (1.0f / +Inf == 0.0f blindspot)
+    bm_biomed_cardiac_params cp_ovf =
+        bm_biomed_cardiac_params_default(8u, 8u, 1u, 2u, 0.1f, 0.01f);
+    cp_ovf.dx = 1e25f;
+    CHECK(bm_biomed_cardiac_params_check(&cp_ovf) == BM_ERR_RANGE);
+
+    bm_biomed_bioheat_params bp_ovf =
+        bm_biomed_bioheat_params_default(4u, 4u, 4u, 2u, 0.002f, 0.05f);
+    bp_ovf.dz = 1e25f;
+    CHECK(bm_biomed_bioheat_params_check(&bp_ovf) == BM_ERR_RANGE);
+
+    // 2. Hemodyn r2 * cw == +Inf -> BM_ERR_RANGE
+    bm_biomed_hemodyn_params hp_ovf =
+        bm_biomed_hemodyn_params_default(1u, 8u, 2u, 0.01f, 1e-4f);
+    float hv[8] = {1.0f, 1e4f, 100.0f, 1e25f, 1e25f, 0.0f, 5e-5f, 0.0f};
+    float ha[8], hq[8], hao[8], hqo[8], hpo[8];
+    for (int i = 0; i < 8; i++) {
+        ha[i] = 1.0f;
+        hq[i] = 0.0f;
+    }
+    CHECK(bm_cpu_biomed_hemodyn_f32(hv, ha, hq, NULL, NULL, hao, hqo, hpo, NULL,
+                                    NULL, &hp_ovf, NULL) == BM_ERR_RANGE);
+
+    // 3. PBPK vk_* == +Inf -> BM_ERR_RANGE; huge Vmax/Km -> clean finite
+    bm_biomed_pbpk_params pp_ovf = bm_biomed_pbpk_params_default(1u, 4u, 1u);
+    float pat_ovf[24] = {1.5f, 3.0f, 1e25f, 0.3f, 0.5f, 10.0f, 40.0f, 1.5f,
+                         1.2f, 0.3f, 2.0f,  1e25f, 1.0f, 1.0f,  1.0f,  1.0f,
+                         1.0f, 0.1f, 0.0f,  1.0f,  0.1f, 0.5f,  1.0f,  1.0f};
+    float dos[4] = {100.0f, 0.0f, 0.0f, 1.0f};
+    float pst[10], pmet[8];
+    CHECK(bm_cpu_biomed_pbpk_f32(pat_ovf, dos, NULL, pst, pmet, NULL, NULL,
+                                 &pp_ovf, NULL) == BM_ERR_RANGE);
+
+    float pat_mm[24] = {1.5f, 3.0f, 1.8f, 0.3f, 0.5f, 10.0f, 40.0f, 1.5f,
+                        1.2f, 0.3f, 2.0f, 1.5f, 1.0f, 1.0f,  1.0f,  1.0f,
+                        1.0f, 0.1f, 1e20f, 1e20f, 0.1f, 0.5f, 1.0f, 1.0f};
+    CHECK(bm_cpu_biomed_pbpk_f32(pat_mm, dos, NULL, pst, pmet, NULL, NULL,
+                                 &pp_ovf, NULL) == BM_OK);
+    for (int i = 0; i < 10; i++) CHECK(isfinite(pst[i]));
+    for (int i = 0; i < 8; i++) CHECK(isfinite(pmet[i]));
+
+    // 4. Muscle vmax * lopt == +Inf -> BM_ERR_RANGE; reserve_reg == 0 with
+    // tiny s_a (s_a^2 underflows in FP32) -> BM_OK with zero NaN
+    bm_biomed_muscle_params mp_ovf =
+        bm_biomed_muscle_params_default(1u, 2u, 1u);
+    float mus_ovf[16] = {100.0f, 1e25f, 1e25f, 0.0f, 0.5f, 1.5f, 4.0f, 0.6f,
+                         100.0f, 0.1f,  10.0f, 0.0f, 0.5f, 1.5f, 4.0f, 0.6f};
+    float mkin[4] = {0.1f, 0.0f, 0.1f, 0.0f};
+    float mrm[2] = {0.05f, -0.05f};
+    float mtau[1] = {1.0f};
+    float mact[2], mfrc[2], mres[1];
+    CHECK(bm_cpu_biomed_muscle_f32(mus_ovf, NULL, mkin, mrm, mtau, mact, mfrc,
+                                   NULL, mres, &mp_ovf, NULL) == BM_ERR_RANGE);
+
+    float mus_tiny[16] = {1.0f, 0.1f, 10.0f, 0.0f, 0.5f, 1.5f, 4.0f, 0.6f,
+                          1.0f, 0.1f, 10.0f, 0.0f, 0.5f, 1.5f, 4.0f, 0.6f};
+    float mrm_tiny[2] = {1e-25f, -1e-25f};
+    float mtau_tiny[1] = {0.5e-25f};
+    mp_ovf.reserve_reg = 0.0f;
+    CHECK(bm_cpu_biomed_muscle_f32(mus_tiny, NULL, mkin, mrm_tiny, mtau_tiny,
+                                   mact, mfrc, NULL, mres, &mp_ovf,
+                                   NULL) == BM_OK);
+    CHECK(isfinite(mact[0]) && isfinite(mact[1]) && isfinite(mres[0]));
+}
+
+static void test_hw_audit_hardening(id<MTLDevice> dev, id<MTLCommandQueue> q)
+{
+    bm_gpu_biomed *cg = NULL;
+    char msg[128] = "";
+    CHECK(bm_gpu_biomed_create((__bridge void *)dev, (__bridge void *)q,
+                               BM_BIOMED_GPU, &cg, msg, sizeof msg) == BM_OK);
+
+    // 1. GPU HGO cbrt near FLT_MAX (F = diag(6.6e12f) -> det ~= 2.875e38f)
+    {
+        bm_biomed_hgo_params hp = bm_biomed_hgo_params_default(1u);
+        hp.mu = 1.0f;
+        hp.kappa_bulk = 0.0f;
+        hp.k1 = 0.0f;
+        hp.k2 = 1.0f;
+        id<MTLBuffer> bf = mk_sh(dev, 9u * 4u);
+        id<MTLBuffer> bps = mk_sh(dev, 4u);
+        id<MTLBuffer> bsg = mk_sh(dev, 6u * 4u);
+        float *fp = (float *)bf.contents;
+        memset(fp, 0, 9u * 4u);
+        fp[0] = 6.6e12f;
+        fp[4] = 6.6e12f;
+        fp[8] = 6.6e12f;
+        CHECK(bm_gpu_biomed_hgo_f32(cg, bbuf(bf, 0), bnull(), bbuf(bps, 0),
+                                    bbuf(bsg, 0), bnull(), bnull(), bnull(),
+                                    &hp, NULL) == BM_OK);
+        float psi_v = ((float *)bps.contents)[0];
+        float *sg_v = (float *)bsg.contents;
+        CHECK(isfinite(psi_v) && fabsf(psi_v) < 1e-4f);
+        for (int k = 0; k < 6; k++) CHECK(isfinite(sg_v[k]));
+    }
+
+    // 2. GPU Hemodyn r2 * cw == +Inf -> BM_ERR_RANGE
+    {
+        bm_biomed_hemodyn_params hp =
+            bm_biomed_hemodyn_params_default(1u, 8u, 2u, 0.01f, 1e-4f);
+        id<MTLBuffer> bv = mk_sh(dev, 8u * 4u);
+        id<MTLBuffer> ba = mk_sh(dev, 8u * 4u);
+        id<MTLBuffer> bq = mk_sh(dev, 8u * 4u);
+        id<MTLBuffer> bao = mk_sh(dev, 8u * 4u);
+        id<MTLBuffer> bqo = mk_sh(dev, 8u * 4u);
+        id<MTLBuffer> bpo = mk_sh(dev, 8u * 4u);
+        float hv[8] = {1.0f, 1e4f, 100.0f, 1e25f, 1e25f, 0.0f, 5e-5f, 0.0f};
+        memcpy(bv.contents, hv, sizeof hv);
+        float *ap = (float *)ba.contents, *qp = (float *)bq.contents;
+        for (int i = 0; i < 8; i++) {
+            ap[i] = 1.0f;
+            qp[i] = 0.0f;
+        }
+        CHECK(bm_gpu_biomed_hemodyn_f32(
+                  cg, bbuf(bv, 0), bbuf(ba, 0), bbuf(bq, 0), bnull(), bnull(),
+                  bbuf(bao, 0), bbuf(bqo, 0), bbuf(bpo, 0), bnull(), bnull(),
+                  &hp, NULL) == BM_ERR_RANGE);
+    }
+
+    // 3. GPU PBPK vk_* == +Inf -> BM_ERR_RANGE; huge Vmax/Km -> matches CPU
+    {
+        bm_biomed_pbpk_params pp = bm_biomed_pbpk_params_default(1u, 4u, 1u);
+        id<MTLBuffer> bp = mk_sh(dev, 24u * 4u);
+        id<MTLBuffer> bd = mk_sh(dev, 4u * 4u);
+        id<MTLBuffer> bs = mk_sh(dev, 10u * 4u);
+        id<MTLBuffer> bm_buf = mk_sh(dev, 8u * 4u);
+        float pat_ovf[24] = {1.5f, 3.0f, 1e25f, 0.3f, 0.5f, 10.0f, 40.0f, 1.5f,
+                             1.2f, 0.3f, 2.0f,  1e25f, 1.0f, 1.0f,  1.0f,  1.0f,
+                             1.0f, 0.1f, 0.0f,  1.0f,  0.1f, 0.5f,  1.0f,  1.0f};
+        float dos[4] = {100.0f, 0.0f, 0.0f, 1.0f};
+        memcpy(bp.contents, pat_ovf, sizeof pat_ovf);
+        memcpy(bd.contents, dos, sizeof dos);
+        CHECK(bm_gpu_biomed_pbpk_f32(cg, bbuf(bp, 0), bbuf(bd, 0), bnull(),
+                                     bbuf(bs, 0), bbuf(bm_buf, 0), bnull(),
+                                     bnull(), &pp, NULL) == BM_ERR_RANGE);
+
+        float pat_mm[24] = {1.5f, 3.0f, 1.8f, 0.3f, 0.5f, 10.0f, 40.0f, 1.5f,
+                            1.2f, 0.3f, 2.0f, 1.5f, 1.0f, 1.0f,  1.0f,  1.0f,
+                            1.0f, 0.1f, 1e20f, 1e20f, 0.1f, 0.5f, 1.0f, 1.0f};
+        memcpy(bp.contents, pat_mm, sizeof pat_mm);
+        CHECK(bm_gpu_biomed_pbpk_f32(cg, bbuf(bp, 0), bbuf(bd, 0), bnull(),
+                                     bbuf(bs, 0), bbuf(bm_buf, 0), bnull(),
+                                     bnull(), &pp, NULL) == BM_OK);
+        float ref_st[10], ref_met[8];
+        CHECK(bm_cpu_biomed_pbpk_f32(pat_mm, dos, NULL, ref_st, ref_met, NULL,
+                                     NULL, &pp, NULL) == BM_OK);
+        CHECK(rel_l2_diff((const float *)bs.contents, ref_st, 10u) < 1e-4);
+        CHECK(rel_l2_diff((const float *)bm_buf.contents, ref_met, 8u) < 1e-4);
+    }
+
+    // 4. GPU Muscle vmax*lopt == +Inf -> BM_ERR_RANGE; tiny s_a with
+    // reserve_reg == 0 -> BM_OK (no 0/0 NaN)
+    {
+        bm_biomed_muscle_params mp = bm_biomed_muscle_params_default(1u, 2u, 1u);
+        mp.reserve_reg = 0.0f;
+        id<MTLBuffer> bmus = mk_sh(dev, 16u * 4u);
+        id<MTLBuffer> bkin = mk_sh(dev, 4u * 4u);
+        id<MTLBuffer> brm = mk_sh(dev, 2u * 4u);
+        id<MTLBuffer> btau = mk_sh(dev, 4u);
+        id<MTLBuffer> bact = mk_sh(dev, 2u * 4u);
+        id<MTLBuffer> bfrc = mk_sh(dev, 2u * 4u);
+        id<MTLBuffer> bres = mk_sh(dev, 4u);
+
+        float mus_ovf[16] = {100.0f, 1e25f, 1e25f, 0.0f, 0.5f, 1.5f, 4.0f, 0.6f,
+                             100.0f, 0.1f,  10.0f, 0.0f, 0.5f, 1.5f, 4.0f, 0.6f};
+        float kin_d[4] = {0.1f, 0.0f, 0.1f, 0.0f};
+        float rm_d[2] = {1e-25f, -1e-25f};
+        float tau_d[1] = {0.5e-25f};
+        memcpy(bmus.contents, mus_ovf, sizeof mus_ovf);
+        memcpy(bkin.contents, kin_d, sizeof kin_d);
+        memcpy(brm.contents, rm_d, sizeof rm_d);
+        memcpy(btau.contents, tau_d, sizeof tau_d);
+        CHECK(bm_gpu_biomed_muscle_f32(
+                  cg, bbuf(bmus, 0), bnull(), bbuf(bkin, 0), bbuf(brm, 0),
+                  bbuf(btau, 0), bbuf(bact, 0), bbuf(bfrc, 0), bnull(),
+                  bbuf(bres, 0), &mp, NULL) == BM_ERR_RANGE);
+
+        float mus_tiny[16] = {1.0f, 0.1f, 10.0f, 0.0f, 0.5f, 1.5f, 4.0f, 0.6f,
+                              1.0f, 0.1f, 10.0f, 0.0f, 0.5f, 1.5f, 4.0f, 0.6f};
+        memcpy(bmus.contents, mus_tiny, sizeof mus_tiny);
+        CHECK(bm_gpu_biomed_muscle_f32(
+                  cg, bbuf(bmus, 0), bnull(), bbuf(bkin, 0), bbuf(brm, 0),
+                  bbuf(btau, 0), bbuf(bact, 0), bbuf(bfrc, 0), bnull(),
+                  bbuf(bres, 0), &mp, NULL) == BM_OK);
+        float *ao = (float *)bact.contents;
+        float *ro = (float *)bres.contents;
+        CHECK(isfinite(ao[0]) && isfinite(ao[1]) && isfinite(ro[0]));
+    }
+
+    bm_gpu_biomed_free(cg);
+}
+
 int main(int argc, char **argv)
 {
     int run_hw = (argc > 1 && strcmp(argv[1], "hw") == 0);
@@ -2104,6 +2298,7 @@ int main(int argc, char **argv)
         test_muscle_proofs();
         test_bioheat_proofs();
         test_cpu_tsan_stress();
+        test_cpu_audit_hardening();
     } else {
         @autoreleasepool {
             id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
@@ -2119,6 +2314,7 @@ int main(int argc, char **argv)
                 test_hw_single_cb_encode(dev, q);
                 test_hw_hetero_splits(dev, q);
                 test_hw_tsan_stress(dev, q);
+                test_hw_audit_hardening(dev, q);
             }
         }
     }
