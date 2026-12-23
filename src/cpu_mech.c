@@ -586,7 +586,7 @@ MECH_HIDDEN void bm_mech_build_plate_mitc4(
     }
 }
 
-// Builds exact unit-E=1 8x8 Q4 plane-stress stiffness matrix (2D) for SIMP.
+// Builds exact E=1 8x8 Q4 plane-stress stiffness matrix (2D) for SIMP.
 // Nodes: 0=(0,0), 1=(1,0), 2=(1,1), 3=(0,1); DOF order: [u0,v0,u1,v1,u2,v2,u3,v3].
 MECH_HIDDEN void bm_mech_build_q4_k0(double nu, float k0_out[64])
 {
@@ -606,7 +606,7 @@ MECH_HIDDEN void bm_mech_build_q4_k0(double nu, float k0_out[64])
                 dNx[a] = 0.5 * xi_n[a] * (1.0 + et_n[a] * et);
                 dNy[a] = 0.5 * et_n[a] * (1.0 + xi_n[a] * xi);
             }
-            // Jacobian det for unit [0,1]^2 is 1/4
+            // Jacobian det for reference [0,1]^2 element is 1/4
             double w = 0.25;
             for (int a = 0; a < 4; a++) {
                 for (int b = 0; b < 4; b++) {
@@ -627,7 +627,7 @@ MECH_HIDDEN void bm_mech_build_q4_k0(double nu, float k0_out[64])
     }
 }
 
-// Builds exact unit-E=1 24x24 H8 3D hexahedral elasticity matrix for SIMP.
+// Builds exact E=1 24x24 H8 3D hexahedral elasticity matrix for SIMP.
 // Nodes: idx = iz*4 + iy*2 + ix (ix,iy,iz in {0,1}); DOF order: [u,v,w] per node.
 MECH_HIDDEN void bm_mech_build_h8_k0(double nu, float k0_out[576])
 {
@@ -912,23 +912,42 @@ static uint32_t frame3d_solve_one(
         rhs[i] *= si;
     }
 
-    // Banded Cholesky L L^T = S K S (in-place in lower band)
+    // Banded Cholesky L L^T = S K S (in-place in lower band, NEON f64 vectorized)
+    double col_rev[384];
     for (uint32_t k = 0u; k < D; k++) {
         double d = ws_K[(size_t)k * stride];
         if (!(d > 1e-13) || !isfinite(d)) return MECH_ST_RANGE;
         double lkk = sqrt(d);
+        double inv_lkk = 1.0 / lkk;
         ws_K[(size_t)k * stride] = lkk;
         uint32_t i_hi = k + bw < D ? k + bw : D - 1u;
-        for (uint32_t i = k + 1u; i <= i_hi; i++) {
-            ws_K[(size_t)i * stride + (i - k)] /= lkk;
+        uint32_t m_rem = i_hi - k;
+        for (uint32_t off = 1u; off <= m_rem; off++) {
+            double v = ws_K[(size_t)(k + off) * stride + off] * inv_lkk;
+            ws_K[(size_t)(k + off) * stride + off] = v;
+            col_rev[m_rem - off] = v;
         }
-        for (uint32_t i = k + 1u; i <= i_hi; i++) {
-            double lik = ws_K[(size_t)i * stride + (i - k)];
+        for (uint32_t off = 1u; off <= m_rem; off++) {
+            double lik = col_rev[m_rem - off];
             if (lik == 0.0) continue;
-            double *row_i = ws_K + (size_t)i * stride;
-            for (uint32_t j = k + 1u; j <= i; j++) {
-                row_i[i - j] -= lik * ws_K[(size_t)j * stride + (j - k)];
+            double *row_i = ws_K + (size_t)(k + off) * stride;
+            const double *cr = col_rev + (m_rem - off);
+            uint32_t c = 0u;
+            float64x2_t vlik = vdupq_n_f64(lik);
+            for (; c + 4u <= off; c += 4u) {
+                float64x2_t r0 = vld1q_f64(row_i + c);
+                float64x2_t r1 = vld1q_f64(row_i + c + 2u);
+                float64x2_t l0 = vld1q_f64(cr + c);
+                float64x2_t l1 = vld1q_f64(cr + c + 2u);
+                vst1q_f64(row_i + c, vfmsq_f64(r0, vlik, l0));
+                vst1q_f64(row_i + c + 2u, vfmsq_f64(r1, vlik, l1));
             }
+            for (; c + 2u <= off; c += 2u) {
+                float64x2_t r0 = vld1q_f64(row_i + c);
+                float64x2_t l0 = vld1q_f64(cr + c);
+                vst1q_f64(row_i + c, vfmsq_f64(r0, vlik, l0));
+            }
+            for (; c < off; c++) row_i[c] -= lik * cr[c];
         }
     }
 
@@ -969,7 +988,7 @@ static uint32_t frame3d_solve_one(
         }
         for (uint32_t e = 0u; e < M; e++) {
             const frame3d_elem_geo *g = &ws_geo[e];
-            double ug[12], ul[12], fl[12], Kl[12][12];
+            double ug[12], ul[12], fl[12];
             for (uint32_t k = 0u; k < 6u; k++) {
                 ug[k] = u_d[g->n0 * 6u + k];
                 ug[6u + k] = u_d[g->n1 * 6u + k];
@@ -982,13 +1001,24 @@ static uint32_t frame3d_solve_one(
                                 g->R[r * 3 + 2] * ug[o + 2];
                 }
             }
-            frame3d_kloc(g, Kl);
-            for (int r = 0; r < 12; r++) {
-                double s = 0.0;
-                for (int c = 0; c < 12; c++) s += Kl[r][c] * ul[c];
-                fl[r] = s;
-                if (eforces != NULL) {
-                    float ff = (float)s;
+            double L = g->L, L2 = L * L;
+            double z12 = 12.0 * g->cz, z6 = 6.0 * L * g->cz;
+            double z4 = (4.0 + g->phi_y) * L2 * g->cz;
+            double z2 = (2.0 - g->phi_y) * L2 * g->cz;
+            double y12 = 12.0 * g->cy, y6 = 6.0 * L * g->cy;
+            double y4 = (4.0 + g->phi_z) * L2 * g->cy;
+            double y2 = (2.0 - g->phi_z) * L2 * g->cy;
+            fl[0] = g->ka * (ul[0] - ul[6]); fl[6] = -fl[0];
+            fl[3] = g->kt * (ul[3] - ul[9]); fl[9] = -fl[3];
+            fl[1] = z12 * (ul[1] - ul[7]) + z6 * (ul[5] + ul[11]); fl[7] = -fl[1];
+            fl[5] = z6 * (ul[1] - ul[7]) + z4 * ul[5] + z2 * ul[11];
+            fl[11] = z6 * (ul[1] - ul[7]) + z2 * ul[5] + z4 * ul[11];
+            fl[2] = y12 * (ul[2] - ul[8]) - y6 * (ul[4] + ul[10]); fl[8] = -fl[2];
+            fl[4] = -y6 * (ul[2] - ul[8]) + y4 * ul[4] + y2 * ul[10];
+            fl[10] = -y6 * (ul[2] - ul[8]) + y2 * ul[4] + y4 * ul[10];
+            if (eforces != NULL) {
+                for (int r = 0; r < 12; r++) {
+                    float ff = (float)fl[r];
                     if (!isfinite(ff)) return MECH_ST_RANGE;
                     eforces[(size_t)e * 12u + (size_t)r] = ff;
                 }
@@ -2190,7 +2220,7 @@ static uint32_t seismic_solve_one(
         energy_out[3] = e3; energy_out[4] = e4;
     }
     if (it_max_out && max_it > *it_max_out) *it_max_out = max_it;
-    if (tot_out) *tot_out += (double)s0;
+    if (tot_out) *tot_out += (double)s0 + (double)s1 + (double)s2 + (double)s3;
     if (sc_out) {
         ssq_add_d(sc_out, ss_out, (double)s0);
         ssq_add_d(sc_out, ss_out, (double)s1);
