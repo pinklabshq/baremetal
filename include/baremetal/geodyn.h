@@ -174,13 +174,13 @@ typedef struct bm_geodyn_stokes_params {
     uint32_t ny;          // [4, 2048]
     uint32_t nz;          // [1, 64] (0 -> 1), nx*ny*nz <= 4194304
     uint32_t n_iters;     // V-cycle outer iterations [1, 512] (0 -> 24)
-    uint32_t pre_smooth;  // pre-smoothing sweeps [1, 8] (0 -> 2)
-    uint32_t post_smooth; // post-smoothing sweeps [1, 8] (0 -> 2)
+    uint32_t pre_smooth;  // pre-smoothing sweeps [1, 8] (0 -> 4)
+    uint32_t post_smooth; // post-smoothing sweeps [1, 8] (0 -> 4)
     float lx;             // > 0 (0 -> 1.0f)
     float ly;             // > 0 (0 -> 1.0f)
     float lz;             // > 0 (0 -> 1.0f)
-    float omega_u;        // in (0, 1.5] (0 -> 0.65f)
-    float omega_p;        // in (0, 1.5] (0 -> 0.80f)
+    float omega_u;        // in (0, 1.5] (0 -> 0.50f)
+    float omega_p;        // in (0, 1.5] (0 -> 0.50f)
     float tol;            // >= 0 (0 -> 1e-6f)
     float buoy_coeff;     // rho0 * alpha_T * g (finite, 0 = disabled)
     float t_ref;          // reference temperature for buoyancy (finite)

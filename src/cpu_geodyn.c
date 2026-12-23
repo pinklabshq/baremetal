@@ -511,13 +511,13 @@ bm_geodyn_stokes_params bm_geodyn_stokes_params_default(uint32_t nx,
     p.ny = ny;
     p.nz = nz == 0u ? 1u : nz;
     p.n_iters = n_iters == 0u ? 24u : n_iters;
-    p.pre_smooth = 2u;
-    p.post_smooth = 2u;
+    p.pre_smooth = 4u;
+    p.post_smooth = 4u;
     p.lx = 1.0f;
     p.ly = 1.0f;
     p.lz = 1.0f;
-    p.omega_u = 0.65f;
-    p.omega_p = 0.80f;
+    p.omega_u = 0.50f;
+    p.omega_p = 0.50f;
     p.tol = 1.0e-6f;
     p.buoy_coeff = 0.0f;
     p.t_ref = 0.0f;
@@ -1020,13 +1020,13 @@ static void stokes2d_mom_worker(void *vctx, uint32_t pid)
             float evB = ev[(size_t)j * (nx + 1u) + i];
             float evT = ev[(size_t)(j + 1u) * (nx + 1u) + i];
             if (j > 0u) {
-                t_xy += evB * ((uc - ux[idx - (nx + 1u)]) * ihy2 -
+                t_xy += evB * ((uc - ux[idx - (nx + 1u)]) * ihy2 +
                                (uy[crow + i] - uy[crow + (i - 1u)]) * ihxy);
             } else if (ns) {
                 t_xy += evB * (2.0f * uc * ihy2);
             }
             if (j + 1u < ny) {
-                t_xy += evT * ((uc - ux[idx + (nx + 1u)]) * ihy2 +
+                t_xy += evT * ((uc - ux[idx + (nx + 1u)]) * ihy2 -
                                (uy[crow + nx + i] - uy[crow + nx + (i - 1u)]) *
                                    ihxy);
             } else if (ns) {
@@ -1058,13 +1058,13 @@ static void stokes2d_mom_worker(void *vctx, uint32_t pid)
             float evL = ev[urow + i];
             float evR = ev[urow + i + 1u];
             if (i > 0u) {
-                t_xy += evL * ((vc - uy[idx - 1u]) * ihx2 -
+                t_xy += evL * ((vc - uy[idx - 1u]) * ihx2 +
                                (ux[urow + i] - ux[ubrow + i]) * ihxy);
             } else if (ns) {
                 t_xy += evL * (2.0f * vc * ihx2);
             }
             if (i + 1u < nx) {
-                t_xy += evR * ((vc - uy[idx + 1u]) * ihx2 +
+                t_xy += evR * ((vc - uy[idx + 1u]) * ihx2 -
                                (ux[urow + i + 1u] - ux[ubrow + i + 1u]) * ihxy);
             } else if (ns) {
                 t_xy += evR * (2.0f * vc * ihx2);
@@ -1274,7 +1274,7 @@ static void stokes2d_vcycle(stokes_level *levels, uint32_t n_lv, uint32_t l,
                             int noslip, uint32_t threads)
 {
     if (l + 1u == n_lv) {
-        stokes2d_smooth(&levels[l], 40u, wu, wp, noslip, 1u);
+        stokes2d_smooth(&levels[l], 64u, wu, wp, noslip, 1u);
         return;
     }
     stokes2d_smooth(&levels[l], pre, wu, wp, noslip, threads);
@@ -1393,22 +1393,22 @@ static void stokes3d_solve(const float *eta, const float *fx_c,
                     float res = (2.0f * eR * (uc - ux[idx + 1u]) +
                                  2.0f * eL * (uc - ux[idx - 1u])) * ihx2;
                     if (j > 0u) {
-                        res += eavg * ((uc - ux[idx - (nx + 1u)]) * ihy2 -
+                        res += eavg * ((uc - ux[idx - (nx + 1u)]) * ihy2 +
                                        (uy[((size_t)k * (ny + 1u) + j) * nx + i] -
                                         uy[((size_t)k * (ny + 1u) + j) * nx + (i - 1u)]) * ihxy);
                     } else if (noslip) res += eavg * (2.0f * uc * ihy2);
                     if (j + 1u < ny) {
-                        res += eavg * ((uc - ux[idx + (nx + 1u)]) * ihy2 +
+                        res += eavg * ((uc - ux[idx + (nx + 1u)]) * ihy2 -
                                        (uy[((size_t)k * (ny + 1u) + j + 1u) * nx + i] -
                                         uy[((size_t)k * (ny + 1u) + j + 1u) * nx + (i - 1u)]) * ihxy);
                     } else if (noslip) res += eavg * (2.0f * uc * ihy2);
                     if (k > 0u) {
-                        res += eavg * ((uc - ux[idx - (size_t)ny * (nx + 1u)]) * ihz2 -
+                        res += eavg * ((uc - ux[idx - (size_t)ny * (nx + 1u)]) * ihz2 +
                                        (uz[((size_t)k * ny + j) * nx + i] -
                                         uz[((size_t)k * ny + j) * nx + (i - 1u)]) * ihxz);
                     } else if (noslip) res += eavg * (2.0f * uc * ihz2);
                     if (k + 1u < nz) {
-                        res += eavg * ((uc - ux[idx + (size_t)ny * (nx + 1u)]) * ihz2 +
+                        res += eavg * ((uc - ux[idx + (size_t)ny * (nx + 1u)]) * ihz2 -
                                        (uz[((size_t)(k + 1u) * ny + j) * nx + i] -
                                         uz[((size_t)(k + 1u) * ny + j) * nx + (i - 1u)]) * ihxz);
                     } else if (noslip) res += eavg * (2.0f * uc * ihz2);
@@ -1430,22 +1430,22 @@ static void stokes3d_solve(const float *eta, const float *fx_c,
                     float res = (2.0f * eT * (vc - uy[idx + nx]) +
                                  2.0f * eB * (vc - uy[idx - nx])) * ihy2;
                     if (i > 0u) {
-                        res += eavg * ((vc - uy[idx - 1u]) * ihx2 -
+                        res += eavg * ((vc - uy[idx - 1u]) * ihx2 +
                                        (ux[((size_t)k * ny + j) * (nx + 1u) + i] -
                                         ux[((size_t)k * ny + j - 1u) * (nx + 1u) + i]) * ihxy);
                     } else if (noslip) res += eavg * (2.0f * vc * ihx2);
                     if (i + 1u < nx) {
-                        res += eavg * ((vc - uy[idx + 1u]) * ihx2 +
+                        res += eavg * ((vc - uy[idx + 1u]) * ihx2 -
                                        (ux[((size_t)k * ny + j) * (nx + 1u) + i + 1u] -
                                         ux[((size_t)k * ny + j - 1u) * (nx + 1u) + i + 1u]) * ihxy);
                     } else if (noslip) res += eavg * (2.0f * vc * ihx2);
                     if (k > 0u) {
-                        res += eavg * ((vc - uy[idx - (size_t)(ny + 1u) * nx]) * ihz2 -
+                        res += eavg * ((vc - uy[idx - (size_t)(ny + 1u) * nx]) * ihz2 +
                                        (uz[((size_t)k * ny + j) * nx + i] -
                                         uz[((size_t)k * ny + j - 1u) * nx + i]) * ihyz);
                     } else if (noslip) res += eavg * (2.0f * vc * ihz2);
                     if (k + 1u < nz) {
-                        res += eavg * ((vc - uy[idx + (size_t)(ny + 1u) * nx]) * ihz2 +
+                        res += eavg * ((vc - uy[idx + (size_t)(ny + 1u) * nx]) * ihz2 -
                                        (uz[((size_t)(k + 1u) * ny + j) * nx + i] -
                                         uz[((size_t)(k + 1u) * ny + j - 1u) * nx + i]) * ihyz);
                     } else if (noslip) res += eavg * (2.0f * vc * ihz2);
@@ -1467,22 +1467,22 @@ static void stokes3d_solve(const float *eta, const float *fx_c,
                     float res = (2.0f * eK * (wc - uz[idx + (size_t)ny * nx]) +
                                  2.0f * eF * (wc - uz[idx - (size_t)ny * nx])) * ihz2;
                     if (i > 0u) {
-                        res += eavg * ((wc - uz[idx - 1u]) * ihx2 -
+                        res += eavg * ((wc - uz[idx - 1u]) * ihx2 +
                                        (ux[((size_t)k * ny + j) * (nx + 1u) + i] -
                                         ux[((size_t)(k - 1u) * ny + j) * (nx + 1u) + i]) * ihxz);
                     } else if (noslip) res += eavg * (2.0f * wc * ihx2);
                     if (i + 1u < nx) {
-                        res += eavg * ((wc - uz[idx + 1u]) * ihx2 +
+                        res += eavg * ((wc - uz[idx + 1u]) * ihx2 -
                                        (ux[((size_t)k * ny + j) * (nx + 1u) + i + 1u] -
                                         ux[((size_t)(k - 1u) * ny + j) * (nx + 1u) + i + 1u]) * ihxz);
                     } else if (noslip) res += eavg * (2.0f * wc * ihx2);
                     if (j > 0u) {
-                        res += eavg * ((wc - uz[idx - nx]) * ihy2 -
+                        res += eavg * ((wc - uz[idx - nx]) * ihy2 +
                                        (uy[((size_t)k * (ny + 1u) + j) * nx + i] -
                                         uy[((size_t)(k - 1u) * (ny + 1u) + j) * nx + i]) * ihyz);
                     } else if (noslip) res += eavg * (2.0f * wc * ihy2);
                     if (j + 1u < ny) {
-                        res += eavg * ((wc - uz[idx + nx]) * ihy2 +
+                        res += eavg * ((wc - uz[idx + nx]) * ihy2 -
                                        (uy[((size_t)k * (ny + 1u) + j + 1u) * nx + i] -
                                         uy[((size_t)(k - 1u) * (ny + 1u) + j + 1u) * nx + i]) * ihyz);
                     } else if (noslip) res += eavg * (2.0f * wc * ihy2);
@@ -1574,14 +1574,14 @@ bm_status bm_cpu_geodyn_stokes_f32(const float *eta_in, const float *fx_in,
     if (vflags != 0u) return flags_to_status(vflags);
 
     const uint32_t nit = params->n_iters == 0u ? 24u : params->n_iters;
-    const uint32_t pre = params->pre_smooth == 0u ? 2u : params->pre_smooth;
-    const uint32_t post = params->post_smooth == 0u ? 2u : params->post_smooth;
+    const uint32_t pre = params->pre_smooth == 0u ? 4u : params->pre_smooth;
+    const uint32_t post = params->post_smooth == 0u ? 4u : params->post_smooth;
     const float lx = params->lx == 0.0f ? 1.0f : params->lx;
     const float ly = params->ly == 0.0f ? 1.0f : params->ly;
     const float lz = params->lz == 0.0f ? 1.0f : params->lz;
     const float hx = lx / (float)nx, hy = ly / (float)ny, hz = lz / (float)nz;
-    const float wu = params->omega_u == 0.0f ? 0.65f : params->omega_u;
-    const float wp = params->omega_p == 0.0f ? 0.80f : params->omega_p;
+    const float wu = params->omega_u == 0.0f ? 0.50f : params->omega_u;
+    const float wp = params->omega_p == 0.0f ? 0.50f : params->omega_p;
     const int noslip = (params->flags & BM_GEODYN_STOKES_FLAG_NOSLIP) != 0u;
 
     memset(ux_out, 0, n_ux * sizeof(float));
