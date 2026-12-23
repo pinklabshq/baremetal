@@ -118,5 +118,6 @@
 #include <baremetal/pgm.h>
 #include <baremetal/porous.h>
 #include <baremetal/semi.h>
+#include <baremetal/acoustics.h>
 
 #endif
