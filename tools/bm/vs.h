@@ -1174,4 +1174,17 @@ bm_status vs_nuclear_prepare(const vs_request *request, vs_pair *pair,
 // cblas / vForce), and zero-malloc 10-core GCD baselines.
 bm_status vs_aero_prepare(const vs_request *request, vs_pair *pair,
                           char *message, size_t message_size);
+
+// Whole-machine baremetal numerical relativity and gravitational-wave
+// astrophysics cases (HETERO Kerr black-hole null geodesic ray-tracing &
+// Novikov-Thorne disk imaging, single-CB 3D 3+1 BSSNOK vacuum evolution +
+// constraints, HETERO batched 3.5PN TaylorT4 binary inspiral waveform bank,
+// single-CB batched LIGO FFT matched-filter SNR + Allen chi^2 veto, HETERO
+// batched TOV neutron-star structure + tidal Love k_2 / Lambda EOS sweep, and
+// single-CB 2D Valencia GRHD HLLE + bracketed Newton C2P) raced against Apple
+// MPSGraph (exL1/exL0/L1/L0 + .ev), Accelerate (vDSP / vForce), and
+// zero-malloc 10-core GCD baselines.
+bm_status vs_gr_prepare(const vs_request *request, vs_pair *pair,
+                        char *message, size_t message_size);
+
 #endif

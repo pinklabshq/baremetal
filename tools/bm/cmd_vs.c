@@ -730,6 +730,12 @@ typedef struct vs_case {
 #define AERO_LL_SIZES "2048x64 4096x64 2048x128 4096x128"
 #define AERO_BEMT_SIZES "16384x64 32768x64 32768x128 65536x128"
 #define AERO_FLUTTER_SIZES "4096x8 8192x8 4096x16 8192x16"
+#define GR_KERR_RAY_SIZES "65536x256 131072x256 262144x256 524288x256"
+#define GR_BSSN_SIZES "32x32x32x8 48x48x48x8 64x64x32x8 64x64x64x8"
+#define GR_PN_WAVEFORM_SIZES "2048x1024 4096x1024 4096x2048 8192x2048"
+#define GR_MATCHED_FILTER_SIZES "512x4096 1024x4096 2048x4096 1024x8192"
+#define GR_TOV_SIZES "16384x256 32768x256 32768x512 65536x512"
+#define GR_HYDRO_SIZES "128x128x32 256x256x32 512x256x32 512x512x16"
 
 // One line per case. A case on another device brings its own prepare.
 static const vs_case cases[] = {
@@ -4344,6 +4350,41 @@ static const vs_case cases[] = {
      "zero-malloc 10-core GCD Theodorsen p-k flutter",
      "bm_gpu_aero_flutter_pk_f32 (HETERO Metal QR+Newton + 10-core NEON p-k)",
      AERO_FLUTTER_SIZES, "512x4", vs_aero_prepare},
+    // Whole-machine baremetal numerical relativity & gravitational-wave
+    // astrophysics cases: Kerr black-hole null geodesics & Novikov-Thorne disk,
+    // 3D 3+1 BSSNOK vacuum evolution + constraints, 3.5PN TaylorT4 waveform
+    // bank, LIGO FFT matched-filter SNR + Allen chi^2, TOV neutron-star EOS +
+    // tidal Love k_2 / Lambda, and 2D Valencia GRHD HLLE + bracketed C2P.
+    {"gr.hetero.kerr_ray.f32",
+     "fastest passing of Apple MPSGraph (exL1/exL0/L1/L0 + .ev), Accelerate "
+     "vForce + 10-core GCD, and zero-malloc 10-core GCD",
+     "bm_gpu_gr_kerr_ray_f32 (HETERO Metal + 10-core NEON Kerr geodesics)",
+     GR_KERR_RAY_SIZES, "16384x64", vs_gr_prepare},
+    {"gpu.gr.bssn.f32",
+     "fastest passing of Apple MPSGraph (exL1/exL0/L1/L0 + .ev), Accelerate "
+     "vDSP + 10-core GCD, and zero-malloc 10-core GCD",
+     "bm_gpu_gr_bssn_f32 (single-CB 3D 3+1 BSSNOK RK4 + constraints Metal)",
+     GR_BSSN_SIZES, "16x16x16x4", vs_gr_prepare},
+    {"gr.hetero.pn_waveform.f32",
+     "fastest passing of Accelerate vForce + 10-core GCD and zero-malloc "
+     "10-core GCD 3.5PN TaylorT4 bank",
+     "bm_gpu_gr_pn_waveform_f32 (HETERO Metal + 10-core NEON 3.5PN TaylorT4)",
+     GR_PN_WAVEFORM_SIZES, "256x256", vs_gr_prepare},
+    {"gpu.gr.matched_filter.f32",
+     "fastest passing of Apple MPSGraph FFT (exL1/exL0/L1/L0 + .ev), "
+     "Accelerate vDSP FFT + 10-core GCD, and zero-malloc 10-core GCD",
+     "bm_gpu_gr_matched_filter_f32 (persistent TG-SRAM Stockham SNR + chi^2)",
+     GR_MATCHED_FILTER_SIZES, "64x1024", vs_gr_prepare},
+    {"gr.hetero.tov.f32",
+     "fastest passing of Accelerate vForce + 10-core GCD and zero-malloc "
+     "10-core GCD TOV + tidal Love EOS sweep",
+     "bm_gpu_gr_tov_f32 (HETERO Metal df2 + 10-core NEON TOV + k_2/Lambda)",
+     GR_TOV_SIZES, "2048x128", vs_gr_prepare},
+    {"gpu.gr.hydro.f32",
+     "fastest passing of Apple MPSGraph (exL1/exL0/L1/L0 + .ev), Accelerate "
+     "vForce + 10-core GCD, and zero-malloc 10-core GCD",
+     "bm_gpu_gr_hydro_f32 (single-CB TG-tiled Valencia GRHD HLLE + df2 C2P)",
+     GR_HYDRO_SIZES, "64x64x8", vs_gr_prepare},
 };
 
 #define CASE_COUNT (sizeof cases / sizeof cases[0])
