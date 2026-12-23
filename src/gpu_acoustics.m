@@ -386,7 +386,7 @@ static NSString *ac_msl_part1(void)
         "    atomic_uint status_flags;\n"
         "    atomic_uint max_iters;\n"
         "    atomic_uint counts[4];\n"
-        "    uint aux_u0;\n"
+        "    atomic_uint aux_u0;\n"
         "    uint aux_u1;\n"
         "    float total;\n"
         "    float aux;\n"
@@ -869,6 +869,16 @@ static NSString *ac_msl_part1(void)
         "    }\n"
         "    if (bad) ac_set_flag(st, AC_ST_NONFINITE);\n"
         "}\n"
+        "static inline void ac_atomic_add_f32(device atomic_uint *addr, float v) {\n"
+        "    if (v == 0.0f) return;\n"
+        "    uint cur = atomic_load_explicit(addr, memory_order_relaxed);\n"
+        "    for (;;) {\n"
+        "        float nxt = as_type<float>(cur) + v;\n"
+        "        if (atomic_compare_exchange_weak_explicit(\n"
+        "                addr, &cur, as_type<uint>(nxt),\n"
+        "                memory_order_relaxed, memory_order_relaxed)) break;\n"
+        "    }\n"
+        "}\n"
         "kernel void ac_reduce_stats(device const float *arr [[buffer(0)]],\n"
         "                            device AcStat *st [[buffer(1)]],\n"
         "                            constant uint &n [[buffer(2)]],\n"
@@ -883,7 +893,7 @@ static NSString *ac_msl_part1(void)
         "    float pk = 0.0f, tot = 0.0f;\n"
         "    uint nf = 0u;\n"
         "    for (uint i = tid; i < n; i += 256u) {\n"
-        "        float v = arr[i];\n"
+        "        float v = (mode == 2u) ? arr[8u * i + 7u] : arr[i];\n"
         "        if (!isfinite(v)) { nf = 1u; } else {\n"
         "            float av = fabs(v);\n"
         "            if (av > pk) pk = av;\n"
@@ -910,8 +920,53 @@ static NSString *ac_msl_part1(void)
         "            st->peak = s_pk[0];\n"
         "            st->ssq.sc = s_ssq[0].x;\n"
         "            st->ssq.ss = s_ssq[0].y;\n"
+        "            if (mode == 2u) {\n"
+        "                st->aux = float(atomic_load_explicit(&st->aux_u0, memory_order_relaxed));\n"
+        "            }\n"
         "        }\n"
         "    }\n"
+        "}\n"
+        "kernel void ac_reduce_aux(device const float *arr [[buffer(0)]],\n"
+        "                          device AcStat *st [[buffer(1)]],\n"
+        "                          constant uint &n [[buffer(2)]],\n"
+        "                          constant uint &mode [[buffer(3)]],\n"
+        "                          constant float &scale [[buffer(4)]],\n"
+        "                          uint tid [[thread_index_in_threadgroup]]) {\n"
+        "    if (ac_has_err(st)) return;\n"
+        "    if (mode == 5u) {\n"
+        "        if (tid == 0u) {\n"
+        "            st->aux = as_type<float>(atomic_load_explicit(&st->aux_u0, memory_order_relaxed));\n"
+        "        }\n"
+        "        return;\n"
+        "    }\n"
+        "    threadgroup float s_aux[256];\n"
+        "    float acc = 0.0f;\n"
+        "    for (uint i = tid; i < n; i += 256u) {\n"
+        "        if (mode == 0u) {\n"
+        "            float v = arr[i];\n"
+        "            if (v > acc) acc = v;\n"
+        "        } else if (mode == 1u) {\n"
+        "            acc += arr[i];\n"
+        "        } else if (mode == 2u) {\n"
+        "            acc += arr[4u * i];\n"
+        "        } else if (mode == 3u) {\n"
+        "            float v = arr[i];\n"
+        "            acc = fma(v, v, acc);\n"
+        "        } else if (mode == 4u) {\n"
+        "            float vr = arr[2u * i], vi = arr[2u * i + 1u];\n"
+        "            acc += fma(vr, vr, vi * vi) * scale;\n"
+        "        }\n"
+        "    }\n"
+        "    s_aux[tid] = acc;\n"
+        "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "    for (uint off = 128u; off > 0u; off >>= 1u) {\n"
+        "        if (tid < off) {\n"
+        "            if (mode == 0u) s_aux[tid] = max(s_aux[tid], s_aux[tid + off]);\n"
+        "            else s_aux[tid] += s_aux[tid + off];\n"
+        "        }\n"
+        "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "    }\n"
+        "    if (tid == 0u) st->aux = s_aux[0];\n"
         "}\n"
         "kernel void ac_write_summary(device AcStat *st [[buffer(0)]],\n"
         "                             device uint *summary [[buffer(1)]],\n"
@@ -1877,6 +1932,7 @@ static NSString *ac_msl_part3(void)
         "    ulong rf_b_off = ulong(b) * ulong(M) * ulong(S);\n"
         "    ulong out_off = (ulong(b) * ulong(p.nx) + ix) * ulong(nz);\n"
         "    bool bad = false;\n"
+        "    float local_cf = 0.0f;\n"
         "\n"
         "    for (uint iz = tid; iz < nz; iz += T) {\n"
         "        float zp = grid_z[iz];\n"
@@ -1891,7 +1947,7 @@ static NSString *ac_msl_part3(void)
         "                       ? ac_sqrt_exact(fma(tdx, tdx, tdz * tdz))\n"
         "                       : ac_hypot_safe(tdx, tdz);\n"
         "        }\n"
-        "        float half_ap = (p.f_number > 0.0f) ? (fabs(zp) / (2.0f * p.f_number)) : 0.0f;\n"
+        "        float half_ap = (p.f_number > 0.0f) ? ((0.5f * fabs(zp)) / p.f_number) : 0.0f;\n"
         "        float sum_w = 0.0f, sum_wv = 0.0f;\n"
         "        float y_max = 0.0f, q_sum = 0.0f, q_sq = 0.0f;\n"
         "        uint m_act = 0u;\n"
@@ -1953,6 +2009,7 @@ static NSString *ac_msl_part3(void)
         "        if (!isfinite(rf_val)) bad = true;\n"
         "        rf_out[out_off + iz] = rf_val;\n"
         "        if (do_cf_out) cf_out[out_off + iz] = cf;\n"
+        "        if (p.want_stats != 0u && !do_cf_out) local_cf += cf;\n"
         "        if (do_hilb) {\n"
         "            if (nz == 1u) {\n"
         "                float ev = fabs(rf_val);\n"
@@ -1960,12 +2017,17 @@ static NSString *ac_msl_part3(void)
         "                if (do_bm) {\n"
         "                    float ratio = ev / p.ref_amp;\n"
         "                    float db = (ratio > 0.0f) ? (20.0f * log10(ratio)) : p.db_floor;\n"
-        "                    bmode_out[out_off] = (db < p.db_floor) ? p.db_floor : db;\n"
+        "                    if (!isfinite(db)) { bad = true; }\n"
+        "                    else bmode_out[out_off] = (db < p.db_floor) ? p.db_floor : db;\n"
         "                }\n"
         "            } else {\n"
         "                sm_h[swz16(iz)] = float2(rf_val, 0.0f);\n"
         "            }\n"
         "        }\n"
+        "    }\n"
+        "    if (p.want_stats != 0u && !do_cf_out) {\n"
+        "        float sg_cf = simd_sum(local_cf);\n"
+        "        if (simd_is_first() && sg_cf != 0.0f) ac_atomic_add_f32(&st->aux_u0, sg_cf);\n"
         "    }\n"
         "    if (bad) ac_set_flag(st, AC_ST_NONFINITE);\n"
         "\n"
@@ -1992,6 +2054,7 @@ static NSString *ac_msl_part3(void)
         "            if (do_bm) {\n"
         "                float ratio = ev / p.ref_amp;\n"
         "                float db = (ratio > 0.0f) ? (20.0f * log10(ratio)) : p.db_floor;\n"
+        "                if (!isfinite(db)) { hbad = true; continue; }\n"
         "                bmode_out[out_off + iz] = (db < p.db_floor) ? p.db_floor : db;\n"
         "            }\n"
         "        }\n"
@@ -2111,7 +2174,7 @@ static NSString *ac_msl_part3(void)
         "    float bx = max(mx, p.room[0] - mx) + float(p.ism_order) * p.room[0];\n"
         "    float by = max(my, p.room[1] - my) + float(p.ism_order) * p.room[1];\n"
         "    float bz = max(mz, p.room[2] - mz) + float(p.ism_order) * p.room[2];\n"
-        "    float max_tau_mic = sqrt(bx * bx + by * by + bz * bz) * fs_over_c + H_f + 2.0f;\n"
+        "    float max_tau_mic = ac_norm3_safe(bx, by, bz) * fs_over_c + H_f + 2.0f;\n"
         "\n"
         "    if (float(t0) <= max_tau_mic)\n"
         "    for (uint base = 0u; base < p.n_imgs; base += 256u) {\n"
@@ -2145,7 +2208,7 @@ static NSString *ac_msl_part3(void)
         "                            float n0 = floor(tau_df.x);\n"
         "                            float f = (tau_df.x - n0) + tau_df.y;\n"
         "                            if (f < 0.0f) { n0 -= 1.0f; f += 1.0f; }\n"
-        "                            else if (f >= 1.0f) { n0 += 1.0f; f -= 1.0f; }\n"
+        "                            if (f >= 1.0f) { n0 += 1.0f; f -= 1.0f; }\n"
         "                            act_img[pos] = float4(n0, f, (im.w * AC_INV_FOUR_PI) / d_df.x, -sin(AC_PI * f));\n"
         "                        }\n"
         "                    }\n"
@@ -2312,8 +2375,10 @@ static NSString *ac_msl_part3(void)
         "    float e_tot = tot.x + tot.y;\n"
         "\n"
         "    // 3. Exact backward walk within chunk [c_lo..c_hi) -> exact non-increasing edc\n"
-        "    uint n50 = min(T, t_peak + uint(floor(0.050f * p.fs)));\n"
-        "    uint n80 = min(T, t_peak + uint(floor(0.080f * p.fs)));\n"
+        "    float f50 = floor(0.050f * p.fs);\n"
+        "    float f80 = floor(0.080f * p.fs);\n"
+        "    uint n50 = (f50 >= float(T - t_peak)) ? T : (t_peak + uint(f50));\n"
+        "    uint n80 = (f80 >= float(T - t_peak)) ? T : (t_peak + uint(f80));\n"
         "    float2 run = suf;\n"
         "    float2 e_pt = float2(0.0f), e_50 = float2(0.0f), e_80 = float2(0.0f);\n"
         "    for (int t = int(c_hi) - 1; t >= int(c_lo); t--) {\n"
@@ -2596,7 +2661,12 @@ static NSString *ac_msl_part4(void)
         "            bo += dim * dim;\n"
         "        }\n"
         "    }\n"
-        "    if (bad) { ac_set_flag(st, AC_ST_NONFINITE); return; }\n"
+        "    if (bad) atomic_fetch_or_explicit(&tg_bad, 1u, memory_order_relaxed);\n"
+        "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "    if (atomic_load_explicit(&tg_bad, memory_order_relaxed) != 0u) {\n"
+        "        if (tid == 0u) ac_set_flag(st, AC_ST_NONFINITE);\n"
+        "        return;\n"
+        "    }\n"
         "    // Pre-compose W_dec[M_spk, K] = decode_mat[M_spk, C] @ W_rot[C, K] right below W_rot\n"
         "    if (do_spk) {\n"
         "        threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);\n"
@@ -2677,6 +2747,8 @@ static NSString *ac_msl_part4(void)
         "\n"
         "    bool fast_k = ((K & 15u) == 0u) && ((p.mask & 16u) != 0u) && ((S & 3u) == 0u) && (s0 + 64u <= S);\n"
         "    bool bad = false;\n"
+        "    threadgroup atomic_uint tg_bad;\n"
+        "    if (tid == 0u) atomic_store_explicit(&tg_bad, 0u, memory_order_relaxed);\n"
         "\n"
         "    if (fast_k) {\n"
         "        // Precompute float4 load addresses (384 A-vecs -> 2/thread; 256 B-vecs -> 1-2/thread)\n"
@@ -2790,7 +2862,12 @@ static NSString *ac_msl_part4(void)
         "            threadgroup_barrier(mem_flags::mem_threadgroup);\n"
         "        }\n"
         "    }\n"
-        "    if (bad) { ac_set_flag(st, AC_ST_NONFINITE); return; }\n"
+        "    if (bad) atomic_fetch_or_explicit(&tg_bad, 1u, memory_order_relaxed);\n"
+        "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "    if (atomic_load_explicit(&tg_bad, memory_order_relaxed) != 0u) {\n"
+        "        if (tid == 0u) ac_set_flag(st, AC_ST_NONFINITE);\n"
+        "        return;\n"
+        "    }\n"
         "\n"
         "    // Reused-SRAM C_BAND coalesced float4 epilogue (zero uncoalesced 32B device writes!)\n"
         "    threadgroup float *cblk = (threadgroup float *)sm_buf; // [32][68]\n"
@@ -2799,7 +2876,7 @@ static NSString *ac_msl_part4(void)
         "    bool spk_al16 = ((p.mask & 64u) != 0u);\n"
         "    for (uint h = 0u; h < 3u; h++) {\n"
         "        if (h * 32u >= r_tile) break;\n"
-        "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "        if (h > 0u) threadgroup_barrier(mem_flags::mem_threadgroup);\n"
         "        if (sg_row == h) {\n"
         "            simdgroup_store(s00, cblk + 0u * 68u + sg_c + 0u, 68u);\n"
         "            simdgroup_store(s01, cblk + 0u * 68u + sg_c + 8u, 68u);\n"
@@ -3114,6 +3191,7 @@ static NSString *ac_msl_part5(void)
         "                            : ((ac_hypot_safe(vo.x, vo.y) > 1e-20f)\n"
         "                                   ? (r_db - 20.0f * log10(ac_hypot_safe(vo.x, vo.y)))\n"
         "                                   : (r_db + 400.0f));\n"
+        "            if (!isfinite(tle) || !isfinite(tlo)) bad = true;\n"
         "            if (tl_al2) {\n"
         "                *(device float2 *)(tl_row + 2u * k) = float2(tle, tlo);\n"
         "            } else {\n"
@@ -3132,6 +3210,14 @@ static NSString *ac_msl_part5(void)
         "            po_f[2u * je] = pe[e].x; po_f[2u * je + 1u] = pe[e].y;\n"
         "            po_f[2u * jo] = po[e].x; po_f[2u * jo + 1u] = po[e].y;\n"
         "        }\n"
+        "    } else if (p.want_stats != 0u) {\n"
+        "        float e_loc = 0.0f;\n"
+        "        for (uint e = 0u; e < pairs_per_t; e++) {\n"
+        "            e_loc += (fma(pe[e].x, pe[e].x, pe[e].y * pe[e].y) +\n"
+        "                      fma(po[e].x, po[e].x, po[e].y * po[e].y)) * p.dz;\n"
+        "        }\n"
+        "        float sg_e = simd_sum(e_loc);\n"
+        "        if (simd_is_first() && sg_e != 0.0f) ac_atomic_add_f32(&st->aux_u0, sg_e);\n"
         "    }\n"
         "}\n"
         "\n"
@@ -3214,25 +3300,25 @@ static NSString *ac_msl_part5(void)
         "    float c1, dc1, d2c1;\n"
         "    eval_spl_g(coef4, segs, dz, z_max, z, c1, dc1, d2c1);\n"
         "    float k1x = c1 * xi_x, k1y = c1 * xi_y, k1z = c1 * xi_z;\n"
-        "    float k1xz = -dc1 / (c1 * c1);\n"
+        "    float k1xz = (-dc1 / c1) / c1;\n"
         "    float k1q = c1 * p_dyn, k1p = -(d2c1 * xi_h2) * q, k1t = 1.0f / c1;\n"
         "\n"
         "    float c2, dc2, d2c2;\n"
         "    eval_spl_g(coef4, segs, dz, z_max, z + 0.5f * h * k1z, c2, dc2, d2c2);\n"
         "    float k2x = c2 * xi_x, k2y = c2 * xi_y, k2z = c2 * (xi_z + 0.5f * h * k1xz);\n"
-        "    float k2xz = -dc2 / (c2 * c2);\n"
+        "    float k2xz = (-dc2 / c2) / c2;\n"
         "    float k2q = c2 * (p_dyn + 0.5f * h * k1p), k2p = -(d2c2 * xi_h2) * (q + 0.5f * h * k1q), k2t = 1.0f / c2;\n"
         "\n"
         "    float c3, dc3, d2c3;\n"
         "    eval_spl_g(coef4, segs, dz, z_max, z + 0.5f * h * k2z, c3, dc3, d2c3);\n"
         "    float k3x = c3 * xi_x, k3y = c3 * xi_y, k3z = c3 * (xi_z + 0.5f * h * k2xz);\n"
-        "    float k3xz = -dc3 / (c3 * c3);\n"
+        "    float k3xz = (-dc3 / c3) / c3;\n"
         "    float k3q = c3 * (p_dyn + 0.5f * h * k2p), k3p = -(d2c3 * xi_h2) * (q + 0.5f * h * k2q), k3t = 1.0f / c3;\n"
         "\n"
         "    float c4, dc4, d2c4;\n"
         "    eval_spl_g(coef4, segs, dz, z_max, z + h * k3z, c4, dc4, d2c4);\n"
         "    float k4x = c4 * xi_x, k4y = c4 * xi_y, k4z = c4 * (xi_z + h * k3xz);\n"
-        "    float k4xz = -dc4 / (c4 * c4);\n"
+        "    float k4xz = (-dc4 / c4) / c4;\n"
         "    float k4q = c4 * (p_dyn + h * k3p), k4p = -(d2c4 * xi_h2) * (q + h * k3q), k4t = 1.0f / c4;\n"
         "\n"
         "    const float h6 = h * (1.0f / 6.0f);\n"
@@ -3325,7 +3411,7 @@ static NSString *ac_msl_part5(void)
         "    float q_eff = max(fabs(q), p.q_min);\n"
         "    float r_eff = max(r_horiz, p.q_min);\n"
         "    float cos_eff = max(fabs(cth), 1e-6f);\n"
-        "    float spread = sqrt((c_end * cos_eff) / (r_eff * c0 * q_eff));\n"
+        "    float spread = sqrt(c_end / c0) * sqrt(cos_eff / r_eff) / sqrt(q_eff);\n"
         "    float att = (p.vol_atten > 0.0f) ? exp(-p.vol_atten * s_tot) : 1.0f;\n"
         "    float amp = refl_amp * att * spread;\n"
         "    float tl_db = (amp > 1e-20f) ? (-20.0f * log10(amp)) : 400.0f;\n"
@@ -3342,6 +3428,9 @@ static NSString *ac_msl_part5(void)
         "        bounces[2u * i + 0u] = n_surf;\n"
         "        bounces[2u * i + 1u] = n_bot;\n"
         "    }\n"
+        "    if (p.want_stats != 0u && (n_surf + n_bot) != 0u) {\n"
+        "        atomic_fetch_add_explicit(&st->aux_u0, n_surf + n_bot, memory_order_relaxed);\n"
+        "    }\n"
         "}\n";
     return [NSString stringWithUTF8String:s];
 }
@@ -3354,6 +3443,7 @@ enum {
     K_ZERO_U32 = 0,
     K_CHECK_FINITE,
     K_REDUCE_STATS,
+    K_REDUCE_AUX,
     K_WRITE_SUMMARY,
     K_KW_VAL_MED,
     K_KW_INIT_BATCH,
@@ -3391,6 +3481,7 @@ static const char *const k_ac_names[K_COUNT] = {
     "ac_zero_u32",
     "ac_check_finite",
     "ac_reduce_stats",
+    "ac_reduce_aux",
     "ac_write_summary",
     "kw_validate_medium",
     "kw_init_batch",
@@ -4720,6 +4811,20 @@ static bm_status kwave_encode_core(
         [enc setBytes:&rmode length:sizeof rmode atIndex:3];
         [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1)
             threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        if (p_max_out.buf != NULL) {
+            uint32_t amode = 0u;
+            float asc = 1.0f;
+            bm_acoustics_buf pmsub = {p_max_out.buf,
+                                      p_max_out.off + (size_t)b0 * sz_n};
+            [enc setComputePipelineState:ctx->cache->pso[K_REDUCE_AUX]];
+            bind_buf_or_dummy(enc, pmsub, dummy, 0);
+            [enc setBuffer:st_buf offset:0u atIndex:1];
+            [enc setBytes:&n_el length:sizeof n_el atIndex:2];
+            [enc setBytes:&amode length:sizeof amode atIndex:3];
+            [enc setBytes:&asc length:sizeof asc atIndex:4];
+            [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        }
     }
     if (summary.buf != NULL) {
         uint32_t hs = 1u;
@@ -5159,6 +5264,21 @@ static bm_status bf_encode_core(
         [enc setBytes:&rmode length:sizeof rmode atIndex:3];
         [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1)
             threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        uint32_t amode = cf_out.buf != NULL ? 1u : 5u;
+        uint32_t an = cf_out.buf != NULL ? n_el : 0u;
+        float asc = 1.0f;
+        bm_acoustics_buf csub = {
+            cf_out.buf,
+            cf_out.buf != NULL ? (cf_out.off + (size_t)b0 * npix * sizeof(float))
+                               : 0u};
+        [enc setComputePipelineState:ctx->cache->pso[K_REDUCE_AUX]];
+        bind_buf_or_dummy(enc, csub, dummy, 0);
+        [enc setBuffer:st_buf offset:0u atIndex:1];
+        [enc setBytes:&an length:sizeof an atIndex:2];
+        [enc setBytes:&amode length:sizeof amode atIndex:3];
+        [enc setBytes:&asc length:sizeof asc atIndex:4];
+        [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     }
     if (summary.buf != NULL) {
         uint32_t hs = 1u;
@@ -5358,7 +5478,8 @@ bm_status bm_gpu_acoustics_ultrasound_bf_f32(
         info->counts[2] = params->nz_img;
         info->counts[3] = params->n_elements;
         info->total_value = (double)hs.total + ctot;
-        info->aux_value = (double)hs.aux + caux;
+        info->aux_value =
+            ((double)hs.aux + caux) / (double)((size_t)B * (size_t)npix);
         info->output_rms =
             merge_ssq_rms(hs.ssq.sc, hs.ssq.ss, csc, css, (size_t)B * npix);
         info->output_peak = fmax((double)hs.peak, cpk);
@@ -5545,6 +5666,22 @@ static bm_status rir_encode_core(
         [enc setBytes:&rmode length:sizeof rmode atIndex:3];
         [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1)
             threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        if (metrics_out.buf != NULL) {
+            uint32_t amode = 2u;
+            uint32_t an = nm;
+            float asc = 1.0f;
+            bm_acoustics_buf msub = {
+                metrics_out.buf,
+                metrics_out.off + (size_t)m0 * 4u * sizeof(float)};
+            [enc setComputePipelineState:ctx->cache->pso[K_REDUCE_AUX]];
+            bind_buf_or_dummy(enc, msub, dummy, 0);
+            [enc setBuffer:st_buf offset:0u atIndex:1];
+            [enc setBytes:&an length:sizeof an atIndex:2];
+            [enc setBytes:&amode length:sizeof amode atIndex:3];
+            [enc setBytes:&asc length:sizeof asc atIndex:4];
+            [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        }
     }
     if (summary.buf != NULL) {
         uint32_t hs = 1u;
@@ -5730,7 +5867,7 @@ bm_status bm_gpu_acoustics_room_rir_f32(
         info->counts[2] = params->n_samples;
         info->counts[3] = ism_count_for_order(params->ism_order);
         info->total_value = (double)hs.total + ctot;
-        info->aux_value = (double)hs.aux + caux;
+        info->aux_value = ((double)hs.aux + caux) / (double)M;
         info->output_rms = merge_ssq_rms(hs.ssq.sc, hs.ssq.ss, csc, css,
                                          (size_t)M * params->n_samples);
         info->output_peak = fmax((double)hs.peak, cpk);
@@ -5948,6 +6085,23 @@ static bm_status hoa_encode_core(
         [enc setBytes:&rmode length:sizeof rmode atIndex:3];
         [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1)
             threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        if (do_spk) {
+            uint32_t amode = 3u;
+            uint32_t an = nb * params->n_speakers * params->n_samples;
+            float asc = 1.0f;
+            bm_acoustics_buf ssub = {
+                spk_out.buf,
+                spk_out.off + (size_t)b0 * params->n_speakers *
+                                  params->n_samples * sizeof(float)};
+            [enc setComputePipelineState:ctx->cache->pso[K_REDUCE_AUX]];
+            bind_buf_or_dummy(enc, ssub, dummy, 0);
+            [enc setBuffer:st_buf offset:0u atIndex:1];
+            [enc setBytes:&an length:sizeof an atIndex:2];
+            [enc setBytes:&amode length:sizeof amode atIndex:3];
+            [enc setBytes:&asc length:sizeof asc atIndex:4];
+            [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        }
     }
     if (summary.buf != NULL) {
         uint32_t hs = 1u;
@@ -6338,6 +6492,22 @@ static bm_status pe_encode_core(
         [enc setBytes:&rmode length:sizeof rmode atIndex:3];
         [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1)
             threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        uint32_t amode = psi_out.buf != NULL ? 4u : 5u;
+        uint32_t an = psi_out.buf != NULL ? (nf * params->nz) : 0u;
+        float asc = params->dz;
+        bm_acoustics_buf psub = {
+            psi_out.buf,
+            psi_out.buf != NULL
+                ? (psi_out.off + (size_t)f0 * params->nz * 2u * sizeof(float))
+                : 0u};
+        [enc setComputePipelineState:ctx->cache->pso[K_REDUCE_AUX]];
+        bind_buf_or_dummy(enc, psub, dummy, 0);
+        [enc setBuffer:st_buf offset:0u atIndex:1];
+        [enc setBytes:&an length:sizeof an atIndex:2];
+        [enc setBytes:&amode length:sizeof amode atIndex:3];
+        [enc setBytes:&asc length:sizeof asc atIndex:4];
+        [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     }
     if (summary.buf != NULL) {
         uint32_t hs = 1u;
@@ -6684,8 +6854,8 @@ static bm_status ray_encode_core(
         threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
     if (want_stats) {
-        uint32_t n_el = nr * 8u;
-        uint32_t rmode = 0u;
+        uint32_t n_el = nr;
+        uint32_t rmode = 2u;
         bm_acoustics_buf esub = {
             end_state_out.buf,
             end_state_out.off + (size_t)r0 * 8u * sizeof(float)};
@@ -6887,7 +7057,7 @@ bm_status bm_gpu_acoustics_ray_trace_f32(
         info->total_value = ((double)hs.total + ctot) / (double)N;
         info->aux_value = (double)hs.aux + caux;
         info->output_rms =
-            merge_ssq_rms(hs.ssq.sc, hs.ssq.ss, csc, css, (size_t)N * 8u);
+            merge_ssq_rms(hs.ssq.sc, hs.ssq.ss, csc, css, (size_t)N);
         info->output_peak = fmax((double)hs.peak, cpk);
         info->gpu_ns = gns;
     }

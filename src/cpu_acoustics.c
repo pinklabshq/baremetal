@@ -704,6 +704,12 @@ bm_status bm_acoustics_kwave_params_check(const bm_acoustics_kwave_params *p)
         p->alpha_power < 1.0f || p->alpha_power > 2.0f) {
         return BM_ERR_RANGE;
     }
+    if (!isfinite((float)(AC_TWO_PI / ((double)p->nx * (double)p->dx))) ||
+        !isfinite((float)(AC_TWO_PI / ((double)p->ny * (double)p->dy))) ||
+        (p->nz > 1u &&
+         !isfinite((float)(AC_TWO_PI / ((double)p->nz * (double)p->dz))))) {
+        return BM_ERR_RANGE;
+    }
     uint32_t min_d = p->nx < p->ny ? p->nx : p->ny;
     if (p->nz > 1u && p->nz < min_d) min_d = p->nz;
     if (p->pml_size > (min_d >> 1u)) return BM_ERR_RANGE;
@@ -749,7 +755,8 @@ bm_status bm_acoustics_ultrasound_bf_params_check(
         return BM_ERR_RANGE;
     }
     if (p->c0 <= 0.0f || p->fs <= 0.0f || p->f_number < 0.0f ||
-        p->dynamic_range_db <= 0.0f || p->ref_amp <= 0.0f) {
+        p->dynamic_range_db <= 0.0f || p->ref_amp <= 0.0f ||
+        !isfinite(p->fs / p->c0) || !isfinite(p->t0 * p->fs)) {
         return BM_ERR_RANGE;
     }
     uint64_t npix = (uint64_t)p->nx_img * (uint64_t)p->nz_img;
@@ -796,8 +803,14 @@ bm_status bm_acoustics_room_rir_params_check(
             return BM_ERR_RANGE;
         }
     }
-    if (p->c0 <= 0.0f || p->fs <= 0.0f || p->late_tail_gain < 0.0f) {
+    if (p->c0 <= 0.0f || p->fs <= 0.0f || p->late_tail_gain < 0.0f ||
+        !isfinite(p->fs / p->c0)) {
         return BM_ERR_RANGE;
+    }
+    for (int i = 0; i < 3; i++) {
+        if (!isfinite((float)p->ism_order * p->room_dims[i])) {
+            return BM_ERR_RANGE;
+        }
     }
     uint64_t rir_b = (uint64_t)p->n_mics * (uint64_t)p->n_samples * 4ull;
     if (rir_b > (uint64_t)UINT32_MAX || 2ull * rir_b > AC_MAX_RAM_BYTES) {
@@ -852,7 +865,9 @@ bm_status bm_acoustics_underwater_pe_params_check(
         return BM_ERR_RANGE;
     }
     if (p->dz <= 0.0f || p->dr <= 0.0f || p->r0 <= 0.0f || p->c_ref <= 0.0f ||
-        p->sponge_alpha < 0.0f) {
+        p->sponge_alpha < 0.0f ||
+        !isfinite(p->r0 + (float)p->n_ranges * p->dr) ||
+        !isfinite((float)(AC_PI / ((double)p->nz * (double)p->dz)))) {
         return BM_ERR_RANGE;
     }
     uint64_t tl_b = (uint64_t)p->n_freqs * (uint64_t)p->n_ranges *
@@ -884,7 +899,9 @@ bm_status bm_acoustics_ray_trace_params_check(
     }
     if (p->dz <= 0.0f || p->ds <= 0.0f || p->refl_surf <= 0.0f ||
         p->refl_surf > 1.0f || p->refl_bot <= 0.0f || p->refl_bot > 1.0f ||
-        p->vol_atten < 0.0f || p->q_min <= 0.0f) {
+        p->vol_atten < 0.0f || p->q_min <= 0.0f ||
+        !isfinite((float)(p->n_z - 1u) * p->dz) ||
+        !isfinite((float)p->n_steps * p->ds)) {
         return BM_ERR_RANGE;
     }
     uint64_t end_b = (uint64_t)p->n_rays * 32ull;
@@ -1754,7 +1771,8 @@ static void bf_worker(void *vctx, uint32_t tid)
                            ? sqrtf(fmaf(tdx, tdx, tdz * tdz))
                            : hypot_safe_f32(tdx, tdz);
             }
-            float half_ap = (fnum > 0.0f) ? (fabsf(zp) / (2.0f * fnum)) : 0.0f;
+            float half_ap =
+                (fnum > 0.0f) ? ((0.5f * fabsf(zp)) / fnum) : 0.0f;
 
             float sum_w = 0.0f;
             float sum_wv = 0.0f;
@@ -1849,6 +1867,12 @@ static void bf_worker(void *vctx, uint32_t tid)
                 if (bm_o != NULL) {
                     float ratio = ev / ref_amp;
                     float db = (ratio > 0.0f) ? (20.0f * log10f(ratio)) : db_floor;
+                    if (!isfinite(db)) {
+                        atomic_fetch_or_explicit(&c->status_flags,
+                                                 AC_ST_NONFINITE,
+                                                 memory_order_relaxed);
+                        goto done_bf;
+                    }
                     if (db < db_floor) db = db_floor;
                     bm_o[0] = db;
                 }
@@ -1885,6 +1909,12 @@ static void bf_worker(void *vctx, uint32_t tid)
                         float ratio = ev / ref_amp;
                         float db = (ratio > 0.0f) ? (20.0f * log10f(ratio))
                                                   : db_floor;
+                        if (!isfinite(db)) {
+                            atomic_fetch_or_explicit(&c->status_flags,
+                                                     AC_ST_NONFINITE,
+                                                     memory_order_relaxed);
+                            goto done_bf;
+                        }
                         if (db < db_floor) db = db_floor;
                         bm_o[k] = db;
                     }
@@ -2310,10 +2340,10 @@ static void rir_worker(void *vctx, uint32_t tid)
                 double running = 0.0;
                 double e_peak_total = 0.0;
                 double e_50 = 0.0, e_80 = 0.0;
-                uint32_t n50 = t_peak + (uint32_t)floor(0.050 * (double)p->fs);
-                uint32_t n80 = t_peak + (uint32_t)floor(0.080 * (double)p->fs);
-                if (n50 > T) n50 = T;
-                if (n80 > T) n80 = T;
+                double d50 = (double)t_peak + floor(0.050 * (double)p->fs);
+                double d80 = (double)t_peak + floor(0.080 * (double)p->fs);
+                uint32_t n50 = (d50 >= (double)T) ? T : (uint32_t)d50;
+                uint32_t n80 = (d80 >= (double)T) ? T : (uint32_t)d80;
                 for (int32_t t = (int32_t)T - 1; t >= 0; t--) {
                     double q = (double)rir[t] / (double)h_max;
                     double q2 = q * q;
@@ -3718,36 +3748,32 @@ static inline void ray_rk4_substep(const float *coef4, uint32_t segs, float dz,
 {
     float c1, dc1, d2c1;
     eval_c_spline(coef4, segs, dz, *z, &c1, &dc1, &d2c1);
-    float c1sq = c1 * c1;
     float k1x = c1 * xi_x, k1y = c1 * xi_y, k1z = c1 * (*xi_z);
-    float k1xz = -dc1 / c1sq;
+    float k1xz = (-dc1 / c1) / c1;
     float k1q = c1 * (*p_dyn);
     float k1p = -(d2c1 * xi_h2) * (*q);
     float k1t = 1.0f / c1;
 
     float c2, dc2, d2c2;
     eval_c_spline(coef4, segs, dz, *z + 0.5f * h * k1z, &c2, &dc2, &d2c2);
-    float c2sq = c2 * c2;
     float k2x = c2 * xi_x, k2y = c2 * xi_y, k2z = c2 * (*xi_z + 0.5f * h * k1xz);
-    float k2xz = -dc2 / c2sq;
+    float k2xz = (-dc2 / c2) / c2;
     float k2q = c2 * (*p_dyn + 0.5f * h * k1p);
     float k2p = -(d2c2 * xi_h2) * (*q + 0.5f * h * k1q);
     float k2t = 1.0f / c2;
 
     float c3, dc3, d2c3;
     eval_c_spline(coef4, segs, dz, *z + 0.5f * h * k2z, &c3, &dc3, &d2c3);
-    float c3sq = c3 * c3;
     float k3x = c3 * xi_x, k3y = c3 * xi_y, k3z = c3 * (*xi_z + 0.5f * h * k2xz);
-    float k3xz = -dc3 / c3sq;
+    float k3xz = (-dc3 / c3) / c3;
     float k3q = c3 * (*p_dyn + 0.5f * h * k2p);
     float k3p = -(d2c3 * xi_h2) * (*q + 0.5f * h * k2q);
     float k3t = 1.0f / c3;
 
     float c4, dc4, d2c4;
     eval_c_spline(coef4, segs, dz, *z + h * k3z, &c4, &dc4, &d2c4);
-    float c4sq = c4 * c4;
     float k4x = c4 * xi_x, k4y = c4 * xi_y, k4z = c4 * (*xi_z + h * k3xz);
-    float k4xz = -dc4 / c4sq;
+    float k4xz = (-dc4 / c4) / c4;
     float k4q = c4 * (*p_dyn + h * k3p);
     float k4p = -(d2c4 * xi_h2) * (*q + h * k3q);
     float k4t = 1.0f / c4;
@@ -3875,7 +3901,7 @@ static void ray_worker(void *vctx, uint32_t tid)
         float q_eff = fabsf(q) > p->q_min ? fabsf(q) : p->q_min;
         float r_eff = r_horiz > p->q_min ? r_horiz : p->q_min;
         float cos_eff = fabsf(cth) > 1e-6f ? fabsf(cth) : 1e-6f;
-        float spread = sqrtf((c_end * cos_eff) / (r_eff * c0 * q_eff));
+        float spread = sqrtf(c_end / c0) * sqrtf(cos_eff / r_eff) / sqrtf(q_eff);
         float att = p->vol_atten > 0.0f ? expf(-p->vol_atten * s_tot) : 1.0f;
         float amp = refl_amp * att * spread;
         float tl_db = (amp > 1e-20f) ? (-20.0f * log10f(amp)) : 400.0f;

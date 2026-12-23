@@ -1944,6 +1944,346 @@ static void test_hw_tsan_stress(id<MTLDevice> dev, id<MTLCommandQueue> q)
     bm_gpu_acoustics_free(het);
 }
 
+static void test_cpu_audit_hardening(void)
+{
+    // 1. Derived float32 overflow guards across params_check functions
+    bm_acoustics_kwave_params kp = bm_acoustics_kwave_params_default(
+        8u, 8u, 1u, 1u, 1e-40f, 1e-7f, 1500.0f);
+    CHECK(bm_acoustics_kwave_params_check(&kp) == BM_ERR_RANGE);
+
+    bm_acoustics_ultrasound_bf_params bfp =
+        bm_acoustics_ultrasound_bf_params_default(1u, 4u, 8u, 4u, 16u, 1e-20f,
+                                                  1e30f);
+    CHECK(bm_acoustics_ultrasound_bf_params_check(&bfp) == BM_ERR_RANGE);
+
+    bm_acoustics_room_rir_params rrp = bm_acoustics_room_rir_params_default(
+        1u, 2u, 32u, 6.0f, 5.0f, 3.0f, 48000.0f);
+    rrp.room_dims[0] = 3e38f;
+    rrp.src_pos[0] = 1.0f;
+    CHECK(bm_acoustics_room_rir_params_check(&rrp) == BM_ERR_RANGE);
+
+    bm_acoustics_underwater_pe_params pep =
+        bm_acoustics_underwater_pe_params_default(16u, 4u, 1u, 1.0f, 1e38f,
+                                                  1500.0f);
+    CHECK(bm_acoustics_underwater_pe_params_check(&pep) == BM_ERR_RANGE);
+
+    bm_acoustics_ray_trace_params rtp =
+        bm_acoustics_ray_trace_params_default(4u, 4u, 4u, 2u, 2e38f, 1.0f);
+    CHECK(bm_acoustics_ray_trace_params_check(&rtp) == BM_ERR_RANGE);
+
+    // 2. room_rir with huge fs (1e12 Hz, c0=3e8) must not UBSan-overflow n50/n80
+    bm_acoustics_room_rir_params rrp_hi = bm_acoustics_room_rir_params_default(
+        2u, 1u, 64u, 6.0f, 5.0f, 3.0f, 1e12f);
+    rrp_hi.c0 = 3e8f;
+    rrp_hi.late_tail_gain = 0.0f;
+    float mpos[6] = {1.5f, 2.5f, 1.2f, 3.0f, 2.0f, 1.8f};
+    float rir_hi[128], edc_hi[128], met_hi[8];
+    bm_acoustics_info rinfo;
+    CHECK(bm_cpu_acoustics_room_rir_f32(mpos, rir_hi, edc_hi, met_hi, &rrp_hi,
+                                        &rinfo) == BM_OK);
+    for (int i = 0; i < 8; i++) CHECK(isfinite(met_hi[i]));
+
+    // 3. ultrasound_bf extreme f_number (no 2*fnum overflow) + bmode +Inf check
+    bm_acoustics_ultrasound_bf_params bfp_ex =
+        bm_acoustics_ultrasound_bf_params_default(1u, 2u, 4u, 2u, 8u, 1540.0f,
+                                                  1e6f);
+    bfp_ex.f_number = 2e38f;
+    float rf_ex[16], ex_arr[2] = {-1e-3f, 1e-3f}, ez_arr[2] = {0.0f, 0.0f};
+    float gx_arr[2] = {-1e-3f, 1e-3f}, gz_arr[4] = {1e-3f, 2e-3f, 3e-3f, 4e-3f};
+    float rfo[8], envo[8], bmo[8], cfo[8];
+    for (int i = 0; i < 16; i++) rf_ex[i] = 1.0f;
+    CHECK(bm_cpu_acoustics_ultrasound_bf_f32(rf_ex, ex_arr, ez_arr, gx_arr,
+                                             gz_arr, rfo, envo, bmo, cfo,
+                                             &bfp_ex, NULL) == BM_OK);
+    CHECK(rfo[0] > 0.5f);
+    for (int i = 0; i < 8; i++) CHECK(isfinite(bmo[i]));
+
+    // bmode_out overflow (ev/ref_amp == +Inf) must return BM_ERR_NONFINITE
+    bfp_ex.f_number = 0.0f;
+    bfp_ex.ref_amp = 1e-30f;
+    for (int i = 0; i < 16; i++) rf_ex[i] = 1e20f;
+    CHECK(bm_cpu_acoustics_ultrasound_bf_f32(rf_ex, ex_arr, ez_arr, gx_arr,
+                                             gz_arr, rfo, envo, bmo, cfo,
+                                             &bfp_ex, NULL) == BM_ERR_NONFINITE);
+    // Also nz == 1 path
+    bm_acoustics_ultrasound_bf_params bfp_nz1 = bfp_ex;
+    bfp_nz1.nz_img = 1u;
+    CHECK(bm_cpu_acoustics_ultrasound_bf_f32(rf_ex, ex_arr, ez_arr, gx_arr,
+                                             gz_arr, rfo, envo, bmo, cfo,
+                                             &bfp_nz1,
+                                             NULL) == BM_ERR_NONFINITE);
+}
+
+static void test_hw_audit_hardening(id<MTLDevice> dev, id<MTLCommandQueue> q)
+{
+    bm_gpu_acoustics *gpu = NULL, *het = NULL, *cpu = NULL;
+    CHECK(bm_gpu_acoustics_create((__bridge void *)dev, (__bridge void *)q,
+                                  BM_ACOUSTICS_GPU, &gpu, NULL, 0) == BM_OK);
+    CHECK(bm_gpu_acoustics_create((__bridge void *)dev, (__bridge void *)q,
+                                  BM_ACOUSTICS_HETERO, &het, NULL, 0) == BM_OK);
+    CHECK(bm_gpu_acoustics_create((__bridge void *)dev, (__bridge void *)q,
+                                  BM_ACOUSTICS_CPU, &cpu, NULL, 0) == BM_OK);
+    CHECK(bm_gpu_acoustics_set_split(het, 0.50f) == BM_OK);
+    bm_acoustics_buf nul = {NULL, 0u};
+
+    // 1. P0 Regression: single-lane NaN in hoa_prep_block & hoa_gemm_mma_fused
+    //    must NEVER deadlock multi-simdgroup threadgroups (K=64, S=64, spk!=NULL).
+    {
+        bm_acoustics_ambisonics_params hp =
+            bm_acoustics_ambisonics_params_default(2u, 64u, 64u, 7u, 32u);
+        uint32_t ch_n = 64u;
+        id<MTLBuffer> aud = mk_sh(dev, 2u * 64u * 64u * 4u);
+        id<MTLBuffer> dir = mk_sh(dev, 2u * 64u * 2u * 4u);
+        id<MTLBuffer> eul = mk_sh(dev, 2u * 3u * 4u);
+        id<MTLBuffer> dec = mk_sh(dev, 32u * ch_n * 4u);
+        id<MTLBuffer> hoa = mk_sh(dev, 2u * ch_n * 64u * 4u);
+        id<MTLBuffer> spk = mk_sh(dev, 2u * 32u * 64u * 4u);
+        for (size_t i = 0; i < 2u * 64u * 64u; i++) ((float *)aud.contents)[i] = 0.25f;
+        for (size_t i = 0; i < 2u * 64u * 2u; i++) ((float *)dir.contents)[i] = 0.3f;
+        for (size_t i = 0; i < 6u; i++) ((float *)eul.contents)[i] = 0.1f;
+        for (size_t i = 0; i < 32u * ch_n; i++) ((float *)dec.contents)[i] = 0.05f;
+
+        // Single-lane NaN in src_dirs[0] (thread 0 of 64 in hoa_prep_block)
+        ((float *)dir.contents)[0] = NAN;
+        CHECK(bm_gpu_acoustics_ambisonics_f32(
+                  gpu, wrap_b(aud, 0), wrap_b(dir, 0), wrap_b(eul, 0),
+                  wrap_b(dec, 0), wrap_b(hoa, 0), wrap_b(spk, 0), nul, nul, &hp,
+                  NULL) == BM_ERR_NONFINITE);
+        ((float *)dir.contents)[0] = 0.3f;
+
+        // Single-lane NaN in src_audio[0] (1 of 6 simdgroups in hoa_gemm_mma_fused)
+        ((float *)aud.contents)[0] = NAN;
+        CHECK(bm_gpu_acoustics_ambisonics_f32(
+                  gpu, wrap_b(aud, 0), wrap_b(dir, 0), wrap_b(eul, 0),
+                  wrap_b(dec, 0), wrap_b(hoa, 0), wrap_b(spk, 0), nul, nul, &hp,
+                  NULL) == BM_ERR_NONFINITE);
+        ((float *)aud.contents)[0] = 0.25f;
+
+        // Verify valid call + info parity (total, aux=spk energy, rms, peak)
+        bm_acoustics_info ic, ig, ih;
+        CHECK(bm_gpu_acoustics_ambisonics_f32(
+                  cpu, wrap_b(aud, 0), wrap_b(dir, 0), wrap_b(eul, 0),
+                  wrap_b(dec, 0), wrap_b(hoa, 0), wrap_b(spk, 0), nul, nul, &hp,
+                  &ic) == BM_OK);
+        CHECK(bm_gpu_acoustics_ambisonics_f32(
+                  gpu, wrap_b(aud, 0), wrap_b(dir, 0), wrap_b(eul, 0),
+                  wrap_b(dec, 0), wrap_b(hoa, 0), wrap_b(spk, 0), nul, nul, &hp,
+                  &ig) == BM_OK);
+        CHECK(bm_gpu_acoustics_ambisonics_f32(
+                  het, wrap_b(aud, 0), wrap_b(dir, 0), wrap_b(eul, 0),
+                  wrap_b(dec, 0), wrap_b(hoa, 0), wrap_b(spk, 0), nul, nul, &hp,
+                  &ih) == BM_OK);
+        CHECK(ic.aux_value > 0.0);
+        CHECK(fabs(ig.aux_value - ic.aux_value) / ic.aux_value < 1e-4);
+        CHECK(fabs(ih.aux_value - ic.aux_value) / ic.aux_value < 1e-4);
+        CHECK(fabs(ig.output_rms - ic.output_rms) / (ic.output_rms + 1e-12) < 1e-4);
+    }
+
+    // 2. P1 Info/Aux Parity: kwave, ultrasound_bf (with & without cf_out),
+    //    room_rir, underwater_pe (with & without psi_out), and ray_trace.
+    {
+        bm_acoustics_kwave_params kp = bm_acoustics_kwave_params_default(
+            16u, 16u, 1u, 4u, 1e-3f, 2e-7f, 1500.0f);
+        kp.batch = 2u;
+        kp.pml_size = 4u;
+        size_t nn = 256u;
+        id<MTLBuffer> pi = mk_sh(dev, 2u * nn * 4u);
+        id<MTLBuffer> c0 = mk_sh(dev, nn * 4u);
+        id<MTLBuffer> r0 = mk_sh(dev, nn * 4u);
+        id<MTLBuffer> po = mk_sh(dev, 2u * nn * 4u);
+        id<MTLBuffer> pm = mk_sh(dev, 2u * nn * 4u);
+        for (size_t i = 0; i < nn; i++) {
+            ((float *)c0.contents)[i] = 1500.0f;
+            ((float *)r0.contents)[i] = 1000.0f;
+        }
+        for (size_t i = 0; i < 2u * nn; i++) ((float *)pi.contents)[i] = 0.0f;
+        ((float *)pi.contents)[8u * 16u + 8u] = 2.0f;
+        ((float *)pi.contents)[nn + 8u * 16u + 8u] = 1.5f;
+        bm_acoustics_info ic, ig, ih;
+        CHECK(bm_gpu_acoustics_kwave_f32(cpu, wrap_b(pi, 0), nul, wrap_b(c0, 0),
+                                         wrap_b(r0, 0), nul, nul, nul, nul,
+                                         wrap_b(po, 0), wrap_b(pm, 0), nul, &kp,
+                                         &ic) == BM_OK);
+        CHECK(bm_gpu_acoustics_kwave_f32(gpu, wrap_b(pi, 0), nul, wrap_b(c0, 0),
+                                         wrap_b(r0, 0), nul, nul, nul, nul,
+                                         wrap_b(po, 0), wrap_b(pm, 0), nul, &kp,
+                                         &ig) == BM_OK);
+        CHECK(bm_gpu_acoustics_kwave_f32(het, wrap_b(pi, 0), nul, wrap_b(c0, 0),
+                                         wrap_b(r0, 0), nul, nul, nul, nul,
+                                         wrap_b(po, 0), wrap_b(pm, 0), nul, &kp,
+                                         &ih) == BM_OK);
+        CHECK(ic.aux_value > 1.0);
+        CHECK(fabs(ig.aux_value - ic.aux_value) / ic.aux_value < 1e-4);
+        CHECK(fabs(ih.aux_value - ic.aux_value) / ic.aux_value < 1e-4);
+    }
+
+    {
+        bm_acoustics_ultrasound_bf_params bfp =
+            bm_acoustics_ultrasound_bf_params_default(4u, 8u, 16u, 8u, 64u,
+                                                      1540.0f, 40e6f);
+        id<MTLBuffer> rf = mk_sh(dev, 4u * 8u * 64u * 4u);
+        id<MTLBuffer> ex = mk_sh(dev, 8u * 4u);
+        id<MTLBuffer> ez = mk_sh(dev, 8u * 4u);
+        id<MTLBuffer> gx = mk_sh(dev, 8u * 4u);
+        id<MTLBuffer> gz = mk_sh(dev, 16u * 4u);
+        id<MTLBuffer> rfo = mk_sh(dev, 4u * 128u * 4u);
+        id<MTLBuffer> bmo = mk_sh(dev, 4u * 128u * 4u);
+        id<MTLBuffer> cfo = mk_sh(dev, 4u * 128u * 4u);
+        for (uint32_t i = 0; i < 8u; i++) {
+            ((float *)ex.contents)[i] = ((float)i - 3.5f) * 3e-4f;
+            ((float *)ez.contents)[i] = 0.0f;
+            ((float *)gx.contents)[i] = ((float)i - 3.5f) * 3e-4f;
+        }
+        for (uint32_t i = 0; i < 16u; i++) ((float *)gz.contents)[i] = (float)(i + 1u) * 5e-4f;
+        for (size_t i = 0; i < 4u * 8u * 64u; i++) {
+            ((float *)rf.contents)[i] = sinf(0.3f * (float)i);
+        }
+        bm_acoustics_info ic, ig, ih, ig_nocf;
+        CHECK(bm_gpu_acoustics_ultrasound_bf_f32(
+                  cpu, wrap_b(rf, 0), wrap_b(ex, 0), wrap_b(ez, 0),
+                  wrap_b(gx, 0), wrap_b(gz, 0), wrap_b(rfo, 0), nul,
+                  wrap_b(bmo, 0), wrap_b(cfo, 0), &bfp, &ic) == BM_OK);
+        CHECK(bm_gpu_acoustics_ultrasound_bf_f32(
+                  gpu, wrap_b(rf, 0), wrap_b(ex, 0), wrap_b(ez, 0),
+                  wrap_b(gx, 0), wrap_b(gz, 0), wrap_b(rfo, 0), nul,
+                  wrap_b(bmo, 0), wrap_b(cfo, 0), &bfp, &ig) == BM_OK);
+        CHECK(bm_gpu_acoustics_ultrasound_bf_f32(
+                  het, wrap_b(rf, 0), wrap_b(ex, 0), wrap_b(ez, 0),
+                  wrap_b(gx, 0), wrap_b(gz, 0), wrap_b(rfo, 0), nul,
+                  wrap_b(bmo, 0), wrap_b(cfo, 0), &bfp, &ih) == BM_OK);
+        CHECK(bm_gpu_acoustics_ultrasound_bf_f32(
+                  gpu, wrap_b(rf, 0), wrap_b(ex, 0), wrap_b(ez, 0),
+                  wrap_b(gx, 0), wrap_b(gz, 0), wrap_b(rfo, 0), nul,
+                  wrap_b(bmo, 0), nul, &bfp, &ig_nocf) == BM_OK);
+        CHECK(ic.aux_value > 0.0 && ic.aux_value <= 1.0);
+        CHECK(fabs(ig.aux_value - ic.aux_value) < 1e-4);
+        CHECK(fabs(ih.aux_value - ic.aux_value) < 1e-4);
+        CHECK(fabs(ig_nocf.aux_value - ic.aux_value) < 1e-4);
+
+        // GPU bmode_out +Inf check
+        bm_acoustics_ultrasound_bf_params bfp_ov = bfp;
+        bfp_ov.ref_amp = 1e-30f;
+        for (size_t i = 0; i < 4u * 8u * 64u; i++) ((float *)rf.contents)[i] = 1e20f;
+        CHECK(bm_gpu_acoustics_ultrasound_bf_f32(
+                  gpu, wrap_b(rf, 0), wrap_b(ex, 0), wrap_b(ez, 0),
+                  wrap_b(gx, 0), wrap_b(gz, 0), wrap_b(rfo, 0), nul,
+                  wrap_b(bmo, 0), nul, &bfp_ov, NULL) == BM_ERR_NONFINITE);
+    }
+
+    {
+        bm_acoustics_room_rir_params rrp = bm_acoustics_room_rir_params_default(
+            16u, 3u, 512u, 6.0f, 5.0f, 3.0f, 16000.0f);
+        id<MTLBuffer> mp = mk_sh(dev, 16u * 3u * 4u);
+        id<MTLBuffer> ro = mk_sh(dev, 16u * 512u * 4u);
+        id<MTLBuffer> eo = mk_sh(dev, 16u * 512u * 4u);
+        id<MTLBuffer> mo = mk_sh(dev, 16u * 4u * 4u);
+        for (uint32_t m = 0; m < 16u; m++) {
+            float *d = (float *)mp.contents + 3u * m;
+            d[0] = 1.0f + 0.25f * (float)m;
+            d[1] = 2.0f + 0.1f * (float)m;
+            d[2] = 1.5f;
+        }
+        bm_acoustics_info ic, ig, ih;
+        CHECK(bm_gpu_acoustics_room_rir_f32(cpu, wrap_b(mp, 0), wrap_b(ro, 0),
+                                            wrap_b(eo, 0), wrap_b(mo, 0), &rrp,
+                                            &ic) == BM_OK);
+        CHECK(bm_gpu_acoustics_room_rir_f32(gpu, wrap_b(mp, 0), wrap_b(ro, 0),
+                                            wrap_b(eo, 0), wrap_b(mo, 0), &rrp,
+                                            &ig) == BM_OK);
+        CHECK(bm_gpu_acoustics_room_rir_f32(het, wrap_b(mp, 0), wrap_b(ro, 0),
+                                            wrap_b(eo, 0), wrap_b(mo, 0), &rrp,
+                                            &ih) == BM_OK);
+        CHECK(ic.aux_value > 0.0);
+        CHECK(fabs(ig.aux_value - ic.aux_value) / (ic.aux_value + 1e-6) < 1e-3);
+        CHECK(fabs(ih.aux_value - ic.aux_value) / (ic.aux_value + 1e-6) < 1e-3);
+
+        // GPU huge fs=1e12Hz check (no uint wrap)
+        bm_acoustics_room_rir_params rrp_hi = rrp;
+        rrp_hi.fs = 1e12f;
+        rrp_hi.c0 = 3e8f;
+        rrp_hi.late_tail_gain = 0.0f;
+        CHECK(bm_gpu_acoustics_room_rir_f32(gpu, wrap_b(mp, 0), wrap_b(ro, 0),
+                                            wrap_b(eo, 0), wrap_b(mo, 0),
+                                            &rrp_hi, NULL) == BM_OK);
+    }
+
+    {
+        bm_acoustics_underwater_pe_params pep =
+            bm_acoustics_underwater_pe_params_default(64u, 16u, 4u, 2.0f, 10.0f,
+                                                      1500.0f);
+        id<MTLBuffer> fr = mk_sh(dev, 4u * 4u);
+        id<MTLBuffer> cp = mk_sh(dev, 64u * 4u);
+        id<MTLBuffer> psi0 = mk_sh(dev, 4u * 64u * 8u);
+        id<MTLBuffer> tlo = mk_sh(dev, 4u * 16u * 64u * 4u);
+        id<MTLBuffer> psio = mk_sh(dev, 4u * 64u * 8u);
+        for (uint32_t f = 0; f < 4u; f++) ((float *)fr.contents)[f] = 50.0f + 10.0f * (float)f;
+        for (uint32_t j = 0; j < 64u; j++) ((float *)cp.contents)[j] = 1500.0f;
+        for (uint32_t f = 0; f < 4u; f++) {
+            for (uint32_t j = 0; j < 64u; j++) {
+                float u = ((float)j - 32.0f) / 8.0f;
+                ((float *)psi0.contents)[(f * 64u + j) * 2u + 0u] = expf(-0.5f * u * u);
+                ((float *)psi0.contents)[(f * 64u + j) * 2u + 1u] = 0.0f;
+            }
+        }
+        bm_acoustics_info ic, ig, ih, ig_nopsi;
+        CHECK(bm_gpu_acoustics_underwater_pe_f32(
+                  cpu, wrap_b(fr, 0), wrap_b(cp, 0), nul, wrap_b(psi0, 0),
+                  wrap_b(tlo, 0), wrap_b(psio, 0), &pep, &ic) == BM_OK);
+        CHECK(bm_gpu_acoustics_underwater_pe_f32(
+                  gpu, wrap_b(fr, 0), wrap_b(cp, 0), nul, wrap_b(psi0, 0),
+                  wrap_b(tlo, 0), wrap_b(psio, 0), &pep, &ig) == BM_OK);
+        CHECK(bm_gpu_acoustics_underwater_pe_f32(
+                  het, wrap_b(fr, 0), wrap_b(cp, 0), nul, wrap_b(psi0, 0),
+                  wrap_b(tlo, 0), wrap_b(psio, 0), &pep, &ih) == BM_OK);
+        CHECK(bm_gpu_acoustics_underwater_pe_f32(
+                  gpu, wrap_b(fr, 0), wrap_b(cp, 0), nul, wrap_b(psi0, 0),
+                  wrap_b(tlo, 0), nul, &pep, &ig_nopsi) == BM_OK);
+        CHECK(ic.aux_value > 0.0);
+        CHECK(fabs(ig.aux_value - ic.aux_value) / ic.aux_value < 1e-4);
+        CHECK(fabs(ih.aux_value - ic.aux_value) / ic.aux_value < 1e-4);
+        CHECK(fabs(ig_nopsi.aux_value - ic.aux_value) / ic.aux_value < 1e-4);
+    }
+
+    {
+        // Steep rays that bounce multiple times off surface & bottom
+        bm_acoustics_ray_trace_params rtp =
+            bm_acoustics_ray_trace_params_default(64u, 64u, 8u, 2u, 20.0f, 15.0f);
+        id<MTLBuffer> ct = mk_sh(dev, 8u * 4u);
+        id<MTLBuffer> ri = mk_sh(dev, 64u * 5u * 4u);
+        id<MTLBuffer> eo = mk_sh(dev, 64u * 8u * 4u);
+        id<MTLBuffer> bo = mk_sh(dev, 64u * 2u * 4u);
+        for (uint32_t k = 0; k < 8u; k++) ((float *)ct.contents)[k] = 1500.0f;
+        for (uint32_t i = 0; i < 64u; i++) {
+            float *d = (float *)ri.contents + 5u * i;
+            d[0] = 0.0f; d[1] = 0.0f; d[2] = 70.0f;
+            d[3] = (i & 1u) ? 0.55f : -0.55f;
+            d[4] = 0.0f;
+        }
+        bm_acoustics_info ic, ig, ih;
+        CHECK(bm_gpu_acoustics_ray_trace_f32(cpu, wrap_b(ct, 0), wrap_b(ri, 0),
+                                             wrap_b(eo, 0), wrap_b(bo, 0), nul,
+                                             &rtp, &ic) == BM_OK);
+        CHECK(bm_gpu_acoustics_ray_trace_f32(gpu, wrap_b(ct, 0), wrap_b(ri, 0),
+                                             wrap_b(eo, 0), wrap_b(bo, 0), nul,
+                                             &rtp, &ig) == BM_OK);
+        CHECK(bm_gpu_acoustics_ray_trace_f32(het, wrap_b(ct, 0), wrap_b(ri, 0),
+                                             wrap_b(eo, 0), wrap_b(bo, 0), nul,
+                                             &rtp, &ih) == BM_OK);
+        CHECK(ic.aux_value > 100.0);
+        CHECK(fabs(ig.aux_value - ic.aux_value) < 0.5);
+        CHECK(fabs(ih.aux_value - ic.aux_value) < 0.5);
+        CHECK(fabs(ig.total_value - ic.total_value) / (fabs(ic.total_value) + 1e-6) < 1e-4);
+        CHECK(fabs(ih.total_value - ic.total_value) / (fabs(ic.total_value) + 1e-6) < 1e-4);
+        CHECK(fabs(ig.output_rms - ic.output_rms) / (ic.output_rms + 1e-6) < 1e-4);
+        CHECK(fabs(ih.output_rms - ic.output_rms) / (ic.output_rms + 1e-6) < 1e-4);
+        CHECK(fabs(ig.output_peak - ic.output_peak) / (ic.output_peak + 1e-6) < 1e-4);
+    }
+
+    bm_gpu_acoustics_free(gpu);
+    bm_gpu_acoustics_free(het);
+    bm_gpu_acoustics_free(cpu);
+}
+
 int main(int argc, char **argv)
 {
     @autoreleasepool {
@@ -1960,6 +2300,7 @@ int main(int argc, char **argv)
             test_hw_single_cb_off4_canaries(dev, q);
             test_hw_hetero_splits_and_recal(dev, q);
             test_hw_tsan_stress(dev, q);
+            test_hw_audit_hardening(dev, q);
         } else {
             test_validation();
             test_kwave_proofs();
@@ -1969,6 +2310,7 @@ int main(int argc, char **argv)
             test_underwater_pe_proofs();
             test_ray_trace_proofs();
             test_cpu_tsan_stress();
+            test_cpu_audit_hardening();
         }
     }
     if (g_failures > 0) {

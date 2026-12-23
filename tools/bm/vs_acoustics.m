@@ -555,17 +555,14 @@ static void avs_kwave_build_pml(uint32_t n, uint32_t pml_size, float pml_alpha,
     const float sc = pml_alpha * (c_ref / h) * (0.5f * dt);
     for (uint32_t i = 0u; i < pml_size && i < n; i++) {
         float x_r = (float)(pml_size - i) / (float)pml_size;
-        float x_u_l = ((float)(pml_size - i) - 0.5f) / (float)pml_size;
-        float x_u_r = ((float)(pml_size - i) + 0.5f) / (float)pml_size;
-        if (x_u_l < 0.0f) x_u_l = 0.0f;
-        if (x_u_r > 1.0f) x_u_r = 1.0f;
+        float x_u = ((float)(pml_size - i) - 0.5f) / (float)pml_size;
+        if (x_u < 0.0f) x_u = 0.0f;
         float gr = expf(-sc * x_r * x_r * x_r * x_r);
-        float gul = expf(-sc * x_u_l * x_u_l * x_u_l * x_u_l);
-        float gur = expf(-sc * x_u_r * x_u_r * x_u_r * x_u_r);
+        float gu = expf(-sc * x_u * x_u * x_u * x_u);
         pml_r[i] = gr;
         pml_r[n - 1u - i] = gr;
-        pml_u[i] = gul;
-        pml_u[n - 1u - i] = gur;
+        pml_u[i] = gu;
+        pml_u[n - 1u - i] = gu;
     }
 }
 
@@ -1512,9 +1509,10 @@ static bm_status avs_rir_run_cpu(avs_state *s, int use_vforce)
                 if (av > hmax) { hmax = av; tpk = i; }
             }
             double etot = 0.0, e50 = 0.0, e80 = 0.0, epk = 0.0;
-            uint32_t n50 = tpk + (uint32_t)floor(0.050 * p->fs);
-            uint32_t n80 = tpk + (uint32_t)floor(0.080 * p->fs);
-            if (n50 > T) n50 = T; if (n80 > T) n80 = T;
+            double d50 = (double)tpk + floor(0.050 * (double)p->fs);
+            double d80 = (double)tpk + floor(0.080 * (double)p->fs);
+            uint32_t n50 = (d50 >= (double)T) ? T : (uint32_t)d50;
+            uint32_t n80 = (d80 >= (double)T) ? T : (uint32_t)d80;
             for (int32_t i = (int32_t)T - 1; i >= 0; i--) {
                 double q = hmax > 0.0f ? ((double)rir[i] / (double)hmax) : 0.0;
                 double q2 = q * q;
@@ -3350,6 +3348,11 @@ bm_status vs_acoustics_prepare(const vs_request *request, vs_pair *pair,
             uint32_t B = (uint32_t)request->dims[0];
             uint32_t S = (uint32_t)request->dims[1];
             uint32_t K = (uint32_t)request->dims[2];
+            if (K == 0u || K > BM_ACOUSTICS_MAX_HOA_SRCS) {
+                snprintf(message, message_size, "ambisonics requires sources in [1,256]");
+                avs_release(s);
+                return BM_ERR_ARG;
+            }
             uint32_t L = 7u, C = 64u, M = 32u;
             uint64_t b_aud = (uint64_t)B * K * S * 4ull;
             uint64_t b_hoa = (uint64_t)B * C * S * 4ull;
@@ -3500,8 +3503,8 @@ bm_status vs_acoustics_prepare(const vs_request *request, vs_pair *pair,
             uint32_t nr = (uint32_t)request->dims[0];
             uint32_t n_steps = (uint32_t)request->dims[1];
             uint32_t nz = 256u;
-            if (n_steps == 0u || n_steps > 100000u) {
-                snprintf(message, message_size, "ray_trace requires steps in [1,100000]");
+            if (n_steps == 0u || n_steps > 65536u) {
+                snprintf(message, message_size, "ray_trace requires steps in [1,65536]");
                 avs_release(s);
                 return BM_ERR_ARG;
             }
