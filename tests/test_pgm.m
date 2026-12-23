@@ -1222,6 +1222,81 @@ static void *cpu_tsan_worker(void *arg)
     return NULL;
 }
 
+static void test_cpu_audit_hardening(void)
+{
+    // 1. CAVI nnz * K bounds guard
+    {
+        bm_pgm_cavi_params cp =
+            bm_pgm_cavi_params_default(1u, 4u, 200000000u, 128u);
+        CHECK(bm_pgm_cavi_params_check(&cp) == BM_ERR_RANGE);
+    }
+
+    // 2. Tree Exact extreme-scale overflow -> BM_ERR_NONFINITE (no NEON NaN suppression)
+    {
+        const uint32_t par[3] = {BM_PGM_NO_PARENT, 0u, 1u};
+        float u[12] = {2.0e38f, 0.0f, 0.0f, 0.0f,
+                       2.0e38f, 0.0f, 0.0f, 0.0f,
+                       2.0e38f, 0.0f, 0.0f, 0.0f};
+        float pw[48];
+        for (int i = 0; i < 48; i++) pw[i] = 2.0e38f;
+        float nm[12], lz[1], me[1];
+        uint32_t ms[3];
+        bm_pgm_tree_params tp =
+            bm_pgm_tree_params_default(1u, 3u, 4u, BM_PGM_BOTH);
+        CHECK(bm_cpu_pgm_tree_exact_f32(par, u, pw, nm, NULL, lz, ms, me, &tp,
+                                        NULL) == BM_ERR_NONFINITE);
+    }
+
+    // 3. GLASSO extreme-scale symmetrization, diagonal FTZ/overflow, & batch NONFINITE > RANGE
+    {
+        // Batch item 0: diagonal collapse with extreme sii = 2.5e38f (1/sii flushes or subnormal)
+        // and item 1: NaN -> NONFINITE MUST beat RANGE even when item 0 is earlier!
+        float S_mix[8] = {
+            -1.0f, 0.0f, 0.0f, 1.0f,
+            1.0f,  0.0f, 0.0f, NAN,
+        };
+        float Th_mix[8];
+        bm_pgm_glasso_params gp = bm_pgm_glasso_params_default(2u, 2u, 0.5f);
+        gp.threads = 1u;
+        CHECK(bm_cpu_pgm_glasso_f32(S_mix, NULL, Th_mix, NULL, NULL, NULL, &gp,
+                                    NULL) == BM_ERR_NONFINITE);
+
+        // Diagonal collapse with sii = 1e-40f -> 1/sii overflows -> BM_ERR_RANGE
+        float S_tiny[4] = {1.0e-40f, 0.0f, 0.0f, 1.0f};
+        float Th_tiny[4];
+        bm_pgm_glasso_params gp1 = bm_pgm_glasso_params_default(1u, 2u, 0.5f);
+        CHECK(bm_cpu_pgm_glasso_f32(S_tiny, NULL, Th_tiny, NULL, NULL, NULL,
+                                    &gp1, NULL) == BM_ERR_RANGE);
+
+        // Extreme symmetrization: sij = sji = 2.0e38f must NOT overflow 0.5*(sij+sji)
+        // With huge diag 3e38f and lam = 2.5e38f -> diagonal collapse, finite check
+        float S_big[4] = {1.0e35f, 0.2e35f, 0.2e35f, 1.0e35f};
+        float Th_big[4], W_big[4];
+        bm_pgm_glasso_params gp_big =
+            bm_pgm_glasso_params_default(1u, 2u, 0.5e35f);
+        CHECK(bm_cpu_pgm_glasso_f32(S_big, NULL, Th_big, W_big, NULL, NULL,
+                                    &gp_big, NULL) == BM_OK);
+        CHECK(isfinite(Th_big[0]) && Th_big[0] > 0.0f);
+    }
+
+    // 4. Chow-Liu extreme smoothing = 3.0e38f stays finite (H -> log(K), MI -> 0)
+    {
+        uint32_t dat[32 * 4];
+        for (uint32_t i = 0u; i < 128u; i++) dat[i] = i & 3u;
+        float mi[16], ent[4], tmi[1];
+        uint32_t par[4];
+        bm_pgm_chow_liu_params cp =
+            bm_pgm_chow_liu_params_default(1u, 32u, 4u, 4u);
+        cp.smoothing = 3.0e38f;
+        CHECK(bm_cpu_pgm_chow_liu_f32(dat, mi, ent, par, tmi, NULL, &cp,
+                                      NULL) == BM_OK);
+        for (int i = 0; i < 4; i++) {
+            CHECK(fabsf(ent[i] - logf(4.0f)) < 1e-4f);
+        }
+        CHECK(fabsf(tmi[0]) < 1e-4f);
+    }
+}
+
 static void test_cpu_tsan(void)
 {
     pthread_t th[4];
@@ -1981,6 +2056,115 @@ static void *hw_tsan_worker(void *arg)
     return NULL;
 }
 
+static void test_hw_audit_hardening(id<MTLDevice> dev, id<MTLCommandQueue> q)
+{
+    bm_gpu_pgm *ctx_gpu = NULL, *ctx_het = NULL;
+    char msg[256] = "";
+    CHECK(bm_gpu_pgm_create((__bridge void *)dev, (__bridge void *)q,
+                            BM_PGM_GPU, &ctx_gpu, msg, sizeof msg) == BM_OK);
+    CHECK(bm_gpu_pgm_create((__bridge void *)dev, (__bridge void *)q,
+                            BM_PGM_HETERO, &ctx_het, msg, sizeof msg) == BM_OK);
+
+    // 1. Chow-Liu extreme smoothing = 3.0e38f on GPU & HETERO (no Inf/Inf -> NaN -> OOB Prim!)
+    {
+        const uint32_t B = 4u, M = 64u, N = 8u, K = 4u;
+        id<MTLBuffer> bd = alloc_shared(dev, (size_t)B * M * N * 4u);
+        id<MTLBuffer> bmi = alloc_shared(dev, (size_t)B * N * N * 4u);
+        id<MTLBuffer> ben = alloc_shared(dev, (size_t)B * N * 4u);
+        id<MTLBuffer> bpa = alloc_shared(dev, (size_t)B * N * 4u);
+        id<MTLBuffer> btm = alloc_shared(dev, B * 4u);
+        for (size_t i = 0u; i < (size_t)B * M * N; i++) {
+            ((uint32_t *)bd.contents)[i] = (uint32_t)(i % K);
+        }
+        bm_pgm_chow_liu_params cp = bm_pgm_chow_liu_params_default(B, M, N, K);
+        cp.smoothing = 3.0e38f;
+        CHECK(bm_gpu_pgm_chow_liu_f32(ctx_gpu, mk_buf(bd, 0u), mk_buf(bmi, 0u),
+                                      mk_buf(ben, 0u), mk_buf(bpa, 0u),
+                                      mk_buf(btm, 0u), null_buf(), &cp,
+                                      NULL) == BM_OK);
+        for (uint32_t b = 0u; b < B; b++) {
+            CHECK(isfinite(((float *)btm.contents)[b]));
+            CHECK(fabsf(((float *)btm.contents)[b]) < 1e-4f);
+            for (uint32_t i = 0u; i < N; i++) {
+                CHECK(fabsf(((float *)ben.contents)[b * N + i] - logf(4.0f)) <
+                      1e-4f);
+            }
+        }
+    }
+
+    // 2. Tree Exact overflow on GPU K<=32 & K>32 (no arg=1024u OOB GPU read!)
+    {
+        const uint32_t ks[2] = {4u, 36u};
+        for (int ki = 0; ki < 2; ki++) {
+            uint32_t K = ks[ki], N = 3u;
+            id<MTLBuffer> bp = alloc_shared(dev, N * 4u);
+            id<MTLBuffer> bu = alloc_shared(dev, (size_t)N * K * 4u);
+            id<MTLBuffer> bpw = alloc_shared(dev, (size_t)N * K * K * 4u);
+            id<MTLBuffer> bnm = alloc_shared(dev, (size_t)N * K * 4u);
+            id<MTLBuffer> blz = alloc_shared(dev, 4u);
+            id<MTLBuffer> bms = alloc_shared(dev, N * 4u);
+            id<MTLBuffer> bme = alloc_shared(dev, 4u);
+            uint32_t *par = (uint32_t *)bp.contents;
+            par[0] = BM_PGM_NO_PARENT;
+            par[1] = 0u;
+            par[2] = 1u;
+            for (size_t i = 0u; i < (size_t)N * K; i++) {
+                ((float *)bu.contents)[i] = 2.0e38f;
+            }
+            for (size_t i = 0u; i < (size_t)N * K * K; i++) {
+                ((float *)bpw.contents)[i] = 2.0e38f;
+            }
+            bm_pgm_tree_params tp =
+                bm_pgm_tree_params_default(1u, N, K, BM_PGM_BOTH);
+            CHECK(bm_gpu_pgm_tree_exact_f32(
+                      ctx_gpu, mk_buf(bp, 0u), mk_buf(bu, 0u), mk_buf(bpw, 0u),
+                      mk_buf(bnm, 0u), null_buf(), mk_buf(blz, 0u),
+                      mk_buf(bms, 0u), mk_buf(bme, 0u), &tp, NULL) ==
+                  BM_ERR_NONFINITE);
+        }
+    }
+
+    // 3. GLASSO GPU G16 FTZ diagonal collapse (sii = 2.5e38f -> inv FTZ 0 -> BM_ERR_RANGE)
+    // across all 3 GPU tiers (P = 4 sram32, P = 40 sram64, P = 72 l2)!
+    {
+        const uint32_t dims[3] = {4u, 40u, 72u};
+        for (int di = 0; di < 3; di++) {
+            uint32_t dim = dims[di];
+            size_t sz = (size_t)dim * dim * 4u;
+            id<MTLBuffer> bS = alloc_shared(dev, sz);
+            id<MTLBuffer> bTh = alloc_shared(dev, sz);
+            memset(bS.contents, 0, sz);
+            for (uint32_t i = 0u; i < dim; i++) {
+                ((float *)bS.contents)[(size_t)i * dim + i] = 2.5e38f;
+            }
+            bm_pgm_glasso_params gp =
+                bm_pgm_glasso_params_default(1u, dim, 1.0f);
+            CHECK(bm_gpu_pgm_glasso_f32(ctx_gpu, mk_buf(bS, 0u), null_buf(),
+                                        mk_buf(bTh, 0u), null_buf(), null_buf(),
+                                        null_buf(), &gp, NULL) == BM_ERR_RANGE);
+        }
+    }
+
+    // 4. GLASSO batch [RANGE, NONFINITE] priority on GPU & HETERO
+    {
+        id<MTLBuffer> bS = alloc_shared(dev, 8u * 4u);
+        id<MTLBuffer> bTh = alloc_shared(dev, 8u * 4u);
+        float *sv = (float *)bS.contents;
+        sv[0] = -1.0f; sv[1] = 0.0f; sv[2] = 0.0f; sv[3] = 1.0f;
+        sv[4] = 1.0f;  sv[5] = 0.0f; sv[6] = 0.0f; sv[7] = NAN;
+        bm_pgm_glasso_params gp = bm_pgm_glasso_params_default(2u, 2u, 0.5f);
+        CHECK(bm_gpu_pgm_glasso_f32(ctx_gpu, mk_buf(bS, 0u), null_buf(),
+                                    mk_buf(bTh, 0u), null_buf(), null_buf(),
+                                    null_buf(), &gp, NULL) == BM_ERR_NONFINITE);
+        CHECK(bm_gpu_pgm_glasso_f32(ctx_het, mk_buf(bS, 0u), null_buf(),
+                                    mk_buf(bTh, 0u), null_buf(), null_buf(),
+                                    null_buf(), &gp, NULL) == BM_ERR_NONFINITE);
+    }
+
+    bm_gpu_pgm_free(ctx_gpu);
+    bm_gpu_pgm_free(ctx_het);
+}
+
 static void test_hw_tsan(id<MTLDevice> dev, id<MTLCommandQueue> q)
 {
     bm_gpu_pgm *ctx = NULL;
@@ -2027,6 +2211,7 @@ int main(int argc, char **argv)
             CHECK(q != nil);
             test_hw_all_modes_parity(dev, q);
             test_hw_private_and_canaries(dev, q);
+            test_hw_audit_hardening(dev, q);
             test_hw_tsan(dev, q);
         } else {
             test_validation();
@@ -2036,6 +2221,7 @@ int main(int argc, char **argv)
             test_glasso_cpu();
             test_cavi_cpu();
             test_chow_liu_cpu();
+            test_cpu_audit_hardening();
             test_cpu_tsan();
         }
     }

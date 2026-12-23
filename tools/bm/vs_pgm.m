@@ -933,13 +933,6 @@ static bm_status base_glasso_cpu(pvs_state *s, int use_acc)
                 }
                 if (max_dw < tol) break;
             }
-            if (use_acc) {
-                // Verify SPD with Accelerate $NEWLAPACK spotrf_
-                memcpy(Ltmp, W, PP * sizeof(float));
-                char uplo = 'L';
-                __LAPACK_int n_lp = (__LAPACK_int)P, info_lp = 0;
-                spotrf_(&uplo, &n_lp, Ltmp, &n_lp, &info_lp);
-            }
             for (uint32_t j = 0u; j < P; j++) {
                 const float *bj = Bmat + (size_t)j * P;
                 float wb = use_acc ? cblas_sdot((int)P, W + (size_t)j * P, 1, bj, 1)
@@ -2168,14 +2161,20 @@ bm_status vs_pgm_prepare(const vs_request *request, vs_pair *pair,
                 return BM_ERR_ARG;
             }
             uint64_t nnz64 = (uint64_t)s->B * s->L;
-            if (nnz64 > UINT32_MAX / 8u) { pvs_release(s); return BM_ERR_MEMORY; }
+            uint64_t bg = (uint64_t)s->B * s->K * 4ull;
+            if (nnz64 > UINT32_MAX / 8u ||
+                nnz64 * 8ull + bg * 3ull + (uint64_t)s->K * s->V * 8ull >
+                    PVS_MAX_RAM_BYTES) {
+                snprintf(message, message_size, "cavi exceeds 6 GiB cap");
+                pvs_release(s);
+                return BM_ERR_MEMORY;
+            }
             s->nnz = (uint32_t)nnz64;
             s->max_iters = 20u;
             s->tol = 1e-5f;
             s->cavi_p = bm_pgm_cavi_params_default(s->B, s->V, s->nnz, s->K);
             s->cavi_p.max_iters = s->max_iters;
             s->cavi_p.tol = s->tol;
-            uint64_t bg = (uint64_t)s->B * s->K * 4ull;
             s->in0 = pvs_alloc_shared((s->B + 1u) * 4u);
             s->in1 = pvs_alloc_shared((size_t)s->nnz * 4u);
             s->in2 = pvs_alloc_shared((size_t)s->nnz * 4u);

@@ -310,16 +310,23 @@ static inline float pgm_lse_f32_neon(const float *v, uint32_t k)
     float mx = v[0];
     uint32_t i = 0u;
     if (k >= 4u) {
-        float32x4_t vmax = vld1q_f32(v);
+        float32x4_t v0 = vld1q_f32(v);
+        float32x4_t vmax = v0;
+        uint32x4_t ok = vceqq_f32(v0, v0);
         i = 4u;
         for (; i + 4u <= k; i += 4u) {
-            vmax = vmaxq_f32(vmax, vld1q_f32(v + i));
+            float32x4_t vi = vld1q_f32(v + i);
+            vmax = vmaxq_f32(vmax, vi);
+            ok = vandq_u32(ok, vceqq_f32(vi, vi));
         }
+        if (vminvq_u32(ok) == 0u) return NAN;
         mx = vmaxvq_f32(vmax);
     }
     for (; i < k; i++) {
+        if (isnan(v[i])) return NAN;
         if (v[i] > mx) mx = v[i];
     }
+    if (!isfinite(mx)) return NAN;
     float32x4_t vmx = vdupq_n_f32(mx);
     float32x4_t vsum = vdupq_n_f32(0.0f);
     i = 0u;
@@ -536,8 +543,10 @@ bm_status bm_pgm_cavi_params_check(const bm_pgm_cavi_params *p)
     }
     uint64_t kv = (uint64_t)p->n_topics * p->vocab_size;
     uint64_t bk = (uint64_t)p->batch * p->n_topics;
+    uint64_t nk = (uint64_t)p->nnz * p->n_topics;
     if (kv > PGM_MAX_RAM_BYTES / sizeof(float) ||
-        bk > PGM_MAX_RAM_BYTES / sizeof(float)) {
+        bk > PGM_MAX_RAM_BYTES / sizeof(float) ||
+        nk > PGM_MAX_RAM_BYTES / sizeof(float)) {
         return BM_ERR_RANGE;
     }
     return BM_OK;
@@ -995,6 +1004,12 @@ static void tree_cpu_part(void *arg, uint32_t tid)
                             tmp0[k] = v;
                             if (v > mx) mx = v;
                         }
+                        if (!isfinite(mx)) {
+                            atomic_fetch_or_explicit(&c->flags, PGM_ST_NONFINITE,
+                                                     memory_order_relaxed);
+                            mu[a] = NAN;
+                            continue;
+                        }
                         float32x4_t vmx = vdupq_n_f32(mx);
                         float32x4_t vsum = vdupq_n_f32(0.0f);
                         k = 0u;
@@ -1009,6 +1024,10 @@ static void tree_cpu_part(void *arg, uint32_t tid)
                             if (d > -88.0) sum += exp(d);
                         }
                         mu[a] = (float)((double)mx + log(sum));
+                        if (!isfinite(mu[a])) {
+                            atomic_fetch_or_explicit(&c->flags, PGM_ST_NONFINITE,
+                                                     memory_order_relaxed);
+                        }
                     }
                     if (do_max) {
                         float best = row[0] + hm[0];
@@ -1019,6 +1038,10 @@ static void tree_cpu_part(void *arg, uint32_t tid)
                                 best = v;
                                 arg = k;
                             }
+                        }
+                        if (!isfinite(best)) {
+                            atomic_fetch_or_explicit(&c->flags, PGM_ST_NONFINITE,
+                                                     memory_order_relaxed);
                         }
                         mm[a] = best;
                         bp[a] = arg;
@@ -1106,10 +1129,19 @@ static void tree_cpu_part(void *arg, uint32_t tid)
                     }
                 }
                 for (uint32_t k = 0u; k < K; k++) {
-                    float md = tmp1[k] + logf(lbu[k]);
-                    lbu[k] = hu[k] + md;
+                    if (!isfinite(tmp1[k])) {
+                        lbu[k] = NAN;
+                    } else {
+                        float md = tmp1[k] + logf(lbu[k]);
+                        lbu[k] = hu[k] + md;
+                    }
                 }
                 float lnorm = pgm_lse_f32_neon(lbu, K);
+                if (!isfinite(lnorm)) {
+                    atomic_fetch_or_explicit(&c->flags, PGM_ST_NONFINITE,
+                                             memory_order_relaxed);
+                    break;
+                }
                 float *nmu = nm_b + (size_t)u * K;
                 for (uint32_t k = 0u; k < K; k++) {
                     lbu[k] -= lnorm;
@@ -2678,7 +2710,10 @@ static void glasso_cpu_part(void *arg, uint32_t tid)
     double ptot = 0.0, paux = 0.0, psc = 0.0, pss = 0.0, ppk = 0.0;
 
     for (;;) {
-        if (atomic_load_explicit(&c->flags, memory_order_relaxed) != 0u) break;
+        if ((atomic_load_explicit(&c->flags, memory_order_relaxed) &
+             (PGM_ST_NONFINITE | PGM_ST_MEMORY)) != 0u) {
+            break;
+        }
         uint32_t ch0 =
             atomic_fetch_add_explicit(&c->next_b, 4u, memory_order_relaxed);
         if (ch0 >= c->b1) break;
@@ -2708,7 +2743,7 @@ static void glasso_cpu_part(void *arg, uint32_t tid)
                 } else {
                     float sc = fmaxf(1.0f, fmaxf(fabsf(sij), fabsf(sji)));
                     if (fabsf(sij - sji) > 1e-3f * sc) vfl |= PGM_ST_RANGE;
-                    float sym = 0.5f * (sij + sji);
+                    float sym = 0.5f * sij + 0.5f * sji;
                     S_sym[(size_t)i * P + j] = sym;
                     S_sym[(size_t)j * P + i] = sym;
                     if (fabsf(sym) > lam) {
@@ -2720,7 +2755,8 @@ static void glasso_cpu_part(void *arg, uint32_t tid)
         }
         if (vfl != 0u) {
             atomic_fetch_or_explicit(&c->flags, vfl, memory_order_relaxed);
-            break;
+            if ((vfl & PGM_ST_NONFINITE) != 0u) break;
+            continue;
         }
 
         uint32_t n_active = 0u;
@@ -2731,6 +2767,19 @@ static void glasso_cpu_part(void *arg, uint32_t tid)
 
         // Exact closed-form diagonal collapse when lam >= max_{i != j} |S_ij|
         if (n_active == 0u) {
+            int inv_ok = 1;
+            for (uint32_t i = 0u; i < P; i++) {
+                float inv = 1.0f / Sb[(size_t)i * P + i];
+                if (!(inv > 0.0f) || !isfinite(inv)) {
+                    inv_ok = 0;
+                    break;
+                }
+            }
+            if (!inv_ok) {
+                atomic_fetch_or_explicit(&c->flags, PGM_ST_RANGE,
+                                         memory_order_relaxed);
+                continue;
+            }
             memset(Th, 0, PP * sizeof(float));
             if (Cov != NULL) memset(Cov, 0, PP * sizeof(float));
             double ld_th = 0.0;
@@ -2875,17 +2924,22 @@ static void glasso_cpu_part(void *arg, uint32_t tid)
             if (!cholesky_spd_logdet_neon(W, P, L_buf, &logdet_w)) {
                 atomic_fetch_or_explicit(&c->flags, PGM_ST_RANGE,
                                          memory_order_relaxed);
-                break;
+                continue;
             }
         }
 
         // Recover exact precision Theta via Schur complement from converged beta^(j):
-        // theta_jj = 1 / (W_jj - w_12^T beta^(j)), theta_{-j, j} = -theta_jj * beta^(j)
+        // theta_jj = 1 / (W_jj - w_12^T beta^(j)), theta_{-j, j} = -beta^(j) / schur
         int pd_ok = 1;
         for (uint32_t j = 0u; j < P; j++) {
             if (!active_node[j]) {
+                float inv = 1.0f / W[(size_t)j * P + j];
+                if (!(inv > 0.0f) || !isfinite(inv)) {
+                    pd_ok = 0;
+                    break;
+                }
                 for (uint32_t i = 0u; i < P; i++) Th[(size_t)i * P + j] = 0.0f;
-                Th[(size_t)j * P + j] = 1.0f / W[(size_t)j * P + j];
+                Th[(size_t)j * P + j] = inv;
                 continue;
             }
             const float *bj = Bmat + (size_t)j * P;
@@ -2900,18 +2954,28 @@ static void glasso_cpu_part(void *arg, uint32_t tid)
                 pd_ok = 0;
                 break;
             }
-            double th_jj = 1.0 / schur;
-            Th[(size_t)j * P + j] = (float)th_jj;
+            float th_jj = (float)(1.0 / schur);
+            if (!(th_jj > 0.0f) || !isfinite(th_jj)) {
+                pd_ok = 0;
+                break;
+            }
+            Th[(size_t)j * P + j] = th_jj;
             for (uint32_t i = 0u; i < P; i++) {
                 if (i == j) continue;
-                Th[(size_t)i * P + j] =
-                    bj[i] == 0.0f ? 0.0f : (float)(-th_jj * (double)bj[i]);
+                float val =
+                    bj[i] == 0.0f ? 0.0f : (float)(-(double)bj[i] / schur);
+                if (!isfinite(val)) {
+                    pd_ok = 0;
+                    break;
+                }
+                Th[(size_t)i * P + j] = val;
             }
+            if (!pd_ok) break;
         }
         if (!pd_ok) {
             atomic_fetch_or_explicit(&c->flags, PGM_ST_RANGE,
                                      memory_order_relaxed);
-            break;
+            continue;
         }
 
         // Symmetrize Theta cleanly preserving exact sparsity
@@ -2919,7 +2983,9 @@ static void glasso_cpu_part(void *arg, uint32_t tid)
             for (uint32_t j = i + 1u; j < P; j++) {
                 float a = Th[(size_t)i * P + j];
                 float d = Th[(size_t)j * P + i];
-                float sym = (a == 0.0f && d == 0.0f) ? 0.0f : 0.5f * (a + d);
+                float sym = (a == 0.0f && d == 0.0f)
+                                ? 0.0f
+                                : (0.5f * a + 0.5f * d);
                 Th[(size_t)i * P + j] = sym;
                 Th[(size_t)j * P + i] = sym;
             }
@@ -2930,7 +2996,7 @@ static void glasso_cpu_part(void *arg, uint32_t tid)
         if (!cholesky_spd_logdet_neon(Th, P, L_buf, &logdet_th)) {
             atomic_fetch_or_explicit(&c->flags, PGM_ST_RANGE,
                                      memory_order_relaxed);
-            break;
+            continue;
         }
 
         if (Cov != NULL) memcpy(Cov, W, PP * sizeof(float));
@@ -2939,8 +3005,8 @@ static void glasso_cpu_part(void *arg, uint32_t tid)
             for (uint32_t i = 0u; i < P; i++) {
                 for (uint32_t j = 0u; j < P; j++) {
                     float th = Th[(size_t)i * P + j];
-                    float s_sym = 0.5f * (Sb[(size_t)i * P + j] +
-                                          Sb[(size_t)j * P + i]);
+                    float s_sym = 0.5f * Sb[(size_t)i * P + j] +
+                                  0.5f * Sb[(size_t)j * P + i];
                     tr_st += (double)s_sym * (double)th;
                     if (i != j) l1_off += fabs((double)th);
                     ssq_add_d(&psc, &pss, (double)th);
