@@ -340,7 +340,8 @@ if(NOT CMAKE_C_FLAGS MATCHES "-fsanitize" AND NOT BM_SANITIZE)
             $<TARGET_FILE:test_power> $<TARGET_FILE:test_ts>
             $<TARGET_FILE:test_ctrl> $<TARGET_FILE:test_neuro>
             $<TARGET_FILE:test_thermo> $<TARGET_FILE:test_stat>
-            $<TARGET_FILE:test_mat> $<TARGET_FILE:test_gnss>)
+            $<TARGET_FILE:test_mat> $<TARGET_FILE:test_gnss>
+            $<TARGET_FILE:test_pgm>)
   set_tests_properties(sme_streaming_only PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 # The listings under tests/sme say the check itself works: it must reject SVE
@@ -2652,3 +2653,29 @@ target_link_libraries(test_gnss PRIVATE
   "-framework Foundation")
 add_test(NAME gnss_hw COMMAND test_gnss hw)
 set_tests_properties(gnss_hw PROPERTIES LABELS hw TIMEOUT 600)
+
+# test_pgm verifies the whole-machine baremetal probabilistic graphical models
+# engine: strict NONFINITE > RANGE > ARG validation, exact K^N brute-force
+# enumeration & root-choice / potential-shift invariance for exact tree sum-
+# and max-product, exact tree collapse & Bethe free-energy identity plus pure-
+# double loopy Potts parity for damped LBP, weak duality + monotonic dual
+# descent + zero-gap exact recovery on trees and attractive binary Ising grids
+# for TRW-S/MPLP MAP, exact KKT stationarity + SPD + W*Theta=I + 2x2/diagonal
+# closed-form limits for Graphical Lasso, pure-double digamma/lgamma parity +
+# monotonic ELBO ascent + K=1/uniform-beta limits for LDA CAVI, information-
+# theoretic identities + 100% synthetic tree edge recovery for Chow-Liu MST,
+# and 4-thread CPU TSan stress (non-hw). pgm_hw verifies 1T/10T/GPU/HETERO/AUTO
+# parity across all six pillars, strict MTLStorageModePrivate matrices with
+# NONFINITE > RANGE priority, single-CB chaining of all six _encode APIs at
+# off=4 between 0xA5 guard canaries plus pre-encoder atomicity and 10 in-flight
+# CBs, extreme 0.01/0.50/0.99 HETERO splits + unaligned fallback + 66-call
+# steady info == NULL recalibration, and 4-caller shared-handle GPU/HETERO TSan
+# stress.
+bm_add_test(test_pgm SOURCES test_pgm.m)
+target_compile_options(test_pgm PRIVATE
+  $<$<COMPILE_LANGUAGE:OBJC>:-fobjc-arc>)
+target_link_libraries(test_pgm PRIVATE
+  "-framework Metal"
+  "-framework Foundation")
+add_test(NAME pgm_hw COMMAND test_pgm hw)
+set_tests_properties(pgm_hw PROPERTIES LABELS hw TIMEOUT 600)
