@@ -1252,4 +1252,13 @@ bm_status vs_mech_prepare(const vs_request *request, vs_pair *pair,
 bm_status vs_mag_prepare(const vs_request *request, vs_pair *pair,
                          char *message, size_t message_size);
 
+// Whole-machine baremetal computational hydrology, 2D well-balanced
+// shallow-water flood hydraulics, 1D Saint-Venant river routing, Richards
+// vadose infiltration, unconfined/confined aquifer seepage, watershed
+// rainfall-runoff + snowmelt + Muskingum-Cunge routing, and 2D solute
+// advection-dispersion + Exner bedload sediment cases raced head to head
+// against Apple MPSGraph (exL1/exL0/L1/L0 + .ev), Accelerate (vDSP / vForce),
+// and zero-malloc 10-core GCD baselines.
+bm_status vs_hydro_prepare(const vs_request *request, vs_pair *pair,
+                           char *message, size_t message_size);
 #endif

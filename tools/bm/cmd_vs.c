@@ -764,6 +764,12 @@ typedef struct vs_case {
 #define MAG_HYSTERESIS_SIZES "2048x128 4096x128 4096x256 8192x256"
 #define MAG_GNEB_SIZES "512x16x64 1024x16x64 1024x32x64 2048x16x64"
 #define MAG_THERMAL_SIZES "4096x512 8192x512 8192x1024 16384x1024"
+#define HYDRO_SWE2D_SIZES "128x128x32 256x256x32 256x256x64 512x512x32"
+#define HYDRO_SV_SIZES "256x128x64 512x128x64 512x256x64 1024x256x64"
+#define HYDRO_RICHARDS_SIZES "1024x64x32 2048x64x32 2048x128x32 4096x128x32"
+#define HYDRO_AQUIFER_SIZES "128x128x64 256x256x64 512x512x64 512x512x128"
+#define HYDRO_RUNOFF_SIZES "4096x512 8192x512 8192x1024 16384x1024"
+#define HYDRO_SEDIMENT_SIZES "128x128x32 256x256x32 256x256x64 512x512x32"
 
 // One line per case. A case on another device brings its own prepare.
 static const vs_case cases[] = {
@@ -4629,6 +4635,42 @@ static const vs_case cases[] = {
      "10-core GCD thermal Brown-LLG",
      "bm_gpu_mag_thermal_f32 (HETERO Metal + 10-core NEON thermal sLLG)",
      MAG_THERMAL_SIZES, "512x128", vs_mag_prepare},
+    // Whole-machine baremetal computational hydrology, 2D shallow-water flood
+    // hydraulics, 1D Saint-Venant river routing, Richards vadose infiltration,
+    // unconfined aquifer seepage, watershed runoff & snowmelt, and 2D solute
+    // advection-dispersion + Exner sediment morphodynamics raced against Apple
+    // MPSGraph (exL1/exL0/L1/L0 + .ev), Accelerate (vDSP / vForce), and
+    // zero-malloc 10-core GCD baselines.
+    {"gpu.hydro.swe2d.f32",
+     "fastest passing of Apple MPSGraph (exL1/exL0/L1/L0 + .ev), Accelerate "
+     "vDSP + 10-core GCD, and zero-malloc 10-core GCD SWE2D",
+     "bm_gpu_hydro_swe2d_f32 (single-CB 18x18-SRAM Metal HLLC SWE2D)",
+     HYDRO_SWE2D_SIZES, "64x64x8", vs_hydro_prepare},
+    {"gpu.hydro.saint_venant.f32",
+     "fastest passing of Apple MPSGraph (exL1/exL0/L1/L0 + .ev), Accelerate "
+     "vForce + 10-core GCD, and zero-malloc 10-core GCD Saint-Venant",
+     "bm_gpu_hydro_saint_venant_f32 (single-CB TG-SRAM Metal MUSCL-HLLC)",
+     HYDRO_SV_SIZES, "64x64x16", vs_hydro_prepare},
+    {"hydro.hetero.richards.f32",
+     "fastest passing of Accelerate vForce + 10-core GCD and zero-malloc "
+     "10-core GCD Richards modified-Picard infiltration",
+     "bm_gpu_hydro_richards_f32 (HETERO SG32-PCR Metal + 10-core NEON)",
+     HYDRO_RICHARDS_SIZES, "256x32x8", vs_hydro_prepare},
+    {"gpu.hydro.aquifer.f32",
+     "fastest passing of Apple MPSGraph (exL1/exL0/L1/L0 + .ev), Accelerate "
+     "vDSP + 10-core GCD, and zero-malloc 10-core GCD Dupuit-Boussinesq PCG",
+     "bm_gpu_hydro_aquifer_f32 (single-CB 32x16-SRAM Metal Jacobi-PCG)",
+     HYDRO_AQUIFER_SIZES, "64x64x16", vs_hydro_prepare},
+    {"hydro.hetero.runoff.f32",
+     "fastest passing of Accelerate vForce + 10-core GCD and zero-malloc "
+     "10-core GCD watershed SCS-CN + snowmelt + Muskingum-Cunge",
+     "bm_gpu_hydro_runoff_f32 (HETERO 32x32-SRAM Metal + 10-core NEON)",
+     HYDRO_RUNOFF_SIZES, "512x128", vs_hydro_prepare},
+    {"gpu.hydro.sediment.f32",
+     "fastest passing of Apple MPSGraph (exL1/exL0/L1/L0 + .ev), Accelerate "
+     "vDSP + 10-core GCD, and zero-malloc 10-core GCD TVD-MUSCL + Exner",
+     "bm_gpu_hydro_sediment_f32 (single-CB 20x20-SRAM Metal TVD-MUSCL Exner)",
+     HYDRO_SEDIMENT_SIZES, "64x64x8", vs_hydro_prepare},
 };
 
 #define CASE_COUNT (sizeof cases / sizeof cases[0])

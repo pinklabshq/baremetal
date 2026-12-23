@@ -452,6 +452,7 @@ set(BM_SOURCES
   tools/bm/vs_geodyn.m
   tools/bm/vs_mech.m
   tools/bm/vs_mag.m
+  tools/bm/vs_hydro.m
 )
 
 # Streaming-mode code needs the M4's SME2. -mcpu=apple-m4 enables it only
