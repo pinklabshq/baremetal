@@ -122,5 +122,6 @@
 #include <baremetal/nuclear.h>
 #include <baremetal/aero.h>
 #include <baremetal/gr.h>
+#include <baremetal/battery.h>
 
 #endif
