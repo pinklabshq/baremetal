@@ -115,5 +115,6 @@
 #include <baremetal/stat.h>
 #include <baremetal/mat.h>
 #include <baremetal/gnss.h>
+#include <baremetal/pgm.h>
 
 #endif
