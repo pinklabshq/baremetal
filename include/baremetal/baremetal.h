@@ -119,5 +119,6 @@
 #include <baremetal/porous.h>
 #include <baremetal/semi.h>
 #include <baremetal/acoustics.h>
+#include <baremetal/nuclear.h>
 
 #endif
