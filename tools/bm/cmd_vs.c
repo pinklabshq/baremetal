@@ -4185,6 +4185,44 @@ static const vs_case cases[] = {
      "$NEWLAPACK/BLAS + 10-core GCD, and zero-malloc 10-core GCD ES-MDA",
      "bm_gpu_porous_esmda_f32 (HETERO Metal MMA+SRAM-Chol + 10-core SME2)",
      POROUS_ESMDA_SIZES, "4x512x64x16", vs_porous_prepare},
+    // Whole-machine baremetal semiconductor TCAD, quantum transport &
+    // computational lithography cases (2D Scharfetter-Gummel drift-diffusion,
+    // batched self-consistent 1D Schrodinger-Poisson, batched ballistic NEGF
+    // RGF, 2D/3D nonlinear Fickian dopant diffusion, bit-identical Ensemble
+    // Monte Carlo, and Hopkins SOCS EUV/DUV aerial image & adjoint OPC) raced
+    // against Apple MPSGraph, Accelerate, and zero-malloc 10-core GCD.
+    {"gpu.semi.drift_diff.f32",
+     "fastest passing of Apple MPSGraph (exL1/exL0/L1/L0 + .ev), Accelerate "
+     "vForce + 10-core GCD, and zero-malloc 10-core GCD",
+     "bm_gpu_semi_drift_diff_f32 (single-CB Metal Scharfetter-Gummel DD)",
+     "128x128x16 256x128x16 256x256x16 512x256x16", "64x64x8",
+     vs_semi_prepare},
+    {"semi.hetero.schrodinger_poisson.f32",
+     "fastest passing of Accelerate $NEWLAPACK (sstevd_) + 10-core GCD and "
+     "zero-malloc 10-core GCD self-consistent 1D Schrodinger-Poisson",
+     "bm_gpu_semi_schrodinger_poisson_f32 (HETERO Metal sg32 df2 + 10-core NEON)",
+     "128x64x8 256x64x8 512x64x8 512x128x8", "32x32x4", vs_semi_prepare},
+    {"semi.hetero.negf_rgf.f32",
+     "fastest passing of Accelerate vForce + 10-core GCD and zero-malloc "
+     "10-core GCD ballistic NEGF Recursive Green's Function",
+     "bm_gpu_semi_negf_rgf_f32 (HETERO Metal SRAM RGF + 10-core NEON)",
+     "16x256x64 32x256x64 64x256x128 64x512x128", "8x64x32", vs_semi_prepare},
+    {"gpu.semi.dopant_diff.f32",
+     "fastest passing of Apple MPSGraph (exL1/exL0/L1/L0 + .ev), Accelerate "
+     "vDSP + 10-core GCD, and zero-malloc 10-core GCD",
+     "bm_gpu_semi_dopant_diff_f32 (single-CB Metal 2.5D SRAM nonlinear FV)",
+     "64x64x64x16 96x96x64x16 128x128x64x16 128x128x128x16", "32x32x32x4",
+     vs_semi_prepare},
+    {"semi.hetero.emc.f32",
+     "fastest passing of Accelerate vForce + 10-core GCD and zero-malloc "
+     "10-core GCD Philox4x32-10 Ensemble Monte Carlo",
+     "bm_gpu_semi_emc_f32 (HETERO bit-identical Metal + 10-core NEON EMC)",
+     "65536x64 131072x64 262144x64 524288x64", "16384x16", vs_semi_prepare},
+    {"gpu.semi.litho_opc.f32",
+     "fastest passing of Apple MPSGraph 2D FFT (exL1/exL0/L1/L0 + .ev), "
+     "Accelerate vDSP 2D FFT + 10-core GCD, and zero-malloc 10-core GCD",
+     "bm_gpu_semi_litho_opc_f32 (single-CB Metal Stockham SOCS + adjoint OPC)",
+     "256x8x8 512x8x8 512x16x8 1024x8x8", "128x4x4", vs_semi_prepare},
 };
 
 #define CASE_COUNT (sizeof cases / sizeof cases[0])

@@ -1128,4 +1128,15 @@ bm_status vs_pgm_prepare(const vs_request *request, vs_pair *pair,
 bm_status vs_porous_prepare(const vs_request *request, vs_pair *pair,
                             char *message, size_t message_size);
 
+// Whole-machine baremetal semiconductor TCAD, quantum transport & computational
+// lithography cases (single-CB 2D Scharfetter-Gummel nonlinear drift-diffusion,
+// HETERO batched self-consistent 1D Schrodinger-Poisson, HETERO batched NEGF
+// Recursive Green's Function, single-CB 2D/3D nonlinear Fickian dopant
+// diffusion, HETERO bit-identical Philox4x32-10 Ensemble Monte Carlo, and
+// single-CB Hopkins SOCS EUV/DUV aerial image & adjoint OPC) raced head to head
+// against Apple MPSGraph (exL1/exL0/L1/L0 + .ev), Accelerate ($NEWLAPACK /
+// vDSP / vForce), and zero-malloc 10-core GCD.
+bm_status vs_semi_prepare(const vs_request *request, vs_pair *pair,
+                          char *message, size_t message_size);
+
 #endif
