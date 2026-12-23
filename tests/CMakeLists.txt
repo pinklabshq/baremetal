@@ -342,7 +342,8 @@ if(NOT CMAKE_C_FLAGS MATCHES "-fsanitize" AND NOT BM_SANITIZE)
             $<TARGET_FILE:test_thermo> $<TARGET_FILE:test_stat>
             $<TARGET_FILE:test_mat> $<TARGET_FILE:test_gnss>
             $<TARGET_FILE:test_pgm> $<TARGET_FILE:test_porous>
-            $<TARGET_FILE:test_semi> $<TARGET_FILE:test_acoustics>)
+            $<TARGET_FILE:test_semi> $<TARGET_FILE:test_acoustics>
+            $<TARGET_FILE:test_nuclear>)
   set_tests_properties(sme_streaming_only PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 # The listings under tests/sme say the check itself works: it must reject SVE
@@ -2760,3 +2761,32 @@ target_link_libraries(test_acoustics PRIVATE
   "-framework Foundation")
 add_test(NAME acoustics_hw COMMAND test_acoustics hw)
 set_tests_properties(acoustics_hw PROPERTIES LABELS hw TIMEOUT 600)
+
+# test_nuclear verifies the whole-machine nuclear reactor physics engine:
+# strict parameter and data validation with NONFINITE > RANGE > ARG priority,
+# 3D multi-group diffusion geometric buckling + exact 2-group analytical k_eff
+# + neutron balance + symmetry proofs, CRAM-16 Bateman exponential decay /
+# 3-nuclide analytical chain / atom conservation / stiff 16-nuclide Xe-135 &
+# Sm-149 equilibrium proofs, 6-group point kinetics steady-state / prompt-jump
+# / Nordheim Inhour period / adiabatic Fuchs-Hansen pulse energy proofs, 3D
+# two-group NEM coarse-mesh buckling / balance / quarter-core symmetry / ADF
+# proofs, subchannel first-law enthalpy conservation / analytical parabolic
+# fuel conduction / void-bounds proofs, 3D adjoint eigenvalue equality /
+# adjoint operator identity / first-order perturbation worth vs direct finite-
+# difference re-solve proofs, 1T == 10T parity, and 4-thread CPU TSan stress
+# (non-hw); nuclear_hw covers CPU/GPU/HETERO/AUTO parity across all six pillars
+# (including M=16/32/48/64 CRAM-16, 4-group diff3d, tabulated kinetics, ADF
+# NEM, Kirchhoff-log subchannel, and 4-channel adjoint perturbations), strict
+# 4-mode MTLStorageModePrivate handling with NONFINITE > RANGE priority,
+# single-CB chaining of all six _encode APIs at off4=4u between 0xA5 guard
+# canaries plus pre-encoder atomicity and 8 concurrent in-flight CBs, extreme
+# 0.01/0.50/0.99 HETERO splits + unaligned fallbacks + 66-call steady
+# info==NULL recalibration, and 4-caller shared-handle GPU/HETERO TSan stress.
+bm_add_test(test_nuclear SOURCES test_nuclear.m)
+target_compile_options(test_nuclear PRIVATE
+  $<$<COMPILE_LANGUAGE:OBJC>:-fobjc-arc>)
+target_link_libraries(test_nuclear PRIVATE
+  "-framework Metal"
+  "-framework Foundation")
+add_test(NAME nuclear_hw COMMAND test_nuclear hw)
+set_tests_properties(nuclear_hw PROPERTIES LABELS hw TIMEOUT 600)
