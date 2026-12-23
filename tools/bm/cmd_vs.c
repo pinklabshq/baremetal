@@ -751,6 +751,12 @@ typedef struct vs_case {
 #define BIOMED_MUSCLE_SIZES "4096x32x6 8192x32x6 16384x32x6 16384x48x8"
 #define BIOMED_BIOHEAT_SIZES                                                   \
     "64x64x64x32 96x96x64x32 128x128x64x16 128x128x64x32"
+#define GEODYN_STOKES_SIZES "128x128x64 256x256x64 512x512x64 1024x1024x32"
+#define GEODYN_OKADA_SIZES "16384x128 32768x128 65536x128 65536x256"
+#define GEODYN_FLEXURE_SIZES "256x256x64 512x512x64 1024x1024x64 2048x2048x32"
+#define GEODYN_SUBDUCTION_SIZES "256x128x64 512x256x64 1024x512x64 1024x512x128"
+#define GEODYN_VISCOELASTIC_SIZES "16384x128 32768x128 65536x128 65536x256"
+#define GEODYN_GIA_SIZES "256x256x32 512x512x32 1024x1024x32 1024x1024x64"
 
 // One line per case. A case on another device brings its own prepare.
 static const vs_case cases[] = {
@@ -4506,6 +4512,44 @@ static const vs_case cases[] = {
      "vForce + 10-core GCD, and zero-malloc 10-core GCD",
      "bm_gpu_biomed_bioheat_f32 (single-CB 2.5D Z-stream Metal Pennes bioheat)",
      BIOMED_BIOHEAT_SIZES, "32x32x32x8", vs_biomed_prepare},
+    // Whole-machine baremetal computational geodynamics, tectonics, and
+    // planetary mantle physics engine (single-CB GPU variable-viscosity mantle
+    // Stokes multigrid, HETERO Okada fault dislocation + dCFS, single-CB GPU
+    // heterogeneous 2D lithospheric flexure, single-CB GPU 2D subduction
+    // corner-flow ADI, HETERO Maxwell/Burgers viscoelastic + R&S friction, and
+    // single-CB GPU spectral GIA + sea-level equation) raced against Apple
+    // MPSGraph (exL1/exL0/L1/L0 + .ev), Accelerate (vDSP / vForce), and
+    // zero-malloc 10-core GCD baselines.
+    {"gpu.geodyn.stokes.f32",
+     "fastest passing of Apple MPSGraph (exL1/exL0/L1/L0 + .ev), Accelerate "
+     "vDSP + 10-core GCD, and zero-malloc 10-core GCD Stokes multigrid",
+     "bm_gpu_geodyn_stokes_f32 (single-CB Metal staggered-MAC multigrid)",
+     GEODYN_STOKES_SIZES, "64x64x16", vs_geodyn_prepare},
+    {"geodyn.hetero.okada.f32",
+     "fastest passing of Apple MPSGraph (exL1/exL0/L1/L0 + .ev), Accelerate "
+     "vForce + 10-core GCD, and zero-malloc 10-core GCD Okada + dCFS",
+     "bm_gpu_geodyn_okada_f32 (HETERO 32-fault SRAM Metal + 10-core NEON)",
+     GEODYN_OKADA_SIZES, "2048x32", vs_geodyn_prepare},
+    {"gpu.geodyn.flexure.f32",
+     "fastest passing of Apple MPSGraph (exL1/exL0/L1/L0 + .ev), Accelerate "
+     "vDSP + 10-core GCD, and zero-malloc 10-core GCD biharmonic PCG",
+     "bm_gpu_geodyn_flexure_f32 (single-CB fused 13-pt SRAM Metal PCG)",
+     GEODYN_FLEXURE_SIZES, "64x64x16", vs_geodyn_prepare},
+    {"gpu.geodyn.subduction.f32",
+     "fastest passing of Apple MPSGraph (exL1/exL0/L1/L0 + .ev), Accelerate "
+     "vDSP + 10-core GCD, and zero-malloc 10-core GCD subduction ADI",
+     "bm_gpu_geodyn_subduction_f32 (single-CB Metal Wang-PCR upwind ADI)",
+     GEODYN_SUBDUCTION_SIZES, "64x32x16", vs_geodyn_prepare},
+    {"geodyn.hetero.viscoelastic.f32",
+     "fastest passing of Accelerate vForce + 10-core GCD and zero-malloc "
+     "10-core GCD Burgers/Maxwell + R&S friction",
+     "bm_gpu_geodyn_viscoelastic_f32 (HETERO SRAM-staged Metal + 10-core NEON)",
+     GEODYN_VISCOELASTIC_SIZES, "2048x32", vs_geodyn_prepare},
+    {"gpu.geodyn.gia.f32",
+     "fastest passing of Apple MPSGraph FFT (exL1/exL0/L1/L0 + .ev), "
+     "Accelerate vDSP_fft2d + 10-core GCD, and zero-malloc 10-core GCD GIA",
+     "bm_gpu_geodyn_gia_f32 (single-CB Metal packed 2D FFT + SLE)",
+     GEODYN_GIA_SIZES, "64x64x8", vs_geodyn_prepare},
 };
 
 #define CASE_COUNT (sizeof cases / sizeof cases[0])

@@ -1217,4 +1217,17 @@ bm_status vs_econ_prepare(const vs_request *request, vs_pair *pair,
 bm_status vs_biomed_prepare(const vs_request *request, vs_pair *pair,
                             char *message, size_t message_size);
 
+// Whole-machine baremetal computational geodynamics, tectonics, and planetary
+// mantle physics cases (single-CB GPU variable-viscosity mantle Stokes
+// convection, HETERO Okada rectangular fault elastic dislocation + stress +
+// Coulomb CFS, single-CB GPU heterogeneous-rigidity 2D lithospheric flexure,
+// single-CB GPU 2D subduction-zone corner-flow thermal advection-diffusion,
+// HETERO batched Maxwell/Burgers viscoelastic relaxation + rate-and-state
+// fault friction, and single-CB GPU spectral Glacial Isostatic Adjustment +
+// viscoelastic sea-level equation) raced head to head against Apple MPSGraph
+// (exL1/exL0/L1/L0 + .ev), Accelerate (vDSP / vForce), and zero-malloc
+// 10-core GCD baselines.
+bm_status vs_geodyn_prepare(const vs_request *request, vs_pair *pair,
+                            char *message, size_t message_size);
+
 #endif
