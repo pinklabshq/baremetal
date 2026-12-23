@@ -1106,4 +1106,14 @@ bm_status vs_mat_prepare(const vs_request *request, vs_pair *pair,
 bm_status vs_gnss_prepare(const vs_request *request, vs_pair *pair,
                           char *message, size_t message_size);
 
+// Whole-machine baremetal probabilistic graphical models cases (HETERO batched
+// exact tree sum-product + max-product, HETERO single-CB damped log-domain LBP
+// on 2D grids, HETERO single-CB parallel TRW-S/MPLP dual-decomposition MAP,
+// HETERO batched Graphical Lasso BCD, HETERO batched LDA variational E-step
+// CAVI, and HETERO batched pairwise MI + Chow-Liu MST) raced against Apple
+// MPSGraph (exL1/exL0/L1/L0 + .ev), Accelerate ($NEWLAPACK/BLAS, vForce), and
+// zero-malloc 10-core GCD baselines.
+bm_status vs_pgm_prepare(const vs_request *request, vs_pair *pair,
+                         char *message, size_t message_size);
+
 #endif

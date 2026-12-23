@@ -703,6 +703,12 @@ typedef struct vs_case {
 #define MAT_CP_SIZES "16384x32 32768x32 65536x32 131072x32"
 #define MAT_EAM_SIZES "16384 32768 65536 131072"
 #define MAT_XRD_SIZES "4096x512 8192x512 16384x512 32768x512"
+#define PGM_TREE_SIZES "256x128x16 512x128x16 512x256x16 256x128x32"
+#define PGM_LBP_SIZES "64x1024x8 128x1024x8 128x2048x8 64x1024x16"
+#define PGM_TRW_SIZES "64x1024x8 128x1024x8 128x2048x8 64x1024x16"
+#define PGM_GLASSO_SIZES "256x32 512x32 256x64 512x64"
+#define PGM_CAVI_SIZES "4096x64x32 8192x64x32 8192x64x64 16384x64x32"
+#define PGM_CL_SIZES "64x4096x64 128x4096x64 64x4096x128 32x8192x128"
 
 // One line per case. A case on another device brings its own prepare.
 static const vs_case cases[] = {
@@ -4103,6 +4109,38 @@ static const vs_case cases[] = {
      "10-core GCD double-difference RTK + RAIM",
      "bm_gpu_gnss_rtk_raim_f32 (HETERO Metal sg32 df2 + 10-core NEON RTK/RAIM)",
      "8192x12 16384x12 32768x12 65536x12", "512x8", vs_gnss_prepare},
+    // Whole-machine baremetal probabilistic graphical models cases: exact tree
+    // sum/max-product, damped log-domain LBP, parallel TRW-S/MPLP MAP,
+    // Graphical Lasso BCD, LDA variational CAVI, and Chow-Liu MST learning.
+    {"pgm.hetero.tree_exact.f32",
+     "fastest passing of Apple MPSGraph (exL1/exL0/L1/L0 + .ev), Accelerate "
+     "vForce + 10-core GCD, and zero-malloc 10-core GCD exact tree BP",
+     "bm_gpu_pgm_tree_exact_f32 (HETERO coalesced Metal + 10-core NEON)",
+     PGM_TREE_SIZES, "32x32x8", vs_pgm_prepare},
+    {"pgm.hetero.lbp.f32",
+     "fastest passing of Apple MPSGraph (exL1/exL0/L1/L0 + .ev), Accelerate "
+     "vForce + 10-core GCD, and zero-malloc 10-core GCD damped LBP",
+     "bm_gpu_pgm_lbp_f32 (HETERO single-CB Metal + 10-core NEON LBP)",
+     PGM_LBP_SIZES, "8x64x4", vs_pgm_prepare},
+    {"pgm.hetero.trw_map.f32",
+     "zero-malloc 10-core GCD edge-colored TRW-S/MPLP dual-decomposition MAP",
+     "bm_gpu_pgm_trw_map_f32 (HETERO single-CB Metal + 10-core NEON TRW-S)",
+     PGM_TRW_SIZES, "8x64x4", vs_pgm_prepare},
+    {"pgm.hetero.glasso.f32",
+     "fastest passing of Accelerate $NEWLAPACK/BLAS + 10-core GCD and "
+     "zero-malloc 10-core GCD Graphical Lasso BCD",
+     "bm_gpu_pgm_glasso_f32 (HETERO SRAM-resident Metal + 10-core NEON GLASSO)",
+     PGM_GLASSO_SIZES, "32x16", vs_pgm_prepare},
+    {"pgm.hetero.cavi.f32",
+     "fastest passing of Apple MPSGraph (exL1/exL0/L1/L0 + .ev), Accelerate "
+     "vForce + 10-core GCD, and zero-malloc 10-core GCD LDA CAVI",
+     "bm_gpu_pgm_cavi_f32 (HETERO register-resident Metal + 10-core NEON CAVI)",
+     PGM_CAVI_SIZES, "512x32x16", vs_pgm_prepare},
+    {"pgm.hetero.chow_liu.f32",
+     "fastest passing of Accelerate vForce + 10-core GCD and zero-malloc "
+     "10-core GCD pairwise MI + Chow-Liu MST",
+     "bm_gpu_pgm_chow_liu_f32 (HETERO ballot-popcount Metal + 10-core NEON)",
+     PGM_CL_SIZES, "8x512x16", vs_pgm_prepare},
 };
 
 #define CASE_COUNT (sizeof cases / sizeof cases[0])
