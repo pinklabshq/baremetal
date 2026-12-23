@@ -738,9 +738,24 @@ bm_status bm_cpu_semi_drift_diff_f32(
     const uint32_t nc_sw = params->n_cont_sweeps > 0u ? params->n_cont_sweeps : 4u;
     const uint32_t const_mob = (params->flags & BM_SEMI_DD_FLAG_CONST_MOB) != 0u ? 1u : 0u;
 
+    const double cen_x = (mu_n0 * vt) / (dx * vs_n);
+    const double cen_y = (mu_n0 * vt) / (dy * vs_n);
+    const double cep_x = (mu_p0 * vt) / (dx * vs_p);
+    const double cep_y = (mu_p0 * vt) / (dy * vs_p);
+    const double jn_fx_chk = (q_chg * vt * mu_n0 * n_scale) / dx;
+    const double jn_fy_chk = (q_chg * vt * mu_n0 * n_scale) / dy;
+    const double jp_fx_chk = (q_chg * vt * mu_p0 * n_scale) / dx;
+    const double jp_fy_chk = (q_chg * vt * mu_p0 * n_scale) / dy;
+
     if (!isfinite(kappa_p) || !isfinite((float)kappa_p) ||
-        !isfinite((float)ni_n) || !isfinite((float)(ni_n * ni_n)) ||
-        !isfinite((float)r_scale_n) || !isfinite((float)r_scale_p)) {
+        !isfinite((float)ni_n) || !((float)ni_n > 0.0f) ||
+        !isfinite((float)(ni_n * ni_n)) || !((float)(ni_n * ni_n) > 0.0f) ||
+        !isfinite((float)r_scale_n) || !isfinite((float)r_scale_p) ||
+        !isfinite((float)ca_n) || !isfinite((float)ca_p) ||
+        !isfinite((float)cen_x) || !isfinite((float)cen_y) ||
+        !isfinite((float)cep_x) || !isfinite((float)cep_y) ||
+        !isfinite((float)jn_fx_chk) || !isfinite((float)jn_fy_chk) ||
+        !isfinite((float)jp_fx_chk) || !isfinite((float)jp_fy_chk)) {
         return BM_ERR_RANGE;
     }
 
@@ -1295,6 +1310,25 @@ SEMI_HIDDEN bm_status bm_semi_cpu_sp_range(
     uint32_t b0, uint32_t b1, double *tot_out, uint32_t *iters_out,
     double *ssq_sc_out, double *ssq_ss_out, double *peak_out)
 {
+    {
+        const double dz_nm = (double)params->dz_nm;
+        const double dz_cm = dz_nm * 1.0e-7;
+        const double t0 = SEMI_HBAR2_OVER_2M0_NM2 / ((double)params->m_eff * dz_nm * dz_nm);
+        const double m_dos = params->m_dos > 0.0f ? (double)params->m_dos : (double)params->m_eff;
+        const double g_val = params->g_valley > 0.0f ? (double)params->g_valley : 1.0;
+        const double eps_r = params->eps_r > 0.0f ? (double)params->eps_r : 11.7;
+        const double temp_k = params->temp_k > 0.0f ? (double)params->temp_k : 300.0;
+        const double kbt = SEMI_KB_EV * temp_k;
+        const double n2d_pref = g_val * m_dos * SEMI_DOS2D_CM2_EV * kbt;
+        const double pois_c = (SEMI_Q_E * dz_cm * dz_cm) / (SEMI_EPS0_CM * eps_r);
+        if (!isfinite((float)t0) || !((float)t0 > 0.0f) ||
+            !isfinite((float)(1.0 / t0)) || !((float)(1.0 / t0) > 0.0f) ||
+            !isfinite((float)kbt) || !((float)kbt > 0.0f) ||
+            !isfinite((float)dz_cm) || !((float)dz_cm > 0.0f) ||
+            !isfinite((float)n2d_pref) || !isfinite((float)pois_c)) {
+            return BM_ERR_RANGE;
+        }
+    }
     if (b1 <= b0) {
         if (tot_out != NULL) *tot_out = 0.0;
         if (iters_out != NULL) *iters_out = 0u;
@@ -1673,6 +1707,24 @@ SEMI_HIDDEN bm_status bm_semi_cpu_negf_range(
     uint32_t b1, double *tot_out, double *ssq_sc_out, double *ssq_ss_out,
     double *peak_out)
 {
+    {
+        const double dz_nm = (double)params->dz_nm;
+        const double t0 = SEMI_HBAR2_OVER_2M0_NM2 / ((double)params->m_eff * dz_nm * dz_nm);
+        const double temp_k = params->temp_k > 0.0f ? (double)params->temp_k : 300.0;
+        const double inv_kbt = 1.0 / (SEMI_KB_EV * temp_k);
+        const double g_spin = params->g_spin > 0.0f ? (double)params->g_spin : 2.0;
+        const double i_pref = g_spin * SEMI_Q2_OVER_H_EV;
+        const double n_pref = g_spin / (SEMI_TWO_PI * dz_nm * t0);
+        const double ldos_pref = 1.0 / (SEMI_PI * t0);
+        if (!isfinite((float)t0) || !((float)t0 > 0.0f) ||
+            !isfinite((float)(1.0 / t0)) || !((float)(1.0 / t0) > 0.0f) ||
+            !isfinite((float)inv_kbt) ||
+            !isfinite((float)((double)params->eta_ev / t0)) ||
+            !isfinite((float)i_pref) || !isfinite((float)n_pref) ||
+            !isfinite((float)ldos_pref)) {
+            return BM_ERR_RANGE;
+        }
+    }
     uint32_t ef = 0u;
     for (uint32_t m = 0u; m < params->n_e; m++) {
         if (!isfinite(e_grid[m])) ef |= SEMI_ST_NONFINITE;
@@ -1895,6 +1947,21 @@ bm_status bm_cpu_semi_dopant_diff_f32(
              : 0u},
     };
     if (check_ptr_overlaps(outs, 2u, ins, 2u)) return BM_ERR_ARG;
+
+    const int is_3d_chk = nz > 1u;
+    const float seg_m_chk = params->seg_m > 0.0f ? params->seg_m : 1.0f;
+    const float h_surf_chk = is_3d_chk ? params->dz : params->dy;
+    const float rx_chk = (float)((double)params->dt / ((double)params->dx * (double)params->dx));
+    const float ry_chk = (float)((double)params->dt / ((double)params->dy * (double)params->dy));
+    const float rz_chk = is_3d_chk ? (float)((double)params->dt / ((double)params->dz * (double)params->dz)) : 0.0f;
+    const float seg_fac_chk = params->dt * (params->seg_h / h_surf_chk);
+    const float seg_eq_chk = params->c_surface / seg_m_chk;
+    const float dvol_chk = (float)((double)params->dx * (double)params->dy * (is_3d_chk ? (double)params->dz : 1.0));
+    if (!isfinite(rx_chk) || !isfinite(ry_chk) || !isfinite(rz_chk) ||
+        !isfinite(seg_fac_chk) || !isfinite(seg_eq_chk) ||
+        !isfinite(dvol_chk) || !isfinite(1.0f / params->ni)) {
+        return BM_ERR_RANGE;
+    }
 
     uint32_t vf = 0u;
     for (size_t i = 0u; i < vox; i++) {
@@ -2503,12 +2570,16 @@ SEMI_HIDDEN bm_status bm_semi_cpu_emc_range(
     const double cop1_e = (double)params->c_op1 * (nq1 + 1.0);
     const double cop2_a = (double)params->c_op2 * nq2;
     const double cop2_e = (double)params->c_op2 * (nq2 + 1.0);
+    const double c_ac_t = (double)params->c_ac * (double)params->temp_k;
     const double beta2 = (double)params->beta_bh_nm * (double)params->beta_bh_nm;
 
-    if (!isfinite((float)ck) || !isfinite((float)vel_pref) ||
+    if (!isfinite((float)ck) || !((float)ck > 0.0f) ||
+        !isfinite((float)vel_pref) || !isfinite((float)c_ac_t) ||
         !isfinite((float)cop1_a) || !isfinite((float)cop1_e) ||
         !isfinite((float)cop2_a) || !isfinite((float)cop2_e) ||
-        (params->c_imp > 0.0f && !((float)beta2 > 0.0f))) {
+        (params->c_imp > 0.0f &&
+         (!((float)beta2 > 0.0f) || !((float)(beta2 * beta2) > 0.0f) ||
+          !isfinite((float)((double)params->c_imp / (beta2 * beta2)))))) {
         return BM_ERR_RANGE;
     }
 

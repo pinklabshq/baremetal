@@ -1693,6 +1693,211 @@ static void test_hw_tsan(id<MTLDevice> dev, id<MTLCommandQueue> q)
     bm_gpu_semi_free(ctx);
 }
 
+static void test_cpu_audit_hardening(void)
+{
+    // Derived-parameter float32 overflow guards across all five physics pillars
+    float buf_a[64], buf_b[64], buf_c[64], buf_d[64], buf_e[16], buf_f[16];
+    for (int i = 0; i < 64; i++) {
+        buf_a[i] = 1.0f;
+        buf_b[i] = 0.2f;
+        buf_c[i] = 0.0f;
+        buf_d[i] = 0.0f;
+    }
+    for (int i = 0; i < 16; i++) {
+        buf_e[i] = 0.1f + 0.05f * (float)i;
+        buf_f[i] = 0.05f;
+    }
+
+    // 1. DD extreme tiny dx + large mu_n0 causing cen_x / jn_fx float32 overflow -> BM_ERR_RANGE
+    bm_semi_dd_params dd = make_dd_pn_params(8u, 8u, 1u, 0.0f);
+    dd.dx = 1.0e-38f;
+    dd.mu_n0 = 1.0e10f;
+    CHECK(bm_cpu_semi_drift_diff_f32(buf_a, NULL, NULL, NULL, NULL, NULL, NULL,
+                                     buf_b, buf_c, buf_d, NULL, NULL, NULL, &dd,
+                                     NULL) == BM_ERR_RANGE);
+
+    // 2. SP extreme tiny dz_nm causing t0 float32 overflow -> BM_ERR_RANGE
+    bm_semi_sp_params sp = {.batch = 1u, .nz = 16u, .n_subbands = 2u, .n_iters = 1u,
+                            .dz_nm = 1.0e-25f, .m_eff = 0.19f, .eps_r = 11.7f,
+                            .temp_k = 300.0f, .e_fermi_ev = 0.1f};
+    float sp_ev[2], sp_ec[32];
+    CHECK(bm_cpu_semi_schrodinger_poisson_f32(buf_c, NULL, NULL, sp_ev, sp_ec,
+                                              buf_b, buf_d, NULL, NULL, &sp,
+                                              NULL) == BM_ERR_RANGE);
+
+    // 3. NEGF extreme tiny dz_nm causing t0 float32 overflow -> BM_ERR_RANGE
+    bm_semi_negf_params np = {.batch = 1u, .n_e = 8u, .nz = 16u,
+                              .dz_nm = 1.0e-25f, .m_eff = 0.19f,
+                              .temp_k = 300.0f, .eta_ev = 1.0e-6f};
+    float mu2[2] = {0.3f, 0.1f}, cur1[1];
+    CHECK(bm_cpu_semi_negf_rgf_f32(buf_c, buf_e, buf_f, mu2, buf_b, NULL, buf_d,
+                                   cur1, &np, NULL) == BM_ERR_RANGE);
+
+    // 4. Dopant extreme tiny dx causing rx float32 overflow -> BM_ERR_RANGE
+    bm_semi_dopant_params dfp = {.nx = 8u, .ny = 8u, .nz = 1u, .n_steps = 1u,
+                                 .dx = 1.0e-25f, .dy = 1.0f, .dz = 1.0f,
+                                 .dt = 1.0f, .d0 = 1.0f, .ni = 1.0f};
+    CHECK(bm_cpu_semi_dopant_diff_f32(buf_a, NULL, buf_b, NULL, &dfp, NULL) ==
+          BM_ERR_RANGE);
+
+    // 5. EMC c_ac * temp_k overflow and beta_bh^4 underflow -> BM_ERR_RANGE
+    bm_semi_emc_params ep = make_emc_si_params(16u, 2u, 0.0f, 0.5f);
+    ep.c_ac = 1.0e35f;
+    ep.temp_k = 1.0e5f;
+    CHECK(bm_cpu_semi_emc_f32(buf_c, buf_b, NULL, buf_a, buf_d, NULL, NULL,
+                              NULL, &ep, NULL) == BM_ERR_RANGE);
+    ep = make_emc_si_params(16u, 2u, 0.0f, 0.5f);
+    ep.c_imp = 1.0f;
+    ep.beta_bh_nm = 1.0e-20f;
+    CHECK(bm_cpu_semi_emc_f32(buf_c, buf_b, NULL, buf_a, buf_d, NULL, NULL,
+                              NULL, &ep, NULL) == BM_ERR_RANGE);
+}
+
+static void test_hw_audit_hardening(id<MTLDevice> dev, id<MTLCommandQueue> q)
+{
+    char msg[256] = "";
+    bm_gpu_semi *c_gpu = NULL, *c_het = NULL;
+    CHECK(bm_gpu_semi_create((__bridge void *)dev, (__bridge void *)q, BM_SEMI_GPU,
+                             &c_gpu, msg, sizeof msg) == BM_OK);
+    CHECK(bm_gpu_semi_create((__bridge void *)dev, (__bridge void *)q, BM_SEMI_HETERO,
+                             &c_het, msg, sizeof msg) == BM_OK);
+
+    // 1. SP info->total_value parity on GPU and HETERO (both with & without subband_n_out)
+    {
+        const uint32_t B = 64u, nz = 32u, K = 4u;
+        bm_semi_sp_params sp = {.batch = B, .nz = nz, .n_subbands = K, .n_iters = 4u,
+                                .dz_nm = 0.25f, .m_eff = 0.19f, .g_valley = 2.0f,
+                                .eps_r = 11.7f, .temp_k = 300.0f, .e_fermi_ev = 0.12f,
+                                .mix_alpha = 0.3f, .tol_ev = 1.0e-6f};
+        id<MTLBuffer> b_v0 = alloc_sh(dev, (size_t)B * nz * 4u);
+        id<MTLBuffer> b_ev = alloc_sh(dev, (size_t)B * K * 4u);
+        id<MTLBuffer> b_ec = alloc_sh(dev, (size_t)B * K * nz * 4u);
+        id<MTLBuffer> b_ps = alloc_sh(dev, (size_t)B * nz * 4u);
+        id<MTLBuffer> b_dn = alloc_sh(dev, (size_t)B * nz * 4u);
+        id<MTLBuffer> b_sn = alloc_sh(dev, (size_t)B * K * 4u);
+        for (uint32_t b = 0u; b < B; b++) {
+            for (uint32_t j = 0u; j < nz; j++) {
+                ((float *)b_v0.contents)[(size_t)b * nz + j] =
+                    0.01f * (float)(j + 1u) * (1.0f + 0.005f * (float)b);
+            }
+        }
+        float *r_ev = (float *)calloc((size_t)B * K, sizeof(float));
+        float *r_ec = (float *)calloc((size_t)B * K * nz, sizeof(float));
+        float *r_ps = (float *)calloc((size_t)B * nz, sizeof(float));
+        float *r_dn = (float *)calloc((size_t)B * nz, sizeof(float));
+        bm_semi_info cpu_inf, gpu_inf, gpu_nosn_inf, het_inf;
+        CHECK(bm_cpu_semi_schrodinger_poisson_f32(
+                  (const float *)b_v0.contents, NULL, NULL, r_ev, r_ec, r_ps,
+                  r_dn, NULL, NULL, &sp, &cpu_inf) == BM_OK);
+        CHECK(cpu_inf.total_value > 0.0);
+        CHECK(bm_gpu_semi_schrodinger_poisson_f32(
+                  c_gpu, mk_buf(b_v0, 0u), null_buf(), null_buf(),
+                  mk_buf(b_ev, 0u), mk_buf(b_ec, 0u), mk_buf(b_ps, 0u),
+                  mk_buf(b_dn, 0u), mk_buf(b_sn, 0u), null_buf(), &sp,
+                  &gpu_inf) == BM_OK);
+        CHECK(fabs(gpu_inf.total_value - cpu_inf.total_value) /
+                  cpu_inf.total_value < 1.0e-4);
+        CHECK(bm_gpu_semi_schrodinger_poisson_f32(
+                  c_gpu, mk_buf(b_v0, 0u), null_buf(), null_buf(),
+                  mk_buf(b_ev, 0u), mk_buf(b_ec, 0u), mk_buf(b_ps, 0u),
+                  mk_buf(b_dn, 0u), null_buf(), null_buf(), &sp,
+                  &gpu_nosn_inf) == BM_OK);
+        CHECK(fabs(gpu_nosn_inf.total_value - cpu_inf.total_value) /
+                  cpu_inf.total_value < 1.0e-4);
+        CHECK(bm_gpu_semi_set_split(c_het, 0.5f) == BM_OK);
+        CHECK(bm_gpu_semi_schrodinger_poisson_f32(
+                  c_het, mk_buf(b_v0, 0u), null_buf(), null_buf(),
+                  mk_buf(b_ev, 0u), mk_buf(b_ec, 0u), mk_buf(b_ps, 0u),
+                  mk_buf(b_dn, 0u), null_buf(), null_buf(), &sp,
+                  &het_inf) == BM_OK);
+        CHECK(het_inf.gpu_items > 0u && het_inf.cpu_items > 0u);
+        CHECK(fabs(het_inf.total_value - cpu_inf.total_value) /
+                  cpu_inf.total_value < 1.0e-4);
+        free(r_ev); free(r_ec); free(r_ps); free(r_dn);
+    }
+
+    // 2. EMC info parity with NULL optional outputs (vel_out/energy_out/scatter_out == NULL)
+    {
+        const uint32_t np = 2048u;
+        bm_semi_emc_params ep = make_emc_si_params(np, 16u, 5.0e-4f, 0.5f);
+        id<MTLBuffer> b_pi = alloc_sh(dev, (size_t)np * 12u);
+        id<MTLBuffer> b_ki = alloc_sh(dev, (size_t)np * 12u);
+        id<MTLBuffer> b_po = alloc_sh(dev, (size_t)np * 12u);
+        id<MTLBuffer> b_ko = alloc_sh(dev, (size_t)np * 12u);
+        memset(b_pi.contents, 0, (size_t)np * 12u);
+        for (uint32_t i = 0u; i < np * 3u; i++) {
+            ((float *)b_ki.contents)[i] = 0.25f * sinf((float)i * 0.13f);
+        }
+        float *r_po = (float *)calloc((size_t)np * 3u, sizeof(float));
+        float *r_ko = (float *)calloc((size_t)np * 3u, sizeof(float));
+        bm_semi_info cpu_inf, gpu_inf, het_inf;
+        CHECK(bm_cpu_semi_emc_f32((const float *)b_pi.contents,
+                                  (const float *)b_ki.contents, NULL, r_po,
+                                  r_ko, NULL, NULL, NULL, &ep, &cpu_inf) == BM_OK);
+        CHECK(cpu_inf.aux_count > 0u && cpu_inf.total_value > 0.0 &&
+              cpu_inf.output_rms > 0.0 && cpu_inf.output_peak > 0.0);
+        CHECK(bm_gpu_semi_emc_f32(c_gpu, mk_buf(b_pi, 0u), mk_buf(b_ki, 0u),
+                                  null_buf(), mk_buf(b_po, 0u), mk_buf(b_ko, 0u),
+                                  null_buf(), null_buf(), null_buf(), &ep,
+                                  &gpu_inf) == BM_OK);
+        CHECK(gpu_inf.aux_count == cpu_inf.aux_count);
+        CHECK(fabs(gpu_inf.total_value - cpu_inf.total_value) /
+                  cpu_inf.total_value < 1.0e-5);
+        CHECK(fabs(gpu_inf.aux_value - cpu_inf.aux_value) /
+                  fmax(fabs(cpu_inf.aux_value), 1.0e-6) < 1.0e-5);
+        CHECK(fabs(gpu_inf.output_rms - cpu_inf.output_rms) /
+                  cpu_inf.output_rms < 1.0e-5);
+        CHECK(fabs(gpu_inf.output_peak - cpu_inf.output_peak) /
+                  cpu_inf.output_peak < 1.0e-5);
+        CHECK(bm_gpu_semi_set_split(c_het, 0.5f) == BM_OK);
+        CHECK(bm_gpu_semi_emc_f32(c_het, mk_buf(b_pi, 0u), mk_buf(b_ki, 0u),
+                                  null_buf(), mk_buf(b_po, 0u), mk_buf(b_ko, 0u),
+                                  null_buf(), null_buf(), null_buf(), &ep,
+                                  &het_inf) == BM_OK);
+        CHECK(het_inf.gpu_items > 0u && het_inf.cpu_items > 0u);
+        CHECK(het_inf.aux_count == cpu_inf.aux_count);
+        CHECK(fabs(het_inf.total_value - cpu_inf.total_value) /
+                  cpu_inf.total_value < 1.0e-5);
+        CHECK(fabs(het_inf.output_rms - cpu_inf.output_rms) /
+                  cpu_inf.output_rms < 1.0e-5);
+        CHECK(fabs(het_inf.output_peak - cpu_inf.output_peak) /
+                  cpu_inf.output_peak < 1.0e-5);
+        free(r_po); free(r_ko);
+    }
+
+    // 3. GPU derived-parameter overflow guards -> BM_ERR_RANGE
+    {
+        id<MTLBuffer> ba = alloc_sh(dev, 512u);
+        id<MTLBuffer> bb = alloc_sh(dev, 512u);
+        id<MTLBuffer> bc = alloc_sh(dev, 512u);
+        id<MTLBuffer> bd = alloc_sh(dev, 512u);
+        bm_semi_dd_params dd = make_dd_pn_params(8u, 8u, 1u, 0.0f);
+        dd.dx = 1.0e-38f;
+        dd.mu_n0 = 1.0e10f;
+        CHECK(bm_gpu_semi_drift_diff_f32(
+                  c_gpu, mk_buf(ba, 0u), null_buf(), null_buf(), null_buf(),
+                  null_buf(), null_buf(), null_buf(), mk_buf(bb, 0u),
+                  mk_buf(bc, 0u), mk_buf(bd, 0u), null_buf(), null_buf(),
+                  null_buf(), &dd, NULL) == BM_ERR_RANGE);
+        bm_semi_dopant_params dfp = {.nx = 8u, .ny = 8u, .nz = 1u, .n_steps = 1u,
+                                     .dx = 1.0e-25f, .dy = 1.0f, .dz = 1.0f,
+                                     .dt = 1.0f, .d0 = 1.0f, .ni = 1.0f};
+        CHECK(bm_gpu_semi_dopant_diff_f32(c_gpu, mk_buf(ba, 0u), null_buf(),
+                                          mk_buf(bb, 0u), null_buf(), &dfp,
+                                          NULL) == BM_ERR_RANGE);
+        bm_semi_emc_params ep = make_emc_si_params(16u, 2u, 0.0f, 0.5f);
+        ep.c_ac = 1.0e35f;
+        ep.temp_k = 1.0e5f;
+        CHECK(bm_gpu_semi_emc_f32(c_gpu, mk_buf(ba, 0u), mk_buf(bb, 0u),
+                                  null_buf(), mk_buf(bc, 0u), mk_buf(bd, 0u),
+                                  null_buf(), null_buf(), null_buf(), &ep,
+                                  NULL) == BM_ERR_RANGE);
+    }
+
+    bm_gpu_semi_free(c_gpu);
+    bm_gpu_semi_free(c_het);
+}
+
 int main(int argc, char **argv)
 {
     const int hw = (argc > 1 && strcmp(argv[1], "hw") == 0);
@@ -1705,6 +1910,7 @@ int main(int argc, char **argv)
         test_emc_physics();
         test_litho_physics();
         test_cpu_tsan();
+        test_cpu_audit_hardening();
     } else {
         @autoreleasepool {
             id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
@@ -1722,6 +1928,7 @@ int main(int argc, char **argv)
             test_hw_encode_canaries(dev, q);
             test_hw_hetero_splits(dev, q);
             test_hw_tsan(dev, q);
+            test_hw_audit_hardening(dev, q);
         }
     }
     if (g_failures > 0) {

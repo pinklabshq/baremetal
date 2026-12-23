@@ -2081,6 +2081,9 @@ static NSString *semi_metal_source_part3(void)
         "    }\n"
         "    if ((p.mask & 2u) != 0u) en_out[pid] = enf;\n"
         "    if ((p.mask & 4u) != 0u) scat_out[pid] = n_scat;\n"
+        "    if ((p.mask & 8u) != 0u && n_scat != 0u) {\n"
+        "        atomic_fetch_add_explicit(&st->aux_count, n_scat, memory_order_relaxed);\n"
+        "    }\n"
         "}\n"
         "\n"
         "// -------------------------------------------------------------------\n"
@@ -3394,9 +3397,25 @@ static bm_status dd_build_params(const bm_semi_dd_params *params, uint32_t mask,
     const double kappa_p = (q_chg * n_scale) / (eps_si * vt * a0);
     const double r_scale_n = 1.0 / (vt * mu_n0 * a0);
     const double r_scale_p = 1.0 / (vt * mu_p0 * a0);
+    const double ca_n = (double)params->c_auger_n * n_scale * n_scale;
+    const double ca_p = (double)params->c_auger_p * n_scale * n_scale;
+    const double cen_x = (mu_n0 * vt) / (dx * vs_n);
+    const double cen_y = (mu_n0 * vt) / (dy * vs_n);
+    const double cep_x = (mu_p0 * vt) / (dx * vs_p);
+    const double cep_y = (mu_p0 * vt) / (dy * vs_p);
+    const double jn_fx = (q_chg * vt * mu_n0 * n_scale) / dx;
+    const double jn_fy = (q_chg * vt * mu_n0 * n_scale) / dy;
+    const double jp_fx = (q_chg * vt * mu_p0 * n_scale) / dx;
+    const double jp_fy = (q_chg * vt * mu_p0 * n_scale) / dy;
     if (!isfinite(kappa_p) || !isfinite((float)kappa_p) ||
-        !isfinite((float)ni_n) || !isfinite((float)(ni_n * ni_n)) ||
-        !isfinite((float)r_scale_n) || !isfinite((float)r_scale_p)) {
+        !isfinite((float)ni_n) || !((float)ni_n > 0.0f) ||
+        !isfinite((float)(ni_n * ni_n)) || !((float)(ni_n * ni_n) > 0.0f) ||
+        !isfinite((float)r_scale_n) || !isfinite((float)r_scale_p) ||
+        !isfinite((float)ca_n) || !isfinite((float)ca_p) ||
+        !isfinite((float)cen_x) || !isfinite((float)cen_y) ||
+        !isfinite((float)cep_x) || !isfinite((float)cep_y) ||
+        !isfinite((float)jn_fx) || !isfinite((float)jn_fy) ||
+        !isfinite((float)jp_fx) || !isfinite((float)jp_fy)) {
         return BM_ERR_RANGE;
     }
     out->nx = params->nx;
@@ -3836,7 +3855,10 @@ static bm_status sp_encode_range(
     const double kbt = SEMI_KB_EV * temp_k;
     const double n2d_pref = g_val * m_dos * SEMI_DOS2D_CM2_EV * kbt;
     const double pois_c = (SEMI_Q_E * dz_cm * dz_cm) / (SEMI_EPS0_CM * eps_r);
-    if (!isfinite((float)t0) || !isfinite((float)(1.0 / t0)) ||
+    if (!isfinite((float)t0) || !((float)t0 > 0.0f) ||
+        !isfinite((float)(1.0 / t0)) || !((float)(1.0 / t0) > 0.0f) ||
+        !isfinite((float)kbt) || !((float)kbt > 0.0f) ||
+        !isfinite((float)dz_cm) || !((float)dz_cm > 0.0f) ||
         !isfinite((float)n2d_pref) || !isfinite((float)pois_c)) {
         return BM_ERR_RANGE;
     }
@@ -4084,10 +4106,23 @@ bm_status bm_gpu_semi_schrodinger_poisson_f32(
             merge_ssq_host((double)hst.ssq_sc, (double)hst.ssq_ss, c_sc, c_ss,
                            &msc, &mss);
             double pk = (double)hst.peak_val > c_pk ? (double)hst.peak_val : c_pk;
+            double g_tot = 0.0;
+            if (!has_priv) {
+                if (subband_n_out.buf != NULL) {
+                    const float *sn = (const float *)shared_ptr(subband_n_out);
+                    const size_t gn = (size_t)g_cnt * K;
+                    for (size_t i = 0u; i < gn; i++) g_tot += (double)sn[i];
+                } else {
+                    const float *dn = (const float *)shared_ptr(density_out);
+                    const double dz_cm = (double)params->dz_nm * 1.0e-7;
+                    const size_t gn = (size_t)g_cnt * nz;
+                    for (size_t i = 0u; i < gn; i++) g_tot += (double)dn[i] * dz_cm;
+                }
+            }
             info->gpu_items = g_cnt;
             info->cpu_items = c_cnt;
             info->iters_used = hst.max_iters > c_it ? hst.max_iters : c_it;
-            info->total_value = c_tot;
+            info->total_value = g_tot + c_tot;
             info->output_rms =
                 (B * K > 0u && msc > 0.0) ? msc * sqrt(mss / (double)(B * K)) : 0.0;
             info->output_peak = pk;
@@ -4166,7 +4201,11 @@ static bm_status negf_encode_range(
     const double i_pref = g_spin * SEMI_Q2_OVER_H_EV;
     const double n_pref = g_spin / (SEMI_TWO_PI * dz_nm * t0);
     const double ldos_pref = 1.0 / (SEMI_PI * t0);
-    if (!isfinite((float)(1.0 / t0)) || !isfinite((float)n_pref) ||
+    if (!isfinite((float)t0) || !((float)t0 > 0.0f) ||
+        !isfinite((float)(1.0 / t0)) || !((float)(1.0 / t0) > 0.0f) ||
+        !isfinite((float)inv_kbt) ||
+        !isfinite((float)((double)params->eta_ev / t0)) ||
+        !isfinite((float)i_pref) || !isfinite((float)n_pref) ||
         !isfinite((float)ldos_pref)) {
         return BM_ERR_RANGE;
     }
@@ -4501,6 +4540,11 @@ static bm_status diff_encode_core(
     dp.seg_eq = params->c_surface / seg_m;
     dp.c_surf = params->c_surface;
     dp.dvol = (float)((double)params->dx * (double)params->dy * (is_3d ? (double)params->dz : 1.0));
+    if (!isfinite(dp.rx) || !isfinite(dp.ry) || !isfinite(dp.rz) ||
+        !isfinite(dp.seg_fac) || !isfinite(dp.seg_eq) ||
+        !isfinite(dp.dvol) || !isfinite(1.0f / dp.ni)) {
+        return BM_ERR_RANGE;
+    }
 
     semi_need need;
     memset(&need, 0, sizeof need);
@@ -4701,11 +4745,15 @@ static bm_status emc_build_params(const bm_semi_emc_params *params, uint32_t p0,
     const double cop1_e = (double)params->c_op1 * (nq1 + 1.0);
     const double cop2_a = (double)params->c_op2 * nq2;
     const double cop2_e = (double)params->c_op2 * (nq2 + 1.0);
+    const double c_ac_t = (double)params->c_ac * (double)params->temp_k;
     const double beta2 = (double)params->beta_bh_nm * (double)params->beta_bh_nm;
-    if (!isfinite((float)ck) || !isfinite((float)vel_pref) ||
+    if (!isfinite((float)ck) || !((float)ck > 0.0f) ||
+        !isfinite((float)vel_pref) || !isfinite((float)c_ac_t) ||
         !isfinite((float)cop1_a) || !isfinite((float)cop1_e) ||
         !isfinite((float)cop2_a) || !isfinite((float)cop2_e) ||
-        (params->c_imp > 0.0f && !((float)beta2 > 0.0f))) {
+        (params->c_imp > 0.0f &&
+         (!((float)beta2 > 0.0f) || !((float)(beta2 * beta2) > 0.0f) ||
+          !isfinite((float)((double)params->c_imp / (beta2 * beta2)))))) {
         return BM_ERR_RANGE;
     }
     out->p_start = p0;
@@ -4802,6 +4850,7 @@ static bm_status emc_encode_range(
     if (b_vo != nil) mask |= 1u;
     if (b_eo != nil) mask |= 2u;
     if (b_so != nil) mask |= 4u;
+    if ((want_sum != 0 || b_sm != nil) && b_so == nil) mask |= 8u;
     SemiEmcP ep;
     st = emc_build_params(params, p0, p1, mask, &ep);
     if (st != BM_OK) return st;
@@ -5012,26 +5061,73 @@ bm_status bm_gpu_semi_emc_f32(
         }
         if (info != NULL) {
             memset(info, 0, sizeof *info);
-            double msc = 0.0, mss = 0.0;
-            merge_ssq_host((double)hst.ssq_sc, (double)hst.ssq_ss, c_sc, c_ss,
-                           &msc, &mss);
-            double pk = (double)hst.peak_val > c_pk ? (double)hst.peak_val : c_pk;
+            double g_sc = (double)hst.ssq_sc;
+            double g_ss = (double)hst.ssq_ss;
+            double g_pk = (double)hst.peak_val;
             double g_e = 0.0, g_vx = 0.0;
             uint64_t g_scat = 0ull;
             if (!has_priv) {
+                const float *ko = (const float *)shared_ptr(k_out);
+                const double ck = SEMI_HBAR2_OVER_2M0_NM2 / (double)params->m_eff;
+                const double vel_pref = (2.0 * ck) / SEMI_HBAR_EV_FS;
+                const double alpha = (double)params->alpha_kane;
                 if (energy_out.buf != NULL) {
                     const float *eo = (const float *)shared_ptr(energy_out);
                     for (uint32_t i = 0u; i < g_cnt; i++) g_e += (double)eo[i];
+                } else {
+                    for (uint32_t i = 0u; i < g_cnt; i++) {
+                        const double kx = (double)ko[(size_t)i * 3u + 0u];
+                        const double ky = (double)ko[(size_t)i * 3u + 1u];
+                        const double kz = (double)ko[(size_t)i * 3u + 2u];
+                        const double gam = ck * (kx * kx + ky * ky + kz * kz);
+                        const double disc = sqrt(1.0 + 4.0 * alpha * gam);
+                        g_e += (2.0 * gam) / (1.0 + disc);
+                    }
                 }
                 if (vel_out.buf != NULL) {
                     const float *vo = (const float *)shared_ptr(vel_out);
                     for (uint32_t i = 0u; i < g_cnt; i++) g_vx += (double)vo[(size_t)i * 3u];
+                } else {
+                    g_sc = 0.0;
+                    g_ss = 0.0;
+                    g_pk = 0.0;
+                    for (uint32_t i = 0u; i < g_cnt; i++) {
+                        const double kx = (double)ko[(size_t)i * 3u + 0u];
+                        const double ky = (double)ko[(size_t)i * 3u + 1u];
+                        const double kz = (double)ko[(size_t)i * 3u + 2u];
+                        const double gam = ck * (kx * kx + ky * ky + kz * kz);
+                        const double disc = sqrt(1.0 + 4.0 * alpha * gam);
+                        const double vx = (kx * vel_pref) / disc;
+                        g_vx += vx;
+                        const double av = fabs(vx);
+                        if (av > g_pk) g_pk = av;
+                        if (av > 0.0) {
+                            if (g_sc == 0.0) {
+                                g_sc = av;
+                                g_ss = 1.0;
+                            } else if (av > g_sc) {
+                                const double r = g_sc / av;
+                                g_ss = g_ss * r * r + 1.0;
+                                g_sc = av;
+                            } else {
+                                const double r = av / g_sc;
+                                g_ss += r * r;
+                            }
+                        }
+                    }
                 }
                 if (scatter_out.buf != NULL) {
                     const uint32_t *so = (const uint32_t *)shared_ptr(scatter_out);
                     for (uint32_t i = 0u; i < g_cnt; i++) g_scat += (uint64_t)so[i];
+                } else {
+                    g_scat = (uint64_t)hst.aux_count;
                 }
+            } else {
+                g_scat = (uint64_t)hst.aux_count;
             }
+            double msc = 0.0, mss = 0.0;
+            merge_ssq_host(g_sc, g_ss, c_sc, c_ss, &msc, &mss);
+            double pk = g_pk > c_pk ? g_pk : c_pk;
             uint64_t tot_scat = g_scat + c_scat;
             info->gpu_items = g_cnt;
             info->cpu_items = c_cnt;

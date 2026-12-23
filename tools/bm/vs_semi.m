@@ -2375,11 +2375,20 @@ static int verify_side(BmSemiVsState *st, int side, smvs_cand c,
         if (side == VS_OURS) {
             size_t mm = 0u;
             for (size_t i = 0u; i < np * 3u; i++) {
-                if (!isfinite(po[i]) || !isfinite(ko[i]) || !isfinite(vo[i])) return 0;
-                if (memcmp(&po[i], &ref0[i], 4u) != 0 || memcmp(&ko[i], &ref1[i], 4u) != 0) mm++;
+                if (!isfinite(po[i]) || !isfinite(ko[i]) || !isfinite(vo[i])) {
+                    snprintf(msg, msz, "nonfinite");
+                    return 0;
+                }
+                if (memcmp(&po[i], &ref0[i], 4u) != 0 ||
+                    memcmp(&ko[i], &ref1[i], 4u) != 0 ||
+                    memcmp(&vo[i], &ref2[i], 4u) != 0) mm++;
             }
             for (size_t i = 0u; i < np; i++) {
-                if (!isfinite(eo[i]) || memcmp(&eo[i], &ref3[i], 4u) != 0) mm++;
+                if (!isfinite(eo[i])) {
+                    snprintf(msg, msz, "nonfinite");
+                    return 0;
+                }
+                if (memcmp(&eo[i], &ref3[i], 4u) != 0) mm++;
             }
             snprintf(msg, msz, "bit_mism=%zu", mm);
             return mm == 0u;
