@@ -717,6 +717,13 @@ typedef struct vs_case {
     "64x64x64x16 96x96x96x16 128x128x64x16 128x128x128x16"
 #define POROUS_ESMDA_SIZES                                                     \
     "8x4096x256x64 16x4096x256x64 16x8192x256x64 32x8192x256x64"
+#define ACOUSTICS_KWAVE_SIZES "128x128x32 256x256x32 512x512x16 1024x1024x8"
+#define ACOUSTICS_BF_SIZES \
+    "16x16384x128 32x16384x128 32x32768x128 64x32768x128"
+#define ACOUSTICS_RIR_SIZES "32x8x8192 64x8x8192 64x10x16384 128x10x16384"
+#define ACOUSTICS_HOA_SIZES "64x4096x32 128x4096x32 128x4096x64 256x4096x64"
+#define ACOUSTICS_PE_SIZES "1024x512x8 2048x512x8 2048x1024x8 4096x1024x8"
+#define ACOUSTICS_RAY_SIZES "16384x256 32768x256 65536x256 131072x256"
 
 // One line per case. A case on another device brings its own prepare.
 static const vs_case cases[] = {
@@ -4223,6 +4230,40 @@ static const vs_case cases[] = {
      "Accelerate vDSP 2D FFT + 10-core GCD, and zero-malloc 10-core GCD",
      "bm_gpu_semi_litho_opc_f32 (single-CB Metal Stockham SOCS + adjoint OPC)",
      "256x8x8 512x8x8 512x16x8 1024x8x8", "128x4x4", vs_semi_prepare},
+    // Whole-machine baremetal computational acoustics cases: single-CB k-space
+    // nonlinear Westervelt ultrasound, medical ultrasound DAS + CF beamformer,
+    // 3D ISM + Philox room RIR & Schroeder decay, HOA Order-7 Wigner-D,
+    // underwater wide-angle Thomson-Chapman SSF PE, and stratified RK4 rays.
+    {"gpu.acoustics.kwave.f32",
+     "fastest passing of Apple MPSGraph 2D FFT (exL1/exL0/L1/L0 + .ev), "
+     "Accelerate vDSP 2D FFT + 10-core GCD, and zero-malloc 10-core GCD",
+     "bm_gpu_acoustics_kwave_f32 (single-CB 2D k-space Westervelt Metal)",
+     ACOUSTICS_KWAVE_SIZES, "64x64x8", vs_acoustics_prepare},
+    {"acoustics.hetero.ultrasound_bf.f32",
+     "fastest passing of Apple MPSGraph (exL1/exL0/L1/L0 + .ev), Accelerate "
+     "vForce/vDSP + 10-core GCD, and zero-malloc 10-core GCD",
+     "bm_gpu_acoustics_ultrasound_bf_f32 (HETERO fused DAS+CF+Hilbert)",
+     ACOUSTICS_BF_SIZES, "4x1024x32", vs_acoustics_prepare},
+    {"acoustics.hetero.room_rir.f32",
+     "fastest passing of Accelerate vForce/vDSP + 10-core GCD and zero-malloc "
+     "10-core GCD 3D ISM + Philox RIR",
+     "bm_gpu_acoustics_room_rir_f32 (HETERO tile-pruned ISM+Philox+Schroeder)",
+     ACOUSTICS_RIR_SIZES, "8x4x1024", vs_acoustics_prepare},
+    {"acoustics.hetero.ambisonics.f32",
+     "fastest passing of Apple MPSGraph (exL1/exL0/L1/L0 + .ev), Accelerate "
+     "cblas_sgemm + 10-core GCD, and zero-malloc 10-core GCD",
+     "bm_gpu_acoustics_ambisonics_f32 (HETERO MMA-fused HOA-7 + Wigner-D)",
+     ACOUSTICS_HOA_SIZES, "16x512x16", vs_acoustics_prepare},
+    {"gpu.acoustics.underwater_pe.f32",
+     "fastest passing of Apple MPSGraph FFT (exL1/exL0/L1/L0 + .ev), "
+     "Accelerate vDSP FFT + 10-core GCD, and zero-malloc 10-core GCD",
+     "bm_gpu_acoustics_underwater_pe_f32 (persistent TG-SRAM DST-II/III PE)",
+     ACOUSTICS_PE_SIZES, "256x64x4", vs_acoustics_prepare},
+    {"acoustics.hetero.ray_trace.f32",
+     "fastest passing of Accelerate vForce + 10-core GCD and zero-malloc "
+     "10-core GCD stratified RK4 ray tracing",
+     "bm_gpu_acoustics_ray_trace_f32 (HETERO TG-spline RK4 ray fan + TL)",
+     ACOUSTICS_RAY_SIZES, "2048x64", vs_acoustics_prepare},
 };
 
 #define CASE_COUNT (sizeof cases / sizeof cases[0])

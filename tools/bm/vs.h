@@ -1139,4 +1139,16 @@ bm_status vs_porous_prepare(const vs_request *request, vs_pair *pair,
 bm_status vs_semi_prepare(const vs_request *request, vs_pair *pair,
                           char *message, size_t message_size);
 
+// Whole-machine baremetal computational acoustics cases (single-CB 2D nonlinear
+// k-space Westervelt ultrasound solver, HETERO medical ultrasound DAS +
+// Coherence-Factor B-mode beamformer, HETERO 3D ISM + Philox late-tail room
+// RIR & Schroeder decay, HETERO HOA Order-7 spherical-harmonic encoding +
+// Wigner-D SO(3) rotation + decoding, single-CB underwater wide-angle
+// Thomson-Chapman Split-Step Fourier Parabolic-Equation solver, and HETERO
+// stratified-medium RK4 Hamiltonian acoustic ray tracing) raced against Apple
+// MPSGraph (exL1/exL0/L1/L0 + .ev), Accelerate (vDSP / vForce / cblas_sgemm),
+// and zero-malloc 10-core GCD baselines.
+bm_status vs_acoustics_prepare(const vs_request *request, vs_pair *pair,
+                               char *message, size_t message_size);
+
 #endif
