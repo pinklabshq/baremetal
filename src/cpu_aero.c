@@ -1703,14 +1703,41 @@ static void panel2d_worker(void *vctx, uint32_t part)
                     const float eta = -rx * st[j] + ry * ct[j];
                     const float xim = xi - L[j];
                     const float r1sq = xi * xi + eta * eta;
-                    const float r2sq = xim * xim + eta * eta;
-                    const float ell = 0.5f * logf(r2sq / r1sq);
-                    const float beta = atan2f(eta * L[j], xi * xim + eta * eta);
-                    const float inv2piL = inv2pi / L[j];
-                    const float ub = (xi * beta + eta * ell) * inv2piL;
-                    const float wb = (L[j] + xi * ell - eta * beta) * inv2piL;
-                    const float ua = beta * inv2pi - ub;
-                    const float wa = ell * inv2pi - wb;
+                    float ua, ub, wa, wb;
+                    if (r1sq > 9.0f * L[j] * L[j]) {
+                        // Cancellation-free 3-point Gauss-Legendre far-field
+                        static const float gp[3] = {0.112701665f, 0.5f,
+                                                    0.887298335f};
+                        static const float gw[3] = {0.277777778f, 0.444444444f,
+                                                    0.277777778f};
+                        ua = ub = wa = wb = 0.0f;
+                        for (int q = 0; q < 3; q++) {
+                            float pq = gp[q], wq = gw[q];
+                            float xq = xi - L[j] * pq;
+                            float ir2 = 1.0f / (xq * xq + eta * eta);
+                            float uq = eta * ir2, vq = -xq * ir2;
+                            float om = 1.0f - pq;
+                            ua += wq * om * uq;
+                            ub += wq * pq * uq;
+                            wa += wq * om * vq;
+                            wb += wq * pq * vq;
+                        }
+                        float fac = L[j] * inv2pi;
+                        ua *= fac;
+                        ub *= fac;
+                        wa *= fac;
+                        wb *= fac;
+                    } else {
+                        const float r2sq = xim * xim + eta * eta;
+                        const float ell = 0.5f * logf(r2sq / r1sq);
+                        const float beta =
+                            atan2f(eta * L[j], xi * xim + eta * eta);
+                        const float inv2piL = inv2pi / L[j];
+                        ub = (xi * beta + eta * ell) * inv2piL;
+                        wb = (L[j] + xi * ell - eta * beta) * inv2piL;
+                        ua = beta * inv2pi - ub;
+                        wa = ell * inv2pi - wb;
+                    }
                     Ai[j] += ua * tj_ti + wa * nj_ti;
                     Ai[j + 1u] += ub * tj_ti + wb * nj_ti;
                 }
@@ -3298,7 +3325,8 @@ static void flutter_worker(void *vctx, uint32_t part)
     const uint32_t max_it = ctx->p->max_iters == 0u ? 20u : ctx->p->max_iters;
     const float tol = ctx->p->tol == 0.0f ? 1.0e-5f : ctx->p->tol;
 
-    float Meff[32 * 32], Mlu[32 * 32], Keff[32 * 32], Ceff[32 * 32];
+    float Meff[32 * 32], Mlu[32 * 32], Keff[32 * 32], Ceff[32 * 32],
+        Ce_cur[32 * 32];
     float Ass[64 * 64], col_b[32], col_x[32];
     float wr[64], wi[64];
     float Dr[32 * 32], Di[32 * 32], rhs_r[32], rhs_i[32], qr[32], qi[32],
@@ -3380,15 +3408,21 @@ static void flutter_worker(void *vctx, uint32_t part)
             Ceff[i] = cv - half_rho_Ub * (q1v + F0 * qc1v + g0_over_k * qcv);
         }
 
-        // Build 2Nm x 2Nm real state-space matrix Ass
+        // Build w_ref-scaled 2Nm x 2Nm real state-space matrix Ass
+        const float inv_w = 1.0f / w_ref;
+        const float inv_w2 = inv_w * inv_w;
         memset(Ass, 0, (size_t)N2 * N2 * sizeof(float));
         for (uint32_t i = 0u; i < Nm; i++) Ass[i * N2 + (Nm + i)] = 1.0f;
         for (uint32_t j = 0u; j < Nm; j++) {
-            for (uint32_t i = 0u; i < Nm; i++) col_b[i] = -Keff[i * Nm + j];
+            for (uint32_t i = 0u; i < Nm; i++) {
+                col_b[i] = -Keff[i * Nm + j] * inv_w2;
+            }
             dense_lu_solve_vec_f32(Mlu, piv, col_b, col_x, Nm);
             for (uint32_t i = 0u; i < Nm; i++) Ass[(Nm + i) * N2 + j] = col_x[i];
 
-            for (uint32_t i = 0u; i < Nm; i++) col_b[i] = -Ceff[i * Nm + j];
+            for (uint32_t i = 0u; i < Nm; i++) {
+                col_b[i] = -Ceff[i * Nm + j] * inv_w;
+            }
             dense_lu_solve_vec_f32(Mlu, piv, col_b, col_x, Nm);
             for (uint32_t i = 0u; i < Nm; i++) {
                 Ass[(Nm + i) * N2 + (Nm + j)] = col_x[i];
@@ -3405,21 +3439,32 @@ static void flutter_worker(void *vctx, uint32_t part)
             continue;
         }
 
-        // Collect Nm upper-half-plane roots (1 per conjugate pair + real pairs)
+        // Rescale eigenvalues by w_ref and collect Nm upper-half-plane roots
         float mr[32], mi[32];
         uint32_t mcnt = 0u;
         float real_buf[64];
         uint32_t rcnt = 0u;
+        int e_bad = 0;
         for (uint32_t i = 0u; i < N2; i++) {
-            if (wi[i] > 1.0e-7f) {
+            float er = wr[i] * w_ref;
+            float ei = wi[i] * w_ref;
+            if (!isfinite(er) || !isfinite(ei)) {
+                e_bad = 1;
+                break;
+            }
+            if (ei > 1.0e-7f * w_ref) {
                 if (mcnt < Nm) {
-                    mr[mcnt] = wr[i];
-                    mi[mcnt] = wi[i];
+                    mr[mcnt] = er;
+                    mi[mcnt] = ei;
                     mcnt++;
                 }
-            } else if (wi[i] >= -1.0e-7f) {
-                real_buf[rcnt++] = wr[i];
+            } else if (ei >= -1.0e-7f * w_ref) {
+                real_buf[rcnt++] = er;
             }
+        }
+        if (e_bad) {
+            fl |= AERO_ST_NONFINITE;
+            continue;
         }
         // Sort real roots descending and take pairs if static divergence occurred
         for (uint32_t i = 0u; i < rcnt; i++) {
@@ -3529,14 +3574,14 @@ static void flutter_worker(void *vctx, uint32_t part)
                             cv - half_rho_Ub * (q1v + Fk * qc1v + gk_over_k * qcv);
                         Dr[i] = l2r * Meff[i] + lr * ce + ke;
                         Di[i] = l2i * Meff[i] + li * ce;
-                        // Store ce in Ceff for D' = 2*lam*Meff + ce
-                        Ceff[i] = ce;
+                        // Store ce in Ce_cur for D' = 2*lam*Meff + Ce_cur
+                        Ce_cur[i] = ce;
                     }
-                    // Compute rhs = D' * q = (2*lam*Meff + Ceff) * q
+                    // Compute rhs = D' * q = (2*lam*Meff + Ce_cur) * q
                     for (uint32_t i = 0u; i < Nm; i++) {
                         float sr = 0.0f, si = 0.0f;
                         for (uint32_t j = 0u; j < Nm; j++) {
-                            float dpr = 2.0f * lr * Meff[i * Nm + j] + Ceff[i * Nm + j];
+                            float dpr = 2.0f * lr * Meff[i * Nm + j] + Ce_cur[i * Nm + j];
                             float dpi = 2.0f * li * Meff[i * Nm + j];
                             sr += dpr * qr[j] - dpi * qi[j];
                             si += dpr * qi[j] + dpi * qr[j];
