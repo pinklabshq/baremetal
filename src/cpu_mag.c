@@ -3321,10 +3321,13 @@ static void gneb_cpu_worker(void *raw, uint32_t part, uint32_t parts)
             lfl |= BM_MAG_ST_NONFINITE;
             continue;
         }
-        double ux, uy, uz;
-        int uok = safe_norm3_d(sp[0], sp[1], sp[2], &ux, &uy, &uz);
+        double ux = 0.0, uy = 0.0, uz = 1.0;
         float ku_f = sp[3], ms_f = sp[4], vol_f = sp[5];
         float hx_f = sp[6], hy_f = sp[7], hz_f = sp[8], jex_f = sp[9];
+        int uok = safe_norm3_d(sp[0], sp[1], sp[2], &ux, &uy, &uz);
+        if (ku_f == 0.0f && uok == 0) {
+            ux = 0.0; uy = 0.0; uz = 1.0; uok = 1;
+        }
         float mu0_ms_f = c->params->mu0 * ms_f;
         if (uok <= 0 || ku_f < 0.0f || !(ms_f > 0.0f) || !(vol_f > 0.0f) ||
             !check_pos_f32(mu0_ms_f)) {
@@ -3408,12 +3411,12 @@ static void gneb_cpu_worker(void *raw, uint32_t part, uint32_t parts)
                                        fabs(E[k - 1u] - E[k]));
                     double dmin = fmin(fabs(E[k + 1u] - E[k]),
                                        fabs(E[k - 1u] - E[k]));
-                    if (dmax == 0.0 && dmin == 0.0) {
-                        w_p = 1.0; w_m = 1.0;
-                    } else if (E[k + 1u] > E[k - 1u]) {
-                        w_p = dmax; w_m = dmin;
+                    if (dmax > 0.0) {
+                        double r = dmin / dmax;
+                        if (E[k + 1u] > E[k - 1u]) { w_p = 1.0; w_m = r; }
+                        else { w_p = r; w_m = 1.0; }
                     } else {
-                        w_p = dmin; w_m = dmax;
+                        w_p = 1.0; w_m = 1.0;
                     }
                 }
                 double tau_n2 = 0.0;
@@ -3608,9 +3611,10 @@ static void gneb_cpu_worker(void *raw, uint32_t part, uint32_t parts)
                         else {
                             double dmax = fmax(fabs(E[k + 1u] - E[k]), fabs(E[k - 1u] - E[k]));
                             double dmin = fmin(fabs(E[k + 1u] - E[k]), fabs(E[k - 1u] - E[k]));
-                            if (dmax > 0.0 || dmin > 0.0) {
-                                wp = (E[k + 1u] > E[k - 1u]) ? dmax : dmin;
-                                wm = (E[k + 1u] > E[k - 1u]) ? dmin : dmax;
+                            if (dmax > 0.0) {
+                                double r = dmin / dmax;
+                                wp = (E[k + 1u] > E[k - 1u]) ? 1.0 : r;
+                                wm = (E[k + 1u] > E[k - 1u]) ? r : 1.0;
                             }
                         }
                         tx = wp * tpx + wm * tmx;
@@ -3905,9 +3909,12 @@ static void thermal_cpu_worker(void *raw, uint32_t part, uint32_t parts)
 {
     thermal_cpu_ctx *c = (thermal_cpu_ctx *)raw;
     const uint32_t total = c->s1 - c->s0;
-    const uint32_t b0 = c->s0 + (uint32_t)(((uint64_t)total * part) / parts);
+    const uint32_t total4 = total >> 2u;
+    const uint32_t b0 = c->s0 + 4u * (uint32_t)(((uint64_t)total4 * part) / parts);
     const uint32_t b1 =
-        c->s0 + (uint32_t)(((uint64_t)total * (part + 1u)) / parts);
+        (part + 1u == parts)
+            ? c->s1
+            : (c->s0 + 4u * (uint32_t)(((uint64_t)total4 * (part + 1u)) / parts));
     const bm_mag_thermal_params *p = c->params;
     const uint32_t n_steps = p->n_steps;
     const uint32_t k0 = (uint32_t)(p->seed & 0xFFFFFFFFu);
