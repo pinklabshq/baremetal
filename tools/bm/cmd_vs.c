@@ -757,6 +757,13 @@ typedef struct vs_case {
 #define GEODYN_SUBDUCTION_SIZES "256x128x64 512x256x64 1024x512x64 1024x512x128"
 #define GEODYN_VISCOELASTIC_SIZES "16384x128 32768x128 65536x128 65536x256"
 #define GEODYN_GIA_SIZES "256x256x32 512x512x32 1024x1024x32 1024x1024x64"
+#define MAG_LLG_SIZES                                                          \
+    "32x32x16x16 64x64x16x16 64x64x32x16 128x128x16x16"
+#define MAG_DEMAG_SIZES "64x64x1 128x128x1 256x256x1 64x64x16"
+#define MAG_SKYRMION_SIZES "128x128x32 256x256x32 256x256x64 512x512x32"
+#define MAG_HYSTERESIS_SIZES "2048x128 4096x128 4096x256 8192x256"
+#define MAG_GNEB_SIZES "512x16x64 1024x16x64 1024x32x64 2048x16x64"
+#define MAG_THERMAL_SIZES "4096x512 8192x512 8192x1024 16384x1024"
 
 // One line per case. A case on another device brings its own prepare.
 static const vs_case cases[] = {
@@ -4588,6 +4595,40 @@ static const vs_case cases[] = {
      "vForce + 10-core GCD, and zero-malloc 10-core GCD",
      "bm_gpu_mech_resp_spec_f32 (HETERO Metal SRAM NJ + 10c NEON4)",
      "512x128 1024x128 1024x256 2048x256", "128x64", vs_mech_prepare},
+    // Whole-machine baremetal computational micromagnetics & spintronics cases:
+    // 3D LLG+STT, 2D/3D FFT Newell demag, 2D chiral DMI skyrmions, batched
+    // Stoner-Wohlfarth hysteresis, batched CI-GNEB barriers, and batched
+    // stochastic thermal Brown-LLG.
+    {"gpu.mag.llg.f32",
+     "fastest passing of Apple MPSGraph (exL1/exL0/L1/L0 + .ev), Accelerate "
+     "vDSP + 10-core GCD, and zero-malloc 10-core GCD",
+     "bm_gpu_mag_llg_f32 (single-CB 2.5D Z-stream halo-tiled Metal LLG+STT)",
+     MAG_LLG_SIZES, "16x16x8x4", vs_mag_prepare},
+    {"gpu.mag.demag.f32",
+     "fastest passing of Apple MPSGraph FFT (exL1/exL0/L1/L0 + .ev), "
+     "Accelerate vDSP FFT + 10-core GCD, and zero-malloc 10-core GCD",
+     "bm_gpu_mag_demag_f32 (single-CB pruned zero-padded FFT Newell Metal)",
+     MAG_DEMAG_SIZES, "32x32x1", vs_mag_prepare},
+    {"gpu.mag.skyrmion.f32",
+     "fastest passing of Apple MPSGraph (exL1/exL0/L1/L0 + .ev), Accelerate "
+     "vDSP + 10-core GCD, and zero-malloc 10-core GCD",
+     "bm_gpu_mag_skyrmion_f32 (single-CB halo-tiled chiral DMI + Q Metal)",
+     MAG_SKYRMION_SIZES, "64x64x8", vs_mag_prepare},
+    {"mag.hetero.hysteresis.f32",
+     "fastest passing of Accelerate vForce + 10-core GCD and zero-malloc "
+     "10-core GCD Stoner-Wohlfarth loops",
+     "bm_gpu_mag_hysteresis_f32 (HETERO Metal + 10-core NEON hysteresis)",
+     MAG_HYSTERESIS_SIZES, "256x64", vs_mag_prepare},
+    {"mag.hetero.gneb.f32",
+     "fastest passing of Accelerate vForce + 10-core GCD and zero-malloc "
+     "10-core GCD CI-GNEB barriers",
+     "bm_gpu_mag_gneb_f32 (HETERO SG32 Metal + 10-core CPU CI-GNEB)",
+     MAG_GNEB_SIZES, "64x16x16", vs_mag_prepare},
+    {"mag.hetero.thermal.f32",
+     "fastest passing of Accelerate vForce + 10-core GCD and zero-malloc "
+     "10-core GCD thermal Brown-LLG",
+     "bm_gpu_mag_thermal_f32 (HETERO Metal + 10-core NEON thermal sLLG)",
+     MAG_THERMAL_SIZES, "512x128", vs_mag_prepare},
 };
 
 #define CASE_COUNT (sizeof cases / sizeof cases[0])

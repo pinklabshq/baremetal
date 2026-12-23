@@ -1241,4 +1241,15 @@ bm_status vs_geodyn_prepare(const vs_request *request, vs_pair *pair,
 // and zero-malloc 10-core GCD.
 bm_status vs_mech_prepare(const vs_request *request, vs_pair *pair,
                           char *message, size_t message_size);
+
+// Whole-machine baremetal computational micromagnetics and spintronics cases
+// (single-CB GPU 3D LLG+STT RK4, single-CB GPU 2D/3D FFT Newell-Williams-Dunlop
+// demagnetization, single-CB GPU 2D chiral DMI skyrmion + SOT + Berg-Luscher Q,
+// HETERO batched Stoner-Wohlfarth hysteresis, HETERO batched CI-GNEB barriers,
+// and HETERO batched stochastic thermal Brown-LLG) raced against Apple
+// MPSGraph (exL1/exL0/L1/L0 + .ev), Accelerate (vDSP / vForce), and
+// zero-malloc 10-core GCD baselines.
+bm_status vs_mag_prepare(const vs_request *request, vs_pair *pair,
+                         char *message, size_t message_size);
+
 #endif
