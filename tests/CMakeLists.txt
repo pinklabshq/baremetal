@@ -345,7 +345,8 @@ if(NOT CMAKE_C_FLAGS MATCHES "-fsanitize" AND NOT BM_SANITIZE)
             $<TARGET_FILE:test_semi> $<TARGET_FILE:test_acoustics>
             $<TARGET_FILE:test_nuclear> $<TARGET_FILE:test_aero>
             $<TARGET_FILE:test_gr> $<TARGET_FILE:test_battery>
-            $<TARGET_FILE:test_econ> $<TARGET_FILE:test_biomed>)
+            $<TARGET_FILE:test_econ> $<TARGET_FILE:test_biomed>
+            $<TARGET_FILE:test_geodyn>)
   set_tests_properties(sme_streaming_only PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 # The listings under tests/sme say the check itself works: it must reject SVE
@@ -2930,3 +2931,37 @@ target_link_libraries(test_biomed PRIVATE
   "-framework Foundation")
 add_test(NAME biomed_hw COMMAND test_biomed hw)
 set_tests_properties(biomed_hw PROPERTIES LABELS hw TIMEOUT 600)
+
+# test_geodyn verifies the whole-machine baremetal computational geodynamics,
+# tectonics, and planetary mantle physics engine across all six pillars:
+# strict NONFINITE > RANGE > ARG and overlap validation; exact analytical SolCx
+# (100x discontinuous jump, O(h^2) convergence) and SolKz (100x exponential
+# viscosity), discrete incompressibility, rest state, 3D Stokes, and thermal
+# buoyancy/advection-diffusion for Stokes; exact Mogi point-source limit, 2D
+# screw dislocation, free-surface traction-free BCs across SS/DS/TN and dips
+# through 89.99/90 deg, central-FD gradient consistency, and dCFS for Okada;
+# exact 1D line-load and 2D Kelvin kei_0 point-load closed forms, local Airy
+# limit, global buoyancy balance, variable-D clamped PCG, moments, and fiber
+# stress for Flexure; exact half-space erf cooling, 1D Peclet boundary layer,
+# Batchelor corner-flow BCs and incompressibility, and adiabatic energy balance
+# for Subduction; exact Maxwell relaxation, Burgers creep compliance and Prony
+# relaxation, steady-state R&S aging and slip friction, elastic limit, and
+# coupled spring-slider SDIRK2 for Viscoelastic; exact single-mode exponential
+# relaxation, eustatic water-mass conservation, fluid equilibrium limit, and
+# 2-mode SLE with horizontal displacements for GIA; plus extreme scales,
+# 1T == 10T, and 4-thread CPU TSan stress (non-hw). geodyn_hw verifies
+# 1T/10T/GPU/HETERO/AUTO parity across all six pillars, strict 4-mode
+# MTLStorageModePrivate matrices with NONFINITE > RANGE priority (info==NULL),
+# single-CB chaining of all six _encode APIs at off4=4u between 0xA5 guard
+# canaries plus pre-encoder atomicity and 8 concurrent in-flight CBs, extreme
+# 0.01/0.50/0.99 HETERO splits + unaligned fallback + 66-call steady info==NULL
+# recalibration, and 4-caller shared-handle GPU/HETERO/_encode/set_split TSan
+# stress.
+bm_add_test(test_geodyn SOURCES test_geodyn.m)
+target_compile_options(test_geodyn PRIVATE
+  $<$<COMPILE_LANGUAGE:OBJC>:-fobjc-arc>)
+target_link_libraries(test_geodyn PRIVATE
+  "-framework Metal"
+  "-framework Foundation")
+add_test(NAME geodyn_hw COMMAND test_geodyn hw)
+set_tests_properties(geodyn_hw PROPERTIES LABELS hw TIMEOUT 600)
