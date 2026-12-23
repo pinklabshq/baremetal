@@ -1083,11 +1083,11 @@ static void spme_worker(void *ctx, uint32_t tid)
             float lam_n_a[4], lam_p_a[4], jdn_a[4], jdp_a[4], sc_n_a[4], sc_p_a[4];
             float rt2_a[4], cpref_a[4], rohm_a[4], j0np_a[4], j0pp_a[4];
             float csn0_a[4], csp0_a[4], ce0_a[4];
-            for (uint32_t lane = 0u; lane < 4u; lane++) {
+            for (uint32_t ln = 0u; ln < 4u; ln++) {
                 const float *cf =
-                    w->cell_cfg + (size_t)(b + lane) * BM_BATTERY_SPME_CFG_STRIDE;
+                    w->cell_cfg + (size_t)(b + ln) * BM_BATTERY_SPME_CFG_STRIDE;
                 const float *ip = shared_i ? w->i_app_in
-                                           : (w->i_app_in + (size_t)(b + lane) * nt);
+                                           : (w->i_app_in + (size_t)(b + ln) * nt);
                 if (!shared_i && !check_all_finite_neon(ip, nt)) {
                     loc_fl |= BAT_ST_NONFINITE;
                     ok4 = 0;
@@ -1100,25 +1100,25 @@ static void spme_worker(void *ctx, uint32_t tid)
                     ok4 = 0;
                     continue;
                 }
-                csn0_a[lane] = cf[0]; csp0_a[lane] = cf[1]; ce0_a[lane] = cf[2];
+                csn0_a[ln] = cf[0]; csp0_a[ln] = cf[1]; ce0_a[ln] = cf[2];
                 float r_pn = cf[4], r_pp = cf[5], d_sn = cf[6], d_sp = cf[7];
                 float k_n = cf[8], k_p = cf[9], l_n = cf[10], l_s = cf[11];
                 float l_p = cf[12], eps_sn = cf[13], eps_sp = cf[14];
                 float dr_n = r_pn / (float)nr, dr_p = r_pp / (float)nr;
-                lam_n_a[lane] = (d_sn * dt) / (dr_n * dr_n);
-                lam_p_a[lane] = (d_sp * dt) / (dr_p * dr_p);
-                jdn_a[lane] = (3.0f * eps_sn / r_pn) * BAT_F_CONST_F * l_n;
-                jdp_a[lane] = (3.0f * eps_sp / r_pp) * BAT_F_CONST_F * l_p;
-                sc_n_a[lane] = 3.0f * (float)(nr * nr * nr) * dt / r_pn;
-                sc_p_a[lane] = 3.0f * (float)(nr * nr * nr) * dt / r_pp;
-                rt2_a[lane] = (2.0f * BAT_R_CONST_F * cf[3]) / BAT_F_CONST_F;
-                cpref_a[lane] = rt2_a[lane] * (1.0f - tp);
-                rohm_a[lane] = l_n / (3.0f * ke_n) + l_s / ke_s +
-                               l_p / (3.0f * ke_p) + cf[15];
-                j0np_a[lane] = k_n * cs_nm;
-                j0pp_a[lane] = k_p * cs_pm;
-                if (!spme_prefactor_sphere(nr, theta, lam_n_a[lane], &th_n4[lane]) ||
-                    !spme_prefactor_sphere(nr, theta, lam_p_a[lane], &th_p4[lane])) {
+                lam_n_a[ln] = (d_sn * dt) / (dr_n * dr_n);
+                lam_p_a[ln] = (d_sp * dt) / (dr_p * dr_p);
+                jdn_a[ln] = (3.0f * eps_sn / r_pn) * BAT_F_CONST_F * l_n;
+                jdp_a[ln] = (3.0f * eps_sp / r_pp) * BAT_F_CONST_F * l_p;
+                sc_n_a[ln] = 3.0f * (float)(nr * nr * nr) * dt / r_pn;
+                sc_p_a[ln] = 3.0f * (float)(nr * nr * nr) * dt / r_pp;
+                rt2_a[ln] = (2.0f * BAT_R_CONST_F * cf[3]) / BAT_F_CONST_F;
+                cpref_a[ln] = rt2_a[ln] * (1.0f - tp);
+                rohm_a[ln] = l_n / (3.0f * ke_n) + l_s / ke_s +
+                             l_p / (3.0f * ke_p) + cf[15];
+                j0np_a[ln] = k_n * cs_nm;
+                j0pp_a[ln] = k_p * cs_pm;
+                if (!spme_prefactor_sphere(nr, theta, lam_n_a[ln], &th_n4[ln]) ||
+                    !spme_prefactor_sphere(nr, theta, lam_p_a[ln], &th_p4[ln])) {
                     loc_fl |= BAT_ST_RANGE;
                     ok4 = 0;
                     continue;
@@ -1128,22 +1128,22 @@ static void spme_worker(void *ctx, uint32_t tid)
                 for (uint32_t i = 0u; i < ne; i++) {
                     float eps_i = (i < nen) ? een : (i < nen + nes ? ees : eep);
                     float dx_i = (i < nen) ? dx_n : (i < nen + nes ? dx_s : dx_p);
-                    ce_cap4[i][lane] = eps_i * dx_i / dt;
+                    ce_cap4[i][ln] = eps_i * dx_i / dt;
                 }
                 for (uint32_t i = 0u; i + 1u < ne; i++) {
                     float d0 = (i < nen) ? de_n : (i < nen + nes ? de_s : de_p);
                     float d1 = (i + 1u < nen) ? de_n : (i + 1u < nen + nes ? de_s : de_p);
                     float dx0 = (i < nen) ? dx_n : (i < nen + nes ? dx_s : dx_p);
                     float dx1 = (i + 1u < nen) ? dx_n : (i + 1u < nen + nes ? dx_s : dx_p);
-                    ce_fl4[i][lane] = 1.0f / (0.5f * (dx0 / d0 + dx1 / d1));
+                    ce_fl4[i][ln] = 1.0f / (0.5f * (dx0 / d0 + dx1 / d1));
                 }
-                ce_fl4[ne - 1u][lane] = 0.0f;
+                ce_fl4[ne - 1u][ln] = 0.0f;
                 float prev = 0.0f;
                 for (uint32_t i = 0u; i < ne; i++) {
-                    float flo = (i > 0u) ? ce_fl4[i - 1u][lane] : 0.0f;
-                    float fhi = ce_fl4[i][lane];
+                    float flo = (i > 0u) ? ce_fl4[i - 1u][ln] : 0.0f;
+                    float fhi = ce_fl4[i][ln];
                     float sub = -theta * flo;
-                    float diag = ce_cap4[i][lane] + theta * (flo + fhi);
+                    float diag = ce_cap4[i][ln] + theta * (flo + fhi);
                     float sup = -theta * fhi;
                     float den = diag - sub * prev;
                     if (!isfinite(den) || den <= 0.0f) {
@@ -1151,10 +1151,10 @@ static void spme_worker(void *ctx, uint32_t tid)
                         ok4 = 0;
                         break;
                     }
-                    ce_sub4[i][lane] = sub;
-                    ce_id4[i][lane] = 1.0f / den;
-                    prev = sup * ce_id4[i][lane];
-                    ce_cp4[i][lane] = prev;
+                    ce_sub4[i][ln] = sub;
+                    ce_id4[i][ln] = 1.0f / den;
+                    prev = sup * ce_id4[i][ln];
+                    ce_cp4[i][ln] = prev;
                 }
             }
             if (ok4) {
@@ -1934,7 +1934,7 @@ static void dfn_worker(void *ctx, uint32_t tid)
             loc_fl |= BAT_ST_RANGE;
             continue;
         }
-        // Unit-flux impulse responses g_imp = M^{-1} (sc * e_{Nr-1})
+        // Normalized-flux impulse responses g_imp = M^{-1} (sc * e_{Nr-1})
         for (uint32_t k = 0u; k < nr; k++) {
             g_imp_n[k] = 0.0f;
             g_imp_p[k] = 0.0f;
@@ -2542,14 +2542,14 @@ static inline cpx_f eis_warburg_sphere(float wtau)
 }
 
 // Evaluate single cell EIS point at angular frequency omega.
-static inline cpx_f eis_eval_point(float omega, float r0, float r_ct,
-                                   float q_dl, float alpha, float c_ang,
-                                   float s_ang, float r_w, float tau_w,
-                                   float r_ion, float l_ind,
+static inline cpx_f eis_eval_point(float omega, float log_omega, float r0,
+                                   float r_ct, float q_dl, float alpha,
+                                   float c_ang, float s_ang, float r_w,
+                                   float tau_w, float r_ion, float l_ind,
                                    bm_battery_eis_model model, int blocking)
 {
     float w_pow = (q_dl > 0.0f)
-                      ? ((alpha == 1.0f) ? omega : powf(omega, alpha))
+                      ? ((alpha == 1.0f) ? omega : expf(alpha * log_omega))
                       : 0.0f;
     cpx_f y_cpe = {q_dl * w_pow * c_ang, q_dl * w_pow * s_ang};
 
@@ -2625,21 +2625,26 @@ static void eis_worker(void *ctx, uint32_t tid)
 
     // Validate shared frequencies on thread 0 (all threads also check range)
     float omegas[BM_BATTERY_EIS_MAX_FREQS];
+    float log_omegas[BM_BATTERY_EIS_MAX_FREQS];
     for (uint32_t k = 0u; k < nf; k++) {
         float fk = w->freq_hz[k];
         if (!isfinite(fk)) {
             loc_fl |= BAT_ST_NONFINITE;
             omegas[k] = 1.0f;
+            log_omegas[k] = 0.0f;
         } else if (fk <= 0.0f) {
             loc_fl |= BAT_ST_RANGE;
             omegas[k] = 1.0f;
+            log_omegas[k] = 0.0f;
         } else {
             float om = BAT_TWO_PI_F * fk;
             if (!isfinite(om) || om <= 0.0f) {
                 loc_fl |= BAT_ST_RANGE;
                 omegas[k] = 1.0f;
+                log_omegas[k] = 0.0f;
             } else {
                 omegas[k] = om;
+                log_omegas[k] = logf(om);
             }
         }
     }
@@ -2684,9 +2689,9 @@ static void eis_worker(void *ctx, uint32_t tid)
                 loc_fl |= BAT_ST_RANGE;
                 break;
             }
-            cpx_f z = eis_eval_point(om, r0, r_ct, q_dl, alpha, c_ang, s_ang,
-                                     r_w, tau_w, r_ion, l_ind, p->model,
-                                     blocking);
+            cpx_f z = eis_eval_point(om, log_omegas[k], r0, r_ct, q_dl, alpha,
+                                     c_ang, s_ang, r_w, tau_w, r_ion, l_ind,
+                                     p->model, blocking);
             if (!isfinite(z.re) || !isfinite(z.im)) {
                 loc_fl |= BAT_ST_RANGE;
                 break;
