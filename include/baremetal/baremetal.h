@@ -117,5 +117,6 @@
 #include <baremetal/gnss.h>
 #include <baremetal/pgm.h>
 #include <baremetal/porous.h>
+#include <baremetal/semi.h>
 
 #endif
