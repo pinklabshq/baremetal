@@ -1187,4 +1187,13 @@ bm_status vs_aero_prepare(const vs_request *request, vs_pair *pair,
 bm_status vs_gr_prepare(const vs_request *request, vs_pair *pair,
                         char *message, size_t message_size);
 
+// Whole-machine baremetal electrochemical energy storage and lithium-ion
+// battery physics engine cases (HETERO batched SPMe, single-CB GPU DFN P2D,
+// HETERO batched complex EIS P2D/Randles/Warburg spectra, HETERO batched SEI +
+// lithium-plating aging, single-CB GPU 3D anisotropic conduction + 4-stage
+// Arrhenius thermal runaway, and HETERO batched 2-RC Thevenin ECM + Joseph-form
+// EKF BMS SoC/SoH estimator) raced against Apple MPSGraph (exL1/exL0/L1/L0 +
+// .ev), Accelerate (vDSP / vForce), and zero-malloc 10-core GCD baselines.
+bm_status vs_battery_prepare(const vs_request *request, vs_pair *pair,
+                             char *message, size_t message_size);
 #endif

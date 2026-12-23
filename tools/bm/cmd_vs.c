@@ -736,6 +736,13 @@ typedef struct vs_case {
 #define GR_MATCHED_FILTER_SIZES "512x4096 1024x4096 2048x4096 1024x8192"
 #define GR_TOV_SIZES "16384x256 32768x256 32768x512 65536x512"
 #define GR_HYDRO_SIZES "128x128x32 256x256x32 512x256x32 512x512x16"
+#define BATTERY_SPME_SIZES "1024x128 2048x128 2048x256 4096x256"
+#define BATTERY_DFN_SIZES "64x64 128x64 128x128 256x128"
+#define BATTERY_EIS_SIZES "4096x128 8192x128 8192x256 16384x256"
+#define BATTERY_AGING_SIZES "4096x2000 8192x2000 8192x4000 16384x4000"
+#define BATTERY_THERMAL3D_SIZES                                                \
+    "64x64x32x32 64x64x64x32 96x96x64x32 128x128x64x32"
+#define BATTERY_BMS_EKF_SIZES "4096x256 8192x256 8192x512 16384x512"
 
 // One line per case. A case on another device brings its own prepare.
 static const vs_case cases[] = {
@@ -4385,6 +4392,42 @@ static const vs_case cases[] = {
      "vForce + 10-core GCD, and zero-malloc 10-core GCD",
      "bm_gpu_gr_hydro_f32 (single-CB TG-tiled Valencia GRHD HLLE + df2 C2P)",
      GR_HYDRO_SIZES, "64x64x8", vs_gr_prepare},
+    // Whole-machine baremetal electrochemical energy storage and lithium-ion
+    // battery physics engine (HETERO batched SPMe, single-CB GPU DFN P2D,
+    // HETERO complex EIS spectra, HETERO SEI + plating aging, single-CB GPU
+    // 3D thermal runaway ADI, and HETERO 2-RC Thevenin ECM + Joseph-form EKF)
+    // raced against Apple MPSGraph (exL1/exL0/L1/L0 + .ev), Accelerate
+    // (vDSP / vForce), and zero-malloc 10-core GCD baselines.
+    {"battery.hetero.spme.f32",
+     "fastest passing of Accelerate vForce + 10-core GCD and zero-malloc "
+     "10-core GCD SPMe",
+     "bm_gpu_battery_spme_f32 (HETERO 32x33 SRAM Metal + 10-core NEON4)",
+     BATTERY_SPME_SIZES, "256x32", vs_battery_prepare},
+    {"gpu.battery.dfn.f32",
+     "fastest passing of Apple MPSGraph (exL1/exL0/L1/L0 + .ev), Accelerate "
+     "vForce + 10-core GCD, and zero-malloc 10-core GCD DFN P2D",
+     "bm_gpu_battery_dfn_f32 (single-CB Metal SG Schur + 2x2 block Newton)",
+     BATTERY_DFN_SIZES, "16x16", vs_battery_prepare},
+    {"battery.hetero.eis.f32",
+     "fastest passing of Apple MPSGraph (exL1/exL0/L1/L0 + .ev), Accelerate "
+     "vForce + 10-core GCD, and zero-malloc 10-core GCD EIS",
+     "bm_gpu_battery_eis_f32 (HETERO Metal SG + 10-core CPU P2D EIS)",
+     BATTERY_EIS_SIZES, "512x64", vs_battery_prepare},
+    {"battery.hetero.aging.f32",
+     "fastest passing of Accelerate vForce + 10-core GCD and zero-malloc "
+     "10-core GCD SEI + plating aging",
+     "bm_gpu_battery_aging_f32 (HETERO Metal + 10-core NEON4 SEI/plating)",
+     BATTERY_AGING_SIZES, "512x256", vs_battery_prepare},
+    {"gpu.battery.thermal3d.f32",
+     "fastest passing of Apple MPSGraph (exL1/exL0/L1/L0 + .ev), Accelerate "
+     "vDSP/vForce + 10-core GCD, and zero-malloc 10-core GCD 3D ADI",
+     "bm_gpu_battery_thermal3d_f32 (single-CB Metal 3-sweep ADI + Arrhenius)",
+     BATTERY_THERMAL3D_SIZES, "32x32x16x8", vs_battery_prepare},
+    {"battery.hetero.bms_ekf.f32",
+     "fastest passing of Accelerate vForce + 10-core GCD and zero-malloc "
+     "10-core GCD 2-RC Joseph-form EKF",
+     "bm_gpu_battery_bms_ekf_f32 (HETERO 32x33 SRAM Metal + 10-core NEON4)",
+     BATTERY_BMS_EKF_SIZES, "512x64", vs_battery_prepare},
 };
 
 #define CASE_COUNT (sizeof cases / sizeof cases[0])
