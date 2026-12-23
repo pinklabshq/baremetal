@@ -341,7 +341,8 @@ if(NOT CMAKE_C_FLAGS MATCHES "-fsanitize" AND NOT BM_SANITIZE)
             $<TARGET_FILE:test_ctrl> $<TARGET_FILE:test_neuro>
             $<TARGET_FILE:test_thermo> $<TARGET_FILE:test_stat>
             $<TARGET_FILE:test_mat> $<TARGET_FILE:test_gnss>
-            $<TARGET_FILE:test_pgm> $<TARGET_FILE:test_porous>)
+            $<TARGET_FILE:test_pgm> $<TARGET_FILE:test_porous>
+            $<TARGET_FILE:test_semi>)
   set_tests_properties(sme_streaming_only PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 # The listings under tests/sme say the check itself works: it must reject SVE
@@ -2707,3 +2708,28 @@ target_link_libraries(test_porous PRIVATE
   "-framework Foundation")
 add_test(NAME porous_hw COMMAND test_porous hw)
 set_tests_properties(porous_hw PROPERTIES LABELS hw TIMEOUT 600)
+
+# test_semi verifies the whole-machine semiconductor TCAD, quantum transport,
+# and computational lithography engine: strict parameter and data validation with
+# NONFINITE > RANGE priority, 2D Scharfetter-Gummel drift-diffusion thermal
+# equilibrium / depletion width / Shockley p-n I-V proofs, 1D Schrodinger-
+# Poisson infinite-well / Airy-well / orthonormality / self-consistent Poisson
+# proofs, NEGF RGF pure-double transfer-matrix / unitarity / time-reversal /
+# double-barrier RTD Fabry-Perot proofs, 2D/3D dopant diffusion Gaussian / erfc
+# / LSS implant / exact dose-conservation proofs, bit-identical Philox4x32-10
+# EMC Maxwell-Boltzmann equipartition / Einstein relation / velocity saturation
+# proofs, Hopkins SOCS direct 2D DFT / Parseval / central finite-difference
+# adjoint OPC gradient / monotonic descent proofs, and 4-thread CPU TSan stress
+# (non-hw); semi_hw covers CPU/GPU/AUTO/HETERO parity (literal memcmp == 0 for
+# EMC), strict MTLStorageModePrivate handling with NONFINITE > RANGE priority,
+# single-CB chaining of all six _encode APIs at off4=4u between 0xA5 guard
+# canaries plus pre-encoder atomicity and 8 in-flight CBs, extreme HETERO
+# splits with 66-call info==NULL recalibration, and shared-handle GPU TSan.
+bm_add_test(test_semi SOURCES test_semi.m)
+target_compile_options(test_semi PRIVATE
+  $<$<COMPILE_LANGUAGE:OBJC>:-fobjc-arc>)
+target_link_libraries(test_semi PRIVATE
+  "-framework Metal"
+  "-framework Foundation")
+add_test(NAME semi_hw COMMAND test_semi hw)
+set_tests_properties(semi_hw PROPERTIES LABELS hw TIMEOUT 600)
