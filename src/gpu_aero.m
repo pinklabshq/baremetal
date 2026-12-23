@@ -25,7 +25,7 @@ AERO_HIDDEN bm_status bm_aero_cpu_vlm_validate(
     const float *v1_xyz, const float *v2_xyz, const float *cp_xyz,
     const float *nrm_xyz, const float *area, const float *cond, uint32_t N,
     uint32_t C);
-AERO_HIDDEN void bm_aero_cpu_vlm_asm_range(
+AERO_HIDDEN bm_status bm_aero_cpu_vlm_asm_range(
     const float *v1_xyz, const float *v2_xyz, const float *cp_xyz,
     const float *nrm_xyz, float *A, float *LU, float *aic_out, float *T,
     uint32_t N, uint32_t r0, uint32_t r1, float eps2, uint32_t threads);
@@ -401,6 +401,10 @@ static NSString *aero_metal_source_part1(void)
         "    return (atomic_load_explicit(&st->status_flags, memory_order_relaxed) &\n"
         "            (AERO_ST_NONFINITE | AERO_ST_RANGE)) != 0u;\n"
         "}\n"
+        "static inline bool aero_has_nonfinite(device AeroStat *st) {\n"
+        "    return (atomic_load_explicit(&st->status_flags, memory_order_relaxed) &\n"
+        "            AERO_ST_NONFINITE) != 0u;\n"
+        "}\n"
         "static inline float norm3_safe(float x, float y, float z) {\n"
         "    float ax = fabs(x), ay = fabs(y), az = fabs(z);\n"
         "    float m = ax > ay ? ax : ay;\n"
@@ -517,7 +521,10 @@ static NSString *aero_metal_source_part1(void)
         "    device float *T [[buffer(6)]], device float *aic_out [[buffer(7)]],\n"
         "    device AeroStat *st [[buffer(8)]], constant AeroVlmP &p [[buffer(9)]],\n"
         "    uint2 tgid [[threadgroup_position_in_grid]], uint2 lid [[thread_position_in_threadgroup]]) {\n"
-        "    if (aero_has_err(st)) return;\n"
+        "    threadgroup uint tg_skip;\n"
+        "    if (lid.x == 0u && lid.y == 0u) tg_skip = aero_has_err(st) ? 1u : 0u;\n"
+        "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "    if (tg_skip != 0u) return;\n"
         "    threadgroup float sv1[16*3], sv2[16*3], scp[16*3], snrm[16*3], syzi[16*4];\n"
         "    uint i = p.r0 + tgid.y * 16u + lid.y;\n"
         "    uint j = tgid.x * 16u + lid.x;\n"
@@ -614,7 +621,10 @@ static NSString *aero_metal_source_part1(void)
         "    device float *LU [[buffer(0)]], device uint *ipiv [[buffer(1)]],\n"
         "    device AeroStat *st [[buffer(2)]], constant AeroLuStepP &s [[buffer(3)]],\n"
         "    uint tid [[thread_index_in_threadgroup]]) {\n"
-        "    if (aero_has_err(st)) return;\n"
+        "    threadgroup uint tg_skip;\n"
+        "    if (tid == 0u) tg_skip = aero_has_err(st) ? 1u : 0u;\n"
+        "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "    if (tg_skip != 0u) return;\n"
         "    threadgroup float s_max[4];\n"
         "    threadgroup uint s_idx[4];\n"
         "    threadgroup float s_piv[32];\n"
@@ -678,7 +688,7 @@ static NSString *aero_metal_source_part1(void)
         "    device float *LU [[buffer(0)]], device const uint *ipiv [[buffer(1)]],\n"
         "    device AeroStat *st [[buffer(2)]], constant AeroLuStepP &s [[buffer(3)]],\n"
         "    uint tgid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {\n"
-        "    if (aero_has_err(st)) return;\n"
+        "    if (simd_broadcast(aero_has_err(st) ? 1u : 0u, 0) != 0u) return;\n"
         "    uint N = s.N, k0 = s.k, nb = s.nb;\n"
         "    uint col = tgid * 32u + tid;\n"
         "    if (col >= N || (col >= k0 && col < k0 + nb)) return;\n"
@@ -711,7 +721,10 @@ static NSString *aero_metal_source_part1(void)
         "    device float *LU [[buffer(0)]], device AeroStat *st [[buffer(1)]],\n"
         "    constant AeroLuStepP &s [[buffer(2)]],\n"
         "    uint2 tgid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {\n"
-        "    if (aero_has_err(st)) return;\n"
+        "    threadgroup uint tg_skip;\n"
+        "    if (tid == 0u) tg_skip = aero_has_err(st) ? 1u : 0u;\n"
+        "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "    if (tg_skip != 0u) return;\n"
         "    uint N = s.N, k0 = s.k, nb = s.nb;\n"
         "    uint r0 = k0 + nb + tgid.y * 32u;\n"
         "    uint c0 = k0 + nb + tgid.x * 32u;\n"
@@ -762,7 +775,7 @@ static NSString *aero_metal_source_part1(void)
         "    device float *X [[buffer(2)]], device AeroStat *st [[buffer(3)]],\n"
         "    constant AeroLuStepP &s [[buffer(4)]],\n"
         "    uint tgid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {\n"
-        "    if (aero_has_err(st)) return;\n"
+        "    if (simd_broadcast(aero_has_err(st) ? 1u : 0u, 0) != 0u) return;\n"
         "    uint N = s.N, nc = s.C;\n"
         "    if (tgid >= nc) return;\n"
         "    device float *Xc = X + (ulong)tgid * N;\n"
@@ -807,7 +820,10 @@ static NSString *aero_metal_source_part1(void)
         "    device float *batch_met [[buffer(12)]], device AeroStat *st [[buffer(13)]],\n"
         "    constant AeroVlmP &p [[buffer(14)]],\n"
         "    uint tgid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {\n"
-        "    if (aero_has_err(st)) return;\n"
+        "    threadgroup uint tg_skip;\n"
+        "    if (tid == 0u) tg_skip = aero_has_err(st) ? 1u : 0u;\n"
+        "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "    if (tg_skip != 0u) return;\n"
         "    uint nc = p.c1 - p.c0;\n"
         "    if (tgid >= nc) return;\n"
         "    uint c = p.c0 + tgid;\n"
@@ -907,7 +923,7 @@ static NSString *aero_metal_source_part1(void)
         "        float resid = BM > 0.0f ? RM / BM : RM;\n"
         "        device float *co = coeffs_out + (ulong)c * 8u;\n"
         "        co[0]=cl; co[1]=cdi; co[2]=cy; co[3]=cl_r; co[4]=cm_p; co[5]=cn_y; co[6]=e_osw; co[7]=resid;\n"
-        "        if (BD != 0u || !isfinite(cl) || !isfinite(cdi) || !isfinite(cm_p)) aero_set_flag(st, AERO_ST_NONFINITE);\n"
+        "        if (BD != 0u || !isfinite(cl) || !isfinite(cdi) || !isfinite(cy) || !isfinite(cl_r) || !isfinite(cm_p) || !isfinite(cn_y)) aero_set_flag(st, AERO_ST_NONFINITE);\n"
         "        if (p.need_met != 0u) {\n"
         "            batch_met[tgid*5u+0u]=cl; batch_met[tgid*5u+1u]=cdi;\n"
         "            batch_met[tgid*5u+2u]=SC; batch_met[tgid*5u+3u]=SS; batch_met[tgid*5u+4u]=PK;\n"
@@ -1140,7 +1156,10 @@ static NSString *aero_metal_source_part2(void)
         "    device float *A_all [[buffer(2)]], device AeroStat *st [[buffer(3)]],\n"
         "    constant AeroP2dP &p [[buffer(4)]],\n"
         "    uint tgid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {\n"
-        "    if (aero_has_err(st)) return;\n"
+        "    threadgroup uint tg_skip;\n"
+        "    if (tid == 0u) tg_skip = aero_has_err(st) ? 1u : 0u;\n"
+        "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "    if (tg_skip != 0u) return;\n"
         "    uint N = p.N, M = N + 2u;\n"
         "    uint n_geom = p.shared_geom != 0u ? 1u : (p.b1 - p.b0);\n"
         "    if (tgid >= n_geom) return;\n"
@@ -1214,7 +1233,10 @@ static NSString *aero_metal_source_part2(void)
         "    device float *LU_all [[buffer(2)]], device uint *piv_all [[buffer(3)]],\n"
         "    device AeroStat *st [[buffer(4)]], constant AeroP2dP &p [[buffer(5)]],\n"
         "    uint tgid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {\n"
-        "    if (aero_has_err(st)) return;\n"
+        "    threadgroup uint tg_skip;\n"
+        "    if (tid == 0u) tg_skip = aero_has_err(st) ? 1u : 0u;\n"
+        "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "    if (tg_skip != 0u) return;\n"
         "    uint N = p.N, M = N + 2u;\n"
         "    uint n_geom = p.shared_geom != 0u ? 1u : (p.b1 - p.b0);\n"
         "    if (tgid >= n_geom) return;\n"
@@ -1267,10 +1289,12 @@ static NSString *aero_metal_source_part2(void)
         "    threadgroup float sA[32 * 16], sB[16 * 32], sC[32 * 32];\n"
         "    threadgroup float sRhs[516], sSol[516];\n"
         "    threadgroup float sRed[28], sPiv16[16];\n"
-        "    threadgroup uint sFlg[4];\n"
+        "    threadgroup uint sFlg[4], tg_nf;\n"
         "    uint sg = tid >> 5u, ln = tid & 31u;\n"
         "    for (uint loc = tgid; loc < nb; loc += p.n_slots) {\n"
-        "        if (aero_has_err(st)) return;\n"
+        "        if (tid == 0u) tg_nf = aero_has_nonfinite(st) ? 1u : 0u;\n"
+        "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "        if (tg_nf != 0u) return;\n"
         "        uint b = p.b0 + loc;\n"
         "        device const float *xy = nodes_xy + (ulong)b * (N + 1u) * 2ul;\n"
         "        uint fl = 0u;\n"
@@ -1318,7 +1342,12 @@ static NSString *aero_metal_source_part2(void)
         "        if (ln == 0u) sFlg[sg] = sf;\n"
         "        threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);\n"
         "        all_fl = sFlg[0] | sFlg[1] | sFlg[2] | sFlg[3];\n"
-        "        if (all_fl != 0u) { if (tid == 0u) aero_set_flag(st, all_fl); return; }\n"
+        "        if (all_fl != 0u) {\n"
+        "            if (tid == 0u) aero_set_flag(st, all_fl);\n"
+        "            if ((all_fl & AERO_ST_NONFINITE) != 0u) return;\n"
+        "            threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "            continue;\n"
+        "        }\n"
         "        // Assemble A from SRAM sxy/sL/sct/sst into L2-hot A\n"
         "        for (uint i = tid; i <= N; i += 128u) {\n"
         "            device float *Ai = A + (ulong)i * M;\n"
@@ -1378,7 +1407,10 @@ static NSString *aero_metal_source_part2(void)
         "        threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);\n"
         "        for (uint idx = tid; idx < M * M; idx += 128u) LU[idx] = A[idx];\n"
         "        threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);\n"
-        "        if (!aero_blocked_lu16(LU, piv, M, st, tid, sA, sB, sC, sRed, sFlg, sPiv16)) return;\n"
+        "        if (!aero_blocked_lu16(LU, piv, M, st, tid, sA, sB, sC, sRed, sFlg, sPiv16)) {\n"
+        "            threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "            continue;\n"
+        "        }\n"
         "        // Parallel forward/back-sub + residual + Cp/Cl/Cm\n"
         "        float ca = cos(al), sa = sin(al);\n"
         "        for (uint i = tid; i < M; i += 128u) sRhs[i] = i <= N ? -(ca * tx[i] + sa * ty[i]) : 0.0f;\n"
@@ -1422,6 +1454,7 @@ static NSString *aero_metal_source_part2(void)
         "            float cp0 = 1.0f - vt * vt, cp = compress_cp(cp0, mc, p.comp);\n"
         "            if (p.has_vt != 0u) vt_out[(ulong)b * N + j] = vt;\n"
         "            cp_out[(ulong)b * N + j] = cp;\n"
+        "            if (!isfinite(cp)) bad = 1u;\n"
         "            ssq_add_f(sc, ss, cp);\n"
         "            float ac = fabs(cp); if (ac > pk) pk = ac;\n"
         "            gint += vt * sL[j];\n"
@@ -1474,7 +1507,7 @@ static NSString *aero_metal_source_part2(void)
         "            device float *co = coeffs_out + (ulong)b * 8u;\n"
         "            co[0]=cl_circ; co[1]=cl_cp; co[2]=cm_r; co[3]=xs; co[4]=ys;\n"
         "            co[5]=fabs(sSol[0] + sSol[N]); co[6]=(BM > 0.0f ? RM / BM : RM); co[7]=chord;\n"
-        "            if (BD != 0u || !isfinite(cl_circ) || !isfinite(cl_cp)) aero_set_flag(st, AERO_ST_NONFINITE);\n"
+        "            if (BD != 0u || !isfinite(cl_circ) || !isfinite(cl_cp) || !isfinite(cm_r)) aero_set_flag(st, AERO_ST_NONFINITE);\n"
         "            if (p.need_met != 0u) {\n"
         "                batch_met[loc*5u+0u]=cl_circ; batch_met[loc*5u+1u]=cm_r;\n"
         "                batch_met[loc*5u+2u]=SC; batch_met[loc*5u+3u]=SS; batch_met[loc*5u+4u]=PK;\n"
@@ -1493,7 +1526,7 @@ static NSString *aero_metal_source_part2(void)
         "    device float *coeffs_out [[buffer(10)]], device float *batch_met [[buffer(11)]],\n"
         "    device AeroStat *st [[buffer(12)]], constant AeroP2dP &p [[buffer(13)]],\n"
         "    uint tgid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {\n"
-        "    if (aero_has_err(st)) return;\n"
+        "    if (simd_broadcast(aero_has_err(st) ? 1u : 0u, 0) != 0u) return;\n"
         "    uint nb = p.b1 - p.b0;\n"
         "    if (tgid >= nb) return;\n"
         "    uint b = p.b0 + tgid;\n"
@@ -1558,6 +1591,7 @@ static NSString *aero_metal_source_part2(void)
         "        float cp = compress_cp(cp0, mc, p.comp);\n"
         "        if (p.has_vt != 0u) vt_out[(ulong)b * N + j] = vt;\n"
         "        cp_out[(ulong)b * N + j] = cp;\n"
+        "        if (!isfinite(cp)) bad = 1u;\n"
         "        ssq_add_f(sc, ss, cp);\n"
         "        float ac = fabs(cp); if (ac > pk) pk = ac;\n"
         "        gint += vt * L[j];\n"
@@ -1594,7 +1628,7 @@ static NSString *aero_metal_source_part2(void)
         "        device float *co = coeffs_out + (ulong)b * 8u;\n"
         "        co[0]=cl_circ; co[1]=cl_cp; co[2]=cm_r; co[3]=xs; co[4]=ys;\n"
         "        co[5]=fabs(s_sol[0] + s_sol[N]); co[6]=(bmax > 0.0f ? rmax / bmax : rmax); co[7]=chord;\n"
-        "        if (bad != 0u || !isfinite(cl_circ) || !isfinite(cl_cp)) aero_set_flag(st, AERO_ST_NONFINITE);\n"
+        "        if (bad != 0u || !isfinite(cl_circ) || !isfinite(cl_cp) || !isfinite(cm_r)) aero_set_flag(st, AERO_ST_NONFINITE);\n"
         "        if (p.need_met != 0u) {\n"
         "            batch_met[tgid*5u+0u]=cl_circ; batch_met[tgid*5u+1u]=cm_r;\n"
         "            batch_met[tgid*5u+2u]=sc; batch_met[tgid*5u+3u]=ss; batch_met[tgid*5u+4u]=pk;\n"
@@ -1732,6 +1766,8 @@ static NSString *aero_metal_source_part2(void)
         "                float ub = u_tile[tid * 33u + j];\n"
         "                if (k == 0u) {\n"
         "                    th_tile[tid * 33u + j] = th; h_tile[tid * 33u + j] = h; cf_tile[tid * 33u + j] = cf;\n"
+        "                    ssq_add_f(sc, ss, th); if (th > pk) pk = th;\n"
+        "                    if (!isfinite(th) || !isfinite(h) || !isfinite(cf)) fl |= AERO_ST_NONFINITE;\n"
         "                    continue;\n"
         "                }\n"
         "                float ds = sk - prev_s, ua = prev_u, du = (ub - ua) / ds;\n"
@@ -1888,7 +1924,10 @@ static NSString *aero_metal_source_part2(void)
         "    device float *wing_out [[buffer(12)]], device float *batch_met [[buffer(13)]],\n"
         "    device AeroStat *st [[buffer(14)]], constant AeroLlP &p [[buffer(15)]],\n"
         "    uint tgid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {\n"
-        "    if (aero_has_err(st)) return;\n"
+        "    threadgroup uint tg_err;\n"
+        "    if (tid == 0u) tg_err = aero_has_nonfinite(st) ? 1u : 0u;\n"
+        "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "    if (tg_err != 0u) return;\n"
         "    uint nb = p.b1 - p.b0;\n"
         "    if (tgid >= nb) return;\n"
         "    uint b = p.b0 + tgid, M = p.M;\n"
@@ -1918,6 +1957,9 @@ static NSString *aero_metal_source_part2(void)
         "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
         "    uint all_fl = sFlg[0] | sFlg[1];\n"
         "    if (all_fl != 0u) { if (tid == 0u) aero_set_flag(st, all_fl); return; }\n"
+        "    if (tid == 0u) tg_err = aero_has_err(st) ? 1u : 0u;\n"
+        "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "    if (tg_err != 0u) return;\n"
         "\n"
         "    float sq_v = tid < M ? (sCh[tid] * sSt[tid]) : 0.0f;\n"
         "    float sq_sg = simd_sum(sq_v);\n"
@@ -2038,6 +2080,7 @@ static NSString *aero_metal_source_part2(void)
         "    }\n"
         "\n"
         "    float cdv_q = 0.0f, nA2 = 0.0f, sc = 0.0f, ss = 0.0f, pk = 0.0f;\n"
+        "    uint obad = 0u;\n"
         "    if (tid < M) {\n"
         "        float sg_v = 0.0f, sai = 0.0f;\n"
         "        device const float *Sk = S_mat + tid * M;\n"
@@ -2046,6 +2089,7 @@ static NSString *aero_metal_source_part2(void)
         "        float clk, dclk, cdk;\n"
         "        ll_eval_polar_g(aek, a0, al0, stall_k, cd0, cd2, pa, pcl, pcd, p.np, clk, dclk, cdk);\n"
         "        float gk = 2.0f * span * vinf * sg_v;\n"
+        "        if (!isfinite(gk)) obad = 1u;\n"
         "        gamma_out[(ulong)b * M + tid] = gk;\n"
         "        if (p.has_aeff != 0u) aeff_out[(ulong)b * M + tid] = aek;\n"
         "        if (p.has_cl != 0u) cl_out[(ulong)b * M + tid] = clk;\n"
@@ -2055,6 +2099,7 @@ static NSString *aero_metal_source_part2(void)
         "        ssq_add_f(sc, ss, gk); pk = fabs(gk);\n"
         "    }\n"
         "    float cdv_sg = simd_sum(cdv_q), na2_sg = simd_sum(nA2), pk_sg = simd_max(pk);\n"
+        "    uint ob_sg = simd_or(obad);\n"
         "    for (ushort off = 16u; off > 0u; off >>= 1u) {\n"
         "        float osc = simd_shuffle_xor(sc, off), oss = simd_shuffle_xor(ss, off);\n"
         "        if (osc > 0.0f) {\n"
@@ -2066,6 +2111,7 @@ static NSString *aero_metal_source_part2(void)
         "    threadgroup float sMet[10];\n"
         "    if (ln == 0u) {\n"
         "        sMet[sg*5u+0u]=cdv_sg; sMet[sg*5u+1u]=na2_sg; sMet[sg*5u+2u]=sc; sMet[sg*5u+3u]=ss; sMet[sg*5u+4u]=pk_sg;\n"
+        "        sFlg[sg] = ob_sg;\n"
         "    }\n"
         "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
         "    if (tid == 0u) {\n"
@@ -2075,6 +2121,7 @@ static NSString *aero_metal_source_part2(void)
         "        float e_osw = sum_nA2 > 1.0e-18f ? (sAn[0] * sAn[0]) / sum_nA2 : 0.0f;\n"
         "        device float *wo = wing_out + (ulong)b * 8u;\n"
         "        wo[0]=CL; wo[1]=CDi; wo[2]=CDv; wo[3]=e_osw; wo[4]=ar; wo[5]=s_ref; wo[6]=max_res; wo[7]=float(it_used);\n"
+        "        if ((sFlg[0] | sFlg[1]) != 0u || !isfinite(CL) || !isfinite(CDi) || !isfinite(CDv)) aero_set_flag(st, AERO_ST_NONFINITE);\n"
         "        atomic_fetch_max_explicit(&st->max_iters, it_used, memory_order_relaxed);\n"
         "        if (max_res <= p.tol) atomic_fetch_add_explicit(&st->counts[1], 1u, memory_order_relaxed);\n"
         "        if (p.need_met != 0u) {\n"
@@ -2103,7 +2150,6 @@ static NSString *aero_metal_source_part2(void)
         "    device float *batch_met [[buffer(14)]], device AeroStat *st [[buffer(15)]],\n"
         "    constant AeroLlP &p [[buffer(16)]],\n"
         "    uint tgid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {\n"
-        "    if (aero_has_err(st)) return;\n"
         "    uint nb = p.b1 - p.b0, M = p.M;\n"
         "    if (tgid >= p.n_slots) return;\n"
         "    device float *J = J_all + (ulong)tgid * M * M;\n"
@@ -2111,13 +2157,15 @@ static NSString *aero_metal_source_part2(void)
         "    threadgroup float sA[32 * 16], sB[16 * 32], sC[32 * 32], sPiv16[16];\n"
         "    threadgroup uint sPiv[256];\n"
         "    threadgroup float sRed[8], sMet[20];\n"
-        "    threadgroup uint sFlg[8];\n"
+        "    threadgroup uint sFlg[8], tg_err;\n"
         "    uint sg = tid >> 5u, ln = tid & 31u;\n"
         "    uint sr = (sg >> 1u) * 16u, sc_m = (sg & 1u) * 16u;\n"
         "    for (uint k = tid; k < M; k += 128u) sSt[k] = sin_th[k];\n"
         "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
         "    for (uint loc = tgid; loc < nb; loc += p.n_slots) {\n"
-        "        if (aero_has_err(st)) return;\n"
+        "        if (tid == 0u) tg_err = aero_has_nonfinite(st) ? 1u : 0u;\n"
+        "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "        if (tg_err != 0u) return;\n"
         "        uint b = p.b0 + loc;\n"
         "        device const float *cfg = wing_cfg + (ulong)b * 8u;\n"
         "        uint fl = 0u;\n"
@@ -2138,7 +2186,15 @@ static NSString *aero_metal_source_part2(void)
         "        if (ln == 0u) sFlg[sg] = sfl;\n"
         "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
         "        uint all_fl = sFlg[0] | sFlg[1] | sFlg[2] | sFlg[3];\n"
-        "        if (all_fl != 0u) { if (tid == 0u) aero_set_flag(st, all_fl); return; }\n"
+        "        if (all_fl != 0u) {\n"
+        "            if (tid == 0u) aero_set_flag(st, all_fl);\n"
+        "            if ((all_fl & AERO_ST_NONFINITE) != 0u) return;\n"
+        "            threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "            continue;\n"
+        "        }\n"
+        "        if (tid == 0u) tg_err = aero_has_err(st) ? 1u : 0u;\n"
+        "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "        if (tg_err != 0u) continue;\n"
         "\n"
         "        float sq_v = 0.0f;\n"
         "        for (uint k = tid; k < M; k += 128u) sq_v += sCh[k] * sSt[k];\n"
@@ -2151,7 +2207,7 @@ static NSString *aero_metal_source_part2(void)
         "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
         "\n"
         "        float max_res = 0.0f;\n"
-        "        uint it_used = 0u;\n"
+        "        uint it_used = 0u, lu_fail = 0u;\n"
         "        for (uint it = 0u; it < p.max_iters; it++) {\n"
         "            float af = 0.0f; uint bad = 0u;\n"
         "            for (uint k = tid; k < M; k += 128u) {\n"
@@ -2209,7 +2265,7 @@ static NSString *aero_metal_source_part2(void)
         "                        else { sRed[4] = fm; sFlg[4] = fi; uint tp = sPiv[col]; sPiv[col] = sPiv[fi]; sPiv[fi] = tp; }\n"
         "                    }\n"
         "                    threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);\n"
-        "                    if (sRed[4] < 0.0f) return;\n"
+        "                    if (sRed[4] < 0.0f) { lu_fail = 1u; break; }\n"
         "                    uint pr = sFlg[4];\n"
         "                    if (pr != col) {\n"
         "                        for (uint j = tid; j < M; j += 128u) {\n"
@@ -2228,6 +2284,7 @@ static NSString *aero_metal_source_part2(void)
         "                    }\n"
         "                    threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);\n"
         "                }\n"
+        "                if (lu_fail != 0u) break;\n"
         "                if (k1 >= M) break;\n"
         "                for (uint idx = tid; idx < kb * kb; idx += 128u) {\n"
         "                    uint r = idx / kb, c = idx % kb;\n"
@@ -2286,6 +2343,7 @@ static NSString *aero_metal_source_part2(void)
         "                }\n"
         "                threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);\n"
         "            }\n"
+        "            if (lu_fail != 0u) break;\n"
         "            // Parallel coalesced simd_sum forward / back substitution\n"
         "            for (uint k = tid; k < M; k += 128u) sTry[k] = sF[sPiv[k]];\n"
         "            threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);\n"
@@ -2338,7 +2396,12 @@ static NSString *aero_metal_source_part2(void)
         "            it_used = it + 1u;\n"
         "            if (acc == 0u || max_res <= p.tol) break;\n"
         "        }\n"
+        "        if (lu_fail != 0u) {\n"
+        "            threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "            continue;\n"
+        "        }\n"
         "        float cdv_q = 0.0f, nA2 = 0.0f, sc = 0.0f, ss = 0.0f, pk = 0.0f;\n"
+        "        uint obad = 0u;\n"
         "        for (uint k = tid; k < M; k += 128u) {\n"
         "            float sg_v = 0.0f, sai = 0.0f;\n"
         "            device const float *Sk = S_mat + k * M;\n"
@@ -2347,6 +2410,7 @@ static NSString *aero_metal_source_part2(void)
         "            float clk, dclk, cdk;\n"
         "            ll_eval_polar_g(aek, a0, al0, stall_k, cd0, cd2, pa, pcl, pcd, p.np, clk, dclk, cdk);\n"
         "            float gk = 2.0f * span * vinf * sg_v;\n"
+        "            if (!isfinite(gk)) obad = 1u;\n"
         "            gamma_out[(ulong)b * M + k] = gk;\n"
         "            if (p.has_aeff != 0u) aeff_out[(ulong)b * M + k] = aek;\n"
         "            if (p.has_cl != 0u) cl_out[(ulong)b * M + k] = clk;\n"
@@ -2356,6 +2420,7 @@ static NSString *aero_metal_source_part2(void)
         "            ssq_add_f(sc, ss, gk); float ag = fabs(gk); if (ag > pk) pk = ag;\n"
         "        }\n"
         "        float cdv_sg = simd_sum(cdv_q), na2_sg = simd_sum(nA2), pk_sg = simd_max(pk);\n"
+        "        uint ob_sg = simd_or(obad);\n"
         "        for (ushort off = 16u; off > 0u; off >>= 1u) {\n"
         "            float osc = simd_shuffle_xor(sc, off), oss = simd_shuffle_xor(ss, off);\n"
         "            if (osc > 0.0f) {\n"
@@ -2366,12 +2431,15 @@ static NSString *aero_metal_source_part2(void)
         "        }\n"
         "        if (ln == 0u) {\n"
         "            sMet[sg*5u+0u]=cdv_sg; sMet[sg*5u+1u]=na2_sg; sMet[sg*5u+2u]=sc; sMet[sg*5u+3u]=ss; sMet[sg*5u+4u]=pk_sg;\n"
+        "            sFlg[sg] = ob_sg;\n"
         "        }\n"
         "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
         "        if (tid == 0u) {\n"
         "            float cdv_tot = 0.0f, sum_nA2 = 0.0f, SC = 0.0f, SS = 0.0f, PK = 0.0f;\n"
+        "            uint BD = 0u;\n"
         "            for (uint q = 0u; q < 4u; q++) {\n"
         "                cdv_tot += sMet[q*5u+0u]; sum_nA2 += sMet[q*5u+1u];\n"
+        "                BD |= sFlg[q];\n"
         "                float qsc = sMet[q*5u+2u], qss = sMet[q*5u+3u];\n"
         "                if (qsc > 0.0f) {\n"
         "                    if (SC == 0.0f) { SC = qsc; SS = qss; }\n"
@@ -2385,6 +2453,7 @@ static NSString *aero_metal_source_part2(void)
         "            float e_osw = sum_nA2 > 1.0e-18f ? (sAn[0] * sAn[0]) / sum_nA2 : 0.0f;\n"
         "            device float *wo = wing_out + (ulong)b * 8u;\n"
         "            wo[0]=CL; wo[1]=CDi; wo[2]=CDv; wo[3]=e_osw; wo[4]=ar; wo[5]=s_ref; wo[6]=max_res; wo[7]=float(it_used);\n"
+        "            if (BD != 0u || !isfinite(CL) || !isfinite(CDi) || !isfinite(CDv)) aero_set_flag(st, AERO_ST_NONFINITE);\n"
         "            atomic_fetch_max_explicit(&st->max_iters, it_used, memory_order_relaxed);\n"
         "            if (max_res <= p.tol) atomic_fetch_add_explicit(&st->counts[1], 1u, memory_order_relaxed);\n"
         "            if (p.need_met != 0u) {\n"
@@ -2507,7 +2576,10 @@ static NSString *aero_metal_source_part3(void)
         "    device float *perf_out [[buffer(8)]], device float *batch_met [[buffer(9)]],\n"
         "    device AeroStat *st [[buffer(10)]], constant AeroBemtP &p [[buffer(11)]],\n"
         "    uint tgid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {\n"
-        "    if (aero_has_err(st)) return;\n"
+        "    threadgroup uint tg_err;\n"
+        "    if (tid == 0u) tg_err = aero_has_nonfinite(st) ? 1u : 0u;\n"
+        "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "    if (tg_err != 0u) return;\n"
         "    uint nb_cases = p.b1 - p.b0;\n"
         "    if (tgid >= nb_cases) return;\n"
         "    uint b = p.b0 + tgid;\n"
@@ -2521,6 +2593,9 @@ static NSString *aero_metal_source_part3(void)
         "        if (tid == 0u) aero_set_flag(st, AERO_ST_RANGE);\n"
         "        return;\n"
         "    }\n"
+        "    if (tid == 0u) tg_err = aero_has_err(st) ? 1u : 0u;\n"
+        "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "    if (tg_err != 0u) return;\n"
         "    float4 ps = p.has_ps != 0u ? float4(polar_stall[0], polar_stall[1], polar_stall[2], polar_stall[3]) : float4(0.0f);\n"
         "    float tsum = 0.0f, qsum = 0.0f, mres = 0.0f, sc = 0.0f, ss = 0.0f, pk = 0.0f;\n"
         "    uint bad = 0u, all_ok = 1u;\n"
@@ -2662,7 +2737,7 @@ static NSString *aero_metal_source_part3(void)
         "    device float *stage_out [[buffer(10)]], device AeroStat *st [[buffer(11)]],\n"
         "    constant AeroFlutP &p [[buffer(12)]],\n"
         "    uint tgid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {\n"
-        "    if (aero_has_err(st)) return;\n"
+        "    if (simd_broadcast(aero_has_nonfinite(st) ? 1u : 0u, 0) != 0u) return;\n"
         "    uint nb = p.b1 - p.b0;\n"
         "    if (tgid >= nb) return;\n"
         "    uint b = p.b0 + tgid, Nm = p.Nm, N2 = Nm * 2u, NN = Nm * Nm;\n"
@@ -2995,6 +3070,7 @@ static NSString *aero_metal_source_part3(void)
         "            for (uint i = k + 2u + tid; i < N2; i += 32u) H[i * N2 + k] = 0.0f;\n"
         "            simdgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);\n"
         "        }\n"
+        "        uint qfail = 0u;\n"
         "        if (tid == 0u) {\n"
         "            float norm = 0.0f;\n"
         "            for (uint i = 0u; i < N2; i++) {\n"
@@ -3005,7 +3081,7 @@ static NSString *aero_metal_source_part3(void)
         "                for (uint i = 0u; i < N2; i++) { sWr[i] = 0.0f; sWi[i] = 0.0f; }\n"
         "            } else {\n"
         "                const float eps = 1.1920929e-7f;\n"
-        "                int nn = int(N2) - 1; float t = 0.0f; uint qfail = 0u;\n"
+        "                int nn = int(N2) - 1; float t = 0.0f;\n"
         "                while (nn >= 0 && qfail == 0u) {\n"
         "                    int iter = 0, l = 0;\n"
         "                    do {\n"
@@ -3094,10 +3170,11 @@ static NSString *aero_metal_source_part3(void)
         "                        }\n"
         "                    } while (l < nn - 1);\n"
         "                }\n"
-        "                if (qfail != 0u) { aero_set_flag(st, AERO_ST_RANGE); return; }\n"
+        "                if (qfail != 0u) aero_set_flag(st, AERO_ST_RANGE);\n"
         "            }\n"
         "        }\n"
         "        simdgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "        if (simd_broadcast(qfail, 0) != 0u) return;\n"
         "    }\n"
         "    if (tid == 0u) {\n"
         "        // Rescale eigenvalues by w_ref and extract Nm sorted upper-half-plane roots\n"
@@ -3171,6 +3248,7 @@ static NSString *aero_metal_source_part3(void)
         "        }\n"
         "        simdgroup_barrier(mem_flags::mem_threadgroup);\n"
         "    }\n"
+        "    int rc0 = 0;\n"
         "    if (tid == 0u) {\n"
         "        for (uint ii = n; ii > 0u; ii--) {\n"
         "            uint i = ii - 1u; float sr = br[i], si = bi[i];\n"
@@ -3180,15 +3258,15 @@ static NSString *aero_metal_source_part3(void)
         "            }\n"
         "            float dr = Ar[i*n+i], di = Ai[i*n+i];\n"
         "            float dm = fabs(dr) > fabs(di) ? fabs(dr) : fabs(di);\n"
-        "            if (dm <= 1.0e-30f || !isfinite(dm)) return -1;\n"
+        "            if (dm <= 1.0e-30f || !isfinite(dm)) { rc0 = -1; break; }\n"
         "            float cr = dr/dm, ci = di/dm, den = cr*cr + ci*ci;\n"
         "            float nr = sr/dm, ni = si/dm;\n"
         "            xr[i] = (nr*cr + ni*ci) / den; xi[i] = (ni*cr - nr*ci) / den;\n"
-        "            if (!isfinite(xr[i]) || !isfinite(xi[i])) return -2;\n"
+        "            if (!isfinite(xr[i]) || !isfinite(xi[i])) { rc0 = -2; break; }\n"
         "        }\n"
         "    }\n"
         "    simdgroup_barrier(mem_flags::mem_threadgroup);\n"
-        "    return 0;\n"
+        "    return simd_broadcast(rc0, 0);\n"
         "}\n"
         "\n"
         "kernel void aero_flutter_stage2(\n"
@@ -3202,7 +3280,7 @@ static NSString *aero_metal_source_part3(void)
         "    device float *batch_met [[buffer(14)]], device AeroStat *st [[buffer(15)]],\n"
         "    constant AeroFlutP &p [[buffer(16)]],\n"
         "    uint2 tgid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {\n"
-        "    if (aero_has_err(st)) return;\n"
+        "    if (simd_broadcast(aero_has_err(st) ? 1u : 0u, 0) != 0u) return;\n"
         "    uint nb = p.b1 - p.b0, Nm = p.Nm;\n"
         "    uint m = tgid.x, loc = tgid.y;\n"
         "    if (m >= Nm || loc >= nb) return;\n"
@@ -3316,6 +3394,7 @@ static NSString *aero_metal_source_part3(void)
         "        float gm = (2.0f * lr) / (li > w_floor ? li : w_floor);\n"
         "        ulong oidx = (ulong)b * Nm + m;\n"
         "        omega_out[oidx] = li; damp_out[oidx] = gm;\n"
+        "        if (!isfinite(li) || !isfinite(gm)) aero_set_flag(st, AERO_ST_NONFINITE);\n"
         "        if ((p.out_mask & 1u) != 0u) k_out[oidx] = km;\n"
         "        if ((p.out_mask & 2u) != 0u) { ck_out[oidx*2u+0u] = Fk; ck_out[oidx*2u+1u] = Gk; }\n"
         "        atomic_fetch_max_explicit(&st->max_iters, it_used, memory_order_relaxed);\n"
@@ -4213,7 +4292,7 @@ static bm_status vlm_encode_core(
     vp.x_ref = params->x_ref;
     vp.y_ref = params->y_ref;
     vp.z_ref = params->z_ref;
-    vp.eps2 = rc * rc;
+    vp.eps2 = fmaxf(rc * rc, 1.0e-20f);
 
     uint32_t vthr = N > params->n_conds ? N : params->n_conds;
     if (vthr > 65536u) vthr = 65536u;
@@ -4471,21 +4550,24 @@ bm_status bm_gpu_aero_vlm_f32(bm_gpu_aero *ctx, bm_aero_buf v1_xyz,
         float *T_p = (float *)sc->_sh[SH_T].contents;
         int32_t *ipiv_p = (int32_t *)sc->_sh[SH_IPIV].contents;
         const float rc = params->core_rad == 0.0f ? 1.0e-5f : params->core_rad;
+        const float eps2 = fmaxf(rc * rc, 1.0e-20f);
         uint64_t at0 = bm_cpu_now_ns();
-        bm_aero_cpu_vlm_asm_range(shared_f32_ro(v1_xyz), shared_f32_ro(v2_xyz),
-                                  shared_f32_ro(cp_xyz), shared_f32_ro(nrm_xyz),
-                                  A_p, LU_p, shared_f32_rw(aic_out), T_p, N, 0u,
-                                  N, rc * rc, params->threads);
+        st = bm_aero_cpu_vlm_asm_range(shared_f32_ro(v1_xyz), shared_f32_ro(v2_xyz),
+                                       shared_f32_ro(cp_xyz), shared_f32_ro(nrm_xyz),
+                                       A_p, LU_p, shared_f32_rw(aic_out), T_p, N, 0u,
+                                       N, eps2, params->threads);
         double c_asm_ns = (double)(bm_cpu_now_ns() - at0);
-        bm_gpu_lapack *lp =
-            (params->threads == 0u && N > 1024u) ? aero_get_lapack(ctx) : NULL;
-        if (lp != NULL) {
-            int32_t lu_info = 0;
-            st = bm_gpu_lapack_sgetrf(lp, N, N, (__bridge void *)sc->_sh[SH_LU],
-                                      0u, N, ipiv_p, &lu_info);
-            if (st == BM_OK && lu_info != 0) st = BM_ERR_RANGE;
-        } else {
-            st = bm_aero_cpu_vlm_lu_factor(N, LU_p, ipiv_p, params->threads);
+        if (st == BM_OK) {
+            bm_gpu_lapack *lp =
+                (params->threads == 0u && N > 1024u) ? aero_get_lapack(ctx) : NULL;
+            if (lp != NULL) {
+                int32_t lu_info = 0;
+                st = bm_gpu_lapack_sgetrf(lp, N, N, (__bridge void *)sc->_sh[SH_LU],
+                                          0u, N, ipiv_p, &lu_info);
+                if (st == BM_OK && lu_info != 0) st = BM_ERR_RANGE;
+            } else {
+                st = bm_aero_cpu_vlm_lu_factor(N, LU_p, ipiv_p, params->threads);
+            }
         }
         double c_tot = 0.0, c_aux = 0.0, c_sc = 0.0, c_ss = 0.0, c_pk = 0.0;
         if (st == BM_OK) {
@@ -4583,7 +4665,7 @@ bm_status bm_gpu_aero_vlm_f32(bm_gpu_aero *ctx, bm_aero_buf v1_xyz,
     vp.x_ref = params->x_ref;
     vp.y_ref = params->y_ref;
     vp.z_ref = params->z_ref;
-    vp.eps2 = rc * rc;
+    vp.eps2 = fmaxf(rc * rc, 1.0e-20f);
 
     // Phase 1: Assembly.
     // - N <= 512 (!has_ov): 10-core SoA NEON4 single-pass A+LU+T (~0.08 ms, zero CB overhead).
@@ -4599,10 +4681,14 @@ bm_status bm_gpu_aero_vlm_f32(bm_gpu_aero *ctx, bm_aero_buf v1_xyz,
     const int overlap_t = (!has_ov && N > 512u && N <= 1024u) ? 1 : 0;
     if (!has_ov && N <= 512u) {
         r_split = 0u;
-        bm_aero_cpu_vlm_asm_range(shared_f32_ro(v1_xyz), shared_f32_ro(v2_xyz),
-                                  shared_f32_ro(cp_xyz), shared_f32_ro(nrm_xyz),
-                                  A_ptr, lu_ptr, shared_f32_rw(aic_out), T_ptr,
-                                  N, 0u, N, rc * rc, params->threads);
+        st = bm_aero_cpu_vlm_asm_range(shared_f32_ro(v1_xyz), shared_f32_ro(v2_xyz),
+                                       shared_f32_ro(cp_xyz), shared_f32_ro(nrm_xyz),
+                                       A_ptr, lu_ptr, shared_f32_rw(aic_out), T_ptr,
+                                       N, 0u, N, vp.eps2, params->threads);
+        if (st != BM_OK) {
+            [ctx->pool recycle:sc];
+            return st;
+        }
     } else {
         vp.pad0 = overlap_t ? 1u : 0u;
         memset(sc->_sh[SH_STAT].contents, 0, sizeof(AeroStatHost));
@@ -4638,13 +4724,15 @@ bm_status bm_gpu_aero_vlm_f32(bm_gpu_aero *ctx, bm_aero_buf v1_xyz,
         [cb1 commit];
 
         double c_asm_ns = 0.0;
+        bm_status asm_cst = BM_OK;
         if (r_split < N) {
             uint64_t ct0 = bm_cpu_now_ns();
-            bm_aero_cpu_vlm_asm_range(shared_f32_ro(v1_xyz), shared_f32_ro(v2_xyz),
-                                      shared_f32_ro(cp_xyz), shared_f32_ro(nrm_xyz),
-                                      A_ptr, lu_ptr, shared_f32_rw(aic_out),
-                                      overlap_t ? NULL : T_ptr,
-                                      N, r_split, N, rc * rc, params->threads);
+            asm_cst = bm_aero_cpu_vlm_asm_range(
+                shared_f32_ro(v1_xyz), shared_f32_ro(v2_xyz),
+                shared_f32_ro(cp_xyz), shared_f32_ro(nrm_xyz),
+                A_ptr, lu_ptr, shared_f32_rw(aic_out),
+                overlap_t ? NULL : T_ptr,
+                N, r_split, N, vp.eps2, params->threads);
             c_asm_ns = (double)(bm_cpu_now_ns() - ct0);
         }
 
@@ -4666,6 +4754,10 @@ bm_status bm_gpu_aero_vlm_f32(bm_gpu_aero *ctx, bm_aero_buf v1_xyz,
         if (cb1.status == MTLCommandBufferStatusError) {
             [ctx->pool recycle:sc];
             return BM_ERR_GPU;
+        }
+        if (asm_cst != BM_OK) {
+            [ctx->pool recycle:sc];
+            return asm_cst;
         }
         if (!has_ov && is_probe != 0) {
             hetero_record(ctx, HOP_VLM, key, r_split, N - r_split,

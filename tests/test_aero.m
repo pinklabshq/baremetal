@@ -1338,6 +1338,179 @@ static void test_cpu_tsan_stress(void)
     for (int t = 0; t < 4; t++) pthread_join(th[t], NULL);
 }
 
+static void build_block_flutter_system(uint32_t n_modes, float *M, float *K,
+                                       float *Q1, float *Q2, float *Qc,
+                                       float *Qc1)
+{
+    size_t nn = (size_t)n_modes * (size_t)n_modes;
+    memset(M, 0, nn * sizeof(float));
+    memset(K, 0, nn * sizeof(float));
+    memset(Q1, 0, nn * sizeof(float));
+    memset(Q2, 0, nn * sizeof(float));
+    memset(Qc, 0, nn * sizeof(float));
+    memset(Qc1, 0, nn * sizeof(float));
+    for (uint32_t blk = 0u; blk + 1u < n_modes; blk += 2u) {
+        float bm[4], bk[4], bq1[4], bq2[4], bqc[4], bqc1[4];
+        build_typical_section_2dof(1.225, 0.5, 42.0 + 4.5 * (double)(blk / 2u),
+                                   bm, bk, bq1, bq2, bqc, bqc1);
+        for (uint32_t r = 0u; r < 2u; r++) {
+            for (uint32_t c = 0u; c < 2u; c++) {
+                size_t dst = (size_t)(blk + r) * n_modes + (blk + c);
+                size_t src = (size_t)r * 2u + c;
+                M[dst] = bm[src];
+                K[dst] = bk[src];
+                Q1[dst] = bq1[src];
+                Q2[dst] = bq2[src];
+                Qc[dst] = bqc[src];
+                Qc1[dst] = bqc1[src];
+            }
+        }
+    }
+}
+
+static void test_cpu_audit_hardening(void)
+{
+    printf("[test_aero] CPU audit hardening (core_rad clamp, BL RMS, NONFINITE > RANGE, Nm=20)...\n");
+    // 1. VLM subnormal core_rad = 1e-25f clamp (no 0/0 NaN underflow)
+    {
+        const uint32_t nx = 2u, ny = 8u, N = nx * ny, C = 2u;
+        float v1[48], v2[48], cp[48], nr[48], ar[16], sref, cref;
+        build_vlm_wing(nx, ny, 6.0, 1.0, 0, v1, v2, cp, nr, ar, &sref, &cref);
+        float cond[12] = {0.06f, 0.0f, 0.0f, 0.0f, 0.0f, 40.0f,
+                          0.10f, 0.02f, 0.0f, 0.0f, 0.0f, 45.0f};
+        float g_sub[32], c_sub[16], g_ref[32], c_ref[16];
+        bm_aero_vlm_params vp = bm_aero_vlm_params_default(N, C, sref, 6.0f, cref);
+        vp.core_rad = 1.0e-10f;
+        CHECK(bm_cpu_aero_vlm_f32(v1, v2, cp, nr, ar, cond, g_ref, NULL, c_ref,
+                                  NULL, &vp, NULL) == BM_OK);
+        vp.core_rad = 1.0e-25f;
+        CHECK(bm_cpu_aero_vlm_f32(v1, v2, cp, nr, ar, cond, g_sub, NULL, c_sub,
+                                  NULL, &vp, NULL) == BM_OK);
+        CHECK(max_rel_diff_f32(g_sub, g_ref, C * N, 1.0f) < 1e-5f);
+        CHECK(max_rel_diff_f32(c_sub, c_ref, C * 8u, 1.0f) < 1e-5f);
+    }
+
+    // 2. BL k == 0 output_rms exact B * S accounting (small S=4 amplifies k==0)
+    {
+        const uint32_t B = 2u, S = 4u;
+        float sa[8], ue[8], re[2] = {2.0e5f, 1.5e6f};
+        build_bl_profile(S, 0.0, sa, ue);
+        build_bl_profile(S, 0.15, sa + S, ue + S);
+        float th[8], hv[8], cf[8], sm[16];
+        bm_aero_bl_params bp = bm_aero_bl_params_default(B, S);
+        bm_aero_info info;
+        CHECK(bm_cpu_aero_bl_f32(sa, ue, re, th, hv, cf, sm, &bp, &info) == BM_OK);
+        double ssq = 0.0, pk = 0.0;
+        for (uint32_t i = 0u; i < B * S; i++) {
+            ssq += (double)th[i] * (double)th[i];
+            if ((double)th[i] > pk) pk = (double)th[i];
+        }
+        double exact_rms = sqrt(ssq / (double)(B * S));
+        CHECK(fabs(info.output_rms - exact_rms) <= 1e-6 * fmax(exact_rms, 1e-9));
+        CHECK(fabs(info.output_peak - pk) <= 1e-6 * fmax(pk, 1e-9));
+    }
+
+    // 3. Lifting-Line NONFINITE > RANGE priority (polar RANGE + wing NaN; cross-batch)
+    {
+        const uint32_t B = 2u, M = 16u;
+        float ch[32], tw[32], cfg[16] = {10, 50, 0.08f, 6.283f, 0, 0, 0.01f, 0,
+                                         10, 50, 0.10f, 6.283f, 0, 0, 0.01f, 0};
+        build_ll_wing(M, 1.2, 1, 0.0, ch, tw);
+        build_ll_wing(M, 1.2, 1, 0.0, ch + M, tw + M);
+        float pa[4] = {-0.2f, 0.0f, 0.2f, 0.4f};
+        float pcl[4] = {-1.2f, 0.0f, 1.2f, 1.4f};
+        float pcd[4] = {0.01f, -0.05f, 0.02f, 0.05f}; // RANGE: negative cd
+        float g_out[32], w_out[16];
+        bm_aero_ll_params lp = bm_aero_ll_params_default(B, M);
+        lp.n_polar = 4u;
+        ch[M + 5u] = NAN;
+        CHECK(bm_cpu_aero_lifting_line_f32(ch, tw, cfg, pa, pcl, pcd, g_out,
+                                           NULL, NULL, NULL, w_out, &lp,
+                                           NULL) == BM_ERR_NONFINITE);
+        // Non-monotone polar_alpha (RANGE) + Inf in twist -> NONFINITE
+        ch[M + 5u] = 1.0f;
+        pcd[1] = 0.01f;
+        pa[2] = -0.05f;
+        tw[3] = INFINITY;
+        CHECK(bm_cpu_aero_lifting_line_f32(ch, tw, cfg, pa, pcl, pcd, g_out,
+                                           NULL, NULL, NULL, w_out, &lp,
+                                           NULL) == BM_ERR_NONFINITE);
+        // Analytic polar: batch 0 RANGE (span <= 0) + batch 1 NaN -> NONFINITE
+        lp.n_polar = 0u;
+        tw[3] = 0.0f;
+        cfg[0] = -2.0f;
+        ch[2u * M - 1u] = NAN;
+        CHECK(bm_cpu_aero_lifting_line_f32(ch, tw, cfg, NULL, NULL, NULL, g_out,
+                                           NULL, NULL, NULL, w_out, &lp,
+                                           NULL) == BM_ERR_NONFINITE);
+    }
+
+    // 4. BEMT NONFINITE > RANGE priority (blade RANGE + op NaN; cross-batch)
+    {
+        const uint32_t B = 2u, Nr = 16u;
+        float bl[16 * 8], op[8] = {10, 14, 0, 1.225f, 12, 16, 0, 1.225f};
+        float phi[32], pf[16];
+        build_bemt_ideal_turbine(Nr, 3u, 0.2, 2.0, 7.0, 0.01, bl);
+        bm_aero_bemt_params bp = bm_aero_bemt_params_default(
+            B, Nr, 3u, BM_AERO_BEMT_TURBINE, 0.2f, 2.0f);
+        bl[2] = -0.1f; // blade chord <= 0 (RANGE)
+        op[4] = NAN;   // op[1].v_inf = NaN (NONFINITE)
+        CHECK(bm_cpu_aero_bemt_f32(bl, NULL, op, phi, NULL, NULL, NULL, NULL,
+                                   pf, &bp, NULL) == BM_ERR_NONFINITE);
+        // Valid blade: batch 0 RANGE + batch 1 Inf -> NONFINITE
+        build_bemt_ideal_turbine(Nr, 3u, 0.2, 2.0, 7.0, 0.01, bl);
+        op[1] = -5.0f;
+        op[4] = 12.0f;
+        op[7] = INFINITY;
+        CHECK(bm_cpu_aero_bemt_f32(bl, NULL, op, phi, NULL, NULL, NULL, NULL,
+                                   pf, &bp, NULL) == BM_ERR_NONFINITE);
+    }
+
+    // 5. Panel2D cross-batch NONFINITE > RANGE priority
+    {
+        const uint32_t B = 2u, N = 16u;
+        float xy[2 * 17 * 2];
+        build_naca4_airfoil(N, 0.02, 0.4, 0.12, xy);
+        build_naca4_airfoil(N, 0.02, 0.4, 0.12, xy + (N + 1u) * 2u);
+        float al[2] = {0.05f, NAN};
+        float mc[2] = {0.99f, 0.30f}; // batch 0 RANGE (>= 0.95), batch 1 NaN
+        float gam[2 * 17], cp[2 * 16], co[2 * 8];
+        bm_aero_panel2d_params pp = bm_aero_panel2d_params_default(
+            B, N, BM_AERO_COMP_PRANDTL_GLAUERT);
+        CHECK(bm_cpu_aero_panel2d_f32(xy, al, mc, gam, NULL, cp, co, &pp,
+                                      NULL) == BM_ERR_NONFINITE);
+    }
+
+    // 6. Flutter NONFINITE > RANGE priority AND Nm = 20 (> 16) system
+    {
+        const uint32_t Nm = 20u, B = 4u;
+        size_t nn = (size_t)Nm * Nm;
+        float *M = (float *)malloc(nn * 4u), *K = (float *)malloc(nn * 4u);
+        float *Q1 = (float *)malloc(nn * 4u), *Q2 = (float *)malloc(nn * 4u);
+        float *Qc = (float *)malloc(nn * 4u), *Qc1 = (float *)malloc(nn * 4u);
+        build_block_flutter_system(Nm, M, K, Q1, Q2, Qc, Qc1);
+        float fl[16] = {30.0f, 1.225f, 0.5f, 0.0f, 40.0f, 1.225f, 0.5f, 0.0f,
+                        50.0f, 1.225f, 0.5f, 0.0f, 60.0f, 1.225f, 0.5f, 0.0f};
+        float om[4 * 20], dm[4 * 20], ko[4 * 20], cko[4 * 40], fo[4];
+        bm_aero_flutter_params fp = bm_aero_flutter_params_default(B, Nm);
+        fp.n_speeds = B;
+        fp.flags = BM_AERO_FLUTTER_FLAG_SHARED_MATS;
+        CHECK(bm_cpu_aero_flutter_pk_f32(M, NULL, K, NULL, Q1, Q2, Qc, Qc1, fl,
+                                         om, dm, ko, cko, fo, &fp,
+                                         NULL) == BM_OK);
+        for (uint32_t i = 0u; i < B * Nm; i++) {
+            CHECK(isfinite(om[i]) && om[i] > 0.0f && isfinite(dm[i]));
+        }
+        // Cross-batch RANGE (U <= 0 in case 0) + NaN (rho in case 3) -> NONFINITE
+        fl[0] = -10.0f;
+        fl[13] = NAN;
+        CHECK(bm_cpu_aero_flutter_pk_f32(M, NULL, K, NULL, Q1, Q2, Qc, Qc1, fl,
+                                         om, dm, NULL, NULL, NULL, &fp,
+                                         NULL) == BM_ERR_NONFINITE);
+        free(M); free(K); free(Q1); free(Q2); free(Qc); free(Qc1);
+    }
+}
+
 
 // ===========================================================================
 // HW Tests (`test_aero hw`): GPU, HETERO, AUTO, Private, Single-CB, TSan
@@ -2220,6 +2393,325 @@ static void test_hw_tsan_stress(id<MTLDevice> dev, bm_gpu_aero *g_het)
     for (int t = 0; t < 4; t++) pthread_join(th[t], NULL);
 }
 
+static void test_hw_audit_hardening(id<MTLDevice> dev, bm_gpu_aero *g_gpu,
+                                    bm_gpu_aero *g_het)
+{
+    printf("[aero_hw] audit hardening (Nm=20, VLM split, core_rad, BL RMS, multi-TG NaN)...\n");
+    bm_aero_buf nb = {NULL, 0u};
+
+    // 1. Flutter Nm = 20 (> 16u GPU else-branch Hessenberg + Francis QR) parity
+    {
+        const uint32_t Nm = 20u, B = 16u;
+        size_t nn = (size_t)Nm * Nm;
+        float *M = (float *)malloc(nn * 4u), *K = (float *)malloc(nn * 4u);
+        float *Q1 = (float *)malloc(nn * 4u), *Q2 = (float *)malloc(nn * 4u);
+        float *Qc = (float *)malloc(nn * 4u), *Qc1 = (float *)malloc(nn * 4u);
+        build_block_flutter_system(Nm, M, K, Q1, Q2, Qc, Qc1);
+        float fl[16 * 4];
+        for (uint32_t b = 0u; b < B; b++) {
+            fl[b * 4u + 0u] = 28.0f + 2.5f * (float)b;
+            fl[b * 4u + 1u] = 1.225f;
+            fl[b * 4u + 2u] = 0.5f;
+            fl[b * 4u + 3u] = 0.0f;
+        }
+        float om_r[16 * 20], dm_r[16 * 20];
+        bm_aero_flutter_params fp = bm_aero_flutter_params_default(B, Nm);
+        fp.n_speeds = B;
+        fp.flags = BM_AERO_FLUTTER_FLAG_SHARED_MATS;
+        CHECK(bm_cpu_aero_flutter_pk_f32(M, NULL, K, NULL, Q1, Q2, Qc, Qc1, fl,
+                                         om_r, dm_r, NULL, NULL, NULL, &fp,
+                                         NULL) == BM_OK);
+        id<MTLBuffer> bM = make_shared_buf(dev, M, nn * 4u);
+        id<MTLBuffer> bK = make_shared_buf(dev, K, nn * 4u);
+        id<MTLBuffer> bQ1 = make_shared_buf(dev, Q1, nn * 4u);
+        id<MTLBuffer> bQ2 = make_shared_buf(dev, Q2, nn * 4u);
+        id<MTLBuffer> bQc = make_shared_buf(dev, Qc, nn * 4u);
+        id<MTLBuffer> bQc1 = make_shared_buf(dev, Qc1, nn * 4u);
+        id<MTLBuffer> bfl = make_shared_buf(dev, fl, sizeof fl);
+        id<MTLBuffer> bom = make_shared_buf(dev, NULL, sizeof om_r);
+        id<MTLBuffer> bdm = make_shared_buf(dev, NULL, sizeof dm_r);
+
+        bm_aero_info ginfo, hinfo;
+        CHECK(bm_gpu_aero_flutter_pk_f32(
+                  g_gpu, wrap_buf(bM, 0), nb, wrap_buf(bK, 0), nb,
+                  wrap_buf(bQ1, 0), wrap_buf(bQ2, 0), wrap_buf(bQc, 0),
+                  wrap_buf(bQc1, 0), wrap_buf(bfl, 0), wrap_buf(bom, 0),
+                  wrap_buf(bdm, 0), nb, nb, nb, &fp, &ginfo) == BM_OK);
+        CHECK(max_rel_diff_f32((const float *)bom.contents, om_r, B * Nm, 1.0f) < 5e-4f);
+        CHECK(max_rel_diff_f32((const float *)bdm.contents, dm_r, B * Nm, 0.05f) < 5e-4f);
+
+        CHECK(bm_gpu_aero_set_split(g_het, 0.50f) == BM_OK);
+        CHECK(bm_gpu_aero_flutter_pk_f32(
+                  g_het, wrap_buf(bM, 0), nb, wrap_buf(bK, 0), nb,
+                  wrap_buf(bQ1, 0), wrap_buf(bQ2, 0), wrap_buf(bQc, 0),
+                  wrap_buf(bQc1, 0), wrap_buf(bfl, 0), wrap_buf(bom, 0),
+                  wrap_buf(bdm, 0), nb, nb, nb, &fp, &hinfo) == BM_OK);
+        CHECK(bm_gpu_aero_set_split(g_het, 0.0f) == BM_OK);
+        CHECK(hinfo.gpu_items > 0u && hinfo.cpu_items > 0u &&
+              hinfo.gpu_items + hinfo.cpu_items == B);
+        CHECK(max_rel_diff_f32((const float *)bom.contents, om_r, B * Nm, 1.0f) < 5e-4f);
+        CHECK(max_rel_diff_f32((const float *)bdm.contents, dm_r, B * Nm, 0.05f) < 5e-4f);
+
+        // Cross-batch RANGE (case 0 U<=0) + NONFINITE (case 15 rho=NaN) on GPU & HETERO
+        ((float *)bfl.contents)[0] = -5.0f;
+        ((float *)bfl.contents)[15 * 4 + 1] = NAN;
+        CHECK(bm_gpu_aero_flutter_pk_f32(
+                  g_gpu, wrap_buf(bM, 0), nb, wrap_buf(bK, 0), nb,
+                  wrap_buf(bQ1, 0), wrap_buf(bQ2, 0), wrap_buf(bQc, 0),
+                  wrap_buf(bQc1, 0), wrap_buf(bfl, 0), wrap_buf(bom, 0),
+                  wrap_buf(bdm, 0), nb, nb, nb, &fp, NULL) == BM_ERR_NONFINITE);
+        CHECK(bm_gpu_aero_flutter_pk_f32(
+                  g_het, wrap_buf(bM, 0), nb, wrap_buf(bK, 0), nb,
+                  wrap_buf(bQ1, 0), wrap_buf(bQ2, 0), wrap_buf(bQc, 0),
+                  wrap_buf(bQc1, 0), wrap_buf(bfl, 0), wrap_buf(bom, 0),
+                  wrap_buf(bdm, 0), nb, nb, nb, &fp, NULL) == BM_ERR_NONFINITE);
+
+        // Singular mass matrix (M == 0, Q2 == 0) in Nm=20 must return BM_ERR_RANGE without hang
+        memcpy(bfl.contents, fl, sizeof fl);
+        memset(bM.contents, 0, nn * 4u);
+        memset(bQ2.contents, 0, nn * 4u);
+        CHECK(bm_gpu_aero_flutter_pk_f32(
+                  g_gpu, wrap_buf(bM, 0), nb, wrap_buf(bK, 0), nb,
+                  wrap_buf(bQ1, 0), wrap_buf(bQ2, 0), wrap_buf(bQc, 0),
+                  wrap_buf(bQc1, 0), wrap_buf(bfl, 0), wrap_buf(bom, 0),
+                  wrap_buf(bdm, 0), nb, nb, nb, &fp, NULL) == BM_ERR_RANGE);
+        free(M); free(K); free(Q1); free(Q2); free(Qc); free(Qc1);
+    }
+
+    // 2. VLM HETERO split (0.01 / 0.50 / 0.99), subnormal core_rad, and multi-TG single-lane NaN
+    {
+        const uint32_t nx = 4u, ny = 24u, N = nx * ny, C = 32u;
+        float *v1 = (float *)malloc(N * 12u), *v2 = (float *)malloc(N * 12u);
+        float *cp = (float *)malloc(N * 12u), *nr = (float *)malloc(N * 12u);
+        float *ar = (float *)malloc(N * 4u), sref, cref;
+        build_vlm_wing(nx, ny, 10.0, 1.5, 1, v1, v2, cp, nr, ar, &sref, &cref);
+        float cond[32 * 6];
+        for (uint32_t c = 0u; c < C; c++) {
+            cond[c * 6u + 0u] = -0.04f + 0.006f * (float)c;
+            cond[c * 6u + 1u] = 0.004f * (float)(c % 3u);
+            cond[c * 6u + 2u] = 0.001f * (float)(c % 2u);
+            cond[c * 6u + 3u] = 0.002f * (float)(c % 3u);
+            cond[c * 6u + 4u] = -0.001f * (float)(c % 2u);
+            cond[c * 6u + 5u] = 42.0f + 0.5f * (float)c;
+        }
+        float *g_r = (float *)malloc(C * N * 4u), *co_r = (float *)malloc(C * 32u);
+        bm_aero_vlm_params vp = bm_aero_vlm_params_default(N, C, sref, 10.0f, cref);
+        CHECK(bm_cpu_aero_vlm_f32(v1, v2, cp, nr, ar, cond, g_r, NULL, co_r,
+                                  NULL, &vp, NULL) == BM_OK);
+        id<MTLBuffer> bv1 = make_shared_buf(dev, v1, N * 12u);
+        id<MTLBuffer> bv2 = make_shared_buf(dev, v2, N * 12u);
+        id<MTLBuffer> bcp = make_shared_buf(dev, cp, N * 12u);
+        id<MTLBuffer> bnr = make_shared_buf(dev, nr, N * 12u);
+        id<MTLBuffer> bar = make_shared_buf(dev, ar, N * 4u);
+        id<MTLBuffer> bcd = make_shared_buf(dev, cond, C * 24u);
+        id<MTLBuffer> bg = make_shared_buf(dev, NULL, C * N * 4u);
+        id<MTLBuffer> bco = make_shared_buf(dev, NULL, C * 32u);
+
+        const float splits[3] = {0.01f, 0.50f, 0.99f};
+        for (int s = 0; s < 3; s++) {
+            CHECK(bm_gpu_aero_set_split(g_het, splits[s]) == BM_OK);
+            bm_aero_info info;
+            CHECK(bm_gpu_aero_vlm_f32(g_het, wrap_buf(bv1, 0), wrap_buf(bv2, 0),
+                                      wrap_buf(bcp, 0), wrap_buf(bnr, 0),
+                                      wrap_buf(bar, 0), wrap_buf(bcd, 0),
+                                      wrap_buf(bg, 0), nb, wrap_buf(bco, 0),
+                                      nb, &vp, &info) == BM_OK);
+            CHECK(info.gpu_items > 0u && info.cpu_items > 0u &&
+                  info.gpu_items + info.cpu_items == C);
+            CHECK(max_rel_diff_f32((const float *)bg.contents, g_r, C * N, 1.0f) < 2e-4f);
+            CHECK(max_rel_diff_f32((const float *)bco.contents, co_r, C * 8u, 1.0f) < 2e-4f);
+        }
+        CHECK(bm_gpu_aero_set_split(g_het, 0.0f) == BM_OK);
+
+        // Subnormal core_rad = 1e-25f on GPU & HETERO
+        vp.core_rad = 1.0e-25f;
+        CHECK(bm_cpu_aero_vlm_f32(v1, v2, cp, nr, ar, cond, g_r, NULL, co_r,
+                                  NULL, &vp, NULL) == BM_OK);
+        CHECK(bm_gpu_aero_vlm_f32(g_gpu, wrap_buf(bv1, 0), wrap_buf(bv2, 0),
+                                  wrap_buf(bcp, 0), wrap_buf(bnr, 0),
+                                  wrap_buf(bar, 0), wrap_buf(bcd, 0),
+                                  wrap_buf(bg, 0), nb, wrap_buf(bco, 0),
+                                  nb, &vp, NULL) == BM_OK);
+        CHECK(max_rel_diff_f32((const float *)bco.contents, co_r, C * 8u, 1.0f) < 2e-4f);
+        CHECK(bm_gpu_aero_vlm_f32(g_het, wrap_buf(bv1, 0), wrap_buf(bv2, 0),
+                                  wrap_buf(bcp, 0), wrap_buf(bnr, 0),
+                                  wrap_buf(bar, 0), wrap_buf(bcd, 0),
+                                  wrap_buf(bg, 0), nb, wrap_buf(bco, 0),
+                                  nb, &vp, NULL) == BM_OK);
+        CHECK(max_rel_diff_f32((const float *)bco.contents, co_r, C * 8u, 1.0f) < 2e-4f);
+
+        // Multi-TG single-lane NaN deadlock regression (N = 96, last panel z = NaN)
+        vp.core_rad = 0.0f;
+        ((float *)bv1.contents)[(N - 1u) * 3u + 2u] = NAN;
+        CHECK(bm_gpu_aero_vlm_f32(g_gpu, wrap_buf(bv1, 0), wrap_buf(bv2, 0),
+                                  wrap_buf(bcp, 0), wrap_buf(bnr, 0),
+                                  wrap_buf(bar, 0), wrap_buf(bcd, 0),
+                                  wrap_buf(bg, 0), nb, wrap_buf(bco, 0),
+                                  nb, &vp, NULL) == BM_ERR_NONFINITE);
+        CHECK(bm_gpu_aero_vlm_f32(g_het, wrap_buf(bv1, 0), wrap_buf(bv2, 0),
+                                  wrap_buf(bcp, 0), wrap_buf(bnr, 0),
+                                  wrap_buf(bar, 0), wrap_buf(bcd, 0),
+                                  wrap_buf(bg, 0), nb, wrap_buf(bco, 0),
+                                  nb, &vp, NULL) == BM_ERR_NONFINITE);
+        free(v1); free(v2); free(cp); free(nr); free(ar); free(g_r); free(co_r);
+    }
+
+    // 3. BL k == 0 output_rms exact CPU == GPU parity (S = 8, B = 16)
+    {
+        const uint32_t B = 16u, S = 8u;
+        float sa[16 * 8], ue[16 * 8], re[16];
+        for (uint32_t b = 0u; b < B; b++) {
+            build_bl_profile(S, 0.01 * (double)b, sa + b * S, ue + b * S);
+            re[b] = 1.5e5f + 1.0e5f * (float)b;
+        }
+        float th[16 * 8], hv[16 * 8], cf[16 * 8], sm[16 * 8];
+        bm_aero_bl_params bp = bm_aero_bl_params_default(B, S);
+        bm_aero_info cinfo, ginfo;
+        CHECK(bm_cpu_aero_bl_f32(sa, ue, re, th, hv, cf, sm, &bp, &cinfo) == BM_OK);
+        id<MTLBuffer> bsa = make_shared_buf(dev, sa, sizeof sa);
+        id<MTLBuffer> bue = make_shared_buf(dev, ue, sizeof ue);
+        id<MTLBuffer> bre = make_shared_buf(dev, re, sizeof re);
+        id<MTLBuffer> bth = make_shared_buf(dev, NULL, sizeof th);
+        id<MTLBuffer> bhv = make_shared_buf(dev, NULL, sizeof hv);
+        id<MTLBuffer> bcf = make_shared_buf(dev, NULL, sizeof cf);
+        id<MTLBuffer> bsm = make_shared_buf(dev, NULL, sizeof sm);
+        CHECK(bm_gpu_aero_bl_f32(g_gpu, wrap_buf(bsa, 0), wrap_buf(bue, 0),
+                                 wrap_buf(bre, 0), wrap_buf(bth, 0),
+                                 wrap_buf(bhv, 0), wrap_buf(bcf, 0),
+                                 wrap_buf(bsm, 0), &bp, &ginfo) == BM_OK);
+        CHECK(fabs(cinfo.output_rms - ginfo.output_rms) <=
+              2e-4 * fmax(cinfo.output_rms, 1e-9));
+        CHECK(fabs(cinfo.output_peak - ginfo.output_peak) <=
+              2e-4 * fmax(cinfo.output_peak, 1e-9));
+    }
+
+    // 4. Panel2D persistent multi-TG (B=80 > n_slots=64): RANGE in wave 0 + NaN in wave 1
+    {
+        const uint32_t B = 80u, N = 64u;
+        float *xy = (float *)malloc((size_t)B * (N + 1u) * 8u);
+        float al[80], mc[80];
+        for (uint32_t b = 0u; b < B; b++) {
+            build_naca4_airfoil(N, 0.02, 0.4, 0.12, xy + (size_t)b * (N + 1u) * 2u);
+            al[b] = 0.04f;
+            mc[b] = 0.30f;
+        }
+        mc[0] = 0.99f;  // wave 0: RANGE (>= 0.95)
+        al[79] = NAN;   // wave 1: NONFINITE
+        id<MTLBuffer> bxy = make_shared_buf(dev, xy, (size_t)B * (N + 1u) * 8u);
+        id<MTLBuffer> bal = make_shared_buf(dev, al, sizeof al);
+        id<MTLBuffer> bmc = make_shared_buf(dev, mc, sizeof mc);
+        id<MTLBuffer> bg = make_shared_buf(dev, NULL, (size_t)B * (N + 1u) * 4u);
+        id<MTLBuffer> bcp = make_shared_buf(dev, NULL, (size_t)B * N * 4u);
+        id<MTLBuffer> bco = make_shared_buf(dev, NULL, (size_t)B * 32u);
+        bm_aero_panel2d_params pp = bm_aero_panel2d_params_default(
+            B, N, BM_AERO_COMP_PRANDTL_GLAUERT);
+        CHECK(bm_gpu_aero_panel2d_f32(g_gpu, wrap_buf(bxy, 0), wrap_buf(bal, 0),
+                                      wrap_buf(bmc, 0), wrap_buf(bg, 0), nb,
+                                      wrap_buf(bcp, 0), wrap_buf(bco, 0), &pp,
+                                      NULL) == BM_ERR_NONFINITE);
+        CHECK(bm_gpu_aero_panel2d_f32(g_het, wrap_buf(bxy, 0), wrap_buf(bal, 0),
+                                      wrap_buf(bmc, 0), wrap_buf(bg, 0), nb,
+                                      wrap_buf(bcp, 0), wrap_buf(bco, 0), &pp,
+                                      NULL) == BM_ERR_NONFINITE);
+        free(xy);
+    }
+
+    // 5. Lifting-Line M=32 (SRAM TG=64) & M=96 (L2 persistent TG=128) NONFINITE > RANGE
+    const uint32_t ll_tiers[2] = {32u, 96u};
+    for (int t = 0; t < 2; t++) {
+        const uint32_t B = (t == 0) ? 16u : 80u, M = ll_tiers[t];
+        float *ch = (float *)malloc((size_t)B * M * 4u);
+        float *tw = (float *)malloc((size_t)B * M * 4u);
+        float *cfg = (float *)malloc((size_t)B * 32u);
+        for (uint32_t b = 0u; b < B; b++) {
+            build_ll_wing(M, 1.2, 1, 0.0, ch + (size_t)b * M, tw + (size_t)b * M);
+            cfg[b * 8u + 0u] = 10.0f; cfg[b * 8u + 1u] = 50.0f;
+            cfg[b * 8u + 2u] = 0.08f; cfg[b * 8u + 3u] = (float)(2.0 * T_PI);
+            cfg[b * 8u + 4u] = 0.0f;  cfg[b * 8u + 5u] = 0.0f;
+            cfg[b * 8u + 6u] = 0.01f; cfg[b * 8u + 7u] = 0.0f;
+        }
+        float pa[4] = {-0.2f, 0.0f, 0.2f, 0.4f};
+        float pcl[4] = {-1.2f, 0.0f, 1.2f, 1.4f};
+        float pcd[4] = {0.01f, -0.05f, 0.02f, 0.05f}; // polar RANGE
+        ch[(size_t)B * M - 1u] = NAN;                 // last lane NaN
+        id<MTLBuffer> bch = make_shared_buf(dev, ch, (size_t)B * M * 4u);
+        id<MTLBuffer> btw = make_shared_buf(dev, tw, (size_t)B * M * 4u);
+        id<MTLBuffer> bcf = make_shared_buf(dev, cfg, (size_t)B * 32u);
+        id<MTLBuffer> bpa = make_shared_buf(dev, pa, sizeof pa);
+        id<MTLBuffer> bpcl = make_shared_buf(dev, pcl, sizeof pcl);
+        id<MTLBuffer> bpcd = make_shared_buf(dev, pcd, sizeof pcd);
+        id<MTLBuffer> bg = make_shared_buf(dev, NULL, (size_t)B * M * 4u);
+        id<MTLBuffer> bwo = make_shared_buf(dev, NULL, (size_t)B * 32u);
+
+        bm_aero_ll_params lp = bm_aero_ll_params_default(B, M);
+        lp.n_polar = 4u;
+        CHECK(bm_gpu_aero_lifting_line_f32(
+                  g_gpu, wrap_buf(bch, 0), wrap_buf(btw, 0), wrap_buf(bcf, 0),
+                  wrap_buf(bpa, 0), wrap_buf(bpcl, 0), wrap_buf(bpcd, 0),
+                  wrap_buf(bg, 0), nb, nb, nb, wrap_buf(bwo, 0), &lp,
+                  NULL) == BM_ERR_NONFINITE);
+        CHECK(bm_gpu_aero_lifting_line_f32(
+                  g_het, wrap_buf(bch, 0), wrap_buf(btw, 0), wrap_buf(bcf, 0),
+                  wrap_buf(bpa, 0), wrap_buf(bpcl, 0), wrap_buf(bpcd, 0),
+                  wrap_buf(bg, 0), nb, nb, nb, wrap_buf(bwo, 0), &lp,
+                  NULL) == BM_ERR_NONFINITE);
+
+        // Analytic cross-batch: batch 0 span <= 0 (RANGE) + last batch twist = NaN
+        lp.n_polar = 0u;
+        ((float *)bch.contents)[(size_t)B * M - 1u] = 1.0f;
+        ((float *)bcf.contents)[0] = -1.0f;
+        ((float *)btw.contents)[(size_t)B * M - 1u] = NAN;
+        CHECK(bm_gpu_aero_lifting_line_f32(
+                  g_gpu, wrap_buf(bch, 0), wrap_buf(btw, 0), wrap_buf(bcf, 0),
+                  nb, nb, nb, wrap_buf(bg, 0), nb, nb, nb, wrap_buf(bwo, 0),
+                  &lp, NULL) == BM_ERR_NONFINITE);
+        CHECK(bm_gpu_aero_lifting_line_f32(
+                  g_het, wrap_buf(bch, 0), wrap_buf(btw, 0), wrap_buf(bcf, 0),
+                  nb, nb, nb, wrap_buf(bg, 0), nb, nb, nb, wrap_buf(bwo, 0),
+                  &lp, NULL) == BM_ERR_NONFINITE);
+        free(ch); free(tw); free(cfg);
+    }
+
+    // 6. BEMT multi-TG (Nr = 96, TG = 128): blade RANGE + op NaN & cross-batch RANGE + Inf
+    {
+        const uint32_t B = 16u, Nr = 96u;
+        float bl[96 * 8], op[16 * 4];
+        build_bemt_ideal_turbine(Nr, 3u, 0.2, 5.0, 7.0, 0.01, bl);
+        for (uint32_t b = 0u; b < B; b++) {
+            op[b * 4u + 0u] = 10.0f;
+            op[b * 4u + 1u] = 14.0f;
+            op[b * 4u + 2u] = 0.0f;
+            op[b * 4u + 3u] = 1.225f;
+        }
+        id<MTLBuffer> bbl = make_shared_buf(dev, bl, sizeof bl);
+        id<MTLBuffer> bop = make_shared_buf(dev, op, sizeof op);
+        id<MTLBuffer> bph = make_shared_buf(dev, NULL, (size_t)B * Nr * 4u);
+        id<MTLBuffer> bpf = make_shared_buf(dev, NULL, (size_t)B * 32u);
+        bm_aero_bemt_params bp = bm_aero_bemt_params_default(
+            B, Nr, 3u, BM_AERO_BEMT_TURBINE, 0.2f, 5.0f);
+
+        ((float *)bbl.contents)[2] = -0.1f;         // blade chord <= 0 (RANGE)
+        ((float *)bop.contents)[(B - 1u) * 4u] = NAN;
+        CHECK(bm_gpu_aero_bemt_f32(g_gpu, wrap_buf(bbl, 0), nb, wrap_buf(bop, 0),
+                                   wrap_buf(bph, 0), nb, nb, nb, nb,
+                                   wrap_buf(bpf, 0), &bp, NULL) == BM_ERR_NONFINITE);
+        CHECK(bm_gpu_aero_bemt_f32(g_het, wrap_buf(bbl, 0), nb, wrap_buf(bop, 0),
+                                   wrap_buf(bph, 0), nb, nb, nb, nb,
+                                   wrap_buf(bpf, 0), &bp, NULL) == BM_ERR_NONFINITE);
+
+        memcpy(bbl.contents, bl, sizeof bl);
+        memcpy(bop.contents, op, sizeof op);
+        ((float *)bop.contents)[1] = -5.0f;               // batch 0 omega <= 0 (RANGE)
+        ((float *)bop.contents)[(B - 1u) * 4u + 3u] = INFINITY;
+        CHECK(bm_gpu_aero_bemt_f32(g_gpu, wrap_buf(bbl, 0), nb, wrap_buf(bop, 0),
+                                   wrap_buf(bph, 0), nb, nb, nb, nb,
+                                   wrap_buf(bpf, 0), &bp, NULL) == BM_ERR_NONFINITE);
+        CHECK(bm_gpu_aero_bemt_f32(g_het, wrap_buf(bbl, 0), nb, wrap_buf(bop, 0),
+                                   wrap_buf(bph, 0), nb, nb, nb, nb,
+                                   wrap_buf(bpf, 0), &bp, NULL) == BM_ERR_NONFINITE);
+    }
+}
+
 static void run_hw_tests(void)
 {
     @autoreleasepool {
@@ -2248,6 +2740,7 @@ static void run_hw_tests(void)
             test_hw_single_cb_chain_and_canaries(dev, q, g_gpu);
             test_hw_hetero_splits_and_recal(dev, q);
             test_hw_tsan_stress(dev, g_het);
+            test_hw_audit_hardening(dev, g_gpu, g_het);
         }
         bm_gpu_aero_free(g_gpu);
         bm_gpu_aero_free(g_het);
@@ -2269,6 +2762,7 @@ int main(int argc, char **argv)
         test_pillar5_bemt_cpu();
         test_pillar6_flutter_cpu();
         test_cpu_tsan_stress();
+        test_cpu_audit_hardening();
     }
     if (g_failures != 0) {
         fprintf(stderr, "test_aero FAILED (%d failures)\n", g_failures);

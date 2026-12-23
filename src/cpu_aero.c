@@ -1174,15 +1174,15 @@ static void vlm_asm_worker(void *vctx, uint32_t part)
     }
 }
 
-AERO_HIDDEN void bm_aero_cpu_vlm_asm_range(
+AERO_HIDDEN bm_status bm_aero_cpu_vlm_asm_range(
     const float *v1_xyz, const float *v2_xyz, const float *cp_xyz,
     const float *nrm_xyz, float *A, float *LU, float *aic_out, float *T,
     uint32_t N, uint32_t r0, uint32_t r1, float eps2, uint32_t threads)
 {
-    if (r0 >= r1) return;
+    if (r0 >= r1) return BM_OK;
     int sl_s = -1;
     float *soa = (float *)aero_scratch_alloc((size_t)N * 6u * sizeof(float), &sl_s);
-    if (soa == NULL) return;
+    if (soa == NULL) return BM_ERR_MEMORY;
     float *x1s = soa, *y1s = x1s + N, *z1s = y1s + N;
     float *x2s = z1s + N, *y2s = x2s + N, *z2s = y2s + N;
     for (uint32_t j = 0u; j < N; j++) {
@@ -1199,6 +1199,7 @@ AERO_HIDDEN void bm_aero_cpu_vlm_asm_range(
         bm_sme_pool_run(vlm_asm_worker, &ctx, parts);
     }
     aero_scratch_free(soa, sl_s);
+    return BM_OK;
 }
 
 typedef struct vlm_post_ctx {
@@ -1965,10 +1966,13 @@ bm_status bm_cpu_aero_vlm_f32(const float *v1_xyz, const float *v2_xyz,
     }
 
     const float rc = params->core_rad == 0.0f ? 1.0e-5f : params->core_rad;
-    bm_aero_cpu_vlm_asm_range(v1_xyz, v2_xyz, cp_xyz, nrm_xyz, A, LU, aic_out,
-                              T, N, 0u, N, rc * rc, params->threads);
+    const float eps2 = fmaxf(rc * rc, 1.0e-20f);
+    st = bm_aero_cpu_vlm_asm_range(v1_xyz, v2_xyz, cp_xyz, nrm_xyz, A, LU,
+                                   aic_out, T, N, 0u, N, eps2, params->threads);
 
-    st = bm_aero_cpu_vlm_lu_factor(N, LU, ipiv, params->threads);
+    if (st == BM_OK) {
+        st = bm_aero_cpu_vlm_lu_factor(N, LU, ipiv, params->threads);
+    }
     if (st == BM_OK) {
         double tot = 0.0, aux = 0.0, sc = 0.0, ss = 0.0, pk = 0.0;
         st = bm_aero_cpu_vlm_cond_range(
@@ -2291,6 +2295,7 @@ static void panel2d_worker(void *vctx, uint32_t part)
             float cp = compress_cp_f32(cp0, mc, ctx->p->comp);
             if (vout != NULL) vout[j] = vt;
             cpout[j] = cp;
+            if (!isfinite(cp)) fl |= AERO_ST_NONFINITE;
             ssq_add_d(&sc, &ss, (double)cp);
             double ac = fabs((double)cp);
             if (ac > pk) pk = ac;
@@ -2331,6 +2336,9 @@ static void panel2d_worker(void *vctx, uint32_t part)
         co[5] = fabsf(gout[0] + gout[N]);
         co[6] = lin_resid;
         co[7] = cached_chord;
+        if (!isfinite(co[0]) || !isfinite(co[1]) || !isfinite(co[2])) {
+            fl |= AERO_ST_NONFINITE;
+        }
         tot += cl_circ;
         aux += cm_ref;
     }
@@ -2563,6 +2571,11 @@ static void bl_worker(void *vctx, uint32_t part)
         tho[0] = th;
         ho[0] = h;
         cfo[0] = cf;
+        ssq_add_d(&sc, &ss, (double)th);
+        if ((double)th > pk) pk = (double)th;
+        if (!isfinite(th) || !isfinite(h) || !isfinite(cf)) {
+            fl |= AERO_ST_NONFINITE;
+        }
 
         float u0h = u[0] / u_max;
         float u0h2 = u0h * u0h;
@@ -3119,6 +3132,7 @@ static void ll_worker(void *vctx, uint32_t part)
             ll_eval_polar(aek, a0, alpha_l0, stall_k, cd0, cd2, ctx->pa,
                           ctx->pcl, ctx->pcd, np, &clk, &dclk, &cdk);
             float gk = 2.0f * span * vinf * sum_g;
+            if (!isfinite(gk)) fl |= AERO_ST_NONFINITE;
             gout[k] = gk;
             if (aout) aout[k] = aek;
             if (clout) clout[k] = clk;
@@ -3149,6 +3163,9 @@ static void ll_worker(void *vctx, uint32_t part)
         wo[5] = (float)s_ref;
         wo[6] = max_res;
         wo[7] = (float)it_used;
+        if (!isfinite(wo[0]) || !isfinite(wo[1]) || !isfinite(wo[2])) {
+            fl |= AERO_ST_NONFINITE;
+        }
         tot += CL;
         aux += CDi;
     }
@@ -3184,11 +3201,21 @@ AERO_HIDDEN bm_status bm_aero_cpu_ll_range(
             !check_all_finite_neon(polar_cd, np)) {
             return BM_ERR_NONFINITE;
         }
+        uint32_t pfl = 0u;
         for (uint32_t i = 0u; i < np; i++) {
-            if (polar_cd[i] < 0.0f) return BM_ERR_RANGE;
+            if (polar_cd[i] < 0.0f) pfl |= AERO_ST_RANGE;
             if (i > 0u && !(polar_alpha[i] > polar_alpha[i - 1u])) {
-                return BM_ERR_RANGE;
+                pfl |= AERO_ST_RANGE;
             }
+        }
+        if (pfl != 0u) {
+            const size_t nb = (size_t)(b1 - b0);
+            if (!check_all_finite_neon(chord + (size_t)b0 * M, nb * M) ||
+                !check_all_finite_neon(twist + (size_t)b0 * M, nb * M) ||
+                !check_all_finite_neon(wing_cfg + (size_t)b0 * 8u, nb * 8u)) {
+                return BM_ERR_NONFINITE;
+            }
+            return BM_ERR_RANGE;
         }
     }
 
@@ -3715,7 +3742,14 @@ AERO_HIDDEN bm_status bm_aero_cpu_bemt_range(
 {
     if (b0 >= b1) return BM_OK;
     bm_status bst = bm_aero_cpu_bemt_validate_blade(blade, polar_stall, params);
-    if (bst != BM_OK) return bst;
+    if (bst != BM_OK) {
+        if (bst == BM_ERR_RANGE &&
+            !check_all_finite_neon(op + (size_t)b0 * 4u,
+                                   (size_t)(b1 - b0) * 4u)) {
+            return BM_ERR_NONFINITE;
+        }
+        return bst;
+    }
 
     uint32_t parts = resolve_threads(params->threads, b1 - b0, 1u);
     bemt_ctx ctx;
@@ -4160,6 +4194,7 @@ static void flutter_worker(void *vctx, uint32_t part)
             float gm = (2.0f * lr) / (li > w_floor ? li : w_floor);
             omo[m] = li;
             dmo[m] = gm;
+            if (!isfinite(li) || !isfinite(gm)) fl |= AERO_ST_NONFINITE;
             if (ko) ko[m] = km;
             if (cko) {
                 cko[m * 2u + 0u] = Fk;

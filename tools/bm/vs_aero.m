@@ -2126,7 +2126,24 @@ static bm_status avs_base_bemt_cpu(avs_state *s, int use_vf)
 
 static void avs_base_theodorsen(float k, float *F, float *G)
 {
-    (void)bm_aero_theodorsen_f32(k, F, G);
+    if (k <= 1.0e-7f) {
+        *F = 1.0f;
+        *G = 0.0f;
+        return;
+    }
+    if (k > 1.0e6f) {
+        *F = 0.5f;
+        *G = 0.0f;
+        return;
+    }
+    const double kd = (double)k;
+    const double j0v = j0(kd), y0v = y0(kd);
+    const double j1v = j1(kd), y1v = y1(kd);
+    const double a = j1v + y0v;
+    const double b = j0v - y1v;
+    const double den = a * a + b * b;
+    *F = (float)((j1v * a - y1v * b) / den);
+    *G = (float)((-y1v * a - j1v * b) / den);
 }
 
 static int avs_clu_solve_f32(float *Ar, float *Ai, float *br, float *bi,
