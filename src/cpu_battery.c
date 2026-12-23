@@ -832,11 +832,16 @@ bm_battery_thermal3d_params_check(const bm_battery_thermal3d_params *p)
     const float ax = (kx * p->dt) / (rcp * p->dx * p->dx);
     const float ay = (ky * p->dt) / (rcp * p->dy * p->dy);
     const float az = (kz * p->dt) / (rcp * p->dz * p->dz);
+    const float bx = (p->h_face * p->dt) / (rcp * p->dx);
+    const float by = (p->h_face * p->dt) / (rcp * p->dy);
+    const float bz = (p->h_face * p->dt) / (rcp * p->dz);
     const float hc = (p->h_conv * p->dt) / rcp;
     const float qu = (p->q_uniform * p->dt) / rcp;
-    if (!isfinite(ax) || !isfinite(ay) || !isfinite(az) || !isfinite(hc) ||
-        !isfinite(qu) || ax > 1.0e20f || ay > 1.0e20f || az > 1.0e20f ||
-        hc > 1.0e20f) {
+    const float rcp_inv_dt = rcp / p->dt;
+    if (!isfinite(ax) || !isfinite(ay) || !isfinite(az) || !isfinite(bx) ||
+        !isfinite(by) || !isfinite(bz) || !isfinite(hc) || !isfinite(qu) ||
+        !isfinite(rcp_inv_dt) || ax > 1.0e20f || ay > 1.0e20f ||
+        az > 1.0e20f || hc > 1.0e20f) {
         return BM_ERR_RANGE;
     }
     const float fx = p->h_face * p->dx / kx;
@@ -847,8 +852,9 @@ bm_battery_thermal3d_params_check(const bm_battery_thermal3d_params *p)
         if (p->arrh_a[s] < 0.0f || p->arrh_ea[s] < 0.0f || p->arrh_dh[s] < 0.0f) {
             return BM_ERR_RANGE;
         }
+        float ea_r = p->arrh_ea[s] / BAT_R_CONST_F;
         float dT = p->arrh_dh[s] / cp;
-        if (!isfinite(dT) || dT > 1.0e20f) return BM_ERR_RANGE;
+        if (!isfinite(ea_r) || !isfinite(dT) || dT > 1.0e20f) return BM_ERR_RANGE;
     }
     return BM_OK;
 }
@@ -1519,6 +1525,11 @@ static void spme_worker(void *ctx, uint32_t tid)
             for (uint32_t i = nen + nes; i < ne; i++) ce_p_avg += ce[i];
             ce_n_avg /= (float)nen;
             ce_p_avg /= (float)nep;
+            if (!isfinite(ce_n_avg) || !isfinite(ce_p_avg) ||
+                !isfinite(csn[nr - 1u]) || !isfinite(csp[nr - 1u])) {
+                loc_fl |= BAT_ST_NONFINITE;
+                break;
+            }
             float ce_n_pos = ce_n_avg > 1.0f ? ce_n_avg : 1.0f;
             float ce_p_pos = ce_p_avg > 1.0f ? ce_p_avg : 1.0f;
 
@@ -1739,9 +1750,14 @@ static inline void dfn_solve_bv_local(float dphi, float c_free, float alpha_s,
         // df/dj = du * (-alpha_s / cs_max) + rt_f2 / sqrt(j0_2^2 + j^2) > 0
         float denom_bv = hypotf(j0_2, j);
         dphi_dj = (rt_f2 / denom_bv) - du * (alpha_s / cs_max);
+        if (!isfinite(dphi_dj) || dphi_dj <= 0.0f) {
+            dphi_dj = 1.0f;
+            break;
+        }
         float step = f / dphi_dj;
         // Damped step inside (j_min, j_max)
         float jn = j - step;
+        if (!isfinite(jn)) break;
         if (jn > j_max) jn = 0.5f * (j + j_max);
         if (jn < j_min) jn = 0.5f * (j + j_min);
         j = jn;
@@ -1749,7 +1765,7 @@ static inline void dfn_solve_bv_local(float dphi, float c_free, float alpha_s,
     }
     cs_s = c_free - alpha_s * j;
     *j_inout = j;
-    *dj_dphi_out = 1.0f / dphi_dj;
+    *dj_dphi_out = (isfinite(dphi_dj) && dphi_dj > 0.0f) ? (1.0f / dphi_dj) : 0.0f;
     *cs_surf_out = cs_s;
 }
 
@@ -2253,6 +2269,15 @@ static void dfn_worker(void *ctx, uint32_t tid)
             if (av > pk) pk = av;
         }
         if ((loc_fl & (BAT_ST_NONFINITE | BAT_ST_RANGE)) != 0u) continue;
+        for (uint32_t i = 0u; i < nx; i++) {
+            if (!isfinite(ce[i]) || !isfinite(phi_e[i]) ||
+                !isfinite(phi_s[i]) || !isfinite(j_arr[i]) ||
+                !isfinite(cs_surf[i])) {
+                loc_fl |= BAT_ST_NONFINITE;
+                break;
+            }
+        }
+        if ((loc_fl & BAT_ST_NONFINITE) != 0u) continue;
 
         // Conservation diagnostics at final step
         double qn_sum = 0.0, qp_sum = 0.0, salt_fin = 0.0;
@@ -2726,26 +2751,23 @@ static void eis_worker(void *ctx, uint32_t tid)
             for (uint32_t k = 1u; k + 1u < nf; k++) {
                 double wk = (double)omegas[k];
                 double zrk = (double)zr[k];
+                double dlog_k = log((double)omegas[k + 1u] / (double)omegas[k - 1u]);
+                double dzdu = (fabs(dlog_k) > 1e-30)
+                                  ? (((double)zr[k + 1u] - (double)zr[k - 1u]) / dlog_k)
+                                  : 0.0;
                 double integral = 0.0;
                 for (uint32_t m = 0u; m + 1u < nf; m++) {
                     double w0 = (double)omegas[m], w1 = (double)omegas[m + 1u];
                     double du = log(w1 / w0);
-                    double g0, g1;
-                    if (m == k) {
-                        double dzdu = ((double)zr[k + 1u] - (double)zr[k - 1u]) /
-                                      log((double)omegas[k + 1u] / (double)omegas[k - 1u]);
-                        g0 = 0.5 * dzdu / wk;
-                    } else {
-                        g0 = (((double)zr[m] - zrk) * w0) / (w0 * w0 - wk * wk);
-                    }
-                    if (m + 1u == k) {
-                        double dzdu = ((double)zr[k + 1u] - (double)zr[k - 1u]) /
-                                      log((double)omegas[k + 1u] / (double)omegas[k - 1u]);
-                        g1 = 0.5 * dzdu / wk;
-                    } else {
-                        g1 = (((double)zr[m + 1u] - zrk) * w1) /
-                             (w1 * w1 - wk * wk);
-                    }
+                    if (fabs(du) <= 1e-30) continue;
+                    double dw0 = w0 * w0 - wk * wk;
+                    double dw1 = w1 * w1 - wk * wk;
+                    double g0 = (m == k || fabs(dw0) <= 1e-30 * wk * wk)
+                                    ? (0.5 * dzdu / wk)
+                                    : ((((double)zr[m] - zrk) * w0) / dw0);
+                    double g1 = (m + 1u == k || fabs(dw1) <= 1e-30 * wk * wk)
+                                    ? (0.5 * dzdu / wk)
+                                    : ((((double)zr[m + 1u] - zrk) * w1) / dw1);
                     integral += 0.5 * (g0 + g1) * du;
                 }
                 double zi_kk = (2.0 * wk / BAT_PI) * integral;
@@ -2753,7 +2775,10 @@ static void eis_worker(void *ctx, uint32_t tid)
                 num += diff * diff;
                 den += (double)zr[k] * (double)zr[k] + (double)zi[k] * (double)zi[k];
             }
-            kk_res = den > 1e-24 ? (float)sqrt(num / den) : 0.0f;
+            kk_res = (den > 1e-24 && isfinite(num) && isfinite(den))
+                         ? (float)sqrt(num / den)
+                         : 0.0f;
+            if (!isfinite(kk_res)) kk_res = 0.0f;
         }
 
         if (w->features != NULL) {
@@ -2960,23 +2985,45 @@ static void aging_worker(void *ctx, uint32_t tid)
                     ok4 = 0;
                     continue;
                 }
+                const float c_sum = c_chg + c_dis;
+                const float t_chg = (c_chg > 0.0f && dod > 0.0f) ? (dod * 3600.0f / c_chg) : 0.0f;
+                const float d_lam = p->k_lam * powf(dod, 1.5f) * c_sum *
+                                    (1.0f + 0.2f * soc_avg);
+                const float pl_p = p->k_pl_ref * t_chg;
+                const float pl_f = (0.5f * BAT_F_CONST_F) / (BAT_R_CONST_F * temp);
+                if (!isfinite(c_sum) || !isfinite(t_chg) || !isfinite(d_lam) ||
+                    !isfinite(pl_p) || !isfinite(pl_f)) {
+                    loc_fl |= BAT_ST_RANGE;
+                    ok4 = 0;
+                    continue;
+                }
                 l0a[ln] = l0; q0a[ln] = q0; r0a[ln] = r0; llima[ln] = l_lim;
                 twok[ln] = tk; consa[ln] = co; cchga[ln] = c_chg;
-                dlama[ln] = p->k_lam * powf(dod, 1.5f) * (c_chg + c_dis) *
-                            (1.0f + 0.2f * soc_avg);
-                float t_chg = (c_chg > 0.0f && dod > 0.0f) ? (dod * 3600.0f / c_chg) : 0.0f;
-                plpa[ln] = p->k_pl_ref * t_chg;
-                plfrt[ln] = (0.5f * BAT_F_CONST_F) / (BAT_R_CONST_F * temp);
+                dlama[ln] = d_lam;
+                plpa[ln] = pl_p;
+                plfrt[ln] = pl_f;
                 r0sa[ln] = r0 > 1.0e-6f ? r0 : 1.0e-6f;
-                iq0a[ln] = 1.0f / q0;
+                iq0a[ln] = (q0 >= 1.0e-36f && q0 <= 1.0e36f) ? (1.0f / q0) : 0.0f;
             }
             if (ok4) {
+                int fast_sq = 1, fast_q0 = 1;
+                for (uint32_t ln = 0u; ln < 4u; ln++) {
+                    float u0 = l0a[ln] + llima[ln];
+                    float u_est = u0 + sqrtf((float)nc * twok[ln]);
+                    if (!isfinite(u_est) || u_est > 1.0e16f || twok[ln] > 1.0e32f ||
+                        ((u0 > 0.0f && u0 < 1.0e-18f) && twok[ln] < 1.0e-36f) ||
+                        (u0 == 0.0f && twok[ln] > 0.0f && twok[ln] < 1.0e-36f)) {
+                        fast_sq = 0;
+                    }
+                    if (iq0a[ln] == 0.0f) fast_q0 = 0;
+                }
                 float32x4_t vl0 = vld1q_f32(l0a), vq0 = vld1q_f32(q0a);
                 float32x4_t vr0 = vld1q_f32(r0a), vllim = vld1q_f32(llima);
                 float32x4_t v2k = vld1q_f32(twok), vcons = vld1q_f32(consa);
                 float32x4_t vcchg = vld1q_f32(cchga), vdlam = vld1q_f32(dlama);
                 float32x4_t vplp = vld1q_f32(plpa), vplfrt = vld1q_f32(plfrt);
                 float32x4_t vr0s = vld1q_f32(r0sa), viq0 = vld1q_f32(iq0a);
+                float32x4_t vs2k = vsqrtq_f32(v2k);
                 float32x4_t vl = vl0, vqpl = vdupq_n_f32(0.0f);
                 float32x4_t vlam = vdupq_n_f32(0.0f), vsoh = vdupq_n_f32(1.0f);
                 float32x4_t vrint = vr0, veol = vdupq_n_f32(0.0f);
@@ -2991,7 +3038,19 @@ static void aging_worker(void *ctx, uint32_t tid)
 
                 for (uint32_t c = 0u; c < nc; c++) {
                     float32x4_t u = vaddq_f32(vl, vllim);
-                    float32x4_t sq = vsqrtq_f32(vfmaq_f32(v2k, u, u));
+                    float32x4_t sq;
+                    if (fast_sq) {
+                        sq = vsqrtq_f32(vfmaq_f32(v2k, u, u));
+                    } else {
+                        float32x4_t vm = vmaxq_f32(u, vs2k);
+                        uint32x4_t mpos = vcgtq_f32(vm, vzero);
+                        float32x4_t vms = vbslq_f32(mpos, vm, vone);
+                        float32x4_t su = vdivq_f32(u, vms);
+                        float32x4_t sk = vdivq_f32(vs2k, vms);
+                        sq = vbslq_f32(mpos,
+                                       vmulq_f32(vm, vsqrtq_f32(vfmaq_f32(vmulq_f32(su, su), sk, sk))),
+                                       vzero);
+                    }
                     float32x4_t den = vaddq_f32(sq, u);
                     uint32x4_t pos = vcgtq_f32(den, vzero);
                     float32x4_t dl = vbslq_f32(pos, vdivq_f32(v2k, vbslq_f32(pos, den, vone)), vzero);
@@ -3014,7 +3073,9 @@ static void aging_worker(void *ctx, uint32_t tid)
                     vlam = vminq_f32(vaddq_f32(vlam, vdlam), v099);
                     float32x4_t dl_tot = vsubq_f32(vl, vl0);
                     float32x4_t qsei = vmulq_f32(vscap, dl_tot);
-                    float32x4_t lli = vminq_f32(vmulq_f32(vaddq_f32(qsei, vqpl), viq0), vone);
+                    float32x4_t qtot = vaddq_f32(qsei, vqpl);
+                    float32x4_t lli_raw = fast_q0 ? vmulq_f32(qtot, viq0) : vdivq_f32(qtot, vq0);
+                    float32x4_t lli = vminq_f32(lli_raw, vone);
                     float32x4_t capf = vmaxq_f32(vminq_f32(vsubq_f32(vone, lli), vsubq_f32(vone, vlam)), vzero);
                     float32x4_t prev_soh = vsoh;
                     vsoh = capf;
@@ -3030,13 +3091,16 @@ static void aging_worker(void *ctx, uint32_t tid)
                         veol = vbslq_f32(hit, vaddq_f32(vdupq_n_f32((float)c), frac), veol);
                     }
                 }
+                float32x4_t qsei = vmulq_f32(vscap, vsubq_f32(vl, vl0));
+                float32x4_t qtot = vaddq_f32(qsei, vqpl);
+                float32x4_t lli_raw = fast_q0 ? vmulq_f32(qtot, viq0) : vdivq_f32(qtot, vq0);
+                float32x4_t lli = vminq_f32(lli_raw, vone);
+                float32x4_t qrem = vmulq_f32(vq0, vsoh);
                 if (!neon_vec4_all_finite(vl) || !neon_vec4_all_finite(vsoh) ||
-                    !neon_vec4_all_finite(vrint) || !neon_vec4_all_finite(vqpl)) {
+                    !neon_vec4_all_finite(vrint) || !neon_vec4_all_finite(vqpl) ||
+                    !neon_vec4_all_finite(qtot) || !neon_vec4_all_finite(qrem)) {
                     loc_fl |= BAT_ST_NONFINITE;
                 } else {
-                    float32x4_t qsei = vmulq_f32(vscap, vsubq_f32(vl, vl0));
-                    float32x4_t lli = vminq_f32(vmulq_f32(vaddq_f32(qsei, vqpl), viq0), vone);
-                    float32x4_t qrem = vmulq_f32(vq0, vsoh);
                     float la[4], soha[4], qra[4], ria[4], llia[4], lama[4], qpa[4], eola[4];
                     vst1q_f32(la, vl); vst1q_f32(soha, vsoh); vst1q_f32(qra, qrem);
                     vst1q_f32(ria, vrint); vst1q_f32(llia, lli); vst1q_f32(lama, vlam);
@@ -3100,13 +3164,26 @@ static void aging_worker(void *ctx, uint32_t tid)
         }
         if ((loc_fl & (BAT_ST_NONFINITE | BAT_ST_RANGE)) != 0u) continue;
 
+        const float c_sum = c_chg + c_dis;
         const float t_chg = (c_chg > 0.0f && dod > 0.0f) ? (dod * 3600.0f / c_chg) : 0.0f;
         const float d_lam_step =
-            p->k_lam * powf(dod, 1.5f) * (c_chg + c_dis) * (1.0f + 0.2f * soc_avg);
+            p->k_lam * powf(dod, 1.5f) * c_sum * (1.0f + 0.2f * soc_avg);
         const float pl_pref = p->k_pl_ref * t_chg;
         const float pl_f_rt = (0.5f * BAT_F_CONST_F) / (BAT_R_CONST_F * temp);
+        if (!isfinite(c_sum) || !isfinite(t_chg) || !isfinite(d_lam_step) ||
+            !isfinite(pl_pref) || !isfinite(pl_f_rt)) {
+            loc_fl |= BAT_ST_RANGE;
+            continue;
+        }
         const float r0_safe = r0 > 1.0e-6f ? r0 : 1.0e-6f;
-        const float inv_q0 = 1.0f / q0;
+        const int fast_q0 = (q0 >= 1.0e-36f && q0 <= 1.0e36f);
+        const float inv_q0 = fast_q0 ? (1.0f / q0) : 0.0f;
+        const float s2k = sqrtf(two_k_dt);
+        const float u_init = l0 + l_lim;
+        const float u_est = u_init + sqrtf((float)nc * two_k_dt);
+        const int fast_sq = isfinite(u_est) && u_est <= 1.0e16f && two_k_dt <= 1.0e32f &&
+                            !((u_init > 0.0f && u_init < 1.0e-18f) && two_k_dt < 1.0e-36f) &&
+                            !(u_init == 0.0f && two_k_dt > 0.0f && two_k_dt < 1.0e-36f);
 
         float l_sei = l0;
         float q_pl = 0.0f;
@@ -3121,8 +3198,7 @@ static void aging_worker(void *ctx, uint32_t tid)
         for (uint32_t c = 0u; c < nc; c++) {
             // Exact cancellation-free analytical sub-step for dL/dt = k_eff / (L + L_lim)
             float u = l_sei + l_lim;
-            float u2 = u * u + two_k_dt;
-            float sq = sqrtf(u2);
+            float sq = fast_sq ? sqrtf(u * u + two_k_dt) : hypotf(u, s2k);
             float dl = (sq + u > 0.0f) ? (two_k_dt / (sq + u)) : 0.0f;
             l_sei += dl;
 
@@ -3143,7 +3219,8 @@ static void aging_worker(void *ctx, uint32_t tid)
             lam += d_lam_step;
             if (lam > 0.99f) lam = 0.99f;
             float q_sei = p->sei_cap_factor * (l_sei - l0);
-            float lli = (q_sei + q_pl) * inv_q0;
+            float q_tot = q_sei + q_pl;
+            float lli = fast_q0 ? (q_tot * inv_q0) : (q_tot / q0);
             if (lli > 1.0f) lli = 1.0f;
             float cap_frac = (1.0f - lli) < (1.0f - lam) ? (1.0f - lli) : (1.0f - lam);
             if (cap_frac < 0.0f) cap_frac = 0.0f;
@@ -3163,11 +3240,12 @@ static void aging_worker(void *ctx, uint32_t tid)
         }
 
         float q_sei_fin = p->sei_cap_factor * (l_sei - l0);
-        float lli_fin = (q_sei_fin + q_pl) * inv_q0;
+        float q_tot_fin = q_sei_fin + q_pl;
+        float lli_fin = fast_q0 ? (q_tot_fin * inv_q0) : (q_tot_fin / q0);
         if (lli_fin > 1.0f) lli_fin = 1.0f;
         float q_rem = q0 * soh;
         if (!isfinite(l_sei) || !isfinite(soh) || !isfinite(r_int) ||
-            !isfinite(q_pl)) {
+            !isfinite(q_pl) || !isfinite(q_tot_fin) || !isfinite(q_rem)) {
             loc_fl |= BAT_ST_NONFINITE;
             continue;
         }
@@ -3352,7 +3430,7 @@ typedef struct th3d_work {
     float *c_cur;
     float *q_exo_out;
     adi_line_thom thx, thy, thz;
-    float dt, inv_rcp, inv_cp, h_dt_rcp, qu_dt_rcp, t_amb, t_run;
+    float dt, inv_rcp, rho_cp_inv_dt, h_dt_rcp, qu_dt_rcp, t_amb, t_run;
     float arrh_a[4], arrh_ea_r[4], arrh_dt[4];
     int record_q;
     uint32_t phase, parts;
@@ -3382,7 +3460,7 @@ static void th3d_worker(void *ctx, uint32_t tid)
         const float h_dt = w->h_dt_rcp;
         const float qu_dt = w->qu_dt_rcp;
         const float inv_rcp = w->inv_rcp;
-        const float rho_cp_inv_dt = 1.0f / (inv_rcp * dt);
+        const float rho_cp_inv_dt = w->rho_cp_inv_dt;
         float zbuf[BM_BATTERY_THERMAL_MAX_DIM];
 
         for (uint32_t y = y0; y < y1; y++) {
@@ -3611,7 +3689,7 @@ bm_status bm_cpu_battery_thermal3d_f32(const float *t_in,
     w.q_exo_out = q_exo_out;
     w.dt = params->dt;
     w.inv_rcp = 1.0f / rcp;
-    w.inv_cp = 1.0f / cp;
+    w.rho_cp_inv_dt = rcp / params->dt;
     w.h_dt_rcp = (params->h_conv * params->dt) / rcp;
     w.qu_dt_rcp = (params->q_uniform * params->dt) / rcp;
     w.t_amb = t_amb;
@@ -3659,7 +3737,10 @@ bm_status bm_cpu_battery_thermal3d_f32(const float *t_in,
     bat_scratch_free(t_tmp, tmp_slot);
 
     // Check output finiteness & compute pack summary / info diagnostics
-    if (!check_all_finite_neon(t_out, n)) return BM_ERR_NONFINITE;
+    if (!check_all_finite_neon(t_out, n) ||
+        (q_exo_out != NULL && !check_all_finite_neon(q_exo_out, n))) {
+        return BM_ERR_NONFINITE;
+    }
 
     if (pack_summary_out != NULL || info != NULL) {
         double t_sum = 0.0, t_max = -DBL_MAX, t_min = DBL_MAX;
@@ -3899,7 +3980,13 @@ static void ekf_worker(void *ctx, uint32_t tid)
                     float32x4_t veff = vbslq_f32(vcltq_f32(vik, vzero), veta, vone);
                     float32x4_t vqe = vmulq_f32(vqn, vsoh);
                     float32x4_t ds = vdivq_f32(vmulq_f32(vmulq_f32(veff, vdt), vik), vqe);
-                    float32x4_t soc_m = vminq_f32(vmaxq_f32(vsubq_f32(vsoc, ds), vzero), vone);
+                    float32x4_t soc_m_raw = vsubq_f32(vsoc, ds);
+                    if (!neon_vec4_all_finite(soc_m_raw)) {
+                        loc_fl |= BAT_ST_NONFINITE;
+                        v_ok = 0;
+                        break;
+                    }
+                    float32x4_t soc_m = vminq_f32(vmaxq_f32(soc_m_raw, vzero), vone);
                     float32x4_t v1_m = vfmaq_f32(vmulq_f32(va1, vv1), vb1, vik);
                     float32x4_t v2_m = vfmaq_f32(vmulq_f32(va2, vv2), vb2, vik);
 
@@ -3969,19 +4056,35 @@ static void ekf_worker(void *ctx, uint32_t tid)
 
                     if (r0_gain > 0.0f) {
                         uint32x4_t m = vcgtq_f32(vabsq_f32(vsubq_f32(vik, vip)), vdupq_n_f32(i_min));
-                        float32x4_t dr = vdivq_f32(vmulq_f32(vdupq_n_f32(r0_gain), vmulq_f32(inn, vik)),
-                                                   vfmaq_f32(vone, vik, vik));
-                        float32x4_t rn = vsubq_f32(vr0, dr);
-                        rn = vminq_f32(vmaxq_f32(rn, vmulq_f32(vhalf, vr0i)),
-                                       vfmaq_f32(vdupq_n_f32(1.0e-4f), vdupq_n_f32(4.0f), vr0i));
+                        uint32x4_t big_i = vcgtq_f32(vabsq_f32(vik), vdupq_n_f32(1.0e18f));
+                        float32x4_t ik_nz = vbslq_f32(big_i, vik, vone);
+                        float32x4_t dr_big = vmulq_f32(vdupq_n_f32(r0_gain), vdivq_f32(inn, ik_nz));
+                        float32x4_t dr_std = vdivq_f32(vmulq_f32(vdupq_n_f32(r0_gain), vmulq_f32(inn, vik)),
+                                                       vfmaq_f32(vone, vik, vik));
+                        float32x4_t dr = vbslq_f32(big_i, dr_big, dr_std);
+                        float32x4_t rn_raw = vsubq_f32(vr0, dr);
+                        float32x4_t rn_chk = vbslq_f32(m, rn_raw, vr0);
+                        if (!neon_vec4_all_finite(rn_chk)) {
+                            loc_fl |= BAT_ST_NONFINITE;
+                            v_ok = 0;
+                            break;
+                        }
+                        float32x4_t rn = vminq_f32(vmaxq_f32(rn_raw, vmulq_f32(vhalf, vr0i)),
+                                                   vfmaq_f32(vdupq_n_f32(1.0e-4f), vdupq_n_f32(4.0f), vr0i));
                         vr0 = vbslq_f32(m, rn, vr0);
                     }
                     if (soh_gain > 0.0f) {
                         uint32x4_t m = vcgtq_f32(vabsq_f32(vik), vdupq_n_f32(i_min));
                         float32x4_t sgn = vbslq_f32(vcgtq_f32(vik, vzero), vone, vdupq_n_f32(-1.0f));
-                        float32x4_t sn = vfmsq_f32(vsoh, vdupq_n_f32(soh_gain),
-                                                   vmulq_f32(sgn, vmulq_f32(K0, inn)));
-                        sn = vminq_f32(vmaxq_f32(sn, vdupq_n_f32(0.3f)), vdupq_n_f32(1.2f));
+                        float32x4_t sn_raw = vfmsq_f32(vsoh, vdupq_n_f32(soh_gain),
+                                                       vmulq_f32(sgn, vmulq_f32(K0, inn)));
+                        float32x4_t sn_chk = vbslq_f32(m, sn_raw, vsoh);
+                        if (!neon_vec4_all_finite(sn_chk)) {
+                            loc_fl |= BAT_ST_NONFINITE;
+                            v_ok = 0;
+                            break;
+                        }
+                        float32x4_t sn = vminq_f32(vmaxq_f32(sn_raw, vdupq_n_f32(0.3f)), vdupq_n_f32(1.2f));
                         vsoh = vbslq_f32(m, sn, vsoh);
                     }
                     vip = vik;
@@ -4007,7 +4110,10 @@ static void ekf_worker(void *ctx, uint32_t tid)
                 if (v_ok) {
                     if (!neon_vec4_all_finite(vsoc) || !neon_vec4_all_finite(vv1) ||
                         !neon_vec4_all_finite(vv2) || !neon_vec4_all_finite(P00) ||
-                        !neon_vec4_all_finite(P11) || !neon_vec4_all_finite(P22)) {
+                        !neon_vec4_all_finite(P01) || !neon_vec4_all_finite(P02) ||
+                        !neon_vec4_all_finite(P11) || !neon_vec4_all_finite(P12) ||
+                        !neon_vec4_all_finite(P22) || !neon_vec4_all_finite(vr0) ||
+                        !neon_vec4_all_finite(vsoh)) {
                         loc_fl |= BAT_ST_NONFINITE;
                     } else {
                         float sa[4], v1a[4], v2a[4], q00[4], q01[4], q02[4];
@@ -4104,6 +4210,10 @@ static void ekf_worker(void *ctx, uint32_t tid)
 
             // 1. Exact discrete exponential state predict
             float soc_m = soc - (eff_eta * dt * ik) / q_eff;
+            if (!isfinite(soc_m)) {
+                loc_fl |= BAT_ST_NONFINITE;
+                break;
+            }
             if (soc_m < 0.0f) soc_m = 0.0f;
             if (soc_m > 1.0f) soc_m = 1.0f;
             float v1_m = a1 * v1 + b1_rc * ik;
@@ -4139,9 +4249,12 @@ static void ekf_worker(void *ctx, uint32_t tid)
             if (nis > nis_thr) faults++;
 
             // 3. State update
-            soc = soc_m + K0 * innov;
-            if (soc < 0.0f) soc = 0.0f;
-            if (soc > 1.0f) soc = 1.0f;
+            float soc_u = soc_m + K0 * innov;
+            if (!isfinite(soc_u)) {
+                loc_fl |= BAT_ST_NONFINITE;
+                break;
+            }
+            soc = soc_u < 0.0f ? 0.0f : (soc_u > 1.0f ? 1.0f : soc_u);
             v1 = v1_m + K1 * innov;
             v2 = v2_m + K2 * innov;
 
@@ -4177,16 +4290,25 @@ static void ekf_worker(void *ctx, uint32_t tid)
 
             // 5. Optional online R0 & capacity SoH tracking
             if (r0_gain > 0.0f && fabsf(ik - i_prev) > i_min) {
-                r0 -= r0_gain * (innov * ik) / (ik * ik + 1.0f);
+                float dr = (fabsf(ik) > 1.0e18f)
+                               ? (r0_gain * (innov / ik))
+                               : (r0_gain * (innov * ik) / (ik * ik + 1.0f));
+                float rn = r0 - dr;
+                if (!isfinite(rn)) {
+                    loc_fl |= BAT_ST_NONFINITE;
+                    break;
+                }
                 float r_lo = 0.5f * r0_init, r_hi = 4.0f * r0_init + 1.0e-4f;
-                if (r0 < r_lo) r0 = r_lo;
-                if (r0 > r_hi) r0 = r_hi;
+                r0 = rn < r_lo ? r_lo : (rn > r_hi ? r_hi : rn);
             }
             if (soh_gain > 0.0f && fabsf(ik) > i_min) {
                 float sgn_i = ik > 0.0f ? 1.0f : -1.0f;
-                soh -= soh_gain * sgn_i * K0 * innov;
-                if (soh < 0.3f) soh = 0.3f;
-                if (soh > 1.2f) soh = 1.2f;
+                float sn = soh - soh_gain * sgn_i * K0 * innov;
+                if (!isfinite(sn)) {
+                    loc_fl |= BAT_ST_NONFINITE;
+                    break;
+                }
+                soh = sn < 0.3f ? 0.3f : (sn > 1.2f ? 1.2f : sn);
             }
             i_prev = ik;
 
@@ -4198,7 +4320,8 @@ static void ekf_worker(void *ctx, uint32_t tid)
         }
         if ((loc_fl & BAT_ST_NONFINITE) != 0u) continue;
         if (!isfinite(soc) || !isfinite(v1) || !isfinite(v2) || !isfinite(P00) ||
-            !isfinite(P11) || !isfinite(P22)) {
+            !isfinite(P01) || !isfinite(P02) || !isfinite(P11) ||
+            !isfinite(P12) || !isfinite(P22) || !isfinite(r0) || !isfinite(soh)) {
             loc_fl |= BAT_ST_NONFINITE;
             continue;
         }

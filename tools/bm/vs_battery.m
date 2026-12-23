@@ -2621,6 +2621,7 @@ bm_status vs_battery_prepare(const vs_request *request, vs_pair *pair,
             s->b0 = bvs_alloc_shared((size_t)bt); s->b1 = bvs_alloc_shared((size_t)bs);
             s->ref0 = (float *)malloc((size_t)bt); s->ref1 = (float *)malloc((size_t)bs);
             if (!s->in0 || !s->in1 || !s->o0 || !s->o1 || !s->b0 || !s->b1 || !s->ref0 || !s->ref1) {
+                snprintf(message, message_size, "out of memory allocating spme buffers");
                 bvs_release(s); return BM_ERR_MEMORY;
             }
             bvs_gen_spme(B, Nt, (float *)s->in0.contents, (float *)s->in1.contents);
@@ -2650,6 +2651,7 @@ bm_status vs_battery_prepare(const vs_request *request, vs_pair *pair,
             s->b0 = bvs_alloc_shared((size_t)bt); s->b1 = bvs_alloc_shared((size_t)bs);
             s->ref0 = (float *)malloc((size_t)bt); s->ref1 = (float *)malloc((size_t)bs);
             if (!s->in0 || !s->in1 || !s->o0 || !s->o1 || !s->b0 || !s->b1 || !s->ref0 || !s->ref1) {
+                snprintf(message, message_size, "out of memory allocating dfn buffers");
                 bvs_release(s); return BM_ERR_MEMORY;
             }
             bvs_gen_spme(B, Nt, (float *)s->in0.contents, (float *)s->in1.contents);
@@ -2690,6 +2692,7 @@ bm_status vs_battery_prepare(const vs_request *request, vs_pair *pair,
             s->ws_base = malloc(BVS_CPU_THREADS * s->ws_stride);
             if (!s->in0 || !s->in1 || !s->o0 || !s->o1 || !s->o2 ||
                 !s->b0 || !s->b1 || !s->b2 || !s->ref0 || !s->ref1 || !s->ws_base) {
+                snprintf(message, message_size, "out of memory allocating eis buffers");
                 bvs_release(s); return BM_ERR_MEMORY;
             }
             bvs_gen_eis(B, Nf, (float *)s->in0.contents, (float *)s->in1.contents);
@@ -2724,6 +2727,7 @@ bm_status vs_battery_prepare(const vs_request *request, vs_pair *pair,
             s->b0 = bvs_alloc_shared((size_t)bo);
             s->ref0 = (float *)malloc((size_t)bo);
             if (!s->in0 || !s->o0 || !s->b0 || !s->ref0) {
+                snprintf(message, message_size, "out of memory allocating aging buffers");
                 bvs_release(s); return BM_ERR_MEMORY;
             }
             bvs_gen_aging(B, (float *)s->in0.contents);
@@ -2763,6 +2767,7 @@ bm_status vs_battery_prepare(const vs_request *request, vs_pair *pair,
             if (!s->in0 || !s->in1 || !s->in2 || !s->o0 || !s->o1 || !s->o2 ||
                 !s->b0 || !s->b1 || !s->mps_tmp0 || !s->mps_tmp1 ||
                 !s->ref0 || !s->ref1 || !s->ws_base) {
+                snprintf(message, message_size, "out of memory allocating thermal3d buffers");
                 bvs_release(s); return BM_ERR_MEMORY;
             }
             bvs_gen_thermal3d(nx, ny, nz, (float *)s->in0.contents,
@@ -2806,6 +2811,7 @@ bm_status vs_battery_prepare(const vs_request *request, vs_pair *pair,
             s->ref0 = (float *)malloc((size_t)bt); s->ref1 = (float *)malloc((size_t)b12);
             if (!s->in0 || !s->in1 || !s->in2 || !s->in3 || !s->in4 ||
                 !s->o0 || !s->o1 || !s->b0 || !s->b1 || !s->ref0 || !s->ref1) {
+                snprintf(message, message_size, "out of memory allocating bms_ekf buffers");
                 bvs_release(s); return BM_ERR_MEMORY;
             }
             bvs_gen_ekf(B, Nt, (float *)s->in0.contents, (float *)s->in1.contents,
@@ -2897,8 +2903,8 @@ bm_status vs_battery_prepare(const vs_request *request, vs_pair *pair,
         pair->check_pass[VS_BASE] = bvs_verify_side(
             s, VS_BASE, pair->check[VS_BASE], sizeof pair->check[VS_BASE]);
 
-        // Settle GPU DVFS clocks and HETERO warm-clock EMA before timed blocks
-        for (int w = 0; w < 11; w++) (void)bvs_run_ours_once(s);
+        // Settle HETERO EMA calibration before timed blocks begin
+        for (int w = 0; w < 4; w++) (void)bvs_run_ours_once(s);
 
         pair->state = s;
         pair->sample = bvs_sample;

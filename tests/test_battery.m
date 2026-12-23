@@ -1959,6 +1959,246 @@ static void test_hw_tsan_stress(id<MTLDevice> dev, id<MTLCommandQueue> q,
     }
 }
 
+static void test_cpu_audit_hardening(void)
+{
+    printf("[battery] CPU audit hardening (FTZ/overflow/pre-clamp/KK/derived-bounds)...\n");
+
+    // 1. Aging: q0 = 1e38f (no 1/q0 FTZ), l0 = 1e20f / 1e-20f (safe hypot), derived overflow -> RANGE
+    {
+        float cfg4[48], st4[32];
+        for (int b = 0; b < 4; b++) {
+            float *c = cfg4 + b * 12;
+            c[0] = (b == 1) ? 1.0e20f : ((b == 2) ? 1.0e-20f : 1.0e-8f);
+            c[1] = (b == 0) ? 1.0e38f : 5.0f;
+            c[2] = 0.02f; c[3] = 298.15f; c[4] = 1.0f; c[5] = 1.0f;
+            c[6] = 0.8f; c[7] = 0.5f; c[8] = 3600.0f; c[9] = 0.0f;
+            c[10] = 0.0f; c[11] = 1.0f;
+        }
+        bm_battery_aging_params ap = bm_battery_aging_params_default(4u, 20u);
+        CHECK(bm_cpu_battery_aging_f32(cfg4, st4, NULL, &ap, NULL) == BM_OK);
+        for (int i = 0; i < 32; i++) CHECK(isfinite(st4[i]));
+        CHECK(st4[0 * 8 + 2] > 1.0e37f); // q_rem = q0 * soh finite at q0 = 1e38f
+        CHECK(st4[1 * 8 + 0] >= 1.0e20f);
+        CHECK(st4[2 * 8 + 0] > 1.0e-20f);
+
+        // Derived-parameter overflow -> BM_ERR_RANGE (both NEON B=4 and scalar B=1)
+        float cfg_bad[48];
+        memcpy(cfg_bad, cfg4, sizeof cfg4);
+        cfg_bad[4] = 1.0e-36f; // t_chg = dod * 3600 / c_chg -> +Inf
+        bm_battery_aging_params ap_z = ap;
+        ap_z.k_pl_ref = 0.0f; // 0 * Inf would be NaN without guard
+        CHECK(bm_cpu_battery_aging_f32(cfg_bad, st4, NULL, &ap_z, NULL) == BM_ERR_RANGE);
+        ap_z.batch = 1u;
+        CHECK(bm_cpu_battery_aging_f32(cfg_bad, st4, NULL, &ap_z, NULL) == BM_ERR_RANGE);
+
+        memcpy(cfg_bad, cfg4, sizeof cfg4);
+        cfg_bad[4] = 2.0e38f; cfg_bad[5] = 2.0e38f; // c_chg + c_dis -> +Inf
+        ap_z = ap; ap_z.k_lam = 0.0f;
+        CHECK(bm_cpu_battery_aging_f32(cfg_bad, st4, NULL, &ap_z, NULL) == BM_ERR_RANGE);
+        ap_z.batch = 1u;
+        CHECK(bm_cpu_battery_aging_f32(cfg_bad, st4, NULL, &ap_z, NULL) == BM_ERR_RANGE);
+
+        memcpy(cfg_bad, cfg4, sizeof cfg4);
+        cfg_bad[3] = 1.0e-36f; // temp -> pl_frt = +Inf
+        CHECK(bm_cpu_battery_aging_f32(cfg_bad, st4, NULL, &ap, NULL) == BM_ERR_RANGE);
+    }
+
+    // 2. EKF: pre-clamp soc_m overflow -> BM_ERR_NONFINITE on both NEON (B=4) & scalar (B=1),
+    //    and r0 adaptation at large ik = 1e20f stays finite (no Inf/Inf NaN)
+    {
+        float st_init[12], cov_init[24], cfg[48], im[16], vm[16], soc[16], st_o[48];
+        for (int b = 0; b < 4; b++) {
+            st_init[b * 3 + 0] = 0.5f; st_init[b * 3 + 1] = 0.0f; st_init[b * 3 + 2] = 0.0f;
+            cov_init[b * 6 + 0] = 1e-3f; cov_init[b * 6 + 1] = 0.0f; cov_init[b * 6 + 2] = 0.0f;
+            cov_init[b * 6 + 3] = 1e-3f; cov_init[b * 6 + 4] = 0.0f; cov_init[b * 6 + 5] = 1e-3f;
+            float *c = cfg + b * 12;
+            c[0] = 1.0f; c[1] = 0.02f; c[2] = 0.01f; c[3] = 100.0f;
+            c[4] = 0.01f; c[5] = 500.0f; c[6] = 1e-6f; c[7] = 1e-6f; c[8] = 1e-6f;
+            c[9] = 1e-3f; c[10] = 1.0f; c[11] = 1.0f;
+            for (int t = 0; t < 4; t++) {
+                im[b * 4 + t] = (b == 0 && t == 0) ? 1.0e38f : 1.0f;
+                vm[b * 4 + t] = 3.7f;
+            }
+        }
+        bm_battery_bms_ekf_params ep = bm_battery_bms_ekf_params_default(4u, 4u, 100.0f);
+        ep.r0_adapt_rate = 1.0e-3f;
+        CHECK(bm_cpu_battery_bms_ekf_f32(st_init, cov_init, cfg, im, vm, NULL, soc, NULL, NULL, st_o, &ep, NULL) == BM_ERR_NONFINITE);
+        ep.batch = 1u;
+        CHECK(bm_cpu_battery_bms_ekf_f32(st_init, cov_init, cfg, im, vm, NULL, soc, NULL, NULL, st_o, &ep, NULL) == BM_ERR_NONFINITE);
+
+        // Large ik = 1e20f with small dt=1e-20f so soc_m is finite, r0 adaptation uses safe ik^2 guard
+        for (int b = 0; b < 4; b++) {
+            cfg[b * 12 + 0] = 1.0e20f;
+            cfg[b * 12 + 1] = 0.0f;
+            cfg[b * 12 + 2] = 1.0e-20f; cfg[b * 12 + 3] = 1.0e20f;
+            cfg[b * 12 + 4] = 1.0e-20f; cfg[b * 12 + 5] = 1.0e20f;
+            for (int t = 0; t < 4; t++) {
+                im[b * 4 + t] = (t == 1) ? 1.0e20f : 0.0f;
+                vm[b * 4 + t] = 3.7f;
+            }
+        }
+        ep = bm_battery_bms_ekf_params_default(4u, 4u, 1.0f);
+        ep.r0_adapt_rate = 1.0e-3f;
+        CHECK(bm_cpu_battery_bms_ekf_f32(st_init, cov_init, cfg, im, vm, NULL, soc, NULL, NULL, st_o, &ep, NULL) == BM_OK);
+        for (int i = 0; i < 48; i++) CHECK(isfinite(st_o[i]));
+        ep.batch = 1u;
+        CHECK(bm_cpu_battery_bms_ekf_f32(st_init, cov_init, cfg, im, vm, NULL, soc, NULL, NULL, st_o, &ep, NULL) == BM_OK);
+        for (int i = 0; i < 12; i++) CHECK(isfinite(st_o[i]));
+    }
+
+    // 3. SPMe scalar tail (B=1) pre-clamp overflow parity -> BM_ERR_NONFINITE
+    {
+        float cfg[16], im[4] = {1.0e38f, 1.0e38f, 1.0e38f, 1.0e38f}, vo[4];
+        fill_spme_cell(cfg, 0.5f, 298.15f);
+        bm_battery_spme_params sp = bm_battery_spme_params_default(1u, 4u, 1.0f);
+        CHECK(bm_cpu_battery_spme_f32(cfg, im, vo, NULL, NULL, NULL, NULL, &sp, NULL) == BM_ERR_NONFINITE);
+    }
+
+    // 4. EIS Kramers-Kronig duplicate frequencies -> BM_OK with finite features[7]
+    {
+        float cfg[8] = {0.02f, 0.03f, 0.1f, 0.9f, 0.02f, 5.0f, 0.01f, 1e-6f};
+        float freqs[6] = {0.1f, 1.0f, 10.0f, 10.0f, 100.0f, 1000.0f};
+        float zr[6], zi[6], feat[8];
+        bm_battery_eis_params ep = bm_battery_eis_params_default(1u, 6u, BM_BATTERY_EIS_RANDLES);
+        ep.flags = BM_BATTERY_EIS_FLAG_KRAMERS_KRONIG;
+        CHECK(bm_cpu_battery_eis_f32(cfg, freqs, zr, zi, feat, &ep, NULL) == BM_OK);
+        for (int i = 0; i < 8; i++) CHECK(isfinite(feat[i]));
+    }
+
+    // 5. Thermal3D extreme cp / dt derived bounds
+    {
+        bm_battery_thermal3d_params tp = bm_battery_thermal3d_params_default(4u, 4u, 4u, 2u, 1.0f);
+        tp.rho = 1.0f; tp.cp = 1.0e38f;
+        CHECK(bm_battery_thermal3d_params_check(&tp) == BM_OK);
+        float t_in[64], c_in[256], t_out[64], c_out[256], q_out[64], psum[8];
+        for (int i = 0; i < 64; i++) t_in[i] = 300.0f;
+        for (int i = 0; i < 256; i++) c_in[i] = 0.5f;
+        CHECK(bm_cpu_battery_thermal3d_f32(t_in, c_in, NULL, t_out, c_out, q_out, psum, &tp, NULL) == BM_OK);
+        for (int i = 0; i < 64; i++) { CHECK(isfinite(t_out[i])); CHECK(isfinite(q_out[i])); }
+        // rcp / dt overflow -> BM_ERR_RANGE
+        tp.dt = 1.0e-10f;
+        CHECK(bm_battery_thermal3d_params_check(&tp) == BM_ERR_RANGE);
+    }
+}
+
+static void test_hw_audit_hardening(id<MTLDevice> dev, bm_gpu_battery *ctx_gpu,
+                                    bm_gpu_battery *ctx_het, bm_gpu_battery *ctx_cpu)
+{
+    printf("[battery_hw] GPU/HETERO audit hardening parity (G16 FTZ, pre-clamp, KK, Thermal3D)...\n");
+
+    // 1. Aging G16 FTZ (q0 = 1e38f), safe hypot (l0 = 1e20f / 1e-20f), derived RANGE parity
+    {
+        const uint32_t B = 64u;
+        float *cfg = (float *)malloc(B * 12u * 4u);
+        float *st_cpu = (float *)malloc(B * 8u * 4u);
+        for (uint32_t b = 0u; b < B; b++) {
+            float *c = cfg + b * 12u;
+            c[0] = (b % 3u == 1u) ? 1.0e20f : ((b % 3u == 2u) ? 1.0e-20f : 1.0e-8f);
+            c[1] = (b % 3u == 0u) ? 1.0e38f : 5.0f;
+            c[2] = 0.02f; c[3] = 298.15f; c[4] = 1.0f; c[5] = 1.0f;
+            c[6] = 0.8f; c[7] = 0.5f; c[8] = 3600.0f; c[9] = 0.0f;
+            c[10] = 0.0f; c[11] = 1.0f;
+        }
+        bm_battery_aging_params ap = bm_battery_aging_params_default(B, 20u);
+        CHECK(bm_cpu_battery_aging_f32(cfg, st_cpu, NULL, &ap, NULL) == BM_OK);
+        id<MTLBuffer> b_cfg = make_shared_buf(dev, cfg, B * 12u * 4u);
+        id<MTLBuffer> b_st = make_shared_buf(dev, NULL, B * 8u * 4u);
+        CHECK(bm_gpu_battery_aging_f32(ctx_gpu, wrap_buf(b_cfg, 0), wrap_buf(b_st, 0), null_buf(), &ap, NULL) == BM_OK);
+        CHECK(rel_l2_f32((const float *)b_st.contents, st_cpu, B * 8u) < 1.0e-5);
+        CHECK(bm_gpu_battery_aging_f32(ctx_het, wrap_buf(b_cfg, 0), wrap_buf(b_st, 0), null_buf(), &ap, NULL) == BM_OK);
+        CHECK(rel_l2_f32((const float *)b_st.contents, st_cpu, B * 8u) < 1.0e-5);
+
+        // Derived-param overflow -> BM_ERR_RANGE on GPU & CPU
+        ((float *)b_cfg.contents)[4] = 1.0e-36f;
+        ap.k_pl_ref = 0.0f;
+        CHECK(bm_gpu_battery_aging_f32(ctx_gpu, wrap_buf(b_cfg, 0), wrap_buf(b_st, 0), null_buf(), &ap, NULL) == BM_ERR_RANGE);
+        CHECK(bm_gpu_battery_aging_f32(ctx_cpu, wrap_buf(b_cfg, 0), wrap_buf(b_st, 0), null_buf(), &ap, NULL) == BM_ERR_RANGE);
+        free(cfg); free(st_cpu);
+    }
+
+    // 2. EKF overflow parity (CPU vs GPU vs HETERO) & large-ik r0 adaptation
+    {
+        const uint32_t B = 64u, Nt = 4u;
+        float *st_init = (float *)malloc(B * 3u * 4u);
+        float *cov_init = (float *)malloc(B * 6u * 4u);
+        float *cfg = (float *)malloc(B * 12u * 4u);
+        float *im = (float *)malloc(B * Nt * 4u);
+        float *vm = (float *)malloc(B * Nt * 4u);
+        for (uint32_t b = 0u; b < B; b++) {
+            st_init[b * 3 + 0] = 0.5f; st_init[b * 3 + 1] = 0.0f; st_init[b * 3 + 2] = 0.0f;
+            cov_init[b * 6 + 0] = 1e-3f; cov_init[b * 6 + 1] = 0.0f; cov_init[b * 6 + 2] = 0.0f;
+            cov_init[b * 6 + 3] = 1e-3f; cov_init[b * 6 + 4] = 0.0f; cov_init[b * 6 + 5] = 1e-3f;
+            float *c = cfg + b * 12u;
+            c[0] = 1.0f; c[1] = 0.02f; c[2] = 0.01f; c[3] = 100.0f;
+            c[4] = 0.01f; c[5] = 500.0f; c[6] = 1e-6f; c[7] = 1e-6f; c[8] = 1e-6f;
+            c[9] = 1e-3f; c[10] = 1.0f; c[11] = 1.0f;
+            for (uint32_t t = 0u; t < Nt; t++) {
+                im[b * Nt + t] = (b == 37u && t == 1u) ? 1.0e38f : 1.0f;
+                vm[b * Nt + t] = 3.7f;
+            }
+        }
+        id<MTLBuffer> bx = make_shared_buf(dev, st_init, B * 3u * 4u);
+        id<MTLBuffer> bp = make_shared_buf(dev, cov_init, B * 6u * 4u);
+        id<MTLBuffer> bc = make_shared_buf(dev, cfg, B * 12u * 4u);
+        id<MTLBuffer> bi = make_shared_buf(dev, im, B * Nt * 4u);
+        id<MTLBuffer> bv = make_shared_buf(dev, vm, B * Nt * 4u);
+        id<MTLBuffer> bso = make_shared_buf(dev, NULL, B * Nt * 4u);
+        id<MTLBuffer> bst = make_shared_buf(dev, NULL, B * 12u * 4u);
+        bm_battery_bms_ekf_params ep = bm_battery_bms_ekf_params_default(B, Nt, 100.0f);
+        ep.r0_adapt_rate = 1.0e-3f;
+        CHECK(bm_gpu_battery_bms_ekf_f32(ctx_gpu, wrap_buf(bx, 0), wrap_buf(bp, 0), wrap_buf(bc, 0),
+                                         wrap_buf(bi, 0), wrap_buf(bv, 0), null_buf(), wrap_buf(bso, 0),
+                                         null_buf(), null_buf(), wrap_buf(bst, 0), &ep, NULL) == BM_ERR_NONFINITE);
+        CHECK(bm_gpu_battery_bms_ekf_f32(ctx_cpu, wrap_buf(bx, 0), wrap_buf(bp, 0), wrap_buf(bc, 0),
+                                         wrap_buf(bi, 0), wrap_buf(bv, 0), null_buf(), wrap_buf(bso, 0),
+                                         null_buf(), null_buf(), wrap_buf(bst, 0), &ep, NULL) == BM_ERR_NONFINITE);
+        CHECK(bm_gpu_battery_bms_ekf_f32(ctx_het, wrap_buf(bx, 0), wrap_buf(bp, 0), wrap_buf(bc, 0),
+                                         wrap_buf(bi, 0), wrap_buf(bv, 0), null_buf(), wrap_buf(bso, 0),
+                                         null_buf(), null_buf(), wrap_buf(bst, 0), &ep, NULL) == BM_ERR_NONFINITE);
+        free(st_init); free(cov_init); free(cfg); free(im); free(vm);
+    }
+
+    // 3. EIS duplicate-frequency KK parity on GPU
+    {
+        float cfg[8] = {0.02f, 0.03f, 0.1f, 0.9f, 0.02f, 5.0f, 0.01f, 1e-6f};
+        float freqs[6] = {0.1f, 1.0f, 10.0f, 10.0f, 100.0f, 1000.0f};
+        id<MTLBuffer> bc = make_shared_buf(dev, cfg, sizeof cfg);
+        id<MTLBuffer> bf = make_shared_buf(dev, freqs, sizeof freqs);
+        id<MTLBuffer> bzr = make_shared_buf(dev, NULL, 6u * 4u);
+        id<MTLBuffer> bzi = make_shared_buf(dev, NULL, 6u * 4u);
+        id<MTLBuffer> bft = make_shared_buf(dev, NULL, 8u * 4u);
+        bm_battery_eis_params ep = bm_battery_eis_params_default(1u, 6u, BM_BATTERY_EIS_RANDLES);
+        ep.flags = BM_BATTERY_EIS_FLAG_KRAMERS_KRONIG;
+        CHECK(bm_gpu_battery_eis_f32(ctx_gpu, wrap_buf(bc, 0), wrap_buf(bf, 0), wrap_buf(bzr, 0),
+                                     wrap_buf(bzi, 0), wrap_buf(bft, 0), &ep, NULL) == BM_OK);
+        const float *fo = (const float *)bft.contents;
+        for (int i = 0; i < 8; i++) CHECK(isfinite(fo[i]));
+    }
+
+    // 4. Thermal3D cp = 1e38f (no 1/inv_cp double-inversion FTZ on G16)
+    {
+        bm_battery_thermal3d_params tp = bm_battery_thermal3d_params_default(4u, 4u, 4u, 2u, 1.0f);
+        tp.rho = 1.0f; tp.cp = 1.0e38f;
+        float t_in[64], c_in[256];
+        for (int i = 0; i < 64; i++) t_in[i] = 300.0f;
+        for (int i = 0; i < 256; i++) c_in[i] = 0.5f;
+        id<MTLBuffer> bt0 = make_shared_buf(dev, t_in, sizeof t_in);
+        id<MTLBuffer> bc0 = make_shared_buf(dev, c_in, sizeof c_in);
+        id<MTLBuffer> bto = make_shared_buf(dev, NULL, sizeof t_in);
+        id<MTLBuffer> bco = make_shared_buf(dev, NULL, sizeof c_in);
+        id<MTLBuffer> bqo = make_shared_buf(dev, NULL, sizeof t_in);
+        id<MTLBuffer> bps = make_shared_buf(dev, NULL, 8u * 4u);
+        CHECK(bm_gpu_battery_thermal3d_f32(ctx_gpu, wrap_buf(bt0, 0), wrap_buf(bc0, 0), null_buf(),
+                                           wrap_buf(bto, 0), wrap_buf(bco, 0), wrap_buf(bqo, 0),
+                                           wrap_buf(bps, 0), &tp, NULL) == BM_OK);
+        const float *to = (const float *)bto.contents;
+        const float *qo = (const float *)bqo.contents;
+        const float *ps = (const float *)bps.contents;
+        for (int i = 0; i < 64; i++) { CHECK(isfinite(to[i])); CHECK(isfinite(qo[i])); }
+        CHECK(isfinite(ps[0]) && isfinite(ps[1]) && isfinite(ps[2]));
+    }
+}
+
 static void run_hw_tests(void)
 {
     @autoreleasepool {
@@ -1978,6 +2218,7 @@ static void run_hw_tests(void)
         test_hw_private_matrix(dev, q, ctx_gpu, ctx_het, ctx_auto, ctx_cpu);
         test_hw_encode_single_cb(dev, q, ctx_gpu);
         test_hw_hetero_splits_and_recal(dev, ctx_het);
+        test_hw_audit_hardening(dev, ctx_gpu, ctx_het, ctx_cpu);
         test_hw_tsan_stress(dev, q, ctx_gpu, ctx_het);
 
         bm_gpu_battery_free(ctx_gpu);
@@ -2006,6 +2247,7 @@ int main(int argc, char **argv)
     test_pillar4_aging_physics();
     test_pillar5_thermal3d_physics();
     test_pillar6_bms_ekf_physics();
+    test_cpu_audit_hardening();
     test_cpu_tsan_stress();
     if (g_failures) {
         fprintf(stderr, "[battery] FAILED (%d failures)\n", g_failures);
