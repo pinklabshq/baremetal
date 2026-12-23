@@ -343,7 +343,7 @@ if(NOT CMAKE_C_FLAGS MATCHES "-fsanitize" AND NOT BM_SANITIZE)
             $<TARGET_FILE:test_mat> $<TARGET_FILE:test_gnss>
             $<TARGET_FILE:test_pgm> $<TARGET_FILE:test_porous>
             $<TARGET_FILE:test_semi> $<TARGET_FILE:test_acoustics>
-            $<TARGET_FILE:test_nuclear>)
+            $<TARGET_FILE:test_nuclear> $<TARGET_FILE:test_aero>)
   set_tests_properties(sme_streaming_only PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 # The listings under tests/sme say the check itself works: it must reject SVE
@@ -2790,3 +2790,30 @@ target_link_libraries(test_nuclear PRIVATE
   "-framework Foundation")
 add_test(NAME nuclear_hw COMMAND test_nuclear hw)
 set_tests_properties(nuclear_hw PROPERTIES LABELS hw TIMEOUT 600)
+
+# test_aero verifies the whole-machine baremetal computational aerodynamics
+# engine across all six pillars: strict NONFINITE > RANGE > ARG and overlap
+# validation; high-AR thin-airfoil lift-slope, Prandtl elliptic-wing minimum
+# induced drag, and exact symmetry for 3D VLM; symmetric/cambered NACA
+# XFOIL-parity, exact Kutta, SHARED_GEOM, and Prandtl-Glauert/Karman-Tsien
+# scaling for 2D Vortex-Panel; exact Blasius laminar, turbulent Schlichting,
+# forced transition, and monotonic APG separation shift for Integral BL; exact
+# Glauert elliptic closed form, nonlinear stall roll-off, and tabulated polar
+# for Lifting-Line; Betz limit, ideal hover Figure of Merit, and propulsive
+# forward flight for BEMT; exact Theodorsen Hankel limits, vacuum frequency
+# recovery, and 2-DOF typical-section flutter boundary for p-k Flutter; plus
+# 1T == 10T and 4-thread CPU TSan stress (non-hw). aero_hw verifies 1T/10T/
+# GPU/HETERO/AUTO parity across all six pillars and kernel tiers, strict
+# 4-mode MTLStorageModePrivate matrices with NONFINITE > RANGE priority,
+# single-CB chaining of all six _encode APIs at off=4 between 0xA5 guard
+# canaries plus pre-encoder atomicity and 10 in-flight CBs, extreme 0.01/0.50/
+# 0.99 HETERO splits + unaligned fallback + 66-call steady info == NULL
+# recalibration, and 4-caller shared-handle GPU/HETERO/_encode TSan stress.
+bm_add_test(test_aero SOURCES test_aero.m)
+target_compile_options(test_aero PRIVATE
+  $<$<COMPILE_LANGUAGE:OBJC>:-fobjc-arc>)
+target_link_libraries(test_aero PRIVATE
+  "-framework Metal"
+  "-framework Foundation")
+add_test(NAME aero_hw COMMAND test_aero hw)
+set_tests_properties(aero_hw PROPERTIES LABELS hw TIMEOUT 600)
