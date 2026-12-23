@@ -4671,6 +4671,45 @@ static const vs_case cases[] = {
      "vDSP + 10-core GCD, and zero-malloc 10-core GCD TVD-MUSCL + Exner",
      "bm_gpu_hydro_sediment_f32 (single-CB 20x20-SRAM Metal TVD-MUSCL Exner)",
      HYDRO_SEDIMENT_SIZES, "64x64x8", vs_hydro_prepare},
+    // Whole-machine baremetal integrated photonics and fiber optics engine
+    // (multilayer Redheffer TMM stacks, 2D semi-vectorial FDFD waveguide
+    // eigenmodes, 2D wide-angle Pade(1,1) BPM, SSFM-GNLSE fiber optics with
+    // delayed Raman, 2D photonic-crystal PWE Bloch bands, and silicon PIC
+    // Clements MZI + microring circuits) raced head to head against Apple
+    // MPSGraph (ex1/ex0/l1/l0 + .ev), Accelerate ($NEWLAPACK cheevd_, vForce,
+    // vDSP FFT/vector), and zero-malloc 10-core GCD.
+    {"photonics.hetero.tmm.f32",
+     "fastest passing of Apple MPSGraph (ex1/ex0/l1/l0 + .ev), Accelerate "
+     "vForce + 10-core GCD, and zero-malloc 10-core GCD",
+     "bm_gpu_photonics_tmm_f32 (HETERO Metal SRAM Redheffer + 10c NEON)",
+     "16384x32 32768x32 32768x64 65536x64", "2048x16", vs_photonics_prepare},
+    {"gpu.photonics.mode.f32",
+     "fastest passing of Apple MPSGraph (ex1/ex0/l1/l0 + .ev), Accelerate "
+     "vDSP + 10-core GCD, and zero-malloc 10-core GCD",
+     "bm_gpu_photonics_mode_f32 (single-CB Metal 2D FDFD Davidson-PCG)",
+     "64x64x4 96x96x4 128x128x4 128x128x8", "32x32x2", vs_photonics_prepare},
+    {"gpu.photonics.bpm.f32",
+     "fastest passing of Apple MPSGraph (ex1/ex0/l1/l0 + .ev), Accelerate "
+     "vDSP + 10-core GCD, and zero-malloc 10-core GCD",
+     "bm_gpu_photonics_bpm_f32 (single-CB Metal sg32 Thomas+PCR Pade-BPM)",
+     "64x256x64 128x256x64 128x512x64 256x512x64", "16x128x16",
+     vs_photonics_prepare},
+    {"photonics.hetero.nlse.f32",
+     "fastest passing of Apple MPSGraph FFT (ex1/ex0/l1/l0 + .ev), Accelerate "
+     "vDSP FFT + 10-core GCD, and zero-malloc 10-core GCD",
+     "bm_gpu_photonics_nlse_f32 (HETERO Metal TG-SRAM SSFM + 10c NEON)",
+     "256x256x64 512x256x64 512x512x64 1024x512x32", "64x128x16",
+     vs_photonics_prepare},
+    {"photonics.hetero.pwe.f32",
+     "fastest passing of Accelerate $NEWLAPACK cheevd_ + 10-core GCD and "
+     "zero-malloc 10-core GCD complex Hermitian PWE",
+     "bm_gpu_photonics_pwe_f32 (HETERO Metal sg32/tg64 df2 QR + 10c NEON)",
+     "1024x25 2048x25 1024x49 2048x49", "128x25", vs_photonics_prepare},
+    {"photonics.hetero.circuit.f32",
+     "fastest passing of Accelerate vForce + 10-core GCD and zero-malloc "
+     "10-core GCD Clements MZI + microring",
+     "bm_gpu_photonics_circuit_f32 (HETERO Metal sg32/tg64 MZI-Ring + 10c NEON)",
+     "4096x16 8192x16 4096x32 8192x32", "512x8", vs_photonics_prepare},
 };
 
 #define CASE_COUNT (sizeof cases / sizeof cases[0])

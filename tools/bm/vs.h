@@ -1261,4 +1261,14 @@ bm_status vs_mag_prepare(const vs_request *request, vs_pair *pair,
 // and zero-malloc 10-core GCD baselines.
 bm_status vs_hydro_prepare(const vs_request *request, vs_pair *pair,
                            char *message, size_t message_size);
+// Whole-machine baremetal integrated photonics and fiber optics cases
+// (HETERO batched Redheffer multilayer optical TMM stacks, single-CB GPU 2D
+// semi-vectorial FDFD waveguide eigenmodes, single-CB GPU 2D wide-angle
+// Pade(1,1) Crank-Nicolson BPM, HETERO batched SSFM-GNLSE fiber optics with
+// delayed Blow-Wood Raman, HETERO batched 2D photonic-crystal PWE Bloch bands,
+// and HETERO batched silicon PIC Clements MZI + microring filter banks) raced
+// head to head against Apple MPSGraph (ex1/ex0/l1/l0 + .ev), Accelerate
+// ($NEWLAPACK cheevd_, vForce, vDSP FFT/vector), and zero-malloc 10-core GCD.
+bm_status vs_photonics_prepare(const vs_request *request, vs_pair *pair,
+                               char *message, size_t message_size);
 #endif
