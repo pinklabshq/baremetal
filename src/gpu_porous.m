@@ -712,50 +712,48 @@ static NSString *porous_msl_part1(void)
         "    uint cid = (fk >> 1u) * csxy + (fj >> 1u) * p.cnx + (fi >> 1u);\n"
         "    zf[p.off_b + gid] += zc[p.off_a + cid];\n"
         "}\n"
-        "// Single-TG SRAM symmetric RB-GS solver for coarsest level (<= 4x4x4 = 64 cells).\n"
+        "// Single-TG SRAM symmetric RB-GS solver for coarsest level (<= 512 cells).\n"
         "kernel void k_mg_coarse_sram(device const float4 *coeff [[buffer(0)]],\n"
         "                             device const float *r [[buffer(1)]],\n"
         "                             device float *z [[buffer(2)]],\n"
         "                             constant MgP &p [[buffer(3)]],\n"
         "                             uint tid [[thread_position_in_threadgroup]]) {\n"
-        "    alignas(16) threadgroup float4 sm_c[64];\n"
-        "    alignas(16) threadgroup float sm_r[64];\n"
-        "    alignas(16) threadgroup float sm_z[64];\n"
+        "    alignas(16) threadgroup float4 sm_c[512];\n"
+        "    alignas(16) threadgroup float sm_r[512];\n"
+        "    alignas(16) threadgroup float sm_z[512];\n"
         "    uint n = p.nx * p.ny * p.nz;\n"
         "    uint sxy = p.nx * p.ny;\n"
-        "    if (tid < n) {\n"
-        "        sm_c[tid] = coeff[p.off_a + tid];\n"
-        "        sm_r[tid] = r[p.off_b + tid];\n"
-        "        sm_z[tid] = 0.0f;\n"
+        "    for (uint id = tid; id < n; id += 256u) {\n"
+        "        sm_c[id] = coeff[p.off_a + id];\n"
+        "        sm_r[id] = r[p.off_b + id];\n"
+        "        sm_z[id] = 0.0f;\n"
         "    }\n"
         "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
-        "    uint k = 0u, j = 0u, i = 0u, par = 0u;\n"
-        "    if (tid < n) {\n"
-        "        k = tid / sxy;\n"
-        "        uint rem = tid - k * sxy;\n"
-        "        j = rem / p.nx;\n"
-        "        i = rem - j * p.nx;\n"
-        "        par = (k + j + i) & 1u;\n"
-        "    }\n"
-        "    for (int sw = 0; sw < 20; sw++) {\n"
-        "        uint c0 = (sw < 10) ? 0u : 1u;\n"
+        "    for (int sw = 0; sw < 16; sw++) {\n"
+        "        uint c0 = (sw < 8) ? 0u : 1u;\n"
         "        for (uint ph = 0u; ph < 2u; ph++) {\n"
         "            uint col = c0 ^ ph;\n"
-        "            if (tid < n && par == col && sm_c[tid].w > 0.0f) {\n"
-        "                float4 c = sm_c[tid];\n"
-        "                float s = sm_r[tid];\n"
-        "                if (i > 0u) s += sm_c[tid - 1u].x * sm_z[tid - 1u];\n"
-        "                if (i + 1u < p.nx) s += c.x * sm_z[tid + 1u];\n"
-        "                if (j > 0u) s += sm_c[tid - p.nx].y * sm_z[tid - p.nx];\n"
-        "                if (j + 1u < p.ny) s += c.y * sm_z[tid + p.nx];\n"
-        "                if (k > 0u) s += sm_c[tid - sxy].z * sm_z[tid - sxy];\n"
-        "                if (k + 1u < p.nz) s += c.z * sm_z[tid + sxy];\n"
-        "                sm_z[tid] = s / c.w;\n"
+        "            for (uint id = tid; id < n; id += 256u) {\n"
+        "                uint k = id / sxy;\n"
+        "                uint rem = id - k * sxy;\n"
+        "                uint j = rem / p.nx;\n"
+        "                uint i = rem - j * p.nx;\n"
+        "                if (((k + j + i) & 1u) == col && sm_c[id].w > 0.0f) {\n"
+        "                    float4 c = sm_c[id];\n"
+        "                    float s = sm_r[id];\n"
+        "                    if (i > 0u) s += sm_c[id - 1u].x * sm_z[id - 1u];\n"
+        "                    if (i + 1u < p.nx) s += c.x * sm_z[id + 1u];\n"
+        "                    if (j > 0u) s += sm_c[id - p.nx].y * sm_z[id - p.nx];\n"
+        "                    if (j + 1u < p.ny) s += c.y * sm_z[id + p.nx];\n"
+        "                    if (k > 0u) s += sm_c[id - sxy].z * sm_z[id - sxy];\n"
+        "                    if (k + 1u < p.nz) s += c.z * sm_z[id + sxy];\n"
+        "                    sm_z[id] = s / c.w;\n"
+        "                }\n"
         "            }\n"
         "            threadgroup_barrier(mem_flags::mem_threadgroup);\n"
         "        }\n"
         "    }\n"
-        "    if (tid < n) z[p.off_c + tid] = sm_z[tid];\n"
+        "    for (uint id = tid; id < n; id += 256u) z[p.off_c + id] = sm_z[id];\n"
         "}\n"
         "// Fused SpMV q = A*d + partial df2 dot(d, q).\n"
         "kernel void k_cg_spmv_dq(device const float4 *coeff [[buffer(0)]],\n"
@@ -1605,28 +1603,32 @@ static NSString *porous_msl_part3(void)
         "    bp[gid] = rhs;\n"
         "    if (p.kappa == 0.0f) p_direct[gid] = rhs / (p.inv_m + p.beta_fs);\n"
         "}\n"
-        "static inline float biot_ex(device const float *ux, uint ci, uint cj, uint ck,\n"
+        "template <typename Ptr>\n"
+        "static inline float biot_ex(Ptr ux, uint ci, uint cj, uint ck,\n"
         "                            uint nx, uint sxy, float ix) {\n"
         "    uint cid = ck * sxy + cj * nx + ci;\n"
         "    return ((ci + 1u < nx ? ux[cid] : 0.0f) - (ci > 0u ? ux[cid - 1u] : 0.0f)) * ix;\n"
         "}\n"
-        "static inline float biot_ey(device const float *uy, uint ci, uint cj, uint ck,\n"
+        "template <typename Ptr>\n"
+        "static inline float biot_ey(Ptr uy, uint ci, uint cj, uint ck,\n"
         "                            uint nx, uint ny, uint sxy, uint dim, float iy) {\n"
         "    uint cid = ck * sxy + cj * nx + ci;\n"
         "    return (((dim == 2u || cj + 1u < ny) ? uy[cid] : 0.0f) - (cj > 0u ? uy[cid - nx] : 0.0f)) * iy;\n"
         "}\n"
-        "static inline float biot_ez(device const float *uz, uint ci, uint cj, uint ck,\n"
+        "template <typename Ptr>\n"
+        "static inline float biot_ez(Ptr uz, uint ci, uint cj, uint ck,\n"
         "                            uint nx, uint sxy, uint dim, float iz) {\n"
         "    if (dim != 3u) return 0.0f;\n"
         "    uint cid = ck * sxy + cj * nx + ci;\n"
         "    return (uz[cid] - (ck > 0u ? uz[cid - sxy] : 0.0f)) * iz;\n"
         "}\n"
-        "static inline float3 biot_eval_au_cell(device const float *u, uint i, uint j, uint k,\n"
+        "template <typename Ptr>\n"
+        "static inline float3 biot_eval_au_cell(Ptr u, uint i, uint j, uint k,\n"
         "                                       constant BiotP &p) {\n"
         "    uint nx = p.nx, ny = p.ny, nz = p.nz, dim = p.dim;\n"
         "    uint sxy = nx * ny, n = sxy * nz;\n"
         "    uint id = k * sxy + j * nx + i;\n"
-        "    device const float *ux = u, *uy = u + n, *uz = u + 2u * n;\n"
+        "    Ptr ux = u, uy = u + n, uz = u + 2u * n;\n"
         "    float ix = 1.0f / p.dx, iy = 1.0f / p.dy, iz = 1.0f / p.dz;\n"
         "    float hm = p.h_mod, lam = p.lam, mu = p.mu;\n"
         "    float ex0 = biot_ex(ux, i, j, k, nx, sxy, ix);\n"
@@ -1757,6 +1759,50 @@ static NSString *porous_msl_part3(void)
         "        zo[n + gid] = dg.y > 0.0f ? (zi[n + gid] + (p.cheb_w * (rb[n + gid] - au.y)) / dg.y) : 0.0f;\n"
         "        if (p.dim == 3u) zo[2u * n + gid] = dg.z > 0.0f ? (zi[2u * n + gid] + (p.cheb_w * (rb[2u * n + gid] - au.z)) / dg.z) : 0.0f;\n"
         "    }\n"
+        "}\n"
+        "// Single-TG SRAM Chebyshev coarse elasticity solver for n <= 256 cells.\n"
+        "kernel void k_biot_el_coarse_sram(device const float *r [[buffer(0)]],\n"
+        "                                  device float *z_out [[buffer(1)]],\n"
+        "                                  constant BiotP &p [[buffer(2)]],\n"
+        "                                  uint tid [[thread_position_in_threadgroup]]) {\n"
+        "    alignas(16) threadgroup float sm_r[768];\n"
+        "    alignas(16) threadgroup float sm_a[768];\n"
+        "    alignas(16) threadgroup float sm_b[768];\n"
+        "    uint sxy = p.nx * p.ny, n = sxy * p.nz, dn = n * p.dim;\n"
+        "    for (uint q = tid; q < dn; q += 256u) {\n"
+        "        sm_r[q] = r[p.off_a + q];\n"
+        "        sm_a[q] = 0.0f;\n"
+        "        sm_b[q] = 0.0f;\n"
+        "    }\n"
+        "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "    float c_mid = p.cheb_w, c_rad = p.pad0;\n"
+        "    for (int pass = 0; pass < 2; pass++) {\n"
+        "        for (int s = 0; s < 8; s++) {\n"
+        "            float th = POROUS_PI * (float(s) + 0.5f) / 8.0f;\n"
+        "            float w = 1.0f / (c_mid + c_rad * cos(th));\n"
+        "            bool zinit = (pass == 0 && s == 0);\n"
+        "            bool to_a = ((s & 1) == 1);\n"
+        "            threadgroup const float *zi = to_a ? sm_b : sm_a;\n"
+        "            threadgroup float *zo = to_a ? sm_a : sm_b;\n"
+        "            for (uint id = tid; id < n; id += 256u) {\n"
+        "                uint k = id / sxy, rem = id - k * sxy;\n"
+        "                uint j = rem / p.nx, i = rem - j * p.nx;\n"
+        "                float3 dg = biot_diag_cell(i, j, k, p);\n"
+        "                if (zinit) {\n"
+        "                    zo[id] = dg.x > 0.0f ? (w * sm_r[id]) / dg.x : 0.0f;\n"
+        "                    zo[n + id] = dg.y > 0.0f ? (w * sm_r[n + id]) / dg.y : 0.0f;\n"
+        "                    if (p.dim == 3u) zo[2u * n + id] = dg.z > 0.0f ? (w * sm_r[2u * n + id]) / dg.z : 0.0f;\n"
+        "                } else {\n"
+        "                    float3 au = biot_eval_au_cell(zi, i, j, k, p);\n"
+        "                    zo[id] = dg.x > 0.0f ? (zi[id] + (w * (sm_r[id] - au.x)) / dg.x) : 0.0f;\n"
+        "                    zo[n + id] = dg.y > 0.0f ? (zi[n + id] + (w * (sm_r[n + id] - au.y)) / dg.y) : 0.0f;\n"
+        "                    if (p.dim == 3u) zo[2u * n + id] = dg.z > 0.0f ? (zi[2u * n + id] + (w * (sm_r[2u * n + id] - au.z)) / dg.z) : 0.0f;\n"
+        "                }\n"
+        "            }\n"
+        "            threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "        }\n"
+        "    }\n"
+        "    for (uint q = tid; q < dn; q += 256u) z_out[p.off_b + q] = sm_a[q];\n"
         "}\n"
         "kernel void k_biot_res(device const float *r [[buffer(0)]],\n"
         "                       device const float *z [[buffer(1)]],\n"
@@ -2644,10 +2690,24 @@ static NSString *porous_msl_part5(void)
         "    uint mn = p.M * p.Ne;\n"
         "    uint tot_m = p.batch * mn;\n"
         "    uint m_base = p.b_start * mn;\n"
-        "    for (uint i = gid; i < tot_m; i += gsz) {\n"
-        "        float v = m_in[m_base + i];\n"
-        "        if (!isfinite(v)) st_or(st, POROUS_ST_NONFIN);\n"
-        "        m_out[m_base + i] = v;\n"
+        "    if (((p.mask & 192u) == 192u) && ((mn & 3u) == 0u)) {\n"
+        "        uint tot4 = tot_m >> 2u;\n"
+        "        uint b4 = m_base >> 2u;\n"
+        "        device const float4 *mi4 = (device const float4 *)m_in;\n"
+        "        device float4 *mo4 = (device float4 *)m_out;\n"
+        "        for (uint i = gid; i < tot4; i += gsz) {\n"
+        "            float4 v = mi4[b4 + i];\n"
+        "            if (!isfinite(v.x) || !isfinite(v.y) || !isfinite(v.z) || !isfinite(v.w)) {\n"
+        "                st_or(st, POROUS_ST_NONFIN);\n"
+        "            }\n"
+        "            mo4[b4 + i] = v;\n"
+        "        }\n"
+        "    } else {\n"
+        "        for (uint i = gid; i < tot_m; i += gsz) {\n"
+        "            float v = m_in[m_base + i];\n"
+        "            if (!isfinite(v)) st_or(st, POROUS_ST_NONFIN);\n"
+        "            m_out[m_base + i] = v;\n"
+        "        }\n"
         "    }\n"
         "    uint tot_o = p.batch * p.Nd;\n"
         "    uint o_base = p.b_start * p.Nd;\n"
@@ -2800,9 +2860,18 @@ static NSString *porous_msl_part5(void)
         "    uint r = row_g - lb * p.M;\n"
         "    uint b = p.b_start + lb;\n"
         "    device const float *row = M_cur + (b * p.M + r) * p.Ne;\n"
-        "    float2 acc = float2(0.0f, 0.0f);\n"
-        "    for (uint e = tiisg; e < p.Ne; e += 32u) acc = df2_add(acc, float2(row[e], 0.0f));\n"
-        "    float s = simd_sum(acc.x) + simd_sum(acc.y);\n"
+        "    float acc = 0.0f;\n"
+        "    if (((p.mask & 64u) != 0u) && ((p.Ne & 3u) == 0u)) {\n"
+        "        uint ne4 = p.Ne >> 2u;\n"
+        "        device const float4 *r4 = (device const float4 *)row;\n"
+        "        for (uint e = tiisg; e < ne4; e += 32u) {\n"
+        "            float4 v = r4[e];\n"
+        "            acc += (v.x + v.y) + (v.z + v.w);\n"
+        "        }\n"
+        "    } else {\n"
+        "        for (uint e = tiisg; e < p.Ne; e += 32u) acc += row[e];\n"
+        "    }\n"
+        "    float s = simd_sum(acc);\n"
         "    if (tiisg == 0u) m_bar[row_g] = s / float(p.Ne);\n"
         "}\n"
         "// Per-batch 128-thread TG: d_bar, dD, misfit, Philox4x32-10 E (+ optional EXACT_COV),\n"
@@ -2984,9 +3053,11 @@ static NSString *porous_msl_part5(void)
         "    for (uint ij = tid; ij < Nd * Nd; ij += 128u) {\n"
         "        uint r = ij / Nd, c = ij - r * Nd;\n"
         "        if (c <= r) {\n"
-        "            float2 acc = float2(0.0f, 0.0f);\n"
-        "            for (uint e = 0u; e < Ne; e++) acc = df2_add(acc, df2_mul_f(dd[r * Ne + e], dd[c * Ne + e]));\n"
-        "            float v = acc.x * p.inv_nm1;\n"
+        "            float acc = 0.0f;\n"
+        "            device const float *dr = dd + r * Ne;\n"
+        "            device const float *dc = dd + c * Ne;\n"
+        "            for (uint e = 0u; e < Ne; e++) acc += dr[e] * dc[e];\n"
+        "            float v = acc * p.inv_nm1;\n"
         "            if (r == c) { float s = sd[r]; v += ak * (s * s); }\n"
         "            if (use_sm) { sm_s[r * Nd + c] = v; sm_s[c * Nd + r] = v; }\n"
         "            else { smem[r * Nd + c] = v; smem[c * Nd + r] = v; }\n"
@@ -3022,30 +3093,41 @@ static NSString *porous_msl_part5(void)
         "        threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);\n"
         "    }\n"
         "\n"
-        "    // 5. Innovation Y & triangular solve L * L^T * X = Y (parallel over Ne)\n"
+        "    // 5. Innovation Y & triangular solve L * L^T * X = Y (register-resident for Nd <= 64)\n"
         "    uint lbad = 0u;\n"
-        "    for (uint e = tid; e < Ne; e += 128u) {\n"
-        "        for (uint i = 0u; i < Nd; i++) {\n"
-        "            float yi = obs[i] + (sq_ak * sd[i]) * eps[i * Ne + e] - df[i * Ne + e];\n"
-        "            float2 sum = float2(yi, 0.0f);\n"
-        "            for (uint k = 0u; k < i; k++) {\n"
-        "                float lik = use_sm ? sm_s[i * Nd + k] : smem[i * Nd + k];\n"
-        "                sum = df2_add(sum, df2_mul_f(-lik, xm[k * Ne + e]));\n"
+        "    if (use_sm) {\n"
+        "        float xc[64];\n"
+        "        for (uint e = tid; e < Ne; e += 128u) {\n"
+        "            for (uint i = 0u; i < Nd; i++) {\n"
+        "                float sum = obs[i] + (sq_ak * sd[i]) * eps[i * Ne + e] - df[i * Ne + e];\n"
+        "                for (uint k = 0u; k < i; k++) sum -= sm_s[i * Nd + k] * xc[k];\n"
+        "                xc[i] = sum / sm_s[i * Nd + i];\n"
         "            }\n"
-        "            float lii = use_sm ? sm_s[i * Nd + i] : smem[i * Nd + i];\n"
-        "            xm[i * Ne + e] = sum.x / lii;\n"
+        "            for (int i = int(Nd) - 1; i >= 0; i--) {\n"
+        "                uint ui = uint(i);\n"
+        "                float sum = xc[ui];\n"
+        "                for (uint k = ui + 1u; k < Nd; k++) sum -= sm_s[k * Nd + ui] * xc[k];\n"
+        "                float xv = sum / sm_s[ui * Nd + ui];\n"
+        "                if (!isfinite(xv)) lbad = POROUS_ST_RANGE;\n"
+        "                xc[ui] = xv;\n"
+        "                xm[ui * Ne + e] = xv;\n"
+        "            }\n"
         "        }\n"
-        "        for (int i = int(Nd) - 1; i >= 0; i--) {\n"
-        "            uint ui = uint(i);\n"
-        "            float2 sum = float2(xm[ui * Ne + e], 0.0f);\n"
-        "            for (uint k = ui + 1u; k < Nd; k++) {\n"
-        "                float lki = use_sm ? sm_s[k * Nd + ui] : smem[k * Nd + ui];\n"
-        "                sum = df2_add(sum, df2_mul_f(-lki, xm[k * Ne + e]));\n"
+        "    } else {\n"
+        "        for (uint e = tid; e < Ne; e += 128u) {\n"
+        "            for (uint i = 0u; i < Nd; i++) {\n"
+        "                float sum = obs[i] + (sq_ak * sd[i]) * eps[i * Ne + e] - df[i * Ne + e];\n"
+        "                for (uint k = 0u; k < i; k++) sum -= smem[i * Nd + k] * xm[k * Ne + e];\n"
+        "                xm[i * Ne + e] = sum / smem[i * Nd + i];\n"
         "            }\n"
-        "            float lii = use_sm ? sm_s[ui * Nd + ui] : smem[ui * Nd + ui];\n"
-        "            float xv = sum.x / lii;\n"
-        "            if (!isfinite(xv)) lbad = POROUS_ST_RANGE;\n"
-        "            xm[ui * Ne + e] = xv;\n"
+        "            for (int i = int(Nd) - 1; i >= 0; i--) {\n"
+        "                uint ui = uint(i);\n"
+        "                float sum = xm[ui * Ne + e];\n"
+        "                for (uint k = ui + 1u; k < Nd; k++) sum -= smem[k * Nd + ui] * xm[k * Ne + e];\n"
+        "                float xv = sum / smem[ui * Nd + ui];\n"
+        "                if (!isfinite(xv)) lbad = POROUS_ST_RANGE;\n"
+        "                xm[ui * Ne + e] = xv;\n"
+        "            }\n"
         "        }\n"
         "    }\n"
         "    if (lbad != 0u) atomic_fetch_or_explicit(&sm_bad, lbad, memory_order_relaxed);\n"
@@ -3206,6 +3288,140 @@ static NSString *porous_msl_part5(void)
         "        }\n"
         "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
         "    }\n"
+        "}\n"
+        "// Fused zero-materialization ES-MDA update for Nd <= 64 (16.0 KiB SRAM, 2 TGs/core):\n"
+        "// Pass 1: C_MD[32, Nd] = inv_nm1 * (M[r0..r0+31, :] - m_bar) * dD^T -> sm_pool[0..2047]\n"
+        "// Pass 2: M[r0..r0+31, :] += C_MD[32, Nd] * X[Nd, Ne] in 64-col tiles via sm_pool[2048..4095]\n"
+        "kernel void k_esmda_fused_upd_mma(device float *M_cur [[buffer(0)]],\n"
+        "                                  device const float *m_bar [[buffer(1)]],\n"
+        "                                  device const float *dd_buf [[buffer(2)]],\n"
+        "                                  device const float *x_buf [[buffer(3)]],\n"
+        "                                  device atomic_uint *st [[buffer(4)]],\n"
+        "                                  constant EsmdaP &p [[buffer(5)]],\n"
+        "                                  uint3 tgp [[threadgroup_position_in_grid]],\n"
+        "                                  uint tid [[thread_index_in_threadgroup]],\n"
+        "                                  uint sg_id [[simdgroup_index_in_threadgroup]]) {\n"
+        "    if (st_load(st) != 0u) return;\n"
+        "    alignas(16) threadgroup float sm_pool[4096];\n"
+        "    uint lb = tgp.z;\n"
+        "    if (lb >= p.batch) return;\n"
+        "    uint b = p.b_start + lb;\n"
+        "    uint r0 = tgp.y * 32u;\n"
+        "    uint sg_r = (sg_id >> 1u) * 16u, sg_c = (sg_id & 1u) * 32u;\n"
+        "    device float *Mb = M_cur + b * (p.M * p.Ne);\n"
+        "    device const float *mbb = m_bar + lb * p.M;\n"
+        "    device const float *ddb = dd_buf + lb * (p.Nd * p.Ne);\n"
+        "    device const float *Xb = x_buf + lb * (p.Nd * p.Ne);\n"
+        "    bool m_vec4 = ((p.mask & 64u) != 0u) && ((p.Ne & 3u) == 0u);\n"
+        "\n"
+        "    // Pass 1: C_MD[32 x 64] into registers, then sm_pool[0..2047]\n"
+        "    threadgroup float *sm_a = sm_pool;\n"
+        "    threadgroup float *sm_b = sm_pool + 1152u;\n"
+        "    simdgroup_float8x8 acc[2][4];\n"
+        "    for (uint i = 0u; i < 2u; i++)\n"
+        "        for (uint j = 0u; j < 4u; j++) acc[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);\n"
+        "    for (uint k0 = 0u; k0 < p.Ne; k0 += 32u) {\n"
+        "        if (m_vec4 && k0 + 32u <= p.Ne) {\n"
+        "            for (uint q = tid; q < 32u * 8u; q += 128u) {\n"
+        "                uint lr = q >> 3u, lk4 = (q & 7u) << 2u;\n"
+        "                uint gr = r0 + lr;\n"
+        "                float4 v = gr < p.M ? (*(device const float4 *)(Mb + gr * p.Ne + k0 + lk4) - float4(mbb[gr])) : float4(0.0f);\n"
+        "                *(threadgroup float4 *)(sm_a + lr * 36u + lk4) = v;\n"
+        "            }\n"
+        "        } else {\n"
+        "            for (uint q = tid; q < 32u * 32u; q += 128u) {\n"
+        "                uint lr = q >> 5u, lk = q & 31u;\n"
+        "                uint gr = r0 + lr, gk = k0 + lk;\n"
+        "                sm_a[lr * 36u + lk] = (gr < p.M && gk < p.Ne) ? (Mb[gr * p.Ne + gk] - mbb[gr]) : 0.0f;\n"
+        "            }\n"
+        "        }\n"
+        "        for (uint q = tid; q < 32u * 64u; q += 128u) {\n"
+        "            uint lc = q >> 5u, lk = q & 31u;\n"
+        "            uint gk = k0 + lk;\n"
+        "            sm_b[lk * 68u + lc] = (lc < p.Nd && gk < p.Ne) ? ddb[lc * p.Ne + gk] : 0.0f;\n"
+        "        }\n"
+        "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "        for (uint kk = 0u; kk < 32u; kk += 8u) {\n"
+        "            simdgroup_float8x8 ma[2], mb[4];\n"
+        "            for (uint i = 0u; i < 2u; i++) simdgroup_load(ma[i], sm_a + (sg_r + i * 8u) * 36u + kk, 36u);\n"
+        "            for (uint j = 0u; j < 4u; j++) simdgroup_load(mb[j], sm_b + kk * 68u + sg_c + j * 8u, 68u);\n"
+        "            for (uint i = 0u; i < 2u; i++)\n"
+        "                for (uint j = 0u; j < 4u; j++) simdgroup_multiply_accumulate(acc[i][j], ma[i], mb[j], acc[i][j]);\n"
+        "        }\n"
+        "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "    }\n"
+        "    threadgroup float *sm_cmd = sm_pool;\n"
+        "    threadgroup float *sm_x = sm_pool + 2048u;\n"
+        "    for (uint i = 0u; i < 2u; i++)\n"
+        "        for (uint j = 0u; j < 4u; j++)\n"
+        "            simdgroup_store(acc[i][j], sm_cmd + (sg_r + i * 8u) * 64u + sg_c + j * 8u, 64u);\n"
+        "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "    for (uint q = tid; q < 32u * 64u; q += 128u) {\n"
+        "        uint lc = q & 63u;\n"
+        "        sm_cmd[q] = (lc < p.Nd) ? (sm_cmd[q] * p.inv_nm1) : 0.0f;\n"
+        "    }\n"
+        "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "\n"
+        "    // Pass 2: M[r0..r0+31, c0..c0+63] += C_MD[32, Nd] * X[Nd, c0..c0+63]\n"
+        "    for (uint c0 = 0u; c0 < p.Ne; c0 += 64u) {\n"
+        "        for (uint i = 0u; i < 2u; i++)\n"
+        "            for (uint j = 0u; j < 4u; j++) acc[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);\n"
+        "        for (uint k0 = 0u; k0 < p.Nd; k0 += 32u) {\n"
+        "            if (m_vec4 && c0 + 64u <= p.Ne) {\n"
+        "                for (uint q = tid; q < 32u * 16u; q += 128u) {\n"
+        "                    uint lk = q >> 4u, lc4 = (q & 15u) << 2u;\n"
+        "                    uint gk = k0 + lk;\n"
+        "                    float4 v = gk < p.Nd ? (*(device const float4 *)(Xb + gk * p.Ne + c0 + lc4)) : float4(0.0f);\n"
+        "                    *(threadgroup float4 *)(sm_x + lk * 64u + lc4) = v;\n"
+        "                }\n"
+        "            } else {\n"
+        "                for (uint q = tid; q < 32u * 64u; q += 128u) {\n"
+        "                    uint lk = q >> 6u, lc = q & 63u;\n"
+        "                    uint gk = k0 + lk, gc = c0 + lc;\n"
+        "                    sm_x[lk * 64u + lc] = (gk < p.Nd && gc < p.Ne) ? Xb[gk * p.Ne + gc] : 0.0f;\n"
+        "                }\n"
+        "            }\n"
+        "            threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "            for (uint kk = 0u; kk < 32u; kk += 8u) {\n"
+        "                simdgroup_float8x8 ma[2], mb[4];\n"
+        "                for (uint i = 0u; i < 2u; i++) simdgroup_load(ma[i], sm_cmd + (sg_r + i * 8u) * 64u + k0 + kk, 64u);\n"
+        "                for (uint j = 0u; j < 4u; j++) simdgroup_load(mb[j], sm_x + kk * 64u + sg_c + j * 8u, 64u);\n"
+        "                for (uint i = 0u; i < 2u; i++)\n"
+        "                    for (uint j = 0u; j < 4u; j++) simdgroup_multiply_accumulate(acc[i][j], ma[i], mb[j], acc[i][j]);\n"
+        "            }\n"
+        "            threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "        }\n"
+        "        for (uint i = 0u; i < 2u; i++)\n"
+        "            for (uint j = 0u; j < 4u; j++)\n"
+        "                simdgroup_store(acc[i][j], sm_x + (sg_r + i * 8u) * 64u + sg_c + j * 8u, 64u);\n"
+        "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "        if (m_vec4 && c0 + 64u <= p.Ne) {\n"
+        "            for (uint q = tid; q < 32u * 16u; q += 128u) {\n"
+        "                uint lr = q >> 4u, lc4 = (q & 15u) << 2u;\n"
+        "                uint gr = r0 + lr;\n"
+        "                if (gr < p.M) {\n"
+        "                    float4 cur = *(device float4 *)(Mb + gr * p.Ne + c0 + lc4);\n"
+        "                    float4 add = *(threadgroup float4 *)(sm_x + lr * 64u + lc4);\n"
+        "                    float4 res = cur + add;\n"
+        "                    if (!isfinite(res.x) || !isfinite(res.y) || !isfinite(res.z) || !isfinite(res.w)) {\n"
+        "                        st_or(st, POROUS_ST_RANGE);\n"
+        "                    }\n"
+        "                    *(device float4 *)(Mb + gr * p.Ne + c0 + lc4) = res;\n"
+        "                }\n"
+        "            }\n"
+        "        } else {\n"
+        "            for (uint q = tid; q < 32u * 64u; q += 128u) {\n"
+        "                uint lr = q >> 6u, lc = q & 63u;\n"
+        "                uint gr = r0 + lr, gc = c0 + lc;\n"
+        "                if (gr < p.M && gc < p.Ne) {\n"
+        "                    float res = Mb[gr * p.Ne + gc] + sm_x[lr * 64u + lc];\n"
+        "                    if (!isfinite(res)) st_or(st, POROUS_ST_RANGE);\n"
+        "                    Mb[gr * p.Ne + gc] = res;\n"
+        "                }\n"
+        "            }\n"
+        "        }\n"
+        "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "    }\n"
         "}\n";
     return [NSString stringWithUTF8String:s];
 }
@@ -3248,6 +3464,7 @@ enum {
     K_BIOT_RHS_P,
     K_BIOT_AU_DQ,
     K_BIOT_CHEB_STEP,
+    K_BIOT_EL_COARSE_SRAM,
     K_BIOT_RES,
     K_BIOT_RESTRICT,
     K_BIOT_PROLONG_ADD,
@@ -3266,6 +3483,7 @@ enum {
     K_ESMDA_CHOL_SOLVE,
     K_ESMDA_CMD_MMA,
     K_ESMDA_UPD_MMA,
+    K_ESMDA_FUSED_UPD_MMA,
     K_COUNT
 };
 
@@ -3303,6 +3521,7 @@ static NSString *const k_porous_fn_names[K_COUNT] = {
     @"k_biot_rhs_p",
     @"k_biot_au_dq",
     @"k_biot_cheb_step",
+    @"k_biot_el_coarse_sram",
     @"k_biot_res",
     @"k_biot_restrict",
     @"k_biot_prolong_add",
@@ -3321,6 +3540,7 @@ static NSString *const k_porous_fn_names[K_COUNT] = {
     @"k_esmda_chol_solve",
     @"k_esmda_cmd_mma",
     @"k_esmda_upd_mma",
+    @"k_esmda_fused_upd_mma",
 };
 
 typedef struct porous_gpu_cache {
@@ -4003,7 +4223,7 @@ static void gpu_mg_plan_build(gpu_mg_plan *pl, uint32_t nx, uint32_t ny,
         pl->lv[l].off = off;
         off += n;
         l++;
-        if (l >= POROUS_MG_MAX_LEVELS || (cx <= 4u && cy <= 4u && cz <= 4u)) {
+        if (l >= POROUS_MG_MAX_LEVELS || n <= 512u) {
             break;
         }
         const uint32_t nx2 = cx > 1u ? (cx + 1u) >> 1u : 1u;
@@ -4104,7 +4324,7 @@ static void enc_mg_vcycle_ind(id<MTLComputeCommandEncoder> enc,
         [enc setBytes:&mp length:sizeof mp atIndex:3];
         [enc dispatchThreadgroupsWithIndirectBuffer:mb->ind
                                indirectBufferOffset:(1u * 12u)
-                              threadsPerThreadgroup:MTLSizeMake(64u, 1u, 1u)];
+                              threadsPerThreadgroup:MTLSizeMake(POROUS_TG, 1u, 1u)];
         return;
     }
     const size_t rb_off = (size_t)pl->slot_rbgs[l] * 12u;
@@ -4114,24 +4334,13 @@ static void enc_mg_vcycle_ind(id<MTLComputeCommandEncoder> enc,
     [enc setBuffer:mb->coeff offset:0u atIndex:0];
     [enc setBuffer:mb->mg_r offset:0u atIndex:1];
     [enc setBuffer:mb->mg_z offset:0u atIndex:2];
-    // Sweep 0 red: z is implicitly 0 -> flags=1 skips reading neighbors!
+    // Symmetric 1 pre-sweep (Red with implicit z=0, then Black)
     mp.color = 0u; mp.flags = 1u;
     [enc setBytes:&mp length:sizeof mp atIndex:3];
     [enc dispatchThreadgroupsWithIndirectBuffer:mb->ind
                            indirectBufferOffset:rb_off
                           threadsPerThreadgroup:MTLSizeMake(POROUS_TG, 1u, 1u)];
     mp.color = 1u; mp.flags = 0u;
-    [enc setBytes:&mp length:sizeof mp atIndex:3];
-    [enc dispatchThreadgroupsWithIndirectBuffer:mb->ind
-                           indirectBufferOffset:rb_off
-                          threadsPerThreadgroup:MTLSizeMake(POROUS_TG, 1u, 1u)];
-    // Sweep 1 red then black
-    mp.color = 0u; mp.flags = 0u;
-    [enc setBytes:&mp length:sizeof mp atIndex:3];
-    [enc dispatchThreadgroupsWithIndirectBuffer:mb->ind
-                           indirectBufferOffset:rb_off
-                          threadsPerThreadgroup:MTLSizeMake(POROUS_TG, 1u, 1u)];
-    mp.color = 1u;
     [enc setBytes:&mp length:sizeof mp atIndex:3];
     [enc dispatchThreadgroupsWithIndirectBuffer:mb->ind
                            indirectBufferOffset:rb_off
@@ -4164,25 +4373,23 @@ static void enc_mg_vcycle_ind(id<MTLComputeCommandEncoder> enc,
                            indirectBufferOffset:(size_t)pl->slot_full[l] * 12u
                           threadsPerThreadgroup:MTLSizeMake(POROUS_TG, 1u, 1u)];
 
-    // Post-smooth (Black then Red, 2 sweeps — exact adjoint)
+    // Symmetric 1 post-sweep (Black then Red — exact adjoint)
     mp.nx = lv->nx; mp.ny = lv->ny; mp.nz = lv->nz;
     mp.off_a = lv->off; mp.off_b = lv->off; mp.off_c = lv->off; mp.flags = 0u;
     [enc setComputePipelineState:c->pso[K_MG_RBGS]];
     [enc setBuffer:mb->coeff offset:0u atIndex:0];
     [enc setBuffer:mb->mg_r offset:0u atIndex:1];
     [enc setBuffer:mb->mg_z offset:0u atIndex:2];
-    for (int s = 0; s < 2; s++) {
-        mp.color = 1u;
-        [enc setBytes:&mp length:sizeof mp atIndex:3];
-        [enc dispatchThreadgroupsWithIndirectBuffer:mb->ind
-                               indirectBufferOffset:rb_off
-                              threadsPerThreadgroup:MTLSizeMake(POROUS_TG, 1u, 1u)];
-        mp.color = 0u;
-        [enc setBytes:&mp length:sizeof mp atIndex:3];
-        [enc dispatchThreadgroupsWithIndirectBuffer:mb->ind
-                               indirectBufferOffset:rb_off
-                              threadsPerThreadgroup:MTLSizeMake(POROUS_TG, 1u, 1u)];
-    }
+    mp.color = 1u;
+    [enc setBytes:&mp length:sizeof mp atIndex:3];
+    [enc dispatchThreadgroupsWithIndirectBuffer:mb->ind
+                           indirectBufferOffset:rb_off
+                          threadsPerThreadgroup:MTLSizeMake(POROUS_TG, 1u, 1u)];
+    mp.color = 0u;
+    [enc setBytes:&mp length:sizeof mp atIndex:3];
+    [enc dispatchThreadgroupsWithIndirectBuffer:mb->ind
+                           indirectBufferOffset:rb_off
+                          threadsPerThreadgroup:MTLSizeMake(POROUS_TG, 1u, 1u)];
 }
 
 static void enc_cg_reduce(id<MTLComputeCommandEncoder> enc, porous_gpu_cache *c,
@@ -4758,7 +4965,11 @@ bm_status bm_gpu_porous_darcy3d_f32(
             pthread_mutex_unlock(&ctx->sync_lock);
             return BM_ERR_METAL;
         }
-        darcy_encode_core(enc, ctx->cache, &sb, &pl, desc, 0u, gpu_b, perm_b,
+        bm_porous_darcy3d_desc d1 = *desc;
+        const int chunk_sync = (gpu_b == 1u && desc->batch == 1u &&
+                                desc->max_iters > 16u);
+        if (chunk_sync) d1.max_iters = 16u;
+        darcy_encode_core(enc, ctx->cache, &sb, &pl, &d1, 0u, gpu_b, perm_b,
                           0u, rhs_b, 0u, wi_b, 0u, wb_b, 0u, p_b, 0u, ux_b, 0u,
                           uy_b, 0u, uz_b, 0u, nil, 0u);
         [enc endEncoding];
@@ -4805,6 +5016,56 @@ bm_status bm_gpu_porous_darcy3d_f32(
             }
         } else {
             st = commit_and_wait_locked(ctx, cb, want_ts, &gpu_ns);
+            if (chunk_sync && st == BM_OK &&
+                *(const uint32_t *)sb.mg.st_buf.contents == 0u &&
+                ((const porous_cg_state *)sb.mg.cg_st.contents)->converged == 0u) {
+                const uint32_t it_prev =
+                    ((const porous_cg_state *)sb.mg.cg_st.contents)->iters_used;
+                id<MTLCommandBuffer> cb2 = [ctx->queue commandBuffer];
+                id<MTLComputeCommandEncoder> enc2 =
+                    cb2 ? [cb2 computeCommandEncoder] : nil;
+                if (enc2 == nil) {
+                    st = BM_ERR_METAL;
+                } else {
+                    enc_mg_pcg_gpu(enc2, ctx->cache, &pl, &sb.mg, p_b, 0u, 1,
+                                   desc->max_iters - 16u, desc->tol);
+                    const uint32_t mask = (ux_b ? 1u : 0u) | (uy_b ? 2u : 0u) |
+                                          (uz_b ? 4u : 0u);
+                    if (mask != 0u) {
+                        const uint32_t nfx =
+                            desc->nz * desc->ny * (desc->nx + 1u);
+                        const uint32_t nfy =
+                            desc->nz * (desc->ny + 1u) * desc->nx;
+                        const uint32_t nfz =
+                            (desc->nz + 1u) * desc->ny * desc->nx;
+                        uint32_t nf_max = nfx > nfy ? nfx : nfy;
+                        if (nfz > nf_max) nf_max = nfz;
+                        porous_darcy_p dp;
+                        memset(&dp, 0, sizeof dp);
+                        dp.nx = desc->nx; dp.ny = desc->ny; dp.nz = desc->nz;
+                        dp.batch = 1u; dp.b_idx = 0u; dp.bc = (uint32_t)desc->bc;
+                        dp.mask = mask; dp.mu = desc->mu;
+                        dp.dx = desc->dx; dp.dy = desc->dy; dp.dz = desc->dz;
+                        dp.p_left = desc->p_left; dp.p_right = desc->p_right;
+                        [enc2 setComputePipelineState:ctx->cache->pso[K_DARCY_FLUXES]];
+                        [enc2 setBuffer:perm_b offset:0u atIndex:0];
+                        [enc2 setBuffer:p_b offset:0u atIndex:1];
+                        [enc2 setBuffer:(ux_b ? ux_b : sb.dummy) offset:0u atIndex:2];
+                        [enc2 setBuffer:(uy_b ? uy_b : sb.dummy) offset:0u atIndex:3];
+                        [enc2 setBuffer:(uz_b ? uz_b : sb.dummy) offset:0u atIndex:4];
+                        [enc2 setBuffer:sb.mg.st_buf offset:0u atIndex:5];
+                        [enc2 setBytes:&dp length:sizeof dp atIndex:6];
+                        [enc2 dispatchThreadgroups:MTLSizeMake(div_up_u32(nf_max, POROUS_TG), 1u, 1u)
+                             threadsPerThreadgroup:MTLSizeMake(POROUS_TG, 1u, 1u)];
+                    }
+                    [enc2 endEncoding];
+                    double gpu_ns2 = 0.0;
+                    st = commit_and_wait_locked(ctx, cb2, want_ts, &gpu_ns2);
+                    gpu_ns += gpu_ns2;
+                    ((porous_cg_state *)sb.mg.cg_st.contents)->iters_used +=
+                        it_prev;
+                }
+            }
         }
         const uint64_t tw1 = bm_cpu_now_ns();
 
@@ -5270,7 +5531,10 @@ static void biot_el_plan_build(biot_el_gpu_plan *ep,
         const int can_x = (cx >= 4u && (cx & 1u) == 0u);
         const int can_y = (cy >= 4u && (cy & 1u) == 0u);
         const int can_z = (dim == 3u && cz >= 4u && (cz & 1u) == 0u);
-        if (l >= POROUS_MG_MAX_LEVELS || (!can_x && !can_y && !can_z)) break;
+        if (l >= POROUS_MG_MAX_LEVELS || n <= 256u ||
+            (!can_x && !can_y && !can_z)) {
+            break;
+        }
         if (can_x) { cx >>= 1u; cdx *= 2.0f; }
         if (can_y) { cy >>= 1u; cdy *= 2.0f; }
         if (can_z) { cz >>= 1u; cdz *= 2.0f; }
@@ -5395,6 +5659,23 @@ static void enc_biot_el_vcycle_ind(id<MTLComputeCommandEncoder> enc,
                                    porous_biot_p bp)
 {
     if (l + 1u == ep->n_levels) {
+        const biot_el_gpu_lv *lv = &ep->lv[l];
+        if (lv->n <= 256u) {
+            bp.nx = lv->nx; bp.ny = lv->ny; bp.nz = lv->nz;
+            bp.dx = lv->dx; bp.dy = lv->dy; bp.dz = lv->dz;
+            bp.vol_scale = lv->vol_scale;
+            bp.off_a = lv->off; bp.off_b = lv->off;
+            bp.cheb_w = 0.5f * (ep->eig_hi + ep->eig_lo);
+            bp.pad0 = 0.5f * (ep->eig_hi - ep->eig_lo);
+            [enc setComputePipelineState:c->pso[K_BIOT_EL_COARSE_SRAM]];
+            [enc setBuffer:sb->el_r offset:0u atIndex:0];
+            [enc setBuffer:sb->el_z offset:0u atIndex:1];
+            [enc setBytes:&bp length:sizeof bp atIndex:2];
+            [enc dispatchThreadgroupsWithIndirectBuffer:sb->el_ind
+                                   indirectBufferOffset:(1u * 12u)
+                                  threadsPerThreadgroup:MTLSizeMake(POROUS_TG, 1u, 1u)];
+            return;
+        }
         enc_biot_cheb_ind(enc, c, ep, sb, l, 8, 1, bp);
         enc_biot_cheb_ind(enc, c, ep, sb, l, 8, 0, bp);
         return;
@@ -6850,7 +7131,8 @@ static int esmda_prep_scratch(BmPorousScratch *sc, id<MTLDevice> dev,
     const uint64_t cw_b = Nd * 4ull;
     const uint64_t mb_b = (uint64_t)b_cnt * M * 4ull;
     const uint64_t df_b = (uint64_t)b_cnt * Nd * Ne * 4ull;
-    const uint64_t cmd_b = (uint64_t)b_cnt * M * Nd * 4ull;
+    const uint64_t cmd_b =
+        Nd > 64u ? ((uint64_t)b_cnt * M * Nd * 4ull) : 64ull;
     const uint64_t s_b =
         Nd > 64u ? ((uint64_t)b_cnt * Nd * Nd * 4ull) : 64ull;
     const int need_q =
@@ -6896,7 +7178,8 @@ static void esmda_encode_core(
     const uint32_t base_mask =
         (al_b ? 1u : 0u) | (r0_b ? 2u : 0u) | (mis_b ? 4u : 0u) |
         ((d->flags & BM_POROUS_ESMDA_EXACT_COV) ? 8u : 0u) |
-        (((mo_o & 15u) == 0u) ? 64u : 0u);
+        (((mo_o & 15u) == 0u) ? 64u : 0u) |
+        (((mi_o & 15u) == 0u) ? 128u : 0u);
 
     porous_esmda_p ep;
     memset(&ep, 0, sizeof ep);
@@ -6912,8 +7195,13 @@ static void esmda_encode_core(
     enc_zero_u32(enc, c, sb->st_buf, 0u, 4u);
 
     // 1. Validate inputs, compute Peaceman r0/cw, and copy m_in -> m_out
-    uint32_t vtgs = div_up_u32(b_cnt * M * Ne, POROUS_TG);
-    if (vtgs > POROUS_VAL_MAX_TGS) vtgs = POROUS_VAL_MAX_TGS;
+    const uint32_t mn = M * Ne;
+    const uint32_t v_elems =
+        (((base_mask & 192u) == 192u) && ((mn & 3u) == 0u)) ? ((b_cnt * mn) >> 2u)
+                                                            : (b_cnt * mn);
+    uint32_t vtgs = div_up_u32(v_elems, POROUS_TG);
+    if (vtgs > 4096u) vtgs = 4096u;
+    if (vtgs == 0u) vtgs = 1u;
     [enc setComputePipelineState:c->pso[K_ESMDA_VAL_COPY]];
     [enc setBuffer:mi_b offset:mi_o atIndex:0];
     [enc setBuffer:dobs_b offset:dobs_o atIndex:1];
@@ -6988,28 +7276,39 @@ static void esmda_encode_core(
         [enc dispatchThreadgroups:MTLSizeMake(b_cnt, 1u, 1u)
             threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
 
-        // 2d. C_MD = (1/(Ne-1)) * (M - m_bar) * dD^T (simdgroup_float8x8 MMA)
-        [enc setComputePipelineState:c->pso[K_ESMDA_CMD_MMA]];
-        [enc setBuffer:mo_b offset:mo_o atIndex:0];
-        [enc setBuffer:sb->mbar_buf offset:0u atIndex:1];
-        [enc setBuffer:sb->dd_buf offset:0u atIndex:2];
-        [enc setBuffer:sb->cmd_buf offset:0u atIndex:3];
-        [enc setBuffer:sb->st_buf offset:0u atIndex:4];
-        [enc setBytes:&ep length:sizeof ep atIndex:5];
-        [enc dispatchThreadgroups:MTLSizeMake(div_up_u32(Nd, 64u),
-                                              div_up_u32(M, 64u), b_cnt)
-            threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
+        // 2d+2e. Fused zero-C_MD update when Nd <= 64, two-stage MMA otherwise
+        if (Nd <= 64u) {
+            [enc setComputePipelineState:c->pso[K_ESMDA_FUSED_UPD_MMA]];
+            [enc setBuffer:mo_b offset:mo_o atIndex:0];
+            [enc setBuffer:sb->mbar_buf offset:0u atIndex:1];
+            [enc setBuffer:sb->dd_buf offset:0u atIndex:2];
+            [enc setBuffer:sb->x_buf offset:0u atIndex:3];
+            [enc setBuffer:sb->st_buf offset:0u atIndex:4];
+            [enc setBytes:&ep length:sizeof ep atIndex:5];
+            [enc dispatchThreadgroups:MTLSizeMake(1u, div_up_u32(M, 32u), b_cnt)
+                threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
+        } else {
+            [enc setComputePipelineState:c->pso[K_ESMDA_CMD_MMA]];
+            [enc setBuffer:mo_b offset:mo_o atIndex:0];
+            [enc setBuffer:sb->mbar_buf offset:0u atIndex:1];
+            [enc setBuffer:sb->dd_buf offset:0u atIndex:2];
+            [enc setBuffer:sb->cmd_buf offset:0u atIndex:3];
+            [enc setBuffer:sb->st_buf offset:0u atIndex:4];
+            [enc setBytes:&ep length:sizeof ep atIndex:5];
+            [enc dispatchThreadgroups:MTLSizeMake(div_up_u32(Nd, 64u),
+                                                  div_up_u32(M, 64u), b_cnt)
+                threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
 
-        // 2e. M_out += C_MD * X (simdgroup_float8x8 MMA)
-        [enc setComputePipelineState:c->pso[K_ESMDA_UPD_MMA]];
-        [enc setBuffer:sb->cmd_buf offset:0u atIndex:0];
-        [enc setBuffer:sb->x_buf offset:0u atIndex:1];
-        [enc setBuffer:mo_b offset:mo_o atIndex:2];
-        [enc setBuffer:sb->st_buf offset:0u atIndex:3];
-        [enc setBytes:&ep length:sizeof ep atIndex:4];
-        [enc dispatchThreadgroups:MTLSizeMake(div_up_u32(Ne, 64u),
-                                              div_up_u32(M, 64u), b_cnt)
-            threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
+            [enc setComputePipelineState:c->pso[K_ESMDA_UPD_MMA]];
+            [enc setBuffer:sb->cmd_buf offset:0u atIndex:0];
+            [enc setBuffer:sb->x_buf offset:0u atIndex:1];
+            [enc setBuffer:mo_b offset:mo_o atIndex:2];
+            [enc setBuffer:sb->st_buf offset:0u atIndex:3];
+            [enc setBytes:&ep length:sizeof ep atIndex:4];
+            [enc dispatchThreadgroups:MTLSizeMake(div_up_u32(Ne, 64u),
+                                                  div_up_u32(M, 64u), b_cnt)
+                threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
+        }
     }
 
     // 3. Final posterior forward evaluation for d_out and/or misfit_out[Na]
@@ -7245,17 +7544,14 @@ bm_status bm_gpu_porous_esmda_f32(
                 mis_b ? (float *)mis_b.contents : NULL, params, info);
         }
 
-        // Strict 128B cache-line disjoint step across all output buffers!
+        // Strict 128B cache-line disjoint step across large output buffers
+        // (tiny misfit_out [batch, n_assim+1] is staged into a private host
+        // buffer for the CPU tail and copied after GPU completion).
         uint64_t step = align128_step(mn * 4ull);
         if (do_b != nil) {
             const uint64_t sd =
                 align128_step((uint64_t)desc->n_obs * desc->n_ens * 4ull);
             step = (step / gcd_u64(step, sd)) * sd;
-        }
-        if (mis_b != nil) {
-            const uint64_t sm =
-                align128_step((uint64_t)(desc->n_assim + 1u) * 4ull);
-            step = (step / gcd_u64(step, sm)) * sm;
         }
 
         uint32_t gpu_b = desc->batch;
@@ -7306,20 +7602,37 @@ bm_status bm_gpu_porous_esmda_f32(
             }
         }
 
+        float cpu_mis_stack[512];
+        float *cpu_mis_heap = NULL;
+        float *cpu_mis_ptr = NULL;
+        const size_t mis_tot = (size_t)desc->batch * (desc->n_assim + 1u);
+        if (gpu_b < desc->batch && mis_b != nil) {
+            if (mis_tot <= 512u) {
+                cpu_mis_ptr = cpu_mis_stack;
+            } else {
+                cpu_mis_heap = (float *)malloc(mis_tot * sizeof(float));
+                if (cpu_mis_heap == NULL) return BM_ERR_MEMORY;
+                cpu_mis_ptr = cpu_mis_heap;
+            }
+        }
+
         pthread_mutex_lock(&ctx->sync_lock);
         esmda_sc_b sb;
         if (!esmda_prep_scratch(ctx->sync_sc, ctx->dev, desc, gpu_b, &sb)) {
             pthread_mutex_unlock(&ctx->sync_lock);
+            free(cpu_mis_heap);
             return BM_ERR_MEMORY;
         }
         id<MTLCommandBuffer> cb = [ctx->queue commandBuffer];
         if (cb == nil) {
             pthread_mutex_unlock(&ctx->sync_lock);
+            free(cpu_mis_heap);
             return BM_ERR_METAL;
         }
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
         if (enc == nil) {
             pthread_mutex_unlock(&ctx->sync_lock);
+            free(cpu_mis_heap);
             return BM_ERR_METAL;
         }
         esmda_encode_core(enc, ctx->cache, &sb, desc, 0u, gpu_b, mi_b, 0u,
@@ -7351,8 +7664,8 @@ bm_status bm_gpu_porous_esmda_f32(
                 is_pm ? (const float *)wg_b.contents : NULL,
                 !is_pm ? (const float *)hm_b.contents : NULL,
                 (float *)mo_b.contents, do_b ? (float *)do_b.contents : NULL,
-                NULL, mis_b ? (float *)mis_b.contents : NULL, gpu_b,
-                desc->batch, nt, info ? &cpu_pr : NULL, info ? &cpu_po : NULL);
+                NULL, cpu_mis_ptr, gpu_b, desc->batch, nt,
+                info ? &cpu_pr : NULL, info ? &cpu_po : NULL);
             cpu_ns = bm_cpu_now_ns() - tc0;
             if (want_ts) {
                 [cb waitUntilCompleted];
@@ -7376,6 +7689,12 @@ bm_status bm_gpu_porous_esmda_f32(
         pthread_mutex_unlock(&ctx->sync_lock);
 
         st = merge_err(st, merge_err(flags_status(gflags), cpu_st));
+        if (st == BM_OK && cpu_mis_ptr != NULL) {
+            const size_t off_m = (size_t)gpu_b * (desc->n_assim + 1u);
+            memcpy((float *)mis_b.contents + off_m, cpu_mis_ptr + off_m,
+                   (mis_tot - off_m) * sizeof(float));
+        }
+        free(cpu_mis_heap);
         if (st != BM_OK) return st;
 
         if (eff == BM_POROUS_HETERO && desc->batch > step) {

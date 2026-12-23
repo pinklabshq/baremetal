@@ -4660,6 +4660,224 @@ static double esmda_mean_misfit(const float *df, const float *d_obs,
     return mis / (double)nd;
 }
 
+typedef struct esmda_batch_ctx {
+    const bm_porous_esmda_desc *d;
+    const float *m_in, *d_obs, *obs_std, *alpha;
+    const uint32_t *well_cell;
+    const float *obs_mat;
+    const float *cw_arr;
+    float *m_out, *d_out, *misfit_out;
+    uint32_t b_lo, b_hi, gemm_t;
+    int want_post;
+    double prior_sum[BM_POOL_MAX_CHUNKS];
+    double post_sum[BM_POOL_MAX_CHUNKS];
+    _Atomic int err;
+} esmda_batch_ctx;
+
+static void esmda_batch_worker(void *vctx, uint32_t ch, uint32_t chunks)
+{
+    esmda_batch_ctx *ec = (esmda_batch_ctx *)vctx;
+    const bm_porous_esmda_desc *d = ec->d;
+    const uint32_t b_cnt = ec->b_hi - ec->b_lo;
+    const uint32_t b0 =
+        ec->b_lo + (uint32_t)(((uint64_t)b_cnt * ch) / chunks);
+    const uint32_t b1 =
+        ec->b_lo + (uint32_t)(((uint64_t)b_cnt * (ch + 1u)) / chunks);
+    if (b0 >= b1) return;
+
+    const uint32_t M = d->n_params, Ne = d->n_ens, Nd = d->n_obs,
+                   Na = d->n_assim;
+    const size_t mn = (size_t)M * Ne;
+    const size_t nd_ne = (size_t)Nd * Ne;
+    const int exact_cov = (d->flags & BM_POROUS_ESMDA_EXACT_COV) != 0u;
+    const int need_full_dm = (exact_cov && M + Nd + 1u < Ne);
+    const uint32_t m_blk = (!need_full_dm && M > 256u) ? 256u : M;
+    const size_t blk_mn = (size_t)m_blk * Ne;
+    const size_t blk_mnd = (size_t)m_blk * Nd;
+
+    size_t tmp_sz = blk_mn > blk_mnd ? blk_mn : blk_mnd;
+    if (nd_ne > tmp_sz) tmp_sz = nd_ne;
+    const size_t ws_floats =
+        blk_mn + tmp_sz + blk_mnd + 6u * nd_ne + (size_t)Nd * Nd;
+    float *ws = (float *)malloc(ws_floats * sizeof(float));
+    if (ws == NULL) {
+        atomic_record_err(&ec->err, BM_ERR_MEMORY);
+        return;
+    }
+    float *dm = ws;
+    float *tmp_c = dm + blk_mn;
+    float *cmd = tmp_c + tmp_sz;
+    float *df = cmd + blk_mnd;
+    float *dd = df + nd_ne;
+    float *ddt = dd + nd_ne;
+    float *eps = ddt + nd_ne;
+    float *y_mat = eps + nd_ne;
+    float *x_mat = y_mat + nd_ne;
+    float *s_mat = x_mat + nd_ne;
+
+    const float inv_nm1 = 1.0f / (float)(Ne - 1u);
+    double sum_prior = 0.0, sum_post = 0.0;
+    bm_status st = BM_OK;
+
+    for (uint32_t b = b0; b < b1; b++) {
+        if (atomic_load_explicit(&ec->err, memory_order_relaxed) != BM_OK) {
+            break;
+        }
+        const float *mb_in = ec->m_in + (size_t)b * mn;
+        float *mb_out = ec->m_out + (size_t)b * mn;
+        const float *obs_b = ec->d_obs + (size_t)b * Nd;
+        const float *std_b = ec->obs_std + (size_t)b * Nd;
+        float *mis_b =
+            ec->misfit_out ? (ec->misfit_out + (size_t)b * (Na + 1u)) : NULL;
+
+        memcpy(mb_out, mb_in, mn * sizeof(float));
+
+        for (uint32_t k = 0u; k < Na; k++) {
+            const float ak = ec->alpha ? ec->alpha[k] : (float)Na;
+            const float sq_ak = sqrtf(ak);
+
+            st = esmda_eval_df(d, mb_out, ec->well_cell, ec->cw_arr,
+                               ec->obs_mat, df, ec->gemm_t, tmp_c);
+            if (st != BM_OK) goto worker_fail;
+
+            const double mk = esmda_mean_misfit(df, obs_b, std_b, Nd, Ne);
+            if (k == 0u) sum_prior += mk;
+            if (mis_b != NULL) mis_b[k] = (float)mk;
+
+            if (need_full_dm) {
+                for (uint32_t i = 0u; i < M; i++) {
+                    const float *mi = mb_out + (size_t)i * Ne;
+                    float *dmi = dm + (size_t)i * Ne;
+                    double sm = 0.0;
+                    for (uint32_t e = 0u; e < Ne; e++) sm += (double)mi[e];
+                    const float mu_i = (float)(sm / (double)Ne);
+                    uint32_t e = 0u;
+                    const float32x4_t vmu = vdupq_n_f32(mu_i);
+                    for (; e + 4u <= Ne; e += 4u) {
+                        vst1q_f32(dmi + e, vsubq_f32(vld1q_f32(mi + e), vmu));
+                    }
+                    for (; e < Ne; e++) dmi[e] = mi[e] - mu_i;
+                }
+            }
+            for (uint32_t j = 0u; j < Nd; j++) {
+                const float *dj = df + (size_t)j * Ne;
+                float *ddj = dd + (size_t)j * Ne;
+                double sm = 0.0;
+                for (uint32_t e = 0u; e < Ne; e++) sm += (double)dj[e];
+                const float mu_j = (float)(sm / (double)Ne);
+                for (uint32_t e = 0u; e < Ne; e++) {
+                    const float v = dj[e] - mu_j;
+                    ddj[e] = v;
+                    ddt[(size_t)e * Nd + j] = v;
+                }
+            }
+
+            const size_t n_quads = (nd_ne + 3u) >> 2u;
+            for (size_t q = 0u; q < n_quads; q++) {
+                float z4[4];
+                philox_normal4(b, k, (uint32_t)q, 0u, d->seed_lo, d->seed_hi,
+                               z4);
+                const size_t base = q << 2u;
+                for (size_t t = 0u; t < 4u && base + t < nd_ne; t++) {
+                    eps[base + t] = z4[t];
+                }
+            }
+            if (exact_cov) {
+                st = esmda_condition_perturb(eps, dm, M, Nd, Ne);
+                if (st != BM_OK) goto worker_fail;
+            }
+
+            for (uint32_t i = 0u; i < Nd; i++) {
+                for (uint32_t j = 0u; j <= i; j++) {
+                    double dot = vec_dot_neon(dd + (size_t)i * Ne,
+                                              dd + (size_t)j * Ne, Ne) *
+                                 (double)inv_nm1;
+                    if (i == j) {
+                        const double sd = (double)std_b[i];
+                        dot += (double)ak * sd * sd;
+                    }
+                    s_mat[(size_t)i * Nd + j] = (float)dot;
+                    s_mat[(size_t)j * Nd + i] = (float)dot;
+                }
+            }
+            st = chol_factor_f32(s_mat, Nd);
+            if (st != BM_OK) goto worker_fail;
+
+            for (uint32_t j = 0u; j < Nd; j++) {
+                const float ob = obs_b[j];
+                const float sc_n = sq_ak * std_b[j];
+                const float *ej = eps + (size_t)j * Ne;
+                const float *dfj = df + (size_t)j * Ne;
+                float *yj = y_mat + (size_t)j * Ne;
+                for (uint32_t e = 0u; e < Ne; e++) {
+                    yj[e] = ob + sc_n * ej[e] - dfj[e];
+                }
+            }
+            chol_solve_f32(s_mat, y_mat, x_mat, Nd, Ne);
+            if (!check_finite_f32(x_mat, nd_ne)) {
+                st = BM_ERR_RANGE;
+                goto worker_fail;
+            }
+
+            // L2-cache-resident row-strip Kalman update: M_out += C_MD * X
+            for (uint32_t r0 = 0u; r0 < M; r0 += m_blk) {
+                const uint32_t mr = (r0 + m_blk <= M) ? m_blk : (M - r0);
+                float *mb_strip = mb_out + (size_t)r0 * Ne;
+                if (!need_full_dm) {
+                    for (uint32_t i = 0u; i < mr; i++) {
+                        const float *mi = mb_strip + (size_t)i * Ne;
+                        float *dmi = dm + (size_t)i * Ne;
+                        float32x4_t vs = vdupq_n_f32(0.0f);
+                        uint32_t e = 0u;
+                        for (; e + 4u <= Ne; e += 4u) {
+                            vs = vaddq_f32(vs, vld1q_f32(mi + e));
+                        }
+                        float sm = vaddvq_f32(vs);
+                        for (; e < Ne; e++) sm += mi[e];
+                        const float mu_i = sm / (float)Ne;
+                        const float32x4_t vmu = vdupq_n_f32(mu_i);
+                        e = 0u;
+                        for (; e + 4u <= Ne; e += 4u) {
+                            vst1q_f32(dmi + e,
+                                      vsubq_f32(vld1q_f32(mi + e), vmu));
+                        }
+                        for (; e < Ne; e++) dmi[e] = mi[e] - mu_i;
+                    }
+                }
+                st = porous_gemm_f32(mr, Nd, Ne, dm, ddt, cmd, inv_nm1, 0.0f,
+                                     ec->gemm_t, tmp_c);
+                if (st != BM_OK) goto worker_fail;
+                st = porous_gemm_f32(mr, Ne, Nd, cmd, x_mat, mb_strip, 1.0f,
+                                     1.0f, ec->gemm_t, tmp_c);
+                if (st != BM_OK) goto worker_fail;
+                if (!check_finite_f32(mb_strip, (size_t)mr * Ne)) {
+                    st = BM_ERR_RANGE;
+                    goto worker_fail;
+                }
+            }
+        }
+
+        if (ec->d_out != NULL || mis_b != NULL || ec->want_post) {
+            float *df_dst = ec->d_out ? (ec->d_out + (size_t)b * nd_ne) : df;
+            st = esmda_eval_df(d, mb_out, ec->well_cell, ec->cw_arr,
+                               ec->obs_mat, df_dst, ec->gemm_t, tmp_c);
+            if (st != BM_OK) goto worker_fail;
+            const double mp = esmda_mean_misfit(df_dst, obs_b, std_b, Nd, Ne);
+            sum_post += mp;
+            if (mis_b != NULL) mis_b[Na] = (float)mp;
+        }
+    }
+
+    ec->prior_sum[ch] = sum_prior;
+    ec->post_sum[ch] = sum_post;
+    free(ws);
+    return;
+
+worker_fail:
+    free(ws);
+    atomic_record_err(&ec->err, st);
+}
+
 HIDDEN bm_status bm_porous_cpu_esmda_range(
     const bm_porous_esmda_desc *d, const float *m_in, const float *d_obs,
     const float *obs_std, const float *alpha, const uint32_t *well_cell,
@@ -4672,12 +4890,7 @@ HIDDEN bm_status bm_porous_cpu_esmda_range(
         b_hi);
     if (st != BM_OK) return st;
 
-    const uint32_t M = d->n_params, Ne = d->n_ens, Nd = d->n_obs,
-                   Na = d->n_assim;
-    const size_t mn = (size_t)M * Ne;
-    const size_t nd_ne = (size_t)Nd * Ne;
-    const size_t m_nd = (size_t)M * Nd;
-
+    const uint32_t Nd = d->n_obs;
     float cw_arr[BM_POROUS_MAX_ESMDA_OBS];
     float r0_arr[BM_POROUS_MAX_ESMDA_OBS];
     if (d->obs_mode == BM_POROUS_ESMDA_PEACEMAN) {
@@ -4695,167 +4908,39 @@ HIDDEN bm_status bm_porous_cpu_esmda_range(
     }
     if (b_lo >= b_hi) return BM_OK;
 
-    // Allocate reusable per-batch workspace:
-    // dm[M*Ne], tmp_c[max(M*Ne, M*Nd, Nd*Ne)], cmd[M*Nd], df[Nd*Ne],
-    // dd[Nd*Ne], ddt[Ne*Nd], eps[Nd*Ne], y[Nd*Ne], x[Nd*Ne], s[Nd*Nd]
-    size_t tmp_sz = mn > m_nd ? mn : m_nd;
-    if (nd_ne > tmp_sz) tmp_sz = nd_ne;
-    const size_t ws_floats =
-        mn + tmp_sz + m_nd + 6u * nd_ne + (size_t)Nd * Nd;
-    float *ws = (float *)malloc(ws_floats * sizeof(float));
-    if (ws == NULL) return BM_ERR_MEMORY;
-    float *dm = ws;
-    float *tmp_c = dm + mn;
-    float *cmd = tmp_c + tmp_sz;
-    float *df = cmd + m_nd;
-    float *dd = df + nd_ne;
-    float *ddt = dd + nd_ne;
-    float *eps = ddt + nd_ne;
-    float *y_mat = eps + nd_ne;
-    float *x_mat = y_mat + nd_ne;
-    float *s_mat = x_mat + nd_ne;
+    const uint32_t b_cnt = b_hi - b_lo;
+    uint32_t chunks = (threads > 1u && b_cnt > 1u)
+                          ? (threads < b_cnt ? threads : b_cnt)
+                          : 1u;
+    if (chunks > BM_POOL_MAX_CHUNKS) chunks = BM_POOL_MAX_CHUNKS;
 
-    const float inv_nm1 = 1.0f / (float)(Ne - 1u);
-    const uint32_t gemm_t = threads > 2u ? 2u : threads;
-    const int exact_cov = (d->flags & BM_POROUS_ESMDA_EXACT_COV) != 0u;
+    esmda_batch_ctx ec;
+    memset(&ec, 0, sizeof ec);
+    ec.d = d;
+    ec.m_in = m_in; ec.d_obs = d_obs; ec.obs_std = obs_std; ec.alpha = alpha;
+    ec.well_cell = well_cell; ec.obs_mat = obs_mat; ec.cw_arr = cw_arr;
+    ec.m_out = m_out; ec.d_out = d_out; ec.misfit_out = misfit_out;
+    ec.b_lo = b_lo; ec.b_hi = b_hi;
+    ec.gemm_t = (chunks > 1u) ? 1u : (threads > 2u ? 2u : threads);
+    ec.want_post = (post_mis_out != NULL);
+    atomic_store_explicit(&ec.err, BM_OK, memory_order_relaxed);
+
+    if (chunks <= 1u) {
+        esmda_batch_worker(&ec, 0u, 1u);
+    } else {
+        bm_pool_run(esmda_batch_worker, &ec, chunks, chunks);
+    }
+    st = (bm_status)atomic_load_explicit(&ec.err, memory_order_relaxed);
+    if (st != BM_OK) return st;
+
     double sum_prior = 0.0, sum_post = 0.0;
-
-    for (uint32_t b = b_lo; b < b_hi; b++) {
-        const float *mb_in = m_in + (size_t)b * mn;
-        float *mb_out = m_out + (size_t)b * mn;
-        const float *obs_b = d_obs + (size_t)b * Nd;
-        const float *std_b = obs_std + (size_t)b * Nd;
-        float *mis_b =
-            misfit_out ? (misfit_out + (size_t)b * (Na + 1u)) : NULL;
-
-        memcpy(mb_out, mb_in, mn * sizeof(float));
-
-        for (uint32_t k = 0u; k < Na; k++) {
-            const float ak = alpha ? alpha[k] : (float)Na;
-            const float sq_ak = sqrtf(ak);
-
-            // 1. Evaluate forward observation operator D_f = H(M)
-            st = esmda_eval_df(d, mb_out, well_cell, cw_arr, obs_mat, df,
-                               gemm_t, tmp_c);
-            if (st != BM_OK) goto esmda_fail;
-
-            const double mk = esmda_mean_misfit(df, obs_b, std_b, Nd, Ne);
-            if (k == 0u) sum_prior += mk;
-            if (mis_b != NULL) mis_b[k] = (float)mk;
-
-            // 2. Compute anomalies dM = M - m_bar and dD = D_f - d_bar, dD^T
-            for (uint32_t i = 0u; i < M; i++) {
-                const float *mi = mb_out + (size_t)i * Ne;
-                float *dmi = dm + (size_t)i * Ne;
-                double sm = 0.0;
-                for (uint32_t e = 0u; e < Ne; e++) sm += (double)mi[e];
-                const float mu_i = (float)(sm / (double)Ne);
-                uint32_t e = 0u;
-                const float32x4_t vmu = vdupq_n_f32(mu_i);
-                for (; e + 4u <= Ne; e += 4u) {
-                    vst1q_f32(dmi + e, vsubq_f32(vld1q_f32(mi + e), vmu));
-                }
-                for (; e < Ne; e++) dmi[e] = mi[e] - mu_i;
-            }
-            for (uint32_t j = 0u; j < Nd; j++) {
-                const float *dj = df + (size_t)j * Ne;
-                float *ddj = dd + (size_t)j * Ne;
-                double sm = 0.0;
-                for (uint32_t e = 0u; e < Ne; e++) sm += (double)dj[e];
-                const float mu_j = (float)(sm / (double)Ne);
-                for (uint32_t e = 0u; e < Ne; e++) {
-                    const float v = dj[e] - mu_j;
-                    ddj[e] = v;
-                    ddt[(size_t)e * Nd + j] = v;
-                }
-            }
-
-            // 3. Generate bit-identical Philox4x32-10 Gaussian perturbations
-            const size_t n_quads = (nd_ne + 3u) >> 2u;
-            for (size_t q = 0u; q < n_quads; q++) {
-                float z4[4];
-                philox_normal4(b, k, (uint32_t)q, 0u, d->seed_lo, d->seed_hi,
-                               z4);
-                const size_t base = q << 2u;
-                for (size_t t = 0u; t < 4u && base + t < nd_ne; t++) {
-                    eps[base + t] = z4[t];
-                }
-            }
-            if (exact_cov) {
-                st = esmda_condition_perturb(eps, dm, M, Nd, Ne);
-                if (st != BM_OK) goto esmda_fail;
-            }
-
-            // 4. Form S = C_DD + alpha_k * C_D and innovation Y
-            for (uint32_t i = 0u; i < Nd; i++) {
-                for (uint32_t j = 0u; j <= i; j++) {
-                    double dot = vec_dot_neon(dd + (size_t)i * Ne,
-                                              dd + (size_t)j * Ne, Ne) *
-                                 (double)inv_nm1;
-                    if (i == j) {
-                        const double sd = (double)std_b[i];
-                        dot += (double)ak * sd * sd;
-                    }
-                    s_mat[(size_t)i * Nd + j] = (float)dot;
-                    s_mat[(size_t)j * Nd + i] = (float)dot;
-                }
-            }
-            st = chol_factor_f32(s_mat, Nd);
-            if (st != BM_OK) goto esmda_fail;
-
-            for (uint32_t j = 0u; j < Nd; j++) {
-                const float ob = obs_b[j];
-                const float sc_n = sq_ak * std_b[j];
-                const float *ej = eps + (size_t)j * Ne;
-                const float *dfj = df + (size_t)j * Ne;
-                float *yj = y_mat + (size_t)j * Ne;
-                for (uint32_t e = 0u; e < Ne; e++) {
-                    yj[e] = ob + sc_n * ej[e] - dfj[e];
-                }
-            }
-            chol_solve_f32(s_mat, y_mat, x_mat, Nd, Ne);
-            if (!check_finite_f32(x_mat, nd_ne)) {
-                st = BM_ERR_RANGE;
-                goto esmda_fail;
-            }
-
-            // 5. C_MD = (1/(Ne-1)) * dM * dD^T, then M_out += C_MD * X
-            st = porous_gemm_f32(M, Nd, Ne, dm, ddt, cmd, inv_nm1, 0.0f, gemm_t,
-                                 tmp_c);
-            if (st != BM_OK) goto esmda_fail;
-            st = porous_gemm_f32(M, Ne, Nd, cmd, x_mat, mb_out, 1.0f, 1.0f,
-                                 gemm_t, tmp_c);
-            if (st != BM_OK) goto esmda_fail;
-            if (!check_finite_f32(mb_out, mn)) {
-                st = BM_ERR_RANGE;
-                goto esmda_fail;
-            }
-        }
-
-        // Final posterior forward evaluation for d_out / misfit_out / info
-        if (d_out != NULL || mis_b != NULL || post_mis_out != NULL) {
-            float *df_dst = d_out ? (d_out + (size_t)b * nd_ne) : df;
-            st = esmda_eval_df(d, mb_out, well_cell, cw_arr, obs_mat, df_dst,
-                               gemm_t, tmp_c);
-            if (st != BM_OK) goto esmda_fail;
-            const double mp = esmda_mean_misfit(df_dst, obs_b, std_b, Nd, Ne);
-            sum_post += mp;
-            if (mis_b != NULL) mis_b[Na] = (float)mp;
-        }
+    for (uint32_t c = 0u; c < chunks; c++) {
+        sum_prior += ec.prior_sum[c];
+        sum_post += ec.post_sum[c];
     }
-
-    free(ws);
-    if (prior_mis_out != NULL) {
-        *prior_mis_out = sum_prior / (double)(b_hi - b_lo);
-    }
-    if (post_mis_out != NULL) {
-        *post_mis_out = sum_post / (double)(b_hi - b_lo);
-    }
+    if (prior_mis_out != NULL) *prior_mis_out = sum_prior / (double)b_cnt;
+    if (post_mis_out != NULL) *post_mis_out = sum_post / (double)b_cnt;
     return BM_OK;
-
-esmda_fail:
-    free(ws);
-    return st;
 }
 
 bm_status bm_cpu_porous_esmda_f32(
