@@ -469,11 +469,102 @@ static NSString *geodyn_metal_source_part1(void)
         "    }\n"
         "}\n"
         "\n"
-        "// ---- Shared Baremetal TG-SRAM 1D Row FFT (N pow2 in 8..2048) + 16x16 Complex Transpose ----\n"
+        "// ---- Shared Baremetal Radix-4/2 Dynamic-TG-SRAM 1D FFT (N pow2 in 4..2048) ----\n"
+        "static inline void fft_1d_tg_bitrev(threadgroup float2 *sm, uint N, uint logN,\n"
+        "                                    uint tid, uint tg_sz) {\n"
+        "    const uint shift = 32u - logN;\n"
+        "    for (uint i = tid; i < N; i += tg_sz) {\n"
+        "        uint j = reverse_bits(i) >> shift;\n"
+        "        if (j > i) {\n"
+        "            float2 tmp = sm[i];\n"
+        "            sm[i] = sm[j];\n"
+        "            sm[j] = tmp;\n"
+        "        }\n"
+        "    }\n"
+        "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "}\n"
+        "\n"
+        "static inline void fft_1d_tg_exec(threadgroup float2 *sm, uint N, uint logN,\n"
+        "                                  uint inv, uint tid, uint tg_sz) {\n"
+        "    const float sgn = inv != 0u ? 1.0f : -1.0f;\n"
+        "    uint s = 0u;\n"
+        "    // Stage 0+1 fused Radix-4 (twiddle-free: w0 = 1, w1 = 1, w2 = sgn*i)\n"
+        "    if (logN >= 2u) {\n"
+        "        const uint qn = N >> 2u;\n"
+        "        for (uint idx = tid; idx < qn; idx += tg_sz) {\n"
+        "            uint u = idx << 2u;\n"
+        "            float2 a0 = sm[u + 0u], a1 = sm[u + 1u], a2 = sm[u + 2u], a3 = sm[u + 3u];\n"
+        "            float2 t0 = a0 + a1, t1 = a0 - a1;\n"
+        "            float2 t2 = a2 + a3, t3 = a2 - a3;\n"
+        "            float2 it3 = float2(-sgn * t3.y, sgn * t3.x);\n"
+        "            sm[u + 0u] = t0 + t2;\n"
+        "            sm[u + 2u] = t0 - t2;\n"
+        "            sm[u + 1u] = t1 + it3;\n"
+        "            sm[u + 3u] = t1 - it3;\n"
+        "        }\n"
+        "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "        s = 2u;\n"
+        "    }\n"
+        "    // Remaining paired Radix-4 stages\n"
+        "    for (; s + 1u < logN; s += 2u) {\n"
+        "        const uint h = 1u << s;\n"
+        "        const uint qn = N >> 2u;\n"
+        "        const float ang_step = sgn * (GEO_TWO_PI / float(h << 2u));\n"
+        "        for (uint idx = tid; idx < qn; idx += tg_sz) {\n"
+        "            uint blk = idx >> s;\n"
+        "            uint k = idx & (h - 1u);\n"
+        "            uint u = (blk << (s + 2u)) + k;\n"
+        "            float ang = ang_step * float(k);\n"
+        "            float w0r;\n"
+        "            float w0i = sincos(ang, w0r);\n"
+        "            float w1r = w0r * w0r - w0i * w0i;\n"
+        "            float w1i = 2.0f * w0r * w0i;\n"
+        "            float w2r = -sgn * w0i;\n"
+        "            float w2i = sgn * w0r;\n"
+        "            float2 a0 = sm[u];\n"
+        "            float2 a1 = sm[u + h];\n"
+        "            float2 a2 = sm[u + (h << 1u)];\n"
+        "            float2 a3 = sm[u + h * 3u];\n"
+        "            float2 b1 = float2(a1.x * w1r - a1.y * w1i, a1.x * w1i + a1.y * w1r);\n"
+        "            float2 b3 = float2(a3.x * w1r - a3.y * w1i, a3.x * w1i + a3.y * w1r);\n"
+        "            float2 t0 = a0 + b1, t1 = a0 - b1;\n"
+        "            float2 t2 = a2 + b3, t3 = a2 - b3;\n"
+        "            float2 c2 = float2(t2.x * w0r - t2.y * w0i, t2.x * w0i + t2.y * w0r);\n"
+        "            float2 c3 = float2(t3.x * w2r - t3.y * w2i, t3.x * w2i + t3.y * w2r);\n"
+        "            sm[u] = t0 + c2;\n"
+        "            sm[u + (h << 1u)] = t0 - c2;\n"
+        "            sm[u + h] = t1 + c3;\n"
+        "            sm[u + h * 3u] = t1 - c3;\n"
+        "        }\n"
+        "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "    }\n"
+        "    // Optional final Radix-2 stage for odd logN\n"
+        "    if (s < logN) {\n"
+        "        const uint half_l = 1u << s;\n"
+        "        const uint len = half_l << 1u;\n"
+        "        const float ang_step = sgn * (GEO_TWO_PI / float(len));\n"
+        "        for (uint idx = tid; idx < (N >> 1u); idx += tg_sz) {\n"
+        "            uint blk = idx >> s;\n"
+        "            uint k = idx & (half_l - 1u);\n"
+        "            uint u = blk * len + k;\n"
+        "            uint v = u + half_l;\n"
+        "            float ang = ang_step * float(k);\n"
+        "            float wr;\n"
+        "            float wi = sincos(ang, wr);\n"
+        "            float2 a = sm[u], b = sm[v];\n"
+        "            float2 t = float2(b.x * wr - b.y * wi, b.x * wi + b.y * wr);\n"
+        "            sm[u] = a + t;\n"
+        "            sm[v] = a - t;\n"
+        "        }\n"
+        "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "    }\n"
+        "}\n"
+        "\n"
         "kernel void k_fft_rows_c32(device const float2 *in_b [[buffer(0)]],\n"
         "                           device float2 *out_b [[buffer(1)]],\n"
         "                           device GeoStat *st [[buffer(2)]],\n"
         "                           constant uint4 &p [[buffer(3)]],\n"
+        "                           threadgroup float2 *sm [[threadgroup(0)]],\n"
         "                           uint tgid [[threadgroup_position_in_grid]],\n"
         "                           uint tid [[thread_index_in_threadgroup]],\n"
         "                           uint tg_sz [[threads_per_threadgroup]]) {\n"
@@ -484,33 +575,13 @@ static NSString *geodyn_metal_source_part1(void)
         "    if (tg_skip != 0u) return;\n"
         "    const uint N = p.x, rows = p.y, inv = p.z, logN = p.w;\n"
         "    if (tgid >= rows) return;\n"
-        "    threadgroup float2 sm[2048];\n"
         "    const uint base = tgid * N;\n"
         "    const uint shift = 32u - logN;\n"
         "    for (uint i = tid; i < N; i += tg_sz) {\n"
-        "        uint j = reverse_bits(i) >> shift;\n"
-        "        sm[j] = in_b[base + i];\n"
+        "        sm[reverse_bits(i) >> shift] = in_b[base + i];\n"
         "    }\n"
         "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
-        "    const float sgn = inv != 0u ? 1.0f : -1.0f;\n"
-        "    for (uint s = 0u; s < logN; s++) {\n"
-        "        uint half_l = 1u << s;\n"
-        "        uint len = half_l << 1u;\n"
-        "        float ang_step = sgn * (GEO_TWO_PI / float(len));\n"
-        "        for (uint idx = tid; idx < (N >> 1u); idx += tg_sz) {\n"
-        "            uint blk = idx >> s;\n"
-        "            uint k = idx & (half_l - 1u);\n"
-        "            uint u = blk * len + k;\n"
-        "            uint v = u + half_l;\n"
-        "            float ang = ang_step * float(k);\n"
-        "            float wr = cos(ang), wi = sin(ang);\n"
-        "            float2 a = sm[u], b = sm[v];\n"
-        "            float2 t = float2(b.x * wr - b.y * wi, b.x * wi + b.y * wr);\n"
-        "            sm[u] = a + t;\n"
-        "            sm[v] = a - t;\n"
-        "        }\n"
-        "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
-        "    }\n"
+        "    fft_1d_tg_exec(sm, N, logN, inv, tid, tg_sz);\n"
         "    float scale = inv != 0u ? (1.0f / float(N)) : 1.0f;\n"
         "    for (uint i = tid; i < N; i += tg_sz) {\n"
         "        out_b[base + i] = sm[i] * scale;\n"
@@ -1673,6 +1744,28 @@ static NSString *geodyn_metal_source_part1(void)
         "            cz += u3i * float3(-z0, -(z1 * cd - z2 * sd), z1 * sd + z2 * cd);\n"
         "        }\n"
         "        bx += z * cx; by += z * cy; bz += z * cz;\n"
+        "    } else {\n"
+        "        float f1 = 0.5f * (1.0f - alpha), f2 = 0.5f * alpha;\n"
+        "        float3 de = float3(0.0f), dq = float3(0.0f);\n"
+        "        if (u1 != 0.0f) {\n"
+        "            float e0 = 0.5f * tt_et - f2 * xi * q * invR3, e1 = -f2 * et * q * invR3, e2 = f1 * invR + f2 * q * q * invR3;\n"
+        "            float q0 = 0.5f * tt_q + f2 * xi * (y11 - q * q * y32), q1 = f2 * (invR - q * q * invR3), q2 = f1 * q * y11 - f2 * q * (2.0f * y11 - q * q * y32);\n"
+        "            de += u1 * float3(e0, e1 * cd - e2 * sd, e1 * sd + e2 * cd);\n"
+        "            dq += u1 * float3(q0, q1 * cd - q2 * sd, q1 * sd + q2 * cd);\n"
+        "        }\n"
+        "        if (u2 != 0.0f) {\n"
+        "            float e0 = -f2 * et * q * invR3, e1 = 0.5f * tt_et + f2 * q * (x11 - et * et * x32), e2 = f1 * et * x11 + f2 * et * q * q * x32;\n"
+        "            float q0 = f2 * (invR - q * q * invR3), q1 = 0.5f * tt_q + f2 * et * (x11 - q * q * x32), q2 = f1 * q * x11 - f2 * q * (2.0f * x11 - q * q * x32);\n"
+        "            de += u2 * float3(e0, e1 * cd - e2 * sd, e1 * sd + e2 * cd);\n"
+        "            dq += u2 * float3(q0, q1 * cd - q2 * sd, q1 * sd + q2 * cd);\n"
+        "        }\n"
+        "        if (u3i != 0.0f) {\n"
+        "            float e0 = -f1 * invR + f2 * q * q * invR3, e1 = -f1 * et * x11 + f2 * et * q * q * x32, e2 = 0.5f * tt_et - f2 * q * (x11 - et * et * x32 - xi * invR3);\n"
+        "            float q0 = -f1 * q * y11 - f2 * q * (2.0f * y11 - q * q * y32), q1 = -f1 * q * x11 - f2 * q * (2.0f * x11 - q * q * x32), q2 = 0.5f * tt_q - f2 * ((et * x11 + xi * y11) - q * q * (et * x32 + xi * y32));\n"
+        "            de += u3i * float3(e0, e1 * cd - e2 * sd, e1 * sd + e2 * cd);\n"
+        "            dq += u3i * float3(q0, q1 * cd - q2 * sd, q1 * sd + q2 * cd);\n"
+        "        }\n"
+        "        bz += 2.0f * (de * sd - dq * cd);\n"
         "    }\n"
         "    gx += sgn * bx; gy += sgn * by; gz += sgn * bz;\n"
         "}\n"
@@ -1731,7 +1824,7 @@ static NSString *geodyn_metal_source_part1(void)
         "                for (int a = 0; a < 2; a++) {\n"
         "                    for (int b = 0; b < 2; b++) {\n"
         "                        float sgn = sgns[a] * sgns[b];\n"
-        "                        if (oz != 0.0f || need_g) {\n"
+        "                        if (oz != 0.0f) {\n"
         "                            gpu_okada_ua(xis[a], er[b], q_r, fp.sd, fp.cd, 1.0f, p.f1, p.f2, fp.u1, fp.u2, fp.u3i, p.soft2, need_g, sgn, val, gx, gy, gz);\n"
         "                            gpu_okada_ua(xis[a], ei[b], q_i, fp.sd, fp.cd, -1.0f, p.f1, p.f2, fp.u1, fp.u2, fp.u3i, p.soft2, need_g, -sgn, val, gx, gy, gz);\n"
         "                        }\n"
@@ -2133,10 +2226,11 @@ static NSString *geodyn_metal_source_part2(void)
         "        float dT = has_d ? (jp < ny ? d_in[jp * nx + i] : 0.0f) : (jp < ny ? p.d_const : 0.0f);\n"
         "        float dv = dC * c02 + (dL + dR) * cx2 + (dB + dT) * cy2 + p.kr;\n"
         "        if (!isfinite(dv) || dv <= 0.0f) { bad = ST_NONFINITE; dv = 1.0f; }\n"
-        "        diag_b[idx] = dv;\n"
+        "        float inv_d = 1.0f / dv;\n"
+        "        diag_b[idx] = inv_d;\n"
         "        w_out[idx] = 0.0f;\n"
         "        float ri = load_in[idx] * inv_qs;\n"
-        "        float zi = ri / dv;\n"
+        "        float zi = ri * inv_d;\n"
         "        r_b[idx] = ri; z_b[idx] = zi; p_b[idx] = zi;\n"
         "        qn2 = df_add(qn2, df_two_prod(ri, ri));\n"
         "        rz = df_add(rz, df_two_prod(ri, zi));\n"
@@ -2184,8 +2278,14 @@ static NSString *geodyn_metal_source_part2(void)
         "    }\n"
         "}\n"
         "\n"
+        "static inline int flex_wrap(int g, int n) {\n"
+        "    if (g < 0) return g + n;\n"
+        "    if (g >= n) { g -= n; if (g >= n) g %= n; }\n"
+        "    return g;\n"
+        "}\n"
+        "\n"
         "// Fused 1-pass 13-point biharmonic operator Ap = lap(D * lap(p)) + kr * p + dot(p, Ap)\n"
-        "// Uses 20x20 TG SRAM for p (2-cell halo) and 18x18 TG SRAM for m = D*lap(p) (1-cell halo): ZERO intermediate DRAM!\n"
+        "// 32x8 threads = 32x16 tile (2 rows/thread): 100% 32-wide coalesced loads, zero modulo, 4x fewer blocks\n"
         "kernel void k_flex_biharm_dot(device const float *p_b [[buffer(0)]],\n"
         "                              device const float *d_in [[buffer(1)]],\n"
         "                              device float *ap_b [[buffer(2)]],\n"
@@ -2204,31 +2304,30 @@ static NSString *geodyn_metal_source_part2(void)
         "    const int nx = int(p.nx), ny = int(p.ny);\n"
         "    const bool has_d = (p.mask & 1u) != 0u;\n"
         "    const bool clamped = (p.mask & 2u) != 0u;\n"
-        "    const int bx = int(tgid.x * 16u), by = int(tgid.y * 16u);\n"
-        "    threadgroup float s_p[20][20];\n"
-        "    threadgroup float s_m[18][18];\n"
-        "    for (uint q = tid; q < 400u; q += 256u) {\n"
-        "        uint sy = q / 20u, sx = q - sy * 20u;\n"
+        "    const int bx = int(tgid.x * 32u), by = int(tgid.y * 16u);\n"
+        "    threadgroup float s_p[20][36];\n"
+        "    threadgroup float s_m[18][34];\n"
+        "    for (uint q = tid; q < 720u; q += 256u) {\n"
+        "        uint sy = q / 36u, sx = q - sy * 36u;\n"
         "        int gx = bx + int(sx) - 2, gy = by + int(sy) - 2;\n"
         "        float v = 0.0f;\n"
         "        if (clamped) {\n"
         "            if (gx >= 0 && gx < nx && gy >= 0 && gy < ny) v = p_b[uint(gy * nx + gx)];\n"
         "        } else {\n"
-        "            int wx = ((gx % nx) + nx) % nx;\n"
-        "            int wy = ((gy % ny) + ny) % ny;\n"
+        "            int wx = flex_wrap(gx, nx), wy = flex_wrap(gy, ny);\n"
         "            v = p_b[uint(wy * nx + wx)];\n"
         "        }\n"
         "        s_p[sy][sx] = v;\n"
         "    }\n"
         "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
-        "    for (uint q = tid; q < 324u; q += 256u) {\n"
-        "        uint sy = q / 18u, sx = q - sy * 18u;\n"
+        "    for (uint q = tid; q < 612u; q += 256u) {\n"
+        "        uint sy = q / 34u, sx = q - sy * 34u;\n"
         "        int gx = bx + int(sx) - 1, gy = by + int(sy) - 1;\n"
         "        float mv = 0.0f;\n"
         "        bool inside = (gx >= 0 && gx < nx && gy >= 0 && gy < ny);\n"
         "        if (!clamped || inside) {\n"
-        "            int wx = clamped ? gx : (((gx % nx) + nx) % nx);\n"
-        "            int wy = clamped ? gy : (((gy % ny) + ny) % ny);\n"
+        "            int wx = clamped ? gx : flex_wrap(gx, nx);\n"
+        "            int wy = clamped ? gy : flex_wrap(gy, ny);\n"
         "            float pc = s_p[sy + 1u][sx + 1u];\n"
         "            float lap = (s_p[sy + 1u][sx] - 2.0f * pc + s_p[sy + 1u][sx + 2u]) * p.idx2 +\n"
         "                        (s_p[sy][sx + 1u] - 2.0f * pc + s_p[sy + 2u][sx + 1u]) * p.idy2;\n"
@@ -2238,16 +2337,22 @@ static NSString *geodyn_metal_source_part2(void)
         "        s_m[sy][sx] = mv;\n"
         "    }\n"
         "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
-        "    int gx = bx + int(ltid.x), gy = by + int(ltid.y);\n"
+        "    int gx = bx + int(ltid.x);\n"
         "    float2 dotv = float2(0.0f);\n"
-        "    if (gx < nx && gy < ny) {\n"
-        "        float mc = s_m[ltid.y + 1u][ltid.x + 1u];\n"
-        "        float lapm = (s_m[ltid.y + 1u][ltid.x] - 2.0f * mc + s_m[ltid.y + 1u][ltid.x + 2u]) * p.idx2 +\n"
-        "                     (s_m[ltid.y][ltid.x + 1u] - 2.0f * mc + s_m[ltid.y + 2u][ltid.x + 1u]) * p.idy2;\n"
-        "        float pc = s_p[ltid.y + 2u][ltid.x + 2u];\n"
-        "        float apv = lapm + p.kr * pc;\n"
-        "        ap_b[uint(gy * nx + gx)] = apv;\n"
-        "        dotv = df_two_prod(pc, apv);\n"
+        "    if (gx < nx) {\n"
+        "        for (uint r = 0u; r < 2u; r++) {\n"
+        "            uint ry = ltid.y + r * 8u;\n"
+        "            int gy = by + int(ry);\n"
+        "            if (gy < ny) {\n"
+        "                float mc = s_m[ry + 1u][ltid.x + 1u];\n"
+        "                float lapm = (s_m[ry + 1u][ltid.x] - 2.0f * mc + s_m[ry + 1u][ltid.x + 2u]) * p.idx2 +\n"
+        "                             (s_m[ry][ltid.x + 1u] - 2.0f * mc + s_m[ry + 2u][ltid.x + 1u]) * p.idy2;\n"
+        "                float pc = s_p[ry + 2u][ltid.x + 2u];\n"
+        "                float apv = lapm + p.kr * pc;\n"
+        "                ap_b[uint(gy * nx + gx)] = apv;\n"
+        "                dotv = df_add(dotv, df_two_prod(pc, apv));\n"
+        "            }\n"
+        "        }\n"
         "    }\n"
         "    threadgroup float2 red[8];\n"
         "    uint slid = tid & 31u, sg = tid >> 5u;\n"
@@ -2270,40 +2375,52 @@ static NSString *geodyn_metal_source_part2(void)
         "                             device GeoStat *st [[buffer(2)]],\n"
         "                             constant uint2 &meta [[buffer(3)]],\n"
         "                             uint tid [[thread_index_in_threadgroup]]) {\n"
-        "    // meta = {n_blks, iter_1based}\n"
-        "    if (simd_broadcast((geo_has_err(st) || fst->converged != 0u) ? 1u : 0u, 0) != 0u) return;\n"
+        "    // meta = {n_blks, iter_1based}, 256 threads\n"
+        "    threadgroup uint tg_skip;\n"
+        "    if (tid == 0u) tg_skip = (geo_has_err(st) || fst->converged != 0u) ? 1u : 0u;\n"
+        "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "    if (tg_skip != 0u) return;\n"
         "    float2 pap = float2(0.0f);\n"
-        "    for (uint i = tid; i < meta.x; i += 32u) pap = df_add(pap, part[i]);\n"
+        "    for (uint i = tid; i < meta.x; i += 256u) pap = df_add(pap, part[i]);\n"
         "    for (uint o = 16u; o > 0u; o >>= 1u) {\n"
         "        pap = df_add(pap, float2(simd_shuffle_down(pap.x, o), simd_shuffle_down(pap.y, o)));\n"
         "    }\n"
-        "    if (tid == 0u) {\n"
-        "        fst->pap = pap;\n"
-        "        float psum = pap.x + pap.y;\n"
-        "        float rzsum = fst->rz.x + fst->rz.y;\n"
-        "        if (!isfinite(psum) || !isfinite(rzsum)) {\n"
-        "            geo_set_st(st, ST_NONFINITE);\n"
-        "            fst->converged = 1u;\n"
-        "            return;\n"
+        "    threadgroup float2 red[8];\n"
+        "    uint slid = tid & 31u, sg = tid >> 5u;\n"
+        "    if (slid == 0u) red[sg] = pap;\n"
+        "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "    if (sg == 0u) {\n"
+        "        float2 v = slid < 8u ? red[slid] : float2(0.0f);\n"
+        "        for (uint o = 4u; o > 0u; o >>= 1u) {\n"
+        "            v = df_add(v, float2(simd_shuffle_down(v.x, o), simd_shuffle_down(v.y, o)));\n"
         "        }\n"
-        "        fst->iters_used = meta.y;\n"
-        "        if (psum <= 0.0f) { fst->alpha = 0.0f; fst->converged = 1u; return; }\n"
-        "        float a = rzsum / psum;\n"
-        "        if (!isfinite(a)) { fst->alpha = 0.0f; fst->converged = 1u; return; }\n"
-        "        fst->alpha = a;\n"
+        "        if (slid == 0u) {\n"
+        "            fst->pap = v;\n"
+        "            float psum = v.x + v.y;\n"
+        "            float rzsum = fst->rz.x + fst->rz.y;\n"
+        "            if (!isfinite(psum) || !isfinite(rzsum)) {\n"
+        "                geo_set_st(st, ST_NONFINITE);\n"
+        "                fst->converged = 1u;\n"
+        "                return;\n"
+        "            }\n"
+        "            fst->iters_used = meta.y;\n"
+        "            if (psum <= 0.0f) { fst->alpha = 0.0f; fst->converged = 1u; return; }\n"
+        "            float a = rzsum / psum;\n"
+        "            if (!isfinite(a)) { fst->alpha = 0.0f; fst->converged = 1u; return; }\n"
+        "            fst->alpha = a;\n"
+        "        }\n"
         "    }\n"
         "}\n"
         "\n"
-        "kernel void k_flex_axpy_dot(device float *w_out [[buffer(0)]],\n"
-        "                            device float *r_b [[buffer(1)]],\n"
-        "                            device float *z_b [[buffer(2)]],\n"
-        "                            device const float *p_b [[buffer(3)]],\n"
-        "                            device const float *ap_b [[buffer(4)]],\n"
-        "                            device const float *diag_b [[buffer(5)]],\n"
-        "                            device float4 *part [[buffer(6)]],\n"
-        "                            device const GeoFlexSt *fst [[buffer(7)]],\n"
-        "                            device GeoStat *st [[buffer(8)]],\n"
-        "                            constant uint &n [[buffer(9)]],\n"
+        "// Updates r = r - alpha*Ap, z = r * inv_diag, dots (r, z) and (r, r) with float4 coalescing\n"
+        "kernel void k_flex_axpy_dot(device float *r_b [[buffer(0)]],\n"
+        "                            device float *z_b [[buffer(1)]],\n"
+        "                            device const float *ap_b [[buffer(2)]],\n"
+        "                            device const float *invd_b [[buffer(3)]],\n"
+        "                            device float4 *part [[buffer(4)]],\n"
+        "                            device const GeoFlexSt *fst [[buffer(5)]],\n"
+        "                            device GeoStat *st [[buffer(6)]],\n"
+        "                            constant uint &n [[buffer(7)]],\n"
         "                            uint tgid [[threadgroup_position_in_grid]],\n"
         "                            uint tid [[thread_index_in_threadgroup]],\n"
         "                            uint gsz [[threads_per_grid]]) {\n"
@@ -2313,14 +2430,30 @@ static NSString *geodyn_metal_source_part2(void)
         "    if (tg_skip != 0u) return;\n"
         "    const float a = fst->alpha;\n"
         "    float2 rz_new = float2(0.0f), rr = float2(0.0f);\n"
-        "    for (uint i = tgid * 256u + tid; i < n; i += gsz) {\n"
-        "        w_out[i] += a * p_b[i];\n"
-        "        float ri = r_b[i] - a * ap_b[i];\n"
-        "        r_b[i] = ri;\n"
-        "        float zi = ri / diag_b[i];\n"
-        "        z_b[i] = zi;\n"
-        "        rz_new = df_add(rz_new, df_two_prod(ri, zi));\n"
-        "        rr = df_add(rr, df_two_prod(ri, ri));\n"
+        "    if ((n & 3u) == 0u) {\n"
+        "        const uint n4 = n >> 2u;\n"
+        "        device float4 *r4 = (device float4 *)r_b;\n"
+        "        device float4 *z4 = (device float4 *)z_b;\n"
+        "        device const float4 *ap4 = (device const float4 *)ap_b;\n"
+        "        device const float4 *id4 = (device const float4 *)invd_b;\n"
+        "        for (uint i = tgid * 256u + tid; i < n4; i += gsz) {\n"
+        "            float4 ri = r4[i] - a * ap4[i];\n"
+        "            float4 zi = ri * id4[i];\n"
+        "            r4[i] = ri;\n"
+        "            z4[i] = zi;\n"
+        "            float4 p_rz = ri * zi;\n"
+        "            float4 p_rr = ri * ri;\n"
+        "            rz_new = df_add(rz_new, float2((p_rz.x + p_rz.y) + (p_rz.z + p_rz.w), 0.0f));\n"
+        "            rr = df_add(rr, float2((p_rr.x + p_rr.y) + (p_rr.z + p_rr.w), 0.0f));\n"
+        "        }\n"
+        "    } else {\n"
+        "        for (uint i = tgid * 256u + tid; i < n; i += gsz) {\n"
+        "            float ri = r_b[i] - a * ap_b[i];\n"
+        "            float zi = ri * invd_b[i];\n"
+        "            r_b[i] = ri; z_b[i] = zi;\n"
+        "            rz_new = df_add(rz_new, df_two_prod(ri, zi));\n"
+        "            rr = df_add(rr, df_two_prod(ri, ri));\n"
+        "        }\n"
         "    }\n"
         "    threadgroup float4 red[8];\n"
         "    uint slid = tid & 31u, sg = tid >> 5u;\n"
@@ -2347,9 +2480,12 @@ static NSString *geodyn_metal_source_part2(void)
         "                            constant GeoFlexP &p [[buffer(3)]],\n"
         "                            constant uint &n_blks [[buffer(4)]],\n"
         "                            uint tid [[thread_index_in_threadgroup]]) {\n"
-        "    if (simd_broadcast((geo_has_err(st) || fst->converged != 0u) ? 1u : 0u, 0) != 0u) return;\n"
+        "    threadgroup uint tg_skip;\n"
+        "    if (tid == 0u) tg_skip = (geo_has_err(st) || fst->converged != 0u) ? 1u : 0u;\n"
+        "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "    if (tg_skip != 0u) return;\n"
         "    float2 rz_new = float2(0.0f), rr = float2(0.0f);\n"
-        "    for (uint i = tid; i < n_blks; i += 32u) {\n"
+        "    for (uint i = tid; i < n_blks; i += 256u) {\n"
         "        float4 v = part[i];\n"
         "        rz_new = df_add(rz_new, v.xy);\n"
         "        rr = df_add(rr, v.zw);\n"
@@ -2358,32 +2494,63 @@ static NSString *geodyn_metal_source_part2(void)
         "        rz_new = df_add(rz_new, float2(simd_shuffle_down(rz_new.x, o), simd_shuffle_down(rz_new.y, o)));\n"
         "        rr = df_add(rr, float2(simd_shuffle_down(rr.x, o), simd_shuffle_down(rr.y, o)));\n"
         "    }\n"
-        "    if (tid == 0u) {\n"
-        "        float rrs = rr.x + rr.y;\n"
-        "        float qn2s = fst->q_norm2.x + fst->q_norm2.y;\n"
-        "        float rzs = fst->rz.x + fst->rz.y;\n"
-        "        float rzn = rz_new.x + rz_new.y;\n"
-        "        fst->rel_res = sqrt(max(rrs, 0.0f) / (qn2s + 1.0e-30f));\n"
-        "        bool fixed_it = (p.mask & 4u) != 0u;\n"
-        "        if ((!fixed_it && rrs <= p.tol * p.tol * qn2s) || rzs <= 0.0f) {\n"
-        "            fst->beta = 0.0f;\n"
-        "            fst->converged = 1u;\n"
-        "        } else {\n"
-        "            float b = rzn / rzs;\n"
-        "            if (!isfinite(b)) { fst->beta = 0.0f; fst->converged = 1u; }\n"
-        "            else { fst->beta = b; fst->rz = rz_new; }\n"
+        "    threadgroup float4 red[8];\n"
+        "    uint slid = tid & 31u, sg = tid >> 5u;\n"
+        "    if (slid == 0u) red[sg] = float4(rz_new, rr);\n"
+        "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "    if (sg == 0u) {\n"
+        "        float4 v = slid < 8u ? red[slid] : float4(0.0f);\n"
+        "        float2 va = v.xy, vb = v.zw;\n"
+        "        for (uint o = 4u; o > 0u; o >>= 1u) {\n"
+        "            va = df_add(va, float2(simd_shuffle_down(va.x, o), simd_shuffle_down(va.y, o)));\n"
+        "            vb = df_add(vb, float2(simd_shuffle_down(vb.x, o), simd_shuffle_down(vb.y, o)));\n"
+        "        }\n"
+        "        if (slid == 0u) {\n"
+        "            float rrs = vb.x + vb.y;\n"
+        "            float qn2s = fst->q_norm2.x + fst->q_norm2.y;\n"
+        "            float rzs = fst->rz.x + fst->rz.y;\n"
+        "            float rzn = va.x + va.y;\n"
+        "            fst->rel_res = sqrt(max(rrs, 0.0f) / (qn2s + 1.0e-30f));\n"
+        "            bool fixed_it = (p.mask & 4u) != 0u;\n"
+        "            if ((!fixed_it && rrs <= p.tol * p.tol * qn2s) || rzs <= 0.0f) {\n"
+        "                fst->beta = 0.0f;\n"
+        "                fst->converged = 1u;\n"
+        "            } else {\n"
+        "                float b = rzn / rzs;\n"
+        "                if (!isfinite(b)) { fst->beta = 0.0f; fst->converged = 1u; }\n"
+        "                else { fst->beta = b; fst->rz = va; }\n"
+        "            }\n"
         "        }\n"
         "    }\n"
         "}\n"
         "\n"
-        "kernel void k_flex_p_upd(device const float *z_b [[buffer(0)]],\n"
-        "                         device float *p_b [[buffer(1)]],\n"
-        "                         device const GeoFlexSt *fst [[buffer(2)]],\n"
-        "                         device GeoStat *st [[buffer(3)]],\n"
-        "                         constant uint &n [[buffer(4)]],\n"
+        "// Fused w = w + alpha*p and (when active) p = z + beta*p: reads p only ONCE per iter!\n"
+        "kernel void k_flex_p_upd(device float *w_out [[buffer(0)]],\n"
+        "                         device const float *z_b [[buffer(1)]],\n"
+        "                         device float *p_b [[buffer(2)]],\n"
+        "                         device const GeoFlexSt *fst [[buffer(3)]],\n"
+        "                         device GeoStat *st [[buffer(4)]],\n"
+        "                         constant uint4 &meta [[buffer(5)]],\n"
         "                         uint gid [[thread_position_in_grid]]) {\n"
-        "    if (gid < n && !geo_has_err(st) && fst->converged == 0u) {\n"
-        "        p_b[gid] = z_b[gid] + fst->beta * p_b[gid];\n"
+        "    // meta = {n, iter_1based, want_p_upd, w_aligned16}\n"
+        "    if (geo_has_err(st) || fst->iters_used != meta.y) return;\n"
+        "    const float a = fst->alpha;\n"
+        "    const bool upd_p = (meta.z != 0u && fst->converged == 0u);\n"
+        "    const float b = fst->beta;\n"
+        "    if (meta.w != 0u && (meta.x & 3u) == 0u) {\n"
+        "        uint n4 = meta.x >> 2u;\n"
+        "        if (gid >= n4) return;\n"
+        "        device float4 *w4 = (device float4 *)w_out;\n"
+        "        device const float4 *z4 = (device const float4 *)z_b;\n"
+        "        device float4 *p4 = (device float4 *)p_b;\n"
+        "        float4 pv = p4[gid];\n"
+        "        w4[gid] += a * pv;\n"
+        "        if (upd_p) p4[gid] = z4[gid] + b * pv;\n"
+        "    } else {\n"
+        "        if (gid >= meta.x) return;\n"
+        "        float pv = p_b[gid];\n"
+        "        w_out[gid] += a * pv;\n"
+        "        if (upd_p) p_b[gid] = z_b[gid] + b * pv;\n"
         "    }\n"
         "}\n"
         "\n"
@@ -3049,15 +3216,22 @@ static NSString *geodyn_metal_source_part2(void)
         "    }\n"
         "    float V = V_init, th = th_init, slip = 0.0f;\n"
         "    float z_cur = valid ? log(V_init / V0) : 0.0f;\n"
+        "    float base_mu = mu0 + a * z_cur;\n"
+        "    float v0_dc = valid ? (V0 / Dc) : 1.0f;\n"
+        "    float x_th = valid ? ((V_init * dt) / Dc) : 0.0f;\n"
+        "    float et_dec = x_th > 80.0f ? 0.0f : exp(-x_th);\n"
+        "    float th_add = dt * gpu_phi1_neg(x_th);\n"
         "    float sig_cur = sig0, mu_cur = mu0, tau_pk = fabs(sig0), vel_pk = V_init;\n"
         "    bool ok_b = valid;\n"
-        "    threadgroup float stg_s[2][32][17];\n"
-        "    threadgroup float stg_m[2][32][17];\n"
-        "    threadgroup float stg_v[2][32][17];\n"
+        "    // 64 threads/TG (2 simdgroups) with 16-step single-array TG-SRAM (4.3 KiB) + float4 bursts\n"
+        "    threadgroup float stg[2][32][17];\n"
         "    const uint slid = tid & 31u, sg = tid >> 5u;\n"
         "    const uint sg_b0 = p.b0 + tgid * 64u + sg * 32u;\n"
+        "    const bool use_f4 = ((p.mask & 16u) != 0u) && ((nt & 3u) == 0u);\n"
+        "    const uint nt4 = nt >> 2u;\n"
         "    for (uint t0 = 0u; t0 < nt; t0 += 16u) {\n"
         "        uint chunk = min(16u, nt - t0);\n"
+        "        float s_reg[16], m_reg[16], v_reg[16];\n"
         "        for (uint k = 0u; k < chunk; k++) {\n"
         "            uint t = t0 + k;\n"
         "            if (ok_b) {\n"
@@ -3077,10 +3251,10 @@ static NSString *geodyn_metal_source_part2(void)
         "                    eps_tot += ed * dt;\n"
         "                }\n"
         "                if (k_spr == 0.0f) {\n"
-        "                    float dummy = 0.0f;\n"
-        "                    th = gpu_rs_theta(th, V_init, Dc, dt, slip_law, dummy);\n"
+        "                    if (!slip_law) th = th * et_dec + th_add;\n"
+        "                    else { float dummy = 0.0f; th = gpu_rs_theta(th, V_init, Dc, dt, true, dummy); }\n"
         "                    V = V_init; slip += V * dt;\n"
-        "                    mu_cur = mu0 + a * z_cur + bp * log(max((V0 * th) / Dc, 1.0e-30f));\n"
+        "                    mu_cur = base_mu + bp * log(max(v0_dc * th, 1.0e-30f));\n"
         "                } else {\n"
         "                    float h1 = gamma * dt, h2 = (1.0f - gamma) * dt;\n"
         "                    float t_base = float(t) * dt;\n"
@@ -3106,20 +3280,59 @@ static NSString *geodyn_metal_source_part2(void)
         "                    if (V > vel_pk) vel_pk = V;\n"
         "                }\n"
         "            }\n"
-        "            stg_s[sg][slid][k] = sig_cur;\n"
-        "            stg_m[sg][slid][k] = mu_cur;\n"
-        "            if (has_vel) stg_v[sg][slid][k] = V;\n"
+        "            s_reg[k] = sig_cur; m_reg[k] = mu_cur; if (has_vel) v_reg[k] = V;\n"
         "        }\n"
-        "        simdgroup_barrier(mem_flags::mem_threadgroup);\n"
-        "        uint sub_p = slid >> 4u, sub_k = slid & 15u;\n"
-        "        for (uint r = 0u; r < 16u; r++) {\n"
-        "            uint lp = r * 2u + sub_p;\n"
-        "            uint gb = sg_b0 + lp;\n"
-        "            if (gb < p.b1 && sub_k < chunk) {\n"
-        "                uint dst_i = gb * nt + t0 + sub_k;\n"
-        "                stress_out[dst_i] = stg_s[sg][lp][sub_k];\n"
-        "                mu_out[dst_i] = stg_m[sg][lp][sub_k];\n"
-        "                if (has_vel) vel_out[dst_i] = stg_v[sg][lp][sub_k];\n"
+        "        if (use_f4 && chunk == 16u) {\n"
+        "            uint sp = slid >> 2u, sk = (slid & 3u) << 2u;\n"
+        "            uint t04 = t0 >> 2u;\n"
+        "            device float4 *s4 = (device float4 *)stress_out;\n"
+        "            device float4 *m4 = (device float4 *)mu_out;\n"
+        "            for (uint k = 0u; k < 16u; k++) stg[sg][slid][k] = s_reg[k];\n"
+        "            simdgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "            for (uint r = 0u; r < 4u; r++) {\n"
+        "                uint lp = r * 8u + sp, gb = sg_b0 + lp;\n"
+        "                if (gb < p.b1) s4[gb * nt4 + t04 + (slid & 3u)] = float4(stg[sg][lp][sk], stg[sg][lp][sk+1u], stg[sg][lp][sk+2u], stg[sg][lp][sk+3u]);\n"
+        "            }\n"
+        "            simdgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "            for (uint k = 0u; k < 16u; k++) stg[sg][slid][k] = m_reg[k];\n"
+        "            simdgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "            for (uint r = 0u; r < 4u; r++) {\n"
+        "                uint lp = r * 8u + sp, gb = sg_b0 + lp;\n"
+        "                if (gb < p.b1) m4[gb * nt4 + t04 + (slid & 3u)] = float4(stg[sg][lp][sk], stg[sg][lp][sk+1u], stg[sg][lp][sk+2u], stg[sg][lp][sk+3u]);\n"
+        "            }\n"
+        "            if (has_vel) {\n"
+        "                device float4 *v4 = (device float4 *)vel_out;\n"
+        "                simdgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "                for (uint k = 0u; k < 16u; k++) stg[sg][slid][k] = v_reg[k];\n"
+        "                simdgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "                for (uint r = 0u; r < 4u; r++) {\n"
+        "                    uint lp = r * 8u + sp, gb = sg_b0 + lp;\n"
+        "                    if (gb < p.b1) v4[gb * nt4 + t04 + (slid & 3u)] = float4(stg[sg][lp][sk], stg[sg][lp][sk+1u], stg[sg][lp][sk+2u], stg[sg][lp][sk+3u]);\n"
+        "                }\n"
+        "            }\n"
+        "        } else {\n"
+        "            uint sub_p = slid >> 4u, sub_k = slid & 15u;\n"
+        "            for (uint k = 0u; k < chunk; k++) stg[sg][slid][k] = s_reg[k];\n"
+        "            simdgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "            for (uint r = 0u; r < 16u; r++) {\n"
+        "                uint lp = r * 2u + sub_p, gb = sg_b0 + lp;\n"
+        "                if (gb < p.b1 && sub_k < chunk) stress_out[gb * nt + t0 + sub_k] = stg[sg][lp][sub_k];\n"
+        "            }\n"
+        "            simdgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "            for (uint k = 0u; k < chunk; k++) stg[sg][slid][k] = m_reg[k];\n"
+        "            simdgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "            for (uint r = 0u; r < 16u; r++) {\n"
+        "                uint lp = r * 2u + sub_p, gb = sg_b0 + lp;\n"
+        "                if (gb < p.b1 && sub_k < chunk) mu_out[gb * nt + t0 + sub_k] = stg[sg][lp][sub_k];\n"
+        "            }\n"
+        "            if (has_vel) {\n"
+        "                simdgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "                for (uint k = 0u; k < chunk; k++) stg[sg][slid][k] = v_reg[k];\n"
+        "                simdgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "                for (uint r = 0u; r < 16u; r++) {\n"
+        "                    uint lp = r * 2u + sub_p, gb = sg_b0 + lp;\n"
+        "                    if (gb < p.b1 && sub_k < chunk) vel_out[gb * nt + t0 + sub_k] = stg[sg][lp][sub_k];\n"
+        "                }\n"
         "            }\n"
         "        }\n"
         "        simdgroup_barrier(mem_flags::mem_threadgroup);\n"
@@ -3154,11 +3367,11 @@ static NSString *geodyn_metal_source_part2(void)
         "    }\n"
         "}\n"
         "\n"
-        "// ---- PILLAR 6: Spectral GIA & Viscoelastic Sea-Level Equation ----\n"
+        "// ---- PILLAR 6: 5-Pass Fused R2C Radix-4 Spectral GIA & Viscoelastic SLE ----\n"
         "kernel void k_gia_val_oc(device const float *ice_in [[buffer(0)]],\n"
         "                         device const float *iscale_in [[buffer(1)]],\n"
         "                         device const float *oc_in [[buffer(2)]],\n"
-        "                         device float2 *oc_part [[buffer(3)]],\n"
+        "                         device float4 *oc_part [[buffer(3)]],\n"
         "                         device GeoStat *st [[buffer(4)]],\n"
         "                         constant GeoGiaP &p [[buffer(5)]],\n"
         "                         uint tgid [[threadgroup_position_in_grid]],\n"
@@ -3170,8 +3383,11 @@ static NSString *geodyn_metal_source_part2(void)
         "    const bool has_oc = (p.mask & 4u) != 0u;\n"
         "    const uint n_ice = tv ? (p.nt * n) : n;\n"
         "    uint fl = 0u;\n"
+        "    float2 isum = float2(0.0f);\n"
         "    for (uint i = tgid * 256u + tid; i < n_ice; i += gsz) {\n"
-        "        if (!isfinite(ice_in[i])) fl |= ST_NONFINITE;\n"
+        "        float iv = ice_in[i];\n"
+        "        if (!isfinite(iv)) fl |= ST_NONFINITE;\n"
+        "        else if (!tv && !has_sc) isum = df_add(isum, float2(iv, 0.0f));\n"
         "    }\n"
         "    if (has_sc) {\n"
         "        for (uint i = tgid * 256u + tid; i < p.nt; i += gsz) {\n"
@@ -3188,122 +3404,131 @@ static NSString *geodyn_metal_source_part2(void)
         "        }\n"
         "    }\n"
         "    if (fl != 0u) geo_set_st(st, fl);\n"
-        "    threadgroup float2 red[8];\n"
+        "    threadgroup float4 red[8];\n"
         "    uint slid = tid & 31u, sg = tid >> 5u;\n"
-        "    for (uint o = 16u; o > 0u; o >>= 1u) ocs = df_add(ocs, float2(simd_shuffle_down(ocs.x, o), simd_shuffle_down(ocs.y, o)));\n"
-        "    if (slid == 0u) red[sg] = ocs;\n"
+        "    for (uint o = 16u; o > 0u; o >>= 1u) {\n"
+        "        ocs = df_add(ocs, float2(simd_shuffle_down(ocs.x, o), simd_shuffle_down(ocs.y, o)));\n"
+        "        isum = df_add(isum, float2(simd_shuffle_down(isum.x, o), simd_shuffle_down(isum.y, o)));\n"
+        "    }\n"
+        "    if (slid == 0u) red[sg] = float4(ocs, isum);\n"
         "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
         "    if (sg == 0u) {\n"
-        "        float2 v = slid < 8u ? red[slid] : float2(0.0f);\n"
-        "        for (uint o = 4u; o > 0u; o >>= 1u) v = df_add(v, float2(simd_shuffle_down(v.x, o), simd_shuffle_down(v.y, o)));\n"
-        "        if (slid == 0u) oc_part[tgid] = v;\n"
+        "        float4 v = slid < 8u ? red[slid] : float4(0.0f);\n"
+        "        float2 a = v.xy, b = v.zw;\n"
+        "        for (uint o = 4u; o > 0u; o >>= 1u) {\n"
+        "            a = df_add(a, float2(simd_shuffle_down(a.x, o), simd_shuffle_down(a.y, o)));\n"
+        "            b = df_add(b, float2(simd_shuffle_down(b.x, o), simd_shuffle_down(b.y, o)));\n"
+        "        }\n"
+        "        if (slid == 0u) oc_part[tgid] = float4(a, b);\n"
         "    }\n"
         "}\n"
         "\n"
-        "kernel void k_gia_oc_fin(device const float2 *oc_part [[buffer(0)]],\n"
+        "kernel void k_gia_oc_fin(device const float4 *oc_part [[buffer(0)]],\n"
         "                         device GeoGiaRed *gred [[buffer(1)]],\n"
         "                         device GeoStat *st [[buffer(2)]],\n"
         "                         constant uint &n_blks [[buffer(3)]],\n"
         "                         uint tid [[thread_index_in_threadgroup]]) {\n"
         "    if (simd_broadcast(geo_has_err(st) ? 1u : 0u, 0) != 0u) return;\n"
-        "    float2 s = float2(0.0f);\n"
-        "    for (uint i = tid; i < n_blks; i += 32u) s = df_add(s, oc_part[i]);\n"
-        "    for (uint o = 16u; o > 0u; o >>= 1u) s = df_add(s, float2(simd_shuffle_down(s.x, o), simd_shuffle_down(s.y, o)));\n"
+        "    float2 s = float2(0.0f), isum = float2(0.0f);\n"
+        "    for (uint i = tid; i < n_blks; i += 32u) {\n"
+        "        float4 v = oc_part[i];\n"
+        "        s = df_add(s, v.xy);\n"
+        "        isum = df_add(isum, v.zw);\n"
+        "    }\n"
+        "    for (uint o = 16u; o > 0u; o >>= 1u) {\n"
+        "        s = df_add(s, float2(simd_shuffle_down(s.x, o), simd_shuffle_down(s.y, o)));\n"
+        "        isum = df_add(isum, float2(simd_shuffle_down(isum.x, o), simd_shuffle_down(isum.y, o)));\n"
+        "    }\n"
         "    if (tid == 0u) {\n"
         "        gred->ocean_area = s;\n"
-        "        gred->ice_sum = float2(0.0f);\n"
+        "        gred->ice_sum = isum;\n"
         "        gred->oc_int = float2(0.0f);\n"
         "        gred->wtr_sum = float2(0.0f);\n"
         "        gred->c_eust = 0.0f;\n"
         "    }\n"
         "}\n"
         "\n"
-        "// Precomputes 8-float spectral table in transposed [nx][ny] layout (gid.x = ky, gid.y = kx)\n"
-        "kernel void k_gia_precompute(device float *spec_tbl [[buffer(0)]],\n"
-        "                             device float2 *m1 [[buffer(1)]],\n"
-        "                             device float2 *m2 [[buffer(2)]],\n"
-        "                             device float *rsl_out [[buffer(3)]],\n"
-        "                             device GeoStat *st [[buffer(4)]],\n"
-        "                             constant GeoGiaP &p [[buffer(5)]],\n"
-        "                             uint2 gid [[thread_position_in_grid]]) {\n"
-        "    if (geo_has_err(st)) return;\n"
-        "    if (gid.x >= p.ny || gid.y >= p.nx) return;\n"
-        "    uint idx = gid.y * p.ny + gid.x;\n"
-        "    m1[idx] = float2(0.0f);\n"
-        "    if ((p.mask & 8u) != 0u) m2[idx] = float2(0.0f);\n"
-        "    rsl_out[idx] = 0.0f;\n"
-        "    uint tb = idx * 8u;\n"
-        "    if (gid.x == 0u && gid.y == 0u) {\n"
-        "        for (uint q = 0u; q < 8u; q++) spec_tbl[tb + q] = 0.0f;\n"
-        "        return;\n"
-        "    }\n"
-        "    int kx_i = (gid.y <= p.nx / 2u) ? int(gid.y) : int(gid.y) - int(p.nx);\n"
-        "    int ky_i = (gid.x <= p.ny / 2u) ? int(gid.x) : int(gid.x) - int(p.ny);\n"
-        "    float kx = float(kx_i) * p.dkx, ky = float(ky_i) * p.dky;\n"
-        "    float k2 = kx * kx + ky * ky, kmag = sqrt(k2);\n"
-        "    float deff = p.rho_m * p.grav + p.rig_d * (k2 * k2);\n"
-        "    float g_deff = p.grav / deff;\n"
-        "    bool unif_tau = (p.mask & 16u) != 0u;\n"
-        "    bool two_m = (p.mask & 8u) != 0u;\n"
-        "    float tau1 = unif_tau ? p.tau_c : ((2.0f * p.eta1 * kmag) / deff);\n"
-        "    float x1 = tau1 > 0.0f ? (p.dt / tau1) : 100.0f;\n"
-        "    float e1 = x1 > 80.0f ? 0.0f : exp(-x1);\n"
-        "    float om1 = gpu_one_minus_exp_neg(x1);\n"
-        "    float e2 = 0.0f, om2 = 0.0f;\n"
-        "    if (two_m) {\n"
-        "        float tau2 = unif_tau ? p.tau_c : ((2.0f * p.eta2 * kmag) / deff);\n"
-        "        float x2 = tau2 > 0.0f ? (p.dt / tau2) : 100.0f;\n"
-        "        e2 = x2 > 80.0f ? 0.0f : exp(-x2);\n"
-        "        om2 = gpu_one_minus_exp_neg(x2);\n"
-        "    }\n"
-        "    spec_tbl[tb+0u] = g_deff;\n"
-        "    spec_tbl[tb+1u] = e1;\n"
-        "    spec_tbl[tb+2u] = -p.w1 * g_deff * om1;\n"
-        "    spec_tbl[tb+3u] = e2;\n"
-        "    spec_tbl[tb+4u] = -p.w2 * g_deff * om2;\n"
-        "    spec_tbl[tb+5u] = -p.h_el * g_deff;\n"
-        "    spec_tbl[tb+6u] = p.geoid_c / kmag;\n"
-        "    spec_tbl[tb+7u] = kmag;\n"
-        "}\n"
-        "\n"
-        "kernel void k_gia_build_load(device const float *ice_in [[buffer(0)]],\n"
-        "                             device const float *iscale_in [[buffer(1)]],\n"
-        "                             device const float *oc_in [[buffer(2)]],\n"
-        "                             device const float *rsl_out [[buffer(3)]],\n"
-        "                             device float2 *cpx [[buffer(4)]],\n"
-        "                             device float2 *ice_part [[buffer(5)]],\n"
-        "                             device GeoStat *st [[buffer(6)]],\n"
-        "                             constant GeoGiaP &p [[buffer(7)]],\n"
-        "                             uint tgid [[threadgroup_position_in_grid]],\n"
-        "                             uint tid [[thread_index_in_threadgroup]],\n"
-        "                             uint gsz [[threads_per_grid]]) {\n"
+        "// Fused Build-Load + R2C Half-Length Radix-4 Row-FFT -> half_cpx1[ny][nx/2 + 1]\n"
+        "kernel void k_gia_fft_fwd_rows(device const float *ice_in [[buffer(0)]],\n"
+        "                               device const float *iscale_in [[buffer(1)]],\n"
+        "                               device const float *oc_in [[buffer(2)]],\n"
+        "                               device const float *diff_in [[buffer(3)]],\n"
+        "                               device const GeoGiaRed *gred [[buffer(4)]],\n"
+        "                               device float2 *half_cpx1 [[buffer(5)]],\n"
+        "                               device float2 *ice_part [[buffer(6)]],\n"
+        "                               device GeoStat *st [[buffer(7)]],\n"
+        "                               constant GeoGiaP &p [[buffer(8)]],\n"
+        "                               constant uint &logM [[buffer(9)]],\n"
+        "                               threadgroup float2 *sm [[threadgroup(0)]],\n"
+        "                               uint tgid [[threadgroup_position_in_grid]],\n"
+        "                               uint tid [[thread_index_in_threadgroup]],\n"
+        "                               uint tg_sz [[threads_per_threadgroup]]) {\n"
         "    threadgroup uint tg_skip;\n"
         "    if (tid == 0u) tg_skip = geo_has_err(st) ? 1u : 0u;\n"
         "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
         "    if (tg_skip != 0u) return;\n"
-        "    const uint n = p.nx * p.ny;\n"
+        "    const uint nx = p.nx, ny = p.ny;\n"
+        "    if (tgid >= ny) return;\n"
+        "    const uint M = nx >> 1u;\n"
+        "    const uint row = tgid * nx;\n"
         "    const bool tv = (p.mask & 1u) != 0u;\n"
         "    const bool has_sc = (p.mask & 2u) != 0u;\n"
         "    const bool has_oc = (p.mask & 4u) != 0u;\n"
-        "    const uint ice_off = tv ? (p.step * n) : 0u;\n"
+        "    const bool first_ever = (p.step == 0u && p.sle == 0u);\n"
+        "    const uint ice_off = tv ? (p.step * (nx * ny)) : 0u;\n"
         "    const float isc = (!tv && has_sc) ? iscale_in[p.step] : 1.0f;\n"
+        "    const float oa = gred->ocean_area.x + gred->ocean_area.y;\n"
+        "    const bool use_rsl = (!first_ever && has_oc && oa > 0.0f);\n"
+        "    const float cf = gred->c_eust;\n"
+        "    const bool need_ice = (p.sle == 0u && (tv || has_sc));\n"
+        "    const uint shiftM = 32u - logM;\n"
         "    float2 isum = float2(0.0f);\n"
-        "    for (uint i = tgid * 256u + tid; i < n; i += gsz) {\n"
-        "        float iv = ice_in[ice_off + i] * isc;\n"
-        "        float oc = has_oc ? oc_in[i] : 0.0f;\n"
-        "        cpx[i] = float2(p.rho_i * iv + p.rho_w * (oc * rsl_out[i]), 0.0f);\n"
-        "        if (p.sle == 0u) isum = df_add(isum, float2(iv, 0.0f));\n"
+        "    for (uint m = tid; m < M; m += tg_sz) {\n"
+        "        uint i0 = row + (m << 1u);\n"
+        "        uint i1 = i0 + 1u;\n"
+        "        float iv0 = ice_in[ice_off + i0] * isc;\n"
+        "        float iv1 = ice_in[ice_off + i1] * isc;\n"
+        "        if (need_ice) isum = df_add(isum, float2(iv0 + iv1, 0.0f));\n"
+        "        float l0 = p.rho_i * iv0, l1 = p.rho_i * iv1;\n"
+        "        if (use_rsl) {\n"
+        "            float oc0 = oc_in[i0], oc1 = oc_in[i1];\n"
+        "            float r0 = oc0 * (diff_in[i0] + cf);\n"
+        "            float r1 = oc1 * (diff_in[i1] + cf);\n"
+        "            l0 += p.rho_w * (oc0 * r0);\n"
+        "            l1 += p.rho_w * (oc1 * r1);\n"
+        "        }\n"
+        "        sm[reverse_bits(m) >> shiftM] = float2(l0, l1);\n"
         "    }\n"
-        "    if (p.sle != 0u) return;\n"
-        "    threadgroup float2 red[8];\n"
-        "    uint slid = tid & 31u, sg = tid >> 5u;\n"
-        "    for (uint o = 16u; o > 0u; o >>= 1u) isum = df_add(isum, float2(simd_shuffle_down(isum.x, o), simd_shuffle_down(isum.y, o)));\n"
-        "    if (slid == 0u) red[sg] = isum;\n"
         "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
-        "    if (sg == 0u) {\n"
-        "        float2 v = slid < 8u ? red[slid] : float2(0.0f);\n"
-        "        for (uint o = 4u; o > 0u; o >>= 1u) v = df_add(v, float2(simd_shuffle_down(v.x, o), simd_shuffle_down(v.y, o)));\n"
-        "        if (slid == 0u) ice_part[tgid] = v;\n"
+        "    fft_1d_tg_exec(sm, M, logM, 0u, tid, tg_sz);\n"
+        "    const uint out_row = tgid * (M + 1u);\n"
+        "    if (tid == 0u) {\n"
+        "        float2 z0 = sm[0];\n"
+        "        half_cpx1[out_row + 0u] = float2(z0.x + z0.y, 0.0f);\n"
+        "        half_cpx1[out_row + M] = float2(z0.x - z0.y, 0.0f);\n"
+        "    }\n"
+        "    const float ang_step = -GEO_TWO_PI / float(nx);\n"
+        "    for (uint k = tid; k < M; k += tg_sz) {\n"
+        "        if (k == 0u) continue;\n"
+        "        float2 a = sm[k], b = sm[M - k];\n"
+        "        float2 ev = 0.5f * float2(a.x + b.x, a.y - b.y);\n"
+        "        float2 od = 0.5f * float2(a.y + b.y, b.x - a.x);\n"
+        "        float wr;\n"
+        "        float wi = sincos(ang_step * float(k), wr);\n"
+        "        float2 wod = float2(od.x * wr - od.y * wi, od.x * wi + od.y * wr);\n"
+        "        half_cpx1[out_row + k] = ev + wod;\n"
+        "    }\n"
+        "    if (need_ice) {\n"
+        "        threadgroup float2 red[8];\n"
+        "        uint slid = tid & 31u, sg = tid >> 5u, nsg = tg_sz >> 5u;\n"
+        "        for (uint o = 16u; o > 0u; o >>= 1u) isum = df_add(isum, float2(simd_shuffle_down(isum.x, o), simd_shuffle_down(isum.y, o)));\n"
+        "        if (slid == 0u) red[sg] = isum;\n"
+        "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "        if (sg == 0u) {\n"
+        "            float2 v = slid < nsg ? red[slid] : float2(0.0f);\n"
+        "            for (uint o = 4u; o > 0u; o >>= 1u) v = df_add(v, float2(simd_shuffle_down(v.x, o), simd_shuffle_down(v.y, o)));\n"
+        "            if (slid == 0u) ice_part[tgid] = v;\n"
+        "        }\n"
         "    }\n"
         "}\n"
         "\n"
@@ -3312,85 +3537,192 @@ static NSString *geodyn_metal_source_part2(void)
         "                          device GeoStat *st [[buffer(2)]],\n"
         "                          constant uint &n_blks [[buffer(3)]],\n"
         "                          uint tid [[thread_index_in_threadgroup]]) {\n"
-        "    if (simd_broadcast(geo_has_err(st) ? 1u : 0u, 0) != 0u) return;\n"
-        "    float2 s = float2(0.0f);\n"
-        "    for (uint i = tid; i < n_blks; i += 32u) s = df_add(s, ice_part[i]);\n"
-        "    for (uint o = 16u; o > 0u; o >>= 1u) s = df_add(s, float2(simd_shuffle_down(s.x, o), simd_shuffle_down(s.y, o)));\n"
-        "    if (tid == 0u) gred->ice_sum = s;\n"
-        "}\n"
-        "\n"
-        "// Transposed [nx][ny] spectral normal-mode update + packed Z_hat = geoid + i*ur (+ optional H_hat on final step)\n"
-        "kernel void k_gia_spectral(device float2 *cpx [[buffer(0)]],\n"
-        "                           device const float *spec_tbl [[buffer(1)]],\n"
-        "                           device float2 *m1 [[buffer(2)]],\n"
-        "                           device float2 *m2 [[buffer(3)]],\n"
-        "                           device float2 *horiz_cpx [[buffer(4)]],\n"
-        "                           device GeoStat *st [[buffer(5)]],\n"
-        "                           constant GeoGiaP &p [[buffer(6)]],\n"
-        "                           uint2 gid [[thread_position_in_grid]]) {\n"
-        "    if (geo_has_err(st)) return;\n"
-        "    if (gid.x >= p.ny || gid.y >= p.nx) return;\n"
-        "    uint idx = gid.y * p.ny + gid.x;\n"
-        "    uint tb = idx * 8u;\n"
-        "    float2 L = cpx[idx];\n"
-        "    float2 nw1 = m1[idx] * spec_tbl[tb+1u] + L * spec_tbl[tb+2u];\n"
-        "    float2 ur = L * spec_tbl[tb+5u] + nw1;\n"
-        "    if ((p.mask & 8u) != 0u) {\n"
-        "        float2 nw2 = m2[idx] * spec_tbl[tb+3u] + L * spec_tbl[tb+4u];\n"
-        "        ur += nw2;\n"
-        "        if (p.commit_mode != 0u) m2[idx] = nw2;\n"
-        "    }\n"
-        "    if (p.commit_mode != 0u) m1[idx] = nw1;\n"
-        "    float2 g = spec_tbl[tb+6u] * (L + p.rho_m * ur);\n"
-        "    cpx[idx] = float2(g.x - ur.y, g.y + ur.x);\n"
-        "    if ((p.mask & (32u | 64u)) != 0u && p.commit_mode != 0u && p.step + 1u == p.nt) {\n"
-        "        float kmag = spec_tbl[tb+7u];\n"
-        "        if (kmag <= 0.0f) {\n"
-        "            horiz_cpx[idx] = float2(0.0f);\n"
-        "        } else {\n"
-        "            int kx_i = (gid.y <= p.nx / 2u) ? int(gid.y) : int(gid.y) - int(p.nx);\n"
-        "            int ky_i = (gid.x <= p.ny / 2u) ? int(gid.x) : int(gid.x) - int(p.ny);\n"
-        "            float fx = (gid.y == p.nx / 2u) ? 0.0f : (p.l_rat * (float(kx_i) * p.dkx / kmag));\n"
-        "            float fy = (gid.x == p.ny / 2u) ? 0.0f : (p.l_rat * (float(ky_i) * p.dky / kmag));\n"
-        "            horiz_cpx[idx] = float2(-fy * ur.x - fx * ur.y, fx * ur.x - fy * ur.y);\n"
-        "        }\n"
-        "    }\n"
-        "}\n"
-        "\n"
-        "kernel void k_gia_unpack_oc(device const float2 *cpx [[buffer(0)]],\n"
-        "                            device const float *oc_in [[buffer(1)]],\n"
-        "                            device float *geoid_out [[buffer(2)]],\n"
-        "                            device float *uplift_out [[buffer(3)]],\n"
-        "                            device float2 *oc_part [[buffer(4)]],\n"
-        "                            device GeoStat *st [[buffer(5)]],\n"
-        "                            constant GeoGiaP &p [[buffer(6)]],\n"
-        "                            uint tgid [[threadgroup_position_in_grid]],\n"
-        "                            uint tid [[thread_index_in_threadgroup]],\n"
-        "                            uint gsz [[threads_per_grid]]) {\n"
         "    threadgroup uint tg_skip;\n"
         "    if (tid == 0u) tg_skip = geo_has_err(st) ? 1u : 0u;\n"
         "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
         "    if (tg_skip != 0u) return;\n"
-        "    const uint n = p.nx * p.ny;\n"
+        "    float2 s = float2(0.0f);\n"
+        "    for (uint i = tid; i < n_blks; i += 256u) s = df_add(s, ice_part[i]);\n"
+        "    for (uint o = 16u; o > 0u; o >>= 1u) s = df_add(s, float2(simd_shuffle_down(s.x, o), simd_shuffle_down(s.y, o)));\n"
+        "    threadgroup float2 red[8];\n"
+        "    uint slid = tid & 31u, sg = tid >> 5u;\n"
+        "    if (slid == 0u) red[sg] = s;\n"
+        "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "    if (sg == 0u) {\n"
+        "        float2 v = slid < 8u ? red[slid] : float2(0.0f);\n"
+        "        for (uint o = 4u; o > 0u; o >>= 1u) v = df_add(v, float2(simd_shuffle_down(v.x, o), simd_shuffle_down(v.y, o)));\n"
+        "        if (slid == 0u) gred->ice_sum = v;\n"
+        "    }\n"
+        "}\n"
+        "\n"
+        "// Fused Forward Col-FFT + On-the-Fly Normal-Mode Spectral Update + Inverse Col-IFFT (kx in 0..nx/2)\n"
+        "kernel void k_gia_col_spec_ifft(device const float2 *half_cpx2 [[buffer(0)]],\n"
+        "                                device float2 *full_cpx2 [[buffer(1)]],\n"
+        "                                device float2 *m1 [[buffer(2)]],\n"
+        "                                device float2 *m2 [[buffer(3)]],\n"
+        "                                device float2 *horiz_cpx [[buffer(4)]],\n"
+        "                                device GeoStat *st [[buffer(5)]],\n"
+        "                                constant GeoGiaP &p [[buffer(6)]],\n"
+        "                                constant uint &logNy [[buffer(7)]],\n"
+        "                                threadgroup float2 *sm [[threadgroup(0)]],\n"
+        "                                uint tgid [[threadgroup_position_in_grid]],\n"
+        "                                uint tid [[thread_index_in_threadgroup]],\n"
+        "                                uint tg_sz [[threads_per_threadgroup]]) {\n"
+        "    threadgroup uint tg_skip;\n"
+        "    if (tid == 0u) tg_skip = geo_has_err(st) ? 1u : 0u;\n"
+        "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "    if (tg_skip != 0u) return;\n"
+        "    const uint nx = p.nx, ny = p.ny, M = nx >> 1u;\n"
+        "    const uint kx = tgid;\n"
+        "    if (kx > M) return;\n"
+        "    const uint shiftY = 32u - logNy;\n"
+        "    const uint col_off = kx * ny;\n"
+        "    const bool use_dual = (ny <= 1024u);\n"
+        "    const bool has_mirror = (kx > 0u && kx < M);\n"
+        "    const uint mir_off = (nx - kx) * ny;\n"
+        "    threadgroup float2 *sm_pos = sm;\n"
+        "    threadgroup float2 *sm_neg = sm + ny;\n"
+        "    for (uint y = tid; y < ny; y += tg_sz) {\n"
+        "        sm_pos[reverse_bits(y) >> shiftY] = half_cpx2[col_off + y];\n"
+        "    }\n"
+        "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "    fft_1d_tg_exec(sm_pos, ny, logNy, 0u, tid, tg_sz);\n"
+        "    const float kxf = float(kx) * p.dkx;\n"
+        "    const float kx2 = kxf * kxf;\n"
+        "    const float rmg = p.rho_m * p.grav;\n"
+        "    const bool two_m = (p.mask & 8u) != 0u;\n"
+        "    const bool unif_tau = (p.mask & 16u) != 0u;\n"
+        "    const bool do_horiz = ((p.mask & (32u | 64u)) != 0u && p.commit_mode != 0u && p.step + 1u == p.nt);\n"
+        "    for (uint ky = tid; ky < ny; ky += tg_sz) {\n"
+        "        uint midx = col_off + ky;\n"
+        "        float2 L = sm_pos[ky];\n"
+        "        float2 ur = float2(0.0f), g = float2(0.0f);\n"
+        "        float kmag = 0.0f;\n"
+        "        int ky_i = (ky <= (ny >> 1u)) ? int(ky) : int(ky) - int(ny);\n"
+        "        if (kx != 0u || ky != 0u) {\n"
+        "            float kyf = float(ky_i) * p.dky;\n"
+        "            float k2 = kx2 + kyf * kyf;\n"
+        "            kmag = sqrt(k2);\n"
+        "            float deff = rmg + p.rig_d * (k2 * k2);\n"
+        "            float g_deff = p.grav / deff;\n"
+        "            float tau1 = unif_tau ? p.tau_c : ((2.0f * p.eta1 * kmag) / deff);\n"
+        "            float x1 = tau1 > 0.0f ? (p.dt / tau1) : 100.0f;\n"
+        "            float e1 = x1 > 80.0f ? 0.0f : exp(-x1);\n"
+        "            float c1 = -p.w1 * g_deff * gpu_one_minus_exp_neg(x1);\n"
+        "            float2 nw1 = m1[midx] * e1 + L * c1;\n"
+        "            ur = L * (-p.h_el * g_deff) + nw1;\n"
+        "            if (two_m) {\n"
+        "                float tau2 = unif_tau ? p.tau_c : ((2.0f * p.eta2 * kmag) / deff);\n"
+        "                float x2 = tau2 > 0.0f ? (p.dt / tau2) : 100.0f;\n"
+        "                float e2 = x2 > 80.0f ? 0.0f : exp(-x2);\n"
+        "                float c2 = -p.w2 * g_deff * gpu_one_minus_exp_neg(x2);\n"
+        "                float2 nw2 = m2[midx] * e2 + L * c2;\n"
+        "                ur += nw2;\n"
+        "                if (p.commit_mode != 0u) m2[midx] = nw2;\n"
+        "            }\n"
+        "            if (p.commit_mode != 0u) m1[midx] = nw1;\n"
+        "            g = (p.geoid_c / kmag) * (L + p.rho_m * ur);\n"
+        "        }\n"
+        "        uint ky2 = (ny - ky) & (ny - 1u);\n"
+        "        if (do_horiz) {\n"
+        "            if (kmag <= 0.0f) {\n"
+        "                horiz_cpx[midx] = float2(0.0f);\n"
+        "            } else {\n"
+        "                float fx = (kx == M) ? 0.0f : (p.l_rat * (kxf / kmag));\n"
+        "                float fy = (ky == (ny >> 1u)) ? 0.0f : (p.l_rat * ((float(ky_i) * p.dky) / kmag));\n"
+        "                horiz_cpx[midx] = float2(-fy * ur.x - fx * ur.y, fx * ur.x - fy * ur.y);\n"
+        "                if (has_mirror) {\n"
+        "                    horiz_cpx[mir_off + ky2] = float2(-fx * ur.y + fy * ur.x, -fx * ur.x - fy * ur.y);\n"
+        "                }\n"
+        "            }\n"
+        "        }\n"
+        "        sm_pos[ky] = float2(g.x - ur.y, g.y + ur.x);\n"
+        "        if (has_mirror) {\n"
+        "            float2 zn = float2(g.x + ur.y, -g.y + ur.x);\n"
+        "            if (use_dual) sm_neg[ky2] = zn;\n"
+        "            else full_cpx2[mir_off + ky2] = zn;\n"
+        "        }\n"
+        "    }\n"
+        "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "    fft_1d_tg_bitrev(sm_pos, ny, logNy, tid, tg_sz);\n"
+        "    fft_1d_tg_exec(sm_pos, ny, logNy, 1u, tid, tg_sz);\n"
+        "    const float inv_ny = 1.0f / float(ny);\n"
+        "    for (uint y = tid; y < ny; y += tg_sz) {\n"
+        "        full_cpx2[col_off + y] = sm_pos[y] * inv_ny;\n"
+        "    }\n"
+        "    if (has_mirror) {\n"
+        "        if (use_dual) {\n"
+        "            fft_1d_tg_bitrev(sm_neg, ny, logNy, tid, tg_sz);\n"
+        "            fft_1d_tg_exec(sm_neg, ny, logNy, 1u, tid, tg_sz);\n"
+        "            for (uint y = tid; y < ny; y += tg_sz) {\n"
+        "                full_cpx2[mir_off + y] = sm_neg[y] * inv_ny;\n"
+        "            }\n"
+        "        } else {\n"
+        "            threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "            for (uint y = tid; y < ny; y += tg_sz) {\n"
+        "                sm_pos[reverse_bits(y) >> shiftY] = full_cpx2[mir_off + y];\n"
+        "            }\n"
+        "            threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "            fft_1d_tg_exec(sm_pos, ny, logNy, 1u, tid, tg_sz);\n"
+        "            for (uint y = tid; y < ny; y += tg_sz) {\n"
+        "                full_cpx2[mir_off + y] = sm_pos[y] * inv_ny;\n"
+        "            }\n"
+        "        }\n"
+        "    }\n"
+        "}\n"
+        "\n"
+        "// Fused Inverse Row-IFFT + Unpack (diff on intermediate steps, geoid+uplift on final) + Ocean Integral\n"
+        "kernel void k_gia_ifft_rows_unpack(device const float2 *full_cpx1 [[buffer(0)]],\n"
+        "                                   device const float *oc_in [[buffer(1)]],\n"
+        "                                   device float *geoid_out [[buffer(2)]],\n"
+        "                                   device float *uplift_out [[buffer(3)]],\n"
+        "                                   device float2 *oc_part [[buffer(4)]],\n"
+        "                                   device GeoStat *st [[buffer(5)]],\n"
+        "                                   constant GeoGiaP &p [[buffer(6)]],\n"
+        "                                   constant uint &logNx [[buffer(7)]],\n"
+        "                                   threadgroup float2 *sm [[threadgroup(0)]],\n"
+        "                                   uint tgid [[threadgroup_position_in_grid]],\n"
+        "                                   uint tid [[thread_index_in_threadgroup]],\n"
+        "                                   uint tg_sz [[threads_per_threadgroup]]) {\n"
+        "    threadgroup uint tg_skip;\n"
+        "    if (tid == 0u) tg_skip = geo_has_err(st) ? 1u : 0u;\n"
+        "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "    if (tg_skip != 0u) return;\n"
+        "    const uint nx = p.nx, ny = p.ny;\n"
+        "    if (tgid >= ny) return;\n"
+        "    const uint row = tgid * nx;\n"
+        "    const uint shiftX = 32u - logNx;\n"
+        "    for (uint x = tid; x < nx; x += tg_sz) {\n"
+        "        sm[reverse_bits(x) >> shiftX] = full_cpx1[row + x];\n"
+        "    }\n"
+        "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "    fft_1d_tg_exec(sm, nx, logNx, 1u, tid, tg_sz);\n"
+        "    const float inv_nx = 1.0f / float(nx);\n"
         "    const bool has_oc = (p.mask & 4u) != 0u;\n"
+        "    const bool is_final = (p.commit_mode != 0u && p.step + 1u == p.nt);\n"
         "    float2 ocs = float2(0.0f);\n"
         "    uint bad = 0u;\n"
-        "    for (uint i = tgid * 256u + tid; i < n; i += gsz) {\n"
-        "        float2 z = cpx[i];\n"
+        "    for (uint x = tid; x < nx; x += tg_sz) {\n"
+        "        float2 z = sm[x] * inv_nx;\n"
         "        if (!isfinite(z.x) || !isfinite(z.y)) bad = ST_NONFINITE;\n"
-        "        geoid_out[i] = z.x;\n"
-        "        uplift_out[i] = z.y;\n"
-        "        if (has_oc) ocs = df_add(ocs, df_two_prod(oc_in[i], z.x - z.y));\n"
+        "        float df = z.x - z.y;\n"
+        "        if (is_final) {\n"
+        "            geoid_out[row + x] = z.x;\n"
+        "            uplift_out[row + x] = z.y;\n"
+        "        } else {\n"
+        "            geoid_out[row + x] = df;\n"
+        "        }\n"
+        "        if (has_oc) ocs = df_add(ocs, df_two_prod(oc_in[row + x], df));\n"
         "    }\n"
         "    if (bad != 0u) geo_set_st(st, bad);\n"
         "    if (!has_oc) return;\n"
         "    threadgroup float2 red[8];\n"
-        "    uint slid = tid & 31u, sg = tid >> 5u;\n"
+        "    uint slid = tid & 31u, sg = tid >> 5u, nsg = tg_sz >> 5u;\n"
         "    for (uint o = 16u; o > 0u; o >>= 1u) ocs = df_add(ocs, float2(simd_shuffle_down(ocs.x, o), simd_shuffle_down(ocs.y, o)));\n"
         "    if (slid == 0u) red[sg] = ocs;\n"
         "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
         "    if (sg == 0u) {\n"
-        "        float2 v = slid < 8u ? red[slid] : float2(0.0f);\n"
+        "        float2 v = slid < nsg ? red[slid] : float2(0.0f);\n"
         "        for (uint o = 4u; o > 0u; o >>= 1u) v = df_add(v, float2(simd_shuffle_down(v.x, o), simd_shuffle_down(v.y, o)));\n"
         "        if (slid == 0u) oc_part[tgid] = v;\n"
         "    }\n"
@@ -3402,19 +3734,30 @@ static NSString *geodyn_metal_source_part2(void)
         "                            constant GeoGiaP &p [[buffer(3)]],\n"
         "                            constant uint &n_blks [[buffer(4)]],\n"
         "                            uint tid [[thread_index_in_threadgroup]]) {\n"
-        "    if (simd_broadcast(geo_has_err(st) ? 1u : 0u, 0) != 0u) return;\n"
+        "    threadgroup uint tg_skip;\n"
+        "    if (tid == 0u) tg_skip = geo_has_err(st) ? 1u : 0u;\n"
+        "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "    if (tg_skip != 0u) return;\n"
         "    float2 s = float2(0.0f);\n"
-        "    for (uint i = tid; i < n_blks; i += 32u) s = df_add(s, oc_part[i]);\n"
+        "    for (uint i = tid; i < n_blks; i += 256u) s = df_add(s, oc_part[i]);\n"
         "    for (uint o = 16u; o > 0u; o >>= 1u) s = df_add(s, float2(simd_shuffle_down(s.x, o), simd_shuffle_down(s.y, o)));\n"
-        "    if (tid == 0u) {\n"
-        "        gred->oc_int = s;\n"
-        "        float oa = gred->ocean_area.x + gred->ocean_area.y;\n"
-        "        if ((p.mask & 4u) != 0u && oa > 0.0f) {\n"
-        "            float isum = gred->ice_sum.x + gred->ice_sum.y;\n"
-        "            float oint = s.x + s.y;\n"
-        "            gred->c_eust = -((p.rho_i / p.rho_w) * isum + oint) / oa;\n"
-        "        } else {\n"
-        "            gred->c_eust = 0.0f;\n"
+        "    threadgroup float2 red[8];\n"
+        "    uint slid = tid & 31u, sg = tid >> 5u;\n"
+        "    if (slid == 0u) red[sg] = s;\n"
+        "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "    if (sg == 0u) {\n"
+        "        float2 v = slid < 8u ? red[slid] : float2(0.0f);\n"
+        "        for (uint o = 4u; o > 0u; o >>= 1u) v = df_add(v, float2(simd_shuffle_down(v.x, o), simd_shuffle_down(v.y, o)));\n"
+        "        if (slid == 0u) {\n"
+        "            gred->oc_int = v;\n"
+        "            float oa = gred->ocean_area.x + gred->ocean_area.y;\n"
+        "            if ((p.mask & 4u) != 0u && oa > 0.0f) {\n"
+        "                float isum = gred->ice_sum.x + gred->ice_sum.y;\n"
+        "                float oint = v.x + v.y;\n"
+        "                gred->c_eust = -((p.rho_i / p.rho_w) * isum + oint) / oa;\n"
+        "            } else {\n"
+        "                gred->c_eust = 0.0f;\n"
+        "            }\n"
         "        }\n"
         "    }\n"
         "}\n"
@@ -3648,11 +3991,10 @@ typedef enum geo_pso_id {
     // Pillar 6: GIA
     PSO_GIA_VAL_OC,
     PSO_GIA_OC_FIN,
-    PSO_GIA_PRECOMPUTE,
-    PSO_GIA_BUILD_LOAD,
+    PSO_GIA_FFT_FWD_ROWS,
     PSO_GIA_ICE_FIN,
-    PSO_GIA_SPECTRAL,
-    PSO_GIA_UNPACK_OC,
+    PSO_GIA_COL_SPEC_IFFT,
+    PSO_GIA_IFFT_ROWS_UNPACK,
     PSO_GIA_CEUST_FIN,
     PSO_GIA_SLE_UPD,
     PSO_GIA_HORIZ_UNPACK,
@@ -3717,11 +4059,10 @@ static const char *const k_pso_names[PSO_COUNT] = {
     "k_visco_eval",
     "k_gia_val_oc",
     "k_gia_oc_fin",
-    "k_gia_precompute",
-    "k_gia_build_load",
+    "k_gia_fft_fwd_rows",
     "k_gia_ice_fin",
-    "k_gia_spectral",
-    "k_gia_unpack_oc",
+    "k_gia_col_spec_ifft",
+    "k_gia_ifft_rows_unpack",
     "k_gia_ceust_fin",
     "k_gia_sle_upd",
     "k_gia_horiz_unpack",
@@ -4060,7 +4401,7 @@ static double hetero_choose_frac(bm_gpu_geodyn *ctx, uint64_t key,
 
 static void hetero_record(bm_gpu_geodyn *ctx, uint64_t key, int probe_kind,
                           uint32_t g_items, uint64_t g_ns, uint32_t c_items,
-                          uint64_t c_ns)
+                          uint64_t c_ns, int gpu_already_done)
 {
     pthread_mutex_lock(&ctx->mu);
     if (ctx->split_override > 0.0f && ctx->split_override < 1.0f) {
@@ -4070,9 +4411,14 @@ static void hetero_record(bm_gpu_geodyn *ctx, uint64_t key, int probe_kind,
     geo_hetero_entry *e = hetero_find_locked(ctx, key);
     if (g_items > 0u && g_ns > 0ull) {
         double r = (double)g_items / (double)g_ns;
-        if (e->gpu_rate <= 0.0 ||
-            r > e->gpu_rate * GEO_HETERO_SNAP_RATIO ||
-            e->gpu_rate > r * GEO_HETERO_SNAP_RATIO) {
+        if (gpu_already_done && c_items > 0u) {
+            // GPU finished before CPU: r is only a lower bound on true gpu_rate!
+            if (e->gpu_rate <= 0.0 || r * 1.35 > e->gpu_rate) {
+                e->gpu_rate = r * 1.35;
+            }
+        } else if (e->gpu_rate <= 0.0 || probe_kind == 1 || e->calls <= 2u ||
+                   r > e->gpu_rate * GEO_HETERO_SNAP_RATIO ||
+                   e->gpu_rate > r * GEO_HETERO_SNAP_RATIO) {
             e->gpu_rate = r;
         } else {
             e->gpu_rate = GEO_HETERO_RATE_ALPHA * r +
@@ -4081,7 +4427,7 @@ static void hetero_record(bm_gpu_geodyn *ctx, uint64_t key, int probe_kind,
     }
     if (c_items > 0u && c_ns > 0ull) {
         double r = (double)c_items / (double)c_ns;
-        if (e->cpu_rate <= 0.0 ||
+        if (e->cpu_rate <= 0.0 || e->calls <= 2u ||
             r > e->cpu_rate * GEO_HETERO_SNAP_RATIO ||
             e->cpu_rate > r * GEO_HETERO_SNAP_RATIO) {
             e->cpu_rate = r;
@@ -4090,7 +4436,6 @@ static void hetero_record(bm_gpu_geodyn *ctx, uint64_t key, int probe_kind,
                           (1.0 - GEO_HETERO_RATE_ALPHA) * e->cpu_rate;
         }
     }
-    (void)probe_kind;
     if (e->gpu_rate > 0.0 && e->cpu_rate > 0.0) {
         double opt = e->gpu_rate / (e->gpu_rate + e->cpu_rate);
         if (opt < GEO_HETERO_MIN_FRAC) opt = GEO_HETERO_MIN_FRAC;
@@ -4257,6 +4602,7 @@ static void enc_fft2d_fwd_to_transposed(id<MTLComputeCommandEncoder> enc,
     [enc setBuffer:cpx_ny_nx offset:0 atIndex:1];
     [enc setBuffer:st_buf offset:0 atIndex:2];
     [enc setBytes:p1 length:sizeof p1 atIndex:3];
+    [enc setThreadgroupMemoryLength:(size_t)nx * 8u atIndex:0];
     [enc dispatchThreadgroups:MTLSizeMake(ny, 1u, 1u)
         threadsPerThreadgroup:MTLSizeMake(tg_x, 1u, 1u)];
 
@@ -4277,6 +4623,7 @@ static void enc_fft2d_fwd_to_transposed(id<MTLComputeCommandEncoder> enc,
     [enc setBuffer:cpx_nx_ny offset:0 atIndex:1];
     [enc setBuffer:st_buf offset:0 atIndex:2];
     [enc setBytes:p2 length:sizeof p2 atIndex:3];
+    [enc setThreadgroupMemoryLength:(size_t)ny * 8u atIndex:0];
     [enc dispatchThreadgroups:MTLSizeMake(nx, 1u, 1u)
         threadsPerThreadgroup:MTLSizeMake(tg_y, 1u, 1u)];
 }
@@ -4296,6 +4643,7 @@ static void enc_fft2d_inv_from_transposed(id<MTLComputeCommandEncoder> enc,
     [enc setBuffer:cpx_nx_ny offset:0 atIndex:1];
     [enc setBuffer:st_buf offset:0 atIndex:2];
     [enc setBytes:p1 length:sizeof p1 atIndex:3];
+    [enc setThreadgroupMemoryLength:(size_t)ny * 8u atIndex:0];
     [enc dispatchThreadgroups:MTLSizeMake(nx, 1u, 1u)
         threadsPerThreadgroup:MTLSizeMake(tg_y, 1u, 1u)];
 
@@ -4316,6 +4664,7 @@ static void enc_fft2d_inv_from_transposed(id<MTLComputeCommandEncoder> enc,
     [enc setBuffer:cpx_ny_nx offset:0 atIndex:1];
     [enc setBuffer:st_buf offset:0 atIndex:2];
     [enc setBytes:p2 length:sizeof p2 atIndex:3];
+    [enc setThreadgroupMemoryLength:(size_t)nx * 8u atIndex:0];
     [enc dispatchThreadgroups:MTLSizeMake(ny, 1u, 1u)
         threadsPerThreadgroup:MTLSizeMake(tg_x, 1u, 1u)];
 }
@@ -5366,7 +5715,7 @@ bm_status bm_gpu_geodyn_okada_f32(bm_gpu_geodyn *ctx, bm_geodyn_buf obs_xyz_in,
                     shared_f32_rw(stress_out), shared_f32_rw(cfs_out), params,
                     info);
                 uint64_t c1 = bm_cpu_now_ns();
-                if (st == BM_OK) hetero_record(ctx, hkey, probe, 0u, 0ull, no, c1 - c0);
+                if (st == BM_OK) hetero_record(ctx, hkey, probe, 0u, 0ull, no, c1 - c0, 0);
                 return st;
             } else if (frac < 1.0) {
                 geo_out_stride ostrs[4] = {
@@ -5406,6 +5755,7 @@ bm_status bm_gpu_geodyn_okada_f32(bm_gpu_geodyn *ctx, bm_geodyn_buf obs_xyz_in,
                 split, no, &c_tot, &c_aux, &c_sc, &c_ss, &c_pk);
             c_ns = bm_cpu_now_ns() - c0;
         }
+        int gpu_already_done = (split < no && slot->ev.signaledValue >= ev_val) ? 1 : 0;
         int waited = wait_shared_event(slot->ev, ev_val);
         uint64_t g_ns = bm_cpu_now_ns() - g0;
         bm_status gst = (!waited || cb.status == MTLCommandBufferStatusError)
@@ -5414,7 +5764,8 @@ bm_status bm_gpu_geodyn_okada_f32(bm_gpu_geodyn *ctx, bm_geodyn_buf obs_xyz_in,
         bm_status final_st = merge_err(gst, cst);
         if (final_st == BM_OK) {
             if (eff == BM_GEODYN_HETERO) {
-                hetero_record(ctx, hkey, probe, split, g_ns, no - split, c_ns);
+                hetero_record(ctx, hkey, probe, split, g_ns, no - split, c_ns,
+                              gpu_already_done);
             }
             if (info != NULL) {
                 GeoStatHost *hs = (GeoStatHost *)slot->st_buf.contents;
@@ -5504,9 +5855,9 @@ static bm_status flexure_encode_core(
         !pso_fits_sg32(cache->pso[PSO_FLEX_PCG_INIT], 256u) ||
         !pso_fits_sg32(cache->pso[PSO_FLEX_INIT_FIN], 32u) ||
         !pso_fits_sg32(cache->pso[PSO_FLEX_BIHARM_DOT], 256u) ||
-        !pso_fits_sg32(cache->pso[PSO_FLEX_ALPHA_FIN], 32u) ||
+        !pso_fits_sg32(cache->pso[PSO_FLEX_ALPHA_FIN], 256u) ||
         !pso_fits_sg32(cache->pso[PSO_FLEX_AXPY_DOT], 256u) ||
-        !pso_fits_sg32(cache->pso[PSO_FLEX_BETA_FIN], 32u) ||
+        !pso_fits_sg32(cache->pso[PSO_FLEX_BETA_FIN], 256u) ||
         !pso_fits_sg32(cache->pso[PSO_FLEX_POST_PART], 256u) ||
         !pso_fits_sg32(cache->pso[PSO_FLEX_POST_FIN], 32u) ||
         !pso_fits_sg32(cache->pso[PSO_FFT_ROWS_C32], 256u) ||
@@ -5518,7 +5869,7 @@ static bm_status flexure_encode_core(
     const uint32_t max_it = params->n_iters == 0u ? 128u : params->n_iters;
     const int spectral = (params->flags & BM_GEODYN_FLEX_FLAG_SPECTRAL) != 0u;
     const uint32_t n_blks_1d = red_blocks(n);
-    const uint32_t n_blks_2d = div_up(nx, 16u) * div_up(ny, 16u);
+    const uint32_t n_blks_2d = div_up(nx, 32u) * div_up(ny, 16u);
     const size_t red_sz = (size_t)n_blks_1d * 10u * 4u > (size_t)n_blks_2d * 2u * 4u
                               ? (size_t)n_blks_1d * 10u * 4u
                               : (size_t)n_blks_2d * 2u * 4u;
@@ -5651,6 +6002,8 @@ static bm_status flexure_encode_core(
         [enc dispatchThreadgroups:MTLSizeMake(1u, 1u, 1u)
             threadsPerThreadgroup:MTLSizeMake(32u, 1u, 1u)];
 
+        const uint32_t w_al16 = ((w_out.off & 15u) == 0u && (n & 3u) == 0u) ? 1u : 0u;
+        const uint32_t pupd_n = w_al16 ? (n >> 2u) : n;
         for (uint32_t it = 0u; it < max_it; it++) {
             [enc setComputePipelineState:cache->pso[PSO_FLEX_BIHARM_DOT]];
             [enc setBuffer:p_b offset:0 atIndex:0];
@@ -5660,7 +6013,8 @@ static bm_status flexure_encode_core(
             [enc setBuffer:fst_b offset:0 atIndex:4];
             [enc setBuffer:st_buf offset:0 atIndex:5];
             [enc setBytes:&fp length:sizeof fp atIndex:6];
-            enc_2d(enc, cache->pso[PSO_FLEX_BIHARM_DOT], nx, ny, 16u, 16u);
+            [enc dispatchThreadgroups:MTLSizeMake(div_up(nx, 32u), div_up(ny, 16u), 1u)
+                threadsPerThreadgroup:MTLSizeMake(32u, 8u, 1u)];
 
             uint32_t ameta[2] = {n_blks_2d, it + 1u};
             [enc setComputePipelineState:cache->pso[PSO_FLEX_ALPHA_FIN]];
@@ -5669,19 +6023,17 @@ static bm_status flexure_encode_core(
             [enc setBuffer:st_buf offset:0 atIndex:2];
             [enc setBytes:ameta length:sizeof ameta atIndex:3];
             [enc dispatchThreadgroups:MTLSizeMake(1u, 1u, 1u)
-                threadsPerThreadgroup:MTLSizeMake(32u, 1u, 1u)];
+                threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
 
             [enc setComputePipelineState:cache->pso[PSO_FLEX_AXPY_DOT]];
-            [enc setBuffer:b_wo offset:w_out.off atIndex:0];
-            [enc setBuffer:r_b offset:0 atIndex:1];
-            [enc setBuffer:z_b offset:0 atIndex:2];
-            [enc setBuffer:p_b offset:0 atIndex:3];
-            [enc setBuffer:ap_b offset:0 atIndex:4];
-            [enc setBuffer:diag_b offset:0 atIndex:5];
-            [enc setBuffer:red_b offset:0 atIndex:6];
-            [enc setBuffer:fst_b offset:0 atIndex:7];
-            [enc setBuffer:st_buf offset:0 atIndex:8];
-            [enc setBytes:&n length:sizeof n atIndex:9];
+            [enc setBuffer:r_b offset:0 atIndex:0];
+            [enc setBuffer:z_b offset:0 atIndex:1];
+            [enc setBuffer:ap_b offset:0 atIndex:2];
+            [enc setBuffer:diag_b offset:0 atIndex:3];
+            [enc setBuffer:red_b offset:0 atIndex:4];
+            [enc setBuffer:fst_b offset:0 atIndex:5];
+            [enc setBuffer:st_buf offset:0 atIndex:6];
+            [enc setBytes:&n length:sizeof n atIndex:7];
             [enc dispatchThreadgroups:MTLSizeMake(n_blks_1d, 1u, 1u)
                 threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
 
@@ -5692,17 +6044,17 @@ static bm_status flexure_encode_core(
             [enc setBytes:&fp length:sizeof fp atIndex:3];
             [enc setBytes:&n_blks_1d length:sizeof n_blks_1d atIndex:4];
             [enc dispatchThreadgroups:MTLSizeMake(1u, 1u, 1u)
-                threadsPerThreadgroup:MTLSizeMake(32u, 1u, 1u)];
+                threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
 
-            if (it + 1u < max_it) {
-                [enc setComputePipelineState:cache->pso[PSO_FLEX_P_UPD]];
-                [enc setBuffer:z_b offset:0 atIndex:0];
-                [enc setBuffer:p_b offset:0 atIndex:1];
-                [enc setBuffer:fst_b offset:0 atIndex:2];
-                [enc setBuffer:st_buf offset:0 atIndex:3];
-                [enc setBytes:&n length:sizeof n atIndex:4];
-                enc_1d(enc, cache->pso[PSO_FLEX_P_UPD], n, 256u);
-            }
+            uint32_t pmeta[4] = {n, it + 1u, (it + 1u < max_it) ? 1u : 0u, w_al16};
+            [enc setComputePipelineState:cache->pso[PSO_FLEX_P_UPD]];
+            [enc setBuffer:b_wo offset:w_out.off atIndex:0];
+            [enc setBuffer:z_b offset:0 atIndex:1];
+            [enc setBuffer:p_b offset:0 atIndex:2];
+            [enc setBuffer:fst_b offset:0 atIndex:3];
+            [enc setBuffer:st_buf offset:0 atIndex:4];
+            [enc setBytes:pmeta length:sizeof pmeta atIndex:5];
+            enc_1d(enc, cache->pso[PSO_FLEX_P_UPD], pupd_n, 256u);
         }
 
         [enc setComputePipelineState:cache->pso[PSO_FLEX_UNSCALE_W]];
@@ -6287,13 +6639,17 @@ static bm_status viscoelastic_encode_core(
     bm_status sc_st = sc_prepare(ctx->dev, slot, needs, 1u);
     if (sc_st != BM_OK) return sc_st;
 
+    const int al16 = ((stress_out.off & 15u) == 0u) &&
+                     ((mu_out.off & 15u) == 0u) &&
+                     (vel_out.buf == NULL || (vel_out.off & 15u) == 0u);
     GeoViscoP vp;
     memset(&vp, 0, sizeof vp);
     vp.b0 = b0; vp.b1 = b1; vp.nt = params->n_steps;
     vp.max_nwt = params->max_newton == 0u ? 6u : params->max_newton;
     vp.flags = params->flags;
     vp.mask = (strain_rate_in.buf ? 1u : 0u) | (vel_out.buf ? 2u : 0u) |
-              (state_out.buf ? 4u : 0u) | (need_met ? 8u : 0u);
+              (state_out.buf ? 4u : 0u) | (need_met ? 8u : 0u) |
+              (al16 ? 16u : 0u);
     vp.dt = params->dt;
     vp.rad_damp = params->rad_damping == 0.0f ? 5.0e6f : params->rad_damping;
 
@@ -6415,7 +6771,7 @@ bm_status bm_gpu_geodyn_viscoelastic_f32(
                     shared_f32_rw(vel_out), shared_f32_rw(state_out), params,
                     info);
                 uint64_t c1 = bm_cpu_now_ns();
-                if (st == BM_OK) hetero_record(ctx, hkey, probe, 0u, 0ull, B, c1 - c0);
+                if (st == BM_OK) hetero_record(ctx, hkey, probe, 0u, 0ull, B, c1 - c0, 0);
                 return st;
             } else if (frac < 1.0) {
                 geo_out_stride ostrs[4] = {
@@ -6456,6 +6812,7 @@ bm_status bm_gpu_geodyn_viscoelastic_f32(
                 split, B, &c_tot, &c_aux, &c_sc, &c_ss, &c_pk);
             c_ns = bm_cpu_now_ns() - c0;
         }
+        int gpu_already_done = (split < B && slot->ev.signaledValue >= ev_val) ? 1 : 0;
         int waited = wait_shared_event(slot->ev, ev_val);
         uint64_t g_ns = bm_cpu_now_ns() - g0;
         bm_status gst = (!waited || cb.status == MTLCommandBufferStatusError)
@@ -6464,7 +6821,8 @@ bm_status bm_gpu_geodyn_viscoelastic_f32(
         bm_status final_st = merge_err(gst, cst);
         if (final_st == BM_OK) {
             if (eff == BM_GEODYN_HETERO) {
-                hetero_record(ctx, hkey, probe, split, g_ns, B - split, c_ns);
+                hetero_record(ctx, hkey, probe, split, g_ns, B - split, c_ns,
+                              gpu_already_done);
             }
             if (info != NULL) {
                 GeoStatHost *hs = (GeoStatHost *)slot->st_buf.contents;
@@ -6570,10 +6928,11 @@ static bm_status gia_encode_core(
     BmGeoPsoCache *cache = ctx->cache;
     if (!pso_fits_sg32(cache->pso[PSO_GIA_VAL_OC], 256u) ||
         !pso_fits_sg32(cache->pso[PSO_GIA_OC_FIN], 32u) ||
-        !pso_fits_sg32(cache->pso[PSO_GIA_BUILD_LOAD], 256u) ||
-        !pso_fits_sg32(cache->pso[PSO_GIA_ICE_FIN], 32u) ||
-        !pso_fits_sg32(cache->pso[PSO_GIA_UNPACK_OC], 256u) ||
-        !pso_fits_sg32(cache->pso[PSO_GIA_CEUST_FIN], 32u) ||
+        !pso_fits_sg32(cache->pso[PSO_GIA_FFT_FWD_ROWS], 256u) ||
+        !pso_fits_sg32(cache->pso[PSO_GIA_ICE_FIN], 256u) ||
+        !pso_fits_sg32(cache->pso[PSO_GIA_COL_SPEC_IFFT], 256u) ||
+        !pso_fits_sg32(cache->pso[PSO_GIA_IFFT_ROWS_UNPACK], 256u) ||
+        !pso_fits_sg32(cache->pso[PSO_GIA_CEUST_FIN], 256u) ||
         !pso_fits_sg32(cache->pso[PSO_GIA_SLE_UPD], 256u) ||
         !pso_fits_sg32(cache->pso[PSO_GIA_RED_PART], 256u) ||
         !pso_fits_sg32(cache->pso[PSO_GIA_RED_FIN], 32u) ||
@@ -6583,24 +6942,28 @@ static bm_status gia_encode_core(
     }
 
     const uint32_t nx = params->nx, ny = params->ny, n = nx * ny;
+    const uint32_t half_cols = (nx >> 1u) + 1u;
+    const uint32_t half_n = half_cols * ny;
     const uint32_t nt = params->n_steps;
     const uint32_t n_sle = params->n_sle_iters == 0u ? 1u : params->n_sle_iters;
     const int two_mode = params->eta_2 > 0.0f;
     const int want_horiz = (horiz_u_out.buf != NULL || horiz_v_out.buf != NULL);
     const uint32_t n_blks = red_blocks(n);
+    const size_t red_sz = (size_t)n_blks * 8u * 4u > (size_t)ny * 8u
+                              ? (size_t)n_blks * 8u * 4u
+                              : (size_t)ny * 8u;
 
-    size_t needs[9] = {
+    size_t needs[8] = {
         128u,                                  // 0: GeoGiaRed
-        (size_t)n_blks * 8u * 4u,              // 1: red_part / oc_part / ice_part
+        red_sz,                                // 1: red_part / oc_part / ice_part
         (size_t)n_blks * 2u * 4u,              // 2: wtr_part
-        (size_t)n * 8u * 4u,                   // 3: spec_tbl [nx][ny][8]
-        (size_t)n * 8u,                        // 4: cpx1 [ny][nx]
-        (size_t)n * 8u,                        // 5: cpx2 [nx][ny]
-        (size_t)n * 8u,                        // 6: m1 [nx][ny]
-        two_mode ? (size_t)n * 8u : 64u,       // 7: m2 [nx][ny]
-        want_horiz ? (size_t)n * 8u : 64u,     // 8: horiz_cpx [nx][ny]
+        (size_t)n * 8u,                        // 3: cpx1 (also holds half_cpx1)
+        (size_t)n * 8u,                        // 4: cpx2 (also holds full_cpx2)
+        (size_t)half_n * 8u,                   // 5: m1 [nx/2+1][ny]
+        two_mode ? (size_t)half_n * 8u : 64u,  // 6: m2 [nx/2+1][ny]
+        want_horiz ? (size_t)n * 8u : 64u,     // 7: horiz_cpx [nx][ny]
     };
-    bm_status sc_st = sc_prepare(ctx->dev, slot, needs, 9u);
+    bm_status sc_st = sc_prepare(ctx->dev, slot, needs, 8u);
     if (sc_st != BM_OK) return sc_st;
 
     const float rho_i = params->rho_ice == 0.0f ? 917.0f : params->rho_ice;
@@ -6611,12 +6974,12 @@ static bm_status gia_encode_core(
     const float eta1 = params->eta_1 == 0.0f ? 1.0e21f : params->eta_1;
     const float w1 = two_mode ? (params->mode_w1 == 0.0f ? 0.5f : params->mode_w1) : 1.0f;
     const int tv_ice = (params->flags & BM_GEODYN_GIA_FLAG_TIME_VARYING_ICE) != 0u;
+    const int has_sc = (!tv_ice && ice_scale_in.buf != NULL);
 
     GeoGiaP gp;
     memset(&gp, 0, sizeof gp);
     gp.nx = nx; gp.ny = ny; gp.nt = nt; gp.n_sle = n_sle;
-    gp.mask = (tv_ice ? 1u : 0u) |
-              ((!tv_ice && ice_scale_in.buf != NULL) ? 2u : 0u) |
+    gp.mask = (tv_ice ? 1u : 0u) | (has_sc ? 2u : 0u) |
               (ocean_mask_in.buf ? 4u : 0u) | (two_mode ? 8u : 0u) |
               ((params->flags & BM_GEODYN_GIA_FLAG_UNIFORM_TAU) ? 16u : 0u) |
               (horiz_u_out.buf ? 32u : 0u) | (horiz_v_out.buf ? 64u : 0u) |
@@ -6633,10 +6996,8 @@ static bm_status gia_encode_core(
     gp.geoid_c = (GEO_TWO_PI_F * grav_G) / grav;
 
     id<MTLBuffer> b_ice = (__bridge id<MTLBuffer>)ice_load_in.buf;
-    id<MTLBuffer> b_isc = (!tv_ice && ice_scale_in.buf)
-                              ? (__bridge id<MTLBuffer>)ice_scale_in.buf
-                              : b_ice;
-    size_t isc_o = (!tv_ice && ice_scale_in.buf) ? ice_scale_in.off : ice_load_in.off;
+    id<MTLBuffer> b_isc = has_sc ? (__bridge id<MTLBuffer>)ice_scale_in.buf : b_ice;
+    size_t isc_o = has_sc ? ice_scale_in.off : ice_load_in.off;
     id<MTLBuffer> b_oc = ocean_mask_in.buf ? (__bridge id<MTLBuffer>)ocean_mask_in.buf : b_ice;
     size_t oc_o = ocean_mask_in.buf ? ocean_mask_in.off : ice_load_in.off;
     id<MTLBuffer> b_up = (__bridge id<MTLBuffer>)uplift_out.buf;
@@ -6652,17 +7013,27 @@ static bm_status gia_encode_core(
     id<MTLBuffer> gred_b = slot->bufs[0];
     id<MTLBuffer> red_b = slot->bufs[1];
     id<MTLBuffer> wtr_b = slot->bufs[2];
-    id<MTLBuffer> tbl_b = slot->bufs[3];
-    id<MTLBuffer> cpx1 = slot->bufs[4];
-    id<MTLBuffer> cpx2 = slot->bufs[5];
-    id<MTLBuffer> m1_b = slot->bufs[6];
-    id<MTLBuffer> m2_b = slot->bufs[7];
-    id<MTLBuffer> hcpx = slot->bufs[8];
+    id<MTLBuffer> cpx1 = slot->bufs[3];
+    id<MTLBuffer> cpx2 = slot->bufs[4];
+    id<MTLBuffer> m1_b = slot->bufs[5];
+    id<MTLBuffer> m2_b = slot->bufs[6];
+    id<MTLBuffer> hcpx = slot->bufs[7];
+
+    const uint32_t logNx = geo_log2_pow2(nx);
+    const uint32_t logNy = geo_log2_pow2(ny);
+    const uint32_t logM = logNx - 1u;
+    const uint32_t M = nx >> 1u;
+    uint32_t tg_m = M <= 256u ? M : 256u; if (tg_m < 32u) tg_m = 32u;
+    uint32_t tg_x = nx <= 256u ? nx : 256u; if (tg_x < 32u) tg_x = 32u;
+    uint32_t tg_y = ny <= 256u ? ny : 256u; if (tg_y < 32u) tg_y = 32u;
+    const size_t col_sm_bytes = (ny <= 1024u ? 2u : 1u) * (size_t)ny * 8u;
 
     id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
     if (enc == nil) return BM_ERR_METAL;
 
     enc_zero_buf(enc, cache, st_buf, 0u, (uint32_t)(sizeof(GeoStatHost) / 4u));
+    enc_zero_buf(enc, cache, m1_b, 0u, half_n * 2u);
+    if (two_mode) enc_zero_buf(enc, cache, m2_b, 0u, half_n * 2u);
 
     [enc setComputePipelineState:cache->pso[PSO_GIA_VAL_OC]];
     [enc setBuffer:b_ice offset:ice_load_in.off atIndex:0];
@@ -6682,67 +7053,89 @@ static bm_status gia_encode_core(
     [enc dispatchThreadgroups:MTLSizeMake(1u, 1u, 1u)
         threadsPerThreadgroup:MTLSizeMake(32u, 1u, 1u)];
 
-    [enc setComputePipelineState:cache->pso[PSO_GIA_PRECOMPUTE]];
-    [enc setBuffer:tbl_b offset:0 atIndex:0];
-    [enc setBuffer:m1_b offset:0 atIndex:1];
-    [enc setBuffer:m2_b offset:0 atIndex:2];
-    [enc setBuffer:b_rs offset:rsl_out.off atIndex:3];
-    [enc setBuffer:st_buf offset:0 atIndex:4];
-    [enc setBytes:&gp length:sizeof gp atIndex:5];
-    enc_2d(enc, cache->pso[PSO_GIA_PRECOMPUTE], ny, nx, 16u, 16u);
-
     for (uint32_t step = 0u; step < nt; step++) {
         for (uint32_t sle = 0u; sle < n_sle; sle++) {
             gp.step = step;
             gp.sle = sle;
             gp.commit_mode = (sle + 1u == n_sle) ? 1u : 0u;
 
-            [enc setComputePipelineState:cache->pso[PSO_GIA_BUILD_LOAD]];
+            // Pass 1: Fused build-load + R2C half-length row FFT -> cpx1[ny][nx/2 + 1]
+            [enc setComputePipelineState:cache->pso[PSO_GIA_FFT_FWD_ROWS]];
             [enc setBuffer:b_ice offset:ice_load_in.off atIndex:0];
             [enc setBuffer:b_isc offset:isc_o atIndex:1];
             [enc setBuffer:b_oc offset:oc_o atIndex:2];
-            [enc setBuffer:b_rs offset:rsl_out.off atIndex:3];
-            [enc setBuffer:cpx1 offset:0 atIndex:4];
-            [enc setBuffer:red_b offset:0 atIndex:5];
-            [enc setBuffer:st_buf offset:0 atIndex:6];
-            [enc setBytes:&gp length:sizeof gp atIndex:7];
-            [enc dispatchThreadgroups:MTLSizeMake(n_blks, 1u, 1u)
-                threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
+            [enc setBuffer:b_ge offset:geoid_out.off atIndex:3];
+            [enc setBuffer:gred_b offset:0 atIndex:4];
+            [enc setBuffer:cpx1 offset:0 atIndex:5];
+            [enc setBuffer:red_b offset:0 atIndex:6];
+            [enc setBuffer:st_buf offset:0 atIndex:7];
+            [enc setBytes:&gp length:sizeof gp atIndex:8];
+            [enc setBytes:&logM length:sizeof logM atIndex:9];
+            [enc setThreadgroupMemoryLength:(size_t)M * 8u atIndex:0];
+            [enc dispatchThreadgroups:MTLSizeMake(ny, 1u, 1u)
+                threadsPerThreadgroup:MTLSizeMake(tg_m, 1u, 1u)];
 
-            if (sle == 0u) {
+            if (sle == 0u && (tv_ice || has_sc)) {
                 [enc setComputePipelineState:cache->pso[PSO_GIA_ICE_FIN]];
                 [enc setBuffer:red_b offset:0 atIndex:0];
                 [enc setBuffer:gred_b offset:0 atIndex:1];
                 [enc setBuffer:st_buf offset:0 atIndex:2];
-                [enc setBytes:&n_blks length:sizeof n_blks atIndex:3];
+                [enc setBytes:&ny length:sizeof ny atIndex:3];
                 [enc dispatchThreadgroups:MTLSizeMake(1u, 1u, 1u)
-                    threadsPerThreadgroup:MTLSizeMake(32u, 1u, 1u)];
+                    threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
             }
 
-            enc_fft2d_fwd_to_transposed(enc, cache, cpx1, cpx2, st_buf, nx, ny);
+            // Pass 2: Half-width transpose [ny][nx/2+1] -> cpx2[nx/2+1][ny] (writes into cpx2; use cpx1 as temp? No: cpx1 -> cpx2, wait col_spec reads cpx2 & writes cpx2!)
+            // Wait: col_spec reads half_cpx2[0..M] and writes full_cpx2[0..nx-1]!
+            // To avoid write-after-read race across threadgroups (kx writes nx-kx), keep half_cpx2 in cpx1?
+            // cpx1 holds [ny][M+1] -> transpose into cpx2[M+1][ny] -> col_spec reads cpx2[0..M] and writes cpx1[0..nx-1]!
+            // Then transpose2 transposes cpx1[nx][ny] -> cpx2[ny][nx], and ifft_rows reads cpx2[ny][nx]!
+            uint32_t d_fwd[2] = {half_cols, ny};
+            [enc setComputePipelineState:cache->pso[PSO_CPX_TRANSPOSE]];
+            [enc setBuffer:cpx1 offset:0 atIndex:0];
+            [enc setBuffer:cpx2 offset:0 atIndex:1];
+            [enc setBuffer:st_buf offset:0 atIndex:2];
+            [enc setBytes:d_fwd length:sizeof d_fwd atIndex:3];
+            [enc dispatchThreadgroups:MTLSizeMake(div_up(half_cols, 16u), div_up(ny, 16u), 1u)
+                threadsPerThreadgroup:MTLSizeMake(16u, 16u, 1u)];
 
-            [enc setComputePipelineState:cache->pso[PSO_GIA_SPECTRAL]];
+            // Pass 3: Fused Forward Col-FFT + Spectral Normal-Mode Update + Inverse Col-IFFT (cpx2 -> cpx1)
+            [enc setComputePipelineState:cache->pso[PSO_GIA_COL_SPEC_IFFT]];
             [enc setBuffer:cpx2 offset:0 atIndex:0];
-            [enc setBuffer:tbl_b offset:0 atIndex:1];
+            [enc setBuffer:cpx1 offset:0 atIndex:1];
             [enc setBuffer:m1_b offset:0 atIndex:2];
             [enc setBuffer:m2_b offset:0 atIndex:3];
             [enc setBuffer:hcpx offset:0 atIndex:4];
             [enc setBuffer:st_buf offset:0 atIndex:5];
             [enc setBytes:&gp length:sizeof gp atIndex:6];
-            enc_2d(enc, cache->pso[PSO_GIA_SPECTRAL], ny, nx, 16u, 16u);
+            [enc setBytes:&logNy length:sizeof logNy atIndex:7];
+            [enc setThreadgroupMemoryLength:col_sm_bytes atIndex:0];
+            [enc dispatchThreadgroups:MTLSizeMake(half_cols, 1u, 1u)
+                threadsPerThreadgroup:MTLSizeMake(tg_y, 1u, 1u)];
 
-            enc_fft2d_inv_from_transposed(enc, cache, cpx2, cpx1, st_buf, nx, ny);
-
-            [enc setComputePipelineState:cache->pso[PSO_GIA_UNPACK_OC]];
+            // Pass 4: Transpose cpx1[nx][ny] -> cpx2[ny][nx]
+            uint32_t d_inv[2] = {ny, nx};
+            [enc setComputePipelineState:cache->pso[PSO_CPX_TRANSPOSE]];
             [enc setBuffer:cpx1 offset:0 atIndex:0];
+            [enc setBuffer:cpx2 offset:0 atIndex:1];
+            [enc setBuffer:st_buf offset:0 atIndex:2];
+            [enc setBytes:d_inv length:sizeof d_inv atIndex:3];
+            [enc dispatchThreadgroups:MTLSizeMake(div_up(ny, 16u), div_up(nx, 16u), 1u)
+                threadsPerThreadgroup:MTLSizeMake(16u, 16u, 1u)];
+
+            // Pass 5: Fused Inverse Row-IFFT + Unpack (diff / geoid+uplift) + Ocean Integral
+            [enc setComputePipelineState:cache->pso[PSO_GIA_IFFT_ROWS_UNPACK]];
+            [enc setBuffer:cpx2 offset:0 atIndex:0];
             [enc setBuffer:b_oc offset:oc_o atIndex:1];
             [enc setBuffer:b_ge offset:geoid_out.off atIndex:2];
             [enc setBuffer:b_up offset:uplift_out.off atIndex:3];
             [enc setBuffer:red_b offset:0 atIndex:4];
             [enc setBuffer:st_buf offset:0 atIndex:5];
             [enc setBytes:&gp length:sizeof gp atIndex:6];
-            [enc dispatchThreadgroups:MTLSizeMake(n_blks, 1u, 1u)
-                threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
+            [enc setBytes:&logNx length:sizeof logNx atIndex:7];
+            [enc setThreadgroupMemoryLength:(size_t)nx * 8u atIndex:0];
+            [enc dispatchThreadgroups:MTLSizeMake(ny, 1u, 1u)
+                threadsPerThreadgroup:MTLSizeMake(tg_x, 1u, 1u)];
 
             if (ocean_mask_in.buf != NULL) {
                 [enc setComputePipelineState:cache->pso[PSO_GIA_CEUST_FIN]];
@@ -6750,24 +7143,28 @@ static bm_status gia_encode_core(
                 [enc setBuffer:gred_b offset:0 atIndex:1];
                 [enc setBuffer:st_buf offset:0 atIndex:2];
                 [enc setBytes:&gp length:sizeof gp atIndex:3];
-                [enc setBytes:&n_blks length:sizeof n_blks atIndex:4];
+                [enc setBytes:&ny length:sizeof ny atIndex:4];
                 [enc dispatchThreadgroups:MTLSizeMake(1u, 1u, 1u)
-                    threadsPerThreadgroup:MTLSizeMake(32u, 1u, 1u)];
+                    threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
             }
-
-            [enc setComputePipelineState:cache->pso[PSO_GIA_SLE_UPD]];
-            [enc setBuffer:b_oc offset:oc_o atIndex:0];
-            [enc setBuffer:b_ge offset:geoid_out.off atIndex:1];
-            [enc setBuffer:b_up offset:uplift_out.off atIndex:2];
-            [enc setBuffer:b_rs offset:rsl_out.off atIndex:3];
-            [enc setBuffer:gred_b offset:0 atIndex:4];
-            [enc setBuffer:wtr_b offset:0 atIndex:5];
-            [enc setBuffer:st_buf offset:0 atIndex:6];
-            [enc setBytes:&gp length:sizeof gp atIndex:7];
-            [enc dispatchThreadgroups:MTLSizeMake(n_blks, 1u, 1u)
-                threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
         }
     }
+
+    // Materialize final rsl_out and water-mass integral ONCE after time loop!
+    gp.step = nt - 1u;
+    gp.sle = n_sle - 1u;
+    gp.commit_mode = 1u;
+    [enc setComputePipelineState:cache->pso[PSO_GIA_SLE_UPD]];
+    [enc setBuffer:b_oc offset:oc_o atIndex:0];
+    [enc setBuffer:b_ge offset:geoid_out.off atIndex:1];
+    [enc setBuffer:b_up offset:uplift_out.off atIndex:2];
+    [enc setBuffer:b_rs offset:rsl_out.off atIndex:3];
+    [enc setBuffer:gred_b offset:0 atIndex:4];
+    [enc setBuffer:wtr_b offset:0 atIndex:5];
+    [enc setBuffer:st_buf offset:0 atIndex:6];
+    [enc setBytes:&gp length:sizeof gp atIndex:7];
+    [enc dispatchThreadgroups:MTLSizeMake(n_blks, 1u, 1u)
+        threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
 
     if (want_horiz) {
         enc_fft2d_inv_from_transposed(enc, cache, hcpx, cpx1, st_buf, nx, ny);

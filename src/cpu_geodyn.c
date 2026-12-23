@@ -305,15 +305,18 @@ static inline float32x4_t neon_logf4_pos(float32x4_t x)
     uint32x4_t gt = vcgtq_f32(m, vdupq_n_f32(1.41421356237f));
     m = vbslq_f32(gt, vmulq_f32(m, vdupq_n_f32(0.5f)), m);
     exp_i = vaddq_s32(exp_i, vreinterpretq_s32_u32(vshrq_n_u32(gt, 31)));
+    // Division-free Estrin minimax log(1 + f) on [sqrt(0.5)-1, sqrt(2)-1], max err 7.1e-9
     float32x4_t f = vsubq_f32(m, vdupq_n_f32(1.0f));
-    float32x4_t u = vdivq_f32(f, vaddq_f32(m, vdupq_n_f32(1.0f)));
-    float32x4_t u2 = vmulq_f32(u, u);
-    float32x4_t p = vdupq_n_f32(0.22222222f);
-    p = vfmaq_f32(vdupq_n_f32(0.28571429f), p, u2);
-    p = vfmaq_f32(vdupq_n_f32(0.40000000f), p, u2);
-    p = vfmaq_f32(vdupq_n_f32(0.66666667f), p, u2);
-    p = vfmaq_f32(vdupq_n_f32(2.0f), p, u2);
-    float32x4_t lm = vmulq_f32(u, p);
+    float32x4_t f2 = vmulq_f32(f, f);
+    float32x4_t f4 = vmulq_f32(f2, f2);
+    float32x4_t p0 = vfmaq_f32(vdupq_n_f32(3.333333073e-01f), f, vdupq_n_f32(-2.500030642e-01f));
+    float32x4_t p1 = vfmaq_f32(vdupq_n_f32(2.000104510e-01f), f, vdupq_n_f32(-1.664128148e-01f));
+    float32x4_t p2 = vfmaq_f32(vdupq_n_f32(1.421449576e-01f), f, vdupq_n_f32(-1.299818347e-01f));
+    float32x4_t p3 = vfmaq_f32(vdupq_n_f32(1.262232087e-01f), f, vdupq_n_f32(-7.902745824e-02f));
+    float32x4_t q0 = vfmaq_f32(p0, f2, p1);
+    float32x4_t q1 = vfmaq_f32(p2, f2, p3);
+    float32x4_t poly = vfmaq_f32(q0, f4, q1);
+    float32x4_t lm = vfmaq_f32(f, f2, vfmaq_f32(vdupq_n_f32(-0.5f), f, poly));
     float32x4_t ef = vcvtq_f32_s32(exp_i);
     return vfmaq_f32(lm, ef, vdupq_n_f32(0.69314718056f));
 }
@@ -2332,6 +2335,44 @@ static inline void okada_eval_ubc_corner(
         bx0 += z * cx0; bx1 += z * cx1; bx2 += z * cx2;
         by0 += z * cy0; by1 += z * cy1; by2 += z * cy2;
         bz0 += z * cz0; bz1 += z * cz1; bz2 += z * cz2;
+    } else {
+        // At z == 0, ua(r) - ua(i) cancels for val, gx, gy and contributes +2*(de*sd - dq*cd) to bz
+        float f1 = 0.5f * (1.0f - alpha), f2 = 0.5f * alpha;
+        float de0 = 0.0f, de1 = 0.0f, de2 = 0.0f;
+        float dq0 = 0.0f, dq1 = 0.0f, dq2 = 0.0f;
+        if (u1 != 0.0f) {
+            float e0 = 0.5f * tt_et - f2 * xi * q * invR3;
+            float e1 = -f2 * et * q * invR3;
+            float e2 = f1 * invR + f2 * q * q * invR3;
+            float q0 = 0.5f * tt_q + f2 * xi * (y11 - q * q * y32);
+            float q1 = f2 * (invR - q * q * invR3);
+            float q2 = f1 * q * y11 - f2 * q * (2.0f * y11 - q * q * y32);
+            de0 += u1 * e0; de1 += u1 * (e1 * cd - e2 * sd); de2 += u1 * (e1 * sd + e2 * cd);
+            dq0 += u1 * q0; dq1 += u1 * (q1 * cd - q2 * sd); dq2 += u1 * (q1 * sd + q2 * cd);
+        }
+        if (u2 != 0.0f) {
+            float e0 = -f2 * et * q * invR3;
+            float e1 = 0.5f * tt_et + f2 * q * (x11 - et * et * x32);
+            float e2 = f1 * et * x11 + f2 * et * q * q * x32;
+            float q0 = f2 * (invR - q * q * invR3);
+            float q1 = 0.5f * tt_q + f2 * et * (x11 - q * q * x32);
+            float q2 = f1 * q * x11 - f2 * q * (2.0f * x11 - q * q * x32);
+            de0 += u2 * e0; de1 += u2 * (e1 * cd - e2 * sd); de2 += u2 * (e1 * sd + e2 * cd);
+            dq0 += u2 * q0; dq1 += u2 * (q1 * cd - q2 * sd); dq2 += u2 * (q1 * sd + q2 * cd);
+        }
+        if (u3i != 0.0f) {
+            float e0 = -f1 * invR + f2 * q * q * invR3;
+            float e1 = -f1 * et * x11 + f2 * et * q * q * x32;
+            float e2 = 0.5f * tt_et - f2 * q * (x11 - et * et * x32 - xi * invR3);
+            float q0 = -f1 * q * y11 - f2 * q * (2.0f * y11 - q * q * y32);
+            float q1 = -f1 * q * x11 - f2 * q * (2.0f * x11 - q * q * x32);
+            float q2 = 0.5f * tt_q - f2 * ((et * x11 + xi * y11) - q * q * (et * x32 + xi * y32));
+            de0 += u3i * e0; de1 += u3i * (e1 * cd - e2 * sd); de2 += u3i * (e1 * sd + e2 * cd);
+            dq0 += u3i * q0; dq1 += u3i * (q1 * cd - q2 * sd); dq2 += u3i * (q1 * sd + q2 * cd);
+        }
+        bz0 += 2.0f * (de0 * sd - dq0 * cd);
+        bz1 += 2.0f * (de1 * sd - dq1 * cd);
+        bz2 += 2.0f * (de2 * sd - dq2 * cd);
     }
 
     gx[0] += sgn * bx0; gx[1] += sgn * bx1; gx[2] += sgn * bx2;
@@ -2412,7 +2453,7 @@ static void okada_range_worker(void *vctx, uint32_t pid)
             for (int a = 0; a < 2; a++) {
                 for (int b = 0; b < 2; b++) {
                     float sgn = sgns[a] * sgns[b];
-                    if (oz != 0.0f || rp.need_grad) {
+                    if (oz != 0.0f) {
                         okada_eval_ua_corner(xis[a], er[b], q_r, fp.sd, fp.cd,
                                              1.0f, rp.f1, rp.f2, fp.u1, fp.u2,
                                              fp.u3i, rp.soft2, rp.need_grad,
@@ -3587,35 +3628,68 @@ static void visco_range_worker(void *vctx, uint32_t pid)
     // Fast 4-wide NEON path for pure Maxwell / Burgers batches with prescribed slip rate (k_spr == 0)
     // and scalar exact path for general / coupled spring-slider patches.
     for (uint32_t b = s0; b < s1; ) {
-        // Check if next 4 patches are valid and eligible for NEON fast path
+        // Check if next 4 patches are valid and eligible for 4-wide NEON Maxwell+Burgers fast path
         if (b + 4u <= s1 && !creep && !slip_law && c->strain_rate == NULL &&
             c->vel_out == NULL) {
             int can_neon = 1;
-            float gm4[4], em4[4], gk4[4], ek4[4], sig04[4], ed4[4];
-            float mu04[4], a4[4], b4[4], dc4[4], v04[4], vi4[4], th4[4];
+            float sig1_4[4], sig2_4[4], e1_4[4], e2_4[4], c1_4[4], c2_4[4];
+            float ed4[4], mu04[4], a4[4], b4[4], dc4[4], v04[4], vi4[4], th4[4];
             for (int k = 0; k < 4; k++) {
                 const float *cfg = c->patch_cfg + (size_t)(b + (uint32_t)k) * BM_GEODYN_VISCO_CFG_STRIDE;
                 int nf_bad = 0;
                 for (int q = 0; q < 16; q++) if (!isfinite(cfg[q])) nf_bad = 1;
-                if (nf_bad || cfg[0] <= 0.0f || cfg[1] <= 0.0f || cfg[2] != 0.0f ||
-                    cfg[3] < 0.0f || cfg[6] <= 0.0f || cfg[7] < 0.0f ||
+                const int is_el_k = elastic_fl || cfg[1] >= 1.0e30f;
+                if (nf_bad || cfg[0] <= 0.0f || (!is_el_k && cfg[1] <= 0.0f) ||
+                    cfg[2] < 0.0f || cfg[3] < 0.0f ||
+                    (cfg[2] > 0.0f && !is_el_k && cfg[3] <= 0.0f) ||
+                    cfg[6] <= 0.0f || cfg[7] < 0.0f ||
                     cfg[8] <= 0.0f || cfg[9] < 0.0f || cfg[10] <= 0.0f ||
                     cfg[11] <= 0.0f || cfg[12] <= 0.0f || cfg[13] <= 0.0f ||
                     cfg[14] != 0.0f || cfg[15] < 0.0f) {
                     can_neon = 0;
                     break;
                 }
-                gm4[k] = cfg[0]; em4[k] = cfg[1]; gk4[k] = cfg[2]; ek4[k] = cfg[3];
-                sig04[k] = cfg[4]; ed4[k] = cfg[5];
+                const float Gm = cfg[0], etam = cfg[1], Gk = cfg[2], etak = cfg[3];
+                const float sig0 = cfg[4], ed = cfg[5];
+                ed4[k] = ed;
                 mu04[k] = cfg[7]; a4[k] = cfg[8]; b4[k] = cfg[9];
                 dc4[k] = cfg[10]; v04[k] = cfg[11]; vi4[k] = cfg[12]; th4[k] = cfg[13];
+                if (is_el_k) {
+                    sig1_4[k] = sig0; sig2_4[k] = 0.0f;
+                    e1_4[k] = 1.0f; e2_4[k] = 0.0f;
+                    c1_4[k] = Gm * dt * ed; c2_4[k] = 0.0f;
+                } else if (!(Gk > 0.0f && etak > 0.0f)) {
+                    float xm = (Gm * dt) / etam;
+                    sig1_4[k] = sig0; sig2_4[k] = 0.0f;
+                    e1_4[k] = xm > 80.0f ? 0.0f : expf(-xm);
+                    e2_4[k] = 0.0f;
+                    c1_4[k] = dt * Gm * phi1_neg_f32(xm) * ed;
+                    c2_4[k] = 0.0f;
+                } else {
+                    float rm = Gm / etam, rk = Gk / etak, rmk = Gm / etak;
+                    float p1 = rm + rk + rmk, p2 = rm * rk;
+                    float disc = hypotf(rk + rmk - rm, 2.0f * sqrtf(rm * rmk));
+                    float lam1 = 0.5f * (p1 + disc);
+                    float lam2 = lam1 > 0.0f ? (p2 / lam1) : 0.0f;
+                    float g1 = disc > 0.0f ? Gm * ((lam1 - rk) / disc) : Gm;
+                    float g2 = Gm - g1;
+                    float w1 = g1 / Gm;
+                    sig1_4[k] = sig0 * w1;
+                    sig2_4[k] = sig0 - sig1_4[k];
+                    float x1 = lam1 * dt, x2 = lam2 * dt;
+                    e1_4[k] = x1 > 80.0f ? 0.0f : expf(-x1);
+                    e2_4[k] = x2 > 80.0f ? 0.0f : expf(-x2);
+                    c1_4[k] = dt * g1 * phi1_neg_f32(x1) * ed;
+                    c2_4[k] = dt * g2 * phi1_neg_f32(x2) * ed;
+                }
             }
             if (can_neon) {
-                (void)gk4; (void)ek4;
-                float32x4_t vgm = vld1q_f32(gm4);
-                float32x4_t vem = vld1q_f32(em4);
-                float32x4_t vsig = vld1q_f32(sig04);
-                float32x4_t ved = vld1q_f32(ed4);
+                float32x4_t vs1 = vld1q_f32(sig1_4);
+                float32x4_t vs2 = vld1q_f32(sig2_4);
+                float32x4_t ve1 = vld1q_f32(e1_4);
+                float32x4_t ve2 = vld1q_f32(e2_4);
+                float32x4_t vc1 = vld1q_f32(c1_4);
+                float32x4_t vc2 = vld1q_f32(c2_4);
                 float32x4_t vmu0 = vld1q_f32(mu04);
                 float32x4_t va = vld1q_f32(a4);
                 float32x4_t vb = vld1q_f32(b4);
@@ -3625,23 +3699,16 @@ static void visco_range_worker(void *vctx, uint32_t pid)
                 float32x4_t vth = vld1q_f32(th4);
                 float32x4_t vdt = vdupq_n_f32(dt);
 
-                uint32x4_t is_el = elastic_fl
-                    ? vdupq_n_u32(0xFFFFFFFFu)
-                    : vcgeq_f32(vem, vdupq_n_f32(1.0e30f));
-                float32x4_t xm = vbslq_f32(is_el, vdupq_n_f32(0.0f),
-                                           vdivq_f32(vmulq_f32(vgm, vdt), vem));
-                float32x4_t em_dec = vbslq_f32(is_el, vdupq_n_f32(1.0f),
-                                               neon_expf4_clamped(vnegq_f32(xm)));
-                float32x4_t pm1 = vbslq_f32(is_el, vdupq_n_f32(1.0f),
-                                            neon_phi1_neg_f4(xm));
-                float32x4_t s_add = vmulq_f32(vmulq_f32(vdt, vgm), vmulq_f32(pm1, ved));
-
                 float32x4_t xt = vdivq_f32(vmulq_f32(vvi, vdt), vdc);
                 float32x4_t et_dec = neon_expf4_clamped(vnegq_f32(xt));
                 float32x4_t th_add = vmulq_f32(vdt, neon_phi1_neg_f4(xt));
                 float32x4_t base_mu = vfmaq_f32(vmu0, va, neon_logf4_pos(vdivq_f32(vvi, vv0)));
                 float32x4_t v0_dc = vdivq_f32(vv0, vdc);
+                float32x4_t vfloor = vdupq_n_f32(1.0e-30f);
+                float32x4_t vsig = vaddq_f32(vs1, vs2);
                 float32x4_t vtpk = vabsq_f32(vsig);
+                const uint32x4_t exp_m = vdupq_n_u32(0x7F800000u);
+                uint32x4_t nf_acc = vdupq_n_u32(0u);
 
                 float *so0 = c->stress_out + (size_t)(b + 0u) * nt;
                 float *so1 = c->stress_out + (size_t)(b + 1u) * nt;
@@ -3652,29 +3719,61 @@ static void visco_range_worker(void *vctx, uint32_t pid)
                 float *mo2 = c->mu_out + (size_t)(b + 2u) * nt;
                 float *mo3 = c->mu_out + (size_t)(b + 3u) * nt;
 
-                int ok_v = 1;
-                for (uint32_t t = 0u; t < nt; t++) {
-                    vsig = vfmaq_f32(s_add, vsig, em_dec);
+                uint32_t t = 0u;
+                for (; t + 4u <= nt; t += 4u) {
+                    float32x4_t sg_r[4], mu_r[4];
+                    for (int q = 0; q < 4; q++) {
+                        vs1 = vfmaq_f32(vc1, vs1, ve1);
+                        vs2 = vfmaq_f32(vc2, vs2, ve2);
+                        vsig = vaddq_f32(vs1, vs2);
+                        vth = vfmaq_f32(th_add, vth, et_dec);
+                        float32x4_t vmu = vfmaq_f32(base_mu, vb,
+                            neon_logf4_pos(vmaxq_f32(vmulq_f32(v0_dc, vth), vfloor)));
+                        vtpk = vmaxq_f32(vtpk, vabsq_f32(vsig));
+                        nf_acc = vorrq_u32(nf_acc,
+                            vorrq_u32(vceqq_u32(vandq_u32(vreinterpretq_u32_f32(vsig), exp_m), exp_m),
+                                      vceqq_u32(vandq_u32(vreinterpretq_u32_f32(vmu), exp_m), exp_m)));
+                        sg_r[q] = vsig;
+                        mu_r[q] = vmu;
+                    }
+                    // 4x4 NEON transpose -> 16-byte sequential stores per patch
+                    float32x4_t s01_l = vtrn1q_f32(sg_r[0], sg_r[1]);
+                    float32x4_t s01_h = vtrn2q_f32(sg_r[0], sg_r[1]);
+                    float32x4_t s23_l = vtrn1q_f32(sg_r[2], sg_r[3]);
+                    float32x4_t s23_h = vtrn2q_f32(sg_r[2], sg_r[3]);
+                    vst1q_f32(so0 + t, vreinterpretq_f32_f64(vzip1q_f64(vreinterpretq_f64_f32(s01_l), vreinterpretq_f64_f32(s23_l))));
+                    vst1q_f32(so1 + t, vreinterpretq_f32_f64(vzip1q_f64(vreinterpretq_f64_f32(s01_h), vreinterpretq_f64_f32(s23_h))));
+                    vst1q_f32(so2 + t, vreinterpretq_f32_f64(vzip2q_f64(vreinterpretq_f64_f32(s01_l), vreinterpretq_f64_f32(s23_l))));
+                    vst1q_f32(so3 + t, vreinterpretq_f32_f64(vzip2q_f64(vreinterpretq_f64_f32(s01_h), vreinterpretq_f64_f32(s23_h))));
+
+                    float32x4_t m01_l = vtrn1q_f32(mu_r[0], mu_r[1]);
+                    float32x4_t m01_h = vtrn2q_f32(mu_r[0], mu_r[1]);
+                    float32x4_t m23_l = vtrn1q_f32(mu_r[2], mu_r[3]);
+                    float32x4_t m23_h = vtrn2q_f32(mu_r[2], mu_r[3]);
+                    vst1q_f32(mo0 + t, vreinterpretq_f32_f64(vzip1q_f64(vreinterpretq_f64_f32(m01_l), vreinterpretq_f64_f32(m23_l))));
+                    vst1q_f32(mo1 + t, vreinterpretq_f32_f64(vzip1q_f64(vreinterpretq_f64_f32(m01_h), vreinterpretq_f64_f32(m23_h))));
+                    vst1q_f32(mo2 + t, vreinterpretq_f32_f64(vzip2q_f64(vreinterpretq_f64_f32(m01_l), vreinterpretq_f64_f32(m23_l))));
+                    vst1q_f32(mo3 + t, vreinterpretq_f32_f64(vzip2q_f64(vreinterpretq_f64_f32(m01_h), vreinterpretq_f64_f32(m23_h))));
+                }
+                for (; t < nt; t++) {
+                    vs1 = vfmaq_f32(vc1, vs1, ve1);
+                    vs2 = vfmaq_f32(vc2, vs2, ve2);
+                    vsig = vaddq_f32(vs1, vs2);
                     vth = vfmaq_f32(th_add, vth, et_dec);
-                    if (!neon_vec4_all_finite(vsig) || !neon_vec4_all_finite(vth)) {
-                        ok_v = 0;
-                        fl |= GEO_ST_NONFINITE;
-                        break;
-                    }
                     float32x4_t vmu = vfmaq_f32(base_mu, vb,
-                        neon_logf4_pos(vmaxq_f32(vmulq_f32(v0_dc, vth), vdupq_n_f32(1.0e-30f))));
-                    if (!neon_vec4_all_finite(vmu)) {
-                        ok_v = 0;
-                        fl |= GEO_ST_NONFINITE;
-                        break;
-                    }
+                        neon_logf4_pos(vmaxq_f32(vmulq_f32(v0_dc, vth), vfloor)));
                     vtpk = vmaxq_f32(vtpk, vabsq_f32(vsig));
+                    nf_acc = vorrq_u32(nf_acc,
+                        vorrq_u32(vceqq_u32(vandq_u32(vreinterpretq_u32_f32(vsig), exp_m), exp_m),
+                                  vceqq_u32(vandq_u32(vreinterpretq_u32_f32(vmu), exp_m), exp_m)));
                     float st_s[4], st_m[4];
                     vst1q_f32(st_s, vsig);
                     vst1q_f32(st_m, vmu);
                     so0[t] = st_s[0]; so1[t] = st_s[1]; so2[t] = st_s[2]; so3[t] = st_s[3];
                     mo0[t] = st_m[0]; mo1[t] = st_m[1]; mo2[t] = st_m[2]; mo3[t] = st_m[3];
                 }
+                int ok_v = (vmaxvq_u32(nf_acc) == 0u) && neon_vec4_all_finite(vth);
+                if (!ok_v) fl |= GEO_ST_NONFINITE;
                 if (ok_v) {
                     float f_sig[4], f_th[4], f_tpk[4], f_mu[4];
                     vst1q_f32(f_sig, vsig);
@@ -3774,8 +3873,12 @@ static void visco_range_worker(void *vctx, uint32_t pid)
 
         float V = V_init, th = th_init, slip = 0.0f;
         float z_cur = logf(V_init / V0);
-        float mu_cur = mu0 + a * z_cur + b * 0.0f;
-        (void)mu_cur;
+        float base_mu_sc = mu0 + a * z_cur;
+        float x_sc = (V_init * dt) / Dc;
+        float et_sc = x_sc > 80.0f ? 0.0f : expf(-x_sc);
+        float th_add_sc = dt * phi1_neg_f32(x_sc);
+        float v0_dc_sc = V0 / Dc;
+        float mu_cur = base_mu_sc;
         float tau_pk = fabsf(sig0), vel_pk = V_init;
         float *so = c->stress_out + (size_t)b * nt;
         float *mo = c->mu_out + (size_t)b * nt;
@@ -3805,11 +3908,11 @@ static void visco_range_worker(void *vctx, uint32_t pid)
 
             if (k_spr == 0.0f) {
                 // Prescribed slip rate V = V_init
-                th = rs_theta_step(th, V_init, Dc, dt, slip_law, NULL);
+                if (!slip_law) th = th * et_sc + th_add_sc;
+                else th = rs_theta_step(th, V_init, Dc, dt, 1, NULL);
                 V = V_init;
                 slip += V * dt;
-                mu_cur = mu0 + a * logf(V / V0) +
-                         bp * logf(fmaxf((V0 * th) / Dc, 1.0e-30f));
+                mu_cur = base_mu_sc + bp * logf(fmaxf(v0_dc_sc * th, 1.0e-30f));
             } else {
                 // Coupled spring-slider + radiation damping via 2-stage L-stable SDIRK2
                 float h1 = gamma * dt, h2 = (1.0f - gamma) * dt;
