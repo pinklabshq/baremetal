@@ -346,7 +346,8 @@ if(NOT CMAKE_C_FLAGS MATCHES "-fsanitize" AND NOT BM_SANITIZE)
             $<TARGET_FILE:test_nuclear> $<TARGET_FILE:test_aero>
             $<TARGET_FILE:test_gr> $<TARGET_FILE:test_battery>
             $<TARGET_FILE:test_econ> $<TARGET_FILE:test_biomed>
-            $<TARGET_FILE:test_geodyn> $<TARGET_FILE:test_mech>)
+            $<TARGET_FILE:test_geodyn> $<TARGET_FILE:test_mech>
+            $<TARGET_FILE:test_mag>)
   set_tests_properties(sme_streaming_only PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 # The listings under tests/sme say the check itself works: it must reject SVE
@@ -2992,3 +2993,29 @@ target_link_libraries(test_mech PRIVATE
   "-framework Foundation")
 add_test(NAME mech_hw COMMAND test_mech hw)
 set_tests_properties(mech_hw PROPERTIES LABELS hw TIMEOUT 600)
+
+# test_mag verifies the whole-machine baremetal computational micromagnetics
+# and spintronics engine: strict NONFINITE > RANGE > ARG validation with
+# derived-product overflow and zero-coeff safety, exact Larmor precession +
+# Gilbert switching law + Slonczewski anti-damping threshold, exact cube &
+# thin-film Newell-Williams-Dunlop demagnetization + reciprocity + direct
+# O(N^2) parity, exact Berg-Luscher quantized winding Q + monotonic energy
+# descent under periodic & open BCs + chiral helix wavevector + Skyrmion Hall
+# deflection sign inversion, exact Stoner-Wohlfarth astroid & reversible/square
+# loops & branch symmetry, exact CI-GNEB uniaxial barrier & gradient & manifold
+# orthogonality, exact Langevin equilibrium & zero-field thermal equipartition,
+# and 4-thread CPU TSan stress (non-hw). mag_hw covers 1T/10T/GPU/HETERO/AUTO
+# parity across all six pillars (including 2D/3D demag and SG32/TG64 GNEB),
+# 4-mode MTLStorageModePrivate with NONFINITE > RANGE & single-thread NaN
+# zero-deadlock, single-CB chaining of all six _encode APIs at off=4 between
+# 0xA5 guard canaries + pre-encoder atomicity + 8 in-flight CBs, extreme
+# 0.01/0.50/0.99 HETERO splits + unaligned fallback + 66-call recalibration,
+# and 4-caller shared-handle GPU/HETERO/_encode TSan stress.
+bm_add_test(test_mag SOURCES test_mag.m)
+target_compile_options(test_mag PRIVATE
+  $<$<COMPILE_LANGUAGE:OBJC>:-fobjc-arc>)
+target_link_libraries(test_mag PRIVATE
+  "-framework Metal"
+  "-framework Foundation")
+add_test(NAME mag_hw COMMAND test_mag hw)
+set_tests_properties(mag_hw PROPERTIES LABELS hw TIMEOUT 600)
