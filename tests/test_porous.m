@@ -2521,6 +2521,217 @@ static void test_hw_tsan_stress(id<MTLDevice> dev, id<MTLCommandQueue> q,
     bm_gpu_porous_set_split(c_het, 0.0f);
 }
 
+static void test_cpu_audit_hardening(void)
+{
+    // 1. Extreme-scale Langmuir quadratic must not overflow b^2 (|b| > 1e19)
+    //    for both b > +1e19 (high q_max) and b < -1e19 (high k_lang * c).
+    {
+        const uint32_t nx = 8u, ny = 4u, nz = 4u;
+        const size_t n = (size_t)nx * ny * nz;
+        float *ci = (float *)malloc(n * sizeof(float));
+        float *co = (float *)malloc(n * sizeof(float));
+        // Branch b > +1e19: q_max=1e20, k_lang=1, c~1e-6 -> b~1e20, b^2=+Inf
+        bm_porous_transport_desc td_pos = bm_porous_transport_desc_default(
+            nz, ny, nx, 4u, BM_POROUS_TVD_VAN_LEER, BM_POROUS_SORP_LANGMUIR,
+            BM_POROUS_TRANS_CLOSED);
+        td_pos.dt = 0.01f;
+        td_pos.vx0 = 0.0f; td_pos.vy0 = 0.0f; td_pos.vz0 = 0.0f;
+        td_pos.d_mol = 0.0f; td_pos.q_max = 1e20f; td_pos.k_langmuir = 1.0f;
+        td_pos.decay_lambda = 0.0f;
+        for (size_t i = 0u; i < n; i++) ci[i] = 1e-6f * (1.0f + 0.05f * (float)(i & 15u));
+        CHECK(bm_cpu_porous_transport_f32(&td_pos, ci, NULL, NULL, NULL, NULL, co,
+                                          NULL, NULL) == BM_OK,
+              "cpu extreme langmuir pos-b rc");
+        const double err_pos = rel_l2(co, ci, n);
+        CHECK(isfinite(err_pos) && err_pos < 1e-4,
+              "cpu extreme langmuir pos-b rel=%g", err_pos);
+        // Branch b < -1e19: q_max=1, k_lang=1e10, c~1e10 -> b~-1e20, b^2=+Inf
+        bm_porous_transport_desc td_neg = td_pos;
+        td_neg.q_max = 1.0f; td_neg.k_langmuir = 1e10f;
+        for (size_t i = 0u; i < n; i++) ci[i] = 1e10f * (1.0f + 0.05f * (float)(i & 15u));
+        CHECK(bm_cpu_porous_transport_f32(&td_neg, ci, NULL, NULL, NULL, NULL, co,
+                                          NULL, NULL) == BM_OK,
+              "cpu extreme langmuir neg-b rc");
+        const double err_neg = rel_l2(co, ci, n);
+        CHECK(isfinite(err_neg) && err_neg < 1e-4,
+              "cpu extreme langmuir neg-b rel=%g", err_neg);
+        free(ci);
+        free(co);
+    }
+
+    // 2. Derived-parameter overflow guards return BM_ERR_RANGE cleanly
+    {
+        bm_porous_darcy3d_desc dd = bm_porous_darcy3d_desc_default(
+            1u, 4u, 4u, 4u, BM_POROUS_DARCY_DIRICHLET_X);
+        dd.dx = 1e-12f;
+        dd.dy = 1e12f;
+        CHECK(bm_porous_darcy3d_desc_check(&dd) == BM_ERR_RANGE,
+              "darcy extreme aspect overflow -> RANGE");
+
+        bm_porous_biot_desc bd = bm_porous_biot_desc_default(
+            1u, 4u, 4u, 1u, BM_POROUS_BIOT_CONSOLIDATION);
+        bd.lame_lambda = 3e38f;
+        bd.lame_mu = 2e38f;
+        CHECK(bm_porous_biot_desc_check(&bd) == BM_ERR_RANGE,
+              "biot h_mod overflow -> RANGE");
+
+        bm_porous_dual_poro_desc dp = bm_porous_dual_poro_desc_default(
+            1u, 1u, 8u, 1u, BM_POROUS_DP_DIRICHLET_BOTH);
+        dp.sigma = 1e25f;
+        dp.km = 1e25f;
+        dp.mu = 1.0f;
+        CHECK(bm_porous_dual_poro_desc_check(&dp) == BM_ERR_RANGE,
+              "dual_poro gamma overflow -> RANGE");
+    }
+}
+
+static void test_hw_audit_hardening(id<MTLDevice> dev, bm_gpu_porous *c_gpu,
+                                    bm_gpu_porous *c_het)
+{
+    uint64_t seed = 0xA177BEEFull;
+
+    // 1. Odd 15x15 (n=225, n % 256 != 0) 2D dual-permeability GPU vs CPU parity
+    {
+        const uint32_t B = 4u, nx = 15u, ny = 15u;
+        const size_t tot = (size_t)B * nx * ny;
+        bm_porous_dual_poro_desc dp = bm_porous_dual_poro_desc_default(
+            B, ny, nx, 6u, BM_POROUS_DP_DIRICHLET_BOTH);
+        dp.dt = 0.03f;
+        dp.k_mat_flow = 0.25f;
+        dp.p_bc = 1.5f;
+        float *pfi = (float *)malloc(tot * sizeof(float));
+        float *pmi = (float *)malloc(tot * sizeof(float));
+        float *kf = (float *)malloc(tot * sizeof(float));
+        float *sf = (float *)malloc(tot * sizeof(float));
+        float *sm = (float *)malloc(tot * sizeof(float));
+        float *ref_f = (float *)malloc(tot * sizeof(float));
+        float *ref_m = (float *)malloc(tot * sizeof(float));
+        for (size_t i = 0u; i < tot; i++) {
+            pfi[i] = 3.0f + 2.0f * (float)rng_u01(&seed);
+            pmi[i] = 1.0f + 1.5f * (float)rng_u01(&seed);
+            kf[i] = 0.6f + 1.8f * (float)rng_u01(&seed);
+            sf[i] = 0.15f + 0.1f * (float)rng_u01(&seed);
+            sm[i] = 0.5f + 0.3f * (float)rng_u01(&seed);
+        }
+        CHECK(bm_cpu_porous_dual_poro_f32(&dp, pfi, pmi, kf, sf, sm, NULL,
+                                          ref_f, ref_m, NULL, NULL) == BM_OK,
+              "hw odd 2d dp cpu ref");
+        id<MTLBuffer> b_pfi = mk_sh(dev, pfi, tot * 4u);
+        id<MTLBuffer> b_pmi = mk_sh(dev, pmi, tot * 4u);
+        id<MTLBuffer> b_kf = mk_sh(dev, kf, tot * 4u);
+        id<MTLBuffer> b_sf = mk_sh(dev, sf, tot * 4u);
+        id<MTLBuffer> b_sm = mk_sh(dev, sm, tot * 4u);
+        id<MTLBuffer> b_pfo = mk_sh(dev, NULL, tot * 4u);
+        id<MTLBuffer> b_pmo = mk_sh(dev, NULL, tot * 4u);
+        for (int rep = 0; rep < 3; rep++) {
+            CHECK(bm_gpu_porous_dual_poro_f32(
+                      c_gpu, &dp, (__bridge void *)b_pfi,
+                      (__bridge void *)b_pmi, (__bridge void *)b_kf,
+                      (__bridge void *)b_sf, (__bridge void *)b_sm, NULL,
+                      (__bridge void *)b_pfo, (__bridge void *)b_pmo, NULL,
+                      NULL) == BM_OK,
+                  "hw odd 2d dp gpu rep=%d", rep);
+            const double ef = rel_l2((const float *)b_pfo.contents, ref_f, tot);
+            const double em = rel_l2((const float *)b_pmo.contents, ref_m, tot);
+            CHECK(ef < 1e-4 && em < 1e-4,
+                  "hw odd 2d dp parity rep=%d ef=%g em=%g", rep, ef, em);
+        }
+        free(pfi); free(pmi); free(kf); free(sf); free(sm);
+        free(ref_f); free(ref_m);
+    }
+
+    // 2. Darcy3D GPU & HETERO host diagnostics (max_div_err, eff_perm_x)
+    {
+        const uint32_t B = 4u, nx = 16u, ny = 8u, nz = 8u;
+        const size_t tot = (size_t)B * nx * ny * nz;
+        bm_porous_darcy3d_desc dd = bm_porous_darcy3d_desc_default(
+            B, nz, ny, nx, BM_POROUS_DARCY_DIRICHLET_X);
+        dd.p_left = 10.0f;
+        dd.p_right = 2.0f;
+        dd.max_iters = 64u;
+        dd.tol = 1e-6f;
+        float *perm = (float *)malloc(tot * sizeof(float));
+        float *rhs = (float *)calloc(tot, sizeof(float));
+        float *ref_p = (float *)malloc(tot * sizeof(float));
+        for (size_t i = 0u; i < tot; i++) {
+            perm[i] = 1.5f + 0.5f * (float)rng_u01(&seed);
+        }
+        bm_porous_info cpu_inf;
+        CHECK(bm_cpu_porous_darcy3d_f32(&dd, perm, rhs, NULL, NULL, ref_p, NULL,
+                                        NULL, NULL, NULL, &cpu_inf) == BM_OK,
+              "hw darcy diag cpu");
+        id<MTLBuffer> b_perm = mk_sh(dev, perm, tot * 4u);
+        id<MTLBuffer> b_rhs = mk_sh(dev, rhs, tot * 4u);
+        id<MTLBuffer> b_out = mk_sh(dev, NULL, tot * 4u);
+        bm_porous_info gpu_inf, het_inf;
+        CHECK(bm_gpu_porous_darcy3d_f32(
+                  c_gpu, &dd, (__bridge void *)b_perm, (__bridge void *)b_rhs,
+                  NULL, NULL, (__bridge void *)b_out, NULL, NULL, NULL, NULL,
+                  &gpu_inf) == BM_OK,
+              "hw darcy diag gpu");
+        CHECK(gpu_inf.eff_perm_x > 1.0 &&
+                  fabs(gpu_inf.eff_perm_x - cpu_inf.eff_perm_x) /
+                          cpu_inf.eff_perm_x <
+                      1e-4,
+              "hw darcy diag gpu keff=%g cpu=%g", gpu_inf.eff_perm_x,
+              cpu_inf.eff_perm_x);
+        CHECK(gpu_inf.max_div_err < 1e-4, "hw darcy diag gpu div=%g",
+              gpu_inf.max_div_err);
+        CHECK(bm_gpu_porous_darcy3d_f32(
+                  c_het, &dd, (__bridge void *)b_perm, (__bridge void *)b_rhs,
+                  NULL, NULL, (__bridge void *)b_out, NULL, NULL, NULL, NULL,
+                  &het_inf) == BM_OK,
+              "hw darcy diag hetero");
+        CHECK(het_inf.eff_perm_x > 1.0 &&
+                  fabs(het_inf.eff_perm_x - cpu_inf.eff_perm_x) /
+                          cpu_inf.eff_perm_x <
+                      1e-4,
+              "hw darcy diag het keff=%g cpu=%g", het_inf.eff_perm_x,
+              cpu_inf.eff_perm_x);
+        CHECK(het_inf.max_div_err < 1e-4, "hw darcy diag het div=%g",
+              het_inf.max_div_err);
+        free(perm); free(rhs); free(ref_p);
+    }
+
+    // 3. Extreme-scale Langmuir on Metal GPU without b^2 overflow (pos & neg b)
+    {
+        const uint32_t nx = 8u, ny = 8u, nz = 8u;
+        const size_t n = (size_t)nx * ny * nz;
+        bm_porous_transport_desc td_pos = bm_porous_transport_desc_default(
+            nz, ny, nx, 4u, BM_POROUS_TVD_VAN_LEER, BM_POROUS_SORP_LANGMUIR,
+            BM_POROUS_TRANS_CLOSED);
+        td_pos.dt = 0.01f;
+        td_pos.vx0 = 0.0f; td_pos.vy0 = 0.0f; td_pos.vz0 = 0.0f; td_pos.d_mol = 0.0f;
+        td_pos.q_max = 1e20f; td_pos.k_langmuir = 1.0f; td_pos.decay_lambda = 0.0f;
+        float *ci = (float *)malloc(n * sizeof(float));
+        for (size_t i = 0u; i < n; i++) ci[i] = 1e-6f * (1.0f + 0.05f * (float)(i & 15u));
+        id<MTLBuffer> b_ci = mk_sh(dev, ci, n * 4u);
+        id<MTLBuffer> b_co = mk_sh(dev, NULL, n * 4u);
+        CHECK(bm_gpu_porous_transport_f32(c_gpu, &td_pos, (__bridge void *)b_ci,
+                                          NULL, NULL, NULL, NULL,
+                                          (__bridge void *)b_co, NULL,
+                                          NULL) == BM_OK,
+              "hw extreme langmuir pos-b gpu");
+        const double err_pos = rel_l2((const float *)b_co.contents, ci, n);
+        CHECK(isfinite(err_pos) && err_pos < 1e-4,
+              "hw extreme langmuir pos-b rel=%g", err_pos);
+
+        bm_porous_transport_desc td_neg = td_pos;
+        td_neg.q_max = 1.0f; td_neg.k_langmuir = 1e10f;
+        for (size_t i = 0u; i < n; i++) ci[i] = 1e10f * (1.0f + 0.05f * (float)(i & 15u));
+        memcpy(b_ci.contents, ci, n * 4u);
+        CHECK(bm_gpu_porous_transport_f32(c_gpu, &td_neg, (__bridge void *)b_ci,
+                                          NULL, NULL, NULL, NULL,
+                                          (__bridge void *)b_co, NULL,
+                                          NULL) == BM_OK,
+              "hw extreme langmuir neg-b gpu");
+        const double err_neg = rel_l2((const float *)b_co.contents, ci, n);
+        CHECK(isfinite(err_neg) && err_neg < 1e-4,
+              "hw extreme langmuir neg-b rel=%g", err_neg);
+        free(ci);
+    }
+}
+
 static int run_hw(void)
 {
     @autoreleasepool {
@@ -2553,6 +2764,7 @@ static int run_hw(void)
             test_hw_encode_single_cb_off4_and_inflight(dev, q, c_gpu);
             test_hw_hetero_splits_and_66_recal(dev, c_het);
             test_hw_tsan_stress(dev, q, c_gpu, c_het);
+            test_hw_audit_hardening(dev, c_gpu, c_het);
         }
 
         bm_gpu_porous_free(c_auto);
@@ -2579,6 +2791,7 @@ int main(int argc, char **argv)
     test_esmda_proofs();
     test_cpu_multithread_parity();
     test_cpu_tsan_stress();
+    test_cpu_audit_hardening();
     if (g_fails == 0) printf("test_porous: all checks passed\n");
     return g_fails ? 1 : 0;
 }

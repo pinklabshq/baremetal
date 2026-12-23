@@ -1026,7 +1026,6 @@ static void pvs_corey_batch(const bm_porous_impes_desc *d, const float *sw,
                             float *pc, size_t n, int use_vforce)
 {
     const float span = 1.0f - d->swr - d->sor;
-    const float inv_nc = -1.0f / d->nc;
     if (use_vforce) {
         dispatch_apply(PVS_PARTS, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0),
                        ^(size_t tid) {
@@ -1038,11 +1037,12 @@ static void pvs_corey_batch(const bm_porous_impes_desc *d, const float *sw,
                                float se = (sw[i] - d->swr) / span;
                                if (se < 0.0f) se = 0.0f;
                                if (se > 1.0f) se = 1.0f;
+                               const float om = 1.0f - se;
                                lw[i] = se;
-                               lo[i] = 1.0f - se;
-                               pc[i] = se < 0.02f ? 0.02f : se;
+                               lo[i] = om;
+                               pc[i] = om;
                            }
-                           float enw = d->nw, eno = d->no, enc = inv_nc;
+                           float enw = d->nw, eno = d->no, enc = d->nc;
                            vvpowsf(lw + lo_i, &enw, lw + lo_i, &cnt);
                            vvpowsf(lo + lo_i, &eno, lo + lo_i, &cnt);
                            if (d->pc_entry > 0.0f) vvpowsf(pc + lo_i, &enc, pc + lo_i, &cnt);
@@ -1065,18 +1065,16 @@ static void pvs_corey_batch(const bm_porous_impes_desc *d, const float *sw,
                            float se = (sw[i] - d->swr) / span;
                            if (se < 0.0f) se = 0.0f;
                            if (se > 1.0f) se = 1.0f;
+                           const float om = 1.0f - se;
                            const float krw = d->krw_max * powf(se, d->nw);
-                           const float kro = d->kro_max * powf(1.0f - se, d->no);
+                           const float kro = d->kro_max * powf(om, d->no);
                            const float lwi = krw / d->mu_w, loi = kro / d->mu_o;
                            const float lti = lwi + loi;
                            lw[i] = lwi; lo[i] = loi; lt[i] = lti;
                            fw[i] = lti > 0.0f ? (lwi / lti) : 0.0f;
-                           if (d->pc_entry > 0.0f) {
-                               const float sec = se < 0.02f ? 0.02f : se;
-                               pc[i] = d->pc_entry * powf(sec, inv_nc);
-                           } else {
-                               pc[i] = 0.0f;
-                           }
+                           pc[i] = d->pc_entry > 0.0f
+                                       ? (d->pc_entry * powf(om, d->nc))
+                                       : 0.0f;
                        }
                    });
 }
@@ -2455,9 +2453,9 @@ static void mg_corey2(MPSGraph *g, const bm_porous_impes_desc *d,
     MPSGraphTensor *fw = [g divisionWithPrimaryTensor:krw secondaryTensor:[g additionWithPrimaryTensor:lt secondaryTensor:eps name:nil] name:nil];
     MPSGraphTensor *pc = z0;
     if (d->pc_entry > 0.0f) {
-        MPSGraphTensor *sec = [g maximumWithPrimaryTensor:se secondaryTensor:[g constantWithScalar:0.02 dataType:MPSDataTypeFloat32] name:nil];
+        MPSGraphTensor *om = [g subtractionWithPrimaryTensor:o1 secondaryTensor:se name:nil];
         pc = [g multiplicationWithPrimaryTensor:[g constantWithScalar:d->pc_entry dataType:MPSDataTypeFloat32]
-                                secondaryTensor:[g powerWithPrimaryTensor:sec secondaryTensor:[g constantWithScalar:(-1.0 / d->nc) dataType:MPSDataTypeFloat32] name:nil] name:nil];
+                                secondaryTensor:[g powerWithPrimaryTensor:om secondaryTensor:[g constantWithScalar:d->nc dataType:MPSDataTypeFloat32] name:nil] name:nil];
     }
     *lw_o = krw; *lo_o = kro; *lt_o = lt; *fw_o = fw; *pc_o = pc;
 }

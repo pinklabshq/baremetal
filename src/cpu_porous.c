@@ -508,6 +508,11 @@ bm_status bm_porous_darcy3d_desc_check(const bm_porous_darcy3d_desc *d)
         fz > POROUS_MAX_BUF_BYTES) {
         return BM_ERR_RANGE;
     }
+    const float h_max = fmaxf(d->dx, fmaxf(d->dy, d->dz));
+    const float rx = h_max / d->dx, ry = h_max / d->dy, rz = h_max / d->dz;
+    if (!isfinite(rx * rx) || !isfinite(ry * ry) || !isfinite(rz * rz)) {
+        return BM_ERR_RANGE;
+    }
     return BM_OK;
 }
 
@@ -542,6 +547,12 @@ bm_status bm_porous_impes_desc_check(const bm_porous_impes_desc *d)
     const uint64_t ncell = (uint64_t)d->nx * d->ny * d->nz;
     if (ncell > BM_POROUS_MAX_GRID_CELLS ||
         ncell * 4ull > POROUS_MAX_BUF_BYTES) {
+        return BM_ERR_RANGE;
+    }
+    const float h_max = fmaxf(d->dx, fmaxf(d->dy, d->dz));
+    const float rx = h_max / d->dx, ry = h_max / d->dy, rz = h_max / d->dz;
+    if (!isfinite(rx * rx) || !isfinite(ry * ry) || !isfinite(rz * rz) ||
+        !isfinite(d->krw_max / d->mu_w) || !isfinite(d->kro_max / d->mu_o)) {
         return BM_ERR_RANGE;
     }
     return BM_OK;
@@ -580,6 +591,19 @@ bm_status bm_porous_biot_desc_check(const bm_porous_biot_desc *d)
         ncell * ns * 4ull > POROUS_MAX_BUF_BYTES) {
         return BM_ERR_RANGE;
     }
+    const float h_mod = d->lame_lambda + 2.0f * d->lame_mu;
+    const float inv_m = 1.0f / d->biot_m;
+    const float beta_fs = (d->alpha * d->alpha) / h_mod;
+    const float tk_x = ((d->dt * d->kappa) / d->dx) / d->dx;
+    const float tk_y = ((d->dt * d->kappa) / d->dy) / d->dy;
+    const float tk_z = ((d->dt * d->kappa) / d->dz) / d->dz;
+    if (!isfinite(h_mod) || h_mod <= 0.0f || !isfinite(inv_m) ||
+        !isfinite(beta_fs) || !isfinite(inv_m + beta_fs) ||
+        !isfinite(tk_x) || !isfinite(tk_y) || !isfinite(tk_z) ||
+        !isfinite(h_mod / d->dx) || !isfinite(h_mod / d->dy) ||
+        (d->nz > 1u && !isfinite(h_mod / d->dz))) {
+        return BM_ERR_RANGE;
+    }
     return BM_OK;
 }
 
@@ -609,6 +633,13 @@ bm_status bm_porous_dual_poro_desc_check(const bm_porous_dual_poro_desc *d)
     if (ncell > BM_POROUS_MAX_DP_CELLS ||
         mul_ovf_u64(ncell, d->batch, &tot) ||
         tot * 4ull > POROUS_MAX_BUF_BYTES || tot > BM_POROUS_MAX_GRID_CELLS) {
+        return BM_ERR_RANGE;
+    }
+    const float gam = (d->sigma * d->km) / d->mu;
+    const float tmx = ((d->k_mat_flow / d->mu) / d->dx) / d->dx;
+    const float tmy =
+        d->ny > 1u ? (((d->k_mat_flow / d->mu) / d->dy) / d->dy) : 0.0f;
+    if (!isfinite(gam) || !isfinite(tmx) || !isfinite(tmy)) {
         return BM_ERR_RANGE;
     }
     return BM_OK;
@@ -649,6 +680,12 @@ bm_status bm_porous_transport_desc_check(const bm_porous_transport_desc *d)
     const uint64_t ncell = (uint64_t)d->nx * d->ny * d->nz;
     if (ncell > BM_POROUS_MAX_GRID_CELLS ||
         ncell * 4ull > POROUS_MAX_BUF_BYTES) {
+        return BM_ERR_RANGE;
+    }
+    if (!isfinite(1.0f / d->dx) || !isfinite(1.0f / d->dy) ||
+        !isfinite(1.0f / d->dz) || !isfinite(d->dt * d->decay_lambda) ||
+        (d->sorption == BM_POROUS_SORP_LANGMUIR &&
+         !isfinite(d->q_max * d->k_langmuir))) {
         return BM_ERR_RANGE;
     }
     return BM_OK;
@@ -1222,6 +1259,108 @@ HIDDEN bm_status bm_porous_validate_darcy3d_range(
     return BM_OK;
 }
 
+HIDDEN void bm_porous_darcy3d_host_diag(
+    const bm_porous_darcy3d_desc *d, const float *perm, const float *rhs,
+    const float *well_idx, const float *well_bhp, const float *p_out,
+    uint32_t b_lo, uint32_t b_hi, double *max_div_out, double *keff_out)
+{
+    const uint32_t nx = d->nx, ny = d->ny, nz = d->nz;
+    const size_t sxy = (size_t)nx * ny;
+    const size_t ncell = sxy * nz;
+    const int dir_x = (d->bc == BM_POROUS_DARCY_DIRICHLET_X ||
+                       d->bc == BM_POROUS_DARCY_DIRICHLET_ALL);
+    const int dir_yz = (d->bc == BM_POROUS_DARCY_DIRICHLET_ALL);
+    const double dp = (double)d->p_left - (double)d->p_right;
+
+    double max_div = 0.0;
+    double sum_keff = 0.0;
+    for (uint32_t b = b_lo; b < b_hi; b++) {
+        const float *pb = perm + (size_t)b * ncell;
+        const float *rb = rhs + (size_t)b * ncell;
+        const float *wib = well_idx ? (well_idx + (size_t)b * ncell) : NULL;
+        const float *wbb = well_bhp ? (well_bhp + (size_t)b * ncell) : NULL;
+        const float *sol = p_out + (size_t)b * ncell;
+        double sum_ux_right = 0.0;
+        for (uint32_t k = 0u; k < nz; k++) {
+            for (uint32_t j = 0u; j < ny; j++) {
+                const size_t crow = (size_t)k * sxy + (size_t)j * nx;
+                for (uint32_t i = 0u; i < nx; i++) {
+                    const size_t idx = crow + i;
+                    const double ux_l =
+                        (i == 0u)
+                            ? (dir_x ? (-2.0 * ((double)pb[idx] / d->mu) *
+                                        ((double)sol[idx] - d->p_left) / d->dx)
+                                     : 0.0)
+                            : (-((double)harm_k_f32(pb[idx - 1u], pb[idx]) /
+                                 d->mu) *
+                               ((double)sol[idx] - sol[idx - 1u]) / d->dx);
+                    const double ux_r =
+                        (i + 1u == nx)
+                            ? (dir_x ? (-2.0 * ((double)pb[idx] / d->mu) *
+                                        ((double)d->p_right - sol[idx]) / d->dx)
+                                     : 0.0)
+                            : (-((double)harm_k_f32(pb[idx], pb[idx + 1u]) /
+                                 d->mu) *
+                               ((double)sol[idx + 1u] - sol[idx]) / d->dx);
+                    if (i + 1u == nx) sum_ux_right += ux_r;
+                    const double uy_l =
+                        (j == 0u)
+                            ? (dir_yz ? (-2.0 * ((double)pb[idx] / d->mu) *
+                                         ((double)sol[idx] - d->p_left) / d->dy)
+                                      : 0.0)
+                            : (-((double)harm_k_f32(pb[idx - nx], pb[idx]) /
+                                 d->mu) *
+                               ((double)sol[idx] - sol[idx - nx]) / d->dy);
+                    const double uy_r =
+                        (j + 1u == ny)
+                            ? (dir_yz ? (-2.0 * ((double)pb[idx] / d->mu) *
+                                         ((double)d->p_left - sol[idx]) / d->dy)
+                                      : 0.0)
+                            : (-((double)harm_k_f32(pb[idx], pb[idx + nx]) /
+                                 d->mu) *
+                               ((double)sol[idx + nx] - sol[idx]) / d->dy);
+                    const double uz_l =
+                        (k == 0u)
+                            ? ((dir_yz && nz > 1u)
+                                   ? (-2.0 * ((double)pb[idx] / d->mu) *
+                                      ((double)sol[idx] - d->p_left) / d->dz)
+                                   : 0.0)
+                            : (-((double)harm_k_f32(pb[idx - sxy], pb[idx]) /
+                                 d->mu) *
+                               ((double)sol[idx] - sol[idx - sxy]) / d->dz);
+                    const double uz_r =
+                        (k + 1u == nz)
+                            ? ((dir_yz && nz > 1u)
+                                   ? (-2.0 * ((double)pb[idx] / d->mu) *
+                                      ((double)d->p_left - sol[idx]) / d->dz)
+                                   : 0.0)
+                            : (-((double)harm_k_f32(pb[idx], pb[idx + sxy]) /
+                                 d->mu) *
+                               ((double)sol[idx + sxy] - sol[idx]) / d->dz);
+                    const double div_u = (ux_r - ux_l) / d->dx +
+                                         (uy_r - uy_l) / d->dy +
+                                         (uz_r - uz_l) / d->dz;
+                    double q_eff = (double)rb[idx];
+                    if (wib != NULL) {
+                        q_eff -= (double)wib[idx] *
+                                 ((double)sol[idx] - wbb[idx]);
+                    }
+                    const double err = fabs(div_u - q_eff);
+                    if (err > max_div) max_div = err;
+                }
+            }
+        }
+        if (d->bc == BM_POROUS_DARCY_DIRICHLET_X && fabs(dp) > 1e-30) {
+            const double mean_ux = sum_ux_right / ((double)ny * (double)nz);
+            sum_keff += mean_ux * (double)d->mu * ((double)nx * d->dx) / dp;
+        }
+    }
+    if (max_div_out != NULL) *max_div_out = max_div;
+    if (keff_out != NULL) {
+        *keff_out = (b_hi > b_lo) ? (sum_keff / (double)(b_hi - b_lo)) : 0.0;
+    }
+}
+
 static bm_status darcy3d_solve_one(const bm_porous_darcy3d_desc *d,
                                    const float *perm, const float *rhs,
                                    const float *well_idx, const float *well_bhp,
@@ -1309,7 +1448,10 @@ static bm_status darcy3d_solve_one(const bm_porous_darcy3d_desc *d,
                         bi += t * d->p_left;
                     }
                 }
-                if (!isfinite(dbc) || !isfinite(bi)) return BM_ERR_RANGE;
+                if (!isfinite(f->tx[idx]) || !isfinite(f->ty[idx]) ||
+                    !isfinite(f->tz[idx]) || !isfinite(dbc) || !isfinite(bi)) {
+                    return BM_ERR_RANGE;
+                }
                 f->dbc[idx] = dbc;
                 b_buf[idx] = bi;
             }
@@ -1322,28 +1464,33 @@ static bm_status darcy3d_solve_one(const bm_porous_darcy3d_desc *d,
     if (st != BM_OK) return st;
 
     // Conservative face Darcy fluxes: u = -(K_harm / mu) * dp / h
-    const float idx_x = 1.0f / d->dx, idx_y = 1.0f / d->dy, idx_z = 1.0f / d->dz;
     if (ux_out != NULL) {
         const size_t xrow_s = (size_t)(nx + 1u);
         for (uint32_t k = 0u; k < nz; k++) {
             for (uint32_t j = 0u; j < ny; j++) {
                 const size_t crow = (size_t)k * sxy + (size_t)j * nx;
                 const size_t frow = ((size_t)k * ny + j) * xrow_s;
-                ux_out[frow] =
+                const float v0 =
                     dir_x ? (-2.0f * (perm[crow] / d->mu) *
-                             (p_out[crow] - d->p_left) * idx_x)
+                             (p_out[crow] - d->p_left) / d->dx)
                           : 0.0f;
+                if (!isfinite(v0)) return BM_ERR_RANGE;
+                ux_out[frow] = v0;
                 for (uint32_t i = 1u; i < nx; i++) {
                     const float kh =
                         harm_k_f32(perm[crow + i - 1u], perm[crow + i]);
-                    ux_out[frow + i] =
-                        -(kh / d->mu) * (p_out[crow + i] - p_out[crow + i - 1u]) *
-                        idx_x;
+                    const float vi =
+                        -(kh / d->mu) * (p_out[crow + i] - p_out[crow + i - 1u]) /
+                        d->dx;
+                    if (!isfinite(vi)) return BM_ERR_RANGE;
+                    ux_out[frow + i] = vi;
                 }
-                ux_out[frow + nx] =
+                const float vn =
                     dir_x ? (-2.0f * (perm[crow + nx - 1u] / d->mu) *
-                             (d->p_right - p_out[crow + nx - 1u]) * idx_x)
+                             (d->p_right - p_out[crow + nx - 1u]) / d->dx)
                           : 0.0f;
+                if (!isfinite(vn)) return BM_ERR_RANGE;
+                ux_out[frow + nx] = vn;
             }
         }
     }
@@ -1355,27 +1502,33 @@ static bm_status darcy3d_solve_one(const bm_porous_darcy3d_desc *d,
                 if (j == 0u) {
                     const size_t c0 = (size_t)k * sxy;
                     for (uint32_t i = 0u; i < nx; i++) {
-                        uy_out[frow + i] =
+                        const float v =
                             dir_yz ? (-2.0f * (perm[c0 + i] / d->mu) *
-                                      (p_out[c0 + i] - d->p_left) * idx_y)
+                                      (p_out[c0 + i] - d->p_left) / d->dy)
                                    : 0.0f;
+                        if (!isfinite(v)) return BM_ERR_RANGE;
+                        uy_out[frow + i] = v;
                     }
                 } else if (j == ny) {
                     const size_t c1 = (size_t)k * sxy + (size_t)(ny - 1u) * nx;
                     for (uint32_t i = 0u; i < nx; i++) {
-                        uy_out[frow + i] =
+                        const float v =
                             dir_yz ? (-2.0f * (perm[c1 + i] / d->mu) *
-                                      (d->p_left - p_out[c1 + i]) * idx_y)
+                                      (d->p_left - p_out[c1 + i]) / d->dy)
                                    : 0.0f;
+                        if (!isfinite(v)) return BM_ERR_RANGE;
+                        uy_out[frow + i] = v;
                     }
                 } else {
                     const size_t cm = (size_t)k * sxy + (size_t)(j - 1u) * nx;
                     const size_t cp = (size_t)k * sxy + (size_t)j * nx;
                     for (uint32_t i = 0u; i < nx; i++) {
                         const float kh = harm_k_f32(perm[cm + i], perm[cp + i]);
-                        uy_out[frow + i] =
-                            -(kh / d->mu) * (p_out[cp + i] - p_out[cm + i]) *
-                            idx_y;
+                        const float v =
+                            -(kh / d->mu) * (p_out[cp + i] - p_out[cm + i]) /
+                            d->dy;
+                        if (!isfinite(v)) return BM_ERR_RANGE;
+                        uy_out[frow + i] = v;
                     }
                 }
             }
@@ -1386,115 +1539,42 @@ static bm_status darcy3d_solve_one(const bm_porous_darcy3d_desc *d,
             const size_t fplane = (size_t)k * sxy;
             if (k == 0u) {
                 for (size_t q = 0u; q < sxy; q++) {
-                    uz_out[fplane + q] =
+                    const float v =
                         (dir_yz && nz > 1u)
                             ? (-2.0f * (perm[q] / d->mu) *
-                               (p_out[q] - d->p_left) * idx_z)
+                               (p_out[q] - d->p_left) / d->dz)
                             : 0.0f;
+                    if (!isfinite(v)) return BM_ERR_RANGE;
+                    uz_out[fplane + q] = v;
                 }
             } else if (k == nz) {
                 const size_t c1 = (size_t)(nz - 1u) * sxy;
                 for (size_t q = 0u; q < sxy; q++) {
-                    uz_out[fplane + q] =
+                    const float v =
                         (dir_yz && nz > 1u)
                             ? (-2.0f * (perm[c1 + q] / d->mu) *
-                               (d->p_left - p_out[c1 + q]) * idx_z)
+                               (d->p_left - p_out[c1 + q]) / d->dz)
                             : 0.0f;
+                    if (!isfinite(v)) return BM_ERR_RANGE;
+                    uz_out[fplane + q] = v;
                 }
             } else {
                 const size_t cm = (size_t)(k - 1u) * sxy;
                 const size_t cp = (size_t)k * sxy;
                 for (size_t q = 0u; q < sxy; q++) {
                     const float kh = harm_k_f32(perm[cm + q], perm[cp + q]);
-                    uz_out[fplane + q] =
-                        -(kh / d->mu) * (p_out[cp + q] - p_out[cm + q]) * idx_z;
+                    const float v =
+                        -(kh / d->mu) * (p_out[cp + q] - p_out[cm + q]) / d->dz;
+                    if (!isfinite(v)) return BM_ERR_RANGE;
+                    uz_out[fplane + q] = v;
                 }
             }
         }
     }
 
     if (max_div_out != NULL || keff_out != NULL) {
-        double max_div = 0.0;
-        double sum_ux_right = 0.0;
-        for (uint32_t k = 0u; k < nz; k++) {
-            for (uint32_t j = 0u; j < ny; j++) {
-                const size_t crow = (size_t)k * sxy + (size_t)j * nx;
-                for (uint32_t i = 0u; i < nx; i++) {
-                    const size_t idx = crow + i;
-                    const double ux_l =
-                        (i == 0u)
-                            ? (dir_x ? (-2.0 * ((double)perm[idx] / d->mu) *
-                                        ((double)p_out[idx] - d->p_left) / d->dx)
-                                     : 0.0)
-                            : (-((double)harm_k_f32(perm[idx - 1u], perm[idx]) /
-                                 d->mu) *
-                               ((double)p_out[idx] - p_out[idx - 1u]) / d->dx);
-                    const double ux_r =
-                        (i + 1u == nx)
-                            ? (dir_x ? (-2.0 * ((double)perm[idx] / d->mu) *
-                                        ((double)d->p_right - p_out[idx]) / d->dx)
-                                     : 0.0)
-                            : (-((double)harm_k_f32(perm[idx], perm[idx + 1u]) /
-                                 d->mu) *
-                               ((double)p_out[idx + 1u] - p_out[idx]) / d->dx);
-                    if (i + 1u == nx) sum_ux_right += ux_r;
-                    const double uy_l =
-                        (j == 0u)
-                            ? (dir_yz ? (-2.0 * ((double)perm[idx] / d->mu) *
-                                         ((double)p_out[idx] - d->p_left) / d->dy)
-                                      : 0.0)
-                            : (-((double)harm_k_f32(perm[idx - nx], perm[idx]) /
-                                 d->mu) *
-                               ((double)p_out[idx] - p_out[idx - nx]) / d->dy);
-                    const double uy_r =
-                        (j + 1u == ny)
-                            ? (dir_yz ? (-2.0 * ((double)perm[idx] / d->mu) *
-                                         ((double)d->p_left - p_out[idx]) / d->dy)
-                                      : 0.0)
-                            : (-((double)harm_k_f32(perm[idx], perm[idx + nx]) /
-                                 d->mu) *
-                               ((double)p_out[idx + nx] - p_out[idx]) / d->dy);
-                    const double uz_l =
-                        (k == 0u)
-                            ? ((dir_yz && nz > 1u)
-                                   ? (-2.0 * ((double)perm[idx] / d->mu) *
-                                      ((double)p_out[idx] - d->p_left) / d->dz)
-                                   : 0.0)
-                            : (-((double)harm_k_f32(perm[idx - sxy], perm[idx]) /
-                                 d->mu) *
-                               ((double)p_out[idx] - p_out[idx - sxy]) / d->dz);
-                    const double uz_r =
-                        (k + 1u == nz)
-                            ? ((dir_yz && nz > 1u)
-                                   ? (-2.0 * ((double)perm[idx] / d->mu) *
-                                      ((double)d->p_left - p_out[idx]) / d->dz)
-                                   : 0.0)
-                            : (-((double)harm_k_f32(perm[idx], perm[idx + sxy]) /
-                                 d->mu) *
-                               ((double)p_out[idx + sxy] - p_out[idx]) / d->dz);
-                    const double div_u = (ux_r - ux_l) / d->dx +
-                                         (uy_r - uy_l) / d->dy +
-                                         (uz_r - uz_l) / d->dz;
-                    double q_eff = (double)rhs[idx];
-                    if (well_idx != NULL) {
-                        q_eff -= (double)well_idx[idx] *
-                                 ((double)p_out[idx] - well_bhp[idx]);
-                    }
-                    const double err = fabs(div_u - q_eff);
-                    if (err > max_div) max_div = err;
-                }
-            }
-        }
-        if (max_div_out != NULL) *max_div_out = max_div;
-        if (keff_out != NULL) {
-            const double dp = (double)d->p_left - (double)d->p_right;
-            if (d->bc == BM_POROUS_DARCY_DIRICHLET_X && fabs(dp) > 1e-30) {
-                const double mean_ux = sum_ux_right / ((double)ny * (double)nz);
-                *keff_out = mean_ux * (double)d->mu * ((double)nx * d->dx) / dp;
-            } else {
-                *keff_out = 0.0;
-            }
-        }
+        bm_porous_darcy3d_host_diag(d, perm, rhs, well_idx, well_bhp, p_out, 0u,
+                                    1u, max_div_out, keff_out);
     }
     return BM_OK;
 }
@@ -1737,7 +1817,7 @@ bm_status bm_cpu_porous_impes_f32(const bm_porous_impes_desc *desc,
                           &fw_a[i], &pc_a[i]);
             const float ke = perm[i] * lt_a[i];
             if (!isfinite(ke) || ke <= 0.0f) {
-                st = !isfinite(ke) ? BM_ERR_NONFINITE : BM_ERR_RANGE;
+                st = BM_ERR_RANGE;
                 goto impes_done;
             }
             keff[i] = ke;
@@ -1776,32 +1856,36 @@ bm_status bm_cpu_porous_impes_f32(const bm_porous_impes_desc *desc,
                                 harm_k_f32(perm[idx], perm[idx + 1u]);
                             const float lwx =
                                 0.5f * (lw_a[idx] + lw_a[idx + 1u]);
-                            cap_div += khx * lwx * (pc_a[idx + 1u] - pc_a[idx]) /
-                                       (desc->dx * desc->dx);
+                            cap_div += ((khx * lwx * (pc_a[idx + 1u] - pc_a[idx])) /
+                                        desc->dx) /
+                                       desc->dx;
                         }
                         if (i > 0u) {
                             const float khx =
                                 harm_k_f32(perm[idx - 1u], perm[idx]);
                             const float lwx =
                                 0.5f * (lw_a[idx - 1u] + lw_a[idx]);
-                            cap_div -= khx * lwx * (pc_a[idx] - pc_a[idx - 1u]) /
-                                       (desc->dx * desc->dx);
+                            cap_div -= ((khx * lwx * (pc_a[idx] - pc_a[idx - 1u])) /
+                                        desc->dx) /
+                                       desc->dx;
                         }
                         if (j + 1u < ny) {
                             const float khy =
                                 harm_k_f32(perm[idx], perm[idx + nx]);
                             const float lwy =
                                 0.5f * (lw_a[idx] + lw_a[idx + nx]);
-                            cap_div += khy * lwy * (pc_a[idx + nx] - pc_a[idx]) /
-                                       (desc->dy * desc->dy);
+                            cap_div += ((khy * lwy * (pc_a[idx + nx] - pc_a[idx])) /
+                                        desc->dy) /
+                                       desc->dy;
                         }
                         if (j > 0u) {
                             const float khy =
                                 harm_k_f32(perm[idx - nx], perm[idx]);
                             const float lwy =
                                 0.5f * (lw_a[idx - nx] + lw_a[idx]);
-                            cap_div -= khy * lwy * (pc_a[idx] - pc_a[idx - nx]) /
-                                       (desc->dy * desc->dy);
+                            cap_div -= ((khy * lwy * (pc_a[idx] - pc_a[idx - nx])) /
+                                        desc->dy) /
+                                       desc->dy;
                         }
                         if (k + 1u < nz) {
                             const float khz =
@@ -1809,8 +1893,9 @@ bm_status bm_cpu_porous_impes_f32(const bm_porous_impes_desc *desc,
                             const float lwz =
                                 0.5f * (lw_a[idx] + lw_a[idx + sxy]);
                             cap_div +=
-                                khz * lwz * (pc_a[idx + sxy] - pc_a[idx]) /
-                                (desc->dz * desc->dz);
+                                ((khz * lwz * (pc_a[idx + sxy] - pc_a[idx])) /
+                                 desc->dz) /
+                                desc->dz;
                         }
                         if (k > 0u) {
                             const float khz =
@@ -1818,8 +1903,9 @@ bm_status bm_cpu_porous_impes_f32(const bm_porous_impes_desc *desc,
                             const float lwz =
                                 0.5f * (lw_a[idx - sxy] + lw_a[idx]);
                             cap_div -=
-                                khz * lwz * (pc_a[idx] - pc_a[idx - sxy]) /
-                                (desc->dz * desc->dz);
+                                ((khz * lwz * (pc_a[idx] - pc_a[idx - sxy])) /
+                                 desc->dz) /
+                                desc->dz;
                         }
                     }
 
@@ -1830,6 +1916,12 @@ bm_status bm_cpu_porous_impes_f32(const bm_porous_impes_desc *desc,
                         const float tr = 2.0f * kh * ax;
                         dbc += tr;
                         bi += tr * desc->p_out;
+                    }
+                    if (!isfinite(f->tx[idx]) || !isfinite(f->ty[idx]) ||
+                        !isfinite(f->tz[idx]) || !isfinite(dbc) ||
+                        !isfinite(bi)) {
+                        st = BM_ERR_RANGE;
+                        goto impes_done;
                     }
                     f->dbc[idx] = dbc;
                     b_rhs[idx] = bi;
@@ -2797,9 +2889,9 @@ bm_status bm_cpu_porous_biot_f32(
     const float inv_m = 1.0f / desc->biot_m;
     const float beta_fs = (desc->alpha * desc->alpha) / h_mod;
     const float stor_tot = inv_m + beta_fs;
-    const float tk_x = (desc->dt * desc->kappa) / (desc->dx * desc->dx);
-    const float tk_y = (desc->dt * desc->kappa) / (desc->dy * desc->dy);
-    const float tk_z = (desc->dt * desc->kappa) / (desc->dz * desc->dz);
+    const float tk_x = ((desc->dt * desc->kappa) / desc->dx) / desc->dx;
+    const float tk_y = ((desc->dt * desc->kappa) / desc->dy) / desc->dy;
+    const float tk_z = ((desc->dt * desc->kappa) / desc->dz) / desc->dz;
     const int drained_top = (desc->bc == BM_POROUS_BIOT_CONSOLIDATION);
 
     mg_level *pf = &p_hier.lv[0];
@@ -2918,7 +3010,14 @@ bm_status bm_cpu_porous_biot_f32(
                 }
             }
             if (desc->kappa == 0.0f) {
-                for (size_t i = 0u; i < n; i++) p_out[i] = bp[i] / stor_tot;
+                for (size_t i = 0u; i < n; i++) {
+                    const float pv = bp[i] / stor_tot;
+                    if (!isfinite(pv)) {
+                        st = BM_ERR_RANGE;
+                        goto biot_done;
+                    }
+                    p_out[i] = pv;
+                }
                 last_p_rel = 0.0;
             } else {
                 uint32_t ip = 0u;
@@ -2973,6 +3072,12 @@ bm_status bm_cpu_porous_biot_f32(
                     if (cnt > 0) txy /= (float)cnt;
 
                     if (dim == 2u) {
+                        if (!isfinite(exx) || !isfinite(eyy) ||
+                            !isfinite(txy) || !isfinite(exx - ap) ||
+                            !isfinite(eyy - ap)) {
+                            st = BM_ERR_RANGE;
+                            goto biot_done;
+                        }
                         if (eff_stress_out) {
                             eff_stress_out[0u * n + id] = exx;
                             eff_stress_out[1u * n + id] = eyy;
@@ -3011,6 +3116,14 @@ bm_status bm_cpu_porous_biot_f32(
                         }
                         if (cyz > 0) tyz /= (float)cyz;
                         if (cxz > 0) txz /= (float)cxz;
+                        if (!isfinite(exx) || !isfinite(eyy) ||
+                            !isfinite(ezz) || !isfinite(tyz) ||
+                            !isfinite(txz) || !isfinite(txy) ||
+                            !isfinite(exx - ap) || !isfinite(eyy - ap) ||
+                            !isfinite(ezz - ap)) {
+                            st = BM_ERR_RANGE;
+                            goto biot_done;
+                        }
                         if (eff_stress_out) {
                             eff_stress_out[0u * n + id] = exx;
                             eff_stress_out[1u * n + id] = eyy;
@@ -3100,7 +3213,6 @@ static bm_status dp_solve_1d_scalar(const bm_porous_dual_poro_desc *d,
     const uint32_t n = d->nx;
     const float dt = d->dt, th = d->theta, om = 1.0f - th;
     const float gam = (d->sigma * d->km) / d->mu;
-    const float inv_dx2 = 1.0f / (d->dx * d->dx);
     const int dir_l = (d->bc == BM_POROUS_DP_DIRICHLET_BOTH);
     const int dir_r = (d->bc == BM_POROUS_DP_DIRICHLET_RIGHT ||
                        d->bc == BM_POROUS_DP_DIRICHLET_BOTH);
@@ -3112,11 +3224,14 @@ static bm_status dp_solve_1d_scalar(const bm_porous_dual_poro_desc *d,
 
     for (uint32_t i = 0u; i < n; i++) {
         tx[i] = (i + 1u < n)
-                    ? ((harm_k_f32(kf[i], kf[i + 1u]) / d->mu) * inv_dx2)
+                    ? (((harm_k_f32(kf[i], kf[i + 1u]) / d->mu) / d->dx) / d->dx)
                     : 0.0f;
         pf_out[i] = pf_in[i];
         pm_out[i] = pm_in[i];
     }
+
+    const float tl_bc0 = ((2.0f * kf[0] / d->mu) / d->dx) / d->dx;
+    const float tr_bcn = ((2.0f * kf[n - 1u] / d->mu) / d->dx) / d->dx;
 
     for (uint32_t step = 0u; step < d->n_steps; step++) {
         for (uint32_t i = 0u; i < n; i++) {
@@ -3133,14 +3248,12 @@ static bm_status dp_solve_1d_scalar(const bm_porous_dual_poro_desc *d,
             float dbc = 0.0f;
             float rhs_bc = 0.0f;
             if (dir_l && i == 0u) {
-                const float tl = (2.0f * kf[0] / d->mu) * inv_dx2;
-                dbc += tl;
-                rhs_bc += tl * d->p_bc;
+                dbc += tl_bc0;
+                rhs_bc += tl_bc0 * d->p_bc;
             }
             if (dir_r && i + 1u == n) {
-                const float tr = (2.0f * kf[n - 1u] / d->mu) * inv_dx2;
-                dbc += tr;
-                rhs_bc += tr * d->p_bc;
+                dbc += tr_bcn;
+                rhs_bc += tr_bcn * d->p_bc;
             }
             const float lap_n =
                 (t_l + t_r + dbc) * pf_out[i] -
@@ -3191,7 +3304,6 @@ static bm_status dp_solve_1d_neon4(const bm_porous_dual_poro_desc *d,
     const uint32_t n = d->nx;
     const float dt = d->dt, th = d->theta, om = 1.0f - th;
     const float gam = (d->sigma * d->km) / d->mu;
-    const float inv_dx2 = 1.0f / (d->dx * d->dx);
     const int dir_l = (d->bc == BM_POROUS_DP_DIRICHLET_BOTH);
     const int dir_r = (d->bc == BM_POROUS_DP_DIRICHLET_RIGHT ||
                        d->bc == BM_POROUS_DP_DIRICHLET_BOTH);
@@ -3210,13 +3322,14 @@ static bm_status dp_solve_1d_neon4(const bm_porous_dual_poro_desc *d,
     float k0_4[4], kn_4[4];
     for (int elem = 0; elem < 4; elem++) {
         const size_t off = (size_t)elem * n;
-        k0_4[elem] = (2.0f * kf[off] / d->mu) * inv_dx2;
-        kn_4[elem] = (2.0f * kf[off + n - 1u] / d->mu) * inv_dx2;
+        k0_4[elem] = ((2.0f * kf[off] / d->mu) / d->dx) / d->dx;
+        kn_4[elem] = ((2.0f * kf[off + n - 1u] / d->mu) / d->dx) / d->dx;
         for (uint32_t i = 0u; i < n; i++) {
             tx4[4u * i + (uint32_t)elem] =
                 (i + 1u < n)
-                    ? ((harm_k_f32(kf[off + i], kf[off + i + 1u]) / d->mu) *
-                       inv_dx2)
+                    ? (((harm_k_f32(kf[off + i], kf[off + i + 1u]) / d->mu) /
+                        d->dx) /
+                       d->dx)
                     : 0.0f;
             pf4[4u * i + (uint32_t)elem] = pf_in[off + i];
             pm4[4u * i + (uint32_t)elem] = pm_in[off + i];
@@ -3345,8 +3458,7 @@ static bm_status dp_solve_1d_dual_perm(const bm_porous_dual_poro_desc *d,
     const uint32_t n = d->nx;
     const float dt = d->dt, th = d->theta, om = 1.0f - th;
     const float gam = (d->sigma * d->km) / d->mu;
-    const float inv_dx2 = 1.0f / (d->dx * d->dx);
-    const float tm_c = (d->k_mat_flow / d->mu) * inv_dx2;
+    const float tm_c = ((d->k_mat_flow / d->mu) / d->dx) / d->dx;
     const int dir_l = (d->bc == BM_POROUS_DP_DIRICHLET_BOTH);
     const int dir_r = (d->bc == BM_POROUS_DP_DIRICHLET_RIGHT ||
                        d->bc == BM_POROUS_DP_DIRICHLET_BOTH);
@@ -3356,11 +3468,13 @@ static bm_status dp_solve_1d_dual_perm(const bm_porous_dual_poro_desc *d,
     float *dp = cp + 4u * n; // [2 * n] 2-vectors
     for (uint32_t i = 0u; i < n; i++) {
         tx[i] = (i + 1u < n)
-                    ? ((harm_k_f32(kf[i], kf[i + 1u]) / d->mu) * inv_dx2)
+                    ? (((harm_k_f32(kf[i], kf[i + 1u]) / d->mu) / d->dx) / d->dx)
                     : 0.0f;
         pf_out[i] = pf_in[i];
         pm_out[i] = pm_in[i];
     }
+    const float tl_bc0 = ((2.0f * kf[0] / d->mu) / d->dx) / d->dx;
+    const float tr_bcn = ((2.0f * kf[n - 1u] / d->mu) / d->dx) / d->dx;
 
     for (uint32_t step = 0u; step < d->n_steps; step++) {
         for (uint32_t i = 0u; i < n; i++) {
@@ -3371,11 +3485,11 @@ static bm_status dp_solve_1d_dual_perm(const bm_porous_dual_poro_desc *d,
             const float tm_r = i + 1u < n ? tm_c : 0.0f;
             float dbcf = 0.0f, dbcm = 0.0f;
             if (dir_l && i == 0u) {
-                dbcf += (2.0f * kf[0] / d->mu) * inv_dx2;
+                dbcf += tl_bc0;
                 dbcm += 2.0f * tm_c;
             }
             if (dir_r && i + 1u == n) {
-                dbcf += (2.0f * kf[n - 1u] / d->mu) * inv_dx2;
+                dbcf += tr_bcn;
                 dbcm += 2.0f * tm_c;
             }
 
@@ -3452,9 +3566,8 @@ static bm_status dp_solve_2d_one(const bm_porous_dual_poro_desc *d,
     const size_t n = (size_t)nx * ny;
     const float dt = d->dt, th = d->theta, om = 1.0f - th;
     const float gam = (d->sigma * d->km) / d->mu;
-    const float ixx = 1.0f / (d->dx * d->dx), iyy = 1.0f / (d->dy * d->dy);
-    const float tmx = (d->k_mat_flow / d->mu) * ixx;
-    const float tmy = (d->k_mat_flow / d->mu) * iyy;
+    const float tmx = ((d->k_mat_flow / d->mu) / d->dx) / d->dx;
+    const float tmy = ((d->k_mat_flow / d->mu) / d->dy) / d->dy;
     const int dir_l = (d->bc == BM_POROUS_DP_DIRICHLET_BOTH);
     const int dir_r = (d->bc == BM_POROUS_DP_DIRICHLET_RIGHT ||
                        d->bc == BM_POROUS_DP_DIRICHLET_BOTH);
@@ -3475,12 +3588,16 @@ static bm_status dp_solve_2d_one(const bm_porous_dual_poro_desc *d,
     for (uint32_t j = 0u; j < ny; j++) {
         for (uint32_t i = 0u; i < nx; i++) {
             const size_t id = (size_t)j * nx + i;
-            tx[id] = (i + 1u < nx)
-                         ? ((harm_k_f32(kf[id], kf[id + 1u]) / d->mu) * ixx)
-                         : 0.0f;
-            ty[id] = (j + 1u < ny)
-                         ? ((harm_k_f32(kf[id], kf[id + nx]) / d->mu) * iyy)
-                         : 0.0f;
+            tx[id] =
+                (i + 1u < nx)
+                    ? (((harm_k_f32(kf[id], kf[id + 1u]) / d->mu) / d->dx) /
+                       d->dx)
+                    : 0.0f;
+            ty[id] =
+                (j + 1u < ny)
+                    ? (((harm_k_f32(kf[id], kf[id + nx]) / d->mu) / d->dy) /
+                       d->dy)
+                    : 0.0f;
             pf_out[id] = pf_in[id];
             pm_out[id] = pm_in[id];
         }
@@ -3497,8 +3614,12 @@ static bm_status dp_solve_2d_one(const bm_porous_dual_poro_desc *d,
                 const float tb = j > 0u ? ty[id - nx] : 0.0f;
                 const float tt = j + 1u < ny ? ty[id] : 0.0f;
                 float dbcf = 0.0f;
-                if (dir_l && i == 0u) dbcf += (2.0f * kf[id] / d->mu) * ixx;
-                if (dir_r && i + 1u == nx) dbcf += (2.0f * kf[id] / d->mu) * ixx;
+                if (dir_l && i == 0u) {
+                    dbcf += ((2.0f * kf[id] / d->mu) / d->dx) / d->dx;
+                }
+                if (dir_r && i + 1u == nx) {
+                    dbcf += ((2.0f * kf[id] / d->mu) / d->dx) / d->dx;
+                }
                 const float lap_f = (tl + tr + tb + tt + dbcf) * pf_out[id] -
                                     (i > 0u ? tl * pf_out[id - 1u] : 0.0f) -
                                     (i + 1u < nx ? tr * pf_out[id + 1u] : 0.0f) -
@@ -3549,60 +3670,54 @@ static bm_status dp_solve_2d_one(const bm_porous_dual_poro_desc *d,
         memcpy(x_cur, pf_out, n * sizeof(float));
         if (dual_perm) memcpy(x_cur + n, pm_out, n * sizeof(float));
 
-        for (int pass = 0; pass < 2; pass++) {
-            // pass == 0: compute initial residual r = rhs - A * x_cur
-            const float *vx = pass == 0 ? x_cur : p;
-            for (uint32_t j = 0u; j < ny; j++) {
-                for (uint32_t i = 0u; i < nx; i++) {
-                    const size_t id = (size_t)j * nx + i;
-                    const float sfi = sf[id] / dt, smi = sm[id] / dt;
-                    const float tl = i > 0u ? tx[id - 1u] : 0.0f;
-                    const float tr = i + 1u < nx ? tx[id] : 0.0f;
-                    const float tb = j > 0u ? ty[id - nx] : 0.0f;
-                    const float tt = j + 1u < ny ? ty[id] : 0.0f;
-                    float dbcf = 0.0f;
-                    if (dir_l && i == 0u) dbcf += (2.0f * kf[id] / d->mu) * ixx;
-                    if (dir_r && i + 1u == nx) {
-                        dbcf += (2.0f * kf[id] / d->mu) * ixx;
-                    }
-                    const float eta = (th * gam) / (smi + th * gam);
-                    const float diag_f =
-                        sfi + th * (tl + tr + tb + tt + dbcf) +
-                        (dual_perm ? (th * gam) : (th * gam * (1.0f - eta)));
-                    float af = diag_f * vx[id] -
-                               (i > 0u ? th * tl * vx[id - 1u] : 0.0f) -
-                               (i + 1u < nx ? th * tr * vx[id + 1u] : 0.0f) -
-                               (j > 0u ? th * tb * vx[id - nx] : 0.0f) -
-                               (j + 1u < ny ? th * tt * vx[id + nx] : 0.0f);
-                    if (dual_perm) {
-                        af -= th * gam * vx[n + id];
-                        const float m_l = i > 0u ? tmx : 0.0f;
-                        const float m_r = i + 1u < nx ? tmx : 0.0f;
-                        const float m_b = j > 0u ? tmy : 0.0f;
-                        const float m_t = j + 1u < ny ? tmy : 0.0f;
-                        float dbcm = 0.0f;
-                        if (dir_l && i == 0u) dbcm += 2.0f * tmx;
-                        if (dir_r && i + 1u == nx) dbcm += 2.0f * tmx;
-                        const float diag_m =
-                            smi + th * (m_l + m_r + m_b + m_t + dbcm) + th * gam;
-                        const float amv =
-                            diag_m * vx[n + id] - th * gam * vx[id] -
-                            (i > 0u ? th * m_l * vx[n + id - 1u] : 0.0f) -
-                            (i + 1u < nx ? th * m_r * vx[n + id + 1u] : 0.0f) -
-                            (j > 0u ? th * m_b * vx[n + id - nx] : 0.0f) -
-                            (j + 1u < ny ? th * m_t * vx[n + id + nx] : 0.0f);
-                        if (pass == 0) {
-                            r[n + id] = rhs[n + id] - amv;
-                            z[n + id] = r[n + id] / diag_m;
-                        }
-                    }
-                    if (pass == 0) {
-                        r[id] = rhs[id] - af;
-                        z[id] = r[id] / diag_f;
-                    }
+        // Initial residual r = rhs - A * x_cur
+        for (uint32_t j = 0u; j < ny; j++) {
+            for (uint32_t i = 0u; i < nx; i++) {
+                const size_t id = (size_t)j * nx + i;
+                const float sfi = sf[id] / dt, smi = sm[id] / dt;
+                const float tl = i > 0u ? tx[id - 1u] : 0.0f;
+                const float tr = i + 1u < nx ? tx[id] : 0.0f;
+                const float tb = j > 0u ? ty[id - nx] : 0.0f;
+                const float tt = j + 1u < ny ? ty[id] : 0.0f;
+                float dbcf = 0.0f;
+                if (dir_l && i == 0u) {
+                    dbcf += ((2.0f * kf[id] / d->mu) / d->dx) / d->dx;
                 }
+                if (dir_r && i + 1u == nx) {
+                    dbcf += ((2.0f * kf[id] / d->mu) / d->dx) / d->dx;
+                }
+                const float eta = (th * gam) / (smi + th * gam);
+                const float diag_f =
+                    sfi + th * (tl + tr + tb + tt + dbcf) +
+                    (dual_perm ? (th * gam) : (th * gam * (1.0f - eta)));
+                float af = diag_f * x_cur[id] -
+                           (i > 0u ? th * tl * x_cur[id - 1u] : 0.0f) -
+                           (i + 1u < nx ? th * tr * x_cur[id + 1u] : 0.0f) -
+                           (j > 0u ? th * tb * x_cur[id - nx] : 0.0f) -
+                           (j + 1u < ny ? th * tt * x_cur[id + nx] : 0.0f);
+                if (dual_perm) {
+                    af -= th * gam * x_cur[n + id];
+                    const float m_l = i > 0u ? tmx : 0.0f;
+                    const float m_r = i + 1u < nx ? tmx : 0.0f;
+                    const float m_b = j > 0u ? tmy : 0.0f;
+                    const float m_t = j + 1u < ny ? tmy : 0.0f;
+                    float dbcm = 0.0f;
+                    if (dir_l && i == 0u) dbcm += 2.0f * tmx;
+                    if (dir_r && i + 1u == nx) dbcm += 2.0f * tmx;
+                    const float diag_m =
+                        smi + th * (m_l + m_r + m_b + m_t + dbcm) + th * gam;
+                    const float amv =
+                        diag_m * x_cur[n + id] - th * gam * x_cur[id] -
+                        (i > 0u ? th * m_l * x_cur[n + id - 1u] : 0.0f) -
+                        (i + 1u < nx ? th * m_r * x_cur[n + id + 1u] : 0.0f) -
+                        (j > 0u ? th * m_b * x_cur[n + id - nx] : 0.0f) -
+                        (j + 1u < ny ? th * m_t * x_cur[n + id + nx] : 0.0f);
+                    r[n + id] = rhs[n + id] - amv;
+                    z[n + id] = r[n + id] / diag_m;
+                }
+                r[id] = rhs[id] - af;
+                z[id] = r[id] / diag_f;
             }
-            if (pass == 0) break;
         }
         memcpy(p, z, ndof * sizeof(float));
         double rz = vec_dot_neon(r, z, ndof);
@@ -3618,9 +3733,11 @@ static bm_status dp_solve_2d_one(const bm_porous_dual_poro_desc *d,
                     const float tb = j > 0u ? ty[id - nx] : 0.0f;
                     const float tt = j + 1u < ny ? ty[id] : 0.0f;
                     float dbcf = 0.0f;
-                    if (dir_l && i == 0u) dbcf += (2.0f * kf[id] / d->mu) * ixx;
+                    if (dir_l && i == 0u) {
+                        dbcf += ((2.0f * kf[id] / d->mu) / d->dx) / d->dx;
+                    }
                     if (dir_r && i + 1u == nx) {
-                        dbcf += (2.0f * kf[id] / d->mu) * ixx;
+                        dbcf += ((2.0f * kf[id] / d->mu) / d->dx) / d->dx;
                     }
                     const float eta = (th * gam) / (smi + th * gam);
                     const float diag_f =
@@ -3655,6 +3772,7 @@ static bm_status dp_solve_2d_one(const bm_porous_dual_poro_desc *d,
             const double pap = vec_dot_neon(p, ap, ndof);
             if (!isfinite(pap) || pap <= 0.0) break;
             const float alpha = (float)(rz / pap);
+            if (!isfinite(alpha)) break;
             vec_axpy_neon(x_cur, alpha, p, ndof);
             vec_axpy_neon(r, -alpha, ap, ndof);
             for (uint32_t j = 0u; j < ny; j++) {
@@ -3666,9 +3784,11 @@ static bm_status dp_solve_2d_one(const bm_porous_dual_poro_desc *d,
                     const float tb = j > 0u ? ty[id - nx] : 0.0f;
                     const float tt = j + 1u < ny ? ty[id] : 0.0f;
                     float dbcf = 0.0f;
-                    if (dir_l && i == 0u) dbcf += (2.0f * kf[id] / d->mu) * ixx;
+                    if (dir_l && i == 0u) {
+                        dbcf += ((2.0f * kf[id] / d->mu) / d->dx) / d->dx;
+                    }
                     if (dir_r && i + 1u == nx) {
-                        dbcf += (2.0f * kf[id] / d->mu) * ixx;
+                        dbcf += ((2.0f * kf[id] / d->mu) / d->dx) / d->dx;
                     }
                     const float eta = (th * gam) / (smi + th * gam);
                     const float diag_f =
@@ -3691,7 +3811,9 @@ static bm_status dp_solve_2d_one(const bm_porous_dual_poro_desc *d,
             }
             const double rz_new = vec_dot_neon(r, z, ndof);
             if (!isfinite(rz_new) || rz_new <= 0.0 || rz <= 0.0) break;
-            vec_xpay_neon(p, z, (float)(rz_new / rz), ndof);
+            const float beta = (float)(rz_new / rz);
+            if (!isfinite(beta)) break;
+            vec_xpay_neon(p, z, beta, ndof);
             rz = rz_new;
         }
         memcpy(pf_out, x_cur, n * sizeof(float));
@@ -3887,7 +4009,9 @@ static inline float sorp_mass_of_c(const bm_porous_transport_desc *d, float c)
         return (1.0f + d->kd_linear) * c;
     }
     if (d->q_max == 0.0f || d->k_langmuir == 0.0f) return c;
-    return c + (d->q_max * d->k_langmuir * c) / (1.0f + d->k_langmuir * c);
+    const float kc = d->k_langmuir * c;
+    if (!isfinite(kc)) return c + d->q_max;
+    return c + d->q_max * (kc / (1.0f + kc));
 }
 
 // Cancellation-free inversion of M(c) + dt_dec * c = m_tot for c >= 0.
@@ -3905,11 +4029,28 @@ static inline float sorp_c_of_mass(const bm_porous_transport_desc *d,
     if (qm == 0.0f || kl == 0.0f) return m_tot / a;
     // Quadratic: (a * kl) c^2 + (a + qm * kl - kl * m_tot) c - m_tot = 0
     const float b = a + qm * kl - kl * m_tot;
-    const float disc = sqrtf(b * b + 4.0f * a * kl * m_tot);
-    if (b >= 0.0f) {
-        return (2.0f * m_tot) / (b + disc);
+    const float disc_sq = b * b + 4.0f * a * kl * m_tot;
+    float disc;
+    if (isfinite(disc_sq)) {
+        disc = sqrtf(disc_sq);
+    } else {
+        const float s4 = 2.0f * sqrtf(a) * sqrtf(kl) * sqrtf(m_tot);
+        const float ab = fabsf(b);
+        const float sc = fmaxf(ab, s4);
+        if (sc == 0.0f) return 0.0f;
+        const float rb = ab / sc, rs = s4 / sc;
+        disc = sc * sqrtf(rb * rb + rs * rs);
     }
-    return (-b + disc) / (2.0f * a * kl);
+    if (b >= 0.0f) {
+        const float denom = b + disc;
+        return isfinite(denom) ? ((2.0f * m_tot) / denom)
+                               : (m_tot / (0.5f * b + 0.5f * disc));
+    }
+    const float num = disc - b;
+    const float denom = 2.0f * a * kl;
+    return (isfinite(num) && isfinite(denom))
+               ? (num / denom)
+               : (((0.5f * disc - 0.5f * b) / a) / kl);
 }
 
 static inline void disp_tensor_f32(const bm_porous_transport_desc *d, float vx,
@@ -4166,11 +4307,8 @@ static void trans_step_worker(void *vctx, uint32_t ch, uint32_t chunks)
                 c_new = sorp_c_of_mass(d, m_upd, dt_dec);
             } else {
                 const float m_b = sorp_mass_of_c(d, tc->c_base[id]);
-                const float m_star =
-                    0.5f * m_b + 0.5f * (m_upd - dt_dec * c0);
                 // Implicit decay applied conservatively on final convex blend:
                 const float m_blend = 0.5f * m_b + 0.5f * m_upd;
-                (void)m_star;
                 c_new = sorp_c_of_mass(d, m_blend, 0.5f * dt_dec);
             }
             if (!isfinite(c_new)) {
