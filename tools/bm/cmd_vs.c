@@ -743,6 +743,14 @@ typedef struct vs_case {
 #define BATTERY_THERMAL3D_SIZES                                                \
     "64x64x32x32 64x64x64x32 96x96x64x32 128x128x64x32"
 #define BATTERY_BMS_EKF_SIZES "4096x256 8192x256 8192x512 16384x512"
+#define BIOMED_CARDIAC_SIZES                                                   \
+    "128x128x1x64 256x256x1x64 64x64x32x32 128x128x16x32"
+#define BIOMED_HEMODYN_SIZES "256x128x64 512x128x64 512x256x64 1024x256x64"
+#define BIOMED_HGO_SIZES "65536 131072 262144 524288"
+#define BIOMED_PBPK_SIZES "4096x256 8192x256 16384x256 32768x256"
+#define BIOMED_MUSCLE_SIZES "4096x32x6 8192x32x6 16384x32x6 16384x48x8"
+#define BIOMED_BIOHEAT_SIZES                                                   \
+    "64x64x64x32 96x96x64x32 128x128x64x16 128x128x64x32"
 
 // One line per case. A case on another device brings its own prepare.
 static const vs_case cases[] = {
@@ -4464,6 +4472,40 @@ static const vs_case cases[] = {
      "bm_gpu_econ_walras_f32 (HETERO Metal simdgroup LU + 10c NEON)",
      "1024x16x32 2048x16x32 1024x32x64 2048x32x64", "128x8x16",
      vs_econ_prepare},
+    // Whole-machine baremetal computational biomechanics, cardiac
+    // electrophysiology, arterial pulse-wave hemodynamics, soft-tissue HGO
+    // hyperelasticity, virtual-patient PBPK/PD, musculoskeletal Hill+QP, and
+    // 3D Pennes bio-heat thermal ablation cases.
+    {"gpu.biomed.cardiac.f32",
+     "fastest passing of Apple MPSGraph (exL1/exL0/L1/L0 + .ev), Accelerate "
+     "vForce + 10-core GCD, and zero-malloc 10-core GCD",
+     "bm_gpu_biomed_cardiac_f32 (single-CB 2D/3D anisotropic monodomain Metal)",
+     BIOMED_CARDIAC_SIZES, "64x64x1x16", vs_biomed_prepare},
+    {"gpu.biomed.hemodyn.f32",
+     "fastest passing of Apple MPSGraph (exL1/exL0/L1/L0 + .ev), Accelerate "
+     "vForce + 10-core GCD, and zero-malloc 10-core GCD",
+     "bm_gpu_biomed_hemodyn_f32 (single-CB TG-SRAM arterial pulse-wave Metal)",
+     BIOMED_HEMODYN_SIZES, "64x64x16", vs_biomed_prepare},
+    {"biomed.hetero.hgo.f32",
+     "fastest passing of Apple MPSGraph (exL1/exL0/L1/L0 + .ev), Accelerate "
+     "vForce + 10-core GCD, and zero-malloc 10-core GCD",
+     "bm_gpu_biomed_hgo_f32 (HETERO Metal + 10-core NEON HGO stress & tangent)",
+     BIOMED_HGO_SIZES, "16384", vs_biomed_prepare},
+    {"biomed.hetero.pbpk.f32",
+     "fastest passing of Accelerate vForce + 10-core GCD and zero-malloc "
+     "10-core GCD 8-compartment PBPK/PD",
+     "bm_gpu_biomed_pbpk_f32 (HETERO Metal + 10-core NEON ROS2 PBPK/PD)",
+     BIOMED_PBPK_SIZES, "1024x64", vs_biomed_prepare},
+    {"biomed.hetero.muscle.f32",
+     "fastest passing of Accelerate vForce/LAPACK + 10-core GCD and "
+     "zero-malloc 10-core GCD Hill + box QP",
+     "bm_gpu_biomed_muscle_f32 (HETERO simdgroup-32 Metal + 10-core NEON QP)",
+     BIOMED_MUSCLE_SIZES, "1024x16x4", vs_biomed_prepare},
+    {"gpu.biomed.bioheat.f32",
+     "fastest passing of Apple MPSGraph (exL1/exL0/L1/L0 + .ev), Accelerate "
+     "vForce + 10-core GCD, and zero-malloc 10-core GCD",
+     "bm_gpu_biomed_bioheat_f32 (single-CB 2.5D Z-stream Metal Pennes bioheat)",
+     BIOMED_BIOHEAT_SIZES, "32x32x32x8", vs_biomed_prepare},
 };
 
 #define CASE_COUNT (sizeof cases / sizeof cases[0])

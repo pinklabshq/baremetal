@@ -440,6 +440,7 @@ set(BM_SOURCES
   tools/bm/vs_gr.m
   tools/bm/vs_battery.m
   tools/bm/vs_econ.m
+  tools/bm/vs_biomed.m
 )
 
 # Streaming-mode code needs the M4's SME2. -mcpu=apple-m4 enables it only

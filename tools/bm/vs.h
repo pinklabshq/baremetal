@@ -1208,4 +1208,13 @@ bm_status vs_battery_prepare(const vs_request *request, vs_pair *pair,
 // vForce, vDSP), and zero-malloc 10-core GCD.
 bm_status vs_econ_prepare(const vs_request *request, vs_pair *pair,
                           char *message, size_t message_size);
+
+// Whole-machine baremetal computational biomechanics, cardiac
+// electrophysiology, hemodynamics, soft-tissue HGO hyperelasticity, PBPK/PD,
+// musculoskeletal dynamics, and 3D Pennes bio-heat cases raced against Apple
+// MPSGraph (exL1/exL0/L1/L0 + .ev), Accelerate (vForce / $NEWLAPACK), and
+// zero-malloc 10-core GCD baselines.
+bm_status vs_biomed_prepare(const vs_request *request, vs_pair *pair,
+                            char *message, size_t message_size);
+
 #endif
