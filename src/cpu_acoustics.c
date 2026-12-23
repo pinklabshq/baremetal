@@ -207,15 +207,15 @@ static inline float hypot_safe_f32(float a, float b)
     return m * sqrtf(ra * ra + rb * rb);
 }
 
-static inline float norm3_safe_f32(float x, float y, float z)
+static inline double norm3_safe_f64(double x, double y, double z)
 {
     if (!isfinite(x) || !isfinite(y) || !isfinite(z)) return NAN;
-    float ax = fabsf(x), ay = fabsf(y), az = fabsf(z);
-    float m = ax > ay ? ax : ay;
+    double ax = fabs(x), ay = fabs(y), az = fabs(z);
+    double m = ax > ay ? ax : ay;
     if (az > m) m = az;
-    if (m == 0.0f) return 0.0f;
-    float rx = x / m, ry = y / m, rz = z / m;
-    return m * sqrtf(rx * rx + ry * ry + rz * rz);
+    if (m == 0.0) return 0.0;
+    double rx = x / m, ry = y / m, rz = z / m;
+    return m * sqrt(rx * rx + ry * ry + rz * rz);
 }
 
 static inline void ssq_add_d(double *sc, double *ss, double x)
@@ -1663,7 +1663,7 @@ static inline float bf_interp_f32(const float *sig, uint32_t S, float s_idx,
     float a = s_idx - (float)i0;
     float y1 = sig[i0], y2 = sig[i0 + 1];
     if (mode == BM_ACOUSTICS_INTERP_LINEAR) {
-        return y1 + a * (y2 - y1);
+        return fmaf(a, y2 - y1, y1);
     }
     // Catmull-Rom cubic Hermite interpolation
     float y0 = sig[i0 > 0 ? i0 - 1 : 0];
@@ -1672,7 +1672,7 @@ static inline float bf_interp_f32(const float *sig, uint32_t S, float s_idx,
     float c1 = 0.5f * (y2 - y0);
     float c2 = y0 - 2.5f * y1 + 2.0f * y2 - 0.5f * y3;
     float c3 = 0.5f * (y3 - y0) + 1.5f * (y1 - y2);
-    return ((c3 * a + c2) * a + c1) * a + c0;
+    return fmaf(fmaf(fmaf(c3, a, c2), a, c1), a, c0);
 }
 
 typedef struct bf_ctx {
@@ -1749,7 +1749,12 @@ static void bf_worker(void *vctx, uint32_t tid)
             if (p->tx_mode == BM_ACOUSTICS_TX_PLANE_WAVE) {
                 d_tx = xp * sin_tx + zp * cos_tx;
             } else {
-                d_tx = hypot_safe_f32(xp - p->tx_x, zp - p->tx_z);
+                float tdx = xp - p->tx_x, tdz = zp - p->tx_z;
+                float atx = fabsf(tdx), atz = fabsf(tdz);
+                float mxt = atx > atz ? atx : atz;
+                d_tx = (mxt > 1e-18f && mxt < 1e18f)
+                           ? sqrtf(fmaf(tdx, tdx, tdz * tdz))
+                           : hypot_safe_f32(tdx, tdz);
             }
             float half_ap = (fnum > 0.0f) ? (fabsf(zp) / (2.0f * fnum)) : 0.0f;
 
@@ -1774,8 +1779,13 @@ static void bf_worker(void *vctx, uint32_t tid)
                         if (w <= 0.0f) continue;
                     }
                 }
-                float d_rx = hypot_safe_f32(dxm, zp - c->elem_z[m]);
-                float s_idx = (d_tx + d_rx) * fs_over_c - t0_samp;
+                float dzm = zp - c->elem_z[m];
+                float adx = fabsf(dxm), adz = fabsf(dzm);
+                float mx_d = adx > adz ? adx : adz;
+                float d_rx = (mx_d > 1e-18f && mx_d < 1e18f)
+                                 ? sqrtf(fmaf(dxm, dxm, dzm * dzm))
+                                 : hypot_safe_f32(dxm, dzm);
+                float s_idx = fmaf(d_tx + d_rx, fs_over_c, -t0_samp);
                 if (!isfinite(s_idx)) {
                     atomic_fetch_or_explicit(&c->status_flags, AC_ST_NONFINITE,
                                              memory_order_relaxed);
@@ -2045,6 +2055,19 @@ static uint32_t ism_count_for_order(uint32_t K)
     return (4u * K * K * K + 6u * K * K + 8u * K) / 3u + 1u;
 }
 
+static inline float ipow_f32(float base, int32_t exp)
+{
+    float res = 1.0f;
+    float b = base;
+    int32_t e = exp;
+    while (e > 0) {
+        if (e & 1) res *= b;
+        b *= b;
+        e >>= 1;
+    }
+    return res;
+}
+
 static void ism_build_images(const bm_acoustics_room_rir_params *p,
                              ac_ism_img *imgs, uint32_t *count_out)
 {
@@ -2065,7 +2088,7 @@ static void ism_build_images(const bm_acoustics_room_rir_params *p,
                                    : ((float)(ix + 1) * Lx - sx);
         int32_t bx_lo = (ix >= 0) ? (ix / 2) : ((ax + 1) / 2);
         int32_t bx_hi = (ix >= 0) ? ((ix + 1) / 2) : (ax / 2);
-        float gx = powf(bx0, (float)bx_lo) * powf(bx1, (float)bx_hi);
+        float gx = ipow_f32(bx0, bx_lo) * ipow_f32(bx1, bx_hi);
         int32_t rem_y = K - ax;
         for (int32_t iy = -rem_y; iy <= rem_y; iy++) {
             int32_t ay = iy < 0 ? -iy : iy;
@@ -2073,7 +2096,7 @@ static void ism_build_images(const bm_acoustics_room_rir_params *p,
                                        : ((float)(iy + 1) * Ly - sy);
             int32_t by_lo = (iy >= 0) ? (iy / 2) : ((ay + 1) / 2);
             int32_t by_hi = (iy >= 0) ? ((iy + 1) / 2) : (ay / 2);
-            float gxy = gx * powf(by0, (float)by_lo) * powf(by1, (float)by_hi);
+            float gxy = gx * ipow_f32(by0, by_lo) * ipow_f32(by1, by_hi);
             int32_t rem_z = rem_y - ay;
             for (int32_t iz = -rem_z; iz <= rem_z; iz++) {
                 int32_t az = iz < 0 ? -iz : iz;
@@ -2081,8 +2104,7 @@ static void ism_build_images(const bm_acoustics_room_rir_params *p,
                                            : ((float)(iz + 1) * Lz - sz);
                 int32_t bz_lo = (iz >= 0) ? (iz / 2) : ((az + 1) / 2);
                 int32_t bz_hi = (iz >= 0) ? ((iz + 1) / 2) : (az / 2);
-                float g =
-                    gxy * powf(bz0, (float)bz_lo) * powf(bz1, (float)bz_hi);
+                float g = gxy * ipow_f32(bz0, bz_lo) * ipow_f32(bz1, bz_hi);
                 imgs[cnt].x = px;
                 imgs[cnt].y = py;
                 imgs[cnt].z = pz;
@@ -2148,11 +2170,9 @@ static void rir_worker(void *vctx, uint32_t tid)
         c->m0 + (uint32_t)((uint64_t)nm * (tid + 1u) / c->parts);
     if (lo >= hi) return;
 
-    const float fs_over_c = p->fs / p->c0;
+    const double fs_over_c_d = (double)p->fs / (double)p->c0;
     const float inv_fs = 1.0f / p->fs;
     const float inv_H = 1.0f / (float)H;
-    const float cd_hann = cosf((float)AC_PI * inv_H);
-    const float sd_hann = sinf((float)AC_PI * inv_H);
     const int do_late = (c->late_amp > 0.0f);
     const int need_edc = (c->edc_db_out != NULL || c->metrics_out != NULL);
 
@@ -2176,27 +2196,30 @@ static void rir_worker(void *vctx, uint32_t tid)
         float *rir = c->rir_out + (size_t)m * T;
         memset(rir, 0, (size_t)T * sizeof(float));
 
-        // 1. Exact Allen-Berkley ISM with fast recurrence Hann-windowed sinc
+        // 1. Exact Allen-Berkley ISM with double-precision delay & Hann-windowed sinc
         for (uint32_t ii = 0u; ii < c->n_imgs; ii++) {
             float g = c->imgs[ii].gain;
             if (g == 0.0f) continue;
-            float d = norm3_safe_f32(c->imgs[ii].x - mx, c->imgs[ii].y - my,
-                                     c->imgs[ii].z - mz);
-            if (!isfinite(d)) {
+            double ddx = (double)c->imgs[ii].x - (double)mx;
+            double ddy = (double)c->imgs[ii].y - (double)my;
+            double ddz = (double)c->imgs[ii].z - (double)mz;
+            double d_d = norm3_safe_f64(ddx, ddy, ddz);
+            if (!isfinite(d_d)) {
                 atomic_fetch_or_explicit(&c->status_flags, AC_ST_NONFINITE,
                                          memory_order_relaxed);
                 goto done_rir;
             }
-            if (d < 1e-6f) {
+            if (d_d < 1e-6) {
                 atomic_fetch_or_explicit(&c->status_flags, AC_ST_RANGE,
                                          memory_order_relaxed);
                 goto done_rir;
             }
-            float tau = d * fs_over_c;
-            if (tau - (float)H >= (float)T) continue;
-            float amp = (g * (float)AC_INV_FOUR_PI) / d;
-            int32_t n0 = (int32_t)floorf(tau);
-            float f = tau - (float)n0;
+            double tau_d = d_d * fs_over_c_d;
+            if (tau_d - (double)H >= (double)T) continue;
+            float amp = (float)(((double)g * AC_INV_FOUR_PI) / d_d);
+            double n0_d = floor(tau_d);
+            int32_t n0 = (int32_t)n0_d;
+            float f = (float)(tau_d - n0_d);
             int32_t j_lo = -H + 1;
             int32_t j_hi = H;
             if (n0 + j_lo < 0) j_lo = -n0;
@@ -2211,22 +2234,16 @@ static void rir_worker(void *vctx, uint32_t tid)
                 // sin(pi*(j - f)) = (-1)^j * (-sin(pi*f))
                 float s_base = -sinf((float)AC_PI * f);
                 float sin_sgn = ((j_lo & 1) != 0) ? -s_base : s_base;
-                float ang0 = (float)AC_PI * ((float)j_lo - f) * inv_H;
-                float ch = cosf(ang0);
-                float sh = sinf(ang0);
                 for (int32_t j = j_lo; j <= j_hi; j++) {
                     float u = (float)j - f;
                     float au = fabsf(u);
                     if (au < (float)H) {
-                        float w_hann = 0.5f * (1.0f + ch);
+                        float w_hann =
+                            0.5f * (1.0f + cosf((float)AC_PI * u * inv_H));
                         float sc_val = sin_sgn / ((float)AC_PI * u);
                         rir[n0 + j] += amp * w_hann * sc_val;
                     }
                     sin_sgn = -sin_sgn;
-                    float nch = ch * cd_hann - sh * sd_hann;
-                    float nsh = sh * cd_hann + ch * sd_hann;
-                    ch = nch;
-                    sh = nsh;
                 }
             }
         }
