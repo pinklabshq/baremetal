@@ -1246,6 +1246,144 @@ static void test_cpu_1t_vs_10t(void)
     }
 }
 
+static void test_cpu_audit_hardening(void)
+{
+    // 1. Acquire extreme fs_hz / code_rate_hz (zero UBSan float-cast-overflow)
+    {
+        float iq[128 * 2];
+        memset(iq, 0, sizeof iq);
+        iq[0] = 1.0f;
+        uint32_t prn = 1u;
+        float pc, pd, ps;
+        bm_gnss_acquire_params ap = {
+            .n_prn = 1u, .n_doppler = 2u, .n_samples = 128u, .n_epochs = 1u,
+            .fs_hz = 3.0e38f, .doppler_start_hz = 0.0f, .doppler_step_hz = 10.0f,
+            .code_rate_hz = 1.0f, .excl_samples = 0u};
+        CHECK(bm_cpu_gnss_acquire_f32(iq, &prn, NULL, &pc, &pd, &ps, NULL, &ap,
+                                      NULL) == BM_OK);
+        CHECK(isfinite(pc) && isfinite(pd) && isfinite(ps));
+
+        // Large chip_step where (double)n * chip_step > 2^64 (UBSan guard)
+        ap.fs_hz = 1.0f;
+        ap.code_rate_hz = 1.0e35f;
+        ap.excl_samples = 1u;
+        CHECK(bm_cpu_gnss_acquire_f32(iq, &prn, NULL, &pc, &pd, &ps, NULL, &ap,
+                                      NULL) == BM_OK);
+        CHECK(isfinite(pc) && isfinite(pd) && isfinite(ps));
+
+        // Overflowing chip_step (float32 Inf) -> BM_ERR_RANGE
+        ap.fs_hz = 1.0e-2f;
+        ap.code_rate_hz = 3.0e38f;
+        CHECK(bm_cpu_gnss_acquire_f32(iq, &prn, NULL, &pc, &pd, &ps, NULL, &ap,
+                                      NULL) == BM_ERR_RANGE);
+
+        // Overflowing Doppler peak -> BM_ERR_RANGE
+        ap.fs_hz = 2.048e6f;
+        ap.code_rate_hz = 1.023e6f;
+        ap.doppler_start_hz = 3.0e38f;
+        ap.doppler_step_hz = 1.0e38f;
+        CHECK(bm_cpu_gnss_acquire_f32(iq, &prn, NULL, &pc, &pd, &ps, NULL, &ap,
+                                      NULL) == BM_ERR_RANGE);
+    }
+
+    // 2. Track extreme -1e-20f code phase wrap & overflowing loop gains
+    {
+        float iq[64 * 2];
+        memset(iq, 0, sizeof iq);
+        iq[0] = 1.0f;
+        uint32_t prn = 3u;
+        float ini[6] = {-1.0e-20f, 1.023e6f, 0.0f, 0.0f, 0.0f, 0.0f};
+        float co[6], di[2], fo[6];
+        bm_gnss_track_params tp = {
+            .n_chan = 1u, .n_epochs = 1u, .n_samples = 64u, .fs_hz = 2.048e6f,
+            .spacing_chips = 0.5f, .dll_bw_hz = 2.0f, .pll_bw_hz = 10.0f};
+        CHECK(bm_cpu_gnss_track_f32(iq, &prn, ini, co, di, fo, &tp, NULL) ==
+              BM_OK);
+        CHECK(fo[0] >= 0.0f && fo[0] < 1023.0f);
+
+        tp.fs_hz = 1.0e-35f;
+        CHECK(bm_cpu_gnss_track_f32(iq, &prn, ini, co, di, fo, &tp, NULL) ==
+              BM_ERR_RANGE);
+    }
+
+    // 3. Ephemeris extreme T_K = 1e38f & rx_ecef = (1e35, 0, 1e35)
+    {
+        float ep[BM_GNSS_EPHEM_STRIDE];
+        fill_ephem_record(ep, 0u, 0.01, 0.96, 0.5, 0.2, 1);
+        float tt = 360000.0f;
+        float rx[3] = {1.0e35f, 0.0f, 1.0e35f};
+        float met[3] = {1013.25f, 1.0e38f, 0.5f};
+        float se[3], ck, at[2], ea[2];
+        bm_gnss_ephem_params epp = {.batch = 1u, .n_sat = 1u};
+        CHECK(bm_cpu_gnss_ephem_atmos_f32(ep, &tt, rx, NULL, NULL, met, se, &ck,
+                                          at, ea, &epp, NULL) == BM_OK);
+        CHECK(isfinite(se[0]) && isfinite(at[0]) && isfinite(at[1]) &&
+              isfinite(ea[0]) && isfinite(ea[1]));
+    }
+
+    // 4. PVT extreme vel_out overflow -> BM_ERR_RANGE
+    {
+        uint64_t rng = 0xA104ull;
+        double rxt[3] = {6378137.0, 0.0, 0.0};
+        float sat[6 * 3], pr[6], sv[6 * 3], rr[6], pos[4], vel[4];
+        fill_constellation(rxt, 6u, &rng, sat, sv);
+        for (uint32_t s = 0u; s < 6u; s++) {
+            double dx = sat[s * 3u] - rxt[0], dy = sat[s * 3u + 1u],
+                   dz = sat[s * 3u + 2u];
+            double rng_m = sqrt(dx * dx + dy * dy + dz * dz);
+            pr[s] = (float)rng_m;
+            // u_s = -(sat - rxt)/rng_m -> u_s . sv_s = +3e38 -> yv = 6e38 ->
+            // exact WLS clock drift vel[3] = 6e38 > FLT_MAX (overflow)
+            sv[s * 3u] = (float)(-3.0e38 * dx / rng_m);
+            sv[s * 3u + 1u] = (float)(-3.0e38 * dy / rng_m);
+            sv[s * 3u + 2u] = (float)(-3.0e38 * dz / rng_m);
+            rr[s] = 3.0e38f;
+        }
+        bm_gnss_pvt_params pp = {.batch = 1u, .n_sat = 6u, .loss = BM_GNSS_LOSS_L2};
+        CHECK(bm_cpu_gnss_pvt_f32(sat, pr, NULL, NULL, sv, rr, NULL, pos, NULL,
+                                  NULL, NULL, vel, NULL, &pp, NULL) ==
+              BM_ERR_RANGE);
+    }
+
+    // 5. LAMBDA huge SPD Q_a = 2e38f * I (CPU exactness)
+    {
+        const uint32_t n = 4u;
+        float af[4] = {3.2f, -4.1f, 2.3f, -1.2f};
+        float qa[16];
+        memset(qa, 0, sizeof qa);
+        for (uint32_t i = 0u; i < n; i++) qa[i * n + i] = 2.0e38f;
+        int32_t ab[4], as[4];
+        float d2[2];
+        bm_gnss_lambda_params lp = {.batch = 1u, .n_amb = n};
+        CHECK(bm_cpu_gnss_lambda_f32(af, qa, ab, as, d2, NULL, NULL, NULL, &lp,
+                                     NULL) == BM_OK);
+        CHECK(ab[0] == 3 && ab[1] == -4 && ab[2] == 2 && ab[3] == -1);
+        CHECK(d2[0] > 0.0f && d2[0] < d2[1]);
+    }
+
+    // 6. RTK extreme sigma_code = 1e-25f -> BM_ERR_RANGE
+    {
+        uint64_t rng = 0xA106ull;
+        double rxt[3] = {6378137.0, 0.0, 0.0};
+        float sat[6 * 3], los[6 * 3], cp[5] = {0}, cph[5] = {0};
+        float bf[3], bx[3], rm[4];
+        fill_constellation(rxt, 6u, &rng, sat, NULL);
+        for (uint32_t s = 0u; s < 6u; s++) {
+            double dx = sat[s * 3u] - rxt[0], dy = sat[s * 3u + 1u],
+                   dz = sat[s * 3u + 2u];
+            double nm = sqrt(dx * dx + dy * dy + dz * dz);
+            los[s * 3u] = (float)(dx / nm);
+            los[s * 3u + 1u] = (float)(dy / nm);
+            los[s * 3u + 2u] = (float)(dz / nm);
+        }
+        bm_gnss_rtk_params rp = {.batch = 1u, .n_sat = 6u, .n_epochs = 1u,
+                                 .sigma_code = 1.0e-25f};
+        CHECK(bm_cpu_gnss_rtk_raim_f32(los, cp, cph, NULL, NULL, NULL, bf, bx,
+                                       NULL, NULL, NULL, rm, NULL, NULL, &rp,
+                                       NULL) == BM_ERR_RANGE);
+    }
+}
+
 static void test_cpu_concurrency(void)
 {
     pthread_t th[4];
@@ -2096,6 +2234,197 @@ static void test_hw_hetero_splits_and_tsan(id<MTLDevice> dev,
     bm_gpu_gnss_free(het);
 }
 
+static void test_hw_audit_hardening(id<MTLDevice> dev, id<MTLCommandQueue> q)
+{
+    bm_gpu_gnss *c_gpu = NULL, *c_het = NULL;
+    CHECK(bm_gpu_gnss_create((__bridge void *)dev, (__bridge void *)q,
+                             BM_GNSS_GPU, &c_gpu, NULL, 0u) == BM_OK);
+    CHECK(bm_gpu_gnss_create((__bridge void *)dev, (__bridge void *)q,
+                             BM_GNSS_HETERO, &c_het, NULL, 0u) == BM_OK);
+    if (c_gpu == NULL || c_het == NULL) return;
+
+    // 1. LAMBDA huge SPD Q_a = 2e38f * I & 1e35f * I across sg12 (n=4) & sg24 df2 (n=20)
+    // Proves power-of-two D scaling eliminates Apple G16 FTZ 1/D collapse!
+    const uint32_t lam_dims[2] = {4u, 20u};
+    for (int di = 0; di < 2; di++) {
+        uint32_t n = lam_dims[di];
+        id<MTLBuffer> baf = alloc_shared(dev, n * sizeof(float));
+        id<MTLBuffer> bqa = alloc_shared(dev, n * n * sizeof(float));
+        id<MTLBuffer> bab = alloc_shared(dev, n * sizeof(int32_t));
+        id<MTLBuffer> bas = alloc_shared(dev, n * sizeof(int32_t));
+        id<MTLBuffer> bd = alloc_shared(dev, 2u * sizeof(float));
+        id<MTLBuffer> br = alloc_shared(dev, sizeof(float));
+        memset(bqa.contents, 0, n * n * sizeof(float));
+        for (uint32_t i = 0u; i < n; i++) {
+            ((float *)baf.contents)[i] =
+                (i % 2u == 0u ? 1.0f : -1.0f) * ((float)(i + 1u) + 0.15f);
+            ((float *)bqa.contents)[i * n + i] = 2.0e38f;
+        }
+        bm_gnss_lambda_params lp = {.batch = 1u, .n_amb = n};
+        CHECK(bm_gpu_gnss_lambda_f32(c_gpu, mb(baf, 0), mb(bqa, 0), mb(bab, 0),
+                                     mb(bas, 0), mb(bd, 0), mb(br, 0), nb(),
+                                     nb(), &lp, NULL) == BM_OK);
+        const int32_t *ab = (const int32_t *)bab.contents;
+        const int32_t *as = (const int32_t *)bas.contents;
+        const float *dv = (const float *)bd.contents;
+        const float rat = ((const float *)br.contents)[0];
+        int diff_sec = 0;
+        for (uint32_t i = 0u; i < n; i++) {
+            int32_t want = (i % 2u == 0u ? 1 : -1) * (int32_t)(i + 1u);
+            CHECK(ab[i] == want);
+            if (as[i] != ab[i]) diff_sec++;
+        }
+        // At 2e38f, true d2 = n*0.15^2/2e38 < FLT_MIN, but scale-invariant
+        // ratio & exact integer candidates a_best/a_second are fully exact!
+        CHECK(diff_sec == 1);
+        CHECK(isfinite(dv[0]) && isfinite(dv[1]) && isfinite(rat) && rat > 1.5f);
+
+        // At 1e35f, d2 itself is normal float32 (> FLT_MIN) and strictly ordered
+        for (uint32_t i = 0u; i < n; i++) {
+            ((float *)bqa.contents)[i * n + i] = 1.0e35f;
+        }
+        CHECK(bm_gpu_gnss_lambda_f32(c_gpu, mb(baf, 0), mb(bqa, 0), mb(bab, 0),
+                                     mb(bas, 0), mb(bd, 0), mb(br, 0), nb(),
+                                     nb(), &lp, NULL) == BM_OK);
+        CHECK(isfinite(dv[0]) && isfinite(dv[1]) && dv[0] > 0.0f &&
+              dv[0] < dv[1]);
+    }
+
+    // 2. PVT df_norm3_exact extreme scale sc_max = 2.0e38f (> 2^127)
+    // Proves zero Apple G16 ldexp(1, -128)==0 / ldexp(1, 128)==Inf NaN!
+    {
+        uint64_t rng = 0xB102ull;
+        double rxt[3] = {2.0e38, 0.0, 0.0};
+        id<MTLBuffer> bsat = alloc_shared(dev, 6u * 3u * sizeof(float));
+        id<MTLBuffer> bpr = alloc_shared(dev, 6u * sizeof(float));
+        id<MTLBuffer> bini = alloc_shared(dev, 4u * sizeof(float));
+        id<MTLBuffer> bpos = alloc_shared(dev, 4u * sizeof(float));
+        float *sp = (float *)bsat.contents;
+        float *pr = (float *)bpr.contents;
+        float *ini = (float *)bini.contents;
+        // 6 well-conditioned directions around origin with satellite radius 2.2e38
+        const double dirs[6][3] = {
+            {1.0, 0.2, 0.1},  {-0.9, 0.4, 0.2}, {0.1, 1.0, 0.3},
+            {0.2, -0.9, 0.3}, {0.1, 0.1, 1.0},  {-0.3, -0.3, 0.9},
+        };
+        ini[0] = 0.0f; ini[1] = 0.0f; ini[2] = 0.0f; ini[3] = 0.0f;
+        (void)rng; (void)rxt;
+        for (uint32_t s = 0u; s < 6u; s++) {
+            double nm = sqrt(dirs[s][0] * dirs[s][0] + dirs[s][1] * dirs[s][1] +
+                             dirs[s][2] * dirs[s][2]);
+            double rad = 2.2e38;
+            sp[s * 3u + 0u] = (float)(rad * dirs[s][0] / nm);
+            sp[s * 3u + 1u] = (float)(rad * dirs[s][1] / nm);
+            sp[s * 3u + 2u] = (float)(rad * dirs[s][2] / nm);
+            pr[s] = (float)rad;
+        }
+        bm_gnss_pvt_params pp = {
+            .batch = 1u, .n_sat = 6u, .max_iters = 5u, .loss = BM_GNSS_LOSS_L2};
+        CHECK(bm_gpu_gnss_pvt_f32(c_gpu, mb(bsat, 0), mb(bpr, 0), nb(), nb(),
+                                  nb(), nb(), mb(bini, 0), mb(bpos, 0), nb(),
+                                  nb(), nb(), nb(), nb(), &pp, NULL) == BM_OK);
+        const float *po = (const float *)bpos.contents;
+        CHECK(isfinite(po[0]) && isfinite(po[1]) && isfinite(po[2]) &&
+              isfinite(po[3]));
+    }
+
+    // 3. Ephemeris extreme T_K = 1e38f & rx_ecef = (1e35, 0, 1e35) on GPU
+    {
+        id<MTLBuffer> bep = alloc_shared(dev, 24u * sizeof(float));
+        id<MTLBuffer> btt = alloc_shared(dev, sizeof(float));
+        id<MTLBuffer> brx = alloc_shared(dev, 3u * sizeof(float));
+        id<MTLBuffer> bmet = alloc_shared(dev, 3u * sizeof(float));
+        id<MTLBuffer> bse = alloc_shared(dev, 3u * sizeof(float));
+        id<MTLBuffer> bck = alloc_shared(dev, sizeof(float));
+        id<MTLBuffer> bat = alloc_shared(dev, 2u * sizeof(float));
+        id<MTLBuffer> bea = alloc_shared(dev, 2u * sizeof(float));
+        fill_ephem_record((float *)bep.contents, 0u, 0.01, 0.96, 0.5, 0.2, 1);
+        ((float *)btt.contents)[0] = 360000.0f;
+        float *rx = (float *)brx.contents;
+        rx[0] = 1.0e35f; rx[1] = 0.0f; rx[2] = 1.0e35f;
+        float *met = (float *)bmet.contents;
+        met[0] = 1013.25f; met[1] = 1.0e38f; met[2] = 0.5f;
+        bm_gnss_ephem_params epp = {.batch = 1u, .n_sat = 1u};
+        CHECK(bm_gpu_gnss_ephem_atmos_f32(
+                  c_gpu, mb(bep, 0), mb(btt, 0), mb(brx, 0), nb(), nb(),
+                  mb(bmet, 0), mb(bse, 0), mb(bck, 0), mb(bat, 0), mb(bea, 0),
+                  &epp, NULL) == BM_OK);
+        const float *at = (const float *)bat.contents;
+        const float *ea = (const float *)bea.contents;
+        CHECK(isfinite(at[0]) && isfinite(at[1]) && isfinite(ea[0]) &&
+              isfinite(ea[1]));
+    }
+
+    // 4. Bluestein acquire (N=1023) invalid PRN leaves corr_grid_out untouched +
+    //    sub-128B-aligned HETERO off4=4u fallback works cleanly
+    {
+        id<MTLBuffer> biq = alloc_shared(dev, 1023u * 2u * sizeof(float));
+        id<MTLBuffer> bpr = alloc_shared(dev, sizeof(uint32_t));
+        id<MTLBuffer> bgr = alloc_shared(dev, 1023u * sizeof(float));
+        id<MTLBuffer> bpc = alloc_shared(dev, sizeof(float));
+        id<MTLBuffer> bpd = alloc_shared(dev, sizeof(float));
+        id<MTLBuffer> bps = alloc_shared(dev, sizeof(float));
+        memset(biq.contents, 0, 1023u * 2u * sizeof(float));
+        ((uint32_t *)bpr.contents)[0] = 99u; // invalid PRN
+        memset(bgr.contents, 0x5A, 1023u * sizeof(float));
+        bm_gnss_acquire_params ap = {
+            .n_prn = 1u, .n_doppler = 1u, .n_samples = 1023u, .n_epochs = 1u,
+            .fs_hz = 1.023e6f, .doppler_start_hz = 0.0f,
+            .doppler_step_hz = 0.0f, .code_rate_hz = 1.023e6f};
+        CHECK(bm_gpu_gnss_acquire_f32(c_gpu, mb(biq, 0), mb(bpr, 0), mb(bgr, 0),
+                                      mb(bpc, 0), mb(bpd, 0), mb(bps, 0), nb(),
+                                      &ap, NULL) == BM_ERR_RANGE);
+        const uint8_t *raw = (const uint8_t *)bgr.contents;
+        CHECK(raw[0] == 0x5Au && raw[1022u * 4u] == 0x5Au);
+
+        // Sub-128B-aligned off4=4u under BM_GNSS_HETERO safely routes to GPU
+        id<MTLBuffer> h_af = alloc_canary_buf(dev, 64u * 4u * sizeof(float), 4u);
+        id<MTLBuffer> h_qa = alloc_canary_buf(dev, 64u * 16u * sizeof(float), 4u);
+        id<MTLBuffer> h_ab = alloc_canary_buf(dev, 64u * 4u * sizeof(int32_t), 4u);
+        id<MTLBuffer> h_d = alloc_canary_buf(dev, 64u * 2u * sizeof(float), 4u);
+        float *afp = (float *)((uint8_t *)h_af.contents + 4u);
+        float *qap = (float *)((uint8_t *)h_qa.contents + 4u);
+        memset(qap, 0, 64u * 16u * sizeof(float));
+        for (uint32_t b = 0u; b < 64u; b++) {
+            for (uint32_t i = 0u; i < 4u; i++) {
+                afp[b * 4u + i] = (float)(i + 1u) + 0.1f;
+                qap[b * 16u + i * 4u + i] = 1.0f;
+            }
+        }
+        bm_gnss_lambda_params lp = {.batch = 64u, .n_amb = 4u};
+        bm_gnss_info inf;
+        CHECK(bm_gpu_gnss_set_split(c_het, 0.5f) == BM_OK);
+        CHECK(bm_gpu_gnss_lambda_f32(c_het, mb(h_af, 4u), mb(h_qa, 4u),
+                                     mb(h_ab, 4u), nb(), mb(h_d, 4u), nb(),
+                                     nb(), nb(), &lp, &inf) == BM_OK);
+        CHECK(inf.gpu_items == 64u && inf.cpu_items == 0u);
+        check_canaries(h_ab, 64u * 4u * sizeof(int32_t), 4u);
+        check_canaries(h_d, 64u * 2u * sizeof(float), 4u);
+    }
+
+    // 5. Track overflowing gains & RTK extreme sigma_code on GPU -> BM_ERR_RANGE
+    {
+        id<MTLBuffer> biq = alloc_shared(dev, 64u * 2u * sizeof(float));
+        id<MTLBuffer> bpr = alloc_shared(dev, sizeof(uint32_t));
+        id<MTLBuffer> bini = alloc_shared(dev, 6u * sizeof(float));
+        id<MTLBuffer> bco = alloc_shared(dev, 6u * sizeof(float));
+        memset(biq.contents, 0, 64u * 2u * sizeof(float));
+        ((uint32_t *)bpr.contents)[0] = 1u;
+        float *ini = (float *)bini.contents;
+        ini[0] = -1.0e-20f; ini[1] = 1.023e6f; ini[2] = 0.0f;
+        ini[3] = 0.0f; ini[4] = 0.0f; ini[5] = 0.0f;
+        bm_gnss_track_params tp = {
+            .n_chan = 1u, .n_epochs = 1u, .n_samples = 64u, .fs_hz = 1.0e-35f,
+            .spacing_chips = 0.5f, .dll_bw_hz = 2.0f, .pll_bw_hz = 10.0f};
+        CHECK(bm_gpu_gnss_track_f32(c_gpu, mb(biq, 0), mb(bpr, 0), mb(bini, 0),
+                                    mb(bco, 0), nb(), nb(), &tp, NULL) ==
+              BM_ERR_RANGE);
+    }
+
+    bm_gpu_gnss_free(c_gpu);
+    bm_gpu_gnss_free(c_het);
+}
+
 int main(int argc, char **argv)
 {
     int hw = (argc > 1 && strcmp(argv[1], "hw") == 0);
@@ -2108,6 +2437,7 @@ int main(int argc, char **argv)
         test_pillar5_lambda();
         test_pillar6_rtk_raim();
         test_cpu_1t_vs_10t();
+        test_cpu_audit_hardening();
         test_cpu_concurrency();
     } else {
         @autoreleasepool {
@@ -2123,6 +2453,7 @@ int main(int argc, char **argv)
                 test_hw_private_matrix(dev, q);
                 test_hw_single_cb_canaries_and_inflight(dev, q);
                 test_hw_hetero_splits_and_tsan(dev, q);
+                test_hw_audit_hardening(dev, q);
             }
         }
     }

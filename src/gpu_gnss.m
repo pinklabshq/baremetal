@@ -503,7 +503,7 @@ static NSString *gn_metal_source_part1(void)
         "    df2 sx = (mx > 0.0f) ? df_div(x, df_make(mx)) : df_make(0.0f);\n"
         "    df2 sy = (mx > 0.0f) ? df_div(y, df_make(mx)) : df_make(0.0f);\n"
         "    df2 p = df_mul_f(df_sqrt(df_add(df_mul(sx, sx), df_mul(sy, sy))), mx);\n"
-        "    float th = atan2(WGS84_A_F * z.hi, WGS84_B_HI * p.hi);\n"
+        "    float th = atan2(z.hi, (WGS84_B_HI / WGS84_A_F) * p.hi);\n"
         "    float sth = sin(th), cth = cos(th);\n"
         "    float lat = atan2(z.hi + WGS84_EP2_HI * WGS84_B_HI * sth * sth * sth,\n"
         "                      p.hi - WGS84_E2_HI * WGS84_A_F * cth * cth * cth);\n"
@@ -863,13 +863,15 @@ static NSString *gn_metal_source_part1(void)
         "    if (tid == 0u) gn_gen_ca_bits(prns[s], ca_bits);\n"
         "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
         "    df2 cstep = df_div(df_make(p.code_rate), df_make(p.fs_hz));\n"
+        "    if (!isfinite(cstep.hi)) { if (tid == 0u) set_st(st, ST_RANGE); return; }\n"
         "    device float2 *dst = r_conj + ulong(tgid) * p.N;\n"
         "    if (p.N == 2048u && tg_sz == 256u) {\n"
         "        float2 v[8];\n"
         "        for (uint q = 0u; q < 8u; q++) {\n"
         "            uint n = q * 256u + tid;\n"
         "            df2 ph = df_mul_f(cstep, float(n));\n"
-        "            uint cidx = uint(floor(ph.hi + ph.lo)) % CA_LEN;\n"
+        "            float fm = fmod(floor(ph.hi + ph.lo), float(CA_LEN));\n"
+        "            uint cidx = (isfinite(fm) && fm >= 0.0f && fm < float(CA_LEN)) ? uint(fm) : 0u;\n"
         "            v[q] = float2(gn_ca_bpsk(ca_bits, cidx), 0.0f);\n"
         "        }\n"
         "        stockham_2k(v, sm, -1.0f, tid);\n"
@@ -884,7 +886,8 @@ static NSString *gn_metal_source_part1(void)
         "    }\n"
         "    for (uint n = tid; n < p.N; n += tg_sz) {\n"
         "        df2 ph = df_mul_f(cstep, float(n));\n"
-        "        uint cidx = uint(floor(ph.hi + ph.lo)) % CA_LEN;\n"
+        "        float fm = fmod(floor(ph.hi + ph.lo), float(CA_LEN));\n"
+        "        uint cidx = (isfinite(fm) && fm >= 0.0f && fm < float(CA_LEN)) ? uint(fm) : 0u;\n"
         "        sm[bitrev_u32(n, p.log2_n)] = float2(gn_ca_bpsk(ca_bits, cidx), 0.0f);\n"
         "    }\n"
         "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
@@ -1118,11 +1121,13 @@ static NSString *gn_metal_source_part1(void)
         "    }\n"
         "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
         "    df2 cstep = df_div(df_make(p.code_rate), df_make(p.fs_hz));\n"
+        "    if (!isfinite(cstep.hi)) { if (tid == 0u) set_st(st, ST_RANGE); return; }\n"
         "    float2 v[8];\n"
         "    for (uint q = 0u; q < 8u; q++) {\n"
         "        uint n = q * 512u + tid;\n"
         "        df2 ph = df_mul_f(cstep, float(n));\n"
-        "        uint cidx = uint(floor(ph.hi + ph.lo)) % CA_LEN;\n"
+        "        float fm = fmod(floor(ph.hi + ph.lo), float(CA_LEN));\n"
+        "        uint cidx = (isfinite(fm) && fm >= 0.0f && fm < float(CA_LEN)) ? uint(fm) : 0u;\n"
         "        v[q] = float2(sm[cidx].x, 0.0f);\n"
         "    }\n"
         "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
@@ -1274,11 +1279,13 @@ static NSString *gn_metal_source_part1(void)
         "    }\n"
         "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
         "    df2 cstep = df_div(df_make(p.code_rate), df_make(p.fs_hz));\n"
+        "    if (!isfinite(cstep.hi)) { if (tid == 0u) set_st(st, ST_RANGE); return; }\n"
         "    float2 v[16];\n"
         "    for (uint q = 0u; q < 16u; q++) {\n"
         "        uint n = q * 512u + tid;\n"
         "        df2 ph = df_mul_f(cstep, float(n));\n"
-        "        uint cidx = uint(floor(ph.hi + ph.lo)) % CA_LEN;\n"
+        "        float fm = fmod(floor(ph.hi + ph.lo), float(CA_LEN));\n"
+        "        uint cidx = (isfinite(fm) && fm >= 0.0f && fm < float(CA_LEN)) ? uint(fm) : 0u;\n"
         "        v[q] = float2(sm[cidx], 0.0f);\n"
         "    }\n"
         "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
@@ -1505,11 +1512,13 @@ static NSString *gn_metal_source_part1(void)
         "    if (tid == 0u) gn_gen_ca_bits(prns[s], ca_bits);\n"
         "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
         "    df2 cstep = df_div(df_make(p.code_rate), df_make(p.fs_hz));\n"
+        "    if (!isfinite(cstep.hi)) { if (tid == 0u) set_st(st, ST_RANGE); return; }\n"
         "    device float2 *out = dst + ulong(tgid) * p.M;\n"
         "    for (uint n = tid; n < p.M; n += 256u) {\n"
         "        if (n < p.N) {\n"
         "            df2 ph = df_mul_f(cstep, float(n));\n"
-        "            uint cidx = uint(floor(ph.hi + ph.lo)) % CA_LEN;\n"
+        "            float fm = fmod(floor(ph.hi + ph.lo), float(CA_LEN));\n"
+        "            uint cidx = (isfinite(fm) && fm >= 0.0f && fm < float(CA_LEN)) ? uint(fm) : 0u;\n"
         "            float cval = gn_ca_bpsk(ca_bits, cidx);\n"
         "            if (p.is_pow2 != 0u) out[n] = float2(cval, 0.0f);\n"
         "            else out[n] = chirp[n] * cval;\n"
@@ -1613,6 +1622,7 @@ static NSString *gn_metal_source_part1(void)
         "                              constant GnAcqP &p [[buffer(4)]],\n"
         "                              constant uint &ep [[buffer(5)]],\n"
         "                              uint2 gid [[thread_position_in_grid]]) {\n"
+        "    if (atomic_load_explicit(&st->status_flags, memory_order_relaxed) != 0u) return;\n"
         "    uint tau = gid.x, sd = gid.y;\n"
         "    uint n_sat = p.s_end - p.s_start;\n"
         "    if (tau >= p.N || sd >= n_sat * p.D) return;\n"
@@ -1741,8 +1751,10 @@ static NSString *gn_metal_source_part1(void)
         "    float snr = (sec_p > 0.0f) ? (best_p / sec_p)\n"
         "                               : (best_p > 0.0f ? 1.0e30f : 0.0f);\n"
         "    if (!isfinite(snr)) snr = 1.0e30f;\n"
+        "    float pdop = p.f_start + (float(best_d) + ddop) * p.f_step;\n"
+        "    if (!isfinite(code_chips) || !isfinite(pdop)) set_st(st, ST_RANGE);\n"
         "    peak_code[s] = code_chips;\n"
-        "    peak_dop[s] = p.f_start + (float(best_d) + ddop) * p.f_step;\n"
+        "    peak_dop[s] = pdop;\n"
         "    peak_snr[s] = snr;\n"
         "    if (p.has_pwr != 0u) peak_pwr[s] = best_p;\n"
         "}\n";
@@ -1829,6 +1841,7 @@ static NSString *gn_metal_source_part2(void)
         "        device const float *s0 = init_st + ulong(c) * 6u;\n"
         "        float cph = fmod(s0[0], 1023.0f);\n"
         "        if (cph < 0.0f) cph += 1023.0f;\n"
+        "        if (cph >= 1023.0f) cph = 0.0f;\n"
         "        df2 cp = df_rem_2pi(df_make(s0[2]));\n"
         "        ch_s[0] = cph; ch_s[1] = 0.0f;\n"
         "        ch_s[2] = s0[1]; ch_s[3] = 0.0f;\n"
@@ -1855,6 +1868,10 @@ static NSString *gn_metal_source_part2(void)
         "        df2 w_step = df_div(df_mul(df2{-TWO_PI_HI, -TWO_PI_LO}, carr_freq),\n"
         "                            df_make(p.fs_hz));\n"
         "        df2 c_step = df_div(code_rate, df_make(p.fs_hz));\n"
+        "        if (!isfinite(w_step.hi) || !isfinite(c_step.hi)) {\n"
+        "            if (tid == 0u) set_st(st, ST_RANGE);\n"
+        "            return;\n"
+        "        }\n"
         "        float dci, dcr;\n"
         "        df_sincos(w_step, dci, dcr);\n"
         "\n"
@@ -1917,6 +1934,7 @@ static NSString *gn_metal_source_part2(void)
         "                                     : (atan(s3 / s2) / TWO_PI_F);\n"
         "            }\n"
         "            if (p.has_disc != 0u) {\n"
+        "                if (!isfinite(e_dll) || !isfinite(e_pll)) set_st(st, ST_RANGE);\n"
         "                device float *dout = disc_out + (ulong(c) * p.T + ep) * 2u;\n"
         "                dout[0] = e_dll; dout[1] = e_pll;\n"
         "            }\n"
@@ -1953,13 +1971,15 @@ static NSString *gn_metal_source_part2(void)
         "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
         "    }\n"
         "    if (tid == 0u && p.has_final != 0u) {\n"
+        "        float f0 = ch_s[0] + ch_s[1], f1 = ch_s[2] + ch_s[3];\n"
+        "        float f2 = ch_s[4] + ch_s[5], f3 = ch_s[6] + ch_s[7];\n"
+        "        float f4 = ch_s[8], f5 = ch_s[9];\n"
+        "        if (!isfinite(f0) || !isfinite(f1) || !isfinite(f2) ||\n"
+        "            !isfinite(f3) || !isfinite(f4) || !isfinite(f5)) {\n"
+        "            set_st(st, ST_RANGE);\n"
+        "        }\n"
         "        device float *fo = final_st + ulong(c) * 6u;\n"
-        "        fo[0] = ch_s[0] + ch_s[1];\n"
-        "        fo[1] = ch_s[2] + ch_s[3];\n"
-        "        fo[2] = ch_s[4] + ch_s[5];\n"
-        "        fo[3] = ch_s[6] + ch_s[7];\n"
-        "        fo[4] = ch_s[8];\n"
-        "        fo[5] = ch_s[9];\n"
+        "        fo[0] = f0; fo[1] = f1; fo[2] = f2; fo[3] = f3; fo[4] = f4; fo[5] = f5;\n"
         "    }\n"
         "}\n"
         "\n"
@@ -2036,7 +2056,7 @@ static NSString *gn_metal_source_part2(void)
         "        if (T_K < 180.0f) T_K = 180.0f;\n"
         "        rh = 0.5f;\n"
         "    }\n"
-        "    float ew = 6.108f * rh * exp((17.15f * T_K - 4684.0f) / (T_K - 38.45f));\n"
+        "    float ew = 6.108f * rh * exp((17.15f - 4684.0f / T_K) / (1.0f - 38.45f / T_K));\n"
         "    float h_pos = h > 0.0f ? h : 0.0f;\n"
         "    float z_den = 1.0f - 0.00266f * cos(2.0f * lat) - 2.8e-7f * h_pos;\n"
         "    if (z_den < 0.1f) z_den = 0.1f;\n"
@@ -2184,8 +2204,9 @@ static NSString *gn_metal_source_part2(void)
         "    float sel = sin(el_c);\n"
         "    float trop_m = (1.001f / sqrt(0.002001f + sel * sel)) * z_trop;\n"
         "\n"
-        "    if (!isfinite(sx) || !isfinite(sy) || !isfinite(sz) ||\n"
-        "        !isfinite(clk) || !isfinite(iono_m) || !isfinite(trop_m)) {\n"
+        "    if (!isfinite(per) || !isfinite(amp) || !isfinite(sx) || !isfinite(sy) ||\n"
+        "        !isfinite(sz) || !isfinite(clk) || !isfinite(iono_m) ||\n"
+        "        !isfinite(trop_m) || !isfinite(el) || !isfinite(az)) {\n"
         "        set_st(st, ST_RANGE);\n"
         "    }\n"
         "    sat_ecef[bs * 3u + 0u] = sx;\n"
@@ -2279,7 +2300,9 @@ static NSString *gn_metal_source_part2(void)
         "        x[i] = s / L[off[i] + i];\n"
         "    }\n"
         "}\n"
-        "static inline df2 df_norm3_exact(df2 vx, df2 vy, df2 vz, thread float &inv_r) {\n"
+        "static inline df2 df_norm3_exact(df2 vx, df2 vy, df2 vz,\n"
+        "                                 thread float &u0, thread float &u1,\n"
+        "                                 thread float &u2) {\n"
         "    float sc_max = max(fabs(vx.hi), max(fabs(vy.hi), fabs(vz.hi)));\n"
         "    float sc, inv_sc;\n"
         "    if (sc_max >= 1.0f && sc_max <= 1.0e12f) {\n"
@@ -2288,6 +2311,7 @@ static NSString *gn_metal_source_part2(void)
         "    } else {\n"
         "        int ex = 0;\n"
         "        frexp(sc_max, ex);\n"
+        "        ex = clamp(ex, -120, 120);\n"
         "        sc = ldexp(1.0f, -ex);\n"
         "        inv_sc = ldexp(1.0f, ex);\n"
         "    }\n"
@@ -2299,7 +2323,10 @@ static NSString *gn_metal_source_part2(void)
         "    df2 sz2 = df_two_prod(sz.hi, sz.hi); sz2.lo += 2.0f * sz.hi * sz.lo;\n"
         "    df2 s2 = df_add(df_add(sx2, sy2), sz2);\n"
         "    df2 sn = df_sqrt(s2);\n"
-        "    inv_r = sc / sn.hi;\n"
+        "    float inv_sn = 1.0f / sn.hi;\n"
+        "    u0 = -sx.hi * inv_sn;\n"
+        "    u1 = -sy.hi * inv_sn;\n"
+        "    u2 = -sz.hi * inv_sn;\n"
         "    return df2{sn.hi * inv_sc, sn.lo * inv_sc};\n"
         "}\n"
         "\n"
@@ -2358,11 +2385,9 @@ static NSString *gn_metal_source_part2(void)
         "                df2 vz = df_sub(df_make(sat[s * 3u + 2u]), rz);\n"
         "                float sc_max = max(fabs(vx.hi), max(fabs(vy.hi), fabs(vz.hi)));\n"
         "                if (!(sc_max > 1e-6f) || !isfinite(sc_max)) { rng_bad = true; break; }\n"
-        "                float inv_r;\n"
-        "                df2 rng = df_norm3_exact(vx, vy, vz, inv_r);\n"
-        "                float u0 = -vx.hi * inv_r;\n"
-        "                float u1 = -vy.hi * inv_r;\n"
-        "                float u2 = -vz.hi * inv_r;\n"
+        "                float u0, u1, u2;\n"
+        "                df2 rng = df_norm3_exact(vx, vy, vz, u0, u1, u2);\n"
+        "                if (!isfinite(rng.hi) || !isfinite(u0) || !isfinite(u1) || !isfinite(u2)) { rng_bad = true; break; }\n"
         "                df2 pv = (p.has_prlo != 0u) ? df_add(df_make(pr[s]), df_make(prlo_all[bs0 + s]))\n"
         "                                            : df_make(pr[s]);\n"
         "                df2 r_df = df_sub(pv, df_add(rng, rb));\n"
@@ -2429,14 +2454,17 @@ static NSString *gn_metal_source_part2(void)
         "            df2 vz = df_sub(df_make(sat[s * 3u + 2u]), fz);\n"
         "            float sc_max = max(fabs(vx.hi), max(fabs(vy.hi), fabs(vz.hi)));\n"
         "            if (!(sc_max > 1e-6f) || !isfinite(sc_max)) { set_st(st, ST_RANGE); return; }\n"
-        "            float inv_r;\n"
-        "            df2 rng = df_norm3_exact(vx, vy, vz, inv_r);\n"
-        "            float u0 = -vx.hi * inv_r, u1 = -vy.hi * inv_r, u2 = -vz.hi * inv_r;\n"
+        "            float u0, u1, u2;\n"
+        "            df2 rng = df_norm3_exact(vx, vy, vz, u0, u1, u2);\n"
+        "            if (!isfinite(rng.hi) || !isfinite(u0) || !isfinite(u1) || !isfinite(u2)) { set_st(st, ST_RANGE); return; }\n"
         "            df2 pv = (p.has_prlo != 0u) ? df_add(df_make(pr[s]), df_make(prlo_all[bs0 + s]))\n"
         "                                        : df_make(pr[s]);\n"
         "            df2 r_df = df_sub(pv, df_add(rng, fb));\n"
         "            float rf = r_df.hi + r_df.lo;\n"
-        "            if (p.has_res != 0u && pass == 0) res_out[bs0 + s] = rf;\n"
+        "            if (p.has_res != 0u && pass == 0) {\n"
+        "                if (!isfinite(rf)) set_st(st, ST_RANGE);\n"
+        "                res_out[bs0 + s] = rf;\n"
+        "            }\n"
         "            float wp = (p.has_w != 0u) ? w_all[bs0 + s] : 1.0f;\n"
         "            float wr = 1.0f;\n"
         "            float ar = fabs(rf);\n"
@@ -2479,16 +2507,22 @@ static NSString *gn_metal_source_part2(void)
         "    pos_out[ulong(b) * 4u + 2u] = fz.hi + fz.lo;\n"
         "    pos_out[ulong(b) * 4u + 3u] = fb.hi + fb.lo;\n"
         "    if (p.has_delta != 0u) {\n"
-        "        delta_out[ulong(b) * 4u + 0u] = dx.hi + dx.lo;\n"
-        "        delta_out[ulong(b) * 4u + 1u] = dy.hi + dy.lo;\n"
-        "        delta_out[ulong(b) * 4u + 2u] = dz.hi + dz.lo;\n"
-        "        delta_out[ulong(b) * 4u + 3u] = db.hi + db.lo;\n"
+        "        float d0 = dx.hi + dx.lo, d1 = dy.hi + dy.lo;\n"
+        "        float d2 = dz.hi + dz.lo, d3 = db.hi + db.lo;\n"
+        "        if (!isfinite(d0) || !isfinite(d1) || !isfinite(d2) || !isfinite(d3)) {\n"
+        "            set_st(st, ST_RANGE);\n"
+        "        }\n"
+        "        delta_out[ulong(b) * 4u + 0u] = d0;\n"
+        "        delta_out[ulong(b) * 4u + 1u] = d1;\n"
+        "        delta_out[ulong(b) * 4u + 2u] = d2;\n"
+        "        delta_out[ulong(b) * 4u + 3u] = d3;\n"
         "    }\n"
         "    float lat = 0.0f, lon = 0.0f, h = 0.0f;\n"
         "    if (p.has_geo != 0u || p.has_dop != 0u) {\n"
         "        ecef_to_geodetic_df2(fx, fy, fz, lat, lon, h);\n"
         "    }\n"
         "    if (p.has_geo != 0u) {\n"
+        "        if (!isfinite(lat) || !isfinite(lon) || !isfinite(h)) set_st(st, ST_RANGE);\n"
         "        geo_out[ulong(b) * 3u + 0u] = lat;\n"
         "        geo_out[ulong(b) * 3u + 1u] = lon;\n"
         "        geo_out[ulong(b) * 3u + 2u] = h;\n"
@@ -2515,16 +2549,22 @@ static NSString *gn_metal_source_part2(void)
         "            }\n"
         "            qe[r] = acc > 0.0f ? acc : 0.0f;\n"
         "        }\n"
+        "        float dp0 = sqrt(pd2 + td2), dp1 = sqrt(pd2);\n"
+        "        float dp2 = sqrt(qe[0] + qe[1]), dp3 = sqrt(qe[2]), dp4 = sqrt(td2);\n"
+        "        if (!isfinite(dp0) || !isfinite(dp1) || !isfinite(dp2) ||\n"
+        "            !isfinite(dp3) || !isfinite(dp4)) {\n"
+        "            set_st(st, ST_RANGE);\n"
+        "        }\n"
         "        device float *dp = dop_out + ulong(b) * 5u;\n"
-        "        dp[0] = sqrt(pd2 + td2);\n"
-        "        dp[1] = sqrt(pd2);\n"
-        "        dp[2] = sqrt(qe[0] + qe[1]);\n"
-        "        dp[3] = sqrt(qe[2]);\n"
-        "        dp[4] = sqrt(td2);\n"
+        "        dp[0] = dp0; dp[1] = dp1; dp[2] = dp2; dp[3] = dp3; dp[4] = dp4;\n"
         "    }\n"
         "    if (p.has_vel != 0u) {\n"
         "        float vsol[4];\n"
         "        chol4_solve_f32(L, gv, vsol);\n"
+        "        if (!isfinite(vsol[0]) || !isfinite(vsol[1]) ||\n"
+        "            !isfinite(vsol[2]) || !isfinite(vsol[3])) {\n"
+        "            set_st(st, ST_RANGE);\n"
+        "        }\n"
         "        device float *vo = vel_out + ulong(b) * 4u;\n"
         "        vo[0] = vsol[0]; vo[1] = vsol[1]; vo[2] = vsol[2]; vo[3] = vsol[3];\n"
         "    }\n"
@@ -2822,13 +2862,23 @@ static NSString *gn_metal_source_part3(void)
         "            if (D[i] < dmin1) dmin1 = D[i];\n"
         "            if (D[i] > dmax1) dmax1 = D[i];\n"
         "        }\n"
+        "        float cond_after = dmax1 / dmin1;\n"
+        "        if (!isfinite(cond_before) || !isfinite(cond_after)) set_st(st, ST_RANGE);\n"
         "        cond_out[ulong(b) * 2u + 0u] = cond_before;\n"
-        "        cond_out[ulong(b) * 2u + 1u] = dmax1 / dmin1;\n"
+        "        cond_out[ulong(b) * 2u + 1u] = cond_after;\n"
         "    }\n"
         "\n"
         "    // 3. Bank-conflict-free z_hat = Z^T * a_flt in df2 via simd_sum_df2\n"
         "    float af_r = (sg_i < n) ? a_flt[ulong(b) * n + sg_i] : 0.0f;\n"
-        "    float Dinv_j = (sg_i < n) ? (1.0f / D[sg_i]) : 0.0f;\n"
+        "    float D_j = (sg_i < n) ? D[sg_i] : 1.0f;\n"
+        "    float d_max_s = simd_max((sg_i < n) ? D_j : 0.0f);\n"
+        "    int d_ex = 0;\n"
+        "    if (d_max_s > 1.0e20f || d_max_s < 1.0e-20f) {\n"
+        "        frexp(d_max_s, d_ex);\n"
+        "        d_ex = clamp(d_ex, -120, 120);\n"
+        "    }\n"
+        "    float d_unscale = ldexp(1.0f, -d_ex);\n"
+        "    float Dinv_j = (sg_i < n) ? (1.0f / (D_j * d_unscale)) : 0.0f;\n"
         "    float zf_j = 0.0f;\n"
         "    long z0_j = 0L;\n"
         "    bool z_bad = false;\n"
@@ -2864,9 +2914,8 @@ static NSString *gn_metal_source_part3(void)
         "    while (nodes < p.max_nodes) {\n"
         "        nodes++;\n"
         "        float y = simd_shuffle(y_j, ushort(lev));\n"
-        "        float dinv_l = simd_shuffle(Dinv_j, ushort(lev));\n"
         "        float dist_l = simd_shuffle(dist_j, ushort(lev));\n"
-        "        float nd = fma(y * y, dinv_l, dist_l);\n"
+        "        float nd = fma(y * y, simd_shuffle(Dinv_j, ushort(lev)), dist_l);\n"
         "        if (nd < best_d1) {\n"
         "            if (lev != 0) {\n"
         "                lev--;\n"
@@ -2874,15 +2923,21 @@ static NSString *gn_metal_source_part3(void)
         "                                 ? (L[uint(lev) * n + sg_i] * y_j)\n"
         "                                 : 0.0f;\n"
         "                float s_add = simd_sum_lam<NMAX>(term);\n"
+        "                bool s_bad = false;\n"
         "                if (sg_i == uint(lev)) {\n"
         "                    dist_j = nd;\n"
         "                    float s = zf_j + s_add;\n"
-        "                    zb_j = s;\n"
-        "                    float rs = rint(s);\n"
-        "                    zc_j = clamp(int(rs), -30000, 30000);\n"
-        "                    y_j = float(zc_j) - s;\n"
-        "                    step_j = (s >= rs) ? 1 : -1;\n"
+        "                    if (!isfinite(s) || fabs(s) > 1.0e9f) {\n"
+        "                        s_bad = true;\n"
+        "                    } else {\n"
+        "                        zb_j = s;\n"
+        "                        float rs = rint(s);\n"
+        "                        zc_j = int(rs);\n"
+        "                        y_j = float(zc_j) - s;\n"
+        "                        step_j = (s >= rs) ? 1 : -1;\n"
+        "                    }\n"
         "                }\n"
+        "                if (simd_any(s_bad)) { found = 0u; break; }\n"
         "            } else {\n"
         "                if (nd < best_d0) {\n"
         "                    best_d1 = best_d0;\n"
@@ -2895,7 +2950,7 @@ static NSString *gn_metal_source_part3(void)
         "                }\n"
         "                if (found < 2u) found++;\n"
         "                if (sg_i == 0u) {\n"
-        "                    zc_j = clamp(zc_j + step_j, -32000, 32000);\n"
+        "                    zc_j = clamp(zc_j + step_j, -1000000000, 1000000000);\n"
         "                    y_j = float(zc_j) - zb_j;\n"
         "                    step_j = -step_j - (step_j > 0 ? 1 : -1);\n"
         "                }\n"
@@ -2904,7 +2959,7 @@ static NSString *gn_metal_source_part3(void)
         "            if (lev == int(n) - 1) break;\n"
         "            lev++;\n"
         "            if (sg_i == uint(lev)) {\n"
-        "                zc_j = clamp(zc_j + step_j, -32000, 32000);\n"
+        "                zc_j = clamp(zc_j + step_j, -1000000000, 1000000000);\n"
         "                y_j = float(zc_j) - zb_j;\n"
         "                step_j = -step_j - (step_j > 0 ? 1 : -1);\n"
         "            }\n"
@@ -2950,8 +3005,11 @@ static NSString *gn_metal_source_part3(void)
         "        return;\n"
         "    }\n"
         "    if (sg_i == 0u) {\n"
-        "        dist_out[ulong(b) * 2u + 0u] = best_d0;\n"
-        "        dist_out[ulong(b) * 2u + 1u] = best_d1;\n"
+        "        float d0_out = best_d0 * d_unscale;\n"
+        "        float d1_out = best_d1 * d_unscale;\n"
+        "        if (!isfinite(d0_out) || !isfinite(d1_out)) set_st(st, ST_RANGE);\n"
+        "        dist_out[ulong(b) * 2u + 0u] = d0_out;\n"
+        "        dist_out[ulong(b) * 2u + 1u] = d1_out;\n"
         "        if (p.has_rat != 0u) {\n"
         "            float rat = (best_d0 > 0.0f) ? (best_d1 / best_d0)\n"
         "                                         : (best_d1 > 0.0f ? 1.0e30f : 1.0f);\n"
@@ -3192,11 +3250,22 @@ static NSString *gn_metal_source_part3(void)
         "            if (D[i].hi < dmin1) dmin1 = D[i].hi;\n"
         "            if (D[i].hi > dmax1) dmax1 = D[i].hi;\n"
         "        }\n"
+        "        float cond_after = dmax1 / dmin1;\n"
+        "        if (!isfinite(cond_before) || !isfinite(cond_after)) set_st(st, ST_RANGE);\n"
         "        cond_out[ulong(b) * 2u + 0u] = cond_before;\n"
-        "        cond_out[ulong(b) * 2u + 1u] = dmax1 / dmin1;\n"
+        "        cond_out[ulong(b) * 2u + 1u] = cond_after;\n"
         "    }\n"
         "    float af_r = (sg_i < n) ? a_flt[ulong(b) * n + sg_i] : 0.0f;\n"
-        "    df2 Dinv_j = (sg_i < n) ? df_div(df_make(1.0f), D[sg_i]) : df_make(0.0f);\n"
+        "    float D_f = (sg_i < n) ? (D[sg_i].hi + D[sg_i].lo) : 1.0f;\n"
+        "    float d_max_s = simd_max((sg_i < n) ? D_f : 0.0f);\n"
+        "    int d_ex = 0;\n"
+        "    if (d_max_s > 1.0e20f || d_max_s < 1.0e-20f) {\n"
+        "        frexp(d_max_s, d_ex);\n"
+        "        d_ex = clamp(d_ex, -120, 120);\n"
+        "    }\n"
+        "    float d_unscale = ldexp(1.0f, -d_ex);\n"
+        "    df2 D_sc = (sg_i < n) ? df2{D[sg_i].hi * d_unscale, D[sg_i].lo * d_unscale} : df_make(1.0f);\n"
+        "    df2 Dinv_j = (sg_i < n) ? df_div(df_make(1.0f), D_sc) : df_make(0.0f);\n"
         "    df2 zf_j = df_make(0.0f);\n"
         "    long z0_j = 0L;\n"
         "    bool z_bad = false;\n"
@@ -3232,9 +3301,8 @@ static NSString *gn_metal_source_part3(void)
         "    while (nodes < p.max_nodes) {\n"
         "        nodes++;\n"
         "        float y = simd_shuffle(y_j, ushort(lev));\n"
-        "        float dinv_l = simd_shuffle(Dinv_f, ushort(lev));\n"
         "        float dist_l = simd_shuffle(dist_j, ushort(lev));\n"
-        "        float nd = fma(y * y, dinv_l, dist_l);\n"
+        "        float nd = fma(y * y, simd_shuffle(Dinv_f, ushort(lev)), dist_l);\n"
         "        if (nd < best_d1) {\n"
         "            if (lev != 0) {\n"
         "                lev--;\n"
@@ -3242,15 +3310,21 @@ static NSString *gn_metal_source_part3(void)
         "                                 ? (L[uint(lev) * n + sg_i].hi * y_j)\n"
         "                                 : 0.0f;\n"
         "                float s_add = simd_sum(term);\n"
+        "                bool s_bad = false;\n"
         "                if (sg_i == uint(lev)) {\n"
         "                    dist_j = nd;\n"
         "                    float s = zf_f + s_add;\n"
-        "                    zb_j = s;\n"
-        "                    float rs = rint(s);\n"
-        "                    zc_j = clamp(int(rs), -30000, 30000);\n"
-        "                    y_j = float(zc_j) - s;\n"
-        "                    step_j = (s >= rs) ? 1 : -1;\n"
+        "                    if (!isfinite(s) || fabs(s) > 1.0e9f) {\n"
+        "                        s_bad = true;\n"
+        "                    } else {\n"
+        "                        zb_j = s;\n"
+        "                        float rs = rint(s);\n"
+        "                        zc_j = int(rs);\n"
+        "                        y_j = float(zc_j) - s;\n"
+        "                        step_j = (s >= rs) ? 1 : -1;\n"
+        "                    }\n"
         "                }\n"
+        "                if (simd_any(s_bad)) { found = 0u; break; }\n"
         "            } else {\n"
         "                if (nd < best_d0) {\n"
         "                    best_d1 = best_d0;\n"
@@ -3263,7 +3337,7 @@ static NSString *gn_metal_source_part3(void)
         "                }\n"
         "                if (found < 2u) found++;\n"
         "                if (sg_i == 0u) {\n"
-        "                    zc_j = clamp(zc_j + step_j, -32000, 32000);\n"
+        "                    zc_j = clamp(zc_j + step_j, -1000000000, 1000000000);\n"
         "                    y_j = float(zc_j) - zb_j;\n"
         "                    step_j = -step_j - (step_j > 0 ? 1 : -1);\n"
         "                }\n"
@@ -3272,7 +3346,7 @@ static NSString *gn_metal_source_part3(void)
         "            if (lev == int(n) - 1) break;\n"
         "            lev++;\n"
         "            if (sg_i == uint(lev)) {\n"
-        "                zc_j = clamp(zc_j + step_j, -32000, 32000);\n"
+        "                zc_j = clamp(zc_j + step_j, -1000000000, 1000000000);\n"
         "                y_j = float(zc_j) - zb_j;\n"
         "                step_j = -step_j - (step_j > 0 ? 1 : -1);\n"
         "            }\n"
@@ -3316,8 +3390,11 @@ static NSString *gn_metal_source_part3(void)
         "        return;\n"
         "    }\n"
         "    if (sg_i == 0u) {\n"
-        "        dist_out[ulong(b) * 2u + 0u] = best_d0;\n"
-        "        dist_out[ulong(b) * 2u + 1u] = best_d1;\n"
+        "        float d0_out = best_d0 * d_unscale;\n"
+        "        float d1_out = best_d1 * d_unscale;\n"
+        "        if (!isfinite(d0_out) || !isfinite(d1_out)) set_st(st, ST_RANGE);\n"
+        "        dist_out[ulong(b) * 2u + 0u] = d0_out;\n"
+        "        dist_out[ulong(b) * 2u + 1u] = d1_out;\n"
         "        if (p.has_rat != 0u) {\n"
         "            float rat = (best_d0 > 0.0f) ? (best_d1 / best_d0) : (best_d1 > 0.0f ? 1.0e30f : 1.0f);\n"
         "            if (!isfinite(rat) || rat > 1.0e30f) rat = 1.0e30f;\n"
@@ -3737,18 +3814,23 @@ static NSString *gn_metal_source_part3(void)
         "    if (sg_i < 3u) {\n"
         "        df2 bh = b0_v[sg_i];\n"
         "        for (uint c = 0u; c < m; c++) bh = df_sub(bh, df_mul(Mba[sg_i * m + c], a_hat[c]));\n"
-        "        b_flt_out[ulong(b) * 3u + sg_i] = bh.hi + bh.lo;\n"
+        "        float bhf = bh.hi + bh.lo;\n"
+        "        if (!isfinite(bhf)) set_st(st, ST_RANGE);\n"
+        "        b_flt_out[ulong(b) * 3u + sg_i] = bhf;\n"
         "        if (p.has_afix_in != 0u) {\n"
         "            df2 bf = bh;\n"
         "            for (uint c = 0u; c < m; c++) {\n"
         "                df2 af_c = df_make(float(a_fix_in[ulong(b) * m + c]));\n"
         "                bf = df_add(bf, df_mul(Mba[sg_i * m + c], df_sub(a_hat[c], af_c)));\n"
         "            }\n"
-        "            b_fix_out[ulong(b) * 3u + sg_i] = bf.hi + bf.lo;\n"
+        "            float bff = bf.hi + bf.lo;\n"
+        "            if (!isfinite(bff)) set_st(st, ST_RANGE);\n"
+        "            b_fix_out[ulong(b) * 3u + sg_i] = bff;\n"
         "        }\n"
         "    }\n"
         "    if (sg_i < m) {\n"
         "        float ahf = a_hat[sg_i].hi + a_hat[sg_i].lo;\n"
+        "        if (!isfinite(ahf)) set_st(st, ST_RANGE);\n"
         "        if (p.has_aflt_out != 0u) a_flt_out[ulong(b) * m + sg_i] = ahf;\n"
         "        if (p.has_afix_in != 0u) {\n"
         "            if (p.has_afix_out != 0u) {\n"
@@ -3813,9 +3895,13 @@ static NSString *gn_metal_source_part3(void)
         "                hs = hypot2_safe(ke, kn) / smkk;\n"
         "                vs = fabs(ku) / smkk;\n"
         "            }\n"
-        "            if (p.has_wtest != 0u) wtest_out[ulong(b) * m + sg_i] = wk_stat;\n"
+        "            if (p.has_wtest != 0u) {\n"
+        "                if (!isfinite(wk_stat)) set_st(st, ST_RANGE);\n"
+        "                wtest_out[ulong(b) * m + sg_i] = wk_stat;\n"
+        "            }\n"
         "        }\n"
-        "        float c2f = max(0.0f, simd_sum(c2_k));\n"
+        "        float c2_sum = simd_sum(c2_k);\n"
+        "        float c2f = (isfinite(c2_sum) && c2_sum > 0.0f) ? c2_sum : (isfinite(c2_sum) ? 0.0f : INFINITY);\n"
         "        float max_hs = simd_max(hs);\n"
         "        float max_vs = simd_max(vs);\n"
         "        float mw = (sg_i < m) ? wk_stat : -1.0f;\n"
@@ -3827,10 +3913,14 @@ static NSString *gn_metal_source_part3(void)
         "        }\n"
         "        if (sg_i == 0u) {\n"
         "            float max_w = mw > 0.0f ? mw : 0.0f;\n"
+        "            float hpl = max_hs * p.pbias, vpl = max_vs * p.pbias;\n"
+        "            if (!isfinite(c2f) || !isfinite(max_w) || !isfinite(hpl) || !isfinite(vpl)) {\n"
+        "                set_st(st, ST_RANGE);\n"
+        "            }\n"
         "            uint fid = (c2f > p.chi2_th) ? mwi : NO_FAULT;\n"
         "            if (fid != NO_FAULT) add_aux(st, 1u);\n"
         "            device float *ro = raim_out + ulong(b) * 4u;\n"
-        "            ro[0] = c2f; ro[1] = max_w; ro[2] = max_hs * p.pbias; ro[3] = max_vs * p.pbias;\n"
+        "            ro[0] = c2f; ro[1] = max_w; ro[2] = hpl; ro[3] = vpl;\n"
         "            if (p.has_fidx != 0u) fidx_out[b] = fid;\n"
         "        }\n"
         "    }\n"
@@ -3942,6 +4032,7 @@ static NSString *gn_metal_source_part3(void)
         "        for (uint c = 0u; c < m; c++) {\n"
         "            s += mba[r * m + c] * (af[c] - float(afix[c]));\n"
         "        }\n"
+        "        if (!isfinite(s)) set_st(st, ST_RANGE);\n"
         "        b_fix_out[ulong(b) * 3u + r] = s;\n"
         "    }\n"
         "    if (p.has_afix_out != 0u) {\n"
@@ -4582,6 +4673,14 @@ bm_status bm_gpu_gnss_set_split(bm_gpu_gnss *ctx, float gpu_frac)
     return BM_OK;
 }
 
+static inline int any_unaligned128_out(const bm_gnss_buf *outs, size_t count)
+{
+    for (size_t i = 0u; i < count; i++) {
+        if (outs[i].buf != NULL && (outs[i].off & 127u) != 0u) return 1;
+    }
+    return 0;
+}
+
 static inline int any_private_bufs(const bm_gnss_buf *bufs, size_t count)
 {
     for (size_t i = 0u; i < count; i++) {
@@ -4816,11 +4915,21 @@ static bm_status acq_encode_range(
     const uint32_t M = is_pow2 ? N : next_pow2_u32(2u * N - 1u);
     const float code_rate =
         params->code_rate_hz == 0.0f ? 1.023e6f : params->code_rate_hz;
+    const double fd_end = (double)params->doppler_start_hz +
+                          (double)(D - 1u) * (double)params->doppler_step_hz;
+    if (!isfinite((float)((double)code_rate / (double)params->fs_hz)) ||
+        !isfinite((float)fd_end) ||
+        !isfinite((float)((double)params->doppler_start_hz /
+                          (double)params->fs_hz)) ||
+        !isfinite((float)(fd_end / (double)params->fs_hz))) {
+        return BM_ERR_RANGE;
+    }
     uint32_t excl = params->excl_samples;
     if (excl == 0u) {
         double spc = ceil((double)params->fs_hz / (double)code_rate);
-        excl = (spc < 1.0) ? 1u : (uint32_t)spc;
-        if (excl >= N / 2u) excl = N / 2u - 1u;
+        if (!isfinite(spc) || spc >= (double)(N / 2u)) excl = N / 2u - 1u;
+        else if (spc < 1.0) excl = 1u;
+        else excl = (uint32_t)spc;
     }
 
     // Validate PSO limits BEFORE opening encoder
@@ -5214,18 +5323,23 @@ bm_status bm_gpu_gnss_acquire_f32(
         double init_f = 0.85;
         int is_probe = 0, force_int = 0;
         if (eff == BM_GNSS_HETERO) {
+            const bm_gnss_buf houts[5] = {corr_grid_out, peak_code_out,
+                                          peak_doppler_out, peak_snr_out,
+                                          peak_power_out};
             key = gn_shape_key(GNOP_ACQ, params->n_prn, params->n_doppler,
                                params->n_samples, params->n_epochs);
-            uint64_t step = cacheline_step_u64(sizeof(float));
-            if (corr_grid_out.buf != NULL) {
-                step = lcm_u64(step,
-                               cacheline_step_u64((uint64_t)params->n_doppler *
-                                                  params->n_samples *
-                                                  sizeof(float)));
+            if (!any_unaligned128_out(houts, 5u)) {
+                uint64_t step = cacheline_step_u64(sizeof(float));
+                if (corr_grid_out.buf != NULL) {
+                    step = lcm_u64(
+                        step,
+                        cacheline_step_u64((uint64_t)params->n_doppler *
+                                           params->n_samples * sizeof(float)));
+                }
+                double frac = hetero_choose_frac(ctx, GNOP_ACQ, key, init_f,
+                                                 &is_probe, &force_int);
+                g_n = choose_aligned_split(params->n_prn, frac, step, force_int);
             }
-            double frac = hetero_choose_frac(ctx, GNOP_ACQ, key, init_f,
-                                             &is_probe, &force_int);
-            g_n = choose_aligned_split(params->n_prn, frac, step, force_int);
         }
 
         uint64_t wall0 = bm_cpu_now_ns();
@@ -5415,6 +5529,10 @@ static bm_status track_encode_range(
     gp.k2_dll = (float)(2.0 * zeta * wn_d);
     gp.k1_pll = (float)(wn_p * wn_p * t_coh);
     gp.k2_pll = (float)(2.0 * zeta * wn_p);
+    if (!isfinite(gp.k1_dll) || !isfinite(gp.k2_dll) || !isfinite(gp.k1_pll) ||
+        !isfinite(gp.k2_pll)) {
+        return BM_ERR_RANGE;
+    }
 
     id<MTLBuffer> biq = (__bridge id<MTLBuffer>)iq_in.buf;
     id<MTLBuffer> bprn = (__bridge id<MTLBuffer>)prn_ids.buf;
@@ -5536,23 +5654,27 @@ bm_status bm_gpu_gnss_track_f32(
         double init_f = 0.90;
         int is_probe = 0, force_int = 0;
         if (eff == BM_GNSS_HETERO) {
+            const bm_gnss_buf houts[3] = {corr_out, disc_out, final_state_out};
             key = gn_shape_key(GNOP_TRACK, params->n_chan, params->n_epochs,
                                params->n_samples, params->flags);
-            uint64_t step = cacheline_step_u64((uint64_t)params->n_epochs * 6u *
-                                               sizeof(float));
-            if (disc_out.buf != NULL) {
-                step = lcm_u64(step,
-                               cacheline_step_u64((uint64_t)params->n_epochs *
-                                                  2u * sizeof(float)));
+            if (!any_unaligned128_out(houts, 3u)) {
+                uint64_t step = cacheline_step_u64((uint64_t)params->n_epochs *
+                                                   6u * sizeof(float));
+                if (disc_out.buf != NULL) {
+                    step = lcm_u64(
+                        step, cacheline_step_u64((uint64_t)params->n_epochs *
+                                                 2u * sizeof(float)));
+                }
+                if (final_state_out.buf != NULL) {
+                    step = lcm_u64(
+                        step, cacheline_step_u64(BM_GNSS_TRACK_STATE_STRIDE *
+                                                 sizeof(float)));
+                }
+                double frac = hetero_choose_frac(ctx, GNOP_TRACK, key, init_f,
+                                                 &is_probe, &force_int);
+                g_n = choose_aligned_split(params->n_chan, frac, step,
+                                           force_int);
             }
-            if (final_state_out.buf != NULL) {
-                step = lcm_u64(step,
-                               cacheline_step_u64(BM_GNSS_TRACK_STATE_STRIDE *
-                                                  sizeof(float)));
-            }
-            double frac = hetero_choose_frac(ctx, GNOP_TRACK, key, init_f,
-                                             &is_probe, &force_int);
-            g_n = choose_aligned_split(params->n_chan, frac, step, force_int);
         }
 
         uint64_t wall0 = bm_cpu_now_ns();
@@ -5906,17 +6028,21 @@ bm_status bm_gpu_gnss_ephem_atmos_f32(
         double init_f = 0.90;
         int is_probe = 0, force_int = 0;
         if (eff == BM_GNSS_HETERO) {
+            const bm_gnss_buf houts[4] = {sat_ecef_out, sat_clk_out, atmos_out,
+                                          el_az_out};
             key = gn_shape_key(GNOP_EPHEM, params->batch, params->n_sat,
                                params->flags, 0ull);
-            uint64_t step = cacheline_step_u64((uint64_t)params->n_sat * 3u *
-                                               sizeof(float));
-            step = lcm_u64(step, cacheline_step_u64((uint64_t)params->n_sat *
-                                                    sizeof(float)));
-            step = lcm_u64(step, cacheline_step_u64((uint64_t)params->n_sat *
-                                                    2u * sizeof(float)));
-            double frac = hetero_choose_frac(ctx, GNOP_EPHEM, key, init_f,
-                                             &is_probe, &force_int);
-            g_n = choose_aligned_split(params->batch, frac, step, force_int);
+            if (!any_unaligned128_out(houts, 4u)) {
+                uint64_t step = cacheline_step_u64((uint64_t)params->n_sat *
+                                                   3u * sizeof(float));
+                step = lcm_u64(step, cacheline_step_u64((uint64_t)params->n_sat *
+                                                        sizeof(float)));
+                step = lcm_u64(step, cacheline_step_u64((uint64_t)params->n_sat *
+                                                        2u * sizeof(float)));
+                double frac = hetero_choose_frac(ctx, GNOP_EPHEM, key, init_f,
+                                                 &is_probe, &force_int);
+                g_n = choose_aligned_split(params->batch, frac, step, force_int);
+            }
         }
 
         uint64_t wall0 = bm_cpu_now_ns();
@@ -6331,24 +6457,28 @@ bm_status bm_gpu_gnss_pvt_f32(
         double init_f = 0.80;
         int is_probe = 0, force_int = 0;
         if (eff == BM_GNSS_HETERO) {
+            const bm_gnss_buf houts[6] = {pos_out, delta_out, geodetic_out,
+                                          dop_out, vel_out,   residual_out};
             key = gn_shape_key(GNOP_PVT, params->batch, params->n_sat,
                                (uint64_t)params->loss,
                                vel_out.buf != NULL ? 1ull : 0ull);
-            uint64_t step = cacheline_step_u64(4u * sizeof(float));
-            if (geodetic_out.buf != NULL) {
-                step = lcm_u64(step, cacheline_step_u64(3u * sizeof(float)));
+            if (!any_unaligned128_out(houts, 6u)) {
+                uint64_t step = cacheline_step_u64(4u * sizeof(float));
+                if (geodetic_out.buf != NULL) {
+                    step = lcm_u64(step, cacheline_step_u64(3u * sizeof(float)));
+                }
+                if (dop_out.buf != NULL) {
+                    step = lcm_u64(step, cacheline_step_u64(5u * sizeof(float)));
+                }
+                if (residual_out.buf != NULL) {
+                    step = lcm_u64(
+                        step, cacheline_step_u64((uint64_t)params->n_sat *
+                                                 sizeof(float)));
+                }
+                double frac = hetero_choose_frac(ctx, GNOP_PVT, key, init_f,
+                                                 &is_probe, &force_int);
+                g_n = choose_aligned_split(params->batch, frac, step, force_int);
             }
-            if (dop_out.buf != NULL) {
-                step = lcm_u64(step, cacheline_step_u64(5u * sizeof(float)));
-            }
-            if (residual_out.buf != NULL) {
-                step = lcm_u64(
-                    step,
-                    cacheline_step_u64((uint64_t)params->n_sat * sizeof(float)));
-            }
-            double frac = hetero_choose_frac(ctx, GNOP_PVT, key, init_f,
-                                             &is_probe, &force_int);
-            g_n = choose_aligned_split(params->batch, frac, step, force_int);
         }
 
         uint64_t wall0 = bm_cpu_now_ns();
@@ -6679,20 +6809,25 @@ bm_status bm_gpu_gnss_lambda_f32(
         double init_f = (params->n_amb <= 16u) ? 0.80 : 0.45;
         int is_probe = 0, force_int = 0;
         if (eff == BM_GNSS_HETERO) {
+            const bm_gnss_buf houts[6] = {a_best_out, a_second_out, dist_out,
+                                          ratio_out,  z_mat_out,    cond_out};
             key = gn_shape_key(GNOP_LAM, params->batch, params->n_amb,
                                params->max_nodes, 0ull);
-            uint64_t n = params->n_amb;
-            uint64_t step = cacheline_step_u64(n * sizeof(int32_t));
-            step = lcm_u64(step, cacheline_step_u64(2u * sizeof(float)));
-            if (ratio_out.buf != NULL) {
-                step = lcm_u64(step, cacheline_step_u64(sizeof(float)));
+            if (!any_unaligned128_out(houts, 6u)) {
+                uint64_t n = params->n_amb;
+                uint64_t step = cacheline_step_u64(n * sizeof(int32_t));
+                step = lcm_u64(step, cacheline_step_u64(2u * sizeof(float)));
+                if (ratio_out.buf != NULL) {
+                    step = lcm_u64(step, cacheline_step_u64(sizeof(float)));
+                }
+                if (z_mat_out.buf != NULL) {
+                    step = lcm_u64(
+                        step, cacheline_step_u64(n * n * sizeof(int32_t)));
+                }
+                double frac = hetero_choose_frac(ctx, GNOP_LAM, key, init_f,
+                                                 &is_probe, &force_int);
+                g_n = choose_aligned_split(params->batch, frac, step, force_int);
             }
-            if (z_mat_out.buf != NULL) {
-                step = lcm_u64(step, cacheline_step_u64(n * n * sizeof(int32_t)));
-            }
-            double frac = hetero_choose_frac(ctx, GNOP_LAM, key, init_f,
-                                             &is_probe, &force_int);
-            g_n = choose_aligned_split(params->batch, frac, step, force_int);
         }
 
         uint64_t wall0 = bm_cpu_now_ns();
@@ -6950,6 +7085,10 @@ static bm_status rtk_encode_range(
     gp.lam = (float)lam;
     gp.inv_var_p = (float)(1.0 / (sp * sp));
     gp.inv_var_phi = (float)(1.0 / (sph * sph));
+    if (!isfinite(gp.inv_var_p) || !isfinite(gp.inv_var_phi) ||
+        gp.inv_var_p <= 0.0f || gp.inv_var_phi <= 0.0f) {
+        return BM_ERR_RANGE;
+    }
     gp.chi2_th = (float)c2th;
     gp.pbias = (float)pb;
 
@@ -7170,25 +7309,31 @@ bm_status bm_gpu_gnss_rtk_raim_f32(
         double init_f = (params->n_sat <= 17u) ? 0.80 : 0.45;
         int is_probe = 0, force_int = 0;
         if (eff == BM_GNSS_HETERO) {
+            const bm_gnss_buf houts[8] = {
+                b_float_out, b_fixed_out, a_float_out,   a_fixed_out,
+                q_a_out,     raim_out,    fault_idx_out, w_test_out};
             key = gn_shape_key(GNOP_RTK, params->batch, params->n_sat,
                                params->n_epochs,
                                a_fixed_in.buf != NULL ? 1ull : 0ull);
-            uint64_t m = params->n_sat - 1u;
-            uint64_t step = cacheline_step_u64(3u * sizeof(float));
-            step = lcm_u64(step, cacheline_step_u64(4u * sizeof(float)));
-            if (a_float_out.buf != NULL || a_fixed_out.buf != NULL ||
-                w_test_out.buf != NULL) {
-                step = lcm_u64(step, cacheline_step_u64(m * sizeof(float)));
+            if (!any_unaligned128_out(houts, 8u)) {
+                uint64_t m = params->n_sat - 1u;
+                uint64_t step = cacheline_step_u64(3u * sizeof(float));
+                step = lcm_u64(step, cacheline_step_u64(4u * sizeof(float)));
+                if (a_float_out.buf != NULL || a_fixed_out.buf != NULL ||
+                    w_test_out.buf != NULL) {
+                    step = lcm_u64(step, cacheline_step_u64(m * sizeof(float)));
+                }
+                if (q_a_out.buf != NULL) {
+                    step =
+                        lcm_u64(step, cacheline_step_u64(m * m * sizeof(float)));
+                }
+                if (fault_idx_out.buf != NULL) {
+                    step = lcm_u64(step, cacheline_step_u64(sizeof(uint32_t)));
+                }
+                double frac = hetero_choose_frac(ctx, GNOP_RTK, key, init_f,
+                                                 &is_probe, &force_int);
+                g_n = choose_aligned_split(params->batch, frac, step, force_int);
             }
-            if (q_a_out.buf != NULL) {
-                step = lcm_u64(step, cacheline_step_u64(m * m * sizeof(float)));
-            }
-            if (fault_idx_out.buf != NULL) {
-                step = lcm_u64(step, cacheline_step_u64(sizeof(uint32_t)));
-            }
-            double frac = hetero_choose_frac(ctx, GNOP_RTK, key, init_f,
-                                             &is_probe, &force_int);
-            g_n = choose_aligned_split(params->batch, frac, step, force_int);
         }
 
         uint64_t wall0 = bm_cpu_now_ns();

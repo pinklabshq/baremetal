@@ -331,7 +331,8 @@ bm_status bm_gpu_gnss_set_split(bm_gpu_gnss *ctx, float gpu_frac);
 //                           1.0f = BM_ERR_NONFINITE, 2.0f = BM_ERR_RANGE
 //   words[4]    (uint32_t): exact processed item count
 //   words[5]    (uint32_t): raw status bitmask (1 = NONFINITE, 2 = RANGE)
-//   words[6..7] (uint32_t): auxiliary / reserved (0)
+//   words[6]    (uint32_t): max iterations / search nodes used
+//   words[7]    (uint32_t): auxiliary count (e.g., detected RAIM faults)
 
 bm_status bm_gpu_gnss_acquire_f32_encode(
     bm_gpu_gnss *ctx, void *cb, bm_gnss_buf iq_in, bm_gnss_buf prn_ids,

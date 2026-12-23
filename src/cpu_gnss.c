@@ -768,8 +768,11 @@ static GN_NOINLINE void acq_sat_worker(void *vctx, uint32_t idx)
         int8_t ca[BM_GNSS_CA_LEN];
         bm_gnss_ca_code(j->prn_ids[s], ca, NULL);
         for (uint32_t n = 0u; n < N; n++) {
-            uint64_t cidx = (uint64_t)floor((double)n * chip_step) %
-                            (uint64_t)BM_GNSS_CA_LEN;
+            double cm =
+                fmod(floor((double)n * chip_step), (double)BM_GNSS_CA_LEN);
+            uint32_t cidx = (cm >= 0.0 && cm < (double)BM_GNSS_CA_LEN)
+                                ? (uint32_t)cm
+                                : 0u;
             prod[2u * n] = (float)ca[cidx];
             prod[2u * n + 1u] = 0.0f;
         }
@@ -870,6 +873,9 @@ static GN_NOINLINE void acq_sat_worker(void *vctx, uint32_t idx)
             }
         }
         double peak_dop = j->f_start + ((double)best_d + ddop) * j->f_step;
+        if (!isfinite((float)code_chips) || !isfinite((float)peak_dop)) {
+            loc_err |= GN_ST_RANGE;
+        }
 
         // Second peak outside exclusion zone in best Doppler bin
         float sec_p = 0.0f;
@@ -926,8 +932,9 @@ GN_HIDDEN bm_status bm_gnss_cpu_acquire_range(
     uint32_t excl = params->excl_samples;
     if (excl == 0u) {
         double spc = ceil((double)params->fs_hz / code_rate);
-        excl = (spc < 1.0) ? 1u : (uint32_t)spc;
-        if (excl >= N / 2u) excl = N / 2u - 1u;
+        if (!isfinite(spc) || spc >= (double)(N / 2u)) excl = N / 2u - 1u;
+        else if (spc < 1.0) excl = 1u;
+        else excl = (uint32_t)spc;
     }
 
     // Strict NONFINITE > RANGE data validation
@@ -943,6 +950,15 @@ GN_HIDDEN bm_status bm_gnss_cpu_acquire_range(
         if (prn_ids[s] < 1u || prn_ids[s] > BM_GNSS_MAX_PRN_ID) {
             bad |= GN_ST_RANGE;
         }
+    }
+    const double fd_end = (double)params->doppler_start_hz +
+                          (double)(D - 1u) * (double)params->doppler_step_hz;
+    if (!isfinite((float)(code_rate / (double)params->fs_hz)) ||
+        !isfinite((float)fd_end) ||
+        !isfinite((float)((double)params->doppler_start_hz /
+                          (double)params->fs_hz)) ||
+        !isfinite((float)(fd_end / (double)params->fs_hz))) {
+        bad |= GN_ST_RANGE;
     }
     if (bad != 0u) return flags_to_status(bad);
 
@@ -1146,6 +1162,10 @@ static GN_NOINLINE void track_worker(void *vctx, uint32_t idx)
             const float *iq = iq_base + (size_t)ep * (size_t)N * 2u;
             double w_step = -GN_TWO_PI * carr_freq / j->fs_hz;
             double c_step = code_rate / j->fs_hz;
+            if (!isfinite((float)w_step) || !isfinite((float)c_step)) {
+                loc_err |= GN_ST_RANGE;
+                break;
+            }
             double dcr = cos(w_step), dci = sin(w_step);
 
             double ie = 0.0, qe = 0.0, ip = 0.0, qp = 0.0, il = 0.0, ql = 0.0;
@@ -1207,6 +1227,9 @@ static GN_NOINLINE void track_worker(void *vctx, uint32_t idx)
                             : (atan(qp / ip) / GN_TWO_PI);
             }
             if (j->disc_out != NULL) {
+                if (!isfinite((float)e_dll) || !isfinite((float)e_pll)) {
+                    loc_err |= GN_ST_RANGE;
+                }
                 float *dout = j->disc_out + ((size_t)c * T + ep) * 2u;
                 dout[0] = (float)e_dll;
                 dout[1] = (float)e_pll;
@@ -1215,6 +1238,7 @@ static GN_NOINLINE void track_worker(void *vctx, uint32_t idx)
             // Advance NCO phases to end of epoch, then update 2nd-order PI loops
             code_ph = fmod(code_ph + code_rate * t_coh, (double)BM_GNSS_CA_LEN);
             if (code_ph < 0.0) code_ph += (double)BM_GNSS_CA_LEN;
+            if (code_ph >= (double)BM_GNSS_CA_LEN) code_ph = 0.0;
             double dphi = fmod(carr_freq * t_coh, 1.0) * GN_TWO_PI;
             carr_ph = remainder(carr_ph + dphi, GN_TWO_PI);
 
@@ -1236,6 +1260,11 @@ static GN_NOINLINE void track_worker(void *vctx, uint32_t idx)
             if (pmag > loc_pk) loc_pk = pmag;
         }
         if (j->final_state_out != NULL) {
+            if (!isfinite((float)code_ph) || !isfinite((float)code_rate) ||
+                !isfinite((float)carr_ph) || !isfinite((float)carr_freq) ||
+                !isfinite((float)prev_dll) || !isfinite((float)prev_pll)) {
+                loc_err |= GN_ST_RANGE;
+            }
             float *fo =
                 j->final_state_out + (size_t)c * BM_GNSS_TRACK_STATE_STRIDE;
             fo[0] = (float)code_ph;
@@ -1312,6 +1341,12 @@ GN_HIDDEN bm_status bm_gnss_cpu_track_range(
     const double wn_factor = (8.0 * zeta) / (4.0 * zeta * zeta + 1.0);
     const double wn_dll = wn_factor * (double)params->dll_bw_hz;
     const double wn_pll = wn_factor * (double)params->pll_bw_hz;
+    if (!isfinite((float)(wn_dll * wn_dll * t_coh)) ||
+        !isfinite((float)(2.0 * zeta * wn_dll)) ||
+        !isfinite((float)(wn_pll * wn_pll * t_coh)) ||
+        !isfinite((float)(2.0 * zeta * wn_pll))) {
+        return BM_ERR_RANGE;
+    }
 
     uint32_t parts = resolve_threads(params->threads, c1 - c0, 1u);
     track_job job;
@@ -1594,9 +1629,11 @@ static GN_NOINLINE void ephem_worker(void *vctx, uint32_t idx)
             double map_t = 1.001 / sqrt(0.002001 + sel * sel);
             double trop_m = map_t * z_trop;
 
-            if (!isfinite((float)sx) || !isfinite((float)sy) ||
-                !isfinite((float)sz) || !isfinite((float)clk) ||
-                !isfinite((float)iono_m) || !isfinite((float)trop_m)) {
+            if (!isfinite(per) || !isfinite(amp) || !isfinite((float)sx) ||
+                !isfinite((float)sy) || !isfinite((float)sz) ||
+                !isfinite((float)clk) || !isfinite((float)iono_m) ||
+                !isfinite((float)trop_m) || !isfinite((float)el) ||
+                !isfinite((float)az)) {
                 loc_err |= GN_ST_RANGE;
             }
             j->sat_ecef_out[bs * 3u + 0u] = (float)sx;
@@ -2089,6 +2126,10 @@ static GN_NOINLINE void pvt_worker(void *vctx, uint32_t idx)
         j->pos_out[(size_t)b * 4u + 2u] = (float)fz;
         j->pos_out[(size_t)b * 4u + 3u] = (float)fb;
         if (j->delta_out != NULL) {
+            if (!isfinite((float)dx) || !isfinite((float)dy) ||
+                !isfinite((float)dz) || !isfinite((float)db)) {
+                loc_err |= GN_ST_RANGE;
+            }
             j->delta_out[(size_t)b * 4u + 0u] = (float)dx;
             j->delta_out[(size_t)b * 4u + 1u] = (float)dy;
             j->delta_out[(size_t)b * 4u + 2u] = (float)dz;
@@ -2099,6 +2140,10 @@ static GN_NOINLINE void pvt_worker(void *vctx, uint32_t idx)
             ecef_to_geodetic_d(fx, fy, fz, &lat, &lon, &h);
         }
         if (j->geodetic_out != NULL) {
+            if (!isfinite((float)lat) || !isfinite((float)lon) ||
+                !isfinite((float)h)) {
+                loc_err |= GN_ST_RANGE;
+            }
             j->geodetic_out[(size_t)b * 3u + 0u] = (float)lat;
             j->geodetic_out[(size_t)b * 3u + 1u] = (float)lon;
             j->geodetic_out[(size_t)b * 3u + 2u] = (float)h;
@@ -2128,6 +2173,11 @@ static GN_NOINLINE void pvt_worker(void *vctx, uint32_t idx)
             }
             double hdop = sqrt(q_enu[0] + q_enu[1]);
             double vdop = sqrt(q_enu[2]);
+            if (!isfinite((float)gdop) || !isfinite((float)pdop) ||
+                !isfinite((float)hdop) || !isfinite((float)vdop) ||
+                !isfinite((float)tdop)) {
+                loc_err |= GN_ST_RANGE;
+            }
             float *dp = j->dop_out + (size_t)b * 5u;
             dp[0] = (float)gdop;
             dp[1] = (float)pdop;
@@ -2152,6 +2202,10 @@ static GN_NOINLINE void pvt_worker(void *vctx, uint32_t idx)
             }
             double vsol[4];
             chol4_solve_d(L, gv, vsol);
+            if (!isfinite((float)vsol[0]) || !isfinite((float)vsol[1]) ||
+                !isfinite((float)vsol[2]) || !isfinite((float)vsol[3])) {
+                loc_err |= GN_ST_RANGE;
+            }
             float *vo = j->vel_out + (size_t)b * 4u;
             vo[0] = (float)vsol[0];
             vo[1] = (float)vsol[1];
@@ -2160,7 +2214,10 @@ static GN_NOINLINE void pvt_worker(void *vctx, uint32_t idx)
         }
         if (j->residual_out != NULL) {
             float *ro = j->residual_out + (size_t)b * S;
-            for (uint32_t s = 0u; s < S; s++) ro[s] = (float)res[s];
+            for (uint32_t s = 0u; s < S; s++) {
+                if (!isfinite((float)res[s])) loc_err |= GN_ST_RANGE;
+                ro[s] = (float)res[s];
+            }
         }
 
         double pnorm = sqrt(fx * fx + fy * fy + fz * fz);
@@ -2561,6 +2618,12 @@ static uint32_t lambda_solve_one_d(const double *a_hat, const double *Q_in,
     }
 
     // 5. Back-transform a = U * z = Z^{-T} * z in exact integer arithmetic
+    for (uint32_t j = 0u; j < n; j++) {
+        if (!isfinite(best_z[0][j]) || fabs(best_z[0][j]) > 1e15 ||
+            !isfinite(best_z[1][j]) || fabs(best_z[1][j]) > 1e15) {
+            return GN_ST_RANGE;
+        }
+    }
     for (uint32_t i = 0u; i < n; i++) {
         int64_t a1 = 0ll, a2 = 0ll;
         for (uint32_t j = 0u; j < n; j++) {
@@ -2650,6 +2713,10 @@ static GN_NOINLINE void lambda_worker(void *vctx, uint32_t idx)
         if (!isfinite(rat) || rat > 1e30) rat = 1e30;
         if (j->ratio_out != NULL) j->ratio_out[b] = (float)rat;
         if (j->cond_out != NULL) {
+            if (!isfinite((float)cb) || !isfinite((float)ca)) {
+                loc_err |= GN_ST_RANGE;
+                continue;
+            }
             j->cond_out[(size_t)b * 2u + 0u] = (float)cb;
             j->cond_out[(size_t)b * 2u + 1u] = (float)ca;
         }
@@ -3260,7 +3327,10 @@ static GN_NOINLINE void rtk_worker(void *vctx, uint32_t idx)
                 if (hs > max_hs) max_hs = hs;
                 if (vs > max_vs) max_vs = vs;
             }
-            if (j->w_test_out != NULL) j->w_test_out[(size_t)b * m + k] = (float)wk;
+            if (j->w_test_out != NULL) {
+                if (!isfinite((float)wk)) loc_err |= GN_ST_RANGE;
+                j->w_test_out[(size_t)b * m + k] = (float)wk;
+            }
             if (wk > max_w) {
                 max_w = wk;
                 max_w_idx = k;
@@ -3269,6 +3339,14 @@ static GN_NOINLINE void rtk_worker(void *vctx, uint32_t idx)
         uint32_t fault_id = (chi2 > j->chi2_th) ? max_w_idx : BM_GNSS_NO_FAULT;
         if (fault_id != BM_GNSS_NO_FAULT) loc_faults++;
 
+        if (!isfinite((float)b_hat[0]) || !isfinite((float)b_hat[1]) ||
+            !isfinite((float)b_hat[2]) || !isfinite((float)b_fix[0]) ||
+            !isfinite((float)b_fix[1]) || !isfinite((float)b_fix[2]) ||
+            !isfinite((float)chi2) || !isfinite((float)max_w) ||
+            !isfinite((float)(max_hs * j->pbias)) ||
+            !isfinite((float)(max_vs * j->pbias))) {
+            loc_err |= GN_ST_RANGE;
+        }
         float *bfo = j->b_float_out + (size_t)b * 3u;
         bfo[0] = (float)b_hat[0];
         bfo[1] = (float)b_hat[1];
@@ -3279,7 +3357,10 @@ static GN_NOINLINE void rtk_worker(void *vctx, uint32_t idx)
         bxo[2] = (float)b_fix[2];
         if (j->a_float_out != NULL) {
             float *afo = j->a_float_out + (size_t)b * m;
-            for (uint32_t k = 0u; k < m; k++) afo[k] = (float)a_hat[k];
+            for (uint32_t k = 0u; k < m; k++) {
+                if (!isfinite((float)a_hat[k])) loc_err |= GN_ST_RANGE;
+                afo[k] = (float)a_hat[k];
+            }
         }
         if (j->a_fixed_out != NULL) {
             memcpy(j->a_fixed_out + (size_t)b * m, a_fix, m * sizeof(int32_t));
@@ -3423,6 +3504,10 @@ GN_HIDDEN bm_status bm_gnss_cpu_rtk_range(
     job.lam = lam;
     job.inv_var_p = 1.0 / (sig_p * sig_p);
     job.inv_var_phi = 1.0 / (sig_ph * sig_ph);
+    if (!isfinite((float)job.inv_var_p) || !isfinite((float)job.inv_var_phi) ||
+        (float)job.inv_var_p <= 0.0f || (float)job.inv_var_phi <= 0.0f) {
+        return BM_ERR_RANGE;
+    }
     job.chi2_th = chi2_th;
     job.pbias = pbias;
     job.parts = parts;

@@ -1016,6 +1016,7 @@ static bm_status gnvs_acq_run_mps(gnvs_state *st, gnvs_cand c)
     float *pp_out = (float *)st->bout_b[4].contents;
     for (uint32_t s = 0u; s < S; s++) {
         uint32_t fi = (uint32_t)fidx[s];
+        if (fi >= D * N) return BM_ERR_GPU;
         uint32_t bd = fi / N, bt = fi % N;
         const float *gs = grid + (size_t)s * D * N;
         const float *brow = gs + (size_t)bd * N;
@@ -1956,9 +1957,10 @@ static bm_status gnvs_lam_run_gcd(gnvs_state *st)
 
 static double gnvs_default_chi2_thresh(uint32_t dof)
 {
-    double d = (double)dof;
-    double x = d + 3.0 * sqrt(2.0 * d) + 2.0;
-    return x > 6.63 ? x : 6.63;
+    const double d = (double)(dof > 0u ? dof : 1u);
+    const double z = 4.264890793922825; // Phi^{-1}(1 - 1e-5)
+    double t = 1.0 - 2.0 / (9.0 * d) + z * sqrt(2.0 / (9.0 * d));
+    return d * t * t * t;
 }
 
 static void gnvs_inv3(const double M[9], double Minv[9])
