@@ -211,7 +211,7 @@ static inline bm_status flags_to_status(uint32_t fl)
 // overflow (+Inf where 1.0f / +Inf == 0.0f would pass isfinite).
 static inline int check_pos_f32(float v)
 {
-    if (!isfinite(v) || !(v > 0.0f)) return 0;
+    if (!isfinite(v) || !(v >= FLT_MIN)) return 0;
     float inv = 1.0f / v;
     return isfinite(inv) && inv > 0.0f;
 }
@@ -511,8 +511,10 @@ bm_status bm_mag_llg_params_check(const bm_mag_llg_params *p)
     float mu0_ms = p->mu0 * p->m_s;
     float a2p1 = 1.0f + p->alpha * p->alpha;
     float gp = p->gamma / a2p1;
+    float vol_cell =
+        (float)((double)p->dx * (double)p->dy * (double)p->dz);
     if (!check_pos_f32(mu0_ms) || !check_pos_f32(a2p1) || !check_pos_f32(gp) ||
-        !isfinite(gp * p->dt)) {
+        !check_pos_f32(vol_cell) || !isfinite(gp * p->dt)) {
         return BM_ERR_RANGE;
     }
     if (p->a_ex > 0.0f) {
@@ -539,8 +541,10 @@ bm_status bm_mag_llg_params_check(const bm_mag_llg_params *p)
                          &pz) <= 0) {
             return BM_ERR_RANGE;
         }
-        if (!isfinite(p->stt_dl - p->alpha * p->stt_fl) ||
-            !isfinite(p->stt_fl + p->alpha * p->stt_dl)) {
+        float sdl = p->stt_dl - p->alpha * p->stt_fl;
+        float sfl = p->stt_fl + p->alpha * p->stt_dl;
+        if (!isfinite(sdl) || !isfinite(sfl) || !isfinite(gp * sdl) ||
+            !isfinite(gp * sfl)) {
             return BM_ERR_RANGE;
         }
     }
@@ -571,7 +575,11 @@ bm_status bm_mag_demag_params_check(const bm_mag_demag_params *p)
         return BM_ERR_RANGE;
     }
     float mu0_ms = p->mu0 * p->m_s;
-    if (!check_pos_f32(mu0_ms)) return BM_ERR_RANGE;
+    float vol_cell =
+        (float)((double)p->dx * (double)p->dy * (double)p->dz);
+    if (!check_pos_f32(mu0_ms) || !check_pos_f32(vol_cell)) {
+        return BM_ERR_RANGE;
+    }
     float lmax = fmaxf(p->dx, fmaxf(p->dy, p->dz));
     if (!(p->dx / lmax > 1e-6f) || !(p->dy / lmax > 1e-6f) ||
         !(p->dz / lmax > 1e-6f)) {
@@ -581,6 +589,8 @@ bm_status bm_mag_demag_params_check(const bm_mag_demag_params *p)
     bm_mag_demag_pad_dims(p->nx, p->ny, p->nz, &px, &py, &pz);
     uint64_t pad_vox = (uint64_t)px * (uint64_t)py * (uint64_t)pz;
     if (pad_vox > BM_MAG_MAX_DEMAG_PADDED) return BM_ERR_RANGE;
+    float scale_ms = (float)((double)p->m_s / (double)pad_vox);
+    if (!check_pos_f32(scale_ms)) return BM_ERR_RANGE;
     uint64_t vox = (uint64_t)p->nx * (uint64_t)p->ny * (uint64_t)p->nz;
     if (vox * 3ull * sizeof(float) > (uint64_t)UINT32_MAX) return BM_ERR_RANGE;
     return BM_OK;
@@ -617,8 +627,10 @@ bm_status bm_mag_skyrmion_params_check(const bm_mag_skyrmion_params *p)
     float mu0_ms = p->mu0 * p->m_s;
     float a2p1 = 1.0f + p->alpha * p->alpha;
     float gp = p->gamma / a2p1;
+    float vol_cell =
+        (float)((double)p->dx * (double)p->dy * (double)p->thickness);
     if (!check_pos_f32(mu0_ms) || !check_pos_f32(a2p1) || !check_pos_f32(gp) ||
-        !isfinite(gp * p->dt)) {
+        !check_pos_f32(vol_cell) || !isfinite(gp * p->dt)) {
         return BM_ERR_RANGE;
     }
     if (p->a_ex > 0.0f) {
@@ -644,8 +656,10 @@ bm_status bm_mag_skyrmion_params_check(const bm_mag_skyrmion_params *p)
         if (safe_norm3_f(p->j_dir[0], p->j_dir[1], 0.0f, &jx, &jy, &jz) <= 0) {
             return BM_ERR_RANGE;
         }
-        if (!isfinite(p->sot_dl - p->alpha * p->sot_fl) ||
-            !isfinite(p->sot_fl + p->alpha * p->sot_dl)) {
+        float sdl = p->sot_dl - p->alpha * p->sot_fl;
+        float sfl = p->sot_fl + p->alpha * p->sot_dl;
+        if (!isfinite(sdl) || !isfinite(sfl) || !isfinite(gp * sdl) ||
+            !isfinite(gp * sfl)) {
             return BM_ERR_RANGE;
         }
     }
@@ -3338,6 +3352,20 @@ static void gneb_cpu_worker(void *raw, uint32_t part, uint32_t parts)
             continue;
         }
 
+        const float kuv_f = ku_f * vol_f;
+        const float mmv_f = mu0_ms_f * vol_f;
+        const float hmx_f = fmaxf(fabsf(hx_f), fmaxf(fabsf(hy_f), fabsf(hz_f)));
+        float zsc_f = 0.0f;
+        if (hmx_f > 0.0f) {
+            float rhx = hx_f / hmx_f, rhy = hy_f / hmx_f, rhz = hz_f / hmx_f;
+            zsc_f = (mmv_f * hmx_f) * sqrtf(rhx * rhx + rhy * rhy + rhz * rhz);
+        }
+        const float esc_f = fmaxf(kuv_f, fmaxf(zsc_f, fabsf(jex_f)));
+        if (!isfinite(kuv_f) || !isfinite(mmv_f) || !isfinite(zsc_f) ||
+            !isfinite(esc_f) || !(esc_f > 0.0f)) {
+            lfl |= BM_MAG_ST_RANGE;
+            continue;
+        }
         const double kuv = (double)ku_f * (double)vol_f;
         const double mu0_ms_v = mu0 * (double)ms_f * (double)vol_f;
         const double hx = (double)hx_f, hy = (double)hy_f, hz = (double)hz_f;
@@ -4070,13 +4098,31 @@ static void thermal_cpu_worker(void *raw, uint32_t part, uint32_t parts)
             float32x4_t mpz = vfmaq_f32(mz, v_dt, k1z);
             float32x4_t nrmp = vsqrtq_f32(
                 vfmaq_f32(vfmaq_f32(vmulq_f32(mpx, mpx), mpy, mpy), mpz, mpz));
-            if (!neon_all_finite_f32(nrmp) || vminvq_f32(nrmp) < 1e-6f) {
-                lfl |= BM_MAG_ST_NONFINITE;
-                break;
+            if (!neon_all_finite_f32(nrmp) || vminvq_f32(nrmp) < 1e-6f ||
+                vmaxvq_f32(nrmp) > 1e6f) {
+                float rpx[4], rpy[4], rpz[4];
+                vst1q_f32(rpx, mpx);
+                vst1q_f32(rpy, mpy);
+                vst1q_f32(rpz, mpz);
+                int bad_p = 0;
+                for (int j = 0; j < 4; j++) {
+                    if (safe_norm3_f(rpx[j], rpy[j], rpz[j], &rpx[j], &rpy[j],
+                                     &rpz[j]) <= 0) {
+                        bad_p = 1;
+                    }
+                }
+                if (bad_p) {
+                    lfl |= BM_MAG_ST_NONFINITE;
+                    break;
+                }
+                mpx = vld1q_f32(rpx);
+                mpy = vld1q_f32(rpy);
+                mpz = vld1q_f32(rpz);
+            } else {
+                mpx = vdivq_f32(mpx, nrmp);
+                mpy = vdivq_f32(mpy, nrmp);
+                mpz = vdivq_f32(mpz, nrmp);
             }
-            mpx = vdivq_f32(mpx, nrmp);
-            mpy = vdivq_f32(mpy, nrmp);
-            mpz = vdivq_f32(mpz, nrmp);
 
             // Corrector (stage 2, same Stratonovich thermal field htx, hty, htz)
             float32x4_t md2 = vfmaq_f32(vfmaq_f32(vmulq_f32(mpx, v_ux), mpy, v_uy), mpz, v_uz);
@@ -4099,13 +4145,31 @@ static void thermal_cpu_worker(void *raw, uint32_t part, uint32_t parts)
             mz = vfmaq_f32(mz, v_hdt, vaddq_f32(k1z, k2z));
             float32x4_t nrm = vsqrtq_f32(
                 vfmaq_f32(vfmaq_f32(vmulq_f32(mx, mx), my, my), mz, mz));
-            if (!neon_all_finite_f32(nrm) || vminvq_f32(nrm) < 1e-6f) {
-                lfl |= BM_MAG_ST_NONFINITE;
-                break;
+            if (!neon_all_finite_f32(nrm) || vminvq_f32(nrm) < 1e-6f ||
+                vmaxvq_f32(nrm) > 1e6f) {
+                float rnx[4], rny[4], rnz[4];
+                vst1q_f32(rnx, mx);
+                vst1q_f32(rny, my);
+                vst1q_f32(rnz, mz);
+                int bad_c = 0;
+                for (int j = 0; j < 4; j++) {
+                    if (safe_norm3_f(rnx[j], rny[j], rnz[j], &rnx[j], &rny[j],
+                                     &rnz[j]) <= 0) {
+                        bad_c = 1;
+                    }
+                }
+                if (bad_c) {
+                    lfl |= BM_MAG_ST_NONFINITE;
+                    break;
+                }
+                mx = vld1q_f32(rnx);
+                my = vld1q_f32(rny);
+                mz = vld1q_f32(rnz);
+            } else {
+                mx = vdivq_f32(mx, nrm);
+                my = vdivq_f32(my, nrm);
+                mz = vdivq_f32(mz, nrm);
             }
-            mx = vdivq_f32(mx, nrm);
-            my = vdivq_f32(my, nrm);
-            mz = vdivq_f32(mz, nrm);
             if (c->avg_out != NULL) {
                 smx = vaddq_f32(smx, mx);
                 smy = vaddq_f32(smy, my);

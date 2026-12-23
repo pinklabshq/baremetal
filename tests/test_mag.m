@@ -2375,6 +2375,181 @@ static void test_hw_tsan_stress(id<MTLDevice> dev, id<MTLCommandQueue> q)
     bm_gpu_mag_free(ctx);
 }
 
+static void test_cpu_audit_hardening(void)
+{
+    // 1. vol_cell float32 overflow/underflow & stt/sot gp-scaled overflow
+    {
+        bm_mag_llg_params llg_p =
+            bm_mag_llg_params_default(4u, 4u, 1u, 1u, 5e-9f, 1e-13f);
+        llg_p.dx = 1e14f; llg_p.dy = 1e14f; llg_p.dz = 1e14f;
+        CHECK(bm_mag_llg_params_check(&llg_p) == BM_ERR_RANGE);
+        llg_p = bm_mag_llg_params_default(4u, 4u, 1u, 1u, 5e-9f, 1e-13f);
+        llg_p.a_ex = 0.0f;
+        llg_p.dx = 1e-15f; llg_p.dy = 1e-15f; llg_p.dz = 1e-15f;
+        CHECK(bm_mag_llg_params_check(&llg_p) == BM_ERR_RANGE);
+        llg_p = bm_mag_llg_params_default(4u, 4u, 1u, 1u, 5e-9f, 1e-30f);
+        llg_p.gamma = 1e20f; llg_p.stt_dl = 1e25f;
+        CHECK(bm_mag_llg_params_check(&llg_p) == BM_ERR_RANGE);
+    }
+    {
+        bm_mag_demag_params dem_p =
+            bm_mag_demag_params_default(4u, 4u, 1u, 1e14f, 1e14f, 1e14f);
+        CHECK(bm_mag_demag_params_check(&dem_p) == BM_ERR_RANGE);
+        dem_p = bm_mag_demag_params_default(4u, 4u, 1u, 1e-15f, 1e-15f, 1e-15f);
+        CHECK(bm_mag_demag_params_check(&dem_p) == BM_ERR_RANGE);
+        dem_p = bm_mag_demag_params_default(8u, 8u, 1u, 5e-9f, 5e-9f, 5e-9f);
+        dem_p.mu0 = 1e35f; dem_p.m_s = 1e-36f;
+        CHECK(bm_mag_demag_params_check(&dem_p) == BM_ERR_RANGE);
+    }
+    {
+        bm_mag_skyrmion_params sky_p =
+            bm_mag_skyrmion_params_default(8u, 8u, 1u, 1e14f, 1e-13f);
+        sky_p.thickness = 1e14f;
+        CHECK(bm_mag_skyrmion_params_check(&sky_p) == BM_ERR_RANGE);
+        sky_p = bm_mag_skyrmion_params_default(8u, 8u, 1u, 1e-15f, 1e-13f);
+        sky_p.a_ex = 0.0f; sky_p.d_dmi = 0.0f; sky_p.thickness = 1e-15f;
+        CHECK(bm_mag_skyrmion_params_check(&sky_p) == BM_ERR_RANGE);
+        sky_p = bm_mag_skyrmion_params_default(8u, 8u, 1u, 2e-9f, 1e-30f);
+        sky_p.gamma = 1e20f; sky_p.sot_dl = 1e25f;
+        CHECK(bm_mag_skyrmion_params_check(&sky_p) == BM_ERR_RANGE);
+    }
+
+    // 2. GNEB large-H non-overflowing scale & ku*vol float32 overflow rejection
+    {
+        bm_mag_gneb_params gn_p = bm_mag_gneb_params_default(1u, 5u, 1u, 8u);
+        float sys[10] = {0.0f, 0.0f, 1.0f, 1e5f, 1e6f, 1e-24f,
+                         1e20f, 0.0f, 0.0f, 0.0f};
+        float pin[15], pout[15], en[5], bar[4];
+        for (uint32_t k = 0u; k < 5u; k++) {
+            double th = MAG_T_PI * (double)k / 4.0;
+            pin[3u * k] = (float)sin(th);
+            pin[3u * k + 1u] = 0.0f;
+            pin[3u * k + 2u] = (float)cos(th);
+        }
+        CHECK(bm_cpu_mag_gneb_f32(sys, pin, pout, en, bar, NULL, &gn_p, NULL) ==
+              BM_OK);
+        sys[3] = 1e25f; sys[5] = 1e25f; sys[6] = 0.0f;
+        CHECK(bm_cpu_mag_gneb_f32(sys, pin, pout, en, bar, NULL, &gn_p, NULL) ==
+              BM_ERR_RANGE);
+    }
+
+    // 3. Thermal NEON 4-wide large-step renormalization fallback parity
+    {
+        bm_mag_thermal_params th_p =
+            bm_mag_thermal_params_default(8u, 2u, 1e-3f, 188ull);
+        th_p.alpha = 0.1f; th_p.k_u = 0.0f; th_p.temp_k = 0.0f;
+        th_p.h_ext[0] = 0.0f; th_p.h_ext[1] = 0.0f; th_p.h_ext[2] = 1e14f;
+        float m_in[24], m_out[24];
+        for (uint32_t i = 0u; i < 8u; i++) {
+            m_in[3u * i] = 0.6f; m_in[3u * i + 1u] = 0.0f; m_in[3u * i + 2u] = 0.8f;
+        }
+        CHECK(bm_cpu_mag_thermal_f32(m_in, NULL, m_out, NULL, &th_p, NULL) ==
+              BM_OK);
+        for (uint32_t i = 0u; i < 8u; i++) {
+            double nrm = sqrt((double)m_out[3u * i] * m_out[3u * i] +
+                              (double)m_out[3u * i + 1u] * m_out[3u * i + 1u] +
+                              (double)m_out[3u * i + 2u] * m_out[3u * i + 2u]);
+            CHECK(fabs(nrm - 1.0) < 1e-5);
+        }
+    }
+}
+
+static void test_hw_audit_hardening(id<MTLDevice> dev, id<MTLCommandQueue> q)
+{
+    bm_gpu_mag *ctx_gpu = NULL, *ctx_cpu = NULL;
+    CHECK(bm_gpu_mag_create((__bridge void *)dev, (__bridge void *)q, BM_MAG_GPU,
+                            &ctx_gpu, NULL, 0u) == BM_OK);
+    CHECK(bm_gpu_mag_create((__bridge void *)dev, (__bridge void *)q, BM_MAG_CPU,
+                            &ctx_cpu, NULL, 0u) == BM_OK);
+    const bm_mag_buf nil_b = {NULL, 0u};
+
+    // 1. 1x1x1 Demag output overflow -> BM_ERR_NONFINITE on BOTH CPU and GPU
+    {
+        bm_mag_demag_params dem_p =
+            bm_mag_demag_params_default(1u, 1u, 1u, 5e-9f, 5e-9f, 5e-9f);
+        dem_p.m_s = 1e30f;
+        id<MTLBuffer> b_in = make_shared(dev, 64u);
+        id<MTLBuffer> b_out = make_shared(dev, 64u);
+        float *mi = (float *)b_in.contents;
+        mi[0] = 1e20f; mi[1] = 0.0f; mi[2] = 0.0f;
+        CHECK(bm_gpu_mag_demag_f32(ctx_cpu, wrap_buf(b_in, 0u),
+                                   wrap_buf(b_out, 0u), nil_b, &dem_p,
+                                   NULL) == BM_ERR_NONFINITE);
+        CHECK(bm_gpu_mag_demag_f32(ctx_gpu, wrap_buf(b_in, 0u),
+                                   wrap_buf(b_out, 0u), nil_b, &dem_p,
+                                   NULL) == BM_ERR_NONFINITE);
+    }
+
+    // 2. GNEB large-H (hx=1e20, vol=1e-24) succeeds on BOTH SG32 & TG64,
+    //    and ku*vol overflow rejects with BM_ERR_RANGE on BOTH CPU and GPU
+    {
+        const uint32_t ps_list[2] = {5u, 36u};
+        for (int ic = 0; ic < 2; ic++) {
+            uint32_t np = ps_list[ic];
+            bm_mag_gneb_params gn_p = bm_mag_gneb_params_default(1u, np, 1u, 6u);
+            id<MTLBuffer> b_sys = make_shared(dev, 64u);
+            id<MTLBuffer> b_pin = make_shared(dev, (size_t)np * 3u * sizeof(float));
+            id<MTLBuffer> b_pout = make_shared(dev, (size_t)np * 3u * sizeof(float));
+            id<MTLBuffer> b_en = make_shared(dev, (size_t)np * sizeof(float));
+            id<MTLBuffer> b_bar = make_shared(dev, 64u);
+            float *sys = (float *)b_sys.contents;
+            float *pin = (float *)b_pin.contents;
+            sys[0] = 0.0f; sys[1] = 0.0f; sys[2] = 1.0f;
+            sys[3] = 1e5f; sys[4] = 1e6f; sys[5] = 1e-24f;
+            sys[6] = 1e20f; sys[7] = 0.0f; sys[8] = 0.0f; sys[9] = 0.0f;
+            for (uint32_t k = 0u; k < np; k++) {
+                double th = MAG_T_PI * (double)k / (double)(np - 1u);
+                pin[3u * k] = (float)sin(th);
+                pin[3u * k + 1u] = 0.0f;
+                pin[3u * k + 2u] = (float)cos(th);
+            }
+            CHECK(bm_gpu_mag_gneb_f32(ctx_cpu, wrap_buf(b_sys, 0u),
+                                      wrap_buf(b_pin, 0u), wrap_buf(b_pout, 0u),
+                                      wrap_buf(b_en, 0u), wrap_buf(b_bar, 0u),
+                                      nil_b, &gn_p, NULL) == BM_OK);
+            CHECK(bm_gpu_mag_gneb_f32(ctx_gpu, wrap_buf(b_sys, 0u),
+                                      wrap_buf(b_pin, 0u), wrap_buf(b_pout, 0u),
+                                      wrap_buf(b_en, 0u), wrap_buf(b_bar, 0u),
+                                      nil_b, &gn_p, NULL) == BM_OK);
+            sys[3] = 1e25f; sys[5] = 1e25f; sys[6] = 0.0f;
+            CHECK(bm_gpu_mag_gneb_f32(ctx_cpu, wrap_buf(b_sys, 0u),
+                                      wrap_buf(b_pin, 0u), wrap_buf(b_pout, 0u),
+                                      wrap_buf(b_en, 0u), wrap_buf(b_bar, 0u),
+                                      nil_b, &gn_p, NULL) == BM_ERR_RANGE);
+            CHECK(bm_gpu_mag_gneb_f32(ctx_gpu, wrap_buf(b_sys, 0u),
+                                      wrap_buf(b_pin, 0u), wrap_buf(b_pout, 0u),
+                                      wrap_buf(b_en, 0u), wrap_buf(b_bar, 0u),
+                                      nil_b, &gn_p, NULL) == BM_ERR_RANGE);
+        }
+    }
+
+    // 3. Thermal large-step renormalization parity between NEON 4-wide CPU & GPU
+    {
+        bm_mag_thermal_params th_p =
+            bm_mag_thermal_params_default(8u, 2u, 1e-3f, 188ull);
+        th_p.alpha = 0.1f; th_p.k_u = 0.0f; th_p.temp_k = 0.0f;
+        th_p.h_ext[0] = 0.0f; th_p.h_ext[1] = 0.0f; th_p.h_ext[2] = 1e14f;
+        id<MTLBuffer> b_in = make_shared(dev, 8u * 3u * sizeof(float));
+        id<MTLBuffer> b_oc = make_shared(dev, 8u * 3u * sizeof(float));
+        id<MTLBuffer> b_og = make_shared(dev, 8u * 3u * sizeof(float));
+        float *mi = (float *)b_in.contents;
+        for (uint32_t i = 0u; i < 8u; i++) {
+            mi[3u * i] = 0.6f; mi[3u * i + 1u] = 0.0f; mi[3u * i + 2u] = 0.8f;
+        }
+        CHECK(bm_gpu_mag_thermal_f32(ctx_cpu, wrap_buf(b_in, 0u), nil_b,
+                                     wrap_buf(b_oc, 0u), nil_b, &th_p,
+                                     NULL) == BM_OK);
+        CHECK(bm_gpu_mag_thermal_f32(ctx_gpu, wrap_buf(b_in, 0u), nil_b,
+                                     wrap_buf(b_og, 0u), nil_b, &th_p,
+                                     NULL) == BM_OK);
+        CHECK(max_abs_diff((float *)b_oc.contents, (float *)b_og.contents,
+                           24u) < 1e-5);
+    }
+
+    bm_gpu_mag_free(ctx_gpu);
+    bm_gpu_mag_free(ctx_cpu);
+}
+
 int main(int argc, char **argv)
 {
     @autoreleasepool {
@@ -2388,6 +2563,7 @@ int main(int argc, char **argv)
             test_gneb_physics();
             test_thermal_physics();
             test_cpu_tsan_stress();
+            test_cpu_audit_hardening();
         } else {
             id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
             if (dev == nil) return 77;
@@ -2398,6 +2574,7 @@ int main(int argc, char **argv)
             test_hw_encode_chain(dev, q);
             test_hw_hetero_splits(dev, q);
             test_hw_tsan_stress(dev, q);
+            test_hw_audit_hardening(dev, q);
         }
     }
     if (g_failures != 0) {

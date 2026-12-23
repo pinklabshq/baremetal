@@ -18,7 +18,7 @@
    - In 2D (`nz == 1`), `k_demag_col_2d` fuses forward Y-FFT, coalesced `float4` 4-component Newell tensor multiply `(N_xx, N_yy, N_zz, N_xy)`, and inverse Y-IFFT in TG-SRAM using odd-padded column stride `ny | 1` to eliminate power-of-two L1/L2 cache-set aliasing.
 
 3. **Single-CB 2D Chiral DMI Skyrmion Dynamics, `SOT`/Zhang-Li Motion & Berg-Luscher Winding (`bm_{cpu,gpu}_mag_skyrmion_f32`, + `_encode`)**:
-   - State layout: `[3, ny, nx]` thin-film magnetization (`nx, ny in [4, 512]`), outputs `m_out[3, ny, nx]`, optional per-plaquette topological charge density `q_density_out[ny, nx]`, energy density `energy_out[ny, nx]`, and `metrics_out[4]` (`Q`, guiding center `X_c, Y_c`, and total energy `E_tot`).
+   - State layout: `[3, ny, nx]` thin-film magnetization (`nx, ny in [4, 1024]`), outputs `m_out[3, ny, nx]`, optional per-plaquette topological charge density `q_density_out[ny, nx]`, energy density `energy_out[ny, nx]`, and `metrics_out[4]` (`Q`, guiding center `X_c, Y_c`, and total energy `E_tot`).
    - Supports both interfacial Neel DMI (`BM_MAG_DMI_INTERFACIAL`) and bulk Bloch DMI (`BM_MAG_DMI_BULK`), Heisenberg exchange, perpendicular magnetic anisotropy, external Zeeman field, damping-like/field-like spin-orbit torque (`SOT`), and adiabatic/non-adiabatic Zhang-Li spin-transfer torque under Neumann or periodic boundaries, with exact discrete Berg-Luscher spherical-triangle solid angle `Q = (1 / (4 pi)) sum 2 atan2(m_1 . (m_2 x m_3), 1 + m_1 . m_2 + m_2 . m_3 + m_3 . m_1)`.
 
 4. **Whole-Machine Batched Stoner-Wohlfarth Hysteresis Loops (`bm_{cpu,gpu}_mag_hysteresis_f32`, + `_encode`)**:
