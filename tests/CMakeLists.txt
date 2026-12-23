@@ -342,7 +342,7 @@ if(NOT CMAKE_C_FLAGS MATCHES "-fsanitize" AND NOT BM_SANITIZE)
             $<TARGET_FILE:test_thermo> $<TARGET_FILE:test_stat>
             $<TARGET_FILE:test_mat> $<TARGET_FILE:test_gnss>
             $<TARGET_FILE:test_pgm> $<TARGET_FILE:test_porous>
-            $<TARGET_FILE:test_semi>)
+            $<TARGET_FILE:test_semi> $<TARGET_FILE:test_acoustics>)
   set_tests_properties(sme_streaming_only PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 # The listings under tests/sme say the check itself works: it must reject SVE
@@ -2733,3 +2733,30 @@ target_link_libraries(test_semi PRIVATE
   "-framework Foundation")
 add_test(NAME semi_hw COMMAND test_semi hw)
 set_tests_properties(semi_hw PROPERTIES LABELS hw TIMEOUT 600)
+
+# test_acoustics verifies the whole-machine baremetal computational acoustics
+# engine: strict NONFINITE > RANGE > ARG validation, exact zero-dispersion
+# k-space plane-wave propagation independent of CFL + 3D 1/r spreading +
+# Fubini second-harmonic growth + power-law absorption for k-Wave, pure-double
+# PSF + 0-pixel scatterer localization + exact CF=1 vs uncorrelated CF<1/M for
+# ultrasound beamforming, exact Allen-Berkley direct/1st-order reflections +
+# non-increasing Schroeder EDC + monotone Sabine/Eyring RT60 + bit-identical
+# Philox late tail for room RIR, spherical-harmonic addition theorem + Wigner-D
+# orthogonality + SO(3) equivariance + Parseval energy preservation up to order
+# 7 for HOA, lossless energy conservation + analytical Lloyd-Mirror + SOFAR
+# trapping for underwater PE, exact circular-arc trajectories + Snell invariant
+# + spherical-spreading TL for acoustic ray tracing, and 4-thread CPU TSan
+# stress (non-hw). acoustics_hw verifies 1T/10T/GPU/HETERO/AUTO parity across
+# all six pillars, strict MTLStorageModePrivate matrices with NONFINITE > RANGE
+# priority, single-CB chaining of all six _encode APIs at off=4 between 0xA5
+# guard canaries plus pre-encoder atomicity and 10 in-flight CBs, extreme
+# 0.01/0.50/0.99 HETERO splits + unaligned fallbacks + 66-call info==NULL
+# recalibration, and 4-caller shared-handle GPU/HETERO TSan stress.
+bm_add_test(test_acoustics SOURCES test_acoustics.m)
+target_compile_options(test_acoustics PRIVATE
+  $<$<COMPILE_LANGUAGE:OBJC>:-fobjc-arc>)
+target_link_libraries(test_acoustics PRIVATE
+  "-framework Metal"
+  "-framework Foundation")
+add_test(NAME acoustics_hw COMMAND test_acoustics hw)
+set_tests_properties(acoustics_hw PROPERTIES LABELS hw TIMEOUT 600)
