@@ -127,5 +127,6 @@
 #include <baremetal/biomed.h>
 #include <baremetal/geodyn.h>
 #include <baremetal/mech.h>
+#include <baremetal/mag.h>
 
 #endif
