@@ -123,5 +123,6 @@
 #include <baremetal/aero.h>
 #include <baremetal/gr.h>
 #include <baremetal/battery.h>
+#include <baremetal/econ.h>
 
 #endif
