@@ -313,6 +313,7 @@ set(BAREMETAL_SOURCES
   src/gpu_combust.m
   src/cpu_fracture.c
   src/gpu_fracture.m
+  src/cpu_cosmo.c
 )
 
 # One line per tool source file. Each subcommand adds its own cmd_<name>.c.

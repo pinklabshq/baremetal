@@ -133,5 +133,6 @@
 #include <baremetal/condmat.h>
 #include <baremetal/combust.h>
 #include <baremetal/fracture.h>
+#include <baremetal/cosmo.h>
 
 #endif
