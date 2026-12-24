@@ -770,6 +770,13 @@ typedef struct vs_case {
 #define HYDRO_AQUIFER_SIZES "128x128x64 256x256x64 512x512x64 512x512x128"
 #define HYDRO_RUNOFF_SIZES "4096x512 8192x512 8192x1024 16384x1024"
 #define HYDRO_SEDIMENT_SIZES "128x128x32 256x256x32 256x256x64 512x512x32"
+#define CONDMAT_BANDS_SIZES "4096x8 8192x8 4096x16 8192x16"
+#define CONDMAT_CHERN_SIZES "64x32 128x32 64x64 128x64"
+#define CONDMAT_KPM_SIZES                                                      \
+    "16384x128x16 32768x128x16 65536x128x16 65536x256x16"
+#define CONDMAT_NEGF_SIZES "1024x8x16 2048x8x16 1024x16x16 2048x16x16"
+#define CONDMAT_PHONON_SIZES "4096x12 8192x12 4096x24 8192x24"
+#define CONDMAT_BDG_SIZES "256x16x32 512x16x32 256x32x24 512x32x24"
 
 // One line per case. A case on another device brings its own prepare.
 static const vs_case cases[] = {
@@ -4710,6 +4717,41 @@ static const vs_case cases[] = {
      "10-core GCD Clements MZI + microring",
      "bm_gpu_photonics_circuit_f32 (HETERO Metal sg32/tg64 MZI-Ring + 10c NEON)",
      "4096x16 8192x16 4096x32 8192x32", "512x8", vs_photonics_prepare},
+    // Whole-machine baremetal computational condensed matter physics cases:
+    // Bloch tight-binding bands + Hellmann-Feynman velocities, Fukui-Hatsugai
+    // Berry curvature + Chern sweeps, single-CB KPM Chebyshev DOS, Sancho-Rubio
+    // + RGF NEGF quantum transport, harmonic phonon dispersion + Bose-Einstein
+    // thermodynamics, and self-consistent BdG superconductivity sweeps.
+    {"condmat.hetero.bands.f32",
+     "fastest passing of Accelerate $NEWLAPACK cheevd_ + 10-core GCD and "
+     "zero-malloc 10-core GCD Bloch bands",
+     "bm_gpu_condmat_bands_f32 (HETERO Metal + 10-core CPU Bloch bands)",
+     CONDMAT_BANDS_SIZES, "512x8", vs_condmat_prepare},
+    {"condmat.hetero.chern.f32",
+     "fastest passing of Accelerate $NEWLAPACK cheevd_ + 10-core GCD and "
+     "zero-malloc 10-core GCD Fukui-Hatsugai Chern",
+     "bm_gpu_condmat_chern_f32 (HETERO Metal + 10-core CPU Chern sweeps)",
+     CONDMAT_CHERN_SIZES, "16x16", vs_condmat_prepare},
+    {"gpu.condmat.kpm.f32",
+     "fastest passing of Apple MPSGraph (exL1/exL0/L1/L0 + .ev), Accelerate "
+     "vDSP + 10-core GCD, and zero-malloc 10-core GCD KPM DOS",
+     "bm_gpu_condmat_kpm_f32 (single-CB double-step Metal KPM Chebyshev DOS)",
+     CONDMAT_KPM_SIZES, "4096x32x4", vs_condmat_prepare},
+    {"condmat.hetero.negf.f32",
+     "fastest passing of Accelerate $NEWLAPACK cgesv_ + 10-core GCD and "
+     "zero-malloc 10-core GCD Sancho-Rubio + RGF NEGF",
+     "bm_gpu_condmat_negf_f32 (HETERO df2-SR Metal + 10-core CPU NEGF)",
+     CONDMAT_NEGF_SIZES, "128x4x8", vs_condmat_prepare},
+    {"condmat.hetero.phonon.f32",
+     "fastest passing of Accelerate $NEWLAPACK cheevd_ + 10-core GCD and "
+     "zero-malloc 10-core GCD harmonic phonon dynamics",
+     "bm_gpu_condmat_phonon_f32 (HETERO Metal + 10-core CPU phonon + thermo)",
+     CONDMAT_PHONON_SIZES, "512x6", vs_condmat_prepare},
+    {"condmat.hetero.bdg.f32",
+     "fastest passing of Accelerate $NEWLAPACK ssyevd_ + 10-core GCD and "
+     "zero-malloc 10-core GCD self-consistent BdG",
+     "bm_gpu_condmat_bdg_f32 (HETERO Metal + 10-core CPU BdG + DIIS)",
+     CONDMAT_BDG_SIZES, "32x8x16", vs_condmat_prepare},
 };
 
 #define CASE_COUNT (sizeof cases / sizeof cases[0])

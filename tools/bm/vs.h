@@ -1271,4 +1271,16 @@ bm_status vs_hydro_prepare(const vs_request *request, vs_pair *pair,
 // ($NEWLAPACK cheevd_, vForce, vDSP FFT/vector), and zero-malloc 10-core GCD.
 bm_status vs_photonics_prepare(const vs_request *request, vs_pair *pair,
                                char *message, size_t message_size);
+
+// Whole-machine baremetal computational condensed matter physics cases
+// (HETERO batched tight-binding Bloch bands + Hellmann-Feynman velocities,
+// HETERO batched Fukui-Hatsugai Berry curvature + Chern phase sweeps,
+// single-CB GPU KPM Chebyshev moments + DOS, HETERO batched Sancho-Rubio +
+// RGF Landauer-Buttiker NEGF quantum transport, HETERO batched harmonic
+// lattice phonon dispersion + Bose-Einstein thermodynamics, and HETERO
+// batched self-consistent BdG superconductivity + BCS gap sweeps) raced head
+// to head against Apple MPSGraph (exL1/exL0/L1/L0 + .ev), Accelerate
+// ($NEWLAPACK cheevd_/cgesv_/ssyevd_, vDSP), and zero-malloc 10-core GCD.
+bm_status vs_condmat_prepare(const vs_request *request, vs_pair *pair,
+                             char *message, size_t message_size);
 #endif
