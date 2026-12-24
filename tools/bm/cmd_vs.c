@@ -797,6 +797,12 @@ typedef struct vs_case {
 #define GAME_CE_SIZES "1024x16x128 2048x16x128 1024x24x128 2048x24x128"
 #define GAME_REPLICATOR_SIZES "2048x16x128 4096x16x128 2048x32x128 4096x32x128"
 #define GAME_SHAPLEY_SIZES "64x14 128x14 64x16 128x16"
+#define ULTRASOUND_DAS_SIZES "256x128x128 512x128x128 512x256x128 512x256x192"
+#define ULTRASOUND_CPWC_SIZES "256x128x11 256x256x11 512x128x15 512x256x15"
+#define ULTRASOUND_STOLT_SIZES "8x256x128 16x256x128 8x512x256 16x512x256"
+#define ULTRASOUND_WV_SIZES "128x128 256x128 256x256 512x128"
+#define ULTRASOUND_DOPPLER_SIZES "65536x16 131072x16 131072x32 262144x32"
+#define ULTRASOUND_PAT_SIZES "128x128 256x128 256x256 512x256"
 
 // One line per case. A case on another device brings its own prepare.
 static const vs_case cases[] = {
@@ -4996,6 +5002,39 @@ static const vs_case cases[] = {
      "10-core GCD log-conformation constitutive ODEs",
      "bm_gpu_polymer_constitutive_f32 (HETERO Metal + 10-core CPU Log-Conf)",
      "8192x128 16384x128 32768x128 32768x256", "1024x32", vs_polymer_prepare},
+    // Medical ultrasound and photoacoustic imaging raced against Apple
+    // MPSGraph (exL1/exL0/L1/L0 + .ev), Accelerate vForce / vDSP on 10 GCD
+    // workers, and zero-malloc 10-core GCD.
+    {"ultrasound.hetero.das.f32",
+     "fastest passing of Apple MPSGraph (exL1/exL0/L1/L0 + .ev), Accelerate "
+     "vForce + 10-core GCD, and zero-malloc 10-core GCD delay-and-sum",
+     "bm_gpu_ultrasound_das_f32 (HETERO Metal + 10-core NEON DAS + CF)",
+     ULTRASOUND_DAS_SIZES, "64x64x64", vs_ultrasound_prepare},
+    {"ultrasound.hetero.cpwc.f32",
+     "fastest passing of Apple MPSGraph (exL1/exL0/L1/L0 + .ev), Accelerate "
+     "vForce + 10-core GCD, and zero-malloc 10-core GCD plane-wave compounding",
+     "bm_gpu_ultrasound_cpwc_f32 (HETERO Metal + 10-core NEON compounding)",
+     ULTRASOUND_CPWC_SIZES, "64x64x5", vs_ultrasound_prepare},
+    {"gpu.ultrasound.stolt.f32",
+     "fastest passing of Apple MPSGraph (exL1/exL0/L1/L0 + .ev), Accelerate "
+     "vDSP FFT + 10-core GCD, and zero-malloc 10-core GCD Stolt migration",
+     "bm_gpu_ultrasound_stolt_f32 (single-CB threadgroup FFT + remap)",
+     ULTRASOUND_STOLT_SIZES, "4x128x64", vs_ultrasound_prepare},
+    {"gpu.ultrasound.westervelt.f32",
+     "fastest passing of Apple MPSGraph (exL1/exL0/L1/L0 + .ev), Accelerate "
+     "vDSP + 10-core GCD, and zero-malloc 10-core GCD Westervelt leapfrog",
+     "bm_gpu_ultrasound_westervelt_f32 (single-CB fourth-order leapfrog)",
+     ULTRASOUND_WV_SIZES, "64x32", vs_ultrasound_prepare},
+    {"ultrasound.hetero.doppler.f32",
+     "fastest passing of Apple MPSGraph (exL1/exL0/L1/L0 + .ev), Accelerate "
+     "vDSP + 10-core GCD, and zero-malloc 10-core GCD Kasai Doppler",
+     "bm_gpu_ultrasound_doppler_f32 (HETERO Metal + 10-core NEON Kasai)",
+     ULTRASOUND_DOPPLER_SIZES, "8192x16", vs_ultrasound_prepare},
+    {"ultrasound.hetero.pat.f32",
+     "fastest passing of Apple MPSGraph (exL1/exL0/L1/L0 + .ev), Accelerate "
+     "vForce + 10-core GCD, and zero-malloc 10-core GCD back-projection",
+     "bm_gpu_ultrasound_pat_f32 (HETERO Metal + 10-core NEON UBP)",
+     ULTRASOUND_PAT_SIZES, "64x64", vs_ultrasound_prepare},
 };
 
 #define CASE_COUNT (sizeof cases / sizeof cases[0])

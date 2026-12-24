@@ -1345,4 +1345,12 @@ bm_status vs_xray_prepare(const vs_request *request, vs_pair *pair,
 // and zero-malloc 10-core GCD.
 bm_status vs_polymer_prepare(const vs_request *request, vs_pair *pair,
                              char *message, size_t message_size);
+
+// Medical ultrasound and photoacoustic imaging: delay-and-sum with coherence
+// factor, plane-wave compounding, Stolt f-k migration, Westervelt propagation,
+// Kasai Doppler and universal back-projection, raced against Apple MPSGraph
+// (exL1/exL0/L1/L0 + .ev), Accelerate (vForce / vDSP) on 10 GCD workers, and
+// zero-malloc 10-core GCD.
+bm_status vs_ultrasound_prepare(const vs_request *request, vs_pair *pair,
+                                char *message, size_t message_size);
 #endif
