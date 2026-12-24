@@ -138,5 +138,6 @@
 #include <baremetal/xray.h>
 #include <baremetal/polymer.h>
 #include <baremetal/ultrasound.h>
+#include <baremetal/lidar.h>
 
 #endif
