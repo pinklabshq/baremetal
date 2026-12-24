@@ -1998,6 +1998,183 @@ static void test_hw_tsan(id<MTLDevice> dev, id<MTLCommandQueue> q)
     bm_gpu_condmat_free(ctx);
 }
 
+static void test_cpu_audit_hardening(void)
+{
+    // 1. Phonon extreme x = hbar * omega / (k_B * T) >= 750: zero-point energy finite, S = C_V = 0
+    {
+        float qpts[3] = {1.5707963f, 0.0f, 0.0f};
+        float rvecs[9] = {0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, -1.0f, 0.0f, 0.0f};
+        float fc[3] = {2.0f, -1.0f, -1.0f};
+        float masses[1] = {1e-20f};
+        float temps[1] = {1e-15f};
+        float om[1] = {0.0f}, th[4] = {0.0f};
+        bm_condmat_phonon_params par = bm_condmat_phonon_params_default(1u, 1u, 1u, 3u, 1u);
+        par.hbar = 1e10f;
+        par.k_b = 1.0f;
+        CHECK(bm_cpu_condmat_phonon_f32(qpts, rvecs, fc, masses, temps, om, NULL, th, &par, NULL) == BM_OK);
+        CHECK(isfinite(om[0]) && om[0] > 0.0f);
+        CHECK(isfinite(th[0]) && th[0] > 0.0f);
+        CHECK(th[1] == 0.0f && th[2] == 0.0f);
+        CHECK(fabsf(th[3] - th[0]) <= 1e-6f * th[0]);
+    }
+
+    // 2. KPM huge e_scale > FLT_MAX / pi does not spuriously overflow DOS/Kubo denom
+    {
+        uint32_t rp[3] = {0u, 1u, 2u}, ci[2] = {1u, 0u};
+        float vals[2] = {-1e37f, -1e37f};
+        float en[2] = {0.0f, 5e36f};
+        float mom[8] = {0.0f}, dos[2] = {0.0f};
+        bm_condmat_kpm_params par =
+            bm_condmat_kpm_params_default(2u, 2u, 8u, 4u, 2u, 2.0e38f, 0.0f, 19199ull);
+        CHECK(bm_cpu_condmat_kpm_f32(rp, ci, vals, NULL, en, mom, dos, NULL, &par, NULL) == BM_OK);
+        CHECK(isfinite(dos[0]) && isfinite(dos[1]) && dos[0] >= 0.0f);
+    }
+
+    // 3. BdG overflowing evals_out / metrics_out returns BM_ERR_NONFINITE
+    {
+        float h0[16];
+        memset(h0, 0, sizeof h0);
+        for (int i = 0; i < 4; i++) h0[i * 4 + i] = 3.0e38f;
+        float sw[4] = {0.0f, 0.0f, -3.0e38f, 0.0f};
+        float dout[4] = {0.0f}, ev[8] = {0.0f}, met[4] = {0.0f};
+        bm_condmat_bdg_params par = bm_condmat_bdg_params_default(1u, 4u, 2u);
+        CHECK(bm_cpu_condmat_bdg_f32(h0, sw, NULL, NULL, dout, ev, NULL, met, &par, NULL) == BM_ERR_NONFINITE);
+    }
+}
+
+static void test_hw_audit_hardening(id<MTLDevice> dev, id<MTLCommandQueue> q)
+{
+    bm_gpu_condmat *ctx_gpu = NULL, *ctx_het = NULL;
+    char msg[256] = "";
+    CHECK(bm_gpu_condmat_create((__bridge void *)dev, (__bridge void *)q,
+                                BM_CONDMAT_GPU, &ctx_gpu, msg, sizeof msg) == BM_OK);
+    CHECK(bm_gpu_condmat_create((__bridge void *)dev, (__bridge void *)q,
+                                BM_CONDMAT_HETERO, &ctx_het, msg, sizeof msg) == BM_OK);
+    if (!ctx_gpu || !ctx_het) return;
+
+    // 1. Phonon extreme x = hbar * omega / (k_B * T) == +Inf in FP32 with finite hbar*omega:
+    //    must match CPU (finite zero-point F=U=0.5*hbar*w, S=C_V=0) instead of Inf*0 = NaN!
+    {
+        id<MTLBuffer> bq = alloc_shared(dev, 3u * sizeof(float));
+        id<MTLBuffer> br = alloc_shared(dev, 9u * sizeof(float));
+        id<MTLBuffer> bf = alloc_shared(dev, 3u * sizeof(float));
+        id<MTLBuffer> bm = alloc_shared(dev, sizeof(float));
+        id<MTLBuffer> bt = alloc_shared(dev, sizeof(float));
+        id<MTLBuffer> bo = alloc_shared(dev, sizeof(float));
+        id<MTLBuffer> bth = alloc_shared(dev, 4u * sizeof(float));
+        float qv[3] = {1.5707963f, 0.0f, 0.0f};
+        float rv[9] = {0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, -1.0f, 0.0f, 0.0f};
+        float fv[3] = {2.0f, -1.0f, -1.0f};
+        memcpy(bq.contents, qv, sizeof qv);
+        memcpy(br.contents, rv, sizeof rv);
+        memcpy(bf.contents, fv, sizeof fv);
+        ((float *)bm.contents)[0] = 1e-20f;
+        ((float *)bt.contents)[0] = 1e-15f;
+        bm_condmat_phonon_params par = bm_condmat_phonon_params_default(1u, 1u, 1u, 3u, 1u);
+        par.hbar = 1e10f;
+        par.k_b = 1.0f;
+        CHECK(bm_gpu_condmat_phonon_f32(ctx_gpu, mbuf(bq, 0), mbuf(br, 0), mbuf(bf, 0),
+                                        mbuf(bm, 0), mbuf(bt, 0), mbuf(bo, 0), mnull(),
+                                        mbuf(bth, 0), &par, NULL) == BM_OK);
+        const float *th = (const float *)bth.contents;
+        CHECK(isfinite(th[0]) && th[0] > 0.0f);
+        CHECK(th[1] == 0.0f && th[2] == 0.0f);
+        CHECK(fabsf(th[3] - th[0]) <= 1e-5f * th[0]);
+    }
+
+    // 2. Chern overflowing H(k) on GPU must return BM_ERR_NONFINITE (never swallow NaN into 0.0)
+    {
+        id<MTLBuffer> br = alloc_shared(dev, 4u * sizeof(float));
+        id<MTLBuffer> bh = alloc_shared(dev, 2u * 4u * 2u * sizeof(float));
+        id<MTLBuffer> bo = alloc_shared(dev, sizeof(float));
+        float rv[4] = {0.0f, 0.0f, 1.0f, 0.0f};
+        memcpy(br.contents, rv, sizeof rv);
+        float *hr = (float *)bh.contents;
+        memset(hr, 0, 16u * sizeof(float));
+        // Both R=0 and R=(1,0) have diagonal +3e38 => sum at k=0 overflows +Inf!
+        hr[0] = 3.0e38f; hr[6] = -3.0e38f;
+        hr[8] = 3.0e38f; hr[14] = -3.0e38f;
+        bm_condmat_chern_params par = bm_condmat_chern_params_default(1u, 4u, 4u, 2u, 2u, 1u);
+        CHECK(bm_gpu_condmat_chern_f32(ctx_gpu, mbuf(br, 0), mbuf(bh, 0), mnull(),
+                                       mbuf(bo, 0), mnull(), mnull(), &par, NULL) == BM_ERR_NONFINITE);
+    }
+
+    // 3. KPM overflowing moments (want_stats == 0) must return BM_ERR_NONFINITE,
+    //    and huge valid e_scale > FLT_MAX / pi must succeed finitely!
+    {
+        id<MTLBuffer> brp = alloc_shared(dev, 3u * sizeof(uint32_t));
+        id<MTLBuffer> bci = alloc_shared(dev, 2u * sizeof(uint32_t));
+        id<MTLBuffer> bva = alloc_shared(dev, 2u * sizeof(float));
+        id<MTLBuffer> ben = alloc_shared(dev, 2u * sizeof(float));
+        id<MTLBuffer> bmo = alloc_shared(dev, 8u * sizeof(float));
+        id<MTLBuffer> bdo = alloc_shared(dev, 2u * sizeof(float));
+        uint32_t rp[3] = {0u, 1u, 2u}, ci[2] = {1u, 0u};
+        memcpy(brp.contents, rp, sizeof rp);
+        memcpy(bci.contents, ci, sizeof ci);
+        ((float *)bva.contents)[0] = -1e37f;
+        ((float *)bva.contents)[1] = -1e37f;
+        ((float *)ben.contents)[0] = 0.0f;
+        ((float *)ben.contents)[1] = 5e36f;
+        bm_condmat_kpm_params par =
+            bm_condmat_kpm_params_default(2u, 2u, 8u, 4u, 2u, 2.0e38f, 0.0f, 19199ull);
+        CHECK(bm_gpu_condmat_kpm_f32(ctx_gpu, mbuf(brp, 0), mbuf(bci, 0), mbuf(bva, 0),
+                                     mnull(), mbuf(ben, 0), mbuf(bmo, 0), mbuf(bdo, 0),
+                                     mnull(), &par, NULL) == BM_OK);
+        const float *dos = (const float *)bdo.contents;
+        CHECK(isfinite(dos[0]) && isfinite(dos[1]) && dos[0] >= 0.0f);
+
+        // Overflow Chebyshev recurrence via huge vals / small e_scale -> BM_ERR_NONFINITE
+        ((float *)bva.contents)[0] = 1e30f;
+        ((float *)bva.contents)[1] = 1e30f;
+        bm_condmat_kpm_params povf =
+            bm_condmat_kpm_params_default(2u, 2u, 8u, 4u, 0u, 1.0f, 0.0f, 19199ull);
+        CHECK(bm_gpu_condmat_kpm_f32(ctx_gpu, mbuf(brp, 0), mbuf(bci, 0), mbuf(bva, 0),
+                                     mnull(), mnull(), mbuf(bmo, 0), mnull(),
+                                     mnull(), &povf, NULL) == BM_ERR_NONFINITE);
+    }
+
+    // 4. BdG large-scale finite H0 (~1e38) does not overflow tred2 scale or return false conv on NaN
+    {
+        id<MTLBuffer> bh0 = alloc_shared(dev, 16u * sizeof(float));
+        id<MTLBuffer> bsw = alloc_shared(dev, 4u * sizeof(float));
+        id<MTLBuffer> bdo = alloc_shared(dev, 4u * sizeof(float));
+        id<MTLBuffer> bev = alloc_shared(dev, 8u * sizeof(float));
+        id<MTLBuffer> bme = alloc_shared(dev, 4u * sizeof(float));
+        float *h0 = (float *)bh0.contents;
+        memset(h0, 0, 16u * sizeof(float));
+        for (int i = 0; i < 4; i++) h0[i * 4 + i] = 3.0e38f;
+        float sw[4] = {0.0f, 0.0f, -3.0e38f, 0.0f};
+        memcpy(bsw.contents, sw, sizeof sw);
+        bm_condmat_bdg_params par = bm_condmat_bdg_params_default(1u, 4u, 2u);
+        CHECK(bm_gpu_condmat_bdg_f32(ctx_gpu, mbuf(bh0, 0), mbuf(bsw, 0), mnull(), mnull(),
+                                     mbuf(bdo, 0), mbuf(bev, 0), mnull(), mbuf(bme, 0),
+                                     &par, NULL) == BM_ERR_NONFINITE);
+    }
+
+    // 5. Bands m=2 extreme scale (+/- 2e38) does not overflow 0.5*(a+b) / 0.5*(a-b)
+    {
+        id<MTLBuffer> bk = alloc_shared(dev, 3u * sizeof(float));
+        id<MTLBuffer> br = alloc_shared(dev, 3u * sizeof(float));
+        id<MTLBuffer> bh = alloc_shared(dev, 8u * sizeof(float));
+        id<MTLBuffer> be = alloc_shared(dev, 2u * sizeof(float));
+        memset(bk.contents, 0, 3u * sizeof(float));
+        memset(br.contents, 0, 3u * sizeof(float));
+        float *hr = (float *)bh.contents;
+        memset(hr, 0, 8u * sizeof(float));
+        hr[0] = 2.0e38f;
+        hr[6] = -2.0e38f;
+        bm_condmat_bands_params par = bm_condmat_bands_params_default(1u, 2u, 1u);
+        CHECK(bm_gpu_condmat_bands_f32(ctx_gpu, mbuf(bk, 0), mbuf(br, 0), mbuf(bh, 0),
+                                       mbuf(be, 0), mnull(), mnull(), &par, NULL) == BM_OK);
+        const float *ev = (const float *)be.contents;
+        CHECK(isfinite(ev[0]) && isfinite(ev[1]));
+        CHECK(fabsf(ev[0] + 2.0e38f) < 1e33f && fabsf(ev[1] - 2.0e38f) < 1e33f);
+    }
+
+    bm_gpu_condmat_free(ctx_gpu);
+    bm_gpu_condmat_free(ctx_het);
+}
+
 int main(int argc, char **argv)
 {
     @autoreleasepool {
@@ -2011,6 +2188,7 @@ int main(int argc, char **argv)
             test_phonon_physics();
             test_bdg_physics();
             test_cpu_tsan();
+            test_cpu_audit_hardening();
         } else {
             id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
             if (dev == nil) {
@@ -2025,6 +2203,7 @@ int main(int argc, char **argv)
                 test_hw_encode_single_cb(dev, q);
                 test_hw_hetero_splits(dev, q);
                 test_hw_tsan(dev, q);
+                test_hw_audit_hardening(dev, q);
             }
         }
         if (g_failures > 0) {

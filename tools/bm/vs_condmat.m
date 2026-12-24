@@ -3264,13 +3264,17 @@ bm_status vs_condmat_prepare(const vs_request *request, vs_pair *pair,
         }
         s->best_cand = cands[best_idx];
         st = cvs_run_base_once(s, s->best_cand);
-        if (st != BM_OK) { cvs_release(s); return st; }
+        if (st != BM_OK) {
+            snprintf(message, message_size, "best base candidate failed: %s",
+                     bm_status_str(st));
+            cvs_release(s); return st;
+        }
         if (request->corrupt == VS_BASE) cvs_corrupt_side(s, VS_BASE);
         pair->check_pass[VS_BASE] = cvs_verify_side(
             s, VS_BASE, pair->check[VS_BASE], sizeof pair->check[VS_BASE]);
 
-        // Honest 4-call prepare settle (covers HETERO EMA calibration & Metal warm)
-        for (int w = 0; w < 4; w++) (void)cvs_run_ours_once(s);
+        // Honest 3-call settle after verify (4 total calls <= 4 cap for --cold)
+        for (int w = 0; w < 3; w++) (void)cvs_run_ours_once(s);
 
         pair->state = s;
         pair->sample = cvs_sample;

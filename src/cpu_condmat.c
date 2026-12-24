@@ -3141,7 +3141,9 @@ static void negf_worker(void *raw, uint32_t pid, uint32_t nparts)
                     im_tr += gl_cur_i[(size_t)i * w + i];
                 }
                 double ld = -im_tr / CM_PI;
-                job->ldos[(size_t)e * nl + (nl - 1u)] = (float)ld;
+                float ldf = (float)ld;
+                if (!isfinite(ldf)) st.st |= CM_ST_NONFINITE;
+                job->ldos[(size_t)e * nl + (nl - 1u)] = ldf;
                 ldos_sum += ld;
             }
             for (int ll = (int)nl - 2; ll >= 0; ll--) {
@@ -3168,7 +3170,9 @@ static void negf_worker(void *raw, uint32_t pid, uint32_t nparts)
                         im_tr += gl_cur_i[(size_t)i * w + i];
                     }
                     double ld = -im_tr / CM_PI;
-                    job->ldos[(size_t)e * nl + l] = (float)ld;
+                    float ldf = (float)ld;
+                    if (!isfinite(ldf)) st.st |= CM_ST_NONFINITE;
+                    job->ldos[(size_t)e * nl + l] = ldf;
                     ldos_sum += ld;
                 }
             }
@@ -3382,7 +3386,12 @@ static inline void bose_einstein_mode_d(double w, double hbar, double kb,
     double kbt = kb * temp;
     double x = hw / kbt;
     double f_m, s_m, cv_m, u_m;
-    if (x >= 40.0) {
+    if (x >= 750.0) {
+        f_m = 0.5 * hw;
+        s_m = 0.0;
+        cv_m = 0.0;
+        u_m = 0.5 * hw;
+    } else if (x >= 40.0) {
         double ex = exp(-x);
         f_m = 0.5 * hw - kbt * ex;
         s_m = kb * (x * ex + ex);
@@ -4092,19 +4101,28 @@ static void bdg_worker(void *raw, uint32_t pid, uint32_t nparts)
         mean_abs /= (double)ns;
         if (job->evals_out != NULL) {
             float *eo = job->evals_out + (size_t)s * m;
-            for (uint32_t n = 0u; n < m; n++) eo[n] = (float)evals[n];
+            for (uint32_t n = 0u; n < m; n++) {
+                float evf = (float)evals[n];
+                if (!isfinite(evf)) st.st |= CM_ST_NONFINITE;
+                eo[n] = evf;
+            }
         }
         if (job->evecs_out != NULL) {
             float *vo = job->evecs_out + (size_t)s * m * m;
             // qt_nambu is already eigenstate-major [eigenstate n, comp row]!
             for (size_t idx = 0u; idx < (size_t)m * m; idx++) {
-                vo[idx] = (float)qt_nambu[idx];
+                float vof = (float)qt_nambu[idx];
+                if (!isfinite(vof)) st.st |= CM_ST_NONFINITE;
+                vo[idx] = vof;
             }
         }
         if (job->metrics_out != NULL) {
             float *mo = job->metrics_out + (size_t)s * 4u;
-            mo[0] = (float)mean_abs;
-            mo[1] = (float)res_inf;
+            float m0 = (float)mean_abs;
+            float m1 = (float)res_inf;
+            if (!isfinite(m0) || !isfinite(m1)) st.st |= CM_ST_NONFINITE;
+            mo[0] = m0;
+            mo[1] = m1;
             mo[2] = (float)it_used;
             mo[3] = conv ? 1.0f : 0.0f;
         }
