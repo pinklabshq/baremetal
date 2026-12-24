@@ -1313,4 +1313,13 @@ bm_status vs_fracture_prepare(const vs_request *request, vs_pair *pair,
 // vDSP / cblas), and zero-malloc 10-core GCD.
 bm_status vs_cosmo_prepare(const vs_request *request, vs_pair *pair,
                            char *message, size_t message_size);
+
+// Whole-machine baremetal computational game theory, zero-sum OMWU/RM+ saddle
+// point, extensive-form CFR+/DCFR, general-sum bimatrix logit QRE continuation,
+// Correlated Equilibrium PDHG, evolutionary replicator-mutator ODE, and exact
+// hypercube Shapley & Banzhaf power index cases raced head to head against
+// Apple MPSGraph (exL1/exL0/L1/L0 + .ev), Accelerate (vForce / vDSP /
+// $NEWLAPACK sgesv_), and zero-malloc 10-core GCD baselines.
+bm_status vs_game_prepare(const vs_request *request, vs_pair *pair,
+                          char *message, size_t message_size);
 #endif

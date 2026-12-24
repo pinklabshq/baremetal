@@ -791,6 +791,12 @@ typedef struct vs_case {
 #define COSMO_LENSING_SIZES "262144x8 524288x8 524288x16 1048576x16"
 #define COSMO_PK_CL_SIZES "1024x256x64 2048x256x64 2048x512x128 4096x512x128"
 #define COSMO_STELLAR_SIZES "4096x256 8192x256 8192x512 16384x512"
+#define GAME_ZEROSUM_SIZES "1024x16x128 2048x16x128 1024x32x128 2048x32x128"
+#define GAME_CFR_SIZES "1024x64x128 2048x64x128 2048x128x128 4096x128x128"
+#define GAME_QRE_SIZES "1024x16x32 2048x16x32 1024x32x32 2048x32x32"
+#define GAME_CE_SIZES "1024x16x128 2048x16x128 1024x24x128 2048x24x128"
+#define GAME_REPLICATOR_SIZES "2048x16x128 4096x16x128 2048x32x128 4096x32x128"
+#define GAME_SHAPLEY_SIZES "64x14 128x14 64x16 128x16"
 
 // One line per case. A case on another device brings its own prepare.
 static const vs_case cases[] = {
@@ -4877,6 +4883,42 @@ static const vs_case cases[] = {
      "10-core GCD polytrope RK4 & gray atmospheres",
      "bm_gpu_cosmo_stellar_f32 (HETERO Metal + 10-core CPU stellar + atmo)",
      COSMO_STELLAR_SIZES, "512x64", vs_cosmo_prepare},
+    // Whole-machine baremetal computational game theory, zero-sum OMWU/RM+,
+    // extensive-form CFR+/DCFR, general-sum bimatrix logit QRE continuation,
+    // Correlated Equilibrium PDHG, evolutionary replicator-mutator dynamics,
+    // and exact hypercube Shapley & Banzhaf power index cases raced against
+    // Apple MPSGraph (exL1/exL0/L1/L0 + .ev), Accelerate (vForce / vDSP /
+    // $NEWLAPACK sgesv_), and zero-malloc 10-core GCD baselines.
+    {"game.hetero.zerosum.f32",
+     "fastest passing of Apple MPSGraph (exL1/exL0/L1/L0 + .ev), Accelerate "
+     "vForce/vDSP + 10-core GCD, and zero-malloc 10-core GCD zero-sum OMWU",
+     "bm_gpu_game_zerosum_f32 (HETERO Metal + 10-core NEON OMWU)",
+     GAME_ZEROSUM_SIZES, "128x16x32", vs_game_prepare},
+    {"game.hetero.cfr.f32",
+     "fastest passing of Accelerate vForce/vDSP + 10-core GCD and zero-malloc "
+     "10-core GCD extensive-form CFR+",
+     "bm_gpu_game_cfr_f32 (HETERO Metal + 10-core NEON SoA CFR+)",
+     GAME_CFR_SIZES, "128x32x32", vs_game_prepare},
+    {"game.hetero.qre.f32",
+     "fastest passing of Accelerate $NEWLAPACK sgesv_ + vForce + 10-core GCD "
+     "and zero-malloc 10-core GCD logit QRE continuation",
+     "bm_gpu_game_qre_f32 (HETERO Metal + 10-core NEON Schur-Newton QRE)",
+     GAME_QRE_SIZES, "128x8x16", vs_game_prepare},
+    {"game.hetero.ce.f32",
+     "fastest passing of Apple MPSGraph (exL1/exL0/L1/L0 + .ev), Accelerate "
+     "vDSP + 10-core GCD, and zero-malloc 10-core GCD CE PDHG",
+     "bm_gpu_game_ce_f32 (HETERO Metal TG-SRAM + 10-core NEON CE PDHG)",
+     GAME_CE_SIZES, "128x8x32", vs_game_prepare},
+    {"game.hetero.replicator.f32",
+     "fastest passing of Apple MPSGraph (exL1/exL0/L1/L0 + .ev), Accelerate "
+     "vForce + 10-core GCD, and zero-malloc 10-core GCD replicator-mutator RK4",
+     "bm_gpu_game_replicator_f32 (HETERO Metal + 10-core NEON log-simplex RK4)",
+     GAME_REPLICATOR_SIZES, "256x8x32", vs_game_prepare},
+    {"game.hetero.shapley.f32",
+     "fastest passing of Accelerate vDSP + 10-core GCD and zero-malloc "
+     "10-core GCD exact hypercube Shapley + Banzhaf",
+     "bm_gpu_game_shapley_f32 (HETERO Metal 5-bit + 10-core NEON 4-bit)",
+     GAME_SHAPLEY_SIZES, "16x10", vs_game_prepare},
 };
 
 #define CASE_COUNT (sizeof cases / sizeof cases[0])
