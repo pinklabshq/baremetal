@@ -349,7 +349,7 @@ if(NOT CMAKE_C_FLAGS MATCHES "-fsanitize" AND NOT BM_SANITIZE)
             $<TARGET_FILE:test_geodyn> $<TARGET_FILE:test_mech>
             $<TARGET_FILE:test_mag> $<TARGET_FILE:test_hydro>
             $<TARGET_FILE:test_photonics> $<TARGET_FILE:test_condmat>
-            $<TARGET_FILE:test_combust>)
+            $<TARGET_FILE:test_combust> $<TARGET_FILE:test_fracture>)
   set_tests_properties(sme_streaming_only PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 # The listings under tests/sme say the check itself works: it must reject SVE
@@ -3095,3 +3095,11 @@ target_link_libraries(test_combust PRIVATE
   "-framework Foundation")
 add_test(NAME combust_hw COMMAND test_combust hw)
 set_tests_properties(combust_hw PROPERTIES LABELS hw TIMEOUT 600)
+bm_add_test(test_fracture SOURCES test_fracture.m)
+target_compile_options(test_fracture PRIVATE
+  $<$<COMPILE_LANGUAGE:OBJC>:-fobjc-arc>)
+target_link_libraries(test_fracture PRIVATE
+  "-framework Metal"
+  "-framework Foundation")
+add_test(NAME fracture_hw COMMAND test_fracture hw)
+set_tests_properties(fracture_hw PROPERTIES LABELS hw TIMEOUT 600)
