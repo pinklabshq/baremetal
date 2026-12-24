@@ -89,13 +89,13 @@ static inline bm_status flags_to_status(uint32_t f)
 
 static inline int valid_pos_f32(float x)
 {
-    return isfinite(x) && x > 0.0f && isfinite(1.0f / x);
+    return isfinite(x) && x >= 1.17549435e-38f && isfinite(1.0f / x);
 }
 
 static inline int valid_pos_prod_f32(float a, float b)
 {
     float p = a * b;
-    return isfinite(p) && p > 0.0f && isfinite(1.0f / p);
+    return isfinite(p) && p >= 1.17549435e-38f && isfinite(1.0f / p);
 }
 
 static inline int is_pow2_u32(uint32_t x)
@@ -710,7 +710,7 @@ static void tmm_worker(void *ctx, uint32_t idx)
             double k_vac = (2.0 * M_PI) / (double)lam;
             float n0_2 = n0 * n0;
             if (!valid_pos_f32((float)k_vac) || !isfinite(n0_2) ||
-                !(n0_2 > 0.0f) || !isfinite(1.0f / n0_2)) {
+                !(n0_2 >= 1.17549435e-38f) || !isfinite(1.0f / n0_2)) {
                 local_st |= PH_ST_RANGE;
             }
         }
@@ -724,7 +724,7 @@ static void tmm_worker(void *ctx, uint32_t idx)
                     float nl = nk[l * 2u], kl = nk[l * 2u + 1u];
                     float m2 = nl * nl + kl * kl;
                     if (!valid_pos_f32(nl) || kl < 0.0f || !isfinite(m2) ||
-                        !(m2 > 0.0f) || !isfinite(1.0f / m2)) {
+                        !(m2 >= 1.17549435e-38f) || !isfinite(1.0f / m2)) {
                         local_st |= PH_ST_RANGE;
                     }
                 }
@@ -818,6 +818,10 @@ static void tmm_worker(void *ctx, uint32_t idx)
                 // Phase factor p = exp(i * k_vac * nz_cur * dj)
                 // Im(nz_cur) >= 0 => |p| = exp(-k_vac * Im(nz_cur) * dj) <= 1
                 double ph_re = k_vac * nz_cur.re * dj;
+                if (!isfinite((float)ph_re)) {
+                    st_or_atomic(&j->st, PH_ST_NONFINITE);
+                    return;
+                }
                 double ph_im = k_vac * nz_cur.im * dj;
                 double att = ph_im > 700.0 ? 0.0 : exp(-ph_im);
                 c64 pj = c_make(att * cos(ph_re), att * sin(ph_re));
@@ -957,7 +961,7 @@ PHOTONICS_HIDDEN bm_status bm_photonics_cpu_tmm_range(
                 float nl = layer_nk_in[l * 2u], kl = layer_nk_in[l * 2u + 1u];
                 float m2 = nl * nl + kl * kl;
                 if (!valid_pos_f32(nl) || kl < 0.0f || !isfinite(m2) ||
-                    !(m2 > 0.0f) || !isfinite(1.0f / m2)) {
+                    !(m2 >= 1.17549435e-38f) || !isfinite(1.0f / m2)) {
                     sh_st |= PH_ST_RANGE;
                 }
             }
@@ -1273,7 +1277,7 @@ bm_status bm_cpu_photonics_mode_f32(
     for (size_t i = 0u; i < nn; i++) {
         float nv = n_in[i];
         float n2 = nv * nv;
-        if (!valid_pos_f32(nv) || !isfinite(n2) || !(n2 > 0.0f) ||
+        if (!valid_pos_f32(nv) || !isfinite(n2) || !(n2 >= 1.17549435e-38f) ||
             !isfinite(1.0f / n2)) {
             return BM_ERR_RANGE;
         }
@@ -1679,12 +1683,30 @@ bm_status bm_cpu_photonics_mode_f32(
         double rel = sqrt(aq2) > 1e-30 ? sqrt(r2) / sqrt(aq2) : sqrt(r2);
         if (rel > max_rel_res) max_rel_res = rel;
 
-        neff_out[m] = (float)neff;
+        float f_neff = (float)neff;
+        if (!isfinite(f_neff)) {
+            free(eps); free(n_arr); free(pml_d); free(inv_md);
+            free(Q); free(AQ); free(W); free(AW);
+            free(pcg_r); free(pcg_z); free(pcg_p); free(pcg_mp);
+            free(Q_new); free(AQ_new);
+            return BM_ERR_NONFINITE;
+        }
+        neff_out[m] = f_neff;
         if (metrics_out != NULL) {
-            metrics_out[m * 4u + 0u] = (float)beta2;
-            metrics_out[m * 4u + 1u] = (float)gamma;
-            metrics_out[m * 4u + 2u] = (float)a_eff;
-            metrics_out[m * 4u + 3u] = (float)rel;
+            float f_b2 = (float)beta2, f_gm = (float)gamma;
+            float f_ae = (float)a_eff, f_rl = (float)rel;
+            if (!isfinite(f_b2) || !isfinite(f_gm) || !isfinite(f_ae) ||
+                !isfinite(f_rl)) {
+                free(eps); free(n_arr); free(pml_d); free(inv_md);
+                free(Q); free(AQ); free(W); free(AW);
+                free(pcg_r); free(pcg_z); free(pcg_p); free(pcg_mp);
+                free(Q_new); free(AQ_new);
+                return BM_ERR_NONFINITE;
+            }
+            metrics_out[m * 4u + 0u] = f_b2;
+            metrics_out[m * 4u + 1u] = f_gm;
+            metrics_out[m * 4u + 2u] = f_ae;
+            metrics_out[m * 4u + 3u] = f_rl;
         }
         if (info != NULL) {
             double v = (double)neff_out[m];
@@ -1762,8 +1784,8 @@ static void bpm_worker(void *ctx, uint32_t idx)
                 for (size_t i = 0u; i < per_b_n; i++) {
                     float nv = nb[i];
                     float n2 = nv * nv;
-                    if (!valid_pos_f32(nv) || !isfinite(n2) || !(n2 > 0.0f) ||
-                        !isfinite(1.0f / n2)) {
+                    if (!valid_pos_f32(nv) || !isfinite(n2) ||
+                        !(n2 >= 1.17549435e-38f) || !isfinite(1.0f / n2)) {
                         local_st |= PH_ST_RANGE;
                     }
                 }
@@ -1874,7 +1896,13 @@ static void bpm_worker(void *ctx, uint32_t idx)
             if (j->power_out != NULL) {
                 double pwr = 0.0;
                 for (uint32_t i = 0u; i < nx; i++) pwr += c_abs2(psi[i]);
-                j->power_out[(size_t)b * n_steps + s] = (float)(pwr * dx);
+                float fpwr = (float)(pwr * dx);
+                if (!isfinite(fpwr)) {
+                    free(psi); free(rhs); free(cp); free(pml_im);
+                    st_or_atomic(&j->st, PH_ST_NONFINITE);
+                    return;
+                }
+                j->power_out[(size_t)b * n_steps + s] = fpwr;
             }
         }
 
@@ -1912,11 +1940,19 @@ static void bpm_worker(void *ctx, uint32_t idx)
             double cx = sum_i > 1e-30 ? (sum_x / sum_i) : 0.0;
             double var = sum_i > 1e-30 ? (sum_x2 / sum_i - cx * cx) : 0.0;
             double rms_w = var > 0.0 ? sqrt(var) : 0.0;
+            float w0 = (float)pwr, w1 = (float)cx;
+            float w2 = (float)rms_w, w3 = (float)peak_i;
+            if (!isfinite(w0) || !isfinite(w1) || !isfinite(w2) ||
+                !isfinite(w3)) {
+                free(psi); free(rhs); free(cp); free(pml_im);
+                st_or_atomic(&j->st, PH_ST_NONFINITE);
+                return;
+            }
             float *wo = j->waist_out + (size_t)b * 4u;
-            wo[0] = (float)pwr;
-            wo[1] = (float)cx;
-            wo[2] = (float)rms_w;
-            wo[3] = (float)peak_i;
+            wo[0] = w0;
+            wo[1] = w1;
+            wo[2] = w2;
+            wo[3] = w3;
         }
     }
 
@@ -1959,8 +1995,8 @@ bm_status bm_cpu_photonics_bpm_f32(
             for (size_t i = 0u; i < n_elems; i++) {
                 float nv = n_in[i];
                 float n2 = nv * nv;
-                if (!valid_pos_f32(nv) || !isfinite(n2) || !(n2 > 0.0f) ||
-                    !isfinite(1.0f / n2)) {
+                if (!valid_pos_f32(nv) || !isfinite(n2) ||
+                    !(n2 >= 1.17549435e-38f) || !isfinite(1.0f / n2)) {
                     sh_st |= PH_ST_RANGE;
                 }
             }
@@ -2323,11 +2359,20 @@ static void nlse_worker(void *ctx, uint32_t idx)
             double wbar = sw_p > 1e-30 ? (sw_1 / sw_p) : 0.0;
             double wvar = sw_p > 1e-30 ? (sw_2 / sw_p - wbar * wbar) : 0.0;
             double rms_w = wvar > 0.0 ? sqrt(wvar) : 0.0;
+            float m0 = (float)energy, m1 = (float)rms_t;
+            float m2 = (float)rms_w, m3 = (float)peak_p;
+            if (!isfinite(m0) || !isfinite(m1) || !isfinite(m2) ||
+                !isfinite(m3)) {
+                free(A); free(D_half); free(D_full); free(tmp);
+                free(k1); free(k2); free(k3); free(k4); free(At);
+                st_or_atomic(&j->st, PH_ST_NONFINITE);
+                return;
+            }
             float *mo = j->metrics_out + (size_t)b * 4u;
-            mo[0] = (float)energy;
-            mo[1] = (float)rms_t;
-            mo[2] = (float)rms_w;
-            mo[3] = (float)peak_p;
+            mo[0] = m0;
+            mo[1] = m1;
+            mo[2] = m2;
+            mo[3] = m3;
         }
     }
 
@@ -2707,7 +2752,7 @@ static void pwe_worker(void *ctx, uint32_t idx)
                     double er = 0.5 * ((double)j->eps_inv_in[((size_t)m * N + n) * 2u] +
                                        (double)j->eps_inv_in[((size_t)n * N + m) * 2u]);
                     double v = kfac * er;
-                    if (!isfinite(v)) {
+                    if (!isfinite((float)v)) {
                         free(M_r);
                         st_or_atomic(&j->st, PH_ST_NONFINITE);
                         return;
@@ -2746,7 +2791,7 @@ static void pwe_worker(void *ctx, uint32_t idx)
                                     : 0.5 * ((double)j->eps_inv_in[idx_mn + 1u] -
                                              (double)j->eps_inv_in[idx_nm + 1u]);
                     c64 val = c_make(kfac * er, kfac * ei);
-                    if (!isfinite(val.re) || !isfinite(val.im)) {
+                    if (!isfinite((float)val.re) || !isfinite((float)val.im)) {
                         free(M_c); free(Q_c);
                         st_or_atomic(&j->st, PH_ST_NONFINITE);
                         return;
@@ -2979,8 +3024,9 @@ static inline uint32_t validate_ring_arr(const float *r, uint32_t n)
     for (uint32_t i = 0u; i < n; i++) {
         float r1 = r[i * 4u + 0u], r2 = r[i * 4u + 1u];
         float al = r[i * 4u + 2u], opd = r[i * 4u + 3u];
-        if (!(r1 > 0.0f && r1 < 1.0f) || !(r2 > 0.0f && r2 <= 1.0f) ||
-            !(al > 0.0f && al <= 1.0f) || opd < 0.0f) {
+        if (!(r1 >= 1.17549435e-38f && r1 < 1.0f) ||
+            !(r2 >= 1.17549435e-38f && r2 <= 1.0f) ||
+            !(al >= 1.17549435e-38f && al <= 1.0f) || opd < 0.0f) {
             return PH_ST_RANGE;
         }
     }
@@ -2993,7 +3039,7 @@ static inline uint32_t validate_mzi_arr(const float *m, uint32_t n_mzi)
     if (nf != 0u) return nf;
     for (uint32_t i = 0u; i < n_mzi; i++) {
         float eta = m[i * 4u + 3u];
-        if (!(eta > 0.0f && eta <= 1.0f)) return PH_ST_RANGE;
+        if (!(eta >= 1.17549435e-38f && eta <= 1.0f)) return PH_ST_RANGE;
     }
     return 0u;
 }
@@ -3003,7 +3049,12 @@ static inline void eval_microring(double lam, const float *rp, c64 *t_th,
 {
     double r1 = (double)rp[0], r2 = (double)rp[1];
     double al = (double)rp[2], opd = (double)rp[3];
-    double phi = (2.0 * M_PI * opd) / lam;
+    double phi = (2.0 * M_PI) * (opd / lam);
+    if (!isfinite((float)phi)) {
+        *t_th = c_make((double)NAN, (double)NAN);
+        *t_dr = c_make((double)NAN, (double)NAN);
+        return;
+    }
     c64 ephi = c_make(cos(phi), sin(phi));
     c64 ra_e = c_scale(ephi, r2 * al);
     c64 num_th = c_sub(c_make(r1, 0.0), ra_e);
@@ -3107,9 +3158,19 @@ static void circuit_worker(void *ctx, uint32_t idx)
                 so[q * 4u + 1u] = (float)t_th.im;
                 so[q * 4u + 2u] = (float)t_dr.re;
                 so[q * 4u + 3u] = (float)t_dr.im;
+                if (!isfinite(so[q * 4u + 0u]) || !isfinite(so[q * 4u + 1u]) ||
+                    !isfinite(so[q * 4u + 2u]) || !isfinite(so[q * 4u + 3u])) {
+                    st_or_atomic(&j->st, PH_ST_NONFINITE);
+                    return;
+                }
                 if (po != NULL) {
                     po[q * 2u + 0u] = (float)c_abs2(t_th);
                     po[q * 2u + 1u] = (float)c_abs2(t_dr);
+                    if (!isfinite(po[q * 2u + 0u]) ||
+                        !isfinite(po[q * 2u + 1u])) {
+                        st_or_atomic(&j->st, PH_ST_NONFINITE);
+                        return;
+                    }
                 }
                 if (j->want_stats) {
                     for (int k = 0; k < 4; k++) {
@@ -3215,6 +3276,11 @@ static void circuit_worker(void *ctx, uint32_t idx)
                     mzi_idx++;
                     double th = (double)mp[0] +
                                 (mp[2] != 0.0f ? (double)mp[2] * dlam : 0.0);
+                    if (!isfinite((float)th)) {
+                        free(S);
+                        st_or_atomic(&j->st, PH_ST_NONFINITE);
+                        return;
+                    }
                     double ph = (double)mp[1];
                     double eta = (double)mp[3];
                     double c_th = eta * cos(0.5 * th);

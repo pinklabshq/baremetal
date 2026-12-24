@@ -848,7 +848,8 @@ static void build_tmm_mpsgraphs(BmPhVsState *st)
 
 static void phb_sym_eig_small(double *A, double *w, uint32_t n)
 {
-    double *e = (double *)calloc((size_t)n, sizeof(double));
+    double e[32] = {0};
+    if (n > 32u) return;
     for (uint32_t i = n; i-- > 1u;) {
         uint32_t l = i - 1u;
         double h = 0.0, scale = 0.0;
@@ -931,7 +932,6 @@ static void phb_sym_eig_small(double *A, double *w, uint32_t n)
         }
         w[l] += f; e[l] = 0.0;
     }
-    free(e);
 }
 
 static void base_mode_apply_te(const float *diag, float ix2, float iy2,
@@ -1224,7 +1224,15 @@ static void base_mode_solve_cpu(BmPhVsState *st, int use_vdsp)
     }
     for (uint32_t m = 0u; m < K; m++) {
         float b2 = 0.0f;
-        vDSP_dotpr(Q + (size_t)m * nn, 1, AQ + (size_t)m * nn, 1, &b2, nn);
+        if (use_vdsp) {
+            vDSP_dotpr(Q + (size_t)m * nn, 1, AQ + (size_t)m * nn, 1, &b2, nn);
+        } else {
+            const float *qm = Q + (size_t)m * nn;
+            const float *aqm = AQ + (size_t)m * nn;
+            double acc = 0.0;
+            for (size_t i = 0u; i < nn; i++) acc += (double)qm[i] * (double)aqm[i];
+            b2 = (float)acc;
+        }
         st->b_out0[m] = (b2 > 0.0f) ? (sqrtf(b2) / k0) : 0.0f;
     }
 }
@@ -2761,6 +2769,11 @@ bm_status vs_photonics_prepare(const vs_request *request, vs_pair *pair,
                 double fac = (tau1 * tau1 + tau2 * tau2) / (tau1 * tau2 * tau2);
                 float *hr = (float *)calloc(N, sizeof(float));
                 float *hi = (float *)calloc(N, sizeof(float));
+                if (!hr || !hi) {
+                    free(hr); free(hi);
+                    snprintf(message, message_size, "out of memory");
+                    return BM_ERR_MEMORY;
+                }
                 double sum = 0.0;
                 for (uint32_t k = 0u; k < N / 2u; k++) {
                     double t = (double)k * dt;

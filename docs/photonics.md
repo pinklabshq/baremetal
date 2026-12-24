@@ -59,10 +59,10 @@ Implementations: 10-core pure normal-mode ARM64 NEON CPU in [`src/cpu_photonics.
 ### Pillar 6 — Batched Silicon Photonic Integrated Circuit (`PIC`) S-Matrix, Clements MZI Mesh & TCMT Ring Engine (`CIRCUIT`)
 - **APIs:** `bm_cpu_photonics_circuit_f32`, `bm_gpu_photonics_circuit_f32`, `bm_gpu_photonics_circuit_f32_encode`.
 - **Physics:** Supports four circuit modes across batched wavelength / parameter sweeps:
-  1. `BM_PHOTONICS_CIRCUIT_MZI_MESH`: Programmable $N \times N$ Clements alternating-diagonal Mach-Zehnder interferometer unitary/lossy meshes ($2 \le N \le 64$) with wavelength-dispersive arm phases and output phase screen.
-  2. `BM_PHOTONICS_CIRCUIT_RING_BANK`: Parallel or cascaded add-drop / all-pass microring resonator banks computing exact Lorentzian through and drop transfer functions.
+  1. `BM_PHOTONICS_CIRCUIT_MZI`: Programmable $N \times N$ Clements alternating-diagonal Mach-Zehnder interferometer unitary/lossy meshes ($2 \le N \le 64$) with wavelength-dispersive arm phases and output phase screen.
+  2. `BM_PHOTONICS_CIRCUIT_RING`: Parallel or cascaded add-drop / all-pass microring resonator banks computing exact Lorentzian through and drop transfer functions.
   3. `BM_PHOTONICS_CIRCUIT_MZI_RING`: Integrated Clements MZI mesh cascaded with per-port output phase screen and microring resonator bank.
-  4. `BM_PHOTONICS_CIRCUIT_TCMT_KERR`: Temporal coupled-mode theory RK4 integration of nonlinear Kerr bistable microcavities $\dot{a} = [i(\delta + \chi_{\text{Kerr}} |a|^2) - \gamma_{\text{tot}}] a + \sqrt{\kappa_{\text{ex}}} s_{\text{in}}(t)$.
+  4. `BM_PHOTONICS_CIRCUIT_KERR_TCMT`: Temporal coupled-mode theory RK4 integration of nonlinear Kerr bistable microcavities $\dot{a} = [i(\delta + \chi_{\text{Kerr}} |a|^2) - \gamma_{\text{tot}}] a + \sqrt{\kappa_{\text{ex}}} s_{\text{in}}(t)$.
 
 ---
 

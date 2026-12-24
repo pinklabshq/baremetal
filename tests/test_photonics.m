@@ -2250,6 +2250,279 @@ static void test_hw_tsan_stress(id<MTLDevice> dev, id<MTLCommandQueue> q,
     }
 }
 
+static void test_cpu_audit_hardening(void)
+{
+    printf("  [cpu] audit hardening regressions (FLT_MIN subnormals, extreme scales, output finiteness)...\n");
+    // 1. Subnormal FLT_MIN parity: 5e-39f must be rejected with BM_ERR_RANGE everywhere
+    {
+        bm_photonics_tmm_params p_tmm = {
+            .n_sweeps = 1u, .n_layers = 1u, .flags = BM_PHOTONICS_TMM_FLAG_SHARED_STACK,
+            .n_sub = 1.5f, .k_sub = 0.0f, .threads = 1u
+        };
+        float sw[4] = {1.55e-6f, 0.0f, 0.0f, 1.0f};
+        float nk_sub[2] = {5e-39f, 0.0f};
+        float d1[1] = {1e-7f};
+        float rta[4] = {0};
+        CHECK(bm_cpu_photonics_tmm_f32(sw, nk_sub, d1, rta, NULL, NULL, &p_tmm, NULL) == BM_ERR_RANGE);
+    }
+    {
+        bm_photonics_circuit_params p_rc = {
+            .kind = BM_PHOTONICS_CIRCUIT_RING, .n_sweeps = 1u, .n_ports = 2u,
+            .flags = BM_PHOTONICS_CIRCUIT_FLAG_SHARED_RINGS, .threads = 1u
+        };
+        float sw[1] = {1.55f};
+        float ring_sub[8] = {5e-39f, 0.9f, 0.99f, 10.0f, 0.9f, 0.9f, 0.99f, 10.0f};
+        float smat[8] = {0};
+        CHECK(bm_cpu_photonics_circuit_f32(sw, NULL, NULL, ring_sub, smat, NULL, &p_rc, NULL) == BM_ERR_RANGE);
+
+        // Huge opd with lam > 10: 2*pi*(opd/lam) stays finite!
+        float sw_big[1] = {10.0f};
+        float ring_big[8] = {0.9f, 0.9f, 0.99f, 1.0e38f, 0.9f, 0.9f, 0.99f, 1.0e38f};
+        CHECK(bm_cpu_photonics_circuit_f32(sw_big, NULL, NULL, ring_big, smat, NULL, &p_rc, NULL) == BM_OK);
+        for (int k = 0; k < 8; k++) CHECK(isfinite(smat[k]));
+
+        // Overflowing 2*pi*(opd/lam) > FLT_MAX must return BM_ERR_NONFINITE
+        float sw_tiny[1] = {1.0e-5f};
+        CHECK(bm_cpu_photonics_circuit_f32(sw_tiny, NULL, NULL, ring_big, smat, NULL, &p_rc, NULL) == BM_ERR_NONFINITE);
+    }
+    // 2. Large-amplitude BPM waist_out / power_out overflow -> BM_ERR_NONFINITE
+    {
+        bm_photonics_bpm_params p_bpm = {
+            .batch = 1u, .nx = 32u, .n_steps = 1u, .pade_order = 1u,
+            .bc = BM_PHOTONICS_BPM_BC_DIRICHLET, .pml_cells = 0u,
+            .flags = BM_PHOTONICS_BPM_FLAG_Z_INVARIANT | BM_PHOTONICS_BPM_FLAG_SHARED_INDEX,
+            .dx = 1.0f, .dz = 1.0f, .wavelength = 1.55f, .n_ref = 1.5f,
+            .pml_sigma = 0.0f, .threads = 1u
+        };
+        float psi_in[64], n_in[32], psi_out[64], pwr_out[1], wst_out[4];
+        for (uint32_t i = 0u; i < 32u; i++) {
+            psi_in[i * 2u] = 1.0e25f;
+            psi_in[i * 2u + 1u] = 0.0f;
+            n_in[i] = 1.5f;
+        }
+        CHECK(bm_cpu_photonics_bpm_f32(psi_in, n_in, psi_out, pwr_out, wst_out, &p_bpm, NULL) == BM_ERR_NONFINITE);
+    }
+    // 3. Large-amplitude NLSE metrics_out overflow -> BM_ERR_NONFINITE
+    {
+        bm_photonics_nlse_params p_nl = {
+            .batch = 1u, .n_fft = 64u, .n_steps = 1u,
+            .flags = BM_PHOTONICS_NLSE_FLAG_SHARED_FIBER,
+            .dt = 0.1f, .dz = 0.01f, .raman_tau1 = 0.0f, .raman_tau2 = 0.0f,
+            .threads = 1u
+        };
+        float fin[128], fout[128], met[4];
+        float fib[6] = {-1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        for (uint32_t i = 0u; i < 64u; i++) {
+            fin[i * 2u] = 1.0e25f;
+            fin[i * 2u + 1u] = 0.0f;
+        }
+        CHECK(bm_cpu_photonics_nlse_f32(fin, fib, fout, NULL, met, &p_nl, NULL) == BM_ERR_NONFINITE);
+    }
+}
+
+static void test_hw_audit_hardening(id<MTLDevice> dev, id<MTLCommandQueue> q,
+                                    bm_gpu_photonics *ctx_gpu,
+                                    bm_gpu_photonics *ctx_het)
+{
+    printf("  [hw] audit hardening regressions (FLT_MIN parity, PWE 1e38f G16 FTZ, async NLSE GPU-producer, output finiteness)...\n");
+    // 1. Subnormal 5e-39f parity on CPU == GPU == HETERO for RING & MZI
+    {
+        bm_photonics_circuit_params p_rc = {
+            .kind = BM_PHOTONICS_CIRCUIT_RING, .n_sweeps = 4u, .n_ports = 2u,
+            .flags = BM_PHOTONICS_CIRCUIT_FLAG_SHARED_RINGS, .threads = 0u
+        };
+        id<MTLBuffer> b_sw = new_shared_buf(dev, 4u * 4u, NULL);
+        id<MTLBuffer> b_rg = new_shared_buf(dev, 8u * 4u, NULL);
+        id<MTLBuffer> b_so = new_shared_buf(dev, 4u * 8u * 4u, NULL);
+        float *psw = (float *)b_sw.contents;
+        float *prg = (float *)b_rg.contents;
+        for (int i = 0; i < 4; i++) psw[i] = 1.55f;
+        float vals[8] = {5e-39f, 0.9f, 0.99f, 10.0f, 0.9f, 0.9f, 0.99f, 10.0f};
+        memcpy(prg, vals, sizeof vals);
+        bm_photonics_buf null_b = {NULL, 0u};
+        CHECK(bm_gpu_photonics_circuit_f32(
+                  ctx_gpu, mbuf(b_sw, 0u), null_b, null_b, mbuf(b_rg, 0u),
+                  mbuf(b_so, 0u), null_b, &p_rc, NULL) == BM_ERR_RANGE);
+        // Huge opd = 1e38f with lam = 10.0f -> finite BM_OK on both CPU and GPU
+        for (int i = 0; i < 4; i++) psw[i] = 10.0f;
+        float vals_big[8] = {0.9f, 0.9f, 0.99f, 1.0e38f, 0.9f, 0.9f, 0.99f, 1.0e38f};
+        memcpy(prg, vals_big, sizeof vals_big);
+        CHECK(bm_gpu_photonics_circuit_f32(
+                  ctx_gpu, mbuf(b_sw, 0u), null_b, null_b, mbuf(b_rg, 0u),
+                  mbuf(b_so, 0u), null_b, &p_rc, NULL) == BM_OK);
+        const float *pso = (const float *)b_so.contents;
+        for (int i = 0; i < 32; i++) CHECK(isfinite(pso[i]));
+        // Overflowing 2*pi*(opd/lam) -> BM_ERR_NONFINITE on GPU (info == NULL)
+        for (int i = 0; i < 4; i++) psw[i] = 1.0e-5f;
+        CHECK(bm_gpu_photonics_circuit_f32(
+                  ctx_gpu, mbuf(b_sw, 0u), null_b, null_b, mbuf(b_rg, 0u),
+                  mbuf(b_so, 0u), null_b, &p_rc, NULL) == BM_ERR_NONFINITE);
+    }
+
+    // 2. PWE extreme max_abs ~ 1e38f (> 1/FLT_MIN) G16 FTZ direct-division test (sg32 & tg64)
+    {
+        uint32_t npws[2] = {9u, 36u};
+        for (int ti = 0; ti < 2; ti++) {
+            uint32_t N = npws[ti];
+            bm_photonics_pwe_params p_pwe = {
+                .n_kpts = 2u, .n_pw = N, .n_bands = 4u,
+                .pol = BM_PHOTONICS_PWE_TE, .flags = 0u,
+                .lattice_a = 1.0e-18f, .threads = 0u
+            };
+            id<MTLBuffer> b_k = new_shared_buf(dev, 2u * 8u, NULL);
+            id<MTLBuffer> b_g = new_shared_buf(dev, (size_t)N * 8u, NULL);
+            id<MTLBuffer> b_e = new_shared_buf(dev, (size_t)N * N * 8u, NULL);
+            id<MTLBuffer> b_f_gpu = new_shared_buf(dev, 2u * 4u * 4u, NULL);
+            id<MTLBuffer> b_ev_gpu = new_shared_buf(dev, 2u * 4u * 4u, NULL);
+            float *pk = (float *)b_k.contents;
+            float *pg = (float *)b_g.contents;
+            float *pe = (float *)b_e.contents;
+            memset(pe, 0, (size_t)N * N * 8u);
+            pk[0] = 1.0e18f; pk[1] = 0.0f; pk[2] = 0.5e18f; pk[3] = 0.5e18f;
+            float step_g = 9.0e18f / (float)N;
+            for (uint32_t i = 0u; i < N; i++) {
+                pg[i * 2u] = (float)(i + 1u) * step_g;
+                pg[i * 2u + 1u] = 0.0f;
+                pe[(i * N + i) * 2u] = 1.0f;
+            }
+            float f_cpu[8] = {0}, ev_cpu[8] = {0};
+            bm_photonics_buf null_b = {NULL, 0u};
+            CHECK(bm_cpu_photonics_pwe_f32(pk, pg, pe, f_cpu, ev_cpu, NULL, &p_pwe, NULL) == BM_OK);
+            CHECK(bm_gpu_photonics_pwe_f32(
+                      ctx_gpu, mbuf(b_k, 0u), mbuf(b_g, 0u), mbuf(b_e, 0u),
+                      mbuf(b_f_gpu, 0u), mbuf(b_ev_gpu, 0u), null_b, &p_pwe,
+                      NULL) == BM_OK);
+            const float *fg = (const float *)b_f_gpu.contents;
+            const float *evg = (const float *)b_ev_gpu.contents;
+            for (int k = 0; k < 8; k++) {
+                CHECK(isfinite(fg[k]) && fg[k] > 0.0f);
+                CHECK(fabsf(evg[k] - ev_cpu[k]) <= 1e-4f * fabsf(ev_cpu[k]) + 1.0f);
+            }
+        }
+    }
+
+    // 3. Async _encode NLSE GPU-producer safety: fiber_in initially zeroed on host,
+    //    populated on GPU by an earlier blit in the SAME MTLCommandBuffer with
+    //    f_r > 0 and tau_shock > 0 -> must match CPU RK4+Raman reference!
+    {
+        uint32_t B = 4u, N = 128u;
+        bm_photonics_nlse_params p_nl = {
+            .batch = B, .n_fft = N, .n_steps = 8u,
+            .flags = BM_PHOTONICS_NLSE_FLAG_SHARED_FIBER,
+            .dt = 0.08f, .dz = 0.01f, .raman_tau1 = 0.12f, .raman_tau2 = 0.32f,
+            .threads = 0u
+        };
+        id<MTLBuffer> b_fi = new_shared_buf(dev, (size_t)B * N * 8u, NULL);
+        id<MTLBuffer> b_fb_src = new_shared_buf(dev, 24u, NULL);
+        id<MTLBuffer> b_fb_dst = new_shared_buf(dev, 24u, NULL);
+        id<MTLBuffer> b_fo = new_shared_buf(dev, (size_t)B * N * 8u, NULL);
+        id<MTLBuffer> b_sum = new_shared_buf(dev, BM_PHOTONICS_SUMMARY_WORDS * 4u, NULL);
+        float *pfi = (float *)b_fi.contents;
+        for (uint32_t b = 0u; b < B; b++) {
+            for (uint32_t i = 0u; i < N; i++) {
+                double t = ((double)i - 0.5 * (double)N) * 0.08;
+                double amp = (1.0 + 0.05 * (double)b) / cosh(t);
+                pfi[(b * N + i) * 2u] = (float)amp;
+                pfi[(b * N + i) * 2u + 1u] = 0.0f;
+            }
+        }
+        float fib_live[6] = {-1.0f, 0.02f, 0.01f, 1.0f, 0.18f, 0.04f};
+        memcpy(b_fb_src.contents, fib_live, sizeof fib_live);
+        // Deliberately leave b_fb_dst ZEROED on host before encode!
+        memset(b_fb_dst.contents, 0, 24u);
+
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+        id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+        [blit copyFromBuffer:b_fb_src sourceOffset:0 toBuffer:b_fb_dst destinationOffset:0 size:24u];
+        [blit endEncoding];
+
+        bm_photonics_buf null_b = {NULL, 0u};
+        CHECK(bm_gpu_photonics_nlse_f32_encode(
+                  ctx_gpu, (__bridge void *)cb, mbuf(b_fi, 0u),
+                  mbuf(b_fb_dst, 0u), mbuf(b_fo, 0u), null_b, null_b,
+                  mbuf(b_sum, 0u), &p_nl) == BM_OK);
+        [cb commit];
+        [cb waitUntilCompleted];
+        CHECK(cb.status == MTLCommandBufferStatusCompleted);
+        CHECK(((const uint32_t *)b_sum.contents)[5] == 0u);
+
+        float *cpu_fo = (float *)malloc((size_t)B * N * 8u);
+        CHECK(cpu_fo != NULL);
+        CHECK(bm_cpu_photonics_nlse_f32(pfi, fib_live, cpu_fo, NULL, NULL, &p_nl, NULL) == BM_OK);
+        const float *gpu_fo = (const float *)b_fo.contents;
+        float max_d = 0.0f;
+        for (size_t i = 0u; i < (size_t)B * N * 2u; i++) {
+            float d = fabsf(gpu_fo[i] - cpu_fo[i]);
+            if (d > max_d) max_d = d;
+        }
+        CHECK(max_d < 5e-4f);
+        free(cpu_fo);
+    }
+
+    // 4. Mode TM_X high-index (nv = 1.5e19f => ec = 2.25e38f > 0.5*FLT_MAX) average overflow check
+    {
+        bm_photonics_mode_params p_md = {
+            .nx = 16u, .ny = 16u, .n_modes = 1u, .pol = BM_PHOTONICS_MODE_TM_X,
+            .pml_layers = 0u, .max_iters = 4u, .cg_iters = 8u,
+            .flags = BM_PHOTONICS_MODE_FLAG_FIXED_ITERS,
+            .dx = 1.0f, .dy = 1.0f, .wavelength = 2.0e19f,
+            .n_core_thresh = 0.0f, .pml_sigma = 0.0f, .tol = 1e-4f, .threads = 0u
+        };
+        id<MTLBuffer> b_n = new_shared_buf(dev, 256u * 4u, NULL);
+        id<MTLBuffer> b_ne = new_shared_buf(dev, 4u, NULL);
+        id<MTLBuffer> b_mo = new_shared_buf(dev, 256u * 4u, NULL);
+        float *pn = (float *)b_n.contents;
+        for (uint32_t i = 0u; i < 256u; i++) pn[i] = 1.5e19f;
+        bm_photonics_buf null_b = {NULL, 0u};
+        CHECK(bm_gpu_photonics_mode_f32(
+                  ctx_gpu, mbuf(b_n, 0u), mbuf(b_ne, 0u), mbuf(b_mo, 0u),
+                  null_b, &p_md, NULL) == BM_OK);
+        CHECK(isfinite(((const float *)b_ne.contents)[0]));
+    }
+
+    // 5. Large-amplitude BPM & NLSE metrics overflow on GPU & HETERO (info == NULL) -> BM_ERR_NONFINITE
+    {
+        bm_photonics_bpm_params p_bpm = {
+            .batch = 2u, .nx = 32u, .n_steps = 1u, .pade_order = 1u,
+            .bc = BM_PHOTONICS_BPM_BC_DIRICHLET, .pml_cells = 0u,
+            .flags = BM_PHOTONICS_BPM_FLAG_Z_INVARIANT | BM_PHOTONICS_BPM_FLAG_SHARED_INDEX,
+            .dx = 1.0f, .dz = 1.0f, .wavelength = 1.55f, .n_ref = 1.5f,
+            .pml_sigma = 0.0f, .threads = 0u
+        };
+        id<MTLBuffer> b_pi = new_shared_buf(dev, 2u * 32u * 8u, NULL);
+        id<MTLBuffer> b_n = new_shared_buf(dev, 32u * 4u, NULL);
+        id<MTLBuffer> b_po = new_shared_buf(dev, 2u * 32u * 8u, NULL);
+        id<MTLBuffer> b_pw = new_shared_buf(dev, 2u * 4u, NULL);
+        id<MTLBuffer> b_ws = new_shared_buf(dev, 2u * 16u, NULL);
+        float *ppi = (float *)b_pi.contents;
+        float *pn = (float *)b_n.contents;
+        for (uint32_t i = 0u; i < 64u; i++) { ppi[i * 2u] = 1.0e25f; ppi[i * 2u + 1u] = 0.0f; }
+        for (uint32_t i = 0u; i < 32u; i++) pn[i] = 1.5f;
+        CHECK(bm_gpu_photonics_bpm_f32(
+                  ctx_gpu, mbuf(b_pi, 0u), mbuf(b_n, 0u), mbuf(b_po, 0u),
+                  mbuf(b_pw, 0u), mbuf(b_ws, 0u), &p_bpm, NULL) == BM_ERR_NONFINITE);
+
+        bm_photonics_nlse_params p_nl = {
+            .batch = 2u, .n_fft = 64u, .n_steps = 1u,
+            .flags = BM_PHOTONICS_NLSE_FLAG_SHARED_FIBER,
+            .dt = 0.1f, .dz = 0.01f, .raman_tau1 = 0.0f, .raman_tau2 = 0.0f,
+            .threads = 0u
+        };
+        id<MTLBuffer> b_fi = new_shared_buf(dev, 2u * 64u * 8u, NULL);
+        id<MTLBuffer> b_fb = new_shared_buf(dev, 24u, NULL);
+        id<MTLBuffer> b_fo = new_shared_buf(dev, 2u * 64u * 8u, NULL);
+        id<MTLBuffer> b_mt = new_shared_buf(dev, 2u * 16u, NULL);
+        float *pfi = (float *)b_fi.contents;
+        for (uint32_t i = 0u; i < 128u; i++) { pfi[i * 2u] = 1.0e25f; pfi[i * 2u + 1u] = 0.0f; }
+        float fib[6] = {-1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        memcpy(b_fb.contents, fib, sizeof fib);
+        bm_photonics_buf null_b = {NULL, 0u};
+        CHECK(bm_gpu_photonics_nlse_f32(
+                  ctx_het, mbuf(b_fi, 0u), mbuf(b_fb, 0u), mbuf(b_fo, 0u),
+                  null_b, mbuf(b_mt, 0u), &p_nl, NULL) == BM_ERR_NONFINITE);
+    }
+}
+
 static void run_hw_tests(void)
 {
     @autoreleasepool {
@@ -2295,6 +2568,7 @@ static void run_hw_tests(void)
         test_hw_encode_and_inflight(dev, q, ctxs[1], &fx);
         test_hw_hetero_splits_and_recal(dev, ctxs[2], &fx);
         test_hw_tsan_stress(dev, q, ctxs[2], &fx);
+        test_hw_audit_hardening(dev, q, ctxs[1], ctxs[2]);
 
         free_hw_fixtures(&fx);
         for (int i = 0; i < 4; i++) bm_gpu_photonics_free(ctxs[i]);
@@ -2314,6 +2588,7 @@ int main(int argc, char **argv)
         test_pwe_cpu();
         test_circuit_cpu();
         test_cpu_tsan_stress();
+        test_cpu_audit_hardening();
     } else {
         printf("Running hw photonics Metal GPU & HETERO suite...\n");
         run_hw_tests();
