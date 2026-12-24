@@ -785,6 +785,12 @@ typedef struct vs_case {
 #define COMBUST_DETONATION_SIZES                                               \
     "128x256x64 256x256x64 256x512x64 512x512x64"
 #define COMBUST_SPRAY_SIZES "16384x64 32768x64 32768x128 65536x128"
+#define COSMO_FLRW_SIZES "4096x64 8192x64 8192x128 16384x128"
+#define COSMO_TRANSIT_SIZES "2048x256 4096x256 4096x512 8192x512"
+#define COSMO_PM3D_SIZES "32x32768x8 64x131072x8 64x262144x8 128x524288x4"
+#define COSMO_LENSING_SIZES "262144x8 524288x8 524288x16 1048576x16"
+#define COSMO_PK_CL_SIZES "1024x256x64 2048x256x64 2048x512x128 4096x512x128"
+#define COSMO_STELLAR_SIZES "4096x256 8192x256 8192x512 16384x512"
 
 // One line per case. A case on another device brings its own prepare.
 static const vs_case cases[] = {
@@ -4835,6 +4841,42 @@ static const vs_case cases[] = {
      "bm_gpu_fracture_contact_f32 (single-CB Metal 2D FFT Polonsky-Keer)",
      "128x128x32 256x256x32 512x512x16 512x512x32", "64x64x8",
      vs_fracture_prepare},
+    // Whole-machine baremetal computational cosmology & astrophysics cases:
+    // curved w0-waCDM FLRW distances & linear growth, Mandel-Agol quadratic
+    // limb-darkening transit + eccentric RV, single-CB 3D Particle-Mesh gravity
+    // + R2C/C2R FFT Poisson + KDK leapfrog, POINT/SIE/NFW gravitational lensing
+    // maps, Eisenstein-Hu BAO P(k) + Limber C_ell + xi_0/xi_2, and Emden /
+    // Chandrasekhar polytropes + gray radiative atmospheres.
+    {"cosmo.hetero.flrw.f32",
+     "fastest passing of Accelerate vForce + 10-core GCD and zero-malloc "
+     "10-core GCD curved w0-waCDM FLRW distances & growth",
+     "bm_gpu_cosmo_flrw_f32 (HETERO Metal + 10-core NEON FLRW)",
+     COSMO_FLRW_SIZES, "512x32", vs_cosmo_prepare},
+    {"cosmo.hetero.transit.f32",
+     "fastest passing of Accelerate vForce + 10-core GCD and zero-malloc "
+     "10-core GCD Mandel-Agol quadratic transit & RV",
+     "bm_gpu_cosmo_transit_f32 (HETERO df2-Carlson Metal + 10-core CPU transit)",
+     COSMO_TRANSIT_SIZES, "256x64", vs_cosmo_prepare},
+    {"gpu.cosmo.pm3d.f32",
+     "fastest passing of Apple MPSGraph 3D FFT (exL1/exL0/L1/L0 + .ev), "
+     "Accelerate vDSP + 10-core GCD, and zero-malloc 10-core GCD 3D PM",
+     "bm_gpu_cosmo_pm3d_f32 (single-CB Metal CIC + 3D R2C/C2R FFT + KDK)",
+     COSMO_PM3D_SIZES, "32x4096x2", vs_cosmo_prepare},
+    {"cosmo.hetero.lensing.f32",
+     "fastest passing of Apple MPSGraph (exL1/exL0/L1/L0 + .ev), Accelerate "
+     "vForce + 10-core GCD, and zero-malloc 10-core GCD gravitational lensing",
+     "bm_gpu_cosmo_lensing_f32 (HETERO Metal + 10-core CPU POINT/SIE/NFW)",
+     COSMO_LENSING_SIZES, "16384x4", vs_cosmo_prepare},
+    {"cosmo.hetero.pk_cl.f32",
+     "fastest passing of Apple MPSGraph (exL1/exL0/L1/L0 + .ev), Accelerate "
+     "vForce/cblas + 10-core GCD, and zero-malloc 10-core GCD BAO P(k)/C_ell/xi",
+     "bm_gpu_cosmo_pk_cl_f32 (HETERO Metal + 10-core CPU EH P(k) + C_ell + xi)",
+     COSMO_PK_CL_SIZES, "128x64x16", vs_cosmo_prepare},
+    {"cosmo.hetero.stellar.f32",
+     "fastest passing of Accelerate vForce + 10-core GCD and zero-malloc "
+     "10-core GCD polytrope RK4 & gray atmospheres",
+     "bm_gpu_cosmo_stellar_f32 (HETERO Metal + 10-core CPU stellar + atmo)",
+     COSMO_STELLAR_SIZES, "512x64", vs_cosmo_prepare},
 };
 
 #define CASE_COUNT (sizeof cases / sizeof cases[0])

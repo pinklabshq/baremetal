@@ -1301,4 +1301,16 @@ bm_status vs_combust_prepare(const vs_request *request, vs_pair *pair,
 // zero-malloc 10-core GCD.
 bm_status vs_fracture_prepare(const vs_request *request, vs_pair *pair,
                               char *message, size_t message_size);
+
+// Whole-machine baremetal computational cosmology & astrophysics cases
+// (HETERO batched curved w0-waCDM FLRW distances & linear growth, HETERO
+// batched Mandel-Agol quadratic limb-darkening transit + eccentric RV,
+// single-CB GPU 3D Particle-Mesh CIC + R2C/C2R FFT Poisson + KDK leapfrog,
+// HETERO batched POINT/SIE/NFW gravitational lensing maps, HETERO batched
+// Eisenstein-Hu BAO P(k) + Limber C_ell + spherical-Bessel xi_0/xi_2, and
+// HETERO batched Emden/Chandrasekhar polytropes + gray atmospheres) raced head
+// to head against Apple MPSGraph (exL1/exL0/L1/L0 + .ev), Accelerate (vForce /
+// vDSP / cblas), and zero-malloc 10-core GCD.
+bm_status vs_cosmo_prepare(const vs_request *request, vs_pair *pair,
+                           char *message, size_t message_size);
 #endif
