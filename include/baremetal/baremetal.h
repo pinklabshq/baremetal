@@ -131,5 +131,6 @@
 #include <baremetal/hydro.h>
 #include <baremetal/photonics.h>
 #include <baremetal/condmat.h>
+#include <baremetal/combust.h>
 
 #endif
