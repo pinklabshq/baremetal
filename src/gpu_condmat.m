@@ -3158,13 +3158,18 @@ static NSString *condmat_msl_part4(void)
         "        }\n"
         "        if (!isfinite(wv)) cm_mark_status(st, CM_ST_NONFINITE);\n"
         "        omega_out[q_idx * nm + sub_id] = wv;\n"
-        "        if (pp.want_stats != 0u) {\n"
-        "            cm_atomic_add_f(&st->total_u, wv);\n"
-        "            cm_atomic_max_f(&st->aux_u, wv);\n"
-        "        }\n"
         "        if (want_q) {\n"
         "            uint poff = q_idx * mm + sub_id * nm;\n"
         "            for (uint c0 = 0u; c0 < nm; c0++) pol_out[poff + c0] = Q[c0 * str + sub_id];\n"
+        "        }\n"
+        "    }\n"
+        "    if (pp.want_stats != 0u) {\n"
+        "        float w_act = (valid && sub_id < nm) ? omega_out[q_idx * nm + sub_id] : 0.0f;\n"
+        "        float q_sum = sub_sum_f(w_act, sgw);\n"
+        "        float q_max = sub_max_f((valid && sub_id < nm) ? w_act : -INFINITY, sgw);\n"
+        "        if (valid && sub_id == 0u) {\n"
+        "            cm_atomic_add_f(&st->total_u, q_sum);\n"
+        "            cm_atomic_max_f(&st->aux_u, q_max);\n"
         "        }\n"
         "    }\n"
         "}\n"
@@ -4634,11 +4639,10 @@ static double hetero_choose_frac(bm_gpu_condmat *ctx, uint32_t op, uint64_t key,
             tr->cpu_alone_ns > 0.0) {
             *is_probe_out = 0;
             f = tr->frac;
-        } else if (tr->gpu_alone_ns <= 0.0 || tr->frac >= 0.50 ||
-                   (!cpu_strong && tr->frac >= 0.40)) {
+        } else if (tr->frac >= 0.72 || !cpu_strong) {
             *is_probe_out = 2;
             f = 1.0;
-        } else if (tr->frac > 0.0 && tr->frac <= 0.30) {
+        } else if (tr->frac > 0.0 && tr->frac <= 0.20) {
             *is_probe_out = 2;
             f = 0.0;
         } else {
@@ -4649,8 +4653,8 @@ static double hetero_choose_frac(bm_gpu_condmat *ctx, uint32_t op, uint64_t key,
         *is_probe_out = 1;
         f = tr->frac;
     } else if (c == 5u) {
-        if (tr->frac > 0.0 && tr->frac < 1.0 &&
-            (tr->frac >= 0.35 || !cpu_strong)) {
+        if (tr->gpu_alone_ns <= 0.0 && tr->frac > 0.0 && tr->frac < 1.0 &&
+            (tr->frac >= 0.72 || !cpu_strong)) {
             *is_probe_out = 2;
             f = 1.0;
         } else {
@@ -4660,13 +4664,6 @@ static double hetero_choose_frac(bm_gpu_condmat *ctx, uint32_t op, uint64_t key,
     } else if (c == CM_HETERO_CAL_CALLS - 1u) {
         *is_probe_out = 1;
         f = tr->frac;
-    } else if (c == 10u && tr->frac < 1.0) {
-        *is_probe_out = 1;
-        f = (tr->frac <= 0.0) ? init_frac : tr->frac;
-    } else if (c == 11u && tr->frac > 0.0 && tr->frac < 1.0 &&
-               (tr->frac >= 0.35 || !cpu_strong)) {
-        *is_probe_out = 2;
-        f = 1.0;
     } else if ((c & (CM_HETERO_WINDOW - 1u)) == 0u) {
         *is_probe_out = 1;
         if (tr->split_wall_ns <= 0.0) {
@@ -4684,10 +4681,10 @@ static double hetero_choose_frac(bm_gpu_condmat *ctx, uint32_t op, uint64_t key,
         }
     } else if ((c & (CM_HETERO_WINDOW - 1u)) == CM_HETERO_ALONE_TICK) {
         if (tr->split_wall_ns > 0.0) {
-            if (f >= 0.70 || (!cpu_strong && f >= 0.40)) {
+            if (f >= 0.72 || (!cpu_strong && f >= 0.40)) {
                 *is_probe_out = 2;
                 f = 1.0;
-            } else if (f > 0.0 && f <= 0.25 && cpu_strong) {
+            } else if (f > 0.0 && f <= 0.20 && cpu_strong) {
                 *is_probe_out = 2;
                 f = 0.0;
             }
