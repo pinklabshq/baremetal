@@ -803,6 +803,12 @@ typedef struct vs_case {
 #define ULTRASOUND_WV_SIZES "128x128 256x128 256x256 512x128"
 #define ULTRASOUND_DOPPLER_SIZES "65536x16 131072x16 131072x32 262144x32"
 #define ULTRASOUND_PAT_SIZES "128x128 256x128 256x256 512x256"
+#define LIDAR_GROUND_SIZES "16x16384x256 32x16384x256 32x32768x256 64x32768x256"
+#define LIDAR_FPFH_SIZES "8192x16 16384x16 16384x32 32768x32"
+#define LIDAR_NDT_SIZES "32x4096x12 64x4096x12 64x8192x12 128x8192x12"
+#define LIDAR_GICP_SIZES "32x4096x12 64x4096x12 64x8192x12 128x8192x12"
+#define LIDAR_PILLAR_SIZES "16x32768x32 32x32768x32 32x65536x32 64x65536x32"
+#define LIDAR_WAVEFORM_SIZES "2048x128x3 4096x128x3 4096x256x3 8192x256x3"
 
 // One line per case. A case on another device brings its own prepare.
 static const vs_case cases[] = {
@@ -5035,6 +5041,41 @@ static const vs_case cases[] = {
      "vForce + 10-core GCD, and zero-malloc 10-core GCD back-projection",
      "bm_gpu_ultrasound_pat_f32 (HETERO Metal + 10-core NEON UBP)",
      ULTRASOUND_PAT_SIZES, "64x64", vs_ultrasound_prepare},
+    // Whole-machine baremetal autonomous LiDAR perception: ground-plane RANSAC
+    // + PCA, normals + FPFH, NDT and GICP SE(3) registration, PointPillars BEV
+    // encode, and full-waveform Gaussian decomposition, raced against Apple
+    // MPSGraph (exL1/exL0/L1/L0 + .ev), Accelerate (cblas / vForce /
+    // $NEWLAPACK), and zero-malloc 10-core GCD baselines.
+    {"lidar.hetero.ground.f32",
+     "fastest passing of Apple MPSGraph (exL1/exL0/L1/L0 + .ev), Accelerate "
+     "cblas + 10-core GCD, and zero-malloc 10-core GCD ground RANSAC + PCA",
+     "bm_gpu_lidar_ground_f32 (HETERO Metal + 10-core NEON RANSAC + PCA)",
+     LIDAR_GROUND_SIZES, "4x4096x64", vs_lidar_prepare},
+    {"lidar.hetero.fpfh.f32",
+     "fastest passing of Accelerate vForce + 10-core GCD and zero-malloc "
+     "10-core GCD PCA normals + FPFH",
+     "bm_gpu_lidar_fpfh_f32 (HETERO Metal + 10-core NEON normals + FPFH)",
+     LIDAR_FPFH_SIZES, "1024x16", vs_lidar_prepare},
+    {"lidar.hetero.ndt.f32",
+     "fastest passing of Accelerate vForce + $NEWLAPACK + 10-core GCD and "
+     "zero-malloc 10-core GCD NDT Gauss-Newton",
+     "bm_gpu_lidar_ndt_f32 (HETERO Metal + 10-core NEON NDT)",
+     LIDAR_NDT_SIZES, "8x1024x6", vs_lidar_prepare},
+    {"lidar.hetero.gicp.f32",
+     "fastest passing of Accelerate $NEWLAPACK + 10-core GCD and zero-malloc "
+     "10-core GCD plane-to-plane GICP LM",
+     "bm_gpu_lidar_gicp_f32 (HETERO Metal + 10-core NEON GICP LM)",
+     LIDAR_GICP_SIZES, "8x1024x6", vs_lidar_prepare},
+    {"lidar.hetero.pillar.f32",
+     "fastest passing of Apple MPSGraph (exL1/exL0/L1/L0 + .ev), Accelerate "
+     "cblas + 10-core GCD, and zero-malloc 10-core GCD PointPillars encode",
+     "bm_gpu_lidar_pillar_f32 (HETERO Metal + 10-core NEON BEV encode)",
+     LIDAR_PILLAR_SIZES, "4x4096x16", vs_lidar_prepare},
+    {"lidar.hetero.waveform.f32",
+     "fastest passing of Accelerate vForce + $NEWLAPACK + 10-core GCD and "
+     "zero-malloc 10-core GCD full-waveform Gaussian LM",
+     "bm_gpu_lidar_waveform_f32 (HETERO Metal + 10-core NEON waveform LM)",
+     LIDAR_WAVEFORM_SIZES, "256x64x2", vs_lidar_prepare},
 };
 
 #define CASE_COUNT (sizeof cases / sizeof cases[0])

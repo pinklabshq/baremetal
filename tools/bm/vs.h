@@ -1353,4 +1353,13 @@ bm_status vs_polymer_prepare(const vs_request *request, vs_pair *pair,
 // zero-malloc 10-core GCD.
 bm_status vs_ultrasound_prepare(const vs_request *request, vs_pair *pair,
                                 char *message, size_t message_size);
+
+// Whole-machine baremetal autonomous LiDAR perception cases (HETERO ground
+// plane RANSAC + PCA, PCA normals + FPFH descriptors, NDT and plane-to-plane
+// GICP SE(3) registration, PointPillars BEV scatter-encode, and full-waveform
+// multi-echo Gaussian decomposition) raced head to head against Apple
+// MPSGraph (exL1/exL0/L1/L0 + .ev), Accelerate (cblas / vForce / $NEWLAPACK),
+// and zero-malloc 10-core GCD baselines.
+bm_status vs_lidar_prepare(const vs_request *request, vs_pair *pair,
+                           char *message, size_t message_size);
 #endif
