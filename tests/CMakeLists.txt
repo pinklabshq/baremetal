@@ -352,7 +352,7 @@ if(NOT CMAKE_C_FLAGS MATCHES "-fsanitize" AND NOT BM_SANITIZE)
             $<TARGET_FILE:test_combust> $<TARGET_FILE:test_fracture>
             $<TARGET_FILE:test_cosmo> $<TARGET_FILE:test_game>
             $<TARGET_FILE:test_xray> $<TARGET_FILE:test_polymer>
-            $<TARGET_FILE:test_ultrasound>)
+            $<TARGET_FILE:test_ultrasound> $<TARGET_FILE:test_lidar>)
   set_tests_properties(sme_streaming_only PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 # The listings under tests/sme say the check itself works: it must reject SVE
@@ -3151,3 +3151,12 @@ target_link_libraries(test_ultrasound PRIVATE
   "-framework Foundation")
 add_test(NAME ultrasound_hw COMMAND test_ultrasound hw)
 set_tests_properties(ultrasound_hw PROPERTIES LABELS hw TIMEOUT 600)
+
+bm_add_test(test_lidar SOURCES test_lidar.m)
+target_compile_options(test_lidar PRIVATE
+  $<$<COMPILE_LANGUAGE:OBJC>:-fobjc-arc>)
+target_link_libraries(test_lidar PRIVATE
+  "-framework Metal"
+  "-framework Foundation")
+add_test(NAME lidar_hw COMMAND test_lidar hw)
+set_tests_properties(lidar_hw PROPERTIES LABELS hw TIMEOUT 600)
