@@ -132,5 +132,6 @@
 #include <baremetal/photonics.h>
 #include <baremetal/condmat.h>
 #include <baremetal/combust.h>
+#include <baremetal/fracture.h>
 
 #endif
