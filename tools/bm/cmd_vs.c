@@ -777,6 +777,14 @@ typedef struct vs_case {
 #define CONDMAT_NEGF_SIZES "1024x8x16 2048x8x16 1024x16x16 2048x16x16"
 #define CONDMAT_PHONON_SIZES "4096x12 8192x12 4096x24 8192x24"
 #define CONDMAT_BDG_SIZES "256x16x32 512x16x32 256x32x24 512x32x24"
+#define COMBUST_KINETICS_SIZES                                                 \
+    "16384x16x32 32768x16x32 32768x16x64 65536x16x64"
+#define COMBUST_IGNITE_SIZES "4096x8x64 8192x8x64 8192x12x64 16384x12x64"
+#define COMBUST_EQUIL_SIZES "8192x12x4 16384x12x4 16384x16x5 32768x16x5"
+#define COMBUST_FLAME1D_SIZES "128x128x64 256x128x64 256x256x64 512x256x64"
+#define COMBUST_DETONATION_SIZES                                               \
+    "128x256x64 256x256x64 256x512x64 512x512x64"
+#define COMBUST_SPRAY_SIZES "16384x64 32768x64 32768x128 65536x128"
 
 // One line per case. A case on another device brings its own prepare.
 static const vs_case cases[] = {
@@ -4752,6 +4760,42 @@ static const vs_case cases[] = {
      "zero-malloc 10-core GCD self-consistent BdG",
      "bm_gpu_condmat_bdg_f32 (HETERO Metal + 10-core CPU BdG + DIIS)",
      CONDMAT_BDG_SIZES, "32x8x16", vs_condmat_prepare},
+    // Whole-machine computational combustion, detailed gas-phase chemical
+    // kinetics (NASA-7 / Arrhenius / Troe), stiff 0D ROS2 autoignition,
+    // Gordon-McBride Gibbs equilibrium, 1D laminar flamelets, reactive Euler
+    // CJ/ZND detonation, and evaporating fuel spray + MOMIC soot cases against
+    // Apple MPSGraph (exL1/exL0/L1/L0 + .ev), Accelerate (vForce / vDSP /
+    // $NEWLAPACK sgesv_), and zero-malloc 10-core GCD baselines.
+    {"combust.hetero.kinetics.f32",
+     "fastest passing of Apple MPSGraph (exL1/exL0/L1/L0 + .ev), Accelerate "
+     "vForce + 10-core GCD, and zero-malloc 10-core GCD NASA-7/Troe kinetics",
+     "bm_gpu_combust_kinetics_f32 (HETERO Metal + 10-core NEON kinetics)",
+     COMBUST_KINETICS_SIZES, "2048x8x16", vs_combust_prepare},
+    {"combust.hetero.ignite.f32",
+     "fastest passing of Accelerate vForce + 10-core GCD and zero-malloc "
+     "10-core GCD stiff 0D ROS2 autoignition",
+     "bm_gpu_combust_ignite_f32 (HETERO SG16/32 Metal ROS2 + 10-core NEON)",
+     COMBUST_IGNITE_SIZES, "512x6x16", vs_combust_prepare},
+    {"combust.hetero.equil.f32",
+     "fastest passing of Accelerate $NEWLAPACK sgesv_ + 10-core GCD and "
+     "zero-malloc 10-core GCD Gordon-McBride Gibbs equilibrium",
+     "bm_gpu_combust_equil_f32 (HETERO TG-cached Metal CEA + 10-core NEON)",
+     COMBUST_EQUIL_SIZES, "1024x8x3", vs_combust_prepare},
+    {"gpu.combust.flame1d.f32",
+     "fastest passing of Apple MPSGraph (exL1/exL0/L1/L0 + .ev), Accelerate "
+     "vDSP + 10-core GCD, and zero-malloc 10-core GCD 1D flamelet solver",
+     "bm_gpu_combust_flame1d_f32 (single-CB 16KiB-SRAM Metal float4 PCR)",
+     COMBUST_FLAME1D_SIZES, "32x64x16", vs_combust_prepare},
+    {"gpu.combust.detonation.f32",
+     "fastest passing of Apple MPSGraph (exL1/exL0/L1/L0 + .ev), Accelerate "
+     "vDSP + 10-core GCD, and zero-malloc 10-core GCD 1D reactive Euler HLLC",
+     "bm_gpu_combust_detonation_f32 (single-CB 16KiB-SRAM Metal MUSCL-HLLC)",
+     COMBUST_DETONATION_SIZES, "32x128x16", vs_combust_prepare},
+    {"combust.hetero.spray.f32",
+     "fastest passing of Accelerate vForce + 10-core GCD and zero-malloc "
+     "10-core GCD evaporating D^2 spray + MOMIC soot",
+     "bm_gpu_combust_spray_f32 (HETERO Metal + 10-core NEON spray/MOMIC)",
+     COMBUST_SPRAY_SIZES, "2048x16", vs_combust_prepare},
 };
 
 #define CASE_COUNT (sizeof cases / sizeof cases[0])

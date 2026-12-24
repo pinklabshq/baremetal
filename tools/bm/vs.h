@@ -1283,4 +1283,14 @@ bm_status vs_photonics_prepare(const vs_request *request, vs_pair *pair,
 // ($NEWLAPACK cheevd_/cgesv_/ssyevd_, vDSP), and zero-malloc 10-core GCD.
 bm_status vs_condmat_prepare(const vs_request *request, vs_pair *pair,
                              char *message, size_t message_size);
+
+// Whole-machine baremetal computational combustion, detailed gas-phase
+// chemical kinetics (NASA-7 / Arrhenius / Troe), stiff 0D ROS2 autoignition,
+// Gordon-McBride Gibbs equilibrium, 1D laminar flames & Peters flamelets,
+// reactive compressible Euler CJ/ZND detonation, and evaporating fuel spray +
+// MOMIC soot cases raced head to head against Apple MPSGraph
+// (exL1/exL0/L1/L0 + .ev), Accelerate (vForce / vDSP / $NEWLAPACK sgesv_),
+// and zero-malloc 10-core GCD baselines.
+bm_status vs_combust_prepare(const vs_request *request, vs_pair *pair,
+                             char *message, size_t message_size);
 #endif
