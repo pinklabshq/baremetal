@@ -310,6 +310,7 @@ set(BAREMETAL_SOURCES
   src/cpu_condmat.c
   src/gpu_condmat.m
   src/cpu_combust.c
+  src/gpu_combust.m
 )
 
 # One line per tool source file. Each subcommand adds its own cmd_<name>.c.
