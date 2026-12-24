@@ -136,5 +136,6 @@
 #include <baremetal/cosmo.h>
 #include <baremetal/game.h>
 #include <baremetal/xray.h>
+#include <baremetal/polymer.h>
 
 #endif

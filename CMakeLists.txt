@@ -319,6 +319,7 @@ set(BAREMETAL_SOURCES
   src/gpu_game.m
   src/cpu_xray.c
   src/gpu_xray.m
+  src/cpu_polymer.c
 )
 
 # One line per tool source file. Each subcommand adds its own cmd_<name>.c.
