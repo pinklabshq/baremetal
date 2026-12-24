@@ -1332,4 +1332,17 @@ bm_status vs_game_prepare(const vs_request *request, vs_pair *pair,
 // 10-core GCD.
 bm_status vs_xray_prepare(const vs_request *request, vs_pair *pair,
                           char *message, size_t message_size);
+
+// Whole-machine baremetal computational polymer physics, soft matter &
+// viscoelastic rheology cases (HETERO Kremer-Grest FENE+WCA+bending Langevin
+// bead-spring MD, single-CB GPU 2D pseudo-spectral FFT AB-diblock SCFT with
+// Anderson acceleration, HETERO multicomponent Flory-Huggins spinodal/binodal
+// phase equilibria, HETERO Rouse/Zimm/Likhtman-McLeish entangled tube
+// rheology, HETERO Bouchiat extensible eWLC/FJC + OSF/Manning force-extension,
+// and HETERO log-conformation SPD Oldroyd-B/Giesekus/FENE-P/Rolie-Poly
+// constitutive ODE trajectories) raced head to head against Apple MPSGraph
+// (exL1/exL0/L1/L0 + .ev), Accelerate (vDSP / vForce / cblas / $NEWLAPACK),
+// and zero-malloc 10-core GCD.
+bm_status vs_polymer_prepare(const vs_request *request, vs_pair *pair,
+                             char *message, size_t message_size);
 #endif

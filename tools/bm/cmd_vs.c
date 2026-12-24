@@ -4920,7 +4920,7 @@ static const vs_case cases[] = {
      "bm_gpu_game_shapley_f32 (HETERO Metal 5-bit + 10-core NEON 4-bit)",
      GAME_SHAPLEY_SIZES, "16x10", vs_game_prepare},
     // Whole-machine baremetal computational crystallography, X-ray/neutron
-    // diffraction, Debye PDF, powder Rietveld refinement, 3D CDI phase
+    // diffraction, Debye PDF, powder XRD Rietveld refinement, 3D CDI phase
     // retrieval, N-beam dynamical electron diffraction (Bloch-wave), and
     // polydisperse SAXS/SANS + Percus-Yevick engine raced head to head against
     // Apple MPSGraph (ex1/ex0/l1/l0 + .ev), Accelerate ($NEWLAPACK, vDSP FFT,
@@ -4957,6 +4957,45 @@ static const vs_case cases[] = {
      "vForce + 10-core GCD, and zero-malloc 10-core GCD",
      "bm_gpu_xray_saxs_f32 (HETERO Metal Schultz+PY + 10c NEON SAXS)",
      "2048x128 4096x128 4096x256 8192x256", "256x64", vs_xray_prepare},
+    // Whole-machine baremetal computational polymer physics, soft matter &
+    // viscoelastic rheology cases: Kremer-Grest FENE+WCA+bending bead-spring
+    // MD, single-CB 2D pseudo-spectral FFT AB-diblock SCFT, multicomponent
+    // Flory-Huggins spinodal/binodal phase equilibria, Rouse/Zimm/Tube linear
+    // viscoelasticity, extensible eWLC/FJC + OSF/Manning force-extension, and
+    // log-conformation SPD nonlinear constitutive ODE trajectories.
+    {"polymer.hetero.beadspring.f32",
+     "fastest passing of Apple MPSGraph (exL1/exL0/L1/L0 + .ev), Accelerate "
+     "vForce + 10-core GCD, and zero-malloc 10-core GCD Kremer-Grest MD",
+     "bm_gpu_polymer_beadspring_f32 (HETERO TG-SRAM Metal + 10-core NEON MD)",
+     "128x128x16 256x128x16 512x128x16 512x256x16", "16x64x4",
+     vs_polymer_prepare},
+    {"gpu.polymer.scft.f32",
+     "fastest passing of Apple MPSGraph FFT (exL1/exL0/L1/L0 + .ev), "
+     "Accelerate vDSP_fft2d + 10-core GCD, and zero-malloc 10-core GCD SCFT",
+     "bm_gpu_polymer_scft_f32 (single-CB Metal 2D FFT BCH + Anderson SCFT)",
+     "64x64x32x8 128x128x32x8 128x128x64x8 256x256x32x4", "32x32x16x4",
+     vs_polymer_prepare},
+    {"polymer.hetero.flory.f32",
+     "fastest passing of Accelerate vForce + $NEWLAPACK + 10-core GCD and "
+     "zero-malloc 10-core GCD Flory-Huggins phase equilibria",
+     "bm_gpu_polymer_flory_f32 (HETERO TG-SRAM Metal + 10-core CPU Flory)",
+     "8192x4 16384x4 16384x8 32768x8", "1024x4", vs_polymer_prepare},
+    {"polymer.hetero.rheology.f32",
+     "fastest passing of Apple MPSGraph (exL1/exL0/L1/L0 + .ev), Accelerate "
+     "vForce/cblas + 10-core GCD, and zero-malloc 10-core GCD rheology",
+     "bm_gpu_polymer_rheology_f32 (HETERO Metal + 10-core NEON Rouse/Zimm/Tube)",
+     "256x256x64 512x256x64 512x512x64 1024x512x64", "32x64x16",
+     vs_polymer_prepare},
+    {"polymer.hetero.wlc.f32",
+     "fastest passing of Apple MPSGraph (exL1/exL0/L1/L0 + .ev), Accelerate "
+     "vForce + 10-core GCD, and zero-malloc 10-core GCD eWLC + OSF",
+     "bm_gpu_polymer_wlc_f32 (HETERO Metal + 10-core NEON eWLC + OSF/Manning)",
+     "262144 524288 1048576 2097152", "16384", vs_polymer_prepare},
+    {"polymer.hetero.constitutive.f32",
+     "fastest passing of Accelerate vForce + 10-core GCD and zero-malloc "
+     "10-core GCD log-conformation constitutive ODEs",
+     "bm_gpu_polymer_constitutive_f32 (HETERO Metal + 10-core CPU Log-Conf)",
+     "8192x128 16384x128 32768x128 32768x256", "1024x32", vs_polymer_prepare},
 };
 
 #define CASE_COUNT (sizeof cases / sizeof cases[0])
