@@ -804,12 +804,26 @@ static void herm_eig_d(uint32_t m, double *ar, double *ai, double *d,
         sub_i[k + 1u] = -mx * s * phi;
 
         double pr[32], pi[32], wr[32], wi[32];
+        const double *vk_r = vr[k], *vk_i = vi[k];
         for (uint32_t i = k + 1u; i < m; i++) {
-            double sr = 0.0, si = 0.0;
             const size_t row_off = (size_t)i * m;
-            for (uint32_t j = k + 1u; j < m; j++) {
-                double hr = ar[row_off + j], hi = ai[row_off + j];
-                double vjr = vr[k][j], vji = vi[k][j];
+            const double *ari = ar + row_off;
+            const double *aii = ai + row_off;
+            float64x2_t vsr = vdupq_n_f64(0.0);
+            float64x2_t vsi = vdupq_n_f64(0.0);
+            uint32_t j = k + 1u;
+            for (; j + 2u <= m; j += 2u) {
+                float64x2_t hr = vld1q_f64(ari + j);
+                float64x2_t hi = vld1q_f64(aii + j);
+                float64x2_t jr = vld1q_f64(vk_r + j);
+                float64x2_t ji = vld1q_f64(vk_i + j);
+                vsr = vfmsq_f64(vfmaq_f64(vsr, hr, jr), hi, ji);
+                vsi = vfmaq_f64(vfmaq_f64(vsi, hr, ji), hi, jr);
+            }
+            double sr = vaddvq_f64(vsr), si = vaddvq_f64(vsi);
+            for (; j < m; j++) {
+                double hr = ari[j], hi = aii[j];
+                double vjr = vk_r[j], vji = vk_i[j];
                 sr += hr * vjr - hi * vji;
                 si += hr * vji + hi * vjr;
             }
@@ -818,27 +832,43 @@ static void herm_eig_d(uint32_t m, double *ar, double *ai, double *d,
         }
         double dot_re = 0.0;
         for (uint32_t i = k + 1u; i < m; i++) {
-            dot_re += vr[k][i] * pr[i] + vi[k][i] * pi[i];
+            dot_re += vk_r[i] * pr[i] + vk_i[i] * pi[i];
         }
         double gam = 0.5 * beta * dot_re;
         for (uint32_t i = k + 1u; i < m; i++) {
-            wr[i] = pr[i] - gam * vr[k][i];
-            wi[i] = pi[i] - gam * vi[k][i];
+            wr[i] = pr[i] - gam * vk_r[i];
+            wi[i] = pi[i] - gam * vk_i[i];
         }
         for (uint32_t i = k + 1u; i < m; i++) {
-            double vir = vr[k][i], vii = vi[k][i];
+            double vir = vk_r[i], vii = vk_i[i];
             double wir = wr[i], wii = wi[i];
             size_t row_off = (size_t)i * m;
-            for (uint32_t j = k + 1u; j < m; j++) {
-                double vjr = vr[k][j], vji = vi[k][j];
+            double *ari = ar + row_off;
+            double *aii = ai + row_off;
+            float64x2_t v_vir = vdupq_n_f64(vir), v_vii = vdupq_n_f64(vii);
+            float64x2_t v_wir = vdupq_n_f64(wir), v_wii = vdupq_n_f64(wii);
+            uint32_t j = k + 1u;
+            for (; j + 2u <= m; j += 2u) {
+                float64x2_t jr = vld1q_f64(vk_r + j), ji = vld1q_f64(vk_i + j);
+                float64x2_t qr0 = vld1q_f64(wr + j), qi0 = vld1q_f64(wi + j);
+                float64x2_t dr = vfmaq_f64(vfmaq_f64(vmulq_f64(v_vir, qr0), v_vii, qi0),
+                                           v_wir, jr);
+                dr = vfmaq_f64(dr, v_wii, ji);
+                float64x2_t di = vfmaq_f64(vfmsq_f64(vmulq_f64(v_vii, qr0), v_vir, qi0),
+                                           v_wii, jr);
+                di = vfmsq_f64(di, v_wir, ji);
+                vst1q_f64(ari + j, vsubq_f64(vld1q_f64(ari + j), dr));
+                vst1q_f64(aii + j, vsubq_f64(vld1q_f64(aii + j), di));
+            }
+            for (; j < m; j++) {
+                double vjr = vk_r[j], vji = vk_i[j];
                 double wjr = wr[j], wji = wi[j];
-                // A[i,j] -= v_i w_j* + w_i v_j*
                 double dr = (vir * wjr + vii * wji) + (wir * vjr + wii * vji);
                 double di = (vii * wjr - vir * wji) + (wii * vjr - wir * vji);
-                ar[row_off + j] -= dr;
-                ai[row_off + j] -= di;
+                ari[j] -= dr;
+                aii[j] -= di;
             }
-            ai[row_off + i] = 0.0;
+            aii[i] = 0.0;
         }
     }
     if (m >= 2u) {
@@ -901,93 +931,180 @@ static void herm_eig_d(uint32_t m, double *ar, double *ai, double *d,
     canonicalize_herm_eigs_d(m, d, qr, qi, want_q);
 }
 
-// Real symmetric M x M eigensolver (M <= 64, in-place Q in a[row*m+col]).
-static void sym_eig_d(uint32_t m, double *a, double *d)
+static void sym_eig_sort_qt_d(uint32_t m, double *qt, double *d)
+{
+    for (uint32_t i = 0u; i + 1u < m; i++) {
+        uint32_t best = i;
+        double bv = d[i];
+        for (uint32_t j = i + 1u; j < m; j++) {
+            if (d[j] < bv) {
+                bv = d[j];
+                best = j;
+            }
+        }
+        if (best != i) {
+            d[best] = d[i];
+            d[i] = bv;
+            double *qi = qt + (size_t)i * m;
+            double *qb = qt + (size_t)best * m;
+            for (uint32_t row = 0u; row < m; row++) {
+                double t = qi[row]; qi[row] = qb[row]; qb[row] = t;
+            }
+        }
+    }
+    for (uint32_t col = 0u; col < m; col++) {
+        double *qc = qt + (size_t)col * m;
+        uint32_t pidx = 0u;
+        double pmag = -1.0;
+        for (uint32_t row = 0u; row < m; row++) {
+            double v = fabs(qc[row]);
+            if (v > pmag) { pmag = v; pidx = row; }
+        }
+        if (qc[pidx] < 0.0) {
+            for (uint32_t row = 0u; row < m; row++) qc[row] = -qc[row];
+        }
+    }
+}
+
+// Real symmetric M x M eigensolver (M <= 64).
+// Outputs transposed eigenvectors qt[eigenstate n * m + component row] using
+// contiguous stride-1 ARM64 NEON FP64 vector loops in Q-accumulation & tql2.
+static void sym_eig_qt_d(uint32_t m, double *a, double *qt, double *d,
+                         int do_sort)
 {
     if (m == 1u) {
         d[0] = a[0];
-        a[0] = 1.0;
+        qt[0] = 1.0;
         return;
     }
     double e[64];
     memset(e, 0, sizeof e);
 
-    // Standard EISPACK tred2 (in-place tridiagonalization + back-accumulation)
+    // Standard EISPACK tred2 tridiagonalization (row-major lower triangle)
     for (uint32_t ii = m - 1u; ii >= 1u; ii--) {
         uint32_t l = ii - 1u;
         double scale = 0.0;
+        double *aii = a + (size_t)ii * m;
         if (l > 0u) {
-            for (uint32_t k = 0u; k <= l; k++) {
-                scale += fabs(a[(size_t)ii * m + k]);
-            }
+            for (uint32_t k = 0u; k <= l; k++) scale += fabs(aii[k]);
             if (scale == 0.0) {
-                e[ii] = a[(size_t)ii * m + l];
+                e[ii] = aii[l];
                 d[ii] = 0.0;
             } else {
                 double h = 0.0;
+                double inv_s = 1.0 / scale;
                 for (uint32_t k = 0u; k <= l; k++) {
-                    double v = a[(size_t)ii * m + k] / scale;
-                    a[(size_t)ii * m + k] = v;
+                    double v = aii[k] * inv_s;
+                    aii[k] = v;
                     h += v * v;
                 }
-                double f = a[(size_t)ii * m + l];
+                double f = aii[l];
                 double g = f >= 0.0 ? -sqrt(h) : sqrt(h);
                 e[ii] = scale * g;
                 h -= f * g;
-                a[(size_t)ii * m + l] = f - g;
+                aii[l] = f - g;
+                double inv_h = 1.0 / h;
+                memset(e, 0, (size_t)(l + 1u) * sizeof(double));
+                // Lower-triangle symmetric matvec e = A * u in 100% stride-1 NEON
+                for (uint32_t j = 0u; j <= l; j++) {
+                    double uj = aii[j];
+                    a[(size_t)j * m + ii] = uj * inv_h;
+                    const double *aj = a + (size_t)j * m;
+                    float64x2_t vuj = vdupq_n_f64(uj);
+                    float64x2_t vg0 = vdupq_n_f64(0.0);
+                    float64x2_t vg1 = vdupq_n_f64(0.0);
+                    uint32_t k = 0u;
+                    for (; k + 4u <= j; k += 4u) {
+                        float64x2_t a0 = vld1q_f64(aj + k);
+                        float64x2_t a1 = vld1q_f64(aj + k + 2u);
+                        vg0 = vfmaq_f64(vg0, a0, vld1q_f64(aii + k));
+                        vg1 = vfmaq_f64(vg1, a1, vld1q_f64(aii + k + 2u));
+                        vst1q_f64(e + k, vfmaq_f64(vld1q_f64(e + k), vuj, a0));
+                        vst1q_f64(e + k + 2u, vfmaq_f64(vld1q_f64(e + k + 2u), vuj, a1));
+                    }
+                    for (; k + 2u <= j; k += 2u) {
+                        float64x2_t a0 = vld1q_f64(aj + k);
+                        vg0 = vfmaq_f64(vg0, a0, vld1q_f64(aii + k));
+                        vst1q_f64(e + k, vfmaq_f64(vld1q_f64(e + k), vuj, a0));
+                    }
+                    double gg = vaddvq_f64(vaddq_f64(vg0, vg1));
+                    for (; k < j; k++) {
+                        double ak = aj[k];
+                        gg += ak * aii[k];
+                        e[k] += uj * ak;
+                    }
+                    e[j] += gg + aj[j] * uj;
+                }
                 double ff = 0.0;
                 for (uint32_t j = 0u; j <= l; j++) {
-                    a[(size_t)j * m + ii] = a[(size_t)ii * m + j] / h;
-                    double gg = 0.0;
-                    for (uint32_t k = 0u; k <= j; k++) {
-                        gg += a[(size_t)j * m + k] * a[(size_t)ii * m + k];
-                    }
-                    for (uint32_t k = j + 1u; k <= l; k++) {
-                        gg += a[(size_t)k * m + j] * a[(size_t)ii * m + k];
-                    }
-                    e[j] = gg / h;
-                    ff += e[j] * a[(size_t)ii * m + j];
+                    e[j] *= inv_h;
+                    ff += e[j] * aii[j];
                 }
                 double hh = ff / (h + h);
                 for (uint32_t j = 0u; j <= l; j++) {
-                    double fj = a[(size_t)ii * m + j];
+                    double fj = aii[j];
                     double gj = e[j] - hh * fj;
                     e[j] = gj;
-                    for (uint32_t k = 0u; k <= j; k++) {
-                        a[(size_t)j * m + k] -=
-                            fj * e[k] + gj * a[(size_t)ii * m + k];
+                    double *aj = a + (size_t)j * m;
+                    float64x2_t vfj = vdupq_n_f64(fj);
+                    float64x2_t vgj = vdupq_n_f64(gj);
+                    uint32_t k = 0u;
+                    for (; k + 4u <= j + 1u; k += 4u) {
+                        float64x2_t va0 = vld1q_f64(aj + k);
+                        float64x2_t va1 = vld1q_f64(aj + k + 2u);
+                        va0 = vfmsq_f64(vfmsq_f64(va0, vfj, vld1q_f64(e + k)), vgj, vld1q_f64(aii + k));
+                        va1 = vfmsq_f64(vfmsq_f64(va1, vfj, vld1q_f64(e + k + 2u)), vgj, vld1q_f64(aii + k + 2u));
+                        vst1q_f64(aj + k, va0);
+                        vst1q_f64(aj + k + 2u, va1);
                     }
+                    for (; k + 2u <= j + 1u; k += 2u) {
+                        float64x2_t va = vld1q_f64(aj + k);
+                        va = vfmsq_f64(va, vfj, vld1q_f64(e + k));
+                        va = vfmsq_f64(va, vgj, vld1q_f64(aii + k));
+                        vst1q_f64(aj + k, va);
+                    }
+                    for (; k <= j; k++) aj[k] -= fj * e[k] + gj * aii[k];
                 }
                 d[ii] = h;
             }
         } else {
-            e[ii] = a[(size_t)ii * m + l];
+            e[ii] = aii[l];
             d[ii] = 0.0;
         }
     }
-    d[0] = 0.0;
-    e[0] = 0.0;
-    for (uint32_t i = 0u; i < m; i++) {
-        if (d[i] != 0.0) {
-            for (uint32_t j = 0u; j < i; j++) {
-                double g = 0.0;
-                for (uint32_t k = 0u; k < i; k++) {
-                    g += a[(size_t)i * m + k] * a[(size_t)k * m + j];
-                }
-                for (uint32_t k = 0u; k < i; k++) {
-                    a[(size_t)k * m + j] -= g * a[(size_t)k * m + i];
-                }
-            }
-        }
-        d[i] = a[(size_t)i * m + i];
-        a[(size_t)i * m + i] = 1.0;
+
+    // Back-accumulate transposed Q directly: qt[col * m + row] = Q[row, col]
+    double h_sav[64];
+    for (uint32_t i = 0u; i < m; i++) h_sav[i] = d[i];
+    for (uint32_t i = 0u; i < m; i++) d[i] = a[(size_t)i * m + i];
+    memset(qt, 0, (size_t)m * m * sizeof(double));
+    for (uint32_t i = 0u; i < m; i++) qt[(size_t)i * m + i] = 1.0;
+
+    for (uint32_t i = 1u; i < m; i++) {
+        if (h_sav[i] == 0.0) continue;
+        const double *ui = a + (size_t)i * m;
+        double u_div_h[64];
+        for (uint32_t k = 0u; k < i; k++) u_div_h[k] = a[(size_t)k * m + i];
         for (uint32_t j = 0u; j < i; j++) {
-            a[(size_t)j * m + i] = 0.0;
-            a[(size_t)i * m + j] = 0.0;
+            double *qj = qt + (size_t)j * m;
+            uint32_t k = 0u;
+            float64x2_t vg = vdupq_n_f64(0.0);
+            for (; k + 2u <= i; k += 2u) {
+                vg = vfmaq_f64(vg, vld1q_f64(ui + k), vld1q_f64(qj + k));
+            }
+            double g = vaddvq_f64(vg);
+            for (; k < i; k++) g += ui[k] * qj[k];
+            float64x2_t vgv = vdupq_n_f64(g);
+            k = 0u;
+            for (; k + 2u <= i; k += 2u) {
+                float64x2_t vq = vld1q_f64(qj + k);
+                vst1q_f64(qj + k, vfmsq_f64(vq, vgv, vld1q_f64(u_div_h + k)));
+            }
+            for (; k < i; k++) qj[k] -= g * u_div_h[k];
         }
     }
 
-    // Real implicit QL (tql2)
+    // Real implicit QL (tql2) with contiguous stride-1 NEON Givens rotations on qt
     for (uint32_t i = 1u; i < m; i++) e[i - 1u] = e[i];
     e[m - 1u] = 0.0;
     for (uint32_t l = 0u; l < m; l++) {
@@ -1025,13 +1142,31 @@ static void sym_eig_d(uint32_t m, double *a, double *d)
                 p = s * rr;
                 d[i + 1u] = g + p;
                 g = c * rr - b;
-                for (uint32_t row = 0u; row < m; row++) {
-                    size_t o0 = (size_t)row * m + i;
-                    size_t o1 = o0 + 1u;
-                    double f0 = a[o1];
-                    double g0 = a[o0];
-                    a[o1] = s * g0 + c * f0;
-                    a[o0] = c * g0 - s * f0;
+                double *q0 = qt + (size_t)i * m;
+                double *q1 = qt + (size_t)(i + 1u) * m;
+                float64x2_t vc = vdupq_n_f64(c);
+                float64x2_t vs = vdupq_n_f64(s);
+                uint32_t row = 0u;
+                for (; row + 4u <= m; row += 4u) {
+                    float64x2_t vg0 = vld1q_f64(q0 + row);
+                    float64x2_t vf0 = vld1q_f64(q1 + row);
+                    float64x2_t vg1 = vld1q_f64(q0 + row + 2u);
+                    float64x2_t vf1 = vld1q_f64(q1 + row + 2u);
+                    vst1q_f64(q1 + row, vfmaq_f64(vmulq_f64(vc, vf0), vs, vg0));
+                    vst1q_f64(q0 + row, vfmsq_f64(vmulq_f64(vc, vg0), vs, vf0));
+                    vst1q_f64(q1 + row + 2u, vfmaq_f64(vmulq_f64(vc, vf1), vs, vg1));
+                    vst1q_f64(q0 + row + 2u, vfmsq_f64(vmulq_f64(vc, vg1), vs, vf1));
+                }
+                for (; row + 2u <= m; row += 2u) {
+                    float64x2_t vg0 = vld1q_f64(q0 + row);
+                    float64x2_t vf0 = vld1q_f64(q1 + row);
+                    vst1q_f64(q1 + row, vfmaq_f64(vmulq_f64(vc, vf0), vs, vg0));
+                    vst1q_f64(q0 + row, vfmsq_f64(vmulq_f64(vc, vg0), vs, vf0));
+                }
+                for (; row < m; row++) {
+                    double g0 = q0[row], f0 = q1[row];
+                    q1[row] = s * g0 + c * f0;
+                    q0[row] = c * g0 - s * f0;
                 }
             }
             if (!broken) {
@@ -1042,42 +1177,7 @@ static void sym_eig_d(uint32_t m, double *a, double *d)
         }
     }
 
-    // Sort eigenvalues ascending + permute columns + canonical sign
-    for (uint32_t i = 0u; i + 1u < m; i++) {
-        uint32_t best = i;
-        double bv = d[i];
-        for (uint32_t j = i + 1u; j < m; j++) {
-            if (d[j] < bv) {
-                bv = d[j];
-                best = j;
-            }
-        }
-        if (best != i) {
-            d[best] = d[i];
-            d[i] = bv;
-            for (uint32_t row = 0u; row < m; row++) {
-                size_t oi = (size_t)row * m + i;
-                size_t ob = (size_t)row * m + best;
-                double t = a[oi]; a[oi] = a[ob]; a[ob] = t;
-            }
-        }
-    }
-    for (uint32_t col = 0u; col < m; col++) {
-        uint32_t pidx = 0u;
-        double pmag = -1.0;
-        for (uint32_t row = 0u; row < m; row++) {
-            double v = fabs(a[(size_t)row * m + col]);
-            if (v > pmag) {
-                pmag = v;
-                pidx = row;
-            }
-        }
-        if (a[(size_t)pidx * m + col] < 0.0) {
-            for (uint32_t row = 0u; row < m; row++) {
-                a[(size_t)row * m + col] = -a[(size_t)row * m + col];
-            }
-        }
-    }
+    if (do_sort) sym_eig_sort_qt_d(m, qt, d);
 }
 
 // Complex W x W inversion via partial-pivoting LU (W <= 16).
@@ -1118,57 +1218,118 @@ static int cmat_inv_d(uint32_t w, const double *ar_in, const double *ai_in,
         double sdr = dr / dmx, sdi = di / dmx;
         double dden = sdr * sdr + sdi * sdi;
         if (!isfinite(dden) || !(dden > 0.0)) return 0;
+        const double *uk_r = ur + (size_t)k * w;
+        const double *uk_i = ui + (size_t)k * w;
         for (uint32_t i = k + 1u; i < w; i++) {
-            double nr = ur[(size_t)i * w + k] / dmx;
-            double ni = ui[(size_t)i * w + k] / dmx;
+            double *ui_r = ur + (size_t)i * w;
+            double *ui_i = ui + (size_t)i * w;
+            double nr = ui_r[k] / dmx;
+            double ni = ui_i[k] / dmx;
             double lr = (nr * sdr + ni * sdi) / dden;
             double li = (ni * sdr - nr * sdi) / dden;
-            ur[(size_t)i * w + k] = lr;
-            ui[(size_t)i * w + k] = li;
-            for (uint32_t j = k + 1u; j < w; j++) {
-                double ukr = ur[(size_t)k * w + j];
-                double uki = ui[(size_t)k * w + j];
-                ur[(size_t)i * w + j] -= (lr * ukr - li * uki);
-                ui[(size_t)i * w + j] -= (lr * uki + li * ukr);
+            ui_r[k] = lr;
+            ui_i[k] = li;
+            float64x2_t vlr = vdupq_n_f64(lr), vli = vdupq_n_f64(li);
+            uint32_t j = k + 1u;
+            for (; j + 2u <= w; j += 2u) {
+                float64x2_t kr = vld1q_f64(uk_r + j), ki = vld1q_f64(uk_i + j);
+                float64x2_t rr = vld1q_f64(ui_r + j), ri = vld1q_f64(ui_i + j);
+                rr = vfmaq_f64(vfmsq_f64(rr, vlr, kr), vli, ki);
+                ri = vfmsq_f64(vfmsq_f64(ri, vlr, ki), vli, kr);
+                vst1q_f64(ui_r + j, rr);
+                vst1q_f64(ui_i + j, ri);
+            }
+            for (; j < w; j++) {
+                double ukr = uk_r[j], uki = uk_i[j];
+                ui_r[j] -= (lr * ukr - li * uki);
+                ui_i[j] -= (lr * uki + li * ukr);
             }
         }
     }
 
-    // Solve for each column col = 0..w-1 of I
-    for (uint32_t col = 0u; col < w; col++) {
-        double yr[16], yi[16];
-        for (uint32_t i = 0u; i < w; i++) {
-            yr[i] = (piv[i] == col) ? 1.0 : 0.0;
-            yi[i] = 0.0;
-            for (uint32_t j = 0u; j < i; j++) {
-                double lr = ur[(size_t)i * w + j];
-                double li = ui[(size_t)i * w + j];
-                yr[i] -= (lr * yr[j] - li * yi[j]);
-                yi[i] -= (lr * yi[j] + li * yr[j]);
+    // Solve L * U * X = P * I row-by-row across all w columns simultaneously in NEON FP64
+    memset(ir_out, 0, (size_t)w * w * sizeof(double));
+    memset(ii_out, 0, (size_t)w * w * sizeof(double));
+    for (uint32_t i = 0u; i < w; i++) ir_out[(size_t)i * w + piv[i]] = 1.0;
+
+    for (uint32_t i = 1u; i < w; i++) {
+        double *xr = ir_out + (size_t)i * w;
+        double *xi = ii_out + (size_t)i * w;
+        const double *li_r = ur + (size_t)i * w;
+        const double *li_i = ui + (size_t)i * w;
+        for (uint32_t j = 0u; j < i; j++) {
+            double lr = li_r[j], li = li_i[j];
+            if (lr == 0.0 && li == 0.0) continue;
+            const double *yr = ir_out + (size_t)j * w;
+            const double *yi = ii_out + (size_t)j * w;
+            float64x2_t vlr = vdupq_n_f64(lr), vli = vdupq_n_f64(li);
+            uint32_t c = 0u;
+            for (; c + 2u <= w; c += 2u) {
+                float64x2_t br = vld1q_f64(yr + c), bi = vld1q_f64(yi + c);
+                float64x2_t ar0 = vld1q_f64(xr + c), ai0 = vld1q_f64(xi + c);
+                ar0 = vfmaq_f64(vfmsq_f64(ar0, vlr, br), vli, bi);
+                ai0 = vfmsq_f64(vfmsq_f64(ai0, vlr, bi), vli, br);
+                vst1q_f64(xr + c, ar0);
+                vst1q_f64(xi + c, ai0);
+            }
+            for (; c < w; c++) {
+                double br = yr[c], bi = yi[c];
+                xr[c] -= (lr * br - li * bi);
+                xi[c] -= (lr * bi + li * br);
             }
         }
-        for (int ii = (int)w - 1; ii >= 0; ii--) {
-            uint32_t i = (uint32_t)ii;
-            double sr = yr[i], si = yi[i];
-            for (uint32_t j = i + 1u; j < w; j++) {
-                double uij_r = ur[(size_t)i * w + j];
-                double uij_i = ui[(size_t)i * w + j];
-                double xj_r = ir_out[(size_t)j * w + col];
-                double xj_i = ii_out[(size_t)j * w + col];
-                sr -= (uij_r * xj_r - uij_i * xj_i);
-                si -= (uij_r * xj_i + uij_i * xj_r);
+    }
+
+    for (int ii = (int)w - 1; ii >= 0; ii--) {
+        uint32_t i = (uint32_t)ii;
+        double *xr = ir_out + (size_t)i * w;
+        double *xi = ii_out + (size_t)i * w;
+        const double *ui_r = ur + (size_t)i * w;
+        const double *ui_i = ui + (size_t)i * w;
+        for (uint32_t j = i + 1u; j < w; j++) {
+            double ujr = ui_r[j], uji = ui_i[j];
+            const double *yr = ir_out + (size_t)j * w;
+            const double *yi = ii_out + (size_t)j * w;
+            float64x2_t vur = vdupq_n_f64(ujr), vui = vdupq_n_f64(uji);
+            uint32_t c = 0u;
+            for (; c + 2u <= w; c += 2u) {
+                float64x2_t br = vld1q_f64(yr + c), bi = vld1q_f64(yi + c);
+                float64x2_t ar0 = vld1q_f64(xr + c), ai0 = vld1q_f64(xi + c);
+                ar0 = vfmaq_f64(vfmsq_f64(ar0, vur, br), vui, bi);
+                ai0 = vfmsq_f64(vfmsq_f64(ai0, vur, bi), vui, br);
+                vst1q_f64(xr + c, ar0);
+                vst1q_f64(xi + c, ai0);
             }
-            double dr = ur[(size_t)i * w + i];
-            double di = ui[(size_t)i * w + i];
-            double dmx = fabs(dr) > fabs(di) ? fabs(dr) : fabs(di);
-            double sdr = dr / dmx, sdi = di / dmx;
-            double dden = sdr * sdr + sdi * sdi;
-            double snr = sr / dmx, sni = si / dmx;
-            double xr = (snr * sdr + sni * sdi) / dden;
-            double xi = (sni * sdr - snr * sdi) / dden;
-            if (!isfinite(xr) || !isfinite(xi)) return 0;
-            ir_out[(size_t)i * w + col] = xr;
-            ii_out[(size_t)i * w + col] = xi;
+            for (; c < w; c++) {
+                double br = yr[c], bi = yi[c];
+                xr[c] -= (ujr * br - uji * bi);
+                xi[c] -= (ujr * bi + uji * br);
+            }
+        }
+        double dr = ui_r[i], di = ui_i[i];
+        double dmx = fabs(dr) > fabs(di) ? fabs(dr) : fabs(di);
+        if (!isfinite(dmx) || !(dmx > 0.0)) return 0;
+        double sdr = dr / dmx, sdi = di / dmx;
+        double dden = sdr * sdr + sdi * sdi;
+        double inv_r = (sdr / dden) / dmx;
+        double inv_i = (-sdi / dden) / dmx;
+        if (!isfinite(inv_r) || !isfinite(inv_i)) return 0;
+        float64x2_t vir = vdupq_n_f64(inv_r), vii = vdupq_n_f64(inv_i);
+        uint32_t c = 0u;
+        for (; c + 2u <= w; c += 2u) {
+            float64x2_t sr = vld1q_f64(xr + c), si = vld1q_f64(xi + c);
+            float64x2_t nr = vfmsq_f64(vmulq_f64(sr, vir), si, vii);
+            float64x2_t ni = vfmaq_f64(vmulq_f64(sr, vii), si, vir);
+            vst1q_f64(xr + c, nr);
+            vst1q_f64(xi + c, ni);
+        }
+        for (; c < w; c++) {
+            double sr = xr[c], si = xi[c];
+            xr[c] = sr * inv_r - si * inv_i;
+            xi[c] = sr * inv_i + si * inv_r;
+        }
+        for (uint32_t c2 = 0u; c2 < w; c2++) {
+            if (!isfinite(xr[c2]) || !isfinite(xi[c2])) return 0;
         }
     }
     return 1;
@@ -1179,18 +1340,31 @@ static inline void cmat_mul_d(uint32_t w, const double *ar, const double *ai,
                               double *ci)
 {
     for (uint32_t i = 0u; i < w; i++) {
-        for (uint32_t j = 0u; j < w; j++) {
-            double sr = 0.0, si = 0.0;
-            for (uint32_t k = 0u; k < w; k++) {
-                double a_r = ar[(size_t)i * w + k];
-                double a_i = ai[(size_t)i * w + k];
-                double b_r = br[(size_t)k * w + j];
-                double b_i = bi[(size_t)k * w + j];
-                sr += a_r * b_r - a_i * b_i;
-                si += a_r * b_i + a_i * b_r;
+        double *cri = cr + (size_t)i * w;
+        double *cii = ci + (size_t)i * w;
+        const double *ari = ar + (size_t)i * w;
+        const double *aii = ai + (size_t)i * w;
+        memset(cri, 0, (size_t)w * sizeof(double));
+        memset(cii, 0, (size_t)w * sizeof(double));
+        for (uint32_t k = 0u; k < w; k++) {
+            double a_r = ari[k], a_i = aii[k];
+            if (a_r == 0.0 && a_i == 0.0) continue;
+            const double *brk = br + (size_t)k * w;
+            const double *bik = bi + (size_t)k * w;
+            float64x2_t var = vdupq_n_f64(a_r), vai = vdupq_n_f64(a_i);
+            uint32_t j = 0u;
+            for (; j + 2u <= w; j += 2u) {
+                float64x2_t b_r = vld1q_f64(brk + j), b_i = vld1q_f64(bik + j);
+                float64x2_t sr = vld1q_f64(cri + j), si = vld1q_f64(cii + j);
+                sr = vfmsq_f64(vfmaq_f64(sr, var, b_r), vai, b_i);
+                si = vfmaq_f64(vfmaq_f64(si, var, b_i), vai, b_r);
+                vst1q_f64(cri + j, sr);
+                vst1q_f64(cii + j, si);
             }
-            cr[(size_t)i * w + j] = sr;
-            ci[(size_t)i * w + j] = si;
+            for (; j < w; j++) {
+                cri[j] += a_r * brk[j] - a_i * bik[j];
+                cii[j] += a_r * bik[j] + a_i * brk[j];
+            }
         }
     }
 }
@@ -1200,19 +1374,31 @@ static inline void cmat_mul_dag_b_d(uint32_t w, const double *ar,
                                     const double *bi, double *cr, double *ci)
 {
     for (uint32_t i = 0u; i < w; i++) {
+        const double *ari = ar + (size_t)i * w;
+        const double *aii = ai + (size_t)i * w;
+        double *cri = cr + (size_t)i * w;
+        double *cii = ci + (size_t)i * w;
         for (uint32_t j = 0u; j < w; j++) {
-            double sr = 0.0, si = 0.0;
-            for (uint32_t k = 0u; k < w; k++) {
-                double a_r = ar[(size_t)i * w + k];
-                double a_i = ai[(size_t)i * w + k];
-                // B^dag[k, j] = conj(B[j, k])
-                double b_r = br[(size_t)j * w + k];
-                double b_i = -bi[(size_t)j * w + k];
-                sr += a_r * b_r - a_i * b_i;
-                si += a_r * b_i + a_i * b_r;
+            const double *brj = br + (size_t)j * w;
+            const double *bij = bi + (size_t)j * w;
+            float64x2_t vsr = vdupq_n_f64(0.0), vsi = vdupq_n_f64(0.0);
+            uint32_t k = 0u;
+            for (; k + 2u <= w; k += 2u) {
+                float64x2_t a_r = vld1q_f64(ari + k), a_i = vld1q_f64(aii + k);
+                float64x2_t b_r = vld1q_f64(brj + k), b_i = vld1q_f64(bij + k);
+                // a * conj(b) = (ar*br + ai*bi) + i*(ai*br - ar*bi)
+                vsr = vfmaq_f64(vfmaq_f64(vsr, a_r, b_r), a_i, b_i);
+                vsi = vfmsq_f64(vfmaq_f64(vsi, a_i, b_r), a_r, b_i);
             }
-            cr[(size_t)i * w + j] = sr;
-            ci[(size_t)i * w + j] = si;
+            double sr = vaddvq_f64(vsr), si = vaddvq_f64(vsi);
+            for (; k < w; k++) {
+                double a_r = ari[k], a_i = aii[k];
+                double b_r = brj[k], b_i = bij[k];
+                sr += a_r * b_r + a_i * b_i;
+                si += a_i * b_r - a_r * b_i;
+            }
+            cri[j] = sr;
+            cii[j] = si;
         }
     }
 }
@@ -1222,19 +1408,30 @@ static inline void cmat_mul_dag_a_d(uint32_t w, const double *ar,
                                     const double *bi, double *cr, double *ci)
 {
     for (uint32_t i = 0u; i < w; i++) {
-        for (uint32_t j = 0u; j < w; j++) {
-            double sr = 0.0, si = 0.0;
-            for (uint32_t k = 0u; k < w; k++) {
-                // A^dag[i, k] = conj(A[k, i])
-                double a_r = ar[(size_t)k * w + i];
-                double a_i = -ai[(size_t)k * w + i];
-                double b_r = br[(size_t)k * w + j];
-                double b_i = bi[(size_t)k * w + j];
-                sr += a_r * b_r - a_i * b_i;
-                si += a_r * b_i + a_i * b_r;
+        double *cri = cr + (size_t)i * w;
+        double *cii = ci + (size_t)i * w;
+        memset(cri, 0, (size_t)w * sizeof(double));
+        memset(cii, 0, (size_t)w * sizeof(double));
+        for (uint32_t k = 0u; k < w; k++) {
+            double a_r = ar[(size_t)k * w + i];
+            double a_i = -ai[(size_t)k * w + i];
+            if (a_r == 0.0 && a_i == 0.0) continue;
+            const double *brk = br + (size_t)k * w;
+            const double *bik = bi + (size_t)k * w;
+            float64x2_t var = vdupq_n_f64(a_r), vai = vdupq_n_f64(a_i);
+            uint32_t j = 0u;
+            for (; j + 2u <= w; j += 2u) {
+                float64x2_t b_r = vld1q_f64(brk + j), b_i = vld1q_f64(bik + j);
+                float64x2_t sr = vld1q_f64(cri + j), si = vld1q_f64(cii + j);
+                sr = vfmsq_f64(vfmaq_f64(sr, var, b_r), vai, b_i);
+                si = vfmaq_f64(vfmaq_f64(si, var, b_i), vai, b_r);
+                vst1q_f64(cri + j, sr);
+                vst1q_f64(cii + j, si);
             }
-            cr[(size_t)i * w + j] = sr;
-            ci[(size_t)i * w + j] = si;
+            for (; j < w; j++) {
+                cri[j] += a_r * brk[j] - a_i * bik[j];
+                cii[j] += a_r * bik[j] + a_i * brk[j];
+            }
         }
     }
 }
@@ -3646,7 +3843,16 @@ static void bdg_worker(void *raw, uint32_t pid, uint32_t nparts)
     const uint32_t max_it = p->max_iters;
     const uint32_t and_m = p->anderson_m;
 
-    double h_nambu[64 * 64], evals[64];
+    int sl_hq = -1;
+    double *hq_buf = (double *)cm_scratch_alloc(2u * (size_t)m * m * sizeof(double), &sl_hq);
+    if (hq_buf == NULL) {
+        st.st |= CM_ST_MEMORY;
+        job->parts[pid] = st;
+        return;
+    }
+    double *h_nambu = hq_buf;
+    double *qt_nambu = hq_buf + (size_t)m * m;
+    double evals[64], th_vec[64];
     double delta[32], f_delta[32], resid[32];
     double hist_x[5][32], hist_f[5][32], hist_r[5][32];
 
@@ -3709,24 +3915,32 @@ static void bdg_worker(void *raw, uint32_t pid, uint32_t nparts)
                 h_nambu[(size_t)(i + ns) * m + i] = delta[i];
             }
 
-            sym_eig_d(m, h_nambu, evals);
+            sym_eig_qt_d(m, h_nambu, qt_nambu, evals, 0);
 
-            // Fermi-Dirac gap closure:
+            // Fermi-Dirac gap closure (precompute th[n] once -> 32x fewer tanh() + NEON FMA):
             // Delta_i = (U_i / 2) * sum_{n=0}^{2N-1} u_{ni} v_{ni} * th(E_n)
+            for (uint32_t n = 0u; n < m; n++) {
+                th_vec[n] = bdg_thermal_factor_d(evals[n], bz, two_kbt, zero_temp);
+            }
+            memset(f_delta, 0, (size_t)ns * sizeof(double));
+            for (uint32_t n = 0u; n < m; n++) {
+                double tn = th_vec[n];
+                if (tn == 0.0) continue;
+                const double *un = qt_nambu + (size_t)n * m;
+                const double *vn = un + ns;
+                float64x2_t vtn = vdupq_n_f64(tn);
+                uint32_t i = 0u;
+                for (; i + 2u <= ns; i += 2u) {
+                    float64x2_t acc = vld1q_f64(f_delta + i);
+                    float64x2_t prod = vmulq_f64(vld1q_f64(un + i), vld1q_f64(vn + i));
+                    vst1q_f64(f_delta + i, vfmaq_f64(acc, prod, vtn));
+                }
+                for (; i < ns; i++) f_delta[i] += (un[i] * vn[i]) * tn;
+            }
             res_inf = 0.0;
             for (uint32_t i = 0u; i < ns; i++) {
                 double ui_eff = 0.5 * u_pair * job->u_site[i];
-                double acc = 0.0;
-                if (ui_eff != 0.0) {
-                    for (uint32_t n = 0u; n < m; n++) {
-                        double u_ni = h_nambu[(size_t)i * m + n];
-                        double v_ni = h_nambu[(size_t)(i + ns) * m + n];
-                        double th =
-                            bdg_thermal_factor_d(evals[n], bz, two_kbt, zero_temp);
-                        acc += (u_ni * v_ni) * th;
-                    }
-                }
-                f_delta[i] = ui_eff * acc;
+                f_delta[i] *= ui_eff;
                 resid[i] = f_delta[i] - delta[i];
                 double ar = fabs(resid[i]);
                 if (ar > res_inf) res_inf = ar;
@@ -3767,47 +3981,62 @@ static void bdg_worker(void *raw, uint32_t pid, uint32_t nparts)
                 }
                 int used_diis = 0;
                 if (hist_cnt >= 2u) {
-                    double mat[6][6], rhs[6], sol[6];
+                    uint32_t md = hist_cnt - 1u;
+                    uint32_t last = md;
+                    double mat[6][6], rhs[6], gam[6], sol[6];
                     memset(mat, 0, sizeof mat);
                     memset(rhs, 0, sizeof rhs);
                     double tr_b = 0.0;
-                    for (uint32_t a = 0u; a < hist_cnt; a++) {
-                        for (uint32_t b = a; b < hist_cnt; b++) {
+                    for (uint32_t a = 0u; a < md; a++) {
+                        for (uint32_t b = a; b < md; b++) {
                             double dot = 0.0;
                             for (uint32_t i = 0u; i < ns; i++) {
-                                dot += hist_r[a][i] * hist_r[b][i];
+                                double dra = hist_r[last][i] - hist_r[a][i];
+                                double drb = hist_r[last][i] - hist_r[b][i];
+                                dot += dra * drb;
                             }
                             mat[a][b] = dot;
                             mat[b][a] = dot;
                         }
+                        double rd = 0.0;
+                        for (uint32_t i = 0u; i < ns; i++) {
+                            rd += (hist_r[last][i] - hist_r[a][i]) * hist_r[last][i];
+                        }
+                        rhs[a] = rd;
                         tr_b += mat[a][a];
-                        mat[a][hist_cnt] = -1.0;
-                        mat[hist_cnt][a] = 1.0;
-                        rhs[a] = 0.0;
                     }
-                    double reg = 1e-10 * (tr_b / (double)hist_cnt) + 1e-22;
-                    for (uint32_t a = 0u; a < hist_cnt; a++) mat[a][a] += reg;
-                    mat[hist_cnt][hist_cnt] = 0.0;
-                    rhs[hist_cnt] = 1.0;
-                    if (solve_small_real_d(hist_cnt + 1u, mat, rhs, sol)) {
+                    double reg = 1e-5 * (tr_b / (double)md) + 1e-16;
+                    for (uint32_t a = 0u; a < md; a++) mat[a][a] += reg;
+                    if (solve_small_real_d(md, mat, rhs, gam)) {
+                        double sum_g = 0.0, sol_l1 = 0.0;
+                        for (uint32_t a = 0u; a < md; a++) {
+                            sol[a] = gam[a];
+                            sum_g += gam[a];
+                            sol_l1 += fabs(gam[a]);
+                        }
+                        sol[last] = 1.0 - sum_g;
+                        sol_l1 += fabs(sol[last]);
                         double cand[32];
                         double d_bound = 0.0;
+                        int all_pos = 1;
                         for (uint32_t i = 0u; i < ns; i++) {
                             double ax = fabs(delta[i]);
                             double af = fabs(f_delta[i]);
                             if (ax > d_bound) d_bound = ax;
                             if (af > d_bound) d_bound = af;
+                            if (!(delta[i] > 0.0 && f_delta[i] > 0.0)) all_pos = 0;
                         }
                         double lim = 10.0 * d_bound + 1.0;
-                        int ok = 1;
-                        for (uint32_t i = 0u; i < ns; i++) {
-                            double xbar = 0.0, fbar = 0.0;
-                            for (uint32_t a = 0u; a < hist_cnt; a++) {
-                                xbar += sol[a] * hist_x[a][i];
-                                fbar += sol[a] * hist_f[a][i];
+                        int ok = (sol_l1 <= 10.0);
+                        for (uint32_t i = 0u; ok && i < ns; i++) {
+                            double xbar = hist_x[last][i], fbar = hist_f[last][i];
+                            for (uint32_t a = 0u; a < md; a++) {
+                                xbar -= gam[a] * (hist_x[last][i] - hist_x[a][i]);
+                                fbar -= gam[a] * (hist_f[last][i] - hist_f[a][i]);
                             }
                             cand[i] = (1.0 - beta) * xbar + beta * fbar;
-                            if (!isfinite(cand[i]) || fabs(cand[i]) > lim) {
+                            if (!isfinite(cand[i]) || fabs(cand[i]) > lim ||
+                                (all_pos && cand[i] <= 0.0)) {
                                 ok = 0;
                                 break;
                             }
@@ -3826,21 +4055,25 @@ static void bdg_worker(void *raw, uint32_t pid, uint32_t nparts)
             }
         }
 
-        // If evals_out or evecs_out requested and we updated delta on last step,
-        // re-diagonalize at final delta so spectrum strictly matches delta_out.
-        if ((job->evals_out != NULL || job->evecs_out != NULL) && !conv) {
-            memset(h_nambu, 0, (size_t)m * m * sizeof(double));
-            for (uint32_t i = 0u; i < ns; i++) {
-                for (uint32_t j = 0u; j < ns; j++) {
-                    double v = job->h0_sym[(size_t)i * ns + j];
-                    if (i == j) v -= mu;
-                    h_nambu[(size_t)i * m + j] = v;
-                    h_nambu[(size_t)(i + ns) * m + (j + ns)] = -v;
+        // If evals_out or evecs_out requested: re-diagonalize if !conv, or just
+        // sort the already-computed eigenpairs once!
+        if (job->evals_out != NULL || job->evecs_out != NULL) {
+            if (!conv) {
+                memset(h_nambu, 0, (size_t)m * m * sizeof(double));
+                for (uint32_t i = 0u; i < ns; i++) {
+                    for (uint32_t j = 0u; j < ns; j++) {
+                        double v = job->h0_sym[(size_t)i * ns + j];
+                        if (i == j) v -= mu;
+                        h_nambu[(size_t)i * m + j] = v;
+                        h_nambu[(size_t)(i + ns) * m + (j + ns)] = -v;
+                    }
+                    h_nambu[(size_t)i * m + (i + ns)] = delta[i];
+                    h_nambu[(size_t)(i + ns) * m + i] = delta[i];
                 }
-                h_nambu[(size_t)i * m + (i + ns)] = delta[i];
-                h_nambu[(size_t)(i + ns) * m + i] = delta[i];
+                sym_eig_qt_d(m, h_nambu, qt_nambu, evals, 1);
+            } else {
+                sym_eig_sort_qt_d(m, qt_nambu, evals);
             }
-            sym_eig_d(m, h_nambu, evals);
         }
 
         float *dout = job->delta_out + (size_t)s * ns;
@@ -3863,12 +4096,9 @@ static void bdg_worker(void *raw, uint32_t pid, uint32_t nparts)
         }
         if (job->evecs_out != NULL) {
             float *vo = job->evecs_out + (size_t)s * m * m;
-            // Eigenstate-major [s, eigenstate n, comp row]
-            for (uint32_t n = 0u; n < m; n++) {
-                float *vn = vo + (size_t)n * m;
-                for (uint32_t row = 0u; row < m; row++) {
-                    vn[row] = (float)h_nambu[(size_t)row * m + n];
-                }
+            // qt_nambu is already eigenstate-major [eigenstate n, comp row]!
+            for (size_t idx = 0u; idx < (size_t)m * m; idx++) {
+                vo[idx] = (float)qt_nambu[idx];
             }
         }
         if (job->metrics_out != NULL) {
@@ -3885,6 +4115,7 @@ static void bdg_worker(void *raw, uint32_t pid, uint32_t nparts)
             st.aux += res_inf;
         }
     }
+    cm_scratch_free(hq_buf, sl_hq);
     job->parts[pid] = st;
 }
 

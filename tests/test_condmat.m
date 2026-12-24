@@ -1589,7 +1589,9 @@ static void test_hw_parity(id<MTLDevice> dev, id<MTLCommandQueue> q)
         }
         float *sw = (float *)bsw.contents;
         for (uint32_t s = 0u; s < nb; s++) {
-            sw[4u * s + 0u] = 0.05f + 0.02f * (float)(s % 8u);
+            uint32_t ti = s % 8u;
+            sw[4u * s + 0u] = (ti < 6u) ? (0.04f + 0.015f * (float)ti)
+                                        : (0.30f + 0.05f * (float)(ti - 6u));
             sw[4u * s + 1u] = 1.8f + 0.1f * (float)(s / 8u);
             sw[4u * s + 2u] = -0.2f + 0.05f * (float)(s % 5u);
             sw[4u * s + 3u] = 0.0f;
