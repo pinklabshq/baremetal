@@ -135,5 +135,6 @@
 #include <baremetal/fracture.h>
 #include <baremetal/cosmo.h>
 #include <baremetal/game.h>
+#include <baremetal/xray.h>
 
 #endif
