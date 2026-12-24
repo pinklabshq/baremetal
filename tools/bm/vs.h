@@ -1293,4 +1293,12 @@ bm_status vs_condmat_prepare(const vs_request *request, vs_pair *pair,
 // and zero-malloc 10-core GCD baselines.
 bm_status vs_combust_prepare(const vs_request *request, vs_pair *pair,
                              char *message, size_t message_size);
+// Whole-machine baremetal computational fracture mechanics, phase-field
+// brittle cracks, bond/state-based peridynamics, LEFM J/M-integral SIFs,
+// NASGRO/Wheeler fatigue RUL, cohesive-zone interfaces, and 2D FFT
+// Boussinesq-Cerruti elastic contact cases raced head to head against Apple
+// MPSGraph (ex1/ex0/l1/l0 + .ev), Accelerate (vDSP FFT/vector, vForce), and
+// zero-malloc 10-core GCD.
+bm_status vs_fracture_prepare(const vs_request *request, vs_pair *pair,
+                              char *message, size_t message_size);
 #endif

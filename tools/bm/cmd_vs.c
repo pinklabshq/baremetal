@@ -4796,6 +4796,45 @@ static const vs_case cases[] = {
      "10-core GCD evaporating D^2 spray + MOMIC soot",
      "bm_gpu_combust_spray_f32 (HETERO Metal + 10-core NEON spray/MOMIC)",
      COMBUST_SPRAY_SIZES, "2048x16", vs_combust_prepare},
+    // Whole-machine baremetal computational fracture mechanics engine
+    // (single-CB 2D Miehe phase-field cracks, HETERO 3D OSB peridynamics,
+    // HETERO batched LEFM J/M-integrals, HETERO NASGRO+Wheeler fatigue RUL,
+    // HETERO Xu-Needleman/BK cohesive zones, and single-CB 2D FFT
+    // Boussinesq-Cerruti elastic contact) raced head to head against Apple
+    // MPSGraph (ex1/ex0/l1/l0 + .ev), Accelerate (vDSP FFT/vector, vForce),
+    // and zero-malloc 10-core GCD.
+    {"gpu.fracture.phasefield.f32",
+     "fastest passing of Apple MPSGraph (ex1/ex0/l1/l0 + .ev), Accelerate "
+     "vDSP + 10-core GCD, and zero-malloc 10-core GCD",
+     "bm_gpu_fracture_phasefield_f32 (single-CB Metal Miehe Q4 + AT2 PCG)",
+     "128x128x32 256x256x32 384x384x32 512x512x16", "32x32x8",
+     vs_fracture_prepare},
+    {"fracture.hetero.peridyn.f32",
+     "fastest passing of Apple MPSGraph (ex1/ex0/l1/l0 + .ev), Accelerate "
+     "vForce + 10-core GCD, and zero-malloc 10-core GCD",
+     "bm_gpu_fracture_peridyn_f32 (HETERO Metal 3D OSB + 10c NEON)",
+     "32768x32 65536x32 131072x32 131072x64", "4096x16", vs_fracture_prepare},
+    {"fracture.hetero.jintegral.f32",
+     "fastest passing of Apple MPSGraph (ex1/ex0/l1/l0 + .ev), Accelerate "
+     "vDSP + 10-core GCD, and zero-malloc 10-core GCD",
+     "bm_gpu_fracture_jintegral_f32 (HETERO Metal df2 J/M-Int + 10c NEON)",
+     "256x512 512x512 1024x512 1024x1024", "32x128", vs_fracture_prepare},
+    {"fracture.hetero.fatigue.f32",
+     "fastest passing of Accelerate vForce + 10-core GCD and zero-malloc "
+     "10-core GCD NASGRO + Wheeler RUL",
+     "bm_gpu_fracture_fatigue_f32 (HETERO Metal TG-SRAM NASGRO + 10c NEON)",
+     "8192x256 16384x256 32768x256 32768x512", "1024x64", vs_fracture_prepare},
+    {"fracture.hetero.czm.f32",
+     "fastest passing of Apple MPSGraph (ex1/ex0/l1/l0 + .ev), Accelerate "
+     "vForce + 10-core GCD, and zero-malloc 10-core GCD",
+     "bm_gpu_fracture_czm_f32 (HETERO Metal CZM + 3x3 Tangent + 10c NEON)",
+     "262144 524288 1048576 2097152", "16384", vs_fracture_prepare},
+    {"gpu.fracture.contact.f32",
+     "fastest passing of Apple MPSGraph FFT (ex1/ex0/l1/l0 + .ev), Accelerate "
+     "vDSP_fft2d + 10-core GCD, and zero-malloc 10-core GCD",
+     "bm_gpu_fracture_contact_f32 (single-CB Metal 2D FFT Polonsky-Keer)",
+     "128x128x32 256x256x32 512x512x16 512x512x32", "64x64x8",
+     vs_fracture_prepare},
 };
 
 #define CASE_COUNT (sizeof cases / sizeof cases[0])
