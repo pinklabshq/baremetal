@@ -350,7 +350,8 @@ if(NOT CMAKE_C_FLAGS MATCHES "-fsanitize" AND NOT BM_SANITIZE)
             $<TARGET_FILE:test_mag> $<TARGET_FILE:test_hydro>
             $<TARGET_FILE:test_photonics> $<TARGET_FILE:test_condmat>
             $<TARGET_FILE:test_combust> $<TARGET_FILE:test_fracture>
-            $<TARGET_FILE:test_cosmo> $<TARGET_FILE:test_game>)
+            $<TARGET_FILE:test_cosmo> $<TARGET_FILE:test_game>
+            $<TARGET_FILE:test_xray>)
   set_tests_properties(sme_streaming_only PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 # The listings under tests/sme say the check itself works: it must reject SVE
@@ -3122,3 +3123,12 @@ target_link_libraries(test_game PRIVATE
   "-framework Foundation")
 add_test(NAME game_hw COMMAND test_game hw)
 set_tests_properties(game_hw PROPERTIES LABELS hw TIMEOUT 600)
+
+bm_add_test(test_xray SOURCES test_xray.m)
+target_compile_options(test_xray PRIVATE
+  $<$<COMPILE_LANGUAGE:OBJC>:-fobjc-arc>)
+target_link_libraries(test_xray PRIVATE
+  "-framework Metal"
+  "-framework Foundation")
+add_test(NAME xray_hw COMMAND test_xray hw)
+set_tests_properties(xray_hw PROPERTIES LABELS hw TIMEOUT 600)
