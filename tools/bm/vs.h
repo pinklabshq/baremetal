@@ -1322,4 +1322,14 @@ bm_status vs_cosmo_prepare(const vs_request *request, vs_pair *pair,
 // $NEWLAPACK sgesv_), and zero-malloc 10-core GCD baselines.
 bm_status vs_game_prepare(const vs_request *request, vs_pair *pair,
                           char *message, size_t message_size);
+
+// Whole-machine baremetal computational crystallography, Bragg structure
+// factors, Debye total scattering I(Q) & PDF G(r), powder XRD Rietveld
+// refinement, single-CB 3D CDI phase retrieval, N-beam dynamical electron
+// diffraction (Bloch-wave), and polydisperse SAXS/SANS + Percus-Yevick cases
+// raced head to head against Apple MPSGraph (ex1/ex0/l1/l0 + .ev), Accelerate
+// ($NEWLAPACK cheevd_/cheev_/dposv_, vDSP FFT, vForce, cblas), and zero-malloc
+// 10-core GCD.
+bm_status vs_xray_prepare(const vs_request *request, vs_pair *pair,
+                          char *message, size_t message_size);
 #endif

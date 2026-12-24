@@ -4919,6 +4919,44 @@ static const vs_case cases[] = {
      "10-core GCD exact hypercube Shapley + Banzhaf",
      "bm_gpu_game_shapley_f32 (HETERO Metal 5-bit + 10-core NEON 4-bit)",
      GAME_SHAPLEY_SIZES, "16x10", vs_game_prepare},
+    // Whole-machine baremetal computational crystallography, X-ray/neutron
+    // diffraction, Debye PDF, powder Rietveld refinement, 3D CDI phase
+    // retrieval, N-beam dynamical electron diffraction (Bloch-wave), and
+    // polydisperse SAXS/SANS + Percus-Yevick engine raced head to head against
+    // Apple MPSGraph (ex1/ex0/l1/l0 + .ev), Accelerate ($NEWLAPACK, vDSP FFT,
+    // vForce, cblas), and zero-malloc 10-core GCD.
+    {"xray.hetero.sfac.f32",
+     "fastest passing of Apple MPSGraph (ex1/ex0/l1/l0 + .ev), Accelerate "
+     "cblas+vForce + 10-core GCD, and zero-malloc 10-core GCD",
+     "bm_gpu_xray_sfac_f32 (HETERO Metal SRAM + 10c NEON Cromer-Mann)",
+     "4096x256 8192x256 8192x512 16384x512", "512x64", vs_xray_prepare},
+    {"xray.hetero.debye.f32",
+     "fastest passing of Apple MPSGraph (ex1/ex0/l1/l0 + .ev), Accelerate "
+     "vForce + 10-core GCD, and zero-malloc 10-core GCD",
+     "bm_gpu_xray_debye_f32 (HETERO Metal 2D-tiled + 10c NEON Debye PDF)",
+     "1024x128 2048x128 2048x256 4096x256", "256x64", vs_xray_prepare},
+    {"xray.hetero.rietveld.f32",
+     "fastest passing of Apple MPSGraph (ex1/ex0/l1/l0 + .ev), Accelerate "
+     "vForce+$NEWLAPACK + 10-core GCD, and zero-malloc 10-core GCD",
+     "bm_gpu_xray_rietveld_f32 (HETERO Metal TG-LM + 10c NEON Rietveld)",
+     "64x1024x32 128x1024x32 128x2048x64 256x2048x64", "16x256x16",
+     vs_xray_prepare},
+    {"gpu.xray.cdi3d.f32",
+     "fastest passing of Apple MPSGraph 3D FFT (ex1/ex0/l1/l0 + .ev), "
+     "Accelerate vDSP 3D FFT + 10-core GCD, and zero-malloc 10-core GCD",
+     "bm_gpu_xray_cdi3d_f32 (single-CB Metal fused 3D FFT HIO CDI)",
+     "32x32x32x32 64x64x64x16 64x64x64x32 128x128x64x8", "32x32x32x8",
+     vs_xray_prepare},
+    {"xray.hetero.bloch.f32",
+     "fastest passing of Accelerate $NEWLAPACK cheevd_/cheev_ + 10-core GCD "
+     "and zero-malloc 10-core GCD Bloch-wave eigensolver",
+     "bm_gpu_xray_bloch_f32 (HETERO Metal sg32/tg49 + 10c NEON Bloch-wave)",
+     "1024x25 2048x25 1024x49 2048x49", "128x19", vs_xray_prepare},
+    {"xray.hetero.saxs.f32",
+     "fastest passing of Apple MPSGraph (ex1/ex0/l1/l0 + .ev), Accelerate "
+     "vForce + 10-core GCD, and zero-malloc 10-core GCD",
+     "bm_gpu_xray_saxs_f32 (HETERO Metal Schultz+PY + 10c NEON SAXS)",
+     "2048x128 4096x128 4096x256 8192x256", "256x64", vs_xray_prepare},
 };
 
 #define CASE_COUNT (sizeof cases / sizeof cases[0])
