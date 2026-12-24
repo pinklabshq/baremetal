@@ -3044,6 +3044,53 @@ static inline uint32_t validate_mzi_arr(const float *m, uint32_t n_mzi)
     return 0u;
 }
 
+// Pure ARM64 NEON 4-wide sincos (< 1.5 ULP for |x| <= 1e5, scalar fallback)
+static inline void neon_sincos_f32(float32x4_t x, float32x4_t *s_out,
+                                   float32x4_t *c_out)
+{
+    if (vmaxvq_f32(vabsq_f32(x)) > 1.0e5f) {
+        float xv[4], sv[4], cv[4];
+        vst1q_f32(xv, x);
+        for (int k = 0; k < 4; k++) {
+            sv[k] = sinf(xv[k]);
+            cv[k] = cosf(xv[k]);
+        }
+        *s_out = vld1q_f32(sv);
+        *c_out = vld1q_f32(cv);
+        return;
+    }
+    const float32x4_t inv_pio2 = vdupq_n_f32(0.63661977236758134308f);
+    const float32x4_t pio2_1 = vdupq_n_f32(1.5707962512969970703125f);
+    const float32x4_t pio2_2 = vdupq_n_f32(7.54978941586159635335e-8f);
+    const float32x4_t pio2_3 = vdupq_n_f32(5.39030252995776476554e-15f);
+    float32x4_t qf = vrndnq_f32(vmulq_f32(x, inv_pio2));
+    int32x4_t qi = vcvtq_s32_f32(qf);
+    float32x4_t r = vfmsq_f32(x, qf, pio2_1);
+    r = vfmsq_f32(r, qf, pio2_2);
+    r = vfmsq_f32(r, qf, pio2_3);
+    float32x4_t r2 = vmulq_f32(r, r);
+    float32x4_t ps = vfmaq_f32(vdupq_n_f32(8.3321608736e-3f), r2,
+                               vdupq_n_f32(-1.9515295891e-4f));
+    ps = vfmaq_f32(vdupq_n_f32(-1.6666654611e-1f), r2, ps);
+    float32x4_t sv = vfmaq_f32(r, vmulq_f32(r, r2), ps);
+    float32x4_t pc = vfmaq_f32(vdupq_n_f32(-1.388731625493765e-3f), r2,
+                               vdupq_n_f32(2.443315711809948e-5f));
+    pc = vfmaq_f32(vdupq_n_f32(4.166664568298827e-2f), r2, pc);
+    float32x4_t cv = vfmaq_f32(vdupq_n_f32(1.0f), r2, vdupq_n_f32(-0.5f));
+    cv = vfmaq_f32(cv, vmulq_f32(r2, r2), pc);
+    uint32x4_t swap_m = vtstq_u32(vreinterpretq_u32_s32(qi), vdupq_n_u32(1u));
+    float32x4_t s1 = vbslq_f32(swap_m, cv, sv);
+    float32x4_t c1 = vbslq_f32(swap_m, sv, cv);
+    uint32x4_t s_neg = vtstq_u32(vreinterpretq_u32_s32(qi), vdupq_n_u32(2u));
+    uint32x4_t c_neg = vtstq_u32(
+        vreinterpretq_u32_s32(vaddq_s32(qi, vdupq_n_s32(1))), vdupq_n_u32(2u));
+    uint32x4_t sign_bit = vdupq_n_u32(0x80000000u);
+    *s_out = vreinterpretq_f32_u32(
+        veorq_u32(vreinterpretq_u32_f32(s1), vandq_u32(s_neg, sign_bit)));
+    *c_out = vreinterpretq_f32_u32(
+        veorq_u32(vreinterpretq_u32_f32(c1), vandq_u32(c_neg, sign_bit)));
+}
+
 static inline void eval_microring(double lam, const float *rp, c64 *t_th,
                                   c64 *t_dr)
 {
@@ -3128,13 +3175,67 @@ static void circuit_worker(void *ctx, uint32_t idx)
     }
     if (atomic_load_explicit(&j->st, memory_order_relaxed) != 0u) return;
 
-    c64 *S = NULL;
-    if (p->kind == BM_PHOTONICS_CIRCUIT_MZI ||
-        p->kind == BM_PHOTONICS_CIRCUIT_MZI_RING) {
-        S = (c64 *)malloc((size_t)N * N * sizeof(c64));
-        if (!S) {
-            st_or_atomic(&j->st, PH_ST_MEMORY);
-            return;
+    float sr[BM_PHOTONICS_CIRCUIT_MAX_PORTS * BM_PHOTONICS_CIRCUIT_MAX_PORTS];
+    float si[BM_PHOTONICS_CIRCUIT_MAX_PORTS * BM_PHOTONICS_CIRCUIT_MAX_PORTS];
+    float sh_th0[2048], sh_dsp[2048], sh_eta[2048];
+    float sh_cph[2048], sh_sph[2048];
+    float sh_op_c[BM_PHOTONICS_CIRCUIT_MAX_PORTS];
+    float sh_op_s[BM_PHOTONICS_CIRCUIT_MAX_PORTS];
+    float sh_r1[BM_PHOTONICS_CIRCUIT_MAX_PORTS];
+    float sh_r2a[BM_PHOTONICS_CIRCUIT_MAX_PORTS];
+    float sh_r12a[BM_PHOTONICS_CIRCUIT_MAX_PORTS];
+    float sh_k12a[BM_PHOTONICS_CIRCUIT_MAX_PORTS];
+    double sh_opd[BM_PHOTONICS_CIRCUIT_MAX_PORTS];
+    if ((p->kind == BM_PHOTONICS_CIRCUIT_MZI ||
+         p->kind == BM_PHOTONICS_CIRCUIT_MZI_RING) &&
+        s0 < s1) {
+        if (sh_m) {
+            uint32_t i = 0u;
+            for (; i + 4u <= n_mzi; i += 4u) {
+                float32x4x4_t mv = vld4q_f32(j->mzi_in + (size_t)i * 4u);
+                vst1q_f32(sh_th0 + i, mv.val[0]);
+                vst1q_f32(sh_dsp + i, mv.val[2]);
+                vst1q_f32(sh_eta + i, mv.val[3]);
+                float32x4_t sv, cv;
+                neon_sincos_f32(mv.val[1], &sv, &cv);
+                vst1q_f32(sh_sph + i, sv);
+                vst1q_f32(sh_cph + i, cv);
+            }
+            for (; i < n_mzi; i++) {
+                const float *mp = j->mzi_in + (size_t)i * 4u;
+                sh_th0[i] = mp[0];
+                sh_sph[i] = sinf(mp[1]);
+                sh_cph[i] = cosf(mp[1]);
+                sh_dsp[i] = mp[2];
+                sh_eta[i] = mp[3];
+            }
+            if (j->drive_in != NULL) {
+                uint32_t r = 0u;
+                for (; r + 4u <= N; r += 4u) {
+                    float32x4_t sv, cv;
+                    neon_sincos_f32(vld1q_f32(j->drive_in + r), &sv, &cv);
+                    vst1q_f32(sh_op_s + r, sv);
+                    vst1q_f32(sh_op_c + r, cv);
+                }
+                for (; r < N; r++) {
+                    sh_op_s[r] = sinf(j->drive_in[r]);
+                    sh_op_c[r] = cosf(j->drive_in[r]);
+                }
+            }
+        }
+        if (p->kind == BM_PHOTONICS_CIRCUIT_MZI_RING && sh_r) {
+            for (uint32_t r = 0u; r < N; r++) {
+                const float *rp = j->ring_in + (size_t)r * 4u;
+                float r1 = rp[0], r2 = rp[1], al = rp[2];
+                sh_r1[r] = r1;
+                sh_r2a[r] = r2 * al;
+                sh_r12a[r] = r1 * r2 * al;
+                sh_k12a[r] = (r2 < 1.0f)
+                                 ? (fmaxf(0.0f, 1.0f - r1 * r1) *
+                                    fmaxf(0.0f, 1.0f - r2 * r2) * al)
+                                 : 0.0f;
+                sh_opd[r] = (double)rp[3];
+            }
         }
     }
 
@@ -3255,119 +3356,333 @@ static void circuit_worker(void *ctx, uint32_t idx)
                 }
             }
         } else {
-            // MZI or MZI_RING: N x N Clements rectangular MZI mesh
+            // MZI or MZI_RING: N x N Clements rectangular MZI mesh (NEON SoA f32)
             double lam = (double)j->sweep_in[b];
+            float dlam_f = j->sweep_in[b] - p->lambda_ref;
             double dlam = lam - (double)p->lambda_ref;
             const float *mb = sh_m ? j->mzi_in : j->mzi_in + (size_t)b * n_mzi * 4u;
             const float *pb = j->drive_in
                                   ? (sh_m ? j->drive_in : j->drive_in + (size_t)b * N)
                                   : NULL;
 
-            // Initialize S = I_N (row-major)
-            memset(S, 0, (size_t)N * N * sizeof(c64));
-            for (uint32_t i = 0u; i < N; i++) S[(size_t)i * N + i] = c_make(1.0, 0.0);
+            float t00r_v[2048], t00i_v[2048], t01_v[2048];
+            float t10r_v[2048], t10i_v[2048], t11_v[2048];
+            {
+                float32x4_t vdlam = vdupq_n_f32(dlam_f);
+                float32x4_t vhalf = vdupq_n_f32(0.5f);
+                uint32x4_t th_ok = vdupq_n_u32(~0u);
+                uint32_t i = 0u;
+                if (sh_m) {
+                    for (; i + 4u <= n_mzi; i += 4u) {
+                        float32x4_t th0 = vld1q_f32(sh_th0 + i);
+                        float32x4_t dsp = vld1q_f32(sh_dsp + i);
+                        float32x4_t eta = vld1q_f32(sh_eta + i);
+                        float32x4_t cph = vld1q_f32(sh_cph + i);
+                        float32x4_t sph = vld1q_f32(sh_sph + i);
+                        float32x4_t th = vfmaq_f32(th0, dsp, vdlam);
+                        float32x4_t dz = vsubq_f32(th, th);
+                        th_ok = vandq_u32(th_ok, vceqq_f32(dz, dz));
+                        float32x4_t sth, cth;
+                        neon_sincos_f32(vmulq_f32(vhalf, th), &sth, &cth);
+                        float32x4_t ec = vmulq_f32(eta, cth);
+                        float32x4_t es = vmulq_f32(eta, sth);
+                        vst1q_f32(t00r_v + i, vmulq_f32(ec, cph));
+                        vst1q_f32(t00i_v + i, vmulq_f32(ec, sph));
+                        vst1q_f32(t01_v + i, vnegq_f32(es));
+                        vst1q_f32(t10r_v + i, vmulq_f32(es, cph));
+                        vst1q_f32(t10i_v + i, vmulq_f32(es, sph));
+                        vst1q_f32(t11_v + i, ec);
+                    }
+                } else {
+                    for (; i + 4u <= n_mzi; i += 4u) {
+                        float32x4x4_t mv = vld4q_f32(mb + (size_t)i * 4u);
+                        float32x4_t th = vfmaq_f32(mv.val[0], mv.val[2], vdlam);
+                        float32x4_t dz = vsubq_f32(th, th);
+                        th_ok = vandq_u32(th_ok, vceqq_f32(dz, dz));
+                        float32x4_t sth, cth, sph, cph;
+                        neon_sincos_f32(vmulq_f32(vhalf, th), &sth, &cth);
+                        neon_sincos_f32(mv.val[1], &sph, &cph);
+                        float32x4_t ec = vmulq_f32(mv.val[3], cth);
+                        float32x4_t es = vmulq_f32(mv.val[3], sth);
+                        vst1q_f32(t00r_v + i, vmulq_f32(ec, cph));
+                        vst1q_f32(t00i_v + i, vmulq_f32(ec, sph));
+                        vst1q_f32(t01_v + i, vnegq_f32(es));
+                        vst1q_f32(t10r_v + i, vmulq_f32(es, cph));
+                        vst1q_f32(t10i_v + i, vmulq_f32(es, sph));
+                        vst1q_f32(t11_v + i, ec);
+                    }
+                }
+                if (vminvq_u32(th_ok) == 0u) {
+                    st_or_atomic(&j->st, PH_ST_NONFINITE);
+                    return;
+                }
+                for (; i < n_mzi; i++) {
+                    const float *mp = mb + (size_t)i * 4u;
+                    float th_f = (float)((double)mp[0] +
+                                         (mp[2] != 0.0f ? (double)mp[2] * dlam : 0.0));
+                    if (!isfinite(th_f)) {
+                        st_or_atomic(&j->st, PH_ST_NONFINITE);
+                        return;
+                    }
+                    float c_th = mp[3] * cosf(0.5f * th_f);
+                    float s_th = mp[3] * sinf(0.5f * th_f);
+                    float c_ph = sh_m ? sh_cph[i] : cosf(mp[1]);
+                    float s_ph = sh_m ? sh_sph[i] : sinf(mp[1]);
+                    t00r_v[i] = c_th * c_ph;
+                    t00i_v[i] = c_th * s_ph;
+                    t01_v[i] = -s_th;
+                    t10r_v[i] = s_th * c_ph;
+                    t10i_v[i] = s_th * s_ph;
+                    t11_v[i] = c_th;
+                }
+            }
 
-            // Apply N alternating layers of 2x2 Clements MZI blocks (total N*(N-1)/2 MZIs)
+            // Initialize S = I_N (SoA row-major)
+            memset(sr, 0, (size_t)N * N * sizeof(float));
+            memset(si, 0, (size_t)N * N * sizeof(float));
+            for (uint32_t i = 0u; i < N; i++) sr[(size_t)i * N + i] = 1.0f;
+
+            // Apply N alternating layers of 2x2 Clements MZI blocks (4-wide NEON)
             uint32_t mzi_idx = 0u;
             for (uint32_t lay = 0u; lay < N; lay++) {
                 uint32_t start = lay & 1u;
                 for (uint32_t r0 = start; r0 + 1u < N; r0 += 2u) {
-                    const float *mp = mb + (size_t)mzi_idx * 4u;
+                    float t00r = t00r_v[mzi_idx], t00i = t00i_v[mzi_idx];
+                    float t01 = t01_v[mzi_idx];
+                    float t10r = t10r_v[mzi_idx], t10i = t10i_v[mzi_idx];
+                    float t11 = t11_v[mzi_idx];
                     mzi_idx++;
-                    double th = (double)mp[0] +
-                                (mp[2] != 0.0f ? (double)mp[2] * dlam : 0.0);
-                    if (!isfinite((float)th)) {
-                        free(S);
+
+                    float *r0r = sr + (size_t)r0 * N;
+                    float *r0i = si + (size_t)r0 * N;
+                    float *r1r = sr + (size_t)(r0 + 1u) * N;
+                    float *r1i = si + (size_t)(r0 + 1u) * N;
+                    float32x4_t vt00r = vdupq_n_f32(t00r), vt00i = vdupq_n_f32(t00i);
+                    float32x4_t vt01 = vdupq_n_f32(t01);
+                    float32x4_t vt10r = vdupq_n_f32(t10r), vt10i = vdupq_n_f32(t10i);
+                    float32x4_t vt11 = vdupq_n_f32(t11);
+                    uint32_t c = 0u;
+                    for (; c + 4u <= N; c += 4u) {
+                        float32x4_t ur = vld1q_f32(r0r + c), ui = vld1q_f32(r0i + c);
+                        float32x4_t vr = vld1q_f32(r1r + c), vi = vld1q_f32(r1i + c);
+                        float32x4_t nr0 = vfmaq_f32(
+                            vfmsq_f32(vmulq_f32(vt00r, ur), vt00i, ui), vt01, vr);
+                        float32x4_t ni0 = vfmaq_f32(
+                            vfmaq_f32(vmulq_f32(vt00r, ui), vt00i, ur), vt01, vi);
+                        float32x4_t nr1 = vfmaq_f32(
+                            vfmsq_f32(vmulq_f32(vt10r, ur), vt10i, ui), vt11, vr);
+                        float32x4_t ni1 = vfmaq_f32(
+                            vfmaq_f32(vmulq_f32(vt10r, ui), vt10i, ur), vt11, vi);
+                        vst1q_f32(r0r + c, nr0);
+                        vst1q_f32(r0i + c, ni0);
+                        vst1q_f32(r1r + c, nr1);
+                        vst1q_f32(r1i + c, ni1);
+                    }
+                    for (; c < N; c++) {
+                        float ur = r0r[c], ui = r0i[c], vr = r1r[c], vi = r1i[c];
+                        r0r[c] = (t00r * ur - t00i * ui) + t01 * vr;
+                        r0i[c] = (t00r * ui + t00i * ur) + t01 * vi;
+                        r1r[c] = (t10r * ur - t10i * ui) + t11 * vr;
+                        r1i[c] = (t10r * ui + t10i * ur) + t11 * vi;
+                    }
+                }
+            }
+
+            // Combined output phase screen + optional per-port microring filter bank (4-wide NEON)
+            float row_fr[BM_PHOTONICS_CIRCUIT_MAX_PORTS];
+            float row_fi[BM_PHOTONICS_CIRCUIT_MAX_PORTS];
+            float drop_T[BM_PHOTONICS_CIRCUIT_MAX_PORTS];
+            int have_row_scale = (pb != NULL || p->kind == BM_PHOTONICS_CIRCUIT_MZI_RING);
+            if (have_row_scale) {
+                float op_c_loc[BM_PHOTONICS_CIRCUIT_MAX_PORTS];
+                float op_s_loc[BM_PHOTONICS_CIRCUIT_MAX_PORTS];
+                const float *opc = sh_m ? sh_op_c : op_c_loc;
+                const float *ops = sh_m ? sh_op_s : op_s_loc;
+                if (pb != NULL && !sh_m) {
+                    uint32_t r = 0u;
+                    for (; r + 4u <= N; r += 4u) {
+                        float32x4_t sv, cv;
+                        neon_sincos_f32(vld1q_f32(pb + r), &sv, &cv);
+                        vst1q_f32(op_s_loc + r, sv);
+                        vst1q_f32(op_c_loc + r, cv);
+                    }
+                    for (; r < N; r++) {
+                        op_s_loc[r] = sinf(pb[r]);
+                        op_c_loc[r] = cosf(pb[r]);
+                    }
+                }
+                if (p->kind == BM_PHOTONICS_CIRCUIT_MZI_RING) {
+                    const float *rb =
+                        sh_r ? j->ring_in : j->ring_in + (size_t)b * N * 4u;
+                    float phi_red[BM_PHOTONICS_CIRCUIT_MAX_PORTS];
+                    float r1_loc[BM_PHOTONICS_CIRCUIT_MAX_PORTS];
+                    float r2a_loc[BM_PHOTONICS_CIRCUIT_MAX_PORTS];
+                    float r12a_loc[BM_PHOTONICS_CIRCUIT_MAX_PORTS];
+                    float k12a_loc[BM_PHOTONICS_CIRCUIT_MAX_PORTS];
+                    const float *p_r1 = sh_r ? sh_r1 : r1_loc;
+                    const float *p_r2a = sh_r ? sh_r2a : r2a_loc;
+                    const float *p_r12a = sh_r ? sh_r12a : r12a_loc;
+                    const float *p_k12a = sh_r ? sh_k12a : k12a_loc;
+                    double inv_lam = 1.0 / lam;
+                    for (uint32_t r = 0u; r < N; r++) {
+                        double opd = sh_r ? sh_opd[r] : (double)rb[(size_t)r * 4u + 3u];
+                        double cyc = opd * inv_lam;
+                        double phi_d = (2.0 * M_PI) * cyc;
+                        if (!isfinite((float)phi_d)) {
+                            st_or_atomic(&j->st, PH_ST_NONFINITE);
+                            return;
+                        }
+                        phi_red[r] = (float)((2.0 * M_PI) * (cyc - rint(cyc)));
+                        if (!sh_r) {
+                            const float *rp = rb + (size_t)r * 4u;
+                            float r1 = rp[0], r2 = rp[1], al = rp[2];
+                            r1_loc[r] = r1;
+                            r2a_loc[r] = r2 * al;
+                            r12a_loc[r] = r1 * r2 * al;
+                            k12a_loc[r] = (r2 < 1.0f)
+                                              ? (fmaxf(0.0f, 1.0f - r1 * r1) *
+                                                 fmaxf(0.0f, 1.0f - r2 * r2) * al)
+                                              : 0.0f;
+                        }
+                    }
+                    uint32_t r = 0u;
+                    float32x4_t vone = vdupq_n_f32(1.0f);
+                    for (; r + 4u <= N; r += 4u) {
+                        float32x4_t ep_s, ep_c;
+                        neon_sincos_f32(vld1q_f32(phi_red + r), &ep_s, &ep_c);
+                        float32x4_t vr1 = vld1q_f32(p_r1 + r);
+                        float32x4_t vr2a = vld1q_f32(p_r2a + r);
+                        float32x4_t vr12a = vld1q_f32(p_r12a + r);
+                        float32x4_t vk12a = vld1q_f32(p_k12a + r);
+                        float32x4_t dr = vfmsq_f32(vone, vr12a, ep_c);
+                        float32x4_t di = vnegq_f32(vmulq_f32(vr12a, ep_s));
+                        float32x4_t dm = vfmaq_f32(vmulq_f32(dr, dr), di, di);
+                        float32x4_t nr = vfmsq_f32(vr1, vr2a, ep_c);
+                        float32x4_t ni = vnegq_f32(vmulq_f32(vr2a, ep_s));
+                        float32x4_t thr = vdivq_f32(
+                            vfmaq_f32(vmulq_f32(nr, dr), ni, di), dm);
+                        float32x4_t thi = vdivq_f32(
+                            vfmsq_f32(vmulq_f32(ni, dr), nr, di), dm);
+                        float32x4_t tdr = vdivq_f32(vk12a, dm);
+                        if (pb != NULL) {
+                            float32x4_t oc = vld1q_f32(opc + r);
+                            float32x4_t os = vld1q_f32(ops + r);
+                            float32x4_t fr = vfmsq_f32(vmulq_f32(oc, thr), os, thi);
+                            float32x4_t fi = vfmaq_f32(vmulq_f32(oc, thi), os, thr);
+                            vst1q_f32(row_fr + r, fr);
+                            vst1q_f32(row_fi + r, fi);
+                        } else {
+                            vst1q_f32(row_fr + r, thr);
+                            vst1q_f32(row_fi + r, thi);
+                        }
+                        vst1q_f32(drop_T + r, tdr);
+                    }
+                    for (; r < N; r++) {
+                        float ec = cosf(phi_red[r]), es = sinf(phi_red[r]);
+                        float dr = 1.0f - p_r12a[r] * ec;
+                        float di = -p_r12a[r] * es;
+                        float dm = dr * dr + di * di;
+                        float nr = p_r1[r] - p_r2a[r] * ec;
+                        float ni = -p_r2a[r] * es;
+                        float thr = (nr * dr + ni * di) / dm;
+                        float thi = (ni * dr - nr * di) / dm;
+                        if (pb != NULL) {
+                            row_fr[r] = opc[r] * thr - ops[r] * thi;
+                            row_fi[r] = opc[r] * thi + ops[r] * thr;
+                        } else {
+                            row_fr[r] = thr;
+                            row_fi[r] = thi;
+                        }
+                        drop_T[r] = p_k12a[r] / dm;
+                    }
+                } else {
+                    for (uint32_t r = 0u; r < N; r++) {
+                        row_fr[r] = opc[r];
+                        row_fi[r] = ops[r];
+                        drop_T[r] = 0.0f;
+                    }
+                }
+            } else {
+                for (uint32_t r = 0u; r < N; r++) drop_T[r] = 0.0f;
+            }
+
+            float col_n2[BM_PHOTONICS_CIRCUIT_MAX_PORTS];
+            if (j->power_out != NULL) {
+                memset(col_n2, 0, (size_t)N * sizeof(float));
+            }
+            float *so = j->smat_out + (size_t)b * N * N * 2u;
+            uint32x4_t ok_acc = vdupq_n_u32(~0u);
+            for (uint32_t r = 0u; r < N; r++) {
+                const float *rr = sr + (size_t)r * N;
+                const float *ri = si + (size_t)r * N;
+                float *dst = so + (size_t)r * N * 2u;
+                float fr = have_row_scale ? row_fr[r] : 1.0f;
+                float fi = have_row_scale ? row_fi[r] : 0.0f;
+                float32x4_t vfr = vdupq_n_f32(fr), vfi = vdupq_n_f32(fi);
+                uint32_t c = 0u;
+                for (; c + 4u <= N; c += 4u) {
+                    float32x4_t xr = vld1q_f32(rr + c), xi = vld1q_f32(ri + c);
+                    float32x4_t yr = have_row_scale
+                                         ? vfmsq_f32(vmulq_f32(vfr, xr), vfi, xi)
+                                         : xr;
+                    float32x4_t yi = have_row_scale
+                                         ? vfmaq_f32(vmulq_f32(vfr, xi), vfi, xr)
+                                         : xi;
+                    float32x4_t zr = vsubq_f32(yr, yr);
+                    float32x4_t zi = vsubq_f32(yi, yi);
+                    ok_acc = vandq_u32(ok_acc, vandq_u32(vceqq_f32(zr, zr),
+                                                         vceqq_f32(zi, zi)));
+                    float32x4x2_t pair = {{yr, yi}};
+                    vst2q_f32(dst + c * 2u, pair);
+                    if (j->power_out != NULL) {
+                        float32x4_t cn = vld1q_f32(col_n2 + c);
+                        cn = vfmaq_f32(vfmaq_f32(cn, yr, yr), yi, yi);
+                        vst1q_f32(col_n2 + c, cn);
+                    }
+                }
+                for (; c < N; c++) {
+                    float xr = rr[c], xi = ri[c];
+                    float yr = have_row_scale ? (fr * xr - fi * xi) : xr;
+                    float yi = have_row_scale ? (fr * xi + fi * xr) : xi;
+                    if (!isfinite(yr) || !isfinite(yi)) {
                         st_or_atomic(&j->st, PH_ST_NONFINITE);
                         return;
                     }
-                    double ph = (double)mp[1];
-                    double eta = (double)mp[3];
-                    double c_th = eta * cos(0.5 * th);
-                    double s_th = eta * sin(0.5 * th);
-                    double c_ph = cos(ph), s_ph = sin(ph);
-                    // T = eta * [[e^{i*ph} cos(th/2), -sin(th/2)],
-                    //            [e^{i*ph} sin(th/2),  cos(th/2)]]
-                    c64 t00 = c_make(c_th * c_ph, c_th * s_ph);
-                    double t01 = -s_th;
-                    c64 t10 = c_make(s_th * c_ph, s_th * s_ph);
-                    double t11 = c_th;
-
-                    c64 *row0 = S + (size_t)r0 * N;
-                    c64 *row1 = S + (size_t)(r0 + 1u) * N;
-                    for (uint32_t c = 0u; c < N; c++) {
-                        c64 u = row0[c], v = row1[c];
-                        row0[c] = (c64){
-                            (t00.re * u.re - t00.im * u.im) + t01 * v.re,
-                            (t00.re * u.im + t00.im * u.re) + t01 * v.im};
-                        row1[c] = (c64){
-                            (t10.re * u.re - t10.im * u.im) + t11 * v.re,
-                            (t10.re * u.im + t10.im * u.re) + t11 * v.im};
+                    dst[c * 2u + 0u] = yr;
+                    dst[c * 2u + 1u] = yi;
+                    if (j->power_out != NULL) {
+                        col_n2[c] += yr * yr + yi * yi;
                     }
                 }
             }
-
-            // Diagonal output phase screen
-            if (pb != NULL) {
-                for (uint32_t r = 0u; r < N; r++) {
-                    double a = (double)pb[r];
-                    c64 ea = c_make(cos(a), sin(a));
-                    c64 *row = S + (size_t)r * N;
-                    for (uint32_t c = 0u; c < N; c++) row[c] = c_mul(ea, row[c]);
-                }
+            if (vminvq_u32(ok_acc) == 0u) {
+                st_or_atomic(&j->st, PH_ST_NONFINITE);
+                return;
             }
-
-            // Optional per-port output microring filter bank (MZI_RING)
-            double drop_T[BM_PHOTONICS_CIRCUIT_MAX_PORTS];
-            if (p->kind == BM_PHOTONICS_CIRCUIT_MZI_RING) {
-                const float *rb =
-                    sh_r ? j->ring_in : j->ring_in + (size_t)b * N * 4u;
-                for (uint32_t r = 0u; r < N; r++) {
-                    c64 t_th, t_dr;
-                    eval_microring(lam, rb + (size_t)r * 4u, &t_th, &t_dr);
-                    drop_T[r] = c_abs2(t_dr);
-                    c64 *row = S + (size_t)r * N;
-                    for (uint32_t c = 0u; c < N; c++) row[c] = c_mul(t_th, row[c]);
-                }
-            } else {
-                for (uint32_t r = 0u; r < N; r++) drop_T[r] = 0.0;
-            }
-
-            float *so = j->smat_out + (size_t)b * N * N * 2u;
-            for (size_t i = 0u; i < (size_t)N * N; i++) {
-                float fr = (float)S[i].re, fi = (float)S[i].im;
-                if (!isfinite(fr) || !isfinite(fi)) {
-                    free(S);
-                    st_or_atomic(&j->st, PH_ST_NONFINITE);
-                    return;
-                }
-                so[i * 2u] = fr;
-                so[i * 2u + 1u] = fi;
-                if (j->want_stats) {
-                    double vals[2] = {(double)fr, (double)fi};
-                    for (int k = 0; k < 2; k++) {
-                        tot += vals[k];
-                        double av = fabs(vals[k]);
-                        if (av > pk) pk = av;
-                        ssq_add_d(&sc, &ss, vals[k]);
-                    }
+            if (j->want_stats) {
+                size_t nn2 = (size_t)N * N * 2u;
+                for (size_t i = 0u; i < nn2; i++) {
+                    double v = (double)so[i];
+                    tot += v;
+                    double av = fabs(v);
+                    if (av > pk) pk = av;
+                    ssq_add_d(&sc, &ss, v);
                 }
             }
             if (j->power_out != NULL) {
                 float *po = j->power_out + (size_t)b * N * 2u;
                 for (uint32_t c = 0u; c < N; c++) {
-                    double cn2 = 0.0;
-                    for (uint32_t r = 0u; r < N; r++) {
-                        cn2 += c_abs2(S[(size_t)r * N + c]);
+                    if (!isfinite(col_n2[c]) || !isfinite(drop_T[c])) {
+                        st_or_atomic(&j->st, PH_ST_NONFINITE);
+                        return;
                     }
-                    po[c * 2u + 0u] = (float)cn2;
-                    po[c * 2u + 1u] = (float)drop_T[c];
+                    po[c * 2u + 0u] = col_n2[c];
+                    po[c * 2u + 1u] = drop_T[c];
                 }
             }
         }
     }
 
-    free(S);
     j->tot[idx] = tot;
     j->sc[idx] = sc;
     j->ss[idx] = ss;

@@ -52,7 +52,7 @@ PHOTONICS_HIDDEN bm_status bm_photonics_cpu_circuit_range(
 #define PH_ST_NONFINITE 1u
 #define PH_ST_RANGE 2u
 
-#define PH_HETERO_CAL_CALLS 3u
+#define PH_HETERO_CAL_CALLS 4u
 #define PH_HETERO_WINDOW 64u
 #define PH_HETERO_ALONE_TICK 32u
 #define PH_HETERO_MIN_FRAC 0.05
@@ -3876,7 +3876,160 @@ static const char *const k_ph_msl_part4 =
     "    }\n"
     "}\n"
     "\n"
-    "// 1-simdgroup (32T) zero-barrier register-resident Clements MZI (+ Ring) engine (N <= 32)\n"
+    "// 8-sweeps-per-TG (4 simdgroups x 2 sweeps/SG, 16T/sweep) zero-SRAM zero-barrier pure-register Clements MZI (+ Ring) engine (N <= 16)\n"
+    "kernel void k_circ_mzi_sg16(device const float *sweep_in [[buffer(0)]],\n"
+    "                            device const float *mzi_in [[buffer(1)]],\n"
+    "                            device const float *drive_in [[buffer(2)]],\n"
+    "                            device const float *ring_in [[buffer(3)]],\n"
+    "                            device float *smat_out [[buffer(4)]],\n"
+    "                            device float *power_out [[buffer(5)]],\n"
+    "                            device PhStat *st [[buffer(6)]],\n"
+    "                            constant PhCircP &p [[buffer(7)]],\n"
+    "                            uint tid [[thread_position_in_threadgroup]],\n"
+    "                            uint tgid [[threadgroup_position_in_grid]]) {\n"
+    "    if (simd_broadcast(st_has_err(st) ? 1u : 0u, 0) != 0u) return;\n"
+    "    uint sg_id = tid >> 5u;\n"
+    "    uint sl = tid & 31u;\n"
+    "    uint sub = sl >> 4u;\n"
+    "    uint col = sl & 15u;\n"
+    "    uint base = sub << 4u;\n"
+    "    uint b = p.b_start + tgid * 8u + sg_id * 2u + sub;\n"
+    "    bool active = (b < p.b_end);\n"
+    "    uint N = p.N;\n"
+    "    bool sh_m = (p.mask & 1u) != 0u;\n"
+    "    bool sh_r = (p.mask & 2u) != 0u;\n"
+    "    bool has_drv = (p.mask & 8u) != 0u;\n"
+    "    bool has_pwr = (p.mask & 16u) != 0u;\n"
+    "    bool do_ring = (p.kind == 3u);\n"
+    "    float lam = active ? sweep_in[b] : 1.0f;\n"
+    "    float dlam = lam - p.lambda_ref;\n"
+    "    uint mb = sh_m ? 0u : ((active ? b : p.b_start) * p.n_mzi);\n"
+    "\n"
+    "    float2 c0  = (col ==  0u) ? float2(1.0f, 0.0f) : float2(0.0f);\n"
+    "    float2 c1  = (col ==  1u) ? float2(1.0f, 0.0f) : float2(0.0f);\n"
+    "    float2 c2  = (col ==  2u) ? float2(1.0f, 0.0f) : float2(0.0f);\n"
+    "    float2 c3  = (col ==  3u) ? float2(1.0f, 0.0f) : float2(0.0f);\n"
+    "    float2 c4  = (col ==  4u) ? float2(1.0f, 0.0f) : float2(0.0f);\n"
+    "    float2 c5  = (col ==  5u) ? float2(1.0f, 0.0f) : float2(0.0f);\n"
+    "    float2 c6  = (col ==  6u) ? float2(1.0f, 0.0f) : float2(0.0f);\n"
+    "    float2 c7  = (col ==  7u) ? float2(1.0f, 0.0f) : float2(0.0f);\n"
+    "    float2 c8  = (col ==  8u) ? float2(1.0f, 0.0f) : float2(0.0f);\n"
+    "    float2 c9  = (col ==  9u) ? float2(1.0f, 0.0f) : float2(0.0f);\n"
+    "    float2 c10 = (col == 10u) ? float2(1.0f, 0.0f) : float2(0.0f);\n"
+    "    float2 c11 = (col == 11u) ? float2(1.0f, 0.0f) : float2(0.0f);\n"
+    "    float2 c12 = (col == 12u) ? float2(1.0f, 0.0f) : float2(0.0f);\n"
+    "    float2 c13 = (col == 13u) ? float2(1.0f, 0.0f) : float2(0.0f);\n"
+    "    float2 c14 = (col == 14u) ? float2(1.0f, 0.0f) : float2(0.0f);\n"
+    "    float2 c15 = (col == 15u) ? float2(1.0f, 0.0f) : float2(0.0f);\n"
+    "\n"
+    "    #define PH_MZI_ROT(U, V, PR) do { \\\n"
+    "        uint src = base + (PR); \\\n"
+    "        float2 t00 = float2(simd_shuffle(my_t00.x, src), simd_shuffle(my_t00.y, src)); \\\n"
+    "        float  t01 = simd_shuffle(my_t01, src); \\\n"
+    "        float2 t10 = float2(simd_shuffle(my_t10.x, src), simd_shuffle(my_t10.y, src)); \\\n"
+    "        float  t11 = simd_shuffle(my_t11, src); \\\n"
+    "        float2 uu = (U), vv = (V); \\\n"
+    "        (U) = cmul(t00, uu) + t01 * vv; \\\n"
+    "        (V) = cmul(t10, uu) + t11 * vv; \\\n"
+    "    } while (0)\n"
+    "\n"
+    "    uint mzi_off = 0u;\n"
+    "    for (uint lay = 0u; lay < N; lay++) {\n"
+    "        uint start = lay & 1u;\n"
+    "        uint np = (N - start) >> 1u;\n"
+    "        float2 my_t00 = float2(0.0f), my_t10 = float2(0.0f);\n"
+    "        float my_t01 = 0.0f, my_t11 = 0.0f;\n"
+    "        if (active && col < np) {\n"
+    "            uint o = (mb + mzi_off + col) * 4u;\n"
+    "            float th0 = mzi_in[o], ph = mzi_in[o + 1u], dsp = mzi_in[o + 2u], eta = mzi_in[o + 3u];\n"
+    "            float th = th0 + ((dsp != 0.0f) ? (dsp * dlam) : 0.0f);\n"
+    "            float cth_v, cph_v;\n"
+    "            float sth_v = sincos(0.5f * th, cth_v);\n"
+    "            float sph_v = sincos(ph, cph_v);\n"
+    "            float cth = eta * cth_v, sth = eta * sth_v;\n"
+    "            my_t00 = float2(cth * cph_v, cth * sph_v);\n"
+    "            my_t01 = -sth;\n"
+    "            my_t10 = float2(sth * cph_v, sth * sph_v);\n"
+    "            my_t11 = cth;\n"
+    "        }\n"
+    "        if (start == 0u) {\n"
+    "            if (np > 0u) PH_MZI_ROT(c0,  c1,  0u);\n"
+    "            if (np > 1u) PH_MZI_ROT(c2,  c3,  1u);\n"
+    "            if (np > 2u) PH_MZI_ROT(c4,  c5,  2u);\n"
+    "            if (np > 3u) PH_MZI_ROT(c6,  c7,  3u);\n"
+    "            if (np > 4u) PH_MZI_ROT(c8,  c9,  4u);\n"
+    "            if (np > 5u) PH_MZI_ROT(c10, c11, 5u);\n"
+    "            if (np > 6u) PH_MZI_ROT(c12, c13, 6u);\n"
+    "            if (np > 7u) PH_MZI_ROT(c14, c15, 7u);\n"
+    "        } else {\n"
+    "            if (np > 0u) PH_MZI_ROT(c1,  c2,  0u);\n"
+    "            if (np > 1u) PH_MZI_ROT(c3,  c4,  1u);\n"
+    "            if (np > 2u) PH_MZI_ROT(c5,  c6,  2u);\n"
+    "            if (np > 3u) PH_MZI_ROT(c7,  c8,  3u);\n"
+    "            if (np > 4u) PH_MZI_ROT(c9,  c10, 4u);\n"
+    "            if (np > 5u) PH_MZI_ROT(c11, c12, 5u);\n"
+    "            if (np > 6u) PH_MZI_ROT(c13, c14, 6u);\n"
+    "        }\n"
+    "        mzi_off += np;\n"
+    "    }\n"
+    "    #undef PH_MZI_ROT\n"
+    "\n"
+    "    float2 my_rs = float2(1.0f, 0.0f);\n"
+    "    float my_drT = 0.0f;\n"
+    "    if (active && col < N) {\n"
+    "        if (has_drv) {\n"
+    "            uint db = sh_m ? 0u : (b * N);\n"
+    "            float a = drive_in[db + col];\n"
+    "            float ca; float sa = sincos(a, ca);\n"
+    "            my_rs = float2(ca, sa);\n"
+    "        }\n"
+    "        if (do_ring) {\n"
+    "            uint rb = sh_r ? 0u : (b * N);\n"
+    "            uint ro = (rb + col) * 4u;\n"
+    "            float4 rp = float4(ring_in[ro], ring_in[ro + 1u], ring_in[ro + 2u], ring_in[ro + 3u]);\n"
+    "            float2 th, dr;\n"
+    "            eval_ring_gpu(lam, rp, th, dr);\n"
+    "            my_rs = cmul(my_rs, th);\n"
+    "            my_drT = cabs2(dr);\n"
+    "        }\n"
+    "    }\n"
+    "\n"
+    "    float cn2 = 0.0f;\n"
+    "    bool bad = false;\n"
+    "    uint sbase = (active ? b : p.b_start) * N * N;\n"
+    "    #define PH_MZI_OUT(CVAL, R) do { \\\n"
+    "        if (N > (R)) { \\\n"
+    "            float2 vv = (CVAL); \\\n"
+    "            if (has_drv || do_ring) { \\\n"
+    "                uint src = base + (R); \\\n"
+    "                float2 rs = float2(simd_shuffle(my_rs.x, src), simd_shuffle(my_rs.y, src)); \\\n"
+    "                vv = cmul(rs, vv); \\\n"
+    "            } \\\n"
+    "            if (active && col < N) { \\\n"
+    "                if (!isfinite(vv.x) || !isfinite(vv.y)) bad = true; \\\n"
+    "                else { \\\n"
+    "                    uint o = (sbase + (R) * N + col) * 2u; \\\n"
+    "                    smat_out[o] = vv.x; smat_out[o + 1u] = vv.y; \\\n"
+    "                    cn2 += cabs2(vv); \\\n"
+    "                } \\\n"
+    "            } \\\n"
+    "        } \\\n"
+    "    } while (0)\n"
+    "    PH_MZI_OUT(c0,  0u); PH_MZI_OUT(c1,  1u); PH_MZI_OUT(c2,  2u); PH_MZI_OUT(c3,  3u);\n"
+    "    PH_MZI_OUT(c4,  4u); PH_MZI_OUT(c5,  5u); PH_MZI_OUT(c6,  6u); PH_MZI_OUT(c7,  7u);\n"
+    "    PH_MZI_OUT(c8,  8u); PH_MZI_OUT(c9,  9u); PH_MZI_OUT(c10, 10u); PH_MZI_OUT(c11, 11u);\n"
+    "    PH_MZI_OUT(c12, 12u); PH_MZI_OUT(c13, 13u); PH_MZI_OUT(c14, 14u); PH_MZI_OUT(c15, 15u);\n"
+    "    #undef PH_MZI_OUT\n"
+    "    if (active && col < N) {\n"
+    "        if (bad || (has_pwr && (!isfinite(cn2) || !isfinite(my_drT)))) st_set(st, ST_NONFIN);\n"
+    "        if (has_pwr) {\n"
+    "            uint po = (b * N + col) * 2u;\n"
+    "            power_out[po + 0u] = cn2; power_out[po + 1u] = my_drT;\n"
+    "        }\n"
+    "    }\n"
+    "}\n"
+    "\n"
+    "// 1-simdgroup (32T) TG-SRAM Clements MZI (+ Ring) engine (17 <= N <= 32)\n"
     "kernel void k_circ_mzi_sg32(device const float *sweep_in [[buffer(0)]],\n"
     "                            device const float *mzi_in [[buffer(1)]],\n"
     "                            device const float *drive_in [[buffer(2)]],\n"
@@ -3899,8 +4052,8 @@ static const char *const k_ph_msl_part4 =
     "    float lam = sweep_in[b], dlam = lam - p.lambda_ref;\n"
     "    uint mb = sh_m ? 0u : (b * p.n_mzi);\n"
     "\n"
-    "    float2 col[32];\n"
-    "    for (uint r = 0u; r < N; r++) col[r] = (r == tid) ? float2(1.0f, 0.0f) : float2(0.0f);\n"
+    "    threadgroup float2 s_S[32u * 32u];\n"
+    "    for (uint r = 0u; r < N; r++) s_S[r * 32u + tid] = (r == tid) ? float2(1.0f, 0.0f) : float2(0.0f);\n"
     "\n"
     "    uint mzi_off = 0u;\n"
     "    for (uint lay = 0u; lay < N; lay++) {\n"
@@ -3912,11 +4065,13 @@ static const char *const k_ph_msl_part4 =
     "            uint o = (mb + mzi_off + tid) * 4u;\n"
     "            float th0 = mzi_in[o], ph = mzi_in[o + 1u], dsp = mzi_in[o + 2u], eta = mzi_in[o + 3u];\n"
     "            float th = th0 + ((dsp != 0.0f) ? (dsp * dlam) : 0.0f);\n"
-    "            float cth = eta * cos(0.5f * th), sth = eta * sin(0.5f * th);\n"
-    "            float cph = cos(ph), sph = sin(ph);\n"
-    "            my_t00 = float2(cth * cph, cth * sph);\n"
+    "            float cth_v, cph_v;\n"
+    "            float sth_v = sincos(0.5f * th, cth_v);\n"
+    "            float sph_v = sincos(ph, cph_v);\n"
+    "            float cth = eta * cth_v, sth = eta * sth_v;\n"
+    "            my_t00 = float2(cth * cph_v, cth * sph_v);\n"
     "            my_t01 = -sth;\n"
-    "            my_t10 = float2(sth * cph, sth * sph);\n"
+    "            my_t10 = float2(sth * cph_v, sth * sph_v);\n"
     "            my_t11 = cth;\n"
     "        }\n"
     "        for (uint pr = 0u; pr < np; pr++) {\n"
@@ -3925,9 +4080,9 @@ static const char *const k_ph_msl_part4 =
     "            float2 t10 = float2(simd_shuffle(my_t10.x, pr), simd_shuffle(my_t10.y, pr));\n"
     "            float  t11 = simd_shuffle(my_t11, pr);\n"
     "            uint r0 = start + pr * 2u;\n"
-    "            float2 u = col[r0], v = col[r0 + 1u];\n"
-    "            col[r0]      = cmul(t00, u) + t01 * v;\n"
-    "            col[r0 + 1u] = cmul(t10, u) + t11 * v;\n"
+    "            float2 u = s_S[r0 * 32u + tid], v = s_S[(r0 + 1u) * 32u + tid];\n"
+    "            s_S[r0 * 32u + tid]        = cmul(t00, u) + t01 * v;\n"
+    "            s_S[(r0 + 1u) * 32u + tid] = cmul(t10, u) + t11 * v;\n"
     "        }\n"
     "        mzi_off += np;\n"
     "    }\n"
@@ -3939,7 +4094,8 @@ static const char *const k_ph_msl_part4 =
     "        if (has_drv) {\n"
     "            uint db = sh_m ? 0u : (b * N);\n"
     "            float a = drive_in[db + tid];\n"
-    "            my_rs = float2(cos(a), sin(a));\n"
+    "            float ca; float sa = sincos(a, ca);\n"
+    "            my_rs = float2(ca, sa);\n"
     "        }\n"
     "        if (do_ring) {\n"
     "            uint rb = sh_r ? 0u : (b * N);\n"
@@ -3954,7 +4110,7 @@ static const char *const k_ph_msl_part4 =
     "    if (has_drv || do_ring) {\n"
     "        for (uint r = 0u; r < N; r++) {\n"
     "            float2 rs = float2(simd_shuffle(my_rs.x, r), simd_shuffle(my_rs.y, r));\n"
-    "            col[r] = cmul(rs, col[r]);\n"
+    "            s_S[r * 32u + tid] = cmul(rs, s_S[r * 32u + tid]);\n"
     "        }\n"
     "    }\n"
     "\n"
@@ -3963,7 +4119,7 @@ static const char *const k_ph_msl_part4 =
     "        bool bad = false;\n"
     "        uint sbase = b * N * N;\n"
     "        for (uint r = 0u; r < N; r++) {\n"
-    "            float2 v = col[r];\n"
+    "            float2 v = s_S[r * 32u + tid];\n"
     "            if (!isfinite(v.x) || !isfinite(v.y)) { bad = true; break; }\n"
     "            uint o = (sbase + r * N + tid) * 2u;\n"
     "            smat_out[o] = v.x; smat_out[o + 1u] = v.y;\n"
@@ -4016,11 +4172,13 @@ static const char *const k_ph_msl_part4 =
     "            uint o = (mb + mzi_off + tid) * 4u;\n"
     "            float th0 = mzi_in[o], ph = mzi_in[o + 1u], dsp = mzi_in[o + 2u], eta = mzi_in[o + 3u];\n"
     "            float th = th0 + ((dsp != 0.0f) ? (dsp * dlam) : 0.0f);\n"
-    "            float cth = eta * cos(0.5f * th), sth = eta * sin(0.5f * th);\n"
-    "            float cph = cos(ph), sph = sin(ph);\n"
-    "            s_t00[tid] = float2(cth * cph, cth * sph);\n"
+    "            float cth_v, cph_v;\n"
+    "            float sth_v = sincos(0.5f * th, cth_v);\n"
+    "            float sph_v = sincos(ph, cph_v);\n"
+    "            float cth = eta * cth_v, sth = eta * sth_v;\n"
+    "            s_t00[tid] = float2(cth * cph_v, cth * sph_v);\n"
     "            s_t01[tid] = -sth;\n"
-    "            s_t10[tid] = float2(sth * cph, sth * sph);\n"
+    "            s_t10[tid] = float2(sth * cph_v, sth * sph_v);\n"
     "            s_t11[tid] = cth;\n"
     "        }\n"
     "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
@@ -4114,6 +4272,7 @@ enum {
     K_CIRC_VAL,
     K_CIRC_RING,
     K_CIRC_KERR,
+    K_CIRC_MZI_SG16,
     K_CIRC_MZI_SG32,
     K_CIRC_MZI_TG64,
     K_COUNT
@@ -4129,7 +4288,8 @@ static const char *const k_ph_fn_names[K_COUNT] = {
     "k_bpm_val",       "k_bpm_sg32",      "k_bpm_tg64",      "k_bpm_gen",
     "k_nlse_val",      "k_nlse_tg",       "k_nlse_gen",      "k_pwe_val",
     "k_pwe_sg32",      "k_pwe_tg64",      "k_pwe_gen",       "k_circ_val",
-    "k_circ_ring",     "k_circ_kerr",     "k_circ_mzi_sg32", "k_circ_mzi_tg64",
+    "k_circ_ring",     "k_circ_kerr",     "k_circ_mzi_sg16", "k_circ_mzi_sg32",
+    "k_circ_mzi_tg64",
 };
 
 typedef struct ph_gpu_cache {
@@ -4447,22 +4607,22 @@ static double hetero_choose_frac(bm_gpu_photonics *ctx, uint32_t op,
     }
     ph_hetero_track *tr = hetero_find_locked(ctx, op, key, init_frac);
     double f = tr->frac;
-    if (tr->calls == 0u) {
+    if (tr->calls == 0u || tr->calls == 1u) {
         *is_probe_out = 1;
         *force_int_out = 1;
         f = init_frac;
-    } else if (tr->calls == 1u && (f >= 0.20 || tr->gpu_alone_ns <= 0.0)) {
+    } else if (tr->calls == 2u && (f >= 0.20 || tr->gpu_alone_ns <= 0.0)) {
         *is_probe_out = 2;
         f = 1.0;
-    } else if (tr->calls == 2u && tr->gpu_alone_ns > 0.0 &&
-               tr->gpu_alone_ns < 1000000.0 &&
+    } else if (tr->calls == 3u && tr->gpu_alone_ns > 0.0 &&
+               tr->gpu_alone_ns < 2000000.0 &&
                tr->cpu_rate >= 0.35 * tr->gpu_rate && f < 0.70) {
         *is_probe_out = 2;
         f = 0.0;
     } else if (tr->calls == 3u && tr->gpu_alone_ns <= 0.0 && f >= 0.50) {
         *is_probe_out = 2;
         f = 1.0;
-    } else if (tr->calls == 2u && f > 0.0 && f < 1.0) {
+    } else if (tr->calls == 3u && f > 0.0 && f < 1.0) {
         *is_probe_out = 1;
     } else if (tr->recal != 0u) {
         *is_probe_out = 1;
@@ -4490,6 +4650,11 @@ static void hetero_record(bm_gpu_photonics *ctx, uint32_t op, uint64_t key,
     ph_hetero_track *tr = hetero_find_locked(ctx, op, key, init_frac);
     tr->calls++;
     tr->recal = ((tr->calls & (PH_HETERO_WINDOW - 1u)) == 0u) ? 1u : 0u;
+    // Ignore cold first-dispatch clock wake-up so cold GPU latency never poisons rates.
+    if (tr->calls == 1u) {
+        pthread_mutex_unlock(&ctx->cal_lock);
+        return;
+    }
 
     if (g_items > 0u && c_items == 0u) {
         if (tr->gpu_alone_ns <= 0.0 || wall_ns < tr->gpu_alone_ns * 0.9) {
@@ -4531,10 +4696,6 @@ static void hetero_record(bm_gpu_photonics *ctx, uint32_t op, uint64_t key,
                 double nf = tr->gpu_rate / (tr->gpu_rate + tr->cpu_rate);
                 if (nf < PH_HETERO_MIN_FRAC) nf = 0.0;
                 else if (nf > PH_HETERO_MAX_FRAC) nf = 1.0;
-                if (tr->gpu_alone_ns > 0.0 &&
-                    tr->cpu_alone_ns < tr->gpu_alone_ns * 0.98 && nf < 0.30) {
-                    nf = 0.0;
-                }
                 tr->frac = nf;
             }
         }
@@ -4553,6 +4714,11 @@ static void hetero_record(bm_gpu_photonics *ctx, uint32_t op, uint64_t key,
                 tr->gpu_rate = (1.0 - PH_HETERO_RATE_ALPHA) * tr->gpu_rate +
                                PH_HETERO_RATE_ALPHA * gr;
             }
+        } else {
+            // GPU finished before CPU and hardware timestamps were not yet
+            // published, so true GPU rate is strictly above g_items / c_ns.
+            double gr_lb = ((double)g_items / c_ns) * 1.25;
+            if (gr_lb > tr->gpu_rate) tr->gpu_rate = gr_lb;
         }
         if (tr->cpu_rate <= 0.0 || tr->calls <= PH_HETERO_CAL_CALLS ||
             cr > tr->cpu_rate * PH_HETERO_SNAP_RATIO ||
@@ -4563,11 +4729,12 @@ static void hetero_record(bm_gpu_photonics *ctx, uint32_t op, uint64_t key,
                            PH_HETERO_RATE_ALPHA * cr;
         }
         double nf = tr->gpu_rate / (tr->gpu_rate + tr->cpu_rate);
-        if (tr->gpu_alone_ns > 0.0 && wall_ns > tr->gpu_alone_ns * 1.03 &&
-            tr->calls >= 3u) {
+        if (tr->gpu_alone_ns > 0.0 && wall_ns > tr->gpu_alone_ns * 1.05 &&
+            nf > 0.70 && tr->calls >= 4u) {
             nf = 1.0;
         } else if (tr->cpu_alone_ns > 0.0 &&
-                   wall_ns > tr->cpu_alone_ns * 1.03 && tr->calls >= 3u) {
+                   wall_ns > tr->cpu_alone_ns * 1.05 && nf < 0.45 &&
+                   tr->calls >= 4u) {
             nf = 0.0;
         } else {
             if (nf < PH_HETERO_MIN_FRAC) nf = 0.0;
@@ -4969,9 +5136,11 @@ bm_status bm_gpu_photonics_tmm_f32(
     }
     uint64_t wall1 = bm_cpu_now_ns();
     double gpu_ns = 0.0;
+    int have_hw_gpu_ns = 0;
     if (info != NULL || (eff == BM_PHOTONICS_HETERO && c_cnt > 0u)) {
         double g0 = cb.GPUStartTime, g1 = cb.GPUEndTime;
-        gpu_ns = (g1 > g0 && g0 > 0.0) ? (g1 - g0) * 1e9 : (double)(wall1 - wall0);
+        have_hw_gpu_ns = (g1 > g0 && g0 > 0.0);
+        gpu_ns = have_hw_gpu_ns ? (g1 - g0) * 1e9 : (double)(wall1 - wall0);
     }
     PhStatHost st_out;
     memcpy(&st_out, sc->_sh[SH_STAT].contents, sizeof st_out);
@@ -4986,7 +5155,7 @@ bm_status bm_gpu_photonics_tmm_f32(
         double g_meas = gpu_shadowed ? gpu_ns : (double)(wall1 - wall0);
         hetero_record(ctx, PHOP_TMM, key, g_cnt, c_cnt, g_meas, cpu_ns,
                       (double)(wall1 - wall0), init_frac,
-                      gpu_shadowed && gpu_ns <= 0.0);
+                      gpu_shadowed && !have_hw_gpu_ns);
     }
     if (info != NULL) {
         double g_tot = 0.0, g_sc = 0.0, g_ss = 0.0, g_pk = 0.0;
@@ -6287,9 +6456,11 @@ bm_status bm_gpu_photonics_nlse_f32(
     }
     uint64_t wall1 = bm_cpu_now_ns();
     double gpu_ns = 0.0;
+    int have_hw_gpu_ns = 0;
     if (info != NULL || (eff == BM_PHOTONICS_HETERO && c_cnt > 0u)) {
         double g0 = cb.GPUStartTime, g1 = cb.GPUEndTime;
-        gpu_ns = (g1 > g0 && g0 > 0.0) ? (g1 - g0) * 1e9 : (double)(wall1 - wall0);
+        have_hw_gpu_ns = (g1 > g0 && g0 > 0.0);
+        gpu_ns = have_hw_gpu_ns ? (g1 - g0) * 1e9 : (double)(wall1 - wall0);
     }
     PhStatHost st_out;
     memcpy(&st_out, sc->_sh[SH_STAT].contents, sizeof st_out);
@@ -6304,7 +6475,7 @@ bm_status bm_gpu_photonics_nlse_f32(
         double g_meas = gpu_shadowed ? gpu_ns : (double)(wall1 - wall0);
         hetero_record(ctx, PHOP_NLSE, key, g_cnt, c_cnt, g_meas, cpu_ns,
                       (double)(wall1 - wall0), init_frac,
-                      gpu_shadowed && gpu_ns <= 0.0);
+                      gpu_shadowed && !have_hw_gpu_ns);
     }
     if (info != NULL) {
         double g_tot = 0.0, g_sc = 0.0, g_ss = 0.0, g_pk = 0.0;
@@ -6635,9 +6806,11 @@ bm_status bm_gpu_photonics_pwe_f32(
     }
     uint64_t wall1 = bm_cpu_now_ns();
     double gpu_ns = 0.0;
+    int have_hw_gpu_ns = 0;
     if (info != NULL || (eff == BM_PHOTONICS_HETERO && c_cnt > 0u)) {
         double g0 = cb.GPUStartTime, g1 = cb.GPUEndTime;
-        gpu_ns = (g1 > g0 && g0 > 0.0) ? (g1 - g0) * 1e9 : (double)(wall1 - wall0);
+        have_hw_gpu_ns = (g1 > g0 && g0 > 0.0);
+        gpu_ns = have_hw_gpu_ns ? (g1 - g0) * 1e9 : (double)(wall1 - wall0);
     }
     PhStatHost st_out;
     memcpy(&st_out, sc->_sh[SH_STAT].contents, sizeof st_out);
@@ -6652,7 +6825,7 @@ bm_status bm_gpu_photonics_pwe_f32(
         double g_meas = gpu_shadowed ? gpu_ns : (double)(wall1 - wall0);
         hetero_record(ctx, PHOP_PWE, key, g_cnt, c_cnt, g_meas, cpu_ns,
                       (double)(wall1 - wall0), init_frac,
-                      gpu_shadowed && gpu_ns <= 0.0);
+                      gpu_shadowed && !have_hw_gpu_ns);
     }
     if (info != NULL) {
         double g_tot = 0.0, g_sc = 0.0, g_ss = 0.0, g_pk = 0.0;
@@ -6792,7 +6965,8 @@ static bm_status circuit_encode_range(
         k_sol = K_CIRC_KERR;
         tg_sz = 128u;
     } else if (need_mzi) {
-        if (N <= 32u) { k_sol = K_CIRC_MZI_SG32; tg_sz = 32u; need_sg32 = 1; }
+        if (N <= 16u) { k_sol = K_CIRC_MZI_SG16; tg_sz = 128u; need_sg32 = 1; }
+        else if (N <= 32u) { k_sol = K_CIRC_MZI_SG32; tg_sz = 32u; need_sg32 = 1; }
         else { k_sol = K_CIRC_MZI_TG64; tg_sz = 64u; }
     }
     if (!pso_fits(c, K_CIRC_VAL, 256u) ||
@@ -6875,7 +7049,8 @@ static bm_status circuit_encode_range(
                 offset:(power_out.buf ? power_out.off : 0u) atIndex:5];
         [enc setBuffer:stat_buf offset:0 atIndex:6];
         [enc setBytes:&cp length:sizeof cp atIndex:7];
-        [enc dispatchThreadgroups:MTLSizeMake(span, 1u, 1u)
+        uint32_t mzi_tgs = (k_sol == K_CIRC_MZI_SG16) ? div_up(span, 8u) : span;
+        [enc dispatchThreadgroups:MTLSizeMake(mzi_tgs, 1u, 1u)
             threadsPerThreadgroup:MTLSizeMake(tg_sz, 1u, 1u)];
     }
 
@@ -6972,7 +7147,7 @@ bm_status bm_gpu_photonics_circuit_f32(
     uint32_t g_cnt = B;
     uint64_t key = 0ull;
     int is_probe = 0, force_int = 0;
-    double init_frac = 0.82;
+    double init_frac = 0.55;
     if (eff == BM_PHOTONICS_HETERO) {
         uint64_t step = cacheline_step_u64((uint64_t)per_b_fl * 4ull);
         if (power_out.buf) {
@@ -7034,9 +7209,11 @@ bm_status bm_gpu_photonics_circuit_f32(
     }
     uint64_t wall1 = bm_cpu_now_ns();
     double gpu_ns = 0.0;
+    int have_hw_gpu_ns = 0;
     if (info != NULL || (eff == BM_PHOTONICS_HETERO && c_cnt > 0u)) {
         double g0 = cb.GPUStartTime, g1 = cb.GPUEndTime;
-        gpu_ns = (g1 > g0 && g0 > 0.0) ? (g1 - g0) * 1e9 : (double)(wall1 - wall0);
+        have_hw_gpu_ns = (g1 > g0 && g0 > 0.0);
+        gpu_ns = have_hw_gpu_ns ? (g1 - g0) * 1e9 : (double)(wall1 - wall0);
     }
     PhStatHost st_out;
     memcpy(&st_out, sc->_sh[SH_STAT].contents, sizeof st_out);
@@ -7051,7 +7228,7 @@ bm_status bm_gpu_photonics_circuit_f32(
         double g_meas = gpu_shadowed ? gpu_ns : (double)(wall1 - wall0);
         hetero_record(ctx, PHOP_CIRCUIT, key, g_cnt, c_cnt, g_meas, cpu_ns,
                       (double)(wall1 - wall0), init_frac,
-                      gpu_shadowed && gpu_ns <= 0.0);
+                      gpu_shadowed && !have_hw_gpu_ns);
     }
     if (info != NULL) {
         double g_tot = 0.0, g_sc = 0.0, g_ss = 0.0, g_pk = 0.0;

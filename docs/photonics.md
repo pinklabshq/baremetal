@@ -3,7 +3,7 @@
 A 100% Apple-compute-free (`Foundation` + `Metal` + `libSystem` only; zero `Accelerate`, `vDSP`, `cblas`, `LAPACK`, `MPS`, `MPSGraph`, `BNNS`, `vForce`, `vImage`, or `CoreML` inside `libbaremetal.dylib`) whole-machine computational photonics engine for Apple Silicon (`Mac16,7`, M4 Pro: 10 P-cores + 4 E-cores, 20-core G16 Metal GPU, 24 GiB LPDDR5X unified memory).
 
 Public C11 header: [`include/baremetal/photonics.h`](../include/baremetal/photonics.h) (re-exported by [`include/baremetal/baremetal.h`](../include/baremetal/baremetal.h)).
-Implementations: 10-core pure normal-mode ARM64 NEON CPU in [`src/cpu_photonics.c`](../src/cpu_photonics.c) and 37-kernel runtime-compiled `MTLMathModeSafe` Metal GPU + whole-machine unified-memory `BM_PHOTONICS_HETERO` scheduler in [`src/gpu_photonics.m`](../src/gpu_photonics.m).
+Implementations: 10-core pure normal-mode ARM64 NEON CPU in [`src/cpu_photonics.c`](../src/cpu_photonics.c) and 38-kernel runtime-compiled `MTLMathModeSafe` Metal GPU + whole-machine unified-memory `BM_PHOTONICS_HETERO` scheduler in [`src/gpu_photonics.m`](../src/gpu_photonics.m).
 
 ---
 
@@ -63,6 +63,10 @@ Implementations: 10-core pure normal-mode ARM64 NEON CPU in [`src/cpu_photonics.
   2. `BM_PHOTONICS_CIRCUIT_RING`: Parallel or cascaded add-drop / all-pass microring resonator banks computing exact Lorentzian through and drop transfer functions.
   3. `BM_PHOTONICS_CIRCUIT_MZI_RING`: Integrated Clements MZI mesh cascaded with per-port output phase screen and microring resonator bank.
   4. `BM_PHOTONICS_CIRCUIT_KERR_TCMT`: Temporal coupled-mode theory RK4 integration of nonlinear Kerr bistable microcavities $\dot{a} = [i(\delta + \chi_{\text{Kerr}} |a|^2) - \gamma_{\text{tot}}] a + \sqrt{\kappa_{\text{ex}}} s_{\text{in}}(t)$.
+- **GPU / CPU Execution Tiers:**
+  - `N <= 16` (`k_circ_mzi_sg16`): 8 sweeps per 128-thread threadgroup (2 sweeps per simdgroup, 16 threads per sweep), zero threadgroup SRAM and zero barriers using 16 register-resident `float2` state columns + `simd_shuffle` MZI broadcasts and hardware `sincos`.
+  - `17 <= N <= 32` (`k_circ_mzi_sg32`): 1 simdgroup per sweep with conflict-free `32 x 32` TG-SRAM (`8 KB`) + `sincos`; `33 <= N <= 64` (`k_circ_mzi_tg64`) uses 64-thread TG-SRAM.
+  - CPU MZI / MZI-ring path uses stack-resident SoA buffers, pre-deinterleaved shared mesh/ring constants, and 4-wide ARM64 NEON `sincos` + FMA rotations across 10 P-cores.
 
 ---
 
@@ -71,7 +75,7 @@ Implementations: 10-core pure normal-mode ARM64 NEON CPU in [`src/cpu_photonics.
 - **128B Cache-Line-Disjoint Split:** Independent sweeps/batches for `TMM`, `NLSE`, `PWE`, and `CIRCUIT` are partitioned across the 20-core Metal GPU and 10 NEON P-cores strictly on `lcm(128 / gcd(128, elem_bytes))` output boundaries (falling back cleanly to single-device execution when no aligned cut exists).
 - **Shape-Keyed Adaptive Calibration:** Per-shape warm-clock EMA tracker with mutex-locked `bm_gpu_photonics_set_split` override, 64-call periodic recalibration (preserved even on `frac <= 0.0` CPU fallback), call-3 GPU-alone probe when `frac >= 0.50`, and rate-gated CPU solo probes (`cpu_rate >= 0.35 * gpu_rate` or `gpu_frac < 0.70`).
 - **Metal & Numerical Safety Invariants:**
-  - `MTLMathModeSafe` on all 37 Metal compute pipelines; zero `addCompletedHandler` (reuses per-slot `MTLSharedEvent` scratch pool safely across 10+ concurrent in-flight `MTLCommandBuffer`s).
+  - `MTLMathModeSafe` on all 38 Metal compute pipelines; zero `addCompletedHandler` (reuses per-slot `MTLSharedEvent` scratch pool safely across 10+ concurrent in-flight `MTLCommandBuffer`s).
   - Strict `check_range` (validating `buf.device == ctx->dev`, `cb.device == ctx->dev`, 32-bit byte-range wrap, overlap rejection, and active optional buffers) runs **before** `if (eff == BM_PHOTONICS_CPU)`.
   - Strict error priority **`BM_ERR_ARG > BM_ERR_NONFINITE > BM_ERR_RANGE`** on both CPU and GPU (including `MTLStorageModePrivate` buffers and `info == NULL`).
   - Uniform `simd_broadcast(has_err, 0)` (single-simdgroup kernels) and `tid == 0u -> threadgroup uint tg_skip[1] + threadgroup_barrier` (multi-simdgroup kernels) before every early return on status; register-staged cross-simdgroup shifts; `mem_device | mem_threadgroup` barriers on device-memory collaboration; direct `/ x` without G16 FTZ `1.0f / x`; explicit `!isfinite` guards before `fmax`/`clamp` and NEON `vminq`/`vmaxq`; `off4 = 4u` unaligned offset safety across all 6 `_encode` APIs chained in a single `MTLCommandBuffer`.
@@ -81,7 +85,7 @@ Implementations: 10-core pure normal-mode ARM64 NEON CPU in [`src/cpu_photonics.
 
 ## 3. Analytical & Numerical Verification Summary (`tests/test_photonics.m`)
 
-- **`test_photonics` (CPU, 454/454 checks passed):**
+- **`test_photonics` (CPU, 468/468 checks passed):**
   - Strict `ARG -> NONFINITE -> RANGE` precedence across all 6 APIs and 4-thread CPU TSan stress.
   - **TMM:** Exact normal/oblique Fresnel, Brewster TM zero-reflection null ($R_{\text{TM}}(\theta_B) < 10^{-6}$), quarter-wave DBR stopband peak ($< 10^{-5}$), lossless $R + T = 1$ ($< 10^{-6}$), TIR $R = 1$ beyond $\theta_c$, Fabry-Pérot Airy $T(\lambda_m) = 1$, lossy $A > 0$, finite-difference group delay parity.
   - **MODE:** Symmetric dielectric slab $\text{TE}_0 / \text{TE}_1 / \text{TM}_0$ transcendental dispersion roots ($< 10^{-4}$), guided bounds $n_{\text{clad}} < n_{\text{eff}} < n_{\text{core}}$, modal orthonormality ($< 10^{-5}$), and eigenpair residual ($< 10^{-5}$).
@@ -89,7 +93,7 @@ Implementations: 10-core pure normal-mode ARM64 NEON CPU in [`src/cpu_photonics.
   - **NLSE:** Fundamental $N = 1$ bright soliton invariance over $5 L_D$ ($< 10^{-4}$), $N = 2$ breather full-period revival at $z_0 = \frac{\pi}{2} L_D$ ($< 10^{-3}$), pure-Kerr SPM phase shift ($< 10^{-5}$), pure-GVD Gaussian pulse broadening ($< 10^{-5}$), pure-Raman energy conservation ($< 10^{-5}$), and Raman + self-steepening exact photon-number conservation ($< 10^{-4}$).
   - **PWE:** Empty-lattice free-photon folded dispersion ($< 10^{-5}$), 1D quarter-wave stack analytical bandgap $\frac{4}{\pi}\arcsin\frac{n_2 - n_1}{n_2 + n_1}$ ($< 10^{-3}$), Bloch periodicity & time-reversal symmetry, dielectric scaling law $\omega \propto 1/\sqrt{s}$, and complex Hermitian eigenvector unitarity $Q^\dagger Q = I$.
   - **CIRCUIT:** Microring Lorentzian transfer function & critical coupling null ($< 10^{-6}$), analytical FSR and finesse $\mathcal{F}$, $N = 16, 32$ Clements MZI mesh unitarity $S^\dagger S = I$ ($< 10^{-5}$), and Kerr bistability steady-state equilibrium & hysteresis loop ($< 10^{-5}$).
-- **`test_photonics hw` (GPU + HETERO, 518/518 checks passed):**
+- **`test_photonics hw` (GPU + HETERO, 599/599 checks passed):**
   - `1T == 10T == CPU == GPU == HETERO == AUTO` parity across all 6 pillars and all kernel tiers.
   - `check_range` before `BM_PHOTONICS_CPU`, 4-mode `MTLStorageModePrivate` matrix, `NONFINITE > RANGE` with `info == NULL`, single-CB 6-`_encode` chain at `off4 = 4u` with `0xA5` guard canaries, pre-encoder atomicity, 10 concurrent in-flight CBs, HETERO `0.01/0.50/0.99` splits + `B = 1` fallback + 66-call `info == NULL` recalibration, and 4-caller shared-handle TSan stress.
 
