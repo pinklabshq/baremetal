@@ -347,7 +347,8 @@ if(NOT CMAKE_C_FLAGS MATCHES "-fsanitize" AND NOT BM_SANITIZE)
             $<TARGET_FILE:test_gr> $<TARGET_FILE:test_battery>
             $<TARGET_FILE:test_econ> $<TARGET_FILE:test_biomed>
             $<TARGET_FILE:test_geodyn> $<TARGET_FILE:test_mech>
-            $<TARGET_FILE:test_mag> $<TARGET_FILE:test_hydro> $<TARGET_FILE:test_photonics>)
+            $<TARGET_FILE:test_mag> $<TARGET_FILE:test_hydro>
+            $<TARGET_FILE:test_photonics> $<TARGET_FILE:test_condmat>)
   set_tests_properties(sme_streaming_only PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 # The listings under tests/sme say the check itself works: it must reject SVE
@@ -3056,3 +3057,31 @@ target_link_libraries(test_photonics PRIVATE
   "-framework Foundation")
 add_test(NAME photonics_hw COMMAND test_photonics hw)
 set_tests_properties(photonics_hw PROPERTIES LABELS hw TIMEOUT 600)
+
+# test_condmat verifies the whole-machine baremetal computational condensed
+# matter physics engine across all six pillars: strict NONFINITE > RANGE > ARG
+# validation with subnormal FTZ and overflow guards, exact honeycomb graphene
+# Dirac dispersion + Fermi velocity + 3D simple-cubic dispersion + Hermitian
+# orthonormality + Hellmann-Feynman vs FD parity, exact QWZ and Haldane
+# topological Chern phase diagrams + U(1) gauge invariance + non-Abelian U(2)
+# + zero band sum, exact 1D Van Hove & 2D elliptic KPM DOS + normalization +
+# ED parity + Kubo-Greenwood conductivity, exact NEGF quantized ballistic
+# plateaus + Breit-Wigner unity resonance + T+R=N_ch unitarity + Onsager
+# reciprocity, exact 1D diatomic phonon dispersion + Goldstone zero mode +
+# Dulong-Petit + Debye T^3 + S=-dF/dT, exact BdG BCS ratio 2*Delta_0/(k_B Tc)
+# = 3.528 + Nambu particle-hole symmetry + coherence normalization + normal
+# state, and 4-thread CPU TSan stress (non-hw). condmat_hw covers 1T/10T/GPU/
+# HETERO/AUTO parity across all kernel tiers, check_range before CPU dispatch,
+# 4-mode MTLStorageModePrivate with NONFINITE > RANGE & single-thread NaN
+# zero-deadlock, single-CB composition of all six _encode APIs at off4=4u
+# between 0xA5 guard canaries + pre-encoder atomicity + 8 concurrent CBs,
+# extreme 0.01/0.50/0.99 HETERO splits + unaligned fallback + 66-call
+# recalibration (info == NULL), and 4-caller shared-handle GPU/HETERO TSan.
+bm_add_test(test_condmat SOURCES test_condmat.m)
+target_compile_options(test_condmat PRIVATE
+  $<$<COMPILE_LANGUAGE:OBJC>:-fobjc-arc>)
+target_link_libraries(test_condmat PRIVATE
+  "-framework Metal"
+  "-framework Foundation")
+add_test(NAME condmat_hw COMMAND test_condmat hw)
+set_tests_properties(condmat_hw PROPERTIES LABELS hw TIMEOUT 600)
