@@ -137,5 +137,6 @@
 #include <baremetal/game.h>
 #include <baremetal/xray.h>
 #include <baremetal/polymer.h>
+#include <baremetal/ultrasound.h>
 
 #endif
