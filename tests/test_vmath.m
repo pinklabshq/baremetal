@@ -1846,6 +1846,245 @@ static void test_gpu_tsan_stress(id<MTLDevice> dev, id<MTLCommandQueue> q)
     bm_gpu_vmath_free(shared_het);
 }
 
+#define UW_THREADS 8u
+#define UW_ROUNDS 250u
+
+typedef struct uw_ctx {
+    id<MTLDevice> dev;
+    bm_gpu_vmath *eng;
+    uint32_t tid;
+    size_t n;
+    size_t stride;
+    const float *gold;
+    int bad;
+} uw_ctx;
+
+static uint64_t uw_seed(uint32_t tid, uint32_t round, uint32_t slot)
+{
+    uint64_t s = 0x6a09e667f3bcc909ull;
+    s ^= (uint64_t)tid * 0x9e3779b97f4a7c15ull;
+    s ^= (uint64_t)round * 0xc2b2ae3d27d4eb4full;
+    s ^= (uint64_t)slot * 0x165667b19e3779f9ull;
+    s ^= s >> 29;
+    s *= 0x94d049bb133111ebull;
+    s ^= s >> 32;
+    return s;
+}
+
+static bm_vmath_op uw_unary_op(uint32_t tid, uint32_t round)
+{
+    return k_unary_ops[(size_t)((tid + round) % 9u)];
+}
+
+static void uw_fill(uint32_t tid, uint32_t round, size_t n, float *xu,
+                    float *xs, float *xp, float *yp)
+{
+    uint64_t r = uw_seed(tid, round, 0u);
+    fill_unary_f32(uw_unary_op(tid, round), xu, n, &r);
+    r = uw_seed(tid, round, 1u);
+    fill_unary_f32(BM_VMATH_SINCOS, xs, n, &r);
+    r = uw_seed(tid, round, 2u);
+    fill_pow_f32(xp, yp, n, &r);
+}
+
+// Alternates the timestamped and the shared-event wait paths across rounds so
+// both submission shapes a caller can request are exercised concurrently.
+static int uw_run(bm_gpu_vmath *eng, uint32_t tid, uint32_t round, size_t n,
+                  void *xu, void *xs, void *xp, void *yp, void *uo, void *so,
+                  void *co, void *po)
+{
+    double tu = 0.0;
+    double ts = 0.0;
+    double tp = 0.0;
+    if (bm_gpu_vmath_unary(eng, uw_unary_op(tid, round), n, xu, 0u, uo, 0u,
+                           (round & 1u) ? NULL : &tu) != BM_OK) {
+        return 1;
+    }
+    if (bm_gpu_vmath_sincos(eng, n, xs, 0u, so, 0u, co, 0u,
+                            (round & 2u) ? &ts : NULL) != BM_OK) {
+        return 1;
+    }
+    if (bm_gpu_vmath_pow(eng, n, xp, 0u, yp, 0u, po, 0u,
+                         (round & 1u) ? &tp : NULL) != BM_OK) {
+        return 1;
+    }
+    return 0;
+}
+
+static int uw_differs(const char *what, uint32_t tid, uint32_t round,
+                      const float *got, const float *want, size_t n)
+{
+    for (size_t i = 0u; i < n; i++) {
+        if (ulp_f32(got[i], want[i]) != 0u) {
+            fprintf(stderr,
+                    "shared-engine %s mismatch: caller %u round %u index %zu "
+                    "got %.9g serial %.9g\n",
+                    what, tid, round, i, (double)got[i], (double)want[i]);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void *uw_worker(void *arg)
+{
+    @autoreleasepool {
+        uw_ctx *c = (uw_ctx *)arg;
+        const size_t bytes = c->n * sizeof(float);
+        const MTLResourceOptions opt = MTLResourceStorageModeShared;
+        id<MTLBuffer> xu = [c->dev newBufferWithLength:bytes options:opt];
+        id<MTLBuffer> xs = [c->dev newBufferWithLength:bytes options:opt];
+        id<MTLBuffer> xp = [c->dev newBufferWithLength:bytes options:opt];
+        id<MTLBuffer> yp = [c->dev newBufferWithLength:bytes options:opt];
+        id<MTLBuffer> uo = [c->dev newBufferWithLength:bytes options:opt];
+        id<MTLBuffer> so = [c->dev newBufferWithLength:bytes options:opt];
+        id<MTLBuffer> co = [c->dev newBufferWithLength:bytes options:opt];
+        id<MTLBuffer> po = [c->dev newBufferWithLength:bytes options:opt];
+        if (xu == nil || xs == nil || xp == nil || yp == nil || uo == nil ||
+            so == nil || co == nil || po == nil) {
+            c->bad = 1;
+            return NULL;
+        }
+        for (uint32_t round = 0u; round < UW_ROUNDS; round++) {
+            uw_fill(c->tid, round, c->n, (float *)xu.contents,
+                    (float *)xs.contents, (float *)xp.contents,
+                    (float *)yp.contents);
+            if (uw_run(c->eng, c->tid, round, c->n, (__bridge void *)xu,
+                       (__bridge void *)xs, (__bridge void *)xp,
+                       (__bridge void *)yp, (__bridge void *)uo,
+                       (__bridge void *)so, (__bridge void *)co,
+                       (__bridge void *)po) != 0) {
+                c->bad = 1;
+                return NULL;
+            }
+            const float *g = c->gold + (size_t)round * 4u * c->stride;
+            if (uw_differs("unary", c->tid, round, (const float *)uo.contents,
+                           g, c->n) ||
+                uw_differs("sin", c->tid, round, (const float *)so.contents,
+                           g + c->stride, c->n) ||
+                uw_differs("cos", c->tid, round, (const float *)co.contents,
+                           g + 2u * c->stride, c->n) ||
+                uw_differs("pow", c->tid, round, (const float *)po.contents,
+                           g + 3u * c->stride, c->n)) {
+                c->bad = 1;
+                return NULL;
+            }
+        }
+        return NULL;
+    }
+}
+
+// Every caller on one BM_VMATH_GPU engine must see exactly the result the same
+// engine produces when the calls are made one at a time: same inputs, same
+// pipeline, so same bits.
+static void test_gpu_shared_engine_concurrency(id<MTLDevice> dev,
+                                               id<MTLCommandQueue> q)
+{
+    const uint32_t threads = UW_THREADS;
+    const uint32_t rounds = UW_ROUNDS;
+    const size_t max_n = 1024u + 128u * (size_t)(threads - 1u);
+    const size_t max_bytes = max_n * sizeof(float);
+    const MTLResourceOptions opt = MTLResourceStorageModeShared;
+
+    bm_gpu_vmath *eng = NULL;
+    CHECK(bm_gpu_vmath_create((__bridge void *)dev, (__bridge void *)q,
+                              BM_VMATH_GPU, &eng, NULL, 0u) == BM_OK);
+    if (eng == NULL) {
+        return;
+    }
+
+    float *gold = (float *)calloc(
+        (size_t)threads * (size_t)rounds * 4u * max_n, sizeof(float));
+    CHECK(gold != NULL);
+    if (gold == NULL) {
+        bm_gpu_vmath_free(eng);
+        return;
+    }
+
+    id<MTLBuffer> gx = nil;
+    id<MTLBuffer> gs_in = nil;
+    id<MTLBuffer> gp = nil;
+    id<MTLBuffer> gq = nil;
+    id<MTLBuffer> gu = nil;
+    id<MTLBuffer> gs = nil;
+    id<MTLBuffer> gc = nil;
+    id<MTLBuffer> go = nil;
+
+    @autoreleasepool {
+        gx = [dev newBufferWithLength:max_bytes options:opt];
+        gs_in = [dev newBufferWithLength:max_bytes options:opt];
+        gp = [dev newBufferWithLength:max_bytes options:opt];
+        gq = [dev newBufferWithLength:max_bytes options:opt];
+        gu = [dev newBufferWithLength:max_bytes options:opt];
+        gs = [dev newBufferWithLength:max_bytes options:opt];
+        gc = [dev newBufferWithLength:max_bytes options:opt];
+        go = [dev newBufferWithLength:max_bytes options:opt];
+        CHECK(gx != nil && gs_in != nil && gp != nil && gq != nil &&
+              gu != nil && gs != nil && gc != nil && go != nil);
+        if (gx == nil || gs_in == nil || gp == nil || gq == nil || gu == nil ||
+            gs == nil || gc == nil || go == nil) {
+            free(gold);
+            bm_gpu_vmath_free(eng);
+            return;
+        }
+
+        for (uint32_t t = 0u; t < threads; t++) {
+            const size_t n = 1024u + 128u * (size_t)t;
+            float *g = gold + (size_t)t * (size_t)rounds * 4u * max_n;
+            for (uint32_t r = 0u; r < rounds; r++) {
+                uw_fill(t, r, n, (float *)gx.contents,
+                        (float *)gs_in.contents, (float *)gp.contents,
+                        (float *)gq.contents);
+                CHECK(uw_run(eng, t, r, n, (__bridge void *)gx,
+                             (__bridge void *)gs_in, (__bridge void *)gp,
+                             (__bridge void *)gq, (__bridge void *)gu,
+                             (__bridge void *)gs, (__bridge void *)gc,
+                             (__bridge void *)go) == 0);
+                float *dst = g + (size_t)r * 4u * max_n;
+                memcpy(dst, gu.contents, n * sizeof(float));
+                memcpy(dst + max_n, gs.contents, n * sizeof(float));
+                memcpy(dst + 2u * max_n, gc.contents, n * sizeof(float));
+                memcpy(dst + 3u * max_n, go.contents, n * sizeof(float));
+            }
+        }
+
+        pthread_t th[UW_THREADS];
+        uw_ctx ctx[UW_THREADS];
+        int created[UW_THREADS];
+        uint32_t started = 0u;
+        for (uint32_t t = 0u; t < threads; t++) {
+            ctx[t].dev = dev;
+            ctx[t].eng = eng;
+            ctx[t].tid = t;
+            ctx[t].n = 1024u + 128u * (size_t)t;
+            ctx[t].stride = max_n;
+            ctx[t].gold = gold + (size_t)t * (size_t)rounds * 4u * max_n;
+            ctx[t].bad = 0;
+            created[t] = (pthread_create(&th[t], NULL, uw_worker, &ctx[t]) == 0);
+            CHECK(created[t]);
+            if (created[t]) {
+                started++;
+            }
+        }
+        for (uint32_t t = 0u; t < threads; t++) {
+            if (!created[t]) {
+                continue;
+            }
+            CHECK(pthread_join(th[t], NULL) == 0);
+            CHECK(ctx[t].bad == 0);
+        }
+        CHECK(started == threads);
+        printf("shared-engine concurrency: %u callers x %u rounds x 3 ops = "
+               "%u calls on one engine, every element matched the serial "
+               "result\n",
+               (unsigned)threads, (unsigned)rounds,
+               (unsigned)(threads * rounds * 3u));
+    }
+
+    free(gold);
+    bm_gpu_vmath_free(eng);
+}
+
 int main(int argc, char **argv)
 {
     @autoreleasepool {
@@ -1870,6 +2109,7 @@ int main(int argc, char **argv)
                     test_gpu_offsets_canaries_and_chaining(dev, q);
                     test_gpu_mpsgraph_parity(dev, q);
                     test_gpu_tsan_stress(dev, q);
+                    test_gpu_shared_engine_concurrency(dev, q);
                 }
             }
         }

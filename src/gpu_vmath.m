@@ -1145,7 +1145,9 @@ bm_status bm_gpu_vmath_unary(bm_gpu_vmath *eng, bm_vmath_op op, size_t n,
                 if (st == BM_OK) {
                     if (gpu_ns_out != NULL) {
                         [cb commit];
+                        pthread_mutex_unlock(&eng->lock);
                         [cb waitUntilCompleted];
+                        pthread_mutex_lock(&eng->lock);
                         if (cb.status != MTLCommandBufferStatusCompleted) {
                             st = BM_ERR_GPU;
                         } else if (cb.GPUEndTime > cb.GPUStartTime) {
@@ -1155,7 +1157,9 @@ bm_status bm_gpu_vmath_unary(bm_gpu_vmath *eng, bm_vmath_op op, size_t n,
                         uint64_t sig = ++eng->event_val;
                         [cb encodeSignalEvent:eng->event value:sig];
                         [cb commit];
+                        pthread_mutex_unlock(&eng->lock);
                         st = wait_cb_event(eng->event, sig, cb);
+                        pthread_mutex_lock(&eng->lock);
                     }
                 }
             }
@@ -1329,7 +1333,9 @@ bm_status bm_gpu_vmath_sincos(bm_gpu_vmath *eng, size_t n, void *x_buf,
                 if (st == BM_OK) {
                     if (gpu_ns_out != NULL) {
                         [cb commit];
+                        pthread_mutex_unlock(&eng->lock);
                         [cb waitUntilCompleted];
+                        pthread_mutex_lock(&eng->lock);
                         if (cb.status != MTLCommandBufferStatusCompleted) {
                             st = BM_ERR_GPU;
                         } else if (cb.GPUEndTime > cb.GPUStartTime) {
@@ -1339,7 +1345,9 @@ bm_status bm_gpu_vmath_sincos(bm_gpu_vmath *eng, size_t n, void *x_buf,
                         uint64_t sig = ++eng->event_val;
                         [cb encodeSignalEvent:eng->event value:sig];
                         [cb commit];
+                        pthread_mutex_unlock(&eng->lock);
                         st = wait_cb_event(eng->event, sig, cb);
+                        pthread_mutex_lock(&eng->lock);
                     }
                 }
             }
@@ -1506,7 +1514,9 @@ bm_status bm_gpu_vmath_pow(bm_gpu_vmath *eng, size_t n, void *x_buf,
                 if (st == BM_OK) {
                     if (gpu_ns_out != NULL) {
                         [cb commit];
+                        pthread_mutex_unlock(&eng->lock);
                         [cb waitUntilCompleted];
+                        pthread_mutex_lock(&eng->lock);
                         if (cb.status != MTLCommandBufferStatusCompleted) {
                             st = BM_ERR_GPU;
                         } else if (cb.GPUEndTime > cb.GPUStartTime) {
@@ -1516,7 +1526,9 @@ bm_status bm_gpu_vmath_pow(bm_gpu_vmath *eng, size_t n, void *x_buf,
                         uint64_t sig = ++eng->event_val;
                         [cb encodeSignalEvent:eng->event value:sig];
                         [cb commit];
+                        pthread_mutex_unlock(&eng->lock);
                         st = wait_cb_event(eng->event, sig, cb);
+                        pthread_mutex_lock(&eng->lock);
                     }
                 }
             }

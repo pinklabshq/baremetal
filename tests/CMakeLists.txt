@@ -795,7 +795,9 @@ set_tests_properties(sparse_hw PROPERTIES LABELS hw TIMEOUT 180)
 # parity, and 4-thread CPU TSan stress (non-hw), plus Metal GPU and whole-
 # machine hetero/auto parity, non-zero byte offsets with guard canaries,
 # single-CB composable encode chaining, strict MTLStorageModePrivate handling,
-# Apple MPSGraph parity, and 4-caller shared-handle TSan stress (hw).
+# Apple MPSGraph parity, 4-caller shared-handle TSan stress, and 8-caller
+# shared-engine unary/sincos/pow stress checked element by element against the
+# serial result on the same engine (hw).
 bm_add_test(test_vmath SOURCES test_vmath.m)
 target_compile_options(test_vmath PRIVATE
   $<$<COMPILE_LANGUAGE:OBJC>:-fobjc-arc>)
