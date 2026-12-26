@@ -5120,8 +5120,9 @@ static void vs_usage(FILE *out)
             "ours)\n"
             "  --sweeps <r>      run the whole list r times; the table pools "
             "the sweeps\n"
-            "  --cold            also time every size cold: one call per "
-            "sample, each\n                    after 100 us asleep, when our "
+            "  --cold            also time every size cold, before the hot "
+            "run and on\n                    the same inputs and base: one call "
+            "per sample, each\n                    after 100 us asleep, when our "
             "pool's threads have\n                    stopped spinning (200 "
             "samples per side)\n"
             "  --quick           each case at one small size, 10 samples\n"
@@ -5455,24 +5456,14 @@ static bm_status parse_vs_size(const char *text, uint64_t dims[VS_MAX_DIMS],
 }
 
 static bm_status run_one(vs_session *session, const vs_case *c,
-                         const char *size, int sweep, int cold, char *message,
-                         size_t message_size)
+                         const char *size, int sweep, int cold, vs_pair pair,
+                         char *message, size_t message_size)
 {
-    vs_request request = {.name = c->name, .corrupt = session->corrupt};
-    if (parse_vs_size(size, request.dims, &request.dim_count) != BM_OK) {
-        snprintf(message, message_size, "%s: bad size '%s'", c->name, size);
-        return BM_ERR_ARG;
-    }
-    vs_pair pair = {0};
-    bm_status status = c->prepare(&request, &pair, message, message_size);
-    if (status != BM_OK) {
-        return status;
-    }
+    bm_status status = BM_OK;
     vs_details *details = calloc(1, sizeof *details);
     bm_result *result = details != NULL ? push_result(session) : NULL;
     if (result == NULL) {
         free(details);
-        pair.release(pair.state);
         snprintf(message, message_size, "cannot hold another result");
         return BM_ERR_MEMORY;
     }
@@ -5502,7 +5493,6 @@ static bm_status run_one(vs_session *session, const vs_case *c,
                                        : vs_block_policy_hot()};
     status =
         bm_run_samples(name, &policy, vs_runner_sample, &runner, NULL, result);
-    pair.release(pair.state);
     details->base = runner.base;
     for (int side = 0; side < 2; side++) {
         details->cpu_ns[side] = runner.cpu_ns[side];
@@ -5568,6 +5558,35 @@ static bm_status run_one(vs_session *session, const vs_case *c,
            pair.trials[0] != '\0' ? "\"" : "");
     fflush(stdout);
     return BM_OK;
+}
+
+// One prepare serves both modes. Cold runs first: some cases cap the calls
+// that settle them after their check, so that a cold run starts from the state
+// a prepare leaves.
+static bm_status run_size(vs_session *session, const vs_case *c,
+                          const char *size, int sweep, int cold, char *message,
+                          size_t message_size)
+{
+    vs_request request = {.name = c->name, .corrupt = session->corrupt};
+    if (parse_vs_size(size, request.dims, &request.dim_count) != BM_OK) {
+        snprintf(message, message_size, "%s: bad size '%s'", c->name, size);
+        return BM_ERR_ARG;
+    }
+    vs_pair pair = {0};
+    bm_status status = c->prepare(&request, &pair, message, message_size);
+    if (status != BM_OK) {
+        return status;
+    }
+    if (cold) {
+        status = run_one(session, c, size, sweep, 1, pair, message,
+                         message_size);
+    }
+    if (status == BM_OK) {
+        status = run_one(session, c, size, sweep, 0, pair, message,
+                         message_size);
+    }
+    pair.release(pair.state);
+    return status;
 }
 
 static int same_run(const bm_result *a, const bm_result *b)
@@ -5876,11 +5895,9 @@ int cmd_vs(int argc, char **argv)
             char *save = NULL;
             for (char *size = strtok_r(list, " ", &save); size != NULL;
                  size = strtok_r(NULL, " ", &save)) {
-                bm_status status = BM_OK;
-                for (int mode = 0; mode <= cold && status == BM_OK; mode++) {
-                    status = run_one(&session, chosen[c], size, (int)sweep,
-                                     mode, message, sizeof message);
-                }
+                bm_status status = run_size(&session, chosen[c], size,
+                                            (int)sweep, cold, message,
+                                            sizeof message);
                 if (status != BM_OK) {
                     fprintf(stderr, "bm: vs: %s\n", message);
                     exit_code = status == BM_ERR_ARG ? 2 : EXIT_FAILURE;
