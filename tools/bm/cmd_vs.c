@@ -5083,13 +5083,27 @@ static const vs_case cases[] = {
 // Samples per side of a cold run.
 #define VS_COLD_SAMPLES 200
 
-static void vs_usage(FILE *out)
+static void vs_synopsis(FILE *out)
 {
     fprintf(out,
             "usage: bm vs <case>... | all | list [--size <s>]... [--reps <n>]"
             "\n             [--sweeps <r>] [--cold] [--quick] [--corrupt <side>]"
-            "\n             [--json-out <file>]\n\n"
-            "%s.\n\n"
+            "\n             [--json-out <file>]\n");
+}
+
+static void vs_usage_error(void)
+{
+    vs_synopsis(stderr);
+    fputs("run 'bm vs --help' for every option and case, 'bm vs list' for "
+          "case names\n",
+          stderr);
+}
+
+static void vs_usage(FILE *out)
+{
+    vs_synopsis(out);
+    fprintf(out,
+            "\n%s.\n\n"
             "Each case fills one set of inputs and gives each side its own "
             "copy of\nthem and its own outputs. It runs ours once and checks "
             "its output\nagainst a CPU reference (bit for bit for vadd, either "
@@ -5801,7 +5815,7 @@ int cmd_vs(int argc, char **argv)
         }
         if (i + 1 == argc) {
             fprintf(stderr, "bm: vs: %s needs a value\n", arg);
-            vs_usage(stderr);
+            vs_usage_error();
             return 2;
         }
         const char *value = argv[++i];
@@ -5850,13 +5864,13 @@ int cmd_vs(int argc, char **argv)
             json_path = value;
         } else {
             fprintf(stderr, "bm: vs: unknown option '%s'\n", arg);
-            vs_usage(stderr);
+            vs_usage_error();
             return 2;
         }
     }
     if (chosen_count == 0) {
         fprintf(stderr, "bm: vs: name a case, all or list\n");
-        vs_usage(stderr);
+        vs_usage_error();
         return 2;
     }
     if (quick && session.reps == 0) {
