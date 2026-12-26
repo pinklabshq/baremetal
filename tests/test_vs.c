@@ -280,7 +280,7 @@ static void test_cli(void)
         }
         CHECK(pclose(pipe) == 0);
     }
-    pipe = popen(BM_BINARY " vs all --quick --reps 3 --cold", "r");
+    pipe = popen(BM_BINARY " vs all --quick --reps 3 --cold --smoke", "r");
     if (pipe == NULL) {
         CHECK(!"popen failed");
         return;
@@ -311,7 +311,7 @@ static void test_cli(void)
         char command[256];
         snprintf(command, sizeof command,
                  BM_BINARY " vs vadd sdot saxpy sgemm.skinny --quick --reps 3 "
-                           "--corrupt %s 2>/dev/null",
+                           "--smoke --corrupt %s 2>/dev/null",
                  sides[s]);
         pipe = popen(command, "r");
         if (pipe == NULL) {
@@ -335,7 +335,7 @@ static void test_cli(void)
     // call is still the base, ours is the streaming kernel, and the line's
     // ratio is still the base's time over ours.
     pipe = popen(BM_BINARY " vs sme.vadd sme.sdot sme.saxpy sme.sgemm.skinny "
-                           "--quick --reps 3 2>/dev/null",
+                           "--quick --reps 3 --smoke 2>/dev/null",
                  "r");
     if (pipe == NULL) {
         CHECK(!("popen failed"));
