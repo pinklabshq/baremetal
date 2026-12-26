@@ -548,6 +548,9 @@ set_tests_properties(bitnet_hw PROPERTIES LABELS hw)
 # prompt+decode generation, GPU-vs-Hetero parity, 3-layer MPSGraph parity, and
 # out-of-range-token / undersized / private-buffer rejection (hw).
 bm_add_test(test_llm SOURCES test_llm.m)
+# The sampler order checks compare the shared radix sort in src/sample_sort.h
+# against qsort element by element.
+target_include_directories(test_llm PRIVATE ${CMAKE_SOURCE_DIR}/src)
 target_compile_options(test_llm PRIVATE
   $<$<COMPILE_LANGUAGE:OBJC>:-fobjc-arc>)
 target_link_libraries(test_llm PRIVATE

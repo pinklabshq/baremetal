@@ -13,6 +13,8 @@
 #include <baremetal/spec_decode.h>
 #include <baremetal/timing.h>
 
+#include "sample_sort.h"
+
 #define BM_SPEC_SPIN_NS 2000000ull
 #define BM_SPEC_TIMEOUT_MS 60000
 #define BM_SPEC_ARGMAX_MAX_BLOCKS 256u
@@ -939,51 +941,6 @@ bm_status bm_spec_decode_w4a16_paged_prepare(
 // Strict Float32 Verification & Lossless Rejection Sampling
 // ---------------------------------------------------------------------------
 
-typedef struct spec_cand {
-    float val;
-    uint32_t idx;
-} spec_cand;
-
-static inline int spec_cand_worse(spec_cand a, spec_cand b)
-{
-    return (a.val < b.val) || (a.val == b.val && a.idx > b.idx);
-}
-
-static void spec_heap_sift_down(spec_cand *heap, uint32_t n, uint32_t pos)
-{
-    spec_cand item = heap[pos];
-    for (;;) {
-        uint32_t left = (pos << 1) + 1u;
-        if (left >= n) {
-            break;
-        }
-        uint32_t worst = left;
-        uint32_t right = left + 1u;
-        if (right < n && spec_cand_worse(heap[right], heap[left])) {
-            worst = right;
-        }
-        if (!spec_cand_worse(heap[worst], item)) {
-            break;
-        }
-        heap[pos] = heap[worst];
-        pos = worst;
-    }
-    heap[pos] = item;
-}
-
-static int spec_cmp_cand_desc(const void *pa, const void *pb)
-{
-    const spec_cand *a = pa;
-    const spec_cand *b = pb;
-    if (a->val > b->val) {
-        return -1;
-    }
-    if (a->val < b->val) {
-        return 1;
-    }
-    return (a->idx > b->idx) - (a->idx < b->idx);
-}
-
 static uint32_t cpu_argmax_nan_skip(const uint16_t *row, uint32_t vocab_size)
 {
     float best_v = -INFINITY;
@@ -1001,7 +958,8 @@ static uint32_t cpu_argmax_nan_skip(const uint16_t *row, uint32_t vocab_size)
 static bm_status build_filtered_probs_f32(const uint16_t *row,
                                           uint32_t vocab_size,
                                           const bm_llm_sample_params *sample,
-                                          float *probs, spec_cand *cands_buf)
+                                          float *probs, bm_sample_cand *cands_buf,
+                                          const bm_sample_sort_scratch *scratch)
 {
     memset(probs, 0, (size_t)vocab_size * sizeof(float));
 
@@ -1044,24 +1002,28 @@ static bm_status build_filtered_probs_f32(const uint16_t *row,
 
     if (k < vocab_size) {
         for (uint32_t i = 0u; i < k; i++) {
-            cands_buf[i] = (spec_cand){f16_to_f32(row[i]), i};
+            cands_buf[i] = (bm_sample_cand){f16_to_f32(row[i]), i};
         }
         for (uint32_t p = k >> 1; p > 0u; p--) {
-            spec_heap_sift_down(cands_buf, k, p - 1u);
+            bm_sample_heap_sift_down(cands_buf, k, p - 1u);
         }
         for (uint32_t i = k; i < vocab_size; i++) {
-            spec_cand cur = {f16_to_f32(row[i]), i};
-            if (spec_cand_worse(cands_buf[0], cur)) {
+            bm_sample_cand cur = {f16_to_f32(row[i]), i};
+            if (bm_sample_cand_worse(cands_buf[0], cur)) {
                 cands_buf[0] = cur;
-                spec_heap_sift_down(cands_buf, k, 0u);
+                bm_sample_heap_sift_down(cands_buf, k, 0u);
             }
         }
     } else {
         for (uint32_t i = 0u; i < vocab_size; i++) {
-            cands_buf[i] = (spec_cand){f16_to_f32(row[i]), i};
+            cands_buf[i] = (bm_sample_cand){f16_to_f32(row[i]), i};
         }
     }
-    qsort(cands_buf, k, sizeof *cands_buf, spec_cmp_cand_desc);
+    if (k == vocab_size) {
+        bm_sample_sort_full(cands_buf, row, scratch, k);
+    } else {
+        qsort(cands_buf, k, sizeof *cands_buf, bm_sample_cmp_desc);
+    }
 
     const float top_v = cands_buf[0].val;
     double total_sum = 0.0;
@@ -1174,29 +1136,43 @@ bm_status bm_spec_verify_f16(const uint32_t *draft_tokens,
                                : sample->top_k;
     const int need_cands = !(k_eff == 1u ||
                              (k_eff == vocab_size && sample->top_p >= 1.0f));
+    // As in bm_llm_sample_f16: the whole-vocabulary order sorts by radix key,
+    // a top-k selection keeps the qsort. Candidates and radix scratch share
+    // one block, so a verify still makes the same number of allocations.
+    const int radix = (need_cands && k_eff == vocab_size);
+    const size_t cands_bytes =
+        need_cands ? (size_t)k_eff * sizeof(bm_sample_cand) : 0u;
+    const size_t scratch_bytes = radix ? bm_sample_sort_scratch_bytes(k_eff) : 0u;
 
     float *q_prob = malloc((size_t)vocab_size * sizeof(float));
     float *p_prob = malloc((size_t)vocab_size * sizeof(float));
-    spec_cand *cands =
-        need_cands ? malloc((size_t)k_eff * sizeof(spec_cand)) : NULL;
-    if (q_prob == NULL || p_prob == NULL || (need_cands && cands == NULL)) {
+    unsigned char *cands_block =
+        need_cands ? malloc(cands_bytes + scratch_bytes) : NULL;
+    if (q_prob == NULL || p_prob == NULL ||
+        (need_cands && cands_block == NULL)) {
         free(q_prob);
         free(p_prob);
-        free(cands);
+        free(cands_block);
         return BM_ERR_MEMORY;
+    }
+    bm_sample_cand *cands = (bm_sample_cand *)(void *)cands_block;
+    bm_sample_sort_scratch scratch = {NULL, NULL, NULL};
+    if (radix) {
+        scratch = bm_sample_sort_scratch_init(cands_block + cands_bytes, k_eff);
     }
 
     bm_status st = BM_OK;
     uint32_t k = 0u;
     for (; k < gamma; k++) {
         st = build_filtered_probs_f32(draft_logits_f16 + (size_t)k * vocab_size,
-                                      vocab_size, sample, q_prob, cands);
+                                      vocab_size, sample, q_prob, cands,
+                                      &scratch);
         if (st != BM_OK) {
             break;
         }
         st = build_filtered_probs_f32(
             target_logits_f16 + (size_t)k * vocab_size, vocab_size, sample,
-            p_prob, cands);
+            p_prob, cands, &scratch);
         if (st != BM_OK) {
             break;
         }
@@ -1238,7 +1214,7 @@ bm_status bm_spec_verify_f16(const uint32_t *draft_tokens,
         // All gamma draft tokens accepted: sample bonus token from p_gamma
         st = build_filtered_probs_f32(
             target_logits_f16 + (size_t)gamma * vocab_size, vocab_size, sample,
-            p_prob, cands);
+            p_prob, cands, &scratch);
         if (st == BM_OK) {
             double p_sum = 0.0;
             for (uint32_t v = 0u; v < vocab_size; v++) {
