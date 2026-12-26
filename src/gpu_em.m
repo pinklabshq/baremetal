@@ -93,6 +93,15 @@ bm_cpu_em_poynting_frange(const bm_em_poynting_desc *desc, const float *dft_re,
 #define EM_HETERO_MIN_FRAC 0.20
 #define EM_HETERO_MAX_FRAC 0.98
 #define EM_MAX_SCRATCH_BYTES ((size_t)4u << 30)
+// AUTO mode keeps small shapes on the NEON CPU: below these cell-step (or
+// monitor-point-step) counts one synchronous Metal command buffer plus its wait
+// costs more than the CPU step itself. The five steps differ by up to 6x in CPU
+// cost per unit, so each carries its own crossover.
+#define EM_AUTO_CUT_FDTD 65536ull
+#define EM_AUTO_CUT_CPML 8192ull
+#define EM_AUTO_CUT_ADE 16384ull
+#define EM_AUTO_CUT_DFT 16384ull
+#define EM_AUTO_CUT_POYNTING 4096ull
 #define EM_Z_CHUNK 8u
 #define EM_POYNTING_TG 256u
 #define EM_POYNTING_MAX_NTG 256u
@@ -2885,7 +2894,14 @@ bm_status bm_gpu_em_poynting_f32_encode(
 // Synchronous Whole-Machine Execution Helpers & Public APIs
 // ---------------------------------------------------------------------------
 
+static inline uint64_t em_auto_work(uint64_t units, uint64_t steps)
+{
+    return (units != 0ull && steps > UINT64_MAX / units) ? UINT64_MAX
+                                                         : units * steps;
+}
+
 static inline bm_em_mode resolve_mode(bm_em_mode configured, int any_priv,
+                                      uint64_t work, uint64_t cpu_cut,
                                       int allow_hetero)
 {
     if (configured == BM_EM_GPU) {
@@ -2897,10 +2913,14 @@ static inline bm_em_mode resolve_mode(bm_em_mode configured, int any_priv,
     if (configured == BM_EM_HETERO) {
         return BM_EM_HETERO;
     }
-    // BM_EM_AUTO: never shortcut small shapes onto CPU; route private buffers
-    // strictly to GPU and large shared buffers to HETERO when beneficial.
+    // BM_EM_AUTO: private buffers never take the CPU path, small shapes stay
+    // on the CPU instead of paying a submission round trip for less work than
+    // the round trip costs, and only shapes that amortise a split reach HETERO.
     if (any_priv) {
         return BM_EM_GPU;
+    }
+    if (work < cpu_cut) {
+        return BM_EM_CPU;
     }
     return allow_hetero ? BM_EM_HETERO : BM_EM_GPU;
 }
@@ -2980,7 +3000,8 @@ bm_status bm_gpu_em_fdtd_step_f32(bm_gpu_em *ctx, const bm_em_fdtd_desc *desc,
             (4ull * f_bytes + me_bytes + mh_bytes + (j_b != nil ? f_bytes : 0ull));
         const uint64_t bo = (uint64_t)desc->n_steps * (2ull * f_bytes);
         const bm_em_mode eff = resolve_mode(
-            ctx->mode, any_priv, (desc->n_steps == 1u && n >= 524288u));
+            ctx->mode, any_priv, em_auto_work(n, desc->n_steps),
+            EM_AUTO_CUT_FDTD, (desc->n_steps == 1u && n >= 524288u));
         const uint32_t threads = params ? params->threads : 0u;
 
         if (eff == BM_EM_CPU) {
@@ -3249,7 +3270,8 @@ bm_status bm_gpu_em_cpml_step_f32(bm_gpu_em *ctx, const bm_em_cpml_desc *desc,
              (j_b != nil ? f_bytes : 0ull));
         const uint64_t bo = (uint64_t)D->n_steps * (2ull * f_bytes + psi_bytes);
         const bm_em_mode eff = resolve_mode(
-            ctx->mode, any_priv, (D->n_steps == 1u && n >= 524288u));
+            ctx->mode, any_priv, em_auto_work(n, D->n_steps),
+            EM_AUTO_CUT_CPML, (D->n_steps == 1u && n >= 524288u));
         const uint32_t threads = params ? params->threads : 0u;
 
         if (eff == BM_EM_CPU) {
@@ -3560,7 +3582,8 @@ bm_status bm_gpu_em_ade_step_f32(bm_gpu_em *ctx, const bm_em_ade_desc *desc,
              (mask_b != nil ? mask_bytes : 0ull));
         const uint64_t bo = (uint64_t)D->n_steps * (2ull * f_bytes + st_bytes);
         const bm_em_mode eff = resolve_mode(
-            ctx->mode, any_priv, (D->n_steps == 1u && n >= 524288u));
+            ctx->mode, any_priv, em_auto_work(n, D->n_steps),
+            EM_AUTO_CUT_ADE, (D->n_steps == 1u && n >= 524288u));
         const uint32_t threads = params ? params->threads : 0u;
 
         if (eff == BM_EM_CPU) {
@@ -3827,7 +3850,8 @@ bm_status bm_gpu_em_dft_accum_f32(bm_gpu_em *ctx, const bm_em_dft_desc *desc,
             mon_in + (desc->zero_init ? 0ull : (2ull * (uint64_t)d_bytes));
         const uint64_t bo = 2ull * (uint64_t)d_bytes;
         const bm_em_mode eff = resolve_mode(
-            ctx->mode, any_priv, (pix * desc->n_freqs >= 524288ull));
+            ctx->mode, any_priv, em_auto_work(pix * desc->n_freqs, desc->n_steps),
+            EM_AUTO_CUT_DFT, (pix * desc->n_freqs >= 524288ull));
         const uint32_t threads = params ? params->threads : 0u;
 
         if (!is_private_buf(freqs_b)) {
@@ -4039,7 +4063,8 @@ bm_status bm_gpu_em_poynting_f32(bm_gpu_em *ctx,
         const uint64_t bi = 2ull * (uint64_t)d_bytes;
         const uint64_t bo = (uint64_t)s_bytes + (uint64_t)fl_bytes;
         const bm_em_mode eff = resolve_mode(
-            ctx->mode, any_priv,
+            ctx->mode, any_priv, em_auto_work(pix, desc->n_freqs),
+            EM_AUTO_CUT_POYNTING,
             ((uint64_t)pix * desc->n_freqs >= 524288ull));
         const uint32_t threads = params ? params->threads : 0u;
 
