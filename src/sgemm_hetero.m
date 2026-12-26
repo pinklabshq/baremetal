@@ -29,6 +29,15 @@
 // the split-balance overhead estimate, filtering OS preemption spikes.
 #define BM_HETERO_OVERHEAD_CAP_NS 2000000ull
 
+// Flops below which the CPU half alone finishes the whole product before the
+// GPU half's command buffer is dispatched and joined, for the shapes whose seed
+// leaves it no rows. Measured at 2*m*n*k of 1.05e6, where the CPU half is 30x to
+// 1 900x faster than the GPU half, and 33.6e6, where a float CPU half is 14%
+// slower and an int8 one 2.8x faster: so the float cut sits under that product
+// and the int8 cut above it.
+#define BM_HETERO_CPU_ONLY_FLOPS 1.0e7
+#define BM_HETERO_CPU_ONLY_FLOPS_I8 3.5e7
+
 // How long a call waits for the GPU half to finish before it reports a
 // failure: a matrix product of this size finishes in milliseconds.
 #define BM_HETERO_JOIN_TIMEOUT_MS 60000
@@ -181,26 +190,95 @@ static uint32_t whole_blocks(const bm_hetero *hetero)
     return (hetero->m / hetero->tile.bm) * hetero->tile.bm;
 }
 
-// The split a first call takes: half for int8 (where CPU SMOPA and GPU half MMA
-// run at nearly equal rates) and two rows in three for float precisions, so one
-// call measures both halves and the ones after it can balance.
-static uint32_t seed_split(const bm_hetero *hetero)
+// The CPU half the engine was given, if it has one.
+static int cpu_half_present(const bm_hetero *hetero)
 {
-    uint32_t whole = whole_blocks(hetero);
-    if (whole == 0) {
-        return hetero->m;
+    switch (hetero->dtype) {
+    case BM_GEMM_F32:
+        return hetero->cpu != NULL;
+    case BM_GEMM_F16:
+        return hetero->cpu_f16 != NULL;
+    case BM_GEMM_BF16:
+        return hetero->cpu_bf16 != NULL;
+    case BM_GEMM_I8_I32:
+        return hetero->cpu_i8_i32 != NULL;
+    case BM_GEMM_I8_F32:
+        return hetero->cpu_i8_f32 != NULL;
     }
-    double frac = (hetero->dtype == BM_GEMM_I8_I32 ||
-                   hetero->dtype == BM_GEMM_I8_F32)
-                      ? 0.5
-                      : (2.0 / 3.0);
-    uint32_t rows =
-        (uint32_t)((double)hetero->m * frac / hetero->tile.bm + 0.5) *
-        hetero->tile.bm;
-    if (rows < hetero->tile.bm) {
-        rows = hetero->tile.bm;
+    return 0;
+}
+
+// The rows the seed gives the GPU for a shape of m rows on a bm-row tile.
+static uint32_t seed_rows(uint32_t m, uint32_t bm, double frac)
+{
+    uint32_t whole = (m / bm) * bm;
+    if (whole == 0) {
+        return m;
+    }
+    uint32_t rows = (uint32_t)((double)m * frac / bm + 0.5) * bm;
+    if (rows < bm) {
+        rows = bm;
     }
     return rows < whole ? rows : whole;
+}
+
+// The share of the rows the seed gives the GPU: half for int8 (where CPU SMOPA
+// and GPU half MMA run at nearly equal rates) and two rows in three for float
+// precisions.
+static double seed_frac(bm_gemm_dtype dtype)
+{
+    return (dtype == BM_GEMM_I8_I32 || dtype == BM_GEMM_I8_F32) ? 0.5
+                                                               : (2.0 / 3.0);
+}
+
+// The rate the CPU half has to beat to earn rows: flops below which it finishes
+// the whole product before the GPU half's command buffer is dispatched and
+// joined. Measured on this machine at 2*m*n*k of 1.05e6 (CPU half 30x-1 900x
+// faster) and 33.6e6 (float CPU half 14% slower, int8 CPU half 2.8x faster), so
+// the float cut sits under that product and the int8 one above it.
+static double cpu_only_flops(bm_gemm_dtype dtype)
+{
+    return (dtype == BM_GEMM_I8_I32 || dtype == BM_GEMM_I8_F32)
+               ? BM_HETERO_CPU_ONLY_FLOPS_I8
+               : BM_HETERO_CPU_ONLY_FLOPS;
+}
+
+// True for a product the engine can never balance: the seed rounds the split up
+// to whole block rows and that is every row when the shape is one block row or
+// fewer, so no call ever measures the CPU half, rebalance never runs, and the
+// rows stay on the GPU for good. Also asks that the product be small enough for
+// the CPU half to beat the dispatch, which is what makes the CPU-only route the
+// faster one and not merely the unmeasured one.
+static int cpu_only_shape(const bm_hetero *hetero)
+{
+    double flops = 2.0 * (double)hetero->m * (double)hetero->n *
+                   (double)hetero->k;
+    if (flops >= cpu_only_flops(hetero->dtype)) {
+        return 0;
+    }
+    return seed_rows(hetero->m, hetero->tile.bm, seed_frac(hetero->dtype)) ==
+           hetero->m;
+}
+
+// The rows a balanced call gives the GPU: none when the CPU half alone finishes
+// the product before the GPU half can be dispatched for it.
+static uint32_t balanced_split(const bm_hetero *hetero)
+{
+    if (cpu_half_present(hetero) && cpu_only_shape(hetero)) {
+        return 0;
+    }
+    return hetero->split;
+}
+
+// The split a first call takes, so one call measures both halves and the ones
+// after it can balance.
+static uint32_t seed_split(const bm_hetero *hetero)
+{
+    if (cpu_half_present(hetero) && cpu_only_shape(hetero)) {
+        return 0;
+    }
+    return seed_rows(hetero->m, hetero->tile.bm,
+                     seed_frac(hetero->dtype));
 }
 
 static void update_rate(double *rate, uint64_t flops, uint64_t ns)
@@ -588,7 +666,7 @@ static bm_status hetero_run_common(bm_hetero *hetero, bm_gemm_dtype dtype,
         return BM_ERR_ARG;
     }
     if (gpu_rows == BM_HETERO_BALANCE) {
-        gpu_rows = hetero->split;
+        gpu_rows = balanced_split(hetero);
     }
     if (gpu_rows > hetero->m) {
         return BM_ERR_ARG;
@@ -810,7 +888,7 @@ bm_status bm_igemm_f32_hetero(bm_hetero *hetero, id<MTLBuffer> a,
 
 uint32_t bm_hetero_split(const bm_hetero *hetero)
 {
-    return hetero != NULL ? hetero->split : 0;
+    return hetero != NULL ? balanced_split(hetero) : 0;
 }
 
 double bm_hetero_gpu_rate(const bm_hetero *hetero)
