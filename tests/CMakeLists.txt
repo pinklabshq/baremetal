@@ -1,4 +1,19 @@
 # SPDX-License-Identifier: Apache-2.0
+# A test labelled hw times the hardware or keeps the GPU busy, so it must have
+# the machine to itself. RUN_SERIAL makes `ctest -j` run each of them alone,
+# after the others have run in parallel. The call is deferred to the end of
+# this file, so it also covers tests added below it.
+function(bm_serialize_hw_tests)
+  get_property(tests DIRECTORY PROPERTY TESTS)
+  foreach(test IN LISTS tests)
+    get_test_property(${test} LABELS labels)
+    if("hw" IN_LIST labels)
+      set_tests_properties(${test} PROPERTIES RUN_SERIAL TRUE)
+    endif()
+  endforeach()
+endfunction()
+cmake_language(DEFER CALL bm_serialize_hw_tests)
+
 function(bm_add_test name)
   cmake_parse_arguments(ARG "" "" "SOURCES;LABELS" ${ARGN})
   add_executable(${name} ${ARG_SOURCES})
