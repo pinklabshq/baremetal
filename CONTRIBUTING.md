@@ -32,12 +32,14 @@ come from hardware, not from someone else's source tree.
 ```sh
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j
-ctest --test-dir build
+ctest --test-dir build -j 10
 ```
 
 Warnings are errors: `-Wall -Wextra -Werror` is on for every target. The tests
 land in `build/tests/`, and `ctest --test-dir build -L hw` runs the ones that
-need the GPU.
+need the GPU. Every `hw` test is `RUN_SERIAL`, so `-j` runs the others side by
+side and then each `hw` test alone: the parallel part is not a measurement,
+and only the `hw` part needs the machine to itself.
 
 Add `-DBM_SANITIZE=address` when you touch a parser. A test that reads bytes
 from a file only proves it checks every offset when a sanitizer is watching, so
