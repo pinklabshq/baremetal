@@ -18,12 +18,14 @@
 # library's routines do; a hand-written streaming function that assumes
 # streaming mode is already on would be reported. Exits 77, which ctest reads
 # as a skip, when otool is missing.
+#
+# Four binaries are read at a time, started in argument order, so list the
+# largest first. Each binary's output is held until all are done and then
+# printed in argument order, the same as reading them one after another.
 otool=$(xcrun --find otool 2>/dev/null) || exit 77
 [ -x "$otool" ] || exit 77
 
-status=0
-for binary in "$@"; do
-    "$otool" -tV "$binary" | awk -v binary="$binary" '
+program='
         function sve(line) {
             return line ~ /[ ,{]z[0-9]+\./ ||
                    line ~ /[ ,]z[0-9]+(,| *$)/ ||
@@ -77,6 +79,24 @@ for binary in "$@"; do
             finish()
             printf "%s: %d functions enter streaming mode, %d run SVE outside it\n", binary, streaming, bad_count
             exit bad_count != 0
-        }' || status=1
+        }'
+
+out=$(mktemp -d "${TMPDIR:-/tmp}/streaming.XXXXXX") || exit 1
+trap 'rm -rf "$out"' EXIT
+
+status=0
+i=0
+for binary in "$@"; do
+    i=$((i + 1))
+    printf '%s\0%s\0' "$i" "$binary"
+done | xargs -0 -n 2 -P 4 sh -c '
+    { "$1" -tV "$5" | awk -v binary="$5" "$2"; } >"$3/$4.out" 2>"$3/$4.err"
+' sh "$otool" "$program" "$out" || status=1
+
+i=0
+while [ $i -lt $# ]; do
+    i=$((i + 1))
+    [ -f "$out/$i.err" ] && cat "$out/$i.err" >&2
+    [ -f "$out/$i.out" ] && cat "$out/$i.out"
 done
 exit $status
