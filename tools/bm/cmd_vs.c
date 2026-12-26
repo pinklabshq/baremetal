@@ -5087,8 +5087,8 @@ static void vs_synopsis(FILE *out)
 {
     fprintf(out,
             "usage: bm vs <case>... | all | list [--size <s>]... [--reps <n>]"
-            "\n             [--sweeps <r>] [--cold] [--quick] [--corrupt <side>]"
-            "\n             [--json-out <file>]\n");
+            "\n             [--sweeps <r>] [--cold] [--quick] [--smoke]"
+            "\n             [--corrupt <side>] [--json-out <file>]\n");
 }
 
 static void vs_usage_error(void)
@@ -5140,6 +5140,10 @@ static void vs_usage(FILE *out)
             "pool's threads have\n                    stopped spinning (200 "
             "samples per side)\n"
             "  --quick           each case at one small size, 10 samples\n"
+            "  --smoke           warm each hot block for one 1 ms window instead "
+            "of\n                    waiting for it to settle: checks that every "
+            "case\n                    runs and passes, and its times are not "
+            "for keeping\n"
             "  --corrupt <side>  replace the first output of base or ours "
             "with a NaN\n                    before its check, so the check "
             "fails and bm vs exits 1\n"
@@ -5295,6 +5299,7 @@ typedef struct vs_session {
     size_t capacity;
     uint32_t reps;
     int corrupt;
+    int smoke;
     int failed_checks;
 } vs_session;
 
@@ -5505,6 +5510,14 @@ static bm_status run_one(vs_session *session, const vs_case *c,
     vs_runner runner = {.pair = &pair,
                         .policy = cold ? vs_block_policy_cold()
                                        : vs_block_policy_hot()};
+    // Settling the warm-up takes 10 to 200 ms per side and case, about half of
+    // a quick run over every case. A smoke run only checks the outputs and the
+    // line, so one window is enough.
+    if (session->smoke && !cold) {
+        runner.policy.stable = 0;
+        runner.policy.min_warm_ns = 0;
+        runner.policy.max_warm_ns = 0;
+    }
     status =
         bm_run_samples(name, &policy, vs_runner_sample, &runner, NULL, result);
     details->base = runner.base;
@@ -5810,6 +5823,10 @@ int cmd_vs(int argc, char **argv)
         }
         if (strcmp(arg, "--cold") == 0) {
             cold = 1;
+            continue;
+        }
+        if (strcmp(arg, "--smoke") == 0) {
+            session.smoke = 1;
             continue;
         }
         if (strcmp(arg, "all") == 0) {
