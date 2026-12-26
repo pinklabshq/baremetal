@@ -540,6 +540,38 @@ static void test_gemm(void)
     CHECK(bm_sme_sgemm_default_threads(80, 1280, 1024) > 2);
 }
 
+// Every product of 1..17 on every side: the range the NEON loops take at one
+// tile or less, and the shapes just past it that go back to the packed engine,
+// each against a float64 reference.
+static void test_gemm_tiny(void)
+{
+    int failed = 0;
+    for (size_t m = 1; m <= 17 && !failed; m++) {
+        for (size_t n = 1; n <= 17 && !failed; n++) {
+            for (size_t k = 1; k <= 17; k++) {
+                failed += check_gemm(m, n, k, 1);
+            }
+        }
+    }
+    CHECK(failed == 0);
+    // The route is picked by shape, so a thread count either side of the
+    // boundary has to give the same product and the same error rules.
+    CHECK(check_gemm(16, 16, 16, 0) == 0);
+    CHECK(check_gemm(16, 16, 16, 2) == 0);
+    CHECK(check_gemm(16, 16, 16, BM_SME_MAX_THREADS) == 0);
+    CHECK(check_gemm(17, 17, 17, 0) == 0);
+    CHECK(check_gemm(17, 17, 17, 2) == 0);
+    CHECK(check_gemm(1, 1, 16, 1) == 0);
+    CHECK(check_gemm(16, 1, 1, 1) == 0);
+    CHECK(check_gemm(1, 16, 1, 1) == 0);
+    // A k of 0 on the same route, and an m or n of 0, still write zeros and
+    // nothing.
+    CHECK(check_gemm(16, 16, 0, 1) == 0);
+    CHECK(check_gemm(1, 1, 0, 1) == 0);
+    CHECK(check_gemm(0, 16, 16, 1) == 0);
+    CHECK(check_gemm(16, 0, 16, 1) == 0);
+}
+
 // One part of a pool call: long enough that no helper can have finished by the
 // time a call that does not wait for them returns.
 typedef struct pool_probe {
@@ -826,6 +858,7 @@ int main(void)
     test_saxpy_negative_zero();
     test_sdot_exact();
     test_gemm();
+    test_gemm_tiny();
     test_pool_join();
     test_pool_barrier();
     test_gemm_pool_busy();
