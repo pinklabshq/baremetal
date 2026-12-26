@@ -6,6 +6,7 @@
 #include <string.h>
 #include <sys/sysctl.h>
 
+#include <baremetal/linalg.h>
 #include <baremetal/sme.h>
 
 #include "sme_pool.h"
@@ -121,6 +122,12 @@ static inline void phase_record(uint32_t part, const gemm_phases *ph,
 #define TILE 16u
 #define WIDE_COLS 64u
 #define SQUARE 32u
+// A product whose three sides are at most TILE is one tile or less: at most
+// 768 floats across A, B and C, so a packed call spends more on its packing,
+// its job and its two streaming entries than the NEON loops spend on the
+// arithmetic. One tile further out the packing amortises and the engine wins
+// again, so the cutoff stays at TILE.
+#define TINY_SIDE TILE
 // The k steps one pass accumulates before C goes back to memory outside the
 // merged square path: a block of A is 32 x KC floats (32 KiB), and a packed
 // panel of B KC x NC floats (2 MiB).
@@ -2381,6 +2388,10 @@ bm_status bm_sme_sgemm(size_t m, size_t n, size_t k, const float *a,
     }
     if (!bm_sme_present()) {
         return BM_ERR_UNSUPPORTED;
+    }
+    if (m <= TINY_SIDE && n <= TINY_SIDE && k <= TINY_SIDE) {
+        // A leaf: no path from bm_neon_sgemm_skinny reaches this function.
+        return bm_neon_sgemm_skinny(m, n, k, a, b, c);
     }
     if (threads == 0) {
         threads = bm_sme_sgemm_default_threads(m, n, k);
