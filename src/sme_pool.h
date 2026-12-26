@@ -35,16 +35,63 @@ void bm_sme_pool_run_report(void (*part)(void *ctx, uint32_t index), void *ctx,
 // A meeting point between parts that run alongside each other, on one atomic
 // word: the low half counts the parts that have arrived and the high half the
 // round, so the part that completes a round clears the count and turns the
-// round over in one exchange. It never makes a system call and never yields a
-// core, so it is safe inside a streaming-mode part; a part that waits here is
-// waiting for one that is already running. Parts that do not all run at once
-// must not enter it.
+// round over in one exchange. A part that waits here is waiting for one that
+// is already running, and that wait is short while every part has a core. On a
+// loaded machine the OS can have one of them off core for a whole scheduler
+// window, and then a part that waits by spinning holds a core the others need:
+// so a part spins first, and where BM_SME_BARRIER_PARK_MIN_PARTS or more parts
+// meet it sleeps after BM_SME_BARRIER_SPIN_NS instead, and wakes when the round
+// turns over. The part that completes a round makes that wake only when
+// someone is asleep.
+// Sleeping costs a wake, and a wake costs more than spinning through a round
+// that is shorter than it: on ten parts with twelve threads of other work, a
+// wake onto a core that has to be scheduled again is around 100 us, while a
+// round whose parts all hold a core is under a microsecond and a loaded one is
+// tens. So parts park only where rounds have been consistently longer than that,
+// which is what BM_SME_BARRIER_PARK_MIN_ROUND_NS carries: the average of recent
+// rounds, so that one late round among thousands of short ones does not turn
+// parking on.
+// Both are plain non-streaming calls, so no call site may enter this from
+// inside a streaming region: Clang rejects it, since a streaming function
+// cannot call a plain one. Parts that do not all run at once must not enter
+// it.
 typedef struct {
     _Atomic uint64_t state;
+    // Parts asleep on this barrier. A round that nobody parked on needs no
+    // wake, so the part that turns it over makes no system call then.
+    _Atomic uint32_t parked;
+    // The average of recent rounds, an eighth of the newest, written by the
+    // part that turned a round over and read by parts that may park. Zero until
+    // the first round ends, so the first round of every call spins.
+    _Atomic uint32_t round_ns;
     uint32_t parts;
+    // When that round was turned over, to time the next one. Only a barrier
+    // that may park keeps it.
+    uint64_t last_turn_ns;
 } bm_sme_barrier;
 
 #define BM_SME_BARRIER_ROUND_SHIFT 32
+
+// A round is a few microseconds when every part has a core and a whole
+// scheduler window when the OS has one of them off core: measured on an M4 Pro,
+// 2 to 15 us at two parts quiet, 40 to 230 us at two parts with twelve threads
+// of other work running, and 2 to 15 ms at ten parts under that load. So spin
+// past a round that is only sharing cores, and park past one that cannot
+// finish: a part waiting on one that has lost the core must not hold a core of
+// its own, but a part waiting on one that is merely slower must not pay a wake.
+// Open, measured: `bm_cpu_nbody` verlet at ten parts carries 100-200 us of
+// imbalance per round on its own, which is above a short spin, so it would park
+// where spinning would be better and lose 11% quiet. Built and measured at
+// 1 ms: a quiet round costs 0.9 to 36 us per part at every shape measured, so a
+// quiet round never reaches the park at any part count, verlet at ten parts is
+// 1.005 of main, and a round in which a part has lost the core still costs 2 to
+// 15 ms, so it still parks.
+#define BM_SME_BARRIER_SPIN_NS 1000000u
+#define BM_SME_BARRIER_PARK_NS 4000000ULL
+#define BM_SME_BARRIER_PARK_MIN_PARTS 4u
+// A round shorter than this cannot pay for a wake, so parts park only where the
+// average round has been at least this long.
+#define BM_SME_BARRIER_PARK_MIN_ROUND_NS 1000000u
 
 __attribute__((visibility("hidden")))
 void bm_sme_barrier_init(bm_sme_barrier *barrier, uint32_t parts);
