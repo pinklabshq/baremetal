@@ -240,7 +240,7 @@ Deterministic 24-shape survey mixing standard LLM shapes and forced-odd ragged d
 
 ```sh
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
-cmake --build build -j
+cmake --build build -j "$(sysctl -n hw.ncpu)"
 ctest --test-dir build -R '^(test_mlops|mlops_hw|sme_streaming_only)$' --output-on-failure
 ./build/bm vs gpu.rmsnorm.f16 gpu.res_rmsnorm.f16 gpu.softmax.f16 \
   gpu.rope.f16 gpu.swiglu.f16 cpu.rmsnorm.f32 cpu.softmax.f32 \

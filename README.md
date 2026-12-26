@@ -42,7 +42,7 @@ samples, and every decoded instruction is confirmed on hardware.
 
 ```sh
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
-cmake --build build -j
+cmake --build build -j "$(sysctl -n hw.ncpu)"
 ctest --test-dir build
 ```
 

@@ -127,7 +127,7 @@ Every baseline selects the fastest verified candidate among independent zero-mal
 
 ```sh
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
-cmake --build build -j
+cmake --build build -j "$(sysctl -n hw.ncpu)"
 ./build/tests/test_neuro        # CPU mathematical & TSan tests
 ./build/tests/test_neuro hw     # Metal GPU, private-buffer, composable _encode & HETERO tests
 ```

@@ -31,9 +31,14 @@ come from hardware, not from someone else's source tree.
 
 ```sh
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
-cmake --build build -j
+cmake --build build -j "$(sysctl -n hw.ncpu)"
 ctest --test-dir build -j 10
 ```
+
+Give `-j` a number. With the Makefile generator a bare `-j` starts every
+compile that is ready at once, which on a clean tree is hundreds of clang
+processes. When several trees build on one Mac at the same time, split the
+cores between them instead of giving each one all of them.
 
 Warnings are errors: `-Wall -Wextra -Werror` is on for every target. The tests
 land in `build/tests/`, and `ctest --test-dir build -L hw` runs the ones that
