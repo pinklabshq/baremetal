@@ -608,6 +608,344 @@ static void test_verify_stochastic_lossless(void)
 @implementation BMSpecPagedKV
 @end
 
+// ---------------------------------------------------------------------------
+// Whole-vocabulary nucleus filter
+//
+// build_filtered_probs_f32() orders the entire vocabulary whenever top_k = 0
+// and top_p < 1, once per draft row, target row and bonus token, so a
+// speculative step sorts a full row 2 * gamma + 1 times. It now sorts by a radix
+// key instead of qsort, and this runs the stochastic verifier against a copy of
+// the qsort implementation and requires the same tokens, the same counts and the
+// same rng state. The nucleus filter was only ever covered at V = 4 before.
+// ---------------------------------------------------------------------------
+
+typedef struct ref_pair {
+    float val;
+    uint32_t idx;
+} ref_pair;
+
+static int ref_pair_cmp_desc(const void *pa, const void *pb)
+{
+    const ref_pair *a = pa;
+    const ref_pair *b = pb;
+    if (a->val > b->val) {
+        return -1;
+    }
+    if (a->val < b->val) {
+        return 1;
+    }
+    return (a->idx > b->idx) - (a->idx < b->idx);
+}
+
+static void ref_filtered_probs(const uint16_t *row, uint32_t v,
+                               const bm_llm_sample_params *p, float *probs)
+{
+    memset(probs, 0, (size_t)v * sizeof *probs);
+    float max_v = -INFINITY;
+    uint32_t max_i = 0u;
+    for (uint32_t i = 0u; i < v; i++) {
+        float val = f16_to_f32(row[i]);
+        if (i == 0u || val > max_v) {
+            max_v = val;
+            max_i = i;
+        }
+    }
+    const uint32_t k = (p->top_k == 0u || p->top_k > v) ? v : p->top_k;
+    if (k == 1u) {
+        probs[max_i] = 1.0f;
+        return;
+    }
+    const float inv_t = 1.0f / p->temperature;
+    if (k == v && p->top_p >= 1.0f) {
+        double sum_p = 0.0;
+        for (uint32_t i = 0u; i < v; i++) {
+            float w = expf((f16_to_f32(row[i]) - max_v) * inv_t);
+            probs[i] = w;
+            sum_p += (double)w;
+        }
+        const double inv_sum = 1.0 / sum_p;
+        for (uint32_t i = 0u; i < v; i++) {
+            probs[i] = (float)((double)probs[i] * inv_sum);
+        }
+        return;
+    }
+
+    ref_pair *cands = malloc((size_t)k * sizeof *cands);
+    for (uint32_t i = 0u; i < k; i++) {
+        cands[i] = (ref_pair){f16_to_f32(row[i]), i};
+    }
+    if (k < v) {
+        for (uint32_t i = 0u; i < k; i++) {
+            cands[i] = (ref_pair){f16_to_f32(row[i]), i};
+        }
+        for (uint32_t pos = k >> 1; pos > 0u; pos--) {
+            uint32_t at = pos - 1u;
+            ref_pair item = cands[at];
+            for (;;) {
+                uint32_t left = (at << 1) + 1u;
+                if (left >= k) {
+                    break;
+                }
+                uint32_t worst = left;
+                uint32_t right = left + 1u;
+                if (right < k && (cands[right].val < cands[left].val ||
+                                  (cands[right].val == cands[left].val &&
+                                   cands[right].idx > cands[left].idx))) {
+                    worst = right;
+                }
+                if (!(cands[worst].val < item.val ||
+                      (cands[worst].val == item.val &&
+                       cands[worst].idx > item.idx))) {
+                    break;
+                }
+                cands[at] = cands[worst];
+                at = worst;
+            }
+            cands[at] = item;
+        }
+        for (uint32_t i = k; i < v; i++) {
+            ref_pair cur = {f16_to_f32(row[i]), i};
+            if (cands[0].val < cur.val ||
+                (cands[0].val == cur.val && cands[0].idx > cur.idx)) {
+                cands[0] = cur;
+                uint32_t at = 0u;
+                ref_pair item = cands[0];
+                for (;;) {
+                    uint32_t left = (at << 1) + 1u;
+                    if (left >= k) {
+                        break;
+                    }
+                    uint32_t worst = left;
+                    uint32_t right = left + 1u;
+                    if (right < k &&
+                        (cands[right].val < cands[left].val ||
+                         (cands[right].val == cands[left].val &&
+                          cands[right].idx > cands[left].idx))) {
+                        worst = right;
+                    }
+                    if (!(cands[worst].val < item.val ||
+                          (cands[worst].val == item.val &&
+                           cands[worst].idx > item.idx))) {
+                        break;
+                    }
+                    cands[at] = cands[worst];
+                    at = worst;
+                }
+                cands[at] = item;
+            }
+        }
+    }
+    qsort(cands, k, sizeof *cands, ref_pair_cmp_desc);
+
+    const float top_v = cands[0].val;
+    double total_sum = 0.0;
+    for (uint32_t i = 0u; i < k; i++) {
+        float w = expf((cands[i].val - top_v) * inv_t);
+        cands[i].val = w;
+        total_sum += (double)w;
+    }
+    const double p_thresh = (double)p->top_p * total_sum;
+    double kept_sum = 0.0;
+    uint32_t cut = 0u;
+    for (uint32_t i = 0u; i < k; i++) {
+        kept_sum += (double)cands[i].val;
+        cut = i + 1u;
+        if (kept_sum >= p_thresh) {
+            break;
+        }
+    }
+    const double inv_kept = 1.0 / kept_sum;
+    for (uint32_t i = 0u; i < cut; i++) {
+        probs[cands[i].idx] = (float)((double)cands[i].val * inv_kept);
+    }
+    free(cands);
+}
+
+static uint64_t ref_splitmix64(uint64_t *s)
+{
+    uint64_t z = (*s += 0x9e3779b97f4a7c15ull);
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ull;
+    z = (z ^ (z >> 27)) * 0x94d049bb133111ebull;
+    return z ^ (z >> 31);
+}
+
+static double ref_uniform01(uint64_t *s)
+{
+    uint64_t r = ref_splitmix64(s);
+    return (double)(r >> 11) * (1.0 / 9007199254740992.0);
+}
+
+static uint32_t ref_sample_from_probs(const float *probs, uint32_t v,
+                                      double total_mass, double u)
+{
+    double target = u * total_mass;
+    double acc = 0.0;
+    uint32_t last_pos = 0u;
+    for (uint32_t i = 0u; i < v; i++) {
+        float p = probs[i];
+        if (p > 0.0f) {
+            last_pos = i;
+            acc += (double)p;
+            if (acc > target) {
+                return i;
+            }
+        }
+    }
+    return last_pos;
+}
+
+// The rejection-sampling loop of bm_spec_verify_f16() with the qsort filter.
+static bm_status ref_verify_f16(const uint32_t *draft_tokens,
+                                const uint16_t *draft_logits_f16,
+                                const uint16_t *target_logits_f16, uint32_t v,
+                                uint32_t gamma,
+                                const bm_llm_sample_params *sample,
+                                uint64_t *rng_state, uint32_t *out_tokens,
+                                uint32_t *n_accepted_out, uint32_t *n_emitted_out)
+{
+    float *q_prob = malloc((size_t)v * sizeof *q_prob);
+    float *p_prob = malloc((size_t)v * sizeof *p_prob);
+    uint32_t k = 0u;
+    for (; k < gamma; k++) {
+        ref_filtered_probs(draft_logits_f16 + (size_t)k * v, v, sample,
+                           q_prob);
+        ref_filtered_probs(target_logits_f16 + (size_t)k * v, v, sample,
+                           p_prob);
+        const uint32_t x = draft_tokens[k];
+        const float qx = q_prob[x];
+        const float px = p_prob[x];
+        const double u = ref_uniform01(rng_state);
+        if (qx > 0.0f && u * (double)qx <= (double)px) {
+            out_tokens[k] = x;
+            continue;
+        }
+        double z_sum = 0.0;
+        double p_sum = 0.0;
+        for (uint32_t i = 0u; i < v; i++) {
+            float diff = p_prob[i] - q_prob[i];
+            float r = diff > 0.0f ? diff : 0.0f;
+            q_prob[i] = r;
+            z_sum += (double)r;
+            p_sum += (double)p_prob[i];
+        }
+        const double u2 = ref_uniform01(rng_state);
+        out_tokens[k] = (z_sum > 0.0)
+                            ? ref_sample_from_probs(q_prob, v, z_sum, u2)
+                            : ref_sample_from_probs(p_prob, v, p_sum, u2);
+        *n_accepted_out = k;
+        *n_emitted_out = k + 1u;
+        free(q_prob);
+        free(p_prob);
+        return BM_OK;
+    }
+    ref_filtered_probs(target_logits_f16 + (size_t)gamma * v, v, sample,
+                       p_prob);
+    double p_sum = 0.0;
+    for (uint32_t i = 0u; i < v; i++) {
+        p_sum += (double)p_prob[i];
+    }
+    const double ub = ref_uniform01(rng_state);
+    out_tokens[gamma] = ref_sample_from_probs(p_prob, v, p_sum, ub);
+    *n_accepted_out = gamma;
+    *n_emitted_out = gamma + 1u;
+    free(q_prob);
+    free(p_prob);
+    return BM_OK;
+}
+
+// Ties have to land inside the nucleus for the filter's order to be observable:
+// an all-equal row (both signs of zero) and a four-value row both put the cut
+// inside a tie group, and the other rows cover subnormals, a geometric tail and
+// a plain uniform distribution.
+static void fill_spec_row(uint16_t *row, size_t n, uint32_t dist, uint32_t seed)
+{
+    static const float four[4] = {3.25f, -1.0f, 0.0f, 7.5f};
+    static const uint16_t ext[6] = {0x0001u, 0x8001u, 0x03FFu,
+                                    0x0000u, 0x8000u, 0xBC00u};
+    uint32_t st = seed | 1u;
+    for (size_t i = 0u; i < n; i++) {
+        switch (dist % 6u) {
+        case 0u:
+            row[i] = f32_to_f16(-6.0f +
+                                12.0f * (float)(next_u32(&st) % 1024u) /
+                                    1024.0f);
+            break;
+        case 1u:
+            row[i] = (uint16_t)((i % 3u) == 0u ? 0x8000u : 0x0000u);
+            break;
+        case 2u:
+            row[i] = f32_to_f16(four[next_u32(&st) % 4u]);
+            break;
+        case 3u:
+            row[i] = ext[next_u32(&st) % 6u];
+            break;
+        case 4u:
+            row[i] = f32_to_f16(-0.0625f * (float)(next_u32(&st) % 512u));
+            break;
+        default:
+            row[i] = f32_to_f16(0.5f * (float)(next_u32(&st) % 4u));
+            break;
+        }
+    }
+    // A single clear maximum so the nucleus keeps more than one candidate.
+    row[n / 2u] = f32_to_f16(6.0f);
+}
+
+static void test_verify_full_vocab_nucleus(void)
+{
+    static const uint32_t vocabs[2] = {4096u, 128256u};
+    const uint32_t gamma = 3u;
+    bm_llm_sample_params cfgs[3] = {
+        {.temperature = 0.9f, .top_k = 0u, .top_p = 0.95f, .seed = 1u},
+        {.temperature = 1.0f, .top_k = 0u, .top_p = 0.50f, .seed = 2u},
+        {.temperature = 1.1f, .top_k = 0u, .top_p = 0.99f, .seed = 3u},
+    };
+    for (uint32_t vi = 0u; vi < 2u; vi++) {
+        const uint32_t v = vocabs[vi];
+        const uint32_t draws = (v > 4096u) ? 3u : 12u;
+        uint16_t *dlog = malloc((size_t)gamma * v * sizeof *dlog);
+        uint16_t *tlog = malloc((size_t)(gamma + 1u) * v * sizeof *tlog);
+        CHECK(dlog != NULL && tlog != NULL);
+        if (dlog == NULL || tlog == NULL) {
+            free(dlog);
+            free(tlog);
+            continue;
+        }
+        for (uint32_t c = 0u; c < 3u; c++) {
+            for (uint32_t d = 0u; d < draws; d++) {
+                fill_spec_row(dlog, (size_t)gamma * v, c + d,
+                              9000u + 31u * c + 7u * d);
+                fill_spec_row(tlog, (size_t)(gamma + 1u) * v, c + d + 1u,
+                              40000u + 31u * c + 7u * d);
+                uint32_t dt[3];
+                for (uint32_t g = 0u; g < gamma; g++) {
+                    dt[g] = (5u + 97u * g + 13u * d) % v;
+                }
+                uint32_t out_lib[4] = {0u, 0u, 0u, 0u};
+                uint32_t out_ref[4] = {0u, 0u, 0u, 0u};
+                uint32_t acc_lib = 99u, emit_lib = 99u, acc_ref = 99u,
+                         emit_ref = 99u;
+                uint64_t rng_lib = 0xDEADBEEFCAFE1234ull + 17ull * d + c;
+                uint64_t rng_ref = rng_lib;
+                CHECK(bm_spec_verify_f16(dt, dlog, tlog, v, gamma, &cfgs[c],
+                                         &rng_lib, out_lib, &acc_lib,
+                                         &emit_lib) == BM_OK);
+                CHECK(ref_verify_f16(dt, dlog, tlog, v, gamma, &cfgs[c],
+                                     &rng_ref, out_ref, &acc_ref,
+                                     &emit_ref) == BM_OK);
+                CHECK(acc_lib == acc_ref);
+                CHECK(emit_lib == emit_ref);
+                CHECK(rng_lib == rng_ref);
+                for (uint32_t g = 0u; g < 4u; g++) {
+                    CHECK(out_lib[g] == out_ref[g]);
+                }
+            }
+        }
+        free(dlog);
+        free(tlog);
+    }
+}
+
 static BMSpecModel *make_spec_model(id<MTLDevice> dev,
                                     const bm_llm_w4a16_desc *d, int tied,
                                     uint32_t seed)
@@ -2270,6 +2608,7 @@ int main(int argc, char **argv)
         test_desc_validation();
         test_verify_greedy_and_errors();
         test_verify_stochastic_lossless();
+        test_verify_full_vocab_nucleus();
     }
     if (failures != 0) {
         fprintf(stderr, "%d check(s) failed\n", failures);

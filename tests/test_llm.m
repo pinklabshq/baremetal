@@ -13,6 +13,8 @@
 
 #include <baremetal/llm.h>
 
+#include "sample_sort.h"
+
 static int failures;
 
 #define CHECK(cond)                                                            \
@@ -325,6 +327,352 @@ static void test_sampler_f16(void)
     CHECK(bm_llm_sample_f16(nan_logits, 4u, NULL, NULL, &guard) ==
           BM_ERR_NONFINITE);
     CHECK(guard == 0xCAFEu);
+}
+
+// ---------------------------------------------------------------------------
+// Sampler ordering and exactness
+//
+// A nucleus sample (top_k = 0) orders the whole vocabulary, which at 128,256
+// candidates is most of the cost of a decode step. The order now comes from a
+// radix key rather than qsort, so these checks pin the order itself against
+// qsort over every shape that matters, and the sampled token against a copy of
+// the qsort implementation the change replaced.
+// ---------------------------------------------------------------------------
+
+// One row of the distributions both checks draw from: 0 uniform, 1 all equal,
+// 2 +0.0 against -0.0 with ties, 3 four distinct values, 4 peaked with a
+// geometric tail, 5 clustered around a few levels.
+static void fill_sampler_row(uint16_t *row, uint32_t v, uint32_t dist,
+                             uint32_t *seed)
+{
+    static const float four[4] = {3.25f, -1.0f, 0.0f, 7.5f};
+    static const uint16_t ext[6] = {0x0001u, 0x8001u, 0x03FFu,
+                                    0x7BFFu, 0xFBFFu, 0x0000u};
+    for (uint32_t i = 0u; i < v; i++) {
+        switch (dist) {
+        case 0u:
+            row[i] = f32_to_f16(-128.0f +
+                                0.25f * (float)(next_u32(seed) % 1024u));
+            break;
+        case 1u:
+            row[i] = f32_to_f16(1.5f);
+            break;
+        case 2u:
+            row[i] = (uint16_t)((i % 3u) == 0u ? 0x8000u : 0x0000u);
+            break;
+        case 3u:
+            row[i] = f32_to_f16(four[next_u32(seed) % 4u]);
+            break;
+        case 4u:
+            row[i] = f32_to_f16(-0.0625f * (float)(next_u32(seed) % 512u));
+            break;
+        default:
+            row[i] = ext[next_u32(seed) % 6u];
+            break;
+        }
+    }
+    if (dist == 4u) {
+        row[v / 2u] = f32_to_f16(12.5f);
+        row[0] = f32_to_f16(12.5f);
+    }
+}
+
+static void test_sampler_order_radix(void)
+{
+    static const uint32_t vocab[] = {2u,   3u,    5u,    7u,    9u,
+                                     16u,  17u,   255u,  256u,  257u,
+                                     4096u, 32000u, 128256u};
+    const uint32_t n_dist = 6u;
+    uint32_t seed = 0xB5297A4Du;
+    for (size_t si = 0u; si < sizeof vocab / sizeof *vocab; si++) {
+        const uint32_t v = vocab[si];
+        uint16_t *row = malloc((size_t)v * sizeof *row);
+        bm_sample_cand *sorted = malloc((size_t)v * sizeof *sorted);
+        bm_sample_cand *radix = malloc((size_t)v * sizeof *radix);
+        unsigned char *seen = malloc((size_t)v);
+        void *block = malloc(bm_sample_sort_scratch_bytes(v));
+        CHECK(row != NULL && sorted != NULL && radix != NULL && seen != NULL &&
+              block != NULL);
+        if (row == NULL || sorted == NULL || radix == NULL || seen == NULL ||
+            block == NULL) {
+            free(row);
+            free(sorted);
+            free(radix);
+            free(seen);
+            free(block);
+            continue;
+        }
+        for (uint32_t d = 0u; d < n_dist; d++) {
+            fill_sampler_row(row, v, d, &seed);
+            for (uint32_t i = 0u; i < v; i++) {
+                sorted[i] = (bm_sample_cand){f16_to_f32(row[i]), i};
+            }
+            memcpy(radix, sorted, (size_t)v * sizeof *radix);
+            qsort(sorted, v, sizeof *sorted, bm_sample_cmp_desc);
+            bm_sample_sort_scratch scratch =
+                bm_sample_sort_scratch_init(block, v);
+            bm_sample_sort_full(radix, row, &scratch, v);
+            uint32_t mismatch = 0u;
+            for (uint32_t i = 0u; i < v; i++) {
+                if (memcmp(&sorted[i], &radix[i], sizeof sorted[i]) != 0) {
+                    mismatch++;
+                }
+            }
+            CHECK(mismatch == 0u);
+            memset(seen, 0, (size_t)v);
+            uint32_t dup = 0u;
+            for (uint32_t i = 0u; i < v; i++) {
+                if (radix[i].idx >= v || seen[radix[i].idx]) {
+                    dup++;
+                } else {
+                    seen[radix[i].idx] = 1u;
+                }
+            }
+            CHECK(dup == 0u);
+        }
+        free(row);
+        free(sorted);
+        free(radix);
+        free(seen);
+        free(block);
+    }
+}
+
+typedef struct ref_cand {
+    float val;
+    uint32_t idx;
+} ref_cand;
+
+static int ref_cmp_cand_desc(const void *pa, const void *pb)
+{
+    const ref_cand *a = pa;
+    const ref_cand *b = pb;
+    if (a->val > b->val) {
+        return -1;
+    }
+    if (a->val < b->val) {
+        return 1;
+    }
+    return (a->idx > b->idx) - (a->idx < b->idx);
+}
+
+static inline int ref_cand_worse(ref_cand a, ref_cand b)
+{
+    return (a.val < b.val) || (a.val == b.val && a.idx > b.idx);
+}
+
+static void ref_heap_sift_down(ref_cand *heap, uint32_t n, uint32_t pos)
+{
+    ref_cand item = heap[pos];
+    for (;;) {
+        uint32_t left = (pos << 1) + 1u;
+        if (left >= n) {
+            break;
+        }
+        uint32_t worst = left;
+        uint32_t right = left + 1u;
+        if (right < n && ref_cand_worse(heap[right], heap[left])) {
+            worst = right;
+        }
+        if (!ref_cand_worse(heap[worst], item)) {
+            break;
+        }
+        heap[pos] = heap[worst];
+        pos = worst;
+    }
+    heap[pos] = item;
+}
+
+static inline uint64_t ref_splitmix64(uint64_t *s)
+{
+    uint64_t z = (*s += 0x9e3779b97f4a7c15ull);
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ull;
+    z = (z ^ (z >> 27)) * 0x94d049bb133111ebull;
+    return z ^ (z >> 31);
+}
+
+// The sampler as it stood when qsort did the ordering, kept here as the
+// reference the radix sort has to reproduce: same order (value descending, then
+// token index ascending), same double accumulation and the same rng draw.
+static bm_status ref_sample_f16(const uint16_t *logits_f16, uint32_t vocab_size,
+                                const bm_llm_sample_params *params,
+                                uint64_t *rng_state, uint32_t *token_out)
+{
+    float max_v = -INFINITY;
+    uint32_t max_i = 0u;
+    for (uint32_t i = 0u; i < vocab_size; i++) {
+        float v = f16_to_f32(logits_f16[i]);
+        if (!isfinite(v)) {
+            return BM_ERR_NONFINITE;
+        }
+        if (i == 0u || v > max_v) {
+            max_v = v;
+            max_i = i;
+        }
+    }
+    const int greedy = (params == NULL || params->temperature == 0.0f);
+    if (greedy) {
+        *token_out = max_i;
+        return BM_OK;
+    }
+
+    uint64_t r = ref_splitmix64(rng_state);
+    double u = (double)(r >> 11) * (1.0 / 9007199254740992.0);
+    const uint32_t k = (params->top_k == 0u || params->top_k > vocab_size)
+                           ? vocab_size
+                           : params->top_k;
+    if (k == 1u) {
+        *token_out = max_i;
+        return BM_OK;
+    }
+
+    const float inv_t = 1.0f / params->temperature;
+    if (k == vocab_size && params->top_p >= 1.0f) {
+        double sum_p = 0.0;
+        for (uint32_t i = 0u; i < vocab_size; i++) {
+            float v = f16_to_f32(logits_f16[i]);
+            sum_p += (double)expf((v - max_v) * inv_t);
+        }
+        double target = u * sum_p;
+        double acc = 0.0;
+        uint32_t picked = vocab_size - 1u;
+        for (uint32_t i = 0u; i < vocab_size; i++) {
+            float v = f16_to_f32(logits_f16[i]);
+            acc += (double)expf((v - max_v) * inv_t);
+            if (acc > target) {
+                picked = i;
+                break;
+            }
+        }
+        *token_out = picked;
+        return BM_OK;
+    }
+
+    ref_cand *cands = malloc((size_t)k * sizeof *cands);
+    if (cands == NULL) {
+        return BM_ERR_MEMORY;
+    }
+    if (k < vocab_size) {
+        for (uint32_t i = 0u; i < k; i++) {
+            cands[i] = (ref_cand){f16_to_f32(logits_f16[i]), i};
+        }
+        for (uint32_t p = k >> 1; p > 0u; p--) {
+            ref_heap_sift_down(cands, k, p - 1u);
+        }
+        for (uint32_t i = k; i < vocab_size; i++) {
+            ref_cand cur = {f16_to_f32(logits_f16[i]), i};
+            if (ref_cand_worse(cands[0], cur)) {
+                cands[0] = cur;
+                ref_heap_sift_down(cands, k, 0u);
+            }
+        }
+    } else {
+        for (uint32_t i = 0u; i < vocab_size; i++) {
+            cands[i] = (ref_cand){f16_to_f32(logits_f16[i]), i};
+        }
+    }
+    qsort(cands, k, sizeof *cands, ref_cmp_cand_desc);
+
+    const float top_v = cands[0].val;
+    double total_sum = 0.0;
+    for (uint32_t i = 0u; i < k; i++) {
+        float w = expf((cands[i].val - top_v) * inv_t);
+        cands[i].val = w;
+        total_sum += (double)w;
+    }
+
+    const double p_thresh = (double)params->top_p * total_sum;
+    double kept_sum = 0.0;
+    uint32_t cut = 0u;
+    for (uint32_t i = 0u; i < k; i++) {
+        kept_sum += (double)cands[i].val;
+        cut = i + 1u;
+        if (kept_sum >= p_thresh) {
+            break;
+        }
+    }
+
+    double target = u * kept_sum;
+    double acc = 0.0;
+    uint32_t picked = cands[cut - 1u].idx;
+    for (uint32_t i = 0u; i < cut; i++) {
+        acc += (double)cands[i].val;
+        if (acc > target) {
+            picked = cands[i].idx;
+            break;
+        }
+    }
+    free(cands);
+    *token_out = picked;
+    return BM_OK;
+}
+
+static void test_sampler_exactness(void)
+{
+    static const uint32_t vocab[] = {2u,    3u,    7u,    16u,
+                                     256u,  1024u, 32000u, 128256u};
+    bm_llm_sample_params cfgs[6] = {
+        {.temperature = 0.8f, .top_k = 0u, .top_p = 0.95f, .seed = 11u},
+        {.temperature = 1.0f, .top_k = 0u, .top_p = 0.50f, .seed = 12u},
+        {.temperature = 1.0f, .top_k = 0u, .top_p = 1.00f, .seed = 13u},
+        {.temperature = 1.3f, .top_k = 0u, .top_p = 0.99f, .seed = 14u},
+        {.temperature = 0.9f, .top_k = 40u, .top_p = 0.95f, .seed = 15u},
+        {.temperature = 0.7f, .top_k = 256u, .top_p = 1.00f, .seed = 16u},
+    };
+    const uint32_t n_dist = 6u;
+    const uint32_t n_cfg = 6u;
+    unsigned long draws = 0ul;
+    uint32_t seed = 0x9E3779B9u;
+
+    for (size_t si = 0u; si < sizeof vocab / sizeof *vocab; si++) {
+        const uint32_t v = vocab[si];
+        // Ordering the whole vocabulary is the expensive side of the reference,
+        // so the two largest vocabularies take fewer rows. The order itself is
+        // covered element by element in test_sampler_order_radix().
+        const uint32_t rows = (v >= 32000u) ? 4u : 32u;
+        uint16_t *row = malloc((size_t)v * sizeof *row);
+        CHECK(row != NULL);
+        if (row == NULL) {
+            continue;
+        }
+        for (uint32_t d = 0u; d < n_dist; d++) {
+            for (uint32_t r = 0u; r < rows; r++) {
+                fill_sampler_row(row, v, d, &seed);
+                for (uint32_t c = 0u; c < n_cfg; c++) {
+                    uint64_t ra =
+                        (uint64_t)seed * 0x2545F4914F6CDD1Dull + 0x1234u;
+                    uint64_t rb = ra;
+                    uint32_t ta = 0xFFFFFFFFu;
+                    uint32_t tb = 0xFFFFFFFFu;
+                    CHECK(bm_llm_sample_f16(row, v, &cfgs[c], &ra, &ta) ==
+                          BM_OK);
+                    CHECK(ref_sample_f16(row, v, &cfgs[c], &rb, &tb) == BM_OK);
+                    CHECK(ta == tb);
+                    CHECK(ra == rb);
+                    draws++;
+                }
+            }
+        }
+        // The full-vocabulary order only reproduces qsort's on finite keys, and
+        // the sampler rejects a row that is not finite before ordering it.
+        bm_llm_sample_params nuc = {
+            .temperature = 0.8f, .top_k = 0u, .top_p = 0.95f, .seed = 17u};
+        const uint16_t bad_keys[3] = {0x7E00u, 0x7C00u, 0xFC00u};
+        for (int b = 0; b < 3; b++) {
+            uint64_t rng_a = 5ull;
+            uint64_t rng_b = 5ull;
+            uint32_t tok = 0xCAFEu;
+            fill_sampler_row(row, v, 0u, &seed);
+            row[v / 3u] = bad_keys[b];
+            CHECK(bm_llm_sample_f16(row, v, &nuc, &rng_a, &tok) ==
+                  BM_ERR_NONFINITE);
+            CHECK(ref_sample_f16(row, v, &nuc, &rng_b, &tok) ==
+                  BM_ERR_NONFINITE);
+            CHECK(rng_a == rng_b);
+        }
+        free(row);
+    }
+    CHECK(draws > 7000ul);
 }
 
 // ---------------------------------------------------------------------------
@@ -4554,6 +4902,8 @@ int main(int argc, char **argv)
         } else {
             test_desc_validation();
             test_sampler_f16();
+            test_sampler_order_radix();
+            test_sampler_exactness();
         }
     }
     if (failures != 0) {

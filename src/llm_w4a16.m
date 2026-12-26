@@ -14,6 +14,7 @@
 #include <baremetal/timing.h>
 
 #include "linalg_pool.h"
+#include "sample_sort.h"
 
 #define BM_LLM_HETERO_MIN_SEQ 384u
 #define BM_LLM_HETERO_MIN_FLOPS 1.0e10
@@ -1933,51 +1934,6 @@ bm_status bm_llm_w4a16_forward(bm_llm_w4a16 *llm,
     return st;
 }
 
-typedef struct llm_sample_cand {
-    float val;
-    uint32_t idx;
-} llm_sample_cand;
-
-static inline int cand_worse(llm_sample_cand a, llm_sample_cand b)
-{
-    return (a.val < b.val) || (a.val == b.val && a.idx > b.idx);
-}
-
-static void min_heap_sift_down(llm_sample_cand *heap, uint32_t n, uint32_t pos)
-{
-    llm_sample_cand item = heap[pos];
-    for (;;) {
-        uint32_t left = (pos << 1) + 1u;
-        if (left >= n) {
-            break;
-        }
-        uint32_t worst = left;
-        uint32_t right = left + 1u;
-        if (right < n && cand_worse(heap[right], heap[left])) {
-            worst = right;
-        }
-        if (!cand_worse(heap[worst], item)) {
-            break;
-        }
-        heap[pos] = heap[worst];
-        pos = worst;
-    }
-    heap[pos] = item;
-}
-
-static int cmp_cand_desc(const void *pa, const void *pb)
-{
-    const llm_sample_cand *a = pa;
-    const llm_sample_cand *b = pb;
-    if (a->val > b->val) {
-        return -1;
-    }
-    if (a->val < b->val) {
-        return 1;
-    }
-    return (a->idx > b->idx) - (a->idx < b->idx);
-}
-
 bm_status bm_llm_sample_f16(const uint16_t *logits_f16, uint32_t vocab_size,
                             const bm_llm_sample_params *params,
                             uint64_t *rng_state, uint32_t *token_out)
@@ -2041,30 +1997,45 @@ bm_status bm_llm_sample_f16(const uint16_t *logits_f16, uint32_t vocab_size,
         return BM_OK;
     }
 
-    llm_sample_cand *cands = malloc((size_t)k * sizeof *cands);
-    if (cands == NULL) {
+    // Only the whole-vocabulary order is sortable by radix key; a top-k heap
+    // selection keeps the qsort and allocates no scratch, so one block of
+    // candidates and scratch keeps a sample a single allocation either way.
+    const int radix = (k == vocab_size);
+    const size_t cands_bytes = (size_t)k * sizeof(bm_sample_cand);
+    const size_t scratch_bytes = radix ? bm_sample_sort_scratch_bytes(k) : 0u;
+    unsigned char *block = malloc(cands_bytes + scratch_bytes);
+    if (block == NULL) {
         return BM_ERR_MEMORY;
+    }
+    bm_sample_cand *cands = (bm_sample_cand *)(void *)block;
+    bm_sample_sort_scratch scratch = {NULL, NULL, NULL};
+    if (radix) {
+        scratch = bm_sample_sort_scratch_init(block + cands_bytes, k);
     }
     if (k < vocab_size) {
         for (uint32_t i = 0u; i < k; i++) {
-            cands[i] = (llm_sample_cand){f16_to_f32(logits_f16[i]), i};
+            cands[i] = (bm_sample_cand){f16_to_f32(logits_f16[i]), i};
         }
         for (uint32_t p = k >> 1; p > 0u; p--) {
-            min_heap_sift_down(cands, k, p - 1u);
+            bm_sample_heap_sift_down(cands, k, p - 1u);
         }
         for (uint32_t i = k; i < vocab_size; i++) {
-            llm_sample_cand cur = {f16_to_f32(logits_f16[i]), i};
-            if (cand_worse(cands[0], cur)) {
+            bm_sample_cand cur = {f16_to_f32(logits_f16[i]), i};
+            if (bm_sample_cand_worse(cands[0], cur)) {
                 cands[0] = cur;
-                min_heap_sift_down(cands, k, 0u);
+                bm_sample_heap_sift_down(cands, k, 0u);
             }
         }
     } else {
         for (uint32_t i = 0u; i < vocab_size; i++) {
-            cands[i] = (llm_sample_cand){f16_to_f32(logits_f16[i]), i};
+            cands[i] = (bm_sample_cand){f16_to_f32(logits_f16[i]), i};
         }
     }
-    qsort(cands, k, sizeof *cands, cmp_cand_desc);
+    if (radix) {
+        bm_sample_sort_full(cands, logits_f16, &scratch, k);
+    } else {
+        qsort(cands, k, sizeof *cands, bm_sample_cmp_desc);
+    }
 
     const float top_v = cands[0].val;
     double total_sum = 0.0;
