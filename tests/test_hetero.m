@@ -339,6 +339,85 @@ static void test_arguments(void)
     tear_down(&buf);
 }
 
+// A balanced call gives the GPU no rows for a product whose seed leaves the CPU
+// half none, and keeps the engine's own split for a shape that has eight block
+// rows. Placement is what changes, so every shape is also checked element by
+// element against the CPU half's own result.
+static void test_balance_floor(void)
+{
+    enum { CPU_ONLY, BY_ENGINE, WITH_GPU };
+    static const struct {
+        uint32_t m, n, k;
+        int want;
+    } shapes[] = {
+        // A shape of one block row or fewer: the seed has no rows for the CPU
+        // half, so the balance can never measure it and the CPU half runs all.
+        {1, 1, 1, CPU_ONLY},
+        {8, 8, 8, CPU_ONLY},
+        {1, 256, 256, CPU_ONLY},
+        // Eight block rows: the seed leaves both halves rows, so the balance
+        // decides and this engine must keep that split, not lose it to the cut.
+        {64, 64, 64, BY_ENGINE},
+        {1024, 1024, 1024, WITH_GPU},
+    };
+    for (size_t s = 0; s < sizeof shapes / sizeof shapes[0]; s++) {
+        const uint32_t m = shapes[s].m, n = shapes[s].n, k = shapes[s].k;
+        buffers buf;
+        if (!set_up(&buf, m, n, k)) {
+            CHECK(!"cannot allocate the buffers");
+            tear_down(&buf);
+            continue;
+        }
+        bm_hetero *hetero = NULL;
+        char message[256] = "";
+        if (bm_hetero_create(device, queue, m, n, k, NULL, bm_hetero_cpu_sme,
+                             NULL, &hetero, message, sizeof message) != BM_OK) {
+            CHECK(!"cannot build the engine");
+            fprintf(stderr, "%ux%ux%u: %s\n", m, n, k, message);
+            tear_down(&buf);
+            continue;
+        }
+        if (shapes[s].want == CPU_ONLY) {
+            CHECK(bm_hetero_split(hetero) == 0);
+        } else {
+            CHECK(bm_hetero_split(hetero) > 0);
+        }
+        for (int i = 0; i < 4; i++) {
+            const uint32_t split = bm_hetero_split(hetero);
+            poison(&buf);
+            bm_hetero_call call = {0};
+            CHECK(bm_sgemm_hetero(hetero, buf.a, buf.b, buf.c,
+                                  BM_HETERO_BALANCE, &call) == BM_OK);
+            // The call uses the split the engine reports, and for a shape of one
+            // block row or fewer that split is no rows at all.
+            CHECK(call.gpu_rows == split);
+            CHECK(call.gpu_rows + call.cpu_rows == m);
+            if (shapes[s].want == CPU_ONLY) {
+                CHECK(call.gpu_rows == 0);
+            }
+            compare(&buf, "balanced placement", call.gpu_rows);
+        }
+        if (shapes[s].want == CPU_ONLY) {
+            // A split the caller names is still honoured below the floor, and
+            // the balance does not move because of it.
+            poison(&buf);
+            bm_hetero_call call = {0};
+            CHECK(bm_sgemm_hetero(hetero, buf.a, buf.b, buf.c, m, &call) ==
+                  BM_OK);
+            CHECK(call.gpu_rows == m);
+            CHECK(call.cpu_rows == 0);
+            compare(&buf, "explicit split below the floor", call.gpu_rows);
+            poison(&buf);
+            CHECK(bm_sgemm_hetero(hetero, buf.a, buf.b, buf.c,
+                                  BM_HETERO_BALANCE, &call) == BM_OK);
+            CHECK(call.gpu_rows == 0);
+            compare(&buf, "balance after an explicit split", call.gpu_rows);
+        }
+        bm_hetero_free(hetero);
+        tear_down(&buf);
+    }
+}
+
 int main(void)
 {
     device = MTLCreateSystemDefaultDevice();
@@ -358,6 +437,7 @@ int main(void)
         test_shape(260, 251, 257);
         test_shape(1024, 129, 96);
         test_sme_and_paths();
+        test_balance_floor();
     }
     if (failures != 0) {
         fprintf(stderr, "%d check(s) failed\n", failures);

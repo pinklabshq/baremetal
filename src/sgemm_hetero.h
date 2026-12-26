@@ -182,7 +182,11 @@ void bm_hetero_free(bm_hetero *hetero);
 // gpu_rows rows on the GPU and the rest on the CPU at the same time, then
 // measures what each side took and re-balances the next call from those rates.
 // gpu_rows of BM_HETERO_BALANCE takes the balance, 0 runs the CPU half alone
-// and the shape's row count runs the GPU alone.
+// and the shape's row count runs the GPU alone. A shape of one GPU block row or
+// fewer leaves the balance no rows to measure the CPU half with, so for such a
+// product small enough that the CPU half finishes it before a GPU dispatch the
+// balance also gives the GPU no rows and the call runs the CPU half alone; a
+// gpu_rows the caller passes instead is always honoured.
 //
 // a, b and c are MTLStorageModeShared buffers of m by k, k by n and m by n
 // elements matching the engine's precision: the CPU half reads and writes them
@@ -215,8 +219,9 @@ bm_status bm_igemm_f32_hetero(bm_hetero *hetero, id<MTLBuffer> a,
                               id<MTLBuffer> b, id<MTLBuffer> c,
                               uint32_t gpu_rows, bm_hetero_call *call);
 
-// The rows the next balanced call gives the GPU, and the two rates the last
-// calls measured, in flops per nanosecond: 0 until a call has measured one.
+// The rows the next balanced call gives the GPU, which is no rows for a product
+// below the dispatch floor, and the two rates the last calls measured, in flops
+// per nanosecond: 0 until a call has measured one.
 uint32_t bm_hetero_split(const bm_hetero *hetero);
 double bm_hetero_gpu_rate(const bm_hetero *hetero);
 double bm_hetero_cpu_rate(const bm_hetero *hetero);
