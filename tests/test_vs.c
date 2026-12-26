@@ -243,6 +243,30 @@ static int check_line(const char *line)
     return slowest > fastest;
 }
 
+// A mistyped bm vs exits 2 and prints the synopsis, not the full help, to
+// stderr.
+static void test_usage_error(void)
+{
+    static const char *const args[] = {"--bogus", "--reps", ""};
+    for (size_t a = 0; a < sizeof args / sizeof args[0]; a++) {
+        char command[256];
+        snprintf(command, sizeof command, BM_BINARY " vs %s 2>&1 >/dev/null",
+                 args[a]);
+        FILE *pipe = popen(command, "r");
+        if (pipe == NULL) {
+            CHECK(!"popen failed");
+            return;
+        }
+        char text[2048];
+        size_t n = fread(text, 1, sizeof text - 1, pipe);
+        text[n] = '\0';
+        int status = pclose(pipe);
+        CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 2);
+        CHECK(n < 1024);
+        CHECK(strstr(text, "bm vs --help") != NULL);
+    }
+}
+
 // bm vs at one small size per case, hot and cold: every case prints two lines,
 // every line passed both checks, and the table closes the run.
 static void test_cli(void)
@@ -345,6 +369,7 @@ int main(int argc, char **argv)
         test_checks();
         test_runner();
         test_settle();
+        test_usage_error();
     }
     if (failures != 0) {
         fprintf(stderr, "%d check(s) failed\n", failures);
