@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-#define ACCELERATE_NEW_LAPACK 1
+#define ACCELERATE_NEW_LAPACK
 #import <Accelerate/Accelerate.h>
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
