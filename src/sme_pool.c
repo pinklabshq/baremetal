@@ -3,6 +3,9 @@
 #include <pthread/qos.h>
 #include <stdatomic.h>
 
+#include <os/clock.h>
+#include <os/os_sync_wait_on_address.h>
+
 #include <baremetal/timing.h>
 
 #include "sme_pool.h"
@@ -118,10 +121,92 @@ void bm_sme_pool_run(void (*part)(void *ctx, uint32_t index), void *ctx,
     bm_sme_pool_run_report(part, ctx, parts, NULL);
 }
 
+#ifdef BM_BARRIER_PROBE
+// Counters for the bench harness only: never compiled into the library.
+static _Atomic uint64_t probe_parks, probe_rounds, probe_waits, probe_spin_ns;
+uint64_t bm_barrier_probe_parks(void)
+{
+    return atomic_load_explicit(&probe_parks, memory_order_relaxed);
+}
+void bm_barrier_probe_read(uint64_t *rounds, uint64_t *waits, uint64_t *spin_ns,
+                           uint64_t *parks)
+{
+    *rounds = atomic_load(&probe_rounds);
+    *waits = atomic_load(&probe_waits);
+    *spin_ns = atomic_load(&probe_spin_ns);
+    *parks = atomic_load(&probe_parks);
+}
+#endif
+
 void bm_sme_barrier_init(bm_sme_barrier *barrier, uint32_t parts)
 {
     atomic_store_explicit(&barrier->state, 0, memory_order_relaxed);
+    atomic_store_explicit(&barrier->parked, 0, memory_order_relaxed);
+    atomic_store_explicit(&barrier->round_ns, 0, memory_order_relaxed);
     barrier->parts = parts;
+    // Only a barrier that may park keeps the clock. Below the park count the
+    // word is never read, and the few-part path makes no clock read at all.
+    barrier->last_turn_ns =
+        parts >= BM_SME_BARRIER_PARK_MIN_PARTS ? bm_cpu_now_ns() : 0;
+}
+
+// Waits until the round this part is in has turned over. Few parts, what this
+// part waits for is bounded by what the others are doing, so spin, which makes
+// no system call. Many parts, spin past a round that is only sharing cores and
+// then park, so a part waiting on one that has lost the core does not hold a
+// core of its own - but only where the last round outlasted the spin, because a
+// wake onto a round shorter than that costs more than spinning through it.
+static void barrier_wait_round(bm_sme_barrier *barrier, uint64_t round)
+{
+#ifdef BM_BARRIER_PROBE
+    const uint64_t probe_t0 = bm_cpu_now_ns();
+    atomic_fetch_add_explicit(&probe_waits, 1, memory_order_relaxed);
+#endif
+    const int park =
+        barrier->parts >= BM_SME_BARRIER_PARK_MIN_PARTS &&
+        atomic_load_explicit(&barrier->round_ns, memory_order_relaxed) >=
+            BM_SME_BARRIER_PARK_MIN_ROUND_NS;
+    uint64_t spins = 0;
+    const uint64_t spin_until =
+        park ? bm_cpu_now_ns() + BM_SME_BARRIER_SPIN_NS : 0;
+    for (;;) {
+        if ((atomic_load_explicit(&barrier->state, memory_order_acquire) >>
+             BM_SME_BARRIER_ROUND_SHIFT) != round) {
+            return;
+        }
+        // Only a part that may park reads the clock: the few-part path is the
+        // loop it always was, a load and a yield, with no clock read at all.
+        if (park && ++spins >= 64) {
+            spins = 0;
+            if (bm_cpu_now_ns() >= spin_until) {
+                break;
+            }
+        }
+        __asm__ volatile("yield");
+    }
+    while ((atomic_load_explicit(&barrier->state, memory_order_acquire) >>
+            BM_SME_BARRIER_ROUND_SHIFT) == round) {
+        // Parked mask first, then the value to expect: a round that turns over
+        // in between leaves the word different from that value, so the wait
+        // returns at once instead of sleeping through a wake gone by.
+        atomic_fetch_add_explicit(&barrier->parked, 1, memory_order_seq_cst);
+        const uint64_t seen =
+            atomic_load_explicit(&barrier->state, memory_order_seq_cst);
+        if ((seen >> BM_SME_BARRIER_ROUND_SHIFT) == round) {
+#ifdef BM_BARRIER_PROBE
+            atomic_fetch_add_explicit(&probe_parks, 1, memory_order_relaxed);
+#endif
+            os_sync_wait_on_address_with_timeout(
+                &barrier->state, seen, sizeof barrier->state,
+                OS_SYNC_WAIT_ON_ADDRESS_NONE, OS_CLOCK_MACH_ABSOLUTE_TIME,
+                BM_SME_BARRIER_PARK_NS);
+        }
+        atomic_fetch_sub_explicit(&barrier->parked, 1, memory_order_seq_cst);
+    }
+#ifdef BM_BARRIER_PROBE
+    atomic_fetch_add_explicit(&probe_spin_ns, bm_cpu_now_ns() - probe_t0,
+                              memory_order_relaxed);
+#endif
 }
 
 void bm_sme_barrier_wait(bm_sme_barrier *barrier)
@@ -136,16 +221,46 @@ void bm_sme_barrier_wait(bm_sme_barrier *barrier)
          1) &
         0xffffffffu;
     if (arrived == barrier->parts) {
+        // How long this round took, for a part that may park: a round shorter
+        // than the spin cannot pay for a wake, so parts park only while the
+        // average round outlasts the spin. Zero at the start of a call, so the
+        // first round always spins.
+        if (barrier->parts >= BM_SME_BARRIER_PARK_MIN_PARTS) {
+            const uint64_t now = bm_cpu_now_ns();
+            const uint64_t took = now - barrier->last_turn_ns;
+            barrier->last_turn_ns = now;
+            // An average, so rounds have to be consistently long before this
+            // barrier parks: in a call with thousands of sub-microsecond rounds,
+            // one round that lost the core must not make the short rounds after
+            // it pay a wake each. An eighth of this round and seven eighths of
+            // the history means one late round in eight cannot carry it, while
+            // a run of long rounds still gets there.
+            const uint32_t clamp = BM_SME_BARRIER_PARK_MIN_ROUND_NS * 8u;
+            const uint32_t measured = took > clamp ? clamp : (uint32_t)took;
+            uint32_t avg = atomic_load_explicit(&barrier->round_ns,
+                                                memory_order_relaxed);
+            avg -= avg >> 3;
+            avg += measured >> 3;
+            atomic_store_explicit(&barrier->round_ns, avg,
+                                  memory_order_relaxed);
+        }
         // Clearing the count and turning the round over is one exchange, so a
         // part that arrives for the next round finds the word ready for it.
+        // Seq_cst against the parker's increment of parked and its own read of
+        // this word: either this store and this read of parked are seen by it,
+        // or its increment and read are seen here, so a wake is never lost.
         atomic_fetch_add_explicit(
             &barrier->state,
             (UINT64_C(1) << BM_SME_BARRIER_ROUND_SHIFT) - barrier->parts,
-            memory_order_release);
+            memory_order_seq_cst);
+#ifdef BM_BARRIER_PROBE
+        atomic_fetch_add_explicit(&probe_rounds, 1, memory_order_relaxed);
+#endif
+        if (atomic_load_explicit(&barrier->parked, memory_order_seq_cst) != 0) {
+            os_sync_wake_by_address_all(&barrier->state, sizeof barrier->state,
+                                        OS_SYNC_WAKE_BY_ADDRESS_NONE);
+        }
         return;
     }
-    while ((atomic_load_explicit(&barrier->state, memory_order_acquire) >>
-            BM_SME_BARRIER_ROUND_SHIFT) == round) {
-        __asm__ volatile("yield");
-    }
+    barrier_wait_round(barrier, round);
 }
