@@ -494,9 +494,7 @@ static void check_rate(void)
                  "        \"max\": 999.99999999999989\n"
                  "      },\n"
                  "      \"samples_ns\": [\n"
-                 "        2000,\n"
-                 "        4000,\n"
-                 "        1000\n"
+                 "        2000, 4000, 1000\n"
                  "      ],\n") != NULL);
     if (strstr(written, "\"rate\": {") == NULL) {
         fprintf(stderr, "document:\n%s\n", written);
@@ -528,6 +526,44 @@ static void check_rate(void)
 
     bm_result_free(&result);
     CHECK(result.rate.unit == NULL);
+}
+
+// Thirty-three samples fill two lines of sixteen and leave one value on a
+// third, so the document shows both a full line's end and a short last line.
+static void check_sample_lines(void)
+{
+    bm_device_info info;
+    bm_result result;
+    char path[64];
+    char written[4096];
+
+    fill_machine(&info);
+    bm_result_init(&result);
+    CHECK(bm_result_set_name(&result, "lines") == BM_OK);
+    for (uint64_t value = 1; value <= 33; value++) {
+        CHECK(bm_samples_push(&result.samples, value) == BM_OK);
+    }
+    CHECK(bm_summary_compute(&result.samples, &result.summary) == BM_OK);
+    make_temp(path, sizeof path);
+
+    FILE *out = fopen(path, "w");
+    CHECK(out != NULL);
+    if (out != NULL) {
+        CHECK(bm_results_write_json(out, &info, &result, 1) == BM_OK);
+        CHECK(fclose(out) == 0);
+    }
+
+    read_file(path, written, sizeof written);
+    CHECK(strstr(written,
+                 "      \"samples_ns\": [\n"
+                 "        1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, "
+                 "16,\n"
+                 "        17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, "
+                 "30, 31, 32,\n"
+                 "        33\n"
+                 "      ],\n") != NULL);
+    unlink(path);
+    bm_result_free(&result);
 }
 
 static void check_empty_results(void)
@@ -849,6 +885,7 @@ int main(int argc, char **argv)
     check_details();
     check_attachment_rejections();
     check_rate();
+    check_sample_lines();
     check_empty_results();
     check_two_parameters();
     check_utf8();

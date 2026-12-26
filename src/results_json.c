@@ -20,6 +20,7 @@
 // and written in chunks rather than one stdio call per value. A megabyte-sized
 // set of samples has to leave this writer in well under a second.
 #define BM_SAMPLE_BUFFER_BYTES 65536
+#define BM_SAMPLES_PER_LINE 16
 
 // Random characters after the dot in a temporary file's name.
 #define BM_TEMP_SUFFIX 6
@@ -131,8 +132,10 @@ static bm_status write_null_field(FILE *out, int level, const char *name,
     return bm_json_write_end(out, last);
 }
 
-// One value per line, each indented one step past the key. The caller has
-// already refused a result with no samples, so the array holds at least one.
+// Sixteen values per line, each line indented one step past the key. A line
+// stays short enough to read when a grep matches it, and the indent stays a
+// small part of the document. The caller has already refused a result with no
+// samples, so the array holds at least one.
 static bm_status write_samples_field(FILE *out, int level, const char *name,
                                      const bm_samples *samples, int last)
 {
@@ -156,8 +159,8 @@ static bm_status write_samples_field(FILE *out, int level, const char *name,
             value /= 10;
         } while (value != 0);
 
-        // One line is at most the indent, twenty digits and a comma or a
-        // newline, so the buffer holds it once these bytes are free.
+        // One value is at most the indent, twenty digits and two separator
+        // bytes, so the buffer holds it once these bytes are free.
         if (used + indent + digits_used + 2 > sizeof buffer) {
             if (fwrite(buffer, 1, used, out) != used) {
                 return BM_ERR_WRITE;
@@ -165,15 +168,21 @@ static bm_status write_samples_field(FILE *out, int level, const char *name,
             used = 0;
         }
 
-        memset(buffer + used, ' ', indent);
-        used += indent;
+        if (i % BM_SAMPLES_PER_LINE == 0) {
+            memset(buffer + used, ' ', indent);
+            used += indent;
+        }
         while (digits_used > 0) {
             buffer[used++] = digits[--digits_used];
         }
-        int last_sample = i + 1 == samples->count;
-        buffer[used++] = last_sample ? '\n' : ',';
-        if (!last_sample) {
+        if (i + 1 == samples->count) {
             buffer[used++] = '\n';
+        } else if ((i + 1) % BM_SAMPLES_PER_LINE == 0) {
+            buffer[used++] = ',';
+            buffer[used++] = '\n';
+        } else {
+            buffer[used++] = ',';
+            buffer[used++] = ' ';
         }
     }
 
