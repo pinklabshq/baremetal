@@ -2931,6 +2931,165 @@ static void test_hw_tsan_stress(id<MTLDevice> dev, id<MTLCommandQueue> q)
     bm_gpu_em_free(het);
 }
 
+// AUTO must keep shapes below its CPU cut on the NEON CPU branch (no command
+// buffer, info.gpu_ns == 0) and above it on the GPU, for every synchronous step.
+// The cut itself is a compile-time cell-step count in src/gpu_em.m; the shapes
+// below sit an order of magnitude under it and the ones above an order of
+// magnitude over it.
+static void test_hw_auto_cut(id<MTLDevice> dev, id<MTLCommandQueue> q)
+{
+    bm_gpu_em *e_auto = NULL;
+    bm_gpu_em *e_cpu = NULL;
+    CHECK(bm_gpu_em_create((__bridge void *)dev, (__bridge void *)q,
+                           BM_EM_AUTO, &e_auto, NULL, 0u) == BM_OK,
+          "auto cut create AUTO");
+    CHECK(bm_gpu_em_create((__bridge void *)dev, (__bridge void *)q,
+                           BM_EM_CPU, &e_cpu, NULL, 0u) == BM_OK,
+          "auto cut create CPU");
+    if (!e_auto || !e_cpu) {
+        bm_gpu_em_free(e_auto);
+        bm_gpu_em_free(e_cpu);
+        return;
+    }
+
+    // 1. FDTD: AUTO below the cut must produce exactly the explicit-CPU result.
+    {
+        const uint32_t n = 8u;
+        bm_em_fdtd_desc D = {n, n, n, 1u, 1.0f, 1.0f, 1.0f, 0.4f,
+                             BM_EM_BC_PEC, BM_EM_MAT_UNIFORM, BM_EM_MAT_UNIFORM,
+                             BM_EM_SRC_SOFT, 0.98f, 0.35f, 0.99f, 0.34f};
+        const size_t fb = bm_em_field_bytes(n, n, n);
+        const size_t nf = 3u * (size_t)n * n * n;
+        id<MTLBuffer> ea = mk_shared(dev, fb), ha = mk_shared(dev, fb);
+        id<MTLBuffer> ec = mk_shared(dev, fb), hc = mk_shared(dev, fb);
+        float *vp = (float *)ea.contents, *vq = (float *)ec.contents;
+        for (size_t i = 0u; i < nf; i++) {
+            vp[i] = (float)((i * 37u) % 19u) / 19.0f - 0.5f;
+            vq[i] = vp[i];
+        }
+        memcpy(ha.contents, ea.contents, fb);
+        memcpy(hc.contents, ea.contents, fb);
+        bm_em_info ia = {0}, ic = {0};
+        CHECK(bm_gpu_em_fdtd_step_f32(e_auto, &D, (__bridge void *)ea,
+                                      (__bridge void *)ha, NULL, NULL, NULL,
+                                      NULL, &ia) == BM_OK,
+              "auto cut fdtd small ok");
+        CHECK(ia.gpu_ns == 0.0, "auto cut fdtd small ran CPU (gpu_ns=%.1f)",
+              ia.gpu_ns);
+        CHECK(bm_gpu_em_fdtd_step_f32(e_cpu, &D, (__bridge void *)ec,
+                                      (__bridge void *)hc, NULL, NULL, NULL,
+                                      NULL, &ic) == BM_OK,
+              "auto cut fdtd small cpu ok");
+        CHECK(memcmp(ea.contents, ec.contents, fb) == 0 &&
+                  memcmp(ha.contents, hc.contents, fb) == 0,
+              "auto cut fdtd small equals explicit CPU bit for bit");
+    }
+
+    // 2. Every synchronous step: below the cut -> CPU branch, above -> GPU.
+    struct {
+        const char *name;
+        uint32_t n, nsteps, nfreqs;
+        int expect_gpu;
+    } cases[] = {
+        {"fdtd", 8u, 1u, 0u, 0},      {"fdtd", 32u, 8u, 0u, 1},
+        {"cpml", 8u, 1u, 0u, 0},      {"cpml", 32u, 8u, 0u, 1},
+        {"ade", 8u, 1u, 0u, 0},       {"ade", 32u, 8u, 0u, 1},
+        {"dft", 8u, 1u, 8u, 0},       {"dft", 64u, 1u, 64u, 1},
+        {"poynting", 8u, 1u, 8u, 0},  {"poynting", 64u, 1u, 64u, 1},
+    };
+    for (size_t ci = 0u; ci < sizeof cases / sizeof cases[0]; ci++) {
+        const uint32_t n = cases[ci].n, ns = cases[ci].nsteps;
+        const uint32_t f = cases[ci].nfreqs ? cases[ci].nfreqs : 1u;
+        const size_t fb = bm_em_field_bytes(n, n, n);
+        bm_em_info info = {0};
+        bm_status st = BM_ERR_UNSUPPORTED;
+        bm_em_fdtd_desc D = {n, n, n, ns, 1.0f, 1.0f, 1.0f, 0.4f,
+                             BM_EM_BC_PEC, BM_EM_MAT_UNIFORM, BM_EM_MAT_UNIFORM,
+                             BM_EM_SRC_SOFT, 0.98f, 0.35f, 0.99f, 0.34f};
+        id<MTLBuffer> e = mk_shared(dev, fb), h = mk_shared(dev, fb);
+        ((float *)e.contents)[0] = 0.25f;
+        if (cases[ci].name[0] == 'f' && cases[ci].name[1] == 'd') {
+            st = bm_gpu_em_fdtd_step_f32(e_auto, &D, (__bridge void *)e,
+                                         (__bridge void *)h, NULL, NULL, NULL,
+                                         NULL, &info);
+        } else if (cases[ci].name[0] == 'c') {
+            uint32_t pml = n / 8u ? n / 8u : 1u;
+            bm_em_cpml_desc C;
+            memset(&C, 0, sizeof C);
+            C.fdtd = D;
+            C.fdtd.bc = BM_EM_BC_CPML;
+            C.pml_x = C.pml_y = C.pml_z = pml;
+            C.poly_m = 3.0f; C.poly_ma = 1.0f; C.kappa_max = 1.0f;
+            C.sigma_max_x = C.sigma_max_y = C.sigma_max_z = 1.0f;
+            C.alpha_max = 0.05f; C.eps0 = 1.0f;
+            id<MTLBuffer> psi = mk_shared(dev, bm_em_cpml_psi_bytes(&C));
+            id<MTLBuffer> cf = mk_shared(dev, bm_em_cpml_coeffs_bytes(&C));
+            bm_em_cpml_init_coeffs_f32(&C, (float *)cf.contents);
+            st = bm_gpu_em_cpml_step_f32(e_auto, &C, (__bridge void *)e,
+                                         (__bridge void *)h, NULL, NULL, NULL,
+                                         (__bridge void *)psi,
+                                         (__bridge void *)cf, NULL, &info);
+        } else if (cases[ci].name[0] == 'a') {
+            bm_em_ade_desc A;
+            memset(&A, 0, sizeof A);
+            A.fdtd = D;
+            A.eps0 = 1.0f; A.eps_inf = 2.0f; A.sigma_e = 0.01f;
+            A.n_poles = 1u;
+            A.poles[0] = (bm_em_ade_pole){BM_EM_POLE_DRUDE, 0.5f, 0.0f, 0.0f, 0.1f};
+            A.x0 = 0u; A.x1 = n; A.y0 = 0u; A.y1 = n; A.z0 = 0u; A.z1 = n;
+            id<MTLBuffer> as = mk_shared(dev, bm_em_ade_state_bytes(&A));
+            st = bm_gpu_em_ade_step_f32(e_auto, &A, (__bridge void *)e,
+                                        (__bridge void *)h, NULL, NULL, NULL,
+                                        (__bridge void *)as, NULL, NULL, &info);
+        } else if (cases[ci].name[0] == 'd') {
+            bm_em_dft_desc T = {n, n, n, BM_EM_AXIS_Z, 0u, 0u, 0u, n, n, f,
+                                0u, ns, 0.4f, 0.5f, 0u};
+            const size_t db = bm_em_dft_bytes(&T);
+            id<MTLBuffer> fr = mk_shared(dev, (size_t)f * sizeof(float));
+            id<MTLBuffer> re = mk_shared(dev, db), im = mk_shared(dev, db);
+            st = bm_gpu_em_dft_accum_f32(e_auto, &T, (__bridge void *)e,
+                                         (__bridge void *)h, (__bridge void *)fr,
+                                         (__bridge void *)re, (__bridge void *)im,
+                                         NULL, &info);
+        } else {
+            bm_em_poynting_desc P = {n, n, f, BM_EM_AXIS_Z, 1.0f, 1.0f};
+            const size_t db = 6ull * (size_t)n * n * f * sizeof(float);
+            id<MTLBuffer> re = mk_shared(dev, db), im = mk_shared(dev, db);
+            ((float *)re.contents)[0] = 0.125f;
+            id<MTLBuffer> sv = mk_shared(dev, bm_em_poynting_vec_bytes(&P));
+            id<MTLBuffer> fl = mk_shared(dev, (size_t)f * sizeof(float));
+            st = bm_gpu_em_poynting_f32(e_auto, &P, (__bridge void *)re,
+                                        (__bridge void *)im, (__bridge void *)sv,
+                                        (__bridge void *)fl, NULL, &info);
+        }
+        CHECK(st == BM_OK, "auto cut %s n=%u ns=%u ok", cases[ci].name, n, ns);
+        CHECK(cases[ci].expect_gpu ? (info.gpu_ns > 0.0) : (info.gpu_ns == 0.0),
+              "auto cut %s n=%u ns=%u picked %s (gpu_ns=%.1f)", cases[ci].name,
+              n, ns, cases[ci].expect_gpu ? "GPU" : "CPU", info.gpu_ns);
+    }
+
+    // 3. The private-buffer rule still comes first: a minimal all-private AUTO
+    //    call stays on the GPU even though its work is far below the cut.
+    {
+        bm_em_fdtd_desc D = {1u, 1u, 1u, 1u, 1.0f, 1.0f, 1.0f, 0.4f,
+                             BM_EM_BC_PERIODIC, BM_EM_MAT_UNIFORM,
+                             BM_EM_MAT_UNIFORM, BM_EM_SRC_SOFT, 0.9f, 0.4f,
+                             0.95f, 0.4f};
+        const size_t fb = bm_em_field_bytes(1u, 1u, 1u);
+        id<MTLBuffer> ep = mk_priv(dev, fb), hp = mk_priv(dev, fb);
+        bm_em_info info = {0};
+        CHECK(bm_gpu_em_fdtd_step_f32(e_auto, &D, (__bridge void *)ep,
+                                      (__bridge void *)hp, NULL, NULL, NULL,
+                                      NULL, &info) == BM_OK,
+              "auto cut 1x1x1 private ok");
+        CHECK(info.gpu_ns > 0.0,
+              "auto cut 1x1x1 private stays on GPU (gpu_ns=%.1f)", info.gpu_ns);
+    }
+
+    bm_gpu_em_free(e_auto);
+    bm_gpu_em_free(e_cpu);
+}
+
 int main(int argc, char **argv)
 {
     @autoreleasepool {
@@ -2940,6 +3099,7 @@ int main(int argc, char **argv)
             CHECK(dev != nil && q != nil, "Metal device & queue available");
             if (dev != nil && q != nil) {
                 test_hw_gpu_parity(dev, q);
+                test_hw_auto_cut(dev, q);
                 test_hw_private_buffer_matrix(dev, q);
                 test_hw_hetero_extreme_and_recal(dev, q);
                 test_hw_encode_chaining_and_canaries(dev, q);
