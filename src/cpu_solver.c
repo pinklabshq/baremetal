@@ -47,6 +47,26 @@ static uint32_t solver_pcores(void)
     return g_solver_pcores;
 }
 
+// Parts for a plan created with threads == 0: one part per
+// SOLVER_MIN_PARALLEL_NNZ of work, never more than there are performance
+// cores. A Krylov iteration pays 3 to 7 rounds of the solver barrier, and a
+// round only costs microseconds while each part has enough rows to outlast it;
+// below that the round dominates, which is why the same constant that already
+// decides whether a matrix is worth splitting at all also bounds how many ways
+// it is worth splitting into.
+// Depends on full_nnz and the core count alone, so the part count - and with it
+// the summation order, the residual bits and the iteration count - is the same
+// on every run of the same problem, whatever else the machine is doing.
+// An explicit thread count is taken as given and capped by nothing.
+static uint32_t solver_auto_threads(uint32_t pcores, uint32_t full_nnz)
+{
+    const uint32_t by_work = full_nnz / SOLVER_MIN_PARALLEL_NNZ;
+    if (by_work < pcores) {
+        return by_work == 0u ? 1u : by_work;
+    }
+    return pcores;
+}
+
 static int mul_size_ovf(size_t a, size_t b, size_t *out)
 {
     if (a != 0u && b > SIZE_MAX / a) {
@@ -396,6 +416,7 @@ struct bm_cpu_solver {
     uint32_t n;
     uint32_t full_nnz;
     uint32_t threads;
+    int auto_threads;
     uint32_t eff_block_size;
     uint32_t n_blocks;
     int use_same_part;
@@ -584,6 +605,7 @@ bm_status bm_cpu_solver_create(const bm_solver_desc *desc,
     }
     plan->desc = *desc;
     plan->n = n;
+    plan->auto_threads = (threads == 0u);
     plan->threads = (threads == 0u) ? solver_pcores() : threads;
     if (plan->threads == 0u) {
         plan->threads = 1u;
@@ -814,6 +836,10 @@ bm_status bm_cpu_solver_create(const bm_solver_desc *desc,
             }
         }
         free(diag);
+    }
+
+    if (plan->auto_threads) {
+        plan->threads = solver_auto_threads(plan->threads, plan->full_nnz);
     }
 
     build_partitions(plan);
