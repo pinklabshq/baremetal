@@ -1729,7 +1729,13 @@ static void neon_scan_tile_rows(const float *tile, size_t ldc, uint32_t rows,
                     const float32x4_t a3 = vld1q_f32(row + c + 12u);
                     const float32x4_t mx =
                         vmaxq_f32(vmaxq_f32(a0, a1), vmaxq_f32(a2, a3));
-                    if (vmaxvq_f32(mx) < th) {
+                    const float gmax = vmaxvq_f32(mx);
+                    if (gmax < th) {
+                        continue;
+                    }
+                    // Same rule as the L2 branch: a group that only ties with
+                    // the current k-th loses whole when its indices are larger.
+                    if (gmax == th && jbase + (uint32_t)c > h->i[0]) {
                         continue;
                     }
                 }
@@ -1770,7 +1776,11 @@ static void neon_scan_tile_rows(const float *tile, size_t ldc, uint32_t rows,
                     const float th = h->s[0];
                     const float32x4_t mx =
                         vmaxq_f32(vmaxq_f32(s0, s1), vmaxq_f32(s2, s3));
-                    if (vmaxvq_f32(mx) < th) {
+                    const float gmax = vmaxvq_f32(mx);
+                    if (gmax < th) {
+                        continue;
+                    }
+                    if (gmax == th && jbase + (uint32_t)c > h->i[0]) {
                         continue;
                     }
                 }
@@ -1812,7 +1822,17 @@ static void neon_scan_tile_rows(const float *tile, size_t ldc, uint32_t rows,
                     const float th = h->s[0];
                     const float32x4_t mn =
                         vminq_f32(vminq_f32(d0, d1), vminq_f32(d2, d3));
-                    if (vminvq_f32(mn) > th) {
+                    const float gmin = vminvq_f32(mn);
+                    if (gmin > th) {
+                        continue;
+                    }
+                    // The group only ties with the current k-th score, and ties
+                    // break by lowest index, so when its sixteen indices all sit
+                    // past the k-th index every push would be rejected anyway.
+                    // Tie-saturated databases (duplicate or tightly clustered
+                    // rows, whose estimates clamp to 0) then cost what a
+                    // spread-out one does.
+                    if (gmin == th && jbase + (uint32_t)c > h->i[0]) {
                         continue;
                     }
                 }
@@ -2951,6 +2971,13 @@ static bm_status run_sme_batch(const bm_cpu_knn *idx, uint32_t mb,
 // Exact L2 Refinement & Catastrophic Cancellation Guard
 // ============================================================================
 
+// Refinement is split in two phases so the thread count follows the work each
+// phase actually does: phase A recomputes the exact score of the topk scanned
+// candidates (m * topk * dim MACs), phase B re-scans the whole database for the
+// queries whose approximate ranking is inside the cancellation band
+// (flagged * db_count * dim MACs). Selecting one thread count for the two
+// together runs the re-scan on a single core whenever topk is small.
+
 typedef struct l2_refine_job {
     const bm_cpu_knn *idx;
     const void *queries;
@@ -2964,14 +2991,31 @@ typedef struct l2_refine_job {
     uint32_t parts;
 } l2_refine_job;
 
-static void l2_refine_part(void *ctx, uint32_t tid)
+// True when query r needs the exact whole-database re-scan: the k-th refined
+// score is within the float32 rounding band of a perfect match, so candidates
+// that the scan dropped can still be in the answer.
+static inline int l2_refine_needs_rescan(const l2_refine_job *job, uint32_t r,
+                                         float eps_scale)
+{
+    const float *rs = job->scores_out + (size_t)r * job->topk;
+    const uint32_t *ri = job->indices_out + (size_t)r * job->topk;
+    if (rs[job->topk - 1u] == 0.0f &&
+        ri[job->topk - 1u] == job->db_start + job->topk - 1u) {
+        return 0;
+    }
+    const float cancel_band =
+        eps_scale * (job->q_norms[r] + job->idx->max_db_norm2 + 1e-6f);
+    return job->db_count > job->topk && rs[job->topk - 1u] <= cancel_band;
+}
+
+// Phase A: exact direct-L2 score for each of the topk scanned candidates.
+static void l2_refine_cand_part(void *ctx, uint32_t tid)
 {
     const l2_refine_job *job = ctx;
     const bm_cpu_knn *idx = job->idx;
     const uint32_t dim = idx->desc.dim;
     const bm_knn_dtype dt = idx->desc.dtype;
     const uint32_t topk = job->topk;
-    const float eps_scale = 8.0f * (float)(dim + 16u) * (1.0f / 16777216.0f);
     const uint32_t r0 = (uint32_t)(((uint64_t)tid * job->m) / job->parts);
     const uint32_t r1 =
         (uint32_t)(((uint64_t)(tid + 1u) * job->m) / job->parts);
@@ -2994,41 +3038,63 @@ static void l2_refine_part(void *ctx, uint32_t tid)
             }
         }
         knn_sort_k_inplace(rs, ri, topk, 1);
+    }
+}
 
-        if (rs[topk - 1u] == 0.0f && ri[topk - 1u] == job->db_start + topk - 1u) {
+// Phase B: exact re-scan of the [db_start, db_start + db_count) range for the
+// queries phase A flagged.
+static void l2_refine_rescan_part(void *ctx, uint32_t tid)
+{
+    const l2_refine_job *job = ctx;
+    const bm_cpu_knn *idx = job->idx;
+    const uint32_t dim = idx->desc.dim;
+    const bm_knn_dtype dt = idx->desc.dtype;
+    const uint32_t topk = job->topk;
+    const float eps_scale = 8.0f * (float)(dim + 16u) * (1.0f / 16777216.0f);
+    const uint32_t r0 = (uint32_t)(((uint64_t)tid * job->m) / job->parts);
+    const uint32_t r1 =
+        (uint32_t)(((uint64_t)(tid + 1u) * job->m) / job->parts);
+
+    for (uint32_t r = r0; r < r1; r++) {
+        if (!l2_refine_needs_rescan(job, r, eps_scale)) {
             continue;
         }
-        const float cancel_band =
-            eps_scale * (job->q_norms[r] + idx->max_db_norm2 + 1e-6f);
-        if (job->db_count > topk && rs[topk - 1u] <= cancel_band) {
-            float hs[BM_KNN_MAX_TOPK];
-            uint32_t hi[BM_KNN_MAX_TOPK];
-            knn_heap h;
-            knn_heap_init(&h, hs, hi, topk, 1);
-            if (dt == BM_KNN_F16) {
-                const uint16_t *qr =
-                    (const uint16_t *)job->queries + (size_t)r * dim;
-                const uint16_t *db = (const uint16_t *)idx->db;
-                for (uint32_t j = job->db_start;
-                     j < job->db_start + job->db_count; j++) {
-                    knn_heap_push(&h,
-                                  neon_l2_direct_f16(qr, db + (size_t)j * dim,
-                                                     dim),
-                                  j);
-                }
-            } else {
-                const float *qr = (const float *)job->queries + (size_t)r * dim;
-                const float *db = (const float *)idx->db;
-                for (uint32_t j = job->db_start;
-                     j < job->db_start + job->db_count; j++) {
-                    knn_heap_push(&h,
-                                  neon_l2_direct_f32(qr, db + (size_t)j * dim,
-                                                     dim),
-                                  j);
-                }
+        float *rs = job->scores_out + (size_t)r * topk;
+        uint32_t *ri = job->indices_out + (size_t)r * topk;
+        float hs[BM_KNN_MAX_TOPK];
+        uint32_t hi[BM_KNN_MAX_TOPK];
+        knn_heap h;
+        knn_heap_init(&h, hs, hi, topk, 1);
+        if (dt == BM_KNN_F16) {
+            const uint16_t *qr = (const uint16_t *)job->queries + (size_t)r * dim;
+            const uint16_t *db = (const uint16_t *)idx->db;
+            for (uint32_t j = job->db_start; j < job->db_start + job->db_count;
+                 j++) {
+                knn_heap_push(&h,
+                              neon_l2_direct_f16(qr, db + (size_t)j * dim, dim),
+                              j);
             }
-            knn_heap_sort_out(&h, rs, ri);
+        } else {
+            const float *qr = (const float *)job->queries + (size_t)r * dim;
+            const float *db = (const float *)idx->db;
+            for (uint32_t j = job->db_start; j < job->db_start + job->db_count;
+                 j++) {
+                knn_heap_push(&h,
+                              neon_l2_direct_f32(qr, db + (size_t)j * dim, dim),
+                              j);
+            }
         }
+        knn_heap_sort_out(&h, rs, ri);
+    }
+}
+
+static void l2_refine_run(l2_refine_job *job, void (*fn)(void *, uint32_t),
+                          uint32_t parts)
+{
+    if (parts <= 1u) {
+        fn(job, 0u);
+    } else {
+        bm_sme_pool_run(fn, job, parts);
     }
 }
 
@@ -3037,13 +3103,8 @@ static void refine_l2_exact(const bm_cpu_knn *idx, uint32_t m,
                             uint32_t db_start, uint32_t db_count, uint32_t topk,
                             float *scores_out, uint32_t *indices_out)
 {
-    uint32_t parts = idx->threads > 0u ? idx->threads : knn_pcores();
-    if (parts > m) {
-        parts = m;
-    }
-    if ((uint64_t)m * (uint64_t)topk * (uint64_t)idx->desc.dim < 65536ull) {
-        parts = 1u;
-    }
+    const uint32_t dim = idx->desc.dim;
+    const uint32_t max_parts = idx->threads > 0u ? idx->threads : knn_pcores();
     l2_refine_job job = {
         .idx = idx,
         .queries = queries,
@@ -3054,13 +3115,44 @@ static void refine_l2_exact(const bm_cpu_knn *idx, uint32_t m,
         .topk = topk,
         .scores_out = scores_out,
         .indices_out = indices_out,
-        .parts = parts,
+        .parts = 1u,
     };
-    if (parts <= 1u) {
-        l2_refine_part(&job, 0u);
-    } else {
-        bm_sme_pool_run(l2_refine_part, &job, parts);
+
+    uint32_t parts = max_parts;
+    if (parts > m) {
+        parts = m;
     }
+    if ((uint64_t)m * (uint64_t)topk * (uint64_t)dim < 65536ull) {
+        parts = 1u;
+    }
+    job.parts = parts;
+    l2_refine_run(&job, l2_refine_cand_part, parts);
+
+    const float eps_scale = 8.0f * (float)(dim + 16u) * (1.0f / 16777216.0f);
+    uint32_t flagged = 0u;
+    for (uint32_t r = 0u; r < m; r++) {
+        if (l2_refine_needs_rescan(&job, r, eps_scale)) {
+            flagged++;
+        }
+    }
+    if (flagged == 0u) {
+        return;
+    }
+    // ~262 k MACs per thread before the re-scan is worth splitting.
+    uint32_t rparts = (uint32_t)(((uint64_t)flagged * (uint64_t)db_count *
+                                  (uint64_t)dim) >>
+                                 18);
+    if (rparts > max_parts) {
+        rparts = max_parts;
+    }
+    if (rparts > m) {
+        rparts = m;
+    }
+    if (rparts < 1u) {
+        rparts = 1u;
+    }
+    job.parts = rparts;
+    l2_refine_run(&job, l2_refine_rescan_part, rparts);
 }
 
 // ============================================================================
