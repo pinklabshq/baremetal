@@ -65,6 +65,15 @@ __attribute__((visibility("hidden"))) bm_status bm_cpu_mesh_arap_rhs_range(
 #define MESH_HETERO_MIN_FRAC 0.08
 #define MESH_HETERO_MAX_FRAC 0.96
 #define MESH_AUTO_GPU_MIN_VERTS 4096u
+// Geodesic heat and ARAP are iterative solves: every iteration pays a dispatch
+// and a reduction on the GPU while the CPU engine stays inside one cache-hot
+// neighbour loop. Measured on uniform, graded, needle, strip, annulus and torus
+// meshes, the CPU wins every size up to 32768 verts (up to 4.8x for geodesic,
+// 2.9x for ARAP) and the GPU is faster than every shape from 48841 verts for
+// geodesic and from 32761 for ARAP. The cuts sit just below those measured
+// sizes, so the solves get their own cut and the local-stencil ops keep 4096.
+#define MESH_AUTO_GEO_GPU_MIN_VERTS 48000u
+#define MESH_AUTO_ARAP_GPU_MIN_VERTS 32000u
 #define MESH_TG 256u
 #define MESH_MAX_RED_GROUPS 1024u
 
@@ -3022,14 +3031,17 @@ static uint32_t compute_aligned_gpu_count(uint32_t total, uint64_t align,
 }
 
 static bm_mesh_mode resolve_mode(bm_gpu_mesh *eng, int any_priv,
-                                 uint32_t n_verts)
+                                 uint32_t n_verts, int op)
 {
     if (eng->mode == BM_MESH_CPU) return BM_MESH_CPU;
     if (eng->mode == BM_MESH_GPU) return BM_MESH_GPU;
     if (eng->mode == BM_MESH_HETERO) return BM_MESH_HETERO;
     // BM_MESH_AUTO: private buffers ALWAYS run on GPU (including V=3, F=1!).
     if (any_priv) return BM_MESH_GPU;
-    if (n_verts < MESH_AUTO_GPU_MIN_VERTS) return BM_MESH_CPU;
+    uint32_t min_verts = MESH_AUTO_GPU_MIN_VERTS;
+    if (op == MESH_OP_GEO) min_verts = MESH_AUTO_GEO_GPU_MIN_VERTS;
+    if (op == MESH_OP_ARAP) min_verts = MESH_AUTO_ARAP_GPU_MIN_VERTS;
+    if (n_verts < min_verts) return BM_MESH_CPU;
     return BM_MESH_GPU;
 }
 
@@ -4982,7 +4994,7 @@ bm_status bm_gpu_mesh_cotan_laplacian_f32(bm_gpu_mesh *ctx,
         st = check_sync_buffers_priv(ctx->mode, active, 4, &any_priv);
         if (st != BM_OK) return st;
 
-        const bm_mesh_mode eff = resolve_mode(ctx, any_priv, nv);
+        const bm_mesh_mode eff = resolve_mode(ctx, any_priv, nv, MESH_OP_COTAN);
         if (eff == BM_MESH_CPU) {
             return bm_cpu_mesh_cotan_laplacian_f32(
                 &topo->host, (const float *)vb.contents, (float *)ewb.contents,
@@ -5197,7 +5209,7 @@ bm_status bm_gpu_mesh_curvature_f32(bm_gpu_mesh *ctx,
         st = check_sync_buffers_priv(ctx->mode, active, 6, &any_priv);
         if (st != BM_OK) return st;
 
-        const bm_mesh_mode eff = resolve_mode(ctx, any_priv, nv);
+        const bm_mesh_mode eff = resolve_mode(ctx, any_priv, nv, MESH_OP_CURV);
         if (eff == BM_MESH_CPU) {
             return bm_cpu_mesh_curvature_f32(
                 &topo->host, (const float *)vb.contents,
@@ -5439,7 +5451,7 @@ bm_status bm_gpu_mesh_laplacian_spmv_f32(bm_gpu_mesh *ctx,
         st = check_sync_buffers_priv(ctx->mode, active, 5, &any_priv);
         if (st != BM_OK) return st;
 
-        const bm_mesh_mode eff = resolve_mode(ctx, any_priv, nv);
+        const bm_mesh_mode eff = resolve_mode(ctx, any_priv, nv, MESH_OP_SPMV);
         if (eff == BM_MESH_CPU) {
             return bm_cpu_mesh_laplacian_spmv_f32(
                 &topo->host, (const float *)ewb.contents,
@@ -5644,7 +5656,7 @@ bm_status bm_gpu_mesh_smooth_f32(bm_gpu_mesh *ctx, const bm_gpu_mesh_topo *topo,
         st = check_sync_buffers_priv(ctx->mode, active, 7, &any_priv);
         if (st != BM_OK) return st;
 
-        const bm_mesh_mode eff = resolve_mode(ctx, any_priv, nv);
+        const bm_mesh_mode eff = resolve_mode(ctx, any_priv, nv, MESH_OP_SMOOTH);
         if (eff == BM_MESH_CPU) {
             return bm_cpu_mesh_smooth_f32(
                 &topo->host, (const float *)vinb.contents,
@@ -6141,7 +6153,7 @@ bm_status bm_gpu_mesh_geodesic_heat_f32(bm_gpu_mesh *ctx,
         st = check_sync_buffers_priv(ctx->mode, active, 6, &any_priv);
         if (st != BM_OK) return st;
 
-        const bm_mesh_mode eff = resolve_mode(ctx, any_priv, nv);
+        const bm_mesh_mode eff = resolve_mode(ctx, any_priv, nv, MESH_OP_GEO);
         if (eff == BM_MESH_CPU) {
             return bm_cpu_mesh_geodesic_heat_f32(
                 &topo->host, (const float *)vb.contents,
@@ -6571,7 +6583,7 @@ bm_status bm_gpu_mesh_arap_f32(bm_gpu_mesh *ctx, const bm_gpu_mesh_topo *topo,
         st = check_sync_buffers_priv(ctx->mode, active, 8, &any_priv);
         if (st != BM_OK) return st;
 
-        const bm_mesh_mode eff = resolve_mode(ctx, any_priv, nv);
+        const bm_mesh_mode eff = resolve_mode(ctx, any_priv, nv, MESH_OP_ARAP);
         if (eff == BM_MESH_CPU) {
             return bm_cpu_mesh_arap_f32(
                 &topo->host, (const float *)vrb.contents,

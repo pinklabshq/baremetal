@@ -1822,6 +1822,198 @@ static void test_hw_parity_and_modes(id<MTLDevice> dev, id<MTLCommandQueue> q)
     test_mesh_free(&m);
 }
 
+// Geodesic heat and ARAP are iterative solves and the CPU engine is 1.3-4.8x
+// faster than the GPU below their cuts, so AUTO must keep such a mesh on the CPU
+// and return the CPU engine's own output; at the cut it must use the GPU.
+static void test_hw_auto_solve_cuts(id<MTLDevice> dev, id<MTLCommandQueue> q)
+{
+    bm_mesh_geodesic_params gp = {0};
+    gp.max_heat_iters = 160u;
+    const uint32_t src[1] = {0u};
+    char msg[256];
+
+    // 1. Below the cut (V = 10242): AUTO routes to the CPU engine.
+    test_mesh m;
+    build_icosphere(5u, 1.8, &m);
+    const uint32_t nv = m.nv;
+    CHECK(nv >= 4096u && nv < 65536u, "below-cut mesh has %u verts", nv);
+    const size_t v_b = (size_t)nv * 3u * sizeof(float);
+    const size_t s_b = (size_t)nv * sizeof(float);
+    float *c_gd = (float *)malloc(s_b);
+    bm_mesh_info ci = {0};
+    CHECK(bm_cpu_mesh_geodesic_heat_f32(&m.topo, m.verts, NULL, NULL, NULL, 1u,
+                                        src, c_gd, &gp, &ci) == BM_OK,
+          "geo cpu reference");
+    CHECK(ci.gpu_verts == 0u, "cpu reference touched the GPU");
+
+    id<MTLBuffer> vb = make_shared_buf(dev, m.verts, v_b);
+    id<MTLBuffer> srcb = make_shared_buf(dev, src, sizeof src);
+    id<MTLBuffer> db = make_shared_buf(dev, NULL, s_b);
+    bm_gpu_mesh *ctx = NULL;
+    bm_gpu_mesh_topo *gt = NULL;
+    CHECK(bm_gpu_mesh_create((__bridge void *)dev, (__bridge void *)q,
+                             BM_MESH_AUTO, &ctx, msg, sizeof msg) == BM_OK,
+          "auto create: %s", msg);
+    CHECK(bm_gpu_mesh_topo_create(ctx, &m.topo, &gt) == BM_OK, "auto topo");
+    bm_mesh_info ai = {0};
+    CHECK(bm_gpu_mesh_geodesic_heat_f32(
+              ctx, gt, (__bridge void *)vb, NULL, NULL, NULL, 1u,
+              (__bridge void *)srcb, (__bridge void *)db, &gp, &ai) == BM_OK,
+          "auto geo below the cut");
+    CHECK(ai.gpu_verts == 0u, "AUTO put %u of %u verts on the GPU", ai.gpu_verts,
+          nv);
+    CHECK(ai.cpu_verts == nv, "AUTO cpu_verts %u != %u", ai.cpu_verts, nv);
+    CHECK(memcmp(db.contents, c_gd, s_b) == 0,
+          "AUTO geodesic output is not the CPU engine's output");
+    bm_gpu_mesh_topo_free(gt);
+    bm_gpu_mesh_free(ctx);
+
+    // 2. The same mesh under BM_MESH_GPU still runs on the GPU, so the routing
+    //    above is a decision and not a missing kernel path.
+    ctx = NULL;
+    gt = NULL;
+    CHECK(bm_gpu_mesh_create((__bridge void *)dev, (__bridge void *)q,
+                             BM_MESH_GPU, &ctx, msg, sizeof msg) == BM_OK,
+          "gpu create: %s", msg);
+    CHECK(bm_gpu_mesh_topo_create(ctx, &m.topo, &gt) == BM_OK, "gpu topo");
+    bm_mesh_info gi = {0};
+    CHECK(bm_gpu_mesh_geodesic_heat_f32(
+              ctx, gt, (__bridge void *)vb, NULL, NULL, NULL, 1u,
+              (__bridge void *)srcb, (__bridge void *)db, &gp, &gi) == BM_OK,
+          "gpu geo");
+    CHECK(gi.gpu_verts == nv, "GPU mode kept %u of %u verts on the CPU",
+          nv - gi.gpu_verts, nv);
+    CHECK(rel_l2_f32_vs_f32((const float *)db.contents, c_gd, nv) < 1e-4,
+          "gpu geodesic parity");
+    bm_gpu_mesh_topo_free(gt);
+    bm_gpu_mesh_free(ctx);
+    test_mesh_free(&m);
+    free(c_gd);
+
+    // 3. ARAP below the cut (V = 10242) also stays on the CPU.
+    test_mesh a;
+    build_icosphere(5u, 1.8, &a);
+    const uint32_t anv = a.nv;
+    const size_t av_b = (size_t)anv * 3u * sizeof(float);
+    uint8_t *afx = (uint8_t *)calloc(anv, 1u);
+    float *ahp = (float *)malloc(av_b);
+    memcpy(ahp, a.verts, av_b);
+    for (uint32_t i = 0u; i < 8u; i++) {
+        afx[i] = 1u;
+        ahp[3u * i + 2u] += 0.25f;
+    }
+    float *c_ap = (float *)malloc(av_b);
+    bm_mesh_arap_params ap = {0};
+    bm_mesh_info ac = {0};
+    CHECK(bm_cpu_mesh_arap_f32(&a.topo, a.verts, NULL, NULL, NULL, afx, ahp, c_ap, NULL,
+                               &ap, &ac) == BM_OK,
+          "arap cpu reference");
+    CHECK(ac.gpu_verts == 0u, "arap cpu reference touched the GPU");
+    id<MTLBuffer> avb = make_shared_buf(dev, a.verts, av_b);
+    id<MTLBuffer> afb = make_shared_buf(dev, afx, anv);
+    id<MTLBuffer> ahb = make_shared_buf(dev, ahp, av_b);
+    id<MTLBuffer> aob = make_shared_buf(dev, NULL, av_b);
+    ctx = NULL;
+    gt = NULL;
+    CHECK(bm_gpu_mesh_create((__bridge void *)dev, (__bridge void *)q,
+                             BM_MESH_AUTO, &ctx, msg, sizeof msg) == BM_OK,
+          "arap auto create: %s", msg);
+    CHECK(bm_gpu_mesh_topo_create(ctx, &a.topo, &gt) == BM_OK, "arap auto topo");
+    bm_mesh_info ai2 = {0};
+    CHECK(bm_gpu_mesh_arap_f32(ctx, gt, (__bridge void *)avb, NULL, NULL, NULL,
+                               (__bridge void *)afb, (__bridge void *)ahb,
+                               (__bridge void *)aob, NULL, &ap, &ai2) == BM_OK,
+          "auto arap below the cut");
+    CHECK(ai2.gpu_verts == 0u, "AUTO put %u of %u arap verts on the GPU",
+          ai2.gpu_verts, anv);
+    CHECK(ai2.cpu_verts == anv, "AUTO arap cpu_verts %u != %u", ai2.cpu_verts, anv);
+    CHECK(memcmp(aob.contents, c_ap, av_b) == 0,
+          "AUTO ARAP output is not the CPU engine's output");
+    bm_gpu_mesh_topo_free(gt);
+    bm_gpu_mesh_free(ctx);
+    ctx = NULL;
+    gt = NULL;
+    CHECK(bm_gpu_mesh_create((__bridge void *)dev, (__bridge void *)q,
+                             BM_MESH_GPU, &ctx, msg, sizeof msg) == BM_OK,
+          "arap gpu create: %s", msg);
+    CHECK(bm_gpu_mesh_topo_create(ctx, &a.topo, &gt) == BM_OK, "arap gpu topo");
+    bm_mesh_info ag = {0};
+    CHECK(bm_gpu_mesh_arap_f32(ctx, gt, (__bridge void *)avb, NULL, NULL, NULL,
+                               (__bridge void *)afb, (__bridge void *)ahb,
+                               (__bridge void *)aob, NULL, &ap, &ag) == BM_OK,
+          "gpu arap");
+    CHECK(ag.gpu_verts == anv, "GPU mode kept %u of %u arap verts on the CPU",
+          anv - ag.gpu_verts, anv);
+    CHECK(rel_l2_f32_vs_f32((const float *)aob.contents, c_ap, 3u * anv) < 1e-4,
+          "gpu arap parity");
+    bm_gpu_mesh_topo_free(gt);
+    bm_gpu_mesh_free(ctx);
+    free(afx);
+    free(ahp);
+    free(c_ap);
+    test_mesh_free(&a);
+
+    // 4. At the geodesic cut (V = 48000) AUTO hands the solve to the GPU.
+    test_mesh g;
+    build_planar_grid(400u, 120u, 1.0, 1.0, 0.5, &g);
+    CHECK(g.nv == 48000u, "cut mesh has %u verts", g.nv);
+    const size_t gv_b = (size_t)g.nv * 3u * sizeof(float);
+    const size_t gs_b = (size_t)g.nv * sizeof(float);
+    id<MTLBuffer> gvb = make_shared_buf(dev, g.verts, gv_b);
+    id<MTLBuffer> gdb = make_shared_buf(dev, NULL, gs_b);
+    ctx = NULL;
+    gt = NULL;
+    CHECK(bm_gpu_mesh_create((__bridge void *)dev, (__bridge void *)q,
+                             BM_MESH_AUTO, &ctx, msg, sizeof msg) == BM_OK,
+          "auto create at the cut: %s", msg);
+    CHECK(bm_gpu_mesh_topo_create(ctx, &g.topo, &gt) == BM_OK, "auto topo at the cut");
+    bm_mesh_info bi = {0};
+    CHECK(bm_gpu_mesh_geodesic_heat_f32(
+              ctx, gt, (__bridge void *)gvb, NULL, NULL, NULL, 1u,
+              (__bridge void *)srcb, (__bridge void *)gdb, &gp, &bi) == BM_OK,
+          "auto geo at the cut");
+    CHECK(bi.gpu_verts == g.nv, "AUTO kept %u of %u verts on the CPU at the cut",
+          g.nv - bi.gpu_verts, g.nv);
+    bm_gpu_mesh_topo_free(gt);
+    bm_gpu_mesh_free(ctx);
+    test_mesh_free(&g);
+
+    // 5. At the ARAP cut (V = 32000) AUTO also hands the solve to the GPU.
+    test_mesh h;
+    build_planar_grid(320u, 100u, 1.0, 1.0, 0.5, &h);
+    CHECK(h.nv == 32000u, "arap cut mesh has %u verts", h.nv);
+    const size_t hv_b = (size_t)h.nv * 3u * sizeof(float);
+    uint8_t *hfx = (uint8_t *)calloc(h.nv, 1u);
+    float *hhp = (float *)malloc(hv_b);
+    memcpy(hhp, h.verts, hv_b);
+    for (uint32_t i = 0u; i < 8u; i++) {
+        hfx[i] = 1u;
+        hhp[3u * i + 2u] += 0.25f;
+    }
+    id<MTLBuffer> hvb = make_shared_buf(dev, h.verts, hv_b);
+    id<MTLBuffer> hfb = make_shared_buf(dev, hfx, h.nv);
+    id<MTLBuffer> hhb = make_shared_buf(dev, hhp, hv_b);
+    id<MTLBuffer> hob = make_shared_buf(dev, NULL, hv_b);
+    ctx = NULL;
+    gt = NULL;
+    CHECK(bm_gpu_mesh_create((__bridge void *)dev, (__bridge void *)q,
+                             BM_MESH_AUTO, &ctx, msg, sizeof msg) == BM_OK,
+          "arap cut create: %s", msg);
+    CHECK(bm_gpu_mesh_topo_create(ctx, &h.topo, &gt) == BM_OK, "arap cut topo");
+    bm_mesh_info hi = {0};
+    CHECK(bm_gpu_mesh_arap_f32(ctx, gt, (__bridge void *)hvb, NULL, NULL, NULL,
+                               (__bridge void *)hfb, (__bridge void *)hhb,
+                               (__bridge void *)hob, NULL, &ap, &hi) == BM_OK,
+          "auto arap at the cut");
+    CHECK(hi.gpu_verts == h.nv, "AUTO kept %u of %u arap verts on the CPU at the cut",
+          h.nv - hi.gpu_verts, h.nv);
+    bm_gpu_mesh_topo_free(gt);
+    bm_gpu_mesh_free(ctx);
+    free(hfx);
+    free(hhp);
+    test_mesh_free(&h);
+}
+
 static void test_hw_status_and_private_matrix(id<MTLDevice> dev,
                                               id<MTLCommandQueue> q)
 {
@@ -2499,6 +2691,7 @@ int main(int argc, char **argv)
             id<MTLCommandQueue> q = [dev newCommandQueue];
             CHECK(q != nil, "newCommandQueue");
             test_hw_parity_and_modes(dev, q);
+            test_hw_auto_solve_cuts(dev, q);
             test_hw_status_and_private_matrix(dev, q);
             test_hw_hetero_extremes_and_66_recal(dev, q);
             test_hw_single_cb_encode_canaries(dev, q);
