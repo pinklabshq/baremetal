@@ -115,6 +115,29 @@ static void csr_from_edges(uint32_t v, raw_edge *edges, size_t n_edges,
     }
 }
 
+// Uniform random graph: `out_edges` random targets per vertex, no hubs, so the
+// highest out-degree stays near `out_edges`.
+static void make_er(uint32_t v, uint32_t out_edges, uint64_t seed, test_csr *out)
+{
+    const size_t cap = (size_t)v * out_edges + 8u;
+    raw_edge *edges = malloc(2u * cap * sizeof(raw_edge));
+    size_t ne = 0u;
+    uint64_t rng = seed | 1ull;
+    for (uint32_t u = 0u; u < v; u++) {
+        for (uint32_t k = 0u; k < out_edges; k++) {
+            uint32_t t = (uint32_t)(sm64(&rng) % v);
+            if (t == u) {
+                continue;
+            }
+            edges[ne++] = (raw_edge){u, t, 1.0f};
+            edges[ne++] = (raw_edge){t, u, 1.0f};
+        }
+    }
+    csr_from_edges(v, edges, ne, BM_GRAPH_UNDIRECTED | BM_GRAPH_SIMPLE, 0, 0,
+                   out);
+    free(edges);
+}
+
 static void make_rmat(uint32_t v, uint32_t avg_deg, uint64_t seed,
                       int has_weights, test_csr *out)
 {
@@ -1927,6 +1950,179 @@ static void test_gpu_tsan_stress(id<MTLDevice> dev, id<MTLCommandQueue> q)
     csr_free(&g);
 }
 
+// AUTO CC must route a shape the CPU wins to the CPU (identical labels) and a
+// shape the GPU wins to the GPU.
+static void test_gpu_auto_cc_cut(id<MTLDevice> dev, id<MTLCommandQueue> q)
+{
+    // A star at 2^18 vertices has 524286 arcs, above the 65536-arc floor that
+    // main used, and the CPU engine is 3.4x-24x faster on it: AUTO must not
+    // take the GPU.
+    {
+        const uint32_t v = 262144u;
+        raw_edge *edges = malloc(2u * (size_t)v * sizeof(raw_edge));
+        CHECK(edges != NULL);
+        size_t ne = 0u;
+        for (uint32_t u = 1u; u < v; u++) {
+            edges[ne++] = (raw_edge){0u, u, 1.0f};
+            edges[ne++] = (raw_edge){u, 0u, 1.0f};
+        }
+        test_csr g;
+        csr_from_edges(v, edges, ne, BM_GRAPH_UNDIRECTED | BM_GRAPH_SIMPLE, 0, 0,
+                       &g);
+        free(edges);
+        uint32_t *ref = malloc((size_t)v * sizeof(uint32_t));
+        uint32_t ref_nc = 0u;
+        CHECK(ref != NULL);
+        if (ref != NULL) {
+            ref_cc(&g, ref, &ref_nc);
+            bm_gpu_graph *gg = NULL;
+            CHECK(bm_gpu_graph_create((__bridge void *)dev, (__bridge void *)q,
+                                      BM_GRAPH_AUTO, &g.desc, g.rp, g.ci, g.wt,
+                                      &gg, NULL, 0u) == BM_OK);
+            if (gg != NULL) {
+                id<MTLBuffer> cb =
+                    [dev newBufferWithLength:(size_t)v * sizeof(uint32_t)
+                                     options:MTLResourceStorageModeShared];
+                bm_graph_cc_info ci = {0};
+                CHECK(bm_gpu_graph_cc(gg, (__bridge void *)cb, &ci) == BM_OK);
+                CHECK(ci.gpu_ns == 0.0);
+                const uint32_t *comp = (const uint32_t *)cb.contents;
+                int bad = 0;
+                for (uint32_t u = 0u; u < v; u++) {
+                    if (comp[u] != ref[u]) {
+                        bad++;
+                    }
+                }
+                CHECK(bad == 0);
+                CHECK(ci.n_components == ref_nc);
+                bm_gpu_graph_free(gg);
+            }
+            free(ref);
+        }
+        csr_free(&g);
+    }
+
+    // A 2^20-vertex 16-arms-per-vertex random graph is 1.6x faster on the GPU
+    // (16.8M arcs), so AUTO takes it and the labels still match.
+    {
+        test_csr g;
+        make_er(1048576u, 8u, 5150ull, &g);
+        const uint32_t v = g.desc.n_vertices;
+        uint32_t *ref = malloc((size_t)v * sizeof(uint32_t));
+        uint32_t ref_nc = 0u;
+        CHECK(ref != NULL);
+        if (ref != NULL) {
+            ref_cc(&g, ref, &ref_nc);
+            bm_gpu_graph *gg = NULL;
+            CHECK(bm_gpu_graph_create((__bridge void *)dev, (__bridge void *)q,
+                                      BM_GRAPH_AUTO, &g.desc, g.rp, g.ci, g.wt,
+                                      &gg, NULL, 0u) == BM_OK);
+            if (gg != NULL) {
+                id<MTLBuffer> cb =
+                    [dev newBufferWithLength:(size_t)v * sizeof(uint32_t)
+                                     options:MTLResourceStorageModeShared];
+                bm_graph_cc_info ci = {0};
+                CHECK(bm_gpu_graph_cc(gg, (__bridge void *)cb, &ci) == BM_OK);
+                CHECK(g.desc.n_edges >= 12582912u);
+                CHECK(ci.gpu_ns > 0.0);
+                const uint32_t *comp = (const uint32_t *)cb.contents;
+                int bad = 0;
+                for (uint32_t u = 0u; u < v; u++) {
+                    if (comp[u] != ref[u]) {
+                        bad++;
+                    }
+                }
+                if (bad != 0) {
+                    fprintf(stderr, "AUTO CC GPU mismatch: %d/%u\n", bad, v);
+                }
+                CHECK(bad == 0);
+                CHECK(ci.n_components == ref_nc);
+                bm_gpu_graph_free(gg);
+            }
+            free(ref);
+        }
+        csr_free(&g);
+    }
+
+    // A 2^20-vertex 4-arms-per-vertex random graph (8.4M arcs) is 1.9x faster on
+    // the GPU: its mean arc span is V/3, so the locality cut admits it and AUTO
+    // must not answer it on the CPU.
+    {
+        test_csr g;
+        make_er(1048576u, 4u, 5151ull, &g);
+        const uint32_t v = g.desc.n_vertices;
+        uint32_t *ref = malloc((size_t)v * sizeof(uint32_t));
+        uint32_t ref_nc = 0u;
+        CHECK(ref != NULL);
+        if (ref != NULL) {
+            ref_cc(&g, ref, &ref_nc);
+            bm_gpu_graph *gg = NULL;
+            CHECK(bm_gpu_graph_create((__bridge void *)dev, (__bridge void *)q,
+                                      BM_GRAPH_AUTO, &g.desc, g.rp, g.ci, g.wt,
+                                      &gg, NULL, 0u) == BM_OK);
+            if (gg != NULL) {
+                id<MTLBuffer> cb =
+                    [dev newBufferWithLength:(size_t)v * sizeof(uint32_t)
+                                     options:MTLResourceStorageModeShared];
+                bm_graph_cc_info ci = {0};
+                CHECK(bm_gpu_graph_cc(gg, (__bridge void *)cb, &ci) == BM_OK);
+                CHECK(ci.gpu_ns > 0.0);
+                const uint32_t *comp = (const uint32_t *)cb.contents;
+                int bad = 0;
+                for (uint32_t u = 0u; u < v; u++) {
+                    if (comp[u] != ref[u]) {
+                        bad++;
+                    }
+                }
+                CHECK(bad == 0);
+                CHECK(ci.n_components == ref_nc);
+                bm_gpu_graph_free(gg);
+            }
+            free(ref);
+        }
+        csr_free(&g);
+    }
+
+    // A 2^21-vertex chain has enough arcs to clear the size floor and no hub
+    // rows, but its arcs stay inside V/4: the CPU engine is 1.8x faster, so AUTO
+    // must answer it on the CPU.
+    {
+        test_csr g;
+        make_chain(1u << 21, 0, &g);
+        const uint32_t v = g.desc.n_vertices;
+        uint32_t *ref = malloc((size_t)v * sizeof(uint32_t));
+        uint32_t ref_nc = 0u;
+        CHECK(ref != NULL);
+        if (ref != NULL) {
+            ref_cc(&g, ref, &ref_nc);
+            bm_gpu_graph *gg = NULL;
+            CHECK(bm_gpu_graph_create((__bridge void *)dev, (__bridge void *)q,
+                                      BM_GRAPH_AUTO, &g.desc, g.rp, g.ci, g.wt,
+                                      &gg, NULL, 0u) == BM_OK);
+            if (gg != NULL) {
+                id<MTLBuffer> cb =
+                    [dev newBufferWithLength:(size_t)v * sizeof(uint32_t)
+                                     options:MTLResourceStorageModeShared];
+                bm_graph_cc_info ci = {0};
+                CHECK(bm_gpu_graph_cc(gg, (__bridge void *)cb, &ci) == BM_OK);
+                CHECK(ci.gpu_ns == 0.0);
+                const uint32_t *comp = (const uint32_t *)cb.contents;
+                int bad = 0;
+                for (uint32_t u = 0u; u < v; u++) {
+                    if (comp[u] != ref[u]) {
+                        bad++;
+                    }
+                }
+                CHECK(bad == 0);
+                CHECK(ci.n_components == ref_nc);
+                bm_gpu_graph_free(gg);
+            }
+            free(ref);
+        }
+        csr_free(&g);
+    }
+}
+
 static void run_hw_tests(void)
 {
     @autoreleasepool {
@@ -1943,6 +2139,7 @@ static void run_hw_tests(void)
         }
 
         test_gpu_topologies_and_hetero(dev, q);
+        test_gpu_auto_cc_cut(dev, q);
         test_gpu_encode_canaries(dev, q);
         test_gpu_private_matrix(dev, q);
         test_gpu_tsan_stress(dev, q);
