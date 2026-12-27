@@ -446,6 +446,10 @@ static void check_cli(void)
         " mem bandwidth --max-size 1TB",
         " mem bandwidth --max-size",
         " mem bandwidth --sizes 1",
+        " mem bandwidth --reps 0",
+        " mem bandwidth --reps 100001",
+        " mem bandwidth --reps 3x",
+        " mem bandwidth --reps",
     };
     for (size_t i = 0; i < sizeof usage_errors / sizeof usage_errors[0];
          i++) {
@@ -459,6 +463,7 @@ static void check_cli(void)
     CHECK(run_command(BM_BINARY " mem bandwidth --help", out, sizeof out) ==
           0);
     CHECK(strstr(out, "--max-size") != NULL);
+    CHECK(strstr(out, "--reps") != NULL);
     CHECK(run_command(BM_BINARY " --help", out, sizeof out) == 0);
     CHECK(strstr(out, "  mem ") != NULL);
 }

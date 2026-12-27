@@ -529,7 +529,10 @@ The GPU checks each array through a shared copy of the same size, so a size
 whose four arrays, or three with `--target cpu`, do not fit in the GPU's
 recommended working set exits 2 and names it. `--target cpu` or `--target gpu`
 runs one side, and the last `--target` given wins. The default run takes about
-two and a half minutes on the M4 Pro (147 s).
+two and a half minutes on the M4 Pro (147 s). Each run takes at least 30
+samples and stops once they cover 200 ms, or at 10,000; `--reps <n>` takes
+exactly n samples after the same 5 warmup iterations, whatever time they cover,
+which checks the sweep in a fraction of the time but gives a noisier median.
 
 On the CPU each size runs over `double` arrays at 1 thread up to one per
 performance core under `QOS_CLASS_USER_INTERACTIVE`, then at 4 threads under
