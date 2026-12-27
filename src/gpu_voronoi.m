@@ -3295,6 +3295,92 @@ static bm_status pick_mode(bm_gpu_voronoi *ctx, const mref *refs, int n,
     return BM_OK;
 }
 
+// ---------------------------------------------------------------------------
+// Duplicate-heavy site sets
+// ---------------------------------------------------------------------------
+
+// Sites sampled by the AUTO route test, and the width of its hash table.
+#define VOR_DUP_SAMPLE 1024u
+#define VOR_DUP_SLOTS 2048u
+
+// Distinct points among a strided sample of at most VOR_DUP_SAMPLE sites,
+// keyed on the exact bits of the three coordinates, and the largest number of
+// sampled entries that any one point holds. The multiplicity is what tells a
+// pile of coincident sites apart from a structured set that happens to repeat
+// a few points: on 65536 lattice sites 1536 of them wrap onto points already
+// taken, which is 2.3% of the set but only two entries per repeated point, and
+// the CPU is not the cheaper engine for that shape.
+static void sites_dup_sample(uint32_t n, const float *s, uint32_t *distinct,
+                             uint32_t *sampled, uint32_t *repeat)
+{
+    uint64_t tab[VOR_DUP_SLOTS];
+    uint32_t cnt[VOR_DUP_SLOTS];
+    memset(tab, 0, sizeof tab);
+    memset(cnt, 0, sizeof cnt);
+    const uint32_t stride = n > VOR_DUP_SAMPLE ? n / VOR_DUP_SAMPLE : 1u;
+    uint32_t seen = 0u, uniq = 0u, most = 0u;
+    for (uint32_t i = 0u; i < n; i += stride) {
+        uint64_t h = 0x9E3779B97F4A7C15ull;
+        for (uint32_t a = 0u; a < 3u; a++) {
+            uint32_t bits;
+            memcpy(&bits, &s[3u * i + a], sizeof bits);
+            h = (h ^ (uint64_t)bits) * 0x9E3779B97F4A7C15ull;
+            h ^= h >> 29;
+        }
+        if (h == 0u) h = 1u;
+        uint32_t j = (uint32_t)h & (VOR_DUP_SLOTS - 1u);
+        while (tab[j] != 0u && tab[j] != h) j = (j + 1u) & (VOR_DUP_SLOTS - 1u);
+        if (tab[j] == 0u) {
+            tab[j] = h;
+            uniq++;
+        }
+        if (++cnt[j] > most) most = cnt[j];
+        seen++;
+    }
+    *distinct = uniq;
+    *sampled = seen;
+    *repeat = most;
+}
+
+// Whether the site set is duplicate-heavy enough that the CPU is the cheaper
+// engine for its cells. A site at the same point as another leaves one of the
+// two cells whole, and the CPU cell builder short-circuits it (gather_cell in
+// src/cpu_voronoi.c), while the GPU clips every cell against the whole
+// neighbour set: cells3d at 4096 sites on one point takes 0.13 ms on the CPU
+// and 8.60 ms on the GPU, at 65536 1.33 ms against 176.7 ms. A set confined
+// to a slab is left to the GPU whatever its duplicate share, because the CPU
+// cell builder scans the slab for each of its cells; only a set that has
+// collapsed onto one point goes to the CPU from there.
+static int sites_dup_heavy(uint32_t n, const float *s, const float *L)
+{
+    if (s == NULL || n < VOR_AUTO_GPU_MIN_SITES) return 0;
+    uint32_t distinct = 0u, sampled = 0u, repeat = 0u;
+    sites_dup_sample(n, s, &distinct, &sampled, &repeat);
+    // Routes once one point holds at least one sampled entry in sixty-four.
+    // That is where the measurement puts the crossing: with 2% of the sites on
+    // a single point the GPU already costs more than the CPU (cells3d, 10
+    // threads: 50.74 ms against 43.77 ms at 65536 sites, 13.01 against 10.64
+    // at 16384), while at 1% the two are within 5% of each other and the GPU
+    // keeps the row. The gate has margin on both sides of that: a 2% pile
+    // lands twenty sampled entries on one point against a bar of sixteen, and
+    // a set whose repeats are spread over many points (a lattice that wraps,
+    // or sites in pairs) reaches two. A set with one distinct entry in sixteen
+    // of its sample has collapsed onto a single point and skips the slab guard
+    // below.
+    if (sampled == 0u || (uint64_t)repeat * 64u < (uint64_t)sampled) return 0;
+    if (distinct * 16u <= sampled) return 1;
+    for (int a = 0; a < 3; a++) {
+        float lo = INFINITY, hi = -INFINITY;
+        for (uint32_t i = 0u; i < n; i++) {
+            const float v = s[3u * i + (uint32_t)a];
+            lo = v < lo ? v : lo;
+            hi = v > hi ? v : hi;
+        }
+        if (4.0f * (hi - lo) < L[a]) return 0;
+    }
+    return 1;
+}
+
 static void info_zero(bm_voronoi_info *info)
 {
     if (info != NULL) memset(info, 0, sizeof *info);
@@ -3992,6 +4078,11 @@ static bm_status cells_sync(bm_gpu_voronoi *ctx, uint32_t n,
         bm_voronoi_mode eff;
         st = pick_mode(ctx, refs, 10, n, VOR_AUTO_GPU_MIN_SITES, &eff);
         if (st != BM_OK) return st;
+        if (eff == BM_VORONOI_GPU && ctx->mode == BM_VORONOI_AUTO &&
+            !wants_priv(refs, 10) &&
+            sites_dup_heavy(n, (const float *)ptr_at(a.sites), p->length)) {
+            eff = BM_VORONOI_CPU;
+        }
         if (eff == BM_VORONOI_CPU || eff == BM_VORONOI_HETERO) {
             uint32_t f = bm_voronoi_sites_flags(n, (const float *)ptr_at(a.sites),
                                                 p->length);
