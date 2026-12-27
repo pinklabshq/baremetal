@@ -5,10 +5,12 @@
 
 #include <math.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #include <baremetal/graph.h>
 
@@ -1062,6 +1064,97 @@ static void test_cpu_tsan_stress(void)
     csr_free(&g);
 }
 
+static void *sssp_watchdog(void *arg)
+{
+    _Atomic int *done_flag = (_Atomic int *)arg;
+    for (int i = 0; i < 250; i++) {
+        if (atomic_load(done_flag) != 0) {
+            return NULL;
+        }
+        struct timespec ts = {0, 100 * 1000 * 1000};
+        nanosleep(&ts, NULL);
+    }
+    fprintf(stderr, "10-thread SSSP did not finish in 25 s\n");
+    fflush(stderr);
+    _exit(1);
+}
+
+// Ten-thread SSSP where a round pushes more same-bin entries than there are
+// vertices. The pool fans those thread-local lists into one buffer between two
+// barriers; while that fan-in ran on thread 0 the other threads re-tested the
+// count it appends to, so a thread could skip the barrier the others took, read
+// the shared bin being rewritten, and either crash, hang on a barrier whose
+// arrivals no longer match, or finish with unrelaxed vertices.
+static void test_cpu_sssp_pool_same_bin(void)
+{
+    test_csr g;
+    make_rmat(2048u, 16u, 0x5eed1234ull, 1, &g);
+    const uint32_t v = g.desc.n_vertices;
+    uint64_t rng = 0x9e3779b97f4a7c15ull;
+    for (uint32_t i = 0u; i < g.desc.n_edges; i++) {
+        const uint32_t r = (uint32_t)(sm64(&rng) % 1000u);
+        g.wt[i] = (r < 950u) ? powf(10.0f, -3.0f + (float)r / 1000.0f)
+                             : powf(10.0f, 3.0f + 3.0f * (float)r / 1000.0f);
+    }
+
+    bm_cpu_graph *one = NULL;
+    CHECK(bm_cpu_graph_create(&g.desc, g.rp, g.ci, g.wt, 1u, &one) == BM_OK);
+    if (one == NULL) {
+        csr_free(&g);
+        return;
+    }
+    float *ref = malloc((size_t)v * sizeof(float));
+    CHECK(bm_cpu_graph_sssp(one, 0u, ref, NULL, NULL) == BM_OK);
+    bm_cpu_graph_free(one);
+
+    // A delta wide enough that a whole level lands in the current bucket, which
+    // is what makes the fan-in run.
+    bm_graph_sssp_params sp;
+    memset(&sp, 0, sizeof sp);
+    sp.delta = 1e9f;
+
+    // The bug hung as often as it crashed, so a watchdog turns a stuck barrier
+    // into a failure instead of a stalled test run.
+    static _Atomic int done_flag = 0;
+    atomic_store(&done_flag, 0);
+    pthread_t dog;
+    CHECK(pthread_create(&dog, NULL, sssp_watchdog, (void *)&done_flag) == 0);
+    pthread_detach(dog);
+
+    bm_cpu_graph *ten = NULL;
+    CHECK(bm_cpu_graph_create(&g.desc, g.rp, g.ci, g.wt, 10u, &ten) == BM_OK);
+    int bad = 0;
+    if (ten != NULL) {
+        float *got = malloc((size_t)v * sizeof(float));
+        for (int rep = 0; rep < 4 && bad == 0; rep++) {
+            if (bm_cpu_graph_sssp(ten, 0u, got, &sp, NULL) != BM_OK) {
+                bad++;
+                break;
+            }
+            for (uint32_t u = 0u; u < v; u++) {
+                const int ai = isinf(ref[u]) ? 1 : 0;
+                const int bi = isinf(got[u]) ? 1 : 0;
+                if (ai != bi ||
+                    (ai == 0 && memcmp(&ref[u], &got[u], sizeof(float)))) {
+                    bad++;
+                }
+            }
+        }
+        free(got);
+        bm_cpu_graph_free(ten);
+    }
+    atomic_store(&done_flag, 1);
+    if (bad != 0) {
+        fprintf(stderr, "10-thread SSSP differs from one thread on %d/%u\n",
+                bad, v);
+    }
+    CHECK(bad == 0);
+    CHECK(ten != NULL);
+
+    free(ref);
+    csr_free(&g);
+}
+
 // ---------------------------------------------------------------------------
 // Hardware GPU & Whole-Machine (HETERO / AUTO) Tests
 // ---------------------------------------------------------------------------
@@ -1865,6 +1958,7 @@ int main(int argc, char **argv)
         test_cpu_topologies();
         test_accelerate_pagerank_parity();
         test_cpu_tsan_stress();
+        test_cpu_sssp_pool_same_bin();
     }
     if (g_failures != 0) {
         fprintf(stderr, "test_graph: %d check(s) failed\n", g_failures);
