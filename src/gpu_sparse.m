@@ -1130,6 +1130,8 @@ struct bm_gpu_sparse {
     size_t b_bytes;
     size_t c_bytes;
     double total_flops;
+    // Widest row in stored entries, for the AUTO routing cut.
+    uint32_t max_row_nnz;
 
     id<MTLDevice> dev;
     id<MTLCommandQueue> queue;
@@ -1786,6 +1788,12 @@ bm_status bm_gpu_sparse_create(void *device, void *queue,
             return BM_ERR_MEMORY;
         }
         memcpy(plan->row_ptr, row_ptr, rp_bytes);
+        for (uint32_t r = 0; r < plan->row_blocks; r++) {
+            uint32_t deg = plan->row_ptr[r + 1u] - plan->row_ptr[r];
+            if (deg > plan->max_row_nnz) {
+                plan->max_row_nnz = deg;
+            }
+        }
         if (desc->nnz > 0u) {
             plan->col_idx = malloc((size_t)desc->nnz * 4u);
             plan->values = malloc(val_bytes);
@@ -2202,6 +2210,38 @@ bm_status bm_gpu_sparse_encode(bm_gpu_sparse *plan, void *command_buffer,
     }
 }
 
+// Whether AUTO keeps a CSR product on the CPU engine. The cut comes from
+// measured crossings on a 10-core M4 Pro over 1024..4194304 rows, 1..64
+// non-zeros per row and n = 1, 2, 4, 8, 16, 24, 32, 64, 128:
+//  - n == 1 keeps the CPU engine on every shape and size measured, by 1.3x
+//    (block diagonal, 1M rows) up to 38x (uniform 8-wide, 16k rows), median
+//    3.6x. The cut this replaces compared 2*nnz*n against 2e7, so for SpMV it
+//    only ever fired below 32768 non-zeros and no real SpMV reached the CPU.
+//  - n >= 2: the GPU takes over once the column stream nnz*n reaches 5e7.
+//    Below it the CPU's row-blocked SpMM keeps the row (uniform 262144 rows at
+//    n=16, nnz*n = 3.4e7: 1.20 ms against 1.14 ms; at n=32, 6.7e7, the GPU wins
+//    3.03 ms against 1.70 ms, so the cut sits under that).
+//  - the CPU engine does not split a row across cores, so one row holding an
+//    eighth of the non-zeros streams B on a single core while the GPU's
+//    long-row split does not: at 262144 rows with one 262147-wide row the CPU
+//    keeps the row at n=24 (1.93 ms against 2.13 ms) and loses it at n=64
+//    (3.58 ms against 1.52 ms), and at 1M rows with a dense first row it loses
+//    it from n=16 (5.45 ms against 3.31 ms).
+static int auto_keeps_cpu(const bm_gpu_sparse *plan)
+{
+    const bm_sparse_desc *d = &plan->desc;
+    if (d->n < 2u) {
+        return 1;
+    }
+    if ((double)d->nnz * (double)d->n >= 5.0e7) {
+        return 0;
+    }
+    if ((double)plan->max_row_nnz * (double)d->n >= 1.2e7) {
+        return 0;
+    }
+    return 1;
+}
+
 bm_status bm_gpu_sparse_run(bm_gpu_sparse *plan, double alpha, double beta,
                             void *b_buf, void *c_buf, bm_sparse_mode mode,
                             double *gpu_ns_out)
@@ -2238,6 +2278,14 @@ bm_status bm_gpu_sparse_run(bm_gpu_sparse *plan, double alpha, double beta,
 
         bm_sparse_mode eff_mode = mode;
         if (eff_mode == BM_SPARSE_AUTO) {
+            // BSR keeps the size cut: its CPU path switches to SME2 from n = 32
+            // and the GPU BSR kernel is 22x slower than the CPU on a wide block
+            // row, so the CSR crossing does not carry over (measured, see the
+            // CSR cut above).
+            int keep_cpu = (plan->desc.format == BM_SPARSE_CSR)
+                               ? auto_keeps_cpu(plan)
+                               : (plan->total_flops < 2.0e7 &&
+                                  plan->desc.nnz < 32768u);
             if (plan->desc.dtype == BM_SPARSE_F64) {
                 if (any_private) {
                     return BM_ERR_ARG;
@@ -2249,7 +2297,7 @@ bm_status bm_gpu_sparse_run(bm_gpu_sparse *plan, double alpha, double beta,
                        plan->total_flops >= 1.5e9 && plan->row_blocks >= 8u &&
                        plan->desc.n >= 32u) {
                 eff_mode = BM_SPARSE_HETERO;
-            } else if (plan->total_flops < 2.0e7 && plan->desc.nnz < 32768u) {
+            } else if (keep_cpu) {
                 eff_mode = BM_SPARSE_CPU;
             } else {
                 eff_mode = BM_SPARSE_GPU;

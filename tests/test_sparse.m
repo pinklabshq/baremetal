@@ -1070,6 +1070,140 @@ static void test_hw_fp64_and_private_buffers(id<MTLDevice> dev,
     free(vals);
 }
 
+// AUTO must route by measured cost, not by size alone: a 262144-row CSR matrix
+// at 8 non-zeros per row is 2.5x faster on the CPU engine for SpMV (n == 1) and
+// 2.5x faster on the GPU at n == 64, and the same matrix at n == 16 is still the
+// CPU's (nnz*n = 3.4e7).
+static void test_hw_auto_routing(id<MTLDevice> dev, id<MTLCommandQueue> q)
+{
+    char msg[256] = "";
+    bm_sparse_desc tpl = {BM_SPARSE_CSR, BM_SPARSE_F32, 262144, 262144, 1u, 0u, 1u};
+    bm_sparse_desc d;
+    uint32_t *rp = NULL, *ci = NULL;
+    void *vals = NULL;
+    make_random_matrix(&tpl, 16, 0, 1, 7001, &d, &rp, &ci, &vals);
+    CHECK(d.nnz > 1800000u && d.nnz < 2300000u);
+
+    size_t b_bytes = (size_t)d.k * 4u;
+    size_t c_bytes = (size_t)d.m * 4u;
+    id<MTLBuffer> b_1 = [dev newBufferWithLength:b_bytes
+                                         options:MTLResourceStorageModeShared];
+    id<MTLBuffer> c_auto = [dev newBufferWithLength:c_bytes
+                                            options:MTLResourceStorageModeShared];
+    id<MTLBuffer> c_cpu = [dev newBufferWithLength:c_bytes
+                                           options:MTLResourceStorageModeShared];
+    fill_rand(b_1.contents, (size_t)d.k, BM_SPARSE_F32, 7002, 0.75);
+    fill_rand(c_auto.contents, (size_t)d.m, BM_SPARSE_F32, 7003, 0.5);
+    memcpy(c_cpu.contents, c_auto.contents, c_bytes);
+
+    // SpMV: the CPU engine is the measured winner, so AUTO must run it and
+    // produce the CPU engine's own output.
+    bm_gpu_sparse *plan = NULL;
+    CHECK(bm_gpu_sparse_create((__bridge void *)dev, (__bridge void *)q, &d, rp,
+                               ci, vals, &plan, msg, sizeof msg) == BM_OK);
+    if (plan != NULL) {
+        CHECK(bm_gpu_sparse_prepare(plan, BM_SPARSE_AUTO, msg,
+                                    sizeof msg) == BM_OK);
+        double gpu_ns = -1.0;
+        CHECK(bm_gpu_sparse_run(plan, 1.0, 0.0, (__bridge void *)b_1,
+                                (__bridge void *)c_auto, BM_SPARSE_AUTO,
+                                &gpu_ns) == BM_OK);
+        CHECK(gpu_ns == 0.0);
+        CHECK(bm_gpu_sparse_run(plan, 1.0, 0.0, (__bridge void *)b_1,
+                                (__bridge void *)c_cpu, BM_SPARSE_CPU,
+                                NULL) == BM_OK);
+        if (gpu_ns == 0.0) {
+            CHECK(memcmp(c_auto.contents, c_cpu.contents, c_bytes) == 0);
+        }
+        bm_gpu_sparse_free(plan);
+    }
+
+    // SpMM at n == 16: nnz*n = 3.4e7 is under the GPU's measured crossing, so
+    // the CPU engine stays; its output must match the CPU engine exactly.
+    bm_sparse_desc d16 = d;
+    d16.n = 16u;
+    b_bytes = (size_t)d16.k * d16.n * 4u;
+    c_bytes = (size_t)d16.m * d16.n * 4u;
+    id<MTLBuffer> b_16 = [dev newBufferWithLength:b_bytes
+                                          options:MTLResourceStorageModeShared];
+    id<MTLBuffer> c16_auto = [dev newBufferWithLength:c_bytes
+                                              options:MTLResourceStorageModeShared];
+    id<MTLBuffer> c16_cpu = [dev newBufferWithLength:c_bytes
+                                             options:MTLResourceStorageModeShared];
+    fill_rand(b_16.contents, (size_t)d16.k * d16.n, BM_SPARSE_F32, 7004, 0.75);
+    fill_rand(c16_auto.contents, (size_t)d16.m * d16.n, BM_SPARSE_F32, 7005, 0.5);
+    memcpy(c16_cpu.contents, c16_auto.contents, c_bytes);
+    CHECK((double)d16.nnz * (double)d16.n < 1.0e8);
+
+    plan = NULL;
+    CHECK(bm_gpu_sparse_create((__bridge void *)dev, (__bridge void *)q, &d16,
+                               rp, ci, vals, &plan, msg, sizeof msg) == BM_OK);
+    if (plan != NULL) {
+        CHECK(bm_gpu_sparse_prepare(plan, BM_SPARSE_AUTO, msg,
+                                    sizeof msg) == BM_OK);
+        double gpu_ns = -1.0;
+        CHECK(bm_gpu_sparse_run(plan, 1.0, 0.0, (__bridge void *)b_16,
+                                (__bridge void *)c16_auto, BM_SPARSE_AUTO,
+                                &gpu_ns) == BM_OK);
+        CHECK(gpu_ns == 0.0);
+        CHECK(bm_gpu_sparse_run(plan, 1.0, 0.0, (__bridge void *)b_16,
+                                (__bridge void *)c16_cpu, BM_SPARSE_CPU,
+                                NULL) == BM_OK);
+        if (gpu_ns == 0.0) {
+            CHECK(memcmp(c16_auto.contents, c16_cpu.contents, c_bytes) == 0);
+        }
+        bm_gpu_sparse_free(plan);
+    }
+    free(rp);
+    free(ci);
+    free(vals);
+
+    // SpMM past the crossing: nnz*n = 1.6e8 belongs to the GPU, and its output
+    // must satisfy the same strict bound the other GPU cases are held to.
+    bm_sparse_desc tp2 = {BM_SPARSE_CSR, BM_SPARSE_F32, 1024, 1024, 256u, 0u, 1u};
+    bm_sparse_desc d2;
+    rp = NULL; ci = NULL; vals = NULL;
+    make_random_matrix(&tp2, 2048, 0, 1, 7101, &d2, &rp, &ci, &vals);
+    CHECK((double)d2.nnz * (double)d2.n >= 5.0e7);
+    b_bytes = (size_t)d2.k * d2.n * 4u;
+    c_bytes = (size_t)d2.m * d2.n * 4u;
+    id<MTLBuffer> b2 = [dev newBufferWithLength:b_bytes
+                                        options:MTLResourceStorageModeShared];
+    id<MTLBuffer> c2 = [dev newBufferWithLength:c_bytes
+                                        options:MTLResourceStorageModeShared];
+    fill_rand(b2.contents, (size_t)d2.k * d2.n, BM_SPARSE_F32, 7102, 0.75);
+    fill_rand(c2.contents, (size_t)d2.m * d2.n, BM_SPARSE_F32, 7103, 0.5);
+    void *c2_0 = malloc(c_bytes);
+    memcpy(c2_0, c2.contents, c_bytes);
+    double *ref = malloc(c_bytes / 4u * sizeof(double));
+    double *abss = malloc(c_bytes / 4u * sizeof(double));
+    uint32_t *keff = malloc(c_bytes / 4u * sizeof(uint32_t));
+    ref_sparse(&d2, rp, ci, vals, 1.0, 0.0, b2.contents, c2_0, ref, abss, keff);
+
+    plan = NULL;
+    CHECK(bm_gpu_sparse_create((__bridge void *)dev, (__bridge void *)q, &d2, rp,
+                               ci, vals, &plan, msg, sizeof msg) == BM_OK);
+    if (plan != NULL) {
+        CHECK(bm_gpu_sparse_prepare(plan, BM_SPARSE_AUTO, msg,
+                                    sizeof msg) == BM_OK);
+        double gpu_ns = 0.0;
+        CHECK(bm_gpu_sparse_run(plan, 1.0, 0.0, (__bridge void *)b2,
+                                (__bridge void *)c2, BM_SPARSE_AUTO,
+                                &gpu_ns) == BM_OK);
+        CHECK(gpu_ns > 0.0);
+        CHECK(verify_strict(&d2, 0.0, c2.contents, c2_0, ref, abss, keff,
+                            "auto_spmm_gpu"));
+        bm_gpu_sparse_free(plan);
+    }
+    free(c2_0);
+    free(ref);
+    free(abss);
+    free(keff);
+    free(rp);
+    free(ci);
+    free(vals);
+}
+
 static void test_hw_encode_offsets_canaries(id<MTLDevice> dev,
                                             id<MTLCommandQueue> q)
 {
@@ -1558,6 +1692,7 @@ int main(int argc, char **argv)
             CHECK(q != nil);
             if (q != nil) {
                 test_hw_fp64_and_private_buffers(dev, q);
+                test_hw_auto_routing(dev, q);
                 test_hw_encode_offsets_canaries(dev, q);
                 test_hw_kernels_powerlaw_and_canceling(dev, q);
                 test_hw_apple_parity(dev, q);
