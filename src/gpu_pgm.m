@@ -4615,6 +4615,93 @@ bm_status bm_gpu_pgm_tree_exact_f32_encode(
     return BM_OK;
 }
 
+// ------------------------------------------------------- AUTO placement ----
+// Exact tree inference: the GPU runs a serial O(N) topology pass and then
+// levels the dynamic program - one threadgroup per batch item, one barrier
+// round per tree level - so its cost grows with the tree depth, while the CPU
+// engine is level-free and batch-serial.  Both engines are linear in N, so the
+// placement is decided by the depth and by the batch:
+//   CPU ~= batch * N * K * cpu_node_ns(K) / min(batch, cpu_width)
+//   GPU ~= gpu_fixed_ns + N * gpu_node_ns(K) + levels * gpu_level_ns(K)
+// with the coefficients measured on the shared-buffer path over N=16384,
+// K 2/8/32, batch 1/16/64, on chain, balanced, star and grid-BFS trees.
+// The depth is only probed when the two estimates are close enough for it to
+// matter, and never deeper than the level count that would flip the decision.
+static double pgm_tree_cpu_node_ns(uint32_t K)
+{
+    if (K <= 8u) return 70.0;
+    if (K <= 16u) return 100.0;
+    if (K <= 32u) return 210.0;
+    return 420.0;
+}
+
+static double pgm_tree_gpu_node_ns(uint32_t K)
+{
+    if (K <= 2u) return 700.0;
+    if (K <= 4u) return 850.0;
+    if (K <= 8u) return 1200.0;
+    if (K <= 16u) return 3000.0;
+    if (K <= 32u) return 11300.0;
+    return 22000.0;
+}
+
+static double pgm_tree_gpu_level_ns(uint32_t K)
+{
+    return 1000.0 * (double)K + 500.0;
+}
+
+// Longest parent chain found from a strided sample of nodes, saturating at
+// `cap` levels.  Returns the sampled level count (root included).  O(samples *
+// min(levels, cap)) pointer chases, with the sample count reduced as the cap
+// grows so that one call never chases more than ~64 Ki pointers: the cap is the
+// level count that would flip the placement, so the probe is bounded by what the
+// decision is worth.
+static uint32_t pgm_tree_levels_probe(const uint32_t *parent, uint32_t N,
+                                      uint32_t cap)
+{
+    if (parent == NULL || N < 2u) return 1u;
+    if (cap < 2u) cap = 2u;
+    uint32_t samples = 65536u / (cap + 1u);
+    if (samples > 16u) samples = 16u;
+    if (samples == 0u) samples = 1u;
+    uint32_t best = 1u;
+    for (uint32_t i = 0u; i < samples; i++) {
+        uint32_t u = (uint32_t)(((uint64_t)(2u * i + 1u) * (uint64_t)N) /
+                                (uint64_t)(2u * samples));
+        uint32_t lv = 1u;
+        while (lv < cap) {
+            uint32_t p = parent[u];
+            if (p >= N || p == u) break;
+            u = p;
+            lv++;
+        }
+        if (lv > best) best = lv;
+        if (best >= cap) break;
+    }
+    return best;
+}
+
+static bm_pgm_mode pgm_tree_auto_mode(const uint32_t *parent, uint32_t B,
+                                      uint32_t N, uint32_t K)
+{
+    const double cpu_width = 9.0;
+    const double bw = (double)(B < (uint32_t)cpu_width ? B : (uint32_t)cpu_width);
+    const double cpu_ns =
+        (double)B * (double)N * (double)K * pgm_tree_cpu_node_ns(K) / bw;
+    const double gpu_flat =
+        250000.0 + (double)N * pgm_tree_gpu_node_ns(K);
+    if (cpu_ns <= gpu_flat) return BM_PGM_CPU;
+    const double per_level = pgm_tree_gpu_level_ns(K);
+    const double levels_cut = (cpu_ns - gpu_flat) / per_level;
+    // A tree cannot have more than N levels: above that the GPU wins at any
+    // depth, so the depth is not worth probing.
+    if (levels_cut >= (double)N) return BM_PGM_GPU;
+    if (levels_cut < 2.0) return BM_PGM_GPU;
+    const uint32_t cap = (uint32_t)levels_cut + 1u;
+    const uint32_t levels = pgm_tree_levels_probe(parent, N, cap);
+    return (double)levels > levels_cut ? BM_PGM_CPU : BM_PGM_GPU;
+}
+
 bm_status bm_gpu_pgm_tree_exact_f32(
     bm_gpu_pgm *ctx, bm_pgm_buf parent, bm_pgm_buf unary, bm_pgm_buf pairwise,
     bm_pgm_buf node_marg_out, bm_pgm_buf edge_marg_out, bm_pgm_buf log_z_out,
@@ -4637,8 +4724,15 @@ bm_status bm_gpu_pgm_tree_exact_f32(
         (params->kind == BM_PGM_MAX_PRODUCT || params->kind == BM_PGM_BOTH);
     bm_pgm_mode eff = ctx->mode;
     if (eff == BM_PGM_AUTO) {
-        eff = any_priv ? BM_PGM_GPU
-                       : (params->batch >= 16u ? BM_PGM_HETERO : BM_PGM_GPU);
+        if (any_priv) {
+            eff = BM_PGM_GPU;
+        } else {
+            eff = pgm_tree_auto_mode(shared_u32_ro(parent), params->batch,
+                                     params->n_nodes, params->n_states);
+            if (eff == BM_PGM_GPU && params->batch >= 16u) {
+                eff = BM_PGM_HETERO;
+            }
+        }
     }
 
     if (eff == BM_PGM_CPU) {
@@ -5050,6 +5144,78 @@ bm_status bm_gpu_pgm_lbp_f32_encode(
     return BM_OK;
 }
 
+// Loopy BP: one threadgroup per batch item, and inside it only 256/W
+// sub-groups of W lanes share the nodes, so a single hub node serializes on
+// one sub-group while the rest idle - the GPU cost tracks the maximum degree,
+// not the edge count.  The CPU engine is batch-parallel and degree-uniform.
+// Measured on the shared-buffer path (N 256..65536, K 2/8/32, batch 1/16,
+// chain / grid / torus / random tree / star / spider degree sweeps):
+//   CPU ~= iters * batch * E * cpu_edge_ns(K) / min(batch, cores)
+//   GPU ~= gpu_fixed_ns + iters * (E * gpu_edge_ns(K) + maxdeg * gpu_deg_ns(K))
+static double pgm_lbp_cpu_edge_ns(uint32_t K)
+{
+    if (K <= 2u) return 85.0;
+    if (K <= 4u) return 110.0;
+    if (K <= 8u) return 130.0;
+    if (K <= 16u) return 350.0;
+    if (K <= 32u) return 678.0;
+    return 1400.0;
+}
+
+static double pgm_lbp_gpu_edge_ns(uint32_t K)
+{
+    if (K <= 2u) return 30.0;
+    if (K <= 4u) return 65.0;
+    if (K <= 8u) return 90.0;
+    if (K <= 16u) return 250.0;
+    if (K <= 32u) return 1100.0;
+    return 2200.0;
+}
+
+static double pgm_lbp_gpu_deg_ns(uint32_t K)
+{
+    if (K <= 2u) return 400.0;
+    if (K <= 4u) return 700.0;
+    if (K <= 8u) return 1800.0;
+    if (K <= 16u) return 4000.0;
+    if (K <= 32u) return 15000.0;
+    return 30000.0;
+}
+
+static uint32_t pgm_max_degree(const uint32_t *row_ptr, uint32_t N)
+{
+    uint32_t md = 0u;
+    for (uint32_t i = 0u; i < N; i++) {
+        const uint32_t d = row_ptr[i + 1u] - row_ptr[i];
+        if (d > md) md = d;
+    }
+    return md;
+}
+
+static bm_pgm_mode pgm_lbp_auto_mode(const uint32_t *row_ptr, uint32_t B,
+                                     uint32_t N, uint32_t E, uint32_t K,
+                                     uint32_t iters)
+{
+    if (E == 0u) return BM_PGM_CPU;
+    const double cores = 5.8;
+    const double bw = (double)(B < (uint32_t)cores ? B : (uint32_t)cores);
+    const double it = (double)(iters == 0u ? 50u : iters);
+    const double cpu_ns = it * (double)B * (double)E *
+                          pgm_lbp_cpu_edge_ns(K) / bw;
+    const uint32_t md = pgm_max_degree(row_ptr, N);
+    const double gpu_ns = 1800000.0 +
+                          it * ((double)E * pgm_lbp_gpu_edge_ns(K) +
+                                (double)md * pgm_lbp_gpu_deg_ns(K));
+    // A single item on a small graph is a few milliseconds on either engine, and
+    // the fit's error there is wider than the gap it would be deciding: measured
+    // on a 256-node grid at K=8 the CPU verdict cost 16% (CPU 3.34 ms against GPU
+    // 2.76), while every hub shape at the same size wins on the CPU by 2.9x-9.5x
+    // and is unaffected.  So for N <= 512 and one item, hand over only when the
+    // CPU wins by 1.4x; below that the call keeps the route it had.
+    if (N <= 512u && B == 1u && gpu_ns < 1.4 * cpu_ns) return BM_PGM_GPU;
+    return gpu_ns < cpu_ns ? BM_PGM_GPU : BM_PGM_CPU;
+}
+
 bm_status bm_gpu_pgm_lbp_f32(bm_gpu_pgm *ctx, bm_pgm_buf row_ptr,
                              bm_pgm_buf col_idx, bm_pgm_buf rev_idx,
                              bm_pgm_buf edge_id, bm_pgm_buf unary,
@@ -5075,8 +5241,15 @@ bm_status bm_gpu_pgm_lbp_f32(bm_gpu_pgm *ctx, bm_pgm_buf row_ptr,
                    K = params->n_states;
     bm_pgm_mode eff = ctx->mode;
     if (eff == BM_PGM_AUTO) {
-        eff = any_priv ? BM_PGM_GPU
-                       : (B >= 16u ? BM_PGM_HETERO : BM_PGM_GPU);
+        if (any_priv) {
+            eff = BM_PGM_GPU;
+        } else {
+            eff = pgm_lbp_auto_mode(shared_u32_ro(row_ptr), B, N, E, K,
+                                    params->max_iters);
+            if (eff == BM_PGM_GPU && B >= 16u) {
+                eff = BM_PGM_HETERO;
+            }
+        }
     }
 
     if (eff == BM_PGM_CPU) {
