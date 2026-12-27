@@ -1481,15 +1481,33 @@ bm_status bm_gpu_lapack_strsm(bm_gpu_lapack *eng, bm_lapack_side side,
         const size_t sdim = (side == BM_LAPACK_LEFT) ? m : n;
         const double flops = (double)sdim * (double)sdim * (double)rhs;
         if (mode == BM_LAPACK_AUTO) {
-            if (flops < 8.0e7) {
+            // The GPU solve is a blocked recursion whose only parallelism is
+            // the right-hand side: each leaf dispatches one 64-column
+            // threadgroup, so a narrow B or a small triangular factor leaves
+            // the GPU idle while the CPU's NEON threads walk the same
+            // recursion 2-4x faster. Measured on this box: 9216x1 CPU 5.6 ms
+            // against GPU 14.0, 2048x256 1.6 against 3.5, 4096x256 3.9 against
+            // 6.8, 1024x2048 1.7 against 2.5, 256x4096 0.45 against 1.63, and
+            // 4096x64 1.7 against 6.4. Above 4.5e9 multiply-adds with at most
+            // 2048 right-hand sides the split pays instead: 2048x4096 costs
+            // 4.9 ms against the plain GPU's 7.9, 1024x4096 2.8 against 3.2
+            // and 8192x1024 19.3 against 22.3. The one band the CPU does not
+            // win outright is 256-2048 columns against a factor wider than
+            // 2048 (4096x256: CPU 3.9 ms in one take, 6.8 in another, against
+            // a 6.4-6.8 GPU), so that band keeps the shipped GPU/HETERO
+            // choice instead of following the CPU's best case.
+            const int small =
+                sdim <= 512u ||
+                (rhs <= 2048u && flops <= 4.5e9 &&
+                 (rhs <= 64u || sdim <= 2048u));
+            if (small) {
                 const float *ap =
                     (const float *)((const uint8_t *)ab.contents + a_off);
                 float *bp = (float *)((uint8_t *)bb.contents + b_off);
                 return bm_cpu_strsm(side, uplo, trans, diag, m, n, alpha, ap,
                                     lda, bp, ldb, 0u);
             }
-            mode = (flops >= 4.0e9 && rhs >= 256u) ? BM_LAPACK_HETERO
-                                                   : BM_LAPACK_GPU;
+            mode = (rhs >= 256u) ? BM_LAPACK_HETERO : BM_LAPACK_GPU;
         }
 
         pthread_mutex_lock(&eng->lock);
