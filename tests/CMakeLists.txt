@@ -27,6 +27,16 @@ target_compile_definitions(test_archive PRIVATE
 # labelled.
 add_test(NAME archive_bad COMMAND test_archive sweep)
 
+# An Objective-C file that imports a different framework set than its
+# target's precompiled header has to be checked before it builds against it.
+string(REPLACE ";" "|" pch_lib "${BAREMETAL_SOURCES}")
+string(REPLACE ";" "|" pch_bm "${BM_SOURCES}")
+string(REPLACE ";" "|" pch_skip "${BM_PCH_SKIP}")
+add_test(NAME pch_imports COMMAND ${CMAKE_COMMAND}
+  -DSOURCE_DIR=${CMAKE_SOURCE_DIR}
+  "-DLIB_SOURCES=${pch_lib}" "-DBM_SOURCES=${pch_bm}" "-DBM_PCH_SKIP=${pch_skip}"
+  -P ${CMAKE_CURRENT_SOURCE_DIR}/check_pch_imports.cmake)
+
 bm_add_test(test_results_json SOURCES test_results_json.c)
 # The decimal-comma check needs de_DE.UTF-8, which a minimal system may lack.
 add_test(NAME test_results_json_locale COMMAND test_results_json --locale)
