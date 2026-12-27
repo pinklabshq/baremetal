@@ -2160,6 +2160,116 @@ static void test_hw_private_matrix(id<MTLDevice> dev, id<MTLCommandQueue> q)
 }
 
 // ---------------------------------------------------------------------------
+// SAT AUTO/HETERO routing: one restart per call is CPU work, a wide restart
+// set is GPU work, and the engine AUTO picks must be bit-identical to that
+// engine's own output.
+// ---------------------------------------------------------------------------
+
+static void test_hw_sat_auto_route(id<MTLDevice> dev, id<MTLCommandQueue> q)
+{
+    const uint32_t N = 2000u, M = 8520u, nnz = M * 3u;
+    uint32_t *cp = (uint32_t *)malloc((M + 1u) * sizeof(uint32_t));
+    int32_t *cl = (int32_t *)malloc((size_t)nnz * sizeof(int32_t));
+    uint8_t ref_a[2000], got_a[2000];
+    make_planted_3sat(N, M, 90210ull, cp, cl);
+
+    bm_gpu_comb *cc = create_ctx(dev, q, BM_COMB_CPU, "SAT route CPU");
+    bm_gpu_comb *ca = create_ctx(dev, q, BM_COMB_AUTO, "SAT route AUTO");
+    bm_gpu_comb *ch = create_ctx(dev, q, BM_COMB_HETERO, "SAT route HETERO");
+    if (!cc || !ca || !ch) {
+        free(cp);
+        free(cl);
+        return;
+    }
+
+    id<MTLBuffer> bcp = make_shared(dev, cp, (M + 1u) * 4u);
+    id<MTLBuffer> bcl = make_shared(dev, cl, (size_t)nnz * 4u);
+    id<MTLBuffer> ba = make_shared(dev, NULL, 2000u);
+    id<MTLBuffer> bu = make_shared(dev, NULL, 4u);
+    id<MTLBuffer> bf = make_shared(dev, NULL, 4u);
+
+    // A single long restart: 100000 flips is 1.6e6 in the old replica x flip
+    // product the cut used, but one restart never fills a 32-lane simdgroup.
+    {
+        bm_comb_sat_desc d = {.n_vars = N, .n_clauses = M, .nnz = nnz,
+                              .replicas = 1u, .max_flips = 100000u,
+                              .mode = BM_COMB_SAT_PROBSAT_POLY,
+                              .param_cb = 2.3f, .param_eps = 1.0f,
+                              .seed = 424242ull};
+        bm_comb_info info;
+        CHECK_OK(bm_gpu_comb_sat_u32(cc, &d, (__bridge void *)bcp,
+                                     (__bridge void *)bcl, (__bridge void *)ba,
+                                     (__bridge void *)bu, (__bridge void *)bf,
+                                     NULL, NULL, NULL, &info),
+                 "SAT route CPU arm");
+        memcpy(ref_a, ba.contents, 2000u);
+        const uint32_t ref_u = ((const uint32_t *)bu.contents)[0];
+        const uint32_t ref_f = ((const uint32_t *)bf.contents)[0];
+        audit_sat_outputs(N, M, 1u, cp, cl, ref_a, &ref_u, "SAT route CPU arm");
+
+        CHECK_OK(bm_gpu_comb_sat_u32(ca, &d, (__bridge void *)bcp,
+                                     (__bridge void *)bcl, (__bridge void *)ba,
+                                     (__bridge void *)bu, (__bridge void *)bf,
+                                     NULL, NULL, NULL, &info),
+                 "SAT route AUTO arm");
+        CHECK(info.gpu_items == 0u && info.cpu_items == 1u,
+              "SAT AUTO put a single 100000-flip restart on the GPU "
+              "(gpu_items=%llu cpu_items=%llu)",
+              (unsigned long long)info.gpu_items,
+              (unsigned long long)info.cpu_items);
+        memcpy(got_a, ba.contents, 2000u);
+        CHECK(memcmp(ref_a, got_a, 2000u) == 0 &&
+                  ref_u == ((const uint32_t *)bu.contents)[0] &&
+                  ref_f == ((const uint32_t *)bf.contents)[0],
+              "SAT AUTO output differs from the CPU engine");
+
+        CHECK_OK(bm_gpu_comb_sat_u32(ch, &d, (__bridge void *)bcp,
+                                     (__bridge void *)bcl, (__bridge void *)ba,
+                                     (__bridge void *)bu, (__bridge void *)bf,
+                                     NULL, NULL, NULL, &info),
+                 "SAT route HETERO arm");
+        CHECK(info.gpu_items == 0u,
+              "SAT HETERO put a single 100000-flip restart on the GPU "
+              "(gpu_items=%llu)", (unsigned long long)info.gpu_items);
+        memcpy(got_a, ba.contents, 2000u);
+        CHECK(memcmp(ref_a, got_a, 2000u) == 0 &&
+                  ref_u == ((const uint32_t *)bu.contents)[0] &&
+                  ref_f == ((const uint32_t *)bf.contents)[0],
+              "SAT HETERO output differs from the CPU engine");
+    }
+
+    // A wide restart set on the same formula: the GPU wins this one, so AUTO
+    // must keep sending it there.
+    {
+        bm_comb_sat_desc d = {.n_vars = N, .n_clauses = M, .nnz = nnz,
+                              .replicas = 1024u, .max_flips = 8192u,
+                              .mode = BM_COMB_SAT_PROBSAT_POLY,
+                              .param_cb = 2.3f, .param_eps = 1.0f,
+                              .seed = 5150ull};
+        id<MTLBuffer> wa = make_shared(dev, NULL, 1024u * N);
+        id<MTLBuffer> wu = make_shared(dev, NULL, 1024u * 4u);
+        id<MTLBuffer> wf = make_shared(dev, NULL, 1024u * 4u);
+        bm_comb_info info;
+        CHECK_OK(bm_gpu_comb_sat_u32(ca, &d, (__bridge void *)bcp,
+                                     (__bridge void *)bcl, (__bridge void *)wa,
+                                     (__bridge void *)wu, (__bridge void *)wf,
+                                     NULL, NULL, NULL, &info),
+                 "SAT route AUTO wide arm");
+        CHECK(info.gpu_items == 1024u && info.cpu_items == 0u,
+              "SAT AUTO kept 1024 restarts off the GPU "
+              "(gpu_items=%llu cpu_items=%llu)",
+              (unsigned long long)info.gpu_items,
+              (unsigned long long)info.cpu_items);
+    }
+
+    free(cp);
+    free(cl);
+    bm_gpu_comb_free(cc);
+    bm_gpu_comb_free(ca);
+    bm_gpu_comb_free(ch);
+}
+
+// ---------------------------------------------------------------------------
 // Single-CB 6-op _encode chaining with off4=4u canaries, 12 concurrent CBs,
 // pre-encoder atomicity, status priority, and 32-bit offset guard
 // ---------------------------------------------------------------------------
@@ -2848,6 +2958,7 @@ int main(int argc, char **argv)
             test_hw_all_ops(dev, q);
             test_hw_extreme_scales(dev, q);
             test_hw_private_matrix(dev, q);
+            test_hw_sat_auto_route(dev, q);
             test_hw_encode_and_priority(dev, q);
             test_hw_hetero_splits_and_recal(dev, q);
             test_hw_concurrency(dev, q);
