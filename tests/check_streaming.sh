@@ -26,6 +26,8 @@ otool=$(xcrun --find otool 2>/dev/null) || exit 77
 [ -x "$otool" ] || exit 77
 
 program='
+        # Every line sve() matches must also match the first pattern rule
+        # below, which skips all other lines before the per-line work.
         function sve(line) {
             return line ~ /[ ,{]z[0-9]+\./ ||
                    line ~ /[ ,]z[0-9]+(,| *$)/ ||
@@ -47,6 +49,11 @@ program='
                 printf "%s: %s runs %s outside streaming mode\n", binary, name, bad
                 bad_count++
             }
+        }
+        # Only labels, smstart, smstop and lines sve() can match change
+        # the result; this matches a superset of them.
+        !/[zp][0-9]|pn[0-9]|smst|^_|ptrue|pfalse|whilel|cnt[bhwd]|addvl|rdvl/ {
+            next
         }
         /^_[A-Za-z0-9_$.]+:$/ {
             finish()
