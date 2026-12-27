@@ -520,6 +520,57 @@ static void free_graph(csr_graph *g)
     memset(g, 0, sizeof *g);
 }
 
+// The vs-case cut network: node 0 feeds half the grid, the other half feeds
+// node V-1, and the interior is a grid with matching weights.
+static csr_graph make_cut_grid(uint32_t V, uint64_t seed)
+{
+    const uint32_t M = V - 2u;
+    uint32_t W = (uint32_t)sqrt((double)M);
+    if (W < 2u) W = 2u;
+    const uint32_t H = (M + W - 1u) / W;
+    const uint32_t max_e = M * 5u + 16u;
+    uint32_t *rp = (uint32_t *)calloc((size_t)V + 1u, sizeof(uint32_t));
+    uint32_t *ci = (uint32_t *)malloc((size_t)max_e * sizeof(uint32_t));
+    float *cap = (float *)malloc((size_t)max_e * sizeof(float));
+    rng64 rng = {seed ^ 0x158CAFEBABE12345ull};
+    uint32_t e = 0u;
+    for (uint32_t idx = 0u; idx < M; idx++) {
+        const uint32_t r = idx / W, c = idx % W;
+        if (c < W / 2u && ((r + c) & 1u) == 0u) {
+            ci[e] = idx + 1u;
+            cap[e++] = 1.0f + 3.0f * (float)rng_u01(&rng);
+        }
+    }
+    for (uint32_t idx = 0u; idx < M; idx++) {
+        const uint32_t u = idx + 1u;
+        const uint32_t r = idx / W, c = idx % W;
+        rp[u] = e;
+        if (c + 1u < W && idx + 1u < M) {
+            ci[e] = u + 1u;
+            cap[e++] = 0.2f + (float)rng_u01(&rng);
+        }
+        if (c > 0u) {
+            ci[e] = u - 1u;
+            cap[e++] = 0.2f + (float)rng_u01(&rng);
+        }
+        if (r + 1u < H && idx + W < M) {
+            ci[e] = u + W;
+            cap[e++] = 0.2f + (float)rng_u01(&rng);
+        }
+        if (r > 0u) {
+            ci[e] = u - W;
+            cap[e++] = 0.2f + (float)rng_u01(&rng);
+        }
+        if (c >= W / 2u && ((r + c) & 1u) == 1u) {
+            ci[e] = V - 1u;
+            cap[e++] = 1.0f + 3.0f * (float)rng_u01(&rng);
+        }
+    }
+    rp[V - 1u] = e;
+    rp[V] = e;
+    return (csr_graph){V, e, rp, ci, cap};
+}
+
 static csr_graph make_grid_graph(uint32_t rows, uint32_t cols, float scale,
                                  uint64_t seed)
 {
@@ -1304,6 +1355,202 @@ static void test_cpu_maxflow(void)
         free(fls);
         free(mfs);
         free(cuts);
+        free_graph(&g);
+    }
+
+    // The cut network the vs case uses, whose gaps fire often enough for the
+    // solver to switch to height classes: this is the case that exercises that
+    // path, and the one that made the classes worth having.
+    {
+        csr_graph g = make_cut_grid(4096u, 90210ull);
+        float *caps = (float *)malloc((size_t)g.E * sizeof(float));
+        float *fls = (float *)malloc((size_t)g.E * sizeof(float));
+        float mf = 0.0f;
+        uint8_t *cuts = (uint8_t *)malloc((size_t)g.V);
+        for (uint32_t e = 0u; e < g.E; e++) caps[e] = g.cap[e];
+        bm_comb_maxflow_desc d = {.n_verts = g.V, .n_edges = g.E, .batch = 1u,
+                                  .source = 0u, .sink = g.V - 1u};
+        CHECK_OK(bm_cpu_comb_maxflow_f32(&d, g.rp, g.ci, caps, fls, &mf, cuts,
+                                         NULL, NULL),
+                 "CPU MF cut grid 4096");
+        audit_maxflow_outputs(&d, g.rp, g.ci, caps, fls, &mf, cuts, 1,
+                              "CPU MF cut grid 4096");
+        free(caps);
+        free(fls);
+        free(cuts);
+        free_graph(&g);
+    }
+}
+
+// Randomised cross-check of the CPU max-flow against the pure-double
+// Edmonds-Karp reference above: self loops, parallel edges, zero capacities,
+// disconnected pieces, extreme scales, batches and arbitrary source/sink, none
+// of which the fixed cases cover. audit_maxflow_outputs also proves the
+// returned flow obeys its capacity bounds, is conserved at every interior
+// vertex, and that the returned cut costs exactly the max-flow value.
+static void test_cpu_maxflow_random(void)
+{
+    rng64 rng = {0xA5A5F00Dull};
+    for (uint32_t trial = 0u; trial < 240u; trial++) {
+        const uint32_t V = 2u + (uint32_t)(rng_u64(&rng) % 61u);
+        const uint32_t B = 1u + (uint32_t)(rng_u64(&rng) % 3u);
+        const uint32_t E = (uint32_t)(rng_u64(&rng) % (4ull * V + 1ull));
+        const uint32_t ne = E > 0u ? E : 1u;
+        uint32_t *rp = (uint32_t *)calloc((size_t)V + 1u, sizeof(uint32_t));
+        uint32_t *ci = (uint32_t *)malloc((size_t)ne * sizeof(uint32_t));
+        uint32_t *row = (uint32_t *)malloc((size_t)ne * sizeof(uint32_t));
+        uint32_t *cur = (uint32_t *)malloc((size_t)V * sizeof(uint32_t));
+        uint32_t *deg = (uint32_t *)calloc((size_t)V, sizeof(uint32_t));
+        float *cap = (float *)malloc((size_t)ne * B * sizeof(float));
+        float *fl = (float *)malloc((size_t)ne * B * sizeof(float));
+        float *mfs = (float *)malloc((size_t)B * sizeof(float));
+        uint8_t *cuts = (uint8_t *)malloc((size_t)B * V);
+        if (rp == NULL || ci == NULL || row == NULL || cur == NULL ||
+            deg == NULL || cap == NULL || fl == NULL || mfs == NULL ||
+            cuts == NULL) {
+            CHECK(0, "CPU MF random: out of memory");
+            free(rp); free(ci); free(row); free(cur); free(deg);
+            free(cap); free(fl); free(mfs); free(cuts);
+            return;
+        }
+        for (uint32_t e = 0u; e < E; e++) {
+            row[e] = (uint32_t)(rng_u64(&rng) % V);
+            deg[row[e]]++;
+        }
+        uint32_t acc = 0u;
+        for (uint32_t u = 0u; u < V; u++) {
+            rp[u] = acc;
+            acc += deg[u];
+        }
+        rp[V] = acc;
+        memcpy(cur, rp, (size_t)V * sizeof(uint32_t));
+        for (uint32_t e = 0u; e < E; e++) {
+            const uint64_t pick = rng_u64(&rng) % 4u;
+            uint32_t v;
+            if (pick == 0u) {
+                v = row[e];
+            } else if (pick == 1u) {
+                v = (row[e] + 1u) % V;
+            } else {
+                v = (uint32_t)(rng_u64(&rng) % V);
+            }
+            ci[cur[row[e]]++] = v;
+        }
+        for (uint32_t b = 0u; b < B; b++) {
+            for (uint32_t e = 0u; e < E; e++) {
+                const uint64_t k = rng_u64(&rng) % 8u;
+                float c;
+                if (k == 0u) {
+                    c = 0.0f;
+                } else if (k == 1u) {
+                    c = 1e-30f;
+                } else if (k == 2u) {
+                    c = 1e30f;
+                } else if (k == 3u) {
+                    c = 1.0f;
+                } else {
+                    c = (float)(0.001 + 10.0 * rng_u01(&rng));
+                }
+                cap[(size_t)b * E + e] = c;
+            }
+        }
+        uint32_t s = (uint32_t)(rng_u64(&rng) % V);
+        uint32_t t = (uint32_t)(rng_u64(&rng) % V);
+        if (t == s) t = (s + 1u) % V;
+        bm_comb_maxflow_desc d = {.n_verts = V, .n_edges = E, .batch = B,
+                                  .source = s, .sink = t, .max_waves = 0u,
+                                  .flags = 0u};
+        char tag[64];
+        snprintf(tag, sizeof tag, "CPU MF rnd%u(V%u,E%u,B%u)", trial, V, E, B);
+        CHECK_OK(bm_cpu_comb_maxflow_f32(&d, rp, ci, cap, fl, mfs, cuts, NULL,
+                                         NULL),
+                 tag);
+        audit_maxflow_outputs(&d, rp, ci, cap, fl, mfs, cuts, 1, tag);
+        free(rp); free(ci); free(row); free(cur); free(deg);
+        free(cap); free(fl); free(mfs); free(cuts);
+    }
+
+    // Nested s-t paths of length 2, 4, 6, ...: one distinct shortest-path
+    // length per unit of flow, which is the shape that costs a level-graph
+    // solver the most phases. It is also the shape a random CSR never makes,
+    // and every path saturating independently is easy to get wrong.
+    for (uint32_t k = 1u; k <= 24u; k++) {
+        uint32_t V = 2u;
+        for (uint32_t i = 1u; i <= k; i++) V += 2u * i;
+        uint32_t *rp = (uint32_t *)calloc((size_t)V + 1u, sizeof(uint32_t));
+        const uint32_t E = V - 2u;
+        uint32_t *ci = (uint32_t *)malloc((size_t)E * sizeof(uint32_t));
+        float *cap = (float *)malloc((size_t)E * sizeof(float));
+        float *fl = (float *)malloc((size_t)E * sizeof(float));
+        float mf[1];
+        uint8_t *cut = (uint8_t *)malloc((size_t)V);
+        if (rp == NULL || ci == NULL || cap == NULL || fl == NULL ||
+            cut == NULL) {
+            CHECK(0, "CPU MF nested: out of memory");
+            free(rp); free(ci); free(cap); free(fl); free(cut);
+            return;
+        }
+        uint32_t next = 2u, e = 0u;
+        for (uint32_t i = 1u; i <= k; i++) {
+            const uint32_t hops = 2u * i;
+            uint32_t prev = 0u;
+            for (uint32_t h = 0u; h < hops; h++) {
+                const uint32_t node = (h + 1u == hops) ? 1u : next++;
+                rp[prev + 1u]++;
+                ci[e] = node;
+                cap[e] = 1.0f;
+                e++;
+                prev = node;
+            }
+        }
+        CHECK(e == E, "CPU MF nested k=%u built %u of %u arcs", k, e, E);
+        for (uint32_t u = 0u; u < V; u++) rp[u + 1u] += rp[u];
+        bm_comb_maxflow_desc d = {.n_verts = V, .n_edges = E, .batch = 1u,
+                                  .source = 0u, .sink = 1u, .max_waves = 0u,
+                                  .flags = 0u};
+        char tag[64];
+        snprintf(tag, sizeof tag, "CPU MF nested k=%u (V=%u)", k, V);
+        CHECK_OK(bm_cpu_comb_maxflow_f32(&d, rp, ci, cap, fl, mf, cut, NULL,
+                                         NULL),
+                 tag);
+        audit_maxflow_outputs(&d, rp, ci, cap, fl, mf, cut, 1, tag);
+        CHECK(mf[0] == (float)k, "%s flow=%.6f want %u", tag, (double)mf[0], k);
+        free(rp); free(ci); free(cap); free(fl); free(cut);
+    }
+
+    // One grid at four scales that only differ by the exponent, in one batch:
+    // the solve rescales by the largest capacity, so a row at 1e-35 next to a
+    // row at 1e35 is where a scaling or residual-precision mistake shows up.
+    {
+        csr_graph g = make_grid_graph(12u, 12u, 1.0f, 60411ull);
+        const uint32_t B = 4u;
+        static const float scales[4] = {1e-35f, 1.0f, 1e35f, 1e-30f};
+        float *caps = (float *)malloc((size_t)B * g.E * sizeof(float));
+        float *fls = (float *)malloc((size_t)B * g.E * sizeof(float));
+        float *mfs = (float *)malloc((size_t)B * sizeof(float));
+        uint8_t *cuts = (uint8_t *)malloc((size_t)B * g.V);
+        if (caps == NULL || fls == NULL || mfs == NULL || cuts == NULL) {
+            CHECK(0, "CPU MF extreme scales: out of memory");
+            free(caps); free(fls); free(mfs); free(cuts);
+            free_graph(&g);
+            return;
+        }
+        rng64 rng2 = {0x5CA1E5ull};
+        for (uint32_t b = 0u; b < B; b++) {
+            for (uint32_t e = 0u; e < g.E; e++) {
+                caps[(size_t)b * g.E + e] =
+                    (0.05f + (float)rng_u01(&rng2)) * scales[b];
+            }
+        }
+        bm_comb_maxflow_desc d = {.n_verts = g.V, .n_edges = g.E, .batch = B,
+                                  .source = 0u, .sink = g.V - 1u,
+                                  .max_waves = 0u, .flags = 0u};
+        CHECK_OK(bm_cpu_comb_maxflow_f32(&d, g.rp, g.ci, caps, fls, mfs, cuts,
+                                         NULL, NULL),
+                 "CPU MF extreme scales");
+        audit_maxflow_outputs(&d, g.rp, g.ci, caps, fls, mfs, cuts, 1,
+                              "CPU MF extreme scales");
+        free(caps); free(fls); free(mfs); free(cuts);
         free_graph(&g);
     }
 }
@@ -2831,6 +3078,7 @@ int main(int argc, char **argv)
         test_cpu_lap();
         test_cpu_sat();
         test_cpu_maxflow();
+        test_cpu_maxflow_random();
         test_cpu_concurrency();
         test_cpu_hardening();
     } else {
