@@ -5087,6 +5087,13 @@ bm_status bm_gpu_spectral_ns2d_f32(bm_gpu_spectral *ctx,
             return BM_ERR_ARG;
         }
 
+        // n_steps stays in the work term here: the 2D verdicts flip with machine
+        // load faster than they flip with steps, so a static cut on the parallel
+        // axes is a coin flip.  Measured on hw 4096 batch 1: CPU 0.135 / 0.147 ms
+        // against GPU 0.722 / 4.988 ms at load 4 and load 20, and hw 16384 batch
+        // 1: CPU 1.62 against GPU 2.89 vs 1.50 against 37.0 - the same row wins
+        // on either engine depending on the take.  ks1d is the row that is
+        // load-invariant; the 2D solvers keep the shared cut.
         const uint64_t per_b = (uint64_t)hw * desc->n_steps * 64ull;
         const uint64_t work = (uint64_t)desc->batch * per_b;
         const bm_spectral_mode eff = resolve_sync_mode(
@@ -5296,6 +5303,11 @@ bm_status bm_gpu_spectral_nls2d_f32(bm_gpu_spectral *ctx,
             return BM_ERR_ARG;
         }
 
+        // As in ns2d: the shared cut, unchanged.  nls2d 8x64x64 is the row that
+        // pointed at a defect and it is the row that shows why the 2D solvers
+        // keep this cut: over seven interleaved before/after pairs it runs 0.76x
+        // (min 0.51, max 1.15) with the route unchanged on both builds, i.e. the
+        // 8.1x and the 1.17x readings were the machine, not the gate.
         const uint64_t per_b = (uint64_t)hw * desc->n_steps * 32ull;
         const uint64_t work = (uint64_t)desc->batch * per_b;
         const bm_spectral_mode eff = resolve_sync_mode(
@@ -5494,11 +5506,33 @@ bm_status bm_gpu_spectral_ks1d_f32(bm_gpu_spectral *ctx,
             return BM_ERR_ARG;
         }
 
+        // The step loop runs inside the persistent kernel, one threadgroup per
+        // batch item, and inside the CPU loop as well: n_steps multiplies both
+        // engines and can never move the crossing.  What decides is the number
+        // of points in flight, batch * n, with a floor on n because a narrow
+        // grid leaves every engine idle.  Measured over batch*n on n 256..4096:
+        // the CPU holds every row up to 16384 points in flight (batch 8 n=2048
+        // 3.17 ms against GPU 7.27; n=4096 at batch 4 and below 6.1-10.5 against
+        // 7.9-8.1), and the GPU or the split wins from 24576 up (batch 8-12
+        // n=4096 GPU 7.88-8.13 against CPU 10.46-22.84, batch 16-32 n=2048 split
+        // 6.26-6.63 against GPU 6.37-7.33).  Which of the two: the split needs
+        // items to hand out, so below batch 16 it is the GPU alone that wins
+        // (batch 12 n=4096: split 7.99-11.85 across takes, GPU 7.96-8.00), and
+        // from 16 up the split matches or beats the GPU.  per_b/work stay as the
+        // split's work measure.
         const uint64_t per_b = (uint64_t)desc->n * desc->n_steps * 8ull;
         const uint64_t work = (uint64_t)desc->batch * per_b;
-        const bm_spectral_mode eff = resolve_sync_mode(
-            ctx->mode, any_priv, work, 1000000ull,
-            desc->batch >= 16u ? 8000000ull : UINT64_MAX);
+        bm_spectral_mode eff = ctx->mode;
+        if (eff == BM_SPECTRAL_AUTO) {
+            if (any_priv) {
+                eff = BM_SPECTRAL_GPU;
+            } else if (desc->n >= 2048u &&
+                       (uint64_t)desc->batch * (uint64_t)desc->n >= 24576ull) {
+                eff = desc->batch >= 16u ? BM_SPECTRAL_HETERO : BM_SPECTRAL_GPU;
+            } else {
+                eff = BM_SPECTRAL_CPU;
+            }
+        }
         const uint32_t threads = params ? params->threads : 0u;
 
         if (eff == BM_SPECTRAL_CPU) {
