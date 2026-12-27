@@ -429,7 +429,7 @@ static void check_cli(void)
     // Small arrays run past the 273 GB/s ceiling from the caches, which is
     // no failure, and of two targets the last one runs.
     int code = run_command(BM_BINARY " mem bandwidth --target cpu --target gpu"
-                                     " --max-size 2MiB",
+                                     " --max-size 2MiB --reps 3",
                            out, sizeof out);
     if (code != 0) {
         fprintf(stderr, "%s", out);
