@@ -382,6 +382,9 @@ typedef struct bm_cpu_graph_view {
     uint32_t n_dangling;
     float avg_weight;
     float max_weight;
+    // Weight of a typical edge: the octave holding the median of a strided
+    // sample of the positive weights.
+    float typ_weight;
 } bm_cpu_graph_view;
 
 typedef struct bm_cpu_graph_dag_view {
@@ -416,6 +419,9 @@ struct bm_cpu_graph {
     uint32_t max_out_deg;
     float avg_weight;
     float max_weight;
+    // Weight of a typical edge: the octave holding the median of a strided
+    // sample of the positive weights.
+    float typ_weight;
 
     // Lazy thread-safe degree-ordered simple undirected DAG for Triangles
     pthread_mutex_t dag_lock;
@@ -445,6 +451,7 @@ bm_cpu_graph_get_view(const bm_cpu_graph *g, bm_cpu_graph_view *out)
     out->inv_out_deg_f64 = g->inv_out_deg_f64;
     out->n_dangling = g->n_dangling;
     out->avg_weight = g->avg_weight;
+    out->typ_weight = g->typ_weight;
     out->max_weight = g->max_weight;
 }
 
@@ -540,9 +547,48 @@ bm_status bm_cpu_graph_create(const bm_graph_desc *desc,
         }
         g->avg_weight = wn > 0u ? (float)(wsum / (double)wn) : 1.0f;
         g->max_weight = wmax > 0.0f ? wmax : 1.0f;
+
+        // Delta-Stepping wants a delta near the weight of a typical edge, but
+        // the arithmetic mean is not that weight once the distribution spans
+        // decades: over 1e-6..1e6 the mean sits at 36000 while half the edges
+        // are lighter than 1. Bucket a strided sample of the weights by octave
+        // and take the low edge of the median octave, which is exact for a
+        // single weight (unit graphs get 1) and never above the median.
+        enum { WMED_SAMPLES = 2048, WMED_BINS = 128, WMED_BIAS = 64 };
+        uint32_t whist[WMED_BINS] = {0};
+        uint32_t wsampled = 0u;
+        const uint32_t wstride = (e / WMED_SAMPLES) > 0u ? (e / WMED_SAMPLES) : 1u;
+        for (uint32_t p = 0u; p < e; p += wstride) {
+            float w = g->weights[p];
+            if (w > 0.0f) {
+                int b = (int)floorf(log2f(w)) + WMED_BIAS;
+                if (b < 0) {
+                    b = 0;
+                }
+                if (b >= WMED_BINS) {
+                    b = WMED_BINS - 1;
+                }
+                whist[b]++;
+                wsampled++;
+            }
+        }
+        float wtyp = g->avg_weight;
+        if (wsampled > 0u) {
+            uint32_t acc = 0u;
+            const uint32_t half = wsampled / 2u;
+            for (int b = 0; b < WMED_BINS; b++) {
+                acc += whist[b];
+                if (acc > half) {
+                    wtyp = exp2f((float)(b - WMED_BIAS));
+                    break;
+                }
+            }
+        }
+        g->typ_weight = wtyp > 0.0f ? wtyp : g->avg_weight;
     } else {
         g->avg_weight = 1.0f;
         g->max_weight = 1.0f;
+        g->typ_weight = 1.0f;
     }
 
     if ((desc->flags & BM_GRAPH_DIRECTED) != 0u) {
@@ -2515,6 +2561,24 @@ bm_status bm_cpu_graph_sssp(bm_cpu_graph *g, uint32_t source, float *dist,
     uint32_t parts = g->threads;
     if (v < GRAPH_MIN_PARALLEL_V || e < GRAPH_MIN_PARALLEL_E) {
         parts = 1u;
+    }
+
+    // One thread pays a bucket in scans, so a fine delta is what keeps the
+    // work down - but only where a bucket holds one wavefront. A path-like
+    // graph (fewer than three edges per vertex) walks one bucket per hop
+    // either way, and a hub (an out-degree past 64) empties a whole adjacency
+    // block into one bucket; on both the fine delta only multiplies buckets by
+    // the weight span, which the overflow scan then pays for quadratically. A
+    // pool pays a barrier round trip per bucket, where the same cut multiplies
+    // the rounds, so its delta is left alone too.
+    if (parts <= 1u && g->max_out_deg <= 64u &&
+        (uint64_t)e >= 3ull * (uint64_t)v &&
+        (params == NULL || params->delta <= 0.0f) && g->typ_weight > 0.0f &&
+        g->typ_weight < delta) {
+        delta = g->typ_weight;
+        if (delta < 1e-6f) {
+            delta = 1e-6f;
+        }
     }
 
     sssp_ctx ctx;
