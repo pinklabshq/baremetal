@@ -73,6 +73,7 @@ __attribute__((visibility("hidden"))) bm_status bm_cpu_ot_sw_slice_f32(
 #define OT_LOG2E 1.442695040888963407359924681001892137
 #define OT_AUC_SWEEPS_PER_CB 64u
 #define OT_AUC_ENCODE_SWEEPS 128u
+#define OT_SK_SEG_MAX 512u
 
 static void set_msg(char *msg, size_t sz, const char *text)
 {
@@ -4780,12 +4781,16 @@ static uint32_t choose_dense_col_chunks(uint32_t n, uint32_t c_count)
     return want;
 }
 
-static bm_status encode_dense_sinkhorn_core(
+// Encodes iterations [it_begin, it_end) of dense Sinkhorn into one command
+// buffer, plus the state init when do_init is set and the plan/summary when
+// do_finish is set, so a caller can spread one solve over several buffers.
+static bm_status encode_dense_sinkhorn_range(
     bm_gpu_ot *ctx, id<MTLCommandBuffer> cb, BmOtScratch *sc, uint32_t n,
     uint32_t m, id<MTLBuffer> cb_mat, size_t c_off, id<MTLBuffer> ab,
     size_t a_off, id<MTLBuffer> bb, size_t b_off, id<MTLBuffer> fb,
     size_t f_off, id<MTLBuffer> gb, size_t g_off, id<MTLBuffer> pb,
     size_t p_off, id<MTLBuffer> sum_b, size_t sum_off, int compute_summary,
+    uint32_t it_begin, uint32_t it_end, int do_init, int do_finish,
     const ot_gpu_sk_cfg *cfg)
 {
     ot_gpu_cache *c = ctx->cache;
@@ -4825,7 +4830,7 @@ static bm_status encode_dense_sinkhorn_core(
         return BM_ERR_METAL;
     }
 
-    {
+    if (do_init != 0) {
         uint32_t info[4] = {n, m, 1u, (cfg->rho == 0.0f) ? 1u : 0u};
         [enc setComputePipelineState:c->sk_init];
         [enc setBuffer:ab offset:a_off atIndex:0];
@@ -4841,7 +4846,7 @@ static bm_status encode_dense_sinkhorn_core(
     }
 
     const int fixed = (cfg->flags & BM_OT_SINKHORN_FIXED_ITERS) != 0u;
-    for (uint32_t it = 0u; it < cfg->max_iters; it++) {
+    for (uint32_t it = it_begin; it < it_end; it++) {
         const float eps_t = gpu_eps_at_iter(cfg, it);
         const float tau_t = gpu_tau_for_eps(cfg->rho, eps_t);
         const float inv_eps_l2 = (float)(OT_LOG2E / (double)eps_t);
@@ -4957,7 +4962,7 @@ static bm_status encode_dense_sinkhorn_core(
         }
     }
 
-    if (need_plan != 0u) {
+    if (do_finish != 0 && need_plan != 0u) {
         const float inv_eps_l2 = (float)(OT_LOG2E / (double)cfg->eps);
         gpu_ot_dense_p dp = {.r_start = 0u,
                              .r_count = n,
@@ -5010,6 +5015,20 @@ static bm_status encode_dense_sinkhorn_core(
 
     [enc endEncoding];
     return BM_OK;
+}
+
+static bm_status encode_dense_sinkhorn_core(
+    bm_gpu_ot *ctx, id<MTLCommandBuffer> cb, BmOtScratch *sc, uint32_t n,
+    uint32_t m, id<MTLBuffer> cb_mat, size_t c_off, id<MTLBuffer> ab,
+    size_t a_off, id<MTLBuffer> bb, size_t b_off, id<MTLBuffer> fb,
+    size_t f_off, id<MTLBuffer> gb, size_t g_off, id<MTLBuffer> pb,
+    size_t p_off, id<MTLBuffer> sum_b, size_t sum_off, int compute_summary,
+    const ot_gpu_sk_cfg *cfg)
+{
+    return encode_dense_sinkhorn_range(
+        ctx, cb, sc, n, m, cb_mat, c_off, ab, a_off, bb, b_off, fb, f_off, gb,
+        g_off, pb, p_off, sum_b, sum_off, compute_summary, 0u, cfg->max_iters,
+        1, 1, cfg);
 }
 
 static bm_status encode_barycentric_core(
@@ -6574,10 +6593,12 @@ bm_status bm_gpu_ot_sinkhorn_dense_f32(bm_gpu_ot *ctx, uint32_t n, uint32_t m,
     }
 
     const uint64_t work = (uint64_t)n * (uint64_t)m;
-    // Dense Sinkhorn is pure DRAM-bandwidth bound, so AUTO keeps large problems
-    // on single-CB GPU (zero inter-iteration host sync).
+    // The GPU engine pays a fixed command-buffer round trip and ~6 us per
+    // iteration no matter how small the matrix, while the CPU engine's cost per
+    // iteration grows with n*m and is 14-30x cheaper below ~256x256 cells. AUTO
+    // keeps the CPU engine up to 131072 cells (362 per side) and the GPU above.
     const bm_ot_mode eff =
-        resolve_mode(ctx->mode, any_priv, work, 16384ull, UINT64_MAX);
+        resolve_mode(ctx->mode, any_priv, work, 131072ull, UINT64_MAX);
 
     if (eff == BM_OT_CPU) {
         return bm_cpu_ot_sinkhorn_dense_f32(
@@ -6892,28 +6913,74 @@ bm_status bm_gpu_ot_sinkhorn_dense_f32(bm_gpu_ot *ctx, uint32_t n, uint32_t m,
         pthread_mutex_unlock(&ctx->lock);
     }
 
-    // Pure GPU Single-CB Dense Sinkhorn
+    // Pure GPU Dense Sinkhorn, one command buffer per segment of iterations, so
+    // the host can read the divergence check back and stop encoding the rest of
+    // max_iters once the solve has converged. The kernels are no-ops past
+    // convergence, so the potentials, the cost and the reported iteration count
+    // stay the same as encoding every iteration.
     pthread_mutex_lock(&ctx->lock);
-    id<MTLCommandBuffer> cb = [ctx->queue commandBuffer];
-    if (cb == nil) {
-        pthread_mutex_unlock(&ctx->lock);
-        return BM_ERR_METAL;
-    }
     const int need_sum =
         (info != NULL) || ((cfg.flags & BM_OT_SINKHORN_COMPUTE_COST) != 0u);
-    st = encode_dense_sinkhorn_core(ctx, cb, ctx->sync_scratch, n, m, cm, 0u,
-                                    ab, 0u, bb, 0u, fb, 0u, gb, 0u, pb, 0u, nil,
-                                    0u, need_sum, &cfg);
-    if (st != BM_OK) {
-        pthread_mutex_unlock(&ctx->lock);
-        return st;
-    }
+    const int fixed = (cfg.flags & BM_OT_SINKHORN_FIXED_ITERS) != 0u;
+    const uint32_t chk = (cfg.check_every > 0u) ? cfg.check_every : 1u;
     double gpu_ns = 0.0;
-    st = commit_and_wait_locked(ctx, cb, info != NULL,
-                                info != NULL ? &gpu_ns : NULL);
-    if (st != BM_OK) {
-        pthread_mutex_unlock(&ctx->lock);
-        return st;
+    uint32_t it_begin = 0u;
+    uint32_t seg = fixed ? cfg.max_iters : chk;
+    int finished = 0;
+    while (it_begin < cfg.max_iters) {
+        uint32_t it_end = it_begin + seg;
+        if (it_end < it_begin || it_end > cfg.max_iters) it_end = cfg.max_iters;
+        const int last = (it_end == cfg.max_iters) ? 1 : 0;
+        id<MTLCommandBuffer> cb = [ctx->queue commandBuffer];
+        if (cb == nil) {
+            pthread_mutex_unlock(&ctx->lock);
+            return BM_ERR_METAL;
+        }
+        st = encode_dense_sinkhorn_range(
+            ctx, cb, ctx->sync_scratch, n, m, cm, 0u, ab, 0u, bb, 0u, fb, 0u,
+            gb, 0u, pb, 0u, nil, 0u, need_sum, it_begin, it_end,
+            (it_begin == 0u) ? 1 : 0, last, &cfg);
+        if (st != BM_OK) {
+            pthread_mutex_unlock(&ctx->lock);
+            return st;
+        }
+        st = commit_and_wait_locked(ctx, cb, info != NULL,
+                                    info != NULL ? &gpu_ns : NULL);
+        if (st != BM_OK) {
+            pthread_mutex_unlock(&ctx->lock);
+            return st;
+        }
+        finished = last;
+        it_begin = it_end;
+        if (last) break;
+        if (((const gpu_ot_sk_state *)ctx->sync_scratch->_sh[OSC_SH_STATE]
+                 .contents)
+                ->converged != 0u) {
+            break;
+        }
+        seg *= 2u;
+        if (seg > OT_SK_SEG_MAX) seg = OT_SK_SEG_MAX;
+    }
+    if (!finished) {
+        // Converged inside a segment: the plan and the summary still have to run.
+        id<MTLCommandBuffer> cb = [ctx->queue commandBuffer];
+        if (cb == nil) {
+            pthread_mutex_unlock(&ctx->lock);
+            return BM_ERR_METAL;
+        }
+        st = encode_dense_sinkhorn_range(
+            ctx, cb, ctx->sync_scratch, n, m, cm, 0u, ab, 0u, bb, 0u, fb, 0u,
+            gb, 0u, pb, 0u, nil, 0u, need_sum, it_begin, it_begin, 0, 1, &cfg);
+        if (st != BM_OK) {
+            pthread_mutex_unlock(&ctx->lock);
+            return st;
+        }
+        st = commit_and_wait_locked(ctx, cb, info != NULL,
+                                    info != NULL ? &gpu_ns : NULL);
+        if (st != BM_OK) {
+            pthread_mutex_unlock(&ctx->lock);
+            return st;
+        }
     }
     const gpu_ot_sk_state *hst_chk =
         (const gpu_ot_sk_state *)ctx->sync_scratch->_sh[OSC_SH_STATE].contents;
