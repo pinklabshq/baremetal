@@ -1902,6 +1902,61 @@ static void test_hw_lap_tie_shapes(id<MTLDevice> dev, id<MTLCommandQueue> q)
 }
 
 // ---------------------------------------------------------------------------
+// AUTO must pick the measured LAP winner: the GPU runs one threadgroup per
+// instance, so it pays off at high batch rather than at large n.
+// ---------------------------------------------------------------------------
+
+static void test_hw_lap_auto_route(id<MTLDevice> dev, id<MTLCommandQueue> q)
+{
+    bm_gpu_comb *ca = create_ctx(dev, q, BM_COMB_AUTO, "lap AUTO");
+    if (!ca) return;
+    // n, batch, expect the CPU. Measured on this device: at batch 1 the CPU
+    // wins by 1.2x-2.0x at every n; from batch*n = 16384 up the GPU wins, by
+    // 1.8x at 256x128 and 2.7x at 512x64.
+    const uint32_t cases[5][2] = {{256u, 1u}, {1024u, 1u}, {2048u, 1u},
+                                  {256u, 128u}, {512u, 64u}};
+    const int expect_cpu[5] = {1, 1, 1, 0, 0};
+    rng64 rng = {90210ull};
+    for (int c = 0; c < 5; c++) {
+        const uint32_t n = cases[c][0], B = cases[c][1];
+        const size_t nn = (size_t)n * n;
+        float *C = (float *)malloc((size_t)B * nn * 4u);
+        for (size_t k = 0u; k < (size_t)B * nn; k++) C[k] = (float)rng_u01(&rng);
+        id<MTLBuffer> bC = make_shared(dev, C, (size_t)B * nn * 4u);
+        id<MTLBuffer> ba = make_shared(dev, NULL, (size_t)B * n * 4u);
+        id<MTLBuffer> bu = make_shared(dev, NULL, (size_t)B * n * 4u);
+        id<MTLBuffer> bv = make_shared(dev, NULL, (size_t)B * n * 4u);
+        id<MTLBuffer> bt = make_shared(dev, NULL, (size_t)B * 4u);
+        bm_comb_lap_desc d = {.n = n, .batch = B};
+        bm_comb_info info;
+        memset(&info, 0, sizeof info);
+        CHECK_OK(bm_gpu_comb_lap_f32(ca, &d, (__bridge void *)bC,
+                                     (__bridge void *)ba, (__bridge void *)bu,
+                                     (__bridge void *)bv, (__bridge void *)bt, NULL,
+                                     &info),
+                 "AUTO LAP route");
+        if (expect_cpu[c]) {
+            CHECK(info.cpu_items == (uint64_t)B && info.gpu_items == 0ull,
+                  "AUTO sent LAP N=%u batch=%u, a CPU-winning row, to the GPU "
+                  "(cpu_items=%llu gpu_items=%llu)",
+                  n, B, (unsigned long long)info.cpu_items,
+                  (unsigned long long)info.gpu_items);
+        } else {
+            CHECK(info.gpu_items == (uint64_t)B && info.cpu_items == 0ull,
+                  "AUTO kept LAP N=%u batch=%u, a GPU-winning row, on the CPU "
+                  "(cpu_items=%llu gpu_items=%llu)",
+                  n, B, (unsigned long long)info.cpu_items,
+                  (unsigned long long)info.gpu_items);
+        }
+        audit_lap_outputs(n, B, C, (const uint32_t *)ba.contents,
+                          (const float *)bu.contents, (const float *)bv.contents,
+                          (const float *)bt.contents, 5e-4, "AUTO LAP");
+        free(C);
+    }
+    bm_gpu_comb_free(ca);
+}
+
+// ---------------------------------------------------------------------------
 // Extreme scale 1e-35f & 1e35f GPU + summary tests
 // ---------------------------------------------------------------------------
 
@@ -3043,6 +3098,7 @@ int main(int argc, char **argv)
             }
             test_hw_all_ops(dev, q);
             test_hw_lap_tie_shapes(dev, q);
+            test_hw_lap_auto_route(dev, q);
             test_hw_extreme_scales(dev, q);
             test_hw_private_matrix(dev, q);
             test_hw_sat_auto_route(dev, q);

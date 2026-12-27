@@ -7713,8 +7713,16 @@ bm_status bm_gpu_comb_lap_f32(bm_gpu_comb *ctx, const bm_comb_lap_desc *desc,
         const uint64_t work = (uint64_t)desc->batch * desc->n * desc->n * desc->n;
         const uint32_t nt = resolve_threads(params, work);
         bm_comb_mode eff = ctx->mode;
+        // One threadgroup per instance, so the GPU's LAP win scales with batch,
+        // not with the per-instance n^3: measured, the two engines cross where
+        // batch * n reaches 8192 below n = 512 and 16384 above it, because the
+        // small matrices are the ones a batch of threadgroups finishes fastest.
+        const uint64_t span = (uint64_t)desc->batch * (uint64_t)desc->n;
+        const uint64_t span_need = desc->n >= 512u ? 16384ull : 8192ull;
+        const int gpu_wins = desc->n >= 32u && desc->batch >= 24u &&
+                             span >= span_need;
         if (eff == BM_COMB_AUTO) {
-            eff = (!has_priv && work < 1000000ull) ? BM_COMB_CPU : BM_COMB_GPU;
+            eff = (!has_priv && gpu_wins) ? BM_COMB_GPU : BM_COMB_CPU;
         }
         const uint64_t step =
             lcm_u64(cacheline_step_u64((uint64_t)desc->n * 4ull), 32ull);
