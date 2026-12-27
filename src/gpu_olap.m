@@ -5432,6 +5432,71 @@ bm_status bm_gpu_olap_filter_agg_encode(
 // Blocking Execution APIs (AUTO / GPU / CPU / HETERO + Strict Private Matrix)
 // ---------------------------------------------------------------------------
 
+// AUTO cannot see the key distribution from the descriptor, but the group-agg
+// ranking turns on it: one hot key serialises the CPU's dense histogram while
+// the GPU's per-threadgroup table spreads it, and the same hot key makes the
+// GPU's hash path degenerate once the group table is a large fraction of the
+// input. Read a fixed-stride sample of the keys (a few microseconds, at most
+// 256 cache lines) to tell a hot key from a balanced one. The sample only
+// steers the route; every engine still produces its own exact output.
+#define OLAP_ROUTE_SAMPLE 256u
+
+// One key holding at least a third of the sampled rows: the CPU dense
+// histogram then serialises on that counter (0.31 ms -> 0.87 ms at 1M rows,
+// G=16) while the GPU keeps per-threadgroup partials. Writes that key to
+// key_out when the caller wants to compare it across two arrays.
+static int olap_keys_one_hot_key(const uint32_t *k, uint32_t n,
+                                 uint32_t *key_out)
+{
+    if (k == NULL || n == 0u) return 0;
+    uint32_t stride = n / OLAP_ROUTE_SAMPLE;
+    if (stride == 0u) stride = 1u;
+    uint32_t cand = 0u, bal = 0u, seen = 0u;
+    for (uint32_t i = 0u; i < OLAP_ROUTE_SAMPLE; i++) {
+        uint32_t x = i * stride;
+        if (x >= n) break;
+        seen++;
+        if (bal == 0u) {
+            cand = k[x];
+            bal = 1u;
+        } else if (k[x] == cand) {
+            bal++;
+        } else {
+            bal--;
+        }
+    }
+    if (bal == 0u || seen == 0u) return 0;
+    uint32_t hits = 0u;
+    for (uint32_t i = 0u; i < OLAP_ROUTE_SAMPLE; i++) {
+        uint32_t x = i * stride;
+        if (x >= n) break;
+        if (k[x] == cand) hits++;
+    }
+    if ((uint64_t)hits * 3ull < (uint64_t)seen) return 0;
+    if (key_out != NULL) *key_out = cand;
+    return 1;
+}
+
+static int olap_keys_one_hot(const uint32_t *k, uint32_t n)
+{
+    return olap_keys_one_hot_key(k, n, NULL);
+}
+
+// A hash join where both sides are one dominant key: every probe row matches a
+// duplicate chain as long as the build side, so the cost is emitting the output
+// (capped by out_cap), not the probe lookup. 65536 x 65536 on one key with
+// out_cap 4M pairs takes 298.6 ms on the CPU and 90.8 ms on the GPU.
+#define OLAP_JOIN_HOT_MIN_OUT (1u << 20)
+
+static int olap_join_both_hot(const uint32_t *bk, uint32_t nb,
+                              const uint32_t *pk, uint32_t np)
+{
+    uint32_t kb = 0u, kp = 0u;
+    if (!olap_keys_one_hot_key(bk, nb, &kb)) return 0;
+    if (!olap_keys_one_hot_key(pk, np, &kp)) return 0;
+    return kb == kp;
+}
+
 static bm_status filter_blocking_common(
     bm_gpu_olap *eng, int is_f32, const void *desc_ptr, uint32_t n,
     uint32_t has_col2, uint32_t has_mask, const gpu_filter_params *fp_full,
@@ -5877,7 +5942,28 @@ bm_status bm_gpu_olap_group_agg(bm_gpu_olap *eng,
         } else if (desc->n < 262144u) {
             run_mode = BM_OLAP_CPU;
         } else {
-            run_mode = BM_OLAP_HETERO;
+            // HETERO runs both engines, so it cannot beat the engine the data
+            // favours; route to that engine where the work shape makes the
+            // ranking one-sided, and leave HETERO everywhere else.
+            uint32_t G = desc->num_groups;
+            const uint32_t *ks = (const uint32_t *)kb.contents;
+            int one_hot = olap_keys_one_hot(ks, desc->n);
+            if (one_hot && G >= 262144u) {
+                // A hot key with a group table as large as the input: the GPU's
+                // hash path degenerates (46 ms at 4M rows, 184 ms at 16.7M
+                // against the CPU's 12 ms and 40 ms) because every row lands in
+                // one slot of a table it still has to write out.
+                run_mode = BM_OLAP_CPU;
+            } else if (G == 1u && desc->n >= 16777216u) {
+                // One group for every row: the split's extra passes stop paying
+                // off once the GPU's fixed cost is amortised (16.7M rows: 2.53
+                // ms on the GPU against the split's 3.56 and the CPU's 7.10).
+                // Below that the split is the faster engine - 1.5x at 4M (1.52
+                // against the GPU's 2.19) - so the gate sits at 16M, not 2M.
+                run_mode = BM_OLAP_GPU;
+            } else {
+                run_mode = BM_OLAP_HETERO;
+            }
         }
     }
 
@@ -6272,7 +6358,24 @@ bm_status bm_gpu_olap_hash_join(bm_gpu_olap *eng, const bm_olap_join_desc *desc,
         if (any_priv) {
             run_mode = BM_OLAP_GPU;
         } else if (desc->n_probe < 262144u) {
-            run_mode = BM_OLAP_CPU;
+            // Below 262144 probe rows neither engine leads consistently on
+            // ordinary keys, so they stay on the CPU. The exception is an INNER
+            // join with one dominant key on both sides and an output buffer
+            // large enough to be filled: every probe row then matches a
+            // duplicate chain as long as the build side, so the cost is the
+            // parallel emit of the output rather than the lookup (65536 x
+            // 65536 on one key, out_cap 4M pairs: 298.6 ms on the CPU against
+            // 90.8 ms). SEMI and ANTI emit one index per probe row and stay on
+            // the CPU, where the same keys cost 0.203 ms against the GPU's
+            // 0.708.
+            run_mode = (desc->kind == BM_OLAP_JOIN_INNER &&
+                        desc->out_cap >= OLAP_JOIN_HOT_MIN_OUT &&
+                        olap_join_both_hot((const uint32_t *)bb.contents,
+                                           desc->n_build,
+                                           (const uint32_t *)pb.contents,
+                                           desc->n_probe))
+                           ? BM_OLAP_GPU
+                           : BM_OLAP_CPU;
         } else {
             run_mode = BM_OLAP_HETERO;
         }

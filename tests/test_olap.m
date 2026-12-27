@@ -1659,6 +1659,118 @@ static void *gpu_tsan_worker(void *varg)
     return NULL;
 }
 
+// AUTO routes group-agg and hash-join by data shape. The route is not readable
+// as a value, but gpu_ns_out is: it stays 0.0 on a pure CPU run and is non-zero
+// once a command buffer has completed, so "did AUTO stay off the GPU" is an
+// exact assertion rather than a timing comparison that ambient load can flip.
+static void test_hw_auto_route(id<MTLDevice> dev, id<MTLCommandQueue> q)
+{
+    bm_gpu_olap *eng_auto = NULL;
+    CHECK(bm_gpu_olap_create((__bridge void *)dev, (__bridge void *)q,
+                             BM_OLAP_AUTO, &eng_auto, NULL, 0u) == BM_OK,
+          "route auto");
+    if (!eng_auto) return;
+
+    // 1. A 65536-probe unique INNER join: the CPU band ends at 262144 probe
+    //    rows, so AUTO must not touch the GPU. The previous cut sent this exact
+    //    call to the GPU.
+    {
+        const uint32_t np = 65536u;
+        id<MTLBuffer> bb = new_shared(dev, (size_t)np * 4u);
+        id<MTLBuffer> pb = new_shared(dev, (size_t)np * 4u);
+        id<MTLBuffer> ob = new_shared(dev, (size_t)np * 4u);
+        id<MTLBuffer> op = new_shared(dev, (size_t)np * 4u);
+        for (uint32_t i = 0u; i < np; i++) {
+            ((uint32_t *)bb.contents)[i] = i;
+            ((uint32_t *)pb.contents)[i] = i;
+        }
+        bm_olap_join_desc dj = {np, np, np, BM_OLAP_JOIN_INNER};
+        uint64_t cnt = 0ull;
+        double gpu_ns = -1.0;
+        CHECK(bm_gpu_olap_hash_join(eng_auto, &dj, (__bridge void *)bb,
+                                    (__bridge void *)pb, (__bridge void *)ob,
+                                    (__bridge void *)op, &cnt,
+                                    &gpu_ns) == BM_OK && cnt == np,
+              "route join cpu band");
+        CHECK(gpu_ns == 0.0,
+              "auto 64k-probe join stays on the cpu (gpu_ns %.0f)", gpu_ns);
+    }
+
+    // 2. One key on both sides with a 4M-pair output buffer: emitting the
+    //    duplicate chain serially costs the CPU 290.5 ms against the GPU's
+    //    94.4 ms, so AUTO takes the GPU even inside the CPU band.
+    {
+        const uint32_t np = 65536u, cap = 4194304u;
+        id<MTLBuffer> bb = new_shared(dev, (size_t)np * 4u);
+        id<MTLBuffer> pb = new_shared(dev, (size_t)np * 4u);
+        id<MTLBuffer> ob = new_shared(dev, (size_t)cap * 4u);
+        id<MTLBuffer> op = new_shared(dev, (size_t)cap * 4u);
+        for (uint32_t i = 0u; i < np; i++) {
+            ((uint32_t *)bb.contents)[i] = 0u;
+            ((uint32_t *)pb.contents)[i] = 0u;
+        }
+        bm_olap_join_desc dj = {np, np, cap, BM_OLAP_JOIN_INNER};
+        uint64_t cnt = 0ull;
+        double gpu_ns = -1.0;
+        const bm_status st = bm_gpu_olap_hash_join(
+            eng_auto, &dj, (__bridge void *)bb, (__bridge void *)pb,
+            (__bridge void *)ob, (__bridge void *)op, &cnt, &gpu_ns);
+        CHECK(st == BM_ERR_RANGE && cnt == (uint64_t)np * (uint64_t)np,
+              "route join one key both sides");
+        CHECK(gpu_ns > 0.0,
+              "auto join with one key on both sides takes the gpu");
+    }
+
+    // 3. Group-agg below 262144 rows stays on the CPU. 4. One hot key into a
+    //    262144-group dense table stays on the CPU, where the GPU hash path
+    //    degenerates and AUTO used to route HETERO. 5. The same key into eight
+    //    groups is not one-sided, so AUTO keeps HETERO and the GPU runs.
+    {
+        const uint32_t n = 1048576u, G = 262144u;
+        id<MTLBuffer> kb = new_shared(dev, (size_t)n * 4u);
+        id<MTLBuffer> vb = new_shared(dev, (size_t)n * 4u);
+        id<MTLBuffer> oc = new_shared(dev, (size_t)G * 8u);
+        id<MTLBuffer> os = new_shared(dev, (size_t)G * 8u);
+        for (uint32_t i = 0u; i < n; i++) {
+            ((uint32_t *)kb.contents)[i] = 0u;
+            ((float *)vb.contents)[i] = 1.0f;
+        }
+        bm_olap_group_desc dg = {65536u, 16u, BM_OLAP_GROUP_DENSE, BM_OLAP_F32};
+        double gpu_ns = -1.0;
+        uint32_t ng = 0u;
+        CHECK(bm_gpu_olap_group_agg(eng_auto, &dg, (__bridge void *)kb,
+                                    (__bridge void *)vb, NULL,
+                                    (__bridge void *)oc, (__bridge void *)os,
+                                    NULL, NULL, &ng, &gpu_ns) == BM_OK,
+              "route group cpu band");
+        CHECK(gpu_ns == 0.0,
+              "auto 64k-row group-agg stays on the cpu (gpu_ns %.0f)", gpu_ns);
+
+        dg.n = n;
+        dg.num_groups = G;
+        gpu_ns = -1.0;
+        CHECK(bm_gpu_olap_group_agg(eng_auto, &dg, (__bridge void *)kb,
+                                    (__bridge void *)vb, NULL,
+                                    (__bridge void *)oc, (__bridge void *)os,
+                                    NULL, NULL, &ng, &gpu_ns) == BM_OK,
+              "route group one hot");
+        CHECK(gpu_ns == 0.0,
+              "auto one-hot 262144-group agg stays off the gpu (gpu_ns %.0f)",
+              gpu_ns);
+
+        dg.num_groups = 8u;
+        gpu_ns = -1.0;
+        CHECK(bm_gpu_olap_group_agg(eng_auto, &dg, (__bridge void *)kb,
+                                    (__bridge void *)vb, NULL,
+                                    (__bridge void *)oc, (__bridge void *)os,
+                                    NULL, NULL, &ng, &gpu_ns) == BM_OK,
+              "route group hetero");
+        CHECK(gpu_ns > 0.0, "auto one-hot 8-group agg runs the gpu");
+    }
+
+    bm_gpu_olap_free(eng_auto);
+}
+
 static void test_hw_concurrency(id<MTLDevice> dev, id<MTLCommandQueue> q)
 {
     bm_gpu_olap *eng_gpu = NULL, *eng_het = NULL;
@@ -1706,6 +1818,7 @@ int main(int argc, char **argv)
             test_hw_filter_and_hetero(dev, q);
             test_hw_group_agg(dev, q);
             test_hw_hash_join(dev, q);
+            test_hw_auto_route(dev, q);
             test_hw_filter_agg(dev, q);
             test_hw_encode_canaries_and_chaining(dev, q);
             test_hw_private_matrix(dev, q);
