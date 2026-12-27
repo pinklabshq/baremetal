@@ -5791,14 +5791,28 @@ bm_status bm_gpu_wavelet_cs_mri_f32_encode(
 
 static bm_wavelet_mode resolve_exec_mode(bm_wavelet_mode req, int any_priv,
                                          size_t total_bytes, uint32_t batch,
-                                         int allow_hetero_b1)
+                                         int allow_hetero_b1, uint32_t dims)
 {
     if (req == BM_WAVELET_GPU) return BM_WAVELET_GPU;
     if (req == BM_WAVELET_CPU) return BM_WAVELET_CPU;
     if (req == BM_WAVELET_HETERO) return BM_WAVELET_HETERO;
     // AUTO: never send private buffers to CPU!
     if (any_priv) return BM_WAVELET_GPU;
-    if (total_bytes < (512u << 10)) return BM_WAVELET_CPU;
+    // The transform is a chain of cheap per-level passes, so a GPU call pays
+    // one dispatch per level (about 36 us each) while the CPU engine already
+    // reaches memory-bound throughput on ten threads. A 1-D transform crosses
+    // over between 1 MiB (CPU 2.3x ahead: 0.175 ms against 0.410) and 4 MiB
+    // (GPU 1.6x ahead: 0.823 against 1.341), so its cut sits at 2 MiB. The
+    // 2-D and 3-D cuts stay at the old 512 KiB: those passes issue two to three
+    // pool runs per level, and the CPU engine's cost then follows the pool's
+    // wake latency rather than its own throughput (a 4 MiB 2-D plane costs
+    // 0.18 ms while the pool is idle and 3.85 ms at load 23, against 0.6 ms on
+    // the GPU), so they cannot be routed by size alone.
+    const size_t cpu_max = dims == 1u ? (2u << 20) : (512u << 10);
+    if (total_bytes < cpu_max) return BM_WAVELET_CPU;
+    // A HETERO split hands the CPU engine a share of the batch, so it inherits
+    // the pool's wake cost: at 256 MiB it costs 8.2 ms on an idle pool (GPU
+    // 8.3) and 10.3 ms at load 23 (GPU 8.5). Left where it was.
     if ((batch >= 2u || allow_hetero_b1) && total_bytes >= (8u << 20)) {
         return BM_WAVELET_HETERO;
     }
@@ -5830,7 +5844,7 @@ static bm_status sync_1d(bm_gpu_wavelet *ctx, const bm_wavelet_1d_desc *desc,
             return BM_ERR_ARG;
         }
         const bm_wavelet_mode eff =
-            resolve_exec_mode(ctx->mode, any_priv, bytes, desc->batch, 0);
+            resolve_exec_mode(ctx->mode, any_priv, bytes, desc->batch, 0, 1u);
         const uint32_t threads = params != NULL ? params->threads : 0u;
         if (eff == BM_WAVELET_CPU) {
             return bm_cpu_wavelet_1d_range_f32(
@@ -5994,7 +6008,7 @@ static bm_status sync_2d(bm_gpu_wavelet *ctx, const bm_wavelet_2d_desc *desc,
             return BM_ERR_ARG;
         }
         const bm_wavelet_mode eff =
-            resolve_exec_mode(ctx->mode, any_priv, bytes, desc->batch, 0);
+            resolve_exec_mode(ctx->mode, any_priv, bytes, desc->batch, 0, 2u);
         const uint32_t threads = params != NULL ? params->threads : 0u;
         if (eff == BM_WAVELET_CPU) {
             return bm_cpu_wavelet_2d_range_f32(
@@ -6168,7 +6182,7 @@ static bm_status sync_3d(bm_gpu_wavelet *ctx, const bm_wavelet_3d_desc *desc,
             return BM_ERR_ARG;
         }
         const bm_wavelet_mode eff =
-            resolve_exec_mode(ctx->mode, any_priv, bytes, desc->batch, 1);
+            resolve_exec_mode(ctx->mode, any_priv, bytes, desc->batch, 1, 3u);
         const uint32_t threads = params != NULL ? params->threads : 0u;
         if (eff == BM_WAVELET_CPU) {
             return bm_cpu_wavelet_3d_batch_range_f32(
@@ -6593,7 +6607,7 @@ bm_status bm_gpu_wavelet_denoise_2d_f32(bm_gpu_wavelet *ctx,
             return BM_ERR_ARG;
         }
         const bm_wavelet_mode eff =
-            resolve_exec_mode(ctx->mode, any_priv, bytes, desc->batch, 0);
+            resolve_exec_mode(ctx->mode, any_priv, bytes, desc->batch, 0, 2u);
         const uint32_t threads = params != NULL ? params->threads : 0u;
         if (eff == BM_WAVELET_CPU) {
             return bm_cpu_wavelet_denoise_2d_f32(
@@ -6785,7 +6799,7 @@ bm_status bm_gpu_wavelet_cs_mri_f32(bm_gpu_wavelet *ctx,
             }
         }
         const bm_wavelet_mode eff =
-            resolve_exec_mode(ctx->mode, any_priv, cplx_bytes, desc->batch, 0);
+            resolve_exec_mode(ctx->mode, any_priv, cplx_bytes, desc->batch, 0, 2u);
         const uint32_t threads = params != NULL ? params->threads : 0u;
         if (eff == BM_WAVELET_CPU) {
             return bm_cpu_wavelet_cs_mri_f32(
