@@ -2060,6 +2060,11 @@ typedef struct sssp_ctx {
 
     uint32_t *frontier;
     uint32_t f_size;
+    // Set by the combine thread: the current bucket is not backed by a shared
+    // bin, so the frontier has to be filled from the per-thread same_bin lists
+    // before the next round. Decided there because the fan-in writes the very
+    // count a worker would otherwise test.
+    int need_copy;
     sssp_vec shared_bins[GRAPH_SSSP_ROLLING_BINS];
     sssp_vec shared_overflow;
     uint64_t cur_bin;
@@ -2087,6 +2092,7 @@ static void sssp_combine_init(void *arg)
     c->dist[c->source] = 0.0f;
     c->frontier[0] = c->source;
     c->f_size = 1u;
+    c->need_copy = 0;
     c->cur_bin = 0ull;
     c->iters = 0u;
     c->done = (c->g->out_deg[c->source] == 0u) ? 1 : 0;
@@ -2097,6 +2103,7 @@ static void sssp_combine_step(void *arg)
 {
     sssp_ctx *c = (sssp_ctx *)arg;
     c->iters++;
+    c->need_copy = 0;
     for (uint32_t t = 0u; t < c->parts; t++) {
         if (c->tls[t].oom) {
             c->oom = 1;
@@ -2116,9 +2123,14 @@ static void sssp_combine_step(void *arg)
         same_tot += c->tls[t].same_bin.count;
     }
     if (same_tot > 0u) {
-        // Resize frontier if duplicates pushed same_tot past v? Wait: with
-        // deduplication or dynamic realloc of frontier we stay 100% safe!
+        // With duplicates pushed the frontier is not resized; a count past v
+        // goes through shared_bins instead, which is bounded by the bucket.
         c->f_size = same_tot;
+        c->need_copy =
+            (c->shared_bins[c->cur_bin & (GRAPH_SSSP_ROLLING_BINS - 1u)].count ==
+             0u)
+                ? 1
+                : 0;
         atomic_store_explicit(&c->claim, 0u, memory_order_relaxed);
         return;
     }
@@ -2435,12 +2447,12 @@ static void sssp_worker(void *arg, uint32_t tid)
             break;
         }
 
-        // If same_bin was non-empty, copy thread-local same_bin into frontier
-        if (c->shared_bins[c->cur_bin & (GRAPH_SSSP_ROLLING_BINS - 1u)].count ==
-            0u) {
-            // Ensure frontier can hold f_size (tid 0 reallocs if needed before
-            // parallel copy — wait: frontier is allocated to max(v, ...) or
-            // copied into shared_bins[cur_slot]!).
+        // If same_bin was non-empty, copy thread-local same_bin into frontier.
+        // need_copy is read from the combine, not recomputed here: the fan-in
+        // below appends to shared_bins[cur_bin & 63], so a worker that tested
+        // that count itself could see tid 0's appends, skip this block and skip
+        // the barrier, leaving the threads on two different rounds.
+        if (c->need_copy != 0) {
             // Copying into shared_bins[cur_slot] via tid 0? Better: if
             // f_size <= v, parallel copy into c->frontier; else tid 0 grows
             // shared_bins[cur_slot].
