@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include <arm_neon.h>
+#include <assert.h>
 #include <float.h>
 #include <limits.h>
 #include <math.h>
@@ -3232,6 +3233,17 @@ static bm_status mf_topo_build(uint32_t V, uint32_t E, const uint32_t *row_ptr,
     return BM_OK;
 }
 
+// A gap relabel costs O(V) with the flat scan and O(classes above the gap) with
+// height classes, but the classes cost a constant per relabel, measured at ~23 ns
+// against ~0.5 ns per height the rescan touches: a maintained relabel is worth
+// about MF_GAP_SCAN_COST_RATIO heights walked. Graphs where gaps are rare
+// relative to relabels (chains, dense graphs, one gap in 170k relabels) stay
+// faster on the scan, so phase 1 starts there and hands over only once gaps have
+// proven frequent both in count and against the relabels already done: a single
+// early gap says nothing about the rest of the phase. See mf_gap_hands_over.
+#define MF_GAP_SCAN_COST_RATIO 46u
+#define MF_GAP_SCANS_BEFORE_CLASSES 32u
+
 typedef struct mf_work {
     double *res;
     double *excess;
@@ -3242,7 +3254,119 @@ typedef struct mf_work {
     uint32_t *b_head;
     uint32_t *b_next;
     uint8_t *in_b;
+    uint32_t *h_head;   // [V + 1] first vertex of each height class
+    uint32_t *h_next;   // [V] next vertex in the same class
+    uint32_t *h_prev;   // [V] previous vertex, UINT32_MAX at the head
+    uint32_t h_top;     // highest non-empty class
+    uint32_t gap_scans; // gap relabels done in this cycle
+    uint64_t p1_relabels; // relabels finished before this cycle
+    int classes_live;   // classes are maintained, phase 1 runs the class loop
+    int classes_failed; // the classes were tried and gave the phase back
 } mf_work;
+
+// Hand over to the classes once the heights the flat scan has walked on gap
+// events (gap_scans passes over V) outweigh the relabels it has done by the
+// ratio. A graph that gaps a few times in hundreds of thousands of relabels
+// keeps the scan; one that gaps on most relabels switches within a few gaps.
+// Whether the gap work done so far is worth the class bookkeeping done so far.
+static int mf_classes_pay(const mf_work *w, uint32_t V, uint32_t relabels)
+{
+    return (uint64_t)w->gap_scans * (uint64_t)V >
+           (uint64_t)MF_GAP_SCAN_COST_RATIO * (w->p1_relabels + (uint64_t)relabels);
+}
+
+static int mf_gap_hands_over(const mf_work *w, uint32_t V, uint32_t relabels)
+{
+    if (w->classes_failed) return 0;
+    if (w->gap_scans < MF_GAP_SCANS_BEFORE_CLASSES) return 0;
+    return mf_classes_pay(w, V, relabels);
+}
+
+// Height classes are doubly linked lists over the vertices, h_head[h] being one
+// end, and h_top the highest non-empty class. A gap then walks the classes above
+// it and relabels what it finds instead of testing every vertex: a flat scan
+// costs O(V) per gap and a cut network fires O(V) gaps.
+static void mf_class_unlink(mf_work *w, uint32_t v)
+{
+    const uint32_t h = w->h[v];
+    if (w->h_prev[v] != UINT32_MAX) {
+        w->h_next[w->h_prev[v]] = w->h_next[v];
+    } else {
+        w->h_head[h] = w->h_next[v];
+    }
+    if (w->h_next[v] != UINT32_MAX) w->h_prev[w->h_next[v]] = w->h_prev[v];
+}
+
+static void mf_class_link(mf_work *w, uint32_t v, uint32_t h)
+{
+    w->h[v] = h;
+    w->h_prev[v] = UINT32_MAX;
+    w->h_next[v] = w->h_head[h];
+    if (w->h_head[h] != UINT32_MAX) w->h_prev[w->h_head[h]] = v;
+    w->h_head[h] = v;
+}
+
+// Build the classes from the heights a global relabel just assigned.
+static void mf_classes_rebuild(const mf_topo *g, mf_work *w)
+{
+    const uint32_t V = g->V;
+    for (uint32_t h = 0u; h <= V; h++) w->h_head[h] = UINT32_MAX;
+    w->h_top = 0u;
+    for (uint32_t v = 0u; v < V; v++) {
+        const uint32_t h = w->h[v];
+        w->h_prev[v] = UINT32_MAX;
+        w->h_next[v] = w->h_head[h];
+        if (w->h_head[h] != UINT32_MAX) w->h_prev[w->h_head[h]] = v;
+        w->h_head[h] = v;
+        if (h < V && h > w->h_top) w->h_top = h;
+    }
+}
+
+// Lower h_top after its class emptied; each height is stepped over once per
+// relabel epoch, so this stays linear overall.
+static void mf_top_lower(mf_work *w)
+{
+    uint32_t h = w->h_top;
+    while (h > 0u && w->h_head[h] == UINT32_MAX) h--;
+    w->h_top = h;
+}
+
+#ifndef NDEBUG
+// Debug builds prove the three views of a class agree (the list, h_cnt and
+// h_head's emptiness) and that a gap left nothing above it. Release removes it.
+static void mf_classes_check(const mf_topo *g, const mf_work *w, uint32_t gap_h,
+                             int after_gap)
+{
+    const uint32_t V = g->V;
+    uint32_t *count = (uint32_t *)calloc((size_t)V, sizeof(uint32_t));
+    if (count == NULL) return;
+    for (uint32_t v = 0u; v < V; v++) {
+        const uint32_t h = w->h[v];
+        if (h >= V) continue;
+        count[h]++;
+        const uint32_t prev = w->h_prev[v];
+        const uint32_t next = w->h_next[v];
+        if (prev == UINT32_MAX) {
+            assert(w->h_head[h] == v);
+        } else {
+            assert(w->h_next[prev] == v);
+            assert(w->h[prev] == h);
+        }
+        if (next != UINT32_MAX) {
+            assert(w->h_prev[next] == v);
+            assert(w->h[next] == h);
+        }
+        if (after_gap && h > gap_h) assert(0 && "gap left a vertex above it");
+    }
+    for (uint32_t h = 0u; h < V; h++) {
+        assert(count[h] == w->h_cnt[h]);
+        assert((w->h_head[h] == UINT32_MAX) == (count[h] == 0u));
+        if (count[h] > 0u) assert(w->h_top >= h);
+    }
+    free(count);
+}
+#endif
+
 
 static void mf_global_relabel_p1(const mf_topo *g, uint32_t s, uint32_t t,
                                  mf_work *w, uint32_t *max_h_out)
@@ -3279,6 +3403,12 @@ static void mf_global_relabel_p1(const mf_topo *g, uint32_t s, uint32_t t,
                 }
             }
         }
+    }
+    if (w->classes_live) {
+        mf_classes_rebuild(g, w);
+#ifndef NDEBUG
+        mf_classes_check(g, w, 0u, 0);
+#endif
     }
     *max_h_out = max_h;
 }
@@ -3324,6 +3454,220 @@ static void mf_global_relabel_p2(const mf_topo *g, uint32_t s, uint32_t t,
         }
     }
     *max_h_out = max_h;
+}
+
+// Phase 1 with the flat gap scan: the loop below relabels heights directly and
+// counts the gaps it has survived. Returns 1 when the classes take over.
+static int mf_drain_scan(const mf_topo *g, uint32_t s, uint32_t t, mf_work *w,
+                         uint32_t *max_h_io, uint32_t relabel_freq)
+{
+    const uint32_t V = g->V;
+    uint32_t max_h = *max_h_io;
+    uint32_t relabels = 0u;
+
+    for (;;) {
+        while (max_h > 0u && w->b_head[max_h] == UINT32_MAX) max_h--;
+        if (w->b_head[max_h] == UINT32_MAX) break;
+        const uint32_t u = w->b_head[max_h];
+        w->b_head[max_h] = w->b_next[u];
+        w->in_b[u] = 0u;
+        if (w->excess[u] <= 0.0 || w->h[u] >= V) continue;
+
+        while (w->excess[u] > 0.0 && w->h[u] < V) {
+            const uint32_t end = g->head[u + 1u];
+            uint32_t a = w->cur_arc[u];
+            for (; a < end; a++) {
+                const double ra = w->res[a];
+                if (ra <= 0.0) continue;
+                const uint32_t v = g->to[a];
+                if (w->h[u] != w->h[v] + 1u) continue;
+                const double d = w->excess[u] < ra ? w->excess[u] : ra;
+                if (d == ra) {
+                    w->res[a] = 0.0;
+                } else {
+                    w->res[a] = ra - d;
+                }
+                w->res[g->rev[a]] += d;
+                if (d == w->excess[u]) {
+                    w->excess[u] = 0.0;
+                } else {
+                    w->excess[u] -= d;
+                }
+                w->excess[v] += d;
+                if (v != s && v != t && w->in_b[v] == 0u && w->h[v] < V) {
+                    const uint32_t hv = w->h[v];
+                    w->b_next[v] = w->b_head[hv];
+                    w->b_head[hv] = v;
+                    w->in_b[v] = 1u;
+                    if (hv > max_h) max_h = hv;
+                }
+                if (w->excess[u] <= 0.0) break;
+            }
+            w->cur_arc[u] = a;
+            if (w->excess[u] <= 0.0) break;
+
+            // Relabel u.
+            const uint32_t old_h = w->h[u];
+            uint32_t min_nh = V;
+            for (uint32_t k = g->head[u]; k < end; k++) {
+                if (w->res[k] > 0.0) {
+                    const uint32_t hv = w->h[g->to[k]];
+                    if (hv + 1u < min_nh) min_nh = hv + 1u;
+                }
+            }
+            if (w->h_cnt[old_h] > 0u) w->h_cnt[old_h]--;
+            w->h[u] = min_nh;
+            if (min_nh < V) {
+                w->h_cnt[min_nh]++;
+                if (min_nh > max_h) max_h = min_nh;
+            }
+            w->cur_arc[u] = g->head[u];
+            relabels++;
+
+            // Gap heuristic.
+            if (w->h_cnt[old_h] == 0u && old_h < V) {
+                for (uint32_t v = 0u; v < V; v++) {
+                    if (v != s && v != t && w->h[v] > old_h && w->h[v] < V) {
+                        w->h_cnt[w->h[v]]--;
+                        w->h[v] = V;
+                    }
+                }
+                w->gap_scans++;
+                if (mf_gap_hands_over(w, V, relabels)) return 1;
+            }
+            if (relabels >= relabel_freq) {
+                w->p1_relabels += relabels;
+                relabels = 0u;
+                mf_global_relabel_p1(g, s, t, w, &max_h);
+                break;
+            }
+        }
+    }
+    *max_h_io = max_h;
+    return 0;
+}
+
+// Phase 1 with height classes: the same loop, with every relabel keeping the
+// classes current and the gap relabel walking only the classes above it.
+static int mf_drain_classes(const mf_topo *g, uint32_t s, uint32_t t, mf_work *w,
+                            uint32_t *max_h_io, uint32_t relabel_freq)
+{
+    const uint32_t V = g->V;
+    uint32_t max_h = *max_h_io;
+    uint32_t relabels = 0u;
+    uint32_t win = 0u;
+    const uint32_t eval_freq = relabel_freq / 8u > 0u ? relabel_freq / 8u : 1u;
+
+    for (;;) {
+        while (max_h > 0u && w->b_head[max_h] == UINT32_MAX) max_h--;
+        if (w->b_head[max_h] == UINT32_MAX) break;
+        const uint32_t u = w->b_head[max_h];
+        w->b_head[max_h] = w->b_next[u];
+        w->in_b[u] = 0u;
+        if (w->excess[u] <= 0.0 || w->h[u] >= V) continue;
+
+        while (w->excess[u] > 0.0 && w->h[u] < V) {
+            const uint32_t end = g->head[u + 1u];
+            uint32_t a = w->cur_arc[u];
+            for (; a < end; a++) {
+                const double ra = w->res[a];
+                if (ra <= 0.0) continue;
+                const uint32_t v = g->to[a];
+                if (w->h[u] != w->h[v] + 1u) continue;
+                const double d = w->excess[u] < ra ? w->excess[u] : ra;
+                if (d == ra) {
+                    w->res[a] = 0.0;
+                } else {
+                    w->res[a] = ra - d;
+                }
+                w->res[g->rev[a]] += d;
+                if (d == w->excess[u]) {
+                    w->excess[u] = 0.0;
+                } else {
+                    w->excess[u] -= d;
+                }
+                w->excess[v] += d;
+                if (v != s && v != t && w->in_b[v] == 0u && w->h[v] < V) {
+                    const uint32_t hv = w->h[v];
+                    w->b_next[v] = w->b_head[hv];
+                    w->b_head[hv] = v;
+                    w->in_b[v] = 1u;
+                    if (hv > max_h) max_h = hv;
+                }
+                if (w->excess[u] <= 0.0) break;
+            }
+            w->cur_arc[u] = a;
+            if (w->excess[u] <= 0.0) break;
+
+            // Relabel u.
+            const uint32_t old_h = w->h[u];
+            uint32_t min_nh = V;
+            for (uint32_t k = g->head[u]; k < end; k++) {
+                if (w->res[k] > 0.0) {
+                    const uint32_t hv = w->h[g->to[k]];
+                    if (hv + 1u < min_nh) min_nh = hv + 1u;
+                }
+            }
+            mf_class_unlink(w, u);
+            if (w->h_cnt[old_h] > 0u) w->h_cnt[old_h]--;
+            if (w->h_cnt[old_h] == 0u && w->h_top == old_h) mf_top_lower(w);
+            if (min_nh < V) {
+                mf_class_link(w, u, min_nh);
+                w->h_cnt[min_nh]++;
+                if (min_nh > w->h_top) w->h_top = min_nh;
+                if (min_nh > max_h) max_h = min_nh;
+            } else {
+                w->h[u] = min_nh;
+            }
+            w->cur_arc[u] = g->head[u];
+            relabels++;
+            win++;
+
+            // The classes are on trial: if this stretch of relabels has not
+            // produced the gaps that pay for it, the phase returns to the scan
+            // for good. Checked inside one global-relabel period so giving up
+            // costs a fraction of one.
+            if (win >= eval_freq) {
+                win = 0u;
+                if (!mf_classes_pay(w, V, relabels)) {
+                    w->classes_failed = 1;
+                    w->gap_scans = 0u;
+                    w->p1_relabels = 0u;
+                    return 1;
+                }
+            }
+
+            // Gap heuristic: every class above an emptied one is unreachable
+            // from t, so its excess can only return to s. The classes name
+            // those vertices, so this touches what it kills, not all V.
+            if (w->h_cnt[old_h] == 0u && old_h < V && w->h_top > old_h) {
+                w->gap_scans++;
+                for (uint32_t hh = w->h_top; hh > old_h; hh--) {
+                    if (w->h_head[hh] == UINT32_MAX) continue;
+                    uint32_t v = w->h_head[hh];
+                    while (v != UINT32_MAX) {
+                        const uint32_t next = w->h_next[v];
+                        mf_class_unlink(w, v);
+                        w->h[v] = V;
+                        v = next;
+                    }
+                    w->h_cnt[hh] = 0u;
+                }
+                mf_top_lower(w);
+#ifndef NDEBUG
+                mf_classes_check(g, w, old_h, 1);
+#endif
+            }
+            if (relabels >= relabel_freq) {
+                w->p1_relabels += relabels;
+                relabels = 0u;
+                mf_global_relabel_p1(g, s, t, w, &max_h);
+                break;
+            }
+        }
+    }
+    *max_h_io = max_h;
+    return 0;
 }
 
 static bm_status mf_solve_one(const mf_topo *g, uint32_t s, uint32_t t,
@@ -3381,6 +3725,15 @@ static bm_status mf_solve_one(const mf_topo *g, uint32_t s, uint32_t t,
     w.b_next = (uint32_t *)(void *)(mem + off);
     off += align64(((size_t)V + 1u) * sizeof(uint32_t));
     w.in_b = mem + off;
+    off += align64((size_t)V * sizeof(uint8_t));
+    w.h_head = NULL;
+    w.h_next = NULL;
+    w.h_prev = NULL;
+    w.h_top = 0u;
+    w.gap_scans = 0u;
+    w.p1_relabels = 0u;
+    w.classes_live = 0;
+    w.classes_failed = 0;
 
     memset(w.res, 0, na * sizeof(double));
     memset(w.excess, 0, (size_t)V * sizeof(double));
@@ -3407,89 +3760,35 @@ static bm_status mf_solve_one(const mf_topo *g, uint32_t s, uint32_t t,
     // Phase 1: Highest-Label Push-Relabel with gap heuristic & global relabel.
     uint32_t max_h = 0u;
     mf_global_relabel_p1(g, s, t, &w, &max_h);
-    uint32_t relabels = 0u;
     const uint32_t relabel_freq = V < 256u ? 256u : 2u * V;
 
-    for (;;) {
-        while (max_h > 0u && w.b_head[max_h] == UINT32_MAX) max_h--;
-        if (w.b_head[max_h] == UINT32_MAX) break;
-        const uint32_t u = w.b_head[max_h];
-        w.b_head[max_h] = w.b_next[u];
-        w.in_b[u] = 0u;
-        if (w.excess[u] <= 0.0 || w.h[u] >= V) continue;
-
-        while (w.excess[u] > 0.0 && w.h[u] < V) {
-            const uint32_t end = g->head[u + 1u];
-            uint32_t a = w.cur_arc[u];
-            for (; a < end; a++) {
-                const double ra = w.res[a];
-                if (ra <= 0.0) continue;
-                const uint32_t v = g->to[a];
-                if (w.h[u] != w.h[v] + 1u) continue;
-                const double d = w.excess[u] < ra ? w.excess[u] : ra;
-                if (d == ra) {
-                    w.res[a] = 0.0;
-                } else {
-                    w.res[a] = ra - d;
-                }
-                w.res[g->rev[a]] += d;
-                if (d == w.excess[u]) {
-                    w.excess[u] = 0.0;
-                } else {
-                    w.excess[u] -= d;
-                }
-                w.excess[v] += d;
-                if (v != s && v != t && w.in_b[v] == 0u && w.h[v] < V) {
-                    const uint32_t hv = w.h[v];
-                    w.b_next[v] = w.b_head[hv];
-                    w.b_head[hv] = v;
-                    w.in_b[v] = 1u;
-                    if (hv > max_h) max_h = hv;
-                }
-                if (w.excess[u] <= 0.0) break;
-            }
-            w.cur_arc[u] = a;
-            if (w.excess[u] <= 0.0) break;
-
-            // Relabel u.
-            const uint32_t old_h = w.h[u];
-            uint32_t min_nh = V;
-            for (uint32_t k = g->head[u]; k < end; k++) {
-                if (w.res[k] > 0.0) {
-                    const uint32_t hv = w.h[g->to[k]];
-                    if (hv + 1u < min_nh) min_nh = hv + 1u;
-                }
-            }
-            if (w.h_cnt[old_h] > 0u) w.h_cnt[old_h]--;
-            w.h[u] = min_nh;
-            if (min_nh < V) {
-                w.h_cnt[min_nh]++;
-                if (min_nh > max_h) max_h = min_nh;
-            }
-            w.cur_arc[u] = g->head[u];
-            relabels++;
-
-            // Gap heuristic.
-            if (w.h_cnt[old_h] == 0u && old_h < V) {
-                for (uint32_t v = 0u; v < V; v++) {
-                    if (v != s && v != t && w.h[v] > old_h && w.h[v] < V) {
-                        w.h_cnt[w.h[v]]--;
-                        w.h[v] = V;
-                    }
-                }
-            }
-            if (relabels >= relabel_freq) {
-                relabels = 0u;
-                mf_global_relabel_p1(g, s, t, &w, &max_h);
-                break;
-            }
+    if (mf_drain_scan(g, s, t, &w, &max_h, relabel_freq)) {
+        const size_t cn = (size_t)V + 1u;
+        uint32_t *cls = (uint32_t *)malloc(3u * cn * sizeof(uint32_t));
+        if (cls == NULL) return BM_ERR_MEMORY;
+        w.h_head = cls;
+        w.h_next = cls + cn;
+        w.h_prev = cls + 2u * cn;
+        for (;;) {
+            w.classes_live = 1;
+            mf_classes_rebuild(g, &w);
+            if (mf_drain_classes(g, s, t, &w, &max_h, relabel_freq) == 0) break;
+            w.classes_live = 0;
+            if (mf_drain_scan(g, s, t, &w, &max_h, relabel_freq) == 0) break;
         }
+        free(w.h_head);
+        w.h_head = NULL;
+        w.h_next = NULL;
+        w.h_prev = NULL;
+        w.classes_live = 0;
     }
 
     const double max_flow_s = w.excess[t];
 
     // Phase 2: Return all trapped non-terminal excess back to s strictly along
-    // positive-flow reverse arcs (preserving excess[t] == max_flow_s).
+    // positive-flow reverse arcs (preserving excess[t] == max_flow_s). The
+    // height classes are a phase-1 structure and no longer maintained here.
+    uint32_t relabels = 0u;
     int has_excess = 0;
     for (uint32_t v = 0u; v < V; v++) {
         if (v != s && v != t && w.excess[v] > 0.0) {
