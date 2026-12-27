@@ -2561,8 +2561,13 @@ bm_status bm_gpu_sort_run(bm_gpu_sort *plan, void *keys_in, void *vals_in,
                 eff = BM_SORT_GPU;
             } else if (total_elems <= 262144ull && d->op != BM_SORT_OP_TOPK) {
                 eff = BM_SORT_CPU;
-            } else if ((can_het_1d && d->n >= 8388608u) ||
-                       (can_het_batch && total_elems >= 2097152ull)) {
+            } else if (can_het_batch && total_elems >= 2097152ull) {
+                // Whole-machine sorting pays across independent rows, where both
+                // engines work on disjoint batches. On one 1D array HETERO
+                // partitions by top byte and then merges the halves, and that
+                // extra pass is what the GPU alone beats: 41.50 ms against
+                // 19.47 at 64M keys, 6.90 against 6.18 at 16.7M, 3.43 against
+                // 3.41 at 8M (medians of 11 interleaved pairs each).
                 eff = BM_SORT_HETERO;
             } else {
                 eff = BM_SORT_GPU;
