@@ -5166,6 +5166,32 @@ struct bm_gpu_power {
     pthread_mutex_t lock;
 };
 
+static pthread_mutex_t g_power_build_lock = PTHREAD_MUTEX_INITIALIZER;
+
+// The per-device pipeline cache is built by the first encode that needs it, so
+// a context created for the CPU path never compiles shaders it will not use.
+// The device-keyed lookup stays the single source of truth. Once the cache
+// exists the read is one acquire load; the lock is only taken to build it.
+static pwr_gpu_cache *lazy_cache_build(bm_gpu_power *c, char *msg, size_t msg_sz)
+{
+    if (c == NULL) return NULL;
+    pwr_gpu_cache *have = __atomic_load_n(&c->cache, __ATOMIC_ACQUIRE);
+    if (have != NULL) return have;
+    pthread_mutex_lock(&g_power_build_lock);
+    if (c->cache == NULL) {
+        pwr_gpu_cache *built = get_or_build_cache(c->dev, msg, msg_sz);
+        if (built != NULL) __atomic_store_n(&c->cache, built, __ATOMIC_RELEASE);
+    }
+    pwr_gpu_cache *out = __atomic_load_n(&c->cache, __ATOMIC_ACQUIRE);
+    pthread_mutex_unlock(&g_power_build_lock);
+    return out;
+}
+
+static pwr_gpu_cache *lazy_cache_get(const bm_gpu_power *ctx_in)
+{
+    return lazy_cache_build((bm_gpu_power *)ctx_in, NULL, 0u);
+}
+
 static uint64_t choose_gpu_items(uint64_t items, double frac, uint64_t step)
 {
     if (step == 0ull || items <= step || frac <= 0.0) return 0ull;
@@ -5430,8 +5456,6 @@ bm_status bm_gpu_power_create(void *device, void *queue, bm_power_mode mode,
             set_msg(message, message_size, "Metal refused a command queue");
             return BM_ERR_METAL;
         }
-        pwr_gpu_cache *cache = get_or_build_cache(dev, message, message_size);
-        if (cache == NULL) return BM_ERR_METAL;
         id<MTLSharedEvent> ev = [dev newSharedEvent];
         BmPowerScratch *sc = [[BmPowerScratch alloc] init];
         BmPowerScratchPool *pool = [[BmPowerScratchPool alloc] init];
@@ -5453,10 +5477,18 @@ bm_status bm_gpu_power_create(void *device, void *queue, bm_power_mode mode,
         ctx->dev = dev;
         ctx->queue = q;
         ctx->event = ev;
-        ctx->cache = cache;
         ctx->sync_sc = sc;
         ctx->enc_pool = pool;
         pthread_mutex_init(&ctx->lock, NULL);
+    // A GPU or HETERO context encodes on its first call, so its cache is built
+    // here and a shader that will not compile is reported from create with the
+    // caller's message, as before. CPU and AUTO may never encode, so they build
+    // it on the first encode that needs it.
+    if (mode != BM_POWER_CPU && mode != BM_POWER_AUTO &&
+        lazy_cache_build(ctx, message, message_size) == NULL) {
+        bm_gpu_power_free(ctx);
+        return BM_ERR_METAL;
+    }
         *out = ctx;
         return BM_OK;
     }
@@ -5720,6 +5752,7 @@ bm_status bm_gpu_power_ybus_mismatch_f32_encode(
     void *dq_ptr, size_t dq_off, void *mm_ptr, size_t mm_off, void *sum_ptr,
     size_t sum_off)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     if (ctx == NULL || cb_ptr == NULL) return BM_ERR_ARG;
     bm_status st = bm_power_ybus_desc_check(desc);
     if (st != BM_OK) return st;
@@ -5810,7 +5843,7 @@ bm_status bm_gpu_power_ybus_mismatch_f32_encode(
             [ctx->enc_pool recycle:sc];
             return BM_ERR_METAL;
         }
-        ybus_encode_core(enc, ctx->cache, &sb, desc, 0u, desc->n_scenarios, 1,
+        ybus_encode_core(enc, lazy_cache_get(ctx), &sb, desc, 0u, desc->n_scenarios, 1,
                          br_b, br_off, gs_b, gs_off, bs_b, bs_off, bt_b, bt_off,
                          rp_b, rp_off, ci_b, ci_off, vm_b, vm_off, va_b, va_off,
                          ps_b, ps_off, qs_b, qs_off, ygo_b, ygo_off, ybo_b,
@@ -6022,7 +6055,7 @@ bm_status bm_gpu_power_ybus_mismatch_f32(
                     pthread_mutex_unlock(&ctx->lock);
                     return BM_ERR_METAL;
                 }
-                ybus_encode_core(enc, ctx->cache, &sb, desc, 0u, split, 0, br_b,
+                ybus_encode_core(enc, lazy_cache_get(ctx), &sb, desc, 0u, split, 0, br_b,
                                  0u, gs_b, 0u, bs_b, 0u, bt_b, 0u, rp_b, 0u,
                                  ci_b, 0u, vm_b, 0u, va_b, 0u, ps_b, 0u, qs_b,
                                  0u, ygo_b, 0u, ybo_b, 0u, pc_b, 0u, qc_b, 0u,
@@ -6128,7 +6161,7 @@ bm_status bm_gpu_power_ybus_mismatch_f32(
                 pthread_mutex_unlock(&ctx->lock);
                 return BM_ERR_METAL;
             }
-            ybus_encode_core(enc, ctx->cache, &sb, desc, 0u, desc->n_scenarios,
+            ybus_encode_core(enc, lazy_cache_get(ctx), &sb, desc, 0u, desc->n_scenarios,
                              1, br_b, 0u, gs_b, 0u, bs_b, 0u, bt_b, 0u, rp_b,
                              0u, ci_b, 0u, vm_b, 0u, va_b, 0u, ps_b, 0u, qs_b,
                              0u, ygo_b, 0u, ybo_b, 0u, pc_b, 0u, qc_b, 0u, dp_b,
@@ -6177,7 +6210,7 @@ bm_status bm_gpu_power_ybus_mismatch_f32(
             pthread_mutex_unlock(&ctx->lock);
             return BM_ERR_METAL;
         }
-        ybus_encode_core(enc, ctx->cache, &sb, desc, 0u, desc->n_scenarios, 1,
+        ybus_encode_core(enc, lazy_cache_get(ctx), &sb, desc, 0u, desc->n_scenarios, 1,
                          br_b, 0u, gs_b, 0u, bs_b, 0u, bt_b, 0u, rp_b, 0u, ci_b,
                          0u, vm_b, 0u, va_b, 0u, ps_b, 0u, qs_b, 0u, ygo_b, 0u,
                          ybo_b, 0u, pc_b, 0u, qc_b, 0u, dp_b, 0u, dq_b, 0u,
@@ -6772,6 +6805,7 @@ bm_status bm_gpu_power_acpf_f32_encode(
     size_t ito_off, void *cvo_ptr, size_t cvo_off, void *bto_ptr, size_t bto_off,
     void *sum_ptr, size_t sum_off)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     if (ctx == NULL || cb_ptr == NULL) return BM_ERR_ARG;
     bm_status st = bm_power_acpf_desc_check(desc);
     if (st != BM_OK) return st;
@@ -6865,7 +6899,7 @@ bm_status bm_gpu_power_acpf_f32_encode(
             [ctx->enc_pool recycle:sc];
             return BM_ERR_METAL;
         }
-        acpf_encode_core(enc, ctx->cache, &sb, desc, 0u, desc->n_scenarios, 1,
+        acpf_encode_core(enc, lazy_cache_get(ctx), &sb, desc, 0u, desc->n_scenarios, 1,
                          br_b, br_off, gs_b, gs_off, bs_b, bs_off, bt_b, bt_off,
                          rp_b, rp_off, ci_b, ci_off, vm0_b, vm0_off, va0_b,
                          va0_off, ps_b, ps_off, qs_b, qs_off, qmn_b, qmn_off,
@@ -7143,12 +7177,12 @@ bm_status bm_gpu_power_acpf_f32(
                     return BM_ERR_METAL;
                 }
                 if (use_host_tg) {
-                    acpf_encode_host_tg(enc, ctx->cache, &sb, desc, 0u, split,
+                    acpf_encode_host_tg(enc, lazy_cache_get(ctx), &sb, desc, 0u, split,
                                         bt_b, rp_b, ci_b, vm0_b, va0_b, ps_b,
                                         qs_b, vmo_b, vao_b, pco_b, qco_b, mmo_b,
                                         ito_b, cvo_b, bto_b);
                 } else {
-                    acpf_encode_core(enc, ctx->cache, &sb, desc, 0u, split, 0,
+                    acpf_encode_core(enc, lazy_cache_get(ctx), &sb, desc, 0u, split, 0,
                                      br_b, 0u, gs_b, 0u, bs_b, 0u, bt_b, 0u,
                                      rp_b, 0u, ci_b, 0u, vm0_b, 0u, va0_b, 0u,
                                      ps_b, 0u, qs_b, 0u, qmn_b, 0u, qmx_b, 0u,
@@ -7279,12 +7313,12 @@ bm_status bm_gpu_power_acpf_f32(
                 return BM_ERR_METAL;
             }
             if (use_host_tg) {
-                acpf_encode_host_tg(enc, ctx->cache, &sb, desc, 0u,
+                acpf_encode_host_tg(enc, lazy_cache_get(ctx), &sb, desc, 0u,
                                     desc->n_scenarios, bt_b, rp_b, ci_b, vm0_b,
                                     va0_b, ps_b, qs_b, vmo_b, vao_b, pco_b,
                                     qco_b, mmo_b, ito_b, cvo_b, bto_b);
             } else {
-                acpf_encode_core(enc, ctx->cache, &sb, desc, 0u,
+                acpf_encode_core(enc, lazy_cache_get(ctx), &sb, desc, 0u,
                                  desc->n_scenarios, 1, br_b, 0u, gs_b, 0u, bs_b,
                                  0u, bt_b, 0u, rp_b, 0u, ci_b, 0u, vm0_b, 0u,
                                  va0_b, 0u, ps_b, 0u, qs_b, 0u, qmn_b, 0u,
@@ -7348,12 +7382,12 @@ bm_status bm_gpu_power_acpf_f32(
             return BM_ERR_METAL;
         }
         if (use_host_tg) {
-            acpf_encode_host_tg(enc, ctx->cache, &sb, desc, 0u,
+            acpf_encode_host_tg(enc, lazy_cache_get(ctx), &sb, desc, 0u,
                                 desc->n_scenarios, bt_b, rp_b, ci_b, vm0_b,
                                 va0_b, ps_b, qs_b, vmo_b, vao_b, pco_b, qco_b,
                                 mmo_b, ito_b, cvo_b, bto_b);
         } else {
-            acpf_encode_core(enc, ctx->cache, &sb, desc, 0u, desc->n_scenarios,
+            acpf_encode_core(enc, lazy_cache_get(ctx), &sb, desc, 0u, desc->n_scenarios,
                              1, br_b, 0u, gs_b, 0u, bs_b, 0u, bt_b, 0u, rp_b,
                              0u, ci_b, 0u, vm0_b, 0u, va0_b, 0u, ps_b, 0u, qs_b,
                              0u, qmn_b, 0u, qmx_b, 0u, vmo_b, 0u, vao_b, 0u,
@@ -7477,6 +7511,7 @@ bm_status bm_gpu_power_contingency_n1_f32_encode(
     void *sv_ptr, size_t sv_off, void *is_ptr, size_t is_off, void *lo_ptr,
     size_t lo_off, void *pf_ptr, size_t pf_off, void *sum_ptr, size_t sum_off)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     if (ctx == NULL || cb_ptr == NULL) return BM_ERR_ARG;
     bm_status st = bm_power_cont_desc_check(desc);
     if (st != BM_OK) return st;
@@ -7549,7 +7584,7 @@ bm_status bm_gpu_power_contingency_n1_f32_encode(
             [ctx->enc_pool recycle:sc];
             return BM_ERR_METAL;
         }
-        cont_encode_core(enc, ctx->cache, &sb, desc, 0u, desc->n_outages, 1,
+        cont_encode_core(enc, lazy_cache_get(ctx), &sb, desc, 0u, desc->n_outages, 1,
                          bf_b, bf_off, bt_b, bt_off, bb_b, bb_off, fm_b, fm_off,
                          xb_b, xb_off, oi_b, oi_off, f0_b, f0_off, ml_b, ml_off,
                          wb_b, wb_off, ov_b, ov_off, sv_b, sv_off, is_b, is_off,
@@ -7754,7 +7789,7 @@ bm_status bm_gpu_power_contingency_n1_f32(
                     pthread_mutex_unlock(&ctx->lock);
                     return BM_ERR_METAL;
                 }
-                cont_encode_core(enc, ctx->cache, &sb, desc, 0u, split, 0, bf_b,
+                cont_encode_core(enc, lazy_cache_get(ctx), &sb, desc, 0u, split, 0, bf_b,
                                  0u, bt_b, 0u, bb_b, 0u, fm_b, 0u, xb_b, 0u,
                                  oi_b, 0u, f0_b, 0u, ml_b, 0u, wb_b, 0u, ov_b,
                                  0u, sv_b, 0u, is_b, 0u, lo_b, 0u, pf_b, 0u,
@@ -7832,7 +7867,7 @@ bm_status bm_gpu_power_contingency_n1_f32(
                 pthread_mutex_unlock(&ctx->lock);
                 return BM_ERR_METAL;
             }
-            cont_encode_core(enc, ctx->cache, &sb, desc, 0u, desc->n_outages, 1,
+            cont_encode_core(enc, lazy_cache_get(ctx), &sb, desc, 0u, desc->n_outages, 1,
                              bf_b, 0u, bt_b, 0u, bb_b, 0u, fm_b, 0u, xb_b, 0u,
                              oi_b, 0u, f0_b, 0u, ml_b, 0u, wb_b, 0u, ov_b, 0u,
                              sv_b, 0u, is_b, 0u, lo_b, 0u, pf_b, 0u, nil, 0u);
@@ -7865,7 +7900,7 @@ bm_status bm_gpu_power_contingency_n1_f32(
             pthread_mutex_unlock(&ctx->lock);
             return BM_ERR_METAL;
         }
-        cont_encode_core(enc, ctx->cache, &sb, desc, 0u, desc->n_outages, 1,
+        cont_encode_core(enc, lazy_cache_get(ctx), &sb, desc, 0u, desc->n_outages, 1,
                          bf_b, 0u, bt_b, 0u, bb_b, 0u, fm_b, 0u, xb_b, 0u, oi_b,
                          0u, f0_b, 0u, ml_b, 0u, wb_b, 0u, ov_b, 0u, sv_b, 0u,
                          is_b, 0u, lo_b, 0u, pf_b, 0u, nil, 0u);
@@ -8401,6 +8436,7 @@ bm_status bm_gpu_power_dcopf_f32_encode(
     size_t dro_off, void *cvo_ptr, size_t cvo_off, void *sum_ptr,
     size_t sum_off)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     if (ctx == NULL || cb_ptr == NULL) return BM_ERR_ARG;
     bm_status st = bm_power_dcopf_desc_check(desc);
     if (st != BM_OK) return st;
@@ -8485,7 +8521,7 @@ bm_status bm_gpu_power_dcopf_f32_encode(
             [ctx->enc_pool recycle:sc];
             return BM_ERR_METAL;
         }
-        dcopf_encode_core(enc, ctx->cache, &sb, desc, 0u, desc->n_scenarios,
+        dcopf_encode_core(enc, lazy_cache_get(ctx), &sb, desc, 0u, desc->n_scenarios,
                           bf_b, bf_off, bt_b, bt_off, bb_b, bb_off, fm_b,
                           fm_off, xb_b, xb_off, gb_b, gb_off, c2_b, c2_off,
                           c1_b, c1_off, pmn_b, pmn_off, pmx_b, pmx_off, pld_b,
@@ -8743,13 +8779,13 @@ bm_status bm_gpu_power_dcopf_f32(
                     return BM_ERR_METAL;
                 }
                 if (use_host_tg) {
-                    dcopf_encode_host_tg(enc, ctx->cache, &sb, desc, 0u, split,
+                    dcopf_encode_host_tg(enc, lazy_cache_get(ctx), &sb, desc, 0u, split,
                                          bf_b, bt_b, bb_b, fm_b, xb_b, gb_b,
                                          c2_b, c1_b, pmn_b, pmx_b, pld_b, pgo_b,
                                          tho_b, flo_b, lmpo_b, cgo_b, obo_b,
                                          pro_b, dro_b, cvo_b);
                 } else {
-                    dcopf_encode_core(enc, ctx->cache, &sb, desc, 0u, split,
+                    dcopf_encode_core(enc, lazy_cache_get(ctx), &sb, desc, 0u, split,
                                       bf_b, 0u, bt_b, 0u, bb_b, 0u, fm_b, 0u,
                                       xb_b, 0u, gb_b, 0u, c2_b, 0u, c1_b, 0u,
                                       pmn_b, 0u, pmx_b, 0u, pld_b, 0u, pgo_b,
@@ -8860,13 +8896,13 @@ bm_status bm_gpu_power_dcopf_f32(
                 return BM_ERR_METAL;
             }
             if (use_host_tg) {
-                dcopf_encode_host_tg(enc, ctx->cache, &sb, desc, 0u,
+                dcopf_encode_host_tg(enc, lazy_cache_get(ctx), &sb, desc, 0u,
                                      desc->n_scenarios, bf_b, bt_b, bb_b, fm_b,
                                      xb_b, gb_b, c2_b, c1_b, pmn_b, pmx_b,
                                      pld_b, pgo_b, tho_b, flo_b, lmpo_b, cgo_b,
                                      obo_b, pro_b, dro_b, cvo_b);
             } else {
-                dcopf_encode_core(enc, ctx->cache, &sb, desc, 0u,
+                dcopf_encode_core(enc, lazy_cache_get(ctx), &sb, desc, 0u,
                                   desc->n_scenarios, bf_b, 0u, bt_b, 0u, bb_b,
                                   0u, fm_b, 0u, xb_b, 0u, gb_b, 0u, c2_b, 0u,
                                   c1_b, 0u, pmn_b, 0u, pmx_b, 0u, pld_b, 0u,
@@ -8927,13 +8963,13 @@ bm_status bm_gpu_power_dcopf_f32(
             return BM_ERR_METAL;
         }
         if (use_host_tg) {
-            dcopf_encode_host_tg(enc, ctx->cache, &sb, desc, 0u,
+            dcopf_encode_host_tg(enc, lazy_cache_get(ctx), &sb, desc, 0u,
                                  desc->n_scenarios, bf_b, bt_b, bb_b, fm_b,
                                  xb_b, gb_b, c2_b, c1_b, pmn_b, pmx_b, pld_b,
                                  pgo_b, tho_b, flo_b, lmpo_b, cgo_b, obo_b,
                                  pro_b, dro_b, cvo_b);
         } else {
-            dcopf_encode_core(enc, ctx->cache, &sb, desc, 0u, desc->n_scenarios,
+            dcopf_encode_core(enc, lazy_cache_get(ctx), &sb, desc, 0u, desc->n_scenarios,
                               bf_b, 0u, bt_b, 0u, bb_b, 0u, fm_b, 0u, xb_b, 0u,
                               gb_b, 0u, c2_b, 0u, c1_b, 0u, pmn_b, 0u, pmx_b,
                               0u, pld_b, 0u, pgo_b, 0u, tho_b, 0u, flo_b, 0u,
@@ -9162,6 +9198,7 @@ bm_status bm_gpu_power_transient_swing_f32_encode(
     size_t ms_off, void *cc_ptr, size_t cc_off, void *en_ptr, size_t en_off,
     void *sb_ptr, size_t sb_off, void *sum_ptr, size_t sum_off)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     if (ctx == NULL || cb_ptr == NULL) return BM_ERR_ARG;
     bm_status st = bm_power_swing_desc_check(desc);
     if (st != BM_OK) return st;
@@ -9250,7 +9287,7 @@ bm_status bm_gpu_power_transient_swing_f32_encode(
             [ctx->enc_pool recycle:sc];
             return BM_ERR_METAL;
         }
-        swing_encode_core(enc, ctx->cache, &sb, desc, 0u, desc->n_scenarios, 1,
+        swing_encode_core(enc, lazy_cache_get(ctx), &sb, desc, 0u, desc->n_scenarios, 1,
                           mi_b, mi_off, di_b, di_off, em_b, em_off, gf_b,
                           gf_off, yg_b, yg_off, yb_b, yb_off, pm_b, pm_off,
                           d0_b, d0_off, w0_b, w0_off, tf_b, tf_off, tc_b,
@@ -9483,7 +9520,7 @@ bm_status bm_gpu_power_transient_swing_f32(
                     pthread_mutex_unlock(&ctx->lock);
                     return BM_ERR_METAL;
                 }
-                swing_encode_core(enc, ctx->cache, &sb, desc, 0u, split, 0,
+                swing_encode_core(enc, lazy_cache_get(ctx), &sb, desc, 0u, split, 0,
                                   mi_b, 0u, di_b, 0u, em_b, 0u, gf_b, 0u, yg_b,
                                   0u, yb_b, 0u, pm_b, 0u, d0_b, 0u, w0_b, 0u,
                                   tf_b, 0u, tc_b, 0u, pr_b, 0u, fl_b, 0u, ps_b,
@@ -9566,7 +9603,7 @@ bm_status bm_gpu_power_transient_swing_f32(
                 pthread_mutex_unlock(&ctx->lock);
                 return BM_ERR_METAL;
             }
-            swing_encode_core(enc, ctx->cache, &sb, desc, 0u, desc->n_scenarios,
+            swing_encode_core(enc, lazy_cache_get(ctx), &sb, desc, 0u, desc->n_scenarios,
                               1, mi_b, 0u, di_b, 0u, em_b, 0u, gf_b, 0u, yg_b,
                               0u, yb_b, 0u, pm_b, 0u, d0_b, 0u, w0_b, 0u, tf_b,
                               0u, tc_b, 0u, pr_b, 0u, fl_b, 0u, ps_b, 0u, do_b,
@@ -9602,7 +9639,7 @@ bm_status bm_gpu_power_transient_swing_f32(
             pthread_mutex_unlock(&ctx->lock);
             return BM_ERR_METAL;
         }
-        swing_encode_core(enc, ctx->cache, &sb, desc, 0u, desc->n_scenarios, 1,
+        swing_encode_core(enc, lazy_cache_get(ctx), &sb, desc, 0u, desc->n_scenarios, 1,
                           mi_b, 0u, di_b, 0u, em_b, 0u, gf_b, 0u, yg_b, 0u,
                           yb_b, 0u, pm_b, 0u, d0_b, 0u, w0_b, 0u, tf_b, 0u,
                           tc_b, 0u, pr_b, 0u, fl_b, 0u, ps_b, 0u, do_b, 0u,
@@ -9757,6 +9794,7 @@ bm_status bm_gpu_power_short_circuit_f32_encode(
     size_t vp3r_off, void *vp3i_ptr, size_t vp3i_off, void *sum_ptr,
     size_t sum_off)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     if (ctx == NULL || cb_ptr == NULL) return BM_ERR_ARG;
     bm_status st = bm_power_sc_desc_check(desc);
     if (st != BM_OK) return st;
@@ -9862,7 +9900,7 @@ bm_status bm_gpu_power_short_circuit_f32_encode(
             [ctx->enc_pool recycle:sc];
             return BM_ERR_METAL;
         }
-        sc_encode_core(enc, ctx->cache, &sb, desc, 0u, desc->n_buses, 1, z0r_b,
+        sc_encode_core(enc, lazy_cache_get(ctx), &sb, desc, 0u, desc->n_buses, 1, z0r_b,
                        z0r_off, z0i_b, z0i_off, z1r_b, z1r_off, z1i_b, z1i_off,
                        z2r_b, z2r_off, z2i_b, z2i_off, vpr_b, vpr_off, vpi_b,
                        vpi_off, zfr_b, zfr_off, zfi_b, zfi_off, i3r_b, i3r_off,
@@ -10146,7 +10184,7 @@ bm_status bm_gpu_power_short_circuit_f32(
                     pthread_mutex_unlock(&ctx->lock);
                     return BM_ERR_METAL;
                 }
-                sc_encode_core(enc, ctx->cache, &sb, desc, 0u, split, 0, z0r_b,
+                sc_encode_core(enc, lazy_cache_get(ctx), &sb, desc, 0u, split, 0, z0r_b,
                                0u, z0i_b, 0u, z1r_b, 0u, z1i_b, 0u, z2r_b, 0u,
                                z2i_b, 0u, vpr_b, 0u, vpi_b, 0u, zfr_b, 0u,
                                zfi_b, 0u, i3r_b, 0u, i3i_b, 0u, i3m_b, 0u,
@@ -10235,7 +10273,7 @@ bm_status bm_gpu_power_short_circuit_f32(
                 pthread_mutex_unlock(&ctx->lock);
                 return BM_ERR_METAL;
             }
-            sc_encode_core(enc, ctx->cache, &sb, desc, 0u, desc->n_buses, 1,
+            sc_encode_core(enc, lazy_cache_get(ctx), &sb, desc, 0u, desc->n_buses, 1,
                            z0r_b, 0u, z0i_b, 0u, z1r_b, 0u, z1i_b, 0u, z2r_b,
                            0u, z2i_b, 0u, vpr_b, 0u, vpi_b, 0u, zfr_b, 0u,
                            zfi_b, 0u, i3r_b, 0u, i3i_b, 0u, i3m_b, 0u, isr_b,
@@ -10271,7 +10309,7 @@ bm_status bm_gpu_power_short_circuit_f32(
             pthread_mutex_unlock(&ctx->lock);
             return BM_ERR_METAL;
         }
-        sc_encode_core(enc, ctx->cache, &sb, desc, 0u, desc->n_buses, 1, z0r_b,
+        sc_encode_core(enc, lazy_cache_get(ctx), &sb, desc, 0u, desc->n_buses, 1, z0r_b,
                        0u, z0i_b, 0u, z1r_b, 0u, z1i_b, 0u, z2r_b, 0u, z2i_b,
                        0u, vpr_b, 0u, vpi_b, 0u, zfr_b, 0u, zfi_b, 0u, i3r_b,
                        0u, i3i_b, 0u, i3m_b, 0u, isr_b, 0u, isi_b, 0u, ism_b,

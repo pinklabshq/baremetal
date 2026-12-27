@@ -4788,6 +4788,32 @@ struct bm_gpu_polymer {
     uint32_t hnext;
 };
 
+static pthread_mutex_t g_polymer_build_lock = PTHREAD_MUTEX_INITIALIZER;
+
+// The per-device pipeline cache is built by the first encode that needs it, so
+// a context created for the CPU path never compiles shaders it will not use.
+// The device-keyed lookup stays the single source of truth. Once the cache
+// exists the read is one acquire load; the lock is only taken to build it.
+static pl_gpu_cache *lazy_cache_build(bm_gpu_polymer *c, char *msg, size_t msg_sz)
+{
+    if (c == NULL) return NULL;
+    pl_gpu_cache *have = __atomic_load_n(&c->cache, __ATOMIC_ACQUIRE);
+    if (have != NULL) return have;
+    pthread_mutex_lock(&g_polymer_build_lock);
+    if (c->cache == NULL) {
+        pl_gpu_cache *built = get_pl_cache(c->dev, msg, msg_sz);
+        if (built != NULL) __atomic_store_n(&c->cache, built, __ATOMIC_RELEASE);
+    }
+    pl_gpu_cache *out = __atomic_load_n(&c->cache, __ATOMIC_ACQUIRE);
+    pthread_mutex_unlock(&g_polymer_build_lock);
+    return out;
+}
+
+static pl_gpu_cache *lazy_cache_get(const bm_gpu_polymer *ctx_in)
+{
+    return lazy_cache_build((bm_gpu_polymer *)ctx_in, NULL, 0u);
+}
+
 static inline uint64_t pl_hetero_key(uint32_t pillar, uint32_t a, uint32_t b,
                                      uint32_t c)
 {
@@ -5052,8 +5078,6 @@ bm_status bm_gpu_polymer_create(void *device, void *queue, bm_polymer_mode mode,
                 "invalid or unavailable Metal command queue");
         return BM_ERR_ARG;
     }
-    pl_gpu_cache *cache = get_pl_cache(dev, message, message_size);
-    if (cache == NULL) return BM_ERR_METAL;
     BmPolymerScratchPool *pool = [[BmPolymerScratchPool alloc] init];
     if (pool == nil) {
         set_msg(message, message_size, "out of memory allocating scratch pool");
@@ -5066,11 +5090,19 @@ bm_status bm_gpu_polymer_create(void *device, void *queue, bm_polymer_mode mode,
     }
     ctx->dev = dev;
     ctx->queue = q;
-    ctx->cache = cache;
     ctx->pool = pool;
     ctx->mode = mode;
     ctx->split_override = 0.0f;
     pthread_mutex_init(&ctx->cal_lock, NULL);
+    // A GPU or HETERO context encodes on its first call, so its cache is built
+    // here and a shader that will not compile is reported from create with the
+    // caller's message, as before. CPU and AUTO may never encode, so they build
+    // it on the first encode that needs it.
+    if (mode != BM_POLYMER_CPU && mode != BM_POLYMER_AUTO &&
+        lazy_cache_build(ctx, message, message_size) == NULL) {
+        bm_gpu_polymer_free(ctx);
+        return BM_ERR_METAL;
+    }
     *out = ctx;
     return BM_OK;
 }
@@ -5491,6 +5523,7 @@ static bm_status encode_bs_range(bm_gpu_polymer *ctx, id<MTLCommandBuffer> mcb,
                                  const bm_polymer_beadspring_params *params,
                                  uint32_t c0, uint32_t c1, int want_stats)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     const uint32_t nb = params->n_beads;
     const uint32_t nc_g = c1 - c0;
     const int use_sram = (nb <= 512u);
@@ -5503,7 +5536,7 @@ static bm_status encode_bs_range(bm_gpu_polymer *ctx, id<MTLCommandBuffer> mcb,
     id<MTLComputeCommandEncoder> enc = [mcb computeCommandEncoder];
     if (enc == nil) return BM_ERR_METAL;
 
-    pl_gpu_cache *cache = ctx->cache;
+    pl_gpu_cache *cache = lazy_cache_get(ctx);
     id<MTLBuffer> bpi = (__bridge id<MTLBuffer>)pos_in.buf;
     id<MTLBuffer> bvi = (__bridge id<MTLBuffer>)vel_in.buf;
     id<MTLBuffer> bpo = (__bridge id<MTLBuffer>)pos_out.buf;
@@ -5611,6 +5644,7 @@ static bm_status encode_scft_internal(
     bm_polymer_buf metrics_out, bm_polymer_buf summary,
     const bm_polymer_scft_params *params, int want_stats)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     const uint32_t nx = params->nx, ny = params->ny, nz = params->nz;
     const uint32_t nh = (nx >> 1) + 1u;
     const uint32_t ns = params->n_s;
@@ -5648,7 +5682,7 @@ static bm_status encode_scft_internal(
     id<MTLComputeCommandEncoder> enc = [mcb computeCommandEncoder];
     if (enc == nil) return BM_ERR_METAL;
 
-    pl_gpu_cache *cache = ctx->cache;
+    pl_gpu_cache *cache = lazy_cache_get(ctx);
     id<MTLBuffer> bwi = (__bridge id<MTLBuffer>)wa_in.buf;
     id<MTLBuffer> bbi = (__bridge id<MTLBuffer>)wb_in.buf;
     id<MTLBuffer> bwo = (__bridge id<MTLBuffer>)wa_out.buf;
@@ -6117,10 +6151,11 @@ static bm_status encode_flory_range(
     const bm_polymer_flory_params *params, uint32_t b0, uint32_t b1,
     int want_stats)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     id<MTLComputeCommandEncoder> enc = [mcb computeCommandEncoder];
     if (enc == nil) return BM_ERR_METAL;
 
-    pl_gpu_cache *cache = ctx->cache;
+    pl_gpu_cache *cache = lazy_cache_get(ctx);
     id<MTLBuffer> bpi = (__bridge id<MTLBuffer>)phi_in.buf;
     id<MTLBuffer> bni = (__bridge id<MTLBuffer>)n_chain_in.buf;
     id<MTLBuffer> bci = (__bridge id<MTLBuffer>)chi_in.buf;
@@ -6216,10 +6251,11 @@ static bm_status encode_rheo_range(
     bm_polymer_buf summary, const bm_polymer_rheology_params *params,
     uint32_t s0, uint32_t s1, int want_stats)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     id<MTLComputeCommandEncoder> enc = [mcb computeCommandEncoder];
     if (enc == nil) return BM_ERR_METAL;
 
-    pl_gpu_cache *cache = ctx->cache;
+    pl_gpu_cache *cache = lazy_cache_get(ctx);
     id<MTLBuffer> bsi = (__bridge id<MTLBuffer>)samples_in.buf;
     id<MTLBuffer> bwi = (__bridge id<MTLBuffer>)omega_in.buf;
     id<MTLBuffer> bti = (__bridge id<MTLBuffer>)time_in.buf;
@@ -6293,10 +6329,11 @@ static bm_status encode_wlc_range(
     const bm_polymer_wlc_params *params, uint32_t i0, uint32_t i1,
     int want_stats)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     id<MTLComputeCommandEncoder> enc = [mcb computeCommandEncoder];
     if (enc == nil) return BM_ERR_METAL;
 
-    pl_gpu_cache *cache = ctx->cache;
+    pl_gpu_cache *cache = lazy_cache_get(ctx);
     id<MTLBuffer> bqx = (__bridge id<MTLBuffer>)query_x_in.buf;
     id<MTLBuffer> bqf = (ext_inv_out.buf != NULL && query_f_in.buf != NULL)
                             ? (__bridge id<MTLBuffer>)query_f_in.buf
@@ -6373,10 +6410,11 @@ static bm_status encode_const_range(
     const bm_polymer_constitutive_params *params, uint32_t t0, uint32_t t1,
     int want_stats)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     id<MTLComputeCommandEncoder> enc = [mcb computeCommandEncoder];
     if (enc == nil) return BM_ERR_METAL;
 
-    pl_gpu_cache *cache = ctx->cache;
+    pl_gpu_cache *cache = lazy_cache_get(ctx);
     id<MTLBuffer> bai = (__bridge id<MTLBuffer>)a_init_in.buf;
     id<MTLBuffer> bfl = (__bridge id<MTLBuffer>)flow_in.buf;
     id<MTLBuffer> bmt = (__bridge id<MTLBuffer>)mat_in.buf;

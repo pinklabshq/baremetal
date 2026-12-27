@@ -4411,6 +4411,32 @@ struct bm_gpu_circuit {
     pthread_mutex_t lock;
 };
 
+static pthread_mutex_t g_circuit_build_lock = PTHREAD_MUTEX_INITIALIZER;
+
+// The per-device pipeline cache is built by the first encode that needs it, so
+// a context created for the CPU path never compiles shaders it will not use.
+// The device-keyed lookup stays the single source of truth. Once the cache
+// exists the read is one acquire load; the lock is only taken to build it.
+static ckt_gpu_cache *lazy_cache_build(bm_gpu_circuit *c, char *msg, size_t msg_sz)
+{
+    if (c == NULL) return NULL;
+    ckt_gpu_cache *have = __atomic_load_n(&c->cache, __ATOMIC_ACQUIRE);
+    if (have != NULL) return have;
+    pthread_mutex_lock(&g_circuit_build_lock);
+    if (c->cache == NULL) {
+        ckt_gpu_cache *built = get_or_build_cache(c->dev, msg, msg_sz);
+        if (built != NULL) __atomic_store_n(&c->cache, built, __ATOMIC_RELEASE);
+    }
+    ckt_gpu_cache *out = __atomic_load_n(&c->cache, __ATOMIC_ACQUIRE);
+    pthread_mutex_unlock(&g_circuit_build_lock);
+    return out;
+}
+
+static ckt_gpu_cache *lazy_cache_get(const bm_gpu_circuit *ctx_in)
+{
+    return lazy_cache_build((bm_gpu_circuit *)ctx_in, NULL, 0u);
+}
+
 static bm_status wait_event_spin(bm_gpu_circuit *eng, uint64_t sig)
 {
     const uint64_t deadline = bm_cpu_now_ns() + CKT_GPU_SPIN_TIMEOUT_NS;
@@ -4659,8 +4685,6 @@ bm_status bm_gpu_circuit_create(void *device, void *queue, bm_circuit_mode mode,
                     "failed to create Metal shared event");
             return BM_ERR_METAL;
         }
-        ckt_gpu_cache *cache = get_or_build_cache(dev, message, message_size);
-        if (cache == NULL) return BM_ERR_METAL;
         bm_gpu_circuit *eng = (bm_gpu_circuit *)calloc(1u, sizeof *eng);
         if (eng == NULL) {
             set_msg(message, message_size, "out of memory for bm_gpu_circuit");
@@ -4670,7 +4694,6 @@ bm_status bm_gpu_circuit_create(void *device, void *queue, bm_circuit_mode mode,
         eng->dev = dev;
         eng->queue = q;
         eng->event = ev;
-        eng->cache = cache;
         eng->sync_scratch = [[BmCktScratch alloc] init];
         eng->encode_pool = [[BmCktScratchPool alloc] init];
         if (eng->sync_scratch == nil || eng->encode_pool == nil) {
@@ -4683,6 +4706,15 @@ bm_status bm_gpu_circuit_create(void *device, void *queue, bm_circuit_mode mode,
             return BM_ERR_MEMORY;
         }
         pthread_mutex_init(&eng->lock, NULL);
+    // A GPU or HETERO context encodes on its first call, so its cache is built
+    // here and a shader that will not compile is reported from create with the
+    // caller's message, as before. CPU and AUTO may never encode, so they build
+    // it on the first encode that needs it.
+    if (mode != BM_CIRCUIT_CPU && mode != BM_CIRCUIT_AUTO &&
+        lazy_cache_build(eng, message, message_size) == NULL) {
+        bm_gpu_circuit_free(eng);
+        return BM_ERR_METAL;
+    }
         *out = eng;
         return BM_OK;
     }
@@ -4802,7 +4834,8 @@ static bm_status encode_device_eval_core(
     const bm_circuit_device_params *p, uint32_t d0, uint32_t count,
     int do_summary)
 {
-    ckt_gpu_cache *c = eng->cache;
+    if (eng != NULL && lazy_cache_get(eng) == NULL) return BM_ERR_METAL;
+    ckt_gpu_cache *c = lazy_cache_get(eng);
     bm_status st = check_pso_tg(c->pso[PSO_ZERO_U32], k_pso_tg[PSO_ZERO_U32]);
     if (st != BM_OK) return st;
     st = check_pso_tg(c->pso[PSO_DEV_EVAL], k_pso_tg[PSO_DEV_EVAL]);
@@ -4850,7 +4883,8 @@ static bm_status encode_dc_solve_core(
     id<MTLBuffer> sum_b, size_t sum_off, const bm_circuit_dc_params *p,
     uint32_t c0, uint32_t count, int do_summary)
 {
-    ckt_gpu_cache *c = eng->cache;
+    if (eng != NULL && lazy_cache_get(eng) == NULL) return BM_ERR_METAL;
+    ckt_gpu_cache *c = lazy_cache_get(eng);
     const int pso_id =
         (p->n_mna <= 16u)
             ? PSO_DC_SG16
@@ -4937,7 +4971,8 @@ static bm_status encode_transient_core(
     const bm_circuit_transient_params *p, uint32_t c0, uint32_t count,
     int do_summary)
 {
-    ckt_gpu_cache *c = eng->cache;
+    if (eng != NULL && lazy_cache_get(eng) == NULL) return BM_ERR_METAL;
+    ckt_gpu_cache *c = lazy_cache_get(eng);
     const int pso_id =
         (p->n_mna <= 16u)
             ? PSO_TR_SG16
@@ -5037,7 +5072,8 @@ static bm_status encode_ac_sweep_core(
     uint32_t c0, uint32_t nc_slice, uint32_t k0, uint32_t nf_slice,
     int do_summary)
 {
-    ckt_gpu_cache *c = eng->cache;
+    if (eng != NULL && lazy_cache_get(eng) == NULL) return BM_ERR_METAL;
+    ckt_gpu_cache *c = lazy_cache_get(eng);
     const int pso_id =
         (p->n_mna <= 16u) ? PSO_AC_SG16
                           : ((p->n_mna <= 32u) ? PSO_AC_TG32 : PSO_AC_TG48);
@@ -5146,7 +5182,8 @@ static bm_status encode_pdn_solve_core(
     id<MTLBuffer> vo_b, size_t vo_off, id<MTLBuffer> sum_b, size_t sum_off,
     const bm_circuit_pdn_params *p, int do_summary)
 {
-    ckt_gpu_cache *c = eng->cache;
+    if (eng != NULL && lazy_cache_get(eng) == NULL) return BM_ERR_METAL;
+    ckt_gpu_cache *c = lazy_cache_get(eng);
     for (int k = PSO_ZERO_U32; k <= PSO_RED_SQ2; k++) {
         bm_status st = check_pso_tg(c->pso[k], k_pso_tg[k]);
         if (st != BM_OK) return st;

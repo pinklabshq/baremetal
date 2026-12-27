@@ -5297,6 +5297,32 @@ struct bm_gpu_comb {
     pthread_mutex_t lock;
 };
 
+static pthread_mutex_t g_comb_build_lock = PTHREAD_MUTEX_INITIALIZER;
+
+// The per-device pipeline cache is built by the first encode that needs it, so
+// a context created for the CPU path never compiles shaders it will not use.
+// The device-keyed lookup stays the single source of truth. Once the cache
+// exists the read is one acquire load; the lock is only taken to build it.
+static comb_gpu_cache *lazy_cache_build(bm_gpu_comb *c, char *msg, size_t msg_sz)
+{
+    if (c == NULL) return NULL;
+    comb_gpu_cache *have = __atomic_load_n(&c->cache, __ATOMIC_ACQUIRE);
+    if (have != NULL) return have;
+    pthread_mutex_lock(&g_comb_build_lock);
+    if (c->cache == NULL) {
+        comb_gpu_cache *built = get_or_build_cache(c->dev, msg, msg_sz);
+        if (built != NULL) __atomic_store_n(&c->cache, built, __ATOMIC_RELEASE);
+    }
+    comb_gpu_cache *out = __atomic_load_n(&c->cache, __ATOMIC_ACQUIRE);
+    pthread_mutex_unlock(&g_comb_build_lock);
+    return out;
+}
+
+static comb_gpu_cache *lazy_cache_get(const bm_gpu_comb *ctx_in)
+{
+    return lazy_cache_build((bm_gpu_comb *)ctx_in, NULL, 0u);
+}
+
 static uint64_t choose_gpu_items(uint64_t items, double frac, uint64_t step)
 {
     if (step == 0ull || items <= step || frac <= 0.0) return 0ull;
@@ -5504,8 +5530,6 @@ bm_status bm_gpu_comb_create(void *device, void *queue, bm_comb_mode mode,
             set_msg(message, message_size, "Metal refused a command queue");
             return BM_ERR_METAL;
         }
-        comb_gpu_cache *cache = get_or_build_cache(dev, message, message_size);
-        if (cache == NULL) return BM_ERR_METAL;
         id<MTLSharedEvent> ev = [dev newSharedEvent];
         BmCombScratch *sc = [[BmCombScratch alloc] init];
         BmCombScratchPool *pool = [[BmCombScratchPool alloc] init];
@@ -5527,10 +5551,18 @@ bm_status bm_gpu_comb_create(void *device, void *queue, bm_comb_mode mode,
         ctx->dev = dev;
         ctx->queue = q;
         ctx->event = ev;
-        ctx->cache = cache;
         ctx->sync_sc = sc;
         ctx->enc_pool = pool;
         pthread_mutex_init(&ctx->lock, NULL);
+    // A GPU or HETERO context encodes on its first call, so its cache is built
+    // here and a shader that will not compile is reported from create with the
+    // caller's message, as before. CPU and AUTO may never encode, so they build
+    // it on the first encode that needs it.
+    if (mode != BM_COMB_CPU && mode != BM_COMB_AUTO &&
+        lazy_cache_build(ctx, message, message_size) == NULL) {
+        bm_gpu_comb_free(ctx);
+        return BM_ERR_METAL;
+    }
         *out = ctx;
         return BM_OK;
     }
@@ -5847,6 +5879,7 @@ bm_status bm_gpu_comb_sb_f32_encode(
     void *en_ptr, size_t en_off, void *bsp_ptr, size_t bsp_off, void *ben_ptr,
     size_t ben_off, void *sum_ptr, size_t sum_off)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     if (ctx == NULL || cb_ptr == NULL || desc == NULL || J_ptr == NULL ||
         sp_ptr == NULL || en_ptr == NULL) {
         return BM_ERR_ARG;
@@ -5903,7 +5936,7 @@ bm_status bm_gpu_comb_sb_f32_encode(
             [ctx->enc_pool recycle:sc];
             return BM_ERR_METAL;
         }
-        sb_encode_body(enc, ctx->cache, &pr, desc, desc->replicas, 0u, j_buf,
+        sb_encode_body(enc, lazy_cache_get(ctx), &pr, desc, desc->replicas, 0u, j_buf,
                        J_off, h_buf, h_off, sp_buf, sp_off, en_buf, en_off,
                        bsp_buf, bsp_off, ben_buf, ben_off, sum_buf, sum_off);
         [enc endEncoding];
@@ -6040,7 +6073,7 @@ bm_status bm_gpu_comb_sb_f32(bm_gpu_comb *ctx, const bm_comb_sb_desc *desc,
                     pthread_mutex_unlock(&ctx->lock);
                     return BM_ERR_METAL;
                 }
-                sb_encode_body(enc, ctx->cache, &pr, desc, (uint32_t)split, 0u,
+                sb_encode_body(enc, lazy_cache_get(ctx), &pr, desc, (uint32_t)split, 0u,
                                j_buf, 0u, h_buf, 0u, sp_buf, 0u, en_buf, 0u,
                                nil, 0u, nil, 0u, nil, 0u);
                 [enc endEncoding];
@@ -6148,7 +6181,7 @@ bm_status bm_gpu_comb_sb_f32(bm_gpu_comb *ctx, const bm_comb_sb_desc *desc,
             pthread_mutex_unlock(&ctx->lock);
             return BM_ERR_METAL;
         }
-        sb_encode_body(enc, ctx->cache, &pr, desc, desc->replicas, 0u, j_buf,
+        sb_encode_body(enc, lazy_cache_get(ctx), &pr, desc, desc->replicas, 0u, j_buf,
                        0u, h_buf, 0u, sp_buf, 0u, en_buf, 0u, bsp_buf, 0u,
                        ben_buf, 0u, sum_sc, 0u);
         [enc endEncoding];
@@ -6399,6 +6432,7 @@ bm_status bm_gpu_comb_pt_f32_encode(
     size_t mn_off, void *bsp_ptr, size_t bsp_off, void *ben_ptr, size_t ben_off,
     void *sum_ptr, size_t sum_off)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     if (ctx == NULL || cb_ptr == NULL || desc == NULL || J_ptr == NULL ||
         sp_ptr == NULL || en_ptr == NULL) {
         return BM_ERR_ARG;
@@ -6460,7 +6494,7 @@ bm_status bm_gpu_comb_pt_f32_encode(
             [ctx->enc_pool recycle:sc];
             return BM_ERR_METAL;
         }
-        pt_encode_body(enc, ctx->cache, &pr, desc, j_buf, J_off, h_buf, h_off,
+        pt_encode_body(enc, lazy_cache_get(ctx), &pr, desc, j_buf, J_off, h_buf, h_off,
                        init_buf, init_off, sp_buf, sp_off, en_buf, en_off,
                        mn_buf, mn_off, bsp_buf, bsp_off, ben_buf, ben_off,
                        sum_buf, sum_off);
@@ -6689,7 +6723,7 @@ bm_status bm_gpu_comb_pt_f32(bm_gpu_comb *ctx, const bm_comb_pt_desc *desc,
                         comb_sb_p sbp = {n, (uint32_t)split, 0u, 1u, 0u,
                                          h_buf != nil ? 1u : 0u, 1.0f, 1.0f,
                                          1.0f, 1.0f, 0u, 0u};
-                        encode_sb_scan_jh(enc0, ctx->cache, pr.scan_blk,
+                        encode_sb_scan_jh(enc0, lazy_cache_get(ctx), pr.scan_blk,
                                           pr.meta_i, pr.meta_f, pr.dummy, j_buf,
                                           0u, h_buf, 0u, &sbp);
 
@@ -6707,7 +6741,7 @@ bm_status bm_gpu_comb_pt_f32(bm_gpu_comb *ctx, const bm_comb_pt_desc *desc,
                                         desc->beta_max,
                                         (uint32_t)(desc->seed & 0xFFFFFFFFull),
                                         (uint32_t)(desc->seed >> 32)};
-                        [enc0 setComputePipelineState:ctx->cache->pso[K_PT_SCALE_JH]];
+                        [enc0 setComputePipelineState:lazy_cache_get(ctx)->pso[K_PT_SCALE_JH]];
                         [enc0 setBuffer:j_buf offset:0u atIndex:0];
                         [enc0 setBuffer:(h_buf != nil ? h_buf : pr.dummy) offset:0u atIndex:1];
                         [enc0 setBuffer:pr.j_s offset:0u atIndex:2];
@@ -6717,7 +6751,7 @@ bm_status bm_gpu_comb_pt_f32(bm_gpu_comb *ctx, const bm_comb_pt_desc *desc,
                         [enc0 dispatchThreadgroups:MTLSizeMake(256u, 1u, 1u)
                              threadsPerThreadgroup:MTLSizeMake(COMB_TG, 1u, 1u)];
 
-                        [enc0 setComputePipelineState:ctx->cache->pso[K_PT_INIT]];
+                        [enc0 setComputePipelineState:lazy_cache_get(ctx)->pso[K_PT_INIT]];
                         [enc0 setBuffer:j_buf offset:0u atIndex:0];
                         [enc0 setBuffer:(h_buf != nil ? h_buf : pr.dummy) offset:0u atIndex:1];
                         [enc0 setBuffer:pr.j_s offset:0u atIndex:2];
@@ -6781,7 +6815,7 @@ bm_status bm_gpu_comb_pt_f32(bm_gpu_comb *ctx, const bm_comb_pt_desc *desc,
                                     desc->beta_max,
                                     (uint32_t)(desc->seed & 0xFFFFFFFFull),
                                     (uint32_t)(desc->seed >> 32)};
-                    [enc setComputePipelineState:ctx->cache->pso[use_simd
+                    [enc setComputePipelineState:lazy_cache_get(ctx)->pso[use_simd
                                                                     ? K_PT_EPOCH_SIMD
                                                                     : K_PT_EPOCH_GLOBAL]];
                     [enc setBuffer:j_buf offset:0u atIndex:0];
@@ -6933,7 +6967,7 @@ bm_status bm_gpu_comb_pt_f32(bm_gpu_comb *ctx, const bm_comb_pt_desc *desc,
             pthread_mutex_unlock(&ctx->lock);
             return BM_ERR_METAL;
         }
-        pt_encode_body(enc, ctx->cache, &pr, desc, j_buf, 0u, h_buf, 0u,
+        pt_encode_body(enc, lazy_cache_get(ctx), &pr, desc, j_buf, 0u, h_buf, 0u,
                        init_buf, 0u, sp_buf, 0u, en_buf, 0u, mn_buf, 0u,
                        bsp_buf, 0u, ben_buf, 0u, sum_sc, 0u);
         [enc endEncoding];
@@ -7102,6 +7136,7 @@ bm_status bm_gpu_comb_tsp_2opt_f32_encode(
     void *conv_ptr, size_t conv_off, void *it_ptr, size_t it_off,
     void *sum_ptr, size_t sum_off)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     if (ctx == NULL || cb_ptr == NULL || desc == NULL || geom_ptr == NULL ||
         tours_ptr == NULL || len_ptr == NULL) {
         return BM_ERR_ARG;
@@ -7158,7 +7193,7 @@ bm_status bm_gpu_comb_tsp_2opt_f32_encode(
             [ctx->enc_pool recycle:sc];
             return BM_ERR_METAL;
         }
-        tsp_encode_body(enc, ctx->cache, &pr, desc, desc->batch, 0u, g_buf,
+        tsp_encode_body(enc, lazy_cache_get(ctx), &pr, desc, desc->batch, 0u, g_buf,
                         geom_off, init_buf, init_off, t_buf, tours_off, l_buf,
                         len_off, cv_buf, conv_off, ir_buf, it_off, sum_buf,
                         sum_off);
@@ -7317,7 +7352,7 @@ bm_status bm_gpu_comb_tsp_2opt_f32(bm_gpu_comb *ctx,
                 pthread_mutex_unlock(&ctx->lock);
                 return BM_ERR_METAL;
             }
-            tsp_encode_body(enc, ctx->cache, &pr, desc, (uint32_t)split, 0u,
+            tsp_encode_body(enc, lazy_cache_get(ctx), &pr, desc, (uint32_t)split, 0u,
                             g_buf, 0u, init_buf, 0u, t_buf, 0u, l_buf, 0u,
                             cv_buf, 0u, ir_buf, 0u, nil, 0u);
             [enc endEncoding];
@@ -7406,7 +7441,7 @@ bm_status bm_gpu_comb_tsp_2opt_f32(bm_gpu_comb *ctx,
             pthread_mutex_unlock(&ctx->lock);
             return BM_ERR_METAL;
         }
-        tsp_encode_body(enc, ctx->cache, &pr, desc, desc->batch, 0u, g_buf, 0u,
+        tsp_encode_body(enc, lazy_cache_get(ctx), &pr, desc, desc->batch, 0u, g_buf, 0u,
                         init_buf, 0u, t_buf, 0u, l_buf, 0u, cv_buf, 0u, ir_buf,
                         0u, sum_sc, 0u);
         [enc endEncoding];
@@ -7555,6 +7590,7 @@ bm_status bm_gpu_comb_lap_f32_encode(
     void *u_ptr, size_t u_off, void *v_ptr, size_t v_off, void *tot_ptr,
     size_t tot_off, void *sum_ptr, size_t sum_off)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     if (ctx == NULL || cb_ptr == NULL || desc == NULL || cost_ptr == NULL ||
         assign_ptr == NULL || tot_ptr == NULL) {
         return BM_ERR_ARG;
@@ -7609,7 +7645,7 @@ bm_status bm_gpu_comb_lap_f32_encode(
             [ctx->enc_pool recycle:sc];
             return BM_ERR_METAL;
         }
-        lap_encode_body(enc, ctx->cache, &pr, desc->n, desc->batch, c_buf,
+        lap_encode_body(enc, lazy_cache_get(ctx), &pr, desc->n, desc->batch, c_buf,
                         cost_off, a_buf, assign_off, u_buf, u_off, v_buf, v_off,
                         tot_buf, tot_off, sum_buf, sum_off);
         [enc endEncoding];
@@ -7734,7 +7770,7 @@ bm_status bm_gpu_comb_lap_f32(bm_gpu_comb *ctx, const bm_comb_lap_desc *desc,
                 pthread_mutex_unlock(&ctx->lock);
                 return BM_ERR_METAL;
             }
-            lap_encode_body(enc, ctx->cache, &pr, desc->n, (uint32_t)split,
+            lap_encode_body(enc, lazy_cache_get(ctx), &pr, desc->n, (uint32_t)split,
                             c_buf, 0u, a_buf, 0u, u_buf, 0u, v_buf, 0u, tot_buf,
                             0u, nil, 0u);
             [enc endEncoding];
@@ -7818,7 +7854,7 @@ bm_status bm_gpu_comb_lap_f32(bm_gpu_comb *ctx, const bm_comb_lap_desc *desc,
             pthread_mutex_unlock(&ctx->lock);
             return BM_ERR_METAL;
         }
-        lap_encode_body(enc, ctx->cache, &pr, desc->n, desc->batch, c_buf, 0u,
+        lap_encode_body(enc, lazy_cache_get(ctx), &pr, desc->n, desc->batch, c_buf, 0u,
                         a_buf, 0u, u_buf, 0u, v_buf, 0u, tot_buf, 0u, sum_sc,
                         0u);
         [enc endEncoding];
@@ -8039,6 +8075,7 @@ bm_status bm_gpu_comb_sat_u32_encode(
     size_t bas_off, void *bun_ptr, size_t bun_off, void *sum_ptr,
     size_t sum_off)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     if (ctx == NULL || cb_ptr == NULL || desc == NULL || cp_ptr == NULL ||
         cl_ptr == NULL || as_ptr == NULL || un_ptr == NULL) {
         return BM_ERR_ARG;
@@ -8096,7 +8133,7 @@ bm_status bm_gpu_comb_sat_u32_encode(
             [ctx->enc_pool recycle:sc];
             return BM_ERR_METAL;
         }
-        sat_encode_body(enc, ctx->cache, &pr, desc, desc->replicas, 0u, cp_buf,
+        sat_encode_body(enc, lazy_cache_get(ctx), &pr, desc, desc->replicas, 0u, cp_buf,
                         cp_off, cl_buf, cl_off, as_buf, as_off, un_buf, un_off,
                         fl_buf, fl_off, bas_buf, bas_off, bun_buf, bun_off,
                         sum_buf, sum_off);
@@ -8232,7 +8269,7 @@ bm_status bm_gpu_comb_sat_u32(bm_gpu_comb *ctx, const bm_comb_sat_desc *desc,
                 pthread_mutex_unlock(&ctx->lock);
                 return BM_ERR_METAL;
             }
-            sat_encode_body(enc, ctx->cache, &pr, desc, (uint32_t)split, 0u,
+            sat_encode_body(enc, lazy_cache_get(ctx), &pr, desc, (uint32_t)split, 0u,
                             cp_buf, 0u, cl_buf, 0u, as_buf, 0u, un_buf, 0u,
                             fl_buf, 0u, nil, 0u, nil, 0u, nil, 0u);
             [enc endEncoding];
@@ -8324,7 +8361,7 @@ bm_status bm_gpu_comb_sat_u32(bm_gpu_comb *ctx, const bm_comb_sat_desc *desc,
             pthread_mutex_unlock(&ctx->lock);
             return BM_ERR_METAL;
         }
-        sat_encode_body(enc, ctx->cache, &pr, desc, desc->replicas, 0u, cp_buf,
+        sat_encode_body(enc, lazy_cache_get(ctx), &pr, desc, desc->replicas, 0u, cp_buf,
                         0u, cl_buf, 0u, as_buf, 0u, un_buf, 0u, fl_buf, 0u,
                         bas_buf, 0u, bun_buf, 0u, sum_sc, 0u);
         [enc endEncoding];
@@ -9035,7 +9072,7 @@ static bm_status mf_finish_bfs_locked(bm_gpu_comb *ctx, const mf_prep_s *pr,
         id<MTLComputeCommandEncoder> enc =
             cb != nil ? [cb computeCommandEncoder] : nil;
         if (enc == nil) return BM_ERR_METAL;
-        mf_encode_bfs_steps(enc, ctx->cache, pr, p, chunk);
+        mf_encode_bfs_steps(enc, lazy_cache_get(ctx), pr, p, chunk);
         [enc endEncoding];
         double dt = 0.0;
         bm_status st = commit_and_wait_locked(ctx, cb, want_ts, &dt);
@@ -9065,9 +9102,9 @@ static bm_status mf_finish_phase_locked(bm_gpu_comb *ctx, const mf_prep_s *pr,
             id<MTLComputeCommandEncoder> enc =
                 cb != nil ? [cb computeCommandEncoder] : nil;
             if (enc == nil) return BM_ERR_METAL;
-            mf_encode_bfs(enc, ctx->cache, pr, p, bfs_chunk, 0, clm);
-            mf_encode_rebuild_active(enc, ctx->cache, pr, p);
-            mf_encode_waves(enc, ctx->cache, pr, p, waves_ep);
+            mf_encode_bfs(enc, lazy_cache_get(ctx), pr, p, bfs_chunk, 0, clm);
+            mf_encode_rebuild_active(enc, lazy_cache_get(ctx), pr, p);
+            mf_encode_waves(enc, lazy_cache_get(ctx), pr, p, waves_ep);
             [enc endEncoding];
             double dt = 0.0;
             st = commit_and_wait_locked(ctx, cb, want_ts, &dt);
@@ -9088,7 +9125,7 @@ static bm_status mf_finish_phase_locked(bm_gpu_comb *ctx, const mf_prep_s *pr,
             id<MTLComputeCommandEncoder> enc =
                 cb != nil ? [cb computeCommandEncoder] : nil;
             if (enc == nil) return BM_ERR_METAL;
-            mf_encode_bfs(enc, ctx->cache, pr, p, 256u, 0, 0u);
+            mf_encode_bfs(enc, lazy_cache_get(ctx), pr, p, 256u, 0, 0u);
             [enc endEncoding];
             double dt = 0.0;
             st = commit_and_wait_locked(ctx, cb, want_ts, &dt);
@@ -9099,8 +9136,8 @@ static bm_status mf_finish_phase_locked(bm_gpu_comb *ctx, const mf_prep_s *pr,
             cb = [ctx->queue commandBuffer];
             enc = cb != nil ? [cb computeCommandEncoder] : nil;
             if (enc == nil) return BM_ERR_METAL;
-            mf_encode_rebuild_active(enc, ctx->cache, pr, p);
-            mf_encode_waves(enc, ctx->cache, pr, p, waves_ep);
+            mf_encode_rebuild_active(enc, lazy_cache_get(ctx), pr, p);
+            mf_encode_waves(enc, lazy_cache_get(ctx), pr, p, waves_ep);
             [enc endEncoding];
             dt = 0.0;
             st = commit_and_wait_locked(ctx, cb, want_ts, &dt);
@@ -9118,6 +9155,7 @@ bm_status bm_gpu_comb_maxflow_f32_encode(
     size_t cap_off, void *fl_ptr, size_t fl_off, void *mf_ptr, size_t mf_off,
     void *cm_ptr, size_t cm_off, void *sum_ptr, size_t sum_off)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     if (ctx == NULL || cb_ptr == NULL || desc == NULL || rp_ptr == NULL ||
         mf_ptr == NULL ||
         (desc->n_edges > 0u &&
@@ -9180,11 +9218,11 @@ bm_status bm_gpu_comb_maxflow_f32_encode(
         if (mf_can_use_tg(V, E, B)) {
             const uint32_t max_ep =
                 desc->max_waves > 0u ? div_up_u32(desc->max_waves, 16u) : 64u;
-            mf_encode_setup(enc, ctx->cache, &pr, desc, B, rp_buf, rp_off,
+            mf_encode_setup(enc, lazy_cache_get(ctx), &pr, desc, B, rp_buf, rp_off,
                             ci_buf, ci_off, cap_buf, cap_off);
-            mf_encode_tg_solve(enc, ctx->cache, &pr, desc, B, cm_buf, cm_off,
+            mf_encode_tg_solve(enc, lazy_cache_get(ctx), &pr, desc, B, cm_buf, cm_off,
                                max_ep, 1u);
-            mf_encode_cut_and_fin(enc, ctx->cache, &pr, desc, B, fl_buf, fl_off,
+            mf_encode_cut_and_fin(enc, lazy_cache_get(ctx), &pr, desc, B, fl_buf, fl_off,
                                   mf_buf, mf_off, nil, 0u, sum_buf, sum_off, 0,
                                   0u, 0u);
         } else {
@@ -9195,10 +9233,10 @@ bm_status bm_gpu_comb_maxflow_f32_encode(
                                 : (V < 128u ? 8u : 16u);
             if (n_ep > 32u) n_ep = 32u;
             const uint32_t p2_ep = V < 128u ? 6u : 12u;
-            mf_encode_setup_and_p1(enc, ctx->cache, &pr, desc, B, rp_buf, rp_off,
+            mf_encode_setup_and_p1(enc, lazy_cache_get(ctx), &pr, desc, B, rp_buf, rp_off,
                                    ci_buf, ci_off, cap_buf, cap_off, n_ep,
                                    waves_ep, bfs_steps);
-            mf_encode_p2_cut_fin(enc, ctx->cache, &pr, desc, B, fl_buf, fl_off,
+            mf_encode_p2_cut_fin(enc, lazy_cache_get(ctx), &pr, desc, B, fl_buf, fl_off,
                                  mf_buf, mf_off, cm_buf, cm_off, sum_buf,
                                  sum_off, p2_ep, waves_ep, bfs_steps);
         }
@@ -9338,7 +9376,7 @@ bm_status bm_gpu_comb_maxflow_f32(bm_gpu_comb *ctx,
                 pthread_mutex_unlock(&ctx->lock);
                 return BM_ERR_METAL;
             }
-            mf_encode_setup_and_p1(enc, ctx->cache, &pr, desc, (uint32_t)split,
+            mf_encode_setup_and_p1(enc, lazy_cache_get(ctx), &pr, desc, (uint32_t)split,
                                    rp_buf, 0u, ci_buf, 0u, cap_buf, 0u, n_ep,
                                    waves_ep, bfs_steps);
             [enc endEncoding];
@@ -9405,7 +9443,7 @@ bm_status bm_gpu_comb_maxflow_f32(bm_gpu_comb *ctx,
                     if (enc2 == nil) {
                         gst = BM_ERR_METAL;
                     } else {
-                        mf_encode_bfs(enc2, ctx->cache, &pr, pc, 32u, 0, 0u);
+                        mf_encode_bfs(enc2, lazy_cache_get(ctx), &pr, pc, 32u, 0, 0u);
                         [enc2 endEncoding];
                         double dt = 0.0;
                         gst = commit_and_wait_locked(ctx, cb2, need_ts, &dt);
@@ -9424,7 +9462,7 @@ bm_status bm_gpu_comb_maxflow_f32(bm_gpu_comb *ctx,
                     if (enc3 == nil) {
                         gst = BM_ERR_METAL;
                     } else {
-                        mf_encode_cut_and_fin(enc3, ctx->cache, &pr, desc,
+                        mf_encode_cut_and_fin(enc3, lazy_cache_get(ctx), &pr, desc,
                                               (uint32_t)split, fl_buf, 0u,
                                               mf_buf, 0u, cm_buf, 0u, nil, 0u,
                                               need_cut_inline, 32u, 0u);
@@ -9491,19 +9529,19 @@ bm_status bm_gpu_comb_maxflow_f32(bm_gpu_comb *ctx,
                 pthread_mutex_unlock(&ctx->lock);
                 return BM_ERR_METAL;
             }
-            mf_encode_setup(enc, ctx->cache, &pr, desc, B, rp_buf, 0u, ci_buf,
+            mf_encode_setup(enc, lazy_cache_get(ctx), &pr, desc, B, rp_buf, 0u, ci_buf,
                             0u, cap_buf, 0u);
             if (E == 0u) {
-                mf_encode_cut_and_fin(enc, ctx->cache, &pr, desc, B, fl_buf, 0u,
+                mf_encode_cut_and_fin(enc, lazy_cache_get(ctx), &pr, desc, B, fl_buf, 0u,
                                       mf_buf, 0u, cm_buf, 0u, sum_sc, 0u, 1, 0u,
                                       0u);
             } else if (mf_can_use_tg(V, E, B)) {
                 const uint32_t max_ep =
                     desc->max_waves > 0u ? div_up_u32(desc->max_waves, 16u) : 32u;
-                mf_encode_tg_solve(enc, ctx->cache, &pr, desc, B, cm_buf, 0u,
+                mf_encode_tg_solve(enc, lazy_cache_get(ctx), &pr, desc, B, cm_buf, 0u,
                                    max_ep, 0u);
                 const uint32_t fin_gate = (cm_buf != nil) ? 7u : 6u;
-                mf_encode_cut_and_fin(enc, ctx->cache, &pr, desc, B, fl_buf, 0u,
+                mf_encode_cut_and_fin(enc, lazy_cache_get(ctx), &pr, desc, B, fl_buf, 0u,
                                       mf_buf, 0u, nil, 0u, sum_sc, 0u, 0, 0u,
                                       fin_gate);
             } else {
@@ -9513,26 +9551,26 @@ bm_status bm_gpu_comb_maxflow_f32(bm_gpu_comb *ctx,
                                 0u, 0u, 0u, pr.n_blocks, 0u, 0u};
                 const uint32_t s0 = V < 10u ? ((V + 1u) & ~1u) : 8u;
                 const uint32_t c0 = (s0 + 2u < V) ? (s0 + 2u) : 0u;
-                mf_encode_bfs(enc, ctx->cache, &pr, p1, s0, 0, c0);
-                mf_encode_rebuild_active(enc, ctx->cache, &pr, p1);
-                mf_encode_waves(enc, ctx->cache, &pr, p1, 16u);
+                mf_encode_bfs(enc, lazy_cache_get(ctx), &pr, p1, s0, 0, c0);
+                mf_encode_rebuild_active(enc, lazy_cache_get(ctx), &pr, p1);
+                mf_encode_waves(enc, lazy_cache_get(ctx), &pr, p1, 16u);
 
                 const uint32_t s1 = V < 18u ? ((V + 1u) & ~1u) : 16u;
                 const uint32_t c1 = (s1 + 2u < V) ? (s1 + 2u) : 0u;
-                mf_encode_bfs(enc, ctx->cache, &pr, p1, s1, 1, c1);
-                mf_encode_rebuild_active(enc, ctx->cache, &pr, p1);
-                mf_encode_waves(enc, ctx->cache, &pr, p1, 16u);
-                mf_encode_gate(enc, ctx->cache, &pr, p1, 5u, 0u);
+                mf_encode_bfs(enc, lazy_cache_get(ctx), &pr, p1, s1, 1, c1);
+                mf_encode_rebuild_active(enc, lazy_cache_get(ctx), &pr, p1);
+                mf_encode_waves(enc, lazy_cache_get(ctx), &pr, p1, 16u);
+                mf_encode_gate(enc, lazy_cache_get(ctx), &pr, p1, 5u, 0u);
 
                 // Gated Phase 2 (runs iff ctl[5] == 1): 12-step BFS + 12 waves.
                 comb_mf_p p2 = {V, E, B, desc->source, desc->sink, pr.q_shift,
                                 1u, 0u, 0u, pr.n_blocks, 5u, 0u};
                 const uint32_t s2 = V < 14u ? ((V + 1u) & ~1u) : 12u;
                 const uint32_t c2 = (s2 + 2u < V) ? (s2 + 2u) : 0u;
-                mf_encode_bfs(enc, ctx->cache, &pr, p2, s2, 0, c2);
-                mf_encode_rebuild_active(enc, ctx->cache, &pr, p2);
-                mf_encode_waves(enc, ctx->cache, &pr, p2, 12u);
-                mf_encode_gate(enc, ctx->cache, &pr, p2, 6u, 5u);
+                mf_encode_bfs(enc, lazy_cache_get(ctx), &pr, p2, s2, 0, c2);
+                mf_encode_rebuild_active(enc, lazy_cache_get(ctx), &pr, p2);
+                mf_encode_waves(enc, lazy_cache_get(ctx), &pr, p2, 12u);
+                mf_encode_gate(enc, lazy_cache_get(ctx), &pr, p2, 6u, 5u);
 
                 // Gated Cut-BFS (if cm_buf != nil, runs iff ctl[6] == 1).
                 uint32_t fin_gate = 6u;
@@ -9540,11 +9578,11 @@ bm_status bm_gpu_comb_maxflow_f32(bm_gpu_comb *ctx,
                     comb_mf_p pc = {V, E, B, desc->source, desc->sink,
                                     pr.q_shift, 2u, 0u, 1u, pr.n_blocks, 6u, 0u};
                     const uint32_t sc_s = V < 18u ? ((V + 1u) & ~1u) : 16u;
-                    mf_encode_bfs(enc, ctx->cache, &pr, pc, sc_s, 0, 0u);
-                    mf_encode_gate(enc, ctx->cache, &pr, pc, 7u, 6u);
+                    mf_encode_bfs(enc, lazy_cache_get(ctx), &pr, pc, sc_s, 0, 0u);
+                    mf_encode_gate(enc, lazy_cache_get(ctx), &pr, pc, 7u, 6u);
                     fin_gate = 7u;
                 }
-                mf_encode_cut_and_fin(enc, ctx->cache, &pr, desc, B, fl_buf, 0u,
+                mf_encode_cut_and_fin(enc, lazy_cache_get(ctx), &pr, desc, B, fl_buf, 0u,
                                       mf_buf, 0u, cm_buf, 0u, sum_sc, 0u, 0, 0u,
                                       fin_gate);
             }
@@ -9592,7 +9630,7 @@ bm_status bm_gpu_comb_maxflow_f32(bm_gpu_comb *ctx,
                         if (enc == nil) {
                             st = BM_ERR_METAL;
                         } else {
-                            mf_encode_bfs(enc, ctx->cache, &pr, pc, 32u, 0, 0u);
+                            mf_encode_bfs(enc, lazy_cache_get(ctx), &pr, pc, 32u, 0, 0u);
                             [enc endEncoding];
                             double dt = 0.0;
                             st = commit_and_wait_locked(ctx, cb, want_ts, &dt);
@@ -9611,7 +9649,7 @@ bm_status bm_gpu_comb_maxflow_f32(bm_gpu_comb *ctx,
                         if (enc == nil) {
                             st = BM_ERR_METAL;
                         } else {
-                            mf_encode_cut_and_fin(enc, ctx->cache, &pr, desc, B,
+                            mf_encode_cut_and_fin(enc, lazy_cache_get(ctx), &pr, desc, B,
                                                   fl_buf, 0u, mf_buf, 0u,
                                                   cm_buf, 0u, sum_sc, 0u,
                                                   need_cut_inline, 32u, 0u);
