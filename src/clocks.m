@@ -22,6 +22,7 @@
 typedef CFDictionaryRef (*copy_channels_fn)(CFStringRef group,
                                             CFStringRef subgroup, uint64_t a,
                                             uint64_t b, uint64_t c);
+typedef CFDictionaryRef (*copy_all_channels_fn)(uint64_t a, uint64_t b);
 typedef void *(*create_subscription_fn)(void *a,
                                         CFMutableDictionaryRef channels,
                                         CFMutableDictionaryRef *subscribed,
@@ -43,6 +44,9 @@ enum { FORMAT_SIMPLE = 1, FORMAT_STATE = 2 };
 
 static struct {
     copy_channels_fn copy_channels;
+    copy_all_channels_fn copy_all_channels;
+    channel_string_fn channel_group;
+    channel_string_fn channel_subgroup;
     create_subscription_fn create_subscription;
     create_samples_fn create_samples;
     create_delta_fn create_delta;
@@ -86,7 +90,40 @@ static int load_symbols(void *library)
     LOAD(state_name, "IOReportStateGetNameForIndex");
     LOAD(state_residency, "IOReportStateGetResidency");
 #undef LOAD
+    ioreport.copy_all_channels =
+        (copy_all_channels_fn)dlsym(library, "IOReportCopyAllChannels");
+    ioreport.channel_group =
+        (channel_string_fn)dlsym(library, "IOReportChannelGetGroup");
+    ioreport.channel_subgroup =
+        (channel_string_fn)dlsym(library, "IOReportChannelGetSubGroup");
     return 1;
+}
+
+// Every channel on the machine, or nil when libIOReport cannot list them that
+// way. One listing costs about what one group's copy does, and the GPU and CPU
+// subscriptions need three groups.
+static NSDictionary *copy_all_channels(void)
+{
+    if (ioreport.copy_all_channels == NULL || ioreport.channel_group == NULL ||
+        ioreport.channel_subgroup == NULL) {
+        return nil;
+    }
+    CFDictionaryRef all = ioreport.copy_all_channels(0, 0);
+    return all == NULL ? nil : CFBridgingRelease(all);
+}
+
+// Whether channel sits in group and, unless subgroup is nil, in subgroup: the
+// selection IOReportCopyChannelsInGroup makes.
+static BOOL in_group(CFDictionaryRef channel, NSString *group,
+                     NSString *subgroup)
+{
+    NSString *found = (__bridge NSString *)ioreport.channel_group(channel);
+    if (![found isEqualToString:group]) {
+        return NO;
+    }
+    return subgroup == nil ||
+           [(__bridge NSString *)ioreport.channel_subgroup(channel)
+               isEqualToString:subgroup];
 }
 
 // A CPU cluster's own channel is named for its cores, "CPU" with an optional
@@ -107,27 +144,35 @@ static BOOL is_cluster_channel(NSString *name)
 
 // Adds the channels of group and subgroup that keep accepts to channels, and
 // remembers the first dictionary's other keys as the template a subscription
-// is built from.
-static void add_channels(NSString *group, NSString *subgroup,
-                         BOOL (^keep)(NSString *name),
+// is built from. The channels come from every, the listing copy_all_channels
+// returned, or from the group's own copy when there is no listing.
+static void add_channels(NSDictionary *every, NSString *group,
+                         NSString *subgroup, BOOL (^keep)(NSString *name),
                          NSMutableArray *channels,
                          NSMutableDictionary **template)
 {
-    CFDictionaryRef found = ioreport.copy_channels(
-        (__bridge CFStringRef)group, (__bridge CFStringRef)subgroup, 0, 0, 0);
-    if (found == NULL) {
-        return;
+    NSDictionary *source = every;
+    if (source == nil) {
+        CFDictionaryRef found =
+            ioreport.copy_channels((__bridge CFStringRef)group,
+                                   (__bridge CFStringRef)subgroup, 0, 0, 0);
+        if (found == NULL) {
+            return;
+        }
+        source = CFBridgingRelease(found);
     }
-    NSDictionary *all = CFBridgingRelease(found);
-    for (id channel in all[@"IOReportChannels"]) {
-        NSString *name = (__bridge NSString *)ioreport.channel_name(
-            (__bridge CFDictionaryRef)channel);
+    for (id channel in source[@"IOReportChannels"]) {
+        CFDictionaryRef ref = (__bridge CFDictionaryRef)channel;
+        if (every != nil && !in_group(ref, group, subgroup)) {
+            continue;
+        }
+        NSString *name = (__bridge NSString *)ioreport.channel_name(ref);
         if (name != nil && keep(name)) {
             [channels addObject:channel];
         }
     }
     if (*template == nil) {
-        *template = [all mutableCopy];
+        *template = [source mutableCopy];
     }
 }
 
@@ -192,14 +237,16 @@ static void load_ioreport(void)
     }
 
     @autoreleasepool {
+        NSDictionary *every = copy_all_channels();
+
         NSMutableArray *gpu = [NSMutableArray array];
         NSMutableDictionary *gpu_template = nil;
-        add_channels(@"GPU Stats", @"GPU Performance States",
+        add_channels(every, @"GPU Stats", @"GPU Performance States",
                      ^BOOL(NSString *name) {
                        return [name isEqualToString:@"GPUPH"];
                      },
                      gpu, &gpu_template);
-        add_channels(@"Energy Model", nil,
+        add_channels(every, @"Energy Model", nil,
                      ^BOOL(NSString *name) {
                        return [name isEqualToString:@"GPU Energy"];
                      },
@@ -207,7 +254,7 @@ static void load_ioreport(void)
 
         NSMutableArray *cpu = [NSMutableArray array];
         NSMutableDictionary *cpu_template = nil;
-        add_channels(@"CPU Stats", @"CPU Complex Performance States",
+        add_channels(every, @"CPU Stats", @"CPU Complex Performance States",
                      ^BOOL(NSString *name) {
                        return is_cluster_channel(name);
                      },
