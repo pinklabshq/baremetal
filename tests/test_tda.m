@@ -1796,6 +1796,236 @@ static void test_hw_audit_hardening(id<MTLDevice> dev, id<MTLCommandQueue> q)
     bm_gpu_tda_free(c_het); bm_gpu_tda_free(c_auto);
 }
 
+// Boundary matrices of a g x h grid of triangles: horizontal edges, then
+// vertical edges, then the diagonal of every cell, and two triangles per cell.
+static void ph_grid_boundary(uint32_t g, uint32_t h, uint32_t *eb, uint32_t *tb)
+{
+    const uint32_t eh = (g - 1u) * h;
+    const uint32_t ev = (h - 1u) * g;
+    const uint32_t base_v = eh;
+    const uint32_t base_d = eh + ev;
+    uint32_t e = 0u;
+    for (uint32_t y = 0u; y < h; y++) {
+        for (uint32_t x = 0u; x + 1u < g; x++) {
+            eb[e * 2u] = y * g + x;
+            eb[e * 2u + 1u] = y * g + x + 1u;
+            e++;
+        }
+    }
+    for (uint32_t y = 0u; y + 1u < h; y++) {
+        for (uint32_t x = 0u; x < g; x++) {
+            eb[e * 2u] = y * g + x;
+            eb[e * 2u + 1u] = (y + 1u) * g + x;
+            e++;
+        }
+    }
+    for (uint32_t y = 0u; y + 1u < h; y++) {
+        for (uint32_t x = 0u; x + 1u < g; x++) {
+            eb[e * 2u] = y * g + x;
+            eb[e * 2u + 1u] = (y + 1u) * g + x + 1u;
+            e++;
+        }
+    }
+    uint32_t f = 0u;
+    for (uint32_t y = 0u; y + 1u < h; y++) {
+        for (uint32_t x = 0u; x + 1u < g; x++) {
+            const uint32_t hx0 = y * (g - 1u) + x;
+            const uint32_t hx1 = (y + 1u) * (g - 1u) + x;
+            const uint32_t vx0 = base_v + y * g + x;
+            const uint32_t vx1 = base_v + y * g + x + 1u;
+            const uint32_t dg = base_d + y * (g - 1u) + x;
+            tb[f * 3u] = hx0; tb[f * 3u + 1u] = vx1; tb[f * 3u + 2u] = dg;
+            f++;
+            tb[f * 3u] = dg; tb[f * 3u + 1u] = vx0; tb[f * 3u + 2u] = hx1;
+            f++;
+        }
+    }
+}
+
+// AUTO mode must keep F2 reduction below the measured crossover on the CPU
+// branch and hand larger complexes to the GPU, and private buffers must still
+// go to the GPU whatever the size.
+static void test_hw_auto_ph_cut(id<MTLDevice> dev, id<MTLCommandQueue> q)
+{
+    bm_gpu_tda *c_auto = NULL, *c_cpu = NULL, *c_gpu = NULL;
+    char cerr[256] = "";
+    CHECK(bm_gpu_tda_create((__bridge void *)dev, (__bridge void *)q, BM_TDA_AUTO,
+                            &c_auto, cerr, sizeof cerr) == BM_OK);
+    CHECK(bm_gpu_tda_create((__bridge void *)dev, (__bridge void *)q, BM_TDA_CPU,
+                            &c_cpu, cerr, sizeof cerr) == BM_OK);
+    CHECK(bm_gpu_tda_create((__bridge void *)dev, (__bridge void *)q, BM_TDA_GPU,
+                            &c_gpu, cerr, sizeof cerr) == BM_OK);
+    const uint32_t dims[2][2] = {{192u, 128u}, {256u, 128u}};
+    for (int side = 0; side < 2; side++) {
+        const uint32_t G = dims[side][0], Hh = dims[side][1];
+        const uint32_t E = (G - 1u) * Hh + (Hh - 1u) * G + (G - 1u) * (Hh - 1u);
+        const uint32_t F = 2u * (G - 1u) * (Hh - 1u);
+        const uint32_t mp = E + 4u;
+        uint32_t *eb = (uint32_t *)malloc((size_t)E * 8u);
+        uint32_t *tb = (uint32_t *)malloc((size_t)F * 12u);
+        CHECK(eb != NULL && tb != NULL);
+        if (eb == NULL || tb == NULL) {
+            free(eb); free(tb);
+            continue;
+        }
+        ph_grid_boundary(G, Hh, eb, tb);
+        id<MTLBuffer> b_eb = alloc_sh(dev, (size_t)E * 8u);
+        id<MTLBuffer> b_tb = alloc_sh(dev, (size_t)F * 12u);
+        memcpy(b_eb.contents, eb, (size_t)E * 8u);
+        memcpy(b_tb.contents, tb, (size_t)F * 12u);
+        id<MTLBuffer> b_ba = alloc_sh(dev, 12u), b_pca = alloc_sh(dev, 12u);
+        id<MTLBuffer> b_h0a = alloc_sh(dev, (size_t)mp * 8u);
+        id<MTLBuffer> b_h1a = alloc_sh(dev, (size_t)mp * 8u);
+        id<MTLBuffer> b_bc = alloc_sh(dev, 12u), b_pcc = alloc_sh(dev, 12u);
+        id<MTLBuffer> b_h0c = alloc_sh(dev, (size_t)mp * 8u);
+        id<MTLBuffer> b_h1c = alloc_sh(dev, (size_t)mp * 8u);
+        bm_tda_ph_params php = {G * Hh, E, F, 0u, mp, mp, 0u, 0u, 0u};
+        bm_tda_info ia = {0};
+        CHECK(bm_gpu_tda_ph_reduce_u32(c_auto, mbuf(b_eb, 0), mbuf(b_tb, 0),
+                                       mbuf(nil, 0), mbuf(b_ba, 0), mbuf(b_pca, 0),
+                                       mbuf(b_h0a, 0), mbuf(b_h1a, 0), mbuf(nil, 0),
+                                       &php, &ia) == BM_OK);
+        CHECK(bm_gpu_tda_ph_reduce_u32(c_cpu, mbuf(b_eb, 0), mbuf(b_tb, 0),
+                                       mbuf(nil, 0), mbuf(b_bc, 0), mbuf(b_pcc, 0),
+                                       mbuf(b_h0c, 0), mbuf(b_h1c, 0), mbuf(nil, 0),
+                                       &php, NULL) == BM_OK);
+        const uint64_t q_entries = (uint64_t)E + F;
+        if (q_entries < 131072ull) {
+            CHECK(ia.gpu_ns == 0.0);
+        } else {
+            CHECK(ia.gpu_ns > 0.0);
+        }
+        CHECK(memcmp(b_ba.contents, b_bc.contents, 12u) == 0);
+        CHECK(memcmp(b_pca.contents, b_pcc.contents, 12u) == 0);
+        const uint32_t *pcv = (const uint32_t *)b_pcc.contents;
+        CHECK(memcmp(b_h0a.contents, b_h0c.contents, (size_t)pcv[0] * 8u) == 0);
+        CHECK(memcmp(b_h1a.contents, b_h1c.contents, (size_t)pcv[1] * 8u) == 0);
+        free(eb);
+        free(tb);
+    }
+
+    // A complex carrying tets stays on the CPU at any size: AUTO must not send
+    // 3-simplices to an engine that costs 28-37x more per tet column than the
+    // CPU branch.
+    {
+        const uint32_t G = 256u, Hh = 64u;
+        const uint32_t Ve = G * Hh;
+        const uint32_t Ee = (G - 1u) * Hh + (Hh - 1u) * G + (G - 1u) * (Hh - 1u);
+        const uint32_t Fe = 2u * (G - 1u) * (Hh - 1u);
+        const uint32_t V2 = Ve + 1u, E2 = Ee + Ve, F2 = Fe + Ee, T2 = Fe;
+        const uint32_t mp = E2 + 4u;
+        uint32_t *eb = (uint32_t *)malloc((size_t)Ee * 8u);
+        uint32_t *tb = (uint32_t *)malloc((size_t)Fe * 12u);
+        uint32_t *eb2 = (uint32_t *)malloc((size_t)E2 * 8u);
+        uint32_t *tb2 = (uint32_t *)malloc((size_t)F2 * 12u);
+        uint32_t *q2 = (uint32_t *)malloc((size_t)T2 * 16u);
+        CHECK(eb != NULL && tb != NULL && eb2 != NULL && tb2 != NULL && q2 != NULL);
+        CHECK((uint64_t)E2 + F2 >= 131072ull);
+        if (eb != NULL && tb != NULL && eb2 != NULL && tb2 != NULL && q2 != NULL) {
+            ph_grid_boundary(G, Hh, eb, tb);
+            memcpy(eb2, eb, (size_t)Ee * 8u);
+            for (uint32_t u = 0u; u < Ve; u++) {
+                eb2[(size_t)(Ee + u) * 2u] = u;
+                eb2[(size_t)(Ee + u) * 2u + 1u] = Ve;
+            }
+            memcpy(tb2, tb, (size_t)Fe * 12u);
+            for (uint32_t e = 0u; e < Ee; e++) {
+                uint32_t *c = tb2 + (size_t)(Fe + e) * 3u;
+                c[0] = e;
+                c[1] = Ee + eb[e * 2u];
+                c[2] = Ee + eb[e * 2u + 1u];
+            }
+            for (uint32_t t = 0u; t < Fe; t++) {
+                uint32_t *c = q2 + (size_t)t * 4u;
+                c[0] = t;
+                c[1] = Fe + tb[t * 3u];
+                c[2] = Fe + tb[t * 3u + 1u];
+                c[3] = Fe + tb[t * 3u + 2u];
+            }
+            id<MTLBuffer> b_eb = alloc_sh(dev, (size_t)E2 * 8u);
+            id<MTLBuffer> b_tb = alloc_sh(dev, (size_t)F2 * 12u);
+            id<MTLBuffer> b_qb = alloc_sh(dev, (size_t)T2 * 16u);
+            memcpy(b_eb.contents, eb2, (size_t)E2 * 8u);
+            memcpy(b_tb.contents, tb2, (size_t)F2 * 12u);
+            memcpy(b_qb.contents, q2, (size_t)T2 * 16u);
+            id<MTLBuffer> b_ba = alloc_sh(dev, 12u), b_pca = alloc_sh(dev, 12u);
+            id<MTLBuffer> b_h0a = alloc_sh(dev, (size_t)mp * 8u);
+            id<MTLBuffer> b_h1a = alloc_sh(dev, (size_t)mp * 8u);
+            id<MTLBuffer> b_h2a = alloc_sh(dev, (size_t)mp * 8u);
+            id<MTLBuffer> b_bc = alloc_sh(dev, 12u), b_pcc = alloc_sh(dev, 12u);
+            id<MTLBuffer> b_h0c = alloc_sh(dev, (size_t)mp * 8u);
+            id<MTLBuffer> b_h1c = alloc_sh(dev, (size_t)mp * 8u);
+            id<MTLBuffer> b_h2c = alloc_sh(dev, (size_t)mp * 8u);
+            bm_tda_ph_params php = {V2, E2, F2, T2, mp, mp, mp, 0u, 0u};
+            bm_tda_info ia = {0};
+            CHECK(bm_gpu_tda_ph_reduce_u32(c_auto, mbuf(b_eb, 0), mbuf(b_tb, 0),
+                                           mbuf(b_qb, 0), mbuf(b_ba, 0), mbuf(b_pca, 0),
+                                           mbuf(b_h0a, 0), mbuf(b_h1a, 0), mbuf(b_h2a, 0),
+                                           &php, &ia) == BM_OK);
+            CHECK(bm_gpu_tda_ph_reduce_u32(c_cpu, mbuf(b_eb, 0), mbuf(b_tb, 0),
+                                           mbuf(b_qb, 0), mbuf(b_bc, 0), mbuf(b_pcc, 0),
+                                           mbuf(b_h0c, 0), mbuf(b_h1c, 0), mbuf(b_h2c, 0),
+                                           &php, NULL) == BM_OK);
+            CHECK(ia.gpu_ns == 0.0);
+            CHECK(memcmp(b_ba.contents, b_bc.contents, 12u) == 0);
+            CHECK(memcmp(b_pca.contents, b_pcc.contents, 12u) == 0);
+            const uint32_t *pcv = (const uint32_t *)b_pcc.contents;
+            CHECK(memcmp(b_h0a.contents, b_h0c.contents, (size_t)pcv[0] * 8u) == 0);
+            CHECK(memcmp(b_h1a.contents, b_h1c.contents, (size_t)pcv[1] * 8u) == 0);
+            CHECK(memcmp(b_h2a.contents, b_h2c.contents, (size_t)pcv[2] * 8u) == 0);
+        }
+        free(eb);
+        free(tb);
+        free(eb2);
+        free(tb2);
+        free(q2);
+    }
+
+    // Private buffers: the GPU-first rule still decides, not the size cut.
+    {
+        const uint32_t G = 8u, Hh = 8u;
+        const uint32_t E = (G - 1u) * Hh + (Hh - 1u) * G + (G - 1u) * (Hh - 1u);
+        const uint32_t F = 2u * (G - 1u) * (Hh - 1u);
+        const uint32_t mp = E + 4u;
+        uint32_t *eb = (uint32_t *)malloc((size_t)E * 8u);
+        uint32_t *tb = (uint32_t *)malloc((size_t)F * 12u);
+        CHECK(eb != NULL && tb != NULL);
+        if (eb != NULL && tb != NULL) {
+            ph_grid_boundary(G, Hh, eb, tb);
+            id<MTLBuffer> s_eb = alloc_sh(dev, (size_t)E * 8u);
+            id<MTLBuffer> s_tb = alloc_sh(dev, (size_t)F * 12u);
+            memcpy(s_eb.contents, eb, (size_t)E * 8u);
+            memcpy(s_tb.contents, tb, (size_t)F * 12u);
+            id<MTLBuffer> p_eb = alloc_priv(dev, (size_t)E * 8u);
+            id<MTLBuffer> p_tb = alloc_priv(dev, (size_t)F * 12u);
+            id<MTLBuffer> p_ba = alloc_priv(dev, 12u), p_pca = alloc_priv(dev, 12u);
+            id<MTLBuffer> p_h0 = alloc_priv(dev, (size_t)mp * 8u);
+            id<MTLBuffer> p_h1 = alloc_priv(dev, (size_t)mp * 8u);
+            id<MTLCommandBuffer> bcb = [q commandBuffer];
+            id<MTLBlitCommandEncoder> bl = [bcb blitCommandEncoder];
+            [bl copyFromBuffer:s_eb sourceOffset:0 toBuffer:p_eb destinationOffset:0
+                          size:(size_t)E * 8u];
+            [bl copyFromBuffer:s_tb sourceOffset:0 toBuffer:p_tb destinationOffset:0
+                          size:(size_t)F * 12u];
+            [bl endEncoding];
+            [bcb commit];
+            [bcb waitUntilCompleted];
+            bm_tda_ph_params php = {G * Hh, E, F, 0u, mp, mp, 0u, 0u, 0u};
+            bm_tda_info ia = {0};
+            CHECK(bm_gpu_tda_ph_reduce_u32(c_auto, mbuf(p_eb, 0), mbuf(p_tb, 0),
+                                           mbuf(nil, 0), mbuf(p_ba, 0), mbuf(p_pca, 0),
+                                           mbuf(p_h0, 0), mbuf(p_h1, 0), mbuf(nil, 0),
+                                           &php, &ia) == BM_OK);
+            CHECK(ia.gpu_ns > 0.0);
+            free(eb);
+            free(tb);
+        }
+    }
+    bm_gpu_tda_free(c_auto);
+    bm_gpu_tda_free(c_cpu);
+    bm_gpu_tda_free(c_gpu);
+}
+
 static void test_hw_shared_handle_tsan(id<MTLDevice> dev, id<MTLCommandQueue> q)
 {
     bm_gpu_tda *ctx = NULL;
@@ -1822,6 +2052,7 @@ int main(int argc, char **argv)
             id<MTLCommandQueue> q = [dev newCommandQueue];
             CHECK(q != nil);
             test_hw_parity_all_ops(dev, q);
+            test_hw_auto_ph_cut(dev, q);
             test_hw_private_matrix_and_info_counts(dev, q);
             test_hw_single_cb_encode_canaries(dev, q);
             test_hw_hetero_splits_and_recal(dev, q);

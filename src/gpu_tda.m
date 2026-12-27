@@ -49,6 +49,20 @@ TDA_HIDDEN void bm_tda_scatter_sym_matrix(const float *pair_d, uint32_t B,
 #define TDA_ST_RANGE 2u
 #define TDA_ST_ARENA_OVF 4u
 
+// AUTO mode keeps F2 reduction on the NEON CPU below this many boundary
+// entries: one synchronous Metal command buffer plus its wait costs more than
+// the CPU reduction itself. Measured on M4 Pro, the CPU branch is 1.47x faster
+// at 109515 entries and level at 136125; the GPU is 1.29x faster at 163805 and
+// 1.70x faster at 218405. The cut sits at the bottom of that band so the CPU is
+// only chosen while it still wins by a margin on a loaded machine.
+#define TDA_AUTO_PH_GPU_MIN 131072ull
+
+// The entry count above is only calibrated for edges and triangles. Tet columns
+// cost the GPU engine 28-37x the CPU at every size measured (Q 60225 to 360371,
+// 10950 to 65522 tets), a ratio that does not shrink with size, so AUTO keeps
+// any complex carrying 3-simplices on the CPU branch rather than paying that.
+#define TDA_AUTO_PH_TETS_GPU 0
+
 #define TDA_HETERO_CAL_CALLS 4u
 #define TDA_HETERO_WINDOW 64u
 #define TDA_HETERO_ALONE_TICK 32u
@@ -6985,7 +6999,9 @@ bm_status bm_gpu_tda_ph_reduce_u32(
         bm_tda_mode eff = ctx->mode;
         if (eff == BM_TDA_AUTO) {
             if (has_priv) eff = BM_TDA_GPU;
-            else if ((uint64_t)params->n_edges + params->n_tris + params->n_tets >= 16384ull)
+            else if (params->n_tets <= TDA_AUTO_PH_TETS_GPU &&
+                     (uint64_t)params->n_edges + params->n_tris >=
+                         TDA_AUTO_PH_GPU_MIN)
                 eff = BM_TDA_GPU;
             else eff = BM_TDA_CPU;
         }
