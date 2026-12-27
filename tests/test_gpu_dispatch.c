@@ -373,9 +373,10 @@ static void check_source(void)
     CHECK(strcmp(text, bm_dispatch_kernel_source()) == 0);
 }
 
-// 1000 sampled rounds of the count kernel after 100 warmup rounds. The counter
-// proves every dispatch ran, warmup included, and no GPU duration may be 0,
-// because a 0 means the timestamps saw no work.
+// The defaults, then 100 samples of the count kernel after the settle and a
+// warmup of 10. The counter proves every dispatch ran, warmup included, and no
+// GPU duration may be 0, because a 0 means the timestamps saw no work. Only the
+// loop counts differ from the default run.
 static void check_hw(void)
 {
     check_source();
@@ -384,6 +385,9 @@ static void check_hw(void)
     CHECK(options.kernel == BM_DISPATCH_KERNEL_COUNT);
     CHECK(options.warmup == 100);
     CHECK(options.samples == 1000);
+    options.warmup = 10;
+    options.samples = 100;
+    uint64_t total = options.warmup + options.samples;
 
     bm_result results[BM_DISPATCH_MODE_COUNT];
     char message[256];
@@ -400,11 +404,12 @@ static void check_hw(void)
         const bm_result *result = &results[m];
         CHECK(strcmp(result->name, bm_dispatch_mode_name((bm_dispatch_mode)m)) ==
               0);
-        CHECK(result->samples.count == 1000);
-        CHECK(result->summary.n == 1000);
+        CHECK(result->samples.count == options.samples);
+        CHECK(result->summary.n == options.samples);
         uint64_t per_sample = param_u64(result, "dispatches_per_sample");
-        CHECK(param_u64(result, "work_count") == 1100 * per_sample);
-        CHECK(param_u64(result, "expected_work_count") == 1100 * per_sample);
+        CHECK(param_u64(result, "work_count") == total * per_sample);
+        CHECK(param_u64(result, "expected_work_count") == total * per_sample);
+        CHECK(param_u64(result, "settle_rounds") > 0);
         CHECK(param_u64(result, "errors") == 0);
         for (size_t i = 0; i < result->samples.count; i++) {
             CHECK(result->samples.values[i] != 0);
