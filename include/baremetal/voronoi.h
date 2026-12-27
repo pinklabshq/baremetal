@@ -35,6 +35,11 @@ extern "C" {
 // R the largest distance from p_i to a vertex of the cell so far and d the
 // distance from p_i to the next untouched ring, once d >= R and
 // d^2 - 2 R d + psi_i - max_j psi_j >= 0 (for Voronoi cells, d >= 2 R).
+// When the site set is confined to a slab, so that a cell is left tall and
+// thin across it, R is instead the reach implied by the cell's extent along
+// each axis and the sites' extent along the axes they are flat in, whichever
+// is smaller: such a cell keeps a large radius for a long while, and the
+// radius alone would scan every site for every cell.
 // A cell is kept as its vertices, each the meeting point of three planes,
 // in float32; volumes, centroids, areas and moments come from fans of
 // tetrahedra from the site over each face. Vertices joined by an edge
