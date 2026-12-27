@@ -381,6 +381,8 @@ _Static_assert(sizeof(comb_sb_p) == 48u, "comb_sb_p layout");
 _Static_assert(sizeof(comb_pt_p) == 56u, "comb_pt_p layout");
 _Static_assert(sizeof(comb_tsp_p) == 48u, "comb_tsp_p layout");
 _Static_assert(sizeof(comb_lap_p) == 16u, "comb_lap_p layout");
+_Static_assert(BM_COMB_LAP_MAX_N <= 2048u,
+               "LAP_TG_MAX_N in the lap_global MSL must cover BM_COMB_LAP_MAX_N");
 _Static_assert(sizeof(comb_sat_p) == 48u, "comb_sat_p layout");
 _Static_assert(sizeof(comb_mf_p) == 48u, "comb_mf_p layout");
 _Static_assert(sizeof(comb_sum_p) == 32u, "comb_sum_p layout");
@@ -1905,6 +1907,10 @@ static NSString *comb_msl_tsp_lap(void)
 {
     return @
     "\n"
+    "// LAP threadgroup scratch bound: one uchar per column, so it must cover\n"
+    "// BM_COMB_LAP_MAX_N (checked by _Static_assert below).\n"
+    "#define LAP_TG_MAX_N 2048u\n"
+
     "// -------------------------------------------------------------------\n"
     "// 3. Batched 2-Opt + Or-Opt1 TSP\n"
     "// -------------------------------------------------------------------\n"
@@ -2982,6 +2988,8 @@ static NSString *comb_msl_tsp_lap(void)
     "    device int *sc = sr + N;\n"
     "    threadgroup float sg_val[8], r_hi[TG], r_lo[TG];\n"
     "    threadgroup uint sg_idx[8];\n"
+    "    threadgroup uchar taken[LAP_TG_MAX_N];\n"
+    "    threadgroup uint sh_greedy_miss;\n"
     "    threadgroup float sh_minv;\n"
     "    threadgroup int sh_sink, sh_cur, sh_se;\n"
     "    threadgroup uint sh_bad;\n"
@@ -3014,8 +3022,8 @@ static NSString *comb_msl_tsp_lap(void)
     "        return;\n"
     "    }\n"
     "    const int se = sh_se;\n"
-    "    for (uint j = tid; j < N; j += TG) { v[j] = INFINITY; r2c[j] = -1; c2r[j] = -1; }\n"
-    "    threadgroup_barrier(mem_flags::mem_device);\n"
+    "    for (uint j = tid; j < N; j += TG) { v[j] = INFINITY; r2c[j] = -1; c2r[j] = -1; taken[j] = 0u; }\n"
+    "    threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);\n"
     "    for (uint i = 0u; i < N; i++) {\n"
     "        device const float *row = C + (ulong)i * N;\n"
     "        float rm = INFINITY;\n"
@@ -3029,7 +3037,37 @@ static NSString *comb_msl_tsp_lap(void)
     "        for (uint j = tid; j < N; j += TG) v[j] = fmin(v[j], ldexp(row[j], -se) - ui);\n"
     "    }\n"
     "    threadgroup_barrier(mem_flags::mem_device);\n"
+    "    // Greedy initial matching on tight zero-reduced-cost edges, which is\n"
+    "    // what turns a tie-heavy cost matrix from one augmenting path per row\n"
+    "    // into none. The sweep costs one pass over the row per row matched, so\n"
+    "    // it is abandoned once N/64 rows have failed: a cost matrix with wide\n"
+    "    // ties misses a handful of rows late and keeps the whole win, while a\n"
+    "    // continuous one misses a third of the rows early and stops within a\n"
+    "    // few hundred. What it matched before stopping stays matched.\n"
+    "    const uint miss_lim = N / 64u;\n"
+    "    if (tid == 0u) sh_greedy_miss = 0u;\n"
+    "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+    "    for (uint i = 0u; i < N; i++) {\n"
+    "        if (sh_greedy_miss >= miss_lim) break;\n"
+    "        device const float *row = C + (ulong)i * N;\n"
+    "        const float ui = u[i];\n"
+    "        uint best_j = 0xFFFFFFFFu;\n"
+    "        for (uint j = tid; j < N; j += TG) {\n"
+    "            if (taken[j] == 0u && (ldexp(row[j], -se) - ui - v[j]) <= 0.0f) best_j = min(best_j, j);\n"
+    "        }\n"
+    "        best_j = simd_min(best_j);\n"
+    "        if (sid == 0u) sg_idx[sg] = best_j;\n"
+    "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+    "        if (tid == 0u) {\n"
+    "            uint g = 0xFFFFFFFFu;\n"
+    "            for (uint q = 0u; q < 8u; q++) g = min(g, sg_idx[q]);\n"
+    "            if (g != 0xFFFFFFFFu) { r2c[i] = int(g); c2r[g] = int(i); taken[g] = 1u; } else sh_greedy_miss++;\n"
+    "        }\n"
+    "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+    "    }\n"
+    "    threadgroup_barrier(mem_flags::mem_device);\n"
     "    for (uint r0 = 0u; r0 < N; r0++) {\n"
+    "        if (r2c[r0] != -1) continue;\n"
     "        for (uint j = tid; j < N; j += TG) { mv[j] = INFINITY; sc[j] = 0; sr[j] = 0; pred[j] = -1; }\n"
     "        if (tid == 0u) { sh_minv = 0.0f; sh_sink = -1; sh_cur = int(r0); }\n"
     "        threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);\n"
