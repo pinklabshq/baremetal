@@ -33,6 +33,9 @@
 #define VOR_CUT_STEP 16.0f
 #define VOR_CUT_RETRIES 3u
 #define VOR_STOP_MARGIN 1.0002f
+#define VOR_SQRT2 1.41421356f
+#define VOR_SQRT3 1.73205081f
+#define VOR_REACH_MARGIN 1.01f
 #define VOR_BOX_SLACK (1.0f / 262144.0f)
 #define VOR_RING_TABLE 125u
 #define VOR_MAX_RING 4096u
@@ -333,6 +336,7 @@ typedef struct vor_grid {
     uint32_t g[3];
     float inv[3];
     float h[3];
+    float lo[3], hi[3];   // the corner of the site set's bounding box
     uint32_t ncell;
     uint32_t *start;
     uint32_t *order;
@@ -354,6 +358,10 @@ static int grid_build(vor_grid *G, uint32_t n, const float *sites,
     memset(G, 0, sizeof *G);
     bm_voronoi_grid_dims(n, L, G->g, G->inv);
     for (int a = 0; a < 3; a++) G->h[a] = L[a] / (float)G->g[a];
+    for (int a = 0; a < 3; a++) {
+        G->lo[a] = INFINITY;
+        G->hi[a] = -INFINITY;
+    }
     G->ncell = G->g[0] * G->g[1] * G->g[2];
     G->start = (uint32_t *)calloc((size_t)G->ncell + 1u, sizeof(uint32_t));
     G->order = (uint32_t *)malloc((size_t)(n > 0u ? n : 1u) * sizeof(uint32_t));
@@ -370,6 +378,11 @@ static int grid_build(vor_grid *G, uint32_t n, const float *sites,
         const uint32_t cz = cell_of(sites[3u * i + 2u], G->inv[2], G->g[2]);
         cid[i] = (cz * G->g[1] + cy) * G->g[0] + cx;
         G->start[cid[i] + 1u]++;
+        for (int a = 0; a < 3; a++) {
+            const float v = sites[3u * i + (uint32_t)a];
+            G->lo[a] = v < G->lo[a] ? v : G->lo[a];
+            G->hi[a] = v > G->hi[a] ? v : G->hi[a];
+        }
     }
     for (uint32_t c = 0u; c < G->ncell; c++) G->start[c + 1u] += G->start[c];
     uint32_t *cur = (uint32_t *)malloc((size_t)G->ncell * sizeof(uint32_t));
@@ -404,6 +417,8 @@ static void grid_set_weights(vor_grid *G, uint32_t n, const float *w)
 typedef struct vor_cell {
     uint32_t np, nt;
     float r2;
+    float m[3];   // largest |vertex| along each axis, in site coordinates
+    int axial;    // track m; the site set is confined to a slab
     float pn[VC_P][4];
     uint32_t pid[VC_P];
     uint8_t tr[VC_T][4];
@@ -429,6 +444,7 @@ typedef struct vor_ctx {
     const float *weights;
     float L[3];
     int periodic;
+    int axial;   // the site set is confined to a slab: see cut_radius
     float psi_max;
     const vor_grid *G;
     int8_t ring[VOR_RING_TABLE][4];
@@ -461,28 +477,43 @@ static inline void plane_vertex(const float *A, const float *B,
 static void cell_r2(vor_cell *c)
 {
     float m = 0.0f;
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f;
     for (uint32_t t = 0u; t < c->nt; t++) {
-        const float r = c->vx[t] * c->vx[t] + c->vy[t] * c->vy[t] +
-                        c->vz[t] * c->vz[t];
+        const float x = c->vx[t], y = c->vy[t], z = c->vz[t];
+        const float r = x * x + y * y + z * z;
         if (!fin(r)) {
             m = INFINITY;
             break;
         }
         m = r > m ? r : m;
+        if (c->axial) {
+            const float ax = fabsf(x), ay = fabsf(y), az = fabsf(z);
+            a0 = ax > a0 ? ax : a0;
+            a1 = ay > a1 ? ay : a1;
+            a2 = az > a2 ? az : a2;
+        }
     }
     c->r2 = m;
+    // A cell not confined to a slab never reads the extents, and this runs on
+    // every clip, so they are only written where the per-axis bound uses them.
+    if (c->axial) {
+        c->m[0] = a0;
+        c->m[1] = a1;
+        c->m[2] = a2;
+    }
 }
 
 // The box (bounded) or the box of side L centred on the site (periodic), in
 // coordinates relative to the site.
 static void cell_init(vor_cell *c, const float *p, const float *L,
-                      int periodic)
+                      int periodic, int axial)
 {
     float lo[3], hi[3];
     for (int a = 0; a < 3; a++) {
         lo[a] = periodic ? 0.5f * L[a] : p[a];
         hi[a] = periodic ? 0.5f * L[a] : L[a] - p[a];
     }
+    c->axial = axial;
     c->np = 6u;
     for (uint32_t k = 0u; k < 6u; k++) {
         const uint32_t a = k >> 1;
@@ -698,11 +729,64 @@ static int cell_clip(vor_cell *c, vor_ws *w, float nx, float ny, float nz,
     return CLIP_CUT;
 }
 
-static inline int stop_at(float d, float r2, float dpsi)
+// Whether a site d away can no longer cut a cell of radius R. The largest
+// vertex distance along the site's own direction is at most R |t|, so the
+// site leaves every vertex on its own side of the bisector once
+// d^2 - 2 R d + psi_i - max_j psi_j >= 0 with d >= R.
+static inline int stop_at_r(float d, float R, float dpsi)
 {
-    const float R = sqrtf(r2) * VOR_STOP_MARGIN;
     if (!(d >= R)) return 0;
     return d * (d - 2.0f * R) + dpsi >= 0.0f;
+}
+
+// The radial form, kept exactly as it was: a cell that is not confined to a
+// slab goes through this one and must compile to the same work it always did.
+static inline int stop_at(float d, float r2, float dpsi)
+{
+    return stop_at_r(d, sqrtf(r2) * VOR_STOP_MARGIN, dpsi);
+}
+
+// The largest distance from the site at which a further site can still cut
+// the cell, as its radius, for stop_at. The radius sqrt(r2) bounds the whole
+// cell, which is exact for a cell wide in every direction. A site at t cuts
+// only when some vertex v of the cell has v.t > d, and v.t <= sum_a m_a |t_a|
+// with m the cell's own extent along each axis, so bounding |t_a| by the site
+// set's reach Tg_a along the axes it is confined to and by |t| on the axes
+// that are free bounds that sum in terms of |t| alone: with A the residual
+// axes, f the largest extent of the free ones and nf their count,
+//   sum_a m_a |t_a| <= sqrt(nf) f |t| + sum_{a in A} m_a Tg_a.
+// Solving |t|^2 - 2 R |t| + dpsi >= 2 sum for R gives the radius below, so
+// stop_at's own test stays the test. All eight splits of the axes are tried
+// and the smallest radius wins: every axis free is the radius above, and one
+// axis residual is the flat case. A cell left tall and thin by a site set
+// confined to a slab keeps a radius of half the slab for a long while, and
+// that radius alone would scan every site for every cell there.
+//
+// This bound carries a wider margin than the radius does, because it is built
+// out of extents rather than one maximum, and because the clip keeps a vertex
+// that lies within VOR_CUT_REL |n| R of the plane: a bound a hair short would
+// turn a clip that changes nothing into one that moves a vertex.
+static inline float cut_radius(const vor_ctx *X, const vor_cell *c,
+                               const float Tg[3], float dpsi)
+{
+    float R = sqrtf(c->r2) * VOR_STOP_MARGIN;
+    if (!X->axial) return R;
+    for (uint32_t res = 0u; res < 8u; res++) {
+        float f = 0.0f, s = 0.0f, nf = 0.0f;
+        for (int a = 0; a < 3; a++) {
+            if (res & (1u << a)) {
+                s += c->m[a] * Tg[a];
+            } else {
+                f = c->m[a] > f ? c->m[a] : f;
+                nf += 1.0f;
+            }
+        }
+        const float nfs = nf < 1.5f ? nf : (nf < 2.5f ? VOR_SQRT2 : VOR_SQRT3);
+        const float rb =
+            (nfs * f + sqrtf(nf * f * f + 2.0f * s - dpsi)) * VOR_REACH_MARGIN;
+        R = rb < R ? rb : R;
+    }
+    return R;
 }
 
 // Distance from p to the outside of the block of cells within Chebyshev
@@ -748,8 +832,9 @@ typedef struct vor_cand {
 } vor_cand;
 
 // Gathers the sites of one neighbour cell of the grid, through the periodic
-// image shift when the offset wraps, unless the cell lies beyond reach.
-// Returns CLIP_EMPTY when a coincident site takes the whole cell.
+// image shift when the offset wraps, unless the cell lies beyond reach of a
+// cell whose largest squared vertex distance is r2. Returns CLIP_EMPTY when a
+// coincident site takes the whole cell.
 static int gather_cell(const vor_ctx *X, uint32_t i, const float *p, float wi,
                        const uint32_t *c, int ox, int oy, int oz, float r2,
                        vor_cand *cand, uint32_t *nc, uint32_t cap,
@@ -812,7 +897,7 @@ static int gather_cell(const vor_ctx *X, uint32_t i, const float *p, float wi,
 
 // Sorts the batch by distance and clips by each candidate in turn.
 static int clip_batch(const vor_ctx *X, float wi, vor_cand *cand, uint32_t nc,
-                      vor_cell *cl, vor_ws *w)
+                      vor_cell *cl, vor_ws *w, const float Tg[3])
 {
     for (uint32_t a = 1u; a < nc; a++) {
         const vor_cand e = cand[a];
@@ -824,13 +909,21 @@ static int clip_batch(const vor_ctx *X, float wi, vor_cand *cand, uint32_t nc,
         cand[b] = e;
     }
     const float dpsi = wi - X->psi_max;
+    float R = cut_radius(X, cl, Tg, dpsi);
     for (uint32_t a = 0u; a < nc; a++) {
         const vor_cand *e = &cand[a];
-        if (stop_at(sqrtf(e->d2), cl->r2, dpsi)) break;
+        // A cell not confined to a slab reads its plain radius once per
+        // candidate, as it always did; only the per-axis radius needs the
+        // extent tracking, and it is refreshed on a cut instead.
+        const float dr = sqrtf(e->d2);
+        if (X->axial ? stop_at_r(dr, R, dpsi) : stop_at(dr, cl->r2, dpsi)) {
+            break;
+        }
         const float d = 0.5f * (e->d2 + (wi - e->w));
         if (d > 0.0f && d * d >= e->d2 * cl->r2) continue;
         const int r = cell_clip(cl, w, e->nx, e->ny, e->nz, d, e->j);
         if (r == CLIP_EMPTY || r == CLIP_FAIL) return r;
+        if (r == CLIP_CUT && X->axial) R = cut_radius(X, cl, Tg, dpsi);
     }
     return CLIP_NONE;
 }
@@ -843,8 +936,20 @@ static int cell_build(const vor_ctx *X, uint32_t i, vor_cell *cl, vor_ws *w)
     const float p[3] = {X->sites[3u * i], X->sites[3u * i + 1u],
                         X->sites[3u * i + 2u]};
     const float wi = X->weights != NULL ? X->weights[i] : 0.0f;
+    const float dpsi = wi - X->psi_max;
+    // How far a site can sit from p along each axis. Only the per-axis bound
+    // uses it; on a site set confined to a slab it is what makes a tall thin
+    // cell stop scanning the sites across the slab.
+    float Tg[3] = {0.0f, 0.0f, 0.0f};
+    if (X->axial) {
+        for (int a = 0; a < 3; a++) {
+            const float lo = p[a] - G->lo[a], hi = G->hi[a] - p[a];
+            Tg[a] = fabsf(lo) > fabsf(hi) ? fabsf(lo) : fabsf(hi);
+        }
+    }
     vor_cand cand[VOR_BATCH];
-    cell_init(cl, p, X->L, X->periodic);
+    cell_init(cl, p, X->L, X->periodic, X->axial);
+    float rad = cut_radius(X, cl, Tg, dpsi);
     uint32_t c[3];
     for (int a = 0; a < 3; a++) c[a] = cell_of(p[a], G->inv[a], G->g[a]);
     for (uint32_t r = 1u;; r++) {
@@ -852,7 +957,10 @@ static int cell_build(const vor_ctx *X, uint32_t i, vor_cell *cl, vor_ws *w)
             if (!isfinite(cl->r2) || r > VOR_MAX_RING) return CLIP_FAIL;
             float dmin;
             if (!ring_bound(X, c, p, r, &dmin)) break;
-            if (stop_at(dmin, cl->r2, wi - X->psi_max)) break;
+            if (X->axial ? stop_at_r(dmin, rad, dpsi)
+                         : stop_at(dmin, cl->r2, dpsi)) {
+                break;
+            }
         }
         uint32_t nc = 0u;
         const int R = (int)r;
@@ -902,6 +1010,12 @@ static int cell_build(const vor_ctx *X, uint32_t i, vor_cell *cl, vor_ws *w)
             }
             uint32_t resume = 0u;
             for (;;) {
+                // Gathering keeps the radial radius, not the per-axis one: it
+                // decides which candidates a grid cell contributes, so a
+                // tighter value there would reorder the clips of a cell that
+                // the per-axis bound reaches anyway, and the cell is not
+                // invariant under that reordering (a near-coincident pair of
+                // sites is cut in one order and kept as a sliver in the other).
                 const int st = gather_cell(X, i, p, wi, c, ox, oy, oz, cl->r2,
                                            cand, &nc, VOR_BATCH, &resume);
                 if (st == CLIP_EMPTY) {
@@ -909,13 +1023,15 @@ static int cell_build(const vor_ctx *X, uint32_t i, vor_cell *cl, vor_ws *w)
                     return CLIP_EMPTY;
                 }
                 if (st != CLIP_CUT) break;
-                const int cs = clip_batch(X, wi, cand, nc, cl, w);
+                const int cs = clip_batch(X, wi, cand, nc, cl, w, Tg);
                 nc = 0u;
                 if (cs == CLIP_EMPTY || cs == CLIP_FAIL) return cs;
+                rad = cut_radius(X, cl, Tg, dpsi);
             }
         }
-        const int cs = clip_batch(X, wi, cand, nc, cl, w);
+        const int cs = clip_batch(X, wi, cand, nc, cl, w, Tg);
         if (cs == CLIP_EMPTY || cs == CLIP_FAIL) return cs;
+        rad = cut_radius(X, cl, Tg, dpsi);
     }
     return cl->nt > 0u ? CLIP_CUT : CLIP_EMPTY;
 }
@@ -1285,6 +1401,14 @@ static void ctx_init(vor_ctx *X, uint32_t n, const float *sites,
     X->weights = weights;
     for (int a = 0; a < 3; a++) X->L[a] = L[a];
     X->periodic = (flags & BM_VORONOI_FLAG_PERIODIC) != 0u;
+    // A set of sites confined to a slab leaves cells that are tall and thin
+    // across it, where the radius bound stops pruning; only then is the
+    // per-axis bound worth the extents it has to track.
+    if (!X->periodic && n > 0u) {
+        for (int a = 0; a < 3; a++) {
+            if (4.0f * (G->hi[a] - G->lo[a]) < X->L[a]) X->axial = 1;
+        }
+    }
     float m = 0.0f;
     if (weights != NULL && n > 0u) {
         m = weights[0];
