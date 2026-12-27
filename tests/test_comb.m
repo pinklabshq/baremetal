@@ -2411,6 +2411,76 @@ static void test_hw_sat_auto_route(id<MTLDevice> dev, id<MTLCommandQueue> q)
 }
 
 // ---------------------------------------------------------------------------
+// PT AUTO/HETERO routing: a ladder no wider than the CPU threads, or a lattice
+// the CPU can hold in cache, is CPU work, and the engine AUTO picks must be
+// bit-identical to that engine's own output.
+// ---------------------------------------------------------------------------
+
+static void test_hw_pt_auto_route(id<MTLDevice> dev, id<MTLCommandQueue> q)
+{
+    const uint32_t n = 2048u, R = 10u, sweeps = 64u;
+    float *J = (float *)malloc((size_t)n * n * sizeof(float));
+    fill_sym_ising(n, J, NULL, 1.0f / sqrt((double)n), 70021ull);
+
+    bm_gpu_comb *cc = create_ctx(dev, q, BM_COMB_CPU, "PT route CPU");
+    bm_gpu_comb *ca = create_ctx(dev, q, BM_COMB_AUTO, "PT route AUTO");
+    bm_gpu_comb *ch = create_ctx(dev, q, BM_COMB_HETERO, "PT route HETERO");
+    if (!cc || !ca || !ch) {
+        free(J);
+        return;
+    }
+
+    id<MTLBuffer> bJ = make_shared(dev, J, (size_t)n * n * sizeof(float));
+    id<MTLBuffer> bsp = make_shared(dev, NULL, R * n);
+    id<MTLBuffer> ben = make_shared(dev, NULL, R * 4u);
+    int8_t ref_s[10 * 2048], got_s[10 * 2048];
+    float ref_e[10];
+
+    bm_comb_pt_desc d = {.n = n, .replicas = R, .sweeps = sweeps,
+                         .swap_interval = 1u, .beta_min = 0.1f,
+                         .beta_max = 5.0f, .seed = 15802ull};
+    bm_comb_info info;
+    CHECK_OK(bm_gpu_comb_pt_f32(cc, &d, (__bridge void *)bJ, nil, nil,
+                                (__bridge void *)bsp, (__bridge void *)ben, nil,
+                                nil, nil, NULL, &info),
+             "PT route CPU arm");
+    memcpy(ref_s, bsp.contents, (size_t)R * n);
+    memcpy(ref_e, ben.contents, (size_t)R * 4u);
+    audit_ising_outputs(n, R, J, NULL, ref_s, ref_e, 1e-4, "PT route CPU arm");
+
+    CHECK_OK(bm_gpu_comb_pt_f32(ca, &d, (__bridge void *)bJ, nil, nil,
+                                (__bridge void *)bsp, (__bridge void *)ben, nil,
+                                nil, nil, NULL, &info),
+             "PT route AUTO arm");
+    CHECK(info.gpu_items == 0u && info.cpu_items == R,
+          "PT AUTO put a %u-replica ladder on %u spins on the GPU "
+          "(gpu_items=%llu cpu_items=%llu)",
+          R, n, (unsigned long long)info.gpu_items,
+          (unsigned long long)info.cpu_items);
+    memcpy(got_s, bsp.contents, (size_t)R * n);
+    CHECK(memcmp(ref_s, got_s, (size_t)R * n) == 0 &&
+              memcmp(ref_e, ben.contents, (size_t)R * 4u) == 0,
+          "PT AUTO output differs from the CPU engine");
+
+    CHECK_OK(bm_gpu_comb_pt_f32(ch, &d, (__bridge void *)bJ, nil, nil,
+                                (__bridge void *)bsp, (__bridge void *)ben, nil,
+                                nil, nil, NULL, &info),
+             "PT route HETERO arm");
+    CHECK(info.gpu_items == 0u,
+          "PT HETERO put a %u-replica ladder on %u spins on the GPU "
+          "(gpu_items=%llu)", R, n, (unsigned long long)info.gpu_items);
+    memcpy(got_s, bsp.contents, (size_t)R * n);
+    CHECK(memcmp(ref_s, got_s, (size_t)R * n) == 0 &&
+              memcmp(ref_e, ben.contents, (size_t)R * 4u) == 0,
+          "PT HETERO output differs from the CPU engine");
+
+    free(J);
+    bm_gpu_comb_free(cc);
+    bm_gpu_comb_free(ca);
+    bm_gpu_comb_free(ch);
+}
+
+// ---------------------------------------------------------------------------
 // Single-CB 6-op _encode chaining with off4=4u canaries, 12 concurrent CBs,
 // pre-encoder atomicity, status priority, and 32-bit offset guard
 // ---------------------------------------------------------------------------
@@ -3102,6 +3172,7 @@ int main(int argc, char **argv)
             test_hw_extreme_scales(dev, q);
             test_hw_private_matrix(dev, q);
             test_hw_sat_auto_route(dev, q);
+            test_hw_pt_auto_route(dev, q);
             test_hw_encode_and_priority(dev, q);
             test_hw_hetero_splits_and_recal(dev, q);
             test_hw_concurrency(dev, q);
