@@ -7865,6 +7865,14 @@ static inline size_t sat_tg_bytes(uint32_t nv, uint32_t nc)
     return ((o_s + (size_t)nc * 2u) + 15u) & ~(size_t)15u;
 }
 
+// The threadgroup kernel keeps the whole clause state in SRAM and is the only
+// SAT kernel that gets close to the CPU engine; the global kernel carries a
+// per-replica weight table instead.
+static int sat_tg_fits(uint32_t nv, uint32_t nc)
+{
+    return nv <= 4096u && nc <= 12288u && sat_tg_bytes(nv, nc) <= 32768u;
+}
+
 typedef struct sat_prep_s {
     id<MTLBuffer> clean_lits, clean_len, occ_cnt, occ_ptr, occ_cur, occ_clause;
     id<MTLBuffer> w_tab, work_u32, st_buf, dummy;
@@ -7872,13 +7880,35 @@ typedef struct sat_prep_s {
     size_t tg_len;
 } sat_prep_s;
 
+// AUTO / HETERO engine choice. A restart is one 32-lane simdgroup whose flip
+// loop runs serial in lane 0, so the GPU only pays once the restart set is
+// several times wider than the CPU threads: at ten cores every measured row
+// below 256 restarts belongs to the CPU (the CPU costs 12.4x less at 8
+// restarts, 5.6x less at 16, and still wins at 128) and the GPU is ahead from
+// 256 restarts up, 1.1-3.6x. Two conditions keep the rest with the CPU: the
+// global kernel (formula too big for SRAM) is slower than the CPU engine at
+// every restart count measured, 128 to 2048, and a formula of nothing but unit
+// clauses (nnz == n_clauses) leaves the CPU almost nothing to walk, so the GPU
+// loses 2.0x there at 256 restarts.
+#define SAT_GPU_MIN_REPLICAS 256u
+
+static int sat_wants_gpu(const bm_comb_sat_desc *desc)
+{
+    const uint32_t nv = desc->n_vars, nc = desc->n_clauses;
+    if (nv == 0u || nc == 0u || desc->replicas < SAT_GPU_MIN_REPLICAS) {
+        return 0;
+    }
+    if (desc->nnz <= nc) return 0;
+    return sat_tg_fits(nv, nc);
+}
+
 static bm_status sat_prep_gpu(id<MTLDevice> dev, BmCombScratch *sc,
                               const bm_comb_sat_desc *desc, uint32_t r_cnt,
                               sat_prep_s *out)
 {
     const uint32_t nv = desc->n_vars, nc = desc->n_clauses, nnz = desc->nnz;
     out->tg_len = sat_tg_bytes(nv, nc);
-    out->use_tg = (nv <= 4096u && nc <= 12288u && out->tg_len <= 32768u);
+    out->use_tg = sat_tg_fits(nv, nc);
     const uint64_t w_b =
         (!out->use_tg) ? (uint64_t)r_cnt * nc * 12ull : 64ull;
     uint64_t tot = 0ull;
@@ -8168,13 +8198,14 @@ bm_status bm_gpu_comb_sat_u32(bm_gpu_comb *ctx, const bm_comb_sat_desc *desc,
             (uint64_t)desc->replicas *
             (uint64_t)(desc->max_flips > 0u ? desc->max_flips : 1u) * 16ull;
         const uint32_t nt = resolve_threads(params, work);
+        const int gpu_ok = sat_wants_gpu(desc);
         bm_comb_mode eff = ctx->mode;
         if (eff == BM_COMB_AUTO) {
-            eff = (!has_priv && work < 1000000ull) ? BM_COMB_CPU : BM_COMB_GPU;
+            eff = (!has_priv && !gpu_ok) ? BM_COMB_CPU : BM_COMB_GPU;
         }
         const uint64_t step = lcm_u64(cacheline_step_u64(desc->n_vars), 32ull);
-        if (eff == BM_COMB_HETERO && desc->replicas <= step) {
-            eff = (work < 1000000ull) ? BM_COMB_CPU : BM_COMB_GPU;
+        if (eff == BM_COMB_HETERO && (!gpu_ok || desc->replicas <= step)) {
+            eff = gpu_ok ? BM_COMB_GPU : BM_COMB_CPU;
         }
 
         if (eff == BM_COMB_CPU) {
