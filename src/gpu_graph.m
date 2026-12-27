@@ -89,6 +89,33 @@ __attribute__((visibility("hidden"))) void bm_cpu_graph_triangles_slice(
 #define GRAPH_DEFAULT_BFS_BATCH_K 32u
 #define GRAPH_DEFAULT_SSSP_BATCH_K 64u
 #define GRAPH_DEFAULT_CC_BATCH_K 16u
+// AUTO mode sends connected components to the GPU only for graphs whose arcs
+// jump across the vertex range, whose out-degrees stay low and whose size
+// amortises the GPU's fixed per-call cost. Measured on M4 Pro (V=4096..1048576,
+// 9 reps, 3 interleaved rounds, the CPU through the same shared buffers AUTO
+// sees), the CPU engine wins every shape below 2^20 vertices by 1.1x-88x. At
+// V=1048576 the discriminator is locality, not size: a 4-connected grid is 3.6x
+// faster on the CPU (0.57ms vs 2.06ms) while the same grid with 10% long random
+// arcs is 1.3x faster on the GPU (3.92ms vs 5.12ms), at the same 4.19M arcs.
+// Mean arc span separates them: 0.0007 for a grid, 0.086 for a road network,
+// 0.127 for the road graph with long arcs, against 0.326-0.343 for every graph
+// the GPU wins on.
+#define GRAPH_AUTO_CC_GPU_MIN 65536u
+#define GRAPH_AUTO_CC_GPU_MIN_V 1048576u
+#define GRAPH_AUTO_SPAN_ROWS 256u
+#define GRAPH_AUTO_SPAN_ARCS 8u
+// The GPU labels a whole frontier per pass and pays a command buffer every 16
+// iterations, so a hub row (one thread per frontier vertex) is expensive there:
+// a star at V=2^20 is 3.3x slower on the GPU, a BA graph (max out-degree
+// 3252-4621) 2.2x-2.4x, an RMAT graph (64758) 1.6x.
+#define GRAPH_AUTO_CC_MAX_DEG 512u
+// Arcs * vertices the GPU's fixed cost needs: 2097152 arcs at V=1048576, two
+// arcs per vertex. At V=1M every far-arc row measured at or above it is 1.2x-2.8x
+// faster on the GPU, the thinnest being 2.1M arcs (4.31ms on the GPU against
+// 4.94ms on the CPU); the rows below it are local-arc shapes the span cut already
+// keeps on the CPU. The cut guards sparse graphs whose few arcs still jump far:
+// those would pay the GPU's 2ms floor for no work.
+#define GRAPH_AUTO_CC_CROSS (2097152ull * 1048576ull)
 
 static void set_msg(char *msg, size_t sz, const char *text)
 {
@@ -1966,8 +1993,94 @@ struct bm_gpu_graph {
     graph_hetero_state hetero[GRAPH_OP_COUNT];
     uint32_t hetero_cpu_threads;
 
+    // Lazily probed AUTO shape verdict, cached as (gpu_ok << 33) | (1 << 32) so
+    // a graph pays for the probe once.
+    _Atomic uint64_t auto_cc_shape;
+
     pthread_mutex_t lock;
 };
+
+// Fraction of the vertex range that an arc covers on average: 256 rows spread
+// over the range, up to 8 arcs each, mean |to - from| divided by V. Measured on
+// M4 Pro: chains, stars, 4- and 8-connected grids, grids with long shortcuts
+// and clique chains stay at 0.0000-0.14, while Erdos-Renyi, BA and RMAT graphs
+// sit at 0.32-0.41.
+static double graph_auto_arc_span(const bm_cpu_graph_view *view)
+{
+    if (view->v == 0u || view->e == 0u || view->row_ptr == NULL ||
+        view->col_idx == NULL) {
+        return 1.0;
+    }
+    uint64_t sum = 0u, n = 0u;
+    for (uint32_t r = 0u; r < GRAPH_AUTO_SPAN_ROWS; r++) {
+        uint32_t u = (uint32_t)((uint64_t)r * (uint64_t)view->v /
+                                (uint64_t)GRAPH_AUTO_SPAN_ROWS);
+        if (u >= view->v) {
+            u = view->v - 1u;
+        }
+        const uint32_t s = view->row_ptr[u], t = view->row_ptr[u + 1u];
+        const uint32_t deg = t - s;
+        if (deg == 0u) {
+            continue;
+        }
+        const uint32_t step = (deg > GRAPH_AUTO_SPAN_ARCS) ? (deg / GRAPH_AUTO_SPAN_ARCS) : 1u;
+        for (uint32_t i = s; i < t; i += step) {
+            const uint32_t c = view->col_idx[i];
+            sum += (uint64_t)((c > u) ? (c - u) : (u - c));
+            n++;
+        }
+    }
+    if (n == 0u) {
+        return 0.0;
+    }
+    return (double)sum / ((double)n * (double)view->v);
+}
+
+// Highest out-degree in the graph: one sequential pass over the degree array
+// the CPU plan already holds.
+static uint32_t graph_auto_max_deg(const bm_cpu_graph_view *view)
+{
+    if (view->out_deg == NULL) {
+        return 0u;
+    }
+    uint32_t md = 0u;
+    for (uint32_t u = 0u; u < view->v; u++) {
+        const uint32_t d = view->out_deg[u];
+        if (d > md) {
+            md = d;
+        }
+    }
+    return md;
+}
+
+static int graph_auto_cc_wants_gpu(const bm_cpu_graph_view *view)
+{
+    if (view->e < GRAPH_AUTO_CC_GPU_MIN || view->v < GRAPH_AUTO_CC_GPU_MIN_V) {
+        return 0;
+    }
+    // A quarter of the vertex range: grid, road, chain and clique-chain arcs stay
+    // below V/4 and the CPU engine's locality keeps it 1.7x-4.0x ahead there,
+    // while every graph the GPU wins on sits at V/3.
+    if (graph_auto_arc_span(view) * 4.0 <= 1.0) {
+        return 0;
+    }
+    if (graph_auto_max_deg(view) > GRAPH_AUTO_CC_MAX_DEG) {
+        return 0;
+    }
+    return ((uint64_t)view->e * (uint64_t)view->v >= GRAPH_AUTO_CC_CROSS) ? 1 : 0;
+}
+
+static int graph_auto_cc_gpu_ok(bm_gpu_graph *g)
+{
+    const uint64_t cached = atomic_load_explicit(&g->auto_cc_shape, memory_order_relaxed);
+    if ((cached & (1ull << 32)) != 0ull) {
+        return (int)((cached >> 33) & 1ull);
+    }
+    const int ok = graph_auto_cc_wants_gpu(&g->view);
+    atomic_store_explicit(&g->auto_cc_shape, ((ok ? 1ull : 0ull) << 33) | (1ull << 32),
+                          memory_order_relaxed);
+    return ok;
+}
 
 static uint32_t detect_hetero_cpu_threads(void)
 {
@@ -4572,13 +4685,7 @@ bm_status bm_gpu_graph_cc(bm_gpu_graph *g, void *comp_buf,
 
         bm_graph_mode run = g->mode;
         if (run == BM_GRAPH_AUTO) {
-            if (priv) {
-                run = BM_GRAPH_GPU;
-            } else if (g->view.e < 65536u) {
-                run = BM_GRAPH_CPU;
-            } else {
-                run = BM_GRAPH_GPU;
-            }
+            run = (priv || graph_auto_cc_gpu_ok(g)) ? BM_GRAPH_GPU : BM_GRAPH_CPU;
         }
         if (run == BM_GRAPH_CPU) {
             return bm_cpu_graph_cc(g->cpu, (uint32_t *)comp_b.contents, info);
