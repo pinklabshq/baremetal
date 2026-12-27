@@ -69,6 +69,28 @@ bm_cpu_seq_ctc_beam_search_f32_range(const bm_seq_ctc_beam_desc *desc,
 #define SEQ_HETERO_MAX_FRAC 0.985
 #define SEQ_MAX_SCRATCH_BYTES ((size_t)4u << 30)
 
+// AUTO's CPU band. Below these sizes the GPU arm spends its 0.1-0.8 ms launch
+// floor on too few parallel lanes and the CPU engine wins by 1.1x-39x; above
+// them the CPU stops scaling with batch and the GPU or the HETERO split is
+// faster. Batch is the CPU's thread count, lanes is what the GPU can fill: K
+// states times B sequences for viterbi/crf, B times V for ctc, B times the
+// score cells for soft-DTW. Measured on the M4 Pro over batch 1-1024, 16-16384
+// frames, 4-256 states, 4-1024 vocabulary and 256-4M soft-DTW cells; soft-DTW
+// is keyed on element work (cells times dim) rather than on batch, because the
+// CPU wins 5.2x at batch 16 over 32x32 cells and is still ahead at batch 129,
+// while the split wins once the cells pass ~262k at batch >= 16.
+static int seq_auto_cpu_first(uint32_t batch, uint64_t work, uint64_t lanes,
+                              uint32_t max_batch, uint64_t small_work)
+{
+    if (work > 1500000000ull) {
+        return 0;
+    }
+    if (batch <= max_batch || (batch <= 128u && lanes <= 1024u)) {
+        return 1;
+    }
+    return small_work != 0ull && batch <= 128u && work <= small_work;
+}
+
 static void set_msg(char *msg, size_t sz, const char *text)
 {
     if (msg != NULL && sz > 0u) {
@@ -5461,9 +5483,16 @@ bm_status bm_gpu_seq_ctc_loss_grad_f32(bm_gpu_seq *eng,
             } else {
                 const uint64_t work = (uint64_t)desc->batch * desc->max_time *
                                       desc->vocab_size;
-                eff = (desc->batch >= 16u && work >= 1048576ull)
-                          ? BM_SEQ_HETERO
-                          : BM_SEQ_GPU;
+                const uint64_t lanes =
+                    (uint64_t)desc->batch * desc->vocab_size;
+                if (lanes <= 2048ull || (desc->batch < 16u && lanes <= 16384ull) ||
+                    work <= 262144ull) {
+                    eff = BM_SEQ_CPU;
+                } else {
+                    eff = (desc->batch >= 16u && work >= 1048576ull)
+                              ? BM_SEQ_HETERO
+                              : BM_SEQ_GPU;
+                }
             }
         }
 
@@ -5708,9 +5737,15 @@ bm_status bm_gpu_seq_soft_dtw_f32(bm_gpu_seq *eng,
             } else {
                 const uint64_t cells =
                     (uint64_t)desc->batch * desc->len_x * desc->len_y;
-                eff = (desc->batch >= 16u && cells >= 1048576ull)
-                          ? BM_SEQ_HETERO
-                          : BM_SEQ_GPU;
+                const uint64_t work = cells * desc->dim;
+                if (work <= 1500000ull ||
+                    (desc->batch <= 8u && cells <= 524288ull)) {
+                    eff = BM_SEQ_CPU;
+                } else {
+                    eff = (desc->batch >= 16u && cells >= 262144ull)
+                              ? BM_SEQ_HETERO
+                              : BM_SEQ_GPU;
+                }
             }
         }
 
@@ -5942,9 +5977,15 @@ bm_status bm_gpu_seq_viterbi_f32(bm_gpu_seq *eng, const bm_seq_crf_desc *desc,
             } else {
                 const uint64_t work = (uint64_t)desc->batch * desc->max_time *
                                       desc->num_states * desc->num_states;
-                eff = (desc->batch >= 16u && work >= 8388608ull)
-                          ? BM_SEQ_HETERO
-                          : BM_SEQ_GPU;
+                if (seq_auto_cpu_first(desc->batch, work,
+                                       (uint64_t)desc->batch * desc->num_states,
+                                       32u, 1048576ull)) {
+                    eff = BM_SEQ_CPU;
+                } else {
+                    eff = (desc->batch >= 16u && work >= 8388608ull)
+                              ? BM_SEQ_HETERO
+                              : BM_SEQ_GPU;
+                }
             }
         }
 
@@ -6176,9 +6217,17 @@ bm_status bm_gpu_seq_crf_f32(bm_gpu_seq *eng, const bm_seq_crf_desc *desc,
             } else {
                 const uint64_t work = (uint64_t)desc->batch * desc->max_time *
                                       desc->num_states * desc->num_states;
-                eff = (desc->batch >= 16u && work >= 8388608ull)
-                          ? BM_SEQ_HETERO
-                          : BM_SEQ_GPU;
+                const uint32_t cpu_max_batch =
+                    (node_marg != nil || trans_marg != nil) ? 8u : 16u;
+                if (seq_auto_cpu_first(desc->batch, work,
+                                       (uint64_t)desc->batch * desc->num_states,
+                                       cpu_max_batch, 1048576ull)) {
+                    eff = BM_SEQ_CPU;
+                } else {
+                    eff = (desc->batch >= 16u && work >= 8388608ull)
+                              ? BM_SEQ_HETERO
+                              : BM_SEQ_GPU;
+                }
             }
         }
 
