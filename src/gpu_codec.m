@@ -3490,6 +3490,20 @@ bm_status bm_gpu_codec_bss_decode_encode(bm_gpu_codec *ctx, void *cb,
 // Public Synchronous GPU / CPU / HETERO / AUTO APIs
 // ---------------------------------------------------------------------------
 
+// AUTO compresses on the CPU below a size threshold, and above it keeps the
+// chunk-count route, so nothing measured at 64 MiB or larger moves.
+#define CODEC_LZ4_CPU_MAX_BYTES (64ull * 1024ull * 1024ull)
+
+// Below 64 KiB chunks the threshold is lower, because the split's per-chunk
+// dispatch and merge are then paid thousands of times: at 4 KiB chunks the
+// split is already ahead of the CPU on text at 12 MiB (2.004 ms against the
+// CPU's 2.139), so a 64 MiB cut would hold 12-48 MiB of input on the slower
+// engine. 4 and 8 MiB are CPU wins at both small chunk sizes (8 MiB random at
+// 4 KiB chunks 0.219 ms against the split's 0.603, 8 MiB text 1.456 against
+// 1.873), and 12 MiB is where that stops being true on text.
+#define CODEC_LZ4_SMALL_CHUNK_BYTES 65536u
+#define CODEC_LZ4_CPU_MAX_BYTES_SMALL_CHUNK (12ull * 1024ull * 1024ull)
+
 static bm_codec_mode resolve_mode(bm_codec_mode mode, int any_private,
                                   int allow_hetero, int prefer_cpu)
 {
@@ -3904,8 +3918,15 @@ bm_status bm_gpu_codec_lz4_compress(bm_gpu_codec *ctx,
     const uint64_t align_c =
         lcm_u64(32ull, cacheline_step_u64((uint64_t)desc->slot_stride));
     const int allow_h = ((uint64_t)desc->n_chunks >= 2ull * align_c);
-    const bm_codec_mode eff =
-        resolve_mode(ctx->mode, any_priv, allow_h, desc->n_chunks < 64u);
+    // The threshold stands in for a cost the engines do not share: the GPU and
+    // the split pay a dispatch per chunk and a merge at the end, which only
+    // amortises on input long enough to hide it.
+    const uint64_t cpu_max =
+        (desc->chunk_size < CODEC_LZ4_SMALL_CHUNK_BYTES)
+            ? CODEC_LZ4_CPU_MAX_BYTES_SMALL_CHUNK
+            : CODEC_LZ4_CPU_MAX_BYTES;
+    const bm_codec_mode eff = resolve_mode(
+        ctx->mode, any_priv, allow_h, desc->raw_bytes < cpu_max);
 
     if (eff == BM_CODEC_CPU) {
         uint64_t tot = 0ull;

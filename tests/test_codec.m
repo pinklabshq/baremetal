@@ -1766,6 +1766,73 @@ static void test_hw_tsan_stress(id<MTLDevice> dev, id<MTLCommandQueue> q)
     bm_gpu_codec_free(eng);
 }
 
+// AUTO's LZ4 cut depends on the chunk size: below 64 KiB chunks the CPU takes
+// under 12 MiB of input, at 64 KiB and above under 64 MiB. The route is read
+// off info.gpu_ns, which is 0.0 exactly when no command buffer ran, so nothing
+// here is timed and ambient load cannot move it. Every descriptor below has its
+// own (raw_bytes, chunk_size) key and the splitter starts each key at its
+// default fraction, so "not the CPU" means a real GPU share.
+static void test_hw_lz4_auto_chunk_cut(id<MTLDevice> dev, id<MTLCommandQueue> q)
+{
+    char msg[256] = "";
+    bm_gpu_codec *eng = NULL;
+    CHECK(bm_gpu_codec_create((__bridge void *)dev, (__bridge void *)q,
+                              BM_CODEC_AUTO, &eng, msg, sizeof msg) == BM_OK);
+    if (eng == NULL) {
+        return;
+    }
+
+    static const struct {
+        uint64_t raw_bytes;
+        uint32_t chunk;
+        int cpu;
+    } cases[] = {
+        {4ull << 20, 4096u, 1},   // 4 KiB chunks, under the 12 MiB cut
+        {8ull << 20, 4096u, 1},   // top of the small-chunk CPU band
+        {12ull << 20, 4096u, 0},  // at the cut: back to the chunk-count route
+        {16ull << 20, 16384u, 0}, // 16 KiB chunks are past the same cut
+        {16ull << 20, 65536u, 1}, // 64 KiB chunks keep the 64 MiB cut
+    };
+
+    for (size_t c = 0u; c < sizeof cases / sizeof cases[0]; c++) {
+        bm_codec_lz4_desc d;
+        CHECK(bm_codec_lz4_desc_init(cases[c].raw_bytes, cases[c].chunk, &d) ==
+              BM_OK);
+        const size_t raw_b = (size_t)d.raw_bytes;
+        const size_t cap = (size_t)bm_codec_lz4_max_comp_bytes(&d);
+        id<MTLBuffer> sb = make_shared_buf(dev, raw_b);
+        id<MTLBuffer> cb = make_shared_buf(dev, cap);
+        id<MTLBuffer> ob = make_shared_buf(dev, (size_t)d.n_chunks * 8u);
+        id<MTLBuffer> lb = make_shared_buf(dev, (size_t)d.n_chunks * 4u);
+        id<MTLBuffer> db = make_shared_buf(dev, raw_b);
+        fill_mixed_corpus((uint8_t *)sb.contents, raw_b, 0x5A150000ull + c);
+
+        uint64_t tot = 0ull;
+        bm_codec_info info;
+        memset(&info, 0, sizeof info);
+        CHECK(bm_gpu_codec_lz4_compress(
+                  eng, &d, (__bridge void *)sb, (__bridge void *)cb,
+                  (__bridge void *)ob, (__bridge void *)lb, &tot, NULL,
+                  &info) == BM_OK);
+        CHECK(tot > 0ull);
+        CHECK(info.bytes_in == d.raw_bytes);
+        if (cases[c].cpu) {
+            CHECK(info.gpu_ns == 0.0);
+        } else {
+            CHECK(info.gpu_ns > 0.0);
+        }
+
+        // Whatever the route chose, the chunks decode back to the input.
+        memset(db.contents, 0, raw_b);
+        CHECK(bm_gpu_codec_lz4_decompress(
+                  eng, &d, (__bridge void *)cb, cap, (__bridge void *)ob,
+                  (__bridge void *)lb, (__bridge void *)db, NULL, NULL) ==
+              BM_OK);
+        CHECK(memcmp(sb.contents, db.contents, raw_b) == 0);
+    }
+    bm_gpu_codec_free(eng);
+}
+
 int main(int argc, char **argv)
 {
     @autoreleasepool {
@@ -1780,6 +1847,7 @@ int main(int argc, char **argv)
                 test_hw_parity_and_extreme_hetero(dev, q);
                 test_hw_encode_canaries_and_chaining(dev, q);
                 test_hw_private_matrix(dev, q);
+                test_hw_lz4_auto_chunk_cut(dev, q);
                 test_hw_tsan_stress(dev, q);
             }
         } else {
