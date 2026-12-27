@@ -8,6 +8,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/sysctl.h>
 
 #include <baremetal/mcmc.h>
 #include <baremetal/timing.h>
@@ -5552,6 +5553,145 @@ static uint32_t plan_aligned_split(uint32_t total, uint64_t step, double frac)
     if (g > max_gpu) g = max_gpu;
     return (uint32_t)g;
 }
+
+// ---------------------------------------------------------------------------
+// AUTO CPU / GPU Cut
+// ---------------------------------------------------------------------------
+// Both engines are exact on the same seed - the Philox-4x32-10 counters match
+// and only float32 reduction order differs by ~1e-7 - so AUTO is free to place
+// a call on whichever engine is faster. The GPU engine pays a fixed floor per
+// call (one command buffer, one dispatch round per draw, one wait) that the
+// CPU engine does not, so the crossing sits well inside the shape range the API
+// accepts and moves with the dim width as well as with the number of chains,
+// particles or draw rows in flight. Each table below is that measured crossing:
+// the CPU wins at or below the tabulated count for the tabulated dim, the GPU
+// above it.
+//
+// The tables are the measured grid, not a fit. The GPU engine's efficiency per
+// dim is not monotone - it changes shape with the kernel the dim selects - so
+// the rows are not required to be monotone either, and a dim that lands exactly
+// on a row uses that row's count. A dim between two rows takes the lower of the
+// two counts and a dim outside the table clamps to its ends, so a shape the
+// measurement never covered only reaches the CPU when both of its neighbours
+// did. A caller that pins `threads` narrows the cut linearly in the threads it
+// left the CPU engine.
+//
+// The work per call (draws, leapfrog steps, iterations, replicas) is not a
+// factor: on the held-out grid it predicted the crossing worse than the count
+// alone, because both engines scale with it and the GPU floor does not.
+//
+// Measured on M4 Pro (10-core NEON CPU, 20-core Metal GPU): one engine per
+// process, two discarded warm-up calls, median of four, interleaved rounds, on
+// the shapes below plus 135 shapes held out of the fitting and every API model
+// kind, under the lane lock. Each entry is the last count at which the CPU
+// engine won by more than the run-to-run spread; the next count up in the
+// measurement went to the GPU.
+
+typedef struct mcmc_cut_row {
+    uint32_t dim;
+    uint32_t count;
+} mcmc_cut_row;
+
+// HMC: chains.
+static const mcmc_cut_row g_mcmc_cut_hmc[] = {
+    {1u, 512u}, {8u, 384u}, {96u, 256u}, {512u, 64u}, {1024u, 64u}, {4096u, 64u},
+};
+
+// NUTS: chains. The dip at dim 64 is measured: 128 chains there already favour
+// the GPU, while 126 chains at dim 90 (a deeper tree) still favour the CPU.
+static const mcmc_cut_row g_mcmc_cut_nuts[] = {
+    {1u, 128u},   {40u, 128u},  {64u, 64u},   {90u, 128u},
+    {192u, 128u}, {256u, 128u}, {1024u, 128u}, {4096u, 128u},
+};
+
+// PT-MALA: ensembles. The two rows above dim 1024 are narrow on purpose: 4
+// ensembles at dim 3000 favour the GPU when the caller spreads 16 replicas over
+// it and the CPU by 2.7x when there are only 2, and replicas are not a factor
+// this table carries, so the tail keeps the shapes whose outcome did not flip.
+static const mcmc_cut_row g_mcmc_cut_pt[] = {
+    {1u, 256u},   {40u, 256u}, {56u, 64u},   {64u, 128u}, {192u, 64u}, {640u, 64u},
+    {1024u, 16u}, {2500u, 8u}, {3000u, 3u},  {4096u, 3u},
+};
+
+// SVGD: particles. The GPU engine is slower than the CPU engine at every
+// measured shape below 1024 particles, by 3x to 100x.
+static const mcmc_cut_row g_mcmc_cut_svgd[] = {
+    {1u, 256u}, {64u, 128u}, {256u, 64u}, {512u, 64u}, {1024u, 64u},
+    {4096u, 64u},
+};
+
+// Diagnostics: chains x draws. The crossing in that product moves by less than
+// the run-to-run spread between dim 3 and dim 3730, so one row covers the range.
+// It stops exactly at the split threshold below: above it the hetero split beat
+// both single engines (39 ms against 71 on the CPU and 78 on the GPU at dim
+// 2228, 350 chains x 256 draws), so that range stays with the split.
+static const mcmc_cut_row g_mcmc_cut_diag[] = {
+    {1u, 65535u},
+};
+
+#define MCMC_CUT_N(t) (sizeof(t) / sizeof((t)[0]))
+
+static pthread_once_t g_mcmc_cut_once = PTHREAD_ONCE_INIT;
+static uint32_t g_mcmc_cut_width = 10u;
+
+static void detect_mcmc_cut_width(void)
+{
+    uint32_t cores = 0u;
+    size_t sz = sizeof cores;
+    if (sysctlbyname("hw.perflevel0.logicalcpu", &cores, &sz, NULL, 0) != 0 ||
+        cores == 0u) {
+        cores = 10u;
+    }
+    if (cores > BM_MCMC_MAX_THREADS) {
+        cores = BM_MCMC_MAX_THREADS;
+    }
+    g_mcmc_cut_width = cores;
+}
+
+// The crossing is measured at the tabulated dims and nowhere else, so a dim
+// exactly on a row takes that row and a dim between two rows takes the lower of
+// the two counts: a shape the grid never covered only reaches the CPU engine
+// when both of its neighbours did.
+static double mcmc_cut_at(const mcmc_cut_row *tab, size_t n, uint32_t dim)
+{
+    if (dim <= tab[0].dim) {
+        return (double)tab[0].count;
+    }
+    if (dim >= tab[n - 1u].dim) {
+        return (double)tab[n - 1u].count;
+    }
+    for (size_t i = 0u; i + 1u < n; i++) {
+        if (dim == tab[i].dim) {
+            return (double)tab[i].count;
+        }
+        if ((uint64_t)dim < (uint64_t)tab[i + 1u].dim) {
+            const uint32_t lo = tab[i].count < tab[i + 1u].count
+                                    ? tab[i].count
+                                    : tab[i + 1u].count;
+            return (double)lo;
+        }
+    }
+    return (double)tab[n - 1u].count;
+}
+
+// 1 => the CPU engine answers this shared-buffer call faster than the GPU.
+static int mcmc_auto_cpu_wins(const mcmc_cut_row *tab, size_t n, uint32_t dim,
+                              uint32_t threads, double count)
+{
+    double cut = mcmc_cut_at(tab, n, dim);
+    if (count < 1.0) {
+        count = 1.0;
+    }
+    if (threads != 0u) {
+        pthread_once(&g_mcmc_cut_once, detect_mcmc_cut_width);
+        double f = (double)threads / (double)g_mcmc_cut_width;
+        if (f > 1.0) {
+            f = 1.0;
+        }
+        cut *= f;
+    }
+    return (double)count <= cut;
+}
 // ---------------------------------------------------------------------------
 // Handle Lifecycle & Unified Buffer Validation / Model Binding Helpers
 // ---------------------------------------------------------------------------
@@ -6571,6 +6711,11 @@ bm_status bm_gpu_mcmc_hmc_f32(bm_gpu_mcmc *ctx, const bm_mcmc_model_desc *model,
             } else if (model->kind == BM_MCMC_MODEL_BAYES_LOGREG &&
                        params->n_chains >= 256u && model->n_data >= 1024u) {
                 eff = BM_MCMC_HETERO;
+            } else if (mcmc_auto_cpu_wins(
+                           g_mcmc_cut_hmc, MCMC_CUT_N(g_mcmc_cut_hmc),
+                           model->dim, params->threads,
+                           (double)params->n_chains)) {
+                eff = BM_MCMC_CPU;
             } else {
                 eff = BM_MCMC_GPU;
             }
@@ -7012,6 +7157,11 @@ bm_status bm_gpu_mcmc_nuts_f32(bm_gpu_mcmc *ctx,
         if (eff == BM_MCMC_AUTO) {
             if (any_priv) {
                 eff = BM_MCMC_GPU;
+            } else if (mcmc_auto_cpu_wins(
+                           g_mcmc_cut_nuts, MCMC_CUT_N(g_mcmc_cut_nuts),
+                           model->dim, params->threads,
+                           (double)params->n_chains)) {
+                eff = BM_MCMC_CPU;
             } else if (params->n_chains >= 256u) {
                 eff = BM_MCMC_HETERO;
             } else {
@@ -7544,7 +7694,16 @@ bm_status bm_gpu_mcmc_svgd_f32(bm_gpu_mcmc *ctx,
         }
         bm_mcmc_mode eff = ctx->mode;
         if (eff == BM_MCMC_AUTO) {
-            eff = BM_MCMC_GPU;
+            if (any_priv) {
+                eff = BM_MCMC_GPU;
+            } else if (mcmc_auto_cpu_wins(
+                           g_mcmc_cut_svgd, MCMC_CUT_N(g_mcmc_cut_svgd),
+                           model->dim, params->threads,
+                           (double)params->n_particles)) {
+                eff = BM_MCMC_CPU;
+            } else {
+                eff = BM_MCMC_GPU;
+            }
         }
         if (eff == BM_MCMC_CPU) {
             return bm_cpu_mcmc_svgd_f32(
@@ -8403,7 +8562,16 @@ bm_status bm_gpu_mcmc_pt_mala_f32(
         }
         bm_mcmc_mode eff = ctx->mode;
         if (eff == BM_MCMC_AUTO) {
-            eff = BM_MCMC_GPU;
+            if (any_priv) {
+                eff = BM_MCMC_GPU;
+            } else if (mcmc_auto_cpu_wins(
+                           g_mcmc_cut_pt, MCMC_CUT_N(g_mcmc_cut_pt),
+                           model->dim, params->threads,
+                           (double)params->n_ensembles)) {
+                eff = BM_MCMC_CPU;
+            } else {
+                eff = BM_MCMC_GPU;
+            }
         }
         if (eff == BM_MCMC_CPU) {
             return bm_cpu_mcmc_pt_mala_f32(
@@ -9028,6 +9196,11 @@ bm_status bm_gpu_mcmc_diagnostics_f32(bm_gpu_mcmc *ctx, void *draws_buf,
         if (eff == BM_MCMC_AUTO) {
             if (any_priv) {
                 eff = BM_MCMC_GPU;
+            } else if (mcmc_auto_cpu_wins(
+                           g_mcmc_cut_diag, MCMC_CUT_N(g_mcmc_cut_diag),
+                           params->dim, params->threads,
+                           (double)params->n_chains * (double)params->n_draws)) {
+                eff = BM_MCMC_CPU;
             } else if (params->dim >= 64u &&
                        (uint64_t)params->n_chains * (uint64_t)params->n_draws >=
                            65536ull) {
