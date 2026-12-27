@@ -24,6 +24,15 @@
 #define GRAPH_SSSP_ROLLING_BINS 64u
 #define GRAPH_MIN_PARALLEL_V 512u
 #define GRAPH_MIN_PARALLEL_E 4096u
+// One barrier round trip per BFS level costs 0.73 us with ten threads, so a
+// level of GRAPH_BFS_SERIAL_WIDTH vertices cannot pay for it. After
+// GRAPH_BFS_SERIAL_LEVELS such levels in a row the search finishes on one
+// thread, which is what a caterpillar or a sparse chord graph needs.
+#define GRAPH_BFS_SERIAL_WIDTH 64u
+#define GRAPH_BFS_SERIAL_LEVELS 8u
+// A level wider than this is worth the pool again: the serial run hands the
+// search back when the frontier outgrows what one thread does cheaply.
+#define GRAPH_BFS_POOL_MIN_WIDTH 256u
 
 // ---------------------------------------------------------------------------
 // Hardware Core Detection & Alignment Helpers
@@ -1138,6 +1147,12 @@ typedef struct bfs_epoch_ctx {
     uint32_t beta;
     uint32_t parts;
     uint32_t at_once;
+    uint32_t narrow_run;
+    int to_serial;
+    int handback;
+    int to_pool;
+    int no_switch;
+    int resume;
 
     uint32_t n_words;
     uint32_t *front_list;
@@ -1237,6 +1252,8 @@ static void bfs_combine_init(void *arg)
     c->max_depth = 0u;
     c->push_levels = 0u;
     c->pull_levels = 0u;
+    c->narrow_run = 0u;
+    c->to_serial = 0;
     atomic_store_explicit(&c->claim, 0u, memory_order_relaxed);
     atomic_store_explicit(&c->next_count, 0u, memory_order_relaxed);
 }
@@ -1275,6 +1292,15 @@ static void bfs_combine_after_level(void *arg)
     c->prev_size = c->cur_size;
     c->cur_size = total;
     c->cur_edges = edges;
+    if (c->no_switch) {
+        c->narrow_run = 0u;
+    } else if (total <= GRAPH_BFS_SERIAL_WIDTH) {
+        if (++c->narrow_run >= GRAPH_BFS_SERIAL_LEVELS) {
+            c->to_serial = 1;
+        }
+    } else {
+        c->narrow_run = 0u;
+    }
     if (c->edges_rem > edges) {
         c->edges_rem -= edges;
     } else {
@@ -1315,6 +1341,17 @@ static void bfs_combine_bits_done(void *arg)
     c->cur_size = atomic_load_explicit(&c->next_count, memory_order_relaxed);
     atomic_store_explicit(&c->claim, 0u, memory_order_relaxed);
     atomic_store_explicit(&c->next_count, 0u, memory_order_relaxed);
+}
+
+// 1 when a serial level has outgrown one thread and the pool should take the
+// search back. Only armed while finishing a search the pool started.
+static int bfs_hand_back(bfs_epoch_ctx *c, uint32_t width)
+{
+    if (c->handback && width > GRAPH_BFS_POOL_MIN_WIDTH) {
+        c->to_pool = 1;
+        return 1;
+    }
+    return 0;
 }
 
 static void bfs_run_serial(bfs_epoch_ctx *c, int parallel_init)
@@ -1389,6 +1426,9 @@ static void bfs_run_serial(bfs_epoch_ctx *c, int parallel_init)
             c->visited += cnt;
             c->prev_size = c->cur_size;
             c->cur_size = cnt;
+            if (bfs_hand_back(c, cnt)) {
+                return;
+            }
             uint64_t edges = (uint64_t)cnt * (uint64_t)g->max_out_deg;
             c->cur_edges = edges;
             edges_rem = (edges_rem > edges) ? (edges_rem - edges) : 0ull;
@@ -1461,6 +1501,9 @@ static void bfs_run_serial(bfs_epoch_ctx *c, int parallel_init)
             c->visited += cnt;
             c->prev_size = c->cur_size;
             c->cur_size = cnt;
+            if (bfs_hand_back(c, cnt)) {
+                return;
+            }
             c->cur_edges = edges;
             c->edges_rem = (c->edges_rem > edges) ? (c->edges_rem - edges) : 0u;
             if (v >= 256u && cnt >= c->prev_size &&
@@ -1520,6 +1563,9 @@ static void bfs_run_serial(bfs_epoch_ctx *c, int parallel_init)
             c->visited += cnt;
             c->prev_size = c->cur_size;
             c->cur_size = cnt;
+            if (bfs_hand_back(c, cnt)) {
+                return;
+            }
             c->cur_edges = edges;
             c->edges_rem = (c->edges_rem > edges) ? (c->edges_rem - edges) : 0u;
             if (cnt < c->prev_size && cnt < (v / c->beta)) {
@@ -1556,14 +1602,16 @@ static void bfs_epoch_worker(void *arg, uint32_t tid)
     const uint32_t P = c->parts;
     _Atomic int32_t *adist = (_Atomic int32_t *)c->dist;
 
-    // Parallel initialization (vis_bits/front_bits are built lazily on pull)
-    const uint32_t vs = (uint32_t)(((uint64_t)tid * v) / P);
-    const uint32_t ve = (uint32_t)(((uint64_t)(tid + 1u) * v) / P);
-    bfs_fill_init_range(c->dist, c->parent, vs, ve);
+    // Parallel initialization (vis_bits/front_bits are built lazily on pull).
+    // A handed-back search resumes on the state the serial phase left behind.
     const uint32_t ws = (uint32_t)(((uint64_t)tid * nw) / P);
     const uint32_t we = (uint32_t)(((uint64_t)(tid + 1u) * nw) / P);
-
-    graph_barrier_sync(&c->bar, bfs_combine_init, c);
+    if (!c->resume) {
+        const uint32_t vs = (uint32_t)(((uint64_t)tid * v) / P);
+        const uint32_t ve = (uint32_t)(((uint64_t)(tid + 1u) * v) / P);
+        bfs_fill_init_range(c->dist, c->parent, vs, ve);
+        graph_barrier_sync(&c->bar, bfs_combine_init, c);
+    }
 
     const uint32_t *rp = g->row_ptr;
     const uint32_t *ci = g->col_idx;
@@ -1572,6 +1620,9 @@ static void bfs_epoch_worker(void *arg, uint32_t tid)
     const uint32_t *od = g->out_deg;
 
     while (!c->done) {
+        if (c->to_serial) {
+            break;
+        }
         const int32_t nd = c->depth + 1;
         uint32_t lcnt = 0u;
         uint64_t ledges = 0ull;
@@ -1916,6 +1967,19 @@ bm_status bm_cpu_graph_bfs(bm_cpu_graph *g, uint32_t source, int32_t *dist,
     } else {
         graph_barrier_init(&ctx.bar, parts);
         bm_sme_pool_run_report(bfs_epoch_worker, &ctx, parts, &ctx.at_once);
+        if (ctx.to_serial && ctx.at_once == ctx.parts) {
+            ctx.handback = 1;
+            bfs_run_serial(&ctx, 0);
+            if (ctx.to_pool) {
+                ctx.no_switch = 1;
+                ctx.handback = 0;
+                ctx.resume = 1;
+                ctx.at_once = 0;
+                graph_barrier_init(&ctx.bar, parts);
+                bm_sme_pool_run_report(bfs_epoch_worker, &ctx, parts,
+                                       &ctx.at_once);
+            }
+        }
     }
 
     cpu_scratch_release(slot, sc);
