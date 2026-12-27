@@ -607,6 +607,53 @@ static csr_graph make_grid_graph(uint32_t rows, uint32_t cols, float scale,
     return (csr_graph){V, e, rp, ci, cap};
 }
 
+// 8-connected cut grid with checkerboard terminal arcs: arcs stay next to
+// their source vertex and E ~ 8V, the shape a graph cut on an image takes.
+static csr_graph make_mesh8_graph(uint32_t side, uint64_t seed)
+{
+    const uint32_t M = side * side;
+    const uint32_t V = M + 2u;
+    const uint32_t max_e = 10u * V;
+    uint32_t *rp = (uint32_t *)calloc(V + 1u, sizeof(uint32_t));
+    uint32_t *ci = (uint32_t *)malloc(max_e * sizeof(uint32_t));
+    float *cap = (float *)malloc(max_e * sizeof(float));
+    rng64 rng = {seed ^ 0x0C7A9D11ull};
+    uint32_t e = 0u;
+    rp[0] = e;
+    for (uint32_t idx = 0u; idx < M; idx++) {
+        if (idx % side < side / 2u &&
+            (((idx / side) + (idx % side)) & 1u) == 0u) {
+            ci[e] = idx + 1u;
+            cap[e++] = 0.2f + 1.2f * (float)rng_u01(&rng);
+        }
+    }
+    rp[1] = e;
+    for (uint32_t idx = 0u; idx < M; idx++) {
+        const uint32_t u = idx + 1u;
+        const int32_t r = (int32_t)(idx / side), c = (int32_t)(idx % side);
+        rp[u] = e;
+        for (int32_t dr = -1; dr <= 1; dr++) {
+            for (int32_t dc = -1; dc <= 1; dc++) {
+                if (dr == 0 && dc == 0) continue;
+                const int32_t rr = r + dr, cc = c + dc;
+                if (rr < 0 || rr >= (int32_t)side || cc < 0 ||
+                    cc >= (int32_t)side) {
+                    continue;
+                }
+                ci[e] = (uint32_t)rr * side + (uint32_t)cc + 1u;
+                cap[e++] = 0.2f + 1.2f * (float)rng_u01(&rng);
+            }
+        }
+        if (r + 1 == (int32_t)side) {
+            ci[e] = V - 1u;
+            cap[e++] = 0.2f + 1.2f * (float)rng_u01(&rng);
+        }
+    }
+    rp[V - 1u] = e;
+    rp[V] = e;
+    return (csr_graph){V, e, rp, ci, cap};
+}
+
 static void make_planted_3sat(uint32_t n_vars, uint32_t n_clauses,
                               uint64_t seed, uint32_t *c_ptr, int32_t *c_lits)
 {
@@ -2054,6 +2101,114 @@ static void test_hw_all_ops(id<MTLDevice> dev, id<MTLCommandQueue> q)
         }
         free(caps);
         free_graph(&g);
+    }
+
+    // 7. AUTO routes this 64x64 grid to the CPU engine (V=4096, E=16128,
+    //    capacities within 22x) while B*(V+E)*32 is past 500000, so the
+    //    routed output must be the CPU solver's, bit for bit.
+    {
+        csr_graph a = make_grid_graph(64u, 64u, 1.0f, 15812ull);
+        float *fl_cpu = (float *)malloc(a.E * 4u);
+        float *fl_auto = (float *)malloc(a.E * 4u);
+        float mf_cpu[1], mf_auto[1];
+        uint8_t *cm_cpu = (uint8_t *)malloc(a.V);
+        uint8_t *cm_auto = (uint8_t *)malloc(a.V);
+        bm_comb_maxflow_desc d = {.n_verts = a.V, .n_edges = a.E, .batch = 1u,
+                                  .source = 0u, .sink = a.V - 1u};
+        CHECK_OK(bm_cpu_comb_maxflow_f32(&d, a.rp, a.ci, a.cap, fl_cpu, mf_cpu,
+                                         cm_cpu, NULL, NULL),
+                 "MF cpu 64x64");
+        id<MTLBuffer> arp = make_shared(dev, a.rp, (a.V + 1u) * 4u);
+        id<MTLBuffer> aci = make_shared(dev, a.ci, a.E * 4u);
+        id<MTLBuffer> acp = make_shared(dev, a.cap, a.E * 4u);
+        id<MTLBuffer> afl = make_shared(dev, NULL, a.E * 4u);
+        id<MTLBuffer> amf = make_shared(dev, NULL, 4u);
+        id<MTLBuffer> acm = make_shared(dev, NULL, a.V);
+        bm_comb_info info;
+        CHECK_OK(bm_gpu_comb_maxflow_f32(ca, &d, (__bridge void *)arp,
+                                         (__bridge void *)aci,
+                                         (__bridge void *)acp,
+                                         (__bridge void *)afl,
+                                         (__bridge void *)amf,
+                                         (__bridge void *)acm, NULL, &info),
+                 "MF AUTO 64x64");
+        CHECK(info.cpu_items == 1u && info.gpu_items == 0u,
+              "AUTO must run this graph on the CPU engine (cpu_items=%llu "
+              "gpu_items=%llu)",
+              (unsigned long long)info.cpu_items,
+              (unsigned long long)info.gpu_items);
+        memcpy(fl_auto, afl.contents, a.E * 4u);
+        memcpy(mf_auto, amf.contents, 4u);
+        memcpy(cm_auto, acm.contents, a.V);
+        CHECK(memcmp(fl_cpu, fl_auto, a.E * 4u) == 0,
+              "AUTO flow must match the CPU engine on a CPU-routed graph");
+        CHECK(memcmp(mf_cpu, mf_auto, 4u) == 0,
+              "AUTO max flow %.9g must match the CPU engine's %.9g",
+              (double)mf_auto[0], (double)mf_cpu[0]);
+        CHECK(memcmp(cm_cpu, cm_auto, a.V) == 0,
+              "AUTO cut must match the CPU engine's on a CPU-routed graph");
+        audit_maxflow_outputs(&d, a.rp, a.ci, a.cap, fl_auto, mf_auto, cm_auto,
+                              1, "MF AUTO 64x64");
+        free(fl_cpu);
+        free(fl_auto);
+        free(cm_cpu);
+        free(cm_auto);
+        free_graph(&a);
+    }
+
+    // 8. AUTO keeps a local-arc mesh on the CPU past the V=32768 cut: this
+    //    192x192 8-connected cut grid has V=36866, E=301k and every arc next
+    //    to its source vertex, so the GPU's one-wavefront-per-step cost loses
+    //    to the CPU at every size measured. The output must be the CPU
+    //    solver's, bit for bit.
+    {
+        csr_graph a = make_mesh8_graph(192u, 15820ull);
+        float *fl_cpu = (float *)malloc(a.E * 4u);
+        float *fl_auto = (float *)malloc(a.E * 4u);
+        float mf_cpu[1], mf_auto[1];
+        uint8_t *cm_cpu = (uint8_t *)malloc(a.V);
+        uint8_t *cm_auto = (uint8_t *)malloc(a.V);
+        bm_comb_maxflow_desc d = {.n_verts = a.V, .n_edges = a.E, .batch = 1u,
+                                  .source = 0u, .sink = a.V - 1u};
+        CHECK_OK(bm_cpu_comb_maxflow_f32(&d, a.rp, a.ci, a.cap, fl_cpu, mf_cpu,
+                                         cm_cpu, NULL, NULL),
+                 "MF cpu mesh8 192");
+        id<MTLBuffer> arp = make_shared(dev, a.rp, (a.V + 1u) * 4u);
+        id<MTLBuffer> aci = make_shared(dev, a.ci, a.E * 4u);
+        id<MTLBuffer> acp = make_shared(dev, a.cap, a.E * 4u);
+        id<MTLBuffer> afl = make_shared(dev, NULL, a.E * 4u);
+        id<MTLBuffer> amf = make_shared(dev, NULL, 4u);
+        id<MTLBuffer> acm = make_shared(dev, NULL, a.V);
+        bm_comb_info info;
+        CHECK_OK(bm_gpu_comb_maxflow_f32(ca, &d, (__bridge void *)arp,
+                                         (__bridge void *)aci,
+                                         (__bridge void *)acp,
+                                         (__bridge void *)afl,
+                                         (__bridge void *)amf,
+                                         (__bridge void *)acm, NULL, &info),
+                 "MF AUTO mesh8 192");
+        CHECK(info.cpu_items == 1u && info.gpu_items == 0u,
+              "AUTO must keep a local-arc mesh on the CPU engine "
+              "(cpu_items=%llu gpu_items=%llu)",
+              (unsigned long long)info.cpu_items,
+              (unsigned long long)info.gpu_items);
+        memcpy(fl_auto, afl.contents, a.E * 4u);
+        memcpy(mf_auto, amf.contents, 4u);
+        memcpy(cm_auto, acm.contents, a.V);
+        CHECK(memcmp(fl_cpu, fl_auto, a.E * 4u) == 0,
+              "AUTO flow must match the CPU engine on a mesh");
+        CHECK(memcmp(mf_cpu, mf_auto, 4u) == 0,
+              "AUTO max flow %.9g must match the CPU engine's %.9g",
+              (double)mf_auto[0], (double)mf_cpu[0]);
+        CHECK(memcmp(cm_cpu, cm_auto, a.V) == 0,
+              "AUTO cut must match the CPU engine's on a mesh");
+        audit_maxflow_outputs(&d, a.rp, a.ci, a.cap, fl_auto, mf_auto, cm_auto,
+                              1, "MF AUTO mesh8 192");
+        free(fl_cpu);
+        free(fl_auto);
+        free(cm_cpu);
+        free(cm_auto);
+        free_graph(&a);
     }
 
     bm_gpu_comb_free(cg);
