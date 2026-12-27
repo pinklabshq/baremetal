@@ -3170,6 +3170,32 @@ struct bm_gpu_gr {
     uint32_t cal_rr[HOP_COUNT];
 };
 
+static pthread_mutex_t g_gr_build_lock = PTHREAD_MUTEX_INITIALIZER;
+
+// The per-device pipeline cache is built by the first encode that needs it, so
+// a context created for the CPU path never compiles shaders it will not use.
+// The device-keyed lookup stays the single source of truth. Once the cache
+// exists the read is one acquire load; the lock is only taken to build it.
+static gr_gpu_cache *lazy_cache_build(bm_gpu_gr *c, char *msg, size_t msg_sz)
+{
+    if (c == NULL) return NULL;
+    gr_gpu_cache *have = __atomic_load_n(&c->cache, __ATOMIC_ACQUIRE);
+    if (have != NULL) return have;
+    pthread_mutex_lock(&g_gr_build_lock);
+    if (c->cache == NULL) {
+        gr_gpu_cache *built = get_gr_cache(c->dev, msg, msg_sz);
+        if (built != NULL) __atomic_store_n(&c->cache, built, __ATOMIC_RELEASE);
+    }
+    gr_gpu_cache *out = __atomic_load_n(&c->cache, __ATOMIC_ACQUIRE);
+    pthread_mutex_unlock(&g_gr_build_lock);
+    return out;
+}
+
+static gr_gpu_cache *lazy_cache_get(const bm_gpu_gr *ctx_in)
+{
+    return lazy_cache_build((bm_gpu_gr *)ctx_in, NULL, 0u);
+}
+
 static uint64_t gr_shape_key(uint32_t op, uint64_t a, uint64_t b, uint64_t c,
                              uint64_t d)
 {
@@ -3452,8 +3478,6 @@ bm_status bm_gpu_gr_create(void *device, void *queue, bm_gr_mode mode,
         set_msg(message, message_size, "queue does not belong to device");
         return BM_ERR_ARG;
     }
-    gr_gpu_cache *cache = get_gr_cache(dev, message, message_size);
-    if (cache == NULL) return BM_ERR_METAL;
 
     BmGrScratchPool *pool = [[BmGrScratchPool alloc] init];
     if (pool == nil) {
@@ -3467,11 +3491,19 @@ bm_status bm_gpu_gr_create(void *device, void *queue, bm_gr_mode mode,
     }
     ctx->dev = dev;
     ctx->queue = q;
-    ctx->cache = cache;
     ctx->pool = pool;
     ctx->mode = mode;
     ctx->split_override = 0.0f;
     pthread_mutex_init(&ctx->cal_lock, NULL);
+    // A GPU or HETERO context encodes on its first call, so its cache is built
+    // here and a shader that will not compile is reported from create with the
+    // caller's message, as before. CPU and AUTO may never encode, so they build
+    // it on the first encode that needs it.
+    if (mode != BM_GR_CPU && mode != BM_GR_AUTO &&
+        lazy_cache_build(ctx, message, message_size) == NULL) {
+        bm_gpu_gr_free(ctx);
+        return BM_ERR_METAL;
+    }
     *out = ctx;
     return BM_OK;
 }
@@ -3560,6 +3592,7 @@ static bm_status kerr_encode_core(bm_gpu_gr *ctx, id<MTLCommandBuffer> cb,
                                   const bm_gr_kerr_ray_params *params,
                                   uint32_t r0, uint32_t r1, int want_stats)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     double m = (double)params->mass, a = (double)params->spin;
     double rp = m + sqrt(fmax(0.0, m * m - a * a));
     double isco = bm_gr_kerr_isco(m, a, params->retrograde);
@@ -3589,18 +3622,18 @@ static bm_status kerr_encode_core(bm_gpu_gr *ctx, id<MTLCommandBuffer> cb,
     id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
     if (enc == nil) return BM_ERR_METAL;
 
-    encode_init_stat(enc, ctx->cache, sc);
+    encode_init_stat(enc, lazy_cache_get(ctx), sc);
 
     uint32_t cnt = r1 - r0;
     if (cnt > 0u) {
-        [enc setComputePipelineState:ctx->cache->pso[KP_KERR_RAY]];
+        [enc setComputePipelineState:lazy_cache_get(ctx)->pso[KP_KERR_RAY]];
         [enc setBuffer:(__bridge id<MTLBuffer>)rays_in.buf
                 offset:rays_in.off
                atIndex:0u];
         [enc setBuffer:(__bridge id<MTLBuffer>)ray_out.buf
                 offset:ray_out.off
                atIndex:1u];
-        bind_buf_or_dummy(enc, status_out, ctx->cache->dummy_buf, 2u);
+        bind_buf_or_dummy(enc, status_out, lazy_cache_get(ctx)->dummy_buf, 2u);
         [enc setBuffer:sc->_sh[SH_STAT] offset:0u atIndex:3u];
         [enc setBytes:&kp length:sizeof kp atIndex:4u];
         [enc dispatchThreadgroups:MTLSizeMake(div_up(cnt, 256u), 1u, 1u)
@@ -3615,11 +3648,11 @@ static bm_status kerr_encode_core(bm_gpu_gr *ctx, id<MTLCommandBuffer> cb,
         rp_s.col_a = 4u; // intensity
         rp_s.col_b = 5u; // ham_err
         rp_s.mode = 0u;
-        [enc setComputePipelineState:ctx->cache->pso[KP_REDUCE_STATS]];
+        [enc setComputePipelineState:lazy_cache_get(ctx)->pso[KP_REDUCE_STATS]];
         [enc setBuffer:(__bridge id<MTLBuffer>)ray_out.buf
                 offset:ray_out.off + (size_t)r0 * 8u * sizeof(float)
                atIndex:0u];
-        [enc setBuffer:ctx->cache->dummy_buf offset:0u atIndex:1u];
+        [enc setBuffer:lazy_cache_get(ctx)->dummy_buf offset:0u atIndex:1u];
         [enc setBuffer:sc->_sh[SH_STAT] offset:0u atIndex:2u];
         [enc setBytes:&rp_s length:sizeof rp_s atIndex:3u];
         [enc dispatchThreadgroups:MTLSizeMake(1u, 1u, 1u)
@@ -3633,7 +3666,7 @@ static bm_status kerr_encode_core(bm_gpu_gr *ctx, id<MTLCommandBuffer> cb,
         sp.div_tot = 0u;
         sp.div_aux = cnt;
         sp.use_counts = 1u;
-        encode_write_summary(enc, ctx->cache, sc, summary, &sp);
+        encode_write_summary(enc, lazy_cache_get(ctx), sc, summary, &sp);
     }
 
     [enc endEncoding];
@@ -3872,6 +3905,7 @@ static bm_status bssn_encode_core(bm_gpu_gr *ctx, id<MTLCommandBuffer> cb,
                                   const bm_gr_bssn_params *params,
                                   int want_stats)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     const uint64_t N =
         (uint64_t)params->nx * (uint64_t)params->ny * (uint64_t)params->nz;
     const size_t sz_st = (size_t)(N * BM_GR_BSSN_FIELDS * sizeof(float));
@@ -3908,12 +3942,12 @@ static bm_status bssn_encode_core(bm_gpu_gr *ctx, id<MTLCommandBuffer> cb,
     id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
     if (enc == nil) return BM_ERR_METAL;
 
-    encode_init_stat(enc, ctx->cache, sc);
+    encode_init_stat(enc, lazy_cache_get(ctx), sc);
 
     // Pass 1: Validate all 24*N inputs (NONFINITE > RANGE)
     uint32_t val_tgs = div_up((uint32_t)N, 256u);
     if (val_tgs > 256u) val_tgs = 256u;
-    [enc setComputePipelineState:ctx->cache->pso[KP_BSSN_VAL]];
+    [enc setComputePipelineState:lazy_cache_get(ctx)->pso[KP_BSSN_VAL]];
     [enc setBuffer:(__bridge id<MTLBuffer>)state_in.buf
             offset:state_in.off
            atIndex:0u];
@@ -3934,7 +3968,7 @@ static bm_status bssn_encode_core(bm_gpu_gr *ctx, id<MTLCommandBuffer> cb,
     id<MTLBuffer> u_t0 = sc->_pv[PV_B];
     id<MTLBuffer> u_t1 = sc->_pv[PV_C];
 
-    [enc setComputePipelineState:ctx->cache->pso[KP_BSSN_RK4]];
+    [enc setComputePipelineState:lazy_cache_get(ctx)->pso[KP_BSSN_RK4]];
     for (uint32_t step = 0u; step < params->n_steps; step++) {
         id<MTLBuffer> base_b = (step == 0u) ? in_b : out_b;
         size_t base_off = (step == 0u) ? in_off : out_off;
@@ -3961,7 +3995,7 @@ static bm_status bssn_encode_core(bm_gpu_gr *ctx, id<MTLCommandBuffer> cb,
                                 ? (__bridge id<MTLBuffer>)constraints_out.buf
                                 : sc->_pv[PV_D];
         size_t c_off = constraints_out.buf != NULL ? constraints_out.off : 0u;
-        [enc setComputePipelineState:ctx->cache->pso[KP_BSSN_CONS]];
+        [enc setComputePipelineState:lazy_cache_get(ctx)->pso[KP_BSSN_CONS]];
         [enc setBuffer:out_b offset:out_off atIndex:0u];
         [enc setBuffer:c_b offset:c_off atIndex:1u];
         [enc setBuffer:sc->_sh[SH_STAT] offset:0u atIndex:2u];
@@ -3973,7 +4007,7 @@ static bm_status bssn_encode_core(bm_gpu_gr *ctx, id<MTLCommandBuffer> cb,
             memset(&rp_s, 0, sizeof rp_s);
             rp_s.count = (uint32_t)N;
             rp_s.mode = 2u;
-            [enc setComputePipelineState:ctx->cache->pso[KP_REDUCE_STATS]];
+            [enc setComputePipelineState:lazy_cache_get(ctx)->pso[KP_REDUCE_STATS]];
             [enc setBuffer:out_b offset:out_off atIndex:0u];
             [enc setBuffer:c_b offset:c_off atIndex:1u];
             [enc setBuffer:sc->_sh[SH_STAT] offset:0u atIndex:2u];
@@ -3994,7 +4028,7 @@ static bm_status bssn_encode_core(bm_gpu_gr *ctx, id<MTLCommandBuffer> cb,
         sp.div_tot = (uint32_t)N;
         sp.div_aux = (uint32_t)N;
         sp.rms_mode = 1u;
-        encode_write_summary(enc, ctx->cache, sc, summary, &sp);
+        encode_write_summary(enc, lazy_cache_get(ctx), sc, summary, &sp);
     }
 
     [enc endEncoding];
@@ -4193,6 +4227,7 @@ static bm_status pn_encode_core(bm_gpu_gr *ctx, id<MTLCommandBuffer> cb,
                                 const bm_gr_pn_waveform_params *params,
                                 uint32_t b0, uint32_t b1, int want_stats)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     uint32_t cnt = b1 - b0;
     if (want_stats && cnt > 0u) {
         if (![sc ensurePrivSlot:PV_A
@@ -4218,10 +4253,10 @@ static bm_status pn_encode_core(bm_gpu_gr *ctx, id<MTLCommandBuffer> cb,
     id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
     if (enc == nil) return BM_ERR_METAL;
 
-    encode_init_stat(enc, ctx->cache, sc);
+    encode_init_stat(enc, lazy_cache_get(ctx), sc);
 
     if (cnt > 0u) {
-        [enc setComputePipelineState:ctx->cache->pso[KP_PN_WAVE]];
+        [enc setComputePipelineState:lazy_cache_get(ctx)->pso[KP_PN_WAVE]];
         [enc setBuffer:(__bridge id<MTLBuffer>)binaries_in.buf
                 offset:binaries_in.off
                atIndex:0u];
@@ -4231,9 +4266,9 @@ static bm_status pn_encode_core(bm_gpu_gr *ctx, id<MTLCommandBuffer> cb,
         [enc setBuffer:(__bridge id<MTLBuffer>)h_cross_out.buf
                 offset:h_cross_out.off
                atIndex:2u];
-        bind_buf_or_dummy(enc, x_out, ctx->cache->dummy_buf, 3u);
-        bind_buf_or_dummy(enc, phase_out, ctx->cache->dummy_buf, 4u);
-        [enc setBuffer:(want_stats ? sc->_pv[PV_A] : ctx->cache->dummy_buf)
+        bind_buf_or_dummy(enc, x_out, lazy_cache_get(ctx)->dummy_buf, 3u);
+        bind_buf_or_dummy(enc, phase_out, lazy_cache_get(ctx)->dummy_buf, 4u);
+        [enc setBuffer:(want_stats ? sc->_pv[PV_A] : lazy_cache_get(ctx)->dummy_buf)
                 offset:0u
                atIndex:5u];
         [enc setBuffer:sc->_sh[SH_STAT] offset:0u atIndex:6u];
@@ -4249,7 +4284,7 @@ static bm_status pn_encode_core(bm_gpu_gr *ctx, id<MTLCommandBuffer> cb,
         memset(&r1, 0, sizeof r1);
         r1.count = cnt * params->n_samples;
         r1.mode = 1u;
-        [enc setComputePipelineState:ctx->cache->pso[KP_REDUCE_STATS]];
+        [enc setComputePipelineState:lazy_cache_get(ctx)->pso[KP_REDUCE_STATS]];
         [enc setBuffer:(__bridge id<MTLBuffer>)h_plus_out.buf
                 offset:h_plus_out.off + base_off
                atIndex:0u];
@@ -4266,7 +4301,7 @@ static bm_status pn_encode_core(bm_gpu_gr *ctx, id<MTLCommandBuffer> cb,
         r4.count = cnt;
         r4.mode = 4u;
         [enc setBuffer:sc->_pv[PV_A] offset:0u atIndex:0u];
-        [enc setBuffer:ctx->cache->dummy_buf offset:0u atIndex:1u];
+        [enc setBuffer:lazy_cache_get(ctx)->dummy_buf offset:0u atIndex:1u];
         [enc setBuffer:sc->_sh[SH_STAT] offset:0u atIndex:2u];
         [enc setBytes:&r4 length:sizeof r4 atIndex:3u];
         [enc dispatchThreadgroups:MTLSizeMake(1u, 1u, 1u)
@@ -4283,7 +4318,7 @@ static bm_status pn_encode_core(bm_gpu_gr *ctx, id<MTLCommandBuffer> cb,
         sp.div_tot = 0u;
         sp.div_aux = cnt;
         sp.use_counts = 2u;
-        encode_write_summary(enc, ctx->cache, sc, summary, &sp);
+        encode_write_summary(enc, lazy_cache_get(ctx), sc, summary, &sp);
     }
 
     [enc endEncoding];
@@ -4555,6 +4590,7 @@ static bm_status mf_encode_core(bm_gpu_gr *ctx, id<MTLCommandBuffer> cb,
                                 const bm_gr_matched_filter_params *params,
                                 uint32_t k0, uint32_t k1, int want_stats)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     const uint32_t cnt = k1 - k0;
     const uint32_t nfft = params->n_fft;
     const uint32_t half_n = nfft >> 1u;
@@ -4592,13 +4628,13 @@ static bm_status mf_encode_core(bm_gpu_gr *ctx, id<MTLCommandBuffer> cb,
     id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
     if (enc == nil) return BM_ERR_METAL;
 
-    encode_init_stat(enc, ctx->cache, sc);
+    encode_init_stat(enc, lazy_cache_get(ctx), sc);
 
     // Pass 1: Validate shared strain_fd and psd
     uint32_t stride_c = half_n + 1u;
     uint32_t vtgs = div_up(stride_c, 256u);
     if (vtgs > 64u) vtgs = 64u;
-    [enc setComputePipelineState:ctx->cache->pso[KP_MF_VAL_SH]];
+    [enc setComputePipelineState:lazy_cache_get(ctx)->pso[KP_MF_VAL_SH]];
     [enc setBuffer:(__bridge id<MTLBuffer>)strain_fd.buf
             offset:strain_fd.off
            atIndex:0u];
@@ -4611,7 +4647,7 @@ static bm_status mf_encode_core(bm_gpu_gr *ctx, id<MTLCommandBuffer> cb,
     if (cnt > 0u) {
         if (!is_large) {
             uint32_t pso_id = (nfft == 8192u) ? KP_MF_8K : KP_MF_SMALL;
-            [enc setComputePipelineState:ctx->cache->pso[pso_id]];
+            [enc setComputePipelineState:lazy_cache_get(ctx)->pso[pso_id]];
             [enc setBuffer:(__bridge id<MTLBuffer>)strain_fd.buf
                     offset:strain_fd.off
                    atIndex:0u];
@@ -4621,21 +4657,21 @@ static bm_status mf_encode_core(bm_gpu_gr *ctx, id<MTLCommandBuffer> cb,
             [enc setBuffer:(__bridge id<MTLBuffer>)psd.buf
                     offset:psd.off
                    atIndex:2u];
-            [enc setBuffer:ctx->cache->tw_buf offset:0u atIndex:3u];
+            [enc setBuffer:lazy_cache_get(ctx)->tw_buf offset:0u atIndex:3u];
             [enc setBuffer:(__bridge id<MTLBuffer>)triggers_out.buf
                     offset:triggers_out.off
                    atIndex:4u];
             [enc setBuffer:(__bridge id<MTLBuffer>)peak_idx_out.buf
                     offset:peak_idx_out.off
                    atIndex:5u];
-            bind_buf_or_dummy(enc, snr_ts_out, ctx->cache->dummy_buf, 6u);
+            bind_buf_or_dummy(enc, snr_ts_out, lazy_cache_get(ctx)->dummy_buf, 6u);
             [enc setBuffer:sc->_sh[SH_STAT] offset:0u atIndex:7u];
             [enc setBytes:&mp length:sizeof mp atIndex:8u];
             [enc dispatchThreadgroups:MTLSizeMake(cnt, 1u, 1u)
                 threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
         } else {
             // Large FFT Bailey 4-Step path (N = 16384, 32768, 65536)
-            [enc setComputePipelineState:ctx->cache->pso[KP_MF_LG_PREP]];
+            [enc setComputePipelineState:lazy_cache_get(ctx)->pso[KP_MF_LG_PREP]];
             [enc setBuffer:(__bridge id<MTLBuffer>)strain_fd.buf
                     offset:strain_fd.off
                    atIndex:0u];
@@ -4652,25 +4688,25 @@ static bm_status mf_encode_core(bm_gpu_gr *ctx, id<MTLCommandBuffer> cb,
             [enc dispatchThreadgroups:MTLSizeMake(cnt, 1u, 1u)
                 threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
 
-            [enc setComputePipelineState:ctx->cache->pso[KP_MF_BAILEY_COL]];
+            [enc setComputePipelineState:lazy_cache_get(ctx)->pso[KP_MF_BAILEY_COL]];
             [enc setBuffer:sc->_pv[PV_A] offset:0u atIndex:0u];
             [enc setBuffer:sc->_pv[PV_B] offset:0u atIndex:1u];
-            [enc setBuffer:ctx->cache->tw_buf offset:0u atIndex:2u];
+            [enc setBuffer:lazy_cache_get(ctx)->tw_buf offset:0u atIndex:2u];
             [enc setBuffer:sc->_sh[SH_STAT] offset:0u atIndex:3u];
             [enc setBytes:&mp length:sizeof mp atIndex:4u];
             [enc dispatchThreadgroups:MTLSizeMake(mp.b_r, 2u * cnt, 1u)
                 threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
 
-            [enc setComputePipelineState:ctx->cache->pso[KP_MF_BAILEY_ROW]];
+            [enc setComputePipelineState:lazy_cache_get(ctx)->pso[KP_MF_BAILEY_ROW]];
             [enc setBuffer:sc->_pv[PV_B] offset:0u atIndex:0u];
             [enc setBuffer:sc->_pv[PV_A] offset:0u atIndex:1u];
-            [enc setBuffer:ctx->cache->tw_buf offset:0u atIndex:2u];
+            [enc setBuffer:lazy_cache_get(ctx)->tw_buf offset:0u atIndex:2u];
             [enc setBuffer:sc->_sh[SH_STAT] offset:0u atIndex:3u];
             [enc setBytes:&mp length:sizeof mp atIndex:4u];
             [enc dispatchThreadgroups:MTLSizeMake(mp.b_c, 2u * cnt, 1u)
                 threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
 
-            [enc setComputePipelineState:ctx->cache->pso[KP_MF_LG_FIN]];
+            [enc setComputePipelineState:lazy_cache_get(ctx)->pso[KP_MF_LG_FIN]];
             [enc setBuffer:(__bridge id<MTLBuffer>)strain_fd.buf
                     offset:strain_fd.off
                    atIndex:0u];
@@ -4688,7 +4724,7 @@ static bm_status mf_encode_core(bm_gpu_gr *ctx, id<MTLCommandBuffer> cb,
             [enc setBuffer:(__bridge id<MTLBuffer>)peak_idx_out.buf
                     offset:peak_idx_out.off
                    atIndex:6u];
-            bind_buf_or_dummy(enc, snr_ts_out, ctx->cache->dummy_buf, 7u);
+            bind_buf_or_dummy(enc, snr_ts_out, lazy_cache_get(ctx)->dummy_buf, 7u);
             [enc setBuffer:sc->_sh[SH_STAT] offset:0u atIndex:8u];
             [enc setBytes:&mp length:sizeof mp atIndex:9u];
             [enc dispatchThreadgroups:MTLSizeMake(cnt, 1u, 1u)
@@ -4704,11 +4740,11 @@ static bm_status mf_encode_core(bm_gpu_gr *ctx, id<MTLCommandBuffer> cb,
         rp_s.col_a = 1u; // peak_snr
         rp_s.col_b = 3u; // chisq_r
         rp_s.mode = 0u;
-        [enc setComputePipelineState:ctx->cache->pso[KP_REDUCE_STATS]];
+        [enc setComputePipelineState:lazy_cache_get(ctx)->pso[KP_REDUCE_STATS]];
         [enc setBuffer:(__bridge id<MTLBuffer>)triggers_out.buf
                 offset:triggers_out.off + (size_t)k0 * 4u * sizeof(float)
                atIndex:0u];
-        [enc setBuffer:ctx->cache->dummy_buf offset:0u atIndex:1u];
+        [enc setBuffer:lazy_cache_get(ctx)->dummy_buf offset:0u atIndex:1u];
         [enc setBuffer:sc->_sh[SH_STAT] offset:0u atIndex:2u];
         [enc setBytes:&rp_s length:sizeof rp_s atIndex:3u];
         [enc dispatchThreadgroups:MTLSizeMake(1u, 1u, 1u)
@@ -4725,7 +4761,7 @@ static bm_status mf_encode_core(bm_gpu_gr *ctx, id<MTLCommandBuffer> cb,
         sp.c3 = params->k_max - params->k_min + 1u;
         sp.div_tot = cnt;
         sp.div_aux = cnt;
-        encode_write_summary(enc, ctx->cache, sc, summary, &sp);
+        encode_write_summary(enc, lazy_cache_get(ctx), sc, summary, &sp);
     }
 
     [enc endEncoding];
@@ -4964,6 +5000,7 @@ static bm_status tov_encode_core(bm_gpu_gr *ctx, id<MTLCommandBuffer> cb,
                                  const bm_gr_tov_params *params, uint32_t s0,
                                  uint32_t s1, int want_stats)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     GrTovP tp;
     memset(&tp, 0, sizeof tp);
     tp.n_stars = params->n_stars;
@@ -4993,11 +5030,11 @@ static bm_status tov_encode_core(bm_gpu_gr *ctx, id<MTLCommandBuffer> cb,
     id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
     if (enc == nil) return BM_ERR_METAL;
 
-    encode_init_stat(enc, ctx->cache, sc);
+    encode_init_stat(enc, lazy_cache_get(ctx), sc);
 
     uint32_t cnt = s1 - s0;
     if (cnt > 0u) {
-        [enc setComputePipelineState:ctx->cache->pso[KP_TOV]];
+        [enc setComputePipelineState:lazy_cache_get(ctx)->pso[KP_TOV]];
         [enc setBuffer:(__bridge id<MTLBuffer>)stars_in.buf
                 offset:stars_in.off
                atIndex:0u];
@@ -5018,11 +5055,11 @@ static bm_status tov_encode_core(bm_gpu_gr *ctx, id<MTLCommandBuffer> cb,
         rp_s.col_a = 0u; // M
         rp_s.col_b = 1u; // R
         rp_s.mode = 0u;
-        [enc setComputePipelineState:ctx->cache->pso[KP_REDUCE_STATS]];
+        [enc setComputePipelineState:lazy_cache_get(ctx)->pso[KP_REDUCE_STATS]];
         [enc setBuffer:(__bridge id<MTLBuffer>)tov_out.buf
                 offset:tov_out.off + (size_t)s0 * 8u * sizeof(float)
                atIndex:0u];
-        [enc setBuffer:ctx->cache->dummy_buf offset:0u atIndex:1u];
+        [enc setBuffer:lazy_cache_get(ctx)->dummy_buf offset:0u atIndex:1u];
         [enc setBuffer:sc->_sh[SH_STAT] offset:0u atIndex:2u];
         [enc setBytes:&rp_s length:sizeof rp_s atIndex:3u];
         [enc dispatchThreadgroups:MTLSizeMake(1u, 1u, 1u)
@@ -5039,7 +5076,7 @@ static bm_status tov_encode_core(bm_gpu_gr *ctx, id<MTLCommandBuffer> cb,
         sp.c3 = (uint32_t)params->eos_mode;
         sp.div_tot = cnt;
         sp.div_aux = cnt;
-        encode_write_summary(enc, ctx->cache, sc, summary, &sp);
+        encode_write_summary(enc, lazy_cache_get(ctx), sc, summary, &sp);
     }
 
     [enc endEncoding];
@@ -5278,6 +5315,7 @@ static bm_status hydro_encode_core(bm_gpu_gr *ctx, id<MTLCommandBuffer> cb,
                                    const bm_gr_hydro_params *params,
                                    int want_stats)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     const size_t N = (size_t)params->nx * (size_t)params->ny;
     const size_t sz_c = 4u * N * sizeof(float);
     const size_t sz_p = 5u * N * sizeof(float);
@@ -5311,16 +5349,16 @@ static bm_status hydro_encode_core(bm_gpu_gr *ctx, id<MTLCommandBuffer> cb,
     id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
     if (enc == nil) return BM_ERR_METAL;
 
-    encode_init_stat(enc, ctx->cache, sc);
+    encode_init_stat(enc, lazy_cache_get(ctx), sc);
 
     // Pass 1: Validate all inputs + initial C2P recovery
     uint32_t init_tgs = div_up((uint32_t)N, 256u);
     if (init_tgs > 256u) init_tgs = 256u;
-    [enc setComputePipelineState:ctx->cache->pso[KP_HYDRO_INIT]];
+    [enc setComputePipelineState:lazy_cache_get(ctx)->pso[KP_HYDRO_INIT]];
     [enc setBuffer:(__bridge id<MTLBuffer>)cons_in.buf
             offset:cons_in.off
            atIndex:0u];
-    bind_buf_or_dummy(enc, metric_in, ctx->cache->dummy_buf, 1u);
+    bind_buf_or_dummy(enc, metric_in, lazy_cache_get(ctx)->dummy_buf, 1u);
     [enc setBuffer:(__bridge id<MTLBuffer>)cons_out.buf
             offset:cons_out.off
            atIndex:2u];
@@ -5343,7 +5381,7 @@ static bm_status hydro_encode_core(bm_gpu_gr *ctx, id<MTLCommandBuffer> cb,
         id<MTLBuffer> pout_b = (__bridge id<MTLBuffer>)prim_out.buf;
         size_t pout_off = prim_out.off;
 
-        [enc setComputePipelineState:ctx->cache->pso[KP_HYDRO_STAGE]];
+        [enc setComputePipelineState:lazy_cache_get(ctx)->pso[KP_HYDRO_STAGE]];
         for (uint32_t step = 0u; step < params->n_steps; step++) {
             id<MTLBuffer> cbase = (step == 0u) ? cin_b : cout_b;
             size_t cbase_off = (step == 0u) ? cin_off : cout_off;
@@ -5353,7 +5391,7 @@ static bm_status hydro_encode_core(bm_gpu_gr *ctx, id<MTLCommandBuffer> cb,
             [enc setBuffer:cbase offset:cbase_off atIndex:0u];
             [enc setBuffer:cbase offset:cbase_off atIndex:1u];
             [enc setBuffer:pout_b offset:pout_off atIndex:2u];
-            bind_buf_or_dummy(enc, metric_in, ctx->cache->dummy_buf, 3u);
+            bind_buf_or_dummy(enc, metric_in, lazy_cache_get(ctx)->dummy_buf, 3u);
             [enc setBuffer:sc->_pv[PV_A] offset:0u atIndex:4u];
             [enc setBuffer:sc->_pv[PV_B] offset:0u atIndex:5u];
             [enc setBuffer:sc->_sh[SH_STAT] offset:0u atIndex:6u];
@@ -5365,7 +5403,7 @@ static bm_status hydro_encode_core(bm_gpu_gr *ctx, id<MTLCommandBuffer> cb,
             [enc setBuffer:cbase offset:cbase_off atIndex:0u];
             [enc setBuffer:sc->_pv[PV_A] offset:0u atIndex:1u];
             [enc setBuffer:sc->_pv[PV_B] offset:0u atIndex:2u];
-            bind_buf_or_dummy(enc, metric_in, ctx->cache->dummy_buf, 3u);
+            bind_buf_or_dummy(enc, metric_in, lazy_cache_get(ctx)->dummy_buf, 3u);
             [enc setBuffer:cout_b offset:cout_off atIndex:4u];
             [enc setBuffer:pout_b offset:pout_off atIndex:5u];
             [enc setBuffer:sc->_sh[SH_STAT] offset:0u atIndex:6u];
@@ -5383,7 +5421,7 @@ static bm_status hydro_encode_core(bm_gpu_gr *ctx, id<MTLCommandBuffer> cb,
         rp_s.count = (uint32_t)N;
         rp_s.col_a = dV_bits;
         rp_s.mode = 3u;
-        [enc setComputePipelineState:ctx->cache->pso[KP_REDUCE_STATS]];
+        [enc setComputePipelineState:lazy_cache_get(ctx)->pso[KP_REDUCE_STATS]];
         [enc setBuffer:(__bridge id<MTLBuffer>)cons_out.buf
                 offset:cons_out.off
                atIndex:0u];
@@ -5404,7 +5442,7 @@ static bm_status hydro_encode_core(bm_gpu_gr *ctx, id<MTLCommandBuffer> cb,
         sp.c1 = params->ny;
         sp.c2 = (uint32_t)params->op;
         sp.c3 = (uint32_t)params->bc;
-        encode_write_summary(enc, ctx->cache, sc, summary, &sp);
+        encode_write_summary(enc, lazy_cache_get(ctx), sc, summary, &sp);
     }
 
     [enc endEncoding];

@@ -3880,6 +3880,32 @@ struct bm_gpu_olap {
     pthread_mutex_t lock;
 };
 
+static pthread_mutex_t g_olap_build_lock = PTHREAD_MUTEX_INITIALIZER;
+
+// The per-device pipeline cache is built by the first encode that needs it, so
+// a context created for the CPU path never compiles shaders it will not use.
+// The device-keyed lookup stays the single source of truth. Once the cache
+// exists the read is one acquire load; the lock is only taken to build it.
+static olap_gpu_cache *lazy_cache_build(bm_gpu_olap *c, char *msg, size_t msg_sz)
+{
+    if (c == NULL) return NULL;
+    olap_gpu_cache *have = __atomic_load_n(&c->cache, __ATOMIC_ACQUIRE);
+    if (have != NULL) return have;
+    pthread_mutex_lock(&g_olap_build_lock);
+    if (c->cache == NULL) {
+        olap_gpu_cache *built = get_olap_cache(c->dev, msg, msg_sz);
+        if (built != NULL) __atomic_store_n(&c->cache, built, __ATOMIC_RELEASE);
+    }
+    olap_gpu_cache *out = __atomic_load_n(&c->cache, __ATOMIC_ACQUIRE);
+    pthread_mutex_unlock(&g_olap_build_lock);
+    return out;
+}
+
+static olap_gpu_cache *lazy_cache_get(const bm_gpu_olap *ctx_in)
+{
+    return lazy_cache_build((bm_gpu_olap *)ctx_in, NULL, 0u);
+}
+
 static bm_status wait_event_spin(bm_gpu_olap *eng, id<MTLCommandBuffer> cb,
                                  uint64_t sig)
 {
@@ -4133,10 +4159,6 @@ bm_status bm_gpu_olap_create(void *device, void *queue, bm_olap_mode mode,
             return BM_ERR_METAL;
         }
     }
-    olap_gpu_cache *cache = get_olap_cache(dev, message, message_size);
-    if (cache == NULL) {
-        return BM_ERR_METAL;
-    }
     id<MTLSharedEvent> ev = [dev newSharedEvent];
     id<MTLBuffer> ro_dummy =
         [dev newBufferWithLength:256u options:MTLResourceStorageModePrivate];
@@ -4155,10 +4177,18 @@ bm_status bm_gpu_olap_create(void *device, void *queue, bm_olap_mode mode,
     eng->queue = q;
     eng->event = ev;
     eng->mode = mode;
-    eng->cache = cache;
     eng->encode_pool = pool;
     eng->ro_dummy_buf = ro_dummy;
     pthread_mutex_init(&eng->lock, NULL);
+    // A GPU or HETERO context encodes on its first call, so its cache is built
+    // here and a shader that will not compile is reported from create with the
+    // caller's message, as before. CPU and AUTO may never encode, so they build
+    // it on the first encode that needs it.
+    if (mode != BM_OLAP_CPU && mode != BM_OLAP_AUTO &&
+        lazy_cache_build(eng, message, message_size) == NULL) {
+        bm_gpu_olap_free(eng);
+        return BM_ERR_METAL;
+    }
     *out = eng;
     return BM_OK;
 }
@@ -4209,10 +4239,11 @@ static bm_status encode_filter_range_cb(
     size_t out_val_off, id<MTLBuffer> count_buf, size_t count_off,
     id<MTLBuffer> priv_buf, const olap_filter_layout *lay)
 {
-    if (!pso_supports_tg(eng->cache->filter_count, 256u) ||
-        !pso_supports_tg(eng->cache->scan_chunks, 256u) ||
-        !pso_supports_tg(eng->cache->scan_global, 256u) ||
-        !pso_supports_tg(eng->cache->filter_scatter, 256u)) {
+    if (eng != NULL && lazy_cache_get(eng) == NULL) return BM_ERR_METAL;
+    if (!pso_supports_tg(lazy_cache_get(eng)->filter_count, 256u) ||
+        !pso_supports_tg(lazy_cache_get(eng)->scan_chunks, 256u) ||
+        !pso_supports_tg(lazy_cache_get(eng)->scan_global, 256u) ||
+        !pso_supports_tg(lazy_cache_get(eng)->filter_scatter, 256u)) {
         return BM_ERR_UNSUPPORTED;
     }
 
@@ -4234,7 +4265,7 @@ static bm_status encode_filter_range_cb(
     id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
     if (enc == nil) return BM_ERR_METAL;
 
-    [enc setComputePipelineState:eng->cache->filter_count];
+    [enc setComputePipelineState:lazy_cache_get(eng)->filter_count];
     [enc setBytes:&fp length:sizeof fp atIndex:0];
     [enc setBuffer:col_buf offset:col_off atIndex:1];
     [enc setBuffer:c2_src offset:c2_off atIndex:2];
@@ -4245,21 +4276,21 @@ static bm_status encode_filter_range_cb(
         threadsPerThreadgroup:MTLSizeMake(256u, 1, 1)];
 
     uint32_t dims[4] = {lay->num_tiles, lay->num_chunks, 0u, 0u};
-    [enc setComputePipelineState:eng->cache->scan_chunks];
+    [enc setComputePipelineState:lazy_cache_get(eng)->scan_chunks];
     [enc setBytes:dims length:sizeof dims atIndex:0];
     [enc setBuffer:priv_buf offset:lay->off_tile_cnt atIndex:1];
     [enc setBuffer:priv_buf offset:lay->off_chunk_sum atIndex:2];
     [enc dispatchThreadgroups:MTLSizeMake(lay->num_chunks, 1, 1)
         threadsPerThreadgroup:MTLSizeMake(256u, 1, 1)];
 
-    [enc setComputePipelineState:eng->cache->scan_global];
+    [enc setComputePipelineState:lazy_cache_get(eng)->scan_global];
     [enc setBytes:dims length:sizeof dims atIndex:0];
     [enc setBuffer:priv_buf offset:lay->off_chunk_sum atIndex:1];
     [enc setBuffer:cnt_dst offset:cnt_off atIndex:2];
     [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1)
         threadsPerThreadgroup:MTLSizeMake(256u, 1, 1)];
 
-    [enc setComputePipelineState:eng->cache->filter_scatter];
+    [enc setComputePipelineState:lazy_cache_get(eng)->filter_scatter];
     [enc setBytes:&fp length:sizeof fp atIndex:0];
     [enc setBuffer:col_buf offset:col_off atIndex:1];
     [enc setBuffer:priv_buf offset:lay->off_bitmask atIndex:2];
@@ -4283,8 +4314,9 @@ static bm_status encode_filter_agg_range_cb(
     id<MTLBuffer> out_buf, size_t out_off, id<MTLBuffer> priv_buf,
     const olap_filter_agg_layout *lay)
 {
-    if (!pso_supports_tg(eng->cache->filter_agg_pass1, 256u) ||
-        !pso_supports_tg(eng->cache->filter_agg_final, 32u)) {
+    if (eng != NULL && lazy_cache_get(eng) == NULL) return BM_ERR_METAL;
+    if (!pso_supports_tg(lazy_cache_get(eng)->filter_agg_pass1, 256u) ||
+        !pso_supports_tg(lazy_cache_get(eng)->filter_agg_final, 32u)) {
         return BM_ERR_UNSUPPORTED;
     }
     gpu_filter_agg_params fp = {0};
@@ -4318,7 +4350,7 @@ static bm_status encode_filter_agg_range_cb(
     id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
     if (enc == nil) return BM_ERR_METAL;
 
-    [enc setComputePipelineState:eng->cache->filter_agg_pass1];
+    [enc setComputePipelineState:lazy_cache_get(eng)->filter_agg_pass1];
     [enc setBytes:&fp length:sizeof fp atIndex:0];
     [enc setBuffer:col_a_buf offset:col_a_off atIndex:1];
     [enc setBuffer:cb_src offset:cb_off atIndex:2];
@@ -4327,7 +4359,7 @@ static bm_status encode_filter_agg_range_cb(
     [enc dispatchThreadgroups:MTLSizeMake(lay->num_tgs, 1, 1)
         threadsPerThreadgroup:MTLSizeMake(256u, 1, 1)];
 
-    [enc setComputePipelineState:eng->cache->filter_agg_final];
+    [enc setComputePipelineState:lazy_cache_get(eng)->filter_agg_final];
     [enc setBytes:&fp length:sizeof fp atIndex:0];
     [enc setBuffer:priv_buf offset:lay->off_parts atIndex:1];
     [enc setBuffer:out_buf offset:out_off atIndex:2];
@@ -4348,28 +4380,29 @@ static bm_status encode_group_dense_range_cb(
     id<MTLBuffer> n_groups_buf, size_t n_groups_off, id<MTLBuffer> priv_buf,
     const olap_group_dense_layout *lay)
 {
+    if (eng != NULL && lazy_cache_get(eng) == NULL) return BM_ERR_METAL;
     if (lay->use_tg == 3) {
-        if (!pso_supports_tg(eng->cache->group_dense_acc_tg256, 256u) ||
-            !pso_supports_tg(eng->cache->group_dense_merge, 256u)) {
+        if (!pso_supports_tg(lazy_cache_get(eng)->group_dense_acc_tg256, 256u) ||
+            !pso_supports_tg(lazy_cache_get(eng)->group_dense_merge, 256u)) {
             return BM_ERR_UNSUPPORTED;
         }
     } else if (lay->use_tg == 1) {
-        if (!pso_supports_tg(eng->cache->group_dense_acc_tg, 256u) ||
-            !pso_supports_tg(eng->cache->group_dense_merge, 256u)) {
+        if (!pso_supports_tg(lazy_cache_get(eng)->group_dense_acc_tg, 256u) ||
+            !pso_supports_tg(lazy_cache_get(eng)->group_dense_merge, 256u)) {
             return BM_ERR_UNSUPPORTED;
         }
     } else if (lay->use_tg == 2) {
-        if (!pso_supports_tg(eng->cache->group_dense_acc_tg4k, 1024u) ||
-            !pso_supports_tg(eng->cache->group_dense_merge, 256u)) {
+        if (!pso_supports_tg(lazy_cache_get(eng)->group_dense_acc_tg4k, 1024u) ||
+            !pso_supports_tg(lazy_cache_get(eng)->group_dense_merge, 256u)) {
             return BM_ERR_UNSUPPORTED;
         }
     } else {
-        if (!pso_supports_tg(eng->cache->gd_p_hist, 256u) ||
-            !pso_supports_tg(eng->cache->gd_p_scan_chunks, 256u) ||
-            !pso_supports_tg(eng->cache->gd_p_scan_global, 256u) ||
-            !pso_supports_tg(eng->cache->gd_p_scatter, 256u) ||
-            !pso_supports_tg(eng->cache->gd_p_reduce, 256u) ||
-            !pso_supports_tg(eng->cache->gd_p_merge, 256u)) {
+        if (!pso_supports_tg(lazy_cache_get(eng)->gd_p_hist, 256u) ||
+            !pso_supports_tg(lazy_cache_get(eng)->gd_p_scan_chunks, 256u) ||
+            !pso_supports_tg(lazy_cache_get(eng)->gd_p_scan_global, 256u) ||
+            !pso_supports_tg(lazy_cache_get(eng)->gd_p_scatter, 256u) ||
+            !pso_supports_tg(lazy_cache_get(eng)->gd_p_reduce, 256u) ||
+            !pso_supports_tg(lazy_cache_get(eng)->gd_p_merge, 256u)) {
             return BM_ERR_UNSUPPORTED;
         }
     }
@@ -4412,10 +4445,10 @@ static bm_status encode_group_dense_range_cb(
     uint32_t merge_tgs = (desc->num_groups + 255u) / 256u;
     if (lay->use_tg != 0) {
         id<MTLComputePipelineState> apso =
-            (lay->use_tg == 3) ? eng->cache->group_dense_acc_tg256
+            (lay->use_tg == 3) ? lazy_cache_get(eng)->group_dense_acc_tg256
                                : ((lay->use_tg == 2)
-                                      ? eng->cache->group_dense_acc_tg4k
-                                      : eng->cache->group_dense_acc_tg);
+                                      ? lazy_cache_get(eng)->group_dense_acc_tg4k
+                                      : lazy_cache_get(eng)->group_dense_acc_tg);
         uint32_t atg = (lay->use_tg == 2) ? 1024u : 256u;
         [enc setComputePipelineState:apso];
         [enc setBytes:&gp length:sizeof gp atIndex:0];
@@ -4428,7 +4461,7 @@ static bm_status encode_group_dense_range_cb(
         [enc dispatchThreadgroups:MTLSizeMake(lay->num_tgs, 1, 1)
             threadsPerThreadgroup:MTLSizeMake(atg, 1, 1)];
 
-        [enc setComputePipelineState:eng->cache->group_dense_merge];
+        [enc setComputePipelineState:lazy_cache_get(eng)->group_dense_merge];
         [enc setBytes:&gp length:sizeof gp atIndex:0];
         [enc setBuffer:priv_buf offset:lay->off_cnt atIndex:1];
         [enc setBuffer:priv_buf offset:lay->off_sum atIndex:2];
@@ -4443,28 +4476,28 @@ static bm_status encode_group_dense_range_cb(
         [enc dispatchThreadgroups:MTLSizeMake(merge_tgs, 1, 1)
             threadsPerThreadgroup:MTLSizeMake(256u, 1, 1)];
     } else {
-        [enc setComputePipelineState:eng->cache->gd_p_hist];
+        [enc setComputePipelineState:lazy_cache_get(eng)->gd_p_hist];
         [enc setBytes:&gp length:sizeof gp atIndex:0];
         [enc setBuffer:keys_buf offset:keys_off atIndex:1];
         [enc setBuffer:priv_buf offset:lay->off_th atIndex:2];
         [enc dispatchThreadgroups:MTLSizeMake(lay->sort_tiles, 1, 1)
             threadsPerThreadgroup:MTLSizeMake(256u, 1, 1)];
 
-        [enc setComputePipelineState:eng->cache->gd_p_scan_chunks];
+        [enc setComputePipelineState:lazy_cache_get(eng)->gd_p_scan_chunks];
         [enc setBytes:&gp length:sizeof gp atIndex:0];
         [enc setBuffer:priv_buf offset:lay->off_th atIndex:1];
         [enc setBuffer:priv_buf offset:lay->off_cs atIndex:2];
         [enc dispatchThreadgroups:MTLSizeMake(lay->sort_chunks, 1, 1)
             threadsPerThreadgroup:MTLSizeMake(256u, 1, 1)];
 
-        [enc setComputePipelineState:eng->cache->gd_p_scan_global];
+        [enc setComputePipelineState:lazy_cache_get(eng)->gd_p_scan_global];
         [enc setBytes:&gp length:sizeof gp atIndex:0];
         [enc setBuffer:priv_buf offset:lay->off_cs atIndex:1];
         [enc setBuffer:priv_buf offset:lay->off_boff atIndex:2];
         [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1)
             threadsPerThreadgroup:MTLSizeMake(256u, 1, 1)];
 
-        [enc setComputePipelineState:eng->cache->gd_p_scatter];
+        [enc setComputePipelineState:lazy_cache_get(eng)->gd_p_scatter];
         [enc setBytes:&gp length:sizeof gp atIndex:0];
         [enc setBuffer:keys_buf offset:keys_off atIndex:1];
         [enc setBuffer:val_buf offset:val_off atIndex:2];
@@ -4475,7 +4508,7 @@ static bm_status encode_group_dense_range_cb(
         [enc dispatchThreadgroups:MTLSizeMake(lay->sort_tiles, 1, 1)
             threadsPerThreadgroup:MTLSizeMake(256u, 1, 1)];
 
-        [enc setComputePipelineState:eng->cache->gd_p_reduce];
+        [enc setComputePipelineState:lazy_cache_get(eng)->gd_p_reduce];
         [enc setBytes:&gp length:sizeof gp atIndex:0];
         [enc setBuffer:priv_buf offset:lay->off_kv atIndex:1];
         [enc setBuffer:priv_buf offset:lay->off_boff atIndex:2];
@@ -4486,7 +4519,7 @@ static bm_status encode_group_dense_range_cb(
         [enc dispatchThreadgroups:MTLSizeMake(lay->num_tgs, 1, 1)
             threadsPerThreadgroup:MTLSizeMake(256u, 1, 1)];
 
-        [enc setComputePipelineState:eng->cache->gd_p_merge];
+        [enc setComputePipelineState:lazy_cache_get(eng)->gd_p_merge];
         [enc setBytes:&gp length:sizeof gp atIndex:0];
         [enc setBuffer:priv_buf offset:lay->off_boff atIndex:1];
         [enc setBuffer:priv_buf offset:lay->off_cnt atIndex:2];
@@ -4518,17 +4551,18 @@ static bm_status encode_group_hash_range_cb(
     id<MTLBuffer> n_groups_buf, size_t n_groups_off, id<MTLBuffer> priv_buf,
     const olap_group_hash_layout *lay)
 {
-    if (!pso_supports_tg(eng->cache->rkv_copy_in, 256u) ||
-        !pso_supports_tg(eng->cache->rkv_hist, 256u) ||
-        !pso_supports_tg(eng->cache->rkv_scan_chunks, 256u) ||
-        !pso_supports_tg(eng->cache->rkv_scan_global, 256u) ||
-        !pso_supports_tg(eng->cache->rkv_scatter, 256u) ||
-        !pso_supports_tg(eng->cache->seg_count, 256u) ||
-        !pso_supports_tg(eng->cache->scan_chunks, 256u) ||
-        !pso_supports_tg(eng->cache->scan_global, 256u) ||
-        !pso_supports_tg(eng->cache->seg_starts, 256u) ||
-        !pso_supports_tg(eng->cache->group_dense_zero_out, 256u) ||
-        !pso_supports_tg(eng->cache->seg_reduce, 256u)) {
+    if (eng != NULL && lazy_cache_get(eng) == NULL) return BM_ERR_METAL;
+    if (!pso_supports_tg(lazy_cache_get(eng)->rkv_copy_in, 256u) ||
+        !pso_supports_tg(lazy_cache_get(eng)->rkv_hist, 256u) ||
+        !pso_supports_tg(lazy_cache_get(eng)->rkv_scan_chunks, 256u) ||
+        !pso_supports_tg(lazy_cache_get(eng)->rkv_scan_global, 256u) ||
+        !pso_supports_tg(lazy_cache_get(eng)->rkv_scatter, 256u) ||
+        !pso_supports_tg(lazy_cache_get(eng)->seg_count, 256u) ||
+        !pso_supports_tg(lazy_cache_get(eng)->scan_chunks, 256u) ||
+        !pso_supports_tg(lazy_cache_get(eng)->scan_global, 256u) ||
+        !pso_supports_tg(lazy_cache_get(eng)->seg_starts, 256u) ||
+        !pso_supports_tg(lazy_cache_get(eng)->group_dense_zero_out, 256u) ||
+        !pso_supports_tg(lazy_cache_get(eng)->seg_reduce, 256u)) {
         return BM_ERR_UNSUPPORTED;
     }
 
@@ -4575,7 +4609,7 @@ static bm_status encode_group_hash_range_cb(
     uint32_t len = r_end - r_start;
     uint32_t cp_tgs = (len + 255u) / 256u;
     if (cp_tgs < 1u) cp_tgs = 1u;
-    [enc setComputePipelineState:eng->cache->rkv_copy_in];
+    [enc setComputePipelineState:lazy_cache_get(eng)->rkv_copy_in];
     [enc setBytes:&gp length:sizeof gp atIndex:0];
     [enc setBuffer:keys_buf offset:keys_off atIndex:1];
     [enc setBuffer:val_buf offset:val_off atIndex:2];
@@ -4593,7 +4627,7 @@ static bm_status encode_group_hash_range_cb(
         size_t ok = (pass & 1u) ? lay->off_ak0 : lay->off_ak1;
         size_t ov = (pass & 1u) ? lay->off_as0 : lay->off_as1;
 
-        [enc setComputePipelineState:eng->cache->rkv_hist];
+        [enc setComputePipelineState:lazy_cache_get(eng)->rkv_hist];
         [enc setBytes:&gp length:sizeof gp atIndex:0];
         [enc setBuffer:priv_buf offset:ik atIndex:1];
         [enc setBuffer:priv_buf offset:lay->off_n_buf atIndex:2];
@@ -4601,21 +4635,21 @@ static bm_status encode_group_hash_range_cb(
         [enc dispatchThreadgroups:MTLSizeMake(lay->sort_tiles, 1, 1)
             threadsPerThreadgroup:MTLSizeMake(256u, 1, 1)];
 
-        [enc setComputePipelineState:eng->cache->rkv_scan_chunks];
+        [enc setComputePipelineState:lazy_cache_get(eng)->rkv_scan_chunks];
         [enc setBytes:&gp length:sizeof gp atIndex:0];
         [enc setBuffer:priv_buf offset:lay->off_th atIndex:1];
         [enc setBuffer:priv_buf offset:lay->off_cs atIndex:2];
         [enc dispatchThreadgroups:MTLSizeMake(lay->sort_chunks, 1, 1)
             threadsPerThreadgroup:MTLSizeMake(256u, 1, 1)];
 
-        [enc setComputePipelineState:eng->cache->rkv_scan_global];
+        [enc setComputePipelineState:lazy_cache_get(eng)->rkv_scan_global];
         [enc setBytes:&gp length:sizeof gp atIndex:0];
         [enc setBuffer:priv_buf offset:lay->off_cs atIndex:1];
         [enc setBuffer:priv_buf offset:lay->off_boff atIndex:2];
         [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1)
             threadsPerThreadgroup:MTLSizeMake(256u, 1, 1)];
 
-        [enc setComputePipelineState:eng->cache->rkv_scatter];
+        [enc setComputePipelineState:lazy_cache_get(eng)->rkv_scatter];
         [enc setBytes:&gp length:sizeof gp atIndex:0];
         [enc setBuffer:priv_buf offset:ik atIndex:1];
         [enc setBuffer:priv_buf offset:iv atIndex:2];
@@ -4629,7 +4663,7 @@ static bm_status encode_group_hash_range_cb(
             threadsPerThreadgroup:MTLSizeMake(256u, 1, 1)];
     }
 
-    [enc setComputePipelineState:eng->cache->seg_count];
+    [enc setComputePipelineState:lazy_cache_get(eng)->seg_count];
     [enc setBytes:&gp length:sizeof gp atIndex:0];
     [enc setBuffer:priv_buf offset:lay->off_ak0 atIndex:1];
     [enc setBuffer:priv_buf offset:lay->off_n_buf atIndex:2];
@@ -4638,14 +4672,14 @@ static bm_status encode_group_hash_range_cb(
         threadsPerThreadgroup:MTLSizeMake(256u, 1, 1)];
 
     uint32_t sdims[4] = {lay->seg_tiles, lay->seg_chunks, 0u, 0u};
-    [enc setComputePipelineState:eng->cache->scan_chunks];
+    [enc setComputePipelineState:lazy_cache_get(eng)->scan_chunks];
     [enc setBytes:sdims length:sizeof sdims atIndex:0];
     [enc setBuffer:priv_buf offset:lay->off_seg_cnt atIndex:1];
     [enc setBuffer:priv_buf offset:lay->off_seg_chunk atIndex:2];
     [enc dispatchThreadgroups:MTLSizeMake(lay->seg_chunks, 1, 1)
         threadsPerThreadgroup:MTLSizeMake(256u, 1, 1)];
 
-    [enc setComputePipelineState:eng->cache->scan_global];
+    [enc setComputePipelineState:lazy_cache_get(eng)->scan_global];
     [enc setBytes:sdims length:sizeof sdims atIndex:0];
     [enc setBuffer:priv_buf offset:lay->off_seg_chunk atIndex:1];
     [enc setBuffer:priv_buf offset:lay->off_act_cnt atIndex:2];
@@ -4653,7 +4687,7 @@ static bm_status encode_group_hash_range_cb(
         threadsPerThreadgroup:MTLSizeMake(256u, 1, 1)];
 
     // Reuse off_ak1 (size >= len + 1 uints) as seg_start[0..D].
-    [enc setComputePipelineState:eng->cache->seg_starts];
+    [enc setComputePipelineState:lazy_cache_get(eng)->seg_starts];
     [enc setBytes:&gp length:sizeof gp atIndex:0];
     [enc setBuffer:priv_buf offset:lay->off_ak0 atIndex:1];
     [enc setBuffer:priv_buf offset:lay->off_n_buf atIndex:2];
@@ -4667,7 +4701,7 @@ static bm_status encode_group_hash_range_cb(
 
     if (dense_scatter) {
         uint32_t z_tgs = (desc->num_groups + 255u) / 256u;
-        [enc setComputePipelineState:eng->cache->group_dense_zero_out];
+        [enc setComputePipelineState:lazy_cache_get(eng)->group_dense_zero_out];
         [enc setBytes:&gp length:sizeof gp atIndex:0];
         [enc setBuffer:ok_dst offset:ok_off atIndex:1];
         [enc setBuffer:oc_dst offset:oc_off atIndex:2];
@@ -4680,7 +4714,7 @@ static bm_status encode_group_hash_range_cb(
 
     uint32_t red_tgs = (lay->max_out_g + 7u) / 8u;
     if (red_tgs < 1u) red_tgs = 1u;
-    [enc setComputePipelineState:eng->cache->seg_reduce];
+    [enc setComputePipelineState:lazy_cache_get(eng)->seg_reduce];
     [enc setBytes:&gp length:sizeof gp atIndex:0];
     [enc setBuffer:priv_buf offset:lay->off_ak0 atIndex:1];
     [enc setBuffer:priv_buf offset:lay->off_as0 atIndex:2];
@@ -4707,18 +4741,19 @@ static bm_status encode_join_flat_cb(
     size_t count_off, id<MTLBuffer> priv_buf, const olap_join_flat_layout *lay,
     int do_build)
 {
-    if (!pso_supports_tg(eng->cache->join_flat_init, 256u) ||
-        !pso_supports_tg(eng->cache->join_flat_build, 256u) ||
-        !pso_supports_tg(eng->cache->join_csr_zero, 256u) ||
-        !pso_supports_tg(eng->cache->join_csr_count, 256u) ||
-        !pso_supports_tg(eng->cache->scan_chunks, 256u) ||
-        !pso_supports_tg(eng->cache->scan_global, 256u) ||
-        !pso_supports_tg(eng->cache->join_csr_prep, 256u) ||
-        !pso_supports_tg(eng->cache->join_csr_scatter, 256u) ||
-        !pso_supports_tg(eng->cache->join_probe_count, 256u) ||
-        !pso_supports_tg(eng->cache->scan_chunks_u64, 256u) ||
-        !pso_supports_tg(eng->cache->scan_global_u64, 32u) ||
-        !pso_supports_tg(eng->cache->join_probe_scatter, 256u)) {
+    if (eng != NULL && lazy_cache_get(eng) == NULL) return BM_ERR_METAL;
+    if (!pso_supports_tg(lazy_cache_get(eng)->join_flat_init, 256u) ||
+        !pso_supports_tg(lazy_cache_get(eng)->join_flat_build, 256u) ||
+        !pso_supports_tg(lazy_cache_get(eng)->join_csr_zero, 256u) ||
+        !pso_supports_tg(lazy_cache_get(eng)->join_csr_count, 256u) ||
+        !pso_supports_tg(lazy_cache_get(eng)->scan_chunks, 256u) ||
+        !pso_supports_tg(lazy_cache_get(eng)->scan_global, 256u) ||
+        !pso_supports_tg(lazy_cache_get(eng)->join_csr_prep, 256u) ||
+        !pso_supports_tg(lazy_cache_get(eng)->join_csr_scatter, 256u) ||
+        !pso_supports_tg(lazy_cache_get(eng)->join_probe_count, 256u) ||
+        !pso_supports_tg(lazy_cache_get(eng)->scan_chunks_u64, 256u) ||
+        !pso_supports_tg(lazy_cache_get(eng)->scan_global_u64, 32u) ||
+        !pso_supports_tg(lazy_cache_get(eng)->join_probe_scatter, 256u)) {
         return BM_ERR_UNSUPPORTED;
     }
 
@@ -4746,7 +4781,7 @@ static bm_status encode_join_flat_cb(
 
     if (do_build) {
         uint32_t init_tgs = (lay->flat_cap + 255u) / 256u;
-        [enc setComputePipelineState:eng->cache->join_flat_init];
+        [enc setComputePipelineState:lazy_cache_get(eng)->join_flat_init];
         [enc setBytes:&jp length:sizeof jp atIndex:0];
         [enc setBuffer:priv_buf offset:lay->off_ht atIndex:1];
         [enc setBuffer:priv_buf offset:lay->off_meta atIndex:2];
@@ -4755,7 +4790,7 @@ static bm_status encode_join_flat_cb(
 
         if (desc->n_build > 0u) {
             uint32_t b_tgs = (desc->n_build + 255u) / 256u;
-            [enc setComputePipelineState:eng->cache->join_flat_build];
+            [enc setComputePipelineState:lazy_cache_get(eng)->join_flat_build];
             [enc setBytes:&jp length:sizeof jp atIndex:0];
             [enc setBuffer:b_src offset:b_off atIndex:1];
             [enc setBuffer:priv_buf offset:lay->off_ht atIndex:2];
@@ -4764,14 +4799,14 @@ static bm_status encode_join_flat_cb(
                 threadsPerThreadgroup:MTLSizeMake(256u, 1, 1)];
 
             uint32_t c_tgs = (lay->csr_cap + 1u + 255u) / 256u;
-            [enc setComputePipelineState:eng->cache->join_csr_zero];
+            [enc setComputePipelineState:lazy_cache_get(eng)->join_csr_zero];
             [enc setBytes:&jp length:sizeof jp atIndex:0];
             [enc setBuffer:priv_buf offset:lay->off_meta atIndex:1];
             [enc setBuffer:priv_buf offset:lay->off_csr_cnt atIndex:2];
             [enc dispatchThreadgroups:MTLSizeMake(c_tgs, 1, 1)
                 threadsPerThreadgroup:MTLSizeMake(256u, 1, 1)];
 
-            [enc setComputePipelineState:eng->cache->join_csr_count];
+            [enc setComputePipelineState:lazy_cache_get(eng)->join_csr_count];
             [enc setBytes:&jp length:sizeof jp atIndex:0];
             [enc setBuffer:priv_buf offset:lay->off_meta atIndex:1];
             [enc setBuffer:b_src offset:b_off atIndex:2];
@@ -4780,21 +4815,21 @@ static bm_status encode_join_flat_cb(
                 threadsPerThreadgroup:MTLSizeMake(256u, 1, 1)];
 
             uint32_t cdims[4] = {lay->csr_cap, lay->csr_chunks, 0u, 0u};
-            [enc setComputePipelineState:eng->cache->scan_chunks];
+            [enc setComputePipelineState:lazy_cache_get(eng)->scan_chunks];
             [enc setBytes:cdims length:sizeof cdims atIndex:0];
             [enc setBuffer:priv_buf offset:lay->off_csr_cnt atIndex:1];
             [enc setBuffer:priv_buf offset:lay->off_csr_chunk atIndex:2];
             [enc dispatchThreadgroups:MTLSizeMake(lay->csr_chunks, 1, 1)
                 threadsPerThreadgroup:MTLSizeMake(256u, 1, 1)];
 
-            [enc setComputePipelineState:eng->cache->scan_global];
+            [enc setComputePipelineState:lazy_cache_get(eng)->scan_global];
             [enc setBytes:cdims length:sizeof cdims atIndex:0];
             [enc setBuffer:priv_buf offset:lay->off_csr_chunk atIndex:1];
             [enc setBuffer:priv_buf offset:lay->off_csr_tot atIndex:2];
             [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1)
                 threadsPerThreadgroup:MTLSizeMake(256u, 1, 1)];
 
-            [enc setComputePipelineState:eng->cache->join_csr_prep];
+            [enc setComputePipelineState:lazy_cache_get(eng)->join_csr_prep];
             [enc setBytes:&jp length:sizeof jp atIndex:0];
             [enc setBuffer:priv_buf offset:lay->off_meta atIndex:1];
             [enc setBuffer:priv_buf offset:lay->off_csr_cnt atIndex:2];
@@ -4805,7 +4840,7 @@ static bm_status encode_join_flat_cb(
             [enc dispatchThreadgroups:MTLSizeMake(c_tgs, 1, 1)
                 threadsPerThreadgroup:MTLSizeMake(256u, 1, 1)];
 
-            [enc setComputePipelineState:eng->cache->join_csr_scatter];
+            [enc setComputePipelineState:lazy_cache_get(eng)->join_csr_scatter];
             [enc setBytes:&jp length:sizeof jp atIndex:0];
             [enc setBuffer:priv_buf offset:lay->off_meta atIndex:1];
             [enc setBuffer:b_src offset:b_off atIndex:2];
@@ -4817,7 +4852,7 @@ static bm_status encode_join_flat_cb(
     }
 
     if (s_end > s_start) {
-        [enc setComputePipelineState:eng->cache->join_probe_count];
+        [enc setComputePipelineState:lazy_cache_get(eng)->join_probe_count];
         [enc setBytes:&jp length:sizeof jp atIndex:0];
         [enc setBuffer:probe_buf offset:probe_off atIndex:1];
         [enc setBuffer:priv_buf offset:lay->off_ht atIndex:2];
@@ -4830,21 +4865,21 @@ static bm_status encode_join_flat_cb(
             threadsPerThreadgroup:MTLSizeMake(256u, 1, 1)];
 
         uint32_t sdims[4] = {lay->num_tiles, lay->num_chunks, 0u, 0u};
-        [enc setComputePipelineState:eng->cache->scan_chunks_u64];
+        [enc setComputePipelineState:lazy_cache_get(eng)->scan_chunks_u64];
         [enc setBytes:sdims length:sizeof sdims atIndex:0];
         [enc setBuffer:priv_buf offset:lay->off_tile_cnt atIndex:1];
         [enc setBuffer:priv_buf offset:lay->off_chunk_sum atIndex:2];
         [enc dispatchThreadgroups:MTLSizeMake(lay->num_chunks, 1, 1)
             threadsPerThreadgroup:MTLSizeMake(256u, 1, 1)];
 
-        [enc setComputePipelineState:eng->cache->scan_global_u64];
+        [enc setComputePipelineState:lazy_cache_get(eng)->scan_global_u64];
         [enc setBytes:sdims length:sizeof sdims atIndex:0];
         [enc setBuffer:priv_buf offset:lay->off_chunk_sum atIndex:1];
         [enc setBuffer:cnt_dst offset:cnt_off atIndex:2];
         [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1)
             threadsPerThreadgroup:MTLSizeMake(32u, 1, 1)];
 
-        [enc setComputePipelineState:eng->cache->join_probe_scatter];
+        [enc setComputePipelineState:lazy_cache_get(eng)->join_probe_scatter];
         [enc setBytes:&jp length:sizeof jp atIndex:0];
         [enc setBuffer:probe_buf offset:probe_off atIndex:1];
         [enc setBuffer:priv_buf offset:lay->off_meta atIndex:2];
@@ -4869,10 +4904,11 @@ static bm_status encode_join_part_build_cb(
     id<MTLBuffer> build_buf, size_t build_off, id<MTLBuffer> ht_buf,
     const olap_join_part_build_layout *bl)
 {
-    if (!pso_supports_tg(eng->cache->jp_r_hist, 256u) ||
-        !pso_supports_tg(eng->cache->jp_r_plan, 32u) ||
-        !pso_supports_tg(eng->cache->jp_ht_init, 256u) ||
-        !pso_supports_tg(eng->cache->jp_r_build, 256u)) {
+    if (eng != NULL && lazy_cache_get(eng) == NULL) return BM_ERR_METAL;
+    if (!pso_supports_tg(lazy_cache_get(eng)->jp_r_hist, 256u) ||
+        !pso_supports_tg(lazy_cache_get(eng)->jp_r_plan, 32u) ||
+        !pso_supports_tg(lazy_cache_get(eng)->jp_ht_init, 256u) ||
+        !pso_supports_tg(lazy_cache_get(eng)->jp_r_build, 256u)) {
         return BM_ERR_UNSUPPORTED;
     }
 
@@ -4895,7 +4931,7 @@ static bm_status encode_join_part_build_cb(
     if (enc == nil) return BM_ERR_METAL;
 
     uint32_t h_tgs = (n_build + 4095u) / 4096u;
-    [enc setComputePipelineState:eng->cache->jp_r_hist];
+    [enc setComputePipelineState:lazy_cache_get(eng)->jp_r_hist];
     [enc setBytes:&jp length:sizeof jp atIndex:0];
     [enc setBuffer:build_buf offset:build_off atIndex:1];
     [enc setBuffer:ht_buf offset:bl->off_r_cnt atIndex:2];
@@ -4903,7 +4939,7 @@ static bm_status encode_join_part_build_cb(
     [enc dispatchThreadgroups:MTLSizeMake(h_tgs, 1, 1)
         threadsPerThreadgroup:MTLSizeMake(256u, 1, 1)];
 
-    [enc setComputePipelineState:eng->cache->jp_r_plan];
+    [enc setComputePipelineState:lazy_cache_get(eng)->jp_r_plan];
     [enc setBytes:&jp length:sizeof jp atIndex:0];
     [enc setBuffer:ht_buf offset:bl->off_r_cnt atIndex:1];
     [enc setBuffer:ht_buf offset:bl->off_p_ht_off atIndex:2];
@@ -4913,7 +4949,7 @@ static bm_status encode_join_part_build_cb(
         threadsPerThreadgroup:MTLSizeMake(32u, 1, 1)];
 
     uint32_t init_tgs = (bl->ht_slots + 255u) / 256u;
-    [enc setComputePipelineState:eng->cache->jp_ht_init];
+    [enc setComputePipelineState:lazy_cache_get(eng)->jp_ht_init];
     [enc setBytes:&jp length:sizeof jp atIndex:0];
     [enc setBuffer:ht_buf offset:bl->off_p_ht_off atIndex:1];
     [enc setBuffer:ht_buf offset:bl->off_part_ht atIndex:2];
@@ -4921,7 +4957,7 @@ static bm_status encode_join_part_build_cb(
         threadsPerThreadgroup:MTLSizeMake(256u, 1, 1)];
 
     uint32_t b_tgs = (n_build + 255u) / 256u;
-    [enc setComputePipelineState:eng->cache->jp_r_build];
+    [enc setComputePipelineState:lazy_cache_get(eng)->jp_r_build];
     [enc setBytes:&jp length:sizeof jp atIndex:0];
     [enc setBuffer:build_buf offset:build_off atIndex:1];
     [enc setBuffer:ht_buf offset:bl->off_p_ht_off atIndex:2];
@@ -4944,14 +4980,15 @@ static bm_status encode_join_part_probe_cb(
     id<MTLBuffer> count_buf, size_t count_off, id<MTLBuffer> priv_buf,
     const olap_join_part_probe_layout *pl)
 {
-    if (!pso_supports_tg(eng->cache->jp_s_hist, 256u) ||
-        !pso_supports_tg(eng->cache->jp_s_scan_chunks, 256u) ||
-        !pso_supports_tg(eng->cache->jp_s_scan_global, 256u) ||
-        !pso_supports_tg(eng->cache->jp_s_scatter, 256u) ||
-        !pso_supports_tg(eng->cache->jp_probe_l2, 256u) ||
-        !pso_supports_tg(eng->cache->scan_chunks_u64, 256u) ||
-        !pso_supports_tg(eng->cache->scan_global_u64, 32u) ||
-        !pso_supports_tg(eng->cache->jp_compact, 256u)) {
+    if (eng != NULL && lazy_cache_get(eng) == NULL) return BM_ERR_METAL;
+    if (!pso_supports_tg(lazy_cache_get(eng)->jp_s_hist, 256u) ||
+        !pso_supports_tg(lazy_cache_get(eng)->jp_s_scan_chunks, 256u) ||
+        !pso_supports_tg(lazy_cache_get(eng)->jp_s_scan_global, 256u) ||
+        !pso_supports_tg(lazy_cache_get(eng)->jp_s_scatter, 256u) ||
+        !pso_supports_tg(lazy_cache_get(eng)->jp_probe_l2, 256u) ||
+        !pso_supports_tg(lazy_cache_get(eng)->scan_chunks_u64, 256u) ||
+        !pso_supports_tg(lazy_cache_get(eng)->scan_global_u64, 32u) ||
+        !pso_supports_tg(lazy_cache_get(eng)->jp_compact, 256u)) {
         return BM_ERR_UNSUPPORTED;
     }
 
@@ -4974,28 +5011,28 @@ static bm_status encode_join_part_probe_cb(
     id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
     if (enc == nil) return BM_ERR_METAL;
 
-    [enc setComputePipelineState:eng->cache->jp_s_hist];
+    [enc setComputePipelineState:lazy_cache_get(eng)->jp_s_hist];
     [enc setBytes:&jp length:sizeof jp atIndex:0];
     [enc setBuffer:probe_buf offset:probe_off atIndex:1];
     [enc setBuffer:priv_buf offset:pl->off_th atIndex:2];
     [enc dispatchThreadgroups:MTLSizeMake(pl->num_tiles, 1, 1)
         threadsPerThreadgroup:MTLSizeMake(256u, 1, 1)];
 
-    [enc setComputePipelineState:eng->cache->jp_s_scan_chunks];
+    [enc setComputePipelineState:lazy_cache_get(eng)->jp_s_scan_chunks];
     [enc setBytes:&jp length:sizeof jp atIndex:0];
     [enc setBuffer:priv_buf offset:pl->off_th atIndex:1];
     [enc setBuffer:priv_buf offset:pl->off_cs atIndex:2];
     [enc dispatchThreadgroups:MTLSizeMake(pl->num_chunks, 1, 1)
         threadsPerThreadgroup:MTLSizeMake(256u, 1, 1)];
 
-    [enc setComputePipelineState:eng->cache->jp_s_scan_global];
+    [enc setComputePipelineState:lazy_cache_get(eng)->jp_s_scan_global];
     [enc setBytes:&jp length:sizeof jp atIndex:0];
     [enc setBuffer:priv_buf offset:pl->off_cs atIndex:1];
     [enc setBuffer:priv_buf offset:pl->off_boff atIndex:2];
     [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1)
         threadsPerThreadgroup:MTLSizeMake(256u, 1, 1)];
 
-    [enc setComputePipelineState:eng->cache->jp_s_scatter];
+    [enc setComputePipelineState:lazy_cache_get(eng)->jp_s_scatter];
     [enc setBytes:&jp length:sizeof jp atIndex:0];
     [enc setBuffer:probe_buf offset:probe_off atIndex:1];
     [enc setBuffer:priv_buf offset:pl->off_th atIndex:2];
@@ -5006,7 +5043,7 @@ static bm_status encode_join_part_probe_cb(
     [enc dispatchThreadgroups:MTLSizeMake(pl->num_tiles, 1, 1)
         threadsPerThreadgroup:MTLSizeMake(256u, 1, 1)];
 
-    [enc setComputePipelineState:eng->cache->jp_probe_l2];
+    [enc setComputePipelineState:lazy_cache_get(eng)->jp_probe_l2];
     [enc setBytes:&jp length:sizeof jp atIndex:0];
     [enc setBuffer:priv_buf offset:pl->off_s_k atIndex:1];
     [enc setBuffer:ht_buf offset:bl->off_p_ht_off atIndex:2];
@@ -5021,21 +5058,21 @@ static bm_status encode_join_part_probe_cb(
     uint32_t u64_chunks = (pl->num_tiles + 255u) / 256u;
     if (u64_chunks < 1u) u64_chunks = 1u;
     uint32_t sdims[4] = {pl->num_tiles, u64_chunks, 0u, 0u};
-    [enc setComputePipelineState:eng->cache->scan_chunks_u64];
+    [enc setComputePipelineState:lazy_cache_get(eng)->scan_chunks_u64];
     [enc setBytes:sdims length:sizeof sdims atIndex:0];
     [enc setBuffer:priv_buf offset:pl->off_tile_cnt atIndex:1];
     [enc setBuffer:priv_buf offset:pl->off_chunk_sum atIndex:2];
     [enc dispatchThreadgroups:MTLSizeMake(u64_chunks, 1, 1)
         threadsPerThreadgroup:MTLSizeMake(256u, 1, 1)];
 
-    [enc setComputePipelineState:eng->cache->scan_global_u64];
+    [enc setComputePipelineState:lazy_cache_get(eng)->scan_global_u64];
     [enc setBytes:sdims length:sizeof sdims atIndex:0];
     [enc setBuffer:priv_buf offset:pl->off_chunk_sum atIndex:1];
     [enc setBuffer:cnt_dst offset:cnt_off atIndex:2];
     [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1)
         threadsPerThreadgroup:MTLSizeMake(32u, 1, 1)];
 
-    [enc setComputePipelineState:eng->cache->jp_compact];
+    [enc setComputePipelineState:lazy_cache_get(eng)->jp_compact];
     [enc setBytes:&jp length:sizeof jp atIndex:0];
     [enc setBuffer:priv_buf offset:pl->off_s_idx atIndex:1];
     [enc setBuffer:priv_buf offset:pl->off_tmp_match atIndex:2];
@@ -5202,6 +5239,7 @@ bm_status bm_gpu_olap_group_agg_encode(
     void *out_min_buf, size_t out_min_off, void *out_max_buf,
     size_t out_max_off, void *n_groups_buf, size_t n_groups_off)
 {
+    if (eng != NULL && lazy_cache_get(eng) == NULL) return BM_ERR_METAL;
     bm_status st = bm_olap_group_desc_check(desc);
     if (st != BM_OK) return st;
     if (eng == NULL || command_buffer == NULL) return BM_ERR_ARG;
@@ -5256,7 +5294,7 @@ bm_status bm_gpu_olap_group_agg_encode(
     }
 
     if (desc->mode == BM_OLAP_GROUP_DENSE && desc->num_groups <= 262144u) {
-        int can_4k = pso_supports_tg(eng->cache->group_dense_acc_tg4k, 1024u);
+        int can_4k = pso_supports_tg(lazy_cache_get(eng)->group_dense_acc_tg4k, 1024u);
         olap_group_dense_layout lay =
             make_group_dense_layout(desc->n, desc->num_groups, can_4k);
         BmOlapScratch *sc = [eng->encode_pool borrowForDevice:eng->dev
@@ -5907,7 +5945,7 @@ bm_status bm_gpu_olap_group_agg(bm_gpu_olap *eng,
                 size_t scratch_b;
                 if (!use_sort_dense) {
                     int can_4k =
-                        pso_supports_tg(eng->cache->group_dense_acc_tg4k, 1024u);
+                        pso_supports_tg(lazy_cache_get(eng)->group_dense_acc_tg4k, 1024u);
                     lay = make_group_dense_layout(g_n, G, can_4k);
                     scratch_b = lay.total;
                 } else {
@@ -6168,7 +6206,7 @@ bm_status bm_gpu_olap_group_agg(bm_gpu_olap *eng,
         return st;
     }
     if (desc->mode == BM_OLAP_GROUP_DENSE && desc->num_groups <= 262144u) {
-        int can_4k = pso_supports_tg(eng->cache->group_dense_acc_tg4k, 1024u);
+        int can_4k = pso_supports_tg(lazy_cache_get(eng)->group_dense_acc_tg4k, 1024u);
         olap_group_dense_layout lay =
             make_group_dense_layout(desc->n, desc->num_groups, can_4k);
         st = ensure_exec_scratch_locked(eng, lay.total);

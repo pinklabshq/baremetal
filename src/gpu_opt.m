@@ -4832,6 +4832,32 @@ struct bm_gpu_opt {
     pthread_mutex_t lock;
 };
 
+static pthread_mutex_t g_opt_build_lock = PTHREAD_MUTEX_INITIALIZER;
+
+// The per-device pipeline cache is built by the first encode that needs it, so
+// a context created for the CPU path never compiles shaders it will not use.
+// The device-keyed lookup stays the single source of truth. Once the cache
+// exists the read is one acquire load; the lock is only taken to build it.
+static opt_gpu_cache *lazy_cache_build(bm_gpu_opt *c, char *msg, size_t msg_sz)
+{
+    if (c == NULL) return NULL;
+    opt_gpu_cache *have = __atomic_load_n(&c->cache, __ATOMIC_ACQUIRE);
+    if (have != NULL) return have;
+    pthread_mutex_lock(&g_opt_build_lock);
+    if (c->cache == NULL) {
+        opt_gpu_cache *built = get_opt_cache(c->dev, msg, msg_sz);
+        if (built != NULL) __atomic_store_n(&c->cache, built, __ATOMIC_RELEASE);
+    }
+    opt_gpu_cache *out = __atomic_load_n(&c->cache, __ATOMIC_ACQUIRE);
+    pthread_mutex_unlock(&g_opt_build_lock);
+    return out;
+}
+
+static opt_gpu_cache *lazy_cache_get(const bm_gpu_opt *ctx_in)
+{
+    return lazy_cache_build((bm_gpu_opt *)ctx_in, NULL, 0u);
+}
+
 static bm_status wait_event_spin(bm_gpu_opt *eng, id<MTLCommandBuffer> cb,
                                  uint64_t sig)
 {
@@ -5071,10 +5097,6 @@ bm_status bm_gpu_opt_create(void *device, void *queue, bm_opt_mode mode,
             return BM_ERR_METAL;
         }
     }
-    opt_gpu_cache *cache = get_opt_cache(dev, message, message_size);
-    if (cache == NULL) {
-        return BM_ERR_METAL;
-    }
     id<MTLSharedEvent> ev = [dev newSharedEvent];
     id<MTLBuffer> ro_dummy =
         [dev newBufferWithLength:256u options:MTLResourceStorageModePrivate];
@@ -5093,10 +5115,18 @@ bm_status bm_gpu_opt_create(void *device, void *queue, bm_opt_mode mode,
     eng->queue = q;
     eng->event = ev;
     eng->mode = mode;
-    eng->cache = cache;
     eng->encode_pool = pool;
     eng->ro_dummy_buf = ro_dummy;
     pthread_mutex_init(&eng->lock, NULL);
+    // A GPU or HETERO context encodes on its first call, so its cache is built
+    // here and a shader that will not compile is reported from create with the
+    // caller's message, as before. CPU and AUTO may never encode, so they build
+    // it on the first encode that needs it.
+    if (mode != BM_OPT_CPU && mode != BM_OPT_AUTO &&
+        lazy_cache_build(eng, message, message_size) == NULL) {
+        bm_gpu_opt_free(eng);
+        return BM_ERR_METAL;
+    }
     *out = eng;
     return BM_OK;
 }
@@ -5146,6 +5176,7 @@ static bm_status encode_kalman_range_cb(
     id<MTLBuffer> P_out_buf, size_t P_out_off, id<MTLBuffer> ll_buf,
     size_t ll_off, id<MTLBuffer> priv_buf, const opt_kalman_layout *lay)
 {
+    if (eng != NULL && lazy_cache_get(eng) == NULL) return BM_ERR_METAL;
     uint32_t count = b_end - b_start;
     if (count == 0u) return BM_OK;
 
@@ -5175,9 +5206,9 @@ static bm_status encode_kalman_range_cb(
                     desc->state_dim <= 32u && desc->meas_dim <= 16u);
 
     id<MTLComputePipelineState> pso =
-        use_tg16 ? eng->cache->kalman_tg16_m8
-                 : (use_tg32 ? eng->cache->kalman_tg32_m16
-                             : eng->cache->kalman_gen);
+        use_tg16 ? lazy_cache_get(eng)->kalman_tg16_m8
+                 : (use_tg32 ? lazy_cache_get(eng)->kalman_tg32_m16
+                             : lazy_cache_get(eng)->kalman_gen);
     uint32_t tg = use_tg16 ? 32u : (use_tg32 ? 128u : 64u);
     if (!pso_supports_tg(pso, tg)) return BM_ERR_UNSUPPORTED;
 
@@ -5235,6 +5266,7 @@ static bm_status encode_qp_range_cb(
     id<MTLBuffer> x_buf, size_t x_off, id<MTLBuffer> y_buf, size_t y_off,
     id<MTLBuffer> priv_buf, const opt_qp_layout *lay)
 {
+    if (eng != NULL && lazy_cache_get(eng) == NULL) return BM_ERR_METAL;
     uint32_t count = b_end - b_start;
     if (count == 0u) return BM_OK;
 
@@ -5274,24 +5306,24 @@ static bm_status encode_qp_range_cb(
     uint32_t want_tg = 32u;
     if (desc->n <= 32u) {
         if (desc->m > 0u && desc->m <= 64u &&
-            eng->cache->qp_reg32.maxTotalThreadsPerThreadgroup >= 128u) {
-            pso = eng->cache->qp_reg32;
+            lazy_cache_get(eng)->qp_reg32.maxTotalThreadsPerThreadgroup >= 128u) {
+            pso = lazy_cache_get(eng)->qp_reg32;
             want_tg = 128u;
         } else {
-            pso = eng->cache->qp_sg32;
+            pso = lazy_cache_get(eng)->qp_sg32;
             want_tg = 32u;
         }
     } else if (desc->n <= 64u) {
         if (desc->m > 0u && desc->m <= 128u &&
-            eng->cache->qp_reg64.maxTotalThreadsPerThreadgroup >= 256u) {
-            pso = eng->cache->qp_reg64;
+            lazy_cache_get(eng)->qp_reg64.maxTotalThreadsPerThreadgroup >= 256u) {
+            pso = lazy_cache_get(eng)->qp_reg64;
             want_tg = 256u;
         } else {
-            pso = eng->cache->qp_sg64;
+            pso = lazy_cache_get(eng)->qp_sg64;
             want_tg = 64u;
         }
     } else {
-        pso = eng->cache->qp_tg128;
+        pso = lazy_cache_get(eng)->qp_tg128;
         want_tg = 128u;
     }
     if (!pso_supports_tg(pso, want_tg)) return BM_ERR_UNSUPPORTED;
@@ -5323,6 +5355,7 @@ static bm_status encode_nnls_cols_cb(
     id<MTLBuffer> B_buf, size_t B_off, id<MTLBuffer> X_buf, size_t X_off,
     id<MTLBuffer> priv_buf, const opt_nnls_layout *lay)
 {
+    if (eng != NULL && lazy_cache_get(eng) == NULL) return BM_ERR_METAL;
     uint32_t col_cnt = c_end - c_start;
     if (col_cnt == 0u) return BM_OK;
 
@@ -5335,10 +5368,10 @@ static bm_status encode_nnls_cols_cb(
     np.max_iters = desc->max_iters > 0u ? desc->max_iters : 600u;
     np.tol = desc->tol > 0.0 ? (float)desc->tol : 1e-5f;
 
-    if (!pso_supports_tg(eng->cache->nnls_gram_syrk, 128u) ||
-        !pso_supports_tg(eng->cache->nnls_atb, 128u) ||
-        !pso_supports_tg(eng->cache->nnls_power_lip, 128u) ||
-        !pso_supports_tg(eng->cache->nnls_fista_batch, 128u)) {
+    if (!pso_supports_tg(lazy_cache_get(eng)->nnls_gram_syrk, 128u) ||
+        !pso_supports_tg(lazy_cache_get(eng)->nnls_atb, 128u) ||
+        !pso_supports_tg(lazy_cache_get(eng)->nnls_power_lip, 128u) ||
+        !pso_supports_tg(lazy_cache_get(eng)->nnls_fista_batch, 128u)) {
         return BM_ERR_UNSUPPORTED;
     }
 
@@ -5348,14 +5381,14 @@ static bm_status encode_nnls_cols_cb(
     uint32_t nb_n = (desc->n + 31u) / 32u;
     uint32_t nb_k = (desc->k_rhs + 31u) / 32u;
 
-    [enc setComputePipelineState:eng->cache->nnls_gram_syrk];
+    [enc setComputePipelineState:lazy_cache_get(eng)->nnls_gram_syrk];
     [enc setBytes:&np length:sizeof np atIndex:0];
     [enc setBuffer:A_buf offset:A_off atIndex:1];
     [enc setBuffer:priv_buf offset:lay->off_G atIndex:2];
     [enc dispatchThreadgroups:MTLSizeMake(nb_n, nb_n, 1)
         threadsPerThreadgroup:MTLSizeMake(128u, 1, 1)];
 
-    [enc setComputePipelineState:eng->cache->nnls_atb];
+    [enc setComputePipelineState:lazy_cache_get(eng)->nnls_atb];
     [enc setBytes:&np length:sizeof np atIndex:0];
     [enc setBuffer:A_buf offset:A_off atIndex:1];
     [enc setBuffer:B_buf offset:B_off atIndex:2];
@@ -5363,7 +5396,7 @@ static bm_status encode_nnls_cols_cb(
     [enc dispatchThreadgroups:MTLSizeMake(nb_k, nb_n, 1)
         threadsPerThreadgroup:MTLSizeMake(128u, 1, 1)];
 
-    [enc setComputePipelineState:eng->cache->nnls_power_lip];
+    [enc setComputePipelineState:lazy_cache_get(eng)->nnls_power_lip];
     [enc setBytes:&np length:sizeof np atIndex:0];
     [enc setBuffer:priv_buf offset:lay->off_G atIndex:1];
     [enc setBuffer:priv_buf offset:lay->off_lip_ws atIndex:2];
@@ -5371,7 +5404,7 @@ static bm_status encode_nnls_cols_cb(
     [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1)
         threadsPerThreadgroup:MTLSizeMake(128u, 1, 1)];
 
-    [enc setComputePipelineState:eng->cache->nnls_fista_batch];
+    [enc setComputePipelineState:lazy_cache_get(eng)->nnls_fista_batch];
     [enc setBytes:&np length:sizeof np atIndex:0];
     [enc setBuffer:priv_buf offset:lay->off_G atIndex:1];
     [enc setBuffer:priv_buf offset:lay->off_C atIndex:2];
@@ -5400,7 +5433,7 @@ static void encode_lbfgsb_og_dispatch(bm_gpu_opt *eng,
     size_t y_src_off = (y_buf != nil) ? y_off : 0u;
 
     if (lp->objective >= 4u) {
-        id<MTLComputePipelineState> pso = eng->cache->lbfgsb_og_quad_rosen;
+        id<MTLComputePipelineState> pso = lazy_cache_get(eng)->lbfgsb_og_quad_rosen;
         [enc setComputePipelineState:pso];
         [enc setBytes:lp length:sizeof *lp atIndex:0];
         [enc setBuffer:x_src offset:x_src_off atIndex:1];
@@ -5412,7 +5445,7 @@ static void encode_lbfgsb_og_dispatch(bm_gpu_opt *eng,
             threadsPerThreadgroup:MTLSizeMake(128u, 1, 1)];
     } else if (lp->dim <= 256u && (lp->dim & 3u) == 0u &&
                (x_src_off & 15u) == 0u && (x_trial_off & 15u) == 0u) {
-        id<MTLComputePipelineState> pso = eng->cache->lbfgsb_og_d256;
+        id<MTLComputePipelineState> pso = lazy_cache_get(eng)->lbfgsb_og_d256;
         [enc setComputePipelineState:pso];
         [enc setBytes:lp length:sizeof *lp atIndex:0];
         [enc setBuffer:x_src offset:x_src_off atIndex:1];
@@ -5423,7 +5456,7 @@ static void encode_lbfgsb_og_dispatch(bm_gpu_opt *eng,
         [enc dispatchThreadgroups:MTLSizeMake(lp->num_tgs, 1, 1)
             threadsPerThreadgroup:MTLSizeMake(128u, 1, 1)];
     } else {
-        id<MTLComputePipelineState> pso = eng->cache->lbfgsb_og_gen;
+        id<MTLComputePipelineState> pso = lazy_cache_get(eng)->lbfgsb_og_gen;
         [enc setComputePipelineState:pso];
         [enc setBytes:lp length:sizeof *lp atIndex:0];
         [enc setBuffer:x_src offset:x_src_off atIndex:1];
@@ -5445,6 +5478,7 @@ static bm_status encode_lbfgsb_chunk_cb(
     size_t x_out_off, id<MTLBuffer> sum_buf, size_t sum_off,
     id<MTLBuffer> priv_buf, const opt_lbfgsb_layout *lay)
 {
+    if (eng != NULL && lazy_cache_get(eng) == NULL) return BM_ERR_METAL;
     gpu_lbfgsb_params lp = {0};
     lp.objective = (uint32_t)desc->objective;
     lp.n_samples = desc->n_samples;
@@ -5465,13 +5499,13 @@ static bm_status encode_lbfgsb_chunk_cb(
 
     id<MTLComputePipelineState> pso_og =
         (lp.objective >= 4u)
-            ? eng->cache->lbfgsb_og_quad_rosen
+            ? lazy_cache_get(eng)->lbfgsb_og_quad_rosen
             : ((lp.dim <= 256u && (lp.dim & 3u) == 0u &&
                 ((X_buf != nil ? X_off : 0u) & 15u) == 0u &&
                 ((lay->off_vecs + (size_t)lp.dim * sizeof(float)) & 15u) == 0u)
-                   ? eng->cache->lbfgsb_og_d256
-                   : eng->cache->lbfgsb_og_gen);
-    id<MTLComputePipelineState> pso_step = eng->cache->lbfgsb_step;
+                   ? lazy_cache_get(eng)->lbfgsb_og_d256
+                   : lazy_cache_get(eng)->lbfgsb_og_gen);
+    id<MTLComputePipelineState> pso_step = lazy_cache_get(eng)->lbfgsb_step;
     if (!pso_supports_tg(pso_og, 128u) || !pso_supports_tg(pso_step, 256u)) {
         return BM_ERR_UNSUPPORTED;
     }
@@ -6546,8 +6580,8 @@ static bm_status lbfgsb_run_hetero_locked(
         id<MTLCommandBuffer> cb = [eng->queue commandBuffer];                  \
         if (cb == nil) { st = BM_ERR_METAL; goto hetero_done; }                \
         id<MTLComputePipelineState> pso =                                      \
-            (D <= 256u && (D & 3u) == 0u) ? eng->cache->lbfgsb_og_d256         \
-                                          : eng->cache->lbfgsb_og_gen;         \
+            (D <= 256u && (D & 3u) == 0u) ? lazy_cache_get(eng)->lbfgsb_og_d256         \
+                                          : lazy_cache_get(eng)->lbfgsb_og_gen;         \
         if (!pso_supports_tg(pso, 128u)) {                                     \
             st = BM_ERR_UNSUPPORTED;                                           \
             goto hetero_done;                                                  \

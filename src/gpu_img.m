@@ -1690,6 +1690,32 @@ struct bm_gpu_img {
     pthread_mutex_t lock;
 };
 
+static pthread_mutex_t g_img_build_lock = PTHREAD_MUTEX_INITIALIZER;
+
+// The per-device pipeline cache is built by the first encode that needs it, so
+// a context created for the CPU path never compiles shaders it will not use.
+// The device-keyed lookup stays the single source of truth. Once the cache
+// exists the read is one acquire load; the lock is only taken to build it.
+static img_gpu_cache *lazy_cache_build(bm_gpu_img *c, char *msg, size_t msg_sz)
+{
+    if (c == NULL) return NULL;
+    img_gpu_cache *have = __atomic_load_n(&c->cache, __ATOMIC_ACQUIRE);
+    if (have != NULL) return have;
+    pthread_mutex_lock(&g_img_build_lock);
+    if (c->cache == NULL) {
+        img_gpu_cache *built = get_gpu_cache(c->dev, msg, msg_sz);
+        if (built != NULL) __atomic_store_n(&c->cache, built, __ATOMIC_RELEASE);
+    }
+    img_gpu_cache *out = __atomic_load_n(&c->cache, __ATOMIC_ACQUIRE);
+    pthread_mutex_unlock(&g_img_build_lock);
+    return out;
+}
+
+static img_gpu_cache *lazy_cache_get(const bm_gpu_img *ctx_in)
+{
+    return lazy_cache_build((bm_gpu_img *)ctx_in, NULL, 0u);
+}
+
 static bm_status wait_event_spin(bm_gpu_img *eng, uint64_t sig)
 {
     const uint64_t deadline = bm_cpu_now_ns() + IMG_GPU_SPIN_TIMEOUT_NS;
@@ -1949,6 +1975,7 @@ static bm_status encode_sep_range(const bm_gpu_img *eng, id<MTLCommandBuffer> cb
                                   const float *ky, bm_img_border border,
                                   uint32_t row_start, uint32_t row_end)
 {
+    if (eng != NULL && lazy_cache_get(eng) == NULL) return BM_ERR_METAL;
     if (row_start >= row_end) {
         return BM_OK;
     }
@@ -2031,7 +2058,7 @@ static bm_status encode_sep_range(const bm_gpu_img *eng, id<MTLCommandBuffer> cb
     if (enc == nil) {
         return BM_ERR_METAL;
     }
-    const img_gpu_cache *c = eng->cache;
+    const img_gpu_cache *c = lazy_cache_get(eng);
 
     if (use_u8_sym2) {
         [enc setComputePipelineState:c->sep_ring_u8_sym2_c4];
@@ -2119,6 +2146,7 @@ static bm_status encode_bilat_range(const bm_gpu_img *eng,
                                     float sigma_range, bm_img_border border,
                                     uint32_t row_start, uint32_t row_end)
 {
+    if (eng != NULL && lazy_cache_get(eng) == NULL) return BM_ERR_METAL;
     if (row_start >= row_end) {
         return BM_OK;
     }
@@ -2151,7 +2179,7 @@ static bm_status encode_bilat_range(const bm_gpu_img *eng,
     if (enc == nil) {
         return BM_ERR_METAL;
     }
-    const img_gpu_cache *c = eng->cache;
+    const img_gpu_cache *c = lazy_cache_get(eng);
     if (aligned_c4 && src_desc->dtype == BM_IMG_U8) {
         size_t tg_b = (size_t)(16u + 2u * radius) * (16u + 2u * radius) * 8u;
         [enc setComputePipelineState:c->bilat_u8_c4];
@@ -2263,6 +2291,7 @@ static bm_status encode_resize_range(const bm_gpu_img *eng,
                                      bm_img_interp interp, uint32_t row_start,
                                      uint32_t row_end)
 {
+    if (eng != NULL && lazy_cache_get(eng) == NULL) return BM_ERR_METAL;
     if (row_start >= row_end) {
         return BM_OK;
     }
@@ -2300,7 +2329,7 @@ static bm_status encode_resize_range(const bm_gpu_img *eng,
     if (enc == nil) {
         return BM_ERR_METAL;
     }
-    const img_gpu_cache *c = eng->cache;
+    const img_gpu_cache *c = lazy_cache_get(eng);
     if (can_lut16) {
         size_t ly_off =
             (((size_t)dst_desc->width * sizeof(gpu_res_lut16) + 15u) &
@@ -2380,6 +2409,7 @@ static bm_status encode_sobel_range(const bm_gpu_img *eng,
                                     bm_img_border border, uint32_t row_start,
                                     uint32_t row_end)
 {
+    if (eng != NULL && lazy_cache_get(eng) == NULL) return BM_ERR_METAL;
     if (row_start >= row_end) {
         return BM_OK;
     }
@@ -2402,8 +2432,8 @@ static bm_status encode_sobel_range(const bm_gpu_img *eng,
     if (enc == nil) {
         return BM_ERR_METAL;
     }
-    [enc setComputePipelineState:aligned_c4 ? eng->cache->sobel_c4
-                                            : eng->cache->sobel_gen];
+    [enc setComputePipelineState:aligned_c4 ? lazy_cache_get(eng)->sobel_c4
+                                            : lazy_cache_get(eng)->sobel_gen];
     [enc setBuffer:sb offset:soff atIndex:0];
     [enc setBuffer:db offset:doff atIndex:1];
     [enc setBytes:&p length:sizeof p atIndex:2];
@@ -2436,6 +2466,7 @@ static bm_status encode_hist_range(const bm_gpu_img *eng,
                                    id<MTLBuffer> hb, size_t hoff,
                                    uint32_t row_start, uint32_t row_end)
 {
+    if (eng != NULL && lazy_cache_get(eng) == NULL) return BM_ERR_METAL;
     uint32_t sst = img_stride(src_desc);
     uint32_t nrows = row_end - row_start;
     uint32_t ntg = hist_choose_ntg(src_desc->width, nrows);
@@ -2466,7 +2497,7 @@ static bm_status encode_hist_range(const bm_gpu_img *eng,
     if (enc == nil) {
         return BM_ERR_METAL;
     }
-    const img_gpu_cache *c = eng->cache;
+    const img_gpu_cache *c = lazy_cache_get(eng);
     [enc setComputePipelineState:fast_c4 ? c->hist_ch2_part_c4
                                          : c->hist_row_part_gen];
     [enc setBuffer:sb offset:soff atIndex:0];
@@ -2495,6 +2526,7 @@ static bm_status encode_eq_apply_range(const bm_gpu_img *eng,
                                        id<MTLBuffer> lut_buf, size_t lut_off,
                                        uint32_t row_start, uint32_t row_end)
 {
+    if (eng != NULL && lazy_cache_get(eng) == NULL) return BM_ERR_METAL;
     if (row_start >= row_end) {
         return BM_OK;
     }
@@ -2512,7 +2544,7 @@ static bm_status encode_eq_apply_range(const bm_gpu_img *eng,
     if (enc == nil) {
         return BM_ERR_METAL;
     }
-    [enc setComputePipelineState:eng->cache->eq_apply];
+    [enc setComputePipelineState:lazy_cache_get(eng)->eq_apply];
     [enc setBuffer:sb offset:soff atIndex:0];
     [enc setBuffer:db offset:doff atIndex:1];
     [enc setBuffer:lut_buf offset:lut_off atIndex:2];
@@ -2565,10 +2597,6 @@ bm_status bm_gpu_img_create(void *device, void *queue, bm_img_mode mode,
             return BM_ERR_ARG;
         }
 
-        img_gpu_cache *cache = get_gpu_cache(dev, message, message_size);
-        if (cache == NULL) {
-            return BM_ERR_METAL;
-        }
 
         bm_gpu_img *eng = calloc(1u, sizeof *eng);
         if (eng == NULL) {
@@ -2580,7 +2608,6 @@ bm_status bm_gpu_img_create(void *device, void *queue, bm_img_mode mode,
         eng->queue = q;
         eng->event = [dev newSharedEvent];
         eng->mode = mode;
-        eng->cache = cache;
         eng->encode_pool = [[BmImgScratchPool alloc] init];
         eng->hetero_hist_gpu =
             [dev newBufferWithLength:4u * 256u * sizeof(uint32_t)
@@ -2594,6 +2621,15 @@ bm_status bm_gpu_img_create(void *device, void *queue, bm_img_mode mode,
             set_msg(message, message_size, "Metal refused image engine state");
             return BM_ERR_METAL;
         }
+    // A GPU or HETERO context encodes on its first call, so its cache is built
+    // here and a shader that will not compile is reported from create with the
+    // caller's message, as before. CPU and AUTO may never encode, so they build
+    // it on the first encode that needs it.
+    if (mode != BM_IMG_CPU && mode != BM_IMG_AUTO &&
+        lazy_cache_build(eng, message, message_size) == NULL) {
+        bm_gpu_img_free(eng);
+        return BM_ERR_METAL;
+    }
         *out = eng;
         return BM_OK;
     }
@@ -2984,6 +3020,7 @@ bm_status bm_gpu_img_equalize_encode(bm_gpu_img *eng, void *command_buffer,
                                      const bm_img_desc *dst_desc,
                                      void *dst_buf, size_t dst_off)
 {
+    if (eng != NULL && lazy_cache_get(eng) == NULL) return BM_ERR_METAL;
     @autoreleasepool {
         bm_status st =
             validate_encode_pair(eng, command_buffer, src_desc, src_buf,
@@ -3026,7 +3063,7 @@ bm_status bm_gpu_img_equalize_encode(bm_gpu_img *eng, void *command_buffer,
             if (enc == nil) {
                 st = BM_ERR_METAL;
             } else {
-                [enc setComputePipelineState:eng->cache->eq_build_lut];
+                [enc setComputePipelineState:lazy_cache_get(eng)->eq_build_lut];
                 [enc setBuffer:sc.tmpBuf offset:0 atIndex:0];
                 [enc setBuffer:sc.lutBuf offset:0 atIndex:1];
                 [enc setBytes:&p length:sizeof p atIndex:2];
@@ -3777,7 +3814,7 @@ bm_status bm_gpu_img_equalize(bm_gpu_img *eng, const bm_img_desc *src_desc,
                     if (enc == nil) {
                         st = BM_ERR_METAL;
                     } else {
-                        [enc setComputePipelineState:eng->cache->eq_build_lut];
+                        [enc setComputePipelineState:lazy_cache_get(eng)->eq_build_lut];
                         [enc setBuffer:eng->exec_scratch.tmpBuf
                                 offset:0
                                atIndex:0];

@@ -3364,6 +3364,32 @@ struct bm_gpu_rf {
     pthread_mutex_t lock;
 };
 
+static pthread_mutex_t g_rf_build_lock = PTHREAD_MUTEX_INITIALIZER;
+
+// The per-device pipeline cache is built by the first encode that needs it, so
+// a context created for the CPU path never compiles shaders it will not use.
+// The device-keyed lookup stays the single source of truth. Once the cache
+// exists the read is one acquire load; the lock is only taken to build it.
+static rf_gpu_cache *lazy_cache_build(bm_gpu_rf *c, char *msg, size_t msg_sz)
+{
+    if (c == NULL) return NULL;
+    rf_gpu_cache *have = __atomic_load_n(&c->cache, __ATOMIC_ACQUIRE);
+    if (have != NULL) return have;
+    pthread_mutex_lock(&g_rf_build_lock);
+    if (c->cache == NULL) {
+        rf_gpu_cache *built = get_rf_gpu_cache(c->dev, msg, msg_sz);
+        if (built != NULL) __atomic_store_n(&c->cache, built, __ATOMIC_RELEASE);
+    }
+    rf_gpu_cache *out = __atomic_load_n(&c->cache, __ATOMIC_ACQUIRE);
+    pthread_mutex_unlock(&g_rf_build_lock);
+    return out;
+}
+
+static rf_gpu_cache *lazy_cache_get(const bm_gpu_rf *ctx_in)
+{
+    return lazy_cache_build((bm_gpu_rf *)ctx_in, NULL, 0u);
+}
+
 static bm_status wait_event_spin(bm_gpu_rf *eng, uint64_t sig)
 {
     const uint64_t deadline = bm_cpu_now_ns() + RF_GPU_SPIN_TIMEOUT_NS;
@@ -3552,8 +3578,6 @@ bm_status bm_gpu_rf_create(void *device, void *queue, bm_rf_mode mode,
             set_msg(message, message_size, "failed to create MTLCommandQueue");
             return BM_ERR_METAL;
         }
-        rf_gpu_cache *cache = get_rf_gpu_cache(dev, message, message_size);
-        if (cache == NULL) return BM_ERR_METAL;
 
         id<MTLSharedEvent> ev = [dev newSharedEvent];
         BmRfScratch *sync_sc = [[BmRfScratch alloc] init];
@@ -3573,11 +3597,19 @@ bm_status bm_gpu_rf_create(void *device, void *queue, bm_rf_mode mode,
         eng->queue = q;
         eng->event = ev;
         eng->signal = 0ull;
-        eng->cache = cache;
         eng->sync_scratch = sync_sc;
         eng->encode_pool = pool;
         eng->user_split_frac = 0.0f;
         pthread_mutex_init(&eng->lock, NULL);
+    // A GPU or HETERO context encodes on its first call, so its cache is built
+    // here and a shader that will not compile is reported from create with the
+    // caller's message, as before. CPU and AUTO may never encode, so they build
+    // it on the first encode that needs it.
+    if (mode != BM_RF_CPU && mode != BM_RF_AUTO &&
+        lazy_cache_build(eng, message, message_size) == NULL) {
+        bm_gpu_rf_free(eng);
+        return BM_ERR_METAL;
+    }
         *out = eng;
         return BM_OK;
     }
@@ -3762,7 +3794,8 @@ static bm_status encode_pc_sc(bm_gpu_rf *eng, id<MTLCommandBuffer> cb,
                               const bm_rf_pulse_compress_params *params,
                               uint32_t b_start, uint32_t b_count)
 {
-    rf_gpu_cache *c = eng->cache;
+    if (eng != NULL && lazy_cache_get(eng) == NULL) return BM_ERR_METAL;
+    rf_gpu_cache *c = lazy_cache_get(eng);
     const uint32_t need_n =
         params->n_samples > params->ref_len ? params->n_samples : params->ref_len;
     const uint32_t n_fft =
@@ -3909,7 +3942,8 @@ static bm_status encode_rd_sc(bm_gpu_rf *eng, id<MTLCommandBuffer> cb,
                               uint32_t rx_start, uint32_t rx_count,
                               int is_final_output)
 {
-    rf_gpu_cache *c = eng->cache;
+    if (eng != NULL && lazy_cache_get(eng) == NULL) return BM_ERR_METAL;
+    rf_gpu_cache *c = lazy_cache_get(eng);
     const int skip_pc = (params->flags & BM_RF_FLAG_SKIP_PULSE_COMPRESS) != 0u;
     const uint32_t n_range =
         params->n_range == 0u ? params->n_samples : params->n_range;
@@ -4329,7 +4363,8 @@ static bm_status encode_cfar_sc(
     size_t det_cnt_off, id<MTLBuffer> sum_buf, size_t sum_off,
     const bm_rf_cfar2d_params *params, uint32_t m_start, uint32_t m_count)
 {
-    rf_gpu_cache *c = eng->cache;
+    if (eng != NULL && lazy_cache_get(eng) == NULL) return BM_ERR_METAL;
+    rf_gpu_cache *c = lazy_cache_get(eng);
     const uint32_t D = params->n_doppler, R = params->n_range;
     const uint32_t hd = params->guard_doppler + params->train_doppler;
     const uint32_t hr = params->guard_range + params->train_range;
@@ -4559,7 +4594,8 @@ static bm_status encode_das_sc(bm_gpu_rf *eng, id<MTLCommandBuffer> cb,
                                uint32_t p_start, uint32_t p_count,
                                int check_rx_finite)
 {
-    rf_gpu_cache *c = eng->cache;
+    if (eng != NULL && lazy_cache_get(eng) == NULL) return BM_ERR_METAL;
+    rf_gpu_cache *c = lazy_cache_get(eng);
     id<MTLComputePipelineState> pso =
         params->signal_kind == BM_RF_SIGNAL_COMPLEX ? c->das_cplx : c->das_real;
     if (!check_tg_fit(c->zero_u32, 4u) || !check_tg_fit(pso, 256u) ||
@@ -4645,7 +4681,8 @@ static bm_status encode_bf_freq_sc(bm_gpu_rf *eng, id<MTLCommandBuffer> cb,
                                    const bm_rf_beamform_freq_params *params,
                                    uint32_t f_start, uint32_t f_count)
 {
-    rf_gpu_cache *c = eng->cache;
+    if (eng != NULL && lazy_cache_get(eng) == NULL) return BM_ERR_METAL;
+    rf_gpu_cache *c = lazy_cache_get(eng);
     const int use_mma = (params->n_beams >= 16u && params->n_snap >= 16u &&
                          check_tg_fit(c->bf_freq_mma, 128u));
     if (!check_tg_fit(c->zero_u32, 4u) ||
@@ -4713,7 +4750,8 @@ static bm_status encode_doa_sc(bm_gpu_rf *eng, id<MTLCommandBuffer> cb,
                                size_t sum_off, const bm_rf_doa_params *params,
                                uint32_t b_start, uint32_t b_count)
 {
-    rf_gpu_cache *c = eng->cache;
+    if (eng != NULL && lazy_cache_get(eng) == NULL) return BM_ERR_METAL;
+    rf_gpu_cache *c = lazy_cache_get(eng);
     const uint32_t M = params->n_rx;
     const uint32_t K = params->n_snap;
     const uint32_t G = params->n_grid;

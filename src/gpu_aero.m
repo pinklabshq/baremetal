@@ -3846,6 +3846,32 @@ struct bm_gpu_aero {
     uint32_t next_evict[HOP_COUNT];
 };
 
+static pthread_mutex_t g_aero_build_lock = PTHREAD_MUTEX_INITIALIZER;
+
+// The per-device pipeline cache is built by the first encode that needs it, so
+// a context created for the CPU path never compiles shaders it will not use.
+// The device-keyed lookup stays the single source of truth. Once the cache
+// exists the read is one acquire load; the lock is only taken to build it.
+static aero_gpu_cache *lazy_cache_build(bm_gpu_aero *c, char *msg, size_t msg_sz)
+{
+    if (c == NULL) return NULL;
+    aero_gpu_cache *have = __atomic_load_n(&c->cache, __ATOMIC_ACQUIRE);
+    if (have != NULL) return have;
+    pthread_mutex_lock(&g_aero_build_lock);
+    if (c->cache == NULL) {
+        aero_gpu_cache *built = get_aero_cache(c->dev, msg, msg_sz);
+        if (built != NULL) __atomic_store_n(&c->cache, built, __ATOMIC_RELEASE);
+    }
+    aero_gpu_cache *out = __atomic_load_n(&c->cache, __ATOMIC_ACQUIRE);
+    pthread_mutex_unlock(&g_aero_build_lock);
+    return out;
+}
+
+static aero_gpu_cache *lazy_cache_get(const bm_gpu_aero *ctx_in)
+{
+    return lazy_cache_build((bm_gpu_aero *)ctx_in, NULL, 0u);
+}
+
 static bm_gpu_lapack *aero_get_lapack(bm_gpu_aero *ctx)
 {
     pthread_mutex_lock(&ctx->cal_lock);
@@ -4107,8 +4133,6 @@ bm_status bm_gpu_aero_create(void *device, void *queue, bm_aero_mode mode,
         set_msg(message, message_size, "queue does not belong to device");
         return BM_ERR_ARG;
     }
-    aero_gpu_cache *cache = get_aero_cache(dev, message, message_size);
-    if (cache == NULL) return BM_ERR_METAL;
 
     BmAeroScratchPool *pool = [[BmAeroScratchPool alloc] init];
     if (pool == nil) {
@@ -4122,11 +4146,19 @@ bm_status bm_gpu_aero_create(void *device, void *queue, bm_aero_mode mode,
     }
     ctx->dev = dev;
     ctx->queue = q;
-    ctx->cache = cache;
     ctx->pool = pool;
     ctx->mode = mode;
     ctx->split_override = 0.0f;
     pthread_mutex_init(&ctx->cal_lock, NULL);
+    // A GPU or HETERO context encodes on its first call, so its cache is built
+    // here and a shader that will not compile is reported from create with the
+    // caller's message, as before. CPU and AUTO may never encode, so they build
+    // it on the first encode that needs it.
+    if (mode != BM_AERO_CPU && mode != BM_AERO_AUTO &&
+        lazy_cache_build(ctx, message, message_size) == NULL) {
+        bm_gpu_aero_free(ctx);
+        return BM_ERR_METAL;
+    }
     *out = ctx;
     return BM_OK;
 }
@@ -4235,15 +4267,16 @@ static bm_status vlm_encode_core(
     bm_aero_buf summary, const bm_aero_vlm_params *params, uint32_t c0,
     uint32_t c1, int need_metrics)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     if (c0 >= c1) return BM_OK;
     const uint32_t N = params->n_panels, nc = c1 - c0;
-    if (!pso_fits_sg32(ctx->cache, K_VLM_VAL, 128u) ||
-        !pso_fits_sg32(ctx->cache, K_VLM_ASM, 256u) ||
-        !pso_fits_sg32(ctx->cache, K_LU_PANEL32, 128u) ||
-        !pso_fits_sg32(ctx->cache, K_LU_SWAP_TRSM32, 32u) ||
-        !pso_fits_sg32(ctx->cache, K_LU_GEMM32, 128u) ||
-        !pso_fits_sg32(ctx->cache, K_VLM_POST, 128u) ||
-        !pso_fits_sg32(ctx->cache, K_REDUCE_BATCH_MET, 32u)) {
+    if (!pso_fits_sg32(lazy_cache_get(ctx), K_VLM_VAL, 128u) ||
+        !pso_fits_sg32(lazy_cache_get(ctx), K_VLM_ASM, 256u) ||
+        !pso_fits_sg32(lazy_cache_get(ctx), K_LU_PANEL32, 128u) ||
+        !pso_fits_sg32(lazy_cache_get(ctx), K_LU_SWAP_TRSM32, 32u) ||
+        !pso_fits_sg32(lazy_cache_get(ctx), K_LU_GEMM32, 128u) ||
+        !pso_fits_sg32(lazy_cache_get(ctx), K_VLM_POST, 128u) ||
+        !pso_fits_sg32(lazy_cache_get(ctx), K_REDUCE_BATCH_MET, 32u)) {
         return BM_ERR_METAL;
     }
     const size_t sz_nn = (size_t)N * N * sizeof(float);
@@ -4267,7 +4300,7 @@ static bm_status vlm_encode_core(
     id<MTLBuffer> st_buf = sc->_sh[SH_STAT];
     id<MTLBuffer> dummy = sc->_priv[SC_DUMMY];
     uint32_t stat_words = (uint32_t)(sizeof(AeroStatHost) / sizeof(uint32_t));
-    [enc setComputePipelineState:ctx->cache->pso[K_ZERO_U32]];
+    [enc setComputePipelineState:lazy_cache_get(ctx)->pso[K_ZERO_U32]];
     [enc setBuffer:st_buf offset:0u atIndex:0];
     [enc setBytes:&stat_words length:sizeof stat_words atIndex:1];
     [enc dispatchThreads:MTLSizeMake(stat_words, 1, 1)
@@ -4296,7 +4329,7 @@ static bm_status vlm_encode_core(
 
     uint32_t vthr = N > params->n_conds ? N : params->n_conds;
     if (vthr > 65536u) vthr = 65536u;
-    [enc setComputePipelineState:ctx->cache->pso[K_VLM_VAL]];
+    [enc setComputePipelineState:lazy_cache_get(ctx)->pso[K_VLM_VAL]];
     bind_buf_or_dummy(enc, v1, dummy, 0);
     bind_buf_or_dummy(enc, v2, dummy, 1);
     bind_buf_or_dummy(enc, cp, dummy, 2);
@@ -4308,7 +4341,7 @@ static bm_status vlm_encode_core(
     [enc dispatchThreadgroups:MTLSizeMake(div_up(vthr, 128u), 1, 1)
         threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
-    [enc setComputePipelineState:ctx->cache->pso[K_VLM_ASM]];
+    [enc setComputePipelineState:lazy_cache_get(ctx)->pso[K_VLM_ASM]];
     bind_buf_or_dummy(enc, v1, dummy, 0);
     bind_buf_or_dummy(enc, v2, dummy, 1);
     bind_buf_or_dummy(enc, cp, dummy, 2);
@@ -4326,7 +4359,7 @@ static bm_status vlm_encode_core(
     for (uint32_t k = 0u; k < N; k += 32u) {
         uint32_t nb = (N - k) < 32u ? (N - k) : 32u;
         AeroLuStepP ls = {N, nc, k, nb};
-        [enc setComputePipelineState:ctx->cache->pso[K_LU_PANEL32]];
+        [enc setComputePipelineState:lazy_cache_get(ctx)->pso[K_LU_PANEL32]];
         [enc setBuffer:sc->_priv[SC_1] offset:0u atIndex:0];
         [enc setBuffer:sc->_priv[SC_5] offset:0u atIndex:1];
         [enc setBuffer:st_buf offset:0u atIndex:2];
@@ -4335,7 +4368,7 @@ static bm_status vlm_encode_core(
             threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
         if (k > 0u || k + nb < N) {
-            [enc setComputePipelineState:ctx->cache->pso[K_LU_SWAP_TRSM32]];
+            [enc setComputePipelineState:lazy_cache_get(ctx)->pso[K_LU_SWAP_TRSM32]];
             [enc setBuffer:sc->_priv[SC_1] offset:0u atIndex:0];
             [enc setBuffer:sc->_priv[SC_5] offset:0u atIndex:1];
             [enc setBuffer:st_buf offset:0u atIndex:2];
@@ -4345,7 +4378,7 @@ static bm_status vlm_encode_core(
         }
         if (k + nb < N) {
             uint32_t rem = N - (k + nb);
-            [enc setComputePipelineState:ctx->cache->pso[K_LU_GEMM32]];
+            [enc setComputePipelineState:lazy_cache_get(ctx)->pso[K_LU_GEMM32]];
             [enc setBuffer:sc->_priv[SC_1] offset:0u atIndex:0];
             [enc setBuffer:st_buf offset:0u atIndex:1];
             [enc setBytes:&ls length:sizeof ls atIndex:2];
@@ -4355,7 +4388,7 @@ static bm_status vlm_encode_core(
     }
 
     // RHS + LU solve + VLM post-process (coalesced [nc x N] layout, 1 simdgroup/cond)
-    [enc setComputePipelineState:ctx->cache->pso[K_VLM_RHS]];
+    [enc setComputePipelineState:lazy_cache_get(ctx)->pso[K_VLM_RHS]];
     bind_buf_or_dummy(enc, cp, dummy, 0);
     bind_buf_or_dummy(enc, nrm, dummy, 1);
     bind_buf_or_dummy(enc, cond, dummy, 2);
@@ -4367,7 +4400,7 @@ static bm_status vlm_encode_core(
         threadsPerThreadgroup:MTLSizeMake(N < 16u ? N : 16u, nc < 16u ? nc : 16u, 1)];
 
     AeroLuStepP ls_sol = {N, nc, 0u, 0u};
-    [enc setComputePipelineState:ctx->cache->pso[K_LU_SOLVE_RHS]];
+    [enc setComputePipelineState:lazy_cache_get(ctx)->pso[K_LU_SOLVE_RHS]];
     [enc setBuffer:sc->_priv[SC_1] offset:0u atIndex:0];
     [enc setBuffer:sc->_priv[SC_5] offset:0u atIndex:1];
     [enc setBuffer:sc->_priv[SC_4] offset:0u atIndex:2];
@@ -4376,7 +4409,7 @@ static bm_status vlm_encode_core(
     [enc dispatchThreadgroups:MTLSizeMake(nc, 1, 1)
         threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
 
-    [enc setComputePipelineState:ctx->cache->pso[K_VLM_POST]];
+    [enc setComputePipelineState:lazy_cache_get(ctx)->pso[K_VLM_POST]];
     bind_buf_or_dummy(enc, v1, dummy, 0);
     bind_buf_or_dummy(enc, v2, dummy, 1);
     bind_buf_or_dummy(enc, nrm, dummy, 2);
@@ -4396,7 +4429,7 @@ static bm_status vlm_encode_core(
         threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
     if (vp.need_met != 0u) {
-        [enc setComputePipelineState:ctx->cache->pso[K_REDUCE_BATCH_MET]];
+        [enc setComputePipelineState:lazy_cache_get(ctx)->pso[K_REDUCE_BATCH_MET]];
         [enc setBuffer:sc->_priv[SC_6] offset:0u atIndex:0];
         [enc setBuffer:st_buf offset:0u atIndex:1];
         [enc setBytes:&nc length:sizeof nc atIndex:2];
@@ -4404,7 +4437,7 @@ static bm_status vlm_encode_core(
             threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
     }
     if (summary.buf != NULL) {
-        [enc setComputePipelineState:ctx->cache->pso[K_WRITE_SUMMARY]];
+        [enc setComputePipelineState:lazy_cache_get(ctx)->pso[K_WRITE_SUMMARY]];
         [enc setBuffer:st_buf offset:0u atIndex:0];
         bind_buf_or_dummy(enc, summary, dummy, 1);
         [enc setBytes:&nc length:sizeof nc atIndex:2];
@@ -4702,7 +4735,7 @@ bm_status bm_gpu_aero_vlm_f32(bm_gpu_aero *ctx, bm_aero_buf v1_xyz,
             [ctx->pool recycle:sc];
             return BM_ERR_METAL;
         }
-        [e1 setComputePipelineState:ctx->cache->pso[K_VLM_ASM]];
+        [e1 setComputePipelineState:lazy_cache_get(ctx)->pso[K_VLM_ASM]];
         bind_buf_or_dummy(e1, v1_xyz, dummy, 0);
         bind_buf_or_dummy(e1, v2_xyz, dummy, 1);
         bind_buf_or_dummy(e1, cp_xyz, dummy, 2);
@@ -4786,7 +4819,7 @@ bm_status bm_gpu_aero_vlm_f32(bm_gpu_aero *ctx, bm_aero_buf v1_xyz,
             [ctx->pool recycle:sc];
             return BM_ERR_METAL;
         }
-        [e_t setComputePipelineState:ctx->cache->pso[K_VLM_ASM]];
+        [e_t setComputePipelineState:lazy_cache_get(ctx)->pso[K_VLM_ASM]];
         bind_buf_or_dummy(e_t, v1_xyz, dummy, 0);
         bind_buf_or_dummy(e_t, v2_xyz, dummy, 1);
         bind_buf_or_dummy(e_t, cp_xyz, dummy, 2);
@@ -4879,7 +4912,7 @@ bm_status bm_gpu_aero_vlm_f32(bm_gpu_aero *ctx, bm_aero_buf v1_xyz,
         [ctx->pool recycle:sc];
         return BM_ERR_METAL;
     }
-    [e2 setComputePipelineState:ctx->cache->pso[K_VLM_RHS]];
+    [e2 setComputePipelineState:lazy_cache_get(ctx)->pso[K_VLM_RHS]];
     bind_buf_or_dummy(e2, cp_xyz, dummy, 0);
     bind_buf_or_dummy(e2, nrm_xyz, dummy, 1);
     bind_buf_or_dummy(e2, cond, dummy, 2);
@@ -4891,7 +4924,7 @@ bm_status bm_gpu_aero_vlm_f32(bm_gpu_aero *ctx, bm_aero_buf v1_xyz,
         threadsPerThreadgroup:MTLSizeMake(N < 16u ? N : 16u, c_split < 16u ? c_split : 16u, 1)];
 
     AeroLuStepP ls_sol = {N, c_split, 0u, 0u};
-    [e2 setComputePipelineState:ctx->cache->pso[K_LU_SOLVE_RHS]];
+    [e2 setComputePipelineState:lazy_cache_get(ctx)->pso[K_LU_SOLVE_RHS]];
     [e2 setBuffer:sc->_sh[SH_LU] offset:0u atIndex:0];
     [e2 setBuffer:sc->_sh[SH_IPIV] offset:0u atIndex:1];
     [e2 setBuffer:sc->_priv[SC_4] offset:0u atIndex:2];
@@ -4900,7 +4933,7 @@ bm_status bm_gpu_aero_vlm_f32(bm_gpu_aero *ctx, bm_aero_buf v1_xyz,
     [e2 dispatchThreadgroups:MTLSizeMake(c_split, 1, 1)
         threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
 
-    [e2 setComputePipelineState:ctx->cache->pso[K_VLM_POST]];
+    [e2 setComputePipelineState:lazy_cache_get(ctx)->pso[K_VLM_POST]];
     bind_buf_or_dummy(e2, v1_xyz, dummy, 0);
     bind_buf_or_dummy(e2, v2_xyz, dummy, 1);
     bind_buf_or_dummy(e2, nrm_xyz, dummy, 2);
@@ -4920,7 +4953,7 @@ bm_status bm_gpu_aero_vlm_f32(bm_gpu_aero *ctx, bm_aero_buf v1_xyz,
         threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
     if (info != NULL) {
-        [e2 setComputePipelineState:ctx->cache->pso[K_REDUCE_BATCH_MET]];
+        [e2 setComputePipelineState:lazy_cache_get(ctx)->pso[K_REDUCE_BATCH_MET]];
         [e2 setBuffer:sc->_priv[SC_6] offset:0u atIndex:0];
         [e2 setBuffer:st_buf offset:0u atIndex:1];
         [e2 setBytes:&c_split length:sizeof c_split atIndex:2];
@@ -5056,17 +5089,18 @@ static bm_status p2d_encode_core(
     const bm_aero_panel2d_params *params, uint32_t b0, uint32_t b1,
     int need_metrics)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     if (b0 >= b1) return BM_OK;
     const uint32_t nb = b1 - b0, N = params->n_panels, M = N + 2u;
     const int shared_g = (params->flags & BM_AERO_PANEL2D_FLAG_SHARED_GEOM) != 0u;
     const uint32_t max_slots = M <= 130u ? 80u : 60u;
     const uint32_t n_slots = shared_g ? 1u : (nb < max_slots ? nb : max_slots);
-    if (!pso_fits_sg32(ctx->cache, K_P2D_VAL_GEOM, 128u) ||
-        !pso_fits_sg32(ctx->cache, K_P2D_ASM, 128u) ||
-        !pso_fits_sg32(ctx->cache, K_P2D_FACTOR, 128u) ||
-        !pso_fits_sg32(ctx->cache, K_P2D_FUSED, 128u) ||
-        !pso_fits_sg32(ctx->cache, K_P2D_SOLVE_POST, 32u) ||
-        !pso_fits_sg32(ctx->cache, K_REDUCE_BATCH_MET, 32u)) {
+    if (!pso_fits_sg32(lazy_cache_get(ctx), K_P2D_VAL_GEOM, 128u) ||
+        !pso_fits_sg32(lazy_cache_get(ctx), K_P2D_ASM, 128u) ||
+        !pso_fits_sg32(lazy_cache_get(ctx), K_P2D_FACTOR, 128u) ||
+        !pso_fits_sg32(lazy_cache_get(ctx), K_P2D_FUSED, 128u) ||
+        !pso_fits_sg32(lazy_cache_get(ctx), K_P2D_SOLVE_POST, 32u) ||
+        !pso_fits_sg32(lazy_cache_get(ctx), K_REDUCE_BATCH_MET, 32u)) {
         return BM_ERR_METAL;
     }
     const uint64_t g_stride = 5ull * N + 5ull * (N + 1ull) + 1ull;
@@ -5092,7 +5126,7 @@ static bm_status p2d_encode_core(
     id<MTLBuffer> st_buf = sc->_sh[SH_STAT];
     id<MTLBuffer> dummy = sc->_priv[SC_DUMMY];
     uint32_t sw = (uint32_t)(sizeof(AeroStatHost) / sizeof(uint32_t));
-    [enc setComputePipelineState:ctx->cache->pso[K_ZERO_U32]];
+    [enc setComputePipelineState:lazy_cache_get(ctx)->pso[K_ZERO_U32]];
     [enc setBuffer:st_buf offset:0u atIndex:0];
     [enc setBytes:&sw length:sizeof sw atIndex:1];
     [enc dispatchThreads:MTLSizeMake(sw, 1, 1) threadsPerThreadgroup:MTLSizeMake(sw, 1, 1)];
@@ -5113,7 +5147,7 @@ static bm_status p2d_encode_core(
 
     if (!shared_g) {
         // Single fused persistent L2-resident kernel for unshared airfoils
-        [enc setComputePipelineState:ctx->cache->pso[K_P2D_FUSED]];
+        [enc setComputePipelineState:lazy_cache_get(ctx)->pso[K_P2D_FUSED]];
         bind_buf_or_dummy(enc, nodes_xy, dummy, 0);
         bind_buf_or_dummy(enc, alpha_rad, dummy, 1);
         bind_buf_or_dummy(enc, mach, dummy, 2);
@@ -5131,7 +5165,7 @@ static bm_status p2d_encode_core(
         [enc dispatchThreadgroups:MTLSizeMake(n_slots, 1, 1)
             threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
     } else {
-        [enc setComputePipelineState:ctx->cache->pso[K_P2D_VAL_GEOM]];
+        [enc setComputePipelineState:lazy_cache_get(ctx)->pso[K_P2D_VAL_GEOM]];
         bind_buf_or_dummy(enc, nodes_xy, dummy, 0);
         bind_buf_or_dummy(enc, alpha_rad, dummy, 1);
         bind_buf_or_dummy(enc, mach, dummy, 2);
@@ -5141,7 +5175,7 @@ static bm_status p2d_encode_core(
         [enc dispatchThreadgroups:MTLSizeMake(nb, 1, 1)
             threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
-        [enc setComputePipelineState:ctx->cache->pso[K_P2D_ASM]];
+        [enc setComputePipelineState:lazy_cache_get(ctx)->pso[K_P2D_ASM]];
         bind_buf_or_dummy(enc, nodes_xy, dummy, 0);
         [enc setBuffer:sc->_priv[SC_0] offset:0u atIndex:1];
         [enc setBuffer:sc->_priv[SC_1] offset:0u atIndex:2];
@@ -5150,7 +5184,7 @@ static bm_status p2d_encode_core(
         [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1)
             threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
-        [enc setComputePipelineState:ctx->cache->pso[K_P2D_FACTOR]];
+        [enc setComputePipelineState:lazy_cache_get(ctx)->pso[K_P2D_FACTOR]];
         [enc setBuffer:sc->_priv[SC_0] offset:0u atIndex:0];
         [enc setBuffer:sc->_priv[SC_1] offset:0u atIndex:1];
         [enc setBuffer:sc->_priv[SC_2] offset:0u atIndex:2];
@@ -5160,7 +5194,7 @@ static bm_status p2d_encode_core(
         [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1)
             threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
-        [enc setComputePipelineState:ctx->cache->pso[K_P2D_SOLVE_POST]];
+        [enc setComputePipelineState:lazy_cache_get(ctx)->pso[K_P2D_SOLVE_POST]];
         bind_buf_or_dummy(enc, nodes_xy, dummy, 0);
         bind_buf_or_dummy(enc, alpha_rad, dummy, 1);
         bind_buf_or_dummy(enc, mach, dummy, 2);
@@ -5180,7 +5214,7 @@ static bm_status p2d_encode_core(
     }
 
     if (pp.need_met != 0u) {
-        [enc setComputePipelineState:ctx->cache->pso[K_REDUCE_BATCH_MET]];
+        [enc setComputePipelineState:lazy_cache_get(ctx)->pso[K_REDUCE_BATCH_MET]];
         [enc setBuffer:sc->_priv[SC_4] offset:0u atIndex:0];
         [enc setBuffer:st_buf offset:0u atIndex:1];
         [enc setBytes:&nb length:sizeof nb atIndex:2];
@@ -5188,7 +5222,7 @@ static bm_status p2d_encode_core(
             threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
     }
     if (summary.buf != NULL) {
-        [enc setComputePipelineState:ctx->cache->pso[K_WRITE_SUMMARY]];
+        [enc setComputePipelineState:lazy_cache_get(ctx)->pso[K_WRITE_SUMMARY]];
         [enc setBuffer:st_buf offset:0u atIndex:0];
         bind_buf_or_dummy(enc, summary, dummy, 1);
         [enc setBytes:&nb length:sizeof nb atIndex:2];
@@ -5430,10 +5464,11 @@ static bm_status bl_encode_core(
     bm_aero_buf summary_out, bm_aero_buf summary,
     const bm_aero_bl_params *params, uint32_t b0, uint32_t b1, int need_metrics)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     if (b0 >= b1) return BM_OK;
     const uint32_t nb = b1 - b0, S = params->n_stations;
-    if (!pso_fits_sg32(ctx->cache, K_BL_MARCH, 32u) ||
-        !pso_fits_sg32(ctx->cache, K_REDUCE_BATCH_MET, 32u)) {
+    if (!pso_fits_sg32(lazy_cache_get(ctx), K_BL_MARCH, 32u) ||
+        !pso_fits_sg32(lazy_cache_get(ctx), K_REDUCE_BATCH_MET, 32u)) {
         return BM_ERR_METAL;
     }
     aero_need need;
@@ -5449,7 +5484,7 @@ static bm_status bl_encode_core(
     id<MTLBuffer> st_buf = sc->_sh[SH_STAT];
     id<MTLBuffer> dummy = sc->_priv[SC_DUMMY];
     uint32_t sw = (uint32_t)(sizeof(AeroStatHost) / sizeof(uint32_t));
-    [enc setComputePipelineState:ctx->cache->pso[K_ZERO_U32]];
+    [enc setComputePipelineState:lazy_cache_get(ctx)->pso[K_ZERO_U32]];
     [enc setBuffer:st_buf offset:0u atIndex:0];
     [enc setBytes:&sw length:sizeof sw atIndex:1];
     [enc dispatchThreads:MTLSizeMake(sw, 1, 1) threadsPerThreadgroup:MTLSizeMake(sw, 1, 1)];
@@ -5463,7 +5498,7 @@ static bm_status bl_encode_core(
     bp.h_sep_turb = params->h_sep_turb == 0.0f ? 2.4f : params->h_sep_turb;
     bp.x_tr_forced = params->x_tr_forced;
 
-    [enc setComputePipelineState:ctx->cache->pso[K_BL_MARCH]];
+    [enc setComputePipelineState:lazy_cache_get(ctx)->pso[K_BL_MARCH]];
     bind_buf_or_dummy(enc, s_arc, dummy, 0);
     bind_buf_or_dummy(enc, ue, dummy, 1);
     bind_buf_or_dummy(enc, re_num, dummy, 2);
@@ -5478,7 +5513,7 @@ static bm_status bl_encode_core(
         threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
 
     if (bp.need_met != 0u) {
-        [enc setComputePipelineState:ctx->cache->pso[K_REDUCE_BATCH_MET]];
+        [enc setComputePipelineState:lazy_cache_get(ctx)->pso[K_REDUCE_BATCH_MET]];
         [enc setBuffer:sc->_priv[SC_0] offset:0u atIndex:0];
         [enc setBuffer:st_buf offset:0u atIndex:1];
         [enc setBytes:&nb length:sizeof nb atIndex:2];
@@ -5486,7 +5521,7 @@ static bm_status bl_encode_core(
             threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
     }
     if (summary.buf != NULL) {
-        [enc setComputePipelineState:ctx->cache->pso[K_WRITE_SUMMARY]];
+        [enc setComputePipelineState:lazy_cache_get(ctx)->pso[K_WRITE_SUMMARY]];
         [enc setBuffer:st_buf offset:0u atIndex:0];
         bind_buf_or_dummy(enc, summary, dummy, 1);
         [enc setBytes:&nb length:sizeof nb atIndex:2];
@@ -5754,15 +5789,16 @@ static bm_status ll_encode_core(
     bm_aero_buf cdi_sec_out, bm_aero_buf wing_out, bm_aero_buf summary,
     const bm_aero_ll_params *params, uint32_t b0, uint32_t b1, int need_metrics)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     if (b0 >= b1) return BM_OK;
     const uint32_t nb = b1 - b0, M = params->n_stations;
     const int use_m64 = M <= 64u;
     const uint32_t max_slots = M <= 128u ? 120u : 60u;
     const uint32_t n_slots = nb < max_slots ? nb : max_slots;
-    if (!pso_fits_sg32(ctx->cache, K_LL_INIT_S, 128u) ||
-        !pso_fits_sg32(ctx->cache, use_m64 ? K_LL_SOLVE_M64 : K_LL_SOLVE_M256,
+    if (!pso_fits_sg32(lazy_cache_get(ctx), K_LL_INIT_S, 128u) ||
+        !pso_fits_sg32(lazy_cache_get(ctx), use_m64 ? K_LL_SOLVE_M64 : K_LL_SOLVE_M256,
                        use_m64 ? 64u : 128u) ||
-        !pso_fits_sg32(ctx->cache, K_REDUCE_BATCH_MET, 32u)) {
+        !pso_fits_sg32(lazy_cache_get(ctx), K_REDUCE_BATCH_MET, 32u)) {
         return BM_ERR_METAL;
     }
 
@@ -5786,7 +5822,7 @@ static bm_status ll_encode_core(
     id<MTLBuffer> st_buf = sc->_sh[SH_STAT];
     id<MTLBuffer> dummy = sc->_priv[SC_DUMMY];
     uint32_t sw = (uint32_t)(sizeof(AeroStatHost) / sizeof(uint32_t));
-    [enc setComputePipelineState:ctx->cache->pso[K_ZERO_U32]];
+    [enc setComputePipelineState:lazy_cache_get(ctx)->pso[K_ZERO_U32]];
     [enc setBuffer:st_buf offset:0u atIndex:0];
     [enc setBytes:&sw length:sizeof sw atIndex:1];
     [enc dispatchThreads:MTLSizeMake(sw, 1, 1) threadsPerThreadgroup:MTLSizeMake(sw, 1, 1)];
@@ -5810,7 +5846,7 @@ static bm_status ll_encode_core(
     bm_aero_buf pcl_b = params->n_polar > 0u ? polar_cl : null_b;
     bm_aero_buf pcd_b = params->n_polar > 0u ? polar_cd : null_b;
 
-    [enc setComputePipelineState:ctx->cache->pso[K_LL_INIT_S]];
+    [enc setComputePipelineState:lazy_cache_get(ctx)->pso[K_LL_INIT_S]];
     bind_buf_or_dummy(enc, pa_b, dummy, 0);
     bind_buf_or_dummy(enc, pcl_b, dummy, 1);
     bind_buf_or_dummy(enc, pcd_b, dummy, 2);
@@ -5822,7 +5858,7 @@ static bm_status ll_encode_core(
         threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
     if (use_m64) {
-        [enc setComputePipelineState:ctx->cache->pso[K_LL_SOLVE_M64]];
+        [enc setComputePipelineState:lazy_cache_get(ctx)->pso[K_LL_SOLVE_M64]];
         bind_buf_or_dummy(enc, chord, dummy, 0);
         bind_buf_or_dummy(enc, twist, dummy, 1);
         bind_buf_or_dummy(enc, wing_cfg, dummy, 2);
@@ -5842,7 +5878,7 @@ static bm_status ll_encode_core(
         [enc dispatchThreadgroups:MTLSizeMake(nb, 1, 1)
             threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
     } else {
-        [enc setComputePipelineState:ctx->cache->pso[K_LL_SOLVE_M256]];
+        [enc setComputePipelineState:lazy_cache_get(ctx)->pso[K_LL_SOLVE_M256]];
         bind_buf_or_dummy(enc, chord, dummy, 0);
         bind_buf_or_dummy(enc, twist, dummy, 1);
         bind_buf_or_dummy(enc, wing_cfg, dummy, 2);
@@ -5865,7 +5901,7 @@ static bm_status ll_encode_core(
     }
 
     if (lp.need_met != 0u) {
-        [enc setComputePipelineState:ctx->cache->pso[K_REDUCE_BATCH_MET]];
+        [enc setComputePipelineState:lazy_cache_get(ctx)->pso[K_REDUCE_BATCH_MET]];
         [enc setBuffer:sc->_priv[SC_2] offset:0u atIndex:0];
         [enc setBuffer:st_buf offset:0u atIndex:1];
         [enc setBytes:&nb length:sizeof nb atIndex:2];
@@ -5873,7 +5909,7 @@ static bm_status ll_encode_core(
             threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
     }
     if (summary.buf != NULL) {
-        [enc setComputePipelineState:ctx->cache->pso[K_WRITE_SUMMARY]];
+        [enc setComputePipelineState:lazy_cache_get(ctx)->pso[K_WRITE_SUMMARY]];
         [enc setBuffer:st_buf offset:0u atIndex:0];
         bind_buf_or_dummy(enc, summary, dummy, 1);
         [enc setBytes:&nb length:sizeof nb atIndex:2];
@@ -6147,11 +6183,12 @@ static bm_status bemt_encode_core(
     bm_aero_buf summary, const bm_aero_bemt_params *params, uint32_t b0,
     uint32_t b1, int need_metrics)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     if (b0 >= b1) return BM_OK;
     const uint32_t nb = b1 - b0;
-    if (!pso_fits_sg32(ctx->cache, K_BEMT_VAL_BLADE, 128u) ||
-        !pso_fits_sg32(ctx->cache, K_BEMT_SOLVE, 128u) ||
-        !pso_fits_sg32(ctx->cache, K_REDUCE_BATCH_MET, 32u)) {
+    if (!pso_fits_sg32(lazy_cache_get(ctx), K_BEMT_VAL_BLADE, 128u) ||
+        !pso_fits_sg32(lazy_cache_get(ctx), K_BEMT_SOLVE, 128u) ||
+        !pso_fits_sg32(lazy_cache_get(ctx), K_REDUCE_BATCH_MET, 32u)) {
         return BM_ERR_METAL;
     }
     aero_need need;
@@ -6167,7 +6204,7 @@ static bm_status bemt_encode_core(
     id<MTLBuffer> st_buf = sc->_sh[SH_STAT];
     id<MTLBuffer> dummy = sc->_priv[SC_DUMMY];
     uint32_t sw = (uint32_t)(sizeof(AeroStatHost) / sizeof(uint32_t));
-    [enc setComputePipelineState:ctx->cache->pso[K_ZERO_U32]];
+    [enc setComputePipelineState:lazy_cache_get(ctx)->pso[K_ZERO_U32]];
     [enc setBuffer:st_buf offset:0u atIndex:0];
     [enc setBytes:&sw length:sizeof sw atIndex:1];
     [enc dispatchThreads:MTLSizeMake(sw, 1, 1) threadsPerThreadgroup:MTLSizeMake(sw, 1, 1)];
@@ -6194,7 +6231,7 @@ static bm_status bemt_encode_core(
     bp.r_tip = params->r_tip;
     bp.tol = params->tol == 0.0f ? 1.0e-6f : params->tol;
 
-    [enc setComputePipelineState:ctx->cache->pso[K_BEMT_VAL_BLADE]];
+    [enc setComputePipelineState:lazy_cache_get(ctx)->pso[K_BEMT_VAL_BLADE]];
     bind_buf_or_dummy(enc, blade, dummy, 0);
     bind_buf_or_dummy(enc, polar_stall, dummy, 1);
     [enc setBuffer:st_buf offset:0u atIndex:2];
@@ -6202,7 +6239,7 @@ static bm_status bemt_encode_core(
     [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1)
         threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
-    [enc setComputePipelineState:ctx->cache->pso[K_BEMT_SOLVE]];
+    [enc setComputePipelineState:lazy_cache_get(ctx)->pso[K_BEMT_SOLVE]];
     bind_buf_or_dummy(enc, blade, dummy, 0);
     bind_buf_or_dummy(enc, polar_stall, dummy, 1);
     bind_buf_or_dummy(enc, op, dummy, 2);
@@ -6219,7 +6256,7 @@ static bm_status bemt_encode_core(
         threadsPerThreadgroup:MTLSizeMake(tg_sz, 1, 1)];
 
     if (bp.need_met != 0u) {
-        [enc setComputePipelineState:ctx->cache->pso[K_REDUCE_BATCH_MET]];
+        [enc setComputePipelineState:lazy_cache_get(ctx)->pso[K_REDUCE_BATCH_MET]];
         [enc setBuffer:sc->_priv[SC_0] offset:0u atIndex:0];
         [enc setBuffer:st_buf offset:0u atIndex:1];
         [enc setBytes:&nb length:sizeof nb atIndex:2];
@@ -6227,7 +6264,7 @@ static bm_status bemt_encode_core(
             threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
     }
     if (summary.buf != NULL) {
-        [enc setComputePipelineState:ctx->cache->pso[K_WRITE_SUMMARY]];
+        [enc setComputePipelineState:lazy_cache_get(ctx)->pso[K_WRITE_SUMMARY]];
         [enc setBuffer:st_buf offset:0u atIndex:0];
         bind_buf_or_dummy(enc, summary, dummy, 1);
         [enc setBytes:&nb length:sizeof nb atIndex:2];
@@ -6507,13 +6544,14 @@ static bm_status flutter_encode_core(
     const bm_aero_flutter_params *params, uint32_t b0, uint32_t b1,
     int do_summary_kernel, int need_metrics)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     if (b0 >= b1) return BM_OK;
     const uint32_t nb = b1 - b0, Nm = params->n_modes;
     const uint32_t N2 = Nm * 2u;
     const uint32_t ns = params->n_speeds == 0u ? 1u : params->n_speeds;
-    if (!pso_fits_sg32(ctx->cache, K_FLUT_S1, 32u) ||
-        !pso_fits_sg32(ctx->cache, K_FLUT_S2, 32u) ||
-        !pso_fits_sg32(ctx->cache, K_REDUCE_BATCH_MET, 32u)) {
+    if (!pso_fits_sg32(lazy_cache_get(ctx), K_FLUT_S1, 32u) ||
+        !pso_fits_sg32(lazy_cache_get(ctx), K_FLUT_S2, 32u) ||
+        !pso_fits_sg32(lazy_cache_get(ctx), K_REDUCE_BATCH_MET, 32u)) {
         return BM_ERR_METAL;
     }
 
@@ -6533,7 +6571,7 @@ static bm_status flutter_encode_core(
     id<MTLBuffer> st_buf = sc->_sh[SH_STAT];
     id<MTLBuffer> dummy = sc->_priv[SC_DUMMY];
     uint32_t sw = (uint32_t)(sizeof(AeroStatHost) / sizeof(uint32_t));
-    [enc setComputePipelineState:ctx->cache->pso[K_ZERO_U32]];
+    [enc setComputePipelineState:lazy_cache_get(ctx)->pso[K_ZERO_U32]];
     [enc setBuffer:st_buf offset:0u atIndex:0];
     [enc setBytes:&sw length:sizeof sw atIndex:1];
     [enc dispatchThreads:MTLSizeMake(sw, 1, 1) threadsPerThreadgroup:MTLSizeMake(sw, 1, 1)];
@@ -6555,7 +6593,7 @@ static bm_status flutter_encode_core(
     fp.need_met = (need_metrics || summary.buf != NULL) ? 1u : 0u;
     fp.tol = params->tol == 0.0f ? 1.0e-5f : params->tol;
 
-    [enc setComputePipelineState:ctx->cache->pso[K_FLUT_S1]];
+    [enc setComputePipelineState:lazy_cache_get(ctx)->pso[K_FLUT_S1]];
     bind_buf_or_dummy(enc, M, dummy, 0);
     bind_buf_or_dummy(enc, C, dummy, 1);
     bind_buf_or_dummy(enc, K, dummy, 2);
@@ -6572,7 +6610,7 @@ static bm_status flutter_encode_core(
     [enc dispatchThreadgroups:MTLSizeMake(nb, 1, 1)
         threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
 
-    [enc setComputePipelineState:ctx->cache->pso[K_FLUT_S2]];
+    [enc setComputePipelineState:lazy_cache_get(ctx)->pso[K_FLUT_S2]];
     bind_buf_or_dummy(enc, M, dummy, 0);
     bind_buf_or_dummy(enc, C, dummy, 1);
     bind_buf_or_dummy(enc, K, dummy, 2);
@@ -6597,7 +6635,7 @@ static bm_status flutter_encode_core(
         uint32_t n_sw = nb / ns;
         if (n_sw > 0u) {
             uint32_t tg = n_sw < 64u ? n_sw : 64u;
-            [enc setComputePipelineState:ctx->cache->pso[K_FLUT_SUM]];
+            [enc setComputePipelineState:lazy_cache_get(ctx)->pso[K_FLUT_SUM]];
             bind_buf_or_dummy(enc, flight, dummy, 0);
             bind_buf_or_dummy(enc, omega_out, dummy, 1);
             bind_buf_or_dummy(enc, damp_out, dummy, 2);
@@ -6611,7 +6649,7 @@ static bm_status flutter_encode_core(
 
     if (fp.need_met != 0u) {
         uint32_t n_met = nb * Nm;
-        [enc setComputePipelineState:ctx->cache->pso[K_REDUCE_BATCH_MET]];
+        [enc setComputePipelineState:lazy_cache_get(ctx)->pso[K_REDUCE_BATCH_MET]];
         [enc setBuffer:sc->_priv[SC_2] offset:0u atIndex:0];
         [enc setBuffer:st_buf offset:0u atIndex:1];
         [enc setBytes:&n_met length:sizeof n_met atIndex:2];
@@ -6619,7 +6657,7 @@ static bm_status flutter_encode_core(
             threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
     }
     if (summary.buf != NULL) {
-        [enc setComputePipelineState:ctx->cache->pso[K_WRITE_SUMMARY]];
+        [enc setComputePipelineState:lazy_cache_get(ctx)->pso[K_WRITE_SUMMARY]];
         [enc setBuffer:st_buf offset:0u atIndex:0];
         bind_buf_or_dummy(enc, summary, dummy, 1);
         [enc setBytes:&nb length:sizeof nb atIndex:2];

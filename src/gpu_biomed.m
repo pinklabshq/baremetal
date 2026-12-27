@@ -3330,6 +3330,32 @@ struct bm_gpu_biomed {
     uint32_t cal_rr[HOP_COUNT];
 };
 
+static pthread_mutex_t g_biomed_build_lock = PTHREAD_MUTEX_INITIALIZER;
+
+// The per-device pipeline cache is built by the first encode that needs it, so
+// a context created for the CPU path never compiles shaders it will not use.
+// The device-keyed lookup stays the single source of truth. Once the cache
+// exists the read is one acquire load; the lock is only taken to build it.
+static biomed_gpu_cache *lazy_cache_build(bm_gpu_biomed *c, char *msg, size_t msg_sz)
+{
+    if (c == NULL) return NULL;
+    biomed_gpu_cache *have = __atomic_load_n(&c->cache, __ATOMIC_ACQUIRE);
+    if (have != NULL) return have;
+    pthread_mutex_lock(&g_biomed_build_lock);
+    if (c->cache == NULL) {
+        biomed_gpu_cache *built = get_biomed_cache(c->dev, msg, msg_sz);
+        if (built != NULL) __atomic_store_n(&c->cache, built, __ATOMIC_RELEASE);
+    }
+    biomed_gpu_cache *out = __atomic_load_n(&c->cache, __ATOMIC_ACQUIRE);
+    pthread_mutex_unlock(&g_biomed_build_lock);
+    return out;
+}
+
+static biomed_gpu_cache *lazy_cache_get(const bm_gpu_biomed *ctx_in)
+{
+    return lazy_cache_build((bm_gpu_biomed *)ctx_in, NULL, 0u);
+}
+
 static uint64_t bio_shape_key(uint32_t op, uint64_t a, uint64_t b, uint64_t c,
                               uint64_t d)
 {
@@ -3640,8 +3666,6 @@ bm_status bm_gpu_biomed_create(void *device, void *queue, bm_biomed_mode mode,
         set_msg(message, message_size, "queue does not belong to device");
         return BM_ERR_ARG;
     }
-    biomed_gpu_cache *cache = get_biomed_cache(dev, message, message_size);
-    if (cache == NULL) return BM_ERR_METAL;
 
     BmBiomedScratchPool *pool = [[BmBiomedScratchPool alloc] init];
     if (pool == nil) {
@@ -3655,11 +3679,19 @@ bm_status bm_gpu_biomed_create(void *device, void *queue, bm_biomed_mode mode,
     }
     ctx->dev = dev;
     ctx->queue = q;
-    ctx->cache = cache;
     ctx->pool = pool;
     ctx->mode = mode;
     ctx->split_override = 0.0f;
     pthread_mutex_init(&ctx->cal_lock, NULL);
+    // A GPU or HETERO context encodes on its first call, so its cache is built
+    // here and a shader that will not compile is reported from create with the
+    // caller's message, as before. CPU and AUTO may never encode, so they build
+    // it on the first encode that needs it.
+    if (mode != BM_BIOMED_CPU && mode != BM_BIOMED_AUTO &&
+        lazy_cache_build(ctx, message, message_size) == NULL) {
+        bm_gpu_biomed_free(ctx);
+        return BM_ERR_METAL;
+    }
     *out = ctx;
     return BM_OK;
 }
@@ -3779,6 +3811,7 @@ static bm_status cardiac_encode_core(
     bm_biomed_buf act_time_out, bm_biomed_buf apd90_out, bm_biomed_buf summary,
     const bm_biomed_cardiac_params *params, int want_stats)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     const size_t N =
         (size_t)params->nx * (size_t)params->ny * (size_t)params->nz;
     const size_t sz1 = N * sizeof(float);
@@ -3830,28 +3863,28 @@ static bm_status cardiac_encode_core(
     cp.v_act_thresh = params->v_act_thresh;
     cp.v_rep_thresh = params->v_rep_thresh;
 
-    id<MTLBuffer> fib_buf = has_fib ? sc->_pv[PV_C] : ctx->cache->dummy_buf;
+    id<MTLBuffer> fib_buf = has_fib ? sc->_pv[PV_C] : lazy_cache_get(ctx)->dummy_buf;
     id<MTLBuffer> act_buf =
         act_time_out.buf != NULL
             ? (__bridge id<MTLBuffer>)act_time_out.buf
-            : (scratch_act ? sc->_pv[PV_D] : ctx->cache->dummy_buf);
+            : (scratch_act ? sc->_pv[PV_D] : lazy_cache_get(ctx)->dummy_buf);
     size_t act_off = act_time_out.buf != NULL ? act_time_out.off : 0u;
 
     id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
     if (enc == nil) return BM_ERR_METAL;
 
-    encode_init_stat(enc, ctx->cache, sc);
+    encode_init_stat(enc, lazy_cache_get(ctx), sc);
 
     uint32_t init_tgs = div_up((uint32_t)N, 256u);
     if (init_tgs > 512u) init_tgs = 512u;
-    [enc setComputePipelineState:ctx->cache->pso[KP_CARDIAC_INIT]];
+    [enc setComputePipelineState:lazy_cache_get(ctx)->pso[KP_CARDIAC_INIT]];
     [enc setBuffer:(__bridge id<MTLBuffer>)v_in.buf offset:v_in.off atIndex:0u];
     [enc setBuffer:(__bridge id<MTLBuffer>)w_in.buf offset:w_in.off atIndex:1u];
-    bind_buf_or_dummy(enc, fibers_in, ctx->cache->dummy_buf, 2u);
-    bind_buf_or_dummy(enc, stim_in, ctx->cache->dummy_buf, 3u);
+    bind_buf_or_dummy(enc, fibers_in, lazy_cache_get(ctx)->dummy_buf, 2u);
+    bind_buf_or_dummy(enc, stim_in, lazy_cache_get(ctx)->dummy_buf, 3u);
     [enc setBuffer:fib_buf offset:0u atIndex:4u];
     [enc setBuffer:act_buf offset:act_off atIndex:5u];
-    bind_buf_or_dummy(enc, apd90_out, ctx->cache->dummy_buf, 6u);
+    bind_buf_or_dummy(enc, apd90_out, lazy_cache_get(ctx)->dummy_buf, 6u);
     [enc setBuffer:sc->_sh[SH_STAT] offset:0u atIndex:7u];
     [enc setBytes:&cp length:sizeof cp atIndex:8u];
     [enc dispatchThreadgroups:MTLSizeMake(init_tgs, 1u, 1u)
@@ -3867,7 +3900,7 @@ static bm_status cardiac_encode_core(
     id<MTLBuffer> vout_b = (__bridge id<MTLBuffer>)v_out.buf;
     id<MTLBuffer> wout_b = (__bridge id<MTLBuffer>)w_out.buf;
 
-    [enc setComputePipelineState:ctx->cache->pso[pso_id]];
+    [enc setComputePipelineState:lazy_cache_get(ctx)->pso[pso_id]];
     for (uint32_t s = 0u; s < params->n_steps; s++) {
         int to_out = (((params->n_steps - 1u - s) & 1u) == 0u);
         id<MTLBuffer> vc = (s == 0u) ? vin_b : (to_out ? sc->_pv[PV_A] : vout_b);
@@ -3890,11 +3923,11 @@ static bm_status cardiac_encode_core(
         [enc setBuffer:vc offset:vco atIndex:0u];
         [enc setBuffer:wc offset:wco atIndex:1u];
         [enc setBuffer:fib_buf offset:0u atIndex:2u];
-        bind_buf_or_dummy(enc, stim_in, ctx->cache->dummy_buf, 3u);
+        bind_buf_or_dummy(enc, stim_in, lazy_cache_get(ctx)->dummy_buf, 3u);
         [enc setBuffer:vn offset:vno atIndex:4u];
         [enc setBuffer:wn offset:wno atIndex:5u];
         [enc setBuffer:act_buf offset:act_off atIndex:6u];
-        bind_buf_or_dummy(enc, apd90_out, ctx->cache->dummy_buf, 7u);
+        bind_buf_or_dummy(enc, apd90_out, lazy_cache_get(ctx)->dummy_buf, 7u);
         [enc setBuffer:sc->_sh[SH_STAT] offset:0u atIndex:8u];
         [enc setBytes:&cp length:sizeof cp atIndex:9u];
         [enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
@@ -3906,7 +3939,7 @@ static bm_status cardiac_encode_core(
         rp.count = (uint32_t)N;
         rp.col_a = 1u; // count act_buf >= 0 -> counts[3]
         rp.mode = 1u;
-        [enc setComputePipelineState:ctx->cache->pso[KP_REDUCE_STATS]];
+        [enc setComputePipelineState:lazy_cache_get(ctx)->pso[KP_REDUCE_STATS]];
         [enc setBuffer:vout_b offset:v_out.off atIndex:0u];
         [enc setBuffer:wout_b offset:w_out.off atIndex:1u];
         [enc setBuffer:act_buf offset:act_off atIndex:2u];
@@ -3926,7 +3959,7 @@ static bm_status cardiac_encode_core(
         sp.div_tot = (uint32_t)N;
         sp.div_aux = (uint32_t)N;
         sp.use_counts = 1u;
-        encode_write_summary(enc, ctx->cache, sc, summary, &sp);
+        encode_write_summary(enc, lazy_cache_get(ctx), sc, summary, &sp);
     }
 
     [enc endEncoding];
@@ -4151,6 +4184,7 @@ static bm_status hemo_encode_core(
     const bm_biomed_hemodyn_params *params, uint32_t v0, uint32_t v1,
     int want_stats)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     const uint32_t cnt = v1 - v0;
     const uint32_t nc = params->n_cells;
     const int is_large = (nc > 1024u);
@@ -4192,7 +4226,7 @@ static bm_status hemo_encode_core(
     id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
     if (enc == nil) return BM_ERR_METAL;
 
-    encode_init_stat(enc, ctx->cache, sc);
+    encode_init_stat(enc, lazy_cache_get(ctx), sc);
 
     if (cnt > 0u) {
         if (!is_large) {
@@ -4200,7 +4234,7 @@ static bm_status hemo_encode_core(
                               : (nc <= 256u) ? KP_HEMO_TG256
                                              : KP_HEMO_TG1024;
             uint32_t tg_sz = (nc <= 128u) ? 128u : 256u;
-            [enc setComputePipelineState:ctx->cache->pso[pso_id]];
+            [enc setComputePipelineState:lazy_cache_get(ctx)->pso[pso_id]];
             [enc setBuffer:(__bridge id<MTLBuffer>)vessels_in.buf
                     offset:vessels_in.off
                    atIndex:0u];
@@ -4210,8 +4244,8 @@ static bm_status hemo_encode_core(
             [enc setBuffer:(__bridge id<MTLBuffer>)flow_in.buf
                     offset:flow_in.off
                    atIndex:2u];
-            bind_buf_or_dummy(enc, pw_in, ctx->cache->dummy_buf, 3u);
-            bind_buf_or_dummy(enc, qin_wave_in, ctx->cache->dummy_buf, 4u);
+            bind_buf_or_dummy(enc, pw_in, lazy_cache_get(ctx)->dummy_buf, 3u);
+            bind_buf_or_dummy(enc, qin_wave_in, lazy_cache_get(ctx)->dummy_buf, 4u);
             [enc setBuffer:(__bridge id<MTLBuffer>)area_out.buf
                     offset:area_out.off
                    atIndex:5u];
@@ -4221,8 +4255,8 @@ static bm_status hemo_encode_core(
             [enc setBuffer:(__bridge id<MTLBuffer>)pressure_out.buf
                     offset:pressure_out.off
                    atIndex:7u];
-            bind_buf_or_dummy(enc, pw_out, ctx->cache->dummy_buf, 8u);
-            bind_buf_or_dummy(enc, metrics_out, ctx->cache->dummy_buf, 9u);
+            bind_buf_or_dummy(enc, pw_out, lazy_cache_get(ctx)->dummy_buf, 8u);
+            bind_buf_or_dummy(enc, metrics_out, lazy_cache_get(ctx)->dummy_buf, 9u);
             [enc setBuffer:sc->_sh[SH_STAT] offset:0u atIndex:10u];
             [enc setBytes:&hp length:sizeof hp atIndex:11u];
             [enc dispatchThreadgroups:MTLSizeMake(cnt, 1u, 1u)
@@ -4230,7 +4264,7 @@ static bm_status hemo_encode_core(
         } else {
             MTLSize grid = MTLSizeMake(cnt, 1u, 1u);
             MTLSize tg = MTLSizeMake(256u, 1u, 1u);
-            [enc setComputePipelineState:ctx->cache->pso[KP_HEMO_LG_INIT]];
+            [enc setComputePipelineState:lazy_cache_get(ctx)->pso[KP_HEMO_LG_INIT]];
             [enc setBuffer:(__bridge id<MTLBuffer>)vessels_in.buf
                     offset:vessels_in.off
                    atIndex:0u];
@@ -4240,8 +4274,8 @@ static bm_status hemo_encode_core(
             [enc setBuffer:(__bridge id<MTLBuffer>)flow_in.buf
                     offset:flow_in.off
                    atIndex:2u];
-            bind_buf_or_dummy(enc, pw_in, ctx->cache->dummy_buf, 3u);
-            bind_buf_or_dummy(enc, qin_wave_in, ctx->cache->dummy_buf, 4u);
+            bind_buf_or_dummy(enc, pw_in, lazy_cache_get(ctx)->dummy_buf, 3u);
+            bind_buf_or_dummy(enc, qin_wave_in, lazy_cache_get(ctx)->dummy_buf, 4u);
             [enc setBuffer:sc->_pv[PV_A] offset:0u atIndex:5u];
             [enc setBuffer:sc->_pv[PV_B] offset:0u atIndex:6u];
             [enc setBuffer:sc->_pv[PV_G] offset:0u atIndex:7u];
@@ -4258,11 +4292,11 @@ static bm_status hemo_encode_core(
                     id<MTLBuffer> ad = stg == 0u ? sc->_pv[PV_C] : sc->_pv[PV_A];
                     id<MTLBuffer> qd = stg == 0u ? sc->_pv[PV_D] : sc->_pv[PV_B];
 
-                    [enc setComputePipelineState:ctx->cache->pso[KP_HEMO_LG_BC]];
+                    [enc setComputePipelineState:lazy_cache_get(ctx)->pso[KP_HEMO_LG_BC]];
                     [enc setBuffer:(__bridge id<MTLBuffer>)vessels_in.buf
                             offset:vessels_in.off
                            atIndex:0u];
-                    bind_buf_or_dummy(enc, qin_wave_in, ctx->cache->dummy_buf, 1u);
+                    bind_buf_or_dummy(enc, qin_wave_in, lazy_cache_get(ctx)->dummy_buf, 1u);
                     [enc setBuffer:ac offset:0u atIndex:2u];
                     [enc setBuffer:qc offset:0u atIndex:3u];
                     [enc setBuffer:sc->_pv[PV_G] offset:0u atIndex:4u];
@@ -4272,7 +4306,7 @@ static bm_status hemo_encode_core(
                     [enc setBytes:&hp length:sizeof hp atIndex:8u];
                     [enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
 
-                    [enc setComputePipelineState:ctx->cache->pso[KP_HEMO_LG_STAGE]];
+                    [enc setComputePipelineState:lazy_cache_get(ctx)->pso[KP_HEMO_LG_STAGE]];
                     [enc setBuffer:(__bridge id<MTLBuffer>)vessels_in.buf
                             offset:vessels_in.off
                            atIndex:0u];
@@ -4291,7 +4325,7 @@ static bm_status hemo_encode_core(
                 }
             }
 
-            [enc setComputePipelineState:ctx->cache->pso[KP_HEMO_LG_FIN]];
+            [enc setComputePipelineState:lazy_cache_get(ctx)->pso[KP_HEMO_LG_FIN]];
             [enc setBuffer:(__bridge id<MTLBuffer>)vessels_in.buf
                     offset:vessels_in.off
                    atIndex:0u];
@@ -4307,8 +4341,8 @@ static bm_status hemo_encode_core(
             [enc setBuffer:(__bridge id<MTLBuffer>)pressure_out.buf
                     offset:pressure_out.off
                    atIndex:6u];
-            bind_buf_or_dummy(enc, pw_out, ctx->cache->dummy_buf, 7u);
-            bind_buf_or_dummy(enc, metrics_out, ctx->cache->dummy_buf, 8u);
+            bind_buf_or_dummy(enc, pw_out, lazy_cache_get(ctx)->dummy_buf, 7u);
+            bind_buf_or_dummy(enc, metrics_out, lazy_cache_get(ctx)->dummy_buf, 8u);
             [enc setBuffer:sc->_sh[SH_STAT] offset:0u atIndex:9u];
             [enc setBytes:&hp length:sizeof hp atIndex:10u];
             [enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
@@ -4321,14 +4355,14 @@ static bm_status hemo_encode_core(
         memset(&rp, 0, sizeof rp);
         rp.count = cnt * nc;
         rp.mode = 1u;
-        [enc setComputePipelineState:ctx->cache->pso[KP_REDUCE_STATS]];
+        [enc setComputePipelineState:lazy_cache_get(ctx)->pso[KP_REDUCE_STATS]];
         [enc setBuffer:(__bridge id<MTLBuffer>)pressure_out.buf
                 offset:pressure_out.off + boff
                atIndex:0u];
         [enc setBuffer:(__bridge id<MTLBuffer>)flow_out.buf
                 offset:flow_out.off + boff
                atIndex:1u];
-        [enc setBuffer:ctx->cache->dummy_buf offset:0u atIndex:2u];
+        [enc setBuffer:lazy_cache_get(ctx)->dummy_buf offset:0u atIndex:2u];
         [enc setBuffer:sc->_sh[SH_STAT] offset:0u atIndex:3u];
         [enc setBytes:&rp length:sizeof rp atIndex:4u];
         [enc dispatchThreadgroups:MTLSizeMake(1u, 1u, 1u)
@@ -4344,7 +4378,7 @@ static bm_status hemo_encode_core(
         sp.c2 = params->n_steps;
         sp.div_tot = cnt * nc;
         sp.div_aux = cnt * nc;
-        encode_write_summary(enc, ctx->cache, sc, summary, &sp);
+        encode_write_summary(enc, lazy_cache_get(ctx), sc, summary, &sp);
     }
 
     [enc endEncoding];
@@ -4626,6 +4660,7 @@ static bm_status hgo_encode_core(
     const bm_biomed_hgo_params *params, uint32_t i0, uint32_t i1,
     int want_stats)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     double m4 = hypot(hypot((double)params->a04[0], (double)params->a04[1]),
                       (double)params->a04[2]);
     double m6 = hypot(hypot((double)params->a06[0], (double)params->a06[1]),
@@ -4656,22 +4691,22 @@ static bm_status hgo_encode_core(
     id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
     if (enc == nil) return BM_ERR_METAL;
 
-    encode_init_stat(enc, ctx->cache, sc);
+    encode_init_stat(enc, lazy_cache_get(ctx), sc);
 
     uint32_t cnt = i1 - i0;
     if (cnt > 0u) {
-        [enc setComputePipelineState:ctx->cache->pso[KP_HGO]];
+        [enc setComputePipelineState:lazy_cache_get(ctx)->pso[KP_HGO]];
         [enc setBuffer:(__bridge id<MTLBuffer>)f_in.buf offset:f_in.off atIndex:0u];
-        bind_buf_or_dummy(enc, fibers_in, ctx->cache->dummy_buf, 1u);
+        bind_buf_or_dummy(enc, fibers_in, lazy_cache_get(ctx)->dummy_buf, 1u);
         [enc setBuffer:(__bridge id<MTLBuffer>)psi_out.buf
                 offset:psi_out.off
                atIndex:2u];
         [enc setBuffer:(__bridge id<MTLBuffer>)cauchy_out.buf
                 offset:cauchy_out.off
                atIndex:3u];
-        bind_buf_or_dummy(enc, pk1_out, ctx->cache->dummy_buf, 4u);
-        bind_buf_or_dummy(enc, pk2_out, ctx->cache->dummy_buf, 5u);
-        bind_buf_or_dummy(enc, tangent_out, ctx->cache->dummy_buf, 6u);
+        bind_buf_or_dummy(enc, pk1_out, lazy_cache_get(ctx)->dummy_buf, 4u);
+        bind_buf_or_dummy(enc, pk2_out, lazy_cache_get(ctx)->dummy_buf, 5u);
+        bind_buf_or_dummy(enc, tangent_out, lazy_cache_get(ctx)->dummy_buf, 6u);
         [enc setBuffer:sc->_sh[SH_STAT] offset:0u atIndex:7u];
         [enc setBytes:&hp length:sizeof hp atIndex:8u];
         [enc dispatchThreadgroups:MTLSizeMake(div_up(cnt, 256u), 1u, 1u)
@@ -4683,14 +4718,14 @@ static bm_status hgo_encode_core(
         memset(&rp, 0, sizeof rp);
         rp.count = cnt;
         rp.mode = 2u;
-        [enc setComputePipelineState:ctx->cache->pso[KP_REDUCE_STATS]];
+        [enc setComputePipelineState:lazy_cache_get(ctx)->pso[KP_REDUCE_STATS]];
         [enc setBuffer:(__bridge id<MTLBuffer>)psi_out.buf
                 offset:psi_out.off + (size_t)i0 * sizeof(float)
                atIndex:0u];
         [enc setBuffer:(__bridge id<MTLBuffer>)cauchy_out.buf
                 offset:cauchy_out.off + (size_t)i0 * 6u * sizeof(float)
                atIndex:1u];
-        [enc setBuffer:ctx->cache->dummy_buf offset:0u atIndex:2u];
+        [enc setBuffer:lazy_cache_get(ctx)->dummy_buf offset:0u atIndex:2u];
         [enc setBuffer:sc->_sh[SH_STAT] offset:0u atIndex:3u];
         [enc setBytes:&rp length:sizeof rp atIndex:4u];
         [enc dispatchThreadgroups:MTLSizeMake(1u, 1u, 1u)
@@ -4705,7 +4740,7 @@ static bm_status hgo_encode_core(
         sp.div_tot = cnt;
         sp.div_aux = cnt;
         sp.use_counts = 2u;
-        encode_write_summary(enc, ctx->cache, sc, summary, &sp);
+        encode_write_summary(enc, lazy_cache_get(ctx), sc, summary, &sp);
     }
 
     [enc endEncoding];
@@ -4981,6 +5016,7 @@ static bm_status pbpk_encode_core(
     const bm_biomed_pbpk_params *params, uint32_t b0, uint32_t b1,
     int want_stats)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     BioPbpkP pp;
     memset(&pp, 0, sizeof pp);
     pp.n_patients = params->n_patients;
@@ -4999,26 +5035,26 @@ static bm_status pbpk_encode_core(
     id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
     if (enc == nil) return BM_ERR_METAL;
 
-    encode_init_stat(enc, ctx->cache, sc);
+    encode_init_stat(enc, lazy_cache_get(ctx), sc);
 
     uint32_t cnt = b1 - b0;
     if (cnt > 0u) {
-        [enc setComputePipelineState:ctx->cache->pso[KP_PBPK]];
+        [enc setComputePipelineState:lazy_cache_get(ctx)->pso[KP_PBPK]];
         [enc setBuffer:(__bridge id<MTLBuffer>)patients_in.buf
                 offset:patients_in.off
                atIndex:0u];
         [enc setBuffer:(__bridge id<MTLBuffer>)doses_in.buf
                 offset:doses_in.off
                atIndex:1u];
-        bind_buf_or_dummy(enc, init_state_in, ctx->cache->dummy_buf, 2u);
+        bind_buf_or_dummy(enc, init_state_in, lazy_cache_get(ctx)->dummy_buf, 2u);
         [enc setBuffer:(__bridge id<MTLBuffer>)state_out.buf
                 offset:state_out.off
                atIndex:3u];
         [enc setBuffer:(__bridge id<MTLBuffer>)pk_metrics_out.buf
                 offset:pk_metrics_out.off
                atIndex:4u];
-        bind_buf_or_dummy(enc, c_art_traj_out, ctx->cache->dummy_buf, 5u);
-        bind_buf_or_dummy(enc, effect_traj_out, ctx->cache->dummy_buf, 6u);
+        bind_buf_or_dummy(enc, c_art_traj_out, lazy_cache_get(ctx)->dummy_buf, 5u);
+        bind_buf_or_dummy(enc, effect_traj_out, lazy_cache_get(ctx)->dummy_buf, 6u);
         [enc setBuffer:sc->_sh[SH_STAT] offset:0u atIndex:7u];
         [enc setBytes:&pp length:sizeof pp atIndex:8u];
         [enc dispatchThreadgroups:MTLSizeMake(div_up(cnt, 256u), 1u, 1u)
@@ -5033,12 +5069,12 @@ static bm_status pbpk_encode_core(
         rp.col_a = 2u; // AUC_art
         rp.col_b = 0u; // C_art_max
         rp.mode = 4u;
-        [enc setComputePipelineState:ctx->cache->pso[KP_REDUCE_STATS]];
+        [enc setComputePipelineState:lazy_cache_get(ctx)->pso[KP_REDUCE_STATS]];
         [enc setBuffer:(__bridge id<MTLBuffer>)pk_metrics_out.buf
                 offset:pk_metrics_out.off + (size_t)b0 * 8u * sizeof(float)
                atIndex:0u];
-        [enc setBuffer:ctx->cache->dummy_buf offset:0u atIndex:1u];
-        [enc setBuffer:ctx->cache->dummy_buf offset:0u atIndex:2u];
+        [enc setBuffer:lazy_cache_get(ctx)->dummy_buf offset:0u atIndex:1u];
+        [enc setBuffer:lazy_cache_get(ctx)->dummy_buf offset:0u atIndex:2u];
         [enc setBuffer:sc->_sh[SH_STAT] offset:0u atIndex:3u];
         [enc setBytes:&rp length:sizeof rp atIndex:4u];
         [enc dispatchThreadgroups:MTLSizeMake(1u, 1u, 1u)
@@ -5054,7 +5090,7 @@ static bm_status pbpk_encode_core(
         sp.c2 = params->n_doses;
         sp.div_tot = cnt;
         sp.div_aux = cnt;
-        encode_write_summary(enc, ctx->cache, sc, summary, &sp);
+        encode_write_summary(enc, lazy_cache_get(ctx), sc, summary, &sp);
     }
 
     [enc endEncoding];
@@ -5344,6 +5380,7 @@ static bm_status muscle_encode_core(
     const bm_biomed_muscle_params *params, uint32_t f0, uint32_t f1,
     int want_stats)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     BioMuscleP mp;
     memset(&mp, 0, sizeof mp);
     mp.n_frames = params->n_frames;
@@ -5363,13 +5400,13 @@ static bm_status muscle_encode_core(
     id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
     if (enc == nil) return BM_ERR_METAL;
 
-    encode_init_stat(enc, ctx->cache, sc);
+    encode_init_stat(enc, lazy_cache_get(ctx), sc);
 
-    [enc setComputePipelineState:ctx->cache->pso[KP_MUSCLE_VAL]];
+    [enc setComputePipelineState:lazy_cache_get(ctx)->pso[KP_MUSCLE_VAL]];
     [enc setBuffer:(__bridge id<MTLBuffer>)muscles_in.buf
             offset:muscles_in.off
            atIndex:0u];
-    bind_buf_or_dummy(enc, weights_in, ctx->cache->dummy_buf, 1u);
+    bind_buf_or_dummy(enc, weights_in, lazy_cache_get(ctx)->dummy_buf, 1u);
     [enc setBuffer:sc->_sh[SH_STAT] offset:0u atIndex:2u];
     [enc setBytes:&mp length:sizeof mp atIndex:3u];
     [enc dispatchThreadgroups:MTLSizeMake(1u, 1u, 1u)
@@ -5379,12 +5416,12 @@ static bm_status muscle_encode_core(
     if (cnt > 0u) {
         int use_d8 = (params->n_dofs <= 8u);
         uint32_t sgs = use_d8 ? 4u : 2u;
-        [enc setComputePipelineState:ctx->cache->pso[use_d8 ? KP_MUSCLE_D8
+        [enc setComputePipelineState:lazy_cache_get(ctx)->pso[use_d8 ? KP_MUSCLE_D8
                                                             : KP_MUSCLE]];
         [enc setBuffer:(__bridge id<MTLBuffer>)muscles_in.buf
                 offset:muscles_in.off
                atIndex:0u];
-        bind_buf_or_dummy(enc, weights_in, ctx->cache->dummy_buf, 1u);
+        bind_buf_or_dummy(enc, weights_in, lazy_cache_get(ctx)->dummy_buf, 1u);
         [enc setBuffer:(__bridge id<MTLBuffer>)kin_in.buf
                 offset:kin_in.off
                atIndex:2u];
@@ -5400,8 +5437,8 @@ static bm_status muscle_encode_core(
         [enc setBuffer:(__bridge id<MTLBuffer>)forces_out.buf
                 offset:forces_out.off
                atIndex:6u];
-        bind_buf_or_dummy(enc, curves_out, ctx->cache->dummy_buf, 7u);
-        bind_buf_or_dummy(enc, residual_out, ctx->cache->dummy_buf, 8u);
+        bind_buf_or_dummy(enc, curves_out, lazy_cache_get(ctx)->dummy_buf, 7u);
+        bind_buf_or_dummy(enc, residual_out, lazy_cache_get(ctx)->dummy_buf, 8u);
         [enc setBuffer:sc->_sh[SH_STAT] offset:0u atIndex:9u];
         [enc setBytes:&mp length:sizeof mp atIndex:10u];
         [enc dispatchThreadgroups:MTLSizeMake(div_up(cnt, sgs), 1u, 1u)
@@ -5414,14 +5451,14 @@ static bm_status muscle_encode_core(
         memset(&rp, 0, sizeof rp);
         rp.count = cnt * params->n_muscles;
         rp.mode = 3u;
-        [enc setComputePipelineState:ctx->cache->pso[KP_REDUCE_STATS]];
+        [enc setComputePipelineState:lazy_cache_get(ctx)->pso[KP_REDUCE_STATS]];
         [enc setBuffer:(__bridge id<MTLBuffer>)act_out.buf
                 offset:act_out.off + boff
                atIndex:0u];
         [enc setBuffer:(__bridge id<MTLBuffer>)forces_out.buf
                 offset:forces_out.off + boff
                atIndex:1u];
-        [enc setBuffer:ctx->cache->dummy_buf offset:0u atIndex:2u];
+        [enc setBuffer:lazy_cache_get(ctx)->dummy_buf offset:0u atIndex:2u];
         [enc setBuffer:sc->_sh[SH_STAT] offset:0u atIndex:3u];
         [enc setBytes:&rp length:sizeof rp atIndex:4u];
         [enc dispatchThreadgroups:MTLSizeMake(1u, 1u, 1u)
@@ -5438,7 +5475,7 @@ static bm_status muscle_encode_core(
         sp.div_tot = cnt * params->n_muscles;
         sp.div_aux = cnt * params->n_muscles;
         sp.use_counts = 1u;
-        encode_write_summary(enc, ctx->cache, sc, summary, &sp);
+        encode_write_summary(enc, lazy_cache_get(ctx), sc, summary, &sp);
     }
 
     [enc endEncoding];
@@ -5755,6 +5792,7 @@ static bm_status bioheat_encode_core(
     bm_biomed_buf damage_out, bm_biomed_buf cem43_out, bm_biomed_buf summary,
     const bm_biomed_bioheat_params *params, int want_stats)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     const size_t N =
         (size_t)params->nx * (size_t)params->ny * (size_t)params->nz;
     const size_t sz = N * sizeof(float);
@@ -5797,22 +5835,22 @@ static bm_status bioheat_encode_core(
     id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
     if (enc == nil) return BM_ERR_METAL;
 
-    encode_init_stat(enc, ctx->cache, sc);
+    encode_init_stat(enc, lazy_cache_get(ctx), sc);
 
     uint32_t init_tgs = div_up((uint32_t)N, 256u);
     if (init_tgs > 512u) init_tgs = 512u;
-    [enc setComputePipelineState:ctx->cache->pso[KP_BIOHEAT_INIT]];
+    [enc setComputePipelineState:lazy_cache_get(ctx)->pso[KP_BIOHEAT_INIT]];
     [enc setBuffer:(__bridge id<MTLBuffer>)temp_in.buf
             offset:temp_in.off
            atIndex:0u];
-    bind_buf_or_dummy(enc, k_in, ctx->cache->dummy_buf, 1u);
-    bind_buf_or_dummy(enc, omega_in, ctx->cache->dummy_buf, 2u);
-    bind_buf_or_dummy(enc, q_ext_in, ctx->cache->dummy_buf, 3u);
-    bind_buf_or_dummy(enc, damage_in, ctx->cache->dummy_buf, 4u);
+    bind_buf_or_dummy(enc, k_in, lazy_cache_get(ctx)->dummy_buf, 1u);
+    bind_buf_or_dummy(enc, omega_in, lazy_cache_get(ctx)->dummy_buf, 2u);
+    bind_buf_or_dummy(enc, q_ext_in, lazy_cache_get(ctx)->dummy_buf, 3u);
+    bind_buf_or_dummy(enc, damage_in, lazy_cache_get(ctx)->dummy_buf, 4u);
     [enc setBuffer:(__bridge id<MTLBuffer>)damage_out.buf
             offset:damage_out.off
            atIndex:5u];
-    bind_buf_or_dummy(enc, cem43_out, ctx->cache->dummy_buf, 6u);
+    bind_buf_or_dummy(enc, cem43_out, lazy_cache_get(ctx)->dummy_buf, 6u);
     [enc setBuffer:sc->_sh[SH_STAT] offset:0u atIndex:7u];
     [enc setBytes:&bp length:sizeof bp atIndex:8u];
     [enc dispatchThreadgroups:MTLSizeMake(init_tgs, 1u, 1u)
@@ -5824,7 +5862,7 @@ static bm_status bioheat_encode_core(
     id<MTLBuffer> tin_b = (__bridge id<MTLBuffer>)temp_in.buf;
     id<MTLBuffer> tout_b = (__bridge id<MTLBuffer>)temp_out.buf;
 
-    [enc setComputePipelineState:ctx->cache->pso[KP_BIOHEAT_STEP]];
+    [enc setComputePipelineState:lazy_cache_get(ctx)->pso[KP_BIOHEAT_STEP]];
     for (uint32_t s = 0u; s < params->n_steps; s++) {
         int to_out = (((params->n_steps - 1u - s) & 1u) == 0u);
         id<MTLBuffer> tc = (s == 0u) ? tin_b : (to_out ? sc->_pv[PV_A] : tout_b);
@@ -5833,14 +5871,14 @@ static bm_status bioheat_encode_core(
         size_t tno = to_out ? temp_out.off : 0u;
 
         [enc setBuffer:tc offset:tco atIndex:0u];
-        bind_buf_or_dummy(enc, k_in, ctx->cache->dummy_buf, 1u);
-        bind_buf_or_dummy(enc, omega_in, ctx->cache->dummy_buf, 2u);
-        bind_buf_or_dummy(enc, q_ext_in, ctx->cache->dummy_buf, 3u);
+        bind_buf_or_dummy(enc, k_in, lazy_cache_get(ctx)->dummy_buf, 1u);
+        bind_buf_or_dummy(enc, omega_in, lazy_cache_get(ctx)->dummy_buf, 2u);
+        bind_buf_or_dummy(enc, q_ext_in, lazy_cache_get(ctx)->dummy_buf, 3u);
         [enc setBuffer:tn offset:tno atIndex:4u];
         [enc setBuffer:(__bridge id<MTLBuffer>)damage_out.buf
                 offset:damage_out.off
                atIndex:5u];
-        bind_buf_or_dummy(enc, cem43_out, ctx->cache->dummy_buf, 6u);
+        bind_buf_or_dummy(enc, cem43_out, lazy_cache_get(ctx)->dummy_buf, 6u);
         [enc setBuffer:sc->_sh[SH_STAT] offset:0u atIndex:7u];
         [enc setBytes:&bp length:sizeof bp atIndex:8u];
         [enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
@@ -5852,12 +5890,12 @@ static bm_status bioheat_encode_core(
         rp.count = (uint32_t)N;
         rp.col_a = 2u; // count damage_out >= 1.0f -> counts[3]
         rp.mode = 1u;
-        [enc setComputePipelineState:ctx->cache->pso[KP_REDUCE_STATS]];
+        [enc setComputePipelineState:lazy_cache_get(ctx)->pso[KP_REDUCE_STATS]];
         [enc setBuffer:tout_b offset:temp_out.off atIndex:0u];
         [enc setBuffer:(__bridge id<MTLBuffer>)damage_out.buf
                 offset:damage_out.off
                atIndex:1u];
-        [enc setBuffer:ctx->cache->dummy_buf offset:0u atIndex:2u];
+        [enc setBuffer:lazy_cache_get(ctx)->dummy_buf offset:0u atIndex:2u];
         [enc setBuffer:sc->_sh[SH_STAT] offset:0u atIndex:3u];
         [enc setBytes:&rp length:sizeof rp atIndex:4u];
         [enc dispatchThreadgroups:MTLSizeMake(1u, 1u, 1u)
@@ -5874,7 +5912,7 @@ static bm_status bioheat_encode_core(
         sp.div_tot = (uint32_t)N;
         sp.div_aux = (uint32_t)N;
         sp.use_counts = 1u;
-        encode_write_summary(enc, ctx->cache, sc, summary, &sp);
+        encode_write_summary(enc, lazy_cache_get(ctx), sc, summary, &sp);
     }
 
     [enc endEncoding];

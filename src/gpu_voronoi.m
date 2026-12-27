@@ -2758,6 +2758,32 @@ struct bm_gpu_voronoi {
     pthread_mutex_t lock;
 };
 
+static pthread_mutex_t g_voronoi_build_lock = PTHREAD_MUTEX_INITIALIZER;
+
+// The per-device pipeline cache is built by the first encode that needs it, so
+// a context created for the CPU path never compiles shaders it will not use.
+// The device-keyed lookup stays the single source of truth. Once the cache
+// exists the read is one acquire load; the lock is only taken to build it.
+static vor_gpu_cache *lazy_cache_build(bm_gpu_voronoi *c, char *msg, size_t msg_sz)
+{
+    if (c == NULL) return NULL;
+    vor_gpu_cache *have = __atomic_load_n(&c->cache, __ATOMIC_ACQUIRE);
+    if (have != NULL) return have;
+    pthread_mutex_lock(&g_voronoi_build_lock);
+    if (c->cache == NULL) {
+        vor_gpu_cache *built = get_vor_gpu_cache(c->dev, msg, msg_sz);
+        if (built != NULL) __atomic_store_n(&c->cache, built, __ATOMIC_RELEASE);
+    }
+    vor_gpu_cache *out = __atomic_load_n(&c->cache, __ATOMIC_ACQUIRE);
+    pthread_mutex_unlock(&g_voronoi_build_lock);
+    return out;
+}
+
+static vor_gpu_cache *lazy_cache_get(const bm_gpu_voronoi *ctx_in)
+{
+    return lazy_cache_build((bm_gpu_voronoi *)ctx_in, NULL, 0u);
+}
+
 static bm_status wait_event_spin(bm_gpu_voronoi *eng, uint64_t sig)
 {
     const uint64_t deadline = bm_cpu_now_ns() + VOR_GPU_SPIN_TIMEOUT_NS;
@@ -3146,8 +3172,6 @@ bm_status bm_gpu_voronoi_create(void *device, void *queue,
             set_msg(message, message_size, "failed to create MTLCommandQueue");
             return BM_ERR_METAL;
         }
-        vor_gpu_cache *cache = get_vor_gpu_cache(dev, message, message_size);
-        if (cache == NULL) return BM_ERR_METAL;
         id<MTLSharedEvent> ev = [dev newSharedEvent];
         BmVorScratch *sync_sc = [[BmVorScratch alloc] init];
         BmVorScratchPool *pool = [[BmVorScratchPool alloc] init];
@@ -3167,11 +3191,19 @@ bm_status bm_gpu_voronoi_create(void *device, void *queue,
         eng->queue = q;
         eng->event = ev;
         eng->signal = 0ull;
-        eng->cache = cache;
         eng->sync_scratch = sync_sc;
         eng->encode_pool = pool;
         eng->user_split_frac = 0.0f;
         pthread_mutex_init(&eng->lock, NULL);
+    // A GPU or HETERO context encodes on its first call, so its cache is built
+    // here and a shader that will not compile is reported from create with the
+    // caller's message, as before. CPU and AUTO may never encode, so they build
+    // it on the first encode that needs it.
+    if (mode != BM_VORONOI_CPU && mode != BM_VORONOI_AUTO &&
+        lazy_cache_build(eng, message, message_size) == NULL) {
+        bm_gpu_voronoi_free(eng);
+        return BM_ERR_METAL;
+    }
         *out = eng;
         return BM_OK;
     }
@@ -3665,7 +3697,7 @@ static bm_status cells_core(bm_gpu_voronoi *ctx, id<MTLCommandBuffer> cb,
                             const cells_args *a, const bm_voronoi_params *p,
                             int stats, mref sum, int raw)
 {
-    vor_gpu_cache *c = ctx->cache;
+    vor_gpu_cache *c = lazy_cache_get(ctx);
     vor_gp gp;
     gp_fill(&gp, n, p->length, p->flags);
     gp.split = split;
@@ -4018,7 +4050,7 @@ static bm_status cells_sync(bm_gpu_voronoi *ctx, uint32_t n,
             return bm_cpu_voronoi_power3d_f32(n, cs, (const float *)ptr_at(a.wts),
                                               &co, p, info);
         }
-        vor_gpu_cache *c = ctx->cache;
+        vor_gpu_cache *c = lazy_cache_get(ctx);
         if (!base_fit(c)) return BM_ERR_METAL;
         const int stats = info != NULL;
         const int op = a.wts.b != nil ? OP_POWER : OP_CELLS;
@@ -4143,7 +4175,7 @@ static bm_status cvt_core(bm_gpu_voronoi *ctx, id<MTLCommandBuffer> cb,
                           const bm_voronoi_cvt_params *p, int stats, mref sum,
                           int raw)
 {
-    vor_gpu_cache *c = ctx->cache;
+    vor_gpu_cache *c = lazy_cache_get(ctx);
     vor_gp gp;
     gp_fill(&gp, n, p->length, p->flags);
     gp.want = W_CLOC | W_MOM;
@@ -4248,7 +4280,7 @@ bm_status bm_gpu_voronoi_cvt3d_f32(bm_gpu_voronoi *ctx, uint32_t n,
             solo_end(ctx, eff, SV_CVT, key, PLAN_CPU, t0, st);
             return st;
         }
-        vor_gpu_cache *c = ctx->cache;
+        vor_gpu_cache *c = lazy_cache_get(ctx);
         if (!base_fit(c)) return BM_ERR_METAL;
         const int stats = info != NULL;
         vor_gp gp;
@@ -4383,7 +4415,7 @@ static bm_status sdot_core(bm_gpu_voronoi *ctx, id<MTLCommandBuffer> cb,
                            BmVorScratch *sc, uint32_t n, const sdot_args *a,
                            const bm_voronoi_sdot_params *p, mref sum, int raw)
 {
-    vor_gpu_cache *c = ctx->cache;
+    vor_gpu_cache *c = lazy_cache_get(ctx);
     vor_gp gp;
     gp_fill(&gp, n, p->length, p->flags);
     gp.want = W_SDOT | W_WEIGHTS | W_NBR | W_NHESS;
@@ -4534,7 +4566,7 @@ bm_status bm_gpu_voronoi_sdot3d_f32(bm_gpu_voronoi *ctx, uint32_t n,
             solo_end(ctx, eff, SV_SDOT, key, PLAN_CPU, t0, st);
             return st;
         }
-        vor_gpu_cache *c = ctx->cache;
+        vor_gpu_cache *c = lazy_cache_get(ctx);
         if (!sd_fit(c)) return BM_ERR_METAL;
         vor_gp gp;
         gp_fill(&gp, n, p->length, p->flags);
@@ -4656,7 +4688,7 @@ static bm_status edt_core(bm_gpu_voronoi *ctx, id<MTLCommandBuffer> cb,
                           uint32_t z0, uint32_t z1, uint32_t y0, uint32_t y1,
                           int stats, mref sum, int raw)
 {
-    vor_gpu_cache *c = ctx->cache;
+    vor_gpu_cache *c = lazy_cache_get(ctx);
     vor_edp e;
     if (!edp_fill(&e, p)) return BM_ERR_ARG;
     const size_t nv = (size_t)e.nx * e.ny * e.nz;
@@ -4896,7 +4928,7 @@ bm_status bm_gpu_voronoi_edt3d_f32(bm_gpu_voronoi *ctx, bm_voronoi_buf mask,
                                             (float *)ptr_at(a.dist),
                                             (uint32_t *)ptr_at(a.index), p, info);
         }
-        vor_gpu_cache *c = ctx->cache;
+        vor_gpu_cache *c = lazy_cache_get(ctx);
         if (!edt_fit(c)) return BM_ERR_METAL;
         if (eff == BM_VORONOI_HETERO) return edt_hetero(ctx, &a, p, info);
         const int stats = info != NULL;
@@ -4964,6 +4996,7 @@ static bm_status cells_encode(bm_gpu_voronoi *ctx, void *cb_ptr, uint32_t n,
                               bm_voronoi_buf summary,
                               const bm_voronoi_params *p)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     if (ctx == NULL || cb_ptr == NULL || out == NULL) return BM_ERR_ARG;
     bm_status st = bm_voronoi_params_check(p);
     if (st != BM_OK) return st;
@@ -4974,7 +5007,7 @@ static bm_status cells_encode(bm_gpu_voronoi *ctx, void *cb_ptr, uint32_t n,
         const mref sum = vref(summary, VOR_SUM_BYTES);
         st = cells_validate(n, &a, p, sum);
         if (st != BM_OK) return st;
-        if (!base_fit(ctx->cache)) return BM_ERR_METAL;
+        if (!base_fit(lazy_cache_get(ctx))) return BM_ERR_METAL;
         vor_gp gp;
         gp_fill(&gp, n, p->length, p->flags);
         vor_need need;
@@ -5008,6 +5041,7 @@ bm_status bm_gpu_voronoi_cvt3d_f32_encode(
     bm_voronoi_buf sites_out, bm_voronoi_buf volume, bm_voronoi_buf energy,
     bm_voronoi_buf summary, const bm_voronoi_cvt_params *p)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     if (ctx == NULL || cb_ptr == NULL) return BM_ERR_ARG;
     bm_status st = bm_voronoi_cvt_params_check(p);
     if (st != BM_OK) return st;
@@ -5018,7 +5052,7 @@ bm_status bm_gpu_voronoi_cvt3d_f32_encode(
         const mref sum = vref(summary, VOR_SUM_BYTES);
         st = cvt_validate(&a, sum);
         if (st != BM_OK) return st;
-        if (!base_fit(ctx->cache)) return BM_ERR_METAL;
+        if (!base_fit(lazy_cache_get(ctx))) return BM_ERR_METAL;
         vor_gp gp;
         gp_fill(&gp, n, p->length, p->flags);
         vor_need need;
@@ -5034,6 +5068,7 @@ bm_status bm_gpu_voronoi_sdot3d_f32_encode(
     bm_voronoi_buf mass, bm_voronoi_buf weights, bm_voronoi_buf volume,
     bm_voronoi_buf summary, const bm_voronoi_sdot_params *p)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     if (ctx == NULL || cb_ptr == NULL) return BM_ERR_ARG;
     bm_status st = bm_voronoi_sdot_params_check(p);
     if (st != BM_OK) return st;
@@ -5044,7 +5079,7 @@ bm_status bm_gpu_voronoi_sdot3d_f32_encode(
         const mref sum = vref(summary, VOR_SUM_BYTES);
         st = sdot_validate(&a, sum);
         if (st != BM_OK) return st;
-        if (!sd_fit(ctx->cache)) return BM_ERR_METAL;
+        if (!sd_fit(lazy_cache_get(ctx))) return BM_ERR_METAL;
         vor_gp gp;
         gp_fill(&gp, n, p->length, p->flags);
         vor_need need;
@@ -5060,6 +5095,7 @@ bm_status bm_gpu_voronoi_edt3d_f32_encode(
     bm_voronoi_buf dist, bm_voronoi_buf index, bm_voronoi_buf summary,
     const bm_voronoi_edt_params *p)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     if (ctx == NULL || cb_ptr == NULL) return BM_ERR_ARG;
     bm_status st = bm_voronoi_edt_params_check(p);
     if (st != BM_OK) return st;
@@ -5070,7 +5106,7 @@ bm_status bm_gpu_voronoi_edt3d_f32_encode(
         const mref sum = vref(summary, VOR_SUM_BYTES);
         st = edt_validate(&a, sum);
         if (st != BM_OK) return st;
-        if (!edt_fit(ctx->cache)) return BM_ERR_METAL;
+        if (!edt_fit(lazy_cache_get(ctx))) return BM_ERR_METAL;
         vor_need need;
         need_edt(&need, nv, 0);
         return encode_with_slot(ctx, cb, &need, ^bm_status(BmVorScratch *sc) {

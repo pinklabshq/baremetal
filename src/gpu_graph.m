@@ -1969,6 +1969,32 @@ struct bm_gpu_graph {
     pthread_mutex_t lock;
 };
 
+static pthread_mutex_t g_graph_build_lock = PTHREAD_MUTEX_INITIALIZER;
+
+// The per-device pipeline cache is built by the first encode that needs it, so
+// a context created for the CPU path never compiles shaders it will not use.
+// The device-keyed lookup stays the single source of truth. Once the cache
+// exists the read is one acquire load; the lock is only taken to build it.
+static graph_gpu_cache *lazy_cache_build(bm_gpu_graph *c, char *msg, size_t msg_sz)
+{
+    if (c == NULL) return NULL;
+    graph_gpu_cache *have = __atomic_load_n(&c->cache, __ATOMIC_ACQUIRE);
+    if (have != NULL) return have;
+    pthread_mutex_lock(&g_graph_build_lock);
+    if (c->cache == NULL) {
+        graph_gpu_cache *built = get_graph_gpu_cache(c->dev, msg, msg_sz);
+        if (built != NULL) __atomic_store_n(&c->cache, built, __ATOMIC_RELEASE);
+    }
+    graph_gpu_cache *out = __atomic_load_n(&c->cache, __ATOMIC_ACQUIRE);
+    pthread_mutex_unlock(&g_graph_build_lock);
+    return out;
+}
+
+static graph_gpu_cache *lazy_cache_get(const bm_gpu_graph *ctx_in)
+{
+    return lazy_cache_build((bm_gpu_graph *)ctx_in, NULL, 0u);
+}
+
 static uint32_t detect_hetero_cpu_threads(void)
 {
     uint32_t c = 0u;
@@ -2232,11 +2258,6 @@ bm_status bm_gpu_graph_create(void *device, void *queue, bm_graph_mode mode,
             return BM_ERR_ARG;
         }
 
-        graph_gpu_cache *cache =
-            get_graph_gpu_cache(dev, message, message_size);
-        if (cache == NULL) {
-            return BM_ERR_METAL;
-        }
 
         bm_cpu_graph *cpu = NULL;
         st = bm_cpu_graph_create(desc, row_ptr, col_idx, weights, 0u, &cpu);
@@ -2259,7 +2280,6 @@ bm_status bm_gpu_graph_create(void *device, void *queue, bm_graph_mode mode,
         bm_cpu_graph_get_view(cpu, &g->view);
         g->dev = dev;
         g->queue = q;
-        g->cache = cache;
         g->event = [dev newSharedEvent];
         g->cpu_event = [dev newSharedEvent];
         g->dummy_buf = [dev newBufferWithLength:64u
@@ -2411,6 +2431,15 @@ bm_status bm_gpu_graph_create(void *device, void *queue, bm_graph_mode mode,
             return BM_ERR_METAL;
         }
 
+    // A GPU or HETERO context encodes on its first call, so its cache is built
+    // here and a shader that will not compile is reported from create with the
+    // caller's message, as before. CPU and AUTO may never encode, so they build
+    // it on the first encode that needs it.
+    if (mode != BM_GRAPH_CPU && mode != BM_GRAPH_AUTO &&
+        lazy_cache_build(g, message, message_size) == NULL) {
+        bm_gpu_graph_free(g);
+        return BM_ERR_METAL;
+    }
         *out = g;
         return BM_OK;
     }
@@ -2586,7 +2615,8 @@ static bm_status encode_bfs_batch(bm_gpu_graph *g, id<MTLCommandBuffer> cb,
                                   uint32_t steps, int do_init,
                                   uint32_t base_slot)
 {
-    const graph_gpu_cache *ca = g->cache;
+    if (g != NULL && lazy_cache_get(g) == NULL) return BM_ERR_METAL;
+    const graph_gpu_cache *ca = lazy_cache_get(g);
     const uint32_t v = g->view.v;
     const uint32_t nw = (v + 31u) >> 5;
     const size_t list_bytes = (size_t)v * sizeof(uint32_t);
@@ -2733,7 +2763,8 @@ static bm_status encode_sssp_batch(bm_gpu_graph *g, id<MTLCommandBuffer> cb,
                                    uint32_t max_iters, uint32_t steps,
                                    int do_init, uint32_t base_slot)
 {
-    const graph_gpu_cache *ca = g->cache;
+    if (g != NULL && lazy_cache_get(g) == NULL) return BM_ERR_METAL;
+    const graph_gpu_cache *ca = lazy_cache_get(g);
     const uint32_t v = g->view.v;
     const uint32_t nw = (v + 31u) >> 5;
     const size_t list_bytes = (size_t)v * sizeof(uint32_t);
@@ -2832,7 +2863,8 @@ static bm_status encode_pr_pull_step(bm_gpu_graph *g,
                                      id<MTLBuffer> state_buf,
                                      const gpu_pr_p *pr)
 {
-    const graph_gpu_cache *ca = g->cache;
+    if (g != NULL && lazy_cache_get(g) == NULL) return BM_ERR_METAL;
+    const graph_gpu_cache *ca = lazy_cache_get(g);
     const uint32_t tg_s = align_tg_simd(ca->pr_pull_short, 256u);
     const uint32_t tg_m = align_tg_simd(ca->pr_pull_med, 256u);
     const uint32_t tg_lc = align_tg_simd(ca->pr_pull_long_chunk, 256u);
@@ -2920,7 +2952,8 @@ static bm_status encode_pagerank_batch(
     uint32_t max_iters, int fixed_iters, uint32_t steps, int do_init,
     int do_copy_out, uint32_t base_slot)
 {
-    const graph_gpu_cache *ca = g->cache;
+    if (g != NULL && lazy_cache_get(g) == NULL) return BM_ERR_METAL;
+    const graph_gpu_cache *ca = lazy_cache_get(g);
     const uint32_t v = g->view.v;
     const uint32_t tg_s = align_tg_simd(ca->pr_pull_short, 256u);
     const uint32_t tg_m = align_tg_simd(ca->pr_pull_med, 256u);
@@ -3023,7 +3056,8 @@ static bm_status encode_cc_batch(bm_gpu_graph *g, id<MTLCommandBuffer> cb,
                                  size_t comp_off, uint32_t steps, int do_init,
                                  int do_count_roots)
 {
-    const graph_gpu_cache *ca = g->cache;
+    if (g != NULL && lazy_cache_get(g) == NULL) return BM_ERR_METAL;
+    const graph_gpu_cache *ca = lazy_cache_get(g);
     const uint32_t v = g->view.v;
     if (!ensure_g_state(sc, g->dev, sizeof(gpu_cc_state))) {
         return BM_ERR_MEMORY;
@@ -3143,12 +3177,13 @@ static bm_status encode_triangles_prefix(bm_gpu_graph *g,
                                          size_t out_off,
                                          id<MTLBuffer> stage_b)
 {
+    if (g != NULL && lazy_cache_get(g) == NULL) return BM_ERR_METAL;
     if (out_b == nil && stage_b != nil) {
         out_b = stage_b;
         out_off = 0u;
         stage_b = nil;
     }
-    const graph_gpu_cache *ca = g->cache;
+    const graph_gpu_cache *ca = lazy_cache_get(g);
     const uint32_t tg_s = align_tg_simd(ca->tc_short_edges, 256u);
     const uint32_t tg_l = align_tg_simd(ca->tc_long_edges, 256u);
     const uint32_t tg_r = align_tg_simd(ca->tc_reduce_u64, 256u);
@@ -3603,8 +3638,8 @@ static bm_status run_bfs_hetero_locked(bm_gpu_graph *g, uint32_t source,
                 .next_depth = nd,
                 .pad0 = 0u,
             };
-            const uint32_t tg = align_tg_simd(g->cache->bfs_pull_range, 256u);
-            [enc setComputePipelineState:g->cache->bfs_pull_range];
+            const uint32_t tg = align_tg_simd(lazy_cache_get(g)->bfs_pull_range, 256u);
+            [enc setComputePipelineState:lazy_cache_get(g)->bfs_pull_range];
             [enc setBuffer:g->in_rp_buf offset:0 atIndex:0];
             [enc setBuffer:g->in_ci_buf offset:0 atIndex:1];
             [enc setBuffer:g->out_deg_buf offset:0 atIndex:2];
@@ -4023,7 +4058,7 @@ static bm_status run_pagerank_hetero_locked(bm_gpu_graph *g, id<MTLBuffer> rb,
     }
 
     const size_t vec_bytes = (size_t)v * sizeof(float);
-    const graph_gpu_cache *ca = g->cache;
+    const graph_gpu_cache *ca = lazy_cache_get(g);
     const uint32_t tg_s = align_tg_simd(ca->pr_pull_short, 256u);
     const uint32_t tg_m = align_tg_simd(ca->pr_pull_med, 256u);
     const uint32_t rows_m = tg_m >> 3;

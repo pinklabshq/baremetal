@@ -1312,6 +1312,32 @@ struct bm_gpu_cfd {
     pthread_mutex_t lock;
 };
 
+static pthread_mutex_t g_cfd_build_lock = PTHREAD_MUTEX_INITIALIZER;
+
+// The per-device pipeline cache is built by the first encode that needs it, so
+// a context created for the CPU path never compiles shaders it will not use.
+// The device-keyed lookup stays the single source of truth. Once the cache
+// exists the read is one acquire load; the lock is only taken to build it.
+static cfd_gpu_cache *lazy_cache_build(bm_gpu_cfd *c, char *msg, size_t msg_sz)
+{
+    if (c == NULL) return NULL;
+    cfd_gpu_cache *have = __atomic_load_n(&c->cache, __ATOMIC_ACQUIRE);
+    if (have != NULL) return have;
+    pthread_mutex_lock(&g_cfd_build_lock);
+    if (c->cache == NULL) {
+        cfd_gpu_cache *built = get_cfd_gpu_cache(c->dev, msg, msg_sz);
+        if (built != NULL) __atomic_store_n(&c->cache, built, __ATOMIC_RELEASE);
+    }
+    cfd_gpu_cache *out = __atomic_load_n(&c->cache, __ATOMIC_ACQUIRE);
+    pthread_mutex_unlock(&g_cfd_build_lock);
+    return out;
+}
+
+static cfd_gpu_cache *lazy_cache_get(const bm_gpu_cfd *ctx_in)
+{
+    return lazy_cache_build((bm_gpu_cfd *)ctx_in, NULL, 0u);
+}
+
 static bm_status wait_event_spin(bm_gpu_cfd *eng, uint64_t sig)
 {
     const uint64_t deadline = bm_cpu_now_ns() + CFD_GPU_SPIN_TIMEOUT_NS;
@@ -1629,10 +1655,6 @@ bm_status bm_gpu_cfd_create(void *device, void *queue, bm_cfd_mode mode,
                 return BM_ERR_METAL;
             }
         }
-        cfd_gpu_cache *cache = get_cfd_gpu_cache(dev, message, message_size);
-        if (cache == NULL) {
-            return BM_ERR_METAL;
-        }
         id<MTLSharedEvent> ev = [dev newSharedEvent];
         BmCfdScratch *sync_sc = [[BmCfdScratch alloc] init];
         BmCfdScratchPool *pool = [[BmCfdScratchPool alloc] init];
@@ -1651,11 +1673,19 @@ bm_status bm_gpu_cfd_create(void *device, void *queue, bm_cfd_mode mode,
         eng->queue = q;
         eng->event = ev;
         eng->signal = 0ull;
-        eng->cache = cache;
         eng->sync_scratch = sync_sc;
         eng->encode_pool = pool;
         eng->user_split_frac = 0.0f;
         pthread_mutex_init(&eng->lock, NULL);
+    // A GPU or HETERO context encodes on its first call, so its cache is built
+    // here and a shader that will not compile is reported from create with the
+    // caller's message, as before. CPU and AUTO may never encode, so they build
+    // it on the first encode that needs it.
+    if (mode != BM_CFD_CPU && mode != BM_CFD_AUTO &&
+        lazy_cache_build(eng, message, message_size) == NULL) {
+        bm_gpu_cfd_free(eng);
+        return BM_ERR_METAL;
+    }
         *out = eng;
         return BM_OK;
     }
@@ -2184,6 +2214,7 @@ bm_status bm_gpu_cfd_lbm_d3q19_init_f32_encode(
     size_t rho_off, void *u_ptr, size_t u_off, void *solid_ptr,
     size_t solid_off, void *f_out_ptr, size_t f_out_off)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     if (ctx == NULL || cb_ptr == NULL) {
         return BM_ERR_ARG;
     }
@@ -2214,8 +2245,8 @@ bm_status bm_gpu_cfd_lbm_d3q19_init_f32_encode(
             return BM_ERR_ARG;
         }
         id<MTLComputePipelineState> pso = solid_b != nil
-                                              ? ctx->cache->lbm_init_solid
-                                              : ctx->cache->lbm_init_fluid;
+                                              ? lazy_cache_get(ctx)->lbm_init_solid
+                                              : lazy_cache_get(ctx)->lbm_init_fluid;
         if (check_pso_tg(pso, 1u) != BM_OK) {
             return BM_ERR_UNSUPPORTED;
         }
@@ -2223,7 +2254,7 @@ bm_status bm_gpu_cfd_lbm_d3q19_init_f32_encode(
         if (enc == nil) {
             return BM_ERR_METAL;
         }
-        encode_lbm_init_range(enc, ctx->cache, desc, rho_b, rho_off, u_b, u_off,
+        encode_lbm_init_range(enc, lazy_cache_get(ctx), desc, rho_b, rho_off, u_b, u_off,
                               solid_b, solid_off, f_out, f_out_off, 0u,
                               desc->nz);
         [enc endEncoding];
@@ -2236,6 +2267,7 @@ bm_status bm_gpu_cfd_lbm_d3q19_step_f32_encode(
     size_t f_a_off, void *f_b_ptr, size_t f_b_off, void *solid_ptr,
     size_t solid_off)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     if (ctx == NULL || cb_ptr == NULL) {
         return BM_ERR_ARG;
     }
@@ -2262,8 +2294,8 @@ bm_status bm_gpu_cfd_lbm_d3q19_step_f32_encode(
             return BM_ERR_ARG;
         }
         id<MTLComputePipelineState> pso = solid_b != nil
-                                              ? ctx->cache->lbm_step_solid
-                                              : ctx->cache->lbm_step_fluid;
+                                              ? lazy_cache_get(ctx)->lbm_step_solid
+                                              : lazy_cache_get(ctx)->lbm_step_fluid;
         if (check_pso_tg(pso, 1u) != BM_OK) {
             return BM_ERR_UNSUPPORTED;
         }
@@ -2276,7 +2308,7 @@ bm_status bm_gpu_cfd_lbm_d3q19_step_f32_encode(
             size_t soff = (s & 1u) == 0u ? f_a_off : f_b_off;
             id<MTLBuffer> dst = (s & 1u) == 0u ? f_b : f_a;
             size_t doff = (s & 1u) == 0u ? f_b_off : f_a_off;
-            encode_lbm_step_one(enc, ctx->cache, desc, src, soff, dst, doff,
+            encode_lbm_step_one(enc, lazy_cache_get(ctx), desc, src, soff, dst, doff,
                                 solid_b, solid_off, 0u, desc->nz);
         }
         [enc endEncoding];
@@ -2289,6 +2321,7 @@ bm_status bm_gpu_cfd_lbm_d3q19_macro_f32_encode(
     size_t f_off, void *solid_ptr, size_t solid_off, void *rho_out_ptr,
     size_t rho_out_off, void *u_out_ptr, size_t u_out_off)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     if (ctx == NULL || cb_ptr == NULL) {
         return BM_ERR_ARG;
     }
@@ -2324,8 +2357,8 @@ bm_status bm_gpu_cfd_lbm_d3q19_macro_f32_encode(
             return BM_ERR_ARG;
         }
         id<MTLComputePipelineState> pso = solid_b != nil
-                                              ? ctx->cache->lbm_macro_solid
-                                              : ctx->cache->lbm_macro_fluid;
+                                              ? lazy_cache_get(ctx)->lbm_macro_solid
+                                              : lazy_cache_get(ctx)->lbm_macro_fluid;
         if (check_pso_tg(pso, 1u) != BM_OK) {
             return BM_ERR_UNSUPPORTED;
         }
@@ -2333,7 +2366,7 @@ bm_status bm_gpu_cfd_lbm_d3q19_macro_f32_encode(
         if (enc == nil) {
             return BM_ERR_METAL;
         }
-        encode_lbm_macro_range(enc, ctx->cache, desc, f_b, f_off, solid_b,
+        encode_lbm_macro_range(enc, lazy_cache_get(ctx), desc, f_b, f_off, solid_b,
                                solid_off, rho_out, rho_out_off, u_out,
                                u_out_off, 0u, desc->nz);
         [enc endEncoding];
@@ -2346,6 +2379,7 @@ bm_status bm_gpu_cfd_advect_f32_encode(
     void *phi_in_ptr, size_t phi_in_off, void *u_ptr, size_t u_off,
     void *phi_out_ptr, size_t phi_out_off)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     if (ctx == NULL || cb_ptr == NULL) {
         return BM_ERR_ARG;
     }
@@ -2371,9 +2405,9 @@ bm_status bm_gpu_cfd_advect_f32_encode(
             bufs_overlap(phi_out, phi_out_off, p_bytes, u_b, u_off, u_bytes)) {
             return BM_ERR_ARG;
         }
-        if (check_pso_tg(ctx->cache->advect_sl, 1u) != BM_OK ||
+        if (check_pso_tg(lazy_cache_get(ctx)->advect_sl, 1u) != BM_OK ||
             (desc->method == BM_CFD_ADVECT_MACCORMACK &&
-             check_pso_tg(ctx->cache->advect_mc_corr, 1u) != BM_OK)) {
+             check_pso_tg(lazy_cache_get(ctx)->advect_mc_corr, 1u) != BM_OK)) {
             return BM_ERR_UNSUPPORTED;
         }
         const float dt_over_h = desc->dt / desc->h;
@@ -2382,7 +2416,7 @@ bm_status bm_gpu_cfd_advect_f32_encode(
             if (enc == nil) {
                 return BM_ERR_METAL;
             }
-            encode_advect_sl_range(enc, ctx->cache, desc->nx, desc->ny,
+            encode_advect_sl_range(enc, lazy_cache_get(ctx), desc->nx, desc->ny,
                                    desc->nz, desc->channels, dt_over_h,
                                    desc->bc, phi_in, phi_in_off, u_b, u_off,
                                    phi_out, phi_out_off, 0u, desc->nz);
@@ -2403,11 +2437,11 @@ bm_status bm_gpu_cfd_advect_f32_encode(
             [ctx->encode_pool recycle:sc];
             return BM_ERR_METAL;
         }
-        encode_advect_sl_range(enc, ctx->cache, desc->nx, desc->ny, desc->nz,
+        encode_advect_sl_range(enc, lazy_cache_get(ctx), desc->nx, desc->ny, desc->nz,
                                desc->channels, dt_over_h, desc->bc, phi_in,
                                phi_in_off, u_b, u_off, sc->_priv[CFD_SC_PRIV_A],
                                0u, 0u, desc->nz);
-        encode_advect_mc_range(enc, ctx->cache, desc->nx, desc->ny, desc->nz,
+        encode_advect_mc_range(enc, lazy_cache_get(ctx), desc->nx, desc->ny, desc->nz,
                                desc->channels, dt_over_h, desc->bc, phi_in,
                                phi_in_off, sc->_priv[CFD_SC_PRIV_A], 0u, u_b,
                                u_off, phi_out, phi_out_off, 0u, desc->nz);
@@ -2425,6 +2459,7 @@ bm_status bm_gpu_cfd_poisson_mg_f32_encode(bm_gpu_cfd *ctx, void *cb_ptr,
                                            void *rhs_ptr, size_t rhs_off,
                                            void *p_io_ptr, size_t p_io_off)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     if (ctx == NULL || cb_ptr == NULL) {
         return BM_ERR_ARG;
     }
@@ -2446,13 +2481,13 @@ bm_status bm_gpu_cfd_poisson_mg_f32_encode(bm_gpu_cfd *ctx, void *cb_ptr,
         mg_gpu_layout L;
         build_mg_layout(desc->nx, desc->ny, desc->nz, desc->h, &L);
         const uint32_t bot = L.n_levels - 1u;
-        if (check_pso_tg(ctx->cache->mg_rbgs, 1u) != BM_OK ||
-            check_pso_tg(ctx->cache->mg_resid, 1u) != BM_OK ||
-            check_pso_tg(ctx->cache->mg_restrict_27, 1u) != BM_OK ||
-            check_pso_tg(ctx->cache->mg_prolong_add, 1u) != BM_OK ||
-            check_pso_tg(ctx->cache->cfd_zero_f32, 1u) != BM_OK ||
+        if (check_pso_tg(lazy_cache_get(ctx)->mg_rbgs, 1u) != BM_OK ||
+            check_pso_tg(lazy_cache_get(ctx)->mg_resid, 1u) != BM_OK ||
+            check_pso_tg(lazy_cache_get(ctx)->mg_restrict_27, 1u) != BM_OK ||
+            check_pso_tg(lazy_cache_get(ctx)->mg_prolong_add, 1u) != BM_OK ||
+            check_pso_tg(lazy_cache_get(ctx)->cfd_zero_f32, 1u) != BM_OK ||
             (L.cells[bot] <= CFD_COARSE_TG_MAX_CELLS &&
-             check_pso_tg(ctx->cache->mg_coarse_rbgs_tg,
+             check_pso_tg(lazy_cache_get(ctx)->mg_coarse_rbgs_tg,
                           CFD_COARSE_TG_THREADS) != BM_OK)) {
             return BM_ERR_UNSUPPORTED;
         }
@@ -2474,7 +2509,7 @@ bm_status bm_gpu_cfd_poisson_mg_f32_encode(bm_gpu_cfd *ctx, void *cb_ptr,
             }
             return BM_ERR_METAL;
         }
-        encode_poisson_mg_core(enc, ctx->cache, desc, &L, rhs_b, rhs_off, p_b,
+        encode_poisson_mg_core(enc, lazy_cache_get(ctx), desc, &L, rhs_b, rhs_off, p_b,
                                p_io_off,
                                sc != nil ? sc->_priv[CFD_SC_PRIV_B] : nil);
         [enc endEncoding];
@@ -2494,6 +2529,7 @@ bm_status bm_gpu_cfd_divergence_f32_encode(bm_gpu_cfd *ctx, void *cb_ptr,
                                            void *div_out_ptr,
                                            size_t div_out_off)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     if (ctx == NULL || cb_ptr == NULL) {
         return BM_ERR_ARG;
     }
@@ -2513,14 +2549,14 @@ bm_status bm_gpu_cfd_divergence_f32_encode(bm_gpu_cfd *ctx, void *cb_ptr,
             bufs_overlap(div_out, div_out_off, d_bytes, u_b, u_off, u_bytes)) {
             return BM_ERR_ARG;
         }
-        if (check_pso_tg(ctx->cache->cfd_divergence, 1u) != BM_OK) {
+        if (check_pso_tg(lazy_cache_get(ctx)->cfd_divergence, 1u) != BM_OK) {
             return BM_ERR_UNSUPPORTED;
         }
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
         if (enc == nil) {
             return BM_ERR_METAL;
         }
-        encode_div_range(enc, ctx->cache, desc, u_b, u_off, div_out,
+        encode_div_range(enc, lazy_cache_get(ctx), desc, u_b, u_off, div_out,
                          div_out_off, 0u, desc->nz);
         [enc endEncoding];
         return BM_OK;
@@ -2533,6 +2569,7 @@ bm_status bm_gpu_cfd_project_f32_encode(bm_gpu_cfd *ctx, void *cb_ptr,
                                         void *p_ptr, size_t p_off,
                                         void *u_out_ptr, size_t u_out_off)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     if (ctx == NULL || cb_ptr == NULL) {
         return BM_ERR_ARG;
     }
@@ -2556,14 +2593,14 @@ bm_status bm_gpu_cfd_project_f32_encode(bm_gpu_cfd *ctx, void *cb_ptr,
             bufs_overlap(u_out, u_out_off, u_bytes, p_b, p_off, p_bytes)) {
             return BM_ERR_ARG;
         }
-        if (check_pso_tg(ctx->cache->cfd_project, 1u) != BM_OK) {
+        if (check_pso_tg(lazy_cache_get(ctx)->cfd_project, 1u) != BM_OK) {
             return BM_ERR_UNSUPPORTED;
         }
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
         if (enc == nil) {
             return BM_ERR_METAL;
         }
-        encode_project_range(enc, ctx->cache, desc, u_in, u_in_off, p_b, p_off,
+        encode_project_range(enc, lazy_cache_get(ctx), desc, u_in, u_in_off, p_b, p_off,
                              u_out, u_out_off, 0u, desc->nz);
         [enc endEncoding];
         return BM_OK;
@@ -2681,6 +2718,7 @@ bm_status bm_gpu_cfd_ns_step_f32_encode(bm_gpu_cfd *ctx, void *cb_ptr,
                                         void *u_out_ptr, size_t u_out_off,
                                         void *p_io_ptr, size_t p_io_off)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     if (ctx == NULL || cb_ptr == NULL) {
         return BM_ERR_ARG;
     }
@@ -2709,7 +2747,7 @@ bm_status bm_gpu_cfd_ns_step_f32_encode(bm_gpu_cfd *ctx, void *cb_ptr,
         if (sc == nil) {
             return BM_ERR_METAL;
         }
-        st = encode_ns_step_with_scratch(ctx->cache, ctx->dev, cb, sc, desc,
+        st = encode_ns_step_with_scratch(lazy_cache_get(ctx), ctx->dev, cb, sc, desc,
                                          u_in, u_in_off, u_out, u_out_off, p_io,
                                          p_io_off);
         if (st == BM_OK) {
@@ -2825,8 +2863,8 @@ bm_status bm_gpu_cfd_lbm_d3q19_init_f32(bm_gpu_cfd *ctx,
 
         pthread_mutex_lock(&ctx->lock);
         id<MTLComputePipelineState> pso = solid_b != nil
-                                              ? ctx->cache->lbm_init_solid
-                                              : ctx->cache->lbm_init_fluid;
+                                              ? lazy_cache_get(ctx)->lbm_init_solid
+                                              : lazy_cache_get(ctx)->lbm_init_fluid;
         if (check_pso_tg(pso, 1u) != BM_OK) {
             pthread_mutex_unlock(&ctx->lock);
             return BM_ERR_UNSUPPORTED;
@@ -2864,7 +2902,7 @@ bm_status bm_gpu_cfd_lbm_d3q19_init_f32(bm_gpu_cfd *ctx,
         }
         const uint32_t gz0 = sp.can_split ? sp.gpu_z0 : 0u;
         const uint32_t gz1 = sp.can_split ? sp.gpu_z1 : desc->nz;
-        encode_lbm_init_range(enc, ctx->cache, desc, rho_b, 0u, u_b, 0u,
+        encode_lbm_init_range(enc, lazy_cache_get(ctx), desc, rho_b, 0u, u_b, 0u,
                               solid_b, 0u, f_out, 0u, gz0, gz1);
         [enc endEncoding];
 
@@ -3016,8 +3054,8 @@ bm_status bm_gpu_cfd_lbm_d3q19_step_f32(bm_gpu_cfd *ctx,
 
         pthread_mutex_lock(&ctx->lock);
         id<MTLComputePipelineState> pso = solid_b != nil
-                                              ? ctx->cache->lbm_step_solid
-                                              : ctx->cache->lbm_step_fluid;
+                                              ? lazy_cache_get(ctx)->lbm_step_solid
+                                              : lazy_cache_get(ctx)->lbm_step_fluid;
         if (check_pso_tg(pso, 1u) != BM_OK) {
             pthread_mutex_unlock(&ctx->lock);
             return BM_ERR_UNSUPPORTED;
@@ -3035,7 +3073,7 @@ bm_status bm_gpu_cfd_lbm_d3q19_step_f32(bm_gpu_cfd *ctx,
             for (uint32_t s = 0u; s < desc->n_steps; s++) {
                 id<MTLBuffer> src = (s & 1u) == 0u ? f_a : f_b;
                 id<MTLBuffer> dst = (s & 1u) == 0u ? f_b : f_a;
-                encode_lbm_step_one(enc, ctx->cache, desc, src, 0u, dst, 0u,
+                encode_lbm_step_one(enc, lazy_cache_get(ctx), desc, src, 0u, dst, 0u,
                                     solid_b, 0u, 0u, desc->nz);
             }
             [enc endEncoding];
@@ -3082,7 +3120,7 @@ bm_status bm_gpu_cfd_lbm_d3q19_step_f32(bm_gpu_cfd *ctx,
             }
             const uint32_t gz0 = sp.can_split ? sp.gpu_z0 : 0u;
             const uint32_t gz1 = sp.can_split ? sp.gpu_z1 : desc->nz;
-            encode_lbm_step_one(enc, ctx->cache, desc, src, 0u, dst, 0u,
+            encode_lbm_step_one(enc, lazy_cache_get(ctx), desc, src, 0u, dst, 0u,
                                 solid_b, 0u, gz0, gz1);
             [enc endEncoding];
 
@@ -3233,8 +3271,8 @@ bm_status bm_gpu_cfd_lbm_d3q19_macro_f32(bm_gpu_cfd *ctx,
 
         pthread_mutex_lock(&ctx->lock);
         id<MTLComputePipelineState> pso = solid_b != nil
-                                              ? ctx->cache->lbm_macro_solid
-                                              : ctx->cache->lbm_macro_fluid;
+                                              ? lazy_cache_get(ctx)->lbm_macro_solid
+                                              : lazy_cache_get(ctx)->lbm_macro_fluid;
         if (check_pso_tg(pso, 1u) != BM_OK) {
             pthread_mutex_unlock(&ctx->lock);
             return BM_ERR_UNSUPPORTED;
@@ -3269,7 +3307,7 @@ bm_status bm_gpu_cfd_lbm_d3q19_macro_f32(bm_gpu_cfd *ctx,
         }
         const uint32_t gz0 = sp.can_split ? sp.gpu_z0 : 0u;
         const uint32_t gz1 = sp.can_split ? sp.gpu_z1 : desc->nz;
-        encode_lbm_macro_range(enc, ctx->cache, desc, f_b, 0u, solid_b, 0u,
+        encode_lbm_macro_range(enc, lazy_cache_get(ctx), desc, f_b, 0u, solid_b, 0u,
                                rho_out, 0u, u_out, 0u, gz0, gz1);
         [enc endEncoding];
 
@@ -3411,8 +3449,8 @@ bm_status bm_gpu_cfd_advect_f32(bm_gpu_cfd *ctx, const bm_cfd_advect_desc *desc,
 
         const float dt_over_h = desc->dt / desc->h;
         pthread_mutex_lock(&ctx->lock);
-        if (check_pso_tg(ctx->cache->advect_sl, 1u) != BM_OK ||
-            (is_mc && check_pso_tg(ctx->cache->advect_mc_corr, 1u) != BM_OK)) {
+        if (check_pso_tg(lazy_cache_get(ctx)->advect_sl, 1u) != BM_OK ||
+            (is_mc && check_pso_tg(lazy_cache_get(ctx)->advect_mc_corr, 1u) != BM_OK)) {
             pthread_mutex_unlock(&ctx->lock);
             return BM_ERR_UNSUPPORTED;
         }
@@ -3433,17 +3471,17 @@ bm_status bm_gpu_cfd_advect_f32(bm_gpu_cfd *ctx, const bm_cfd_advect_desc *desc,
                 return BM_ERR_METAL;
             }
             if (!is_mc) {
-                encode_advect_sl_range(enc, ctx->cache, desc->nx, desc->ny,
+                encode_advect_sl_range(enc, lazy_cache_get(ctx), desc->nx, desc->ny,
                                        desc->nz, desc->channels, dt_over_h,
                                        desc->bc, phi_in, 0u, u_b, 0u, phi_out,
                                        0u, 0u, desc->nz);
             } else {
                 id<MTLBuffer> hat = ctx->sync_scratch->_priv[CFD_SC_PRIV_A];
-                encode_advect_sl_range(enc, ctx->cache, desc->nx, desc->ny,
+                encode_advect_sl_range(enc, lazy_cache_get(ctx), desc->nx, desc->ny,
                                        desc->nz, desc->channels, dt_over_h,
                                        desc->bc, phi_in, 0u, u_b, 0u, hat, 0u,
                                        0u, desc->nz);
-                encode_advect_mc_range(enc, ctx->cache, desc->nx, desc->ny,
+                encode_advect_mc_range(enc, lazy_cache_get(ctx), desc->nx, desc->ny,
                                        desc->nz, desc->channels, dt_over_h,
                                        desc->bc, phi_in, 0u, hat, 0u, u_b, 0u,
                                        phi_out, 0u, 0u, desc->nz);
@@ -3506,17 +3544,17 @@ bm_status bm_gpu_cfd_advect_f32(bm_gpu_cfd *ctx, const bm_cfd_advect_desc *desc,
                 return BM_ERR_METAL;
             }
             if (!is_mc) {
-                encode_advect_sl_range(enc, ctx->cache, desc->nx, desc->ny,
+                encode_advect_sl_range(enc, lazy_cache_get(ctx), desc->nx, desc->ny,
                                        desc->nz, desc->channels, dt_over_h,
                                        desc->bc, phi_in, 0u, u_b, 0u, phi_out,
                                        0u, 0u, desc->nz);
             } else {
                 id<MTLBuffer> hat = ctx->sync_scratch->_sh[CFD_SC_SH_HAT];
-                encode_advect_sl_range(enc, ctx->cache, desc->nx, desc->ny,
+                encode_advect_sl_range(enc, lazy_cache_get(ctx), desc->nx, desc->ny,
                                        desc->nz, desc->channels, dt_over_h,
                                        desc->bc, phi_in, 0u, u_b, 0u, hat, 0u,
                                        0u, desc->nz);
-                encode_advect_mc_range(enc, ctx->cache, desc->nx, desc->ny,
+                encode_advect_mc_range(enc, lazy_cache_get(ctx), desc->nx, desc->ny,
                                        desc->nz, desc->channels, dt_over_h,
                                        desc->bc, phi_in, 0u, hat, 0u, u_b, 0u,
                                        phi_out, 0u, 0u, desc->nz);
@@ -3555,7 +3593,7 @@ bm_status bm_gpu_cfd_advect_f32(bm_gpu_cfd *ctx, const bm_cfd_advect_desc *desc,
                     pthread_mutex_unlock(&ctx->lock);
                     return BM_ERR_METAL;
                 }
-                encode_advect_sl_range(enc, ctx->cache, desc->nx, desc->ny,
+                encode_advect_sl_range(enc, lazy_cache_get(ctx), desc->nx, desc->ny,
                                        desc->nz, desc->channels, dt_over_h,
                                        desc->bc, phi_in, 0u, u_b, 0u, p1_dst,
                                        0u, 0u, desc->nz);
@@ -3574,7 +3612,7 @@ bm_status bm_gpu_cfd_advect_f32(bm_gpu_cfd *ctx, const bm_cfd_advect_desc *desc,
                     pthread_mutex_unlock(&ctx->lock);
                     return BM_ERR_METAL;
                 }
-                encode_advect_sl_range(enc, ctx->cache, desc->nx, desc->ny,
+                encode_advect_sl_range(enc, lazy_cache_get(ctx), desc->nx, desc->ny,
                                        desc->nz, desc->channels, dt_over_h,
                                        desc->bc, phi_in, 0u, u_b, 0u, p1_dst,
                                        0u, sp1.gpu_z0, sp1.gpu_z1);
@@ -3667,7 +3705,7 @@ bm_status bm_gpu_cfd_advect_f32(bm_gpu_cfd *ctx, const bm_cfd_advect_desc *desc,
                     pthread_mutex_unlock(&ctx->lock);
                     return BM_ERR_METAL;
                 }
-                encode_advect_mc_range(enc, ctx->cache, desc->nx, desc->ny,
+                encode_advect_mc_range(enc, lazy_cache_get(ctx), desc->nx, desc->ny,
                                        desc->nz, desc->channels, dt_over_h,
                                        desc->bc, phi_in, 0u, p1_dst, 0u, u_b,
                                        0u, phi_out, 0u, 0u, desc->nz);
@@ -3686,7 +3724,7 @@ bm_status bm_gpu_cfd_advect_f32(bm_gpu_cfd *ctx, const bm_cfd_advect_desc *desc,
                     pthread_mutex_unlock(&ctx->lock);
                     return BM_ERR_METAL;
                 }
-                encode_advect_mc_range(enc, ctx->cache, desc->nx, desc->ny,
+                encode_advect_mc_range(enc, lazy_cache_get(ctx), desc->nx, desc->ny,
                                        desc->nz, desc->channels, dt_over_h,
                                        desc->bc, phi_in, 0u, p1_dst, 0u, u_b,
                                        0u, phi_out, 0u, sp2.gpu_z0, sp2.gpu_z1);
@@ -3817,13 +3855,13 @@ bm_status bm_gpu_cfd_poisson_mg_f32(bm_gpu_cfd *ctx,
         build_mg_layout(desc->nx, desc->ny, desc->nz, desc->h, &L);
         const uint32_t bot = L.n_levels - 1u;
         pthread_mutex_lock(&ctx->lock);
-        if (check_pso_tg(ctx->cache->mg_rbgs, 1u) != BM_OK ||
-            check_pso_tg(ctx->cache->mg_resid, 1u) != BM_OK ||
-            check_pso_tg(ctx->cache->mg_restrict_27, 1u) != BM_OK ||
-            check_pso_tg(ctx->cache->mg_prolong_add, 1u) != BM_OK ||
-            check_pso_tg(ctx->cache->cfd_zero_f32, 1u) != BM_OK ||
+        if (check_pso_tg(lazy_cache_get(ctx)->mg_rbgs, 1u) != BM_OK ||
+            check_pso_tg(lazy_cache_get(ctx)->mg_resid, 1u) != BM_OK ||
+            check_pso_tg(lazy_cache_get(ctx)->mg_restrict_27, 1u) != BM_OK ||
+            check_pso_tg(lazy_cache_get(ctx)->mg_prolong_add, 1u) != BM_OK ||
+            check_pso_tg(lazy_cache_get(ctx)->cfd_zero_f32, 1u) != BM_OK ||
             (L.cells[bot] <= CFD_COARSE_TG_MAX_CELLS &&
-             check_pso_tg(ctx->cache->mg_coarse_rbgs_tg,
+             check_pso_tg(lazy_cache_get(ctx)->mg_coarse_rbgs_tg,
                           CFD_COARSE_TG_THREADS) != BM_OK)) {
             pthread_mutex_unlock(&ctx->lock);
             return BM_ERR_UNSUPPORTED;
@@ -3842,7 +3880,7 @@ bm_status bm_gpu_cfd_poisson_mg_f32(bm_gpu_cfd *ctx,
             return BM_ERR_METAL;
         }
         encode_poisson_mg_core(
-            enc, ctx->cache, desc, &L, rhs_b, 0u, p_b, 0u,
+            enc, lazy_cache_get(ctx), desc, &L, rhs_b, 0u, p_b, 0u,
             L.total_bytes > 0u ? ctx->sync_scratch->_priv[CFD_SC_PRIV_B] : nil);
         [enc endEncoding];
         double gpu_ns = 0.0;
@@ -3903,7 +3941,7 @@ bm_status bm_gpu_cfd_divergence_f32(bm_gpu_cfd *ctx,
         }
 
         pthread_mutex_lock(&ctx->lock);
-        if (check_pso_tg(ctx->cache->cfd_divergence, 1u) != BM_OK) {
+        if (check_pso_tg(lazy_cache_get(ctx)->cfd_divergence, 1u) != BM_OK) {
             pthread_mutex_unlock(&ctx->lock);
             return BM_ERR_UNSUPPORTED;
         }
@@ -3936,7 +3974,7 @@ bm_status bm_gpu_cfd_divergence_f32(bm_gpu_cfd *ctx,
         }
         const uint32_t gz0 = sp.can_split ? sp.gpu_z0 : 0u;
         const uint32_t gz1 = sp.can_split ? sp.gpu_z1 : desc->nz;
-        encode_div_range(enc, ctx->cache, desc, u_b, 0u, div_out, 0u, gz0, gz1);
+        encode_div_range(enc, lazy_cache_get(ctx), desc, u_b, 0u, div_out, 0u, gz0, gz1);
         [enc endEncoding];
 
         double gpu_ns = 0.0;
@@ -4055,7 +4093,7 @@ bm_status bm_gpu_cfd_project_f32(bm_gpu_cfd *ctx, const bm_cfd_proj_desc *desc,
         }
 
         pthread_mutex_lock(&ctx->lock);
-        if (check_pso_tg(ctx->cache->cfd_project, 1u) != BM_OK) {
+        if (check_pso_tg(lazy_cache_get(ctx)->cfd_project, 1u) != BM_OK) {
             pthread_mutex_unlock(&ctx->lock);
             return BM_ERR_UNSUPPORTED;
         }
@@ -4088,7 +4126,7 @@ bm_status bm_gpu_cfd_project_f32(bm_gpu_cfd *ctx, const bm_cfd_proj_desc *desc,
         }
         const uint32_t gz0 = sp.can_split ? sp.gpu_z0 : 0u;
         const uint32_t gz1 = sp.can_split ? sp.gpu_z1 : desc->nz;
-        encode_project_range(enc, ctx->cache, desc, u_in, 0u, p_b, 0u, u_out,
+        encode_project_range(enc, lazy_cache_get(ctx), desc, u_in, 0u, p_b, 0u, u_out,
                              0u, gz0, gz1);
         [enc endEncoding];
 
@@ -4231,7 +4269,7 @@ bm_status bm_gpu_cfd_ns_step_f32(bm_gpu_cfd *ctx, const bm_cfd_ns_desc *desc,
             pthread_mutex_unlock(&ctx->lock);
             return BM_ERR_METAL;
         }
-        st = encode_ns_step_with_scratch(ctx->cache, ctx->dev, cb,
+        st = encode_ns_step_with_scratch(lazy_cache_get(ctx), ctx->dev, cb,
                                          ctx->sync_scratch, desc, u_in, 0u,
                                          u_out, 0u, p_io, 0u);
         if (st != BM_OK) {

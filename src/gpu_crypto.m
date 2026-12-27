@@ -2764,6 +2764,32 @@ struct bm_gpu_crypto {
     pthread_mutex_t lock;
 };
 
+static pthread_mutex_t g_crypto_build_lock = PTHREAD_MUTEX_INITIALIZER;
+
+// The per-device pipeline cache is built by the first encode that needs it, so
+// a context created for the CPU path never compiles shaders it will not use.
+// The device-keyed lookup stays the single source of truth. Once the cache
+// exists the read is one acquire load; the lock is only taken to build it.
+static crypto_gpu_cache *lazy_cache_build(bm_gpu_crypto *c, char *msg, size_t msg_sz)
+{
+    if (c == NULL) return NULL;
+    crypto_gpu_cache *have = __atomic_load_n(&c->cache, __ATOMIC_ACQUIRE);
+    if (have != NULL) return have;
+    pthread_mutex_lock(&g_crypto_build_lock);
+    if (c->cache == NULL) {
+        crypto_gpu_cache *built = get_crypto_gpu_cache(c->dev, msg, msg_sz);
+        if (built != NULL) __atomic_store_n(&c->cache, built, __ATOMIC_RELEASE);
+    }
+    crypto_gpu_cache *out = __atomic_load_n(&c->cache, __ATOMIC_ACQUIRE);
+    pthread_mutex_unlock(&g_crypto_build_lock);
+    return out;
+}
+
+static crypto_gpu_cache *lazy_cache_get(const bm_gpu_crypto *ctx_in)
+{
+    return lazy_cache_build((bm_gpu_crypto *)ctx_in, NULL, 0u);
+}
+
 static bm_status wait_event_spin(bm_gpu_crypto *eng, uint64_t sig)
 {
     const uint64_t deadline = bm_cpu_now_ns() + CRYPTO_GPU_SPIN_TIMEOUT_NS;
@@ -3074,10 +3100,6 @@ bm_status bm_gpu_crypto_create(void *device, void *queue, bm_crypto_mode mode,
             return BM_ERR_METAL;
         }
     }
-    crypto_gpu_cache *cache = get_crypto_gpu_cache(dev, message, message_size);
-    if (cache == NULL) {
-        return BM_ERR_METAL;
-    }
     id<MTLSharedEvent> ev = [dev newSharedEvent];
     BmCryptoScratch *sc = [[BmCryptoScratch alloc] init];
     BmCryptoScratchPool *pool = [[BmCryptoScratchPool alloc] init];
@@ -3094,11 +3116,19 @@ bm_status bm_gpu_crypto_create(void *device, void *queue, bm_crypto_mode mode,
     eng->dev = dev;
     eng->queue = q;
     eng->event = ev;
-    eng->cache = cache;
     eng->sync_scratch = sc;
     eng->encode_pool = pool;
     pthread_mutex_init(&eng->tw_lock, NULL);
     pthread_mutex_init(&eng->lock, NULL);
+    // A GPU or HETERO context encodes on its first call, so its cache is built
+    // here and a shader that will not compile is reported from create with the
+    // caller's message, as before. CPU and AUTO may never encode, so they build
+    // it on the first encode that needs it.
+    if (mode != BM_CRYPTO_CPU && mode != BM_CRYPTO_AUTO &&
+        lazy_cache_build(eng, message, message_size) == NULL) {
+        bm_gpu_crypto_free(eng);
+        return BM_ERR_METAL;
+    }
     *out = eng;
     return BM_OK;
 }
@@ -3152,6 +3182,7 @@ static bm_status encode_aes256_ctr_core(bm_gpu_crypto *ctx,
                                         size_t n_bytes, int gcm_mode,
                                         id<MTLBuffer> valid_b, size_t valid_off)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     if (n_bytes == 0u) {
         return BM_OK;
     }
@@ -3159,7 +3190,7 @@ static bm_status encode_aes256_ctr_core(bm_gpu_crypto *ctx,
     if (n_blks > (uint64_t)UINT32_MAX) {
         return BM_ERR_RANGE;
     }
-    id<MTLComputePipelineState> pso = ctx->cache->aes256_ctr;
+    id<MTLComputePipelineState> pso = lazy_cache_get(ctx)->aes256_ctr;
     if (!pso_supports_tg(pso, 128u)) {
         return BM_ERR_UNSUPPORTED;
     }
@@ -3184,10 +3215,10 @@ static bm_status encode_aes256_ctr_core(bm_gpu_crypto *ctx,
     [enc setComputePipelineState:pso];
     [enc setBuffer:in_b offset:in_off atIndex:0];
     [enc setBuffer:out_b offset:out_off atIndex:1];
-    [enc setBuffer:ctx->cache->aes_te0_buf offset:0 atIndex:2];
-    [enc setBuffer:ctx->cache->aes_sbox_buf offset:0 atIndex:3];
+    [enc setBuffer:lazy_cache_get(ctx)->aes_te0_buf offset:0 atIndex:2];
+    [enc setBuffer:lazy_cache_get(ctx)->aes_sbox_buf offset:0 atIndex:3];
     [enc setBytes:&p length:sizeof p atIndex:4];
-    [enc setBuffer:(valid_b != nil ? valid_b : ctx->cache->aes_te0_buf)
+    [enc setBuffer:(valid_b != nil ? valid_b : lazy_cache_get(ctx)->aes_te0_buf)
             offset:(valid_b != nil ? valid_off : 0u)
            atIndex:5];
     const NSUInteger ntg = (NSUInteger)((n_blks + 127ull) >> 7);
@@ -3205,11 +3236,12 @@ static bm_status encode_aes256_gcm_core(
     size_t tag_in_off, id<MTLBuffer> tag_out_b, size_t tag_out_off,
     id<MTLBuffer> valid_b, size_t valid_off, int is_dec, int raw_hash)
 {
-    id<MTLComputePipelineState> p_part = ctx->cache->aes256_gcm_part;
-    id<MTLComputePipelineState> p_fin = ctx->cache->aes256_gcm_final;
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
+    id<MTLComputePipelineState> p_part = lazy_cache_get(ctx)->aes256_gcm_part;
+    id<MTLComputePipelineState> p_fin = lazy_cache_get(ctx)->aes256_gcm_final;
     if (!pso_supports_tg(p_part, 128u) || !pso_supports_tg(p_fin, 64u) ||
         (is_dec && !raw_hash && n_bytes > 0u &&
-         !pso_supports_tg(ctx->cache->aes256_ctr, 128u))) {
+         !pso_supports_tg(lazy_cache_get(ctx)->aes256_ctr, 128u))) {
         return BM_ERR_UNSUPPORTED;
     }
     const uint64_t full_blks = (uint64_t)n_bytes >> 4;
@@ -3290,10 +3322,10 @@ static bm_status encode_aes256_gcm_core(
         [enc setBuffer:(is_dec ? sc->_priv[CSC_PRIV_C] : out_b)
                 offset:(is_dec ? 0u : out_off)
                atIndex:1];
-        [enc setBuffer:ctx->cache->aes_te0_buf offset:0 atIndex:2];
-        [enc setBuffer:ctx->cache->aes_sbox_buf offset:0 atIndex:3];
+        [enc setBuffer:lazy_cache_get(ctx)->aes_te0_buf offset:0 atIndex:2];
+        [enc setBuffer:lazy_cache_get(ctx)->aes_sbox_buf offset:0 atIndex:3];
         [enc setBuffer:sc->_sh[CSC_SH_TAB1] offset:0 atIndex:4];
-        [enc setBuffer:ctx->cache->ghash_rtab_buf offset:0 atIndex:5];
+        [enc setBuffer:lazy_cache_get(ctx)->ghash_rtab_buf offset:0 atIndex:5];
         [enc setBuffer:sc->_sh[CSC_SH_TAB3] offset:0 atIndex:6];
         [enc setBuffer:sc->_priv[CSC_PRIV_A] offset:0 atIndex:7];
         [enc setBuffer:sc->_priv[CSC_PRIV_B] offset:0 atIndex:8];
@@ -3326,7 +3358,7 @@ static bm_status encode_aes256_gcm_core(
     [enc2 setBuffer:sc->_priv[CSC_PRIV_A] offset:0 atIndex:1];
     [enc2 setBuffer:sc->_priv[CSC_PRIV_B] offset:0 atIndex:2];
     [enc2 setBuffer:sc->_sh[CSC_SH_TAB2] offset:0 atIndex:3];
-    [enc2 setBuffer:ctx->cache->ghash_rtab_buf offset:0 atIndex:4];
+    [enc2 setBuffer:lazy_cache_get(ctx)->ghash_rtab_buf offset:0 atIndex:4];
     [enc2 setBuffer:(tag_in_b != nil ? tag_in_b : sc->_priv[CSC_PRIV_C])
              offset:(tag_in_b != nil ? tag_in_off : 0u)
             atIndex:5];
@@ -3361,6 +3393,7 @@ static bm_status encode_chacha20_core(bm_gpu_crypto *ctx,
                                       size_t n_bytes, id<MTLBuffer> valid_b,
                                       size_t valid_off)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     if (n_bytes == 0u) {
         return BM_OK;
     }
@@ -3368,7 +3401,7 @@ static bm_status encode_chacha20_core(bm_gpu_crypto *ctx,
     if (n_blks > (uint64_t)UINT32_MAX) {
         return BM_ERR_RANGE;
     }
-    id<MTLComputePipelineState> pso = ctx->cache->chacha20;
+    id<MTLComputePipelineState> pso = lazy_cache_get(ctx)->chacha20;
     if (!pso_supports_tg(pso, 128u)) {
         return BM_ERR_UNSUPPORTED;
     }
@@ -3393,7 +3426,7 @@ static bm_status encode_chacha20_core(bm_gpu_crypto *ctx,
     [enc setBuffer:in_b offset:in_off atIndex:0];
     [enc setBuffer:out_b offset:out_off atIndex:1];
     [enc setBytes:&p length:sizeof p atIndex:2];
-    [enc setBuffer:(valid_b != nil ? valid_b : ctx->cache->aes_te0_buf)
+    [enc setBuffer:(valid_b != nil ? valid_b : lazy_cache_get(ctx)->aes_te0_buf)
             offset:(valid_b != nil ? valid_off : 0u)
            atIndex:3];
     const NSUInteger ntg = (NSUInteger)((n_blks + 127ull) >> 7);
@@ -3411,11 +3444,12 @@ static bm_status encode_chacha_poly_core(
     size_t tag_in_off, id<MTLBuffer> tag_out_b, size_t tag_out_off,
     id<MTLBuffer> valid_b, size_t valid_off, int is_dec, int raw_hash)
 {
-    id<MTLComputePipelineState> p_part = ctx->cache->chacha20_poly_part;
-    id<MTLComputePipelineState> p_fin = ctx->cache->poly1305_final;
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
+    id<MTLComputePipelineState> p_part = lazy_cache_get(ctx)->chacha20_poly_part;
+    id<MTLComputePipelineState> p_fin = lazy_cache_get(ctx)->poly1305_final;
     if (!pso_supports_tg(p_part, 128u) || !pso_supports_tg(p_fin, 1u) ||
         (is_dec && !raw_hash && n_bytes > 0u &&
-         !pso_supports_tg(ctx->cache->chacha20, 128u))) {
+         !pso_supports_tg(lazy_cache_get(ctx)->chacha20, 128u))) {
         return BM_ERR_UNSUPPORTED;
     }
     const uint64_t full_cc = (uint64_t)n_bytes >> 6;
@@ -3826,6 +3860,7 @@ static bm_status encode_sha256_batch_core(bm_gpu_crypto *ctx,
                                           uint64_t batch, size_t msg_bytes,
                                           id<MTLBuffer> dig_b, size_t dig_off)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     if (batch == 0ull) {
         return BM_OK;
     }
@@ -3833,7 +3868,7 @@ static bm_status encode_sha256_batch_core(bm_gpu_crypto *ctx,
         (msg_bytes > 0u && msg_bytes <= 256u && (msg_bytes & 3u) == 0u &&
          (msgs_off & 3u) == 0u && (dig_off & 3u) == 0u);
     id<MTLComputePipelineState> pso =
-        fast_ok ? ctx->cache->sha256_batch_fast : ctx->cache->sha256_batch_gen;
+        fast_ok ? lazy_cache_get(ctx)->sha256_batch_fast : lazy_cache_get(ctx)->sha256_batch_gen;
     const uint32_t tg_want = fast_ok ? 64u : 128u;
     if (!pso_supports_tg(pso, tg_want)) {
         return BM_ERR_UNSUPPORTED;
@@ -3853,7 +3888,7 @@ static bm_status encode_sha256_batch_core(bm_gpu_crypto *ctx,
         return BM_ERR_METAL;
     }
     [enc setComputePipelineState:pso];
-    [enc setBuffer:(msgs_b != nil ? msgs_b : ctx->cache->aes_te0_buf)
+    [enc setBuffer:(msgs_b != nil ? msgs_b : lazy_cache_get(ctx)->aes_te0_buf)
             offset:(msgs_b != nil ? msgs_off : 0u)
            atIndex:0];
     [enc setBuffer:dig_b offset:dig_off atIndex:1];
@@ -3918,6 +3953,7 @@ static bm_status encode_merkle_core(bm_gpu_crypto *ctx, id<MTLCommandBuffer> cb,
                                     id<MTLBuffer> sub_roots_b,
                                     size_t sub_roots_off, int sub_only)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     const int fast_128 =
         (active_leaves >= 128ull && leaf_bytes > 0u && leaf_bytes <= 128u &&
          (leaf_bytes & 3u) == 0u && (leaves_off & 3u) == 0u);
@@ -3927,9 +3963,9 @@ static bm_status encode_merkle_core(bm_gpu_crypto *ctx, id<MTLCommandBuffer> cb,
          (leaves_off & 3u) == 0u);
     const int fast_ok = fast_128 || fast_64;
     id<MTLComputePipelineState> p_leaf =
-        fast_ok ? ctx->cache->merkle_leaf_sub64_fast
-                : ctx->cache->merkle_leaf_sub128;
-    id<MTLComputePipelineState> p_lvl = ctx->cache->merkle_level_sub128;
+        fast_ok ? lazy_cache_get(ctx)->merkle_leaf_sub64_fast
+                : lazy_cache_get(ctx)->merkle_leaf_sub128;
+    id<MTLComputePipelineState> p_lvl = lazy_cache_get(ctx)->merkle_level_sub128;
     const uint32_t sub_sz =
         fast_128 ? 128u
                  : (fast_64 ? 64u
@@ -4102,10 +4138,11 @@ static bm_status encode_ntt_kyber_core(bm_gpu_crypto *ctx,
                                        id<MTLBuffer> out_b, size_t out_off,
                                        uint64_t batch, bm_crypto_ntt_dir dir)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     if (batch == 0ull) {
         return BM_OK;
     }
-    id<MTLComputePipelineState> pso = ctx->cache->kyber_ntt;
+    id<MTLComputePipelineState> pso = lazy_cache_get(ctx)->kyber_ntt;
     if (!pso_supports_tg(pso, 256u)) {
         return BM_ERR_UNSUPPORTED;
     }
@@ -4121,7 +4158,7 @@ static bm_status encode_ntt_kyber_core(bm_gpu_crypto *ctx,
     [enc setComputePipelineState:pso];
     [enc setBuffer:in_b offset:in_off atIndex:0];
     [enc setBuffer:out_b offset:out_off atIndex:1];
-    [enc setBuffer:ctx->cache->kyber_zetas_buf offset:0 atIndex:2];
+    [enc setBuffer:lazy_cache_get(ctx)->kyber_zetas_buf offset:0 atIndex:2];
     [enc setBytes:&p length:sizeof p atIndex:3];
     [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)ntg, 1, 1)
         threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
@@ -4167,10 +4204,11 @@ static bm_status encode_ntt_kyber_basemul_core(bm_gpu_crypto *ctx,
                                                id<MTLBuffer> out_b,
                                                size_t out_off, uint64_t batch)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     if (batch == 0ull) {
         return BM_OK;
     }
-    id<MTLComputePipelineState> pso = ctx->cache->kyber_basemul;
+    id<MTLComputePipelineState> pso = lazy_cache_get(ctx)->kyber_basemul;
     if (!pso_supports_tg(pso, 128u)) {
         return BM_ERR_UNSUPPORTED;
     }
@@ -4186,7 +4224,7 @@ static bm_status encode_ntt_kyber_basemul_core(bm_gpu_crypto *ctx,
     [enc setBuffer:a_b offset:a_off atIndex:0];
     [enc setBuffer:b_b offset:b_off atIndex:1];
     [enc setBuffer:out_b offset:out_off atIndex:2];
-    [enc setBuffer:ctx->cache->kyber_gammas_buf offset:0 atIndex:3];
+    [enc setBuffer:lazy_cache_get(ctx)->kyber_gammas_buf offset:0 atIndex:3];
     [enc setBytes:&p length:sizeof p atIndex:4];
     [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)batch, 1, 1)
         threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
@@ -4238,6 +4276,7 @@ static bm_status encode_ntt_u32_core(bm_gpu_crypto *ctx,
                                      id<MTLBuffer> out_b, size_t out_off,
                                      uint64_t batch, bm_crypto_ntt_dir dir)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     if (batch == 0ull) {
         return BM_OK;
     }
@@ -4246,24 +4285,24 @@ static bm_status encode_ntt_u32_core(bm_gpu_crypto *ctx,
     uint64_t ntg = batch;
     switch (desc->n) {
     case 256u:
-        pso = ctx->cache->ntt_u32_256;
+        pso = lazy_cache_get(ctx)->ntt_u32_256;
         tg_sz = 256u;
         ntg = (batch + 7ull) >> 3;
         break;
     case 512u:
-        pso = ctx->cache->ntt_u32_512;
+        pso = lazy_cache_get(ctx)->ntt_u32_512;
         tg_sz = 128u;
         break;
     case 1024u:
-        pso = ctx->cache->ntt_u32_1024;
+        pso = lazy_cache_get(ctx)->ntt_u32_1024;
         tg_sz = 256u;
         break;
     case 2048u:
-        pso = ctx->cache->ntt_u32_2048;
+        pso = lazy_cache_get(ctx)->ntt_u32_2048;
         tg_sz = 256u;
         break;
     case 4096u:
-        pso = ctx->cache->ntt_u32_4096;
+        pso = lazy_cache_get(ctx)->ntt_u32_4096;
         tg_sz = 256u;
         break;
     default:
@@ -4361,10 +4400,11 @@ static bm_status encode_ntt_u32_pointmul_core(
     id<MTLBuffer> b_b, size_t b_off, id<MTLBuffer> out_b, size_t out_off,
     uint64_t batch)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     if (batch == 0ull) {
         return BM_OK;
     }
-    id<MTLComputePipelineState> pso = ctx->cache->ntt_u32_pointmul;
+    id<MTLComputePipelineState> pso = lazy_cache_get(ctx)->ntt_u32_pointmul;
     if (!pso_supports_tg(pso, 256u)) {
         return BM_ERR_UNSUPPORTED;
     }

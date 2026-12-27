@@ -3056,6 +3056,32 @@ struct bm_gpu_sar {
     pthread_mutex_t lock;
 };
 
+static pthread_mutex_t g_sar_build_lock = PTHREAD_MUTEX_INITIALIZER;
+
+// The per-device pipeline cache is built by the first encode that needs it, so
+// a context created for the CPU path never compiles shaders it will not use.
+// The device-keyed lookup stays the single source of truth. Once the cache
+// exists the read is one acquire load; the lock is only taken to build it.
+static sar_gpu_cache *lazy_cache_build(bm_gpu_sar *c, char *msg, size_t msg_sz)
+{
+    if (c == NULL) return NULL;
+    sar_gpu_cache *have = __atomic_load_n(&c->cache, __ATOMIC_ACQUIRE);
+    if (have != NULL) return have;
+    pthread_mutex_lock(&g_sar_build_lock);
+    if (c->cache == NULL) {
+        sar_gpu_cache *built = get_or_build_cache(c->dev, msg, msg_sz);
+        if (built != NULL) __atomic_store_n(&c->cache, built, __ATOMIC_RELEASE);
+    }
+    sar_gpu_cache *out = __atomic_load_n(&c->cache, __ATOMIC_ACQUIRE);
+    pthread_mutex_unlock(&g_sar_build_lock);
+    return out;
+}
+
+static sar_gpu_cache *lazy_cache_get(const bm_gpu_sar *ctx_in)
+{
+    return lazy_cache_build((bm_gpu_sar *)ctx_in, NULL, 0u);
+}
+
 static bm_status wait_event_spin(bm_gpu_sar *eng, uint64_t sig)
 {
     const uint64_t deadline = bm_cpu_now_ns() + SAR_GPU_SPIN_TIMEOUT_NS;
@@ -3281,8 +3307,6 @@ bm_status bm_gpu_sar_create(void *device, void *queue, bm_sar_mode mode,
                     "failed to create Metal shared event");
             return BM_ERR_METAL;
         }
-        sar_gpu_cache *cache = get_or_build_cache(dev, message, message_size);
-        if (cache == NULL) return BM_ERR_METAL;
         bm_gpu_sar *eng = (bm_gpu_sar *)calloc(1u, sizeof *eng);
         if (eng == NULL) {
             set_msg(message, message_size, "out of memory for bm_gpu_sar");
@@ -3292,7 +3316,6 @@ bm_status bm_gpu_sar_create(void *device, void *queue, bm_sar_mode mode,
         eng->dev = dev;
         eng->queue = q;
         eng->event = ev;
-        eng->cache = cache;
         eng->sync_scratch = [[BmSarScratch alloc] init];
         eng->encode_pool = [[BmSarScratchPool alloc] init];
         if (eng->sync_scratch == nil || eng->encode_pool == nil) {
@@ -3306,6 +3329,15 @@ bm_status bm_gpu_sar_create(void *device, void *queue, bm_sar_mode mode,
             return BM_ERR_MEMORY;
         }
         pthread_mutex_init(&eng->lock, NULL);
+    // A GPU or HETERO context encodes on its first call, so its cache is built
+    // here and a shader that will not compile is reported from create with the
+    // caller's message, as before. CPU and AUTO may never encode, so they build
+    // it on the first encode that needs it.
+    if (mode != BM_SAR_CPU && mode != BM_SAR_AUTO &&
+        lazy_cache_build(eng, message, message_size) == NULL) {
+        bm_gpu_sar_free(eng);
+        return BM_ERR_METAL;
+    }
         *out = eng;
         return BM_OK;
     }
@@ -3537,7 +3569,7 @@ static bm_status enc_range_compress_impl(
     const bm_sar_range_compress_params *params, uint32_t a_start,
     uint32_t a_count, int want_stats)
 {
-    sar_gpu_cache *c = eng->cache;
+    sar_gpu_cache *c = lazy_cache_get(eng);
     const uint32_t n_fft = rc_resolve_nfft(params);
     const uint32_t out_len = rc_resolve_outlen(params);
     const uint32_t tg = fft_tg_threads(n_fft);
@@ -3841,7 +3873,7 @@ static bm_status enc_backproject_impl(
     const bm_sar_backproject_params *params, uint32_t y_start, uint32_t y_count,
     int check_shared_inputs, int want_stats)
 {
-    sar_gpu_cache *c = eng->cache;
+    sar_gpu_cache *c = lazy_cache_get(eng);
     if (check_pso_tg(c->zero_u32, SAR_RED_TG) != BM_OK ||
         check_pso_tg(c->check_finite, SAR_RED_TG) != BM_OK ||
         check_pso_tg(c->bp_tiled, 256u) != BM_OK) {
@@ -3934,7 +3966,7 @@ static bm_status enc_omega_k_impl(bm_gpu_sar *eng, id<MTLCommandBuffer> cb,
                                   const bm_sar_omega_k_params *params,
                                   int want_stats)
 {
-    sar_gpu_cache *c = eng->cache;
+    sar_gpu_cache *c = lazy_cache_get(eng);
     const uint32_t na = params->n_az, nr = params->n_range;
     const uint32_t tr = fft_tg_threads(nr), ta = fft_tg_threads(na);
     if (check_pso_tg(c->zero_u32, SAR_RED_TG) != BM_OK ||
@@ -4103,7 +4135,7 @@ static bm_status enc_pga_impl(bm_gpu_sar *eng, id<MTLCommandBuffer> cb,
                               id<MTLBuffer> sum_b, size_t sum_off,
                               const bm_sar_pga_params *params, int want_stats)
 {
-    sar_gpu_cache *c = eng->cache;
+    sar_gpu_cache *c = lazy_cache_get(eng);
     const uint32_t na = params->n_az, nr = params->n_range;
     const uint32_t ta = fft_tg_threads(na);
     const int use_pga4 = (na <= (ta << 2u)) ? 1 : 0;
@@ -4282,7 +4314,7 @@ static bm_status enc_insar_stage2_3_impl(
     size_t sum_off, const bm_sar_insar_params *params, int zero_state,
     int want_stats)
 {
-    sar_gpu_cache *c = eng->cache;
+    sar_gpu_cache *c = lazy_cache_get(eng);
     const uint32_t ny = params->ny, nx = params->nx;
     const uint32_t n_pix = ny * nx;
     const size_t r_bytes = (size_t)n_pix * 4u;
@@ -4674,7 +4706,7 @@ static bm_status enc_insar_full_impl(
     id<MTLBuffer> interf_out_b, size_t interf_out_off, id<MTLBuffer> sum_b,
     size_t sum_off, const bm_sar_insar_params *params, int want_stats)
 {
-    sar_gpu_cache *c = eng->cache;
+    sar_gpu_cache *c = lazy_cache_get(eng);
     const uint32_t ny = params->ny, nx = params->nx;
     const size_t n_pix = (size_t)ny * (size_t)nx;
     const size_t r_bytes = n_pix * 4u, c_bytes = n_pix * 8u;
@@ -5681,8 +5713,8 @@ bm_status bm_gpu_sar_insar_unwrap_f32(bm_gpu_sar *ctx, void *s1_v, void *s2_v,
                 pthread_mutex_unlock(&ctx->lock);
                 return BM_ERR_MEMORY;
             }
-            if (check_pso_tg(ctx->cache->zero_u32, SAR_RED_TG) != BM_OK ||
-                check_pso_tg(ctx->cache->insar_stage1, 256u) != BM_OK) {
+            if (check_pso_tg(lazy_cache_get(ctx)->zero_u32, SAR_RED_TG) != BM_OK ||
+                check_pso_tg(lazy_cache_get(ctx)->insar_stage1, 256u) != BM_OK) {
                 pthread_mutex_unlock(&ctx->lock);
                 return BM_ERR_UNSUPPORTED;
             }
@@ -5705,7 +5737,7 @@ bm_status bm_gpu_sar_insar_unwrap_f32(bm_gpu_sar *ctx, void *s1_v, void *s2_v,
                 pthread_mutex_unlock(&ctx->lock);
                 return BM_ERR_METAL;
             }
-            enc_zero_state(enc1, ctx->cache, sc->_sh[SAR_SC_SH_STATE]);
+            enc_zero_state(enc1, lazy_cache_get(ctx), sc->_sh[SAR_SC_SH_STATE]);
             gpu_sar_insar_p s1p;
             memset(&s1p, 0, sizeof s1p);
             s1p.ny = ny;
@@ -5715,7 +5747,7 @@ bm_status bm_gpu_sar_insar_unwrap_f32(bm_gpu_sar *ctx, void *s1_v, void *s2_v,
             s1p.ml_ry = params->ml_ry;
             s1p.ml_rx = params->ml_rx;
             s1p.has_wrap = do_gold ? 0u : 1u;
-            [enc1 setComputePipelineState:ctx->cache->insar_stage1];
+            [enc1 setComputePipelineState:lazy_cache_get(ctx)->insar_stage1];
             [enc1 setBuffer:s1_b offset:0u atIndex:0];
             [enc1 setBuffer:s2_b offset:0u atIndex:1];
             [enc1 setBuffer:sh_i offset:0u atIndex:2];

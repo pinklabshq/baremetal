@@ -1434,6 +1434,32 @@ struct bm_gpu_ssm {
     pthread_mutex_t lock;
 };
 
+static pthread_mutex_t g_ssm_build_lock = PTHREAD_MUTEX_INITIALIZER;
+
+// The per-device pipeline cache is built by the first encode that needs it, so
+// a context created for the CPU path never compiles shaders it will not use.
+// The device-keyed lookup stays the single source of truth. Once the cache
+// exists the read is one acquire load; the lock is only taken to build it.
+static ssm_gpu_cache *lazy_cache_build(bm_gpu_ssm *c, char *msg, size_t msg_sz)
+{
+    if (c == NULL) return NULL;
+    ssm_gpu_cache *have = __atomic_load_n(&c->cache, __ATOMIC_ACQUIRE);
+    if (have != NULL) return have;
+    pthread_mutex_lock(&g_ssm_build_lock);
+    if (c->cache == NULL) {
+        ssm_gpu_cache *built = get_gpu_cache(c->dev, msg, msg_sz);
+        if (built != NULL) __atomic_store_n(&c->cache, built, __ATOMIC_RELEASE);
+    }
+    ssm_gpu_cache *out = __atomic_load_n(&c->cache, __ATOMIC_ACQUIRE);
+    pthread_mutex_unlock(&g_ssm_build_lock);
+    return out;
+}
+
+static ssm_gpu_cache *lazy_cache_get(const bm_gpu_ssm *ctx_in)
+{
+    return lazy_cache_build((bm_gpu_ssm *)ctx_in, NULL, 0u);
+}
+
 static bm_status wait_event_spin(bm_gpu_ssm *eng, uint64_t sig)
 {
     const uint64_t deadline = bm_cpu_now_ns() + SSM_GPU_SPIN_TIMEOUT_NS;
@@ -1690,8 +1716,9 @@ static bm_status encode_ssd_range(
     id<MTLBuffer> sib, size_t si_off, id<MTLBuffer> yb, size_t y_off,
     id<MTLBuffer> sob, size_t so_off)
 {
+    if (eng != NULL && lazy_cache_get(eng) == NULL) return BM_ERR_METAL;
     const ssm_dtype_psos *ps =
-        &eng->cache->pso[desc->dtype == BM_SSM_F16 ? 1 : 0];
+        &lazy_cache_get(eng)->pso[desc->dtype == BM_SSM_F16 ? 1 : 0];
     const uint32_t Q = choose_gpu_chunk_size(desc);
     const uint32_t K = (desc->seq_len + Q - 1u) / Q;
     const uint32_t Hg = desc->nheads / desc->ngroups;
@@ -1900,8 +1927,9 @@ static bm_status encode_step_range(
     id<MTLBuffer> zb, size_t z_off, id<MTLBuffer> sib, size_t si_off,
     id<MTLBuffer> yb, size_t y_off, id<MTLBuffer> sob, size_t so_off)
 {
+    if (eng != NULL && lazy_cache_get(eng) == NULL) return BM_ERR_METAL;
     const ssm_dtype_psos *ps =
-        &eng->cache->pso[desc->dtype == BM_SSM_F16 ? 1 : 0];
+        &lazy_cache_get(eng)->pso[desc->dtype == BM_SSM_F16 ? 1 : 0];
     uint32_t opt_mask = 0u;
     if (db != nil) opt_mask |= SSM_OPT_D;
     if (dtbb != nil) opt_mask |= SSM_OPT_DT_BIAS;
@@ -2010,8 +2038,9 @@ static bm_status encode_conv1d_impl(
     id<MTLBuffer> sib, size_t si_off, id<MTLBuffer> yb, size_t y_off,
     id<MTLBuffer> sob, size_t so_off, int is_step)
 {
+    if (eng != NULL && lazy_cache_get(eng) == NULL) return BM_ERR_METAL;
     const ssm_dtype_psos *ps =
-        &eng->cache->pso[desc->dtype == BM_SSM_F16 ? 1 : 0];
+        &lazy_cache_get(eng)->pso[desc->dtype == BM_SSM_F16 ? 1 : 0];
     uint32_t opt_mask = 0u;
     if (bb != nil) opt_mask |= SSM_CONV_OPT_BIAS;
     if (sib != nil) opt_mask |= SSM_CONV_OPT_STATE_IN;
@@ -2175,10 +2204,6 @@ bm_status bm_gpu_ssm_create(void *device, void *queue, bm_ssm_mode mode,
             return BM_ERR_ARG;
         }
 
-        ssm_gpu_cache *cache = get_gpu_cache(dev, message, message_size);
-        if (cache == NULL) {
-            return BM_ERR_METAL;
-        }
 
         bm_gpu_ssm *eng = calloc(1u, sizeof *eng);
         if (eng == NULL) {
@@ -2189,7 +2214,6 @@ bm_status bm_gpu_ssm_create(void *device, void *queue, bm_ssm_mode mode,
         eng->mode = mode;
         eng->dev = dev;
         eng->queue = q;
-        eng->cache = cache;
         eng->event = [dev newSharedEvent];
         eng->dummy_buf = [dev newBufferWithLength:64u
                                           options:MTLResourceStorageModePrivate];
@@ -2204,6 +2228,15 @@ bm_status bm_gpu_ssm_create(void *device, void *queue, bm_ssm_mode mode,
             return BM_ERR_METAL;
         }
 
+    // A GPU or HETERO context encodes on its first call, so its cache is built
+    // here and a shader that will not compile is reported from create with the
+    // caller's message, as before. CPU and AUTO may never encode, so they build
+    // it on the first encode that needs it.
+    if (mode != BM_SSM_CPU && mode != BM_SSM_AUTO &&
+        lazy_cache_build(eng, message, message_size) == NULL) {
+        bm_gpu_ssm_free(eng);
+        return BM_ERR_METAL;
+    }
         *out = eng;
         return BM_OK;
     }

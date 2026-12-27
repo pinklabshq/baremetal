@@ -2965,6 +2965,32 @@ struct bm_gpu_semi {
     uint32_t next_evict[SEMIOP_COUNT];
 };
 
+static pthread_mutex_t g_semi_build_lock = PTHREAD_MUTEX_INITIALIZER;
+
+// The per-device pipeline cache is built by the first encode that needs it, so
+// a context created for the CPU path never compiles shaders it will not use.
+// The device-keyed lookup stays the single source of truth. Once the cache
+// exists the read is one acquire load; the lock is only taken to build it.
+static semi_gpu_cache *lazy_cache_build(bm_gpu_semi *c, char *msg, size_t msg_sz)
+{
+    if (c == NULL) return NULL;
+    semi_gpu_cache *have = __atomic_load_n(&c->cache, __ATOMIC_ACQUIRE);
+    if (have != NULL) return have;
+    pthread_mutex_lock(&g_semi_build_lock);
+    if (c->cache == NULL) {
+        semi_gpu_cache *built = get_semi_gpu_cache(c->dev, msg, msg_sz);
+        if (built != NULL) __atomic_store_n(&c->cache, built, __ATOMIC_RELEASE);
+    }
+    semi_gpu_cache *out = __atomic_load_n(&c->cache, __ATOMIC_ACQUIRE);
+    pthread_mutex_unlock(&g_semi_build_lock);
+    return out;
+}
+
+static semi_gpu_cache *lazy_cache_get(const bm_gpu_semi *ctx_in)
+{
+    return lazy_cache_build((bm_gpu_semi *)ctx_in, NULL, 0u);
+}
+
 static inline uint64_t semi_shape_key(uint32_t op, uint64_t a, uint64_t b,
                                       uint64_t c, uint64_t d)
 {
@@ -3229,8 +3255,6 @@ bm_status bm_gpu_semi_create(void *device, void *queue, bm_semi_mode mode,
                 return BM_ERR_METAL;
             }
         }
-        semi_gpu_cache *cache = get_semi_gpu_cache(dev, message, message_size);
-        if (cache == NULL) return BM_ERR_METAL;
         BmSemiScratchPool *pool = [[BmSemiScratchPool alloc] init];
         if (pool == nil) {
             set_msg(message, message_size, "failed to create scratch pool");
@@ -3243,11 +3267,19 @@ bm_status bm_gpu_semi_create(void *device, void *queue, bm_semi_mode mode,
         }
         ctx->dev = dev;
         ctx->queue = q;
-        ctx->cache = cache;
         ctx->pool = pool;
         ctx->mode = mode;
         ctx->split_override = 0.0f;
         pthread_mutex_init(&ctx->cal_lock, NULL);
+    // A GPU or HETERO context encodes on its first call, so its cache is built
+    // here and a shader that will not compile is reported from create with the
+    // caller's message, as before. CPU and AUTO may never encode, so they build
+    // it on the first encode that needs it.
+    if (mode != BM_SEMI_CPU && mode != BM_SEMI_AUTO &&
+        lazy_cache_build(ctx, message, message_size) == NULL) {
+        bm_gpu_semi_free(ctx);
+        return BM_ERR_METAL;
+    }
         *out = ctx;
         return BM_OK;
     }
@@ -3462,6 +3494,7 @@ static bm_status dd_encode_core(
     bm_semi_buf summary, const bm_semi_dd_params *params, int want_sum,
     BmSemiScratch **sc_out)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     bm_status st = bm_semi_dd_params_check(params);
     if (st != BM_OK) return st;
     if (ctx == NULL || cb == nil || cb.device != ctx->dev) return BM_ERR_ARG;
@@ -3527,7 +3560,7 @@ static bm_status dd_encode_core(
     };
     if (check_mtl_overlaps(outs, 7u, ins, 7u)) return BM_ERR_ARG;
 
-    const semi_gpu_cache *c = ctx->cache;
+    const semi_gpu_cache *c = lazy_cache_get(ctx);
     if (!pso_fits(c, K_ZERO_U32, 32u) || !pso_fits(c, K_SUMMARY_F32, 256u) ||
         !pso_fits(c, K_DD_VAL_INIT, 256u) || !pso_fits(c, K_DD_POISSON_RB, 256u) ||
         !pso_fits(c, K_DD_CONT_RB, 256u) || !pso_fits(c, K_DD_CURRENTS, 256u) ||
@@ -3794,6 +3827,7 @@ static bm_status sp_encode_range(
     const bm_semi_sp_params *params, uint32_t b0, uint32_t b1, int want_sum,
     BmSemiScratch **sc_out)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     bm_status st = bm_semi_sp_params_check(params);
     if (st != BM_OK) return st;
     if (ctx == NULL || cb == nil || cb.device != ctx->dev) return BM_ERR_ARG;
@@ -3839,7 +3873,7 @@ static bm_status sp_encode_range(
     };
     if (check_mtl_overlaps(outs, 7u, ins, 3u)) return BM_ERR_ARG;
 
-    const semi_gpu_cache *c = ctx->cache;
+    const semi_gpu_cache *c = lazy_cache_get(ctx);
     if (!pso_fits(c, K_ZERO_U32, 32u) || !pso_fits(c, K_SUMMARY_F32, 256u) ||
         !pso_fits(c, K_SP_VAL, 256u) || !pso_fits_sg32(c, K_SP_SOLVE, 32u)) {
         return BM_ERR_UNSUPPORTED;
@@ -4144,6 +4178,7 @@ static bm_status negf_encode_range(
     const bm_semi_negf_params *params, uint32_t b0, uint32_t b1, int want_sum,
     BmSemiScratch **sc_out)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     bm_status st = bm_semi_negf_params_check(params);
     if (st != BM_OK) return st;
     if (ctx == NULL || cb == nil || cb.device != ctx->dev) return BM_ERR_ARG;
@@ -4186,7 +4221,7 @@ static bm_status negf_encode_range(
     };
     if (check_mtl_overlaps(outs, 5u, ins, 4u)) return BM_ERR_ARG;
 
-    const semi_gpu_cache *c = ctx->cache;
+    const semi_gpu_cache *c = lazy_cache_get(ctx);
     if (!pso_fits(c, K_ZERO_U32, 32u) || !pso_fits(c, K_SUMMARY_F32, 256u) ||
         !pso_fits(c, K_NEGF_VAL, 256u) || !pso_fits_sg32(c, K_NEGF_RGF_TILE, 32u) ||
         !pso_fits(c, K_NEGF_REDUCE, 128u)) {
@@ -4470,6 +4505,7 @@ static bm_status diff_encode_core(
     bm_semi_buf summary, const bm_semi_dopant_params *params, int want_sum,
     BmSemiScratch **sc_out)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     bm_status st = bm_semi_dopant_params_check(params);
     if (st != BM_OK) return st;
     if (ctx == NULL || cb == nil || cb.device != ctx->dev) return BM_ERR_ARG;
@@ -4507,7 +4543,7 @@ static bm_status diff_encode_core(
     };
     if (check_mtl_overlaps(outs, 3u, ins, 2u)) return BM_ERR_ARG;
 
-    const semi_gpu_cache *c = ctx->cache;
+    const semi_gpu_cache *c = lazy_cache_get(ctx);
     if (!pso_fits(c, K_ZERO_U32, 32u) || !pso_fits(c, K_SUMMARY_F32, 256u) ||
         !pso_fits(c, K_DIFF_VAL_IMP, 256u) || !pso_fits(c, K_DIFF_STEP, 256u) ||
         !pso_fits(c, K_DIFF_DOSE_RED, 256u)) {
@@ -4793,6 +4829,7 @@ static bm_status emc_encode_range(
     const bm_semi_emc_params *params, uint32_t p0, uint32_t p1, int want_sum,
     BmSemiScratch **sc_out)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     bm_status st = bm_semi_emc_params_check(params);
     if (st != BM_OK) return st;
     if (ctx == NULL || cb == nil || cb.device != ctx->dev) return BM_ERR_ARG;
@@ -4840,7 +4877,7 @@ static bm_status emc_encode_range(
     };
     if (check_mtl_overlaps(outs, 6u, ins, 3u)) return BM_ERR_ARG;
 
-    const semi_gpu_cache *c = ctx->cache;
+    const semi_gpu_cache *c = lazy_cache_get(ctx);
     if (!pso_fits(c, K_ZERO_U32, 32u) || !pso_fits(c, K_SUMMARY_F32, 256u) ||
         !pso_fits(c, K_EMC_VAL, 256u) || !pso_fits(c, K_EMC_SOLVE, 256u)) {
         return BM_ERR_UNSUPPORTED;
@@ -5200,6 +5237,7 @@ static bm_status litho_encode_core(
     bm_semi_buf grad_out, bm_semi_buf loss_out, bm_semi_buf summary,
     const bm_semi_litho_params *params, int want_sum, BmSemiScratch **sc_out)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     bm_status st = bm_semi_litho_params_check(params);
     if (st != BM_OK) return st;
     if (ctx == NULL || cb == nil || cb.device != ctx->dev) return BM_ERR_ARG;
@@ -5251,7 +5289,7 @@ static bm_status litho_encode_core(
     if (check_mtl_overlaps(outs, 6u, ins, 4u)) return BM_ERR_ARG;
 
     uint32_t rpt = 1u, tgs_r = 128u, k_cols = 2u, tgs_c = 256u;
-    const semi_gpu_cache *c = ctx->cache;
+    const semi_gpu_cache *c = lazy_cache_get(ctx);
     litho_row_geom(N, &rpt, &tgs_r);
     litho_col_geom(c, N, &k_cols, &tgs_c);
     if (!pso_fits(c, K_ZERO_U32, 32u) || !pso_fits(c, K_SUMMARY_F32, 256u) ||

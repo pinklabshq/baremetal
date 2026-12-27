@@ -2418,6 +2418,32 @@ struct bm_gpu_geo {
     pthread_mutex_t lock;
 };
 
+static pthread_mutex_t g_geo_build_lock = PTHREAD_MUTEX_INITIALIZER;
+
+// The per-device pipeline cache is built by the first encode that needs it, so
+// a context created for the CPU path never compiles shaders it will not use.
+// The device-keyed lookup stays the single source of truth. Once the cache
+// exists the read is one acquire load; the lock is only taken to build it.
+static geo_gpu_cache *lazy_cache_build(bm_gpu_geo *c, char *msg, size_t msg_sz)
+{
+    if (c == NULL) return NULL;
+    geo_gpu_cache *have = __atomic_load_n(&c->cache, __ATOMIC_ACQUIRE);
+    if (have != NULL) return have;
+    pthread_mutex_lock(&g_geo_build_lock);
+    if (c->cache == NULL) {
+        geo_gpu_cache *built = get_or_build_cache(c->dev, msg, msg_sz);
+        if (built != NULL) __atomic_store_n(&c->cache, built, __ATOMIC_RELEASE);
+    }
+    geo_gpu_cache *out = __atomic_load_n(&c->cache, __ATOMIC_ACQUIRE);
+    pthread_mutex_unlock(&g_geo_build_lock);
+    return out;
+}
+
+static geo_gpu_cache *lazy_cache_get(const bm_gpu_geo *ctx_in)
+{
+    return lazy_cache_build((bm_gpu_geo *)ctx_in, NULL, 0u);
+}
+
 static bm_status wait_event_spin(bm_gpu_geo *ctx, uint64_t sig)
 {
     const uint64_t deadline = bm_cpu_now_ns() + GEO_SPIN_TIMEOUT_NS;
@@ -2891,8 +2917,9 @@ static bm_status encode_acoustic(bm_gpu_geo *ctx, id<MTLCommandBuffer> cb,
                                  uint32_t gpu_shots, int want_stats,
                                  id<MTLBuffer> sum_b, size_t sum_off)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     const bm_geo_acoustic_desc *d = (const bm_geo_acoustic_desc *)call->desc;
-    geo_gpu_cache *c = ctx->cache;
+    geo_gpu_cache *c = lazy_cache_get(ctx);
     bm_status st = check_pso_tg(c->init_state, 1u);
     if (st == BM_OK) st = check_pso_tg(c->zero_f32, 256u);
     if (st == BM_OK) st = check_pso_tg(c->swap_f32, 256u);
@@ -3083,8 +3110,9 @@ static bm_status encode_elastic(bm_gpu_geo *ctx, id<MTLCommandBuffer> cb,
                                 int want_stats, id<MTLBuffer> sum_b,
                                 size_t sum_off)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     const bm_geo_elastic_desc *d = (const bm_geo_elastic_desc *)call->desc;
-    geo_gpu_cache *c = ctx->cache;
+    geo_gpu_cache *c = lazy_cache_get(ctx);
     bm_status st = check_pso_tg(c->init_state, 1u);
     if (st == BM_OK) st = check_pso_tg(c->zero_f32, 256u);
     if (st == BM_OK) st = check_pso_tg(c->val_f32, 256u);
@@ -3283,8 +3311,9 @@ static bm_status encode_rtm(bm_gpu_geo *ctx, id<MTLCommandBuffer> cb,
                             BmGeoScratch *sc, const geo_call *call,
                             int want_stats, id<MTLBuffer> sum_b, size_t sum_off)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     const bm_geo_rtm_desc *d = (const bm_geo_rtm_desc *)call->desc;
-    geo_gpu_cache *c = ctx->cache;
+    geo_gpu_cache *c = lazy_cache_get(ctx);
     bm_status st = check_pso_tg(c->init_state, 1u);
     if (st == BM_OK) st = check_pso_tg(c->zero_f32, 256u);
     if (st == BM_OK) st = check_pso_tg(c->val_f32, 256u);
@@ -3587,8 +3616,9 @@ static bm_status encode_eikonal(bm_gpu_geo *ctx, id<MTLCommandBuffer> cb,
                                 int want_stats, id<MTLBuffer> sum_b,
                                 size_t sum_off)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     const bm_geo_eikonal_desc *d = (const bm_geo_eikonal_desc *)call->desc;
-    geo_gpu_cache *c = ctx->cache;
+    geo_gpu_cache *c = lazy_cache_get(ctx);
     bm_status st = check_pso_tg(c->init_state, 1u);
     if (st == BM_OK) st = check_pso_tg(c->zero_u32, 256u);
     if (st == BM_OK) st = check_pso_tg(c->val_f32, 256u);
@@ -3727,8 +3757,9 @@ static bm_status encode_kirchhoff(bm_gpu_geo *ctx, id<MTLCommandBuffer> cb,
                                   int want_stats, id<MTLBuffer> sum_b,
                                   size_t sum_off)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     const bm_geo_kirchhoff_desc *d = (const bm_geo_kirchhoff_desc *)call->desc;
-    geo_gpu_cache *c = ctx->cache;
+    geo_gpu_cache *c = lazy_cache_get(ctx);
     bm_status st = check_pso_tg(c->init_state, 1u);
     if (st == BM_OK) st = check_pso_tg(c->val_f32, 256u);
     if (st == BM_OK) st = check_pso_tg(c->val_tti, 256u);
@@ -4482,8 +4513,6 @@ bm_status bm_gpu_geo_create(void *device, void *queue, bm_geo_mode mode,
                     "failed to create Metal shared event");
             return BM_ERR_METAL;
         }
-        geo_gpu_cache *cache = get_or_build_cache(dev, message, message_size);
-        if (cache == NULL) return BM_ERR_METAL;
 
         BmGeoScratch *sync_sc = [[BmGeoScratch alloc] init];
         BmGeoScratchPool *pool = [[BmGeoScratchPool alloc] init];
@@ -4502,10 +4531,18 @@ bm_status bm_gpu_geo_create(void *device, void *queue, bm_geo_mode mode,
         ctx->dev = dev;
         ctx->queue = q;
         ctx->event = ev;
-        ctx->cache = cache;
         ctx->sync_scratch = sync_sc;
         ctx->encode_pool = pool;
         pthread_mutex_init(&ctx->lock, NULL);
+    // A GPU or HETERO context encodes on its first call, so its cache is built
+    // here and a shader that will not compile is reported from create with the
+    // caller's message, as before. CPU and AUTO may never encode, so they build
+    // it on the first encode that needs it.
+    if (mode != BM_GEO_CPU && mode != BM_GEO_AUTO &&
+        lazy_cache_build(ctx, message, message_size) == NULL) {
+        bm_gpu_geo_free(ctx);
+        return BM_ERR_METAL;
+    }
         *out = ctx;
         return BM_OK;
     }

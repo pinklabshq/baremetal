@@ -1428,6 +1428,32 @@ struct bm_gpu_mpm {
     pthread_mutex_t lock;
 };
 
+static pthread_mutex_t g_mpm_build_lock = PTHREAD_MUTEX_INITIALIZER;
+
+// The per-device pipeline cache is built by the first encode that needs it, so
+// a context created for the CPU path never compiles shaders it will not use.
+// The device-keyed lookup stays the single source of truth. Once the cache
+// exists the read is one acquire load; the lock is only taken to build it.
+static mpm_gpu_cache *lazy_cache_build(bm_gpu_mpm *c, char *msg, size_t msg_sz)
+{
+    if (c == NULL) return NULL;
+    mpm_gpu_cache *have = __atomic_load_n(&c->cache, __ATOMIC_ACQUIRE);
+    if (have != NULL) return have;
+    pthread_mutex_lock(&g_mpm_build_lock);
+    if (c->cache == NULL) {
+        mpm_gpu_cache *built = get_mpm_gpu_cache(c->dev, msg, msg_sz);
+        if (built != NULL) __atomic_store_n(&c->cache, built, __ATOMIC_RELEASE);
+    }
+    mpm_gpu_cache *out = __atomic_load_n(&c->cache, __ATOMIC_ACQUIRE);
+    pthread_mutex_unlock(&g_mpm_build_lock);
+    return out;
+}
+
+static mpm_gpu_cache *lazy_cache_get(const bm_gpu_mpm *ctx_in)
+{
+    return lazy_cache_build((bm_gpu_mpm *)ctx_in, NULL, 0u);
+}
+
 static int ensure_host(bm_gpu_mpm *ctx, size_t bytes)
 {
     if (bytes <= ctx->host_scratch_cap) return 1;
@@ -1784,8 +1810,6 @@ bm_status bm_gpu_mpm_create(void *device, void *queue, bm_mpm_mode mode,
             set_msg(message, message_size, "failed to create MTLCommandQueue");
             return BM_ERR_METAL;
         }
-        mpm_gpu_cache *cache = get_mpm_gpu_cache(dev, message, message_size);
-        if (cache == NULL) return BM_ERR_METAL;
         id<MTLSharedEvent> ev = [dev newSharedEvent];
         BmMpmScratch *sync_sc = [[BmMpmScratch alloc] init];
         BmMpmScratchPool *pool = [[BmMpmScratchPool alloc] init];
@@ -1804,11 +1828,19 @@ bm_status bm_gpu_mpm_create(void *device, void *queue, bm_mpm_mode mode,
         eng->queue = q;
         eng->event = ev;
         eng->signal = 0ull;
-        eng->cache = cache;
         eng->sync_scratch = sync_sc;
         eng->encode_pool = pool;
         eng->user_split_frac = 0.0f;
         pthread_mutex_init(&eng->lock, NULL);
+    // A GPU or HETERO context encodes on its first call, so its cache is built
+    // here and a shader that will not compile is reported from create with the
+    // caller's message, as before. CPU and AUTO may never encode, so they build
+    // it on the first encode that needs it.
+    if (mode != BM_MPM_CPU && mode != BM_MPM_AUTO &&
+        lazy_cache_build(eng, message, message_size) == NULL) {
+        bm_gpu_mpm_free(eng);
+        return BM_ERR_METAL;
+    }
         *out = eng;
         return BM_OK;
     }
@@ -1958,7 +1990,7 @@ static bm_status cons_core(bm_gpu_mpm *ctx, id<MTLCommandBuffer> cb,
                            const bm_mpm_material *mat, id<MTLBuffer> sum,
                            size_t so)
 {
-    mpm_gpu_cache *c = ctx->cache;
+    mpm_gpu_cache *c = lazy_cache_get(ctx);
     if (!base_fits(c) || !fits(c, P_CONS, MPM_EW_TG)) return BM_ERR_METAL;
     mpm_gp gp;
     memset(&gp, 0, sizeof gp);
@@ -2073,7 +2105,7 @@ static bm_status p2g_core(bm_gpu_mpm *ctx, id<MTLCommandBuffer> cb,
                           const bm_mpm_p2g_params *p, uint32_t zs,
                           id<MTLBuffer> sum, size_t so)
 {
-    mpm_gpu_cache *c = ctx->cache;
+    mpm_gpu_cache *c = lazy_cache_get(ctx);
     if (!base_fits(c) || !p2g_fits(c)) return BM_ERR_METAL;
     mpm_gp gp;
     gp_p2g(&gp, n, p);
@@ -2116,7 +2148,7 @@ static bm_status grid_core(bm_gpu_mpm *ctx, id<MTLCommandBuffer> cb,
                            const bm_mpm_grid_params *p, uint32_t z1,
                            id<MTLBuffer> sum, size_t so)
 {
-    mpm_gpu_cache *c = ctx->cache;
+    mpm_gpu_cache *c = lazy_cache_get(ctx);
     if (!base_fits(c) || !fits(c, P_GRID, MPM_EW_TG)) return BM_ERR_METAL;
     mpm_gp gp;
     mpm_coll_p cl[BM_MPM_MAX_COLLIDERS];
@@ -2179,7 +2211,7 @@ static bm_status g2p_core(bm_gpu_mpm *ctx, id<MTLCommandBuffer> cb,
                           const bm_mpm_g2p_params *p, id<MTLBuffer> sum,
                           size_t so)
 {
-    mpm_gpu_cache *c = ctx->cache;
+    mpm_gpu_cache *c = lazy_cache_get(ctx);
     if (!base_fits(c) || !fits(c, P_G2P, MPM_EW_TG)) return BM_ERR_METAL;
     mpm_gp gp;
     gp_g2p(&gp, n, &p->grid, p->dt, p->pad);
@@ -2212,7 +2244,7 @@ static bm_status step_core(bm_gpu_mpm *ctx, id<MTLCommandBuffer> cb,
                            const bm_mpm_step_params *p, id<MTLBuffer> sum,
                            size_t so)
 {
-    mpm_gpu_cache *c = ctx->cache;
+    mpm_gpu_cache *c = lazy_cache_get(ctx);
     if (!base_fits(c) || !p2g_fits(c) || !fits(c, P_GRID, MPM_EW_TG) ||
         !fits(c, P_G2P, MPM_EW_TG)) {
         return BM_ERR_METAL;

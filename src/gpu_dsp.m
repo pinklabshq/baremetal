@@ -2186,6 +2186,32 @@ struct bm_gpu_dsp {
     pthread_mutex_t lock;
 };
 
+static pthread_mutex_t g_dsp_build_lock = PTHREAD_MUTEX_INITIALIZER;
+
+// The per-device pipeline cache is built by the first encode that needs it, so
+// a context created for the CPU path never compiles shaders it will not use.
+// The device-keyed lookup stays the single source of truth. Once the cache
+// exists the read is one acquire load; the lock is only taken to build it.
+static dsp_gpu_cache *lazy_cache_build(bm_gpu_dsp *c, char *msg, size_t msg_sz)
+{
+    if (c == NULL) return NULL;
+    dsp_gpu_cache *have = __atomic_load_n(&c->cache, __ATOMIC_ACQUIRE);
+    if (have != NULL) return have;
+    pthread_mutex_lock(&g_dsp_build_lock);
+    if (c->cache == NULL) {
+        dsp_gpu_cache *built = get_dsp_gpu_cache(c->dev, msg, msg_sz);
+        if (built != NULL) __atomic_store_n(&c->cache, built, __ATOMIC_RELEASE);
+    }
+    dsp_gpu_cache *out = __atomic_load_n(&c->cache, __ATOMIC_ACQUIRE);
+    pthread_mutex_unlock(&g_dsp_build_lock);
+    return out;
+}
+
+static dsp_gpu_cache *lazy_cache_get(const bm_gpu_dsp *ctx_in)
+{
+    return lazy_cache_build((bm_gpu_dsp *)ctx_in, NULL, 0u);
+}
+
 static uint32_t detect_hetero_cpu_threads(void)
 {
     uint32_t c = 0u;
@@ -2548,8 +2574,9 @@ static bm_status encode_fir_range(const bm_gpu_dsp *eng,
                                   size_t x_off, id<MTLBuffer> hb, size_t h_off,
                                   id<MTLBuffer> yb, size_t y_off)
 {
+    if (eng != NULL && lazy_cache_get(eng) == NULL) return BM_ERR_METAL;
     const dsp_fir_psos *fp =
-        &eng->cache->fir[desc->dtype == BM_DSP_F16 ? 1 : 0];
+        &lazy_cache_get(eng)->fir[desc->dtype == BM_DSP_F16 ? 1 : 0];
     const uint32_t K = desc->filter_len;
     const uint32_t out_len = bm_dsp_fir_out_len(desc);
     const uint32_t n0 = fir_mode_n0(desc->mode, K);
@@ -2621,8 +2648,8 @@ static bm_status encode_fir_range(const bm_gpu_dsp *eng,
             return BM_ERR_MEMORY;
         }
 
-        id<MTLBuffer> twM = eng->cache->tw[dsp_tw_idx(M)];
-        id<MTLBuffer> twN = eng->cache->tw[dsp_tw_idx(n_fft)];
+        id<MTLBuffer> twM = lazy_cache_get(eng)->tw[dsp_tw_idx(M)];
+        id<MTLBuffer> twN = lazy_cache_get(eng)->tw[dsp_tw_idx(n_fft)];
 
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
         if (enc == nil) {
@@ -2765,7 +2792,8 @@ static bm_status encode_biquad_range(
     id<MTLBuffer> sib, size_t si_off, id<MTLBuffer> yb, size_t y_off,
     id<MTLBuffer> sob, size_t so_off)
 {
-    const dsp_gpu_cache *ca = eng->cache;
+    if (eng != NULL && lazy_cache_get(eng) == NULL) return BM_ERR_METAL;
+    const dsp_gpu_cache *ca = lazy_cache_get(eng);
     const uint32_t L = desc->signal_len;
     const uint32_t S = desc->sections;
     const uint32_t per_batch =
@@ -2949,7 +2977,8 @@ static bm_status encode_stft_range(const bm_gpu_dsp *eng,
                                    id<MTLBuffer> xb, size_t x_off,
                                    id<MTLBuffer> ob, size_t o_off)
 {
-    const dsp_gpu_cache *ca = eng->cache;
+    if (eng != NULL && lazy_cache_get(eng) == NULL) return BM_ERR_METAL;
+    const dsp_gpu_cache *ca = lazy_cache_get(eng);
     const uint32_t n_fft = desc->n_fft;
     const uint32_t nf = bm_dsp_stft_num_frames(desc);
     const uint32_t idx = dsp_stft_idx(n_fft);
@@ -3011,7 +3040,8 @@ static bm_status encode_istft_range(const bm_gpu_dsp *eng,
                                     id<MTLBuffer> sb, size_t s_off,
                                     id<MTLBuffer> ob, size_t o_off)
 {
-    const dsp_gpu_cache *ca = eng->cache;
+    if (eng != NULL && lazy_cache_get(eng) == NULL) return BM_ERR_METAL;
+    const dsp_gpu_cache *ca = lazy_cache_get(eng);
     const uint32_t n_fft = desc->n_fft;
     const uint32_t nf = bm_dsp_stft_num_frames(desc);
     const uint32_t k_bins = (n_fft >> 1) + 1u;
@@ -3108,7 +3138,8 @@ static bm_status encode_logmel_range(const bm_gpu_dsp *eng,
                                      id<MTLBuffer> mb, size_t m_off,
                                      id<MTLBuffer> ob, size_t o_off)
 {
-    const dsp_gpu_cache *ca = eng->cache;
+    if (eng != NULL && lazy_cache_get(eng) == NULL) return BM_ERR_METAL;
+    const dsp_gpu_cache *ca = lazy_cache_get(eng);
     const bm_dsp_stft_desc *sd = &desc->stft;
     const uint32_t n_fft = sd->n_fft;
     const uint32_t nf = bm_dsp_stft_num_frames(sd);
@@ -3225,7 +3256,8 @@ static bm_status encode_xcorr_range(const bm_gpu_dsp *eng,
                                     id<MTLBuffer> yb, size_t y_off,
                                     id<MTLBuffer> rb, size_t r_off)
 {
-    const dsp_gpu_cache *ca = eng->cache;
+    if (eng != NULL && lazy_cache_get(eng) == NULL) return BM_ERR_METAL;
+    const dsp_gpu_cache *ca = lazy_cache_get(eng);
     const uint32_t L = desc->signal_len;
     const uint32_t max_lag = desc->max_lag;
     const int is_auto = (yb == nil || (yb == xb && y_off == x_off));
@@ -3495,10 +3527,6 @@ bm_status bm_gpu_dsp_create(void *device, void *queue, bm_dsp_mode mode,
             return BM_ERR_ARG;
         }
 
-        dsp_gpu_cache *cache = get_dsp_gpu_cache(dev, message, message_size);
-        if (cache == NULL) {
-            return BM_ERR_METAL;
-        }
 
         bm_gpu_dsp *eng = calloc(1u, sizeof *eng);
         if (eng == NULL) {
@@ -3509,7 +3537,6 @@ bm_status bm_gpu_dsp_create(void *device, void *queue, bm_dsp_mode mode,
         eng->mode = mode;
         eng->dev = dev;
         eng->queue = q;
-        eng->cache = cache;
         eng->event = [dev newSharedEvent];
         eng->dummy_buf = [dev newBufferWithLength:64u
                                           options:MTLResourceStorageModePrivate];
@@ -3525,6 +3552,15 @@ bm_status bm_gpu_dsp_create(void *device, void *queue, bm_dsp_mode mode,
             return BM_ERR_METAL;
         }
 
+    // A GPU or HETERO context encodes on its first call, so its cache is built
+    // here and a shader that will not compile is reported from create with the
+    // caller's message, as before. CPU and AUTO may never encode, so they build
+    // it on the first encode that needs it.
+    if (mode != BM_DSP_CPU && mode != BM_DSP_AUTO &&
+        lazy_cache_build(eng, message, message_size) == NULL) {
+        bm_gpu_dsp_free(eng);
+        return BM_ERR_METAL;
+    }
         *out = eng;
         return BM_OK;
     }

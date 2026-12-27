@@ -4491,6 +4491,32 @@ struct bm_gpu_tda {
     uint32_t next_evict[TOP_COUNT];
 };
 
+static pthread_mutex_t g_tda_build_lock = PTHREAD_MUTEX_INITIALIZER;
+
+// The per-device pipeline cache is built by the first encode that needs it, so
+// a context created for the CPU path never compiles shaders it will not use.
+// The device-keyed lookup stays the single source of truth. Once the cache
+// exists the read is one acquire load; the lock is only taken to build it.
+static tda_gpu_cache *lazy_cache_build(bm_gpu_tda *c, char *msg, size_t msg_sz)
+{
+    if (c == NULL) return NULL;
+    tda_gpu_cache *have = __atomic_load_n(&c->cache, __ATOMIC_ACQUIRE);
+    if (have != NULL) return have;
+    pthread_mutex_lock(&g_tda_build_lock);
+    if (c->cache == NULL) {
+        tda_gpu_cache *built = get_tda_gpu_cache(c->dev, msg, msg_sz);
+        if (built != NULL) __atomic_store_n(&c->cache, built, __ATOMIC_RELEASE);
+    }
+    tda_gpu_cache *out = __atomic_load_n(&c->cache, __ATOMIC_ACQUIRE);
+    pthread_mutex_unlock(&g_tda_build_lock);
+    return out;
+}
+
+static tda_gpu_cache *lazy_cache_get(const bm_gpu_tda *ctx_in)
+{
+    return lazy_cache_build((bm_gpu_tda *)ctx_in, NULL, 0u);
+}
+
 static inline uint64_t tda_shape_key(uint32_t op, uint64_t a, uint64_t b,
                                      uint64_t c, uint64_t d)
 {
@@ -4678,8 +4704,6 @@ bm_status bm_gpu_tda_create(void *device, void *queue, bm_tda_mode mode,
                 return BM_ERR_METAL;
             }
         }
-        tda_gpu_cache *cache = get_tda_gpu_cache(dev, message, message_size);
-        if (cache == NULL) return BM_ERR_METAL;
         BmTdaScratchPool *pool = [[BmTdaScratchPool alloc] init];
         if (pool == nil) {
             set_msg(message, message_size, "failed to create scratch pool");
@@ -4692,11 +4716,19 @@ bm_status bm_gpu_tda_create(void *device, void *queue, bm_tda_mode mode,
         }
         ctx->dev = dev;
         ctx->queue = q;
-        ctx->cache = cache;
         ctx->pool = pool;
         ctx->mode = mode;
         ctx->split_override = 0.0f;
         pthread_mutex_init(&ctx->cal_lock, NULL);
+    // A GPU or HETERO context encodes on its first call, so its cache is built
+    // here and a shader that will not compile is reported from create with the
+    // caller's message, as before. CPU and AUTO may never encode, so they build
+    // it on the first encode that needs it.
+    if (mode != BM_TDA_CPU && mode != BM_TDA_AUTO &&
+        lazy_cache_build(ctx, message, message_size) == NULL) {
+        bm_gpu_tda_free(ctx);
+        return BM_ERR_METAL;
+    }
         *out = ctx;
         return BM_OK;
     }
@@ -4914,6 +4946,7 @@ static bm_status encode_h0_internal(
     bm_tda_buf summary, const bm_tda_h0_params *params, uint32_t b_start,
     uint32_t b_count, int want_summary, BmTdaScratch **sc_keep)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     if (ctx == NULL || cb == nil) return BM_ERR_ARG;
     bm_status st = bm_tda_h0_params_check(params);
     if (st != BM_OK) return st;
@@ -4970,7 +5003,7 @@ static bm_status encode_h0_internal(
     };
     if (check_mtl_overlaps(outs, 5u, ins, 3u)) return BM_ERR_ARG;
 
-    const tda_gpu_cache *c = ctx->cache;
+    const tda_gpu_cache *c = lazy_cache_get(ctx);
     const int use_sg32 = (params->input_kind == BM_TDA_H0_POINTS && N <= 512u);
     const uint32_t sg_tg = (N <= 256u) ? 128u : 256u;
     if (!pso_fits(c, K_ZERO_U32, TDA_TG) || !pso_fits(c, K_H0_SUMMARY, TDA_TG)) {
@@ -5123,6 +5156,7 @@ static bm_status encode_rips_internal(
     bm_tda_buf tri_macaulay_out, bm_tda_buf summary,
     const bm_tda_rips_params *params, BmTdaScratch **sc_keep)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     if (ctx == NULL || cb == nil) return BM_ERR_ARG;
     bm_status st = bm_tda_rips_params_check(params);
     if (st != BM_OK) return st;
@@ -5181,7 +5215,7 @@ static bm_status encode_rips_internal(
     tda_mtl_range ins[1] = {{pt_b, points.off, (size_t)N * D * 4u}};
     if (check_mtl_overlaps(outs, 9u, ins, 1u)) return BM_ERR_ARG;
 
-    const tda_gpu_cache *c = ctx->cache;
+    const tda_gpu_cache *c = lazy_cache_get(ctx);
     if (!pso_fits(c, K_ZERO_U32, TDA_TG) ||
         !pso_fits(c, K_SCAN_BLOCKS, TDA_TG) ||
         !pso_fits(c, K_SCAN_ADD, TDA_TG) ||
@@ -5638,6 +5672,7 @@ static bm_status encode_ph_internal(
     bm_tda_buf h1_pairs_out, bm_tda_buf h2_pairs_out, bm_tda_buf summary,
     const bm_tda_ph_params *params, BmTdaScratch **sc_keep)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     if (ctx == NULL || cb == nil) return BM_ERR_ARG;
     bm_status st = bm_tda_ph_params_check(params);
     if (st != BM_OK) return st;
@@ -5695,7 +5730,7 @@ static bm_status encode_ph_internal(
     };
     if (check_mtl_overlaps(outs, 6u, ins, 3u)) return BM_ERR_ARG;
 
-    const tda_gpu_cache *c = ctx->cache;
+    const tda_gpu_cache *c = lazy_cache_get(ctx);
     for (int k = K_PH_VAL_ALL; k <= K_PH_FINALIZE; k++) {
         if (!pso_fits(c, k, TDA_TG)) return BM_ERR_METAL;
     }
@@ -6015,6 +6050,7 @@ static bm_status encode_cubical_internal(
     bm_tda_buf summary, const bm_tda_cubical_params *params,
     BmTdaScratch **sc_keep)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     if (ctx == NULL || cb == nil) return BM_ERR_ARG;
     bm_status st = bm_tda_cubical_params_check(params);
     if (st != BM_OK) return st;
@@ -6064,7 +6100,7 @@ static bm_status encode_cubical_internal(
     tda_mtl_range ins[1] = {{f_b, field.off, nvox * 4u}};
     if (check_mtl_overlaps(outs, 6u, ins, 1u)) return BM_ERR_ARG;
 
-    const tda_gpu_cache *c = ctx->cache;
+    const tda_gpu_cache *c = lazy_cache_get(ctx);
     for (int k = K_CUB_VALIDATE; k <= K_CUB_FINALIZE; k++) {
         if (!pso_fits(c, k, TDA_TG)) return BM_ERR_METAL;
     }
@@ -6292,6 +6328,7 @@ static bm_status encode_vec_internal(
     uint32_t b_start, uint32_t b_count, int want_summary,
     BmTdaScratch **sc_keep)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     if (ctx == NULL || cb == nil) return BM_ERR_ARG;
     bm_status st = bm_tda_vec_params_check(params);
     if (st != BM_OK) return st;
@@ -6339,7 +6376,7 @@ static bm_status encode_vec_internal(
     };
     if (check_mtl_overlaps(outs, 4u, ins, 2u)) return BM_ERR_ARG;
 
-    const tda_gpu_cache *c = ctx->cache;
+    const tda_gpu_cache *c = lazy_cache_get(ctx);
     if (!pso_fits(c, K_ZERO_U32, TDA_TG) ||
         !pso_fits(c, K_VEC_VALIDATE, 128u) ||
         !pso_fits_sg32(c, K_VEC_PI_MMA_SG32, 128u) ||
@@ -6490,6 +6527,7 @@ static bm_status encode_dist_internal(
     const bm_tda_dist_params *params, uint32_t p_start, uint32_t p_count,
     int write_matrix, int want_summary, BmTdaScratch **sc_keep)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     if (ctx == NULL || cb == nil) return BM_ERR_ARG;
     bm_status st = bm_tda_dist_params_check(params);
     if (st != BM_OK) return st;
@@ -6523,7 +6561,7 @@ static bm_status encode_dist_internal(
     };
     if (check_mtl_overlaps(outs, 2u, ins, 2u)) return BM_ERR_ARG;
 
-    const tda_gpu_cache *c = ctx->cache;
+    const tda_gpu_cache *c = lazy_cache_get(ctx);
     const int is_bn = (params->metric == BM_TDA_DIST_BOTTLENECK);
     const int fast64 = (M <= 64u);
     if (!pso_fits(c, K_ZERO_U32, TDA_TG) ||

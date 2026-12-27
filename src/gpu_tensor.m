@@ -2780,6 +2780,32 @@ struct bm_gpu_tensor {
     pthread_mutex_t lock;
 };
 
+static pthread_mutex_t g_tensor_build_lock = PTHREAD_MUTEX_INITIALIZER;
+
+// The per-device pipeline cache is built by the first encode that needs it, so
+// a context created for the CPU path never compiles shaders it will not use.
+// The device-keyed lookup stays the single source of truth. Once the cache
+// exists the read is one acquire load; the lock is only taken to build it.
+static tensor_gpu_cache *lazy_cache_build(bm_gpu_tensor *c, char *msg, size_t msg_sz)
+{
+    if (c == NULL) return NULL;
+    tensor_gpu_cache *have = __atomic_load_n(&c->cache, __ATOMIC_ACQUIRE);
+    if (have != NULL) return have;
+    pthread_mutex_lock(&g_tensor_build_lock);
+    if (c->cache == NULL) {
+        tensor_gpu_cache *built = get_tensor_gpu_cache(c->dev, msg, msg_sz);
+        if (built != NULL) __atomic_store_n(&c->cache, built, __ATOMIC_RELEASE);
+    }
+    tensor_gpu_cache *out = __atomic_load_n(&c->cache, __ATOMIC_ACQUIRE);
+    pthread_mutex_unlock(&g_tensor_build_lock);
+    return out;
+}
+
+static tensor_gpu_cache *lazy_cache_get(const bm_gpu_tensor *ctx_in)
+{
+    return lazy_cache_build((bm_gpu_tensor *)ctx_in, NULL, 0u);
+}
+
 static bm_status wait_event_spin(bm_gpu_tensor *eng, uint64_t sig)
 {
     const uint64_t deadline = bm_cpu_now_ns() + TENSOR_GPU_SPIN_TIMEOUT_NS;
@@ -3021,10 +3047,6 @@ bm_status bm_gpu_tensor_create(void *device, void *queue, bm_tensor_mode mode,
         }
     }
 
-    tensor_gpu_cache *cache = get_tensor_gpu_cache(dev, message, message_size);
-    if (cache == NULL) {
-        return BM_ERR_METAL;
-    }
 
     id<MTLSharedEvent> ev = [dev newSharedEvent];
     BmTensorScratch *sync_sc = [[BmTensorScratch alloc] init];
@@ -3044,12 +3066,20 @@ bm_status bm_gpu_tensor_create(void *device, void *queue, bm_tensor_mode mode,
     eng->queue = q;
     eng->event = ev;
     eng->signal = 0ull;
-    eng->cache = cache;
     eng->sync_scratch = sync_sc;
     eng->encode_pool = pool;
     eng->user_split_frac = 0.0f;
     pthread_mutex_init(&eng->lock, NULL);
 
+    // A GPU or HETERO context encodes on its first call, so its cache is built
+    // here and a shader that will not compile is reported from create with the
+    // caller's message, as before. CPU and AUTO may never encode, so they build
+    // it on the first encode that needs it.
+    if (mode != BM_TENSOR_CPU && mode != BM_TENSOR_AUTO &&
+        lazy_cache_build(eng, message, message_size) == NULL) {
+        bm_gpu_tensor_free(eng);
+        return BM_ERR_METAL;
+    }
     *out = eng;
     return BM_OK;
 }
@@ -3236,7 +3266,8 @@ static bm_status encode_permute_on_cb(bm_gpu_tensor *eng,
                                       size_t in_off, id<MTLBuffer> out_buf,
                                       size_t out_off)
 {
-    tensor_gpu_cache *c = eng->cache;
+    if (eng != NULL && lazy_cache_get(eng) == NULL) return BM_ERR_METAL;
+    tensor_gpu_cache *c = lazy_cache_get(eng);
     const size_t eb = (dt == BM_TENSOR_F64)
                           ? sizeof(double)
                           : ((dt == BM_TENSOR_F16) ? sizeof(uint16_t)
@@ -3476,10 +3507,11 @@ static bm_status encode_bmm_on_cb(bm_gpu_tensor *eng, id<MTLCommandBuffer> cb,
                                   id<MTLBuffer> b_buf, size_t b_off,
                                   id<MTLBuffer> c_buf, size_t c_off)
 {
+    if (eng != NULL && lazy_cache_get(eng) == NULL) return BM_ERR_METAL;
     if (b_count == 0u || m_rows == 0u) {
         return BM_OK;
     }
-    tensor_gpu_cache *c = eng->cache;
+    tensor_gpu_cache *c = lazy_cache_get(eng);
     const uint32_t ta = desc->trans_a != 0u ? 1u : 0u;
     const uint32_t tb = desc->trans_b != 0u ? 1u : 0u;
     const uint32_t lda = desc->lda != 0u ? desc->lda : (ta ? desc->m : desc->k);
@@ -3805,6 +3837,7 @@ static bm_status encode_contract_f32_on_cb(
     id<MTLBuffer> a_buf, size_t a_off, id<MTLBuffer> b_buf, size_t b_off,
     id<MTLBuffer> c_buf, size_t c_off)
 {
+    if (eng != NULL && lazy_cache_get(eng) == NULL) return BM_ERR_METAL;
     if (pl->fast_kind == 1) {
         bm_tensor_bmm_desc bd = {0};
         bd.batch = (uint32_t)pl->B_sz;
@@ -3960,7 +3993,7 @@ static bm_status encode_contract_f32_on_cb(
         if (st != BM_OK) {
             return st;
         }
-        id<MTLComputePipelineState> pso = eng->cache->axpby_f32;
+        id<MTLComputePipelineState> pso = lazy_cache_get(eng)->axpby_f32;
         uint32_t tg = clamp_tg(pso, 256u);
         gpu_axpby_p ap = {.n = pl->c_elems, .beta = (float)desc->beta, .pad0 = 0u};
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
@@ -4044,10 +4077,11 @@ static bm_status encode_mttkrp_f32_on_cb(bm_gpu_tensor *eng,
                                          id<MTLBuffer> f2_buf, size_t f2_off,
                                          id<MTLBuffer> out_buf, size_t out_off)
 {
+    if (eng != NULL && lazy_cache_get(eng) == NULL) return BM_ERR_METAL;
     if (r_start >= r_end) {
         return BM_OK;
     }
-    tensor_gpu_cache *c = eng->cache;
+    tensor_gpu_cache *c = lazy_cache_get(eng);
     const uint32_t rows = r_end - r_start;
     gpu_mttkrp_p p = {.d0 = desc->dim0,
                       .d1 = desc->dim1,

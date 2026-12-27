@@ -2280,6 +2280,32 @@ struct bm_gpu_lattice {
     pthread_mutex_t lock;
 };
 
+static pthread_mutex_t g_lattice_build_lock = PTHREAD_MUTEX_INITIALIZER;
+
+// The per-device pipeline cache is built by the first encode that needs it, so
+// a context created for the CPU path never compiles shaders it will not use.
+// The device-keyed lookup stays the single source of truth. Once the cache
+// exists the read is one acquire load; the lock is only taken to build it.
+static lat_gpu_cache *lazy_cache_build(bm_gpu_lattice *c, char *msg, size_t msg_sz)
+{
+    if (c == NULL) return NULL;
+    lat_gpu_cache *have = __atomic_load_n(&c->cache, __ATOMIC_ACQUIRE);
+    if (have != NULL) return have;
+    pthread_mutex_lock(&g_lattice_build_lock);
+    if (c->cache == NULL) {
+        lat_gpu_cache *built = get_or_build_cache(c->dev, msg, msg_sz);
+        if (built != NULL) __atomic_store_n(&c->cache, built, __ATOMIC_RELEASE);
+    }
+    lat_gpu_cache *out = __atomic_load_n(&c->cache, __ATOMIC_ACQUIRE);
+    pthread_mutex_unlock(&g_lattice_build_lock);
+    return out;
+}
+
+static lat_gpu_cache *lazy_cache_get(const bm_gpu_lattice *ctx_in)
+{
+    return lazy_cache_build((bm_gpu_lattice *)ctx_in, NULL, 0u);
+}
+
 static bm_status wait_event_spin(bm_gpu_lattice *eng, uint64_t sig)
 {
     const uint64_t deadline = bm_cpu_now_ns() + LAT_SPIN_TIMEOUT_NS;
@@ -2478,8 +2504,6 @@ bm_status bm_gpu_lattice_create(void *device, void *queue,
                 return BM_ERR_METAL;
             }
         }
-        lat_gpu_cache *cache = get_or_build_cache(dev, message, message_size);
-        if (cache == NULL) return BM_ERR_METAL;
         id<MTLSharedEvent> ev = [dev newSharedEvent];
         BmLatScratch *sync_sc = [[BmLatScratch alloc] init];
         BmLatScratchPool *pool = [[BmLatScratchPool alloc] init];
@@ -2497,10 +2521,18 @@ bm_status bm_gpu_lattice_create(void *device, void *queue,
         eng->dev = dev;
         eng->queue = q;
         eng->event = ev;
-        eng->cache = cache;
         eng->sync_scratch = sync_sc;
         eng->encode_pool = pool;
         pthread_mutex_init(&eng->lock, NULL);
+    // A GPU or HETERO context encodes on its first call, so its cache is built
+    // here and a shader that will not compile is reported from create with the
+    // caller's message, as before. CPU and AUTO may never encode, so they build
+    // it on the first encode that needs it.
+    if (mode != BM_LATTICE_CPU && mode != BM_LATTICE_AUTO &&
+        lazy_cache_build(eng, message, message_size) == NULL) {
+        bm_gpu_lattice_free(eng);
+        return BM_ERR_METAL;
+    }
         *out = eng;
         return BM_OK;
     }
@@ -3416,7 +3448,7 @@ static bm_status run_sync(bm_gpu_lattice *ctx, const lat_job *jb,
             pthread_mutex_unlock(&ctx->lock);
             return BM_ERR_METAL;
         }
-        bm_status st = encode_job_range(ctx->cache, ctx->dev, cb,
+        bm_status st = encode_job_range(lazy_cache_get(ctx), ctx->dev, cb,
                                         ctx->sync_scratch, jb, 0u, split, 0u,
                                         0u, 0u, nil, 0u, info != NULL, 0, 0u);
         if (st != BM_OK) {
@@ -3475,7 +3507,7 @@ static bm_status run_sync(bm_gpu_lattice *ctx, const lat_job *jb,
         pthread_mutex_unlock(&ctx->lock);
         return BM_ERR_METAL;
     }
-    bm_status st = encode_job_range(ctx->cache, ctx->dev, cb, ctx->sync_scratch,
+    bm_status st = encode_job_range(lazy_cache_get(ctx), ctx->dev, cb, ctx->sync_scratch,
                                     jb, 0u, R, 0u, 0u, 0u, nil, 0u,
                                     info != NULL, 0, host_flags);
     if (st != BM_OK) {
@@ -3501,11 +3533,12 @@ static bm_status run_encode(bm_gpu_lattice *ctx, void *cb, const lat_job *jb,
                             id<MTLBuffer> sum, size_t sum_off,
                             uint32_t host_flags)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     if (host_flags != 0u) return flags_to_status(host_flags);
     id<MTLCommandBuffer> mcb = (__bridge id<MTLCommandBuffer>)cb;
     BmLatScratch *sc = [ctx->encode_pool borrowForDevice:ctx->dev];
     if (sc == nil) return BM_ERR_METAL;
-    bm_status st = encode_job_range(ctx->cache, ctx->dev, mcb, sc, jb, 0u,
+    bm_status st = encode_job_range(lazy_cache_get(ctx), ctx->dev, mcb, sc, jb, 0u,
                                     jb->R, in_off, out_off, obs_off, sum,
                                     sum_off, 0, 1, 0u);
     if (st == BM_OK) {

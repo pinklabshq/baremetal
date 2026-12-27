@@ -5010,6 +5010,32 @@ struct bm_gpu_ctrl {
     uint32_t next_evict[HOP_COUNT];
 };
 
+static pthread_mutex_t g_ctrl_build_lock = PTHREAD_MUTEX_INITIALIZER;
+
+// The per-device pipeline cache is built by the first encode that needs it, so
+// a context created for the CPU path never compiles shaders it will not use.
+// The device-keyed lookup stays the single source of truth. Once the cache
+// exists the read is one acquire load; the lock is only taken to build it.
+static ctrl_gpu_cache *lazy_cache_build(bm_gpu_ctrl *c, char *msg, size_t msg_sz)
+{
+    if (c == NULL) return NULL;
+    ctrl_gpu_cache *have = __atomic_load_n(&c->cache, __ATOMIC_ACQUIRE);
+    if (have != NULL) return have;
+    pthread_mutex_lock(&g_ctrl_build_lock);
+    if (c->cache == NULL) {
+        ctrl_gpu_cache *built = get_ctrl_gpu_cache(c->dev, msg, msg_sz);
+        if (built != NULL) __atomic_store_n(&c->cache, built, __ATOMIC_RELEASE);
+    }
+    ctrl_gpu_cache *out = __atomic_load_n(&c->cache, __ATOMIC_ACQUIRE);
+    pthread_mutex_unlock(&g_ctrl_build_lock);
+    return out;
+}
+
+static ctrl_gpu_cache *lazy_cache_get(const bm_gpu_ctrl *ctx_in)
+{
+    return lazy_cache_build((bm_gpu_ctrl *)ctx_in, NULL, 0u);
+}
+
 static inline uint64_t ctrl_shape_key(uint32_t op, uint64_t a, uint64_t b,
                                       uint64_t c, uint64_t d)
 {
@@ -5211,8 +5237,6 @@ bm_status bm_gpu_ctrl_create(void *device, void *queue, bm_ctrl_mode mode,
                 return BM_ERR_METAL;
             }
         }
-        ctrl_gpu_cache *cache = get_ctrl_gpu_cache(dev, message, message_size);
-        if (cache == NULL) return BM_ERR_METAL;
         BmCtrlScratchPool *pool = [[BmCtrlScratchPool alloc] init];
         if (pool == nil) {
             set_msg(message, message_size, "failed to create scratch pool");
@@ -5225,11 +5249,19 @@ bm_status bm_gpu_ctrl_create(void *device, void *queue, bm_ctrl_mode mode,
         }
         ctx->dev = dev;
         ctx->queue = q;
-        ctx->cache = cache;
         ctx->pool = pool;
         ctx->mode = mode;
         ctx->split_override = 0.0f;
         pthread_mutex_init(&ctx->cal_lock, NULL);
+    // A GPU or HETERO context encodes on its first call, so its cache is built
+    // here and a shader that will not compile is reported from create with the
+    // caller's message, as before. CPU and AUTO may never encode, so they build
+    // it on the first encode that needs it.
+    if (mode != BM_CTRL_CPU && mode != BM_CTRL_AUTO &&
+        lazy_cache_build(ctx, message, message_size) == NULL) {
+        bm_gpu_ctrl_free(ctx);
+        return BM_ERR_METAL;
+    }
         *out = ctx;
         return BM_OK;
     }
@@ -5325,6 +5357,7 @@ static bm_status encode_riccati_internal(
     const bm_ctrl_riccati_params *params, uint32_t b0, uint32_t b1,
     int want_summary, BmCtrlScratch **sc_keep)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     if (ctx == NULL || cb == nil || cb.device != ctx->dev) return BM_ERR_ARG;
     bm_status st = bm_ctrl_riccati_params_check(params);
     if (st != BM_OK) return st;
@@ -5370,7 +5403,7 @@ static bm_status encode_riccati_internal(
                                ? K_RICCATI_24
                                : K_RICCATI_32;
     const uint32_t tg = (k_id == K_RICCATI_32) ? 128u : 32u;
-    const ctrl_gpu_cache *c = ctx->cache;
+    const ctrl_gpu_cache *c = lazy_cache_get(ctx);
     if (!pso_fits(c, K_ZERO_U32, CTRL_TG) || !pso_fits_sg32(c, k_id, tg) ||
         !pso_fits(c, K_RICCATI_SUMMARY, CTRL_TG)) {
         return BM_ERR_METAL;
@@ -5467,6 +5500,7 @@ static bm_status encode_lyap_internal(
     const bm_ctrl_lyap_params *params, uint32_t b0, uint32_t b1,
     int want_summary, BmCtrlScratch **sc_keep)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     if (ctx == NULL || cb == nil || cb.device != ctx->dev) return BM_ERR_ARG;
     bm_status st = bm_ctrl_lyap_params_check(params);
     if (st != BM_OK) return st;
@@ -5505,7 +5539,7 @@ static bm_status encode_lyap_internal(
     const int k_disc = (max_nm <= 16u) ? K_LYAP_DISC_16 : (max_nm <= 24u) ? K_LYAP_DISC_24 : K_LYAP_DISC_32;
     const uint32_t tg = (max_nm <= 24u) ? 32u : 128u;
     const int use_disc = (params->kind == BM_CTRL_LYAP_DISCRETE);
-    const ctrl_gpu_cache *c = ctx->cache;
+    const ctrl_gpu_cache *c = lazy_cache_get(ctx);
     if (!pso_fits(c, K_ZERO_U32, CTRL_TG) || !pso_fits_sg32(c, k_gen, tg) ||
         (use_disc && !pso_fits_sg32(c, k_disc, tg)) ||
         !pso_fits(c, K_LYAP_SUMMARY, CTRL_TG)) {
@@ -5618,6 +5652,7 @@ static bm_status encode_mpc_internal(
     const bm_ctrl_mpc_params *params, uint32_t b0, uint32_t b1,
     int want_summary, BmCtrlScratch **sc_keep)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     if (ctx == NULL || cb == nil || cb.device != ctx->dev) return BM_ERR_ARG;
     bm_status st = bm_ctrl_mpc_params_check(params);
     if (st != BM_OK) return st;
@@ -5696,7 +5731,7 @@ static bm_status encode_mpc_internal(
                                ? K_MPC_SRAM
                                : K_MPC_GENERAL;
     const uint32_t tg = (k_id == K_MPC_GENERAL) ? 64u : 32u;
-    const ctrl_gpu_cache *c = ctx->cache;
+    const ctrl_gpu_cache *c = lazy_cache_get(ctx);
     if (!pso_fits(c, K_ZERO_U32, CTRL_TG) ||
         !(tg == 32u ? pso_fits_sg32(c, k_id, tg) : pso_fits(c, k_id, tg)) ||
         !pso_fits(c, K_MPC_SUMMARY, CTRL_TG)) {
@@ -5812,6 +5847,7 @@ static bm_status encode_balred_internal(
     const bm_ctrl_balred_params *params, uint32_t b0, uint32_t b1,
     int want_summary, BmCtrlScratch **sc_keep)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     if (ctx == NULL || cb == nil || cb.device != ctx->dev) return BM_ERR_ARG;
     bm_status st = bm_ctrl_balred_params_check(params);
     if (st != BM_OK) return st;
@@ -5856,7 +5892,7 @@ static bm_status encode_balred_internal(
                                : (params->p > params->q ? params->p : params->q);
     const int k_id = (max_d <= 16u) ? K_BALRED_16 : (max_d <= 24u) ? K_BALRED_24 : K_BALRED_32;
     const uint32_t tg = (max_d <= 24u) ? 32u : 128u;
-    const ctrl_gpu_cache *c = ctx->cache;
+    const ctrl_gpu_cache *c = lazy_cache_get(ctx);
     if (!pso_fits(c, K_ZERO_U32, CTRL_TG) || !pso_fits_sg32(c, k_id, tg) ||
         !pso_fits(c, K_BALRED_SUMMARY, CTRL_TG)) {
         return BM_ERR_METAL;
@@ -5950,6 +5986,7 @@ static bm_status encode_zono_internal(
     const bm_ctrl_zonotope_params *params, uint32_t b0, uint32_t b1,
     int want_summary, BmCtrlScratch **sc_keep)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     if (ctx == NULL || cb == nil || cb.device != ctx->dev) return BM_ERR_ARG;
     bm_status st = bm_ctrl_zonotope_params_check(params);
     if (st != BM_OK) return st;
@@ -6032,7 +6069,7 @@ static bm_status encode_zono_internal(
     const int use_sram = use_fast || (dyn_bytes <= 19456u);
     const int k_id = use_fast ? K_ZONO_SRAM_FAST : (use_sram ? K_ZONO_SRAM : K_ZONO_GENERAL);
     const uint32_t tg = use_fast ? 32u : 64u;
-    const ctrl_gpu_cache *c = ctx->cache;
+    const ctrl_gpu_cache *c = lazy_cache_get(ctx);
     if (!pso_fits(c, K_ZERO_U32, CTRL_TG) ||
         !(use_fast ? pso_fits_sg32(c, k_id, tg) : pso_fits(c, k_id, tg)) ||
         !pso_fits(c, K_ZONO_SUMMARY, CTRL_TG)) {
@@ -6141,6 +6178,7 @@ static bm_status encode_mppi_internal(
     const bm_ctrl_mppi_params *params, uint32_t b0, uint32_t b1,
     int want_summary, BmCtrlScratch **sc_keep)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     if (ctx == NULL || cb == nil || cb.device != ctx->dev) return BM_ERR_ARG;
     bm_status st = bm_ctrl_mppi_params_check(params);
     if (st != BM_OK) return st;
@@ -6209,7 +6247,7 @@ static bm_status encode_mppi_internal(
     if (check_mtl_overlaps(outs, 4u, ins, 12u)) return BM_ERR_ARG;
 
     const int k_roll = (params->n <= 16u && params->m <= 8u) ? K_MPPI_ROLLOUT_16 : K_MPPI_ROLLOUT;
-    const ctrl_gpu_cache *c = ctx->cache;
+    const ctrl_gpu_cache *c = lazy_cache_get(ctx);
     if (!pso_fits(c, K_ZERO_U32, CTRL_TG) || !pso_fits(c, K_MPPI_PREP, 32u) ||
         !pso_fits_sg32(c, k_roll, 64u) || !pso_fits_sg32(c, K_MPPI_WEIGHT, 64u) ||
         !pso_fits(c, K_MPPI_UPDATE, 64u) || !pso_fits(c, K_MPPI_FINALIZE, 32u) ||

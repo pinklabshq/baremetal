@@ -5397,6 +5397,32 @@ struct bm_gpu_robotics {
     pthread_mutex_t lock;
 };
 
+static pthread_mutex_t g_robotics_build_lock = PTHREAD_MUTEX_INITIALIZER;
+
+// The per-device pipeline cache is built by the first encode that needs it, so
+// a context created for the CPU path never compiles shaders it will not use.
+// The device-keyed lookup stays the single source of truth. Once the cache
+// exists the read is one acquire load; the lock is only taken to build it.
+static robotics_gpu_cache *lazy_cache_build(bm_gpu_robotics *c, char *msg, size_t msg_sz)
+{
+    if (c == NULL) return NULL;
+    robotics_gpu_cache *have = __atomic_load_n(&c->cache, __ATOMIC_ACQUIRE);
+    if (have != NULL) return have;
+    pthread_mutex_lock(&g_robotics_build_lock);
+    if (c->cache == NULL) {
+        robotics_gpu_cache *built = get_robotics_gpu_cache(c->dev, msg, msg_sz);
+        if (built != NULL) __atomic_store_n(&c->cache, built, __ATOMIC_RELEASE);
+    }
+    robotics_gpu_cache *out = __atomic_load_n(&c->cache, __ATOMIC_ACQUIRE);
+    pthread_mutex_unlock(&g_robotics_build_lock);
+    return out;
+}
+
+static robotics_gpu_cache *lazy_cache_get(const bm_gpu_robotics *ctx_in)
+{
+    return lazy_cache_build((bm_gpu_robotics *)ctx_in, NULL, 0u);
+}
+
 static bm_status wait_event_spin(bm_gpu_robotics *eng, uint64_t sig)
 {
     const uint64_t deadline = bm_cpu_now_ns() + ROB_GPU_SPIN_TIMEOUT_NS;
@@ -5587,9 +5613,6 @@ bm_status bm_gpu_robotics_create(void *device, void *queue,
             set_msg(message, message_size, "failed to create MTLCommandQueue");
             return BM_ERR_METAL;
         }
-        robotics_gpu_cache *cache =
-            get_robotics_gpu_cache(dev, message, message_size);
-        if (cache == NULL) return BM_ERR_METAL;
 
         id<MTLSharedEvent> ev = [dev newSharedEvent];
         BmRoboticsScratch *sync_sc = [[BmRoboticsScratch alloc] init];
@@ -5610,11 +5633,19 @@ bm_status bm_gpu_robotics_create(void *device, void *queue,
         eng->queue = q;
         eng->event = ev;
         eng->signal = 0ull;
-        eng->cache = cache;
         eng->sync_scratch = sync_sc;
         eng->encode_pool = pool;
         eng->user_split_frac = 0.0f;
         pthread_mutex_init(&eng->lock, NULL);
+    // A GPU or HETERO context encodes on its first call, so its cache is built
+    // here and a shader that will not compile is reported from create with the
+    // caller's message, as before. CPU and AUTO may never encode, so they build
+    // it on the first encode that needs it.
+    if (mode != BM_ROBOTICS_CPU && mode != BM_ROBOTICS_AUTO &&
+        lazy_cache_build(eng, message, message_size) == NULL) {
+        bm_gpu_robotics_free(eng);
+        return BM_ERR_METAL;
+    }
         *out = eng;
         return BM_OK;
     }
@@ -5697,7 +5728,8 @@ static bm_status encode_fk_jac_sc(
     id<MTLBuffer> sum_buf, size_t sum_off,
     const bm_robotics_fk_jac_params *params, uint32_t b_start, uint32_t b_count)
 {
-    robotics_gpu_cache *c = eng->cache;
+    if (eng != NULL && lazy_cache_get(eng) == NULL) return BM_ERR_METAL;
+    robotics_gpu_cache *c = lazy_cache_get(eng);
     const uint32_t tg = 64u;
     if (!check_tg_fit(c->zero_u32, 1u) || !check_tg_fit(c->fk_jac, tg) ||
         (sum_buf != nil && !check_tg_fit(c->finalize_summary, 1u))) {
@@ -5751,7 +5783,8 @@ static bm_status encode_rnea_sc(
     size_t tau_off, id<MTLBuffer> sum_buf, size_t sum_off, uint32_t b_start,
     uint32_t b_count)
 {
-    robotics_gpu_cache *c = eng->cache;
+    if (eng != NULL && lazy_cache_get(eng) == NULL) return BM_ERR_METAL;
+    robotics_gpu_cache *c = lazy_cache_get(eng);
     if (!ensure_priv(sc, eng->dev, ROB_SC_PRIV_ERR, 16u) ||
         !ensure_sh(sc, eng->dev, ROB_SC_SH_MODEL, sizeof(gpu_rob_model))) {
         return BM_ERR_MEMORY;
@@ -5802,7 +5835,8 @@ static bm_status encode_crba_sc(bm_gpu_robotics *eng, id<MTLCommandBuffer> cb,
                                 id<MTLBuffer> sum_buf, size_t sum_off,
                                 uint32_t b_start, uint32_t b_count)
 {
-    robotics_gpu_cache *c = eng->cache;
+    if (eng != NULL && lazy_cache_get(eng) == NULL) return BM_ERR_METAL;
+    robotics_gpu_cache *c = lazy_cache_get(eng);
     if (!ensure_priv(sc, eng->dev, ROB_SC_PRIV_ERR, 16u) ||
         !ensure_sh(sc, eng->dev, ROB_SC_SH_MODEL, sizeof(gpu_rob_model))) {
         return BM_ERR_MEMORY;
@@ -5851,7 +5885,8 @@ static bm_status encode_aba_sc(
     size_t qdd_off, id<MTLBuffer> sum_buf, size_t sum_off, uint32_t b_start,
     uint32_t b_count)
 {
-    robotics_gpu_cache *c = eng->cache;
+    if (eng != NULL && lazy_cache_get(eng) == NULL) return BM_ERR_METAL;
+    robotics_gpu_cache *c = lazy_cache_get(eng);
     if (!ensure_priv(sc, eng->dev, ROB_SC_PRIV_ERR, 16u) ||
         !ensure_sh(sc, eng->dev, ROB_SC_SH_MODEL, sizeof(gpu_rob_model))) {
         return BM_ERR_MEMORY;
@@ -5946,7 +5981,8 @@ static bm_status encode_step_contact_sc(
     size_t sum_off, const bm_robotics_contact_params *params, uint32_t b_start,
     uint32_t b_count)
 {
-    robotics_gpu_cache *c = eng->cache;
+    if (eng != NULL && lazy_cache_get(eng) == NULL) return BM_ERR_METAL;
+    robotics_gpu_cache *c = lazy_cache_get(eng);
     const int fits_small = (model->n_links <= 32u && model->n_dof <= 32u &&
                             params->n_spheres <= 8u);
     const int use_t1 = (fits_small && b_count >= 64u);
@@ -6080,7 +6116,8 @@ static bm_status encode_ilqr_sc(
     id<MTLBuffer> sum_buf, size_t sum_off,
     const bm_robotics_ilqr_params *params, uint32_t b_start, uint32_t b_count)
 {
-    robotics_gpu_cache *c = eng->cache;
+    if (eng != NULL && lazy_cache_get(eng) == NULL) return BM_ERR_METAL;
+    robotics_gpu_cache *c = lazy_cache_get(eng);
     id<MTLComputePipelineState> pso = c->ilqr_full;
     if (params->n_u <= 8u && params->n_x <= 16u) pso = c->ilqr_sgm16;
     else if (params->n_u <= 8u && params->n_x <= 24u) pso = c->ilqr_sgm24;

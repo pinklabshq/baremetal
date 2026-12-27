@@ -2213,6 +2213,32 @@ struct bm_gpu_qsim {
     pthread_mutex_t lock;
 };
 
+static pthread_mutex_t g_qsim_build_lock = PTHREAD_MUTEX_INITIALIZER;
+
+// The per-device pipeline cache is built by the first encode that needs it, so
+// a context created for the CPU path never compiles shaders it will not use.
+// The device-keyed lookup stays the single source of truth. Once the cache
+// exists the read is one acquire load; the lock is only taken to build it.
+static qsim_gpu_cache *lazy_cache_build(bm_gpu_qsim *c, char *msg, size_t msg_sz)
+{
+    if (c == NULL) return NULL;
+    qsim_gpu_cache *have = __atomic_load_n(&c->cache, __ATOMIC_ACQUIRE);
+    if (have != NULL) return have;
+    pthread_mutex_lock(&g_qsim_build_lock);
+    if (c->cache == NULL) {
+        qsim_gpu_cache *built = get_qsim_gpu_cache(c->dev, msg, msg_sz);
+        if (built != NULL) __atomic_store_n(&c->cache, built, __ATOMIC_RELEASE);
+    }
+    qsim_gpu_cache *out = __atomic_load_n(&c->cache, __ATOMIC_ACQUIRE);
+    pthread_mutex_unlock(&g_qsim_build_lock);
+    return out;
+}
+
+static qsim_gpu_cache *lazy_cache_get(const bm_gpu_qsim *ctx_in)
+{
+    return lazy_cache_build((bm_gpu_qsim *)ctx_in, NULL, 0u);
+}
+
 static bm_status wait_event_spin(bm_gpu_qsim *eng, uint64_t sig)
 {
     const uint64_t deadline = bm_cpu_now_ns() + QSIM_GPU_SPIN_TIMEOUT_NS;
@@ -2400,8 +2426,6 @@ bm_status bm_gpu_qsim_create(void *device, void *queue, bm_qsim_mode mode,
             set_msg(message, message_size, "failed to create MTLCommandQueue");
             return BM_ERR_METAL;
         }
-        qsim_gpu_cache *cache = get_qsim_gpu_cache(dev, message, message_size);
-        if (cache == NULL) return BM_ERR_METAL;
 
         id<MTLSharedEvent> ev = [dev newSharedEvent];
         BmQsimScratch *sync_sc = [[BmQsimScratch alloc] init];
@@ -2421,11 +2445,19 @@ bm_status bm_gpu_qsim_create(void *device, void *queue, bm_qsim_mode mode,
         eng->queue = q;
         eng->event = ev;
         eng->signal = 0ull;
-        eng->cache = cache;
         eng->sync_scratch = sync_sc;
         eng->encode_pool = pool;
         eng->user_split_frac = 0.0f;
         pthread_mutex_init(&eng->lock, NULL);
+    // A GPU or HETERO context encodes on its first call, so its cache is built
+    // here and a shader that will not compile is reported from create with the
+    // caller's message, as before. CPU and AUTO may never encode, so they build
+    // it on the first encode that needs it.
+    if (mode != BM_QSIM_CPU && mode != BM_QSIM_AUTO &&
+        lazy_cache_build(eng, message, message_size) == NULL) {
+        bm_gpu_qsim_free(eng);
+        return BM_ERR_METAL;
+    }
         *out = eng;
         return BM_OK;
     }
@@ -2668,6 +2700,7 @@ bm_status bm_gpu_qsim_apply_1q_f32_encode(bm_gpu_qsim *ctx, void *cb,
                                           uint32_t n_qubits, uint32_t q,
                                           const bm_qsim_c32 u[4])
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     if (ctx == NULL || cb == NULL || psi_in_buf == NULL ||
         psi_out_buf == NULL || u == NULL || n_qubits == 0u ||
         n_qubits > BM_QSIM_MAX_QUBITS || q >= n_qubits) {
@@ -2686,7 +2719,7 @@ bm_status bm_gpu_qsim_apply_1q_f32_encode(bm_gpu_qsim *ctx, void *cb,
             bufs_partial_overlap(in_b, psi_in_off, out_b, psi_out_off, bytes)) {
             return BM_ERR_ARG;
         }
-        if (!check_tg_fit(ctx->cache->apply_1q, 256u)) {
+        if (!check_tg_fit(lazy_cache_get(ctx)->apply_1q, 256u)) {
             return BM_ERR_UNSUPPORTED;
         }
         id<MTLComputeCommandEncoder> enc = [mcb computeCommandEncoder];
@@ -2701,7 +2734,7 @@ bm_status bm_gpu_qsim_apply_1q_f32_encode(bm_gpu_qsim *ctx, void *cb,
             p.u[2u * i] = u[i].re;
             p.u[2u * i + 1u] = u[i].im;
         }
-        [enc setComputePipelineState:ctx->cache->apply_1q];
+        [enc setComputePipelineState:lazy_cache_get(ctx)->apply_1q];
         [enc setBytes:&p length:sizeof p atIndex:0];
         [enc setBuffer:in_b offset:psi_in_off atIndex:1];
         [enc setBuffer:out_b offset:psi_out_off atIndex:2];
@@ -2720,6 +2753,7 @@ bm_status bm_gpu_qsim_apply_2q_f32_encode(bm_gpu_qsim *ctx, void *cb,
                                           uint32_t n_qubits, uint32_t q0,
                                           uint32_t q1, const bm_qsim_c32 u[16])
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     if (ctx == NULL || cb == NULL || psi_in_buf == NULL ||
         psi_out_buf == NULL || u == NULL || n_qubits < 2u ||
         n_qubits > BM_QSIM_MAX_QUBITS || q0 >= n_qubits || q1 >= n_qubits ||
@@ -2739,7 +2773,7 @@ bm_status bm_gpu_qsim_apply_2q_f32_encode(bm_gpu_qsim *ctx, void *cb,
             bufs_partial_overlap(in_b, psi_in_off, out_b, psi_out_off, bytes)) {
             return BM_ERR_ARG;
         }
-        if (!check_tg_fit(ctx->cache->apply_2q, 256u)) {
+        if (!check_tg_fit(lazy_cache_get(ctx)->apply_2q, 256u)) {
             return BM_ERR_UNSUPPORTED;
         }
         id<MTLComputeCommandEncoder> enc = [mcb computeCommandEncoder];
@@ -2757,7 +2791,7 @@ bm_status bm_gpu_qsim_apply_2q_f32_encode(bm_gpu_qsim *ctx, void *cb,
             p.u[2u * i] = u[i].re;
             p.u[2u * i + 1u] = u[i].im;
         }
-        [enc setComputePipelineState:ctx->cache->apply_2q];
+        [enc setComputePipelineState:lazy_cache_get(ctx)->apply_2q];
         [enc setBytes:&p length:sizeof p atIndex:0];
         [enc setBuffer:in_b offset:psi_in_off atIndex:1];
         [enc setBuffer:out_b offset:psi_out_off atIndex:2];
@@ -2777,6 +2811,7 @@ bm_status bm_gpu_qsim_apply_diag_f32_encode(bm_gpu_qsim *ctx, void *cb,
                                             size_t diag_off,
                                             const bm_qsim_diag_desc *desc)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     if (ctx == NULL || cb == NULL || psi_in_buf == NULL ||
         psi_out_buf == NULL) {
         return BM_ERR_ARG;
@@ -2810,7 +2845,7 @@ bm_status bm_gpu_qsim_apply_diag_f32_encode(bm_gpu_qsim *ctx, void *cb,
                 return BM_ERR_ARG;
             }
         }
-        if (!check_tg_fit(ctx->cache->apply_diag, 256u)) {
+        if (!check_tg_fit(lazy_cache_get(ctx)->apply_diag, 256u)) {
             return BM_ERR_UNSUPPORTED;
         }
         id<MTLComputeCommandEncoder> enc = [mcb computeCommandEncoder];
@@ -2828,11 +2863,11 @@ bm_status bm_gpu_qsim_apply_diag_f32_encode(bm_gpu_qsim *ctx, void *cb,
         for (uint32_t i = 0u; i < desc->n_targets; i++) {
             p.targets[i] = desc->targets[i];
         }
-        [enc setComputePipelineState:ctx->cache->apply_diag];
+        [enc setComputePipelineState:lazy_cache_get(ctx)->apply_diag];
         [enc setBytes:&p length:sizeof p atIndex:0];
         [enc setBuffer:in_b offset:psi_in_off atIndex:1];
         [enc setBuffer:out_b offset:psi_out_off atIndex:2];
-        [enc setBuffer:(diag_b != nil ? diag_b : ctx->cache->ro_dummy)
+        [enc setBuffer:(diag_b != nil ? diag_b : lazy_cache_get(ctx)->ro_dummy)
                 offset:(diag_b != nil ? diag_off : 0u)
                atIndex:3];
         const NSUInteger tg = n_amps < 256ull ? (NSUInteger)n_amps : 256u;
@@ -2849,7 +2884,8 @@ static bm_status encode_circuit_with_scratch(
     id<MTLBuffer> in_b, size_t in_off, id<MTLBuffer> out_b, size_t out_off,
     const qsim_plan *plan, uint32_t n_qubits)
 {
-    qsim_gpu_cache *c = ctx->cache;
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
+    qsim_gpu_cache *c = lazy_cache_get(ctx);
     if (!check_tg_fit(c->init_basis, 256u) ||
         !check_tg_fit(c->copy_f32, 256u) ||
         !check_tg_fit(c->block6_direct, 128u) ||
@@ -3005,7 +3041,8 @@ static bm_status encode_pauli_with_scratch(
     id<MTLBuffer> sum_b, size_t sum_off, uint32_t n_qubits, uint32_t n_terms,
     uint64_t i_start, uint64_t i_end)
 {
-    qsim_gpu_cache *c = ctx->cache;
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
+    qsim_gpu_cache *c = lazy_cache_get(ctx);
     if (!check_tg_fit(c->pauli_part, 256u) ||
         !check_tg_fit(c->pauli_high_xm, 256u) ||
         !check_tg_fit(c->pauli_reduce, 256u)) {
@@ -3251,7 +3288,8 @@ static bm_status encode_born_with_scratch(
     size_t shots_off, id<MTLBuffer> sum_b, size_t sum_off,
     const bm_qsim_sample_params *params)
 {
-    qsim_gpu_cache *c = ctx->cache;
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
+    qsim_gpu_cache *c = lazy_cache_get(ctx);
     if (!check_tg_fit(c->zero_u32, 32u) ||
         !check_tg_fit(c->born_blocks, 256u) ||
         !check_tg_fit(c->born_scan_chunk, 256u) ||
@@ -3439,7 +3477,8 @@ static bm_status encode_adjoint_with_scratch(
     const bm_qsim_adjoint_params *params, uint32_t *fwd_blk_out,
     uint32_t *bwd_blk_out)
 {
-    qsim_gpu_cache *c = ctx->cache;
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
+    qsim_gpu_cache *c = lazy_cache_get(ctx);
     if (!check_tg_fit(c->zero_f32, 256u) ||
         !check_tg_fit(c->init_basis, 256u) ||
         !check_tg_fit(c->copy_f32, 256u) ||
@@ -3890,7 +3929,7 @@ bm_status bm_gpu_qsim_apply_1q_f32(bm_gpu_qsim *ctx, void *psi_in_buf,
                                             (bm_qsim_c32 *)out_b.contents,
                                             n_qubits, q, u, threads);
         }
-        if (!check_tg_fit(ctx->cache->apply_1q, 256u)) {
+        if (!check_tg_fit(lazy_cache_get(ctx)->apply_1q, 256u)) {
             return BM_ERR_UNSUPPORTED;
         }
 
@@ -3931,7 +3970,7 @@ bm_status bm_gpu_qsim_apply_1q_f32(bm_gpu_qsim *ctx, void *psi_in_buf,
                 p.u[2u * i] = u[i].re;
                 p.u[2u * i + 1u] = u[i].im;
             }
-            [enc setComputePipelineState:ctx->cache->apply_1q];
+            [enc setComputePipelineState:lazy_cache_get(ctx)->apply_1q];
             [enc setBytes:&p length:sizeof p atIndex:0];
             [enc setBuffer:in_b offset:0u atIndex:1];
             [enc setBuffer:out_b offset:0u atIndex:2];
@@ -4024,7 +4063,7 @@ bm_status bm_gpu_qsim_apply_2q_f32(bm_gpu_qsim *ctx, void *psi_in_buf,
                                             (bm_qsim_c32 *)out_b.contents,
                                             n_qubits, q0, q1, u, threads);
         }
-        if (!check_tg_fit(ctx->cache->apply_2q, 256u)) {
+        if (!check_tg_fit(lazy_cache_get(ctx)->apply_2q, 256u)) {
             return BM_ERR_UNSUPPORTED;
         }
 
@@ -4070,7 +4109,7 @@ bm_status bm_gpu_qsim_apply_2q_f32(bm_gpu_qsim *ctx, void *psi_in_buf,
                 p.u[2u * i] = u[i].re;
                 p.u[2u * i + 1u] = u[i].im;
             }
-            [enc setComputePipelineState:ctx->cache->apply_2q];
+            [enc setComputePipelineState:lazy_cache_get(ctx)->apply_2q];
             [enc setBytes:&p length:sizeof p atIndex:0];
             [enc setBuffer:in_b offset:0u atIndex:1];
             [enc setBuffer:out_b offset:0u atIndex:2];
@@ -4178,7 +4217,7 @@ bm_status bm_gpu_qsim_apply_diag_f32(bm_gpu_qsim *ctx, void *psi_in_buf,
                     : NULL,
                 desc);
         }
-        if (!check_tg_fit(ctx->cache->apply_diag, 256u)) {
+        if (!check_tg_fit(lazy_cache_get(ctx)->apply_diag, 256u)) {
             return BM_ERR_UNSUPPORTED;
         }
         const uint64_t align = cacheline_step_u64(sizeof(bm_qsim_c32));
@@ -4227,11 +4266,11 @@ bm_status bm_gpu_qsim_apply_diag_f32(bm_gpu_qsim *ctx, void *psi_in_buf,
             for (uint32_t i = 0u; i < desc->n_targets; i++) {
                 p.targets[i] = desc->targets[i];
             }
-            [enc setComputePipelineState:ctx->cache->apply_diag];
+            [enc setComputePipelineState:lazy_cache_get(ctx)->apply_diag];
             [enc setBytes:&p length:sizeof p atIndex:0];
             [enc setBuffer:in_b offset:0u atIndex:1];
             [enc setBuffer:out_b offset:0u atIndex:2];
-            [enc setBuffer:(diag_b != nil ? diag_b : ctx->cache->ro_dummy)
+            [enc setBuffer:(diag_b != nil ? diag_b : lazy_cache_get(ctx)->ro_dummy)
                     offset:0u
                    atIndex:3];
             const NSUInteger tg = g_n < 256ull ? (NSUInteger)g_n : 256u;
@@ -4334,7 +4373,7 @@ bm_status bm_gpu_qsim_run_circuit_f32(bm_gpu_qsim *ctx, void *psi_in_buf,
         if (eff == BM_QSIM_HETERO && plan.n_steps > 0u &&
             (ctx->user_split_frac > 0.0f ||
              params->n_qubits >= QSIM_HETERO_MIN_QUBITS)) {
-            qsim_gpu_cache *c = ctx->cache;
+            qsim_gpu_cache *c = lazy_cache_get(ctx);
             if (!check_tg_fit(c->block6_direct, 128u) ||
                 !check_tg_fit(c->block6_coalesced, 128u) ||
                 !check_tg_fit(c->block_small, 32u) ||
@@ -4875,9 +4914,9 @@ bm_status bm_gpu_qsim_sample_shots_f32(bm_gpu_qsim *ctx, void *psi_buf,
             (ctx->user_split_frac > 0.0f ||
              params->n_qubits >= QSIM_HETERO_MIN_QUBITS) &&
             (uint64_t)params->n_shots >= 2ull * shot_align) {
-            if (!check_tg_fit(ctx->cache->zero_u32, 32u) ||
-                !check_tg_fit(ctx->cache->born_blocks, 256u) ||
-                !check_tg_fit(ctx->cache->born_shots, 256u)) {
+            if (!check_tg_fit(lazy_cache_get(ctx)->zero_u32, 32u) ||
+                !check_tg_fit(lazy_cache_get(ctx)->born_blocks, 256u) ||
+                !check_tg_fit(lazy_cache_get(ctx)->born_shots, 256u)) {
                 pthread_mutex_unlock(&ctx->lock);
                 return BM_ERR_UNSUPPORTED;
             }
@@ -4925,7 +4964,7 @@ bm_status bm_gpu_qsim_sample_shots_f32(bm_gpu_qsim *ctx, void *psi_buf,
                     return BM_ERR_METAL;
                 }
                 const uint32_t one = 1u;
-                [enc1 setComputePipelineState:ctx->cache->zero_u32];
+                [enc1 setComputePipelineState:lazy_cache_get(ctx)->zero_u32];
                 [enc1 setBuffer:ctx->sync_scratch->_sh[QSIM_SC_SH_STAT]
                          offset:0u
                         atIndex:0];
@@ -4938,7 +4977,7 @@ bm_status bm_gpu_qsim_sample_shots_f32(bm_gpu_qsim *ctx, void *psi_buf,
                 bp1.n_blocks = n_blocks;
                 bp1.b_start = 0ull;
                 bp1.b_count = g_blk;
-                [enc1 setComputePipelineState:ctx->cache->born_blocks];
+                [enc1 setComputePipelineState:lazy_cache_get(ctx)->born_blocks];
                 [enc1 setBytes:&bp1 length:sizeof bp1 atIndex:0];
                 [enc1 setBuffer:psi_b offset:0u atIndex:1];
                 [enc1 setBuffer:ctx->sync_scratch->_sh[QSIM_SC_SH_EXTRA]
@@ -5053,7 +5092,7 @@ bm_status bm_gpu_qsim_sample_shots_f32(bm_gpu_qsim *ctx, void *psi_buf,
             bp2.s_count = g_s;
             bp2.seed_lo = (uint32_t)(params->seed & 0xFFFFFFFFull);
             bp2.seed_hi = (uint32_t)(params->seed >> 32);
-            [enc2 setComputePipelineState:ctx->cache->born_shots];
+            [enc2 setComputePipelineState:lazy_cache_get(ctx)->born_shots];
             [enc2 setBytes:&bp2 length:sizeof bp2 atIndex:0];
             [enc2 setBuffer:psi_b offset:0u atIndex:1];
             [enc2 setBuffer:ctx->sync_scratch->_sh[QSIM_SC_SH_EXTRA]

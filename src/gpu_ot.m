@@ -4243,6 +4243,32 @@ struct bm_gpu_ot {
     pthread_mutex_t lock;
 };
 
+static pthread_mutex_t g_ot_build_lock = PTHREAD_MUTEX_INITIALIZER;
+
+// The per-device pipeline cache is built by the first encode that needs it, so
+// a context created for the CPU path never compiles shaders it will not use.
+// The device-keyed lookup stays the single source of truth. Once the cache
+// exists the read is one acquire load; the lock is only taken to build it.
+static ot_gpu_cache *lazy_cache_build(bm_gpu_ot *c, char *msg, size_t msg_sz)
+{
+    if (c == NULL) return NULL;
+    ot_gpu_cache *have = __atomic_load_n(&c->cache, __ATOMIC_ACQUIRE);
+    if (have != NULL) return have;
+    pthread_mutex_lock(&g_ot_build_lock);
+    if (c->cache == NULL) {
+        ot_gpu_cache *built = get_ot_gpu_cache(c->dev, msg, msg_sz);
+        if (built != NULL) __atomic_store_n(&c->cache, built, __ATOMIC_RELEASE);
+    }
+    ot_gpu_cache *out = __atomic_load_n(&c->cache, __ATOMIC_ACQUIRE);
+    pthread_mutex_unlock(&g_ot_build_lock);
+    return out;
+}
+
+static ot_gpu_cache *lazy_cache_get(const bm_gpu_ot *ctx_in)
+{
+    return lazy_cache_build((bm_gpu_ot *)ctx_in, NULL, 0u);
+}
+
 static bm_status wait_event_spin(bm_gpu_ot *eng, uint64_t sig)
 {
     const uint64_t deadline = bm_cpu_now_ns() + OT_GPU_SPIN_TIMEOUT_NS;
@@ -4462,10 +4488,6 @@ bm_status bm_gpu_ot_create(void *device, void *queue, bm_ot_mode mode,
             return BM_ERR_METAL;
         }
     }
-    ot_gpu_cache *cache = get_ot_gpu_cache(dev, message, message_size);
-    if (cache == NULL) {
-        return BM_ERR_METAL;
-    }
     id<MTLSharedEvent> ev = [dev newSharedEvent];
     BmOtScratch *sc = [[BmOtScratch alloc] init];
     BmOtScratchPool *pool = [[BmOtScratchPool alloc] init];
@@ -4482,10 +4504,18 @@ bm_status bm_gpu_ot_create(void *device, void *queue, bm_ot_mode mode,
     eng->dev = dev;
     eng->queue = q;
     eng->event = ev;
-    eng->cache = cache;
     eng->sync_scratch = sc;
     eng->encode_pool = pool;
     pthread_mutex_init(&eng->lock, NULL);
+    // A GPU or HETERO context encodes on its first call, so its cache is built
+    // here and a shader that will not compile is reported from create with the
+    // caller's message, as before. CPU and AUTO may never encode, so they build
+    // it on the first encode that needs it.
+    if (mode != BM_OT_CPU && mode != BM_OT_AUTO &&
+        lazy_cache_build(eng, message, message_size) == NULL) {
+        bm_gpu_ot_free(eng);
+        return BM_ERR_METAL;
+    }
     *out = eng;
     return BM_OK;
 }
@@ -4536,7 +4566,8 @@ static bm_status encode_flash_sinkhorn_core(
     size_t g_off, id<MTLBuffer> sum_b, size_t sum_off, int compute_summary,
     const ot_gpu_sk_cfg *cfg)
 {
-    ot_gpu_cache *c = ctx->cache;
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
+    ot_gpu_cache *c = lazy_cache_get(ctx);
     id<MTLComputePipelineState> lse_pso =
         (d <= 64u) ? c->flash_lse_d64 : c->flash_lse;
     const uint32_t lse_tg = (d <= 64u) ? 128u : 256u;
@@ -4788,7 +4819,8 @@ static bm_status encode_dense_sinkhorn_core(
     size_t p_off, id<MTLBuffer> sum_b, size_t sum_off, int compute_summary,
     const ot_gpu_sk_cfg *cfg)
 {
-    ot_gpu_cache *c = ctx->cache;
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
+    ot_gpu_cache *c = lazy_cache_get(ctx);
     if (!pso_supports_tg(c->sk_init, 256u) ||
         !pso_supports_tg(c->prep_colvec, 256u) ||
         !pso_supports_tg(c->dense_lse_row, 128u) ||
@@ -5021,7 +5053,8 @@ static bm_status encode_barycentric_core(
     id<MTLBuffer> vb, size_t v_off, id<MTLBuffer> tb, size_t t_off,
     bm_ot_metric metric, float eps)
 {
-    ot_gpu_cache *c = ctx->cache;
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
+    ot_gpu_cache *c = lazy_cache_get(ctx);
     id<MTLComputePipelineState> bary_pso = c->bary_flash;
     uint32_t bary_tg = 128u;
     uint32_t bary_bk = 64u;
@@ -5208,7 +5241,8 @@ static bm_status encode_sw_core(
     size_t proj_off, id<MTLBuffer> dist_b, size_t dist_off, int finalize_dist,
     uint32_t p_exp, uint64_t seed, uint32_t flags)
 {
-    ot_gpu_cache *c = ctx->cache;
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
+    ot_gpu_cache *c = lazy_cache_get(ctx);
     if (!pso_supports_tg(c->sw_gen_theta, 32u) ||
         !pso_supports_tg(c->sw_ortho_theta, 256u) ||
         !pso_supports_tg(c->sw_proj, 256u) ||
@@ -5409,7 +5443,8 @@ static bm_status encode_auction_prep_and_sweeps(
     size_t assign_off, id<MTLBuffer> sum_b, size_t sum_off, int do_prep,
     uint32_t sweeps, int do_finalize, const bm_ot_auction_params *params)
 {
-    ot_gpu_cache *c = ctx->cache;
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
+    ot_gpu_cache *c = lazy_cache_get(ctx);
     if (!pso_supports_tg(c->auc_row_min, 256u) ||
         !pso_supports_tg(c->auc_col_min, 256u) ||
         !pso_supports_tg(c->auc_col_sub, 256u) ||
@@ -6099,7 +6134,7 @@ bm_status bm_gpu_ot_sinkhorn_f32(bm_gpu_ot *ctx, uint32_t n, uint32_t m,
             float *fp_h = (float *)fb.contents;
             float *gp_h = (float *)gb.contents;
 
-            ot_gpu_cache *c = ctx->cache;
+            ot_gpu_cache *c = lazy_cache_get(ctx);
             id<MTLComputePipelineState> lse_pso =
                 (d <= 64u) ? c->flash_lse_d64 : c->flash_lse;
             const uint32_t lse_tg = (d <= 64u) ? 128u : 256u;
@@ -6634,7 +6669,7 @@ bm_status bm_gpu_ot_sinkhorn_dense_f32(bm_gpu_ot *ctx, uint32_t n, uint32_t m,
                 pthread_mutex_unlock(&ctx->lock);
                 return BM_ERR_MEMORY;
             }
-            ot_gpu_cache *c = ctx->cache;
+            ot_gpu_cache *c = lazy_cache_get(ctx);
             if (!pso_supports_tg(c->dense_lse_row, 128u) ||
                 !pso_supports_tg(c->dense_lse_col_chunk, 128u) ||
                 !pso_supports_tg(c->dense_lse_col_merge, 256u) ||

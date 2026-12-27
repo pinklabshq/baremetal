@@ -4563,6 +4563,32 @@ struct bm_gpu_photonics {
     uint32_t next_evict[PHOP_COUNT];
 };
 
+static pthread_mutex_t g_photonics_build_lock = PTHREAD_MUTEX_INITIALIZER;
+
+// The per-device pipeline cache is built by the first encode that needs it, so
+// a context created for the CPU path never compiles shaders it will not use.
+// The device-keyed lookup stays the single source of truth. Once the cache
+// exists the read is one acquire load; the lock is only taken to build it.
+static ph_gpu_cache *lazy_cache_build(bm_gpu_photonics *c, char *msg, size_t msg_sz)
+{
+    if (c == NULL) return NULL;
+    ph_gpu_cache *have = __atomic_load_n(&c->cache, __ATOMIC_ACQUIRE);
+    if (have != NULL) return have;
+    pthread_mutex_lock(&g_photonics_build_lock);
+    if (c->cache == NULL) {
+        ph_gpu_cache *built = get_ph_gpu_cache(c->dev, msg, msg_sz);
+        if (built != NULL) __atomic_store_n(&c->cache, built, __ATOMIC_RELEASE);
+    }
+    ph_gpu_cache *out = __atomic_load_n(&c->cache, __ATOMIC_ACQUIRE);
+    pthread_mutex_unlock(&g_photonics_build_lock);
+    return out;
+}
+
+static ph_gpu_cache *lazy_cache_get(const bm_gpu_photonics *ctx_in)
+{
+    return lazy_cache_build((bm_gpu_photonics *)ctx_in, NULL, 0u);
+}
+
 static inline uint64_t ph_shape_key(uint32_t op, uint64_t a, uint64_t b,
                                     uint64_t c, uint64_t d)
 {
@@ -4800,8 +4826,6 @@ bm_status bm_gpu_photonics_create(void *device, void *queue,
         set_msg(message, message_size, "command queue device mismatch");
         return BM_ERR_ARG;
     }
-    ph_gpu_cache *cache = get_ph_gpu_cache(dev, message, message_size);
-    if (cache == NULL) return BM_ERR_METAL;
     BmPhScratchPool *pool = [[BmPhScratchPool alloc] init];
     if (pool == nil) {
         set_msg(message, message_size, "failed to allocate scratch pool");
@@ -4815,11 +4839,19 @@ bm_status bm_gpu_photonics_create(void *device, void *queue,
     }
     ctx->dev = dev;
     ctx->queue = q;
-    ctx->cache = cache;
     ctx->pool = pool;
     ctx->mode = mode;
     ctx->split_override = 0.0f;
     pthread_mutex_init(&ctx->cal_lock, NULL);
+    // A GPU or HETERO context encodes on its first call, so its cache is built
+    // here and a shader that will not compile is reported from create with the
+    // caller's message, as before. CPU and AUTO may never encode, so they build
+    // it on the first encode that needs it.
+    if (mode != BM_PHOTONICS_CPU && mode != BM_PHOTONICS_AUTO &&
+        lazy_cache_build(ctx, message, message_size) == NULL) {
+        bm_gpu_photonics_free(ctx);
+        return BM_ERR_METAL;
+    }
     *out = ctx;
     return BM_OK;
 }
@@ -4919,6 +4951,7 @@ static bm_status tmm_encode_range(
     bm_photonics_buf summary, const bm_photonics_tmm_params *params,
     uint32_t b0, uint32_t b1, int want_diag)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     uint32_t span = b1 - b0;
     ph_need need;
     memset(&need, 0, sizeof need);
@@ -4926,7 +4959,7 @@ static bm_status tmm_encode_range(
     need.sh[SH_STAT] = sizeof(PhStatHost);
     if (!sc_prepare(sc, ctx->dev, &need)) return BM_ERR_MEMORY;
 
-    const ph_gpu_cache *c = ctx->cache;
+    const ph_gpu_cache *c = lazy_cache_get(ctx);
     if (!pso_fits(c, K_TMM_VAL, 256u) || !pso_fits(c, K_TMM_SOLVE, 256u) ||
         !pso_fits(c, K_SUMMARY_F32, 256u)) {
         return BM_ERR_UNSUPPORTED;
@@ -5233,6 +5266,7 @@ static bm_status mode_encode_core(
     bm_photonics_buf summary, const bm_photonics_mode_params *params,
     int want_diag)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     uint32_t nx = params->nx, ny = params->ny, K = params->n_modes;
     size_t nn = (size_t)nx * ny;
     uint32_t P = K + 4u;
@@ -5272,7 +5306,7 @@ static bm_status mode_encode_core(
     need.sh[SH_STAT] = sizeof(PhStatHost);
     if (!sc_prepare(sc, ctx->dev, &need)) return BM_ERR_MEMORY;
 
-    const ph_gpu_cache *c = ctx->cache;
+    const ph_gpu_cache *c = lazy_cache_get(ctx);
     if (!pso_fits(c, K_MODE_SCAN_N, 256u) || !pso_fits(c, K_MODE_SETUP, 256u) ||
         !pso_fits(c, K_MODE_INIT, 256u) || !pso_fits(c, K_MODE_BLOCK_AP, 256u) ||
         !pso_fits(c, K_MODE_GRAM, 256u) ||
@@ -5915,6 +5949,7 @@ static bm_status bpm_encode_core(
     bm_photonics_buf summary, const bm_photonics_bpm_params *params,
     int want_diag)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     uint32_t B = params->batch, nx = params->nx, ns = params->n_steps;
     int tier = (nx >= 32u && nx <= 512u) ? 0
                : ((nx >= 513u && nx <= 1024u) ? 1 : 2);
@@ -5929,7 +5964,7 @@ static bm_status bpm_encode_core(
     need.sh[SH_STAT] = sizeof(PhStatHost);
     if (!sc_prepare(sc, ctx->dev, &need)) return BM_ERR_MEMORY;
 
-    const ph_gpu_cache *c = ctx->cache;
+    const ph_gpu_cache *c = lazy_cache_get(ctx);
     int k_sol = (tier == 0) ? K_BPM_SG32 : (tier == 1 ? K_BPM_TG64 : K_BPM_GEN);
     uint32_t tg_sz = (tier == 0) ? 32u : (tier == 1 ? 64u : 64u);
     if (!pso_fits(c, K_BPM_VAL, 256u) ||
@@ -6205,6 +6240,7 @@ static bm_status nlse_encode_range(
     const bm_photonics_nlse_params *params, uint32_t b0, uint32_t b1,
     int want_diag, int is_sync)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     uint32_t span = b1 - b0, N = params->n_fft;
     uint32_t log2_n = 0u;
     for (uint32_t t = N; t > 1u; t >>= 1u) log2_n++;
@@ -6244,7 +6280,7 @@ static bm_status nlse_encode_range(
     bm_photonics_build_raman_h(N, (double)params->dt, tau1, tau2,
                                (float *)sc->_sh[SH_RAMAN].contents);
 
-    const ph_gpu_cache *c = ctx->cache;
+    const ph_gpu_cache *c = lazy_cache_get(ctx);
     uint32_t tg_sz = (use_tg ? (N >> 2u) : (N >> 1u));
     if (tg_sz > 256u) tg_sz = 256u;
     if (tg_sz < 32u) tg_sz = 32u;
@@ -6568,6 +6604,7 @@ static bm_status pwe_encode_range(
     bm_photonics_buf summary, const bm_photonics_pwe_params *params,
     uint32_t b0, uint32_t b1, int want_diag)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     uint32_t span = b1 - b0, N = params->n_pw;
     uint32_t nb = params->n_bands == 0u ? N : params->n_bands;
     int tier = (N <= 32u) ? 0 : ((N <= 60u) ? 1 : 2);
@@ -6588,7 +6625,7 @@ static bm_status pwe_encode_range(
     need.sh[SH_STAT] = sizeof(PhStatHost);
     if (!sc_prepare(sc, ctx->dev, &need)) return BM_ERR_MEMORY;
 
-    const ph_gpu_cache *c = ctx->cache;
+    const ph_gpu_cache *c = lazy_cache_get(ctx);
     int k_sol = (tier == 0) ? K_PWE_SG32 : (tier == 1 ? K_PWE_TG64 : K_PWE_GEN);
     uint32_t tg_sz = (tier == 0) ? 32u : 64u;
     if (!pso_fits(c, K_PWE_VAL, 256u) ||
@@ -6946,6 +6983,7 @@ static bm_status circuit_encode_range(
     bm_photonics_buf summary, const bm_photonics_circuit_params *params,
     uint32_t b0, uint32_t b1, int want_diag)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     uint32_t span = b1 - b0, N = params->n_ports;
     uint32_t n_mzi = (N * (N - 1u)) / 2u;
     int need_mzi = (params->kind == BM_PHOTONICS_CIRCUIT_MZI ||
@@ -6957,7 +6995,7 @@ static bm_status circuit_encode_range(
     need.sh[SH_STAT] = sizeof(PhStatHost);
     if (!sc_prepare(sc, ctx->dev, &need)) return BM_ERR_MEMORY;
 
-    const ph_gpu_cache *c = ctx->cache;
+    const ph_gpu_cache *c = lazy_cache_get(ctx);
     int k_sol = K_CIRC_RING;
     uint32_t tg_sz = 256u;
     int need_sg32 = 0;

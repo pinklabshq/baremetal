@@ -2411,6 +2411,32 @@ struct bm_gpu_transport {
     pthread_mutex_t lock;
 };
 
+static pthread_mutex_t g_transport_build_lock = PTHREAD_MUTEX_INITIALIZER;
+
+// The per-device pipeline cache is built by the first encode that needs it, so
+// a context created for the CPU path never compiles shaders it will not use.
+// The device-keyed lookup stays the single source of truth. Once the cache
+// exists the read is one acquire load; the lock is only taken to build it.
+static tr_gpu_cache *lazy_cache_build(bm_gpu_transport *c, char *msg, size_t msg_sz)
+{
+    if (c == NULL) return NULL;
+    tr_gpu_cache *have = __atomic_load_n(&c->cache, __ATOMIC_ACQUIRE);
+    if (have != NULL) return have;
+    pthread_mutex_lock(&g_transport_build_lock);
+    if (c->cache == NULL) {
+        tr_gpu_cache *built = get_tr_gpu_cache(c->dev, msg, msg_sz);
+        if (built != NULL) __atomic_store_n(&c->cache, built, __ATOMIC_RELEASE);
+    }
+    tr_gpu_cache *out = __atomic_load_n(&c->cache, __ATOMIC_ACQUIRE);
+    pthread_mutex_unlock(&g_transport_build_lock);
+    return out;
+}
+
+static tr_gpu_cache *lazy_cache_get(const bm_gpu_transport *ctx_in)
+{
+    return lazy_cache_build((bm_gpu_transport *)ctx_in, NULL, 0u);
+}
+
 static bm_status wait_event_spin(bm_gpu_transport *eng, uint64_t sig)
 {
     const uint64_t deadline = bm_cpu_now_ns() + TR_GPU_SPIN_TIMEOUT_NS;
@@ -2723,8 +2749,6 @@ bm_status bm_gpu_transport_create(void *device, void *queue,
             set_msg(message, message_size, "failed to create MTLCommandQueue");
             return BM_ERR_METAL;
         }
-        tr_gpu_cache *cache = get_tr_gpu_cache(dev, message, message_size);
-        if (cache == NULL) return BM_ERR_METAL;
         id<MTLSharedEvent> ev = [dev newSharedEvent];
         BmTransportScratch *sync_sc = [[BmTransportScratch alloc] init];
         BmTransportScratchPool *pool = [[BmTransportScratchPool alloc] init];
@@ -2744,11 +2768,19 @@ bm_status bm_gpu_transport_create(void *device, void *queue,
         eng->queue = q;
         eng->event = ev;
         eng->signal = 0ull;
-        eng->cache = cache;
         eng->sync_scratch = sync_sc;
         eng->encode_pool = pool;
         eng->user_split_frac = 0.0f;
         pthread_mutex_init(&eng->lock, NULL);
+    // A GPU or HETERO context encodes on its first call, so its cache is built
+    // here and a shader that will not compile is reported from create with the
+    // caller's message, as before. CPU and AUTO may never encode, so they build
+    // it on the first encode that needs it.
+    if (mode != BM_TRANSPORT_CPU && mode != BM_TRANSPORT_AUTO &&
+        lazy_cache_build(eng, message, message_size) == NULL) {
+        bm_gpu_transport_free(eng);
+        return BM_ERR_METAL;
+    }
         *out = eng;
         return BM_OK;
     }
@@ -3093,7 +3125,7 @@ static bm_status ray_core(bm_gpu_transport *ctx, id<MTLCommandBuffer> cb,
                           const ray_args *a, const bm_transport_ray_params *p,
                           int stats, id<MTLBuffer> sum, size_t so)
 {
-    tr_gpu_cache *c = ctx->cache;
+    tr_gpu_cache *c = lazy_cache_get(ctx);
     const int need_psos[] = {P_ZERO, P_CHECK, P_RAY, P_FIN};
     if (!all_fit(c, need_psos, 4)) return BM_ERR_METAL;
     tr_gp gp;
@@ -3195,7 +3227,7 @@ static bm_status mc_core(bm_gpu_transport *ctx, id<MTLCommandBuffer> cb,
                          const mc_args *a, const bm_transport_mc_params *p,
                          int stats, id<MTLBuffer> sum, size_t so)
 {
-    tr_gpu_cache *c = ctx->cache;
+    tr_gpu_cache *c = lazy_cache_get(ctx);
     const int need_psos[] = {P_ZERO, P_CHECK, P_EMIT, P_SCAN32, P_SCAN64,
                              P_SCANADD, P_COMB, P_PHOTON, P_PAIRS, P_COPY,
                              P_FIN, P_ADD};
@@ -3310,7 +3342,7 @@ static bm_status keff_core(bm_gpu_transport *ctx, id<MTLCommandBuffer> cb,
                            const bm_transport_keff_params *p,
                            id<MTLBuffer> sum, size_t so)
 {
-    tr_gpu_cache *c = ctx->cache;
+    tr_gpu_cache *c = lazy_cache_get(ctx);
     const int need_psos[] = {P_ZERO, P_KSETUP, P_KCHECK, P_KBINS, P_KTRACK,
                              P_SCAN32, P_SCAN64, P_SCANADD, P_KFINAL,
                              P_KRESAMPLE, P_COPY, P_FIN};
@@ -3509,7 +3541,7 @@ static bm_status sn_core(bm_gpu_transport *ctx, id<MTLCommandBuffer> cb,
                          const bm_transport_sn_params *p, const sn_quad *qd,
                          int stats, id<MTLBuffer> sum, size_t so)
 {
-    tr_gpu_cache *c = ctx->cache;
+    tr_gpu_cache *c = lazy_cache_get(ctx);
     const int need_psos[] = {P_ZERO, P_CHECK, P_SWEEP, P_SNUPD, P_SNCONV,
                              P_SNBAL, P_FIN};
     if (!all_fit(c, need_psos, 7)) return BM_ERR_METAL;
@@ -3643,7 +3675,7 @@ static bm_status fld_core(bm_gpu_transport *ctx, id<MTLCommandBuffer> cb,
                           id<MTLBuffer> sum, size_t so, uint32_t iters,
                           int spec)
 {
-    tr_gpu_cache *c = ctx->cache;
+    tr_gpu_cache *c = lazy_cache_get(ctx);
     const int need_psos[] = {P_ZERO, P_CHECK, P_FCOEF, P_FSCALE, P_FVEC,
                              P_FSCALAR, P_FFLUX, P_SUMC, P_FIN};
     if (!all_fit(c, need_psos, 9)) return BM_ERR_METAL;
@@ -4135,7 +4167,7 @@ bm_status bm_gpu_transport_ray_tau_f32(bm_gpu_transport *ctx, uint32_t n,
                                                 fptr(a.sig.b),
                                                 fptr_w(a.out.b), p, info);
         }
-        tr_gpu_cache *c = ctx->cache;
+        tr_gpu_cache *c = lazy_cache_get(ctx);
         const int stats = info != NULL;
         const tr_run r = {OP_RAY,
                           shape_key(n, p->grid.nx, p->grid.ny, p->grid.nz,
@@ -4219,7 +4251,7 @@ bm_status bm_gpu_transport_mc_radiative_f32(
                 n, fptr(a.med.b), fptr_w(a.flux.b), fptr_w(a.tally.b), p,
                 info);
         }
-        tr_gpu_cache *c = ctx->cache;
+        tr_gpu_cache *c = lazy_cache_get(ctx);
         const int stats = info != NULL;
         const tr_run r = {OP_MC,
                           shape_key(n, p->grid.nx, p->grid.ny, p->grid.nz,
@@ -4340,7 +4372,7 @@ bm_status bm_gpu_transport_mc_keff_f32(bm_gpu_transport *ctx, uint32_t n,
                 n, (const uint32_t *)a.mat.b.contents, fptr(a.xs.b),
                 fptr_w(a.src.b), fptr_w(a.gen.b), p, info);
         }
-        tr_gpu_cache *c = ctx->cache;
+        tr_gpu_cache *c = lazy_cache_get(ctx);
         tr_need need;
         need_keff(c, &need, n, p);
         double rows_tot[6];
@@ -4398,7 +4430,7 @@ static bm_status sn_split_run(bm_gpu_transport *ctx, const sn_args *a,
                               double *gpu_ns_out, uint32_t *iters_out,
                               float *res_out, double *leak_out)
 {
-    tr_gpu_cache *c = ctx->cache;
+    tr_gpu_cache *c = lazy_cache_get(ctx);
     const size_t cells = cells_of(&p->grid);
     BmTransportScratch *sc = ctx->sync_scratch;
     tr_need need;
@@ -4525,7 +4557,7 @@ bm_status bm_gpu_transport_sn_sweep_f32(bm_gpu_transport *ctx,
                 fptr(a.sigt.b), fptr(a.sigs.b), fptr(a.q.b), fptr_w(a.phi.b),
                 fptr_w(a.psi.b), p, info);
         }
-        tr_gpu_cache *c = ctx->cache;
+        tr_gpu_cache *c = lazy_cache_get(ctx);
         const int stats = info != NULL;
         const sn_quad *qdp = &qd;
         double bal[4] = {0.0, 0.0, 0.0, 0.0};
@@ -4688,7 +4720,7 @@ static bm_status fld_sync(bm_gpu_transport *ctx, const fld_args *a,
                           const bm_transport_fld_params *p, int stats,
                           double *en, double *gpu_ns_out, uint32_t *sw)
 {
-    tr_gpu_cache *c = ctx->cache;
+    tr_gpu_cache *c = lazy_cache_get(ctx);
     const size_t gc = cells_of(&p->grid) * p->n_groups;
     const uint64_t key = fld_key(p);
     *gpu_ns_out = 0.0;
@@ -4821,6 +4853,7 @@ bm_status bm_gpu_transport_ray_tau_f32_encode(
     size_t out_off, void *summary_buf, size_t summary_off,
     const bm_transport_ray_params *p)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     if (ctx == NULL || cb_ptr == NULL) return BM_ERR_ARG;
     bm_status st = bm_transport_ray_params_check(p);
     if (st != BM_OK) return st;
@@ -4835,7 +4868,7 @@ bm_status bm_gpu_transport_ray_tau_f32_encode(
         st = ray_validate(n, &a, sum);
         if (st != BM_OK) return st;
         tr_need need;
-        need_ray(ctx->cache, &need, n, 0);
+        need_ray(lazy_cache_get(ctx), &need, n, 0);
         return encode_with_slot(ctx, cb, &need, ^bm_status(BmTransportScratch *sc) {
             return ray_core(ctx, cb, sc, n, n, &a, p, 0, sum.b, sum.off);
         });
@@ -4848,6 +4881,7 @@ bm_status bm_gpu_transport_mc_radiative_f32_encode(
     size_t tally_off, void *summary_buf, size_t summary_off,
     const bm_transport_mc_params *p)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     if (ctx == NULL || cb_ptr == NULL) return BM_ERR_ARG;
     bm_status st = bm_transport_mc_params_check(p);
     if (st != BM_OK) return st;
@@ -4863,7 +4897,7 @@ bm_status bm_gpu_transport_mc_radiative_f32_encode(
         st = mc_validate(&a, sum);
         if (st != BM_OK) return st;
         tr_need need;
-        need_mc(ctx->cache, &need, n, p, 0);
+        need_mc(lazy_cache_get(ctx), &need, n, p, 0);
         return encode_with_slot(ctx, cb, &need, ^bm_status(BmTransportScratch *sc) {
             return mc_core(ctx, cb, sc, n, n, &a, p, 0, sum.b, sum.off);
         });
@@ -4876,6 +4910,7 @@ bm_status bm_gpu_transport_mc_keff_f32_encode(
     size_t src_off, void *gen_buf, size_t gen_off, void *summary_buf,
     size_t summary_off, const bm_transport_keff_params *p)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     if (ctx == NULL || cb_ptr == NULL) return BM_ERR_ARG;
     bm_status st = bm_transport_keff_params_check(p);
     if (st != BM_OK) return st;
@@ -4893,7 +4928,7 @@ bm_status bm_gpu_transport_mc_keff_f32_encode(
         st = keff_validate(&a, sum);
         if (st != BM_OK) return st;
         tr_need need;
-        need_keff(ctx->cache, &need, n, p);
+        need_keff(lazy_cache_get(ctx), &need, n, p);
         return encode_with_slot(ctx, cb, &need, ^bm_status(BmTransportScratch *sc) {
             return keff_core(ctx, cb, sc, n, &a, p, sum.b, sum.off);
         });
@@ -4907,6 +4942,7 @@ bm_status bm_gpu_transport_sn_sweep_f32_encode(
     void *summary_buf, size_t summary_off,
     const bm_transport_sn_params *p)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     if (ctx == NULL || cb_ptr == NULL) return BM_ERR_ARG;
     bm_status st = bm_transport_sn_params_check(p);
     if (st != BM_OK) return st;
@@ -4928,7 +4964,7 @@ bm_status bm_gpu_transport_sn_sweep_f32_encode(
         st = sn_validate(&a, sum);
         if (st != BM_OK) return st;
         tr_need need;
-        need_sn(ctx->cache, &need, p, qd.na, 0, 0);
+        need_sn(lazy_cache_get(ctx), &need, p, qd.na, 0, 0);
         const sn_quad *qdp = &qd;
         return encode_with_slot(ctx, cb, &need, ^bm_status(BmTransportScratch *sc) {
             return sn_core(ctx, cb, sc, &a, p, qdp, 0, sum.b, sum.off);
@@ -4943,6 +4979,7 @@ bm_status bm_gpu_transport_fld_step_f32_encode(
     void *summary_buf, size_t summary_off,
     const bm_transport_fld_params *p)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     if (ctx == NULL || cb_ptr == NULL) return BM_ERR_ARG;
     bm_status st = bm_transport_fld_params_check(p);
     if (st != BM_OK) return st;
@@ -4958,7 +4995,7 @@ bm_status bm_gpu_transport_fld_step_f32_encode(
         st = fld_validate(&a, sum);
         if (st != BM_OK) return st;
         tr_need need;
-        need_fld(ctx->cache, &need, p, 0, FLD_PLAIN);
+        need_fld(lazy_cache_get(ctx), &need, p, 0, FLD_PLAIN);
         return encode_with_slot(ctx, cb, &need, ^bm_status(BmTransportScratch *sc) {
             return fld_core(ctx, cb, sc, &a, p, 0, sum.b, sum.off,
                             p->max_iters, FLD_PLAIN);

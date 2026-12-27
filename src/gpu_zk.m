@@ -2502,6 +2502,32 @@ struct bm_gpu_zk {
     pthread_mutex_t lock;
 };
 
+static pthread_mutex_t g_zk_build_lock = PTHREAD_MUTEX_INITIALIZER;
+
+// The per-device pipeline cache is built by the first encode that needs it, so
+// a context created for the CPU path never compiles shaders it will not use.
+// The device-keyed lookup stays the single source of truth. Once the cache
+// exists the read is one acquire load; the lock is only taken to build it.
+static zk_gpu_cache *lazy_cache_build(bm_gpu_zk *c, char *msg, size_t msg_sz)
+{
+    if (c == NULL) return NULL;
+    zk_gpu_cache *have = __atomic_load_n(&c->cache, __ATOMIC_ACQUIRE);
+    if (have != NULL) return have;
+    pthread_mutex_lock(&g_zk_build_lock);
+    if (c->cache == NULL) {
+        zk_gpu_cache *built = get_zk_gpu_cache(c->dev, msg, msg_sz);
+        if (built != NULL) __atomic_store_n(&c->cache, built, __ATOMIC_RELEASE);
+    }
+    zk_gpu_cache *out = __atomic_load_n(&c->cache, __ATOMIC_ACQUIRE);
+    pthread_mutex_unlock(&g_zk_build_lock);
+    return out;
+}
+
+static zk_gpu_cache *lazy_cache_get(const bm_gpu_zk *ctx_in)
+{
+    return lazy_cache_build((bm_gpu_zk *)ctx_in, NULL, 0u);
+}
+
 static bm_status wait_event_spin(bm_gpu_zk *eng, uint64_t sig)
 {
     const uint64_t deadline = bm_cpu_now_ns() + ZK_GPU_SPIN_TIMEOUT_NS;
@@ -2809,10 +2835,6 @@ bm_status bm_gpu_zk_create(void *device, void *queue, bm_zk_mode mode,
             return BM_ERR_METAL;
         }
     }
-    zk_gpu_cache *cache = get_zk_gpu_cache(dev, message, message_size);
-    if (cache == NULL) {
-        return BM_ERR_METAL;
-    }
     id<MTLSharedEvent> ev = [dev newSharedEvent];
     BmZkScratch *sc = [[BmZkScratch alloc] init];
     BmZkScratchPool *pool = [[BmZkScratchPool alloc] init];
@@ -2829,11 +2851,19 @@ bm_status bm_gpu_zk_create(void *device, void *queue, bm_zk_mode mode,
     eng->dev = dev;
     eng->queue = q;
     eng->event = ev;
-    eng->cache = cache;
     eng->sync_scratch = sc;
     eng->encode_pool = pool;
     pthread_mutex_init(&eng->tw_lock, NULL);
     pthread_mutex_init(&eng->lock, NULL);
+    // A GPU or HETERO context encodes on its first call, so its cache is built
+    // here and a shader that will not compile is reported from create with the
+    // caller's message, as before. CPU and AUTO may never encode, so they build
+    // it on the first encode that needs it.
+    if (mode != BM_ZK_CPU && mode != BM_ZK_AUTO &&
+        lazy_cache_build(eng, message, message_size) == NULL) {
+        bm_gpu_zk_free(eng);
+        return BM_ERR_METAL;
+    }
     *out = eng;
     return BM_OK;
 }
@@ -3053,6 +3083,7 @@ static bm_status encode_fr_mul_core(bm_gpu_zk *ctx, id<MTLCommandBuffer> cb,
                                     id<MTLBuffer> bb, size_t b_off,
                                     id<MTLBuffer> ob, size_t o_off, uint64_t n)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     if (n == 0ull) {
         return BM_OK;
     }
@@ -3060,7 +3091,7 @@ static bm_status encode_fr_mul_core(bm_gpu_zk *ctx, id<MTLCommandBuffer> cb,
     if (ntg > (uint64_t)UINT32_MAX) {
         return BM_ERR_RANGE;
     }
-    id<MTLComputePipelineState> pso = ctx->cache->fr_mul;
+    id<MTLComputePipelineState> pso = lazy_cache_get(ctx)->fr_mul;
     if (!pso_supports_tg(pso, 128u)) {
         return BM_ERR_UNSUPPORTED;
     }
@@ -3097,12 +3128,13 @@ static bm_status encode_fr_inv_core(bm_gpu_zk *ctx, id<MTLCommandBuffer> cb,
                                     size_t i_off, id<MTLBuffer> ob,
                                     size_t o_off, uint64_t n)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     if (n == 0ull) {
         return BM_OK;
     }
-    if (!pso_supports_tg(ctx->cache->fr_inv_fwd, 128u) ||
-        !pso_supports_tg(ctx->cache->fr_inv_bwd, 128u) ||
-        !pso_supports_tg(ctx->cache->fr_inv_single, 128u)) {
+    if (!pso_supports_tg(lazy_cache_get(ctx)->fr_inv_fwd, 128u) ||
+        !pso_supports_tg(lazy_cache_get(ctx)->fr_inv_bwd, 128u) ||
+        !pso_supports_tg(lazy_cache_get(ctx)->fr_inv_single, 128u)) {
         return BM_ERR_UNSUPPORTED;
     }
     const uint32_t al16 = ((i_off & 15u) == 0u && (o_off & 15u) == 0u) ? 1u : 0u;
@@ -3120,7 +3152,7 @@ static bm_status encode_fr_inv_core(bm_gpu_zk *ctx, id<MTLCommandBuffer> cb,
         gpu_fr_inv_p p = {n, ch, (uint32_t)mt, al16, 0u};
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
         if (enc == nil) return BM_ERR_METAL;
-        [enc setComputePipelineState:ctx->cache->fr_inv_single];
+        [enc setComputePipelineState:lazy_cache_get(ctx)->fr_inv_single];
         [enc setBuffer:ib offset:i_off atIndex:0];
         [enc setBuffer:sc->_priv[ZSC_PRIV_A] offset:0 atIndex:1];
         [enc setBuffer:ob offset:o_off atIndex:2];
@@ -3169,7 +3201,7 @@ static bm_status encode_fr_inv_core(bm_gpu_zk *ctx, id<MTLCommandBuffer> cb,
         gpu_fr_inv_p p = {n, ch1, (uint32_t)m1, al16, 0u};
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
         if (enc == nil) return BM_ERR_METAL;
-        [enc setComputePipelineState:ctx->cache->fr_inv_fwd];
+        [enc setComputePipelineState:lazy_cache_get(ctx)->fr_inv_fwd];
         [enc setBuffer:ib offset:i_off atIndex:0];
         [enc setBuffer:sc->_priv[ZSC_PRIV_A] offset:0 atIndex:1];
         [enc setBuffer:sc->_priv[ZSC_PRIV_B] offset:0 atIndex:2];
@@ -3184,7 +3216,7 @@ static bm_status encode_fr_inv_core(bm_gpu_zk *ctx, id<MTLCommandBuffer> cb,
         gpu_fr_inv_p p = {m1, ch2, (uint32_t)m3, 1u, 0u};
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
         if (enc == nil) return BM_ERR_METAL;
-        [enc setComputePipelineState:ctx->cache->fr_inv_single];
+        [enc setComputePipelineState:lazy_cache_get(ctx)->fr_inv_single];
         [enc setBuffer:sc->_priv[ZSC_PRIV_B] offset:0 atIndex:0];
         [enc setBuffer:sc->_priv[ZSC_PRIV_C] offset:0 atIndex:1];
         [enc setBuffer:sc->_priv[ZSC_PRIV_G] offset:0 atIndex:2];
@@ -3198,7 +3230,7 @@ static bm_status encode_fr_inv_core(bm_gpu_zk *ctx, id<MTLCommandBuffer> cb,
             gpu_fr_inv_p p = {m1, ch2, (uint32_t)m2, 1u, 0u};
             id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
             if (enc == nil) return BM_ERR_METAL;
-            [enc setComputePipelineState:ctx->cache->fr_inv_fwd];
+            [enc setComputePipelineState:lazy_cache_get(ctx)->fr_inv_fwd];
             [enc setBuffer:sc->_priv[ZSC_PRIV_B] offset:0 atIndex:0];
             [enc setBuffer:sc->_priv[ZSC_PRIV_C] offset:0 atIndex:1];
             [enc setBuffer:sc->_priv[ZSC_PRIV_D] offset:0 atIndex:2];
@@ -3211,7 +3243,7 @@ static bm_status encode_fr_inv_core(bm_gpu_zk *ctx, id<MTLCommandBuffer> cb,
             gpu_fr_inv_p p = {m2, ch3, (uint32_t)m3, 1u, 0u};
             id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
             if (enc == nil) return BM_ERR_METAL;
-            [enc setComputePipelineState:ctx->cache->fr_inv_single];
+            [enc setComputePipelineState:lazy_cache_get(ctx)->fr_inv_single];
             [enc setBuffer:sc->_priv[ZSC_PRIV_D] offset:0 atIndex:0];
             [enc setBuffer:sc->_priv[ZSC_PRIV_E] offset:0 atIndex:1];
             [enc setBuffer:sc->_priv[ZSC_PRIV_F] offset:0 atIndex:2];
@@ -3224,7 +3256,7 @@ static bm_status encode_fr_inv_core(bm_gpu_zk *ctx, id<MTLCommandBuffer> cb,
             gpu_fr_inv_p p = {m1, ch2, (uint32_t)m2, 1u, 0u};
             id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
             if (enc == nil) return BM_ERR_METAL;
-            [enc setComputePipelineState:ctx->cache->fr_inv_bwd];
+            [enc setComputePipelineState:lazy_cache_get(ctx)->fr_inv_bwd];
             [enc setBuffer:sc->_priv[ZSC_PRIV_B] offset:0 atIndex:0];
             [enc setBuffer:sc->_priv[ZSC_PRIV_C] offset:0 atIndex:1];
             [enc setBuffer:sc->_priv[ZSC_PRIV_F] offset:0 atIndex:2];
@@ -3241,7 +3273,7 @@ static bm_status encode_fr_inv_core(bm_gpu_zk *ctx, id<MTLCommandBuffer> cb,
         gpu_fr_inv_p p = {n, ch1, (uint32_t)m1, al16, 0u};
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
         if (enc == nil) return BM_ERR_METAL;
-        [enc setComputePipelineState:ctx->cache->fr_inv_bwd];
+        [enc setComputePipelineState:lazy_cache_get(ctx)->fr_inv_bwd];
         [enc setBuffer:ib offset:i_off atIndex:0];
         [enc setBuffer:sc->_priv[ZSC_PRIV_A] offset:0 atIndex:1];
         [enc setBuffer:sc->_priv[ZSC_PRIV_G] offset:0 atIndex:2];
@@ -3272,8 +3304,9 @@ static bm_status encode_fr_inv_fwd_top(bm_gpu_zk *ctx, id<MTLCommandBuffer> cb,
                                        size_t i_off, uint64_t n,
                                        fr_inv_host_plan *plan)
 {
-    if (!pso_supports_tg(ctx->cache->fr_inv_fwd, 128u) ||
-        !pso_supports_tg(ctx->cache->fr_inv_bwd, 128u)) {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
+    if (!pso_supports_tg(lazy_cache_get(ctx)->fr_inv_fwd, 128u) ||
+        !pso_supports_tg(lazy_cache_get(ctx)->fr_inv_bwd, 128u)) {
         return BM_ERR_UNSUPPORTED;
     }
     const uint32_t ch1 =
@@ -3315,7 +3348,7 @@ static bm_status encode_fr_inv_fwd_top(bm_gpu_zk *ctx, id<MTLCommandBuffer> cb,
         gpu_fr_inv_p p = {n, ch1, (uint32_t)m1, plan->al16, 0u};
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
         if (enc == nil) return BM_ERR_METAL;
-        [enc setComputePipelineState:ctx->cache->fr_inv_fwd];
+        [enc setComputePipelineState:lazy_cache_get(ctx)->fr_inv_fwd];
         [enc setBuffer:ib offset:i_off atIndex:0];
         [enc setBuffer:sc->_priv[ZSC_PRIV_A] offset:0 atIndex:1];
         [enc setBuffer:(two_lvl ? sc->_priv[ZSC_PRIV_B]
@@ -3331,7 +3364,7 @@ static bm_status encode_fr_inv_fwd_top(bm_gpu_zk *ctx, id<MTLCommandBuffer> cb,
         gpu_fr_inv_p p = {m1, ch2, (uint32_t)m2, 1u, 0u};
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
         if (enc == nil) return BM_ERR_METAL;
-        [enc setComputePipelineState:ctx->cache->fr_inv_fwd];
+        [enc setComputePipelineState:lazy_cache_get(ctx)->fr_inv_fwd];
         [enc setBuffer:sc->_priv[ZSC_PRIV_B] offset:0 atIndex:0];
         [enc setBuffer:sc->_priv[ZSC_PRIV_C] offset:0 atIndex:1];
         [enc setBuffer:sc->_sh[ZSC_SH_SMALL] offset:0 atIndex:2];
@@ -3349,11 +3382,12 @@ static bm_status encode_fr_inv_bwd_top(bm_gpu_zk *ctx, id<MTLCommandBuffer> cb,
                                        size_t o_off,
                                        const fr_inv_host_plan *plan)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     if (plan->two_lvl) {
         gpu_fr_inv_p p = {plan->m1, plan->ch2, (uint32_t)plan->m2, 1u, 0u};
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
         if (enc == nil) return BM_ERR_METAL;
-        [enc setComputePipelineState:ctx->cache->fr_inv_bwd];
+        [enc setComputePipelineState:lazy_cache_get(ctx)->fr_inv_bwd];
         [enc setBuffer:sc->_priv[ZSC_PRIV_B] offset:0 atIndex:0];
         [enc setBuffer:sc->_priv[ZSC_PRIV_C] offset:0 atIndex:1];
         [enc setBuffer:sc->_sh[ZSC_SH_SMALL] offset:0 atIndex:2];
@@ -3369,7 +3403,7 @@ static bm_status encode_fr_inv_bwd_top(bm_gpu_zk *ctx, id<MTLCommandBuffer> cb,
         gpu_fr_inv_p p = {plan->n, plan->ch1, (uint32_t)plan->m1, al16, 0u};
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
         if (enc == nil) return BM_ERR_METAL;
-        [enc setComputePipelineState:ctx->cache->fr_inv_bwd];
+        [enc setComputePipelineState:lazy_cache_get(ctx)->fr_inv_bwd];
         [enc setBuffer:ib offset:i_off atIndex:0];
         [enc setBuffer:sc->_priv[ZSC_PRIV_A] offset:0 atIndex:1];
         [enc setBuffer:(plan->two_lvl ? sc->_priv[ZSC_PRIV_G]
@@ -3392,10 +3426,11 @@ static bm_status encode_ntt_small_dispatch(
     id<MTLBuffer> tw_small, id<MTLBuffer> tw_fs_lo, id<MTLBuffer> tw_fs_hi,
     const bm_zk_fe256 *scale_mont)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     id<MTLComputePipelineState> pso = (n <= 256u)
-                                          ? ctx->cache->ntt_256
-                                          : (n <= 512u ? ctx->cache->ntt_512
-                                                       : ctx->cache->ntt_1024);
+                                          ? lazy_cache_get(ctx)->ntt_256
+                                          : (n <= 512u ? lazy_cache_get(ctx)->ntt_512
+                                                       : lazy_cache_get(ctx)->ntt_1024);
     const uint32_t tgsz = (n <= 2u) ? 1u : (n <= 512u ? (n >> 1) : 256u);
     if (!pso_supports_tg(pso, tgsz)) {
         return BM_ERR_UNSUPPORTED;
@@ -3434,7 +3469,8 @@ static bm_status encode_transpose_dispatch(
     uint32_t src_stride, uint32_t dst_stride, uint32_t batch,
     uint32_t src_poly_stride, uint32_t dst_poly_stride)
 {
-    id<MTLComputePipelineState> pso = ctx->cache->transpose_fe;
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
+    id<MTLComputePipelineState> pso = lazy_cache_get(ctx)->transpose_fe;
     if (!pso_supports_tg(pso, 64u)) {
         return BM_ERR_UNSUPPORTED;
     }
@@ -3466,6 +3502,7 @@ static bm_status encode_fr_ntt_core(bm_gpu_zk *ctx, id<MTLCommandBuffer> cb,
                                     size_t o_off, uint64_t batch, uint32_t n,
                                     bm_zk_ntt_dir dir)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     if (batch == 0ull) {
         return BM_OK;
     }
@@ -3473,7 +3510,7 @@ static bm_status encode_fr_ntt_core(bm_gpu_zk *ctx, id<MTLCommandBuffer> cb,
         if (ib == ob && i_off == o_off) return BM_OK;
         const uint64_t ntg = (batch + 127ull) >> 7;
         if (ntg > (uint64_t)UINT32_MAX) return BM_ERR_RANGE;
-        if (!pso_supports_tg(ctx->cache->copy_fe, 128u)) {
+        if (!pso_supports_tg(lazy_cache_get(ctx)->copy_fe, 128u)) {
             return BM_ERR_UNSUPPORTED;
         }
         gpu_copy_p p = {batch,
@@ -3481,7 +3518,7 @@ static bm_status encode_fr_ntt_core(bm_gpu_zk *ctx, id<MTLCommandBuffer> cb,
                         0u};
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
         if (enc == nil) return BM_ERR_METAL;
-        [enc setComputePipelineState:ctx->cache->copy_fe];
+        [enc setComputePipelineState:lazy_cache_get(ctx)->copy_fe];
         [enc setBuffer:ib offset:i_off atIndex:0];
         [enc setBuffer:ob offset:o_off atIndex:1];
         [enc setBytes:&p length:sizeof p atIndex:2];
@@ -3517,14 +3554,14 @@ static bm_status encode_fr_ntt_core(bm_gpu_zk *ctx, id<MTLCommandBuffer> cb,
         return BM_ERR_RANGE;
     }
     id<MTLComputePipelineState> p1 =
-        (n1 <= 256u) ? ctx->cache->ntt_256
-                     : (n1 <= 512u ? ctx->cache->ntt_512 : ctx->cache->ntt_1024);
+        (n1 <= 256u) ? lazy_cache_get(ctx)->ntt_256
+                     : (n1 <= 512u ? lazy_cache_get(ctx)->ntt_512 : lazy_cache_get(ctx)->ntt_1024);
     id<MTLComputePipelineState> p2 =
-        (n2 <= 256u) ? ctx->cache->ntt_256
-                     : (n2 <= 512u ? ctx->cache->ntt_512 : ctx->cache->ntt_1024);
+        (n2 <= 256u) ? lazy_cache_get(ctx)->ntt_256
+                     : (n2 <= 512u ? lazy_cache_get(ctx)->ntt_512 : lazy_cache_get(ctx)->ntt_1024);
     const uint32_t tg1 = (n1 <= 512u) ? (n1 >> 1) : 256u;
     const uint32_t tg2 = (n2 <= 512u) ? (n2 >> 1) : 256u;
-    if (!pso_supports_tg(ctx->cache->transpose_fe, 64u) ||
+    if (!pso_supports_tg(lazy_cache_get(ctx)->transpose_fe, 64u) ||
         !pso_supports_tg(p1, tg1) || !pso_supports_tg(p2, tg2)) {
         return BM_ERR_UNSUPPORTED;
     }
@@ -3700,7 +3737,8 @@ static bm_status encode_bn254_msm_core(bm_gpu_zk *ctx, id<MTLCommandBuffer> cb,
                                        int host_fold, uint32_t *out_c_bits,
                                        uint32_t *out_n_wins)
 {
-    if (!host_fold && !pso_supports_tg(ctx->cache->msm_window_fold, 1u)) {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
+    if (!host_fold && !pso_supports_tg(lazy_cache_get(ctx)->msm_window_fold, 1u)) {
         return BM_ERR_UNSUPPORTED;
     }
     const uint32_t o_al16 = ((o_off & 15u) == 0u) ? 1u : 0u;
@@ -3716,7 +3754,7 @@ static bm_status encode_bn254_msm_core(bm_gpu_zk *ctx, id<MTLCommandBuffer> cb,
         gpu_msm_fold_p fp = {0u, 0u, 1u, o_al16};
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
         if (enc == nil) return BM_ERR_METAL;
-        [enc setComputePipelineState:ctx->cache->msm_window_fold];
+        [enc setComputePipelineState:lazy_cache_get(ctx)->msm_window_fold];
         [enc setBuffer:sc->_priv[ZSC_PRIV_DUM] offset:0 atIndex:0];
         [enc setBuffer:ob offset:o_off atIndex:1];
         [enc setBytes:&fp length:sizeof fp atIndex:2];
@@ -3737,15 +3775,15 @@ static bm_status encode_bn254_msm_core(bm_gpu_zk *ctx, id<MTLCommandBuffer> cb,
     const uint32_t slice_len = n_buckets / g_threads;
     const uint32_t log_l = log2_u32(slice_len);
 
-    if (!pso_supports_tg(ctx->cache->msm_prep, 128u) ||
-        !pso_supports_tg(ctx->cache->msm_radix_hist, 256u) ||
-        !pso_supports_tg(ctx->cache->msm_radix_scan_tiles, 256u) ||
-        !pso_supports_tg(ctx->cache->msm_radix_scan_bins, 256u) ||
-        !pso_supports_tg(ctx->cache->msm_radix_scatter, 256u) ||
-        !pso_supports_tg(ctx->cache->msm_zero_buckets, 128u) ||
-        !pso_supports_tg(ctx->cache->msm_bucket_chunk_sum, 128u) ||
-        !pso_supports_tg(ctx->cache->msm_merge_carries, 64u) ||
-        !pso_supports_tg(ctx->cache->msm_bucket_reduce, g_threads)) {
+    if (!pso_supports_tg(lazy_cache_get(ctx)->msm_prep, 128u) ||
+        !pso_supports_tg(lazy_cache_get(ctx)->msm_radix_hist, 256u) ||
+        !pso_supports_tg(lazy_cache_get(ctx)->msm_radix_scan_tiles, 256u) ||
+        !pso_supports_tg(lazy_cache_get(ctx)->msm_radix_scan_bins, 256u) ||
+        !pso_supports_tg(lazy_cache_get(ctx)->msm_radix_scatter, 256u) ||
+        !pso_supports_tg(lazy_cache_get(ctx)->msm_zero_buckets, 128u) ||
+        !pso_supports_tg(lazy_cache_get(ctx)->msm_bucket_chunk_sum, 128u) ||
+        !pso_supports_tg(lazy_cache_get(ctx)->msm_merge_carries, 64u) ||
+        !pso_supports_tg(lazy_cache_get(ctx)->msm_bucket_reduce, g_threads)) {
         return BM_ERR_UNSUPPORTED;
     }
 
@@ -3796,7 +3834,7 @@ static bm_status encode_bn254_msm_core(bm_gpu_zk *ctx, id<MTLCommandBuffer> cb,
             ((s_off & 15u) == 0u && (p_off & 15u) == 0u) ? 1u : 0u, 0u};
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
         if (enc == nil) return BM_ERR_METAL;
-        [enc setComputePipelineState:ctx->cache->msm_prep];
+        [enc setComputePipelineState:lazy_cache_get(ctx)->msm_prep];
         [enc setBuffer:sb offset:s_off atIndex:0];
         [enc setBuffer:pb offset:p_off atIndex:1];
         [enc setBuffer:sc->_priv[ZSC_PRIV_A] offset:0 atIndex:2];
@@ -3821,7 +3859,7 @@ static bm_status encode_bn254_msm_core(bm_gpu_zk *ctx, id<MTLCommandBuffer> cb,
         {
             id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
             if (enc == nil) return BM_ERR_METAL;
-            [enc setComputePipelineState:ctx->cache->msm_radix_hist];
+            [enc setComputePipelineState:lazy_cache_get(ctx)->msm_radix_hist];
             [enc setBuffer:k_cur offset:0 atIndex:0];
             [enc setBuffer:sc->_priv[ZSC_PRIV_F] offset:0 atIndex:1];
             [enc setBytes:&rp length:sizeof rp atIndex:2];
@@ -3832,7 +3870,7 @@ static bm_status encode_bn254_msm_core(bm_gpu_zk *ctx, id<MTLCommandBuffer> cb,
         {
             id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
             if (enc == nil) return BM_ERR_METAL;
-            [enc setComputePipelineState:ctx->cache->msm_radix_scan_tiles];
+            [enc setComputePipelineState:lazy_cache_get(ctx)->msm_radix_scan_tiles];
             [enc setBuffer:sc->_priv[ZSC_PRIV_F] offset:0 atIndex:0];
             [enc setBuffer:sc->_priv[ZSC_PRIV_G] offset:0 atIndex:1];
             [enc setBytes:&rp length:sizeof rp atIndex:2];
@@ -3843,7 +3881,7 @@ static bm_status encode_bn254_msm_core(bm_gpu_zk *ctx, id<MTLCommandBuffer> cb,
         {
             id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
             if (enc == nil) return BM_ERR_METAL;
-            [enc setComputePipelineState:ctx->cache->msm_radix_scan_bins];
+            [enc setComputePipelineState:lazy_cache_get(ctx)->msm_radix_scan_bins];
             [enc setBuffer:sc->_priv[ZSC_PRIV_G] offset:0 atIndex:0];
             [enc setBytes:&rp length:sizeof rp atIndex:1];
             [enc dispatchThreadgroups:MTLSizeMake(n_wins, 1, 1)
@@ -3853,7 +3891,7 @@ static bm_status encode_bn254_msm_core(bm_gpu_zk *ctx, id<MTLCommandBuffer> cb,
         {
             id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
             if (enc == nil) return BM_ERR_METAL;
-            [enc setComputePipelineState:ctx->cache->msm_radix_scatter];
+            [enc setComputePipelineState:lazy_cache_get(ctx)->msm_radix_scatter];
             [enc setBuffer:k_cur offset:0 atIndex:0];
             [enc setBuffer:v_cur offset:0 atIndex:1];
             [enc setBuffer:k_nxt offset:0 atIndex:2];
@@ -3874,7 +3912,7 @@ static bm_status encode_bn254_msm_core(bm_gpu_zk *ctx, id<MTLCommandBuffer> cb,
         gpu_msm_zero_p zp = {total_bkt};
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
         if (enc == nil) return BM_ERR_METAL;
-        [enc setComputePipelineState:ctx->cache->msm_zero_buckets];
+        [enc setComputePipelineState:lazy_cache_get(ctx)->msm_zero_buckets];
         [enc setBuffer:sc->_priv[ZSC_PRIV_H] offset:0 atIndex:0];
         [enc setBytes:&zp length:sizeof zp atIndex:1];
         [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)((total_bkt + 127ull) >> 7), 1, 1)
@@ -3885,7 +3923,7 @@ static bm_status encode_bn254_msm_core(bm_gpu_zk *ctx, id<MTLCommandBuffer> cb,
         gpu_msm_sum_p sp = {n32, n_chunks, n_buckets, n_wins};
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
         if (enc == nil) return BM_ERR_METAL;
-        [enc setComputePipelineState:ctx->cache->msm_bucket_chunk_sum];
+        [enc setComputePipelineState:lazy_cache_get(ctx)->msm_bucket_chunk_sum];
         [enc setBuffer:k_cur offset:0 atIndex:0];
         [enc setBuffer:v_cur offset:0 atIndex:1];
         [enc setBuffer:sc->_priv[ZSC_PRIV_A] offset:0 atIndex:2];
@@ -3910,7 +3948,7 @@ static bm_status encode_bn254_msm_core(bm_gpu_zk *ctx, id<MTLCommandBuffer> cb,
             gpu_msm_carry_p cp = {cur_n, out_grps, n_buckets, n_wins, 0u, 0u};
             id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
             if (enc == nil) return BM_ERR_METAL;
-            [enc setComputePipelineState:ctx->cache->msm_merge_carries];
+            [enc setComputePipelineState:lazy_cache_get(ctx)->msm_merge_carries];
             [enc setBuffer:ck_in offset:0 atIndex:0];
             [enc setBuffer:cp_in offset:0 atIndex:1];
             [enc setBuffer:ck_out offset:0 atIndex:2];
@@ -3927,7 +3965,7 @@ static bm_status encode_bn254_msm_core(bm_gpu_zk *ctx, id<MTLCommandBuffer> cb,
         gpu_msm_carry_p fp = {cur_n, 1u, n_buckets, n_wins, 1u, 0u};
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
         if (enc == nil) return BM_ERR_METAL;
-        [enc setComputePipelineState:ctx->cache->msm_merge_carries];
+        [enc setComputePipelineState:lazy_cache_get(ctx)->msm_merge_carries];
         [enc setBuffer:ck_in offset:0 atIndex:0];
         [enc setBuffer:cp_in offset:0 atIndex:1];
         [enc setBuffer:ck_out offset:0 atIndex:2];
@@ -3944,7 +3982,7 @@ static bm_status encode_bn254_msm_core(bm_gpu_zk *ctx, id<MTLCommandBuffer> cb,
         gpu_msm_reduce_p rp = {n_buckets, n_wins, g_threads, log_l};
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
         if (enc == nil) return BM_ERR_METAL;
-        [enc setComputePipelineState:ctx->cache->msm_bucket_reduce];
+        [enc setComputePipelineState:lazy_cache_get(ctx)->msm_bucket_reduce];
         [enc setBuffer:sc->_priv[ZSC_PRIV_H] offset:0 atIndex:0];
         [enc setBuffer:(host_fold ? ob : sc->_priv[ZSC_PRIV_N])
                 offset:(host_fold ? o_off : 0u)
@@ -3962,7 +4000,7 @@ static bm_status encode_bn254_msm_core(bm_gpu_zk *ctx, id<MTLCommandBuffer> cb,
         gpu_msm_fold_p fp = {c_bits, n_wins, 0u, o_al16};
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
         if (enc == nil) return BM_ERR_METAL;
-        [enc setComputePipelineState:ctx->cache->msm_window_fold];
+        [enc setComputePipelineState:lazy_cache_get(ctx)->msm_window_fold];
         [enc setBuffer:sc->_priv[ZSC_PRIV_N] offset:0 atIndex:0];
         [enc setBuffer:ob offset:o_off atIndex:1];
         [enc setBytes:&fp length:sizeof fp atIndex:2];
@@ -3979,6 +4017,7 @@ static bm_status encode_p2_batch_core(bm_gpu_zk *ctx, id<MTLCommandBuffer> cb,
                                       id<MTLBuffer> ob, size_t o_off,
                                       uint64_t batch)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     if (batch == 0ull) {
         return BM_OK;
     }
@@ -3986,7 +4025,7 @@ static bm_status encode_p2_batch_core(bm_gpu_zk *ctx, id<MTLCommandBuffer> cb,
     if (ntg > (uint64_t)UINT32_MAX) {
         return BM_ERR_RANGE;
     }
-    id<MTLComputePipelineState> pso = ctx->cache->p2_batch;
+    id<MTLComputePipelineState> pso = lazy_cache_get(ctx)->p2_batch;
     if (!pso_supports_tg(pso, 64u)) {
         return BM_ERR_UNSUPPORTED;
     }
@@ -4002,7 +4041,7 @@ static bm_status encode_p2_batch_core(bm_gpu_zk *ctx, id<MTLCommandBuffer> cb,
     [enc setBuffer:lb offset:l_off atIndex:0];
     [enc setBuffer:rb offset:r_off atIndex:1];
     [enc setBuffer:ob offset:o_off atIndex:2];
-    [enc setBuffer:ctx->cache->p2_consts_buf offset:0 atIndex:3];
+    [enc setBuffer:lazy_cache_get(ctx)->p2_consts_buf offset:0 atIndex:3];
     [enc setBytes:&p length:sizeof p atIndex:4];
     [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)ntg, 1, 1)
         threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
@@ -4020,8 +4059,9 @@ static bm_status encode_p2_merkle_core(
     uint64_t g_leaves, uint32_t stop_levels, id<MTLBuffer> root_b,
     size_t root_off, id<MTLBuffer> heap_b, size_t heap_off)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     if (total_leaves == 1ull) {
-        if (!pso_supports_tg(ctx->cache->copy_fe, 1u)) {
+        if (!pso_supports_tg(lazy_cache_get(ctx)->copy_fe, 1u)) {
             return BM_ERR_UNSUPPORTED;
         }
         {
@@ -4032,7 +4072,7 @@ static bm_status encode_p2_merkle_core(
                              0u};
             id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
             if (enc == nil) return BM_ERR_METAL;
-            [enc setComputePipelineState:ctx->cache->copy_fe];
+            [enc setComputePipelineState:lazy_cache_get(ctx)->copy_fe];
             [enc setBuffer:leaves_b offset:leaves_off atIndex:0];
             [enc setBuffer:root_b offset:root_off atIndex:1];
             [enc setBytes:&cp length:sizeof cp atIndex:2];
@@ -4048,7 +4088,7 @@ static bm_status encode_p2_merkle_core(
                              0u};
             id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
             if (enc == nil) return BM_ERR_METAL;
-            [enc setComputePipelineState:ctx->cache->copy_fe];
+            [enc setComputePipelineState:lazy_cache_get(ctx)->copy_fe];
             [enc setBuffer:leaves_b offset:leaves_off atIndex:0];
             [enc setBuffer:heap_b offset:heap_off atIndex:1];
             [enc setBytes:&cp length:sizeof cp atIndex:2];
@@ -4059,8 +4099,8 @@ static bm_status encode_p2_merkle_core(
         return BM_OK;
     }
 
-    if (!pso_supports_tg(ctx->cache->p2_merkle_lvl, 64u) ||
-        !pso_supports_tg(ctx->cache->p2_merkle_sub64, 32u)) {
+    if (!pso_supports_tg(lazy_cache_get(ctx)->p2_merkle_lvl, 64u) ||
+        !pso_supports_tg(lazy_cache_get(ctx)->p2_merkle_sub64, 32u)) {
         return BM_ERR_UNSUPPORTED;
     }
     const uint64_t p0 = g_leaves >> 1;
@@ -4120,13 +4160,13 @@ static bm_status encode_p2_merkle_core(
 
             id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
             if (enc == nil) return BM_ERR_METAL;
-            [enc setComputePipelineState:ctx->cache->p2_merkle_sub64];
+            [enc setComputePipelineState:lazy_cache_get(ctx)->p2_merkle_sub64];
             [enc setBuffer:cur_src offset:cur_src_off atIndex:0];
             [enc setBuffer:cur_dst offset:cur_dst_off atIndex:1];
             [enc setBuffer:(heap_b != nil ? heap_b : sc->_priv[ZSC_PRIV_DUM])
                     offset:(heap_b != nil ? heap_off : 0u)
                    atIndex:2];
-            [enc setBuffer:ctx->cache->p2_consts_buf offset:0 atIndex:3];
+            [enc setBuffer:lazy_cache_get(ctx)->p2_consts_buf offset:0 atIndex:3];
             [enc setBytes:&sp length:sizeof sp atIndex:4];
             [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)n_sub, 1, 1)
                 threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
@@ -4165,13 +4205,13 @@ static bm_status encode_p2_merkle_core(
 
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
         if (enc == nil) return BM_ERR_METAL;
-        [enc setComputePipelineState:ctx->cache->p2_merkle_lvl];
+        [enc setComputePipelineState:lazy_cache_get(ctx)->p2_merkle_lvl];
         [enc setBuffer:cur_src offset:cur_src_off atIndex:0];
         [enc setBuffer:cur_dst offset:cur_dst_off atIndex:1];
         [enc setBuffer:(heap_b != nil ? heap_b : sc->_priv[ZSC_PRIV_DUM])
                 offset:(heap_b != nil ? heap_off : 0u)
                atIndex:2];
-        [enc setBuffer:ctx->cache->p2_consts_buf offset:0 atIndex:3];
+        [enc setBuffer:lazy_cache_get(ctx)->p2_consts_buf offset:0 atIndex:3];
         [enc setBytes:&mp length:sizeof mp atIndex:4];
         const uint64_t tgsz = (cur_parents < 64ull) ? cur_parents : 64ull;
         const uint64_t ntg = (cur_parents + tgsz - 1ull) / tgsz;

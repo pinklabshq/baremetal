@@ -2408,6 +2408,32 @@ struct bm_gpu_dss {
     size_t stage_cap;
 };
 
+static pthread_mutex_t g_dss_build_lock = PTHREAD_MUTEX_INITIALIZER;
+
+// The per-device pipeline cache is built by the first encode that needs it, so
+// a context created for the CPU path never compiles shaders it will not use.
+// The device-keyed lookup stays the single source of truth. Once the cache
+// exists the read is one acquire load; the lock is only taken to build it.
+static dss_gpu_cache *lazy_cache_build(bm_gpu_dss *c, char *msg, size_t msg_sz)
+{
+    if (c == NULL) return NULL;
+    dss_gpu_cache *have = __atomic_load_n(&c->cache, __ATOMIC_ACQUIRE);
+    if (have != NULL) return have;
+    pthread_mutex_lock(&g_dss_build_lock);
+    if (c->cache == NULL) {
+        dss_gpu_cache *built = get_or_build_cache(c->dev, msg, msg_sz);
+        if (built != NULL) __atomic_store_n(&c->cache, built, __ATOMIC_RELEASE);
+    }
+    dss_gpu_cache *out = __atomic_load_n(&c->cache, __ATOMIC_ACQUIRE);
+    pthread_mutex_unlock(&g_dss_build_lock);
+    return out;
+}
+
+static dss_gpu_cache *lazy_cache_get(const bm_gpu_dss *ctx_in)
+{
+    return lazy_cache_build((bm_gpu_dss *)ctx_in, NULL, 0u);
+}
+
 bm_status bm_gpu_dss_create(void *device, void *queue, bm_dss_mode mode,
                             bm_gpu_dss **out, char *message, size_t message_size)
 {
@@ -2433,8 +2459,6 @@ bm_status bm_gpu_dss_create(void *device, void *queue, bm_dss_mode mode,
             set_msg(message, message_size, "Metal refused a command queue");
             return BM_ERR_METAL;
         }
-        dss_gpu_cache *cache = get_or_build_cache(dev, message, message_size);
-        if (cache == NULL) return BM_ERR_METAL;
         id<MTLSharedEvent> ev = [dev newSharedEvent];
         BmDssScratch *sc = [[BmDssScratch alloc] init];
         BmDssScratchPool *pool = [[BmDssScratchPool alloc] init];
@@ -2456,11 +2480,19 @@ bm_status bm_gpu_dss_create(void *device, void *queue, bm_dss_mode mode,
         ctx->dev = dev;
         ctx->queue = q;
         ctx->event = ev;
-        ctx->cache = cache;
         ctx->sync_scratch = sc;
         ctx->encode_pool = pool;
         pthread_mutex_init(&ctx->lock, NULL);
         pthread_mutex_init(&ctx->plan_lock, NULL);
+    // A GPU or HETERO context encodes on its first call, so its cache is built
+    // here and a shader that will not compile is reported from create with the
+    // caller's message, as before. CPU and AUTO may never encode, so they build
+    // it on the first encode that needs it.
+    if (mode != BM_DSS_CPU && mode != BM_DSS_AUTO &&
+        lazy_cache_build(ctx, message, message_size) == NULL) {
+        bm_gpu_dss_free(ctx);
+        return BM_ERR_METAL;
+    }
         *out = ctx;
         return BM_OK;
     }
@@ -2832,8 +2864,9 @@ static bm_status encode_factor(bm_gpu_dss *ctx, id<MTLCommandBuffer> cb, BmDssSc
                                const BmDssPlan *pl, const bm_dss_factor_desc *d,
                                uint32_t batch, const dss_fbufs *fb)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     if (!factor_scratch(sc, ctx->dev, pl, batch)) return BM_ERR_MEMORY;
-    dss_gpu_cache *c = ctx->cache;
+    dss_gpu_cache *c = lazy_cache_get(ctx);
     dss_fp P;
     fp_init(&P, pl, d, batch);
     P.outs = (fb->piv != nil ? 1u : 0u) | (fb->det != nil ? 2u : 0u) |
@@ -3074,6 +3107,7 @@ static bm_status encode_solve(bm_gpu_dss *ctx, id<MTLCommandBuffer> cb, BmDssScr
                               uint32_t refine, uint32_t batch, uint32_t K,
                               const dss_sbufs *sb_in)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     if (!solve_scratch(sc, ctx->dev, pl, batch, K, op, refine)) return BM_ERR_MEMORY;
     dss_sbufs sb = *sb_in;
     if (sb.piv == nil) {
@@ -3088,7 +3122,7 @@ static bm_status encode_solve(bm_gpu_dss *ctx, id<MTLCommandBuffer> cb, BmDssScr
     if (enc == nil) return BM_ERR_METAL;
     dss_senc E;
     E.enc = enc;
-    E.c = ctx->cache;
+    E.c = lazy_cache_get(ctx);
     E.pl = pl;
     E.sc = sc;
     E.sb = &sb;
@@ -3518,7 +3552,7 @@ static bm_status split_factor_one(bm_gpu_dss *ctx, const bm_dss_symbolic *sym,
     if (pl->split_steps[0].n > 0u) {
         id<MTLComputeCommandEncoder> enc = [cb1 computeCommandEncoder];
         if (enc == nil) return BM_ERR_METAL;
-        enc_factor_steps(enc, ctx->cache, pl, &pl->split_steps[0], pl->split_items, sc, &P, fb,
+        enc_factor_steps(enc, lazy_cache_get(ctx), pl, &pl->split_steps[0], pl->split_items, sc, &P, fb,
                          1u);
         [enc endEncoding];
     }
@@ -3544,7 +3578,7 @@ static bm_status split_factor_one(bm_gpu_dss *ctx, const bm_dss_symbolic *sym,
             [cb1 waitUntilCompleted];
             return BM_ERR_METAL;
         }
-        enc_factor_steps(enc, ctx->cache, pl, &pl->split_steps[1], pl->split_items, sc, &P, fb,
+        enc_factor_steps(enc, lazy_cache_get(ctx), pl, &pl->split_steps[1], pl->split_items, sc, &P, fb,
                          1u);
         [enc endEncoding];
     }

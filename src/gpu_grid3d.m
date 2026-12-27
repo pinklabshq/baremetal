@@ -3079,6 +3079,32 @@ struct bm_gpu_grid3d {
     pthread_mutex_t lock;
 };
 
+static pthread_mutex_t g_grid3d_build_lock = PTHREAD_MUTEX_INITIALIZER;
+
+// The per-device pipeline cache is built by the first encode that needs it, so
+// a context created for the CPU path never compiles shaders it will not use.
+// The device-keyed lookup stays the single source of truth. Once the cache
+// exists the read is one acquire load; the lock is only taken to build it.
+static grid3d_gpu_cache *lazy_cache_build(bm_gpu_grid3d *c, char *msg, size_t msg_sz)
+{
+    if (c == NULL) return NULL;
+    grid3d_gpu_cache *have = __atomic_load_n(&c->cache, __ATOMIC_ACQUIRE);
+    if (have != NULL) return have;
+    pthread_mutex_lock(&g_grid3d_build_lock);
+    if (c->cache == NULL) {
+        grid3d_gpu_cache *built = get_grid3d_cache(c->dev, msg, msg_sz);
+        if (built != NULL) __atomic_store_n(&c->cache, built, __ATOMIC_RELEASE);
+    }
+    grid3d_gpu_cache *out = __atomic_load_n(&c->cache, __ATOMIC_ACQUIRE);
+    pthread_mutex_unlock(&g_grid3d_build_lock);
+    return out;
+}
+
+static grid3d_gpu_cache *lazy_cache_get(const bm_gpu_grid3d *ctx_in)
+{
+    return lazy_cache_build((bm_gpu_grid3d *)ctx_in, NULL, 0u);
+}
+
 static bm_status wait_event_spin(bm_gpu_grid3d *eng, id<MTLCommandBuffer> cb,
                                  uint64_t sig)
 {
@@ -3364,10 +3390,6 @@ bm_status bm_gpu_grid3d_create(void *device, void *queue, bm_grid3d_mode mode,
             return BM_ERR_ARG;
         }
 
-        grid3d_gpu_cache *cache = get_grid3d_cache(dev, message, message_size);
-        if (cache == NULL) {
-            return BM_ERR_METAL;
-        }
 
         bm_gpu_grid3d *eng = calloc(1u, sizeof *eng);
         if (eng == NULL) {
@@ -3379,7 +3401,6 @@ bm_status bm_gpu_grid3d_create(void *device, void *queue, bm_grid3d_mode mode,
         eng->queue = q;
         eng->event = [dev newSharedEvent];
         eng->mode = mode;
-        eng->cache = cache;
         eng->encode_pool = [[BmGrid3dScratchPool alloc] init];
         eng->dummy_buf =
             [dev newBufferWithLength:64u options:MTLResourceStorageModePrivate];
@@ -3390,6 +3411,15 @@ bm_status bm_gpu_grid3d_create(void *device, void *queue, bm_grid3d_mode mode,
                     "Metal refused grid3d engine state");
             return BM_ERR_METAL;
         }
+    // A GPU or HETERO context encodes on its first call, so its cache is built
+    // here and a shader that will not compile is reported from create with the
+    // caller's message, as before. CPU and AUTO may never encode, so they build
+    // it on the first encode that needs it.
+    if (mode != BM_GRID3D_CPU && mode != BM_GRID3D_AUTO &&
+        lazy_cache_build(eng, message, message_size) == NULL) {
+        bm_gpu_grid3d_free(eng);
+        return BM_ERR_METAL;
+    }
         *out = eng;
         return BM_OK;
     }
@@ -3623,8 +3653,9 @@ static bm_status encode_fft_c2c_xy(const bm_gpu_grid3d *eng,
                                    size_t out_off, uint32_t z_start,
                                    uint32_t z_end)
 {
+    if (eng != NULL && lazy_cache_get(eng) == NULL) return BM_ERR_METAL;
     if (z_start >= z_end) return BM_OK;
-    const grid3d_gpu_cache *c = eng->cache;
+    const grid3d_gpu_cache *c = lazy_cache_get(eng);
     int inv = (desc->dir == BM_GRID3D_FFT_INVERSE);
     uint32_t zcnt = z_end - z_start;
     uint32_t dy = desc->dy, dx = desc->dx;
@@ -3686,6 +3717,7 @@ static bm_status encode_fft_z_range(const bm_gpu_grid3d *eng,
                                     size_t out_off, uint32_t x_start,
                                     uint32_t x_end)
 {
+    if (eng != NULL && lazy_cache_get(eng) == NULL) return BM_ERR_METAL;
     if (x_start >= x_end) return BM_OK;
     gpu_fft_pencil_params pp = {
         .outer_count = dy,
@@ -3699,7 +3731,7 @@ static bm_status encode_fft_z_range(const bm_gpu_grid3d *eng,
         .out_outer_stride = stride_x,
         .scale = scale,
     };
-    return dispatch_fft_pencil(eng->cache, enc, dz, inv, in_b, in_off, out_b,
+    return dispatch_fft_pencil(lazy_cache_get(eng), enc, dz, inv, in_b, in_off, out_b,
                                out_off, &pp);
 }
 
@@ -3713,8 +3745,9 @@ static bm_status encode_fft_r2c_xy(const bm_gpu_grid3d *eng,
                                    id<MTLBuffer> out_b, size_t out_off,
                                    uint32_t z_start, uint32_t z_end)
 {
+    if (eng != NULL && lazy_cache_get(eng) == NULL) return BM_ERR_METAL;
     if (z_start >= z_end) return BM_OK;
-    const grid3d_gpu_cache *c = eng->cache;
+    const grid3d_gpu_cache *c = lazy_cache_get(eng);
     uint32_t dy = desc->dy, dx = desc->dx;
     uint32_t m = dx >> 1, hx = m + 1u;
     uint32_t zcnt = z_end - z_start;
@@ -3790,8 +3823,9 @@ static bm_status encode_fft_c2r_yx(const bm_gpu_grid3d *eng,
                                    float scale, uint32_t z_start,
                                    uint32_t z_end)
 {
+    if (eng != NULL && lazy_cache_get(eng) == NULL) return BM_ERR_METAL;
     if (z_start >= z_end) return BM_OK;
-    const grid3d_gpu_cache *c = eng->cache;
+    const grid3d_gpu_cache *c = lazy_cache_get(eng);
     uint32_t dy = desc->dy, dx = desc->dx;
     uint32_t m = dx >> 1, hx = m + 1u;
     uint32_t zcnt = z_end - z_start;
@@ -3888,12 +3922,13 @@ static bm_status encode_stencil7_range(const bm_gpu_grid3d *eng,
                                        const float weights[7], uint32_t z_start,
                                        uint32_t z_end)
 {
+    if (eng != NULL && lazy_cache_get(eng) == NULL) return BM_ERR_METAL;
     if (z_start >= z_end) return BM_OK;
     int use_f4 = ((desc->dx & 3u) == 0u && desc->dx >= 4u &&
                   (in_off & 15u) == 0u && (out_off & 15u) == 0u &&
-                  check_fixed_tg(eng->cache->stencil7_zstream_f4, 32u, 8u));
+                  check_fixed_tg(lazy_cache_get(eng)->stencil7_zstream_f4, 32u, 8u));
     id<MTLComputePipelineState> pso =
-        use_f4 ? eng->cache->stencil7_zstream_f4 : eng->cache->stencil7_zstream;
+        use_f4 ? lazy_cache_get(eng)->stencil7_zstream_f4 : lazy_cache_get(eng)->stencil7_zstream;
     if (!check_fixed_tg(pso, 32u, 8u)) return BM_ERR_GPU;
     id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
     if (enc == nil) return BM_ERR_METAL;
@@ -3933,12 +3968,13 @@ static bm_status encode_stencil27_range(const bm_gpu_grid3d *eng,
                                         const float weights[27],
                                         uint32_t z_start, uint32_t z_end)
 {
+    if (eng != NULL && lazy_cache_get(eng) == NULL) return BM_ERR_METAL;
     if (z_start >= z_end) return BM_OK;
     int use_f4 = ((desc->dx & 3u) == 0u && desc->dx >= 128u &&
                   (in_off & 15u) == 0u && (out_off & 15u) == 0u &&
-                  check_fixed_tg(eng->cache->stencil27_zstream_f4, 32u, 8u));
-    id<MTLComputePipelineState> pso = use_f4 ? eng->cache->stencil27_zstream_f4
-                                             : eng->cache->stencil27_zstream;
+                  check_fixed_tg(lazy_cache_get(eng)->stencil27_zstream_f4, 32u, 8u));
+    id<MTLComputePipelineState> pso = use_f4 ? lazy_cache_get(eng)->stencil27_zstream_f4
+                                             : lazy_cache_get(eng)->stencil27_zstream;
     if (!check_fixed_tg(pso, 32u, 8u)) return BM_ERR_GPU;
     id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
     if (enc == nil) return BM_ERR_METAL;
@@ -3977,7 +4013,8 @@ static bm_status encode_heat_steps_internal(const bm_gpu_grid3d *eng,
                                             id<MTLBuffer> in_b, size_t in_off,
                                             id<MTLBuffer> out_b, size_t out_off)
 {
-    const grid3d_gpu_cache *c = eng->cache;
+    if (eng != NULL && lazy_cache_get(eng) == NULL) return BM_ERR_METAL;
+    const grid3d_gpu_cache *c = lazy_cache_get(eng);
     int allow_tb4 = (desc->dx >= 8u && desc->dy >= 8u && desc->dz >= 8u &&
                      check_fixed_tg(c->heat_tb4, 512u, 1u));
     if (!check_fixed_tg(c->stencil7_zstream, 32u, 8u)) return BM_ERR_GPU;
@@ -4071,7 +4108,8 @@ static bm_status encode_wave_steps_internal(
     id<MTLBuffer> uc_b, size_t uc_off, id<MTLBuffer> oc_b, size_t oc_off,
     id<MTLBuffer> op_b, size_t op_off, uint32_t z_start, uint32_t z_end)
 {
-    const grid3d_gpu_cache *c = eng->cache;
+    if (eng != NULL && lazy_cache_get(eng) == NULL) return BM_ERR_METAL;
+    const grid3d_gpu_cache *c = lazy_cache_get(eng);
     int allow_tb4 =
         (wave_want_tb4(desc, z_start, z_end) &&
          check_fixed_tg(c->wave_tb4, 512u, 1u));
@@ -4221,8 +4259,9 @@ static bm_status encode_sep_conv_range(
     const float *ky, const float *kx, uint32_t z_start, uint32_t z_end,
     int do_xy, int do_z)
 {
+    if (eng != NULL && lazy_cache_get(eng) == NULL) return BM_ERR_METAL;
     if (z_start >= z_end) return BM_OK;
-    const grid3d_gpu_cache *c = eng->cache;
+    const grid3d_gpu_cache *c = lazy_cache_get(eng);
     if (!check_fixed_tg(c->sep_conv_xy, 32u, 8u) ||
         !check_fixed_tg(c->sep_conv_z, 32u, 8u)) {
         return BM_ERR_GPU;
@@ -4281,8 +4320,9 @@ static bm_status encode_dw_conv3d_range(
     id<MTLBuffer> w_b, size_t w_off, id<MTLBuffer> b_b, size_t b_off,
     id<MTLBuffer> out_b, size_t out_off, uint32_t z_start, uint32_t z_end)
 {
+    if (eng != NULL && lazy_cache_get(eng) == NULL) return BM_ERR_METAL;
     if (z_start >= z_end) return BM_OK;
-    const grid3d_gpu_cache *c = eng->cache;
+    const grid3d_gpu_cache *c = lazy_cache_get(eng);
     int use_k3_f4 = (desc->ksize == 3u && (desc->dx & 3u) == 0u &&
                      desc->dx >= 128u && (in_off & 15u) == 0u &&
                      (out_off & 15u) == 0u &&

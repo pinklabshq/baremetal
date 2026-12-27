@@ -2280,6 +2280,32 @@ struct bm_gpu_gnn {
     pthread_mutex_t lock;
 };
 
+static pthread_mutex_t g_gnn_build_lock = PTHREAD_MUTEX_INITIALIZER;
+
+// The per-device pipeline cache is built by the first encode that needs it, so
+// a context created for the CPU path never compiles shaders it will not use.
+// The device-keyed lookup stays the single source of truth. Once the cache
+// exists the read is one acquire load; the lock is only taken to build it.
+static gnn_gpu_cache *lazy_cache_build(bm_gpu_gnn *c, char *msg, size_t msg_sz)
+{
+    if (c == NULL) return NULL;
+    gnn_gpu_cache *have = __atomic_load_n(&c->cache, __ATOMIC_ACQUIRE);
+    if (have != NULL) return have;
+    pthread_mutex_lock(&g_gnn_build_lock);
+    if (c->cache == NULL) {
+        gnn_gpu_cache *built = get_gnn_gpu_cache(c->dev, msg, msg_sz);
+        if (built != NULL) __atomic_store_n(&c->cache, built, __ATOMIC_RELEASE);
+    }
+    gnn_gpu_cache *out = __atomic_load_n(&c->cache, __ATOMIC_ACQUIRE);
+    pthread_mutex_unlock(&g_gnn_build_lock);
+    return out;
+}
+
+static gnn_gpu_cache *lazy_cache_get(const bm_gpu_gnn *ctx_in)
+{
+    return lazy_cache_build((bm_gpu_gnn *)ctx_in, NULL, 0u);
+}
+
 static int ensure_host(bm_gpu_gnn *ctx, size_t bytes)
 {
     if (bytes <= ctx->host_scratch_cap) return 1;
@@ -2574,8 +2600,6 @@ bm_status bm_gpu_gnn_create(void *device, void *queue, bm_gnn_mode mode,
             set_msg(message, message_size, "failed to create MTLCommandQueue");
             return BM_ERR_METAL;
         }
-        gnn_gpu_cache *cache = get_gnn_gpu_cache(dev, message, message_size);
-        if (cache == NULL) return BM_ERR_METAL;
         id<MTLSharedEvent> ev = [dev newSharedEvent];
         BmGnnScratch *sync_sc = [[BmGnnScratch alloc] init];
         BmGnnScratchPool *pool = [[BmGnnScratchPool alloc] init];
@@ -2594,11 +2618,19 @@ bm_status bm_gpu_gnn_create(void *device, void *queue, bm_gnn_mode mode,
         eng->queue = q;
         eng->event = ev;
         eng->signal = 0ull;
-        eng->cache = cache;
         eng->sync_scratch = sync_sc;
         eng->encode_pool = pool;
         eng->user_split_frac = 0.0f;
         pthread_mutex_init(&eng->lock, NULL);
+    // A GPU or HETERO context encodes on its first call, so its cache is built
+    // here and a shader that will not compile is reported from create with the
+    // caller's message, as before. CPU and AUTO may never encode, so they build
+    // it on the first encode that needs it.
+    if (mode != BM_GNN_CPU && mode != BM_GNN_AUTO &&
+        lazy_cache_build(eng, message, message_size) == NULL) {
+        bm_gpu_gnn_free(eng);
+        return BM_ERR_METAL;
+    }
         *out = eng;
         return BM_OK;
     }
@@ -3263,7 +3295,7 @@ static bm_status rr_core(bm_gpu_gnn *ctx, id<MTLCommandBuffer> cb,
                          size_t yo, id<MTLBuffer> arg, size_t ao,
                          id<MTLBuffer> sum, size_t so)
 {
-    gnn_gpu_cache *c = ctx->cache;
+    gnn_gpu_cache *c = lazy_cache_get(ctx);
     size_t need[SC_PRIV_COUNT];
     spmm_needs(g, s->F, (int)s->has_arg, s->r0, s->r1, need);
     if (!base_fits(c) || !rr_fits(c, s->vec, s->F)) return BM_ERR_UNSUPPORTED;
@@ -3336,7 +3368,7 @@ static bm_status sage_core(bm_gpu_gnn *ctx, id<MTLCommandBuffer> cb,
                            const bm_gnn_sage_params *p, uint32_t r0,
                            uint32_t r1)
 {
-    gnn_gpu_cache *c = ctx->cache;
+    gnn_gpu_cache *c = lazy_cache_get(ctx);
     size_t need[SC_PRIV_COUNT];
     sage_needs(g, p, r0, r1, need);
     rr_spec s;
@@ -3379,7 +3411,7 @@ static bm_status gatf_core(bm_gpu_gnn *ctx, id<MTLCommandBuffer> cb,
                            size_t so, const bm_gnn_gat_params *p, uint32_t r0,
                            uint32_t r1)
 {
-    gnn_gpu_cache *c = ctx->cache;
+    gnn_gpu_cache *c = lazy_cache_get(ctx);
     const size_t offs[5] = {qo, ko, vo, ao, oo};
     const uint32_t epl = gat_fast_epl(p->heads, p->head_dim, offs, 5);
     size_t need[SC_PRIV_COUNT];
@@ -3423,7 +3455,7 @@ static bm_status gatb_core(bm_gpu_gnn *ctx, id<MTLCommandBuffer> cb,
                            const bm_gnn_gat_params *p, uint32_t r0,
                            uint32_t r1, uint32_t s0, uint32_t s1)
 {
-    gnn_gpu_cache *c = ctx->cache;
+    gnn_gpu_cache *c = lazy_cache_get(ctx);
     const uint32_t epl = gatb_epl(p, qo, ko, vo, ao, gdo, dqo, dko, dvo);
     size_t need[SC_PRIV_COUNT];
     need_base(need);
@@ -3454,7 +3486,7 @@ static bm_status sm_core(bm_gpu_gnn *ctx, id<MTLCommandBuffer> cb,
                          const bm_gnn_softmax_params *p, uint32_t r0,
                          uint32_t r1)
 {
-    gnn_gpu_cache *c = ctx->cache;
+    gnn_gpu_cache *c = lazy_cache_get(ctx);
     size_t need[SC_PRIV_COUNT];
     need_base(need);
     sm_needs(g, p->heads, r0, r1, need);
@@ -3483,7 +3515,7 @@ static bm_status sd_core(bm_gpu_gnn *ctx, id<MTLCommandBuffer> cb,
                          const bm_gnn_sddmm_params *p, uint32_t e0,
                          uint32_t e1)
 {
-    gnn_gpu_cache *c = ctx->cache;
+    gnn_gpu_cache *c = lazy_cache_get(ctx);
     const size_t offs[2] = {qo, ko};
     const uint32_t epl = gat_fast_epl(p->heads, p->head_dim, offs, 2);
     size_t need[SC_PRIV_COUNT];
@@ -3566,7 +3598,7 @@ static bm_status layer_core(bm_gpu_gnn *ctx, id<MTLCommandBuffer> cb,
                             id<MTLBuffer> sum, size_t so,
                             const bm_gnn_layer_params *p)
 {
-    gnn_gpu_cache *c = ctx->cache;
+    gnn_gpu_cache *c = lazy_cache_get(ctx);
     const uint32_t N = g->n_dst;
     layer_off lo[BM_GNN_MAX_LAYERS];
     layer_offsets(p, lo);
@@ -4455,7 +4487,7 @@ bm_status bm_gpu_gnn_gatv2_bwd_f32(bm_gpu_gnn *ctx, const bm_gnn_graph *g,
             ^bm_status(uint32_t sp, size_t *need) {
                 const uint32_t epl = gatb_epl(p, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u);
                 need_base(need);
-                gatb_needs(ctx->cache, g, H, p->head_dim, epl, 0u,
+                gatb_needs(lazy_cache_get(ctx), g, H, p->head_dim, epl, 0u,
                            sp == 1u ? g1 : n, need);
                 if (sp == 1u &&
                     !ensure_host(ctx, bm_cpu_gnn_gatv2_bwd_scratch_bytes(n, p))) {
@@ -4858,6 +4890,7 @@ bm_status bm_gpu_gnn_gatv2_bwd_f32_encode(
     void *da_ptr, size_t da_off, void *sum_ptr, size_t sum_off,
     const bm_gnn_gat_params *p)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     if (ctx == NULL || cb_ptr == NULL || g == NULL) return BM_ERR_ARG;
     bm_status st = bm_gnn_gat_params_check(p);
     if (st != BM_OK) return st;
@@ -4884,7 +4917,7 @@ bm_status bm_gpu_gnn_gatv2_bwd_f32_encode(
                                       dq_off, dk_off, dv_off);
         size_t need[SC_PRIV_COUNT];
         need_base(need);
-        gatb_needs(ctx->cache, g, p->heads, p->head_dim, epl, 0u, g->n_dst,
+        gatb_needs(lazy_cache_get(ctx), g, p->heads, p->head_dim, epl, 0u, g->n_dst,
                    need);
         return encode_with_slot(ctx, cb, need, ^bm_status(BmGnnScratch *sc) {
             return gatb_core(ctx, cb, sc, g, q, q_off, k, k_off, v, v_off, a,

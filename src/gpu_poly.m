@@ -3668,6 +3668,32 @@ struct bm_gpu_poly {
     pthread_mutex_t lock;
 };
 
+static pthread_mutex_t g_poly_build_lock = PTHREAD_MUTEX_INITIALIZER;
+
+// The per-device pipeline cache is built by the first encode that needs it, so
+// a context created for the CPU path never compiles shaders it will not use.
+// The device-keyed lookup stays the single source of truth. Once the cache
+// exists the read is one acquire load; the lock is only taken to build it.
+static poly_gpu_cache *lazy_cache_build(bm_gpu_poly *c, char *msg, size_t msg_sz)
+{
+    if (c == NULL) return NULL;
+    poly_gpu_cache *have = __atomic_load_n(&c->cache, __ATOMIC_ACQUIRE);
+    if (have != NULL) return have;
+    pthread_mutex_lock(&g_poly_build_lock);
+    if (c->cache == NULL) {
+        poly_gpu_cache *built = get_poly_gpu_cache(c->dev, msg, msg_sz);
+        if (built != NULL) __atomic_store_n(&c->cache, built, __ATOMIC_RELEASE);
+    }
+    poly_gpu_cache *out = __atomic_load_n(&c->cache, __ATOMIC_ACQUIRE);
+    pthread_mutex_unlock(&g_poly_build_lock);
+    return out;
+}
+
+static poly_gpu_cache *lazy_cache_get(const bm_gpu_poly *ctx_in)
+{
+    return lazy_cache_build((bm_gpu_poly *)ctx_in, NULL, 0u);
+}
+
 static void poly_ntt_factor(uint32_t N, uint32_t *M1, uint32_t *M2,
                             uint32_t *M3, uint32_t *k1, uint32_t *k2,
                             uint32_t *k3)
@@ -4927,6 +4953,7 @@ bm_status bm_gpu_poly_mul_mod_u64_encode(bm_gpu_poly *ctx, void *cb,
                                          bm_poly_buf out, uint32_t batch,
                                          bm_poly_buf summary)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     if (ctx == NULL || cb == NULL || pctx == NULL || a.buf == NULL ||
         b.buf == NULL || out.buf == NULL || len_a == 0u || len_b == 0u ||
         batch == 0u) {
@@ -4967,7 +4994,7 @@ bm_status bm_gpu_poly_mul_mod_u64_encode(bm_gpu_poly *ctx, void *cb,
             check_summary_disjoint(summary, ob, out.off, (size_t)bo) != BM_OK) {
             return BM_ERR_ARG;
         }
-        BmPolyCtxBufs *cbufs = get_poly_ctx_bufs(ctx->cache, ctx->dev, pctx);
+        BmPolyCtxBufs *cbufs = get_poly_ctx_bufs(lazy_cache_get(ctx), ctx->dev, pctx);
         if (cbufs == nil) return BM_ERR_METAL;
         poly_need nd;
         memset(&nd, 0, sizeof nd);
@@ -4983,9 +5010,9 @@ bm_status bm_gpu_poly_mul_mod_u64_encode(bm_gpu_poly *ctx, void *cb,
             [ctx->encode_pool recycle:sc];
             return BM_ERR_METAL;
         }
-        enc_poly_mul_core(enc, ctx->cache, cbufs, sc, ab, a.off, len_a, b_b,
+        enc_poly_mul_core(enc, lazy_cache_get(ctx), cbufs, sc, ab, a.off, len_a, b_b,
                           b.off, len_b, ob, out.off, batch);
-        enc_write_summary(enc, ctx->cache, sc->_sh[SH_STAT], sb, summary.off,
+        enc_write_summary(enc, lazy_cache_get(ctx), sc->_sh[SH_STAT], sb, summary.off,
                           batch, len_o, ntt_n, 0u);
         [enc endEncoding];
         sc.doneSig++;
@@ -5001,6 +5028,7 @@ bm_status bm_gpu_poly_inv_mod_u64_encode(bm_gpu_poly *ctx, void *cb,
                                          uint32_t n_out, bm_poly_buf out,
                                          uint32_t batch, bm_poly_buf summary)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     if (ctx == NULL || cb == NULL || pctx == NULL || a.buf == NULL ||
         out.buf == NULL || len_a == 0u || n_out == 0u || batch == 0u) {
         return BM_ERR_ARG;
@@ -5036,7 +5064,7 @@ bm_status bm_gpu_poly_inv_mod_u64_encode(bm_gpu_poly *ctx, void *cb,
             check_summary_disjoint(summary, ob, out.off, (size_t)bo) != BM_OK) {
             return BM_ERR_ARG;
         }
-        BmPolyCtxBufs *cbufs = get_poly_ctx_bufs(ctx->cache, ctx->dev, pctx);
+        BmPolyCtxBufs *cbufs = get_poly_ctx_bufs(lazy_cache_get(ctx), ctx->dev, pctx);
         if (cbufs == nil) return BM_ERR_METAL;
         poly_need nd;
         memset(&nd, 0, sizeof nd);
@@ -5051,10 +5079,10 @@ bm_status bm_gpu_poly_inv_mod_u64_encode(bm_gpu_poly *ctx, void *cb,
             [ctx->encode_pool recycle:sc];
             return BM_ERR_METAL;
         }
-        enc_zero_u32(enc, ctx->cache, sc->_sh[SH_STAT], 0u, 1u);
-        enc_poly_inv_core(enc, ctx->cache, cbufs, sc, ab, a.off, len_a, n_out,
+        enc_zero_u32(enc, lazy_cache_get(ctx), sc->_sh[SH_STAT], 0u, 1u);
+        enc_poly_inv_core(enc, lazy_cache_get(ctx), cbufs, sc, ab, a.off, len_a, n_out,
                           ob, out.off, batch);
-        enc_write_summary(enc, ctx->cache, sc->_sh[SH_STAT], sb, summary.off,
+        enc_write_summary(enc, lazy_cache_get(ctx), sc->_sh[SH_STAT], sb, summary.off,
                           batch, n_out, log2_u32(n_full > 1u ? n_full : 1u), 1u);
         [enc endEncoding];
         sc.doneSig++;
@@ -5072,6 +5100,7 @@ bm_status bm_gpu_poly_divrem_mod_u64_encode(bm_gpu_poly *ctx, void *cb,
                                             bm_poly_buf r_out, uint32_t batch,
                                             bm_poly_buf summary)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     if (ctx == NULL || cb == NULL || pctx == NULL || a.buf == NULL ||
         b.buf == NULL || q_out.buf == NULL || r_out.buf == NULL ||
         len_a == 0u || len_b == 0u || batch == 0u) {
@@ -5118,7 +5147,7 @@ bm_status bm_gpu_poly_divrem_mod_u64_encode(bm_gpu_poly *ctx, void *cb,
             check_summary_disjoint(summary, rb, r_out.off, (size_t)bb) != BM_OK) {
             return BM_ERR_ARG;
         }
-        BmPolyCtxBufs *cbufs = get_poly_ctx_bufs(ctx->cache, ctx->dev, pctx);
+        BmPolyCtxBufs *cbufs = get_poly_ctx_bufs(lazy_cache_get(ctx), ctx->dev, pctx);
         if (cbufs == nil) return BM_ERR_METAL;
         // Private-safe worst-case n_inv_max = len_a (handles trailing zeros in b)
         const uint32_t n_inv_max = len_a;
@@ -5135,11 +5164,11 @@ bm_status bm_gpu_poly_divrem_mod_u64_encode(bm_gpu_poly *ctx, void *cb,
             [ctx->encode_pool recycle:sc];
             return BM_ERR_METAL;
         }
-        enc_zero_u32(enc, ctx->cache, sc->_sh[SH_STAT], 0u, 1u);
-        enc_poly_divrem_core(enc, ctx->cache, cbufs, sc, ab, a.off, len_a, b_b,
+        enc_zero_u32(enc, lazy_cache_get(ctx), sc->_sh[SH_STAT], 0u, 1u);
+        enc_poly_divrem_core(enc, lazy_cache_get(ctx), cbufs, sc, ab, a.off, len_a, b_b,
                              b.off, len_b, qb, q_out.off, rb, r_out.off,
                              n_inv_max, batch);
-        enc_write_summary(enc, ctx->cache, sc->_sh[SH_STAT], sb, summary.off,
+        enc_write_summary(enc, lazy_cache_get(ctx), sc->_sh[SH_STAT], sb, summary.off,
                           batch, len_a, need_ntt, 1u);
         [enc endEncoding];
         sc.doneSig++;
@@ -5156,6 +5185,7 @@ bm_status bm_gpu_poly_eval_mod_u64_encode(bm_gpu_poly *ctx, void *cb,
                                           bm_poly_buf out, uint32_t batch,
                                           bm_poly_buf summary)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     if (ctx == NULL || cb == NULL || pctx == NULL || poly.buf == NULL ||
         points.buf == NULL || out.buf == NULL || len_poly == 0u ||
         n_points == 0u || batch == 0u) {
@@ -5198,7 +5228,7 @@ bm_status bm_gpu_poly_eval_mod_u64_encode(bm_gpu_poly *ctx, void *cb,
             check_summary_disjoint(summary, ob, out.off, (size_t)bx) != BM_OK) {
             return BM_ERR_ARG;
         }
-        BmPolyCtxBufs *cbufs = get_poly_ctx_bufs(ctx->cache, ctx->dev, pctx);
+        BmPolyCtxBufs *cbufs = get_poly_ctx_bufs(lazy_cache_get(ctx), ctx->dev, pctx);
         if (cbufs == nil) return BM_ERR_METAL;
         poly_need nd;
         memset(&nd, 0, sizeof nd);
@@ -5218,7 +5248,7 @@ bm_status bm_gpu_poly_eval_mod_u64_encode(bm_gpu_poly *ctx, void *cb,
                 len_poly, n_points, batch, (uint32_t)(poly.off >> 2),
                 (uint32_t)(points.off >> 2), (uint32_t)(out.off >> 2), 0u, 0u
             };
-            [enc setComputePipelineState:ctx->cache->pso[KP_HORNER]];
+            [enc setComputePipelineState:lazy_cache_get(ctx)->pso[KP_HORNER]];
             [enc setBuffer:pb offset:0u atIndex:0u];
             [enc setBuffer:xb offset:0u atIndex:1u];
             [enc setBuffer:ob offset:0u atIndex:2u];
@@ -5228,13 +5258,13 @@ bm_status bm_gpu_poly_eval_mod_u64_encode(bm_gpu_poly *ctx, void *cb,
                 threadsPerThreadgroup:MTLSizeMake(64u, 1u, 1u)];
         } else {
             const uint32_t K = next_pow2_u32(n_points);
-            enc_zero_u32(enc, ctx->cache, sc->_sh[SH_STAT], 0u, 1u);
-            enc_tree_build(enc, ctx->cache, cbufs, sc, xb, points.off, n_points,
+            enc_zero_u32(enc, lazy_cache_get(ctx), sc->_sh[SH_STAT], 0u, 1u);
+            enc_tree_build(enc, lazy_cache_get(ctx), cbufs, sc, xb, points.off, n_points,
                            K, batch);
-            enc_tree_eval(enc, ctx->cache, cbufs, sc, xb, points.off, n_points,
+            enc_tree_eval(enc, lazy_cache_get(ctx), cbufs, sc, xb, points.off, n_points,
                           K, pb, poly.off, len_poly, ob, out.off, batch);
         }
-        enc_write_summary(enc, ctx->cache, sc->_sh[SH_STAT], sb, summary.off,
+        enc_write_summary(enc, lazy_cache_get(ctx), sc->_sh[SH_STAT], sb, summary.off,
                           batch, n_points, log2_u32(next_pow2_u32(n_points)), 0u);
         [enc endEncoding];
         sc.doneSig++;
@@ -5250,6 +5280,7 @@ bm_status bm_gpu_poly_interp_mod_u64_encode(bm_gpu_poly *ctx, void *cb,
                                             uint32_t n, bm_poly_buf out,
                                             uint32_t batch, bm_poly_buf summary)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     if (ctx == NULL || cb == NULL || pctx == NULL || x.buf == NULL ||
         y.buf == NULL || out.buf == NULL || n == 0u || batch == 0u) {
         return BM_ERR_ARG;
@@ -5288,7 +5319,7 @@ bm_status bm_gpu_poly_interp_mod_u64_encode(bm_gpu_poly *ctx, void *cb,
             check_summary_disjoint(summary, ob, out.off, (size_t)bx) != BM_OK) {
             return BM_ERR_ARG;
         }
-        BmPolyCtxBufs *cbufs = get_poly_ctx_bufs(ctx->cache, ctx->dev, pctx);
+        BmPolyCtxBufs *cbufs = get_poly_ctx_bufs(lazy_cache_get(ctx), ctx->dev, pctx);
         if (cbufs == nil) return BM_ERR_METAL;
         poly_need nd;
         memset(&nd, 0, sizeof nd);
@@ -5303,10 +5334,10 @@ bm_status bm_gpu_poly_interp_mod_u64_encode(bm_gpu_poly *ctx, void *cb,
             [ctx->encode_pool recycle:sc];
             return BM_ERR_METAL;
         }
-        enc_zero_u32(enc, ctx->cache, sc->_sh[SH_STAT], 0u, 1u);
-        enc_poly_interp_core(enc, ctx->cache, cbufs, sc, xb, x.off, yb, y.off,
+        enc_zero_u32(enc, lazy_cache_get(ctx), sc->_sh[SH_STAT], 0u, 1u);
+        enc_poly_interp_core(enc, lazy_cache_get(ctx), cbufs, sc, xb, x.off, yb, y.off,
                              n, ob, out.off, batch);
-        enc_write_summary(enc, ctx->cache, sc->_sh[SH_STAT], sb, summary.off,
+        enc_write_summary(enc, lazy_cache_get(ctx), sc->_sh[SH_STAT], sb, summary.off,
                           batch, n, log2_u32(next_pow2_u32(n)), 1u);
         [enc endEncoding];
         sc.doneSig++;
@@ -5324,6 +5355,7 @@ bm_status bm_gpu_poly_gcd_mod_u64_encode(bm_gpu_poly *ctx, void *cb,
                                          bm_poly_buf v_out, uint32_t batch,
                                          bm_poly_buf summary)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     if (ctx == NULL || cb == NULL || pctx == NULL || a.buf == NULL ||
         b.buf == NULL || g_out.buf == NULL || len_a == 0u || len_b == 0u ||
         batch == 0u) {
@@ -5378,7 +5410,7 @@ bm_status bm_gpu_poly_gcd_mod_u64_encode(bm_gpu_poly *ctx, void *cb,
             check_summary_disjoint(summary, vb, v_out.off, (size_t)ba) != BM_OK) {
             return BM_ERR_ARG;
         }
-        BmPolyCtxBufs *cbufs = get_poly_ctx_bufs(ctx->cache, ctx->dev, pctx);
+        BmPolyCtxBufs *cbufs = get_poly_ctx_bufs(lazy_cache_get(ctx), ctx->dev, pctx);
         if (cbufs == nil) return BM_ERR_METAL;
         poly_need nd;
         memset(&nd, 0, sizeof nd);
@@ -5393,10 +5425,10 @@ bm_status bm_gpu_poly_gcd_mod_u64_encode(bm_gpu_poly *ctx, void *cb,
             [ctx->encode_pool recycle:sc];
             return BM_ERR_METAL;
         }
-        enc_poly_gcd_core(enc, ctx->cache, cbufs, sc, ab, a.off, len_a, b_b,
+        enc_poly_gcd_core(enc, lazy_cache_get(ctx), cbufs, sc, ab, a.off, len_a, b_b,
                           b.off, len_b, gb, g_out.off, ub, u_out.off, vb,
                           v_out.off, batch);
-        enc_write_summary(enc, ctx->cache, sc->_sh[SH_STAT], sb, summary.off,
+        enc_write_summary(enc, lazy_cache_get(ctx), sc->_sh[SH_STAT], sb, summary.off,
                           batch, lg, lg, 0u);
         [enc endEncoding];
         sc.doneSig++;
@@ -5412,6 +5444,7 @@ bm_status bm_gpu_poly_roots_f32_encode(bm_gpu_poly *ctx, void *cb,
                                        uint32_t flags, uint32_t max_iters,
                                        float tol, bm_poly_buf summary)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     if (ctx == NULL || cb == NULL || coeffs.buf == NULL ||
         roots_out.buf == NULL || deg == 0u || batch == 0u) {
         return BM_ERR_ARG;
@@ -5462,10 +5495,10 @@ bm_status bm_gpu_poly_roots_f32_encode(bm_gpu_poly *ctx, void *cb,
             [ctx->encode_pool recycle:sc];
             return BM_ERR_METAL;
         }
-        enc_zero_u32(enc, ctx->cache, sc->_sh[SH_STAT], 0u, 1u);
-        enc_poly_roots_core(enc, ctx->cache, sc, c_b, coeffs.off, deg, batch,
+        enc_zero_u32(enc, lazy_cache_get(ctx), sc->_sh[SH_STAT], 0u, 1u);
+        enc_poly_roots_core(enc, lazy_cache_get(ctx), sc, c_b, coeffs.off, deg, batch,
                             r_b, roots_out.off, flags, max_iters, tol);
-        enc_write_summary(enc, ctx->cache, sc->_sh[SH_STAT], sb, summary.off,
+        enc_write_summary(enc, lazy_cache_get(ctx), sc->_sh[SH_STAT], sb, summary.off,
                           batch, deg, max_iters > 0u ? max_iters : BM_POLY_DEFAULT_ROOTS_ITERS, 1u);
         [enc endEncoding];
         sc.doneSig++;
@@ -5725,8 +5758,6 @@ bm_status bm_gpu_poly_create(void *device, void *queue, bm_poly_mode mode,
             set_msg(message, message_size, "failed to create MTLCommandQueue");
             return BM_ERR_METAL;
         }
-        poly_gpu_cache *cache = get_poly_gpu_cache(dev, message, message_size);
-        if (cache == NULL) return BM_ERR_METAL;
         id<MTLSharedEvent> ev = [dev newSharedEvent];
         BmPolyScratch *sync_sc = [[BmPolyScratch alloc] init];
         BmPolyScratchPool *pool = [[BmPolyScratchPool alloc] init];
@@ -5745,11 +5776,19 @@ bm_status bm_gpu_poly_create(void *device, void *queue, bm_poly_mode mode,
         eng->queue = q;
         eng->event = ev;
         eng->signal = 0ull;
-        eng->cache = cache;
         eng->sync_scratch = sync_sc;
         eng->encode_pool = pool;
         eng->user_split_frac = 0.0f;
         pthread_mutex_init(&eng->lock, NULL);
+    // A GPU or HETERO context encodes on its first call, so its cache is built
+    // here and a shader that will not compile is reported from create with the
+    // caller's message, as before. CPU and AUTO may never encode, so they build
+    // it on the first encode that needs it.
+    if (mode != BM_POLY_CPU && mode != BM_POLY_AUTO &&
+        lazy_cache_build(eng, message, message_size) == NULL) {
+        bm_gpu_poly_free(eng);
+        return BM_ERR_METAL;
+    }
         *out = eng;
         return BM_OK;
     }
@@ -5852,7 +5891,7 @@ bm_status bm_gpu_poly_mul_mod_u64(bm_gpu_poly *ctx, const bm_poly_context *pctx,
             return st;
         }
 
-        BmPolyCtxBufs *cbufs = get_poly_ctx_bufs(ctx->cache, ctx->dev, pctx);
+        BmPolyCtxBufs *cbufs = get_poly_ctx_bufs(lazy_cache_get(ctx), ctx->dev, pctx);
         if (cbufs == nil) return BM_ERR_METAL;
 
         pthread_mutex_lock(&ctx->lock);
@@ -5910,7 +5949,7 @@ bm_status bm_gpu_poly_mul_mod_u64(bm_gpu_poly *ctx, const bm_poly_context *pctx,
             pthread_mutex_unlock(&ctx->lock);
             return BM_ERR_METAL;
         }
-        enc_poly_mul_core(enc, ctx->cache, cbufs, ctx->sync_scratch, ab, a.off,
+        enc_poly_mul_core(enc, lazy_cache_get(ctx), cbufs, ctx->sync_scratch, ab, a.off,
                           len_a, b_b, b.off, len_b, ob, out.off, g_items);
         [enc endEncoding];
 
@@ -6034,7 +6073,7 @@ bm_status bm_gpu_poly_inv_mod_u64(bm_gpu_poly *ctx, const bm_poly_context *pctx,
             return st;
         }
 
-        BmPolyCtxBufs *cbufs = get_poly_ctx_bufs(ctx->cache, ctx->dev, pctx);
+        BmPolyCtxBufs *cbufs = get_poly_ctx_bufs(lazy_cache_get(ctx), ctx->dev, pctx);
         if (cbufs == nil) return BM_ERR_METAL;
 
         pthread_mutex_lock(&ctx->lock);
@@ -6091,8 +6130,8 @@ bm_status bm_gpu_poly_inv_mod_u64(bm_gpu_poly *ctx, const bm_poly_context *pctx,
             pthread_mutex_unlock(&ctx->lock);
             return BM_ERR_METAL;
         }
-        enc_zero_u32(enc, ctx->cache, ctx->sync_scratch->_sh[SH_STAT], 0u, 1u);
-        enc_poly_inv_core(enc, ctx->cache, cbufs, ctx->sync_scratch, ab, a.off,
+        enc_zero_u32(enc, lazy_cache_get(ctx), ctx->sync_scratch->_sh[SH_STAT], 0u, 1u);
+        enc_poly_inv_core(enc, lazy_cache_get(ctx), cbufs, ctx->sync_scratch, ab, a.off,
                           len_a, n_out, ob, out.off, g_items);
         [enc endEncoding];
 
@@ -6237,7 +6276,7 @@ bm_status bm_gpu_poly_divrem_mod_u64(bm_gpu_poly *ctx,
             return st;
         }
 
-        BmPolyCtxBufs *cbufs = get_poly_ctx_bufs(ctx->cache, ctx->dev, pctx);
+        BmPolyCtxBufs *cbufs = get_poly_ctx_bufs(lazy_cache_get(ctx), ctx->dev, pctx);
         if (cbufs == nil) return BM_ERR_METAL;
 
         // Compute tight n_inv_max when b is host-visible and has non-zero leading term
@@ -6314,8 +6353,8 @@ bm_status bm_gpu_poly_divrem_mod_u64(bm_gpu_poly *ctx,
             pthread_mutex_unlock(&ctx->lock);
             return BM_ERR_METAL;
         }
-        enc_zero_u32(enc, ctx->cache, ctx->sync_scratch->_sh[SH_STAT], 0u, 1u);
-        enc_poly_divrem_core(enc, ctx->cache, cbufs, ctx->sync_scratch, ab,
+        enc_zero_u32(enc, lazy_cache_get(ctx), ctx->sync_scratch->_sh[SH_STAT], 0u, 1u);
+        enc_poly_divrem_core(enc, lazy_cache_get(ctx), cbufs, ctx->sync_scratch, ab,
                              a.off, len_a, b_b, b.off, len_b, qb, q_out.off, rb,
                              r_out.off, n_inv_max, g_items);
         [enc endEncoding];
@@ -6457,7 +6496,7 @@ bm_status bm_gpu_poly_eval_mod_u64(bm_gpu_poly *ctx,
             return st;
         }
 
-        BmPolyCtxBufs *cbufs = get_poly_ctx_bufs(ctx->cache, ctx->dev, pctx);
+        BmPolyCtxBufs *cbufs = get_poly_ctx_bufs(lazy_cache_get(ctx), ctx->dev, pctx);
         if (cbufs == nil) return BM_ERR_METAL;
 
         pthread_mutex_lock(&ctx->lock);
@@ -6520,7 +6559,7 @@ bm_status bm_gpu_poly_eval_mod_u64(bm_gpu_poly *ctx,
                 len_poly, n_points, g_items, (uint32_t)(poly.off >> 2),
                 (uint32_t)(points.off >> 2), (uint32_t)(out.off >> 2), 0u, 0u
             };
-            [enc setComputePipelineState:ctx->cache->pso[KP_HORNER]];
+            [enc setComputePipelineState:lazy_cache_get(ctx)->pso[KP_HORNER]];
             [enc setBuffer:pb offset:0u atIndex:0u];
             [enc setBuffer:xb offset:0u atIndex:1u];
             [enc setBuffer:ob offset:0u atIndex:2u];
@@ -6530,10 +6569,10 @@ bm_status bm_gpu_poly_eval_mod_u64(bm_gpu_poly *ctx,
                 threadsPerThreadgroup:MTLSizeMake(64u, 1u, 1u)];
         } else {
             const uint32_t K = next_pow2_u32(n_points);
-            enc_zero_u32(enc, ctx->cache, ctx->sync_scratch->_sh[SH_STAT], 0u, 1u);
-            enc_tree_build(enc, ctx->cache, cbufs, ctx->sync_scratch, xb,
+            enc_zero_u32(enc, lazy_cache_get(ctx), ctx->sync_scratch->_sh[SH_STAT], 0u, 1u);
+            enc_tree_build(enc, lazy_cache_get(ctx), cbufs, ctx->sync_scratch, xb,
                            points.off, n_points, K, g_items);
-            enc_tree_eval(enc, ctx->cache, cbufs, ctx->sync_scratch, xb,
+            enc_tree_eval(enc, lazy_cache_get(ctx), cbufs, ctx->sync_scratch, xb,
                           points.off, n_points, K, pb, poly.off, len_poly, ob,
                           out.off, g_items);
         }
@@ -6666,7 +6705,7 @@ bm_status bm_gpu_poly_interp_mod_u64(bm_gpu_poly *ctx,
             return st;
         }
 
-        BmPolyCtxBufs *cbufs = get_poly_ctx_bufs(ctx->cache, ctx->dev, pctx);
+        BmPolyCtxBufs *cbufs = get_poly_ctx_bufs(lazy_cache_get(ctx), ctx->dev, pctx);
         if (cbufs == nil) return BM_ERR_METAL;
 
         pthread_mutex_lock(&ctx->lock);
@@ -6724,8 +6763,8 @@ bm_status bm_gpu_poly_interp_mod_u64(bm_gpu_poly *ctx,
             pthread_mutex_unlock(&ctx->lock);
             return BM_ERR_METAL;
         }
-        enc_zero_u32(enc, ctx->cache, ctx->sync_scratch->_sh[SH_STAT], 0u, 1u);
-        enc_poly_interp_core(enc, ctx->cache, cbufs, ctx->sync_scratch, xb,
+        enc_zero_u32(enc, lazy_cache_get(ctx), ctx->sync_scratch->_sh[SH_STAT], 0u, 1u);
+        enc_poly_interp_core(enc, lazy_cache_get(ctx), cbufs, ctx->sync_scratch, xb,
                              x.off, yb, y.off, n, ob, out.off, g_items);
         [enc endEncoding];
 
@@ -6880,7 +6919,7 @@ bm_status bm_gpu_poly_gcd_mod_u64(bm_gpu_poly *ctx, const bm_poly_context *pctx,
             return st;
         }
 
-        BmPolyCtxBufs *cbufs = get_poly_ctx_bufs(ctx->cache, ctx->dev, pctx);
+        BmPolyCtxBufs *cbufs = get_poly_ctx_bufs(lazy_cache_get(ctx), ctx->dev, pctx);
         if (cbufs == nil) return BM_ERR_METAL;
 
         pthread_mutex_lock(&ctx->lock);
@@ -6953,7 +6992,7 @@ bm_status bm_gpu_poly_gcd_mod_u64(bm_gpu_poly *ctx, const bm_poly_context *pctx,
             pthread_mutex_unlock(&ctx->lock);
             return BM_ERR_METAL;
         }
-        enc_poly_gcd_core(enc, ctx->cache, cbufs, ctx->sync_scratch, ab, a.off,
+        enc_poly_gcd_core(enc, lazy_cache_get(ctx), cbufs, ctx->sync_scratch, ab, a.off,
                           len_a, b_b, b.off, len_b, gb, g_out.off, ub,
                           u_out.off, vb, v_out.off, g_items);
         [enc endEncoding];
@@ -7144,8 +7183,8 @@ bm_status bm_gpu_poly_roots_f32(bm_gpu_poly *ctx, bm_poly_buf coeffs,
             pthread_mutex_unlock(&ctx->lock);
             return BM_ERR_METAL;
         }
-        enc_zero_u32(enc, ctx->cache, ctx->sync_scratch->_sh[SH_STAT], 0u, 1u);
-        enc_poly_roots_core(enc, ctx->cache, ctx->sync_scratch, c_b, coeffs.off,
+        enc_zero_u32(enc, lazy_cache_get(ctx), ctx->sync_scratch->_sh[SH_STAT], 0u, 1u);
+        enc_poly_roots_core(enc, lazy_cache_get(ctx), ctx->sync_scratch, c_b, coeffs.off,
                             deg, g_items, r_b, roots_out.off, flags, max_iters,
                             tol);
         [enc endEncoding];

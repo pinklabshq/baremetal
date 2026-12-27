@@ -4018,6 +4018,32 @@ struct bm_gpu_gfd {
     pthread_mutex_t lock;
 };
 
+static pthread_mutex_t g_gfd_build_lock = PTHREAD_MUTEX_INITIALIZER;
+
+// The per-device pipeline cache is built by the first encode that needs it, so
+// a context created for the CPU path never compiles shaders it will not use.
+// The device-keyed lookup stays the single source of truth. Once the cache
+// exists the read is one acquire load; the lock is only taken to build it.
+static gfd_gpu_cache *lazy_cache_build(bm_gpu_gfd *c, char *msg, size_t msg_sz)
+{
+    if (c == NULL) return NULL;
+    gfd_gpu_cache *have = __atomic_load_n(&c->cache, __ATOMIC_ACQUIRE);
+    if (have != NULL) return have;
+    pthread_mutex_lock(&g_gfd_build_lock);
+    if (c->cache == NULL) {
+        gfd_gpu_cache *built = get_or_build_cache(c->dev, msg, msg_sz);
+        if (built != NULL) __atomic_store_n(&c->cache, built, __ATOMIC_RELEASE);
+    }
+    gfd_gpu_cache *out = __atomic_load_n(&c->cache, __ATOMIC_ACQUIRE);
+    pthread_mutex_unlock(&g_gfd_build_lock);
+    return out;
+}
+
+static gfd_gpu_cache *lazy_cache_get(const bm_gpu_gfd *ctx_in)
+{
+    return lazy_cache_build((bm_gpu_gfd *)ctx_in, NULL, 0u);
+}
+
 static bm_status wait_event_spin(bm_gpu_gfd *eng, uint64_t sig)
 {
     const uint64_t deadline = bm_cpu_now_ns() + GFD_GPU_SPIN_TIMEOUT_NS;
@@ -4274,8 +4300,6 @@ bm_status bm_gpu_gfd_create(void *device, void *queue, bm_gfd_mode mode,
                 return BM_ERR_METAL;
             }
         }
-        gfd_gpu_cache *cache = get_or_build_cache(dev, message, message_size);
-        if (cache == NULL) return BM_ERR_METAL;
         id<MTLSharedEvent> ev = [dev newSharedEvent];
         BmGfdScratch *sync_sc = [[BmGfdScratch alloc] init];
         BmGfdScratchPool *pool = [[BmGfdScratchPool alloc] init];
@@ -4293,10 +4317,18 @@ bm_status bm_gpu_gfd_create(void *device, void *queue, bm_gfd_mode mode,
         eng->dev = dev;
         eng->queue = q;
         eng->event = ev;
-        eng->cache = cache;
         eng->sync_scratch = sync_sc;
         eng->encode_pool = pool;
         pthread_mutex_init(&eng->lock, NULL);
+    // A GPU or HETERO context encodes on its first call, so its cache is built
+    // here and a shader that will not compile is reported from create with the
+    // caller's message, as before. CPU and AUTO may never encode, so they build
+    // it on the first encode that needs it.
+    if (mode != BM_GFD_CPU && mode != BM_GFD_AUTO &&
+        lazy_cache_build(eng, message, message_size) == NULL) {
+        bm_gpu_gfd_free(eng);
+        return BM_ERR_METAL;
+    }
         *out = eng;
         return BM_OK;
     }
@@ -5446,6 +5478,7 @@ bm_status bm_gpu_gfd_sht_fwd_f32_encode(
     size_t grid_in_off, void *alm_out_buf, size_t alm_out_off,
     void *summary_buf, size_t summary_off, const bm_gfd_params *params)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     if (ctx == NULL || cb == NULL) return BM_ERR_ARG;
     bm_status st = bm_gfd_sht_desc_check(desc);
     if (st != BM_OK) return st;
@@ -5476,7 +5509,7 @@ bm_status bm_gpu_gfd_sht_fwd_f32_encode(
 
         BmGfdScratch *sc = [ctx->encode_pool borrowForDevice:ctx->dev];
         if (sc == nil) return BM_ERR_METAL;
-        st = encode_sht_fwd_range(ctx->cache, ctx->dev, mcb, sc, desc, 0u,
+        st = encode_sht_fwd_range(lazy_cache_get(ctx), ctx->dev, mcb, sc, desc, 0u,
                                   desc->batch, gin, grid_in_off, aout,
                                   alm_out_off, sum, summary_off,
                                   sum != nil ? 1 : 0, 1);
@@ -5494,6 +5527,7 @@ bm_status bm_gpu_gfd_sht_inv_f32_encode(
     size_t alm_in_off, void *grid_out_buf, size_t grid_out_off,
     void *summary_buf, size_t summary_off, const bm_gfd_params *params)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     if (ctx == NULL || cb == NULL) return BM_ERR_ARG;
     bm_status st = bm_gfd_sht_desc_check(desc);
     if (st != BM_OK) return st;
@@ -5524,7 +5558,7 @@ bm_status bm_gpu_gfd_sht_inv_f32_encode(
 
         BmGfdScratch *sc = [ctx->encode_pool borrowForDevice:ctx->dev];
         if (sc == nil) return BM_ERR_METAL;
-        st = encode_sht_inv_range(ctx->cache, ctx->dev, mcb, sc, desc, 0u,
+        st = encode_sht_inv_range(lazy_cache_get(ctx), ctx->dev, mcb, sc, desc, 0u,
                                   desc->batch, ain, alm_in_off, gout,
                                   grid_out_off, sum, summary_off,
                                   sum != nil ? 1 : 0, 1);
@@ -5546,6 +5580,7 @@ bm_status bm_gpu_gfd_swe_step_f32_encode(
     size_t v_out_off, void *summary_buf, size_t summary_off,
     const bm_gfd_params *params)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     if (ctx == NULL || cb == NULL) return BM_ERR_ARG;
     bm_status st = bm_gfd_swe_desc_check(desc);
     if (st != BM_OK) return st;
@@ -5592,7 +5627,7 @@ bm_status bm_gpu_gfd_swe_step_f32_encode(
 
         BmGfdScratch *sc = [ctx->encode_pool borrowForDevice:ctx->dev];
         if (sc == nil) return BM_ERR_METAL;
-        st = encode_swe_cb(ctx->cache, ctx->dev, mcb, sc, desc, zi, zeta_in_off,
+        st = encode_swe_cb(lazy_cache_get(ctx), ctx->dev, mcb, sc, desc, zi, zeta_in_off,
                            di, div_in_off, pi, phi_in_off, zo, zeta_out_off,
                            do_, div_out_off, po, phi_out_off, uo, u_out_off, vo,
                            v_out_off, sum, summary_off, sum != nil ? 1 : 0, 1);
@@ -5611,6 +5646,7 @@ bm_status bm_gpu_gfd_semilag_f32_encode(
     void *w_buf, size_t w_off, void *q_out_buf, size_t q_out_off,
     void *summary_buf, size_t summary_off, const bm_gfd_params *params)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     if (ctx == NULL || cb == NULL) return BM_ERR_ARG;
     bm_status st = bm_gfd_semilag_desc_check(desc);
     if (st != BM_OK) return st;
@@ -5645,7 +5681,7 @@ bm_status bm_gpu_gfd_semilag_f32_encode(
 
         BmGfdScratch *sc = [ctx->encode_pool borrowForDevice:ctx->dev];
         if (sc == nil) return BM_ERR_METAL;
-        st = encode_semilag_cb(ctx->cache, ctx->dev, mcb, sc, desc, qi,
+        st = encode_semilag_cb(lazy_cache_get(ctx), ctx->dev, mcb, sc, desc, qi,
                                q_in_off, u, u_off, v, v_off, w, w_off, qo,
                                q_out_off, sum, summary_off, sum != nil ? 1 : 0,
                                1);
@@ -5666,6 +5702,7 @@ bm_status bm_gpu_gfd_baroclinic_step_f32_encode(
     void *t_out_buf, size_t t_out_off, void *eta_out_buf, size_t eta_out_off,
     void *summary_buf, size_t summary_off, const bm_gfd_params *params)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     if (ctx == NULL || cb == NULL) return BM_ERR_ARG;
     bm_status st = bm_gfd_baroclinic_desc_check(desc);
     if (st != BM_OK) return st;
@@ -5711,7 +5748,7 @@ bm_status bm_gpu_gfd_baroclinic_step_f32_encode(
 
         BmGfdScratch *sc = [ctx->encode_pool borrowForDevice:ctx->dev];
         if (sc == nil) return BM_ERR_METAL;
-        st = encode_baro_cb(ctx->cache, ctx->dev, mcb, sc, desc, ui, u_in_off,
+        st = encode_baro_cb(lazy_cache_get(ctx), ctx->dev, mcb, sc, desc, ui, u_in_off,
                             vi, v_in_off, ti, t_in_off, ei, eta_in_off, uo,
                             u_out_off, vo, v_out_off, to, t_out_off, eo,
                             eta_out_off, sum, summary_off, sum != nil ? 1 : 0,
@@ -5733,6 +5770,7 @@ bm_status bm_gpu_gfd_letkf_f32_encode(
     void *xa_mean_out_buf, size_t xa_mean_out_off, void *summary_buf,
     size_t summary_off, const bm_gfd_params *params)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     if (ctx == NULL || cb == NULL) return BM_ERR_ARG;
     bm_status st = bm_gfd_letkf_desc_check(desc);
     if (st != BM_OK) return st;
@@ -5783,7 +5821,7 @@ bm_status bm_gpu_gfd_letkf_f32_encode(
 
         BmGfdScratch *sc = [ctx->encode_pool borrowForDevice:ctx->dev];
         if (sc == nil) return BM_ERR_METAL;
-        st = encode_letkf_range(ctx->cache, ctx->dev, mcb, sc, desc, 0u,
+        st = encode_letkf_range(lazy_cache_get(ctx), ctx->dev, mcb, sc, desc, 0u,
                                 desc->n_grid, xbi, xb_in_off, ybi, yb_in_off,
                                 yo, y_obs_off, rv, r_var_off, od, obs_dist_off,
                                 xao, xa_out_off, xam, xa_mean_out_off, sum,
@@ -5977,7 +6015,7 @@ bm_status bm_gpu_gfd_sht_fwd_f32(bm_gpu_gfd *ctx, const bm_gfd_sht_desc *desc,
                     pthread_mutex_unlock(&ctx->lock);
                     return BM_ERR_METAL;
                 }
-                st = encode_sht_fwd_range(ctx->cache, ctx->dev, cb,
+                st = encode_sht_fwd_range(lazy_cache_get(ctx), ctx->dev, cb,
                                           ctx->sync_scratch, desc, 0u,
                                           desc->batch, gin, 0u, aout, 0u, nil,
                                           0u, info != NULL ? 1 : 0, 0);
@@ -6034,7 +6072,7 @@ bm_status bm_gpu_gfd_sht_fwd_f32(bm_gpu_gfd *ctx, const bm_gfd_sht_desc *desc,
                 pthread_mutex_unlock(&ctx->lock);
                 return BM_ERR_METAL;
             }
-            st = encode_sht_fwd_range(ctx->cache, ctx->dev, cb,
+            st = encode_sht_fwd_range(lazy_cache_get(ctx), ctx->dev, cb,
                                       ctx->sync_scratch, desc, 0u, split, gin,
                                       0u, aout, 0u, nil, 0u,
                                       info != NULL ? 1 : 0, 0);
@@ -6117,7 +6155,7 @@ bm_status bm_gpu_gfd_sht_fwd_f32(bm_gpu_gfd *ctx, const bm_gfd_sht_desc *desc,
             pthread_mutex_unlock(&ctx->lock);
             return BM_ERR_METAL;
         }
-        st = encode_sht_fwd_range(ctx->cache, ctx->dev, cb, ctx->sync_scratch,
+        st = encode_sht_fwd_range(lazy_cache_get(ctx), ctx->dev, cb, ctx->sync_scratch,
                                   desc, 0u, desc->batch, gin, 0u, aout, 0u, nil,
                                   0u, info != NULL ? 1 : 0, 0);
         if (st != BM_OK) {
@@ -6217,7 +6255,7 @@ bm_status bm_gpu_gfd_sht_inv_f32(bm_gpu_gfd *ctx, const bm_gfd_sht_desc *desc,
                     pthread_mutex_unlock(&ctx->lock);
                     return BM_ERR_METAL;
                 }
-                st = encode_sht_inv_range(ctx->cache, ctx->dev, cb,
+                st = encode_sht_inv_range(lazy_cache_get(ctx), ctx->dev, cb,
                                           ctx->sync_scratch, desc, 0u,
                                           desc->batch, ain, 0u, gout, 0u, nil,
                                           0u, info != NULL ? 1 : 0, 0);
@@ -6274,7 +6312,7 @@ bm_status bm_gpu_gfd_sht_inv_f32(bm_gpu_gfd *ctx, const bm_gfd_sht_desc *desc,
                 pthread_mutex_unlock(&ctx->lock);
                 return BM_ERR_METAL;
             }
-            st = encode_sht_inv_range(ctx->cache, ctx->dev, cb,
+            st = encode_sht_inv_range(lazy_cache_get(ctx), ctx->dev, cb,
                                       ctx->sync_scratch, desc, 0u, split, ain,
                                       0u, gout, 0u, nil, 0u,
                                       info != NULL ? 1 : 0, 0);
@@ -6357,7 +6395,7 @@ bm_status bm_gpu_gfd_sht_inv_f32(bm_gpu_gfd *ctx, const bm_gfd_sht_desc *desc,
             pthread_mutex_unlock(&ctx->lock);
             return BM_ERR_METAL;
         }
-        st = encode_sht_inv_range(ctx->cache, ctx->dev, cb, ctx->sync_scratch,
+        st = encode_sht_inv_range(lazy_cache_get(ctx), ctx->dev, cb, ctx->sync_scratch,
                                   desc, 0u, desc->batch, ain, 0u, gout, 0u, nil,
                                   0u, info != NULL ? 1 : 0, 0);
         if (st != BM_OK) {
@@ -6464,7 +6502,7 @@ bm_status bm_gpu_gfd_swe_step_f32(bm_gpu_gfd *ctx, const bm_gfd_swe_desc *desc,
             pthread_mutex_unlock(&ctx->lock);
             return BM_ERR_METAL;
         }
-        st = encode_swe_cb(ctx->cache, ctx->dev, cb, ctx->sync_scratch, desc,
+        st = encode_swe_cb(lazy_cache_get(ctx), ctx->dev, cb, ctx->sync_scratch, desc,
                            zi, 0u, di, 0u, pi, 0u, zo, 0u, do_, 0u, po, 0u, uo,
                            0u, vo, 0u, nil, 0u, info != NULL ? 1 : 0, 0);
         if (st != BM_OK) {
@@ -6616,7 +6654,7 @@ bm_status bm_gpu_gfd_semilag_f32(bm_gpu_gfd *ctx,
                     break;
                 }
                 st = encode_semilag_step_range(
-                    ctx->cache, ctx->dev, cb, ctx->sync_scratch, desc, 0u,
+                    lazy_cache_get(ctx), ctx->dev, cb, ctx->sync_scratch, desc, 0u,
                     split, is_first, cur_b, u, v, w, nxt_b,
                     (is_last && info != NULL) ? 1 : 0);
                 if (st != BM_OK) {
@@ -6718,7 +6756,7 @@ bm_status bm_gpu_gfd_semilag_f32(bm_gpu_gfd *ctx,
             pthread_mutex_unlock(&ctx->lock);
             return BM_ERR_METAL;
         }
-        st = encode_semilag_cb(ctx->cache, ctx->dev, cb, ctx->sync_scratch,
+        st = encode_semilag_cb(lazy_cache_get(ctx), ctx->dev, cb, ctx->sync_scratch,
                                desc, qi, 0u, u, 0u, v, 0u, w, 0u, qo, 0u, nil,
                                0u, info != NULL ? 1 : 0, 0);
         if (st != BM_OK) {
@@ -6924,7 +6962,7 @@ bm_status bm_gpu_gfd_baroclinic_step_f32(
                 // Stage 1: Hydrostatic + eta split across y
                 id<MTLCommandBuffer> cb1 = [ctx->queue commandBuffer];
                 if (cb1 == nil) { fst = BM_ERR_METAL; break; }
-                st = encode_baro_hydro_range(ctx->cache, ctx->dev, cb1,
+                st = encode_baro_hydro_range(lazy_cache_get(ctx), ctx->dev, cb1,
                                              ctx->sync_scratch, desc, 0u, split,
                                              uc, vc, tc, ec, en, phi_b, w_b);
                 if (st != BM_OK) { fst = st; break; }
@@ -6971,7 +7009,7 @@ bm_status bm_gpu_gfd_baroclinic_step_f32(
                 id<MTLCommandBuffer> cb2 = [ctx->queue commandBuffer];
                 if (cb2 == nil) { fst = BM_ERR_METAL; break; }
                 st = encode_baro_adv_range(
-                    ctx->cache, ctx->dev, cb2, ctx->sync_scratch, desc, 0u,
+                    lazy_cache_get(ctx), ctx->dev, cb2, ctx->sync_scratch, desc, 0u,
                     split, r_u, r_t, uc, vc, tc, phi_b, w_b, en, un, vn, tn,
                     (is_last && info != NULL) ? 1 : 0);
                 if (st != BM_OK) { fst = st; break; }
@@ -7066,7 +7104,7 @@ bm_status bm_gpu_gfd_baroclinic_step_f32(
             pthread_mutex_unlock(&ctx->lock);
             return BM_ERR_METAL;
         }
-        st = encode_baro_cb(ctx->cache, ctx->dev, cb, ctx->sync_scratch, desc,
+        st = encode_baro_cb(lazy_cache_get(ctx), ctx->dev, cb, ctx->sync_scratch, desc,
                             ui, 0u, vi, 0u, ti, 0u, ei, 0u, uo, 0u, vo, 0u, to,
                             0u, eo, 0u, nil, 0u, info != NULL ? 1 : 0, 0);
         if (st != BM_OK) {
@@ -7227,7 +7265,7 @@ bm_status bm_gpu_gfd_letkf_f32(bm_gpu_gfd *ctx, const bm_gfd_letkf_desc *desc,
                 return BM_ERR_METAL;
             }
             st = encode_letkf_range(
-                ctx->cache, ctx->dev, cb, ctx->sync_scratch, desc, 0u, split,
+                lazy_cache_get(ctx), ctx->dev, cb, ctx->sync_scratch, desc, 0u, split,
                 xbi, 0u, ybi, 0u, yo, 0u, rv, 0u, od, 0u, xao, 0u, xam, 0u, nil,
                 0u, info != NULL ? 1 : 0, 0);
             if (st != BM_OK) {
@@ -7318,7 +7356,7 @@ bm_status bm_gpu_gfd_letkf_f32(bm_gpu_gfd *ctx, const bm_gfd_letkf_desc *desc,
             pthread_mutex_unlock(&ctx->lock);
             return BM_ERR_METAL;
         }
-        st = encode_letkf_range(ctx->cache, ctx->dev, cb, ctx->sync_scratch,
+        st = encode_letkf_range(lazy_cache_get(ctx), ctx->dev, cb, ctx->sync_scratch,
                                 desc, 0u, desc->n_grid, xbi, 0u, ybi, 0u, yo,
                                 0u, rv, 0u, od, 0u, xao, 0u, xam, 0u, nil, 0u,
                                 info != NULL ? 1 : 0, 0);

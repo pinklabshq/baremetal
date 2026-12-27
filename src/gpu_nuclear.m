@@ -3682,6 +3682,32 @@ struct bm_gpu_nuclear {
     uint32_t next_evict[NUCOP_COUNT];
 };
 
+static pthread_mutex_t g_nuclear_build_lock = PTHREAD_MUTEX_INITIALIZER;
+
+// The per-device pipeline cache is built by the first encode that needs it, so
+// a context created for the CPU path never compiles shaders it will not use.
+// The device-keyed lookup stays the single source of truth. Once the cache
+// exists the read is one acquire load; the lock is only taken to build it.
+static nuc_gpu_cache *lazy_cache_build(bm_gpu_nuclear *c, char *msg, size_t msg_sz)
+{
+    if (c == NULL) return NULL;
+    nuc_gpu_cache *have = __atomic_load_n(&c->cache, __ATOMIC_ACQUIRE);
+    if (have != NULL) return have;
+    pthread_mutex_lock(&g_nuclear_build_lock);
+    if (c->cache == NULL) {
+        nuc_gpu_cache *built = get_nuc_gpu_cache(c->dev, msg, msg_sz);
+        if (built != NULL) __atomic_store_n(&c->cache, built, __ATOMIC_RELEASE);
+    }
+    nuc_gpu_cache *out = __atomic_load_n(&c->cache, __ATOMIC_ACQUIRE);
+    pthread_mutex_unlock(&g_nuclear_build_lock);
+    return out;
+}
+
+static nuc_gpu_cache *lazy_cache_get(const bm_gpu_nuclear *ctx_in)
+{
+    return lazy_cache_build((bm_gpu_nuclear *)ctx_in, NULL, 0u);
+}
+
 static inline uint64_t nuc_shape_key(uint32_t op, uint64_t a, uint64_t b,
                                      uint64_t c, uint64_t d)
 {
@@ -3935,8 +3961,6 @@ bm_status bm_gpu_nuclear_create(void *device, void *queue,
         set_msg(message, message_size, "command queue device mismatch");
         return BM_ERR_ARG;
     }
-    nuc_gpu_cache *cache = get_nuc_gpu_cache(dev, message, message_size);
-    if (cache == NULL) return BM_ERR_METAL;
     BmNuclearScratchPool *pool = [[BmNuclearScratchPool alloc] init];
     if (pool == nil) {
         set_msg(message, message_size, "failed to allocate scratch pool");
@@ -3949,11 +3973,19 @@ bm_status bm_gpu_nuclear_create(void *device, void *queue,
     }
     ctx->dev = dev;
     ctx->queue = q;
-    ctx->cache = cache;
     ctx->pool = pool;
     ctx->mode = mode;
     ctx->split_override = 0.0f;
     pthread_mutex_init(&ctx->cal_lock, NULL);
+    // A GPU or HETERO context encodes on its first call, so its cache is built
+    // here and a shader that will not compile is reported from create with the
+    // caller's message, as before. CPU and AUTO may never encode, so they build
+    // it on the first encode that needs it.
+    if (mode != BM_NUCLEAR_CPU && mode != BM_NUCLEAR_AUTO &&
+        lazy_cache_build(ctx, message, message_size) == NULL) {
+        bm_gpu_nuclear_free(ctx);
+        return BM_ERR_METAL;
+    }
     *out = ctx;
     return BM_OK;
 }
@@ -4095,6 +4127,7 @@ static bm_status diff_adj_encode_core(
     const NucDiffP *dp_in, uint32_t n_inner, int use_mg, uint32_t n_perturbs,
     int want_diag, int do_kinetics)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     uint32_t nx = dp_in->nx, ny = dp_in->ny, nz = dp_in->nz, G = dp_in->G;
     size_t nc = (size_t)nx * ny * nz;
     size_t gnc = (size_t)G * nc;
@@ -4123,7 +4156,7 @@ static bm_status diff_adj_encode_core(
     need.sh[SH_STAT] = sizeof(NucStatHost);
     if (!sc_prepare(sc, ctx->dev, &need)) return BM_ERR_MEMORY;
 
-    const nuc_gpu_cache *c = ctx->cache;
+    const nuc_gpu_cache *c = lazy_cache_get(ctx);
     if (!pso_fits(c, K_DIFF_VAL_GLOBALS, 256u) ||
         !pso_fits(c, K_DIFF_BUILD_OP0, 256u) ||
         !pso_fits(c, K_DIFF_FMG_COARSE, 256u) ||
@@ -4863,6 +4896,7 @@ static bm_status deplete_encode_range(
     const bm_nuclear_deplete_params *params, uint32_t b0, uint32_t b1,
     int want_diag)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     uint32_t M = params->n_nuclides;
     uint32_t span = b1 - b0;
     int flux_mode = (params->mode == BM_NUCLEAR_DEPLETE_FLUX_LIB);
@@ -4875,7 +4909,7 @@ static bm_status deplete_encode_range(
     need.sh[SH_STAT] = sizeof(NucStatHost);
     if (!sc_prepare(sc, ctx->dev, &need)) return BM_ERR_MEMORY;
 
-    const nuc_gpu_cache *c = ctx->cache;
+    const nuc_gpu_cache *c = lazy_cache_get(ctx);
     if (M <= 32u) {
         if (!pso_fits_sg32(c, K_DEP_CRAM16_SG32, 64u)) {
             return BM_ERR_UNSUPPORTED;
@@ -5279,6 +5313,7 @@ static bm_status kinetics_encode_range(
     const bm_nuclear_kinetics_params *params, uint32_t b0, uint32_t b1,
     int want_diag)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     uint32_t span = b1 - b0;
     int need_e_aux = ((want_diag || summary.buf != NULL) && energy_out.buf == NULL);
 
@@ -5289,7 +5324,7 @@ static bm_status kinetics_encode_range(
     if (need_e_aux) need.sh[SH_AUX] = (size_t)params->batch * sizeof(float);
     if (!sc_prepare(sc, ctx->dev, &need)) return BM_ERR_MEMORY;
 
-    const nuc_gpu_cache *c = ctx->cache;
+    const nuc_gpu_cache *c = lazy_cache_get(ctx);
     if (!pso_fits(c, K_KIN_SOLVE, 128u) || !pso_fits(c, K_SUMMARY_F32, 256u)) {
         return BM_ERR_UNSUPPORTED;
     }
@@ -5744,6 +5779,7 @@ static bm_status nem3d_encode_core(
     bm_nuclear_buf summary, const bm_nuclear_nem3d_params *params,
     int want_diag)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     uint32_t nx = params->nx, ny = params->ny, nz = params->nz;
     size_t nn = (size_t)nx * ny * nz;
     size_t gnn = 2u * nn;
@@ -5772,7 +5808,7 @@ static bm_status nem3d_encode_core(
     need.sh[SH_STAT] = sizeof(NucStatHost);
     if (!sc_prepare(sc, ctx->dev, &need)) return BM_ERR_MEMORY;
 
-    const nuc_gpu_cache *c = ctx->cache;
+    const nuc_gpu_cache *c = lazy_cache_get(ctx);
     if (!pso_fits(c, K_NEM_VAL_INIT, 256u) ||
         !pso_fits(c, K_NEM_CMFD_RBSOR, 256u) ||
         !pso_fits(c, K_NEM_CMFD_UPDATE_K, 256u) ||
@@ -6373,6 +6409,7 @@ static bm_status subchannel_encode_range(
     const bm_nuclear_subchannel_params *params, uint32_t b0, uint32_t b1,
     int want_diag)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     uint32_t span = b1 - b0;
     int need_cs_aux = ((want_diag || summary.buf != NULL) && chan_summary_out.buf == NULL);
 
@@ -6385,7 +6422,7 @@ static bm_status subchannel_encode_range(
     }
     if (!sc_prepare(sc, ctx->dev, &need)) return BM_ERR_MEMORY;
 
-    const nuc_gpu_cache *c = ctx->cache;
+    const nuc_gpu_cache *c = lazy_cache_get(ctx);
     if (!pso_fits_sg32(c, K_SUB_SOLVE, 128u) ||
         !pso_fits(c, K_SUMMARY_F32, 256u)) {
         return BM_ERR_UNSUPPORTED;
@@ -6837,6 +6874,7 @@ static bm_status encode_adj_perts(
     bm_nuclear_buf d_diff_in, bm_nuclear_buf d_scat_in, bm_nuclear_buf drho_out,
     const bm_nuclear_adjoint_params *params, uint32_t p0, uint32_t p1)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     if (p0 >= p1) return BM_OK;
     uint32_t span = p1 - p0;
     size_t nc = (size_t)params->nx * params->ny * params->nz;
@@ -6851,7 +6889,7 @@ static bm_status encode_adj_perts(
     need.sh[SH_STAT] = sizeof(NucStatHost);
     if (!sc_prepare(sc, ctx->dev, &need)) return BM_ERR_MEMORY;
 
-    const nuc_gpu_cache *c = ctx->cache;
+    const nuc_gpu_cache *c = lazy_cache_get(ctx);
     if (!pso_fits(c, K_ADJ_PERT_P1, 256u) ||
         !pso_fits(c, K_ADJ_PERT_P2, 256u)) {
         return BM_ERR_UNSUPPORTED;
@@ -6940,6 +6978,7 @@ bm_status bm_gpu_nuclear_adjoint_f32_encode(
     bm_nuclear_buf kinetics_out, bm_nuclear_buf summary,
     const bm_nuclear_adjoint_params *params)
 {
+    if (ctx != NULL && lazy_cache_get(ctx) == NULL) return BM_ERR_METAL;
     if (ctx == NULL || cb_ptr == NULL) return BM_ERR_ARG;
     id<MTLCommandBuffer> cb = (__bridge id<MTLCommandBuffer>)cb_ptr;
     if (cb.device != ctx->dev) return BM_ERR_ARG;
@@ -7035,7 +7074,7 @@ bm_status bm_gpu_nuclear_adjoint_f32_encode(
             size_t gnc =
                 (size_t)params->n_groups * params->nx * params->ny * params->nz;
             uint32_t cfg[4] = {(uint32_t)gnc, 1u, params->n_perturbs, 1u};
-            [enc setComputePipelineState:ctx->cache->pso[K_SUMMARY_F32]];
+            [enc setComputePipelineState:lazy_cache_get(ctx)->pso[K_SUMMARY_F32]];
             [enc setBuffer:(__bridge id<MTLBuffer>)phi_adj_out.buf
                     offset:phi_adj_out.off
                    atIndex:0];

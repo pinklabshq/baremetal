@@ -1525,6 +1525,32 @@ struct bm_gpu_coding {
     uint32_t syn_k;
 };
 
+static pthread_mutex_t g_coding_build_lock = PTHREAD_MUTEX_INITIALIZER;
+
+// The per-device pipeline cache is built by the first encode that needs it, so
+// a context created for the CPU path never compiles shaders it will not use.
+// The device-keyed lookup stays the single source of truth. Once the cache
+// exists the read is one acquire load; the lock is only taken to build it.
+static cod_cache *lazy_cache_build(bm_gpu_coding *c, char *msg, size_t msg_sz)
+{
+    if (c == NULL) return NULL;
+    cod_cache *have = __atomic_load_n(&c->cache, __ATOMIC_ACQUIRE);
+    if (have != NULL) return have;
+    pthread_mutex_lock(&g_coding_build_lock);
+    if (c->cache == NULL) {
+        cod_cache *built = get_or_build_cache(c->dev, msg, msg_sz);
+        if (built != NULL) __atomic_store_n(&c->cache, built, __ATOMIC_RELEASE);
+    }
+    cod_cache *out = __atomic_load_n(&c->cache, __ATOMIC_ACQUIRE);
+    pthread_mutex_unlock(&g_coding_build_lock);
+    return out;
+}
+
+static cod_cache *lazy_cache_get(const bm_gpu_coding *ctx_in)
+{
+    return lazy_cache_build((bm_gpu_coding *)ctx_in, NULL, 0u);
+}
+
 static bm_status wait_event_spin(bm_gpu_coding *eng, uint64_t sig)
 {
     const uint64_t deadline = bm_cpu_now_ns() + COD_SPIN_TIMEOUT_NS;
@@ -1792,8 +1818,6 @@ bm_status bm_gpu_coding_create(void *device, void *queue, bm_coding_mode mode,
                 return BM_ERR_METAL;
             }
         }
-        cod_cache *cache = get_or_build_cache(dev, message, message_size);
-        if (cache == NULL) return BM_ERR_METAL;
         id<MTLSharedEvent> ev = [dev newSharedEvent];
         BmCodScratch *sync_sc = [[BmCodScratch alloc] init];
         BmCodScratchPool *pool = [[BmCodScratchPool alloc] init];
@@ -1811,11 +1835,19 @@ bm_status bm_gpu_coding_create(void *device, void *queue, bm_coding_mode mode,
         eng->dev = dev;
         eng->queue = q;
         eng->event = ev;
-        eng->cache = cache;
         eng->sync_scratch = sync_sc;
         eng->encode_pool = pool;
         pthread_mutex_init(&eng->lock, NULL);
         pthread_mutex_init(&eng->tab_lock, NULL);
+    // A GPU or HETERO context encodes on its first call, so its cache is built
+    // here and a shader that will not compile is reported from create with the
+    // caller's message, as before. CPU and AUTO may never encode, so they build
+    // it on the first encode that needs it.
+    if (mode != BM_CODING_CPU && mode != BM_CODING_AUTO &&
+        lazy_cache_build(eng, message, message_size) == NULL) {
+        bm_gpu_coding_free(eng);
+        return BM_ERR_METAL;
+    }
         *out = eng;
         return BM_OK;
     }
@@ -2779,7 +2811,7 @@ static bm_status gpu_part(bm_gpu_coding *ctx, id<MTLCommandBuffer> cb,
                           int sync)
 {
     if (gi == 0u) return BM_OK;
-    cod_cache *c = ctx->cache;
+    cod_cache *c = lazy_cache_get(ctx);
     cod_gpu_prep pr;
     const bm_status pst = gpu_prep(ctx, sc, jb, gi, sync, &pr);
     if (pst != BM_OK) return pst;

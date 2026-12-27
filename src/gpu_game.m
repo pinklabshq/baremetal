@@ -5343,6 +5343,37 @@ struct bm_gpu_game {
     uint32_t hnext;
 };
 
+static pthread_mutex_t g_game_build_lock = PTHREAD_MUTEX_INITIALIZER;
+
+// The per-device pipeline cache is built by the first encode that needs it, so
+// a context created for the CPU path never compiles shaders it will not use.
+// The device-keyed lookup stays the single source of truth. Once the cache
+// exists the read is one acquire load; the lock is only taken to build it.
+static BmGamePsoCache *lazy_cache_build(bm_gpu_game *c, char *msg, size_t msg_sz)
+{
+    if (c == nil) return nil;
+    void *raw = __atomic_load_n((void **)(void *)&c->cache, __ATOMIC_ACQUIRE);
+    BmGamePsoCache *have = (__bridge BmGamePsoCache *)raw;
+    if (have != nil) return have;
+    pthread_mutex_lock(&g_game_build_lock);
+    if (c->cache == nil) {
+        BmGamePsoCache *built = game_get_cache(c->dev, msg, msg_sz);
+        if (built != nil) {
+            __atomic_store_n((void **)(void *)&c->cache, (__bridge void *)built,
+                             __ATOMIC_RELEASE);
+        }
+    }
+    BmGamePsoCache *out = (__bridge BmGamePsoCache *)__atomic_load_n((void **)(void *)&c->cache,
+                                                   __ATOMIC_ACQUIRE);
+    pthread_mutex_unlock(&g_game_build_lock);
+    return out;
+}
+
+static BmGamePsoCache *lazy_cache_get(const bm_gpu_game *ctx_in)
+{
+    return lazy_cache_build((bm_gpu_game *)ctx_in, nil, 0u);
+}
+
 static inline uint64_t game_hetero_key(uint32_t pillar, uint32_t a, uint32_t b,
                                        uint32_t c)
 {
@@ -5576,8 +5607,6 @@ bm_status bm_gpu_game_create(void *device, void *queue, bm_game_mode mode,
             set_msg(message, message_size, "Metal queue device mismatch");
             return BM_ERR_ARG;
         }
-        BmGamePsoCache *cache = game_get_cache(dev, message, message_size);
-        if (cache == nil) return BM_ERR_METAL;
 
         bm_gpu_game *ctx = (bm_gpu_game *)calloc(1u, sizeof *ctx);
         if (ctx == NULL) {
@@ -5586,12 +5615,20 @@ bm_status bm_gpu_game_create(void *device, void *queue, bm_game_mode mode,
         }
         ctx->dev = dev;
         ctx->queue = q;
-        ctx->cache = cache;
         ctx->mode = mode;
         pthread_mutex_init(&ctx->pool_lock, NULL);
         pthread_mutex_init(&ctx->cal_lock, NULL);
         ctx->pool = [NSMutableArray new];
         ctx->split_override = 0.0f;
+    // A GPU or HETERO context encodes on its first call, so its cache is built
+    // here and a shader that will not compile is reported from create with the
+    // caller's message, as before. CPU and AUTO may never encode, so they build
+    // it on the first encode that needs it.
+    if (mode != BM_GAME_CPU && mode != BM_GAME_AUTO &&
+        lazy_cache_build(ctx, message, message_size) == nil) {
+        bm_gpu_game_free(ctx);
+        return BM_ERR_METAL;
+    }
         *out = ctx;
         set_msg(message, message_size, "ok");
         return BM_OK;
@@ -5611,7 +5648,9 @@ void bm_gpu_game_free(bm_gpu_game *ctx)
         pthread_mutex_unlock(&ctx->pool_lock);
         pthread_mutex_destroy(&ctx->pool_lock);
         pthread_mutex_destroy(&ctx->cal_lock);
-        ctx->cache = nil;
+        // The cache is owned by the device-keyed table, not by this
+        // context, so clearing the field must not release it.
+        __atomic_store_n((void **)(void *)&ctx->cache, NULL, __ATOMIC_RELEASE);
         ctx->queue = nil;
         ctx->dev = nil;
         free(ctx);
@@ -5722,7 +5761,8 @@ static bm_status zerosum_encode_core(
     const bm_game_zerosum_params *params, uint32_t g0, uint32_t g1,
     int need_met)
 {
-    BmGamePsoCache *cache = ctx->cache;
+    if (ctx != nil && lazy_cache_get(ctx) == nil) return BM_ERR_METAL;
+    BmGamePsoCache *cache = lazy_cache_get(ctx);
     const uint32_t cnt = g1 - g0, m = params->m, n = params->n;
     const uint32_t max_d = m > n ? m : n;
     int pso_idx =
@@ -6014,7 +6054,8 @@ static bm_status cfr_encode_core(
     bm_game_buf diag_out, bm_game_buf summary, const bm_game_cfr_params *params,
     uint32_t g0, uint32_t g1, int need_met)
 {
-    BmGamePsoCache *cache = ctx->cache;
+    if (ctx != nil && lazy_cache_get(ctx) == nil) return BM_ERR_METAL;
+    BmGamePsoCache *cache = lazy_cache_get(ctx);
     const uint32_t cnt = g1 - g0;
     const int use_128 =
         (params->n_nodes <= 128u && params->total_actions <= 128u);
@@ -6334,7 +6375,8 @@ static bm_status qre_encode_core(
     bm_game_buf diag_out, bm_game_buf summary, const bm_game_qre_params *params,
     uint32_t g0, uint32_t g1, int need_met)
 {
-    BmGamePsoCache *cache = ctx->cache;
+    if (ctx != nil && lazy_cache_get(ctx) == nil) return BM_ERR_METAL;
+    BmGamePsoCache *cache = lazy_cache_get(ctx);
     const uint32_t cnt = g1 - g0, m = params->m, n = params->n;
     const int use_sg16 = (m <= 16u && n <= 16u);
     const int use_sg32 = (m <= 32u && n <= 32u);
@@ -6619,7 +6661,8 @@ static bm_status ce_encode_core(bm_gpu_game *ctx, id<MTLCommandBuffer> cb,
                                 const bm_game_ce_params *params, uint32_t g0,
                                 uint32_t g1, int need_met)
 {
-    BmGamePsoCache *cache = ctx->cache;
+    if (ctx != nil && lazy_cache_get(ctx) == nil) return BM_ERR_METAL;
+    BmGamePsoCache *cache = lazy_cache_get(ctx);
     const uint32_t cnt = g1 - g0, m = params->m, n = params->n;
     const int use_16 = (params->algo == BM_GAME_CE_PDHG && m <= 16u && n <= 16u);
     const int use_24 = (params->algo == BM_GAME_CE_PDHG && m <= 24u && n <= 24u);
@@ -6924,7 +6967,8 @@ static bm_status rep_encode_core(
     const bm_game_replicator_params *params, uint32_t g0, uint32_t g1,
     int need_met)
 {
-    BmGamePsoCache *cache = ctx->cache;
+    if (ctx != nil && lazy_cache_get(ctx) == nil) return BM_ERR_METAL;
+    BmGamePsoCache *cache = lazy_cache_get(ctx);
     const uint32_t cnt = g1 - g0, m = params->m, n = params->n;
     const int asym = (params->rep_mode == BM_GAME_REP_ASYMMETRIC);
     const int fast_sym = (!asym && q1_in.buf == NULL && m <= 32u);
@@ -7249,7 +7293,8 @@ static bm_status shapley_encode_core(
     const bm_game_shapley_params *params, uint32_t g0, uint32_t g1,
     int need_met)
 {
-    BmGamePsoCache *cache = ctx->cache;
+    if (ctx != nil && lazy_cache_get(ctx) == nil) return BM_ERR_METAL;
+    BmGamePsoCache *cache = lazy_cache_get(ctx);
     const uint32_t cnt = g1 - g0, np = params->n_players;
     const int is_exact = (params->coop_mode == BM_GAME_SHAPLEY_EXACT);
     const int pso_idx = is_exact ? PSO_SHAP_EXACT : PSO_SHAP_MC;
