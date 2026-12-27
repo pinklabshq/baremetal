@@ -1816,6 +1816,92 @@ static void test_hw_all_ops(id<MTLDevice> dev, id<MTLCommandQueue> q)
 }
 
 // ---------------------------------------------------------------------------
+// LAP above the threadgroup-SRAM tier (N > 512, the lap_global kernel) on
+// tie-heavy cost matrices: the greedy initial matching must reach the same
+// optimum as the CPU engine, which is what keeps N augmenting paths off the
+// tie case where every reduced cost is zero.
+// ---------------------------------------------------------------------------
+
+#define LAP_TIE_EQUAL 0
+#define LAP_TIE_IDENT 1
+#define LAP_TIE_INTS 2
+
+static void lap_tie_fill(uint32_t n, uint32_t B, float *C, int kind, rng64 *rng)
+{
+    for (uint32_t b = 0u; b < B; b++) {
+        float *M = C + (size_t)b * n * n;
+        for (uint32_t i = 0u; i < n; i++) {
+            for (uint32_t j = 0u; j < n; j++) {
+                if (kind == LAP_TIE_EQUAL) {
+                    M[(size_t)i * n + j] = 1.0f;
+                } else if (kind == LAP_TIE_IDENT) {
+                    M[(size_t)i * n + j] = (i == j) ? 0.0f : (float)(1.0 + rng_u01(rng));
+                } else {
+                    M[(size_t)i * n + j] = (float)(rng_u64(rng) % 8ull);
+                }
+            }
+        }
+    }
+}
+
+static void test_hw_lap_tie_shapes(id<MTLDevice> dev, id<MTLCommandQueue> q)
+{
+    bm_gpu_comb *cg = create_ctx(dev, q, BM_COMB_GPU, "lap tie GPU");
+    if (!cg) return;
+    const uint32_t ns[3] = {513u, 1024u, 2048u};
+    const int kinds[3] = {LAP_TIE_EQUAL, LAP_TIE_IDENT, LAP_TIE_INTS};
+    const char *knames[3] = {"equal", "identity", "int-ties"};
+    for (int ki = 0; ki < 3; ki++) {
+        for (int ni = 0; ni < 3; ni++) {
+            const uint32_t n = ns[ni], B = 1u;
+            const size_t nn = (size_t)B * n * n;
+            float *C = (float *)malloc(nn * 4u);
+            uint32_t *ac = (uint32_t *)malloc((size_t)B * n * 4u);
+            float *uc = (float *)malloc((size_t)B * n * 4u);
+            float *vc = (float *)malloc((size_t)B * n * 4u);
+            float *tc = (float *)malloc((size_t)B * 4u);
+            rng64 rng = {7001ull + (uint64_t)n + 131ull * (uint64_t)ki};
+            lap_tie_fill(n, B, C, kinds[ki], &rng);
+            bm_comb_lap_desc d = {.n = n, .batch = B};
+            CHECK_OK(bm_cpu_comb_lap_f32(&d, C, ac, uc, vc, tc, NULL, NULL),
+                     "lap tie CPU");
+
+            id<MTLBuffer> bC = make_shared(dev, C, nn * 4u);
+            id<MTLBuffer> ba = make_shared(dev, NULL, (size_t)B * n * 4u);
+            id<MTLBuffer> bu = make_shared(dev, NULL, (size_t)B * n * 4u);
+            id<MTLBuffer> bv = make_shared(dev, NULL, (size_t)B * n * 4u);
+            id<MTLBuffer> bt = make_shared(dev, NULL, (size_t)B * 4u);
+            CHECK_OK(bm_gpu_comb_lap_f32(cg, &d, (__bridge void *)bC,
+                                         (__bridge void *)ba, (__bridge void *)bu,
+                                         (__bridge void *)bv, (__bridge void *)bt,
+                                         NULL, NULL),
+                     "lap tie GPU");
+            const float *tg = (const float *)bt.contents;
+            for (uint32_t b = 0u; b < B; b++) {
+                const double den = fmax(fabs((double)tc[b]), 1.0);
+                CHECK(fabs((double)tg[b] - (double)tc[b]) <= 1e-5 * den,
+                      "LAP %s N=%u batch %u total gpu=%.9g cpu=%.9g", knames[ki], n,
+                      b, (double)tg[b], (double)tc[b]);
+            }
+            audit_lap_outputs(n, B, C, (const uint32_t *)ba.contents,
+                              (const float *)bu.contents, (const float *)bv.contents,
+                              (const float *)bt.contents, 5e-4, "lap tie");
+            for (uint32_t b = 0u; b < B; b++) {
+                if (kinds[ki] == LAP_TIE_EQUAL) {
+                    CHECK(fabs((double)tc[b] - (double)n) <= 1e-3 * (double)n,
+                          "equal N=%u CPU total %.9g != N", n, (double)tc[b]);
+                } else if (kinds[ki] == LAP_TIE_IDENT) {
+                    CHECK(fabs((double)tc[b]) <= 1e-6,
+                          "identity N=%u CPU total %.9g != 0", n, (double)tc[b]);
+                }
+            }
+            free(C); free(ac); free(uc); free(vc); free(tc);
+        }
+    }
+    bm_gpu_comb_free(cg);
+}
+
+// ---------------------------------------------------------------------------
 // Extreme scale 1e-35f & 1e35f GPU + summary tests
 // ---------------------------------------------------------------------------
 
@@ -2846,6 +2932,7 @@ int main(int argc, char **argv)
                 return 77;
             }
             test_hw_all_ops(dev, q);
+            test_hw_lap_tie_shapes(dev, q);
             test_hw_extreme_scales(dev, q);
             test_hw_private_matrix(dev, q);
             test_hw_encode_and_priority(dev, q);
